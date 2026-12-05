@@ -7,8 +7,8 @@ import { decodeDraft, FrameType, WireHeaders, WireLimits, WireRoutes } from './w
 import type { Article } from './public-articles.ts';
 
 export function managedArticleCoverDigest(article: Pick<Article, 'id' | 'publication' | 'coverImageUrl'>): string | undefined {
-  const digest = article.coverImageUrl.slice(-64);
-  if (!/^[0-9a-f]{64}$/.test(digest)) return undefined;
+  const digest = article.coverImageUrl.slice(-96);
+  if (!/^[0-9a-f]{96}$/.test(digest)) return undefined;
   const expected = WireRoutes.PublicArticleMediaFile.replace('{id:int}', String(article.id))
     .replace('{publication:long}', String(article.publication)).replace('{digest}', digest);
   return article.coverImageUrl === expected ? digest : undefined;
@@ -55,7 +55,7 @@ export function fetchPublicArticleMedia(id: number, publication: bigint, signal?
     throw invalid();
   const coordinates = (route: string) => route.replace('{id:int}', String(id)).replace('{publication:long}', String(publication));
   return request(coordinates(WireRoutes.PublicArticleMedia), FrameType.PublicArticleMedia, payload => {
-    const header = 16, rowSize = 48;
+    const header = 16, rowSize = 64;
     if (payload.length < header) throw invalid();
     const view = dataView(payload), count = view.getInt32(12, true);
     if (view.getInt32(0, true) !== id || view.getBigInt64(4, true) !== publication || count < 0 || count > imageLimit ||
@@ -63,9 +63,9 @@ export function fetchPublicArticleMedia(id: number, publication: bigint, signal?
     const assets: PublicArticleImage[] = [], known = new Set<string>();
     let total = 0;
     for (let index = 0; index < count; index++) {
-      const start = header + index * rowSize, digest = toHex(payload.subarray(start, start + 32));
-      const format = view.getInt32(start + 32, true), length = view.getInt32(start + 36, true);
-      const width = view.getInt32(start + 40, true), height = view.getInt32(start + 44, true);
+      const start = header + index * rowSize, digest = toHex(payload.subarray(start, start + 48));
+      const format = view.getInt32(start + 48, true), length = view.getInt32(start + 52, true);
+      const width = view.getInt32(start + 56, true), height = view.getInt32(start + 60, true);
       if (known.has(digest) || (format !== 1 && format !== 2 && format !== 3) || length < 1 || length > WireLimits.PrivateMediaBytes ||
           width < 1 || width > 8192 || height < 1 || height > 8192 || width * height > 16 * 1024 * 1024) throw invalid();
       if ((total += length) > publicationBytes) throw invalid();

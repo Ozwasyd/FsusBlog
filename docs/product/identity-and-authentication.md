@@ -8,10 +8,10 @@
 
 FsusBlogV3 implements a **unified single-account, Passkey-only authentication architecture** shared by readers and administrators under one canonical origin:
 
-- Unified `public.blog_user` (`role IN ('user', 'admin')`), `public.passkey_subject`, `public.passkey_credential` (up to `16` passkeys/user), `public.user_session`, and `public.admin_sign_in`.
+- Unified `public.blog_user` (`role IN ('user', 'admin')`), `public.passkey_subject`, `public.passkey_credential` (up to `16` passkeys/user, supporting COSE `-49` ML-DSA-65 alongside `-7`/`-8`/`-257`), `public.passkey_device_pq_key` + `public.passkey_device_pq_enroll` (per-device ML-DSA-65 Passkey binding), `public.user_session`, and `public.admin_sign_in`.
 - Single session cookie (`__Host-FsusSession` on HTTPS / loopback proxy; `fsus-v2-session` on loopback HTTP) paired with deterministic `X-Fsus-Admin-Permission-Session` binding.
 - 15-action one-time Admin Passkey Step-Up (120 s challenge / 45 s proof across 11 dedicated DB tables).
-- TOTP MFA (AEAD-sealed secrets + recovery codes + lockout), Recovery Key issuance/rebind, Persistent Session Refresh (8 h / 30 d / 90 d + 5 s grace + compromise family revocation), reader self-registration, passkey management, admin handle rename, and reader governance.
+- TOTP MFA (`EnvelopeV3`-sealed 256-bit `SHA-512` secrets + SHA-384 recovery codes + lockout), RFC 9106 Argon2id peppered Recovery Key issuance/rebind, Persistent Session Refresh (8 h / 30 d / 90 d + 5 s grace + compromise family revocation), reader self-registration, passkey & device PQ key management, admin handle rename, and reader governance.
 - **Explicit boundary**: Password and ticket direct sign-in are permanently retired (`POST /api/v2/identity/sign-in.aeds` fails closed with HTTP `401 passkey_required`). Administrator role grants/revocations are **offline CLI only** (`fsusblog-cli admin-identity`).
 
 ## 2. Prerequisites & Configuration
@@ -29,9 +29,9 @@ FsusBlogV3 implements a **unified single-account, Passkey-only authentication ar
 
 ### 3.1 Session Model, Cookie & `X-Fsus-Admin-Permission-Session`
 
-- **Issuance**: Passkey login (`POST /api/v2/identity/passkey/login/{begin,complete}.aeds`, COSE algorithms `-7 ES256`, `-8 EdDSA`, `-257 RS256`) creates an **8-hour** `user_session` (storing SHA-256 of the 32-byte random cookie token) and—when `role = 'admin'`—records a row in `public.admin_sign_in` (history up to `50` entries via `GET /api/v2/admin/identity/sessions/history.aeds`).
+- **Issuance**: Passkey login (`POST /api/v2/identity/passkey/login/{begin,complete}.aeds`, COSE algorithms `-49 ML-DSA-65`, `-7 ES256`, `-8 EdDSA`, `-257 RS256`) creates an **8-hour** `user_session` (storing SHA-384 of the 32-byte random cookie token) and—when `role = 'admin'`—records a row in `public.admin_sign_in` (history up to `50` entries via `GET /api/v2/admin/identity/sessions/history.aeds`). When the user has active per-device ML-DSA-65 keys enrolled (`passkey_device_pq_key`), Passkey login and Step-Up ceremonies fail closed unless a valid `X-Fsus-Device-Pq-Sig` ML-DSA-65 signature over the ceremony challenge accompanies the WebAuthn assertion (enforced automatically by `web/src/Contracts/pq-device-key.ts`, with recovery via `POST /api/v2/identity/device-pq-keys/recover`).
 - **Validation Cache (`SessionProjection`)**: 16-shard LRU (`65,536` entries max) caching reader sessions for `15 s`, admin sessions for `5 s`, and negative lookups for `2 s`. Live SQL always enforces `u.enabled AND s.generation = u.generation AND s.expires_at > clock_timestamp()`.
-- **`X-Fsus-Admin-Permission-Session`**: Deterministic `hex(SHA-256("FsusBlog v2 administrator permission session" || session_digest_32B))` returned by session endpoints when `can_author` is true. If a client sends a non-empty `X-Fsus-Admin-Permission-Session` header, any mismatch fails closed with `403`; sensitive handlers with `require_permission_header = true` bypass the 5 s LRU cache and verify live in PostgreSQL.
+- **`X-Fsus-Admin-Permission-Session`**: Deterministic `hex(SHA-384("FsusBlog v2 administrator permission session" || session_digest_48B))` returned by session endpoints when `can_author` is true. If a client sends a non-empty `X-Fsus-Admin-Permission-Session` header, any mismatch fails closed with `403`; sensitive handlers with `require_permission_header = true` bypass the 5 s LRU cache and verify live in PostgreSQL.
 
 ### 3.2 15-Action Admin Passkey Step-Up
 
@@ -45,14 +45,14 @@ All 15 actions: `ModerateComment`, `PublishSitePage`, `PublishArticleRollback`, 
 
 ### 3.3 TOTP MFA (`mfa_totp`, `mfa_setup`, `mfa_flow`, `mfa_recovery_code`)
 
-- 21-byte TOTP secret sealed with AES-256-GCM (`49 B`, AAD = `user_id`), SHA-1, 6 digits, 30 s step, `±1` step window with strictly monotonic `last_step` anti-replay.
+- 32-byte (256-bit) TOTP secret sealed with `EnvelopeV3` (HKDF-SHA384 + RFC 8452 AES-256-GCM-SIV, AAD = `user_id`), HMAC-SHA512 (`algorithm=SHA512`), 6 digits, 30 s step, `±1` step window with strictly monotonic `last_step` anti-replay (classical SHA-1 secrets remain accepted for existing enrollments).
 - `mfa_flow.kind` (all **5-minute TTL**): `1` setup Passkey step-up challenge -> `2` setup step-up proof (`X-Fsus-Mfa-Proof`, `428` if missing) -> `3` pending login MFA challenge bound to cookie `fsus-v2-mfa-login` -> `4` signed-in challenge (`disable`/`regenerate`) -> `5` verified MFA proof.
-- `mfa_setup` allows max `5` failed attempts (`5 min` TTL); completion mints **8** recovery codes (`8×4` uppercase hex groups, SHA-256 stored), increments `blog_user.generation`, rotates current session with `totp_verified_at = now()`, and retires all other sessions.
+- `mfa_setup` allows max `5` failed attempts (`5 min` TTL); completion mints **8** recovery codes (`8×4` uppercase hex groups, SHA-384 stored), increments `blog_user.generation`, rotates current session with `totp_verified_at = now()`, and retires all other sessions.
 - **Lockout**: `5` consecutive factor failures trigger a **5-minute lockout**. `POST /api/binary/auth/mfa/recovery/regenerate` issues **10** fresh recovery codes.
 
 ### 3.4 Recovery Key (`site_recovery_key`, `site_recovery_flow`, `site_recovery_rebind`)
 
-- Issuance requires Passkey step-up (`site_recovery_flow`: `3 min` challenge / `2 min` proof) and produces `"FSUS-" + base64url(24 random bytes)`, indexed by `HMAC-SHA256(pepper, key)` and verified via `PBKDF2-HMAC-SHA256(key, 16 B salt, 10,000 iters)`.
+- Issuance requires Passkey step-up (`site_recovery_flow`: `3 min` challenge / `2 min` proof) and produces `"FSUS-" + base64url(24 random bytes)`, indexed by `HMAC-SHA384(pepper, key)` and verified via RFC 9106 **Argon2id** (`FSUSBLOG_ARGON2_MEMORY_KIB`, default `65536` KiB, floor `>= 16384` KiB; `FSUSBLOG_ARGON2_TIME_COST`, default `3`, floor `>= 2`; `p = 1`, 16 B salt, 32 B tag).
 - Progressive lockout: each failure increments `failed_count` (cap `8`), locking for `failed_count * 30 s`.
 - Rebind requires Scoped PoW (`site-recovery:<lookup_hex>`), issues a **10-minute** `site_recovery_rebind` row + cookie `fsus-v2-site-recovery`, registers a replacement Passkey (marking `used_at`, bumping `generation`, deleting all sessions), and supports verified removal of the previous Passkey.
 
@@ -78,4 +78,4 @@ All 15 actions: `ModerateComment`, `PublishSitePage`, `PublishArticleRollback`, 
 
 ## 5. Verification Entry Points
 
-- `python3 tools/test.py e2e --filter test_01_security_auth --filter test_04_media_exports` (exercises unified `admin-identity bootstrap|promote|demote`, Passkey register/login, TOTP MFA, Recovery Key, persistent refresh rotation & compromise revocation, reader self-registration, handle rename, reader governance, and Passkey Step-Up)
+- `python3 tools/test.py e2e --filter test_01_security_auth --filter test_04_media_exports --filter test_10_pqc_tls_pg` (exercises unified `admin-identity bootstrap|promote|demote`, Passkey register/login, per-device ML-DSA-65 binding/enrollment/recovery, `EnvelopeV3` TOTP `SHA-512` MFA, Argon2id Recovery Key, persistent refresh rotation & compromise revocation, reader self-registration, handle rename, reader governance, and Passkey Step-Up)

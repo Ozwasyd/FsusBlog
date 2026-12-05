@@ -7,7 +7,7 @@ import {
   FsusSettingsSection, FsusSkeleton, FsusStatusSummary, FsusSwitch, FsusTabPane, FsusTabs, FsusTag,
 } from '@ozwasyd/fsusui'
 import {
-  solveV3PowSha256, v3SecurityApi,
+  solveV3PowSha256, solveV3PowSha384, v3SecurityApi,
   type V3AuditEntry, type V3AuditSummary, type V3AuditVerifyResult,
   type V3ChallengeIssueResponse, type V3ChallengeProvider,
   type V3RiskEvent, type V3SecurityOverview, type V3WafIpEntry, type V3WafOptions, type V3WafRule,
@@ -54,6 +54,7 @@ const simResult = shallowRef<{ blocked: boolean; status: number; recommendedPowD
 
 // 8-Provider Challenge Lab
 const challengeProviders: readonly V3ChallengeProvider[] = [
+  'pow_sha384',
   'pow_sha256',
   'pospace_argon2id_v1',
   'human_read_proof_v1',
@@ -63,7 +64,7 @@ const challengeProviders: readonly V3ChallengeProvider[] = [
   'perception_micro_interaction_v2',
   'perception_character_v3',
 ]
-const selectedProvider = ref<V3ChallengeProvider>('pow_sha256')
+const selectedProvider = ref<V3ChallengeProvider>('pow_sha384')
 const challengeScope = ref('admin:test')
 const challengeDifficulty = ref('12')
 const currentChallenge = shallowRef<V3ChallengeIssueResponse | null>(null)
@@ -309,9 +310,11 @@ function playChallengeAudio() {
 
 async function autoSolveAndVerifyPow() {
   const ch = currentChallenge.value
-  if (!ch || ch.provider !== 'pow_sha256') return
+  if (!ch || (ch.provider !== 'pow_sha384' && ch.provider !== 'pow_sha256')) return
   await runAction(async signal => {
-    const nonce = await solveV3PowSha256(ch.salt, ch.difficulty ?? 12, signal)
+    const nonce = ch.provider === 'pow_sha256'
+      ? await solveV3PowSha256(ch.salt, ch.difficulty ?? 12, signal)
+      : await solveV3PowSha384(ch.salt, ch.difficulty ?? 12, signal)
     challengeNonce.value = nonce
     const res = await v3SecurityApi.verifyChallenge({ challengeId: ch.challengeId, nonce }, signal)
     challengePassToken.value = res.passToken
@@ -323,7 +326,7 @@ async function verifyActiveChallenge() {
   if (!ch) return
   await runAction(async signal => {
     const payload: Record<string, unknown> = { challengeId: ch.challengeId }
-    if (ch.provider === 'pow_sha256' || ch.provider === 'pospace_argon2id_v1') {
+    if (ch.provider === 'pow_sha384' || ch.provider === 'pow_sha256' || ch.provider === 'pospace_argon2id_v1') {
       payload.nonce = challengeNonce.value.trim()
     } else if (ch.provider === 'human_read_proof_v1') {
       payload.dwellMs = Number(challengeDwellMs.value) || 1200
@@ -658,13 +661,13 @@ onMounted(() => { void loadAll() })
               <FsusKeyValueItem label="Salt"><code>{{ currentChallenge.salt }}</code></FsusKeyValueItem>
             </FsusKeyValueGrid>
 
-            <div v-if="currentChallenge.provider === 'pow_sha256' || currentChallenge.provider === 'pospace_argon2id_v1'" class="v3-form">
+            <div v-if="currentChallenge.provider === 'pow_sha384' || currentChallenge.provider === 'pow_sha256' || currentChallenge.provider === 'pospace_argon2id_v1'" class="v3-form">
               <div class="v3-field">
                 <label for="v3-chal-nonce">Nonce</label>
                 <FsusInput id="v3-chal-nonce" :model-value="challengeNonce" @update:model-value="v => challengeNonce = String(v)" />
               </div>
               <FsusInlineActions v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes">
-                <FsusButton v-if="currentChallenge.provider === 'pow_sha256'" native-type="button" variant="primary" :loading="actionBusy" @click="autoSolveAndVerifyPow">
+                <FsusButton v-if="currentChallenge.provider === 'pow_sha384' || currentChallenge.provider === 'pow_sha256'" native-type="button" variant="primary" :loading="actionBusy" @click="autoSolveAndVerifyPow">
                   {{ t('admin.v3.shield.autoSolvePow') }}
                 </FsusButton>
                 <FsusButton native-type="button" :loading="actionBusy" @click="verifyActiveChallenge">
@@ -790,7 +793,7 @@ onMounted(() => { void loadAll() })
             <FsusKeyValueItem label="Total Entries" :value="String(auditSummary.totalEntries)" />
             <FsusKeyValueItem label="Latest Seq" :value="String(auditSummary.latestSeq)" />
             <FsusKeyValueItem label="Latest Checkpoint" :value="String(auditSummary.latestCheckpointId)" />
-            <FsusKeyValueItem label="Tip SHA-256"><code>{{ auditSummary.tipSha256.slice(0, 20) || '—' }}</code></FsusKeyValueItem>
+            <FsusKeyValueItem label="Tip SHA-384"><code>{{ auditSummary.tipSha384.slice(0, 20) || '—' }}</code></FsusKeyValueItem>
           </FsusKeyValueGrid>
 
           <FsusAlert
@@ -819,7 +822,7 @@ onMounted(() => { void loadAll() })
                     <FsusTag size="sm" tone="info">{{ item.stream }}</FsusTag>
                     <span>{{ item.actorId }}</span>
                     <span>{{ item.targetType }}:{{ item.targetId }}</span>
-                    <code>{{ item.entrySha256.slice(0, 12) }}</code>
+                    <code>{{ item.entrySha384.slice(0, 12) }}</code>
                     <time :datetime="item.occurredAtUtc">{{ formatUtc(item.occurredAtUtc) }}</time>
                   </div>
                 </div>

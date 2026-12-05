@@ -2,7 +2,11 @@ module fsus.quic.tls;
 
 import std;
 import fsus.types;
+import fsus.secure_mem;
 import fsus.crypto;
+import fsus.drbg;
+import fsus.pqc;
+import fsus.tls;
 import fsus.quic.wire;
 import fsus.quic.crypto;
 
@@ -26,11 +30,14 @@ constexpr std::uint16_t kExtSupportedVers    = 0x002B;
 constexpr std::uint16_t kExtKeyShare         = 0x0033;
 constexpr std::uint16_t kExtQuicTp           = 0x0039;
 
-constexpr std::uint16_t kGroupSecp256r1      = 0x0017;
-constexpr std::uint16_t kGroupX25519         = 0x001D;
+constexpr std::uint16_t kGroupSecp256r1      = tls::kGroupSecp256r1;
+constexpr std::uint16_t kGroupX25519         = tls::kGroupX25519;
+constexpr std::uint16_t kGroupMlKem768       = tls::kGroupMlKem768;
+constexpr std::uint16_t kGroupX25519MlKem768 = tls::kGroupX25519MlKem768;
 
-constexpr std::uint16_t kSigEcdsaP256Sha256  = 0x0403;
-constexpr std::uint16_t kSigEd25519          = 0x0807;
+constexpr std::uint16_t kSigEcdsaP256Sha256  = tls::kSigEcdsaP256Sha256;
+constexpr std::uint16_t kSigEd25519          = tls::kSigEd25519;
+constexpr std::uint16_t kSigMlDsa65          = tls::kSigMlDsa65;
 
 // RFC 8446 §4.1.3 HelloRetryRequest sentinel random
 constexpr std::array<std::uint8_t, 32> kHrrRandom = {
@@ -106,7 +113,7 @@ void Tls13QuicServer::compute_transcript_hash(std::span<std::uint8_t> out_digest
 
 void Tls13QuicServer::compute_empty_hash(std::span<std::uint8_t> out_digest) const noexcept {
     if (cipher_ == CipherSuite::Aes256GcmSha384) {
-        auto d = crypto::Sha384::hash({});
+        auto d = crypto::Sha384::hash(std::span<const std::uint8_t>{});
         std::memcpy(out_digest.data(), d.data(), 48);
     } else {
         auto d = crypto::Sha256::hash(std::span<const std::uint8_t>{});
@@ -209,15 +216,17 @@ bool Tls13QuicServer::handle_client_hello(
     const std::uint16_t cs_len = read_u16_be(body.data() + pos);
     pos += 2;
     if (cs_len < 2 || (cs_len & 1u) != 0 || pos + cs_len + 1 > body.size()) return fail_alert(tls_alert::DecodeError);
-    std::optional<CipherSuite> chosen_cipher;
+    bool offered_256 = false;
+    bool offered_128 = false;
     for (std::size_t i = 0; i < cs_len; i += 2) {
         const std::uint16_t cs = read_u16_be(body.data() + pos + i);
-        if (!chosen_cipher) {
-            if (cs == 0x1301u) chosen_cipher = CipherSuite::Aes128GcmSha256;
-            else if (cs == 0x1302u) chosen_cipher = CipherSuite::Aes256GcmSha384;
-        }
+        if (cs == 0x1302u) offered_256 = true;
+        else if (cs == 0x1301u) offered_128 = true;
     }
     pos += cs_len;
+    std::optional<CipherSuite> chosen_cipher;
+    if (offered_256) chosen_cipher = CipherSuite::Aes256GcmSha384;
+    else if (offered_128 && !cfg_.pq_only) chosen_cipher = CipherSuite::Aes128GcmSha256;
     if (!chosen_cipher) return fail_alert(tls_alert::HandshakeFailure);
 
     const std::uint8_t comp_len = body[pos++];
@@ -232,6 +241,8 @@ bool Tls13QuicServer::handle_client_hello(
     const auto exts_span = body.subspan(pos, exts_len);
 
     bool supports_tls13 = false;
+    bool supports_hybrid = false;
+    bool supports_mlkem = false;
     bool supports_x25519 = false;
     bool supports_p256 = false;
     bool supports_our_sig = false;
@@ -239,9 +250,12 @@ bool Tls13QuicServer::handle_client_hello(
     bool saw_alpn = false;
     bool saw_quic_tp = false;
     bool saw_sni = false;
-    const std::uint16_t required_sig = (cfg_.identity->key_type == crypto::TlsKeyType::Ed25519)
-        ? kSigEd25519 : kSigEcdsaP256Sha256;
+    const std::uint16_t required_sig = (cfg_.identity->key_type == crypto::TlsKeyType::MlDsa65)
+        ? kSigMlDsa65
+        : ((cfg_.identity->key_type == crypto::TlsKeyType::Ed25519) ? kSigEd25519 : kSigEcdsaP256Sha256);
 
+    std::optional<std::array<std::uint8_t, pqc::kMlKem768EkBytes + 32>> peer_hybrid_pub;
+    std::optional<std::array<std::uint8_t, pqc::kMlKem768EkBytes>> peer_mlkem_pub;
     std::optional<std::array<std::uint8_t, 32>> peer_x25519_pub;
     std::optional<std::array<std::uint8_t, 65>> peer_p256_pub;
 
@@ -290,7 +304,9 @@ bool Tls13QuicServer::handle_client_hello(
             if ((glen & 1u) != 0 || 2 + glen != edata.size()) return fail_alert(tls_alert::DecodeError);
             for (std::size_t i = 2; i < edata.size(); i += 2) {
                 const std::uint16_t g = read_u16_be(edata.data() + i);
-                if (g == kGroupX25519) supports_x25519 = true;
+                if (g == kGroupX25519MlKem768) supports_hybrid = true;
+                else if (g == kGroupMlKem768) supports_mlkem = true;
+                else if (g == kGroupX25519) supports_x25519 = true;
                 else if (g == kGroupSecp256r1) supports_p256 = true;
             }
         } else if (etype == kExtSigAlgs) {
@@ -327,7 +343,15 @@ bool Tls13QuicServer::handle_client_hello(
                 const std::uint16_t dlen = read_u16_be(edata.data() + kp + 2);
                 kp += 4;
                 if (kp + dlen > edata.size()) return fail_alert(tls_alert::DecodeError);
-                if (grp == kGroupX25519 && dlen == 32 && !peer_x25519_pub) {
+                if (grp == kGroupX25519MlKem768 && dlen == pqc::kMlKem768EkBytes + 32 && !peer_hybrid_pub) {
+                    std::array<std::uint8_t, pqc::kMlKem768EkBytes + 32> pub{};
+                    std::memcpy(pub.data(), edata.data() + kp, pub.size());
+                    peer_hybrid_pub = pub;
+                } else if (grp == kGroupMlKem768 && dlen == pqc::kMlKem768EkBytes && !peer_mlkem_pub) {
+                    std::array<std::uint8_t, pqc::kMlKem768EkBytes> pub{};
+                    std::memcpy(pub.data(), edata.data() + kp, pub.size());
+                    peer_mlkem_pub = pub;
+                } else if (grp == kGroupX25519 && dlen == 32 && !peer_x25519_pub) {
                     std::array<std::uint8_t, 32> pub{};
                     std::memcpy(pub.data(), edata.data() + kp, 32);
                     peer_x25519_pub = pub;
@@ -359,17 +383,21 @@ bool Tls13QuicServer::handle_client_hello(
         return fail_alert(tls_alert::IllegalParameter);
     }
 
-    // Select key share: prefer X25519 over P-256; send HelloRetryRequest if client omitted our supported group.
+    // Select key share: prioritize X25519MLKEM768 > ML-KEM-768 > X25519 > P-256 (fail-closed if pq_only!).
     std::uint16_t selected_group = 0;
-    if (peer_x25519_pub) selected_group = kGroupX25519;
-    else if (peer_p256_pub) selected_group = kGroupSecp256r1;
+    if (peer_hybrid_pub) selected_group = kGroupX25519MlKem768;
+    else if (peer_mlkem_pub) selected_group = kGroupMlKem768;
+    else if (!cfg_.pq_only && peer_x25519_pub) selected_group = kGroupX25519;
+    else if (!cfg_.pq_only && peer_p256_pub) selected_group = kGroupSecp256r1;
 
     if (selected_group == 0) {
         if (state_ == State::ExpectClientHelloAfterHrr) {
             return fail_alert(tls_alert::IllegalParameter);
         }
-        if (supports_x25519) hrr_group_ = kGroupX25519;
-        else if (supports_p256) hrr_group_ = kGroupSecp256r1;
+        if (supports_hybrid) hrr_group_ = kGroupX25519MlKem768;
+        else if (supports_mlkem) hrr_group_ = kGroupMlKem768;
+        else if (!cfg_.pq_only && supports_x25519) hrr_group_ = kGroupX25519;
+        else if (!cfg_.pq_only && supports_p256) hrr_group_ = kGroupSecp256r1;
         else return fail_alert(tls_alert::HandshakeFailure);
 
         // RFC 8446 §4.4.1: Replace CH1 in transcript with synthetic message_hash(Hash(CH1))
@@ -409,22 +437,44 @@ bool Tls13QuicServer::handle_client_hello(
         return fail_alert(tls_alert::IllegalParameter);
     }
 
-    // Compute ECDHE ephemeral keypair + shared secret
-    std::array<std::uint8_t, 32> shared_secret{};
+    selected_group_ = selected_group;
+    // Compute PQ / Hybrid / Classical shared secret
+    std::vector<std::uint8_t> shared_secret;
     std::vector<std::uint8_t> server_key_share_pub;
-    if (selected_group == kGroupX25519) {
-        std::array<std::uint8_t, 32> priv{};
-        crypto::fill_random(priv);
-        auto pub = crypto::x25519_public_from_private(priv);
-        auto ss = crypto::x25519_shared_secret(priv, *peer_x25519_pub);
+    if (selected_group == kGroupX25519MlKem768) {
+        auto ek_span = std::span<const std::uint8_t, pqc::kMlKem768EkBytes>(peer_hybrid_pub->data(), pqc::kMlKem768EkBytes);
+        auto xpub_span = std::span<const std::uint8_t, 32>(peer_hybrid_pub->data() + pqc::kMlKem768EkBytes, 32);
+        auto kem_enc = pqc::ml_kem_768_encaps(ek_span);
+        if (!kem_enc) return fail_alert(tls_alert::IllegalParameter);
+        sec::SecretBytes<32> priv{};
+        drbg::fill_random(priv.span());
+        auto pub = crypto::x25519_public_from_private(priv.cspan());
+        auto xss = crypto::x25519_shared_secret(priv.cspan(), xpub_span);
+        if (!xss) return fail_alert(tls_alert::IllegalParameter);
+        shared_secret.resize(64);
+        std::memcpy(shared_secret.data(), kem_enc->ss.data(), 32);
+        std::memcpy(shared_secret.data() + 32, xss->data(), 32);
+        server_key_share_pub.resize(pqc::kMlKem768CtBytes + 32);
+        std::memcpy(server_key_share_pub.data(), kem_enc->ct.data(), pqc::kMlKem768CtBytes);
+        std::memcpy(server_key_share_pub.data() + pqc::kMlKem768CtBytes, pub.data(), 32);
+    } else if (selected_group == kGroupMlKem768) {
+        auto kem_enc = pqc::ml_kem_768_encaps(*peer_mlkem_pub);
+        if (!kem_enc) return fail_alert(tls_alert::IllegalParameter);
+        shared_secret.assign(kem_enc->ss.data(), kem_enc->ss.data() + 32);
+        server_key_share_pub.assign(kem_enc->ct.begin(), kem_enc->ct.end());
+    } else if (selected_group == kGroupX25519) {
+        sec::SecretBytes<32> priv{};
+        drbg::fill_random(priv.span());
+        auto pub = crypto::x25519_public_from_private(priv.cspan());
+        auto ss = crypto::x25519_shared_secret(priv.cspan(), *peer_x25519_pub);
         if (!ss) return fail_alert(tls_alert::IllegalParameter);
-        shared_secret = *ss;
+        shared_secret.assign(ss->begin(), ss->end());
         server_key_share_pub.assign(pub.begin(), pub.end());
     } else {
         auto kp = crypto::p256_generate_keypair();
         auto ss = crypto::p256_ecdhe_shared_secret(kp.private_scalar, *peer_p256_pub);
         if (!ss) return fail_alert(tls_alert::IllegalParameter);
-        shared_secret = *ss;
+        shared_secret.assign(ss->begin(), ss->end());
         server_key_share_pub.assign(kp.uncompressed_public.begin(), kp.uncompressed_public.end());
     }
 
@@ -524,19 +574,14 @@ bool Tls13QuicServer::handle_client_hello(
     transcript_.insert(transcript_.end(), cert_msg.begin(), cert_msg.end());
     out.handshake_crypto.insert(out.handshake_crypto.end(), cert_msg.begin(), cert_msg.end());
 
-    // 5. Build CertificateVerify (RFC 8446 §4.4.3)
+    // 5. Build CertificateVerify (RFC 8446 §4.4.3 — supports ML-DSA-65, Ed25519, and ECDSA P-256)
     std::array<std::uint8_t, 48> th_cert{};
     compute_transcript_hash(std::span(th_cert).first(hash_len_));
     const auto cv_input = make_cert_verify_input(std::span(th_cert).first(hash_len_));
-    std::vector<std::uint8_t> sig_bytes;
-    if (cfg_.identity->key_type == crypto::TlsKeyType::Ed25519) {
-        auto sig = crypto::ed25519_sign(cfg_.identity->private_key, cv_input);
-        sig_bytes.assign(sig.begin(), sig.end());
-    } else {
-        sig_bytes = crypto::p256_sign_der(cfg_.identity->private_key, cv_input);
-    }
+    std::uint16_t used_sig = required_sig;
+    const auto sig_bytes = tls::sign_tls_cert_verify(*cfg_.identity, cv_input, used_sig);
     std::vector<std::uint8_t> cv_body;
-    push_u16(cv_body, required_sig);
+    push_u16(cv_body, used_sig);
     push_u16(cv_body, static_cast<std::uint16_t>(sig_bytes.size()));
     cv_body.insert(cv_body.end(), sig_bytes.begin(), sig_bytes.end());
     auto cv_msg = wrap_hs_msg(kHsCertificateVerify, cv_body);
@@ -600,8 +645,9 @@ bool Tls13QuicServer::handle_client_finished(std::span<const std::uint8_t> body,
 // Lightweight TLS 1.3 QUIC Client (used by selftests & in-process verification)
 // ============================================================================
 Tls13QuicClient::Tls13QuicClient(TlsClientConfig cfg) : cfg_(std::move(cfg)) {
-    crypto::fill_random(x25519_priv_);
+    drbg::fill_random(x25519_priv_);
     x25519_pub_ = crypto::x25519_public_from_private(x25519_priv_);
+    mlkem_kp_ = pqc::ml_kem_768_keygen();
     p256_kp_ = crypto::p256_generate_keypair();
 }
 
@@ -617,7 +663,7 @@ void Tls13QuicClient::compute_transcript_hash(std::span<std::uint8_t> out) const
 
 void Tls13QuicClient::compute_empty_hash(std::span<std::uint8_t> out) const noexcept {
     if (cipher_ == CipherSuite::Aes256GcmSha384) {
-        auto d = crypto::Sha384::hash({});
+        auto d = crypto::Sha384::hash(std::span<const std::uint8_t>{});
         std::memcpy(out.data(), d.data(), 48);
     } else {
         auto d = crypto::Sha256::hash(std::span<const std::uint8_t>{});
@@ -663,13 +709,18 @@ std::vector<std::uint8_t> Tls13QuicClient::build_client_hello(std::uint16_t shar
     crypto::fill_random(rnd);
     body.insert(body.end(), rnd.begin(), rnd.end());
     body.push_back(0x00u); // Empty legacy_session_id (QUIC standard)
-    push_u16(body, 4); // 2 cipher suites
-    if (cfg_.preferred_cipher == CipherSuite::Aes256GcmSha384) {
+    if (cfg_.pq_only) {
+        push_u16(body, 2);
         push_u16(body, 0x1302u);
-        push_u16(body, 0x1301u);
     } else {
-        push_u16(body, 0x1301u);
-        push_u16(body, 0x1302u);
+        push_u16(body, 4); // 2 cipher suites
+        if (cfg_.preferred_cipher == CipherSuite::Aes256GcmSha384) {
+            push_u16(body, 0x1302u);
+            push_u16(body, 0x1301u);
+        } else {
+            push_u16(body, 0x1301u);
+            push_u16(body, 0x1302u);
+        }
     }
     body.push_back(1);
     body.push_back(0); // null compression
@@ -688,11 +739,22 @@ std::vector<std::uint8_t> Tls13QuicClient::build_client_hello(std::uint16_t shar
         push_ext(exts, kExtSupportedVers, sv);
     }
     {
-        const std::array<std::uint8_t, 6> sg{0, 4, 0x00, 0x1D, 0x00, 0x17};
+        std::vector<std::uint8_t> sg;
+        if (cfg_.pq_only) {
+            push_u16(sg, 4);
+            push_u16(sg, kGroupX25519MlKem768);
+            push_u16(sg, kGroupMlKem768);
+        } else {
+            push_u16(sg, 8);
+            push_u16(sg, kGroupX25519MlKem768);
+            push_u16(sg, kGroupMlKem768);
+            push_u16(sg, kGroupX25519);
+            push_u16(sg, kGroupSecp256r1);
+        }
         push_ext(exts, kExtSupportedGroups, sg);
     }
     {
-        const std::array<std::uint8_t, 6> sa{0, 4, 0x04, 0x03, 0x08, 0x07};
+        const std::array<std::uint8_t, 8> sa{0, 6, 0x09, 0x05, 0x04, 0x03, 0x08, 0x07};
         push_ext(exts, kExtSigAlgs, sa);
     }
     if (!cfg_.alpn.empty()) {
@@ -704,7 +766,18 @@ std::vector<std::uint8_t> Tls13QuicClient::build_client_hello(std::uint16_t shar
     }
     {
         std::vector<std::uint8_t> ks;
-        if (share_group == kGroupX25519) {
+        if (share_group == kGroupX25519MlKem768) {
+            push_u16(ks, static_cast<std::uint16_t>(4 + pqc::kMlKem768EkBytes + 32));
+            push_u16(ks, kGroupX25519MlKem768);
+            push_u16(ks, static_cast<std::uint16_t>(pqc::kMlKem768EkBytes + 32));
+            ks.insert(ks.end(), mlkem_kp_.ek.begin(), mlkem_kp_.ek.end());
+            ks.insert(ks.end(), x25519_pub_.begin(), x25519_pub_.end());
+        } else if (share_group == kGroupMlKem768) {
+            push_u16(ks, static_cast<std::uint16_t>(4 + pqc::kMlKem768EkBytes));
+            push_u16(ks, kGroupMlKem768);
+            push_u16(ks, static_cast<std::uint16_t>(pqc::kMlKem768EkBytes));
+            ks.insert(ks.end(), mlkem_kp_.ek.begin(), mlkem_kp_.ek.end());
+        } else if (share_group == kGroupX25519) {
             push_u16(ks, static_cast<std::uint16_t>(4 + 32));
             push_u16(ks, kGroupX25519);
             push_u16(ks, 32);
@@ -787,7 +860,9 @@ bool Tls13QuicClient::on_crypto_data(EncryptionLevel level, std::span<const std:
             }
 
             if (is_hrr) {
-                if (srv_group != kGroupX25519 && srv_group != kGroupSecp256r1) return false;
+                if (srv_group != kGroupX25519MlKem768 && srv_group != kGroupMlKem768 &&
+                    srv_group != kGroupX25519 && srv_group != kGroupSecp256r1) return false;
+                if (cfg_.pq_only && !tls::is_pq_group(srv_group)) return false;
                 std::array<std::uint8_t, 48> ch1_h{};
                 compute_transcript_hash(std::span(ch1_h).first(hash_len_));
                 transcript_.clear();
@@ -801,15 +876,32 @@ bool Tls13QuicClient::on_crypto_data(EncryptionLevel level, std::span<const std:
                 continue;
             }
 
-            std::array<std::uint8_t, 32> shared{};
-            if (srv_group == kGroupX25519 && srv_pub.size() == 32) {
+            if (cfg_.pq_only && !tls::is_pq_group(srv_group)) return false;
+            selected_group_ = srv_group;
+            std::vector<std::uint8_t> shared;
+            if (srv_group == kGroupX25519MlKem768 && srv_pub.size() == pqc::kMlKem768CtBytes + 32) {
+                auto ct_span = std::span<const std::uint8_t, pqc::kMlKem768CtBytes>(srv_pub.data(), pqc::kMlKem768CtBytes);
+                auto xpub_span = std::span<const std::uint8_t, 32>(srv_pub.data() + pqc::kMlKem768CtBytes, 32);
+                auto kem_ss = pqc::ml_kem_768_decaps(mlkem_kp_.dk.cspan(), ct_span);
+                auto xss = crypto::x25519_shared_secret(x25519_priv_, xpub_span);
+                if (!kem_ss || !xss) return false;
+                shared.resize(64);
+                std::memcpy(shared.data(), kem_ss->data(), 32);
+                std::memcpy(shared.data() + 32, xss->data(), 32);
+            } else if (srv_group == kGroupMlKem768 && srv_pub.size() == pqc::kMlKem768CtBytes) {
+                auto kem_ss = pqc::ml_kem_768_decaps(
+                    mlkem_kp_.dk.cspan(),
+                    std::span<const std::uint8_t, pqc::kMlKem768CtBytes>(srv_pub.data(), pqc::kMlKem768CtBytes));
+                if (!kem_ss) return false;
+                shared.assign(kem_ss->data(), kem_ss->data() + 32);
+            } else if (srv_group == kGroupX25519 && srv_pub.size() == 32) {
                 auto ss = crypto::x25519_shared_secret(x25519_priv_, std::span<const std::uint8_t, 32>(srv_pub.data(), 32));
                 if (!ss) return false;
-                shared = *ss;
+                shared.assign(ss->begin(), ss->end());
             } else if (srv_group == kGroupSecp256r1 && srv_pub.size() == 65) {
                 auto ss = crypto::p256_ecdhe_shared_secret(p256_kp_.private_scalar, std::span<const std::uint8_t, 65>(srv_pub.data(), 65));
                 if (!ss) return false;
-                shared = *ss;
+                shared.assign(ss->begin(), ss->end());
             } else {
                 return false;
             }

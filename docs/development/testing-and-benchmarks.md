@@ -12,7 +12,7 @@ FsusBlogV3 organizes all automated verification and performance benchmarking beh
 # Discover all native, PG 18 integration, E2E, and benchmark suites
 python3 tools/test.py list
 
-# Static gate (docs parity, wire codegen parity, embedded resource parity, tests/support unit tests)
+# Static gate (docs parity, wire codegen parity, embedded resource parity, wasm32 PQC parity, tests/support unit tests)
 python3 tools/test.py static
 
 # Fast local development loop (no-LTO incremental build; fast tier across static + native + pg-int + e2e)
@@ -43,13 +43,14 @@ python3 tools/test.py bench --suite micro,pg-explain,http-protocols,mixed-arriva
 
 ## 2. Native C++23 Unit & Loopback Suite (`build/bin/fsusblog-test-native`)
 
-Built from domain-scoped files under `tests/native/harness/` (`fsus.test`, `fsus.test.http`), `tests/native/unit/` (10 files), and `tests/native/integration/` (3 files). Registers **56** cases with zero external C/C++ dependencies:
+Built from domain-scoped files under `tests/native/harness/` (`fsus.test`, `fsus.test.http`), `tests/native/unit/` (11 files), and `tests/native/integration/` (3 files). Registers **71** cases (`67 fast`, `3 full`, `1 soak`) with zero external C/C++ dependencies:
 
 - **AEDS, Wire & Checksums (`test_aeds_wire.cpp`)**: `aeds.wire_records`, `aeds.crc16_fold_boundaries`.
-- **Cryptography & V1 Engines (`test_crypto_primitives.cpp`, `test_v1_engines.cpp`)**: `crypto.p256_rfc6979_vectors`, `crypto.p256_order_minus_one`, `crypto.low_level_primitives`, `engines.fixed_huffman_parity`, `engines.zip_image_js`, `engines.v1_biguint_division`, `engines.v1_public_rsa_pss`, `engines.v1_crypto_redis_js_lua`.
-- **HTTP/1.1, HTTP/2 (`h2c`), QUIC v1, TLS 1.3, QPACK & HTTP/3 (`test_http2_codec.cpp`, `test_quic_h3_codec.cpp`, `test_http1_http2_live.cpp`, `test_http3_live.cpp`)**: 16 HTTP/1.1 & HTTP/2 codec/hardening/loopback suites plus 6 QUIC/TLS 1.3/QPACK/HTTP/3 suites (`http3.curl_interop` uses `FSUSBLOG_H3_CURL`, `/opt/homebrew/opt/curl/bin/curl`, or `PATH` and reports an explicit `SKIP` when unavailable unless `--require-h3-interop` is passed).
+- **Post-Quantum Cryptography, Constant-Time `dudect`, PKCS#11 HSM & PQ-TLS 1.3 (`test_pqc.cpp`)**: `pqc.post_and_acvp_kats` (FIPS 202/203/204/205 & RFC 8452 KATs), `pqc.mlkem768_mldsa65_slhdsa_lifecycle`, `pqc.secure_mem_drbg_envelope_v3`, `pqc.dudect_constant_time` (Welch's $t$-test side-channel verification), `pqc.pkcs11_hsm_and_keystore` (`dlopen` mock PKCS#11 v3.2 token + `MasterKeyring`), `pqc.tls13_tcp_and_x509` (hybrid `X25519MLKEM768`, pure `ML-KEM-768`, RFC 9881 ML-DSA-65 X.509 v3, RFC 5929 channel binding), `pqc.webauthn_cose_mldsa65` (COSE `-49`).
+- **Classical Cryptography & V1 Engines (`test_crypto_primitives.cpp`, `test_v1_engines.cpp`)**: `crypto.p256_rfc6979_vectors`, `crypto.p256_order_minus_one`, `crypto.low_level_primitives`, `engines.fixed_huffman_parity`, `engines.zip_image_js`, `engines.v1_biguint_division`, `engines.v1_public_rsa_pss`, `engines.v1_crypto_redis_js_lua`, `engines.redis_lockfree_pool_and_pipeline`, `engines.wave3_vm_safety_and_quota`.
+- **HTTP/1.1, HTTP/2 (`h2c`), TCP PQ-TLS 1.3, QUIC v1, QPACK & HTTP/3 (`test_http2_codec.cpp`, `test_quic_h3_codec.cpp`, `test_http1_http2_live.cpp`, `test_http3_live.cpp`)**: HTTP/1.1 & HTTP/2 codec/hardening/loopback suites plus QUIC/PQ-TLS 1.3/QPACK/HTTP/3 suites (`http3.tcp_tls13_curl_interop` and `http3.curl_interop` use `FSUSBLOG_H3_CURL`, `/opt/homebrew/opt/curl/bin/curl`, or `PATH` and report an explicit `SKIP` when unavailable unless `--require-h3-interop` is passed).
 - **Markdown, Search & Caches (`test_markdown_html.cpp`, `test_search_cache.cpp`)**: Article timestamps, shell splicing, grouped prose, summary and inline Markdown rendering, authoring budget parity (`markdown.author_budget`), UTF-8 ASCII prefix boundaries, WAND/LSM/FSPT search, ranked posting blocks with exact and lower-bound count checks, filtered list frame & tiered caches, plus `search.disk_spool_over_cap` (`tier=full`).
-- **Concurrency, Reactor & PG Wire Codecs (`test_concurrency.cpp`, `test_pg_wire_codec.cpp`, `test_reactor_tail.cpp`)**: Publication reaper lifetimes, wait-free striped RCU, lock-free primitives, PG incremental reader & binary array codecs, adversarial tail latency, plus `reactor.cold_flight_contention` and `reactor.cold_render_isolation` (`tier=full`) and `reactor.cold_first_hit_probe` (`tier=soak`).
+- **Concurrency, Reactor & PG Wire Codecs (`test_concurrency.cpp`, `test_pg_wire_codec.cpp`, `test_reactor_tail.cpp`)**: Publication reaper lifetimes, wait-free striped RCU, lock-free primitives, PG incremental reader, TLS DSN config parsing (`pg_codec.tls_config_parsing`), binary array codecs, adversarial tail latency, plus `reactor.cold_flight_contention` and `reactor.cold_render_isolation` (`tier=full`) and `reactor.cold_first_hit_probe` (`tier=soak`).
 - **Harness Self-Tests (`test_harness_self.cpp`)**: Glob matching, tier parsing, and `std::source_location` diagnostics.
 
 The `reactor.adversarial_tail_latency` cold burst starts eight cold drivers after the first successful hot reply. The hot probes keep running until each driver has completed both passes over its 75 keys and a successful hot request has been issued after the final driver completes. The first 2,000 hot probes and the complete cold-to-warm window each require successful responses and a client round-trip p99 below 2.5 ms. The test reports incomplete cold coverage separately if the bounded window expires.
@@ -58,9 +59,9 @@ The snapshot-swap scenario starts after the first successful hot reply and keeps
 
 ## 3. Native PostgreSQL 18 Integration Suite (`build/bin/fsusblog-test-pg`)
 
-Built from `tests/native/pg/` (`pg_test_common.cppm` exporting `fsus.test.pg` plus 4 domain `.cpp` files) and orchestrated by `tools/test.py pg-int` against an isolated `TempPgCluster` (`--uds` switches from loopback TCP to Unix domain sockets). Registers **20** real-database tests:
+Built from `tests/native/pg/` (`pg_test_common.cppm` exporting `fsus.test.pg` plus 4 domain `.cpp` files) and orchestrated by `tools/test.py pg-int` against an isolated `TempPgCluster` (`--uds` switches from loopback TCP to Unix domain sockets). Registers **21** real-database tests:
 
-- **`fast` tier (7 cases)**: `pg.vanilla_gucs_and_extensions`, `pg.int4_array_pipeline`, `pg.public_media_projection`, `pg.hot_articles_refresh_parity`, `pg.cold_artifact_format_parity`, `pg.audit_log_advisory_order_and_rollback`, `pg.snapshot_incremental_read_and_taxonomy`.
+- **`fast` tier (8 cases)**: `pg.vanilla_gucs_and_extensions`, `pg.int4_array_pipeline`, `pg.public_media_projection`, `pg.hot_articles_refresh_parity`, `pg.cold_artifact_format_parity`, `pg.audit_log_advisory_order_and_rollback`, `pg.snapshot_incremental_read_and_taxonomy`, `pg.tls13_scram_plus` (native PostgreSQL 18 `SSLRequest` PQ-TLS 1.3 + `sslmode=verify-full` + `SCRAM-SHA-256-PLUS` RFC 5929 channel binding).
 - **`full` tier (12 cases)**: `pg.pipeline_duplex`, `pg.stepped_query`, `pg.query_scheduler`, `pg.phase7_prepared_async_and_pool_recovery`, `pg.phase13_lockfree_pool_l0_cache_and_pipeline_commit`, `pg.snapshot_lease_release`, `pg.background_refresh_coalesce`, `pg.pool_async_wait_and_cancel`, `pg.pool_wait_worker_contention`, `pg.prewarm_parallel_parity`, `pg.sitemap_page_boundary`, `pg.comment_roots_pipeline_timeout`.
 - **`soak` tier (1 case)**: `pg.snapshot_read_10k_soak` (10,000-article incremental body loading ~20 MiB corpus + rights-only & category-rename parity).
 
@@ -75,10 +76,11 @@ Pure-stdlib Python `unittest` suites reusing shared helpers in `tests/support/` 
 | `test_03_comments_visibility.py` | `fast` | Bounded roots & cursors, reader moderation/Step-Up/reports/author lifecycle, PoW policy & admin direct comment exemption |
 | `test_04_media_exports.py` | `fast` | Private media HTTP/2 parity & 409 guard, Canvas workspace, async exports & crash recovery, admin governance & permanent trash purge, exact revision metadata comparison & owner isolation |
 | `test_05_integrity_theme_cli.py` | `fast` | Publication proofs v2 & daily Merkle checkpoints, signed `.fstheme`/`.fsfont` appearance, sandboxed plugin preview, offline CLI & SQLite legacy migration |
-| `test_06_v1_moderation_zk.py` | `fast` | Aho-Corasick/TC-SC/logistic content filter, regional policy, ZK anonymous comments (Groth16 + Blind RSA + Ed25519 governance), concurrent first issuer reads and restart parity |
-| `test_07_v1_shield_audit.py` | `fast` | 8 security challenge providers, pre-route WAF shield, anti-spoof/CSP, hash-chained audit verification |
+| `test_06_v1_moderation_zk.py` | `fast` | Aho-Corasick/TC-SC/logistic content filter, regional policy, PQ ML-DSA-65 + SHA-384 mix-pool anonymous comments & governance, concurrent first issuer reads and restart parity |
+| `test_07_v1_shield_audit.py` | `fast` | 8 security challenge providers (`pow_sha384`), pre-route WAF shield, anti-spoof/CSP, persistent HMAC-SHA384 & ML-DSA-65 hash-chained audit verification |
 | `test_08_v1_ops_plugins.py` | `fast` | Cluster/circuit breaker/RUM/stats, JS+Lua plugins, themes/fonts/customization, bulk ZIP H2 parity, import/Vault/AOT SSR/shells/burst |
 | `test_09_concurrency_faults.py` | `full` | Author/property text batches, shared H1/H2 bulk export queue & reset, 8-way publish transparency head contention & key-permission rollback, scheduled head batch & manual interleave, 1-slot PG pool media contention, paused PDF export cancellation/fencing, background refresh & Vault isolation |
+| `test_10_pqc_tls_pg.py` | `fast` | Full-chain zero-plaintext PQ-TLS 1.3 (TCP + PG `SCRAM-SHA-256-PLUS`), per-device ML-DSA-65 Passkey binding/enrollment/revocation/recovery, RFC 9106 Argon2id recovery key, and `EnvelopeV3`-sealed TOTP `SHA-512` |
 
 ## 5. Web Frontend & Playwright Smoke Suite (`tests/web/`)
 
@@ -86,7 +88,7 @@ Executed via `python3 tools/test.py web` (or `tests/web/run_web_e2e.py`):
 
 1. `vue-tsc --noEmit` strict TypeScript/SFC typecheck.
 2. `vite build` production Rollup bundle with fail-closed verification of all 7 `@ozwasyd/fsusui@2.0.0` bundled Wasm assets.
-3. Playwright (`tests/web/playwright.config.ts` + `tests/web/smoke.spec.ts`) running against an isolated `TempPgCluster` + `fsusblog-server` serving `web/src/Web/dist` across 4 projects: `desktop-light`, `desktop-dark`, `mobile-light`, `mobile-dark`.
+3. Playwright (`tests/web/playwright.config.ts` + `tests/web/smoke.spec.ts` + `tests/web/pq-crypto.spec.ts`) running against an isolated `TempPgCluster` + `fsusblog-server` serving `web/src/Web/dist` across 4 projects: `desktop-light`, `desktop-dark`, `mobile-light`, `mobile-dark`, covering both UI smoke flows and freestanding `wasm32` ML-DSA-65 / SHA-384 / PoW / IndexedDB device-key verification.
 
 See [Web Build and End-to-End Validation](../web-validation.md) for visual and interactive acceptance criteria.
 
@@ -94,7 +96,7 @@ See [Web Build and End-to-End Validation](../web-validation.md) for visual and i
 
 Benchmarks are strictly separated from pass/fail correctness suites and invoked via `python3 tools/test.py bench --suite <list>`:
 
-- **`micro`** (`tests/bench/native_microbench.cpp` -> `build/bin/fsusblog-bench-native`): Native crypto including P-256 receipt-sized signatures and V1 RSA-sized modular exponentiation, AEDS framing and CRC-16 (64 bytes to 1 MiB), plain and mixed Markdown search-text extraction, and search microbenchmarks (pass `--search-compare` for 1-vs-4 worker search build comparison).
+- **`micro`** (`tests/bench/native_microbench.cpp` -> `build/bin/fsusblog-bench-native`): Native PQC (ML-KEM-768 keygen/encaps/decaps, ML-DSA-65 pre-expanded HFT sign/verify, SLH-DSA-192s, AES-256-GCM-SIV, SHA-384, Keccak-f[1600]) and classical crypto, AEDS framing and CRC-16 (64 bytes to 1 MiB), plain and mixed Markdown search-text extraction, and search microbenchmarks (pass `--search-compare` for 1-vs-4 worker search build comparison).
 - **`pg-explain`** (`tests/bench/pg_explain_bench.cpp` + `tests/bench/run_pg_bench.py`): Vanilla PostgreSQL 18 `EXPLAIN (ANALYZE, BUFFERS)` query-plan & wire-engine latency proof (pass `--tcp` to benchmark loopback TCP instead of UDS).
 - **`http-protocols`** (`tests/bench/bench_http_protocols.py` via `tests/bench/run_http_bench.py`): Paired HTTP/1.1 vs. HTTP/2 (`h2c`) (and optional `--h3` when invoked directly) byte-equality and throughput comparison at `q=1` and `q=8`.
 - **`mixed-arrivals`** (`tests/bench/bench_http_arrivals.py` via `tests/bench/run_http_bench.py`): Fixed-arrival 50 req/s mixed workload separating client scheduling/queue delay from server service latency across RSS, article detail, private media, publish, and ZIP export.

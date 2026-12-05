@@ -65,7 +65,12 @@ struct LatencyStats {
     return u;
 }
 
-[[nodiscard]] inline std::array<std::uint8_t, 32> make_digest(std::string_view tag, std::uint64_t idx) noexcept {
+[[nodiscard]] inline std::array<std::uint8_t, 48> make_digest(std::string_view tag, std::uint64_t idx) noexcept {
+    const std::string s = std::format("{}:{}", tag, idx);
+    return crypto::Sha384::hash(s);
+}
+
+[[nodiscard]] inline std::array<std::uint8_t, 32> make_user_handle_32(std::string_view tag, std::uint64_t idx) noexcept {
     const std::string s = std::format("{}:{}", tag, idx);
     return crypto::Sha256::hash(s);
 }
@@ -107,9 +112,9 @@ struct SeedOptions {
 
 struct SeedResult {
     std::vector<Uuid> admin_ids;
-    std::vector<std::array<std::uint8_t, 32>> admin_digests;
+    std::vector<std::array<std::uint8_t, 48>> admin_digests;
     std::vector<Uuid> user_ids;
-    std::vector<std::array<std::uint8_t, 32>> user_digests;
+    std::vector<std::array<std::uint8_t, 48>> user_digests;
     double seed_ms = 0.0;
     double comment_copy_ms = 0.0;
 };
@@ -212,7 +217,7 @@ inline void reset_dataset_tables(pg::PgConnection& db) {
             {
                 pg::PgBinaryCopyWriter w;
                 for (int i = 0; i < opts.num_users; ++i) {
-                    const auto uh = make_digest("user_uh", static_cast<std::uint64_t>(i + 1));
+                    const auto uh = make_user_handle_32("user_uh", static_cast<std::uint64_t>(i + 1));
                     w.begin_row(3);
                     w.field_uuid(res.user_ids[static_cast<std::size_t>(i)]);
                     w.field_i32(i + 1);

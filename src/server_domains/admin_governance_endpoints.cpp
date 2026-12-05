@@ -380,7 +380,7 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
         if (cmd.article_id <= 0 || cmd.source_revision <= 0 || cmd.reason.size() < 8) {
             throw BusinessError(Rejection::Invalid, "Invalid administrator article rollback intent.");
         }
-        auto fp = crypto::Sha256::hash(wire::Aeds::encode_record(cmd));
+        auto fp = crypto::Sha384::hash(wire::Aeds::encode_record(cmd));
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto admin = runtime.require_admin(conn.get(), req, true);
         wire::AdminArticleRollbackReceipt receipt{};
@@ -500,7 +500,7 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
     add_admin_step_up_execute<AdminStepUpAction::DraftArticleRollback, wire::AdminArticleDraftRollbackIntent,
                               wire::limits::MaxAdminArticleDraftRollbackFrameBytes, true>(
         router, runtime, wire::routes::AdminArticleDraftRollbackExecute,
-        [](pg::PgConnection& db, const AuthenticatedActor& admin, const wire::AdminArticleDraftRollbackIntent& cmd, const std::array<std::uint8_t, 32>& fp) {
+        [](pg::PgConnection& db, const AuthenticatedActor& admin, const wire::AdminArticleDraftRollbackIntent& cmd, const std::array<std::uint8_t, 48>& fp) {
             auto arows = db.query_args("SELECT revision, publication_count FROM public.article WHERE id = $1 AND NOT deleted FOR UPDATE", cmd.article_id);
             if (arows.empty() || arows[0][0].as_i64() != cmd.expected_revision) throw BusinessError(Rejection::Conflict, "Article revision changed.");
             auto srows = db.query_args("SELECT title, body FROM public.article_revision WHERE article_id = $1 AND revision = $2", cmd.article_id, cmd.source_revision);
@@ -549,7 +549,7 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
         auto cmd = wire::Aeds::decode_record<wire::AdminArticleTrashRestoreIntent>(
             req.require_aeds_body(wire::limits::AdminArticleTrashRestoreIntentFrameBytes),
             wire::limits::AdminArticleTrashRestoreIntentFrameBytes);
-        auto fp = crypto::Sha256::hash(wire::Aeds::encode_record(cmd));
+        auto fp = crypto::Sha384::hash(wire::Aeds::encode_record(cmd));
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto admin = runtime.require_admin(conn.get(), req, true);
         wire::AdminArticleTrashRestoreReceipt receipt{};
@@ -609,7 +609,7 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
 
     add_admin_step_up_execute<AdminStepUpAction::RestoreDeletedPublication, wire::AdminArticleTrashPublicationIntent, 4096, true>(
         router, runtime, wire::routes::AdminArticleTrashPublicationExecute,
-        [&runtime](pg::PgConnection& db, const AuthenticatedActor& admin, const wire::AdminArticleTrashPublicationIntent& cmd, const std::array<std::uint8_t, 32>& fp) {
+        [&runtime](pg::PgConnection& db, const AuthenticatedActor& admin, const wire::AdminArticleTrashPublicationIntent& cmd, const std::array<std::uint8_t, 48>& fp) {
             auto arows = db.query_args("SELECT revision, publication_count FROM public.article WHERE id = $1 AND deleted AND purged_at IS NULL FOR UPDATE", cmd.article_id);
             if (arows.empty() || arows[0][0].as_i64() != cmd.expected_revision) throw BusinessError(Rejection::Conflict, "Article revision changed.");
             auto srows = db.query_args("SELECT title, body FROM public.article_revision WHERE article_id = $1 AND revision = $2", cmd.article_id, cmd.source_revision);
@@ -730,7 +730,7 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
             auto cmd = wire::Aeds::decode_record<wire::AdminArticleTrashPurgeIntent>(
                 req.require_aeds_body(wire::limits::AdminArticleTrashPurgeIntentFrameBytes),
                 wire::limits::AdminArticleTrashPurgeIntentFrameBytes);
-            auto fp = crypto::Sha256::hash(wire::Aeds::encode_record(cmd));
+            auto fp = crypto::Sha384::hash(wire::Aeds::encode_record(cmd));
             auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
             auto admin = runtime.require_admin(conn.get(), req, false);
             std::vector<std::uint8_t> frame;
@@ -749,7 +749,7 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
             auto cmd = wire::Aeds::decode_record<wire::AdminArticleTrashPurgeIntent>(
                 req.require_aeds_body(wire::limits::AdminArticleTrashPurgeIntentFrameBytes),
                 wire::limits::AdminArticleTrashPurgeIntentFrameBytes);
-            auto fp = crypto::Sha256::hash(wire::Aeds::encode_record(cmd));
+            auto fp = crypto::Sha384::hash(wire::Aeds::encode_record(cmd));
             auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
             auto admin = runtime.require_admin(conn.get(), req, true);
             wire::AdminArticleTrashPurgeReceipt receipt{};
@@ -912,7 +912,7 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
     add_admin_step_up_execute<AdminStepUpAction::ArticleArchive, wire::AdminArticleArchiveIntent,
                               wire::limits::MaxAdminArticleArchiveFrameBytes, true>(
         router, runtime, wire::routes::AdminArticleArchiveExecute,
-        [](pg::PgConnection& db, const AuthenticatedActor& admin, const wire::AdminArticleArchiveIntent& cmd, const std::array<std::uint8_t, 32>& fp) {
+        [](pg::PgConnection& db, const AuthenticatedActor& admin, const wire::AdminArticleArchiveIntent& cmd, const std::array<std::uint8_t, 48>& fp) {
             if (cmd.target_status != 2 && cmd.target_status != 3) throw BusinessError(Rejection::Invalid, "Invalid archive destination.");
             auto arows = db.query_args("SELECT revision, publication_count, title, body FROM public.article WHERE id = $1 AND NOT deleted FOR UPDATE", cmd.article_id);
             if (arows.empty() || arows[0][0].as_i64() != cmd.expected_revision) throw BusinessError(Rejection::Conflict, "Article revision changed.");
@@ -1113,7 +1113,7 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
             r.finish();
             if (id != path_id || id <= 0 || name.empty()) throw BusinessError(Rejection::Invalid, "Invalid taxonomy metadata command.");
 
-            auto fp = crypto::Sha256::hash(raw);
+            auto fp = crypto::Sha384::hash(raw);
             auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
             auto admin = runtime.require_admin(conn.get(), req, true);
             std::int64_t new_rev = 0;
@@ -1142,7 +1142,7 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
                 db.execute_args("INSERT INTO " + cmd_tbl + " (principal_id, request_id, " + id_col +
                     ", revision, old_name, old_description, name, description, changed, fingerprint, session_reference, happened_at) "
                     "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, pg_catalog.clock_timestamp()) ON CONFLICT DO NOTHING",
-                    admin.uuid, req_id, id, new_rev, old_name, old_desc, name, desc, changed, fp, admin.token_sha256);
+                    admin.uuid, req_id, id, new_rev, old_name, old_desc, name, desc, changed, fp, admin.token_digest);
             });
 
             if (changed) {
@@ -1230,11 +1230,11 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
     add_admin_tx<true>(router, runtime, Method::Put, wire::routes::AdminLegacySitePageUpdate,
         [](pg::PgConnection& db, const AuthenticatedActor& admin, const http::Request& req) {
             auto [slug, md] = contracts::decode_page_content_update_frame(req.require_aeds_body(650000));
-            const auto next_d = crypto::Sha256::hash(md);
+            const auto next_d = crypto::Sha384::hash(md);
             auto cur = db.query_args("SELECT revision, COALESCE(markdown, '') FROM public.site_page_content WHERE slug = $1 FOR UPDATE", slug);
             if (cur.empty()) throw BusinessError(Rejection::NotFound, "Unknown site page slug.");
             std::int64_t next_rev = cur[0][0].as_i64() + 1;
-            const auto prev_d = crypto::Sha256::hash(cur[0][1].as_str());
+            const auto prev_d = crypto::Sha384::hash(cur[0][1].as_str());
             using P = pg::PgParam;
             const std::array<P, 3> upd_p = {P::i64(next_rev), P::text(md), P::text(slug)};
             const std::array<P, 5> aud_p = {P::text(slug), P::i64(next_rev), P::uuid(admin.uuid), P::bytea(prev_d), P::bytea(next_d)};
@@ -1453,7 +1453,7 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
         }
         auto src_ev = parse_int<std::int64_t>(req.header(wire::headers::SourceEventId).value_or("")).value_or(unix_ms_now());
         if (src_ev <= 0) throw BusinessError(Rejection::Invalid, "Invalid X-Fsus-Source-Event-Id.");
-        auto fp = crypto::Sha256::hash(raw);
+        auto fp = crypto::Sha384::hash(raw);
 
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto admin = runtime.require_admin(conn.get(), req, true);
@@ -1486,7 +1486,7 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
             db.execute_args("INSERT INTO public.inbox_admin_notice "
                 "(source_event_id, account_id, conversation_id, message_id, principal_id, session_reference, fingerprint, sent_at) "
                 "VALUES ($1, $2, $3, $4, $5, $6, $7, pg_catalog.clock_timestamp())",
-                src_ev, target_acct, conv_id, msg_id, admin.uuid, admin.token_sha256, fp);
+                src_ev, target_acct, conv_id, msg_id, admin.uuid, admin.token_digest, fp);
             (void)append_inbox_event(db, target_acct, 12, conv_id, msg_id);
             db.execute_args("SELECT pg_catalog.pg_notify('fsus_v2_inbox', $1)", target_acct.to_string());
         });
@@ -1531,7 +1531,7 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
                 "ON CONFLICT (conversation_id) DO UPDATE SET "
                 "read_through = GREATEST(public.inbox_admin_read.read_through, EXCLUDED.read_through), "
                 "read_at = EXCLUDED.read_at, principal_id = EXCLUDED.principal_id, session_reference = EXCLUDED.session_reference",
-                *conv_id, read_to, admin.uuid, admin.token_sha256);
+                *conv_id, read_to, admin.uuid, admin.token_digest);
             remaining_unread = db.scalar_args("SELECT COUNT(*)::int FROM public.inbox_message m "
                 "LEFT JOIN public.inbox_admin_read ar ON ar.conversation_id = m.conversation_id "
                 "WHERE m.conversation_id = $1 AND m.sender = 0 AND NOT m.is_internal "

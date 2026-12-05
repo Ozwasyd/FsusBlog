@@ -1,7 +1,11 @@
 import std;
 import fsus.types;
 import fsus.sys;
+import fsus.secure_mem;
 import fsus.crypto;
+import fsus.pqc;
+import fsus.keystore;
+import fsus.tls;
 import fsus.aeds;
 import fsus.pg;
 import fsus.http;
@@ -12,6 +16,8 @@ int main(int argc, char** argv) {
     using namespace fsus;
 
     try {
+        sec::harden_process_memory();
+        (void)pqc::run_power_on_self_tests(false);
         std::string bind_host = sys::getenv_opt("FSUSBLOG_BIND_HOST").value_or("127.0.0.1");
         std::uint16_t bind_port = 5080;
         if (auto p_env = sys::getenv_opt("FSUSBLOG_PORT")) {
@@ -70,7 +76,7 @@ int main(int argc, char** argv) {
         const std::size_t io_threads = parse_size_env("FSUSBLOG_IO_THREADS", 0, 0, 32);
         const std::size_t work_threads = parse_size_env("FSUSBLOG_WORK_THREADS", 0, 0, 128);
 
-        // Native HTTP/3 (QUIC v1 + TLS 1.3) configuration — validated fail-closed before DB connect
+        // Native Full-Chain PQ-TLS 1.3 (TCP HTTPS/h2 + UDP QUIC/HTTP3) — validated fail-closed before DB connect
         const auto tls_cert_path = sys::getenv_opt("FSUSBLOG_TLS_CERT_PATH");
         const auto tls_key_path = sys::getenv_opt("FSUSBLOG_TLS_KEY_PATH");
         const bool has_cert = tls_cert_path && !tls_cert_path->empty();
@@ -78,15 +84,17 @@ int main(int argc, char** argv) {
         if (has_cert != has_key) {
             throw std::runtime_error("FSUSBLOG_TLS_CERT_PATH and FSUSBLOG_TLS_KEY_PATH must both be set.");
         }
-        const bool enable_http3 = parse_bool_env("FSUSBLOG_HTTP3", has_cert && has_key);
+        const bool enable_tcp_tls = has_cert && has_key;
+        const bool enable_http3 = parse_bool_env("FSUSBLOG_HTTP3", enable_tcp_tls);
+        const bool tls_pq_only = parse_bool_env("FSUSBLOG_TLS_PQ_ONLY", false);
         const bool advertise_alt_svc = parse_bool_env("FSUSBLOG_ALT_SVC", true);
         const std::uint16_t http3_port = static_cast<std::uint16_t>(parse_size_env("FSUSBLOG_HTTP3_PORT", 0, 0, 65535));
         std::shared_ptr<const crypto::TlsIdentity> tls_identity;
-        if (enable_http3) {
-            if (!has_cert || !has_key) {
-                throw std::runtime_error(
-                    "FSUSBLOG_HTTP3=1 requires both FSUSBLOG_TLS_CERT_PATH and FSUSBLOG_TLS_KEY_PATH (P-256 or Ed25519).");
-            }
+        if (enable_http3 && (!has_cert || !has_key)) {
+            throw std::runtime_error(
+                "FSUSBLOG_HTTP3=1 requires both FSUSBLOG_TLS_CERT_PATH and FSUSBLOG_TLS_KEY_PATH (ML-DSA-65, P-256, or Ed25519).");
+        }
+        if (enable_tcp_tls) {
             auto read_pem_file = [](const std::string& p, std::size_t cap) -> std::vector<std::uint8_t> {
                 std::ifstream ifs(p, std::ios::binary);
                 if (!ifs) throw std::runtime_error(std::format("Cannot open TLS file: {}", p));
@@ -97,12 +105,15 @@ int main(int argc, char** argv) {
                 return data;
             };
             const auto cert_raw = read_pem_file(*tls_cert_path, 512 * 1024);
-            const auto key_raw = read_pem_file(*tls_key_path, 64 * 1024);
+            const auto key_raw = read_pem_file(*tls_key_path, 128 * 1024);
             const std::string_view cert_pem(reinterpret_cast<const char*>(cert_raw.data()), cert_raw.size());
-            auto loaded = crypto::load_tls_identity_pem(cert_pem, key_raw);
+            keystore::MasterKeyring env_keyring;
+            env_keyring.load_from_environment();
+            auto loaded = tls::load_tls_identity_any(
+                cert_pem, key_raw, env_keyring.has_primary_kek() ? &env_keyring : nullptr);
             if (!loaded) {
                 throw std::runtime_error(
-                    "Failed to parse TLS certificate/key (supported private keys: ECDSA P-256 or Ed25519 PEM/DER).");
+                    "Failed to parse TLS certificate/key (supported private keys: ML-DSA-65, ECDSA P-256, Ed25519 PEM/DER, or EnvelopeV3).");
             }
             tls_identity = std::make_shared<crypto::TlsIdentity>(std::move(*loaded));
         }
@@ -146,6 +157,7 @@ int main(int argc, char** argv) {
         crypto::fill_random(runtime.pow_hmac_key);
         crypto::fill_random(runtime.passkey_state_key);
         crypto::fill_random(runtime.read_ticket_key);
+        runtime.init_security_providers();
 
         // Bind HMAC cursor key before initial snapshot build so pre-encoded Home10/20 & Archive10 cursors are signed
         publications.set_cursor_key(runtime.cursor_key);
@@ -225,6 +237,8 @@ int main(int argc, char** argv) {
 
         pipe_cfg.enable_http2 = enable_http2;
         pipe_cfg.enable_http3 = enable_http3;
+        pipe_cfg.enable_tcp_tls = enable_tcp_tls;
+        pipe_cfg.tls_pq_only = tls_pq_only;
         pipe_cfg.http3_port = http3_port;
         pipe_cfg.tls_identity = tls_identity;
         pipe_cfg.advertise_alt_svc = advertise_alt_svc;

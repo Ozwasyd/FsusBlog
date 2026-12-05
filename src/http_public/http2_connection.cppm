@@ -21,6 +21,7 @@ struct ConnectionConfig {
     bool adaptive_bdp = true;
     http::ServerPressureLevel initial_pressure = http::ServerPressureLevel::Normal;
     std::string alt_svc_header;
+    bool is_tls = false;
 };
 
 // Reactor-owned cleartext HTTP/2 (h2c) connection and stream state machine.
@@ -199,6 +200,7 @@ private:
     std::uint32_t target_conn_window_ = LocalConnRecvWindow;
     http::ServerPressureLevel pressure_ = http::ServerPressureLevel::Normal;
     bool adaptive_bdp_ = true;
+    bool is_tls_ = false;
     std::string alt_svc_header_;
 
     // Opportunistic PING-based BDP estimator state

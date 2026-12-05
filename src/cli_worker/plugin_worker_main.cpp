@@ -1,7 +1,9 @@
 import std;
+import fsus.secure_mem;
 import fsus.js;
 
 int main() {
+    fsus::sec::harden_process_memory();
     constexpr std::size_t kMaxRequestBytes = fsus::js::MaxMarkdownBytes * 2 + fsus::js::MaxSourceBytes * 2 + 4096;
     std::vector<std::uint8_t> stdin_bytes;
     stdin_bytes.reserve(4096);

@@ -136,6 +136,7 @@ Connection::Connection(Config cfg) noexcept
       acked_max_streams_(max_streams_ceiling_),
       pressure_(cfg.initial_pressure),
       adaptive_bdp_(cfg.adaptive_bdp),
+      is_tls_(cfg.is_tls),
       alt_svc_header_(std::move(cfg.alt_svc_header)) {
     advertised_max_streams_ = target_streams_for(pressure_);
     acked_max_streams_ = advertised_max_streams_;
@@ -806,7 +807,9 @@ bool Connection::accept(const FrameView& frame, SinkRef sink, DispatchRef dispat
             if (slot >= streams_.size()) streams_.resize(slot + 1);
             auto& stream = streams_[slot];
             stream.reset_for_reuse();
-            const auto status = http::prepare_h2c_request(headers_, header.end_stream, stream.request, stream.length);
+            const auto status = is_tls_
+                ? http::prepare_h3_request(headers_, header.end_stream, stream.request, stream.length)
+                : http::prepare_h2c_request(headers_, header.end_stream, stream.request, stream.length);
             if (status == http::H2RequestStatus::BodyTooLarge) {
                 stream.reset_for_reuse();
                 return emit_413_and_reject(last_stream_, header.end_stream, sink);

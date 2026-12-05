@@ -289,7 +289,7 @@ class PublicContentAndHttp2E2ETest(unittest.TestCase):
         self.assertEqual(full_reply, receipt(article_id, 4, full_body))
         self.assertEqual(
             s.sql(f"SELECT encode(fingerprint, 'hex') FROM public.article_command WHERE command_id = '{full_key}'"),
-            hashlib.sha256(f"save|{article_id}|3|{title}|{full_body}".encode("utf-8")).hexdigest(),
+            hashlib.sha384(f"save|{article_id}|3|{title}|{full_body}".encode("utf-8")).hexdigest(),
         )
 
         changed = encode_aeds(32771, command(article_id, 3, full_key, full_body + "Different text.\n"))
@@ -324,7 +324,7 @@ class PublicContentAndHttp2E2ETest(unittest.TestCase):
             "GET", f"/api/v2/authoring/draft/{article_id}/revisions/4.aeds?revision=5&map=body-edit", headers=auth,
         )
         self.assertEqual(status, 200, reply)
-        digests = aeds_text(hashlib.sha256(full_body.encode()).hexdigest()) + aeds_text(hashlib.sha256(mapped_body.encode()).hexdigest())
+        digests = aeds_text(hashlib.sha384(full_body.encode()).hexdigest()) + aeds_text(hashlib.sha384(mapped_body.encode()).hexdigest())
         chain = struct.pack("<iqq?", article_id, 5, 4, True) + aeds_text(full_body) + aeds_text(mapped_body)
         self.assertEqual(reply, encode_aeds(33043, chain + struct.pack("<i", 1) + digests + edits))
 
@@ -358,7 +358,7 @@ class PublicContentAndHttp2E2ETest(unittest.TestCase):
             "GET", f"/api/v2/authoring/draft/{article_id}/revisions/5.aeds?revision=6&map=body-insertion", headers=auth,
         )
         self.assertEqual(status, 200, reply)
-        digests = aeds_text(hashlib.sha256(mapped_body.encode()).hexdigest()) + aeds_text(hashlib.sha256(inserted_body.encode()).hexdigest())
+        digests = aeds_text(hashlib.sha384(mapped_body.encode()).hexdigest()) + aeds_text(hashlib.sha384(inserted_body.encode()).hexdigest())
         coords = struct.pack("<iqq?", article_id, 6, 5, True)
         self.assertEqual(reply, encode_aeds(33033, coords + span + digests + aeds_text(mapped_body) + aeds_text(inserted_body)))
 

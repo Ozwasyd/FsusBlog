@@ -8,7 +8,7 @@ FsusBlogV3 enforces strict **online vs. offline database privilege separation**:
 
 ## 1. Pre-Release Schema Lifecycle (`plan` / `apply` / `verify`)
 
-Because FsusBlogV3 is in pre-release development, the authoritative schema lives directly in `sql/01-core.sql` through `sql/05-v1-fusion.sql` (182 core + fusion tables) plus optional `sql/optional/private-media-import-origin.sql` (2 optional tables). All SQL files are embedded into `fsus.resources` by `python3 tools/embed_resources.py`.
+Because FsusBlogV3 is in pre-release development, the authoritative schema lives directly in `sql/01-core.sql` through `sql/05-v1-fusion.sql` (186 core + fusion tables) plus optional `sql/optional/private-media-import-origin.sql` (2 optional tables, 188 total). All SQL files are embedded into `fsus.resources` by `python3 tools/embed_resources.py`.
 
 ### Standard Database Bootstrap
 
@@ -16,7 +16,7 @@ Because FsusBlogV3 is in pre-release development, the authoritative schema lives
 # Use a DDL-capable owner role ONLY for offline CLI bootstrap
 export FSUSBLOG_DB="postgres://fsus_owner:PASSWORD@127.0.0.1:5432/fsusblog_v3"
 
-# 1. Inspect target DB and compute canonical SHA-256 over embedded sql/01..05
+# 1. Inspect target DB and compute canonical SHA-384 over embedded sql/01..05
 ./build/bin/fsusblog-cli plan plan.json
 
 # 2. Apply schema atomically onto an empty public schema (advisory-locked)
@@ -32,9 +32,9 @@ export FSUSBLOG_DB="postgres://fsus_owner:PASSWORD@127.0.0.1:5432/fsusblog_v3"
 ### What `apply` and `verify` Enforce
 
 - **`apply <PLAN.json>`**:
-  1. Verifies `schemaSha256` in `<PLAN.json>` matches the bundled `sql/01..05` SHA-256 and `target.database == current_database()`.
+  1. Verifies `schemaSha384` in `<PLAN.json>` matches the bundled `sql/01..05` SHA-384 and `target.database == current_database()`.
   2. Inside one transaction, acquires `pg_try_advisory_xact_lock(4815262471654073021)` and **refuses** to run if `public` already contains any regular table (`existingTables > 0`).
-  3. Executes embedded `01-core.sql` .. `05-v1-fusion.sql` (**182 tables**), inserts `(true, 1)` into `public.v2_schema`, commits, and runs `pg::verify_current_schema(...)`.
+  3. Executes embedded `01-core.sql` .. `05-v1-fusion.sql` (**186 tables**), inserts `(true, 1)` into `public.v2_schema`, commits, and runs `pg::verify_current_schema(...)`.
 - **`verify`** (and `fsusblog-server` startup admission):
   - Opens a `REPEATABLE READ READ ONLY` transaction with `SET LOCAL search_path TO pg_catalog`.
   - Requires `session_replication_role = 'origin'`, no `fsus_legacy_candidate` namespace, every expected persistent table present (respecting `SchemaAdmission` flags), zero user triggers/rules/RLS/table inheritance, `public.v2_schema` singleton `version = 1`, `article_revision.author_summary` column present, and inspects `private_media` WebP CHECK constraint (`format <= 3`).
@@ -53,7 +53,7 @@ export FSUSBLOG_DB="postgres://fsus_owner:PASSWORD@127.0.0.1:5432/fsusblog_v3"
 
 `fsusblog-cli backup measure [--hold-snapshot]` executes inside a read-only `REPEATABLE READ` transaction and reports:
 - `databaseBytes`, `tableCount`, `liveArticles`, `activePublications`, `privateMediaBytes`, `diskMediaFiles`, `diskMediaBytes`
-- Per-table deterministic row count and SHA-256 (`SELECT t::text FROM public."<t>" t ORDER BY 1 ASC`) for all non-empty tables, rolled up into `manifestSha256`
+- Per-table deterministic row count and SHA-384 (`SELECT t::text FROM public."<t>" t ORDER BY 1 ASC`) for all non-empty tables, rolled up into `manifestSha384`
 - Optional `snapshotId` via `pg_export_snapshot()` when `--hold-snapshot` is passed
 
 Always archive `FSUSBLOG_PRIVATE_MEDIA_ROOT`, `FSUSBLOG_PUBLIC_MEDIA_ROOT`, `FSUSBLOG_CHECKPOINT_ARCHIVE_PATH`, `FSUSBLOG_APPEARANCE_ROOT`, and your `0600` signing key + `init-secrets` file alongside the PostgreSQL dump (keeping secrets in a separate encrypted secret store).
@@ -73,7 +73,7 @@ export FSUSBLOG_DB="$TARGET_FSUSBLOG_DB"
 ./build/bin/fsusblog-cli publication-canonical verify
 ./build/bin/fsusblog-cli publication-transparency verify
 ./build/bin/fsusblog-cli article-public-media verify   # or 'rebuild' to restore from private media
-./build/bin/fsusblog-cli backup measure                # compare manifestSha256 against backup manifest.json
+./build/bin/fsusblog-cli backup measure                # compare manifestSha384 against backup manifest.json
 ```
 
 ## 3. Legacy V1 Data Migration (`migrate-legacy`)
@@ -122,5 +122,5 @@ All imported articles are owned by the earliest enabled administrator in `public
 ## 4. Related References
 
 - Complete CLI command catalog: [CLI Reference](reference/cli.md)
-- Complete 184-table schema catalog: [Schema Reference](reference/schema.md)
+- Complete 188-table schema catalog: [Schema Reference](reference/schema.md)
 - Release and backup scripts: [Production Deployment Guide](../deploy/README.md)

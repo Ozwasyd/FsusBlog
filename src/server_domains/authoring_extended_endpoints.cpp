@@ -454,9 +454,9 @@ void index_article_author_text(
     std::string_view title,
     std::string_view body,
     std::string_view summary) {
-    auto t_dig = crypto::Sha256::hash(title);
-    auto b_dig = crypto::Sha256::hash(body);
-    auto s_dig = crypto::Sha256::hash(summary);
+    auto t_dig = crypto::Sha384::hash(title);
+    auto b_dig = crypto::Sha384::hash(body);
+    auto s_dig = crypto::Sha384::hash(summary);
 
     db.execute_args("INSERT INTO public.author_text_document "
         "(owner_id, article_id, revision, profile, title_digest, body_digest, summary_digest) "
@@ -561,7 +561,7 @@ void run_author_text_rebuild_tick(ServerRuntimeContext& runtime) {
                     for (const auto& v : vals.rows) {
                         std::int32_t aid = v[0].as_i32();
                         std::string raw_txt = v[3].as_str();
-                        auto sdig = crypto::Sha256::hash(raw_txt);
+                        auto sdig = crypto::Sha384::hash(raw_txt);
                         db.execute_args("INSERT INTO public.author_text_property_document "
                             "(owner_id, definition_id, article_id, definition_revision, value_revision, source_digest) "
                             "VALUES ($1, $2, $3, $4, $5, $6) "
@@ -604,7 +604,7 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
         if (cmd.id <= 0 || cmd.expected_revision <= 0 || cmd.idempotency_key.is_empty()) {
             throw BusinessError(Rejection::Invalid, "Invalid article schedule command.");
         }
-        auto fp = crypto::Sha256::hash(std::format("schedule|{}|{}|{}", cmd.id, cmd.expected_revision, cmd.due_unix_ms));
+        auto fp = crypto::Sha384::hash(std::format("schedule|{}|{}|{}", cmd.id, cmd.expected_revision, cmd.due_unix_ms));
 
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto admin = runtime.require_admin(conn.get(), req, false);
@@ -697,7 +697,7 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
             CanvasEdgeModel e{cmd.edge_id, 1, n1.id, n2.id, 0, std::nullopt};
             upsert_canvas_edge(db, cmd.canvas_id, e);
 
-            auto fp = crypto::Sha256::hash(std::format("canvas-create|{}", cmd.canvas_id.to_string()));
+            auto fp = crypto::Sha384::hash(std::format("canvas-create|{}", cmd.canvas_id.to_string()));
             db.execute_args("INSERT INTO public.canvas_document_event "
                 "(canvas_id, revision, actor_id, command_id, command_kind, fingerprint, title, "
                 " viewport_x, viewport_y, viewport_zoom, deleted, node_count, edge_count, touched_at) "
@@ -743,7 +743,7 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
                 throw BusinessError(Rejection::Invalid, "Invalid insertion offset.");
             }
             std::string inserted = std::format("[{}](/article/{})", trows[0][1].as_str(), target_id);
-            auto ins_dig = crypto::Sha256::hash(inserted);
+            auto ins_dig = crypto::Sha384::hash(inserted);
             Uuid plan_id = crypto::make_uuid_v4();
             const std::int64_t exp_ms = unix_ms_now() + 5 * 60 * 1000LL;
 
@@ -759,7 +759,7 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
                 cmd.target_revision,
                 cmd.source_offset,
                 ins_dig,
-                admin.token_sha256,
+                admin.token_digest,
                 admin.generation,
                 pg::PgTimestamptz{exp_ms});
 
@@ -779,7 +779,7 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
 
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
             std::array<pg::PgParam, 3> p = {
-                pg::PgParam::uuid(cmd.plan_id), pg::PgParam::bytea(admin.token_sha256), pg::PgParam::i64(admin.generation)
+                pg::PgParam::uuid(cmd.plan_id), pg::PgParam::bytea(admin.token_digest), pg::PgParam::i64(admin.generation)
             };
             auto rows = db.query(
                 "SELECT p.canvas_id, p.edge_id, p.canvas_revision, p.host_revision, p.target_revision, "
@@ -868,7 +868,7 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
         }
         r.finish();
 
-        auto fp = crypto::Sha256::hash(body);
+        auto fp = crypto::Sha384::hash(body);
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto admin = runtime.require_admin(conn.get(), req, false);
 
@@ -977,7 +977,7 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
                     auto target_edit_rev = prows[0][0].as_i64();
                     auto snap_bytes = prows[0][1].as_bytes();
                     apply_canvas_snapshot(db, canvas_id, snap_bytes, title, vx, vy, vz, deleted, ncnt, ecnt);
-                    auto bdig = crypto::Sha256::hash(before_snap);
+                    auto bdig = crypto::Sha384::hash(before_snap);
                     auto& hp = param_arena.emplace_back(std::vector<pg::PgParam>{
                         pg::PgParam::uuid(canvas_id), pg::PgParam::i64(target_edit_rev),
                         pg::PgParam::boolean(!want_undone), pg::PgParam::i64(next_rev),
@@ -1039,7 +1039,7 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
             });
             std::array<pg::PgParam, 5> pp{};
             if (action == 1 && !before_snap.empty()) {
-                auto bdig = crypto::Sha256::hash(before_snap);
+                auto bdig = crypto::Sha384::hash(before_snap);
                 pp = {
                     pg::PgParam::uuid(canvas_id), pg::PgParam::i64(next_rev), pg::PgParam::i64(next_rev),
                     pg::PgParam::bytea(before_snap), pg::PgParam::bytea(bdig),
@@ -1290,7 +1290,7 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
         auto bundle = wire::Aeds::decode(
             req.require_aeds_body(wire::limits::CanvasBundleBytes + wire::Aeds::HeaderSize),
             wire::FrameType::CanvasBundleIntake);
-        std::string dig = to_lower_hex(crypto::Sha256::hash(bundle));
+        std::string dig = to_lower_hex(crypto::Sha384::hash(bundle));
         auto doc = parse_canvas_bundle_json(bundle);
         if (!doc || !doc->is_object()) throw BusinessError(Rejection::Invalid, "Corrupt canvas bundle manifest.");
         std::int64_t srev = doc->find("sourceRevision") ? std::max<std::int64_t>(1, doc->find("sourceRevision")->as_i64(1)) : 1;
@@ -1316,7 +1316,7 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
             edge_count = static_cast<std::int32_t>(je->as_array().size());
         }
         wire::Writer w;
-        w.text(dig, 64).i64(srev).text(title, wire::limits::TitleBytes)
+        w.text(dig, 96).i64(srev).text(title, wire::limits::TitleBytes)
          .i32(node_count).i32(edge_count)
          .i32(static_cast<std::int32_t>(refs.size()));
         for (const auto& rf : refs) {
@@ -1333,7 +1333,7 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
             wire::FrameType::CanvasBundleExecute));
         Uuid canvas_id = r.uuid();
         Uuid command_id = r.uuid();
-        std::string expected_dig = r.text(64);
+        std::string expected_dig = r.text(96);
         std::int32_t map_cnt = r.i32();
         std::unordered_map<std::int32_t, std::pair<std::int32_t, std::int64_t>> mappings;
         for (std::int32_t i = 0; i < map_cnt; ++i) {
@@ -1345,7 +1345,7 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
         auto bundle = r.bytes(wire::limits::CanvasBundleBytes);
         r.finish();
 
-        if (to_lower_hex(crypto::Sha256::hash(bundle)) != expected_dig) {
+        if (to_lower_hex(crypto::Sha384::hash(bundle)) != expected_dig) {
             throw BusinessError(Rejection::Invalid, "Canvas bundle digest mismatch.");
         }
         auto doc = parse_canvas_bundle_json(bundle);
@@ -1406,7 +1406,7 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
                     ++ecnt;
                 }
             }
-            auto fp = crypto::Sha256::hash(bundle);
+            auto fp = crypto::Sha384::hash(bundle);
             auto ts = db.scalar_args("INSERT INTO public.canvas_document_event "
                 "(canvas_id, revision, actor_id, command_id, command_kind, fingerprint, title, "
                 " viewport_x, viewport_y, viewport_zoom, deleted, node_count, edge_count, touched_at) "
@@ -1592,7 +1592,7 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
                 shape.emplace_back("options", std::move(oa));
             }
             std::string shape_str = json::stringify(json::Value(std::move(shape)));
-            std::string dig = to_lower_hex(crypto::Sha256::hash(shape_str));
+            std::string dig = to_lower_hex(crypto::Sha384::hash(shape_str));
             db.execute_args("INSERT INTO public.property_definition (owner_id, id, machine_key, revision, digest, shape) "
                 "VALUES ($1, $2, $3, 1, $4, $5::jsonb)",
                 owner_id, id, mkey, dig, shape_str);
@@ -1608,7 +1608,7 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
                 patch.emplace_back("deprecated", false);
             }
             std::string patch_str = json::stringify(json::Value(std::move(patch)));
-            std::string dig = to_lower_hex(crypto::Sha256::hash(std::format("{}:{}:{}", id.to_string(), expected_drev + 1, patch_str)));
+            std::string dig = to_lower_hex(crypto::Sha384::hash(std::format("{}:{}:{}", id.to_string(), expected_drev + 1, patch_str)));
             auto dr = db.scalar_args("UPDATE public.property_definition SET revision = revision + 1, digest = $4, shape = shape || $5::jsonb "
                 "WHERE owner_id = $1 AND id = $2 AND revision = $3 RETURNING revision",
                 owner_id, id, expected_drev, dig, patch_str);
@@ -1822,7 +1822,7 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto admin = runtime.require_admin(conn.get(), req, false);
         wire::PropertyCommandReceipt out{};
-        auto fp = crypto::Sha256::hash(wire::Aeds::encode_record(cmd));
+        auto fp = crypto::Sha384::hash(wire::Aeds::encode_record(cmd));
 
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
             ensure_property_schema(db, admin.uuid);
@@ -2031,7 +2031,7 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
     auto encode_prop_cursor48 = [&runtime](std::int32_t last_id) {
         std::array<std::uint8_t, 36> raw{};
         write_i32_le(raw.data(), last_id);
-        auto mac = crypto::hmac_sha256(runtime.cursor_key, std::span<const std::uint8_t>(raw.data(), 4));
+        auto mac = crypto::hmac_sha384(runtime.cursor_key, std::span<const std::uint8_t>(raw.data(), 4));
         std::memcpy(raw.data() + 4, mac.data(), 32);
         return base64url_encode(raw); // 36B -> exact 48 chars
     };
@@ -2040,8 +2040,8 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
         if (cur.size() == wire::limits::PropertyQueryCursorChars) {
             auto raw = base64url_decode(cur);
             if (!raw || raw->size() != 36) throw BusinessError(Rejection::Invalid, "Invalid property query cursor.");
-            auto mac = crypto::hmac_sha256(runtime.cursor_key, std::span<const std::uint8_t>(raw->data(), 4));
-            if (!crypto::fixed_time_equals(std::span<const std::uint8_t>(raw->data() + 4, 32), mac)) {
+            auto mac = crypto::hmac_sha384(runtime.cursor_key, std::span<const std::uint8_t>(raw->data(), 4));
+            if (!crypto::fixed_time_equals(std::span<const std::uint8_t>(raw->data() + 4, 32), std::span<const std::uint8_t>(mac.data(), 32))) {
                 throw BusinessError(Rejection::Invalid, "Invalid property query cursor.");
             }
             return read_i32_le(raw->data());
@@ -2165,7 +2165,7 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
         r.finish();
 
         if (action < 1 || action > 3 || req_id.is_empty()) throw BusinessError(Rejection::Invalid, "Invalid saved view command.");
-        auto fp = crypto::Sha256::hash(raw);
+        auto fp = crypto::Sha384::hash(raw);
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto admin = runtime.require_admin(conn.get(), req, false);
         wire::Writer out_w;
@@ -2193,7 +2193,7 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
             Uuid vid = view_id.is_empty() ? crypto::make_uuid_v4() : view_id;
             std::string nkey = normalize_key(name);
             auto nkey_bytes = to_bytes(nkey);
-            auto ddig = crypto::Sha256::hash(def_bytes);
+            auto ddig = crypto::Sha384::hash(def_bytes);
             std::int64_t next_vrev = 1;
             bool retired = (action == 3);
 
@@ -2327,7 +2327,7 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
         r.finish();
         if (action < 4 || action > 8) throw BusinessError(Rejection::Invalid, "Invalid saved view placement action.");
 
-        auto fp = crypto::Sha256::hash(raw);
+        auto fp = crypto::Sha384::hash(raw);
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto admin = runtime.require_admin(conn.get(), req, false);
         wire::Writer out_w;
@@ -2538,8 +2538,8 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
             if (cur_q->size() == wire::limits::AuthorRecentOpenCursorChars) {
                 auto raw = base64url_decode(*cur_q);
                 if (!raw || raw->size() != 48) throw BusinessError(Rejection::Invalid, "Invalid recent opens cursor.");
-                auto mac = crypto::hmac_sha256(runtime.cursor_key, std::span<const std::uint8_t>(raw->data(), 16));
-                if (!crypto::fixed_time_equals(std::span<const std::uint8_t>(raw->data() + 16, 32), mac)) {
+                auto mac = crypto::hmac_sha384(runtime.cursor_key, std::span<const std::uint8_t>(raw->data(), 16));
+                if (!crypto::fixed_time_equals(std::span<const std::uint8_t>(raw->data() + 16, 32), std::span<const std::uint8_t>(mac.data(), 32))) {
                     throw BusinessError(Rejection::Invalid, "Invalid recent opens cursor.");
                 }
                 before_seq = read_i64_le(raw->data());
@@ -2566,7 +2566,7 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
             std::array<std::uint8_t, 48> raw{};
             write_i64_le(raw.data() + 0, rows[cnt - 1][2].as_i64());
             write_i64_le(raw.data() + 8, col_rev);
-            auto mac = crypto::hmac_sha256(runtime.cursor_key, std::span<const std::uint8_t>(raw.data(), 16));
+            auto mac = crypto::hmac_sha384(runtime.cursor_key, std::span<const std::uint8_t>(raw.data(), 16));
             std::memcpy(raw.data() + 16, mac.data(), 32);
             next_cur = base64url_encode(raw); // 48B -> exact 64 base64url chars
         }
@@ -2780,15 +2780,15 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
             std::int32_t hl_start = 0, hl_end = 0;
             std::int32_t src_start = 0, src_end = 0;
             std::int32_t src_bstart = 0, src_bend = 0;
-            std::array<std::uint8_t, 32> src_digest{};
+            std::array<std::uint8_t, 48> src_digest{};
         };
 
         std::string pat = query.empty() ? "" : ("%" + escape_sql_like(query) + "%");
         std::int32_t after_id = 0;
         if (!cursor.empty()) {
             if (auto b = base64url_decode(cursor); b && b->size() == 36) {
-                auto mac = crypto::hmac_sha256(runtime.cursor_key, std::span<const std::uint8_t>(b->data(), 4));
-                if (crypto::fixed_time_equals(std::span<const std::uint8_t>(b->data() + 4, 32), mac)) {
+                auto mac = crypto::hmac_sha384(runtime.cursor_key, std::span<const std::uint8_t>(b->data(), 4));
+                if (crypto::fixed_time_equals(std::span<const std::uint8_t>(b->data() + 4, 32), std::span<const std::uint8_t>(mac.data(), 32))) {
                     after_id = read_i32_le(b->data());
                 }
             } else {
@@ -2875,7 +2875,7 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
             m.src_end = m.src_start + match_u16;
             m.hl_start = utf16_len_of(src.substr(win_start, byte_pos - win_start));
             m.hl_end = m.hl_start + match_u16;
-            m.src_digest = crypto::Sha256::hash(src);
+            m.src_digest = crypto::Sha384::hash(src);
             return m;
         };
 
@@ -2955,7 +2955,7 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
         if (has_more && !page_rows.empty()) {
             std::array<std::uint8_t, 36> cur_raw{};
             write_i32_le(cur_raw.data(), page_rows.back().id);
-            auto mac = crypto::hmac_sha256(runtime.cursor_key, std::span<const std::uint8_t>(cur_raw.data(), 4));
+            auto mac = crypto::hmac_sha384(runtime.cursor_key, std::span<const std::uint8_t>(cur_raw.data(), 4));
             std::memcpy(cur_raw.data() + 4, mac.data(), 32);
             next_cursor = base64url_encode(cur_raw);
         }

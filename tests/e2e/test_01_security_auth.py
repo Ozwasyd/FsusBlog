@@ -89,7 +89,7 @@ class SecurityAndAuthE2ETest(unittest.TestCase):
         st, hdrs, _, _ = s.req("GET", "/api/v2/admin/identity/session.aeds", headers={"Cookie": cookie_header(admin_jar)})
         self.assertEqual(st, 200)
         perm_sess = hdrs["x-fsus-admin-permission-session"]
-        self.assertEqual(len(perm_sess), 64)
+        self.assertEqual(len(perm_sess), 96)
         s.auth_hdrs = {**s.base_mut, "Cookie": cookie_header(admin_jar), "X-Fsus-Admin-Permission-Session": perm_sess}
 
         # Anonymous media list denied; authenticated allowed

@@ -44,6 +44,7 @@ def cmd_static(args: argparse.Namespace) -> int:
         ("Wire schema & C++ generation parity", [sys.executable, str(REPO_ROOT / "tools" / "generate_wire.py"), "--check"]),
         ("Embedded resources parity", [sys.executable, str(REPO_ROOT / "tools" / "embed_resources.py"), "--check"]),
         ("Web Wasm module parity", [sys.executable, str(REPO_ROOT / "tools" / "generate_web_wasm.py"), "--check"]),
+        ("Web PQC Wasm module parity", [sys.executable, str(REPO_ROOT / "tools" / "build_wasm.py"), "--check"]),
         (
             "Test support unit tests",
             [sys.executable, "-m", "unittest", "discover", "-s", "tests/support", "-p", "test_*.py", "-v"],
@@ -121,13 +122,13 @@ def cmd_e2e(args: argparse.Namespace, *, tier_override: str | None = None, defau
     junit_dir = pathlib.Path(args.junit) if getattr(args, "junit", None) else None
 
     ensure_binaries(
-        ["fsusblog-server", "fsusblog-cli", "fsusblog-plugin-worker"],
-        targets=["prod"],
+        ["fsusblog-server", "fsusblog-cli", "fsusblog-plugin-worker", "fsusblog-test-pg"],
+        targets=["prod", "pg-tests"],
         no_build=getattr(args, "no_build", False),
         clean=getattr(args, "clean", False),
         no_lto=no_lto,
         jobs=getattr(args, "jobs", None),
-        source_roots=[REPO_ROOT / "src"],
+        source_roots=[REPO_ROOT / "src", REPO_ROOT / "tests" / "native"],
     )
 
     if not _has_dir_files("tests/e2e", "test_*.py"):

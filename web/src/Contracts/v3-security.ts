@@ -1,3 +1,4 @@
+import { solvePowSha384BatchWasm } from './pq-crypto.generated.ts';
 import { v3Request } from './v3-transport.ts';
 import { solvePowBatchWasm } from './wasm-accel.ts';
 
@@ -64,14 +65,14 @@ export type V3AuditEntry = Readonly<{
   targetId: string;
   outcome: string;
   detailJson: string;
-  entrySha256: string;
+  entrySha384: string;
   occurredAtUtc: string;
 }>;
 
 export type V3AuditSummary = Readonly<{
   totalEntries: number;
   latestSeq: number;
-  tipSha256: string;
+  tipSha384: string;
   latestCheckpointId: number;
 }>;
 
@@ -81,10 +82,11 @@ export type V3AuditVerifyResult = Readonly<{
   hmacValid: boolean;
   checkedCount: number;
   brokenAtSeq: number;
-  tipSha256: string;
+  tipSha384: string;
 }>;
 
 export type V3ChallengeProvider =
+  | 'pow_sha384'
   | 'pow_sha256'
   | 'pospace_argon2id_v1'
   | 'human_read_proof_v1'
@@ -140,6 +142,57 @@ const V3_POW_MAX_NONCES = 5_000_000;
 const V3_POW_WASM_BATCH = 16_384;
 const V3_POW_WORKER_TIMEOUT_MS = 60_000;
 
+export async function solveV3PowSha384(
+  salt: string,
+  difficulty: number,
+  signal?: AbortSignal,
+): Promise<string> {
+  signal?.throwIfAborted();
+  if (difficulty <= 0) return '0';
+
+  const prefix = `${salt}:`;
+  if (typeof Worker === 'function') {
+    try {
+      const { solvePowInWorker } = await import('./pow.ts');
+      return await solvePowInWorker(
+        { prefix, suffix: '', difficulty, algorithm: 'sha384', maxNonces: V3_POW_MAX_NONCES, timeoutMs: V3_POW_WORKER_TIMEOUT_MS },
+        V3_POW_WORKER_TIMEOUT_MS,
+        signal,
+      );
+    } catch (error) {
+      if (signal?.aborted) throw error;
+      if (error instanceof Error &&
+          (error.message === 'The security challenge could not be solved' ||
+           error.message === 'The security challenge timed out')) {
+        throw new Error('PoW search budget exceeded');
+      }
+    }
+  }
+
+  const prefixBytes = powEncoder.encode(prefix);
+  let startNonce = 0;
+  for (let batch = 0; startNonce < V3_POW_MAX_NONCES; batch++, startNonce += V3_POW_WASM_BATCH) {
+    signal?.throwIfAborted();
+    const count = Math.min(V3_POW_WASM_BATCH, V3_POW_MAX_NONCES - startNonce);
+    const found = await solvePowSha384BatchWasm(prefixBytes, emptyPowSuffix, startNonce, count, difficulty);
+    if (found === null) break;
+    if (found >= 0) return String(found);
+    if ((batch & 3) === 3) await new Promise<void>(resolve => setTimeout(resolve, 0));
+  }
+
+  for (let nonce = startNonce; nonce < V3_POW_MAX_NONCES; nonce++) {
+    if (nonce % 512 === 0) {
+      signal?.throwIfAborted();
+      if (nonce > startNonce) await new Promise<void>(resolve => setTimeout(resolve, 0));
+    }
+    const digest = new Uint8Array(
+      await crypto.subtle.digest('SHA-384', powEncoder.encode(`${prefix}${nonce}`)),
+    );
+    if (leadingZeroBits(digest) >= difficulty) return String(nonce);
+  }
+  throw new Error('PoW search budget exceeded');
+}
+
 export async function solveV3PowSha256(
   salt: string,
   difficulty: number,
@@ -153,7 +206,7 @@ export async function solveV3PowSha256(
     try {
       const { solvePowInWorker } = await import('./pow.ts');
       return await solvePowInWorker(
-        { prefix, suffix: '', difficulty, maxNonces: V3_POW_MAX_NONCES, timeoutMs: V3_POW_WORKER_TIMEOUT_MS },
+        { prefix, suffix: '', difficulty, algorithm: 'sha256', maxNonces: V3_POW_MAX_NONCES, timeoutMs: V3_POW_WORKER_TIMEOUT_MS },
         V3_POW_WORKER_TIMEOUT_MS,
         signal,
       );
@@ -304,5 +357,5 @@ export const v3SecurityApi = {
   verifyAuditChain: (seq: number, signal?: AbortSignal) =>
     v3Request<V3AuditVerifyResult>('GET', `/api/binary/author/audit/${seq}/verify`, undefined, { signal }),
   createAuditCheckpoint: (signal?: AbortSignal) =>
-    v3Request<{ checkpointId: number; seqTo: number; tipSha256: string }>('POST', '/api/binary/author/audit/checkpoint', {}, { signal }),
+    v3Request<{ checkpointId: number; seqTo: number; tipSha384: string }>('POST', '/api/binary/author/audit/checkpoint', {}, { signal }),
 };

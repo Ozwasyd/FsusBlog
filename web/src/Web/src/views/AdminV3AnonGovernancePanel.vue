@@ -122,7 +122,7 @@ onMounted(() => { void loadAll() })
 
       <FsusSkeleton v-if="loading && !status" :rows="2" animated />
       <FsusKeyValueGrid v-else-if="status" v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes">
-        <FsusKeyValueItem label="Blind Issuer Key"><code>{{ status.activeKeyId }}</code></FsusKeyValueItem>
+        <FsusKeyValueItem label="PQ Issuer Key (ML-DSA-65)"><code>{{ status.activeKeyId }}</code></FsusKeyValueItem>
         <FsusKeyValueItem label="Nullifiers Total" :value="String(status.nullifierTotal)" />
         <FsusKeyValueItem label="Nullifiers Blocked" :value="String(status.nullifierBlocked)" />
         <FsusKeyValueItem label="Revocation Accumulator" :value="`v${status.revocationVersion}`" />
@@ -131,8 +131,8 @@ onMounted(() => { void loadAll() })
       <div class="v3-two-col">
         <form class="v3-form" @submit.prevent="blockNullifier(blockForm.nullifierHash, Number(blockForm.epoch) || 1, blockForm.reason)">
           <div class="v3-field">
-            <label for="v3-block-nul">Nullifier SHA-256 Hex</label>
-            <FsusInput id="v3-block-nul" :model-value="blockForm.nullifierHash" @update:model-value="v => blockForm.nullifierHash = String(v)"  v-bind="{ minlength: '32', required: true }" />
+            <label for="v3-block-nul">Nullifier SHA-384 Hex</label>
+            <FsusInput id="v3-block-nul" :model-value="blockForm.nullifierHash" @update:model-value="v => blockForm.nullifierHash = String(v)"  v-bind="{ minlength: '96', required: true }" />
           </div>
           <div class="v3-field-grid">
             <div class="v3-field">

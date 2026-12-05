@@ -77,6 +77,14 @@ private:
 
 } // namespace wire_detail
 
+enum class PgSslMode : std::uint8_t {
+    Disable = 0,
+    Prefer = 1,
+    Require = 2,
+    VerifyCa = 3,
+    VerifyFull = 4,
+};
+
 struct PgConnectionConfig {
     std::string host = "127.0.0.1";
     std::uint16_t port = 5432;
@@ -87,6 +95,10 @@ struct PgConnectionConfig {
     std::string application_name = "fsusblog-v3";
     int connect_timeout_ms = 5000;
     int command_timeout_ms = 15000;
+    PgSslMode ssl_mode = PgSslMode::VerifyFull; // Fail-closed default for all TCP connections!
+    bool ssl_mode_explicit = false;
+    std::string ssl_root_cert;
+    bool ssl_pq_only = false;
 
     [[nodiscard]] static PgConnectionConfig parse(std::string_view conn_str);
 };
@@ -100,11 +112,11 @@ struct PgUnixMs {
     constexpr operator std::int64_t() const noexcept { return value; }
 };
 
-// Small-Buffer-Optimized (32-byte inline SBO) + zero-copy borrowed-span PostgreSQL parameter:
-// zero heap allocs for bool/i16/i32/i64/f64/uuid/timestamptz/SHA-256 digests/short text,
+// Small-Buffer-Optimized (48-byte inline SBO) + zero-copy borrowed-span PostgreSQL parameter:
+// zero heap allocs for bool/i16/i32/i64/f64/uuid/timestamptz/SHA-384 digests/short text,
 // AND zero heap allocs/double-copies for synchronous borrowed text/jsonb/bytea bindings.
 struct PgParam {
-    static constexpr std::size_t InlineCap = 32;
+    static constexpr std::size_t InlineCap = 48;
 
     std::uint32_t type_oid = 0;
     bool is_null = true;
@@ -547,6 +559,10 @@ public:
     [[nodiscard]] std::int32_t backend_pid() const noexcept;
     [[nodiscard]] std::int32_t secret_key() const noexcept;
     [[nodiscard]] bool is_healthy() const noexcept;
+    [[nodiscard]] bool is_tls_active() const noexcept;
+    [[nodiscard]] bool tls_is_pq_kex() const noexcept;
+    [[nodiscard]] std::string_view tls_group_name() const noexcept;
+    [[nodiscard]] bool used_scram_channel_binding() const noexcept;
     [[nodiscard]] bool in_transaction() const noexcept;
     void set_command_timeout_ms(int timeout_ms);
     void shrink_idle_buffers() noexcept;

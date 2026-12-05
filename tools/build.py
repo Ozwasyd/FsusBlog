@@ -133,7 +133,8 @@ def main() -> int:
     ap.add_argument('--pcm-only', action='store_true', help='Only generate sources and precompile .cppm -> .pcm')
     ap.add_argument('--clean', action='store_true', help='Clean build directory before building')
     ap.add_argument('--no-lto', action='store_true', help='Disable ThinLTO for faster debug/incremental link')
-    ap.add_argument('--native', action='store_true', help='Enable -march=native/-mcpu=native tuning')
+    ap.add_argument('--native', action='store_true', default=True, help='Enable -march=native/-mcpu=native tuning (default)')
+    ap.add_argument('--portable', action='store_true', help='Disable native tuning and build portable baseline ISA')
     ap.add_argument('--pgo-gen', action='store_true', help='Build with PGO profile generation (-fprofile-instr-generate)')
     ap.add_argument('--pgo-use', type=str, default='', help='Build with PGO profile data (-fprofile-instr-use=...)')
     ap.add_argument('--selftest', action='store_true', help='Also build modular tests/native/ -> build/bin/fsusblog-test-native')
@@ -173,8 +174,8 @@ def main() -> int:
     pcm_obj_flags = ['-std=c++23', '-O3', '-fomit-frame-pointer']
     link_opt_flags = []
     if sys.platform.startswith('linux'):
-        cxxflags.extend(['-stdlib=libc++', '-pthread'])
-        pcm_obj_flags.append('-pthread')
+        cxxflags.extend(['-stdlib=libc++', '-pthread', '-fPIC'])
+        pcm_obj_flags.extend(['-pthread', '-fPIC'])
         link_opt_flags.extend(['-stdlib=libc++', '-pthread'])
         # LLVM 19 libc++ gates std::jthread behind -fexperimental-library; LLVM 20+ enables it by default
         ver_out = subprocess.run([clang, '--version'], capture_output=True, text=True).stdout
@@ -183,8 +184,22 @@ def main() -> int:
             cxxflags.append('-fexperimental-library')
             link_opt_flags.append('-fexperimental-library')
     mach = platform.machine().lower()
-    if args.native:
-        arch_flags = ['-mcpu=native'] if mach in ('arm64', 'aarch64') else ['-march=native']
+    use_native = args.native and not args.portable
+    if use_native:
+        if mach in ('arm64', 'aarch64'):
+            arch_flags = ['-mcpu=native']
+            if sys.platform == 'darwin':
+                probe = subprocess.run(
+                    [clang, '-mcpu=native', '-dM', '-E', '-x', 'c', '/dev/null'],
+                    capture_output=True, text=True,
+                )
+                if probe.returncode == 0 and '__ARM_FEATURE_CRYPTO' not in probe.stdout:
+                    # Virtualized Apple Silicon runners can degrade -mcpu=native to generic ARMv8.0.
+                    arch_flags = ['-mcpu=apple-m1']
+        else:
+            arch_flags = ['-march=native']
+            if sys.platform.startswith('linux'):
+                arch_flags.append('-fno-plt')
     elif mach in ('arm64', 'aarch64'):
         arch_flags = ['-march=armv8-a+crc+crypto']
     elif mach in ('x86_64', 'amd64'):
@@ -195,6 +210,10 @@ def main() -> int:
         arch_flags = []
     cxxflags.extend(arch_flags)
     pcm_obj_flags.extend(arch_flags)
+    asmflags = [*arch_flags]
+    if sys.platform.startswith('linux'):
+        asmflags.append('-fPIC')
+        link_opt_flags.append('-ldl')
 
     # ThinLTO + optional PGO for cross-module inlining across C++23 named modules
     if not args.no_lto and not args.pcm_only:
@@ -292,13 +311,30 @@ def main() -> int:
                 pcm_obj_jobs.append(([clang, *pcm_obj_flags, *test_module_flags, '-c', str(pcm_file), '-o', str(obj_file)], f'test-pcm.o {mname}'))
             test_pcm_objs.append(obj_file)
 
-    # 3. Compile production implementation .cpp files under src/
+    # 3. Compile production implementation .cpp files and hand-written .S assembly kernels under src/
     cpp_files = sorted((repo / 'src').rglob('*.cpp'))
     lib_objs: list[pathlib.Path] = []
     entry_mains: dict[str, pathlib.Path] = {}
     compile_jobs = list(pcm_obj_jobs)
 
+    asm_arch_dir = 'arm64' if mach in ('arm64', 'aarch64') else ('x86_64' if mach in ('x86_64', 'amd64') else '')
+    if asm_arch_dir:
+        asm_root = repo / 'src' / 'core' / 'asm' / asm_arch_dir
+        if asm_root.exists():
+            for sf in sorted(asm_root.glob('*.S')):
+                rel = sf.relative_to(repo / 'src')
+                obj_file = obj_dir / ('__'.join(rel.parts) + '.o')
+                if not obj_file.exists() or sf.stat().st_mtime > obj_file.stat().st_mtime:
+                    print(f'  [ASM] src/{rel}')
+                    compile_jobs.append((
+                        [clang, *asmflags, '-c', str(sf), '-o', str(obj_file)],
+                        f'asm {rel}',
+                    ))
+                lib_objs.append(obj_file)
+
     for f in cpp_files:
+        if 'wasm' in f.parts:
+            continue
         rel = f.relative_to(repo / 'src')
         is_entry = f.name in ('server_main.cpp', 'cli_main.cpp', 'plugin_worker_main.cpp')
         if is_entry and 'prod' not in selected_targets:
@@ -354,6 +390,7 @@ def main() -> int:
     test_main_obj: pathlib.Path | None = None
 
     native_test_objs: list[pathlib.Path] = []
+    pkcs11_token_obj: pathlib.Path | None = None
     if 'native-tests' in selected_targets and test_main_cpp.exists():
         unit_files = sorted((repo / 'tests' / 'native' / 'unit').glob('*.cpp')) if (repo / 'tests' / 'native' / 'unit').exists() else []
         int_files = sorted((repo / 'tests' / 'native' / 'integration').glob('*.cpp')) if (repo / 'tests' / 'native' / 'integration').exists() else []
@@ -361,6 +398,9 @@ def main() -> int:
             test_main_obj = schedule_test_cpp(test_main_cpp, test_obj_dir, test_module_flags)
             for src_file in (*unit_files, *int_files):
                 native_test_objs.append(schedule_test_cpp(src_file, test_obj_dir, test_module_flags))
+        tok_src = repo / 'tests' / 'native' / 'pkcs11_test_token.cpp'
+        if tok_src.exists():
+            pkcs11_token_obj = schedule_test_cpp(tok_src, test_obj_dir, test_module_flags)
 
     pg_test_objs: list[pathlib.Path] = []
     if 'pg-tests' in selected_targets and test_main_cpp.exists():
@@ -413,6 +453,18 @@ def main() -> int:
 
     if native_test_objs and test_main_obj is not None:
         schedule_link('fsusblog-test-native', [*pcm_objs, *lib_objs, *test_pcm_objs, test_main_obj, *native_test_objs])
+
+    if pkcs11_token_obj is not None:
+        tok_ext = '.dylib' if sys.platform == 'darwin' else '.so'
+        tok_bin = bin_dir / f'libfsus_pkcs11_test_token{tok_ext}'
+        tok_inputs = [*pcm_objs, *lib_objs, pkcs11_token_obj]
+        if needs_link(tok_bin, tok_inputs):
+            print(f'  [LINK] {tok_bin.relative_to(repo)}')
+            shared_flags = ['-dynamiclib'] if sys.platform == 'darwin' else ['-shared']
+            link_jobs.append((
+                [clang, *shared_flags, *ldflags, *[str(o) for o in tok_inputs], '-o', str(tok_bin)],
+                f'link {tok_bin.name}',
+            ))
 
     if pg_test_objs and test_main_obj is not None:
         schedule_link('fsusblog-test-pg', [*pcm_objs, *lib_objs, *test_pcm_objs, test_main_obj, *pg_test_objs])

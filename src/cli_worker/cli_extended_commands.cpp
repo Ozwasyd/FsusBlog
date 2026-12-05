@@ -3,7 +3,11 @@ module fsus.cli;
 import std;
 import fsus.types;
 import fsus.sys;
+import fsus.secure_mem;
 import fsus.crypto;
+import fsus.pqc;
+import fsus.pkcs11;
+import fsus.keystore;
 import fsus.json;
 import fsus.zip;
 import fsus.js;
@@ -79,7 +83,7 @@ int cmd_publication_canonical_verify_ext(std::span<const std::string_view> rest)
     if (filter_pub) {
         rows = db.query_args("SELECT ap.publication_id, ap.article_id, ap.revision, ap.published_at, ar.title, "
             "       COALESCE(ar.author_summary, ''), ar.body, COALESCE(arc.category_id, 0), "
-            "       encode(c.content_sha256, 'hex') "
+            "       encode(c.content_sha384, 'hex') "
             "FROM public.article_publication ap "
             "JOIN public.article_revision ar ON ar.article_id = ap.article_id AND ar.revision = ap.revision "
             "LEFT JOIN public.article_revision_category arc ON arc.article_id = ap.article_id AND arc.revision = ap.revision "
@@ -90,7 +94,7 @@ int cmd_publication_canonical_verify_ext(std::span<const std::string_view> rest)
         rows = db.query(
             "SELECT ap.publication_id, ap.article_id, ap.revision, ap.published_at, ar.title, "
             "       COALESCE(ar.author_summary, ''), ar.body, COALESCE(arc.category_id, 0), "
-            "       encode(c.content_sha256, 'hex') "
+            "       encode(c.content_sha384, 'hex') "
             "FROM public.article_publication ap "
             "JOIN public.article_revision ar ON ar.article_id = ap.article_id AND ar.revision = ap.revision "
             "LEFT JOIN public.article_revision_category arc ON arc.article_id = ap.article_id AND arc.revision = ap.revision "
@@ -98,7 +102,7 @@ int cmd_publication_canonical_verify_ext(std::span<const std::string_view> rest)
             "ORDER BY ap.publication_id ASC");
     }
 
-    std::vector<std::array<std::uint8_t, 32>> leaves;
+    std::vector<std::array<std::uint8_t, 48>> leaves;
     std::int64_t verified = 0;
     std::int64_t mismatched = 0;
     for (const auto& r : rows.rows) {
@@ -109,7 +113,7 @@ int cmd_publication_canonical_verify_ext(std::span<const std::string_view> rest)
         std::vector<std::int32_t> tids;
         for (const auto& tr : trows.rows) tids.push_back(tr[0].as_i32());
 
-        auto computed = contracts::compute_article_canonical_sha256(
+        auto computed = contracts::compute_article_canonical_sha384(
             aid, rev, r[3].as_unix_ms(), r[4].as_str(), r[6].as_str(), r[5].as_str(), r[7].as_i32(), tids);
         if (!r[8].is_null) {
             if (to_lower_hex(computed) == r[8].as_str()) ++verified;
@@ -117,13 +121,13 @@ int cmd_publication_canonical_verify_ext(std::span<const std::string_view> rest)
         }
         leaves.push_back(computed);
     }
-    auto root = contracts::compute_merkle_root(leaves);
+    auto root = contracts::compute_merkle_root_384(leaves);
     std::cout << json::stringify(json::obj(
         "ok", mismatched == 0,
         "publicationCount", leaves.size(),
         "canonicalVerified", verified,
         "canonicalMismatched", mismatched,
-        "merkleRootSha256", to_lower_hex(root))) << "\n";
+        "merkleRootSha384", to_lower_hex(root))) << "\n";
     return mismatched == 0 ? 0 : 1;
 }
 
@@ -141,23 +145,51 @@ int cmd_publication_transparency_ext(std::span<const std::string_view> rest) {
     if (sub == "enable") {
         std::string key_id = "key-v1";
         std::string key_out_path;
+        std::string slh_key_out_path;
         for (std::size_t i = 0; i < sub_args.size(); ++i) {
             if ((sub_args[i] == "--key-out" || sub_args[i] == "-o") && i + 1 < sub_args.size()) {
                 key_out_path = std::string(sub_args[++i]);
+            } else if (sub_args[i] == "--slh-key-out" && i + 1 < sub_args.size()) {
+                slh_key_out_path = std::string(sub_args[++i]);
             } else if (!sub_args[i].starts_with("--")) {
                 key_id = std::string(sub_args[i]);
             }
         }
-        auto kp = crypto::p256_generate_keypair();
-        auto spki_sha = crypto::Sha256::hash(kp.spki_der);
-        std::string spki_b64u = base64url_encode(kp.spki_der);
-        std::string pkcs8_b64 = base64_encode(kp.pkcs8_der);
+        if (slh_key_out_path.empty() && !key_out_path.empty()) {
+            slh_key_out_path = key_out_path + ".slh";
+        }
+
+        keystore::MasterKeyring keyring;
+        keyring.load_from_environment();
+
+        // Generate NIST FIPS 204 ML-DSA-65 online keypair (+ PCT) & FIPS 205 SLH-DSA-SHAKE-192s offline anchor (+ PCT)
+        auto kp = pqc::ml_dsa_65_keygen();
+        auto spki_der = pqc::ml_dsa_65_encode_spki(kp.pk);
+        auto pkcs8_der = pqc::ml_dsa_65_encode_pkcs8_seed(kp.seed.cspan());
+        auto spki_sha384 = crypto::Sha384::hash(spki_der);
+        std::string spki_b64u = base64url_encode(spki_der);
+
+        auto slh_kp = pqc::slh_dsa_shake_192s_keygen();
+        std::string slh_pk_hex = to_lower_hex(slh_kp.pk);
+
+        std::vector<std::uint8_t> ml_disk_bytes = keyring.has_primary_kek()
+            ? keyring.seal(pkcs8_der, as_bytes(keystore::kMlDsaEnvelopeAad))
+            : pkcs8_der;
+        std::vector<std::uint8_t> slh_disk_bytes = keystore::serialize_slh_dsa_192s_key(
+            slh_kp, keyring.has_primary_kek() ? &keyring : nullptr);
 
         if (!key_out_path.empty()) {
             std::filesystem::path p(key_out_path);
             std::string parent = p.has_parent_path() ? p.parent_path().string() : ".";
             auto dir = sys::DirFd::open_dir(parent, true, false);
-            dir.atomic_write_file(p.filename().string(), kp.pkcs8_der);
+            dir.atomic_write_file(p.filename().string(), ml_disk_bytes);
+            dir.open_readwrite_no_follow(p.filename().string(), false).fchmod_mode(0600);
+        }
+        if (!slh_key_out_path.empty()) {
+            std::filesystem::path p(slh_key_out_path);
+            std::string parent = p.has_parent_path() ? p.parent_path().string() : ".";
+            auto dir = sys::DirFd::open_dir(parent, true, false);
+            dir.atomic_write_file(p.filename().string(), slh_disk_bytes);
             dir.open_readwrite_no_follow(p.filename().string(), false).fchmod_mode(0600);
         }
 
@@ -165,35 +197,41 @@ int cmd_publication_transparency_ext(std::span<const std::string_view> rest) {
         if (auto db_env = sys::getenv_opt("FSUSBLOG_DB"); db_env && !db_env->empty()) {
             auto db = connect_db();
             pg::PgTransaction tx(db);
-            // Check no live server is holding the primary instance lease
             auto active_lease = db.scalar(
                 "SELECT EXISTS (SELECT 1 FROM pg_catalog.pg_locks WHERE locktype = 'advisory' AND granted)");
             (void)active_lease;
-            db.execute_args("INSERT INTO public.publication_proof_key (key_id, version, spki_sha256, not_before, not_after) "
-                "VALUES ($1, 1, $2, pg_catalog.clock_timestamp() - interval '1 minute', pg_catalog.clock_timestamp() + interval '10 years') "
-                "ON CONFLICT (key_id) DO UPDATE SET spki_sha256 = EXCLUDED.spki_sha256, version = public.publication_proof_key.version",
-                key_id, spki_sha);
+            db.execute_args("INSERT INTO public.publication_proof_key (key_id, version, algorithm, spki_sha384, public_key, not_before, not_after) "
+                "VALUES ($1, 1, 'ML_DSA_65', $2, $3, pg_catalog.clock_timestamp() - interval '1 minute', pg_catalog.clock_timestamp() + interval '10 years') "
+                "ON CONFLICT (key_id) DO UPDATE SET algorithm = 'ML_DSA_65', spki_sha384 = EXCLUDED.spki_sha384, "
+                "public_key = EXCLUDED.public_key, version = public.publication_proof_key.version",
+                key_id, spki_sha384, spki_der);
             tx.commit();
             registered_in_db = true;
         }
 
         json::Object key_entry;
         key_entry.emplace_back("keyId", key_id);
-        key_entry.emplace_back("algorithm", "ECDSA_P256_SHA256");
+        key_entry.emplace_back("algorithm", "ML_DSA_65");
         key_entry.emplace_back("version", std::int64_t{1});
         key_entry.emplace_back("publicKey", spki_b64u);
-        key_entry.emplace_back("spkiSha256", to_lower_hex(spki_sha));
+        key_entry.emplace_back("spkiSha384", to_lower_hex(spki_sha384));
         json::Array keys_arr;
         keys_arr.emplace_back(std::move(key_entry));
 
         json::Object out;
         out.emplace_back("keyId", key_id);
-        out.emplace_back("spkiSha256", to_lower_hex(spki_sha));
+        out.emplace_back("algorithm", "ML_DSA_65");
+        out.emplace_back("sealedWithEnvelopeV3", keyring.has_primary_kek());
+        out.emplace_back("spkiSha384", to_lower_hex(spki_sha384));
         out.emplace_back("publicKeySpkiBase64Url", spki_b64u);
-        out.emplace_back("privateKeyPkcs8Base64", pkcs8_b64);
+        out.emplace_back("slhDsa192sPublicKeyHex", slh_pk_hex);
         out.emplace_back("registeredInDb", registered_in_db);
         if (!key_out_path.empty()) out.emplace_back("keyOutPath", key_out_path);
+        if (!slh_key_out_path.empty()) out.emplace_back("slhDsaKeyOutPath", slh_key_out_path);
         out.emplace_back("integrityKeysJson", json::stringify(json::Value(std::move(keys_arr))));
+        sec::secure_zero(pkcs8_der);
+        sec::secure_zero(ml_disk_bytes);
+        sec::secure_zero(slh_disk_bytes);
         std::cout << json::stringify(json::Value(std::move(out))) << "\n";
         return 0;
     }
@@ -203,14 +241,19 @@ int cmd_publication_transparency_ext(std::span<const std::string_view> rest) {
         std::string archive_dir = sys::getenv_opt("FSUSBLOG_CHECKPOINT_ARCHIVE_PATH").value_or("");
         std::string key_file = sys::getenv_opt("FSUSBLOG_SIGNING_KEY_PATH")
             .value_or(sys::getenv_opt("FSUSBLOG_SIGNING_PRIVATE_KEY_FILE").value_or(""));
+        std::string slh_key_file = sys::getenv_opt("FSUSBLOG_SLH_SIGNING_KEY_PATH").value_or("");
         if (!sub_args.empty() && !sub_args[0].starts_with("--")) archive_dir = std::string(sub_args[0]);
         if (sub_args.size() >= 2 && !sub_args[1].starts_with("--")) key_file = std::string(sub_args[1]);
+        if (sub_args.size() >= 3 && !sub_args[2].starts_with("--")) slh_key_file = std::string(sub_args[2]);
         if (archive_dir.empty()) {
             archive_dir = sys::getenv_opt("FSUSBLOG_DATA_DIR").value_or("data") + "/checkpoints";
         }
+        if (slh_key_file.empty() && !key_file.empty() && sys::stat_path(key_file + ".slh").exists) {
+            slh_key_file = key_file + ".slh";
+        }
 
         auto head = db.query(
-            "SELECT seq, encode(entry_sha256, 'hex'), origin, key_id, key_version, encode(key_sha256, 'hex'), "
+            "SELECT seq, encode(entry_sha384, 'hex'), origin, key_id, key_version, encode(key_sha384, 'hex'), "
             "       attested_at, encode(signature, 'hex') FROM public.publication_transparency_head WHERE singleton");
         if (head.empty()) {
             if (sub == "checkpoint-daily-auto") {
@@ -228,42 +271,80 @@ int cmd_publication_transparency_ext(std::span<const std::string_view> rest) {
         const std::string day = format_utc_day(now_ms);
 
         // Compute Merkle root across all transparency entries up to seq
-        auto erows = db.query_args("SELECT entry_sha256 FROM public.article_publication_transparency WHERE seq <= $1 ORDER BY seq ASC",
+        auto erows = db.query_args("SELECT entry_sha384 FROM public.article_publication_transparency WHERE seq <= $1 ORDER BY seq ASC",
             seq);
-        std::vector<std::array<std::uint8_t, 32>> leaves;
+        std::vector<std::array<std::uint8_t, 48>> leaves;
         for (const auto& er : erows.rows) {
             auto b = er[0].as_bytes();
-            std::array<std::uint8_t, 32> leaf{};
-            if (b.size() == 32) std::memcpy(leaf.data(), b.data(), 32);
+            std::array<std::uint8_t, 48> leaf{};
+            if (b.size() == 48) std::memcpy(leaf.data(), b.data(), 48);
             leaves.push_back(leaf);
         }
-        auto merkle_root = contracts::compute_merkle_root(leaves);
+        auto merkle_root = contracts::compute_merkle_root_384(leaves);
         std::string merkle_hex = to_lower_hex(merkle_root);
 
+        keystore::MasterKeyring keyring;
+        keyring.load_from_environment();
+
+        const std::string cp_msg = std::format("fsusblog:checkpoint:v3|{}|{}|{}|{}|{}",
+            sub, origin, seq, entry_sha, merkle_hex);
+
         std::string checkpoint_sig_hex = head[0][7].as_str();
-        if (!key_file.empty() && sys::stat_path(key_file).exists) {
-            auto kraw = sys::read_file_secure_0600(key_file, 16384);
-            if (auto kp = crypto::p256_load_pkcs8(kraw)) {
-                std::string msg = std::format("fsusblog:checkpoint:v2|{}|{}|{}|{}|{}",
-                    sub, origin, seq, entry_sha, merkle_hex);
-                checkpoint_sig_hex = to_lower_hex(crypto::p256_sign_p1363(kp->private_scalar, as_bytes(msg)));
+        std::string algorithm = "ML_DSA_65";
+        if (auto p11_mod = sys::getenv_opt("FSUSBLOG_PKCS11_MODULE"); p11_mod && !p11_mod->empty()) {
+            keystore::PqSigningProvider signer;
+            pkcs11::Pkcs11Config pcfg{
+                .module_path = *p11_mod,
+                .slot_id = static_cast<pkcs11::CK_SLOT_ID>(parse_int<std::uint64_t>(sys::getenv_opt("FSUSBLOG_PKCS11_SLOT").value_or("0")).value_or(0)),
+                .pin_file = sys::getenv_opt("FSUSBLOG_PKCS11_PIN_FILE").value_or(""),
+                .key_label = sys::getenv_opt("FSUSBLOG_PKCS11_KEY_LABEL").value_or(key_id),
+            };
+            signer.init_pkcs11(key_id, pcfg);
+            auto sig = signer.sign_ml_dsa_65(as_bytes(cp_msg), as_bytes("fsusblog:checkpoint:v3"), true);
+            checkpoint_sig_hex = to_lower_hex(sig);
+        } else if (!key_file.empty() && sys::stat_path(key_file).exists) {
+            keystore::PqSigningProvider signer;
+            signer.init_local_file(key_id, key_file, keyring.has_primary_kek() ? &keyring : nullptr);
+            // Mandatory verify-after-sign fault injection guard on offline checkpoints!
+            auto sig = signer.sign_ml_dsa_65(as_bytes(cp_msg), as_bytes("fsusblog:checkpoint:v3"), true);
+            checkpoint_sig_hex = to_lower_hex(sig);
+        }
+
+        // Offline dual-anchor: FIPS 205 SLH-DSA-SHAKE-192s hash-based signature!
+        std::string slh_sig_hex;
+        std::string slh_pk_hex;
+        if (!slh_key_file.empty() && sys::stat_path(slh_key_file).exists) {
+            auto slh_raw = sys::read_file_secure_0600(slh_key_file, 16384);
+            auto slh_kp = keystore::load_slh_dsa_192s_key(slh_raw, keyring.has_primary_kek() ? &keyring : nullptr);
+            sec::secure_zero(slh_raw);
+            if (!slh_kp) {
+                throw std::runtime_error("Failed to load SLH-DSA-SHAKE-192s offline anchor key.");
             }
+            auto slh_sig = pqc::slh_dsa_shake_192s_sign(slh_kp->sk.cspan(), as_bytes(cp_msg), as_bytes("fsusblog:checkpoint-slh:v3"), true);
+            slh_sig_hex = to_lower_hex(slh_sig);
+            slh_pk_hex = to_lower_hex(slh_kp->pk);
+            algorithm = "ML_DSA_65+SLH_DSA_SHAKE_192S";
         }
 
         json::Object cp_obj;
-        cp_obj.emplace_back("version", std::int64_t{2});
+        cp_obj.emplace_back("version", std::int64_t{3});
+        cp_obj.emplace_back("algorithm", algorithm);
         cp_obj.emplace_back("kind", std::string(sub));
         cp_obj.emplace_back("day", day);
         cp_obj.emplace_back("origin", origin);
         cp_obj.emplace_back("seq", seq);
         cp_obj.emplace_back("entryCount", static_cast<std::int64_t>(leaves.size()));
-        cp_obj.emplace_back("entrySha256", entry_sha);
-        cp_obj.emplace_back("merkleRootSha256", merkle_hex);
+        cp_obj.emplace_back("entrySha384", entry_sha);
+        cp_obj.emplace_back("merkleRootSha384", merkle_hex);
         cp_obj.emplace_back("keyId", key_id);
         cp_obj.emplace_back("keyVersion", static_cast<std::int64_t>(head[0][4].as_i32()));
-        cp_obj.emplace_back("keySha256", head[0][5].as_str());
+        cp_obj.emplace_back("keySha384", head[0][5].as_str());
         cp_obj.emplace_back("attestedAtUtc", format_iso8601_utc(now_ms));
         cp_obj.emplace_back("signatureHex", checkpoint_sig_hex);
+        if (!slh_sig_hex.empty()) {
+            cp_obj.emplace_back("slhDsa192sPublicKeyHex", slh_pk_hex);
+            cp_obj.emplace_back("slhDsa192sSignatureHex", slh_sig_hex);
+        }
         std::string payload = json::stringify(json::Value(std::move(cp_obj))) + "\n";
 
         auto dir = sys::DirFd::open_dir(archive_dir, true, false);
@@ -276,22 +357,26 @@ int cmd_publication_transparency_ext(std::span<const std::string_view> rest) {
 
         std::cout << json::stringify(json::obj(
             "ok", true,
+            "algorithm", algorithm,
+            "dualAnchoredSlhDsa192s", !slh_sig_hex.empty(),
             "archiveDir", archive_dir,
             "seq", seq,
             "day", day,
-            "merkleRootSha256", merkle_hex,
-            "checkpointSha256", to_lower_hex(crypto::Sha256::hash(payload)))) << "\n";
+            "merkleRootSha384", merkle_hex,
+            "checkpointSha384", to_lower_hex(crypto::Sha384::hash(payload)))) << "\n";
         return 0;
     }
 
     if (sub == "verify") {
         auto db = connect_db();
         auto entries = db.query(
-            "SELECT seq, publication_id, prev_sha256, receipt_sha256, entry_sha256 "
+            "SELECT seq, publication_id, prev_sha384, receipt_sha384, entry_sha384 "
             "FROM public.article_publication_transparency ORDER BY seq ASC");
-        std::array<std::uint8_t, 32> expected_prev{};
+        std::array<std::uint8_t, 48> expected_prev{};
         std::int64_t expected_seq = 1;
         bool chain_ok = true;
+        bool head_sig_ok = true;
+        bool slh_sig_ok = true;
         std::string err_msg;
 
         for (const auto& r : entries.rows) {
@@ -299,42 +384,90 @@ int cmd_publication_transparency_ext(std::span<const std::string_view> rest) {
             auto prev = r[2].as_bytes();
             auto rcpt = r[3].as_bytes();
             auto ent = r[4].as_bytes();
-            if (seq != expected_seq || prev.size() != 32 || rcpt.size() != 32 || ent.size() != 32) {
+            if (seq != expected_seq || prev.size() != 48 || rcpt.size() != 48 || ent.size() != 48) {
                 chain_ok = false;
                 err_msg = std::format("Transparency sequence gap or invalid hash size at seq {}", seq);
                 break;
             }
             if (!crypto::fixed_time_equals(prev, expected_prev)) {
                 chain_ok = false;
-                err_msg = std::format("Transparency prev_sha256 chain break at seq {}", seq);
+                err_msg = std::format("Transparency prev_sha384 chain break at seq {}", seq);
                 break;
             }
-            crypto::Sha256 h;
-            h.update("fsusblog:transparency-entry:v2");
+            crypto::Sha384 h;
+            h.update("fsusblog:transparency-entry:v3");
             h.update(prev);
             h.update(rcpt);
             auto calc = h.finalize();
             if (!crypto::fixed_time_equals(calc, ent)) {
                 chain_ok = false;
-                err_msg = std::format("Transparency entry_sha256 mismatch at seq {}", seq);
+                err_msg = std::format("Transparency entry_sha384 mismatch at seq {}", seq);
                 break;
             }
-            std::memcpy(expected_prev.data(), ent.data(), 32);
+            std::memcpy(expected_prev.data(), ent.data(), 48);
             ++expected_seq;
         }
 
-        auto head = db.query("SELECT seq, entry_sha256 FROM public.publication_transparency_head WHERE singleton");
+        auto head = db.query(
+            "SELECT h.seq, h.entry_sha384, h.origin, h.signature, k.public_key "
+            "FROM public.publication_transparency_head h "
+            "JOIN public.publication_proof_key k ON k.key_id = h.key_id AND k.version = h.key_version AND k.spki_sha384 = h.key_sha384 "
+            "WHERE h.singleton");
         if (chain_ok && !head.empty()) {
             if (head[0][0].as_i64() != expected_seq - 1 || !crypto::fixed_time_equals(head[0][1].as_bytes(), expected_prev)) {
                 chain_ok = false;
                 err_msg = "publication_transparency_head does not match latest chain tip.";
+            } else if (!head[0][4].is_null) {
+                auto pk_spki = head[0][4].as_bytes();
+                auto sig_b = head[0][3].as_bytes();
+                auto pk = pqc::ml_dsa_65_parse_spki(pk_spki);
+                std::string head_msg = std::format("fsusblog:transparency-head:v3|{}|{}|{}",
+                    head[0][2].as_str(), head[0][0].as_i64(), to_lower_hex(expected_prev));
+                if (!pk || sig_b.size() != pqc::kMlDsa65SigBytes ||
+                    !pqc::ml_dsa_65_verify(*pk, as_bytes(head_msg),
+                        std::span<const std::uint8_t, pqc::kMlDsa65SigBytes>(sig_b.data(), sig_b.size()),
+                        as_bytes("fsusblog:transparency-head:v3"))) {
+                    head_sig_ok = false;
+                    chain_ok = false;
+                    err_msg = "ML-DSA-65 transparency head signature verification failed.";
+                }
+            }
+        }
+
+        // Also verify archived dual-anchor checkpoint (ML-DSA-65 + SLH-DSA-SHAKE-192s) if archive exists
+        std::string archive_dir = sys::getenv_opt("FSUSBLOG_CHECKPOINT_ARCHIVE_PATH").value_or("");
+        if (!sub_args.empty() && !sub_args[0].starts_with("--")) archive_dir = std::string(sub_args[0]);
+        if (chain_ok && !archive_dir.empty() && sys::stat_path(archive_dir + "/head.json").is_regular) {
+            auto dir = sys::DirFd::open_dir(archive_dir, false, false);
+            auto raw = dir.open_readonly_no_follow("head.json").read_all(2 * 1024 * 1024);
+            if (auto doc = json::parse(raw); doc && doc->is_object()) {
+                const std::string cp_msg = std::format("fsusblog:checkpoint:v3|{}|{}|{}|{}|{}",
+                    doc->str_or("kind"), doc->str_or("origin"), doc->i64_or("seq"),
+                    doc->str_or("entrySha384"), doc->str_or("merkleRootSha384"));
+                if (auto* slh_sig_v = doc->find("slhDsa192sSignatureHex"); slh_sig_v && slh_sig_v->is_string()) {
+                    auto slh_pk_b = from_hex(doc->str_or("slhDsa192sPublicKeyHex"), true);
+                    auto slh_sig_b = from_hex(slh_sig_v->as_str(), true);
+                    if (!slh_pk_b || slh_pk_b->size() != pqc::kSlhDsa192sPkBytes ||
+                        !slh_sig_b || slh_sig_b->size() != pqc::kSlhDsa192sSigBytes ||
+                        !pqc::slh_dsa_shake_192s_verify(
+                            std::span<const std::uint8_t, pqc::kSlhDsa192sPkBytes>(slh_pk_b->data(), pqc::kSlhDsa192sPkBytes),
+                            as_bytes(cp_msg),
+                            std::span<const std::uint8_t, pqc::kSlhDsa192sSigBytes>(slh_sig_b->data(), pqc::kSlhDsa192sSigBytes),
+                            as_bytes("fsusblog:checkpoint-slh:v3"))) {
+                        slh_sig_ok = false;
+                        chain_ok = false;
+                        err_msg = "SLH-DSA-SHAKE-192s archived checkpoint verification failed.";
+                    }
+                }
             }
         }
 
         json::Object out;
         out.emplace_back("ok", chain_ok);
+        out.emplace_back("mlDsa65HeadVerified", head_sig_ok);
+        out.emplace_back("slhDsa192sCheckpointVerified", slh_sig_ok);
         out.emplace_back("entryCount", static_cast<std::int64_t>(entries.row_count()));
-        out.emplace_back("headSha256", to_lower_hex(expected_prev));
+        out.emplace_back("headSha384", to_lower_hex(expected_prev));
         if (!err_msg.empty()) out.emplace_back("error", err_msg);
         std::cout << json::stringify(json::Value(std::move(out))) << "\n";
         return chain_ok ? 0 : 1;
@@ -362,27 +495,35 @@ int cmd_extension_ext(std::span<const std::string_view> rest) {
         auto entries = zip::read_zip_archive(raw, 128, 16 * 1024 * 1024);
         if (!entries) throw std::runtime_error("Invalid ZIP archive.");
         const std::vector<std::uint8_t>* manifest = nullptr;
-        const std::vector<std::uint8_t>* sig = nullptr;
-        const std::vector<std::uint8_t>* pub = nullptr;
+        const std::vector<std::uint8_t>* sig_mldsa = nullptr;
         json::Array files;
         for (const auto& e : *entries) {
             files.emplace_back(e.path);
             if (e.path == "manifest.json") manifest = &e.data;
-            else if (e.path == "signature.ed25519") sig = &e.data;
-            else if (e.path == "public.ed25519") pub = &e.data;
+            else if (e.path == "signature.mldsa65") sig_mldsa = &e.data;
         }
-        bool sig_valid = false;
-        if (manifest && sig && pub && sig->size() == 64 && pub->size() == 32) {
-            sig_valid = crypto::ed25519_verify(
-                std::span<const std::uint8_t, 32>(pub->data(), 32),
-                *manifest,
-                std::span<const std::uint8_t, 64>(sig->data(), 64));
+        std::vector<keystore::PinnedMlDsa65Key> pinned;
+        if (auto env_tk = sys::getenv_opt("FSUSBLOG_APPEARANCE_TRUST_KEYS"); env_tk && !env_tk->empty()) {
+            pinned = keystore::parse_pinned_mldsa65_keys(*env_tk);
         }
+        try {
+            auto dir = sys::DirFd::open_dir(ext_store_root(), false, false);
+            auto st = load_ext_state(dir);
+            if (auto* tk = st.find("trustedKeys"); tk && tk->is_array()) {
+                auto extra = keystore::parse_pinned_mldsa65_keys(json::stringify(*tk));
+                for (auto& k : extra) pinned.push_back(std::move(k));
+            }
+        } catch (...) {}
+
+        std::string matched_kid;
+        const bool sig_valid = (manifest && sig_mldsa &&
+            keystore::verify_against_pinned_keys(pinned, *manifest, *sig_mldsa, as_bytes("fsus:appearance:v3"), &matched_kid));
         json::Object out;
-        out.emplace_back("sha256", to_lower_hex(crypto::Sha256::hash(raw)));
+        out.emplace_back("sha384", to_lower_hex(crypto::Sha384::hash(raw)));
         out.emplace_back("sizeBytes", static_cast<std::int64_t>(raw.size()));
         out.emplace_back("hasManifest", manifest != nullptr);
-        out.emplace_back("ed25519Verified", sig_valid);
+        out.emplace_back("mldsa65Verified", sig_valid);
+        if (!matched_kid.empty()) out.emplace_back("trustedKeyId", matched_kid);
         out.emplace_back("files", std::move(files));
         if (manifest) {
             if (auto mdoc = json::parse(*manifest)) out.emplace_back("manifest", std::move(*mdoc));
@@ -572,7 +713,7 @@ int cmd_article_public_media_ext(std::span<const std::string_view> rest) {
         bool valid_file = false;
         if (pub_dir.stat_no_follow(pub_rel).is_regular) {
             auto raw = pub_dir.open_readonly_no_follow(pub_rel).read_all(32 * 1024 * 1024);
-            if (to_lower_hex(crypto::Sha256::hash(raw)) == hash_hex) {
+            if (to_lower_hex(crypto::Sha384::hash(raw)) == hash_hex) {
                 valid_file = true;
                 ++ok_cnt;
             } else {
@@ -589,7 +730,7 @@ int cmd_article_public_media_ext(std::span<const std::string_view> rest) {
             }
             if (priv_dir->stat_no_follow(asset_file).is_regular) {
                 auto bytes = priv_dir->open_readonly_no_follow(asset_file).read_all(32 * 1024 * 1024);
-                if (to_lower_hex(crypto::Sha256::hash(bytes)) == hash_hex) {
+                if (to_lower_hex(crypto::Sha384::hash(bytes)) == hash_hex) {
                     pub_dir.atomic_write_file(pub_rel, bytes);
                     ++rebuilt_cnt;
                 }
@@ -672,10 +813,10 @@ int cmd_site_subscription_ext(std::span<const std::string_view> rest) {
     std::int16_t channel = static_cast<std::int16_t>(parse_i64_arg(rest[2], "CHANNEL"));
     if (channel != 1 && channel != 2) throw std::runtime_error("Channel must be 1 or 2.");
 
-    auto email_key = crypto::hmac_sha256(*hmac_key, as_bytes(norm_email));
+    auto email_key = crypto::hmac_sha384(*hmac_key, as_bytes(norm_email));
     auto raw_proof = crypto::random_bytes(32);
     std::string proof_hex = to_lower_hex(raw_proof);
-    auto proof_digest = crypto::Sha256::hash(raw_proof);
+    auto proof_digest = crypto::Sha384::hash(raw_proof);
     const std::int64_t exp_ms = unix_ms_now() + 24 * 3600 * 1000LL;
 
     auto db = connect_db();
@@ -737,7 +878,7 @@ int cmd_notify_ext(std::span<const std::string_view> rest) {
 }
 
 // =============================================================================
-// 9. backup measure [--hold-snapshot] (repeatable-read manifest + deterministic per-relation SHA-256 + media bytes)
+// 9. backup measure [--hold-snapshot] (repeatable-read manifest + deterministic per-relation SHA-384 + media bytes)
 // =============================================================================
 int cmd_backup_measure_ext(std::span<const std::string_view> rest) {
     bool hold_snapshot = false;
@@ -764,12 +905,12 @@ int cmd_backup_measure_ext(std::span<const std::string_view> rest) {
         "WHERE n.nspname = 'public' AND c.relkind = 'r' ORDER BY c.relname ASC");
 
     json::Array rel_manifest;
-    crypto::Sha256 overall_hash;
+    crypto::Sha384 overall_hash;
     for (const auto& tr : tables.rows) {
         std::string tname = tr[0].as_str();
         auto rrows = db.query(std::format("SELECT t::text FROM public.\"{}\" t ORDER BY 1 ASC", tname));
         std::int64_t rcnt = static_cast<std::int64_t>(rrows.row_count());
-        crypto::Sha256 th;
+        crypto::Sha384 th;
         for (const auto& rr : rrows.rows) {
             th.update(rr[0].as_str());
             th.update("\n");
@@ -782,7 +923,7 @@ int cmd_backup_measure_ext(std::span<const std::string_view> rest) {
         overall_hash.update(tdig);
         overall_hash.update("\n");
         if (rcnt > 0) {
-            rel_manifest.emplace_back(json::obj("table", tname, "rows", rcnt, "sha256", tdig));
+            rel_manifest.emplace_back(json::obj("table", tname, "rows", rcnt, "sha384", tdig));
         }
     }
     tx.commit();
@@ -811,7 +952,7 @@ int cmd_backup_measure_ext(std::span<const std::string_view> rest) {
     out.emplace_back("privateMediaBytes", med_cell ? med_cell->as_i64() : 0);
     out.emplace_back("diskMediaFiles", disk_media_files);
     out.emplace_back("diskMediaBytes", disk_media_bytes);
-    out.emplace_back("manifestSha256", to_lower_hex(overall_hash.finalize()));
+    out.emplace_back("manifestSha384", to_lower_hex(overall_hash.finalize()));
     if (!snapshot_id.empty()) out.emplace_back("snapshotId", snapshot_id);
     out.emplace_back("nonEmptyTables", std::move(rel_manifest));
     out.emplace_back("measuredAtUtc", format_iso8601_utc(unix_ms_now()));
@@ -881,6 +1022,120 @@ int cmd_platform_plugin_render_ext(std::span<const std::string_view> rest) {
         std::cout.write(reinterpret_cast<const char*>(out_md.data()), static_cast<std::streamsize>(out_md.size()));
     }
     return rc;
+}
+
+// =============================================================================
+// 11. keystore rewrap | mldsa65-keygen | mldsa65-sign
+// =============================================================================
+int cmd_keystore_ext(std::span<const std::string_view> rest) {
+    if (rest.empty()) {
+        throw std::runtime_error(
+            "Usage: fsusblog-cli keystore <rewrap|mldsa65-keygen|mldsa65-sign> <KEY_FILE> [options]");
+    }
+    const std::string_view sub = rest[0];
+    if (sub == "mldsa65-keygen") {
+        if (rest.size() < 2) {
+            throw std::runtime_error("Usage: fsusblog-cli keystore mldsa65-keygen <OUT_KEY_FILE>");
+        }
+        std::string out_file(rest[1]);
+        auto kp = pqc::ml_dsa_65_keygen();
+        auto pkcs8 = pqc::ml_dsa_65_encode_pkcs8_seed(kp.seed.cspan());
+        keystore::MasterKeyring keyring;
+        keyring.load_from_environment();
+        std::vector<std::uint8_t> disk_bytes = keyring.has_primary_kek()
+            ? keyring.seal(pkcs8, as_bytes(keystore::kMlDsaEnvelopeAad))
+            : pkcs8;
+        sec::secure_zero(pkcs8);
+        std::filesystem::path p(out_file);
+        std::string parent = p.has_parent_path() ? p.parent_path().string() : ".";
+        auto dir = sys::DirFd::open_dir(parent, true, false);
+        dir.atomic_write_file(p.filename().string(), disk_bytes);
+        dir.open_readwrite_no_follow(p.filename().string(), false).fchmod_mode(0600);
+        dir.fsync_dir();
+        sec::secure_zero(disk_bytes);
+        auto pk_dig = crypto::Sha384::hash(kp.pk);
+        std::string pk_b64 = base64url_encode(kp.pk);
+        kp.sk.wipe();
+        kp.seed.wipe();
+        std::cout << json::stringify(json::obj(
+            "ok", true,
+            "algorithm", "ML_DSA_65",
+            "keyFile", out_file,
+            "publicKeyB64", pk_b64,
+            "publicKeySha384Hex", to_lower_hex(pk_dig))) << "\n";
+        return 0;
+    }
+    if (sub == "mldsa65-sign") {
+        if (rest.size() < 2) {
+            throw std::runtime_error("Usage: fsusblog-cli keystore mldsa65-sign <KEY_FILE> [--ctx <CTX>] [--msg <STR> | --msg-hex <HEX>]");
+        }
+        std::string key_file(rest[1]);
+        std::string ctx;
+        std::vector<std::uint8_t> msg;
+        for (std::size_t i = 2; i + 1 < rest.size(); ++i) {
+            if (rest[i] == "--ctx") ctx = std::string(rest[++i]);
+            else if (rest[i] == "--msg") {
+                std::string_view m = rest[++i];
+                msg.assign(reinterpret_cast<const std::uint8_t*>(m.data()),
+                           reinterpret_cast<const std::uint8_t*>(m.data()) + m.size());
+            } else if (rest[i] == "--msg-hex") {
+                auto dec = from_hex(rest[++i], false);
+                if (!dec) throw std::runtime_error("Invalid --msg-hex value.");
+                msg = std::move(*dec);
+            }
+        }
+        keystore::MasterKeyring keyring;
+        keyring.load_from_environment();
+        keystore::PqSigningProvider signer;
+        signer.init_local_file("cli-sign", key_file, keyring.has_primary_kek() ? &keyring : nullptr);
+        auto sig = signer.sign_ml_dsa_65(msg, as_bytes(ctx), true);
+        std::cout << json::stringify(json::obj(
+            "ok", true,
+            "algorithm", "ML_DSA_65",
+            "publicKeyB64", base64url_encode(signer.public_key()),
+            "signatureB64", base64url_encode(sig))) << "\n";
+        return 0;
+    }
+    if (rest.size() < 2 || sub != "rewrap") {
+        throw std::runtime_error(
+            "Usage: fsusblog-cli keystore <rewrap|mldsa65-keygen|mldsa65-sign> <KEY_FILE> [options]");
+    }
+    std::string key_file(rest[1]);
+    std::string aad(keystore::kMlDsaEnvelopeAad);
+    if (key_file.ends_with(".slh")) aad = std::string(keystore::kSlhDsaEnvelopeAad);
+    for (std::size_t i = 2; i + 1 < rest.size(); ++i) {
+        if (rest[i] == "--aad") aad = std::string(rest[++i]);
+    }
+    keystore::MasterKeyring keyring;
+    keyring.load_from_environment();
+    if (!keyring.has_primary_kek()) {
+        throw std::runtime_error("FSUSBLOG_MASTER_KEK_FILE or FSUSBLOG_MASTER_KEK_HEX must be configured for keystore rewrap.");
+    }
+    auto raw = sys::read_file_secure_0600(key_file, 65536);
+    std::optional<std::vector<std::uint8_t>> wrapped;
+    if (raw.size() >= 6 && raw[0] == 'F' && raw[1] == '3' && raw[2] == 3) {
+        wrapped = keyring.rewrap(raw, as_bytes(aad));
+    } else {
+        // Seal previously unsealed raw/PKCS#8 key file into EnvelopeV3!
+        wrapped = keyring.seal(raw, as_bytes(aad));
+    }
+    sec::secure_zero(raw);
+    if (!wrapped) {
+        throw std::runtime_error("Failed to unwrap or rewrap key file (verify FSUSBLOG_MASTER_KEK_PREV_HEX and --aad).");
+    }
+    std::filesystem::path p(key_file);
+    std::string parent = p.has_parent_path() ? p.parent_path().string() : ".";
+    auto dir = sys::DirFd::open_dir(parent, true, false);
+    dir.atomic_write_file(p.filename().string(), *wrapped);
+    dir.open_readwrite_no_follow(p.filename().string(), false).fchmod_mode(0600);
+    dir.fsync_dir();
+    std::cout << json::stringify(json::obj(
+        "ok", true,
+        "keyFile", key_file,
+        "primaryKekId", std::string(keyring.primary_kek_id()),
+        "aad", aad,
+        "sealedBytes", static_cast<std::int64_t>(wrapped->size()))) << "\n";
+    return 0;
 }
 
 } // namespace fsus::cli

@@ -97,10 +97,10 @@ http::Response defer_article_response(ColdArticleCache::WaitRegistration wait,
 }
 
 using ListCursor = crypto::SignedCursor<16, std::uint32_t, std::int32_t, std::int64_t, std::int32_t>;
-using SearchCursor = crypto::SignedCursor<16, std::int64_t, std::int32_t, std::array<std::uint8_t, 32>>;
+using SearchCursor = crypto::SignedCursor<16, std::int64_t, std::int32_t, std::array<std::uint8_t, 48>>;
 
 [[nodiscard]] std::string make_list_cursor(
-    const std::array<std::uint8_t, 32>& key,
+    const std::array<std::uint8_t, 48>& key,
     std::int64_t generation,
     std::string_view scope,
     std::int32_t offset) {
@@ -110,7 +110,7 @@ using SearchCursor = crypto::SignedCursor<16, std::int64_t, std::int32_t, std::a
 }
 
 [[nodiscard]] std::optional<std::int32_t> verify_list_cursor(
-    const std::array<std::uint8_t, 32>& key,
+    const std::array<std::uint8_t, 48>& key,
     std::string_view token,
     std::int64_t expected_gen,
     std::string_view expected_scope) {
@@ -129,17 +129,17 @@ using SearchCursor = crypto::SignedCursor<16, std::int64_t, std::int32_t, std::a
 }
 
 [[nodiscard]] std::string make_search_cursor(
-    const std::array<std::uint8_t, 32>& key,
+    const std::array<std::uint8_t, 48>& key,
     std::int64_t generation,
     std::string_view query,
     std::string_view sort_mode,
     std::int32_t offset) {
-    auto qhash = crypto::Sha256::hash(std::format("{}|{}", sort_mode, query));
+    auto qhash = crypto::Sha384::hash(std::format("{}|{}", sort_mode, query));
     return SearchCursor::encode(key, generation, offset, qhash);
 }
 
 [[nodiscard]] std::int32_t verify_search_cursor(
-    const std::array<std::uint8_t, 32>& key,
+    const std::array<std::uint8_t, 48>& key,
     std::string_view token,
     std::int64_t expected_gen,
     std::string_view query,
@@ -147,7 +147,7 @@ using SearchCursor = crypto::SignedCursor<16, std::int64_t, std::int32_t, std::a
     auto fields = SearchCursor::decode(key, token);
     if (!fields) throw BusinessError(Rejection::Invalid, "Invalid search cursor.");
     auto [gen, offset, qhash] = *fields;
-    auto expected_hash = crypto::Sha256::hash(std::format("{}|{}", sort_mode, query));
+    auto expected_hash = crypto::Sha384::hash(std::format("{}|{}", sort_mode, query));
     if (!crypto::fixed_time_equals(qhash, expected_hash)) {
         throw BusinessError(Rejection::Invalid, "Search cursor does not match query.");
     }
@@ -595,7 +595,7 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
             });
             if (ptrs.size() > sz) ptrs.resize(sz);
             auto frame = contracts::encode_article_hot_frame_ptrs(snap->generation, ptrs);
-            std::string etag = std::format("\"{}\"", to_lower_hex(crypto::Sha256::hash(frame)));
+            std::string etag = std::format("\"{}\"", to_lower_hex(crypto::Sha384::hash(frame)));
             runtime.publications.require_same_raw(snap);
             if (!is_head && if_none_match_matches(req, etag)) {
                 http::Response not_mod;
@@ -1589,7 +1589,7 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
         auto pub_sv = req.route_param("publication");
         auto pub_id = pub_sv ? parse_int<std::int64_t>(*pub_sv, true) : std::nullopt;
         auto dig_sv = req.route_param("digest");
-        if (art_id <= 0 || !pub_id || *pub_id <= 0 || !dig_sv || !is_lower_hex(*dig_sv, 64)) {
+        if (art_id <= 0 || !pub_id || *pub_id <= 0 || !dig_sv || !is_lower_hex(*dig_sv, 96)) {
             return http::Response::text("Not found.", 404);
         }
         auto snap = require_snapshot(runtime.publications);
@@ -1600,11 +1600,11 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
         }
 
         auto dig_bytes = from_hex(*dig_sv, true);
-        if (!dig_bytes || dig_bytes->size() != 32) return http::Response::text("Not found.", 404);
+        if (!dig_bytes || dig_bytes->size() != 48) return http::Response::text("Not found.", 404);
         PublishedMediaKey mkey{};
         mkey.article_id = art_id;
         mkey.publication_id = *pub_id;
-        std::memcpy(mkey.digest.data(), dig_bytes->data(), 32);
+        std::memcpy(mkey.digest.data(), dig_bytes->data(), 48);
 
         // Zero-DB O(1) RAM projection lookup!
         auto mit = snap->published_media.find(mkey);
@@ -1954,7 +1954,7 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
             write_i64_le(ticket_body.data() + 12, issued_ms);
             auto nonce4 = crypto::random_bytes(4);
             std::memcpy(ticket_body.data() + 20, nonce4.data(), 4);
-            auto mac = crypto::hmac_sha256(runtime.read_ticket_key, ticket_body);
+            auto mac = crypto::hmac_sha384(runtime.read_ticket_key, ticket_body);
 
             std::array<std::uint8_t, wire::layouts::ArticleReadTicketSize> ticket{};
             std::memcpy(ticket.data(), ticket_body.data(), 24);
@@ -1988,8 +1988,8 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
             auto ticket = pay.subspan(4, wire::layouts::ArticleReadTicketSize);
             std::span<const std::uint8_t> tb(ticket.data(), 24);
             std::span<const std::uint8_t> sig(ticket.data() + 24, 32);
-            auto expected_mac = crypto::hmac_sha256(runtime.read_ticket_key, tb);
-            if (!crypto::fixed_time_equals(sig, expected_mac)) {
+            auto expected_mac = crypto::hmac_sha384(runtime.read_ticket_key, tb);
+            if (!crypto::fixed_time_equals(sig, std::span<const std::uint8_t>(expected_mac.data(), 32))) {
                 throw BusinessError(Rejection::Invalid, "Invalid article read ticket signature.");
             }
             if (read_i32_le(tb.data()) != art_id || read_i64_le(tb.data() + 4) != *pub_id) {
@@ -2018,7 +2018,7 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
                 std::unique_ptr<std::array<Bucket, NumBuckets>> buckets =
                     std::make_unique<std::array<Bucket, NumBuckets>>();
 
-                bool try_mark_seen(const std::array<std::uint8_t, 32>& d) noexcept {
+                bool try_mark_seen(const std::array<std::uint8_t, 48>& d) noexcept {
                     const std::size_t bidx = static_cast<std::size_t>(read_u64_le(d.data())) & (NumBuckets - 1);
                     const std::uint64_t tag = read_u64_le(d.data() + 8) | 1ULL;
                     Bucket& b = (*buckets)[bidx];
@@ -2043,7 +2043,7 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
             };
             static ReadTicketDedup ticket_dedup;
 
-            auto ticket_digest = crypto::Sha256::hash(ticket);
+            auto ticket_digest = crypto::Sha384::hash(ticket);
             bool counted = false;
             if (!ticket_dedup.try_mark_seen(ticket_digest)) {
                 auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
@@ -2094,7 +2094,7 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
             if ((pref.channel != 1 && pref.channel != 2) || pref.email.empty() || pref.email.find('@') == std::string::npos) {
                 throw BusinessError(Rejection::Invalid, "Invalid subscription preference request.");
             }
-            std::optional<std::array<std::uint8_t, 32>> proof_digest;
+            std::optional<std::array<std::uint8_t, 48>> proof_digest;
             const std::size_t proof_hdr_count = req.header_count(wire::headers::SubscriptionProof);
             if (cancel) {
                 if (proof_hdr_count != 1) {
@@ -2104,12 +2104,12 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
                 if (!raw_proof || raw_proof->empty() || raw_proof->size() > 256) {
                     throw BusinessError(Rejection::Invalid, "Invalid subscription cancel proof.");
                 }
-                if (auto hex_b = from_hex(*raw_proof, false); hex_b && hex_b->size() == 32) {
-                    proof_digest = crypto::Sha256::hash(*hex_b);
-                } else if (auto b64_b = base64url_decode(*raw_proof); b64_b && b64_b->size() == 32) {
-                    proof_digest = crypto::Sha256::hash(*b64_b);
+                if (auto hex_b = from_hex(*raw_proof, false); hex_b && (hex_b->size() == 32 || hex_b->size() == 48)) {
+                    proof_digest = crypto::Sha384::hash(*hex_b);
+                } else if (auto b64_b = base64url_decode(*raw_proof); b64_b && (b64_b->size() == 32 || b64_b->size() == 48)) {
+                    proof_digest = crypto::Sha384::hash(*b64_b);
                 } else {
-                    proof_digest = crypto::Sha256::hash(*raw_proof);
+                    proof_digest = crypto::Sha384::hash(*raw_proof);
                 }
             } else if (proof_hdr_count != 0) {
                 throw BusinessError(Rejection::Invalid, "Unexpected subscription proof header.");
@@ -2119,7 +2119,7 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
             while (!norm_email.empty() && (norm_email.front() == ' ' || norm_email.front() == '\t')) norm_email.erase(norm_email.begin());
             while (!norm_email.empty() && (norm_email.back() == ' ' || norm_email.back() == '\t')) norm_email.pop_back();
             for (char& c : norm_email) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
-            auto email_key = crypto::hmac_sha256(*runtime.capabilities.subscription_hmac_key, as_bytes(norm_email));
+            auto email_key = crypto::hmac_sha384(*runtime.capabilities.subscription_hmac_key, as_bytes(norm_email));
 
             auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
             runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {

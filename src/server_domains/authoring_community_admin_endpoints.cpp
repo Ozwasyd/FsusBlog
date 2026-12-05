@@ -329,7 +329,7 @@ namespace {
 }
 
 template <std::size_t PrefixSize>
-[[nodiscard]] std::array<std::uint8_t, 32> article_command_fingerprint(
+[[nodiscard]] std::array<std::uint8_t, 48> article_command_fingerprint(
     const char (&action_prefix)[PrefixSize], const wire::ArticleCommand& cmd) noexcept {
     // Each coordinate needs room for an extra digit, a sign and its trailing separator.
     constexpr auto coordinate_bytes = std::numeric_limits<std::int32_t>::digits10
@@ -342,7 +342,7 @@ template <std::size_t PrefixSize>
     cursor = std::to_chars(cursor, end, cmd.expected_revision).ptr;
     *cursor++ = '|';
 
-    crypto::Sha256 hash;
+    crypto::Sha384 hash;
     hash.update(std::string_view(prefix.data(), cursor));
     hash.update(cmd.title);
     hash.update("|");
@@ -535,9 +535,9 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
                 const std::int64_t next_rev = cur_rev + 1;
                 const bool published = !arows[0][1].is_null;
                 const auto dst_dig = has_journal
-                    ? crypto::Sha256::hash(cmd.body) : std::array<std::uint8_t, 32>{};
+                    ? crypto::Sha384::hash(cmd.body) : std::array<std::uint8_t, 48>{};
                 const auto src_dig = has_journal
-                    ? crypto::Sha256::hash(arows[0][3].as_str_view()) : std::array<std::uint8_t, 32>{};
+                    ? crypto::Sha384::hash(arows[0][3].as_str_view()) : std::array<std::uint8_t, 48>{};
 
                 using P = pg::PgParam;
                 const std::array<P, 4> ins_rev_p = {
@@ -648,7 +648,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         if (!publish_saved) markdown::validate_author_markdown_budget(cmd.body);
 
         const auto fp = publish_saved
-            ? crypto::Sha256::hash(std::format("publish-saved|{}|{}", cmd.id, cmd.expected_revision))
+            ? crypto::Sha384::hash(std::format("publish-saved|{}|{}", cmd.id, cmd.expected_revision))
             : article_command_fingerprint("publish|", cmd);
 
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
@@ -954,7 +954,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
             const auto next_rev = cur_rev + 1;
 
             using P = pg::PgParam;
-            const auto fp = crypto::Sha256::hash(std::format("retract|{}|{}", cmd.id, cmd.expected_revision));
+            const auto fp = crypto::Sha384::hash(std::format("retract|{}|{}", cmd.id, cmd.expected_revision));
             const std::array copy_p = {P::i32(cmd.id), P::i64(cur_rev), P::i64(next_rev)};
             const std::array projection_p = {P::i32(cmd.id), P::i64(next_rev)};
             const std::array remove_p = {P::i32(cmd.id)};
@@ -1389,8 +1389,8 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
                 write_i32_le(mac_in.data(), id);
                 write_i64_le(mac_in.data() + 4, base_rev);
                 write_i64_le(mac_in.data() + 12, before_v);
-                auto exp = crypto::hmac_sha256(runtime.cursor_key, mac_in);
-                if (before_v <= 0 || !crypto::fixed_time_equals(std::span<const std::uint8_t>(raw->data() + 8, 32), exp)) {
+                auto exp = crypto::hmac_sha384(runtime.cursor_key, mac_in);
+                if (before_v <= 0 || !crypto::fixed_time_equals(std::span<const std::uint8_t>(raw->data() + 8, 32), std::span<const std::uint8_t>(exp.data(), 32))) {
                     throw BusinessError(Rejection::Invalid, "Invalid revision history cursor.");
                 }
                 upper_rev = before_v;
@@ -1417,7 +1417,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
             write_i32_le(mac_in.data(), id);
             write_i64_le(mac_in.data() + 4, base_rev);
             write_i64_le(mac_in.data() + 12, last_rev);
-            auto mac = crypto::hmac_sha256(runtime.cursor_key, mac_in);
+            auto mac = crypto::hmac_sha384(runtime.cursor_key, mac_in);
             std::memcpy(raw.data() + 8, mac.data(), 32);
             next_cursor = base64url_encode(raw); // 40B -> exact 54 base64url chars
         }
@@ -2065,7 +2065,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
             throw BusinessError(Rejection::Conflict, "Article publication changed.");
         }
 
-        auto fp = crypto::Sha256::hash(std::format("root-comment|{}|{}|{}|{}",
+        auto fp = crypto::Sha384::hash(std::format("root-comment|{}|{}|{}|{}",
             sub.article_id, sub.publication, sub.display_name, sub.body));
 
         auto conn = runtime.pool.acquire();
@@ -2150,7 +2150,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
             throw BusinessError(Rejection::Invalid, "Explicit public acknowledgment is required.");
         }
 
-        auto fp = crypto::Sha256::hash(std::format("reply|{}|{}|{}|{}|{}",
+        auto fp = crypto::Sha384::hash(std::format("reply|{}|{}|{}|{}|{}",
             sub.article_id, sub.publication, sub.parent_id, sub.display_name, sub.body));
 
         auto conn = runtime.pool.acquire();
@@ -2269,7 +2269,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         std::array<std::uint8_t, 24> mac_in{};
         std::memcpy(mac_in.data(), account_id.bytes.data(), 16);
         write_i64_le(mac_in.data() + 16, seq);
-        auto mac = crypto::hmac_sha256(runtime.cursor_key, mac_in);
+        auto mac = crypto::hmac_sha384(runtime.cursor_key, mac_in);
         std::memcpy(raw.data() + 8, mac.data(), 32);
         return base64url_encode(raw);
     };
@@ -2283,8 +2283,8 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
             std::array<std::uint8_t, 24> mac_in{};
             std::memcpy(mac_in.data(), account_id.bytes.data(), 16);
             write_i64_le(mac_in.data() + 16, seq);
-            auto expected = crypto::hmac_sha256(runtime.cursor_key, mac_in);
-            if (!crypto::fixed_time_equals(std::span<const std::uint8_t>(raw->data() + 8, 32), expected)) {
+            auto expected = crypto::hmac_sha384(runtime.cursor_key, mac_in);
+            if (!crypto::fixed_time_equals(std::span<const std::uint8_t>(raw->data() + 8, 32), std::span<const std::uint8_t>(expected.data(), 32))) {
                 return std::nullopt;
             }
             return seq;
@@ -2342,7 +2342,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         if (mut_id.empty() || mut_id.size() > 64) {
             throw BusinessError(Rejection::Invalid, "Missing X-Fsus-Client-Mutation-Id header.");
         }
-        auto fp = crypto::Sha256::hash(std::format("inbox-create|{}|{}", subject, body));
+        auto fp = crypto::Sha384::hash(std::format("inbox-create|{}|{}", subject, body));
 
         auto conn = runtime.pool.acquire();
         auto actor = runtime.require_reader(conn.get(), req);
@@ -2426,7 +2426,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         if (mut_id.empty() || mut_id.size() > 64) {
             throw BusinessError(Rejection::Invalid, "Missing X-Fsus-Client-Mutation-Id header.");
         }
-        auto fp = crypto::Sha256::hash(std::format("inbox-reply|{}|{}", *conv_id, body));
+        auto fp = crypto::Sha384::hash(std::format("inbox-reply|{}|{}", *conv_id, body));
 
         auto conn = runtime.pool.acquire();
         auto actor = runtime.require_reader(conn.get(), req);
@@ -2647,7 +2647,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
 
         auto raw_tok = crypto::random_bytes(32);
         std::string claim_tok = base64url_encode(raw_tok);
-        auto claim_dig = crypto::Sha256::hash(raw_tok);
+        auto claim_dig = crypto::Sha384::hash(raw_tok);
         const std::int64_t exp_ms = unix_ms_now() + 2 * 60 * 1000LL;
         wire::AdminModerationClaim claim{};
 
@@ -2684,7 +2684,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
                 creq.article_id,
                 creq.comment_id,
                 admin.uuid,
-                admin.token_sha256,
+                admin.token_digest,
                 admin.generation,
                 claim_dig,
                 cver,
@@ -2710,11 +2710,11 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         if (!raw_claim || raw_claim->size() != 32) {
             throw BusinessError(Rejection::Invalid, "Invalid moderation claim token.");
         }
-        auto claim_dig = crypto::Sha256::hash(*raw_claim);
+        auto claim_dig = crypto::Sha384::hash(*raw_claim);
         wire::AdminModerationIntent intent{
             dec.article_id, dec.comment_id, dec.expected_status, dec.decision, dec.reason
         };
-        auto stepup_fp = crypto::Sha256::hash(wire::Aeds::encode_record(intent));
+        auto stepup_fp = crypto::Sha384::hash(wire::Aeds::encode_record(intent));
 
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto admin = runtime.require_admin(conn.get(), req, true);
@@ -2775,7 +2775,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         if (!conv_id || *conv_id <= 0) throw BusinessError(Rejection::NotFound, "Conversation not found.");
         std::string body = contracts::decode_admin_inbox_reply_frame(req.require_aeds_body(32768));
         auto mut_id = req.header(wire::headers::ClientMutationId).value_or("admin-reply");
-        auto fp = crypto::Sha256::hash(std::format("admin-reply|{}|{}", *conv_id, body));
+        auto fp = crypto::Sha384::hash(std::format("admin-reply|{}|{}", *conv_id, body));
 
         auto conn = runtime.pool.acquire();
         auto admin = runtime.require_admin(conn.get(), req, false);
@@ -2802,7 +2802,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
             db.execute_args("INSERT INTO public.inbox_admin_reply "
                 "(principal_id, command_id, fingerprint, session_reference, conversation_id, message_id) "
                 "VALUES ($1, $2, $3, $4, $5, $6) ON CONFLICT DO NOTHING",
-                admin.uuid, mut_id, fp, admin.token_sha256, *conv_id, msg_id);
+                admin.uuid, mut_id, fp, admin.token_digest, *conv_id, msg_id);
 
             (void)append_inbox_event(db, reader_uuid, 13, *conv_id, msg_id);
             {
@@ -2850,7 +2850,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
                 "VALUES ($1, $2, $3, $4, $5, $6, pg_catalog.clock_timestamp())",
                 *conv_id,
                 admin.uuid,
-                admin.token_sha256,
+                admin.token_digest,
                 static_cast<std::int16_t>(prev_status),
                 static_cast<std::int16_t>(next_status),
                 reason);

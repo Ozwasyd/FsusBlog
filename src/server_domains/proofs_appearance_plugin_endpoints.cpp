@@ -4,6 +4,8 @@ import std;
 import fsus.types;
 import fsus.sys;
 import fsus.crypto;
+import fsus.pqc;
+import fsus.keystore;
 import fsus.json;
 import fsus.js;
 import fsus.zip;
@@ -66,19 +68,19 @@ struct AppearancePackageInfo {
 
     struct AppearanceCacheEntry {
         std::string root;
-        std::array<std::uint8_t, 32> stat_sha{};
+        std::array<std::uint8_t, 48> stat_sha{};
         std::shared_ptr<const std::vector<AppearancePackageInfo>> pkgs;
     };
     static std::mutex cache_mu;
     static AppearanceCacheEntry cache;
 
     std::vector<std::string> candidate_names;
-    std::array<std::uint8_t, 32> stat_sha{};
+    std::array<std::uint8_t, 48> stat_sha{};
     try {
         auto dir = sys::DirFd::open_dir(root, false, false);
         auto entries = dir.list_entries();
         std::ranges::sort(entries);
-        crypto::Sha256 h;
+        crypto::Sha384 h;
         h.update(root);
         auto feed_u64 = [&](std::uint64_t v) { std::uint8_t b[8]; write_u64_le(b, v); h.update(b); };
         for (const auto& name : entries) {
@@ -106,7 +108,7 @@ struct AppearancePackageInfo {
         for (const auto& name : candidate_names) {
             bool is_font = name.ends_with(".fsfont") || name.ends_with(".woff2");
             auto raw = dir.open_readonly_no_follow(name).read_all(2 * 1024 * 1024);
-            std::string dig = to_lower_hex(crypto::Sha256::hash(raw));
+            std::string dig = to_lower_hex(crypto::Sha384::hash(raw));
             AppearancePackageInfo info;
             info.digest = dig;
             info.is_font = is_font;
@@ -131,25 +133,23 @@ struct AppearancePackageInfo {
             auto zip_entries = zip::read_zip_archive(raw, 64, 4 * 1024 * 1024);
             if (!zip_entries) continue;
             const std::vector<std::uint8_t>* manifest_b = nullptr;
-            const std::vector<std::uint8_t>* sig_b = nullptr;
-            const std::vector<std::uint8_t>* pub_b = nullptr;
+            const std::vector<std::uint8_t>* sig_mldsa_b = nullptr;
             for (const auto& e : *zip_entries) {
                 if (e.path == "manifest.json") manifest_b = &e.data;
-                else if (e.path == "signature.ed25519") sig_b = &e.data;
-                else if (e.path == "public.ed25519") pub_b = &e.data;
+                else if (e.path == "signature.mldsa65") sig_mldsa_b = &e.data;
                 else if (e.path.ends_with(".css")) {
                     info.css_content.assign(reinterpret_cast<const char*>(e.data.data()), e.data.size());
                 } else if (e.path.ends_with(".woff2")) {
                     info.woff2_bytes = e.data;
                 }
             }
-            if (manifest_b && sig_b && pub_b && sig_b->size() == 64 && pub_b->size() == 32) {
-                if (!crypto::ed25519_verify(
-                        std::span<const std::uint8_t, 32>(pub_b->data(), 32),
-                        *manifest_b,
-                        std::span<const std::uint8_t, 64>(sig_b->data(), 64))) {
-                    continue; // fail-closed invalid signature
-                }
+            // Bank-grade fail-closed supply chain: .fstheme/.fsfont ZIP bundles MUST carry a valid
+            // ML-DSA-65 signature verified strictly against the server's pinned ML-DSA-65 trust store.
+            // Self-signed ZIPs carrying an embedded public key are unconditionally rejected!
+            auto trust_store = runtime.get_appearance_trust_store();
+            if (!manifest_b || !sig_mldsa_b || !trust_store || trust_store->empty() ||
+                !keystore::verify_against_pinned_keys(*trust_store, *manifest_b, *sig_mldsa_b, as_bytes("fsus:appearance:v3"))) {
+                continue;
             }
             if (manifest_b) {
                 if (auto doc = json::parse(*manifest_b); doc && doc->is_object()) {
@@ -185,20 +185,20 @@ struct AppearancePackageInfo {
 namespace {
 constexpr std::string_view kUpsertTransparencyHead =
             "INSERT INTO public.publication_transparency_head "
-            "(singleton, seq, entry_sha256, origin, key_id, key_version, key_sha256, attested_at, signature) "
+            "(singleton, seq, entry_sha384, origin, key_id, key_version, key_sha384, attested_at, signature) "
             "VALUES (true, $1, $2, $3, $4, 1, $5, pg_catalog.clock_timestamp(), $6) "
-            "ON CONFLICT (singleton) DO UPDATE SET seq = EXCLUDED.seq, entry_sha256 = EXCLUDED.entry_sha256, "
-            "origin = EXCLUDED.origin, key_id = EXCLUDED.key_id, key_version = EXCLUDED.key_version, key_sha256 = EXCLUDED.key_sha256, "
+            "ON CONFLICT (singleton) DO UPDATE SET seq = EXCLUDED.seq, entry_sha384 = EXCLUDED.entry_sha384, "
+            "origin = EXCLUDED.origin, key_id = EXCLUDED.key_id, key_version = EXCLUDED.key_version, key_sha384 = EXCLUDED.key_sha384, "
             "attested_at = EXCLUDED.attested_at, signature = EXCLUDED.signature";
 }
 
 namespace {
 constexpr std::string_view kInsertPublicationReceipt =
             "INSERT INTO public.article_publication_proof "
-            "(publication_id, origin, key_id, key_version, key_sha256, issued_at, signature, transparency_seq) "
+            "(publication_id, origin, key_id, key_version, key_sha384, issued_at, signature, transparency_seq) "
             "VALUES ($1, $2, $3, 1, $4, $7, $5, $6) ON CONFLICT DO NOTHING";
 constexpr std::string_view kInsertTransparencyEntry =
-            "INSERT INTO public.article_publication_transparency (seq, publication_id, prev_sha256, receipt_sha256, entry_sha256) "
+            "INSERT INTO public.article_publication_transparency (seq, publication_id, prev_sha384, receipt_sha384, entry_sha384) "
             "VALUES ($1, $2, $3, $4, $5) ON CONFLICT DO NOTHING";
 }
 
@@ -208,9 +208,9 @@ void ScheduledTransparencyHead::finish(pg::PgConnection& db) {
     // head row only for the ordered append and commit.
     bool has_head = false;
     std::int64_t seq = 0;
-    std::array<std::uint8_t, 32> previous{};
+    std::array<std::uint8_t, 48> previous{};
     (void)db.query_each(
-        "SELECT seq, entry_sha256 FROM public.publication_transparency_head WHERE singleton FOR UPDATE",
+        "SELECT seq, entry_sha384 FROM public.publication_transparency_head WHERE singleton FOR UPDATE",
         {},
         [&](const pg::PgRowView& rv) {
             if (rv.size() >= 2 && !has_head) {
@@ -218,10 +218,10 @@ void ScheduledTransparencyHead::finish(pg::PgConnection& db) {
                 seq = rv.as_i64(0);
                 if (rv.is_binary(1)) {
                     auto b = rv.as_bytes_view(1);
-                    if (b.size() == 32) std::memcpy(previous.data(), b.data(), 32);
+                    if (b.size() == 48) std::memcpy(previous.data(), b.data(), 48);
                 } else {
                     auto b = rv.as_bytes(1);
-                    if (b.size() == 32) std::memcpy(previous.data(), b.data(), 32);
+                    if (b.size() == 48) std::memcpy(previous.data(), b.data(), 48);
                 }
             }
         });
@@ -237,8 +237,8 @@ void ScheduledTransparencyHead::finish(pg::PgConnection& db) {
     pipe.reserve(receipts.size() * 2 + 1);
     for (const auto& r : receipts) {
         ++seq;
-        crypto::Sha256 hash;
-        hash.update("fsusblog:transparency-entry:v2");
+        crypto::Sha384 hash;
+        hash.update("fsusblog:transparency-entry:v3");
         hash.update(previous);
         hash.update(r.receipt_sha);
         const auto next = hash.finalize();
@@ -255,9 +255,11 @@ void ScheduledTransparencyHead::finish(pg::PgConnection& db) {
         previous = next;
     }
     const auto& last = receipts.back();
-    auto payload = std::format("fsusblog:transparency-head:v2|{}|{}|{}", last.origin, seq, to_lower_hex(previous));
-    const auto sig = crypto::p256_sign_p1363(scalar, as_bytes(payload));
-    wipe_scalar();
+    if (!signer || !signer->ready()) {
+        throw std::runtime_error("ML-DSA-65 signing provider unavailable during scheduled transparency batch.");
+    }
+    auto payload = std::format("fsusblog:transparency-head:v3|{}|{}|{}", last.origin, seq, to_lower_hex(previous));
+    const auto sig = signer->sign_ml_dsa_65(as_bytes(payload), as_bytes("fsusblog:transparency-head:v3"), false);
     const std::array head = {
         P::i64(seq), P::bytea(previous), P::text(last.origin), P::text(last.key_id),
         P::bytea(last.key_sha), P::bytea(sig),
@@ -282,42 +284,22 @@ void record_publication_proof_v2(
     const LockedPublicationSource* locked_source,
     pg::PgTransaction* commit_tx) {
     if (!runtime.capabilities.native_v2_signing_enabled ||
-        runtime.capabilities.native_v2_private_key_file.empty() ||
         rights_snapshot_id <= 0 || outbox_id <= 0) {
         return;
     }
 
-    auto key_raw = sys::read_file_secure_0600(runtime.capabilities.native_v2_private_key_file, 16384);
-    // Keep checking the live file and its permissions. Cache only the public
-    // fingerprint via wait-free RCU, keyed by exact file contents; never retain the scalar.
-    const auto file_sha = crypto::Sha256::hash(key_raw);
-    std::optional<std::array<std::uint8_t, 32>> cached_spki_sha;
-    if (auto guard = runtime.proof_key_fingerprint_rcu.read_guard();
-        guard && crypto::fixed_time_equals(guard->file_sha256, file_sha)) {
-        cached_spki_sha = guard->spki_sha256;
+    auto signer = runtime.get_pq_signer();
+    if (!signer || !signer->ready()) {
+        return;
     }
-
-    std::array<std::uint8_t, 32> spki_sha;
-    std::optional<std::array<std::uint8_t, 32>> scalar;
-    if (cached_spki_sha) {
-        scalar = crypto::p256_load_private_scalar(key_raw);
-        if (!scalar) return;
-        spki_sha = *cached_spki_sha;
-    } else {
-        auto kp = crypto::p256_load_pkcs8(key_raw);
-        if (!kp) return;
-        scalar = kp->private_scalar;
-        spki_sha = crypto::Sha256::hash(kp->spki_der);
-        runtime.proof_key_fingerprint_rcu.store(
-            std::make_shared<const ServerRuntimeContext::ProofKeyFingerprint>(
-                ServerRuntimeContext::ProofKeyFingerprint{file_sha, spki_sha}));
-    }
-    std::string key_id = runtime.capabilities.current_signing_key_id.empty() ? "key-v1" : runtime.capabilities.current_signing_key_id;
+    const std::array<std::uint8_t, 48> spki_sha = signer->spki_sha384();
+    const std::vector<std::uint8_t>& spki_der = signer->spki_der();
+    std::string key_id(signer->key_id());
     std::string origin = runtime.capabilities.public_origin.value_or("https://localhost");
 
     constexpr std::string_view key_sql =
-        "INSERT INTO public.publication_proof_key (key_id, version, spki_sha256, not_before, not_after) "
-        "VALUES ($1, 1, $2, pg_catalog.clock_timestamp() - interval '1 day', pg_catalog.clock_timestamp() + interval '10 years') "
+        "INSERT INTO public.publication_proof_key (key_id, version, algorithm, spki_sha384, public_key, not_before, not_after) "
+        "VALUES ($1, 1, 'ML_DSA_65', $2, $3, pg_catalog.clock_timestamp() - interval '1 day', pg_catalog.clock_timestamp() + interval '10 years') "
         "ON CONFLICT (key_id) DO NOTHING";
     constexpr std::string_view revision_sql =
         "SELECT r.title, r.body, COALESCE(r.author_summary, ''), COALESCE(c.category_id, 0), "
@@ -352,22 +334,22 @@ void record_publication_proof_v2(
     const std::string_view rev_query = locked_source
         ? (verify_prev ? saved_revision_sql : metadata_only_sql)
         : revision_sql;
-    const std::array kp{P::text_view(key_id), P::bytea_view(spki_sha)};
+    const std::array kp{P::text_view(key_id), P::bytea_view(spki_sha), P::bytea_view(spki_der)};
     const std::array rp{
         P::i32(article_id), P::i64(revision),
         P::i64(verify_prev ? locked_source->revision : 0),
     };
     const auto revision_params = std::span{rp}.first(verify_prev ? 3 : 2);
-    std::array<std::uint8_t, 32> content_sha{};
+    std::array<std::uint8_t, 48> content_sha{};
     bool found = false;
     std::int64_t next_seq = 1;
-    std::array<std::uint8_t, 32> prev_sha{};
+    std::array<std::uint8_t, 48> prev_sha{};
 
     auto on_rev_row = [&](const pg::PgRowView& row) {
         const std::size_t metadata = locked_source ? 0 : 2;
         const auto title = locked_source ? locked_source->title : row.as_str_view(0);
         const auto body = locked_source ? locked_source->body : row.as_str_view(1);
-        content_sha = contracts::compute_article_canonical_sha256(
+        content_sha = contracts::compute_article_canonical_sha384(
             article_id, revision, published_at_ms, title, body,
             row.as_str_view(metadata), row.as_i32(metadata + 1), row.as_i32_array(metadata + 2));
         found = true;
@@ -385,17 +367,17 @@ void record_publication_proof_v2(
             {key_sql, kp, {}, true},
             {rev_query, revision_params, on_rev_row, false},
             {
-                "SELECT seq, entry_sha256 FROM public.publication_transparency_head WHERE singleton FOR UPDATE",
+                "SELECT seq, entry_sha384 FROM public.publication_transparency_head WHERE singleton FOR UPDATE",
                 {},
                 [&](const pg::PgRowView& rv) {
                     if (rv.size() >= 2) {
                         next_seq = rv.as_i64(0) + 1;
                         if (rv.is_binary(1)) {
                             auto pb = rv.as_bytes_view(1);
-                            if (pb.size() == 32) std::memcpy(prev_sha.data(), pb.data(), 32);
+                            if (pb.size() == 48) std::memcpy(prev_sha.data(), pb.data(), 48);
                         } else {
                             auto pb = rv.as_bytes(1);
-                            if (pb.size() == 32) std::memcpy(prev_sha.data(), pb.data(), 32);
+                            if (pb.size() == 48) std::memcpy(prev_sha.data(), pb.data(), 48);
                         }
                     }
                 },
@@ -408,18 +390,18 @@ void record_publication_proof_v2(
         if (locked_source) throw std::logic_error("Published revision text could not be verified against the locked source.");
         return;
     }
-    auto policy_sha = crypto::Sha256::hash(std::format("rights:{}:{}", rights_snapshot_id, publication_id));
+    auto policy_sha = crypto::Sha384::hash(std::format("rights:{}:{}", rights_snapshot_id, publication_id));
 
     std::string receipt_payload = std::format(
-        "fsusblog:publication-proof:v2|{}|{}|{}|{}|{}|{}|{}",
+        "fsusblog:publication-proof:v3|{}|{}|{}|{}|{}|{}|{}",
         origin, article_id, publication_id, revision, publication_no,
         to_lower_hex(content_sha), to_lower_hex(policy_sha));
-    auto sig = crypto::p256_sign_p1363(*scalar, as_bytes(receipt_payload));
-    auto receipt_sha = crypto::Sha256::hash(receipt_payload);
+    auto sig = signer->sign_ml_dsa_65(as_bytes(receipt_payload), as_bytes("fsusblog:publication-proof:v3"), false);
+    auto receipt_sha = crypto::Sha384::hash(receipt_payload);
 
     constexpr std::string_view kInsertCanonical =
         "INSERT INTO public.article_publication_canonical "
-        "(publication_id, article_id, revision, publication_no, published_at, transition, rights_snapshot_id, outbox_id, outbox_kind, canonical_version, content_sha256, policy_sha256) "
+        "(publication_id, article_id, revision, publication_no, published_at, transition, rights_snapshot_id, outbox_id, outbox_kind, canonical_version, content_sha384, policy_sha384) "
         "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'publish', $9, $10, $11) ON CONFLICT DO NOTHING";
 
     if (deferred_head) {
@@ -430,18 +412,18 @@ void record_publication_proof_v2(
         deferred_head->receipts.push_back(ScheduledTransparencyHead::Receipt{
             publication_id, published_at_ms, spki_sha, receipt_sha, sig, std::move(origin), std::move(key_id),
         });
-        deferred_head->scalar = *scalar;
+        deferred_head->signer = std::move(signer);
         return;
     }
 
-    crypto::Sha256 eh;
-    eh.update("fsusblog:transparency-entry:v2");
+    crypto::Sha384 eh;
+    eh.update("fsusblog:transparency-entry:v3");
     eh.update(prev_sha);
     eh.update(receipt_sha);
     auto entry_sha = eh.finalize();
 
-    std::string head_msg = std::format("fsusblog:transparency-head:v2|{}|{}|{}", origin, next_seq, to_lower_hex(entry_sha));
-    auto head_sig = crypto::p256_sign_p1363(*scalar, as_bytes(head_msg));
+    std::string head_msg = std::format("fsusblog:transparency-head:v3|{}|{}|{}", origin, next_seq, to_lower_hex(entry_sha));
+    auto head_sig = signer->sign_ml_dsa_65(as_bytes(head_msg), as_bytes("fsusblog:transparency-head:v3"), false);
 
     // A single ordered pipeline sync: canonical -> proof -> digest entry -> singleton head (+ optional fused COMMIT!).
     const std::array<P, 11> canonical_p = {
@@ -485,23 +467,27 @@ void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeC
     router.add(Method::Get, "/integrity/v2/keys.json", [&runtime](const http::Request&) {
         auto conn = runtime.pool.acquire(pg::DbClass::PublicRead);
         auto rows = conn.get().query(
-            "SELECT key_id, version, encode(spki_sha256, 'hex'), not_before, not_after, revoked_at, compromised_at "
+            "SELECT key_id, version, algorithm, encode(spki_sha384, 'hex'), public_key, not_before, not_after, revoked_at, compromised_at "
             "FROM public.publication_proof_key ORDER BY key_id ASC");
         json::Array keys;
         for (const auto& r : rows.rows) {
             json::Object k;
             k.emplace_back("keyId", r[0].as_str());
             k.emplace_back("version", static_cast<std::int64_t>(r[1].as_i32()));
-            k.emplace_back("algorithm", "ECDSA_P256_SHA256");
-            k.emplace_back("spkiSha256", r[2].as_str());
-            k.emplace_back("notBeforeUtc", format_iso8601_utc(r[3].as_unix_ms()));
-            k.emplace_back("notAfterUtc", format_iso8601_utc(r[4].as_unix_ms()));
-            if (!r[5].is_null) k.emplace_back("revokedAtUtc", format_iso8601_utc(r[5].as_unix_ms()));
-            if (!r[6].is_null) k.emplace_back("compromisedAtUtc", format_iso8601_utc(r[6].as_unix_ms()));
+            k.emplace_back("algorithm", r[2].as_str());
+            k.emplace_back("spkiSha384", r[3].as_str());
+            if (!r[4].is_null) {
+                auto pk_bytes = r[4].as_bytes();
+                k.emplace_back("publicKey", base64url_encode(pk_bytes));
+            }
+            k.emplace_back("notBeforeUtc", format_iso8601_utc(r[5].as_unix_ms()));
+            k.emplace_back("notAfterUtc", format_iso8601_utc(r[6].as_unix_ms()));
+            if (!r[7].is_null) k.emplace_back("revokedAtUtc", format_iso8601_utc(r[7].as_unix_ms()));
+            if (!r[8].is_null) k.emplace_back("compromisedAtUtc", format_iso8601_utc(r[8].as_unix_ms()));
             keys.emplace_back(std::move(k));
         }
         json::Object root;
-        root.emplace_back("version", std::int64_t{2});
+        root.emplace_back("version", std::int64_t{3});
         root.emplace_back("origin", runtime.capabilities.public_origin.value_or(""));
         root.emplace_back("keys", std::move(keys));
         return json_ok(json::Value(std::move(root)), "public, max-age=300");
@@ -510,16 +496,16 @@ void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeC
     router.add(Method::Get, "/integrity/v2/log/head.json", [&runtime](const http::Request&) {
         auto conn = runtime.pool.acquire(pg::DbClass::PublicRead);
         auto rows = conn.get().query(
-            "SELECT seq, encode(entry_sha256, 'hex'), origin, key_id, key_version, encode(key_sha256, 'hex'), "
+            "SELECT seq, encode(entry_sha384, 'hex'), origin, key_id, key_version, encode(key_sha384, 'hex'), "
             "       attested_at, encode(signature, 'hex') FROM public.publication_transparency_head WHERE singleton");
         if (rows.empty()) return http::Response::text("Not found.", 404);
         json::Object o;
         o.emplace_back("seq", rows[0][0].as_i64());
-        o.emplace_back("entrySha256", rows[0][1].as_str());
+        o.emplace_back("entrySha384", rows[0][1].as_str());
         o.emplace_back("origin", rows[0][2].as_str());
         o.emplace_back("keyId", rows[0][3].as_str());
         o.emplace_back("keyVersion", static_cast<std::int64_t>(rows[0][4].as_i32()));
-        o.emplace_back("keySha256", rows[0][5].as_str());
+        o.emplace_back("keySha384", rows[0][5].as_str());
         o.emplace_back("attestedAtUtc", format_iso8601_utc(rows[0][6].as_unix_ms()));
         o.emplace_back("signatureHex", rows[0][7].as_str());
         return json_ok(json::Value(std::move(o)), "public, max-age=30");
@@ -533,7 +519,7 @@ void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeC
         auto rows = conn.get().query_args("SELECT r.id, r.revision, rr.enabled, rr.license_type, rr.copyright_holder, rr.copyright_year, "
             "       rr.rights_statement, rr.attribution_template, rr.copy_policy, rr.max_excerpt_chars, "
             "       rr.allow_code_copy, rr.show_public_badge, rr.proof_binding_enabled, "
-            "       encode(c.content_sha256, 'hex'), encode(c.policy_sha256, 'hex'), encode(pf.signature, 'hex') "
+            "       encode(c.content_sha384, 'hex'), encode(c.policy_sha384, 'hex'), encode(pf.signature, 'hex') "
             "FROM public.article_publication_rights r "
             "JOIN public.article_revision_rights rr ON rr.article_id = r.article_id AND rr.revision = r.revision "
             "LEFT JOIN public.article_publication_canonical c ON c.publication_id = r.publication_id "
@@ -558,8 +544,8 @@ void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeC
         o.emplace_back("allowCodeCopy", r[10].as_bool());
         o.emplace_back("showPublicBadge", r[11].as_bool());
         o.emplace_back("proofBindingEnabled", r[12].as_bool());
-        if (!r[13].is_null) o.emplace_back("contentSha256", r[13].as_str());
-        if (!r[14].is_null) o.emplace_back("policySha256", r[14].as_str());
+        if (!r[13].is_null) o.emplace_back("contentSha384", r[13].as_str());
+        if (!r[14].is_null) o.emplace_back("policySha384", r[14].as_str());
         if (!r[15].is_null) o.emplace_back("signatureHex", r[15].as_str());
         return json_ok(json::Value(std::move(o)), "public, max-age=300");
     }, {RatePolicy::Query});
@@ -569,9 +555,9 @@ void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeC
         auto pub_id = parse_int<std::int64_t>(req.route_param("pub").value_or(""));
         if (art_id <= 0 || !pub_id || *pub_id <= 0) return http::Response::text("Not found.", 404);
         auto conn = runtime.pool.acquire(pg::DbClass::PublicRead);
-        auto rows = conn.get().query_args("SELECT c.revision, c.publication_no, c.published_at, encode(c.content_sha256, 'hex'), "
-            "       encode(c.policy_sha256, 'hex'), pf.key_id, encode(pf.signature, 'hex'), "
-            "       t.seq, encode(t.prev_sha256, 'hex'), encode(t.entry_sha256, 'hex') "
+        auto rows = conn.get().query_args("SELECT c.revision, c.publication_no, c.published_at, encode(c.content_sha384, 'hex'), "
+            "       encode(c.policy_sha384, 'hex'), pf.key_id, encode(pf.signature, 'hex'), "
+            "       t.seq, encode(t.prev_sha384, 'hex'), encode(t.entry_sha384, 'hex') "
             "FROM public.article_publication_canonical c "
             "JOIN public.article_publication_proof pf ON pf.publication_id = c.publication_id "
             "LEFT JOIN public.article_publication_transparency t ON t.publication_id = c.publication_id "
@@ -585,14 +571,14 @@ void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeC
         o.emplace_back("revision", r[0].as_i64());
         o.emplace_back("publicationNo", static_cast<std::int64_t>(r[1].as_i32()));
         o.emplace_back("publishedAtUtc", format_iso8601_utc(r[2].as_unix_ms()));
-        o.emplace_back("contentSha256", r[3].as_str());
-        o.emplace_back("policySha256", r[4].as_str());
+        o.emplace_back("contentSha384", r[3].as_str());
+        o.emplace_back("policySha384", r[4].as_str());
         o.emplace_back("keyId", r[5].as_str());
         o.emplace_back("signatureHex", r[6].as_str());
         if (!r[7].is_null) {
             o.emplace_back("transparencySeq", r[7].as_i64());
-            o.emplace_back("prevSha256", r[8].as_str());
-            o.emplace_back("entrySha256", r[9].as_str());
+            o.emplace_back("prevSha384", r[8].as_str());
+            o.emplace_back("entrySha384", r[9].as_str());
         }
         return json_ok(json::Value(std::move(o)), "public, max-age=300");
     }, {RatePolicy::Query});
@@ -765,7 +751,7 @@ void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeC
             const auto& r = rows[i];
             w.i64(r[0].as_i64()).i64(r[1].as_unix_ms()).text(r[2].as_str(), wire::limits::AdminHandleBytes)
              .boolean(r[3].as_bool()).text(r[4].as_str(), 64).text(r[5].as_str(), 64)
-             .text(r[6].as_str(), 64).text(r[7].as_str(), 64);
+             .text(r[6].as_str(), 96).text(r[7].as_str(), 96);
         }
         auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::AdminAppearanceHistory, w.written()));
         resp.set_no_store();
@@ -774,14 +760,14 @@ void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeC
     });
 
     router.add(Method::Get, wire::routes::AdminAppearanceFontDetail, [&runtime](const http::Request& req) {
-        auto dig = req.query_bounded("digest", 64).value_or("");
+        auto dig = req.query_bounded("digest", 96).value_or("");
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         auto admin = runtime.require_admin(conn.get(), req, false);
         for (const auto& p : *scan_appearance_catalog_cached(runtime)) {
             if (p.is_font && p.digest == dig) {
                 wire::AdminAppearanceFontDetail det{
                     p.id, p.version, p.digest, p.name, p.family, p.license_name, p.license_text,
-                    p.face_weight, p.face_style, p.woff2_bytes.empty() ? p.digest : to_lower_hex(crypto::Sha256::hash(p.woff2_bytes)),
+                    p.face_weight, p.face_style, p.woff2_bytes.empty() ? p.digest : to_lower_hex(crypto::Sha384::hash(p.woff2_bytes)),
                     static_cast<std::int32_t>(p.woff2_bytes.size()), p.unicode_range,
                     p.source_kind, p.source_package, p.source_version, p.source_upstream
                 };
@@ -800,10 +786,10 @@ void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeC
         auto cmd = wire::Aeds::decode_record<wire::AdminAppearanceCommand>(
             req.require_aeds_body(wire::limits::AdminAppearanceCommandFrameBytes),
             wire::limits::AdminAppearanceCommandFrameBytes);
-        if ((!cmd.theme.empty() && !is_lower_hex(cmd.theme, 64)) || (!cmd.font.empty() && !is_lower_hex(cmd.font, 64))) {
+        if ((!cmd.theme.empty() && !is_lower_hex(cmd.theme, 96)) || (!cmd.font.empty() && !is_lower_hex(cmd.font, 96))) {
             throw BusinessError(Rejection::Invalid, "Invalid appearance package digest.");
         }
-        auto fp = crypto::Sha256::hash(wire::Aeds::encode_record(cmd));
+        auto fp = crypto::Sha384::hash(wire::Aeds::encode_record(cmd));
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto admin = runtime.require_admin(conn.get(), req, true);
         bool need_proof = false;
@@ -856,9 +842,9 @@ void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeC
     };
 
     auto serve_appearance_font = [&runtime](std::string_view expected_digest) -> http::Response {
-        if (!is_lower_hex(expected_digest, 64)) return http::Response::text("Not found.", 404);
+        if (!is_lower_hex(expected_digest, 96)) return http::Response::text("Not found.", 404);
         for (const auto& p : *scan_appearance_catalog_cached(runtime)) {
-            if (p.is_font && (p.digest == expected_digest || (!p.woff2_bytes.empty() && to_lower_hex(crypto::Sha256::hash(p.woff2_bytes)) == expected_digest))) {
+            if (p.is_font && (p.digest == expected_digest || (!p.woff2_bytes.empty() && to_lower_hex(crypto::Sha384::hash(p.woff2_bytes)) == expected_digest))) {
                 auto r = http::Response::bytes_owned(p.woff2_bytes, "font/woff2", 200);
                 r.set_header("Cache-Control", "public, max-age=31536000, immutable");
                 r.set_header("ETag", std::format("\"{}\"", expected_digest));
@@ -890,7 +876,7 @@ void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeC
     struct PluginConsentEntry {
         Uuid admin_id;
         std::int64_t generation = 0;
-        std::array<std::uint8_t, 32> session_sha256{};
+        std::array<std::uint8_t, 48> session_digest{};
         std::int32_t article_id = 0;
         std::int64_t revision = 0;
         std::int64_t expires_ms = 0;
@@ -960,7 +946,7 @@ void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeC
                 }
             } catch (...) {}
         }
-        std::string plugin_digest = to_lower_hex(crypto::Sha256::hash(
+        std::string plugin_digest = to_lower_hex(crypto::Sha384::hash(
             script_src.empty() ? std::string_view("fsus-builtin-preview-v1") : std::string_view(script_src)));
 
         auto add_security_headers = [](http::Response& resp) {
@@ -984,7 +970,7 @@ void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeC
                 }
                 if (consent_store->entries.size() >= 1024) consent_store->entries.clear();
                 consent_store->entries.emplace(tok, PluginConsentEntry{
-                    admin.uuid, admin.generation, admin.token_sha256, art_id, effective_rev, now_ms + 90'000LL
+                    admin.uuid, admin.generation, admin.token_digest, art_id, effective_rev, now_ms + 90'000LL
                 });
             }
             http::Response resp;
@@ -1025,7 +1011,7 @@ void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeC
                 if (it != consent_store->entries.end()) {
                     const auto& e = it->second;
                     if (e.expires_ms > now_ms && e.admin_id == admin.uuid && e.generation == admin.generation &&
-                        crypto::fixed_time_equals(e.session_sha256, admin.token_sha256) &&
+                        crypto::fixed_time_equals(e.session_digest, admin.token_digest) &&
                         e.article_id == art_id && e.revision == effective_rev) {
                         valid = true;
                     }

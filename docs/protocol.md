@@ -50,7 +50,7 @@ Defined in `contracts/wire.schema.json` (`header`) and enforced statically via `
 ## 3. Schema-Driven Code Generation & Symmetric Validation
 
 `contracts/wire.schema.json` currently defines:
-- **248** `frameTypes`, **277** `routes`, **45** `headers` (`X-Fsus-*`), **231** `limits`, **175** `layouts`
+- **248** `frameTypes`, **278** `routes`, **50** `headers` (`X-Fsus-*`), **231** `limits`, **175** `layouts`
 - **5** `enums` (`AdminSignInState`, `ArticleTrashPurgeDisposition`, `PublicSearchTotalRelation`, `PublicSearchMatchTier`, `PublicSearchSnippetField`)
 - **5** `embeddedRecords`, **23** `fieldGroups`, and **90** top-level `records`
 
@@ -70,7 +70,7 @@ Running `python3 tools/generate_wire.py` generates `src/wire/wire_generated.cppm
 
 Both `encode_record()` and `decode_record()` invoke `validate_record(value)` and enforce `r.finish()` (zero trailing bytes):
 - Valid UTF-8 with no embedded NUL characters (`check_no_nul`).
-- Positive/non-negative IDs, coordinates, and valid `unix_ms` timestamps; 64-char lowercase SHA-256 hex digests; exact base64url token lengths (e.g., 43-char claim tokens, HMAC-signed cursors).
+- Positive/non-negative IDs, coordinates, and valid `unix_ms` timestamps; 96-char lowercase SHA-384 hex digests; exact base64url token lengths (e.g., 43-char claim tokens, HMAC-SHA384 signed cursors, 64-char base64url PoW signatures, `SitePasskeyReferenceBytes = 48`).
 - Admin handles matching `^[a-z][a-z0-9_.-]{0,63}$`, lowercase `[a-z]` site page slugs, `regionMode` in `{"global", "mainland-cn"}`, copyright year `0..9999`.
 - UTF-16 code-unit highlight span bounds that never split surrogate pairs (`validate_snippet_highlights_utf16` on `PublicSearchResult`) and exact vs. lower-bound tier sum reconciliation.
 

@@ -6,8 +6,8 @@
 
 FsusBlogV3 ships as three zero-dependency native C++23 binaries compiled into `build/bin/`:
 
-- `fsusblog-server`: Online HTTP/1.1 + WebSocket (RFC 6455) + HTTP/2 (`h2c` prior knowledge) + native HTTP/3 (`QUIC v1` / `TLS 1.3` / `QPACK`) + AEDS v2 server running under a **DML-only** PostgreSQL 18 role.
-- `fsusblog-cli`: Offline DDL bootstrap (`plan`/`apply`/`verify`), secret generation (`init-secrets`), break-glass `admin-identity`, publication transparency checkpoints, deterministic backup measurement (`backup measure`), extension/appearance inspection, and legacy V1 SQLite3/MySQL/PostgreSQL import (`migrate-legacy`).
+- `fsusblog-server`: Online TCP PQ-TLS 1.3 (`h2`/`http/1.1`/`WSS`) + HTTP/1.1 + WebSocket (RFC 6455) + HTTP/2 (`h2c` prior knowledge) + native HTTP/3 (`QUIC v1` / `PQ-TLS 1.3` / `QPACK`) + AEDS v2 server running under a **DML-only** PostgreSQL 18 role (`SSLRequest` PQ-TLS 1.3 + `SCRAM-SHA-256-PLUS`).
+- `fsusblog-cli`: Offline DDL bootstrap (`plan`/`apply`/`verify`), secret generation (`init-secrets`), EnvelopeV3 KEK rotation & ML-DSA-65 utilities (`keystore`), break-glass `admin-identity`, dual-anchored ML-DSA-65 + SLH-DSA-192s publication transparency checkpoints, deterministic SHA-384 backup measurement (`backup measure`), extension/appearance inspection, and legacy V1 SQLite3/MySQL/PostgreSQL import (`migrate-legacy`).
 - `fsusblog-plugin-worker`: OS-sandboxed deterministic JavaScript pure-Markdown plugin worker (`sandbox-exec` on macOS; `rlimit` + `PR_SET_NO_NEW_PRIVS` + optional `bwrap --unshare-net` on Linux).
 
 ## 1. Deployment Artifacts in `deploy/`
@@ -25,10 +25,10 @@ FsusBlogV3 ships as three zero-dependency native C++23 binaries compiled into `b
 ## 2. Quick Production Bootstrap
 
 ```sh
-# 1. Generate 32-byte CSPRNG runtime keys (save into a 0600 secrets env file)
+# 1. Generate CSPRNG runtime keys including MASTER_KEK, TOTP, recovery pepper & audit HMAC (save into a 0600 secrets env file)
 ./build/bin/fsusblog-cli init-secrets
 
-# 2. Plan, apply, and verify the 182-table PostgreSQL 18 schema (sql/01..05) using a DDL owner role
+# 2. Plan, apply, and verify the 186-table PostgreSQL 18 schema (sql/01..05) using a DDL owner role
 export FSUSBLOG_DB="postgres://fsus_owner:PASSWORD@127.0.0.1:5432/fsusblog_v3"
 ./build/bin/fsusblog-cli plan plan.json
 ./build/bin/fsusblog-cli apply plan.json
@@ -49,18 +49,20 @@ export FSUSBLOG_WEB_DIST_DIR="/srv/fsusblog/web/dist"
 ./build/bin/fsusblog-server --host 127.0.0.1 --port 5080
 ```
 
-If deploying offline import provenance tracking, apply the 2 optional tables in [`sql/optional/private-media-import-origin.sql`](../sql/optional/private-media-import-origin.sql) (total 184 tables across all SQL files).
+If deploying offline import provenance tracking, apply the 2 optional tables in [`sql/optional/private-media-import-origin.sql`](../sql/optional/private-media-import-origin.sql) (total 188 tables across all SQL files).
 
-## 3. Edge Proxy vs. Native HTTP/3 Topology
+## 3. Edge Proxy vs. Native PQ-TLS 1.3 / HTTP/3 Topology
 
 Two production network topologies are supported:
 
 1. **Edge Reverse Proxy (Recommended for shared hosts / ACME management)**:
    - Terminate public HTTPS/HTTP/3 at Caddy (`deploy/Caddyfile`) or Nginx 1.25+ (`deploy/nginx.conf.example`) and proxy to `127.0.0.1:5080` over `h2c` (Caddy) or HTTP/1.1 keep-alive (Nginx), keeping WebSocket wake paths on HTTP/1.1.
    - Set `FSUSBLOG_TRUST_LOOPBACK_PROXY=1` so `fsusblog-server` enforces loopback peer origin, single valid `X-Forwarded-For` (`$remote_addr`), and `X-Forwarded-Proto: https` fail-closed.
-2. **Direct Native HTTP/3 (QUIC v1 + TLS 1.3 + QPACK, zero external TLS libraries)**:
-   - Set both `FSUSBLOG_TLS_CERT_PATH` (PEM chain, `<= 512 KiB`) and `FSUSBLOG_TLS_KEY_PATH` (ECDSA P-256 or Ed25519 PEM/DER, `<= 64 KiB`).
-   - `FSUSBLOG_HTTP3` auto-enables (`1`) when both paths are provided (fail-closed if explicitly `1` without certs); `FSUSBLOG_HTTP3_PORT` defaults to the TCP listener port; `FSUSBLOG_ALT_SVC=1` advertises `Alt-Svc: h3=":<port>"; ma=86400`.
+2. **Direct Native PQ-TLS 1.3 (TCP `h2`/`http/1.1`/`WSS`) + HTTP/3 (QUIC v1 + PQ-TLS 1.3 + QPACK, zero external TLS libraries)**:
+   - Set both `FSUSBLOG_TLS_CERT_PATH` (PEM chain, `<= 512 KiB`) and `FSUSBLOG_TLS_KEY_PATH` (ML-DSA-65 RFC 9881, ECDSA P-256, or Ed25519 PEM/DER, `<= 64 KiB`). Optionally set `FSUSBLOG_TLS_PQ_ONLY=1` to require `X25519MLKEM768` (`0x11EC`) or pure `ML-KEM-768` (`0x0201`).
+   - For PostgreSQL 18 transport encryption, configure `FSUSBLOG_PG_SSLMODE=verify-full` and `FSUSBLOG_PG_SSLROOTCERT=/path/to/pg-ca.pem` (enabling `SSLRequest` PQ-TLS 1.3 and `SCRAM-SHA-256-PLUS` channel binding).
+   - For at-rest secret sealing and HSM custody, configure `FSUSBLOG_MASTER_KEK_FILE` (or `FSUSBLOG_MASTER_KEK_HEX`), `FSUSBLOG_SLH_SIGNING_KEY_PATH`, and optionally `FSUSBLOG_PKCS11_MODULE` / `FSUSBLOG_PKCS11_SLOT` / `FSUSBLOG_PKCS11_PIN_FILE` / `FSUSBLOG_PKCS11_KEY_LABEL`.
+   - `FSUSBLOG_HTTP3` auto-enables (`1`) when both TLS paths are provided (fail-closed if explicitly `1` without certs); `FSUSBLOG_HTTP3_PORT` defaults to the TCP listener port; `FSUSBLOG_ALT_SVC=1` advertises `Alt-Svc: h3=":<port>"; ma=86400`.
    - RFC 8470 (`Early-Data: 1` on `POST`/`PUT`/`DELETE` -> `425 Too Early`) is enforced uniformly across HTTP/1.1, HTTP/2, and HTTP/3.
 
 For protocol internals, budgets, and tuning details, see:

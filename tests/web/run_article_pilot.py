@@ -99,7 +99,7 @@ def seed_reader_metadata(stack: E2EStack, article: int) -> dict:
             SELECT encode(content_hash, 'hex') FROM public.article_publication_media
             WHERE article_id = {article} AND publication_id = {publication} AND asset_id = '{asset}'
         """)
-        assert len(digest) == 64
+        assert len(digest) == 96
         return f"/public-media/{article}/{publication}/{digest}"
 
     return dict(publication=str(publication), links=[(f"/category/{stack.cat_id}", category)] + [

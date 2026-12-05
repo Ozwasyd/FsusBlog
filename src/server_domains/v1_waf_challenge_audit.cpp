@@ -4,6 +4,8 @@ import std;
 import fsus.types;
 import fsus.sys;
 import fsus.crypto;
+import fsus.pqc;
+import fsus.keystore;
 import fsus.v1_crypto;
 import fsus.json;
 import fsus.aeds;
@@ -466,16 +468,16 @@ void record_v1_audit_event(
         constexpr std::int32_t audit_lock_domain = 0x46535553;
         constexpr std::int32_t audit_lock_key = 0x41554454;
         const std::array lock_params = {pg::PgParam::i32(audit_lock_domain), pg::PgParam::i32(audit_lock_key)};
-        std::array<std::uint8_t, 32> prev_sha{};
+        std::array<std::uint8_t, 48> prev_sha{};
         const std::array<pg::PgPipelineItem, 2> lock_and_head = {{
             {"SELECT pg_catalog.pg_advisory_xact_lock($1, $2)", lock_params, {}, true},
             {
-                "SELECT entry_sha256 FROM public.v1_audit_log ORDER BY seq DESC LIMIT 1",
+                "SELECT entry_sha384 FROM public.v1_audit_log ORDER BY seq DESC LIMIT 1",
                 {},
                 [&prev_sha](const pg::PgRowView& rv) {
                     if (rv.size() > 0 && !rv.is_null(0)) {
                         auto pb = rv.as_bytes(0);
-                        if (pb.size() == 32) std::memcpy(prev_sha.data(), pb.data(), 32);
+                        if (pb.size() == 48) std::memcpy(prev_sha.data(), pb.data(), 48);
                     }
                 },
                 false,
@@ -483,14 +485,15 @@ void record_v1_audit_event(
         }};
         (void)db.execute_pipeline(lock_and_head);
 
-        crypto::Sha256 h;
+        crypto::Sha384 h;
         h.update(prev_sha);
         h.update(canonical);
         auto entry_sha = h.finalize();
-        auto hmac = crypto::hmac_sha256(runtime.cursor_key, entry_sha);
+        // Persistent KEK-derived 48-byte audit key -> full 48-byte HMAC-SHA384 (no truncation!)
+        auto hmac = crypto::hmac_sha384(runtime.audit_hmac_key(), entry_sha);
 
         db.execute_args("INSERT INTO public.v1_audit_log "
-            "(stream, actor_id, actor_role, action, target_type, target_id, outcome, detail_json, prev_sha256, entry_sha256, hmac_sha256) "
+            "(stream, actor_id, actor_role, action, target_type, target_id, outcome, detail_json, prev_sha384, entry_sha384, hmac_sha384) "
             "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
             stream, actor_id, actor_role, action, target_type, target_id, outcome, detail_json, prev_sha, entry_sha, hmac);
     };
@@ -535,7 +538,7 @@ void map_v1_waf_challenge_audit_endpoints(http::Router& router, ServerRuntimeCon
     // =========================================================================
     router.add(Method::Post, "/api/binary/security/challenge", [&runtime](const http::Request& req) {
         auto doc = decode_aeds_json_body(req);
-        std::string provider = std::string(doc.str_or("provider", "pow_sha256"));
+        std::string provider = std::string(doc.str_or("provider", "pow_sha384"));
         std::string scope = std::string(doc.str_or("scope", "default"));
         std::string cid = to_lower_hex(crypto::random_bytes(16));
         std::string salt = to_lower_hex(crypto::random_bytes(16));
@@ -549,11 +552,11 @@ void map_v1_waf_challenge_audit_endpoints(http::Router& router, ServerRuntimeCon
         cobj.emplace_back("scope", scope);
         cobj.emplace_back("salt", salt);
         cobj.emplace_back("expiresAtUtc", format_iso8601_utc(exp_ms));
-        std::array<std::uint8_t, 32> ans_hash{};
+        std::array<std::uint8_t, 48> ans_hash{};
 
-        if (provider == "pow_sha256") {
+        if (provider == "pow_sha384" || provider == "pow_sha256") {
             cobj.emplace_back("difficulty", static_cast<std::int64_t>(diff));
-            ans_hash = crypto::Sha256::hash(salt);
+            ans_hash = crypto::Sha384::hash(salt);
         } else if (provider == "pospace_argon2id_v1") {
             int mem_kib = 32;
             int time_cost = 2;
@@ -563,14 +566,14 @@ void map_v1_waf_challenge_audit_endpoints(http::Router& router, ServerRuntimeCon
             cobj.emplace_back("parallelism", std::int64_t{1});
             cobj.emplace_back("difficultyBits", static_cast<std::int64_t>(bits));
             diff = bits;
-            ans_hash = crypto::Sha256::hash("argon2id:" + salt);
+            ans_hash = crypto::Sha384::hash("argon2id:" + salt);
         } else if (provider == "human_read_proof_v1") {
             cobj.emplace_back("minDwellMs", std::int64_t{800});
             cobj.emplace_back("minScrollRatio", 0.25);
-            ans_hash = crypto::Sha256::hash("human-read:" + salt);
+            ans_hash = crypto::Sha384::hash("human-read:" + salt);
         } else if (provider == "passkey_step_up_v1" || provider == "admin_passkey_step_up_v1") {
             cobj.emplace_back("requiresWebAuthn", true);
-            ans_hash = crypto::Sha256::hash(provider + ":" + salt);
+            ans_hash = crypto::Sha384::hash(provider + ":" + salt);
         } else if (provider == "perception_localization_v2") {
             auto rnd = crypto::random_bytes(2);
             int tx = 60 + (rnd[0] % 200);
@@ -578,17 +581,16 @@ void map_v1_waf_challenge_audit_endpoints(http::Router& router, ServerRuntimeCon
             int rad = 22;
             cobj.emplace_back("svg", render_localization_svg(tx, ty, rad, "blue circle"));
             cobj.emplace_back("radius", static_cast<std::int64_t>(rad));
-            // Store target coordinates in answer_hash? Store in challenge_json & hash canonical target
             cobj.emplace_back("_targetX", static_cast<std::int64_t>(tx));
             cobj.emplace_back("_targetY", static_cast<std::int64_t>(ty));
-            ans_hash = crypto::Sha256::hash(std::format("{}:{}:{}", tx, ty, rad));
+            ans_hash = crypto::Sha384::hash(std::format("{}:{}:{}", tx, ty, rad));
         } else if (provider == "perception_micro_interaction_v2") {
             auto rnd = crypto::random_bytes(1);
             int target_dx = 90 + (rnd[0] % 140);
             cobj.emplace_back("trackWidth", std::int64_t{280});
             cobj.emplace_back("targetOffsetPx", static_cast<std::int64_t>(target_dx));
             cobj.emplace_back("tolerancePx", std::int64_t{12});
-            ans_hash = crypto::Sha256::hash(std::format("slide:{}", target_dx));
+            ans_hash = crypto::Sha384::hash(std::format("slide:{}", target_dx));
         } else if (provider == "perception_character_v3") {
             static constexpr std::string_view kAlpha = "ABCDEFGHJKLMNPQRSTUVWXYZ23456789";
             auto rnd = crypto::random_bytes(5);
@@ -596,13 +598,13 @@ void map_v1_waf_challenge_audit_endpoints(http::Router& router, ServerRuntimeCon
             for (auto b : rnd) code.push_back(kAlpha[b % kAlpha.size()]);
             cobj.emplace_back("svg", render_character_svg(code));
             cobj.emplace_back("audioWavBase64", render_audio_wav_b64(code));
-            ans_hash = crypto::Sha256::hash(to_ascii_lower(code));
+            ans_hash = crypto::Sha384::hash(to_ascii_lower(code));
         } else {
             throw BusinessError(Rejection::Invalid, "Unknown security challenge provider.");
         }
 
         std::string stored_json = json::stringify(json::Value(cobj));
-        auto ip_h = crypto::Sha256::hash(req.remote_ip);
+        auto ip_h = crypto::Sha384::hash(req.remote_ip);
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
             db.execute_args("INSERT INTO public.v1_security_challenge "
@@ -644,17 +646,22 @@ void map_v1_waf_challenge_audit_endpoints(http::Router& router, ServerRuntimeCon
             std::string salt = (cdoc && cdoc->find("salt")) ? std::string(cdoc->find("salt")->as_str()) : "";
 
             bool ok = false;
-            if (provider == "pow_sha256") {
+            if (provider == "pow_sha384") {
                 std::string nonce = std::string(doc.str_or("nonce"));
-                auto h = crypto::Sha256::hash(salt + ":" + nonce);
-                ok = crypto::verify_leading_zero_bits(h, static_cast<std::uint32_t>(diff));
+                auto h = crypto::Sha384::hash(salt + ":" + nonce);
+                ok = crypto::verify_leading_zero_bits_384(h, static_cast<std::uint32_t>(diff));
+            } else if (provider == "pow_sha256") {
+                std::string nonce = std::string(doc.str_or("nonce"));
+                auto h = crypto::Sha384::hash(salt + ":" + nonce);
+                ok = crypto::verify_leading_zero_bits_384(h, static_cast<std::uint32_t>(diff)) ||
+                     crypto::verify_leading_zero_bits(crypto::Sha256::hash(salt + ":" + nonce), static_cast<std::uint32_t>(diff));
             } else if (provider == "pospace_argon2id_v1") {
                 std::string nonce = std::string(doc.str_or("nonce"));
-                v1_crypto::Argon2Params ap{.time_cost = 2, .memory_kib = 32, .parallelism = 1, .tag_len = 32};
+                v1_crypto::Argon2Params ap{.time_cost = 2, .memory_kib = 32, .parallelism = 1, .tag_len = 48};
                 auto tag = v1_crypto::argon2id_hash(as_bytes(salt + ":" + nonce), as_bytes(salt), ap);
-                std::array<std::uint8_t, 32> dig{};
-                std::memcpy(dig.data(), tag.data(), 32);
-                ok = crypto::verify_leading_zero_bits(dig, static_cast<std::uint32_t>(diff));
+                std::array<std::uint8_t, 48> dig{};
+                std::memcpy(dig.data(), tag.data(), 48);
+                ok = crypto::verify_leading_zero_bits_384(dig, static_cast<std::uint32_t>(diff));
             } else if (provider == "human_read_proof_v1") {
                 std::int64_t dwell = doc.i64_or("dwellMs", 0);
                 double scroll = doc.f64_or("scrollRatio", 0.0);
@@ -679,7 +686,7 @@ void map_v1_waf_challenge_audit_endpoints(http::Router& router, ServerRuntimeCon
                 ok = (std::abs(off - tgt) <= tol && dur >= 120);
             } else if (provider == "perception_character_v3") {
                 std::string ans = doc.find("answer") ? to_ascii_lower(doc.find("answer")->as_str()) : "";
-                auto h = crypto::Sha256::hash(ans);
+                auto h = crypto::Sha384::hash(ans);
                 ok = crypto::fixed_time_equals(h, ans_hash);
             }
 
@@ -687,7 +694,7 @@ void map_v1_waf_challenge_audit_endpoints(http::Router& router, ServerRuntimeCon
             db.execute("UPDATE public.v1_security_challenge SET status = 'verified' WHERE id = $1", p);
 
             std::string tok_msg = std::format("chal-pass|{}|{}|{}|{}", cid, provider, scope, unix_ms_now() + 300000LL);
-            pass_token = base64url_encode(as_bytes(tok_msg)) + "." + to_lower_hex(crypto::hmac_sha256(runtime.pow_hmac_key, as_bytes(tok_msg)));
+            pass_token = base64url_encode(as_bytes(tok_msg)) + "." + to_lower_hex(crypto::hmac_sha384(runtime.pow_hmac_key, as_bytes(tok_msg)));
         });
 
         return aeds_json_resp(json::obj("verified", true, "provider", provider, "passToken", pass_token));
@@ -998,12 +1005,12 @@ void map_v1_waf_challenge_audit_endpoints(http::Router& router, ServerRuntimeCon
         pg::PgResult rows;
         if (!stream_q.empty()) {
             rows = db.query_args("SELECT seq, stream, actor_id, actor_role, action, target_type, target_id, outcome, detail_json, "
-                "       encode(entry_sha256, 'hex'), occurred_at FROM public.v1_audit_log WHERE stream = $1 ORDER BY seq DESC LIMIT 100",
+                "       encode(entry_sha384, 'hex'), occurred_at FROM public.v1_audit_log WHERE stream = $1 ORDER BY seq DESC LIMIT 100",
                 stream_q);
         } else {
             rows = db.query(
                 "SELECT seq, stream, actor_id, actor_role, action, target_type, target_id, outcome, detail_json, "
-                "       encode(entry_sha256, 'hex'), occurred_at FROM public.v1_audit_log ORDER BY seq DESC LIMIT 100");
+                "       encode(entry_sha384, 'hex'), occurred_at FROM public.v1_audit_log ORDER BY seq DESC LIMIT 100");
         }
         json::Array arr;
         for (const auto& r : rows.rows) {
@@ -1017,7 +1024,7 @@ void map_v1_waf_challenge_audit_endpoints(http::Router& router, ServerRuntimeCon
                 "targetId", r[6].as_str(),
                 "outcome", r[7].as_str(),
                 "detailJson", r[8].as_str(),
-                "entrySha256", r[9].as_str(),
+                "entrySha384", r[9].as_str(),
                 "occurredAtUtc", format_iso8601_utc(r[10].as_unix_ms())));
         }
         return json::obj("entries", std::move(arr));
@@ -1025,12 +1032,12 @@ void map_v1_waf_challenge_audit_endpoints(http::Router& router, ServerRuntimeCon
 
     add_admin_route(router, runtime, Method::Get, "/api/binary/author/audit/summary", [](pg::PgConnection& db, const AuthenticatedActor&, const http::Request&) {
         auto total = db.scalar("SELECT COUNT(*) FROM public.v1_audit_log")->as_i64(0);
-        auto tip = db.query("SELECT seq, encode(entry_sha256, 'hex') FROM public.v1_audit_log ORDER BY seq DESC LIMIT 1");
-        auto cp = db.query("SELECT id, seq_to, encode(tip_sha256, 'hex') FROM public.v1_audit_checkpoint ORDER BY id DESC LIMIT 1");
+        auto tip = db.query("SELECT seq, encode(entry_sha384, 'hex') FROM public.v1_audit_log ORDER BY seq DESC LIMIT 1");
+        auto cp = db.query("SELECT id, seq_to, encode(tip_sha384, 'hex') FROM public.v1_audit_checkpoint ORDER BY id DESC LIMIT 1");
         return json::obj(
             "totalEntries", total,
             "latestSeq", tip.empty() ? std::int64_t{0} : tip[0][0].as_i64(),
-            "tipSha256", tip.empty() ? "" : tip[0][1].as_str(),
+            "tipSha384", tip.empty() ? "" : tip[0][1].as_str(),
             "latestCheckpointId", cp.empty() ? std::int64_t{0} : cp[0][0].as_i64());
     });
 
@@ -1040,7 +1047,7 @@ void map_v1_waf_challenge_audit_endpoints(http::Router& router, ServerRuntimeCon
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         (void)runtime.require_admin(conn.get(), req, false);
         auto r = conn.get().query_args("SELECT seq, stream, actor_id, actor_role, action, target_type, target_id, outcome, detail_json, "
-            "       encode(prev_sha256, 'hex'), encode(entry_sha256, 'hex'), encode(hmac_sha256, 'hex'), occurred_at "
+            "       encode(prev_sha384, 'hex'), encode(entry_sha384, 'hex'), encode(hmac_sha384, 'hex'), occurred_at "
             "FROM public.v1_audit_log WHERE seq = $1",
             seq);
         if (r.empty()) throw BusinessError(Rejection::NotFound, "Audit log entry not found.");
@@ -1054,9 +1061,9 @@ void map_v1_waf_challenge_audit_endpoints(http::Router& router, ServerRuntimeCon
             "targetId", r[0][6].as_str(),
             "outcome", r[0][7].as_str(),
             "detailJson", r[0][8].as_str(),
-            "prevSha256", r[0][9].as_str(),
-            "entrySha256", r[0][10].as_str(),
-            "hmacSha256", r[0][11].as_str(),
+            "prevSha384", r[0][9].as_str(),
+            "entrySha384", r[0][10].as_str(),
+            "hmacSha384", r[0][11].as_str(),
             "occurredAtUtc", format_iso8601_utc(r[0][12].as_unix_ms())));
     }, {RatePolicy::Query, true});
 
@@ -1066,10 +1073,10 @@ void map_v1_waf_challenge_audit_endpoints(http::Router& router, ServerRuntimeCon
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         (void)runtime.require_admin(conn.get(), req, false);
         auto rows = conn.get().query_args("SELECT seq, stream, actor_id, actor_role, action, target_type, target_id, outcome, detail_json, "
-            "       prev_sha256, entry_sha256, hmac_sha256 FROM public.v1_audit_log WHERE seq <= $1 ORDER BY seq ASC",
+            "       prev_sha384, entry_sha384, hmac_sha384 FROM public.v1_audit_log WHERE seq <= $1 ORDER BY seq ASC",
             target_seq);
         if (rows.empty()) throw BusinessError(Rejection::NotFound, "Audit log entry not found.");
-        std::array<std::uint8_t, 32> expected_prev{};
+        std::array<std::uint8_t, 48> expected_prev{};
         bool chain_ok = true;
         bool hmac_ok = true;
         std::int64_t broken_at = 0;
@@ -1082,12 +1089,12 @@ void map_v1_waf_challenge_audit_endpoints(http::Router& router, ServerRuntimeCon
             std::string canonical = std::format("fsus:audit:v1|{}|{}|{}|{}|{}|{}|{}|{}",
                 r[1].as_str(), r[2].as_str(), r[3].as_str(), r[4].as_str(),
                 r[5].as_str(), r[6].as_str(), r[7].as_str(), r[8].as_str());
-            crypto::Sha256 h; h.update(prev); h.update(canonical);
+            crypto::Sha384 h; h.update(prev); h.update(canonical);
             auto calc = h.finalize();
             if (!crypto::fixed_time_equals(calc, ent)) { chain_ok = false; broken_at = r[0].as_i64(); break; }
-            auto calc_mac = crypto::hmac_sha256(runtime.cursor_key, calc);
-            if (!crypto::fixed_time_equals(calc_mac, mac)) hmac_ok = false;
-            std::memcpy(expected_prev.data(), ent.data(), 32);
+            auto calc_mac384 = crypto::hmac_sha384(runtime.audit_hmac_key(), calc);
+            if (!crypto::fixed_time_equals(calc_mac384, mac)) hmac_ok = false;
+            std::memcpy(expected_prev.data(), ent.data(), 48);
         }
 
         return aeds_json_resp(json::obj(
@@ -1096,26 +1103,36 @@ void map_v1_waf_challenge_audit_endpoints(http::Router& router, ServerRuntimeCon
             "hmacValid", hmac_ok,
             "checkedCount", rows.row_count(),
             "brokenAtSeq", broken_at,
-            "tipSha256", to_lower_hex(expected_prev)));
+            "tipSha384", to_lower_hex(expected_prev)));
     }, {RatePolicy::Query, true});
 
     add_admin_route<pg::DbClass::Mutation>(router, runtime, Method::Post, "/api/binary/author/audit/checkpoint", [&runtime](pg::PgConnection& conn_db, const AuthenticatedActor&, const http::Request&) {
         std::int64_t cp_id = 0, seq_to = 0;
         std::string tip_hex;
         runtime.lease.run_protected_on(conn_db, [&](pg::PgConnection& db) {
-            auto tip = db.query("SELECT seq, entry_sha256 FROM public.v1_audit_log ORDER BY seq DESC LIMIT 1");
+            auto tip = db.query("SELECT seq, entry_sha384 FROM public.v1_audit_log ORDER BY seq DESC LIMIT 1");
             if (tip.empty()) throw BusinessError(Rejection::Conflict, "No audit entries to checkpoint.");
             seq_to = tip[0][0].as_i64();
             auto tip_b = tip[0][1].as_bytes();
             tip_hex = to_lower_hex(tip_b);
             auto prev_to = db.scalar("SELECT COALESCE(MAX(seq_to), 0) FROM public.v1_audit_checkpoint")->as_i64(0);
-            std::string sig_hex = to_lower_hex(crypto::hmac_sha256(runtime.cursor_key, tip_b));
-            std::string kid = runtime.capabilities.current_signing_key_id.empty() ? "hmac-v1" : runtime.capabilities.current_signing_key_id;
-            cp_id = db.scalar_args("INSERT INTO public.v1_audit_checkpoint (seq_from, seq_to, tip_sha256, signature_hex, key_id) "
+            std::string sig_hex;
+            std::string kid;
+            const std::string cp_msg = std::format("fsus:audit-checkpoint:v3|{}|{}|{}", prev_to, seq_to, tip_hex);
+            if (auto signer = runtime.get_pq_signer(); signer && signer->ready()) {
+                // Bank-grade ML-DSA-65 signature with mandatory verify-after-sign fault injection guard
+                auto pq_sig = signer->sign_ml_dsa_65(as_bytes(cp_msg), as_bytes("fsus:audit-checkpoint:v3"), true);
+                sig_hex = to_lower_hex(pq_sig);
+                kid = std::string(signer->key_id());
+            } else {
+                sig_hex = to_lower_hex(crypto::hmac_sha384(runtime.audit_hmac_key(), as_bytes(cp_msg)));
+                kid = "hmac-sha384-v3";
+            }
+            cp_id = db.scalar_args("INSERT INTO public.v1_audit_checkpoint (seq_from, seq_to, tip_sha384, signature_hex, key_id) "
                 "VALUES ($1, $2, $3, $4, $5) RETURNING id",
                 prev_to, seq_to, tip_b, sig_hex, kid)->as_i64();
         });
-        return json::obj("checkpointId", cp_id, "seqTo", seq_to, "tipSha256", tip_hex);
+        return json::obj("checkpointId", cp_id, "seqTo", seq_to, "tipSha384", tip_hex);
     }, RatePolicy::Command);
 }
 

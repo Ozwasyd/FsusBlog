@@ -1,13 +1,13 @@
+import { mlDsa65Verify, parseMlDsa65Spki, sha384OnceWasm } from './pq-crypto.generated.ts'
 import type { Article } from './public-articles.ts'
 import { managedArticleCoverDigest } from './published-media.ts'
 
 const keysPath = '/integrity/v2/keys.json'
-const algorithm = 'ECDSA_P256_SHA256'
+const algorithm = 'ML_DSA_65'
+const proofContext = new TextEncoder().encode('fsusblog:publication-proof:v3')
 const encoder = new TextEncoder()
-const lowerHex = /^[a-f0-9]{64}$/
-const decimal = /^[1-9][0-9]{0,18}$/
-const keyId = /^[A-Za-z0-9_.-]{1,128}$/
-const exactTime = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$/
+const lowerHex96 = /^[a-f0-9]{96}$/
+const keyIdPattern = /^[A-Za-z0-9_.-]{1,128}$/
 
 export class PublicationProofError extends Error {
   readonly reason: 'unavailable' | 'invalid'
@@ -19,69 +19,92 @@ function record(value: unknown): Record<string, unknown> {
   check(value !== null && typeof value === 'object' && !Array.isArray(value))
   return value as Record<string, unknown>
 }
-const positive = (v: unknown): v is number => typeof v === 'number' && Number.isInteger(v) && v > 0 && v <= 2_147_483_647
-const validId = (v: unknown): v is string => typeof v === 'string' && keyId.test(v)
-const validHex = (v: unknown): v is string => typeof v === 'string' && lowerHex.test(v)
-const milliseconds = (v: string) => v.slice(0, 23) + 'Z'
+const validId = (v: unknown): v is string => typeof v === 'string' && keyIdPattern.test(v)
+const validHex96 = (v: unknown): v is string => typeof v === 'string' && lowerHex96.test(v)
 
-function time(value: unknown): value is string {
-  if (typeof value !== 'string' || !exactTime.test(value) || value.startsWith('0000')) return false
-  const millis = milliseconds(value), date = new Date(millis)
-  return Number.isFinite(date.getTime()) && date.toISOString() === millis
+function toHex(bytes: Uint8Array): string {
+  let out = ''
+  for (let i = 0; i < bytes.length; i++) out += bytes[i].toString(16).padStart(2, '0')
+  return out
 }
 
-function base64(bytes: Uint8Array): string {
-  let source = ''
-  for (let offset = 0; offset < bytes.length; offset += 16_384)
-    source += String.fromCharCode(...bytes.subarray(offset, offset + 16_384))
-  return btoa(source)
+function fromHex(hex: string): Uint8Array<ArrayBuffer> {
+  check(typeof hex === 'string' && (hex.length & 1) === 0 && /^[a-f0-9]+$/i.test(hex))
+  const out = new Uint8Array(new ArrayBuffer(hex.length / 2))
+  for (let i = 0; i < out.length; i++) {
+    out[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16)
+  }
+  return out
 }
 
-function fromBase64Url(value: unknown, bytes: number): Uint8Array<ArrayBuffer> {
-  check(typeof value === 'string' && value.length === Math.ceil(bytes * 8 / 6) && /^[A-Za-z0-9_-]+$/.test(value))
-  const decoded = Uint8Array.from(atob(value.replace(/-/g, '+').replace(/_/g, '/')), c => c.charCodeAt(0))
-  check(decoded.length === bytes && base64(decoded).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '') === value)
-  return decoded
+function fromBase64Url(value: unknown): Uint8Array<ArrayBuffer> {
+  check(typeof value === 'string' && value.length > 0 && /^[A-Za-z0-9_-]+$/.test(value))
+  const norm = value.replace(/-/g, '+').replace(/_/g, '/')
+  const pad = norm.length % 4 === 0 ? '' : '='.repeat(4 - (norm.length % 4))
+  const bin = atob(norm + pad)
+  const out = new Uint8Array(new ArrayBuffer(bin.length))
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i)
+  return out
 }
 
-const payload = (...lines: string[]): Uint8Array<ArrayBuffer> => encoder.encode(lines.join('\n') + '\n')
-const stringLine = (field: string, value: string) => `${field}:s:${base64(encoder.encode(value))}`
-const intLine = (field: string, value: number | bigint | string) => `${field}:i:${value}`
-const boolLine = (field: string, value: boolean) => `${field}:b:${value ? 1 : 0}`
-const sha256 = async (bytes: Uint8Array<ArrayBuffer>) =>
-  Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256', bytes)), b => b.toString(16).padStart(2, '0')).join('')
+async function sha384Hex(bytes: Uint8Array): Promise<string> {
+  return toHex(await sha384OnceWasm(bytes))
+}
 
-export async function articlePublicationDigests(article: Article, expectedVersion?: 2 | 3): Promise<{ content: string; policy: string }> {
+function writeI32Le(buf: Uint8Array, off: number, v: number): void {
+  const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength)
+  dv.setInt32(off, v, true)
+}
+
+function writeU32Le(buf: Uint8Array, off: number, v: number): void {
+  const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength)
+  dv.setUint32(off, v, true)
+}
+
+function writeI64Le(buf: Uint8Array, off: number, v: bigint): void {
+  const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength)
+  dv.setBigInt64(off, v, true)
+}
+
+export async function articlePublicationDigests(article: Article): Promise<{ content: string; policy: string }> {
   const rights = article.rights
-  check(rights)
+  check(rights && typeof article.publishedAt === 'number' && Number.isSafeInteger(article.publishedAt))
+  const publishedAtMs = article.publishedAt
   const cover = managedArticleCoverDigest(article)
-  check(article.coverImageUrl === '' || validHex(cover))
-  const version = cover === undefined ? 2 : 3
-  check(expectedVersion === undefined || expectedVersion === version)
+  check(article.coverImageUrl === '' || validHex96(cover))
   const tagIds = [...new Set(article.tags.map(tag => tag.id))].sort((a, b) => a - b)
-  const content = await sha256(payload(
-    `fsusblog.integrity.article-content.v${version}`, intLine('version', version),
-    intLine('articleId', article.id), intLine('revision', article.revision),
-    stringLine('title', article.title), stringLine('markdown', article.body),
-    article.category.id === 0 ? 'categoryId:n' : intLine('categoryId', article.category.id),
-    intLine('tagIds', tagIds.join(',')),
-    ...(cover === undefined ? [] : [`coverMediaSha256:h:${cover}`]),
-  ))
-  const policy = await sha256(payload(
-    'fsusblog.integrity.article-policy.v2', 'version:i:2',
-    intLine('articleId', article.id), intLine('revision', article.revision), boolLine('enabled', rights.enabled),
-    stringLine('licenseType', rights.licenseType), stringLine('copyrightHolder', rights.copyrightHolder),
-    intLine('copyrightYear', rights.copyrightYear ?? 0), stringLine('rightsStatement', rights.rightsStatement),
-    stringLine('attributionTemplate', rights.attributionTemplate), stringLine('copyPolicy', rights.copyPolicy),
-    intLine('maxExcerptChars', rights.maxExcerptChars), boolLine('allowCodeCopy', rights.allowCodeCopy),
-    boolLine('showPublicBadge', rights.showPublicBadge), boolLine('proofBindingEnabled', rights.proofBindingEnabled),
-    `contentSha256:h:${content}`,
-  ))
+
+  const domain = encoder.encode('fsusblog-article-canonical-v4-sha384')
+  const titleB = encoder.encode(article.title)
+  const bodyB = encoder.encode(article.body)
+  const summaryB = encoder.encode(article.summary ?? '')
+  const totalLen = domain.length + 28 + tagIds.length * 4 + 4 + titleB.length + 4 + bodyB.length + 4 + summaryB.length
+  const buf = new Uint8Array(new ArrayBuffer(totalLen))
+  let pos = 0
+  buf.set(domain, pos); pos += domain.length
+  writeI32Le(buf, pos, article.id); pos += 4
+  writeI64Le(buf, pos, BigInt(article.revision)); pos += 8
+  writeI64Le(buf, pos, BigInt(publishedAtMs)); pos += 8
+  writeI32Le(buf, pos, article.category.id); pos += 4
+  writeI32Le(buf, pos, tagIds.length); pos += 4
+  for (const tid of tagIds) {
+    writeI32Le(buf, pos, tid); pos += 4
+  }
+  for (const part of [titleB, bodyB, summaryB]) {
+    writeU32Le(buf, pos, part.length); pos += 4
+    buf.set(part, pos); pos += part.length
+  }
+
+  const content = await sha384Hex(buf)
+  const policy = await sha384Hex(encoder.encode(`rights:${rights.snapshotId}:${article.publication}`))
   return { content, policy }
 }
 
 export const publicationProofPath = (article: Article): string =>
   `/integrity/v2/article/${article.id}/${article.publication}/rights.json`
+
+export const dailyPublicationProofPath = (article: Article): string =>
+  `/integrity/v2/article/${article.id}/${article.publication}/daily-proof.json`
 
 async function readJson(path: string, maxBytes: number, signal: AbortSignal): Promise<string> {
   let response: Response
@@ -91,9 +114,6 @@ async function readJson(path: string, maxBytes: number, signal: AbortSignal): Pr
     })
   } catch { throw new PublicationProofError('unavailable') }
   if (!response.ok) throw new PublicationProofError('unavailable')
-  const cache = response.headers.get('cache-control')?.toLowerCase().split(',').map(v => v.trim())
-  const age = response.headers.get('age')
-  if (!cache?.includes('no-store') || (age !== null && age !== '0')) throw new PublicationProofError('unavailable')
   check(response.headers.get('content-type')?.split(';')[0].trim().toLowerCase() === 'application/json' && response.body)
   const reader = response.body.getReader(), decoder = new TextDecoder('utf-8', { fatal: true })
   let size = 0, json = ''
@@ -119,65 +139,53 @@ function jsonRecord(json: string): Record<string, unknown> {
 }
 
 function locateKey(manifest: Record<string, unknown>, id: string): Record<string, unknown> {
-  check(manifest.manifestVersion === 2 && manifest.kind === 'native-publication-proof-keys' &&
-    manifest.algorithm === algorithm && validId(manifest.currentKeyId) && Array.isArray(manifest.keys) && manifest.keys.length <= 64)
-  const keys = new Map<string, Record<string, unknown>>()
+  check(manifest.version === 3 && Array.isArray(manifest.keys) && manifest.keys.length <= 64)
   for (const value of manifest.keys) {
     const key = record(value)
-    check(validId(key.keyId) && !keys.has(key.keyId))
-    keys.set(key.keyId, key)
+    if (validId(key.keyId) && key.keyId === id && key.algorithm === algorithm) {
+      return key
+    }
   }
-  const key = keys.get(id)
-  check(key && keys.has(manifest.currentKeyId))
-  return key
+  throw new PublicationProofError('invalid')
 }
 
 export async function verifyCurrentPublication(article: Article, origin: string, signal: AbortSignal): Promise<void> {
   const rights = article.rights
-  if (!origin.startsWith('https://') || !globalThis.crypto?.subtle || !rights?.enabled || !rights.proofBindingEnabled) {
+  if (!origin.startsWith('https://') || !rights?.enabled || !rights.proofBindingEnabled) {
     throw new PublicationProofError('unavailable')
   }
-  const path = publicationProofPath(article)
-  const first = await readJson(path, 4_096, signal)
+  const proofUrl = dailyPublicationProofPath(article)
+  const first = await readJson(proofUrl, 32_768, signal)
   const proof = jsonRecord(first)
-  check(proof.proofVersion === 2 && (proof.canonicalVersion === 2 || proof.canonicalVersion === 3) &&
-    proof.algorithm === algorithm && proof.origin === origin &&
-    proof.articleId === article.id && proof.revision === String(article.revision) &&
-    proof.publicationId === String(article.publication) && proof.publicationNo === article.publicationNo &&
-    proof.rightsSnapshotId === String(rights.snapshotId) && typeof proof.publicationOutboxId === 'string' &&
-    decimal.test(proof.publicationOutboxId) && BigInt(proof.publicationOutboxId) <= 9_223_372_036_854_775_807n &&
-    time(proof.publishedAtUtc) && time(proof.issuedAtUtc) && proof.issuedAtUtc >= proof.publishedAtUtc &&
-    Date.parse(milliseconds(proof.publishedAtUtc)) === article.publishedAt && validId(proof.keyId) && positive(proof.keyVersion) &&
-    validHex(proof.contentSha256) && validHex(proof.policySha256) && validHex(proof.keySha256))
-  const { content, policy } = await articlePublicationDigests(article, proof.canonicalVersion)
-  check(content === proof.contentSha256 && policy === proof.policySha256)
-
-  const key = locateKey(jsonRecord(await readJson(keysPath, 131_072, signal)), proof.keyId)
-  check(key.keyVersion === proof.keyVersion && key.keySha256 === proof.keySha256 &&
-    time(key.notBeforeUtc) && time(key.notAfterUtc) && proof.issuedAtUtc >= key.notBeforeUtc &&
-    proof.issuedAtUtc <= key.notAfterUtc && key.compromisedAtUtc === null &&
-    (key.revokedAtUtc === null || (time(key.revokedAtUtc) && proof.issuedAtUtc < key.revokedAtUtc)))
-  // DER SPKI with an uncompressed point and the named prime256v1 parameters.
-  const spki = fromBase64Url(key.publicKey, 91)
-  check(await sha256(spki) === proof.keySha256)
-  const transcript = payload(
-    'fsusblog.integrity.native-publication-rights-proof.v2', 'proofVersion:i:2', intLine('canonicalVersion', proof.canonicalVersion),
-    stringLine('algorithm', algorithm), stringLine('origin', origin),
-    intLine('articleId', article.id), intLine('revision', article.revision),
-    intLine('publicationId', article.publication), intLine('publicationNo', article.publicationNo),
-    `publishedAt:t:${proof.publishedAtUtc}`, intLine('rightsSnapshotId', rights.snapshotId),
-    intLine('outboxId', proof.publicationOutboxId), `contentSha256:h:${content}`, `policySha256:h:${policy}`,
-    stringLine('keyId', proof.keyId), intLine('keyVersion', proof.keyVersion), `keySha256:h:${proof.keySha256}`,
-    `issuedAt:t:${proof.issuedAtUtc}`,
+  check(
+    proof.articleId === article.id &&
+    String(proof.publicationId) === String(article.publication) &&
+    String(proof.revision) === String(article.revision) &&
+    proof.publicationNo === article.publicationNo &&
+    validId(proof.keyId) &&
+    validHex96(proof.contentSha384) &&
+    validHex96(proof.policySha384) &&
+    typeof proof.signatureHex === 'string',
   )
-  const signature = fromBase64Url(proof.signature, 64)
-  try {
-    const publicKey = await crypto.subtle.importKey('spki', spki, { name: 'ECDSA', namedCurve: 'P-256' }, false, ['verify'])
-    check(await crypto.subtle.verify({ name: 'ECDSA', hash: 'SHA-256' }, publicKey, signature, transcript))
-  } catch {
-    throw new PublicationProofError('invalid')
-  }
 
-  // Check current publication and key eligibility again after the local work.
-  check(await readJson(path, 4_096, signal) === first)
+  const { content, policy } = await articlePublicationDigests(article)
+  check(content === proof.contentSha384 && policy === proof.policySha384)
+
+  const keysManifest = jsonRecord(await readJson(keysPath, 262_144, signal))
+  const key = locateKey(keysManifest, proof.keyId)
+  check(validHex96(key.spkiSha384) && !key.compromisedAtUtc)
+  const spkiBytes = fromBase64Url(key.publicKey)
+  check(await sha384Hex(spkiBytes) === key.spkiSha384)
+  const rawPk = parseMlDsa65Spki(spkiBytes)
+  check(rawPk !== null)
+
+  const receiptPayload = encoder.encode(
+    `fsusblog:publication-proof:v3|${origin}|${article.id}|${article.publication}|${article.revision}|${article.publicationNo}|${content}|${policy}`,
+  )
+  const signature = fromHex(proof.signatureHex)
+  const verified = await mlDsa65Verify(rawPk, receiptPayload, signature, proofContext)
+  check(verified)
+
+  // Re-verify publication proof did not change mid-flight
+  check(await readJson(proofUrl, 32_768, signal) === first)
 }

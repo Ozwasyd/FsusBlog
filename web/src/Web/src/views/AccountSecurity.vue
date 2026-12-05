@@ -11,6 +11,7 @@ import { announceSiteAuthChange, readSiteAuthority, withSiteAuthMutation } from 
 import SecuritySectionCard from '../components/SecuritySectionCard.vue'
 import SiteDisplayName from './SiteDisplayName.vue'
 import SitePasskeys from './SitePasskeys.vue'
+import SitePqDeviceKeys from './SitePqDeviceKeys.vue'
 import SiteRecoveryKey from './SiteRecoveryKey.vue'
 import SiteSessions from './SiteSessions.vue'
 
@@ -282,6 +283,7 @@ function changeSecuritySession<T>(epoch: number, change: (signal: AbortSignal) =
       </SecuritySectionCard>
 
       <SitePasskeys />
+      <SitePqDeviceKeys />
       <SiteRecoveryKey />
       <SiteSessions />
     </div>

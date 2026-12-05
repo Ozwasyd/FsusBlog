@@ -493,13 +493,13 @@ void map_v1_cluster_ops_telemetry_endpoints(http::Router& router, ServerRuntimeC
     add_admin_route(router, runtime, Method::Get, "/api/binary/author/ops/backup", [](pg::PgConnection& db, const AuthenticatedActor&, const http::Request&) {
         auto tcnt = db.scalar("SELECT COUNT(*) FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid=c.relnamespace WHERE n.nspname='public' AND c.relkind='r'")->as_i64(0);
         auto dbsz = db.scalar("SELECT pg_database_size(current_database())")->as_i64(0);
-        auto cp = db.query("SELECT id, seq_to, encode(tip_sha256, 'hex') FROM public.v1_audit_checkpoint ORDER BY id DESC LIMIT 1");
+        auto cp = db.query("SELECT id, seq_to, encode(tip_sha384, 'hex') FROM public.v1_audit_checkpoint ORDER BY id DESC LIMIT 1");
         return json::obj(
             "tableCount", tcnt,
             "databaseSizeBytes", dbsz,
             "cliBackupCommand", "fsusblog-cli backup measure",
             "latestAuditCheckpointId", cp.empty() ? std::int64_t{0} : cp[0][0].as_i64(),
-            "latestAuditTipSha256", cp.empty() ? "" : cp[0][2].as_str());
+            "latestAuditTipSha384", cp.empty() ? "" : cp[0][2].as_str());
     });
 
     add_admin_cached_route(router, runtime, Method::Get, "/api/binary/author/ops/dangerous-operations/policy", [](const AuthenticatedActor&, const http::Request&) {

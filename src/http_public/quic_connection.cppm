@@ -3,6 +3,7 @@ export module fsus.quic.connection;
 import std;
 import fsus.types;
 import fsus.crypto;
+import fsus.tls;
 import fsus.http.types;
 import fsus.quic.wire;
 import fsus.quic.crypto;
@@ -24,8 +25,9 @@ struct QuicConnectionConfig {
     std::shared_ptr<const crypto::TlsIdentity> tls_identity; // Server only
     std::string alpn = "h3";
     std::string client_sni = "localhost"; // Client only
-    CipherSuite client_preferred_cipher = CipherSuite::Aes128GcmSha256;
-    std::uint16_t client_key_share_group = 0x001D;
+    CipherSuite client_preferred_cipher = CipherSuite::Aes256GcmSha384;
+    std::uint16_t client_key_share_group = tls::kGroupX25519MlKem768;
+    bool tls_pq_only = false;
     std::uint64_t max_idle_timeout_ms = 30'000;
     std::uint64_t max_concurrent_bidi_streams = 64;
     std::uint64_t max_concurrent_uni_streams = 16;

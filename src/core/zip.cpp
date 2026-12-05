@@ -21,7 +21,7 @@ namespace {
 
 // Exact compile-time GF(2) exponentiation mod IEEE 802.3 CRC-32 polynomial (0xEDB88320):
 // Returns reflected 32-bit polynomial (x^exp mod P(x)) where bit 31 = x^0, bit 0 = x^31.
-consteval std::uint32_t crc32_xpow_refl(std::size_t exp) noexcept {
+[[maybe_unused]] consteval std::uint32_t crc32_xpow_refl(std::size_t exp) noexcept {
     // Fast O(log exp) GF(2) squaring via 32x32 bit-matrix multiplication
     auto gf2_mul = [](std::uint32_t a, std::uint32_t b) consteval noexcept -> std::uint32_t {
         std::uint32_t res = 0;

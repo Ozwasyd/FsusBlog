@@ -14,7 +14,7 @@ import {
 export type { AdminSiteConfigCommand, AdminSiteConfigState };
 
 const encoder = new TextEncoder();
-const hexDigestPattern = /^[a-f0-9]{64}$/;
+const hexDigestPattern = /^[a-f0-9]{96}$/;
 const hexColorPattern = /^#[0-9a-fA-F]{6}$/;
 const emailPattern = /^[A-Za-z0-9._+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/;
 const assetSegmentPattern = /^[A-Za-z0-9._-]+$/;

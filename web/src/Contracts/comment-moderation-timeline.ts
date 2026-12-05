@@ -17,7 +17,7 @@ export type ModerationTimeline = {
   events: ModerationTimelineEvent[];
 };
 
-type CommentRevision = { version: number; content: string; contentSha256: string; operation: string; createdAtUtc: string };
+type CommentRevision = { version: number; content: string; contentSha384: string; operation: string; createdAtUtc: string };
 export type CommentRevisionPage = { rows: CommentRevision[]; next: number | null };
 
 export function validModerationCoordinates(article: string, comment: string): boolean {
@@ -49,7 +49,7 @@ export function readCommentRevisions(article: string, comment: string, before: n
     const rows = JSON.parse(decodeUtf8(payload)) as CommentRevision[];
     if (!Array.isArray(rows) || rows.length < 1 || rows.length > 64 || rows.some((row, index) =>
       !row || !Number.isSafeInteger(row.version) || row.version < 1 || index > 0 && rows[index - 1].version !== row.version + 1 ||
-      typeof row.content !== 'string' || typeof row.contentSha256 !== 'string' || !/^[a-f0-9]{64}$/.test(row.contentSha256) ||
+      typeof row.content !== 'string' || typeof row.contentSha384 !== 'string' || !/^[a-f0-9]{96}$/.test(row.contentSha384) ||
       !['created', 'edited', 'deleted'].includes(row.operation) || typeof row.createdAtUtc !== 'string' ||
       !Number.isFinite(Date.parse(row.createdAtUtc))) || before !== null && rows[0].version !== before - 1) throw invalid();
     const last = rows[rows.length - 1].version;

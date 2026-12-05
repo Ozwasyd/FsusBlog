@@ -31,7 +31,7 @@ class IntegrityThemeAndCliE2ETest(unittest.TestCase):
         self.assertEqual(st, 200)
         log_head = json.loads(raw)
         self.assertGreaterEqual(log_head["seq"], 2)
-        self.assertEqual(len(log_head["signatureHex"]), 128)
+        self.assertEqual(len(log_head["signatureHex"]), 6618)
 
         st, _, _, raw = s.req("GET", f"/integrity/v2/article/{art_id}/{s.pub_id}/daily-proof.json")
         self.assertEqual(st, 200)
@@ -48,10 +48,13 @@ class IntegrityThemeAndCliE2ETest(unittest.TestCase):
 
         cp_out = s.cli_json("publication-transparency", "checkpoint-daily")
         self.assertTrue(cp_out["ok"])
+        self.assertTrue(cp_out["dualAnchoredSlhDsa192s"])
         self.assertGreaterEqual(cp_out["seq"], 2)
 
         tr_ver = s.cli_json("publication-transparency", "verify")
         self.assertTrue(tr_ver["ok"])
+        self.assertTrue(tr_ver["mlDsa65HeadVerified"])
+        self.assertTrue(tr_ver["slhDsa192sCheckpointVerified"])
         self.assertGreaterEqual(tr_ver["entryCount"], 2)
 
         st, _, _, raw = s.req("GET", "/integrity/v2/checkpoints/head.json")
@@ -141,8 +144,8 @@ class IntegrityThemeAndCliE2ETest(unittest.TestCase):
         self.assertEqual(json.loads(raw)["responsibleParty"], "Editorial")
 
         bm_out = s.cli_json("backup", "measure")
-        self.assertEqual(bm_out["tableCount"], 182)
-        self.assertEqual(len(bm_out["manifestSha256"]), 64)
+        self.assertEqual(bm_out["tableCount"], 186)
+        self.assertEqual(len(bm_out["manifestSha384"]), 96)
 
         self.assertTrue(s.cli_json("article-public-media", "verify")["ok"])
         self.assertTrue(s.cli_json("extension", "init")["initialized"])
@@ -309,7 +312,7 @@ class IntegrityThemeAndCliE2ETest(unittest.TestCase):
         self.assertEqual((proof["articleId"], proof["publicationId"], proof["revision"], proof["publicationNo"]),
                          (article_id, publication_id, published_revision, 1))
         self.assertEqual(proof["keyId"], "key-v1")
-        self.assertEqual(len(proof["signatureHex"]), 128)
+        self.assertEqual(len(proof["signatureHex"]), 6618)
         canonical = s.cli_json("publication-canonical", "verify", str(publication_id))
         self.assertTrue(canonical["ok"])
         self.assertEqual((canonical["publicationCount"], canonical["canonicalVerified"], canonical["canonicalMismatched"]),

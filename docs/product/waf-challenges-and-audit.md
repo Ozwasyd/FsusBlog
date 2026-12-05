@@ -9,7 +9,7 @@
 Implements V1-Fusion edge defense-in-depth directly inside `fsusblog-server`:
 
 - Lock-free pre-route **WAF & anti-crawler shield** (`evaluate_v1_waf_shield`) wired ahead of routing on HTTP/1.1, HTTP/2, and HTTP/3.
-- **8 built-in zero-dependency security challenge providers** (including SHA-256 PoW, Argon2id Proof-of-Space, human read proof, Passkey step-ups, and pure-C++ SVG/WAV perception challenges).
+- **8 built-in zero-dependency security challenge providers** (including SHA-384 PoW, Argon2id Proof-of-Space, human read proof, Passkey step-ups, and pure-C++ SVG/WAV perception challenges).
 - CSP violation telemetry (`/api/security/csp-report`).
 - Cross-node serialized, **tamper-evident hash-chained audit logs** (`v1_audit_log`) with local JSONL spill fallback and detached signed checkpoints (`v1_audit_checkpoint`).
 
@@ -39,27 +39,27 @@ Issued via `POST /api/binary/security/challenge`, verified via `.../verify`, and
 
 | # | Provider ID | Challenge & Verification Rule |
 | --- | --- | --- |
-| 1 | `pow_sha256` | `SHA-256(salt:nonce)` leading zero bits `>= difficulty` (adaptive, clamped `4..24`) |
+| 1 | `pow_sha384` (accepts legacy `pow_sha256` request alias) | `SHA-384(salt:nonce)` leading zero bits `>= difficulty` (adaptive, clamped `4..24`) |
 | 2 | `pospace_argon2id_v1` | RFC 9106 Argon2id (`m = 32 KiB, t = 2, p = 1, tag = 32 B`, password `salt:nonce`, salt `salt`) leading zero bits `>= min(difficulty, 12)` |
 | 3 | `human_read_proof_v1` | Client telemetry proves `dwellMs >= 800 && scrollRatio >= 0.25` |
 | 4 | `passkey_step_up_v1` | Requires active authenticated reader session (`optional_reader`) |
 | 5 | `admin_passkey_step_up_v1` | Requires active authenticated admin session (`require_admin`) |
 | 6 | `perception_localization_v2` | Pure-C++ 320×180 SVG with target blue circle at random `(tx, ty, r = 22)` (`_targetX/_targetY` stripped); verifies `(cx - tx)^2 + (cy - ty)^2 <= r^2` |
 | 7 | `perception_micro_interaction_v2` | 280 px slider track with random `targetOffsetPx` in `[90, 229]`, `tolerancePx = 12`; verifies `|offsetPx - target| <= 12 && durationMs >= 120` |
-| 8 | `perception_character_v3` | 5-character code (`ABCDEFGHJKLMNPQRSTUVWXYZ23456789`) rendered as pure-C++ rotated-text SVG + 8 kHz 8-bit mono PCM sine-tone WAV (`audioWavBase64`); constant-time SHA-256 verification on lowercased answer |
+| 8 | `perception_character_v3` | 5-character code (`ABCDEFGHJKLMNPQRSTUVWXYZ23456789`) rendered as pure-C++ rotated-text SVG + 8 kHz 8-bit mono PCM sine-tone WAV (`audioWavBase64`); constant-time SHA-384 verification on lowercased answer |
 
 ### 3.3 Tamper-Evident Hash-Chained Audit Log & Checkpoints
 
-- **Ordering & Pipelining (`record_v1_audit_event`)**: Acquires cross-node PostgreSQL transaction lock `pg_advisory_xact_lock(0x46535553, 0x41554454)` (`"FSUS"`, `"AUDT"`) pipelined in 1 RTT with the current tip `entry_sha256` query (reusing an existing caller transaction when present).
-- **Hash & HMAC Chain**:
+- **Ordering & Pipelining (`record_v1_audit_event`)**: Acquires cross-node PostgreSQL transaction lock `pg_advisory_xact_lock(0x46535553, 0x41554454)` (`"FSUS"`, `"AUDT"`) pipelined in 1 RTT with the current tip `entry_sha384` query (reusing an existing caller transaction when present).
+- **Hash, Persistent HMAC & ML-DSA-65 Checkpoints**:
   - `canonical = "fsus:audit:v1|{stream}|{actor_id}|{actor_role}|{action}|{target_type}|{target_id}|{outcome}|{detail_json}"` (`stream IN ('security','admin','moderation','system')`)
-  - `entry_sha256 = SHA-256(prev_sha256 || canonical)`
-  - `hmac_sha256 = HMAC-SHA256(runtime.cursor_key, entry_sha256)`
+  - `entry_sha384 = SHA-384(prev_sha384 || canonical)` (96-hex)
+  - `hmac_sha384 = HMAC-SHA384(persistent_audit_hmac_key, entry_sha384)` (keyed from `FSUSBLOG_AUDIT_HMAC_KEY_HEX` or HKDF-derived from `MasterKeyring`)
 - **Spill Fallback**: If PostgreSQL fails during audit append, falls back to appending JSONL under a process-local mutex to `{data_dir}/audit-spill.jsonl`.
-- **Verification & Detached Checkpoints**:
+- **Verification & Detached ML-DSA-65 Checkpoints**:
   - `GET /api/binary/author/audit` (`?stream=`), `GET .../audit/summary`, `GET .../audit/{id:long}`
-  - `GET /api/binary/author/audit/{id:long}/verify`: Walks `seq 1..id`, verifying every `prev_sha256`, `entry_sha256`, and `hmac_sha256`.
-  - `POST /api/binary/author/audit/checkpoint`: Persists `(seq_from, seq_to, tip_sha256, HMAC, key_id)` in `v1_audit_checkpoint`.
+  - `GET /api/binary/author/audit/{id:long}/verify`: Walks `seq 1..id`, verifying every `prev_sha384`, `entry_sha384`, and `hmac_sha384`.
+  - `POST /api/binary/author/audit/checkpoint`: Persists `(seq_from, seq_to, tip_sha384, HMAC-SHA384, key_id, mldsa65_sig)` in `v1_audit_checkpoint`.
 
 ### 3.4 Admin Security Console Routes (49 Total Routes Across Domain 3)
 

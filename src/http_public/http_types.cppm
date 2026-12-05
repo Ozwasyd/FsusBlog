@@ -503,6 +503,8 @@ struct RequestPipelineConfig {
     bool admin_enabled = true;
     bool enable_http2 = true;
     bool enable_http3 = false;
+    bool enable_tcp_tls = false;
+    bool tls_pq_only = false;
     std::uint16_t http3_port = 0;
     std::shared_ptr<const crypto::TlsIdentity> tls_identity;
     bool advertise_alt_svc = true;

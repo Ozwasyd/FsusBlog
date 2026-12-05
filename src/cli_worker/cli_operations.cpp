@@ -16,8 +16,8 @@ namespace {
 
 constexpr std::int64_t kBootstrapAdvisoryLock = 4815262471654073021LL;
 
-[[nodiscard]] std::string compute_bundled_schema_sha256() {
-    crypto::Sha256 h;
+[[nodiscard]] std::string compute_bundled_schema_sha384() {
+    crypto::Sha384 h;
     h.update(resources::sql_01_core());
     h.update("\n");
     h.update(resources::sql_02_authoring());
@@ -68,7 +68,7 @@ void print_usage() {
         "  ticket <NAME>                       Issue one-time login ticket for reader/operator account\n"
         "  revoke <NAME>                       Increment user generation and revoke all sessions\n"
         "  media-webp schema                   Upgrade media format CHECK constraints to allow WebP (format 3)\n"
-        "  publication-canonical verify [ID]   Verify canonical SHA-256 & Merkle root of active publications\n"
+        "  publication-canonical verify [ID]   Verify canonical SHA-384 & Merkle root of active publications\n"
         "  publication-transparency <subcmd>   enable | checkpoint-release | checkpoint-daily | checkpoint-daily-auto | verify\n"
         "  extension <subcmd>                  init | status | trust | activate | deactivate | quarantine | release | inspect-fstheme\n"
         "  comment <subcmd>                    handle | policy | moderate\n"
@@ -78,14 +78,20 @@ void print_usage() {
         "  notify <USER> <SUBJECT> <BODY>      Deliver offline system notice to reader inbox\n"
         "  backup measure [--hold-snapshot]    Measure PostgreSQL database, deterministic table manifest & media footprint\n"
         "  platform-plugin [render <ID>] ...   Run sandboxed deterministic ES module plugin\n"
+        "  keystore rewrap <KEY_FILE>          Re-wrap EnvelopeV3 key file under current FSUSBLOG_MASTER_KEK_*\n"
         "  migrate-legacy <sqlite|mysql|pg> <SRC> [--dry-run] Import legacy V1 SQLite3/MySQL/PG into PG 18\n";
 }
 
 int cmd_init_secrets() {
+    auto k_kek = crypto::random_bytes(32);
+    auto k_aud = crypto::random_bytes(48);
     auto k1 = crypto::random_bytes(32);
-    auto k2 = crypto::random_bytes(32);
-    auto k3 = crypto::random_bytes(32);
-    std::cout << "FSUSBLOG_TOTP_KEY_HEX=" << to_lower_hex(k1) << "\n"
+    auto k2 = crypto::random_bytes(48);
+    auto k3 = crypto::random_bytes(48);
+    std::cout << "FSUSBLOG_MASTER_KEK_ID=kek-v1\n"
+              << "FSUSBLOG_MASTER_KEK_HEX=" << to_lower_hex(k_kek) << "\n"
+              << "FSUSBLOG_AUDIT_HMAC_KEY_HEX=" << to_lower_hex(k_aud) << "\n"
+              << "FSUSBLOG_TOTP_KEY_HEX=" << to_lower_hex(k1) << "\n"
               << "FSUSBLOG_RECOVERY_KEY_PEPPER_HEX=" << to_lower_hex(k2) << "\n"
               << "FSUSBLOG_SUBSCRIPTION_HMAC_KEY_HEX=" << to_lower_hex(k3) << "\n";
     return 0;
@@ -116,7 +122,7 @@ int cmd_plan(std::span<const std::string_view> rest) {
     json::Object plan_obj;
     plan_obj.emplace_back("version", std::int64_t{1});
     plan_obj.emplace_back("schemaVersion", std::int64_t{1});
-    plan_obj.emplace_back("schemaSha256", compute_bundled_schema_sha256());
+    plan_obj.emplace_back("schemaSha384", compute_bundled_schema_sha384());
     plan_obj.emplace_back("target", std::move(target_obj));
 
     std::string serialized = json::stringify(json::Value(std::move(plan_obj))) + "\n";
@@ -141,10 +147,10 @@ int cmd_apply(std::span<const std::string_view> rest) {
     if (!parsed || !parsed->is_object()) {
         throw std::runtime_error("Invalid PLAN.json format.");
     }
-    const auto* sha_v = parsed->find("schemaSha256");
-    const std::string expected_sha = compute_bundled_schema_sha256();
+    const auto* sha_v = parsed->find("schemaSha384");
+    const std::string expected_sha = compute_bundled_schema_sha384();
     if (!sha_v || !sha_v->is_string() || sha_v->as_str() != expected_sha) {
-        throw std::runtime_error("PLAN.json schemaSha256 does not match this binary's bundled SQL schema.");
+        throw std::runtime_error("PLAN.json schemaSha384 does not match this binary's bundled SQL schema.");
     }
 
     auto db = connect_from_env();
@@ -289,9 +295,11 @@ int cmd_admin_identity(std::span<const std::string_view> rest) {
             db.execute("DELETE FROM public.site_recovery_rebind WHERE user_id = $1", dp);
             db.execute("DELETE FROM public.site_recovery_key WHERE user_id = $1", dp);
             db.execute("DELETE FROM public.passkey_credential WHERE user_id = $1", dp);
+            db.execute("DELETE FROM public.passkey_device_pq_enroll WHERE user_id = $1", dp);
+            db.execute("DELETE FROM public.passkey_device_pq_key WHERE user_id = $1", dp);
         }
 
-        auto [tok, dig] = crypto::generate_token_43();
+        auto [tok, dig] = crypto::generate_token_43_sha384();
         const std::int64_t exp_ms = unix_ms_now() + 10 * 60 * 1000LL;
         db.execute_args("INSERT INTO public.login_ticket (digest, user_id, expires_at) VALUES ($1, $2, $3)",
             dig, pid, pg::PgTimestamptz{exp_ms});
@@ -364,6 +372,8 @@ int cmd_admin_identity(std::span<const std::string_view> rest) {
             db.execute("DELETE FROM public.site_recovery_rebind WHERE user_id = $1", dp);
             db.execute("DELETE FROM public.site_recovery_key WHERE user_id = $1", dp);
             db.execute("DELETE FROM public.passkey_credential WHERE user_id = $1", dp);
+            db.execute("DELETE FROM public.passkey_device_pq_enroll WHERE user_id = $1", dp);
+            db.execute("DELETE FROM public.passkey_device_pq_key WHERE user_id = $1", dp);
         }
         if (sub == "disable") {
             db.execute("DELETE FROM public.mfa_recovery_code WHERE user_id = $1", dp);
@@ -374,7 +384,7 @@ int cmd_admin_identity(std::span<const std::string_view> rest) {
             pid, sub);
 
         if (sub == "rotate-passkey") {
-            auto [tok, dig] = crypto::generate_token_43();
+            auto [tok, dig] = crypto::generate_token_43_sha384();
             const std::int64_t exp_ms = unix_ms_now() + 10 * 60 * 1000LL;
             db.execute_args("INSERT INTO public.login_ticket (digest, user_id, expires_at) VALUES ($1, $2, $3)",
                 dig, pid, pg::PgTimestamptz{exp_ms});
@@ -426,7 +436,7 @@ int cmd_operator_or_ticket(std::string_view name, bool ensure_admin) {
         }
     }
 
-    auto [ticket_tok, ticket_dig] = crypto::generate_token_43();
+    auto [ticket_tok, ticket_dig] = crypto::generate_token_43_sha384();
     const std::int64_t exp_ms = unix_ms_now() + 15 * 60 * 1000LL;
     db.execute_args("INSERT INTO public.login_ticket (digest, user_id, expires_at) VALUES ($1, $2, $3)",
         ticket_dig, uid, pg::PgTimestamptz{exp_ms});
@@ -549,6 +559,9 @@ int run_cli(std::span<const std::string_view> args) {
         }
         if (cmd == "platform-plugin") {
             return cmd_platform_plugin_render_ext(rest);
+        }
+        if (cmd == "keystore") {
+            return cmd_keystore_ext(rest);
         }
         if (cmd == "migrate-legacy") {
             return cmd_migrate_legacy_ext(rest);

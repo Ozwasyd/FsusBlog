@@ -46,7 +46,7 @@ function uuid(value: string): string {
 }
 
 function digest(value: string): string {
-  check(value.length === 64 && !/[^0-9a-f]/.test(value), 'digest')
+  check(value.length === 96 && !/[^0-9a-f]/.test(value), 'digest')
   return value
 }
 
@@ -57,7 +57,7 @@ function bytes(value: Uint8Array): Uint8Array {
 
 export function decodeCanvasBundlePlan(payload: Uint8Array): CanvasBundlePlan {
   return decodePod(payload, input => {
-    const checksum = digest(input.text(64)), sourceRevision = input.i64(), title = input.text(WireLimits.TitleBytes)
+    const checksum = digest(input.text(96)), sourceRevision = input.i64(), title = input.text(WireLimits.TitleBytes)
     const nodeCount = input.i32(), edgeCount = input.i32(), count = input.i32()
     check(sourceRevision > 0n && title.length > 0 && title.length <= 128 && !/^\p{White_Space}|\p{White_Space}$/u.test(title) &&
       !/\p{Cc}|<[\s\S]*>/u.test(title), 'plan metadata')
@@ -77,7 +77,7 @@ export function decodeCanvasBundlePlan(payload: Uint8Array): CanvasBundlePlan {
 export function encodeCanvasBundleExecute(command: CanvasBundleExecute): Uint8Array {
   return writePod(output => {
     check(command.mappings.length <= WireLimits.CanvasBundleMaxReferences, 'mapping count')
-    output.uuid(uuid(command.canvasId)).uuid(uuid(command.commandId)).text(digest(command.digest), 64).i32(command.mappings.length)
+    output.uuid(uuid(command.canvasId)).uuid(uuid(command.commandId)).text(digest(command.digest), 96).i32(command.mappings.length)
     for (const [index, mapping] of command.mappings.entries()) {
       check(mapping.slot === index + 1 && mapping.articleId > 0 &&
         (mapping.pinnedRevision === null || mapping.pinnedRevision > 0n), 'mapping')
@@ -95,7 +95,7 @@ export const canvasBundle = {
 
   async plan(bundle: Uint8Array, signal?: AbortSignal): Promise<CanvasBundlePlan> {
     const body = encodeFrame(FrameType.CanvasBundleIntake, bytes(bundle))
-    const expected = toHex(new Uint8Array(await crypto.subtle.digest('SHA-256', body.subarray(WireHeader.HeaderSize))))
+    const expected = toHex(new Uint8Array(await crypto.subtle.digest('SHA-384', body.subarray(WireHeader.HeaderSize))))
     return post(WireRoutes.CanvasBundlePlan, FrameType.CanvasBundlePlan, payload => {
       const plan = decodeCanvasBundlePlan(payload)
       check(plan.digest === expected, 'plan digest')

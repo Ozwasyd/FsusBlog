@@ -294,7 +294,7 @@ async function saveProfile() {
 async function publishProfile(id: string) {
   await runAction(async signal => {
     const res = await v3ExtensionsApi.publishCustomizationProfile(id, undefined, signal)
-    notice.value = `${res.id} v${res.version} (${res.sha256.slice(0, 12)})`
+    notice.value = `${res.id} v${res.version} (${res.sha384.slice(0, 12)})`
     await loadAll()
   })
 }

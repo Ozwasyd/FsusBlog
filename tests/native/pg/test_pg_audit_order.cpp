@@ -86,7 +86,7 @@ void test_pg_audit_log_advisory_order_and_rollback() {
 
     server::record_v1_audit_event(runtime, nullptr, "admin", "fixture", "admin", "fixture.audit", "test", "last", "ok");
     const auto audit = db.query(
-        "SELECT target_id, prev_sha256, entry_sha256 FROM public.v1_audit_log WHERE action='fixture.audit' ORDER BY seq");
+        "SELECT target_id, prev_sha384, entry_sha384 FROM public.v1_audit_log WHERE action='fixture.audit' ORDER BY seq");
     require(audit.rows.size() == 3 && audit.rows[0][0].as_str() == "first" &&
             audit.rows[1][0].as_str() == "second" && audit.rows[2][0].as_str() == "last" &&
             audit.rows[1][1].as_bytes() == audit.rows[0][2].as_bytes() &&

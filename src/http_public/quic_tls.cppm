@@ -2,7 +2,10 @@ export module fsus.quic.tls;
 
 import std;
 import fsus.types;
+import fsus.secure_mem;
 import fsus.crypto;
+import fsus.pqc;
+import fsus.tls;
 import fsus.quic.wire;
 import fsus.quic.crypto;
 
@@ -38,6 +41,7 @@ struct TlsServerConfig {
     std::shared_ptr<const crypto::TlsIdentity> identity;
     std::string alpn = "h3";
     TransportParameters local_transport_params{};
+    bool pq_only = false;
 };
 
 // Pure C++23 RFC 8446 + RFC 9001 TLS 1.3 Server Handshake State Machine for QUIC.
@@ -55,6 +59,7 @@ public:
     [[nodiscard]] bool is_failed() const noexcept { return state_ == State::Failed; }
     [[nodiscard]] std::uint64_t quic_error_code() const noexcept { return quic_error_; }
     [[nodiscard]] CipherSuite selected_cipher() const noexcept { return cipher_; }
+    [[nodiscard]] std::uint16_t negotiated_group() const noexcept { return selected_group_; }
     [[nodiscard]] const std::string& client_sni() const noexcept { return client_sni_; }
     [[nodiscard]] const std::string& negotiated_alpn() const noexcept { return negotiated_alpn_; }
     [[nodiscard]] const TransportParameters& peer_transport_params() const noexcept { return peer_tp_; }
@@ -71,7 +76,8 @@ private:
 
     TlsServerConfig cfg_;
     State state_ = State::ExpectClientHello;
-    CipherSuite cipher_ = CipherSuite::Aes128GcmSha256;
+    CipherSuite cipher_ = CipherSuite::Aes256GcmSha384;
+    std::uint16_t selected_group_ = 0;
     std::uint16_t hrr_group_ = 0;
     std::uint64_t quic_error_ = 0;
     std::string client_sni_;
@@ -102,9 +108,10 @@ private:
 struct TlsClientConfig {
     std::string sni = "localhost";
     std::string alpn = "h3";
-    CipherSuite preferred_cipher = CipherSuite::Aes128GcmSha256;
-    std::uint16_t key_share_group = 0x001D; // 0x001D = x25519, 0x0017 = secp256r1, 0 = empty (triggers HRR!)
+    CipherSuite preferred_cipher = CipherSuite::Aes256GcmSha384;
+    std::uint16_t key_share_group = tls::kGroupX25519MlKem768; // 0x11EC=X25519MLKEM768, 0x0201=MLKEM768, 0x001D=x25519, 0x0017=P256, 0=HRR
     TransportParameters local_transport_params{};
+    bool pq_only = false;
 };
 
 struct TlsClientOutput {
@@ -126,13 +133,16 @@ public:
     [[nodiscard]] const TransportParameters& peer_transport_params() const noexcept { return peer_tp_; }
     [[nodiscard]] const std::string& negotiated_alpn() const noexcept { return negotiated_alpn_; }
     [[nodiscard]] CipherSuite negotiated_cipher() const noexcept { return cipher_; }
+    [[nodiscard]] std::uint16_t negotiated_group() const noexcept { return selected_group_; }
 
 private:
     TlsClientConfig cfg_;
-    CipherSuite cipher_ = CipherSuite::Aes128GcmSha256;
-    std::size_t hash_len_ = 32;
+    CipherSuite cipher_ = CipherSuite::Aes256GcmSha384;
+    std::uint16_t selected_group_ = 0;
+    std::size_t hash_len_ = 48;
     std::array<std::uint8_t, 32> x25519_priv_{};
     std::array<std::uint8_t, 32> x25519_pub_{};
+    pqc::MlKem768KeyPair mlkem_kp_{};
     crypto::P256KeyPair p256_kp_{};
     std::vector<std::uint8_t> transcript_;
     std::vector<std::uint8_t> recv_buf_;

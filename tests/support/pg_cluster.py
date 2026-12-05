@@ -64,6 +64,7 @@ class TempPgCluster:
         app_password: str = "Scram#V3!Secret99",
         shared_buffers: str = "128MB",
         max_connections: int = 64,
+        enable_ssl: bool = False,
         pg_bin: pathlib.Path | None = None,
     ) -> None:
         if auth_mode not in ("scram", "trust"):
@@ -75,11 +76,14 @@ class TempPgCluster:
         self.app_password = app_password
         self.shared_buffers = shared_buffers
         self.max_connections = max_connections
+        self.enable_ssl = enable_ssl
         self.pg_bin = pg_bin or find_pg_bin()
 
         self.tmp_root: pathlib.Path | None = None
         self.pg_data: pathlib.Path | None = None
         self.pg_log: pathlib.Path | None = None
+        self.ssl_cert_path: pathlib.Path | None = None
+        self.ssl_key_path: pathlib.Path | None = None
         self.port: int = 0
         self.started: bool = False
         self.env: dict[str, str] = os.environ.copy()
@@ -128,6 +132,37 @@ class TempPgCluster:
         ]
         if self.auth_mode == "scram":
             conf_lines.append("password_encryption = 'scram-sha-256'")
+        if self.enable_ssl:
+            cert_p = self.pg_data / "server.crt"
+            key_p = self.pg_data / "server.key"
+            openssl_bin = "/opt/homebrew/opt/openssl@3/bin/openssl"
+            if not pathlib.Path(openssl_bin).exists():
+                openssl_bin = shutil.which("openssl") or "openssl"
+            subprocess.run(
+                [
+                    openssl_bin, "req", "-x509", "-newkey", "ec",
+                    "-pkeyopt", "ec_paramgen_curve:prime256v1",
+                    "-nodes", "-days", "1",
+                    "-subj", "/CN=127.0.0.1",
+                    "-addext", "basicConstraints=critical,CA:TRUE",
+                    "-addext", "keyUsage=critical,digitalSignature,keyCertSign",
+                    "-addext", "subjectAltName=IP:127.0.0.1,DNS:localhost",
+                    "-keyout", str(key_p),
+                    "-out", str(cert_p),
+                ],
+                env=self.env,
+                check=True,
+                capture_output=True,
+            )
+            os.chmod(key_p, 0o600)
+            self.ssl_cert_path = cert_p
+            self.ssl_key_path = key_p
+            conf_lines.extend([
+                "ssl = on",
+                "ssl_cert_file = 'server.crt'",
+                "ssl_key_file = 'server.key'",
+                "ssl_min_protocol_version = 'TLSv1.3'",
+            ])
         with (self.pg_data / "postgresql.conf").open("a", encoding="utf-8") as f:
             f.write("\n".join(conf_lines) + "\n")
 
@@ -160,8 +195,9 @@ class TempPgCluster:
                 check=True,
                 capture_output=True,
             )
+            hba_host_rule = "hostssl" if self.enable_ssl else "host"
             (self.pg_data / "pg_hba.conf").write_text(
-                "local all all trust\nhost all all 127.0.0.1/32 scram-sha-256\n",
+                f"local all all trust\n{hba_host_rule} all all 127.0.0.1/32 scram-sha-256\n",
                 encoding="utf-8",
             )
             subprocess.run(
@@ -200,23 +236,34 @@ class TempPgCluster:
 
     def conn_uri(self, *, tcp: bool = False, db_name: str | None = None) -> str:
         target_db = _validate_ident(db_name or self.db_name, "database")
+        if self.enable_ssl:
+            assert self.ssl_cert_path is not None
+            enc_ca = urllib.parse.quote(str(self.ssl_cert_path), safe="")
+            ssl_q = f"sslmode=verify-full&sslrootcert={enc_ca}"
+        else:
+            ssl_q = "sslmode=disable"
         if self.auth_mode == "scram":
             pw = urllib.parse.quote(self.app_password, safe="")
-            return f"postgresql://{self.app_role}:{pw}@127.0.0.1:{self.port}/{target_db}"
+            return f"postgresql://{self.app_role}:{pw}@127.0.0.1:{self.port}/{target_db}?{ssl_q}"
         if tcp:
-            return f"postgresql://postgres@127.0.0.1:{self.port}/{target_db}"
+            return f"postgresql://postgres@127.0.0.1:{self.port}/{target_db}?{ssl_q}"
         assert self.tmp_root is not None
         enc_sock = urllib.parse.quote(str(self.tmp_root), safe="")
         return f"postgresql://postgres@/{target_db}?host={enc_sock}&port={self.port}"
 
     def kv_conn_string(self, *, db_name: str | None = None) -> str:
         target_db = _validate_ident(db_name or self.db_name, "database")
+        if self.enable_ssl:
+            assert self.ssl_cert_path is not None
+            ssl_kv = f";SSL Mode=Verify-Full;Root Certificate={self.ssl_cert_path}"
+        else:
+            ssl_kv = ";SSL Mode=Disable"
         if self.auth_mode == "scram":
             return (
                 f"Host=127.0.0.1;Port={self.port};Database={target_db};"
-                f"Username={self.app_role};Password={self.app_password}"
+                f"Username={self.app_role};Password={self.app_password}{ssl_kv}"
             )
-        return f"Host=127.0.0.1;Port={self.port};Database={target_db};Username=postgres"
+        return f"Host=127.0.0.1;Port={self.port};Database={target_db};Username=postgres{ssl_kv}"
 
     def psql_cmd(self, *, as_superuser: bool = False, db_name: str | None = None) -> list[str]:
         assert self.tmp_root is not None

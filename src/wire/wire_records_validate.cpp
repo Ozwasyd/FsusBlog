@@ -45,13 +45,13 @@ inline void check_site_slug(std::string_view slug) {
     for (char c : slug) check(c >= 'a' && c <= 'z', "Invalid site page slug character.");
 }
 
-inline void check_hex64_or_empty(std::string_view d, bool allow_empty) {
+inline void check_hex96_or_empty(std::string_view d, bool allow_empty) {
     if (allow_empty && d.empty()) return;
-    check(is_lower_hex(d, 64), "Expected lowercase 64-char SHA-256 hex digest.");
+    check(is_lower_hex(d, 96), "Expected lowercase 96-char SHA-384 hex digest.");
 }
 
 template <typename... Ss>
-inline void check_hex64_opt_all(const Ss&... ds) { (check_hex64_or_empty(ds, true), ...); }
+inline void check_hex96_opt_all(const Ss&... ds) { (check_hex96_or_empty(ds, true), ...); }
 
 inline void check_unique_pos_ids(std::span<const std::int32_t> ids, std::string_view msg) {
     const std::size_t n = ids.size();
@@ -90,7 +90,7 @@ inline void check_tabs(std::span<const std::int32_t> tabs, std::int32_t active_i
 template <typename T>
 inline void validate_site_config_common(const T& v, std::int64_t rev, std::string_view digest) {
     check(rev >= 0, "Invalid site config revision.");
-    check_hex64_or_empty(digest, rev == 0);
+    check_hex96_or_empty(digest, rev == 0);
     check(v.region_mode == "global" || v.region_mode == "mainland-cn", "Invalid site compliance regionMode.");
     check(v.copyright_start_year >= 0 && v.copyright_start_year <= 9999, "Invalid copyright year.");
     check_no_nul_all(v.title, v.description);
@@ -221,11 +221,11 @@ void validate_record(const AdminRiskReadiness& v) {
 }
 void validate_record(const AdminRootCommentPowPolicy& v) {
     check_nonneg("Invalid root comment PoW policy.", v.generation, v.proof_seconds, v.previous_seconds);
-    check_hex64_or_empty(v.digest, v.generation == 0);
+    check_hex96_or_empty(v.digest, v.generation == 0);
 }
 void validate_record(const AdminRootCommentPowCommand& v) {
     check(v.expected_generation >= 0, "Invalid expected root comment PoW generation.");
-    check_hex64_or_empty(v.expected_digest, v.expected_generation == 0);
+    check_hex96_or_empty(v.expected_digest, v.expected_generation == 0);
     check(v.rollback || v.proof_seconds >= static_cast<std::int32_t>(limits::RootCommentPowMinSeconds) || v.proof_seconds == 0,
           "Invalid root comment PoW seconds.");
 }
@@ -359,13 +359,13 @@ void validate_record(const AdminSitePages& v) { check(v.configured_mask >= 0, "I
 void validate_record(const AdminSitePageRevision& v) {
     check_site_slug(v.slug);
     check(v.revision >= 0, "Invalid site page revision.");
-    check_hex64_or_empty(v.digest, v.revision == 0);
+    check_hex96_or_empty(v.digest, v.revision == 0);
     check_no_nul(v.markdown);
 }
 void validate_record(const AdminSitePagePublish& v) {
     check_site_slug(v.slug);
     check(v.expected_revision >= 0, "Invalid site page expected revision.");
-    check_hex64_or_empty(v.expected_digest, v.expected_revision == 0);
+    check_hex96_or_empty(v.expected_digest, v.expected_revision == 0);
     check_no_nul(v.markdown);
     check(utf16_length(v.markdown) <= limits::PageContentChars, "Site page exceeds character limit.");
 }
@@ -397,16 +397,16 @@ void validate_record(const AuthorRecentOpenReceipt& v) {
 
 void validate_record(const AdminAppearanceState& v) {
     check(v.revision >= 0, "Invalid appearance revision.");
-    check_hex64_opt_all(v.theme, v.font, v.previous_theme, v.previous_font);
+    check_hex96_opt_all(v.theme, v.font, v.previous_theme, v.previous_font);
 }
 void validate_record(const AdminAppearanceCommand& v) {
     check(v.expected_revision >= 0, "Invalid appearance command revision.");
-    check_hex64_opt_all(v.current_theme, v.current_font, v.theme, v.font);
+    check_hex96_opt_all(v.current_theme, v.current_font, v.theme, v.font);
 }
 void validate_record(const AdminAppearanceFontDetail& v) {
     check(!v.id.empty() && !v.version.empty() && v.face_weight >= 100 && v.face_weight <= 900 && v.face_bytes > 0, "Invalid font detail.");
-    check_hex64_or_empty(v.archive_digest, false);
-    check_hex64_or_empty(v.face_digest, false);
+    check_hex96_or_empty(v.archive_digest, false);
+    check_hex96_or_empty(v.face_digest, false);
 }
 void validate_record(const DraftRecoveryScope& v) { check_uuids("Invalid draft recovery scope.", v.site_id, v.user_id); }
 void validate_record(const PublicCommentEligibility& v) {
@@ -483,7 +483,7 @@ void validate_record(const ArticleBodyInsertionCommand& v) {
 }
 void validate_record(const DraftRevisionBodyInsertion& v) {
     check_pos("Invalid draft revision body insertion.", v.id, v.revision, v.source_revision);
-    if (v.available) { check_hex64_or_empty(v.source_digest, false); check_hex64_or_empty(v.digest, false); }
+    if (v.available) { check_hex96_or_empty(v.source_digest, false); check_hex96_or_empty(v.digest, false); }
     check_no_nul_all(v.source_body, v.body);
 }
 
@@ -529,7 +529,7 @@ void validate_record(const PropertyDefinitionProjectionCommand& v) {
 }
 void validate_record(const PropertyDefinitionProjection& v) {
     check(!v.definition_id.is_empty() && v.schema_revision > 0 && v.definition_revision > 0, "Invalid property definition projection.");
-    check_hex64_or_empty(v.digest, false);
+    check_hex96_or_empty(v.digest, false);
 }
 void validate_record(const PropertyTextCommand& v) {
     check_uuids("Invalid property text command.", v.definition_id, v.request_id);

@@ -40,6 +40,11 @@ module;
 #include <sys/sendfile.h>
 #include <sys/sysinfo.h>
 #endif
+#if !defined(__APPLE__)
+extern "C" {
+extern char** environ;
+}
+#endif
 
 module fsus.sys;
 
@@ -143,8 +148,7 @@ std::vector<std::pair<std::string, std::string>> environ_list() {
 #if defined(__APPLE__)
     char** envp = *_NSGetEnviron();
 #else
-    extern char** environ;
-    char** envp = environ;
+    char** envp = ::environ;
 #endif
     if (!envp) return out;
     for (char** p = envp; *p != nullptr; ++p) {
@@ -1586,6 +1590,16 @@ std::ptrdiff_t sendfile_with_headers_nonblocking(
     would_block = sf_wb;
     return static_cast<std::ptrdiff_t>(hdr_sent) + sf_n;
 #endif
+}
+
+std::ptrdiff_t pread_fd(int file_fd, std::span<std::uint8_t> dst, std::uint64_t offset) noexcept {
+    if (file_fd < 0 || dst.empty()) return 0;
+    while (true) {
+        const ssize_t n = ::pread(file_fd, dst.data(), dst.size(), static_cast<off_t>(offset));
+        if (n >= 0) return static_cast<std::ptrdiff_t>(n);
+        if (errno == EINTR) continue;
+        return -1;
+    }
 }
 
 void close_fd(int fd) noexcept {

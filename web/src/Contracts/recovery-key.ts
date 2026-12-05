@@ -2,7 +2,7 @@ import { decodeSuccess, encodeFrame, ProtocolError } from './aeds.ts';
 import { validSiteSessionId } from './client.ts';
 import { post, postEmpty, readAvailability, request } from './internal/http.ts';
 import { readMfaProof } from './mfa.ts';
-import { requestPasskeyAssertion, requestPasskeyAttestation } from './passkey.ts';
+import { requestPasskeyAssertion, requestPasskeyAttestation, withDevicePqHeaders } from './passkey.ts';
 import { requestWithScopedPow } from './pow.ts';
 import {
   decodeRecoveryKeyIssued,
@@ -17,7 +17,7 @@ import {
 type KeyOperation = 1 | 2;
 
 export function validSiteRecoveryKey(key: string): boolean {
-  return /^frk_[a-f0-9]{32}_[A-Za-z0-9_-]{43}$/.test(key);
+  return /^FSUS-[A-Za-z0-9_-]{32}$/.test(key) || /^frk_[a-f0-9]{32}_[A-Za-z0-9_-]{43}$/.test(key);
 }
 
 export async function siteRecoveryAvailable(signal: AbortSignal): Promise<boolean> {
@@ -32,10 +32,10 @@ export function siteRecoveryStatus(signal: AbortSignal): Promise<boolean> {
 
 export async function issueSiteRecoveryKey(operation: KeyOperation, signal: AbortSignal): Promise<string> {
   const command = encodeFrame(FrameType.RecoveryKeyOperation, encodeRecoveryKeyOperation({ operation }));
-  const action = operation === 1 ? 'recovery-key.create' : 'recovery-key.rotate';
   const assertion = await requestPasskeyAssertion(WireRoutes.RecoveryKeyStepUpBegin, signal, command, true);
+  const stepUpHeaders = await withDevicePqHeaders(assertion, false);
   const proof = await post(WireRoutes.RecoveryKeyStepUpComplete, FrameType.MfaChallengeResult,
-    payload => readMfaProof(payload, action, true), signal, assertion);
+    payload => readMfaProof(payload, 'recovery-key', true), signal, assertion, stepUpHeaders);
   signal.throwIfAborted();
   return post(WireRoutes.RecoveryKeyIssue, FrameType.RecoveryKeyIssued, payload => {
     const issued = decodeRecoveryKeyIssued(payload);
@@ -68,13 +68,15 @@ export async function removeCurrentSitePasskey(key: string, expectedSession: str
   await verifySiteRecoveryKey(key, signal);
   signal.throwIfAborted();
   const assertion = await requestPasskeyAssertion(WireRoutes.SitePasskeyRemoveCurrentBegin, signal, undefined, true, false, headers);
-  await postEmpty(WireRoutes.SitePasskeyRemoveCurrentComplete, signal, assertion, headers);
+  const completeHeaders = await withDevicePqHeaders(assertion, false, headers);
+  await postEmpty(WireRoutes.SitePasskeyRemoveCurrentComplete, signal, assertion, completeHeaders);
 }
 
 export function beginSitePasskeyReplacement(signal: AbortSignal): Promise<Uint8Array<ArrayBuffer>> {
   return requestPasskeyAttestation(WireRoutes.RecoveryKeyRebindBegin, signal);
 }
 
-export function completeSitePasskeyReplacement(attestation: Uint8Array<ArrayBuffer>, signal: AbortSignal): Promise<void> {
-  return postEmpty(WireRoutes.RecoveryKeyRebindComplete, signal, attestation);
+export async function completeSitePasskeyReplacement(attestation: Uint8Array<ArrayBuffer>, signal: AbortSignal): Promise<void> {
+  const headers = await withDevicePqHeaders(attestation, true);
+  return postEmpty(WireRoutes.RecoveryKeyRebindComplete, signal, attestation, headers);
 }

@@ -5,7 +5,7 @@ import { request } from './client.ts';
 import { decodeAdminAppearanceFontDetail, decodeAdminAppearanceState, encodeAdminAppearanceCommand, FrameType, WireLimits, WireRoutes,
   type AdminAppearanceCommand } from './wire.generated.ts';
 
-const digest = (value: string) => /^[a-f0-9]{64}$/.test(value);
+const digest = (value: string) => /^[a-f0-9]{96}$/.test(value);
 const selection = (value: string) => value.length === 0 || digest(value);
 
 export type AdminAppearanceChange = Readonly<{

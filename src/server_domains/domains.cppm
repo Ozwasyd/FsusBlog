@@ -3,6 +3,8 @@ export module fsus.server.domains;
 import std;
 import fsus.types;
 import fsus.crypto;
+import fsus.pqc;
+import fsus.keystore;
 import fsus.json;
 import fsus.aeds;
 import fsus.contracts;
@@ -41,6 +43,8 @@ void attach_session_cookie(
     const SiteCapabilities& caps, const http::Request& req, http::Response& resp, std::string_view token, std::int64_t expires_ms);
 void clear_session_cookie(const SiteCapabilities& caps, const http::Request& req, http::Response& resp);
 void clear_admin_step_up_for_session(pg::PgConnection& db, std::span<const std::uint8_t> session_digest);
+[[nodiscard]] std::optional<Uuid> try_register_device_pq_from_request(
+    pg::PgConnection& db, const Uuid& user_id, const http::Request& req, std::string_view challenge_binding);
 
 // =============================================================================
 // C++23 Thin-Facade Route Combinators & Admin Step-Up Workflow Templates
@@ -213,7 +217,7 @@ inline void add_admin_step_up_complete(http::Router& router, ServerRuntimeContex
         auto admin = runtime.require_admin(conn.get(), req, false);
         std::vector<std::uint8_t> frame;
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            frame = runtime.complete_admin_step_up(db, admin, Action, assertion);
+            frame = runtime.complete_admin_step_up(db, admin, Action, assertion, &req);
         });
         auto resp = http::Response::aeds_owned(std::move(frame));
         resp.set_no_store();
@@ -226,7 +230,7 @@ inline void add_admin_step_up_begin(http::Router& router, ServerRuntimeContext& 
     router.add(http::Method::Post, begin_path, [&runtime](const http::Request& req) {
         runtime.precheck_admin_request(req);
         auto cmd = wire::Aeds::decode_record<IntentRec>(req.require_aeds_body(MaxBytes), MaxBytes);
-        auto fp = crypto::Sha256::hash(wire::Aeds::encode_record(cmd));
+        auto fp = crypto::Sha384::hash(wire::Aeds::encode_record(cmd));
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         auto admin = runtime.require_admin(conn.get(), req, false);
         std::vector<std::uint8_t> frame;
@@ -245,7 +249,7 @@ inline void add_admin_step_up_begin_frame(http::Router& router, ServerRuntimeCon
         runtime.precheck_admin_request(req);
         auto raw = req.require_aeds_body(MaxBytes);
         (void)wire::Aeds::decode(raw, ExpectedFrame);
-        auto fp = crypto::Sha256::hash(raw);
+        auto fp = crypto::Sha384::hash(raw);
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         auto admin = runtime.require_admin(conn.get(), req, false);
         std::vector<std::uint8_t> frame;
@@ -288,12 +292,12 @@ inline void add_admin_step_up_execute(
     router.add(http::Method::Post, exec_path, [&runtime, f = std::forward<Fn>(fn), require_perm, attach_perm_hdr](const http::Request& req) -> http::Response {
         runtime.precheck_admin_request(req);
         auto cmd = wire::Aeds::decode_record<IntentRec>(req.require_aeds_body(MaxBytes), MaxBytes);
-        auto fp = crypto::Sha256::hash(wire::Aeds::encode_record(cmd));
+        auto fp = crypto::Sha384::hash(wire::Aeds::encode_record(cmd));
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto admin = runtime.require_admin(conn.get(), req, require_perm);
         std::string perm_copy = attach_perm_hdr ? admin.permission_session : std::string{};
         bool need_proof = false;
-        using Ret = std::invoke_result_t<const decltype(f)&, pg::PgConnection&, const AuthenticatedActor&, const IntentRec&, const std::array<std::uint8_t, 32>&>;
+        using Ret = std::invoke_result_t<const decltype(f)&, pg::PgConnection&, const AuthenticatedActor&, const IntentRec&, const std::array<std::uint8_t, 48>&>;
         if constexpr (std::is_void_v<Ret>) {
             runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
                 if (!runtime.consume_admin_step_up_proof(db, admin, Action, req.header(wire::headers::MfaProof), fp)) {
@@ -385,25 +389,19 @@ struct ScheduledTransparencyHead {
     struct Receipt {
         std::int64_t publication_id;
         std::int64_t published_at_ms;
-        std::array<std::uint8_t, 32> key_sha;
-        std::array<std::uint8_t, 32> receipt_sha;
-        std::array<std::uint8_t, 64> signature;
+        std::array<std::uint8_t, 48> key_sha;
+        std::array<std::uint8_t, 48> receipt_sha;
+        std::array<std::uint8_t, pqc::kMlDsa65SigBytes> signature;
         std::string origin;
         std::string key_id;
     };
     std::vector<Receipt> receipts;
-    // Only the last file-validated scalar is retained, inside this transaction.
-    std::array<std::uint8_t, 32> scalar{};
+    std::shared_ptr<const keystore::PqSigningProvider> signer;
 
     ScheduledTransparencyHead() = default;
     ScheduledTransparencyHead(const ScheduledTransparencyHead&) = delete;
     ScheduledTransparencyHead& operator=(const ScheduledTransparencyHead&) = delete;
-    ~ScheduledTransparencyHead() { wipe_scalar(); }
-
-    void wipe_scalar() noexcept {
-        volatile std::uint8_t* bytes = scalar.data();
-        for (std::size_t i = 0; i < scalar.size(); ++i) bytes[i] = 0;
-    }
+    ~ScheduledTransparencyHead() = default;
 
     void finish(pg::PgConnection& db);
 };

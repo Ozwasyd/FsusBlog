@@ -1,12 +1,13 @@
-"""E2E Domain 06: V1 content filter (TC/SC), regional moderation policy, and RFC 9474 Blind RSA-PSS ZK anonymous comments."""
+"""E2E Domain 06: V1 content filter (TC/SC), regional moderation policy, and PQ ML-DSA-65 + SHA-384 mix-pool anonymous comments."""
 from __future__ import annotations
 
+import base64
 from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
-import struct
 from threading import Barrier
+import time
 import unittest
 
 from tests.e2e.base import isolated_stack, shared_stack
@@ -37,7 +38,7 @@ class V1ModerationAndZkCommentsE2ETest(unittest.TestCase):
         self.assertEqual(st, 200)
         self.assertEqual(json.loads(decode_aeds(raw)[1])["regionCode"], "EU")
 
-    def test_02_zk_anonymous_credential_blind_rsa_and_governance(self) -> None:
+    def test_02_pq_anonymous_credential_mix_pool_and_governance(self) -> None:
         s = shared_stack()
         _, _, auth = s.ensure_admin()
         _, _, reader_mut = s.ensure_reader()
@@ -45,83 +46,105 @@ class V1ModerationAndZkCommentsE2ETest(unittest.TestCase):
 
         st, _, _, raw = s.req("GET", "/api/binary/anonymous-credential/root")
         self.assertEqual(st, 200)
-        self.assertEqual(json.loads(decode_aeds(raw)[1])["circuitId"], "fsus.anonymous.comment.v5")
+        root_doc = json.loads(decode_aeds(raw)[1])
+        self.assertEqual(root_doc["circuitId"], "fsus.anonymous.comment.mldsa65.v1")
+        self.assertEqual(root_doc["algorithm"], "ML_DSA_65")
+        self.assertEqual(root_doc["hashAlgorithm"], "SHA-384")
 
         st, _, _, raw = s.req("GET", "/api/binary/anonymous-credential/circuit")
         self.assertEqual(st, 200)
-        self.assertEqual(json.loads(decode_aeds(raw)[1])["curve"], "bn254")
+        circ_doc = json.loads(decode_aeds(raw)[1])
+        self.assertEqual(circ_doc["proofSystem"], "ML-DSA-65-Mixed")
+        self.assertEqual(circ_doc["signatureAlgorithm"], "ML_DSA_65")
+        self.assertEqual(circ_doc["hashAlgorithm"], "SHA-384")
 
-        st, _, _, raw = s.req("GET", "/api/binary/anonymous-credential/blind-issuer")
+        st, _, _, raw = s.req("GET", "/api/binary/anonymous-credential/issuer")
         self.assertEqual(st, 200)
-        bi = json.loads(decode_aeds(raw)[1])
-        n_int = int(bi["nHex"], 16)
-        e_int = int(bi["eHex"], 16)
-        mod_bytes = bi["modBytes"]
-        em_bits = n_int.bit_length() - 1
-        em_len = (em_bits + 7) // 8
+        issuer = json.loads(decode_aeds(raw)[1])
+        self.assertEqual(issuer["algorithm"], "ML_DSA_65")
+        self.assertEqual(issuer["publicKeyBytes"], 1952)
+        self.assertEqual(issuer["signatureBytes"], 3309)
 
-        # Pure-Python EMSA-PSS-SHA256 + RFC 9474 blinding
-        cred_msg = b"fsus.anonymous.comment.v5:epoch=1:cred=test001"
-        m_hash = hashlib.sha256(cred_msg).digest()
-        pss_salt = os.urandom(32)
-        h_pss = hashlib.sha256(b"\x00" * 8 + m_hash + pss_salt).digest()
-        db_len = em_len - 32 - 1
-        db = b"\x00" * (db_len - 33) + b"\x01" + pss_salt
-        mask = b"".join(hashlib.sha256(h_pss + struct.pack(">I", c)).digest() for c in range((db_len + 31) // 32))[:db_len]
-        masked_db = bytearray(a ^ b for a, b in zip(db, mask))
-        unused = 8 * em_len - em_bits
-        if unused > 0:
-            masked_db[0] &= 0xFF >> unused
-        em = bytes(masked_db) + h_pss + b"\xbc"
-        m_int = int.from_bytes(em, "big")
-        r_blind = 133713371337
-        blinded_int = (m_int * pow(r_blind, e_int, n_int)) % n_int
-        blinded_hex = blinded_int.to_bytes(mod_bytes, "big").hex()
-
+        # Phase 1: Authenticated enqueue into batch/time-window mix pool
+        claim_secret = os.urandom(32)
+        claim_tag_hex = hashlib.sha384(claim_secret).hexdigest()
+        cred_token_hex = os.urandom(32).hex()
         st, _, _, raw = s.req(
-            "POST", "/api/binary/anonymous-credential/blind-issue",
-            encode_aeds(240, json.dumps({"blindedMessageHex": blinded_hex}).encode()), reader_mut,
+            "POST", "/api/binary/anonymous-credential/request",
+            encode_aeds(240, json.dumps({
+                "claimTagHex": claim_tag_hex,
+                "credentialTokenHex": cred_token_hex,
+                "epoch": 1,
+            }).encode()),
+            reader_mut,
         )
-        self.assertEqual(st, 200)
-        bi_res = json.loads(decode_aeds(raw)[1])
-        z_int = int(bi_res["blindSignatureHex"], 16)
-        unblinded_sig = ((z_int * pow(r_blind, -1, n_int)) % n_int).to_bytes(mod_bytes, "big").hex()
+        self.assertEqual(st, 200, raw)
+        req_res = json.loads(decode_aeds(raw)[1])
+        self.assertTrue(req_res["queued"])
 
-        # Credential-free invariant: Cookie on anonymous-ticket MUST fail closed with 400
-        nul_hex = hashlib.sha256(b"nullifier-art1-anon1").hexdigest()
+        # Phase 2: Credential-free anonymous collect (Cookie MUST fail closed with 400!)
+        collect_frame = encode_aeds(240, json.dumps({"claimSecretHex": claim_secret.hex()}).encode())
+        st, _, _, _ = s.req("POST", "/api/binary/anonymous-credential/collect", collect_frame, reader_mut)
+        self.assertEqual(st, 400)
+
+        collected = None
+        for _ in range(40):
+            st, _, _, raw = s.req("POST", "/api/binary/anonymous-credential/collect", collect_frame, s.base_mut)
+            if st == 200:
+                doc = json.loads(decode_aeds(raw)[1])
+                if doc.get("ready"):
+                    collected = doc
+                    break
+            time.sleep(0.05)
+        self.assertIsNotNone(collected, "Mix pool did not release signed ML-DSA-65 credential")
+        assert collected is not None
+        self.assertEqual(collected["algorithm"], "ML_DSA_65")
+        cred_msg = collected["credentialMessage"]
+        cred_sig_b64 = collected["credentialSignatureB64"]
+        sig_bytes = base64.urlsafe_b64decode(cred_sig_b64 + "=" * (-len(cred_sig_b64) % 4))
+        self.assertEqual(len(sig_bytes), 3309)
+
+        # Burn-on-read: second collect must report ready=False and mix queue must be drained
+        st, _, _, raw = s.req("POST", "/api/binary/anonymous-credential/collect", collect_frame, s.base_mut)
+        self.assertEqual(st, 200)
+        self.assertFalse(json.loads(decode_aeds(raw)[1])["ready"])
+        self.assertEqual(s.sql("SELECT count(*) FROM public.v1_anon_mix_queue"), "0")
+
+        # Phase 3: Credential-free anonymous ticket (Cookie MUST fail closed with 400!)
+        nul_hex = hashlib.sha384(f"fsus:anon-nullifier:1:{art_id}:{cred_msg}".encode()).hexdigest()
         tkt_req = encode_aeds(
             240,
             json.dumps({
                 "articleId": art_id, "epoch": 1, "scope": f"comment:v1:article:{art_id}:top",
-                "nullifierHash": nul_hex, "credentialMessage": cred_msg.decode(), "credentialSignatureHex": unblinded_sig,
+                "nullifierHash": nul_hex, "credentialMessage": cred_msg, "credentialSignatureB64": cred_sig_b64,
             }).encode(),
         )
         st, _, _, _ = s.req("POST", "/api/binary/comment/anonymous-ticket", tkt_req, reader_mut)
         self.assertEqual(st, 400)
 
         st, _, _, raw = s.req("POST", "/api/binary/comment/anonymous-ticket", tkt_req, s.base_mut)
-        self.assertEqual(st, 200)
+        self.assertEqual(st, 200, raw)
         anon_ticket = json.loads(decode_aeds(raw)[1])["ticket"]
 
         anon_sub = encode_aeds(
             240,
             json.dumps({
-                "ticket": anon_ticket, "body": "Zero-knowledge anonymous comment in V3!",
-                "displayName": "AnonScholar", "managementPublicKeyHex": "11" * 32,
+                "ticket": anon_ticket, "body": "Post-quantum ML-DSA-65 anonymous comment in V3!",
+                "displayName": "AnonScholarPQ", "managementPublicKeyHex": "11" * 1952,
             }).encode(),
         )
         st, _, _, raw = s.req("POST", "/api/binary/comment/anonymous", anon_sub, s.base_mut)
-        self.assertEqual(st, 200)
+        self.assertEqual(st, 200, raw)
         self.assertGreater(json.loads(decode_aeds(raw)[1])["commentId"], 0)
 
-        # Admin anonymous governance + full revocation snapshot
+        # Admin anonymous governance + full revocation snapshot (96-hex SHA-384 credentialHash)
         st, _, _, raw = s.req("GET", "/api/binary/admin/anonymous-governance/status", headers=auth)
         self.assertEqual(st, 200)
         self.assertGreaterEqual(json.loads(decode_aeds(raw)[1])["nullifierTotal"], 1)
 
         st, _, _, raw = s.req(
             "POST", "/api/binary/admin/anonymous-governance/credentials/revoke",
-            encode_aeds(240, json.dumps({"epoch": 1, "credentialHash": "aa" * 32}).encode()), auth,
+            encode_aeds(240, json.dumps({"epoch": 1, "credentialHash": "aa" * 48}).encode()), auth,
         )
         self.assertEqual(st, 200)
         rev_res = json.loads(decode_aeds(raw)[1])
@@ -130,11 +153,10 @@ class V1ModerationAndZkCommentsE2ETest(unittest.TestCase):
         )
         self.assertEqual(st, 200)
 
-
-    def test_03_blind_issuer_first_reads_share_the_persisted_key(self) -> None:
-        issuer_path = "/api/binary/anonymous-credential/blind-issuer"
+    def test_03_pq_issuer_first_reads_share_the_persisted_key(self) -> None:
+        issuer_path = "/api/binary/anonymous-credential/issuer"
         with isolated_stack(prefix="fsusv3_e2e_issuer_") as s:
-            self.assertEqual(s.sql("SELECT count(*) FROM public.v1_anon_blind_issuer_key"), "0")
+            self.assertEqual(s.sql("SELECT count(*) FROM public.v1_anon_issuer_key"), "0")
             concurrent_readers = 4
             ready = Barrier(concurrent_readers)
 
@@ -154,12 +176,15 @@ class V1ModerationAndZkCommentsE2ETest(unittest.TestCase):
             frame_type, payload = decode_aeds(responses[0][3])
             self.assertEqual(frame_type, 240)
             issuer = json.loads(payload)
+            pk_b64 = issuer["publicKeyB64"]
+            pk_bytes = base64.urlsafe_b64decode(pk_b64 + "=" * (-len(pk_b64) % 4))
+            self.assertEqual(len(pk_bytes), 1952)
             persisted = json.loads(s.sql(
-                "SELECT json_build_object('keyId', key_id, 'nHex', n_hex, 'eHex', e_hex) "
-                "FROM public.v1_anon_blind_issuer_key WHERE active"
+                "SELECT json_build_object('keyId', key_id, 'algorithm', algorithm, 'issuerPublicKeyHash', encode(public_key_digest, 'hex')) "
+                "FROM public.v1_anon_issuer_key WHERE active"
             ))
             self.assertEqual({k: issuer[k] for k in persisted}, persisted)
-            expected_hash = hashlib.sha256(f"{issuer['nHex']}:{issuer['eHex']}".encode("ascii")).hexdigest()
+            expected_hash = hashlib.sha384(pk_bytes).hexdigest()
             self.assertEqual(issuer["issuerPublicKeyHash"], expected_hash)
 
             s.restart_server()

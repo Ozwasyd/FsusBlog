@@ -18,7 +18,7 @@
 - [System Architecture Overview](architecture/overview.md)
 - [C++23 Modules and Build System](architecture/modules-and-build.md)
 - [Native HTTP/1.1, WebSocket, and HTTP/2 (`h2c`) Architecture](architecture/native-http2.md)
-- [Native HTTP/3 (QUIC v1 + TLS 1.3 + QPACK) Architecture](architecture/native-http3.md)
+- [Native PQ-TLS 1.3 and HTTP/3 (QUIC v1 + TLS 1.3 + QPACK) Architecture](architecture/native-http3.md)
 - [Concurrency, RCU Snapshots, and Caching Architecture](architecture/concurrency-and-snapshots.md)
 - [Vue SFC Build Artifacts](architecture/vue-sfc-artifacts.md)
 - [PostgreSQL 18 Wire Engine and Async Scheduler](architecture/pg-wire-and-scheduler.md)
@@ -63,7 +63,7 @@
 
 ### V1-Fusion Security, Privacy, Moderation & Operations (`sql/05-v1-fusion.sql`)
 
-- [Zero-Knowledge Anonymous Comments (BN254 Groth16 & RFC 9474 Blind RSA)](product/zk-anonymous-comments.md)
+- [Post-Quantum Anonymous Comments (ML-DSA-65 & SHA-384 Timed Mix-Pool)](product/zk-anonymous-comments.md)
 - [Content Filter, Anti-Spam Model, and Multi-Region Legal Moderation](product/content-filter-and-regional-moderation.md)
 - [WAF Shield, 8-Provider Security Challenges, and Hash-Chained Audit](product/waf-challenges-and-audit.md)
 - [Cluster Ops, Redis L2, Observability, Deployment Fence, Vault, and AOT SSR](product/cluster-observability-vault-and-ssr.md)

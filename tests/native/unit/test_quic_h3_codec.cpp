@@ -2,6 +2,7 @@ import std;
 import fsus.types;
 import fsus.sys;
 import fsus.crypto;
+import fsus.tls;
 import fsus.http;
 import fsus.quic.wire;
 import fsus.quic.crypto;
@@ -466,11 +467,16 @@ void test_quic_tls13_handshake() {
     ed_id->key_type = crypto::TlsKeyType::Ed25519;
     crypto::fill_random(ed_id->private_key);
 
+    // Build an authentic RFC 9881 ML-DSA-65 X.509 v3 self-signed identity fixture
+    auto mldsa_id = std::make_shared<crypto::TlsIdentity>(tls::generate_self_signed_mldsa65_identity("localhost"));
+
     auto run_handshake = [&](const std::shared_ptr<const crypto::TlsIdentity>& id,
-                             CipherSuite pref_cs, std::uint16_t share_group, bool expect_hrr) {
+                             CipherSuite pref_cs, std::uint16_t share_group, bool expect_hrr,
+                             bool pq_only = false) {
         TlsServerConfig scfg{};
         scfg.identity = id;
         scfg.alpn = "h3";
+        scfg.pq_only = pq_only;
         scfg.local_transport_params.initial_max_data = 2 * 1024 * 1024;
         scfg.local_transport_params.initial_source_connection_id = ConnectionId::from_span(as_bytes("srv00001")).value();
         scfg.local_transport_params.original_destination_connection_id = ConnectionId::from_span(as_bytes("origdcid")).value();
@@ -480,6 +486,7 @@ void test_quic_tls13_handshake() {
         ccfg.alpn = "h3";
         ccfg.preferred_cipher = pref_cs;
         ccfg.key_share_group = share_group;
+        ccfg.pq_only = pq_only;
         ccfg.local_transport_params.initial_max_data = 1024 * 1024;
         ccfg.local_transport_params.initial_source_connection_id = ConnectionId::from_span(as_bytes("cli00001")).value();
 
@@ -520,7 +527,9 @@ void test_quic_tls13_handshake() {
         check(srv.on_crypto_data(EncryptionLevel::Handshake, cout3.handshake_crypto, sout2) &&
               sout2.handshake_complete && srv.is_complete(),
               "TLS 1.3 server verifies Client Finished and completes handshake");
-        check(srv.selected_cipher() == pref_cs && cli.negotiated_cipher() == pref_cs &&
+        // Server enforces NIST Level-3 preference (TLS_AES_256_GCM_SHA384 whenever offered by client).
+        const CipherSuite expected_cs = CipherSuite::Aes256GcmSha384;
+        check(srv.selected_cipher() == expected_cs && cli.negotiated_cipher() == expected_cs &&
               srv.negotiated_alpn() == "h3" && cli.negotiated_alpn() == "h3" &&
               srv.client_sni() == "localhost" &&
               srv.peer_transport_params().initial_max_data == 1024 * 1024 &&
@@ -545,12 +554,36 @@ void test_quic_tls13_handshake() {
               "Client opens server 1-RTT packet bit-exact (confirms full TLS 1.3 key schedule parity)");
     };
 
-    // 1. X25519 + TLS_AES_128_GCM_SHA256 + ECDSA P-256
+    // 1. Hybrid Post-Quantum X25519MLKEM768 (0x11EC) + TLS_AES_256_GCM_SHA384 + ML-DSA-65 (0x0905)
+    run_handshake(mldsa_id, CipherSuite::Aes256GcmSha384, tls::kGroupX25519MlKem768, false, true);
+    // 2. Pure Post-Quantum ML-KEM-768 (0x0201) + TLS_AES_256_GCM_SHA384 + ML-DSA-65 (0x0905)
+    run_handshake(mldsa_id, CipherSuite::Aes256GcmSha384, tls::kGroupMlKem768, false, true);
+    // 3. Classical X25519 + ECDSA P-256 (server upgrades cipher to TLS_AES_256_GCM_SHA384)
     run_handshake(p256_id, CipherSuite::Aes128GcmSha256, 0x001D, false);
-    // 2. P-256 ECDHE + TLS_AES_256_GCM_SHA384 + ECDSA P-256
+    // 4. P-256 ECDHE + TLS_AES_256_GCM_SHA384 + ECDSA P-256
     run_handshake(p256_id, CipherSuite::Aes256GcmSha384, 0x0017, false);
-    // 3. Empty key_share -> HelloRetryRequest -> X25519 + Ed25519 CertificateVerify
-    run_handshake(ed_id, CipherSuite::Aes128GcmSha256, 0, true);
+    // 5. Empty key_share -> HelloRetryRequest -> X25519MLKEM768 + Ed25519 CertificateVerify
+    run_handshake(ed_id, CipherSuite::Aes256GcmSha384, 0, true);
+
+    // 6. Anti-downgrade: pq_only server forces HRR to X25519MLKEM768 when client sends classical X25519 key_share
+    {
+        TlsServerConfig scfg{};
+        scfg.identity = mldsa_id;
+        scfg.alpn = "h3";
+        scfg.pq_only = true;
+        TlsClientConfig ccfg{};
+        ccfg.alpn = "h3";
+        ccfg.key_share_group = 0x001D;
+        ccfg.pq_only = false;
+        Tls13QuicServer srv(scfg);
+        Tls13QuicClient cli(ccfg);
+        TlsClientOutput cout{};
+        check(cli.start(cout), "Start hybrid-capable client offering X25519 share");
+        TlsHandshakeOutput sout{};
+        check(srv.on_crypto_data(EncryptionLevel::Initial, cout.initial_crypto, sout) &&
+              sout.sent_hello_retry_request,
+              "PQ-only QUIC server forces HRR to X25519MLKEM768 when client sends classical X25519 key_share");
+    }
 
     // 4. Fail-closed checks: ALPN mismatch & tampered Client Finished
     {

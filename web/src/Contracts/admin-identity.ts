@@ -42,7 +42,7 @@ export async function readAdminAuthority(signal?: AbortSignal): Promise<AdminAut
   }
 }
 
-const permissionSessionPattern = /^[a-f0-9]{64}$/;
+const permissionSessionPattern = /^[a-f0-9]{96}$/;
 
 export function readAdminOperations(session: AdminSession, signal: AbortSignal): Promise<AdminOperationsStatus> {
   return request(WireRoutes.AdminOperationsStatus, FrameType.AdminOperationsStatus, (payload, headers) => {

@@ -16,8 +16,8 @@ export const documentOutputs = {
 } as const;
 
 const maximumRevision = 9_223_372_036_854_775_807n;
-const taskBytes = 140;
-const hashBytes = 32;
+const taskBytes = 172;
+const hashBytes = 48;
 const listCapacity = 4;
 
 export type DocumentExportFormat = typeof formats[number];
@@ -242,9 +242,9 @@ async function fetchDocumentExport(task: DocumentExportTask, session: string, si
     signal.throwIfAborted();
     if (document?.version !== version || document.taskId !== task.id || document.article !== task.article ||
         document.expectedRevision !== String(task.revision) || document.sourceRevision !== String(task.sourceRevision) ||
-        document.format !== task.format || document.provider !== task.provider || document.sourceSha256 !== toHex(task.sourceHash) ||
+        document.format !== task.format || document.provider !== task.provider || document.sourceSha384 !== toHex(task.sourceHash) ||
         document.output?.mime !== output.type || document.output.bytes !== task.outputBytes ||
-        document.output.sha256 !== toHex(expectedHash))
+        document.output.sha384 !== toHex(expectedHash))
       throw new ProtocolError('Document export receipt differs from the task');
     const warnings: DocumentExportWarning[] = [];
     if (version === 2) {
@@ -269,7 +269,7 @@ async function fetchDocumentExport(task: DocumentExportTask, session: string, si
     (chunk, offset) => bytes.set(chunk, offset));
   signal.throwIfAborted();
   if (size !== bytes.length) throw new ProtocolError('Document export differs from its recorded size');
-  const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+  const hash = new Uint8Array(await crypto.subtle.digest('SHA-384', bytes));
   signal.throwIfAborted();
   if (!hash.every((byte, index) => byte === expectedHash[index]))
     throw new ProtocolError('Document export differs from its recorded digest');

@@ -232,7 +232,7 @@ const nativeInputAttrs = {
                 <p class="moderation-body">{{ revision.content }}</p>
                 <details class="moderation-digest-details">
                   <summary>{{ t('admin.moderation.m42') }}</summary>
-                  <FsusCopyableDetail :value="revision.contentSha256" />
+                  <FsusCopyableDetail :value="revision.contentSha384" />
                 </details>
               </FsusResourceListItem>
             </FsusResourceList>
