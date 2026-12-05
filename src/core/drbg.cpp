@@ -162,7 +162,7 @@ void CtrDrbgAes256::block_cipher_df(
         std::memcpy(out.data() + i * 16, x.data(), 16);
     }
     sec::secure_zero(x);
-    sec::secure_zero(&kprime, sizeof(kprime));
+    kprime.wipe_ecb_only();
 }
 
 void CtrDrbgAes256::increment_v() noexcept {

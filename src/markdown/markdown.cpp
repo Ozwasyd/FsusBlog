@@ -5,6 +5,8 @@ module;
 #endif
 #if defined(__SSSE3__)
 #include <tmmintrin.h>
+#elif defined(__SSE2__) || defined(__x86_64__) || defined(_M_X64)
+#include <emmintrin.h>
 #endif
 
 module fsus.markdown;
@@ -42,6 +44,35 @@ constexpr InlineByteClass HtmlEscapeSyntax{"&<>\"'"};
 #if defined(__aarch64__) || defined(__SSSE3__)
 constexpr std::array<std::uint8_t, 16> InlineHighMasks{1, 2, 4, 8, 16, 32, 64, 128};
 #endif
+
+[[nodiscard]] inline std::size_t find_byte_simd(
+    const char* data, std::size_t pos, std::size_t n, char target) noexcept {
+    if (pos >= n) return std::string_view::npos;
+#if defined(__aarch64__)
+    if (n - pos >= 16) {
+        const uint8x16_t vt = vdupq_n_u8(static_cast<std::uint8_t>(target));
+        for (; pos + 16 <= n; pos += 16) {
+            const uint8x16_t eq = vceqq_u8(vld1q_u8(reinterpret_cast<const std::uint8_t*>(data + pos)), vt);
+            const std::uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)), 0);
+            if (mask != 0) return pos + (static_cast<std::size_t>(std::countr_zero(mask)) >> 2);
+        }
+    }
+#elif defined(__SSSE3__) || defined(__SSE2__)
+    if (n - pos >= 16) {
+        const __m128i vt = _mm_set1_epi8(target);
+        for (; pos + 16 <= n; pos += 16) {
+            const unsigned mask = static_cast<unsigned>(_mm_movemask_epi8(
+                _mm_cmpeq_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(data + pos)), vt)));
+            if (mask != 0) return pos + static_cast<std::size_t>(std::countr_zero(mask));
+        }
+    }
+#endif
+    while (pos < n) {
+        if (data[pos] == target) return pos;
+        ++pos;
+    }
+    return std::string_view::npos;
+}
 
 template <const InlineByteClass& syntax>
 [[nodiscard]] std::size_t plain_inline_end(std::string_view line, std::size_t pos) noexcept {
@@ -273,22 +304,33 @@ private:
     std::vector<std::uint32_t> ht_;
 };
 
+consteval std::array<std::uint8_t, 256> build_slug_char_lut() noexcept {
+    std::array<std::uint8_t, 256> t{};
+    for (int c = 'A'; c <= 'Z'; ++c) t[static_cast<std::size_t>(c)] = static_cast<std::uint8_t>(c - 'A' + 'a');
+    for (int c = 'a'; c <= 'z'; ++c) t[static_cast<std::size_t>(c)] = static_cast<std::uint8_t>(c);
+    for (int c = '0'; c <= '9'; ++c) t[static_cast<std::size_t>(c)] = static_cast<std::uint8_t>(c);
+    for (int c = 0x80; c < 256; ++c) t[static_cast<std::size_t>(c)] = static_cast<std::uint8_t>(c);
+    t[static_cast<std::size_t>(' ')] = '-';
+    t[static_cast<std::size_t>('-')] = '-';
+    t[static_cast<std::size_t>('_')] = '-';
+    return t;
+}
+alignas(64) constexpr auto kSlugCharLut = build_slug_char_lut();
+
 void make_slug_into(std::string_view text, FlatSlugTable& used_counts, std::string& base) {
     base.clear();
     bool prev_dash = false;
     for (std::size_t i = 0; i < text.size(); ++i) {
-        auto c = static_cast<unsigned char>(text[i]);
-        if (c >= 'A' && c <= 'Z') {
-            base.push_back(static_cast<char>(c - 'A' + 'a'));
-            prev_dash = false;
-        } else if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c >= 0x80u) {
-            base.push_back(static_cast<char>(c));
-            prev_dash = false;
-        } else if (c == ' ' || c == '-' || c == '_') {
+        const std::uint8_t m = kSlugCharLut[static_cast<unsigned char>(text[i])];
+        if (m == 0) continue;
+        if (m == '-') {
             if (!base.empty() && !prev_dash) {
                 base.push_back('-');
                 prev_dash = true;
             }
+        } else {
+            base.push_back(static_cast<char>(m));
+            prev_dash = false;
         }
     }
     while (!base.empty() && base.back() == '-') base.pop_back();
@@ -308,18 +350,16 @@ void append_slug_out(MdOut& out, std::string_view text, FlatSlugTable& used_coun
         std::size_t len = 0;
         bool prev_dash = false;
         for (std::size_t i = 0; i < text.size(); ++i) {
-            const auto c = static_cast<unsigned char>(text[i]);
-            if (c >= 'A' && c <= 'Z') {
-                buf[len++] = static_cast<char>(c - 'A' + 'a');
-                prev_dash = false;
-            } else if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c >= 0x80u) {
-                buf[len++] = static_cast<char>(c);
-                prev_dash = false;
-            } else if (c == ' ' || c == '-' || c == '_') {
+            const std::uint8_t m = kSlugCharLut[static_cast<unsigned char>(text[i])];
+            if (m == 0) continue;
+            if (m == '-') {
                 if (len > 0 && !prev_dash) {
                     buf[len++] = '-';
                     prev_dash = true;
                 }
+            } else {
+                buf[len++] = static_cast<char>(m);
+                prev_dash = false;
             }
         }
         while (len > 0 && buf[len - 1] == '-') --len;
@@ -443,8 +483,9 @@ void render_inlines(MdOut& out, std::string_view line, const HtmlRenderOptions& 
                 std::size_t ticks = 1;
                 while (i + ticks < n && line[i + ticks] == '`') ++ticks;
                 if (ticks > 1 || (no_close_mask & kNoTick1) == 0) {
-                    std::string_view delim = line.substr(i, ticks);
-                    auto close = line.find(delim, i + ticks);
+                    auto close = (ticks == 1)
+                        ? find_byte_simd(line.data(), i + 1, n, '`')
+                        : line.find(line.substr(i, ticks), i + ticks);
                     if (close != std::string_view::npos) {
                         out.append("<code>", 6);
                         append_html_escaped(out, line.substr(i + ticks, close - (i + ticks)));
@@ -481,11 +522,11 @@ void render_inlines(MdOut& out, std::string_view line, const HtmlRenderOptions& 
                 if ((!is_img || (i + 1 < n && line[i + 1] == '[')) &&
                     (no_close_mask & (kNoRBrack | kNoRParen)) == 0) {
                     std::size_t lb = is_img ? (i + 1) : i;
-                    auto rb = line.find(']', lb + 1);
+                    auto rb = find_byte_simd(line.data(), lb + 1, n, ']');
                     if (rb == std::string_view::npos) {
                         no_close_mask |= kNoRBrack;
                     } else if (rb + 1 < n && line[rb + 1] == '(') {
-                        auto rp = line.find(')', rb + 2);
+                        auto rp = find_byte_simd(line.data(), rb + 2, n, ')');
                         if (rp == std::string_view::npos) {
                             no_close_mask |= kNoRParen;
                         } else {
@@ -534,7 +575,7 @@ void render_inlines(MdOut& out, std::string_view line, const HtmlRenderOptions& 
                 }
                 const std::uint16_t bit1 = (ch == '*') ? kNoStar1 : kNoUnder1;
                 if ((no_close_mask & bit1) == 0) {
-                    auto close = line.find(ch, i + 1);
+                    auto close = find_byte_simd(line.data(), i + 1, n, ch);
                     if (close != std::string_view::npos && close > i + 1) {
                         out.append("<em>", 4);
                         render_inlines(out, line.substr(i + 1, close - (i + 1)), opts, saw_math, depth + 1);
@@ -630,7 +671,7 @@ struct LineCursor {
 
     void load_at(std::size_t p) noexcept {
         pos = p;
-        const std::size_t nl = src.find('\n', p);
+        const std::size_t nl = find_byte_simd(src.data(), p, src.size(), '\n');
         if (nl == std::string_view::npos) {
             cur = src.substr(p);
             after_cur = src.size();
@@ -648,7 +689,7 @@ struct LineCursor {
     [[nodiscard]] bool has_next() const noexcept { return !eof && !cur_is_last; }
 
     [[nodiscard]] std::string_view peek_next() const noexcept {
-        const std::size_t nl = src.find('\n', after_cur);
+        const std::size_t nl = find_byte_simd(src.data(), after_cur, src.size(), '\n');
         std::string_view nxt = (nl == std::string_view::npos)
             ? src.substr(after_cur)
             : src.substr(after_cur, nl - after_cur);
@@ -704,7 +745,7 @@ bool append_stripped_inline_out(MdOut& dest, std::string_view line) {
                 switch (c) {
                     case '`': {
                         ++pos;
-                        const auto end = std::min(line.find('`', pos), n);
+                        const auto end = std::min(find_byte_simd(src, pos, n, '`'), n);
                         if (end > pos) write_slice(pos, end - pos);
                         pos = end < n ? end + 1 : end;
                         break;
@@ -720,7 +761,7 @@ bool append_stripped_inline_out(MdOut& dest, std::string_view line) {
                         [[fallthrough]];
                     case '[': {
                         ++pos;
-                        const auto end = std::min(line.find(']', pos), n);
+                        const auto end = std::min(find_byte_simd(src, pos, n, ']'), n);
                         if (end > pos) write_slice(pos, end - pos);
                         pos = end < n ? end + 1 : end;
                         if (pos < n && src[pos] == '(') {
@@ -1279,14 +1320,15 @@ ExtractedSearchDocument extract_text(std::string_view markdown) {
     bool fence_has_cr = false;
     std::string cur_code;
     std::string inline_scratch;
-    const std::size_t struct_hint = std::min<std::size_t>(std::max<std::size_t>(markdown.size() / 256, 8uz), 64uz);
+    const std::size_t struct_hint = std::min<std::size_t>(std::max<std::size_t>(markdown.size() / 192, 8uz), 128uz);
 
     {
         MdOut body_out(doc.body_text);
         std::size_t pos = 0;
         const std::size_t n = markdown.size();
+        const char* const md_data = markdown.data();
         while (pos <= n) {
-            std::size_t nl = markdown.find('\n', pos);
+            std::size_t nl = find_byte_simd(md_data, pos, n, '\n');
             std::size_t end = (nl == std::string_view::npos) ? n : nl;
             const bool has_cr = (end > pos && markdown[end - 1] == '\r');
             std::string_view line = markdown.substr(pos, end - pos - (has_cr ? 1uz : 0uz));

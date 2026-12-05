@@ -224,14 +224,11 @@ void append_utf8_codepoint(std::string& out, std::uint32_t cp) {
 
 struct JsonParseArena {
     std::vector<Value> arr_stage;
-    std::vector<std::pair<std::string, Value>> obj_stage;
     std::vector<std::uint64_t> obj_hashes;
     std::vector<std::uint32_t> dup_ht_stage;
 
     JsonParseArena() {
         arr_stage.reserve(256);
-        obj_stage.reserve(256);
-        obj_hashes.reserve(256);
     }
 };
 
@@ -247,28 +244,26 @@ public:
 
     std::optional<Value> parse_root() {
         const std::size_t arr_base = arena_.arr_stage.size();
-        const std::size_t obj_base = arena_.obj_stage.size();
+        const std::size_t hash_base = arena_.obj_hashes.size();
         const std::size_t dup_base = arena_.dup_ht_stage.size();
         struct RootCleanup {
             JsonParseArena& a;
-            std::size_t ab, ob, db;
+            std::size_t ab, hb, db;
             ~RootCleanup() {
                 a.arr_stage.resize(ab);
-                a.obj_stage.resize(ob);
-                a.obj_hashes.resize(ob);
+                a.obj_hashes.resize(hb);
                 a.dup_ht_stage.resize(db);
                 if (ab == 0 && a.arr_stage.capacity() > 16384) {
                     std::vector<Value>().swap(a.arr_stage);
                 }
-                if (ob == 0 && a.obj_stage.capacity() > 16384) {
-                    std::vector<std::pair<std::string, Value>>().swap(a.obj_stage);
+                if (hb == 0 && a.obj_hashes.capacity() > 16384) {
                     std::vector<std::uint64_t>().swap(a.obj_hashes);
                 }
                 if (db == 0 && a.dup_ht_stage.capacity() > 16384) {
                     std::vector<std::uint32_t>().swap(a.dup_ht_stage);
                 }
             }
-        } cleanup{arena_, arr_base, obj_base, dup_base};
+        } cleanup{arena_, arr_base, hash_base, dup_base};
 
         skip_ws();
         Value val;
@@ -535,21 +530,25 @@ private:
             case '{': {
                 ++pos_;
                 skip_ws();
+                auto& obj = out.data.emplace<Object>();
                 if (pos_ < size_ && data_[pos_] == '}') {
                     ++pos_;
-                    out.data.emplace<Object>();
                     return true;
                 }
-                const std::size_t base = arena_.obj_stage.size();
+                // Direct in-place construction into obj (eliminates obj_stage double-moves & destructors!)
+                obj.reserve(8);
+                std::uint64_t small_hashes[16];
+                const std::size_t hash_base = arena_.obj_hashes.size();
                 const std::size_t dup_base = arena_.dup_ht_stage.size();
                 std::size_t dup_size = 0;
                 std::size_t dup_mask = 0;
                 std::uint64_t bloom = 0;
 
                 auto cleanup_obj = [&]() noexcept {
-                    arena_.obj_stage.resize(base);
-                    arena_.obj_hashes.resize(base);
-                    if (dup_size != 0) arena_.dup_ht_stage.resize(dup_base);
+                    if (dup_size != 0) {
+                        arena_.obj_hashes.resize(hash_base);
+                        arena_.dup_ht_stage.resize(dup_base);
+                    }
                 };
 
                 auto ht_insert = [&](std::size_t rel_idx, std::uint64_t h) noexcept {
@@ -571,7 +570,7 @@ private:
                         }
                         key_sv = key_esc;
                     }
-                    const std::size_t cur_cnt = arena_.obj_stage.size() - base;
+                    const std::size_t cur_cnt = obj.size();
                     std::uint64_t kh = 0;
                     if (opts_.reject_duplicate_keys) {
                         kh = hash_key_sv(key_sv);
@@ -579,34 +578,44 @@ private:
                             const std::uint64_t bit = (1ULL << (kh & 63u)) | (1ULL << ((kh >> 6) & 63u));
                             if ((bloom & bit) == bit) {
                                 for (std::size_t i = 0; i < cur_cnt; ++i) {
-                                    if (arena_.obj_hashes[base + i] == kh && arena_.obj_stage[base + i].first == key_sv) {
+                                    if (small_hashes[i] == kh && obj[i].first == key_sv) {
                                         cleanup_obj();
                                         return false;
                                     }
                                 }
                             }
                             bloom |= bit;
+                            small_hashes[cur_cnt] = kh;
                         } else {
-                            if (dup_size == 0 || cur_cnt * 2 >= dup_size) {
-                                dup_size = (dup_size == 0) ? 64uz : (dup_size * 2);
+                            if (dup_size == 0) {
+                                // Promote 16 stack hashes into arena_.obj_hashes + open-addressed dup_ht
+                                arena_.obj_hashes.insert(arena_.obj_hashes.end(), small_hashes, small_hashes + cur_cnt);
+                                dup_size = 64uz;
+                                dup_mask = dup_size - 1;
+                                arena_.dup_ht_stage.resize(dup_base + dup_size);
+                                std::memset(arena_.dup_ht_stage.data() + dup_base, 0, dup_size * sizeof(std::uint32_t));
+                                for (std::size_t i = 0; i < cur_cnt; ++i) ht_insert(i, small_hashes[i]);
+                            } else if (cur_cnt * 2 >= dup_size) {
+                                dup_size *= 2;
                                 dup_mask = dup_size - 1;
                                 arena_.dup_ht_stage.resize(dup_base + dup_size);
                                 std::memset(arena_.dup_ht_stage.data() + dup_base, 0, dup_size * sizeof(std::uint32_t));
                                 for (std::size_t i = 0; i < cur_cnt; ++i) {
-                                    ht_insert(i, arena_.obj_hashes[base + i]);
+                                    ht_insert(i, arena_.obj_hashes[hash_base + i]);
                                 }
                             }
                             std::uint32_t* ht = arena_.dup_ht_stage.data() + dup_base;
                             std::size_t slot = static_cast<std::size_t>(kh) & dup_mask;
                             while (ht[slot] != 0) {
                                 const std::size_t ex_idx = ht[slot] - 1;
-                                if (arena_.obj_hashes[base + ex_idx] == kh && arena_.obj_stage[base + ex_idx].first == key_sv) {
+                                if (arena_.obj_hashes[hash_base + ex_idx] == kh && obj[ex_idx].first == key_sv) {
                                     cleanup_obj();
                                     return false;
                                 }
                                 slot = (slot + 1) & dup_mask;
                             }
                             ht[slot] = static_cast<std::uint32_t>(cur_cnt + 1);
+                            arena_.obj_hashes.push_back(kh);
                         }
                     }
                     skip_ws();
@@ -615,19 +624,17 @@ private:
                         return false;
                     }
                     ++pos_;
-                    Value val;
-                    if (!parse_value_into(val, depth + 1)) {
+                    if (is_fast_key) [[likely]] {
+                        obj.emplace_back(std::piecewise_construct,
+                            std::forward_as_tuple(key_sv.data(), key_sv.size()),
+                            std::forward_as_tuple());
+                    } else {
+                        obj.emplace_back(std::move(key_esc), Value{});
+                    }
+                    if (!parse_value_into(obj.back().second, depth + 1)) {
                         cleanup_obj();
                         return false;
                     }
-                    if (is_fast_key) [[likely]] {
-                        arena_.obj_stage.emplace_back(std::piecewise_construct,
-                            std::forward_as_tuple(key_sv.data(), key_sv.size()),
-                            std::forward_as_tuple(std::move(val)));
-                    } else {
-                        arena_.obj_stage.emplace_back(std::move(key_esc), std::move(val));
-                    }
-                    arena_.obj_hashes.push_back(kh);
                     skip_ws();
                     if (pos_ >= size_) {
                         cleanup_obj();
@@ -635,12 +642,6 @@ private:
                     }
                     if (data_[pos_] == '}') {
                         ++pos_;
-                        const std::size_t cnt = arena_.obj_stage.size() - base;
-                        auto& obj = out.data.emplace<Object>();
-                        obj.reserve(cnt);
-                        for (std::size_t i = base; i < base + cnt; ++i) {
-                            obj.emplace_back(std::move(arena_.obj_stage[i]));
-                        }
                         cleanup_obj();
                         return true;
                     }
@@ -795,6 +796,29 @@ public:
         }
     }
 
+    inline void write_quoted_key(std::string_view raw) {
+        const char* data = raw.data();
+        const std::size_t n = raw.size();
+        if (n < 16 && avail() >= n + 3) [[likely]] {
+            char* dst = p_ + 1;
+            bool clean = true;
+            for (std::size_t i = 0; i < n; ++i) {
+                const auto c = static_cast<unsigned char>(data[i]);
+                if (c < 0x20u || c == '"' || c == '\\') [[unlikely]] { clean = false; break; }
+                dst[i] = static_cast<char>(c);
+            }
+            if (clean) [[likely]] {
+                p_[0] = '"';
+                p_[n + 1] = '"';
+                p_[n + 2] = ':';
+                p_ += n + 3;
+                return;
+            }
+        }
+        write_quoted(raw);
+        push(':');
+    }
+
     inline void write_quoted(std::string_view raw) {
         static constexpr char hex[] = "0123456789abcdef";
         const char* data = raw.data();
@@ -942,8 +966,7 @@ void stringify_into_out(JsonOut& jo, const Value& val) {
             jo.push('{');
             for (std::size_t i = 0; i < v.size(); ++i) {
                 if (i > 0) jo.push(',');
-                jo.write_quoted(v[i].first);
-                jo.push(':');
+                jo.write_quoted_key(v[i].first);
                 stringify_into_out(jo, v[i].second);
             }
             jo.push('}');

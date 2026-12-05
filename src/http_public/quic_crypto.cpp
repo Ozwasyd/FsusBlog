@@ -43,6 +43,15 @@ void PacketKeys::init_from_secret(CipherSuite cs, std::span<const std::uint8_t> 
     ready = true;
 }
 
+void PacketKeys::wipe() noexcept {
+    aead.wipe();
+    hp.wipe_ecb_only();
+    sec::secure_zero(iv);
+    sec::secure_zero(secret);
+    secret_len = 0;
+    ready = false;
+}
+
 std::array<std::uint8_t, 12> PacketKeys::make_nonce(std::uint64_t packet_number) const noexcept {
     std::array<std::uint8_t, 12> nonce = iv;
     write_u64_be(nonce.data() + 4, read_u64_be(nonce.data() + 4) ^ packet_number);
@@ -71,6 +80,8 @@ InitialKeys derive_initial_keys(std::span<const std::uint8_t> dcid) noexcept {
     InitialKeys out{};
     out.client.init_from_secret(CipherSuite::Aes128GcmSha256, client_secret);
     out.server.init_from_secret(CipherSuite::Aes128GcmSha256, server_secret);
+    sec::secure_zero(client_secret);
+    sec::secure_zero(server_secret);
     return out;
 }
 
@@ -88,6 +99,7 @@ PacketKeys derive_next_key_phase(const PacketKeys& current) noexcept {
         crypto::hkdf_expand_label_sha256(nxt_sec, "quic key", {}, key);
         crypto::hkdf_expand_label_sha256(nxt_sec, "quic iv", {}, next.iv);
         next.aead.init_aes128(key);
+        sec::secure_zero(key);
     } else {
         std::span<const std::uint8_t, 48> cur_sec(current.secret.data(), 48);
         std::span<std::uint8_t, 48> nxt_sec(next.secret.data(), 48);
@@ -96,6 +108,7 @@ PacketKeys derive_next_key_phase(const PacketKeys& current) noexcept {
         crypto::hkdf_expand_label_sha384(nxt_sec, "quic key", {}, key);
         crypto::hkdf_expand_label_sha384(nxt_sec, "quic iv", {}, next.iv);
         next.aead.init_aes256(key);
+        sec::secure_zero(key);
     }
     next.ready = true;
     return next;
@@ -218,7 +231,10 @@ bool decrypt_packet_payload(
         if (!aead_keys.aead.open(nonce, aad, ct, tag, pt_stack)) {
             return false;
         }
-        if (ct_len > 0) std::memcpy(packet_buf.data() + info.header_len, pt_stack, ct_len);
+        if (ct_len > 0) {
+            std::memcpy(packet_buf.data() + info.header_len, pt_stack, ct_len);
+            sec::secure_zero(pt_stack, ct_len);
+        }
         out_payload_len = ct_len;
         return true;
     }
