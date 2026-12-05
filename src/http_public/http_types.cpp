@@ -566,6 +566,38 @@ void Response::clear_cookie(std::string_view name, bool secure) {
     add_set_cookie(name, "", opts);
 }
 
+Response::Response(const Response& other)
+    : status(other.status),
+      content_type_kind_(other.content_type_kind_),
+      custom_content_type_(other.custom_content_type_),
+      fast_headers_(other.fast_headers_),
+      fast_header_count_(other.fast_header_count_),
+      fast_header_mask_(other.fast_header_mask_),
+      headers(other.headers),
+      lifetime_guard(other.lifetime_guard ? other.lifetime_guard : other.rcu_pin.clone_shared()),
+      shared_body(other.shared_body),
+      precompressed_gzip_body(other.precompressed_gzip_body),
+      owned_body(other.owned_body),
+      allow_dynamic_gzip(other.allow_dynamic_gzip),
+      worker_lane(other.worker_lane),
+      use_static_security_headers(other.use_static_security_headers),
+      deferred_registration(other.deferred_registration),
+      deferred_work(other.deferred_work),
+      sendfile_fd(other.sendfile_fd),
+      sendfile_offset(other.sendfile_offset),
+      sendfile_length(other.sendfile_length),
+      sendfile_burst_bytes(other.sendfile_burst_bytes),
+      sendfile_pace_bytes_per_sec(other.sendfile_pace_bytes_per_sec),
+      sendfile_still_valid(other.sendfile_still_valid) {}
+
+Response& Response::operator=(const Response& other) {
+    if (this != &other) {
+        Response tmp(other);
+        *this = std::move(tmp);
+    }
+    return *this;
+}
+
 void Response::set_no_store() {
     set_header("Cache-Control", "no-store");
 }
@@ -585,6 +617,14 @@ Response Response::aeds_shared(std::shared_ptr<const void> guard, std::span<cons
     return r;
 }
 
+Response Response::aeds_shared_pinned(RcuBorrowPin pin, std::span<const std::uint8_t> frame, int status_code) {
+    Response r;
+    r.status = status_code;
+    r.rcu_pin = std::move(pin);
+    r.shared_body = frame;
+    return r;
+}
+
 Response Response::aeds_shared_gz(
     std::shared_ptr<const void> guard,
     std::span<const std::uint8_t> frame,
@@ -593,6 +633,19 @@ Response Response::aeds_shared_gz(
     Response r;
     r.status = status_code;
     r.lifetime_guard = std::move(guard);
+    r.shared_body = frame;
+    r.precompressed_gzip_body = gzip_frame;
+    return r;
+}
+
+Response Response::aeds_shared_gz_pinned(
+    RcuBorrowPin pin,
+    std::span<const std::uint8_t> frame,
+    std::span<const std::uint8_t> gzip_frame,
+    int status_code) {
+    Response r;
+    r.status = status_code;
+    r.rcu_pin = std::move(pin);
     r.shared_body = frame;
     r.precompressed_gzip_body = gzip_frame;
     return r;
@@ -626,6 +679,15 @@ Response Response::html_shared(std::shared_ptr<const void> guard, std::span<cons
     return r;
 }
 
+Response Response::html_shared_pinned(RcuBorrowPin pin, std::span<const std::uint8_t> html_utf8, int status_code) {
+    Response r;
+    r.status = status_code;
+    r.content_type_kind_ = ContentTypeKind::Html;
+    r.rcu_pin = std::move(pin);
+    r.shared_body = html_utf8;
+    return r;
+}
+
 Response Response::html_shared_gz(
     std::shared_ptr<const void> guard,
     std::span<const std::uint8_t> html_utf8,
@@ -635,6 +697,20 @@ Response Response::html_shared_gz(
     r.status = status_code;
     r.content_type_kind_ = ContentTypeKind::Html;
     r.lifetime_guard = std::move(guard);
+    r.shared_body = html_utf8;
+    r.precompressed_gzip_body = gzip_html;
+    return r;
+}
+
+Response Response::html_shared_gz_pinned(
+    RcuBorrowPin pin,
+    std::span<const std::uint8_t> html_utf8,
+    std::span<const std::uint8_t> gzip_html,
+    int status_code) {
+    Response r;
+    r.status = status_code;
+    r.content_type_kind_ = ContentTypeKind::Html;
+    r.rcu_pin = std::move(pin);
     r.shared_body = html_utf8;
     r.precompressed_gzip_body = gzip_html;
     return r;

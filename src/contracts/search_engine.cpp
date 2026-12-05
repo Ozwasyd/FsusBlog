@@ -1526,7 +1526,7 @@ struct BoundedSearchFrameCache {
         std::exception_ptr err;
     };
 
-    struct alignas(64) Shard {
+    struct alignas(kCacheLine) Shard {
         std::mutex mu;
         std::list<LruNode> lru;
         std::unordered_map<std::string_view, std::list<LruNode>::iterator> index;

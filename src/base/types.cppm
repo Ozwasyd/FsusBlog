@@ -600,11 +600,14 @@ alignas(64) inline constexpr auto B64DecodeUrl = build_b64_decode_lut(true);
 
 // ============================================================================
 // Low-level Zero-Abstraction Performance Primitives (fused from V1 & V2):
-//  1. 128-byte cache-line-padded StripedCounter (eliminates cross-core false sharing)
+//  1. 128-byte cache-line-padded StripedCounter (eliminates cross-core false sharing
+//     on both Apple Silicon 128B and x86_64 64B cache hierarchies)
 //  2. Flat Sorted Merged-Interval IpCidrTable (O(log N) binary search, zero heap per lookup)
 //  3. Compact Flat Aho-Corasick Multi-Pattern Automaton (single-pass O(len) scan)
 // ============================================================================
-struct alignas(128) CounterStripe {
+inline constexpr std::size_t kCacheLine = 128;
+
+struct alignas(kCacheLine) CounterStripe {
     std::atomic<std::uint64_t> value{0};
 };
 
@@ -637,10 +640,75 @@ private:
     std::array<CounterStripe, NumStripes> stripes_{};
 };
 
+// Zero-allocation, zero-refcount-bounce RCU borrow token for synchronous reactor responses.
+// Keeps the owning WaitFreeStripedRcu slot quiescent-blocked until either:
+//  - synchronous flush completes and ~RcuBorrowPin() publishes the per-stripe exit counter
+//    (ZERO atomic refcount++ / refcount-- on shared_ptr control blocks across cores!), or
+//  - upgrade_and_release() promotes to std::shared_ptr<const void> when escaping synchronous
+//    dispatch (EAGAIN partial write, HTTP/2/HTTP/3 queues, sendfile), releasing the RCU slot immediately.
+class RcuBorrowPin {
+public:
+    using UpgradeFn = std::shared_ptr<const void>(*)(const void* slot_ptr) noexcept;
+
+    constexpr RcuBorrowPin() noexcept = default;
+    constexpr RcuBorrowPin(std::atomic<std::uint64_t>* exit_counter,
+                           const void* slot_ptr,
+                           UpgradeFn upgrade_fn) noexcept
+        : exit_counter_(exit_counter), slot_ptr_(slot_ptr), upgrade_fn_(upgrade_fn) {}
+
+    ~RcuBorrowPin() noexcept { release(); }
+
+    RcuBorrowPin(const RcuBorrowPin&) = delete;
+    RcuBorrowPin& operator=(const RcuBorrowPin&) = delete;
+
+    RcuBorrowPin(RcuBorrowPin&& o) noexcept
+        : exit_counter_(std::exchange(o.exit_counter_, nullptr)),
+          slot_ptr_(std::exchange(o.slot_ptr_, nullptr)),
+          upgrade_fn_(std::exchange(o.upgrade_fn_, nullptr)) {}
+
+    RcuBorrowPin& operator=(RcuBorrowPin&& o) noexcept {
+        if (this != &o) {
+            release();
+            exit_counter_ = std::exchange(o.exit_counter_, nullptr);
+            slot_ptr_ = std::exchange(o.slot_ptr_, nullptr);
+            upgrade_fn_ = std::exchange(o.upgrade_fn_, nullptr);
+        }
+        return *this;
+    }
+
+    [[nodiscard]] explicit operator bool() const noexcept { return exit_counter_ != nullptr; }
+
+    void release() noexcept {
+        if (exit_counter_) {
+            exit_counter_->fetch_add(1ULL, std::memory_order_release);
+            exit_counter_ = nullptr;
+            slot_ptr_ = nullptr;
+            upgrade_fn_ = nullptr;
+        }
+    }
+
+    [[nodiscard]] std::shared_ptr<const void> clone_shared() const noexcept {
+        if (!exit_counter_) return {};
+        return upgrade_fn_(slot_ptr_);
+    }
+
+    [[nodiscard]] std::shared_ptr<const void> upgrade_and_release() noexcept {
+        if (!exit_counter_) return {};
+        std::shared_ptr<const void> owned = upgrade_fn_(slot_ptr_);
+        release();
+        return owned;
+    }
+
+private:
+    std::atomic<std::uint64_t>* exit_counter_ = nullptr;
+    const void* slot_ptr_ = nullptr;
+    UpgradeFn upgrade_fn_ = nullptr;
+};
+
 // ============================================================================
 // Strictly Wait-Free Striped RCU Snapshot Cell (Herlihy O(1) bounded-step reads):
 // - Readers execute ZERO loops, ZERO spinlocks (no test_and_set), ZERO CAS retries, ZERO mutexes.
-// - Each reader touches ONLY its own 64-byte cache-line-aligned stripe (`head.fetch_add(1)` + `exits[idx].fetch_add(1)`).
+// - Each reader touches ONLY its own 128-byte cache-line-aligned stripe (`head.fetch_add(1)` + `exits[idx].fetch_add(1)`).
 // - Reclaimed displaced snapshots can be routed to an off-reactor background reaper callback.
 // - Parameterizable stripe/slot footprint (default 64x128 for hot global singletons; smaller e.g. 16x16 for per-snapshot cells).
 // ============================================================================
@@ -653,7 +721,7 @@ public:
     static constexpr std::size_t NumSlots = NumSlotsV; // top 8 bits of 64-bit head hold slot_idx (0..127); low 56 bits hold entries
     static constexpr std::uint64_t EntryMask = (1ULL << 56) - 1ULL;
 
-    struct alignas(64) Stripe {
+    struct alignas(kCacheLine) Stripe {
         mutable std::atomic<std::uint64_t> head{0};
         mutable std::array<std::atomic<std::uint64_t>, NumSlots> exits{};
     };
@@ -665,10 +733,10 @@ public:
         bool retired = false;
     };
 
-    struct alignas(64) State {
+    struct alignas(kCacheLine) State {
         std::array<Stripe, NumStripes> stripes{};
         std::array<Slot, NumSlots> slots{};
-        alignas(64) std::atomic<const T*> raw_ptr{nullptr};
+        alignas(kCacheLine) std::atomic<const T*> raw_ptr{nullptr};
         std::atomic<std::uint32_t> retired_count{0};
         std::mutex writer_mu;
         std::size_t active_slot = 0;
@@ -706,6 +774,19 @@ public:
         [[nodiscard]] const T* operator->() const noexcept { return ptr_; }
         [[nodiscard]] explicit operator bool() const noexcept { return ptr_ != nullptr; }
 
+        [[nodiscard]] RcuBorrowPin detach_pin() noexcept {
+            if (!state_) return {};
+            auto* ex = &state_->stripes[stripe_].exits[slot_idx_];
+            const void* sl = static_cast<const void*>(&state_->slots[slot_idx_].ptr);
+            state_ = nullptr;
+            return RcuBorrowPin(ex, sl, &upgrade_slot_owner);
+        }
+
+        [[nodiscard]] std::shared_ptr<const T> to_shared() const noexcept {
+            if (!state_) return {};
+            return state_->slots[slot_idx_].ptr;
+        }
+
         [[nodiscard]] bool matches_owner(const std::weak_ptr<const T>& expected) const noexcept {
             if (!state_ || !ptr_) return false;
             // The slot keeps its shared owner until this guard publishes its exit.
@@ -716,6 +797,10 @@ public:
         }
 
     private:
+        static std::shared_ptr<const void> upgrade_slot_owner(const void* slot_ptr) noexcept {
+            return *static_cast<const std::shared_ptr<const T>*>(slot_ptr);
+        }
+
         const State* state_ = nullptr;
         std::size_t stripe_ = 0;
         std::size_t slot_idx_ = 0;
@@ -887,14 +972,14 @@ class LockFreeMpscQueue {
     static constexpr std::size_t ShardCap = 32;
     static constexpr std::size_t ShardMask = ShardCap - 1;
 
-    struct alignas(64) PoolSlot {
+    struct alignas(kCacheLine) PoolSlot {
         std::atomic<std::size_t> seq{0};
         Node* ptr = nullptr;
     };
 
-    struct alignas(64) PoolShard {
-        alignas(64) std::atomic<std::size_t> take_pos{0};
-        alignas(64) std::size_t put_pos = 0; // consumer-only
+    struct alignas(kCacheLine) PoolShard {
+        alignas(kCacheLine) std::atomic<std::size_t> take_pos{0};
+        alignas(kCacheLine) std::size_t put_pos = 0; // consumer-only
         std::array<PoolSlot, ShardCap> slots{};
 
         PoolShard() noexcept {
@@ -1046,8 +1131,8 @@ public:
     }
 
 private:
-    alignas(64) std::atomic<Node*> head_{nullptr};
-    alignas(64) Node* tail_ = nullptr;
+    alignas(kCacheLine) std::atomic<Node*> head_{nullptr};
+    alignas(kCacheLine) Node* tail_ = nullptr;
     std::size_t pool_rr_ = 0;
     std::unique_ptr<PoolShard[]> free_pools_;
 };
@@ -1239,7 +1324,7 @@ class ShardedLruCache {
         V value;
         std::size_t weight = 1;
     };
-    struct alignas(64) Shard {
+    struct alignas(kCacheLine) Shard {
         mutable std::mutex mu;
         std::list<Entry> lru;
         std::unordered_map<K, typename std::list<Entry>::iterator, Hash, KeyEq> index;

@@ -162,8 +162,49 @@ void test_wait_free_striped_rcu() {
     rcu.reset_all([](std::shared_ptr<const TrackedGen>) noexcept {});
     check(destroyed.load() == 501 && !gen1_alive.load(std::memory_order_acquire),
           "WaitFreeStripedRcu: all 501 generations reclaimed with zero memory leaks");
+
+    // Verify zero-refcount-bounce RcuBorrowPin: detach_pin() keeps object alive with 0 shared_ptr refcount bumps,
+    // and upgrade_and_release() promotes to shared_ptr<const void> while immediately freeing the RCU slot.
+    {
+        std::atomic<std::int64_t> pin_destroyed{0};
+        std::atomic<bool> pin_gen1_alive{true};
+        WaitFreeStripedRcu<TrackedGen> pin_rcu;
+        auto p1 = std::make_shared<TrackedGen>(1, &pin_destroyed, &pin_gen1_alive);
+        const std::weak_ptr<const TrackedGen> p1_weak = p1;
+        pin_rcu.store(std::move(p1));
+
+        auto g = pin_rcu.read_guard();
+        const TrackedGen* borrowed_ptr = g.get();
+        check(p1_weak.use_count() == 1, "RcuBorrowPin: ReadGuard does not bump shared_ptr refcount");
+        RcuBorrowPin pin = g.detach_pin();
+        check(bool(pin) && p1_weak.use_count() == 1, "RcuBorrowPin: detach_pin keeps refcount untouched");
+
+        for (std::int64_t gen = 2; gen <= 100; ++gen) {
+            pin_rcu.store(std::make_shared<TrackedGen>(gen, &pin_destroyed, nullptr));
+        }
+        check(pin_gen1_alive.load(std::memory_order_acquire) && borrowed_ptr->gen == 1,
+              "RcuBorrowPin: detached pin protects gen 1 across 99 live swaps");
+
+        RcuBorrowPin moved_pin = std::move(pin);
+        check(!bool(pin) && bool(moved_pin), "RcuBorrowPin: move transfers pin cleanly");
+        auto owned = moved_pin.upgrade_and_release();
+        check(!bool(moved_pin) && owned && owned.get() == borrowed_ptr,
+              "RcuBorrowPin: upgrade_and_release returns owning shared_ptr and clears pin");
+
+        // RCU slot for gen 1 must now be immediately quiescent and reclaimable!
+        pin_rcu.try_reclaim_retired([](std::shared_ptr<const TrackedGen>) noexcept {});
+        check(pin_gen1_alive.load(std::memory_order_acquire) && p1_weak.use_count() == 1,
+              "RcuBorrowPin: upgraded shared_ptr keeps object alive after RCU slot reclaimed");
+        owned.reset();
+        check(!pin_gen1_alive.load(std::memory_order_acquire),
+              "RcuBorrowPin: dropping upgraded shared_ptr destroys gen 1 cleanly");
+
+        pin_rcu.reset_all([](std::shared_ptr<const TrackedGen>) noexcept {});
+        check(pin_destroyed.load() == 100, "RcuBorrowPin: all 100 generations reclaimed cleanly");
+    }
+
     std::cout << std::format(
-        "  [PASS] Strictly Wait-Free Striped RCU (paused-reader safety across 500 swaps, {} concurrent reads, 501/501 reclaimed)\n",
+        "  [PASS] Strictly Wait-Free Striped RCU (paused-reader safety across 500 swaps, {} concurrent reads, 501/501 reclaimed, RcuBorrowPin verified)\n",
         active_reads.load());
 }
 

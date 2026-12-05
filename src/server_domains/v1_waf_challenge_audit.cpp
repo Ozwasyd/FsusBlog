@@ -95,7 +95,7 @@ struct WafEngineState {
     std::mutex writer_mu; // ONLY acquired by rare admin WAF rule/option writes, NEVER on HTTP hot path!
     std::shared_ptr<const WafCompiledSnapshot> canonical_snap = std::make_shared<WafCompiledSnapshot>();
     WaitFreeStripedRcu<WafCompiledSnapshot> rcu_;
-    alignas(64) std::atomic<std::uint8_t> fast_mode{0};
+    alignas(kCacheLine) std::atomic<std::uint8_t> fast_mode{0};
     StripedCounter requests_inspected;
     StripedCounter requests_blocked;
     StripedCounter requests_challenged;
