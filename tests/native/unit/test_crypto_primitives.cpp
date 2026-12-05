@@ -223,7 +223,7 @@ void test_low_level_primitives_and_crypto() {
         for (int i = 0; i < 320; ++i) {
             json::Object inner;
             for (int j = 0; j < 20; ++j) {
-                inner.emplace_back(std::format("n{}", j), json::Value(static_cast<std::int64_t>(i * 1000 + j) * -123456789LL));
+                inner.emplace_back(std::format("n{}", j), json::Value(static_cast<std::int64_t>(i * 1000 + j) * static_cast<std::int64_t>(-123456789)));
             }
             inner.emplace_back("fp", json::Value(3.141592653589793 * (i + 1)));
             inner.emplace_back("esc", json::Value(std::format("line-{}\n\"quoted\"\\\x07", i)));
