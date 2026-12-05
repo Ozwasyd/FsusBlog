@@ -118,16 +118,26 @@ public:
 private:
     struct L1Entry {
         std::string value;
-        std::int64_t expires_ms = 0;
+        std::uint64_t expires_ticks = 0;
+    };
+    struct alignas(kCacheLine) StatsStripe {
+        std::atomic<std::uint64_t> l1_hits{0};
+        std::atomic<std::uint64_t> l2_hits{0};
+        std::atomic<std::uint64_t> misses{0};
+        std::atomic<std::uint64_t> invalidations{0};
     };
     static constexpr std::size_t kL1Shards = 16;
+    static constexpr std::size_t kStatStripes = 16;
+    static inline std::size_t stat_stripe_index() noexcept {
+        int stack_anchor = 0;
+        const auto sp = reinterpret_cast<std::uintptr_t>(&stack_anchor);
+        return ((sp >> 19) ^ (sp >> 23)) & (kStatStripes - 1);
+    }
     std::shared_ptr<RedisClient> redis_;
     std::string prefix_;
+    std::uint64_t ticks_per_sec_ = fast_monotonic_ticks_per_sec();
     ShardedLruCache<std::string, L1Entry, kL1Shards, TransparentStringHash, false, std::equal_to<>> l1_;
-    std::atomic<std::uint64_t> l1_hits_{0};
-    std::atomic<std::uint64_t> l2_hits_{0};
-    std::atomic<std::uint64_t> misses_{0};
-    std::atomic<std::uint64_t> invalidations_{0};
+    std::array<StatsStripe, kStatStripes> stat_stripes_{};
 };
 
 } // namespace fsus::redis

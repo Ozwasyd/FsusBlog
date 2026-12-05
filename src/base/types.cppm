@@ -351,6 +351,26 @@ void to_lower_hex_simd(char* dst, const std::uint8_t* src, std::size_t n) noexce
         .count();
 }
 
+[[nodiscard]] inline std::uint64_t fast_monotonic_ticks() noexcept {
+#if defined(__aarch64__)
+    std::uint64_t v = 0;
+    asm volatile("mrs %0, cntvct_el0" : "=r"(v));
+    return v;
+#else
+    return static_cast<std::uint64_t>(monotonic_ns());
+#endif
+}
+
+[[nodiscard]] inline std::uint64_t fast_monotonic_ticks_per_sec() noexcept {
+#if defined(__aarch64__)
+    std::uint64_t f = 0;
+    asm volatile("mrs %0, cntfrq_el0" : "=r"(f));
+    return f ? f : 1'000'000'000ULL;
+#else
+    return 1'000'000'000ULL;
+#endif
+}
+
 [[nodiscard]] inline std::int64_t unix_ms_now() noexcept {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
                std::chrono::system_clock::now().time_since_epoch())
@@ -1311,15 +1331,111 @@ private:
 // Transparent hash for zero-allocation std::string_view lookup in unordered_map / ShardedLruCache
 struct TransparentStringHash {
     using is_transparent = void;
+
+    [[nodiscard]] static inline std::uint64_t wy_mix(std::uint64_t a, std::uint64_t b) noexcept {
+        const unsigned __int128 r = static_cast<unsigned __int128>(a) * static_cast<unsigned __int128>(b);
+        return static_cast<std::uint64_t>(r) ^ static_cast<std::uint64_t>(r >> 64);
+    }
+
+    [[nodiscard]] static inline std::size_t hash_bytes(const char* p, std::size_t len) noexcept {
+        constexpr std::uint64_t s0 = 0xA0761D6478BD642FULL;
+        constexpr std::uint64_t s1 = 0xE7037ED1A0B428DBULL;
+        std::uint64_t seed = 0x9E3779B97F4A7C15ULL ^ s0;
+        std::uint64_t a = 0, b = 0;
+        if (len <= 16) [[likely]] {
+            if (len >= 4) {
+                std::uint32_t x0, x1, x2, x3;
+                const std::size_t mid = (len >> 3) << 2;
+                std::memcpy(&x0, p, 4);
+                std::memcpy(&x1, p + mid, 4);
+                std::memcpy(&x2, p + len - 4, 4);
+                std::memcpy(&x3, p + len - 4 - mid, 4);
+                a = (static_cast<std::uint64_t>(x0) << 32) | x1;
+                b = (static_cast<std::uint64_t>(x2) << 32) | x3;
+            } else if (len > 0) {
+                a = (static_cast<std::uint64_t>(static_cast<std::uint8_t>(p[0])) << 16) |
+                    (static_cast<std::uint64_t>(static_cast<std::uint8_t>(p[len >> 1])) << 8) |
+                    static_cast<std::uint64_t>(static_cast<std::uint8_t>(p[len - 1]));
+            }
+        } else {
+            std::size_t rem = len;
+            const char* cur = p;
+            while (rem > 16) {
+                std::uint64_t w0, w1;
+                std::memcpy(&w0, cur, 8);
+                std::memcpy(&w1, cur + 8, 8);
+                seed = wy_mix(w0 ^ s1, w1 ^ seed);
+                cur += 16;
+                rem -= 16;
+            }
+            std::memcpy(&a, p + len - 16, 8);
+            std::memcpy(&b, p + len - 8, 8);
+        }
+        return static_cast<std::size_t>(wy_mix(s1 ^ len, wy_mix(a ^ s1, b ^ seed)));
+    }
+
     [[nodiscard]] std::size_t operator()(std::string_view sv) const noexcept {
-        return std::hash<std::string_view>{}(sv);
+        return hash_bytes(sv.data(), sv.size());
     }
     [[nodiscard]] std::size_t operator()(const std::string& s) const noexcept {
-        return std::hash<std::string_view>{}(s);
+        return hash_bytes(s.data(), s.size());
     }
     [[nodiscard]] std::size_t operator()(const char* s) const noexcept {
-        return std::hash<std::string_view>{}(s);
+        return hash_bytes(s, std::char_traits<char>::length(s));
     }
+};
+
+inline void cpu_pause() noexcept {
+#if defined(__aarch64__) || defined(__arm__)
+    asm volatile("isb" ::: "memory");
+#elif defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
+    asm volatile("pause" ::: "memory");
+#else
+    std::this_thread::yield();
+#endif
+}
+
+// 4-byte 3-state futex/ulock parking mutex (0 = unlocked, 1 = locked uncontended,
+// 2 = locked with parked waiters). Single atomic acquire/release when uncontended;
+// short spin then OS wait()/notify_one() under contention (zero CPU burn under oversubscription).
+class FastParkingMutex {
+public:
+    void lock() noexcept {
+        std::uint32_t expected = 0;
+        if (state_.compare_exchange_strong(expected, 1, std::memory_order_acquire, std::memory_order_relaxed)) [[likely]] {
+            return;
+        }
+        lock_slow();
+    }
+
+    [[nodiscard]] bool try_lock() noexcept {
+        std::uint32_t expected = 0;
+        return state_.compare_exchange_strong(expected, 1, std::memory_order_acquire, std::memory_order_relaxed);
+    }
+
+    void unlock() noexcept {
+        if (state_.exchange(0, std::memory_order_release) == 2) [[unlikely]] {
+            state_.notify_one();
+        }
+    }
+
+private:
+    [[gnu::noinline]] void lock_slow() noexcept {
+        for (int spin = 0; spin < 32; ++spin) {
+            if (state_.load(std::memory_order_relaxed) == 0) {
+                std::uint32_t expected = 0;
+                if (state_.compare_exchange_weak(expected, 1, std::memory_order_acquire, std::memory_order_relaxed)) {
+                    return;
+                }
+            }
+            cpu_pause();
+        }
+        while (state_.exchange(2, std::memory_order_acquire) != 0) {
+            state_.wait(2, std::memory_order_relaxed);
+        }
+    }
+
+    std::atomic<std::uint32_t> state_{0};
 };
 
 // Generic Bounded Sharded LRU Cache (flat intrusive zero-node pool + open-addressed backward-shift index,
@@ -1348,7 +1464,7 @@ class ShardedLruCache {
         bool occupied = false;
     };
     struct alignas(kCacheLine) Shard {
-        mutable std::mutex mu;
+        mutable FastParkingMutex mu;
         std::vector<Slot> slots;
         std::vector<std::uint32_t> ht; // open-addressed power-of-2 table storing (slot_idx + 1), 0 = empty
         std::uint32_t head = kNil;
@@ -1539,6 +1655,23 @@ public:
         }
         move_to_front_locked(sh, idx);
         return sh.slots[idx].value;
+    }
+
+    template <typename KeyLike, typename ValidFn, typename ProjectFn>
+    [[nodiscard]] auto get_if_map(const KeyLike& key, ValidFn&& is_valid, ProjectFn&& project) const
+        -> std::optional<std::remove_cvref_t<decltype(project(std::declval<const V&>()))>> {
+        using OutT = std::remove_cvref_t<decltype(project(std::declval<const V&>()))>;
+        const std::size_t h = Hash{}(key);
+        Shard& sh = shard_for_hash(h);
+        std::lock_guard lk(sh.mu);
+        const auto [idx, bucket] = find_locked(sh, key, h);
+        if (idx == kNil) return std::nullopt;
+        if (!is_valid(sh.slots[idx].value)) {
+            erase_slot_locked(sh, idx, bucket);
+            return std::nullopt;
+        }
+        move_to_front_locked(sh, idx);
+        return std::optional<OutT>(std::in_place, project(sh.slots[idx].value));
     }
 
     void put(K key, V val, std::size_t weight = 1) {

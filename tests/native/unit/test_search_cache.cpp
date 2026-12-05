@@ -5,6 +5,9 @@ import fsus.crypto;
 import fsus.zip;
 import fsus.aeds;
 import fsus.contracts;
+import fsus.json;
+import fsus.markdown;
+import fsus.redis;
 import fsus.http;
 import fsus.server.context;
 import fsus.test;
@@ -978,10 +981,159 @@ void test_search_disk_spool_over_cap() {
     }
 }
 
+void test_phase32_cow_overlay_mutex_cache_md() {
+    // 1. FastParkingMutex multi-threaded contention stress (8 threads x 20,000 updates + try_lock)
+    {
+        FastParkingMutex mu;
+        std::uint64_t counter = 0;
+        std::atomic<std::uint64_t> try_wins{0};
+        constexpr int kThreads = 8;
+        constexpr int kIters = 20000;
+        {
+            std::vector<std::jthread> workers;
+            workers.reserve(kThreads);
+            for (int t = 0; t < kThreads; ++t) {
+                workers.emplace_back([&, t]() {
+                    for (int i = 0; i < kIters; ++i) {
+                        if (((i + t) & 7) == 0 && mu.try_lock()) {
+                            ++counter;
+                            try_wins.fetch_add(1, std::memory_order_relaxed);
+                            mu.unlock();
+                        } else {
+                            std::lock_guard lk(mu);
+                            ++counter;
+                        }
+                    }
+                });
+            }
+        }
+        require(counter == static_cast<std::uint64_t>(kThreads) * kIters,
+                "FastParkingMutex preserves exact mutual exclusion under 8-thread contention");
+    }
+
+    // 2. TieredL2Cache fast_monotonic_ticks + multi-threaded striped stats + Wyhash TransparentStringHash
+    {
+        require(fast_monotonic_ticks_per_sec() > 0ULL, "fast_monotonic_ticks_per_sec is positive");
+        const auto t0 = fast_monotonic_ticks();
+        redis::TieredL2Cache cache(256, nullptr);
+        cache.put("hot-key-0", "val-0", 120);
+        cache.put("hot-key-1", "val-1", 120);
+        constexpr int kThreads = 4;
+        constexpr int kIters = 4000;
+        {
+            std::vector<std::jthread> readers;
+            readers.reserve(kThreads);
+            for (int t = 0; t < kThreads; ++t) {
+                readers.emplace_back([&, t]() {
+                    const std::string_view hit_k = (t & 1) ? "hot-key-1" : "hot-key-0";
+                    const std::string_view expected = (t & 1) ? "val-1" : "val-0";
+                    for (int i = 0; i < kIters; ++i) {
+                        auto v = cache.get(hit_k);
+                        require(v.has_value() && *v == expected, "TieredL2Cache concurrent hit returns exact value");
+                    }
+                    check(!cache.get("absent-key").has_value(), "TieredL2Cache miss returns nullopt");
+                });
+            }
+        }
+        cache.invalidate_local_only("hot-key-0");
+        check(!cache.get("hot-key-0").has_value(), "TieredL2Cache invalidated key misses");
+        const auto st = cache.stats();
+        check(st.l1_hits == static_cast<std::uint64_t>(kThreads) * kIters, "Striped l1_hits sums exact total across threads");
+        check(st.misses == static_cast<std::uint64_t>(kThreads) + 1ULL, "Striped misses sums exact total across threads");
+        check(st.invalidations == 1ULL, "Striped invalidations sums exact total");
+        check(fast_monotonic_ticks() >= t0, "fast_monotonic_ticks is monotonic non-decreasing");
+    }
+
+    // 3. SharedOverlayU32Map LSM CoW isolation + >256 delta compaction + parity against cold build
+    {
+        std::vector<contracts::PublishedArticleRecord> docs(320);
+        for (std::size_t i = 0; i < docs.size(); ++i) {
+            docs[i].id = static_cast<std::int32_t>(320 - i);
+            docs[i].revision = 1;
+            docs[i].published_generation = docs[i].id;
+            docs[i].published_at_ms = 1730000000000LL - static_cast<std::int64_t>(i) * 1000LL;
+            set_revision_text(docs[i],
+                              std::format("Overlay Article {}", i),
+                              std::format("alphabase{} sharedword commonbody", i),
+                              "summary");
+        }
+        contracts::PublicSearchEngine prev;
+        prev.build_incremental(1, docs, nullptr, false, false);
+
+        // Update doc 0 -> verify prev remains isolated while cur sees new term & drops old term
+        docs[0].revision = 2;
+        replace_revision_body(docs[0], "betaupdated0 sharedword commonbody");
+        contracts::PublicSearchEngine cur;
+        cur.build_incremental(2, docs, &prev, false, false);
+        check(prev.search_page("alphabase0", std::nullopt, std::nullopt, false, 0, 10).total_matches == 1,
+              "Previous generation CoW base remains immutable after incremental fork");
+        check(cur.search_page("alphabase0", std::nullopt, std::nullopt, false, 0, 10).total_matches == 0,
+              "Updated generation drops removed term via overlay decrement");
+        check(cur.search_page("betaupdated0", std::nullopt, std::nullopt, false, 0, 10).total_matches == 1,
+              "Updated generation indexes new term via 1-doc fast path & overlay increment");
+
+        // Push >260 unique term deltas across incremental steps to trigger SharedOverlayU32Map auto-compaction
+        contracts::PublicSearchEngine rolling = std::move(cur);
+        for (int step = 0; step < 6; ++step) {
+            for (int k = 0; k < 55; ++k) {
+                const std::size_t idx = static_cast<std::size_t>(step * 55 + k);
+                if (idx >= docs.size()) break;
+                docs[idx].revision += 1;
+                replace_revision_body(docs[idx], std::format("gammastep{}doc{} sharedword", step, idx));
+            }
+            contracts::PublicSearchEngine nxt;
+            nxt.build_incremental(3 + step, docs, &rolling, false, false);
+            rolling = std::move(nxt);
+        }
+        // Delete 2 docs, prepend 1 new doc to stress positional segment-0 cursor
+        docs.erase(docs.begin() + 10);
+        docs.erase(docs.begin() + 50);
+        contracts::PublishedArticleRecord prepended{};
+        prepended.id = 9999;
+        prepended.revision = 1;
+        prepended.published_generation = 9999;
+        prepended.published_at_ms = 1740000000000LL;
+        set_revision_text(prepended, "Prepended Fresh", "deltaprependedunique sharedword", "summary");
+        docs.insert(docs.begin(), std::move(prepended));
+
+        contracts::PublicSearchEngine final_inc;
+        final_inc.build_incremental(20, docs, &rolling, false, false);
+        contracts::PublicSearchEngine cold_ref;
+        cold_ref.build(20, docs, false, false);
+
+        for (std::string_view q : {"deltaprependedunique", "gammastep0doc5", "gammastep4doc240", "sharedword", "alphabase0"}) {
+            const auto inc_r = final_inc.search_page(q, std::nullopt, std::nullopt, false, 0, 20);
+            const auto col_r = cold_ref.search_page(q, std::nullopt, std::nullopt, false, 0, 20);
+            require(inc_r.total_matches == col_r.total_matches, "Incremental CoW overlay matches cold build total_matches");
+            require(inc_r.page_hits.size() == col_r.page_hits.size(), "Incremental CoW overlay matches cold build hit count");
+        }
+    }
+
+    // 4. In-place JSON Array/Object parsing & SIMD double-delimiter Markdown edge cases
+    {
+        const std::string raw = R"({"arr":[1,{"k":"v","nested":[true,false,null,-42,3.25]},[],"tail"],"empty":{}})";
+        auto parsed = json::parse(raw);
+        require(parsed.has_value(), "Nested in-place JSON array/object parses cleanly");
+        check(json::stringify(*parsed) == raw, "In-place JSON roundtrips identically");
+
+        const std::string md = "A **bold *and* text** with ~~strike~~, $$a+b$$, $x$, unmatched **tail and ~~end\n\n"
+                               "| Col1 | Col2 |\n| --- | --- |\n| `c1` | [lnk](/ok) |\n";
+        const std::string html = markdown::render_safe_html(md);
+        check(html.find("<strong>bold <em>and</em> text</strong>") != std::string::npos, "SIMD ** strong delimiter exact");
+        check(html.find("<del>strike</del>") != std::string::npos, "SIMD ~~ del delimiter exact");
+        check(html.find("<span class=\"fsus-math-display\">a+b</span>") != std::string::npos, "SIMD $$ display math exact");
+        check(html.find("<span class=\"fsus-math-inline\">x</span>") != std::string::npos, "SIMD $ inline math exact");
+        check(html.find("<table><thead><tr><th>Col1</th><th>Col2</th></tr></thead><tbody><tr><td><code>c1</code></td>") != std::string::npos,
+              "SIMD | GFM table render exact");
+    }
+    std::cout << "  [PASS] Phase 32 FastParkingMutex, CoW LSM Overlay, Tick-TTL Cache, In-Place JSON & SIMD Markdown\n";
+}
+
 const fsus::test::Registrar reg_wand_lsm{"search", "wand_lsm_fspt_wide", fsus::test::Tier::Fast, test_wand_lsm_fspt_and_disk_spooled_wide_search};
 const fsus::test::Registrar reg_ranked_blocks{"search", "ranked_blocks", fsus::test::Tier::Fast, test_live_search_ranked_blocks};
 const fsus::test::Registrar reg_over_cap{"search", "disk_spool_over_cap", fsus::test::Tier::Full, test_search_disk_spool_over_cap};
 const fsus::test::Registrar reg_filtered_cache{"cache", "filtered_list_frame", fsus::test::Tier::Fast, test_filtered_list_frame_cache};
 const fsus::test::Registrar reg_tiered_cache{"cache", "tiered_and_projections", fsus::test::Tier::Fast, test_tiered_caches_and_projections};
+const fsus::test::Registrar reg_phase32{"search", "phase32_cow_overlay_mutex_cache_md", fsus::test::Tier::Fast, test_phase32_cow_overlay_mutex_cache_md};
 
 } // namespace

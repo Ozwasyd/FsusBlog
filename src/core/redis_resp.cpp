@@ -498,10 +498,12 @@ TieredL2Cache::TieredL2Cache(std::size_t l1_max_entries, std::shared_ptr<RedisCl
       l1_(std::max<std::size_t>(4, (std::max<std::size_t>(64, l1_max_entries) + kL1Shards - 1) / kL1Shards)) {}
 
 std::optional<std::string> TieredL2Cache::get(std::string_view key) {
-    const std::int64_t now = unix_ms_now();
-    if (auto e = l1_.get_if(key, [now](const L1Entry& v) noexcept { return v.expires_ms > now; })) {
-        l1_hits_.fetch_add(1, std::memory_order_relaxed);
-        return std::move(e->value);
+    if (auto val = l1_.get_if_map(
+            key,
+            [](const L1Entry& v) noexcept { return v.expires_ticks > fast_monotonic_ticks(); },
+            [](const L1Entry& v) -> const std::string& { return v.value; })) [[likely]] {
+        stat_stripes_[stat_stripe_index()].l1_hits.fetch_add(1, std::memory_order_relaxed);
+        return val;
     }
     if (redis_ && redis_->enabled()) {
         std::optional<std::string> v;
@@ -519,19 +521,19 @@ std::optional<std::string> TieredL2Cache::get(std::string_view key) {
             v = redis_->get(full_key);
         }
         if (v) {
-            l2_hits_.fetch_add(1, std::memory_order_relaxed);
+            stat_stripes_[stat_stripe_index()].l2_hits.fetch_add(1, std::memory_order_relaxed);
             // Backfill L1 only — do NOT issue a redundant Redis SETEX or overwrite L2's TTL!
-            l1_.put(std::string(key), L1Entry{*v, now + 60'000LL});
+            l1_.put(std::string(key), L1Entry{*v, fast_monotonic_ticks() + 60ULL * ticks_per_sec_});
             return v;
         }
     }
-    misses_.fetch_add(1, std::memory_order_relaxed);
+    stat_stripes_[stat_stripe_index()].misses.fetch_add(1, std::memory_order_relaxed);
     return std::nullopt;
 }
 
 void TieredL2Cache::put(std::string_view key, std::string value, std::int64_t ttl_seconds) {
     const std::int64_t clamped_ttl = std::max<std::int64_t>(1, ttl_seconds);
-    const std::int64_t exp = unix_ms_now() + clamped_ttl * 1000LL;
+    const std::uint64_t exp = fast_monotonic_ticks() + static_cast<std::uint64_t>(clamped_ttl) * ticks_per_sec_;
     if (redis_ && redis_->enabled()) {
         const std::size_t total_len = prefix_.size() + key.size();
         if (total_len <= 256) [[likely]] {
@@ -579,7 +581,7 @@ void TieredL2Cache::invalidate(std::string_view key, bool broadcast) {
 }
 
 void TieredL2Cache::invalidate_local_only(std::string_view key) {
-    invalidations_.fetch_add(1, std::memory_order_relaxed);
+    stat_stripes_[stat_stripe_index()].invalidations.fetch_add(1, std::memory_order_relaxed);
     l1_.erase(key);
 }
 
@@ -588,13 +590,15 @@ void TieredL2Cache::clear_local() {
 }
 
 TieredL2Cache::Stats TieredL2Cache::stats() const {
-    return Stats{
-        l1_hits_.load(std::memory_order_relaxed),
-        l2_hits_.load(std::memory_order_relaxed),
-        misses_.load(std::memory_order_relaxed),
-        invalidations_.load(std::memory_order_relaxed),
-        l1_.size(),
-    };
+    Stats out{};
+    for (const auto& s : stat_stripes_) {
+        out.l1_hits += s.l1_hits.load(std::memory_order_relaxed);
+        out.l2_hits += s.l2_hits.load(std::memory_order_relaxed);
+        out.misses += s.misses.load(std::memory_order_relaxed);
+        out.invalidations += s.invalidations.load(std::memory_order_relaxed);
+    }
+    out.l1_entries = l1_.size();
+    return out;
 }
 
 } // namespace fsus::redis

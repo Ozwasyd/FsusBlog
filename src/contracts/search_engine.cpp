@@ -265,6 +265,147 @@ private:
     std::size_t used_ = 0;
 };
 
+template <typename V>
+struct OverlayTombstoneTrait;
+
+template <>
+struct OverlayTombstoneTrait<std::uint32_t> {
+    static constexpr std::uint32_t value = 0u;
+};
+
+template <>
+struct OverlayTombstoneTrait<std::pair<std::uint32_t, std::uint32_t>> {
+    static constexpr std::pair<std::uint32_t, std::uint32_t> value{
+        std::numeric_limits<std::uint32_t>::max(),
+        std::numeric_limits<std::uint32_t>::max()};
+};
+
+// Copy-on-Write / Overlay flat U32 map for O(1) incremental LSM generation snapshots.
+// Full/compacted builds keep `delta_` empty (1 predictable branch on lookup).
+// 1-doc incremental rebuilds share immutable `base_` via std::shared_ptr refcount (O(1))
+// and record only changed keys in `delta_` (auto-compacting into a fresh `base_` when
+// `delta_` reaches kMaxDeltaEntries).
+template <typename V>
+class SharedOverlayU32Map {
+public:
+    static constexpr std::size_t kMaxDeltaEntries = 256;
+    static constexpr V kTombstone = OverlayTombstoneTrait<V>::value;
+
+    SharedOverlayU32Map() = default;
+
+    void fork_from(const SharedOverlayU32Map& prev) {
+        mutable_base_.reset();
+        if (prev.delta_.size() >= kMaxDeltaEntries) {
+            auto merged = std::make_shared<FlatU32Map<V>>();
+            if (prev.base_) *merged = *prev.base_;
+            prev.delta_.for_each([&](std::uint32_t k, const V& v) {
+                if (v == kTombstone) merged->erase(k);
+                else merged->insert_or_assign(k, v);
+            });
+            base_ = std::move(merged);
+            delta_ = {};
+            live_size_ = base_->size();
+        } else {
+            base_ = prev.base_;
+            delta_ = prev.delta_;
+            live_size_ = prev.live_size_;
+        }
+    }
+
+    void reserve_fresh(std::size_t expected) {
+        if (!mutable_base_) {
+            auto fresh = std::make_shared<FlatU32Map<V>>();
+            fresh->reserve(expected);
+            mutable_base_ = std::move(fresh);
+            base_ = mutable_base_;
+            delta_ = {};
+            live_size_ = 0;
+        } else {
+            mutable_base_->reserve(expected);
+        }
+    }
+
+    void insert_or_assign_fresh(std::uint32_t key, V val) {
+        if (!mutable_base_) reserve_fresh(16);
+        mutable_base_->insert_or_assign(key, std::move(val));
+        live_size_ = mutable_base_->size();
+    }
+
+    V& emplace_or_get_fresh(std::uint32_t key, V default_val = {}) {
+        if (!mutable_base_) reserve_fresh(16);
+        V& ref = mutable_base_->emplace_or_get(key, std::move(default_val));
+        live_size_ = mutable_base_->size();
+        return ref;
+    }
+
+    void seal_fresh() noexcept {
+        mutable_base_.reset();
+    }
+
+    [[nodiscard]] inline const V* find(std::uint32_t key) const noexcept {
+        if (!delta_.empty()) [[unlikely]] {
+            if (const V* dv = delta_.find(key)) {
+                return (*dv == kTombstone) ? nullptr : dv;
+            }
+        }
+        return base_ ? base_->find(key) : nullptr;
+    }
+
+    void overlay_insert_or_assign(std::uint32_t key, V val) {
+        const bool was_live = (find(key) != nullptr);
+        delta_.insert_or_assign(key, std::move(val));
+        if (!was_live) ++live_size_;
+    }
+
+    void overlay_erase(std::uint32_t key) {
+        if (find(key) == nullptr) return;
+        delta_.insert_or_assign(key, kTombstone);
+        --live_size_;
+    }
+
+    void overlay_inc_u32(std::uint32_t key)
+        requires std::same_as<V, std::uint32_t>
+    {
+        if (auto* dv = delta_.find_mut(key)) {
+            if ((*dv)++ == 0u) ++live_size_;
+            return;
+        }
+        std::uint32_t base_v = 0u;
+        if (base_) {
+            if (const auto* bv = base_->find(key)) base_v = *bv;
+        }
+        delta_.insert_or_assign(key, base_v + 1u);
+        if (base_v == 0u) ++live_size_;
+    }
+
+    void overlay_dec_u32(std::uint32_t key)
+        requires std::same_as<V, std::uint32_t>
+    {
+        if (auto* dv = delta_.find_mut(key)) {
+            if (*dv > 0u) {
+                if (--(*dv) == 0u) --live_size_;
+            }
+            return;
+        }
+        if (base_) {
+            if (const auto* bv = base_->find(key); bv && *bv > 0u) {
+                const std::uint32_t nv = *bv - 1u;
+                delta_.insert_or_assign(key, nv);
+                if (nv == 0u) --live_size_;
+            }
+        }
+    }
+
+    [[nodiscard]] std::size_t size() const noexcept { return live_size_; }
+    [[nodiscard]] bool empty() const noexcept { return live_size_ == 0; }
+
+private:
+    std::shared_ptr<const FlatU32Map<V>> base_;
+    std::shared_ptr<FlatU32Map<V>> mutable_base_;
+    FlatU32Map<V> delta_;
+    std::size_t live_size_ = 0;
+};
+
 // =============================================================================
 // 65,536-entry Flat BMP Normalization Table (fuses V1 TextNormalizer single-array
 // O(1) lookup for fullwidth ASCII + Unicode 17 case folding + SC/TC CJK folding!)
@@ -1234,6 +1375,33 @@ struct LiveSegmentRef {
         return std::pair(doc->article.published_at_ms, doc->article.id);
     });
 
+    // Fast 1-doc delta segment path: every term in doc.term_weights is already unique,
+    // eliminating DenseTermSlots, posting_runs, and intermediate TermRun allocations.
+    if (seg->doc_ptrs.size() == 1) {
+        const auto& d = *seg->doc_ptrs[0];
+        const std::size_t n_terms = d.term_weights.size();
+        seg->posting_doc_ids.assign(n_terms, 0u);
+        seg->posting_tf_norms.resize(n_terms);
+        seg->block_max_docs.assign(n_terms, 0u);
+        seg->block_max_tf_norms.resize(n_terms);
+        seg->postings.reserve(n_terms);
+        const double norm = kBm25K1 * (1.0 - kBm25B + kBm25B * (static_cast<double>(d.doc_len) / static_cast<double>(seg->built_avgdl)));
+        for (std::size_t i = 0; i < n_terms; ++i) {
+            const auto [term_h, tf] = d.term_weights[i];
+            const float tf_factor = static_cast<float>((static_cast<double>(tf) * (kBm25K1 + 1.0)) / (static_cast<double>(tf) + norm));
+            seg->posting_tf_norms[i] = tf_factor;
+            seg->block_max_tf_norms[i] = tf_factor;
+            const auto idx = static_cast<std::uint32_t>(i);
+            seg->postings.insert_or_assign(term_h, TermPostingsBlock{
+                .posting_offset = idx,
+                .posting_count = 1u,
+                .block_offset = idx,
+                .max_tf_norm = tf_factor,
+            });
+        }
+        return seg;
+    }
+
     std::size_t total_postings = 0;
     for (const AnalyzedDoc* doc : seg->doc_ptrs) total_postings += doc->term_weights.size();
     std::vector<std::uint32_t> posting_runs;
@@ -1527,9 +1695,9 @@ struct BoundedSearchFrameCache {
     };
 
     struct alignas(kCacheLine) Shard {
-        std::mutex mu;
+        FastParkingMutex mu;
         std::list<LruNode> lru;
-        std::unordered_map<std::string_view, std::list<LruNode>::iterator> index;
+        std::unordered_map<std::string_view, std::list<LruNode>::iterator, TransparentStringHash, std::equal_to<>> index;
         std::unordered_map<std::string, std::shared_ptr<InFlight>, TransparentStringHash, std::equal_to<>> pending;
         std::size_t total_bytes = 0;
     };
@@ -1718,10 +1886,10 @@ struct PublicSearchEngine::Impl {
     float avgdl = 1.0f;
     std::size_t live_doc_count = 0;
 
-    // LSM Segmented Inverted Index + O(1) Flat Open-Addressed Lookups
+    // LSM Segmented Inverted Index + O(1) CoW Overlay Open-Addressed Lookups
     std::vector<LiveSegmentRef> segments;
-    FlatU32Map<std::pair<std::uint32_t, std::uint32_t>> doc_loc_by_id; // uint32_t(article_id) -> (seg_idx, local_doc)
-    FlatU32Map<std::uint32_t> global_df; // term_hash -> live global df across all segments
+    SharedOverlayU32Map<std::pair<std::uint32_t, std::uint32_t>> doc_loc_by_id; // uint32_t(article_id) -> (seg_idx, local_doc)
+    SharedOverlayU32Map<std::uint32_t> global_df; // term_hash -> live global df across all segments
 
     // Local FSPK v4 Corpus (shared zero-copy buffers) + FSPT v4 Delta Patch from previous generation
     // Unfinalized SHA-256 states for the ordered concatenation through each
@@ -1746,8 +1914,16 @@ struct PublicSearchEngine::Impl {
     std::vector<std::uint8_t> wide_manifest_gzip;
     std::string wide_manifest_digest_hex;
 
-    // Bounded LRU + SingleFlight encoded search result cache
-    mutable BoundedSearchFrameCache frame_cache;
+    // Bounded LRU + SingleFlight encoded search result cache (lazily allocated on first cached-frame lookup)
+    mutable std::once_flag frame_cache_once;
+    mutable std::unique_ptr<BoundedSearchFrameCache> frame_cache;
+
+    [[nodiscard]] BoundedSearchFrameCache& ensure_frame_cache() const {
+        std::call_once(frame_cache_once, [this]() {
+            frame_cache = std::make_unique<BoundedSearchFrameCache>();
+        });
+        return *frame_cache;
+    }
 
     SearchBuildStats stats{};
 
@@ -1788,10 +1964,8 @@ void PublicSearchEngine::build_incremental(
     const Impl* prev_impl = (previous && previous->impl_) ? previous->impl_.get() : nullptr;
 
     // 1. Classify in input order; only new or changed documents need tokenization.
-    // Raw pointer + source-location vectors avoid ~2N atomic shared_ptr refcount ops on warm incremental rebuilds!
-    static constexpr std::uint32_t kPendingSeg = std::numeric_limits<std::uint32_t>::max();
+    // Positional cursor on segment 0 avoids ~N hash lookups on warm incremental rebuilds!
     std::vector<const AnalyzedDoc*> all_live_ptrs(articles.size(), nullptr);
-    std::vector<std::pair<std::uint32_t, std::uint32_t>> src_loc(articles.size());
     std::vector<std::size_t> pending;
     std::vector<LiveSegmentRef> carried;
     std::size_t previous_live_slots = 0;
@@ -1810,24 +1984,42 @@ void PublicSearchEngine::build_incremental(
     if (duplicate_previous_ids) reused_ids.reserve(articles.size());
     std::size_t reused_cnt = 0;
 
+    const LiveSegmentRef* const prev_seg0 =
+        (prev_impl && !duplicate_previous_ids && !prev_impl->segments.empty()) ? &prev_impl->segments[0] : nullptr;
+    const AnalyzedDoc* const* const seg0_ptrs = prev_seg0 ? prev_seg0->seg->doc_ptrs.data() : nullptr;
+    const std::size_t seg0_n = prev_seg0 ? prev_seg0->seg->doc_ptrs.size() : 0uz;
+    std::size_t seg0_cursor = 0;
+
     for (std::size_t i = 0; i < articles.size(); ++i) {
         const auto& a = articles[i];
         if (prev_impl) {
-            if (const auto* loc = prev_impl->doc_loc_by_id.find(static_cast<std::uint32_t>(a.id))) {
-                const auto [psi, pli] = *loc;
-                const AnalyzedDoc* prev_doc = prev_impl->segments[psi].seg->doc_ptrs[pli];
-                if ((!need_corpus || !prev_doc->corpus_terms.empty() || a.title().empty()) &&
-                    same_search_doc(a, prev_doc->article)) {
-                    all_live_ptrs[i] = prev_doc;
-                    src_loc[i] = {psi, pli};
-                    if (duplicate_previous_ids) reused_ids.insert(a.id);
-                    else carried[psi].mark_alive(pli);
-                    ++reused_cnt;
-                    continue;
-                }
+            while (seg0_cursor < seg0_n && !prev_seg0->is_alive(static_cast<std::uint32_t>(seg0_cursor))) {
+                ++seg0_cursor;
+            }
+            std::uint32_t psi = 0;
+            std::uint32_t pli = 0;
+            const AnalyzedDoc* prev_doc = nullptr;
+            if (seg0_cursor < seg0_n && seg0_ptrs[seg0_cursor]->article.id == a.id) [[likely]] {
+                psi = 0;
+                pli = static_cast<std::uint32_t>(seg0_cursor);
+                prev_doc = seg0_ptrs[seg0_cursor];
+                ++seg0_cursor;
+            } else if (const auto* loc = prev_impl->doc_loc_by_id.find(static_cast<std::uint32_t>(a.id))) {
+                psi = loc->first;
+                pli = loc->second;
+                prev_doc = prev_impl->segments[psi].seg->doc_ptrs[pli];
+                if (psi == 0) seg0_cursor = static_cast<std::size_t>(pli) + 1;
+            }
+            if (prev_doc &&
+                (!need_corpus || !prev_doc->corpus_terms.empty() || a.title().empty()) &&
+                same_search_doc(a, prev_doc->article)) {
+                all_live_ptrs[i] = prev_doc;
+                if (duplicate_previous_ids) reused_ids.insert(a.id);
+                else carried[psi].mark_alive(pli);
+                ++reused_cnt;
+                continue;
             }
         }
-        src_loc[i] = {kPendingSeg, static_cast<std::uint32_t>(pending.size())};
         pending.push_back(i);
     }
 
@@ -1890,10 +2082,10 @@ void PublicSearchEngine::build_incremental(
             const bool erased_any_carried = (live_carried_segs != carried.size());
             const bool can_delta_doc_loc = !erased_any_carried && !duplicate_previous_ids;
 
-            // O(words + changed_docs) incremental global_df (and doc_loc_by_id) via 64-bit tombstone bitset diff!
-            next->global_df = prev_impl->global_df;
+            // O(words + changed_docs) incremental global_df (and doc_loc_by_id) via CoW overlay + 64-bit tombstone diff!
+            next->global_df.fork_from(prev_impl->global_df);
             if (can_delta_doc_loc) {
-                next->doc_loc_by_id = prev_impl->doc_loc_by_id;
+                next->doc_loc_by_id.fork_from(prev_impl->doc_loc_by_id);
             }
             for (std::size_t si = 0; si < prev_impl->segments.size(); ++si) {
                 const auto& prev_seg = prev_impl->segments[si];
@@ -1909,12 +2101,10 @@ void PublicSearchEngine::build_incremental(
                         if (li >= sdocs.size()) continue;
                         const auto& dead_doc = *sdocs[li];
                         if (can_delta_doc_loc) {
-                            next->doc_loc_by_id.erase(static_cast<std::uint32_t>(dead_doc.article.id));
+                            next->doc_loc_by_id.overlay_erase(static_cast<std::uint32_t>(dead_doc.article.id));
                         }
                         for (const auto& [term_h, _] : dead_doc.term_weights) {
-                            if (auto* dfp = next->global_df.find_mut(term_h); dfp && *dfp > 0) {
-                                if (--(*dfp) == 0) next->global_df.erase(term_h);
-                            }
+                            next->global_df.overlay_dec_u32(term_h);
                         }
                     }
                 }
@@ -1927,10 +2117,10 @@ void PublicSearchEngine::build_incremental(
                 for (std::uint32_t li = 0; li < static_cast<std::uint32_t>(pending_docs.size()); ++li) {
                     const auto& new_doc = *pending_docs[li];
                     if (can_delta_doc_loc) {
-                        next->doc_loc_by_id.insert_or_assign(static_cast<std::uint32_t>(new_doc.article.id), {delta_si, li});
+                        next->doc_loc_by_id.overlay_insert_or_assign(static_cast<std::uint32_t>(new_doc.article.id), {delta_si, li});
                     }
                     for (const auto& [term_h, _] : new_doc.term_weights) {
-                        ++next->global_df.emplace_or_get(term_h, 0u);
+                        next->global_df.overlay_inc_u32(term_h);
                     }
                 }
                 carried.push_back(build_live_segment(std::move(pending_docs), next->avgdl));
@@ -1938,14 +2128,15 @@ void PublicSearchEngine::build_incremental(
             next->segments = std::move(carried);
 
             if (!can_delta_doc_loc) {
-                next->doc_loc_by_id.reserve(next->live_doc_count);
+                next->doc_loc_by_id.reserve_fresh(next->live_doc_count);
                 for (std::uint32_t si = 0; si < static_cast<std::uint32_t>(next->segments.size()); ++si) {
                     const auto& sref = next->segments[si];
                     for (std::uint32_t li = 0; li < static_cast<std::uint32_t>(sref.seg->doc_ptrs.size()); ++li) {
                         if (!sref.is_alive(li)) continue;
-                        next->doc_loc_by_id.insert_or_assign(static_cast<std::uint32_t>(sref.seg->doc_ptrs[li]->article.id), {si, li});
+                        next->doc_loc_by_id.insert_or_assign_fresh(static_cast<std::uint32_t>(sref.seg->doc_ptrs[li]->article.id), {si, li});
                     }
                 }
+                next->doc_loc_by_id.seal_fresh();
             }
         }
     }
@@ -1958,37 +2149,44 @@ void PublicSearchEngine::build_incremental(
             } else {
                 std::vector<std::shared_ptr<const AnalyzedDoc>> compacted;
                 compacted.reserve(all_live_ptrs.size());
-                for (const auto [si, li] : src_loc) {
-                    if (si == kPendingSeg) compacted.push_back(std::move(pending_docs[li]));
-                    else compacted.push_back(prev_impl->segments[si].seg->docs[li]);
+                std::size_t pi = 0;
+                for (std::size_t i = 0; i < articles.size(); ++i) {
+                    if (pi < pending.size() && pending[pi] == i) {
+                        compacted.push_back(std::move(pending_docs[pi++]));
+                    } else {
+                        const auto* loc = prev_impl->doc_loc_by_id.find(static_cast<std::uint32_t>(articles[i].id));
+                        compacted.push_back(prev_impl->segments[loc->first].seg->docs[loc->second]);
+                    }
                 }
                 next->segments.push_back(build_live_segment(std::move(compacted), next->avgdl));
             }
         }
 
         // Build O(1) article_id -> (seg_idx, local_doc) & live global term df table
-        next->doc_loc_by_id.reserve(next->live_doc_count);
+        next->doc_loc_by_id.reserve_fresh(next->live_doc_count);
         for (std::uint32_t si = 0; si < static_cast<std::uint32_t>(next->segments.size()); ++si) {
             const auto& sref = next->segments[si];
             for (std::uint32_t li = 0; li < static_cast<std::uint32_t>(sref.seg->doc_ptrs.size()); ++li) {
                 if (!sref.is_alive(li)) continue;
-                next->doc_loc_by_id.insert_or_assign(static_cast<std::uint32_t>(sref.seg->doc_ptrs[li]->article.id), {si, li});
+                next->doc_loc_by_id.insert_or_assign_fresh(static_cast<std::uint32_t>(sref.seg->doc_ptrs[li]->article.id), {si, li});
             }
             // Accumulate live df per term across segments
             const bool all_alive = (sref.live_count == sref.seg->docs.size());
-            next->global_df.reserve(sref.seg->postings.size());
+            next->global_df.reserve_fresh(sref.seg->postings.size());
             sref.seg->postings.for_each([&](std::uint32_t term_h, const TermPostingsBlock& tp) {
                 if (all_alive) {
-                    next->global_df.emplace_or_get(term_h, 0u) += tp.posting_count;
+                    next->global_df.emplace_or_get_fresh(term_h, 0u) += tp.posting_count;
                 } else {
                     std::uint32_t live_in_seg = 0;
                     for (std::uint32_t doc_id : sref.seg->term_doc_ids(tp)) {
                         if (sref.is_alive(doc_id)) ++live_in_seg;
                     }
-                    if (live_in_seg > 0) next->global_df.emplace_or_get(term_h, 0u) += live_in_seg;
+                    if (live_in_seg > 0) next->global_df.emplace_or_get_fresh(term_h, 0u) += live_in_seg;
                 }
             });
         }
+        next->doc_loc_by_id.seal_fresh();
+        next->global_df.seal_fresh();
     }
 
     // 3. FSPK v4 Local & Wide Corpus Builder (Zero-copy shared pages + Cross-Gen Reuse + 32 MiB Disk Spool + FSPT Delta)
@@ -3152,7 +3350,7 @@ std::shared_ptr<const PublicSearchEngine::CachedFrame> PublicSearchEngine::get_o
     std::string_view cache_key,
     const std::function<std::vector<std::uint8_t>()>& compute_fn) const {
     if (!impl_) return std::make_shared<CachedFrame>(compute_fn(), false);
-    return impl_->frame_cache.get_or_compute(cache_key, compute_fn);
+    return impl_->ensure_frame_cache().get_or_compute(cache_key, compute_fn);
 }
 
 void PublicSearchEngine::prepare_cached_frame_gzip(std::string_view cache_key, const CachedFrame& frame) const {
@@ -3163,7 +3361,7 @@ void PublicSearchEngine::prepare_cached_frame_gzip(std::string_view cache_key, c
             if (frame.raw.capacity() + gzip.capacity() > BoundedSearchFrameCache::MaxBytesPerShard) {
                 gzip.shrink_to_fit();
             }
-            if (!impl_->frame_cache.charge_gzip(cache_key, frame, gzip.capacity())) return;
+            if (!impl_->ensure_frame_cache().charge_gzip(cache_key, frame, gzip.capacity())) return;
             frame.gzip_ = std::move(gzip);
         }
         frame.gzip_resolved_.store(true, std::memory_order_release);

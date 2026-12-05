@@ -223,13 +223,8 @@ void append_utf8_codepoint(std::string& out, std::uint32_t cp) {
 }
 
 struct JsonParseArena {
-    std::vector<Value> arr_stage;
     std::vector<std::uint64_t> obj_hashes;
     std::vector<std::uint32_t> dup_ht_stage;
-
-    JsonParseArena() {
-        arr_stage.reserve(256);
-    }
 };
 
 inline JsonParseArena& tls_parse_arena() {
@@ -243,19 +238,14 @@ public:
         : data_(src.data()), size_(src.size()), opts_(opts), arena_(tls_parse_arena()) {}
 
     std::optional<Value> parse_root() {
-        const std::size_t arr_base = arena_.arr_stage.size();
         const std::size_t hash_base = arena_.obj_hashes.size();
         const std::size_t dup_base = arena_.dup_ht_stage.size();
         struct RootCleanup {
             JsonParseArena& a;
-            std::size_t ab, hb, db;
+            std::size_t hb, db;
             ~RootCleanup() {
-                a.arr_stage.resize(ab);
-                a.obj_hashes.resize(hb);
-                a.dup_ht_stage.resize(db);
-                if (ab == 0 && a.arr_stage.capacity() > 16384) {
-                    std::vector<Value>().swap(a.arr_stage);
-                }
+                if (a.obj_hashes.size() != hb) a.obj_hashes.resize(hb);
+                if (a.dup_ht_stage.size() != db) a.dup_ht_stage.resize(db);
                 if (hb == 0 && a.obj_hashes.capacity() > 16384) {
                     std::vector<std::uint64_t>().swap(a.obj_hashes);
                 }
@@ -263,7 +253,7 @@ public:
                     std::vector<std::uint32_t>().swap(a.dup_ht_stage);
                 }
             }
-        } cleanup{arena_, arr_base, hash_base, dup_base};
+        } cleanup{arena_, hash_base, dup_base};
 
         skip_ws();
         Value val;
@@ -536,7 +526,7 @@ private:
                     return true;
                 }
                 // Direct in-place construction into obj (eliminates obj_stage double-moves & destructors!)
-                obj.reserve(8);
+                obj.reserve(6);
                 std::uint64_t small_hashes[16];
                 const std::size_t hash_base = arena_.obj_hashes.size();
                 const std::size_t dup_base = arena_.dup_ht_stage.size();
@@ -655,37 +645,27 @@ private:
             case '[': {
                 ++pos_;
                 skip_ws();
+                auto& arr = out.data.emplace<Array>();
                 if (pos_ < size_ && data_[pos_] == ']') {
                     ++pos_;
-                    out.data.emplace<Array>();
                     return true;
                 }
-                const std::size_t base = arena_.arr_stage.size();
+                // Direct in-place construction into arr (eliminates arr_stage double-moves & destructors!)
+                arr.reserve(8);
                 while (true) {
-                    Value elem;
-                    if (!parse_value_into(elem, depth + 1)) {
-                        arena_.arr_stage.resize(base);
+                    arr.emplace_back();
+                    if (!parse_value_into(arr.back(), depth + 1)) {
                         return false;
                     }
-                    arena_.arr_stage.push_back(std::move(elem));
                     skip_ws();
                     if (pos_ >= size_) {
-                        arena_.arr_stage.resize(base);
                         return false;
                     }
                     if (data_[pos_] == ']') {
                         ++pos_;
-                        const std::size_t cnt = arena_.arr_stage.size() - base;
-                        auto& arr = out.data.emplace<Array>();
-                        arr.reserve(cnt);
-                        for (std::size_t i = base; i < base + cnt; ++i) {
-                            arr.push_back(std::move(arena_.arr_stage[i]));
-                        }
-                        arena_.arr_stage.resize(base);
                         return true;
                     }
                     if (data_[pos_] != ',') {
-                        arena_.arr_stage.resize(base);
                         return false;
                     }
                     ++pos_;
