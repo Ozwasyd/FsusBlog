@@ -319,15 +319,40 @@ export class PodWriter {
   }
 
   text(value: string, limit: number): this {
-    if (value.length > limit) throw new ProtocolError('AEDS text exceeds its byte limit');
+    const strLen = value.length;
+    if (strLen > limit) throw new ProtocolError('AEDS text exceeds its byte limit');
+    if (strLen === 0) {
+      this.ensure(4);
+      this.dv.setInt32(this.len, 0, true);
+      this.len += 4;
+      return this;
+    }
+    // Zero-WebIDL direct ASCII fast path (skips isWellFormedUtf16, subarray(), and TextEncoder.encodeInto!)
+    this.ensure(4 + strLen);
+    const lenPos = this.len;
+    const base = lenPos + 4;
+    const buf = this.buf;
+    let ascii = true;
+    for (let i = 0; i < strLen; i++) {
+      const c = value.charCodeAt(i);
+      if (c >= 0x80) {
+        ascii = false;
+        break;
+      }
+      buf[base + i] = c;
+    }
+    if (ascii) {
+      this.dv.setInt32(lenPos, strLen, true);
+      this.len = base + strLen;
+      return this;
+    }
     if (!isWellFormedUtf16(value)) throw new ProtocolError('Invalid AEDS source text');
     // Worst-case UTF-8 expansion is 3 bytes per UTF-16 code unit (surrogate pairs = 2 units -> 4 bytes)
-    const maxBytes = Math.min(value.length * 3, limit + 4);
+    const maxBytes = Math.min(strLen * 3, limit + 4);
     this.ensure(4 + maxBytes);
-    const lenPos = this.len;
     const dst = this.buf.subarray(lenPos + 4);
     const result = encoder.encodeInto(value, dst);
-    if (result.read < value.length || result.written > limit) {
+    if (result.read < strLen || result.written > limit) {
       throw new ProtocolError('AEDS text exceeds its byte limit');
     }
     this.dv.setInt32(lenPos, result.written, true);

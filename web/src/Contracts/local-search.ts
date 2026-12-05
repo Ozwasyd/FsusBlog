@@ -5,7 +5,7 @@ import type { ArticleCard } from './public-articles.ts';
 import { FrameType, WireHeaders, WireLayouts as L, WireLimits as Limit, WireRoutes } from './wire.generated.ts';
 import lexicon from './search-lexicon.json' with { type: 'json' };
 import { analyzeQuery, hashTerm32, isStrictExactIdentifier } from './search-analyzer.ts';
-import { fspkScorePageWasm, withFspkPostingsWasm } from './wasm-accel.ts';
+import { fspkAccumulateDfWasm, fspkScorePageWasm, withFspkPostingsWasm, withFspkScorePageWasm } from './wasm-accel.ts';
 import {
   allowsRelaxation,
   BODY_PHRASE_BONUS_FACTOR,
@@ -633,6 +633,33 @@ export function scoreAdmittedCorpusPage(
   const phrase = terms.length > 1 ? new PhraseSpans(terms, docCount) : undefined;
   const uniqueTerms = [...new Set(terms)].sort((a, b) => a - b);
 
+  if (shortPrefixes.length === 0 && uniqueTerms.length > 0 && Number.isFinite(average) && average >= 1) {
+    const fastHits = withFspkScorePageWasm(
+      shardBytes,
+      uniqueTerms,
+      docCount,
+      (scores, matchedRows, phraseSpans) => {
+        if (phrase && phraseSpans) {
+          phrase.replaceSpans(phraseSpans);
+          for (let i = 0; i < matchedRows.length; i++) {
+            const row = matchedRows[i];
+            if (phrase.hasMatch(b, row)) scores[row] += phraseBonus;
+          }
+        }
+        const out = new Array<AdmittedHit>(matchedRows.length);
+        for (let i = 0; i < matchedRows.length; i++) {
+          const row = matchedRows[i];
+          const at = docAt + row * L.SearchDocumentRecordSize;
+          out[i] = { row, id: b.u32(at), views: b.u32(at + 12), publishedAt: b.timestamp(at + 24, false), score: scores[row] };
+        }
+        return out;
+      },
+      phrase ? uniqueTerms.map(hash => phrase.slotFor(hash)) : undefined,
+      phrase ? phrase.width : 0,
+    );
+    if (fastHits !== null) return fastHits;
+  }
+
   let scores: Float64Array;
   let matchedRows: number[];
   const wasmResult = uniqueTerms.length > 0 && Number.isFinite(average) && average >= 1
@@ -1141,7 +1168,33 @@ export function accumulateGlobalCorpusStats(
   stats: GlobalCorpusStats,
   prefixWeights?: Float64Array<ArrayBuffer>,
 ): void {
-  const b = openBytes(payload.subarray(L.SearchPackagePayloadOffset));
+  const shardBytes = payload.subarray(L.SearchPackagePayloadOffset);
+  const { hashes, shortPrefixes } = collectPlanHashes(plan);
+  const wasmDf = fspkAccumulateDfWasm(shardBytes, hashes);
+  if (wasmDf !== null) {
+    if (wasmDf.docCount === 0) return;
+    stats.totalDocs += wasmDf.docCount;
+    stats.totalDocLength += wasmDf.totalDocLength;
+    for (let i = 0; i < hashes.length; i++) {
+      const df = wasmDf.dfs[i];
+      if (df > 0) stats.docFreqs.set(hashes[i], (stats.docFreqs.get(hashes[i]) ?? 0) + df);
+    }
+    if (shortPrefixes.length > 0) {
+      const b = openBytes(shardBytes);
+      const header = readShardHeader(b);
+      const docCount = header.docCount;
+      const weights = shortPrefixWeights(b, header, shortPrefixes, prefixWeights);
+      for (let i = 0; i < shortPrefixes.length; i++) {
+        const prefix = shortPrefixes[i];
+        let count = 0;
+        for (let row = 0; row < docCount; row++) if (weights[i * docCount + row] > 0) count++;
+        if (count > 0) stats.shortPrefixDfs.set(prefix, (stats.shortPrefixDfs.get(prefix) ?? 0) + count);
+      }
+    }
+    return;
+  }
+
+  const b = openBytes(shardBytes);
   const header = readShardHeader(b);
   const { termCount, docCount, termAt, docAt, postingAt } = header;
   if (docCount === 0) return;
@@ -1149,7 +1202,6 @@ export function accumulateGlobalCorpusStats(
   for (let row = 0; row < docCount; row++) {
     stats.totalDocLength += b.u32(docAt + row * L.SearchDocumentRecordSize + 20);
   }
-  const { hashes, shortPrefixes } = collectPlanHashes(plan);
   for (const hash of hashes) {
     const df = exactDocumentFrequency(b, termAt, termCount, postingAt, hash);
     if (df > 0) stats.docFreqs.set(hash, (stats.docFreqs.get(hash) ?? 0) + df);

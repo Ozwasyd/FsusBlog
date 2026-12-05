@@ -38,6 +38,14 @@ interface WasmAccelExports {
     outCandRowsPtr: number,
     seenPtr: number,
   ) => number;
+  readonly fspk_accumulate_df: (
+    shardPtr: number,
+    shardLen: number,
+    hashesPtr: number,
+    hashCount: number,
+    outDfsPtr: number,
+    outTotalLenPtr: number,
+  ) => number;
 }
 
 interface WasmRuntime {
@@ -170,13 +178,14 @@ export interface WasmFspkScoreResult {
   readonly phraseSpans?: Uint32Array;
 }
 
-export function fspkScorePageWasm(
+function useFspkScorePageWasm<T>(
   shard: Uint8Array,
   hashes: readonly number[],
   docCount: number,
+  consume: (scores: Float64Array, matchedRows: Uint32Array, phraseSpans: Uint32Array | undefined) => T,
   phraseSlots?: readonly number[],
   phraseWidth = 0,
-): WasmFspkScoreResult | null {
+): T | null {
   if (docCount <= 0 || docCount > 65_536 || hashes.length === 0 || hashes.length > 256) return null;
   if (phraseWidth > 0 && (!phraseSlots || phraseSlots.length !== hashes.length)) return null;
   const rt = getRuntime();
@@ -193,33 +202,117 @@ export function fspkScorePageWasm(
 
   const mem = ensureBuffer(rt, totalBytes);
   if (!mem) return null;
+  rt.postingsBorrowed = true;
+  try {
+    mem.set(shard, shardPtr);
+
+    const hashView = new Uint32Array(mem.buffer, hashesPtr, hashes.length);
+    for (let i = 0; i < hashes.length; i++) hashView[i] = hashes[i] >>> 0;
+    if (phraseWidth > 0 && phraseSlots) {
+      const slotView = new Int32Array(mem.buffer, phraseSlotsPtr, hashes.length);
+      for (let i = 0; i < hashes.length; i++) slotView[i] = phraseSlots[i] | 0;
+    }
+
+    const matched = rt.exports.fspk_score_page(
+      shardPtr,
+      shard.byteLength,
+      hashesPtr,
+      hashes.length,
+      scoresPtr,
+      outRowsPtr,
+      phraseSlotsPtr,
+      phraseWidth,
+      spansPtr,
+    );
+    if (matched < 0) return null;
+
+    return consume(
+      new Float64Array(mem.buffer, scoresPtr, docCount),
+      new Uint32Array(mem.buffer, outRowsPtr, matched),
+      phraseWidth > 0 ? new Uint32Array(mem.buffer, spansPtr, spansLen) : undefined,
+    );
+  } finally {
+    rt.postingsBorrowed = false;
+  }
+}
+
+/** @internal Consume the views synchronously. Only independently owned results may leave the callback. */
+export function withFspkScorePageWasm<T>(
+  shard: Uint8Array,
+  hashes: readonly number[],
+  docCount: number,
+  consume: (scores: Float64Array, matchedRows: Uint32Array, phraseSpans: Uint32Array | undefined) => T,
+  phraseSlots?: readonly number[],
+  phraseWidth = 0,
+): T | null {
+  return useFspkScorePageWasm(shard, hashes, docCount, consume, phraseSlots, phraseWidth);
+}
+
+export function fspkScorePageWasm(
+  shard: Uint8Array,
+  hashes: readonly number[],
+  docCount: number,
+  phraseSlots?: readonly number[],
+  phraseWidth = 0,
+): WasmFspkScoreResult | null {
+  return useFspkScorePageWasm(
+    shard,
+    hashes,
+    docCount,
+    (scores, matchedRows, phraseSpans) => ({
+      scores: scores.slice(),
+      matchedRows: matchedRows.slice(),
+      phraseSpans: phraseSpans ? phraseSpans.slice() : undefined,
+    }),
+    phraseSlots,
+    phraseWidth,
+  );
+}
+
+export interface WasmFspkDfResult {
+  readonly docCount: number;
+  readonly totalDocLength: number;
+  readonly dfs: Uint32Array;
+}
+
+export function fspkAccumulateDfWasm(
+  shard: Uint8Array,
+  hashes: readonly number[],
+): WasmFspkDfResult | null {
+  if (hashes.length > 256) return null;
+  const rt = getRuntime();
+  if (!rt) return null;
+
+  const shardPtr = WASM_ACCEL_DATA_OFFSET;
+  const hashesPtr = align8(shardPtr + shard.byteLength);
+  const outDfsPtr = align8(hashesPtr + hashes.length * 4);
+  const outTotalLenPtr = align8(outDfsPtr + hashes.length * 4);
+  const totalBytes = outTotalLenPtr + 8 - WASM_ACCEL_DATA_OFFSET;
+
+  const mem = ensureBuffer(rt, totalBytes);
+  if (!mem) return null;
   mem.set(shard, shardPtr);
 
-  const hashView = new Uint32Array(mem.buffer, hashesPtr, hashes.length);
-  for (let i = 0; i < hashes.length; i++) hashView[i] = hashes[i] >>> 0;
-  if (phraseWidth > 0 && phraseSlots) {
-    const slotView = new Int32Array(mem.buffer, phraseSlotsPtr, hashes.length);
-    for (let i = 0; i < hashes.length; i++) slotView[i] = phraseSlots[i] | 0;
+  if (hashes.length > 0) {
+    const hashView = new Uint32Array(mem.buffer, hashesPtr, hashes.length);
+    for (let i = 0; i < hashes.length; i++) hashView[i] = hashes[i] >>> 0;
   }
 
-  const matched = rt.exports.fspk_score_page(
+  const docCount = rt.exports.fspk_accumulate_df(
     shardPtr,
     shard.byteLength,
     hashesPtr,
     hashes.length,
-    scoresPtr,
-    outRowsPtr,
-    phraseSlotsPtr,
-    phraseWidth,
-    spansPtr,
+    outDfsPtr,
+    outTotalLenPtr,
   );
-  if (matched < 0) return null;
+  if (docCount < 0) return null;
 
-  return {
-    scores: new Float64Array(mem.buffer, scoresPtr, docCount).slice(),
-    matchedRows: new Uint32Array(mem.buffer, outRowsPtr, matched).slice(),
-    phraseSpans: phraseWidth > 0 ? new Uint32Array(mem.buffer, spansPtr, spansLen).slice() : undefined,
-  };
+  const totalDocLength = new Float64Array(mem.buffer, outTotalLenPtr, 1)[0];
+  const dfs = hashes.length > 0
+    ? new Uint32Array(mem.buffer, outDfsPtr, hashes.length).slice()
+    : new Uint32Array(0);
+  return { docCount, totalDocLength, dfs };
 }
 
 export interface WasmFspkPostingsResult {

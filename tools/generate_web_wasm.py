@@ -14,6 +14,9 @@ Emits web/src/Contracts/wasm-accel.generated.ts containing an embedded, verified
   - fspk_extract_postings(shard_ptr, shard_len, hashes_ptr, hash_count,
                           out_table_ptr, out_cand_rows_ptr, seen_ptr) -> i32
       (Flat-table FSPK v4 posting extractor for global multi-page concept scoring)
+  - fspk_accumulate_df(shard_ptr, shard_len, hashes_ptr, hash_count,
+                       out_dfs_ptr, out_total_len_ptr) -> i32
+      (Pass-1 FSPK v4 doc-length summation + batched binary-search DF accumulator)
 
 Linear memory map (initial 2 pages = 128 KiB, growable via memory.grow):
   0x0000..0x0FFF (4096 B) : Slice-by-8 CRC-16/MODBUS lookup table (8 * 256 u16 LE)
@@ -1131,14 +1134,18 @@ def emit_fspk_header_load(
     f.i32_or()
     f.get(posting_at); f.get(shard_len); f.i32_gt_u()
     f.i32_or()
+    f.get(term_at); f.get(shard_len); f.i32_gt_u()
+    f.i32_or()
+    f.get(doc_at); f.get(shard_len); f.i32_gt_u()
+    f.i32_or()
     f.if_()
     f.i32_const(-1); f.ret()
     f.end()
 
     f.get(posting_len); f.get(shard_len); f.get(posting_at); f.i32_sub(); f.i32_gt_u()
-    f.get(term_at); f.get(term_count); f.i32_const(24); f.i32_mul(); f.i32_add(); f.get(shard_len); f.i32_gt_u()
+    f.get(term_count); f.i32_const(24); f.i32_mul(); f.get(shard_len); f.get(term_at); f.i32_sub(); f.i32_gt_u()
     f.i32_or()
-    f.get(doc_at); f.get(doc_count); f.i32_const(76); f.i32_mul(); f.i32_add(); f.get(shard_len); f.i32_gt_u()
+    f.get(doc_count); f.i32_const(76); f.i32_mul(); f.get(shard_len); f.get(doc_at); f.i32_sub(); f.i32_gt_u()
     f.i32_or()
     f.if_()
     f.i32_const(-1); f.ret()
@@ -1608,6 +1615,103 @@ def build_fn_fspk_extract_postings(bsearch_idx: int) -> WasmFunc:
     return f
 
 
+def build_fn_fspk_accumulate_df(bsearch_idx: int) -> WasmFunc:
+    """fn(shard_ptr, shard_len, hashes_ptr, hash_count, out_dfs_ptr, out_total_len_ptr) -> i32 (doc_count or -1)."""
+    f = WasmFunc([I32, I32, I32, I32, I32, I32], [I32])
+    shard_ptr, shard_len, hashes_ptr, hash_count, out_dfs_ptr, out_total_len_ptr = 0, 1, 2, 3, 4, 5
+
+    term_count = f.alloc_local(I32)
+    doc_count = f.alloc_local(I32)
+    term_at = f.alloc_local(I32)
+    doc_at = f.alloc_local(I32)
+    posting_at = f.alloc_local(I32)
+    posting_len = f.alloc_local(I32)
+    i = f.alloc_local(I32)
+    doc_ptr = f.alloc_local(I32)
+    h_idx = f.alloc_local(I32)
+    t_idx = f.alloc_local(I32)
+    t_addr = f.alloc_local(I32)
+    rel_off = f.alloc_local(I32)
+    t_len = f.alloc_local(I32)
+    pos = f.alloc_local(I32)
+    p_end = f.alloc_local(I32)
+    df = f.alloc_local(I32)
+    tmp_b = f.alloc_local(I32)
+    tmp_i = f.alloc_local(I32)
+    tmp_shift = f.alloc_local(I32)
+    total_len = f.alloc_local(F64)
+
+    emit_fspk_header_load(f, shard_ptr, shard_len, term_count, doc_count, term_at, doc_at, posting_at, posting_len)
+
+    # Sum docLength across all doc_count rows using f64 (exact up to 2^53)
+    f.f64_const(0.0); f.set(total_len)
+    f.get(shard_ptr); f.get(doc_at); f.i32_add(); f.i32_const(20); f.i32_add(); f.set(doc_ptr)
+    f.i32_const(0); f.set(i)
+    f.block()
+    f.loop()
+    f.get(i); f.get(doc_count); f.i32_ge_u(); f.br_if(1)
+    f.get(total_len)
+    f.get(doc_ptr); f.i32_load(0, align=2); f.f64_convert_i32_u()
+    f.f64_add(); f.set(total_len)
+    f.get(doc_ptr); f.i32_const(76); f.i32_add(); f.set(doc_ptr)
+    f.get(i); f.i32_const(1); f.i32_add(); f.set(i)
+    f.br(0)
+    f.end()
+    f.end()
+
+    f.get(out_total_len_ptr); f.get(total_len); f.f64_store(0, align=3)
+
+    # For each query hash, binary-search term table and read leading posting vint (exact DF)
+    f.i32_const(0); f.set(h_idx)
+    f.block()
+    f.loop()
+    f.get(h_idx); f.get(hash_count); f.i32_ge_u(); f.br_if(1)
+    f.i32_const(0); f.set(df)
+
+    f.get(term_count); f.i32_const(0); f.i32_gt_u()
+    f.if_()
+    f.get(shard_ptr); f.get(term_at); f.i32_add()
+    f.get(term_count)
+    f.i32_const(24)
+    f.get(hashes_ptr); f.get(h_idx); f.i32_const(2); f.i32_shl(); f.i32_add(); f.i32_load(0, align=2)
+    f.i32_const(0)
+    f.call(bsearch_idx)
+    f.tee(t_idx)
+    f.i32_const(0); f.i32_ge_s()
+    f.if_()
+    f.get(shard_ptr); f.get(term_at); f.i32_add()
+    f.get(t_idx); f.i32_const(24); f.i32_mul(); f.i32_add(); f.set(t_addr)
+
+    f.get(t_addr); f.i32_load(8, align=2); f.set(rel_off)
+    f.get(t_addr); f.i32_load(12, align=2); f.set(t_len)
+
+    f.get(rel_off); f.get(posting_len); f.i32_gt_u()
+    f.if_()
+    f.i32_const(-1); f.ret()
+    f.end()
+    f.get(t_len); f.get(posting_len); f.get(rel_off); f.i32_sub(); f.i32_gt_u()
+    f.if_()
+    f.i32_const(-1); f.ret()
+    f.end()
+
+    f.get(shard_ptr); f.get(posting_at); f.i32_add(); f.get(rel_off); f.i32_add(); f.set(pos)
+    f.get(pos); f.get(t_len); f.i32_add(); f.set(p_end)
+    emit_read_vint(f, pos, p_end, df, tmp_b, tmp_i, tmp_shift)
+    f.end()  # if term found
+    f.end()  # if term_count > 0
+
+    f.get(out_dfs_ptr); f.get(h_idx); f.i32_const(2); f.i32_shl(); f.i32_add()
+    f.get(df); f.i32_store(0, align=2)
+
+    f.get(h_idx); f.i32_const(1); f.i32_add(); f.set(h_idx)
+    f.br(0)
+    f.end()
+    f.end()
+
+    f.get(doc_count)
+    return f
+
+
 def assemble_wasm_module() -> bytes:
     # Function indices:
     #   0: sha256_compress (internal)
@@ -1619,6 +1723,7 @@ def assemble_wasm_module() -> bytes:
     #   6: fspk_bsearch_u32 (internal)
     #   7: fspk_score_page
     #   8: fspk_extract_postings
+    #   9: fspk_accumulate_df
     funcs: list[tuple[str | None, WasmFunc]] = [
         (None, build_fn_sha256_compress()),
         ("crc16_modbus", build_fn_crc16_modbus()),
@@ -1629,6 +1734,7 @@ def assemble_wasm_module() -> bytes:
         (None, build_fn_fspk_bsearch_u32()),
         ("fspk_score_page", build_fn_fspk_score_page(6)),
         ("fspk_extract_postings", build_fn_fspk_extract_postings(6)),
+        ("fspk_accumulate_df", build_fn_fspk_accumulate_df(6)),
     ]
 
     # Deduplicate function signatures
