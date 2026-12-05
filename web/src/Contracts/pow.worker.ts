@@ -1,9 +1,10 @@
+import { solvePowSha384BatchWasm } from './pq-crypto.generated.ts';
 import { solvePowBatchWasm } from './wasm-accel.ts';
 import { WireLimits } from './wire.generated.ts';
 
 type Input =
-  | { salt: string; clientNonce: string; difficulty: number; maxNonces?: number; timeoutMs?: number }
-  | { prefix: string; suffix: string; difficulty: number; maxNonces?: number; timeoutMs?: number };
+  | { salt: string; clientNonce: string; difficulty: number; algorithm?: 'sha384' | 'sha256'; maxNonces?: number; timeoutMs?: number }
+  | { prefix: string; suffix: string; difficulty: number; algorithm?: 'sha384' | 'sha256'; maxNonces?: number; timeoutMs?: number };
 
 const DEFAULT_MAX_NONCES = 131_072;
 const WASM_BATCH_SIZE = 16_384;
@@ -13,15 +14,17 @@ async function solveFallback(
   prefixStr: string,
   suffixStr: string,
   difficulty: number,
+  algorithm: 'sha384' | 'sha256',
   startNonce: number,
   maxNonces: number,
   stop: number,
 ): Promise<string | null> {
   const wholeBytes = Math.floor(difficulty / 8);
   const remaining = difficulty % 8;
+  const subtleAlg = algorithm === 'sha256' ? 'SHA-256' : 'SHA-384';
   for (let nonce = startNonce; nonce < maxNonces && performance.now() < stop; nonce++) {
     const input = encoder.encode(`${prefixStr}${nonce}${suffixStr}`);
-    const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', input));
+    const hash = new Uint8Array(await crypto.subtle.digest(subtleAlg, input));
     if (hash.subarray(0, wholeBytes).every(byte => byte === 0) &&
         (remaining === 0 || hash[wholeBytes] >>> (8 - remaining) === 0)) return String(nonce);
   }
@@ -31,18 +34,21 @@ async function solveFallback(
 async function solve(input: Input): Promise<string | null> {
   const prefixStr = 'prefix' in input ? input.prefix : `${input.salt}:`;
   const suffixStr = 'prefix' in input ? input.suffix : `:${input.clientNonce}`;
+  const algorithm = input.algorithm ?? 'sha384';
   const maxNonces = input.maxNonces ?? DEFAULT_MAX_NONCES;
   const timeoutMs = input.timeoutMs ?? WireLimits.PowWorkerMilliseconds;
   const stop = performance.now() + timeoutMs;
   const prefix = encoder.encode(prefixStr);
   const suffix = encoder.encode(suffixStr);
 
-  // Fast batched WebAssembly SHA-256 PoW solver (~30x-100x faster than per-nonce WebCrypto Promises)
+  // Fast batched WebAssembly SHA-384 / SHA-256 PoW solver
   for (let nonce = 0; nonce < maxNonces && performance.now() < stop; nonce += WASM_BATCH_SIZE) {
     const count = Math.min(WASM_BATCH_SIZE, maxNonces - nonce);
-    const found = solvePowBatchWasm(prefix, suffix, nonce, count, input.difficulty);
+    const found = algorithm === 'sha256'
+      ? solvePowBatchWasm(prefix, suffix, nonce, count, input.difficulty)
+      : await solvePowSha384BatchWasm(prefix, suffix, nonce, count, input.difficulty);
     if (found === null) {
-      return solveFallback(prefixStr, suffixStr, input.difficulty, nonce, maxNonces, stop);
+      return solveFallback(prefixStr, suffixStr, input.difficulty, algorithm, nonce, maxNonces, stop);
     }
     if (found >= 0) return String(found);
   }

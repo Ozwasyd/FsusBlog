@@ -75,7 +75,7 @@ export async function mediaDigest(file: Blob, signal: AbortSignal): Promise<stri
   signal.throwIfAborted();
   const bytes = await file.arrayBuffer();
   signal.throwIfAborted();
-  const hash = await crypto.subtle.digest('SHA-256', bytes);
+  const hash = await crypto.subtle.digest('SHA-384', bytes);
   signal.throwIfAborted();
   return toHex(new Uint8Array(hash));
 }
@@ -128,7 +128,7 @@ function decodeMediaUpload(payload: Uint8Array): MediaUploadState {
 }
 
 function mediaHeader(current: string, digest?: string): Record<string, string> {
-  if (!validSiteSessionId(current) || (digest !== undefined && !/^[a-f0-9]{64}$/.test(digest))) throw invalid();
+  if (!validSiteSessionId(current) || (digest !== undefined && !/^[a-f0-9]{96}$/.test(digest))) throw invalid();
   return { [WireHeaders.CurrentSession]: current, ...(digest ? { [WireHeaders.PrivateMediaDigest]: digest } : {}) };
 }
 

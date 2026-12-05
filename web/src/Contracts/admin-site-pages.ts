@@ -23,7 +23,7 @@ export function readAdminSitePages(signal: AbortSignal) {
 export function readSitePageRevision(slug: SitePageSlug, signal: AbortSignal) {
   return request(WireRoutes.AdminSitePageRevision.replace('{slug}', slug), FrameType.AdminSitePageRevision, payload => {
     const page = decodeAdminSitePageRevision(payload);
-    if (page.slug !== slug || page.revision < 0n || !/^[a-f0-9]{64}$/.test(page.digest) || !validPageMarkdown(page.markdown))
+    if (page.slug !== slug || page.revision < 0n || !/^[a-f0-9]{96}$/.test(page.digest) || !validPageMarkdown(page.markdown))
       throw new ProtocolError('Invalid administrator site page revision');
     return page;
   }, signal);

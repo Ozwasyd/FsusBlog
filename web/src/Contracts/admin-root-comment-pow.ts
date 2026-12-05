@@ -11,7 +11,7 @@ export const validRootCommentPowSeconds = (seconds: number) => Number.isInteger(
 function policyState(payload: Uint8Array, headers: Headers, session: AdminSession): AdminRootCommentPowPolicy {
   assertAdminPermissionSession(session, headers);
   const state = decodeAdminRootCommentPowPolicy(payload);
-  if (state.generation < 1n || !/^[a-f0-9]{64}$/.test(state.digest) || !validRootCommentPowSeconds(state.proofSeconds) ||
+  if (state.generation < 1n || !/^[a-f0-9]{96}$/.test(state.digest) || !validRootCommentPowSeconds(state.proofSeconds) ||
       (state.generation === 1n ? state.proofSeconds !== WireLimits.PowChallengeSeconds || state.previousSeconds !== 0
         : !validRootCommentPowSeconds(state.previousSeconds) || state.previousSeconds === state.proofSeconds))
     throw new ProtocolError('Invalid root comment proof policy.');

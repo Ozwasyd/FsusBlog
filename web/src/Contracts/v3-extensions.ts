@@ -33,7 +33,7 @@ export type V3PluginHookTestResult = Readonly<{
 export type V3ThemeRecord = Readonly<{
   id: string;
   version: string;
-  sha256: string;
+  sha384: string;
   manifestJson: string;
   status: string;
   createdAtUtc?: string;
@@ -43,7 +43,7 @@ export type V3FontRecord = Readonly<{
   id: string;
   version: string;
   family: string;
-  sha256: string;
+  sha384: string;
   manifestJson: string;
   status: string;
 }>;
@@ -141,14 +141,14 @@ export const v3ExtensionsApi = {
   listThemes: (signal?: AbortSignal) =>
     v3Request<{ themes: readonly V3ThemeRecord[] }>('GET', '/api/binary/author/ops/themes/registry', undefined, { signal }),
   registerTheme: (payload: { id: string; version: string; css: string; manifest?: Record<string, unknown> }, signal?: AbortSignal) =>
-    v3Request<{ registered: boolean; id: string; sha256: string }>('POST', '/api/binary/author/ops/themes/registry', payload, { signal }),
+    v3Request<{ registered: boolean; id: string; sha384: string }>('POST', '/api/binary/author/ops/themes/registry', payload, { signal }),
   activateTheme: (themeId: string, signal?: AbortSignal) =>
     v3Request<{ activatedThemeId: string }>('POST', '/api/binary/author/ops/themes/activations', { themeId }, { signal }),
 
   listFonts: (signal?: AbortSignal) =>
     v3Request<{ fonts: readonly V3FontRecord[] }>('GET', '/api/binary/author/ops/fonts/registry', undefined, { signal }),
   registerFont: (payload: { id: string; version: string; family: string; manifest?: Record<string, unknown> }, signal?: AbortSignal) =>
-    v3Request<{ registered: boolean; id: string; sha256: string }>('POST', '/api/binary/author/ops/fonts/registry', payload, { signal }),
+    v3Request<{ registered: boolean; id: string; sha384: string }>('POST', '/api/binary/author/ops/fonts/registry', payload, { signal }),
   activateFont: (fontId: string, active: boolean, signal?: AbortSignal) =>
     v3Request<{ fontId: string; active: boolean }>('POST', '/api/binary/author/ops/fonts/activations', { fontId, active }, { signal }),
 
@@ -157,7 +157,7 @@ export const v3ExtensionsApi = {
   saveCustomizationProfile: (payload: { id: string; name: string; draft: Record<string, unknown> }, signal?: AbortSignal) =>
     v3Request<{ saved: boolean; id: string }>('POST', '/api/binary/author/ops/customization/profiles', payload, { signal }),
   publishCustomizationProfile: (id: string, changeset?: Record<string, unknown>, signal?: AbortSignal) =>
-    v3Request<{ published: boolean; id: string; version: number; sha256: string }>(
+    v3Request<{ published: boolean; id: string; version: number; sha384: string }>(
       'POST',
       `/api/binary/author/ops/customization/profiles/${encodeURIComponent(id)}/publish`,
       changeset ? { changeset } : {},

@@ -122,7 +122,7 @@ function readSession(payload: Uint8Array, headers: Headers): Session {
   if (session.name.length === 0 || session.generation <= 0n || !Number.isFinite(expiresAt) ||
       (handle !== null && !validSiteSessionId(handle)) || (refresh !== null && refresh !== 'persistent') ||
       (continuity !== null && (refresh !== 'persistent' || handle === null || !validSiteSessionId(continuity))) ||
-      (permission !== null && !/^[a-f0-9]{64}$/.test(permission)))
+      (permission !== null && !/^[a-f0-9]{96}$/.test(permission)))
     throw new ProtocolError('Invalid operator session');
   return {
     ...session,

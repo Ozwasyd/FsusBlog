@@ -1,7 +1,16 @@
+import {
+  mlDsa65GenerateKeypair,
+  mlDsa65SignFromSeed,
+  mlDsa65Verify,
+  sha384OnceWasm,
+} from './pq-crypto.generated.ts';
 import { v3Request } from './v3-transport.ts';
 
 export type V3AnonCredentialRoot = Readonly<{
+  schemeId?: string;
   circuitId: string;
+  algorithm?: string;
+  hashAlgorithm?: string;
   publicInputLayoutVersion: number;
   epoch: number;
   credentialRoot: string;
@@ -9,26 +18,29 @@ export type V3AnonCredentialRoot = Readonly<{
   revocationVersion: number;
   revocationRoot: string;
   issuerPublicKeyHash: string;
+  mixWindowMs?: number;
+  mixMinBatch?: number;
 }>;
 
-export type V3BlindIssuer = Readonly<{
+export type V3PqIssuer = Readonly<{
   keyId: string;
   scheme: string;
-  nHex: string;
-  eHex: string;
-  modBytes: number;
+  algorithm: string;
+  publicKeyB64: string;
   issuerPublicKeyHash: string;
 }>;
 
-export type V3UnblindedCredential = Readonly<{
+export type V3PqCredential = Readonly<{
   epoch: number;
   keyId: string;
+  algorithm: string;
   credentialMessage: string;
-  credentialSignatureHex: string;
+  credentialSignatureB64: string;
 }>;
 
 export type V3AnonGovernanceStatus = Readonly<{
   activeKeyId: string;
+  algorithm?: string;
   nullifierTotal: number;
   nullifierBlocked: number;
   revocationVersion: number;
@@ -43,157 +55,109 @@ export type V3AnonNullifierRecord = Readonly<{
   blockReason: string;
 }>;
 
-export type V3Ed25519Keypair = Readonly<{
+export type V3MlDsa65MgmtKeypair = Readonly<{
+  algorithm: 'ML_DSA_65';
   publicKeyHex: string;
-  privateKeyJwk: JsonWebKey;
+  seedB64: string;
 }>;
 
 const utf8 = new TextEncoder();
+const ANON_CRED_CTX = utf8.encode('fsus:anon-cred:v1');
+const ANON_MGMT_CTX = utf8.encode('fsus:anon-mgmt:v1');
 
 function toHex(bytes: Uint8Array): string {
   return Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
 }
 
-function fromHex(hex: string): Uint8Array {
-  const clean = hex.length % 2 === 0 ? hex : `0${hex}`;
-  const out = new Uint8Array(clean.length / 2);
-  for (let i = 0; i < out.length; i++) {
-    out[i] = Number.parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+function toBase64Url(bytes: Uint8Array): string {
+  let bin = '';
+  for (let i = 0; i < bytes.length; i += 16_384) {
+    bin += String.fromCharCode(...bytes.subarray(i, i + 16_384));
   }
+  return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+}
+
+function fromBase64Url(value: string): Uint8Array<ArrayBuffer> {
+  const norm = value.replace(/-/g, '+').replace(/_/g, '/');
+  const pad = norm.length % 4 === 0 ? '' : '='.repeat(4 - (norm.length % 4));
+  const bin = atob(norm + pad);
+  const out = new Uint8Array(new ArrayBuffer(bin.length));
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
   return out;
 }
 
-function bytesToBigInt(bytes: Uint8Array): bigint {
-  return bytes.length === 0 ? 0n : BigInt(`0x${toHex(bytes)}`);
+async function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  signal?.throwIfAborted();
+  await new Promise<void>((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(signal?.reason ?? new DOMException('Aborted', 'AbortError'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
 }
 
-function bigIntToBeBytes(value: bigint, length: number): Uint8Array {
-  const hex = value.toString(16).padStart(length * 2, '0');
-  return fromHex(hex.slice(hex.length - length * 2));
-}
-
-function bigIntBitLength(value: bigint): number {
-  return value === 0n ? 0 : value.toString(2).length;
-}
-
-function modPow(base: bigint, exp: bigint, mod: bigint): bigint {
-  let result = 1n;
-  let b = ((base % mod) + mod) % mod;
-  let e = exp;
-  while (e > 0n) {
-    if ((e & 1n) === 1n) result = (result * b) % mod;
-    e >>= 1n;
-    b = (b * b) % mod;
-  }
-  return result;
-}
-
-function modInverse(a: bigint, m: bigint): bigint | null {
-  let t = 0n;
-  let newT = 1n;
-  let r = m;
-  let newR = ((a % m) + m) % m;
-  while (newR !== 0n) {
-    const q = r / newR;
-    [t, newT] = [newT, t - q * newT];
-    [r, newR] = [newR, r - q * newR];
-  }
-  if (r !== 1n) return null;
-  return t < 0n ? t + m : t;
-}
-
-async function sha256(data: Uint8Array): Promise<Uint8Array> {
-  const copy = new Uint8Array(data.byteLength);
-  copy.set(data);
-  return new Uint8Array(await crypto.subtle.digest('SHA-256', copy));
-}
-
-async function mgf1Sha256(seed: Uint8Array, length: number): Promise<Uint8Array> {
-  const out = new Uint8Array(length);
-  let offset = 0;
-  for (let counter = 0; offset < length; counter++) {
-    const buf = new Uint8Array(seed.length + 4);
-    buf.set(seed, 0);
-    buf[seed.length] = (counter >>> 24) & 0xff;
-    buf[seed.length + 1] = (counter >>> 16) & 0xff;
-    buf[seed.length + 2] = (counter >>> 8) & 0xff;
-    buf[seed.length + 3] = counter & 0xff;
-    const digest = await sha256(buf);
-    const take = Math.min(digest.length, length - offset);
-    out.set(digest.subarray(0, take), offset);
-    offset += take;
-  }
-  return out;
-}
-
-async function emsaPssEncodeSha256(message: Uint8Array, emBits: number): Promise<Uint8Array> {
-  const hLen = 32;
-  const sLen = 32;
-  const emLen = Math.ceil(emBits / 8);
-  const mHash = await sha256(message);
-  const salt = crypto.getRandomValues(new Uint8Array(sLen));
-  const mPrime = new Uint8Array(8 + hLen + sLen);
-  mPrime.set(mHash, 8);
-  mPrime.set(salt, 8 + hLen);
-  const h = await sha256(mPrime);
-
-  const dbLen = emLen - hLen - 1;
-  const db = new Uint8Array(dbLen);
-  db[dbLen - sLen - 1] = 0x01;
-  db.set(salt, dbLen - sLen);
-
-  const dbMask = await mgf1Sha256(h, dbLen);
-  for (let i = 0; i < dbLen; i++) db[i] ^= dbMask[i];
-
-  const unusedBits = 8 * emLen - emBits;
-  if (unusedBits > 0) db[0] &= 0xff >>> unusedBits;
-
-  const em = new Uint8Array(emLen);
-  em.set(db, 0);
-  em.set(h, dbLen);
-  em[emLen - 1] = 0xbc;
-  return em;
-}
-
-export async function acquireBlindRsaCredential(
+/**
+ * Two-phase Post-Quantum ML-DSA-65 + SHA-384 Mix-Pool Anonymous Credential Acquisition:
+ *   1. Authenticated POST /request submits only claimTagHex = SHA-384(claimSecret) and random credentialTokenHex.
+ *   2. Credential-free POST /collect (credentials: 'omit') polls with claimSecretHex until the mix batch releases,
+ *      atomically burning the released ticket (zero user_id stored) and verifying the ML-DSA-65 signature locally.
+ */
+export async function acquirePqMixedCredential(
   signal?: AbortSignal,
-): Promise<V3UnblindedCredential> {
-  const issuer = await v3ZkCommentsApi.blindIssuer(signal);
-  const n = BigInt(`0x${issuer.nHex}`);
-  const e = BigInt(`0x${issuer.eHex}`);
-  const nBits = bigIntBitLength(n);
-  const k = issuer.modBytes || Math.ceil(nBits / 8);
+): Promise<V3PqCredential> {
+  const [root, issuer] = await Promise.all([
+    v3ZkCommentsApi.root(signal),
+    v3ZkCommentsApi.issuer(signal),
+  ]);
+  const claimSecret = new Uint8Array(new ArrayBuffer(32));
+  crypto.getRandomValues(claimSecret);
+  const credentialToken = new Uint8Array(new ArrayBuffer(32));
+  crypto.getRandomValues(credentialToken);
 
-  const credentialMessage = `fsus:anon-cred:v1:${toHex(crypto.getRandomValues(new Uint8Array(16)))}`;
-  const em = await emsaPssEncodeSha256(utf8.encode(credentialMessage), nBits - 1);
-  const m = bytesToBigInt(em);
+  const claimSecretHex = toHex(claimSecret);
+  const claimTagHex = toHex(await sha384OnceWasm(claimSecret));
+  const credentialTokenHex = toHex(credentialToken);
+  claimSecret.fill(0);
+  credentialToken.fill(0);
 
-  let r = 0n;
-  let invR: bigint | null = null;
-  for (let attempt = 0; attempt < 64; attempt++) {
-    const candidate = bytesToBigInt(crypto.getRandomValues(new Uint8Array(k))) % n;
-    if (candidate <= 1n) continue;
-    invR = modInverse(candidate, n);
-    if (invR !== null) {
-      r = candidate;
-      break;
+  const reqRes = await v3ZkCommentsApi.requestCredential(
+    { claimTagHex, credentialTokenHex, epoch: root.epoch },
+    signal,
+  );
+
+  const deadline = Date.now() + Math.max(15_000, (reqRes.mixWindowMs ?? root.mixWindowMs ?? 3_000) * 6);
+  for (let attempt = 0; attempt < 40; attempt++) {
+    signal?.throwIfAborted();
+    const collected = await v3ZkCommentsApi.collectCredential(claimSecretHex, signal);
+    if (collected.ready && collected.credentialMessage && collected.credentialSignatureB64) {
+      const issuerPk = fromBase64Url(issuer.publicKeyB64);
+      const sigBytes = fromBase64Url(collected.credentialSignatureB64);
+      const ok = await mlDsa65Verify(
+        issuerPk,
+        utf8.encode(collected.credentialMessage),
+        sigBytes,
+        ANON_CRED_CTX,
+      );
+      if (!ok) {
+        throw new Error('Issuer ML-DSA-65 anonymous credential signature verification failed.');
+      }
+      return {
+        epoch: collected.epoch ?? reqRes.epoch,
+        keyId: collected.keyId ?? reqRes.keyId,
+        algorithm: collected.algorithm ?? 'ML_DSA_65',
+        credentialMessage: collected.credentialMessage,
+        credentialSignatureB64: collected.credentialSignatureB64,
+      };
     }
+    if (Date.now() >= deadline) break;
+    await sleepAbortable(Math.min(1_000, Math.max(100, collected.retryAfterMs ?? 250)), signal);
   }
-  if (invR === null) throw new Error('Unable to generate blinding factor');
-
-  const blinded = (m * modPow(r, e, n)) % n;
-  const blindedMessageHex = toHex(bigIntToBeBytes(blinded, k));
-
-  const issued = await v3ZkCommentsApi.blindIssue(blindedMessageHex, signal);
-  const z = BigInt(`0x${issued.blindSignatureHex}`);
-  const unblinded = (z * invR) % n;
-
-  return {
-    epoch: issued.epoch,
-    keyId: issued.keyId,
-    credentialMessage,
-    credentialSignatureHex: toHex(bigIntToBeBytes(unblinded, k)),
-  };
+  throw new Error('Anonymous credential mix-pool release timed out.');
 }
 
 export async function deriveArticleNullifierHex(
@@ -201,48 +165,76 @@ export async function deriveArticleNullifierHex(
   articleId: number,
   epoch: number,
 ): Promise<string> {
-  return toHex(await sha256(utf8.encode(`fsus:anon-nullifier:${epoch}:${articleId}:${credentialMessage}`)));
+  return toHex(await sha384OnceWasm(utf8.encode(`fsus:anon-nullifier:${epoch}:${articleId}:${credentialMessage}`)));
 }
 
-export async function generateEd25519MgmtKeypair(): Promise<V3Ed25519Keypair> {
-  const pair = await crypto.subtle.generateKey({ name: 'Ed25519' }, true, ['sign', 'verify']) as CryptoKeyPair;
-  const rawPub = new Uint8Array(await crypto.subtle.exportKey('raw', pair.publicKey));
-  const privateKeyJwk = await crypto.subtle.exportKey('jwk', pair.privateKey);
-  return {
-    publicKeyHex: toHex(rawPub),
-    privateKeyJwk,
-  };
+export async function generateMlDsa65MgmtKeypair(): Promise<V3MlDsa65MgmtKeypair> {
+  const { seed, publicKey } = await mlDsa65GenerateKeypair();
+  try {
+    return {
+      algorithm: 'ML_DSA_65',
+      publicKeyHex: toHex(publicKey),
+      seedB64: toBase64Url(seed),
+    };
+  } finally {
+    seed.fill(0);
+  }
 }
 
 export async function signAnonMgmtChallenge(
-  privateKeyJwk: JsonWebKey,
+  seedB64: string,
   commentId: number,
   nonce: string,
   extraMsg: string,
 ): Promise<string> {
-  const key = await crypto.subtle.importKey('jwk', privateKeyJwk, { name: 'Ed25519' }, false, ['sign']);
-  const payload = utf8.encode(`fsus:anon-mgmt:${commentId}:${nonce}:${extraMsg}`);
-  const sig = new Uint8Array(await crypto.subtle.sign({ name: 'Ed25519' }, key, payload));
-  return toHex(sig);
+  const seed = fromBase64Url(seedB64);
+  try {
+    const payload = utf8.encode(`fsus:anon-mgmt:${commentId}:${nonce}:${extraMsg}`);
+    const sig = await mlDsa65SignFromSeed(seed, payload, ANON_MGMT_CTX);
+    return toBase64Url(sig);
+  } finally {
+    seed.fill(0);
+  }
 }
 
 export const v3ZkCommentsApi = {
   // Public metadata (credential-free)
   root: (signal?: AbortSignal) =>
     v3Request<V3AnonCredentialRoot>('GET', '/api/binary/anonymous-credential/root', undefined, { signal, credentials: 'omit' }),
-  blindIssuer: (signal?: AbortSignal) =>
-    v3Request<V3BlindIssuer>('GET', '/api/binary/anonymous-credential/blind-issuer', undefined, { signal, credentials: 'omit' }),
+  issuer: (signal?: AbortSignal) =>
+    v3Request<V3PqIssuer>('GET', '/api/binary/anonymous-credential/issuer', undefined, { signal, credentials: 'omit' }),
 
-  // Authenticated blind issuance (requires signed-in session cookie, unlinked from unblinded message)
-  blindIssue: (blindedMessageHex: string, signal?: AbortSignal) =>
-    v3Request<{ keyId: string; epoch: number; blindSignatureHex: string; credentialRoot: string }>(
+  // Phase 1: Authenticated enqueue into batch/window mix pool
+  requestCredential: (
+    payload: { claimTagHex: string; credentialTokenHex: string; epoch: number },
+    signal?: AbortSignal,
+  ) =>
+    v3Request<{ queued: boolean; released: boolean; keyId: string; epoch: number; mixWindowMs: number; mixMinBatch: number }>(
       'POST',
-      '/api/binary/anonymous-credential/blind-issue',
-      { blindedMessageHex },
+      '/api/binary/anonymous-credential/request',
+      payload,
       { signal, credentials: 'same-origin' },
     ),
 
-  // Strictly credential-free anonymous posting & self-management (credentials: 'omit' MANDATORY)
+  // Phase 2: Strictly credential-free burn-on-read collection (credentials: 'omit' MANDATORY)
+  collectCredential: (claimSecretHex: string, signal?: AbortSignal) =>
+    v3Request<{
+      ready: boolean;
+      released: boolean;
+      retryAfterMs?: number;
+      epoch?: number;
+      keyId?: string;
+      algorithm?: string;
+      credentialMessage?: string;
+      credentialSignatureB64?: string;
+    }>(
+      'POST',
+      '/api/binary/anonymous-credential/collect',
+      { claimSecretHex },
+      { signal, credentials: 'omit' },
+    ),
+
+  // Strictly credential-free anonymous posting & ML-DSA-65 self-management (credentials: 'omit' MANDATORY)
   requestAnonymousTicket: (
     payload: {
       articleId: number;
@@ -250,7 +242,7 @@ export const v3ZkCommentsApi = {
       nullifierHash: string;
       epoch: number;
       credentialMessage: string;
-      credentialSignatureHex: string;
+      credentialSignatureB64: string;
     },
     signal?: AbortSignal,
   ) =>
@@ -286,67 +278,62 @@ export const v3ZkCommentsApi = {
       { signal, credentials: 'omit' },
     ),
 
-  mgmtStatus: (commentId: number, nonce: string, signatureHex: string, signal?: AbortSignal) =>
+  mgmtStatus: (commentId: number, nonce: string, signatureB64: string, signal?: AbortSignal) =>
     v3Request<{ commentId: number; moderationStatus: number; deleted: boolean; version: number }>(
       'POST',
       `/api/binary/comment/${commentId}/management/status`,
-      { nonce, signatureHex },
+      { nonce, signatureB64 },
       { signal, credentials: 'omit' },
     ),
 
-  mgmtEdit: (commentId: number, nonce: string, signatureHex: string, content: string, signal?: AbortSignal) =>
+  mgmtEdit: (commentId: number, nonce: string, signatureB64: string, content: string, signal?: AbortSignal) =>
     v3Request<{ commentId: number; edited: boolean }>(
       'POST',
       `/api/binary/comment/${commentId}/management/edit`,
-      { nonce, signatureHex, content },
+      { nonce, signatureB64, content },
       { signal, credentials: 'omit' },
     ),
 
-  mgmtDelete: (commentId: number, nonce: string, signatureHex: string, signal?: AbortSignal) =>
+  mgmtDelete: (commentId: number, nonce: string, signatureB64: string, signal?: AbortSignal) =>
     v3Request<{ commentId: number; deleted: boolean }>(
       'POST',
       `/api/binary/comment/${commentId}/management/delete`,
-      { nonce, signatureHex },
+      { nonce, signatureB64 },
       { signal, credentials: 'omit' },
     ),
 
-  mgmtAppeal: (commentId: number, nonce: string, signatureHex: string, reason: string, signal?: AbortSignal) =>
-    v3Request<{ commentId: number; appealAccepted: boolean }>(
+  mgmtAppeal: (commentId: number, nonce: string, signatureB64: string, reason: string, signal?: AbortSignal) =>
+    v3Request<{ commentId: number; appealId: number }>(
       'POST',
       `/api/binary/comment/${commentId}/management/appeal`,
-      { nonce, signatureHex, reason },
+      { nonce, signatureB64, reason },
       { signal, credentials: 'omit' },
     ),
 
-  anonymousReport: (commentId: number, reasonCode: string, details?: string, signal?: AbortSignal) =>
-    v3Request<{ recorded: boolean; commentId: number; reasonCode: string }>(
-      'POST',
-      `/api/binary/comment/${commentId}/anonymous-report`,
-      { reasonCode, details: details ?? '' },
-      { signal, credentials: 'omit' },
-    ),
-
-  // Admin Anonymous Governance (requires admin session)
+  // Admin governance
   governanceStatus: (signal?: AbortSignal) =>
-    v3Request<V3AnonGovernanceStatus>('GET', '/api/binary/admin/anonymous-governance/status', undefined, { signal }),
+    v3Request<V3AnonGovernanceStatus>('GET', '/api/binary/admin/anonymous-credential/status', undefined, { signal }),
+
   listNullifiers: (signal?: AbortSignal) =>
     v3Request<{ nullifiers: readonly V3AnonNullifierRecord[] }>(
       'GET',
-      '/api/binary/admin/anonymous-governance/nullifiers',
+      '/api/binary/admin/anonymous-credential/nullifiers',
       undefined,
       { signal },
     ),
+
   blockNullifier: (nullifierHash: string, epoch: number, reason: string, signal?: AbortSignal) =>
     v3Request<{ blocked: boolean; nullifierHash: string }>(
       'POST',
-      '/api/binary/admin/anonymous-governance/nullifiers/block',
+      '/api/binary/admin/anonymous-credential/nullifiers/block',
       { nullifierHash, epoch, reason },
       { signal },
     ),
+
   revokeCredential: (credentialHash: string, epoch: number, signal?: AbortSignal) =>
-    v3Request<{ revoked: boolean; epoch: number; revocationVersion: number; revocationRoot: string }>(
+    v3Request<{ revoked: boolean; revocationVersion: number; revocationRoot: string }>(
       'POST',
-      '/api/binary/admin/anonymous-governance/credentials/revoke',
+      '/api/binary/admin/anonymous-credential/revocations',
       { credentialHash, epoch },
       { signal },
     ),

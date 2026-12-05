@@ -33,13 +33,13 @@ export async function mfaProfile(signal?: AbortSignal) {
   }, signal);
 }
 
-export function beginMfaSetup(proof: string, signal?: AbortSignal) {
+export function beginMfaSetup(proof: string, signal?: AbortSignal, algorithm: 'SHA512' | 'SHA1' = 'SHA512') {
   return post(WireRoutes.MfaSetupStart, FrameType.MfaSetupStart, payload => {
     if (payload.length < WireLayouts.MfaSetupStartBytes + 4 || payload.subarray(0, 4).some(Boolean)) throw invalid();
-    const [seed, uri, issuer, account] = fields(payload, 4, [32, 512, 64, 64]);
-    if (!/^[A-Z2-7]{32}$/.test(seed)) throw invalid();
+    const [seed, uri, issuer, account] = fields(payload, 4, [64, 512, 64, 64]);
+    if (!/^[A-Z2-7]{32,52}$/.test(seed)) throw invalid();
     return { seed, uri, issuer, account };
-  }, signal, undefined, { [WireHeaders.MfaProof]: proof });
+  }, signal, undefined, { [WireHeaders.MfaProof]: proof, 'X-Fsus-Totp-Algorithm': algorithm });
 }
 
 export function completeMfaSetup(code: string, signal?: AbortSignal): Promise<string[]> {

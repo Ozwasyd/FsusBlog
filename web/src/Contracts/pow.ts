@@ -18,8 +18,8 @@ export type ScopedPowRequest<T> = {
 };
 
 export type PowWorkerTask =
-  | { salt: string; clientNonce: string; difficulty: number; maxNonces?: number; timeoutMs?: number }
-  | { prefix: string; suffix: string; difficulty: number; maxNonces?: number; timeoutMs?: number };
+  | { salt: string; clientNonce: string; difficulty: number; algorithm?: 'sha384' | 'sha256'; maxNonces?: number; timeoutMs?: number }
+  | { prefix: string; suffix: string; difficulty: number; algorithm?: 'sha384' | 'sha256'; maxNonces?: number; timeoutMs?: number };
 
 const POW_WORKER_IDLE_MS = 60_000;
 const MAX_IDLE_POW_WORKERS = 2;
@@ -95,11 +95,11 @@ export function solvePowInWorker(
 }
 
 export function solveScopedPow(challenge: PowChallenge, clientNonce: string, signal: AbortSignal): Promise<string> {
-  if (!/^[A-Fa-f0-9]{32}$/.test(challenge.salt) || !/^[A-Za-z0-9_-]{43}$/.test(challenge.signature) ||
+  if (!/^[A-Fa-f0-9]{32}$/.test(challenge.salt) || !/^[A-Za-z0-9_-]{64}$/.test(challenge.signature) ||
       !/^[A-Fa-f0-9]{32}$/.test(clientNonce) || challenge.difficulty !== WireLimits.PowChallengeDifficulty)
     throw new ProtocolError('Unsupported security challenge');
   return solvePowInWorker(
-    { salt: challenge.salt, difficulty: challenge.difficulty, clientNonce },
+    { salt: challenge.salt, difficulty: challenge.difficulty, clientNonce, algorithm: 'sha384' },
     WireLimits.PowWorkerMilliseconds,
     signal,
   );

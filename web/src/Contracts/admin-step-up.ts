@@ -1,7 +1,7 @@
 import { decodeSuccess, encodeFrame, ProtocolError } from './aeds.ts';
 import { post } from './internal/http.ts';
 import { readMfaProof } from './mfa.ts';
-import { requestPasskeyAssertion } from './passkey.ts';
+import { requestPasskeyAssertion, withDevicePqHeaders } from './passkey.ts';
 import { requestWithScopedPow } from './pow.ts';
 import { encodeAdminModerationDecision, encodeAdminModerationIntent, FrameType, WireHeaders, WireRoutes,
   type AdminModerationDecision, type AdminModerationIntent } from './wire.generated.ts';
@@ -25,8 +25,9 @@ export async function proveAdminStepUp(routes: AdminStepUpRoutes, intent: Uint8A
   signal?.throwIfAborted();
   const assertion = await requestPasskeyAssertion(routes.begin, signal, intent, true, false, beginHeaders);
   signal?.throwIfAborted();
+  const completeHeaders = await withDevicePqHeaders(assertion, false);
   const proof = await post(routes.complete, FrameType.MfaChallengeResult,
-    payload => readMfaProof(payload, 'admin-sensitive', true), signal, assertion);
+    payload => readMfaProof(payload, 'admin-sensitive', true), signal, assertion, completeHeaders);
   signal?.throwIfAborted();
   return proof;
 }

@@ -108,7 +108,7 @@ export type DraftRevisionBodyEditEdge = Readonly<{ sourceDigest: string; digest:
 export type DraftRevisionBodyEditChain = BodyChain<DraftRevisionBodyEditEdge>;
 
 const utf8 = new TextEncoder();
-const hexDigest = /^[0-9a-f]{64}$/;
+const hexDigest = /^[0-9a-f]{96}$/;
 
 export function encodeArticleBodyEditsCommand(input: ArticleBodyEditsCommand): Uint8Array<ArrayBuffer> {
   validateEditsCommand(input);

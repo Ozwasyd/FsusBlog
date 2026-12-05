@@ -3,11 +3,34 @@ import { dataView as view, decodeUtf8 } from './binary.ts';
 import { api, validSiteSessionId, type Session } from './client.ts';
 import { post, postEmpty, readAvailability } from './internal/http.ts';
 import { mfaAction, mfaStartData, readMfaProof } from './mfa.ts';
+import { signDevicePqHeaders } from './pq-device-key.ts';
 import { encodeSignIn, FrameType, WireHeader, WireHeaders, WireLayouts, WireLimits, WireRoutes } from './wire.generated.ts';
 
 const encoder = new TextEncoder();
 const transports = ['usb', 'nfc', 'ble', 'smart-card', 'hybrid', 'internal'];
 const invalid = () => new ProtocolError('Invalid Passkey AEDS options.');
+
+export function extractPasskeyStateToken(frame: Uint8Array): string | null {
+  const start = WireHeader.HeaderSize + WireLayouts.PasskeyCompleteTokenOffset;
+  const end = start + 43;
+  if (frame.byteLength < end) return null;
+  const token = decodeUtf8(frame.subarray(start, end));
+  return /^[A-Za-z0-9_-]{43}$/.test(token) ? token : null;
+}
+
+export async function withDevicePqHeaders(
+  frame: Uint8Array,
+  includePublicKey: boolean,
+  baseHeaders?: HeadersInit,
+): Promise<Headers> {
+  const merged = new Headers(baseHeaders);
+  const token = extractPasskeyStateToken(frame);
+  if (token) {
+    const pqHeaders = await signDevicePqHeaders(token, includePublicKey);
+    for (const [k, v] of Object.entries(pqHeaders)) merged.set(k, v);
+  }
+  return merged;
+}
 
 export async function passkeyAvailable(signal?: AbortSignal, serverAvailability?: boolean): Promise<boolean> {
   if (!globalThis.isSecureContext || typeof PublicKeyCredential !== 'function') return false;
@@ -20,7 +43,8 @@ export type PasskeyLogin =
 
 export async function loginWithPasskey(signal?: AbortSignal, rememberMe = false): Promise<PasskeyLogin> {
   const assertion = await requestPasskeyAssertion(WireRoutes.PasskeyLoginBegin, signal, undefined, false, rememberMe);
-  const flow = await post(WireRoutes.PasskeyLoginComplete, FrameType.AuthLoginFlow, decodeLoginFlow, signal, assertion);
+  const headers = await withDevicePqHeaders(assertion, false);
+  const flow = await post(WireRoutes.PasskeyLoginComplete, FrameType.AuthLoginFlow, decodeLoginFlow, signal, assertion, headers);
   if (flow.kind === 'admin') return { status: 'signed-in', role: 'admin', session: await api.session(signal) };
   return flow.pending ? { status: 'mfa', token: flow.pending } : { status: 'signed-in', role: 'reader', session: await api.session(signal) };
 }
@@ -34,8 +58,9 @@ export async function requestPasskeyAssertion(beginPath: string, signal?: AbortS
 
 export async function proveMfaSetup(signal?: AbortSignal): Promise<string> {
   const assertion = await requestPasskeyAssertion(WireRoutes.PasskeyStepUpBegin, signal, mfaStartData(mfaAction.setup), true);
+  const headers = await withDevicePqHeaders(assertion, false);
   return post(WireRoutes.PasskeyStepUpComplete, FrameType.MfaChallengeResult,
-    payload => readMfaProof(payload, mfaAction.setup, true), signal, assertion);
+    payload => readMfaProof(payload, mfaAction.setup, true), signal, assertion, headers);
 }
 
 async function getAssertion(token: string, options: PublicKeyCredentialRequestOptions, signal?: AbortSignal, rememberMe = false) {
@@ -60,7 +85,8 @@ export async function beginPasskeyProvision(ticket: string, signal?: AbortSignal
 
 export async function completePasskeyProvision(begin: { token: string; options: PublicKeyCredentialCreationOptions }, signal?: AbortSignal): Promise<void> {
   const attestation = await getAttestation(begin.token, begin.options, signal);
-  await postEmpty(WireRoutes.PasskeyProvisionComplete, signal, attestation);
+  const pqHeaders = await withDevicePqHeaders(attestation, true);
+  await postEmpty(WireRoutes.PasskeyProvisionComplete, signal, attestation, pqHeaders);
 }
 
 export async function provisionPasskey(ticket: string, signal?: AbortSignal): Promise<void> {
@@ -72,10 +98,12 @@ export async function enrollSitePasskey(expectedSession: string, signal?: AbortS
   if (!validSiteSessionId(expectedSession)) throw invalid();
   const headers = { [WireHeaders.CurrentSession]: expectedSession };
   const assertion = await requestPasskeyAssertion(WireRoutes.SitePasskeyEnrollBegin, signal, undefined, true, false, headers);
+  const approveHeaders = await withDevicePqHeaders(assertion, false, headers);
   const { token, options } = await post(WireRoutes.SitePasskeyEnrollApprove, FrameType.PasskeyRegisterBegin,
-    decodeEnrollmentBegin, signal, assertion, headers);
+    decodeEnrollmentBegin, signal, assertion, approveHeaders);
   const attestation = await getAttestation(token, options, signal);
-  await postEmpty(WireRoutes.SitePasskeyEnrollComplete, signal, attestation, headers);
+  const completeHeaders = await withDevicePqHeaders(attestation, true, headers);
+  await postEmpty(WireRoutes.SitePasskeyEnrollComplete, signal, attestation, completeHeaders);
 }
 
 export async function requestPasskeyAttestation(beginPath: string, signal?: AbortSignal,

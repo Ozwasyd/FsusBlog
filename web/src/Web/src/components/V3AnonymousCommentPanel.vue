@@ -6,9 +6,9 @@ import {
 } from '@ozwasyd/fsusui'
 import { v3ModerationApi, type V3PublicCommentPolicy } from '../../../Contracts/v3-moderation'
 import {
-  acquireBlindRsaCredential, deriveArticleNullifierHex, generateEd25519MgmtKeypair,
+  acquirePqMixedCredential, deriveArticleNullifierHex, generateMlDsa65MgmtKeypair,
   signAnonMgmtChallenge, v3ZkCommentsApi,
-  type V3AnonCredentialRoot, type V3Ed25519Keypair, type V3UnblindedCredential,
+  type V3AnonCredentialRoot, type V3MlDsa65MgmtKeypair, type V3PqCredential,
 } from '../../../Contracts/v3-zk-comments'
 import { currentSession } from '../session'
 import { t } from '../siteLocale'
@@ -19,13 +19,13 @@ const emit = defineEmits<{ published: [] }>()
 const expanded = ref(Boolean(props.initiallyExpanded))
 const policy = shallowRef<V3PublicCommentPolicy | null>(null)
 const credRoot = shallowRef<V3AnonCredentialRoot | null>(null)
-const credential = shallowRef<V3UnblindedCredential | null>(null)
+const credential = shallowRef<V3PqCredential | null>(null)
 const busy = ref(false)
 const statusMessage = ref('')
 const errorMessage = ref('')
 
 const postForm = reactive({ displayName: '', body: '' })
-const receipt = shallowRef<{ commentId: number; moderationStatus: number; keypair: V3Ed25519Keypair } | null>(null)
+const receipt = shallowRef<{ commentId: number; moderationStatus: number; keypair: V3MlDsa65MgmtKeypair } | null>(null)
 const mgmtForm = reactive({ commentId: '', editBody: '', appealReason: '' })
 const mgmtStatusText = ref('')
 
@@ -38,7 +38,7 @@ const allowAnonymous = computed(() => {
   if (policy.value.articleMode === 'closed' || policy.value.articleMode === 'disabled') return false
   return true
 })
-const ed25519Supported = computed(() => typeof crypto !== 'undefined' && typeof crypto.subtle !== 'undefined')
+const pqSupported = computed(() => typeof WebAssembly !== 'undefined' && typeof crypto !== 'undefined')
 
 async function loadPolicy(articleId: number) {
   loadCtrl?.abort()
@@ -79,7 +79,7 @@ async function obtainCredential() {
   errorMessage.value = ''
   statusMessage.value = ''
   try {
-    credential.value = await acquireBlindRsaCredential()
+    credential.value = await acquirePqMixedCredential()
     statusMessage.value = t('comment.anon.acquired', { epoch: credential.value.epoch })
   } catch {
     errorMessage.value = t('comment.anon.failed')
@@ -106,9 +106,9 @@ async function submitAnonymous() {
       nullifierHash,
       epoch: credential.value.epoch,
       credentialMessage: credential.value.credentialMessage,
-      credentialSignatureHex: credential.value.credentialSignatureHex,
+      credentialSignatureB64: credential.value.credentialSignatureB64,
     })
-    const keypair = await generateEd25519MgmtKeypair()
+    const keypair = await generateMlDsa65MgmtKeypair()
     const posted = await v3ZkCommentsApi.submitAnonymousComment({
       ticket: ticketRes.ticket,
       body: postForm.body.trim(),
@@ -137,7 +137,7 @@ async function runMgmtAction(purpose: 'status' | 'edit' | 'delete' | 'appeal') {
   try {
     const ch = await v3ZkCommentsApi.mgmtChallenge(cid, purpose)
     if (purpose === 'status') {
-      const sig = await signAnonMgmtChallenge(active.keypair.privateKeyJwk, cid, ch.nonce, 'status')
+      const sig = await signAnonMgmtChallenge(active.keypair.seedB64, cid, ch.nonce, 'status')
       const res = await v3ZkCommentsApi.mgmtStatus(cid, ch.nonce, sig)
       mgmtStatusText.value = t('comment.anon.mgmtStatus', {
         id: res.commentId,
@@ -146,17 +146,17 @@ async function runMgmtAction(purpose: 'status' | 'edit' | 'delete' | 'appeal') {
       })
     } else if (purpose === 'edit' && mgmtForm.editBody.trim()) {
       const text = mgmtForm.editBody.trim()
-      const sig = await signAnonMgmtChallenge(active.keypair.privateKeyJwk, cid, ch.nonce, text)
+      const sig = await signAnonMgmtChallenge(active.keypair.seedB64, cid, ch.nonce, text)
       await v3ZkCommentsApi.mgmtEdit(cid, ch.nonce, sig, text)
       mgmtStatusText.value = t('comment.editSubmitted')
     } else if (purpose === 'delete') {
-      const sig = await signAnonMgmtChallenge(active.keypair.privateKeyJwk, cid, ch.nonce, 'delete')
+      const sig = await signAnonMgmtChallenge(active.keypair.seedB64, cid, ch.nonce, 'delete')
       await v3ZkCommentsApi.mgmtDelete(cid, ch.nonce, sig)
       mgmtStatusText.value = t('comment.deleted')
       emit('published')
     } else if (purpose === 'appeal' && mgmtForm.appealReason.trim().length >= 10) {
       const reason = mgmtForm.appealReason.trim()
-      const sig = await signAnonMgmtChallenge(active.keypair.privateKeyJwk, cid, ch.nonce, reason)
+      const sig = await signAnonMgmtChallenge(active.keypair.seedB64, cid, ch.nonce, reason)
       await v3ZkCommentsApi.mgmtAppeal(cid, ch.nonce, sig, reason)
       mgmtStatusText.value = t('comment.confirmed')
     }
@@ -169,7 +169,7 @@ async function runMgmtAction(purpose: 'status' | 'edit' | 'delete' | 'appeal') {
 </script>
 
 <template>
-  <div v-if="allowAnonymous && ed25519Supported" class="v3-anon-panel">
+  <div v-if="allowAnonymous && pqSupported" class="v3-anon-panel">
     <div class="v3-anon-toggle">
       <FsusButton
         native-type="button"
@@ -179,7 +179,7 @@ async function runMgmtAction(purpose: 'status' | 'edit' | 'delete' | 'appeal') {
       >
         {{ expanded ? t('comment.anon.close') : t('comment.anon.open') }}
       </FsusButton>
-      <FsusTag v-if="credRoot" size="sm" tone="info">ZK / RFC 9474</FsusTag>
+      <FsusTag v-if="credRoot" size="sm" tone="info">ML-DSA-65 / Mix-Pool</FsusTag>
     </div>
 
     <section v-if="expanded" id="v3-anon-comment-body" class="v3-anon-body" aria-labelledby="v3-anon-heading">
@@ -226,7 +226,7 @@ async function runMgmtAction(purpose: 'status' | 'edit' | 'delete' | 'appeal') {
       <div v-if="receipt" class="v3-anon-mgmt">
         <h4 class="v3-anon-subheading">{{ t('comment.anon.mgmtHeading') }}</h4>
         <p class="v3-anon-hint">{{ t('comment.anon.keySaved', { id: receipt.commentId }) }}</p>
-        <FsusCopyableDetail label="Ed25519 Management Keypair (keep private)" :value="JSON.stringify({ commentId: receipt.commentId, ...receipt.keypair })" />
+        <FsusCopyableDetail label="ML-DSA-65 Management Keypair (keep private)" :value="JSON.stringify({ commentId: receipt.commentId, ...receipt.keypair })" />
         <FsusInlineActions v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes">
           <FsusButton native-type="button" variant="ghost" :loading="busy" @click="runMgmtAction('status')">{{ t('comment.anon.checkStatus') }}</FsusButton>
           <FsusButton native-type="button" variant="danger" :loading="busy" @click="runMgmtAction('delete')">{{ t('comment.anon.delete') }}</FsusButton>

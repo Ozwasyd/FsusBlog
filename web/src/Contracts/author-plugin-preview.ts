@@ -5,7 +5,8 @@ import { WireHeaders } from './wire.generated.ts';
 const maximumBytes = 16_384;
 const plainUtf8 = /^text\/plain(?:;\s*charset\s*=\s*(?:"utf-8"|utf-8))?$/i;
 const consentHeader = 'X-Fsus-Plugin-Consent';
-const digestPattern = /^[a-f0-9]{64}$/;
+const consentPattern = /^[a-f0-9]{64}$/;
+const digestPattern = /^[a-f0-9]{96}$/;
 
 async function pluginPreviewRequest(article: number, revision: bigint, session: string, signal: AbortSignal,
   consent?: string, withdraw = false): Promise<Response> {
@@ -37,7 +38,7 @@ export async function reviewArticlePlugin(article: number, revision: bigint, ses
   const { headers } = await pluginPreviewRequest(article, revision, session, signal);
   const token = headers.get(consentHeader), plugin = headers.get('X-Fsus-Plugin-Id');
   const version = headers.get('X-Fsus-Plugin-Version'), digest = headers.get('X-Fsus-Plugin-Digest');
-  if (!token || !digestPattern.test(token) || !digest || !digestPattern.test(digest) ||
+  if (!token || !consentPattern.test(token) || !digest || !digestPattern.test(digest) ||
       !plugin || !/^[a-z0-9.-]{1,128}$/.test(plugin) || !version || !/^\d{1,10}\.\d{1,10}\.\d{1,10}$/.test(version))
     throw new ProtocolError('Invalid signed plugin consent.');
   return { token, plugin, version, digest };
@@ -45,13 +46,13 @@ export async function reviewArticlePlugin(article: number, revision: bigint, ses
 
 export async function withdrawArticlePlugin(article: number, revision: bigint, session: string,
   consent: string, signal: AbortSignal): Promise<void> {
-  if (!digestPattern.test(consent)) throw new ProtocolError('Invalid signed plugin consent.');
+  if (!consentPattern.test(consent)) throw new ProtocolError('Invalid signed plugin consent.');
   await pluginPreviewRequest(article, revision, session, signal, consent, true);
 }
 
 export async function previewArticlePlugin(article: number, revision: bigint, session: string,
   consent: string, signal: AbortSignal): Promise<string> {
-  if (!digestPattern.test(consent)) throw new ProtocolError('Invalid signed plugin consent.');
+  if (!consentPattern.test(consent)) throw new ProtocolError('Invalid signed plugin consent.');
   const result = await pluginPreviewRequest(article, revision, session, signal, consent);
   if (!plainUtf8.test(result.headers.get('content-type')?.trim() ?? '') || !result.body) {
     await result.body?.cancel().catch(() => {});

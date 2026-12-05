@@ -38,7 +38,7 @@ export type V3FilterDictionary = Readonly<{
   enabled: boolean;
   currentVersion: number;
   wordCount: number;
-  sha256: string;
+  sha384: string;
 }>;
 
 export type V3AntiSpamModelStatus = Readonly<{

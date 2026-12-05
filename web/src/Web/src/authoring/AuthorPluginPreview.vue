@@ -121,7 +121,7 @@ onScopeDispose(reset)
 <template>
   <section v-if="enabled && active" class="plugin-preview" :aria-label="t('author.authorPluginPreview.signed.plugin.preview')">
     <p v-if="consent" class="plugin-preview__note" role="status">{{ t('author.authorPluginPreview.allow.v.to.read.the.saved.markdown.of', { p0: String(consent.plugin), p1: String(consent.version), p2: String(revision) }) }}</p>
-    <p v-if="consent" class="plugin-preview__note">Package SHA-256 <code>{{ consent.digest }}</code></p>
+    <p v-if="consent" class="plugin-preview__note">Package SHA-384 <code>{{ consent.digest }}</code></p>
     <div class="plugin-preview__actions">
       <FsusButton size="sm" native-type="button" :disabled="!canPreview || pending === 'withdraw'"
         v-bind="{ 'aria-controls': regionId }" @click="pending ? reset() : run()">
