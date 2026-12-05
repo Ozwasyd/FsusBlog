@@ -113,7 +113,7 @@ public:
         : out_(out), ptr_(chunk_), end_(chunk_ + sizeof(chunk_) - 16) {}
 
     inline void write_bits(std::uint64_t bits, int count) {
-#if defined(__aarch64__) || defined(_M_ARM64)
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(__x86_64__) || defined(_M_X64)
         const int old_count = bit_cnt_;
         bit_buf_ |= bits << old_count;
         bit_cnt_ += count;
@@ -519,7 +519,7 @@ inline void emit_fixed_lit(BitWriter& bw, std::uint16_t sym) {
     bw.write_bits(FixedLitCodes[sym], FixedLitLens[sym]);
 }
 
-#if defined(__aarch64__) || defined(_M_ARM64)
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(__x86_64__) || defined(_M_X64)
 // Distances 1–256 need at most 11 bits: keep the encoded word and its width together.
 consteval std::array<std::uint16_t, 256> build_near_distances() noexcept {
     std::array<std::uint16_t, 256> packed{};
@@ -536,7 +536,7 @@ inline constexpr auto NearDistance = build_near_distances();
 // A Fixed-Huffman length/distance pair needs at most 31 bits, so append it in one write.
 inline void emit_fixed_match(BitWriter& bw, int length, int distance) {
     const auto token = PackedLength[static_cast<std::size_t>(length)];
-#if defined(__aarch64__) || defined(_M_ARM64)
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(__x86_64__) || defined(_M_X64)
     std::uint64_t dword;
     int width;
     if (distance <= 256) {
@@ -1054,33 +1054,63 @@ void deflate_raw_into(std::vector<std::uint8_t>& out, std::span<const std::uint8
                 int chain = 0;
                 const int max_len = static_cast<int>(std::min<std::size_t>(258, n - pos));
                 const std::uint8_t* const ppos = raw + pos;
-                const std::uint16_t head2 = read_u16_le(ppos);
-                const std::uint8_t b2 = ppos[2];
-                while (chain < max_chain) {
-                    const std::uint32_t dist = pos_abs - cur;
-                    if (dist - 1u >= 32767u) break;
-                    const std::uint8_t* const pcur = ppos - dist;
-                    if (pcur[best_len] == ppos[best_len] && read_u16_le(pcur) == head2 && pcur[2] == b2) {
-                        int l = 3;
-                        while (l + 8 <= max_len) {
-                            const std::uint64_t diff = read_u64_le(pcur + l) ^ read_u64_le(ppos + l);
-                            if (diff != 0) {
-                                l += std::countr_zero(diff) >> 3;
-                                break;
+                if (max_len >= 8) [[likely]] {
+                    const std::uint64_t pos_w0 = read_u64_le(ppos);
+                    while (chain < max_chain) {
+                        const std::uint32_t dist = pos_abs - cur;
+                        if (dist - 1u >= 32767u) break;
+                        const std::uint8_t* const pcur = ppos - dist;
+                        if (pcur[best_len] == ppos[best_len]) {
+                            const std::uint64_t diff0 = read_u64_le(pcur) ^ pos_w0;
+                            if ((diff0 & 0x00FFFFFFULL) == 0) {
+                                int l;
+                                if (diff0 != 0) {
+                                    l = std::countr_zero(diff0) >> 3;
+                                } else {
+                                    l = 8;
+                                    while (l + 8 <= max_len) {
+                                        const std::uint64_t diff = read_u64_le(pcur + l) ^ read_u64_le(ppos + l);
+                                        if (diff != 0) {
+                                            l += std::countr_zero(diff) >> 3;
+                                            break;
+                                        }
+                                        l += 8;
+                                    }
+                                    while (l < max_len && pcur[l] == ppos[l]) ++l;
+                                }
+                                if (l > best_len) {
+                                    best_len = l;
+                                    best_dist = static_cast<int>(dist);
+                                    if (l == max_len || (level <= 1 && l >= 32)) break;
+                                }
                             }
-                            l += 8;
                         }
-                        while (l < max_len && pcur[l] == ppos[l]) ++l;
-                        if (l > best_len) {
-                            best_len = l;
-                            best_dist = static_cast<int>(dist);
-                            if (l == max_len || (level <= 1 && l >= 32)) break;
-                        }
+                        const std::uint32_t next_cur = tls.prev[cur & WinMask];
+                        if (next_cur >= cur) break;
+                        cur = next_cur;
+                        ++chain;
                     }
-                    const std::uint32_t next_cur = tls.prev[cur & WinMask];
-                    if (next_cur >= cur) break;
-                    cur = next_cur;
-                    ++chain;
+                } else {
+                    const std::uint16_t head2 = read_u16_le(ppos);
+                    const std::uint8_t b2 = ppos[2];
+                    while (chain < max_chain) {
+                        const std::uint32_t dist = pos_abs - cur;
+                        if (dist - 1u >= 32767u) break;
+                        const std::uint8_t* const pcur = ppos - dist;
+                        if (pcur[best_len] == ppos[best_len] && read_u16_le(pcur) == head2 && pcur[2] == b2) {
+                            int l = 3;
+                            while (l < max_len && pcur[l] == ppos[l]) ++l;
+                            if (l > best_len) {
+                                best_len = l;
+                                best_dist = static_cast<int>(dist);
+                                if (l == max_len) break;
+                            }
+                        }
+                        const std::uint32_t next_cur = tls.prev[cur & WinMask];
+                        if (next_cur >= cur) break;
+                        cur = next_cur;
+                        ++chain;
+                    }
                 }
             }
         }
@@ -1131,8 +1161,8 @@ std::optional<std::vector<std::uint8_t>> inflate_raw(
             thread_local std::size_t s_cap = 0;
             thread_local std::unique_ptr<std::uint8_t[]> s_buf;
             if (!s_buf) {
-                s_cap = 65536;
-                s_buf = std::make_unique_for_overwrite<std::uint8_t[]>(s_cap + 32);
+                s_cap = 131072;
+                s_buf = std::make_unique_for_overwrite<std::uint8_t[]>(s_cap + 64);
             }
             tls_cap = s_cap;
             return s_buf;
@@ -1147,7 +1177,7 @@ std::optional<std::vector<std::uint8_t>> inflate_raw(
                 using_tls = true;
             } else {
                 cap = hint;
-                heap = std::make_unique_for_overwrite<std::uint8_t[]>(cap + 32);
+                heap = std::make_unique_for_overwrite<std::uint8_t[]>(cap + 64);
                 data = heap.get();
                 using_tls = false;
             }
@@ -1158,7 +1188,7 @@ std::optional<std::vector<std::uint8_t>> inflate_raw(
             if (need > max_out) return false;
             std::size_t new_cap = std::max(need, cap * 2);
             if (new_cap > max_out) new_cap = max_out;
-            auto next = std::make_unique_for_overwrite<std::uint8_t[]>(new_cap + 32);
+            auto next = std::make_unique_for_overwrite<std::uint8_t[]>(new_cap + 64);
             if (len > 0) std::memcpy(next.get(), data, len);
             heap = std::move(next);
             data = heap.get();

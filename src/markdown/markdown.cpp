@@ -81,18 +81,94 @@ template <const InlineByteClass& syntax>
     return pos;
 }
 
-inline void append_html_escaped_char(std::string& out, char c) {
+class MdOut {
+public:
+    explicit MdOut(std::string& out) noexcept : out_(&out), p_(buf_), end_(buf_ + sizeof(buf_) - 64) {}
+
+    inline void flush() {
+        if (p_ != buf_) {
+            out_->append(buf_, static_cast<std::size_t>(p_ - buf_));
+            p_ = buf_;
+        }
+    }
+
+    [[nodiscard]] inline std::size_t avail() const noexcept {
+        return (p_ < end_) ? static_cast<std::size_t>(end_ - p_) : 0uz;
+    }
+
+    inline void retarget(std::string& out) {
+        flush();
+        out_ = &out;
+    }
+
+    [[nodiscard]] inline std::size_t size() const noexcept {
+        return out_->size() + static_cast<std::size_t>(p_ - buf_);
+    }
+
+    inline void push(char c) {
+        if (p_ >= end_) [[unlikely]] flush();
+        *p_++ = c;
+    }
+
+    inline void append(const char* s, std::size_t n) {
+        if (avail() >= n) [[likely]] {
+            std::memcpy(p_, s, n);
+            p_ += n;
+        } else {
+            flush();
+            out_->append(s, n);
+        }
+    }
+
+    inline void append(std::string_view sv) { append(sv.data(), sv.size()); }
+
+    inline char* reserve_contiguous(std::size_t n) {
+        if (avail() < n) {
+            flush();
+            if (avail() < n) return nullptr;
+        }
+        return p_;
+    }
+
+    inline void commit(char* new_p) noexcept { p_ = new_p; }
+
+    inline void pop_trailing_space(std::size_t min_size) noexcept {
+        while (p_ > buf_ && size() > min_size && (p_[-1] == ' ' || p_[-1] == '\t')) --p_;
+        if (p_ == buf_) {
+            while (out_->size() > min_size && (out_->back() == ' ' || out_->back() == '\t')) out_->pop_back();
+        }
+    }
+
+    void emplace_slice_to(std::vector<std::string>& dst, std::size_t start) {
+        const std::size_t cur_out = out_->size();
+        if (start >= cur_out) [[likely]] {
+            const std::size_t off = start - cur_out;
+            dst.emplace_back(buf_ + off, static_cast<std::size_t>(p_ - (buf_ + off)));
+        } else {
+            flush();
+            dst.emplace_back(out_->data() + start, out_->size() - start);
+        }
+    }
+
+private:
+    std::string* out_;
+    char buf_[4096];
+    char* p_;
+    char* end_;
+};
+
+inline void append_html_escaped_char(MdOut& out, char c) {
     switch (c) {
         case '&':  out.append("&amp;", 5); break;
         case '<':  out.append("&lt;", 4); break;
         case '>':  out.append("&gt;", 4); break;
         case '"':  out.append("&quot;", 6); break;
         case '\'': out.append("&#39;", 5); break;
-        default:   out.push_back(c); break;
+        default:   out.push(c); break;
     }
 }
 
-void append_html_escaped(std::string& out, std::string_view s) {
+void append_html_escaped(MdOut& out, std::string_view s) {
     std::size_t pos = 0;
     const std::size_t n = s.size();
     while (pos < n) {
@@ -191,7 +267,7 @@ private:
         }
     }
 
-    std::array<Entry, 16> small_{};
+    std::array<Entry, 8> small_{};
     std::size_t small_n_ = 0;
     std::vector<Entry> entries_;
     std::vector<std::uint32_t> ht_;
@@ -224,6 +300,43 @@ void make_slug_into(std::string_view text, FlatSlugTable& used_counts, std::stri
     (void)ec;
     base.push_back('-');
     base.append(num, static_cast<std::size_t>(ptr - num));
+}
+
+void append_slug_out(MdOut& out, std::string_view text, FlatSlugTable& used_counts, std::string& fallback_buf) {
+    if (text.size() <= 240) [[likely]] {
+        char buf[256];
+        std::size_t len = 0;
+        bool prev_dash = false;
+        for (std::size_t i = 0; i < text.size(); ++i) {
+            const auto c = static_cast<unsigned char>(text[i]);
+            if (c >= 'A' && c <= 'Z') {
+                buf[len++] = static_cast<char>(c - 'A' + 'a');
+                prev_dash = false;
+            } else if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c >= 0x80u) {
+                buf[len++] = static_cast<char>(c);
+                prev_dash = false;
+            } else if (c == ' ' || c == '-' || c == '_') {
+                if (len > 0 && !prev_dash) {
+                    buf[len++] = '-';
+                    prev_dash = true;
+                }
+            }
+        }
+        while (len > 0 && buf[len - 1] == '-') --len;
+        std::string_view base = (len > 0) ? std::string_view(buf, len) : std::string_view("section", 7);
+        const int cnt = used_counts.next_count(base);
+        out.append(base);
+        if (cnt > 0) {
+            char num[16];
+            auto [ptr, ec] = std::to_chars(num, num + sizeof(num), cnt);
+            (void)ec;
+            out.push('-');
+            out.append(num, static_cast<std::size_t>(ptr - num));
+        }
+        return;
+    }
+    make_slug_into(text, used_counts, fallback_buf);
+    out.append(fallback_buf);
 }
 
 std::string make_slug(std::string_view text, FlatSlugTable& used_counts) {
@@ -284,7 +397,7 @@ std::string_view strip_inline_markdown_to_text(std::string_view line, std::strin
     return trim_inline_text(scratch);
 }
 
-void render_inlines(std::string& out, std::string_view line, const HtmlRenderOptions& opts, bool* saw_math = nullptr) {
+void render_inlines(MdOut& out, std::string_view line, const HtmlRenderOptions& opts, bool* saw_math = nullptr) {
     std::size_t i = 0;
     const std::size_t n = line.size();
     // Avoid O(N^2) rescans on unmatched delimiters in adversarial lines
@@ -307,124 +420,147 @@ void render_inlines(std::string& out, std::string_view line, const HtmlRenderOpt
             i = plain_end;
             if (i == n) break;
         }
-        if (line[i] == '\\' && i + 1 < n) {
-            append_html_escaped_char(out, line[i + 1]);
-            i += 2;
-            continue;
-        }
-        if (line[i] == '`') {
-            std::size_t ticks = 1;
-            while (i + ticks < n && line[i + ticks] == '`') ++ticks;
-            if (ticks > 1 || (no_close_mask & kNoTick1) == 0) {
-                std::string_view delim = line.substr(i, ticks);
-                auto close = line.find(delim, i + ticks);
-                if (close != std::string_view::npos) {
-                    out += "<code>";
-                    append_html_escaped(out, line.substr(i + ticks, close - (i + ticks)));
-                    out += "</code>";
-                    i = close + ticks;
+        const char ch = line[i];
+        switch (ch) {
+            case '&':  out.append("&amp;", 5); ++i; continue;
+            case '<':  out.append("&lt;", 4); ++i; continue;
+            case '>':  out.append("&gt;", 4); ++i; continue;
+            case '"':  out.append("&quot;", 6); ++i; continue;
+            case '\'': out.append("&#39;", 5); ++i; continue;
+            case '\\':
+                if (i + 1 < n) {
+                    append_html_escaped_char(out, line[i + 1]);
+                    i += 2;
                     continue;
                 }
-                if (ticks == 1) no_close_mask |= kNoTick1;
-            }
-        }
-        if (line[i] == '$') {
-            const bool dbl = (i + 1 < n && line[i + 1] == '$');
-            const std::uint16_t bit = dbl ? kNoDol2 : kNoDol1;
-            if ((no_close_mask & bit) == 0) {
-                std::string_view d = dbl ? "$$" : "$";
-                auto close = line.find(d, i + d.size());
-                if (close != std::string_view::npos && close > i + d.size()) {
-                    if (saw_math) *saw_math = true;
-                    out += dbl ? "<span class=\"fsus-math-display\">" : "<span class=\"fsus-math-inline\">";
-                    append_html_escaped(out, line.substr(i + d.size(), close - (i + d.size())));
-                    out += "</span>";
-                    i = close + d.size();
-                    continue;
-                }
-                if (close == std::string_view::npos) no_close_mask |= bit;
-            }
-        }
-        if (((line[i] == '!' && i + 1 < n && line[i + 1] == '[') || line[i] == '[') &&
-            (no_close_mask & (kNoRBrack | kNoRParen)) == 0) {
-            bool is_img = (line[i] == '!');
-            std::size_t lb = is_img ? (i + 1) : i;
-            auto rb = line.find(']', lb + 1);
-            if (rb == std::string_view::npos) {
-                no_close_mask |= kNoRBrack;
-            } else if (rb + 1 < n && line[rb + 1] == '(') {
-                auto rp = line.find(')', rb + 2);
-                if (rp == std::string_view::npos) {
-                    no_close_mask |= kNoRParen;
-                } else {
-                    std::string_view label = line.substr(lb + 1, rb - (lb + 1));
-                    std::string_view url = line.substr(rb + 2, rp - (rb + 2));
-                    if (is_safe_url(url, opts.allow_private_attachment_urls)) {
-                        if (is_img) {
-                            out += "<img src=\"";
-                            append_html_escaped(out, url);
-                            out += "\" alt=\"";
-                            append_html_escaped(out, label);
-                            out += "\" loading=\"lazy\" />";
-                        } else {
-                            out += "<a href=\"";
-                            append_html_escaped(out, url);
-                            out += "\" rel=\"noopener noreferrer\">";
-                            render_inlines(out, label, opts, saw_math);
-                            out += "</a>";
-                        }
-                    } else {
-                        append_html_escaped(out, label);
+                break;
+            case '`': {
+                std::size_t ticks = 1;
+                while (i + ticks < n && line[i + ticks] == '`') ++ticks;
+                if (ticks > 1 || (no_close_mask & kNoTick1) == 0) {
+                    std::string_view delim = line.substr(i, ticks);
+                    auto close = line.find(delim, i + ticks);
+                    if (close != std::string_view::npos) {
+                        out.append("<code>", 6);
+                        append_html_escaped(out, line.substr(i + ticks, close - (i + ticks)));
+                        out.append("</code>", 7);
+                        i = close + ticks;
+                        continue;
                     }
-                    i = rp + 1;
-                    continue;
+                    if (ticks == 1) no_close_mask |= kNoTick1;
                 }
+                break;
             }
-        }
-        if (i + 1 < n && ((line[i] == '*' && line[i + 1] == '*') || (line[i] == '_' && line[i + 1] == '_'))) {
-            const std::uint16_t bit = (line[i] == '*') ? kNoStar2 : kNoUnder2;
-            if ((no_close_mask & bit) == 0) {
-                std::string_view d = line.substr(i, 2);
-                auto close = line.find(d, i + 2);
-                if (close != std::string_view::npos && close > i + 2) {
-                    out += "<strong>";
-                    render_inlines(out, line.substr(i + 2, close - (i + 2)), opts, saw_math);
-                    out += "</strong>";
-                    i = close + 2;
-                    continue;
+            case '$': {
+                const bool dbl = (i + 1 < n && line[i + 1] == '$');
+                const std::uint16_t bit = dbl ? kNoDol2 : kNoDol1;
+                if ((no_close_mask & bit) == 0) {
+                    std::string_view d = dbl ? "$$" : "$";
+                    auto close = line.find(d, i + d.size());
+                    if (close != std::string_view::npos && close > i + d.size()) {
+                        if (saw_math) *saw_math = true;
+                        if (dbl) out.append("<span class=\"fsus-math-display\">", 32);
+                        else out.append("<span class=\"fsus-math-inline\">", 31);
+                        append_html_escaped(out, line.substr(i + d.size(), close - (i + d.size())));
+                        out.append("</span>", 7);
+                        i = close + d.size();
+                        continue;
+                    }
+                    if (close == std::string_view::npos) no_close_mask |= bit;
                 }
-                if (close == std::string_view::npos) no_close_mask |= bit;
+                break;
             }
-        }
-        if (i + 1 < n && line[i] == '~' && line[i + 1] == '~') {
-            if ((no_close_mask & kNoTilde2) == 0) {
-                auto close = line.find("~~", i + 2);
-                if (close != std::string_view::npos && close > i + 2) {
-                    out += "<del>";
-                    render_inlines(out, line.substr(i + 2, close - (i + 2)), opts, saw_math);
-                    out += "</del>";
-                    i = close + 2;
-                    continue;
+            case '!':
+            case '[': {
+                const bool is_img = (ch == '!');
+                if ((!is_img || (i + 1 < n && line[i + 1] == '[')) &&
+                    (no_close_mask & (kNoRBrack | kNoRParen)) == 0) {
+                    std::size_t lb = is_img ? (i + 1) : i;
+                    auto rb = line.find(']', lb + 1);
+                    if (rb == std::string_view::npos) {
+                        no_close_mask |= kNoRBrack;
+                    } else if (rb + 1 < n && line[rb + 1] == '(') {
+                        auto rp = line.find(')', rb + 2);
+                        if (rp == std::string_view::npos) {
+                            no_close_mask |= kNoRParen;
+                        } else {
+                            std::string_view label = line.substr(lb + 1, rb - (lb + 1));
+                            std::string_view url = line.substr(rb + 2, rp - (rb + 2));
+                            if (is_safe_url(url, opts.allow_private_attachment_urls)) {
+                                if (is_img) {
+                                    out.append("<img src=\"", 10);
+                                    append_html_escaped(out, url);
+                                    out.append("\" alt=\"", 7);
+                                    append_html_escaped(out, label);
+                                    out.append("\" loading=\"lazy\" />", 19);
+                                } else {
+                                    out.append("<a href=\"", 9);
+                                    append_html_escaped(out, url);
+                                    out.append("\" rel=\"noopener noreferrer\">", 28);
+                                    render_inlines(out, label, opts, saw_math);
+                                    out.append("</a>", 4);
+                                }
+                            } else {
+                                append_html_escaped(out, label);
+                            }
+                            i = rp + 1;
+                            continue;
+                        }
+                    }
                 }
-                if (close == std::string_view::npos) no_close_mask |= kNoTilde2;
+                break;
             }
-        }
-        if (line[i] == '*' || line[i] == '_') {
-            const char d = line[i];
-            const std::uint16_t bit = (d == '*') ? kNoStar1 : kNoUnder1;
-            if ((no_close_mask & bit) == 0) {
-                auto close = line.find(d, i + 1);
-                if (close != std::string_view::npos && close > i + 1) {
-                    out += "<em>";
-                    render_inlines(out, line.substr(i + 1, close - (i + 1)), opts, saw_math);
-                    out += "</em>";
-                    i = close + 1;
-                    continue;
+            case '*':
+            case '_': {
+                if (i + 1 < n && line[i + 1] == ch) {
+                    const std::uint16_t bit = (ch == '*') ? kNoStar2 : kNoUnder2;
+                    if ((no_close_mask & bit) == 0) {
+                        std::string_view d = line.substr(i, 2);
+                        auto close = line.find(d, i + 2);
+                        if (close != std::string_view::npos && close > i + 2) {
+                            out.append("<strong>", 8);
+                            render_inlines(out, line.substr(i + 2, close - (i + 2)), opts, saw_math);
+                            out.append("</strong>", 9);
+                            i = close + 2;
+                            continue;
+                        }
+                        if (close == std::string_view::npos) no_close_mask |= bit;
+                    }
                 }
-                if (close == std::string_view::npos) no_close_mask |= bit;
+                const std::uint16_t bit1 = (ch == '*') ? kNoStar1 : kNoUnder1;
+                if ((no_close_mask & bit1) == 0) {
+                    auto close = line.find(ch, i + 1);
+                    if (close != std::string_view::npos && close > i + 1) {
+                        out.append("<em>", 4);
+                        render_inlines(out, line.substr(i + 1, close - (i + 1)), opts, saw_math);
+                        out.append("</em>", 5);
+                        i = close + 1;
+                        continue;
+                    }
+                    if (close == std::string_view::npos) no_close_mask |= bit1;
+                }
+                break;
             }
+            case '~': {
+                if (i + 1 < n && line[i + 1] == '~') {
+                    if ((no_close_mask & kNoTilde2) == 0) {
+                        auto close = line.find("~~", i + 2);
+                        if (close != std::string_view::npos && close > i + 2) {
+                            out.append("<del>", 5);
+                            render_inlines(out, line.substr(i + 2, close - (i + 2)), opts, saw_math);
+                            out.append("</del>", 6);
+                            i = close + 2;
+                            continue;
+                        }
+                        if (close == std::string_view::npos) no_close_mask |= kNoTilde2;
+                    }
+                }
+                break;
+            }
+            default:
+                break;
         }
-        append_html_escaped_char(out, line[i]);
+        out.push(ch);
         ++i;
     }
 }
@@ -525,14 +661,106 @@ struct LineCursor {
     }
 };
 
-// Append stripped inline markdown directly into dest (for full search extraction: zero scratch copy!)
-bool append_stripped_inline_direct(std::string& dest, std::string_view line) {
+// Append stripped inline markdown directly into MdOut (fast contiguous raw-pointer path for <= 2048 B lines!)
+bool append_stripped_inline_out(MdOut& dest, std::string_view line) {
+    const std::size_t n = line.size();
     const std::size_t first = plain_inline_end<TextInlineSyntax>(line, 0);
-    if (first == line.size()) {
+    if (first == n) {
         const auto t = trim_inline_text(line);
         if (t.empty()) return false;
         dest.append(t.data(), t.size());
         return true;
+    }
+
+    if (n <= 2048) [[likely]] {
+        if (char* const dst0 = dest.reserve_contiguous(n)) [[likely]] {
+            const char* const src = line.data();
+            char* dst = dst0;
+            if (first > 0) {
+                std::size_t s0 = 0;
+                while (s0 < first && (src[s0] == ' ' || src[s0] == '\t')) ++s0;
+                if (s0 < first) {
+                    const std::size_t len = first - s0;
+                    std::memcpy(dst, src + s0, len);
+                    dst += len;
+                }
+            }
+            auto write_slice = [&](std::size_t from, std::size_t len) noexcept {
+                if (dst == dst0) {
+                    while (len > 0 && (src[from] == ' ' || src[from] == '\t')) { ++from; --len; }
+                    if (len == 0) return;
+                }
+                std::memcpy(dst, src + from, len);
+                dst += len;
+            };
+            std::size_t pos = first;
+            while (pos < n) {
+                const char c = src[pos];
+                switch (c) {
+                    case '`': {
+                        ++pos;
+                        const auto end = std::min(line.find('`', pos), n);
+                        if (end > pos) write_slice(pos, end - pos);
+                        pos = end < n ? end + 1 : end;
+                        break;
+                    }
+                    case '!':
+                        if (pos + 1 >= n || src[pos + 1] != '[') {
+                            if (dst == dst0 && (c == ' ' || c == '\t')) { ++pos; break; }
+                            *dst++ = '!';
+                            ++pos;
+                            break;
+                        }
+                        ++pos;
+                        [[fallthrough]];
+                    case '[': {
+                        ++pos;
+                        const auto end = std::min(line.find(']', pos), n);
+                        if (end > pos) write_slice(pos, end - pos);
+                        pos = end < n ? end + 1 : end;
+                        if (pos < n && src[pos] == '(') {
+                            int depth = 1;
+                            ++pos;
+                            while (pos < n && depth > 0) {
+                                if (src[pos] == '(') ++depth;
+                                else if (src[pos] == ')') --depth;
+                                ++pos;
+                            }
+                        }
+                        break;
+                    }
+                    case '*':
+                    case '_':
+                    case '~':
+                        do { ++pos; } while (pos < n && (src[pos] == '*' || src[pos] == '_' || src[pos] == '~'));
+                        break;
+                    case '\\':
+                        if (pos + 1 < n) {
+                            const char nc = src[pos + 1];
+                            if (dst != dst0 || (nc != ' ' && nc != '\t')) *dst++ = nc;
+                            pos += 2;
+                            break;
+                        }
+                        *dst++ = '\\';
+                        ++pos;
+                        break;
+                    default: {
+                        const std::size_t run_start = pos;
+                        pos = plain_inline_end<TextInlineSyntax>(line, pos + 1);
+                        write_slice(run_start, pos - run_start);
+                        continue;
+                    }
+                }
+                if (pos < n && !TextInlineSyntax.flags[static_cast<unsigned char>(src[pos])]) {
+                    const std::size_t run_start = pos;
+                    pos = plain_inline_end<TextInlineSyntax>(line, pos);
+                    write_slice(run_start, pos - run_start);
+                }
+            }
+            while (dst > dst0 && (dst[-1] == ' ' || dst[-1] == '\t')) --dst;
+            dest.commit(dst);
+            return dst > dst0;
+        }
     }
 
     const std::size_t start = dest.size();
@@ -550,49 +778,71 @@ bool append_stripped_inline_direct(std::string& dest, std::string_view line) {
             if (ch == ' ' || ch == '\t') return;
             started = true;
         }
-        dest.push_back(ch);
+        dest.push(ch);
     };
 
     if (first > 0) push_slice(line.substr(0, first));
     std::size_t pos = first;
-    while (pos < line.size()) {
+    while (pos < n) {
         const char c = line[pos];
-        if (c == '`') {
-            ++pos;
-            const auto end = std::min(line.find('`', pos), line.size());
-            push_slice(line.substr(pos, end - pos));
-            pos = end < line.size() ? end + 1 : end;
-        } else if (c == '[' || (c == '!' && pos + 1 < line.size() && line[pos + 1] == '[')) {
-            pos += c == '[' ? 1 : 2;
-            const auto end = std::min(line.find(']', pos), line.size());
-            push_slice(line.substr(pos, end - pos));
-            pos = end < line.size() ? end + 1 : end;
-            if (pos < line.size() && line[pos] == '(') {
-                int depth = 1;
+        switch (c) {
+            case '`': {
                 ++pos;
-                while (pos < line.size() && depth > 0) {
-                    if (line[pos] == '(') ++depth;
-                    else if (line[pos] == ')') --depth;
-                    ++pos;
-                }
+                const auto end = std::min(line.find('`', pos), n);
+                push_slice(line.substr(pos, end - pos));
+                pos = end < n ? end + 1 : end;
+                break;
             }
-        } else if (c == '*' || c == '_' || c == '~') {
-            ++pos;
-        } else if (c == '\\' && pos + 1 < line.size()) {
-            push_char(line[pos + 1]);
-            pos += 2;
-        } else {
-            const auto end = plain_inline_end<TextInlineSyntax>(line, pos + 1);
-            push_slice(line.substr(pos, end - pos));
-            pos = end;
-            continue;
+            case '!':
+                if (pos + 1 >= n || line[pos + 1] != '[') {
+                    const auto end = plain_inline_end<TextInlineSyntax>(line, pos + 1);
+                    push_slice(line.substr(pos, end - pos));
+                    pos = end;
+                    continue;
+                }
+                ++pos;
+                [[fallthrough]];
+            case '[': {
+                ++pos;
+                const auto end = std::min(line.find(']', pos), n);
+                push_slice(line.substr(pos, end - pos));
+                pos = end < n ? end + 1 : end;
+                if (pos < n && line[pos] == '(') {
+                    int depth = 1;
+                    ++pos;
+                    while (pos < n && depth > 0) {
+                        if (line[pos] == '(') ++depth;
+                        else if (line[pos] == ')') --depth;
+                        ++pos;
+                    }
+                }
+                break;
+            }
+            case '*':
+            case '_':
+            case '~':
+                ++pos;
+                break;
+            case '\\':
+                if (pos + 1 < n) {
+                    push_char(line[pos + 1]);
+                    pos += 2;
+                    break;
+                }
+                [[fallthrough]];
+            default: {
+                const auto end = plain_inline_end<TextInlineSyntax>(line, pos + 1);
+                push_slice(line.substr(pos, end - pos));
+                pos = end;
+                continue;
+            }
         }
         const auto end = plain_inline_end<TextInlineSyntax>(line, pos);
         if (end > pos) push_slice(line.substr(pos, end - pos));
         pos = end;
     }
 
-    while (dest.size() > start && (dest.back() == ' ' || dest.back() == '\t')) dest.pop_back();
+    dest.pop_trailing_space(start);
     return dest.size() > start;
 }
 
@@ -741,243 +991,255 @@ std::string render_safe_html(std::string_view markdown, HtmlRenderOptions opts) 
     std::size_t plain_count = 0;
     std::string pending_group;
     std::string para_buf;
-    auto flush_pending_group = [&]() {
-        if (!pending_group.empty()) {
-            html.append(pending_group);
-            pending_group.clear();
-            plain_count = 0;
-        }
-    };
-
-    static constexpr std::array<std::string_view, 7> kOpenH = {"", "<h1", "<h2", "<h3", "<h4", "<h5", "<h6"};
-    static constexpr std::array<std::string_view, 7> kCloseH = {"", "</h1>\n", "</h2>\n", "</h3>\n", "</h4>\n", "</h5>\n", "</h6>\n"};
-
-    while (cur.has_more()) {
-        std::string_view line = cur.line();
-        std::string_view trimmed = line;
-        while (!trimmed.empty() && (trimmed.front() == ' ' || trimmed.front() == '\t')) trimmed.remove_prefix(1);
-
-        if (trimmed.empty()) {
-            cur.advance();
-            continue;
-        }
-
-        ++blocks;
-
-        // Fenced code block
-        if (trimmed.starts_with("```") || trimmed.starts_with("~~~")) {
-            flush_pending_group();
-            char fc = trimmed[0];
-            std::size_t flen = 0;
-            while (flen < trimmed.size() && trimmed[flen] == fc) ++flen;
-            std::string_view lang = trimmed.substr(flen);
-            while (!lang.empty() && (lang.front() == ' ' || lang.front() == '\t')) lang.remove_prefix(1);
-            auto sp = lang.find(' ');
-            if (sp != std::string_view::npos) lang = lang.substr(0, sp);
-
-            if (!lang.empty()) {
-                html += "<pre><code class=\"language-";
-                append_html_escaped(html, lang);
-                html += "\">";
-            } else {
-                html += "<pre><code>";
+    {
+        MdOut out(html);
+        auto flush_pending_group = [&]() {
+            if (!pending_group.empty()) {
+                out.append(pending_group);
+                pending_group.clear();
+                plain_count = 0;
             }
-            cur.advance();
-            while (cur.has_more()) {
-                std::string_view cl = cur.line();
-                std::string_view ct = cl;
-                while (!ct.empty() && ct.front() == ' ') ct.remove_prefix(1);
-                if (ct.size() >= flen && ct[0] == fc) {
-                    std::size_t k = 0;
-                    while (k < ct.size() && ct[k] == fc) ++k;
-                    if (k >= flen) { cur.advance(); break; }
-                }
-                append_html_escaped(html, cl);
-                html.push_back('\n');
-                cur.advance();
-            }
-            html += "</code></pre>\n";
-            continue;
-        }
+        };
 
-        // Horizontal rule
-        if (trimmed == "---" || trimmed == "***" || trimmed == "___") {
-            flush_pending_group();
-            html += "<hr />\n";
-            cur.advance();
-            continue;
-        }
+        static constexpr std::array<std::string_view, 7> kOpenH = {"", "<h1", "<h2", "<h3", "<h4", "<h5", "<h6"};
+        static constexpr std::array<std::string_view, 7> kCloseH = {"", "</h1>\n", "</h2>\n", "</h3>\n", "</h4>\n", "</h5>\n", "</h6>\n"};
 
-        // ATX Heading
-        if (trimmed.front() == '#') {
-            int lvl = 0;
-            while (static_cast<std::size_t>(lvl) < trimmed.size() && lvl < 7 && trimmed[static_cast<std::size_t>(lvl)] == '#') ++lvl;
-            if (lvl >= 1 && lvl <= 6 && (static_cast<std::size_t>(lvl) == trimmed.size() || trimmed[static_cast<std::size_t>(lvl)] == ' ')) {
-                flush_pending_group();
-                std::string_view htext = trimmed.substr(static_cast<std::size_t>(lvl));
-                while (!htext.empty() && htext.front() == ' ') htext.remove_prefix(1);
-                while (!htext.empty() && htext.back() == '#') htext.remove_suffix(1);
-                while (!htext.empty() && htext.back() == ' ') htext.remove_suffix(1);
+        while (cur.has_more()) {
+            std::string_view line = cur.line();
+            std::string_view trimmed = line;
+            while (!trimmed.empty() && (trimmed.front() == ' ' || trimmed.front() == '\t')) trimmed.remove_prefix(1);
 
-                html.append(kOpenH[static_cast<std::size_t>(lvl)]);
-                if (opts.add_heading_ids) {
-                    const auto clean = strip_inline_markdown_to_text(htext, inline_scratch);
-                    make_slug_into(clean, slug_counts, slug_scratch);
-                    html.append(" id=\"", 5);
-                    append_html_escaped(html, slug_scratch);
-                    html.push_back('"');
-                }
-                html.push_back('>');
-                render_inlines(html, htext, opts);
-                html.append(kCloseH[static_cast<std::size_t>(lvl)]);
+            if (trimmed.empty()) {
                 cur.advance();
                 continue;
             }
-        }
 
-        // Blockquote
-        if (trimmed.front() == '>') {
-            flush_pending_group();
-            html += "<blockquote>\n";
-            while (cur.has_more()) {
-                std::string_view qt = cur.line();
-                while (!qt.empty() && qt.front() == ' ') qt.remove_prefix(1);
-                if (qt.empty() || qt.front() != '>') break;
-                qt.remove_prefix(1);
-                if (!qt.empty() && qt.front() == ' ') qt.remove_prefix(1);
-                html += "<p>";
-                render_inlines(html, qt, opts);
-                html += "</p>\n";
-                cur.advance();
-            }
-            html += "</blockquote>\n";
-            continue;
-        }
+            ++blocks;
+            const char c0 = trimmed[0];
 
-        // GFM Table
-        if (cur.has_next() && trimmed.find('|') != std::string_view::npos) {
-            const auto hdr_cells = split_table_cells(trimmed);
-            if (!hdr_cells.empty() && is_table_delimiter_row(cur.peek_next(), hdr_cells.size())) {
+            // Fenced code block
+            if ((c0 == '`' || c0 == '~') && (trimmed.starts_with("```") || trimmed.starts_with("~~~"))) {
                 flush_pending_group();
-                html += "<table><thead><tr>";
-                for (auto c : hdr_cells) {
-                    html += "<th>";
-                    render_inlines(html, c, opts);
-                    html += "</th>";
+                std::size_t flen = 0;
+                while (flen < trimmed.size() && trimmed[flen] == c0) ++flen;
+                std::string_view lang = trimmed.substr(flen);
+                while (!lang.empty() && (lang.front() == ' ' || lang.front() == '\t')) lang.remove_prefix(1);
+                auto sp = lang.find(' ');
+                if (sp != std::string_view::npos) lang = lang.substr(0, sp);
+
+                if (!lang.empty()) {
+                    out.append("<pre><code class=\"language-", 28);
+                    append_html_escaped(out, lang);
+                    out.append("\">", 2);
+                } else {
+                    out.append("<pre><code>", 11);
                 }
-                html += "</tr></thead><tbody>";
                 cur.advance();
-                cur.advance();
-                while (cur.has_more() && cur.line().find('|') != std::string_view::npos) {
-                    const auto rcells = split_table_cells(cur.line());
-                    html += "<tr>";
-                    for (std::size_t col = 0; col < hdr_cells.size(); ++col) {
-                        html += "<td>";
-                        if (col < rcells.size()) render_inlines(html, rcells[col], opts);
-                        html += "</td>";
+                while (cur.has_more()) {
+                    std::string_view cl = cur.line();
+                    std::string_view ct = cl;
+                    while (!ct.empty() && ct.front() == ' ') ct.remove_prefix(1);
+                    if (ct.size() >= flen && ct[0] == c0) {
+                        std::size_t k = 0;
+                        while (k < ct.size() && ct[k] == c0) ++k;
+                        if (k >= flen) { cur.advance(); break; }
                     }
-                    html += "</tr>";
+                    append_html_escaped(out, cl);
+                    out.push('\n');
                     cur.advance();
                 }
-                html += "</tbody></table>\n";
+                out.append("</code></pre>\n", 14);
                 continue;
             }
-        }
 
-        // Unordered list
-        if (trimmed.starts_with("- ") || trimmed.starts_with("* ") || trimmed.starts_with("+ ")) {
-            flush_pending_group();
-            html += "<ul>\n";
-            while (cur.has_more()) {
-                std::string_view lt = cur.line();
-                while (!lt.empty() && lt.front() == ' ') lt.remove_prefix(1);
-                if (!(lt.starts_with("- ") || lt.starts_with("* ") || lt.starts_with("+ "))) break;
-                lt.remove_prefix(2);
-                html += "<li>";
-                if (lt.starts_with("[ ] ")) {
-                    html += "<input type=\"checkbox\" disabled /> ";
-                    lt.remove_prefix(4);
-                } else if (lt.starts_with("[x] ") || lt.starts_with("[X] ")) {
-                    html += "<input type=\"checkbox\" checked disabled /> ";
-                    lt.remove_prefix(4);
+            // Horizontal rule
+            if (trimmed.size() == 3 && (trimmed == "---" || trimmed == "***" || trimmed == "___")) {
+                flush_pending_group();
+                out.append("<hr />\n", 7);
+                cur.advance();
+                continue;
+            }
+
+            // ATX Heading
+            if (c0 == '#') {
+                int lvl = 0;
+                while (static_cast<std::size_t>(lvl) < trimmed.size() && lvl < 7 && trimmed[static_cast<std::size_t>(lvl)] == '#') ++lvl;
+                if (lvl >= 1 && lvl <= 6 && (static_cast<std::size_t>(lvl) == trimmed.size() || trimmed[static_cast<std::size_t>(lvl)] == ' ')) {
+                    flush_pending_group();
+                    std::string_view htext = trimmed.substr(static_cast<std::size_t>(lvl));
+                    while (!htext.empty() && htext.front() == ' ') htext.remove_prefix(1);
+                    while (!htext.empty() && htext.back() == '#') htext.remove_suffix(1);
+                    while (!htext.empty() && htext.back() == ' ') htext.remove_suffix(1);
+
+                    out.append(kOpenH[static_cast<std::size_t>(lvl)]);
+                    if (opts.add_heading_ids) {
+                        const auto clean = strip_inline_markdown_to_text(htext, inline_scratch);
+                        out.append(" id=\"", 5);
+                        append_slug_out(out, clean, slug_counts, slug_scratch);
+                        out.push('"');
+                    }
+                    out.push('>');
+                    render_inlines(out, htext, opts);
+                    out.append(kCloseH[static_cast<std::size_t>(lvl)]);
+                    cur.advance();
+                    continue;
                 }
-                render_inlines(html, lt, opts);
-                html += "</li>\n";
-                cur.advance();
             }
-            html += "</ul>\n";
-            continue;
-        }
 
-        // Ordered list
-        auto is_ordered_item = [](std::string_view s, std::string_view& rest) noexcept -> bool {
-            std::size_t d = 0;
-            while (d < s.size() && s[d] >= '0' && s[d] <= '9') ++d;
-            if (d > 0 && d + 1 < s.size() && s[d] == '.' && s[d + 1] == ' ') {
-                rest = s.substr(d + 2);
-                return true;
+            // Blockquote
+            if (c0 == '>') {
+                flush_pending_group();
+                out.append("<blockquote>\n", 13);
+                while (cur.has_more()) {
+                    std::string_view qt = cur.line();
+                    while (!qt.empty() && qt.front() == ' ') qt.remove_prefix(1);
+                    if (qt.empty() || qt.front() != '>') break;
+                    qt.remove_prefix(1);
+                    if (!qt.empty() && qt.front() == ' ') qt.remove_prefix(1);
+                    out.append("<p>", 3);
+                    render_inlines(out, qt, opts);
+                    out.append("</p>\n", 5);
+                    cur.advance();
+                }
+                out.append("</blockquote>\n", 14);
+                continue;
             }
-            return false;
-        };
-        std::string_view ol_rest;
-        if (is_ordered_item(trimmed, ol_rest)) {
-            flush_pending_group();
-            html += "<ol>\n";
+
+            // GFM Table
+            if (cur.has_next() && trimmed.find('|') != std::string_view::npos) {
+                const auto hdr_cells = split_table_cells(trimmed);
+                if (!hdr_cells.empty() && is_table_delimiter_row(cur.peek_next(), hdr_cells.size())) {
+                    flush_pending_group();
+                    out.append("<table><thead><tr>", 18);
+                    for (auto c : hdr_cells) {
+                        out.append("<th>", 4);
+                        render_inlines(out, c, opts);
+                        out.append("</th>", 5);
+                    }
+                    out.append("</tr></thead><tbody>", 20);
+                    cur.advance();
+                    cur.advance();
+                    while (cur.has_more() && cur.line().find('|') != std::string_view::npos) {
+                        const auto rcells = split_table_cells(cur.line());
+                        out.append("<tr>", 4);
+                        for (std::size_t col = 0; col < hdr_cells.size(); ++col) {
+                            out.append("<td>", 4);
+                            if (col < rcells.size()) render_inlines(out, rcells[col], opts);
+                            out.append("</td>", 5);
+                        }
+                        out.append("</tr>", 5);
+                        cur.advance();
+                    }
+                    out.append("</tbody></table>\n", 17);
+                    continue;
+                }
+            }
+
+            // Unordered list
+            if ((c0 == '-' || c0 == '*' || c0 == '+') && trimmed.size() >= 2 && trimmed[1] == ' ') {
+                flush_pending_group();
+                out.append("<ul>\n", 5);
+                while (cur.has_more()) {
+                    std::string_view lt = cur.line();
+                    while (!lt.empty() && lt.front() == ' ') lt.remove_prefix(1);
+                    if (lt.size() < 2 || lt[1] != ' ' || (lt[0] != '-' && lt[0] != '*' && lt[0] != '+')) break;
+                    lt.remove_prefix(2);
+                    out.append("<li>", 4);
+                    if (lt.starts_with("[ ] ")) {
+                        out.append("<input type=\"checkbox\" disabled /> ", 35);
+                        lt.remove_prefix(4);
+                    } else if (lt.starts_with("[x] ") || lt.starts_with("[X] ")) {
+                        out.append("<input type=\"checkbox\" checked disabled /> ", 43);
+                        lt.remove_prefix(4);
+                    }
+                    render_inlines(out, lt, opts);
+                    out.append("</li>\n", 6);
+                    cur.advance();
+                }
+                out.append("</ul>\n", 6);
+                continue;
+            }
+
+            // Ordered list
+            auto is_ordered_item = [](std::string_view s, std::string_view& rest) noexcept -> bool {
+                if (s.empty() || s[0] < '0' || s[0] > '9') return false;
+                std::size_t d = 1;
+                while (d < s.size() && s[d] >= '0' && s[d] <= '9') ++d;
+                if (d + 1 < s.size() && s[d] == '.' && s[d + 1] == ' ') {
+                    rest = s.substr(d + 2);
+                    return true;
+                }
+                return false;
+            };
+            std::string_view ol_rest;
+            if (c0 >= '0' && c0 <= '9' && is_ordered_item(trimmed, ol_rest)) {
+                flush_pending_group();
+                out.append("<ol>\n", 5);
+                while (cur.has_more()) {
+                    std::string_view lt = cur.line();
+                    while (!lt.empty() && lt.front() == ' ') lt.remove_prefix(1);
+                    std::string_view item_text;
+                    if (!is_ordered_item(lt, item_text)) break;
+                    out.append("<li>", 4);
+                    render_inlines(out, item_text, opts);
+                    out.append("</li>\n", 6);
+                    cur.advance();
+                }
+                out.append("</ol>\n", 6);
+                continue;
+            }
+
+            // Paragraph (raw HTML tags in markdown are escaped via render_inlines!)
+            const bool may_group = group_prose && blocks > group_size;
+            if (may_group) {
+                para_buf.clear();
+                out.retarget(para_buf);
+            }
+            out.append("<p>", 3);
+            const auto text_start = may_group ? out.size() : 0uz;
+            bool first_p = true;
             while (cur.has_more()) {
-                std::string_view lt = cur.line();
-                while (!lt.empty() && lt.front() == ' ') lt.remove_prefix(1);
-                std::string_view item_text;
-                if (!is_ordered_item(lt, item_text)) break;
-                html += "<li>";
-                render_inlines(html, item_text, opts);
-                html += "</li>\n";
+                std::string_view pt = cur.line();
+                while (!pt.empty() && pt.front() == ' ') pt.remove_prefix(1);
+                if (pt.empty()) break;
+                const char pc0 = pt[0];
+                if (pc0 == '#' || pc0 == '>' ||
+                    ((pc0 == '`' || pc0 == '~') && (pt.starts_with("```") || pt.starts_with("~~~"))) ||
+                    ((pc0 == '-' || pc0 == '*' || pc0 == '+') && pt.size() >= 2 && pt[1] == ' ')) {
+                    break;
+                }
+                if (!first_p) out.push('\n');
+                first_p = false;
+                render_inlines(out, pt, opts);
                 cur.advance();
             }
-            html += "</ol>\n";
-            continue;
-        }
-
-        // Paragraph (raw HTML tags in markdown are escaped via render_inlines!)
-        const bool may_group = group_prose && blocks > group_size;
-        std::string& target = may_group ? para_buf : html;
-        if (may_group) para_buf.clear();
-        target += "<p>";
-        const auto text_start = target.size();
-        bool first_p = true;
-        while (cur.has_more()) {
-            std::string_view pt = cur.line();
-            while (!pt.empty() && pt.front() == ' ') pt.remove_prefix(1);
-            if (pt.empty() || pt.front() == '#' || pt.front() == '>' ||
-                pt.starts_with("```") || pt.starts_with("~~~") ||
-                pt.starts_with("- ") || pt.starts_with("* ") || pt.starts_with("+ ")) {
-                break;
-            }
-            if (!first_p) target.push_back('\n');
-            first_p = false;
-            render_inlines(target, pt, opts);
-            cur.advance();
-        }
-        // Any literal '<' emitted inside this paragraph came from the inline
-        // renderer. Keep links, code, emphasized text and media outside groups.
-        const bool plain = may_group && target.find('<', text_start) == std::string::npos;
-        target += "</p>\n";
-        if (may_group) {
-            if (plain) {
-                pending_group.append(para_buf);
-                if (++plain_count == group_size) {
-                    html += "<div class=\"article-prose-group\">";
-                    html.append(pending_group);
-                    html += "</div>";
-                    pending_group.clear();
-                    plain_count = 0;
+            if (may_group) {
+                out.flush();
+                // Any literal '<' emitted inside this paragraph came from the inline
+                // renderer. Keep links, code, emphasized text and media outside groups.
+                const bool plain = para_buf.find('<', text_start) == std::string::npos;
+                para_buf.append("</p>\n", 5);
+                out.retarget(html);
+                if (plain) {
+                    pending_group.append(para_buf);
+                    if (++plain_count == group_size) {
+                        out.append("<div class=\"article-prose-group\">", 33);
+                        out.append(pending_group);
+                        out.append("</div>", 6);
+                        pending_group.clear();
+                        plain_count = 0;
+                    }
+                } else {
+                    flush_pending_group();
+                    out.append(para_buf);
                 }
             } else {
-                flush_pending_group();
-                html.append(para_buf);
+                out.append("</p>\n", 5);
             }
         }
+        flush_pending_group();
+        out.flush();
     }
-    flush_pending_group();
     return html;
 }
 
@@ -989,7 +1251,7 @@ template <bool summary_only>
 ExtractedSearchDocument extract_text(std::string_view markdown) {
     ExtractedSearchDocument doc{};
     if constexpr (summary_only) doc.body_text.reserve(std::min(markdown.size(), kSummaryLookahead));
-    else doc.body_text.reserve(markdown.size());
+    else doc.body_text.reserve(markdown.size() + 16);
     const auto append = [](std::string& dest, std::string_view text) {
         if constexpr (summary_only) {
             dest.append(text.substr(0, kSummaryLookahead - dest.size()));
@@ -1001,81 +1263,129 @@ ExtractedSearchDocument extract_text(std::string_view markdown) {
     bool in_fence = false;
     char fence_char = 0;
     std::size_t fence_len = 0;
+    std::size_t fence_body_start = 0;
+    bool fence_has_cr = false;
     std::string cur_code;
     std::string inline_scratch;
+    const std::size_t struct_hint = std::min<std::size_t>(std::max<std::size_t>(markdown.size() / 256, 8uz), 64uz);
 
-    std::size_t pos = 0;
-    while (pos <= markdown.size()) {
-        std::size_t nl = markdown.find('\n', pos);
-        std::size_t end = (nl == std::string_view::npos) ? markdown.size() : nl;
-        std::string_view line = markdown.substr(pos, end - pos);
-        if (!line.empty() && line.back() == '\r') line.remove_suffix(1);
+    {
+        MdOut body_out(doc.body_text);
+        std::size_t pos = 0;
+        const std::size_t n = markdown.size();
+        while (pos <= n) {
+            std::size_t nl = markdown.find('\n', pos);
+            std::size_t end = (nl == std::string_view::npos) ? n : nl;
+            const bool has_cr = (end > pos && markdown[end - 1] == '\r');
+            std::string_view line = markdown.substr(pos, end - pos - (has_cr ? 1uz : 0uz));
 
-        std::string_view trimmed = line;
-        while (!trimmed.empty() && (trimmed.front() == ' ' || trimmed.front() == '\t')) trimmed.remove_prefix(1);
+            std::string_view trimmed = line;
+            while (!trimmed.empty() && (trimmed.front() == ' ' || trimmed.front() == '\t')) trimmed.remove_prefix(1);
 
-        if (in_fence) {
-            if (trimmed.size() >= fence_len && trimmed[0] == fence_char) {
-                std::size_t k = 0;
-                while (k < trimmed.size() && trimmed[k] == fence_char) ++k;
-                if (k >= fence_len) {
-                    in_fence = false;
-                    if (!cur_code.empty()) {
-                        append(doc.body_text, cur_code);
-                        append(doc.body_text, "\n");
-                        if constexpr (!summary_only) doc.code_blocks.push_back(std::move(cur_code));
-                        cur_code.clear();
+            if (in_fence) {
+                if (trimmed.size() >= fence_len && trimmed[0] == fence_char) {
+                    std::size_t k = 0;
+                    while (k < trimmed.size() && trimmed[k] == fence_char) ++k;
+                    if (k >= fence_len) {
+                        in_fence = false;
+                        if (!fence_has_cr && pos > fence_body_start) {
+                            const std::string_view code_sv = markdown.substr(fence_body_start, pos - fence_body_start);
+                            if constexpr (summary_only) {
+                                append(doc.body_text, code_sv);
+                                append(doc.body_text, "\n");
+                            } else {
+                                body_out.append(code_sv);
+                                body_out.push('\n');
+                                if (doc.code_blocks.empty()) doc.code_blocks.reserve(struct_hint);
+                                doc.code_blocks.emplace_back(code_sv);
+                            }
+                        } else if (fence_has_cr && pos > fence_body_start) {
+                            // CRLF inside fence: strip '\r' line-by-line preserving exact parity
+                            cur_code.clear();
+                            std::size_t cp = fence_body_start;
+                            while (cp < pos) {
+                                std::size_t cnl = markdown.find('\n', cp);
+                                std::size_t cend = (cnl == std::string_view::npos || cnl >= pos) ? pos : cnl;
+                                std::string_view cline = markdown.substr(cp, cend - cp);
+                                if (!cline.empty() && cline.back() == '\r') cline.remove_suffix(1);
+                                cur_code.append(cline);
+                                cur_code.push_back('\n');
+                                if constexpr (summary_only) {
+                                    if (cur_code.size() >= kSummaryLookahead) break;
+                                }
+                                if (cnl == std::string_view::npos || cnl >= pos) break;
+                                cp = cnl + 1;
+                            }
+                            if (!cur_code.empty()) {
+                                if constexpr (summary_only) {
+                                    append(doc.body_text, cur_code);
+                                    append(doc.body_text, "\n");
+                                } else {
+                                    body_out.append(cur_code);
+                                    body_out.push('\n');
+                                    if (doc.code_blocks.empty()) doc.code_blocks.reserve(struct_hint);
+                                    doc.code_blocks.push_back(std::move(cur_code));
+                                }
+                                cur_code.clear();
+                            }
+                        }
+                        if (summary_only && doc.body_text.size() == kSummaryLookahead) break;
+                        if (nl == std::string_view::npos) break;
+                        pos = nl + 1;
+                        continue;
                     }
-                    if (summary_only && doc.body_text.size() == kSummaryLookahead) break;
-                    if (nl == std::string_view::npos) break;
-                    pos = nl + 1;
-                    continue;
+                }
+                // Don't publish any of the fenced text until a closing fence.
+                if (has_cr) fence_has_cr = true;
+            } else if (!trimmed.empty()) {
+                const char c0 = trimmed[0];
+                if ((c0 == '`' || c0 == '~') && (trimmed.starts_with("```") || trimmed.starts_with("~~~"))) {
+                    in_fence = true;
+                    fence_char = c0;
+                    fence_len = 0;
+                    while (fence_len < trimmed.size() && trimmed[fence_len] == fence_char) ++fence_len;
+                    fence_body_start = (nl == std::string_view::npos) ? n : (nl + 1);
+                    fence_has_cr = false;
+                } else if (c0 == '#') {
+                    int lvl = 0;
+                    while (static_cast<std::size_t>(lvl) < trimmed.size() && lvl < 7 && trimmed[static_cast<std::size_t>(lvl)] == '#') ++lvl;
+                    std::string_view hsub = trimmed.substr(static_cast<std::size_t>(lvl));
+                    if constexpr (summary_only) {
+                        const auto clean = strip_inline_markdown_to_text(hsub, inline_scratch);
+                        if (!clean.empty()) {
+                            append(doc.body_text, clean);
+                            append(doc.body_text, "\n");
+                        }
+                    } else {
+                        const std::size_t hstart = body_out.size();
+                        if (append_stripped_inline_out(body_out, hsub)) {
+                            if (doc.headings.empty()) doc.headings.reserve(struct_hint);
+                            body_out.emplace_slice_to(doc.headings, hstart);
+                            body_out.push('\n');
+                        }
+                    }
+                } else {
+                    if (c0 == '>') trimmed.remove_prefix(1);
+                    else if ((c0 == '-' || c0 == '*' || c0 == '+') && trimmed.size() >= 2 && trimmed[1] == ' ') trimmed.remove_prefix(2);
+                    if constexpr (summary_only) {
+                        const auto clean = strip_inline_markdown_to_text(trimmed, inline_scratch);
+                        if (!clean.empty()) {
+                            append(doc.body_text, clean);
+                            append(doc.body_text, "\n");
+                        }
+                    } else {
+                        if (append_stripped_inline_out(body_out, trimmed)) {
+                            body_out.push('\n');
+                        }
+                    }
                 }
             }
-            // Don't publish any of the fenced text until a closing fence.
-            append(cur_code, line);
-            append(cur_code, "\n");
-        } else if (trimmed.starts_with("```") || trimmed.starts_with("~~~")) {
-            in_fence = true;
-            fence_char = trimmed[0];
-            fence_len = 0;
-            while (fence_len < trimmed.size() && trimmed[fence_len] == fence_char) ++fence_len;
-        } else if (!trimmed.empty() && trimmed.front() == '#') {
-            int lvl = 0;
-            while (static_cast<std::size_t>(lvl) < trimmed.size() && lvl < 7 && trimmed[static_cast<std::size_t>(lvl)] == '#') ++lvl;
-            std::string_view hsub = trimmed.substr(static_cast<std::size_t>(lvl));
-            if constexpr (summary_only) {
-                const auto clean = strip_inline_markdown_to_text(hsub, inline_scratch);
-                if (!clean.empty()) {
-                    append(doc.body_text, clean);
-                    append(doc.body_text, "\n");
-                }
-            } else {
-                const std::size_t hstart = doc.body_text.size();
-                if (append_stripped_inline_direct(doc.body_text, hsub)) {
-                    doc.headings.emplace_back(doc.body_text.data() + hstart, doc.body_text.size() - hstart);
-                    doc.body_text.push_back('\n');
-                }
-            }
-        } else if (!trimmed.empty()) {
-            if (trimmed.front() == '>') trimmed.remove_prefix(1);
-            else if (trimmed.starts_with("- ") || trimmed.starts_with("* ") || trimmed.starts_with("+ ")) trimmed.remove_prefix(2);
-            if constexpr (summary_only) {
-                const auto clean = strip_inline_markdown_to_text(trimmed, inline_scratch);
-                if (!clean.empty()) {
-                    append(doc.body_text, clean);
-                    append(doc.body_text, "\n");
-                }
-            } else {
-                if (append_stripped_inline_direct(doc.body_text, trimmed)) {
-                    doc.body_text.push_back('\n');
-                }
-            }
-        }
 
-        if (summary_only && doc.body_text.size() == kSummaryLookahead) break;
-        if (nl == std::string_view::npos) break;
-        pos = nl + 1;
+            if (summary_only && doc.body_text.size() == kSummaryLookahead) break;
+            if (nl == std::string_view::npos) break;
+            pos = nl + 1;
+        }
+        body_out.flush();
     }
     return doc;
 }

@@ -217,6 +217,23 @@ void test_low_level_primitives_and_crypto() {
         for (int i = 0; i < 20; ++i) dup_json += std::format("\"k{}\":{},", i, i);
         dup_json += "\"k5\":999}";
         check(!json::parse(dup_json).has_value(), "JSON rejects duplicate key in >=16-key object");
+
+        // >16 KiB JsonOut chunk-boundary stress (ints, floats, escapes crossing 8 KiB buffer edge + nested >=16-key objects)
+        json::Object big_obj;
+        for (int i = 0; i < 320; ++i) {
+            json::Object inner;
+            for (int j = 0; j < 20; ++j) {
+                inner.emplace_back(std::format("n{}", j), json::Value(static_cast<std::int64_t>(i * 1000 + j) * -123456789LL));
+            }
+            inner.emplace_back("fp", json::Value(3.141592653589793 * (i + 1)));
+            inner.emplace_back("esc", json::Value(std::format("line-{}\n\"quoted\"\\\x07", i)));
+            big_obj.emplace_back(std::format("entry_{:03d}", i), json::Value(std::move(inner)));
+        }
+        const std::string big_text = json::stringify(json::Value(std::move(big_obj)));
+        check(big_text.size() > 64 * 1024, "Large JSON stringify crosses multiple 8 KiB JsonOut chunks");
+        const auto big_rt = json::parse(big_text);
+        check(big_rt.has_value() && big_rt->is_object() && big_rt->as_object().size() == 320,
+              "Large nested JSON roundtrips cleanly across 8 KiB chunk boundaries");
     }
 
     // Hardware CRC-32 (RFC 1952 "123456789" -> 0xCBF43926 + bitwise reference parity across 4-way stripe boundaries!)
