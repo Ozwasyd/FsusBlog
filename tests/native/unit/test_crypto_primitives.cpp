@@ -255,6 +255,16 @@ void test_low_level_primitives_and_crypto() {
             check(via_quote == via_stringify && via_append == "prefix:" + via_stringify,
                   "Direct JSON quote_string/append_quoted_string matches stringify byte-for-byte");
         }
+
+        // Out-of-range/non-finite doubles in Value::as_i64 return fallback cleanly without float-to-int UB.
+        const auto huge_doc = json::parse(R"({"big":1e300,"neg":-1e300,"ok":42.0})");
+        check(huge_doc.has_value() &&
+              huge_doc->i64_or("big", -7) == -7 &&
+              huge_doc->i64_or("neg", -9) == -9 &&
+              huge_doc->i64_or("ok", -1) == 42 &&
+              json::Value(std::numeric_limits<double>::quiet_NaN()).as_i64(-3) == -3 &&
+              json::Value(std::numeric_limits<double>::infinity()).as_i64(-5) == -5,
+              "JSON Value::as_i64 guards non-finite and out-of-range doubles cleanly");
     }
 
     // Hardware CRC-32 (RFC 1952 "123456789" -> 0xCBF43926 + bitwise reference parity across 4-way stripe boundaries!)

@@ -397,7 +397,12 @@ std::string_view strip_inline_markdown_to_text(std::string_view line, std::strin
     return trim_inline_text(scratch);
 }
 
-void render_inlines(MdOut& out, std::string_view line, const HtmlRenderOptions& opts, bool* saw_math = nullptr) {
+void render_inlines(MdOut& out, std::string_view line, const HtmlRenderOptions& opts, bool* saw_math = nullptr, int depth = 0) {
+    constexpr int kMaxInlineDepth = 32;
+    if (depth >= kMaxInlineDepth) {
+        append_html_escaped(out, line);
+        return;
+    }
     std::size_t i = 0;
     const std::size_t n = line.size();
     // Avoid O(N^2) rescans on unmatched delimiters in adversarial lines
@@ -497,7 +502,7 @@ void render_inlines(MdOut& out, std::string_view line, const HtmlRenderOptions& 
                                     out.append("<a href=\"", 9);
                                     append_html_escaped(out, url);
                                     out.append("\" rel=\"noopener noreferrer\">", 28);
-                                    render_inlines(out, label, opts, saw_math);
+                                    render_inlines(out, label, opts, saw_math, depth + 1);
                                     out.append("</a>", 4);
                                 }
                             } else {
@@ -519,7 +524,7 @@ void render_inlines(MdOut& out, std::string_view line, const HtmlRenderOptions& 
                         auto close = line.find(d, i + 2);
                         if (close != std::string_view::npos && close > i + 2) {
                             out.append("<strong>", 8);
-                            render_inlines(out, line.substr(i + 2, close - (i + 2)), opts, saw_math);
+                            render_inlines(out, line.substr(i + 2, close - (i + 2)), opts, saw_math, depth + 1);
                             out.append("</strong>", 9);
                             i = close + 2;
                             continue;
@@ -532,7 +537,7 @@ void render_inlines(MdOut& out, std::string_view line, const HtmlRenderOptions& 
                     auto close = line.find(ch, i + 1);
                     if (close != std::string_view::npos && close > i + 1) {
                         out.append("<em>", 4);
-                        render_inlines(out, line.substr(i + 1, close - (i + 1)), opts, saw_math);
+                        render_inlines(out, line.substr(i + 1, close - (i + 1)), opts, saw_math, depth + 1);
                         out.append("</em>", 5);
                         i = close + 1;
                         continue;
@@ -547,7 +552,7 @@ void render_inlines(MdOut& out, std::string_view line, const HtmlRenderOptions& 
                         auto close = line.find("~~", i + 2);
                         if (close != std::string_view::npos && close > i + 2) {
                             out.append("<del>", 5);
-                            render_inlines(out, line.substr(i + 2, close - (i + 2)), opts, saw_math);
+                            render_inlines(out, line.substr(i + 2, close - (i + 2)), opts, saw_math, depth + 1);
                             out.append("</del>", 6);
                             i = close + 2;
                             continue;
@@ -991,6 +996,17 @@ std::string render_safe_html(std::string_view markdown, HtmlRenderOptions opts) 
     std::size_t plain_count = 0;
     std::string pending_group;
     std::string para_buf;
+    auto trim_leading_ws = [](std::string_view s) noexcept -> std::string_view {
+        while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.remove_prefix(1);
+        return s;
+    };
+    auto is_atx_heading_line = [](std::string_view trimmed) noexcept -> bool {
+        if (trimmed.empty() || trimmed[0] != '#') return false;
+        std::size_t lvl = 0;
+        while (lvl < trimmed.size() && lvl < 7 && trimmed[lvl] == '#') ++lvl;
+        return lvl >= 1 && lvl <= 6 && (lvl == trimmed.size() || trimmed[lvl] == ' ');
+    };
+
     {
         MdOut out(html);
         auto flush_pending_group = [&]() {
@@ -1006,8 +1022,7 @@ std::string render_safe_html(std::string_view markdown, HtmlRenderOptions opts) 
 
         while (cur.has_more()) {
             std::string_view line = cur.line();
-            std::string_view trimmed = line;
-            while (!trimmed.empty() && (trimmed.front() == ' ' || trimmed.front() == '\t')) trimmed.remove_prefix(1);
+            std::string_view trimmed = trim_leading_ws(line);
 
             if (trimmed.empty()) {
                 cur.advance();
@@ -1037,8 +1052,7 @@ std::string render_safe_html(std::string_view markdown, HtmlRenderOptions opts) 
                 cur.advance();
                 while (cur.has_more()) {
                     std::string_view cl = cur.line();
-                    std::string_view ct = cl;
-                    while (!ct.empty() && ct.front() == ' ') ct.remove_prefix(1);
+                    std::string_view ct = trim_leading_ws(cl);
                     if (ct.size() >= flen && ct[0] == c0) {
                         std::size_t k = 0;
                         while (k < ct.size() && ct[k] == c0) ++k;
@@ -1091,8 +1105,7 @@ std::string render_safe_html(std::string_view markdown, HtmlRenderOptions opts) 
                 flush_pending_group();
                 out.append("<blockquote>\n", 13);
                 while (cur.has_more()) {
-                    std::string_view qt = cur.line();
-                    while (!qt.empty() && qt.front() == ' ') qt.remove_prefix(1);
+                    std::string_view qt = trim_leading_ws(cur.line());
                     if (qt.empty() || qt.front() != '>') break;
                     qt.remove_prefix(1);
                     if (!qt.empty() && qt.front() == ' ') qt.remove_prefix(1);
@@ -1140,8 +1153,7 @@ std::string render_safe_html(std::string_view markdown, HtmlRenderOptions opts) 
                 flush_pending_group();
                 out.append("<ul>\n", 5);
                 while (cur.has_more()) {
-                    std::string_view lt = cur.line();
-                    while (!lt.empty() && lt.front() == ' ') lt.remove_prefix(1);
+                    std::string_view lt = trim_leading_ws(cur.line());
                     if (lt.size() < 2 || lt[1] != ' ' || (lt[0] != '-' && lt[0] != '*' && lt[0] != '+')) break;
                     lt.remove_prefix(2);
                     out.append("<li>", 4);
@@ -1176,8 +1188,7 @@ std::string render_safe_html(std::string_view markdown, HtmlRenderOptions opts) 
                 flush_pending_group();
                 out.append("<ol>\n", 5);
                 while (cur.has_more()) {
-                    std::string_view lt = cur.line();
-                    while (!lt.empty() && lt.front() == ' ') lt.remove_prefix(1);
+                    std::string_view lt = trim_leading_ws(cur.line());
                     std::string_view item_text;
                     if (!is_ordered_item(lt, item_text)) break;
                     out.append("<li>", 4);
@@ -1199,16 +1210,17 @@ std::string render_safe_html(std::string_view markdown, HtmlRenderOptions opts) 
             const auto text_start = may_group ? out.size() : 0uz;
             bool first_p = true;
             while (cur.has_more()) {
-                std::string_view pt = cur.line();
-                while (!pt.empty() && pt.front() == ' ') pt.remove_prefix(1);
-                if (pt.empty()) break;
-                const char pc0 = pt[0];
-                if (pc0 == '#' || pc0 == '>' ||
-                    ((pc0 == '`' || pc0 == '~') && (pt.starts_with("```") || pt.starts_with("~~~"))) ||
-                    ((pc0 == '-' || pc0 == '*' || pc0 == '+') && pt.size() >= 2 && pt[1] == ' ')) {
-                    break;
+                std::string_view pt = trim_leading_ws(cur.line());
+                if (!first_p) {
+                    if (pt.empty()) break;
+                    const char pc0 = pt[0];
+                    if ((pc0 == '#' && is_atx_heading_line(pt)) || pc0 == '>' ||
+                        ((pc0 == '`' || pc0 == '~') && (pt.starts_with("```") || pt.starts_with("~~~"))) ||
+                        ((pc0 == '-' || pc0 == '*' || pc0 == '+') && pt.size() >= 2 && pt[1] == ' ')) {
+                        break;
+                    }
+                    out.push('\n');
                 }
-                if (!first_p) out.push('\n');
                 first_p = false;
                 render_inlines(out, pt, opts);
                 cur.advance();

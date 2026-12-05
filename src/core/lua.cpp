@@ -2154,6 +2154,23 @@ std::vector<LuaVal> invoke_lua(const LuaVal& callee, std::span<const LuaVal> arg
     return ld - std::floor(ld / rd) * rd;
 }
 
+[[nodiscard]] inline std::int64_t lua_to_i64_exact(double d) {
+    if (!std::isfinite(d) || d < -9223372036854775808.0 || d >= 9223372036854775808.0 || std::trunc(d) != d) [[unlikely]] {
+        throw LuaError("number has no integer representation");
+    }
+    return static_cast<std::int64_t>(d);
+}
+
+[[nodiscard]] inline std::int64_t clamp_lua_str_index(double d, std::int64_t lim_lo, std::int64_t lim_hi) noexcept {
+    if (!std::isfinite(d)) {
+        if (std::isnan(d)) return 0;
+        return d < 0.0 ? lim_lo : lim_hi;
+    }
+    if (d <= static_cast<double>(lim_lo)) return lim_lo;
+    if (d >= static_cast<double>(lim_hi)) return lim_hi;
+    return static_cast<std::int64_t>(d);
+}
+
 LuaVal table_get_sv(const LuaVal& obj, std::string_view key, LuaLimits& lim, LuaGlobals& globals) {
     if (obj.is_table()) [[likely]] {
         const auto& t = *obj.as_table_unchecked();
@@ -2624,27 +2641,47 @@ std::vector<LuaVal> vm_execute(
             VM_DISPATCH();
         }
         VM_CASE(BAnd) {
-            regs[ins.a].set_num(static_cast<double>(static_cast<std::int64_t>(regs[ins.b].as_num()) & static_cast<std::int64_t>(regs[ins.c].as_num())));
+            const auto lu = static_cast<std::uint64_t>(lua_to_i64_exact(regs[ins.b].as_num()));
+            const auto ru = static_cast<std::uint64_t>(lua_to_i64_exact(regs[ins.c].as_num()));
+            regs[ins.a].set_num(static_cast<double>(static_cast<std::int64_t>(lu & ru)));
             VM_DISPATCH();
         }
         VM_CASE(BOr) {
-            regs[ins.a].set_num(static_cast<double>(static_cast<std::int64_t>(regs[ins.b].as_num()) | static_cast<std::int64_t>(regs[ins.c].as_num())));
+            const auto lu = static_cast<std::uint64_t>(lua_to_i64_exact(regs[ins.b].as_num()));
+            const auto ru = static_cast<std::uint64_t>(lua_to_i64_exact(regs[ins.c].as_num()));
+            regs[ins.a].set_num(static_cast<double>(static_cast<std::int64_t>(lu | ru)));
             VM_DISPATCH();
         }
         VM_CASE(BXor) {
-            regs[ins.a].set_num(static_cast<double>(static_cast<std::int64_t>(regs[ins.b].as_num()) ^ static_cast<std::int64_t>(regs[ins.c].as_num())));
+            const auto lu = static_cast<std::uint64_t>(lua_to_i64_exact(regs[ins.b].as_num()));
+            const auto ru = static_cast<std::uint64_t>(lua_to_i64_exact(regs[ins.c].as_num()));
+            regs[ins.a].set_num(static_cast<double>(static_cast<std::int64_t>(lu ^ ru)));
             VM_DISPATCH();
         }
         VM_CASE(Shl) {
-            auto li = static_cast<std::int64_t>(regs[ins.b].as_num());
-            auto ri = static_cast<std::int64_t>(regs[ins.c].as_num());
-            regs[ins.a].set_num(static_cast<double>(li << (ri & 63)));
+            const auto lu = static_cast<std::uint64_t>(lua_to_i64_exact(regs[ins.b].as_num()));
+            const std::int64_t ri = lua_to_i64_exact(regs[ins.c].as_num());
+            std::uint64_t res = 0;
+            if (ri >= 0) {
+                res = (ri >= 64) ? 0ULL : (lu << static_cast<unsigned>(ri));
+            } else {
+                const std::uint64_t sh = 0ULL - static_cast<std::uint64_t>(ri);
+                res = (sh >= 64) ? 0ULL : (lu >> static_cast<unsigned>(sh));
+            }
+            regs[ins.a].set_num(static_cast<double>(static_cast<std::int64_t>(res)));
             VM_DISPATCH();
         }
         VM_CASE(Shr) {
-            auto li = static_cast<std::int64_t>(regs[ins.b].as_num());
-            auto ri = static_cast<std::int64_t>(regs[ins.c].as_num());
-            regs[ins.a].set_num(static_cast<double>(static_cast<std::uint64_t>(li) >> (ri & 63)));
+            const auto lu = static_cast<std::uint64_t>(lua_to_i64_exact(regs[ins.b].as_num()));
+            const std::int64_t ri = lua_to_i64_exact(regs[ins.c].as_num());
+            std::uint64_t res = 0;
+            if (ri >= 0) {
+                res = (ri >= 64) ? 0ULL : (lu >> static_cast<unsigned>(ri));
+            } else {
+                const std::uint64_t sh = 0ULL - static_cast<std::uint64_t>(ri);
+                res = (sh >= 64) ? 0ULL : (lu << static_cast<unsigned>(sh));
+            }
+            regs[ins.a].set_num(static_cast<double>(static_cast<std::int64_t>(res)));
             VM_DISPATCH();
         }
         VM_CASE(Concat) {
@@ -2694,7 +2731,8 @@ std::vector<LuaVal> vm_execute(
             VM_DISPATCH();
         }
         VM_CASE(BNot) {
-            regs[ins.a].set_num(static_cast<double>(~static_cast<std::int64_t>(regs[ins.b].as_num())));
+            const auto vu = static_cast<std::uint64_t>(lua_to_i64_exact(regs[ins.b].as_num()));
+            regs[ins.a].set_num(static_cast<double>(static_cast<std::int64_t>(~vu)));
             VM_DISPATCH();
         }
         VM_CASE(Len) {
@@ -3179,13 +3217,15 @@ LuaTable build_sandbox_stdlib() {
     str_lib->rawset_sv("sub", make_native([](LuaLimits&, LuaGlobals& gl, std::span<const LuaVal> a) -> std::vector<LuaVal> {
         if (a.size() < 2) return {LuaVal{&kStrEmpty}};
         std::string s = a[0].to_str();
-        int len = static_cast<int>(s.size());
-        int i = static_cast<int>(a[1].as_num());
-        int j = (a.size() >= 3 && !a[2].is_nil()) ? static_cast<int>(a[2].as_num()) : len;
+        const auto len = static_cast<std::int64_t>(s.size());
+        std::int64_t i = clamp_lua_str_index(a[1].as_num(), -(len + 1), len + 1);
+        std::int64_t j = (a.size() >= 3 && !a[2].is_nil())
+            ? clamp_lua_str_index(a[2].as_num(), -(len + 1), len)
+            : len;
         if (i < 0) i = len + i + 1;
         if (j < 0) j = len + j + 1;
-        i = std::max(1, i);
-        j = std::min(len, j);
+        i = std::max<std::int64_t>(1, i);
+        j = std::min<std::int64_t>(len, j);
         if (i > j) return {LuaVal{&kStrEmpty}};
         return {LuaVal{gl.arena.new_string(std::string_view(s).substr(static_cast<std::size_t>(i - 1), static_cast<std::size_t>(j - i + 1)))}};
     }, sa), sa);
@@ -3193,7 +3233,13 @@ LuaTable build_sandbox_stdlib() {
         if (a.size() < 2) return {LuaVal{}};
         std::string s = a[0].to_str();
         std::string pat = a[1].to_str();
-        std::size_t init = (a.size() >= 3 && !a[2].is_nil()) ? static_cast<std::size_t>(std::max(1, static_cast<int>(a[2].as_num())) - 1) : 0;
+        const auto len = static_cast<std::int64_t>(s.size());
+        std::int64_t init_i = (a.size() >= 3 && !a[2].is_nil())
+            ? clamp_lua_str_index(a[2].as_num(), -(len + 1), len + 1)
+            : 1;
+        if (init_i < 0) init_i = len + init_i + 1;
+        const std::size_t init = static_cast<std::size_t>(std::max<std::int64_t>(1, init_i) - 1);
+        if (init > s.size()) return {LuaVal{}};
         auto pos = s.find(pat, init);
         if (pos == std::string::npos) return {LuaVal{}};
         return {LuaVal{static_cast<double>(pos + 1)}, LuaVal{static_cast<double>(pos + pat.size())}};
@@ -3216,15 +3262,19 @@ LuaTable build_sandbox_stdlib() {
 
     // table.* library
     LuaTable* tbl_lib = sa.new_table();
-    tbl_lib->rawset_sv("insert", make_native([](LuaLimits&, LuaGlobals&, std::span<const LuaVal> a) -> std::vector<LuaVal> {
+    tbl_lib->rawset_sv("insert", make_native([](LuaLimits& l, LuaGlobals&, std::span<const LuaVal> a) -> std::vector<LuaVal> {
         if (a.size() < 2 || !a[0].is_table()) throw LuaError("table.insert expects table");
         auto& t = *a[0].as_table_unchecked();
         std::int64_t len = t.array_len();
         if (a.size() == 2) {
             t.rawset(LuaVal{static_cast<double>(len + 1)}, a[1]);
         } else {
-            std::int64_t pos = static_cast<std::int64_t>(a[1].as_num());
-            for (std::int64_t i = len; i >= pos; --i) t.rawset(LuaVal{static_cast<double>(i + 1)}, t.rawget(LuaVal{static_cast<double>(i)}));
+            const std::int64_t pos = lua_to_i64_exact(a[1].as_num());
+            if (pos < 1 || pos > len + 1) throw LuaError("position out of bounds");
+            for (std::int64_t i = len; i >= pos; --i) {
+                l.tick(1);
+                t.rawset(LuaVal{static_cast<double>(i + 1)}, t.rawget(LuaVal{static_cast<double>(i)}));
+            }
             t.rawset(LuaVal{static_cast<double>(pos)}, a[2]);
         }
         return {};
@@ -3247,14 +3297,28 @@ LuaTable build_sandbox_stdlib() {
 
     // math.* library (deterministic — no math.random!)
     LuaTable* math_lib = sa.new_table();
-    math_lib->rawset_sv("floor", make_native([](LuaLimits&, LuaGlobals&, std::span<const LuaVal> a) -> std::vector<LuaVal> { return {LuaVal{std::floor(a[0].as_num())}}; }, sa), sa);
-    math_lib->rawset_sv("ceil", make_native([](LuaLimits&, LuaGlobals&, std::span<const LuaVal> a) -> std::vector<LuaVal> { return {LuaVal{std::ceil(a[0].as_num())}}; }, sa), sa);
-    math_lib->rawset_sv("abs", make_native([](LuaLimits&, LuaGlobals&, std::span<const LuaVal> a) -> std::vector<LuaVal> { return {LuaVal{std::abs(a[0].as_num())}}; }, sa), sa);
-    math_lib->rawset_sv("sqrt", make_native([](LuaLimits&, LuaGlobals&, std::span<const LuaVal> a) -> std::vector<LuaVal> { return {LuaVal{std::sqrt(a[0].as_num())}}; }, sa), sa);
+    math_lib->rawset_sv("floor", make_native([](LuaLimits&, LuaGlobals&, std::span<const LuaVal> a) -> std::vector<LuaVal> {
+        if (a.empty()) throw LuaError("Expected number");
+        return {LuaVal{std::floor(a[0].as_num())}};
+    }, sa), sa);
+    math_lib->rawset_sv("ceil", make_native([](LuaLimits&, LuaGlobals&, std::span<const LuaVal> a) -> std::vector<LuaVal> {
+        if (a.empty()) throw LuaError("Expected number");
+        return {LuaVal{std::ceil(a[0].as_num())}};
+    }, sa), sa);
+    math_lib->rawset_sv("abs", make_native([](LuaLimits&, LuaGlobals&, std::span<const LuaVal> a) -> std::vector<LuaVal> {
+        if (a.empty()) throw LuaError("Expected number");
+        return {LuaVal{std::abs(a[0].as_num())}};
+    }, sa), sa);
+    math_lib->rawset_sv("sqrt", make_native([](LuaLimits&, LuaGlobals&, std::span<const LuaVal> a) -> std::vector<LuaVal> {
+        if (a.empty()) throw LuaError("Expected number");
+        return {LuaVal{std::sqrt(a[0].as_num())}};
+    }, sa), sa);
     math_lib->rawset_sv("min", make_native([](LuaLimits&, LuaGlobals&, std::span<const LuaVal> a) -> std::vector<LuaVal> {
+        if (a.empty()) throw LuaError("Expected number");
         double m = a[0].as_num(); for (std::size_t i = 1; i < a.size(); ++i) m = std::min(m, a[i].as_num()); return {LuaVal{m}};
     }, sa), sa);
     math_lib->rawset_sv("max", make_native([](LuaLimits&, LuaGlobals&, std::span<const LuaVal> a) -> std::vector<LuaVal> {
+        if (a.empty()) throw LuaError("Expected number");
         double m = a[0].as_num(); for (std::size_t i = 1; i < a.size(); ++i) m = std::max(m, a[i].as_num()); return {LuaVal{m}};
     }, sa), sa);
     math_lib->read_only = true;

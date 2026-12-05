@@ -2311,13 +2311,22 @@ JsVal call_string_method_id(const std::string& s, MethodId mid, std::string_view
         }
         case MethodId::Slice:
         case MethodId::Substring: {
-            int len = static_cast<int>(s.size());
-            int st = args.empty() ? 0 : static_cast<int>(args[0].is_num() ? args[0].as_num_unchecked() : 0.0);
-            int ed = (args.size() < 2 || args[1].is_undef()) ? len : static_cast<int>(args[1].is_num() ? args[1].as_num_unchecked() : 0.0);
-            if (st < 0) st = std::max(0, len + st);
-            if (ed < 0) ed = std::max(0, len + ed);
-            st = std::clamp(st, 0, len);
-            ed = std::clamp(ed, st, len);
+            const auto len = static_cast<std::int64_t>(s.size());
+            auto clamp_idx = [len](double d) noexcept -> std::int64_t {
+                if (!std::isfinite(d)) {
+                    if (std::isnan(d)) return 0;
+                    return d < 0.0 ? -len : len;
+                }
+                if (d <= static_cast<double>(-len)) return -len;
+                if (d >= static_cast<double>(len)) return len;
+                return static_cast<std::int64_t>(d);
+            };
+            std::int64_t st = args.empty() ? 0 : clamp_idx(args[0].is_num() ? args[0].as_num_unchecked() : 0.0);
+            std::int64_t ed = (args.size() < 2 || args[1].is_undef()) ? len : clamp_idx(args[1].is_num() ? args[1].as_num_unchecked() : 0.0);
+            if (st < 0) st = std::max<std::int64_t>(0, len + st);
+            if (ed < 0) ed = std::max<std::int64_t>(0, len + ed);
+            st = std::clamp<std::int64_t>(st, 0, len);
+            ed = std::clamp<std::int64_t>(ed, st, len);
             return JsVal{arena.new_string(std::string_view(s.data() + st, static_cast<std::size_t>(ed - st)))};
         }
         case MethodId::Replace:
@@ -3042,10 +3051,15 @@ JsVal js_vm_execute(
                     const JsVal recv = regs[ins.b];
                     const JsVal idx = regs[ins.c];
                     if (recv.is_arr() && idx.is_num()) {
-                        int i = static_cast<int>(idx.as_num_unchecked());
+                        const double d = idx.as_num_unchecked();
                         const auto& items = recv.as_arr_unchecked()->items;
-                        if (i >= 0 && static_cast<std::size_t>(i) < items.size()) {
-                            regs[ins.a] = items[static_cast<std::size_t>(i)];
+                        if (d >= 0.0 && d < static_cast<double>(items.size())) {
+                            const auto i = static_cast<std::size_t>(d);
+                            if (static_cast<double>(i) == d) {
+                                regs[ins.a] = items[i];
+                            } else {
+                                regs[ins.a].set_undef();
+                            }
                         } else {
                             regs[ins.a].set_undef();
                         }
@@ -3755,7 +3769,12 @@ int execute_pure_plugin_stdio(std::span<const std::uint8_t> json_request_bytes, 
         if ((k == "id" || k == "Id") && v.is_string()) { req.id = std::string(v.as_str()); has_id = true; }
         else if ((k == "source" || k == "Source") && v.is_string()) { req.source = std::string(v.as_str()); has_source = true; }
         else if ((k == "markdown" || k == "Markdown") && v.is_string()) { req.markdown = std::string(v.as_str()); has_md = true; }
-        else if ((k == "timeoutMs" || k == "TimeoutMs") && v.is_int()) { req.timeout_ms = static_cast<int>(v.as_i64()); has_timeout = true; }
+        else if ((k == "timeoutMs" || k == "TimeoutMs") && v.is_int()) {
+            const std::int64_t t = v.as_i64();
+            if (t < 1 || t > 250) return 2;
+            req.timeout_ms = static_cast<int>(t);
+            has_timeout = true;
+        }
         else return 2;
     }
     if (!has_id || !has_source || !has_md || !has_timeout) return 2;

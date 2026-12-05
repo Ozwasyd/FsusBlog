@@ -203,6 +203,61 @@ void test_fixed_huffman_packing_parity() {
                   "DEFLATE inflate handles overlapping small-distance matches cleanly");
         }
     }
+
+    // Crafted dynamic Huffman stream with <=11-bit length=258 + >9-bit (11-bit) distance code
+    // exercising the fast-loop de==0 slow-distance fallback and exact max_output_bytes boundaries around 320B slack.
+    {
+        std::vector<std::uint8_t> stream;
+        std::uint64_t bbuf = 0;
+        int bcnt = 0;
+        auto put = [&](std::uint32_t bits, int n) {
+            bbuf |= (static_cast<std::uint64_t>(bits) << bcnt);
+            bcnt += n;
+            while (bcnt >= 8) {
+                stream.push_back(static_cast<std::uint8_t>(bbuf & 0xFFu));
+                bbuf >>= 8;
+                bcnt -= 8;
+            }
+        };
+        auto rev = [](std::uint32_t v, int n) {
+            std::uint32_t r = 0;
+            for (int i = 0; i < n; ++i) r = (r << 1) | ((v >> i) & 1u);
+            return r;
+        };
+        put(1, 1); put(2, 2); // BFINAL=1, BTYPE=2 (dynamic)
+        put(29, 5); put(11, 5); put(15, 4); // HLIT=286, HDIST=12, HCLEN=19
+        constexpr int Order[19] = {16,17,18,0,8,7,9,6,10,5,11,4,12,3,13,2,14,1,15};
+        for (int i = 0; i < 19; ++i) put(Order[i] <= 15 ? 4u : 0u, 3);
+        auto emit_cl = [&](int s) { put(rev(static_cast<std::uint32_t>(s), 4), 4); };
+        for (int s = 0; s < 286; ++s) emit_cl((s == 0 || s == 1 || s == 256 || s == 285) ? 2 : 0);
+        for (int d = 0; d < 12; ++d) emit_cl(d < 10 ? (d + 1) : 11);
+        auto emit_lit = [&](int s) {
+            int c = (s == 0) ? 0 : (s == 1 ? 1 : (s == 256 ? 2 : 3));
+            put(rev(static_cast<std::uint32_t>(c), 2), 2);
+        };
+        auto emit_dist = [&](int d) {
+            if (d < 10) { int l = d + 1; put(rev((1u << l) - 2u, l), l); }
+            else if (d == 10) put(rev((1u << 11) - 2u, 11), 11);
+            else put(rev((1u << 11) - 1u, 11), 11);
+        };
+        for (int i = 0; i < 64; ++i) emit_lit(i & 1);
+        for (int i = 0; i < 12; ++i) {
+            emit_lit(i & 1);
+            emit_lit(285); // length 258
+            emit_dist(10); // 11-bit distance code (>9-bit LUT)
+            put(static_cast<std::uint32_t>(i & 15), 4);
+        }
+        emit_lit(256);
+        if (bcnt > 0) stream.push_back(static_cast<std::uint8_t>(bbuf & 0xFFu));
+
+        const auto full = zip::inflate_raw(stream, 65536);
+        require(full.has_value() && full->size() == 64 + 12 * 259,
+                "DEFLATE inflate handles >9-bit distance codes inside the unchecked fast loop");
+        const auto exact = zip::inflate_raw(stream, full->size());
+        const auto under = zip::inflate_raw(stream, full->size() - 1);
+        check(exact.has_value() && *exact == *full && !under.has_value(),
+              "DEFLATE inflate enforces exact max_output_bytes across 320-byte fast-loop slack");
+    }
 }
 
 void test_v1_biguint_division() {
@@ -1060,6 +1115,54 @@ void test_wave3_vm_safety_and_quota_regressions() {
         auto res = js::run_pure_plugin({"bound-map-stack", js_src, "hello", 250});
         check(res.has_value() && *res == "10,20,30,40|10,20,30,40",
               "JS detached & object-hosted native_closure calls survive nested stack growth");
+    }
+
+    // 7. Lua VM UBSan/OOB/DoS hardening: bitwise non-integers, shifts, string bounds, table.insert bounds, 0-arg math.*
+    {
+        for (const char* bad_bit : {
+                 "return (1e300) & 1",
+                 "return (0/0) | 1",
+                 "return (1e300) ~ 1",
+                 "return ~(1e300)",
+                 "return (1e300) << 1",
+                 "return (1e300) >> 1",
+                 "return math.floor()",
+                 "return math.ceil()",
+                 "return math.abs()",
+                 "return math.sqrt()",
+                 "return math.min()",
+                 "return math.max()",
+                 "local t = {1, 2}; table.insert(t, 1e300, 9); return #t",
+                 "local t = {1, 2}; table.insert(t, -1000000000, 9); return #t",
+             }) {
+            auto r = lua::eval_sandboxed_lua(bad_bit, 100);
+            check(!r.ok, "Lua VM rejects non-integer bitwise, 0-arg math.*, and out-of-bounds table.insert cleanly");
+        }
+        auto sh = lua::eval_sandboxed_lua(
+            "local m = -9223372036854775807 - 1; return (1 << 64) + (1 >> 64) + (1 << m) + (1 >> m) + (8 << -2) + (2 >> -2)", 100);
+        check(sh.ok && sh.result_json == "10", "Lua bitwise shifts handle >=64, negative, and INT64_MIN cleanly");
+        auto ssub = lua::eval_sandboxed_lua(
+            "return string.sub('abc', -1e300, 1e300) .. '|' .. string.sub('abc', 1e300) .. '|' .. tostring(string.find('abc', 'a', 1e300))", 100);
+        check(ssub.ok && ssub.result_json == "\"abc||nil\"", "Lua string.sub/find clamp extreme float indices cleanly");
+    }
+
+    // 8. JS VM UBSan hardening: NaN/Inf/fractional array indexing and String.slice/substring bounds
+    {
+        const char* js_ub = R"(
+            export default {
+                id: "js-ub-hardening",
+                hooks: {
+                    "markdown.render.before": (ctx) => {
+                        const a = [10, 20, 30];
+                        return String(a[0/0]) + "|" + String(a[1/0]) + "|" + String(a[1.5]) + "|" +
+                               "abc".slice(0/0, 1/0) + "|" + "abc".substring(-2147483648, 2);
+                    }
+                }
+            };
+        )";
+        auto r = js::run_pure_plugin({"js-ub-hardening", js_ub, "hello", 100});
+        check(r.has_value() && *r == "undefined|undefined|undefined|abc|ab",
+              "JS VM handles NaN/Inf/fractional indexing and extreme slice/substring bounds without UB");
     }
     std::cout << "  [PASS] Wave-3 Lua/JS VM Memory-Safety & Deterministic Quota Hardening\n";
 }
