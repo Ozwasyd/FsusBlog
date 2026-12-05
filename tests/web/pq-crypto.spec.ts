@@ -48,10 +48,15 @@ test('Wasm ML-DSA-65 keygen, hedged & deterministic signing, and strict tamper r
   badSig[48] ^= 0x80
   assert.equal(await mlDsa65Verify(publicKey, msg, badSig, ctx), false)
 
-  // Randomized keygen roundtrip
+  // Randomized keygen roundtrip + public verify-key cache hit/miss parity
   const fresh = await mlDsa65GenerateKeypair()
   const sig2 = await mlDsa65SignFromSeed(fresh.seed, msg, ctx)
   assert.equal(await mlDsa65Verify(fresh.publicKey, msg, sig2, ctx), true)
+  // Cache hit on fresh.publicKey, then reload publicKey, then reject cross-key signature
+  assert.equal(await mlDsa65Verify(fresh.publicKey, msg, sig2, ctx), true)
+  assert.equal(await mlDsa65Verify(publicKey, msg, sigFromSeed, ctx), true)
+  assert.equal(await mlDsa65Verify(publicKey, msg, sig2, ctx), false)
+  assert.equal(await mlDsa65Verify(fresh.publicKey, msg, sigFromSeed, ctx), false)
 })
 
 test('RFC 9881 ML-DSA-65 SPKI parser validates OID 2.16.840.1.101.3.4.3.18', async () => {
@@ -75,19 +80,46 @@ test('RFC 9881 ML-DSA-65 SPKI parser validates OID 2.16.840.1.101.3.4.3.18', asy
 })
 
 test('Wasm SHA-384 and batched SHA-384 PoW solver match OpenSSL SHA-384', async () => {
-  for (const input of [new Uint8Array(0), utf8.encode('abc'), randomBytes(257)]) {
+  for (const input of [new Uint8Array(0), utf8.encode('abc'), randomBytes(127), randomBytes(128), randomBytes(257)]) {
     const got = Buffer.from(await sha384OnceWasm(input)).toString('hex')
     const exp = createHash('sha384').update(input).digest('hex')
     assert.equal(got, exp)
   }
 
-  const prefix = utf8.encode('a1b2c3d4e5f60718293a4b5c6d7e8f90:')
-  const suffix = utf8.encode(':09f8e7d6c5b4a39281706f5e4d3c2b1a')
-  const nonce = await solvePowSha384BatchWasm(prefix, suffix, 0, 100_000, 10)
-  assert.ok(nonce !== null && nonce >= 0, 'Expected SHA-384 PoW solution')
-  const digest = createHash('sha384')
-    .update(Buffer.concat([Buffer.from(prefix), Buffer.from(String(nonce)), Buffer.from(suffix)]))
-    .digest()
-  assert.equal(digest[0], 0)
-  assert.equal(digest[1] >>> 6, 0)
+  const cases: ReadonlyArray<{ prefix: Uint8Array; suffix: Uint8Array; start: number; count: number; diff: number }> = [
+    // Standard 1-block PoW
+    {
+      prefix: utf8.encode('a1b2c3d4e5f60718293a4b5c6d7e8f90:'),
+      suffix: utf8.encode(':09f8e7d6c5b4a39281706f5e4d3c2b1a'),
+      start: 0,
+      count: 100_000,
+      diff: 10,
+    },
+    // Long >= 128-byte prefix (triggers block-0 midstate precomputation)
+    {
+      prefix: utf8.encode('fsusblog:v3:pow:midstate:'.repeat(6) + ':'),
+      suffix: new Uint8Array(0),
+      start: 97,
+      count: 99_999, // odd count + crosses 99 -> 100 decimal carry
+      diff: 10,
+    },
+    // Crosses exact 111 -> 112 byte 1-block/2-block boundary at nonce 9 -> 10
+    {
+      prefix: utf8.encode('p'.repeat(107) + ':'),
+      suffix: utf8.encode(':ss'),
+      start: 8,
+      count: 100_001,
+      diff: 10,
+    },
+  ]
+
+  for (const tc of cases) {
+    const nonce = await solvePowSha384BatchWasm(tc.prefix, tc.suffix, tc.start, tc.count, tc.diff)
+    assert.ok(nonce !== null && nonce >= tc.start, 'Expected SHA-384 PoW solution')
+    const digest = createHash('sha384')
+      .update(Buffer.concat([Buffer.from(tc.prefix), Buffer.from(String(nonce)), Buffer.from(tc.suffix)]))
+      .digest()
+    assert.equal(digest[0], 0)
+    assert.equal(digest[1] >>> 6, 0)
+  }
 })

@@ -1,3 +1,4 @@
+import { toHex } from './binary.ts'
 import { mlDsa65Verify, parseMlDsa65Spki, sha384OnceWasm } from './pq-crypto.generated.ts'
 import type { Article } from './public-articles.ts'
 import { managedArticleCoverDigest } from './published-media.ts'
@@ -22,17 +23,26 @@ function record(value: unknown): Record<string, unknown> {
 const validId = (v: unknown): v is string => typeof v === 'string' && keyIdPattern.test(v)
 const validHex96 = (v: unknown): v is string => typeof v === 'string' && lowerHex96.test(v)
 
-function toHex(bytes: Uint8Array): string {
-  let out = ''
-  for (let i = 0; i < bytes.length; i++) out += bytes[i].toString(16).padStart(2, '0')
-  return out
-}
+const HEX_NIBBLE = (() => {
+  const lut = new Int8Array(128).fill(-1)
+  for (let i = 0; i <= 9; i++) lut[48 + i] = i
+  for (let i = 0; i < 6; i++) {
+    lut[65 + i] = 10 + i
+    lut[97 + i] = 10 + i
+  }
+  return lut
+})()
 
 function fromHex(hex: string): Uint8Array<ArrayBuffer> {
-  check(typeof hex === 'string' && (hex.length & 1) === 0 && /^[a-f0-9]+$/i.test(hex))
-  const out = new Uint8Array(new ArrayBuffer(hex.length / 2))
-  for (let i = 0; i < out.length; i++) {
-    out[i] = Number.parseInt(hex.slice(i * 2, i * 2 + 2), 16)
+  check(typeof hex === 'string' && (hex.length & 1) === 0 && hex.length > 0)
+  const out = new Uint8Array(new ArrayBuffer(hex.length >>> 1))
+  for (let i = 0, j = 0; i < out.length; i++, j += 2) {
+    const c1 = hex.charCodeAt(j)
+    const c2 = hex.charCodeAt(j + 1)
+    const hi = c1 < 128 ? HEX_NIBBLE[c1] : -1
+    const lo = c2 < 128 ? HEX_NIBBLE[c2] : -1
+    check(hi >= 0 && lo >= 0)
+    out[i] = (hi << 4) | lo
   }
   return out
 }
@@ -52,18 +62,30 @@ async function sha384Hex(bytes: Uint8Array): Promise<string> {
 }
 
 function writeI32Le(buf: Uint8Array, off: number, v: number): void {
-  const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength)
-  dv.setInt32(off, v, true)
+  buf[off] = v & 0xff
+  buf[off + 1] = (v >>> 8) & 0xff
+  buf[off + 2] = (v >>> 16) & 0xff
+  buf[off + 3] = (v >>> 24) & 0xff
 }
 
 function writeU32Le(buf: Uint8Array, off: number, v: number): void {
-  const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength)
-  dv.setUint32(off, v, true)
+  buf[off] = v & 0xff
+  buf[off + 1] = (v >>> 8) & 0xff
+  buf[off + 2] = (v >>> 16) & 0xff
+  buf[off + 3] = (v >>> 24) & 0xff
 }
 
 function writeI64Le(buf: Uint8Array, off: number, v: bigint): void {
-  const dv = new DataView(buf.buffer, buf.byteOffset, buf.byteLength)
-  dv.setBigInt64(off, v, true)
+  const lo = Number(v & 0xffffffffn)
+  const hi = Number((v >> 32n) & 0xffffffffn)
+  buf[off] = lo & 0xff
+  buf[off + 1] = (lo >>> 8) & 0xff
+  buf[off + 2] = (lo >>> 16) & 0xff
+  buf[off + 3] = (lo >>> 24) & 0xff
+  buf[off + 4] = hi & 0xff
+  buf[off + 5] = (hi >>> 8) & 0xff
+  buf[off + 6] = (hi >>> 16) & 0xff
+  buf[off + 7] = (hi >>> 24) & 0xff
 }
 
 export async function articlePublicationDigests(article: Article): Promise<{ content: string; policy: string }> {

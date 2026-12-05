@@ -1,3 +1,4 @@
+import { toHex } from './binary.ts';
 import {
   mlDsa65GenerateKeypair,
   mlDsa65SignFromSeed,
@@ -64,10 +65,6 @@ export type V3MlDsa65MgmtKeypair = Readonly<{
 const utf8 = new TextEncoder();
 const ANON_CRED_CTX = utf8.encode('fsus:anon-cred:v1');
 const ANON_MGMT_CTX = utf8.encode('fsus:anon-mgmt:v1');
-
-function toHex(bytes: Uint8Array): string {
-  return Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('');
-}
 
 function toBase64Url(bytes: Uint8Array): string {
   let bin = '';
