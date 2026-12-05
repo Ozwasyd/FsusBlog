@@ -806,6 +806,40 @@ test('Wasm fspkAccumulateDfWasm and zero-copy withFspkScorePageWasm match refere
   const boom = new Error('abort score')
   assert.throws(() => withFspkScorePageWasm(shard, [hAlpha], docs.length, () => { throw boom }), err => err === boom)
   assert.ok(fspkAccumulateDfWasm(shard, [hAlpha]) !== null)
+
+  // 3. Lazy PhraseSpans matches queryCorpusPage across phrase hit, phrase miss, and shortPrefix fallback
+  const phrasePage = buildSyntheticFspkPage(docs, [
+    {
+      hash: hAlpha,
+      idf: 1.4,
+      postings: [
+        { docId: 10, titleBucket: 1, metaBucket: 0, bodyBucket: 1, positions: [{ pos: 0, width: 1, field: 1 }, { pos: 5, width: 1, field: 4 }] },
+        { docId: 250, titleBucket: 0, metaBucket: 0, bodyBucket: 1, positions: [{ pos: 10, width: 1, field: 4 }] },
+      ],
+    },
+    {
+      hash: hBeta,
+      idf: 1.8,
+      postings: [
+        { docId: 10, titleBucket: 1, metaBucket: 0, bodyBucket: 0, positions: [{ pos: 1, width: 1, field: 1 }] }, // adjacent -> phrase match
+        { docId: 250, titleBucket: 0, metaBucket: 0, bodyBucket: 1, positions: [{ pos: 20, width: 1, field: 4 }] }, // far -> no phrase bonus
+      ],
+    },
+  ])
+  const refPhrase = queryCorpusPage(phrasePage, [hAlpha, hBeta])
+  const fastPhrase = scoreAdmittedCorpusPage(phrasePage, [hAlpha, hBeta])
+  assert.equal(fastPhrase.length, refPhrase.matches.size)
+  for (const hit of fastPhrase) {
+    assert.ok(Math.abs(hit.score - (refPhrase.matches.get(hit.id) ?? 0)) < 1e-12)
+  }
+  const refPhrasePrefix = queryCorpusPage(phrasePage, [hAlpha, hBeta], ['a'])
+  const fastPhrasePrefix = scoreAdmittedCorpusPage(phrasePage, [hAlpha, hBeta], ['a'])
+  assert.equal(fastPhrasePrefix.length, refPhrasePrefix.matches.size)
+  for (const hit of fastPhrasePrefix) {
+    assert.ok(Math.abs(hit.score - (refPhrasePrefix.matches.get(hit.id) ?? 0)) < 1e-12)
+  }
+  // Multi-term query with zero matches leaves lazy PhraseSpans unallocated
+  assert.deepEqual(scoreAdmittedCorpusPage(phrasePage, [hMissing, hMissing ^ 1]), [])
 })
 
 test('PodWriter ASCII fast path, DataView-free AEDS codec, and flat podField.record handle boundaries and errors', () => {
