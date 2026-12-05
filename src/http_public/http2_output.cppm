@@ -1,6 +1,7 @@
 export module fsus.http2.output;
 
 import std;
+import fsus.types;
 import fsus.http.types;
 import fsus.http2.connection;
 import fsus.http2.frames;
@@ -13,6 +14,7 @@ enum class WriteResult { Empty, Progress, Blocked, Failed };
 class OutputQueue {
 public:
     using Write = std::function<std::ptrdiff_t(std::span<const sys::IoSpan>, bool&)>;
+    using WriteRef = FunctionRef<std::ptrdiff_t(std::span<const sys::IoSpan>, bool&)>;
     static constexpr std::size_t FrameCap = 128;
     static constexpr std::size_t WireCap = 512 * 1024;
     static constexpr std::size_t OwnerCap = 2 * Connection::BufferedBodyCap;
@@ -29,7 +31,7 @@ public:
 
     [[nodiscard]] bool push(std::span<const std::uint8_t> header,
                             std::span<const std::uint8_t> payload, const Connection::Owner& owner);
-    [[nodiscard]] WriteResult flush(const Write& writer);
+    [[nodiscard]] WriteResult flush(WriteRef writer);
     [[nodiscard]] WriteResult flush_fd(int fd) noexcept;
     [[nodiscard]] bool empty() const noexcept { return count_ == 0; }
 

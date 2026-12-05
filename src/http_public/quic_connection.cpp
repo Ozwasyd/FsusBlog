@@ -259,6 +259,9 @@ void QuicConnection::discard_space(PnSpace space) noexcept {
             bytes_in_flight_ = (bytes_in_flight_ > pkt.bytes) ? (bytes_in_flight_ - pkt.bytes) : 0;
         }
     }
+    if (space == SpaceApp) {
+        for (auto& [_, st] : streams_) st.in_flight_chunks = 0;
+    }
     sp.sent_packets.clear();
     sp.tx_crypto_retransmit.clear();
     sp.rx_crypto_reasm.clear();
@@ -271,20 +274,28 @@ void QuicConnection::discard_space(PnSpace space) noexcept {
 bool QuicConnection::on_datagram(std::span<const std::uint8_t> datagram, std::int64_t now_ns) {
     if (state_ == QuicState::Closed || datagram.empty()) return state_ != QuicState::Closed;
 
-    stat_bytes_in_ += datagram.size();
-    if (!peer_address_validated_) pre_val_bytes_rx_ += datagram.size();
-
-    // Work on a local mutable copy so in-place header unprotection + AEAD open has zero heap allocs.
-    std::array<std::uint8_t, 2048> local_copy{};
+    // Uninitialized stack scratch avoids 2 KiB zero-fill on every datagram for non-mutable callers.
+    std::array<std::uint8_t, 2048> local_copy;
     std::vector<std::uint8_t> big_copy;
     std::span<std::uint8_t> work;
-    if (datagram.size() <= local_copy.size()) {
+    if (datagram.size() <= local_copy.size()) [[likely]] {
         std::memcpy(local_copy.data(), datagram.data(), datagram.size());
         work = std::span(local_copy).first(datagram.size());
     } else {
         big_copy.assign(datagram.begin(), datagram.end());
         work = big_copy;
     }
+    return on_datagram_inplace(work, now_ns);
+}
+
+bool QuicConnection::on_datagram_inplace(std::span<std::uint8_t> work, std::int64_t now_ns) {
+    if (state_ == QuicState::Closed || work.empty()) return state_ != QuicState::Closed;
+
+    stat_bytes_in_ += work.size();
+    if (!peer_address_validated_) pre_val_bytes_rx_ += work.size();
+
+    std::array<std::uint8_t, 2048> pt_stack;
+    std::vector<std::uint8_t> pt_heap;
 
     std::size_t off = 0;
     bool any_valid_packet = false;
@@ -326,16 +337,24 @@ bool QuicConnection::on_datagram(std::span<const std::uint8_t> datagram, std::in
             continue;
         }
 
+        std::span<std::uint8_t> pt_dst;
+        if (pkt.size() <= pt_stack.size()) [[likely]] {
+            pt_dst = pt_stack;
+        } else {
+            pt_heap.resize(pkt.size());
+            pt_dst = pt_heap;
+        }
+
         std::size_t payload_len = 0;
         bool decrypted = false;
-        if (space == SpaceApp && uinfo.key_phase != rx_key_phase_) {
+        if (space == SpaceApp && uinfo.key_phase != rx_key_phase_) [[unlikely]] {
             // Peer initiated 1-RTT Key Phase rotation (RFC 9001 §6.2)
             if (prev_rx_app_keys_.ready && sp.largest_rx_pn && uinfo.packet_number < *sp.largest_rx_pn) {
-                decrypted = decrypt_packet_payload(prev_rx_app_keys_, pkt, uinfo, payload_len);
+                decrypted = decrypt_packet_payload_to(prev_rx_app_keys_, pkt, uinfo, pt_dst, payload_len);
             }
             if (!decrypted) {
                 if (!next_rx_app_keys_.ready) next_rx_app_keys_ = derive_next_key_phase(sp.rx_keys);
-                if (decrypt_packet_payload(next_rx_app_keys_, pkt, uinfo, payload_len)) {
+                if (decrypt_packet_payload_to(next_rx_app_keys_, pkt, uinfo, pt_dst, payload_len)) {
                     decrypted = true;
                     prev_rx_app_keys_ = sp.rx_keys;
                     sp.rx_keys = next_rx_app_keys_;
@@ -349,7 +368,7 @@ bool QuicConnection::on_datagram(std::span<const std::uint8_t> datagram, std::in
                 }
             }
         } else {
-            decrypted = decrypt_packet_payload(sp.rx_keys, pkt, uinfo, payload_len);
+            decrypted = decrypt_packet_payload_to(sp.rx_keys, pkt, uinfo, pt_dst, payload_len);
         }
 
         if (!decrypted) continue;
@@ -370,7 +389,7 @@ bool QuicConnection::on_datagram(std::span<const std::uint8_t> datagram, std::in
         if (duplicate) continue;
 
         bool ack_eliciting = false;
-        if (!process_decrypted_payload(space, pkt.subspan(uinfo.header_len, payload_len), now_ns, ack_eliciting)) {
+        if (!process_decrypted_payload(space, pt_dst.first(payload_len), now_ns, ack_eliciting)) {
             return false;
         }
 
@@ -753,7 +772,19 @@ void QuicConnection::on_ack_frame(PnSpace space, const ParsedFrame& f, std::int6
     bool newly_acked_largest = false;
     std::int64_t largest_sent_ns = 0;
     bool newly_acked_ack_eliciting = false;
-    std::vector<std::uint64_t> acked_stream_ids;
+    std::array<std::uint64_t, 16> acked_inline;
+    std::size_t acked_inline_n = 0;
+    std::vector<std::uint64_t> acked_overflow;
+    auto record_acked_sid = [&](std::uint64_t sid) {
+        for (std::size_t i = 0; i < acked_inline_n; ++i) {
+            if (acked_inline[i] == sid) return;
+        }
+        for (std::uint64_t existing : acked_overflow) {
+            if (existing == sid) return;
+        }
+        if (acked_inline_n < acked_inline.size()) acked_inline[acked_inline_n++] = sid;
+        else acked_overflow.push_back(sid);
+    };
 
     for (auto it = sp.sent_packets.begin(); it != sp.sent_packets.end();) {
         if (ack_contains(f, it->pn)) {
@@ -768,7 +799,10 @@ void QuicConnection::on_ack_frame(PnSpace space, const ParsedFrame& f, std::int6
             }
             if (space == SpaceApp) {
                 it->stream_chunks.for_each([&](const SentStreamChunk& sc) {
-                    acked_stream_ids.push_back(sc.stream_id);
+                    if (auto sit = streams_.find(sc.stream_id); sit != streams_.end()) {
+                        if (sit->second.in_flight_chunks > 0) --sit->second.in_flight_chunks;
+                    }
+                    record_acked_sid(sc.stream_id);
                 });
             }
             it = sp.sent_packets.erase(it);
@@ -777,10 +811,11 @@ void QuicConnection::on_ack_frame(PnSpace space, const ParsedFrame& f, std::int6
         }
     }
 
-    if (space == SpaceApp && !acked_stream_ids.empty()) {
-        std::sort(acked_stream_ids.begin(), acked_stream_ids.end());
-        acked_stream_ids.erase(std::unique(acked_stream_ids.begin(), acked_stream_ids.end()), acked_stream_ids.end());
-        for (std::uint64_t sid : acked_stream_ids) {
+    if (space == SpaceApp) {
+        for (std::size_t i = 0; i < acked_inline_n; ++i) {
+            close_stream_state_if_done(acked_inline[i]);
+        }
+        for (std::uint64_t sid : acked_overflow) {
             close_stream_state_if_done(sid);
         }
     }
@@ -854,6 +889,13 @@ void QuicConnection::detect_lost_packets(PnSpace space, std::int64_t now_ns) {
                 latest_lost_sent_ns = std::max(latest_lost_sent_ns, it->sent_ns);
             }
             ++stat_packets_lost_;
+            if (space == SpaceApp) {
+                it->stream_chunks.for_each([&](const SentStreamChunk& sc) {
+                    if (auto sit = streams_.find(sc.stream_id); sit != streams_.end()) {
+                        if (sit->second.in_flight_chunks > 0) --sit->second.in_flight_chunks;
+                    }
+                });
+            }
             on_packet_lost(space, *it);
             it = sp.sent_packets.erase(it);
         } else {
@@ -1213,6 +1255,7 @@ std::size_t QuicConnection::build_space_packet(
                     st.tx_reset_queued = false;
                     st.tx_reset_sent = true;
                     rec.stream_chunks.push_back(SentStreamChunk{sid, st.tx_next_off, 0, true});
+                    ++st.in_flight_chunks;
                     rec.ack_eliciting = true;
                 }
                 continue;
@@ -1234,6 +1277,7 @@ std::size_t QuicConnection::build_space_packet(
                 if (n == 0) break;
                 flen += n;
                 rec.stream_chunks.push_back(SentStreamChunk{sid, sr.offset, take, send_fin});
+                ++st.in_flight_chunks;
                 rec.ack_eliciting = true;
                 if (send_fin) st.tx_fin_retransmit = false;
                 if (take == sr.length) st.tx_retransmit.pop_front();
@@ -1264,6 +1308,7 @@ std::size_t QuicConnection::build_space_packet(
                         if (n > 0) {
                             flen += n;
                             rec.stream_chunks.push_back(SentStreamChunk{sid, st.tx_next_off, take, send_fin});
+                            ++st.in_flight_chunks;
                             st.tx_next_off += take;
                             conn_tx_sent_ += take;
                             if (send_fin) {
@@ -1329,12 +1374,28 @@ std::size_t QuicConnection::build_space_packet(
         const PacketType ptype = (space == SpaceInitial) ? PacketType::Initial : PacketType::Handshake;
         header_len = write_long_header(dst, ptype, peer_cid_, local_scid_, {}, pn, pn_len, flen, pn_offset);
     }
-    if (header_len == 0 || header_len + flen + AeadTagSize > dst.size()) return 0;
+    if (header_len == 0 || header_len + flen + AeadTagSize > dst.size()) {
+        if (space == SpaceApp) {
+            rec.stream_chunks.for_each([&](const SentStreamChunk& sc) {
+                if (auto sit = streams_.find(sc.stream_id); sit != streams_.end()) {
+                    if (sit->second.in_flight_chunks > 0) --sit->second.in_flight_chunks;
+                }
+            });
+        }
+        return 0;
+    }
 
     const std::size_t total_len = header_len + flen + AeadTagSize;
     if (!protect_packet_from(
             sp.tx_keys, dst.first(total_len), header_len, pn_offset, pn_len, pn,
             std::span<const std::uint8_t>(frame_buf.data(), flen))) {
+        if (space == SpaceApp) {
+            rec.stream_chunks.for_each([&](const SentStreamChunk& sc) {
+                if (auto sit = streams_.find(sc.stream_id); sit != streams_.end()) {
+                    if (sit->second.in_flight_chunks > 0) --sit->second.in_flight_chunks;
+                }
+            });
+        }
         return 0;
     }
 
@@ -1348,7 +1409,7 @@ std::size_t QuicConnection::build_space_packet(
     return total_len;
 }
 
-std::size_t QuicConnection::poll_transmit(std::int64_t now_ns, const DatagramSink& sink, std::size_t max_datagrams) {
+std::size_t QuicConnection::poll_transmit(std::int64_t now_ns, DatagramSinkRef sink, std::size_t max_datagrams) {
     if (state_ == QuicState::Closed || max_datagrams == 0) return 0;
     if (state_ == QuicState::Draining && !close_pending_) return 0;
 
@@ -1495,13 +1556,15 @@ std::size_t QuicConnection::write_stream_pair(
     auto& st = it->second;
     if (st.tx_fin_queued || st.tx_reset_queued || st.tx_reset_sent || st.peer_stopped_sending) return 0;
 
-    // Trim acknowledged prefix cleanly in O(1) via cursor ByteQueue if no packets in flight reference it
+    // Trim acknowledged prefix cleanly in O(1) via cursor ByteQueue when no chunks are in flight.
     if (st.tx_next_off > st.tx_ack_base_off && st.tx_retransmit.empty()) {
         std::uint64_t min_in_flight = st.tx_next_off;
-        for (const auto& pkt : spaces_[SpaceApp].sent_packets) {
-            pkt.stream_chunks.for_each([&](const SentStreamChunk& sc) {
-                if (sc.stream_id == stream_id && sc.offset < min_in_flight) min_in_flight = sc.offset;
-            });
+        if (st.in_flight_chunks > 0) {
+            for (const auto& pkt : spaces_[SpaceApp].sent_packets) {
+                pkt.stream_chunks.for_each([&](const SentStreamChunk& sc) {
+                    if (sc.stream_id == stream_id && sc.offset < min_in_flight) min_in_flight = sc.offset;
+                });
+            }
         }
         if (min_in_flight > st.tx_ack_base_off) {
             const auto drop = static_cast<std::size_t>(min_in_flight - st.tx_ack_base_off);
@@ -1613,14 +1676,8 @@ void QuicConnection::close_stream_state_if_done(std::uint64_t stream_id) {
         ? true : ((st.tx_fin_sent && st.tx_retransmit.empty()) || st.tx_reset_sent);
     if (!rx_done || !tx_done) return;
 
-    // Ensure no in-flight packets still carry unacked chunks of this stream
-    bool in_flight_ref = false;
-    for (const auto& pkt : spaces_[SpaceApp].sent_packets) {
-        pkt.stream_chunks.for_each([&](const SentStreamChunk& sc) {
-            if (sc.stream_id == stream_id) in_flight_ref = true;
-        });
-        if (in_flight_ref) return;
-    }
+    // O(1) check: ensure no in-flight packets still carry unacked chunks of this stream.
+    if (st.in_flight_chunks != 0) return;
 
     if (!is_local_stream(stream_id)) {
         if (is_bidi_stream(stream_id)) ++completed_peer_bidi_streams_;
@@ -1634,19 +1691,31 @@ void QuicConnection::close_stream_state_if_done(std::uint64_t stream_id) {
 }
 
 void QuicConnection::mark_stream_event(std::uint64_t id, bool readable, bool fin, bool reset, bool stop_sending, std::uint64_t err) {
-    auto& ev = pending_events_[id];
-    ev.stream_id = id;
-    if (readable) ev.readable = true;
-    if (fin) ev.fin = true;
-    if (reset) { ev.reset_by_peer = true; ev.peer_error_code = err; }
-    if (stop_sending) { ev.stop_sending_by_peer = true; ev.peer_error_code = err; }
+    QuicStreamEvent* target = nullptr;
+    for (auto& existing : pending_events_) {
+        if (existing.stream_id == id) {
+            target = &existing;
+            break;
+        }
+    }
+    if (!target) {
+        pending_events_.push_back(QuicStreamEvent{.stream_id = id});
+        target = &pending_events_.back();
+    }
+    if (readable) target->readable = true;
+    if (fin) target->fin = true;
+    if (reset) { target->reset_by_peer = true; target->peer_error_code = err; }
+    if (stop_sending) { target->stop_sending_by_peer = true; target->peer_error_code = err; }
+}
+
+void QuicConnection::drain_stream_events_into(std::vector<QuicStreamEvent>& out) {
+    out.assign(pending_events_.begin(), pending_events_.end());
+    pending_events_.clear();
 }
 
 std::vector<QuicStreamEvent> QuicConnection::take_stream_events() {
     std::vector<QuicStreamEvent> out;
-    out.reserve(pending_events_.size());
-    for (auto& [_, ev] : pending_events_) out.push_back(ev);
-    pending_events_.clear();
+    drain_stream_events_into(out);
     return out;
 }
 

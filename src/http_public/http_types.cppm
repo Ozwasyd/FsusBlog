@@ -401,12 +401,27 @@ public:
     void add_static_get(std::string_view exact_path, RouteHandler handler);
     void set_fallback(RouteHandler fallback_handler);
 
+    struct AllowedMethods {
+        std::array<Method, 7> data_{};
+        std::uint8_t count_ = 0;
+
+        [[nodiscard]] constexpr std::size_t size() const noexcept { return count_; }
+        [[nodiscard]] constexpr bool empty() const noexcept { return count_ == 0; }
+        [[nodiscard]] constexpr Method operator[](std::size_t i) const noexcept { return data_[i]; }
+        constexpr void push_back(Method m) noexcept {
+            if (count_ < data_.size()) data_[count_++] = m;
+        }
+        [[nodiscard]] constexpr const Method* begin() const noexcept { return data_.data(); }
+        [[nodiscard]] constexpr const Method* end() const noexcept { return data_.data() + count_; }
+    };
+
     struct MatchResult {
         const RouteHandler* handler = nullptr;
         RouteMetadata meta{};
         bool path_matched_other_method = false;
-        std::vector<Method> allowed_methods;
+        AllowedMethods allowed_methods{};
     };
+    static_assert(std::is_trivially_copyable_v<MatchResult>);
 
     [[nodiscard]] MatchResult match(Method method, std::string_view path, std::vector<std::pair<std::string, std::string>>& out_params) const;
     [[nodiscard]] bool is_nonblocking_fast_path(Method method, std::string_view path) const noexcept;

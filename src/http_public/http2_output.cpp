@@ -1,6 +1,7 @@
 module fsus.http2.output;
 
 import std;
+import fsus.types;
 import fsus.http.types;
 import fsus.http2.connection;
 import fsus.http2.frames;
@@ -208,7 +209,7 @@ WriteResult flush_impl(
 
 } // namespace
 
-WriteResult OutputQueue::flush(const Write& writer) {
+WriteResult OutputQueue::flush(WriteRef writer) {
     return flush_impl<16>(ring_data(), cap_, head_, count_, wire_, owned_, owners_,
                           slab_head_, slab_tail_, slab_used_, CopySlabCap, writer);
 }

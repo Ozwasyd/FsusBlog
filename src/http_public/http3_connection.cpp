@@ -1,6 +1,7 @@
 module fsus.http3.connection;
 
 import std;
+import fsus.types;
 import fsus.aeds;
 import fsus.http.types;
 import fsus.http3.qpack;
@@ -436,6 +437,11 @@ void ServerConnection::release_request_stream(std::uint64_t sid) {
         sys::close_fd(it->second.response.sendfile_fd);
         it->second.response.sendfile_fd = -1;
     }
+    if (free_req_streams_.size() < 16) {
+        RequestStream recycled = std::move(it->second);
+        recycled.reset_for_reuse();
+        free_req_streams_.push_back(std::move(recycled));
+    }
     req_streams_.erase(it);
     std::erase(respond_rr_order_, sid);
     if (!respond_rr_order_.empty()) respond_rr_cursor_ %= respond_rr_order_.size();
@@ -648,10 +654,11 @@ bool ServerConnection::respond_on_stream(RequestStream& st, http::Response respo
         return true;
     }
 
-    // Free request memory now that dispatch is done and enter outbound DATA streaming
-    st.request = http::Request{};
+    // Release oversized request buffers while preserving warm small capacities for recycling.
+    st.request.reset_for_reuse();
+    if (st.request.body.capacity() > 64 * 1024) std::vector<std::uint8_t>{}.swap(st.request.body);
     st.rx_buf.clear();
-    st.rx_buf.shrink_to_fit();
+    if (st.rx_buf.capacity() > 64 * 1024) std::vector<std::uint8_t>{}.swap(st.rx_buf);
     st.phase = ReqPhase::Responding;
     st.body_sent = 0;
 
@@ -678,7 +685,7 @@ bool ServerConnection::respond_on_stream(RequestStream& st, http::Response respo
 }
 
 bool ServerConnection::process_peer_bidi_stream(std::uint64_t sid, bool fin, bool reset,
-                                                const Dispatch& dispatch, const OnStreamReset& on_reset) {
+                                                DispatchRef dispatch, OnStreamResetRef on_reset) {
     if (reset) {
         if (on_reset) on_reset(sid);
         release_request_stream(sid);
@@ -693,7 +700,11 @@ bool ServerConnection::process_peer_bidi_stream(std::uint64_t sid, bool fin, boo
             quic_.stop_sending(sid, h3_error::RequestRejected);
             return true;
         }
-        RequestStream rs{};
+        RequestStream rs;
+        if (!free_req_streams_.empty()) {
+            rs = std::move(free_req_streams_.back());
+            free_req_streams_.pop_back();
+        }
         rs.id = sid;
         auto [ins, _] = req_streams_.emplace(sid, std::move(rs));
         it = ins;
@@ -880,24 +891,22 @@ bool ServerConnection::process_peer_bidi_stream(std::uint64_t sid, bool fin, boo
     return true;
 }
 
-bool ServerConnection::on_datagram(std::span<const std::uint8_t> datagram,
-                                   std::int64_t now_ns,
-                                   const Dispatch& dispatch,
-                                   const OnStreamReset& on_reset,
-                                   const FileReader& read_file) {
-    if (!quic_.on_datagram(datagram, now_ns)) return false;
+bool ServerConnection::finish_datagram(std::int64_t now_ns,
+                                       DispatchRef dispatch,
+                                       OnStreamResetRef on_reset,
+                                       FileReaderRef read_file) {
     ensure_local_uni_streams();
 
-    auto events = quic_.take_stream_events();
+    quic_.drain_stream_events_into(events_scratch_);
     // Process peer unidirectional control/QPACK streams FIRST so SETTINGS is applied before bidi requests!
-    for (const auto& ev : events) {
+    for (const auto& ev : events_scratch_) {
         if ((ev.stream_id & 0x02u) != 0) {
             if (!process_peer_uni_stream(ev.stream_id, ev.fin, ev.reset_by_peer)) {
                 return false;
             }
         }
     }
-    for (const auto& ev : events) {
+    for (const auto& ev : events_scratch_) {
         if ((ev.stream_id & 0x02u) == 0) {
             // Only client-initiated bidi streams (bit 0 == 0) are valid HTTP/3 requests
             if ((ev.stream_id & 0x01u) != 0) continue;
@@ -918,6 +927,24 @@ bool ServerConnection::on_datagram(std::span<const std::uint8_t> datagram,
     return !quic_.is_closed();
 }
 
+bool ServerConnection::on_datagram(std::span<const std::uint8_t> datagram,
+                                   std::int64_t now_ns,
+                                   DispatchRef dispatch,
+                                   OnStreamResetRef on_reset,
+                                   FileReaderRef read_file) {
+    if (!quic_.on_datagram(datagram, now_ns)) return false;
+    return finish_datagram(now_ns, dispatch, on_reset, read_file);
+}
+
+bool ServerConnection::on_datagram_inplace(std::span<std::uint8_t> datagram,
+                                           std::int64_t now_ns,
+                                           DispatchRef dispatch,
+                                           OnStreamResetRef on_reset,
+                                           FileReaderRef read_file) {
+    if (!quic_.on_datagram_inplace(datagram, now_ns)) return false;
+    return finish_datagram(now_ns, dispatch, on_reset, read_file);
+}
+
 bool ServerConnection::complete(std::uint64_t stream_id, http::Response response, ResponseMeta meta) {
     auto it = req_streams_.find(stream_id);
     if (it == req_streams_.end() || it->second.phase != ReqPhase::Dispatched || quic_.is_closed()) {
@@ -934,7 +961,7 @@ bool ServerConnection::complete_file_read(std::uint64_t stream_id, const std::sh
     return true;
 }
 
-std::size_t ServerConnection::pump(std::int64_t now_ns, const FileReader& read_file) {
+std::size_t ServerConnection::pump(std::int64_t now_ns, FileReaderRef read_file) {
     file_window_retry_ns_ = 0;
     if (respond_rr_order_.empty() || quic_.is_closed() || quic_.is_draining()) return 0;
     std::size_t frames_written = 0;
@@ -1094,15 +1121,15 @@ std::size_t ServerConnection::pump(std::int64_t now_ns, const FileReader& read_f
 }
 
 std::size_t ServerConnection::poll_transmit(std::int64_t now_ns,
-                                            const quic::QuicConnection::DatagramSink& sink,
+                                            quic::QuicConnection::DatagramSinkRef sink,
                                             std::size_t max_datagrams,
-                                            const FileReader& read_file) {
+                                            FileReaderRef read_file) {
     ensure_local_uni_streams();
     (void)pump(now_ns, read_file);
     return quic_.poll_transmit(now_ns, sink, max_datagrams);
 }
 
-void ServerConnection::on_timeout(std::int64_t now_ns, const FileReader& read_file) {
+void ServerConnection::on_timeout(std::int64_t now_ns, FileReaderRef read_file) {
     quic_.on_timeout(now_ns);
     (void)pump(now_ns, read_file);
 }
@@ -1155,7 +1182,7 @@ bool ClientConnection::on_datagram(std::span<const std::uint8_t> datagram, std::
 }
 
 std::size_t ClientConnection::poll_transmit(std::int64_t now_ns,
-                                            const quic::QuicConnection::DatagramSink& sink,
+                                            quic::QuicConnection::DatagramSinkRef sink,
                                             std::size_t max_datagrams) {
     ensure_local_uni_streams();
     return quic_.poll_transmit(now_ns, sink, max_datagrams);
@@ -1247,8 +1274,8 @@ bool ClientConnection::send_grease_uni_stream() {
 }
 
 void ClientConnection::process_events() {
-    auto events = quic_.take_stream_events();
-    for (const auto& ev : events) {
+    quic_.drain_stream_events_into(events_scratch_);
+    for (const auto& ev : events_scratch_) {
         if ((ev.stream_id & 0x02u) != 0) {
             auto& u = peer_uni_[ev.stream_id];
             bool fin = ev.fin;

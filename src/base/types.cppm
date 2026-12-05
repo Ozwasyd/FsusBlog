@@ -1770,4 +1770,69 @@ private:
 };
 
 } // namespace wire
+
+template <typename>
+inline constexpr bool kIsStdFunctionV = false;
+
+template <typename Sig>
+inline constexpr bool kIsStdFunctionV<std::function<Sig>> = true;
+
+// Zero-allocation non-owning 2-pointer callable view for synchronous reactor/protocol callbacks.
+// Implicitly binds to lambdas, function pointers, std::reference_wrapper, and std::function
+// (preserving empty-state semantics when passed a default-constructed std::function).
+template <typename Sig>
+class FunctionRef;
+
+template <typename R, typename... Args>
+class FunctionRef<R(Args...)> {
+    union Storage {
+        void* obj = nullptr;
+        void (*fn)();
+    };
+
+public:
+    constexpr FunctionRef() noexcept = default;
+    constexpr FunctionRef(std::nullptr_t) noexcept {}
+
+    constexpr FunctionRef(R (*fn)(Args...)) noexcept {
+        if (fn != nullptr) {
+            storage_.fn = reinterpret_cast<void (*)()>(fn);
+            thunk_ = [](Storage s, Args... args) -> R {
+                return reinterpret_cast<R (*)(Args...)>(s.fn)(std::forward<Args>(args)...);
+            };
+        }
+    }
+
+    template <typename F>
+        requires (!std::same_as<std::remove_cvref_t<F>, FunctionRef> &&
+                  !std::same_as<std::remove_cvref_t<F>, std::nullptr_t> &&
+                  !std::is_pointer_v<std::remove_cvref_t<F>> &&
+                  std::is_invocable_r_v<R, F&, Args...>)
+    constexpr FunctionRef(F&& f) noexcept {
+        using RawF = std::remove_cvref_t<F>;
+        if constexpr (kIsStdFunctionV<RawF>) {
+            if (!f) return;
+        }
+        storage_.obj = const_cast<void*>(static_cast<const void*>(std::addressof(f)));
+        using QualifiedF = std::remove_reference_t<F>;
+        thunk_ = [](Storage s, Args... args) -> R {
+            if constexpr (std::is_void_v<R>) {
+                std::invoke(*static_cast<QualifiedF*>(s.obj), std::forward<Args>(args)...);
+            } else {
+                return std::invoke(*static_cast<QualifiedF*>(s.obj), std::forward<Args>(args)...);
+            }
+        };
+    }
+
+    [[nodiscard]] constexpr explicit operator bool() const noexcept { return thunk_ != nullptr; }
+
+    R operator()(Args... args) const {
+        return thunk_(storage_, std::forward<Args>(args)...);
+    }
+
+private:
+    Storage storage_{};
+    R (*thunk_)(Storage, Args...) = nullptr;
+};
+
 } // namespace fsus

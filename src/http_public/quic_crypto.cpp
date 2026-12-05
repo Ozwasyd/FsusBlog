@@ -226,6 +226,26 @@ bool decrypt_packet_payload(
     return true;
 }
 
+bool decrypt_packet_payload_to(
+    const PacketKeys& aead_keys,
+    std::span<const std::uint8_t> packet_buf,
+    const UnprotectedHeaderInfo& info,
+    std::span<std::uint8_t> plaintext_dst,
+    std::size_t& out_payload_len) noexcept {
+    if (!aead_keys.ready || info.header_len + AeadTagSize > packet_buf.size()) return false;
+    const std::size_t ct_len = packet_buf.size() - info.header_len - AeadTagSize;
+    if (ct_len > plaintext_dst.size()) return false;
+    const auto nonce = aead_keys.make_nonce(info.packet_number);
+    const std::span<const std::uint8_t, 16> tag(packet_buf.data() + info.header_len + ct_len, 16);
+    const auto aad = packet_buf.first(info.header_len);
+    const auto ct = packet_buf.subspan(info.header_len, ct_len);
+    if (!aead_keys.aead.open(nonce, aad, ct, tag, plaintext_dst.data())) {
+        return false;
+    }
+    out_payload_len = ct_len;
+    return true;
+}
+
 bool unprotect_packet(
     const PacketKeys& keys,
     std::span<std::uint8_t> packet_buf,
