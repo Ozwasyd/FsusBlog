@@ -51,7 +51,20 @@ interface WasmAccelExports {
 interface WasmRuntime {
   readonly exports: WasmAccelExports;
   mem: Uint8Array;
+  u32: Uint32Array;
+  i32: Int32Array;
+  f64: Float64Array;
   postingsBorrowed: boolean;
+}
+
+function syncViews(rt: WasmRuntime): void {
+  const buf = rt.exports.memory.buffer;
+  if (rt.mem.buffer !== buf) {
+    rt.mem = new Uint8Array(buf);
+    rt.u32 = new Uint32Array(buf);
+    rt.i32 = new Int32Array(buf);
+    rt.f64 = new Float64Array(buf);
+  }
 }
 
 let cachedRuntime: WasmRuntime | false | undefined;
@@ -75,7 +88,15 @@ function getRuntime(): WasmRuntime | null {
     const mod = new WebAssembly.Module(bytes);
     const inst = new WebAssembly.Instance(mod);
     const exports = inst.exports as unknown as WasmAccelExports;
-    cachedRuntime = { exports, mem: new Uint8Array(exports.memory.buffer), postingsBorrowed: false };
+    const buf = exports.memory.buffer;
+    cachedRuntime = {
+      exports,
+      mem: new Uint8Array(buf),
+      u32: new Uint32Array(buf),
+      i32: new Int32Array(buf),
+      f64: new Float64Array(buf),
+      postingsBorrowed: false,
+    };
     return cachedRuntime;
   } catch {
     cachedRuntime = false;
@@ -86,14 +107,12 @@ function getRuntime(): WasmRuntime | null {
 function ensureBuffer(rt: WasmRuntime, requiredBytes: number): Uint8Array | null {
   if (rt.postingsBorrowed) return null;
   const neededEnd = WASM_ACCEL_DATA_OFFSET + requiredBytes;
-  if (rt.mem.buffer !== rt.exports.memory.buffer) {
-    rt.mem = new Uint8Array(rt.exports.memory.buffer);
-  }
+  syncViews(rt);
   if (neededEnd > rt.mem.byteLength) {
     const extraPages = Math.ceil((neededEnd - rt.mem.byteLength) / 65_536);
     try {
       rt.exports.memory.grow(extraPages);
-      rt.mem = new Uint8Array(rt.exports.memory.buffer);
+      syncViews(rt);
     } catch {
       return null;
     }
@@ -156,9 +175,7 @@ export function solvePowBatchWasm(
   if (difficulty < 1 || difficulty > 64 || count <= 0 || startNonce < 0) return null;
   const rt = getRuntime();
   if (!rt) return null;
-  if (rt.mem.buffer !== rt.exports.memory.buffer) {
-    rt.mem = new Uint8Array(rt.exports.memory.buffer);
-  }
+  syncViews(rt);
   rt.mem.set(prefix, WASM_ACCEL_POW_PREFIX_OFFSET);
   rt.mem.set(suffix, WASM_ACCEL_POW_SUFFIX_OFFSET);
   return rt.exports.sha256_pow_batch(
@@ -206,11 +223,13 @@ function useFspkScorePageWasm<T>(
   try {
     mem.set(shard, shardPtr);
 
-    const hashView = new Uint32Array(mem.buffer, hashesPtr, hashes.length);
-    for (let i = 0; i < hashes.length; i++) hashView[i] = hashes[i] >>> 0;
+    const u32 = rt.u32;
+    const hashesWord = hashesPtr >>> 2;
+    for (let i = 0; i < hashes.length; i++) u32[hashesWord + i] = hashes[i] >>> 0;
     if (phraseWidth > 0 && phraseSlots) {
-      const slotView = new Int32Array(mem.buffer, phraseSlotsPtr, hashes.length);
-      for (let i = 0; i < hashes.length; i++) slotView[i] = phraseSlots[i] | 0;
+      const i32 = rt.i32;
+      const slotsWord = phraseSlotsPtr >>> 2;
+      for (let i = 0; i < hashes.length; i++) i32[slotsWord + i] = phraseSlots[i] | 0;
     }
 
     const matched = rt.exports.fspk_score_page(
@@ -226,10 +245,13 @@ function useFspkScorePageWasm<T>(
     );
     if (matched < 0) return null;
 
+    const scoresWord = scoresPtr >>> 3;
+    const rowsWord = outRowsPtr >>> 2;
+    const spansWord = spansPtr >>> 2;
     return consume(
-      new Float64Array(mem.buffer, scoresPtr, docCount),
-      new Uint32Array(mem.buffer, outRowsPtr, matched),
-      phraseWidth > 0 ? new Uint32Array(mem.buffer, spansPtr, spansLen) : undefined,
+      rt.f64.subarray(scoresWord, scoresWord + docCount),
+      u32.subarray(rowsWord, rowsWord + matched),
+      phraseWidth > 0 ? u32.subarray(spansWord, spansWord + spansLen) : undefined,
     );
   } finally {
     rt.postingsBorrowed = false;
@@ -293,9 +315,10 @@ export function fspkAccumulateDfWasm(
   if (!mem) return null;
   mem.set(shard, shardPtr);
 
+  const u32 = rt.u32;
   if (hashes.length > 0) {
-    const hashView = new Uint32Array(mem.buffer, hashesPtr, hashes.length);
-    for (let i = 0; i < hashes.length; i++) hashView[i] = hashes[i] >>> 0;
+    const hashesWord = hashesPtr >>> 2;
+    for (let i = 0; i < hashes.length; i++) u32[hashesWord + i] = hashes[i] >>> 0;
   }
 
   const docCount = rt.exports.fspk_accumulate_df(
@@ -308,9 +331,10 @@ export function fspkAccumulateDfWasm(
   );
   if (docCount < 0) return null;
 
-  const totalDocLength = new Float64Array(mem.buffer, outTotalLenPtr, 1)[0];
+  const totalDocLength = rt.f64[outTotalLenPtr >>> 3];
+  const dfsWord = outDfsPtr >>> 2;
   const dfs = hashes.length > 0
-    ? new Uint32Array(mem.buffer, outDfsPtr, hashes.length).slice()
+    ? u32.slice(dfsWord, dfsWord + hashes.length)
     : new Uint32Array(0);
   return { docCount, totalDocLength, dfs };
 }
@@ -344,8 +368,9 @@ function useFspkPostingsWasm<T>(
   rt.postingsBorrowed = true;
   try {
     mem.set(shard, shardPtr);
-    const hashView = new Uint32Array(mem.buffer, hashesPtr, hashes.length);
-    for (let i = 0; i < hashes.length; i++) hashView[i] = hashes[i] >>> 0;
+    const u32 = rt.u32;
+    const hashesWord = hashesPtr >>> 2;
+    for (let i = 0; i < hashes.length; i++) u32[hashesWord + i] = hashes[i] >>> 0;
 
     const candCount = rt.exports.fspk_extract_postings(
       shardPtr,
@@ -357,9 +382,11 @@ function useFspkPostingsWasm<T>(
       seenPtr,
     );
     if (candCount < 0) return null;
+    const tableWord = tablePtr >>> 2;
+    const candWord = candRowsPtr >>> 2;
     return consume(
-      new Uint32Array(mem.buffer, tablePtr, tableWords),
-      new Uint32Array(mem.buffer, candRowsPtr, candCount),
+      u32.subarray(tableWord, tableWord + tableWords),
+      u32.subarray(candWord, candWord + candCount),
     );
   } finally {
     rt.postingsBorrowed = false;

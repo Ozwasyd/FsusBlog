@@ -157,6 +157,9 @@ export function decodeApiError(payload: Uint8Array, httpStatus: number): ApiErro
 }
 
 export function decodeSuccess(payload: Uint8Array): void {
-  if (payload.length !== WireLayouts.SuccessBytes || payload[0] !== 1 || payload.subarray(1).some(Boolean))
+  if (payload.length !== WireLayouts.SuccessBytes || payload[0] !== 1)
     throw new ProtocolError('Invalid AEDS success record');
+  for (let i = 1; i < payload.length; i++) {
+    if (payload[i] !== 0) throw new ProtocolError('Invalid AEDS success record');
+  }
 }
