@@ -1,5 +1,7 @@
-// Hand-written ARM64 (Apple Silicon / ARMv8.2-A FEAT_SHA3) Keccak-f[1600] 1-way & 2-way kernels.
-// 25 lanes pinned in v0..v24 with zero stack spills across all 24 rounds.
+// Hand-written ARM64 (Apple Silicon / ARMv8.2-A FEAT_SHA3) Keccak-f[1600] 1-way, 2-way, and
+// multi-block register-resident absorb kernels.
+// Uses a 6-round cyclic row-rotation schedule (4 x 6 = 24 rounds) with ZERO mov instructions
+// across the entire permutation and ZERO stack spills.
 // Strictly constant-time (zero secret-dependent branches or memory accesses).
 
 #if defined(__aarch64__)
@@ -23,19 +25,135 @@
     .p2align 4
 
 // -----------------------------------------------------------------------------
+// Zero-mov Keccak-f[1600] single-round macro with cyclic row rotation.
+// Inputs:  5 rows (r00..r44) + 5 free scratch regs (f0..f4); v30, v31 always free.
+// Outputs: new Row0 = r40..r44, new Row1 = r00..r04, new Row2 = f0..f4,
+//          new Row3 = r20..r24, new Row4 = r30..r34, new Free = r10..r14.
+// -----------------------------------------------------------------------------
+.macro KECCAK_ROUND r00,r01,r02,r03,r04, r10,r11,r12,r13,r14, r20,r21,r22,r23,r24, r30,r31,r32,r33,r34, r40,r41,r42,r43,r44, f0,f1,f2,f3,f4, is_x2
+    // Theta: column parities C[0..4] -> f0..f4
+    eor3    \f0\().16b, \r00\().16b, \r10\().16b, \r20\().16b
+    eor3    \f1\().16b, \r01\().16b, \r11\().16b, \r21\().16b
+    eor3    \f2\().16b, \r02\().16b, \r12\().16b, \r22\().16b
+    eor3    \f3\().16b, \r03\().16b, \r13\().16b, \r23\().16b
+    eor3    \f4\().16b, \r04\().16b, \r14\().16b, \r24\().16b
+
+    eor3    \f0\().16b, \f0\().16b,  \r30\().16b, \r40\().16b
+    eor3    \f1\().16b, \f1\().16b,  \r31\().16b, \r41\().16b
+    eor3    \f2\().16b, \f2\().16b,  \r32\().16b, \r42\().16b
+    eor3    \f3\().16b, \f3\().16b,  \r33\().16b, \r43\().16b
+    eor3    \f4\().16b, \f4\().16b,  \r34\().16b, \r44\().16b
+
+    // D[0..4] -> v30, v31, f1, f2, f3 (f0, f4 freed after D4)
+    rax1    v30.2d,     \f4\().2d,   \f1\().2d
+    rax1    v31.2d,     \f0\().2d,   \f2\().2d
+    rax1    \f1\().2d,  \f1\().2d,   \f3\().2d
+    rax1    \f2\().2d,  \f2\().2d,   \f4\().2d
+    rax1    \f3\().2d,  \f3\().2d,   \f0\().2d
+
+    // Fused Theta-XOR + Rho + Pi along the single 24-cycle (new lane 10 kept directly in f4!)
+    eor     \r00\().16b, \r00\().16b, v30.16b
+    xar     \f4\().2d,   \r01\().2d,  v31.2d,    #63
+    xar     \r01\().2d,  \r11\().2d,  v31.2d,    #20
+    xar     \r11\().2d,  \r14\().2d,  \f3\().2d, #44
+    xar     \r14\().2d,  \r42\().2d,  \f1\().2d, #3
+    xar     \r42\().2d,  \r24\().2d,  \f3\().2d, #25
+    xar     \r24\().2d,  \r40\().2d,  v30.2d,    #46
+    xar     \r40\().2d,  \r02\().2d,  \f1\().2d, #2
+    xar     \r02\().2d,  \r22\().2d,  \f1\().2d, #21
+    xar     \r22\().2d,  \r23\().2d,  \f2\().2d, #39
+    xar     \r23\().2d,  \r34\().2d,  \f3\().2d, #56
+    xar     \r34\().2d,  \r43\().2d,  \f2\().2d, #8
+    xar     \r43\().2d,  \r30\().2d,  v30.2d,    #23
+    xar     \r30\().2d,  \r04\().2d,  \f3\().2d, #37
+    xar     \r04\().2d,  \r44\().2d,  \f3\().2d, #50
+    xar     \r44\().2d,  \r41\().2d,  v31.2d,    #62
+    xar     \r41\().2d,  \r13\().2d,  \f2\().2d, #9
+    xar     \r13\().2d,  \r31\().2d,  v31.2d,    #19
+    xar     \r31\().2d,  \r10\().2d,  v30.2d,    #28
+    xar     \r10\().2d,  \r03\().2d,  \f2\().2d, #36
+    xar     \r03\().2d,  \r33\().2d,  \f2\().2d, #43
+    xar     \r33\().2d,  \r32\().2d,  \f1\().2d, #49
+    xar     \r32\().2d,  \r21\().2d,  v31.2d,    #54
+    xar     \r21\().2d,  \r12\().2d,  \f1\().2d, #58
+    xar     \r12\().2d,  \r20\().2d,  v30.2d,    #61
+
+    // Zero-mov Chi: write each row directly into the vacated registers of the prior row!
+    // Row 2 (f4, r21..r24) -> f0..f4 (frees r20..r24)
+    bcax    \f0\().16b,  \f4\().16b,  \r22\().16b, \r21\().16b
+    bcax    \f1\().16b,  \r21\().16b, \r23\().16b, \r22\().16b
+    bcax    \f2\().16b,  \r22\().16b, \r24\().16b, \r23\().16b
+    bcax    \f3\().16b,  \r23\().16b, \f4\().16b,  \r24\().16b
+    bcax    \f4\().16b,  \r24\().16b, \r21\().16b, \f4\().16b
+
+    // Row 3 (r30..r34) -> r20..r24 (frees r30..r34)
+    bcax    \r20\().16b, \r30\().16b, \r32\().16b, \r31\().16b
+    bcax    \r21\().16b, \r31\().16b, \r33\().16b, \r32\().16b
+    bcax    \r22\().16b, \r32\().16b, \r34\().16b, \r33\().16b
+    bcax    \r23\().16b, \r33\().16b, \r30\().16b, \r34\().16b
+    bcax    \r24\().16b, \r34\().16b, \r31\().16b, \r30\().16b
+
+    // Row 4 (r40..r44) -> r30..r34 (frees r40..r44)
+    bcax    \r30\().16b, \r40\().16b, \r42\().16b, \r41\().16b
+    bcax    \r31\().16b, \r41\().16b, \r43\().16b, \r42\().16b
+    bcax    \r32\().16b, \r42\().16b, \r44\().16b, \r43\().16b
+    bcax    \r33\().16b, \r43\().16b, \r40\().16b, \r44\().16b
+    bcax    \r34\().16b, \r44\().16b, \r41\().16b, \r40\().16b
+
+    // Row 0 (r00..r04) -> r40..r44 (frees r00..r04) + Iota on r40
+    .if \is_x2 == 1
+    ld1r    {v31.2d}, [x1], #8
+    .else
+    ldr     d31, [x1], #8
+    .endif
+    bcax    \r40\().16b, \r00\().16b, \r02\().16b, \r01\().16b
+    bcax    \r41\().16b, \r01\().16b, \r03\().16b, \r02\().16b
+    bcax    \r42\().16b, \r02\().16b, \r04\().16b, \r03\().16b
+    bcax    \r43\().16b, \r03\().16b, \r00\().16b, \r04\().16b
+    bcax    \r44\().16b, \r04\().16b, \r01\().16b, \r00\().16b
+    .if \is_x2 == 1
+    eor     \r40\().16b, \r40\().16b, v31.16b
+    .else
+    eor     \r40\().8b,  \r40\().8b,  v31.8b
+    .endif
+
+    // Row 1 (r10..r14) -> r00..r04 (frees r10..r14)
+    bcax    \r00\().16b, \r10\().16b, \r12\().16b, \r11\().16b
+    bcax    \r01\().16b, \r11\().16b, \r13\().16b, \r12\().16b
+    bcax    \r02\().16b, \r12\().16b, \r14\().16b, \r13\().16b
+    bcax    \r03\().16b, \r13\().16b, \r10\().16b, \r14\().16b
+    bcax    \r04\().16b, \r14\().16b, \r11\().16b, \r10\().16b
+.endm
+
+// 6-round unrolled body (returns exact state back to v0..v24 after 6 rounds!)
+.macro KECCAK_6ROUNDS is_x2
+    // R0: G0, G1, G2, G3, G4, F=G5
+    KECCAK_ROUND v0,v1,v2,v3,v4, v5,v6,v7,v8,v9, v10,v11,v12,v13,v14, v15,v16,v17,v18,v19, v20,v21,v22,v23,v24, v25,v26,v27,v28,v29, \is_x2
+    // R1: G4, G0, G5, G2, G3, F=G1
+    KECCAK_ROUND v20,v21,v22,v23,v24, v0,v1,v2,v3,v4, v25,v26,v27,v28,v29, v10,v11,v12,v13,v14, v15,v16,v17,v18,v19, v5,v6,v7,v8,v9, \is_x2
+    // R2: G3, G4, G1, G5, G2, F=G0
+    KECCAK_ROUND v15,v16,v17,v18,v19, v20,v21,v22,v23,v24, v5,v6,v7,v8,v9, v25,v26,v27,v28,v29, v10,v11,v12,v13,v14, v0,v1,v2,v3,v4, \is_x2
+    // R3: G2, G3, G0, G1, G5, F=G4
+    KECCAK_ROUND v10,v11,v12,v13,v14, v15,v16,v17,v18,v19, v0,v1,v2,v3,v4, v5,v6,v7,v8,v9, v25,v26,v27,v28,v29, v20,v21,v22,v23,v24, \is_x2
+    // R4: G5, G2, G4, G0, G1, F=G3
+    KECCAK_ROUND v25,v26,v27,v28,v29, v10,v11,v12,v13,v14, v20,v21,v22,v23,v24, v0,v1,v2,v3,v4, v5,v6,v7,v8,v9, v15,v16,v17,v18,v19, \is_x2
+    // R5: G1, G5, G3, G4, G0, F=G2
+    KECCAK_ROUND v5,v6,v7,v8,v9, v25,v26,v27,v28,v29, v15,v16,v17,v18,v19, v20,v21,v22,v23,v24, v0,v1,v2,v3,v4, v10,v11,v12,v13,v14, \is_x2
+.endm
+
+// -----------------------------------------------------------------------------
 // void fsus_keccak_f1600_x2_arm64(uint64_t state_x2[50])
 //   state_x2[2*i + 0] = lane i of state 0
 //   state_x2[2*i + 1] = lane i of state 1
 // -----------------------------------------------------------------------------
+    .p2align 4
     .globl SYM(fsus_keccak_f1600_x2_arm64)
 SYM(fsus_keccak_f1600_x2_arm64):
-    // Save AAPCS64 callee-saved d8..d15 (64 bytes, 16-byte aligned)
     stp     d8,  d9,  [sp, #-64]!
     stp     d10, d11, [sp, #16]
     stp     d12, d13, [sp, #32]
     stp     d14, d15, [sp, #48]
 
-    // Load all 25 dual-lane vectors into v0..v24
     mov     x2, x0
     ld1     {v0.2d,  v1.2d,  v2.2d,  v3.2d},  [x2], #64
     ld1     {v4.2d,  v5.2d,  v6.2d,  v7.2d},  [x2], #64
@@ -46,123 +164,14 @@ SYM(fsus_keccak_f1600_x2_arm64):
     ld1     {v24.2d}, [x2]
 
     load_sym_addr x1, L_keccak_rc
-    mov     w3, #24
+    mov     w3, #4
 
     .p2align 4
-L_k2_round:
-    // Theta: column parities C[0..4] -> v25..v29
-    eor3    v25.16b, v0.16b,  v5.16b,  v10.16b
-    eor3    v26.16b, v1.16b,  v6.16b,  v11.16b
-    eor3    v27.16b, v2.16b,  v7.16b,  v12.16b
-    eor3    v28.16b, v3.16b,  v8.16b,  v13.16b
-    eor3    v29.16b, v4.16b,  v9.16b,  v14.16b
-
-    eor3    v25.16b, v25.16b, v15.16b, v20.16b
-    eor3    v26.16b, v26.16b, v16.16b, v21.16b
-    eor3    v27.16b, v27.16b, v17.16b, v22.16b
-    eor3    v28.16b, v28.16b, v18.16b, v23.16b
-    eor3    v29.16b, v29.16b, v19.16b, v24.16b
-
-    // D[x] = C[(x+4)%5] ^ ROTL64(C[(x+1)%5], 1)
-    // Mapping: D0=v30, D1=v31, D2=v26, D3=v27, D4=v28 (v25, v29 freed after D4)
-    rax1    v30.2d, v29.2d, v26.2d      // D0 = C4 ^ rol1(C1)
-    rax1    v31.2d, v25.2d, v27.2d      // D1 = C0 ^ rol1(C2)
-    rax1    v26.2d, v26.2d, v28.2d      // D2 = C1 ^ rol1(C3)
-    rax1    v27.2d, v27.2d, v29.2d      // D3 = C2 ^ rol1(C4)
-    rax1    v28.2d, v28.2d, v25.2d      // D4 = C3 ^ rol1(C0)
-
-    // Fused Theta-XOR + Rho + Pi along the single 24-cycle
-    eor     v0.16b,  v0.16b,  v30.16b   // (0,0) rotl 0
-    xar     v29.2d,  v1.2d,   v31.2d, #63  // saved -> v10 (rotl 1)
-    xar     v1.2d,   v6.2d,   v31.2d, #20  // rotl 44
-    xar     v6.2d,   v9.2d,   v28.2d, #44  // rotl 20
-    xar     v9.2d,   v22.2d,  v26.2d, #3   // rotl 61
-    xar     v22.2d,  v14.2d,  v28.2d, #25  // rotl 39
-    xar     v14.2d,  v20.2d,  v30.2d, #46  // rotl 18
-    xar     v20.2d,  v2.2d,   v26.2d, #2   // rotl 62
-    xar     v2.2d,   v12.2d,  v26.2d, #21  // rotl 43
-    xar     v12.2d,  v13.2d,  v27.2d, #39  // rotl 25
-    xar     v13.2d,  v19.2d,  v28.2d, #56  // rotl 8
-    xar     v19.2d,  v23.2d,  v27.2d, #8   // rotl 56
-    xar     v23.2d,  v15.2d,  v30.2d, #23  // rotl 41
-    xar     v15.2d,  v4.2d,   v28.2d, #37  // rotl 27
-    xar     v4.2d,   v24.2d,  v28.2d, #50  // rotl 14
-    xar     v24.2d,  v21.2d,  v31.2d, #62  // rotl 2
-    xar     v21.2d,  v8.2d,   v27.2d, #9   // rotl 55
-    xar     v8.2d,   v16.2d,  v31.2d, #19  // rotl 45
-    xar     v16.2d,  v5.2d,   v30.2d, #28  // rotl 36
-    xar     v5.2d,   v3.2d,   v27.2d, #36  // rotl 28
-    xar     v3.2d,   v18.2d,  v27.2d, #43  // rotl 21
-    xar     v18.2d,  v17.2d,  v26.2d, #49  // rotl 15
-    xar     v17.2d,  v11.2d,  v31.2d, #54  // rotl 10
-    xar     v11.2d,  v7.2d,   v26.2d, #58  // rotl 6
-    xar     v7.2d,   v10.2d,  v30.2d, #61  // rotl 3
-    mov     v10.16b, v29.16b
-
-    // Chi (row by row using 1-instruction BCAX)
-    // Row 0: v0..v4
-    bcax    v25.16b, v0.16b,  v2.16b,  v1.16b
-    bcax    v26.16b, v1.16b,  v3.16b,  v2.16b
-    bcax    v27.16b, v2.16b,  v4.16b,  v3.16b
-    bcax    v28.16b, v3.16b,  v0.16b,  v4.16b
-    bcax    v4.16b,  v4.16b,  v1.16b,  v0.16b
-    mov     v0.16b,  v25.16b
-    mov     v1.16b,  v26.16b
-    mov     v2.16b,  v27.16b
-    mov     v3.16b,  v28.16b
-
-    // Row 1: v5..v9
-    bcax    v25.16b, v5.16b,  v7.16b,  v6.16b
-    bcax    v26.16b, v6.16b,  v8.16b,  v7.16b
-    bcax    v27.16b, v7.16b,  v9.16b,  v8.16b
-    bcax    v28.16b, v8.16b,  v5.16b,  v9.16b
-    bcax    v9.16b,  v9.16b,  v6.16b,  v5.16b
-    mov     v5.16b,  v25.16b
-    mov     v6.16b,  v26.16b
-    mov     v7.16b,  v27.16b
-    mov     v8.16b,  v28.16b
-
-    // Row 2: v10..v14
-    bcax    v25.16b, v10.16b, v12.16b, v11.16b
-    bcax    v26.16b, v11.16b, v13.16b, v12.16b
-    bcax    v27.16b, v12.16b, v14.16b, v13.16b
-    bcax    v28.16b, v13.16b, v10.16b, v14.16b
-    bcax    v14.16b, v14.16b, v11.16b, v10.16b
-    mov     v10.16b, v25.16b
-    mov     v11.16b, v26.16b
-    mov     v12.16b, v27.16b
-    mov     v13.16b, v28.16b
-
-    // Row 3: v15..v19
-    bcax    v25.16b, v15.16b, v17.16b, v16.16b
-    bcax    v26.16b, v16.16b, v18.16b, v17.16b
-    bcax    v27.16b, v17.16b, v19.16b, v18.16b
-    bcax    v28.16b, v18.16b, v15.16b, v19.16b
-    bcax    v19.16b, v19.16b, v16.16b, v15.16b
-    mov     v15.16b, v25.16b
-    mov     v16.16b, v26.16b
-    mov     v17.16b, v27.16b
-    mov     v18.16b, v28.16b
-
-    // Row 4: v20..v24
-    bcax    v25.16b, v20.16b, v22.16b, v21.16b
-    bcax    v26.16b, v21.16b, v23.16b, v22.16b
-    bcax    v27.16b, v22.16b, v24.16b, v23.16b
-    bcax    v28.16b, v23.16b, v20.16b, v24.16b
-    bcax    v24.16b, v24.16b, v21.16b, v20.16b
-    mov     v20.16b, v25.16b
-    mov     v21.16b, v26.16b
-    mov     v22.16b, v27.16b
-    mov     v23.16b, v28.16b
-
-    // Iota: XOR round constant into both lanes of v0
-    ld1r    {v31.2d}, [x1], #8
-    eor     v0.16b, v0.16b, v31.16b
-
+L_k2_round6:
+    KECCAK_6ROUNDS 1
     subs    w3, w3, #1
-    b.ne    L_k2_round
+    b.ne    L_k2_round6
 
-    // Store all 25 dual-lane vectors back to state_x2
     mov     x2, x0
     st1     {v0.2d,  v1.2d,  v2.2d,  v3.2d},  [x2], #64
     st1     {v4.2d,  v5.2d,  v6.2d,  v7.2d},  [x2], #64
@@ -190,168 +199,162 @@ SYM(fsus_keccak_f1600_arm64):
     stp     d12, d13, [sp, #32]
     stp     d14, d15, [sp, #48]
 
-    ldr     d0,  [x0, #0]
-    ldr     d1,  [x0, #8]
-    ldr     d2,  [x0, #16]
-    ldr     d3,  [x0, #24]
-    ldr     d4,  [x0, #32]
-    ldr     d5,  [x0, #40]
-    ldr     d6,  [x0, #48]
-    ldr     d7,  [x0, #56]
-    ldr     d8,  [x0, #64]
-    ldr     d9,  [x0, #72]
-    ldr     d10, [x0, #80]
-    ldr     d11, [x0, #88]
-    ldr     d12, [x0, #96]
-    ldr     d13, [x0, #104]
-    ldr     d14, [x0, #112]
-    ldr     d15, [x0, #120]
-    ldr     d16, [x0, #128]
-    ldr     d17, [x0, #136]
-    ldr     d18, [x0, #144]
-    ldr     d19, [x0, #152]
-    ldr     d20, [x0, #160]
-    ldr     d21, [x0, #168]
-    ldr     d22, [x0, #176]
-    ldr     d23, [x0, #184]
-    ldr     d24, [x0, #192]
+    ldp     d0,  d1,  [x0, #0]
+    ldp     d2,  d3,  [x0, #16]
+    ldp     d4,  d5,  [x0, #32]
+    ldp     d6,  d7,  [x0, #48]
+    ldp     d8,  d9,  [x0, #64]
+    ldp     d10, d11, [x0, #80]
+    ldp     d12, d13, [x0, #96]
+    ldp     d14, d15, [x0, #112]
+    ldp     d16, d17, [x0, #128]
+    ldp     d18, d19, [x0, #144]
+    ldp     d20, d21, [x0, #160]
+    ldp     d22, d23, [x0, #176]
+    ldr     d24,      [x0, #192]
 
     load_sym_addr x1, L_keccak_rc
-    mov     w3, #24
+    mov     w3, #4
 
     .p2align 4
-L_k1_round:
-    eor3    v25.16b, v0.16b,  v5.16b,  v10.16b
-    eor3    v26.16b, v1.16b,  v6.16b,  v11.16b
-    eor3    v27.16b, v2.16b,  v7.16b,  v12.16b
-    eor3    v28.16b, v3.16b,  v8.16b,  v13.16b
-    eor3    v29.16b, v4.16b,  v9.16b,  v14.16b
-
-    eor3    v25.16b, v25.16b, v15.16b, v20.16b
-    eor3    v26.16b, v26.16b, v16.16b, v21.16b
-    eor3    v27.16b, v27.16b, v17.16b, v22.16b
-    eor3    v28.16b, v28.16b, v18.16b, v23.16b
-    eor3    v29.16b, v29.16b, v19.16b, v24.16b
-
-    rax1    v30.2d, v29.2d, v26.2d
-    rax1    v31.2d, v25.2d, v27.2d
-    rax1    v26.2d, v26.2d, v28.2d
-    rax1    v27.2d, v27.2d, v29.2d
-    rax1    v28.2d, v28.2d, v25.2d
-
-    eor     v0.16b,  v0.16b,  v30.16b
-    xar     v29.2d,  v1.2d,   v31.2d, #63
-    xar     v1.2d,   v6.2d,   v31.2d, #20
-    xar     v6.2d,   v9.2d,   v28.2d, #44
-    xar     v9.2d,   v22.2d,  v26.2d, #3
-    xar     v22.2d,  v14.2d,  v28.2d, #25
-    xar     v14.2d,  v20.2d,  v30.2d, #46
-    xar     v20.2d,  v2.2d,   v26.2d, #2
-    xar     v2.2d,   v12.2d,  v26.2d, #21
-    xar     v12.2d,  v13.2d,  v27.2d, #39
-    xar     v13.2d,  v19.2d,  v28.2d, #56
-    xar     v19.2d,  v23.2d,  v27.2d, #8
-    xar     v23.2d,  v15.2d,  v30.2d, #23
-    xar     v15.2d,  v4.2d,   v28.2d, #37
-    xar     v4.2d,   v24.2d,  v28.2d, #50
-    xar     v24.2d,  v21.2d,  v31.2d, #62
-    xar     v21.2d,  v8.2d,   v27.2d, #9
-    xar     v8.2d,   v16.2d,  v31.2d, #19
-    xar     v16.2d,  v5.2d,   v30.2d, #28
-    xar     v5.2d,   v3.2d,   v27.2d, #36
-    xar     v3.2d,   v18.2d,  v27.2d, #43
-    xar     v18.2d,  v17.2d,  v26.2d, #49
-    xar     v17.2d,  v11.2d,  v31.2d, #54
-    xar     v11.2d,  v7.2d,   v26.2d, #58
-    xar     v7.2d,   v10.2d,  v30.2d, #61
-    mov     v10.16b, v29.16b
-
-    bcax    v25.16b, v0.16b,  v2.16b,  v1.16b
-    bcax    v26.16b, v1.16b,  v3.16b,  v2.16b
-    bcax    v27.16b, v2.16b,  v4.16b,  v3.16b
-    bcax    v28.16b, v3.16b,  v0.16b,  v4.16b
-    bcax    v4.16b,  v4.16b,  v1.16b,  v0.16b
-    mov     v0.16b,  v25.16b
-    mov     v1.16b,  v26.16b
-    mov     v2.16b,  v27.16b
-    mov     v3.16b,  v28.16b
-
-    bcax    v25.16b, v5.16b,  v7.16b,  v6.16b
-    bcax    v26.16b, v6.16b,  v8.16b,  v7.16b
-    bcax    v27.16b, v7.16b,  v9.16b,  v8.16b
-    bcax    v28.16b, v8.16b,  v5.16b,  v9.16b
-    bcax    v9.16b,  v9.16b,  v6.16b,  v5.16b
-    mov     v5.16b,  v25.16b
-    mov     v6.16b,  v26.16b
-    mov     v7.16b,  v27.16b
-    mov     v8.16b,  v28.16b
-
-    bcax    v25.16b, v10.16b, v12.16b, v11.16b
-    bcax    v26.16b, v11.16b, v13.16b, v12.16b
-    bcax    v27.16b, v12.16b, v14.16b, v13.16b
-    bcax    v28.16b, v13.16b, v10.16b, v14.16b
-    bcax    v14.16b, v14.16b, v11.16b, v10.16b
-    mov     v10.16b, v25.16b
-    mov     v11.16b, v26.16b
-    mov     v12.16b, v27.16b
-    mov     v13.16b, v28.16b
-
-    bcax    v25.16b, v15.16b, v17.16b, v16.16b
-    bcax    v26.16b, v16.16b, v18.16b, v17.16b
-    bcax    v27.16b, v17.16b, v19.16b, v18.16b
-    bcax    v28.16b, v18.16b, v15.16b, v19.16b
-    bcax    v19.16b, v19.16b, v16.16b, v15.16b
-    mov     v15.16b, v25.16b
-    mov     v16.16b, v26.16b
-    mov     v17.16b, v27.16b
-    mov     v18.16b, v28.16b
-
-    bcax    v25.16b, v20.16b, v22.16b, v21.16b
-    bcax    v26.16b, v21.16b, v23.16b, v22.16b
-    bcax    v27.16b, v22.16b, v24.16b, v23.16b
-    bcax    v28.16b, v23.16b, v20.16b, v24.16b
-    bcax    v24.16b, v24.16b, v21.16b, v20.16b
-    mov     v20.16b, v25.16b
-    mov     v21.16b, v26.16b
-    mov     v22.16b, v27.16b
-    mov     v23.16b, v28.16b
-
-    ldr     d31, [x1], #8
-    eor     v0.8b, v0.8b, v31.8b
-
+L_k1_round6:
+    KECCAK_6ROUNDS 0
     subs    w3, w3, #1
-    b.ne    L_k1_round
+    b.ne    L_k1_round6
 
-    str     d0,  [x0, #0]
-    str     d1,  [x0, #8]
-    str     d2,  [x0, #16]
-    str     d3,  [x0, #24]
-    str     d4,  [x0, #32]
-    str     d5,  [x0, #40]
-    str     d6,  [x0, #48]
-    str     d7,  [x0, #56]
-    str     d8,  [x0, #64]
-    str     d9,  [x0, #72]
-    str     d10, [x0, #80]
-    str     d11, [x0, #88]
-    str     d12, [x0, #96]
-    str     d13, [x0, #104]
-    str     d14, [x0, #112]
-    str     d15, [x0, #120]
-    str     d16, [x0, #128]
-    str     d17, [x0, #136]
-    str     d18, [x0, #144]
-    str     d19, [x0, #152]
-    str     d20, [x0, #160]
-    str     d21, [x0, #168]
-    str     d22, [x0, #176]
-    str     d23, [x0, #184]
-    str     d24, [x0, #192]
+    stp     d0,  d1,  [x0, #0]
+    stp     d2,  d3,  [x0, #16]
+    stp     d4,  d5,  [x0, #32]
+    stp     d6,  d7,  [x0, #48]
+    stp     d8,  d9,  [x0, #64]
+    stp     d10, d11, [x0, #80]
+    stp     d12, d13, [x0, #96]
+    stp     d14, d15, [x0, #112]
+    stp     d16, d17, [x0, #128]
+    stp     d18, d19, [x0, #144]
+    stp     d20, d21, [x0, #160]
+    stp     d22, d23, [x0, #176]
+    str     d24,      [x0, #192]
 
     ldp     d14, d15, [sp, #48]
     ldp     d12, d13, [sp, #32]
     ldp     d10, d11, [sp, #16]
     ldp     d8,  d9,  [sp], #64
+    ret
+
+// -----------------------------------------------------------------------------
+// void fsus_keccak_absorb_blocks_arm64(
+//     uint64_t state[25], const uint8_t* data, size_t nblocks, size_t rate_words)
+//   x0 = state[25], x1 = data, x2 = nblocks, x3 = rate_words (9, 13, 17, or 21)
+//   Keeps all 25 lanes pinned in v0..v24 across ALL blocks (zero per-block memory traffic!).
+// -----------------------------------------------------------------------------
+    .p2align 4
+    .globl SYM(fsus_keccak_absorb_blocks_arm64)
+SYM(fsus_keccak_absorb_blocks_arm64):
+    cbz     x2, L_kabs_ret
+
+    stp     d8,  d9,  [sp, #-64]!
+    stp     d10, d11, [sp, #16]
+    stp     d12, d13, [sp, #32]
+    stp     d14, d15, [sp, #48]
+
+    ldp     d0,  d1,  [x0, #0]
+    ldp     d2,  d3,  [x0, #16]
+    ldp     d4,  d5,  [x0, #32]
+    ldp     d6,  d7,  [x0, #48]
+    ldp     d8,  d9,  [x0, #64]
+    ldp     d10, d11, [x0, #80]
+    ldp     d12, d13, [x0, #96]
+    ldp     d14, d15, [x0, #112]
+    ldp     d16, d17, [x0, #128]
+    ldp     d18, d19, [x0, #144]
+    ldp     d20, d21, [x0, #160]
+    ldp     d22, d23, [x0, #176]
+    ldr     d24,      [x0, #192]
+
+    // Keep data ptr in x4, rate_words in x5, RC table base in x6; x1 is used by KECCAK_6ROUNDS!
+    mov     x4, x1
+    mov     x5, x3
+    load_sym_addr x6, L_keccak_rc
+
+    .macro XOR_PAIR va, vb
+        ldp     d25, d26, [x4], #16
+        eor     \va\().8b, \va\().8b, v25.8b
+        eor     \vb\().8b, \vb\().8b, v26.8b
+    .endm
+
+    .p2align 4
+L_kabs_blk:
+    // Fast unrolled XOR for FIPS 202 rates: 9 (SHA3-512), 13 (SHA3-384), 17 (SHAKE256/SHA3-256), 21 (SHAKE128)
+    XOR_PAIR v0,  v1
+    XOR_PAIR v2,  v3
+    XOR_PAIR v4,  v5
+    XOR_PAIR v6,  v7
+    cmp     x5, #9
+    b.eq    L_kabs_r9
+
+    XOR_PAIR v8,  v9
+    XOR_PAIR v10, v11
+    cmp     x5, #13
+    b.eq    L_kabs_r13
+
+    XOR_PAIR v12, v13
+    XOR_PAIR v14, v15
+    cmp     x5, #17
+    b.eq    L_kabs_r17
+
+    // rate_words == 21 (SHAKE128, 168 B)
+    XOR_PAIR v16, v17
+    XOR_PAIR v18, v19
+    ldr     d25, [x4], #8
+    eor     v20.8b, v20.8b, v25.8b
+    b       L_kabs_perm
+
+L_kabs_r9:
+    ldr     d25, [x4], #8
+    eor     v8.8b, v8.8b, v25.8b
+    b       L_kabs_perm
+
+L_kabs_r13:
+    ldr     d25, [x4], #8
+    eor     v12.8b, v12.8b, v25.8b
+    b       L_kabs_perm
+
+L_kabs_r17:
+    ldr     d25, [x4], #8
+    eor     v16.8b, v16.8b, v25.8b
+
+L_kabs_perm:
+    mov     x1, x6
+    mov     w3, #4
+    .p2align 4
+L_kabs_r6:
+    KECCAK_6ROUNDS 0
+    subs    w3, w3, #1
+    b.ne    L_kabs_r6
+
+    subs    x2, x2, #1
+    b.ne    L_kabs_blk
+
+    stp     d0,  d1,  [x0, #0]
+    stp     d2,  d3,  [x0, #16]
+    stp     d4,  d5,  [x0, #32]
+    stp     d6,  d7,  [x0, #48]
+    stp     d8,  d9,  [x0, #64]
+    stp     d10, d11, [x0, #80]
+    stp     d12, d13, [x0, #96]
+    stp     d14, d15, [x0, #112]
+    stp     d16, d17, [x0, #128]
+    stp     d18, d19, [x0, #144]
+    stp     d20, d21, [x0, #160]
+    stp     d22, d23, [x0, #176]
+    str     d24,      [x0, #192]
+
+    ldp     d14, d15, [sp, #48]
+    ldp     d12, d13, [sp, #32]
+    ldp     d10, d11, [sp, #16]
+    ldp     d8,  d9,  [sp], #64
+L_kabs_ret:
     ret
 
 #if defined(__APPLE__)

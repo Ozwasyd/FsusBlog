@@ -121,17 +121,26 @@ void hkdf_expand_label_sha384(
     std::span<const std::uint8_t> context,
     std::span<std::uint8_t> out) noexcept;
 
-// Pre-expanded hardware-accelerated AES-128/256-GCM + ECB context (zero-alloc QUIC packet AEAD & header protection)
+// Pre-expanded hardware-accelerated AES-128/256-GCM + ECB/CTR context (zero-alloc QUIC/DRBG/SIV crypto)
 class alignas(16) AesGcmContext {
 public:
     AesGcmContext() noexcept = default;
     void init_aes128(std::span<const std::uint8_t, 16> key) noexcept;
     void init_aes256(std::span<const std::uint8_t, 32> key) noexcept;
+    // Key-schedule-only initialization (skips GHASH H^1..H^8 precomputation for ECB/CTR/DRBG/QUIC-HP/SIV)
+    void init_aes128_ecb_only(std::span<const std::uint8_t, 16> key) noexcept;
+    void init_aes256_ecb_only(std::span<const std::uint8_t, 32> key) noexcept;
     [[nodiscard]] bool initialized() const noexcept { return rounds_ == 10 || rounds_ == 14; }
     [[nodiscard]] std::uint8_t rounds() const noexcept { return rounds_; }
 
     // Single-block AES-ECB (used for RFC 9001 §5.4.3 QUIC header protection mask generation)
     [[nodiscard]] std::array<std::uint8_t, 16> encrypt_block(std::span<const std::uint8_t, 16> in) const noexcept;
+    // Pipelined multi-block AES-ECB (in_blocks and out_blocks may alias)
+    void encrypt_blocks_ecb(const std::uint8_t* in_blocks, std::uint8_t* out_blocks, std::size_t nblocks) const noexcept;
+    // Pipelined NIST SP 800-90A CTR_DRBG big-endian 128-bit pre-increment counter block generation
+    void generate_ctr_be128_blocks(std::span<std::uint8_t, 16> v_inout, std::uint8_t* out_blocks, std::size_t nblocks) const noexcept;
+    // Pipelined RFC 8452 AES-GCM-SIV little-endian 32-bit counter stream XOR (dst may alias src)
+    void xor_ctr_le32(std::span<const std::uint8_t, 16> init_ctr, const std::uint8_t* src, std::uint8_t* dst, std::size_t len) const noexcept;
 
     // Zero-allocation in-place/buffer-to-buffer AEAD seal & open (dst may alias src for in-place QUIC crypto)
     void seal(

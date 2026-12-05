@@ -2,6 +2,7 @@ module fsus.quic.crypto;
 
 import std;
 import fsus.types;
+import fsus.secure_mem;
 import fsus.crypto;
 import fsus.quic.wire;
 
@@ -24,7 +25,9 @@ void PacketKeys::init_from_secret(CipherSuite cs, std::span<const std::uint8_t> 
         crypto::hkdf_expand_label_sha256(sec, "quic iv", {}, iv);
         crypto::hkdf_expand_label_sha256(sec, "quic hp", {}, hp_key);
         aead.init_aes128(key);
-        hp.init_aes128(hp_key);
+        hp.init_aes128_ecb_only(hp_key);
+        sec::secure_zero(key);
+        sec::secure_zero(hp_key);
     } else {
         std::span<const std::uint8_t, 48> sec(secret.data(), 48);
         std::array<std::uint8_t, 32> key{};
@@ -33,7 +36,9 @@ void PacketKeys::init_from_secret(CipherSuite cs, std::span<const std::uint8_t> 
         crypto::hkdf_expand_label_sha384(sec, "quic iv", {}, iv);
         crypto::hkdf_expand_label_sha384(sec, "quic hp", {}, hp_key);
         aead.init_aes256(key);
-        hp.init_aes256(hp_key);
+        hp.init_aes256_ecb_only(hp_key);
+        sec::secure_zero(key);
+        sec::secure_zero(hp_key);
     }
     ready = true;
 }

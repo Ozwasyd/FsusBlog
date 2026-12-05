@@ -1,5 +1,6 @@
 // Hand-written ARM64 (Apple Silicon / ARMv8.2-A FEAT_SHA512) SHA-384 / SHA-512 compression kernel.
-// Zero callee-saved register spills; keeps state in v0..v3 as {A,B},{C,D},{E,F},{G,H} and W[0..15] in v16..v23.
+// Zero callee-saved register spills; fully unrolled 80 rounds with 5-register zero-mov rotation,
+// pre-pipelined W+K additions, immediate K512 offsets, and next-block preload/rev64.
 
 #if defined(__aarch64__)
 .arch armv8.2-a+sha3
@@ -33,20 +34,40 @@ SYM(fsus_sha512_blocks_arm64):
     ld1     {v0.2d, v1.2d, v2.2d, v3.2d}, [x0]
     load_sym_addr x3, L_sha512_k
 
-    // Exact ARMv8.2-A SHA512H / SHA512H2 2-round macro:
-    //   Before: sAB={A,B}, sCD={C,D}, sEF={E,F}, sGH={G,H}
-    //   After:  sCD <- new {A,B}, sAB = new {C,D}, sGH <- new {E,F}, sEF = new {G,H}
-    .macro SHA512_ROUND2 sAB, sCD, sEF, sGH, wk_reg, qCD_name, qAB_name
-        ld1      {v24.2d}, [x4], #16
-        add      v25.2d, \wk_reg\().2d, v24.2d         // {WK[0], WK[1]}
-        ext      v25.16b, v25.16b, v25.16b, #8         // {WK[1], WK[0]}
-        add      v26.2d, \sGH\().2d, v25.2d            // {G + WK[1], H + WK[0]}
-        ext      v27.16b, \sCD\().16b, \sEF\().16b, #8 // {D, E}
-        ext      v28.16b, \sEF\().16b, \sGH\().16b, #8 // {F, G}
-        sha512h  q26, q28, v27.2d                      // v26 = {T1_1, T1_0}
-        add      \sGH\().2d, \sCD\().2d, v26.2d        // new {E, F} = {C + T1_1, D + T1_0}
-        sha512h2 q26, \qCD_name, \sAB\().2d            // v26 = new {A, B}
-        mov      \sCD\().16b, v26.16b                  // new {A, B}
+    // Preload first 128-byte block into v16..v23 and byte-swap 64-bit lanes
+    ld1     {v16.16b, v17.16b, v18.16b, v19.16b}, [x1], #64
+    ld1     {v20.16b, v21.16b, v22.16b, v23.16b}, [x1], #64
+    rev64   v16.16b, v16.16b
+    rev64   v17.16b, v17.16b
+    rev64   v18.16b, v18.16b
+    rev64   v19.16b, v19.16b
+    rev64   v20.16b, v20.16b
+    rev64   v21.16b, v21.16b
+    rev64   v22.16b, v22.16b
+    rev64   v23.16b, v23.16b
+
+    // Zero-mov 5-register rotation 2-round macro with pre-pipelined next (W+K) and optional schedule update:
+    //   Before: ab={A,B}, cd={C,D}, ef={E,F}, gh={G,H}, t=dead, wk=swapped(W_cur+K_cur)
+    //   After:  new_AB=t, new_CD=ab, new_EF=gh, new_GH=ef, dead=cd; wknext=swapped(W_next+K_next)
+    .macro SHA512_R2_PIPE ab, cd, ef, gh, t, qcd, qt, wk, wnext, wknext, koff
+        add      \t\().2d, \gh\().2d, \wk\().2d
+        ext      v27.16b, \cd\().16b, \ef\().16b, #8
+        ext      v28.16b, \ef\().16b, \gh\().16b, #8
+        sha512h  \qt, q28, v27.2d
+        ldr      q29, [x3, #\koff]
+        add      \gh\().2d, \cd\().2d, \t\().2d
+        sha512h2 \qt, \qcd, \ab\().2d
+        add      \wknext\().2d, \wnext\().2d, v29.2d
+        ext      \wknext\().16b, \wknext\().16b, \wknext\().16b, #8
+    .endm
+
+    .macro SHA512_R2_LAST ab, cd, ef, gh, t, qcd, qt, wk
+        add      \t\().2d, \gh\().2d, \wk\().2d
+        ext      v27.16b, \cd\().16b, \ef\().16b, #8
+        ext      v28.16b, \ef\().16b, \gh\().16b, #8
+        sha512h  \qt, q28, v27.2d
+        add      \gh\().2d, \cd\().2d, \t\().2d
+        sha512h2 \qt, \qcd, \ab\().2d
     .endm
 
     .macro SHA512_SCHED2 w0, w1, w4, w5, w7
@@ -62,67 +83,132 @@ L_sha512_blk:
     mov     v6.16b, v2.16b
     mov     v7.16b, v3.16b
 
-    // Load 128-byte block and byte-swap each 64-bit word into v16..v23
-    ld1     {v16.16b, v17.16b, v18.16b, v19.16b}, [x1], #64
-    ld1     {v20.16b, v21.16b, v22.16b, v23.16b}, [x1], #64
-    rev64   v16.16b, v16.16b
-    rev64   v17.16b, v17.16b
-    rev64   v18.16b, v18.16b
-    rev64   v19.16b, v19.16b
-    rev64   v20.16b, v20.16b
-    rev64   v21.16b, v21.16b
-    rev64   v22.16b, v22.16b
-    rev64   v23.16b, v23.16b
+    // Precompute pair 0: v24 = swapped(v16 + K[0..1])
+    ldr     q29, [x3, #0]
+    add     v24.2d, v16.2d, v29.2d
+    ext     v24.16b, v24.16b, v24.16b, #8
 
-    mov     x4, x3
-    mov     w5, #4
+    // Pairs 0..5 (rounds 0..11)
+    SHA512_R2_PIPE v0,  v1,  v2, v3, v26, q1,  q26, v24, v17, v25, 16
+    SHA512_SCHED2  v16, v17, v20, v21, v23
+    SHA512_R2_PIPE v26, v0,  v3, v2, v1,  q0,  q1,  v25, v18, v24, 32
+    SHA512_SCHED2  v17, v18, v21, v22, v16
+    SHA512_R2_PIPE v1,  v26, v2, v3, v0,  q26, q0,  v24, v19, v25, 48
+    SHA512_SCHED2  v18, v19, v22, v23, v17
+    SHA512_R2_PIPE v0,  v1,  v3, v2, v26, q1,  q26, v25, v20, v24, 64
+    SHA512_SCHED2  v19, v20, v23, v16, v18
+    SHA512_R2_PIPE v26, v0,  v2, v3, v1,  q0,  q1,  v24, v21, v25, 80
+    SHA512_SCHED2  v20, v21, v16, v17, v19
+    SHA512_R2_PIPE v1,  v26, v3, v2, v0,  q26, q0,  v25, v22, v24, 96
+    SHA512_SCHED2  v21, v22, v17, v18, v20
+
+    // Pairs 6..11 (rounds 12..23)
+    SHA512_R2_PIPE v0,  v1,  v2, v3, v26, q1,  q26, v24, v23, v25, 112
+    SHA512_SCHED2  v22, v23, v18, v19, v21
+    SHA512_R2_PIPE v26, v0,  v3, v2, v1,  q0,  q1,  v25, v16, v24, 128
+    SHA512_SCHED2  v23, v16, v19, v20, v22
+    SHA512_R2_PIPE v1,  v26, v2, v3, v0,  q26, q0,  v24, v17, v25, 144
+    SHA512_SCHED2  v16, v17, v20, v21, v23
+    SHA512_R2_PIPE v0,  v1,  v3, v2, v26, q1,  q26, v25, v18, v24, 160
+    SHA512_SCHED2  v17, v18, v21, v22, v16
+    SHA512_R2_PIPE v26, v0,  v2, v3, v1,  q0,  q1,  v24, v19, v25, 176
+    SHA512_SCHED2  v18, v19, v22, v23, v17
+    SHA512_R2_PIPE v1,  v26, v3, v2, v0,  q26, q0,  v25, v20, v24, 192
+    SHA512_SCHED2  v19, v20, v23, v16, v18
+
+    // Pairs 12..17 (rounds 24..35)
+    SHA512_R2_PIPE v0,  v1,  v2, v3, v26, q1,  q26, v24, v21, v25, 208
+    SHA512_SCHED2  v20, v21, v16, v17, v19
+    SHA512_R2_PIPE v26, v0,  v3, v2, v1,  q0,  q1,  v25, v22, v24, 224
+    SHA512_SCHED2  v21, v22, v17, v18, v20
+    SHA512_R2_PIPE v1,  v26, v2, v3, v0,  q26, q0,  v24, v23, v25, 240
+    SHA512_SCHED2  v22, v23, v18, v19, v21
+    SHA512_R2_PIPE v0,  v1,  v3, v2, v26, q1,  q26, v25, v16, v24, 256
+    SHA512_SCHED2  v23, v16, v19, v20, v22
+    SHA512_R2_PIPE v26, v0,  v2, v3, v1,  q0,  q1,  v24, v17, v25, 272
+    SHA512_SCHED2  v16, v17, v20, v21, v23
+    SHA512_R2_PIPE v1,  v26, v3, v2, v0,  q26, q0,  v25, v18, v24, 288
+    SHA512_SCHED2  v17, v18, v21, v22, v16
+
+    // Pairs 18..23 (rounds 36..47)
+    SHA512_R2_PIPE v0,  v1,  v2, v3, v26, q1,  q26, v24, v19, v25, 304
+    SHA512_SCHED2  v18, v19, v22, v23, v17
+    SHA512_R2_PIPE v26, v0,  v3, v2, v1,  q0,  q1,  v25, v20, v24, 320
+    SHA512_SCHED2  v19, v20, v23, v16, v18
+    SHA512_R2_PIPE v1,  v26, v2, v3, v0,  q26, q0,  v24, v21, v25, 336
+    SHA512_SCHED2  v20, v21, v16, v17, v19
+    SHA512_R2_PIPE v0,  v1,  v3, v2, v26, q1,  q26, v25, v22, v24, 352
+    SHA512_SCHED2  v21, v22, v17, v18, v20
+    SHA512_R2_PIPE v26, v0,  v2, v3, v1,  q0,  q1,  v24, v23, v25, 368
+    SHA512_SCHED2  v22, v23, v18, v19, v21
+    SHA512_R2_PIPE v1,  v26, v3, v2, v0,  q26, q0,  v25, v16, v24, 384
+    SHA512_SCHED2  v23, v16, v19, v20, v22
+
+    // Pairs 24..29 (rounds 48..59)
+    SHA512_R2_PIPE v0,  v1,  v2, v3, v26, q1,  q26, v24, v17, v25, 400
+    SHA512_SCHED2  v16, v17, v20, v21, v23
+    SHA512_R2_PIPE v26, v0,  v3, v2, v1,  q0,  q1,  v25, v18, v24, 416
+    SHA512_SCHED2  v17, v18, v21, v22, v16
+    SHA512_R2_PIPE v1,  v26, v2, v3, v0,  q26, q0,  v24, v19, v25, 432
+    SHA512_SCHED2  v18, v19, v22, v23, v17
+    SHA512_R2_PIPE v0,  v1,  v3, v2, v26, q1,  q26, v25, v20, v24, 448
+    SHA512_SCHED2  v19, v20, v23, v16, v18
+    SHA512_R2_PIPE v26, v0,  v2, v3, v1,  q0,  q1,  v24, v21, v25, 464
+    SHA512_SCHED2  v20, v21, v16, v17, v19
+    SHA512_R2_PIPE v1,  v26, v3, v2, v0,  q26, q0,  v25, v22, v24, 480
+    SHA512_SCHED2  v21, v22, v17, v18, v20
+
+    // Pairs 30..31 (rounds 60..63 — final two schedule updates!)
+    SHA512_R2_PIPE v0,  v1,  v2, v3, v26, q1,  q26, v24, v23, v25, 496
+    SHA512_SCHED2  v22, v23, v18, v19, v21
+    SHA512_R2_PIPE v26, v0,  v3, v2, v1,  q0,  q1,  v25, v16, v24, 512
+    SHA512_SCHED2  v23, v16, v19, v20, v22
+
+    // Pairs 32..39 (rounds 64..79 — no schedule updates; preload next block once v16..v23 are consumed)
+    SHA512_R2_PIPE v1,  v26, v2, v3, v0,  q26, q0,  v24, v17, v25, 528
+    SHA512_R2_PIPE v0,  v1,  v3, v2, v26, q1,  q26, v25, v18, v24, 544
+    SHA512_R2_PIPE v26, v0,  v2, v3, v1,  q0,  q1,  v24, v19, v25, 560
+    SHA512_R2_PIPE v1,  v26, v3, v2, v0,  q26, q0,  v25, v20, v24, 576
+    SHA512_R2_PIPE v0,  v1,  v2, v3, v26, q1,  q26, v24, v21, v25, 592
+    SHA512_R2_PIPE v26, v0,  v3, v2, v1,  q0,  q1,  v25, v22, v24, 608
+    SHA512_R2_PIPE v1,  v26, v2, v3, v0,  q26, q0,  v24, v23, v25, 624
+
+    // Pair 39 (rounds 78..79): v16..v23 are ALL dead now!
+    subs    x2, x2, #1
+    b.eq    L_sha512_last_pair
+
+    // Overlap next block load + rev64 with final round pair!
+    add      v26.2d, v2.2d, v25.2d
+    ext      v27.16b, v1.16b, v3.16b, #8
+    ext      v28.16b, v3.16b, v2.16b, #8
+    ld1      {v16.16b, v17.16b, v18.16b, v19.16b}, [x1], #64
+    sha512h  q26, q28, v27.2d
+    ld1      {v20.16b, v21.16b, v22.16b, v23.16b}, [x1], #64
+    rev64    v16.16b, v16.16b
+    rev64    v17.16b, v17.16b
+    add      v2.2d, v1.2d, v26.2d
+    sha512h2 q26, q1, v0.2d
+    rev64    v18.16b, v18.16b
+    rev64    v19.16b, v19.16b
+    rev64    v20.16b, v20.16b
+    rev64    v21.16b, v21.16b
+    rev64    v22.16b, v22.16b
+    rev64    v23.16b, v23.16b
+
+    // Zero-mov final accumulation: new_AB=v26, new_CD=v0, new_EF=v2, new_GH=v3
+    add     v1.2d, v0.2d,  v5.2d
+    add     v0.2d, v26.2d, v4.2d
+    add     v2.2d, v2.2d,  v6.2d
+    add     v3.2d, v3.2d,  v7.2d
+    b       L_sha512_blk
 
     .p2align 4
-L_sha512_r16:
-    SHA512_ROUND2 v0, v1, v2, v3, v16, q1, q0
-    SHA512_SCHED2 v16, v17, v20, v21, v23
-
-    SHA512_ROUND2 v1, v0, v3, v2, v17, q0, q1
-    SHA512_SCHED2 v17, v18, v21, v22, v16
-
-    SHA512_ROUND2 v0, v1, v2, v3, v18, q1, q0
-    SHA512_SCHED2 v18, v19, v22, v23, v17
-
-    SHA512_ROUND2 v1, v0, v3, v2, v19, q0, q1
-    SHA512_SCHED2 v19, v20, v23, v16, v18
-
-    SHA512_ROUND2 v0, v1, v2, v3, v20, q1, q0
-    SHA512_SCHED2 v20, v21, v16, v17, v19
-
-    SHA512_ROUND2 v1, v0, v3, v2, v21, q0, q1
-    SHA512_SCHED2 v21, v22, v17, v18, v20
-
-    SHA512_ROUND2 v0, v1, v2, v3, v22, q1, q0
-    SHA512_SCHED2 v22, v23, v18, v19, v21
-
-    SHA512_ROUND2 v1, v0, v3, v2, v23, q0, q1
-    SHA512_SCHED2 v23, v16, v19, v20, v22
-
-    subs    w5, w5, #1
-    b.ne    L_sha512_r16
-
-    // Final 16 rounds (64..79)
-    SHA512_ROUND2 v0, v1, v2, v3, v16, q1, q0
-    SHA512_ROUND2 v1, v0, v3, v2, v17, q0, q1
-    SHA512_ROUND2 v0, v1, v2, v3, v18, q1, q0
-    SHA512_ROUND2 v1, v0, v3, v2, v19, q0, q1
-    SHA512_ROUND2 v0, v1, v2, v3, v20, q1, q0
-    SHA512_ROUND2 v1, v0, v3, v2, v21, q0, q1
-    SHA512_ROUND2 v0, v1, v2, v3, v22, q1, q0
-    SHA512_ROUND2 v1, v0, v3, v2, v23, q0, q1
-
-    add     v0.2d, v0.2d, v4.2d
-    add     v1.2d, v1.2d, v5.2d
-    add     v2.2d, v2.2d, v6.2d
-    add     v3.2d, v3.2d, v7.2d
-
-    subs    x2, x2, #1
-    b.ne    L_sha512_blk
+L_sha512_last_pair:
+    SHA512_R2_LAST v0, v1, v3, v2, v26, q1, q26, v25
+    add     v1.2d, v0.2d,  v5.2d
+    add     v0.2d, v26.2d, v4.2d
+    add     v2.2d, v2.2d,  v6.2d
+    add     v3.2d, v3.2d,  v7.2d
 
     st1     {v0.2d, v1.2d, v2.2d, v3.2d}, [x0]
 
