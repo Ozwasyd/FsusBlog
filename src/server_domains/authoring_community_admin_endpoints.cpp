@@ -676,7 +676,12 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
             auto on_cmd_row = [&](const pg::PgRowView& row) {
                 if (found_existing) return;
                 found_existing = true;
-                existing_fp_match = crypto::fixed_time_equals(row.as_bytes_view(0), fp);
+                if (row.is_binary(0)) {
+                    existing_fp_match = crypto::fixed_time_equals(row.as_bytes_view(0), fp);
+                } else {
+                    const auto existing_fp = row.as_bytes(0);
+                    existing_fp_match = crypto::fixed_time_equals(existing_fp, fp);
+                }
                 if (existing_fp_match) {
                     result = wire::Draft{
                         row.as_i32(1),

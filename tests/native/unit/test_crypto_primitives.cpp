@@ -2,6 +2,7 @@ import std;
 import fsus.types;
 import fsus.sys;
 import fsus.crypto;
+import fsus.aeds;
 import fsus.json;
 import fsus.zip;
 import fsus.test;
@@ -458,6 +459,34 @@ void test_low_level_primitives_and_crypto() {
     });
     // "JavaScript:" matches both suffix "script" (via dict_link) and "javascript:", plus "<SCRIPT>" and "onError" = 4 hits, all 3 pattern IDs
     check(hits == 4 && seen_mask == 0b111u, "FlatAcAutomaton scan finds all 4 overlapping matches across all 3 patterns");
+
+    // AEDS CRC-16/MODBUS 0..512 byte exhaustive alignment parity against bitwise reference
+    {
+        auto crc_ref = [](std::span<const std::uint8_t> data) -> std::uint16_t {
+            std::uint16_t crc = wire::header::CrcInitial;
+            for (std::uint8_t b : data) {
+                crc ^= b;
+                for (int i = 0; i < 8; ++i) {
+                    if (crc & 1u) crc = static_cast<std::uint16_t>((crc >> 1) ^ wire::header::CrcPolynomial);
+                    else crc >>= 1;
+                }
+            }
+            return crc;
+        };
+        std::vector<std::uint8_t> buf(512);
+        for (std::size_t i = 0; i < buf.size(); ++i) buf[i] = static_cast<std::uint8_t>((i * 131 + 17) & 0xFFu);
+        bool crc_ok = true;
+        for (std::size_t len = 0; len <= 512 && crc_ok; ++len) {
+            for (std::size_t off = 0; off < 16 && off + len <= 512; ++off) {
+                const auto sp = std::span<const std::uint8_t>(buf.data() + off, len);
+                if (wire::Aeds::crc16(sp) != crc_ref(sp)) {
+                    crc_ok = false;
+                    break;
+                }
+            }
+        }
+        check(crc_ok, "AEDS CRC-16 SIMD/slice8 matches bitwise reference across lengths 0..512 and alignments 0..15");
+    }
 
     // OS memory budget + unlinked temp file + mmap
     check(sys::available_memory_bytes() >= 64ULL * 1024 * 1024, "available_memory_bytes valid");

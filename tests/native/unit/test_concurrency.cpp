@@ -387,6 +387,19 @@ void test_lock_free_primitives_and_hot_paths() {
         }
         check(conc_ok.load() + conc_429.load() == 160 && conc_ok.load() <= 14 && conc_429.load() >= 146,
               "Lock-free GCRA preserves tight concurrent burst bound across 8 threads");
+
+        // Router HEAD fallback with multi-param percent-encoded SSO segments must not dangle after decoded_pool growth
+        router.add(http::Method::Get, "/r/{a}/{b}/{c}/{d}", [](const http::Request&) {
+            return http::Response::text("ok", 200);
+        });
+        std::vector<std::pair<std::string, std::string>> hparams;
+        auto hm = router.match(http::Method::Head, "/r/aa%201/bb%202/cc%203/dd%204", hparams);
+        check(hm.handler != nullptr && hparams.size() == 4 &&
+              hparams[0] == std::pair<std::string, std::string>{"a", "aa 1"} &&
+              hparams[1] == std::pair<std::string, std::string>{"b", "bb 2"} &&
+              hparams[2] == std::pair<std::string, std::string>{"c", "cc 3"} &&
+              hparams[3] == std::pair<std::string, std::string>{"d", "dd 4"},
+              "Router HEAD fallback preserves all percent-encoded SSO params across decoded_pool growth");
     }
 
     // 5. PersistentCpuBatchPool: repeated batches, nested re-entrancy & worker exception propagation

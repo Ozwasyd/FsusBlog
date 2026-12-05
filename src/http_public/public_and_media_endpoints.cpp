@@ -1709,7 +1709,10 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
                 "SELECT id, request_hash FROM public.private_media WHERE owner_id = $1 AND command_id = $2",
                 [&](const pg::PgRowView& rv) {
                     if (found_existing) return;
-                    if (!crypto::fixed_time_equals(rv.as_bytes_view(1), norm.request_hash)) {
+                    const bool hash_match = rv.is_binary(1)
+                        ? crypto::fixed_time_equals(rv.as_bytes_view(1), norm.request_hash)
+                        : crypto::fixed_time_equals(rv.as_bytes(1), norm.request_hash);
+                    if (!hash_match) {
                         throw BusinessError(Rejection::Conflict, "Idempotency key reused with different image payload.");
                     }
                     asset_id = rv.as_uuid(0);

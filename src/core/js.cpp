@@ -2859,22 +2859,32 @@ JsVal js_vm_execute(
     };
 
     std::size_t steps_rem = 0;
-    std::size_t step_base = 0;
-    auto reload_steps = [&]() {
+    std::size_t step_batch = 0;
+    struct StepSyncGuard {
+        RuntimeLimits& l;
+        std::size_t& batch;
+        std::size_t& rem;
+        ~StepSyncGuard() noexcept {
+            l.statements += (batch - rem);
+            batch = rem;
+        }
+    } step_guard{lim, step_batch, steps_rem};
+    auto reload_steps = [&]() noexcept {
         if (lim.statements >= MaxStatements) [[unlikely]] {
             steps_rem = 1;
-            step_base = lim.statements + 1;
+            step_batch = 1;
             return;
         }
         const std::size_t batch = std::min<std::size_t>(4096uz, (MaxStatements - lim.statements) + 1uz);
         steps_rem = batch;
-        step_base = lim.statements + batch;
+        step_batch = batch;
     };
     auto sync_steps = [&]() noexcept {
-        lim.statements = step_base - steps_rem;
+        lim.statements += (step_batch - steps_rem);
+        step_batch = steps_rem;
     };
     auto slow_step_check = [&]() {
-        lim.statements = step_base;
+        sync_steps();
         if (lim.statements > MaxStatements) [[unlikely]] throw JsError("Statement budget exceeded", true);
         if (monotonic_ns() > lim.deadline_ns) [[unlikely]] throw JsError("Execution timeout", true);
         reload_steps();
@@ -3240,7 +3250,7 @@ JsVal js_vm_execute(
                     if (idx >= props.size()) {
                         ip += ins.sbx();
                     } else {
-                        regs[ins.a + 2].set_str(&props[idx].first);
+                        regs[ins.a + 2].set_str(arena.new_string(props[idx].first));
                         regs[ins.a + 1].set_num(static_cast<double>(idx + 1));
                     }
                     JS_DISPATCH();
@@ -3265,7 +3275,15 @@ JsVal js_vm_execute(
                     if (fn->native_ptr) [[unlikely]] {
                         cf->pc = static_cast<std::size_t>(ip - code);
                         sync_steps();
-                        JsVal r = fn->native_ptr(lim, std::span<const JsVal>(regs + ins.a + 1, ins.b));
+                        JsVal r;
+                        if (ins.b <= 4) {
+                            std::array<JsVal, 4> sargs;
+                            for (std::uint16_t i = 0; i < ins.b; ++i) sargs[i] = regs[ins.a + 1 + i];
+                            r = fn->native_ptr(lim, std::span<const JsVal>(sargs.data(), ins.b));
+                        } else {
+                            std::vector<JsVal> vargs(regs + ins.a + 1, regs + ins.a + 1 + ins.b);
+                            r = fn->native_ptr(lim, vargs);
+                        }
                         reload_steps();
                         regs = pool.stack.data() + cf->base;
                         regs[ins.a] = r;
@@ -3274,7 +3292,15 @@ JsVal js_vm_execute(
                     if (fn->native_closure) [[unlikely]] {
                         cf->pc = static_cast<std::size_t>(ip - code);
                         sync_steps();
-                        JsVal r = fn->native_closure(lim, std::span<const JsVal>(regs + ins.a + 1, ins.b));
+                        JsVal r;
+                        if (ins.b <= 4) {
+                            std::array<JsVal, 4> sargs;
+                            for (std::uint16_t i = 0; i < ins.b; ++i) sargs[i] = regs[ins.a + 1 + i];
+                            r = fn->native_closure(lim, std::span<const JsVal>(sargs.data(), ins.b));
+                        } else {
+                            std::vector<JsVal> vargs(regs + ins.a + 1, regs + ins.a + 1 + ins.b);
+                            r = fn->native_closure(lim, vargs);
+                        }
                         reload_steps();
                         regs = pool.stack.data() + cf->base;
                         regs[ins.a] = r;
@@ -3390,7 +3416,15 @@ JsVal js_vm_execute(
                         if (fn->native_ptr) {
                             cf->pc = static_cast<std::size_t>(ip - code);
                             sync_steps();
-                            JsVal r = fn->native_ptr(lim, std::span<const JsVal>(regs + ins.a + 1, ins.c));
+                            JsVal r;
+                            if (ins.c <= 4) {
+                                std::array<JsVal, 4> sargs;
+                                for (std::uint16_t i = 0; i < ins.c; ++i) sargs[i] = regs[ins.a + 1 + i];
+                                r = fn->native_ptr(lim, std::span<const JsVal>(sargs.data(), ins.c));
+                            } else {
+                                std::vector<JsVal> vargs(regs + ins.a + 1, regs + ins.a + 1 + ins.c);
+                                r = fn->native_ptr(lim, vargs);
+                            }
                             reload_steps();
                             regs = pool.stack.data() + cf->base;
                             regs[ins.a] = r;
@@ -3399,7 +3433,15 @@ JsVal js_vm_execute(
                         if (fn->native_closure) {
                             cf->pc = static_cast<std::size_t>(ip - code);
                             sync_steps();
-                            JsVal r = fn->native_closure(lim, std::span<const JsVal>(regs + ins.a + 1, ins.c));
+                            JsVal r;
+                            if (ins.c <= 4) {
+                                std::array<JsVal, 4> sargs;
+                                for (std::uint16_t i = 0; i < ins.c; ++i) sargs[i] = regs[ins.a + 1 + i];
+                                r = fn->native_closure(lim, std::span<const JsVal>(sargs.data(), ins.c));
+                            } else {
+                                std::vector<JsVal> vargs(regs + ins.a + 1, regs + ins.a + 1 + ins.c);
+                                r = fn->native_closure(lim, vargs);
+                            }
                             reload_steps();
                             regs = pool.stack.data() + cf->base;
                             regs[ins.a] = r;

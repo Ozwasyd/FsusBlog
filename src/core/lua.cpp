@@ -61,7 +61,9 @@ constexpr std::array<std::string_view, 17> kV1Caps = {
 };
 
 struct LuaError : std::runtime_error {
-    explicit LuaError(std::string_view m) : std::runtime_error(std::string(m)) {}
+    bool uncatchable = false;
+    explicit LuaError(std::string_view m, bool uncatch = false)
+        : std::runtime_error(std::string(m)), uncatchable(uncatch) {}
 };
 
 struct LuaLimits {
@@ -71,10 +73,10 @@ struct LuaLimits {
     std::size_t depth = 0;
 
     inline void tick(std::size_t mem = 0) {
-        if (++steps > MaxLuaInstructions) [[unlikely]] throw LuaError("Lua instruction quota exceeded");
+        if (++steps > MaxLuaInstructions) [[unlikely]] throw LuaError("Lua instruction quota exceeded", true);
         approx_bytes += mem;
-        if (approx_bytes > MaxLuaMemoryBytes) [[unlikely]] throw LuaError("Lua memory quota exceeded");
-        if ((steps & 255u) == 0 && monotonic_ns() > deadline_ns) [[unlikely]] throw LuaError("Lua timeout exceeded");
+        if (approx_bytes > MaxLuaMemoryBytes) [[unlikely]] throw LuaError("Lua memory quota exceeded", true);
+        if ((steps & 255u) == 0 && monotonic_ns() > deadline_ns) [[unlikely]] throw LuaError("Lua timeout exceeded", true);
     }
 };
 
@@ -2266,7 +2268,7 @@ std::vector<LuaVal> vm_execute(
 
     auto ensure_stack = [&](std::size_t needed) {
         if (needed > pool.stack.size()) [[unlikely]] {
-            if (needed > 32768) throw LuaError("Lua stack overflow");
+            if (needed > 32768) throw LuaError("Lua stack overflow", true);
             pool.stack.resize(std::max(pool.stack.size() * 2, needed + 64));
         }
         if (needed > high_water) high_water = needed;
@@ -2296,7 +2298,7 @@ std::vector<LuaVal> vm_execute(
     } guard{pool, entry_base, entry_fp, high_water, max_fp_used, lim.depth, lim.depth};
 
     if (++lim.depth > MaxLuaRecursionDepth || entry_fp >= pool.frames.size()) {
-        throw LuaError("Lua recursion depth exceeded");
+        throw LuaError("Lua recursion depth exceeded", true);
     }
 
     std::size_t fp = entry_fp;
@@ -2354,24 +2356,34 @@ std::vector<LuaVal> vm_execute(
     LuaVal* regs = pool.stack.data() + cf->base;
 
     std::size_t steps_rem = 0;
-    std::size_t step_base = 0;
-    auto reload_steps = [&]() {
+    std::size_t step_batch = 0;
+    struct StepSyncGuard {
+        LuaLimits& l;
+        std::size_t& batch;
+        std::size_t& rem;
+        ~StepSyncGuard() noexcept {
+            l.steps += (batch - rem);
+            batch = rem;
+        }
+    } step_guard{lim, step_batch, steps_rem};
+    auto reload_steps = [&]() noexcept {
         if (lim.steps >= MaxLuaInstructions) [[unlikely]] {
             steps_rem = 1;
-            step_base = lim.steps + 1;
+            step_batch = 1;
             return;
         }
         const std::size_t batch = std::min<std::size_t>(4096uz, (MaxLuaInstructions - lim.steps) + 1uz);
         steps_rem = batch;
-        step_base = lim.steps + batch;
+        step_batch = batch;
     };
     auto sync_steps = [&]() noexcept {
-        lim.steps = step_base - steps_rem;
+        lim.steps += (step_batch - steps_rem);
+        step_batch = steps_rem;
     };
     auto slow_step_check = [&]() {
-        lim.steps = step_base;
-        if (lim.steps > MaxLuaInstructions) [[unlikely]] throw LuaError("Lua instruction quota exceeded");
-        if (monotonic_ns() > lim.deadline_ns) [[unlikely]] throw LuaError("Lua timeout exceeded");
+        sync_steps();
+        if (lim.steps > MaxLuaInstructions) [[unlikely]] throw LuaError("Lua instruction quota exceeded", true);
+        if (monotonic_ns() > lim.deadline_ns) [[unlikely]] throw LuaError("Lua timeout exceeded", true);
         reload_steps();
     };
     reload_steps();
@@ -2484,9 +2496,10 @@ std::vector<LuaVal> vm_execute(
             }
             cf->pc = static_cast<std::size_t>(ip - code);
             sync_steps();
-            regs[ins.a] = table_get(obj, key, lim, globals);
+            const LuaVal val = table_get(obj, key, lim, globals);
             reload_steps();
             regs = pool.stack.data() + cf->base;
+            regs[ins.a] = val;
             VM_DISPATCH();
         }
         VM_CASE(GetField) {
@@ -2500,9 +2513,10 @@ std::vector<LuaVal> vm_execute(
             }
             cf->pc = static_cast<std::size_t>(ip - code);
             sync_steps();
-            regs[ins.a] = table_get_sv(obj, names[ins.c], lim, globals);
+            const LuaVal val = table_get_sv(obj, names[ins.c], lim, globals);
             reload_steps();
             regs = pool.stack.data() + cf->base;
+            regs[ins.a] = val;
             VM_DISPATCH();
         }
         VM_CASE(SetTable) {
@@ -2836,9 +2850,10 @@ std::vector<LuaVal> vm_execute(
             regs[ins.a + 1] = recv;
             cf->pc = static_cast<std::size_t>(ip - code);
             sync_steps();
-            regs[ins.a] = table_get_sv(recv, names[ins.c], lim, globals);
+            const LuaVal val = table_get_sv(recv, names[ins.c], lim, globals);
             reload_steps();
             regs = pool.stack.data() + cf->base;
+            regs[ins.a] = val;
             VM_DISPATCH();
         }
         VM_CASE(Call) {
@@ -2850,7 +2865,7 @@ std::vector<LuaVal> vm_execute(
             const LuaFn* fn = callee.as_fn_unchecked();
             if (fn->native) [[unlikely]] {
                 {
-                    if (++lim.depth > MaxLuaRecursionDepth) throw LuaError("Lua recursion depth exceeded");
+                    if (++lim.depth > MaxLuaRecursionDepth) throw LuaError("Lua recursion depth exceeded", true);
                     struct DepthGuard { std::size_t& d; ~DepthGuard() { --d; } } dg{lim.depth};
                     cf->pc = static_cast<std::size_t>(ip - code);
                     sync_steps();
@@ -2883,7 +2898,7 @@ std::vector<LuaVal> vm_execute(
             }
             // Zero-allocation Lua-to-Lua frame push! Args ALREADY live in stack[cf->base + ins.a + 1..]!
             if (++lim.depth > MaxLuaRecursionDepth || fp + 1 >= pool.frames.size()) [[unlikely]] {
-                throw LuaError("Lua recursion depth exceeded");
+                throw LuaError("Lua recursion depth exceeded", true);
             }
             cf->pc = static_cast<std::size_t>(ip - code);
             const std::size_t new_base = cf->base + ins.a + 1;
@@ -2989,7 +3004,7 @@ std::vector<LuaVal> invoke_lua(const LuaVal& callee, std::span<const LuaVal> arg
     if (!callee.is_fn()) throw LuaError("Attempt to call non-function value");
     const LuaFn* fn = callee.as_fn_unchecked();
     if (fn->native) {
-        if (++lim.depth > MaxLuaRecursionDepth) throw LuaError("Lua recursion depth exceeded");
+        if (++lim.depth > MaxLuaRecursionDepth) throw LuaError("Lua recursion depth exceeded", true);
         struct DepthGuard { std::size_t& d; ~DepthGuard() { --d; } } dg{lim.depth};
         return fn->native(lim, globals, args);
     }
@@ -3104,6 +3119,9 @@ LuaTable build_sandbox_stdlib() {
             out.push_back(LuaVal{true});
             for (const auto& v : r) out.push_back(v);
             return out;
+        } catch (const LuaError& ex) {
+            if (ex.uncatchable) throw;
+            return {LuaVal{false}, LuaVal{gl.arena.new_string(ex.what())}};
         } catch (const std::exception& ex) {
             return {LuaVal{false}, LuaVal{gl.arena.new_string(ex.what())}};
         }
@@ -3120,25 +3138,25 @@ LuaTable build_sandbox_stdlib() {
         return {LuaVal{a[0].as_table_unchecked()->metatable}};
     }, sa), sa);
     g.rawset_sv("ipairs", make_native([](LuaLimits&, LuaGlobals&, std::span<const LuaVal> a) -> std::vector<LuaVal> {
-        static const LuaVal kIpairsIter = make_native([](LuaLimits&, LuaGlobals&, std::span<const LuaVal> ia) -> std::vector<LuaVal> {
+        static LuaFn kIpairsIterFn{nullptr, {}, [](LuaLimits&, LuaGlobals&, std::span<const LuaVal> ia) -> std::vector<LuaVal> {
             if (ia.size() < 2 || !ia[0].is_table()) return {LuaVal{}};
             double next_i = ia[1].as_num() + 1.0;
             LuaVal v = ia[0].as_table_unchecked()->rawget(LuaVal{next_i});
             if (v.is_nil()) return {LuaVal{}};
             return {LuaVal{next_i}, v};
-        }, stdlib_lua_arena());
-        return {kIpairsIter, a.empty() ? LuaVal{} : a[0], LuaVal{0.0}};
+        }};
+        return {LuaVal{&kIpairsIterFn}, a.empty() ? LuaVal{} : a[0], LuaVal{0.0}};
     }, sa), sa);
     g.rawset_sv("pairs", make_native([](LuaLimits&, LuaGlobals&, std::span<const LuaVal> a) -> std::vector<LuaVal> {
-        static const LuaVal kPairsNext = make_native([](LuaLimits&, LuaGlobals&, std::span<const LuaVal> ia) -> std::vector<LuaVal> {
+        static LuaFn kPairsNextFn{nullptr, {}, [](LuaLimits&, LuaGlobals&, std::span<const LuaVal> ia) -> std::vector<LuaVal> {
             if (ia.empty() || !ia[0].is_table()) return {LuaVal{}};
             const auto& t = *ia[0].as_table_unchecked();
             LuaVal prev = (ia.size() >= 2) ? ia[1] : LuaVal{};
             auto [k, v] = t.next_pair(prev);
             if (k.is_nil()) return {LuaVal{}};
             return {k, v};
-        }, stdlib_lua_arena());
-        return {kPairsNext, a.empty() ? LuaVal{} : a[0], LuaVal{}};
+        }};
+        return {LuaVal{&kPairsNextFn}, a.empty() ? LuaVal{} : a[0], LuaVal{}};
     }, sa), sa);
 
     // string.* library
@@ -3284,9 +3302,9 @@ LuaHookResult eval_sandboxed_lua(std::string_view source, int timeout_ms) {
         out.error = "Invalid Lua source length.";
         return out;
     }
+    LuaLimits lim{};
     try {
         LuaArenaScope arena_scope;
-        LuaLimits lim{};
         lim.deadline_ns = monotonic_ns() + static_cast<std::int64_t>(std::clamp(timeout_ms, 1, 2000)) * 1'000'000LL;
         auto proto = compile_cached_lua(source);
 
@@ -3298,6 +3316,7 @@ LuaHookResult eval_sandboxed_lua(std::string_view source, int timeout_ms) {
         out.result_json = ret.empty() ? "null" : json::stringify(lua_to_json(ret[0]));
         return out;
     } catch (const std::exception& ex) {
+        out.instructions_used = lim.steps;
         out.error = ex.what();
         return out;
     }
@@ -3309,10 +3328,10 @@ LuaHookResult run_lua_plugin_hook(const LuaHookRequest& req) {
         out.error = "Invalid Lua plugin source or hook name.";
         return out;
     }
+    LuaLimits lim{};
     try {
         LuaArenaScope arena_scope;
         LuaArena& arena = arena_scope.arena;
-        LuaLimits lim{};
         lim.deadline_ns = monotonic_ns() + static_cast<std::int64_t>(std::clamp(req.timeout_ms, 1, 1000)) * 1'000'000LL;
         auto proto = compile_cached_lua(req.source);
 
@@ -3364,6 +3383,7 @@ LuaHookResult run_lua_plugin_hook(const LuaHookRequest& req) {
         out.result_json = json::stringify(lua_to_json(final_val));
         return out;
     } catch (const std::exception& ex) {
+        out.instructions_used = lim.steps;
         out.error = ex.what();
         return out;
     }

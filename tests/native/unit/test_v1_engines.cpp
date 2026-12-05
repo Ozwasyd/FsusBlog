@@ -873,6 +873,180 @@ void test_redis_lockfree_pool_and_pipeline() {
     std::cout << "  [PASS] Phase 13 Lock-Free RedisClient Pool, Speculative Recv & 1-RTT Pipeline\n";
 }
 
+void test_wave3_vm_safety_and_quota_regressions() {
+    // 1. Lua VM __index stack-growth UAF regression across Op::GetField, Op::GetTable, and Op::MethodPrep
+    {
+        const char* lua_src = R"(
+            local function grow(n)
+                local a, b, c, d, e, f, g, h, i, j, k, l, m, o, p, q, r, s, t, u, v, w, x, y, z =
+                    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25
+                if n <= 0 then return a + z end
+                return grow(n - 1)
+            end
+            local obj = {}
+            setmetatable(obj, {
+                __index = function(self, key)
+                    grow(45)
+                    if key == "fn" then
+                        return function(recv, v) return v + 100 end
+                    end
+                    return 42
+                end
+            })
+            local k = "dyn"
+            local r1 = obj.foo
+            local r2 = obj[k]
+            local r3 = obj:fn(7)
+            return { r1 = r1, r2 = r2, r3 = r3 }
+        )";
+        auto res = lua::eval_sandboxed_lua(lua_src, 500);
+        check(res.ok && res.result_json.find("\"r1\":42") != std::string::npos &&
+              res.result_json.find("\"r2\":42") != std::string::npos &&
+              res.result_json.find("\"r3\":107") != std::string::npos,
+              "Lua __index metamethod stack reallocation preserves GetField/GetTable/MethodPrep results");
+    }
+
+    // 2. Lua VM pcall + VM-internal error cannot bypass MaxLuaInstructions
+    {
+        const char* lua_src = R"(
+            local total = 0
+            local function burn()
+                for i = 1, 800 do
+                    total = total + 1
+                end
+                local bad = nil + 1
+            end
+            for k = 1, 400 do
+                pcall(burn)
+            end
+            return total
+        )";
+        auto res = lua::eval_sandboxed_lua(lua_src, 1000);
+        check(!res.ok && res.error.find("quota") != std::string::npos &&
+              res.instructions_used > lua::MaxLuaInstructions,
+              "Lua pcall + VM-internal error enforces MaxLuaInstructions deterministically");
+    }
+
+    // 3. Lua VM concurrent multithreaded ipairs + pairs (no stdlib_lua_arena data race)
+    {
+        std::atomic<int> failures{0};
+        {
+            std::vector<std::jthread> workers;
+            for (int t = 0; t < 8; ++t) {
+                workers.emplace_back([&, t]() {
+                    const char* script = (t & 1)
+                        ? "local s = 0; for i, v in ipairs({10, 20, 30}) do s = s + i * v end; return s"
+                        : "local s = 0; for k, v in pairs({a = 3, b = 4, c = 5}) do s = s + v end; return s";
+                    const std::string_view expected = (t & 1) ? "140" : "12";
+                    for (int iter = 0; iter < 25; ++iter) {
+                        auto r = lua::eval_sandboxed_lua(script, 250);
+                        if (!r.ok || r.result_json != expected) {
+                            failures.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    }
+                });
+            }
+        }
+        check(failures.load() == 0, "Lua concurrent 8-thread ipairs/pairs execution is race-free");
+    }
+
+    // 4. JS VM for..in UAF regression when mutating object properties inside loop
+    {
+        std::string js_src = R"(
+            export default {
+                id: "forin-uaf",
+                hooks: {
+                    "markdown.render.before": (ctx) => {
+                        const o = { first_key_0123456789_abcdef: 1 };
+                        let out = "";
+                        for (const k in o) {
+                            if (out === "") {
+        )";
+        for (int i = 0; i < 64; ++i) {
+            js_src += "o.extra_prop_" + std::to_string(i) + " = " + std::to_string(i) + ";\n";
+        }
+        js_src += R"(
+                                const arr = [];
+                                for (let j = 0; j < 200; j = j + 1) {
+                                    arr.push("POISON_POISON_POISON_POISON_" + String(j));
+                                }
+                                out = k.slice(0);
+                            }
+                        }
+                        return out;
+                    }
+                }
+            };
+        )";
+        auto res = js::run_pure_plugin({"forin-uaf", js_src, "hello", 250});
+        check(res.has_value() && *res == "first_key_0123456789_abcdef",
+              "JS for..in loop key remains valid across obj->props reallocation");
+    }
+
+    // 5. JS VM try { arr.map(throw) } catch cannot roll back MaxStatements budget
+    {
+        const char* js_src = R"(
+            export default {
+                id: "budget-rollback",
+                hooks: {
+                    "markdown.render.before": (ctx) => {
+                        let total = 0;
+                        const a = [1, 2];
+                        for (let round = 0; round < 30; round = round + 1) {
+                            try {
+                                a.map((x) => {
+                                    for (let i = 0; i < 2000; i = i + 1) {
+                                        total = total + 1;
+                                    }
+                                    throw "rollback";
+                                });
+                            } catch (e) {
+                            }
+                        }
+                        return String(total);
+                    }
+                }
+            };
+        )";
+        auto res = js::run_v1_plugin_hook({"budget-rollback", js_src, "markdown.render.before", "{}", "{}", {}, 250});
+        check(!res.ok && res.error.find("Statement budget") != std::string::npos,
+              "JS try/catch around throwing array callback cannot roll back MaxStatements");
+    }
+
+    // 6. JS VM detached bound array method survives nested pool.stack growth
+    {
+        std::string js_src = R"(
+            export default {
+                id: "bound-map-stack",
+                hooks: {
+                    "markdown.render.before": (ctx) => {
+                        const grow = (n) => {
+        )";
+        for (int i = 0; i < 45; ++i) {
+            js_src += "const v" + std::to_string(i) + " = " + std::to_string(i) + ";\n";
+        }
+        js_src += R"(
+                            if (n <= 0) return v0 + v44;
+                            return grow(n - 1);
+                        };
+                        const arr = [1, 2, 3, 4];
+                        const detached = arr.map;
+                        const holder = { run: arr.map };
+                        const cb = (x) => { grow(24); return x * 10; };
+                        const r1 = detached(cb);
+                        const r2 = holder.run(cb);
+                        return r1.join(",") + "|" + r2.join(",");
+                    }
+                }
+            };
+        )";
+        auto res = js::run_pure_plugin({"bound-map-stack", js_src, "hello", 250});
+        check(res.has_value() && *res == "10,20,30,40|10,20,30,40",
+              "JS detached & object-hosted native_closure calls survive nested stack growth");
+    }
+    std::cout << "  [PASS] Wave-3 Lua/JS VM Memory-Safety & Deterministic Quota Hardening\n";
+}
+
 // Fast buffered HTTP/1.1 Keep-Alive client for real tail-latency measurements (zero 1-byte read overhead)
 
 const fsus::test::Registrar reg_zip_img_js{"engines", "zip_image_js", fsus::test::Tier::Fast, test_zip_and_image_and_js};
@@ -881,5 +1055,6 @@ const fsus::test::Registrar reg_v1_biguint{"engines", "v1_biguint_division", fsu
 const fsus::test::Registrar reg_v1_public_pss{"engines", "v1_public_rsa_pss", fsus::test::Tier::Fast, test_v1_public_rsa_pss};
 const fsus::test::Registrar reg_v1_stack{"engines", "v1_crypto_redis_js_lua", fsus::test::Tier::Fast, test_v1_crypto_redis_js_lua};
 const fsus::test::Registrar reg_redis_pool{"engines", "redis_lockfree_pool_and_pipeline", fsus::test::Tier::Fast, test_redis_lockfree_pool_and_pipeline};
+const fsus::test::Registrar reg_vm_safety{"engines", "wave3_vm_safety_and_quota", fsus::test::Tier::Fast, test_wave3_vm_safety_and_quota_regressions};
 
 } // namespace

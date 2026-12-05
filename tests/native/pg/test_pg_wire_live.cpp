@@ -182,6 +182,57 @@ void test_pg_query_scheduler() {
     auto c = pool.try_acquire_available(Class::PublicRead);
     require(a && b && c && a->get().is_healthy() && b->get().is_healthy() && c->get().is_healthy(),
             "Driver releases capacity and never recycles an unsynchronized connection");
+
+    // Multi-threaded 2-word (>64 slots) lock-free scheduler stress: concurrent submits, cancels & stop() drain
+    {
+        pg::PgPool stress_pool(cfg, 8);
+        stress_pool.prewarm(8);
+        pg::PgQueryScheduler stress_sched(128);
+        std::atomic<int> submitted{0};
+        std::atomic<int> completed{0};
+        std::atomic<int> succeeded{0};
+        std::atomic<int> row_mismatch{0};
+
+        {
+            std::vector<std::jthread> producers;
+            for (int t = 0; t < 4; ++t) {
+                producers.emplace_back([&, t]() {
+                    for (int i = 0; i < 40; ++i) {
+                        const std::int32_t expected = t * 1000 + i;
+                        std::stop_source local_cancel;
+                        auto done_flag = std::make_shared<std::atomic<bool>>(false);
+                        auto got_val = std::make_shared<std::int32_t>(0);
+                        std::promise<std::exception_ptr> prom;
+                        auto fut = prom.get_future();
+                        auto lease = stress_pool.acquire(Class::PublicRead, 5s);
+                        const std::array p = {pg::PgParam::i32(expected)};
+                        const bool ok = stress_sched.submit(
+                            std::move(lease), "SELECT $1::int4", p,
+                            Clock::now() + 5s, local_cancel.get_token(),
+                            [got_val](const pg::PgRowView& row) { *got_val = row.as_i32(0); },
+                            [&prom, &completed, done_flag](std::exception_ptr err) {
+                                completed.fetch_add(1, std::memory_order_relaxed);
+                                done_flag->store(true, std::memory_order_release);
+                                prom.set_value(std::move(err));
+                            });
+                        require(ok, "Stress scheduler accepts submission under capacity");
+                        submitted.fetch_add(1, std::memory_order_relaxed);
+                        if ((i & 7) == 7) local_cancel.request_stop();
+                        require(fut.wait_for(5s) == std::future_status::ready,
+                                "Stress scheduled query completes without lost wakeup");
+                        if (!fut.get()) {
+                            succeeded.fetch_add(1, std::memory_order_relaxed);
+                            if (*got_val != expected) row_mismatch.fetch_add(1, std::memory_order_relaxed);
+                        }
+                    }
+                });
+            }
+        }
+        stress_sched.stop();
+        require(submitted.load() == 160 && completed.load() == 160 &&
+                succeeded.load() >= 120 && row_mismatch.load() == 0,
+                "4-thread 160-job lock-free PgQueryScheduler stress completes with exact values and zero lost wakeups");
+    }
 }
 
 void test_pg_pipeline_duplex() {
