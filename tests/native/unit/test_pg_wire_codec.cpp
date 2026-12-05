@@ -112,6 +112,56 @@ void test_pg_wire_sbo_binary_arrays_and_rowview() {
     check(!p_txt.use_heap && p_txt.data_span().size() == 14, "PgParam::text short SBO");
     check(!p_empty_arr.use_heap && p_empty_arr.is_binary && p_empty_arr.data_span().size() == 12, "PgParam empty binary array SBO");
 
+    // 1b. Verify zero-copy borrowed-span PgParam (text_view, jsonb_view, bytea_view, from_borrowed)
+    std::string large_body(4096, 'Z');
+    auto p_btxt = pg::PgParam::text_view(large_body);
+    check(p_btxt.use_borrowed && !p_btxt.use_heap && !p_btxt.is_null && !p_btxt.is_binary &&
+          p_btxt.type_oid == pg::oid::Text && p_btxt.data_span().size() == large_body.size() &&
+          p_btxt.data_span().data() == reinterpret_cast<const std::uint8_t*>(large_body.data()),
+          "PgParam::text_view borrows large payload with zero heap allocation or copy");
+
+    auto p_btxt_empty = pg::PgParam::text_view(std::string_view{});
+    check(p_btxt_empty.use_borrowed && !p_btxt_empty.use_heap && !p_btxt_empty.is_null &&
+          p_btxt_empty.data_span().empty(),
+          "PgParam::text_view preserves empty non-null string_view");
+
+    std::string json_payload = R"({"kind":"phase25","ok":true,"padding":"0123456789abcdef0123456789abcdef"})";
+    auto p_bjson = pg::PgParam::jsonb_view(json_payload);
+    check(p_bjson.use_borrowed && !p_bjson.use_heap && !p_bjson.is_null && !p_bjson.is_binary &&
+          p_bjson.type_oid == pg::oid::Jsonb && p_bjson.data_span().size() == json_payload.size() &&
+          p_bjson.data_span().data() == reinterpret_cast<const std::uint8_t*>(json_payload.data()),
+          "PgParam::jsonb_view borrows JSONB text payload without copying");
+
+    std::vector<std::uint8_t> raw_blob(256, 0x5AU);
+    auto p_bbytea = pg::PgParam::bytea_view(raw_blob);
+    check(p_bbytea.use_borrowed && !p_bbytea.use_heap && !p_bbytea.is_null && p_bbytea.is_binary &&
+          p_bbytea.type_oid == pg::oid::Bytea && p_bbytea.data_span().size() == raw_blob.size() &&
+          p_bbytea.data_span().data() == raw_blob.data(),
+          "PgParam::bytea_view borrows binary payload without copying");
+
+    auto p_bbytea_empty = pg::PgParam::bytea_view({});
+    check(p_bbytea_empty.use_borrowed && !p_bbytea_empty.use_heap && !p_bbytea_empty.is_null &&
+          p_bbytea_empty.is_binary && p_bbytea_empty.data_span().empty(),
+          "PgParam::bytea_view preserves empty non-null bytea");
+
+    std::optional<std::string> opt_present = large_body;
+    std::optional<std::string> opt_missing = std::nullopt;
+    auto p_fb_str = pg::PgParam::from_borrowed(large_body);
+    auto p_fb_opt_val = pg::PgParam::from_borrowed(opt_present);
+    auto p_fb_opt_null = pg::PgParam::from_borrowed(opt_missing);
+    auto p_fb_blob = pg::PgParam::from_borrowed(raw_blob);
+    auto p_fb_int = pg::PgParam::from_borrowed(std::int64_t{123456});
+    check(p_fb_str.use_borrowed && !p_fb_str.use_heap && p_fb_str.data_span().size() == large_body.size(),
+          "PgParam::from_borrowed(std::string) borrows zero-copy");
+    check(p_fb_opt_val.use_borrowed && !p_fb_opt_val.is_null && p_fb_opt_val.data_span().size() == large_body.size(),
+          "PgParam::from_borrowed(std::optional<std::string> with value) borrows zero-copy");
+    check(p_fb_opt_null.is_null && !p_fb_opt_null.use_heap && !p_fb_opt_null.use_borrowed,
+          "PgParam::from_borrowed(nullopt) encodes SQL NULL");
+    check(p_fb_blob.use_borrowed && p_fb_blob.is_binary && p_fb_blob.data_span().data() == raw_blob.data(),
+          "PgParam::from_borrowed(std::vector<uint8_t>) borrows zero-copy");
+    check(!p_fb_int.use_borrowed && !p_fb_int.use_heap && p_fb_int.is_binary && p_fb_int.data_span().size() == 8,
+          "PgParam::from_borrowed(int64_t) keeps inline SBO");
+
     // 2. Verify native PostgreSQL binary array encode -> PgCell binary decode roundtrip
     std::array<std::int32_t, 4> i32s = {-7, 0, 42, 1'000'001};
     auto pa32 = pg::PgParam::i32_array(i32s);

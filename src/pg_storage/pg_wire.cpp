@@ -2549,6 +2549,16 @@ std::vector<std::int64_t> PgTransaction::commit_with_pipeline(std::span<const Pg
     return commit_fused(items);
 }
 
+void PgTransaction::commit_with_pipeline_discard(std::span<const PgPipelineItem> items) {
+    if (!active_) return;
+    if (has_row_callbacks(items)) {
+        conn_.execute_pipeline_discard(items);
+        commit();
+        return;
+    }
+    commit_fused_discard(items);
+}
+
 std::vector<std::int64_t> PgTransaction::commit_fused(std::span<const PgPipelineItem> items) {
     if (items.empty()) {
         commit();

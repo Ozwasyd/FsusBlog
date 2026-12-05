@@ -279,7 +279,8 @@ void record_publication_proof_v2(
     std::int64_t rights_snapshot_id,
     std::int64_t outbox_id,
     ScheduledTransparencyHead* deferred_head,
-    const LockedPublicationSource* locked_source) {
+    const LockedPublicationSource* locked_source,
+    pg::PgTransaction* commit_tx) {
     if (!runtime.capabilities.native_v2_signing_enabled ||
         runtime.capabilities.native_v2_private_key_file.empty() ||
         rights_snapshot_id <= 0 || outbox_id <= 0) {
@@ -336,27 +337,73 @@ void record_publication_proof_v2(
         "LEFT JOIN public.article_revision_category c ON c.article_id = r.article_id AND c.revision = r.revision "
         "WHERE r.article_id = $1 AND r.revision = $2 "
         "AND r.title COLLATE pg_catalog.\"C\" = src.title AND r.body COLLATE pg_catalog.\"C\" = src.body";
-    const std::array kp{pg::PgParam::text(key_id), pg::PgParam::bytea(spki_sha)};
+    // Direct publish inserted title/body into (article_id, revision) in this same locked tx:
+    // skip transferring up to 500 KiB of title+body back from PG!
+    constexpr std::string_view metadata_only_sql =
+        "SELECT COALESCE(r.author_summary, ''), COALESCE(c.category_id, 0), "
+        "       ARRAY(SELECT t.tag_id FROM public.article_revision_tag t "
+        "       WHERE t.article_id = r.article_id AND t.revision = r.revision ORDER BY t.tag_id) "
+        "FROM public.article_revision r "
+        "LEFT JOIN public.article_revision_category c ON c.article_id = r.article_id AND c.revision = r.revision "
+        "WHERE r.article_id = $1 AND r.revision = $2";
+
+    using P = pg::PgParam;
+    const bool verify_prev = locked_source != nullptr && locked_source->verify_against_prev;
+    const std::string_view rev_query = locked_source
+        ? (verify_prev ? saved_revision_sql : metadata_only_sql)
+        : revision_sql;
+    const std::array kp{P::text_view(key_id), P::bytea_view(spki_sha)};
     const std::array rp{
-        pg::PgParam::i32(article_id), pg::PgParam::i64(revision),
-        pg::PgParam::i64(locked_source ? locked_source->revision : 0),
+        P::i32(article_id), P::i64(revision),
+        P::i64(verify_prev ? locked_source->revision : 0),
     };
-    const auto revision_params = std::span{rp}.first(locked_source ? 3 : 2);
+    const auto revision_params = std::span{rp}.first(verify_prev ? 3 : 2);
     std::array<std::uint8_t, 32> content_sha{};
     bool found = false;
-    const std::array<pg::PgPipelineItem, 2> work{{
-        {key_sql, kp, {}, true},
-        {locked_source ? saved_revision_sql : revision_sql, revision_params, [&](const pg::PgRowView& row) {
-            const std::size_t metadata = locked_source ? 0 : 2;
-            const auto title = locked_source ? locked_source->title : row.as_str_view(0);
-            const auto body = locked_source ? locked_source->body : row.as_str_view(1);
-            content_sha = contracts::compute_article_canonical_sha256(
-                article_id, revision, published_at_ms, title, body,
-                row.as_str_view(metadata), row.as_i32(metadata + 1), row.as_i32_array(metadata + 2));
-            found = true;
-        }, false},
-    }};
-    (void)db.execute_pipeline(work);
+    std::int64_t next_seq = 1;
+    std::array<std::uint8_t, 32> prev_sha{};
+
+    auto on_rev_row = [&](const pg::PgRowView& row) {
+        const std::size_t metadata = locked_source ? 0 : 2;
+        const auto title = locked_source ? locked_source->title : row.as_str_view(0);
+        const auto body = locked_source ? locked_source->body : row.as_str_view(1);
+        content_sha = contracts::compute_article_canonical_sha256(
+            article_id, revision, published_at_ms, title, body,
+            row.as_str_view(metadata), row.as_i32(metadata + 1), row.as_i32_array(metadata + 2));
+        found = true;
+    };
+
+    if (deferred_head) {
+        const std::array<pg::PgPipelineItem, 2> work{{
+            {key_sql, kp, {}, true},
+            {rev_query, revision_params, on_rev_row, false},
+        }};
+        db.execute_pipeline_discard(work);
+    } else {
+        // Fuse transparency-head FOR UPDATE read into the same pipeline RTT (saves 1 full PG RTT!).
+        const std::array<pg::PgPipelineItem, 3> work{{
+            {key_sql, kp, {}, true},
+            {rev_query, revision_params, on_rev_row, false},
+            {
+                "SELECT seq, entry_sha256 FROM public.publication_transparency_head WHERE singleton FOR UPDATE",
+                {},
+                [&](const pg::PgRowView& rv) {
+                    if (rv.size() >= 2) {
+                        next_seq = rv.as_i64(0) + 1;
+                        if (rv.is_binary(1)) {
+                            auto pb = rv.as_bytes_view(1);
+                            if (pb.size() == 32) std::memcpy(prev_sha.data(), pb.data(), 32);
+                        } else {
+                            auto pb = rv.as_bytes(1);
+                            if (pb.size() == 32) std::memcpy(prev_sha.data(), pb.data(), 32);
+                        }
+                    }
+                },
+                false,
+            },
+        }};
+        db.execute_pipeline_discard(work);
+    }
     if (!found) {
         if (locked_source) throw std::logic_error("Published revision text could not be verified against the locked source.");
         return;
@@ -387,23 +434,6 @@ void record_publication_proof_v2(
         return;
     }
 
-    std::int64_t next_seq = 1;
-    std::array<std::uint8_t, 32> prev_sha{};
-    (void)db.query_each(
-        "SELECT seq, entry_sha256 FROM public.publication_transparency_head WHERE singleton FOR UPDATE",
-        {},
-        [&](const pg::PgRowView& rv) {
-            if (rv.size() >= 2) {
-                next_seq = rv.as_i64(0) + 1;
-                if (rv.is_binary(1)) {
-                    auto pb = rv.as_bytes_view(1);
-                    if (pb.size() == 32) std::memcpy(prev_sha.data(), pb.data(), 32);
-                } else {
-                    auto pb = rv.as_bytes(1);
-                    if (pb.size() == 32) std::memcpy(prev_sha.data(), pb.data(), 32);
-                }
-            }
-        });
     crypto::Sha256 eh;
     eh.update("fsusblog:transparency-entry:v2");
     eh.update(prev_sha);
@@ -413,24 +443,23 @@ void record_publication_proof_v2(
     std::string head_msg = std::format("fsusblog:transparency-head:v2|{}|{}|{}", origin, next_seq, to_lower_hex(entry_sha));
     auto head_sig = crypto::p256_sign_p1363(*scalar, as_bytes(head_msg));
 
-    // A single ordered pipeline sync: canonical -> proof -> digest entry -> singleton head (saves 1 PG RTT!).
-    using P = pg::PgParam;
+    // A single ordered pipeline sync: canonical -> proof -> digest entry -> singleton head (+ optional fused COMMIT!).
     const std::array<P, 11> canonical_p = {
         P::i64(publication_id), P::i32(article_id), P::i64(revision), P::i32(publication_no),
-        P::timestamptz_ms(published_at_ms), P::text(transition), P::i64(rights_snapshot_id),
-        P::i64(outbox_id), P::i32(3), P::bytea(content_sha), P::bytea(policy_sha),
+        P::timestamptz_ms(published_at_ms), P::text_view(transition), P::i64(rights_snapshot_id),
+        P::i64(outbox_id), P::i32(3), P::bytea_view(content_sha), P::bytea_view(policy_sha),
     };
     const std::array proof = {
-        P::i64(publication_id), P::text(origin), P::text(key_id), P::bytea(spki_sha),
-        P::bytea(sig), P::i64(next_seq), P::timestamptz_ms(published_at_ms),
+        P::i64(publication_id), P::text_view(origin), P::text_view(key_id), P::bytea_view(spki_sha),
+        P::bytea_view(sig), P::i64(next_seq), P::timestamptz_ms(published_at_ms),
     };
     const std::array entry = {
-        P::i64(next_seq), P::i64(publication_id), P::bytea(prev_sha),
-        P::bytea(receipt_sha), P::bytea(entry_sha),
+        P::i64(next_seq), P::i64(publication_id), P::bytea_view(prev_sha),
+        P::bytea_view(receipt_sha), P::bytea_view(entry_sha),
     };
     const std::array head = {
-        P::i64(next_seq), P::bytea(entry_sha), P::text(origin), P::text(key_id),
-        P::bytea(spki_sha), P::bytea(head_sig),
+        P::i64(next_seq), P::bytea_view(entry_sha), P::text_view(origin), P::text_view(key_id),
+        P::bytea_view(spki_sha), P::bytea_view(head_sig),
     };
     const std::array<pg::PgPipelineItem, 4> pipe = {{
         {kInsertCanonical, canonical_p, {}, true},
@@ -438,7 +467,12 @@ void record_publication_proof_v2(
         {kInsertTransparencyEntry, entry, {}, true},
         {kUpsertTransparencyHead, head, {}, true},
     }};
-    (void)db.execute_pipeline(pipe);
+    if (commit_tx != nullptr) {
+        runtime.lease.require_current();
+        commit_tx->commit_with_pipeline_discard(pipe);
+    } else {
+        db.execute_pipeline_discard(pipe);
+    }
 }
 
 void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeContext& runtime) {
