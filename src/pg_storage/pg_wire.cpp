@@ -2603,14 +2603,6 @@ void PgPool::AsyncCancelWaker::operator()() const noexcept {
     pool->async_cv_.notify_one();
 }
 
-namespace {
-[[nodiscard]] inline unsigned& tls_pg_slot_hint() noexcept {
-    static std::atomic<unsigned> next_seed{0};
-    thread_local unsigned hint = next_seed.fetch_add(1, std::memory_order_relaxed) & 63u;
-    return hint;
-}
-} // namespace
-
 bool PgPool::try_reserve_class(std::size_t ci) noexcept {
     const std::size_t cap = class_caps_[ci];
     auto& active = class_active_[ci].value;
@@ -2626,16 +2618,13 @@ bool PgPool::try_reserve_class(std::size_t ci) noexcept {
 
 std::unique_ptr<PgConnection> PgPool::try_pop_fast_idle() noexcept {
     std::uint64_t m = fast_idle_mask_.load(std::memory_order_acquire);
-    if (m == 0) return nullptr;
-    unsigned& hint = tls_pg_slot_hint();
     while (m != 0) {
-        const unsigned rot = hint & 63u;
-        const std::uint64_t rotated = std::rotr(m, static_cast<int>(rot));
-        const unsigned bit = (rot + static_cast<unsigned>(std::countr_zero(rotated))) & 63u;
+        // Lowest-slot-first (LIFO-like) checkout keeps the smallest active set of PG backends warm
+        // (preserving per-backend prepared statements, relcache, and query plans).
+        const unsigned bit = static_cast<unsigned>(std::countr_zero(m));
         const std::uint64_t mask = 1ULL << bit;
         if (fast_idle_mask_.compare_exchange_weak(
                 m, m & ~mask, std::memory_order_acq_rel, std::memory_order_acquire)) {
-            hint = bit;
             auto conn = std::move(fast_slots_[bit].conn);
             fast_empty_mask_.fetch_or(mask, std::memory_order_release);
             return conn;
@@ -2646,16 +2635,11 @@ std::unique_ptr<PgConnection> PgPool::try_pop_fast_idle() noexcept {
 
 bool PgPool::try_push_fast_idle(std::unique_ptr<PgConnection>& conn) noexcept {
     std::uint64_t m = fast_empty_mask_.load(std::memory_order_acquire);
-    if (m == 0) return false;
-    unsigned& hint = tls_pg_slot_hint();
     while (m != 0) {
-        const unsigned rot = hint & 63u;
-        const std::uint64_t rotated = std::rotr(m, static_cast<int>(rot));
-        const unsigned bit = (rot + static_cast<unsigned>(std::countr_zero(rotated))) & 63u;
+        const unsigned bit = static_cast<unsigned>(std::countr_zero(m));
         const std::uint64_t mask = 1ULL << bit;
         if (fast_empty_mask_.compare_exchange_weak(
                 m, m & ~mask, std::memory_order_acq_rel, std::memory_order_acquire)) {
-            hint = bit;
             fast_slots_[bit].conn = std::move(conn);
             fast_idle_mask_.fetch_or(mask, std::memory_order_release);
             return true;

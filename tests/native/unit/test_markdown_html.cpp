@@ -57,6 +57,33 @@ void test_utf8_ascii_prefix_boundaries() {
     const auto html_unmatched = markdown::render_safe_html(unmatched);
     check(html_unmatched == "<p>" + unmatched + "</p>\n",
           "Unmatched inline delimiters render verbatim in linear time");
+
+    // Non-ATX '#' lines, tab-indented blocks, and deeply nested inline markup must always terminate cleanly.
+    check(markdown::render_safe_html("#hashtag\n####### seven") == "<p>#hashtag\n####### seven</p>\n",
+          "Non-ATX hash lines render as paragraph text without infinite loop");
+    check(markdown::render_safe_html("\t> quoted") == "<blockquote>\n<p>quoted</p>\n</blockquote>\n",
+          "Tab-indented blockquote advances cleanly");
+    check(markdown::render_safe_html("\t- item\n\t* item2") == "<ul>\n<li>item</li>\n<li>item2</li>\n</ul>\n",
+          "Tab-indented unordered list advances cleanly");
+    check(markdown::render_safe_html("\t1. first\n\t2. second") == "<ol>\n<li>first</li>\n<li>second</li>\n</ol>\n",
+          "Tab-indented ordered list advances cleanly");
+    std::string deep_inline;
+    for (int i = 0; i < 64; ++i) deep_inline += "**";
+    deep_inline += "core";
+    for (int i = 0; i < 64; ++i) deep_inline += "**";
+    check(markdown::render_safe_html(deep_inline).contains("core"),
+          "Deeply nested inline markup terminates cleanly under bounded recursion");
+    std::uint64_t rng = 0x123456789ABCDEF0ULL;
+    constexpr char fuzz_alpha[] = "#*_`[]()<>!&;\\-\n\t|:$~\"a1";
+    for (int i = 0; i < 200; ++i) {
+        rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+        std::string fuzz(static_cast<std::size_t>(rng % 256), ' ');
+        for (char& ch : fuzz) {
+            rng ^= rng << 13; rng ^= rng >> 7; rng ^= rng << 17;
+            ch = fuzz_alpha[rng % (sizeof(fuzz_alpha) - 1)];
+        }
+        (void)markdown::render_safe_html(fuzz);
+    }
 }
 
 void test_markdown_summary_prefix() {

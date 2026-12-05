@@ -560,13 +560,19 @@ void map_v1_cluster_ops_telemetry_endpoints(http::Router& router, ServerRuntimeC
         if (ua.size() > 64) ua.resize(64);
         if (region.size() > 16) region.resize(16);
 
+        const auto finite_nonneg = [](double v) noexcept { return std::isfinite(v) && v >= 0.0; };
+        const auto cls_param = [&]() -> pg::PgParam {
+            if (!finite_nonneg(cls)) return pg::PgParam::null(pg::oid::Int4);
+            const double scaled = std::clamp(cls * 1000.0, 0.0, 2147483647.0);
+            return pg::PgParam::i32(static_cast<std::int32_t>(std::llround(scaled)));
+        }();
         auto conn = runtime.pool.acquire(pg::DbClass::Background);
         const std::array<pg::PgParam, 7> rum_p = {
             pg::PgParam::text(route),
-            (lcp >= 0.0) ? pg::PgParam::f64(lcp) : pg::PgParam::null(pg::oid::Float8),
-            (inp >= 0.0) ? pg::PgParam::f64(inp) : pg::PgParam::null(pg::oid::Float8),
-            (cls >= 0.0) ? pg::PgParam::i32(static_cast<std::int32_t>(std::lround(cls * 1000.0))) : pg::PgParam::null(pg::oid::Int4),
-            (ttfb >= 0.0) ? pg::PgParam::f64(ttfb) : pg::PgParam::null(pg::oid::Float8),
+            finite_nonneg(lcp) ? pg::PgParam::f64(lcp) : pg::PgParam::null(pg::oid::Float8),
+            finite_nonneg(inp) ? pg::PgParam::f64(inp) : pg::PgParam::null(pg::oid::Float8),
+            cls_param,
+            finite_nonneg(ttfb) ? pg::PgParam::f64(ttfb) : pg::PgParam::null(pg::oid::Float8),
             pg::PgParam::text(ua),
             pg::PgParam::text(region),
         };

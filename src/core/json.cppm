@@ -39,7 +39,11 @@ struct Value {
     }
     [[nodiscard]] std::int64_t as_i64(std::int64_t fallback = 0) const noexcept {
         if (const auto* p = std::get_if<std::int64_t>(&data)) return *p;
-        if (const auto* d = std::get_if<double>(&data)) return static_cast<std::int64_t>(*d);
+        if (const auto* d = std::get_if<double>(&data)) {
+            const double v = *d;
+            if (!std::isfinite(v) || v < -9223372036854775808.0 || v >= 9223372036854775808.0) return fallback;
+            return static_cast<std::int64_t>(v);
+        }
         return fallback;
     }
     [[nodiscard]] double as_f64(double fallback = 0.0) const noexcept {
