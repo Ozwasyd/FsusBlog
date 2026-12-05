@@ -715,6 +715,8 @@ bool Connection::respond(std::size_t slot, http::Response response, SinkRef sink
         stream.received = 0;
         stream.request.reset_non_headers_for_reuse();
         if (!response.shared_body.empty()) {
+            // Promote any borrowed RcuBorrowPin before detaching into async H2 send queues!
+            response.materialize_lifetime_guard();
             // Zero-alloc aliased pin: keeps snapshot/cache lifetime_guard alive with 0 make_shared<Response>!
             stream.shared_body = response.shared_body;
             stream.response = make_zero_alloc_pin(std::move(response.lifetime_guard));
@@ -722,6 +724,7 @@ bool Connection::respond(std::size_t slot, http::Response response, SinkRef sink
             // Small owned body: move vector onto Stream and let OutputQueue::copy_slab_ copy on emit (0 make_shared<Response>, 0 owners_ map!).
             stream.inline_owned_body = std::move(response.owned_body);
         } else {
+            response.materialize_lifetime_guard();
             stream.response = std::make_shared<http::Response>(std::move(response));
         }
         stream.replied = true;

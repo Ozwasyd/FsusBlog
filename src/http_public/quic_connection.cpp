@@ -492,6 +492,9 @@ bool QuicConnection::process_decrypted_payload(
                 if (f.value > peer_max_uni_streams_) peer_max_uni_streams_ = f.value;
                 break;
             case FrameKind::ResetStream: {
+                if (!is_local_stream(f.stream_id) && is_peer_stream_closed(f.stream_id)) {
+                    break;
+                }
                 auto* st = get_or_open_peer_stream(f.stream_id);
                 if (!st) {
                     set_transport_error(transport_error::StreamStateError, 0x04, "invalid reset stream");
@@ -509,6 +512,7 @@ bool QuicConnection::process_decrypted_payload(
                 st->rx_reset = true;
                 st->rx_reasm.clear();
                 mark_stream_event(f.stream_id, false, false, true, false, f.value);
+                close_stream_state_if_done(f.stream_id);
                 break;
             }
             case FrameKind::StopSending: {
@@ -692,7 +696,7 @@ QuicConnection::StreamState& QuicConnection::open_stream_slot(std::uint64_t stre
 
 QuicConnection::StreamState* QuicConnection::get_or_open_peer_stream(std::uint64_t stream_id) {
     if (auto* existing = find_stream(stream_id)) return existing;
-    if (is_local_stream(stream_id)) return nullptr;
+    if (is_local_stream(stream_id) || is_peer_stream_closed(stream_id)) return nullptr;
 
     const bool bidi = is_bidi_stream(stream_id);
     const std::uint64_t seq = stream_id >> 2;
@@ -712,6 +716,10 @@ QuicConnection::StreamState* QuicConnection::get_or_open_peer_stream(std::uint64
 }
 
 bool QuicConnection::on_stream_frame(const ParsedFrame& f, std::int64_t now_ns) {
+    if (!is_local_stream(f.stream_id) && is_peer_stream_closed(f.stream_id)) {
+        // RFC 9000 §3.2: ignore retransmitted/late STREAM frames for already-closed peer streams.
+        return true;
+    }
     auto* st = get_or_open_peer_stream(f.stream_id);
     if (!st) {
         set_transport_error(transport_error::StreamLimitError, 0x08, "stream limit or invalid id");
@@ -1625,6 +1633,12 @@ std::size_t QuicConnection::stream_send_buffered(std::uint64_t stream_id) const 
     return (end > st->tx_next_off) ? static_cast<std::size_t>(end - st->tx_next_off) : 0;
 }
 
+std::size_t QuicConnection::stream_send_room(std::uint64_t stream_id) const noexcept {
+    const auto* st = find_stream(stream_id);
+    if (!st || st->tx_fin_queued || st->tx_reset_queued || st->tx_reset_sent || st->peer_stopped_sending) return 0;
+    return (st->tx_buf.size() < MaxStreamSendBuffer) ? (MaxStreamSendBuffer - st->tx_buf.size()) : 0;
+}
+
 bool QuicConnection::stream_can_send_more(std::uint64_t stream_id) const noexcept {
     const auto* st = find_stream(stream_id);
     if (!st) return false;
@@ -1685,6 +1699,7 @@ bool QuicConnection::stream_is_fin(std::uint64_t stream_id) const noexcept {
 
 void QuicConnection::reset_stream(std::uint64_t stream_id, std::uint64_t app_error_code) {
     if (auto* st = find_stream(stream_id)) {
+        if (st->tx_fin_sent || st->tx_reset_sent || st->tx_reset_queued) return;
         st->tx_reset_queued = true;
         st->tx_reset_error = app_error_code;
         st->tx_buf.clear();
@@ -1713,8 +1728,14 @@ void QuicConnection::close_stream_state_if_done(std::uint64_t stream_id) {
     if (st.in_flight_chunks != 0) return;
 
     if (!is_local_stream(stream_id)) {
-        if (is_bidi_stream(stream_id)) ++completed_peer_bidi_streams_;
-        else ++completed_peer_uni_streams_;
+        const std::uint64_t seq = stream_id >> 2;
+        if (is_bidi_stream(stream_id)) {
+            closed_peer_bidi_.mark_closed(seq);
+            ++completed_peer_bidi_streams_;
+        } else {
+            closed_peer_uni_.mark_closed(seq);
+            ++completed_peer_uni_streams_;
+        }
         maybe_replenish_peer_streams();
     }
     st.reset_for_reuse();

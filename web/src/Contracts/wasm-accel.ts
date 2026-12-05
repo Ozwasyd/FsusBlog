@@ -172,7 +172,14 @@ export function solvePowBatchWasm(
   if (prefix.byteLength > 109 || suffix.byteLength > 109 || prefix.byteLength + suffix.byteLength > 109) {
     return null;
   }
-  if (difficulty < 1 || difficulty > 64 || count <= 0 || startNonce < 0) return null;
+  if (
+    !Number.isInteger(difficulty) || difficulty < 1 || difficulty > 64 ||
+    !Number.isInteger(count) || count <= 0 ||
+    !Number.isInteger(startNonce) || startNonce < 0 ||
+    startNonce > 0x7fff_ffff || count > 0x7fff_ffff - startNonce
+  ) {
+    return null;
+  }
   const rt = getRuntime();
   if (!rt) return null;
   syncViews(rt);

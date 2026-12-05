@@ -146,6 +146,7 @@ public:
     [[nodiscard]] bool is_closed() const noexcept { return quic_.is_closed(); }
     [[nodiscard]] bool is_going_away() const noexcept { return local_goaway_sent_; }
     [[nodiscard]] std::size_t active_stream_count() const noexcept { return active_req_streams_; }
+    [[nodiscard]] std::size_t allocated_req_slots() const noexcept { return req_slots_.size(); }
     [[nodiscard]] quic::QuicConnection& quic() noexcept { return quic_; }
     [[nodiscard]] const quic::QuicConnection& quic() const noexcept { return quic_; }
     [[nodiscard]] std::uint64_t take_streams_completed_delta() noexcept { return std::exchange(streams_completed_delta_, 0); }

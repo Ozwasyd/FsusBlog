@@ -3,6 +3,7 @@ import crypto from 'node:crypto'
 import { test } from '@playwright/test'
 import { decodeApiError, decodeFrame, decodeSuccess, encodeFrame, encodePod, ProtocolError } from '../../web/src/Contracts/aeds'
 import { ByteView, decodePod, PodReader, PodWriter, toHex, writePod } from '../../web/src/Contracts/binary'
+import { decodePowChallenge, encodePowProof } from '../../web/src/Contracts/pow-codec'
 import { definePodRecord, podField } from '../../web/src/Contracts/pod-record'
 import { decodeCommentChildren, decodeCommentContext, decodeCommentRoots } from '../../web/src/Contracts/comment-read'
 import {
@@ -1040,4 +1041,72 @@ test('Phase 26: Wasm SHA-256 PoW midstate (>=64B prefix), zero-DataView ByteView
   const badSuccess = okSuccess.slice()
   badSuccess[L.SuccessBytes - 1] = 1
   assert.throws(() => decodeSuccess(badSuccess), ProtocolError)
+
+  // 4. Permanent CI coverage for zero-DataView PoW binary codecs (decodePowChallenge / encodePowProof)
+  const makeChallengeBuf = (salt: string, sig: string, difficulty: number, ts: bigint): Uint8Array => {
+    const out = new Uint8Array(L.PowChallengeBytes)
+    const dv = new DataView(out.buffer)
+    out.set(enc.encode(salt), 0)
+    dv.setInt32(L.PowChallengeSaltBytes, difficulty, true)
+    dv.setBigInt64(L.PowChallengeTimestampOffset, ts, true)
+    out.set(enc.encode(sig), L.PowChallengeSignatureOffset)
+    return out
+  }
+  const salt32 = '0123456789abcdef0123456789abcdef'
+  const sig43 = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijk012345'
+  for (const ts of [1n, 1_765_000_000_123n, BigInt(Number.MAX_SAFE_INTEGER)]) {
+    const raw = makeChallengeBuf(salt32, sig43, 18, ts)
+    const ch = decodePowChallenge(raw)
+    assert.deepEqual(ch, { salt: salt32, signature: sig43, difficulty: 18, timestamp: Number(ts) })
+
+    const b64 = encodePowProof(ch, '987654321', 'fedcba9876543210fedcba9876543210')
+    const wire = Uint8Array.from(atob(b64), c => c.charCodeAt(0))
+    const dv = new DataView(wire.buffer)
+    assert.equal(String.fromCharCode(...wire.subarray(0, 4)), 'FPOW')
+    assert.equal(wire[4], 1)
+    assert.equal(dv.getInt32(5, true), 18)
+    assert.equal(dv.getBigInt64(9, true), ts)
+    let off = L.PowProofHeaderBytes
+    const decodedFields: string[] = []
+    for (let i = 0; i < 4; i++) {
+      const flen = dv.getUint16(off, true)
+      decodedFields.push(new TextDecoder().decode(wire.subarray(off + 2, off + 2 + flen)))
+      off += 2 + flen
+    }
+    assert.equal(off, wire.length)
+    assert.deepEqual(decodedFields, [salt32, '987654321', sig43, 'fedcba9876543210fedcba9876543210'])
+  }
+
+  // Reject out-of-range coordinates & corrupted padding in decodePowChallenge
+  assert.throws(() => decodePowChallenge(new Uint8Array(L.PowChallengeBytes - 1)), ProtocolError)
+  assert.throws(() => decodePowChallenge(makeChallengeBuf(salt32, sig43, 18, 0n)), ProtocolError)
+  assert.throws(() => decodePowChallenge(makeChallengeBuf(salt32, sig43, 18, -1n)), ProtocolError)
+  assert.throws(() => decodePowChallenge(makeChallengeBuf(salt32, sig43, 18, BigInt(Number.MAX_SAFE_INTEGER) + 1n)), ProtocolError)
+  assert.throws(() => decodePowChallenge(makeChallengeBuf(salt32, sig43, 0, 1000n)), ProtocolError)
+  assert.throws(() => decodePowChallenge(makeChallengeBuf(salt32, sig43, 29, 1000n)), ProtocolError)
+  const badPad = makeChallengeBuf('short', sig43, 18, 1000n)
+  badPad[L.PowChallengeSaltBytes - 1] = 0x41
+  assert.throws(() => decodePowChallenge(badPad), ProtocolError)
+
+  // Reject NaN/Infinity/float/zero/negative/unsafe-integer coordinates in encodePowProof (fail closed!)
+  for (const badCh of [
+    { salt: salt32, signature: sig43, difficulty: 18, timestamp: Number.NaN },
+    { salt: salt32, signature: sig43, difficulty: 18, timestamp: Number.POSITIVE_INFINITY },
+    { salt: salt32, signature: sig43, difficulty: 18, timestamp: 1700000000.5 },
+    { salt: salt32, signature: sig43, difficulty: 18, timestamp: 0 },
+    { salt: salt32, signature: sig43, difficulty: 18, timestamp: -1 },
+    { salt: salt32, signature: sig43, difficulty: 18, timestamp: Number.MAX_SAFE_INTEGER + 2 },
+    { salt: salt32, signature: sig43, difficulty: Number.NaN, timestamp: 1700000000000 },
+    { salt: salt32, signature: sig43, difficulty: 18.5, timestamp: 1700000000000 },
+    { salt: salt32, signature: sig43, difficulty: 0, timestamp: 1700000000000 },
+    { salt: salt32, signature: sig43, difficulty: 29, timestamp: 1700000000000 },
+  ]) {
+    assert.throws(() => encodePowProof(badCh, '42', 'c'.repeat(32)), ProtocolError)
+  }
+
+  // 5. solvePowBatchWasm signed-i32 upper-bound & non-integer guards (no negative wrapped nonces!)
+  assert.equal(solvePowBatchWasm(enc.encode('p'.repeat(64)), enc.encode('s'), 0x7fff_fff0, 64, 8), null)
+  assert.equal(solvePowBatchWasm(enc.encode('p'.repeat(64)), enc.encode('s'), 0x7fff_ffff, 1, 8), null)
+  assert.equal(solvePowBatchWasm(enc.encode('p'.repeat(64)), enc.encode('s'), 1.5, 16, 8), null)
+  assert.equal(solvePowBatchWasm(enc.encode('p'.repeat(64)), enc.encode('s'), 0, 16.5, 8), null)
 })

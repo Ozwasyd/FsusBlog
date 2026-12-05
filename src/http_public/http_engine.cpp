@@ -575,15 +575,19 @@ struct HttpServer::Impl {
             }
 
             template <class F>
+            static constexpr bool fits_inline() noexcept {
+                using Fn = std::remove_cvref_t<F>;
+                return sizeof(Fn) <= InlineCap &&
+                       alignof(Fn) <= alignof(std::max_align_t) &&
+                       std::is_nothrow_move_constructible_v<Fn>;
+            }
+
+            template <class F>
                 requires (!std::same_as<std::remove_cvref_t<F>, InlineTaskFn> &&
                           std::invocable<std::remove_cvref_t<F>&>)
             InlineTaskFn(F&& fn) {
                 using Fn = std::remove_cvref_t<F>;
-                constexpr bool kInline =
-                    sizeof(Fn) <= InlineCap &&
-                    alignof(Fn) <= alignof(std::max_align_t) &&
-                    std::is_nothrow_move_constructible_v<Fn>;
-                if constexpr (kInline) {
+                if constexpr (fits_inline<Fn>()) {
                     std::construct_at(reinterpret_cast<Fn*>(&storage_), std::forward<F>(fn));
                     ops_ = &kInlineOps<Fn>;
                 } else {
@@ -654,6 +658,13 @@ struct HttpServer::Impl {
             InlineTaskFn<256> run;
             std::stop_token cancel;
         };
+
+        template <class F>
+        bool enqueue_inline(F&& task, std::stop_token cancel = {}) {
+            static_assert(InlineTaskFn<256>::fits_inline<F>(),
+                          "Hot WorkPool task must fit in 256B inline buffer with nothrow move");
+            return enqueue(std::forward<F>(task), std::move(cancel));
+        }
 
         template <class F>
         bool enqueue(F&& task, std::stop_token cancel = {}) {
@@ -1588,6 +1599,44 @@ std::ptrdiff_t recv_http_input(int fd, std::string& input, std::size_t max_bytes
 
 enum class ParseStep { Incomplete, Ready, BadRequest, PayloadTooLarge };
 
+consteval std::array<bool, 256> build_h1_token_lut() noexcept {
+    std::array<bool, 256> t{};
+    for (int c = 'a'; c <= 'z'; ++c) t[static_cast<std::size_t>(c)] = true;
+    for (int c = 'A'; c <= 'Z'; ++c) t[static_cast<std::size_t>(c)] = true;
+    for (int c = '0'; c <= '9'; ++c) t[static_cast<std::size_t>(c)] = true;
+    for (char c : std::string_view("!#$%&'*+-.^_`|~")) {
+        t[static_cast<unsigned char>(c)] = true;
+    }
+    return t;
+}
+
+consteval std::array<bool, 256> build_h1_value_lut() noexcept {
+    std::array<bool, 256> t{};
+    t['\t'] = true;
+    for (int c = 0x20; c <= 0xFF; ++c) {
+        if (c != 0x7F) t[static_cast<std::size_t>(c)] = true;
+    }
+    return t;
+}
+
+alignas(64) constexpr auto kH1TokenLut = build_h1_token_lut();
+alignas(64) constexpr auto kH1ValueLut = build_h1_value_lut();
+
+[[nodiscard]] inline bool is_valid_h1_token(std::string_view s) noexcept {
+    if (s.empty()) return false;
+    for (unsigned char c : s) {
+        if (!kH1TokenLut[c]) [[unlikely]] return false;
+    }
+    return true;
+}
+
+[[nodiscard]] inline bool is_valid_h1_value(std::string_view s) noexcept {
+    for (unsigned char c : s) {
+        if (!kH1ValueLut[c]) [[unlikely]] return false;
+    }
+    return true;
+}
+
 // Single-pass SIMD-framed HTTP/1.x request parser operating directly over any contiguous view
 // (either stack rbuf on the L1-hot zero-copy fast path, or cs.in_buf for fragmented/large inputs).
 ParseStep try_parse_http_view(ConnState& cs, const char* base, std::size_t avail,
@@ -1623,6 +1672,7 @@ ParseStep try_parse_http_view(ConnState& cs, const char* base, std::size_t avail
         const auto sp2 = req_line.find(' ', sp1 + 1);
         if (sp2 == std::string_view::npos) [[unlikely]] return ParseStep::BadRequest;
         m_str = req_line.substr(0, sp1);
+        if (!is_valid_h1_token(m_str)) [[unlikely]] return ParseStep::BadRequest;
         target = req_line.substr(sp1 + 1, sp2 - sp1 - 1);
         ver = req_line.substr(sp2 + 1);
     }
@@ -1651,6 +1701,7 @@ ParseStep try_parse_http_view(ConnState& cs, const char* base, std::size_t avail
 
     bool has_host = false;
     bool has_content_len = false;
+    bool conn_close = false;
     std::size_t content_len = 0;
     const bool is_http11 = (ver[7] == '1');
     cs.keep_alive = is_http11;
@@ -1669,6 +1720,12 @@ ParseStep try_parse_http_view(ConnState& cs, const char* base, std::size_t avail
         }
         const std::string_view hname = line.substr(0, col);
         const std::string_view hval = trim_ows(line.substr(col + 1));
+        // RFC 9112 §5.1 / §5.5 anti-smuggling fail-closed validation:
+        // reject whitespace-before-colon, non-token field names, bare CR/LF, NUL, and CTLs.
+        if (!is_valid_h1_token(hname) || !is_valid_h1_value(hval)) [[unlikely]] {
+            out_req.headers.resize(hdr_idx);
+            return ParseStep::BadRequest;
+        }
 
         // Fused single-pass HTTP/1.1 framing + Request fast-header slot classification (0 double ascii_iequals!).
         int fast_slot = -1;
@@ -1698,8 +1755,29 @@ ParseStep try_parse_http_view(ConnState& cs, const char* base, std::size_t avail
                 break;
             case 10:
                 if (ascii_iequals(hname, "Connection")) {
-                    if (ascii_iequals(hval, "close")) cs.keep_alive = false;
-                    else if (ascii_iequals(hval, "keep-alive")) cs.keep_alive = true;
+                    if (hval.find(',') == std::string_view::npos) [[likely]] {
+                        if (ascii_iequals(hval, "close")) {
+                            conn_close = true;
+                            cs.keep_alive = false;
+                        } else if (!conn_close && ascii_iequals(hval, "keep-alive")) {
+                            cs.keep_alive = true;
+                        }
+                    } else {
+                        std::string_view rem = hval;
+                        while (!rem.empty()) {
+                            const auto comma = rem.find(',');
+                            const std::string_view tok = trim_ows(
+                                comma == std::string_view::npos ? rem : rem.substr(0, comma));
+                            if (ascii_iequals(tok, "close")) {
+                                conn_close = true;
+                                cs.keep_alive = false;
+                            } else if (!conn_close && ascii_iequals(tok, "keep-alive")) {
+                                cs.keep_alive = true;
+                            }
+                            if (comma == std::string_view::npos) break;
+                            rem.remove_prefix(comma + 1);
+                        }
+                    }
                 } else if (ascii_iequals(hname, "User-Agent")) {
                     fast_slot = 5;
                 } else if (ascii_iequals(hname, "Early-Data")) {
@@ -2652,7 +2730,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 std::stop_token cancel, bool prune_on_cancel) -> bool {
                 auto& pool = lane == WorkerLane::ColdArticle ? impl_->cold_work
                     : lane == WorkerLane::BulkExport ? impl_->bulk_export_work : impl_->general_work;
-                return pool.enqueue([this, worker_ctxs, wi, cfd, cid, h2_stream_id, ka, already_admitted,
+                return pool.enqueue_inline([this, worker_ctxs, wi, cfd, cid, h2_stream_id, ka, already_admitted,
                                      req_ptr, matched = std::move(matched), cancel, lane]() {
                     if (cancel.stop_requested()) return;
                     auto send = [this, worker_ctxs, wi, cfd, cid, h2_stream_id, ka, req_ptr, cancel](Response resp) {
@@ -2660,6 +2738,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             if (resp.sendfile_fd >= 0) sys::close_fd(resp.sendfile_fd);
                             return;
                         }
+                        resp.materialize_lifetime_guard();
                         std::string hdrs;
                         std::string trace;
                         bool is_https = false;
@@ -2706,7 +2785,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                                 std::lock_guard lock(impl->resume_gate.mu);
                                 if (impl->resume_gate.closed || cancel.stop_requested()) return false;
                                 try {
-                                    return impl->general_work.enqueue([impl, held, cancel, work = std::move(work)] {
+                                    return impl->general_work.enqueue_inline([impl, held, cancel, work = std::move(work)] {
                                         if (!cancel.stop_requested() &&
                                             !impl->internal_stop.load(std::memory_order_acquire)) work();
                                     });
@@ -2717,7 +2796,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                                     std::lock_guard lock(impl->resume_gate.mu);
                                     if (impl->resume_gate.closed || cancel.stop_requested()) return;
                                     try {
-                                        if (impl->general_work.enqueue([impl, req_ptr, meta, send, held, cancel,
+                                        if (impl->general_work.enqueue_inline([impl, req_ptr, meta, send, held, cancel,
                                                                         work = std::move(work)] {
                                             if (cancel.stop_requested() ||
                                                 impl->internal_stop.load(std::memory_order_acquire)) return;
@@ -2835,7 +2914,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 if (!read->admit(length)) return {};
                 length = read->length;
                 auto cancel = read->cancel.get_token();
-                if (!impl_->h2_file_work.enqueue(
+                if (!impl_->h2_file_work.enqueue_inline(
                         [worker_ctxs, wi, fd = cs.fd, conn_id = cs.conn_id, stream_id, read, file, offset, length, cancel] {
                             try {
                                 read->bytes = std::make_unique_for_overwrite<std::uint8_t[]>(length);
@@ -3921,7 +4000,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     if (!read->admit(length)) return {};
                     length = read->length;
                     auto cancel = read->cancel.get_token();
-                    if (!impl_->h2_file_work.enqueue(
+                    if (!impl_->h2_file_work.enqueue_inline(
                             [h3_ctx, cid, stream_id, read, file, offset, length, cancel] {
                                 try {
                                     read->bytes = std::make_unique_for_overwrite<std::uint8_t[]>(length);
@@ -3989,7 +4068,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 auto& pool = lane == WorkerLane::ColdArticle ? impl_->cold_work
                     : lane == WorkerLane::BulkExport ? impl_->bulk_export_work : impl_->general_work;
 
-                const bool ok = pool.enqueue([this, h3_ctx, cid, stream_id, already_admitted, req_ptr,
+                const bool ok = pool.enqueue_inline([this, h3_ctx, cid, stream_id, already_admitted, req_ptr,
                                               matched = std::move(matched), cancel, lane]() {
                     if (cancel.stop_requested()) return;
                     auto send = [h3_ctx, cid, stream_id, req_ptr, cancel](Response resp) {
@@ -3997,6 +4076,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             if (resp.sendfile_fd >= 0) sys::close_fd(resp.sendfile_fd);
                             return;
                         }
+                        resp.materialize_lifetime_guard();
                         h3_ctx->completed.emplace(cid, stream_id, req_ptr->trace_id, std::move(resp));
                         h3_ctx->poller.wake();
                     };
@@ -4030,7 +4110,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                                 std::lock_guard lock(impl->resume_gate.mu);
                                 if (impl->resume_gate.closed || cancel.stop_requested()) return false;
                                 try {
-                                    return impl->general_work.enqueue([impl, held, cancel, work = std::move(work)] {
+                                    return impl->general_work.enqueue_inline([impl, held, cancel, work = std::move(work)] {
                                         if (!cancel.stop_requested() &&
                                             !impl->internal_stop.load(std::memory_order_acquire)) work();
                                     });
@@ -4041,7 +4121,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                                     std::lock_guard lock(impl->resume_gate.mu);
                                     if (impl->resume_gate.closed || cancel.stop_requested()) return;
                                     try {
-                                        if (impl->general_work.enqueue([impl, req_ptr, meta, send, held, cancel,
+                                        if (impl->general_work.enqueue_inline([impl, req_ptr, meta, send, held, cancel,
                                                                         work = std::move(work)] {
                                             if (cancel.stop_requested() ||
                                                 impl->internal_stop.load(std::memory_order_acquire)) return;

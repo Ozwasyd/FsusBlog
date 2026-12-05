@@ -203,6 +203,49 @@ void test_wait_free_striped_rcu() {
         check(pin_destroyed.load() == 100, "RcuBorrowPin: all 100 generations reclaimed cleanly");
     }
 
+    // Multi-threaded RcuBorrowPin stress: 6 readers detach/release/upgrade concurrently across 1000 live swaps
+    {
+        std::atomic<std::int64_t> mt_destroyed{0};
+        WaitFreeStripedRcu<TrackedGen> mt_rcu;
+        mt_rcu.store(std::make_shared<TrackedGen>(1, &mt_destroyed, nullptr));
+        std::atomic<bool> stop_mt{false};
+        std::atomic<std::uint64_t> pin_ops{0};
+        std::vector<std::jthread> readers;
+        for (int t = 0; t < 6; ++t) {
+            readers.emplace_back([&, t]() {
+                std::uint64_t iter = 0;
+                while (!stop_mt.load(std::memory_order_acquire)) {
+                    auto g = mt_rcu.read_guard();
+                    const TrackedGen* p = g.get();
+                    if (p) {
+                        RcuBorrowPin pin = g.detach_pin();
+                        const std::int64_t gen_before = p->gen;
+                        if (((iter + static_cast<std::uint64_t>(t)) & 3u) == 0u) {
+                            auto owned = pin.upgrade_and_release();
+                            if (!owned || static_cast<const TrackedGen*>(owned.get())->gen != gen_before) {
+                                std::abort();
+                            }
+                        } else {
+                            if (p->gen != gen_before) std::abort();
+                            pin.release();
+                        }
+                        pin_ops.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    ++iter;
+                }
+            });
+        }
+        for (std::int64_t gen = 2; gen <= 1000; ++gen) {
+            mt_rcu.store(std::make_shared<TrackedGen>(gen, &mt_destroyed, nullptr));
+        }
+        stop_mt.store(true, std::memory_order_release);
+        readers.clear();
+        mt_rcu.try_reclaim_retired([](std::shared_ptr<const TrackedGen>) noexcept {});
+        mt_rcu.reset_all([](std::shared_ptr<const TrackedGen>) noexcept {});
+        check(mt_destroyed.load() == 1000 && pin_ops.load() > 0,
+              "RcuBorrowPin multi-threaded stress: all 1000 generations reclaimed with zero UAF/leaks");
+    }
+
     std::cout << std::format(
         "  [PASS] Strictly Wait-Free Striped RCU (paused-reader safety across 500 swaps, {} concurrent reads, 501/501 reclaimed, RcuBorrowPin verified)\n",
         active_reads.load());

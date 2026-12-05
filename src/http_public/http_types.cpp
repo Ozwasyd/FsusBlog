@@ -44,8 +44,8 @@ void parse_query_string(std::string_view raw, std::vector<std::pair<std::string,
     }
 }
 
-// Ordinary ASCII paths (including single-dot extensions like .aeds/.js/.css)
-// need neither URL decoding nor traversal checks when free of "..".
+// Ordinary printable-ASCII paths (including single-dot extensions like .aeds/.js/.css)
+// need neither URL decoding nor traversal checks when free of CTLs/SP/DEL and "..".
 [[nodiscard]] inline bool plain_request_path(std::string_view target) noexcept {
     bool has_dot = false;
     const auto plain_word = [&](const char* p) noexcept {
@@ -56,7 +56,11 @@ void parse_query_string(std::string_view raw, std::vector<std::pair<std::string,
         };
         std::uint64_t word;
         std::memcpy(&word, p, sizeof word);
-        if ((word & high) || has_zero(word) || has_zero(word ^ (ones * '?')) || has_zero(word ^ (ones * '%'))) {
+        // Reject non-ASCII (>=0x80), DEL (0x7F), and CTL/SP (<=0x20, incl. NUL/CR/LF/TAB) borrow-free:
+        if (((word | (word + ones)) & high) != 0 ||
+            (((word | high) - ones * 0x21) & high) != high ||
+            has_zero(word ^ (ones * '?')) ||
+            has_zero(word ^ (ones * '%'))) {
             return false;
         }
         if (has_zero(word ^ (ones * '.'))) has_dot = true;
@@ -64,7 +68,8 @@ void parse_query_string(std::string_view raw, std::vector<std::pair<std::string,
     };
     if (target.size() < 8) {
         for (char c : target) {
-            if (static_cast<unsigned char>(c) >= 128 || c == '\0' || c == '?' || c == '%') return false;
+            const auto uc = static_cast<unsigned char>(c);
+            if (uc <= 0x20u || uc >= 0x7Fu || c == '?' || c == '%') return false;
             if (c == '.') has_dot = true;
         }
     } else {
@@ -157,10 +162,13 @@ bool assign_request_target(std::string_view target, Request& out_req) {
         out_req.path.assign(target);
         return true;
     }
+    for (unsigned char uc : target) {
+        if (uc < 0x20u || uc == 0x7Fu) [[unlikely]] return false;
+    }
     if (auto qpos = target.find('?'); qpos != std::string_view::npos) {
         std::string_view raw_p = target.substr(0, qpos);
         if (std::memchr(raw_p.data(), '%', raw_p.size()) == nullptr) [[likely]] {
-            if (!is_valid_utf8(raw_p)) [[unlikely]] return false;
+            if (!is_valid_utf8_no_nul(raw_p)) [[unlikely]] return false;
             out_req.path.assign(raw_p.data(), raw_p.size());
         } else {
             auto dec_path = url_decode(raw_p, false);
@@ -171,7 +179,7 @@ bool assign_request_target(std::string_view target, Request& out_req) {
         parse_query_string(out_req.raw_query, out_req.query_params);
     } else {
         if (std::memchr(target.data(), '%', target.size()) == nullptr) [[likely]] {
-            if (!is_valid_utf8(target)) [[unlikely]] return false;
+            if (!is_valid_utf8_no_nul(target)) [[unlikely]] return false;
             out_req.path.assign(target.data(), target.size());
         } else {
             auto dec_path = url_decode(target, false);

@@ -107,7 +107,9 @@ public:
         std::span<const std::uint8_t> body,
         bool fin = false);
     [[nodiscard]] std::size_t stream_send_buffered(std::uint64_t stream_id) const noexcept;
+    [[nodiscard]] std::size_t stream_send_room(std::uint64_t stream_id) const noexcept;
     [[nodiscard]] bool stream_can_send_more(std::uint64_t stream_id) const noexcept;
+    [[nodiscard]] std::size_t allocated_stream_slots() const noexcept { return stream_slots_.size(); }
     [[nodiscard]] std::size_t read_stream(std::uint64_t stream_id, std::vector<std::uint8_t>& out, std::size_t max_bytes, bool& out_fin);
     [[nodiscard]] std::size_t stream_readable_bytes(std::uint64_t stream_id) const noexcept;
     [[nodiscard]] bool stream_is_fin(std::uint64_t stream_id) const noexcept;
@@ -329,6 +331,62 @@ private:
     static constexpr std::uint64_t kEmptyStreamSlot = std::numeric_limits<std::uint64_t>::max();
     static constexpr std::size_t kNoStreamSlot = std::numeric_limits<std::size_t>::max();
 
+    // O(1) zero-allocation sliding-window closed peer stream tracker (RFC 9000 §3.2):
+    // prevents late/duplicate/malicious STREAM or RESET_STREAM frames from re-opening closed streams.
+    struct PeerClosedStreams {
+        std::uint64_t base = 0;
+        std::array<std::uint64_t, 4> bits{};
+        std::vector<std::uint64_t> overflow;
+
+        [[nodiscard]] bool contains(std::uint64_t seq) const noexcept {
+            if (seq < base) return true;
+            const std::uint64_t d = seq - base;
+            if (d < 256ULL) {
+                return (bits[static_cast<std::size_t>(d >> 6)] & (1ULL << (d & 63ULL))) != 0ULL;
+            }
+            return !overflow.empty() && std::ranges::binary_search(overflow, seq);
+        }
+
+        void mark_closed(std::uint64_t seq) {
+            if (seq < base) return;
+            const std::uint64_t d = seq - base;
+            if (d < 256ULL) {
+                bits[static_cast<std::size_t>(d >> 6)] |= (1ULL << (d & 63ULL));
+            } else {
+                auto it = std::ranges::lower_bound(overflow, seq);
+                if (it == overflow.end() || *it != seq) overflow.insert(it, seq);
+                return;
+            }
+            while ((bits[0] & 1ULL) != 0ULL) {
+                const unsigned shift = static_cast<unsigned>(std::countr_one(bits[0]));
+                base += shift;
+                if (shift == 64u) {
+                    bits[0] = bits[1];
+                    bits[1] = bits[2];
+                    bits[2] = bits[3];
+                    bits[3] = 0ULL;
+                } else {
+                    const unsigned inv = 64u - shift;
+                    bits[0] = (bits[0] >> shift) | (bits[1] << inv);
+                    bits[1] = (bits[1] >> shift) | (bits[2] << inv);
+                    bits[2] = (bits[2] >> shift) | (bits[3] << inv);
+                    bits[3] >>= shift;
+                }
+                if (!overflow.empty()) {
+                    std::size_t promoted = 0;
+                    while (promoted < overflow.size() && overflow[promoted] - base < 256ULL) {
+                        const std::uint64_t od = overflow[promoted] - base;
+                        bits[static_cast<std::size_t>(od >> 6)] |= (1ULL << (od & 63ULL));
+                        ++promoted;
+                    }
+                    if (promoted > 0) {
+                        overflow.erase(overflow.begin(), overflow.begin() + static_cast<std::ptrdiff_t>(promoted));
+                    }
+                }
+            }
+        }
+    };
+
     QuicConnectionConfig cfg_;
     QuicState state_ = QuicState::Handshaking;
     ConnectionId local_scid_{};
@@ -370,6 +428,8 @@ private:
     std::uint64_t max_peer_uni_streams_ = 16;
     std::uint64_t completed_peer_bidi_streams_ = 0;
     std::uint64_t completed_peer_uni_streams_ = 0;
+    PeerClosedStreams closed_peer_bidi_{};
+    PeerClosedStreams closed_peer_uni_{};
     bool max_streams_bidi_dirty_ = false;
     bool max_streams_uni_dirty_ = false;
     std::uint64_t peer_max_bidi_streams_ = 0;
@@ -450,6 +510,10 @@ private:
     [[nodiscard]] const StreamState* find_stream(std::uint64_t stream_id) const noexcept;
     [[nodiscard]] StreamState& open_stream_slot(std::uint64_t stream_id);
     [[nodiscard]] StreamState* get_or_open_peer_stream(std::uint64_t stream_id);
+    [[nodiscard]] bool is_peer_stream_closed(std::uint64_t stream_id) const noexcept {
+        const std::uint64_t seq = stream_id >> 2;
+        return is_bidi_stream(stream_id) ? closed_peer_bidi_.contains(seq) : closed_peer_uni_.contains(seq);
+    }
     [[nodiscard]] bool is_local_stream(std::uint64_t stream_id) const noexcept;
     [[nodiscard]] bool is_bidi_stream(std::uint64_t stream_id) const noexcept { return (stream_id & 2ULL) == 0; }
     [[nodiscard]] std::int64_t effective_idle_timeout_ns() const noexcept;
