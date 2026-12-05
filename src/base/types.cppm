@@ -248,6 +248,43 @@ template <bool RejectNul = false>
     return true;
 }
 
+template <bool RejectNul>
+[[nodiscard]] inline bool try_ascii_swar_short(const std::uint8_t* p, std::size_t n) noexcept {
+    if (n == 0) return true;
+    if (n >= 8) {
+        std::uint64_t bad = 0;
+        std::size_t i = 0;
+        for (; i + 8 <= n; i += 8) {
+            std::uint64_t w;
+            std::memcpy(&w, p + i, 8);
+            if constexpr (RejectNul) {
+                bad |= ((w - 0x0101010101010101ULL) | w) & 0x8080808080808080ULL;
+            } else {
+                bad |= w & 0x8080808080808080ULL;
+            }
+        }
+        if (i < n) {
+            std::uint64_t w;
+            std::memcpy(&w, p + n - 8, 8);
+            if constexpr (RejectNul) {
+                bad |= ((w - 0x0101010101010101ULL) | w) & 0x8080808080808080ULL;
+            } else {
+                bad |= w & 0x8080808080808080ULL;
+            }
+        }
+        return bad == 0;
+    }
+    std::uint8_t hi = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+        const std::uint8_t b = p[i];
+        hi |= b;
+        if constexpr (RejectNul) {
+            if (b == 0) return false;
+        }
+    }
+    return (hi & 0x80u) == 0;
+}
+
 #if (defined(__aarch64__) || defined(__ARM_NEON)) || ((defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__))
 [[nodiscard]] bool validate_utf8_simd(std::span<const std::uint8_t> data) noexcept;
 [[nodiscard]] bool validate_utf8_no_nul_simd(std::span<const std::uint8_t> data) noexcept;
@@ -258,11 +295,15 @@ void to_lower_hex_simd(char* dst, const std::uint8_t* src, std::size_t n) noexce
 } // namespace detail
 
 [[nodiscard]] constexpr bool is_valid_utf8(std::span<const std::uint8_t> data) noexcept {
-#if (defined(__aarch64__) || defined(__ARM_NEON)) || ((defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__))
     if !consteval {
-        if (data.size() >= 16) return detail::validate_utf8_simd(data);
-    }
+        if (data.size() < 64) {
+            if (detail::try_ascii_swar_short<false>(data.data(), data.size())) [[likely]] return true;
+            return detail::validate_utf8_scalar<false>(data);
+        }
+#if (defined(__aarch64__) || defined(__ARM_NEON)) || ((defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__))
+        return detail::validate_utf8_simd(data);
 #endif
+    }
     return detail::validate_utf8_scalar<false>(data);
 }
 
@@ -271,11 +312,15 @@ void to_lower_hex_simd(char* dst, const std::uint8_t* src, std::size_t n) noexce
 }
 
 [[nodiscard]] constexpr bool is_valid_utf8_no_nul(std::span<const std::uint8_t> data) noexcept {
-#if (defined(__aarch64__) || defined(__ARM_NEON)) || ((defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__))
     if !consteval {
-        if (data.size() >= 16) return detail::validate_utf8_no_nul_simd(data);
-    }
+        if (data.size() < 64) {
+            if (detail::try_ascii_swar_short<true>(data.data(), data.size())) [[likely]] return true;
+            return detail::validate_utf8_scalar<true>(data);
+        }
+#if (defined(__aarch64__) || defined(__ARM_NEON)) || ((defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__))
+        return detail::validate_utf8_no_nul_simd(data);
 #endif
+    }
     return detail::validate_utf8_scalar<true>(data);
 }
 
@@ -1987,61 +2032,122 @@ private:
 namespace wire {
 
 class Writer {
+    struct AedsFrameTag {};
+
+    explicit Writer(AedsFrameTag, std::size_t reserve_payload) {
+        const std::size_t total = 16 + reserve_payload;
+        if (total > InlineCap) {
+            heap_buf_.resize(total);
+            base_ = heap_buf_.data();
+            end_ = base_ + total;
+        } else {
+            base_ = inline_buf_;
+            end_ = inline_buf_ + InlineCap;
+        }
+        ptr_ = base_ + 16;
+        header_reserved_ = 16;
+    }
+
 public:
     static constexpr std::size_t InlineCap = 512;
 
-    Writer() noexcept = default;
+    Writer() noexcept : base_(inline_buf_), ptr_(inline_buf_), end_(inline_buf_ + InlineCap) {}
     explicit Writer(std::size_t reserve_bytes) {
         if (reserve_bytes > InlineCap) {
             heap_buf_.resize(reserve_bytes);
-            using_heap_ = true;
+            base_ = heap_buf_.data();
+            end_ = base_ + reserve_bytes;
+        } else {
+            base_ = inline_buf_;
+            end_ = inline_buf_ + InlineCap;
         }
+        ptr_ = base_;
     }
 
-    // Hybrid 512B L1-stack + heap AEDS framer:
+    Writer(Writer&& other) noexcept
+        : header_reserved_(other.header_reserved_), heap_buf_(std::move(other.heap_buf_)) {
+        const std::size_t pos = static_cast<std::size_t>(other.ptr_ - other.base_);
+        if (other.using_heap()) {
+            base_ = heap_buf_.data();
+            end_ = base_ + heap_buf_.size();
+        } else {
+            if (pos > 0) std::memcpy(inline_buf_, other.inline_buf_, pos);
+            base_ = inline_buf_;
+            end_ = inline_buf_ + InlineCap;
+        }
+        ptr_ = base_ + pos;
+        other.base_ = other.inline_buf_;
+        other.ptr_ = other.inline_buf_;
+        other.end_ = other.inline_buf_ + InlineCap;
+        other.header_reserved_ = 0;
+    }
+
+    Writer& operator=(Writer&& other) noexcept {
+        if (this == &other) return *this;
+        const std::size_t pos = static_cast<std::size_t>(other.ptr_ - other.base_);
+        const bool other_heap = other.using_heap();
+        header_reserved_ = other.header_reserved_;
+        heap_buf_ = std::move(other.heap_buf_);
+        if (other_heap) {
+            base_ = heap_buf_.data();
+            end_ = base_ + heap_buf_.size();
+        } else {
+            if (pos > 0) std::memcpy(inline_buf_, other.inline_buf_, pos);
+            base_ = inline_buf_;
+            end_ = inline_buf_ + InlineCap;
+        }
+        ptr_ = base_ + pos;
+        other.base_ = other.inline_buf_;
+        other.ptr_ = other.inline_buf_;
+        other.end_ = other.inline_buf_ + InlineCap;
+        other.header_reserved_ = 0;
+        return *this;
+    }
+
+    Writer(const Writer&) = delete;
+    Writer& operator=(const Writer&) = delete;
+
+    // Hybrid 512B L1-stack + heap AEDS framer with direct pointer cursor (zero using_heap_ branch per field):
     // Small/medium AEDS frames (<=512B) write & seal completely in uninitialized L1 stack memory
-    // (zero 272B memset, zero intermediate heap alloc!), then allocate the exact final vector ONCE!
-    // Large frames (>512B) seamlessly spill to heap_buf_ and seal in-place with zero extra copy.
+    // via C++17 guaranteed copy elision, then allocate the exact final vector ONCE.
     [[nodiscard]] static Writer for_aeds_frame(std::size_t reserve_payload = 256) {
-        Writer w(16 + reserve_payload);
-        w.pos_ = 16;
-        w.header_reserved_ = 16;
-        return w;
+        return Writer(AedsFrameTag{}, reserve_payload);
     }
 
-    inline std::uint8_t* raw_data() noexcept { return using_heap_ ? heap_buf_.data() : inline_buf_; }
-    inline const std::uint8_t* raw_data() const noexcept { return using_heap_ ? heap_buf_.data() : inline_buf_; }
-    inline std::size_t raw_cap() const noexcept { return using_heap_ ? heap_buf_.size() : InlineCap; }
+    [[nodiscard]] inline bool using_heap() const noexcept { return base_ != inline_buf_; }
+    inline std::uint8_t* raw_data() noexcept { return base_; }
+    inline const std::uint8_t* raw_data() const noexcept { return base_; }
+    inline std::size_t raw_cap() const noexcept { return static_cast<std::size_t>(end_ - base_); }
 
     inline void ensure(std::size_t extra) {
-        if (pos_ + extra > raw_cap()) [[unlikely]] {
+        if (static_cast<std::size_t>(end_ - ptr_) < extra) [[unlikely]] {
             grow(extra);
         }
     }
 
     Writer& u8(std::uint8_t v) {
         ensure(1);
-        raw_data()[pos_++] = v;
+        *ptr_++ = v;
         return *this;
     }
     Writer& u16(std::uint16_t v) {
         ensure(2);
-        write_u16_le(raw_data() + pos_, v);
-        pos_ += 2;
+        write_u16_le(ptr_, v);
+        ptr_ += 2;
         return *this;
     }
     Writer& i16(std::int16_t v) { return u16(static_cast<std::uint16_t>(v)); }
     Writer& u32(std::uint32_t v) {
         ensure(4);
-        write_u32_le(raw_data() + pos_, v);
-        pos_ += 4;
+        write_u32_le(ptr_, v);
+        ptr_ += 4;
         return *this;
     }
     Writer& i32(std::int32_t v) { return u32(static_cast<std::uint32_t>(v)); }
     Writer& u64(std::uint64_t v) {
         ensure(8);
-        write_u64_le(raw_data() + pos_, v);
-        pos_ += 8;
+        write_u64_le(ptr_, v);
+        ptr_ += 8;
         return *this;
     }
     Writer& i64(std::int64_t v) { return u64(static_cast<std::uint64_t>(v)); }
@@ -2049,8 +2155,8 @@ public:
 
     Writer& uuid(const Uuid& v) {
         ensure(16);
-        std::memcpy(raw_data() + pos_, v.bytes.data(), 16);
-        pos_ += 16;
+        std::memcpy(ptr_, v.bytes.data(), 16);
+        ptr_ += 16;
         return *this;
     }
 
@@ -2059,12 +2165,11 @@ public:
         if (!is_valid_utf8(v)) [[unlikely]] throw ProtocolError("Invalid AEDS UTF-8");
         const std::size_t sz = v.size();
         ensure(4 + sz);
-        std::uint8_t* dst = raw_data() + pos_;
-        write_i32_le(dst, static_cast<std::int32_t>(sz));
+        write_i32_le(ptr_, static_cast<std::int32_t>(sz));
         if (sz > 0) {
-            std::memcpy(dst + 4, v.data(), sz);
+            std::memcpy(ptr_ + 4, v.data(), sz);
         }
-        pos_ += 4 + sz;
+        ptr_ += 4 + sz;
         return *this;
     }
 
@@ -2072,18 +2177,17 @@ public:
         if (values.size() > limit) [[unlikely]] throw ProtocolError("AEDS collection exceeds its item limit");
         const std::size_t nbytes = values.size() * 4;
         ensure(4 + nbytes);
-        std::uint8_t* dst = raw_data() + pos_;
-        write_i32_le(dst, static_cast<std::int32_t>(values.size()));
+        write_i32_le(ptr_, static_cast<std::int32_t>(values.size()));
         if (!values.empty()) {
             if constexpr (std::endian::native == std::endian::little) {
-                std::memcpy(dst + 4, values.data(), nbytes);
+                std::memcpy(ptr_ + 4, values.data(), nbytes);
             } else {
                 for (std::size_t i = 0; i < values.size(); ++i) {
-                    write_i32_le(dst + 4 + i * 4, values[i]);
+                    write_i32_le(ptr_ + 4 + i * 4, values[i]);
                 }
             }
         }
-        pos_ += 4 + nbytes;
+        ptr_ += 4 + nbytes;
         return *this;
     }
 
@@ -2105,8 +2209,8 @@ public:
     Writer& fixed_bytes(std::span<const std::uint8_t> data) {
         if (!data.empty()) {
             ensure(data.size());
-            std::memcpy(raw_data() + pos_, data.data(), data.size());
-            pos_ += data.size();
+            std::memcpy(ptr_, data.data(), data.size());
+            ptr_ += data.size();
         }
         return *this;
     }
@@ -2114,69 +2218,75 @@ public:
     Writer& pad_zeros(std::size_t n) {
         if (n > 0) {
             ensure(n);
-            std::memset(raw_data() + pos_, 0, n);
-            pos_ += n;
+            std::memset(ptr_, 0, n);
+            ptr_ += n;
         }
         return *this;
     }
 
     Writer& bytes(std::span<const std::uint8_t> data) {
         ensure(4 + data.size());
-        std::uint8_t* dst = raw_data() + pos_;
-        write_i32_le(dst, static_cast<std::int32_t>(data.size()));
+        write_i32_le(ptr_, static_cast<std::int32_t>(data.size()));
         if (!data.empty()) {
-            std::memcpy(dst + 4, data.data(), data.size());
+            std::memcpy(ptr_ + 4, data.data(), data.size());
         }
-        pos_ += 4 + data.size();
+        ptr_ += 4 + data.size();
         return *this;
     }
 
     [[nodiscard]] std::span<const std::uint8_t> written() const noexcept {
-        return std::span<const std::uint8_t>(raw_data() + header_reserved_, pos_ - header_reserved_);
+        return std::span<const std::uint8_t>(base_ + header_reserved_, static_cast<std::size_t>(ptr_ - (base_ + header_reserved_)));
     }
     [[nodiscard]] std::span<std::uint8_t> full_frame_span() noexcept {
-        return std::span<std::uint8_t>(raw_data(), pos_);
+        return std::span<std::uint8_t>(base_, static_cast<std::size_t>(ptr_ - base_));
     }
     [[nodiscard]] std::size_t reserved_header() const noexcept { return header_reserved_; }
     [[nodiscard]] std::vector<std::uint8_t> take_buffer() {
-        const std::size_t n = pos_;
-        pos_ = 0;
+        const std::size_t n = static_cast<std::size_t>(ptr_ - base_);
+        const bool was_heap = using_heap();
+        base_ = inline_buf_;
+        ptr_ = inline_buf_;
+        end_ = inline_buf_ + InlineCap;
         header_reserved_ = 0;
-        if (using_heap_) {
+        if (was_heap) {
             heap_buf_.resize(n);
-            using_heap_ = false;
             return std::move(heap_buf_);
         }
         return std::vector<std::uint8_t>(inline_buf_, inline_buf_ + n);
     }
 
     void copy_to(std::vector<std::uint8_t>& out) {
-        const std::size_t n = pos_;
-        const std::uint8_t* src = raw_data();
+        const std::size_t n = static_cast<std::size_t>(ptr_ - base_);
+        const std::uint8_t* src = base_;
         out.resize(n);
         if (n > 0) std::memcpy(out.data(), src, n);
-        pos_ = 0;
+        base_ = inline_buf_;
+        ptr_ = inline_buf_;
+        end_ = inline_buf_ + InlineCap;
         header_reserved_ = 0;
-        using_heap_ = false;
     }
 
 private:
     [[gnu::noinline]] void grow(std::size_t extra) {
-        const std::size_t need = pos_ + extra;
-        if (!using_heap_) {
+        const std::size_t pos = static_cast<std::size_t>(ptr_ - base_);
+        const std::size_t need = pos + extra;
+        if (!using_heap()) {
             const std::size_t cap = std::max<std::size_t>(need, InlineCap * 2);
             heap_buf_.resize(cap);
-            if (pos_ > 0) std::memcpy(heap_buf_.data(), inline_buf_, pos_);
-            using_heap_ = true;
+            if (pos > 0) std::memcpy(heap_buf_.data(), inline_buf_, pos);
         } else {
             heap_buf_.resize(std::max(need, heap_buf_.size() * 2));
         }
+        base_ = heap_buf_.data();
+        ptr_ = base_ + pos;
+        end_ = base_ + heap_buf_.size();
     }
 
-    std::vector<std::uint8_t> heap_buf_;
-    std::size_t pos_ = 0;
+    std::uint8_t* base_;
+    std::uint8_t* ptr_;
+    std::uint8_t* end_;
     std::size_t header_reserved_ = 0;
-    bool using_heap_ = false;
+    std::vector<std::uint8_t> heap_buf_;
     alignas(16) std::uint8_t inline_buf_[InlineCap];
 };
 

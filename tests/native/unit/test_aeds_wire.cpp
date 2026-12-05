@@ -87,6 +87,34 @@ void test_aeds_and_wire() {
     auto hot_ptr = contracts::encode_article_hot_frame_ptrs(5, ptrs);
     check(hot_val == hot_ptr, "encode_article_hot_frame_ptrs bit-exact parity");
 
+    // Phase 34: SWAR short-ASCII UTF-8 validation (0..96 B NUL & invalid byte sweep) + Writer move/spill
+    for (std::size_t len = 1; len <= 96; ++len) {
+        std::string s(len, 'A');
+        check(is_valid_utf8(s) && is_valid_utf8_no_nul(s), "SWAR UTF-8 accepts pure ASCII");
+        for (std::size_t pos : {std::size_t{0}, len / 2, len - 1}) {
+            std::string with_nul = s;
+            with_nul[pos] = '\0';
+            check(is_valid_utf8(with_nul), "SWAR UTF-8 accepts NUL when allowed");
+            check(!is_valid_utf8_no_nul(with_nul), "SWAR UTF-8 no-NUL rejects embedded NUL at every position");
+            std::string bad = s;
+            bad[pos] = static_cast<char>(0xFF);
+            check(!is_valid_utf8(bad) && !is_valid_utf8_no_nul(bad), "SWAR UTF-8 rejects invalid 0xFF byte");
+        }
+    }
+    check(is_valid_utf8_no_nul("FsusBlogV3 中文🚀") && is_valid_utf8_no_nul(std::string(70, 'x') + "中文🚀"),
+          "UTF-8 validates multibyte sequences across <64 and >=64 boundaries");
+    {
+        wire::Writer w1 = wire::Writer::for_aeds_frame(16);
+        w1.i32(777);
+        wire::Writer w2(std::move(w1)); // inline move
+        w2.text(std::string(600, 'z'), 1024); // spill inline -> heap
+        wire::Writer w3(std::move(w2)); // heap move
+        auto f = wire::Aeds::seal_writer(std::move(w3), wire::FrameType::Draft);
+        wire::Reader rr(wire::Aeds::decode(f, wire::FrameType::Draft));
+        check(rr.i32() == 777 && rr.text(1024) == std::string(600, 'z'), "Direct-pointer Writer move and spill parity");
+        rr.finish();
+    }
+
     // Flip 1 bit -> CRC16 Slice-by-8 must reject
     frame.back() ^= 0x01;
     bool caught = false;

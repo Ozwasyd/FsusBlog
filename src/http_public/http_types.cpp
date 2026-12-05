@@ -796,36 +796,7 @@ std::shared_ptr<const std::vector<std::uint8_t>> WebSocketConnection::encode_bin
 // =============================================================================
 namespace {
 
-struct TransparentStrHash {
-    using is_transparent = void;
-    [[nodiscard]] std::size_t operator()(std::string_view sv) const noexcept {
-        constexpr std::uint64_t kMul = 0x9E3779B97F4A7C15ULL;
-        std::uint64_t h = 0x517CC1B727220A95ULL ^ (sv.size() * kMul);
-        const auto* p = reinterpret_cast<const std::uint8_t*>(sv.data());
-        std::size_t n = sv.size();
-        while (n >= 8) {
-            h = std::rotl(h ^ read_u64_le(p), 27) * kMul;
-            p += 8;
-            n -= 8;
-        }
-        if (n >= 4) {
-            h = std::rotl(h ^ read_u32_le(p), 23) * kMul;
-            p += 4;
-            n -= 4;
-        }
-        while (n > 0) {
-            h = (h ^ static_cast<std::uint64_t>(*p++)) * kMul;
-            --n;
-        }
-        h ^= h >> 33;
-        h *= 0xFF51AFD7ED558CCDULL;
-        h ^= h >> 33;
-        return static_cast<std::size_t>(h);
-    }
-    [[nodiscard]] std::size_t operator()(const std::string& s) const noexcept {
-        return (*this)(std::string_view(s));
-    }
-};
+using TransparentStrHash = TransparentStringHash;
 
 enum class RouteParamConstraint : std::uint8_t { Any = 0, Int32 = 1, Int64 = 2, Guid = 3 };
 
@@ -974,16 +945,28 @@ RouteSegSpec parse_seg_spec(std::string_view raw) {
 }
 
 [[nodiscard]] inline bool eq_bytes_fast(const char* a, const char* b, std::size_t n) noexcept {
-    if (n >= 8) {
-        if (n <= 16) [[likely]] {
-            std::uint64_t a0, b0, a1, b1;
+    if (n >= 16) {
+        if (n <= 32) [[likely]] {
+            std::uint64_t a0, b0, a1, b1, a2, b2, a3, b3;
             std::memcpy(&a0, a, 8);
             std::memcpy(&b0, b, 8);
-            std::memcpy(&a1, a + n - 8, 8);
-            std::memcpy(&b1, b + n - 8, 8);
-            return ((a0 ^ b0) | (a1 ^ b1)) == 0;
+            std::memcpy(&a1, a + 8, 8);
+            std::memcpy(&b1, b + 8, 8);
+            std::memcpy(&a2, a + n - 16, 8);
+            std::memcpy(&b2, b + n - 16, 8);
+            std::memcpy(&a3, a + n - 8, 8);
+            std::memcpy(&b3, b + n - 8, 8);
+            return ((a0 ^ b0) | (a1 ^ b1) | (a2 ^ b2) | (a3 ^ b3)) == 0;
         }
         return std::memcmp(a, b, n) == 0;
+    }
+    if (n >= 8) {
+        std::uint64_t a0, b0, a1, b1;
+        std::memcpy(&a0, a, 8);
+        std::memcpy(&b0, b, 8);
+        std::memcpy(&a1, a + n - 8, 8);
+        std::memcpy(&b1, b + n - 8, 8);
+        return ((a0 ^ b0) | (a1 ^ b1)) == 0;
     }
     if (n >= 4) {
         std::uint32_t a0, b0, a1, b1;
@@ -1000,6 +983,30 @@ RouteSegSpec parse_seg_spec(std::string_view raw) {
         return a0 == b0 && a[n - 1] == b[n - 1];
     }
     return n == 0 || a[0] == b[0];
+}
+
+[[nodiscard]] inline const char* find_last_slash_fast(const char* p0, std::size_t len) noexcept {
+    // Caller guarantees len >= 2, p0[0] == '/', p0[len - 1] != '/'.
+    const char* cur = p0 + len - 1;
+    if (len >= 9) [[likely]] {
+        constexpr std::uint64_t kSlashMask = 0x2F2F2F2F2F2F2F2FULL;
+        while (cur - p0 >= 8) {
+            std::uint64_t w;
+            std::memcpy(&w, cur - 8, 8);
+            const std::uint64_t x = w ^ kSlashMask;
+            const std::uint64_t hits = (x - 0x0101010101010101ULL) & ~x & 0x8080808080808080ULL;
+            if (hits != 0) [[likely]] {
+                if constexpr (std::endian::native == std::endian::little) {
+                    return (cur - 1) - (static_cast<std::size_t>(std::countl_zero(hits)) >> 3);
+                } else {
+                    return (cur - 1) - (static_cast<std::size_t>(std::countr_zero(hits)) >> 3);
+                }
+            }
+            cur -= 8;
+        }
+    }
+    while (cur > p0 && *cur != '/') --cur;
+    return cur;
 }
 
 [[nodiscard]] inline bool has_percent_fast(const char* p, std::size_t n) noexcept {
@@ -1162,10 +1169,12 @@ struct Router::Node {
     std::uint64_t exact_len_mask = 0;
 
     // O(1) direct jump table for canonical single-tail-param routes whose strict ancestors have no param children.
+    // Stores direct spec + leaf pointers to eliminate 2-hop pc->child->leaf pointer chasing on every request.
     struct TailSlot {
         std::size_t hash = 0;
         std::string prefix;
-        const TrieNode::ParamChild* param_child = nullptr;
+        const RouteSegSpec* spec = nullptr;
+        const EndpointLeaf* leaf = nullptr;
         bool occupied = false;
     };
     std::vector<TailSlot> tail_slots;
@@ -1173,7 +1182,7 @@ struct Router::Node {
     std::size_t tail_count = 0;
     std::uint64_t tail_len_mask = 0;
 
-    [[nodiscard]] inline const TrieNode::ParamChild* find_tail_prefix(std::string_view prefix) const noexcept {
+    [[nodiscard]] inline const TailSlot* find_tail_slot(std::string_view prefix) const noexcept {
         const std::size_t bit = prefix.size() < 63 ? prefix.size() : 63;
         if (((tail_len_mask >> bit) & 1ULL) == 0ULL) return nullptr;
         const std::size_t h = TransparentStrHash{}(prefix);
@@ -1183,13 +1192,13 @@ struct Router::Node {
             if (!sl.occupied) return nullptr;
             if (sl.hash == h && sl.prefix.size() == prefix.size() &&
                 eq_bytes_fast(sl.prefix.data(), prefix.data(), prefix.size())) {
-                return sl.param_child;
+                return &sl;
             }
             idx = (idx + 1) & tail_mask;
         }
     }
 
-    void emplace_tail_prefix(std::string_view prefix, const TrieNode::ParamChild* pc) {
+    void emplace_tail_prefix(std::string_view prefix, const RouteSegSpec* spec, const EndpointLeaf* leaf) {
         if (tail_slots.empty() || (tail_count + 1) * 2 >= tail_slots.size()) {
             const std::size_t new_cap = tail_slots.empty() ? 64 : (tail_slots.size() * 2);
             std::vector<TailSlot> next(new_cap);
@@ -1207,7 +1216,8 @@ struct Router::Node {
         std::size_t idx = h & tail_mask;
         while (tail_slots[idx].occupied) {
             if (tail_slots[idx].hash == h && tail_slots[idx].prefix == prefix) {
-                tail_slots[idx].param_child = pc;
+                tail_slots[idx].spec = spec;
+                tail_slots[idx].leaf = leaf;
                 return;
             }
             idx = (idx + 1) & tail_mask;
@@ -1215,7 +1225,8 @@ struct Router::Node {
         auto& dst = tail_slots[idx];
         dst.hash = h;
         dst.prefix.assign(prefix.data(), prefix.size());
-        dst.param_child = pc;
+        dst.spec = spec;
+        dst.leaf = leaf;
         dst.occupied = true;
         ++tail_count;
         tail_len_mask |= (1ULL << (prefix.size() < 63 ? prefix.size() : 63));
@@ -1232,7 +1243,7 @@ struct Router::Node {
                 if (node.literal_children.empty() && node.param_children.size() == 1) {
                     const auto& pc = node.param_children[0];
                     if (pc.child && pc.child->leaf && pc.child->leaf->any_method) {
-                        emplace_tail_prefix(prefix, &pc);
+                        emplace_tail_prefix(prefix, &pc.spec, pc.child->leaf.get());
                     }
                 }
                 // Stop descending once any ancestor has param_children (preserves backtracking semantics).
@@ -1410,10 +1421,10 @@ Router::MatchResult Router::match(
     std::string_view path,
     std::vector<std::pair<std::string, std::string>>& out_params) const {
     MatchResult res{};
-    out_params.clear();
     const std::size_t m_idx = static_cast<std::size_t>(method);
 
     if (const auto* leaf = root_->find_exact(path)) {
+        if (!out_params.empty()) out_params.clear();
         if (m_idx < 7 && leaf->methods[m_idx].present) [[likely]] {
             res.handler = &leaf->methods[m_idx].handler;
             res.meta = leaf->methods[m_idx].meta;
@@ -1429,19 +1440,24 @@ Router::MatchResult Router::match(
     // O(1) direct jump for canonical single-tail-param routes (e.g. /api/binary/article/{id:int}.aeds).
     if (root_->tail_len_mask != 0 && path.size() >= 2 && path.front() == '/' && path.back() != '/') [[likely]] {
         const char* const p0 = path.data();
-        const char* slash = p0 + path.size() - 1;
-        while (slash > p0 && *slash != '/') --slash;
+        const char* const slash = find_last_slash_fast(p0, path.size());
         const std::string_view prefix(p0, static_cast<std::size_t>(slash - p0));
-        if (const auto* pc = root_->find_tail_prefix(prefix)) [[likely]] {
-            const auto& leaf = *pc->child->leaf;
+        if (const auto* sl = root_->find_tail_slot(prefix)) [[likely]] {
+            const auto& leaf = *sl->leaf;
             if (m_idx < 7 && leaf.methods[m_idx].present) [[likely]] {
                 const std::string_view last_seg(slash + 1, static_cast<std::size_t>((p0 + path.size()) - (slash + 1)));
                 std::string_view val_sv;
-                if (match_segment_direct(pc->spec, last_seg, val_sv) == 1) [[likely]] {
-                    out_params.emplace_back(
-                        std::piecewise_construct,
-                        std::forward_as_tuple(pc->spec.param_name),
-                        std::forward_as_tuple(val_sv));
+                if (match_segment_direct(*sl->spec, last_seg, val_sv) == 1) [[likely]] {
+                    if (out_params.size() == 1) [[likely]] {
+                        out_params[0].first.assign(sl->spec->param_name);
+                        out_params[0].second.assign(val_sv);
+                    } else {
+                        if (!out_params.empty()) out_params.clear();
+                        out_params.emplace_back(
+                            std::piecewise_construct,
+                            std::forward_as_tuple(sl->spec->param_name),
+                            std::forward_as_tuple(val_sv));
+                    }
                     res.handler = &leaf.methods[m_idx].handler;
                     res.meta = leaf.methods[m_idx].meta;
                     return res;
@@ -1449,6 +1465,8 @@ Router::MatchResult Router::match(
             }
         }
     }
+
+    if (!out_params.empty()) out_params.clear();
 
     const char* p = path.data();
     const char* const end = p + path.size();
@@ -1674,13 +1692,12 @@ bool Router::is_nonblocking_fast_path(Method method, std::string_view path) cons
 
     if (root_->tail_len_mask != 0 && path.size() >= 2 && path.front() == '/' && path.back() != '/') [[likely]] {
         const char* const p0 = path.data();
-        const char* slash = p0 + path.size() - 1;
-        while (slash > p0 && *slash != '/') --slash;
+        const char* const slash = find_last_slash_fast(p0, path.size());
         const std::string_view prefix(p0, static_cast<std::size_t>(slash - p0));
-        if (const auto* pc = root_->find_tail_prefix(prefix)) {
+        if (const auto* sl = root_->find_tail_slot(prefix)) {
             const std::string_view last_seg(slash + 1, static_cast<std::size_t>((p0 + path.size()) - (slash + 1)));
-            if (match_segment_noexcept(pc->spec, last_seg)) {
-                const auto& leaf = *pc->child->leaf;
+            if (match_segment_noexcept(*sl->spec, last_seg)) {
+                const auto& leaf = *sl->leaf;
                 if (m_idx < 7 && leaf.methods[m_idx].present) return leaf.methods[m_idx].meta.nonblocking_fast_path;
                 if (method == Method::Head && leaf.methods[static_cast<std::size_t>(Method::Get)].present) {
                     return leaf.methods[static_cast<std::size_t>(Method::Get)].meta.nonblocking_fast_path;
