@@ -298,6 +298,115 @@ L_avx2_dsa_intt_scale:
     vzeroupper
     ret
 
+// -----------------------------------------------------------------------------
+// void fsus_mldsa_polyvec_dot5_avx2(int32_t r[256], const int32_t a[5][256], const int32_t b[5][256])
+//   rdi = r, rsi = a, rdx = b. Fused 5-way lazy 64-bit dot product with 1 Montgomery reduction!
+// -----------------------------------------------------------------------------
+    .p2align 4
+    .globl SYM(fsus_mldsa_polyvec_dot5_avx2)
+SYM(fsus_mldsa_polyvec_dot5_avx2):
+    vpbroadcastd L_dsa_q(%rip), %ymm15
+    vpbroadcastd L_dsa_qinv(%rip), %ymm14
+    xorq    %rax, %rax
+
+    .p2align 4
+L_avx2_dsa_dot5:
+    vmovdqu (%rsi, %rax), %ymm2
+    vmovdqu (%rdx, %rax), %ymm3
+    vpmuldq %ymm3, %ymm2, %ymm0
+    vpsrlq  $32, %ymm2, %ymm2
+    vpsrlq  $32, %ymm3, %ymm3
+    vpmuldq %ymm3, %ymm2, %ymm1
+
+    .irp disp, 1024, 2048, 3072, 4096
+    vmovdqu \disp(%rsi, %rax), %ymm2
+    vmovdqu \disp(%rdx, %rax), %ymm3
+    vpmuldq %ymm3, %ymm2, %ymm4
+    vpaddq  %ymm4, %ymm0, %ymm0
+    vpsrlq  $32, %ymm2, %ymm2
+    vpsrlq  $32, %ymm3, %ymm3
+    vpmuldq %ymm3, %ymm2, %ymm5
+    vpaddq  %ymm5, %ymm1, %ymm1
+    .endr
+
+    vpmuldq %ymm14, %ymm0, %ymm4
+    vpmuldq %ymm15, %ymm4, %ymm4
+    vpsubq  %ymm4, %ymm0, %ymm0
+    vpsrlq  $32, %ymm0, %ymm0
+
+    vpmuldq %ymm14, %ymm1, %ymm5
+    vpmuldq %ymm15, %ymm5, %ymm5
+    vpsubq  %ymm5, %ymm1, %ymm1
+
+    vpblendd $0xAA, %ymm1, %ymm0, %ymm0
+    vmovdqu %ymm0, (%rdi, %rax)
+    addq    $32, %rax
+    cmpq    $1024, %rax
+    jne     L_avx2_dsa_dot5
+
+    vzeroupper
+    ret
+
+// -----------------------------------------------------------------------------
+// void fsus_mldsa_polyvec_dot5_sub_avx2(
+//     int32_t r[256], const int32_t a[5][256], const int32_t b[5][256],
+//     const int32_t c[256], const int32_t t1[256])
+//   rdi = r, rsi = a, rdx = b, rcx = c, r8 = t1.
+// -----------------------------------------------------------------------------
+    .p2align 4
+    .globl SYM(fsus_mldsa_polyvec_dot5_sub_avx2)
+SYM(fsus_mldsa_polyvec_dot5_sub_avx2):
+    vpbroadcastd L_dsa_q(%rip), %ymm15
+    vpbroadcastd L_dsa_qinv(%rip), %ymm14
+    xorq    %rax, %rax
+
+    .p2align 4
+L_avx2_dsa_dot5s:
+    vmovdqu (%rsi, %rax), %ymm2
+    vmovdqu (%rdx, %rax), %ymm3
+    vpmuldq %ymm3, %ymm2, %ymm0
+    vpsrlq  $32, %ymm2, %ymm2
+    vpsrlq  $32, %ymm3, %ymm3
+    vpmuldq %ymm3, %ymm2, %ymm1
+
+    .irp disp, 1024, 2048, 3072, 4096
+    vmovdqu \disp(%rsi, %rax), %ymm2
+    vmovdqu \disp(%rdx, %rax), %ymm3
+    vpmuldq %ymm3, %ymm2, %ymm4
+    vpaddq  %ymm4, %ymm0, %ymm0
+    vpsrlq  $32, %ymm2, %ymm2
+    vpsrlq  $32, %ymm3, %ymm3
+    vpmuldq %ymm3, %ymm2, %ymm5
+    vpaddq  %ymm5, %ymm1, %ymm1
+    .endr
+
+    vmovdqu (%rcx, %rax), %ymm2
+    vmovdqu (%r8,  %rax), %ymm3
+    vpmuldq %ymm3, %ymm2, %ymm4
+    vpsubq  %ymm4, %ymm0, %ymm0
+    vpsrlq  $32, %ymm2, %ymm2
+    vpsrlq  $32, %ymm3, %ymm3
+    vpmuldq %ymm3, %ymm2, %ymm5
+    vpsubq  %ymm5, %ymm1, %ymm1
+
+    vpmuldq %ymm14, %ymm0, %ymm4
+    vpmuldq %ymm15, %ymm4, %ymm4
+    vpsubq  %ymm4, %ymm0, %ymm0
+    vpsrlq  $32, %ymm0, %ymm0
+
+    vpmuldq %ymm14, %ymm1, %ymm5
+    vpmuldq %ymm15, %ymm5, %ymm5
+    vpsubq  %ymm5, %ymm1, %ymm1
+
+    vpblendd $0xAA, %ymm1, %ymm0, %ymm0
+    vmovdqu %ymm0, (%rdi, %rax)
+    addq    $32, %rax
+    cmpq    $1024, %rax
+    jne     L_avx2_dsa_dot5s
+
+    vzeroupper
+    ret
+
     .section .rodata
     .p2align 4
 L_dsa_q:

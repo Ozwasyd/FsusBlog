@@ -1,7 +1,6 @@
-// Hand-written ARM64 (Apple Silicon / ARMv8.2-A FEAT_SHA3) Keccak-f[1600] 1-way, 2-way, and
-// multi-block register-resident absorb kernels.
-// Uses a 6-round cyclic row-rotation schedule (4 x 6 = 24 rounds) with ZERO mov instructions
-// across the entire permutation and ZERO stack spills.
+// Hand-written ARM64 (Apple Silicon / ARMv8.2-A FEAT_SHA3) Keccak-f[1600] kernels.
+// All 2-way and 1-way entry points share ONE single L1-I-cache-hot 6-round zero-mov core each
+// (total hot permutation code < 3.4 KiB instead of > 16 KiB!).
 // Strictly constant-time (zero secret-dependent branches or memory accesses).
 
 #if defined(__aarch64__)
@@ -22,7 +21,7 @@
 #endif
 
     .text
-    .p2align 4
+    .p2align 6
 
 // -----------------------------------------------------------------------------
 // Zero-mov Keccak-f[1600] single-round macro with cyclic row rotation.
@@ -79,28 +78,24 @@
     xar     \r12\().2d,  \r20\().2d,  v30.2d,    #61
 
     // Zero-mov Chi: write each row directly into the vacated registers of the prior row!
-    // Row 2 (f4, r21..r24) -> f0..f4 (frees r20..r24)
     bcax    \f0\().16b,  \f4\().16b,  \r22\().16b, \r21\().16b
     bcax    \f1\().16b,  \r21\().16b, \r23\().16b, \r22\().16b
     bcax    \f2\().16b,  \r22\().16b, \r24\().16b, \r23\().16b
     bcax    \f3\().16b,  \r23\().16b, \f4\().16b,  \r24\().16b
     bcax    \f4\().16b,  \r24\().16b, \r21\().16b, \f4\().16b
 
-    // Row 3 (r30..r34) -> r20..r24 (frees r30..r34)
     bcax    \r20\().16b, \r30\().16b, \r32\().16b, \r31\().16b
     bcax    \r21\().16b, \r31\().16b, \r33\().16b, \r32\().16b
     bcax    \r22\().16b, \r32\().16b, \r34\().16b, \r33\().16b
     bcax    \r23\().16b, \r33\().16b, \r30\().16b, \r34\().16b
     bcax    \r24\().16b, \r34\().16b, \r31\().16b, \r30\().16b
 
-    // Row 4 (r40..r44) -> r30..r34 (frees r40..r44)
     bcax    \r30\().16b, \r40\().16b, \r42\().16b, \r41\().16b
     bcax    \r31\().16b, \r41\().16b, \r43\().16b, \r42\().16b
     bcax    \r32\().16b, \r42\().16b, \r44\().16b, \r43\().16b
     bcax    \r33\().16b, \r43\().16b, \r40\().16b, \r44\().16b
     bcax    \r34\().16b, \r44\().16b, \r41\().16b, \r40\().16b
 
-    // Row 0 (r00..r04) -> r40..r44 (frees r00..r04) + Iota on r40
     .if \is_x2 == 1
     ld1r    {v31.2d}, [x1], #8
     .else
@@ -117,7 +112,6 @@
     eor     \r40\().8b,  \r40\().8b,  v31.8b
     .endif
 
-    // Row 1 (r10..r14) -> r00..r04 (frees r10..r14)
     bcax    \r00\().16b, \r10\().16b, \r12\().16b, \r11\().16b
     bcax    \r01\().16b, \r11\().16b, \r13\().16b, \r12\().16b
     bcax    \r02\().16b, \r12\().16b, \r14\().16b, \r13\().16b
@@ -125,34 +119,90 @@
     bcax    \r04\().16b, \r14\().16b, \r11\().16b, \r10\().16b
 .endm
 
-// 6-round unrolled body (returns exact state back to v0..v24 after 6 rounds!)
 .macro KECCAK_6ROUNDS is_x2
-    // R0: G0, G1, G2, G3, G4, F=G5
     KECCAK_ROUND v0,v1,v2,v3,v4, v5,v6,v7,v8,v9, v10,v11,v12,v13,v14, v15,v16,v17,v18,v19, v20,v21,v22,v23,v24, v25,v26,v27,v28,v29, \is_x2
-    // R1: G4, G0, G5, G2, G3, F=G1
     KECCAK_ROUND v20,v21,v22,v23,v24, v0,v1,v2,v3,v4, v25,v26,v27,v28,v29, v10,v11,v12,v13,v14, v15,v16,v17,v18,v19, v5,v6,v7,v8,v9, \is_x2
-    // R2: G3, G4, G1, G5, G2, F=G0
     KECCAK_ROUND v15,v16,v17,v18,v19, v20,v21,v22,v23,v24, v5,v6,v7,v8,v9, v25,v26,v27,v28,v29, v10,v11,v12,v13,v14, v0,v1,v2,v3,v4, \is_x2
-    // R3: G2, G3, G0, G1, G5, F=G4
     KECCAK_ROUND v10,v11,v12,v13,v14, v15,v16,v17,v18,v19, v0,v1,v2,v3,v4, v5,v6,v7,v8,v9, v25,v26,v27,v28,v29, v20,v21,v22,v23,v24, \is_x2
-    // R4: G5, G2, G4, G0, G1, F=G3
     KECCAK_ROUND v25,v26,v27,v28,v29, v10,v11,v12,v13,v14, v20,v21,v22,v23,v24, v0,v1,v2,v3,v4, v5,v6,v7,v8,v9, v15,v16,v17,v18,v19, \is_x2
-    // R5: G1, G5, G3, G4, G0, F=G2
     KECCAK_ROUND v5,v6,v7,v8,v9, v25,v26,v27,v28,v29, v15,v16,v17,v18,v19, v20,v21,v22,v23,v24, v0,v1,v2,v3,v4, v10,v11,v12,v13,v14, \is_x2
 .endm
 
+.macro SCRUB_CALLER_VREGS
+    movi    v0.16b,  #0
+    movi    v1.16b,  #0
+    movi    v2.16b,  #0
+    movi    v3.16b,  #0
+    movi    v4.16b,  #0
+    movi    v5.16b,  #0
+    movi    v6.16b,  #0
+    movi    v7.16b,  #0
+    movi    v16.16b, #0
+    movi    v17.16b, #0
+    movi    v18.16b, #0
+    movi    v19.16b, #0
+    movi    v20.16b, #0
+    movi    v21.16b, #0
+    movi    v22.16b, #0
+    movi    v23.16b, #0
+    movi    v24.16b, #0
+    movi    v25.16b, #0
+    movi    v26.16b, #0
+    movi    v27.16b, #0
+    movi    v28.16b, #0
+    movi    v29.16b, #0
+    movi    v30.16b, #0
+    movi    v31.16b, #0
+.endm
+
+.macro STORE_X2_PAIR va, vb, p0, p1
+    uzp1    v25.2d, \va\().2d, \vb\().2d
+    uzp2    v26.2d, \va\().2d, \vb\().2d
+    str     q25, [\p0], #16
+    str     q26, [\p1], #16
+.endm
+
+// -----------------------------------------------------------------------------
+// Shared L1-I-cache-hot 2-way Keccak-f[1600] core (1.6 KiB total).
+// Input/output: v0..v24. Clobbers: x1, w15, v25..v31. Preserves all other GPRs!
+// -----------------------------------------------------------------------------
+    .p2align 6
+L_keccak_f1600_x2_core:
+    load_sym_addr x1, L_keccak_rc
+    mov     w15, #4
+    .p2align 4
+L_k2_core_loop:
+    KECCAK_6ROUNDS 1
+    subs    w15, w15, #1
+    b.ne    L_k2_core_loop
+    ret
+
+// -----------------------------------------------------------------------------
+// Shared L1-I-cache-hot 1-way Keccak-f[1600] core (1.6 KiB total).
+// Input/output: v0..v24 (low 64-bit lanes). Clobbers: x1, w15, v25..v31.
+// -----------------------------------------------------------------------------
+    .p2align 6
+L_keccak_f1600_x1_core:
+    load_sym_addr x1, L_keccak_rc
+    mov     w15, #4
+    .p2align 4
+L_k1_core_loop:
+    KECCAK_6ROUNDS 0
+    subs    w15, w15, #1
+    b.ne    L_k1_core_loop
+    ret
+
 // -----------------------------------------------------------------------------
 // void fsus_keccak_f1600_x2_arm64(uint64_t state_x2[50])
-//   state_x2[2*i + 0] = lane i of state 0
-//   state_x2[2*i + 1] = lane i of state 1
 // -----------------------------------------------------------------------------
     .p2align 4
     .globl SYM(fsus_keccak_f1600_x2_arm64)
 SYM(fsus_keccak_f1600_x2_arm64):
-    stp     d8,  d9,  [sp, #-64]!
-    stp     d10, d11, [sp, #16]
-    stp     d12, d13, [sp, #32]
-    stp     d14, d15, [sp, #48]
+    stp     x29, x30, [sp, #-80]!
+    stp     d8,  d9,  [sp, #16]
+    stp     d10, d11, [sp, #32]
+    stp     d12, d13, [sp, #48]
+    stp     d14, d15, [sp, #64]
 
     mov     x2, x0
     ld1     {v0.2d,  v1.2d,  v2.2d,  v3.2d},  [x2], #64
@@ -163,14 +213,7 @@ SYM(fsus_keccak_f1600_x2_arm64):
     ld1     {v20.2d, v21.2d, v22.2d, v23.2d}, [x2], #64
     ld1     {v24.2d}, [x2]
 
-    load_sym_addr x1, L_keccak_rc
-    mov     w3, #4
-
-    .p2align 4
-L_k2_round6:
-    KECCAK_6ROUNDS 1
-    subs    w3, w3, #1
-    b.ne    L_k2_round6
+    bl      L_keccak_f1600_x2_core
 
     mov     x2, x0
     st1     {v0.2d,  v1.2d,  v2.2d,  v3.2d},  [x2], #64
@@ -181,23 +224,24 @@ L_k2_round6:
     st1     {v20.2d, v21.2d, v22.2d, v23.2d}, [x2], #64
     st1     {v24.2d}, [x2]
 
-    ldp     d14, d15, [sp, #48]
-    ldp     d12, d13, [sp, #32]
-    ldp     d10, d11, [sp, #16]
-    ldp     d8,  d9,  [sp], #64
+    ldp     d14, d15, [sp, #64]
+    ldp     d12, d13, [sp, #48]
+    ldp     d10, d11, [sp, #32]
+    ldp     d8,  d9,  [sp, #16]
+    ldp     x29, x30, [sp], #80
     ret
 
 // -----------------------------------------------------------------------------
 // void fsus_keccak_f1600_arm64(uint64_t state[25])
-//   Single-state Keccak-f[1600] using ARMv8.2-A FEAT_SHA3 (lane 0 of v0..v24).
 // -----------------------------------------------------------------------------
     .p2align 4
     .globl SYM(fsus_keccak_f1600_arm64)
 SYM(fsus_keccak_f1600_arm64):
-    stp     d8,  d9,  [sp, #-64]!
-    stp     d10, d11, [sp, #16]
-    stp     d12, d13, [sp, #32]
-    stp     d14, d15, [sp, #48]
+    stp     x29, x30, [sp, #-80]!
+    stp     d8,  d9,  [sp, #16]
+    stp     d10, d11, [sp, #32]
+    stp     d12, d13, [sp, #48]
+    stp     d14, d15, [sp, #64]
 
     ldp     d0,  d1,  [x0, #0]
     ldp     d2,  d3,  [x0, #16]
@@ -213,14 +257,7 @@ SYM(fsus_keccak_f1600_arm64):
     ldp     d22, d23, [x0, #176]
     ldr     d24,      [x0, #192]
 
-    load_sym_addr x1, L_keccak_rc
-    mov     w3, #4
-
-    .p2align 4
-L_k1_round6:
-    KECCAK_6ROUNDS 0
-    subs    w3, w3, #1
-    b.ne    L_k1_round6
+    bl      L_keccak_f1600_x1_core
 
     stp     d0,  d1,  [x0, #0]
     stp     d2,  d3,  [x0, #16]
@@ -236,27 +273,27 @@ L_k1_round6:
     stp     d22, d23, [x0, #176]
     str     d24,      [x0, #192]
 
-    ldp     d14, d15, [sp, #48]
-    ldp     d12, d13, [sp, #32]
-    ldp     d10, d11, [sp, #16]
-    ldp     d8,  d9,  [sp], #64
+    ldp     d14, d15, [sp, #64]
+    ldp     d12, d13, [sp, #48]
+    ldp     d10, d11, [sp, #32]
+    ldp     d8,  d9,  [sp, #16]
+    ldp     x29, x30, [sp], #80
     ret
 
 // -----------------------------------------------------------------------------
 // void fsus_keccak_absorb_blocks_arm64(
 //     uint64_t state[25], const uint8_t* data, size_t nblocks, size_t rate_words)
-//   x0 = state[25], x1 = data, x2 = nblocks, x3 = rate_words (9, 13, 17, or 21)
-//   Keeps all 25 lanes pinned in v0..v24 across ALL blocks (zero per-block memory traffic!).
 // -----------------------------------------------------------------------------
     .p2align 4
     .globl SYM(fsus_keccak_absorb_blocks_arm64)
 SYM(fsus_keccak_absorb_blocks_arm64):
     cbz     x2, L_kabs_ret
 
-    stp     d8,  d9,  [sp, #-64]!
-    stp     d10, d11, [sp, #16]
-    stp     d12, d13, [sp, #32]
-    stp     d14, d15, [sp, #48]
+    stp     x29, x30, [sp, #-80]!
+    stp     d8,  d9,  [sp, #16]
+    stp     d10, d11, [sp, #32]
+    stp     d12, d13, [sp, #48]
+    stp     d14, d15, [sp, #64]
 
     ldp     d0,  d1,  [x0, #0]
     ldp     d2,  d3,  [x0, #16]
@@ -272,10 +309,8 @@ SYM(fsus_keccak_absorb_blocks_arm64):
     ldp     d22, d23, [x0, #176]
     ldr     d24,      [x0, #192]
 
-    // Keep data ptr in x4, rate_words in x5, RC table base in x6; x1 is used by KECCAK_6ROUNDS!
     mov     x4, x1
     mov     x5, x3
-    load_sym_addr x6, L_keccak_rc
 
     .macro XOR_PAIR va, vb
         ldp     d25, d26, [x4], #16
@@ -285,54 +320,38 @@ SYM(fsus_keccak_absorb_blocks_arm64):
 
     .p2align 4
 L_kabs_blk:
-    // Fast unrolled XOR for FIPS 202 rates: 9 (SHA3-512), 13 (SHA3-384), 17 (SHAKE256/SHA3-256), 21 (SHAKE128)
     XOR_PAIR v0,  v1
     XOR_PAIR v2,  v3
     XOR_PAIR v4,  v5
     XOR_PAIR v6,  v7
     cmp     x5, #9
     b.eq    L_kabs_r9
-
     XOR_PAIR v8,  v9
     XOR_PAIR v10, v11
     cmp     x5, #13
     b.eq    L_kabs_r13
-
     XOR_PAIR v12, v13
     XOR_PAIR v14, v15
     cmp     x5, #17
     b.eq    L_kabs_r17
-
-    // rate_words == 21 (SHAKE128, 168 B)
     XOR_PAIR v16, v17
     XOR_PAIR v18, v19
     ldr     d25, [x4], #8
     eor     v20.8b, v20.8b, v25.8b
     b       L_kabs_perm
-
 L_kabs_r9:
     ldr     d25, [x4], #8
     eor     v8.8b, v8.8b, v25.8b
     b       L_kabs_perm
-
 L_kabs_r13:
     ldr     d25, [x4], #8
     eor     v12.8b, v12.8b, v25.8b
     b       L_kabs_perm
-
 L_kabs_r17:
     ldr     d25, [x4], #8
     eor     v16.8b, v16.8b, v25.8b
-
 L_kabs_perm:
-    mov     x1, x6
-    mov     w3, #4
-    .p2align 4
-L_kabs_r6:
-    KECCAK_6ROUNDS 0
-    subs    w3, w3, #1
-    b.ne    L_kabs_r6
-
+    bl      L_keccak_f1600_x1_core
     subs    x2, x2, #1
     b.ne    L_kabs_blk
 
@@ -350,11 +369,711 @@ L_kabs_r6:
     stp     d22, d23, [x0, #176]
     str     d24,      [x0, #192]
 
-    ldp     d14, d15, [sp, #48]
-    ldp     d12, d13, [sp, #32]
-    ldp     d10, d11, [sp, #16]
-    ldp     d8,  d9,  [sp], #64
+    ldp     d14, d15, [sp, #64]
+    ldp     d12, d13, [sp, #48]
+    ldp     d10, d11, [sp, #32]
+    ldp     d8,  d9,  [sp, #16]
+    ldp     x29, x30, [sp], #80
 L_kabs_ret:
+    ret
+
+// -----------------------------------------------------------------------------
+// void fsus_shake256_x2_mask640_arm64(
+//     const uint8_t rho_pp[64], uint16_t kappa0, uint16_t kappa1,
+//     uint8_t out0[640], uint8_t out1[640])
+// -----------------------------------------------------------------------------
+    .p2align 4
+    .globl SYM(fsus_shake256_x2_mask640_arm64)
+SYM(fsus_shake256_x2_mask640_arm64):
+    stp     x29, x30, [sp, #-80]!
+    stp     d8,  d9,  [sp, #16]
+    stp     d10, d11, [sp, #32]
+    stp     d12, d13, [sp, #48]
+    stp     d14, d15, [sp, #64]
+
+    mov     x8, x0
+    ld1r    {v0.2d}, [x8], #8
+    ld1r    {v1.2d}, [x8], #8
+    ld1r    {v2.2d}, [x8], #8
+    ld1r    {v3.2d}, [x8], #8
+    ld1r    {v4.2d}, [x8], #8
+    ld1r    {v5.2d}, [x8], #8
+    ld1r    {v6.2d}, [x8], #8
+    ld1r    {v7.2d}, [x8]
+
+    and     x9,  x1, #0xFFFF
+    and     x10, x2, #0xFFFF
+    movz    w11, #0x001F, lsl #16
+    orr     x9,  x9,  x11
+    orr     x10, x10, x11
+    fmov    d8,  x9
+    ins     v8.d[1], x10
+
+    movi    v9.16b,  #0
+    movi    v10.16b, #0
+    movi    v11.16b, #0
+    movi    v12.16b, #0
+    movi    v13.16b, #0
+    movi    v14.16b, #0
+    movi    v15.16b, #0
+    movz    x9, #0x8000, lsl #48
+    dup     v16.2d, x9
+    movi    v17.16b, #0
+    movi    v18.16b, #0
+    movi    v19.16b, #0
+    movi    v20.16b, #0
+    movi    v21.16b, #0
+    movi    v22.16b, #0
+    movi    v23.16b, #0
+    movi    v24.16b, #0
+
+    mov     w5, #4
+    .p2align 4
+L_m640x2_blk:
+    bl      L_keccak_f1600_x2_core
+    STORE_X2_PAIR v0,  v1,  x3, x4
+    STORE_X2_PAIR v2,  v3,  x3, x4
+    STORE_X2_PAIR v4,  v5,  x3, x4
+    STORE_X2_PAIR v6,  v7,  x3, x4
+    STORE_X2_PAIR v8,  v9,  x3, x4
+    STORE_X2_PAIR v10, v11, x3, x4
+    STORE_X2_PAIR v12, v13, x3, x4
+    STORE_X2_PAIR v14, v15, x3, x4
+    str     d16, [x3], #8
+    ext     v25.16b, v16.16b, v16.16b, #8
+    str     d25, [x4], #8
+    subs    w5, w5, #1
+    b.ne    L_m640x2_blk
+
+    bl      L_keccak_f1600_x2_core
+    STORE_X2_PAIR v0,  v1,  x3, x4
+    STORE_X2_PAIR v2,  v3,  x3, x4
+    STORE_X2_PAIR v4,  v5,  x3, x4
+    STORE_X2_PAIR v6,  v7,  x3, x4
+    STORE_X2_PAIR v8,  v9,  x3, x4
+    STORE_X2_PAIR v10, v11, x3, x4
+
+    SCRUB_CALLER_VREGS
+    ldp     d14, d15, [sp, #64]
+    ldp     d12, d13, [sp, #48]
+    ldp     d10, d11, [sp, #32]
+    ldp     d8,  d9,  [sp, #16]
+    ldp     x29, x30, [sp], #80
+    ret
+
+// -----------------------------------------------------------------------------
+// void fsus_shake256_x1_mask640_arm64(const uint8_t rho_pp[64], uint16_t kappa, uint8_t out[640])
+// -----------------------------------------------------------------------------
+    .p2align 4
+    .globl SYM(fsus_shake256_x1_mask640_arm64)
+SYM(fsus_shake256_x1_mask640_arm64):
+    stp     x29, x30, [sp, #-80]!
+    stp     d8,  d9,  [sp, #16]
+    stp     d10, d11, [sp, #32]
+    stp     d12, d13, [sp, #48]
+    stp     d14, d15, [sp, #64]
+
+    ldp     d0, d1, [x0, #0]
+    ldp     d2, d3, [x0, #16]
+    ldp     d4, d5, [x0, #32]
+    ldp     d6, d7, [x0, #48]
+
+    and     x9, x1, #0xFFFF
+    movz    w11, #0x001F, lsl #16
+    orr     x9, x9, x11
+    fmov    d8, x9
+
+    movi    v9.16b,  #0
+    movi    v10.16b, #0
+    movi    v11.16b, #0
+    movi    v12.16b, #0
+    movi    v13.16b, #0
+    movi    v14.16b, #0
+    movi    v15.16b, #0
+    movz    x9, #0x8000, lsl #48
+    fmov    d16, x9
+    movi    v17.16b, #0
+    movi    v18.16b, #0
+    movi    v19.16b, #0
+    movi    v20.16b, #0
+    movi    v21.16b, #0
+    movi    v22.16b, #0
+    movi    v23.16b, #0
+    movi    v24.16b, #0
+
+    mov     w5, #4
+    .p2align 4
+L_m640x1_blk:
+    bl      L_keccak_f1600_x1_core
+    stp     d0,  d1,  [x2, #0]
+    stp     d2,  d3,  [x2, #16]
+    stp     d4,  d5,  [x2, #32]
+    stp     d6,  d7,  [x2, #48]
+    stp     d8,  d9,  [x2, #64]
+    stp     d10, d11, [x2, #80]
+    stp     d12, d13, [x2, #96]
+    stp     d14, d15, [x2, #112]
+    str     d16,      [x2, #128]
+    add     x2, x2, #136
+    subs    w5, w5, #1
+    b.ne    L_m640x1_blk
+
+    bl      L_keccak_f1600_x1_core
+    stp     d0,  d1,  [x2, #0]
+    stp     d2,  d3,  [x2, #16]
+    stp     d4,  d5,  [x2, #32]
+    stp     d6,  d7,  [x2, #48]
+    stp     d8,  d9,  [x2, #64]
+    stp     d10, d11, [x2, #80]
+
+    SCRUB_CALLER_VREGS
+    ldp     d14, d15, [sp, #64]
+    ldp     d12, d13, [sp, #48]
+    ldp     d10, d11, [sp, #32]
+    ldp     d8,  d9,  [sp, #16]
+    ldp     x29, x30, [sp], #80
+    ret
+
+// -----------------------------------------------------------------------------
+// void fsus_slh_f_x2_arm64(
+//     const uint8_t pk_seed[24], const uint8_t adrs0[32], const uint8_t adrs1[32],
+//     const uint8_t m0[24], const uint8_t m1[24], uint8_t out0[24], uint8_t out1[24])
+// -----------------------------------------------------------------------------
+    .p2align 4
+    .globl SYM(fsus_slh_f_x2_arm64)
+SYM(fsus_slh_f_x2_arm64):
+    stp     x29, x30, [sp, #-80]!
+    stp     d8,  d9,  [sp, #16]
+    stp     d10, d11, [sp, #32]
+    stp     d12, d13, [sp, #48]
+    stp     d14, d15, [sp, #64]
+
+    mov     x8, x0
+    ld1r    {v0.2d}, [x8], #8
+    ld1r    {v1.2d}, [x8], #8
+    ld1r    {v2.2d}, [x8]
+
+    ld1     {v25.2d, v26.2d}, [x1]
+    ld1     {v27.2d, v28.2d}, [x2]
+    zip1    v3.2d, v25.2d, v27.2d
+    zip2    v4.2d, v25.2d, v27.2d
+    zip1    v5.2d, v26.2d, v28.2d
+    zip2    v6.2d, v26.2d, v28.2d
+
+    ldp     d25, d26, [x3]
+    ldr     d27,      [x3, #16]
+    ldp     d28, d29, [x4]
+    ldr     d30,      [x4, #16]
+    zip1    v7.2d, v25.2d, v28.2d
+    zip1    v8.2d, v26.2d, v29.2d
+    zip1    v9.2d, v27.2d, v30.2d
+
+    mov     x9, #0x1F
+    dup     v10.2d, x9
+    movi    v11.16b, #0
+    movi    v12.16b, #0
+    movi    v13.16b, #0
+    movi    v14.16b, #0
+    movi    v15.16b, #0
+    movz    x9, #0x8000, lsl #48
+    dup     v16.2d, x9
+    movi    v17.16b, #0
+    movi    v18.16b, #0
+    movi    v19.16b, #0
+    movi    v20.16b, #0
+    movi    v21.16b, #0
+    movi    v22.16b, #0
+    movi    v23.16b, #0
+    movi    v24.16b, #0
+
+    bl      L_keccak_f1600_x2_core
+
+    uzp1    v25.2d, v0.2d, v1.2d
+    uzp2    v26.2d, v0.2d, v1.2d
+    str     q25, [x5]
+    str     d2,  [x5, #16]
+    str     q26, [x6]
+    ext     v27.16b, v2.16b, v2.16b, #8
+    str     d27, [x6, #16]
+
+    SCRUB_CALLER_VREGS
+    ldp     d14, d15, [sp, #64]
+    ldp     d12, d13, [sp, #48]
+    ldp     d10, d11, [sp, #32]
+    ldp     d8,  d9,  [sp, #16]
+    ldp     x29, x30, [sp], #80
+    ret
+
+// -----------------------------------------------------------------------------
+// void fsus_slh_h_x2_arm64(
+//     const uint8_t pk_seed[24], const uint8_t adrs0[32], const uint8_t adrs1[32],
+//     const uint8_t l0[24], const uint8_t l1[24],
+//     const uint8_t r0[24], const uint8_t r1[24],
+//     uint8_t out0[24], uint8_t out1[24])
+//   x0..x7 = args 0..7, [sp+80] = out1.
+// -----------------------------------------------------------------------------
+    .p2align 4
+    .globl SYM(fsus_slh_h_x2_arm64)
+SYM(fsus_slh_h_x2_arm64):
+    stp     x29, x30, [sp, #-80]!
+    stp     d8,  d9,  [sp, #16]
+    stp     d10, d11, [sp, #32]
+    stp     d12, d13, [sp, #48]
+    stp     d14, d15, [sp, #64]
+
+    ldr     x9, [sp, #80]
+
+    mov     x8, x0
+    ld1r    {v0.2d}, [x8], #8
+    ld1r    {v1.2d}, [x8], #8
+    ld1r    {v2.2d}, [x8]
+
+    ld1     {v25.2d, v26.2d}, [x1]
+    ld1     {v27.2d, v28.2d}, [x2]
+    zip1    v3.2d, v25.2d, v27.2d
+    zip2    v4.2d, v25.2d, v27.2d
+    zip1    v5.2d, v26.2d, v28.2d
+    zip2    v6.2d, v26.2d, v28.2d
+
+    ldp     d25, d26, [x3]
+    ldr     d27,      [x3, #16]
+    ldp     d28, d29, [x4]
+    ldr     d30,      [x4, #16]
+    zip1    v7.2d, v25.2d, v28.2d
+    zip1    v8.2d, v26.2d, v29.2d
+    zip1    v9.2d, v27.2d, v30.2d
+
+    ldp     d25, d26, [x5]
+    ldr     d27,      [x5, #16]
+    ldp     d28, d29, [x6]
+    ldr     d30,      [x6, #16]
+    zip1    v10.2d, v25.2d, v28.2d
+    zip1    v11.2d, v26.2d, v29.2d
+    zip1    v12.2d, v27.2d, v30.2d
+
+    mov     x10, #0x1F
+    dup     v13.2d, x10
+    movi    v14.16b, #0
+    movi    v15.16b, #0
+    movz    x10, #0x8000, lsl #48
+    dup     v16.2d, x10
+    movi    v17.16b, #0
+    movi    v18.16b, #0
+    movi    v19.16b, #0
+    movi    v20.16b, #0
+    movi    v21.16b, #0
+    movi    v22.16b, #0
+    movi    v23.16b, #0
+    movi    v24.16b, #0
+
+    bl      L_keccak_f1600_x2_core
+
+    uzp1    v25.2d, v0.2d, v1.2d
+    uzp2    v26.2d, v0.2d, v1.2d
+    str     q25, [x7]
+    str     d2,  [x7, #16]
+    str     q26, [x9]
+    ext     v27.16b, v2.16b, v2.16b, #8
+    str     d27, [x9, #16]
+
+    ldp     d14, d15, [sp, #64]
+    ldp     d12, d13, [sp, #48]
+    ldp     d10, d11, [sp, #32]
+    ldp     d8,  d9,  [sp, #16]
+    ldp     x29, x30, [sp], #80
+    ret
+
+// -----------------------------------------------------------------------------
+// void fsus_slh_wots_chain_x2_arm64(
+//     const uint8_t pk_seed[24], const uint8_t sk_seed[24],
+//     const uint8_t prf_adrs0[32], const uint8_t prf_adrs1[32],
+//     const uint8_t hash_adrs0[32], const uint8_t hash_adrs1[32],
+//     uint8_t out0[24], uint8_t out1[24])
+//   Fused PRF + 15 WOTS+ chain steps for 2 chains completely in NEON registers (16 perms)!
+// -----------------------------------------------------------------------------
+    .p2align 4
+    .globl SYM(fsus_slh_wots_chain_x2_arm64)
+SYM(fsus_slh_wots_chain_x2_arm64):
+    stp     x29, x30, [sp, #-80]!
+    stp     d8,  d9,  [sp, #16]
+    stp     d10, d11, [sp, #32]
+    stp     d12, d13, [sp, #48]
+    stp     d14, d15, [sp, #64]
+
+    mov     x8, x1                      // sk_seed
+
+    // Step 0: PRF(pk_seed, prf_adrs, sk_seed) -> v0..v2
+    mov     x9, x0
+    ld1r    {v0.2d}, [x9], #8
+    ld1r    {v1.2d}, [x9], #8
+    ld1r    {v2.2d}, [x9]
+
+    ld1     {v25.2d, v26.2d}, [x2]
+    ld1     {v27.2d, v28.2d}, [x3]
+    zip1    v3.2d, v25.2d, v27.2d
+    zip2    v4.2d, v25.2d, v27.2d
+    zip1    v5.2d, v26.2d, v28.2d
+    zip2    v6.2d, v26.2d, v28.2d
+
+    ld1r    {v7.2d}, [x8], #8
+    ld1r    {v8.2d}, [x8], #8
+    ld1r    {v9.2d}, [x8]
+
+    mov     x10, #0x1F
+    dup     v10.2d, x10
+    movi    v11.16b, #0
+    movi    v12.16b, #0
+    movi    v13.16b, #0
+    movi    v14.16b, #0
+    movi    v15.16b, #0
+    movz    x10, #0x8000, lsl #48
+    dup     v16.2d, x10
+    movi    v17.16b, #0
+    movi    v18.16b, #0
+    movi    v19.16b, #0
+    movi    v20.16b, #0
+    movi    v21.16b, #0
+    movi    v22.16b, #0
+    movi    v23.16b, #0
+    movi    v24.16b, #0
+
+    bl      L_keccak_f1600_x2_core
+
+    // Steps s = 0..14: F(pk_seed, hash_adrs(hash=s), cur) -> v0..v2
+    mov     x11, #0
+    .p2align 4
+L_wots_step:
+    mov     v7.16b, v0.16b
+    mov     v8.16b, v1.16b
+    mov     v9.16b, v2.16b
+
+    mov     x9, x0
+    ld1r    {v0.2d}, [x9], #8
+    ld1r    {v1.2d}, [x9], #8
+    ld1r    {v2.2d}, [x9]
+
+    ld1     {v25.2d, v26.2d}, [x4]
+    ld1     {v27.2d, v28.2d}, [x5]
+    zip1    v3.2d, v25.2d, v27.2d
+    zip2    v4.2d, v25.2d, v27.2d
+    zip1    v5.2d, v26.2d, v28.2d
+    zip2    v6.2d, v26.2d, v28.2d
+
+    lsl     x10, x11, #56
+    dup     v29.2d, x10
+    orr     v6.16b, v6.16b, v29.16b
+
+    mov     x10, #0x1F
+    dup     v10.2d, x10
+    movi    v11.16b, #0
+    movi    v12.16b, #0
+    movi    v13.16b, #0
+    movi    v14.16b, #0
+    movi    v15.16b, #0
+    movz    x10, #0x8000, lsl #48
+    dup     v16.2d, x10
+    movi    v17.16b, #0
+    movi    v18.16b, #0
+    movi    v19.16b, #0
+    movi    v20.16b, #0
+    movi    v21.16b, #0
+    movi    v22.16b, #0
+    movi    v23.16b, #0
+    movi    v24.16b, #0
+
+    bl      L_keccak_f1600_x2_core
+
+    add     x11, x11, #1
+    cmp     x11, #15
+    b.ne    L_wots_step
+
+    uzp1    v25.2d, v0.2d, v1.2d
+    uzp2    v26.2d, v0.2d, v1.2d
+    str     q25, [x6]
+    str     d2,  [x6, #16]
+    str     q26, [x7]
+    ext     v27.16b, v2.16b, v2.16b, #8
+    str     d27, [x7, #16]
+
+    SCRUB_CALLER_VREGS
+    ldp     d14, d15, [sp, #64]
+    ldp     d12, d13, [sp, #48]
+    ldp     d10, d11, [sp, #32]
+    ldp     d8,  d9,  [sp, #16]
+    ldp     x29, x30, [sp], #80
+    ret
+
+// -----------------------------------------------------------------------------
+// void fsus_slh_wots_steps_x2_arm64(
+//     const uint8_t pk_seed[24], const uint8_t hash_adrs0[32], const uint8_t hash_adrs1[32],
+//     uint8_t val0[24], uint8_t val1[24], uint32_t start0, uint32_t start1, uint32_t steps)
+//   Runs `steps` consecutive WOTS+ F steps for 2 chains completely in registers!
+//   Requires hash_adrs0/1 hash field (bytes 28..31) == 0 on entry.
+// -----------------------------------------------------------------------------
+    .p2align 4
+    .globl SYM(fsus_slh_wots_steps_x2_arm64)
+SYM(fsus_slh_wots_steps_x2_arm64):
+    cbz     w7, L_wsteps_ret
+
+    stp     x29, x30, [sp, #-80]!
+    stp     d8,  d9,  [sp, #16]
+    stp     d10, d11, [sp, #32]
+    stp     d12, d13, [sp, #48]
+    stp     d14, d15, [sp, #64]
+
+    mov     x8, x1                      // hash_adrs0
+
+    ldp     d25, d26, [x3]
+    ldr     d27,      [x3, #16]
+    ldp     d28, d29, [x4]
+    ldr     d30,      [x4, #16]
+    zip1    v0.2d, v25.2d, v28.2d
+    zip1    v1.2d, v26.2d, v29.2d
+    zip1    v2.2d, v27.2d, v30.2d
+
+    .p2align 4
+L_wsteps_loop:
+    mov     v7.16b, v0.16b
+    mov     v8.16b, v1.16b
+    mov     v9.16b, v2.16b
+
+    mov     x9, x0
+    ld1r    {v0.2d}, [x9], #8
+    ld1r    {v1.2d}, [x9], #8
+    ld1r    {v2.2d}, [x9]
+
+    ld1     {v25.2d, v26.2d}, [x8]
+    ld1     {v27.2d, v28.2d}, [x2]
+    zip1    v3.2d, v25.2d, v27.2d
+    zip2    v4.2d, v25.2d, v27.2d
+    zip1    v5.2d, v26.2d, v28.2d
+    zip2    v6.2d, v26.2d, v28.2d
+
+    lsl     x9,  x5, #56
+    lsl     x10, x6, #56
+    fmov    d29, x9
+    ins     v29.d[1], x10
+    orr     v6.16b, v6.16b, v29.16b
+
+    mov     x10, #0x1F
+    dup     v10.2d, x10
+    movi    v11.16b, #0
+    movi    v12.16b, #0
+    movi    v13.16b, #0
+    movi    v14.16b, #0
+    movi    v15.16b, #0
+    movz    x10, #0x8000, lsl #48
+    dup     v16.2d, x10
+    movi    v17.16b, #0
+    movi    v18.16b, #0
+    movi    v19.16b, #0
+    movi    v20.16b, #0
+    movi    v21.16b, #0
+    movi    v22.16b, #0
+    movi    v23.16b, #0
+    movi    v24.16b, #0
+
+    bl      L_keccak_f1600_x2_core
+
+    add     w5, w5, #1
+    add     w6, w6, #1
+    subs    w7, w7, #1
+    b.ne    L_wsteps_loop
+
+    uzp1    v25.2d, v0.2d, v1.2d
+    uzp2    v26.2d, v0.2d, v1.2d
+    str     q25, [x3]
+    str     d2,  [x3, #16]
+    str     q26, [x4]
+    ext     v27.16b, v2.16b, v2.16b, #8
+    str     d27, [x4, #16]
+
+    SCRUB_CALLER_VREGS
+    ldp     d14, d15, [sp, #64]
+    ldp     d12, d13, [sp, #48]
+    ldp     d10, d11, [sp, #32]
+    ldp     d8,  d9,  [sp, #16]
+    ldp     x29, x30, [sp], #80
+L_wsteps_ret:
+    ret
+
+// -----------------------------------------------------------------------------
+// void fsus_shake128_x2_nblocks_arm64(
+//     const uint8_t rho[32], uint16_t ij0, uint16_t ij1,
+//     uint8_t* out0, uint8_t* out1, uint64_t state_out[50], uint32_t nblocks)
+//   Register-resident 2-way SHAKE128(rho || lo(ij) || hi(ij)) squeezing nblocks*168 bytes
+//   (used by ML-KEM-768 nblocks=3 and ML-DSA-65 nblocks=5 matrix A expansion!).
+// -----------------------------------------------------------------------------
+    .p2align 4
+    .globl SYM(fsus_shake128_x2_nblocks_arm64)
+SYM(fsus_shake128_x2_nblocks_arm64):
+    cbz     w6, L_shk128x2_ret
+
+    stp     x29, x30, [sp, #-80]!
+    stp     d8,  d9,  [sp, #16]
+    stp     d10, d11, [sp, #32]
+    stp     d12, d13, [sp, #48]
+    stp     d14, d15, [sp, #64]
+
+    mov     x8, x0
+    ld1r    {v0.2d}, [x8], #8
+    ld1r    {v1.2d}, [x8], #8
+    ld1r    {v2.2d}, [x8], #8
+    ld1r    {v3.2d}, [x8]
+
+    and     x9,  x1, #0xFFFF
+    and     x10, x2, #0xFFFF
+    movz    w11, #0x001F, lsl #16
+    orr     x9,  x9,  x11
+    orr     x10, x10, x11
+    fmov    d4,  x9
+    ins     v4.d[1], x10
+
+    movi    v5.16b,  #0
+    movi    v6.16b,  #0
+    movi    v7.16b,  #0
+    movi    v8.16b,  #0
+    movi    v9.16b,  #0
+    movi    v10.16b, #0
+    movi    v11.16b, #0
+    movi    v12.16b, #0
+    movi    v13.16b, #0
+    movi    v14.16b, #0
+    movi    v15.16b, #0
+    movi    v16.16b, #0
+    movi    v17.16b, #0
+    movi    v18.16b, #0
+    movi    v19.16b, #0
+    movz    x9, #0x8000, lsl #48
+    dup     v20.2d, x9
+    movi    v21.16b, #0
+    movi    v22.16b, #0
+    movi    v23.16b, #0
+    movi    v24.16b, #0
+
+    .p2align 4
+L_shk128x2_blk:
+    bl      L_keccak_f1600_x2_core
+    STORE_X2_PAIR v0,  v1,  x3, x4
+    STORE_X2_PAIR v2,  v3,  x3, x4
+    STORE_X2_PAIR v4,  v5,  x3, x4
+    STORE_X2_PAIR v6,  v7,  x3, x4
+    STORE_X2_PAIR v8,  v9,  x3, x4
+    STORE_X2_PAIR v10, v11, x3, x4
+    STORE_X2_PAIR v12, v13, x3, x4
+    STORE_X2_PAIR v14, v15, x3, x4
+    STORE_X2_PAIR v16, v17, x3, x4
+    STORE_X2_PAIR v18, v19, x3, x4
+    str     d20, [x3], #8
+    ext     v25.16b, v20.16b, v20.16b, #8
+    str     d25, [x4], #8
+    subs    w6, w6, #1
+    b.ne    L_shk128x2_blk
+
+    cbz     x5, L_shk128x2_done
+    mov     x8, x5
+    st1     {v0.2d,  v1.2d,  v2.2d,  v3.2d},  [x8], #64
+    st1     {v4.2d,  v5.2d,  v6.2d,  v7.2d},  [x8], #64
+    st1     {v8.2d,  v9.2d,  v10.2d, v11.2d}, [x8], #64
+    st1     {v12.2d, v13.2d, v14.2d, v15.2d}, [x8], #64
+    st1     {v16.2d, v17.2d, v18.2d, v19.2d}, [x8], #64
+    st1     {v20.2d, v21.2d, v22.2d, v23.2d}, [x8], #64
+    st1     {v24.2d}, [x8]
+
+L_shk128x2_done:
+    ldp     d14, d15, [sp, #64]
+    ldp     d12, d13, [sp, #48]
+    ldp     d10, d11, [sp, #32]
+    ldp     d8,  d9,  [sp, #16]
+    ldp     x29, x30, [sp], #80
+L_shk128x2_ret:
+    ret
+
+// -----------------------------------------------------------------------------
+// void fsus_shake128_x1_nblocks_arm64(
+//     const uint8_t rho[32], uint16_t ij, uint8_t* out, uint64_t state_out[25], uint32_t nblocks)
+//   Register-resident 1-way SHAKE128(rho || lo(ij) || hi(ij)) squeezing nblocks*168 bytes.
+// -----------------------------------------------------------------------------
+    .p2align 4
+    .globl SYM(fsus_shake128_x1_nblocks_arm64)
+SYM(fsus_shake128_x1_nblocks_arm64):
+    cbz     w4, L_shk128x1_ret
+
+    stp     x29, x30, [sp, #-80]!
+    stp     d8,  d9,  [sp, #16]
+    stp     d10, d11, [sp, #32]
+    stp     d12, d13, [sp, #48]
+    stp     d14, d15, [sp, #64]
+
+    ldp     d0, d1, [x0, #0]
+    ldp     d2, d3, [x0, #16]
+    and     x9, x1, #0xFFFF
+    movz    w10, #0x001F, lsl #16
+    orr     x9, x9, x10
+    fmov    d4, x9
+
+    movi    v5.16b,  #0
+    movi    v6.16b,  #0
+    movi    v7.16b,  #0
+    movi    v8.16b,  #0
+    movi    v9.16b,  #0
+    movi    v10.16b, #0
+    movi    v11.16b, #0
+    movi    v12.16b, #0
+    movi    v13.16b, #0
+    movi    v14.16b, #0
+    movi    v15.16b, #0
+    movi    v16.16b, #0
+    movi    v17.16b, #0
+    movi    v18.16b, #0
+    movi    v19.16b, #0
+    movz    x9, #0x8000, lsl #48
+    fmov    d20, x9
+    movi    v21.16b, #0
+    movi    v22.16b, #0
+    movi    v23.16b, #0
+    movi    v24.16b, #0
+
+    .p2align 4
+L_shk128x1_blk:
+    bl      L_keccak_f1600_x1_core
+    stp     d0,  d1,  [x2, #0]
+    stp     d2,  d3,  [x2, #16]
+    stp     d4,  d5,  [x2, #32]
+    stp     d6,  d7,  [x2, #48]
+    stp     d8,  d9,  [x2, #64]
+    stp     d10, d11, [x2, #80]
+    stp     d12, d13, [x2, #96]
+    stp     d14, d15, [x2, #112]
+    stp     d16, d17, [x2, #128]
+    stp     d18, d19, [x2, #144]
+    str     d20,      [x2, #160]
+    add     x2, x2, #168
+    subs    w4, w4, #1
+    b.ne    L_shk128x1_blk
+
+    cbz     x3, L_shk128x1_done
+    stp     d0,  d1,  [x3, #0]
+    stp     d2,  d3,  [x3, #16]
+    stp     d4,  d5,  [x3, #32]
+    stp     d6,  d7,  [x3, #48]
+    stp     d8,  d9,  [x3, #64]
+    stp     d10, d11, [x3, #80]
+    stp     d12, d13, [x3, #96]
+    stp     d14, d15, [x3, #112]
+    stp     d16, d17, [x3, #128]
+    stp     d18, d19, [x3, #144]
+    stp     d20, d21, [x3, #160]
+    stp     d22, d23, [x3, #176]
+    str     d24,      [x3, #192]
+
+L_shk128x1_done:
+    ldp     d14, d15, [sp, #64]
+    ldp     d12, d13, [sp, #48]
+    ldp     d10, d11, [sp, #32]
+    ldp     d8,  d9,  [sp, #16]
+    ldp     x29, x30, [sp], #80
+L_shk128x1_ret:
     ret
 
 #if defined(__APPLE__)

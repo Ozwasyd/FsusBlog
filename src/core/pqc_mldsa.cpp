@@ -6,6 +6,13 @@ module;
 #if defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
 #endif
+#if defined(__aarch64__) && !defined(__ARM_FEATURE_SHA3)
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#elif defined(__linux__)
+#include <sys/auxv.h>
+#endif
+#endif
 
 module fsus.pqc;
 
@@ -18,16 +25,54 @@ import fsus.drbg;
 extern "C" void fsus_mldsa_ntt_arm64(std::int32_t a[256], const std::int32_t* zetas, const std::int32_t* zetas_qinv) noexcept;
 extern "C" void fsus_mldsa_invntt_arm64(std::int32_t a[256], const std::int32_t* inv_zetas, const std::int32_t* inv_zetas_qinv) noexcept;
 extern "C" void fsus_mldsa_pointwise_acc_arm64(std::int32_t r[256], const std::int32_t a[256], const std::int32_t b[256], int acc) noexcept;
+extern "C" void fsus_mldsa_polyvec_dot5_arm64(std::int32_t r[256], const std::int32_t a[5][256], const std::int32_t b[5][256]) noexcept;
+extern "C" void fsus_mldsa_polyvec_dot5_sub_arm64(
+    std::int32_t r[256], const std::int32_t a[5][256], const std::int32_t b[5][256],
+    const std::int32_t c[256], const std::int32_t t1[256]) noexcept;
+extern "C" void fsus_shake256_x2_mask640_arm64(
+    const std::uint8_t rho_pp[64], std::uint16_t kappa0, std::uint16_t kappa1,
+    std::uint8_t out0[640], std::uint8_t out1[640]) noexcept;
+extern "C" void fsus_shake256_x1_mask640_arm64(
+    const std::uint8_t rho_pp[64], std::uint16_t kappa, std::uint8_t out[640]) noexcept;
+extern "C" void fsus_shake128_x2_nblocks_arm64(
+    const std::uint8_t rho[32], std::uint16_t ij0, std::uint16_t ij1,
+    std::uint8_t* out0, std::uint8_t* out1, std::uint64_t state_out[50], std::uint32_t nblocks) noexcept;
+extern "C" void fsus_keccak_f1600_x2_arm64(std::uint64_t state_x2[50]) noexcept;
 #endif
 #if defined(__x86_64__) && defined(__AVX2__)
 extern "C" void fsus_mldsa_ntt_avx2(std::int32_t a[256], const std::int32_t* zetas) noexcept;
 extern "C" void fsus_mldsa_invntt_avx2(std::int32_t a[256], const std::int32_t* inv_zetas) noexcept;
 extern "C" void fsus_mldsa_pointwise_acc_avx2(std::int32_t r[256], const std::int32_t a[256], const std::int32_t b[256], int acc) noexcept;
+extern "C" void fsus_mldsa_polyvec_dot5_avx2(std::int32_t r[256], const std::int32_t a[5][256], const std::int32_t b[5][256]) noexcept;
+extern "C" void fsus_mldsa_polyvec_dot5_sub_avx2(
+    std::int32_t r[256], const std::int32_t a[5][256], const std::int32_t b[5][256],
+    const std::int32_t c[256], const std::int32_t t1[256]) noexcept;
 #endif
 
 namespace fsus::pqc {
 
 namespace {
+
+#if defined(__aarch64__) && !defined(__ARM_FEATURE_SHA3)
+[[nodiscard]] bool dsa_arm64_has_sha3() noexcept {
+    static const bool supported = []() noexcept -> bool {
+#if defined(__APPLE__)
+        int val = 0;
+        std::size_t len = sizeof(val);
+        if (::sysctlbyname("hw.optional.arm.FEAT_SHA3", &val, &len, nullptr, 0) == 0 && val != 0) return true;
+        val = 0; len = sizeof(val);
+        if (::sysctlbyname("hw.optional.armv8_2_sha3", &val, &len, nullptr, 0) == 0 && val != 0) return true;
+        return false;
+#elif defined(__linux__)
+        constexpr unsigned long kHwcapSha3 = 1UL << 17;
+        return (::getauxval(AT_HWCAP) & kHwcapSha3) != 0;
+#else
+        return false;
+#endif
+    }();
+    return supported;
+}
+#endif
 
 // FIPS 204 ML-DSA-65 exact parameters
 constexpr std::int32_t  kDsaQ       = 8380417;
@@ -164,6 +209,45 @@ void dsa_poly_pointwise_acc(std::int32_t r[256], const std::int32_t a[256], cons
 #endif
 }
 
+// Fused 5-way lazy 64-bit dot product: r = mont_reduce(sum_{j=0..4} a_row[j] * b_vec[j]), output in (-q, q)!
+void dsa_polyvec_dot5(std::int32_t r[256], const std::int32_t a_row[5][256], const std::int32_t b_vec[5][256]) noexcept {
+#if defined(__aarch64__)
+    fsus_mldsa_polyvec_dot5_arm64(r, a_row, b_vec);
+#elif defined(__x86_64__) && defined(__AVX2__)
+    fsus_mldsa_polyvec_dot5_avx2(r, a_row, b_vec);
+#else
+    for (int i = 0; i < 256; ++i) {
+        std::int64_t acc = static_cast<std::int64_t>(a_row[0][i]) * b_vec[0][i] +
+                           static_cast<std::int64_t>(a_row[1][i]) * b_vec[1][i] +
+                           static_cast<std::int64_t>(a_row[2][i]) * b_vec[2][i] +
+                           static_cast<std::int64_t>(a_row[3][i]) * b_vec[3][i] +
+                           static_cast<std::int64_t>(a_row[4][i]) * b_vec[4][i];
+        r[i] = dsa_mont_reduce(acc);
+    }
+#endif
+}
+
+// Fused 6-term verify row: r = mont_reduce(sum_{j=0..4} a_row[j] * b_vec[j] - c * t1), output in (-q, q)!
+void dsa_polyvec_dot5_sub(
+    std::int32_t r[256], const std::int32_t a_row[5][256], const std::int32_t b_vec[5][256],
+    const std::int32_t c[256], const std::int32_t t1[256]) noexcept {
+#if defined(__aarch64__)
+    fsus_mldsa_polyvec_dot5_sub_arm64(r, a_row, b_vec, c, t1);
+#elif defined(__x86_64__) && defined(__AVX2__)
+    fsus_mldsa_polyvec_dot5_sub_avx2(r, a_row, b_vec, c, t1);
+#else
+    for (int i = 0; i < 256; ++i) {
+        std::int64_t acc = static_cast<std::int64_t>(a_row[0][i]) * b_vec[0][i] +
+                           static_cast<std::int64_t>(a_row[1][i]) * b_vec[1][i] +
+                           static_cast<std::int64_t>(a_row[2][i]) * b_vec[2][i] +
+                           static_cast<std::int64_t>(a_row[3][i]) * b_vec[3][i] +
+                           static_cast<std::int64_t>(a_row[4][i]) * b_vec[4][i] -
+                           static_cast<std::int64_t>(c[i]) * t1[i];
+        r[i] = dsa_mont_reduce(acc);
+    }
+#endif
+}
+
 void dsa_poly_reduce(std::int32_t a[256]) noexcept {
 #if defined(__aarch64__) || defined(__ARM_NEON)
     const int32x4_t vq = vdupq_n_s32(kDsaQ);
@@ -241,43 +325,46 @@ inline void dsa_decompose(std::int32_t a_canon, std::int32_t& a1, std::int32_t& 
 #endif
 }
 
-// Vectorized constant-time freeze + Decompose + pack_w1 across 256 coefficients!
+// Vectorized constant-time freeze (from invNTT output strictly in (-q, q)) + Decompose + pack_w1 across 256 coeffs!
 void dsa_freeze_decompose_pack_w1(
     const std::int32_t w[256],
     std::int32_t w1[256],
     std::int32_t w0[256],
     std::uint8_t* out_w1_128) noexcept {
 #if defined(__aarch64__) || defined(__ARM_NEON)
+    static constexpr std::uint8_t kPack4[8] = {0, 4, 8, 12, 0, 0, 0, 0};
+    const uint8x8_t vpack4 = vld1_u8(kPack4);
     const int32x4_t vq = vdupq_n_s32(kDsaQ);
-    const int32x4_t vhalf = vdupq_n_s32(1 << 22);
     const int32x4_t v127 = vdupq_n_s32(127);
     const int32x4_t v1025 = vdupq_n_s32(1025);
     const int32x4_t v2p21 = vdupq_n_s32(1 << 21);
     const int32x4_t v15 = vdupq_n_s32(15);
     const int32x4_t v2g2 = vdupq_n_s32(2 * kDsaGamma2);
     const int32x4_t vqhalf = vdupq_n_s32((kDsaQ - 1) / 2);
-    for (int i = 0; i < 256; i += 4) {
-        // dsa_freeze
-        int32x4_t v = vld1q_s32(w + i);
-        int32x4_t t = vshrq_n_s32(vaddq_s32(v, vhalf), 23);
-        int32x4_t r = vmlsq_s32(v, t, vq);
-        r = vaddq_s32(r, vandq_s32(vshrq_n_s32(r, 31), vq));
-        r = vsubq_s32(r, vq);
-        r = vaddq_s32(r, vandq_s32(vshrq_n_s32(r, 31), vq));
-        // dsa_decompose
-        int32x4_t h = vshrq_n_s32(vaddq_s32(r, v127), 7);
-        h = vshrq_n_s32(vmlaq_s32(v2p21, h, v1025), 22);
-        h = vandq_s32(h, v15);
-        int32x4_t lo = vmlsq_s32(r, h, v2g2);
-        lo = vsubq_s32(lo, vandq_s32(vshrq_n_s32(vsubq_s32(vqhalf, lo), 31), vq));
-        vst1q_s32(w1 + i, h);
-        vst1q_s32(w0 + i, lo);
-        const std::uint32_t h0 = static_cast<std::uint32_t>(vgetq_lane_s32(h, 0));
-        const std::uint32_t h1 = static_cast<std::uint32_t>(vgetq_lane_s32(h, 1));
-        const std::uint32_t h2 = static_cast<std::uint32_t>(vgetq_lane_s32(h, 2));
-        const std::uint32_t h3 = static_cast<std::uint32_t>(vgetq_lane_s32(h, 3));
-        out_w1_128[(i >> 1) + 0] = static_cast<std::uint8_t>(h0 | (h1 << 4));
-        out_w1_128[(i >> 1) + 1] = static_cast<std::uint8_t>(h2 | (h3 << 4));
+    for (int i = 0; i < 256; i += 8) {
+        const int32x4_t v0 = vld1q_s32(w + i);
+        const int32x4_t v1 = vld1q_s32(w + i + 4);
+        // InvNTT output satisfies |w| < 0.51q < q, so one conditional +q maps (-q, q) -> [0, q-1]!
+        const int32x4_t r0 = vaddq_s32(v0, vandq_s32(vshrq_n_s32(v0, 31), vq));
+        const int32x4_t r1 = vaddq_s32(v1, vandq_s32(vshrq_n_s32(v1, 31), vq));
+        int32x4_t h0 = vshrq_n_s32(vaddq_s32(r0, v127), 7);
+        int32x4_t h1 = vshrq_n_s32(vaddq_s32(r1, v127), 7);
+        h0 = vandq_s32(vshrq_n_s32(vmlaq_s32(v2p21, h0, v1025), 22), v15);
+        h1 = vandq_s32(vshrq_n_s32(vmlaq_s32(v2p21, h1, v1025), 22), v15);
+        int32x4_t lo0 = vmlsq_s32(r0, h0, v2g2);
+        int32x4_t lo1 = vmlsq_s32(r1, h1, v2g2);
+        lo0 = vsubq_s32(lo0, vandq_s32(vshrq_n_s32(vsubq_s32(vqhalf, lo0), 31), vq));
+        lo1 = vsubq_s32(lo1, vandq_s32(vshrq_n_s32(vsubq_s32(vqhalf, lo1), 31), vq));
+        vst1q_s32(w1 + i, h0);
+        vst1q_s32(w1 + i + 4, h1);
+        vst1q_s32(w0 + i, lo0);
+        vst1q_s32(w0 + i + 4, lo1);
+        const uint32x4_t even = vuzp1q_u32(vreinterpretq_u32_s32(h0), vreinterpretq_u32_s32(h1));
+        const uint32x4_t odd  = vuzp2q_u32(vreinterpretq_u32_s32(h0), vreinterpretq_u32_s32(h1));
+        const uint32x4_t nib  = vorrq_u32(even, vshlq_n_u32(odd, 4));
+        const uint8x8_t packed = vqtbl1_u8(vreinterpretq_u8_u32(nib), vpack4);
+        const std::uint32_t w4 = vget_lane_u32(vreinterpret_u32_u8(packed), 0);
+        std::memcpy(out_w1_128 + (i >> 1), &w4, 4);
     }
 #elif (defined(__x86_64__) || defined(_M_X64)) && defined(__AVX2__)
     const __m256i vq = _mm256_set1_epi32(kDsaQ);
@@ -319,14 +406,15 @@ void dsa_freeze_decompose_pack_w1(
 #endif
 }
 
-// Vectorized verify path: fuse freeze + use_hint + pack_w1 across 256 coefficients!
+// Vectorized verify path: fuse freeze (from invNTT in (-q, q)) + use_hint + pack_w1 across 256 coeffs!
 void dsa_freeze_use_hint_pack_w1(
     const std::int32_t w[256],
     const std::uint8_t hints[256],
     std::uint8_t* out_w1_128) noexcept {
 #if defined(__aarch64__) || defined(__ARM_NEON)
+    static constexpr std::uint8_t kPack4[8] = {0, 4, 8, 12, 0, 0, 0, 0};
+    const uint8x8_t vpack4 = vld1_u8(kPack4);
     const int32x4_t vq = vdupq_n_s32(kDsaQ);
-    const int32x4_t vhalf = vdupq_n_s32(1 << 22);
     const int32x4_t v127 = vdupq_n_s32(127);
     const int32x4_t v1025 = vdupq_n_s32(1025);
     const int32x4_t v2p21 = vdupq_n_s32(1 << 21);
@@ -336,35 +424,30 @@ void dsa_freeze_use_hint_pack_w1(
     const int32x4_t vzero = vdupq_n_s32(0);
     const int32x4_t vone = vdupq_n_s32(1);
     const int32x4_t vmone = vdupq_n_s32(-1);
-    for (int i = 0; i < 256; i += 4) {
-        int32x4_t v = vld1q_s32(w + i);
-        int32x4_t t = vshrq_n_s32(vaddq_s32(v, vhalf), 23);
-        int32x4_t r = vmlsq_s32(v, t, vq);
-        r = vaddq_s32(r, vandq_s32(vshrq_n_s32(r, 31), vq));
-        r = vsubq_s32(r, vq);
-        r = vaddq_s32(r, vandq_s32(vshrq_n_s32(r, 31), vq));
-        int32x4_t h = vshrq_n_s32(vaddq_s32(r, v127), 7);
-        h = vshrq_n_s32(vmlaq_s32(v2p21, h, v1025), 22);
-        h = vandq_s32(h, v15);
-        int32x4_t lo = vmlsq_s32(r, h, v2g2);
-        lo = vsubq_s32(lo, vandq_s32(vshrq_n_s32(vsubq_s32(vqhalf, lo), 31), vq));
-        const int32x4_t hv = {
-            static_cast<std::int32_t>(hints[i + 0]),
-            static_cast<std::int32_t>(hints[i + 1]),
-            static_cast<std::int32_t>(hints[i + 2]),
-            static_cast<std::int32_t>(hints[i + 3]),
-        };
-        const uint32x4_t hmask = vtstq_s32(hv, vone);
-        const uint32x4_t pos_mask = vcgtq_s32(lo, vzero);
-        const int32x4_t delta = vbslq_s32(pos_mask, vone, vmone);
-        const int32x4_t adj = vandq_s32(vaddq_s32(h, delta), v15);
-        const int32x4_t res = vbslq_s32(hmask, adj, h);
-        const std::uint32_t h0 = static_cast<std::uint32_t>(vgetq_lane_s32(res, 0));
-        const std::uint32_t h1 = static_cast<std::uint32_t>(vgetq_lane_s32(res, 1));
-        const std::uint32_t h2 = static_cast<std::uint32_t>(vgetq_lane_s32(res, 2));
-        const std::uint32_t h3 = static_cast<std::uint32_t>(vgetq_lane_s32(res, 3));
-        out_w1_128[(i >> 1) + 0] = static_cast<std::uint8_t>(h0 | (h1 << 4));
-        out_w1_128[(i >> 1) + 1] = static_cast<std::uint8_t>(h2 | (h3 << 4));
+    for (int i = 0; i < 256; i += 8) {
+        const int32x4_t v0 = vld1q_s32(w + i);
+        const int32x4_t v1 = vld1q_s32(w + i + 4);
+        const int32x4_t r0 = vaddq_s32(v0, vandq_s32(vshrq_n_s32(v0, 31), vq));
+        const int32x4_t r1 = vaddq_s32(v1, vandq_s32(vshrq_n_s32(v1, 31), vq));
+        int32x4_t h0 = vandq_s32(vshrq_n_s32(vmlaq_s32(v2p21, vshrq_n_s32(vaddq_s32(r0, v127), 7), v1025), 22), v15);
+        int32x4_t h1 = vandq_s32(vshrq_n_s32(vmlaq_s32(v2p21, vshrq_n_s32(vaddq_s32(r1, v127), 7), v1025), 22), v15);
+        int32x4_t lo0 = vmlsq_s32(r0, h0, v2g2);
+        int32x4_t lo1 = vmlsq_s32(r1, h1, v2g2);
+        lo0 = vsubq_s32(lo0, vandq_s32(vshrq_n_s32(vsubq_s32(vqhalf, lo0), 31), vq));
+        lo1 = vsubq_s32(lo1, vandq_s32(vshrq_n_s32(vsubq_s32(vqhalf, lo1), 31), vq));
+        const uint16x8_t h16 = vmovl_u8(vld1_u8(hints + i));
+        const uint32x4_t hm0 = vtstq_s32(vreinterpretq_s32_u32(vmovl_u16(vget_low_u16(h16))), vone);
+        const uint32x4_t hm1 = vtstq_s32(vreinterpretq_s32_u32(vmovl_u16(vget_high_u16(h16))), vone);
+        const int32x4_t d0 = vbslq_s32(vcgtq_s32(lo0, vzero), vone, vmone);
+        const int32x4_t d1 = vbslq_s32(vcgtq_s32(lo1, vzero), vone, vmone);
+        const int32x4_t res0 = vbslq_s32(hm0, vandq_s32(vaddq_s32(h0, d0), v15), h0);
+        const int32x4_t res1 = vbslq_s32(hm1, vandq_s32(vaddq_s32(h1, d1), v15), h1);
+        const uint32x4_t even = vuzp1q_u32(vreinterpretq_u32_s32(res0), vreinterpretq_u32_s32(res1));
+        const uint32x4_t odd  = vuzp2q_u32(vreinterpretq_u32_s32(res0), vreinterpretq_u32_s32(res1));
+        const uint32x4_t nib  = vorrq_u32(even, vshlq_n_u32(odd, 4));
+        const uint8x8_t packed = vqtbl1_u8(vreinterpretq_u8_u32(nib), vpack4);
+        const std::uint32_t w4 = vget_lane_u32(vreinterpret_u32_u8(packed), 0);
+        std::memcpy(out_w1_128 + (i >> 1), &w4, 4);
     }
 #else
     for (int n = 0; n < 128; ++n) {
@@ -438,7 +521,8 @@ std::size_t dsa_rej_uniform(std::int32_t* dst, std::size_t filled, const std::ui
     return filled;
 }
 
-// Batched 4-way matrix A expansion (6x5 = 30 entries -> 7*4 + 2!)
+// Batched matrix A expansion (6x5 = 30 entries).
+// On ARM64 FEAT_SHA3, pairs all 30 entries into 15 register-resident 5-block SHAKE128 x2 bursts!
 void dsa_expand_matrix_a(std::span<const std::uint8_t, 32> rho, std::int32_t a_hat[6][5][256]) noexcept {
     std::array<std::pair<std::uint8_t, std::uint8_t>, 30> coords{};
     std::size_t idx = 0;
@@ -447,6 +531,36 @@ void dsa_expand_matrix_a(std::span<const std::uint8_t, 32> rho, std::int32_t a_h
             coords[idx++] = {r, s};
         }
     }
+
+#if defined(__aarch64__)
+#if !defined(__ARM_FEATURE_SHA3)
+    if (dsa_arm64_has_sha3())
+#endif
+    {
+        for (std::size_t base = 0; base < 30; base += 2) {
+            const auto [r0, s0] = coords[base + 0];
+            const auto [r1, s1] = coords[base + 1];
+            const std::uint16_t ij0 = static_cast<std::uint16_t>(s0 | (static_cast<std::uint16_t>(r0) << 8));
+            const std::uint16_t ij1 = static_cast<std::uint16_t>(s1 | (static_cast<std::uint16_t>(r1) << 8));
+            alignas(16) std::uint8_t b0[840], b1[840];
+            alignas(64) std::uint64_t st2[50];
+            fsus_shake128_x2_nblocks_arm64(rho.data(), ij0, ij1, b0, b1, st2, 5);
+            std::size_t c0 = dsa_rej_uniform(a_hat[r0][s0], 0, b0, 840);
+            std::size_t c1 = dsa_rej_uniform(a_hat[r1][s1], 0, b1, 840);
+            while (c0 < 256 || c1 < 256) [[unlikely]] {
+                fsus_keccak_f1600_x2_arm64(st2);
+                alignas(16) std::uint8_t e0[168], e1[168];
+                for (std::size_t w = 0; w < 21; ++w) {
+                    write_u64_le(e0 + w * 8, st2[2 * w + 0]);
+                    write_u64_le(e1 + w * 8, st2[2 * w + 1]);
+                }
+                if (c0 < 256) c0 = dsa_rej_uniform(a_hat[r0][s0], c0, e0, 168);
+                if (c1 < 256) c1 = dsa_rej_uniform(a_hat[r1][s1], c1, e1, 168);
+            }
+        }
+        return;
+    }
+#endif
 
     for (std::size_t base = 0; base < 28; base += 4) {
         std::array<std::array<std::uint8_t, 34>, 4> seeds{};
@@ -627,6 +741,28 @@ void dsa_pack_z20(std::uint8_t* out640, const std::int32_t p[256]) noexcept {
 }
 
 void dsa_unpack_z20(std::int32_t p[256], const std::uint8_t* in640) noexcept {
+#if defined(__aarch64__)
+    static constexpr std::uint8_t kIdx[16] = {
+        0, 1, 2, 255,  2, 3, 4, 255,  5, 6, 7, 255,  7, 8, 9, 255
+    };
+    static constexpr std::int32_t kShift[4] = {0, -4, 0, -4};
+    const uint8x16_t vidx = vld1q_u8(kIdx);
+    const int32x4_t vshift = vld1q_s32(kShift);
+    const uint32x4_t vmask = vdupq_n_u32(0xFFFFFu);
+    const int32x4_t vgamma1 = vdupq_n_s32(kDsaGamma1);
+    for (std::size_t i = 0; i < 63; ++i) {
+        const uint8x16_t raw = vld1q_u8(in640 + 10 * i);
+        const uint32x4_t u = vandq_u32(vshlq_u32(vreinterpretq_u32_u8(vqtbl1q_u8(raw, vidx)), vshift), vmask);
+        vst1q_s32(p + 4 * i, vsubq_s32(vgamma1, vreinterpretq_s32_u32(u)));
+    }
+    for (std::size_t i = 126; i < 128; ++i) {
+        const std::uint8_t* s = in640 + 5 * i;
+        const std::uint32_t t0 = (static_cast<std::uint32_t>(s[0]) | (static_cast<std::uint32_t>(s[1]) << 8) | (static_cast<std::uint32_t>(s[2]) << 16)) & 0xFFFFFu;
+        const std::uint32_t t1 = ((static_cast<std::uint32_t>(s[2]) >> 4) | (static_cast<std::uint32_t>(s[3]) << 4) | (static_cast<std::uint32_t>(s[4]) << 12)) & 0xFFFFFu;
+        p[2 * i + 0] = kDsaGamma1 - static_cast<std::int32_t>(t0);
+        p[2 * i + 1] = kDsaGamma1 - static_cast<std::int32_t>(t1);
+    }
+#else
     for (std::size_t i = 0; i < 128; ++i) {
         const std::uint8_t* s = in640 + 5 * i;
         const std::uint32_t t0 = (static_cast<std::uint32_t>(s[0]) | (static_cast<std::uint32_t>(s[1]) << 8) | (static_cast<std::uint32_t>(s[2]) << 16)) & 0xFFFFFu;
@@ -634,6 +770,74 @@ void dsa_unpack_z20(std::int32_t p[256], const std::uint8_t* in640) noexcept {
         p[2 * i + 0] = kDsaGamma1 - static_cast<std::int32_t>(t0);
         p[2 * i + 1] = kDsaGamma1 - static_cast<std::int32_t>(t1);
     }
+#endif
+}
+
+// Vectorized constant-time MakeHint across 256 coeffs; returns hint count!
+[[nodiscard]] std::size_t dsa_poly_make_hint(
+    std::uint8_t out_hints[256],
+    const std::int32_t r0_poly[256],
+    const std::int32_t ct0_poly[256],
+    const std::int32_t w1_poly[256]) noexcept {
+#if defined(__aarch64__) || defined(__ARM_NEON)
+    static constexpr std::uint8_t kPack4[8] = {0, 4, 8, 12, 0, 0, 0, 0};
+    const uint8x8_t vpack4 = vld1_u8(kPack4);
+    const int32x4_t vg2 = vdupq_n_s32(kDsaGamma2);
+    const int32x4_t vng2 = vdupq_n_s32(-kDsaGamma2);
+    const int32x4_t vzero = vdupq_n_s32(0);
+    uint32x4_t vweight = vdupq_n_u32(0);
+    for (int n = 0; n < 256; n += 4) {
+        const int32x4_t v = vaddq_s32(vld1q_s32(r0_poly + n), vld1q_s32(ct0_poly + n));
+        const int32x4_t w1 = vld1q_s32(w1_poly + n);
+        const uint32x4_t hi_out = vcgtq_s32(v, vg2);
+        const uint32x4_t lo_out = vcltq_s32(v, vng2);
+        const uint32x4_t eq_neg = vandq_u32(vceqq_s32(v, vng2), vmvnq_u32(vceqq_s32(w1, vzero)));
+        const uint32x4_t hb = vshrq_n_u32(vorrq_u32(vorrq_u32(hi_out, lo_out), eq_neg), 31);
+        vweight = vaddq_u32(vweight, hb);
+        const uint8x8_t packed = vqtbl1_u8(vreinterpretq_u8_u32(hb), vpack4);
+        const std::uint32_t w4 = vget_lane_u32(vreinterpret_u32_u8(packed), 0);
+        std::memcpy(out_hints + n, &w4, 4);
+    }
+    return static_cast<std::size_t>(vaddvq_u32(vweight));
+#elif (defined(__x86_64__) || defined(_M_X64)) && defined(__AVX2__)
+    const __m256i vg2 = _mm256_set1_epi32(kDsaGamma2);
+    const __m256i vng2 = _mm256_set1_epi32(-kDsaGamma2);
+    const __m256i vzero = _mm256_setzero_si256();
+    const __m256i vone = _mm256_set1_epi32(1);
+    std::size_t weight = 0;
+    alignas(32) std::uint32_t tmp[8];
+    for (int n = 0; n < 256; n += 8) {
+        const __m256i v = _mm256_add_epi32(
+            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(r0_poly + n)),
+            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ct0_poly + n)));
+        const __m256i w1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(w1_poly + n));
+        const __m256i hi_out = _mm256_cmpgt_epi32(v, vg2);
+        const __m256i lo_out = _mm256_cmpgt_epi32(vng2, v);
+        const __m256i eq_neg = _mm256_andnot_si256(_mm256_cmpeq_epi32(w1, vzero), _mm256_cmpeq_epi32(v, vng2));
+        const __m256i hb = _mm256_and_si256(_mm256_or_si256(_mm256_or_si256(hi_out, lo_out), eq_neg), vone);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(tmp), hb);
+        for (int k = 0; k < 8; ++k) {
+            out_hints[n + k] = static_cast<std::uint8_t>(tmp[k]);
+            weight += tmp[k];
+        }
+    }
+    return weight;
+#else
+    std::size_t weight = 0;
+    for (int n = 0; n < 256; ++n) {
+        const std::int32_t v = r0_poly[n] + ct0_poly[n];
+        constexpr std::uint32_t kBias = 1u << 25;
+        const std::uint32_t vu = static_cast<std::uint32_t>(v) + kBias;
+        const std::uint32_t hi_out = sec::ct_lt_u32(kBias + static_cast<std::uint32_t>(kDsaGamma2), vu);
+        const std::uint32_t lo_out = sec::ct_lt_u32(vu, kBias - static_cast<std::uint32_t>(kDsaGamma2));
+        const std::uint32_t eq_neg = sec::ct_eq_u32(static_cast<std::uint32_t>(v), static_cast<std::uint32_t>(-kDsaGamma2)) &
+                                     sec::ct_is_nonzero_u32(static_cast<std::uint32_t>(w1_poly[n]));
+        const std::uint8_t hb = static_cast<std::uint8_t>((hi_out | lo_out | eq_neg) & 1u);
+        out_hints[n] = hb;
+        weight += hb;
+    }
+    return weight;
+#endif
 }
 
 // 4-bit packing for w1 (coeffs in [0, 15], 128 bytes per poly -> 768 bytes for k=6)
@@ -643,11 +847,30 @@ void dsa_unpack_z20(std::int32_t p[256], const std::uint8_t* in640) noexcept {
     }
 }
 
-// Batched 4-way + 1-way ExpandMask for l=5 (gamma1 = 2^19, 640 bytes/poly)
+// Batched ExpandMask for l=5 (gamma1 = 2^19, 640 bytes/poly)
 void dsa_expand_mask_l5(
     std::span<const std::uint8_t, 64> rho_pp,
     std::uint16_t kappa,
     std::int32_t y[5][256]) noexcept {
+#if defined(__aarch64__)
+#if !defined(__ARM_FEATURE_SHA3)
+    if (dsa_arm64_has_sha3())
+#endif
+    {
+        alignas(16) std::uint8_t b0[640], b1[640];
+        fsus_shake256_x2_mask640_arm64(rho_pp.data(), static_cast<std::uint16_t>(kappa + 0), static_cast<std::uint16_t>(kappa + 1), b0, b1);
+        dsa_unpack_z20(y[0], b0);
+        dsa_unpack_z20(y[1], b1);
+        fsus_shake256_x2_mask640_arm64(rho_pp.data(), static_cast<std::uint16_t>(kappa + 2), static_cast<std::uint16_t>(kappa + 3), b0, b1);
+        dsa_unpack_z20(y[2], b0);
+        dsa_unpack_z20(y[3], b1);
+        fsus_shake256_x1_mask640_arm64(rho_pp.data(), static_cast<std::uint16_t>(kappa + 4), b0);
+        dsa_unpack_z20(y[4], b0);
+        sec::secure_zero(b0, sizeof(b0));
+        sec::secure_zero(b1, sizeof(b1));
+        return;
+    }
+#endif
     std::array<std::array<std::uint8_t, 66>, 4> seeds{};
     for (std::size_t w = 0; w < 4; ++w) {
         std::memcpy(seeds[w].data(), rho_pp.data(), 64);
@@ -811,11 +1034,7 @@ MlDsa65KeyPair ml_dsa_65_keygen_internal(std::span<const std::uint8_t, 32> xi) n
     // t = NTT^-1(A_hat * s1_hat) + s2, then Power2Round -> (t1, t0)
     alignas(64) std::int32_t t[6][256], t1[6][256], t0[6][256];
     for (std::size_t i = 0; i < kDsaK; ++i) {
-        dsa_poly_pointwise_acc(t[i], a_hat[i][0], s1_hat[0], false);
-        for (std::size_t j = 1; j < kDsaL; ++j) {
-            dsa_poly_pointwise_acc(t[i], a_hat[i][j], s1_hat[j], true);
-        }
-        dsa_poly_reduce(t[i]);
+        dsa_polyvec_dot5(t[i], a_hat[i], s1_hat);
         dsa_poly_invntt(t[i]);
         for (int n = 0; n < 256; ++n) {
             const std::int32_t canon = dsa_freeze(t[i][n] + s2[i][n]);
@@ -917,11 +1136,7 @@ bool MlDsa65SigningContext::init_from_sk(std::span<const std::uint8_t, kMlDsa65S
     alignas(64) std::int32_t t_poly[256], t1_poly[256];
     std::memcpy(pk_.data(), rho.data(), 32);
     for (std::size_t i = 0; i < kDsaK; ++i) {
-        dsa_poly_pointwise_acc(t_poly, a_hat_[i][0], s1_hat_[0], false);
-        for (std::size_t j = 1; j < kDsaL; ++j) {
-            dsa_poly_pointwise_acc(t_poly, a_hat_[i][j], s1_hat_[j], true);
-        }
-        dsa_poly_reduce(t_poly);
+        dsa_polyvec_dot5(t_poly, a_hat_[i], s1_hat_);
         dsa_poly_invntt(t_poly);
         for (int n = 0; n < 256; ++n) {
             const std::int32_t canon = dsa_freeze(t_poly[n] + s2_hat_[i][n]);
@@ -992,13 +1207,9 @@ bool MlDsa65SigningContext::sign_internal(
         std::memcpy(y_hat, y, sizeof(y));
         for (std::size_t j = 0; j < kDsaL; ++j) dsa_poly_ntt(y_hat[j]);
 
-        // w = NTT^-1(A_hat * y_hat)
+        // w = NTT^-1(A_hat * y_hat) via fused 5-way lazy 64-bit dot product!
         for (std::size_t i = 0; i < kDsaK; ++i) {
-            dsa_poly_pointwise_acc(w[i], a_hat_[i][0], y_hat[0], false);
-            for (std::size_t j = 1; j < kDsaL; ++j) {
-                dsa_poly_pointwise_acc(w[i], a_hat_[i][j], y_hat[j], true);
-            }
-            dsa_poly_reduce(w[i]);
+            dsa_polyvec_dot5(w[i], a_hat_[i], y_hat);
             dsa_poly_invntt(w[i]);
             dsa_freeze_decompose_pack_w1(w[i], w1[i], w0[i], w1_packed + i * 128);
         }
@@ -1047,24 +1258,7 @@ bool MlDsa65SigningContext::sign_internal(
                 reject = true;
                 break;
             }
-            for (int n = 0; n < 256; ++n) {
-                // MakeHint(-ct0, w - cs2 + ct0) == (h_poly + ct0 exceeds (-gamma2, gamma2])
-                const std::int32_t r0 = h_poly[i][n];
-                const std::int32_t v = r0 + ct0[i][n];
-                // FIPS 204 Alg 39 MakeHint: returns 1 iff HighBits(r + z) != HighBits(r),
-                // equivalently v > gamma2 || v < -gamma2 || (v == -gamma2 && w1 != 0)
-                // Compute directly via Decompose on canonical (w - cs2 + ct0):
-                // Notice w - cs2 = w1*2*g2 + r0 (mod q), so w - cs2 + ct0 = w1*2*g2 + v (mod q)
-                constexpr std::uint32_t kBias = 1u << 25;
-                const std::uint32_t vu = static_cast<std::uint32_t>(v) + kBias;
-                const std::uint32_t hi_out = sec::ct_lt_u32(kBias + static_cast<std::uint32_t>(kDsaGamma2), vu);
-                const std::uint32_t lo_out = sec::ct_lt_u32(vu, kBias - static_cast<std::uint32_t>(kDsaGamma2));
-                const std::uint32_t eq_neg = sec::ct_eq_u32(static_cast<std::uint32_t>(v), static_cast<std::uint32_t>(-kDsaGamma2)) &
-                                             sec::ct_is_nonzero_u32(static_cast<std::uint32_t>(w1[i][n]));
-                const std::uint8_t hb = static_cast<std::uint8_t>((hi_out | lo_out | eq_neg) & 1u);
-                hints[i][n] = hb;
-                hint_weight += hb;
-            }
+            hint_weight += dsa_poly_make_hint(hints[i], h_poly[i], ct0[i], w1[i]);
             if (hint_weight > kDsaOmega) {
                 reject = true;
                 break;
@@ -1121,12 +1315,9 @@ bool MlDsa65SigningContext::sign_hedged(
         dsa_compute_mu(tr_, msg, ctx, true, mu);
 
         std::uint8_t w1_packed[kDsaK * 128];
-        alignas(64) std::int32_t w_acc[256], ct1[256];
+        alignas(64) std::int32_t w_acc[256];
         for (std::size_t i = 0; i < kDsaK; ++i) {
-            dsa_poly_pointwise_acc(w_acc, a_hat_[i][0], z[0], false);
-            for (std::size_t j = 1; j < kDsaL; ++j) dsa_poly_pointwise_acc(w_acc, a_hat_[i][j], z[j], true);
-            dsa_poly_pointwise_acc(ct1, c_poly, t1_2d_hat_[i], false);
-            dsa_poly_sub_reduce(w_acc, w_acc, ct1);
+            dsa_polyvec_dot5_sub(w_acc, a_hat_[i], z, c_poly, t1_2d_hat_[i]);
             dsa_poly_invntt(w_acc);
             dsa_freeze_use_hint_pack_w1(w_acc, hints[i], w1_packed + i * 128);
         }
@@ -1182,14 +1373,9 @@ bool MlDsa65VerifyContext::verify(
     dsa_poly_ntt(c_poly);
 
     std::uint8_t w1_packed[kDsaK * 128];
-    alignas(64) std::int32_t w_acc[256], ct1[256];
+    alignas(64) std::int32_t w_acc[256];
     for (std::size_t i = 0; i < kDsaK; ++i) {
-        dsa_poly_pointwise_acc(w_acc, a_hat_[i][0], z[0], false);
-        for (std::size_t j = 1; j < kDsaL; ++j) {
-            dsa_poly_pointwise_acc(w_acc, a_hat_[i][j], z[j], true);
-        }
-        dsa_poly_pointwise_acc(ct1, c_poly, t1_2d_hat_[i], false);
-        dsa_poly_sub_reduce(w_acc, w_acc, ct1);
+        dsa_polyvec_dot5_sub(w_acc, a_hat_[i], z, c_poly, t1_2d_hat_[i]);
         dsa_poly_invntt(w_acc);
         dsa_freeze_use_hint_pack_w1(w_acc, hints[i], w1_packed + i * 128);
     }

@@ -143,6 +143,16 @@ public:
     void generate_ctr_be128_blocks(std::span<std::uint8_t, 16> v_inout, std::uint8_t* out_blocks, std::size_t nblocks) const noexcept;
     // Pipelined RFC 8452 AES-GCM-SIV little-endian 32-bit counter stream XOR (dst may alias src)
     void xor_ctr_le32(std::span<const std::uint8_t, 16> init_ctr, const std::uint8_t* src, std::uint8_t* dst, std::size_t len) const noexcept;
+    // Single-pass stitched hardware AES-CTR (LE32) decrypt + 8-way Karatsuba POLYVAL over decrypted plaintext.
+    // Returns true if executed on hardware crypto (updating s_inout across the entire payload including zero-padded tail);
+    // returns false on scalar-only builds so the caller falls back to separate xor_ctr_le32 + scalar POLYVAL.
+    [[nodiscard]] bool xor_ctr_le32_polyval(
+        std::span<const std::uint8_t, 16> init_ctr,
+        const std::uint8_t* src,
+        std::uint8_t* dst,
+        std::size_t len,
+        std::span<const std::uint8_t, 128> h_powers_1_to_8,
+        std::span<std::uint8_t, 16> s_inout) const noexcept;
 
     // Zero-allocation in-place/buffer-to-buffer AEAD seal & open (dst may alias src for in-place QUIC crypto)
     void seal(

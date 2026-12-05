@@ -215,13 +215,14 @@ struct PolyvalState {
                 hx[k] = vgetq_lane_p64(vreinterpretq_p64_u64(veorq_u64(hv, vextq_u64(hv, hv, 1))), 0);
             }
             while (off + 128 <= data.size()) {
-                const uint64x2_t u0 = vreinterpretq_u64_u8(veorq_u8(cur, vld1q_u8(data.data() + off + 0)));
-                const poly64x2_t p0 = vreinterpretq_p64_u64(u0);
-                const uint64x2_t x0 = veorq_u64(u0, vextq_u64(u0, u0, 1));
-                poly128_t lo  = vmull_p64(vgetq_lane_p64(p0, 0), vgetq_lane_p64(ph[0], 0));
-                poly128_t hi  = vmull_high_p64(p0, ph[0]);
-                poly128_t mid = vmull_p64(vgetq_lane_p64(vreinterpretq_p64_u64(x0), 0), hx[0]);
-                for (int k = 1; k < 8; ++k) {
+                // Break loop-carried dependency on `cur`: accumulate blocks 7..1 first, fold (cur ^ blk0) * H^8 last!
+                const uint64x2_t u7 = vreinterpretq_u64_u8(vld1q_u8(data.data() + off + 112));
+                const poly64x2_t p7 = vreinterpretq_p64_u64(u7);
+                const uint64x2_t x7 = veorq_u64(u7, vextq_u64(u7, u7, 1));
+                poly128_t lo  = vmull_p64(vgetq_lane_p64(p7, 0), vgetq_lane_p64(ph[7], 0));
+                poly128_t hi  = vmull_high_p64(p7, ph[7]);
+                poly128_t mid = vmull_p64(vgetq_lane_p64(vreinterpretq_p64_u64(x7), 0), hx[7]);
+                for (int k = 6; k >= 1; --k) {
                     const uint64x2_t uk = vreinterpretq_u64_u8(vld1q_u8(data.data() + off + k * 16));
                     const poly64x2_t pk = vreinterpretq_p64_u64(uk);
                     const uint64x2_t xk = veorq_u64(uk, vextq_u64(uk, uk, 1));
@@ -229,6 +230,12 @@ struct PolyvalState {
                     hi  ^= vmull_high_p64(pk, ph[k]);
                     mid ^= vmull_p64(vgetq_lane_p64(vreinterpretq_p64_u64(xk), 0), hx[k]);
                 }
+                const uint64x2_t u0 = vreinterpretq_u64_u8(veorq_u8(cur, vld1q_u8(data.data() + off + 0)));
+                const poly64x2_t p0 = vreinterpretq_p64_u64(u0);
+                const uint64x2_t x0 = veorq_u64(u0, vextq_u64(u0, u0, 1));
+                lo  ^= vmull_p64(vgetq_lane_p64(p0, 0), vgetq_lane_p64(ph[0], 0));
+                hi  ^= vmull_high_p64(p0, ph[0]);
+                mid ^= vmull_p64(vgetq_lane_p64(vreinterpretq_p64_u64(x0), 0), hx[0]);
                 cur = polyval_reduce_neon(lo, mid ^ lo ^ hi, hi);
                 off += 128;
             }
@@ -262,16 +269,21 @@ struct PolyvalState {
                 hxv[k] = _mm_xor_si128(hv[k], _mm_srli_si128(hv[k], 8));
             }
             while (off + 128 <= data.size()) {
-                __m128i x0 = _mm_xor_si128(cur, _mm_loadu_si128(reinterpret_cast<const __m128i*>(data.data() + off)));
-                __m128i lo  = _mm_clmulepi64_si128(x0, hv[0], 0x00);
-                __m128i hi  = _mm_clmulepi64_si128(x0, hv[0], 0x11);
-                __m128i mid = _mm_clmulepi64_si128(_mm_xor_si128(x0, _mm_srli_si128(x0, 8)), hxv[0], 0x00);
-                for (int k = 1; k < 8; ++k) {
-                    __m128i xk = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data.data() + off + k * 16));
+                // Break loop-carried dependency on `cur`: accumulate blocks 7..1 first, fold (cur ^ blk0) * H^8 last!
+                const __m128i x7 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data.data() + off + 112));
+                __m128i lo  = _mm_clmulepi64_si128(x7, hv[7], 0x00);
+                __m128i hi  = _mm_clmulepi64_si128(x7, hv[7], 0x11);
+                __m128i mid = _mm_clmulepi64_si128(_mm_xor_si128(x7, _mm_srli_si128(x7, 8)), hxv[7], 0x00);
+                for (int k = 6; k >= 1; --k) {
+                    const __m128i xk = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data.data() + off + k * 16));
                     lo  = _mm_xor_si128(lo,  _mm_clmulepi64_si128(xk, hv[k], 0x00));
                     hi  = _mm_xor_si128(hi,  _mm_clmulepi64_si128(xk, hv[k], 0x11));
                     mid = _mm_xor_si128(mid, _mm_clmulepi64_si128(_mm_xor_si128(xk, _mm_srli_si128(xk, 8)), hxv[k], 0x00));
                 }
+                const __m128i x0 = _mm_xor_si128(cur, _mm_loadu_si128(reinterpret_cast<const __m128i*>(data.data() + off)));
+                lo  = _mm_xor_si128(lo,  _mm_clmulepi64_si128(x0, hv[0], 0x00));
+                hi  = _mm_xor_si128(hi,  _mm_clmulepi64_si128(x0, hv[0], 0x11));
+                mid = _mm_xor_si128(mid, _mm_clmulepi64_si128(_mm_xor_si128(x0, _mm_srli_si128(x0, 8)), hxv[0], 0x00));
                 mid = _mm_xor_si128(mid, _mm_xor_si128(lo, hi));
                 cur = polyval_reduce_pclmul(lo, mid, hi);
                 off += 128;
@@ -400,14 +412,27 @@ bool Aes256GcmSivContext::open(
     std::array<std::uint8_t, 16> init_ctr{};
     std::memcpy(init_ctr.data(), tag.data(), 16);
     init_ctr[15] |= 0x80u;
-    if (!ciphertext.empty()) {
-        enc_aes.xor_ctr_le32(init_ctr, ciphertext.data(), dst_plaintext, ciphertext.size());
-    }
 
     PolyvalState pv{};
     pv.init(auth_key.cspan());
     pv.update_padded(aad);
-    pv.update_padded(std::span<const std::uint8_t>(dst_plaintext, ciphertext.size()));
+    if (!ciphertext.empty()) {
+        bool stitched_done = false;
+        if (ciphertext.size() >= 128) {
+            pv.ensure_powers8();
+            stitched_done = enc_aes.xor_ctr_le32_polyval(
+                init_ctr,
+                ciphertext.data(),
+                dst_plaintext,
+                ciphertext.size(),
+                std::span<const std::uint8_t, 128>(pv.h[0].data(), 128),
+                pv.s);
+        }
+        if (!stitched_done) {
+            enc_aes.xor_ctr_le32(init_ctr, ciphertext.data(), dst_plaintext, ciphertext.size());
+            pv.update_padded(std::span<const std::uint8_t>(dst_plaintext, ciphertext.size()));
+        }
+    }
     std::array<std::uint8_t, 16> len_blk{};
     write_u64_le(len_blk.data() + 0, static_cast<std::uint64_t>(aad.size()) * 8ULL);
     write_u64_le(len_blk.data() + 8, static_cast<std::uint64_t>(ciphertext.size()) * 8ULL);
