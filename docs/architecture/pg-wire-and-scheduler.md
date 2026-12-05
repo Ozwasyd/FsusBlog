@@ -4,7 +4,7 @@
 > **Audience**: Maintainers, database engineers, and performance engineers
 > **Authority**: Implemented in `src/pg_storage/pg.cppm`, `src/pg_storage/pg_wire.cpp`, `src/pg_storage/pg_scheduler.cpp`, and `src/pg_storage/lease_and_schema.cpp`.
 
-FsusBlogV3 implements a **zero-dependency native PostgreSQL 18 v3 wire protocol engine** directly in C++23 (`export module fsus.pg`), eliminating `libpq` while supporting SCRAM-SHA-256, binary results, full-duplex pipelining, bulk binary `COPY`, `LISTEN`/`NOTIFY`, 4-class bulkhead pooling, exclusive advisory leases, and lock-free stepped asynchronous SQL scheduling.
+FsusBlogV3 implements a **zero-dependency native PostgreSQL 18 v3 wire protocol engine** directly in C++23 (`export module fsus.pg`), eliminating `libpq` while supporting `SSLRequest` PQ-TLS 1.3 (`sslmode=verify-full`), `SCRAM-SHA-256-PLUS` (RFC 5929 `tls-server-end-point` channel binding), binary results, full-duplex pipelining, bulk binary `COPY`, `LISTEN`/`NOTIFY`, 4-class bulkhead pooling, exclusive advisory leases, and lock-free stepped asynchronous SQL scheduling.
 
 ## 1. Native Wire Protocol v3 (`pg_wire.cpp`)
 
@@ -20,7 +20,7 @@ FsusBlogV3 implements a **zero-dependency native PostgreSQL 18 v3 wire protocol 
   - `random_page_cost = 1.1`
   - `work_mem = 16MB`
   - `application_name = <role-specific name>`
-- **Authentication**: Supports `AuthenticationOk` (`0`), cleartext (`3`), MD5 (`5`), and full **SCRAM-SHA-256** (`10`/`11`/`12`) with PBKDF2-HMAC-SHA256 and server-signature verification.
+- **Transport Encryption & Authentication**: Supports PostgreSQL `SSLRequest` (`80877103`) upgrading seamlessly to native `fsus.tls` PQ-TLS 1.3 (`X25519MLKEM768` / `ML-KEM-768`, `TLS_AES_256_GCM_SHA384`) controlled by `FSUSBLOG_PG_SSLMODE` / DSN `sslmode` (`disable|prefer|require|verify-ca|verify-full`), `FSUSBLOG_PG_SSLROOTCERT` / `sslrootcert`, and `FSUSBLOG_PG_TLS_PQ_ONLY`. Supports `AuthenticationOk` (`0`), cleartext (`3`), MD5 (`5`), **SCRAM-SHA-256**, and **SCRAM-SHA-256-PLUS** (`10`/`11`/`12`, binding RFC 5929 `tls-server-end-point` whenever TLS is active) with PBKDF2-HMAC-SHA256 and server-signature verification.
 
 ### 1.2 SBO Values, Prepared Binary Results & Zero-Copy Row Views
 

@@ -1,30 +1,33 @@
-# Native HTTP/3 (QUIC v1 + TLS 1.3 + QPACK) Architecture
+# Native PQ-TLS 1.3 and HTTP/3 (QUIC v1 + TLS 1.3 + QPACK) Architecture
 
 > **Role**: Architecture specification
 > **Audience**: Maintainers, security engineers, and site operators
-> **Authority**: Implemented in `src/core/crypto.cpp{,m}`, `src/http_public/quic_*.cpp{,m}`, `src/http_public/http3_*.cpp{,m}`, `src/http_public/http_engine.cpp`, and `src/server_main/server_main.cpp`.
+> **Authority**: Implemented in `src/core/pqc.cpp{,m}`, `src/core/tls13.cpp{,m}`, `src/core/crypto.cpp{,m}`, `src/http_public/quic_*.cpp{,m}`, `src/http_public/http3_*.cpp{,m}`, `src/http_public/http_engine.cpp`, and `src/server_main/server_main.cpp`.
 
-`fsusblog-server` ships a complete, **zero-dependency**, RFC-compliant native **HTTP/3 / QUIC v1 / TLS 1.3** engine written in C++23 Named Modules (`fsus.crypto`, `fsus.quic.wire`, `fsus.quic.crypto`, `fsus.quic.tls`, `fsus.quic.connection`, `fsus.http3.qpack`, `fsus.http3.connection`). It requires no OpenSSL, BoringSSL, ngtcp2, nghttp3, or quiche libraries.
+`fsusblog-server` ships a complete, **zero-dependency**, RFC-compliant native **PQ-TLS 1.3** (`fsus.tls`, serving TCP HTTPS `h2`/`http/1.1`/`WSS` and PostgreSQL `SSLRequest`) and **HTTP/3 / QUIC v1 / PQ-TLS 1.3 / QPACK** engine written in C++23 Named Modules (`fsus.pqc`, `fsus.tls`, `fsus.crypto`, `fsus.quic.wire`, `fsus.quic.crypto`, `fsus.quic.tls`, `fsus.quic.connection`, `fsus.http3.qpack`, `fsus.http3.connection`). It requires no OpenSSL, BoringSSL, ngtcp2, nghttp3, or quiche libraries.
 
 ## 1. Protocol & Cryptographic Coverage
 
-### 1.1 Cryptography (`fsus.crypto`, `fsus.quic.crypto`)
+### 1.1 Cryptography (`fsus.pqc`, `fsus.tls`, `fsus.crypto`, `fsus.quic.crypto`)
 
-- **Authenticated Encryption**: Hardware-accelerated **AES-128-GCM** and **AES-256-GCM** (ARM64 Crypto Extensions 4-block stitched CTR + 4-way Karatsuba PMULL; x86_64 AES-NI + PCLMULQDQ; constant-time scalar fallback) plus single-block **AES-ECB** for QUIC Header Protection masks.
-- **Hashes & Key Derivation**: Hardware-accelerated **SHA-256**, **SHA-384** (FIPS 180-4), **HMAC-SHA256/384**, and RFC 8446 / RFC 9001 **HKDF-Extract / Expand / Expand-Label**.
-- **Key Exchange & Signatures**:
-  - Constant-time radix-$2^{51}$ **X25519** (RFC 7748, rejecting low-order points) and **P-256 (`secp256r1`) ECDHE**.
-  - **ECDSA P-256** (deterministic RFC 6979) and **Ed25519** (RFC 8032) for TLS 1.3 `CertificateVerify`.
-  - PEM/DER X.509 certificate chain and private key loaders (`crypto::load_tls_identity_pem`), plus an RFC 5280 self-signed P-256 X.509 v3 generator for isolated loopback tests.
+- **Authenticated Encryption**: Hardware-accelerated **AES-256-GCM** (preferred, `TLS_AES_256_GCM_SHA384`) and **AES-128-GCM** (ARM64 Crypto Extensions 4-block stitched CTR + 4-way Karatsuba PMULL; x86_64 AES-NI + PCLMULQDQ; constant-time scalar fallback) plus single-block **AES-ECB** for QUIC Header Protection masks.
+- **Hashes & Key Derivation**: Hardware-accelerated **SHA-384** (primary TLS 1.3 transcript/HKDF hash), **SHA-256**, **HMAC-SHA384/256**, and RFC 8446 / RFC 9001 **HKDF-Extract / Expand / Expand-Label**.
+- **Post-Quantum & Hybrid Key Exchange & Signatures**:
+  - **Hybrid `X25519MLKEM768` (`0x11EC`)** (NIST FIPS 203 ML-KEM-768 + constant-time radix-$2^{51}$ X25519) and **pure `ML-KEM-768` (`0x0201`)** (for strict PQ-only deployments with `FSUSBLOG_TLS_PQ_ONLY=1`), plus classical fallback (`X25519`, `secp256r1`) when PQ-only is not enforced.
+  - **RFC 9881 ML-DSA-65 (`0x0905`)** (FIPS 204), **ECDSA P-256** (deterministic RFC 6979), and **Ed25519** (RFC 8032) for TLS 1.3 `CertificateVerify` and X.509 v3 verification.
+  - PEM/DER X.509 certificate chain and private key loaders (`crypto::load_tls_identity_pem`), RFC 5280 self-signed ML-DSA-65 & P-256 X.509 v3 certificate generators, and RFC 5929 `tls-server-end-point` channel binding digests.
 
-### 1.2 QUIC v1 Transport & TLS 1.3 Handshake (`fsus.quic.*`)
+### 1.2 Native TCP PQ-TLS 1.3 (`fsus.tls`) & QUIC v1 Transport (`fsus.quic.*`)
 
+- **Native TCP PQ-TLS 1.3 Record Engine (`fsus.tls`)**:
+  - Full client and server TLS 1.3 state machine over TCP records (`0x17` encrypted records, `0x16` handshake, `0x15` alert, `0x14` middlebox CCS compat) shared by `fsusblog-server` TCP HTTPS (`ALPN h2` / `http/1.1`, `WSS`) and `fsus.pg` PostgreSQL `SSLRequest` (`sslmode=verify-full`, hostname/SAN check, CA chain validation, RFC 5929 channel binding for `SCRAM-SHA-256-PLUS`).
+  - Automatic first-byte protocol sniffing on the TCP listener seamlessly handles plaintext (`h1`/`h2c` on loopback) or native TLS 1.3 (`ClientHello` byte `0x16`) when TLS certs are configured.
 - **Packet & Wire Codec (RFC 9000 / RFC 9001)**:
   - Long Header (`Initial`, `Handshake`, `Version Negotiation`) and 1-RTT Short Header packet protection, packet number reconstruction, coalesced datagrams, and 1-RTT Key Phase rotation.
   - Local Connection ID length `kLocalCidLen = 8` bytes; `max_datagram_size = 1200` bytes.
-- **Native TLS 1.3 over QUIC CRYPTO Frames (RFC 8446 / RFC 9001)**:
-  - Cipher suites: `TLS_AES_128_GCM_SHA256` and `TLS_AES_256_GCM_SHA384`.
-  - Groups: `X25519` and `secp256r1`, with full **`HelloRetryRequest` (HRR)** fallback—allowing seamless interop with clients (such as OpenSSL 3.6+ `curl`) offering post-quantum `X25519MLKEM768` initial key shares.
+- **Native PQ-TLS 1.3 over QUIC CRYPTO Frames (RFC 8446 / RFC 9001)**:
+  - Cipher suites: `TLS_AES_256_GCM_SHA384` (preferred) and `TLS_AES_128_GCM_SHA256`.
+  - Groups: `X25519MLKEM768` (`0x11EC`, preferred), pure `ML-KEM-768` (`0x0201`), plus classical `X25519` / `secp256r1` (rejected when `FSUSBLOG_TLS_PQ_ONLY=1`), with full **`HelloRetryRequest` (HRR)** support.
   - Enforces strict `h3` ALPN negotiation and QUIC Transport Parameters extension (`0x0039`).
   - The server retires the Handshake packet number space when TLS confirms the handshake. Subsequent recovery uses the application space, including retransmission of `HANDSHAKE_DONE`.
 - **Loss Recovery, Congestion Control & Pacing (RFC 9002)**:
@@ -66,7 +69,8 @@ All TLS and HTTP/3 settings are validated **before** connecting to PostgreSQL (`
 | Variable | Default | Allowed / Constraints | Behavior |
 | --- | --- | --- | --- |
 | `FSUSBLOG_TLS_CERT_PATH` | unset | PEM cert chain file, `1..524,288 B` | Must be paired with `FSUSBLOG_TLS_KEY_PATH` (setting only one fails closed) |
-| `FSUSBLOG_TLS_KEY_PATH` | unset | ECDSA P-256 or Ed25519 PEM/DER, `1..65,536 B` | Validated at startup via `crypto::load_tls_identity_pem` |
+| `FSUSBLOG_TLS_KEY_PATH` | unset | ML-DSA-65 (RFC 9881), ECDSA P-256, or Ed25519 PEM/DER, `1..65,536 B` | Validated at startup via `crypto::load_tls_identity_pem` |
+| `FSUSBLOG_TLS_PQ_ONLY` | `0` | bool | When `1`, rejects classical-only TLS 1.3 handshakes and requires `X25519MLKEM768` (`0x11EC`) or pure `ML-KEM-768` (`0x0201`) |
 | `FSUSBLOG_HTTP3` | `1` if cert+key set, else `0` | bool | Explicitly setting `1` without both TLS paths fails closed |
 | `FSUSBLOG_HTTP3_PORT` | `0` (auto) | `0..65535` | `0` binds UDP on the TCP listener port (falling back to ephemeral UDP only when TCP port is also `0`); explicit port bind failure aborts startup |
 | `FSUSBLOG_ALT_SVC` | `1` | bool | Emits `Alt-Svc: h3=":<port>"; ma=86400` on H1/H2/H3 when HTTP/3 is bound |
@@ -88,6 +92,6 @@ Startup banner confirms active protocols:
 
 ## 4. Interoperability & Verification
 
-- **Unconditional CI Coverage**: `python3 tools/test.py native --filter 'quic.*' --filter 'http3.*'` (`fsusblog-test-native`) runs 6 native QUIC/TLS 1.3/QPACK/HTTP/3 test cases (`quic.tls_crypto_udp_primitives` through `http3.integrated_pipeline`) on both Linux x86_64 and macOS ARM64.
+- **Unconditional CI Coverage**: `python3 tools/test.py native --filter 'quic.*' --filter 'http3.*' --filter 'pqc.tls13*'` (`fsusblog-test-native`) runs native PQ-TLS 1.3 (TCP + QUIC + X.509 ML-DSA-65), QPACK, and HTTP/3 test cases (`pqc.tls13_tcp_and_x509`, `quic.tls_crypto_udp_primitives` through `http3.integrated_pipeline`, and `http3.tcp_tls13_curl_interop`) on both Linux x86_64 and macOS ARM64.
 - **External `ngtcp2`/`nghttp3` Interop**: `http3.curl_interop` detects an HTTP/3-capable `curl` (via `FSUSBLOG_H3_CURL`, `/opt/homebrew/opt/curl/bin/curl`, or `PATH`) and runs strict `--cacert --http3-only` end-to-end checks verifying `GET`, `HEAD`, `--compressed` dynamic gzip, 128 KiB paced `sendfile_fd`, 2 MiB binary `POST` echo, 16 multiplexed streams over 1 QUIC connection, and RFC 8470 `Early-Data: 1` -> `425 Too Early` (reports explicit `SKIP` when unavailable unless `--require-h3-interop` is passed).
 - **Paired Protocol Benchmark**: Run `python3 tests/bench/bench_http_protocols.py http://127.0.0.1:<H1> http://127.0.0.1:<H2> /feed/rss.xml --h3 https://127.0.0.1:<H3> --cacert <CERT.pem>` to compare HTTP/1.1, HTTP/2 (`h2c`), and HTTP/3 against a live loopback server.

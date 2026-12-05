@@ -11,7 +11,7 @@ Every runtime `FSUSBLOG_*` variable parsed in `src/` is cataloged below. Configu
 - **Booleans** (`parse_bool_env` / `parse_env_bool`): Unset or empty `""` uses the default. Truthy literals: `1`, `true`, `TRUE`, `yes`. Falsy literals: `0`, `false`, `FALSE`, `no`. Any other string throws `std::runtime_error` at startup.
 - **Bounded Integers** (`parse_size_env`): Unset or empty `""` uses the default. Non-empty values require exact base-10 `std::from_chars` within `[min, max]`, else fail closed. *(Exception: `FSUSBLOG_SNAPSHOT_PREWARM_WORKERS` and `FSUSBLOG_SNAPSHOT_SEARCH_WORKERS` check `getenv_opt` without ignoring empty `""`, so an empty value fails closed.)*
 - **Strict Origins** (`parse_origin_strict`): Requires `http://` or `https://`, strips trailing `/`, requires non-empty authority with no `/`, `?`, `#`, or `@`, and balanced `[...]` for IPv6 literals.
-- **32-Byte Hex Keys** (`read_env_key32_hex`): Unset or empty `""` disables the gated feature; non-empty values must decode to exactly 32 bytes (64 hex characters), else fail closed.
+- **Hex Keys** (`read_env_key32_hex` / `read_env_key48_hex`): Unset or empty `""` disables the gated feature; non-empty values must decode to the exact required byte width (32 B = 64 hex chars for AES-256 KEK / TOTP key; 48 B = 96 hex chars for SHA-384 HMAC / Argon2id pepper keys), else fail closed.
 
 ## 2. `fsusblog-server` CLI Flags
 
@@ -38,8 +38,12 @@ Only two command-line flags are accepted (`src/server_main/server_main.cpp`; unk
 | `FSUSBLOG_H2_LOOPBACK_PORT` | **RETIRED** | must be unset | If present (even empty), fails closed at startup—`h2c` runs on the main port |
 | `FSUSBLOG_ADAPTIVE_TRANSPORT` | `1` | bool | Enables closed-loop `ServerPressureLevel` throttling, H2/QUIC BDP auto-tuning, adaptive framing & idle timeouts |
 | `FSUSBLOG_H2_MAX_STREAMS` | `64` | integer `4..64` | Concurrent stream ceiling for HTTP/2 and QUIC bidirectional streams |
-| `FSUSBLOG_TLS_CERT_PATH` | unset | PEM cert chain path (`1..524,288 B`) | Must be paired with `FSUSBLOG_TLS_KEY_PATH` (setting only one fails closed before DB connect) |
-| `FSUSBLOG_TLS_KEY_PATH` | unset | ECDSA P-256 or Ed25519 PEM/DER (`1..65,536 B`) | Validated via `crypto::load_tls_identity_pem` before DB connect |
+| `FSUSBLOG_TLS_CERT_PATH` | unset | PEM cert chain path (`1..524,288 B`) | Must be paired with `FSUSBLOG_TLS_KEY_PATH` (setting only one fails closed before DB connect); enables full-chain native TCP PQ-TLS 1.3 (HTTPS/h2/h1/WSS) + UDP QUIC/HTTP/3 |
+| `FSUSBLOG_TLS_KEY_PATH` | unset | ML-DSA-65 (RFC 9881), ECDSA P-256, or Ed25519 PEM/DER (`1..65,536 B`) | Validated via `crypto::load_tls_identity_pem` before DB connect |
+| `FSUSBLOG_TLS_PQ_ONLY` | `0` | bool | When `1`, `fsus.tls` server handshakes reject classical-only key shares and require `X25519MLKEM768` (`0x11EC`) or pure `ML-KEM-768` (`0x0201`) |
+| `FSUSBLOG_PG_SSLMODE` | `"prefer"` (or DSN `sslmode`) | `"disable" \| "prefer" \| "require" \| "verify-ca" \| "verify-full"` | Native PostgreSQL 18 `SSLRequest` PQ-TLS 1.3 mode (upgrades to `SCRAM-SHA-256-PLUS` with RFC 5929 `tls-server-end-point` channel binding whenever TLS is active) |
+| `FSUSBLOG_PG_SSLROOTCERT` | unset (or DSN `sslrootcert`) | PEM CA bundle path | Trusted root CA certificate for PostgreSQL 18 `verify-ca` / `verify-full` certificate validation |
+| `FSUSBLOG_PG_TLS_PQ_ONLY` | `0` | bool | When `1`, `fsus.pg` client TLS handshakes fail closed if PostgreSQL does not negotiate a post-quantum ML-KEM-768 key exchange |
 | `FSUSBLOG_HTTP3` | `1` if cert+key set | bool | Explicit `1` without both TLS cert & key fails closed before DB connect |
 | `FSUSBLOG_HTTP3_PORT` | `0` (auto) | integer `0..65535` | `0` binds UDP on the TCP listener port (falls back to ephemeral UDP only if TCP port is `0`) |
 | `FSUSBLOG_ALT_SVC` | `1` | bool | Advertises `Alt-Svc: h3=":<h3_port>"; ma=86400` on H1/H2/H3 when HTTP/3 is bound |
@@ -65,20 +69,36 @@ Only two command-line flags are accepted (`src/server_main/server_main.cpp`; unk
 | `FSUSBLOG_SITE_TRAFFIC_REGIONS` | `""` | CSV file (`cidr,code`) | Optional IPv4 CIDR-to-region map (max 512 regions) loaded when traffic collection/display is enabled |
 | `FSUSBLOG_EXTENSIONS_DIR` | `<data_dir>/extensions` | directory path | `fsusblog-cli extension` registry directory (`registry.json`) |
 
-## 5. Secrets & Cryptographic Material
+## 5. Secrets, Keystore, PKCS#11 HSM & Cryptographic Material
 
 | Variable | Default | Allowed / Format | Binary & Fail-Closed Notes |
 | --- | --- | --- | --- |
-| `FSUSBLOG_TOTP_KEY_HEX` | unset | 64 hex chars (32 B) | AEAD key sealing `mfa_totp` secrets (generate via `fsusblog-cli init-secrets`) |
-| `FSUSBLOG_RECOVERY_KEY_PEPPER_HEX` | unset | 64 hex chars (32 B) | HMAC pepper for `site_recovery_key` lookups; unset disables Recovery Key endpoints (`404`) |
-| `FSUSBLOG_SUBSCRIPTION_HMAC_KEY_HEX` | unset | 64 hex chars (32 B) | HMAC key indexing `site_subscription` emails; optional in server (gates `/subscribe`), **required** by `fsusblog-cli site-subscription` |
+| `FSUSBLOG_MASTER_KEK_ID` | `"kek-v1"` | string (`1..64 B`) | Primary Key Encryption Key (KEK) identifier embedded in layered AES-256-GCM-SIV `EnvelopeV3` headers (`fsus.keystore::MasterKeyring`) |
+| `FSUSBLOG_MASTER_KEK_FILE` | unset | `0600` file path (32 B raw or 64 hex) | Primary 256-bit Master KEK loaded into locked memory (`mlock` / `MADV_DONTDUMP`) for sealing TOTP seeds, signing keys, and anonymous issuer keys |
+| `FSUSBLOG_MASTER_KEK_HEX` | unset | 64 hex chars (32 B) | Inline 256-bit Master KEK alternative to `FSUSBLOG_MASTER_KEK_FILE` |
+| `FSUSBLOG_MASTER_KEK_PREV_HEX` | unset | comma-separated `id:hex64` list | Retired Master KEKs accepted read-only during zero-downtime key rotation (`fsusblog-cli keystore rewrap`) |
+| `FSUSBLOG_ALLOW_CORE_DUMP` | `0` | bool | Production binaries fail-closed disable core dumps (`RLIMIT_CORE=0`, `PR_SET_DUMPABLE=0`, `PT_DENY_ATTACH`) unless explicitly set to `1` for local debugging |
+| `FSUSBLOG_TOTP_KEY_HEX` | unset | 64 hex chars (32 B) | Fallback AEAD KEK sealing `mfa_totp` `EnvelopeV3` secrets when `FSUSBLOG_MASTER_KEK_*` is unset (generate via `fsusblog-cli init-secrets`) |
+| `FSUSBLOG_RECOVERY_KEY_PEPPER_HEX` | unset | 96 hex chars (48 B; accepts 64 hex) | HMAC-SHA384 & RFC 9106 Argon2id server pepper for `site_recovery_key`; unset disables Recovery Key endpoints (`404`) |
+| `FSUSBLOG_ARGON2_MEMORY_KIB` | `65536` | integer `8192..1048576` | RFC 9106 Argon2id memory parameter (KiB) for Recovery Key KDF (enforces >= 8 MiB floor fail-closed) |
+| `FSUSBLOG_ARGON2_TIME_COST` | `3` | integer `1..32` | RFC 9106 Argon2id iteration count for Recovery Key KDF |
+| `FSUSBLOG_SUBSCRIPTION_HMAC_KEY_HEX` | unset | 96 hex chars (48 B; accepts 64 hex) | HMAC-SHA384 key indexing `site_subscription` emails; optional in server (gates `/subscribe`), **required** by `fsusblog-cli site-subscription` |
+| `FSUSBLOG_AUDIT_HMAC_KEY_HEX` | unset | 96 hex chars (48 B) | Persistent 48-byte HMAC-SHA384 key for `v1_audit_log` chain integrity (derives deterministically via HKDF-SHA384 from `MasterKeyring` if unset; never ephemeral) |
 | `FSUSBLOG_INTEGRITY_KEYS_JSON` | unset | JSON array | Static `/integrity/keys.json` registry (`keyId`, `publicKey`, optional `algorithm`, `version`, `notBeforeUtc`, `notAfterUtc`, `revokedAtUtc`); invalid JSON fails closed |
-| `FSUSBLOG_SIGNING_KEY_ID` | `""` | string | Active ECDSA P-256 signing key ID; non-empty activates native V2 publication proof signing |
-| `FSUSBLOG_SIGNING_KEY_PATH` | `""` | absolute `0600` file path | PKCS#8 P-256 private key read via `read_file_secure_0600` (`O_NOFOLLOW`, `<= 16 KiB`); scalar never cached in RAM |
+| `FSUSBLOG_SIGNING_KEY_ID` | `""` | string | Active FIPS 204 **ML-DSA-65** signing key ID; non-empty activates native publication proof, transparency head, audit checkpoint, and anti-spam model signing |
+| `FSUSBLOG_SIGNING_KEY_PATH` | `""` | absolute `0600` file path | ML-DSA-65 PKCS#8 DER or `EnvelopeV3`-sealed private key read via `read_file_secure_0600` (`O_NOFOLLOW`, `0600`/`0400` re-verified on sign); pre-expanded into locked `MlDsa65SigningContext` |
 | `FSUSBLOG_SIGNING_PRIVATE_KEY_FILE` | `""` | absolute `0600` file path | `fsusblog-cli publication-transparency` fallback alias for `FSUSBLOG_SIGNING_KEY_PATH` |
+| `FSUSBLOG_SLH_SIGNING_KEY_PATH` | `""` | absolute `0600` file path | Offline FIPS 205 **SLH-DSA-SHAKE-192s** root anchor key (`EnvelopeV3` or raw 96 B) used by `fsusblog-cli publication-transparency checkpoint-*` for dual-anchored daily Merkle checkpoints |
+| `FSUSBLOG_PKCS11_MODULE` | `""` | shared library path (`.so`/`.dylib`) | Enables runtime POSIX `dlopen` PKCS#11 v3.2 HSM provider (`fsus.pkcs11`, `CKM_ML_DSA`) for `PqSigningProvider` with zero compile/link-time HSM dependencies |
+| `FSUSBLOG_PKCS11_SLOT` | `0` | non-negative integer | PKCS#11 v3.2 token slot ID |
+| `FSUSBLOG_PKCS11_PIN_FILE` | `""` | `0600` file path | PKCS#11 user PIN read via `read_file_secure_0600` into locked `SecretBuffer` and securely zeroed immediately after `C_Login` |
+| `FSUSBLOG_PKCS11_KEY_LABEL` | `FSUSBLOG_SIGNING_KEY_ID` | string | PKCS#11 `CKA_LABEL` identifying the HSM-resident ML-DSA-65 signing key |
+| `FSUSBLOG_APPEARANCE_TRUST_KEYS` | `""` | JSON array / `keyId:b64url` list | Pinned ML-DSA-65 public keys trusted to verify `.fstheme`/`.fsfont` (`signature.mldsa65`) bundles fail-closed (self-signed ZIPs are unconditionally rejected) |
+| `FSUSBLOG_ANON_MIX_WINDOW_MS` | `3000` | integer `0..60000` | Maximum batching time window (ms) for the PQ ML-DSA-65 anonymous credential mix-pool (`v1_anon_mix_queue` -> `v1_anon_mix_released_ticket`) |
+| `FSUSBLOG_ANON_MIX_MIN_BATCH` | `4` | integer `1..256` | Minimum shuffled batch size (padded with constant-time synthetic cover signatures when flushing on window expiry) for the PQ anonymous credential mix-pool |
 | `FSUSBLOG_SIGNING_HEAD_ANCHOR` | `""` | string | Public transparency head anchor metadata exposed in integrity APIs |
 | `FSUSBLOG_CHECKPOINT_ARCHIVE_PATH` | `""` (CLI: `<data_dir>/checkpoints`) | directory path | Directory storing `head.json`, `latest.json`, and `daily-YYYY-MM-DD.json`; non-empty enables `/integrity/v2/checkpoints/*` |
-| `FSUSBLOG_CHECKPOINT_ARCHIVE_SHA256` | `""` | SHA-256 hex | Expected checkpoint archive digest metadata |
+| `FSUSBLOG_CHECKPOINT_ARCHIVE_SHA256` | `""` | hex digest | Expected checkpoint archive digest metadata |
 | `FSUSBLOG_CHECKPOINT_CURRENT_ANCHOR` | `""` | string | Current external checkpoint anchor metadata |
 
 ## 6. Feature Capabilities, Search, Snapshot Workers & SEO

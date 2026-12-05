@@ -8,7 +8,7 @@
 
 FsusBlogV3 supports two complementary appearance mechanisms:
 
-1. **V2 Signed Appearance Activation (`sql/04-operations.sql`)**: Filesystem-staged `.fstheme`/`.css` and `.fsfont`/`.woff2` bundles in `FSUSBLOG_APPEARANCE_ROOT`, verified with optional fail-closed Ed25519 signatures, sanitized CSS, Passkey Step-Up + Scoped PoW activation, and content-addressed immutable serving under `/site-appearance/*`.
+1. **V2 Signed Appearance Activation (`sql/04-operations.sql`)**: Filesystem-staged `.fstheme`/`.css` and `.fsfont`/`.woff2` bundles in `FSUSBLOG_APPEARANCE_ROOT`, verified with fail-closed FIPS 204 **ML-DSA-65** signatures against pinned trust keys (`FSUSBLOG_APPEARANCE_TRUST_KEYS`), sanitized CSS, Passkey Step-Up + Scoped PoW activation, and content-addressed SHA-384 immutable serving under `/site-appearance/*`.
 2. **V1-Fusion Theme/Font Registries & Customization Profiles (`sql/05-v1-fusion.sql`)**: Database-managed registries (`v1_theme_registry`, `v1_font_registry`) and versioned draft/published customization profiles (`v1_customization_profile`, `v1_customization_version`).
 
 ## 2. Prerequisites & Configuration
@@ -16,6 +16,7 @@ FsusBlogV3 supports two complementary appearance mechanisms:
 | Variable / CLI | Default | Effect |
 | --- | --- | --- |
 | `FSUSBLOG_APPEARANCE_ROOT` | `""` | Directory scanned for V2 `.fstheme`/`.css` and `.fsfont`/`.woff2`; non-empty enables V2 appearance activation |
+| `FSUSBLOG_APPEARANCE_TRUST_KEYS` | `""` | Pinned ML-DSA-65 trust keys (`<keyId>:<hex_pk_1952B>,...`) required to accept signed `.fstheme`/`.fsfont` packages (eliminating self-signed TOFU trust) |
 | `FSUSBLOG_EXTENSIONS_DIR` | `<data_dir>/extensions` | Offline CLI registry (`registry.json`) managed by `fsusblog-cli extension` |
 | `FSUSBLOG_ADMIN_ENABLED` | `1` | Required for all admin appearance, registry, and customization routes |
 
@@ -25,7 +26,7 @@ FsusBlogV3 supports two complementary appearance mechanisms:
 
 - **Bundle Scanning (`scan_appearance_catalog`)**:
   - Scans `FSUSBLOG_APPEARANCE_ROOT` with strict bounds: max `2 MiB` standalone file, max `4 MiB` ZIP uncompressed total, max `64` ZIP entries, max `16` catalog items.
-  - **Ed25519 Verification (Fail-Closed When Present)**: If a ZIP bundle includes `signature.ed25519` (`64 B`) or `public.ed25519` (`32 B`), verifies `crypto::ed25519_verify` over `manifest.json`; invalid or partial signature metadata rejects the package fail-closed. Unsigned packages without signature files are allowed.
+  - **Pinned ML-DSA-65 Verification (Fail-Closed)**: ZIP bundles containing `signature.mldsa65` (`3,309 B`) and `public.mldsa65` (`1,952 B`) verify `pqc::mldsa65_verify` over `manifest.json` and check that the public key matches a pinned trust key in `FSUSBLOG_APPEARANCE_TRUST_KEYS` when configured; invalid, untrusted, or partial signature metadata rejects the package fail-closed.
   - **CSS Sanitizer**: Enforces `<= 256 KiB` and blocks `@import`, `javascript:`, `vbscript:`, `expression(`, `behavior:`, `-moz-binding`, `<script`, `</style`, and `url(http`.
 - **Admin Activation Flow (8 Routes)**:
   - `GET /api/v2/admin/identity/appearance.aeds`, `GET .../appearance/catalog.aeds`, `GET .../appearance/history.aeds` (default `20`, max `50`), `GET .../appearance/font.aeds?digest=`.
@@ -35,7 +36,7 @@ FsusBlogV3 supports two complementary appearance mechanisms:
   - `GET /site-appearance/{digest}.css`, `GET /site-appearance/{rev:long}/{digest}.css`
   - `GET /site-appearance/font/{digest}.woff2`, `GET /site-appearance/font/{rev:long}/{digest}.woff2`
   - Digest-addressed routes emit `Cache-Control: public, max-age=31536000, immutable` and ETag/`304`; active stylesheets are injected as `<link rel="stylesheet">` into SSR HTML shells.
-- **Offline CLI Inspection**: `fsusblog-cli extension inspect-fstheme <FILE.fstheme|.fsfont>` (`<= 128` entries, `<= 16 MiB`) prints package SHA-256, file list, `manifest.json`, and `ed25519Verified`.
+- **Offline CLI Inspection**: `fsusblog-cli extension inspect-fstheme <FILE.fstheme|.fsfont>` (`<= 128` entries, `<= 16 MiB`) prints package SHA-384, file list, `manifest.json`, and `mldsa65Verified` (checked against `FSUSBLOG_APPEARANCE_TRUST_KEYS` when set).
 
 ### 3.2 V1-Fusion Theme/Font Registries & Customization Profiles
 
@@ -49,7 +50,7 @@ All routes require admin authentication (`admin_only_origin = true`) and accept 
   - `GET|POST /api/binary/author/ops/fonts/registry`, `GET .../fonts/registry/{fontId}`, `GET|POST .../fonts/activations`.
 - **Customization Profiles (`v1_customization_profile` & `v1_customization_version`)**:
   - `GET|POST /api/binary/author/ops/customization/profiles`: Stores mutable `draft_json` per profile.
-  - `POST /api/binary/author/ops/customization/profiles/{id}/publish`: Publishes an immutable SHA-256-hashed version snapshot with `changeset_json` into `v1_customization_version`.
+  - `POST /api/binary/author/ops/customization/profiles/{id}/publish`: Publishes an immutable SHA-384-hashed version snapshot with `changeset_json` into `v1_customization_version`.
 
 ## 4. Security & Privacy Boundaries
 
@@ -59,4 +60,4 @@ All routes require admin authentication (`admin_only_origin = true`) and accept 
 
 ## 5. Verification Entry Points
 
-- `python3 tools/test.py e2e --filter test_05_integrity_theme_cli --filter test_08_v1_ops_plugins` (covers V2 `.fstheme`/`.fsfont` Ed25519 inspection, activation & immutable serving, plus V1-Fusion theme/font registries and customization profile publish)
+- `python3 tools/test.py e2e --filter test_05_integrity_theme_cli --filter test_08_v1_ops_plugins` (covers V2 `.fstheme`/`.fsfont` pinned ML-DSA-65 inspection, activation & immutable serving, plus V1-Fusion theme/font registries and customization profile publish)
