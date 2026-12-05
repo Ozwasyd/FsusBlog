@@ -4,6 +4,8 @@ import std;
 import fsus.types;
 import fsus.sys;
 import fsus.crypto;
+import fsus.pqc;
+import fsus.keystore;
 import fsus.json;
 import fsus.js;
 import fsus.zip;
@@ -131,25 +133,23 @@ struct AppearancePackageInfo {
             auto zip_entries = zip::read_zip_archive(raw, 64, 4 * 1024 * 1024);
             if (!zip_entries) continue;
             const std::vector<std::uint8_t>* manifest_b = nullptr;
-            const std::vector<std::uint8_t>* sig_b = nullptr;
-            const std::vector<std::uint8_t>* pub_b = nullptr;
+            const std::vector<std::uint8_t>* sig_mldsa_b = nullptr;
             for (const auto& e : *zip_entries) {
                 if (e.path == "manifest.json") manifest_b = &e.data;
-                else if (e.path == "signature.ed25519") sig_b = &e.data;
-                else if (e.path == "public.ed25519") pub_b = &e.data;
+                else if (e.path == "signature.mldsa65") sig_mldsa_b = &e.data;
                 else if (e.path.ends_with(".css")) {
                     info.css_content.assign(reinterpret_cast<const char*>(e.data.data()), e.data.size());
                 } else if (e.path.ends_with(".woff2")) {
                     info.woff2_bytes = e.data;
                 }
             }
-            if (manifest_b && sig_b && pub_b && sig_b->size() == 64 && pub_b->size() == 32) {
-                if (!crypto::ed25519_verify(
-                        std::span<const std::uint8_t, 32>(pub_b->data(), 32),
-                        *manifest_b,
-                        std::span<const std::uint8_t, 64>(sig_b->data(), 64))) {
-                    continue; // fail-closed invalid signature
-                }
+            // Bank-grade fail-closed supply chain: .fstheme/.fsfont ZIP bundles MUST carry a valid
+            // ML-DSA-65 signature verified strictly against the server's pinned ML-DSA-65 trust store.
+            // Self-signed ZIPs carrying an embedded public key are unconditionally rejected!
+            auto trust_store = runtime.get_appearance_trust_store();
+            if (!manifest_b || !sig_mldsa_b || !trust_store || trust_store->empty() ||
+                !keystore::verify_against_pinned_keys(*trust_store, *manifest_b, *sig_mldsa_b, as_bytes("fsus:appearance:v3"))) {
+                continue;
             }
             if (manifest_b) {
                 if (auto doc = json::parse(*manifest_b); doc && doc->is_object()) {
@@ -255,9 +255,11 @@ void ScheduledTransparencyHead::finish(pg::PgConnection& db) {
         previous = next;
     }
     const auto& last = receipts.back();
+    if (!signer || !signer->ready()) {
+        throw std::runtime_error("ML-DSA-65 signing provider unavailable during scheduled transparency batch.");
+    }
     auto payload = std::format("fsusblog:transparency-head:v2|{}|{}|{}", last.origin, seq, to_lower_hex(previous));
-    const auto sig = crypto::p256_sign_p1363(scalar, as_bytes(payload));
-    wipe_scalar();
+    const auto sig = signer->sign_ml_dsa_65(as_bytes(payload), as_bytes("fsusblog:transparency-head:v3"), false);
     const std::array head = {
         P::i64(seq), P::bytea(previous), P::text(last.origin), P::text(last.key_id),
         P::bytea(last.key_sha), P::bytea(sig),
@@ -282,42 +284,22 @@ void record_publication_proof_v2(
     const LockedPublicationSource* locked_source,
     pg::PgTransaction* commit_tx) {
     if (!runtime.capabilities.native_v2_signing_enabled ||
-        runtime.capabilities.native_v2_private_key_file.empty() ||
         rights_snapshot_id <= 0 || outbox_id <= 0) {
         return;
     }
 
-    auto key_raw = sys::read_file_secure_0600(runtime.capabilities.native_v2_private_key_file, 16384);
-    // Keep checking the live file and its permissions. Cache only the public
-    // fingerprint via wait-free RCU, keyed by exact file contents; never retain the scalar.
-    const auto file_sha = crypto::Sha256::hash(key_raw);
-    std::optional<std::array<std::uint8_t, 32>> cached_spki_sha;
-    if (auto guard = runtime.proof_key_fingerprint_rcu.read_guard();
-        guard && crypto::fixed_time_equals(guard->file_sha256, file_sha)) {
-        cached_spki_sha = guard->spki_sha256;
+    auto signer = runtime.get_pq_signer();
+    if (!signer || !signer->ready()) {
+        return;
     }
-
-    std::array<std::uint8_t, 32> spki_sha;
-    std::optional<std::array<std::uint8_t, 32>> scalar;
-    if (cached_spki_sha) {
-        scalar = crypto::p256_load_private_scalar(key_raw);
-        if (!scalar) return;
-        spki_sha = *cached_spki_sha;
-    } else {
-        auto kp = crypto::p256_load_pkcs8(key_raw);
-        if (!kp) return;
-        scalar = kp->private_scalar;
-        spki_sha = crypto::Sha256::hash(kp->spki_der);
-        runtime.proof_key_fingerprint_rcu.store(
-            std::make_shared<const ServerRuntimeContext::ProofKeyFingerprint>(
-                ServerRuntimeContext::ProofKeyFingerprint{file_sha, spki_sha}));
-    }
-    std::string key_id = runtime.capabilities.current_signing_key_id.empty() ? "key-v1" : runtime.capabilities.current_signing_key_id;
+    const std::array<std::uint8_t, 32> spki_sha = signer->spki_sha256();
+    const std::vector<std::uint8_t>& spki_der = signer->spki_der();
+    std::string key_id(signer->key_id());
     std::string origin = runtime.capabilities.public_origin.value_or("https://localhost");
 
     constexpr std::string_view key_sql =
-        "INSERT INTO public.publication_proof_key (key_id, version, spki_sha256, not_before, not_after) "
-        "VALUES ($1, 1, $2, pg_catalog.clock_timestamp() - interval '1 day', pg_catalog.clock_timestamp() + interval '10 years') "
+        "INSERT INTO public.publication_proof_key (key_id, version, algorithm, spki_sha256, public_key, not_before, not_after) "
+        "VALUES ($1, 1, 'ML_DSA_65', $2, $3, pg_catalog.clock_timestamp() - interval '1 day', pg_catalog.clock_timestamp() + interval '10 years') "
         "ON CONFLICT (key_id) DO NOTHING";
     constexpr std::string_view revision_sql =
         "SELECT r.title, r.body, COALESCE(r.author_summary, ''), COALESCE(c.category_id, 0), "
@@ -352,7 +334,7 @@ void record_publication_proof_v2(
     const std::string_view rev_query = locked_source
         ? (verify_prev ? saved_revision_sql : metadata_only_sql)
         : revision_sql;
-    const std::array kp{P::text_view(key_id), P::bytea_view(spki_sha)};
+    const std::array kp{P::text_view(key_id), P::bytea_view(spki_sha), P::bytea_view(spki_der)};
     const std::array rp{
         P::i32(article_id), P::i64(revision),
         P::i64(verify_prev ? locked_source->revision : 0),
@@ -414,7 +396,7 @@ void record_publication_proof_v2(
         "fsusblog:publication-proof:v2|{}|{}|{}|{}|{}|{}|{}",
         origin, article_id, publication_id, revision, publication_no,
         to_lower_hex(content_sha), to_lower_hex(policy_sha));
-    auto sig = crypto::p256_sign_p1363(*scalar, as_bytes(receipt_payload));
+    auto sig = signer->sign_ml_dsa_65(as_bytes(receipt_payload), as_bytes("fsusblog:publication-proof:v3"), false);
     auto receipt_sha = crypto::Sha256::hash(receipt_payload);
 
     constexpr std::string_view kInsertCanonical =
@@ -430,7 +412,7 @@ void record_publication_proof_v2(
         deferred_head->receipts.push_back(ScheduledTransparencyHead::Receipt{
             publication_id, published_at_ms, spki_sha, receipt_sha, sig, std::move(origin), std::move(key_id),
         });
-        deferred_head->scalar = *scalar;
+        deferred_head->signer = std::move(signer);
         return;
     }
 
@@ -441,7 +423,7 @@ void record_publication_proof_v2(
     auto entry_sha = eh.finalize();
 
     std::string head_msg = std::format("fsusblog:transparency-head:v2|{}|{}|{}", origin, next_seq, to_lower_hex(entry_sha));
-    auto head_sig = crypto::p256_sign_p1363(*scalar, as_bytes(head_msg));
+    auto head_sig = signer->sign_ml_dsa_65(as_bytes(head_msg), as_bytes("fsusblog:transparency-head:v3"), false);
 
     // A single ordered pipeline sync: canonical -> proof -> digest entry -> singleton head (+ optional fused COMMIT!).
     const std::array<P, 11> canonical_p = {
@@ -485,19 +467,24 @@ void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeC
     router.add(Method::Get, "/integrity/v2/keys.json", [&runtime](const http::Request&) {
         auto conn = runtime.pool.acquire(pg::DbClass::PublicRead);
         auto rows = conn.get().query(
-            "SELECT key_id, version, encode(spki_sha256, 'hex'), not_before, not_after, revoked_at, compromised_at "
+            "SELECT key_id, version, algorithm, encode(spki_sha256, 'hex'), public_key, not_before, not_after, revoked_at, compromised_at "
             "FROM public.publication_proof_key ORDER BY key_id ASC");
         json::Array keys;
         for (const auto& r : rows.rows) {
             json::Object k;
             k.emplace_back("keyId", r[0].as_str());
             k.emplace_back("version", static_cast<std::int64_t>(r[1].as_i32()));
-            k.emplace_back("algorithm", "ECDSA_P256_SHA256");
-            k.emplace_back("spkiSha256", r[2].as_str());
-            k.emplace_back("notBeforeUtc", format_iso8601_utc(r[3].as_unix_ms()));
-            k.emplace_back("notAfterUtc", format_iso8601_utc(r[4].as_unix_ms()));
-            if (!r[5].is_null) k.emplace_back("revokedAtUtc", format_iso8601_utc(r[5].as_unix_ms()));
-            if (!r[6].is_null) k.emplace_back("compromisedAtUtc", format_iso8601_utc(r[6].as_unix_ms()));
+            k.emplace_back("algorithm", r[2].as_str());
+            k.emplace_back("spkiSha256", r[3].as_str());
+            if (!r[4].is_null) {
+                auto pk_bytes = r[4].as_bytes();
+                k.emplace_back("publicKey", base64url_encode(pk_bytes));
+                k.emplace_back("spkiSha384", to_lower_hex(crypto::Sha384::hash(pk_bytes)));
+            }
+            k.emplace_back("notBeforeUtc", format_iso8601_utc(r[5].as_unix_ms()));
+            k.emplace_back("notAfterUtc", format_iso8601_utc(r[6].as_unix_ms()));
+            if (!r[7].is_null) k.emplace_back("revokedAtUtc", format_iso8601_utc(r[7].as_unix_ms()));
+            if (!r[8].is_null) k.emplace_back("compromisedAtUtc", format_iso8601_utc(r[8].as_unix_ms()));
             keys.emplace_back(std::move(k));
         }
         json::Object root;

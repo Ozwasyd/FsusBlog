@@ -174,8 +174,8 @@ def main() -> int:
     pcm_obj_flags = ['-std=c++23', '-O3', '-fomit-frame-pointer']
     link_opt_flags = []
     if sys.platform.startswith('linux'):
-        cxxflags.extend(['-stdlib=libc++', '-pthread'])
-        pcm_obj_flags.append('-pthread')
+        cxxflags.extend(['-stdlib=libc++', '-pthread', '-fPIC'])
+        pcm_obj_flags.extend(['-pthread', '-fPIC'])
         link_opt_flags.extend(['-stdlib=libc++', '-pthread'])
         # LLVM 19 libc++ gates std::jthread behind -fexperimental-library; LLVM 20+ enables it by default
         ver_out = subprocess.run([clang, '--version'], capture_output=True, text=True).stdout
@@ -204,6 +204,7 @@ def main() -> int:
     pcm_obj_flags.extend(arch_flags)
     asmflags = [*arch_flags]
     if sys.platform.startswith('linux'):
+        asmflags.append('-fPIC')
         link_opt_flags.append('-ldl')
 
     # ThinLTO + optional PGO for cross-module inlining across C++23 named modules
@@ -381,6 +382,7 @@ def main() -> int:
     test_main_obj: pathlib.Path | None = None
 
     native_test_objs: list[pathlib.Path] = []
+    pkcs11_token_obj: pathlib.Path | None = None
     if 'native-tests' in selected_targets and test_main_cpp.exists():
         unit_files = sorted((repo / 'tests' / 'native' / 'unit').glob('*.cpp')) if (repo / 'tests' / 'native' / 'unit').exists() else []
         int_files = sorted((repo / 'tests' / 'native' / 'integration').glob('*.cpp')) if (repo / 'tests' / 'native' / 'integration').exists() else []
@@ -388,6 +390,9 @@ def main() -> int:
             test_main_obj = schedule_test_cpp(test_main_cpp, test_obj_dir, test_module_flags)
             for src_file in (*unit_files, *int_files):
                 native_test_objs.append(schedule_test_cpp(src_file, test_obj_dir, test_module_flags))
+        tok_src = repo / 'tests' / 'native' / 'pkcs11_test_token.cpp'
+        if tok_src.exists():
+            pkcs11_token_obj = schedule_test_cpp(tok_src, test_obj_dir, test_module_flags)
 
     pg_test_objs: list[pathlib.Path] = []
     if 'pg-tests' in selected_targets and test_main_cpp.exists():
@@ -440,6 +445,18 @@ def main() -> int:
 
     if native_test_objs and test_main_obj is not None:
         schedule_link('fsusblog-test-native', [*pcm_objs, *lib_objs, *test_pcm_objs, test_main_obj, *native_test_objs])
+
+    if pkcs11_token_obj is not None:
+        tok_ext = '.dylib' if sys.platform == 'darwin' else '.so'
+        tok_bin = bin_dir / f'libfsus_pkcs11_test_token{tok_ext}'
+        tok_inputs = [*pcm_objs, *lib_objs, pkcs11_token_obj]
+        if needs_link(tok_bin, tok_inputs):
+            print(f'  [LINK] {tok_bin.relative_to(repo)}')
+            shared_flags = ['-dynamiclib'] if sys.platform == 'darwin' else ['-shared']
+            link_jobs.append((
+                [clang, *shared_flags, *ldflags, *[str(o) for o in tok_inputs], '-o', str(tok_bin)],
+                f'link {tok_bin.name}',
+            ))
 
     if pg_test_objs and test_main_obj is not None:
         schedule_link('fsusblog-test-pg', [*pcm_objs, *lib_objs, *test_pcm_objs, test_main_obj, *pg_test_objs])

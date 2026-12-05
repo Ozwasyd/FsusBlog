@@ -150,6 +150,7 @@ int main(int argc, char** argv) {
         crypto::fill_random(runtime.pow_hmac_key);
         crypto::fill_random(runtime.passkey_state_key);
         crypto::fill_random(runtime.read_ticket_key);
+        runtime.init_security_providers();
 
         // Bind HMAC cursor key before initial snapshot build so pre-encoded Home10/20 & Archive10 cursors are signed
         publications.set_cursor_key(runtime.cursor_key);

@@ -78,14 +78,20 @@ void print_usage() {
         "  notify <USER> <SUBJECT> <BODY>      Deliver offline system notice to reader inbox\n"
         "  backup measure [--hold-snapshot]    Measure PostgreSQL database, deterministic table manifest & media footprint\n"
         "  platform-plugin [render <ID>] ...   Run sandboxed deterministic ES module plugin\n"
+        "  keystore rewrap <KEY_FILE>          Re-wrap EnvelopeV3 key file under current FSUSBLOG_MASTER_KEK_*\n"
         "  migrate-legacy <sqlite|mysql|pg> <SRC> [--dry-run] Import legacy V1 SQLite3/MySQL/PG into PG 18\n";
 }
 
 int cmd_init_secrets() {
+    auto k_kek = crypto::random_bytes(32);
+    auto k_aud = crypto::random_bytes(48);
     auto k1 = crypto::random_bytes(32);
     auto k2 = crypto::random_bytes(32);
     auto k3 = crypto::random_bytes(32);
-    std::cout << "FSUSBLOG_TOTP_KEY_HEX=" << to_lower_hex(k1) << "\n"
+    std::cout << "FSUSBLOG_MASTER_KEK_ID=kek-v1\n"
+              << "FSUSBLOG_MASTER_KEK_HEX=" << to_lower_hex(k_kek) << "\n"
+              << "FSUSBLOG_AUDIT_HMAC_KEY_HEX=" << to_lower_hex(k_aud) << "\n"
+              << "FSUSBLOG_TOTP_KEY_HEX=" << to_lower_hex(k1) << "\n"
               << "FSUSBLOG_RECOVERY_KEY_PEPPER_HEX=" << to_lower_hex(k2) << "\n"
               << "FSUSBLOG_SUBSCRIPTION_HMAC_KEY_HEX=" << to_lower_hex(k3) << "\n";
     return 0;
@@ -549,6 +555,9 @@ int run_cli(std::span<const std::string_view> args) {
         }
         if (cmd == "platform-plugin") {
             return cmd_platform_plugin_render_ext(rest);
+        }
+        if (cmd == "keystore") {
+            return cmd_keystore_ext(rest);
         }
         if (cmd == "migrate-legacy") {
             return cmd_migrate_legacy_ext(rest);

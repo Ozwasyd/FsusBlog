@@ -21,4 +21,5 @@ int cmd_notify_ext(std::span<const std::string_view> rest);
 int cmd_backup_measure_ext(std::span<const std::string_view> rest);
 int cmd_platform_plugin_render_ext(std::span<const std::string_view> rest);
 int cmd_migrate_legacy_ext(std::span<const std::string_view> rest);
+int cmd_keystore_ext(std::span<const std::string_view> rest);
 } // namespace fsus::cli

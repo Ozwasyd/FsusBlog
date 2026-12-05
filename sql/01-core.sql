@@ -668,7 +668,9 @@ CREATE TABLE public.article_publication_canonical (
 CREATE TABLE public.publication_proof_key (
     key_id text PRIMARY KEY,
     version integer NOT NULL CHECK (version > 0),
+    algorithm text NOT NULL DEFAULT 'ML_DSA_65',
     spki_sha256 bytea NOT NULL UNIQUE CHECK (octet_length(spki_sha256) = 32),
+    public_key bytea CHECK (public_key IS NULL OR octet_length(public_key) BETWEEN 32 AND 4096),
     not_before timestamptz NOT NULL,
     not_after timestamptz NOT NULL CHECK (not_after >= not_before),
     revoked_at timestamptz,
@@ -683,7 +685,7 @@ CREATE TABLE public.article_publication_proof (
     key_version integer NOT NULL,
     key_sha256 bytea NOT NULL,
     issued_at timestamptz NOT NULL,
-    signature bytea NOT NULL CHECK (octet_length(signature) = 64),
+    signature bytea NOT NULL CHECK (octet_length(signature) = 3309),
     transparency_seq bigint,
     FOREIGN KEY (key_id, key_version, key_sha256) REFERENCES public.publication_proof_key (key_id, version, spki_sha256)
 );
@@ -711,7 +713,7 @@ CREATE TABLE public.publication_transparency_head (
     key_version integer NOT NULL,
     key_sha256 bytea NOT NULL,
     attested_at timestamptz NOT NULL,
-    signature bytea NOT NULL CHECK (octet_length(signature) = 64),
+    signature bytea NOT NULL CHECK (octet_length(signature) = 3309),
     FOREIGN KEY (seq, entry_sha256) REFERENCES public.article_publication_transparency (seq, entry_sha256),
     FOREIGN KEY (key_id, key_version, key_sha256) REFERENCES public.publication_proof_key (key_id, version, spki_sha256)
 );

@@ -5,6 +5,8 @@ import fsus.secure_mem;
 import fsus.crypto;
 import fsus.drbg;
 import fsus.pqc;
+import fsus.pkcs11;
+import fsus.keystore;
 import fsus.test;
 
 using namespace fsus;
@@ -379,9 +381,134 @@ void test_pqc_dudect_constant_time() {
     check(std::abs(t_kem_decaps) < 10.0, "dudect ML-KEM-768 decaps implicit rejection is constant-time");
 }
 
+void test_pqc_pkcs11_hsm_and_keystore() {
+    // 1. Dynamic dlopen() PKCS#11 v3.2 HSM test against native software test token
+#if defined(__APPLE__)
+    const std::string tok_path = "build/bin/libfsus_pkcs11_test_token.dylib";
+#else
+    const std::string tok_path = "build/bin/libfsus_pkcs11_test_token.so";
+#endif
+    require(sys::stat_path(tok_path).is_regular, "PKCS#11 v3.2 test token shared library exists");
+
+    // Wrong PIN must fail-closed
+    bool bad_pin_rejected = false;
+    try {
+        pkcs11::Pkcs11Client bad_cli;
+        bad_cli.open(pkcs11::Pkcs11Config{.module_path = tok_path, .slot_id = 0, .pin_file = {}, .key_label = {}}, "wrong-pin");
+    } catch (const std::exception&) {
+        bad_pin_rejected = true;
+    }
+    check(bad_pin_rejected, "PKCS#11 v3.2 rejects incorrect PIN fail-closed");
+
+    pkcs11::Pkcs11Client cli;
+    cli.open(pkcs11::Pkcs11Config{.module_path = tok_path, .slot_id = 0, .pin_file = {}, .key_label = {}}, "123456");
+    require(cli.is_open(), "PKCS#11 v3.2 session opened via dlopen + C_GetInterface");
+    require(cli.supports_v32_kem(), "PKCS#11 v3.2 module advertises C_EncapsulateKey/C_DecapsulateKey");
+
+    // Generate non-extractable ML-DSA-65 keypair inside HSM
+    const auto dsa_h = cli.generate_ml_dsa_65_keypair("hsm-mldsa65-root", true);
+    bool priv_blocked = false;
+    try {
+        (void)cli.get_attribute_bytes(dsa_h.priv_handle, pkcs11::CKA_VALUE);
+    } catch (const std::exception&) {
+        priv_blocked = true;
+    }
+    check(priv_blocked, "PKCS#11 HSM enforces CKA_SENSITIVE / non-extractable ML-DSA-65 private key");
+
+    const auto hsm_sig = cli.sign_ml_dsa_65(dsa_h.priv_handle, as_bytes("hsm-signed-checkpoint"), as_bytes("fsus:hsm:v3"));
+    check(pqc::ml_dsa_65_verify(dsa_h.public_key, as_bytes("hsm-signed-checkpoint"), hsm_sig, as_bytes("fsus:hsm:v3")),
+          "HSM ML-DSA-65 signature verifies externally with FIPS 204 verifier");
+
+    // Generate ML-KEM-768 keypair inside HSM & execute C_EncapsulateKey / C_DecapsulateKey
+    const auto kem_h = cli.generate_ml_kem_768_keypair("hsm-mlkem768-kek", true);
+    const auto enc = cli.encapsulate_ml_kem_768(kem_h.pub_handle);
+    const auto dec = cli.decapsulate_ml_kem_768(kem_h.priv_handle, enc.ct);
+    check(dec == enc.ss, "PKCS#11 v3.2 ML-KEM-768 C_EncapsulateKey/C_DecapsulateKey shared secret exact match");
+
+    // HSM AES-256-GCM KEK seal/open
+    std::array<std::uint8_t, 32> hsm_kek{};
+    drbg::fill_random(hsm_kek);
+    const auto kek_h = cli.import_or_create_aes_kek("hsm-kek-v1", hsm_kek);
+    std::array<std::uint8_t, 12> iv{9, 8, 7, 6, 5, 4, 3, 2, 1, 0, 1, 2};
+    const auto ct = cli.aes_gcm_seal(kek_h, iv, as_bytes("aad-hsm"), as_bytes("wrapped-dek-material"));
+    const auto pt = cli.aes_gcm_open(kek_h, iv, as_bytes("aad-hsm"), ct);
+    require(pt.has_value() && sec::ct_equal(*pt, as_bytes("wrapped-dek-material")), "PKCS#11 AES-256-GCM roundtrip");
+    auto bad_ct = ct;
+    bad_ct.back() ^= 1u;
+    check(!cli.aes_gcm_open(kek_h, iv, as_bytes("aad-hsm"), bad_ct).has_value(), "PKCS#11 AES-256-GCM rejects tampered tag");
+
+    // PqSigningProvider over PKCS#11 HSM (reuses token key by label!)
+    keystore::PqSigningProvider hsm_provider;
+    hsm_provider.init_pkcs11("hsm-key-1", pkcs11::Pkcs11Config{.module_path = tok_path, .slot_id = 0, .pin_file = {}, .key_label = "hsm-mldsa65-root"}, "123456");
+    require(hsm_provider.ready() && hsm_provider.is_hsm_backed(), "PqSigningProvider initialized on PKCS#11 HSM");
+    const auto p_sig = hsm_provider.sign_ml_dsa_65(as_bytes("provider-msg"), as_bytes("ctx-1"), true);
+    check(pqc::ml_dsa_65_verify(hsm_provider.public_key(), as_bytes("provider-msg"), p_sig, as_bytes("ctx-1")),
+          "PqSigningProvider HSM sign + verify_after_sign succeeds");
+    hsm_provider.clear();
+    cli.close();
+
+    // 2. MasterKeyring EnvelopeV3 KEK Rotation + Rewrap + Subkey Derivation + Pinned Trust Store
+    std::array<std::uint8_t, 32> k1{}, k2{};
+    drbg::fill_random(k1);
+    drbg::fill_random(k2);
+    keystore::MasterKeyring kr1;
+    kr1.set_primary_kek("kek-2026-01", k1);
+    const auto dsa_kp = pqc::ml_dsa_65_keygen();
+    const auto pkcs8 = pqc::ml_dsa_65_encode_pkcs8_seed(dsa_kp.seed.cspan());
+    const auto sealed_v1 = kr1.seal(pkcs8, as_bytes(keystore::kMlDsaEnvelopeAad));
+
+    keystore::MasterKeyring kr2;
+    kr2.set_primary_kek("kek-2026-02", k2);
+    kr2.add_previous_kek("kek-2026-01", k1);
+
+    // Load sealed key via rotated keyring into HFT pre-expanded local PqSigningProvider
+    keystore::PqSigningProvider local_provider;
+    local_provider.init_local_bytes("local-key-1", sealed_v1, &kr2);
+    require(local_provider.ready() && !local_provider.is_hsm_backed(), "PqSigningProvider unwraps EnvelopeV3 under rotated keyring");
+    check(sec::ct_equal(local_provider.public_key(), dsa_kp.pk), "Unwrapped local ML-DSA-65 public key exact");
+
+    const auto rewrapped = kr2.rewrap(sealed_v1, as_bytes(keystore::kMlDsaEnvelopeAad));
+    require(rewrapped.has_value(), "MasterKeyring::rewrap succeeds");
+    check(pqc::envelope_v3_peek_kek_id(*rewrapped) == std::optional<std::string>("kek-2026-02"), "Rewrapped envelope carries new kek_id");
+
+    // Drop old KEK completely -> rewrapped key still opens cleanly!
+    keystore::MasterKeyring kr2_only;
+    kr2_only.set_primary_kek("kek-2026-02", k2);
+    keystore::PqSigningProvider local_provider2;
+    local_provider2.init_local_bytes("local-key-1", *rewrapped, &kr2_only);
+    check(sec::ct_equal(local_provider2.public_key(), dsa_kp.pk), "Rewrapped EnvelopeV3 opens without retired KEK");
+
+    // SLH-DSA-192s sealed key roundtrip
+    const auto slh_kp = pqc::slh_dsa_shake_192s_keygen();
+    const auto slh_sealed = keystore::serialize_slh_dsa_192s_key(slh_kp, &kr2_only);
+    const auto slh_loaded = keystore::load_slh_dsa_192s_key(slh_sealed, &kr2_only);
+    require(slh_loaded.has_value(), "SLH-DSA-192s EnvelopeV3 roundtrip");
+    check(sec::ct_equal(slh_loaded->pk, slh_kp.pk) && slh_loaded->sk == slh_kp.sk, "SLH-DSA-192s restored keys exact");
+
+    // Pinned ML-DSA-65 trust store (fail-closed)
+    const std::string trust_spec = "theme-signer-1:" + base64url_encode(pqc::ml_dsa_65_encode_spki(dsa_kp.pk));
+    const auto pinned = keystore::parse_pinned_mldsa65_keys(trust_spec);
+    require(pinned.size() == 1, "Parsed 1 pinned ML-DSA-65 trust key");
+    const auto manifest_sig = local_provider2.sign_ml_dsa_65(as_bytes("{\"id\":\"ink\"}"), as_bytes("fsus:appearance:v3"), true);
+    std::string matched;
+    check(keystore::verify_against_pinned_keys(pinned, as_bytes("{\"id\":\"ink\"}"), manifest_sig, as_bytes("fsus:appearance:v3"), &matched),
+          "Pinned trust store verifies authentic ML-DSA-65 theme signature");
+    check(matched == "theme-signer-1", "Pinned trust store reports matched key_id");
+    check(!keystore::verify_against_pinned_keys({}, as_bytes("{\"id\":\"ink\"}"), manifest_sig, as_bytes("fsus:appearance:v3")),
+          "Empty pinned trust store fails closed");
+
+    const auto untrusted_kp = pqc::ml_dsa_65_keygen();
+    const auto rogue_sig = pqc::ml_dsa_65_sign(untrusted_kp.sk.cspan(), as_bytes("{\"id\":\"ink\"}"), as_bytes("fsus:appearance:v3"));
+    check(!keystore::verify_against_pinned_keys(pinned, as_bytes("{\"id\":\"ink\"}"), rogue_sig, as_bytes("fsus:appearance:v3")),
+          "Pinned trust store rejects self-signed / untrusted ML-DSA-65 signature");
+
+    std::cout << "  [PASS] PKCS#11 v3.2 HSM (dlopen ML-DSA-65/ML-KEM-768/AES-GCM), MasterKeyring KEK Rotation & Pinned Trust Store\n";
+}
+
 const fsus::test::Registrar reg_pqc_post{"pqc", "post_and_acvp_kats", fsus::test::Tier::Fast, test_pqc_post_and_acvp_kats};
 const fsus::test::Registrar reg_pqc_life{"pqc", "mlkem768_mldsa65_slhdsa_lifecycle", fsus::test::Tier::Fast, test_pqc_mlkem768_and_mldsa65_lifecycle};
 const fsus::test::Registrar reg_pqc_sec{"pqc", "secure_mem_drbg_envelope_v3", fsus::test::Tier::Fast, test_pqc_secure_mem_drbg_and_envelope_v3};
 const fsus::test::Registrar reg_pqc_ct{"pqc", "dudect_constant_time", fsus::test::Tier::Fast, test_pqc_dudect_constant_time};
+const fsus::test::Registrar reg_pqc_hsm{"pqc", "pkcs11_hsm_and_keystore", fsus::test::Tier::Fast, test_pqc_pkcs11_hsm_and_keystore};
 
 } // namespace

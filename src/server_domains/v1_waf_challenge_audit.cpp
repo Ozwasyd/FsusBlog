@@ -4,6 +4,8 @@ import std;
 import fsus.types;
 import fsus.sys;
 import fsus.crypto;
+import fsus.pqc;
+import fsus.keystore;
 import fsus.v1_crypto;
 import fsus.json;
 import fsus.aeds;
@@ -487,7 +489,10 @@ void record_v1_audit_event(
         h.update(prev_sha);
         h.update(canonical);
         auto entry_sha = h.finalize();
-        auto hmac = crypto::hmac_sha256(runtime.cursor_key, entry_sha);
+        // Persistent KEK-derived 48-byte audit key (NEVER ephemeral cursor_key!)
+        auto mac384 = crypto::hmac_sha384(runtime.audit_hmac_key(), entry_sha);
+        std::array<std::uint8_t, 32> hmac{};
+        std::memcpy(hmac.data(), mac384.data(), 32);
 
         db.execute_args("INSERT INTO public.v1_audit_log "
             "(stream, actor_id, actor_role, action, target_type, target_id, outcome, detail_json, prev_sha256, entry_sha256, hmac_sha256) "
@@ -1085,8 +1090,8 @@ void map_v1_waf_challenge_audit_endpoints(http::Router& router, ServerRuntimeCon
             crypto::Sha256 h; h.update(prev); h.update(canonical);
             auto calc = h.finalize();
             if (!crypto::fixed_time_equals(calc, ent)) { chain_ok = false; broken_at = r[0].as_i64(); break; }
-            auto calc_mac = crypto::hmac_sha256(runtime.cursor_key, calc);
-            if (!crypto::fixed_time_equals(calc_mac, mac)) hmac_ok = false;
+            auto calc_mac384 = crypto::hmac_sha384(runtime.audit_hmac_key(), calc);
+            if (!crypto::fixed_time_equals(std::span<const std::uint8_t>(calc_mac384.data(), 32), mac)) hmac_ok = false;
             std::memcpy(expected_prev.data(), ent.data(), 32);
         }
 
@@ -1109,8 +1114,18 @@ void map_v1_waf_challenge_audit_endpoints(http::Router& router, ServerRuntimeCon
             auto tip_b = tip[0][1].as_bytes();
             tip_hex = to_lower_hex(tip_b);
             auto prev_to = db.scalar("SELECT COALESCE(MAX(seq_to), 0) FROM public.v1_audit_checkpoint")->as_i64(0);
-            std::string sig_hex = to_lower_hex(crypto::hmac_sha256(runtime.cursor_key, tip_b));
-            std::string kid = runtime.capabilities.current_signing_key_id.empty() ? "hmac-v1" : runtime.capabilities.current_signing_key_id;
+            std::string sig_hex;
+            std::string kid;
+            const std::string cp_msg = std::format("fsus:audit-checkpoint:v3|{}|{}|{}", prev_to, seq_to, tip_hex);
+            if (auto signer = runtime.get_pq_signer(); signer && signer->ready()) {
+                // Bank-grade ML-DSA-65 signature with mandatory verify-after-sign fault injection guard
+                auto pq_sig = signer->sign_ml_dsa_65(as_bytes(cp_msg), as_bytes("fsus:audit-checkpoint:v3"), true);
+                sig_hex = to_lower_hex(pq_sig);
+                kid = std::string(signer->key_id());
+            } else {
+                sig_hex = to_lower_hex(crypto::hmac_sha384(runtime.audit_hmac_key(), as_bytes(cp_msg)));
+                kid = "hmac-sha384-v3";
+            }
             cp_id = db.scalar_args("INSERT INTO public.v1_audit_checkpoint (seq_from, seq_to, tip_sha256, signature_hex, key_id) "
                 "VALUES ($1, $2, $3, $4, $5) RETURNING id",
                 prev_to, seq_to, tip_b, sig_hex, kid)->as_i64();

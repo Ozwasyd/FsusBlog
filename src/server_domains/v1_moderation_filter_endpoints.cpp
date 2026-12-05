@@ -5,6 +5,8 @@ import fsus.types;
 import fsus.resources;
 import fsus.sys;
 import fsus.crypto;
+import fsus.pqc;
+import fsus.keystore;
 import fsus.json;
 import fsus.aeds;
 import fsus.contracts;
@@ -567,7 +569,14 @@ void map_v1_moderation_filter_endpoints(http::Router& router, ServerRuntimeConte
                 std::int32_t ver = doc.i32_or("version", 1);
                 double thr = doc.f64_or("threshold", 0.75);
                 std::string wjson = json::stringify(*doc.find("weights"));
-                std::string sig = doc.find("signatureHex") ? std::string(doc.find("signatureHex")->as_str()) : to_lower_hex(crypto::hmac_sha256(runtime.cursor_key, as_bytes(wjson)));
+                std::string sig;
+                if (auto* s = doc.find("signatureHex")) {
+                    sig = std::string(s->as_str());
+                } else if (auto signer = runtime.get_pq_signer(); signer && signer->ready()) {
+                    sig = to_lower_hex(signer->sign_ml_dsa_65(as_bytes(wjson), as_bytes("fsus:antispam-model:v3"), true));
+                } else {
+                    sig = to_lower_hex(crypto::hmac_sha384(runtime.audit_hmac_key(), as_bytes(wjson)));
+                }
                 db.execute("UPDATE public.v1_antispam_model SET active = false WHERE active");
                 db.execute_args("INSERT INTO public.v1_antispam_model (id, version, threshold, weights_json, signature_hex, active) "
                     "VALUES ($1, $2, $3::double precision, $4, $5, true) "

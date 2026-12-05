@@ -2,6 +2,8 @@ export module fsus.server.context;
 
 import std;
 import fsus.types;
+import fsus.secure_mem;
+import fsus.keystore;
 import fsus.aeds;
 import fsus.pg;
 import fsus.http;
@@ -18,7 +20,7 @@ enum class PublicSearchMode : std::uint8_t {
 struct IntegrityKeyConfig {
     std::string key_id;
     std::string public_key_b64url;
-    std::string algorithm = "ECDSA_P256_SHA256";
+    std::string algorithm = "ML_DSA_65";
     int version = 1;
     std::optional<std::string> not_before_utc;
     std::optional<std::string> not_after_utc;
@@ -42,6 +44,7 @@ struct SiteCapabilities {
     std::string public_media_root;
     std::string site_pages_dir;
     std::string appearance_root;
+    std::string appearance_trust_keys;
     std::string traffic_regions_path;
     std::string web_dist_dir = ".";
     std::optional<std::int32_t> public_article_sfc_id;
@@ -83,6 +86,11 @@ struct SiteCapabilities {
     std::optional<std::array<std::uint8_t, 32>> totp_key;
     std::optional<std::array<std::uint8_t, 32>> recovery_key_pepper;
     std::optional<std::vector<std::uint8_t>> subscription_hmac_key;
+    std::optional<std::array<std::uint8_t, 48>> audit_hmac_key;
+    std::string pkcs11_module_path;
+    std::uint64_t pkcs11_slot = 0;
+    std::string pkcs11_pin_file;
+    std::string pkcs11_key_label;
     std::string pdf_tool_root;
     std::string pdf_tool_sha256;
     std::string platform_plugin_root;
@@ -719,6 +727,18 @@ struct ServerRuntimeContext {
     std::array<std::uint8_t, 32> pow_hmac_key{};
     std::array<std::uint8_t, 32> passkey_state_key{};
     std::array<std::uint8_t, 32> read_ticket_key{};
+
+    // Persistent PQC keystore, HSM/local pre-expanded ML-DSA-65 signer, pinned trust store & persistent audit MAC key
+    mutable std::shared_ptr<keystore::MasterKeyring> master_keyring{};
+    mutable std::shared_ptr<keystore::PqSigningProvider> pq_signer{};
+    mutable std::shared_ptr<const std::vector<keystore::PinnedMlDsa65Key>> appearance_trust_store{};
+    mutable std::array<std::uint8_t, 48> persistent_audit_key{};
+    mutable bool security_providers_initialized = false;
+
+    void init_security_providers();
+    [[nodiscard]] std::shared_ptr<const keystore::PqSigningProvider> get_pq_signer() const;
+    [[nodiscard]] std::span<const std::uint8_t, 48> audit_hmac_key() const noexcept;
+    [[nodiscard]] std::shared_ptr<const std::vector<keystore::PinnedMlDsa65Key>> get_appearance_trust_store() const;
 
     mutable std::shared_ptr<SessionProjection> session_cache = std::make_shared<SessionProjection>();
     struct ProofKeyFingerprint {

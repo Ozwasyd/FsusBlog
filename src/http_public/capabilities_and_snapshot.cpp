@@ -3,7 +3,11 @@ module fsus.server.context;
 import std;
 import fsus.types;
 import fsus.sys;
+import fsus.secure_mem;
 import fsus.crypto;
+import fsus.pqc;
+import fsus.pkcs11;
+import fsus.keystore;
 import fsus.zip;
 import fsus.json;
 import fsus.markdown;
@@ -94,6 +98,18 @@ struct ParsedOrigin {
     }
     std::array<std::uint8_t, 32> arr{};
     std::memcpy(arr.data(), bytes->data(), 32);
+    return arr;
+}
+
+[[nodiscard]] std::optional<std::array<std::uint8_t, 48>> read_env_key48_hex(std::string_view name) {
+    auto v = sys::getenv_opt(name);
+    if (!v || v->empty()) return std::nullopt;
+    auto bytes = from_hex(*v, false);
+    if (!bytes || bytes->size() != 48) {
+        throw std::runtime_error(std::format("{} must be 96 hexadecimal characters (48 bytes).", name));
+    }
+    std::array<std::uint8_t, 48> arr{};
+    std::memcpy(arr.data(), bytes->data(), 48);
     return arr;
 }
 
@@ -1082,6 +1098,7 @@ SiteCapabilities SiteCapabilities::from_environment() {
     caps.site_pages_dir = sys::getenv_opt("FSUSBLOG_SITE_PAGES")
         .value_or(sys::getenv_opt("FSUSBLOG_SITE_PAGES_DIR").value_or(""));
     caps.appearance_root = sys::getenv_opt("FSUSBLOG_APPEARANCE_ROOT").value_or("");
+    caps.appearance_trust_keys = sys::getenv_opt("FSUSBLOG_APPEARANCE_TRUST_KEYS").value_or("");
     caps.traffic_regions_path = sys::getenv_opt("FSUSBLOG_SITE_TRAFFIC_REGIONS").value_or("");
     caps.web_dist_dir = sys::getenv_opt("FSUSBLOG_WEB_DIST_DIR")
         .value_or(sys::getenv_opt("FSUSBLOG_WEB_DIST").value_or(""));
@@ -1192,6 +1209,14 @@ SiteCapabilities SiteCapabilities::from_environment() {
     if (auto sub_k = read_env_key32_hex("FSUSBLOG_SUBSCRIPTION_HMAC_KEY_HEX")) {
         caps.subscription_hmac_key = std::vector<std::uint8_t>(sub_k->begin(), sub_k->end());
     }
+    caps.audit_hmac_key = read_env_key48_hex("FSUSBLOG_AUDIT_HMAC_KEY_HEX");
+    caps.pkcs11_module_path = sys::getenv_opt("FSUSBLOG_PKCS11_MODULE").value_or("");
+    if (auto slot_s = sys::getenv_opt("FSUSBLOG_PKCS11_SLOT"); slot_s && !slot_s->empty()) {
+        if (auto sv = parse_int<std::uint64_t>(*slot_s)) caps.pkcs11_slot = *sv;
+        else throw std::runtime_error("FSUSBLOG_PKCS11_SLOT must be a non-negative integer.");
+    }
+    caps.pkcs11_pin_file = sys::getenv_opt("FSUSBLOG_PKCS11_PIN_FILE").value_or("");
+    caps.pkcs11_key_label = sys::getenv_opt("FSUSBLOG_PKCS11_KEY_LABEL").value_or("");
 
     if (auto t = sys::getenv_opt("FSUSBLOG_SEO_TITLE"); t && !t->empty()) caps.baseline_seo.title = *t;
     if (auto d = sys::getenv_opt("FSUSBLOG_SEO_DESCRIPTION"); d) caps.baseline_seo.description = *d;
@@ -1223,6 +1248,10 @@ SiteCapabilities SiteCapabilities::from_environment() {
     if (auto pkf = sys::getenv_opt("FSUSBLOG_SIGNING_KEY_PATH"); pkf && !pkf->empty()) {
         caps.native_v2_private_key_file = *pkf;
         caps.native_v2_signing_enabled = !caps.current_signing_key_id.empty();
+    }
+    if (!caps.pkcs11_module_path.empty() && (!caps.current_signing_key_id.empty() || !caps.pkcs11_key_label.empty())) {
+        if (caps.current_signing_key_id.empty()) caps.current_signing_key_id = caps.pkcs11_key_label;
+        caps.native_v2_signing_enabled = true;
     }
 
     return caps;
@@ -3623,6 +3652,104 @@ void ServerRuntimeContext::verify_and_consume_scoped_pow(
             replay_digest) == 0) {
         throw BusinessError(Rejection::Conflict, "Proof-of-work challenge was already consumed.");
     }
+}
+
+void ServerRuntimeContext::init_security_providers() {
+    auto kr = std::make_shared<keystore::MasterKeyring>();
+    kr->load_from_environment();
+    master_keyring = kr;
+
+    // Initialize HFT pre-expanded local ML-DSA-65 OR PKCS#11 v3.2 HSM signer once at startup
+    if (capabilities.native_v2_signing_enabled) {
+        auto signer = std::make_shared<keystore::PqSigningProvider>();
+        const std::string key_id = capabilities.current_signing_key_id.empty() ? "key-v1" : capabilities.current_signing_key_id;
+        if (!capabilities.pkcs11_module_path.empty()) {
+            pkcs11::Pkcs11Config pcfg{
+                .module_path = capabilities.pkcs11_module_path,
+                .slot_id = static_cast<pkcs11::CK_SLOT_ID>(capabilities.pkcs11_slot),
+                .pin_file = capabilities.pkcs11_pin_file,
+                .key_label = capabilities.pkcs11_key_label.empty() ? key_id : capabilities.pkcs11_key_label,
+            };
+            signer->init_pkcs11(key_id, pcfg);
+        } else if (!capabilities.native_v2_private_key_file.empty()) {
+            signer->init_local_file(key_id, capabilities.native_v2_private_key_file, kr->has_primary_kek() ? kr.get() : nullptr);
+        }
+        if (signer->ready()) {
+            pq_signer = std::move(signer);
+        }
+    }
+
+    // Load pinned ML-DSA-65 trust store for .fstheme/.fsfont & extensions
+    {
+        std::vector<keystore::PinnedMlDsa65Key> pinned;
+        if (!capabilities.appearance_trust_keys.empty()) {
+            pinned = keystore::parse_pinned_mldsa65_keys(capabilities.appearance_trust_keys);
+        }
+        // Also merge pinned keys from extensions/registry.json if present
+        std::string ext_root = sys::getenv_opt("FSUSBLOG_EXTENSIONS_DIR").value_or("");
+        if (ext_root.empty() && !capabilities.data_dir.empty()) ext_root = capabilities.data_dir + "/extensions";
+        if (!ext_root.empty() && sys::stat_path(ext_root + "/registry.json").is_regular) {
+            try {
+                auto dir = sys::DirFd::open_dir(ext_root, false, false);
+                auto raw = dir.open_readonly_no_follow("registry.json").read_all(4 * 1024 * 1024);
+                if (auto doc = json::parse(raw); doc && doc->is_object()) {
+                    if (auto* tk = doc->find("trustedKeys"); tk && tk->is_array()) {
+                        auto extra = keystore::parse_pinned_mldsa65_keys(json::stringify(*tk));
+                        for (auto& k : extra) pinned.push_back(std::move(k));
+                    }
+                }
+            } catch (...) {}
+        }
+        appearance_trust_store = std::make_shared<const std::vector<keystore::PinnedMlDsa65Key>>(std::move(pinned));
+    }
+
+    // Derive persistent 48-byte audit HMAC-SHA384 key (NEVER ephemeral cursor_key!)
+    if (capabilities.audit_hmac_key) {
+        persistent_audit_key = *capabilities.audit_hmac_key;
+    } else if (kr->has_primary_kek()) {
+        auto sub = kr->derive_subkey_48("fsus:audit-hmac:v3");
+        std::memcpy(persistent_audit_key.data(), sub.data(), 48);
+    } else if (capabilities.subscription_hmac_key && !capabilities.subscription_hmac_key->empty()) {
+        auto derived = crypto::hkdf_sha384(*capabilities.subscription_hmac_key, as_bytes("fsus:subkey:v3"), as_bytes("fsus:audit-hmac:v3"), 48);
+        std::memcpy(persistent_audit_key.data(), derived.data(), 48);
+        sec::secure_zero(derived);
+    } else if (capabilities.totp_key) {
+        auto derived = crypto::hkdf_sha384(*capabilities.totp_key, as_bytes("fsus:subkey:v3"), as_bytes("fsus:audit-hmac:v3"), 48);
+        std::memcpy(persistent_audit_key.data(), derived.data(), 48);
+        sec::secure_zero(derived);
+    } else if (capabilities.recovery_key_pepper) {
+        auto derived = crypto::hkdf_sha384(*capabilities.recovery_key_pepper, as_bytes("fsus:subkey:v3"), as_bytes("fsus:audit-hmac:v3"), 48);
+        std::memcpy(persistent_audit_key.data(), derived.data(), 48);
+        sec::secure_zero(derived);
+    } else {
+        auto derived = crypto::hkdf_sha384(as_bytes(capabilities.db_connection_string), as_bytes("fsus:dev-fallback:v3"), as_bytes("fsus:audit-hmac:v3"), 48);
+        std::memcpy(persistent_audit_key.data(), derived.data(), 48);
+        sec::secure_zero(derived);
+    }
+
+    security_providers_initialized = true;
+}
+
+std::shared_ptr<const keystore::PqSigningProvider> ServerRuntimeContext::get_pq_signer() const {
+    if (pq_signer && pq_signer->ready()) return pq_signer;
+    if (!capabilities.native_v2_signing_enabled) return nullptr;
+    // Lazy initialization for direct test harnesses that construct ServerRuntimeContext without server_main
+    const_cast<ServerRuntimeContext*>(this)->init_security_providers();
+    return pq_signer;
+}
+
+std::span<const std::uint8_t, 48> ServerRuntimeContext::audit_hmac_key() const noexcept {
+    if (!security_providers_initialized) {
+        try { const_cast<ServerRuntimeContext*>(this)->init_security_providers(); } catch (...) {}
+    }
+    return persistent_audit_key;
+}
+
+std::shared_ptr<const std::vector<keystore::PinnedMlDsa65Key>> ServerRuntimeContext::get_appearance_trust_store() const {
+    if (!security_providers_initialized) {
+        try { const_cast<ServerRuntimeContext*>(this)->init_security_providers(); } catch (...) {}
+    }
+    return appearance_trust_store;
 }
 
 } // namespace fsus::server

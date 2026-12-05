@@ -3,6 +3,8 @@ export module fsus.server.domains;
 import std;
 import fsus.types;
 import fsus.crypto;
+import fsus.pqc;
+import fsus.keystore;
 import fsus.json;
 import fsus.aeds;
 import fsus.contracts;
@@ -387,23 +389,17 @@ struct ScheduledTransparencyHead {
         std::int64_t published_at_ms;
         std::array<std::uint8_t, 32> key_sha;
         std::array<std::uint8_t, 32> receipt_sha;
-        std::array<std::uint8_t, 64> signature;
+        std::array<std::uint8_t, pqc::kMlDsa65SigBytes> signature;
         std::string origin;
         std::string key_id;
     };
     std::vector<Receipt> receipts;
-    // Only the last file-validated scalar is retained, inside this transaction.
-    std::array<std::uint8_t, 32> scalar{};
+    std::shared_ptr<const keystore::PqSigningProvider> signer;
 
     ScheduledTransparencyHead() = default;
     ScheduledTransparencyHead(const ScheduledTransparencyHead&) = delete;
     ScheduledTransparencyHead& operator=(const ScheduledTransparencyHead&) = delete;
-    ~ScheduledTransparencyHead() { wipe_scalar(); }
-
-    void wipe_scalar() noexcept {
-        volatile std::uint8_t* bytes = scalar.data();
-        for (std::size_t i = 0; i < scalar.size(); ++i) bytes[i] = 0;
-    }
+    ~ScheduledTransparencyHead() = default;
 
     void finish(pg::PgConnection& db);
 };
