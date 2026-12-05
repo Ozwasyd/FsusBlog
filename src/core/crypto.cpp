@@ -2483,7 +2483,6 @@ bool AesGcmContext::open(
     }
     return true;
 #else
-    (void)disjoint;
     AesScheduleScalar ks;
     ks.rk = rk_;
     ks.rounds = rounds_;
@@ -2495,7 +2494,12 @@ bool AesGcmContext::open(
     auto ej0 = ks.encrypt_block(j0_arr);
     std::array<std::uint8_t, 16> expected_tag{};
     for (std::size_t i = 0; i < 16; ++i) expected_tag[i] = s[i] ^ ej0[i];
-    if (!fixed_time_equals(expected_tag, tag)) return false;
+    if (!fixed_time_equals(expected_tag, tag)) {
+        if (disjoint && !ciphertext.empty()) {
+            secure_zero(std::span<std::uint8_t>(dst_plaintext, ciphertext.size()));
+        }
+        return false;
+    }
     if (!ciphertext.empty()) aes_gctr(ks, j0_arr, ciphertext, dst_plaintext);
     return true;
 #endif

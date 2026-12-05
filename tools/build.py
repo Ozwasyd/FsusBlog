@@ -188,6 +188,14 @@ def main() -> int:
     if use_native:
         if mach in ('arm64', 'aarch64'):
             arch_flags = ['-mcpu=native']
+            if sys.platform == 'darwin':
+                probe = subprocess.run(
+                    [clang, '-mcpu=native', '-dM', '-E', '-x', 'c', '/dev/null'],
+                    capture_output=True, text=True,
+                )
+                if probe.returncode == 0 and '__ARM_FEATURE_CRYPTO' not in probe.stdout:
+                    # Virtualized Apple Silicon runners can degrade -mcpu=native to generic ARMv8.0.
+                    arch_flags = ['-mcpu=apple-m1']
         else:
             arch_flags = ['-march=native']
             if sys.platform.startswith('linux'):
