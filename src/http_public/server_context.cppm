@@ -209,7 +209,7 @@ private:
         std::exception_ptr err;
         std::vector<Waiter> waiters;
     };
-    struct alignas(64) Shard {
+    struct alignas(kCacheLine) Shard {
         std::mutex mu;
         std::list<LruItem> lru;
         std::unordered_map<std::uint64_t, std::list<LruItem>::iterator> index;
@@ -447,9 +447,23 @@ public:
         return snap_rcu_.load();
     }
 
+    // Strictly wait-free zero-refcount-bounce RCU borrow guard (0 shared_ptr control-block atomics!)
+    [[nodiscard]] WaitFreeStripedRcu<PublicSnapshot>::ReadGuard current_guard() const noexcept {
+        return snap_rcu_.read_guard();
+    }
+
     // Strictly wait-free O(1) read (zero loops, zero spinlocks, zero CAS retries)
     [[nodiscard]] std::shared_ptr<const HotArticlesProjection> current_hot() const noexcept {
         return hot_rcu_.load();
+    }
+
+    // Strictly wait-free zero-refcount-bounce RCU borrow guard for hot-articles projection
+    [[nodiscard]] WaitFreeStripedRcu<HotArticlesProjection>::ReadGuard current_hot_guard() const noexcept {
+        return hot_rcu_.read_guard();
+    }
+
+    [[nodiscard]] bool has_current() const noexcept {
+        return snap_rcu_.raw_current() != nullptr;
     }
 
     [[nodiscard]] bool is_current_raw(const PublicSnapshot* expected) const noexcept {
@@ -465,6 +479,12 @@ public:
 
     void require_same(const std::shared_ptr<const PublicSnapshot>& snap) const {
         if (snap_rcu_.raw_current() != snap.get()) {
+            throw PublicUnavailableError();
+        }
+    }
+
+    void require_same_raw(const PublicSnapshot* snap) const {
+        if (snap_rcu_.raw_current() != snap) {
             throw PublicUnavailableError();
         }
     }
@@ -670,7 +690,7 @@ private:
         std::atomic<std::uint64_t> count{0};
     };
 
-    struct alignas(64) Stripe {
+    struct alignas(kCacheLine) Stripe {
         std::array<std::array<DayCounter, MaxRegions>, 2> by_parity{};
     };
 

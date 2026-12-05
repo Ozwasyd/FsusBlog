@@ -145,6 +145,13 @@ enum class WorkerLane : std::uint8_t { None, General, ColdArticle, BulkExport };
 
 class Response {
 public:
+    Response() noexcept = default;
+    ~Response() noexcept = default;
+    Response(Response&&) noexcept = default;
+    Response& operator=(Response&&) noexcept = default;
+    Response(const Response& other);
+    Response& operator=(const Response& other);
+
     int status = 200;
 
 private:
@@ -263,12 +270,23 @@ public:
     std::vector<HeaderPair> headers;
 
     std::shared_ptr<const void> lifetime_guard;
+    RcuBorrowPin rcu_pin;
     std::span<const std::uint8_t> shared_body{};
     std::span<const std::uint8_t> precompressed_gzip_body{};
     std::vector<std::uint8_t> owned_body;
     bool allow_dynamic_gzip = false;
     WorkerLane worker_lane = WorkerLane::None;
     bool use_static_security_headers = false;
+
+    void materialize_lifetime_guard() noexcept {
+        if (rcu_pin) {
+            if (!lifetime_guard) {
+                lifetime_guard = rcu_pin.upgrade_and_release();
+            } else {
+                rcu_pin.release();
+            }
+        }
+    }
 
     using DeferredReply = std::function<void(Response, std::exception_ptr)>;
     using DeferredRegistration = std::function<void(DeferredReply)>;
@@ -304,12 +322,16 @@ public:
 
     static Response aeds_owned(std::vector<std::uint8_t> frame, int status_code = 200);
     static Response aeds_shared(std::shared_ptr<const void> guard, std::span<const std::uint8_t> frame, int status_code = 200);
+    static Response aeds_shared_pinned(RcuBorrowPin pin, std::span<const std::uint8_t> frame, int status_code = 200);
     static Response aeds_shared_gz(std::shared_ptr<const void> guard, std::span<const std::uint8_t> frame, std::span<const std::uint8_t> gzip_frame, int status_code = 200);
+    static Response aeds_shared_gz_pinned(RcuBorrowPin pin, std::span<const std::uint8_t> frame, std::span<const std::uint8_t> gzip_frame, int status_code = 200);
     static Response aeds_empty_success();
     static Response aeds_error(int status_code, std::string_view message, std::string_view details, std::string_view trace_id);
     static Response text(std::string body_text, int status_code = 200, std::string_view media_type = "text/plain; charset=utf-8");
     static Response html_shared(std::shared_ptr<const void> guard, std::span<const std::uint8_t> html_utf8, int status_code = 200);
+    static Response html_shared_pinned(RcuBorrowPin pin, std::span<const std::uint8_t> html_utf8, int status_code = 200);
     static Response html_shared_gz(std::shared_ptr<const void> guard, std::span<const std::uint8_t> html_utf8, std::span<const std::uint8_t> gzip_html, int status_code = 200);
+    static Response html_shared_gz_pinned(RcuBorrowPin pin, std::span<const std::uint8_t> html_utf8, std::span<const std::uint8_t> gzip_html, int status_code = 200);
     static Response bytes_owned(std::vector<std::uint8_t> data, std::string_view media_type, int status_code = 200);
 };
 
@@ -367,7 +389,7 @@ public:
 
 private:
     int limit_;
-    alignas(64) std::atomic<int> active_{0};
+    alignas(kCacheLine) std::atomic<int> active_{0};
 };
 
 enum class RatePolicy : std::uint8_t {

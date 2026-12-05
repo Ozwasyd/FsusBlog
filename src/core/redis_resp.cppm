@@ -86,8 +86,8 @@ private:
 
     RedisConfig cfg_;
     std::size_t fast_cap_ = 0;
-    alignas(64) std::atomic<std::uint64_t> fast_idle_mask_{0};
-    alignas(64) std::atomic<std::uint64_t> fast_empty_mask_{0};
+    alignas(kCacheLine) std::atomic<std::uint64_t> fast_idle_mask_{0};
+    alignas(kCacheLine) std::atomic<std::uint64_t> fast_empty_mask_{0};
     std::array<std::unique_ptr<ConnSlot>, kFastSlotCap> fast_slots_{};
     std::mutex pool_mu_;
     std::vector<std::unique_ptr<ConnSlot>> pool_;

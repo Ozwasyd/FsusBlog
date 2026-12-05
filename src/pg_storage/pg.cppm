@@ -675,10 +675,10 @@ public:
 private:
     static constexpr std::size_t kFastSlotCap = 64;
 
-    struct alignas(64) FastSlot {
+    struct alignas(kCacheLine) FastSlot {
         std::unique_ptr<PgConnection> conn;
     };
-    struct alignas(64) PaddedAtomicSize {
+    struct alignas(kCacheLine) PaddedAtomicSize {
         std::atomic<std::size_t> value{0};
     };
     struct AsyncCancelWaker {
@@ -697,9 +697,9 @@ private:
     std::size_t fast_cap_ = 0;
     std::array<std::size_t, 4> class_caps_{};
     std::array<PaddedAtomicSize, 4> class_active_{};
-    alignas(64) std::atomic<std::uint64_t> fast_idle_mask_{0};
-    alignas(64) std::atomic<std::uint64_t> fast_empty_mask_{0};
-    alignas(64) std::atomic<std::size_t> total_waiters_{0};
+    alignas(kCacheLine) std::atomic<std::uint64_t> fast_idle_mask_{0};
+    alignas(kCacheLine) std::atomic<std::uint64_t> fast_empty_mask_{0};
+    alignas(kCacheLine) std::atomic<std::size_t> total_waiters_{0};
     std::array<std::atomic<bool>, 4> has_first_lease_sample_{};
     std::array<FastSlot, kFastSlotCap> fast_slots_{};
     std::size_t active_total_ = 0;
@@ -724,7 +724,7 @@ private:
     void dispatch_async_waiters();
 
     // Recent, approximate per-class telemetry, sampled separately for queue wait and lease hold.
-    struct alignas(64) LatencyRing {
+    struct alignas(kCacheLine) LatencyRing {
         std::array<std::atomic<std::uint32_t>, 64> samples_us{};
         std::atomic<std::uint32_t> write_idx{0};
         void record(std::int64_t elapsed_ns) noexcept;

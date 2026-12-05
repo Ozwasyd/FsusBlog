@@ -16,7 +16,7 @@ struct PgQueryScheduler::Impl {
     };
 
     // Fixed-capacity cache-line-aligned slot pool (eliminates per-submit heap allocs & MPSC nodes!)
-    struct alignas(64) Slot {
+    struct alignas(kCacheLine) Slot {
         std::optional<PgPool::Lease> lease;
         Clock::time_point deadline{};
         std::stop_token cancel;
@@ -32,9 +32,9 @@ struct PgQueryScheduler::Impl {
     const std::size_t capacity;
     sys::EventPoller poller;
     // Top bit = closed flag; low 63 bits = exact count of reserved + active jobs (zero mutexes!).
-    alignas(64) std::atomic<std::uint64_t> state_{0};
-    alignas(64) std::array<std::atomic<std::uint64_t>, 2> free_mask_{};
-    alignas(64) std::array<std::atomic<std::uint64_t>, 2> ready_mask_{};
+    alignas(kCacheLine) std::atomic<std::uint64_t> state_{0};
+    alignas(kCacheLine) std::array<std::atomic<std::uint64_t>, 2> free_mask_{};
+    alignas(kCacheLine) std::array<std::atomic<std::uint64_t>, 2> ready_mask_{};
     std::vector<Slot> slots;
 
     // Everything below is confined to the readiness thread.

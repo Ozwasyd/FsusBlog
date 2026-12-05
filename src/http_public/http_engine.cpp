@@ -345,12 +345,111 @@ private:
         std::atomic<std::int64_t> tat_ns{0};
     };
 
-    struct alignas(64) Bucket {
+    struct alignas(kCacheLine) Bucket {
         std::array<Slot, Ways> ways{};
     };
 
     std::uint64_t instance_id_ = 0;
     std::unique_ptr<std::array<Bucket, NumBuckets>> buckets_;
+};
+
+// Coalesced single-cache-line (128B) server telemetry counters:
+// - All 16 counters for a thread share ONE 128B cache line (32x smaller footprint than 16 StripedCounters).
+// - Dedicated reactor threads use single-writer relaxed load+store (zero atomic LDADD/LOCK XADD on hot path).
+// - Worker/external threads use atomic fetch_add on shared fallback stripes.
+enum class ServerStat : std::size_t {
+    Requests = 0,
+    FastInline = 1,
+    FastDeferred = 2,
+    WorkerPool = 3,
+    GzipServed = 4,
+    RateLimited = 5,
+    SlowClientsEvicted = 6,
+    H2Connections = 7,
+    H2Streams = 8,
+    H2BdpGrows = 9,
+    H2SettingsAdjustments = 10,
+    H3Connections = 11,
+    H3Streams = 12,
+    H3PacketsIn = 13,
+    H3PacketsOut = 14,
+    H3BdpGrows = 15,
+    Count = 16,
+};
+
+class ShardedServerStats {
+public:
+    static constexpr std::size_t kMaxDedicated = 16; // slots 0..14 TCP reactors, slot 15 H3 reactor
+    static constexpr std::size_t kSharedStripes = 16;
+    static constexpr std::size_t kTotalStripes = kMaxDedicated + kSharedStripes;
+
+    struct alignas(kCacheLine) Stripe {
+        std::array<std::atomic<std::uint64_t>, static_cast<std::size_t>(ServerStat::Count)> vals{};
+    };
+    static_assert(sizeof(Stripe) == kCacheLine, "All 16 server stats must fit in one 128B cache line");
+
+    struct DedicatedScope {
+        const ShardedServerStats* prev_owner = nullptr;
+        std::size_t prev_slot = 0;
+        bool active = false;
+
+        DedicatedScope(const ShardedServerStats* owner, std::size_t slot) noexcept {
+            if (slot < kMaxDedicated) {
+                auto& b = tls_dedicated();
+                prev_owner = b.owner;
+                prev_slot = b.slot;
+                b.owner = owner;
+                b.slot = slot;
+                active = true;
+            }
+        }
+        ~DedicatedScope() noexcept {
+            if (active) {
+                auto& b = tls_dedicated();
+                b.owner = prev_owner;
+                b.slot = prev_slot;
+            }
+        }
+        DedicatedScope(const DedicatedScope&) = delete;
+        DedicatedScope& operator=(const DedicatedScope&) = delete;
+    };
+
+    void add(ServerStat f, std::uint64_t delta = 1) noexcept {
+        const std::size_t fi = static_cast<std::size_t>(f);
+        const auto& ded = tls_dedicated();
+        if (ded.owner == this) [[likely]] {
+            auto& cell = stripes_[ded.slot].vals[fi];
+            cell.store(cell.load(std::memory_order_relaxed) + delta, std::memory_order_relaxed);
+            return;
+        }
+        stripes_[kMaxDedicated + shared_stripe()].vals[fi].fetch_add(delta, std::memory_order_relaxed);
+    }
+
+    [[nodiscard]] std::uint64_t sum(ServerStat f) const noexcept {
+        const std::size_t fi = static_cast<std::size_t>(f);
+        std::uint64_t total = 0;
+        for (const auto& s : stripes_) {
+            total += s.vals[fi].load(std::memory_order_relaxed);
+        }
+        return total;
+    }
+
+private:
+    struct DedicatedBinding {
+        const ShardedServerStats* owner = nullptr;
+        std::size_t slot = 0;
+    };
+    static DedicatedBinding& tls_dedicated() noexcept {
+        thread_local DedicatedBinding b{};
+        return b;
+    }
+    static std::size_t shared_stripe() noexcept {
+        static std::atomic<std::size_t> next_id{0};
+        thread_local const std::size_t id = next_id.fetch_add(1, std::memory_order_relaxed) & (kSharedStripes - 1);
+        return id;
+    }
+
+    std::array<Stripe, kTotalStripes> stripes_{};
 };
 
 } // namespace
@@ -363,24 +462,9 @@ struct HttpServer::Impl {
     ImmediateConcurrencyLimiter pdf_limiter;
     ShardedGcraLimiter gcra_limiter;
 
-    StripedCounter stat_requests;
-    StripedCounter stat_fast_inline;
-    StripedCounter stat_fast_deferred;
-    StripedCounter stat_worker_pool;
-    StripedCounter stat_gzip_served;
-    StripedCounter stat_rate_limited;
-    StripedCounter stat_slow_clients_evicted;
-    StripedCounter stat_h2_connections;
-    StripedCounter stat_h2_streams;
-    StripedCounter stat_h2_bdp_grows;
-    StripedCounter stat_h2_settings_adjustments;
-    StripedCounter stat_h3_connections;
-    StripedCounter stat_h3_streams;
-    StripedCounter stat_h3_packets_in;
-    StripedCounter stat_h3_packets_out;
-    StripedCounter stat_h3_bdp_grows;
-    alignas(64) std::atomic<std::uint8_t> live_pressure{0};
-    alignas(64) std::atomic<std::int64_t> last_pressure_eval_ns{0};
+    ShardedServerStats server_stats;
+    alignas(kCacheLine) std::atomic<std::uint8_t> live_pressure{0};
+    alignas(kCacheLine) std::atomic<std::int64_t> last_pressure_eval_ns{0};
 
     int listener_fd = -1;
     std::vector<int> extra_listener_fds;
@@ -521,7 +605,7 @@ struct HttpServer::Impl {
 
         const std::size_t capacity;
         const bool prune_cancelled;
-        alignas(64) std::atomic<std::size_t> queued_approx{0};
+        alignas(kCacheLine) std::atomic<std::size_t> queued_approx{0};
         std::mutex mu;
         std::condition_variable cv;
         std::vector<Task> ring;
@@ -627,7 +711,7 @@ struct HttpServer::Impl {
 
     bool check_ip_rate(std::string_view ip, std::size_t policy_slot, int limit_per_sec, std::int64_t now_ns = 0) {
         bool ok = gcra_limiter.allow(ip, policy_slot, limit_per_sec, now_ns);
-        if (!ok) stat_rate_limited.add();
+        if (!ok) server_stats.add(ServerStat::RateLimited);
         return ok;
     }
 
@@ -787,7 +871,7 @@ struct HttpServer::Impl {
             resp.owned_body.clear();
             resp.set_header("Content-Encoding", "gzip");
             resp.set_header("Vary", "Accept-Encoding");
-            stat_gzip_served.add();
+            server_stats.add(ServerStat::GzipServed);
             return false;
         }
 
@@ -800,10 +884,11 @@ struct HttpServer::Impl {
             if (gz.size() + 64 < raw.size()) {
                 resp.shared_body = {};
                 resp.lifetime_guard.reset();
+                resp.rcu_pin.release();
                 resp.owned_body = std::move(gz);
                 resp.set_header("Content-Encoding", "gzip");
                 resp.set_header("Vary", "Accept-Encoding");
-                stat_gzip_served.add();
+                server_stats.add(ServerStat::GzipServed);
             }
         }
         return false;
@@ -890,7 +975,7 @@ struct HttpServer::Impl {
         std::optional<ImmediateConcurrencyLimiter::Permit>* waiting_permit = nullptr,
         std::int64_t now_ns = 0) {
         if (!already_admitted) {
-            stat_requests.add();
+            server_stats.add(ServerStat::Requests);
             if (req.trace_id.empty()) fill_trace_id_in_place(req.trace_id);
 
             if (cfg.trust_loopback_proxy) {
@@ -944,7 +1029,7 @@ struct HttpServer::Impl {
                 if (auto blocked = cfg.pre_route_shield(req)) {
                     if (materialize_static_headers) apply_security_headers(req, *blocked);
                     else blocked->use_static_security_headers = true;
-                    return *blocked;
+                    return std::move(*blocked);
                 }
             }
         }
@@ -1029,7 +1114,9 @@ struct HttpServer::Impl {
     }
 
     Response dispatch(Request& req) {
-        return dispatch_internal(req, nullptr, true);
+        auto resp = dispatch_internal(req, nullptr, true);
+        resp.materialize_lifetime_guard();
+        return resp;
     }
 };
 
@@ -1582,6 +1669,7 @@ void strip_head_body(Response& resp) noexcept {
     }
     resp.shared_body = {};
     resp.precompressed_gzip_body = {};
+    resp.rcu_pin.release();
     resp.owned_body.clear();
 }
 
@@ -1635,22 +1723,22 @@ Response HttpServer::dispatch_through_pipeline(Request& req) {
 HttpServerStats HttpServer::stats() const noexcept {
     if (!impl_) return {};
     return HttpServerStats{
-        .requests_total = impl_->stat_requests.sum(),
-        .fast_path_inline_total = impl_->stat_fast_inline.sum(),
-        .fast_path_deferred_total = impl_->stat_fast_deferred.sum(),
-        .worker_pool_total = impl_->stat_worker_pool.sum(),
-        .gzip_responses_total = impl_->stat_gzip_served.sum(),
-        .rate_limited_total = impl_->stat_rate_limited.sum(),
-        .slow_clients_evicted_total = impl_->stat_slow_clients_evicted.sum(),
-        .h2_connections_total = impl_->stat_h2_connections.sum(),
-        .h2_streams_total = impl_->stat_h2_streams.sum(),
-        .h2_bdp_window_grows_total = impl_->stat_h2_bdp_grows.sum(),
-        .h2_settings_adjustments_total = impl_->stat_h2_settings_adjustments.sum(),
-        .h3_connections_total = impl_->stat_h3_connections.sum(),
-        .h3_streams_total = impl_->stat_h3_streams.sum(),
-        .h3_packets_in_total = impl_->stat_h3_packets_in.sum(),
-        .h3_packets_out_total = impl_->stat_h3_packets_out.sum(),
-        .h3_bdp_window_grows_total = impl_->stat_h3_bdp_grows.sum(),
+        .requests_total = impl_->server_stats.sum(ServerStat::Requests),
+        .fast_path_inline_total = impl_->server_stats.sum(ServerStat::FastInline),
+        .fast_path_deferred_total = impl_->server_stats.sum(ServerStat::FastDeferred),
+        .worker_pool_total = impl_->server_stats.sum(ServerStat::WorkerPool),
+        .gzip_responses_total = impl_->server_stats.sum(ServerStat::GzipServed),
+        .rate_limited_total = impl_->server_stats.sum(ServerStat::RateLimited),
+        .slow_clients_evicted_total = impl_->server_stats.sum(ServerStat::SlowClientsEvicted),
+        .h2_connections_total = impl_->server_stats.sum(ServerStat::H2Connections),
+        .h2_streams_total = impl_->server_stats.sum(ServerStat::H2Streams),
+        .h2_bdp_window_grows_total = impl_->server_stats.sum(ServerStat::H2BdpGrows),
+        .h2_settings_adjustments_total = impl_->server_stats.sum(ServerStat::H2SettingsAdjustments),
+        .h3_connections_total = impl_->server_stats.sum(ServerStat::H3Connections),
+        .h3_streams_total = impl_->server_stats.sum(ServerStat::H3Streams),
+        .h3_packets_in_total = impl_->server_stats.sum(ServerStat::H3PacketsIn),
+        .h3_packets_out_total = impl_->server_stats.sum(ServerStat::H3PacketsOut),
+        .h3_bdp_window_grows_total = impl_->server_stats.sum(ServerStat::H3BdpGrows),
         .pressure_level = impl_->current_pressure(),
     };
 }
@@ -1705,7 +1793,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
 
     static constexpr std::uint64_t kListenerEventTag = std::numeric_limits<std::uint64_t>::max() - 1ULL;
 
-    struct alignas(64) WorkerCtx {
+    struct alignas(kCacheLine) WorkerCtx {
         sys::EventPoller poller;
         int own_listener_fd = -1; // Per-reactor direct accept FD (io_threads==1 or Linux SO_REUSEPORT)
         LockFreeMpscQueue<sys::AcceptedClient> incoming_clients;
@@ -1761,6 +1849,9 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
     for (std::size_t wi = 0; wi < io_threads; ++wi) {
         impl_->workers.emplace_back([this, worker_ctxs, wi]() {
             sys::set_thread_io_priority();
+            ShardedServerStats::DedicatedScope stat_scope(
+                &impl_->server_stats,
+                wi < (ShardedServerStats::kMaxDedicated - 1) ? wi : ShardedServerStats::kMaxDedicated);
             auto& wctx = *(*worker_ctxs)[wi];
             std::uint64_t local_conn_seq = 1;
             const std::uint64_t reactor_id_prefix = static_cast<std::uint64_t>(wi) << 48;
@@ -2009,6 +2100,72 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 return true;
             };
 
+            // Zero-copy direct synchronous flush for inline HTTP/1.1 responses:
+            // Writes headers+body directly while resp.rcu_pin stays alive on the stack (0 shared_ptr refcount
+            // atomics across cores, 0 cs.active_resp 420B move/teardown on 1-syscall writes!).
+            // On EAGAIN partial write or sendfile, promotes rcu_pin -> lifetime_guard immediately.
+            auto try_flush_inline_http = [&](ConnState& cs, Response& resp, std::int64_t now_ns) -> bool {
+                if (resp.sendfile_fd >= 0) [[unlikely]] {
+                    resp.materialize_lifetime_guard();
+                    cs.active_resp = std::move(resp);
+                    cs.has_active_resp = true;
+                    return try_flush_http(cs, now_ns);
+                }
+                std::span<const std::uint8_t> body_span =
+                    !resp.shared_body.empty() ? resp.shared_body : std::span<const std::uint8_t>(resp.owned_body);
+                const std::size_t hdr_len = cs.resp_header_bytes.size();
+                std::size_t hdr_sent = 0;
+                std::size_t body_sent = 0;
+                while (hdr_sent < hdr_len || body_sent < body_span.size()) {
+                    std::array<sys::IoSpan, 2> iov{};
+                    std::size_t iov_cnt = 0;
+                    if (hdr_sent < hdr_len) {
+                        iov[iov_cnt++] = sys::IoSpan{
+                            reinterpret_cast<const std::uint8_t*>(cs.resp_header_bytes.data()) + hdr_sent,
+                            hdr_len - hdr_sent
+                        };
+                    }
+                    if (body_sent < body_span.size()) {
+                        iov[iov_cnt++] = sys::IoSpan{
+                            body_span.data() + body_sent,
+                            body_span.size() - body_sent
+                        };
+                    }
+                    bool wb = false;
+                    auto written = sys::writev_nonblocking(cs.fd, std::span<const sys::IoSpan>(iov.data(), iov_cnt), wb);
+                    if (written > 0) [[likely]] {
+                        cs.last_activity_ns = now_ns;
+                        auto rem = static_cast<std::size_t>(written);
+                        const std::size_t hdr_rem = hdr_len - hdr_sent;
+                        if (rem <= hdr_rem) {
+                            hdr_sent += rem;
+                        } else {
+                            hdr_sent = hdr_len;
+                            body_sent += (rem - hdr_rem);
+                        }
+                    } else if (wb) {
+                        resp.materialize_lifetime_guard();
+                        cs.active_resp = std::move(resp);
+                        cs.has_active_resp = true;
+                        cs.hdr_sent = hdr_sent;
+                        cs.body_sent = body_sent;
+                        set_interest(cs, false, true);
+                        return true;
+                    } else {
+                        return false;
+                    }
+                }
+                if (cs.resp_header_bytes.capacity() > 8192) {
+                    std::string{}.swap(cs.resp_header_bytes);
+                } else {
+                    cs.resp_header_bytes.clear();
+                }
+                cs.last_activity_ns = now_ns;
+                if (!cs.keep_alive) return false;
+                set_interest(cs, true, false);
+                return true;
+            };
+
             // Shared async WorkPool execution engine (handles direct responses, deferred_work, and deferred_registration)
             auto enqueue_worker_execution = [&](
                 WorkerLane lane, int cfd, std::uint64_t cid, std::uint32_t h2_stream_id, bool ka,
@@ -2122,7 +2279,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
             };
 
             auto offload_to_work_pool = [&](ConnState& cs, Request req, Router::MatchResult matched, std::int64_t now_ns, bool already_admitted, WorkerLane lane) -> bool {
-                impl_->stat_worker_pool.add();
+                impl_->server_stats.add(ServerStat::WorkerPool);
                 cs.in_flight_async = true;
                 cs.last_activity_ns = now_ns;
                 std::stop_token cancel;
@@ -2172,7 +2329,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     return impl_->make_pipeline_error(req, 500, "Duplicate stream dispatch.");
                 }
                 std::stop_token cancel = it->second.get_token();
-                impl_->stat_worker_pool.add();
+                impl_->server_stats.add(ServerStat::WorkerPool);
                 cs.last_activity_ns = now_ns;
                 req.on_reactor_thread = false;
                 if (lane == WorkerLane::BulkExport) {
@@ -2228,7 +2385,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     return submit_h2_file_read(cs, stream_id, file, offset, length);
                 };
                 const auto dispatch = [&](std::uint32_t stream_id, Request& request) -> std::optional<Response> {
-                    impl_->stat_h2_streams.add();
+                    impl_->server_stats.add(ServerStat::H2Streams);
                     request.remote_ip = cs.remote_ip;
                     request.peer_is_loopback = cs.is_loopback;
                     auto matched = impl_->router.match(request.method, request.path, request.route_params);
@@ -2242,10 +2399,11 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         Response resp = impl_->dispatch_internal(request, &matched, false, false, nullptr, now_ns);
                         request.on_reactor_thread = false;
                         if (resp.worker_lane != WorkerLane::None) {
-                            impl_->stat_fast_deferred.add();
+                            impl_->server_stats.add(ServerStat::FastDeferred);
                             return offload_h2_stream(cs, stream_id, request, std::move(matched), now_ns, true, resp.worker_lane);
                         }
-                        impl_->stat_fast_inline.add();
+                        impl_->server_stats.add(ServerStat::FastInline);
+                        resp.materialize_lifetime_guard();
                         return resp;
                     }
                     return offload_h2_stream(cs, stream_id, request, std::move(matched), now_ns, false, WorkerLane::General);
@@ -2338,7 +2496,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             break;
                         }
                         if (const auto grows = h2.connection.take_bdp_window_grows(); grows > 0) {
-                            impl_->stat_h2_bdp_grows.add(grows);
+                            impl_->server_stats.add(ServerStat::H2BdpGrows, grows);
                         }
                         // On RST_STREAM, immediately cancel any in-flight worker or queued completion.
                         constexpr std::uint8_t kRstStreamFrame = 3;
@@ -2521,7 +2679,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         req.on_reactor_thread = true;
                         Response resp = impl_->dispatch_internal(req, &matched, false, false, nullptr, now_ns);
                         if (resp.worker_lane != WorkerLane::None) {
-                            impl_->stat_fast_deferred.add();
+                            impl_->server_stats.add(ServerStat::FastDeferred);
                             Request moved_req = std::move(req);
                             reusable_req = Request{};
                             reusable_req.headers.reserve(16);
@@ -2530,12 +2688,10 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             if (!offload_to_work_pool(cs, std::move(moved_req), std::move(matched), now_ns, true, resp.worker_lane)) return false;
                             break;
                         }
-                        impl_->stat_fast_inline.add();
+                        impl_->server_stats.add(ServerStat::FastInline);
                         serialize_http_headers_into(req, resp, cs.keep_alive, cs.resp_header_bytes, impl_->alt_svc_header);
                         if (req.method == Method::Head) strip_head_body(resp);
-                        cs.active_resp = std::move(resp);
-                        cs.has_active_resp = true;
-                        if (!try_flush_http(cs, now_ns)) return false;
+                        if (!try_flush_inline_http(cs, resp, now_ns)) return false;
                     } else {
                         Request moved_req = std::move(req);
                         reusable_req = Request{};
@@ -2729,7 +2885,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                                 if (!h2.connection.apply_pressure(pressure, sink, now_ns, &emitted_settings)) {
                                     evict_fds.push_back(cfd);
                                 } else if (emitted_settings) {
-                                    impl_->stat_h2_settings_adjustments.add();
+                                    impl_->server_stats.add(ServerStat::H2SettingsAdjustments);
                                     const auto wr = h2.output.flush_fd(cs->fd);
                                     if (wr == http2::WriteResult::Failed) {
                                         evict_fds.push_back(cfd);
@@ -2750,7 +2906,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         }
                     }
                     for (int dfd : evict_fds) {
-                        impl_->stat_slow_clients_evicted.add();
+                        impl_->server_stats.add(ServerStat::SlowClientsEvicted);
                         close_conn(dfd);
                     }
                     for (int dfd : graceful_h2_fds) {
@@ -2763,7 +2919,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             h2.closing = true;
                             (void)h2.output.flush_fd(cs->fd);
                             if (h2.output.empty()) {
-                                impl_->stat_slow_clients_evicted.add();
+                                impl_->server_stats.add(ServerStat::SlowClientsEvicted);
                                 close_conn(dfd);
                             } else {
                                 set_interest(*cs, false, true);
@@ -2979,7 +3135,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             }
                             cs.protocol = ConnProtocol::Http2;
                             cs.header_start_ns = 0;
-                            impl_->stat_h2_connections.add();
+                            impl_->server_stats.add(ServerStat::H2Connections);
                             cs.h2 = std::make_unique<H2ConnState>(http2::ConnectionConfig{
                                 .max_concurrent_streams = impl_->cfg.h2_max_concurrent_streams,
                                 .adaptive_bdp = impl_->cfg.adaptive_transport,
@@ -3096,7 +3252,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
             std::uint64_t stream_id = 0;
             std::shared_ptr<http3::ServerConnection::FileRead> read;
         };
-        struct alignas(64) H3ReactorCtx {
+        struct alignas(kCacheLine) H3ReactorCtx {
             sys::EventPoller poller;
             LockFreeMpscQueue<CompletedH3Resp> completed;
             LockFreeMpscQueue<CompletedH3FileRead> completed_file_reads;
@@ -3109,6 +3265,8 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
 
         impl_->workers.emplace_back([this, h3_ctx]() {
             sys::set_thread_io_priority();
+            ShardedServerStats::DedicatedScope h3_stat_scope(
+                &impl_->server_stats, ShardedServerStats::kMaxDedicated - 1);
             constexpr std::size_t kMaxQuicConnections = 4096;
             constexpr std::size_t kLocalCidLen = 8;
             constexpr std::size_t kBatch = 64;
@@ -3201,22 +3359,22 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         const std::size_t sent_cnt = sys::udp_send_batch(
                             impl_->udp_fd, std::span<const sys::UdpTxDatagram>(tx_batch.data(), queued), wb);
 #endif
-                        if (sent_cnt > 0) impl_->stat_h3_packets_out.add(sent_cnt);
+                        if (sent_cnt > 0) impl_->server_stats.add(ServerStat::H3PacketsOut, sent_cnt);
                         if (sent_cnt < queued || wb) break;
                     }
                     if (n < kBatch && !peer.conn.wants_file_window_poll()) break;
                 }
                 if (const auto done = peer.conn.take_streams_completed_delta(); done > 0) {
-                    impl_->stat_h3_streams.add(done);
+                    impl_->server_stats.add(ServerStat::H3Streams, done);
                 }
                 if (const auto grows = peer.conn.take_bdp_window_grows(); grows > 0) {
-                    impl_->stat_h3_bdp_grows.add(grows);
+                    impl_->server_stats.add(ServerStat::H3BdpGrows, grows);
                 }
             };
 
             auto offload_h3_stream = [&](H3PeerState& peer, std::uint64_t stream_id, Request& req,
                                          Router::MatchResult matched, bool already_admitted, WorkerLane lane) -> std::optional<Response> {
-                impl_->stat_worker_pool.add();
+                impl_->server_stats.add(ServerStat::WorkerPool);
                 auto req_ptr = std::make_shared<Request>(std::move(req));
                 auto [cit, _] = peer.in_flight_cancels.try_emplace(stream_id);
                 std::stop_token cancel = cit->second.get_token();
@@ -3347,10 +3505,11 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         Response resp = impl_->dispatch_internal(request, &matched, false, false, nullptr, now_ns);
                         request.on_reactor_thread = false;
                         if (resp.worker_lane != WorkerLane::None) {
-                            impl_->stat_fast_deferred.add();
+                            impl_->server_stats.add(ServerStat::FastDeferred);
                             return offload_h3_stream(p, stream_id, request, std::move(matched), true, resp.worker_lane);
                         }
-                        impl_->stat_fast_inline.add();
+                        impl_->server_stats.add(ServerStat::FastInline);
+                        resp.materialize_lifetime_guard();
                         return resp;
                     }
                     return offload_h3_stream(p, stream_id, request, std::move(matched), false, WorkerLane::General);
@@ -3432,7 +3591,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     for (std::size_t i = 0; i < cnt; ++i) {
                         const auto dg = std::span<std::uint8_t>(rx_ptrs[i], rx_meta[i].size);
                         const auto& from_ep = rx_meta[i].peer;
-                        impl_->stat_h3_packets_in.add();
+                        impl_->server_stats.add(ServerStat::H3PacketsIn);
 
                         quic::ParsedPacketHeader hdr{};
                         if (!quic::parse_packet_header(dg, kLocalCidLen, hdr)) continue;
@@ -3459,7 +3618,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             const auto vn = quic::encode_version_negotiation(hdr.scid, hdr.dcid);
                             bool wb = false;
                             if (sys::udp_sendto_nonblocking(impl_->udp_fd, vn, from_ep, wb) > 0) {
-                                impl_->stat_h3_packets_out.add();
+                                impl_->server_stats.add(ServerStat::H3PacketsOut);
                             }
                             continue;
                         }
@@ -3497,7 +3656,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                                     by_cid.emplace(hdr.dcid, peer);
                                 }
                                 peers.push_back(peer);
-                                impl_->stat_h3_connections.add();
+                                impl_->server_stats.add(ServerStat::H3Connections);
                                 mark_dirty(peer.get());
                             }
                         }
