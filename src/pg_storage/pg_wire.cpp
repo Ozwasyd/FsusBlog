@@ -861,18 +861,6 @@ namespace {
     return pg_wymix(h, len ^ kS2);
 }
 
-[[nodiscard]] inline std::uint64_t hash_sql_and_params(
-    std::string_view sql,
-    std::span<const PgParam> params,
-    std::uint64_t& out_oid_sig) noexcept {
-    std::uint64_t sig = 0x9e3779b97f4a7c15ULL ^ (static_cast<std::uint64_t>(params.size()) * 0xbf58476d1ce4e5b9ULL);
-    for (const auto& p : params) {
-        sig = pg_wymix(sig ^ static_cast<std::uint64_t>(p.type_oid), 0x94d049bb133111ebULL);
-    }
-    out_oid_sig = sig;
-    return fast_hash_bytes(sql.data(), sql.size(), sig);
-}
-
 inline void format_stmt_name(std::uint64_t seq, std::string& out) {
     char buf[24];
     buf[0] = 's';
@@ -898,18 +886,18 @@ struct TransparentStrEq {
 } // namespace
 
 bool wire_detail::MessageReader::take(MessageView& out) {
-    if (needed_ == 0) {
+    if (needed_ == 0) [[likely]] {
         constexpr std::int32_t max_length = 256 * 1024 * 1024;
-        if (end_ - begin_ < 5) return false;
+        if (end_ - begin_ < 5) [[unlikely]] return false;
         const auto type = static_cast<char>(buffer_[begin_]);
         const auto length = read_i32_be(buffer_.data() + begin_ + 1);
-        if (length < 4 || length > max_length) {
+        if (length < 4 || length > max_length) [[unlikely]] {
             throw PgError("Invalid PostgreSQL wire message length.");
         }
         const auto size = static_cast<std::size_t>(length - 4);
         const auto body_start = begin_ + 5;
         const auto available = end_ - body_start;
-        if (size <= available) {
+        if (size <= available) [[likely]] {
             out = {type, std::span(buffer_).subspan(body_start, size)};
             begin_ = body_start + size;
             return true;
@@ -982,10 +970,9 @@ void wire_detail::MessageReader::shrink_idle_buffers() noexcept {
 
 struct PgConnection::Impl {
     static constexpr std::size_t kMaxPreparedCache = 2048;
-    static constexpr std::size_t kL0PreparedSlots = 64; // power of 2 direct-mapped L0 prepared cache
+    static constexpr std::size_t kL0PreparedSlots = 128; // power of 2 direct-mapped L0 prepared cache
 
     struct ColDesc {
-        std::string name;
         std::uint32_t type_oid = 0;
         bool is_binary = false;
         bool want_binary = false;
@@ -998,8 +985,6 @@ struct PgConnection::Impl {
         bool cols_known = false;
     };
     struct L0PreparedSlot {
-        std::uint64_t hash = 0;
-        std::uint64_t oid_sig = 0;
         const std::string* full_key = nullptr;
         CachedStmt* stmt = nullptr;
         std::uint32_t sql_len = 0;
@@ -1104,11 +1089,13 @@ struct PgConnection::Impl {
         std::string_view sql,
         std::span<const PgParam> params,
         const std::string** out_full_key = nullptr) {
-        std::uint64_t oid_sig = 0;
-        const std::uint64_t h = hash_sql_and_params(sql, params, oid_sig);
-        auto& slot = l0_prepared[h & (kL0PreparedSlots - 1)];
-        if (slot.stmt != nullptr && slot.hash == h && slot.oid_sig == oid_sig &&
-            slot.sql_len == sql.size() && slot.param_count == params.size()) [[likely]] {
+        // O(1) pointer+length L0 index skips hashing 300B+ SQL on every warm hit while still verifying exact bytes & OIDs!
+        const std::size_t l0_idx =
+            (((reinterpret_cast<std::uintptr_t>(sql.data()) * 0x9E3779B97F4A7C15ULL) >> 57) ^
+             (sql.size() + (params.size() * 17u))) &
+            (kL0PreparedSlots - 1);
+        auto& slot = l0_prepared[l0_idx];
+        if (slot.stmt != nullptr && slot.sql_len == sql.size() && slot.param_count == params.size()) [[likely]] {
             const auto* kdata = slot.full_key->data();
             if (sql.empty() || std::memcmp(kdata, sql.data(), sql.size()) == 0) [[likely]] {
                 bool oids_match = true;
@@ -1131,8 +1118,6 @@ struct PgConnection::Impl {
         // L0 miss -> build canonical key and probe L1 prepared_cache
         std::string_view key_sv = fill_cache_key(sql, params);
         if (auto it = prepared_cache.find(key_sv); it != prepared_cache.end()) [[likely]] {
-            slot.hash = h;
-            slot.oid_sig = oid_sig;
             slot.full_key = &it->first;
             slot.stmt = &it->second;
             slot.sql_len = static_cast<std::uint32_t>(sql.size());
@@ -1249,7 +1234,13 @@ struct PgConnection::Impl {
         return sock.read_some(dest);
     }
 
-    MsgView read_message_view(std::span<const std::uint8_t>* pending = nullptr) {
+    [[nodiscard]] inline MsgView read_message_view(std::span<const std::uint8_t>* pending = nullptr) {
+        MsgView message;
+        if (rx.take(message)) [[likely]] return message;
+        return read_message_view_slow(pending);
+    }
+
+    [[gnu::noinline]] MsgView read_message_view_slow(std::span<const std::uint8_t>* pending) {
         try {
             MsgView message;
             while (!rx.take(message)) {
@@ -1486,20 +1477,22 @@ struct PgConnection::Impl {
         std::int16_t count = read_i16_be(body.data());
         if (count <= 0) return cols;
         cols.reserve(static_cast<std::size_t>(count));
+        const std::uint8_t* const raw = body.data();
+        const std::size_t bsz = body.size();
         std::size_t off = 2;
-        for (std::int16_t i = 0; i < count && off < body.size(); ++i) {
-            std::size_t nul = off;
-            while (nul < body.size() && body[nul] != 0) ++nul;
-            ColDesc cd;
-            cd.name.assign(reinterpret_cast<const char*>(body.data() + off), nul - off);
-            off = nul + 1;
-            if (off + 18 > body.size()) break;
-            cd.type_oid = read_u32_be(body.data() + off + 6);
-            std::int16_t fmt = read_i16_be(body.data() + off + 16);
-            cd.is_binary = (fmt == 1);
-            cd.want_binary = supports_binary_result_oid(cd.type_oid);
+        for (std::int16_t i = 0; i < count && off < bsz; ++i) {
+            const void* nul_ptr = std::memchr(raw + off, 0, bsz - off);
+            if (!nul_ptr) break;
+            off = static_cast<std::size_t>(static_cast<const std::uint8_t*>(nul_ptr) - raw) + 1;
+            if (off + 18 > bsz) break;
+            const std::uint32_t type_oid = read_u32_be(raw + off + 6);
+            const std::int16_t fmt = read_i16_be(raw + off + 16);
+            cols.push_back(ColDesc{
+                .type_oid = type_oid,
+                .is_binary = (fmt == 1),
+                .want_binary = supports_binary_result_oid(type_oid),
+            });
             off += 18;
-            cols.push_back(std::move(cd));
         }
         return cols;
     }
@@ -1512,46 +1505,75 @@ struct PgConnection::Impl {
         std::span<const ColDesc> cols,
         RowFn&& on_row) {
         if (body.size() < 2) [[unlikely]] return;
-        std::int16_t count = read_i16_be(body.data());
+        const std::int16_t count = read_i16_be(body.data());
         if (count < 0) [[unlikely]] return;
         const std::size_t ncols = static_cast<std::size_t>(count);
 
-        std::array<PgRowView::CellSlice, 32> stack_cells;
+        // Uninitialized stack buffer eliminates 768-byte default-init memset per DataRow!
+        static_assert(std::is_trivially_copyable_v<PgRowView::CellSlice>);
+        alignas(PgRowView::CellSlice) std::byte stack_raw[32 * sizeof(PgRowView::CellSlice)];
         std::vector<PgRowView::CellSlice> heap_cells;
-        PgRowView::CellSlice* cells_ptr = stack_cells.data();
-        if (ncols > stack_cells.size()) [[unlikely]] {
+        PgRowView::CellSlice* cells_ptr = reinterpret_cast<PgRowView::CellSlice*>(stack_raw);
+        if (ncols > 32) [[unlikely]] {
             heap_cells.resize(ncols);
             cells_ptr = heap_cells.data();
         }
 
-        const std::uint8_t* raw = body.data();
+        const std::uint8_t* const raw = body.data();
         const std::size_t body_sz = body.size();
-        const ColDesc* col_ptr = cols.data();
+        const ColDesc* const col_ptr = cols.data();
         const std::size_t col_sz = cols.size();
+        const bool cols_cover_all = (ncols <= col_sz);
         std::size_t off = 2;
-        for (std::size_t i = 0; i < ncols && off + 4 <= body_sz; ++i) {
-            std::int32_t len = read_i32_be(raw + off);
-            off += 4;
-            auto& cs = cells_ptr[i];
-            if (i < col_sz) [[likely]] {
-                cs.type_oid = col_ptr[i].type_oid;
-                cs.is_binary = col_ptr[i].is_binary;
-            } else {
-                cs.type_oid = 0;
-                cs.is_binary = false;
+        std::size_t filled = 0;
+        if (cols_cover_all) [[likely]] {
+            for (; filled < ncols && off + 4 <= body_sz; ++filled) {
+                const std::int32_t len = read_i32_be(raw + off);
+                off += 4;
+                auto& cs = cells_ptr[filled];
+                cs.type_oid = col_ptr[filled].type_oid;
+                cs.is_binary = col_ptr[filled].is_binary;
+                if (len < 0) {
+                    cs.is_null = true;
+                    cs.ptr = nullptr;
+                    cs.len = 0;
+                } else {
+                    const auto ulen = static_cast<std::size_t>(len);
+                    if (off + ulen > body_sz) [[unlikely]] throw PgError("Truncated PostgreSQL DataRow cell.");
+                    cs.is_null = false;
+                    cs.ptr = raw + off;
+                    cs.len = ulen;
+                    off += ulen;
+                }
             }
-            if (len < 0) {
-                cs.is_null = true;
-                cs.ptr = nullptr;
-                cs.len = 0;
-            } else {
-                const auto ulen = static_cast<std::size_t>(len);
-                if (off + ulen > body_sz) [[unlikely]] throw PgError("Truncated PostgreSQL DataRow cell.");
-                cs.is_null = false;
-                cs.ptr = raw + off;
-                cs.len = ulen;
-                off += ulen;
+        } else {
+            for (; filled < ncols && off + 4 <= body_sz; ++filled) {
+                const std::int32_t len = read_i32_be(raw + off);
+                off += 4;
+                auto& cs = cells_ptr[filled];
+                if (filled < col_sz) {
+                    cs.type_oid = col_ptr[filled].type_oid;
+                    cs.is_binary = col_ptr[filled].is_binary;
+                } else {
+                    cs.type_oid = 0;
+                    cs.is_binary = false;
+                }
+                if (len < 0) {
+                    cs.is_null = true;
+                    cs.ptr = nullptr;
+                    cs.len = 0;
+                } else {
+                    const auto ulen = static_cast<std::size_t>(len);
+                    if (off + ulen > body_sz) [[unlikely]] throw PgError("Truncated PostgreSQL DataRow cell.");
+                    cs.is_null = false;
+                    cs.ptr = raw + off;
+                    cs.len = ulen;
+                    off += ulen;
+                }
             }
+        }
+        for (; filled < ncols; ++filled) {
+            cells_ptr[filled] = PgRowView::CellSlice{};
         }
         on_row(PgRowView(cells_ptr, ncols));
     }
@@ -1708,7 +1730,8 @@ struct PgConnection::Impl {
         bool described_ok = false;
 
         bool callable = true;
-        if constexpr (std::is_same_v<std::decay_t<RowFn>, std::function<void(const PgRowView&)>>) {
+        if constexpr (std::is_same_v<std::decay_t<RowFn>, std::function<void(const PgRowView&)>> ||
+                      std::is_same_v<std::decay_t<RowFn>, PgRowCallbackRef>) {
             callable = static_cast<bool>(on_row);
         }
         bool in_callback = false;
@@ -2116,17 +2139,27 @@ PgResult PgConnection::query(std::string_view sql, std::span<const PgParam> para
 std::int64_t PgConnection::query_each(
     std::string_view sql,
     std::span<const PgParam> params,
-    const std::function<void(const PgRowView&)>& on_row) {
+    PgRowCallbackRef on_row) {
     if (!impl_ || !impl_->sock.valid()) throw PgError("PostgreSQL connection is closed.");
     return impl_->exec_single(sql, params, /*skip_describe=*/false, on_row);
 }
 
 std::vector<std::int64_t> PgConnection::execute_pipeline(std::span<const PgPipelineItem> items) {
+    std::vector<std::int64_t> affected(items.size(), 0);
+    if (!items.empty()) execute_pipeline_impl(items, affected.data(), /*append_commit=*/false);
+    return affected;
+}
+
+void PgConnection::execute_pipeline_discard(std::span<const PgPipelineItem> items) {
+    if (!items.empty()) execute_pipeline_impl(items, nullptr, /*append_commit=*/false);
+}
+
+void PgConnection::execute_pipeline_impl(std::span<const PgPipelineItem> items, std::int64_t* out_affected, bool append_commit) {
     if (!impl_ || !impl_->sock.valid()) throw PgError("PostgreSQL connection is closed.");
     if (impl_->inflight_active) throw PgError("PostgreSQL connection has an active stepped query.");
-    const std::size_t n = items.size();
-    std::vector<std::int64_t> affected(n, 0);
-    if (n == 0) return affected;
+    const std::size_t n_items = items.size();
+    const std::size_t n = n_items + (append_commit ? 1uz : 0uz);
+    if (n == 0) return;
 
     auto& plans = impl_->reusable_pipe_plans;
     if (plans.size() < n) plans.resize(n);
@@ -2140,11 +2173,37 @@ std::vector<std::int64_t> PgConnection::execute_pipeline(std::span<const PgPipel
     if (pkt.capacity() < n * 128) pkt.reserve(n * 192);
     impl_->append_pending_closes(pkt);
 
-    for (std::size_t i = 0; i < n; ++i) {
-        const auto& item = items[i];
+    static constexpr std::string_view kCommitSql = "COMMIT";
+    const char* prev_sql_ptr = nullptr;
+    std::size_t prev_sql_len = 0;
+    std::span<const PgParam> prev_params{};
+    Impl::CachedStmt* prev_cached = nullptr;
+    const std::string* prev_cached_key_ptr = nullptr;
+
+    auto encode_one = [&](std::size_t i, std::string_view sql, std::span<const PgParam> params, bool skip_describe) {
         auto& pl = plans[i];
         const std::string* cached_key_ptr = nullptr;
-        Impl::CachedStmt* cached = impl_->lookup_prepared_l0(item.sql, item.params, &cached_key_ptr);
+        Impl::CachedStmt* cached = nullptr;
+        // Intra-pipeline zero-memcmp reuse when adjacent items share the same live SQL literal & param OIDs
+        if (prev_cached != nullptr && sql.data() == prev_sql_ptr && sql.size() == prev_sql_len &&
+            params.size() == prev_params.size()) {
+            bool same_oids = true;
+            for (std::size_t k = 0; k < params.size(); ++k) {
+                if (params[k].type_oid != prev_params[k].type_oid) { same_oids = false; break; }
+            }
+            if (same_oids) {
+                cached = prev_cached;
+                cached_key_ptr = prev_cached_key_ptr;
+            }
+        }
+        if (cached == nullptr) {
+            cached = impl_->lookup_prepared_l0(sql, params, &cached_key_ptr);
+        }
+        prev_sql_ptr = sql.data();
+        prev_sql_len = sql.size();
+        prev_params = params;
+        prev_cached = cached;
+        prev_cached_key_ptr = cached_key_ptr;
         std::string_view stmt_name_sv;
 
         if (cached != nullptr) [[likely]] {
@@ -2155,7 +2214,7 @@ std::vector<std::int64_t> PgConnection::execute_pipeline(std::span<const PgPipel
             ++impl_->cache_hits;
             if (pl.cached->cols_known) [[likely]] {
                 pl.need_describe = false;
-            } else if (!item.skip_describe) {
+            } else if (!skip_describe) {
                 pl.need_describe = true;
                 pl.need_update_cols = true;
             }
@@ -2172,12 +2231,12 @@ std::vector<std::int64_t> PgConnection::execute_pipeline(std::span<const PgPipel
                 // Same uncached SQL already emitted Parse earlier in this exact pipeline batch -> reuse its name!
                 stmt_name_sv = plans[dup_idx].new_stmt_name;
                 pl.need_parse = false;
-                pl.need_describe = !item.skip_describe;
+                pl.need_describe = !skip_describe;
                 ++impl_->cache_hits;
             } else {
                 ++impl_->cache_misses;
                 pl.need_parse = true;
-                pl.need_describe = !item.skip_describe;
+                pl.need_describe = !skip_describe;
                 if (impl_->tx_status != 'E') {
                     pl.cache_key.assign(key_sv);
                     format_stmt_name(++impl_->next_stmt_seq, pl.new_stmt_name);
@@ -2188,9 +2247,17 @@ std::vector<std::int64_t> PgConnection::execute_pipeline(std::span<const PgPipel
         }
 
         Impl::append_parse_bind_desc_exec(
-            pkt, stmt_name_sv, item.sql, item.params,
-            pl.need_parse, pl.need_describe, item.skip_describe, pl.cached,
+            pkt, stmt_name_sv, sql, params,
+            pl.need_parse, pl.need_describe, skip_describe, pl.cached,
             /*append_sync=*/(i + 1 == n));
+    };
+
+    for (std::size_t i = 0; i < n_items; ++i) {
+        const auto& item = items[i];
+        encode_one(i, item.sql, item.params, item.skip_describe);
+    }
+    if (append_commit) {
+        encode_one(n_items, kCommitSql, {}, true);
     }
 
     // Keep the small one-shot path. A packet larger than this conservative
@@ -2215,57 +2282,70 @@ std::vector<std::int64_t> PgConnection::execute_pipeline(std::span<const PgPipel
     std::optional<PgError> pending_err;
     std::exception_ptr callback_err;
 
+    std::span<const Impl::ColDesc> cur_cols;
+    auto refresh_cur_cols = [&](std::size_t idx) noexcept {
+        if (idx < n_items) {
+            const auto& pl = plans[idx];
+            if (!pl.cols_owned.empty()) cur_cols = pl.cols_owned;
+            else if (pl.cached != nullptr && pl.cached->cols_known) cur_cols = pl.cached->cols;
+            else cur_cols = {};
+        } else {
+            cur_cols = {};
+        }
+    };
+    refresh_cur_cols(0);
+
     bool in_callback = false;
     auto drain_pipeline = [&]() {
         while (true) {
             auto m = impl_->read_message_view(&pending);
-            if (m.type == 'A') {
-                impl_->pending_notifications.push_back(Impl::parse_notification(m.body));
-            } else if (m.type == 'N' || m.type == 'S' || m.type == '3') {
-                continue;
-            } else if (m.type == 'E') {
-                if (!pending_err) {
-                    pending_err.emplace(Impl::decode_error_response(m.body));
-                    err_idx = cur_idx;
+            if (m.type == 'D') {
+                if (!pending_err && cur_idx < n_items && items[cur_idx].on_row && !callback_err) [[likely]] {
+                    in_callback = true;
+                    Impl::dispatch_data_row_view(m.body, cur_cols, items[cur_idx].on_row);
+                    in_callback = false;
                 }
+            } else if (m.type == 'C') {
+                if (!pending_err && cur_idx < n) [[likely]] {
+                    if (out_affected && cur_idx < n_items) {
+                        std::size_t nul = 0;
+                        while (nul < m.body.size() && m.body[nul] != 0) ++nul;
+                        std::string_view tag_sv(reinterpret_cast<const char*>(m.body.data()), nul);
+                        out_affected[cur_idx] = parse_command_affected_rows(tag_sv);
+                    }
+                    ++cur_idx;
+                    refresh_cur_cols(cur_idx);
+                }
+            } else if (m.type == '2' || m.type == '3' || m.type == 'N' || m.type == 'S') {
+                continue;
             } else if (m.type == 'Z') {
                 if (!pending.empty()) throw PgError("PostgreSQL replied before pipeline Sync was sent.");
                 sync.reached_ready = true;
                 if (!m.body.empty()) impl_->tx_status = static_cast<char>(m.body[0]);
                 return;
+            } else if (m.type == 'A') {
+                impl_->pending_notifications.push_back(Impl::parse_notification(m.body));
+            } else if (m.type == 'E') {
+                if (!pending_err) {
+                    pending_err.emplace(Impl::decode_error_response(m.body));
+                    err_idx = cur_idx;
+                }
             } else if (pending_err || cur_idx >= n) {
                 continue;
             } else if (m.type == '1') {
                 plans[cur_idx].parse_ok = true;
-            } else if (m.type == '2') {
-                continue;
             } else if (m.type == 'n') {
                 plans[cur_idx].cols_owned.clear();
                 plans[cur_idx].described_ok = true;
+                cur_cols = {};
             } else if (m.type == 'T') {
                 plans[cur_idx].cols_owned = Impl::parse_row_description(m.body);
                 plans[cur_idx].described_ok = true;
-            } else if (m.type == 'D') {
-                if (items[cur_idx].on_row && !callback_err) [[likely]] {
-                    std::span<const Impl::ColDesc> active_cols;
-                    if (!plans[cur_idx].cols_owned.empty()) {
-                        active_cols = plans[cur_idx].cols_owned;
-                    } else if (plans[cur_idx].cached != nullptr && plans[cur_idx].cached->cols_known) {
-                        active_cols = plans[cur_idx].cached->cols;
-                    }
-                    in_callback = true;
-                    Impl::dispatch_data_row_view(m.body, active_cols, items[cur_idx].on_row);
-                    in_callback = false;
-                }
-            } else if (m.type == 'C') {
-                std::size_t nul = 0;
-                while (nul < m.body.size() && m.body[nul] != 0) ++nul;
-                std::string_view tag_sv(reinterpret_cast<const char*>(m.body.data()), nul);
-                affected[cur_idx] = parse_command_affected_rows(tag_sv);
-                ++cur_idx;
+                cur_cols = plans[cur_idx].cols_owned;
             } else if (m.type == 'I') {
-                affected[cur_idx] = 0;
+                if (out_affected && cur_idx < n_items) out_affected[cur_idx] = 0;
                 ++cur_idx;
+                refresh_cur_cols(cur_idx);
             }
         }
     };
@@ -2296,8 +2376,14 @@ std::vector<std::int64_t> PgConnection::execute_pipeline(std::span<const PgPipel
     } else {
         if (err_idx < n && !plans[err_idx].need_parse && pending_err->sqlstate == "0A000") {
             const std::string* key_ptr = plans[err_idx].cached_key_ptr;
-            std::string_view err_key = key_ptr ? std::string_view(*key_ptr)
-                                               : impl_->fill_cache_key(items[err_idx].sql, items[err_idx].params);
+            std::string_view err_key;
+            if (key_ptr) {
+                err_key = std::string_view(*key_ptr);
+            } else if (err_idx < n_items) {
+                err_key = impl_->fill_cache_key(items[err_idx].sql, items[err_idx].params);
+            } else {
+                err_key = impl_->fill_cache_key(kCommitSql, {});
+            }
             if (auto it = impl_->prepared_cache.find(err_key); it != impl_->prepared_cache.end()) {
                 impl_->invalidate_l0_stmt(&it->second);
                 impl_->pending_closes.push_back(std::move(it->second.name));
@@ -2308,7 +2394,6 @@ std::vector<std::int64_t> PgConnection::execute_pipeline(std::span<const PgPipel
     }
 
     if (callback_err) std::rethrow_exception(callback_err);
-    return affected;
 }
 
 std::int64_t PgConnection::execute(std::string_view sql, std::span<const PgParam> params) {
@@ -2469,28 +2554,20 @@ std::vector<std::int64_t> PgTransaction::commit_fused(std::span<const PgPipeline
         commit();
         return {};
     }
-    const PgPipelineItem commit_item{"COMMIT", {}, {}, true};
-    constexpr std::size_t kStackMax = 32;
-    std::vector<std::int64_t> affected;
-    if (items.size() == 1) {
-        const std::array combined{items.front(), commit_item};
-        affected = conn_.execute_pipeline(combined);
-    } else if (items.size() < kStackMax) [[likely]] {
-        std::array<PgPipelineItem, kStackMax> combined{};
-        for (std::size_t i = 0; i < items.size(); ++i) combined[i] = items[i];
-        combined[items.size()] = commit_item;
-        affected = conn_.execute_pipeline(std::span<const PgPipelineItem>(combined.data(), items.size() + 1));
-    } else {
-        std::vector<PgPipelineItem> combined;
-        combined.reserve(items.size() + 1);
-        combined.insert(combined.end(), items.begin(), items.end());
-        combined.push_back(commit_item);
-        affected = conn_.execute_pipeline(combined);
-    }
+    std::vector<std::int64_t> affected(items.size(), 0);
+    conn_.execute_pipeline_impl(items, affected.data(), /*append_commit=*/true);
     // Only mark inactive after pipeline COMMIT succeeds so errors trigger RAII ROLLBACK!
     active_ = false;
-    if (!affected.empty()) affected.pop_back();
     return affected;
+}
+
+void PgTransaction::commit_fused_discard(std::span<const PgPipelineItem> items) {
+    if (items.empty()) {
+        commit();
+        return;
+    }
+    conn_.execute_pipeline_impl(items, nullptr, /*append_commit=*/true);
+    active_ = false;
 }
 
 void PgTransaction::rollback() noexcept {
@@ -2521,11 +2598,25 @@ std::int64_t PgPool::sample_lease_start_ns(DbClass cls) const noexcept {
     return 0;
 }
 
+void PgPool::AsyncCancelWaker::operator()() const noexcept {
+    std::lock_guard lk(pool->mu_);
+    pool->async_cv_.notify_one();
+}
+
+namespace {
+[[nodiscard]] inline unsigned& tls_pg_slot_hint() noexcept {
+    static std::atomic<unsigned> next_seed{0};
+    thread_local unsigned hint = next_seed.fetch_add(1, std::memory_order_relaxed) & 63u;
+    return hint;
+}
+} // namespace
+
 bool PgPool::try_reserve_class(std::size_t ci) noexcept {
     const std::size_t cap = class_caps_[ci];
-    std::size_t cur = class_active_[ci].load(std::memory_order_relaxed);
+    auto& active = class_active_[ci].value;
+    std::size_t cur = active.load(std::memory_order_relaxed);
     while (cur < cap) {
-        if (class_active_[ci].compare_exchange_weak(
+        if (active.compare_exchange_weak(
                 cur, cur + 1, std::memory_order_acq_rel, std::memory_order_relaxed)) {
             return true;
         }
@@ -2535,12 +2626,17 @@ bool PgPool::try_reserve_class(std::size_t ci) noexcept {
 
 std::unique_ptr<PgConnection> PgPool::try_pop_fast_idle() noexcept {
     std::uint64_t m = fast_idle_mask_.load(std::memory_order_acquire);
+    if (m == 0) return nullptr;
+    unsigned& hint = tls_pg_slot_hint();
     while (m != 0) {
-        const unsigned bit = static_cast<unsigned>(std::countr_zero(m));
+        const unsigned rot = hint & 63u;
+        const std::uint64_t rotated = std::rotr(m, static_cast<int>(rot));
+        const unsigned bit = (rot + static_cast<unsigned>(std::countr_zero(rotated))) & 63u;
         const std::uint64_t mask = 1ULL << bit;
         if (fast_idle_mask_.compare_exchange_weak(
                 m, m & ~mask, std::memory_order_acq_rel, std::memory_order_acquire)) {
-            auto conn = std::move(fast_slots_[bit]);
+            hint = bit;
+            auto conn = std::move(fast_slots_[bit].conn);
             fast_empty_mask_.fetch_or(mask, std::memory_order_release);
             return conn;
         }
@@ -2550,12 +2646,17 @@ std::unique_ptr<PgConnection> PgPool::try_pop_fast_idle() noexcept {
 
 bool PgPool::try_push_fast_idle(std::unique_ptr<PgConnection>& conn) noexcept {
     std::uint64_t m = fast_empty_mask_.load(std::memory_order_acquire);
+    if (m == 0) return false;
+    unsigned& hint = tls_pg_slot_hint();
     while (m != 0) {
-        const unsigned bit = static_cast<unsigned>(std::countr_zero(m));
+        const unsigned rot = hint & 63u;
+        const std::uint64_t rotated = std::rotr(m, static_cast<int>(rot));
+        const unsigned bit = (rot + static_cast<unsigned>(std::countr_zero(rotated))) & 63u;
         const std::uint64_t mask = 1ULL << bit;
         if (fast_empty_mask_.compare_exchange_weak(
                 m, m & ~mask, std::memory_order_acq_rel, std::memory_order_acquire)) {
-            fast_slots_[bit] = std::move(conn);
+            hint = bit;
+            fast_slots_[bit].conn = std::move(conn);
             fast_idle_mask_.fetch_or(mask, std::memory_order_release);
             return true;
         }
@@ -2584,7 +2685,7 @@ PgPool::~PgPool() {
     async_cv_.notify_one();
     if (async_worker_.joinable()) async_worker_.join();
     std::lock_guard lk(mu_);
-    for (auto& s : fast_slots_) s.reset();
+    for (auto& s : fast_slots_) s.conn.reset();
     fast_idle_mask_.store(0, std::memory_order_relaxed);
     idle_.clear();
 }
@@ -2627,10 +2728,10 @@ void PgPool::prewarm(std::size_t count) {
 void PgPool::notify_sync_waiters_locked() noexcept {
     if (waiters_ == 0) return;
     const bool any_capped =
-        class_active_[0].load(std::memory_order_relaxed) >= class_caps_[0] ||
-        class_active_[1].load(std::memory_order_relaxed) >= class_caps_[1] ||
-        class_active_[2].load(std::memory_order_relaxed) >= class_caps_[2] ||
-        class_active_[3].load(std::memory_order_relaxed) >= class_caps_[3];
+        class_active_[0].value.load(std::memory_order_relaxed) >= class_caps_[0] ||
+        class_active_[1].value.load(std::memory_order_relaxed) >= class_caps_[1] ||
+        class_active_[2].value.load(std::memory_order_relaxed) >= class_caps_[2] ||
+        class_active_[3].value.load(std::memory_order_relaxed) >= class_caps_[3];
     if (any_capped) cv_.notify_all();
     else cv_.notify_one();
 }
@@ -2654,12 +2755,12 @@ PgPool::Lease PgPool::acquire(DbClass cls, std::chrono::milliseconds timeout) {
             {
                 std::lock_guard lk(mu_);
                 --active_total_;
-                class_active_[ci].fetch_sub(1, std::memory_order_seq_cst);
+                class_active_[ci].value.fetch_sub(1, std::memory_order_seq_cst);
                 if (!async_queue_.empty()) async_cv_.notify_one();
                 notify_sync_waiters_locked();
             }
         } else {
-            class_active_[ci].fetch_sub(1, std::memory_order_seq_cst);
+            class_active_[ci].value.fetch_sub(1, std::memory_order_seq_cst);
             if (total_waiters_.load(std::memory_order_seq_cst) > 0) [[unlikely]] {
                 std::lock_guard lk(mu_);
                 if (!async_queue_.empty()) async_cv_.notify_one();
@@ -2676,7 +2777,7 @@ PgPool::Lease PgPool::acquire(DbClass cls, std::chrono::milliseconds timeout) {
     {
         std::unique_lock lk(mu_);
         auto slot_available = [&] {
-            return class_active_[ci].load(std::memory_order_seq_cst) < class_caps_[ci] &&
+            return class_active_[ci].value.load(std::memory_order_seq_cst) < class_caps_[ci] &&
                    (fast_idle_mask_.load(std::memory_order_seq_cst) != 0 || !idle_.empty() || active_total_ < max_size_);
         };
         auto pop_any_idle = [&]() -> std::unique_ptr<PgConnection> {
@@ -2697,7 +2798,7 @@ PgPool::Lease PgPool::acquire(DbClass cls, std::chrono::milliseconds timeout) {
                     queued_ns = monotonic_ns();
                     ++waiters_;
                     total_waiters_.fetch_add(1, std::memory_order_seq_cst);
-                    slot_waiters_[ci].fetch_add(1, std::memory_order_relaxed);
+                    slot_waiters_[ci].value.fetch_add(1, std::memory_order_relaxed);
                     counted_wait = true;
                 }
                 bool ready = false;
@@ -2708,7 +2809,7 @@ PgPool::Lease PgPool::acquire(DbClass cls, std::chrono::milliseconds timeout) {
                     ready = true;
                 }
                 if (!ready) {
-                    slot_waiters_[ci].fetch_sub(1, std::memory_order_relaxed);
+                    slot_waiters_[ci].value.fetch_sub(1, std::memory_order_relaxed);
                     total_waiters_.fetch_sub(1, std::memory_order_seq_cst);
                     --waiters_;
                     throw PgError("PostgreSQL connection pool acquire timed out.");
@@ -2722,7 +2823,7 @@ PgPool::Lease PgPool::acquire(DbClass cls, std::chrono::milliseconds timeout) {
             while (auto c = pop_any_idle()) {
                 if (c->is_healthy()) {
                     if (counted_wait) {
-                        slot_waiters_[ci].fetch_sub(1, std::memory_order_relaxed);
+                        slot_waiters_[ci].value.fetch_sub(1, std::memory_order_relaxed);
                         total_waiters_.fetch_sub(1, std::memory_order_seq_cst);
                         --waiters_;
                         slot_wait_rings_[ci].record(monotonic_ns() - queued_ns);
@@ -2739,7 +2840,7 @@ PgPool::Lease PgPool::acquire(DbClass cls, std::chrono::milliseconds timeout) {
             if (active_total_ < max_size_) {
                 ++active_total_;
                 if (counted_wait) {
-                    slot_waiters_[ci].fetch_sub(1, std::memory_order_relaxed);
+                    slot_waiters_[ci].value.fetch_sub(1, std::memory_order_relaxed);
                     total_waiters_.fetch_sub(1, std::memory_order_seq_cst);
                     --waiters_;
                     slot_wait_rings_[ci].record(monotonic_ns() - queued_ns);
@@ -2748,7 +2849,7 @@ PgPool::Lease PgPool::acquire(DbClass cls, std::chrono::milliseconds timeout) {
             }
 
             // A concurrent fast-path caller took the last idle slot before our pop; retry cleanly
-            class_active_[ci].fetch_sub(1, std::memory_order_seq_cst);
+            class_active_[ci].value.fetch_sub(1, std::memory_order_seq_cst);
         }
     }
     dead.clear();
@@ -2759,7 +2860,7 @@ PgPool::Lease PgPool::acquire(DbClass cls, std::chrono::milliseconds timeout) {
     } catch (...) {
         std::lock_guard lk(mu_);
         --active_total_;
-        class_active_[ci].fetch_sub(1, std::memory_order_seq_cst);
+        class_active_[ci].value.fetch_sub(1, std::memory_order_seq_cst);
         notify_sync_waiters_locked();
         if (!async_queue_.empty()) async_cv_.notify_one();
         throw;
@@ -2779,12 +2880,12 @@ std::optional<PgPool::Lease> PgPool::try_acquire_available(DbClass cls) {
             {
                 std::lock_guard lk(mu_);
                 --active_total_;
-                class_active_[ci].fetch_sub(1, std::memory_order_seq_cst);
+                class_active_[ci].value.fetch_sub(1, std::memory_order_seq_cst);
                 if (!async_queue_.empty()) async_cv_.notify_one();
                 notify_sync_waiters_locked();
             }
         } else {
-            class_active_[ci].fetch_sub(1, std::memory_order_seq_cst);
+            class_active_[ci].value.fetch_sub(1, std::memory_order_seq_cst);
             if (total_waiters_.load(std::memory_order_seq_cst) > 0) [[unlikely]] {
                 std::lock_guard lk(mu_);
                 if (!async_queue_.empty()) async_cv_.notify_one();
@@ -2796,12 +2897,12 @@ std::optional<PgPool::Lease> PgPool::try_acquire_available(DbClass cls) {
     std::vector<std::unique_ptr<PgConnection>> dead;
     {
         std::unique_lock lk(mu_);
-        if (class_active_[ci].load(std::memory_order_relaxed) >= class_caps_[ci]) return std::nullopt;
+        if (class_active_[ci].value.load(std::memory_order_relaxed) >= class_caps_[ci]) return std::nullopt;
         // Leave an available idle connection to an already eligible waiter.
         const bool has_idle = (fast_idle_mask_.load(std::memory_order_seq_cst) != 0) || !idle_.empty();
         if (has_idle && std::ranges::any_of(async_queue_, [this](const auto& job) {
             const auto index = std::min<std::size_t>(static_cast<std::size_t>(job->cls), 3);
-            return class_active_[index].load(std::memory_order_relaxed) < class_caps_[index];
+            return class_active_[index].value.load(std::memory_order_relaxed) < class_caps_[index];
         })) return std::nullopt;
         if (!try_reserve_class(ci)) return std::nullopt;
 
@@ -2824,7 +2925,7 @@ std::optional<PgPool::Lease> PgPool::try_acquire_available(DbClass cls) {
             dead.push_back(std::move(conn));
         }
         if (active_total_ >= max_size_) {
-            class_active_[ci].fetch_sub(1, std::memory_order_seq_cst);
+            class_active_[ci].value.fetch_sub(1, std::memory_order_seq_cst);
             notify_sync_waiters_locked();
             if (!async_queue_.empty()) async_cv_.notify_one();
             return std::nullopt;
@@ -2837,7 +2938,7 @@ std::optional<PgPool::Lease> PgPool::try_acquire_available(DbClass cls) {
     } catch (...) {
         std::lock_guard lk(mu_);
         --active_total_;
-        class_active_[ci].fetch_sub(1, std::memory_order_seq_cst);
+        class_active_[ci].value.fetch_sub(1, std::memory_order_seq_cst);
         notify_sync_waiters_locked();
         if (!async_queue_.empty()) async_cv_.notify_one();
         throw;
@@ -2848,10 +2949,7 @@ bool PgPool::acquire_idle_async(DbClass cls, std::chrono::steady_clock::time_poi
                                std::stop_token cancel, AsyncReply reply) {
     auto job = std::make_unique<AsyncWait>(cls, deadline, cancel, std::move(reply), monotonic_ns());
     // Register outside mu_: stop_callback may invoke synchronously.
-    job->wake_on_cancel.emplace(cancel, [this] {
-        std::lock_guard lk(mu_);
-        async_cv_.notify_one();
-    });
+    job->wake_on_cancel.emplace(cancel, AsyncCancelWaker{this});
     {
         std::lock_guard lk(mu_);
         if (async_stopping_ || async_queue_.size() >= AsyncWaitCap) return false;
@@ -2859,7 +2957,7 @@ bool PgPool::acquire_idle_async(DbClass cls, std::chrono::steady_clock::time_poi
         async_queue_.push_back(std::move(job));
         total_waiters_.fetch_add(1, std::memory_order_seq_cst);
         const auto ci = std::min<std::size_t>(static_cast<std::size_t>(cls), 3);
-        slot_waiters_[ci].fetch_add(1, std::memory_order_relaxed);
+        slot_waiters_[ci].value.fetch_add(1, std::memory_order_relaxed);
     }
     async_cv_.notify_one();
     return true;
@@ -2900,7 +2998,7 @@ void PgPool::dispatch_async_waiters() {
                         status = AsyncStatus::TimedOut;
                     } else {
                         next_deadline = std::min(next_deadline, item.deadline);
-                        if (class_active_[ci].load(std::memory_order_seq_cst) >= class_caps_[ci]) continue;
+                        if (class_active_[ci].value.load(std::memory_order_seq_cst) >= class_caps_[ci]) continue;
                         std::unique_ptr<PgConnection> healthy_conn;
                         while (auto c = pop_any_idle()) {
                             if (c->is_healthy()) {
@@ -2932,7 +3030,7 @@ void PgPool::dispatch_async_waiters() {
                     job = std::move(*it);
                     async_queue_.erase(it);
                     total_waiters_.fetch_sub(1, std::memory_order_seq_cst);
-                    slot_waiters_[ci].fetch_sub(1, std::memory_order_relaxed);
+                    slot_waiters_[ci].value.fetch_sub(1, std::memory_order_relaxed);
                     if (lease) slot_wait_rings_[ci].record(monotonic_ns() - job->queued_ns);
                     break;
                 }
@@ -2954,7 +3052,7 @@ void PgPool::dispatch_async_waiters() {
             if (job->cancel.stop_requested()) {
                 std::lock_guard lk(mu_);
                 --active_total_;
-                class_active_[spawn_ci].fetch_sub(1, std::memory_order_seq_cst);
+                class_active_[spawn_ci].value.fetch_sub(1, std::memory_order_seq_cst);
                 notify_sync_waiters_locked();
                 status = AsyncStatus::Cancelled;
             } else {
@@ -2966,7 +3064,7 @@ void PgPool::dispatch_async_waiters() {
                 } catch (...) {
                     std::lock_guard lk(mu_);
                     --active_total_;
-                    class_active_[spawn_ci].fetch_sub(1, std::memory_order_seq_cst);
+                    class_active_[spawn_ci].value.fetch_sub(1, std::memory_order_seq_cst);
                     notify_sync_waiters_locked();
                     status = AsyncStatus::TimedOut;
                 }
@@ -3018,7 +3116,7 @@ std::uint64_t PgPool::p99_slot_wait_us(DbClass cls) const noexcept {
 }
 
 std::size_t PgPool::waiting_for_slot(DbClass cls) const noexcept {
-    return slot_waiters_[std::min<std::size_t>(static_cast<std::size_t>(cls), 3)].load(std::memory_order_relaxed);
+    return slot_waiters_[std::min<std::size_t>(static_cast<std::size_t>(cls), 3)].value.load(std::memory_order_relaxed);
 }
 
 void PgPool::release(std::unique_ptr<PgConnection> conn, DbClass cls, std::int64_t held_ns) noexcept {
@@ -3033,7 +3131,7 @@ void PgPool::release(std::unique_ptr<PgConnection> conn, DbClass cls, std::int64
     if (healthy) {
         conn->shrink_idle_buffers();
         if (try_push_fast_idle(conn)) [[likely]] {
-            class_active_[ci].fetch_sub(1, std::memory_order_seq_cst);
+            class_active_[ci].value.fetch_sub(1, std::memory_order_seq_cst);
             if (total_waiters_.load(std::memory_order_seq_cst) == 0) [[likely]] {
                 return;
             }
@@ -3046,7 +3144,7 @@ void PgPool::release(std::unique_ptr<PgConnection> conn, DbClass cls, std::int64
     std::unique_ptr<PgConnection> to_destroy;
     {
         std::lock_guard lk(mu_);
-        class_active_[ci].fetch_sub(1, std::memory_order_seq_cst);
+        class_active_[ci].value.fetch_sub(1, std::memory_order_seq_cst);
         if (healthy) {
             idle_.push_back(std::move(conn));
         } else {

@@ -418,6 +418,38 @@ private:
     std::size_t count_ = 0;
 };
 
+// Non-owning 16-byte row callback reference (zero heap allocation for capturing lambdas in query_each).
+class PgRowCallbackRef {
+public:
+    constexpr PgRowCallbackRef() noexcept = default;
+    constexpr PgRowCallbackRef(std::nullptr_t) noexcept {}
+    PgRowCallbackRef(const std::function<void(const PgRowView&)>& fn) noexcept
+        : ctx_(fn ? const_cast<void*>(static_cast<const void*>(&fn)) : nullptr),
+          invoke_(fn ? &call_std_fn : nullptr) {}
+    template <typename Fn>
+        requires (!std::same_as<std::remove_cvref_t<Fn>, PgRowCallbackRef> &&
+                  !std::same_as<std::remove_cvref_t<Fn>, std::function<void(const PgRowView&)>> &&
+                  std::invocable<Fn&, const PgRowView&>)
+    PgRowCallbackRef(Fn&& fn) noexcept
+        : ctx_(const_cast<void*>(static_cast<const void*>(std::addressof(fn)))),
+          invoke_(&call_typed<std::remove_reference_t<Fn>>) {}
+
+    [[nodiscard]] constexpr explicit operator bool() const noexcept { return invoke_ != nullptr; }
+    void operator()(const PgRowView& row) const { invoke_(ctx_, row); }
+
+private:
+    void* ctx_ = nullptr;
+    void (*invoke_)(void*, const PgRowView&) = nullptr;
+
+    static void call_std_fn(void* p, const PgRowView& r) {
+        (*static_cast<const std::function<void(const PgRowView&)>*>(p))(r);
+    }
+    template <typename Fn>
+    static void call_typed(void* p, const PgRowView& r) {
+        (*static_cast<Fn*>(p))(r);
+    }
+};
+
 struct PgPipelineItem {
     std::string_view sql;
     std::span<const PgParam> params{};
@@ -482,11 +514,12 @@ public:
     void cancel_query() noexcept; // An unsynchronized exchange is never returned to the pool.
 
     [[nodiscard]] PgResult query(std::string_view sql, std::span<const PgParam> params = {});
-    // Zero-copy streaming query directly over the 64 KiB socket RX buffer (zero PgRow/PgCell allocations!)
+    // Zero-copy streaming query directly over the 64 KiB socket RX buffer (zero PgRow/PgCell/std::function allocations!)
     std::int64_t query_each(std::string_view sql, std::span<const PgParam> params,
-                            const std::function<void(const PgRowView&)>& on_row);
+                            PgRowCallbackRef on_row);
     // Native PostgreSQL v3 Pipeline Mode: pack N prepared/extended commands + ONE Sync into 1 network RTT!
     std::vector<std::int64_t> execute_pipeline(std::span<const PgPipelineItem> items);
+    void execute_pipeline_discard(std::span<const PgPipelineItem> items);
 
     std::int64_t execute(std::string_view sql, std::span<const PgParam> params = {});
     [[nodiscard]] std::optional<PgCell> scalar(std::string_view sql, std::span<const PgParam> params = {});
@@ -544,6 +577,10 @@ public:
     [[nodiscard]] std::uint64_t prepared_cache_misses() const noexcept;
 
 private:
+    friend class PgTransaction;
+    friend class InstanceLease;
+    void execute_pipeline_impl(std::span<const PgPipelineItem> items, std::int64_t* out_affected, bool append_commit);
+
     struct Impl;
     std::unique_ptr<Impl> impl_;
 };
@@ -581,6 +618,7 @@ private:
     friend class InstanceLease;
     static bool has_row_callbacks(std::span<const PgPipelineItem> items) noexcept;
     std::vector<std::int64_t> commit_fused(std::span<const PgPipelineItem> items);
+    void commit_fused_discard(std::span<const PgPipelineItem> items);
 
     PgConnection& conn_;
     bool active_ = true;
@@ -637,6 +675,17 @@ public:
 private:
     static constexpr std::size_t kFastSlotCap = 64;
 
+    struct alignas(64) FastSlot {
+        std::unique_ptr<PgConnection> conn;
+    };
+    struct alignas(64) PaddedAtomicSize {
+        std::atomic<std::size_t> value{0};
+    };
+    struct AsyncCancelWaker {
+        PgPool* pool = nullptr;
+        void operator()() const noexcept;
+    };
+
     [[nodiscard]] std::int64_t sample_lease_start_ns(DbClass cls) const noexcept;
     [[nodiscard]] bool try_reserve_class(std::size_t ci) noexcept;
     [[nodiscard]] std::unique_ptr<PgConnection> try_pop_fast_idle() noexcept;
@@ -647,12 +696,12 @@ private:
     std::size_t max_size_;
     std::size_t fast_cap_ = 0;
     std::array<std::size_t, 4> class_caps_{};
-    alignas(64) std::array<std::atomic<std::size_t>, 4> class_active_{};
+    std::array<PaddedAtomicSize, 4> class_active_{};
     alignas(64) std::atomic<std::uint64_t> fast_idle_mask_{0};
     alignas(64) std::atomic<std::uint64_t> fast_empty_mask_{0};
     alignas(64) std::atomic<std::size_t> total_waiters_{0};
     std::array<std::atomic<bool>, 4> has_first_lease_sample_{};
-    std::array<std::unique_ptr<PgConnection>, kFastSlotCap> fast_slots_{};
+    std::array<FastSlot, kFastSlotCap> fast_slots_{};
     std::size_t active_total_ = 0;
     std::size_t waiters_ = 0;
     std::mutex mu_;
@@ -665,7 +714,7 @@ private:
         std::stop_token cancel;
         AsyncReply reply;
         std::int64_t queued_ns;
-        std::optional<std::stop_callback<std::function<void()>>> wake_on_cancel;
+        std::optional<std::stop_callback<AsyncCancelWaker>> wake_on_cancel;
     };
     static constexpr std::size_t AsyncWaitCap = 256;
     std::condition_variable async_cv_;
@@ -683,7 +732,7 @@ private:
     };
     std::array<LatencyRing, 4> latency_rings_{};
     std::array<LatencyRing, 4> slot_wait_rings_{};
-    std::array<std::atomic<std::size_t>, 4> slot_waiters_{};
+    std::array<PaddedAtomicSize, 4> slot_waiters_{};
 };
 
 // Bounded, single-threaded readiness driver for already-acquired leases.
