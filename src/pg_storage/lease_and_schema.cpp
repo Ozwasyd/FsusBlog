@@ -327,7 +327,7 @@ void InstanceLease::begin_and_enter_protected_tx(PgConnection& db, IsolationLeve
         },
     }};
     try {
-        (void)db.execute_pipeline(pipe);
+        db.execute_pipeline_discard(pipe);
     } catch (...) {
         if (db.in_transaction()) {
             try { db.execute_batch_sql("ROLLBACK"); } catch (...) { db.close(); }
@@ -353,7 +353,7 @@ std::int64_t InstanceLease::run_protected_returning_i64_on(
         if (!row.is_null(0)) result = row.as_i64(0);
     }};
     require_current();
-    (void)tx.commit_fused(std::span(&item, 1));
+    tx.commit_fused_discard(std::span(&item, 1));
     require_current();
     return result;
 }
