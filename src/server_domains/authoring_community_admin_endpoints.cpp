@@ -657,44 +657,52 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         bool mutated = false;
 
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            auto existing = db.query_args("SELECT fingerprint, article_id, revision, title, body, published "
-                "FROM public.article_command WHERE actor_id = $1 AND command_id = $2",
-                admin.uuid, cmd.idempotency_key);
-            if (!existing.empty()) {
-                if (!crypto::fixed_time_equals(existing[0][0].as_bytes(), fp)) {
-                    throw BusinessError(Rejection::Conflict, "Idempotency key reused with different payload.");
-                }
-                result = wire::Draft{
-                    existing[0][1].as_i32(),
-                    existing[0][2].as_i64(),
-                    existing[0][3].as_str(),
-                    existing[0][4].as_str(),
-                    existing[0][5].as_bool(),
-                };
-                return;
-            }
-
             using P = pg::PgParam;
+            constexpr std::string_view cmd_sql =
+                "SELECT fingerprint, article_id, revision, title, body, published "
+                "FROM public.article_command WHERE actor_id = $1 AND command_id = $2";
             constexpr std::string_view lock_sql =
                 "SELECT revision, publication_count, deleted FROM public.article "
                 "WHERE id = $1 AND owner_id = $2 FOR UPDATE";
+            const std::array cmd_p = {P::uuid(admin.uuid), P::uuid(cmd.idempotency_key)};
+            const std::array lock_p = {P::i32(cmd.id), P::uuid(admin.uuid)};
+
+            bool found_existing = false;
+            bool existing_fp_match = false;
             std::int64_t cur_rev = 0;
             std::int32_t publication_count = 0;
             bool deleted = false;
+
+            auto on_cmd_row = [&](const pg::PgRowView& row) {
+                if (found_existing) return;
+                found_existing = true;
+                existing_fp_match = crypto::fixed_time_equals(row.as_bytes_view(0), fp);
+                if (existing_fp_match) {
+                    result = wire::Draft{
+                        row.as_i32(1),
+                        row.as_i64(2),
+                        row.as_str(3),
+                        row.as_str(4),
+                        row.as_bool(5),
+                    };
+                }
+            };
+            auto on_lock_row = [&](const pg::PgRowView& row) {
+                cur_rev = row.as_i64(0);
+                publication_count = row.as_i32(1);
+                deleted = row.as_bool(2);
+            };
+
+            // Pipeline idempotency lookup + article row lock (+ saved revision read) into 1 RTT!
             if (publish_saved) {
-                const std::array lock_p = {P::i32(cmd.id), P::uuid(admin.uuid)};
                 const std::array saved_p = {
                     P::i32(cmd.id), P::uuid(admin.uuid), P::i64(cmd.expected_revision),
                     P::i32(static_cast<std::int32_t>(wire::limits::TitleBytes)),
                     P::i32(static_cast<std::int32_t>(wire::limits::BodyBytes)),
                 };
-                // The second statement takes a fresh snapshot after the article lock.
-                const std::array<pg::PgPipelineItem, 2> source = {{
-                    {lock_sql, lock_p, [&](const pg::PgRowView& row) {
-                        cur_rev = row.as_i64(0);
-                        publication_count = row.as_i32(1);
-                        deleted = row.as_bool(2);
-                    }, false},
+                const std::array<pg::PgPipelineItem, 3> prelude = {{
+                    {cmd_sql, cmd_p, on_cmd_row, false},
+                    {lock_sql, lock_p, on_lock_row, false},
                     {
                         "SELECT CASE WHEN octet_length(r.title) <= $4 THEN r.title END, "
                         "       CASE WHEN octet_length(r.body) <= $5 THEN r.body END "
@@ -703,21 +711,27 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
                         "WHERE a.id = $1 AND a.owner_id = $2 AND a.revision = $3 AND NOT a.deleted "
                         "FOR SHARE OF r",
                         saved_p, [&](const pg::PgRowView& row) {
-                            if (!row.is_null(0) && !row.is_null(1)) {
+                            if (!found_existing && !row.is_null(0) && !row.is_null(1)) {
                                 cmd.title = row.as_str(0);
                                 cmd.body = row.as_str(1);
                             }
                         }, false,
                     },
                 }};
-                (void)db.execute_pipeline(source);
+                db.execute_pipeline_discard(prelude);
             } else {
-                const auto arows = db.query_args(lock_sql, cmd.id, admin.uuid);
-                if (!arows.empty()) {
-                    cur_rev = arows[0][0].as_i64();
-                    publication_count = arows[0][1].as_i32();
-                    deleted = arows[0][2].as_bool();
+                const std::array<pg::PgPipelineItem, 2> prelude = {{
+                    {cmd_sql, cmd_p, on_cmd_row, false},
+                    {lock_sql, lock_p, on_lock_row, false},
+                }};
+                db.execute_pipeline_discard(prelude);
+            }
+
+            if (found_existing) {
+                if (!existing_fp_match) {
+                    throw BusinessError(Rejection::Conflict, "Idempotency key reused with different payload.");
                 }
+                return;
             }
             if (cur_rev == 0 || deleted) throw BusinessError(Rejection::NotFound, "Article not found.");
             if (cur_rev != cmd.expected_revision) {
@@ -890,7 +904,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
                     false,
                 },
             }};
-            (void)db.execute_pipeline(batch_b);
+            db.execute_pipeline_discard(batch_b);
 
             // Materialize attached draft images & cover into content-addressed public media (0 extra RTTs for text-only posts!)
             if (has_attached_media) {

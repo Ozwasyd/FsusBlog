@@ -694,14 +694,25 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
                 max_archive_size += bytes;
             }
         };
-        std::string mjson = "{\"exportedAtUtc\":";
+        std::string mjson;
+        mjson.reserve(128 + rows.size() * 96);
+        mjson.append("{\"exportedAtUtc\":");
         json::append_quoted_string(mjson, format_iso8601_utc(unix_ms_now()));
-        mjson += ",\"articles\":[";
+        mjson.append(",\"articles\":[");
         for (const auto& r : rows) {
             if (req.bulk_export_stop.stop_requested()) return http::Response::text("Export cancelled.", 503);
             if (!paths.empty()) mjson.push_back(',');
             const auto aid = r.id;
-            const auto& path = paths.emplace_back(std::format("articles/{}.md", aid));
+            char id_buf[16];
+            auto [id_end, id_ec] = std::to_chars(id_buf, id_buf + sizeof(id_buf), aid);
+            (void)id_ec;
+            const std::string_view id_sv(id_buf, static_cast<std::size_t>(id_end - id_buf));
+            std::string path_s;
+            path_s.reserve(12 + id_sv.size());
+            path_s.append("articles/", 9);
+            path_s.append(id_sv);
+            path_s.append(".md", 3);
+            const auto& path = paths.emplace_back(std::move(path_s));
             if (max_archive_size <= max_reserve) {
                 // Local/central ZIP headers, both paths, Markdown metadata, and raw body.
                 add_to_hint(76 + 2 * path.size() + 64);
@@ -709,13 +720,15 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
                 add_to_hint(r.body.size());
                 add_to_hint(r.summary.size());
             }
-            std::format_to(std::back_inserter(mjson), "{{\"id\":{},\"path\":", aid);
+            mjson.append("{\"id\":", 6);
+            mjson.append(id_sv);
+            mjson.append(",\"path\":", 8);
             json::append_quoted_string(mjson, path);
-            mjson += ",\"title\":";
+            mjson.append(",\"title\":", 9);
             json::append_quoted_string(mjson, r.title);
-            mjson += r.published ? ",\"published\":true}" : ",\"published\":false}";
+            mjson.append(r.published ? ",\"published\":true}" : ",\"published\":false}");
         }
-        mjson += "]}";
+        mjson.append("]}", 2);
         paths.emplace_back("manifest.json");
         add_to_hint(mjson.size());
         // Keep one reusable plaintext entry instead of retaining every Markdown copy.
@@ -729,12 +742,26 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
             -> std::span<const std::uint8_t> {
             if (i == rows.size()) return as_bytes(mjson);
             const auto& r = rows[i];
-            const auto body = r.body;
-            const auto header = std::format("---\ntitle: \"{}\"\nsummary: \"{}\"\npublished: {}\n---\n\n",
-                r.title, r.summary, r.published ? "true" : "false");
-            data.reserve(header.size() + body.size());
-            data.insert(data.end(), header.begin(), header.end());
-            data.insert(data.end(), body.begin(), body.end());
+            static constexpr std::string_view kP0 = "---\ntitle: \"";
+            static constexpr std::string_view kP1 = "\"\nsummary: \"";
+            static constexpr std::string_view kP2 = "\"\npublished: ";
+            static constexpr std::string_view kP3 = "\n---\n\n";
+            const std::string_view pub_sv = r.published ? std::string_view("true", 4) : std::string_view("false", 5);
+            const std::size_t total_sz = kP0.size() + r.title.size() + kP1.size() + r.summary.size() +
+                kP2.size() + pub_sv.size() + kP3.size() + r.body.size();
+            data.resize(total_sz);
+            std::uint8_t* w = data.data();
+            auto put = [&w](std::string_view sv) noexcept {
+                if (!sv.empty()) { std::memcpy(w, sv.data(), sv.size()); w += sv.size(); }
+            };
+            put(kP0);
+            put(r.title);
+            put(kP1);
+            put(r.summary);
+            put(kP2);
+            put(pub_sv);
+            put(kP3);
+            put(r.body);
             return data;
         }, 1, max_archive_size, req.bulk_export_stop, fits);
         if (zbytes.empty()) {

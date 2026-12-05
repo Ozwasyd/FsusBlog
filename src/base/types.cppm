@@ -1052,6 +1052,161 @@ private:
     std::unique_ptr<PoolShard[]> free_pools_;
 };
 
+// Cache-friendly open-addressed flat integer map (dense entries + flat uint32_t hash table, zero per-node heap allocs).
+// Supports the full range of integral keys (including 0, negative values, INT_MIN, INT_MAX) with order-independent equality.
+template <std::integral K, typename V>
+class FlatIntMap {
+public:
+    using key_type = K;
+    using mapped_type = V;
+    using value_type = std::pair<K, V>;
+    using iterator = value_type*;
+    using const_iterator = const value_type*;
+
+    FlatIntMap() = default;
+
+    [[nodiscard]] iterator begin() noexcept { return entries_.data(); }
+    [[nodiscard]] iterator end() noexcept { return entries_.data() + entries_.size(); }
+    [[nodiscard]] const_iterator begin() const noexcept { return entries_.data(); }
+    [[nodiscard]] const_iterator end() const noexcept { return entries_.data() + entries_.size(); }
+    [[nodiscard]] const_iterator cbegin() const noexcept { return entries_.data(); }
+    [[nodiscard]] const_iterator cend() const noexcept { return entries_.data() + entries_.size(); }
+
+    [[nodiscard]] std::size_t size() const noexcept { return entries_.size(); }
+    [[nodiscard]] bool empty() const noexcept { return entries_.empty(); }
+
+    void clear() noexcept {
+        entries_.clear();
+        std::fill(table_.begin(), table_.end(), 0u);
+    }
+
+    void reserve(std::size_t n) {
+        if (n == 0) return;
+        entries_.reserve(n);
+        const std::size_t target = next_pow2(std::max<std::size_t>(16, n * 2));
+        if (target > table_.size()) rehash(target);
+    }
+
+    [[nodiscard]] iterator find(K key) noexcept {
+        if (table_.empty()) return end();
+        const std::size_t mask = table_.size() - 1;
+        std::size_t slot = hash_key(key) & mask;
+        while (true) {
+            const std::uint32_t idx1 = table_[slot];
+            if (idx1 == 0) return end();
+            value_type& e = entries_[idx1 - 1];
+            if (e.first == key) return &e;
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    [[nodiscard]] const_iterator find(K key) const noexcept {
+        if (table_.empty()) return end();
+        const std::size_t mask = table_.size() - 1;
+        std::size_t slot = hash_key(key) & mask;
+        while (true) {
+            const std::uint32_t idx1 = table_[slot];
+            if (idx1 == 0) return end();
+            const value_type& e = entries_[idx1 - 1];
+            if (e.first == key) return &e;
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    [[nodiscard]] bool contains(K key) const noexcept { return find(key) != end(); }
+
+    [[nodiscard]] V& at(K key) {
+        auto it = find(key);
+        if (it == end()) throw std::out_of_range("FlatIntMap::at: key not found");
+        return it->second;
+    }
+
+    [[nodiscard]] const V& at(K key) const {
+        auto it = find(key);
+        if (it == end()) throw std::out_of_range("FlatIntMap::at: key not found");
+        return it->second;
+    }
+
+    template <typename... Args>
+    std::pair<iterator, bool> emplace(K key, Args&&... args) {
+        ensure_for_insert();
+        const std::size_t mask = table_.size() - 1;
+        std::size_t slot = hash_key(key) & mask;
+        while (true) {
+            const std::uint32_t idx1 = table_[slot];
+            if (idx1 == 0) {
+                entries_.emplace_back(std::piecewise_construct,
+                    std::forward_as_tuple(key),
+                    std::forward_as_tuple(std::forward<Args>(args)...));
+                table_[slot] = static_cast<std::uint32_t>(entries_.size());
+                return {&entries_.back(), true};
+            }
+            value_type& e = entries_[idx1 - 1];
+            if (e.first == key) return {&e, false};
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    V& operator[](K key) {
+        ensure_for_insert();
+        const std::size_t mask = table_.size() - 1;
+        std::size_t slot = hash_key(key) & mask;
+        while (true) {
+            const std::uint32_t idx1 = table_[slot];
+            if (idx1 == 0) {
+                entries_.emplace_back(key, V{});
+                table_[slot] = static_cast<std::uint32_t>(entries_.size());
+                return entries_.back().second;
+            }
+            value_type& e = entries_[idx1 - 1];
+            if (e.first == key) return e.second;
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    [[nodiscard]] bool operator==(const FlatIntMap& other) const {
+        if (entries_.size() != other.entries_.size()) return false;
+        for (const auto& [k, v] : entries_) {
+            const auto it = other.find(k);
+            if (it == other.end() || !(it->second == v)) return false;
+        }
+        return true;
+    }
+
+private:
+    static constexpr std::size_t hash_key(K key) noexcept {
+        std::uint64_t x = static_cast<std::uint64_t>(static_cast<std::make_unsigned_t<K>>(key));
+        x = (x ^ (x >> 16)) * 0x9E3779B97F4A7C15ULL;
+        return static_cast<std::size_t>(x ^ (x >> 32));
+    }
+
+    static constexpr std::size_t next_pow2(std::size_t v) noexcept {
+        if (v <= 16) return 16;
+        return std::bit_ceil(v);
+    }
+
+    void ensure_for_insert() {
+        if (table_.empty()) {
+            rehash(16);
+        } else if ((entries_.size() + 1) * 2 > table_.size()) {
+            rehash(table_.size() * 2);
+        }
+    }
+
+    void rehash(std::size_t new_cap) {
+        table_.assign(new_cap, 0u);
+        const std::size_t mask = new_cap - 1;
+        for (std::size_t i = 0; i < entries_.size(); ++i) {
+            std::size_t slot = hash_key(entries_[i].first) & mask;
+            while (table_[slot] != 0) slot = (slot + 1) & mask;
+            table_[slot] = static_cast<std::uint32_t>(i + 1);
+        }
+    }
+
+    std::vector<value_type> entries_;
+    std::vector<std::uint32_t> table_;
+};
+
 // Transparent hash for zero-allocation std::string_view lookup in unordered_map / ShardedLruCache
 struct TransparentStringHash {
     using is_transparent = void;

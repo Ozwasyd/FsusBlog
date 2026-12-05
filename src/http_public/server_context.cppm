@@ -355,34 +355,34 @@ struct PublicSnapshot {
     std::size_t body_rows_read = 0;
     std::size_t body_bytes_read = 0;
     std::vector<contracts::PublishedArticleRecord> articles;
-    std::unordered_map<std::int32_t, std::size_t> article_index_by_id;
+    FlatIntMap<std::int32_t, std::size_t> article_index_by_id;
 
     // Pre-indexed taxonomy & sort projections (zero full-corpus copy on list/filter requests!)
     // These views borrow from the frozen article text owners at the same slots.
     std::vector<ArticleLiteralText> article_literal_text;
-    std::unordered_map<std::int32_t, std::vector<std::uint32_t>> articles_by_category;
-    std::unordered_map<std::int32_t, std::vector<std::uint32_t>> articles_by_tag;
+    FlatIntMap<std::int32_t, std::vector<std::uint32_t>> articles_by_category;
+    FlatIntMap<std::int32_t, std::vector<std::uint32_t>> articles_by_tag;
     std::vector<std::uint32_t> popular_article_order;
 
     // Window-capped (121) newest-first related reading inverted indices (V2 RelatedReadingProjection parity)
 
     std::vector<contracts::CategoryItem> categories;
-    std::unordered_map<std::int32_t, std::size_t> category_index_by_id;
+    FlatIntMap<std::int32_t, std::size_t> category_index_by_id;
     std::vector<contracts::TagItem> tags;
     std::vector<std::int32_t> tag_counts;
-    std::unordered_map<std::int32_t, std::size_t> tag_index_by_id;
+    FlatIntMap<std::int32_t, std::size_t> tag_index_by_id;
     std::unordered_map<std::string, std::size_t> tag_index_by_name;
 
     // Zero-DB Public Media Projection (V2 PublishedMediaProjection parity)
     std::unordered_map<PublishedMediaKey, PublishedMediaMeta, PublishedMediaKeyHash> published_media;
     std::unordered_set<std::int32_t> articles_with_published_media;
-    std::unordered_map<std::int32_t, std::vector<std::uint8_t>> public_article_media_frames;
+    FlatIntMap<std::int32_t, std::vector<std::uint8_t>> public_article_media_frames;
 
     contracts::PublicSeoSettings seo;
     contracts::PublicComplianceSettings compliance;
 
     // Tier-1 Prewarmed Article Artifacts (newest 1200 articles, cross-gen reused!) + Tier-2 Cold LRU
-    std::unordered_map<std::int32_t, std::shared_ptr<const PublishedArticleArtifact>> prewarmed_articles;
+    FlatIntMap<std::int32_t, std::shared_ptr<const PublishedArticleArtifact>> prewarmed_articles;
     // Legacy direct maps kept empty/optional for external test construction compatibility (tests/selftest.cpp)
     std::unordered_map<std::int32_t, std::vector<std::uint8_t>> preencoded_article_detail_aeds;
     std::unordered_map<std::int32_t, std::vector<std::uint8_t>> preencoded_article_html;
