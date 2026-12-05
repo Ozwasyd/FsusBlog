@@ -429,7 +429,9 @@ struct HttpServer::Impl {
 
     struct WorkPool {
         explicit WorkPool(std::size_t capacity, bool prune_cancelled = false)
-            : capacity(capacity), prune_cancelled(prune_cancelled) {}
+            : capacity(std::max<std::size_t>(1, capacity)),
+              prune_cancelled(prune_cancelled),
+              ring(this->capacity) {}
 
         struct Task {
             std::function<void()> run;
@@ -440,12 +442,28 @@ struct HttpServer::Impl {
             {
                 std::lock_guard lock(mu);
                 if (closed || cancel.stop_requested()) return false;
-                if (tasks.size() >= capacity && prune_cancelled) {
-                    std::erase_if(tasks, [](const Task& queued) { return queued.cancel.stop_requested(); });
+                if (count >= capacity && prune_cancelled) {
+                    std::size_t write = 0;
+                    for (std::size_t i = 0; i < count; ++i) {
+                        const std::size_t src = (head + i) % capacity;
+                        if (ring[src].cancel.stop_requested()) {
+                            ring[src] = Task{};
+                        } else {
+                            const std::size_t dst = (head + write) % capacity;
+                            if (dst != src) {
+                                ring[dst] = std::move(ring[src]);
+                                ring[src] = Task{};
+                            }
+                            ++write;
+                        }
+                    }
+                    count = write;
+                    if (count == 0) head = 0;
                 }
-                if (tasks.size() >= capacity) return false;
-                tasks.push_back(Task{std::move(task), std::move(cancel)});
-                queued_approx.store(tasks.size(), std::memory_order_relaxed);
+                if (count >= capacity) return false;
+                ring[(head + count) % capacity] = Task{std::move(task), std::move(cancel)};
+                ++count;
+                queued_approx.store(count, std::memory_order_relaxed);
             }
             cv.notify_one();
             return true;
@@ -464,11 +482,14 @@ struct HttpServer::Impl {
                         Task task;
                         {
                             std::unique_lock lock(mu);
-                            cv.wait(lock, [this] { return closed || !tasks.empty(); });
-                            if (tasks.empty()) break;
-                            task = std::move(tasks.front());
-                            tasks.pop_front();
-                            queued_approx.store(tasks.size(), std::memory_order_relaxed);
+                            cv.wait(lock, [this] { return closed || count != 0; });
+                            if (count == 0) break;
+                            task = std::move(ring[head]);
+                            ring[head] = Task{};
+                            head = (head + 1) % capacity;
+                            --count;
+                            if (count == 0) head = 0;
+                            queued_approx.store(count, std::memory_order_relaxed);
                         }
                         if (!task.cancel.stop_requested()) try { task.run(); } catch (...) {}
                     }
@@ -481,7 +502,11 @@ struct HttpServer::Impl {
                 std::lock_guard lock(mu);
                 closed = true;
                 if (!drain) {
-                    tasks.clear();
+                    for (std::size_t i = 0; i < count; ++i) {
+                        ring[(head + i) % capacity] = Task{};
+                    }
+                    head = 0;
+                    count = 0;
                     queued_approx.store(0, std::memory_order_relaxed);
                 }
             }
@@ -499,7 +524,9 @@ struct HttpServer::Impl {
         alignas(64) std::atomic<std::size_t> queued_approx{0};
         std::mutex mu;
         std::condition_variable cv;
-        std::deque<Task> tasks;
+        std::vector<Task> ring;
+        std::size_t head = 0;
+        std::size_t count = 0;
         std::vector<std::jthread> threads;
         bool closed = true;
     };
@@ -711,7 +738,16 @@ struct HttpServer::Impl {
                seg("/api/binary/author/comments");
     }
 
-    bool verify_same_origin_mutation(const Request& req, bool admin_only_route) const {
+    [[nodiscard]] static bool origin_matches(std::string_view origin, std::string_view scheme, std::string_view authority) noexcept {
+        if (origin.size() != scheme.size() + 3 + authority.size()) return false;
+        return ascii_iequals(origin.substr(0, scheme.size()), scheme) &&
+               origin[scheme.size()] == ':' &&
+               origin[scheme.size() + 1] == '/' &&
+               origin[scheme.size() + 2] == '/' &&
+               ascii_iequals(origin.substr(scheme.size() + 3), authority);
+    }
+
+    bool verify_same_origin_mutation(const Request& req, bool admin_only_route) const noexcept {
         if (!req.is_https && !req.peer_is_loopback) return false;
         if (auto sfs = req.header("Sec-Fetch-Site")) {
             if (!ascii_iequals(*sfs, "same-origin")) return false;
@@ -721,11 +757,9 @@ struct HttpServer::Impl {
         if (orig_count == 1) {
             auto origin = req.header("Origin");
             if (!origin || *origin == "null") return false;
-            std::string expected_cur = std::format("{}://{}", req.scheme, req.host);
-            if (!ascii_iequals(*origin, expected_cur)) return false;
+            if (!origin_matches(*origin, req.scheme, req.host)) return false;
             if (admin_only_route && cfg.public_origin_authority.has_value() && cfg.public_origin_scheme.has_value()) {
-                std::string expected_pub = std::format("{}://{}", *cfg.public_origin_scheme, *cfg.public_origin_authority);
-                if (!ascii_iequals(*origin, expected_pub)) return false;
+                if (!origin_matches(*origin, *cfg.public_origin_scheme, *cfg.public_origin_authority)) return false;
             }
         }
         return true;
@@ -2185,15 +2219,15 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
             auto drive_h2 = [&](ConnState& cs, bool readable, bool writable, std::int64_t now_ns) -> bool {
                 auto& h2 = *cs.h2;
                 const int fd = cs.fd;
-                const http2::Connection::Sink sink = [&](auto header, auto payload, const http2::Connection::Owner& owner) {
+                const auto sink = [&](auto header, auto payload, const http2::Connection::Owner& owner) {
                     return h2.output.push(header, payload, owner);
                 };
-                const http2::Connection::FileReader read_file = [&cs, &submit_h2_file_read](
+                const auto read_file = [&cs, &submit_h2_file_read](
                     std::uint32_t stream_id, const std::shared_ptr<const sys::FileFd>& file,
                     std::uint64_t offset, std::size_t length) {
                     return submit_h2_file_read(cs, stream_id, file, offset, length);
                 };
-                const http2::Connection::Dispatch dispatch = [&](std::uint32_t stream_id, Request& request) -> std::optional<Response> {
+                const auto dispatch = [&](std::uint32_t stream_id, Request& request) -> std::optional<Response> {
                     impl_->stat_h2_streams.add();
                     request.remote_ip = cs.remote_ip;
                     request.peer_is_loopback = cs.is_loopback;
@@ -2689,7 +2723,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             } else if (impl_->cfg.adaptive_transport && !h2.closing && !h2.connection.is_draining() &&
                                        h2.output.can_accept()) {
                                 bool emitted_settings = false;
-                                const http2::Connection::Sink sink = [&](auto header, auto payload, const http2::Connection::Owner& owner) {
+                                const auto sink = [&](auto header, auto payload, const http2::Connection::Owner& owner) {
                                     return h2.output.push(header, payload, owner);
                                 };
                                 if (!h2.connection.apply_pressure(pressure, sink, now_ns, &emitted_settings)) {
@@ -2722,7 +2756,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     for (int dfd : graceful_h2_fds) {
                         if (ConnState* cs = conns.find(dfd); cs && cs->h2 && !cs->h2->closing) {
                             auto& h2 = *cs->h2;
-                            const http2::Connection::Sink sink = [&](auto header, auto payload, const http2::Connection::Owner& owner) {
+                            const auto sink = [&](auto header, auto payload, const http2::Connection::Owner& owner) {
                                 return h2.output.push(header, payload, owner);
                             };
                             (void)h2.connection.goaway(sink, 0);
@@ -2958,7 +2992,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             }
                             std::string{}.swap(cs.in_buf);
                             cs.in_consumed = 0;
-                            const http2::Connection::Sink begin_sink = [&](auto header, auto payload, const http2::Connection::Owner& owner) {
+                            const auto begin_sink = [&](auto header, auto payload, const http2::Connection::Owner& owner) {
                                 return cs.h2->output.push(header, payload, owner);
                             };
                             try {
@@ -2988,7 +3022,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
             for (int cfd : open_fds) {
                 if (ConnState* cs = conns.find(cfd); cs && cs->protocol == ConnProtocol::Http2 && cs->h2 && !cs->h2->closing) {
                     auto& h2 = *cs->h2;
-                    const http2::Connection::Sink sink = [&](auto header, auto payload, const http2::Connection::Owner& owner) {
+                    const auto sink = [&](auto header, auto payload, const http2::Connection::Owner& owner) {
                         return h2.output.push(header, payload, owner);
                     };
                     (void)h2.connection.goaway(sink, 0);
@@ -3117,7 +3151,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
             std::vector<std::array<std::uint8_t, quic::MaxUdpDatagramBytes>> tx_storage(kBatch);
             std::array<sys::UdpTxDatagram, kBatch> tx_batch{};
 
-            auto make_file_reader = [&](const H3PeerState& peer) -> http3::ServerConnection::FileReader {
+            auto make_file_reader = [&](const H3PeerState& peer) {
                 const quic::ConnectionId cid = peer.local_scid;
                 return [this, h3_ctx, cid](
                     std::uint64_t stream_id,
@@ -3156,8 +3190,8 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         ++queued;
                         return true;
                     };
-                    // QUIC consumes the callback synchronously, so keep its captures on the reactor stack.
-                    const std::size_t n = peer.conn.poll_transmit(now_ns, std::cref(sink), kBatch, read_file);
+                    // Zero-allocation FunctionRef consumes the stack lambdas synchronously.
+                    const std::size_t n = peer.conn.poll_transmit(now_ns, sink, kBatch, read_file);
                     if (queued > 0) {
                         bool wb = false;
 #if defined(__linux__)
@@ -3295,7 +3329,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 return std::nullopt;
             };
 
-            auto make_dispatch = [&](H3PeerState& peer, std::int64_t now_ns) -> http3::ServerConnection::Dispatch {
+            auto make_dispatch = [&](H3PeerState& peer, std::int64_t now_ns) {
                 return [&, peer_ptr = &peer, now_ns](std::uint64_t stream_id, Request& request) -> std::optional<Response> {
                     H3PeerState& p = *peer_ptr;
                     request.remote_ip = p.remote_ip;
@@ -3323,7 +3357,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 };
             };
 
-            auto make_on_reset = [](H3PeerState& peer) -> http3::ServerConnection::OnStreamReset {
+            auto make_on_reset = [](H3PeerState& peer) {
                 return [&peer](std::uint64_t stream_id) {
                     if (auto it = peer.in_flight_cancels.find(stream_id); it != peer.in_flight_cancels.end()) {
                         it->second.request_stop();
@@ -3396,7 +3430,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         if (dirty_cnt < kBatch) dirty_peers[dirty_cnt++] = p;
                     };
                     for (std::size_t i = 0; i < cnt; ++i) {
-                        const auto dg = std::span<const std::uint8_t>(rx_ptrs[i], rx_meta[i].size);
+                        const auto dg = std::span<std::uint8_t>(rx_ptrs[i], rx_meta[i].size);
                         const auto& from_ep = rx_meta[i].peer;
                         impl_->stat_h3_packets_in.add();
 
@@ -3408,7 +3442,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             const auto dispatch = make_dispatch(*peer, now_ns);
                             const auto on_reset = make_on_reset(*peer);
                             const auto read_file = make_file_reader(*peer);
-                            if (peer->conn.on_datagram(dg, now_ns, dispatch, on_reset, read_file)) {
+                            if (peer->conn.on_datagram_inplace(dg, now_ns, dispatch, on_reset, read_file)) {
                                 if (!(peer->peer_ep == from_ep)) {
                                     peer->peer_ep = from_ep;
                                     peer->remote_ip = from_ep.to_ip_string();
@@ -3457,7 +3491,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             const auto dispatch = make_dispatch(*peer, now_ns);
                             const auto on_reset = make_on_reset(*peer);
                             const auto read_file = make_file_reader(*peer);
-                            if (peer->conn.on_datagram(dg, now_ns, dispatch, on_reset, read_file)) {
+                            if (peer->conn.on_datagram_inplace(dg, now_ns, dispatch, on_reset, read_file)) {
                                 by_cid.emplace(lscid, peer);
                                 if (!(hdr.dcid == lscid) && !by_cid.contains(hdr.dcid)) {
                                     by_cid.emplace(hdr.dcid, peer);
@@ -3491,7 +3525,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     if (dl > 0 && dl <= now_ns) {
                         peer.conn.on_timeout(now_ns, make_file_reader(peer));
                         flush_peer(peer, now_ns);
-                    } else if (peer.conn.active_stream_count() > 0) {
+                    } else if (peer.conn.has_responding_streams() || peer.conn.wants_file_window_poll()) {
                         flush_peer(peer, now_ns);
                     }
                     if (peer.conn.is_closed()) {

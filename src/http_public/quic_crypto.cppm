@@ -98,6 +98,14 @@ struct UnprotectedHeaderInfo {
     const UnprotectedHeaderInfo& info,
     std::size_t& out_payload_len) noexcept;
 
+// Decrypts payload into a disjoint destination buffer (zero copy-back, preserves packet_buf on auth failure).
+[[nodiscard]] bool decrypt_packet_payload_to(
+    const PacketKeys& aead_keys,
+    std::span<const std::uint8_t> packet_buf,
+    const UnprotectedHeaderInfo& info,
+    std::span<std::uint8_t> plaintext_dst,
+    std::size_t& out_payload_len) noexcept;
+
 // Convenience single-shot unprotect (remove HP + decrypt payload in place)
 [[nodiscard]] bool unprotect_packet(
     const PacketKeys& keys,

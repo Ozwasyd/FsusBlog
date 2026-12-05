@@ -853,73 +853,103 @@ RouteSegSpec parse_seg_spec(std::string_view raw) {
     return out_len > 0 && utf8_need == 0;
 }
 
+[[nodiscard]] inline bool eq_bytes_fast(const char* a, const char* b, std::size_t n) noexcept {
+    if (n >= 8) {
+        if (n <= 16) [[likely]] {
+            std::uint64_t a0, b0, a1, b1;
+            std::memcpy(&a0, a, 8);
+            std::memcpy(&b0, b, 8);
+            std::memcpy(&a1, a + n - 8, 8);
+            std::memcpy(&b1, b + n - 8, 8);
+            return ((a0 ^ b0) | (a1 ^ b1)) == 0;
+        }
+        return std::memcmp(a, b, n) == 0;
+    }
+    if (n >= 4) {
+        std::uint32_t a0, b0, a1, b1;
+        std::memcpy(&a0, a, 4);
+        std::memcpy(&b0, b, 4);
+        std::memcpy(&a1, a + n - 4, 4);
+        std::memcpy(&b1, b + n - 4, 4);
+        return ((a0 ^ b0) | (a1 ^ b1)) == 0;
+    }
+    if (n >= 2) {
+        std::uint16_t a0, b0;
+        std::memcpy(&a0, a, 2);
+        std::memcpy(&b0, b, 2);
+        return a0 == b0 && a[n - 1] == b[n - 1];
+    }
+    return n == 0 || a[0] == b[0];
+}
+
+[[nodiscard]] inline bool has_percent_fast(const char* p, std::size_t n) noexcept {
+    if (n > 32) [[unlikely]] return std::memchr(p, '%', n) != nullptr;
+    for (std::size_t i = 0; i < n; ++i) {
+        if (p[i] == '%') [[unlikely]] return true;
+    }
+    return false;
+}
+
+// Returns 1 on direct match (no % decoding needed), 0 on definite mismatch, -1 if % decoding is required.
+[[nodiscard]] inline int match_segment_direct(
+    const RouteSegSpec& spec,
+    std::string_view actual,
+    std::string_view& out_mid) noexcept {
+    if (!spec.is_param) {
+        return (actual.size() == spec.literal.size() &&
+                eq_bytes_fast(actual.data(), spec.literal.data(), actual.size())) ? 1 : 0;
+    }
+    const std::size_t pre_len = spec.prefix.size();
+    const std::size_t suf_len = spec.suffix.size();
+    if (actual.size() <= pre_len + suf_len) return 0;
+    if (pre_len > 0 && !eq_bytes_fast(actual.data(), spec.prefix.data(), pre_len)) return 0;
+    if (suf_len > 0 && !eq_bytes_fast(actual.data() + actual.size() - suf_len, spec.suffix.data(), suf_len)) return 0;
+
+    const std::string_view mid = actual.substr(pre_len, actual.size() - pre_len - suf_len);
+    out_mid = mid;
+    if (spec.constraint == RouteParamConstraint::Int32) {
+        if (validate_int32_sv(mid)) [[likely]] return 1;
+        return has_percent_fast(mid.data(), mid.size()) ? -1 : 0;
+    }
+    if (spec.constraint == RouteParamConstraint::Int64) {
+        if (validate_int64_sv(mid)) [[likely]] return 1;
+        return has_percent_fast(mid.data(), mid.size()) ? -1 : 0;
+    }
+    if (spec.constraint == RouteParamConstraint::Guid) {
+        if (Uuid::parse(mid).has_value()) [[likely]] return 1;
+        return has_percent_fast(mid.data(), mid.size()) ? -1 : 0;
+    }
+    return has_percent_fast(mid.data(), mid.size()) ? -1 : 1;
+}
+
 [[nodiscard]] inline bool match_segment_noexcept(
     const RouteSegSpec& spec,
     std::string_view actual) noexcept {
-    if (!spec.is_param) {
-        return actual == spec.literal;
-    }
-    const std::size_t pre_len = spec.prefix.size();
-    const std::size_t suf_len = spec.suffix.size();
-    if (actual.size() <= pre_len + suf_len) return false;
-    if (pre_len > 0 && std::memcmp(actual.data(), spec.prefix.data(), pre_len) != 0) return false;
-    if (suf_len > 0 && std::memcmp(actual.data() + actual.size() - suf_len, spec.suffix.data(), suf_len) != 0) return false;
+    std::string_view mid;
+    const int d = match_segment_direct(spec, actual, mid);
+    if (d >= 0) [[likely]] return d == 1;
 
-    std::string_view mid = actual.substr(pre_len, actual.size() - pre_len - suf_len);
-    std::string_view val_sv = mid;
-    std::array<char, 1024> stack_buf{};
-    if (std::memchr(mid.data(), '%', mid.size()) != nullptr) [[unlikely]] {
-        std::size_t dec_len = 0;
-        if (!url_decode_noexcept_check_and_buf(mid, stack_buf, dec_len)) return false;
-        if (mid.size() <= stack_buf.size()) {
-            val_sv = std::string_view(stack_buf.data(), dec_len);
-        } else {
-            // Decoded segment is > 341 bytes (since encoded > 1024); cannot satisfy Int32/Int64/Guid
-            return spec.constraint == RouteParamConstraint::Any;
-        }
+    std::array<char, 1024> stack_buf;
+    std::size_t dec_len = 0;
+    if (!url_decode_noexcept_check_and_buf(mid, stack_buf, dec_len)) return false;
+    if (mid.size() > stack_buf.size()) {
+        return spec.constraint == RouteParamConstraint::Any;
     }
-
-    if (spec.constraint == RouteParamConstraint::Int32) {
-        return validate_int32_sv(val_sv);
-    }
-    if (spec.constraint == RouteParamConstraint::Int64) {
-        return validate_int64_sv(val_sv);
-    }
-    if (spec.constraint == RouteParamConstraint::Guid) {
-        return Uuid::parse(val_sv).has_value();
-    }
+    const std::string_view val_sv(stack_buf.data(), dec_len);
+    if (spec.constraint == RouteParamConstraint::Int32) return validate_int32_sv(val_sv);
+    if (spec.constraint == RouteParamConstraint::Int64) return validate_int64_sv(val_sv);
+    if (spec.constraint == RouteParamConstraint::Guid) return Uuid::parse(val_sv).has_value();
     return true;
 }
 
-inline bool match_segment_view(
+[[nodiscard]] inline bool match_segment_decoded_slow(
     const RouteSegSpec& spec,
-    std::string_view actual,
+    std::string_view mid,
     std::string_view* out_view,
     std::string* decoded_out) {
-    if (!spec.is_param) {
-        return actual == spec.literal;
-    }
-    const std::size_t pre_len = spec.prefix.size();
-    const std::size_t suf_len = spec.suffix.size();
-    if (actual.size() <= pre_len + suf_len) return false;
-    if (pre_len > 0 && std::memcmp(actual.data(), spec.prefix.data(), pre_len) != 0) return false;
-    if (suf_len > 0 && std::memcmp(actual.data() + actual.size() - suf_len, spec.suffix.data(), suf_len) != 0) return false;
-
-    std::string_view mid = actual.substr(pre_len, actual.size() - pre_len - suf_len);
-    std::string_view val_sv = mid;
-    std::string local_decoded;
-    if (std::memchr(mid.data(), '%', mid.size()) != nullptr) [[unlikely]] {
-        auto decoded = url_decode(mid, false);
-        if (!decoded || decoded->empty()) return false;
-        if (decoded_out) {
-            *decoded_out = std::move(*decoded);
-            val_sv = *decoded_out;
-        } else {
-            local_decoded = std::move(*decoded);
-            val_sv = local_decoded;
-        }
-    }
-
+    auto decoded = url_decode(mid, false);
+    if (!decoded || decoded->empty()) return false;
+    const std::string_view val_sv = *decoded;
     if (spec.constraint == RouteParamConstraint::Int32) {
         if (!validate_int32_sv(val_sv)) return false;
     } else if (spec.constraint == RouteParamConstraint::Int64) {
@@ -927,15 +957,24 @@ inline bool match_segment_view(
     } else if (spec.constraint == RouteParamConstraint::Guid) {
         if (!Uuid::parse(val_sv).has_value()) return false;
     }
-    if (out_view) *out_view = val_sv;
+    if (decoded_out) {
+        *decoded_out = std::move(*decoded);
+        if (out_view) *out_view = *decoded_out;
+    } else if (out_view) {
+        *out_view = val_sv;
+    }
     return true;
 }
 
-void collect_allowed(const std::array<bool, 7>& present, std::vector<Method>& out) {
+void collect_allowed(const std::array<bool, 7>& present, Router::AllowedMethods& out) noexcept {
     for (std::size_t m = 0; m < 7; ++m) {
         if (present[m]) {
-            auto mm = static_cast<Method>(m);
-            if (std::find(out.begin(), out.end(), mm) == out.end()) out.push_back(mm);
+            const auto mm = static_cast<Method>(m);
+            bool seen = false;
+            for (std::size_t i = 0; i < out.size(); ++i) {
+                if (out[i] == mm) { seen = true; break; }
+            }
+            if (!seen) out.push_back(mm);
         }
     }
 }
@@ -961,7 +1000,6 @@ struct Router::Node {
         bool any_method = false;
     };
     struct TrieNode {
-        EndpointLeaf leaf;
         struct LitChild {
             std::string literal;
             std::uint16_t len = 0;
@@ -974,13 +1012,19 @@ struct Router::Node {
         };
         std::vector<LitChild> literal_children;
         std::vector<ParamChild> param_children;
+        std::unique_ptr<EndpointLeaf> leaf;
+
+        EndpointLeaf& ensure_leaf() {
+            if (!leaf) leaf = std::make_unique<EndpointLeaf>();
+            return *leaf;
+        }
 
         [[nodiscard]] inline TrieNode* find_literal(std::string_view seg) const noexcept {
             const std::size_t n = seg.size();
             if (n == 0) return nullptr;
             const char f = seg[0];
             for (const auto& lc : literal_children) {
-                if (lc.len == n && lc.first_ch == f && std::memcmp(lc.literal.data(), seg.data(), n) == 0) {
+                if (lc.len == n && lc.first_ch == f && eq_bytes_fast(lc.literal.data(), seg.data(), n)) {
                     return lc.child.get();
                 }
             }
@@ -999,6 +1043,94 @@ struct Router::Node {
     std::size_t exact_count = 0;
     std::uint64_t exact_len_mask = 0;
 
+    // O(1) direct jump table for canonical single-tail-param routes whose strict ancestors have no param children.
+    struct TailSlot {
+        std::size_t hash = 0;
+        std::string prefix;
+        const TrieNode::ParamChild* param_child = nullptr;
+        bool occupied = false;
+    };
+    std::vector<TailSlot> tail_slots;
+    std::size_t tail_mask = 0;
+    std::size_t tail_count = 0;
+    std::uint64_t tail_len_mask = 0;
+
+    [[nodiscard]] inline const TrieNode::ParamChild* find_tail_prefix(std::string_view prefix) const noexcept {
+        const std::size_t bit = prefix.size() < 63 ? prefix.size() : 63;
+        if (((tail_len_mask >> bit) & 1ULL) == 0ULL) return nullptr;
+        const std::size_t h = TransparentStrHash{}(prefix);
+        std::size_t idx = h & tail_mask;
+        while (true) {
+            const auto& sl = tail_slots[idx];
+            if (!sl.occupied) return nullptr;
+            if (sl.hash == h && sl.prefix.size() == prefix.size() &&
+                eq_bytes_fast(sl.prefix.data(), prefix.data(), prefix.size())) {
+                return sl.param_child;
+            }
+            idx = (idx + 1) & tail_mask;
+        }
+    }
+
+    void emplace_tail_prefix(std::string_view prefix, const TrieNode::ParamChild* pc) {
+        if (tail_slots.empty() || (tail_count + 1) * 2 >= tail_slots.size()) {
+            const std::size_t new_cap = tail_slots.empty() ? 64 : (tail_slots.size() * 2);
+            std::vector<TailSlot> next(new_cap);
+            const std::size_t nmask = new_cap - 1;
+            for (auto& sl : tail_slots) {
+                if (!sl.occupied) continue;
+                std::size_t ni = sl.hash & nmask;
+                while (next[ni].occupied) ni = (ni + 1) & nmask;
+                next[ni] = std::move(sl);
+            }
+            tail_slots = std::move(next);
+            tail_mask = nmask;
+        }
+        const std::size_t h = TransparentStrHash{}(prefix);
+        std::size_t idx = h & tail_mask;
+        while (tail_slots[idx].occupied) {
+            if (tail_slots[idx].hash == h && tail_slots[idx].prefix == prefix) {
+                tail_slots[idx].param_child = pc;
+                return;
+            }
+            idx = (idx + 1) & tail_mask;
+        }
+        auto& dst = tail_slots[idx];
+        dst.hash = h;
+        dst.prefix.assign(prefix.data(), prefix.size());
+        dst.param_child = pc;
+        dst.occupied = true;
+        ++tail_count;
+        tail_len_mask |= (1ULL << (prefix.size() < 63 ? prefix.size() : 63));
+    }
+
+    void rebuild_tail_index() {
+        tail_slots.clear();
+        tail_mask = 0;
+        tail_count = 0;
+        tail_len_mask = 0;
+        std::string prefix;
+        auto walk = [&](auto&& self, const TrieNode& node) -> void {
+            if (!node.param_children.empty()) {
+                if (node.literal_children.empty() && node.param_children.size() == 1) {
+                    const auto& pc = node.param_children[0];
+                    if (pc.child && pc.child->leaf && pc.child->leaf->any_method) {
+                        emplace_tail_prefix(prefix, &pc);
+                    }
+                }
+                // Stop descending once any ancestor has param_children (preserves backtracking semantics).
+                return;
+            }
+            for (const auto& lc : node.literal_children) {
+                const std::size_t saved = prefix.size();
+                prefix.push_back('/');
+                prefix.append(lc.literal);
+                self(self, *lc.child);
+                prefix.resize(saved);
+            }
+        };
+        walk(walk, trie_root);
+    }
+
     [[nodiscard]] inline const EndpointLeaf* find_exact(std::string_view path) const noexcept {
         const std::size_t bit = path.size() < 63 ? path.size() : 63;
         if (((exact_len_mask >> bit) & 1ULL) == 0ULL) return nullptr;
@@ -1008,7 +1140,7 @@ struct Router::Node {
             const auto& sl = exact_slots[idx];
             if (!sl.occupied) return nullptr;
             if (sl.hash == h && sl.path.size() == path.size() &&
-                std::memcmp(sl.path.data(), path.data(), path.size()) == 0) {
+                eq_bytes_fast(sl.path.data(), path.data(), path.size())) {
                 return &sl.leaf;
             }
             idx = (idx + 1) & exact_mask;
@@ -1117,8 +1249,10 @@ void Router::add(Method method, std::string_view pattern, RouteHandler handler, 
         exact_leaf.methods[m_idx] = Node::MethodEntry{true, handler, meta};
     }
 
-    cur->leaf.any_method = true;
-    cur->leaf.methods[m_idx] = Node::MethodEntry{true, std::move(handler), meta};
+    auto& cur_leaf = cur->ensure_leaf();
+    cur_leaf.any_method = true;
+    cur_leaf.methods[m_idx] = Node::MethodEntry{true, std::move(handler), meta};
+    root_->rebuild_tail_index();
 }
 
 void Router::add_methods(std::span<const Method> methods, std::string_view pattern, RouteHandler handler, RouteMetadata meta) {
@@ -1174,43 +1308,131 @@ Router::MatchResult Router::match(
         }
     }
 
-    std::array<std::string_view, kMaxRouteSegments> segs;
-    const std::size_t nseg = split_path_segments_stack(path, segs);
-    if (nseg > kMaxRouteSegments) [[unlikely]] return res;
+    // O(1) direct jump for canonical single-tail-param routes (e.g. /api/binary/article/{id:int}.aeds).
+    if (root_->tail_len_mask != 0 && path.size() >= 2 && path.front() == '/' && path.back() != '/') [[likely]] {
+        const char* const p0 = path.data();
+        const char* slash = p0 + path.size() - 1;
+        while (slash > p0 && *slash != '/') --slash;
+        const std::string_view prefix(p0, static_cast<std::size_t>(slash - p0));
+        if (const auto* pc = root_->find_tail_prefix(prefix)) [[likely]] {
+            const auto& leaf = *pc->child->leaf;
+            if (m_idx < 7 && leaf.methods[m_idx].present) [[likely]] {
+                const std::string_view last_seg(slash + 1, static_cast<std::size_t>((p0 + path.size()) - (slash + 1)));
+                std::string_view val_sv;
+                if (match_segment_direct(pc->spec, last_seg, val_sv) == 1) [[likely]] {
+                    out_params.emplace_back(
+                        std::piecewise_construct,
+                        std::forward_as_tuple(pc->spec.param_name),
+                        std::forward_as_tuple(val_sv));
+                    res.handler = &leaf.methods[m_idx].handler;
+                    res.meta = leaf.methods[m_idx].meta;
+                    return res;
+                }
+            }
+        }
+    }
+
+    const char* p = path.data();
+    const char* const end = p + path.size();
+    while (p < end && *p == '/') ++p;
 
     const Node::TrieNode* start_node = &root_->trie_root;
     std::size_t start_depth = 0;
-    while (start_depth < nseg && start_node->param_children.empty()) {
-        const Node::TrieNode* lit = start_node->find_literal(segs[start_depth]);
+
+    // Inline segment-walking prefix fast path (zero array pre-split, zero backtracking setup)
+    while (p < end && start_node->param_children.empty()) {
+        if (start_depth >= kMaxRouteSegments) [[unlikely]] return res;
+        const char* seg_start = p;
+        while (p < end && *p != '/') ++p;
+        const std::string_view seg(seg_start, static_cast<std::size_t>(p - seg_start));
+        while (p < end && *p == '/') ++p;
+        const Node::TrieNode* lit = start_node->find_literal(seg);
         if (!lit) {
-            if (fallback_ && (method == Method::Get || method == Method::Head)) res.handler = &fallback_;
+            if (fallback_ && (method == Method::Get || method == Method::Head)) {
+                std::size_t total_segs = start_depth + 1;
+                const char* q = p;
+                while (q < end) {
+                    if (total_segs >= kMaxRouteSegments) return res;
+                    ++total_segs;
+                    while (q < end && *q != '/') ++q;
+                    while (q < end && *q == '/') ++q;
+                }
+                res.handler = &fallback_;
+            }
             return res;
         }
         start_node = lit;
         ++start_depth;
     }
 
-    if (start_depth + 1 == nseg && start_node->literal_children.empty() && start_node->param_children.size() == 1) {
-        const auto& pc = start_node->param_children[0];
-        const Node::TrieNode& leaf_node = *pc.child;
-        if (leaf_node.leaf.any_method && m_idx < 7 && leaf_node.leaf.methods[m_idx].present) [[likely]] {
-            std::string_view val_sv;
-            std::string dec;
-            const std::string_view seg = segs[start_depth];
-            bool ok = (std::memchr(seg.data(), '%', seg.size()) == nullptr)
-                ? match_segment_view(pc.spec, seg, &val_sv, nullptr)
-                : match_segment_view(pc.spec, seg, &val_sv, &dec);
-            if (ok) [[likely]] {
-                if (!dec.empty()) [[unlikely]] {
-                    out_params.emplace_back(pc.spec.param_name, std::move(dec));
-                } else {
-                    out_params.emplace_back(pc.spec.param_name, std::string(val_sv));
-                }
-                res.handler = &leaf_node.leaf.methods[m_idx].handler;
-                res.meta = leaf_node.leaf.methods[m_idx].meta;
+    // All segments consumed along literal-only prefix (e.g. non-canonical trailing/double slashes)
+    if (p >= end) {
+        if (start_node->leaf && start_node->leaf->any_method) {
+            const auto& leaf = *start_node->leaf;
+            if (m_idx < 7 && leaf.methods[m_idx].present) [[likely]] {
+                res.handler = &leaf.methods[m_idx].handler;
+                res.meta = leaf.methods[m_idx].meta;
                 return res;
             }
+            if (method == Method::Head && leaf.methods[static_cast<std::size_t>(Method::Get)].present) {
+                res.handler = &leaf.methods[static_cast<std::size_t>(Method::Get)].handler;
+                res.meta = leaf.methods[static_cast<std::size_t>(Method::Get)].meta;
+                return res;
+            }
+            std::array<bool, 7> present{};
+            for (std::size_t m = 0; m < 7; ++m) present[m] = leaf.methods[m].present;
+            res.path_matched_other_method = true;
+            collect_allowed(present, res.allowed_methods);
+            return res;
         }
+        if (fallback_ && (method == Method::Get || method == Method::Head)) res.handler = &fallback_;
+        return res;
+    }
+
+    // Single-parameter leaf fast path (e.g. /api/binary/article/{id:int}.aeds): zero segs[] fill, zero DFS
+    if (start_node->literal_children.empty() && start_node->param_children.size() == 1) [[likely]] {
+        const char* seg_start = p;
+        const char* q = p;
+        while (q < end && *q != '/') ++q;
+        const std::string_view last_seg(seg_start, static_cast<std::size_t>(q - seg_start));
+        while (q < end && *q == '/') ++q;
+        if (q >= end && start_depth < kMaxRouteSegments) [[likely]] {
+            const auto& pc = start_node->param_children[0];
+            const Node::TrieNode& leaf_node = *pc.child;
+            if (leaf_node.leaf && leaf_node.leaf->any_method && m_idx < 7 && leaf_node.leaf->methods[m_idx].present) [[likely]] {
+                std::string_view val_sv;
+                const int dm = match_segment_direct(pc.spec, last_seg, val_sv);
+                if (dm == 1) [[likely]] {
+                    out_params.emplace_back(
+                        std::piecewise_construct,
+                        std::forward_as_tuple(pc.spec.param_name),
+                        std::forward_as_tuple(val_sv));
+                    res.handler = &leaf_node.leaf->methods[m_idx].handler;
+                    res.meta = leaf_node.leaf->methods[m_idx].meta;
+                    return res;
+                }
+                if (dm < 0) [[unlikely]] {
+                    std::string dec;
+                    if (match_segment_decoded_slow(pc.spec, val_sv, &val_sv, &dec)) {
+                        out_params.emplace_back(pc.spec.param_name, std::move(dec));
+                        res.handler = &leaf_node.leaf->methods[m_idx].handler;
+                        res.meta = leaf_node.leaf->methods[m_idx].meta;
+                        return res;
+                    }
+                }
+            }
+        }
+    }
+
+    std::array<std::string_view, kMaxRouteSegments> segs;
+    std::size_t rem_nseg = 0;
+    const std::size_t max_rem = (start_depth < kMaxRouteSegments) ? (kMaxRouteSegments - start_depth) : 0;
+    while (p < end) {
+        if (rem_nseg >= max_rem) [[unlikely]] return res;
+        const char* seg_start = p;
+        while (p < end && *p != '/') ++p;
+        segs[rem_nseg++] = std::string_view(seg_start, static_cast<std::size_t>(p - seg_start));
+        while (p < end && *p == '/') ++p;
     }
 
     struct StackParam {
@@ -1231,20 +1453,21 @@ Router::MatchResult Router::match(
     bool any_other = false;
 
     auto dfs = [&](auto&& self, const Node::TrieNode& node, std::size_t depth) -> bool {
-        if (depth == nseg) {
-            if (!node.leaf.any_method) return false;
-            if (m_idx < 7 && node.leaf.methods[m_idx].present) [[likely]] {
-                best_entry = &node.leaf.methods[m_idx];
+        if (depth == rem_nseg) {
+            if (!node.leaf || !node.leaf->any_method) return false;
+            const auto& leaf = *node.leaf;
+            if (m_idx < 7 && leaf.methods[m_idx].present) [[likely]] {
+                best_entry = &leaf.methods[m_idx];
                 return true;
             }
             if (method == Method::Head && !head_get &&
-                node.leaf.methods[static_cast<std::size_t>(Method::Get)].present) {
-                head_get = &node.leaf.methods[static_cast<std::size_t>(Method::Get)];
+                leaf.methods[static_cast<std::size_t>(Method::Get)].present) {
+                head_get = &leaf.methods[static_cast<std::size_t>(Method::Get)];
                 head_n = cur_n;
                 for (std::size_t k = 0; k < cur_n; ++k) head_params[k] = cur_params[k];
             }
             for (std::size_t m = 0; m < 7; ++m) {
-                if (node.leaf.methods[m].present) {
+                if (leaf.methods[m].present) {
                     other_methods[m] = true;
                     any_other = true;
                 }
@@ -1260,16 +1483,14 @@ Router::MatchResult Router::match(
             std::string_view val_sv;
             int dec_idx = -1;
             const std::string_view seg = segs[depth];
-            if (std::memchr(seg.data(), '%', seg.size()) == nullptr) [[likely]] {
-                if (!match_segment_view(pc.spec, seg, &val_sv, nullptr)) continue;
-            } else {
+            const int dm = match_segment_direct(pc.spec, seg, val_sv);
+            if (dm == 0) continue;
+            if (dm < 0) [[unlikely]] {
                 std::string dec;
-                if (!match_segment_view(pc.spec, seg, &val_sv, &dec)) continue;
-                if (!dec.empty()) {
-                    dec_idx = static_cast<int>(decoded_pool.size());
-                    decoded_pool.push_back(std::move(dec));
-                    val_sv = decoded_pool.back();
-                }
+                if (!match_segment_decoded_slow(pc.spec, val_sv, &val_sv, &dec)) continue;
+                dec_idx = static_cast<int>(decoded_pool.size());
+                decoded_pool.push_back(std::move(dec));
+                val_sv = decoded_pool.back();
             }
             cur_params[cur_n++] = StackParam{pc.spec.param_name, val_sv, dec_idx};
             if (self(self, *pc.child, depth + 1)) return true;
@@ -1278,13 +1499,16 @@ Router::MatchResult Router::match(
         return false;
     };
 
-    if (dfs(dfs, *start_node, start_depth) && best_entry) [[likely]] {
+    if (dfs(dfs, *start_node, 0) && best_entry) [[likely]] {
         for (std::size_t k = 0; k < cur_n; ++k) {
             const auto& sp = cur_params[k];
             if (sp.dec_idx >= 0) [[unlikely]] {
                 out_params.emplace_back(std::string(sp.name), std::move(decoded_pool[static_cast<std::size_t>(sp.dec_idx)]));
             } else {
-                out_params.emplace_back(std::string(sp.name), std::string(sp.val));
+                out_params.emplace_back(
+                    std::piecewise_construct,
+                    std::forward_as_tuple(sp.name),
+                    std::forward_as_tuple(sp.val));
             }
         }
         res.handler = &best_entry->handler;
@@ -1294,7 +1518,10 @@ Router::MatchResult Router::match(
     if (head_get) {
         for (std::size_t k = 0; k < head_n; ++k) {
             const auto& sp = head_params[k];
-            out_params.emplace_back(std::string(sp.name), std::string(sp.val));
+            out_params.emplace_back(
+                std::piecewise_construct,
+                std::forward_as_tuple(sp.name),
+                std::forward_as_tuple(sp.val));
         }
         res.handler = &head_get->handler;
         res.meta = head_get->meta;
@@ -1323,18 +1550,37 @@ bool Router::is_nonblocking_fast_path(Method method, std::string_view path) cons
         return false;
     }
 
+    if (root_->tail_len_mask != 0 && path.size() >= 2 && path.front() == '/' && path.back() != '/') [[likely]] {
+        const char* const p0 = path.data();
+        const char* slash = p0 + path.size() - 1;
+        while (slash > p0 && *slash != '/') --slash;
+        const std::string_view prefix(p0, static_cast<std::size_t>(slash - p0));
+        if (const auto* pc = root_->find_tail_prefix(prefix)) {
+            const std::string_view last_seg(slash + 1, static_cast<std::size_t>((p0 + path.size()) - (slash + 1)));
+            if (match_segment_noexcept(pc->spec, last_seg)) {
+                const auto& leaf = *pc->child->leaf;
+                if (m_idx < 7 && leaf.methods[m_idx].present) return leaf.methods[m_idx].meta.nonblocking_fast_path;
+                if (method == Method::Head && leaf.methods[static_cast<std::size_t>(Method::Get)].present) {
+                    return leaf.methods[static_cast<std::size_t>(Method::Get)].meta.nonblocking_fast_path;
+                }
+                return false;
+            }
+        }
+    }
+
     std::array<std::string_view, kMaxRouteSegments> segs{};
     const std::size_t nseg = split_path_segments_stack(path, segs);
     if (nseg > kMaxRouteSegments) return false;
 
     auto dfs = [&](auto&& self, const Node::TrieNode& node, std::size_t depth) noexcept -> int {
         if (depth == nseg) {
-            if (!node.leaf.any_method) return -1;
-            if (m_idx < 7 && node.leaf.methods[m_idx].present) {
-                return node.leaf.methods[m_idx].meta.nonblocking_fast_path ? 1 : 0;
+            if (!node.leaf || !node.leaf->any_method) return -1;
+            const auto& leaf = *node.leaf;
+            if (m_idx < 7 && leaf.methods[m_idx].present) {
+                return leaf.methods[m_idx].meta.nonblocking_fast_path ? 1 : 0;
             }
-            if (method == Method::Head && node.leaf.methods[static_cast<std::size_t>(Method::Get)].present) {
-                return node.leaf.methods[static_cast<std::size_t>(Method::Get)].meta.nonblocking_fast_path ? 1 : 0;
+            if (method == Method::Head && leaf.methods[static_cast<std::size_t>(Method::Get)].present) {
+                return leaf.methods[static_cast<std::size_t>(Method::Get)].meta.nonblocking_fast_path ? 1 : 0;
             }
             return 0;
         }

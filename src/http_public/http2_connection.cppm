@@ -1,6 +1,7 @@
 export module fsus.http2.connection;
 
 import std;
+import fsus.types;
 import fsus.http.types;
 import fsus.http2.frames;
 import fsus.http2.hpack;
@@ -29,9 +30,11 @@ class Connection {
 public:
     using Owner = std::shared_ptr<const http::Response>;
     using Sink = std::function<bool(std::span<const std::uint8_t>, std::span<const std::uint8_t>, const Owner&)>;
+    using SinkRef = FunctionRef<bool(std::span<const std::uint8_t>, std::span<const std::uint8_t>, const Owner&)>;
     // A null response transfers dispatch to an asynchronous owner. In that
     // case the caller may move request storage and later call complete(id).
     using Dispatch = std::function<std::optional<http::Response>(std::uint32_t, http::Request&)>;
+    using DispatchRef = FunctionRef<std::optional<http::Response>(std::uint32_t, http::Request&)>;
     struct FileRead {
         std::stop_source cancel;
         std::unique_ptr<std::uint8_t[]> bytes;
@@ -40,6 +43,8 @@ public:
     };
     // Admission may shorten a read window. An empty handle defers the read.
     using FileReader = std::function<std::shared_ptr<FileRead>(
+        std::uint32_t, const std::shared_ptr<const sys::FileFd>&, std::uint64_t, std::size_t)>;
+    using FileReaderRef = FunctionRef<std::shared_ptr<FileRead>(
         std::uint32_t, const std::shared_ptr<const sys::FileFd>&, std::uint64_t, std::size_t)>;
     using ResponseMeta = fsus::http2::ResponseMeta;
     using Config = ConnectionConfig;
@@ -60,22 +65,22 @@ public:
     Connection(const Connection&) = delete;
     Connection& operator=(const Connection&) = delete;
 
-    [[nodiscard]] bool begin(const Sink& sink);
+    [[nodiscard]] bool begin(SinkRef sink);
     // Initiate graceful shutdown (code == 0 -> NO_ERROR) or fatal GOAWAY.
-    [[nodiscard]] bool goaway(const Sink& sink, std::uint32_t code = 0);
+    [[nodiscard]] bool goaway(SinkRef sink, std::uint32_t code = 0);
     // Dynamically adjust advertised MAX_CONCURRENT_STREAMS and receive-window target
     // according to live server pressure, with cooldown and SETTINGS-ACK fencing.
     // Returns true if connection remains usable; sets *emitted_settings when a SETTINGS frame was sent.
-    [[nodiscard]] bool apply_pressure(http::ServerPressureLevel level, const Sink& sink,
+    [[nodiscard]] bool apply_pressure(http::ServerPressureLevel level, SinkRef sink,
                                       std::int64_t now_ns, bool* emitted_settings = nullptr);
-    void reject_frame_size(const Sink& sink);
-    [[nodiscard]] bool accept(const FrameView& frame, const Sink& sink, const Dispatch& dispatch,
+    void reject_frame_size(SinkRef sink);
+    [[nodiscard]] bool accept(const FrameView& frame, SinkRef sink, DispatchRef dispatch,
                               std::int64_t now_ns = 0);
-    [[nodiscard]] bool complete(std::uint32_t id, http::Response response, const Sink& sink, ResponseMeta meta = {});
+    [[nodiscard]] bool complete(std::uint32_t id, http::Response response, SinkRef sink, ResponseMeta meta = {});
     // One fair sweep of up to max_frames DATA frames. Return nullopt on sink failure; zero means blocked/idle.
-    [[nodiscard]] std::optional<std::size_t> pump(const Sink& sink, std::int64_t now_ns = 0,
+    [[nodiscard]] std::optional<std::size_t> pump(SinkRef sink, std::int64_t now_ns = 0,
                                                   std::size_t max_frames = StreamCap,
-                                                  const FileReader& read_file = {});
+                                                  FileReaderRef read_file = {});
     [[nodiscard]] bool complete_file_read(std::uint32_t id, const std::shared_ptr<FileRead>& read) noexcept;
 
     [[nodiscard]] std::size_t recommended_data_frame_cap() const noexcept;
@@ -218,16 +223,16 @@ private:
     void release(std::size_t slot) noexcept;
     void refresh_send_ready(std::size_t slot) noexcept;
     void note_stream_completed() noexcept;
-    [[nodiscard]] bool charge_control_flood(const Sink& sink, std::uint32_t cost = 1);
-    [[nodiscard]] bool maybe_launch_bdp_probe(const Sink& sink, std::int64_t now_ns);
-    [[nodiscard]] bool handle_bdp_ping_ack(const Sink& sink, std::int64_t now_ns);
-    [[nodiscard]] bool grow_recv_windows(std::uint32_t next_stream_win, const Sink& sink);
-    [[nodiscard]] bool connection_error(const Sink& sink, std::uint32_t code);
-    [[nodiscard]] bool stream_error(const Sink& sink, std::uint32_t id, std::uint32_t code);
-    [[nodiscard]] bool finish(std::size_t slot, const Sink& sink, const Dispatch& dispatch);
-    [[nodiscard]] bool respond(std::size_t slot, http::Response response, const Sink& sink, ResponseMeta meta);
-    [[nodiscard]] bool emit_header_block(std::uint32_t id, bool end_stream, const Sink& sink);
-    [[nodiscard]] bool emit_413_and_reject(std::uint32_t id, bool end_stream, const Sink& sink);
+    [[nodiscard]] bool charge_control_flood(SinkRef sink, std::uint32_t cost = 1);
+    [[nodiscard]] bool maybe_launch_bdp_probe(SinkRef sink, std::int64_t now_ns);
+    [[nodiscard]] bool handle_bdp_ping_ack(SinkRef sink, std::int64_t now_ns);
+    [[nodiscard]] bool grow_recv_windows(std::uint32_t next_stream_win, SinkRef sink);
+    [[nodiscard]] bool connection_error(SinkRef sink, std::uint32_t code);
+    [[nodiscard]] bool stream_error(SinkRef sink, std::uint32_t id, std::uint32_t code);
+    [[nodiscard]] bool finish(std::size_t slot, SinkRef sink, DispatchRef dispatch);
+    [[nodiscard]] bool respond(std::size_t slot, http::Response response, SinkRef sink, ResponseMeta meta);
+    [[nodiscard]] bool emit_header_block(std::uint32_t id, bool end_stream, SinkRef sink);
+    [[nodiscard]] bool emit_413_and_reject(std::uint32_t id, bool end_stream, SinkRef sink);
 };
 
 } // namespace fsus::http2

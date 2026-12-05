@@ -7,6 +7,7 @@ module;
 module fsus.http2.connection;
 
 import std;
+import fsus.types;
 import fsus.aeds;
 import fsus.http.types;
 import fsus.http2.frames;
@@ -48,7 +49,7 @@ void put_setting(std::uint8_t* dst, std::uint16_t id, std::uint32_t val) noexcep
     dst[5] = static_cast<std::uint8_t>(val);
 }
 
-bool emit(const Connection::Sink& sink, std::uint8_t type, std::uint8_t flags, std::uint32_t stream,
+bool emit(Connection::SinkRef sink, std::uint8_t type, std::uint8_t flags, std::uint32_t stream,
           std::span<const std::uint8_t> payload = {}, const Connection::Owner& owner = {}) {
     std::array<std::uint8_t, FrameHeaderSize> header{};
     return payload.size() <= MaxFramePayload &&
@@ -129,7 +130,7 @@ std::uint32_t Connection::effective_max_streams() const noexcept {
     return std::min<std::uint32_t>(limit, static_cast<std::uint32_t>(StreamCap));
 }
 
-bool Connection::begin(const Sink& sink) {
+bool Connection::begin(SinkRef sink) {
     if (begun_ || stopped_) return false;
     advertised_max_streams_ = target_streams_for(pressure_);
     acked_max_streams_ = advertised_max_streams_;
@@ -161,7 +162,7 @@ bool Connection::begin(const Sink& sink) {
     return true;
 }
 
-bool Connection::apply_pressure(http::ServerPressureLevel level, const Sink& sink,
+bool Connection::apply_pressure(http::ServerPressureLevel level, SinkRef sink,
                                 std::int64_t now_ns, bool* emitted_settings) {
     if (emitted_settings) *emitted_settings = false;
     if (!begun_ || stopped_ || local_going_away_) return !stopped_;
@@ -212,7 +213,7 @@ bool Connection::apply_pressure(http::ServerPressureLevel level, const Sink& sin
     return true;
 }
 
-bool Connection::goaway(const Sink& sink, std::uint32_t code) {
+bool Connection::goaway(SinkRef sink, std::uint32_t code) {
     if (!begun_ || stopped_) return false;
     if (code != NoError) return connection_error(sink, code);
     if (local_going_away_) return true;
@@ -287,7 +288,7 @@ void Connection::note_stream_completed() noexcept {
     if (control_flood_score_ > 0) control_flood_score_ -= std::min<std::uint32_t>(control_flood_score_, 4);
 }
 
-bool Connection::charge_control_flood(const Sink& sink, std::uint32_t cost) {
+bool Connection::charge_control_flood(SinkRef sink, std::uint32_t cost) {
     control_flood_score_ += cost;
     if (control_flood_score_ > MaxControlFloodScore) {
         return connection_error(sink, Calm);
@@ -295,7 +296,7 @@ bool Connection::charge_control_flood(const Sink& sink, std::uint32_t cost) {
     return true;
 }
 
-bool Connection::maybe_launch_bdp_probe(const Sink& sink, std::int64_t now_ns) {
+bool Connection::maybe_launch_bdp_probe(SinkRef sink, std::int64_t now_ns) {
     if (!adaptive_bdp_ || now_ns <= 0 || ping_probe_in_flight_ || local_going_away_ || stopped_ ||
         pressure_ != http::ServerPressureLevel::Normal ||
         target_stream_window_ >= MaxStreamRecvWindow ||
@@ -321,7 +322,7 @@ bool Connection::maybe_launch_bdp_probe(const Sink& sink, std::int64_t now_ns) {
     return true;
 }
 
-bool Connection::grow_recv_windows(std::uint32_t next_stream_win, const Sink& sink) {
+bool Connection::grow_recv_windows(std::uint32_t next_stream_win, SinkRef sink) {
     next_stream_win = std::clamp(next_stream_win, LocalStreamRecvWindow, MaxStreamRecvWindow);
     if (next_stream_win <= target_stream_window_) return true;
     if (pending_local_settings_.size() >= 8) return true;
@@ -357,7 +358,7 @@ bool Connection::grow_recv_windows(std::uint32_t next_stream_win, const Sink& si
     return true;
 }
 
-bool Connection::handle_bdp_ping_ack(const Sink& sink, std::int64_t now_ns) {
+bool Connection::handle_bdp_ping_ack(SinkRef sink, std::int64_t now_ns) {
     ping_probe_in_flight_ = false;
     if (!adaptive_bdp_ || now_ns <= probe_sent_ns_) return true;
     const std::int64_t rtt = std::clamp<std::int64_t>(now_ns - probe_sent_ns_, 100'000LL, 5'000'000'000LL);
@@ -442,7 +443,7 @@ std::int64_t Connection::next_send_wake_ns(std::int64_t now_ns) const noexcept {
     return earliest;
 }
 
-bool Connection::connection_error(const Sink& sink, std::uint32_t code) {
+bool Connection::connection_error(SinkRef sink, std::uint32_t code) {
     const auto last = be32(local_going_away_ ? goaway_last_stream_ : last_stream_);
     const auto reason = be32(code);
     std::array<std::uint8_t, 8> payload{};
@@ -453,16 +454,16 @@ bool Connection::connection_error(const Sink& sink, std::uint32_t code) {
     return false;
 }
 
-void Connection::reject_frame_size(const Sink& sink) {
+void Connection::reject_frame_size(SinkRef sink) {
     (void)connection_error(sink, FrameSize);
 }
 
-bool Connection::stream_error(const Sink& sink, std::uint32_t id, std::uint32_t code) {
+bool Connection::stream_error(SinkRef sink, std::uint32_t id, std::uint32_t code) {
     if (const auto slot = find_slot(id); slot < StreamCap) release(slot);
     return emit(sink, Reset, 0, id, be32(code));
 }
 
-bool Connection::emit_header_block(std::uint32_t id, bool end_stream, const Sink& sink) {
+bool Connection::emit_header_block(std::uint32_t id, bool end_stream, SinkRef sink) {
     const auto cap = ingress_.peer_settings().max_frame_payload;
     std::size_t pos = 0;
     while (pos < encoded_.size()) {
@@ -478,7 +479,7 @@ bool Connection::emit_header_block(std::uint32_t id, bool end_stream, const Sink
     return true;
 }
 
-bool Connection::emit_413_and_reject(std::uint32_t id, bool end_stream, const Sink& sink) {
+bool Connection::emit_413_and_reject(std::uint32_t id, bool end_stream, SinkRef sink) {
     hpack::ResponseEncoder encoder(encoded_);
     if (!encoder.begin(413) ||
         !encoder.append("content-length", "0") ||
@@ -492,7 +493,7 @@ bool Connection::emit_413_and_reject(std::uint32_t id, bool end_stream, const Si
     return true;
 }
 
-bool Connection::finish(std::size_t slot, const Sink& sink, const Dispatch& dispatch) {
+bool Connection::finish(std::size_t slot, SinkRef sink, DispatchRef dispatch) {
     auto& stream = streams_[slot];
     const auto id = stream_ids_[slot];
     if (stream.length && *stream.length != stream.request.body.size()) {
@@ -507,7 +508,7 @@ bool Connection::finish(std::size_t slot, const Sink& sink, const Dispatch& disp
     return respond(slot, std::move(*response), sink, meta);
 }
 
-bool Connection::complete(std::uint32_t id, http::Response response, const Sink& sink, ResponseMeta meta) {
+bool Connection::complete(std::uint32_t id, http::Response response, SinkRef sink, ResponseMeta meta) {
     const auto slot = find_slot(id);
     if (slot >= StreamCap || !streams_[slot].dispatched || streams_[slot].replied || stopped_) {
         if (response.sendfile_fd >= 0) sys::close_fd(response.sendfile_fd);
@@ -516,7 +517,7 @@ bool Connection::complete(std::uint32_t id, http::Response response, const Sink&
     return respond(slot, std::move(response), sink, meta);
 }
 
-bool Connection::respond(std::size_t slot, http::Response response, const Sink& sink, ResponseMeta meta) {
+bool Connection::respond(std::size_t slot, http::Response response, SinkRef sink, ResponseMeta meta) {
     auto close_resp_fd = [&response]() noexcept {
         if (response.sendfile_fd >= 0) {
             sys::close_fd(response.sendfile_fd);
@@ -689,7 +690,7 @@ bool Connection::respond(std::size_t slot, http::Response response, const Sink& 
     return true;
 }
 
-bool Connection::accept(const FrameView& frame, const Sink& sink, const Dispatch& dispatch, std::int64_t now_ns) {
+bool Connection::accept(const FrameView& frame, SinkRef sink, DispatchRef dispatch, std::int64_t now_ns) {
     if (!begun_ || stopped_) return false;
     HeaderBlockView header;
     const auto event = ingress_.accept(frame, header);
@@ -915,8 +916,8 @@ bool Connection::complete_file_read(std::uint32_t id, const std::shared_ptr<File
     return true;
 }
 
-std::optional<std::size_t> Connection::pump(const Sink& sink, std::int64_t now_ns, std::size_t max_frames,
-                                            const FileReader& read_file) {
+std::optional<std::size_t> Connection::pump(SinkRef sink, std::int64_t now_ns, std::size_t max_frames,
+                                            FileReaderRef read_file) {
     if (!begun_ || stopped_) return std::nullopt;
     if (max_frames == 0 || send_ready_ == 0 || send_credit_ <= 0) return 0;
 #if defined(__aarch64__) || defined(_M_ARM64)

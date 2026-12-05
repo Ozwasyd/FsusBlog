@@ -1,6 +1,7 @@
 export module fsus.http3.connection;
 
 import std;
+import fsus.types;
 import fsus.http.types;
 import fsus.http3.qpack;
 import fsus.quic.wire;
@@ -73,7 +74,9 @@ struct ResponseMeta {
 class ServerConnection {
 public:
     using Dispatch = std::function<std::optional<http::Response>(std::uint64_t, http::Request&)>;
+    using DispatchRef = FunctionRef<std::optional<http::Response>(std::uint64_t, http::Request&)>;
     using OnStreamReset = std::function<void(std::uint64_t)>;
+    using OnStreamResetRef = FunctionRef<void(std::uint64_t)>;
     struct FileRead {
         std::stop_source cancel;
         std::unique_ptr<std::uint8_t[]> bytes;
@@ -81,6 +84,8 @@ public:
         std::size_t received = 0;
     };
     using FileReader = std::function<std::shared_ptr<FileRead>(
+        std::uint64_t, const std::shared_ptr<const sys::FileFd>&, std::uint64_t, std::size_t)>;
+    using FileReaderRef = FunctionRef<std::shared_ptr<FileRead>(
         std::uint64_t, const std::shared_ptr<const sys::FileFd>&, std::uint64_t, std::size_t)>;
 
     static constexpr std::size_t MaxBufferedResponseBytes = 8 * 1024 * 1024;
@@ -100,9 +105,16 @@ public:
     // Feed an incoming UDP datagram belonging to this QUIC connection.
     [[nodiscard]] bool on_datagram(std::span<const std::uint8_t> datagram,
                                    std::int64_t now_ns,
-                                   const Dispatch& dispatch,
-                                   const OnStreamReset& on_reset = {},
-                                   const FileReader& read_file = {});
+                                   DispatchRef dispatch,
+                                   OnStreamResetRef on_reset = {},
+                                   FileReaderRef read_file = {});
+
+    // Zero-copy variant operating in place on the caller's mutable UDP RX buffer.
+    [[nodiscard]] bool on_datagram_inplace(std::span<std::uint8_t> datagram,
+                                           std::int64_t now_ns,
+                                           DispatchRef dispatch,
+                                           OnStreamResetRef on_reset = {},
+                                           FileReaderRef read_file = {});
 
     // Complete an asynchronously dispatched HTTP/3 request stream.
     [[nodiscard]] bool complete(std::uint64_t stream_id, http::Response response, ResponseMeta meta = {});
@@ -111,17 +123,18 @@ public:
     [[nodiscard]] bool complete_file_read(std::uint64_t stream_id, const std::shared_ptr<FileRead>& read) noexcept;
 
     // Pump ready outbound response DATA frames (in-memory & async/paced sendfile_fd) into QUIC streams.
-    std::size_t pump(std::int64_t now_ns, const FileReader& read_file = {});
+    std::size_t pump(std::int64_t now_ns, FileReaderRef read_file = {});
 
     // Pump response DATA frames and emit QUIC UDP datagrams via sink.
     std::size_t poll_transmit(std::int64_t now_ns,
-                              const quic::QuicConnection::DatagramSink& sink,
+                              quic::QuicConnection::DatagramSinkRef sink,
                               std::size_t max_datagrams = 64,
-                              const FileReader& read_file = {});
+                              FileReaderRef read_file = {});
 
-    void on_timeout(std::int64_t now_ns, const FileReader& read_file = {});
+    void on_timeout(std::int64_t now_ns, FileReaderRef read_file = {});
     [[nodiscard]] std::int64_t next_deadline_ns() const noexcept;
     [[nodiscard]] bool wants_file_window_poll() const noexcept { return file_window_retry_ns_ > 0; }
+    [[nodiscard]] bool has_responding_streams() const noexcept { return !respond_rr_order_.empty(); }
 
     // Initiate RFC 9114 §5.2 graceful shutdown via HTTP/3 GOAWAY on the Control stream.
     void goaway();
@@ -189,6 +202,27 @@ private:
         std::size_t body_sent = 0;
         std::unique_ptr<FileStream> file;
         bool response_complete = false;
+
+        void reset_for_reuse() noexcept {
+            id = 0;
+            phase = ReqPhase::ExpectHeaders;
+            frame_phase = FramePhase::Header;
+            frame_type = 0;
+            frame_remaining = 0;
+            rx_buf.clear();
+            if (rx_buf.capacity() > 64 * 1024) std::vector<std::uint8_t>{}.swap(rx_buf);
+            rx_off = 0;
+            rx_fin = false;
+            request.reset_for_reuse();
+            if (request.body.capacity() > 64 * 1024) std::vector<std::uint8_t>{}.swap(request.body);
+            declared_length.reset();
+            method = http::Method::Get;
+            response = http::Response{};
+            owned_cost = 0;
+            body_sent = 0;
+            file.reset();
+            response_complete = false;
+        }
     };
 
     quic::QuicConnection quic_;
@@ -210,6 +244,8 @@ private:
 
     std::unordered_map<std::uint64_t, UniStreamState> peer_uni_streams_;
     std::unordered_map<std::uint64_t, RequestStream> req_streams_;
+    std::vector<RequestStream> free_req_streams_;
+    std::vector<quic::QuicStreamEvent> events_scratch_;
     std::vector<std::uint64_t> respond_rr_order_;
     std::size_t respond_rr_cursor_ = 0;
     std::size_t owned_response_bytes_ = 0;
@@ -229,7 +265,9 @@ private:
     bool process_control_stream(UniStreamState& us, bool fin);
     bool process_qpack_encoder_stream(UniStreamState& us);
     bool process_peer_bidi_stream(std::uint64_t sid, bool fin, bool reset,
-                                  const Dispatch& dispatch, const OnStreamReset& on_reset);
+                                  DispatchRef dispatch, OnStreamResetRef on_reset);
+    bool finish_datagram(std::int64_t now_ns, DispatchRef dispatch,
+                         OnStreamResetRef on_reset, FileReaderRef read_file);
     bool emit_413_and_reject(std::uint64_t sid, bool rx_fin);
     bool respond_on_stream(RequestStream& st, http::Response response, ResponseMeta meta);
     void release_request_stream(std::uint64_t sid);
@@ -255,7 +293,7 @@ public:
 
     [[nodiscard]] bool on_datagram(std::span<const std::uint8_t> datagram, std::int64_t now_ns);
     std::size_t poll_transmit(std::int64_t now_ns,
-                              const quic::QuicConnection::DatagramSink& sink,
+                              quic::QuicConnection::DatagramSinkRef sink,
                               std::size_t max_datagrams = 64);
     void on_timeout(std::int64_t now_ns) { quic_.on_timeout(now_ns); }
     [[nodiscard]] std::int64_t next_deadline_ns() const noexcept { return quic_.next_deadline_ns(); }
@@ -307,6 +345,7 @@ private:
     std::optional<std::uint64_t> peer_goaway_id_;
     std::unordered_map<std::uint64_t, PeerUni> peer_uni_;
     std::unordered_map<std::uint64_t, ClientStream> streams_;
+    std::vector<quic::QuicStreamEvent> events_scratch_;
 
     void ensure_local_uni_streams();
     void process_events();

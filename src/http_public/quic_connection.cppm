@@ -69,6 +69,7 @@ public:
     static constexpr std::size_t MaxStreamSendBuffer = 8 * 1024 * 1024;
 
     using DatagramSink = std::function<bool(std::span<const std::uint8_t>)>;
+    using DatagramSinkRef = FunctionRef<bool(std::span<const std::uint8_t>)>;
 
     // Construct a server connection from the client's first Initial packet CIDs.
     QuicConnection(QuicConnectionConfig cfg, ConnectionId local_scid, ConnectionId client_initial_dcid, ConnectionId client_scid, std::int64_t now_ns);
@@ -80,9 +81,12 @@ public:
     // Returns false if the connection entered Closed state due to a fatal error.
     [[nodiscard]] bool on_datagram(std::span<const std::uint8_t> datagram, std::int64_t now_ns);
 
+    // Zero-copy variant: unprotects headers in place on the caller's mutable RX buffer.
+    [[nodiscard]] bool on_datagram_inplace(std::span<std::uint8_t> datagram, std::int64_t now_ns);
+
     // Generate & emit ready QUIC datagrams (coalescing Initial/Handshake/1-RTT when appropriate)
     // subject to anti-amplification, congestion window, and pacing. Returns number of datagrams emitted.
-    std::size_t poll_transmit(std::int64_t now_ns, const DatagramSink& sink, std::size_t max_datagrams = 16);
+    std::size_t poll_transmit(std::int64_t now_ns, DatagramSinkRef sink, std::size_t max_datagrams = 16);
 
     // Advance loss detection, PTO, ACK delay, and idle timeouts.
     void on_timeout(std::int64_t now_ns);
@@ -113,6 +117,7 @@ public:
 
     // Drain pending stream events (readable data, FIN, peer RESET_STREAM, peer STOP_SENDING).
     [[nodiscard]] std::vector<QuicStreamEvent> take_stream_events();
+    void drain_stream_events_into(std::vector<QuicStreamEvent>& out);
 
     // Initiate graceful or error CONNECTION_CLOSE.
     void close(bool is_application, std::uint64_t error_code, std::string_view reason = {});
@@ -286,6 +291,7 @@ private:
         bool tx_reset_queued = false;
         bool tx_reset_sent = false;
         std::uint64_t tx_reset_error = 0;
+        std::uint32_t in_flight_chunks = 0;
         bool peer_stopped_sending = false;
     };
 
@@ -314,7 +320,7 @@ private:
     std::unordered_map<std::uint64_t, StreamState> streams_;
     std::vector<std::uint64_t> stream_rr_order_;
     std::size_t stream_rr_cursor_ = 0;
-    std::unordered_map<std::uint64_t, QuicStreamEvent> pending_events_;
+    std::vector<QuicStreamEvent> pending_events_;
 
     // Connection-level flow control & stream limits
     std::uint64_t conn_rx_highest_ = 0;
