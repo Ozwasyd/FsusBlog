@@ -6,44 +6,56 @@ import fsus.types;
 namespace fsus::quic {
 
 bool read_varint(std::span<const std::uint8_t> buf, std::size_t& pos, std::uint64_t& out) noexcept {
-    if (pos >= buf.size()) return false;
-    const std::uint8_t first = buf[pos];
+    const std::size_t sz = buf.size();
+    if (pos >= sz) [[unlikely]] return false;
+    const std::uint8_t* p = buf.data() + pos;
+    const std::uint8_t first = p[0];
     const std::uint8_t prefix = first >> 6;
-    const std::size_t len = std::size_t{1} << prefix;
-    if (pos + len > buf.size()) return false;
-    std::uint64_t v = first & 0x3Fu;
-    for (std::size_t i = 1; i < len; ++i) {
-        v = (v << 8) | buf[pos + i];
+    if (prefix == 0) [[likely]] {
+        out = first;
+        pos += 1;
+        return true;
     }
-    pos += len;
-    out = v;
+    if (prefix == 1) {
+        if (pos + 2 > sz) [[unlikely]] return false;
+        out = static_cast<std::uint64_t>(read_u16_be(p) & 0x3FFFu);
+        pos += 2;
+        return true;
+    }
+    if (prefix == 2) {
+        if (pos + 4 > sz) [[unlikely]] return false;
+        out = static_cast<std::uint64_t>(read_u32_be(p) & 0x3FFFFFFFu);
+        pos += 4;
+        return true;
+    }
+    if (pos + 8 > sz) [[unlikely]] return false;
+    out = read_u64_be(p) & 0x3FFFFFFFFFFFFFFFULL;
+    pos += 8;
     return true;
 }
 
 std::size_t write_varint(std::uint8_t* dst, std::size_t cap, std::uint64_t v) noexcept {
-    const std::size_t len = varint_encoded_len(v);
-    if (len == 0 || len > cap) return 0;
-    if (len == 1) {
+    if (v <= 0x3Fu) [[likely]] {
+        if (cap < 1) return 0;
         dst[0] = static_cast<std::uint8_t>(v);
-    } else if (len == 2) {
-        dst[0] = static_cast<std::uint8_t>(0x40u | ((v >> 8) & 0x3Fu));
-        dst[1] = static_cast<std::uint8_t>(v & 0xFFu);
-    } else if (len == 4) {
-        dst[0] = static_cast<std::uint8_t>(0x80u | ((v >> 24) & 0x3Fu));
-        dst[1] = static_cast<std::uint8_t>((v >> 16) & 0xFFu);
-        dst[2] = static_cast<std::uint8_t>((v >> 8) & 0xFFu);
-        dst[3] = static_cast<std::uint8_t>(v & 0xFFu);
-    } else {
-        dst[0] = static_cast<std::uint8_t>(0xC0u | ((v >> 56) & 0x3Fu));
-        dst[1] = static_cast<std::uint8_t>((v >> 48) & 0xFFu);
-        dst[2] = static_cast<std::uint8_t>((v >> 40) & 0xFFu);
-        dst[3] = static_cast<std::uint8_t>((v >> 32) & 0xFFu);
-        dst[4] = static_cast<std::uint8_t>((v >> 24) & 0xFFu);
-        dst[5] = static_cast<std::uint8_t>((v >> 16) & 0xFFu);
-        dst[6] = static_cast<std::uint8_t>((v >> 8) & 0xFFu);
-        dst[7] = static_cast<std::uint8_t>(v & 0xFFu);
+        return 1;
     }
-    return len;
+    if (v <= 0x3FFFu) {
+        if (cap < 2) return 0;
+        write_u16_be(dst, static_cast<std::uint16_t>(0x4000u | v));
+        return 2;
+    }
+    if (v <= 0x3FFFFFFFu) {
+        if (cap < 4) return 0;
+        write_u32_be(dst, static_cast<std::uint32_t>(0x80000000u | v));
+        return 4;
+    }
+    if (v <= 0x3FFFFFFFFFFFFFFFULL) {
+        if (cap < 8) return 0;
+        write_u64_be(dst, 0xC000000000000000ULL | v);
+        return 8;
+    }
+    return 0;
 }
 
 void append_varint(std::vector<std::uint8_t>& out, std::uint64_t v) {

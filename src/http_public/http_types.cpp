@@ -1743,106 +1743,206 @@ const WebSocketHandler* Router::match_websocket(std::string_view path, bool& out
 
 namespace {
 
+consteval std::array<bool, 256> build_token_lut(bool allow_upper) noexcept {
+    std::array<bool, 256> t{};
+    for (int c = 'a'; c <= 'z'; ++c) t[static_cast<std::size_t>(c)] = true;
+    for (int c = '0'; c <= '9'; ++c) t[static_cast<std::size_t>(c)] = true;
+    if (allow_upper) {
+        for (int c = 'A'; c <= 'Z'; ++c) t[static_cast<std::size_t>(c)] = true;
+    }
+    for (char c : std::string_view("!#$%&'*+-.^`_|~")) {
+        t[static_cast<unsigned char>(c)] = true;
+    }
+    return t;
+}
+
+consteval std::array<bool, 256> build_authority_lut() noexcept {
+    std::array<bool, 256> t{};
+    for (int c = 0x21; c <= 0x7e; ++c) t[static_cast<std::size_t>(c)] = true;
+    for (char c : std::string_view("/?#@\\,")) {
+        t[static_cast<unsigned char>(c)] = false;
+    }
+    return t;
+}
+
+alignas(64) constexpr auto kLowerTokenLut = build_token_lut(false);
+alignas(64) constexpr auto kAnyTokenLut = build_token_lut(true);
+alignas(64) constexpr auto kAuthorityLut = build_authority_lut();
+
+[[nodiscard]] inline bool is_valid_token_lower(std::string_view value) noexcept {
+    if (value.empty()) return false;
+    for (unsigned char c : value) {
+        if (!kLowerTokenLut[c]) return false;
+    }
+    return true;
+}
+
+[[nodiscard]] inline bool is_valid_token_any(std::string_view value) noexcept {
+    if (value.empty()) return false;
+    for (unsigned char c : value) {
+        if (!kAnyTokenLut[c]) return false;
+    }
+    return true;
+}
+
+[[nodiscard]] inline bool is_valid_authority_sv(std::string_view value) noexcept {
+    if (value.empty()) return false;
+    for (unsigned char c : value) {
+        if (!kAuthorityLut[c]) return false;
+    }
+    return true;
+}
+
 H2RequestStatus prepare_framed_request(
     std::span<http2::hpack::Header> fields, bool end_stream,
     std::string_view expected_scheme, bool is_https,
     Request& request, std::optional<std::size_t>& content_length) {
-    request.reset_for_reuse();
+    request.reset_non_headers_for_reuse();
+    const std::size_t prev_hdr_cnt = request.headers.size();
     content_length.reset();
 
     std::optional<std::string_view> method, scheme, target, authority, host;
     std::optional<std::size_t> declared;
     std::size_t regular = 0;
-    const auto token = [](std::string_view value, bool lowercase_only) noexcept {
-        if (value.empty()) return false;
-        for (unsigned char c : value) {
-            if ((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') ||
-                (!lowercase_only && c >= 'A' && c <= 'Z')) continue;
-            if (std::string_view("!#$%&'*+-.^`_|~").find(static_cast<char>(c)) == std::string_view::npos) return false;
-        }
-        return true;
-    };
-    const auto valid_authority = [](std::string_view value) noexcept {
-        if (value.empty()) return false;
-        for (unsigned char c : value) {
-            if (c <= 0x20u || c >= 0x7fu ||
-                std::string_view("/?#@\\,").find(static_cast<char>(c)) != std::string_view::npos) return false;
-        }
-        return true;
-    };
+
     for (const auto& f : fields) {
         const std::string_view name = f.name, value = f.value;
-        if (name.empty() || trim_ows(value) != value) return H2RequestStatus::Malformed;
+        if (name.empty() || trim_ows(value) != value) [[unlikely]] {
+            request.headers.clear();
+            return H2RequestStatus::Malformed;
+        }
         for (unsigned char c : value) {
-            if ((c < 0x20u && c != '\t') || c == 0x7fu) return H2RequestStatus::Malformed;
+            if ((c < 0x20u && c != '\t') || c == 0x7fu) [[unlikely]] {
+                request.headers.clear();
+                return H2RequestStatus::Malformed;
+            }
         }
         if (name.front() == ':') {
-            if (regular != 0) return H2RequestStatus::Malformed;
-            std::optional<std::string_view>* slot;
-            if (name == ":method") slot = &method;
-            else if (name == ":scheme") slot = &scheme;
-            else if (name == ":path") slot = &target;
-            else if (name == ":authority") slot = &authority;
-            else return H2RequestStatus::Malformed;
-            if (slot->has_value()) return H2RequestStatus::Malformed;
+            if (regular != 0) [[unlikely]] { request.headers.clear(); return H2RequestStatus::Malformed; }
+            std::optional<std::string_view>* slot = nullptr;
+            switch (name.size()) {
+                case 5:
+                    if (name == ":path") slot = &target;
+                    break;
+                case 7:
+                    if (name == ":method") slot = &method;
+                    else if (name == ":scheme") slot = &scheme;
+                    break;
+                case 10:
+                    if (name == ":authority") slot = &authority;
+                    break;
+                default:
+                    break;
+            }
+            if (!slot || slot->has_value()) [[unlikely]] { request.headers.clear(); return H2RequestStatus::Malformed; }
             *slot = value;
             continue;
         }
         ++regular;
-        if (!token(name, true)) return H2RequestStatus::Malformed;
-        if (name == "connection" || name == "proxy-connection" || name == "keep-alive" ||
-            name == "transfer-encoding" || name == "upgrade" ||
-            (name == "te" && !ascii_iequals(value, "trailers"))) return H2RequestStatus::Malformed;
-        if (name == "host") {
-            if (host) return H2RequestStatus::Malformed;
-            host = value;
-        } else if (name == "content-length") {
-            if (declared || value.empty()) return H2RequestStatus::Malformed;
-            std::size_t length = 0;
-            const auto [end, ec] = std::from_chars(value.data(), value.data() + value.size(), length);
-            if (ec != std::errc{} || end != value.data() + value.size()) return H2RequestStatus::Malformed;
-            if (length > kMaxHttpBodyBytes) return H2RequestStatus::BodyTooLarge;
-            declared = length;
+        if (!is_valid_token_lower(name)) [[unlikely]] { request.headers.clear(); return H2RequestStatus::Malformed; }
+        switch (name.size()) {
+            case 2:
+                if (name == "te" && !ascii_iequals(value, "trailers")) [[unlikely]] {
+                    request.headers.clear();
+                    return H2RequestStatus::Malformed;
+                }
+                break;
+            case 4:
+                if (name == "host") {
+                    if (host) [[unlikely]] { request.headers.clear(); return H2RequestStatus::Malformed; }
+                    host = value;
+                }
+                break;
+            case 7:
+                if (name == "upgrade") [[unlikely]] { request.headers.clear(); return H2RequestStatus::Malformed; }
+                break;
+            case 10:
+                if (name == "connection" || name == "keep-alive") [[unlikely]] {
+                    request.headers.clear();
+                    return H2RequestStatus::Malformed;
+                }
+                break;
+            case 14:
+                if (name == "content-length") {
+                    if (declared || value.empty()) [[unlikely]] { request.headers.clear(); return H2RequestStatus::Malformed; }
+                    std::size_t length = 0;
+                    const auto [end, ec] = std::from_chars(value.data(), value.data() + value.size(), length);
+                    if (ec != std::errc{} || end != value.data() + value.size()) [[unlikely]] {
+                        request.headers.clear();
+                        return H2RequestStatus::Malformed;
+                    }
+                    if (length > kMaxHttpBodyBytes) [[unlikely]] {
+                        request.headers.clear();
+                        return H2RequestStatus::BodyTooLarge;
+                    }
+                    declared = length;
+                }
+                break;
+            case 16:
+                if (name == "proxy-connection") [[unlikely]] { request.headers.clear(); return H2RequestStatus::Malformed; }
+                break;
+            case 17:
+                if (name == "transfer-encoding") [[unlikely]] { request.headers.clear(); return H2RequestStatus::Malformed; }
+                break;
+            default:
+                break;
         }
     }
-    if (!method || !token(*method, false)) return H2RequestStatus::Malformed;
-    if (*method == "CONNECT" || (target && *target == "*")) return H2RequestStatus::Unsupported;
-    if (!scheme || !target || target->empty() || target->front() != '/' || (!authority && !host)) {
+    if (!method || !is_valid_token_any(*method)) [[unlikely]] { request.headers.clear(); return H2RequestStatus::Malformed; }
+    if (*method == "CONNECT" || (target && *target == "*")) [[unlikely]] { request.headers.clear(); return H2RequestStatus::Unsupported; }
+    if (!scheme || !target || target->empty() || target->front() != '/' || (!authority && !host)) [[unlikely]] {
+        request.headers.clear();
         return H2RequestStatus::Malformed;
     }
-    if (*scheme != expected_scheme) return H2RequestStatus::Unsupported;
+    if (*scheme != expected_scheme) [[unlikely]] { request.headers.clear(); return H2RequestStatus::Unsupported; }
     const auto canonical_host = authority ? *authority : *host;
-    if (!valid_authority(canonical_host) ||
-        (host && (!valid_authority(*host) || !ascii_iequals(canonical_host, *host)))) {
+    if (!is_valid_authority_sv(canonical_host) ||
+        (host && (!is_valid_authority_sv(*host) || !ascii_iequals(canonical_host, *host)))) [[unlikely]] {
+        request.headers.clear();
         return H2RequestStatus::Malformed;
     }
     for (unsigned char c : *target) {
-        if (c <= 0x20u || c == 0x7fu || c == '#') return H2RequestStatus::Malformed;
+        if (c <= 0x20u || c == 0x7fu || c == '#') [[unlikely]] { request.headers.clear(); return H2RequestStatus::Malformed; }
     }
-    if (end_stream && declared.value_or(0) != 0) return H2RequestStatus::Malformed;
-    if (!assign_request_target(*target, request)) {
+    if (end_stream && declared.value_or(0) != 0) [[unlikely]] { request.headers.clear(); return H2RequestStatus::Malformed; }
+    if (!assign_request_target(*target, request)) [[unlikely]] {
         request.reset_for_reuse();
         return H2RequestStatus::Malformed;
     }
 
-    assign_request_method(*method, request);
+    if (*method == "GET") [[likely]] {
+        request.method = Method::Get;
+        request.raw_method.assign("GET", 3);
+    } else {
+        assign_request_method(*method, request);
+    }
     request.scheme.assign(expected_scheme);
     request.is_https = is_https;
     request.host.assign(canonical_host);
-    request.headers.reserve(regular);
+    if (request.headers.capacity() < regular) request.headers.reserve(regular);
+    std::size_t hdr_idx = 0;
     std::size_t cookie_idx = std::numeric_limits<std::size_t>::max();
     for (auto& f : fields) {
         if (f.name.front() == ':') continue;
-        if (f.name == "cookie") {
+        if (f.name.size() == 6 && f.name == "cookie") {
             if (cookie_idx != std::numeric_limits<std::size_t>::max()) {
                 request.headers[cookie_idx].value += "; ";
                 request.headers[cookie_idx].value += f.value;
                 continue;
             }
-            cookie_idx = request.headers.size();
+            cookie_idx = hdr_idx;
         }
-        request.add_header(std::move(f.name), std::move(f.value));
+        if (hdr_idx < prev_hdr_cnt) {
+            auto& slot = request.headers[hdr_idx];
+            slot.name.swap(f.name);
+            slot.value.swap(f.value);
+            request.index_header_slot(slot.name, hdr_idx);
+        } else {
+            request.add_header(std::move(f.name), std::move(f.value));
+        }
+        ++hdr_idx;
     }
+    if (hdr_idx < prev_hdr_cnt) request.headers.resize(hdr_idx);
     request.mark_headers_indexed();
     if (cookie_idx != std::numeric_limits<std::size_t>::max()) {
         parse_cookies(request.headers[cookie_idx].value, request.cookies);

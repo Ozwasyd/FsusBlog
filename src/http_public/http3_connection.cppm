@@ -145,7 +145,7 @@ public:
     [[nodiscard]] bool is_draining() const noexcept { return quic_.is_draining(); }
     [[nodiscard]] bool is_closed() const noexcept { return quic_.is_closed(); }
     [[nodiscard]] bool is_going_away() const noexcept { return local_goaway_sent_; }
-    [[nodiscard]] std::size_t active_stream_count() const noexcept { return req_streams_.size(); }
+    [[nodiscard]] std::size_t active_stream_count() const noexcept { return active_req_streams_; }
     [[nodiscard]] quic::QuicConnection& quic() noexcept { return quic_; }
     [[nodiscard]] const quic::QuicConnection& quic() const noexcept { return quic_; }
     [[nodiscard]] std::uint64_t take_streams_completed_delta() noexcept { return std::exchange(streams_completed_delta_, 0); }
@@ -213,7 +213,8 @@ private:
             if (rx_buf.capacity() > 64 * 1024) std::vector<std::uint8_t>{}.swap(rx_buf);
             rx_off = 0;
             rx_fin = false;
-            request.reset_for_reuse();
+            request.reset_non_headers_for_reuse();
+            if (request.headers.size() > 32) request.headers.resize(16);
             if (request.body.capacity() > 64 * 1024) std::vector<std::uint8_t>{}.swap(request.body);
             declared_length.reset();
             method = http::Method::Get;
@@ -224,6 +225,9 @@ private:
             response_complete = false;
         }
     };
+
+    static constexpr std::uint64_t kEmptyReqSlot = std::numeric_limits<std::uint64_t>::max();
+    static constexpr std::size_t kNoReqSlot = std::numeric_limits<std::size_t>::max();
 
     quic::QuicConnection quic_;
     bool local_uni_opened_ = false;
@@ -243,8 +247,11 @@ private:
     bool any_bidi_accepted_ = false;
 
     std::unordered_map<std::uint64_t, UniStreamState> peer_uni_streams_;
-    std::unordered_map<std::uint64_t, RequestStream> req_streams_;
-    std::vector<RequestStream> free_req_streams_;
+    // Flat zero-node-alloc pooled request-stream table (contiguous ID scan + pointer-stable deque storage).
+    std::vector<std::uint64_t> req_slot_ids_;
+    std::deque<RequestStream> req_slots_;
+    std::vector<std::size_t> free_req_slots_;
+    std::size_t active_req_streams_ = 0;
     std::vector<quic::QuicStreamEvent> events_scratch_;
     std::vector<std::uint64_t> respond_rr_order_;
     std::size_t respond_rr_cursor_ = 0;
@@ -259,6 +266,8 @@ private:
     std::vector<std::uint8_t> file_scratch_;
     std::string alt_svc_header_;
 
+    [[nodiscard]] std::size_t find_req_slot(std::uint64_t sid) const noexcept;
+    [[nodiscard]] RequestStream& open_req_slot(std::uint64_t sid);
     void ensure_local_uni_streams();
     void close_h3_error(std::uint64_t error_code, std::string_view reason);
     bool process_peer_uni_stream(std::uint64_t sid, bool fin, bool reset);

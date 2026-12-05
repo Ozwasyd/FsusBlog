@@ -3761,6 +3761,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 sys::UdpEndpoint peer_ep{};
                 std::string remote_ip;
                 bool is_loopback = false;
+                ConnGcraLease gcra_lease{};
                 http3::ServerConnection conn;
                 std::unordered_map<std::uint64_t, std::stop_source> in_flight_cancels;
 
@@ -3775,7 +3776,9 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                       peer_ep(ep),
                       remote_ip(ep.to_ip_string()),
                       is_loopback(ep.is_loopback),
-                      conn(qcfg, lscid, odcid, pscid, now_ns) {}
+                      conn(qcfg, lscid, odcid, pscid, now_ns) {
+                    gcra_lease.ip_hash = static_cast<std::uint64_t>(TransparentStrHash{}(remote_ip));
+                }
             };
 
             std::unordered_map<quic::ConnectionId, std::shared_ptr<H3PeerState>, quic::ConnectionIdHash> by_cid;
@@ -3986,7 +3989,8 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         matched.meta.nonblocking_fast_path;
                     if (can_try_inline) {
                         request.on_reactor_thread = true;
-                        Response resp = impl_->dispatch_internal(request, &matched, false, false, nullptr, now_ns);
+                        ConnGcraLease* conn_lease = impl_->cfg.trust_loopback_proxy ? nullptr : &p.gcra_lease;
+                        Response resp = impl_->dispatch_internal(request, &matched, false, false, nullptr, now_ns, conn_lease);
                         request.on_reactor_thread = false;
                         if (resp.worker_lane != WorkerLane::None) {
                             impl_->server_stats.add(ServerStat::FastDeferred);
@@ -4090,6 +4094,8 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                                     peer->peer_ep = from_ep;
                                     peer->remote_ip = from_ep.to_ip_string();
                                     peer->is_loopback = from_ep.is_loopback;
+                                    peer->gcra_lease = ConnGcraLease{};
+                                    peer->gcra_lease.ip_hash = static_cast<std::uint64_t>(TransparentStrHash{}(peer->remote_ip));
                                 }
                                 mark_dirty(peer.get());
                             }

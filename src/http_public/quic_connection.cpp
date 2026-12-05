@@ -238,7 +238,10 @@ void QuicConnection::apply_peer_transport_params(const TransportParameters& tp) 
         max_datagram_size_ = std::clamp<std::size_t>(
             static_cast<std::size_t>(tp.max_udp_payload_size), 1200, DefaultMaxUdpPayload);
     }
-    for (auto& [sid, st] : streams_) {
+    for (std::size_t i = 0; i < stream_slot_ids_.size(); ++i) {
+        const std::uint64_t sid = stream_slot_ids_[i];
+        if (sid == kEmptyStreamSlot) continue;
+        auto& st = stream_slots_[i];
         if (st.tx_max_data == 0) {
             if (is_bidi_stream(sid)) {
                 st.tx_max_data = is_local_stream(sid)
@@ -260,7 +263,9 @@ void QuicConnection::discard_space(PnSpace space) noexcept {
         }
     }
     if (space == SpaceApp) {
-        for (auto& [_, st] : streams_) st.in_flight_chunks = 0;
+        for (std::size_t i = 0; i < stream_slot_ids_.size(); ++i) {
+            if (stream_slot_ids_[i] != kEmptyStreamSlot) stream_slots_[i].in_flight_chunks = 0;
+        }
     }
     sp.sent_packets.clear();
     sp.tx_crypto_retransmit.clear();
@@ -475,8 +480,8 @@ bool QuicConnection::process_decrypted_payload(
                 if (f.value > conn_tx_max_data_) conn_tx_max_data_ = f.value;
                 break;
             case FrameKind::MaxStreamData: {
-                if (auto it = streams_.find(f.stream_id); it != streams_.end()) {
-                    if (f.value > it->second.tx_max_data) it->second.tx_max_data = f.value;
+                if (auto* st = find_stream(f.stream_id)) {
+                    if (f.value > st->tx_max_data) st->tx_max_data = f.value;
                 }
                 break;
             }
@@ -507,11 +512,11 @@ bool QuicConnection::process_decrypted_payload(
                 break;
             }
             case FrameKind::StopSending: {
-                if (auto it = streams_.find(f.stream_id); it != streams_.end()) {
-                    it->second.peer_stopped_sending = true;
-                    if (!it->second.tx_reset_sent && !it->second.tx_fin_sent) {
-                        it->second.tx_reset_queued = true;
-                        it->second.tx_reset_error = f.value;
+                if (auto* st = find_stream(f.stream_id)) {
+                    st->peer_stopped_sending = true;
+                    if (!st->tx_reset_sent && !st->tx_fin_sent) {
+                        st->tx_reset_queued = true;
+                        st->tx_reset_error = f.value;
                     }
                     mark_stream_event(f.stream_id, false, false, false, true, f.value);
                 }
@@ -650,8 +655,43 @@ bool QuicConnection::on_crypto_frame(PnSpace space, std::uint64_t offset, std::s
     return true;
 }
 
+std::size_t QuicConnection::find_stream_slot(std::uint64_t stream_id) const noexcept {
+    const std::size_t n = stream_slot_ids_.size();
+    const std::uint64_t* ids = stream_slot_ids_.data();
+    for (std::size_t i = 0; i < n; ++i) {
+        if (ids[i] == stream_id) return i;
+    }
+    return kNoStreamSlot;
+}
+
+QuicConnection::StreamState* QuicConnection::find_stream(std::uint64_t stream_id) noexcept {
+    const std::size_t idx = find_stream_slot(stream_id);
+    return (idx == kNoStreamSlot) ? nullptr : &stream_slots_[idx];
+}
+
+const QuicConnection::StreamState* QuicConnection::find_stream(std::uint64_t stream_id) const noexcept {
+    const std::size_t idx = find_stream_slot(stream_id);
+    return (idx == kNoStreamSlot) ? nullptr : &stream_slots_[idx];
+}
+
+QuicConnection::StreamState& QuicConnection::open_stream_slot(std::uint64_t stream_id) {
+    std::size_t idx = 0;
+    if (!free_stream_slots_.empty()) {
+        idx = free_stream_slots_.back();
+        free_stream_slots_.pop_back();
+    } else {
+        idx = stream_slots_.size();
+        stream_slots_.emplace_back();
+        stream_slot_ids_.push_back(kEmptyStreamSlot);
+    }
+    stream_slot_ids_[idx] = stream_id;
+    auto& st = stream_slots_[idx];
+    st.id = stream_id;
+    return st;
+}
+
 QuicConnection::StreamState* QuicConnection::get_or_open_peer_stream(std::uint64_t stream_id) {
-    if (auto it = streams_.find(stream_id); it != streams_.end()) return &it->second;
+    if (auto* existing = find_stream(stream_id)) return existing;
     if (is_local_stream(stream_id)) return nullptr;
 
     const bool bidi = is_bidi_stream(stream_id);
@@ -662,15 +702,13 @@ QuicConnection::StreamState* QuicConnection::get_or_open_peer_stream(std::uint64
         if (seq >= max_peer_uni_streams_) return nullptr;
     }
 
-    StreamState st{};
-    st.id = stream_id;
+    auto& st = open_stream_slot(stream_id);
     st.rx_max_data = target_stream_recv_window_;
     if (bidi && peer_tp_ready_) {
         st.tx_max_data = peer_tp_.initial_max_stream_data_bidi_local;
     }
-    auto [ins, _] = streams_.emplace(stream_id, std::move(st));
     stream_rr_order_.push_back(stream_id);
-    return &ins->second;
+    return &st;
 }
 
 bool QuicConnection::on_stream_frame(const ParsedFrame& f, std::int64_t now_ns) {
@@ -799,8 +837,8 @@ void QuicConnection::on_ack_frame(PnSpace space, const ParsedFrame& f, std::int6
             }
             if (space == SpaceApp) {
                 it->stream_chunks.for_each([&](const SentStreamChunk& sc) {
-                    if (auto sit = streams_.find(sc.stream_id); sit != streams_.end()) {
-                        if (sit->second.in_flight_chunks > 0) --sit->second.in_flight_chunks;
+                    if (auto* st = find_stream(sc.stream_id)) {
+                        if (st->in_flight_chunks > 0) --st->in_flight_chunks;
                     }
                     record_acked_sid(sc.stream_id);
                 });
@@ -891,8 +929,8 @@ void QuicConnection::detect_lost_packets(PnSpace space, std::int64_t now_ns) {
             ++stat_packets_lost_;
             if (space == SpaceApp) {
                 it->stream_chunks.for_each([&](const SentStreamChunk& sc) {
-                    if (auto sit = streams_.find(sc.stream_id); sit != streams_.end()) {
-                        if (sit->second.in_flight_chunks > 0) --sit->second.in_flight_chunks;
+                    if (auto* st = find_stream(sc.stream_id)) {
+                        if (st->in_flight_chunks > 0) --st->in_flight_chunks;
                     }
                 });
             }
@@ -917,10 +955,10 @@ void QuicConnection::on_packet_lost(PnSpace space, const SentPacket& pkt) {
     });
     if (pkt.has_handshake_done) send_handshake_done_ = true;
     pkt.stream_chunks.for_each([&](const SentStreamChunk& sc) {
-        if (auto it = streams_.find(sc.stream_id); it != streams_.end()) {
-            if (!it->second.tx_reset_sent) {
-                if (sc.length > 0) it->second.tx_retransmit.push_back(ByteRange{sc.offset, sc.length});
-                if (sc.fin) it->second.tx_fin_retransmit = true;
+        if (auto* st = find_stream(sc.stream_id)) {
+            if (!st->tx_reset_sent) {
+                if (sc.length > 0) st->tx_retransmit.push_back(ByteRange{sc.offset, sc.length});
+                if (sc.fin) st->tx_fin_retransmit = true;
             }
         }
     });
@@ -1231,9 +1269,9 @@ std::size_t QuicConnection::build_space_packet(
         for (std::size_t step = 0; step < nstreams && flen + 16 < max_payload; ++step) {
             const std::size_t idx = (stream_rr_cursor_ + step) % nstreams;
             const std::uint64_t sid = stream_rr_order_[idx];
-            auto it = streams_.find(sid);
-            if (it == streams_.end()) continue;
-            auto& st = it->second;
+            auto* st_ptr = find_stream(sid);
+            if (!st_ptr) continue;
+            auto& st = *st_ptr;
 
             if (st.rx_max_data_dirty) {
                 if (const std::size_t n = write_max_stream_data_frame(rem_span(), sid, st.rx_max_data); n > 0) {
@@ -1377,8 +1415,8 @@ std::size_t QuicConnection::build_space_packet(
     if (header_len == 0 || header_len + flen + AeadTagSize > dst.size()) {
         if (space == SpaceApp) {
             rec.stream_chunks.for_each([&](const SentStreamChunk& sc) {
-                if (auto sit = streams_.find(sc.stream_id); sit != streams_.end()) {
-                    if (sit->second.in_flight_chunks > 0) --sit->second.in_flight_chunks;
+                if (auto* st = find_stream(sc.stream_id)) {
+                    if (st->in_flight_chunks > 0) --st->in_flight_chunks;
                 }
             });
         }
@@ -1391,8 +1429,8 @@ std::size_t QuicConnection::build_space_packet(
             std::span<const std::uint8_t>(frame_buf.data(), flen))) {
         if (space == SpaceApp) {
             rec.stream_chunks.for_each([&](const SentStreamChunk& sc) {
-                if (auto sit = streams_.find(sc.stream_id); sit != streams_.end()) {
-                    if (sit->second.in_flight_chunks > 0) --sit->second.in_flight_chunks;
+                if (auto* st = find_stream(sc.stream_id)) {
+                    if (st->in_flight_chunks > 0) --st->in_flight_chunks;
                 }
             });
         }
@@ -1519,11 +1557,9 @@ std::optional<std::uint64_t> QuicConnection::open_local_bidi_stream() {
     if (peer_tp_ready_ && seq >= peer_max_bidi_streams_) return std::nullopt;
     const std::uint64_t id = next_local_bidi_id_;
     next_local_bidi_id_ += 4;
-    StreamState st{};
-    st.id = id;
+    auto& st = open_stream_slot(id);
     st.rx_max_data = target_stream_recv_window_;
     st.tx_max_data = peer_tp_ready_ ? peer_tp_.initial_max_stream_data_bidi_remote : InitialStreamRecvWindow;
-    streams_.emplace(id, std::move(st));
     stream_rr_order_.push_back(id);
     return id;
 }
@@ -1533,11 +1569,9 @@ std::optional<std::uint64_t> QuicConnection::open_local_uni_stream() {
     if (peer_tp_ready_ && seq >= peer_max_uni_streams_) return std::nullopt;
     const std::uint64_t id = next_local_uni_id_;
     next_local_uni_id_ += 4;
-    StreamState st{};
-    st.id = id;
+    auto& st = open_stream_slot(id);
     st.rx_max_data = 0;
     st.tx_max_data = peer_tp_ready_ ? peer_tp_.initial_max_stream_data_uni : InitialStreamRecvWindow;
-    streams_.emplace(id, std::move(st));
     stream_rr_order_.push_back(id);
     return id;
 }
@@ -1551,9 +1585,9 @@ std::size_t QuicConnection::write_stream_pair(
     std::span<const std::uint8_t> head,
     std::span<const std::uint8_t> body,
     bool fin) {
-    auto it = streams_.find(stream_id);
-    if (it == streams_.end()) return 0;
-    auto& st = it->second;
+    auto* st_ptr = find_stream(stream_id);
+    if (!st_ptr) return 0;
+    auto& st = *st_ptr;
     if (st.tx_fin_queued || st.tx_reset_queued || st.tx_reset_sent || st.peer_stopped_sending) return 0;
 
     // Trim acknowledged prefix cleanly in O(1) via cursor ByteQueue when no chunks are in flight.
@@ -1585,24 +1619,23 @@ std::size_t QuicConnection::write_stream_pair(
 }
 
 std::size_t QuicConnection::stream_send_buffered(std::uint64_t stream_id) const noexcept {
-    auto it = streams_.find(stream_id);
-    if (it == streams_.end()) return 0;
-    const auto& st = it->second;
-    const std::uint64_t end = st.tx_ack_base_off + st.tx_buf.size();
-    return (end > st.tx_next_off) ? static_cast<std::size_t>(end - st.tx_next_off) : 0;
+    const auto* st = find_stream(stream_id);
+    if (!st) return 0;
+    const std::uint64_t end = st->tx_ack_base_off + st->tx_buf.size();
+    return (end > st->tx_next_off) ? static_cast<std::size_t>(end - st->tx_next_off) : 0;
 }
 
 bool QuicConnection::stream_can_send_more(std::uint64_t stream_id) const noexcept {
-    auto it = streams_.find(stream_id);
-    if (it == streams_.end()) return false;
-    return it->second.tx_buf.size() < MaxStreamSendBuffer && !it->second.tx_fin_queued && !it->second.peer_stopped_sending;
+    const auto* st = find_stream(stream_id);
+    if (!st) return false;
+    return st->tx_buf.size() < MaxStreamSendBuffer && !st->tx_fin_queued && !st->peer_stopped_sending;
 }
 
 std::size_t QuicConnection::read_stream(std::uint64_t stream_id, std::vector<std::uint8_t>& out, std::size_t max_bytes, bool& out_fin) {
     out_fin = false;
-    auto it = streams_.find(stream_id);
-    if (it == streams_.end()) return 0;
-    auto& st = it->second;
+    auto* st_ptr = find_stream(stream_id);
+    if (!st_ptr) return 0;
+    auto& st = *st_ptr;
     const std::size_t take = std::min(max_bytes, st.rx_ready.size());
     if (take > 0) {
         // A small final read can hand off the allocation without growing either buffer.
@@ -1641,35 +1674,35 @@ std::size_t QuicConnection::read_stream(std::uint64_t stream_id, std::vector<std
 }
 
 std::size_t QuicConnection::stream_readable_bytes(std::uint64_t stream_id) const noexcept {
-    auto it = streams_.find(stream_id);
-    return (it == streams_.end()) ? 0 : it->second.rx_ready.size();
+    const auto* st = find_stream(stream_id);
+    return st ? st->rx_ready.size() : 0;
 }
 
 bool QuicConnection::stream_is_fin(std::uint64_t stream_id) const noexcept {
-    auto it = streams_.find(stream_id);
-    return (it != streams_.end()) && it->second.rx_fin_seen && it->second.rx_ready.empty();
+    const auto* st = find_stream(stream_id);
+    return st && st->rx_fin_seen && st->rx_ready.empty();
 }
 
 void QuicConnection::reset_stream(std::uint64_t stream_id, std::uint64_t app_error_code) {
-    if (auto it = streams_.find(stream_id); it != streams_.end()) {
-        it->second.tx_reset_queued = true;
-        it->second.tx_reset_error = app_error_code;
-        it->second.tx_buf.clear();
-        it->second.tx_retransmit.clear();
+    if (auto* st = find_stream(stream_id)) {
+        st->tx_reset_queued = true;
+        st->tx_reset_error = app_error_code;
+        st->tx_buf.clear();
+        st->tx_retransmit.clear();
     }
 }
 
 void QuicConnection::stop_sending(std::uint64_t stream_id, std::uint64_t app_error_code) {
-    if (auto it = streams_.find(stream_id); it != streams_.end()) {
-        it->second.stop_sending_queued = true;
-        it->second.stop_sending_error = app_error_code;
+    if (auto* st = find_stream(stream_id)) {
+        st->stop_sending_queued = true;
+        st->stop_sending_error = app_error_code;
     }
 }
 
 void QuicConnection::close_stream_state_if_done(std::uint64_t stream_id) {
-    auto it = streams_.find(stream_id);
-    if (it == streams_.end()) return;
-    const auto& st = it->second;
+    const std::size_t idx = find_stream_slot(stream_id);
+    if (idx == kNoStreamSlot) return;
+    auto& st = stream_slots_[idx];
     const bool rx_done = !is_bidi_stream(stream_id) && is_local_stream(stream_id)
         ? true : ((st.rx_fin_seen && st.rx_ready.empty()) || st.rx_reset);
     const bool tx_done = !is_bidi_stream(stream_id) && !is_local_stream(stream_id)
@@ -1684,7 +1717,9 @@ void QuicConnection::close_stream_state_if_done(std::uint64_t stream_id) {
         else ++completed_peer_uni_streams_;
         maybe_replenish_peer_streams();
     }
-    streams_.erase(it);
+    st.reset_for_reuse();
+    stream_slot_ids_[idx] = kEmptyStreamSlot;
+    free_stream_slots_.push_back(idx);
     std::erase(stream_rr_order_, stream_id);
     if (!stream_rr_order_.empty()) stream_rr_cursor_ %= stream_rr_order_.size();
     else stream_rr_cursor_ = 0;

@@ -157,11 +157,33 @@ void write_literal_name(std::vector<std::uint8_t>& out, std::string_view name,
     write_raw_string_7(out, value);
 }
 
+void write_literal_name_lower(std::vector<std::uint8_t>& out, std::string_view lower_name,
+                              std::string_view value, bool never_index) {
+    // RFC 9204 §4.5.6: 001 | N | H=0 | Name Length (3+)
+    const std::uint8_t prefix = static_cast<std::uint8_t>(0x20u | (never_index ? 0x10u : 0x00u));
+    write_prefixed_int(out, prefix, 3, lower_name.size());
+    const auto* nb = reinterpret_cast<const std::uint8_t*>(lower_name.data());
+    out.insert(out.end(), nb, nb + lower_name.size());
+    write_raw_string_7(out, value);
+}
+
+consteval std::array<bool, 256> build_qpack_name_lut() noexcept {
+    std::array<bool, 256> t{};
+    for (int c = 'a'; c <= 'z'; ++c) t[static_cast<std::size_t>(c)] = true;
+    for (int c = 'A'; c <= 'Z'; ++c) t[static_cast<std::size_t>(c)] = true;
+    for (int c = '0'; c <= '9'; ++c) t[static_cast<std::size_t>(c)] = true;
+    for (char c : std::string_view("!#$%&'*+-.^`_|~")) {
+        t[static_cast<unsigned char>(c)] = true;
+    }
+    return t;
+}
+
+alignas(64) constexpr auto kQpackNameLut = build_qpack_name_lut();
+
 bool valid_header_name(std::string_view name) noexcept {
     if (name.empty() || name.front() == ':') return false;
     for (unsigned char c : name) {
-        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) continue;
-        if (std::string_view("!#$%&'*+-.^`_|~").find(static_cast<char>(c)) == std::string_view::npos) return false;
+        if (!kQpackNameLut[c]) return false;
     }
     return true;
 }
@@ -385,6 +407,17 @@ const PreencodedSecurityHeaders& static_security_headers_block() {
     return block;
 }
 
+const PreencodedSecurityHeaders& static_security_headers_with_hsts_block() {
+    static const PreencodedSecurityHeaders block = [] {
+        PreencodedSecurityHeaders b = static_security_headers_block();
+        write_static_name_ref(b.wire, 56, http::kStaticHstsHeader, false);
+        b.list_bytes += 32 + 25 + http::kStaticHstsHeader.size();
+        b.field_count += 1;
+        return b;
+    }();
+    return block;
+}
+
 } // namespace
 
 std::span<const StaticEntry, StaticTableSize> static_table() noexcept {
@@ -395,22 +428,32 @@ DecodeStatus decode_field_section(
     std::span<const std::uint8_t> block,
     std::vector<Header>& output,
     std::size_t max_header_list_bytes) {
-    output.clear();
-    if (block.size() > MaxBlockBytes) return DecodeStatus::LimitExceeded;
-    if (block.size() < 2) return DecodeStatus::DecompressionFailed;
+    if (block.size() > MaxBlockBytes) {
+        output.clear();
+        return DecodeStatus::LimitExceeded;
+    }
+    if (block.size() < 2) {
+        output.clear();
+        return DecodeStatus::DecompressionFailed;
+    }
 
     Cursor in{block};
     // RFC 9204 §4.5.1: Encoded Field Section Prefix (Required Insert Count + Sign/Delta Base)
     std::uint32_t encoded_ric = 0;
-    if (!in.read_prefixed_int(8, encoded_ric)) return DecodeStatus::DecompressionFailed;
-    if (encoded_ric != 0) {
+    if (!in.read_prefixed_int(8, encoded_ric) || encoded_ric != 0) {
         // Dynamic table capacity is 0: any non-zero Required Insert Count is a QPACK error.
+        output.clear();
         return DecodeStatus::DecompressionFailed;
     }
     std::uint32_t delta_base = 0;
-    if (!in.read_prefixed_int(7, delta_base)) return DecodeStatus::DecompressionFailed;
+    if (!in.read_prefixed_int(7, delta_base)) {
+        output.clear();
+        return DecodeStatus::DecompressionFailed;
+    }
     (void)delta_base;
 
+    const std::size_t prev_cnt = output.size();
+    std::size_t out_cnt = 0;
     std::size_t remaining = max_header_list_bytes;
     auto fail = [&](DecodeStatus st) {
         output.clear();
@@ -418,12 +461,12 @@ DecodeStatus decode_field_section(
     };
 
     while (in.pos < in.bytes.size()) {
-        if (output.size() >= MaxFields) return fail(DecodeStatus::LimitExceeded);
-        if (remaining < 32) return fail(DecodeStatus::LimitExceeded);
+        if (out_cnt >= MaxFields || remaining < 32) return fail(DecodeStatus::LimitExceeded);
         remaining -= 32;
 
         const std::uint8_t first = in.bytes[in.pos];
-        Header h;
+        Header& h = (out_cnt < prev_cnt) ? output[out_cnt] : output.emplace_back();
+        h.never_index = false;
 
         if ((first & 0x80u) != 0) {
             // Indexed Field Line: 1 | T | Index(6+)
@@ -476,8 +519,9 @@ DecodeStatus decode_field_section(
             return fail(DecodeStatus::DecompressionFailed);
         }
 
-        output.push_back(std::move(h));
+        ++out_cnt;
     }
+    if (out_cnt < prev_cnt) output.resize(out_cnt);
 
     return DecodeStatus::Ok;
 }
@@ -537,9 +581,39 @@ bool ResponseEncoder::append(std::string_view name, std::string_view value, bool
     return true;
 }
 
+bool ResponseEncoder::append_known_lower(std::string_view lower_name, std::string_view value, bool never_index) {
+    if (!started_ || fields_ >= MaxFields || lower_name.empty()) return false;
+    if (!valid_header_value(value)) return false;
+
+    const std::size_t cost = 32 + lower_name.size() + value.size();
+    if (cost > remaining_) return false;
+    remaining_ -= cost;
+    ++fields_;
+
+    const auto m = match_static_header(lower_name, value);
+    if (!never_index && m.exact_idx >= 0) {
+        write_static_indexed(out_, static_cast<std::uint32_t>(m.exact_idx));
+    } else if (m.name_idx >= 0) {
+        write_static_name_ref(out_, static_cast<std::uint32_t>(m.name_idx), value, never_index);
+    } else {
+        write_literal_name_lower(out_, lower_name, value, never_index);
+    }
+    return true;
+}
+
 bool ResponseEncoder::append_static_security_headers() {
     if (!started_) return false;
     const auto& b = static_security_headers_block();
+    if (fields_ + b.field_count > MaxFields || b.list_bytes > remaining_) return false;
+    remaining_ -= b.list_bytes;
+    fields_ += b.field_count;
+    out_.insert(out_.end(), b.wire.begin(), b.wire.end());
+    return true;
+}
+
+bool ResponseEncoder::append_static_security_headers_with_hsts() {
+    if (!started_) return false;
+    const auto& b = static_security_headers_with_hsts_block();
     if (fields_ + b.field_count > MaxFields || b.list_bytes > remaining_) return false;
     remaining_ -= b.list_bytes;
     fields_ += b.field_count;

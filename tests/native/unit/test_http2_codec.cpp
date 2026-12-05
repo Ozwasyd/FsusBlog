@@ -1410,6 +1410,48 @@ void test_http2_phase12_slab_shared_pin_and_fast_headers() {
         check(!r.has_fast_content_encoding() && !r.header("Content-Encoding").has_value(),
               "remove_header clears inline Content-Encoding slot and mask bit");
     }
+
+    // 4. HPACK fast known-header encoders parity & recycled Decoder vector across alternating header counts
+    {
+        std::vector<std::uint8_t> generic_wire, fast_wire;
+        hpack::ResponseEncoder ge(generic_wire), fe(fast_wire);
+        check(ge.begin(200) &&
+              ge.append("content-type", "application/octet-stream") &&
+              ge.append("content-length", "1024") &&
+              ge.append("cache-control", "public, max-age=60") &&
+              ge.append("x-fsus-trace-id", "0123456789abcdef0123456789abcdef") &&
+              ge.append_static_security_headers() &&
+              ge.append("strict-transport-security", "max-age=31536000; includeSubDomains"),
+              "Generic HPACK encode succeeds");
+        check(fe.begin(200) &&
+              fe.append_static_name(31, "application/octet-stream") &&
+              fe.append_static_name(28, "1024") &&
+              fe.append_static_name(24, "public, max-age=60") &&
+              fe.append_known_lower("x-fsus-trace-id", "0123456789abcdef0123456789abcdef") &&
+              fe.append_static_security_headers() &&
+              fe.append_static_hsts(),
+              "Fast HPACK encode succeeds");
+        check(generic_wire == fast_wire && ge.header_list_bytes() == fe.header_list_bytes(),
+              "HPACK fast static/known/HSTS encoders are bit-exact with generic append()");
+
+        hpack::Decoder dec;
+        std::vector<hpack::Header> decoded;
+        check(dec.decode(fast_wire, decoded) == hpack::DecodeStatus::Ok && decoded.size() == 11,
+              "HPACK decode produces 11 headers");
+        // Decode a shorter block into the same vector (recycling storage & shrinking cleanly)
+        std::vector<std::uint8_t> short_wire;
+        hpack::ResponseEncoder se(short_wire);
+        check(se.begin(204) && se.append_static_name(28, "0"), "Short HPACK encode");
+        check(dec.decode(short_wire, decoded) == hpack::DecodeStatus::Ok && decoded.size() == 2 &&
+              decoded[0].name == ":status" && decoded[0].value == "204" &&
+              decoded[1].name == "content-length" && decoded[1].value == "0",
+              "Recycled HPACK Decoder shrinks cleanly on shorter subsequent block");
+        // Decode the longer block again into the same vector
+        check(dec.decode(fast_wire, decoded) == hpack::DecodeStatus::Ok && decoded.size() == 11 &&
+              decoded.back().name == "strict-transport-security" &&
+              decoded.back().value == "max-age=31536000; includeSubDomains",
+              "Recycled HPACK Decoder grows cleanly back to 11 headers");
+    }
 }
 
 const fsus::test::Registrar reg_h2_frames{"http2", "frame_codec", fsus::test::Tier::Fast, test_http2_frame_codec};
