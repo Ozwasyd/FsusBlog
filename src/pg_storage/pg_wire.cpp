@@ -1138,6 +1138,7 @@ struct PgConnection::Impl {
     std::size_t tls_rx_off = 0;
     std::vector<std::uint8_t> tls_tx_cipher;
     std::size_t tls_tx_off = 0;
+    std::vector<std::uint8_t> tls_ctrl_tx;
     bool tls_active = false;
     bool scram_channel_bound = false;
     std::int32_t backend_pid = 0;
@@ -1261,9 +1262,7 @@ struct PgConnection::Impl {
             tls_tx_cipher.clear();
             tls_tx_off = 0;
         }
-        for (const auto& v : vecs) {
-            if (!v.empty()) tls_client->encrypt_app_data(v, tls_tx_cipher);
-        }
+        tls_client->encrypt_app_data_iov(vecs, tls_tx_cipher);
         if (!tls_tx_cipher.empty()) {
             sock.write_all(tls_tx_cipher);
             tls_tx_cipher.clear();
@@ -1371,7 +1370,7 @@ struct PgConnection::Impl {
         }
         tls_rx_plain.clear();
         tls_rx_off = 0;
-        std::array<std::uint8_t, 16384> raw_buf{};
+        std::array<std::uint8_t, 16384> raw_buf;
         while (tls_rx_plain.empty()) {
             std::size_t n = 0;
             if (tls_tx_off < tls_tx_cipher.size()) {
@@ -1386,12 +1385,12 @@ struct PgConnection::Impl {
                 n = sock.read_some(raw_buf);
             }
             if (n == 0) return 0;
-            std::vector<std::uint8_t> ctrl_tx;
-            if (!tls_client->feed_encrypted(std::span<const std::uint8_t>(raw_buf.data(), n), tls_rx_plain, ctrl_tx)) {
+            tls_ctrl_tx.clear();
+            if (!tls_client->feed_encrypted(std::span<const std::uint8_t>(raw_buf.data(), n), tls_rx_plain, tls_ctrl_tx)) {
                 throw PgError(std::format("PostgreSQL TLS record error: {}", tls_client->error()));
             }
-            if (!ctrl_tx.empty()) {
-                tls_tx_cipher.insert(tls_tx_cipher.end(), ctrl_tx.begin(), ctrl_tx.end());
+            if (!tls_ctrl_tx.empty()) {
+                tls_tx_cipher.insert(tls_tx_cipher.end(), tls_ctrl_tx.begin(), tls_ctrl_tx.end());
             }
             if (tls_client->peer_closed()) {
                 if (!tls_rx_plain.empty()) break;
@@ -1634,6 +1633,8 @@ struct PgConnection::Impl {
             }
         }
         tls_client = std::move(client);
+        tls_rx_plain.reserve(16384);
+        tls_tx_cipher.reserve(16384);
         tls_active = true;
     }
 
@@ -2323,7 +2324,7 @@ PgConnection::QueryStep PgConnection::advance_query_nothrow(std::exception_ptr& 
                         conn.tls_tx_cipher.clear();
                         conn.tls_tx_off = 0;
                         const auto pending = as_bytes(conn.reusable_pkt).subspan(state.written);
-                        const std::size_t take = std::min<std::size_t>(pending.size(), tls::Tls13TcpClient::kMaxRecordPlaintext);
+                        const std::size_t take = std::min<std::size_t>(pending.size(), io_chunk);
                         conn.tls_client->encrypt_app_data(pending.first(take), conn.tls_tx_cipher);
                         state.written += take;
                     }
@@ -2355,7 +2356,7 @@ PgConnection::QueryStep PgConnection::advance_query_nothrow(std::exception_ptr& 
                         }
                         conn.tls_rx_plain.clear();
                         conn.tls_rx_off = 0;
-                        std::array<std::uint8_t, 16384> raw_buf{};
+                        std::array<std::uint8_t, 16384> raw_buf;
                         bool blocked = false;
                         const auto n = conn.sock.try_read(raw_buf, blocked);
                         if (blocked) {
@@ -2363,13 +2364,13 @@ PgConnection::QueryStep PgConnection::advance_query_nothrow(std::exception_ptr& 
                             return tx_done ? QueryStep::NeedRead : QueryStep::NeedReadWrite;
                         }
                         if (n <= 0) return fail("PostgreSQL TLS stepped query read failed.");
-                        std::vector<std::uint8_t> ctrl_tx;
+                        conn.tls_ctrl_tx.clear();
                         if (!conn.tls_client->feed_encrypted(std::span<const std::uint8_t>(raw_buf.data(), static_cast<std::size_t>(n)),
-                                                             conn.tls_rx_plain, ctrl_tx)) {
+                                                             conn.tls_rx_plain, conn.tls_ctrl_tx)) {
                             return fail("PostgreSQL TLS stepped query decryption failed.");
                         }
-                        if (!ctrl_tx.empty()) {
-                            conn.tls_tx_cipher.insert(conn.tls_tx_cipher.end(), ctrl_tx.begin(), ctrl_tx.end());
+                        if (!conn.tls_ctrl_tx.empty()) {
+                            conn.tls_tx_cipher.insert(conn.tls_tx_cipher.end(), conn.tls_ctrl_tx.begin(), conn.tls_ctrl_tx.end());
                         }
                         if (conn.tls_client->peer_closed() && conn.tls_rx_plain.empty()) {
                             return fail("PostgreSQL TLS peer closed connection during stepped query.");

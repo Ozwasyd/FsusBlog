@@ -1322,10 +1322,13 @@ struct TransparentStringHash {
     }
 };
 
-// Generic Bounded Sharded LRU Cache (count- or weight-bounded, optional nonblocking try_lock, heterogeneous lookup & SingleFlight)
+// Generic Bounded Sharded LRU Cache (flat intrusive zero-node pool + open-addressed backward-shift index,
+// count- or weight-bounded, optional nonblocking try_lock, heterogeneous lookup & SingleFlight)
 template <typename K, typename V, std::size_t NumShards = 1, typename Hash = std::hash<K>, bool SingleFlight = false, typename KeyEq = std::equal_to<K>>
 class ShardedLruCache {
     static_assert(NumShards >= 1 && (NumShards & (NumShards - 1)) == 0, "NumShards must be a power of 2");
+    static constexpr std::uint32_t kNil = ~std::uint32_t{0};
+    static constexpr unsigned kShardShift = static_cast<unsigned>(std::countr_zero(NumShards));
 
     struct Empty {};
     struct InFlight {
@@ -1335,41 +1338,164 @@ class ShardedLruCache {
         V val{};
         std::exception_ptr err;
     };
-    struct Entry {
-        K key;
-        V value;
-        std::size_t weight = 1;
+    struct Slot {
+        K key{};
+        V value{};
+        std::size_t weight = 0;
+        std::size_t hash = 0;
+        std::uint32_t prev = kNil;
+        std::uint32_t next = kNil;
+        bool occupied = false;
     };
     struct alignas(kCacheLine) Shard {
         mutable std::mutex mu;
-        std::list<Entry> lru;
-        std::unordered_map<K, typename std::list<Entry>::iterator, Hash, KeyEq> index;
+        std::vector<Slot> slots;
+        std::vector<std::uint32_t> ht; // open-addressed power-of-2 table storing (slot_idx + 1), 0 = empty
+        std::uint32_t head = kNil;
+        std::uint32_t tail = kNil;
+        std::uint32_t free_head = kNil;
+        std::size_t count = 0;
         std::size_t current_weight = 0;
         [[no_unique_address]] std::conditional_t<SingleFlight, std::unordered_map<K, std::shared_ptr<InFlight>, Hash, KeyEq>, Empty> pending{};
     };
 
-    template <typename KeyLike>
-    Shard& shard_for(const KeyLike& key) const noexcept {
+    [[nodiscard]] Shard& shard_for_hash(std::size_t h) const noexcept {
         if constexpr (NumShards == 1) return shards_[0];
-        else return shards_[Hash{}(key) & (NumShards - 1)];
+        else return shards_[h & (NumShards - 1)];
     }
 
-    void insert_locked(Shard& sh, K key, V val, std::size_t weight) const {
+    [[nodiscard]] static inline std::size_t bucket_for_hash(std::size_t h, std::size_t mask) noexcept {
+        const std::size_t mixed = (h >> kShardShift) ^ (h * static_cast<std::size_t>(0x9E3779B97F4A7C15ULL));
+        return mixed & mask;
+    }
+
+    static void rehash_locked(Shard& sh, std::size_t new_cap) {
+        sh.ht.assign(new_cap, 0u);
+        const std::size_t mask = new_cap - 1;
+        for (std::uint32_t idx = sh.head; idx != kNil; idx = sh.slots[idx].next) {
+            std::size_t b = bucket_for_hash(sh.slots[idx].hash, mask);
+            while (sh.ht[b] != 0u) b = (b + 1) & mask;
+            sh.ht[b] = idx + 1u;
+        }
+    }
+
+    template <typename KeyLike>
+    [[nodiscard]] static std::pair<std::uint32_t, std::size_t> find_locked(
+        const Shard& sh, const KeyLike& key, std::size_t h) noexcept {
+        if (sh.ht.empty()) return {kNil, 0};
+        const std::size_t mask = sh.ht.size() - 1;
+        std::size_t b = bucket_for_hash(h, mask);
+        const KeyEq eq{};
+        for (;;) {
+            const std::uint32_t enc = sh.ht[b];
+            if (enc == 0u) return {kNil, b};
+            const std::uint32_t idx = enc - 1u;
+            const Slot& s = sh.slots[idx];
+            if (s.hash == h && eq(s.key, key)) return {idx, b};
+            b = (b + 1) & mask;
+        }
+    }
+
+    static void unlink_locked(Shard& sh, std::uint32_t idx) noexcept {
+        Slot& s = sh.slots[idx];
+        const std::uint32_t p = s.prev;
+        const std::uint32_t n = s.next;
+        if (p != kNil) sh.slots[p].next = n;
+        else sh.head = n;
+        if (n != kNil) sh.slots[n].prev = p;
+        else sh.tail = p;
+        s.prev = kNil;
+        s.next = kNil;
+    }
+
+    static void link_front_locked(Shard& sh, std::uint32_t idx) noexcept {
+        Slot& s = sh.slots[idx];
+        s.prev = kNil;
+        s.next = sh.head;
+        if (sh.head != kNil) sh.slots[sh.head].prev = idx;
+        else sh.tail = idx;
+        sh.head = idx;
+    }
+
+    static void move_to_front_locked(Shard& sh, std::uint32_t idx) noexcept {
+        if (idx == sh.head) [[likely]] return;
+        unlink_locked(sh, idx);
+        link_front_locked(sh, idx);
+    }
+
+    static void ht_erase_bucket_locked(Shard& sh, std::size_t b) noexcept {
+        const std::size_t mask = sh.ht.size() - 1;
+        std::size_t cur = b;
+        std::size_t nxt = (cur + 1) & mask;
+        while (sh.ht[nxt] != 0u) {
+            const std::size_t home = bucket_for_hash(sh.slots[sh.ht[nxt] - 1u].hash, mask);
+            if (((cur - home) & mask) < ((nxt - home) & mask)) {
+                sh.ht[cur] = sh.ht[nxt];
+                cur = nxt;
+            }
+            nxt = (nxt + 1) & mask;
+        }
+        sh.ht[cur] = 0u;
+    }
+
+    static void erase_slot_locked(Shard& sh, std::uint32_t idx, std::size_t bucket) noexcept {
+        Slot& s = sh.slots[idx];
+        sh.current_weight = (s.weight <= sh.current_weight) ? (sh.current_weight - s.weight) : 0;
+        unlink_locked(sh, idx);
+        ht_erase_bucket_locked(sh, bucket);
+        s.key = K{};
+        s.value = V{};
+        s.weight = 0;
+        s.hash = 0;
+        s.occupied = false;
+        s.next = sh.free_head;
+        sh.free_head = idx;
+        --sh.count;
+    }
+
+    static void erase_by_idx_locked(Shard& sh, std::uint32_t idx) noexcept {
+        const std::size_t mask = sh.ht.size() - 1;
+        std::size_t b = bucket_for_hash(sh.slots[idx].hash, mask);
+        while (sh.ht[b] != idx + 1u) b = (b + 1) & mask;
+        erase_slot_locked(sh, idx, b);
+    }
+
+    void insert_locked(Shard& sh, K key, V val, std::size_t weight, std::size_t h) const {
         if (weight > max_weight_per_shard_) return;
-        if (auto it = sh.index.find(key); it != sh.index.end()) {
-            sh.current_weight = (it->second->weight <= sh.current_weight) ? (sh.current_weight - it->second->weight) : 0;
-            sh.lru.erase(it->second);
-            sh.index.erase(it);
+        if (auto [existing, bucket] = find_locked(sh, key, h); existing != kNil) {
+            erase_slot_locked(sh, existing, bucket);
         }
-        while (sh.current_weight + weight > max_weight_per_shard_ && !sh.lru.empty()) {
-            auto& victim = sh.lru.back();
-            sh.current_weight = (victim.weight <= sh.current_weight) ? (sh.current_weight - victim.weight) : 0;
-            sh.index.erase(victim.key);
-            sh.lru.pop_back();
+        while (sh.current_weight + weight > max_weight_per_shard_ && sh.tail != kNil) {
+            erase_by_idx_locked(sh, sh.tail);
         }
+        if (sh.ht.empty()) {
+            rehash_locked(sh, 16);
+        } else if ((sh.count + 1) * 2 >= sh.ht.size()) {
+            rehash_locked(sh, sh.ht.size() * 2);
+        }
+        std::uint32_t idx = kNil;
+        if (sh.free_head != kNil) {
+            idx = sh.free_head;
+            sh.free_head = sh.slots[idx].next;
+        } else {
+            idx = static_cast<std::uint32_t>(sh.slots.size());
+            sh.slots.emplace_back();
+        }
+        Slot& s = sh.slots[idx];
+        s.key = std::move(key);
+        s.value = std::move(val);
+        s.weight = weight;
+        s.hash = h;
+        s.prev = kNil;
+        s.next = kNil;
+        s.occupied = true;
+        link_front_locked(sh, idx);
+        const std::size_t mask = sh.ht.size() - 1;
+        std::size_t b = bucket_for_hash(h, mask);
+        while (sh.ht[b] != 0u) b = (b + 1) & mask;
+        sh.ht[b] = idx + 1u;
         sh.current_weight += weight;
-        sh.lru.push_front(Entry{std::move(key), std::move(val), weight});
-        sh.index.emplace(sh.lru.front().key, sh.lru.begin());
+        ++sh.count;
     }
 
 public:
@@ -1378,54 +1504,57 @@ public:
 
     template <typename KeyLike = K>
     [[nodiscard]] std::optional<V> try_get_nonblocking(const KeyLike& key) const noexcept {
-        Shard& sh = shard_for(key);
+        const std::size_t h = Hash{}(key);
+        Shard& sh = shard_for_hash(h);
         std::unique_lock lk(sh.mu, std::try_to_lock);
         if (!lk.owns_lock()) return std::nullopt;
-        auto it = sh.index.find(key);
-        if (it == sh.index.end()) return std::nullopt;
-        return it->second->value;
+        const auto [idx, bucket] = find_locked(sh, key, h);
+        (void)bucket;
+        if (idx == kNil) return std::nullopt;
+        return sh.slots[idx].value;
     }
 
     template <typename KeyLike = K>
     [[nodiscard]] std::optional<V> get(const KeyLike& key) const {
-        Shard& sh = shard_for(key);
+        const std::size_t h = Hash{}(key);
+        Shard& sh = shard_for_hash(h);
         std::lock_guard lk(sh.mu);
-        auto it = sh.index.find(key);
-        if (it == sh.index.end()) return std::nullopt;
-        sh.lru.splice(sh.lru.begin(), sh.lru, it->second);
-        return it->second->value;
+        const auto [idx, bucket] = find_locked(sh, key, h);
+        (void)bucket;
+        if (idx == kNil) return std::nullopt;
+        move_to_front_locked(sh, idx);
+        return sh.slots[idx].value;
     }
 
     template <typename KeyLike, typename ValidFn>
     [[nodiscard]] std::optional<V> get_if(const KeyLike& key, ValidFn&& is_valid) const {
-        Shard& sh = shard_for(key);
+        const std::size_t h = Hash{}(key);
+        Shard& sh = shard_for_hash(h);
         std::lock_guard lk(sh.mu);
-        auto it = sh.index.find(key);
-        if (it == sh.index.end()) return std::nullopt;
-        if (!is_valid(it->second->value)) {
-            sh.current_weight = (it->second->weight <= sh.current_weight) ? (sh.current_weight - it->second->weight) : 0;
-            sh.lru.erase(it->second);
-            sh.index.erase(it);
+        const auto [idx, bucket] = find_locked(sh, key, h);
+        if (idx == kNil) return std::nullopt;
+        if (!is_valid(sh.slots[idx].value)) {
+            erase_slot_locked(sh, idx, bucket);
             return std::nullopt;
         }
-        sh.lru.splice(sh.lru.begin(), sh.lru, it->second);
-        return it->second->value;
+        move_to_front_locked(sh, idx);
+        return sh.slots[idx].value;
     }
 
     void put(K key, V val, std::size_t weight = 1) {
-        Shard& sh = shard_for(key);
+        const std::size_t h = Hash{}(key);
+        Shard& sh = shard_for_hash(h);
         std::lock_guard lk(sh.mu);
-        insert_locked(sh, std::move(key), std::move(val), weight);
+        insert_locked(sh, std::move(key), std::move(val), weight, h);
     }
 
     template <typename KeyLike = K>
     void erase(const KeyLike& key) {
-        Shard& sh = shard_for(key);
+        const std::size_t h = Hash{}(key);
+        Shard& sh = shard_for_hash(h);
         std::lock_guard lk(sh.mu);
-        if (auto it = sh.index.find(key); it != sh.index.end()) {
-            sh.current_weight = (it->second->weight <= sh.current_weight) ? (sh.current_weight - it->second->weight) : 0;
-            sh.lru.erase(it->second);
-            sh.index.erase(it);
+        if (const auto [idx, bucket] = find_locked(sh, key, h); idx != kNil) {
+            erase_slot_locked(sh, idx, bucket);
         }
     }
 
@@ -1433,14 +1562,13 @@ public:
     void erase_if(Pred&& pred) {
         for (auto& sh : shards_) {
             std::lock_guard lk(sh.mu);
-            for (auto it = sh.lru.begin(); it != sh.lru.end();) {
-                if (pred(it->key, it->value)) {
-                    sh.current_weight = (it->weight <= sh.current_weight) ? (sh.current_weight - it->weight) : 0;
-                    sh.index.erase(it->key);
-                    it = sh.lru.erase(it);
-                } else {
-                    ++it;
+            std::uint32_t idx = sh.head;
+            while (idx != kNil) {
+                const std::uint32_t nxt = sh.slots[idx].next;
+                if (pred(sh.slots[idx].key, sh.slots[idx].value)) {
+                    erase_by_idx_locked(sh, idx);
                 }
+                idx = nxt;
             }
         }
     }
@@ -1448,8 +1576,12 @@ public:
     void clear() {
         for (auto& sh : shards_) {
             std::lock_guard lk(sh.mu);
-            sh.lru.clear();
-            sh.index.clear();
+            sh.slots.clear();
+            sh.ht.clear();
+            sh.head = kNil;
+            sh.tail = kNil;
+            sh.free_head = kNil;
+            sh.count = 0;
             sh.current_weight = 0;
         }
     }
@@ -1458,7 +1590,7 @@ public:
         std::size_t total = 0;
         for (const auto& sh : shards_) {
             std::lock_guard lk(sh.mu);
-            total += sh.lru.size();
+            total += sh.count;
         }
         return total;
     }
@@ -1466,14 +1598,16 @@ public:
     template <typename LoadFn, typename WeightFn>
         requires SingleFlight
     [[nodiscard]] V get_or_load(const K& key, LoadFn&& load_fn, WeightFn&& weight_fn) {
-        Shard& sh = shard_for(key);
+        const std::size_t h = Hash{}(key);
+        Shard& sh = shard_for_hash(h);
         std::shared_ptr<InFlight> flight;
         bool is_leader = false;
         {
             std::lock_guard lk(sh.mu);
-            if (auto it = sh.index.find(key); it != sh.index.end()) {
-                sh.lru.splice(sh.lru.begin(), sh.lru, it->second);
-                return it->second->value;
+            if (const auto [idx, bucket] = find_locked(sh, key, h); idx != kNil) {
+                (void)bucket;
+                move_to_front_locked(sh, idx);
+                return sh.slots[idx].value;
             }
             if (auto pit = sh.pending.find(key); pit != sh.pending.end()) {
                 flight = pit->second;
@@ -1501,8 +1635,8 @@ public:
             sh.pending.erase(key);
             if (!captured && static_cast<bool>(produced)) {
                 std::size_t w = weight_fn(produced);
-                if (w <= max_weight_per_shard_ && !sh.index.contains(key)) {
-                    insert_locked(sh, key, produced, w);
+                if (w <= max_weight_per_shard_ && find_locked(sh, key, h).first == kNil) {
+                    insert_locked(sh, key, produced, w, h);
                 }
             }
         }

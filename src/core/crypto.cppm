@@ -130,6 +130,8 @@ public:
     // Key-schedule-only initialization (skips GHASH H^1..H^8 precomputation for ECB/CTR/DRBG/QUIC-HP/SIV)
     void init_aes128_ecb_only(std::span<const std::uint8_t, 16> key) noexcept;
     void init_aes256_ecb_only(std::span<const std::uint8_t, 32> key) noexcept;
+    void wipe() noexcept;
+    void wipe_ecb_only() noexcept;
     [[nodiscard]] bool initialized() const noexcept { return rounds_ == 10 || rounds_ == 14; }
     [[nodiscard]] std::uint8_t rounds() const noexcept { return rounds_; }
 

@@ -2444,6 +2444,15 @@ void AesGcmContext::init_aes256_ecb_only(std::span<const std::uint8_t, 32> key) 
 #endif
 }
 
+void AesGcmContext::wipe() noexcept {
+    secure_zero(std::span<std::uint8_t>(reinterpret_cast<std::uint8_t*>(this), sizeof(*this)));
+}
+
+void AesGcmContext::wipe_ecb_only() noexcept {
+    secure_zero(rk_);
+    rounds_ = 0;
+}
+
 std::array<std::uint8_t, 16> AesGcmContext::encrypt_block(std::span<const std::uint8_t, 16> in) const noexcept {
     std::array<std::uint8_t, 16> out{};
 #if defined(__aarch64__) && defined(__ARM_FEATURE_CRYPTO)
@@ -3003,16 +3012,19 @@ std::array<std::uint8_t, 16> aes128_ecb_block(
     AesGcmArm64View::init_aes128(key, rk_buf, nullptr, false);
     const AesGcmArm64View gcm{reinterpret_cast<const uint8x16_t*>(rk_buf), nullptr, 10};
     vst1q_u8(out.data(), gcm.encrypt_block_vec(vld1q_u8(in.data())));
+    secure_zero(std::span<std::uint8_t>(rk_buf, 176));
 #elif (defined(__x86_64__) || defined(_M_X64)) && defined(__AES__) && defined(__PCLMUL__)
     alignas(16) std::uint8_t rk_buf[240];
     AesGcmX86View::init_aes128(key, rk_buf, nullptr, false);
     const AesGcmX86View gcm{reinterpret_cast<const __m128i*>(rk_buf), nullptr, 10};
     _mm_storeu_si128(reinterpret_cast<__m128i*>(out.data()),
                      gcm.encrypt_block_vec(_mm_loadu_si128(reinterpret_cast<const __m128i*>(in.data()))));
+    secure_zero(std::span<std::uint8_t>(rk_buf, 176));
 #else
     AesScheduleScalar ks;
     ks.init_aes128(key);
     out = ks.encrypt_block(in);
+    secure_zero(ks.rk);
 #endif
     return out;
 }
@@ -3026,16 +3038,19 @@ std::array<std::uint8_t, 16> aes256_ecb_block(
     AesGcmArm64View::init_aes256(key, rk_buf, nullptr, false);
     const AesGcmArm64View gcm{reinterpret_cast<const uint8x16_t*>(rk_buf), nullptr, 14};
     vst1q_u8(out.data(), gcm.encrypt_block_vec(vld1q_u8(in.data())));
+    secure_zero(std::span<std::uint8_t>(rk_buf, 240));
 #elif (defined(__x86_64__) || defined(_M_X64)) && defined(__AES__) && defined(__PCLMUL__)
     alignas(16) std::uint8_t rk_buf[240];
     AesGcmX86View::init_aes256(key, rk_buf, nullptr, false);
     const AesGcmX86View gcm{reinterpret_cast<const __m128i*>(rk_buf), nullptr, 14};
     _mm_storeu_si128(reinterpret_cast<__m128i*>(out.data()),
                      gcm.encrypt_block_vec(_mm_loadu_si128(reinterpret_cast<const __m128i*>(in.data()))));
+    secure_zero(std::span<std::uint8_t>(rk_buf, 240));
 #else
     AesScheduleScalar ks;
     ks.init_aes256(key);
     out = ks.encrypt_block(in);
+    secure_zero(ks.rk);
 #endif
     return out;
 }
@@ -3050,6 +3065,7 @@ std::vector<std::uint8_t> aes128_gcm_seal(
     ctx.init_aes128(key);
     std::vector<std::uint8_t> ct(plaintext.size());
     ctx.seal(nonce, aad, plaintext, ct.data(), out_tag);
+    ctx.wipe();
     return ct;
 }
 
@@ -3062,7 +3078,9 @@ std::optional<std::vector<std::uint8_t>> aes128_gcm_open(
     AesGcmContext ctx;
     ctx.init_aes128(key);
     std::vector<std::uint8_t> pt(ciphertext.size());
-    if (!ctx.open(nonce, aad, ciphertext, tag, pt.data())) return std::nullopt;
+    const bool ok = ctx.open(nonce, aad, ciphertext, tag, pt.data());
+    ctx.wipe();
+    if (!ok) return std::nullopt;
     return pt;
 }
 
@@ -3076,6 +3094,7 @@ std::vector<std::uint8_t> aes256_gcm_seal(
     ctx.init_aes256(key);
     std::vector<std::uint8_t> ct(plaintext.size());
     ctx.seal(nonce, aad, plaintext, ct.data(), out_tag);
+    ctx.wipe();
     return ct;
 }
 
@@ -3088,7 +3107,9 @@ std::optional<std::vector<std::uint8_t>> aes256_gcm_open(
     AesGcmContext ctx;
     ctx.init_aes256(key);
     std::vector<std::uint8_t> pt(ciphertext.size());
-    if (!ctx.open(nonce, aad, ciphertext, tag, pt.data())) return std::nullopt;
+    const bool ok = ctx.open(nonce, aad, ciphertext, tag, pt.data());
+    ctx.wipe();
+    if (!ok) return std::nullopt;
     return pt;
 }
 

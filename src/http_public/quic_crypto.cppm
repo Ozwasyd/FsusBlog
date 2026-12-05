@@ -36,7 +36,32 @@ struct PacketKeys {
     CipherSuite suite = CipherSuite::Aes128GcmSha256;
     bool ready = false;
 
+    PacketKeys() noexcept = default;
+    PacketKeys(const PacketKeys&) noexcept = default;
+    PacketKeys& operator=(const PacketKeys&) noexcept = default;
+    PacketKeys(PacketKeys&& o) noexcept
+        : aead(o.aead), hp(o.hp), iv(o.iv), secret(o.secret),
+          secret_len(o.secret_len), suite(o.suite), ready(o.ready) {
+        o.wipe();
+    }
+    PacketKeys& operator=(PacketKeys&& o) noexcept {
+        if (this != &o) {
+            wipe();
+            aead = o.aead;
+            hp = o.hp;
+            iv = o.iv;
+            secret = o.secret;
+            secret_len = o.secret_len;
+            suite = o.suite;
+            ready = o.ready;
+            o.wipe();
+        }
+        return *this;
+    }
+    ~PacketKeys() noexcept { wipe(); }
+
     void init_from_secret(CipherSuite cs, std::span<const std::uint8_t> traffic_secret) noexcept;
+    void wipe() noexcept;
     [[nodiscard]] std::array<std::uint8_t, 12> make_nonce(std::uint64_t packet_number) const noexcept;
     [[nodiscard]] std::array<std::uint8_t, 5> header_mask(std::span<const std::uint8_t, 16> sample) const noexcept;
 };

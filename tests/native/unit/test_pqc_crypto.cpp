@@ -8,6 +8,7 @@ import fsus.pqc;
 import fsus.pkcs11;
 import fsus.keystore;
 import fsus.tls;
+import fsus.quic.crypto;
 import fsus.test;
 
 using namespace fsus;
@@ -796,6 +797,84 @@ void test_pqc_webauthn_cose_mldsa65() {
     std::cout << "  [PASS] WebAuthn COSE -49 (ML-DSA-65) Registration, Assertion & Tamper Rejection\n";
 }
 
+void test_phase30_flat_lru_and_key_zeroization() {
+    // 1. Flat intrusive ShardedLruCache: exact LRU eviction, backward-shift churn, transparent lookup, SingleFlight
+    {
+        ShardedLruCache<std::string, int, 1, TransparentStringHash, false, std::equal_to<>> lru(3);
+        lru.put("a", 1);
+        lru.put("b", 2);
+        lru.put("c", 3);
+        check(lru.size() == 3, "LRU holds 3 entries");
+        // Promote "a" to MRU -> LRU order is [a, c, b]
+        auto ga = lru.get(std::string_view("a"));
+        require(ga.has_value() && *ga == 1, "Transparent string_view get hits and promotes MRU");
+        // Insert "d" -> evicts "b" (tail)
+        lru.put("d", 4);
+        check(!lru.get(std::string_view("b")).has_value(), "Tail entry evicted on capacity overflow");
+        check(lru.get(std::string_view("a")).value_or(0) == 1, "Promoted entry retained");
+        check(lru.get(std::string_view("c")).value_or(0) == 3, "Middle entry retained");
+        check(lru.get(std::string_view("d")).value_or(0) == 4, "Newly inserted entry retained");
+        // get_if invalidation & erase_if
+        auto invalid = lru.get_if(std::string_view("c"), [](int) noexcept { return false; });
+        check(!invalid.has_value() && lru.size() == 2, "get_if removes invalidated slot");
+        lru.erase_if([](const std::string& k, int) { return k == "a"; });
+        check(!lru.get(std::string_view("a")).has_value() && lru.size() == 1, "erase_if removes matching slot");
+        lru.clear();
+        check(lru.size() == 0, "clear resets flat LRU cleanly");
+    }
+    {
+        // Multi-shard heavy churn & backward-shift deletion integrity across 16 shards
+        ShardedLruCache<std::string, int, 16, TransparentStringHash, false, std::equal_to<>> cache(64);
+        for (int i = 0; i < 300; ++i) cache.put("k-" + std::to_string(i), i);
+        check(cache.size() == 300, "All 300 keys retained with 64-entry per-shard capacity");
+        for (int i = 0; i < 300; i += 2) cache.erase(std::string_view("k-" + std::to_string(i)));
+        check(cache.size() == 150, "150 odd keys remain after erasing all even keys");
+        for (int i = 0; i < 300; ++i) {
+            auto v = cache.get(std::string_view("k-" + std::to_string(i)));
+            if ((i & 1) == 0) check(!v.has_value(), "Erased even key absent after backward-shift delete");
+            else check(v.has_value() && *v == i, "Surviving odd key reachable after backward-shift delete");
+        }
+    }
+    {
+        // SingleFlight get_or_load
+        ShardedLruCache<int, std::shared_ptr<int>, 4, std::hash<int>, true> sf(8);
+        int loads = 0;
+        auto v1 = sf.get_or_load(42, [&]() { ++loads; return std::make_shared<int>(999); }, [](const auto&) { return 1uz; });
+        auto v2 = sf.get_or_load(42, [&]() { ++loads; return std::make_shared<int>(111); }, [](const auto&) { return 1uz; });
+        check(loads == 1 && v1 && v2 && *v1 == 999 && *v2 == 999, "SingleFlight get_or_load caches without double load");
+    }
+
+    // 2. AesGcmContext::wipe() & PacketKeys::wipe() scrub expanded round keys and secrets
+    {
+        std::array<std::uint8_t, 32> key{};
+        for (std::size_t i = 0; i < key.size(); ++i) key[i] = static_cast<std::uint8_t>(0xA5u ^ i);
+        crypto::AesGcmContext ctx;
+        ctx.init_aes256(key);
+        check(ctx.initialized(), "AesGcmContext initialized before wipe");
+        ctx.wipe();
+        check(!ctx.initialized(), "AesGcmContext marked uninitialized after wipe");
+        const auto* raw = reinterpret_cast<const std::uint8_t*>(&ctx);
+        std::uint8_t or_all = 0;
+        for (std::size_t i = 0; i < sizeof(ctx); ++i) or_all |= raw[i];
+        check(or_all == 0u, "AesGcmContext::wipe scrubs all round-key and GHASH power bytes");
+    }
+    {
+        std::array<std::uint8_t, 48> secret{};
+        for (std::size_t i = 0; i < secret.size(); ++i) secret[i] = static_cast<std::uint8_t>(0x3Cu + i);
+        quic::PacketKeys pk{};
+        pk.init_from_secret(quic::CipherSuite::Aes256GcmSha384, secret);
+        check(pk.ready && pk.aead.initialized() && pk.hp.initialized(), "PacketKeys ready before wipe");
+        pk.wipe();
+        check(!pk.ready && !pk.aead.initialized() && !pk.hp.initialized() && pk.secret_len == 0,
+              "PacketKeys::wipe clears ready flag and key schedules");
+        std::uint8_t sec_or = 0;
+        for (auto b : pk.secret) sec_or |= b;
+        for (auto b : pk.iv) sec_or |= b;
+        check(sec_or == 0u, "PacketKeys::wipe scrubs traffic secret and IV");
+    }
+    std::cout << "  [PASS] Phase 30 Flat Intrusive ShardedLruCache & Key Zeroization\n";
+}
+
 const fsus::test::Registrar reg_pqc_post{"pqc", "post_and_acvp_kats", fsus::test::Tier::Fast, test_pqc_post_and_acvp_kats};
 const fsus::test::Registrar reg_pqc_life{"pqc", "mlkem768_mldsa65_slhdsa_lifecycle", fsus::test::Tier::Fast, test_pqc_mlkem768_and_mldsa65_lifecycle};
 const fsus::test::Registrar reg_pqc_sec{"pqc", "secure_mem_drbg_envelope_v3", fsus::test::Tier::Fast, test_pqc_secure_mem_drbg_and_envelope_v3};
@@ -803,5 +882,6 @@ const fsus::test::Registrar reg_pqc_ct{"pqc", "dudect_constant_time", fsus::test
 const fsus::test::Registrar reg_pqc_hsm{"pqc", "pkcs11_hsm_and_keystore", fsus::test::Tier::Fast, test_pqc_pkcs11_hsm_and_keystore};
 const fsus::test::Registrar reg_pqc_tls{"pqc", "tls13_tcp_and_x509", fsus::test::Tier::Fast, test_pqc_tls13_tcp_and_x509};
 const fsus::test::Registrar reg_pqc_webauthn{"pqc", "webauthn_cose_mldsa65", fsus::test::Tier::Fast, test_pqc_webauthn_cose_mldsa65};
+const fsus::test::Registrar reg_pqc_p30{"pqc", "phase30_flat_lru_and_key_zeroization", fsus::test::Tier::Fast, test_phase30_flat_lru_and_key_zeroization};
 
 } // namespace

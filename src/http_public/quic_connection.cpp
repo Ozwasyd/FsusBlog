@@ -273,6 +273,8 @@ void QuicConnection::discard_space(PnSpace space) noexcept {
     sp.tx_crypto_retransmit.clear();
     sp.rx_crypto_reasm.clear();
     sp.rx_ranges.clear();
+    sp.tx_keys.wipe();
+    sp.rx_keys.wipe();
     sp.ack_needed = false;
     sp.loss_time_ns = 0;
     sp.discarded = true;

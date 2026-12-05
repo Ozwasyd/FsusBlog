@@ -369,7 +369,7 @@ void Aes256GcmSivContext::seal(
     for (std::size_t i = 0; i < 12; ++i) s[i] ^= nonce[i];
     s[15] &= 0x7Fu;
 
-    crypto::AesGcmContext enc_aes{};
+    crypto::AesGcmContext enc_aes;
     enc_aes.init_aes256_ecb_only(enc_key.cspan());
     out_tag = enc_aes.encrypt_block(s);
 
@@ -380,7 +380,7 @@ void Aes256GcmSivContext::seal(
     }
 
     pv.wipe();
-    sec::secure_zero(&enc_aes, sizeof(enc_aes));
+    enc_aes.wipe_ecb_only();
     sec::secure_zero(s);
     sec::secure_zero(init_ctr);
 }
@@ -395,7 +395,7 @@ bool Aes256GcmSivContext::open(
     sec::SecretBytes<32> enc_key{};
     derive_siv_subkeys(kgen_aes_, nonce, auth_key, enc_key);
 
-    crypto::AesGcmContext enc_aes{};
+    crypto::AesGcmContext enc_aes;
     enc_aes.init_aes256_ecb_only(enc_key.cspan());
     std::array<std::uint8_t, 16> init_ctr{};
     std::memcpy(init_ctr.data(), tag.data(), 16);
@@ -424,7 +424,7 @@ bool Aes256GcmSivContext::open(
     }
 
     pv.wipe();
-    sec::secure_zero(&enc_aes, sizeof(enc_aes));
+    enc_aes.wipe_ecb_only();
     sec::secure_zero(s);
     sec::secure_zero(init_ctr);
     sec::secure_zero(expected_tag);
