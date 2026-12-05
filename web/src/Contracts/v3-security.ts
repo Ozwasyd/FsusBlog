@@ -139,7 +139,7 @@ function leadingZeroBits(bytes: Uint8Array): number {
 const powEncoder = new TextEncoder();
 const emptyPowSuffix = new Uint8Array(0);
 const V3_POW_MAX_NONCES = 5_000_000;
-const V3_POW_WASM_BATCH = 16_384;
+const V3_POW_WASM_BATCH = 32_768;
 const V3_POW_WORKER_TIMEOUT_MS = 60_000;
 
 export async function solveV3PowSha384(

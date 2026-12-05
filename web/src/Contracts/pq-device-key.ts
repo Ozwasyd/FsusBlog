@@ -1,3 +1,4 @@
+import { toHex } from './binary.ts';
 import {
   ML_DSA_65_PK_BYTES,
   ML_DSA_65_SEED_BYTES,
@@ -45,12 +46,6 @@ export type BoundDevicePqKey = Readonly<{
   revokedAtUtc: string;
   current: boolean;
 }>;
-
-function toHex(bytes: Uint8Array): string {
-  let out = '';
-  for (let i = 0; i < bytes.length; i++) out += bytes[i].toString(16).padStart(2, '0');
-  return out;
-}
 
 function toBase64Url(bytes: Uint8Array): string {
   let bin = '';

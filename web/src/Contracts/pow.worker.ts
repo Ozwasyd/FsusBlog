@@ -7,7 +7,7 @@ type Input =
   | { prefix: string; suffix: string; difficulty: number; algorithm?: 'sha384' | 'sha256'; maxNonces?: number; timeoutMs?: number };
 
 const DEFAULT_MAX_NONCES = 131_072;
-const WASM_BATCH_SIZE = 16_384;
+const WASM_BATCH_SIZE = 32_768;
 const encoder = new TextEncoder();
 
 async function solveFallback(

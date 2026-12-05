@@ -1,7 +1,10 @@
-// Freestanding zero-dependency C++23 WebAssembly kernel for FsusBlogV3 frontend PQC.
-// Implements FIPS 202 (Keccak-f[1600], SHAKE128/256), FIPS 204 (ML-DSA-65 keygen/sign/verify),
-// and FIPS 180-4 (SHA-384 + batched SHA-384 Proof-of-Work solver).
+// Freestanding zero-dependency C++23 WebAssembly SIMD128 kernel for FsusBlogV3 frontend PQC.
+// Implements FIPS 202 (Keccak-f[1600] 1x/2x SIMD128, SHAKE128/256), FIPS 204 (ML-DSA-65
+// keygen/sign/verify with 4-lane SIMD128 NTT/Montgomery & cached public verify key expansion),
+// and FIPS 180-4 (SHA-384 + 2-way SIMD128 midstate batched SHA-384 Proof-of-Work solver).
 // Compiled via: tools/build_wasm.py -> web/src/Contracts/pq-crypto.generated.ts
+
+#include <wasm_simd128.h>
 
 using u8 = __UINT8_TYPE__;
 using u16 = __UINT16_TYPE__;
@@ -17,6 +20,7 @@ extern "C" {
 
 extern u8 __heap_base;
 
+__attribute__((no_builtin("memcpy")))
 void* memcpy(void* dst, const void* src, usize n) {
     auto* d = static_cast<u8*>(dst);
     const auto* s = static_cast<const u8*>(src);
@@ -24,6 +28,7 @@ void* memcpy(void* dst, const void* src, usize n) {
     return dst;
 }
 
+__attribute__((no_builtin("memset")))
 void* memset(void* dst, int v, usize n) {
     auto* d = static_cast<u8*>(dst);
     const u8 b = static_cast<u8>(v);
@@ -36,8 +41,23 @@ void* memset(void* dst, int v, usize n) {
 namespace {
 
 inline void secure_zero(void* ptr, usize n) noexcept {
-    volatile u8* p = static_cast<volatile u8*>(ptr);
-    for (usize i = 0; i < n; ++i) p[i] = 0;
+    auto* p = static_cast<u8*>(ptr);
+    while (n > 0 && (reinterpret_cast<usize>(p) & 7u) != 0u) {
+        *static_cast<volatile u8*>(p) = 0;
+        ++p;
+        --n;
+    }
+    auto* p64 = reinterpret_cast<volatile u64*>(p);
+    while (n >= 8) {
+        *p64++ = 0ULL;
+        n -= 8;
+    }
+    p = reinterpret_cast<u8*>(const_cast<u64*>(p64));
+    while (n > 0) {
+        *static_cast<volatile u8*>(p) = 0;
+        ++p;
+        --n;
+    }
 }
 
 inline u32 ct_eq_u32(u32 a, u32 b) noexcept {
@@ -50,17 +70,19 @@ inline u32 ct_lt_u32(u32 a, u32 b) noexcept {
     return static_cast<u32>(diff >> 63);
 }
 
-inline u32 ct_ge_u32(u32 a, u32 b) noexcept {
-    return 1u ^ ct_lt_u32(a, b);
-}
-
 inline u32 ct_is_nonzero_u32(u32 a) noexcept {
     return (a | (0u - a)) >> 31;
 }
 
 inline bool ct_equal(const u8* a, const u8* b, usize n) noexcept {
     u32 diff = 0;
-    for (usize i = 0; i < n; ++i) diff |= static_cast<u32>(a[i] ^ b[i]);
+    usize i = 0;
+    v128_t vdiff = wasm_i32x4_const_splat(0);
+    for (; i + 16 <= n; i += 16) {
+        vdiff = wasm_v128_or(vdiff, wasm_v128_xor(wasm_v128_load(a + i), wasm_v128_load(b + i)));
+    }
+    diff |= static_cast<u32>(wasm_v128_any_true(vdiff));
+    for (; i < n; ++i) diff |= static_cast<u32>(a[i] ^ b[i]);
     return diff == 0;
 }
 
@@ -73,40 +95,24 @@ inline u64 rotr64(u64 x, int r) noexcept {
 }
 
 inline u64 read_u64_le(const u8* p) noexcept {
-    return static_cast<u64>(p[0]) |
-           (static_cast<u64>(p[1]) << 8) |
-           (static_cast<u64>(p[2]) << 16) |
-           (static_cast<u64>(p[3]) << 24) |
-           (static_cast<u64>(p[4]) << 32) |
-           (static_cast<u64>(p[5]) << 40) |
-           (static_cast<u64>(p[6]) << 48) |
-           (static_cast<u64>(p[7]) << 56);
+    u64 v;
+    __builtin_memcpy(&v, p, 8);
+    return v;
 }
 
 inline u64 read_u64_be(const u8* p) noexcept {
-    return (static_cast<u64>(p[0]) << 56) |
-           (static_cast<u64>(p[1]) << 48) |
-           (static_cast<u64>(p[2]) << 40) |
-           (static_cast<u64>(p[3]) << 32) |
-           (static_cast<u64>(p[4]) << 24) |
-           (static_cast<u64>(p[5]) << 16) |
-           (static_cast<u64>(p[6]) << 8) |
-           static_cast<u64>(p[7]);
+    u64 v;
+    __builtin_memcpy(&v, p, 8);
+    return __builtin_bswap64(v);
 }
 
 inline void write_u64_be(u8* p, u64 v) noexcept {
-    p[0] = static_cast<u8>(v >> 56);
-    p[1] = static_cast<u8>(v >> 48);
-    p[2] = static_cast<u8>(v >> 40);
-    p[3] = static_cast<u8>(v >> 32);
-    p[4] = static_cast<u8>(v >> 24);
-    p[5] = static_cast<u8>(v >> 16);
-    p[6] = static_cast<u8>(v >> 8);
-    p[7] = static_cast<u8>(v);
+    const u64 be = __builtin_bswap64(v);
+    __builtin_memcpy(p, &be, 8);
 }
 
 // =============================================================================
-// 1. FIPS 202: Keccak-f[1600] & SHAKE128 / SHAKE256
+// 1. FIPS 202: Unrolled Register-Resident Keccak-f[1600] (1-way & 2-way SIMD128)
 // =============================================================================
 constexpr u64 kKeccakRc[24] = {
     0x0000000000000001ULL, 0x0000000000008082ULL, 0x800000000000808aULL, 0x8000000080008000ULL,
@@ -117,41 +123,194 @@ constexpr u64 kKeccakRc[24] = {
     0x8000000080008081ULL, 0x8000000000008080ULL, 0x0000000080000001ULL, 0x8000000080008008ULL,
 };
 
-constexpr int kKeccakRho[24] = {
-    1,  3,  6,  10, 15, 21, 28, 36, 45, 55, 2,  14,
-    27, 41, 56, 8,  25, 43, 62, 18, 39, 61, 20, 44,
-};
+[[gnu::noinline]] void keccak_f1600(u64 st[25]) noexcept {
+    u64 a00 = st[0],  a01 = st[1],  a02 = st[2],  a03 = st[3],  a04 = st[4];
+    u64 a10 = st[5],  a11 = st[6],  a12 = st[7],  a13 = st[8],  a14 = st[9];
+    u64 a20 = st[10], a21 = st[11], a22 = st[12], a23 = st[13], a24 = st[14];
+    u64 a30 = st[15], a31 = st[16], a32 = st[17], a33 = st[18], a34 = st[19];
+    u64 a40 = st[20], a41 = st[21], a42 = st[22], a43 = st[23], a44 = st[24];
+    u64 b00, b01, b02, b03, b04, b10, b11, b12, b13, b14;
+    u64 b20, b21, b22, b23, b24, b30, b31, b32, b33, b34;
+    u64 b40, b41, b42, b43, b44;
 
-constexpr int kKeccakPi[24] = {
-    10, 7,  11, 17, 18, 3, 5,  16, 8,  21, 24, 4,
-    15, 23, 19, 13, 12, 2, 20, 14, 22, 9,  6,  1,
-};
+#define KECCAK_R1(A, B, RC)                                                     \
+    do {                                                                        \
+        const u64 c0 = A##00 ^ A##10 ^ A##20 ^ A##30 ^ A##40;                   \
+        const u64 c1 = A##01 ^ A##11 ^ A##21 ^ A##31 ^ A##41;                   \
+        const u64 c2 = A##02 ^ A##12 ^ A##22 ^ A##32 ^ A##42;                   \
+        const u64 c3 = A##03 ^ A##13 ^ A##23 ^ A##33 ^ A##43;                   \
+        const u64 c4 = A##04 ^ A##14 ^ A##24 ^ A##34 ^ A##44;                   \
+        const u64 d0 = c4 ^ rotl64(c1, 1);                                      \
+        const u64 d1 = c0 ^ rotl64(c2, 1);                                      \
+        const u64 d2 = c1 ^ rotl64(c3, 1);                                      \
+        const u64 d3 = c2 ^ rotl64(c4, 1);                                      \
+        const u64 d4 = c3 ^ rotl64(c0, 1);                                      \
+        u64 t0, t1, t2, t3, t4;                                                 \
+        t0 = A##00 ^ d0;                                                        \
+        t1 = rotl64(A##11 ^ d1, 44);                                            \
+        t2 = rotl64(A##22 ^ d2, 43);                                            \
+        t3 = rotl64(A##33 ^ d3, 21);                                            \
+        t4 = rotl64(A##44 ^ d4, 14);                                            \
+        B##00 = t0 ^ ((~t1) & t2) ^ (RC);                                       \
+        B##01 = t1 ^ ((~t2) & t3);                                              \
+        B##02 = t2 ^ ((~t3) & t4);                                              \
+        B##03 = t3 ^ ((~t4) & t0);                                              \
+        B##04 = t4 ^ ((~t0) & t1);                                              \
+        t0 = rotl64(A##03 ^ d3, 28);                                            \
+        t1 = rotl64(A##14 ^ d4, 20);                                            \
+        t2 = rotl64(A##20 ^ d0, 3);                                             \
+        t3 = rotl64(A##31 ^ d1, 45);                                            \
+        t4 = rotl64(A##42 ^ d2, 61);                                            \
+        B##10 = t0 ^ ((~t1) & t2);                                              \
+        B##11 = t1 ^ ((~t2) & t3);                                              \
+        B##12 = t2 ^ ((~t3) & t4);                                              \
+        B##13 = t3 ^ ((~t4) & t0);                                              \
+        B##14 = t4 ^ ((~t0) & t1);                                              \
+        t0 = rotl64(A##01 ^ d1, 1);                                             \
+        t1 = rotl64(A##12 ^ d2, 6);                                             \
+        t2 = rotl64(A##23 ^ d3, 25);                                            \
+        t3 = rotl64(A##34 ^ d4, 8);                                             \
+        t4 = rotl64(A##40 ^ d0, 18);                                            \
+        B##20 = t0 ^ ((~t1) & t2);                                              \
+        B##21 = t1 ^ ((~t2) & t3);                                              \
+        B##22 = t2 ^ ((~t3) & t4);                                              \
+        B##23 = t3 ^ ((~t4) & t0);                                              \
+        B##24 = t4 ^ ((~t0) & t1);                                              \
+        t0 = rotl64(A##04 ^ d4, 27);                                            \
+        t1 = rotl64(A##10 ^ d0, 36);                                            \
+        t2 = rotl64(A##21 ^ d1, 10);                                            \
+        t3 = rotl64(A##32 ^ d2, 15);                                            \
+        t4 = rotl64(A##43 ^ d3, 56);                                            \
+        B##30 = t0 ^ ((~t1) & t2);                                              \
+        B##31 = t1 ^ ((~t2) & t3);                                              \
+        B##32 = t2 ^ ((~t3) & t4);                                              \
+        B##33 = t3 ^ ((~t4) & t0);                                              \
+        B##34 = t4 ^ ((~t0) & t1);                                              \
+        t0 = rotl64(A##02 ^ d2, 62);                                            \
+        t1 = rotl64(A##13 ^ d3, 55);                                            \
+        t2 = rotl64(A##24 ^ d4, 39);                                            \
+        t3 = rotl64(A##30 ^ d0, 41);                                            \
+        t4 = rotl64(A##41 ^ d1, 2);                                             \
+        B##40 = t0 ^ ((~t1) & t2);                                              \
+        B##41 = t1 ^ ((~t2) & t3);                                              \
+        B##42 = t2 ^ ((~t3) & t4);                                              \
+        B##43 = t3 ^ ((~t4) & t0);                                              \
+        B##44 = t4 ^ ((~t0) & t1);                                              \
+    } while (0)
 
-void keccak_f1600(u64 st[25]) noexcept {
-    u64 bc[5];
-    for (int r = 0; r < 24; ++r) {
-        for (int i = 0; i < 5; ++i) {
-            bc[i] = st[i] ^ st[i + 5] ^ st[i + 10] ^ st[i + 15] ^ st[i + 20];
-        }
-        for (int i = 0; i < 5; ++i) {
-            const u64 t = bc[(i + 4) % 5] ^ rotl64(bc[(i + 1) % 5], 1);
-            for (int j = 0; j < 25; j += 5) st[j + i] ^= t;
-        }
-        u64 t = st[1];
-        for (int i = 0; i < 24; ++i) {
-            const int j = kKeccakPi[i];
-            bc[0] = st[j];
-            st[j] = rotl64(t, kKeccakRho[i]);
-            t = bc[0];
-        }
-        for (int j = 0; j < 25; j += 5) {
-            for (int i = 0; i < 5; ++i) bc[i] = st[j + i];
-            for (int i = 0; i < 5; ++i) {
-                st[j + i] ^= (~bc[(i + 1) % 5]) & bc[(i + 2) % 5];
-            }
-        }
-        st[0] ^= kKeccakRc[r];
+    #pragma clang loop unroll(disable)
+    for (int r = 0; r < 24; r += 2) {
+        KECCAK_R1(a, b, kKeccakRc[r]);
+        KECCAK_R1(b, a, kKeccakRc[r + 1]);
     }
+#undef KECCAK_R1
+
+    st[0]  = a00; st[1]  = a01; st[2]  = a02; st[3]  = a03; st[4]  = a04;
+    st[5]  = a10; st[6]  = a11; st[7]  = a12; st[8]  = a13; st[9]  = a14;
+    st[10] = a20; st[11] = a21; st[12] = a22; st[13] = a23; st[14] = a24;
+    st[15] = a30; st[16] = a31; st[17] = a32; st[18] = a33; st[19] = a34;
+    st[20] = a40; st[21] = a41; st[22] = a42; st[23] = a43; st[24] = a44;
+}
+
+inline v128_t rotl64x2(v128_t x, u32 r) noexcept {
+    return wasm_v128_or(wasm_i64x2_shl(x, r), wasm_u64x2_shr(x, 64u - r));
+}
+
+inline v128_t xor5x2(v128_t v0, v128_t v1, v128_t v2, v128_t v3, v128_t v4) noexcept {
+    return wasm_v128_xor(wasm_v128_xor(wasm_v128_xor(v0, v1), wasm_v128_xor(v2, v3)), v4);
+}
+
+inline v128_t chi_x2(v128_t t0, v128_t t1, v128_t t2) noexcept {
+    return wasm_v128_xor(t0, wasm_v128_andnot(t2, t1));
+}
+
+[[gnu::noinline]] void keccak_f1600x2(v128_t st[25]) noexcept {
+    v128_t a00 = st[0],  a01 = st[1],  a02 = st[2],  a03 = st[3],  a04 = st[4];
+    v128_t a10 = st[5],  a11 = st[6],  a12 = st[7],  a13 = st[8],  a14 = st[9];
+    v128_t a20 = st[10], a21 = st[11], a22 = st[12], a23 = st[13], a24 = st[14];
+    v128_t a30 = st[15], a31 = st[16], a32 = st[17], a33 = st[18], a34 = st[19];
+    v128_t a40 = st[20], a41 = st[21], a42 = st[22], a43 = st[23], a44 = st[24];
+    v128_t b00, b01, b02, b03, b04, b10, b11, b12, b13, b14;
+    v128_t b20, b21, b22, b23, b24, b30, b31, b32, b33, b34;
+    v128_t b40, b41, b42, b43, b44;
+
+#define KECCAK_X2_R1(A, B, RC)                                                  \
+    do {                                                                        \
+        const v128_t c0 = xor5x2(A##00, A##10, A##20, A##30, A##40);            \
+        const v128_t c1 = xor5x2(A##01, A##11, A##21, A##31, A##41);            \
+        const v128_t c2 = xor5x2(A##02, A##12, A##22, A##32, A##42);            \
+        const v128_t c3 = xor5x2(A##03, A##13, A##23, A##33, A##43);            \
+        const v128_t c4 = xor5x2(A##04, A##14, A##24, A##34, A##44);            \
+        const v128_t d0 = wasm_v128_xor(c4, rotl64x2(c1, 1));                   \
+        const v128_t d1 = wasm_v128_xor(c0, rotl64x2(c2, 1));                   \
+        const v128_t d2 = wasm_v128_xor(c1, rotl64x2(c3, 1));                   \
+        const v128_t d3 = wasm_v128_xor(c2, rotl64x2(c4, 1));                   \
+        const v128_t d4 = wasm_v128_xor(c3, rotl64x2(c0, 1));                   \
+        v128_t t0, t1, t2, t3, t4;                                              \
+        t0 = wasm_v128_xor(A##00, d0);                                          \
+        t1 = rotl64x2(wasm_v128_xor(A##11, d1), 44);                            \
+        t2 = rotl64x2(wasm_v128_xor(A##22, d2), 43);                            \
+        t3 = rotl64x2(wasm_v128_xor(A##33, d3), 21);                            \
+        t4 = rotl64x2(wasm_v128_xor(A##44, d4), 14);                            \
+        B##00 = wasm_v128_xor(chi_x2(t0, t1, t2), wasm_i64x2_splat(static_cast<i64>(RC))); \
+        B##01 = chi_x2(t1, t2, t3);                                             \
+        B##02 = chi_x2(t2, t3, t4);                                             \
+        B##03 = chi_x2(t3, t4, t0);                                             \
+        B##04 = chi_x2(t4, t0, t1);                                             \
+        t0 = rotl64x2(wasm_v128_xor(A##03, d3), 28);                            \
+        t1 = rotl64x2(wasm_v128_xor(A##14, d4), 20);                            \
+        t2 = rotl64x2(wasm_v128_xor(A##20, d0), 3);                             \
+        t3 = rotl64x2(wasm_v128_xor(A##31, d1), 45);                            \
+        t4 = rotl64x2(wasm_v128_xor(A##42, d2), 61);                            \
+        B##10 = chi_x2(t0, t1, t2);                                             \
+        B##11 = chi_x2(t1, t2, t3);                                             \
+        B##12 = chi_x2(t2, t3, t4);                                             \
+        B##13 = chi_x2(t3, t4, t0);                                             \
+        B##14 = chi_x2(t4, t0, t1);                                             \
+        t0 = rotl64x2(wasm_v128_xor(A##01, d1), 1);                             \
+        t1 = rotl64x2(wasm_v128_xor(A##12, d2), 6);                             \
+        t2 = rotl64x2(wasm_v128_xor(A##23, d3), 25);                            \
+        t3 = rotl64x2(wasm_v128_xor(A##34, d4), 8);                             \
+        t4 = rotl64x2(wasm_v128_xor(A##40, d0), 18);                            \
+        B##20 = chi_x2(t0, t1, t2);                                             \
+        B##21 = chi_x2(t1, t2, t3);                                             \
+        B##22 = chi_x2(t2, t3, t4);                                             \
+        B##23 = chi_x2(t3, t4, t0);                                             \
+        B##24 = chi_x2(t4, t0, t1);                                             \
+        t0 = rotl64x2(wasm_v128_xor(A##04, d4), 27);                            \
+        t1 = rotl64x2(wasm_v128_xor(A##10, d0), 36);                            \
+        t2 = rotl64x2(wasm_v128_xor(A##21, d1), 10);                            \
+        t3 = rotl64x2(wasm_v128_xor(A##32, d2), 15);                            \
+        t4 = rotl64x2(wasm_v128_xor(A##43, d3), 56);                            \
+        B##30 = chi_x2(t0, t1, t2);                                             \
+        B##31 = chi_x2(t1, t2, t3);                                             \
+        B##32 = chi_x2(t2, t3, t4);                                             \
+        B##33 = chi_x2(t3, t4, t0);                                             \
+        B##34 = chi_x2(t4, t0, t1);                                             \
+        t0 = rotl64x2(wasm_v128_xor(A##02, d2), 62);                            \
+        t1 = rotl64x2(wasm_v128_xor(A##13, d3), 55);                            \
+        t2 = rotl64x2(wasm_v128_xor(A##24, d4), 39);                            \
+        t3 = rotl64x2(wasm_v128_xor(A##30, d0), 41);                            \
+        t4 = rotl64x2(wasm_v128_xor(A##41, d1), 2);                             \
+        B##40 = chi_x2(t0, t1, t2);                                             \
+        B##41 = chi_x2(t1, t2, t3);                                             \
+        B##42 = chi_x2(t2, t3, t4);                                             \
+        B##43 = chi_x2(t3, t4, t0);                                             \
+        B##44 = chi_x2(t4, t0, t1);                                             \
+    } while (0)
+
+    #pragma clang loop unroll(disable)
+    for (int r = 0; r < 24; r += 2) {
+        KECCAK_X2_R1(a, b, kKeccakRc[r]);
+        KECCAK_X2_R1(b, a, kKeccakRc[r + 1]);
+    }
+#undef KECCAK_X2_R1
+
+    st[0]  = a00; st[1]  = a01; st[2]  = a02; st[3]  = a03; st[4]  = a04;
+    st[5]  = a10; st[6]  = a11; st[7]  = a12; st[8]  = a13; st[9]  = a14;
+    st[10] = a20; st[11] = a21; st[12] = a22; st[13] = a23; st[14] = a24;
+    st[15] = a30; st[16] = a31; st[17] = a32; st[18] = a33; st[19] = a34;
+    st[20] = a40; st[21] = a41; st[22] = a42; st[23] = a43; st[24] = a44;
 }
 
 struct KeccakSponge {
@@ -162,7 +321,7 @@ struct KeccakSponge {
     bool finalized;
 
     void init(usize rate_bytes, u8 dom = 0x1Fu) noexcept {
-        memset(state, 0, sizeof(state));
+        __builtin_memset(state, 0, sizeof(state));
         rate = rate_bytes;
         pos = 0;
         domain_sep = dom;
@@ -223,7 +382,7 @@ struct KeccakSponge {
             const usize rem_rate = rate - pos;
             const usize rem_out = len - off;
             const usize take = rem_rate < rem_out ? rem_rate : rem_out;
-            memcpy(out + off, sb + pos, take);
+            __builtin_memcpy(out + off, sb + pos, take);
             pos += take;
             off += take;
         }
@@ -239,7 +398,7 @@ void shake256(const u8* in, usize in_len, u8* out, usize out_len) noexcept {
 }
 
 // =============================================================================
-// 2. FIPS 204: ML-DSA-65 (NIST Level-3 Digital Signature Algorithm)
+// 2. FIPS 204: ML-DSA-65 (Wasm SIMD128 4-lane NTT/Montgomery + 2x Keccak)
 // =============================================================================
 constexpr i32   kDsaQ      = 8380417;
 constexpr u32   kDsaQInv   = 58728449u;
@@ -254,7 +413,7 @@ constexpr i32   kDsaGamma2 = 261888;
 constexpr usize kDsaOmega  = 55;
 constexpr usize kDsaCTilde = 48;
 
-constexpr usize kMlDsa65PkBytes  = 1952;
+constexpr usize kMlDsa65PkBytes = 1952;
 
 consteval int bitrev8(int x) noexcept {
     int r = 0;
@@ -272,7 +431,7 @@ consteval i64 dsa_powmod(i64 a, int e, i64 m) noexcept {
     return r;
 }
 
-struct DsaZetas {
+struct alignas(16) DsaZetas {
     i32 z[256];
 };
 
@@ -288,9 +447,29 @@ consteval DsaZetas build_dsa_zetas() noexcept {
 
 constexpr DsaZetas kDsaZetas = build_dsa_zetas();
 
-inline i32 dsa_mont_reduce(i64 a) noexcept {
-    const i32 t = static_cast<i32>(static_cast<u32>(a) * kDsaQInv);
-    return static_cast<i32>((a - static_cast<i64>(t) * kDsaQ) >> 32);
+inline v128_t dsa_mont_mul_4x(v128_t a, v128_t b) noexcept {
+    const v128_t vq = wasm_i32x4_const_splat(kDsaQ);
+    const v128_t vqinv = wasm_i32x4_const_splat(static_cast<i32>(kDsaQInv));
+    const v128_t plo = wasm_i64x2_extmul_low_i32x4(a, b);
+    const v128_t phi = wasm_i64x2_extmul_high_i32x4(a, b);
+    const v128_t t = wasm_i32x4_mul(wasm_i32x4_mul(a, b), vqinv);
+    const v128_t rlo = wasm_i64x2_sub(plo, wasm_i64x2_extmul_low_i32x4(t, vq));
+    const v128_t rhi = wasm_i64x2_sub(phi, wasm_i64x2_extmul_high_i32x4(t, vq));
+    return wasm_i32x4_shuffle(rlo, rhi, 1, 3, 5, 7);
+}
+
+inline v128_t dsa_reduce32_4x(v128_t a) noexcept {
+    const v128_t t = wasm_i32x4_shr(wasm_i32x4_add(a, wasm_i32x4_const_splat(1 << 22)), 23);
+    return wasm_i32x4_sub(a, wasm_i32x4_mul(t, wasm_i32x4_const_splat(kDsaQ)));
+}
+
+inline v128_t dsa_freeze_4x(v128_t a) noexcept {
+    const v128_t vq = wasm_i32x4_const_splat(kDsaQ);
+    v128_t r = dsa_reduce32_4x(a);
+    r = wasm_i32x4_add(r, wasm_v128_and(wasm_i32x4_shr(r, 31), vq));
+    r = wasm_i32x4_sub(r, vq);
+    r = wasm_i32x4_add(r, wasm_v128_and(wasm_i32x4_shr(r, 31), vq));
+    return r;
 }
 
 inline i32 dsa_reduce32(i32 a) noexcept {
@@ -306,46 +485,151 @@ inline i32 dsa_freeze(i32 a) noexcept {
     return r;
 }
 
-void dsa_poly_ntt(i32 a[256]) noexcept {
+[[gnu::noinline]] void dsa_poly_ntt(i32 a[256]) noexcept {
     usize k = 0;
-    for (usize len = 128; len >= 1; len >>= 1) {
+    for (usize len = 128; len >= 4; len >>= 1) {
         for (usize start = 0; start < 256; start += 2 * len) {
-            const i32 z = kDsaZetas.z[++k];
-            for (usize j = start; j < start + len; ++j) {
-                const i32 t = dsa_mont_reduce(static_cast<i64>(z) * a[j + len]);
-                a[j + len] = a[j] - t;
-                a[j] = a[j] + t;
+            const v128_t vz = wasm_i32x4_splat(kDsaZetas.z[++k]);
+            for (usize j = start; j < start + len; j += 4) {
+                const v128_t va = wasm_v128_load(a + j);
+                const v128_t vb = wasm_v128_load(a + j + len);
+                const v128_t t = dsa_mont_mul_4x(vz, vb);
+                wasm_v128_store(a + j + len, wasm_i32x4_sub(va, t));
+                wasm_v128_store(a + j, wasm_i32x4_add(va, t));
             }
         }
     }
+    // Stage len = 2 (process 8 elements = 2 butterflies of width 2 per step)
+    for (usize start = 0; start < 256; start += 8) {
+        const i32 z0 = kDsaZetas.z[++k];
+        const i32 z1 = kDsaZetas.z[++k];
+        const v128_t vz = wasm_i32x4_make(z0, z0, z1, z1);
+        const v128_t v0 = wasm_v128_load(a + start);
+        const v128_t v1 = wasm_v128_load(a + start + 4);
+        const v128_t va = wasm_i32x4_shuffle(v0, v1, 0, 1, 4, 5);
+        const v128_t vb = wasm_i32x4_shuffle(v0, v1, 2, 3, 6, 7);
+        const v128_t t = dsa_mont_mul_4x(vz, vb);
+        const v128_t hi = wasm_i32x4_add(va, t);
+        const v128_t lo = wasm_i32x4_sub(va, t);
+        wasm_v128_store(a + start, wasm_i32x4_shuffle(hi, lo, 0, 1, 4, 5));
+        wasm_v128_store(a + start + 4, wasm_i32x4_shuffle(hi, lo, 2, 3, 6, 7));
+    }
+    // Stage len = 1 (process 8 elements = 4 pairs per step)
+    for (usize start = 0; start < 256; start += 8) {
+        const v128_t vz = wasm_v128_load(kDsaZetas.z + k + 1);
+        k += 4;
+        const v128_t v0 = wasm_v128_load(a + start);
+        const v128_t v1 = wasm_v128_load(a + start + 4);
+        const v128_t va = wasm_i32x4_shuffle(v0, v1, 0, 2, 4, 6);
+        const v128_t vb = wasm_i32x4_shuffle(v0, v1, 1, 3, 5, 7);
+        const v128_t t = dsa_mont_mul_4x(vz, vb);
+        const v128_t hi = wasm_i32x4_add(va, t);
+        const v128_t lo = wasm_i32x4_sub(va, t);
+        wasm_v128_store(a + start, wasm_i32x4_shuffle(hi, lo, 0, 4, 1, 5));
+        wasm_v128_store(a + start + 4, wasm_i32x4_shuffle(hi, lo, 2, 6, 3, 7));
+    }
 }
 
-void dsa_poly_invntt(i32 a[256]) noexcept {
+[[gnu::noinline]] void dsa_poly_invntt(i32 a[256]) noexcept {
     usize k = 256;
-    for (usize len = 1; len < 256; len <<= 1) {
+    // Stage len = 1
+    for (usize start = 0; start < 256; start += 8) {
+        k -= 4;
+        const v128_t zraw = wasm_v128_load(kDsaZetas.z + k);
+        const v128_t vz = wasm_i32x4_neg(wasm_i32x4_shuffle(zraw, zraw, 3, 2, 1, 0));
+        const v128_t v0 = wasm_v128_load(a + start);
+        const v128_t v1 = wasm_v128_load(a + start + 4);
+        const v128_t va = wasm_i32x4_shuffle(v0, v1, 0, 2, 4, 6);
+        const v128_t vb = wasm_i32x4_shuffle(v0, v1, 1, 3, 5, 7);
+        const v128_t hi = wasm_i32x4_add(va, vb);
+        const v128_t lo = dsa_mont_mul_4x(vz, wasm_i32x4_sub(va, vb));
+        wasm_v128_store(a + start, wasm_i32x4_shuffle(hi, lo, 0, 4, 1, 5));
+        wasm_v128_store(a + start + 4, wasm_i32x4_shuffle(hi, lo, 2, 6, 3, 7));
+    }
+    // Stage len = 2
+    for (usize start = 0; start < 256; start += 8) {
+        const i32 z0 = -kDsaZetas.z[--k];
+        const i32 z1 = -kDsaZetas.z[--k];
+        const v128_t vz = wasm_i32x4_make(z0, z0, z1, z1);
+        const v128_t v0 = wasm_v128_load(a + start);
+        const v128_t v1 = wasm_v128_load(a + start + 4);
+        const v128_t va = wasm_i32x4_shuffle(v0, v1, 0, 1, 4, 5);
+        const v128_t vb = wasm_i32x4_shuffle(v0, v1, 2, 3, 6, 7);
+        const v128_t hi = wasm_i32x4_add(va, vb);
+        const v128_t lo = dsa_mont_mul_4x(vz, wasm_i32x4_sub(va, vb));
+        wasm_v128_store(a + start, wasm_i32x4_shuffle(hi, lo, 0, 1, 4, 5));
+        wasm_v128_store(a + start + 4, wasm_i32x4_shuffle(hi, lo, 2, 3, 6, 7));
+    }
+    // Stages len = 4, 8, 16, 32, 64
+    for (usize len = 4; len <= 64; len <<= 1) {
         for (usize start = 0; start < 256; start += 2 * len) {
-            const i32 z = -kDsaZetas.z[--k];
-            for (usize j = start; j < start + len; ++j) {
-                const i32 t = a[j];
-                a[j] = t + a[j + len];
-                a[j + len] = dsa_mont_reduce(static_cast<i64>(z) * (t - a[j + len]));
+            const v128_t vz = wasm_i32x4_splat(-kDsaZetas.z[--k]);
+            for (usize j = start; j < start + len; j += 4) {
+                const v128_t va = wasm_v128_load(a + j);
+                const v128_t vb = wasm_v128_load(a + j + len);
+                wasm_v128_store(a + j, wasm_i32x4_add(va, vb));
+                wasm_v128_store(a + j + len, dsa_mont_mul_4x(vz, wasm_i32x4_sub(va, vb)));
             }
         }
     }
-    for (int i = 0; i < 256; ++i) {
-        a[i] = dsa_mont_reduce(static_cast<i64>(kDsaMontF) * a[i]);
+    // Stage len = 128 fused with final MontF scaling (saves 1 full pass over 256 coeffs)
+    const v128_t vz = wasm_i32x4_splat(-kDsaZetas.z[--k]);
+    const v128_t vf = wasm_i32x4_const_splat(kDsaMontF);
+    for (usize j = 0; j < 128; j += 4) {
+        const v128_t va = wasm_v128_load(a + j);
+        const v128_t vb = wasm_v128_load(a + j + 128);
+        wasm_v128_store(a + j, dsa_mont_mul_4x(vf, wasm_i32x4_add(va, vb)));
+        wasm_v128_store(a + j + 128, dsa_mont_mul_4x(vf, dsa_mont_mul_4x(vz, wasm_i32x4_sub(va, vb))));
     }
 }
 
-void dsa_poly_pointwise_acc(i32 r[256], const i32 a[256], const i32 b[256], bool acc) noexcept {
-    for (int i = 0; i < 256; ++i) {
-        const i32 prod = dsa_mont_reduce(static_cast<i64>(a[i]) * b[i]);
-        r[i] = acc ? (r[i] + prod) : prod;
+void dsa_poly_pointwise(i32 r[256], const i32 a[256], const i32 b[256]) noexcept {
+    for (usize i = 0; i < 256; i += 4) {
+        wasm_v128_store(r + i, dsa_mont_mul_4x(wasm_v128_load(a + i), wasm_v128_load(b + i)));
+    }
+}
+
+// Fused 5-way dot product + reduce32 in a single memory pass!
+void dsa_poly_dot5_reduce(i32 r[256], const i32 a[5][256], const i32 b[5][256]) noexcept {
+    for (usize i = 0; i < 256; i += 4) {
+        v128_t acc = dsa_mont_mul_4x(wasm_v128_load(a[0] + i), wasm_v128_load(b[0] + i));
+        acc = wasm_i32x4_add(acc, dsa_mont_mul_4x(wasm_v128_load(a[1] + i), wasm_v128_load(b[1] + i)));
+        acc = wasm_i32x4_add(acc, dsa_mont_mul_4x(wasm_v128_load(a[2] + i), wasm_v128_load(b[2] + i)));
+        acc = wasm_i32x4_add(acc, dsa_mont_mul_4x(wasm_v128_load(a[3] + i), wasm_v128_load(b[3] + i)));
+        acc = wasm_i32x4_add(acc, dsa_mont_mul_4x(wasm_v128_load(a[4] + i), wasm_v128_load(b[4] + i)));
+        wasm_v128_store(r + i, dsa_reduce32_4x(acc));
+    }
+}
+
+// Fused verify row: r = reduce32(dot5(a, z) - c * t1_2d) in a single memory pass!
+void dsa_poly_verify_row(i32 r[256], const i32 a[5][256], const i32 z[5][256], const i32 c[256], const i32 t1_2d[256]) noexcept {
+    for (usize i = 0; i < 256; i += 4) {
+        v128_t acc = dsa_mont_mul_4x(wasm_v128_load(a[0] + i), wasm_v128_load(z[0] + i));
+        acc = wasm_i32x4_add(acc, dsa_mont_mul_4x(wasm_v128_load(a[1] + i), wasm_v128_load(z[1] + i)));
+        acc = wasm_i32x4_add(acc, dsa_mont_mul_4x(wasm_v128_load(a[2] + i), wasm_v128_load(z[2] + i)));
+        acc = wasm_i32x4_add(acc, dsa_mont_mul_4x(wasm_v128_load(a[3] + i), wasm_v128_load(z[3] + i)));
+        acc = wasm_i32x4_add(acc, dsa_mont_mul_4x(wasm_v128_load(a[4] + i), wasm_v128_load(z[4] + i)));
+        const v128_t ct1 = dsa_mont_mul_4x(wasm_v128_load(c + i), wasm_v128_load(t1_2d + i));
+        wasm_v128_store(r + i, dsa_reduce32_4x(wasm_i32x4_sub(acc, ct1)));
     }
 }
 
 void dsa_poly_reduce(i32 a[256]) noexcept {
-    for (int i = 0; i < 256; ++i) a[i] = dsa_reduce32(a[i]);
+    for (usize i = 0; i < 256; i += 4) {
+        wasm_v128_store(a + i, dsa_reduce32_4x(wasm_v128_load(a + i)));
+    }
+}
+
+void dsa_poly_add_reduce(i32 dst[256], const i32 a[256], const i32 b[256]) noexcept {
+    for (usize i = 0; i < 256; i += 4) {
+        wasm_v128_store(dst + i, dsa_reduce32_4x(wasm_i32x4_add(wasm_v128_load(a + i), wasm_v128_load(b + i))));
+    }
+}
+
+void dsa_poly_sub_reduce(i32 dst[256], const i32 a[256], const i32 b[256]) noexcept {
+    for (usize i = 0; i < 256; i += 4) {
+        wasm_v128_store(dst + i, dsa_reduce32_4x(wasm_i32x4_sub(wasm_v128_load(a + i), wasm_v128_load(b + i))));
+    }
 }
 
 inline void dsa_power2round(i32 a_canon, i32& a1, i32& a0) noexcept {
@@ -353,37 +637,87 @@ inline void dsa_power2round(i32 a_canon, i32& a1, i32& a0) noexcept {
     a0 = a_canon - (a1 << 13);
 }
 
-inline void dsa_decompose(i32 a_canon, i32& a1, i32& a0) noexcept {
-    i32 h = (a_canon + 127) >> 7;
-    h = (h * 1025 + (1 << 21)) >> 22;
-    h &= 15;
-    i32 lo = a_canon - h * (2 * kDsaGamma2);
-    lo -= (((kDsaQ - 1) / 2 - lo) >> 31) & kDsaQ;
-    a1 = h;
-    a0 = lo;
+void dsa_poly_decompose_pack_w1(const i32 w[256], i32 w1[256], i32 w0[256], u8 out128[128]) noexcept {
+    const v128_t v127 = wasm_i32x4_const_splat(127);
+    const v128_t v1025 = wasm_i32x4_const_splat(1025);
+    const v128_t v1shl21 = wasm_i32x4_const_splat(1 << 21);
+    const v128_t v15 = wasm_i32x4_const_splat(15);
+    const v128_t v2g2 = wasm_i32x4_const_splat(2 * kDsaGamma2);
+    const v128_t vqhalf = wasm_i32x4_const_splat((kDsaQ - 1) / 2);
+    const v128_t vq = wasm_i32x4_const_splat(kDsaQ);
+
+    for (usize i = 0; i < 256; i += 4) {
+        const v128_t a_canon = dsa_freeze_4x(wasm_v128_load(w + i));
+        v128_t h = wasm_i32x4_shr(wasm_i32x4_add(a_canon, v127), 7);
+        h = wasm_i32x4_shr(wasm_i32x4_add(wasm_i32x4_mul(h, v1025), v1shl21), 22);
+        h = wasm_v128_and(h, v15);
+        v128_t lo = wasm_i32x4_sub(a_canon, wasm_i32x4_mul(h, v2g2));
+        lo = wasm_i32x4_sub(lo, wasm_v128_and(wasm_i32x4_shr(wasm_i32x4_sub(vqhalf, lo), 31), vq));
+        wasm_v128_store(w1 + i, h);
+        wasm_v128_store(w0 + i, lo);
+        const i32 h0 = wasm_i32x4_extract_lane(h, 0);
+        const i32 h1 = wasm_i32x4_extract_lane(h, 1);
+        const i32 h2 = wasm_i32x4_extract_lane(h, 2);
+        const i32 h3 = wasm_i32x4_extract_lane(h, 3);
+        out128[(i >> 1) + 0] = static_cast<u8>((h0 & 0x0F) | ((h1 & 0x0F) << 4));
+        out128[(i >> 1) + 1] = static_cast<u8>((h2 & 0x0F) | ((h3 & 0x0F) << 4));
+    }
 }
 
-inline i32 dsa_use_hint(i32 a_canon, u8 hint) noexcept {
-    i32 a1 = 0, a0 = 0;
-    dsa_decompose(a_canon, a1, a0);
-    if (hint == 0) return a1;
-    if (a0 > 0) return (a1 + 1) & 15;
-    return (a1 - 1) & 15;
+void dsa_poly_use_hint_pack_w1(const i32 w[256], const u8 hint[256], u8 out128[128]) noexcept {
+    const v128_t v127 = wasm_i32x4_const_splat(127);
+    const v128_t v1025 = wasm_i32x4_const_splat(1025);
+    const v128_t v1shl21 = wasm_i32x4_const_splat(1 << 21);
+    const v128_t v15 = wasm_i32x4_const_splat(15);
+    const v128_t v2g2 = wasm_i32x4_const_splat(2 * kDsaGamma2);
+    const v128_t vqhalf = wasm_i32x4_const_splat((kDsaQ - 1) / 2);
+    const v128_t vq = wasm_i32x4_const_splat(kDsaQ);
+    const v128_t vzero = wasm_i32x4_const_splat(0);
+    const v128_t vone = wasm_i32x4_const_splat(1);
+    const v128_t vm1 = wasm_i32x4_const_splat(-1);
+
+    for (usize i = 0; i < 256; i += 4) {
+        const v128_t a_canon = dsa_freeze_4x(wasm_v128_load(w + i));
+        v128_t h = wasm_i32x4_shr(wasm_i32x4_add(a_canon, v127), 7);
+        h = wasm_i32x4_shr(wasm_i32x4_add(wasm_i32x4_mul(h, v1025), v1shl21), 22);
+        h = wasm_v128_and(h, v15);
+        v128_t lo = wasm_i32x4_sub(a_canon, wasm_i32x4_mul(h, v2g2));
+        lo = wasm_i32x4_sub(lo, wasm_v128_and(wasm_i32x4_shr(wasm_i32x4_sub(vqhalf, lo), 31), vq));
+
+        const v128_t vh = wasm_i32x4_make(hint[i], hint[i + 1], hint[i + 2], hint[i + 3]);
+        const v128_t hmask = wasm_i32x4_ne(vh, vzero);
+        const v128_t delta = wasm_v128_bitselect(vone, vm1, wasm_i32x4_gt(lo, vzero));
+        const v128_t adj = wasm_v128_and(wasm_i32x4_add(h, wasm_v128_and(delta, hmask)), v15);
+
+        const i32 r0 = wasm_i32x4_extract_lane(adj, 0);
+        const i32 r1 = wasm_i32x4_extract_lane(adj, 1);
+        const i32 r2 = wasm_i32x4_extract_lane(adj, 2);
+        const i32 r3 = wasm_i32x4_extract_lane(adj, 3);
+        out128[(i >> 1) + 0] = static_cast<u8>((r0 & 0x0F) | ((r1 & 0x0F) << 4));
+        out128[(i >> 1) + 1] = static_cast<u8>((r2 & 0x0F) | ((r3 & 0x0F) << 4));
+    }
 }
 
 bool dsa_poly_chknorm(const i32 a[256], i32 bound) noexcept {
     if (bound > (kDsaQ - 1) / 8) return true;
-    u32 bad = 0;
-    for (int i = 0; i < 256; ++i) {
-        i32 t = a[i] >> 31;
-        t = a[i] - (t & (2 * a[i]));
-        bad |= ct_ge_u32(static_cast<u32>(t), static_cast<u32>(bound));
+    const v128_t vbound = wasm_i32x4_splat(bound);
+    v128_t bad = wasm_i32x4_const_splat(0);
+    for (usize i = 0; i < 256; i += 4) {
+        const v128_t v = wasm_i32x4_abs(wasm_v128_load(a + i));
+        bad = wasm_v128_or(bad, wasm_u32x4_ge(v, vbound));
     }
-    return bad != 0u;
+    return wasm_v128_any_true(bad);
 }
 
 usize dsa_rej_uniform(i32* dst, usize filled, const u8* buf, usize len) noexcept {
     usize pos = 0;
+    while (filled < 256 && pos + 4 <= len) {
+        u32 w;
+        __builtin_memcpy(&w, buf + pos, 4);
+        const u32 t = w & 0x7FFFFFu;
+        pos += 3;
+        if (t < static_cast<u32>(kDsaQ)) dst[filled++] = static_cast<i32>(t);
+    }
     while (filled < 256 && pos + 3 <= len) {
         const u32 t = static_cast<u32>(buf[pos]) |
                       (static_cast<u32>(buf[pos + 1]) << 8) |
@@ -394,27 +728,52 @@ usize dsa_rej_uniform(i32* dst, usize filled, const u8* buf, usize len) noexcept
     return filled;
 }
 
+// 2-way SIMD128 SHAKE128 squeeze for ExpandA (30 polys = 15 pairs!)
 void dsa_expand_matrix_a(const u8 rho[32], i32 a_hat[6][5][256]) noexcept {
-    u8 seed[34];
-    memcpy(seed, rho, 32);
-    u8 blk[168];
-    for (u8 r = 0; r < kDsaK; ++r) {
-        for (u8 s = 0; s < kDsaL; ++s) {
-            seed[32] = s;
-            seed[33] = r;
-            KeccakSponge sp;
-            sp.init(168, 0x1Fu);
-            sp.absorb(seed, 34);
-            usize ctr = 0;
-            while (ctr < 256) {
-                sp.squeeze(blk, 168);
-                ctr = dsa_rej_uniform(a_hat[r][s], ctr, blk, 168);
+    u64 rho_w[4];
+    for (int w = 0; w < 4; ++w) rho_w[w] = read_u64_le(rho + w * 8);
+
+    v128_t st[25];
+    u8 blk0[168];
+    u8 blk1[168];
+
+    // 30 entries indexed 0..29 (r = idx / 5, s = idx % 5), processed 2 at a time!
+    for (usize idx = 0; idx < kDsaK * kDsaL; idx += 2) {
+        const usize r0 = idx / kDsaL, s0 = idx % kDsaL;
+        const usize r1 = (idx + 1) / kDsaL, s1 = (idx + 1) % kDsaL;
+
+        for (int w = 0; w < 4; ++w) st[w] = wasm_i64x2_splat(static_cast<i64>(rho_w[w]));
+        const u64 tail0 = static_cast<u64>(s0) | (static_cast<u64>(r0) << 8) | (0x1FULL << 16);
+        const u64 tail1 = static_cast<u64>(s1) | (static_cast<u64>(r1) << 8) | (0x1FULL << 16);
+        st[4] = wasm_i64x2_make(static_cast<i64>(tail0), static_cast<i64>(tail1));
+        for (int w = 5; w < 25; ++w) st[w] = wasm_i64x2_const_splat(0);
+        // rate = 168 bytes -> byte 167 is high byte of word 20 (bit 63)
+        st[20] = wasm_i64x2_const_splat(static_cast<i64>(0x8000000000000000ULL));
+
+        i32* dst0 = a_hat[r0][s0];
+        i32* dst1 = a_hat[r1][s1];
+        usize ctr0 = 0, ctr1 = 0;
+        while (ctr0 < 256 || ctr1 < 256) {
+            keccak_f1600x2(st);
+            if (ctr0 < 256) {
+                for (int w = 0; w < 21; ++w) {
+                    const u64 v = static_cast<u64>(wasm_i64x2_extract_lane(st[w], 0));
+                    __builtin_memcpy(blk0 + w * 8, &v, 8);
+                }
+                ctr0 = dsa_rej_uniform(dst0, ctr0, blk0, 168);
             }
-            sp.wipe();
+            if (ctr1 < 256) {
+                for (int w = 0; w < 21; ++w) {
+                    const u64 v = static_cast<u64>(wasm_i64x2_extract_lane(st[w], 1));
+                    __builtin_memcpy(blk1 + w * 8, &v, 8);
+                }
+                ctr1 = dsa_rej_uniform(dst1, ctr1, blk1, 168);
+            }
         }
     }
-    secure_zero(seed, sizeof(seed));
-    secure_zero(blk, sizeof(blk));
+    secure_zero(st, sizeof(st));
+    secure_zero(blk0, sizeof(blk0));
+    secure_zero(blk1, sizeof(blk1));
 }
 
 usize dsa_rej_eta4(i32* dst, usize filled, const u8* buf, usize len) noexcept {
@@ -427,26 +786,62 @@ usize dsa_rej_eta4(i32* dst, usize filled, const u8* buf, usize len) noexcept {
     return filled;
 }
 
+// 2-way SIMD128 SHAKE256 for ExpandS (11 polys = 5 pairs + 1 single!)
 void dsa_expand_s_eta4(const u8 rho_prime[64], i32 s1[5][256], i32 s2[6][256]) noexcept {
-    u8 seed[66];
-    memcpy(seed, rho_prime, 64);
-    u8 blk[136];
-    for (u16 nonce = 0; nonce < 11; ++nonce) {
-        seed[64] = static_cast<u8>(nonce & 0xFFu);
-        seed[65] = static_cast<u8>(nonce >> 8);
-        KeccakSponge sp;
-        sp.init(136, 0x1Fu);
-        sp.absorb(seed, 66);
-        i32* dst = (nonce < 5) ? s1[nonce] : s2[nonce - 5];
+    u64 rp_w[8];
+    for (int w = 0; w < 8; ++w) rp_w[w] = read_u64_le(rho_prime + w * 8);
+
+    v128_t st[25];
+    u8 blk0[136];
+    u8 blk1[136];
+
+    for (u16 nonce = 0; nonce < 10; nonce += 2) {
+        for (int w = 0; w < 8; ++w) st[w] = wasm_i64x2_splat(static_cast<i64>(rp_w[w]));
+        const u64 t0 = static_cast<u64>(nonce) | (0x1FULL << 16);
+        const u64 t1 = static_cast<u64>(nonce + 1u) | (0x1FULL << 16);
+        st[8] = wasm_i64x2_make(static_cast<i64>(t0), static_cast<i64>(t1));
+        for (int w = 9; w < 25; ++w) st[w] = wasm_i64x2_const_splat(0);
+        // rate = 136 bytes -> byte 135 is high byte of word 16
+        st[16] = wasm_i64x2_const_splat(static_cast<i64>(0x8000000000000000ULL));
+
+        i32* dst0 = (nonce < 5) ? s1[nonce] : s2[nonce - 5];
+        i32* dst1 = ((nonce + 1) < 5) ? s1[nonce + 1] : s2[nonce + 1 - 5];
+        usize ctr0 = 0, ctr1 = 0;
+        while (ctr0 < 256 || ctr1 < 256) {
+            keccak_f1600x2(st);
+            if (ctr0 < 256) {
+                for (int w = 0; w < 17; ++w) {
+                    const u64 v = static_cast<u64>(wasm_i64x2_extract_lane(st[w], 0));
+                    __builtin_memcpy(blk0 + w * 8, &v, 8);
+                }
+                ctr0 = dsa_rej_eta4(dst0, ctr0, blk0, 136);
+            }
+            if (ctr1 < 256) {
+                for (int w = 0; w < 17; ++w) {
+                    const u64 v = static_cast<u64>(wasm_i64x2_extract_lane(st[w], 1));
+                    __builtin_memcpy(blk1 + w * 8, &v, 8);
+                }
+                ctr1 = dsa_rej_eta4(dst1, ctr1, blk1, 136);
+            }
+        }
+    }
+    // Final 11th polynomial (nonce = 10 -> s2[5])
+    {
+        u64 s10[25]{};
+        for (int w = 0; w < 8; ++w) s10[w] = rp_w[w];
+        s10[8] = 10ULL | (0x1FULL << 16);
+        s10[16] = 0x8000000000000000ULL;
         usize ctr = 0;
         while (ctr < 256) {
-            sp.squeeze(blk, 136);
-            ctr = dsa_rej_eta4(dst, ctr, blk, 136);
+            keccak_f1600(s10);
+            ctr = dsa_rej_eta4(s2[5], ctr, reinterpret_cast<const u8*>(s10), 136);
         }
-        sp.wipe();
+        secure_zero(s10, sizeof(s10));
     }
-    secure_zero(seed, sizeof(seed));
-    secure_zero(blk, sizeof(blk));
+    secure_zero(rp_w, sizeof(rp_w));
+    secure_zero(st, sizeof(st));
+    secure_zero(blk0, sizeof(blk0));
+    secure_zero(blk1, sizeof(blk1));
 }
 
 void dsa_pack_t1(u8* out320, const i32 p[256]) noexcept {
@@ -536,38 +931,74 @@ void dsa_pack_z20(u8* out640, const i32 p[256]) noexcept {
 }
 
 void dsa_unpack_z20(i32 p[256], const u8* in640) noexcept {
-    for (usize i = 0; i < 128; ++i) {
-        const u8* s = in640 + 5 * i;
-        const u32 t0 = (static_cast<u32>(s[0]) | (static_cast<u32>(s[1]) << 8) | (static_cast<u32>(s[2]) << 16)) & 0xFFFFFu;
-        const u32 t1 = ((static_cast<u32>(s[2]) >> 4) | (static_cast<u32>(s[3]) << 4) | (static_cast<u32>(s[4]) << 12)) & 0xFFFFFu;
-        p[2 * i + 0] = kDsaGamma1 - static_cast<i32>(t0);
-        p[2 * i + 1] = kDsaGamma1 - static_cast<i32>(t1);
+    for (usize i = 0; i < 127; ++i) {
+        const u64 w = read_u64_le(in640 + 5 * i);
+        p[2 * i + 0] = kDsaGamma1 - static_cast<i32>(w & 0xFFFFFu);
+        p[2 * i + 1] = kDsaGamma1 - static_cast<i32>((w >> 20) & 0xFFFFFu);
     }
+    const u8* s = in640 + 5 * 127;
+    const u32 t0 = (static_cast<u32>(s[0]) | (static_cast<u32>(s[1]) << 8) | (static_cast<u32>(s[2]) << 16)) & 0xFFFFFu;
+    const u32 t1 = ((static_cast<u32>(s[2]) >> 4) | (static_cast<u32>(s[3]) << 4) | (static_cast<u32>(s[4]) << 12)) & 0xFFFFFu;
+    p[254] = kDsaGamma1 - static_cast<i32>(t0);
+    p[255] = kDsaGamma1 - static_cast<i32>(t1);
 }
 
-void dsa_pack_w1(u8* out128, const i32 p[256]) noexcept {
-    for (usize i = 0; i < 128; ++i) {
-        out128[i] = static_cast<u8>((p[2 * i + 0] & 0x0F) | ((p[2 * i + 1] & 0x0F) << 4));
-    }
-}
-
+// 2-way SIMD128 SHAKE256 for ExpandMask (5 mask polys = 2 pairs + 1 single per signing attempt!)
 void dsa_expand_mask_l5(const u8 rho_pp[64], u16 kappa, i32 y[5][256]) noexcept {
-    u8 seed[66];
-    memcpy(seed, rho_pp, 64);
-    u8 buf[640];
-    for (usize j = 0; j < kDsaL; ++j) {
-        const u16 n = static_cast<u16>(kappa + j);
-        seed[64] = static_cast<u8>(n & 0xFFu);
-        seed[65] = static_cast<u8>(n >> 8);
-        shake256(seed, 66, buf, 640);
-        dsa_unpack_z20(y[j], buf);
+    u64 rp_w[8];
+    for (int w = 0; w < 8; ++w) rp_w[w] = read_u64_le(rho_pp + w * 8);
+
+    v128_t st[25];
+    u8 buf0[680]; // 5 * 136 = 680 >= 640
+    u8 buf1[680];
+
+    for (usize j = 0; j < 4; j += 2) {
+        for (int w = 0; w < 8; ++w) st[w] = wasm_i64x2_splat(static_cast<i64>(rp_w[w]));
+        const u16 n0 = static_cast<u16>(kappa + j);
+        const u16 n1 = static_cast<u16>(kappa + j + 1);
+        const u64 t0 = static_cast<u64>(n0) | (0x1FULL << 16);
+        const u64 t1 = static_cast<u64>(n1) | (0x1FULL << 16);
+        st[8] = wasm_i64x2_make(static_cast<i64>(t0), static_cast<i64>(t1));
+        for (int w = 9; w < 25; ++w) st[w] = wasm_i64x2_const_splat(0);
+        st[16] = wasm_i64x2_const_splat(static_cast<i64>(0x8000000000000000ULL));
+
+        for (usize blk = 0; blk < 5; ++blk) {
+            keccak_f1600x2(st);
+            const usize out_off = blk * 136;
+            const int words = (blk == 4) ? 12 : 17; // 4*136 = 544, need 96 more bytes = 12 words
+            for (int w = 0; w < words; ++w) {
+                const u64 v0 = static_cast<u64>(wasm_i64x2_extract_lane(st[w], 0));
+                const u64 v1 = static_cast<u64>(wasm_i64x2_extract_lane(st[w], 1));
+                __builtin_memcpy(buf0 + out_off + w * 8, &v0, 8);
+                __builtin_memcpy(buf1 + out_off + w * 8, &v1, 8);
+            }
+        }
+        dsa_unpack_z20(y[j], buf0);
+        dsa_unpack_z20(y[j + 1], buf1);
     }
-    secure_zero(seed, sizeof(seed));
-    secure_zero(buf, sizeof(buf));
+    // Final 5th mask polynomial (j = 4)
+    {
+        u64 s4[25]{};
+        for (int w = 0; w < 8; ++w) s4[w] = rp_w[w];
+        const u16 n4 = static_cast<u16>(kappa + 4);
+        s4[8] = static_cast<u64>(n4) | (0x1FULL << 16);
+        s4[16] = 0x8000000000000000ULL;
+        for (usize blk = 0; blk < 5; ++blk) {
+            keccak_f1600(s4);
+            const usize take = (blk == 4) ? 96 : 136;
+            __builtin_memcpy(buf0 + blk * 136, reinterpret_cast<const u8*>(s4), take);
+        }
+        dsa_unpack_z20(y[4], buf0);
+        secure_zero(s4, sizeof(s4));
+    }
+    secure_zero(rp_w, sizeof(rp_w));
+    secure_zero(st, sizeof(st));
+    secure_zero(buf0, sizeof(buf0));
+    secure_zero(buf1, sizeof(buf1));
 }
 
 void dsa_sample_in_ball(i32 c[256], const u8 c_tilde[kDsaCTilde]) noexcept {
-    memset(c, 0, 256 * sizeof(i32));
+    __builtin_memset(c, 0, 256 * sizeof(i32));
     KeccakSponge sp;
     sp.init(136, 0x1Fu);
     sp.absorb(c_tilde, kDsaCTilde);
@@ -613,12 +1044,12 @@ void dsa_compute_mu(
 }
 
 void dsa_pack_sig(u8* out, const u8 c_tilde[kDsaCTilde], const i32 z[5][256], const u8 h[6][256]) noexcept {
-    memcpy(out, c_tilde, kDsaCTilde);
+    __builtin_memcpy(out, c_tilde, kDsaCTilde);
     for (usize i = 0; i < kDsaL; ++i) {
         dsa_pack_z20(out + kDsaCTilde + i * 640, z[i]);
     }
     u8* hbuf = out + kDsaCTilde + kDsaL * 640;
-    memset(hbuf, 0, kDsaOmega + kDsaK);
+    __builtin_memset(hbuf, 0, kDsaOmega + kDsaK);
     usize k = 0;
     for (usize i = 0; i < kDsaK; ++i) {
         for (usize j = 0; j < 256; ++j) {
@@ -629,12 +1060,12 @@ void dsa_pack_sig(u8* out, const u8 c_tilde[kDsaCTilde], const i32 z[5][256], co
 }
 
 bool dsa_unpack_sig(const u8* sig, u8 c_tilde[kDsaCTilde], i32 z[5][256], u8 h[6][256]) noexcept {
-    memcpy(c_tilde, sig, kDsaCTilde);
+    __builtin_memcpy(c_tilde, sig, kDsaCTilde);
     for (usize i = 0; i < kDsaL; ++i) {
         dsa_unpack_z20(z[i], sig + kDsaCTilde + i * 640);
     }
     const u8* hbuf = sig + kDsaCTilde + kDsaL * 640;
-    memset(h, 0, kDsaK * 256);
+    __builtin_memset(h, 0, kDsaK * 256);
     usize k = 0;
     for (usize i = 0; i < kDsaK; ++i) {
         const usize limit = hbuf[kDsaOmega + i];
@@ -651,26 +1082,26 @@ bool dsa_unpack_sig(const u8* sig, u8 c_tilde[kDsaCTilde], i32 z[5][256], u8 h[6
     return true;
 }
 
-// Static scratchpad in BSS (single-threaded Wasm instance, zero stack bloat, wiped after every secret op!)
-struct DsaWorkspace {
-    i32 a_hat[6][5][256];
-    i32 s1[5][256];
-    i32 s2[6][256];
-    i32 s1_hat[5][256];
-    i32 s2_hat[6][256];
-    i32 t0_hat[6][256];
-    i32 t1_2d_hat[6][256];
-    i32 y[5][256];
-    i32 y_hat[5][256];
-    i32 w[6][256];
-    i32 w1[6][256];
-    i32 w0[6][256];
-    i32 z[5][256];
-    i32 h_poly[6][256];
-    i32 ct0[6][256];
-    i32 c_poly[256];
-    i32 tmp_poly[256];
-    i32 t1_poly[256];
+// Static scratchpad in BSS (single-threaded Wasm instance, 16-byte aligned for SIMD128,
+// wiped via volatile 64-bit secure_zero after every secret op!).
+struct alignas(16) DsaWorkspace {
+    alignas(16) i32 a_hat[6][5][256];
+    alignas(16) i32 s1[5][256];
+    alignas(16) i32 s2[6][256];
+    alignas(16) i32 s1_hat[5][256];
+    alignas(16) i32 s2_hat[6][256];
+    alignas(16) i32 t0_hat[6][256];
+    alignas(16) i32 y[5][256];
+    alignas(16) i32 y_hat[5][256];
+    alignas(16) i32 w[6][256];
+    alignas(16) i32 w1[6][256];
+    alignas(16) i32 w0[6][256];
+    alignas(16) i32 z[5][256];
+    alignas(16) i32 h_poly[6][256];
+    alignas(16) i32 ct0[6][256];
+    alignas(16) i32 c_poly[256];
+    alignas(16) i32 tmp_poly[256];
+    alignas(16) i32 t1_poly[256];
     u8 K[32];
     u8 tr[64];
     u8 pk[kMlDsa65PkBytes];
@@ -683,7 +1114,18 @@ struct DsaWorkspace {
     }
 };
 
+// Public-key-only verification cache (zero secret material ever stored here!).
+// Eliminates 30x SHAKE128 ExpandA + 6x NTT(t1*2^13) + SHAKE256(pk) on repeated verifies.
+struct alignas(16) DsaVerifyKeyCache {
+    alignas(16) i32 a_hat[6][5][256];
+    alignas(16) i32 t1_2d_hat[6][256];
+    u8 tr[64];
+    u8 pk[kMlDsa65PkBytes];
+    bool valid;
+};
+
 DsaWorkspace g_ws;
+DsaVerifyKeyCache g_vfy_cache;
 
 bool dsa_sign_loaded_ws(
     const u8* msg,
@@ -699,9 +1141,9 @@ bool dsa_sign_loaded_ws(
     dsa_compute_mu(g_ws.tr, msg, msg_len, ctx, ctx_len, external_domain_sep, mu);
 
     u8 krm[128];
-    memcpy(krm, g_ws.K, 32);
-    memcpy(krm + 32, rnd, 32);
-    memcpy(krm + 64, mu, 64);
+    __builtin_memcpy(krm, g_ws.K, 32);
+    __builtin_memcpy(krm + 32, rnd, 32);
+    __builtin_memcpy(krm + 64, mu, 64);
     u8 rho_pp[64];
     shake256(krm, 128, rho_pp, 64);
     secure_zero(krm, sizeof(krm));
@@ -712,20 +1154,13 @@ bool dsa_sign_loaded_ws(
         dsa_expand_mask_l5(rho_pp, kappa, g_ws.y);
         kappa = static_cast<u16>(kappa + kDsaL);
 
-        memcpy(g_ws.y_hat, g_ws.y, sizeof(g_ws.y));
+        __builtin_memcpy(g_ws.y_hat, g_ws.y, sizeof(g_ws.y));
         for (usize j = 0; j < kDsaL; ++j) dsa_poly_ntt(g_ws.y_hat[j]);
 
         for (usize i = 0; i < kDsaK; ++i) {
-            dsa_poly_pointwise_acc(g_ws.w[i], g_ws.a_hat[i][0], g_ws.y_hat[0], false);
-            for (usize j = 1; j < kDsaL; ++j) {
-                dsa_poly_pointwise_acc(g_ws.w[i], g_ws.a_hat[i][j], g_ws.y_hat[j], true);
-            }
-            dsa_poly_reduce(g_ws.w[i]);
+            dsa_poly_dot5_reduce(g_ws.w[i], g_ws.a_hat[i], g_ws.y_hat);
             dsa_poly_invntt(g_ws.w[i]);
-            for (int n = 0; n < 256; ++n) {
-                dsa_decompose(dsa_freeze(g_ws.w[i][n]), g_ws.w1[i][n], g_ws.w0[i][n]);
-            }
-            dsa_pack_w1(g_ws.w1_packed + i * 128, g_ws.w1[i]);
+            dsa_poly_decompose_pack_w1(g_ws.w[i], g_ws.w1[i], g_ws.w0[i], g_ws.w1_packed + i * 128);
         }
 
         KeccakSponge ch_xof;
@@ -740,9 +1175,9 @@ bool dsa_sign_loaded_ws(
 
         bool reject = false;
         for (usize j = 0; j < kDsaL; ++j) {
-            dsa_poly_pointwise_acc(g_ws.z[j], g_ws.c_poly, g_ws.s1_hat[j], false);
+            dsa_poly_pointwise(g_ws.z[j], g_ws.c_poly, g_ws.s1_hat[j]);
             dsa_poly_invntt(g_ws.z[j]);
-            for (int n = 0; n < 256; ++n) g_ws.z[j][n] = dsa_reduce32(g_ws.z[j][n] + g_ws.y[j][n]);
+            dsa_poly_add_reduce(g_ws.z[j], g_ws.z[j], g_ws.y[j]);
             if (dsa_poly_chknorm(g_ws.z[j], kDsaGamma1 - kDsaBeta)) {
                 reject = true;
                 break;
@@ -751,9 +1186,9 @@ bool dsa_sign_loaded_ws(
         if (reject) continue;
 
         for (usize i = 0; i < kDsaK; ++i) {
-            dsa_poly_pointwise_acc(g_ws.h_poly[i], g_ws.c_poly, g_ws.s2_hat[i], false);
+            dsa_poly_pointwise(g_ws.h_poly[i], g_ws.c_poly, g_ws.s2_hat[i]);
             dsa_poly_invntt(g_ws.h_poly[i]);
-            for (int n = 0; n < 256; ++n) g_ws.h_poly[i][n] = dsa_reduce32(g_ws.w0[i][n] - g_ws.h_poly[i][n]);
+            dsa_poly_sub_reduce(g_ws.h_poly[i], g_ws.w0[i], g_ws.h_poly[i]);
             if (dsa_poly_chknorm(g_ws.h_poly[i], kDsaGamma2 - kDsaBeta)) {
                 reject = true;
                 break;
@@ -763,7 +1198,7 @@ bool dsa_sign_loaded_ws(
 
         usize hint_weight = 0;
         for (usize i = 0; i < kDsaK; ++i) {
-            dsa_poly_pointwise_acc(g_ws.ct0[i], g_ws.c_poly, g_ws.t0_hat[i], false);
+            dsa_poly_pointwise(g_ws.ct0[i], g_ws.c_poly, g_ws.t0_hat[i]);
             dsa_poly_invntt(g_ws.ct0[i]);
             dsa_poly_reduce(g_ws.ct0[i]);
             if (dsa_poly_chknorm(g_ws.ct0[i], kDsaGamma2)) {
@@ -801,7 +1236,7 @@ bool dsa_sign_loaded_ws(
 
 void dsa_expand_seed_into_ws(const u8 seed32[32], u8* out_pk_opt, u8* out_sk_opt) noexcept {
     u8 xi_dom[34];
-    memcpy(xi_dom, seed32, 32);
+    __builtin_memcpy(xi_dom, seed32, 32);
     xi_dom[32] = static_cast<u8>(kDsaK);
     xi_dom[33] = static_cast<u8>(kDsaL);
     u8 seedbuf[128];
@@ -810,25 +1245,21 @@ void dsa_expand_seed_into_ws(const u8 seed32[32], u8* out_pk_opt, u8* out_sk_opt
 
     u8 rho[32];
     u8 rho_prime[64];
-    memcpy(rho, seedbuf, 32);
-    memcpy(rho_prime, seedbuf + 32, 64);
-    memcpy(g_ws.K, seedbuf + 96, 32);
+    __builtin_memcpy(rho, seedbuf, 32);
+    __builtin_memcpy(rho_prime, seedbuf + 32, 64);
+    __builtin_memcpy(g_ws.K, seedbuf + 96, 32);
     secure_zero(seedbuf, sizeof(seedbuf));
 
     dsa_expand_matrix_a(rho, g_ws.a_hat);
     dsa_expand_s_eta4(rho_prime, g_ws.s1, g_ws.s2);
     secure_zero(rho_prime, sizeof(rho_prime));
 
-    memcpy(g_ws.s1_hat, g_ws.s1, sizeof(g_ws.s1));
+    __builtin_memcpy(g_ws.s1_hat, g_ws.s1, sizeof(g_ws.s1));
     for (usize j = 0; j < kDsaL; ++j) dsa_poly_ntt(g_ws.s1_hat[j]);
 
-    memcpy(g_ws.pk, rho, 32);
+    __builtin_memcpy(g_ws.pk, rho, 32);
     for (usize i = 0; i < kDsaK; ++i) {
-        dsa_poly_pointwise_acc(g_ws.tmp_poly, g_ws.a_hat[i][0], g_ws.s1_hat[0], false);
-        for (usize j = 1; j < kDsaL; ++j) {
-            dsa_poly_pointwise_acc(g_ws.tmp_poly, g_ws.a_hat[i][j], g_ws.s1_hat[j], true);
-        }
-        dsa_poly_reduce(g_ws.tmp_poly);
+        dsa_poly_dot5_reduce(g_ws.tmp_poly, g_ws.a_hat[i], g_ws.s1_hat);
         dsa_poly_invntt(g_ws.tmp_poly);
         for (int n = 0; n < 256; ++n) {
             const i32 canon = dsa_freeze(g_ws.tmp_poly[n] + g_ws.s2[i][n]);
@@ -838,20 +1269,20 @@ void dsa_expand_seed_into_ws(const u8 seed32[32], u8* out_pk_opt, u8* out_sk_opt
     }
 
     shake256(g_ws.pk, kMlDsa65PkBytes, g_ws.tr, 64);
-    if (out_pk_opt != nullptr) memcpy(out_pk_opt, g_ws.pk, kMlDsa65PkBytes);
+    if (out_pk_opt != nullptr) __builtin_memcpy(out_pk_opt, g_ws.pk, kMlDsa65PkBytes);
 
     if (out_sk_opt != nullptr) {
         usize off = 0;
-        memcpy(out_sk_opt + off, rho, 32); off += 32;
-        memcpy(out_sk_opt + off, g_ws.K, 32); off += 32;
-        memcpy(out_sk_opt + off, g_ws.tr, 64); off += 64;
+        __builtin_memcpy(out_sk_opt + off, rho, 32); off += 32;
+        __builtin_memcpy(out_sk_opt + off, g_ws.K, 32); off += 32;
+        __builtin_memcpy(out_sk_opt + off, g_ws.tr, 64); off += 64;
         for (usize j = 0; j < kDsaL; ++j) { dsa_pack_eta4(out_sk_opt + off, g_ws.s1[j]); off += 128; }
         for (usize i = 0; i < kDsaK; ++i) { dsa_pack_eta4(out_sk_opt + off, g_ws.s2[i]); off += 128; }
         for (usize i = 0; i < kDsaK; ++i) { dsa_pack_t0(out_sk_opt + off, g_ws.t0_hat[i]); off += 416; }
     }
 
     // Prepare NTT(s2) and NTT(t0) for direct signing without repacking
-    memcpy(g_ws.s2_hat, g_ws.s2, sizeof(g_ws.s2));
+    __builtin_memcpy(g_ws.s2_hat, g_ws.s2, sizeof(g_ws.s2));
     for (usize i = 0; i < kDsaK; ++i) {
         dsa_poly_ntt(g_ws.s2_hat[i]);
         dsa_poly_ntt(g_ws.t0_hat[i]);
@@ -859,7 +1290,7 @@ void dsa_expand_seed_into_ws(const u8 seed32[32], u8* out_pk_opt, u8* out_sk_opt
 }
 
 // =============================================================================
-// 3. FIPS 180-4: SHA-384 & Batched SHA-384 Proof-of-Work Solver
+// 3. FIPS 180-4: Unrolled SHA-384 + 2-Way SIMD128 Midstate SHA-384 PoW Solver
 // =============================================================================
 constexpr u64 kSha512K[80] = {
     0x428a2f98d728ae22ULL, 0x7137449123ef65cdULL, 0xb5c0fbcfec4d3b2fULL, 0xe9b5dba58189dbbcULL,
@@ -889,28 +1320,127 @@ constexpr u64 kSha384Iv[8] = {
     0x67332667ffc00b31ULL, 0x8eb44a8768581511ULL, 0xdb0c2e0d64f98fa7ULL, 0x47b5481dbefa4fa4ULL,
 };
 
-void sha512_compress(u64 state[8], const u8 blk[128]) noexcept {
-    u64 w[80];
+[[gnu::noinline]] void sha512_compress(u64 state[8], const u8 blk[128]) noexcept {
+    u64 w[16];
     for (int i = 0; i < 16; ++i) w[i] = read_u64_be(blk + i * 8);
-    for (int i = 16; i < 80; ++i) {
-        const u64 s0 = rotr64(w[i - 15], 1) ^ rotr64(w[i - 15], 8) ^ (w[i - 15] >> 7);
-        const u64 s1 = rotr64(w[i - 2], 19) ^ rotr64(w[i - 2], 61) ^ (w[i - 2] >> 6);
-        w[i] = w[i - 16] + s0 + w[i - 7] + s1;
-    }
     u64 a = state[0], b = state[1], c = state[2], d = state[3];
     u64 e = state[4], f = state[5], g = state[6], h = state[7];
-    for (int i = 0; i < 80; ++i) {
-        const u64 S1 = rotr64(e, 14) ^ rotr64(e, 18) ^ rotr64(e, 41);
-        const u64 ch = (e & f) ^ ((~e) & g);
-        const u64 t1 = h + S1 + ch + kSha512K[i] + w[i];
-        const u64 S0 = rotr64(a, 28) ^ rotr64(a, 34) ^ rotr64(a, 39);
-        const u64 maj = (a & b) ^ (a & c) ^ (b & c);
-        const u64 t2 = S0 + maj;
-        h = g; g = f; f = e; e = d + t1;
-        d = c; c = b; b = a; a = t1 + t2;
+
+#define SHA512_STEP(A, B, C, D, E, F, G, H, K, W)                                \
+    do {                                                                         \
+        const u64 S1 = rotr64((E), 14) ^ rotr64((E), 18) ^ rotr64((E), 41);      \
+        const u64 ch = ((E) & ((F) ^ (G))) ^ (G);                                \
+        const u64 t1 = (H) + S1 + ch + (K) + (W);                                \
+        const u64 S0 = rotr64((A), 28) ^ rotr64((A), 34) ^ rotr64((A), 39);      \
+        const u64 maj = (((A) | (B)) & (C)) | ((A) & (B));                       \
+        (D) += t1;                                                               \
+        (H) = t1 + S0 + maj;                                                     \
+    } while (0)
+
+#define SHA512_MSG_UPD(IDX)                                                      \
+    do {                                                                         \
+        const u64 w15 = w[((IDX) + 1) & 15];                                     \
+        const u64 w2  = w[((IDX) + 14) & 15];                                    \
+        const u64 s0  = rotr64(w15, 1) ^ rotr64(w15, 8) ^ (w15 >> 7);            \
+        const u64 s1  = rotr64(w2, 19) ^ rotr64(w2, 61) ^ (w2 >> 6);             \
+        w[(IDX) & 15] = w[(IDX) & 15] + s0 + w[((IDX) + 9) & 15] + s1;           \
+    } while (0)
+
+    #pragma clang loop unroll(disable)
+    for (int r = 0; r < 16; r += 8) {
+        SHA512_STEP(a, b, c, d, e, f, g, h, kSha512K[r + 0], w[r + 0]);
+        SHA512_STEP(h, a, b, c, d, e, f, g, kSha512K[r + 1], w[r + 1]);
+        SHA512_STEP(g, h, a, b, c, d, e, f, kSha512K[r + 2], w[r + 2]);
+        SHA512_STEP(f, g, h, a, b, c, d, e, kSha512K[r + 3], w[r + 3]);
+        SHA512_STEP(e, f, g, h, a, b, c, d, kSha512K[r + 4], w[r + 4]);
+        SHA512_STEP(d, e, f, g, h, a, b, c, kSha512K[r + 5], w[r + 5]);
+        SHA512_STEP(c, d, e, f, g, h, a, b, kSha512K[r + 6], w[r + 6]);
+        SHA512_STEP(b, c, d, e, f, g, h, a, kSha512K[r + 7], w[r + 7]);
     }
+    #pragma clang loop unroll(disable)
+    for (int r = 16; r < 80; r += 8) {
+        SHA512_MSG_UPD(r + 0); SHA512_STEP(a, b, c, d, e, f, g, h, kSha512K[r + 0], w[(r + 0) & 15]);
+        SHA512_MSG_UPD(r + 1); SHA512_STEP(h, a, b, c, d, e, f, g, kSha512K[r + 1], w[(r + 1) & 15]);
+        SHA512_MSG_UPD(r + 2); SHA512_STEP(g, h, a, b, c, d, e, f, kSha512K[r + 2], w[(r + 2) & 15]);
+        SHA512_MSG_UPD(r + 3); SHA512_STEP(f, g, h, a, b, c, d, e, kSha512K[r + 3], w[(r + 3) & 15]);
+        SHA512_MSG_UPD(r + 4); SHA512_STEP(e, f, g, h, a, b, c, d, kSha512K[r + 4], w[(r + 4) & 15]);
+        SHA512_MSG_UPD(r + 5); SHA512_STEP(d, e, f, g, h, a, b, c, kSha512K[r + 5], w[(r + 5) & 15]);
+        SHA512_MSG_UPD(r + 6); SHA512_STEP(c, d, e, f, g, h, a, b, kSha512K[r + 6], w[(r + 6) & 15]);
+        SHA512_MSG_UPD(r + 7); SHA512_STEP(b, c, d, e, f, g, h, a, kSha512K[r + 7], w[(r + 7) & 15]);
+    }
+#undef SHA512_MSG_UPD
+#undef SHA512_STEP
+
     state[0] += a; state[1] += b; state[2] += c; state[3] += d;
     state[4] += e; state[5] += f; state[6] += g; state[7] += h;
+}
+
+inline v128_t rotr64x2(v128_t x, u32 r) noexcept {
+    return wasm_v128_or(wasm_u64x2_shr(x, r), wasm_i64x2_shl(x, 64u - r));
+}
+
+// 2-way SIMD128 SHA-512 block compression (hashes 2 independent nonces simultaneously in i64x2!)
+[[gnu::noinline]] void sha512_compress_x2(v128_t st[8], const u8 blk0[128], const u8 blk1[128]) noexcept {
+    v128_t w[16];
+    for (int i = 0; i < 16; ++i) {
+        w[i] = wasm_i64x2_make(
+            static_cast<i64>(read_u64_be(blk0 + i * 8)),
+            static_cast<i64>(read_u64_be(blk1 + i * 8)));
+    }
+    v128_t a = st[0], b = st[1], c = st[2], d = st[3];
+    v128_t e = st[4], f = st[5], g = st[6], h = st[7];
+
+#define SHA512X2_STEP(A, B, C, D, E, F, G, H, K, W)                                        \
+    do {                                                                                   \
+        const v128_t S1 = wasm_v128_xor(wasm_v128_xor(rotr64x2((E), 14), rotr64x2((E), 18)), rotr64x2((E), 41)); \
+        const v128_t ch = wasm_v128_bitselect((F), (G), (E));                              \
+        const v128_t t1 = wasm_i64x2_add(wasm_i64x2_add(wasm_i64x2_add((H), S1), ch),      \
+                                         wasm_i64x2_add(wasm_i64x2_splat(static_cast<i64>(K)), (W))); \
+        const v128_t S0 = wasm_v128_xor(wasm_v128_xor(rotr64x2((A), 28), rotr64x2((A), 34)), rotr64x2((A), 39)); \
+        const v128_t maj = wasm_v128_bitselect((C), (B), wasm_v128_xor((A), (B)));         \
+        (D) = wasm_i64x2_add((D), t1);                                                     \
+        (H) = wasm_i64x2_add(t1, wasm_i64x2_add(S0, maj));                                 \
+    } while (0)
+
+#define SHA512X2_MSG_UPD(IDX)                                                              \
+    do {                                                                                   \
+        const v128_t w15 = w[((IDX) + 1) & 15];                                            \
+        const v128_t w2  = w[((IDX) + 14) & 15];                                           \
+        const v128_t s0  = wasm_v128_xor(wasm_v128_xor(rotr64x2(w15, 1), rotr64x2(w15, 8)), wasm_u64x2_shr(w15, 7)); \
+        const v128_t s1  = wasm_v128_xor(wasm_v128_xor(rotr64x2(w2, 19), rotr64x2(w2, 61)), wasm_u64x2_shr(w2, 6));  \
+        w[(IDX) & 15] = wasm_i64x2_add(wasm_i64x2_add(w[(IDX) & 15], s0),                  \
+                                       wasm_i64x2_add(w[((IDX) + 9) & 15], s1));           \
+    } while (0)
+
+    #pragma clang loop unroll(disable)
+    for (int r = 0; r < 16; r += 8) {
+        SHA512X2_STEP(a, b, c, d, e, f, g, h, kSha512K[r + 0], w[r + 0]);
+        SHA512X2_STEP(h, a, b, c, d, e, f, g, kSha512K[r + 1], w[r + 1]);
+        SHA512X2_STEP(g, h, a, b, c, d, e, f, kSha512K[r + 2], w[r + 2]);
+        SHA512X2_STEP(f, g, h, a, b, c, d, e, kSha512K[r + 3], w[r + 3]);
+        SHA512X2_STEP(e, f, g, h, a, b, c, d, kSha512K[r + 4], w[r + 4]);
+        SHA512X2_STEP(d, e, f, g, h, a, b, c, kSha512K[r + 5], w[r + 5]);
+        SHA512X2_STEP(c, d, e, f, g, h, a, b, kSha512K[r + 6], w[r + 6]);
+        SHA512X2_STEP(b, c, d, e, f, g, h, a, kSha512K[r + 7], w[r + 7]);
+    }
+    #pragma clang loop unroll(disable)
+    for (int r = 16; r < 80; r += 8) {
+        SHA512X2_MSG_UPD(r + 0); SHA512X2_STEP(a, b, c, d, e, f, g, h, kSha512K[r + 0], w[(r + 0) & 15]);
+        SHA512X2_MSG_UPD(r + 1); SHA512X2_STEP(h, a, b, c, d, e, f, g, kSha512K[r + 1], w[(r + 1) & 15]);
+        SHA512X2_MSG_UPD(r + 2); SHA512X2_STEP(g, h, a, b, c, d, e, f, kSha512K[r + 2], w[(r + 2) & 15]);
+        SHA512X2_MSG_UPD(r + 3); SHA512X2_STEP(f, g, h, a, b, c, d, e, kSha512K[r + 3], w[(r + 3) & 15]);
+        SHA512X2_MSG_UPD(r + 4); SHA512X2_STEP(e, f, g, h, a, b, c, d, kSha512K[r + 4], w[(r + 4) & 15]);
+        SHA512X2_MSG_UPD(r + 5); SHA512X2_STEP(d, e, f, g, h, a, b, c, kSha512K[r + 5], w[(r + 5) & 15]);
+        SHA512X2_MSG_UPD(r + 6); SHA512X2_STEP(c, d, e, f, g, h, a, b, kSha512K[r + 6], w[(r + 6) & 15]);
+        SHA512X2_MSG_UPD(r + 7); SHA512X2_STEP(b, c, d, e, f, g, h, a, kSha512K[r + 7], w[(r + 7) & 15]);
+    }
+#undef SHA512X2_MSG_UPD
+#undef SHA512X2_STEP
+
+    st[0] = wasm_i64x2_add(st[0], a); st[1] = wasm_i64x2_add(st[1], b);
+    st[2] = wasm_i64x2_add(st[2], c); st[3] = wasm_i64x2_add(st[3], d);
+    st[4] = wasm_i64x2_add(st[4], e); st[5] = wasm_i64x2_add(st[5], f);
+    st[6] = wasm_i64x2_add(st[6], g); st[7] = wasm_i64x2_add(st[7], h);
 }
 
 void sha384_compute(const u8* data, usize len, u8 out48[48]) noexcept {
@@ -923,14 +1453,14 @@ void sha384_compute(const u8* data, usize len, u8 out48[48]) noexcept {
     }
     u8 blk[128];
     const usize rem = len - off;
-    if (rem > 0) memcpy(blk, data + off, rem);
+    if (rem > 0) __builtin_memcpy(blk, data + off, rem);
     blk[rem] = 0x80u;
     if (rem + 1 > 112) {
-        memset(blk + rem + 1, 0, 128 - (rem + 1));
+        __builtin_memset(blk + rem + 1, 0, 128 - (rem + 1));
         sha512_compress(st, blk);
-        memset(blk, 0, 112);
+        __builtin_memset(blk, 0, 112);
     } else {
-        memset(blk + rem + 1, 0, 112 - (rem + 1));
+        __builtin_memset(blk + rem + 1, 0, 112 - (rem + 1));
     }
     const u64 bits_lo = static_cast<u64>(len) << 3;
     const u64 bits_hi = static_cast<u64>(len) >> 61;
@@ -942,6 +1472,64 @@ void sha384_compute(const u8* data, usize len, u8 out48[48]) noexcept {
 
 inline u32 leading_zero_bits_u64(u64 x) noexcept {
     return x == 0ULL ? 64u : static_cast<u32>(__builtin_clzll(x));
+}
+
+struct PowNonceBuf {
+    u8 buf[256];
+    u32 dlen = 0;
+    u32 pad_blocks = 1;
+};
+
+inline void format_u32_ascii(u32 v, u8 out_digits[12], u32& out_len) noexcept {
+    u8 rev[12];
+    u32 n = 0;
+    do {
+        rev[n++] = static_cast<u8>('0' + (v % 10u));
+        v /= 10u;
+    } while (v != 0u);
+    for (u32 k = 0; k < n; ++k) out_digits[k] = rev[n - 1 - k];
+    out_len = n;
+}
+
+inline void inc_decimal_ascii(u8 digits[12], u32& dlen) noexcept {
+    for (i32 k = static_cast<i32>(dlen) - 1; k >= 0; --k) {
+        if (digits[k] < '9') {
+            ++digits[k];
+            return;
+        }
+        digits[k] = '0';
+    }
+    // Carry out: power of 10 boundary (e.g. 99 -> 100)
+    digits[0] = '1';
+    for (u32 k = 1; k <= dlen; ++k) digits[k] = '0';
+    ++dlen;
+}
+
+inline void sync_pow_buf(
+    PowNonceBuf& nb,
+    u32 base_off,
+    u32 rem_prefix,
+    const u8* suffix,
+    u32 suffix_len,
+    const u8 digits[12],
+    u32 dlen) noexcept {
+    for (u32 k = 0; k < dlen; ++k) nb.buf[rem_prefix + k] = digits[k];
+    if (dlen != nb.dlen) {
+        nb.dlen = dlen;
+        u32 pos = rem_prefix + dlen;
+        if (suffix_len > 0) {
+            __builtin_memcpy(nb.buf + pos, suffix, suffix_len);
+            pos += suffix_len;
+        }
+        const u32 rem_len = pos;
+        const u32 total_len = base_off + rem_len;
+        nb.buf[rem_len] = 0x80u;
+        nb.pad_blocks = (rem_len + 1u > 112u) ? 2u : 1u;
+        const u32 padded_bytes = nb.pad_blocks * 128u;
+        __builtin_memset(nb.buf + rem_len + 1u, 0, padded_bytes - 16u - (rem_len + 1u));
+        write_u64_be(nb.buf + padded_bytes - 16u, 0ULL);
+        write_u64_be(nb.buf + padded_bytes - 8u, static_cast<u64>(total_len) << 3);
+    }
 }
 
 } // namespace
@@ -990,9 +1578,9 @@ i32 mldsa65_sign_from_sk(
     i32 external_domain_sep) noexcept {
     if (!sk4032 || !rnd32 || !out_sig3309 || ctx_len > 255) return 0;
     u8 rho[32];
-    memcpy(rho, sk4032, 32);
-    memcpy(g_ws.K, sk4032 + 32, 32);
-    memcpy(g_ws.tr, sk4032 + 64, 64);
+    __builtin_memcpy(rho, sk4032, 32);
+    __builtin_memcpy(g_ws.K, sk4032 + 32, 32);
+    __builtin_memcpy(g_ws.tr, sk4032 + 64, 64);
 
     usize off = 128;
     for (usize j = 0; j < kDsaL; ++j) {
@@ -1048,34 +1636,32 @@ i32 mldsa65_verify(
         dsa_poly_ntt(g_ws.z[j]);
     }
 
-    u8 rho[32];
-    memcpy(rho, pk1952, 32);
-    shake256(pk1952, kMlDsa65PkBytes, g_ws.tr, 64);
-    dsa_expand_matrix_a(rho, g_ws.a_hat);
-    for (usize i = 0; i < kDsaK; ++i) {
-        dsa_unpack_t1(g_ws.t1_2d_hat[i], pk1952 + 32 + i * 320);
-        for (int n = 0; n < 256; ++n) g_ws.t1_2d_hat[i][n] <<= 13;
-        dsa_poly_ntt(g_ws.t1_2d_hat[i]);
+    // Reuse cached pre-expanded PUBLIC key when verifying multiple proofs under the same key!
+    if (!g_vfy_cache.valid || !ct_equal(g_vfy_cache.pk, pk1952, kMlDsa65PkBytes)) {
+        __builtin_memcpy(g_vfy_cache.pk, pk1952, kMlDsa65PkBytes);
+        shake256(pk1952, kMlDsa65PkBytes, g_vfy_cache.tr, 64);
+        dsa_expand_matrix_a(pk1952, g_vfy_cache.a_hat);
+        for (usize i = 0; i < kDsaK; ++i) {
+            dsa_unpack_t1(g_vfy_cache.t1_2d_hat[i], pk1952 + 32 + i * 320);
+            for (usize n = 0; n < 256; n += 4) {
+                wasm_v128_store(g_vfy_cache.t1_2d_hat[i] + n,
+                                wasm_i32x4_shl(wasm_v128_load(g_vfy_cache.t1_2d_hat[i] + n), 13));
+            }
+            dsa_poly_ntt(g_vfy_cache.t1_2d_hat[i]);
+        }
+        g_vfy_cache.valid = true;
     }
 
     u8 mu[64];
-    dsa_compute_mu(g_ws.tr, msg, msg_len, ctx, ctx_len, external_domain_sep != 0, mu);
+    dsa_compute_mu(g_vfy_cache.tr, msg, msg_len, ctx, ctx_len, external_domain_sep != 0, mu);
 
     dsa_sample_in_ball(g_ws.c_poly, g_ws.c_tilde);
     dsa_poly_ntt(g_ws.c_poly);
 
     for (usize i = 0; i < kDsaK; ++i) {
-        dsa_poly_pointwise_acc(g_ws.tmp_poly, g_ws.a_hat[i][0], g_ws.z[0], false);
-        for (usize j = 1; j < kDsaL; ++j) {
-            dsa_poly_pointwise_acc(g_ws.tmp_poly, g_ws.a_hat[i][j], g_ws.z[j], true);
-        }
-        dsa_poly_pointwise_acc(g_ws.t1_poly, g_ws.c_poly, g_ws.t1_2d_hat[i], false);
-        for (int n = 0; n < 256; ++n) g_ws.tmp_poly[n] = dsa_reduce32(g_ws.tmp_poly[n] - g_ws.t1_poly[n]);
+        dsa_poly_verify_row(g_ws.tmp_poly, g_vfy_cache.a_hat[i], g_ws.z, g_ws.c_poly, g_vfy_cache.t1_2d_hat[i]);
         dsa_poly_invntt(g_ws.tmp_poly);
-        for (int n = 0; n < 256; ++n) {
-            g_ws.w1[i][n] = dsa_use_hint(dsa_freeze(g_ws.tmp_poly[n]), g_ws.hints[i][n]);
-        }
-        dsa_pack_w1(g_ws.w1_packed + i * 128, g_ws.w1[i]);
+        dsa_poly_use_hint_pack_w1(g_ws.tmp_poly, g_ws.hints[i], g_ws.w1_packed + i * 128);
     }
 
     u8 c_check[kDsaCTilde];
@@ -1105,38 +1691,75 @@ i32 sha384_pow_batch(
     u32 count,
     u32 difficulty) noexcept {
     if (difficulty == 0 || difficulty > 64 || count == 0 || prefix_len + suffix_len > 220) return -1;
-    u8 buf[256];
-    if (prefix_len > 0) memcpy(buf, prefix, prefix_len);
-    for (u32 i = 0; i < count; ++i) {
-        const u32 nonce = start_nonce + i;
-        u8 digits[12];
-        u32 dlen = 0;
-        u32 v = nonce;
-        do {
-            digits[dlen++] = static_cast<u8>('0' + (v % 10u));
-            v /= 10u;
-        } while (v != 0u);
-        u32 pos = prefix_len;
-        for (u32 k = dlen; k > 0; --k) buf[pos++] = digits[k - 1];
-        if (suffix_len > 0) {
-            memcpy(buf + pos, suffix, suffix_len);
-            pos += suffix_len;
+
+    // Precompute block-0 SHA-384 midstate when prefix >= 128 bytes (halves compression work!)
+    u64 base_st[8];
+    for (int s = 0; s < 8; ++s) base_st[s] = kSha384Iv[s];
+    u32 base_off = 0;
+    if (prefix_len >= 128u) {
+        sha512_compress(base_st, prefix);
+        base_off = 128u;
+    }
+    const u32 rem_prefix = prefix_len - base_off;
+
+    v128_t base_st_x2[8];
+    for (int s = 0; s < 8; ++s) base_st_x2[s] = wasm_i64x2_splat(static_cast<i64>(base_st[s]));
+
+    PowNonceBuf nb0{};
+    PowNonceBuf nb1{};
+    if (rem_prefix > 0) {
+        __builtin_memcpy(nb0.buf, prefix + base_off, rem_prefix);
+        __builtin_memcpy(nb1.buf, prefix + base_off, rem_prefix);
+    }
+
+    u8 digits[12];
+    u32 dlen = 0;
+    format_u32_ascii(start_nonce, digits, dlen);
+
+    u32 i = 0;
+    while (i + 1u < count) {
+        const u32 n0 = start_nonce + i;
+        sync_pow_buf(nb0, base_off, rem_prefix, suffix, suffix_len, digits, dlen);
+        inc_decimal_ascii(digits, dlen);
+        const u32 n1 = n0 + 1u;
+        sync_pow_buf(nb1, base_off, rem_prefix, suffix, suffix_len, digits, dlen);
+        inc_decimal_ascii(digits, dlen);
+
+        if (nb0.pad_blocks == nb1.pad_blocks) {
+            v128_t stx2[8];
+            for (int s = 0; s < 8; ++s) stx2[s] = base_st_x2[s];
+            sha512_compress_x2(stx2, nb0.buf, nb1.buf);
+            if (nb0.pad_blocks == 2u) {
+                sha512_compress_x2(stx2, nb0.buf + 128u, nb1.buf + 128u);
+            }
+            const u64 h0 = static_cast<u64>(wasm_i64x2_extract_lane(stx2[0], 0));
+            if (leading_zero_bits_u64(h0) >= difficulty) return static_cast<i32>(n0);
+            const u64 h1 = static_cast<u64>(wasm_i64x2_extract_lane(stx2[0], 1));
+            if (leading_zero_bits_u64(h1) >= difficulty) return static_cast<i32>(n1);
+        } else {
+            u64 st0[8];
+            for (int s = 0; s < 8; ++s) st0[s] = base_st[s];
+            sha512_compress(st0, nb0.buf);
+            if (nb0.pad_blocks == 2u) sha512_compress(st0, nb0.buf + 128u);
+            if (leading_zero_bits_u64(st0[0]) >= difficulty) return static_cast<i32>(n0);
+
+            u64 st1[8];
+            for (int s = 0; s < 8; ++s) st1[s] = base_st[s];
+            sha512_compress(st1, nb1.buf);
+            if (nb1.pad_blocks == 2u) sha512_compress(st1, nb1.buf + 128u);
+            if (leading_zero_bits_u64(st1[0]) >= difficulty) return static_cast<i32>(n1);
         }
-        // Fast 1- or 2-block SHA-384
-        u64 st[8];
-        for (int s = 0; s < 8; ++s) st[s] = kSha384Iv[s];
-        const u32 total_len = pos;
-        buf[pos] = 0x80u;
-        const u32 pad_blocks = (total_len + 1u > 112u) ? 2u : 1u;
-        const u32 padded_bytes = pad_blocks * 128u;
-        memset(buf + total_len + 1u, 0, padded_bytes - 16u - (total_len + 1u));
-        write_u64_be(buf + padded_bytes - 16u, 0ULL);
-        write_u64_be(buf + padded_bytes - 8u, static_cast<u64>(total_len) << 3);
-        sha512_compress(st, buf);
-        if (pad_blocks == 2u) sha512_compress(st, buf + 128u);
-        if (leading_zero_bits_u64(st[0]) >= difficulty) {
-            return static_cast<i32>(nonce);
-        }
+        i += 2u;
+    }
+
+    if (i < count) {
+        const u32 n0 = start_nonce + i;
+        sync_pow_buf(nb0, base_off, rem_prefix, suffix, suffix_len, digits, dlen);
+        u64 st0[8];
+        for (int s = 0; s < 8; ++s) st0[s] = base_st[s];
+        sha512_compress(st0, nb0.buf);
+        if (nb0.pad_blocks == 2u) sha512_compress(st0, nb0.buf + 128u);
+        if (leading_zero_bits_u64(st0[0]) >= difficulty) return static_cast<i32>(n0);
     }
     return -1;
 }
