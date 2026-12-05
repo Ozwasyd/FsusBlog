@@ -179,6 +179,30 @@ void to_lower_hex_simd(char* dst, const std::uint8_t* src, std::size_t n) noexce
     }
 }
 
+std::size_t find_crlfcrlf_simd(const char* data, std::size_t len) noexcept {
+    const auto* p = reinterpret_cast<const std::uint8_t*>(data);
+    const uint8x16_t cr = vdupq_n_u8('\r');
+    std::size_t i = 0;
+    while (i + 19 <= len) {
+        const uint8x16_t v0 = vld1q_u8(p + i);
+        const uint8x16_t v2 = vld1q_u8(p + i + 2);
+        const uint8x16_t eq = vandq_u8(vceqq_u8(v0, cr), vceqq_u8(v2, cr));
+        const uint8x8_t packed = vshrn_n_u16(vreinterpretq_u16_u8(eq), 4);
+        std::uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(packed), 0);
+        while (mask != 0) {
+            const std::size_t bit = static_cast<std::size_t>(std::countr_zero(mask)) >> 2;
+            const std::size_t pos = i + bit;
+            if (p[pos + 1] == '\n' && p[pos + 3] == '\n') return pos;
+            mask &= ~(0xFULL << (bit * 4));
+        }
+        i += 16;
+    }
+    for (; i + 4 <= len; ++i) {
+        if (p[i] == '\r' && p[i + 1] == '\n' && p[i + 2] == '\r' && p[i + 3] == '\n') return i;
+    }
+    return std::string_view::npos;
+}
+
 #elif (defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__)
 
 #if defined(__clang__) || defined(__GNUC__)
@@ -420,6 +444,29 @@ void to_lower_hex_simd(char* dst, const std::uint8_t* src, std::size_t n) noexce
         const std::uint16_t pair = HexPairLut[src[i]];
         std::memcpy(dst + i * 2, &pair, 2);
     }
+}
+
+std::size_t find_crlfcrlf_simd(const char* data, std::size_t len) noexcept {
+    const auto* p = reinterpret_cast<const std::uint8_t*>(data);
+    const __m128i cr = _mm_set1_epi8('\r');
+    std::size_t i = 0;
+    while (i + 19 <= len) {
+        const __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i));
+        const __m128i v2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i + 2));
+        const __m128i eq = _mm_and_si128(_mm_cmpeq_epi8(v0, cr), _mm_cmpeq_epi8(v2, cr));
+        unsigned mask = static_cast<unsigned>(_mm_movemask_epi8(eq));
+        while (mask != 0) {
+            const std::size_t bit = static_cast<std::size_t>(std::countr_zero(mask));
+            const std::size_t pos = i + bit;
+            if (p[pos + 1] == '\n' && p[pos + 3] == '\n') return pos;
+            mask &= (mask - 1u);
+        }
+        i += 16;
+    }
+    for (; i + 4 <= len; ++i) {
+        if (p[i] == '\r' && p[i + 1] == '\n' && p[i + 2] == '\r' && p[i + 3] == '\n') return i;
+    }
+    return std::string_view::npos;
 }
 
 #endif

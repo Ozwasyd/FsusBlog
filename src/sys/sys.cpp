@@ -1448,9 +1448,32 @@ std::ptrdiff_t recv_nonblocking(int fd, std::span<std::uint8_t> buf, bool& would
     }
 }
 
+std::ptrdiff_t send_nonblocking(int fd, std::span<const std::uint8_t> buf, bool& would_block) noexcept {
+    would_block = false;
+    if (buf.empty()) return 0;
+#if defined(MSG_NOSIGNAL)
+    constexpr int flags = MSG_NOSIGNAL;
+#else
+    constexpr int flags = 0;
+#endif
+    while (true) {
+        ssize_t n = ::send(fd, buf.data(), buf.size(), flags);
+        if (n >= 0) return static_cast<std::ptrdiff_t>(n);
+        if (errno == EINTR) continue;
+        if (errno == EAGAIN || errno == EWOULDBLOCK) {
+            would_block = true;
+            return 0;
+        }
+        return -1;
+    }
+}
+
 std::ptrdiff_t writev_nonblocking(int fd, std::span<const IoSpan> spans, bool& would_block) noexcept {
     would_block = false;
     if (spans.empty()) return 0;
+    if (spans.size() == 1) {
+        return send_nonblocking(fd, std::span<const std::uint8_t>(spans[0].data, spans[0].size), would_block);
+    }
     std::array<struct iovec, 64> iov; // Only the populated prefix reaches writev.
     const std::size_t count = std::min<std::size_t>(spans.size(), iov.size());
     for (std::size_t i = 0; i < count; ++i) {

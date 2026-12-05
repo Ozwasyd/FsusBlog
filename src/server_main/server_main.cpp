@@ -164,6 +164,7 @@ int main(int argc, char** argv) {
 
         http::RequestPipelineConfig pipe_cfg;
         pipe_cfg.lease_is_current = [&lease]() { return lease.is_current(); };
+        pipe_cfg.lease_valid_until_ns = lease.valid_until_ns_ptr();
         pipe_cfg.trust_loopback_proxy = caps.trust_loopback_proxy;
         pipe_cfg.public_media_enabled = !caps.public_media_root.empty();
         pipe_cfg.has_publication_proofs = caps.native_v2_signing_enabled;
@@ -171,9 +172,7 @@ int main(int argc, char** argv) {
         pipe_cfg.public_origin_authority = caps.public_authority;
         pipe_cfg.admin_enabled = caps.admin_enabled;
         pipe_cfg.web_dist_dir = caps.web_dist_dir;
-        pipe_cfg.pre_route_shield = [](const http::Request& req) {
-            return server::evaluate_v1_waf_shield(req);
-        };
+        pipe_cfg.pre_route_shield_into = &server::evaluate_v1_waf_shield_into;
         if (caps.site_traffic_collect || caps.site_traffic) {
             struct RegionRule { IpCidrTable table; std::size_t region_idx = 0; };
             auto region_rules = std::make_shared<std::vector<RegionRule>>();

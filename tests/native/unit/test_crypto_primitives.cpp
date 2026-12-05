@@ -518,6 +518,59 @@ void test_low_level_primitives_and_crypto() {
         check(crc_ok, "AEDS CRC-16 SIMD/slice8 matches bitwise reference across lengths 0..512 and alignments 0..15");
     }
 
+    // SIMD find_crlfcrlf exhaustive length/offset/false-CRLF parity against std::string_view::find
+    {
+        bool crlf_ok = true;
+        // Lengths 0..80 with \r\n\r\n placed at every offset 0..len-4, preceded by deceptive \r\n and \r\r\n sequences.
+        for (std::size_t total = 0; total <= 80 && crlf_ok; ++total) {
+            std::string base(total, 'A');
+            for (std::size_t k = 0; k + 2 < total; k += 7) {
+                base[k] = '\r';
+                base[k + 1] = '\n';
+            }
+            if (find_crlfcrlf(base, 0) != base.find("\r\n\r\n", 0)) crlf_ok = false;
+            for (std::size_t pos = 0; pos + 4 <= total && crlf_ok; ++pos) {
+                std::string s = base;
+                s[pos] = '\r';
+                s[pos + 1] = '\n';
+                s[pos + 2] = '\r';
+                s[pos + 3] = '\n';
+                for (std::size_t from : {std::size_t(0), pos > 3 ? pos - 3 : std::size_t(0), pos, pos + 1}) {
+                    if (from > s.size()) continue;
+                    if (find_crlfcrlf(s, from) != s.find("\r\n\r\n", from)) {
+                        crlf_ok = false;
+                        break;
+                    }
+                }
+            }
+        }
+        // Specific deceptive patterns: \r\r\r\n\r\n and chunk boundary crossings around 15/16/17/18/19/31/32
+        const std::array<std::string_view, 5> tricky = {
+            "\r\r\r\n\r\n",
+            "0123456789abcde\r\n\r\n",
+            "0123456789abcdef\r\n\r\n",
+            "GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: keep-alive\r\n\r\n",
+            "0123456789abcdef\r\n0123456789abcdef\r\n\r\n",
+        };
+        for (auto tv : tricky) {
+            for (std::size_t from = 0; from <= tv.size() && crlf_ok; ++from) {
+                if (find_crlfcrlf(tv, from) != tv.find("\r\n\r\n", from)) crlf_ok = false;
+            }
+        }
+        check(crlf_ok, "SIMD find_crlfcrlf matches std::string_view::find across all boundaries and deceptive CRLFs");
+
+        // SIMD to_lower_hex_into parity across lengths 0..64 (including 16B trace_id and 32B SHA-256)
+        std::array<std::uint8_t, 64> raw{};
+        for (std::size_t i = 0; i < raw.size(); ++i) raw[i] = static_cast<std::uint8_t>((i * 199 + 7) & 0xFFu);
+        bool hex_ok = true;
+        for (std::size_t len = 0; len <= raw.size() && hex_ok; ++len) {
+            std::string dst(len * 2, '\0');
+            to_lower_hex_into(dst.data(), std::span<const std::uint8_t>(raw.data(), len));
+            if (dst != to_lower_hex(std::span<const std::uint8_t>(raw.data(), len))) hex_ok = false;
+        }
+        check(hex_ok, "SIMD to_lower_hex_into matches to_lower_hex across lengths 0..64");
+    }
+
     // OS memory budget + unlinked temp file + mmap
     check(sys::available_memory_bytes() >= 64ULL * 1024 * 1024, "available_memory_bytes valid");
     auto tmpf = sys::FileFd::create_unlinked_temp();
