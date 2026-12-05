@@ -543,28 +543,134 @@ struct HttpServer::Impl {
     }
 
     struct WorkPool {
+        // Move-only inline-buffered task callable: eliminates per-enqueue heap allocations
+        // for all server worker closures (which exceed std::function's 24-byte SBO), with
+        // automatic heap fallback if a future callable exceeds 256 bytes.
+        template <std::size_t InlineCap = 256>
+        class InlineTaskFn {
+        public:
+            InlineTaskFn() noexcept = default;
+            InlineTaskFn(std::nullptr_t) noexcept {}
+            InlineTaskFn(const InlineTaskFn&) = delete;
+            InlineTaskFn& operator=(const InlineTaskFn&) = delete;
+
+            InlineTaskFn(InlineTaskFn&& other) noexcept {
+                if (other.ops_ != nullptr) {
+                    other.ops_->move_to(&other.storage_, &storage_);
+                    ops_ = other.ops_;
+                    other.ops_ = nullptr;
+                }
+            }
+
+            InlineTaskFn& operator=(InlineTaskFn&& other) noexcept {
+                if (this != &other) {
+                    reset();
+                    if (other.ops_ != nullptr) {
+                        other.ops_->move_to(&other.storage_, &storage_);
+                        ops_ = other.ops_;
+                        other.ops_ = nullptr;
+                    }
+                }
+                return *this;
+            }
+
+            template <class F>
+                requires (!std::same_as<std::remove_cvref_t<F>, InlineTaskFn> &&
+                          std::invocable<std::remove_cvref_t<F>&>)
+            InlineTaskFn(F&& fn) {
+                using Fn = std::remove_cvref_t<F>;
+                constexpr bool kInline =
+                    sizeof(Fn) <= InlineCap &&
+                    alignof(Fn) <= alignof(std::max_align_t) &&
+                    std::is_nothrow_move_constructible_v<Fn>;
+                if constexpr (kInline) {
+                    std::construct_at(reinterpret_cast<Fn*>(&storage_), std::forward<F>(fn));
+                    ops_ = &kInlineOps<Fn>;
+                } else {
+                    auto* heap = new Fn(std::forward<F>(fn));
+                    std::construct_at(reinterpret_cast<Fn**>(&storage_), heap);
+                    ops_ = &kHeapOps<Fn>;
+                }
+            }
+
+            ~InlineTaskFn() noexcept { reset(); }
+
+            void reset() noexcept {
+                if (ops_ != nullptr) {
+                    ops_->destroy(&storage_);
+                    ops_ = nullptr;
+                }
+            }
+
+            explicit operator bool() const noexcept { return ops_ != nullptr; }
+
+            void operator()() { ops_->invoke(&storage_); }
+
+        private:
+            struct Ops {
+                void (*invoke)(void*);
+                void (*move_to)(void* src, void* dst) noexcept;
+                void (*destroy)(void*) noexcept;
+            };
+
+            template <class Fn>
+            static constexpr Ops kInlineOps{
+                [](void* p) { (*std::launder(static_cast<Fn*>(p)))(); },
+                [](void* src, void* dst) noexcept {
+                    auto* s = std::launder(static_cast<Fn*>(src));
+                    std::construct_at(static_cast<Fn*>(dst), std::move(*s));
+                    std::destroy_at(s);
+                },
+                [](void* p) noexcept { std::destroy_at(std::launder(static_cast<Fn*>(p))); },
+            };
+
+            template <class Fn>
+            static constexpr Ops kHeapOps{
+                [](void* p) { (**std::launder(static_cast<Fn**>(p)))(); },
+                [](void* src, void* dst) noexcept {
+                    auto* s = std::launder(static_cast<Fn**>(src));
+                    std::construct_at(static_cast<Fn**>(dst), *s);
+                    *s = nullptr;
+                },
+                [](void* p) noexcept {
+                    auto* s = std::launder(static_cast<Fn**>(p));
+                    delete *s;
+                    std::destroy_at(s);
+                },
+            };
+
+            alignas(std::max_align_t) std::byte storage_[InlineCap];
+            const Ops* ops_ = nullptr;
+        };
+
         explicit WorkPool(std::size_t capacity, bool prune_cancelled = false)
             : capacity(std::max<std::size_t>(1, capacity)),
+              ring_cap(std::bit_ceil(this->capacity)),
+              ring_mask(ring_cap - 1),
               prune_cancelled(prune_cancelled),
-              ring(this->capacity) {}
+              ring(ring_cap) {}
 
         struct Task {
-            std::function<void()> run;
+            InlineTaskFn<256> run;
             std::stop_token cancel;
         };
 
-        bool enqueue(std::function<void()> task, std::stop_token cancel = {}) {
+        template <class F>
+        bool enqueue(F&& task, std::stop_token cancel = {}) {
+            if (cancel.stop_requested()) return false;
+            InlineTaskFn<256> fn(std::forward<F>(task));
+            bool should_notify = false;
             {
                 std::lock_guard lock(mu);
                 if (closed || cancel.stop_requested()) return false;
                 if (count >= capacity && prune_cancelled) {
                     std::size_t write = 0;
                     for (std::size_t i = 0; i < count; ++i) {
-                        const std::size_t src = (head + i) % capacity;
+                        const std::size_t src = (head + i) & ring_mask;
                         if (ring[src].cancel.stop_requested()) {
                             ring[src] = Task{};
                         } else {
-                            const std::size_t dst = (head + write) % capacity;
+                            const std::size_t dst = (head + write) & ring_mask;
                             if (dst != src) {
                                 ring[dst] = std::move(ring[src]);
                                 ring[src] = Task{};
@@ -576,11 +682,12 @@ struct HttpServer::Impl {
                     if (count == 0) head = 0;
                 }
                 if (count >= capacity) return false;
-                ring[(head + count) % capacity] = Task{std::move(task), std::move(cancel)};
+                ring[(head + count) & ring_mask] = Task{std::move(fn), std::move(cancel)};
                 ++count;
                 queued_approx.store(count, std::memory_order_relaxed);
+                should_notify = (waiting_threads > 0);
             }
-            cv.notify_one();
+            if (should_notify) cv.notify_one();
             return true;
         }
 
@@ -597,11 +704,15 @@ struct HttpServer::Impl {
                         Task task;
                         {
                             std::unique_lock lock(mu);
-                            cv.wait(lock, [this] { return closed || count != 0; });
+                            while (!closed && count == 0) {
+                                ++waiting_threads;
+                                cv.wait(lock);
+                                --waiting_threads;
+                            }
                             if (count == 0) break;
                             task = std::move(ring[head]);
                             ring[head] = Task{};
-                            head = (head + 1) % capacity;
+                            head = (head + 1) & ring_mask;
                             --count;
                             if (count == 0) head = 0;
                             queued_approx.store(count, std::memory_order_relaxed);
@@ -618,7 +729,7 @@ struct HttpServer::Impl {
                 closed = true;
                 if (!drain) {
                     for (std::size_t i = 0; i < count; ++i) {
-                        ring[(head + i) % capacity] = Task{};
+                        ring[(head + i) & ring_mask] = Task{};
                     }
                     head = 0;
                     count = 0;
@@ -635,13 +746,16 @@ struct HttpServer::Impl {
         }
 
         const std::size_t capacity;
+        const std::size_t ring_cap;
+        const std::size_t ring_mask;
         const bool prune_cancelled;
         alignas(kCacheLine) std::atomic<std::size_t> queued_approx{0};
-        std::mutex mu;
+        alignas(kCacheLine) std::mutex mu;
         std::condition_variable cv;
         std::vector<Task> ring;
         std::size_t head = 0;
         std::size_t count = 0;
+        std::size_t waiting_threads = 0;
         std::vector<std::jthread> threads;
         bool closed = true;
     };

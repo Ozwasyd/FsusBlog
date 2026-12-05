@@ -100,7 +100,9 @@ struct PgUnixMs {
     constexpr operator std::int64_t() const noexcept { return value; }
 };
 
-// Small-Buffer-Optimized (32-byte inline SBO) PostgreSQL parameter: zero heap allocs for bool/i16/i32/i64/f64/uuid/timestamptz/SHA-256 digests/short text
+// Small-Buffer-Optimized (32-byte inline SBO) + zero-copy borrowed-span PostgreSQL parameter:
+// zero heap allocs for bool/i16/i32/i64/f64/uuid/timestamptz/SHA-256 digests/short text,
+// AND zero heap allocs/double-copies for synchronous borrowed text/jsonb/bytea bindings.
 struct PgParam {
     static constexpr std::size_t InlineCap = 32;
 
@@ -108,12 +110,16 @@ struct PgParam {
     bool is_null = true;
     bool is_binary = false;
     bool use_heap = false;
+    bool use_borrowed = false;
     std::uint8_t inline_len = 0;
+    const std::uint8_t* borrowed_ptr = nullptr;
+    std::size_t borrowed_len = 0;
     std::array<std::uint8_t, InlineCap> inline_buf{};
     std::vector<std::uint8_t> raw;
 
     [[nodiscard]] std::span<const std::uint8_t> data_span() const noexcept {
         if (is_null) return {};
+        if (use_borrowed) return std::span<const std::uint8_t>(borrowed_ptr, borrowed_len);
         if (use_heap) return raw;
         return std::span<const std::uint8_t>(inline_buf.data(), inline_len);
     }
@@ -132,6 +138,37 @@ struct PgParam {
     static PgParam text(std::string_view s);
     static PgParam jsonb(std::string_view json_str);
     static PgParam bytea(std::span<const std::uint8_t> b);
+    // Non-owning borrowed views: caller guarantees backing memory outlives the PG call.
+    static PgParam text_view(std::string_view s) noexcept {
+        PgParam p;
+        p.type_oid = oid::Text;
+        p.is_null = false;
+        p.is_binary = false;
+        p.use_borrowed = true;
+        p.borrowed_ptr = reinterpret_cast<const std::uint8_t*>(s.data());
+        p.borrowed_len = s.size();
+        return p;
+    }
+    static PgParam jsonb_view(std::string_view json_str) noexcept {
+        PgParam p;
+        p.type_oid = oid::Jsonb;
+        p.is_null = false;
+        p.is_binary = false;
+        p.use_borrowed = true;
+        p.borrowed_ptr = reinterpret_cast<const std::uint8_t*>(json_str.data());
+        p.borrowed_len = json_str.size();
+        return p;
+    }
+    static PgParam bytea_view(std::span<const std::uint8_t> b) noexcept {
+        PgParam p;
+        p.type_oid = oid::Bytea;
+        p.is_null = false;
+        p.is_binary = true;
+        p.use_borrowed = true;
+        p.borrowed_ptr = b.data();
+        p.borrowed_len = b.size();
+        return p;
+    }
     static PgParam uuid(const Uuid& u) noexcept;
     static PgParam timestamptz_ms(std::int64_t unix_ms) noexcept;
     static PgParam i32_array(std::span<const std::int32_t> vals);
@@ -174,6 +211,23 @@ struct PgParam {
     static PgParam from(const std::optional<T>& v) {
         return v.has_value() ? from(*v) : null();
     }
+
+    // Zero-copy borrowed conversion for synchronous PgConnection::*_args calls (args outlive the call).
+    static PgParam from_borrowed(std::string_view v) noexcept { return text_view(v); }
+    static PgParam from_borrowed(const std::string& v) noexcept { return text_view(v); }
+    static PgParam from_borrowed(const char* v) noexcept { return v ? text_view(v) : null(oid::Text); }
+    static PgParam from_borrowed(PgJsonb v) noexcept { return jsonb_view(v.value); }
+    template <std::size_t E>
+    static PgParam from_borrowed(std::span<const std::uint8_t, E> v) noexcept { return bytea_view(v); }
+    static PgParam from_borrowed(const std::vector<std::uint8_t>& v) noexcept { return bytea_view(v); }
+    template <std::size_t N>
+    static PgParam from_borrowed(const std::array<std::uint8_t, N>& v) noexcept { return bytea_view(v); }
+    template <typename T>
+    static PgParam from_borrowed(const std::optional<T>& v) {
+        return v.has_value() ? from_borrowed(*v) : null();
+    }
+    template <typename T>
+    static PgParam from_borrowed(const T& v) { return from(v); }
 };
 
 template <typename T>
@@ -524,13 +578,13 @@ public:
     std::int64_t execute(std::string_view sql, std::span<const PgParam> params = {});
     [[nodiscard]] std::optional<PgCell> scalar(std::string_view sql, std::span<const PgParam> params = {});
 
-    // Zero-heap-param variadic facades (pack PgBindable args into stack std::array<PgParam, N> -> non-template core)
+    // Zero-heap-param variadic facades (pack PgBindable args into stack std::array<PgParam, N> with borrowed views -> non-template core)
     template <PgBindable... Args>
     [[nodiscard]] PgResult query_args(std::string_view sql, const Args&... args) {
         if constexpr (sizeof...(Args) == 0) {
             return query(sql);
         } else {
-            std::array<PgParam, sizeof...(Args)> p = {PgParam::from(args)...};
+            std::array<PgParam, sizeof...(Args)> p = {PgParam::from_borrowed(args)...};
             return query(sql, p);
         }
     }
@@ -540,7 +594,7 @@ public:
         if constexpr (sizeof...(Args) == 0) {
             return execute(sql);
         } else {
-            std::array<PgParam, sizeof...(Args)> p = {PgParam::from(args)...};
+            std::array<PgParam, sizeof...(Args)> p = {PgParam::from_borrowed(args)...};
             return execute(sql, p);
         }
     }
@@ -550,7 +604,7 @@ public:
         if constexpr (sizeof...(Args) == 0) {
             return scalar(sql);
         } else {
-            std::array<PgParam, sizeof...(Args)> p = {PgParam::from(args)...};
+            std::array<PgParam, sizeof...(Args)> p = {PgParam::from_borrowed(args)...};
             return scalar(sql, p);
         }
     }
@@ -560,7 +614,7 @@ public:
         if constexpr (sizeof...(Args) == 0) {
             return query_each(sql, {}, std::forward<RowFn>(on_row));
         } else {
-            std::array<PgParam, sizeof...(Args)> p = {PgParam::from(args)...};
+            std::array<PgParam, sizeof...(Args)> p = {PgParam::from_borrowed(args)...};
             return query_each(sql, p, std::forward<RowFn>(on_row));
         }
     }
@@ -611,7 +665,9 @@ public:
     void commit();
     // Run application row callbacks before deciding whether to commit.
     std::vector<std::int64_t> commit_with_pipeline(std::span<const PgPipelineItem> items);
+    void commit_with_pipeline_discard(std::span<const PgPipelineItem> items);
     void rollback() noexcept;
+    [[nodiscard]] bool is_active() const noexcept { return active_; }
     [[nodiscard]] PgConnection& connection() noexcept { return conn_; }
 
 private:
@@ -839,6 +895,21 @@ public:
             require_current();
             return result;
         }
+    }
+
+    // Variant exposing PgTransaction& so callers can fuse their final write pipeline + COMMIT into 1 RTT
+    // (after checking require_current()), while still enforcing pre-commit & post-commit lease fencing.
+    template <typename Fn>
+    void run_protected_tx_on(PgConnection& db, Fn&& fn, IsolationLevel level = IsolationLevel::ReadCommitted) {
+        require_current();
+        begin_and_enter_protected_tx(db, level);
+        PgTransaction tx(db, PgTransaction::AlreadyBegun{});
+        fn(db, tx);
+        if (tx.is_active()) {
+            require_current();
+            tx.commit();
+        }
+        require_current();
     }
 
     std::vector<std::int64_t> run_protected_pipeline_on(

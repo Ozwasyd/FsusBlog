@@ -656,7 +656,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         wire::Draft result{};
         bool mutated = false;
 
-        runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
+        runtime.lease.run_protected_tx_on(conn.get(), [&](pg::PgConnection& db, pg::PgTransaction& tx) {
             using P = pg::PgParam;
             constexpr std::string_view cmd_sql =
                 "SELECT fingerprint, article_id, revision, title, body, published "
@@ -762,7 +762,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
             };
             const std::array<P, 6> projection_p = {
                 P::i32(cmd.id), P::i64(next_rev), P::i32(next_pub_no),
-                P::uuid(admin.uuid), P::uuid(cmd.idempotency_key), P::bytea(fp),
+                P::uuid(admin.uuid), P::uuid(cmd.idempotency_key), P::bytea_view(fp),
             };
             const std::array<P, 1> prev_p = {P::i32(cmd.id)};
             const std::array<P, 4> pub_ups_p = {
@@ -785,7 +785,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
                     copy_meta_p, {}, true,
                 });
             } else {
-                ins_rev_p = {P::i32(cmd.id), P::i64(next_rev), P::text(cmd.title), P::text(cmd.body)};
+                ins_rev_p = {P::i32(cmd.id), P::i64(next_rev), P::text_view(cmd.title), P::text_view(cmd.body)};
                 batch_a.push_back({
                     "INSERT INTO public.article_revision (article_id, revision, title, body, happened_at) "
                     "VALUES ($1, $2, $3, $4, pg_catalog.clock_timestamp())",
@@ -865,7 +865,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
                 P::i32(next_pub_no),
                 P::i64(pub_id),
                 prev_pub_id ? P::i64(*prev_pub_id) : P::null(pg::oid::Int8),
-                P::text(hist_kind),
+                P::text_view(hist_kind),
                 P::timestamptz_ms(pub_ts_ms),
                 P::uuid(admin.uuid),
                 P::uuid(cmd.idempotency_key),
@@ -917,10 +917,11 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
             }
 
             // Emit Native Publication Proofs v2 (canonical hash + ECDSA P-256 signature + transparency log head)
-            const LockedPublicationSource locked_source{cur_rev, cmd.title, cmd.body};
+            // and fuse the final proof/head pipeline directly with COMMIT (saves 2 full PG RTTs!).
+            const LockedPublicationSource locked_source{cur_rev, cmd.title, cmd.body, publish_saved};
             record_publication_proof_v2(
                 runtime, db, cmd.id, pub_id, next_rev, next_pub_no, pub_ts_ms,
-                hist_kind, rights_snapshot_id, outbox_id, nullptr, publish_saved ? &locked_source : nullptr);
+                hist_kind, rights_snapshot_id, outbox_id, nullptr, &locked_source, &tx);
 
             result = wire::Draft{cmd.id, next_rev, std::move(cmd.title), std::move(cmd.body), true};
             mutated = true;
