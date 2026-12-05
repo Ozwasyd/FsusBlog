@@ -991,8 +991,8 @@ constexpr std::size_t kMaxMontLimbs = 64; // Supports up to 4096-bit odd moduli 
     return supported;
 }
 
-__attribute__((target("bmi2,adx")))
-[[nodiscard]] std::uint64_t addmul4_x86_64_bmi2(
+[[nodiscard]] __attribute__((target("bmi2,adx")))
+std::uint64_t addmul4_x86_64_bmi2(
     std::uint64_t* dst, const std::uint64_t* src, std::uint64_t s, std::uint64_t cin) noexcept {
     std::uint64_t lo, hi, zero;
     __asm__ (
