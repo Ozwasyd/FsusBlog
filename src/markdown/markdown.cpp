@@ -74,6 +74,17 @@ constexpr std::array<std::uint8_t, 16> InlineHighMasks{1, 2, 4, 8, 16, 32, 64, 1
     return std::string_view::npos;
 }
 
+[[nodiscard]] inline std::size_t find_double_byte_simd(
+    const char* data, std::size_t pos, std::size_t n, char target) noexcept {
+    while (pos + 1 < n) {
+        const std::size_t p = find_byte_simd(data, pos, n - 1, target);
+        if (p == std::string_view::npos) return std::string_view::npos;
+        if (data[p + 1] == target) return p;
+        pos = p + 1;
+    }
+    return std::string_view::npos;
+}
+
 template <const InlineByteClass& syntax>
 [[nodiscard]] std::size_t plain_inline_end(std::string_view line, std::size_t pos) noexcept {
     if (pos == line.size() || syntax.flags[static_cast<unsigned char>(line[pos])]) return pos;
@@ -124,7 +135,7 @@ public:
     }
 
     [[nodiscard]] inline std::size_t avail() const noexcept {
-        return (p_ < end_) ? static_cast<std::size_t>(end_ - p_) : 0uz;
+        return static_cast<std::size_t>(end_ - p_);
     }
 
     inline void retarget(std::string& out) {
@@ -401,12 +412,12 @@ std::string_view strip_inline_markdown_to_text(std::string_view line, std::strin
         const char c = line[pos];
         if (c == '`') {
             ++pos;
-            const auto end = std::min(line.find('`', pos), line.size());
+            const auto end = std::min(find_byte_simd(line.data(), pos, line.size(), '`'), line.size());
             scratch.append(line.substr(pos, end - pos));
             pos = end < line.size() ? end + 1 : end;
         } else if (c == '[' || (c == '!' && pos + 1 < line.size() && line[pos + 1] == '[')) {
             pos += c == '[' ? 1 : 2;
-            const auto end = std::min(line.find(']', pos), line.size());
+            const auto end = std::min(find_byte_simd(line.data(), pos, line.size(), ']'), line.size());
             scratch.append(line.substr(pos, end - pos));
             pos = end < line.size() ? end + 1 : end;
             if (pos < line.size() && line[pos] == '(') {
@@ -501,15 +512,17 @@ void render_inlines(MdOut& out, std::string_view line, const HtmlRenderOptions& 
                 const bool dbl = (i + 1 < n && line[i + 1] == '$');
                 const std::uint16_t bit = dbl ? kNoDol2 : kNoDol1;
                 if ((no_close_mask & bit) == 0) {
-                    std::string_view d = dbl ? "$$" : "$";
-                    auto close = line.find(d, i + d.size());
-                    if (close != std::string_view::npos && close > i + d.size()) {
+                    const std::size_t dlen = dbl ? 2uz : 1uz;
+                    const auto close = dbl
+                        ? find_double_byte_simd(line.data(), i + 2, n, '$')
+                        : find_byte_simd(line.data(), i + 1, n, '$');
+                    if (close != std::string_view::npos && close > i + dlen) {
                         if (saw_math) *saw_math = true;
                         if (dbl) out.append("<span class=\"fsus-math-display\">", 32);
                         else out.append("<span class=\"fsus-math-inline\">", 31);
-                        append_html_escaped(out, line.substr(i + d.size(), close - (i + d.size())));
+                        append_html_escaped(out, line.substr(i + dlen, close - (i + dlen)));
                         out.append("</span>", 7);
-                        i = close + d.size();
+                        i = close + dlen;
                         continue;
                     }
                     if (close == std::string_view::npos) no_close_mask |= bit;
@@ -561,8 +574,7 @@ void render_inlines(MdOut& out, std::string_view line, const HtmlRenderOptions& 
                 if (i + 1 < n && line[i + 1] == ch) {
                     const std::uint16_t bit = (ch == '*') ? kNoStar2 : kNoUnder2;
                     if ((no_close_mask & bit) == 0) {
-                        std::string_view d = line.substr(i, 2);
-                        auto close = line.find(d, i + 2);
+                        const auto close = find_double_byte_simd(line.data(), i + 2, n, ch);
                         if (close != std::string_view::npos && close > i + 2) {
                             out.append("<strong>", 8);
                             render_inlines(out, line.substr(i + 2, close - (i + 2)), opts, saw_math, depth + 1);
@@ -590,7 +602,7 @@ void render_inlines(MdOut& out, std::string_view line, const HtmlRenderOptions& 
             case '~': {
                 if (i + 1 < n && line[i + 1] == '~') {
                     if ((no_close_mask & kNoTilde2) == 0) {
-                        auto close = line.find("~~", i + 2);
+                        const auto close = find_double_byte_simd(line.data(), i + 2, n, '~');
                         if (close != std::string_view::npos && close > i + 2) {
                             out.append("<del>", 5);
                             render_inlines(out, line.substr(i + 2, close - (i + 2)), opts, saw_math, depth + 1);
@@ -643,7 +655,7 @@ TableCells split_table_cells(std::string_view row) noexcept {
 }
 
 bool is_table_delimiter_row(std::string_view line, std::size_t expected_cols) noexcept {
-    if (line.find('|') == std::string_view::npos) return false;
+    if (find_byte_simd(line.data(), 0, line.size(), '|') == std::string_view::npos) return false;
     const auto cells = split_table_cells(line);
     if (cells.size() != expected_cols || cells.empty()) return false;
     for (auto c : cells) {
@@ -834,7 +846,7 @@ bool append_stripped_inline_out(MdOut& dest, std::string_view line) {
         switch (c) {
             case '`': {
                 ++pos;
-                const auto end = std::min(line.find('`', pos), n);
+                const auto end = std::min(find_byte_simd(line.data(), pos, n, '`'), n);
                 push_slice(line.substr(pos, end - pos));
                 pos = end < n ? end + 1 : end;
                 break;
@@ -850,7 +862,7 @@ bool append_stripped_inline_out(MdOut& dest, std::string_view line) {
                 [[fallthrough]];
             case '[': {
                 ++pos;
-                const auto end = std::min(line.find(']', pos), n);
+                const auto end = std::min(find_byte_simd(line.data(), pos, n, ']'), n);
                 push_slice(line.substr(pos, end - pos));
                 pos = end < n ? end + 1 : end;
                 if (pos < n && line[pos] == '(') {
@@ -916,7 +928,7 @@ scan_markdown(std::string_view markdown, bool enforce_author_budget) {
 
     std::size_t pos = 0;
     while (pos <= markdown.size()) {
-        std::size_t nl = markdown.find('\n', pos);
+        std::size_t nl = find_byte_simd(markdown.data(), pos, markdown.size(), '\n');
         std::size_t line_end = (nl == std::string_view::npos) ? markdown.size() : nl;
         std::string_view raw_line = markdown.substr(pos, line_end - pos);
         std::string_view line = raw_line;
@@ -999,8 +1011,8 @@ scan_markdown(std::string_view markdown, bool enforce_author_budget) {
                     feat.has_task_list = true;
                 }
                 if (!feat.has_footnote && trimmed.find("[^") != std::string_view::npos) feat.has_footnote = true;
-                if (!feat.has_math && trimmed.find('$') != std::string_view::npos) feat.has_math = true;
-                if (!feat.has_table && trimmed.find('|') != std::string_view::npos) feat.has_table = true;
+                if (!feat.has_math && find_byte_simd(trimmed.data(), 0, trimmed.size(), '$') != std::string_view::npos) feat.has_math = true;
+                if (!feat.has_table && find_byte_simd(trimmed.data(), 0, trimmed.size(), '|') != std::string_view::npos) feat.has_table = true;
             }
         }
 
@@ -1160,7 +1172,7 @@ std::string render_safe_html(std::string_view markdown, HtmlRenderOptions opts) 
             }
 
             // GFM Table
-            if (cur.has_next() && trimmed.find('|') != std::string_view::npos) {
+            if (cur.has_next() && find_byte_simd(trimmed.data(), 0, trimmed.size(), '|') != std::string_view::npos) {
                 const auto hdr_cells = split_table_cells(trimmed);
                 if (!hdr_cells.empty() && is_table_delimiter_row(cur.peek_next(), hdr_cells.size())) {
                     flush_pending_group();
@@ -1173,7 +1185,7 @@ std::string render_safe_html(std::string_view markdown, HtmlRenderOptions opts) 
                     out.append("</tr></thead><tbody>", 20);
                     cur.advance();
                     cur.advance();
-                    while (cur.has_more() && cur.line().find('|') != std::string_view::npos) {
+                    while (cur.has_more() && find_byte_simd(cur.line().data(), 0, cur.line().size(), '|') != std::string_view::npos) {
                         const auto rcells = split_table_cells(cur.line());
                         out.append("<tr>", 4);
                         for (std::size_t col = 0; col < hdr_cells.size(); ++col) {
@@ -1270,7 +1282,7 @@ std::string render_safe_html(std::string_view markdown, HtmlRenderOptions opts) 
                 out.flush();
                 // Any literal '<' emitted inside this paragraph came from the inline
                 // renderer. Keep links, code, emphasized text and media outside groups.
-                const bool plain = para_buf.find('<', text_start) == std::string::npos;
+                const bool plain = find_byte_simd(para_buf.data(), text_start, para_buf.size(), '<') == std::string_view::npos;
                 para_buf.append("</p>\n", 5);
                 out.retarget(html);
                 if (plain) {
@@ -1358,7 +1370,7 @@ ExtractedSearchDocument extract_text(std::string_view markdown) {
                             cur_code.clear();
                             std::size_t cp = fence_body_start;
                             while (cp < pos) {
-                                std::size_t cnl = markdown.find('\n', cp);
+                                std::size_t cnl = find_byte_simd(md_data, cp, pos, '\n');
                                 std::size_t cend = (cnl == std::string_view::npos || cnl >= pos) ? pos : cnl;
                                 std::string_view cline = markdown.substr(cp, cend - cp);
                                 if (!cline.empty() && cline.back() == '\r') cline.remove_suffix(1);
