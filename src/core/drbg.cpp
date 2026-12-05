@@ -285,16 +285,16 @@ void CtrDrbgAes256::generate_kat(std::span<std::uint8_t> out, std::span<const st
     if (additional_input.empty() && out.size() <= 80) [[likely]] {
         const std::size_t out_blocks = (out.size() + 15) / 16;
         const std::size_t total_blocks = out_blocks + 3; // <= 8 blocks
-        alignas(16) std::array<std::uint8_t, 8 * 16> burst{};
-        aes_.generate_ctr_be128_blocks(v_.span(), burst.data(), total_blocks);
+        alignas(16) std::uint8_t burst[8 * 16];
+        aes_.generate_ctr_be128_blocks(v_.span(), burst, total_blocks);
         if (!out.empty()) {
-            std::memcpy(out.data(), burst.data(), out.size());
+            std::memcpy(out.data(), burst, out.size());
         }
         const std::size_t upd_off = out_blocks * 16;
-        std::memcpy(key_.data(), burst.data() + upd_off, KeyLen);
-        std::memcpy(v_.data(), burst.data() + upd_off + KeyLen, BlockLen);
+        std::memcpy(key_.data(), burst + upd_off, KeyLen);
+        std::memcpy(v_.data(), burst + upd_off + KeyLen, BlockLen);
         aes_.init_aes256_ecb_only(key_.cspan());
-        sec::secure_zero(burst);
+        sec::secure_zero(burst, total_blocks * 16);
         ++reseed_counter_;
         return;
     }

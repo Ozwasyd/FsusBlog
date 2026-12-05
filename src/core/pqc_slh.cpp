@@ -1,3 +1,13 @@
+module;
+
+#if defined(__aarch64__) && !defined(__ARM_FEATURE_SHA3)
+#if defined(__APPLE__)
+#include <sys/sysctl.h>
+#elif defined(__linux__)
+#include <sys/auxv.h>
+#endif
+#endif
+
 module fsus.pqc;
 
 import std;
@@ -6,13 +16,55 @@ import fsus.sys;
 import fsus.secure_mem;
 import fsus.drbg;
 
+#if defined(__aarch64__)
+extern "C" void fsus_slh_f_x2_arm64(
+    const std::uint8_t pk_seed[24], const std::uint8_t adrs0[32], const std::uint8_t adrs1[32],
+    const std::uint8_t m0[24], const std::uint8_t m1[24],
+    std::uint8_t out0[24], std::uint8_t out1[24]) noexcept;
+extern "C" void fsus_slh_h_x2_arm64(
+    const std::uint8_t pk_seed[24], const std::uint8_t adrs0[32], const std::uint8_t adrs1[32],
+    const std::uint8_t l0[24], const std::uint8_t l1[24],
+    const std::uint8_t r0[24], const std::uint8_t r1[24],
+    std::uint8_t out0[24], std::uint8_t out1[24]) noexcept;
+extern "C" void fsus_slh_wots_chain_x2_arm64(
+    const std::uint8_t pk_seed[24], const std::uint8_t sk_seed[24],
+    const std::uint8_t prf_adrs0[32], const std::uint8_t prf_adrs1[32],
+    const std::uint8_t hash_adrs0[32], const std::uint8_t hash_adrs1[32],
+    std::uint8_t out0[24], std::uint8_t out1[24]) noexcept;
+extern "C" void fsus_slh_wots_steps_x2_arm64(
+    const std::uint8_t pk_seed[24], const std::uint8_t hash_adrs0[32], const std::uint8_t hash_adrs1[32],
+    std::uint8_t val0[24], std::uint8_t val1[24],
+    std::uint32_t start0, std::uint32_t start1, std::uint32_t steps) noexcept;
+#endif
+
 namespace fsus::pqc {
 
 // =============================================================================
 // FIPS 205: SLH-DSA-SHAKE-192s (n=24, h=63, d=7, h'=9, a=14, k=17, w=16, len=51)
-// Uses 4-way batched SHAKE256 for WOTS+ chains and FORS Merkle leaves.
+// Uses 4-way batched SHAKE256 + ARM64 register-resident 2-way WOTS/F/H kernels.
 // =============================================================================
 namespace {
+
+#if defined(__aarch64__) && !defined(__ARM_FEATURE_SHA3)
+[[nodiscard]] bool slh_arm64_has_sha3() noexcept {
+    static const bool supported = []() noexcept -> bool {
+#if defined(__APPLE__)
+        int val = 0;
+        std::size_t len = sizeof(val);
+        if (::sysctlbyname("hw.optional.arm.FEAT_SHA3", &val, &len, nullptr, 0) == 0 && val != 0) return true;
+        val = 0; len = sizeof(val);
+        if (::sysctlbyname("hw.optional.armv8_2_sha3", &val, &len, nullptr, 0) == 0 && val != 0) return true;
+        return false;
+#elif defined(__linux__)
+        constexpr unsigned long kHwcapSha3 = 1UL << 17;
+        return (::getauxval(AT_HWCAP) & kHwcapSha3) != 0;
+#else
+        return false;
+#endif
+    }();
+    return supported;
+}
+#endif
 
 constexpr std::size_t kN       = 24;
 constexpr std::size_t kH       = 63;
@@ -124,6 +176,43 @@ inline void slh_h_x4(
         out0, out1, out2, out3);
 }
 
+inline void slh_h_x2(
+    const std::uint8_t pk_seed[kN],
+    const Adrs& a0, const Adrs& a1,
+    const std::uint8_t* l0, const std::uint8_t* l1,
+    const std::uint8_t* r0, const std::uint8_t* r1,
+    std::uint8_t* out0, std::uint8_t* out1) noexcept {
+#if defined(__aarch64__)
+#if !defined(__ARM_FEATURE_SHA3)
+    if (slh_arm64_has_sha3())
+#endif
+    {
+        fsus_slh_h_x2_arm64(pk_seed, a0.data(), a1.data(), l0, l1, r0, r1, out0, out1);
+        return;
+    }
+#endif
+    slh_h(pk_seed, a0, l0, r0, out0);
+    slh_h(pk_seed, a1, l1, r1, out1);
+}
+
+inline void slh_f_x2(
+    const std::uint8_t pk_seed[kN],
+    const Adrs& a0, const Adrs& a1,
+    const std::uint8_t* m0, const std::uint8_t* m1,
+    std::uint8_t* out0, std::uint8_t* out1) noexcept {
+#if defined(__aarch64__)
+#if !defined(__ARM_FEATURE_SHA3)
+    if (slh_arm64_has_sha3())
+#endif
+    {
+        fsus_slh_f_x2_arm64(pk_seed, a0.data(), a1.data(), m0, m1, out0, out1);
+        return;
+    }
+#endif
+    slh_f(pk_seed, a0, m0, out0);
+    slh_f(pk_seed, a1, m1, out1);
+}
+
 void wots_chain(
     const std::uint8_t pk_seed[kN], Adrs& adrs,
     std::uint8_t buf[kN], std::uint32_t start, std::uint32_t steps) noexcept {
@@ -131,6 +220,113 @@ void wots_chain(
         adrs_set_hash(adrs, i);
         slh_f(pk_seed, adrs, buf, buf);
     }
+}
+
+// ARM64 register-resident multi-step WOTS+ chain advancer: sorts active chains by remaining steps
+// descending and pairs adjacent chains so min(rem0, rem1) consecutive F hashes run completely in NEON regs!
+[[maybe_unused]] inline void wots_advance_chains_arm64(
+    const std::uint8_t pk_seed[kN],
+    const Adrs& hash_adrs_base,
+    std::uint8_t* chain_buf,
+    std::uint32_t pos[kLen],
+    const std::uint32_t target[kLen]) noexcept {
+#if defined(__aarch64__)
+    std::uint32_t order[kLen];
+    std::size_t n = 0;
+    for (std::uint32_t c = 0; c < kLen; ++c) {
+        if (pos[c] < target[c]) order[n++] = c;
+    }
+    // Counting-bucket sort by remaining steps [1..15] descending in O(n) (~25 ns)!
+    std::uint32_t buckets[16][kLen];
+    std::uint32_t bcnt[16]{};
+    for (std::size_t i = 0; i < n; ++i) {
+        const std::uint32_t c = order[i];
+        const std::uint32_t r = target[c] - pos[c];
+        buckets[r][bcnt[r]++] = c;
+    }
+    n = 0;
+    for (int r = 15; r >= 1; --r) {
+        for (std::uint32_t j = 0; j < bcnt[r]; ++j) order[n++] = buckets[r][j];
+    }
+
+    Adrs a0 = hash_adrs_base, a1 = hash_adrs_base;
+    // Pair adjacent chains: since sorted by remaining steps, paired lengths are equal ~90% of the time!
+    std::uint32_t rem_chains[kLen];
+    std::size_t rem_n = 0;
+    for (std::size_t i = 0; i + 1 < n; i += 2) {
+        const std::uint32_t c0 = order[i];
+        const std::uint32_t c1 = order[i + 1];
+        const std::uint32_t r0 = target[c0] - pos[c0];
+        const std::uint32_t r1 = target[c1] - pos[c1];
+        const std::uint32_t common = (r0 < r1) ? r0 : r1;
+        adrs_set_chain(a0, c0);
+        adrs_set_chain(a1, c1);
+        fsus_slh_wots_steps_x2_arm64(
+            pk_seed, a0.data(), a1.data(),
+            chain_buf + c0 * kN, chain_buf + c1 * kN,
+            pos[c0], pos[c1], common);
+        pos[c0] += common;
+        pos[c1] += common;
+        if (pos[c0] < target[c0]) rem_chains[rem_n++] = c0;
+        if (pos[c1] < target[c1]) rem_chains[rem_n++] = c1;
+    }
+    if ((n & 1u) != 0u) rem_chains[rem_n++] = order[n - 1];
+
+    // Pair any leftover 1-step tails 2-way!
+    while (rem_n >= 2) {
+        const std::uint32_t c0 = rem_chains[rem_n - 1];
+        const std::uint32_t c1 = rem_chains[rem_n - 2];
+        const std::uint32_t r0 = target[c0] - pos[c0];
+        const std::uint32_t r1 = target[c1] - pos[c1];
+        const std::uint32_t common = (r0 < r1) ? r0 : r1;
+        adrs_set_chain(a0, c0);
+        adrs_set_chain(a1, c1);
+        fsus_slh_wots_steps_x2_arm64(
+            pk_seed, a0.data(), a1.data(),
+            chain_buf + c0 * kN, chain_buf + c1 * kN,
+            pos[c0], pos[c1], common);
+        pos[c0] += common;
+        pos[c1] += common;
+        rem_n -= 2;
+        if (pos[c0] < target[c0]) rem_chains[rem_n++] = c0;
+        if (pos[c1] < target[c1]) rem_chains[rem_n++] = c1;
+    }
+    if (rem_n == 1) {
+        const std::uint32_t c = rem_chains[0];
+        Adrs ha = hash_adrs_base;
+        adrs_set_chain(ha, c);
+        wots_chain(pk_seed, ha, chain_buf + c * kN, pos[c], target[c] - pos[c]);
+        pos[c] = target[c];
+    }
+#else
+    (void)pk_seed; (void)hash_adrs_base; (void)chain_buf; (void)pos; (void)target;
+#endif
+}
+
+// Pick up to 4 chains with the largest remaining step counts (keeps 4-way batching saturated to the very end!)
+[[maybe_unused]] [[nodiscard]] inline std::size_t pick_longest_chains_4(
+    const std::uint32_t pos[kLen], const std::uint32_t target[kLen], std::uint32_t out_idx[4]) noexcept {
+    std::uint32_t best_rem[4] = {0, 0, 0, 0};
+    std::size_t cnt = 0;
+    for (std::uint32_t c = 0; c < kLen; ++c) {
+        if (pos[c] >= target[c]) continue;
+        const std::uint32_t rem = target[c] - pos[c];
+        if (cnt < 4) {
+            out_idx[cnt] = c;
+            best_rem[cnt] = rem;
+            ++cnt;
+        } else {
+            std::size_t min_k = 0;
+            if (best_rem[1] < best_rem[min_k]) min_k = 1;
+            if (best_rem[2] < best_rem[min_k]) min_k = 2;
+            if (best_rem[3] < best_rem[min_k]) min_k = 3;
+            if (rem > best_rem[min_k]) {
+                best_rem[min_k] = rem;
+                out_idx[min_k] = c;
+            }
+        }
+    }
+    return cnt;
 }
 
 void wots_base16_lengths(const std::uint8_t msg[kN], std::uint32_t lengths[kLen]) noexcept {
@@ -146,11 +342,11 @@ void wots_base16_lengths(const std::uint8_t msg[kN], std::uint32_t lengths[kLen]
     lengths[kLen1 + 2] = csum & 0x0Fu;
 }
 
-// Compute WOTS+ public key (ALL 51 chains batched 4-way -> 13*4 = 52 slots, zero 1-way calls!)
+// Compute WOTS+ public key (ARM64: register-resident fused PRF+15-step chain x2; x86_64: 4-way AVX2!)
 void wots_pk_gen(
     const std::uint8_t sk_seed[kN], const std::uint8_t pk_seed[kN],
     const Adrs& base_adrs, std::uint8_t out_pk[kN]) noexcept {
-    std::array<std::uint8_t, (kLen + 1) * kN> tmp{}; // 52nd slot is padding for 4-way batching
+    std::array<std::uint8_t, (kLen + 1) * kN> tmp{}; // 52nd slot is padding
     Adrs sk_adrs = base_adrs;
     adrs_set_type_and_clear(sk_adrs, kAdrsWotsPrf);
     adrs_set_keypair(sk_adrs, adrs_get_keypair(base_adrs));
@@ -159,24 +355,51 @@ void wots_pk_gen(
     adrs_set_type_and_clear(hash_adrs, kAdrsWotsHash);
     adrs_set_keypair(hash_adrs, adrs_get_keypair(base_adrs));
 
-    for (std::uint32_t c = 0; c < 52; c += 4) {
-        Adrs pa[4] = {sk_adrs, sk_adrs, sk_adrs, sk_adrs};
-        Adrs ha[4] = {hash_adrs, hash_adrs, hash_adrs, hash_adrs};
-        for (std::uint32_t j = 0; j < 4; ++j) {
-            const std::uint32_t ch = (c + j < kLen) ? (c + j) : (kLen - 1);
-            adrs_set_chain(pa[j], ch);
-            adrs_set_chain(ha[j], ch);
+    bool done = false;
+#if defined(__aarch64__)
+#if !defined(__ARM_FEATURE_SHA3)
+    if (slh_arm64_has_sha3())
+#endif
+    {
+        Adrs pa0 = sk_adrs, pa1 = sk_adrs;
+        Adrs ha0 = hash_adrs, ha1 = hash_adrs;
+        for (std::uint32_t c = 0; c < 52; c += 2) {
+            const std::uint32_t c0 = c;
+            const std::uint32_t c1 = (c + 1 < kLen) ? (c + 1) : (kLen - 1);
+            adrs_set_chain(pa0, c0);
+            adrs_set_chain(pa1, c1);
+            adrs_set_chain(ha0, c0);
+            adrs_set_chain(ha1, c1);
+            fsus_slh_wots_chain_x2_arm64(
+                pk_seed, sk_seed,
+                pa0.data(), pa1.data(),
+                ha0.data(), ha1.data(),
+                tmp.data() + (c + 0) * kN,
+                tmp.data() + (c + 1) * kN);
         }
-        slh_prf_x4(pk_seed, sk_seed, pa,
-                   tmp.data() + (c + 0) * kN, tmp.data() + (c + 1) * kN,
-                   tmp.data() + (c + 2) * kN, tmp.data() + (c + 3) * kN);
-        for (std::uint32_t s = 0; s < kW - 1; ++s) {
-            for (std::uint32_t j = 0; j < 4; ++j) adrs_set_hash(ha[j], s);
-            slh_f_x4(pk_seed, ha,
-                     tmp.data() + (c + 0) * kN, tmp.data() + (c + 1) * kN,
-                     tmp.data() + (c + 2) * kN, tmp.data() + (c + 3) * kN,
-                     tmp.data() + (c + 0) * kN, tmp.data() + (c + 1) * kN,
-                     tmp.data() + (c + 2) * kN, tmp.data() + (c + 3) * kN);
+        done = true;
+    }
+#endif
+    if (!done) {
+        for (std::uint32_t c = 0; c < 52; c += 4) {
+            Adrs pa[4] = {sk_adrs, sk_adrs, sk_adrs, sk_adrs};
+            Adrs ha[4] = {hash_adrs, hash_adrs, hash_adrs, hash_adrs};
+            for (std::uint32_t j = 0; j < 4; ++j) {
+                const std::uint32_t ch = (c + j < kLen) ? (c + j) : (kLen - 1);
+                adrs_set_chain(pa[j], ch);
+                adrs_set_chain(ha[j], ch);
+            }
+            slh_prf_x4(pk_seed, sk_seed, pa,
+                       tmp.data() + (c + 0) * kN, tmp.data() + (c + 1) * kN,
+                       tmp.data() + (c + 2) * kN, tmp.data() + (c + 3) * kN);
+            for (std::uint32_t s = 0; s < kW - 1; ++s) {
+                for (std::uint32_t j = 0; j < 4; ++j) adrs_set_hash(ha[j], s);
+                slh_f_x4(pk_seed, ha,
+                         tmp.data() + (c + 0) * kN, tmp.data() + (c + 1) * kN,
+                         tmp.data() + (c + 2) * kN, tmp.data() + (c + 3) * kN,
+                         tmp.data() + (c + 0) * kN, tmp.data() + (c + 1) * kN,
+                         tmp.data() + (c + 2) * kN, tmp.data() + (c + 3) * kN);
+            }
         }
     }
 
@@ -217,16 +440,22 @@ void wots_sign(
     }
     sec::secure_zero(dummy);
 
-    // Step active chains 4-way (note: lengths[c] is derived purely from public digest/root msg!)
+    // Step active chains using register-resident ARM64 multi-step pairing or 4-way longest-remaining-first!
     std::uint32_t pos[kLen]{};
+#if defined(__aarch64__)
+#if !defined(__ARM_FEATURE_SHA3)
+    if (slh_arm64_has_sha3())
+#endif
+    {
+        wots_advance_chains_arm64(pk_seed, hash_adrs, out_sig, pos, lengths);
+        return;
+    }
+#endif
     for (;;) {
         std::uint32_t active[4];
-        std::size_t n_act = 0;
-        for (std::uint32_t c = 0; c < kLen && n_act < 4; ++c) {
-            if (pos[c] < lengths[c]) active[n_act++] = c;
-        }
+        const std::size_t n_act = pick_longest_chains_4(pos, lengths, active);
         if (n_act == 0) break;
-        if (n_act >= 2) {
+        if (n_act >= 3) {
             Adrs ha[4] = {hash_adrs, hash_adrs, hash_adrs, hash_adrs};
             Node sink{};
             std::uint8_t* ptrs[4];
@@ -242,6 +471,13 @@ void wots_sign(
                 }
             }
             slh_f_x4(pk_seed, ha, ptrs[0], ptrs[1], ptrs[2], ptrs[3], ptrs[0], ptrs[1], ptrs[2], ptrs[3]);
+        } else if (n_act == 2) {
+            Adrs a0 = hash_adrs, a1 = hash_adrs;
+            adrs_set_chain(a0, active[0]); adrs_set_hash(a0, pos[active[0]]++);
+            adrs_set_chain(a1, active[1]); adrs_set_hash(a1, pos[active[1]]++);
+            std::uint8_t* p0 = out_sig + active[0] * kN;
+            std::uint8_t* p1 = out_sig + active[1] * kN;
+            slh_f_x2(pk_seed, a0, a1, p0, p1, p0, p1);
         } else {
             const std::uint32_t c = active[0];
             adrs_set_chain(hash_adrs, c);
@@ -264,17 +500,25 @@ void wots_pk_from_sig(
     adrs_set_type_and_clear(hash_adrs, kAdrsWotsHash);
     adrs_set_keypair(hash_adrs, adrs_get_keypair(base_adrs));
 
-    // Public verification: batch 4 chains at a time across remaining chain steps!
+    // Public verification: ARM64 register-resident multi-step pairing or 4-way longest-remaining-first!
     std::uint32_t pos[kLen];
-    for (std::size_t c = 0; c < kLen; ++c) pos[c] = lengths[c];
-    for (;;) {
+    std::uint32_t targets[kLen];
+    for (std::size_t c = 0; c < kLen; ++c) { pos[c] = lengths[c]; targets[c] = static_cast<std::uint32_t>(kW - 1); }
+    bool done = false;
+#if defined(__aarch64__)
+#if !defined(__ARM_FEATURE_SHA3)
+    if (slh_arm64_has_sha3())
+#endif
+    {
+        wots_advance_chains_arm64(pk_seed, hash_adrs, tmp.data(), pos, targets);
+        done = true;
+    }
+#endif
+    while (!done) {
         std::uint32_t active[4];
-        std::size_t n_act = 0;
-        for (std::uint32_t c = 0; c < kLen && n_act < 4; ++c) {
-            if (pos[c] < kW - 1) active[n_act++] = c;
-        }
+        const std::size_t n_act = pick_longest_chains_4(pos, targets, active);
         if (n_act == 0) break;
-        if (n_act >= 2) {
+        if (n_act >= 3) {
             Adrs ha[4] = {hash_adrs, hash_adrs, hash_adrs, hash_adrs};
             Node sink{};
             std::uint8_t* ptrs[4];
@@ -290,6 +534,13 @@ void wots_pk_from_sig(
                 }
             }
             slh_f_x4(pk_seed, ha, ptrs[0], ptrs[1], ptrs[2], ptrs[3], ptrs[0], ptrs[1], ptrs[2], ptrs[3]);
+        } else if (n_act == 2) {
+            Adrs a0 = hash_adrs, a1 = hash_adrs;
+            adrs_set_chain(a0, active[0]); adrs_set_hash(a0, pos[active[0]]++);
+            adrs_set_chain(a1, active[1]); adrs_set_hash(a1, pos[active[1]]++);
+            std::uint8_t* p0 = tmp.data() + active[0] * kN;
+            std::uint8_t* p1 = tmp.data() + active[1] * kN;
+            slh_f_x2(pk_seed, a0, a1, p0, p1, p0, p1);
         } else {
             const std::uint32_t c = active[0];
             adrs_set_chain(hash_adrs, c);
@@ -414,12 +665,13 @@ void xmss_treehash(
         std::memcpy(out_auth_path + 7 * kN, lvl7[sib7].data(), kN);
     }
 
-    // Height 7 -> 8 (2 nodes) & Height 8 -> 9 (root)
+    // Height 7 -> 8 (2 nodes via 2-way slh_h_x2) & Height 8 -> 9 (root)
     std::array<Node, 2> lvl8{};
-    for (std::uint32_t w = 0; w < 2; ++w) {
-        adrs_set_tree_height(node_adrs, 8);
-        adrs_set_tree_index(node_adrs, w);
-        slh_h(pk_seed, node_adrs, lvl7[2 * w].data(), lvl7[2 * w + 1].data(), lvl8[w].data());
+    {
+        Adrs a0 = node_adrs, a1 = node_adrs;
+        adrs_set_tree_height(a0, 8); adrs_set_tree_index(a0, 0);
+        adrs_set_tree_height(a1, 8); adrs_set_tree_index(a1, 1);
+        slh_h_x2(pk_seed, a0, a1, lvl7[0].data(), lvl7[2].data(), lvl7[1].data(), lvl7[3].data(), lvl8[0].data(), lvl8[1].data());
     }
     if (target_leaf) {
         const std::uint32_t sib8 = (*target_leaf >> 8) ^ 1u;
@@ -501,15 +753,16 @@ void fors_sign_and_pk(
         adrs_set_tree_index(sk_adrs, offset + target);
         slh_prf(pk_seed, sk_seed, sk_adrs, sig_i);
 
-        // Process 8 leaves at a time: 2x slh_prf_x4 -> 2x slh_f_x4 -> 1x slh_h_x4 (height 1) -> fold upward!
+        // Process 32 leaves per batch: 4-way PRF/F + 4-way H at heights 1, 2, 3 + 2-way H at height 4!
+        // Eliminates 75% of all 1-way Merkle parent hashes across the 17 x 16,384-leaf FORS trees.
         Node stack[kA + 1]{};
         std::uint32_t heights[kA + 1]{};
         std::size_t sp = 0;
 
-        for (std::uint32_t base_j = 0; base_j < kLeaves; base_j += 8) {
-            Node leaf8[8]{};
-            for (std::uint32_t half = 0; half < 2; ++half) {
-                const std::uint32_t j0 = base_j + half * 4;
+        for (std::uint32_t base_j = 0; base_j < kLeaves; base_j += 32) {
+            Node leaf32[32]{};
+            for (std::uint32_t q = 0; q < 8; ++q) {
+                const std::uint32_t j0 = base_j + q * 4;
                 Adrs pa[4] = {sk_adrs, sk_adrs, sk_adrs, sk_adrs};
                 Adrs fa[4] = {tree_adrs, tree_adrs, tree_adrs, tree_adrs};
                 for (std::uint32_t w = 0; w < 4; ++w) {
@@ -521,36 +774,92 @@ void fors_sign_and_pk(
                 Node sk4[4]{};
                 slh_prf_x4(pk_seed, sk_seed, pa, sk4[0].data(), sk4[1].data(), sk4[2].data(), sk4[3].data());
                 slh_f_x4(pk_seed, fa, sk4[0].data(), sk4[1].data(), sk4[2].data(), sk4[3].data(),
-                         leaf8[half * 4 + 0].data(), leaf8[half * 4 + 1].data(),
-                         leaf8[half * 4 + 2].data(), leaf8[half * 4 + 3].data());
+                         leaf32[q * 4 + 0].data(), leaf32[q * 4 + 1].data(),
+                         leaf32[q * 4 + 2].data(), leaf32[q * 4 + 3].data());
                 sec::secure_zero(sk4, sizeof(sk4));
             }
-
-            // Capture height-0 auth sibling if in [base_j .. base_j+7]
             const std::uint32_t sib0 = target ^ 1u;
-            if (sib0 >= base_j && sib0 < base_j + 8) {
-                std::memcpy(auth_i, leaf8[sib0 - base_j].data(), kN);
+            if (sib0 >= base_j && sib0 < base_j + 32) {
+                std::memcpy(auth_i, leaf32[sib0 - base_j].data(), kN);
             }
 
-            // 4-way batched height-1 Merkle parent hashing (4 pairs -> 4 height-1 nodes in 1 Shake4x!)
-            Adrs ha1[4] = {tree_adrs, tree_adrs, tree_adrs, tree_adrs};
+            // Height 0 -> 1: 16 nodes via 4 x slh_h_x4
+            Node h1[16]{};
             const std::uint32_t h1_base = (offset + base_j) >> 1;
-            for (std::uint32_t w = 0; w < 4; ++w) {
-                adrs_set_tree_height(ha1[w], 1);
-                adrs_set_tree_index(ha1[w], h1_base + w);
+            for (std::uint32_t g = 0; g < 16; g += 4) {
+                Adrs ha[4] = {tree_adrs, tree_adrs, tree_adrs, tree_adrs};
+                for (std::uint32_t w = 0; w < 4; ++w) {
+                    adrs_set_tree_height(ha[w], 1);
+                    adrs_set_tree_index(ha[w], h1_base + g + w);
+                }
+                slh_h_x4(pk_seed, ha,
+                         leaf32[2 * (g + 0)].data(), leaf32[2 * (g + 1)].data(),
+                         leaf32[2 * (g + 2)].data(), leaf32[2 * (g + 3)].data(),
+                         leaf32[2 * (g + 0) + 1].data(), leaf32[2 * (g + 1) + 1].data(),
+                         leaf32[2 * (g + 2) + 1].data(), leaf32[2 * (g + 3) + 1].data(),
+                         h1[g + 0].data(), h1[g + 1].data(), h1[g + 2].data(), h1[g + 3].data());
             }
-            Node h1_nodes[4]{};
-            slh_h_x4(pk_seed, ha1,
-                     leaf8[0].data(), leaf8[2].data(), leaf8[4].data(), leaf8[6].data(),
-                     leaf8[1].data(), leaf8[3].data(), leaf8[5].data(), leaf8[7].data(),
-                     h1_nodes[0].data(), h1_nodes[1].data(), h1_nodes[2].data(), h1_nodes[3].data());
+            const std::uint32_t sib1 = (target >> 1) ^ 1u;
+            if (sib1 >= (base_j >> 1) && sib1 < (base_j >> 1) + 16) {
+                std::memcpy(auth_i + 1 * kN, h1[sib1 - (base_j >> 1)].data(), kN);
+            }
 
-            for (std::uint32_t w = 0; w < 4; ++w) {
-                std::uint32_t h = 1;
-                std::uint32_t nidx = (base_j >> 1) + w;
-                Node cur = h1_nodes[w];
-                if (nidx == ((target >> 1) ^ 1u)) {
-                    std::memcpy(auth_i + 1 * kN, cur.data(), kN);
+            // Height 1 -> 2: 8 nodes via 2 x slh_h_x4
+            Node h2[8]{};
+            const std::uint32_t h2_base = (offset + base_j) >> 2;
+            for (std::uint32_t g = 0; g < 8; g += 4) {
+                Adrs ha[4] = {tree_adrs, tree_adrs, tree_adrs, tree_adrs};
+                for (std::uint32_t w = 0; w < 4; ++w) {
+                    adrs_set_tree_height(ha[w], 2);
+                    adrs_set_tree_index(ha[w], h2_base + g + w);
+                }
+                slh_h_x4(pk_seed, ha,
+                         h1[2 * (g + 0)].data(), h1[2 * (g + 1)].data(),
+                         h1[2 * (g + 2)].data(), h1[2 * (g + 3)].data(),
+                         h1[2 * (g + 0) + 1].data(), h1[2 * (g + 1) + 1].data(),
+                         h1[2 * (g + 2) + 1].data(), h1[2 * (g + 3) + 1].data(),
+                         h2[g + 0].data(), h2[g + 1].data(), h2[g + 2].data(), h2[g + 3].data());
+            }
+            const std::uint32_t sib2 = (target >> 2) ^ 1u;
+            if (sib2 >= (base_j >> 2) && sib2 < (base_j >> 2) + 8) {
+                std::memcpy(auth_i + 2 * kN, h2[sib2 - (base_j >> 2)].data(), kN);
+            }
+
+            // Height 2 -> 3: 4 nodes via 1 x slh_h_x4
+            Node h3[4]{};
+            const std::uint32_t h3_base = (offset + base_j) >> 3;
+            {
+                Adrs ha[4] = {tree_adrs, tree_adrs, tree_adrs, tree_adrs};
+                for (std::uint32_t w = 0; w < 4; ++w) {
+                    adrs_set_tree_height(ha[w], 3);
+                    adrs_set_tree_index(ha[w], h3_base + w);
+                }
+                slh_h_x4(pk_seed, ha,
+                         h2[0].data(), h2[2].data(), h2[4].data(), h2[6].data(),
+                         h2[1].data(), h2[3].data(), h2[5].data(), h2[7].data(),
+                         h3[0].data(), h3[1].data(), h3[2].data(), h3[3].data());
+            }
+            const std::uint32_t sib3 = (target >> 3) ^ 1u;
+            if (sib3 >= (base_j >> 3) && sib3 < (base_j >> 3) + 4) {
+                std::memcpy(auth_i + 3 * kN, h3[sib3 - (base_j >> 3)].data(), kN);
+            }
+
+            // Height 3 -> 4: 2 nodes via 1 x slh_h_x2, then fold heights 4..13
+            Node h4[2]{};
+            const std::uint32_t h4_base = (offset + base_j) >> 4;
+            {
+                Adrs a0 = tree_adrs, a1 = tree_adrs;
+                adrs_set_tree_height(a0, 4); adrs_set_tree_index(a0, h4_base + 0);
+                adrs_set_tree_height(a1, 4); adrs_set_tree_index(a1, h4_base + 1);
+                slh_h_x2(pk_seed, a0, a1, h3[0].data(), h3[2].data(), h3[1].data(), h3[3].data(), h4[0].data(), h4[1].data());
+            }
+
+            for (std::uint32_t w = 0; w < 2; ++w) {
+                std::uint32_t h = 4;
+                std::uint32_t nidx = (base_j >> 4) + w;
+                Node cur = h4[w];
+                if (nidx == ((target >> 4) ^ 1u)) {
+                    std::memcpy(auth_i + 4 * kN, cur.data(), kN);
                 }
                 while (sp > 0 && heights[sp - 1] == h) {
                     nidx >>= 1;

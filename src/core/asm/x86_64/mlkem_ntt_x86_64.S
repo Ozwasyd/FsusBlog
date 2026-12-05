@@ -483,6 +483,84 @@ L_avx2_kem_intt_l7:
     vzeroupper
     ret
 
+// -----------------------------------------------------------------------------
+// void fsus_mlkem_polyvec_dot3_avx2(
+//     int16_t r[256], const int16_t a[3][256], const int16_t b[3][256],
+//     const int16_t* bm_zetas)
+//   rdi = r, rsi = a, rdx = b, rcx = bm_zetas.
+//   Fused 3-way lazy 32-bit basemul dot product via vpmaddwd (3 Montgomery reductions vs 15!).
+// -----------------------------------------------------------------------------
+    .p2align 4
+    .globl SYM(fsus_mlkem_polyvec_dot3_avx2)
+SYM(fsus_mlkem_polyvec_dot3_avx2):
+    vpbroadcastw L_kem_q(%rip), %ymm15
+    vpbroadcastw L_kem_qinv(%rip), %ymm14
+    vpbroadcastd L_kem_even_mask(%rip), %ymm13
+    vpbroadcastd L_kem_odd_mask(%rip), %ymm12
+    vmovdqa      L_kem_pair_swap(%rip), %ymm11
+    xorq    %rax, %rax
+    xorq    %r8,  %r8
+
+    .p2align 4
+L_avx2_kem_dot3:
+    // k = 0
+    vmovdqu (%rsi, %rax), %ymm5
+    vmovdqu (%rdx, %rax), %ymm6
+    vpand   %ymm13, %ymm5, %ymm7
+    vpmaddwd %ymm6, %ymm7, %ymm0        // a0 * b0
+    vpand   %ymm12, %ymm5, %ymm8
+    vpmaddwd %ymm6, %ymm8, %ymm1        // a1 * b1
+    vpshufb %ymm11, %ymm6, %ymm9
+    vpmaddwd %ymm9, %ymm5, %ymm2        // a0*b1 + a1*b0
+
+    // k = 1, 2
+    .irp disp, 512, 1024
+    vmovdqu \disp(%rsi, %rax), %ymm5
+    vmovdqu \disp(%rdx, %rax), %ymm6
+    vpand   %ymm13, %ymm5, %ymm7
+    vpmaddwd %ymm6, %ymm7, %ymm7
+    vpaddd  %ymm7,  %ymm0, %ymm0
+    vpand   %ymm12, %ymm5, %ymm8
+    vpmaddwd %ymm6, %ymm8, %ymm8
+    vpaddd  %ymm8,  %ymm1, %ymm1
+    vpshufb %ymm11, %ymm6, %ymm9
+    vpmaddwd %ymm9, %ymm5, %ymm9
+    vpaddd  %ymm9,  %ymm2, %ymm2
+    .endr
+
+    // 1. Reduce sum(a1*b1) -> t1, add t1 * bm_zetas into sum(a0*b0)
+    vpmullw  %ymm14, %ymm1, %ymm3
+    vpand    %ymm13, %ymm3, %ymm3
+    vpmaddwd %ymm15, %ymm3, %ymm3
+    vpsubd   %ymm3,  %ymm1, %ymm1
+    vpsrld   $16,    %ymm1, %ymm1
+    vpmovzxwd (%rcx, %r8),  %ymm3
+    vpmaddwd %ymm3,  %ymm1, %ymm1
+    vpaddd   %ymm1,  %ymm0, %ymm0
+
+    // 2. Reduce c0 (even slots) and c1 (already in odd slots)
+    vpmullw  %ymm14, %ymm0, %ymm3
+    vpand    %ymm13, %ymm3, %ymm3
+    vpmaddwd %ymm15, %ymm3, %ymm3
+    vpsubd   %ymm3,  %ymm0, %ymm0
+    vpsrld   $16,    %ymm0, %ymm0
+
+    vpmullw  %ymm14, %ymm2, %ymm4
+    vpand    %ymm13, %ymm4, %ymm4
+    vpmaddwd %ymm15, %ymm4, %ymm4
+    vpsubd   %ymm4,  %ymm2, %ymm2
+
+    vpblendw $0xAA,  %ymm2, %ymm0, %ymm0
+    vmovdqu  %ymm0,  (%rdi, %rax)
+
+    addq    $32, %rax
+    addq    $16, %r8
+    cmpq    $512, %rax
+    jne     L_avx2_kem_dot3
+
+    vzeroupper
+    ret
+
     .section .rodata
     .p2align 5
 L_kem_q:
@@ -491,6 +569,15 @@ L_kem_qinv:
     .short -3327
 L_kem_barrett:
     .short 20159
+    .p2align 4
+L_kem_even_mask:
+    .long 0x0000FFFF
+L_kem_odd_mask:
+    .long 0xFFFF0000
+    .p2align 5
+L_kem_pair_swap:
+    .byte 2,3, 0,1, 6,7, 4,5, 10,11, 8,9, 14,15, 12,13
+    .byte 2,3, 0,1, 6,7, 4,5, 10,11, 8,9, 14,15, 12,13
     .p2align 5
 L_kem_deint_shuf:
     // De-interleaves 8 int16_t [a0,a1,b0,b1,c0,c1,d0,d1] -> [a0,b0,c0,d0, a1,b1,c1,d1] in each 128-bit lane

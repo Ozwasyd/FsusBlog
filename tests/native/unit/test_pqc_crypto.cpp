@@ -875,6 +875,91 @@ void test_phase30_flat_lru_and_key_zeroization() {
     std::cout << "  [PASS] Phase 30 Flat Intrusive ShardedLruCache & Key Zeroization\n";
 }
 
+void test_phase31_pqc_asm_and_stitched_siv() {
+    // 1. Stitched AES-256-GCM-SIV seal/open across ALL boundary lengths + in-place aliasing + tamper zeroization
+    {
+        std::array<std::uint8_t, 32> key{};
+        for (std::size_t i = 0; i < 32; ++i) key[i] = static_cast<std::uint8_t>(0x31u + i * 7u);
+        pqc::Aes256GcmSivContext siv;
+        siv.init(key);
+
+        constexpr std::size_t kLens[] = {
+            0, 1, 15, 16, 17, 63, 64, 65, 127, 128, 129, 143, 144, 191, 192, 193, 255, 256, 257, 1023, 4096, 16384
+        };
+        constexpr std::size_t kAads[] = {0, 1, 15, 16, 65, 129, 257};
+        for (std::size_t li = 0; li < std::size(kLens); ++li) {
+            const std::size_t len = kLens[li];
+            const std::size_t aad_len = kAads[li % std::size(kAads)];
+            std::array<std::uint8_t, 12> nonce{};
+            for (std::size_t i = 0; i < 12; ++i) nonce[i] = static_cast<std::uint8_t>(li * 13u + i);
+            std::vector<std::uint8_t> aad(aad_len), pt(len), ct(len), out(len);
+            for (std::size_t i = 0; i < aad_len; ++i) aad[i] = static_cast<std::uint8_t>((i * 29u + li) & 0xFFu);
+            for (std::size_t i = 0; i < len; ++i) pt[i] = static_cast<std::uint8_t>((i * 53u + 0x5Au + li) & 0xFFu);
+
+            std::array<std::uint8_t, 16> tag{};
+            siv.seal(nonce, aad, pt, ct.data(), tag);
+            require(siv.open(nonce, aad, ct, tag, out.data()), "Stitched AES-256-GCM-SIV open succeeds");
+            require(out == pt, "Stitched AES-256-GCM-SIV open matches plaintext bit-exact");
+
+            // In-place aliasing (dst == src)
+            std::vector<std::uint8_t> inplace = ct;
+            require(siv.open(nonce, aad, inplace, tag, inplace.data()), "In-place AES-256-GCM-SIV open succeeds");
+            require(inplace == pt, "In-place AES-256-GCM-SIV open matches plaintext bit-exact");
+
+            // Tampered ciphertext/tag must fail closed AND zeroize dst_plaintext
+            auto bad_tag = tag;
+            bad_tag[15] ^= 0x80u;
+            std::fill(out.begin(), out.end(), std::uint8_t{0xCCu});
+            require(!siv.open(nonce, aad, ct, bad_tag, out.data()), "Tampered tag rejected by stitched SIV open");
+            std::uint8_t rem_or = 0;
+            for (auto b : out) rem_or |= b;
+            check(rem_or == 0u, "Tampered stitched SIV open scrubs output buffer completely");
+        }
+        siv.wipe();
+    }
+
+    // 2. Multi-seed ML-KEM-768 roundtrip stressing branchless NEON rej_uniform, 3-block SHAKE128, dot3, NEON codecs
+    {
+        for (std::uint8_t s = 0; s < 16; ++s) {
+            std::array<std::uint8_t, 32> d{}, z{}, m{};
+            for (std::size_t i = 0; i < 32; ++i) {
+                d[i] = static_cast<std::uint8_t>(s * 17u + i * 3u + 1u);
+                z[i] = static_cast<std::uint8_t>(s * 31u + i * 5u + 2u);
+                m[i] = static_cast<std::uint8_t>(s * 43u + i * 7u + 3u);
+            }
+            auto kp = pqc::ml_kem_768_keygen_internal(d, z);
+            auto enc = pqc::ml_kem_768_encaps_internal(kp.ek, m);
+            require(enc.has_value(), "ML-KEM-768 encaps succeeds across multi-seed stress");
+            std::array<std::uint8_t, pqc::kMlKem768SsBytes> ss_dec{};
+            require(pqc::ml_kem_768_decaps_internal(kp.dk.cspan(), enc->ct, ss_dec), "ML-KEM-768 decaps succeeds");
+            require(sec::ct_equal(enc->ss.cspan(), ss_dec), "ML-KEM-768 shared secret matches bit-exact");
+        }
+    }
+
+    // 3. Multi-seed ML-DSA-65 sign/verify stressing 15-pair 5-block SHAKE128, dot5/dot5_sub, NEON freeze/decompose/hint
+    {
+        for (std::uint8_t s = 0; s < 8; ++s) {
+            std::array<std::uint8_t, pqc::kMlDsa65SeedBytes> seed{};
+            std::array<std::uint8_t, 32> rnd{};
+            for (std::size_t i = 0; i < 32; ++i) {
+                seed[i] = static_cast<std::uint8_t>(0x80u + s * 19u + i);
+                rnd[i] = static_cast<std::uint8_t>(0x10u + s * 23u + i);
+            }
+            pqc::MlDsa65SigningContext sctx;
+            require(sctx.init_from_seed(seed), "ML-DSA-65 signing context init_from_seed succeeds");
+            pqc::MlDsa65VerifyContext vctx;
+            require(vctx.init_from_pk(sctx.public_key()), "ML-DSA-65 verify context init_from_pk succeeds");
+            std::array<std::uint8_t, pqc::kMlDsa65SigBytes> sig{};
+            const std::string msg = "phase31-pqc-lazy-dot-stress-" + std::to_string(s);
+            require(sctx.sign_internal(as_bytes(msg), {}, rnd, sig, true), "ML-DSA-65 sign_internal succeeds");
+            require(vctx.verify(as_bytes(msg), sig, {}, true), "ML-DSA-65 verify succeeds");
+            sig[100] ^= 0x01u;
+            require(!vctx.verify(as_bytes(msg), sig, {}, true), "ML-DSA-65 rejects tampered signature");
+        }
+    }
+    std::cout << "  [PASS] Phase 31 PQC Lazy-Dot ASM, NEON Codecs & Stitched AES-256-GCM-SIV\n";
+}
+
 const fsus::test::Registrar reg_pqc_post{"pqc", "post_and_acvp_kats", fsus::test::Tier::Fast, test_pqc_post_and_acvp_kats};
 const fsus::test::Registrar reg_pqc_life{"pqc", "mlkem768_mldsa65_slhdsa_lifecycle", fsus::test::Tier::Fast, test_pqc_mlkem768_and_mldsa65_lifecycle};
 const fsus::test::Registrar reg_pqc_sec{"pqc", "secure_mem_drbg_envelope_v3", fsus::test::Tier::Fast, test_pqc_secure_mem_drbg_and_envelope_v3};
@@ -883,5 +968,6 @@ const fsus::test::Registrar reg_pqc_hsm{"pqc", "pkcs11_hsm_and_keystore", fsus::
 const fsus::test::Registrar reg_pqc_tls{"pqc", "tls13_tcp_and_x509", fsus::test::Tier::Fast, test_pqc_tls13_tcp_and_x509};
 const fsus::test::Registrar reg_pqc_webauthn{"pqc", "webauthn_cose_mldsa65", fsus::test::Tier::Fast, test_pqc_webauthn_cose_mldsa65};
 const fsus::test::Registrar reg_pqc_p30{"pqc", "phase30_flat_lru_and_key_zeroization", fsus::test::Tier::Fast, test_phase30_flat_lru_and_key_zeroization};
+const fsus::test::Registrar reg_pqc_p31{"pqc", "phase31_pqc_asm_and_stitched_siv", fsus::test::Tier::Fast, test_phase31_pqc_asm_and_stitched_siv};
 
 } // namespace
