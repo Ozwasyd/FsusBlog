@@ -18,22 +18,21 @@ import std;
 import fsus.types;
 import fsus.sys;
 import fsus.json;
+import fsus.secure_mem;
+
+#if defined(__aarch64__) && defined(__ARM_FEATURE_SHA512)
+extern "C" void fsus_sha512_blocks_arm64(std::uint64_t state[8], const std::uint8_t* blocks, std::size_t nblocks) noexcept;
+#endif
 
 namespace fsus::crypto {
 
 bool fixed_time_equals(std::span<const std::uint8_t> a, std::span<const std::uint8_t> b) noexcept {
-    if (a.size() != b.size()) return false;
-    volatile std::uint8_t diff = 0;
-    for (std::size_t i = 0; i < a.size(); ++i) {
-        diff = static_cast<std::uint8_t>(diff | (a[i] ^ b[i]));
-    }
-    return diff == 0;
+    return sec::ct_equal(a, b);
 }
 
 namespace {
 inline void secure_zero(std::span<std::uint8_t> buf) noexcept {
-    volatile std::uint8_t* p = buf.data();
-    for (std::size_t i = 0; i < buf.size(); ++i) p[i] = 0;
+    sec::secure_zero(buf);
 }
 } // namespace
 
@@ -340,7 +339,7 @@ alignas(64) constexpr std::array<std::uint64_t, 80> K512 = {
     0x4cc5d4becb3e42b6ULL, 0x597f299cfc657e2aULL, 0x5fcb6fab3ad6faecULL, 0x6c44198c4a475817ULL
 };
 
-#if defined(__aarch64__) && (defined(__clang__) || defined(__GNUC__))
+#if defined(__aarch64__) && !defined(__ARM_FEATURE_SHA512) && (defined(__clang__) || defined(__GNUC__))
 [[nodiscard]] bool arm64_has_sha512() noexcept {
     static const bool supported = []() noexcept -> bool {
 #if defined(__APPLE__)
@@ -359,88 +358,16 @@ alignas(64) constexpr std::array<std::uint64_t, 80> K512 = {
     }();
     return supported;
 }
-
-__attribute__((target("sha3")))
-void sha512_compress_blocks_arm_hw(std::array<std::uint64_t, 8>& st, const std::uint8_t* blk, std::size_t nblocks) noexcept {
-    uint64x2_t ab = vld1q_u64(&st[0]);
-    uint64x2_t cd = vld1q_u64(&st[2]);
-    uint64x2_t ef = vld1q_u64(&st[4]);
-    uint64x2_t gh = vld1q_u64(&st[6]);
-    const std::uint64_t* kp = K512.data();
-
-    #define SHA512_ARM_RND2(MREG, KOFF)                                            \
-        do {                                                                        \
-            const uint64x2_t wk_ = vaddq_u64((MREG), vld1q_u64(kp + (KOFF)));      \
-            const uint64x2_t sum_ = vaddq_u64(gh, vextq_u64(wk_, wk_, 1));         \
-            const uint64x2_t fg_ = vextq_u64(ef, gh, 1);                           \
-            const uint64x2_t de_ = vextq_u64(cd, ef, 1);                           \
-            const uint64x2_t t1_ = vsha512hq_u64(sum_, fg_, de_);                  \
-            const uint64x2_t new_ef_ = vaddq_u64(cd, t1_);                         \
-            const uint64x2_t new_ab_ = vsha512h2q_u64(t1_, cd, ab);                \
-            gh = ef;                                                                \
-            ef = new_ef_;                                                           \
-            cd = ab;                                                                \
-            ab = new_ab_;                                                           \
-        } while (0)
-
-    #define SHA512_ARM_STEP(M0, M1, M4, M5, M7, KOFF)                              \
-        do {                                                                        \
-            SHA512_ARM_RND2(M0, KOFF);                                              \
-            const uint64x2_t mid_ = vextq_u64((M4), (M5), 1);                      \
-            (M0) = vsha512su1q_u64(vsha512su0q_u64((M0), (M1)), (M7), mid_);       \
-        } while (0)
-
-    for (std::size_t b = 0; b < nblocks; ++b, blk += 128) {
-        const uint64x2_t ab0 = ab, cd0 = cd, ef0 = ef, gh0 = gh;
-        uint64x2_t m0 = vreinterpretq_u64_u8(vrev64q_u8(vld1q_u8(blk + 0)));
-        uint64x2_t m1 = vreinterpretq_u64_u8(vrev64q_u8(vld1q_u8(blk + 16)));
-        uint64x2_t m2 = vreinterpretq_u64_u8(vrev64q_u8(vld1q_u8(blk + 32)));
-        uint64x2_t m3 = vreinterpretq_u64_u8(vrev64q_u8(vld1q_u8(blk + 48)));
-        uint64x2_t m4 = vreinterpretq_u64_u8(vrev64q_u8(vld1q_u8(blk + 64)));
-        uint64x2_t m5 = vreinterpretq_u64_u8(vrev64q_u8(vld1q_u8(blk + 80)));
-        uint64x2_t m6 = vreinterpretq_u64_u8(vrev64q_u8(vld1q_u8(blk + 96)));
-        uint64x2_t m7 = vreinterpretq_u64_u8(vrev64q_u8(vld1q_u8(blk + 112)));
-
-        for (std::size_t r = 0; r < 64; r += 16) {
-            SHA512_ARM_STEP(m0, m1, m4, m5, m7, r + 0);
-            SHA512_ARM_STEP(m1, m2, m5, m6, m0, r + 2);
-            SHA512_ARM_STEP(m2, m3, m6, m7, m1, r + 4);
-            SHA512_ARM_STEP(m3, m4, m7, m0, m2, r + 6);
-            SHA512_ARM_STEP(m4, m5, m0, m1, m3, r + 8);
-            SHA512_ARM_STEP(m5, m6, m1, m2, m4, r + 10);
-            SHA512_ARM_STEP(m6, m7, m2, m3, m5, r + 12);
-            SHA512_ARM_STEP(m7, m0, m3, m4, m6, r + 14);
-        }
-        SHA512_ARM_RND2(m0, 64);
-        SHA512_ARM_RND2(m1, 66);
-        SHA512_ARM_RND2(m2, 68);
-        SHA512_ARM_RND2(m3, 70);
-        SHA512_ARM_RND2(m4, 72);
-        SHA512_ARM_RND2(m5, 74);
-        SHA512_ARM_RND2(m6, 76);
-        SHA512_ARM_RND2(m7, 78);
-
-        ab = vaddq_u64(ab, ab0);
-        cd = vaddq_u64(cd, cd0);
-        ef = vaddq_u64(ef, ef0);
-        gh = vaddq_u64(gh, gh0);
-    }
-
-    #undef SHA512_ARM_STEP
-    #undef SHA512_ARM_RND2
-
-    vst1q_u64(&st[0], ab);
-    vst1q_u64(&st[2], cd);
-    vst1q_u64(&st[4], ef);
-    vst1q_u64(&st[6], gh);
-}
 #endif
 
 void sha512_compress_blocks(std::array<std::uint64_t, 8>& st, const std::uint8_t* blk, std::size_t nblocks) noexcept {
     if (nblocks == 0) return;
-#if defined(__aarch64__) && (defined(__clang__) || defined(__GNUC__))
+#if defined(__aarch64__) && defined(__ARM_FEATURE_SHA512)
+    fsus_sha512_blocks_arm64(st.data(), blk, nblocks);
+    return;
+#elif defined(__aarch64__) && (defined(__clang__) || defined(__GNUC__))
     if (arm64_has_sha512()) {
-        sha512_compress_blocks_arm_hw(st, blk, nblocks);
+        fsus_sha512_blocks_arm64(st.data(), blk, nblocks);
         return;
     }
 #endif
@@ -795,7 +722,12 @@ std::array<std::uint8_t, 48> hmac_sha384(std::span<const std::uint8_t> key, std:
     Sha384 outer;
     outer.update(opad);
     outer.update(ih);
-    return outer.finalize();
+    auto out = outer.finalize();
+    sec::secure_zero(kpad);
+    sec::secure_zero(ipad);
+    sec::secure_zero(opad);
+    sec::secure_zero(ih);
+    return out;
 }
 
 std::array<std::uint8_t, 64> hmac_sha512(std::span<const std::uint8_t> key, std::span<const std::uint8_t> msg) noexcept {
@@ -1034,6 +966,18 @@ void hkdf_expand_label_sha256(
         n += context.size();
     }
     hkdf_expand_sha256(secret, std::span<const std::uint8_t>(hkdf_label.data(), n), out);
+}
+
+std::vector<std::uint8_t> hkdf_sha384(
+    std::span<const std::uint8_t> ikm,
+    std::span<const std::uint8_t> salt,
+    std::span<const std::uint8_t> info,
+    std::size_t length) {
+    auto prk = hkdf_extract_sha384(salt, ikm);
+    std::vector<std::uint8_t> out(length);
+    if (length > 0) hkdf_expand_sha384(prk, info, out);
+    sec::secure_zero(prk);
+    return out;
 }
 
 std::array<std::uint8_t, 48> hkdf_extract_sha384(
@@ -6556,6 +6500,53 @@ bool verify_leading_zero_bits(std::span<const std::uint8_t, 32> digest, std::uin
         if ((digest[full_bytes] & mask) != 0) return false;
     }
     return true;
+}
+
+bool verify_leading_zero_bits_384(std::span<const std::uint8_t, 48> digest, std::uint32_t difficulty_bits) noexcept {
+    if (difficulty_bits > 384) return false;
+    std::uint32_t full_bytes = difficulty_bits / 8;
+    std::uint32_t rem_bits = difficulty_bits % 8;
+    for (std::uint32_t i = 0; i < full_bytes; ++i) {
+        if (digest[i] != 0) return false;
+    }
+    if (rem_bits > 0) {
+        std::uint8_t mask = static_cast<std::uint8_t>(0xFFu << (8u - rem_bits));
+        if ((digest[full_bytes] & mask) != 0) return false;
+    }
+    return true;
+}
+
+std::uint32_t totp_compute_sha512(std::span<const std::uint8_t> secret, std::int64_t unix_seconds, int digits, int step_seconds) {
+    if (step_seconds <= 0) step_seconds = 30;
+    const std::uint64_t counter = (unix_seconds >= 0) ? static_cast<std::uint64_t>(unix_seconds / step_seconds) : 0ULL;
+    std::array<std::uint8_t, 8> msg{};
+    write_u64_be(msg.data(), counter);
+    auto mac = hmac_sha512(secret, msg);
+    const std::size_t off = static_cast<std::size_t>(mac[63] & 0x0Fu);
+    const std::uint32_t bin =
+        (static_cast<std::uint32_t>(mac[off] & 0x7Fu) << 24) |
+        (static_cast<std::uint32_t>(mac[off + 1]) << 16) |
+        (static_cast<std::uint32_t>(mac[off + 2]) << 8) |
+        static_cast<std::uint32_t>(mac[off + 3]);
+    sec::secure_zero(mac);
+    std::uint32_t mod = 1;
+    for (int i = 0; i < digits; ++i) mod *= 10u;
+    return bin % mod;
+}
+
+bool totp_verify_sha512(std::span<const std::uint8_t> secret, std::string_view code, std::int64_t unix_seconds, int window_steps) {
+    if (code.size() != 6) return false;
+    std::uint32_t parsed = 0;
+    for (char c : code) {
+        if (c < '0' || c > '9') return false;
+        parsed = parsed * 10u + static_cast<std::uint32_t>(c - '0');
+    }
+    std::uint32_t matched = 0;
+    for (int delta = -window_steps; delta <= window_steps; ++delta) {
+        const std::uint32_t expected = totp_compute_sha512(secret, unix_seconds + static_cast<std::int64_t>(delta) * 30, 6, 30);
+        matched |= sec::ct_eq_u32(parsed, expected);
+    }
+    return matched != 0u;
 }
 
 } // namespace fsus::crypto

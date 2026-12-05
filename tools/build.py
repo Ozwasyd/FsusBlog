@@ -133,7 +133,8 @@ def main() -> int:
     ap.add_argument('--pcm-only', action='store_true', help='Only generate sources and precompile .cppm -> .pcm')
     ap.add_argument('--clean', action='store_true', help='Clean build directory before building')
     ap.add_argument('--no-lto', action='store_true', help='Disable ThinLTO for faster debug/incremental link')
-    ap.add_argument('--native', action='store_true', help='Enable -march=native/-mcpu=native tuning')
+    ap.add_argument('--native', action='store_true', default=True, help='Enable -march=native/-mcpu=native tuning (default)')
+    ap.add_argument('--portable', action='store_true', help='Disable native tuning and build portable baseline ISA')
     ap.add_argument('--pgo-gen', action='store_true', help='Build with PGO profile generation (-fprofile-instr-generate)')
     ap.add_argument('--pgo-use', type=str, default='', help='Build with PGO profile data (-fprofile-instr-use=...)')
     ap.add_argument('--selftest', action='store_true', help='Also build modular tests/native/ -> build/bin/fsusblog-test-native')
@@ -183,8 +184,14 @@ def main() -> int:
             cxxflags.append('-fexperimental-library')
             link_opt_flags.append('-fexperimental-library')
     mach = platform.machine().lower()
-    if args.native:
-        arch_flags = ['-mcpu=native'] if mach in ('arm64', 'aarch64') else ['-march=native']
+    use_native = args.native and not args.portable
+    if use_native:
+        if mach in ('arm64', 'aarch64'):
+            arch_flags = ['-mcpu=native']
+        else:
+            arch_flags = ['-march=native']
+            if sys.platform.startswith('linux'):
+                arch_flags.append('-fno-plt')
     elif mach in ('arm64', 'aarch64'):
         arch_flags = ['-march=armv8-a+crc+crypto']
     elif mach in ('x86_64', 'amd64'):
@@ -195,6 +202,9 @@ def main() -> int:
         arch_flags = []
     cxxflags.extend(arch_flags)
     pcm_obj_flags.extend(arch_flags)
+    asmflags = [*arch_flags]
+    if sys.platform.startswith('linux'):
+        link_opt_flags.append('-ldl')
 
     # ThinLTO + optional PGO for cross-module inlining across C++23 named modules
     if not args.no_lto and not args.pcm_only:
@@ -292,13 +302,30 @@ def main() -> int:
                 pcm_obj_jobs.append(([clang, *pcm_obj_flags, *test_module_flags, '-c', str(pcm_file), '-o', str(obj_file)], f'test-pcm.o {mname}'))
             test_pcm_objs.append(obj_file)
 
-    # 3. Compile production implementation .cpp files under src/
+    # 3. Compile production implementation .cpp files and hand-written .S assembly kernels under src/
     cpp_files = sorted((repo / 'src').rglob('*.cpp'))
     lib_objs: list[pathlib.Path] = []
     entry_mains: dict[str, pathlib.Path] = {}
     compile_jobs = list(pcm_obj_jobs)
 
+    asm_arch_dir = 'arm64' if mach in ('arm64', 'aarch64') else ('x86_64' if mach in ('x86_64', 'amd64') else '')
+    if asm_arch_dir:
+        asm_root = repo / 'src' / 'core' / 'asm' / asm_arch_dir
+        if asm_root.exists():
+            for sf in sorted(asm_root.glob('*.S')):
+                rel = sf.relative_to(repo / 'src')
+                obj_file = obj_dir / ('__'.join(rel.parts) + '.o')
+                if not obj_file.exists() or sf.stat().st_mtime > obj_file.stat().st_mtime:
+                    print(f'  [ASM] src/{rel}')
+                    compile_jobs.append((
+                        [clang, *asmflags, '-c', str(sf), '-o', str(obj_file)],
+                        f'asm {rel}',
+                    ))
+                lib_objs.append(obj_file)
+
     for f in cpp_files:
+        if 'wasm' in f.parts:
+            continue
         rel = f.relative_to(repo / 'src')
         is_entry = f.name in ('server_main.cpp', 'cli_main.cpp', 'plugin_worker_main.cpp')
         if is_entry and 'prod' not in selected_targets:

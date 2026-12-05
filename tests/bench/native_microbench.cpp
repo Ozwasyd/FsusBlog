@@ -1,6 +1,9 @@
 import std;
 import fsus.types;
+import fsus.secure_mem;
 import fsus.crypto;
+import fsus.drbg;
+import fsus.pqc;
 import fsus.v1_crypto;
 import fsus.zip;
 import fsus.json;
@@ -58,6 +61,153 @@ void run_microbenchmarks() {
     }
     double sha_s = static_cast<double>(monotonic_ns() - t0) / 1e9;
     std::cout << std::format("  SHA-256 (HW/SW)             : {:8.1f} MB/s\n", 16.0 / sha_s);
+
+    // 1b. PQC HFT Kernels: SHA-384 ASM, SHAKE256, AES-256-GCM-SIV, CTR_DRBG, ML-KEM-768, ML-DSA-65, SLH-DSA-192s
+    t0 = monotonic_ns();
+    for (int i = 0; i < 16; ++i) {
+        buf[0] = static_cast<std::uint8_t>(i);
+        sink = static_cast<std::uint8_t>(sink ^ crypto::Sha384::hash(buf)[0]);
+    }
+    double sha384_s = static_cast<double>(monotonic_ns() - t0) / 1e9;
+    std::cout << std::format("  SHA-384 (ASM HW)            : {:8.1f} MB/s\n", 16.0 / sha384_s);
+
+    std::array<std::uint8_t, 48> s3_out{};
+    t0 = monotonic_ns();
+    for (int i = 0; i < 8; ++i) {
+        buf[0] = static_cast<std::uint8_t>(i);
+        pqc::shake256(buf, s3_out);
+        sink = static_cast<std::uint8_t>(sink ^ s3_out[0]);
+    }
+    double shake_s = static_cast<double>(monotonic_ns() - t0) / 1e9;
+    std::cout << std::format("  SHAKE256 (ASM FEAT_SHA3)    : {:8.1f} MB/s\n", 8.0 / shake_s);
+
+    {
+        std::array<std::uint8_t, 32> skey{};
+        std::array<std::uint8_t, 12> snonce{};
+        std::array<std::uint8_t, 16> stag{};
+        std::vector<std::uint8_t> sct(16384), spt(16384, 0x33u);
+        pqc::Aes256GcmSivContext siv;
+        siv.init(skey);
+        constexpr int siv_iters = 512; // 8 MiB
+        t0 = monotonic_ns();
+        for (int i = 0; i < siv_iters; ++i) {
+            snonce[0] = static_cast<std::uint8_t>(i);
+            siv.seal(snonce, {}, spt, sct.data(), stag);
+            sink = static_cast<std::uint8_t>(sink ^ stag[0]);
+        }
+        double siv_s = static_cast<double>(monotonic_ns() - t0) / 1e9;
+        std::cout << std::format("  AES-256-GCM-SIV seal (16KiB): {:8.1f} MB/s\n", 8.0 / siv_s);
+
+        t0 = monotonic_ns();
+        for (int i = 0; i < siv_iters; ++i) {
+            snonce[0] = static_cast<std::uint8_t>(i);
+            bool ok = siv.open(snonce, {}, sct, stag, spt.data());
+            sink = static_cast<std::uint8_t>(sink ^ static_cast<std::uint8_t>(ok));
+        }
+        double siv_open_s = static_cast<double>(monotonic_ns() - t0) / 1e9;
+        std::cout << std::format("  AES-256-GCM-SIV open (16KiB): {:8.1f} MB/s\n", 8.0 / siv_open_s);
+    }
+
+    {
+        std::array<std::uint8_t, 32> rnd{};
+        constexpr int drbg_iters = 10000;
+        t0 = monotonic_ns();
+        for (int i = 0; i < drbg_iters; ++i) {
+            drbg::fill_random(rnd);
+            sink = static_cast<std::uint8_t>(sink ^ rnd[0]);
+        }
+        const double drbg_ns = static_cast<double>(monotonic_ns() - t0) / drbg_iters;
+        std::cout << std::format("  CTR_DRBG-AES256-df (32 B)   : {:8.1f} ns/op\n", drbg_ns);
+    }
+
+    {
+        constexpr int kem_iters = 2000;
+        std::array<std::uint8_t, 32> d_seed{}, z_seed{}, m_seed{};
+        d_seed[0] = 1; z_seed[0] = 2; m_seed[0] = 3;
+        auto kp = pqc::ml_kem_768_keygen_internal(d_seed, z_seed);
+        t0 = monotonic_ns();
+        for (int i = 0; i < kem_iters; ++i) {
+            d_seed[1] = static_cast<std::uint8_t>(i);
+            kp = pqc::ml_kem_768_keygen_internal(d_seed, z_seed);
+            sink = static_cast<std::uint8_t>(sink ^ kp.ek[0]);
+        }
+        const double kg_us = static_cast<double>(monotonic_ns() - t0) / (1000.0 * kem_iters);
+
+        pqc::MlKem768EncapsResult enc{};
+        t0 = monotonic_ns();
+        for (int i = 0; i < kem_iters; ++i) {
+            m_seed[1] = static_cast<std::uint8_t>(i);
+            enc = pqc::ml_kem_768_encaps_internal(kp.ek, m_seed).value();
+            sink = static_cast<std::uint8_t>(sink ^ enc.ct[0]);
+        }
+        const double enc_us = static_cast<double>(monotonic_ns() - t0) / (1000.0 * kem_iters);
+
+        std::array<std::uint8_t, 32> ss{};
+        t0 = monotonic_ns();
+        for (int i = 0; i < kem_iters; ++i) {
+            (void)pqc::ml_kem_768_decaps_internal(kp.dk.cspan(), enc.ct, ss);
+            sink = static_cast<std::uint8_t>(sink ^ ss[0]);
+        }
+        const double dec_us = static_cast<double>(monotonic_ns() - t0) / (1000.0 * kem_iters);
+        std::cout << std::format("  ML-KEM-768 KeyGen           : {:8.2f} us/op\n", kg_us);
+        std::cout << std::format("  ML-KEM-768 Encaps           : {:8.2f} us/op\n", enc_us);
+        std::cout << std::format("  ML-KEM-768 Decaps           : {:8.2f} us/op\n", dec_us);
+    }
+
+    {
+        std::array<std::uint8_t, 32> xi{};
+        xi[0] = 0x42u;
+        const auto dsa_kp = pqc::ml_dsa_65_keygen_internal(xi);
+        pqc::MlDsa65SigningContext sctx;
+        (void)sctx.init_from_sk(dsa_kp.sk.cspan());
+        pqc::MlDsa65VerifyContext vctx;
+        (void)vctx.init_from_pk(dsa_kp.pk);
+        std::array<std::uint8_t, 384> msg384{};
+        std::array<std::uint8_t, pqc::kMlDsa65SigBytes> sig{};
+        constexpr int dsa_iters = 500;
+        t0 = monotonic_ns();
+        for (int i = 0; i < dsa_iters; ++i) {
+            msg384[0] = static_cast<std::uint8_t>(i);
+            msg384[1] = static_cast<std::uint8_t>(i >> 8);
+            (void)sctx.sign_hedged(msg384, sig);
+            sink = static_cast<std::uint8_t>(sink ^ sig[0]);
+        }
+        const double dsa_sign_us = static_cast<double>(monotonic_ns() - t0) / (1000.0 * dsa_iters);
+
+        t0 = monotonic_ns();
+        for (int i = 0; i < dsa_iters; ++i) {
+            const bool ok = vctx.verify(msg384, sig);
+            sink = static_cast<std::uint8_t>(sink ^ static_cast<std::uint8_t>(ok));
+        }
+        const double dsa_vfy_us = static_cast<double>(monotonic_ns() - t0) / (1000.0 * dsa_iters);
+        std::cout << std::format("  ML-DSA-65 Sign (pre-exp)    : {:8.2f} us/op\n", dsa_sign_us);
+        std::cout << std::format("  ML-DSA-65 Verify (pre-exp)  : {:8.2f} us/op\n", dsa_vfy_us);
+    }
+
+    {
+        std::array<std::uint8_t, 24> s1{}, s2{}, s3{};
+        s1[0] = 1; s2[0] = 2; s3[0] = 3;
+        const auto slh_kp = pqc::slh_dsa_shake_192s_keygen_internal(s1, s2, s3);
+        std::array<std::uint8_t, 24> opt{};
+        std::vector<std::uint8_t> slh_sig(pqc::kSlhDsa192sSigBytes);
+        const auto slh_msg = as_bytes("FsusBlogV3-SLH-Bench");
+        t0 = monotonic_ns();
+        (void)pqc::slh_dsa_shake_192s_sign_internal(
+            slh_kp.sk.cspan(), slh_msg, {}, opt,
+            std::span<std::uint8_t, pqc::kSlhDsa192sSigBytes>(slh_sig.data(), slh_sig.size()));
+        const double slh_sign_ms = static_cast<double>(monotonic_ns() - t0) / 1e6;
+        constexpr int slh_vfy_iters = 50;
+        t0 = monotonic_ns();
+        for (int i = 0; i < slh_vfy_iters; ++i) {
+            const bool ok = pqc::slh_dsa_shake_192s_verify(
+                slh_kp.pk, slh_msg,
+                std::span<const std::uint8_t, pqc::kSlhDsa192sSigBytes>(slh_sig.data(), slh_sig.size()));
+            sink = static_cast<std::uint8_t>(sink ^ static_cast<std::uint8_t>(ok));
+        }
+        const double slh_vfy_ms = static_cast<double>(monotonic_ns() - t0) / (1e6 * slh_vfy_iters);
+        std::cout << std::format("  SLH-DSA-192s Sign (offline) : {:8.2f} ms/op\n", slh_sign_ms);
+        std::cout << std::format("  SLH-DSA-192s Verify         : {:8.3f} ms/op\n", slh_vfy_ms);
+    }
 
     // Sign & verify distinct receipt-sized messages (includes RFC 6979 nonce generation).
     std::array<std::uint8_t, 32> signing_scalar;

@@ -2,6 +2,7 @@ export module fsus.crypto;
 
 import std;
 import fsus.types;
+import fsus.secure_mem;
 
 export namespace fsus::crypto {
 
@@ -61,6 +62,9 @@ public:
     }
     [[nodiscard]] std::array<std::uint8_t, 48> finalize() noexcept;
     [[nodiscard]] static std::array<std::uint8_t, 48> hash(std::span<const std::uint8_t> data) noexcept;
+    [[nodiscard]] static std::array<std::uint8_t, 48> hash(std::string_view text) noexcept {
+        return hash(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(text.data()), text.size()));
+    }
 
 private:
     std::array<std::uint64_t, 8> state_{};
@@ -99,6 +103,11 @@ void hkdf_expand_label_sha256(
     std::string_view label,
     std::span<const std::uint8_t> context,
     std::span<std::uint8_t> out) noexcept;
+[[nodiscard]] std::vector<std::uint8_t> hkdf_sha384(
+    std::span<const std::uint8_t> ikm,
+    std::span<const std::uint8_t> salt,
+    std::span<const std::uint8_t> info,
+    std::size_t length);
 [[nodiscard]] std::array<std::uint8_t, 48> hkdf_extract_sha384(
     std::span<const std::uint8_t> salt,
     std::span<const std::uint8_t> ikm) noexcept;
@@ -275,6 +284,8 @@ struct TlsIdentity {
 [[nodiscard]] std::optional<std::vector<std::uint8_t>> base32_decode(std::string_view text);
 [[nodiscard]] std::uint32_t totp_compute(std::span<const std::uint8_t> secret, std::int64_t unix_seconds, int digits = 6, int step_seconds = 30);
 [[nodiscard]] bool totp_verify(std::span<const std::uint8_t> secret, std::string_view code, std::int64_t unix_seconds, int window_steps = 1);
+[[nodiscard]] std::uint32_t totp_compute_sha512(std::span<const std::uint8_t> secret, std::int64_t unix_seconds, int digits = 6, int step_seconds = 30);
+[[nodiscard]] bool totp_verify_sha512(std::span<const std::uint8_t> secret, std::string_view code, std::int64_t unix_seconds, int window_steps = 1);
 
 // WebAuthn / FIDO2 Passkey Ceremonies (CBOR + COSE + AuthenticatorData + ClientDataJSON, matching Fido2 4.0.1 in V2)
 struct WebAuthnAttestationResult {
@@ -317,8 +328,45 @@ inline constexpr std::array<std::int32_t, 3> DefaultCoseAlgorithms = {-7, -8, -2
     std::span<const std::uint8_t> signature,
     bool require_user_verification = true);
 
-// Scoped PoW SHA-256 leading zero bits verification
+// Scoped PoW SHA-256 (legacy) and SHA-384 (unified 384-bit PQ) leading zero bits verification
 [[nodiscard]] bool verify_leading_zero_bits(std::span<const std::uint8_t, 32> digest, std::uint32_t difficulty_bits) noexcept;
+[[nodiscard]] bool verify_leading_zero_bits_384(std::span<const std::uint8_t, 48> digest, std::uint32_t difficulty_bits) noexcept;
+
+// Unified 384-bit session token generation & hashing (SHA-384, 48 B)
+[[nodiscard]] inline std::pair<std::string, std::array<std::uint8_t, 48>> generate_token_43_sha384() {
+    auto raw = random_bytes(32);
+    std::string tok = base64url_encode(raw);
+    auto dig = Sha384::hash(raw);
+    sec::secure_zero(raw);
+    return {std::move(tok), dig};
+}
+
+[[nodiscard]] inline std::pair<std::string, std::array<std::uint8_t, 48>> generate_token_hex_sha384() {
+    auto raw = random_bytes(32);
+    std::string tok = to_lower_hex(raw);
+    auto dig = Sha384::hash(raw);
+    sec::secure_zero(raw);
+    return {std::move(tok), dig};
+}
+
+[[nodiscard]] inline std::optional<std::array<std::uint8_t, 48>> hash_session_token_384(std::string_view tok) {
+    if (tok.empty() || tok.size() > 256) return std::nullopt;
+    if (tok.size() == 64) {
+        if (auto b = from_hex(tok, true); b && b->size() == 32) {
+            auto d = Sha384::hash(*b);
+            sec::secure_zero(*b);
+            return d;
+        }
+    }
+    if (tok.size() == 43) {
+        if (auto b = base64url_decode(tok); b && b->size() == 32) {
+            auto d = Sha384::hash(*b);
+            sec::secure_zero(*b);
+            return d;
+        }
+    }
+    return Sha384::hash(tok);
+}
 
 // Shared UUIDv4, session token, and HMAC-authenticated binary cursor templates
 [[nodiscard]] inline Uuid make_uuid_v4() {
@@ -405,6 +453,62 @@ struct SignedCursor {
         if (!raw || raw->size() != PayloadBytes + expected_scope.size() + MacBytes) return std::nullopt;
         const std::size_t signed_len = PayloadBytes + expected_scope.size();
         auto mac = hmac_sha256(key, std::span<const std::uint8_t>(raw->data(), signed_len));
+        if (!fixed_time_equals(std::span<const std::uint8_t>(raw->data() + signed_len, MacBytes),
+                               std::span<const std::uint8_t>(mac.data(), MacBytes))) {
+            return std::nullopt;
+        }
+        if (!expected_scope.empty() &&
+            std::string_view(reinterpret_cast<const char*>(raw->data() + PayloadBytes), expected_scope.size()) != expected_scope) {
+            return std::nullopt;
+        }
+        std::size_t off = 0;
+        std::tuple<Fields...> out{};
+        auto read_one = [&]<typename F>(F& dst) {
+            dst = detail::CursorFieldCodec<F>::read(raw->data() + off);
+            off += detail::CursorFieldCodec<F>::Size;
+        };
+        std::apply([&](auto&... elem) { (read_one(elem), ...); }, out);
+        return out;
+    }
+
+    [[nodiscard]] static std::optional<std::tuple<Fields...>> decode(
+        std::span<const std::uint8_t> key,
+        std::string_view token) {
+        return decode_scoped(key, token, {});
+    }
+};
+
+// Unified 384-bit HMAC-SHA384 authenticated binary cursor (up to 48-byte MAC).
+template <std::size_t MacBytes, typename... Fields>
+struct SignedCursor384 {
+    static_assert(MacBytes > 0 && MacBytes <= 48);
+    static constexpr std::size_t PayloadBytes = (0uz + ... + detail::CursorFieldCodec<Fields>::Size);
+
+    [[nodiscard]] static std::string encode_scoped(
+        std::span<const std::uint8_t> key,
+        std::string_view scope,
+        const Fields&... vals) {
+        std::vector<std::uint8_t> buf(PayloadBytes + scope.size() + MacBytes);
+        std::size_t off = 0;
+        ((detail::CursorFieldCodec<Fields>::write(buf.data() + off, vals), off += detail::CursorFieldCodec<Fields>::Size), ...);
+        if (!scope.empty()) std::memcpy(buf.data() + off, scope.data(), scope.size());
+        auto mac = hmac_sha384(key, std::span<const std::uint8_t>(buf.data(), PayloadBytes + scope.size()));
+        std::memcpy(buf.data() + PayloadBytes + scope.size(), mac.data(), MacBytes);
+        return base64url_encode(buf);
+    }
+
+    [[nodiscard]] static std::string encode(std::span<const std::uint8_t> key, const Fields&... vals) {
+        return encode_scoped(key, {}, vals...);
+    }
+
+    [[nodiscard]] static std::optional<std::tuple<Fields...>> decode_scoped(
+        std::span<const std::uint8_t> key,
+        std::string_view token,
+        std::string_view expected_scope) {
+        auto raw = base64url_decode(token);
+        if (!raw || raw->size() != PayloadBytes + expected_scope.size() + MacBytes) return std::nullopt;
+        const std::size_t signed_len = PayloadBytes + expected_scope.size();
+        auto mac = hmac_sha384(key, std::span<const std::uint8_t>(raw->data(), signed_len));
         if (!fixed_time_equals(std::span<const std::uint8_t>(raw->data() + signed_len, MacBytes),
                                std::span<const std::uint8_t>(mac.data(), MacBytes))) {
             return std::nullopt;

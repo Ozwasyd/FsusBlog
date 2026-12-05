@@ -106,7 +106,7 @@ void Tls13QuicServer::compute_transcript_hash(std::span<std::uint8_t> out_digest
 
 void Tls13QuicServer::compute_empty_hash(std::span<std::uint8_t> out_digest) const noexcept {
     if (cipher_ == CipherSuite::Aes256GcmSha384) {
-        auto d = crypto::Sha384::hash({});
+        auto d = crypto::Sha384::hash(std::span<const std::uint8_t>{});
         std::memcpy(out_digest.data(), d.data(), 48);
     } else {
         auto d = crypto::Sha256::hash(std::span<const std::uint8_t>{});
@@ -617,7 +617,7 @@ void Tls13QuicClient::compute_transcript_hash(std::span<std::uint8_t> out) const
 
 void Tls13QuicClient::compute_empty_hash(std::span<std::uint8_t> out) const noexcept {
     if (cipher_ == CipherSuite::Aes256GcmSha384) {
-        auto d = crypto::Sha384::hash({});
+        auto d = crypto::Sha384::hash(std::span<const std::uint8_t>{});
         std::memcpy(out.data(), d.data(), 48);
     } else {
         auto d = crypto::Sha256::hash(std::span<const std::uint8_t>{});

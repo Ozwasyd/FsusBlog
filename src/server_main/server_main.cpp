@@ -1,7 +1,9 @@
 import std;
 import fsus.types;
 import fsus.sys;
+import fsus.secure_mem;
 import fsus.crypto;
+import fsus.pqc;
 import fsus.aeds;
 import fsus.pg;
 import fsus.http;
@@ -12,6 +14,8 @@ int main(int argc, char** argv) {
     using namespace fsus;
 
     try {
+        sec::harden_process_memory();
+        (void)pqc::run_power_on_self_tests(false);
         std::string bind_host = sys::getenv_opt("FSUSBLOG_BIND_HOST").value_or("127.0.0.1");
         std::uint16_t bind_port = 5080;
         if (auto p_env = sys::getenv_opt("FSUSBLOG_PORT")) {
