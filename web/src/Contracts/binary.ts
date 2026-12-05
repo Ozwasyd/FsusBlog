@@ -42,60 +42,97 @@ export const toHex = (bytes: Uint8Array): string => {
 };
 export const dataView = (bytes: Uint8Array): DataView => new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
 
+// Shared 4-byte scratch buffer for zero-allocation endian-safe IEEE-754 float32 decoding.
+const F32_BUF = new ArrayBuffer(4);
+const F32_U8 = new Uint8Array(F32_BUF);
+const F32_DV = new DataView(F32_BUF);
+
+const MIN_VALID_UNIX_MS = -62_135_596_800_000;
+const MAX_VALID_UNIX_MS = 253_402_300_799_999;
+
 export class ProtocolError extends Error {
   override readonly name = 'ProtocolError';
 }
 
 export class ByteView {
   readonly data: Uint8Array;
-  readonly view: DataView;
+  private _view: DataView | undefined;
   private readonly fail: (field: string) => never;
 
   constructor(data: Uint8Array, fail: (field: string) => never) {
     this.data = data;
-    this.view = dataView(data);
     this.fail = fail;
   }
 
-  get length(): number { return this.data.byteLength; }
-  private at(offset: number, length: number, field = 'range'): DataView {
-    if (offset < 0 || length < 0 || offset > this.length - length) this.fail(field);
-    return this.view;
+  get view(): DataView {
+    return (this._view ??= dataView(this.data));
   }
-  u8(at: number): number { return this.at(at, 1, 'byte offset').getUint8(at); }
-  u16(at: number): number { return this.at(at, 2, 'uint16 offset').getUint16(at, true); }
-  u32(at: number): number { return this.at(at, 4, 'uint32 offset').getUint32(at, true); }
-  i32(at: number): number { return this.at(at, 4, 'int32 offset').getInt32(at, true); }
-  i64(at: number): bigint { return this.at(at, 8, 'int64 offset').getBigInt64(at, true); }
-  f32(at: number): number { return this.at(at, 4, 'float32 offset').getFloat32(at, true); }
+
+  get length(): number { return this.data.byteLength; }
+  private check(offset: number, length: number, field = 'range'): Uint8Array {
+    if (offset < 0 || length < 0 || offset > this.data.byteLength - length) this.fail(field);
+    return this.data;
+  }
+  u8(at: number): number { return this.check(at, 1, 'byte offset')[at]; }
+  u16(at: number): number {
+    const d = this.check(at, 2, 'uint16 offset');
+    return d[at] | (d[at + 1] << 8);
+  }
+  u32(at: number): number {
+    const d = this.check(at, 4, 'uint32 offset');
+    return (d[at] | (d[at + 1] << 8) | (d[at + 2] << 16) | (d[at + 3] << 24)) >>> 0;
+  }
+  i32(at: number): number {
+    const d = this.check(at, 4, 'int32 offset');
+    return d[at] | (d[at + 1] << 8) | (d[at + 2] << 16) | (d[at + 3] << 24);
+  }
+  i64(at: number): bigint {
+    const d = this.check(at, 8, 'int64 offset');
+    const lo = (d[at] | (d[at + 1] << 8) | (d[at + 2] << 16) | (d[at + 3] << 24)) >>> 0;
+    const hi = d[at + 4] | (d[at + 5] << 8) | (d[at + 6] << 16) | (d[at + 7] << 24);
+    return (BigInt(hi) << 32n) | BigInt(lo);
+  }
+  f32(at: number): number {
+    const d = this.check(at, 4, 'float32 offset');
+    F32_U8[0] = d[at];
+    F32_U8[1] = d[at + 1];
+    F32_U8[2] = d[at + 2];
+    F32_U8[3] = d[at + 3];
+    return F32_DV.getFloat32(0, true);
+  }
   span(offset: number, length: number, field = 'byte slice'): Uint8Array {
-    this.at(offset, length, field);
+    this.check(offset, length, field);
     return this.data.subarray(offset, offset + length);
   }
   sub(start: number, end: number): Uint8Array { return this.span(start, end - start, 'range'); }
   record(offset: number, length: number): ByteView { return new ByteView(this.span(offset, length), this.fail); }
   zero(offset: number, length: number): void {
     const end = offset + length;
-    this.at(offset, length, 'reserved bytes');
+    const d = this.check(offset, length, 'reserved bytes');
     for (let i = offset; i < end; i++) {
-      if (this.data[i] !== 0) this.fail('reserved bytes');
+      if (d[i] !== 0) this.fail('reserved bytes');
     }
   }
   timestamp(at: number, allowZero = true): number {
-    const value = this.i64(at);
-    if ((!allowZero && value === 0n) || !isValidUnixMs(value)) this.fail(allowZero ? 'timestamp' : 'publish timestamp');
-    return Number(value);
+    const d = this.check(at, 8, 'int64 offset');
+    const lo = (d[at] | (d[at + 1] << 8) | (d[at + 2] << 16) | (d[at + 3] << 24)) >>> 0;
+    const hi = d[at + 4] | (d[at + 5] << 8) | (d[at + 6] << 16) | (d[at + 7] << 24);
+    // Valid Unix ms fits strictly inside safe-integer [-2^46, 2^48]: zero BigInt allocation!
+    if (hi < -14468 || hi > 59000) this.fail(allowZero ? 'timestamp' : 'publish timestamp');
+    const value = hi * 4294967296 + lo;
+    if ((!allowZero && value === 0) || value < MIN_VALID_UNIX_MS || value > MAX_VALID_UNIX_MS) {
+      this.fail(allowZero ? 'timestamp' : 'publish timestamp');
+    }
+    return value;
   }
 }
 
 export class PodReader {
   private readonly payload: Uint8Array;
-  private readonly dv: DataView;
   private offset = 0;
 
   constructor(payload: Uint8Array) {
     this.payload = payload;
-    this.dv = new DataView(payload.buffer, payload.byteOffset, payload.byteLength);
   }
 
   u8(): number {
@@ -107,9 +144,10 @@ export class PodReader {
 
   i32(): number {
     const start = this.offset;
-    if (4 > this.payload.length - start) throw new ProtocolError('Truncated AEDS payload');
+    const p = this.payload;
+    if (4 > p.length - start) throw new ProtocolError('Truncated AEDS payload');
     this.offset = start + 4;
-    return this.dv.getInt32(start, true);
+    return p[start] | (p[start + 1] << 8) | (p[start + 2] << 16) | (p[start + 3] << 24);
   }
 
   i32s(limit: number): number[] {
@@ -133,9 +171,12 @@ export class PodReader {
 
   i64(): bigint {
     const start = this.offset;
-    if (8 > this.payload.length - start) throw new ProtocolError('Truncated AEDS payload');
+    const p = this.payload;
+    if (8 > p.length - start) throw new ProtocolError('Truncated AEDS payload');
     this.offset = start + 8;
-    return this.dv.getBigInt64(start, true);
+    const lo = (p[start] | (p[start + 1] << 8) | (p[start + 2] << 16) | (p[start + 3] << 24)) >>> 0;
+    const hi = p[start + 4] | (p[start + 5] << 8) | (p[start + 6] << 16) | (p[start + 7] << 24);
+    return (BigInt(hi) << 32n) | BigInt(lo);
   }
 
   bool(): boolean {
@@ -217,14 +258,12 @@ export class PodReader {
 
 export class PodWriter {
   private buf: Uint8Array<ArrayBuffer>;
-  private dv: DataView;
   private len: number;
   private readonly headReserve: number;
 
   constructor(initialCapacity = 256, headReserve = 0) {
     const cap = Math.max(initialCapacity, headReserve + 64);
     this.buf = new Uint8Array(cap);
-    this.dv = new DataView(this.buf.buffer);
     this.headReserve = headReserve;
     this.len = headReserve;
   }
@@ -237,7 +276,6 @@ export class PodWriter {
     const grown = new Uint8Array(nextCap);
     grown.set(this.buf.subarray(0, this.len), 0);
     this.buf = grown;
-    this.dv = new DataView(grown.buffer);
   }
 
   u8(value: number): this {
@@ -252,8 +290,13 @@ export class PodWriter {
     if (!Number.isInteger(value) || value < -0x80000000 || value > 0x7fffffff)
       throw new ProtocolError('Value outside AEDS int32 range');
     this.ensure(4);
-    this.dv.setInt32(this.len, value, true);
-    this.len += 4;
+    const p = this.buf;
+    const at = this.len;
+    p[at] = value & 0xff;
+    p[at + 1] = (value >>> 8) & 0xff;
+    p[at + 2] = (value >>> 16) & 0xff;
+    p[at + 3] = (value >>> 24) & 0xff;
+    this.len = at + 4;
     return this;
   }
 
@@ -277,8 +320,19 @@ export class PodWriter {
   i64(value: bigint): this {
     if (BigInt.asIntN(64, value) !== value) throw new ProtocolError('Value outside AEDS int64 range');
     this.ensure(8);
-    this.dv.setBigInt64(this.len, value, true);
-    this.len += 8;
+    const lo = Number(value & 0xffffffffn);
+    const hi = Number((value >> 32n) & 0xffffffffn);
+    const p = this.buf;
+    const at = this.len;
+    p[at] = lo & 0xff;
+    p[at + 1] = (lo >>> 8) & 0xff;
+    p[at + 2] = (lo >>> 16) & 0xff;
+    p[at + 3] = (lo >>> 24) & 0xff;
+    p[at + 4] = hi & 0xff;
+    p[at + 5] = (hi >>> 8) & 0xff;
+    p[at + 6] = (hi >>> 16) & 0xff;
+    p[at + 7] = (hi >>> 24) & 0xff;
+    this.len = at + 8;
     return this;
   }
 
@@ -323,8 +377,13 @@ export class PodWriter {
     if (strLen > limit) throw new ProtocolError('AEDS text exceeds its byte limit');
     if (strLen === 0) {
       this.ensure(4);
-      this.dv.setInt32(this.len, 0, true);
-      this.len += 4;
+      const p = this.buf;
+      const at = this.len;
+      p[at] = 0;
+      p[at + 1] = 0;
+      p[at + 2] = 0;
+      p[at + 3] = 0;
+      this.len = at + 4;
       return this;
     }
     // Zero-WebIDL direct ASCII fast path (skips isWellFormedUtf16, subarray(), and TextEncoder.encodeInto!)
@@ -342,7 +401,10 @@ export class PodWriter {
       buf[base + i] = c;
     }
     if (ascii) {
-      this.dv.setInt32(lenPos, strLen, true);
+      buf[lenPos] = strLen & 0xff;
+      buf[lenPos + 1] = (strLen >>> 8) & 0xff;
+      buf[lenPos + 2] = (strLen >>> 16) & 0xff;
+      buf[lenPos + 3] = (strLen >>> 24) & 0xff;
       this.len = base + strLen;
       return this;
     }
@@ -355,8 +417,13 @@ export class PodWriter {
     if (result.read < strLen || result.written > limit) {
       throw new ProtocolError('AEDS text exceeds its byte limit');
     }
-    this.dv.setInt32(lenPos, result.written, true);
-    this.len = lenPos + 4 + result.written;
+    const w = result.written;
+    const p = this.buf;
+    p[lenPos] = w & 0xff;
+    p[lenPos + 1] = (w >>> 8) & 0xff;
+    p[lenPos + 2] = (w >>> 16) & 0xff;
+    p[lenPos + 3] = (w >>> 24) & 0xff;
+    this.len = lenPos + 4 + w;
     return this;
   }
 

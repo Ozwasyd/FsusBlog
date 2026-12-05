@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
 import crypto from 'node:crypto'
 import { test } from '@playwright/test'
-import { decodeApiError, decodeFrame, encodeFrame, encodePod, ProtocolError } from '../../web/src/Contracts/aeds'
-import { decodePod, PodReader, PodWriter, toHex, writePod } from '../../web/src/Contracts/binary'
+import { decodeApiError, decodeFrame, decodeSuccess, encodeFrame, encodePod, ProtocolError } from '../../web/src/Contracts/aeds'
+import { ByteView, decodePod, PodReader, PodWriter, toHex, writePod } from '../../web/src/Contracts/binary'
 import { definePodRecord, podField } from '../../web/src/Contracts/pod-record'
 import { decodeCommentChildren, decodeCommentContext, decodeCommentRoots } from '../../web/src/Contracts/comment-read'
 import {
@@ -964,4 +964,80 @@ test('Wasm FSPK handles >300 KiB memory.grow shards, empty/max hash counts, and 
     shard.set(badVint, postAt)
     assert.equal(fspkAccumulateDfWasm(shard, [hBig]), null)
   }
+})
+
+test('Phase 26: Wasm SHA-256 PoW midstate (>=64B prefix), zero-DataView ByteView/Pod/PoW codecs, and boundary checks', () => {
+  // 1. Wasm SHA-256 PoW block-0 midstate parity across <64, ==63, ==64, ==65 (64B salt + ':'), and max 109B prefix+suffix
+  const enc = new TextEncoder()
+  const cases: Array<{ prefix: string; suffix: string; startNonce: number; difficulty: number }> = [
+    { prefix: 'a'.repeat(32) + ':', suffix: ':' + 'b'.repeat(32), startNonce: 0, difficulty: 12 },
+    { prefix: 'c'.repeat(62) + ':', suffix: ':' + 'd'.repeat(32), startNonce: 0, difficulty: 12 },
+    { prefix: 'e'.repeat(63) + ':', suffix: ':' + 'f'.repeat(32), startNonce: 0, difficulty: 12 },
+    { prefix: '0123456789abcdef'.repeat(4) + ':', suffix: ':' + 'fedcba9876543210'.repeat(2), startNonce: 0, difficulty: 14 },
+    { prefix: 'p'.repeat(76), suffix: 's'.repeat(33), startNonce: 999_999_990, difficulty: 10 },
+  ]
+  for (const tc of cases) {
+    const nonce = solvePowBatchWasm(enc.encode(tc.prefix), enc.encode(tc.suffix), tc.startNonce, 65_536, tc.difficulty)
+    assert.ok(nonce !== null && nonce >= tc.startNonce, `expected PoW solution for prefix_len=${tc.prefix.length}`)
+    const digest = crypto.createHash('sha256').update(`${tc.prefix}${nonce}${tc.suffix}`).digest()
+    const whole = Math.floor(tc.difficulty / 8)
+    const rem = tc.difficulty % 8
+    for (let i = 0; i < whole; i++) assert.equal(digest[i], 0)
+    if (rem > 0) assert.equal(digest[whole] >>> (8 - rem), 0)
+  }
+
+  // 2. Zero-DataView ByteView exact numeric, f32, lazy .view, and timestamp boundary parity
+  const buf = new Uint8Array(64)
+  const refDv = new DataView(buf.buffer)
+  refDv.setUint8(0, 0xfe)
+  refDv.setUint16(1, 0xbeef, true)
+  refDv.setUint32(3, 0xdeadbeef, true)
+  refDv.setInt32(7, -0x80000000, true)
+  refDv.setBigInt64(11, -0x8000000000000000n, true)
+  refDv.setBigInt64(19, 0x7fffffffffffffffn, true)
+  refDv.setBigInt64(27, -1n, true)
+  refDv.setFloat32(35, -123.5, true)
+  refDv.setBigInt64(39, -62_135_596_800_000n, true) // exact MIN_VALID_UNIX_MS
+  refDv.setBigInt64(47, 253_402_300_799_999n, true) // exact MAX_VALID_UNIX_MS
+  refDv.setBigInt64(55, 0n, true)
+
+  const fail = (field: string): never => { throw new ProtocolError(`bad ${field}`) }
+  const bv = new ByteView(buf, fail)
+  assert.equal(bv.u8(0), 0xfe)
+  assert.equal(bv.u16(1), 0xbeef)
+  assert.equal(bv.u32(3), 0xdeadbeef)
+  assert.equal(bv.i32(7), -0x80000000)
+  assert.equal(bv.i64(11), -0x8000000000000000n)
+  assert.equal(bv.i64(19), 0x7fffffffffffffffn)
+  assert.equal(bv.i64(27), -1n)
+  assert.equal(bv.f32(35), -123.5)
+  assert.equal(bv.timestamp(39), -62_135_596_800_000)
+  assert.equal(bv.timestamp(47), 253_402_300_799_999)
+  assert.equal(bv.timestamp(55, true), 0)
+  assert.throws(() => bv.timestamp(55, false), ProtocolError)
+  // Lazy DataView getter remains functional and backed by the same bytes
+  assert.equal(bv.view.getUint32(3, true), 0xdeadbeef)
+
+  // Out-of-bounds timestamps (-62_135_596_800_001n and 253_402_300_800_000n) must reject
+  const badTs = new Uint8Array(16)
+  const badDv = new DataView(badTs.buffer)
+  badDv.setBigInt64(0, -62_135_596_800_001n, true)
+  badDv.setBigInt64(8, 253_402_300_800_000n, true)
+  const badBv = new ByteView(badTs, fail)
+  assert.throws(() => badBv.timestamp(0), ProtocolError)
+  assert.throws(() => badBv.timestamp(8), ProtocolError)
+
+  // 3. PodWriter/PodReader negative i64 extremes + decodeSuccess zero/non-zero checks
+  const extremePod = writePod(w => {
+    w.i32(-0x80000000).i32(0x7fffffff).i64(-0x8000000000000000n).i64(-1n).i64(0x7fffffffffffffffn)
+  })
+  const extremeRead = decodePod(extremePod, r => [r.i32(), r.i32(), r.i64(), r.i64(), r.i64()])
+  assert.deepEqual(extremeRead, [-0x80000000, 0x7fffffff, -0x8000000000000000n, -1n, 0x7fffffffffffffffn])
+
+  const okSuccess = new Uint8Array(L.SuccessBytes)
+  okSuccess[0] = 1
+  decodeSuccess(okSuccess)
+  const badSuccess = okSuccess.slice()
+  badSuccess[L.SuccessBytes - 1] = 1
+  assert.throws(() => decodeSuccess(badSuccess), ProtocolError)
 })

@@ -798,7 +798,11 @@ def build_fn_sha256_once(compress_idx: int) -> WasmFunc:
 
 
 def build_fn_sha256_pow_batch(compress_idx: int) -> WasmFunc:
-    """fn(prefix_len, suffix_len, start_nonce, count, difficulty) -> i32 (-1 if none found)."""
+    """fn(prefix_len, suffix_len, start_nonce, count, difficulty) -> i32 (-1 if none found).
+
+    When prefix_len >= 64 (production 64-byte salt + ':'), precomputes the SHA-256 block-0
+    midstate ONCE into 8 Wasm i32 locals so every nonce compresses only block 1 (2x speedup).
+    """
     f = WasmFunc([I32, I32, I32, I32, I32], [I32])
     prefix_len, suffix_len, start_nonce, count, difficulty = 0, 1, 2, 3, 4
     nonce = f.alloc_local(I32)
@@ -810,6 +814,8 @@ def build_fn_sha256_pow_batch(compress_idx: int) -> WasmFunc:
     padded_len = f.alloc_local(I32)
     bit_len = f.alloc_local(I32)
     h0 = f.alloc_local(I32)
+    has_midstate = f.alloc_local(I32)
+    mid = [f.alloc_local(I32) for _ in range(8)]
 
     # Guard: prefix_len + 10 + suffix_len <= 119 and difficulty in [1, 64]
     f.get(prefix_len); f.get(suffix_len); f.i32_add()
@@ -831,6 +837,18 @@ def build_fn_sha256_pow_batch(compress_idx: int) -> WasmFunc:
     f.get(i); f.i32_const(1); f.i32_add(); f.set(i)
     f.br(0)
     f.end()
+    f.end()
+
+    # Precompute block-0 SHA-256 midstate once when prefix covers all 64 bytes of block 0
+    f.get(prefix_len); f.i32_const(64); f.i32_ge_u(); f.tee(has_midstate)
+    f.if_()
+    emit_sha256_init_iv(f)
+    f.i32_const(SHA256_BLK_ADDR)
+    f.call(compress_idx)
+    for idx in range(8):
+        f.i32_const(SHA256_H_ADDR + idx * 4)
+        f.i32_load(0, align=2)
+        f.set(mid[idx])
     f.end()
 
     f.get(start_nonce); f.set(nonce)
@@ -920,7 +938,16 @@ def build_fn_sha256_pow_batch(compress_idx: int) -> WasmFunc:
             f.i32_const(sh); f.i32_shr_u()
         f.i32_store8(0)
 
-    # Compress block 0 (+ block 1 if padded_len == 128)
+    # Compress block 1 from precomputed midstate (when prefix_len >= 64) or full block 0 (+ block 1)
+    f.get(has_midstate)
+    f.if_()
+    for idx in range(8):
+        f.i32_const(SHA256_H_ADDR + idx * 4)
+        f.get(mid[idx])
+        f.i32_store(0, align=2)
+    f.i32_const(SHA256_BLK_ADDR + 64)
+    f.call(compress_idx)
+    f.else_()
     emit_sha256_init_iv(f)
     f.i32_const(SHA256_BLK_ADDR)
     f.call(compress_idx)
@@ -928,6 +955,7 @@ def build_fn_sha256_pow_batch(compress_idx: int) -> WasmFunc:
     f.if_()
     f.i32_const(SHA256_BLK_ADDR + 64)
     f.call(compress_idx)
+    f.end()
     f.end()
 
     # Fast hardware clz leading-zero-bits check on H[0] (and H[1] if difficulty > 32)
