@@ -1588,6 +1588,16 @@ std::ptrdiff_t sendfile_with_headers_nonblocking(
 #endif
 }
 
+std::ptrdiff_t pread_fd(int file_fd, std::span<std::uint8_t> dst, std::uint64_t offset) noexcept {
+    if (file_fd < 0 || dst.empty()) return 0;
+    while (true) {
+        const ssize_t n = ::pread(file_fd, dst.data(), dst.size(), static_cast<off_t>(offset));
+        if (n >= 0) return static_cast<std::ptrdiff_t>(n);
+        if (errno == EINTR) continue;
+        return -1;
+    }
+}
+
 void close_fd(int fd) noexcept {
     if (fd >= 0) ::close(fd);
 }

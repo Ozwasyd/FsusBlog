@@ -80,6 +80,7 @@ QuicConnection::QuicConnection(
     scfg.identity = cfg_.tls_identity;
     scfg.alpn = cfg_.alpn;
     scfg.local_transport_params = local_tp_;
+    scfg.pq_only = cfg_.tls_pq_only;
     tls_server_ = std::make_unique<Tls13QuicServer>(std::move(scfg));
 
     const auto ik = derive_initial_keys(original_dcid_.span());
@@ -107,6 +108,7 @@ QuicConnection::QuicConnection(
     ccfg.preferred_cipher = cfg_.client_preferred_cipher;
     ccfg.key_share_group = cfg_.client_key_share_group;
     ccfg.local_transport_params = local_tp_;
+    ccfg.pq_only = cfg_.tls_pq_only;
     tls_client_ = std::make_unique<Tls13QuicClient>(std::move(ccfg));
 
     const auto ik = derive_initial_keys(original_dcid_.span());

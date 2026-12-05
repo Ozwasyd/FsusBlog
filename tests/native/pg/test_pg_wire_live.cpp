@@ -404,11 +404,56 @@ void test_pg_phase7_prepared_async_and_pool_recovery() {
     }
 }
 
+void test_pg_tls13_scram_plus_live() {
+    auto tls_uri = sys::getenv_opt("FSUSBLOG_DB_TLS");
+    if (!tls_uri || tls_uri->empty()) {
+        // Optional when invoked against non-TLS trust cluster; always exercised by tests/e2e/test_10_pqc_tls_pg.py!
+        return;
+    }
+    const auto cfg = pg::PgConnectionConfig::parse(*tls_uri);
+    require(cfg.ssl_mode == pg::PgSslMode::VerifyFull, "TLS PG URI must use sslmode=verify-full");
+    pg::PgConnection db(cfg);
+    require(db.is_healthy() && db.is_tls_active(), "Connected to live PG 18 over native TLS 1.3");
+    require(db.used_scram_channel_binding(),
+            "Live PG 18 TLS 1.3 connection negotiated SCRAM-SHA-256-PLUS (RFC 5929 tls-server-end-point)");
+
+    // Execute synchronous, pipelined, and stepped queries over encrypted PG TLS 1.3
+    const auto v = db.scalar("SELECT 1337::int4");
+    require(v && v->as_i32() == 1337, "Scalar query over PG TLS 1.3");
+
+    bool pipe_ok = false;
+    const std::array<pg::PgPipelineItem, 2> pipe{{
+        {"SELECT 'pq-pg18'::text", {}, [&](const pg::PgRowView& rv) {
+            pipe_ok = (rv.as_str_view(0) == "pq-pg18");
+        }},
+        {"SELECT 42::int4", {}, {}},
+    }};
+    (void)db.execute_pipeline(pipe);
+    require(pipe_ok, "Pipeline query over PG TLS 1.3");
+
+    // Negative check: verify-full against wrong hostname or missing CA fails closed!
+    auto bad_ca = cfg;
+    bad_ca.ssl_root_cert = "/nonexistent/ca.pem";
+    bool bad_ca_failed = false;
+    try { pg::PgConnection bad(bad_ca); } catch (const pg::PgError&) { bad_ca_failed = true; }
+    require(bad_ca_failed, "Invalid sslrootcert fails closed");
+
+    auto no_tls = cfg;
+    no_tls.ssl_mode = pg::PgSslMode::Disable;
+    bool no_tls_rejected = false;
+    try { pg::PgConnection plain(no_tls); } catch (const pg::PgError&) { no_tls_rejected = true; }
+    require(no_tls_rejected, "PG hostssl server rejects sslmode=disable fail-closed");
+
+    std::cout << "  [PASS] Live PG 18 TLS 1.3 (group=" << db.tls_group_name()
+              << ", SCRAM-SHA-256-PLUS channel binding=true)\n";
+}
+
 const fsus::test::Registrar reg_arr{"pg", "int4_array_pipeline", fsus::test::Tier::Fast, test_pg_int4_array_pipeline};
 const fsus::test::Registrar reg_gucs{"pg", "vanilla_gucs_and_extensions", fsus::test::Tier::Fast, test_pg_vanilla_gucs_and_extensions};
 const fsus::test::Registrar reg_step{"pg", "stepped_query", fsus::test::Tier::Full, test_pg_stepped_query};
 const fsus::test::Registrar reg_sched{"pg", "query_scheduler", fsus::test::Tier::Full, test_pg_query_scheduler};
 const fsus::test::Registrar reg_duplex{"pg", "pipeline_duplex", fsus::test::Tier::Full, test_pg_pipeline_duplex};
 const fsus::test::Registrar reg_phase7{"pg", "phase7_prepared_async_and_pool_recovery", fsus::test::Tier::Full, test_pg_phase7_prepared_async_and_pool_recovery};
+const fsus::test::Registrar reg_tls{"pg", "tls13_scram_plus", fsus::test::Tier::Fast, test_pg_tls13_scram_plus_live};
 
 } // namespace

@@ -229,7 +229,36 @@ void test_pg_wire_sbo_binary_arrays_and_rowview() {
     std::cout << "  [PASS] PostgreSQL v3 Wire 32B-SBO, Native Binary Arrays & Zero-Copy PgRowView\n";
 }
 
+void test_pg_tls_config_parsing() {
+    // Default TCP connection string MUST fail-closed to sslmode=verify-full
+    auto def_uri = pg::PgConnectionConfig::parse("postgresql://app:pw@10.0.0.5:5432/blog");
+    check(def_uri.ssl_mode == pg::PgSslMode::VerifyFull && !def_uri.ssl_pq_only,
+          "Default TCP PostgreSQL URI enforces sslmode=verify-full");
+
+    auto pq_uri = pg::PgConnectionConfig::parse(
+        "postgresql://app:pw@127.0.0.1:5432/blog?sslmode=verify-full&sslrootcert=/tmp/ca.pem&ssl_pq_only=1");
+    check(pq_uri.ssl_mode == pg::PgSslMode::VerifyFull &&
+          pq_uri.ssl_root_cert == "/tmp/ca.pem" && pq_uri.ssl_pq_only,
+          "URI parses sslmode, sslrootcert, and ssl_pq_only");
+
+    auto kv = pg::PgConnectionConfig::parse(
+        "Host=127.0.0.1;Port=5432;Database=blog;Username=app;Password=pw;SSL Mode=Disable");
+    check(kv.ssl_mode == pg::PgSslMode::Disable && kv.ssl_mode_explicit,
+          "KV connection string parses explicit SSL Mode=Disable");
+
+    bool rejected_bad = false;
+    try {
+        (void)pg::PgConnectionConfig::parse("postgresql://app@127.0.0.1/blog?sslmode=bogus");
+    } catch (const pg::PgError&) {
+        rejected_bad = true;
+    }
+    check(rejected_bad, "Unknown sslmode fails closed with PgError");
+
+    std::cout << "  [PASS] PostgreSQL TLS sslmode/sslrootcert/ssl_pq_only Config Parsing\n";
+}
+
 const fsus::test::Registrar reg_pg_reader{"pg_codec", "incremental_message_reader", fsus::test::Tier::Fast, test_pg_incremental_message_reader};
 const fsus::test::Registrar reg_pg_sbo{"pg_codec", "wire_sbo_arrays_rowview", fsus::test::Tier::Fast, test_pg_wire_sbo_binary_arrays_and_rowview};
+const fsus::test::Registrar reg_pg_tls_cfg{"pg_codec", "tls_config_parsing", fsus::test::Tier::Fast, test_pg_tls_config_parsing};
 
 } // namespace

@@ -7,6 +7,7 @@ import fsus.drbg;
 import fsus.pqc;
 import fsus.pkcs11;
 import fsus.keystore;
+import fsus.tls;
 import fsus.test;
 
 using namespace fsus;
@@ -505,10 +506,125 @@ void test_pqc_pkcs11_hsm_and_keystore() {
     std::cout << "  [PASS] PKCS#11 v3.2 HSM (dlopen ML-DSA-65/ML-KEM-768/AES-GCM), MasterKeyring KEK Rotation & Pinned Trust Store\n";
 }
 
+void test_pqc_tls13_tcp_and_x509() {
+    // 1. Generate RFC 9881 ML-DSA-65 self-signed X.509 v3 certificate with DNS + IPv4 SANs
+    const std::array<std::string_view, 2> dns_sans = {"localhost", "blog.example.internal"};
+    const std::array<std::array<std::uint8_t, 4>, 1> ip_sans = {{{127, 0, 0, 1}}};
+    auto mldsa_id = std::make_shared<crypto::TlsIdentity>(
+        tls::generate_self_signed_mldsa65_identity("localhost", dns_sans, ip_sans));
+    require(mldsa_id->key_type == crypto::TlsKeyType::MlDsa65 && !mldsa_id->cert_chain_der.empty(),
+            "Generated RFC 9881 ML-DSA-65 X.509 v3 identity");
+
+    auto parsed = tls::parse_x509_der(mldsa_id->cert_chain_der[0]);
+    require(parsed.has_value() && parsed->pub_alg == tls::X509PubKeyAlg::MlDsa65 &&
+            parsed->sig_alg == tls::X509SigAlg::MlDsa65,
+            "Parsed ML-DSA-65 X.509 v3 cert");
+    check(tls::verify_x509_hostname(*parsed, "localhost"), "X.509 SAN matches localhost");
+    check(tls::verify_x509_hostname(*parsed, "blog.example.internal"), "X.509 SAN matches DNS");
+    check(tls::verify_x509_hostname(*parsed, "127.0.0.1"), "X.509 SAN matches IPv4 127.0.0.1");
+    check(!tls::verify_x509_hostname(*parsed, "evil.example.com"), "X.509 SAN rejects wrong host");
+
+    // RFC 5929 tls-server-end-point hash (SHA-256 for ML-DSA-65 / Ed25519 / SHA-256 certs)
+    auto ep_hash = tls::compute_tls_server_end_point_hash(mldsa_id->cert_chain_der[0]);
+    auto expected_sha256 = crypto::Sha256::hash(mldsa_id->cert_chain_der[0]);
+    check(ep_hash.size() == 32 && std::ranges::equal(ep_hash, expected_sha256),
+          "RFC 5929 tls-server-end-point digest matches SHA-256 for ML-DSA-65 cert");
+
+    // 2. Full PQ-TLS 1.3 TCP handshake (X25519MLKEM768 + TLS_AES_256_GCM_SHA384 + ML-DSA-65 + ALPN h2 + verify_full)
+    auto run_tcp_tls = [&](bool pq_only, std::string_view sni, bool trust_root, bool expect_ok) {
+        tls::TlsTcpServerConfig scfg{};
+        scfg.identity = mldsa_id;
+        scfg.supported_alpns = {"h2", "http/1.1"};
+        scfg.pq_only = pq_only;
+
+        tls::TlsTcpClientConfig ccfg{};
+        ccfg.sni = std::string(sni);
+        ccfg.alpns = {"h2", "http/1.1"};
+        ccfg.pq_only = pq_only;
+        ccfg.verify_peer = true;
+        ccfg.verify_hostname = true;
+        if (trust_root) ccfg.trust_roots_der = {mldsa_id->cert_chain_der[0]};
+
+        tls::Tls13TcpServer srv(scfg);
+        tls::Tls13TcpClient cli(ccfg);
+
+        std::vector<std::uint8_t> c2s, s2c;
+        std::string srv_plain;
+        std::vector<std::uint8_t> cli_plain;
+        cli.start(c2s);
+
+        bool ok = true;
+        for (int round = 0; round < 8 && !(srv.is_complete() && cli.is_complete()); ++round) {
+            if (!c2s.empty()) {
+                std::vector<std::uint8_t> out;
+                if (!srv.feed_encrypted(c2s, srv_plain, out)) { ok = false; break; }
+                c2s.clear();
+                s2c.insert(s2c.end(), out.begin(), out.end());
+            }
+            if (!s2c.empty()) {
+                std::vector<std::uint8_t> out;
+                if (!cli.feed_encrypted(s2c, cli_plain, out)) { ok = false; break; }
+                s2c.clear();
+                c2s.insert(c2s.end(), out.begin(), out.end());
+            }
+        }
+        if (!expect_ok) {
+            check(!ok || !cli.is_complete() || !srv.is_complete(),
+                  "Invalid cert/hostname TLS 1.3 TCP handshake fails closed");
+            return;
+        }
+        require(ok && srv.is_complete() && cli.is_complete(),
+                std::format("PQ-TLS 1.3 TCP handshake completed (srv_err={}, cli_err={})", srv.error(), cli.error()));
+        check(srv.is_pq_kex() && cli.is_pq_kex() &&
+              srv.negotiated_group() == tls::kGroupX25519MlKem768 &&
+              srv.negotiated_cipher() == tls::kCipherAes256GcmSha384 &&
+              srv.negotiated_alpn() == "h2" && cli.negotiated_alpn() == "h2",
+              "Negotiated X25519MLKEM768 + TLS_AES_256_GCM_SHA384 + ALPN h2");
+
+        // Bidirectional application data roundtrip (40 KiB > 16 KiB record fragment limit)
+        std::string big_req(40'000, 'P');
+        for (std::size_t i = 0; i < big_req.size(); ++i) big_req[i] = static_cast<char>('A' + (i % 26));
+        c2s.clear();
+        cli.encrypt_app_data(as_bytes(big_req), c2s);
+        std::vector<std::uint8_t> srv_ack;
+        require(srv.feed_encrypted(c2s, srv_plain, srv_ack) && srv_plain == big_req,
+                "Server decrypted 40 KiB fragmented PQ-TLS 1.3 client records bit-exact");
+
+        s2c.clear();
+        srv.encrypt_app_data(as_bytes("PQC_SERVER_REPLY_OK"), s2c);
+        cli_plain.clear();
+        std::vector<std::uint8_t> cli_ack;
+        require(cli.feed_encrypted(s2c, cli_plain, cli_ack) &&
+                std::string_view(reinterpret_cast<const char*>(cli_plain.data()), cli_plain.size()) == "PQC_SERVER_REPLY_OK",
+                "Client decrypted PQ-TLS 1.3 server record bit-exact");
+    };
+
+    run_tcp_tls(true, "127.0.0.1", true, true);
+    run_tcp_tls(false, "blog.example.internal", true, true);
+    run_tcp_tls(true, "wrong-host.example.com", true, false); // Hostname mismatch -> fail closed!
+    run_tcp_tls(true, "127.0.0.1", false, false);             // Untrusted CA -> fail closed!
+
+    // 3. Reload RFC 9881 ML-DSA-65 TLS identity sealed inside EnvelopeV3
+    std::array<std::uint8_t, 32> kek{};
+    drbg::fill_random(kek);
+    keystore::MasterKeyring kr;
+    kr.set_primary_kek("tls-kek-v1", kek);
+    std::string cert_pem = "-----BEGIN CERTIFICATE-----\n" + base64_encode(mldsa_id->cert_chain_der[0]) + "\n-----END CERTIFICATE-----\n";
+    auto pkcs8_der = pqc::ml_dsa_65_encode_pkcs8_seed(mldsa_id->private_key);
+    auto sealed_key = kr.seal(pkcs8_der, as_bytes("fsus:tls-key:v3"));
+    auto reloaded = tls::load_tls_identity_any(cert_pem, sealed_key, &kr);
+    require(reloaded.has_value() && reloaded->key_type == crypto::TlsKeyType::MlDsa65 &&
+            reloaded->extended_private_key == mldsa_id->extended_private_key,
+            "load_tls_identity_any unwraps EnvelopeV3-sealed ML-DSA-65 TLS key");
+
+    std::cout << "  [PASS] Native TCP PQ-TLS 1.3 (X25519MLKEM768 + ML-DSA-65 X.509 v3 + VerifyFull + EnvelopeV3)\n";
+}
+
 const fsus::test::Registrar reg_pqc_post{"pqc", "post_and_acvp_kats", fsus::test::Tier::Fast, test_pqc_post_and_acvp_kats};
 const fsus::test::Registrar reg_pqc_life{"pqc", "mlkem768_mldsa65_slhdsa_lifecycle", fsus::test::Tier::Fast, test_pqc_mlkem768_and_mldsa65_lifecycle};
 const fsus::test::Registrar reg_pqc_sec{"pqc", "secure_mem_drbg_envelope_v3", fsus::test::Tier::Fast, test_pqc_secure_mem_drbg_and_envelope_v3};
 const fsus::test::Registrar reg_pqc_ct{"pqc", "dudect_constant_time", fsus::test::Tier::Fast, test_pqc_dudect_constant_time};
 const fsus::test::Registrar reg_pqc_hsm{"pqc", "pkcs11_hsm_and_keystore", fsus::test::Tier::Fast, test_pqc_pkcs11_hsm_and_keystore};
+const fsus::test::Registrar reg_pqc_tls{"pqc", "tls13_tcp_and_x509", fsus::test::Tier::Fast, test_pqc_tls13_tcp_and_x509};
 
 } // namespace

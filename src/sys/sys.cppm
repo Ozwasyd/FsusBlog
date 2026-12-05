@@ -263,6 +263,7 @@ private:
     std::uint64_t offset,
     std::size_t count,
     bool& would_block) noexcept;
+[[nodiscard]] std::ptrdiff_t pread_fd(int file_fd, std::span<std::uint8_t> dst, std::uint64_t offset) noexcept;
 void close_fd(int fd) noexcept;
 
 // Non-blocking UDP Socket Primitives (used by Native QUIC v1 / HTTP/3 Engine)

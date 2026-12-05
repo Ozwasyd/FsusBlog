@@ -442,7 +442,154 @@ void test_http3_curl_interop() {
     server.stop();
 }
 
+void test_tcp_tls13_h2_h1_curl_interop() {
+    std::string curl_bin;
+    for (const char* cand : {"/opt/homebrew/opt/curl/bin/curl", "/usr/local/opt/curl/bin/curl", "/usr/bin/curl"}) {
+        if (!std::filesystem::exists(cand)) continue;
+        const std::vector<std::string> vargs{"--version"};
+        const auto ver = sys::run_subprocess(cand, vargs, {}, {}, 5000);
+        const std::string_view out(reinterpret_cast<const char*>(ver.stdout_bytes.data()), ver.stdout_bytes.size());
+        if (ver.exit_code == 0 && out.contains("HTTP2")) {
+            curl_bin = cand;
+            break;
+        }
+    }
+    if (curl_bin.empty()) return;
+
+    const auto tmp_dir = std::filesystem::temp_directory_path() /
+                         std::format("fsus_tcptls_interop_{}", monotonic_ns());
+    std::filesystem::create_directories(tmp_dir);
+    struct Cleanup {
+        std::filesystem::path dir;
+        ~Cleanup() { std::error_code ec; std::filesystem::remove_all(dir, ec); }
+    } cleanup{tmp_dir};
+
+    auto id = std::make_shared<crypto::TlsIdentity>(crypto::generate_self_signed_p256_identity("127.0.0.1"));
+    const auto cert_pem_path = tmp_dir / "cert.pem";
+    {
+        std::ofstream ofs(cert_pem_path, std::ios::binary);
+        ofs << "-----BEGIN CERTIFICATE-----\n" << base64_encode(id->cert_chain_der[0]) << "\n-----END CERTIFICATE-----\n";
+    }
+    std::vector<std::uint8_t> asset_bytes(96 * 1024);
+    for (std::size_t i = 0; i < asset_bytes.size(); ++i) asset_bytes[i] = static_cast<std::uint8_t>((i * 53 + 7) & 0xFFu);
+    {
+        std::ofstream ofs(tmp_dir / "asset.bin", std::ios::binary);
+        ofs.write(reinterpret_cast<const char*>(asset_bytes.data()), static_cast<std::streamsize>(asset_bytes.size()));
+    }
+
+    http::Router router;
+    router.add(http::Method::Get, "/hello", [](const http::Request& req) {
+        return http::Response::text(std::format("tls-ok:{}:{}", req.scheme, req.is_https ? "1" : "0"), 200);
+    }, http::RouteMetadata{.nonblocking_fast_path = true});
+    router.add(http::Method::Post, "/echo", [](const http::Request& req) {
+        http::Response r;
+        r.status = 200;
+        r.set_content_type("application/octet-stream");
+        r.owned_body = req.body;
+        return r;
+    });
+    router.add(http::Method::Get, "/asset", [&tmp_dir, &asset_bytes](const http::Request&) {
+        auto dir = sys::DirFd::open_dir(tmp_dir.string());
+        int fd = dir.open_readonly_no_follow("asset.bin").release();
+        http::Response r;
+        r.status = 200;
+        r.set_content_type("application/octet-stream");
+        r.sendfile_fd = fd;
+        r.sendfile_offset = 0;
+        r.sendfile_length = asset_bytes.size();
+        return r;
+    });
+
+    http::RequestPipelineConfig cfg{};
+    cfg.enable_http2 = true;
+    cfg.enable_http3 = true;
+    cfg.enable_tcp_tls = true;
+    cfg.tls_identity = id;
+    cfg.advertise_alt_svc = true;
+    cfg.query_rate_per_sec = 5000;
+
+    http::HttpServer server(router, std::move(cfg));
+    server.bind_and_start("127.0.0.1", 0, 2);
+    const std::string base = std::format("https://127.0.0.1:{}", server.bound_port());
+
+    // 1. Live curl --http2 over native TCP PQ-TLS 1.3 (ALPN h2) + verify TLSv1.3 & AES_256_GCM_SHA384
+    {
+        const std::vector<std::string> args{
+            "-v", "--silent", "--show-error", "--http2", "--tlsv1.3", "--noproxy", "*",
+            "--cacert", cert_pem_path.string(),
+            "--write-out", "\n__META__ %{http_version} %{http_code}",
+            base + "/hello"
+        };
+        const auto res = sys::run_subprocess(curl_bin, args, {}, {}, 10'000);
+        const std::string_view out(reinterpret_cast<const char*>(res.stdout_bytes.data()), res.stdout_bytes.size());
+        const std::string_view err(reinterpret_cast<const char*>(res.stderr_bytes.data()), res.stderr_bytes.size());
+        check(res.exit_code == 0 && out.contains("tls-ok:https:1") && out.contains("__META__ 2 200") &&
+              err.contains("TLS_AES_256_GCM_SHA384"),
+              std::format("Native TCP PQ-TLS 1.3 HTTP/2 curl interop failed (rc={}, out={}, err={})", res.exit_code, out, err));
+        // If curl links OpenSSL 3.5+ with default PQ groups, verify X25519MLKEM768 was negotiated!
+        if (err.contains("X25519MLKEM768")) {
+            std::cout << "  [INFO] curl TCP HTTP/2 negotiated hybrid PQ key exchange: X25519MLKEM768 + TLS_AES_256_GCM_SHA384\n";
+        }
+    }
+
+    // 2. Live curl --http1.1 over native TCP PQ-TLS 1.3 (ALPN http/1.1) + file download + 256 KiB POST echo
+    {
+        const std::vector<std::string> args{
+            "-q", "--silent", "--show-error", "--http1.1", "--tlsv1.3", "--noproxy", "*",
+            "--cacert", cert_pem_path.string(),
+            "--write-out", "\n__META__ %{http_version} %{http_code}",
+            base + "/hello"
+        };
+        const auto res = sys::run_subprocess(curl_bin, args, {}, {}, 10'000);
+        const std::string_view out(reinterpret_cast<const char*>(res.stdout_bytes.data()), res.stdout_bytes.size());
+        check(res.exit_code == 0 && out.contains("tls-ok:https:1") && out.contains("__META__ 1.1 200"),
+              "Native TCP PQ-TLS 1.3 HTTP/1.1 curl interop succeeded");
+    }
+    {
+        const std::vector<std::string> args{
+            "-q", "--silent", "--show-error", "--http1.1", "--tlsv1.3", "--noproxy", "*",
+            "--cacert", cert_pem_path.string(),
+            base + "/asset"
+        };
+        const auto res = sys::run_subprocess(curl_bin, args, {}, {}, 10'000);
+        check(res.exit_code == 0 && res.stdout_bytes == asset_bytes,
+              "Native TCP PQ-TLS 1.3 HTTP/1.1 serves 96 KiB sendfile_fd via pread bit-exact");
+    }
+    {
+        const auto post_path = tmp_dir / "post256k.bin";
+        std::vector<std::uint8_t> post_data(256 * 1024);
+        for (std::size_t i = 0; i < post_data.size(); ++i) post_data[i] = static_cast<std::uint8_t>((i * 41 + 3) & 0xFFu);
+        {
+            std::ofstream ofs(post_path, std::ios::binary);
+            ofs.write(reinterpret_cast<const char*>(post_data.data()), static_cast<std::streamsize>(post_data.size()));
+        }
+        const std::vector<std::string> args{
+            "-q", "--silent", "--show-error", "--http2", "--tlsv1.3", "--noproxy", "*",
+            "--cacert", cert_pem_path.string(),
+            "-X", "POST", "--data-binary", "@" + post_path.string(),
+            base + "/echo"
+        };
+        const auto res = sys::run_subprocess(curl_bin, args, {}, {}, 15'000);
+        check(res.exit_code == 0 && res.stdout_bytes == post_data,
+              "Native TCP PQ-TLS 1.3 HTTP/2 echoes 256 KiB binary POST body bit-exact");
+    }
+
+    // 3. Zero-plaintext TCP invariant: plaintext http:// to the TLS port MUST fail closed!
+    {
+        const std::vector<std::string> args{
+            "-q", "--silent", "--max-time", "2", "--noproxy", "*",
+            std::format("http://127.0.0.1:{}/hello", server.bound_port())
+        };
+        const auto res = sys::run_subprocess(curl_bin, args, {}, {}, 5'000);
+        check(res.exit_code != 0, "Plaintext HTTP client is rejected fail-closed on PQ-TLS TCP port");
+    }
+
+    server.stop();
+    std::cout << "  [PASS] Live Full-Chain TCP PQ-TLS 1.3 (curl HTTP/2 + HTTP/1.1 + file + POST + zero-plaintext)\n";
+}
+
 const fsus::test::Registrar reg_h3_live{"http3", "integrated_pipeline", fsus::test::Tier::Fast, test_http3_integrated_pipeline};
 const fsus::test::Registrar reg_h3_curl{"http3", "curl_interop", fsus::test::Tier::Fast, test_http3_curl_interop};
+const fsus::test::Registrar reg_tcp_tls_curl{"http3", "tcp_tls13_curl_interop", fsus::test::Tier::Fast, test_tcp_tls13_h2_h1_curl_interop};
 
 } // namespace

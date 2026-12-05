@@ -251,12 +251,13 @@ struct P256KeyPair {
     std::span<const std::uint8_t, 32> private_scalar,
     std::span<const std::uint8_t, 65> peer_uncompressed_public);
 
-// TLS 1.3 server identity (PEM/DER X.509 certificate chain + P-256 or Ed25519 private key)
-enum class TlsKeyType : std::uint8_t { P256 = 0, Ed25519 = 1 };
+// TLS 1.3 server identity (PEM/DER X.509 certificate chain + P-256, Ed25519, or ML-DSA-65 private key)
+enum class TlsKeyType : std::uint8_t { P256 = 0, Ed25519 = 1, MlDsa65 = 2 };
 
 struct TlsIdentity {
     TlsKeyType key_type = TlsKeyType::P256;
-    std::array<std::uint8_t, 32> private_key{}; // P-256 scalar or Ed25519 32-byte seed
+    std::array<std::uint8_t, 32> private_key{}; // P-256 scalar, Ed25519 seed, or ML-DSA-65 32B seed
+    std::vector<std::uint8_t> extended_private_key; // Optional full 4032B ML-DSA-65 sk (when not seed-backed)
     std::vector<std::vector<std::uint8_t>> cert_chain_der; // Leaf certificate first
 };
 

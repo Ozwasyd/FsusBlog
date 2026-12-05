@@ -4,6 +4,7 @@ import std;
 import fsus.types;
 import fsus.sys;
 import fsus.crypto;
+import fsus.tls;
 
 namespace fsus::pg {
 
@@ -256,6 +257,53 @@ private:
     return out;
 }
 
+[[nodiscard]] PgSslMode parse_pg_ssl_mode(std::string_view raw) {
+    std::string low = to_lower_ascii(trim_ascii(raw));
+    if (low == "disable") return PgSslMode::Disable;
+    if (low == "prefer" || low == "allow") return PgSslMode::Prefer;
+    if (low == "require") return PgSslMode::Require;
+    if (low == "verify-ca" || low == "verify_ca") return PgSslMode::VerifyCa;
+    if (low == "verify-full" || low == "verify_full") return PgSslMode::VerifyFull;
+    throw PgError(std::format("Unsupported PostgreSQL sslmode: {}", raw));
+}
+
+[[nodiscard]] bool parse_bool_env_or_param(std::string_view raw) noexcept {
+    std::string low = to_lower_ascii(trim_ascii(raw));
+    return low == "1" || low == "true" || low == "yes" || low == "on";
+}
+
+[[nodiscard]] std::vector<std::vector<std::uint8_t>> load_pg_trust_roots(const std::string& explicit_path) {
+    auto try_file = [](const std::string& path) -> std::vector<std::vector<std::uint8_t>> {
+        if (path.empty()) return {};
+        std::ifstream ifs(path, std::ios::binary);
+        if (!ifs) return {};
+        std::string text((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        if (text.empty()) return {};
+        auto certs = crypto::load_pem_certificates(text);
+        if (!certs || certs->empty()) return {};
+        return std::move(*certs);
+    };
+    if (!explicit_path.empty()) {
+        auto roots = try_file(explicit_path);
+        if (roots.empty()) {
+            throw PgError(std::format("Failed to load PostgreSQL sslrootcert PEM from '{}'.", explicit_path));
+        }
+        return roots;
+    }
+    static constexpr std::array<const char*, 5> kSystemCaBundles = {
+        "/etc/ssl/cert.pem",
+        "/etc/ssl/certs/ca-certificates.crt",
+        "/etc/pki/tls/certs/ca-bundle.crt",
+        "/etc/ssl/ca-bundle.pem",
+        "/opt/homebrew/etc/openssl@3/cert.pem",
+    };
+    for (const char* p : kSystemCaBundles) {
+        auto roots = try_file(p);
+        if (!roots.empty()) return roots;
+    }
+    throw PgError("PostgreSQL TLS verification requires a CA trust bundle (set sslrootcert or PGSSLROOTCERT).");
+}
+
 } // namespace
 
 PgConnectionConfig PgConnectionConfig::parse(std::string_view conn_str) {
@@ -321,6 +369,9 @@ PgConnectionConfig PgConnectionConfig::parse(std::string_view conn_str) {
                 else if (k == "dbname" || k == "database") cfg.database = v;
                 else if (k == "application_name") cfg.application_name = v;
                 else if (k == "connect_timeout") cfg.connect_timeout_ms = std::stoi(v) * 1000;
+                else if (k == "sslmode") { cfg.ssl_mode = parse_pg_ssl_mode(v); cfg.ssl_mode_explicit = true; }
+                else if (k == "sslrootcert") cfg.ssl_root_cert = v;
+                else if (k == "ssl_pq_only" || k == "sslpqonly") cfg.ssl_pq_only = parse_bool_env_or_param(v);
             }
             if (amp == std::string_view::npos) break;
             query_sv.remove_prefix(amp + 1);
@@ -372,6 +423,31 @@ PgConnectionConfig PgConnectionConfig::parse(std::string_view conn_str) {
             else if (key == "application name" || key == "application_name") cfg.application_name = val;
             else if (key == "timeout" || key == "connect timeout") cfg.connect_timeout_ms = std::max(1, std::stoi(val)) * 1000;
             else if (key == "command timeout") cfg.command_timeout_ms = std::max(1, std::stoi(val)) * 1000;
+            else if (key == "sslmode" || key == "ssl mode") { cfg.ssl_mode = parse_pg_ssl_mode(val); cfg.ssl_mode_explicit = true; }
+            else if (key == "sslrootcert" || key == "root certificate") cfg.ssl_root_cert = val;
+            else if (key == "ssl_pq_only" || key == "sslpqonly") cfg.ssl_pq_only = parse_bool_env_or_param(val);
+        }
+    }
+
+    if (!cfg.ssl_mode_explicit) {
+        if (auto env_mode = sys::getenv_opt("FSUSBLOG_PG_SSLMODE"); env_mode && !env_mode->empty()) {
+            cfg.ssl_mode = parse_pg_ssl_mode(*env_mode);
+        } else if (auto env_mode2 = sys::getenv_opt("PGSSLMODE"); env_mode2 && !env_mode2->empty()) {
+            cfg.ssl_mode = parse_pg_ssl_mode(*env_mode2);
+        }
+    }
+    if (cfg.ssl_root_cert.empty()) {
+        if (auto env_ca = sys::getenv_opt("FSUSBLOG_PG_SSLROOTCERT"); env_ca && !env_ca->empty()) {
+            cfg.ssl_root_cert = *env_ca;
+        } else if (auto env_ca2 = sys::getenv_opt("PGSSLROOTCERT"); env_ca2 && !env_ca2->empty()) {
+            cfg.ssl_root_cert = *env_ca2;
+        }
+    }
+    if (!cfg.ssl_pq_only) {
+        if (auto env_pq = sys::getenv_opt("FSUSBLOG_PG_TLS_PQ_ONLY"); env_pq && !env_pq->empty()) {
+            cfg.ssl_pq_only = parse_bool_env_or_param(*env_pq);
+        } else if (auto env_pq2 = sys::getenv_opt("FSUSBLOG_TLS_PQ_ONLY"); env_pq2 && !env_pq2->empty()) {
+            cfg.ssl_pq_only = parse_bool_env_or_param(*env_pq2);
         }
     }
 
@@ -1057,6 +1133,13 @@ struct PgConnection::Impl {
 
     PgConnectionConfig cfg;
     sys::BlockingSocket sock;
+    std::unique_ptr<tls::Tls13TcpClient> tls_client;
+    std::vector<std::uint8_t> tls_rx_plain;
+    std::size_t tls_rx_off = 0;
+    std::vector<std::uint8_t> tls_tx_cipher;
+    std::size_t tls_tx_off = 0;
+    bool tls_active = false;
+    bool scram_channel_bound = false;
     std::int32_t backend_pid = 0;
     std::int32_t secret_key = 0;
     char tx_status = 'I';
@@ -1150,6 +1233,44 @@ struct PgConnection::Impl {
         cs.cols_known = true;
     }
 
+    void wire_write_all(std::span<const std::uint8_t> data) {
+        if (!tls_active) {
+            sock.write_all(data);
+            return;
+        }
+        if (tls_tx_off < tls_tx_cipher.size()) {
+            sock.write_all(std::span<const std::uint8_t>(tls_tx_cipher).subspan(tls_tx_off));
+            tls_tx_cipher.clear();
+            tls_tx_off = 0;
+        }
+        tls_client->encrypt_app_data(data, tls_tx_cipher);
+        if (!tls_tx_cipher.empty()) {
+            sock.write_all(tls_tx_cipher);
+            tls_tx_cipher.clear();
+            tls_tx_off = 0;
+        }
+    }
+
+    void wire_writev_all(std::span<const std::span<const std::uint8_t>> vecs) {
+        if (!tls_active) {
+            sock.writev_all(vecs);
+            return;
+        }
+        if (tls_tx_off < tls_tx_cipher.size()) {
+            sock.write_all(std::span<const std::uint8_t>(tls_tx_cipher).subspan(tls_tx_off));
+            tls_tx_cipher.clear();
+            tls_tx_off = 0;
+        }
+        for (const auto& v : vecs) {
+            if (!v.empty()) tls_client->encrypt_app_data(v, tls_tx_cipher);
+        }
+        if (!tls_tx_cipher.empty()) {
+            sock.write_all(tls_tx_cipher);
+            tls_tx_cipher.clear();
+            tls_tx_off = 0;
+        }
+    }
+
     void write_simple_query(std::string_view sql) {
         reusable_pkt.clear();
         const std::size_t msg_len = 1 + 4 + sql.size() + 1;
@@ -1160,7 +1281,7 @@ struct PgConnection::Impl {
             storage[size - 1] = '\0';
             return size;
         });
-        sock.write_all(as_bytes(reusable_pkt));
+        wire_write_all(as_bytes(reusable_pkt));
     }
 
     void append_pending_closes(std::string& pkt) {
@@ -1230,8 +1351,61 @@ struct PgConnection::Impl {
     }
 
     std::size_t read_wire_bytes(std::span<std::uint8_t> dest, std::span<const std::uint8_t>* pending) {
-        if (pending && !pending->empty()) return sock.read_with_pending_write(dest, *pending, cfg.command_timeout_ms);
-        return sock.read_some(dest);
+        if (!tls_active) {
+            if (pending && !pending->empty()) return sock.read_with_pending_write(dest, *pending, cfg.command_timeout_ms);
+            return sock.read_some(dest);
+        }
+        if (pending && !pending->empty()) {
+            tls_client->encrypt_app_data(*pending, tls_tx_cipher);
+            *pending = {};
+        }
+        if (tls_rx_off < tls_rx_plain.size()) {
+            const std::size_t take = std::min(dest.size(), tls_rx_plain.size() - tls_rx_off);
+            std::memcpy(dest.data(), tls_rx_plain.data() + tls_rx_off, take);
+            tls_rx_off += take;
+            if (tls_rx_off == tls_rx_plain.size()) {
+                tls_rx_plain.clear();
+                tls_rx_off = 0;
+            }
+            return take;
+        }
+        tls_rx_plain.clear();
+        tls_rx_off = 0;
+        std::array<std::uint8_t, 16384> raw_buf{};
+        while (tls_rx_plain.empty()) {
+            std::size_t n = 0;
+            if (tls_tx_off < tls_tx_cipher.size()) {
+                auto rem_tx = std::span<const std::uint8_t>(tls_tx_cipher).subspan(tls_tx_off);
+                n = sock.read_with_pending_write(raw_buf, rem_tx, cfg.command_timeout_ms);
+                tls_tx_off = tls_tx_cipher.size() - rem_tx.size();
+                if (tls_tx_off == tls_tx_cipher.size()) {
+                    tls_tx_cipher.clear();
+                    tls_tx_off = 0;
+                }
+            } else {
+                n = sock.read_some(raw_buf);
+            }
+            if (n == 0) return 0;
+            std::vector<std::uint8_t> ctrl_tx;
+            if (!tls_client->feed_encrypted(std::span<const std::uint8_t>(raw_buf.data(), n), tls_rx_plain, ctrl_tx)) {
+                throw PgError(std::format("PostgreSQL TLS record error: {}", tls_client->error()));
+            }
+            if (!ctrl_tx.empty()) {
+                tls_tx_cipher.insert(tls_tx_cipher.end(), ctrl_tx.begin(), ctrl_tx.end());
+            }
+            if (tls_client->peer_closed()) {
+                if (!tls_rx_plain.empty()) break;
+                return 0;
+            }
+        }
+        const std::size_t take = std::min(dest.size(), tls_rx_plain.size());
+        std::memcpy(dest.data(), tls_rx_plain.data(), take);
+        tls_rx_off = take;
+        if (tls_rx_off == tls_rx_plain.size()) {
+            tls_rx_plain.clear();
+            tls_rx_off = 0;
+        }
+        return take;
     }
 
     [[nodiscard]] inline MsgView read_message_view(std::span<const std::uint8_t>* pending = nullptr) {
@@ -1278,22 +1452,55 @@ struct PgConnection::Impl {
         return PgError(msg, state, detail, cname);
     }
 
-    void perform_scram_sha256() {
+    void perform_scram_sha256(std::span<const std::uint8_t> sasl_mechs_body) {
+        bool server_offers_plus = false;
+        bool server_offers_plain = false;
+        for (std::size_t off = 0; off < sasl_mechs_body.size();) {
+            std::size_t nul = off;
+            while (nul < sasl_mechs_body.size() && sasl_mechs_body[nul] != 0) ++nul;
+            if (nul == off) break;
+            std::string_view mech(reinterpret_cast<const char*>(sasl_mechs_body.data() + off), nul - off);
+            if (mech == "SCRAM-SHA-256-PLUS") server_offers_plus = true;
+            else if (mech == "SCRAM-SHA-256") server_offers_plain = true;
+            off = (nul < sasl_mechs_body.size()) ? nul + 1 : sasl_mechs_body.size();
+        }
+
+        const bool use_plus = tls_active && tls_client && !tls_client->peer_leaf_cert_der().empty() && server_offers_plus;
+        if (!use_plus && !server_offers_plain) {
+            throw PgError("PostgreSQL server did not advertise SCRAM-SHA-256 or SCRAM-SHA-256-PLUS.");
+        }
+
+        std::string gs2_header = use_plus ? "p=tls-server-end-point,," : "n,,";
+        std::string c_b64;
+        if (use_plus) {
+            auto cb_hash = tls::compute_tls_server_end_point_hash(tls_client->peer_leaf_cert_der());
+            if (cb_hash.empty()) {
+                throw PgError("Failed to compute RFC 5929 tls-server-end-point channel binding digest.");
+            }
+            std::vector<std::uint8_t> cb_input;
+            cb_input.reserve(gs2_header.size() + cb_hash.size());
+            cb_input.insert(cb_input.end(), gs2_header.begin(), gs2_header.end());
+            cb_input.insert(cb_input.end(), cb_hash.begin(), cb_hash.end());
+            c_b64 = base64_encode(cb_input);
+        } else {
+            c_b64 = "biws"; // base64("n,,")
+        }
+
         std::array<std::uint8_t, 18> rnd{};
         sys::fill_entropy(rnd);
         std::string client_nonce = base64_encode(rnd);
         std::string client_first_bare = "n=,r=" + client_nonce;
-        std::string client_first_full = "n,," + client_first_bare;
+        std::string client_first_full = gs2_header + client_first_bare;
 
         std::vector<std::uint8_t> out;
         {
             MsgBuilder mb('p', out);
-            append_cstr(out, "SCRAM-SHA-256");
+            append_cstr(out, use_plus ? "SCRAM-SHA-256-PLUS" : "SCRAM-SHA-256");
             append_i32_be(out, static_cast<std::int32_t>(client_first_full.size()));
             out.insert(out.end(), client_first_full.begin(), client_first_full.end());
             mb.finish();
         }
-        sock.write_all(out);
+        wire_write_all(out);
 
         auto cont = read_message_view();
         if (cont.type == 'E') throw decode_error_response(cont.body);
@@ -1335,7 +1542,7 @@ struct PgConnection::Impl {
             std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(kClientKeyLabel.data()), kClientKeyLabel.size()));
         auto stored_key = crypto::Sha256::hash(client_key);
 
-        std::string client_final_without_proof = "c=biws,r=" + server_nonce;
+        std::string client_final_without_proof = "c=" + c_b64 + ",r=" + server_nonce;
         std::string auth_message = client_first_bare + "," + server_first_owned + "," + client_final_without_proof;
         auto auth_bytes = std::span<const std::uint8_t>(
             reinterpret_cast<const std::uint8_t*>(auth_message.data()), auth_message.size());
@@ -1355,7 +1562,7 @@ struct PgConnection::Impl {
             out.insert(out.end(), client_final.begin(), client_final.end());
             mb.finish();
         }
-        sock.write_all(out);
+        wire_write_all(out);
 
         auto fin = read_message_view();
         if (fin.type == 'E') throw decode_error_response(fin.body);
@@ -1367,10 +1574,79 @@ struct PgConnection::Impl {
         if (server_final != expected_v && !server_final.starts_with(expected_v + ",")) {
             throw PgError("SCRAM-SHA-256 server signature verification failed.");
         }
+        scram_channel_bound = use_plus;
+    }
+
+    void perform_pg_tls_handshake() {
+        // PostgreSQL v3 SSLRequest: length=8, code=80877103 (0x04D2162F)
+        static constexpr std::array<std::uint8_t, 8> kSslRequest = {
+            0x00, 0x00, 0x00, 0x08, 0x04, 0xD2, 0x16, 0x2F
+        };
+        sock.write_all(kSslRequest);
+
+        std::uint8_t reply = 0;
+        if (sock.read_some(std::span<std::uint8_t>(&reply, 1)) != 1) {
+            throw PgError("PostgreSQL server closed connection in response to SSLRequest.");
+        }
+        if (reply == 'N') {
+            if (cfg.ssl_mode == PgSslMode::Prefer) {
+                tls_active = false;
+                return;
+            }
+            throw PgError("PostgreSQL server rejected TLS (SSLRequest='N') while sslmode requires encryption.");
+        }
+        if (reply != 'S') {
+            throw PgError(std::format("Unexpected PostgreSQL SSLRequest reply byte: 0x{:02x}", reply));
+        }
+
+        tls::TlsTcpClientConfig tcfg;
+        tcfg.sni = cfg.host;
+        tcfg.pq_only = cfg.ssl_pq_only;
+        tcfg.verify_peer = (cfg.ssl_mode == PgSslMode::VerifyCa || cfg.ssl_mode == PgSslMode::VerifyFull);
+        tcfg.verify_hostname = (cfg.ssl_mode == PgSslMode::VerifyFull);
+        if (tcfg.verify_peer) {
+            tcfg.trust_roots_der = load_pg_trust_roots(cfg.ssl_root_cert);
+        }
+
+        auto client = std::make_unique<tls::Tls13TcpClient>(std::move(tcfg));
+        std::vector<std::uint8_t> tx_wire;
+        client->start(tx_wire);
+        sock.write_all(tx_wire);
+
+        std::array<std::uint8_t, 16384> rx_buf{};
+        while (!client->is_complete()) {
+            const std::size_t n = sock.read_some(rx_buf);
+            if (n == 0) {
+                throw PgError("PostgreSQL peer closed connection during TLS 1.3 handshake.");
+            }
+            tx_wire.clear();
+            if (!client->feed_encrypted(std::span<const std::uint8_t>(rx_buf.data(), n), tls_rx_plain, tx_wire)) {
+                if (!tx_wire.empty()) {
+                    try { sock.write_all(tx_wire); } catch (...) {}
+                }
+                throw PgError(std::format("PostgreSQL TLS 1.3 handshake failed: {}", client->error()));
+            }
+            if (!tx_wire.empty()) {
+                sock.write_all(tx_wire);
+            }
+            if (client->peer_closed() && !client->is_complete()) {
+                throw PgError("PostgreSQL peer sent TLS close_notify during handshake.");
+            }
+        }
+        tls_client = std::move(client);
+        tls_active = true;
     }
 
     void connect_and_handshake() {
         rx.reset();
+        tls_client.reset();
+        tls_rx_plain.clear();
+        tls_rx_off = 0;
+        tls_tx_cipher.clear();
+        tls_tx_off = 0;
+        tls_active = false;
+        scram_channel_bound = false;
+
         if (!cfg.unix_socket_dir.empty()) {
             std::string sock_path = cfg.unix_socket_dir;
             if (!sock_path.contains(".s.PGSQL.")) {
@@ -1382,6 +1658,11 @@ struct PgConnection::Impl {
             sock = sys::BlockingSocket::connect_tcp(cfg.host, cfg.port, cfg.connect_timeout_ms);
         }
         sock.set_timeout_ms(cfg.command_timeout_ms);
+
+        // Enforce native PQ-TLS 1.3 on all non-UDS TCP connections unless explicitly disabled.
+        if (cfg.unix_socket_dir.empty() && cfg.ssl_mode != PgSslMode::Disable) {
+            perform_pg_tls_handshake();
+        }
 
         // StartupMessage (protocol 3.0 = 196608) + zero-RTT vanilla PG 18 PGC_USERSET session tuning
         std::vector<std::uint8_t> startup;
@@ -1417,7 +1698,7 @@ struct PgConnection::Impl {
             append_u8(startup, 0);
             mb.finish();
         }
-        sock.write_all(startup);
+        wire_write_all(startup);
 
         while (true) {
             auto m = read_message_view();
@@ -1435,7 +1716,7 @@ struct PgConnection::Impl {
                     MsgBuilder mb('p', pw_msg);
                     append_cstr(pw_msg, cfg.password);
                     mb.finish();
-                    sock.write_all(pw_msg);
+                    wire_write_all(pw_msg);
                 } else if (auth_type == 5) {
                     if (m.body.size() < 8) throw PgError("Truncated MD5 salt.");
                     std::string inner_in = cfg.password + cfg.username;
@@ -1450,9 +1731,9 @@ struct PgConnection::Impl {
                     MsgBuilder mb('p', pw_msg);
                     append_cstr(pw_msg, resp_pw);
                     mb.finish();
-                    sock.write_all(pw_msg);
+                    wire_write_all(pw_msg);
                 } else if (auth_type == 10) {
-                    perform_scram_sha256();
+                    perform_scram_sha256(m.body.subspan(4));
                 } else {
                     throw PgError(std::format("Unsupported PostgreSQL authentication method: {}", auth_type));
                 }
@@ -1715,7 +1996,7 @@ struct PgConnection::Impl {
         if (reusable_pkt.capacity() < est_sz) reusable_pkt.reserve(est_sz);
         append_pending_closes(reusable_pkt);
         append_parse_bind_desc_exec(reusable_pkt, stmt_name_sv, sql, params, need_parse, need_describe, skip_describe, cached, /*append_sync=*/true);
-        sock.write_all(as_bytes(reusable_pkt));
+        wire_write_all(as_bytes(reusable_pkt));
 
         std::vector<ColDesc> cols_owned;
         std::span<const ColDesc> active_cols;
@@ -1829,6 +2110,19 @@ std::int32_t PgConnection::secret_key() const noexcept { return impl_ ? impl_->s
 bool PgConnection::is_healthy() const noexcept {
     return impl_ && impl_->healthy && !impl_->inflight_active && impl_->sock.valid() && impl_->tx_status != 'E';
 }
+bool PgConnection::is_tls_active() const noexcept {
+    return impl_ && impl_->tls_active && impl_->tls_client != nullptr;
+}
+bool PgConnection::tls_is_pq_kex() const noexcept {
+    return impl_ && impl_->tls_active && impl_->tls_client && impl_->tls_client->is_pq_kex();
+}
+std::string_view PgConnection::tls_group_name() const noexcept {
+    if (!impl_ || !impl_->tls_active || !impl_->tls_client) return "none";
+    return tls::group_name(impl_->tls_client->negotiated_group());
+}
+bool PgConnection::used_scram_channel_binding() const noexcept {
+    return impl_ && impl_->scram_channel_bound;
+}
 bool PgConnection::in_transaction() const noexcept {
     return impl_ && (impl_->tx_status == 'T' || impl_->tx_status == 'E');
 }
@@ -1861,10 +2155,21 @@ void PgConnection::close() noexcept {
     if (impl_->healthy && !impl_->inflight_active) {
         try {
             static constexpr std::uint8_t kTerm[5] = {'X', 0, 0, 0, 4};
-            impl_->sock.write_all(kTerm);
+            impl_->wire_write_all(kTerm);
+            if (impl_->tls_active && impl_->tls_client) {
+                std::vector<std::uint8_t> cn;
+                impl_->tls_client->append_close_notify(cn);
+                if (!cn.empty()) impl_->sock.write_all(cn);
+            }
         } catch (...) {}
     }
     impl_->healthy = false;
+    impl_->tls_active = false;
+    impl_->tls_client.reset();
+    impl_->tls_rx_plain.clear();
+    impl_->tls_rx_off = 0;
+    impl_->tls_tx_cipher.clear();
+    impl_->tls_tx_off = 0;
     impl_->rx.reset();
     impl_->sock.close();
     if (!impl_->advancing_query) {
@@ -1993,24 +2298,84 @@ PgConnection::QueryStep PgConnection::advance_query_nothrow(std::exception_ptr& 
                     return fail("PostgreSQL stepped query timed out.");
                 }
                 if (!conn.sock.valid()) return fail("PostgreSQL stepped query was cancelled.");
-                if (state.written < conn.reusable_pkt.size()) {
-                    const auto pending = as_bytes(conn.reusable_pkt).subspan(state.written);
-                    bool blocked = false;
-                    const auto sent = conn.sock.try_write(pending.first(std::min(pending.size(), io_chunk)), blocked);
-                    if (sent <= 0 && !blocked) return fail("PostgreSQL stepped query write failed.");
-                    if (sent > 0) state.written += static_cast<std::size_t>(sent);
-                }
                 Impl::MsgView msg;
-                if (!conn.rx.take(msg)) {
-                    const auto room = conn.rx.writable();
-                    bool blocked = false;
-                    const auto n = conn.sock.try_read(room.first(std::min(room.size(), io_chunk)), blocked);
-                    if (blocked) {
-                        return state.written == conn.reusable_pkt.size() ? QueryStep::NeedRead : QueryStep::NeedReadWrite;
+                if (!conn.tls_active) {
+                    if (state.written < conn.reusable_pkt.size()) {
+                        const auto pending = as_bytes(conn.reusable_pkt).subspan(state.written);
+                        bool blocked = false;
+                        const auto sent = conn.sock.try_write(pending.first(std::min(pending.size(), io_chunk)), blocked);
+                        if (sent <= 0 && !blocked) return fail("PostgreSQL stepped query write failed.");
+                        if (sent > 0) state.written += static_cast<std::size_t>(sent);
                     }
-                    if (n <= 0) return fail("PostgreSQL stepped query read failed.");
-                    conn.rx.commit(static_cast<std::size_t>(n));
-                    continue;
+                    if (!conn.rx.take(msg)) {
+                        const auto room = conn.rx.writable();
+                        bool blocked = false;
+                        const auto n = conn.sock.try_read(room.first(std::min(room.size(), io_chunk)), blocked);
+                        if (blocked) {
+                            return state.written == conn.reusable_pkt.size() ? QueryStep::NeedRead : QueryStep::NeedReadWrite;
+                        }
+                        if (n <= 0) return fail("PostgreSQL stepped query read failed.");
+                        conn.rx.commit(static_cast<std::size_t>(n));
+                        continue;
+                    }
+                } else {
+                    if (state.written < conn.reusable_pkt.size() && conn.tls_tx_off == conn.tls_tx_cipher.size()) {
+                        conn.tls_tx_cipher.clear();
+                        conn.tls_tx_off = 0;
+                        const auto pending = as_bytes(conn.reusable_pkt).subspan(state.written);
+                        const std::size_t take = std::min<std::size_t>(pending.size(), tls::Tls13TcpClient::kMaxRecordPlaintext);
+                        conn.tls_client->encrypt_app_data(pending.first(take), conn.tls_tx_cipher);
+                        state.written += take;
+                    }
+                    if (conn.tls_tx_off < conn.tls_tx_cipher.size()) {
+                        const auto rem = std::span<const std::uint8_t>(conn.tls_tx_cipher).subspan(conn.tls_tx_off);
+                        bool blocked = false;
+                        const auto sent = conn.sock.try_write(rem.first(std::min(rem.size(), io_chunk)), blocked);
+                        if (sent <= 0 && !blocked) return fail("PostgreSQL TLS stepped query write failed.");
+                        if (sent > 0) {
+                            conn.tls_tx_off += static_cast<std::size_t>(sent);
+                            if (conn.tls_tx_off == conn.tls_tx_cipher.size()) {
+                                conn.tls_tx_cipher.clear();
+                                conn.tls_tx_off = 0;
+                            }
+                        }
+                    }
+                    if (!conn.rx.take(msg)) {
+                        if (conn.tls_rx_off < conn.tls_rx_plain.size()) {
+                            const auto room = conn.rx.writable();
+                            const std::size_t take = std::min(room.size(), conn.tls_rx_plain.size() - conn.tls_rx_off);
+                            std::memcpy(room.data(), conn.tls_rx_plain.data() + conn.tls_rx_off, take);
+                            conn.tls_rx_off += take;
+                            if (conn.tls_rx_off == conn.tls_rx_plain.size()) {
+                                conn.tls_rx_plain.clear();
+                                conn.tls_rx_off = 0;
+                            }
+                            conn.rx.commit(take);
+                            continue;
+                        }
+                        conn.tls_rx_plain.clear();
+                        conn.tls_rx_off = 0;
+                        std::array<std::uint8_t, 16384> raw_buf{};
+                        bool blocked = false;
+                        const auto n = conn.sock.try_read(raw_buf, blocked);
+                        if (blocked) {
+                            const bool tx_done = (state.written == conn.reusable_pkt.size() && conn.tls_tx_off == conn.tls_tx_cipher.size());
+                            return tx_done ? QueryStep::NeedRead : QueryStep::NeedReadWrite;
+                        }
+                        if (n <= 0) return fail("PostgreSQL TLS stepped query read failed.");
+                        std::vector<std::uint8_t> ctrl_tx;
+                        if (!conn.tls_client->feed_encrypted(std::span<const std::uint8_t>(raw_buf.data(), static_cast<std::size_t>(n)),
+                                                             conn.tls_rx_plain, ctrl_tx)) {
+                            return fail("PostgreSQL TLS stepped query decryption failed.");
+                        }
+                        if (!ctrl_tx.empty()) {
+                            conn.tls_tx_cipher.insert(conn.tls_tx_cipher.end(), ctrl_tx.begin(), ctrl_tx.end());
+                        }
+                        if (conn.tls_client->peer_closed() && conn.tls_rx_plain.empty()) {
+                            return fail("PostgreSQL TLS peer closed connection during stepped query.");
+                        }
+                        continue;
+                    }
                 }
                 switch (msg.type) {
                     case 'D':
@@ -2275,7 +2640,7 @@ void PgConnection::execute_pipeline_impl(std::span<const PgPipelineItem> items, 
     std::span<const std::uint8_t> pending;
     const auto packet = as_bytes(pkt);
     if (packet.size() > 16 * 1024) pending = packet;
-    else impl_->sock.write_all(packet);
+    else impl_->wire_write_all(packet);
 
     std::size_t cur_idx = 0;
     std::size_t err_idx = n;
@@ -2450,11 +2815,11 @@ std::int64_t PgConnection::copy_in_binary(std::string_view copy_sql, std::span<c
             std::span<const std::uint8_t>(hdr, 5),
             binary_stream.subspan(off, take),
         };
-        impl_->sock.writev_all(vecs);
+        impl_->wire_writev_all(vecs);
         off += take;
     }
     static constexpr std::uint8_t kCopyDone[5] = {'c', 0, 0, 0, 4};
-    impl_->sock.write_all(kCopyDone);
+    impl_->wire_write_all(kCopyDone);
 
     std::int64_t affected = 0;
     while (true) {
@@ -2493,9 +2858,9 @@ std::optional<PgNotification> PgConnection::poll_notification(int timeout_ms) {
         impl_->pending_notifications.pop_front();
         return n;
     }
-    const bool has_buffered = impl_->rx.has_buffered();
+    const bool has_buffered = impl_->rx.has_buffered() || (impl_->tls_rx_off < impl_->tls_rx_plain.size());
     if (!has_buffered && !impl_->sock.poll_readable(timeout_ms)) return std::nullopt;
-    while (impl_->rx.has_buffered() || impl_->sock.poll_readable(0)) {
+    while (impl_->rx.has_buffered() || (impl_->tls_rx_off < impl_->tls_rx_plain.size()) || impl_->sock.poll_readable(0)) {
         auto m = impl_->read_message_view();
         if (m.type == 'A') {
             impl_->pending_notifications.push_back(Impl::parse_notification(m.body));
