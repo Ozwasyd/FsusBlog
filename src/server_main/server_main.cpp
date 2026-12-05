@@ -185,9 +185,13 @@ int main(int argc, char** argv) {
         pipe_cfg.admin_enabled = caps.admin_enabled;
         pipe_cfg.web_dist_dir = caps.web_dist_dir;
         pipe_cfg.pre_route_shield_into = &server::evaluate_v1_waf_shield_into;
-        if (caps.site_traffic_collect || caps.site_traffic) {
+        struct TrafficObserverState {
             struct RegionRule { IpCidrTable table; std::size_t region_idx = 0; };
-            auto region_rules = std::make_shared<std::vector<RegionRule>>();
+            server::ServerRuntimeContext* runtime = nullptr;
+            std::vector<RegionRule> region_rules;
+        };
+        TrafficObserverState traffic_observer{&runtime, {}};
+        if (caps.site_traffic_collect || caps.site_traffic) {
             if (!caps.traffic_regions_path.empty() && sys::stat_path(caps.traffic_regions_path).exists) {
                 std::ifstream rf(caps.traffic_regions_path);
                 std::unordered_map<std::string, std::vector<std::string>> by_code;
@@ -202,36 +206,40 @@ int main(int argc, char** argv) {
                     if (!cidr.empty() && !code.empty()) by_code[code].push_back(std::move(cidr));
                 }
                 for (const auto& [code, cidrs] : by_code) {
-                    RegionRule rr;
+                    TrafficObserverState::RegionRule rr;
                     rr.region_idx = runtime.traffic_agg ? runtime.traffic_agg->register_region(code) : 0;
                     for (const auto& c : cidrs) (void)rr.table.add_cidr_v4(c);
                     rr.table.finalize();
-                    region_rules->push_back(std::move(rr));
+                    traffic_observer.region_rules.push_back(std::move(rr));
                 }
             }
-            pipe_cfg.observe_traffic = [&runtime, region_rules](const http::Request& req, int status) {
-                if (status == 200 && (req.method == http::Method::Get || req.method == http::Method::Head) && runtime.traffic_agg) {
-                    const std::string_view p = req.path;
-                    // Count public HTML document views only (V2 parity)
-                    if (p.starts_with("/api/") || p.starts_with("/admin") || p.starts_with("/feed/") ||
-                        p.starts_with("/public-media/") || p.starts_with("/assets/") || p.starts_with("/site-appearance/") ||
-                        p.starts_with("/health") || p.starts_with("/ready") || p == "/favicon.ico" ||
-                        p == "/robots.txt" || p.starts_with("/sitemap") || p == "/manifest.webmanifest") {
-                        return;
-                    }
-                    std::size_t region_idx = 0; // Slot 0 = "unknown" (zero allocs, zero locks!)
-                    if (!region_rules->empty()) {
-                        if (auto ip4 = IpCidrTable::parse_ipv4(req.remote_ip)) {
-                            for (const auto& rr : *region_rules) {
-                                if (rr.table.contains_v4(*ip4)) {
-                                    region_idx = rr.region_idx;
-                                    break;
-                                }
+            pipe_cfg.observe_traffic_ctx = &traffic_observer;
+            pipe_cfg.observe_traffic_fn = [](void* ctx, const http::Request& req, int status) noexcept {
+                const auto* st = static_cast<const TrafficObserverState*>(ctx);
+                if (status != 200 || (req.method != http::Method::Get && req.method != http::Method::Head) ||
+                    !st->runtime->traffic_agg) {
+                    return;
+                }
+                const std::string_view p = req.path;
+                // Count public HTML document views only (V2 parity)
+                if (p.starts_with("/api/") || p.starts_with("/admin") || p.starts_with("/feed/") ||
+                    p.starts_with("/public-media/") || p.starts_with("/assets/") || p.starts_with("/site-appearance/") ||
+                    p.starts_with("/health") || p.starts_with("/ready") || p == "/favicon.ico" ||
+                    p == "/robots.txt" || p.starts_with("/sitemap") || p == "/manifest.webmanifest") {
+                    return;
+                }
+                std::size_t region_idx = 0; // Slot 0 = "unknown" (zero allocs, zero locks!)
+                if (!st->region_rules.empty()) {
+                    if (auto ip4 = IpCidrTable::parse_ipv4(req.remote_ip)) {
+                        for (const auto& rr : st->region_rules) {
+                            if (rr.table.contains_v4(*ip4)) {
+                                region_idx = rr.region_idx;
+                                break;
                             }
                         }
                     }
-                    runtime.traffic_agg->record_hit_indexed(region_idx);
                 }
+                st->runtime->traffic_agg->record_hit_indexed(region_idx);
             };
         }
 

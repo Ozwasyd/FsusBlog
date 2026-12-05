@@ -161,6 +161,13 @@ public:
 
     // Encrypts application plaintext into one or more RFC 8446 §5 TLS 1.3 application records.
     void encrypt_app_data(std::span<const std::uint8_t> plain, std::vector<std::uint8_t>& out_wire_tx);
+    // Zero-copy coalesced scatter-gather encryption packing multiple spans into minimal <=16 KiB TLS 1.3 records.
+    void encrypt_app_data_iov(std::span<const std::span<const std::uint8_t>> parts, std::vector<std::uint8_t>& out_wire_tx);
+    // Zero-allocation single-record encryption directly into caller stack buffer (returns wire bytes written, or 0 if too large/unready).
+    [[nodiscard]] std::size_t encrypt_app_data_into(
+        std::span<const std::span<const std::uint8_t>> parts,
+        std::uint8_t* dst,
+        std::size_t dst_cap) noexcept;
 
     // Appends an encrypted close_notify alert record.
     void append_close_notify(std::vector<std::uint8_t>& out_wire_tx);
@@ -209,6 +216,7 @@ private:
     bool peer_closed_ = false;
 
     std::vector<std::uint8_t> wire_rx_buf_;
+    std::size_t wire_rx_head_ = 0;
     std::vector<std::uint8_t> hs_rx_buf_;
     std::vector<std::uint8_t> transcript_;
     std::array<std::uint8_t, 48> client_hs_secret_{};
@@ -266,6 +274,7 @@ public:
         std::vector<std::uint8_t>& out_wire_tx);
 
     void encrypt_app_data(std::span<const std::uint8_t> plain, std::vector<std::uint8_t>& out_wire_tx);
+    void encrypt_app_data_iov(std::span<const std::span<const std::uint8_t>> parts, std::vector<std::uint8_t>& out_wire_tx);
     void append_close_notify(std::vector<std::uint8_t>& out_wire_tx);
 
     [[nodiscard]] bool is_complete() const noexcept { return complete_; }
@@ -314,6 +323,7 @@ private:
     crypto::P256KeyPair p256_kp_{};
 
     std::vector<std::uint8_t> wire_rx_buf_;
+    std::size_t wire_rx_head_ = 0;
     std::vector<std::uint8_t> hs_rx_buf_;
     std::vector<std::uint8_t> transcript_;
     std::array<std::uint8_t, 48> handshake_secret_{};

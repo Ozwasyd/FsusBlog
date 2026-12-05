@@ -1078,23 +1078,22 @@ bool BlockingSocket::poll_readable(int timeout_ms) const {
 
 EventPoller::EventPoller() {
 #if defined(__APPLE__)
-    int pipefds[2]{-1, -1};
-    if (::pipe(pipefds) != 0) throw std::runtime_error("pipe failed");
-    wake_read_fd_ = pipefds[0];
-    wake_write_fd_ = pipefds[1];
-    set_cloexec_nonblock(wake_read_fd_, true);
-    set_cloexec_nonblock(wake_write_fd_, true);
+    wake_read_fd_ = -1;
+    wake_write_fd_ = -1;
 
     poll_fd_ = ::kqueue();
     if (poll_fd_ < 0) {
-        ::close(wake_read_fd_);
-        ::close(wake_write_fd_);
         throw std::runtime_error("kqueue failed");
     }
     set_cloexec_nonblock(poll_fd_, false);
+    // Use native kernel EVFILT_USER wakeup (zero pipe FDs, zero read()-drain syscalls on wakeup).
     struct kevent kev{};
-    EV_SET(&kev, wake_read_fd_, EVFILT_READ, EV_ADD | EV_ENABLE, 0, 0, nullptr);
-    ::kevent(poll_fd_, &kev, 1, nullptr, 0, nullptr);
+    EV_SET(&kev, static_cast<std::uintptr_t>(1), EVFILT_USER, EV_ADD | EV_CLEAR, 0, 0, nullptr);
+    if (::kevent(poll_fd_, &kev, 1, nullptr, 0, nullptr) != 0) {
+        ::close(poll_fd_);
+        poll_fd_ = -1;
+        throw std::runtime_error("kqueue EVFILT_USER setup failed");
+    }
 #elif defined(__linux__)
     wake_read_fd_ = ::eventfd(0, EFD_NONBLOCK | EFD_CLOEXEC);
     if (wake_read_fd_ < 0) throw std::runtime_error("eventfd failed");
@@ -1263,14 +1262,17 @@ void EventPoller::wake() noexcept {
     // Full fence ensures producer's queued item is globally visible before wake_signaled_ test
     std::atomic_thread_fence(std::memory_order_seq_cst);
     if (!wake_signaled_.exchange(true, std::memory_order_seq_cst)) {
-#if defined(__linux__)
+#if defined(__APPLE__)
+        struct kevent kev{};
+        EV_SET(&kev, static_cast<std::uintptr_t>(1), EVFILT_USER, 0, NOTE_TRIGGER, 0, nullptr);
+        while (::kevent(poll_fd_, &kev, 1, nullptr, 0, nullptr) < 0 && errno == EINTR) {}
+#elif defined(__linux__)
         const std::uint64_t token = 1;
-        const int fd = wake_read_fd_;
+        while (::write(wake_read_fd_, &token, sizeof(token)) < 0 && errno == EINTR) {}
 #else
         const std::uint8_t token = 1;
-        const int fd = wake_write_fd_;
+        while (::write(wake_write_fd_, &token, sizeof(token)) < 0 && errno == EINTR) {}
 #endif
-        while (::write(fd, &token, sizeof(token)) < 0 && errno == EINTR) {}
     }
 }
 
@@ -1296,19 +1298,17 @@ std::size_t EventPoller::wait(std::span<Event> out_events, int timeout_ms) {
     if (n <= 0) return 0;
     std::size_t count = 0;
     for (int i = 0; i < n; ++i) {
-        if ((kevs[i].flags & EV_ERROR) != 0 && kevs[i].data != 0 &&
-            static_cast<int>(kevs[i].ident) != wake_read_fd_) {
+        if (kevs[i].filter == EVFILT_USER) {
+            // EV_CLEAR already cleared kernel edge trigger atomically inside kevent();
+            // seq_cst store orders this clear before subsequent lock-free queue drains!
+            wake_signaled_.store(false, std::memory_order_seq_cst);
+            continue;
+        }
+        if ((kevs[i].flags & EV_ERROR) != 0 && kevs[i].data != 0) {
             // Changelist receipt error (e.g., EV_ADD on already-closing fd) — skip cleanly
             continue;
         }
         int fd = static_cast<int>(kevs[i].ident);
-        if (fd == wake_read_fd_) {
-            // CRITICAL: Drain pipe FIRST, THEN clear wake_signaled_ (eliminates lost-wakeup race!)
-            std::uint8_t drain[64];
-            while (::read(wake_read_fd_, drain, sizeof(drain)) > 0) {}
-            wake_signaled_.store(false, std::memory_order_seq_cst);
-            continue;
-        }
         Event ev{};
         ev.fd = fd;
         ev.user_data = reinterpret_cast<std::uint64_t>(kevs[i].udata);

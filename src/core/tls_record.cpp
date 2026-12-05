@@ -145,6 +145,68 @@ inline std::array<std::uint8_t, 12> make_record_nonce(const std::array<std::uint
     return nonce;
 }
 
+template <typename RecordKeysT>
+void seal_tls_records_iov(
+    RecordKeysT& keys,
+    std::uint8_t inner_type,
+    std::span<const std::span<const std::uint8_t>> parts,
+    std::vector<std::uint8_t>& out_tx,
+    std::size_t max_plain) {
+    std::size_t total_plain = 0;
+    for (const auto& sp : parts) total_plain += sp.size();
+    const std::size_t num_recs = total_plain == 0 ? 1u : (total_plain + max_plain - 1u) / max_plain;
+    const std::size_t reserve_target = out_tx.size() + total_plain + num_recs * 22u;
+    if (out_tx.capacity() < reserve_target) out_tx.reserve(reserve_target);
+
+    std::size_t pi = 0;
+    std::size_t poff = 0;
+    std::array<std::span<const std::uint8_t>, 64> rec_parts{};
+    bool emitted_any = false;
+
+    while (pi < parts.size() || !emitted_any) {
+        std::size_t rec_cnt = 0;
+        std::size_t rec_len = 0;
+        while (pi < parts.size() && rec_len < max_plain && rec_cnt < rec_parts.size()) {
+            const auto& cur = parts[pi];
+            if (poff >= cur.size()) {
+                ++pi;
+                poff = 0;
+                continue;
+            }
+            const std::size_t take = std::min<std::size_t>(cur.size() - poff, max_plain - rec_len);
+            rec_parts[rec_cnt++] = cur.subspan(poff, take);
+            rec_len += take;
+            poff += take;
+            if (poff >= cur.size()) {
+                ++pi;
+                poff = 0;
+            }
+        }
+        while (pi < parts.size() && poff >= parts[pi].size()) {
+            ++pi;
+            poff = 0;
+        }
+        emitted_any = true;
+
+        const std::size_t inner_len = rec_len + 1u;
+        const std::size_t ct_len = inner_len + 16u;
+        const std::array<std::uint8_t, 5> hdr = {
+            kRecApplicationData, 0x03u, 0x03u,
+            static_cast<std::uint8_t>(ct_len >> 8),
+            static_cast<std::uint8_t>(ct_len & 0xFFu),
+        };
+        const std::size_t out_off = out_tx.size();
+        out_tx.resize(out_off + 5u + ct_len);
+        std::memcpy(out_tx.data() + out_off, hdr.data(), 5u);
+        std::array<std::uint8_t, 16> tag{};
+        const auto nonce = make_record_nonce(keys.iv, keys.seq++);
+        keys.aead.seal_with_trailer(
+            nonce, hdr, std::span<const std::span<const std::uint8_t>>(rec_parts.data(), rec_cnt),
+            inner_type, out_tx.data() + out_off + 5u, tag);
+        std::memcpy(out_tx.data() + out_off + 5u + inner_len, tag.data(), 16u);
+    }
+}
+
 } // namespace
 
 // =============================================================================
@@ -157,6 +219,7 @@ void Tls13TcpServer::RecordKeys::rotate(std::uint16_t cipher) noexcept {
     rotate_record_keys(cipher, aead, iv, seq, traffic_secret, hash_len, active);
 }
 void Tls13TcpServer::RecordKeys::wipe() noexcept {
+    sec::secure_zero(&aead, sizeof(aead));
     sec::secure_zero(iv);
     sec::secure_zero(traffic_secret);
     seq = 0;
@@ -237,30 +300,8 @@ void Tls13TcpServer::write_plaintext_record(std::uint8_t content_type, std::span
 }
 
 void Tls13TcpServer::write_encrypted_record(RecordKeys& keys, std::uint8_t inner_type, std::span<const std::uint8_t> payload, std::vector<std::uint8_t>& out_tx) {
-    std::size_t off = 0;
-    do {
-        const std::size_t chunk = std::min<std::size_t>(payload.size() - off, kMaxRecordPlaintext);
-        const std::size_t inner_len = chunk + 1;
-        const std::size_t ct_len = inner_len + 16;
-
-        std::array<std::uint8_t, 5> hdr = {
-            kRecApplicationData, 0x03u, 0x03u,
-            static_cast<std::uint8_t>(ct_len >> 8),
-            static_cast<std::uint8_t>(ct_len & 0xFFu),
-        };
-        std::vector<std::uint8_t> inner(inner_len);
-        if (chunk > 0) std::memcpy(inner.data(), payload.data() + off, chunk);
-        inner[chunk] = inner_type;
-
-        const std::size_t out_off = out_tx.size();
-        out_tx.resize(out_off + 5 + ct_len);
-        std::memcpy(out_tx.data() + out_off, hdr.data(), 5);
-        std::array<std::uint8_t, 16> tag{};
-        const auto nonce = make_record_nonce(keys.iv, keys.seq++);
-        keys.aead.seal(nonce, hdr, inner, out_tx.data() + out_off + 5, tag);
-        std::memcpy(out_tx.data() + out_off + 5 + inner_len, tag.data(), 16);
-        off += chunk;
-    } while (off < payload.size());
+    const std::array<std::span<const std::uint8_t>, 1> one{payload};
+    seal_tls_records_iov(keys, inner_type, one, out_tx, kMaxRecordPlaintext);
 }
 
 bool Tls13TcpServer::decrypt_record(
@@ -301,6 +342,43 @@ void Tls13TcpServer::encrypt_app_data(std::span<const std::uint8_t> plain, std::
     write_encrypted_record(tx_app_keys_, kRecApplicationData, plain, out_wire_tx);
 }
 
+void Tls13TcpServer::encrypt_app_data_iov(
+    std::span<const std::span<const std::uint8_t>> parts,
+    std::vector<std::uint8_t>& out_wire_tx) {
+    if (state_ != State::Complete || !tx_app_keys_.active || parts.empty()) return;
+    bool has_bytes = false;
+    for (const auto& sp : parts) {
+        if (!sp.empty()) { has_bytes = true; break; }
+    }
+    if (!has_bytes) return;
+    seal_tls_records_iov(tx_app_keys_, kRecApplicationData, parts, out_wire_tx, kMaxRecordPlaintext);
+}
+
+std::size_t Tls13TcpServer::encrypt_app_data_into(
+    std::span<const std::span<const std::uint8_t>> parts,
+    std::uint8_t* dst,
+    std::size_t dst_cap) noexcept {
+    if (state_ != State::Complete || !tx_app_keys_.active) return 0;
+    std::size_t total_plain = 0;
+    for (const auto& sp : parts) total_plain += sp.size();
+    if (total_plain == 0 || total_plain > kMaxRecordPlaintext) return 0;
+    const std::size_t inner_len = total_plain + 1u;
+    const std::size_t ct_len = inner_len + 16u;
+    const std::size_t rec_len = 5u + ct_len;
+    if (rec_len > dst_cap) return 0;
+    const std::array<std::uint8_t, 5> hdr = {
+        kRecApplicationData, 0x03u, 0x03u,
+        static_cast<std::uint8_t>(ct_len >> 8),
+        static_cast<std::uint8_t>(ct_len & 0xFFu),
+    };
+    std::memcpy(dst, hdr.data(), 5u);
+    std::array<std::uint8_t, 16> tag{};
+    const auto nonce = make_record_nonce(tx_app_keys_.iv, tx_app_keys_.seq++);
+    tx_app_keys_.aead.seal_with_trailer(nonce, hdr, parts, kRecApplicationData, dst + 5u, tag);
+    std::memcpy(dst + 5u + inner_len, tag.data(), 16u);
+    return rec_len;
+}
+
 void Tls13TcpServer::append_close_notify(std::vector<std::uint8_t>& out_wire_tx) {
     if (!tx_app_keys_.active) return;
     const std::array<std::uint8_t, 2> cn = {1u, kAlertCloseNotify};
@@ -312,28 +390,96 @@ bool Tls13TcpServer::feed_encrypted(
     std::string& out_app_plain,
     std::vector<std::uint8_t>& out_wire_tx) {
     if (state_ == State::Failed) return false;
-    if (!wire_rx.empty()) {
-        if (wire_rx_buf_.size() + wire_rx.size() > 512 * 1024) {
+
+    const std::uint8_t* src_ptr = nullptr;
+    std::size_t src_len = 0;
+    bool using_direct = false;
+
+    const std::size_t buffered = wire_rx_buf_.size() - wire_rx_head_;
+    if (buffered == 0) [[likely]] {
+        wire_rx_buf_.clear();
+        wire_rx_head_ = 0;
+        if (wire_rx.size() > 512 * 1024) {
             return fail_with_alert(kAlertDecodeError, "TLS RX buffer overflow", out_wire_tx);
         }
-        wire_rx_buf_.insert(wire_rx_buf_.end(), wire_rx.begin(), wire_rx.end());
+        src_ptr = wire_rx.data();
+        src_len = wire_rx.size();
+        using_direct = true;
+    } else {
+        if (buffered + wire_rx.size() > 512 * 1024) {
+            return fail_with_alert(kAlertDecodeError, "TLS RX buffer overflow", out_wire_tx);
+        }
+        if (wire_rx_head_ > 0 && (wire_rx_head_ >= 4096 || wire_rx_buf_.size() + wire_rx.size() > 65536)) {
+            std::memmove(wire_rx_buf_.data(), wire_rx_buf_.data() + wire_rx_head_, buffered);
+            wire_rx_buf_.resize(buffered);
+            wire_rx_head_ = 0;
+        }
+        if (!wire_rx.empty()) {
+            wire_rx_buf_.insert(wire_rx_buf_.end(), wire_rx.begin(), wire_rx.end());
+        }
+        src_ptr = wire_rx_buf_.data() + wire_rx_head_;
+        src_len = wire_rx_buf_.size() - wire_rx_head_;
     }
 
     std::size_t consumed = 0;
     std::vector<std::uint8_t> plain_scratch;
-    while (wire_rx_buf_.size() - consumed >= 5) {
-        const std::uint8_t* p = wire_rx_buf_.data() + consumed;
+    while (src_len - consumed >= 5u) {
+        const std::uint8_t* p = src_ptr + consumed;
         const std::uint8_t rtype = p[0];
         const std::uint16_t rlen = read_u16_be(p + 3);
         if (rlen > kMaxRecordPlaintext + 256) {
             return fail_with_alert(kAlertDecodeError, "TLS record exceeds RFC 8446 limit", out_wire_tx);
         }
-        if (wire_rx_buf_.size() - consumed < 5u + rlen) break;
+        if (src_len - consumed < 5u + rlen) break;
 
         const std::span<const std::uint8_t, 5> hdr(p, 5);
         const std::span<const std::uint8_t> body(p + 5, rlen);
         consumed += 5u + rlen;
 
+        if (rtype == kRecApplicationData && state_ == State::Complete) [[likely]] {
+            // Zero-copy direct-into-out_app_plain AEAD decrypt fast path (0 plain_scratch alloc, 0 memcpy!)
+            if (!rx_app_keys_.active || body.size() < 17 || body.size() > kMaxRecordPlaintext + 256) {
+                return fail_with_alert(kAlertBadRecordMac, "TLS 1.3 record AEAD verification failed", out_wire_tx);
+            }
+            const std::size_t pt_len = body.size() - 16u;
+            const std::size_t old_sz = out_app_plain.size();
+            out_app_plain.resize(old_sz + pt_len);
+            auto* dst = reinterpret_cast<std::uint8_t*>(out_app_plain.data() + old_sz);
+            const auto nonce = make_record_nonce(rx_app_keys_.iv, rx_app_keys_.seq++);
+            if (!rx_app_keys_.aead.open(nonce, hdr, body.first(pt_len),
+                                        std::span<const std::uint8_t, 16>(body.data() + pt_len, 16), dst)) [[unlikely]] {
+                sec::secure_zero(dst, pt_len);
+                out_app_plain.resize(old_sz);
+                return fail_with_alert(kAlertBadRecordMac, "TLS 1.3 record AEAD verification failed", out_wire_tx);
+            }
+            std::size_t end = old_sz + pt_len;
+            while (end > old_sz && out_app_plain[end - 1] == 0) --end;
+            if (end == old_sz) [[unlikely]] {
+                out_app_plain.resize(old_sz);
+                return fail_with_alert(kAlertBadRecordMac, "TLS 1.3 record missing content type", out_wire_tx);
+            }
+            const std::uint8_t inner_type = static_cast<std::uint8_t>(out_app_plain[end - 1]);
+            const std::size_t payload_len = (end - 1) - old_sz;
+            if (inner_type == kRecApplicationData) [[likely]] {
+                out_app_plain.resize(old_sz + payload_len);
+                continue;
+            }
+            plain_scratch.assign(dst, dst + payload_len);
+            sec::secure_zero(dst, pt_len);
+            out_app_plain.resize(old_sz);
+            if (inner_type == kRecHandshake) {
+                if (!process_handshake_bytes(plain_scratch, true, out_wire_tx)) return false;
+            } else if (inner_type == kRecAlert) {
+                if (plain_scratch.size() == 2 && plain_scratch[1] == kAlertCloseNotify) {
+                    peer_closed_ = true;
+                    break;
+                }
+                return fail_with_alert(kAlertCloseNotify, "Peer sent fatal TLS alert", out_wire_tx);
+            } else {
+                return fail_with_alert(kAlertUnexpectedMessage, "Unknown TLS inner content type", out_wire_tx);
+            }
+            continue;
+        }
         if (rtype == kRecChangeCipherSpec) {
             // RFC 8446 §5: Ignore dummy middlebox CCS records cleanly
             if (rlen != 1 || body[0] != 0x01u) {
@@ -356,16 +502,12 @@ bool Tls13TcpServer::feed_encrypted(
             continue;
         }
         if (rtype == kRecApplicationData) {
-            RecordKeys& active_rx = (state_ == State::Complete) ? rx_app_keys_ : rx_hs_keys_;
             std::uint8_t inner_type = 0;
-            if (!decrypt_record(active_rx, hdr, body, inner_type, plain_scratch)) {
+            if (!decrypt_record(rx_hs_keys_, hdr, body, inner_type, plain_scratch)) {
                 return fail_with_alert(kAlertBadRecordMac, "TLS 1.3 record AEAD verification failed", out_wire_tx);
             }
             if (inner_type == kRecApplicationData) {
-                if (state_ != State::Complete) {
-                    return fail_with_alert(kAlertUnexpectedMessage, "Application data before handshake complete", out_wire_tx);
-                }
-                out_app_plain.append(reinterpret_cast<const char*>(plain_scratch.data()), plain_scratch.size());
+                return fail_with_alert(kAlertUnexpectedMessage, "Application data before handshake complete", out_wire_tx);
             } else if (inner_type == kRecHandshake) {
                 if (!process_handshake_bytes(plain_scratch, true, out_wire_tx)) return false;
             } else if (inner_type == kRecAlert) {
@@ -382,8 +524,23 @@ bool Tls13TcpServer::feed_encrypted(
         return fail_with_alert(kAlertUnexpectedMessage, "Unknown TLS outer record type", out_wire_tx);
     }
 
-    if (consumed > 0) {
-        wire_rx_buf_.erase(wire_rx_buf_.begin(), wire_rx_buf_.begin() + static_cast<std::ptrdiff_t>(consumed));
+    if (using_direct) {
+        if (consumed < src_len) {
+            wire_rx_buf_.assign(src_ptr + consumed, src_ptr + src_len);
+            wire_rx_head_ = 0;
+        }
+    } else if (consumed > 0) {
+        wire_rx_head_ += consumed;
+        if (wire_rx_head_ >= wire_rx_buf_.size()) {
+            if (wire_rx_buf_.capacity() > 65536) std::vector<std::uint8_t>{}.swap(wire_rx_buf_);
+            else wire_rx_buf_.clear();
+            wire_rx_head_ = 0;
+        } else if (wire_rx_head_ >= 4096) {
+            const std::size_t rem = wire_rx_buf_.size() - wire_rx_head_;
+            std::memmove(wire_rx_buf_.data(), wire_rx_buf_.data() + wire_rx_head_, rem);
+            wire_rx_buf_.resize(rem);
+            wire_rx_head_ = 0;
+        }
     }
     return true;
 }
@@ -834,6 +991,7 @@ void Tls13TcpClient::RecordKeys::rotate(std::uint16_t cipher) noexcept {
     rotate_record_keys(cipher, aead, iv, seq, traffic_secret, hash_len, active);
 }
 void Tls13TcpClient::RecordKeys::wipe() noexcept {
+    sec::secure_zero(&aead, sizeof(aead));
     sec::secure_zero(iv);
     sec::secure_zero(traffic_secret);
     seq = 0;
@@ -922,28 +1080,8 @@ void Tls13TcpClient::write_plaintext_record(std::uint8_t content_type, std::span
 }
 
 void Tls13TcpClient::write_encrypted_record(RecordKeys& keys, std::uint8_t inner_type, std::span<const std::uint8_t> payload, std::vector<std::uint8_t>& out_tx) {
-    std::size_t off = 0;
-    do {
-        const std::size_t chunk = std::min<std::size_t>(payload.size() - off, kMaxRecordPlaintext);
-        const std::size_t inner_len = chunk + 1;
-        const std::size_t ct_len = inner_len + 16;
-        std::array<std::uint8_t, 5> hdr = {
-            kRecApplicationData, 0x03u, 0x03u,
-            static_cast<std::uint8_t>(ct_len >> 8),
-            static_cast<std::uint8_t>(ct_len & 0xFFu),
-        };
-        std::vector<std::uint8_t> inner(inner_len);
-        if (chunk > 0) std::memcpy(inner.data(), payload.data() + off, chunk);
-        inner[chunk] = inner_type;
-        const std::size_t out_off = out_tx.size();
-        out_tx.resize(out_off + 5 + ct_len);
-        std::memcpy(out_tx.data() + out_off, hdr.data(), 5);
-        std::array<std::uint8_t, 16> tag{};
-        const auto nonce = make_record_nonce(keys.iv, keys.seq++);
-        keys.aead.seal(nonce, hdr, inner, out_tx.data() + out_off + 5, tag);
-        std::memcpy(out_tx.data() + out_off + 5 + inner_len, tag.data(), 16);
-        off += chunk;
-    } while (off < payload.size());
+    const std::array<std::span<const std::uint8_t>, 1> one{payload};
+    seal_tls_records_iov(keys, inner_type, one, out_tx, kMaxRecordPlaintext);
 }
 
 bool Tls13TcpClient::decrypt_record(
@@ -1093,6 +1231,18 @@ void Tls13TcpClient::encrypt_app_data(std::span<const std::uint8_t> plain, std::
     write_encrypted_record(tx_app_keys_, kRecApplicationData, plain, out_wire_tx);
 }
 
+void Tls13TcpClient::encrypt_app_data_iov(
+    std::span<const std::span<const std::uint8_t>> parts,
+    std::vector<std::uint8_t>& out_wire_tx) {
+    if (!complete_ || !tx_app_keys_.active || parts.empty()) return;
+    bool has_bytes = false;
+    for (const auto& sp : parts) {
+        if (!sp.empty()) { has_bytes = true; break; }
+    }
+    if (!has_bytes) return;
+    seal_tls_records_iov(tx_app_keys_, kRecApplicationData, parts, out_wire_tx, kMaxRecordPlaintext);
+}
+
 void Tls13TcpClient::append_close_notify(std::vector<std::uint8_t>& out_wire_tx) {
     if (!tx_app_keys_.active) return;
     const std::array<std::uint8_t, 2> cn = {1u, kAlertCloseNotify};
@@ -1104,23 +1254,84 @@ bool Tls13TcpClient::feed_encrypted(
     std::vector<std::uint8_t>& out_app_plain,
     std::vector<std::uint8_t>& out_wire_tx) {
     if (failed_) return false;
-    if (!wire_rx.empty()) {
-        wire_rx_buf_.insert(wire_rx_buf_.end(), wire_rx.begin(), wire_rx.end());
+
+    const std::uint8_t* src_ptr = nullptr;
+    std::size_t src_len = 0;
+    bool using_direct = false;
+
+    const std::size_t buffered = wire_rx_buf_.size() - wire_rx_head_;
+    if (buffered == 0) [[likely]] {
+        wire_rx_buf_.clear();
+        wire_rx_head_ = 0;
+        src_ptr = wire_rx.data();
+        src_len = wire_rx.size();
+        using_direct = true;
+    } else {
+        if (wire_rx_head_ > 0 && (wire_rx_head_ >= 4096 || wire_rx_buf_.size() + wire_rx.size() > 65536)) {
+            std::memmove(wire_rx_buf_.data(), wire_rx_buf_.data() + wire_rx_head_, buffered);
+            wire_rx_buf_.resize(buffered);
+            wire_rx_head_ = 0;
+        }
+        if (!wire_rx.empty()) {
+            wire_rx_buf_.insert(wire_rx_buf_.end(), wire_rx.begin(), wire_rx.end());
+        }
+        src_ptr = wire_rx_buf_.data() + wire_rx_head_;
+        src_len = wire_rx_buf_.size() - wire_rx_head_;
     }
 
     std::size_t consumed = 0;
     std::vector<std::uint8_t> plain_scratch;
-    while (wire_rx_buf_.size() - consumed >= 5) {
-        const std::uint8_t* p = wire_rx_buf_.data() + consumed;
+    while (src_len - consumed >= 5u) {
+        const std::uint8_t* p = src_ptr + consumed;
         const std::uint8_t rtype = p[0];
         const std::uint16_t rlen = read_u16_be(p + 3);
         if (rlen > kMaxRecordPlaintext + 256) return fail("Peer sent oversized TLS record");
-        if (wire_rx_buf_.size() - consumed < 5u + rlen) break;
+        if (src_len - consumed < 5u + rlen) break;
 
         const std::span<const std::uint8_t, 5> hdr(p, 5);
         const std::span<const std::uint8_t> body(p + 5, rlen);
         consumed += 5u + rlen;
 
+        if (rtype == kRecApplicationData && complete_) [[likely]] {
+            if (!rx_app_keys_.active || body.size() < 17 || body.size() > kMaxRecordPlaintext + 256) {
+                return fail("TLS 1.3 record decryption/authentication failed");
+            }
+            const std::size_t pt_len = body.size() - 16u;
+            const std::size_t old_sz = out_app_plain.size();
+            out_app_plain.resize(old_sz + pt_len);
+            auto* dst = out_app_plain.data() + old_sz;
+            const auto nonce = make_record_nonce(rx_app_keys_.iv, rx_app_keys_.seq++);
+            if (!rx_app_keys_.aead.open(nonce, hdr, body.first(pt_len),
+                                        std::span<const std::uint8_t, 16>(body.data() + pt_len, 16), dst)) [[unlikely]] {
+                sec::secure_zero(dst, pt_len);
+                out_app_plain.resize(old_sz);
+                return fail("TLS 1.3 record decryption/authentication failed");
+            }
+            std::size_t end = old_sz + pt_len;
+            while (end > old_sz && out_app_plain[end - 1] == 0) --end;
+            if (end == old_sz) [[unlikely]] {
+                out_app_plain.resize(old_sz);
+                return fail("TLS 1.3 record missing content type");
+            }
+            const std::uint8_t inner_type = out_app_plain[end - 1];
+            const std::size_t payload_len = (end - 1) - old_sz;
+            if (inner_type == kRecApplicationData) [[likely]] {
+                out_app_plain.resize(old_sz + payload_len);
+                continue;
+            }
+            plain_scratch.assign(dst, dst + payload_len);
+            sec::secure_zero(dst, pt_len);
+            out_app_plain.resize(old_sz);
+            if (inner_type == kRecHandshake) {
+                if (!process_handshake_bytes(plain_scratch, true, out_wire_tx)) return false;
+            } else if (inner_type == kRecAlert) {
+                if (plain_scratch.size() == 2 && plain_scratch[1] == kAlertCloseNotify) { peer_closed_ = true; break; }
+                return fail(std::format("Peer sent encrypted TLS alert ({})", plain_scratch.size() == 2 ? int(plain_scratch[1]) : -1));
+            } else {
+                return fail("Unknown TLS inner content type");
+            }
+            continue;
+        }
         if (rtype == kRecChangeCipherSpec) continue;
         if (rtype == kRecAlert) {
             if (rlen == 2 && body[1] == kAlertCloseNotify) { peer_closed_ = true; break; }
@@ -1132,14 +1343,12 @@ bool Tls13TcpClient::feed_encrypted(
             continue;
         }
         if (rtype == kRecApplicationData) {
-            RecordKeys& active_rx = complete_ ? rx_app_keys_ : rx_hs_keys_;
             std::uint8_t inner_type = 0;
-            if (!decrypt_record(active_rx, hdr, body, inner_type, plain_scratch)) {
+            if (!decrypt_record(rx_hs_keys_, hdr, body, inner_type, plain_scratch)) {
                 return fail("TLS 1.3 record decryption/authentication failed");
             }
             if (inner_type == kRecApplicationData) {
-                if (!complete_) return fail("Application data received before ServerFinished");
-                out_app_plain.insert(out_app_plain.end(), plain_scratch.begin(), plain_scratch.end());
+                return fail("Application data received before ServerFinished");
             } else if (inner_type == kRecHandshake) {
                 if (!process_handshake_bytes(plain_scratch, true, out_wire_tx)) return false;
             } else if (inner_type == kRecAlert) {
@@ -1153,8 +1362,23 @@ bool Tls13TcpClient::feed_encrypted(
         return fail("Unknown TLS outer record type");
     }
 
-    if (consumed > 0) {
-        wire_rx_buf_.erase(wire_rx_buf_.begin(), wire_rx_buf_.begin() + static_cast<std::ptrdiff_t>(consumed));
+    if (using_direct) {
+        if (consumed < src_len) {
+            wire_rx_buf_.assign(src_ptr + consumed, src_ptr + src_len);
+            wire_rx_head_ = 0;
+        }
+    } else if (consumed > 0) {
+        wire_rx_head_ += consumed;
+        if (wire_rx_head_ >= wire_rx_buf_.size()) {
+            if (wire_rx_buf_.capacity() > 65536) std::vector<std::uint8_t>{}.swap(wire_rx_buf_);
+            else wire_rx_buf_.clear();
+            wire_rx_head_ = 0;
+        } else if (wire_rx_head_ >= 4096) {
+            const std::size_t rem = wire_rx_buf_.size() - wire_rx_head_;
+            std::memmove(wire_rx_buf_.data(), wire_rx_buf_.data() + wire_rx_head_, rem);
+            wire_rx_buf_.resize(rem);
+            wire_rx_head_ = 0;
+        }
     }
     return true;
 }
