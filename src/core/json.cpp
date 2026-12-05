@@ -862,9 +862,51 @@ private:
 };
 
 void write_quoted_into(std::string& out, std::string_view raw) {
-    JsonOut jo(out);
-    jo.write_quoted(raw);
-    jo.flush();
+    static constexpr char hex[] = "0123456789abcdef";
+    const char* const data = raw.data();
+    const std::size_t n = raw.size();
+    const std::size_t first_sp = find_json_special(data, 0, n);
+    if (first_sp == n) [[likely]] {
+        if (n <= 62) [[likely]] {
+            char tmp[64];
+            tmp[0] = '"';
+            if (n > 0) std::memcpy(tmp + 1, data, n);
+            tmp[n + 1] = '"';
+            out.append(tmp, n + 2);
+        } else {
+            out.push_back('"');
+            out.append(data, n);
+            out.push_back('"');
+        }
+        return;
+    }
+    out.push_back('"');
+    std::size_t pos = 0;
+    std::size_t next_sp = first_sp;
+    while (pos < n) {
+        if (next_sp > pos) {
+            out.append(data + pos, next_sp - pos);
+            pos = next_sp;
+            if (pos >= n) break;
+        }
+        const auto ch = static_cast<unsigned char>(data[pos++]);
+        switch (ch) {
+            case '"':  out.append("\\\"", 2); break;
+            case '\\': out.append("\\\\", 2); break;
+            case '\b': out.append("\\b", 2); break;
+            case '\f': out.append("\\f", 2); break;
+            case '\n': out.append("\\n", 2); break;
+            case '\r': out.append("\\r", 2); break;
+            case '\t': out.append("\\t", 2); break;
+            default: {
+                char esc[6] = {'\\', 'u', '0', '0', hex[ch >> 4], hex[ch & 0x0fu]};
+                out.append(esc, 6);
+                break;
+            }
+        }
+        next_sp = find_json_special(data, pos, n);
+    }
+    out.push_back('"');
 }
 
 void stringify_into_out(JsonOut& jo, const Value& val) {

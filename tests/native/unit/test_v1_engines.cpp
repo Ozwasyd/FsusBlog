@@ -186,6 +186,23 @@ void test_fixed_huffman_packing_parity() {
           to_lower_hex(zip::gzip_compress(as_bytes(input), 1)) == expected[0] &&
           zip::gzip_compress(as_bytes(other), 1) == other_gzip,
           "DEFLATE dictionary generations remain independent across calls");
+
+    // Overlapping small-distance (dist=1..7) LZ77 copy parity across both fast-loop and tight max_output_bytes tail paths.
+    for (std::size_t period = 1; period <= 7; ++period) {
+        std::string rep;
+        rep.reserve(4096);
+        for (std::size_t i = 0; i < 4096; ++i) {
+            rep.push_back(static_cast<char>('a' + (i % period)));
+        }
+        for (int lvl : {1, 6}) {
+            const auto gz = zip::gzip_compress(as_bytes(rep), lvl);
+            const auto dec_full = zip::gzip_decompress(gz);
+            const auto dec_exact = zip::gzip_decompress(gz, rep.size());
+            check(dec_full && std::ranges::equal(*dec_full, as_bytes(rep)) &&
+                  dec_exact && std::ranges::equal(*dec_exact, as_bytes(rep)),
+                  "DEFLATE inflate handles overlapping small-distance matches cleanly");
+        }
+    }
 }
 
 void test_v1_biguint_division() {

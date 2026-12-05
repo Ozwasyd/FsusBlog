@@ -5511,59 +5511,62 @@ struct Ed25519BaseTable {
         const std::uint32_t abs_b = static_cast<std::uint32_t>(b < 0 ? -b : b);
         GePrecomp q{kFeOne, kFeOne, kFeZero};
 #if defined(__aarch64__) || defined(__ARM_NEON)
-        static_assert(sizeof(GePrecomp) == 15 * sizeof(std::uint64_t));
-        std::uint64_t* qraw = reinterpret_cast<std::uint64_t*>(&q);
-        uint64x2_t v0 = vld1q_u64(qraw + 0), v1 = vld1q_u64(qraw + 2), v2 = vld1q_u64(qraw + 4);
-        uint64x2_t v3 = vld1q_u64(qraw + 6), v4 = vld1q_u64(qraw + 8), v5 = vld1q_u64(qraw + 10);
-        uint64x2_t v6 = vld1q_u64(qraw + 12);
-        std::uint64_t s14 = qraw[14];
+        uint64x2_t yp0 = vld1q_u64(q.yplusx.data() + 0), yp1 = vld1q_u64(q.yplusx.data() + 2);
+        std::uint64_t yp4 = q.yplusx[4];
+        uint64x2_t ym0 = vld1q_u64(q.yminusx.data() + 0), ym1 = vld1q_u64(q.yminusx.data() + 2);
+        std::uint64_t ym4 = q.yminusx[4];
+        uint64x2_t xy0 = vld1q_u64(q.xy2d.data() + 0), xy1 = vld1q_u64(q.xy2d.data() + 2);
+        std::uint64_t xy4 = q.xy2d[4];
         for (std::size_t j = 0; j < 8; ++j) {
             const std::uint64_t m64 = hide_ct_mask(0ULL - static_cast<std::uint64_t>(abs_b == static_cast<std::uint32_t>(j + 1)));
             const uint64x2_t mv = vdupq_n_u64(m64);
-            const std::uint64_t* eraw = reinterpret_cast<const std::uint64_t*>(&tbl.win[pos][j]);
-            v0 = vbslq_u64(mv, vld1q_u64(eraw + 0), v0);
-            v1 = vbslq_u64(mv, vld1q_u64(eraw + 2), v1);
-            v2 = vbslq_u64(mv, vld1q_u64(eraw + 4), v2);
-            v3 = vbslq_u64(mv, vld1q_u64(eraw + 6), v3);
-            v4 = vbslq_u64(mv, vld1q_u64(eraw + 8), v4);
-            v5 = vbslq_u64(mv, vld1q_u64(eraw + 10), v5);
-            v6 = vbslq_u64(mv, vld1q_u64(eraw + 12), v6);
-            s14 = (eraw[14] & m64) | (s14 & ~m64);
+            const GePrecomp& e = tbl.win[pos][j];
+            yp0 = vbslq_u64(mv, vld1q_u64(e.yplusx.data() + 0), yp0);
+            yp1 = vbslq_u64(mv, vld1q_u64(e.yplusx.data() + 2), yp1);
+            yp4 = (e.yplusx[4] & m64) | (yp4 & ~m64);
+            ym0 = vbslq_u64(mv, vld1q_u64(e.yminusx.data() + 0), ym0);
+            ym1 = vbslq_u64(mv, vld1q_u64(e.yminusx.data() + 2), ym1);
+            ym4 = (e.yminusx[4] & m64) | (ym4 & ~m64);
+            xy0 = vbslq_u64(mv, vld1q_u64(e.xy2d.data() + 0), xy0);
+            xy1 = vbslq_u64(mv, vld1q_u64(e.xy2d.data() + 2), xy1);
+            xy4 = (e.xy2d[4] & m64) | (xy4 & ~m64);
         }
-        vst1q_u64(qraw + 0, v0); vst1q_u64(qraw + 2, v1); vst1q_u64(qraw + 4, v2);
-        vst1q_u64(qraw + 6, v3); vst1q_u64(qraw + 8, v4); vst1q_u64(qraw + 10, v5);
-        vst1q_u64(qraw + 12, v6); qraw[14] = s14;
+        vst1q_u64(q.yplusx.data() + 0, yp0); vst1q_u64(q.yplusx.data() + 2, yp1); q.yplusx[4] = yp4;
+        vst1q_u64(q.yminusx.data() + 0, ym0); vst1q_u64(q.yminusx.data() + 2, ym1); q.yminusx[4] = ym4;
+        vst1q_u64(q.xy2d.data() + 0, xy0); vst1q_u64(q.xy2d.data() + 2, xy1); q.xy2d[4] = xy4;
 #elif defined(__x86_64__) || defined(_M_X64)
-        static_assert(sizeof(GePrecomp) == 15 * sizeof(std::uint64_t));
-        std::uint64_t* qraw = reinterpret_cast<std::uint64_t*>(&q);
-        __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qraw + 0));
-        __m128i v1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qraw + 2));
-        __m128i v2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qraw + 4));
-        __m128i v3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qraw + 6));
-        __m128i v4 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qraw + 8));
-        __m128i v5 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qraw + 10));
-        __m128i v6 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(qraw + 12));
-        std::uint64_t s14 = qraw[14];
+        __m128i yp0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(q.yplusx.data() + 0));
+        __m128i yp1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(q.yplusx.data() + 2));
+        std::uint64_t yp4 = q.yplusx[4];
+        __m128i ym0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(q.yminusx.data() + 0));
+        __m128i ym1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(q.yminusx.data() + 2));
+        std::uint64_t ym4 = q.yminusx[4];
+        __m128i xy0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(q.xy2d.data() + 0));
+        __m128i xy1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(q.xy2d.data() + 2));
+        std::uint64_t xy4 = q.xy2d[4];
         for (std::size_t j = 0; j < 8; ++j) {
             const std::uint64_t m64 = hide_ct_mask(0ULL - static_cast<std::uint64_t>(abs_b == static_cast<std::uint32_t>(j + 1)));
             const __m128i mv = _mm_set1_epi64x(static_cast<std::int64_t>(m64));
-            const std::uint64_t* eraw = reinterpret_cast<const std::uint64_t*>(&tbl.win[pos][j]);
+            const GePrecomp& e = tbl.win[pos][j];
             auto sel128 = [&](__m128i cur, const std::uint64_t* src) noexcept -> __m128i {
                 return _mm_or_si128(_mm_and_si128(mv, _mm_loadu_si128(reinterpret_cast<const __m128i*>(src))), _mm_andnot_si128(mv, cur));
             };
-            v0 = sel128(v0, eraw + 0); v1 = sel128(v1, eraw + 2); v2 = sel128(v2, eraw + 4);
-            v3 = sel128(v3, eraw + 6); v4 = sel128(v4, eraw + 8); v5 = sel128(v5, eraw + 10);
-            v6 = sel128(v6, eraw + 12);
-            s14 = (eraw[14] & m64) | (s14 & ~m64);
+            yp0 = sel128(yp0, e.yplusx.data() + 0); yp1 = sel128(yp1, e.yplusx.data() + 2);
+            yp4 = (e.yplusx[4] & m64) | (yp4 & ~m64);
+            ym0 = sel128(ym0, e.yminusx.data() + 0); ym1 = sel128(ym1, e.yminusx.data() + 2);
+            ym4 = (e.yminusx[4] & m64) | (ym4 & ~m64);
+            xy0 = sel128(xy0, e.xy2d.data() + 0); xy1 = sel128(xy1, e.xy2d.data() + 2);
+            xy4 = (e.xy2d[4] & m64) | (xy4 & ~m64);
         }
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(qraw + 0), v0);
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(qraw + 2), v1);
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(qraw + 4), v2);
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(qraw + 6), v3);
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(qraw + 8), v4);
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(qraw + 10), v5);
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(qraw + 12), v6);
-        qraw[14] = s14;
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(q.yplusx.data() + 0), yp0);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(q.yplusx.data() + 2), yp1);
+        q.yplusx[4] = yp4;
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(q.yminusx.data() + 0), ym0);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(q.yminusx.data() + 2), ym1);
+        q.yminusx[4] = ym4;
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(q.xy2d.data() + 0), xy0);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(q.xy2d.data() + 2), xy1);
+        q.xy2d[4] = xy4;
 #else
         for (std::size_t j = 0; j < 8; ++j) {
             const std::uint64_t eq = (abs_b == static_cast<std::uint32_t>(j + 1)) ? 1ULL : 0ULL;

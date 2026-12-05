@@ -1308,18 +1308,18 @@ std::optional<std::vector<std::uint8_t>> inflate_raw(
             // Unchecked fast loop + safe tail fallback
             while (true) {
                 // Grow proactively if approaching capacity while max_output_bytes allows
-                if (out.len + 288 > out.cap && out.cap < max_output_bytes) {
+                if (out.len + 320 > out.cap && out.cap < max_output_bytes) {
                     if (!out.ensure(std::min<std::size_t>(out.len + 4096, max_output_bytes), max_output_bytes)) {
                         return std::nullopt;
                     }
                 }
 
                 const std::size_t safe_lim = std::min(out.cap, max_output_bytes);
-                if (br.pos() + 16 <= br.size() && out.len + 288 <= safe_lim) [[likely]] {
+                if (br.pos() + 16 <= br.size() && out.len + 320 <= safe_lim) [[likely]] {
                     const std::uint8_t* in_ptr = in_base + br.pos();
                     const std::uint8_t* const in_fast_end = in_end - 16;
                     std::uint8_t* op = out.data + out.len;
-                    std::uint8_t* const op_fast_end = out.data + safe_lim - 288;
+                    std::uint8_t* const op_fast_end = out.data + safe_lim - 320;
                     std::uint8_t* const out_base = out.data;
                     std::uint64_t bit_buf = br.raw_buf();
                     int bit_cnt = br.raw_cnt();
@@ -1373,7 +1373,7 @@ std::optional<std::vector<std::uint8_t>> inflate_raw(
                                 const std::uint8_t* src = dst - dist;
                                 if (dist >= length) std::memcpy(dst, src, length);
                                 else if (dist == 1) std::memset(dst, src[0], length);
-                                else for (std::size_t i = 0; i < length; ++i) dst[i] = dst[i - dist];
+                                else for (std::size_t i = 0; i < length; ++i) dst[i] = src[i];
                                 out.len += length;
                                 in_ptr = in_base + br.pos();
                                 op = out.data + out.len;
@@ -1423,9 +1423,9 @@ std::optional<std::vector<std::uint8_t>> inflate_raw(
                                 } while (dst < op);
                             } else {
                                 const std::size_t step = (dist == 2 || dist == 4) ? 8uz : (dist == 3 ? 9uz : dist * 2uz);
-                                for (std::size_t i = 0; i < step; ++i) dst[i] = dst[i - dist];
+                                for (std::size_t i = 0; i < step; ++i) dst[i] = src[i];
                                 for (std::size_t i = step; i < length; i += 8) {
-                                    std::memcpy(dst + i, dst + i - step, 8);
+                                    std::memcpy(dst + i, dst + (i - step), 8);
                                 }
                             }
                         } else if (e & kHuffEobFlag) {
@@ -1443,7 +1443,7 @@ std::optional<std::vector<std::uint8_t>> inflate_raw(
                     br.sync(static_cast<std::size_t>(in_ptr - in_base), bit_buf, bit_cnt);
                     out.len = static_cast<std::size_t>(op - out_base);
                     if (block_done) break;
-                    if (out.len + 288 > out.cap && out.cap < max_output_bytes) continue;
+                    if (out.len + 320 > out.cap && out.cap < max_output_bytes) continue;
                 }
 
                 // Safe bounds-checked single-symbol step (tail of stream, near max_output_bytes, or >11-bit Huffman code)
@@ -1488,7 +1488,7 @@ std::optional<std::vector<std::uint8_t>> inflate_raw(
                     const std::uint8_t* src = dst - dist;
                     if (dist >= length) std::memcpy(dst, src, length);
                     else if (dist == 1) std::memset(dst, src[0], length);
-                    else for (std::size_t i = 0; i < length; ++i) dst[i] = dst[i - dist];
+                    else for (std::size_t i = 0; i < length; ++i) dst[i] = src[i];
                     out.len += length;
                     continue;
                 }
@@ -1520,7 +1520,7 @@ std::optional<std::vector<std::uint8_t>> inflate_raw(
                     const std::uint8_t* src = dst - dist;
                     if (dist >= length) std::memcpy(dst, src, length);
                     else if (dist == 1) std::memset(dst, src[0], length);
-                    else for (std::size_t i = 0; i < length; ++i) dst[i] = dst[i - dist];
+                    else for (std::size_t i = 0; i < length; ++i) dst[i] = src[i];
                     out.len += length;
                 }
             }

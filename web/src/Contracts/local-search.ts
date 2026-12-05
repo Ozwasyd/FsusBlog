@@ -300,7 +300,8 @@ function readPostings(
 class PhraseSpans {
   private readonly slots = new Map<number, number>();
   private readonly masks: bigint[] = [];
-  private spans: Uint32Array;
+  private readonly docCount: number;
+  private spans: Uint32Array | null = null;
   private readonly expected: bigint;
 
   constructor(terms: readonly number[], docCount: number) {
@@ -309,8 +310,7 @@ class PhraseSpans {
       this.slots.set(hash, slot);
       this.masks[slot] = (this.masks[slot] ?? 0n) | (1n << BigInt(index));
     }
-    // A validated byte range per document row/query hash is sufficient for the phrase merge.
-    this.spans = new Uint32Array(docCount * this.masks.length * 2);
+    this.docCount = docCount;
     this.expected = 1n << BigInt(terms.length - 1);
   }
 
@@ -322,7 +322,7 @@ class PhraseSpans {
     return this.slots.get(hash) ?? -1;
   }
 
-  replaceSpans(next: Uint32Array): void {
+  replaceSpans(next: Uint32Array | null): void {
     this.spans = next;
   }
 
@@ -330,22 +330,26 @@ class PhraseSpans {
     const slot = this.slots.get(hash);
     if (slot === undefined) return undefined;
     return (row, start, end) => {
+      // Allocate lazily so the Wasm zero-copy path never constructs a throwaway Uint32Array.
+      const spans = (this.spans ??= new Uint32Array(this.docCount * this.masks.length * 2));
       const at = (row * this.masks.length + slot) * 2;
-      this.spans[at] = start;
-      this.spans[at + 1] = end;
+      spans[at] = start;
+      spans[at + 1] = end;
     };
   }
 
   hasMatch(bytes: ByteView, row: number): boolean {
+    const spans = this.spans;
+    if (spans === null) return false;
     const width = this.masks.length;
     const first = row * width * 2;
     for (let slot = 0; slot < width; slot++) {
-      if (this.spans[first + slot * 2 + 1] === 0) return false;
+      if (spans[first + slot * 2 + 1] === 0) return false;
     }
     const positions: PositionStream[] = [];
     for (let slot = 0; slot < width; slot++) {
       const at = first + slot * 2;
-      positions.push(new PositionStream(bytes, this.spans[at], this.spans[at + 1], this.masks[slot]));
+      positions.push(new PositionStream(bytes, spans[at], spans[at + 1], this.masks[slot]));
     }
     return hasPhrase(positions, this.expected);
   }
@@ -641,9 +645,13 @@ export function scoreAdmittedCorpusPage(
       (scores, matchedRows, phraseSpans) => {
         if (phrase && phraseSpans) {
           phrase.replaceSpans(phraseSpans);
-          for (let i = 0; i < matchedRows.length; i++) {
-            const row = matchedRows[i];
-            if (phrase.hasMatch(b, row)) scores[row] += phraseBonus;
+          try {
+            for (let i = 0; i < matchedRows.length; i++) {
+              const row = matchedRows[i];
+              if (phrase.hasMatch(b, row)) scores[row] += phraseBonus;
+            }
+          } finally {
+            phrase.replaceSpans(null);
           }
         }
         const out = new Array<AdmittedHit>(matchedRows.length);

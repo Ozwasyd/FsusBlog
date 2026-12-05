@@ -235,6 +235,26 @@ void test_low_level_primitives_and_crypto() {
         const auto big_rt = json::parse(big_text);
         check(big_rt.has_value() && big_rt->is_object() && big_rt->as_object().size() == 320,
               "Large nested JSON roundtrips cleanly across 8 KiB chunk boundaries");
+
+        // Direct quote_string / append_quoted_string parity with JsonOut::write_quoted
+        const std::array<std::string, 8> quote_cases{
+            std::string{},
+            std::string("short-clean-key"),
+            std::string(62, 'x'),
+            std::string(63, 'y'),
+            std::string(140, 'z'),
+            std::string("esc\"quote\\slash\b\f\n\r\t"),
+            std::string("nul\0mid\x01\x1f" "end", 12),
+            std::string(80, 'a') + "\"\n\\" + std::string(80, 'b'),
+        };
+        for (const auto& tc : quote_cases) {
+            const std::string via_stringify = json::stringify(json::Value(tc));
+            const std::string via_quote = json::quote_string(tc);
+            std::string via_append = "prefix:";
+            json::append_quoted_string(via_append, tc);
+            check(via_quote == via_stringify && via_append == "prefix:" + via_stringify,
+                  "Direct JSON quote_string/append_quoted_string matches stringify byte-for-byte");
+        }
     }
 
     // Hardware CRC-32 (RFC 1952 "123456789" -> 0xCBF43926 + bitwise reference parity across 4-way stripe boundaries!)
