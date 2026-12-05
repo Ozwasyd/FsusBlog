@@ -293,7 +293,41 @@ private:
         std::uint64_t tx_reset_error = 0;
         std::uint32_t in_flight_chunks = 0;
         bool peer_stopped_sending = false;
+
+        void reset_for_reuse() noexcept {
+            id = 0;
+            rx_reasm.clear();
+            if (rx_ready.buf.capacity() > 32 * 1024) std::vector<std::uint8_t>{}.swap(rx_ready.buf);
+            rx_ready.clear();
+            rx_next_off = 0;
+            rx_highest_off = 0;
+            rx_consumed = 0;
+            rx_max_data = InitialStreamRecvWindow;
+            rx_fin_offset.reset();
+            rx_fin_seen = false;
+            rx_reset = false;
+            rx_max_data_dirty = false;
+            stop_sending_queued = false;
+            stop_sending_error = 0;
+            if (tx_buf.buf.capacity() > 32 * 1024) std::vector<std::uint8_t>{}.swap(tx_buf.buf);
+            tx_buf.clear();
+            tx_ack_base_off = 0;
+            tx_next_off = 0;
+            tx_retransmit.clear();
+            tx_max_data = 0;
+            tx_fin_queued = false;
+            tx_fin_sent = false;
+            tx_fin_retransmit = false;
+            tx_reset_queued = false;
+            tx_reset_sent = false;
+            tx_reset_error = 0;
+            in_flight_chunks = 0;
+            peer_stopped_sending = false;
+        }
     };
+
+    static constexpr std::uint64_t kEmptyStreamSlot = std::numeric_limits<std::uint64_t>::max();
+    static constexpr std::size_t kNoStreamSlot = std::numeric_limits<std::size_t>::max();
 
     QuicConnectionConfig cfg_;
     QuicState state_ = QuicState::Handshaking;
@@ -317,7 +351,10 @@ private:
     PacketKeys prev_rx_app_keys_{};
 
     std::array<SpaceState, NumSpaces> spaces_{};
-    std::unordered_map<std::uint64_t, StreamState> streams_;
+    // Flat zero-node-alloc pooled QUIC stream table (contiguous ID scan + pointer-stable deque storage).
+    std::vector<std::uint64_t> stream_slot_ids_;
+    std::deque<StreamState> stream_slots_;
+    std::vector<std::size_t> free_stream_slots_;
     std::vector<std::uint64_t> stream_rr_order_;
     std::size_t stream_rr_cursor_ = 0;
     std::vector<QuicStreamEvent> pending_events_;
@@ -408,6 +445,10 @@ private:
     void discard_space(PnSpace space) noexcept;
     [[nodiscard]] std::size_t build_space_packet(PnSpace space, std::span<std::uint8_t> dst, std::size_t max_bytes,
                                                  std::int64_t now_ns, std::size_t min_packet_bytes, bool& out_ack_eliciting);
+    [[nodiscard]] std::size_t find_stream_slot(std::uint64_t stream_id) const noexcept;
+    [[nodiscard]] StreamState* find_stream(std::uint64_t stream_id) noexcept;
+    [[nodiscard]] const StreamState* find_stream(std::uint64_t stream_id) const noexcept;
+    [[nodiscard]] StreamState& open_stream_slot(std::uint64_t stream_id);
     [[nodiscard]] StreamState* get_or_open_peer_stream(std::uint64_t stream_id);
     [[nodiscard]] bool is_local_stream(std::uint64_t stream_id) const noexcept;
     [[nodiscard]] bool is_bidi_stream(std::uint64_t stream_id) const noexcept { return (stream_id & 2ULL) == 0; }

@@ -352,10 +352,17 @@ void Decoder::insert(const Header& header) {
 }
 
 DecodeStatus Decoder::decode(std::span<const std::uint8_t> block, std::vector<Header>& output) {
-    output.clear();
-    if (!usable_) return DecodeStatus::Unusable;
+    if (!usable_) {
+        output.clear();
+        return DecodeStatus::Unusable;
+    }
     usable_ = false;
-    if (block.size() > MaxBlockBytes) return DecodeStatus::LimitExceeded;
+    if (block.size() > MaxBlockBytes) {
+        output.clear();
+        return DecodeStatus::LimitExceeded;
+    }
+    const std::size_t prev_cnt = output.size();
+    std::size_t out_cnt = 0;
     auto fail = [&](DecodeStatus status) {
         output.clear();
         return status;
@@ -375,28 +382,30 @@ DecodeStatus Decoder::decode(std::span<const std::uint8_t> block, std::vector<He
         const auto first = in.bytes[in.pos];
         if ((first & 0xe0u) == 0x20u) {
             std::uint32_t capacity;
-            if (!output.empty() || !in.integer(5, capacity) || capacity > DynamicCapacity) {
+            if (out_cnt != 0 || !in.integer(5, capacity) || capacity > DynamicCapacity) {
                 return fail(DecodeStatus::CompressionError);
             }
             resize_table(capacity);
             continue;
         }
-        if (output.size() >= MaxFields || remaining < 32) return fail(DecodeStatus::LimitExceeded);
+        if (out_cnt >= MaxFields || remaining < 32) return fail(DecodeStatus::LimitExceeded);
         remaining -= 32;
 
         const bool indexed = (first & 0x80u) != 0;
         const bool insert_field = !indexed && (first & 0x40u) != 0;
         std::uint32_t index;
         if (!in.integer(indexed ? 7 : insert_field ? 6 : 4, index)) return fail(DecodeStatus::CompressionError);
-        Header header;
+
+        Header& header = (out_cnt < prev_cnt) ? output[out_cnt] : output.emplace_back();
+        header.never_index = false;
         if (indexed || index != 0) {
             const auto value = lookup(index);
             if (!value) return fail(DecodeStatus::CompressionError);
             if (value->name.size() + (indexed ? value->value.size() : 0) > remaining) {
                 return fail(DecodeStatus::LimitExceeded);
             }
-            header.name = value->name;
-            if (indexed) header.value = value->value;
+            header.name.assign(value->name);
+            if (indexed) header.value.assign(value->value);
         } else {
             if (auto s = in.string(header.name, remaining); s != DecodeStatus::Ok) return fail(s);
         }
@@ -407,8 +416,9 @@ DecodeStatus Decoder::decode(std::span<const std::uint8_t> block, std::vector<He
             if (insert_field) insert(header);
         }
         remaining -= header.value.size();
-        output.push_back(std::move(header));
+        ++out_cnt;
     }
+    if (out_cnt < prev_cnt) output.resize(out_cnt);
     usable_ = true;
     return DecodeStatus::Ok;
 }
@@ -568,6 +578,34 @@ bool ResponseEncoder::append(std::string_view name, std::string_view value, bool
     return true;
 }
 
+bool ResponseEncoder::append_static_name(std::uint8_t static_idx, std::string_view value, bool never_index) {
+    if (!started_ || fields_ >= MaxFields || static_idx == 0 || static_idx >= StaticTable.size() ||
+        static_idx == 57) return false;
+    const std::size_t name_len = StaticTable[static_idx].name.size();
+    if (remaining_ < 32 || name_len > remaining_ - 32 || value.size() > remaining_ - 32 - name_len) return false;
+    if (!valid_response_value(value)) return false;
+    if (static_idx == 23 || static_idx == 32 || static_idx == 49 || static_idx == 55) never_index = true;
+    emit_int(out_, 4, never_index ? 0x10 : 0, static_idx);
+    emit_value(out_, value);
+    remaining_ -= 32 + name_len + value.size();
+    ++fields_;
+    return true;
+}
+
+bool ResponseEncoder::append_known_lower(std::string_view lower_name, std::string_view value, bool never_index) {
+    if (!started_ || fields_ >= MaxFields || lower_name.empty() || remaining_ < 32 ||
+        lower_name.size() > remaining_ - 32 || value.size() > remaining_ - 32 - lower_name.size()) return false;
+    if (!valid_response_value(value)) return false;
+    out_.push_back(never_index ? 0x10u : 0x00u);
+    emit_int(out_, 7, 0, lower_name.size());
+    const auto* nb = reinterpret_cast<const std::uint8_t*>(lower_name.data());
+    out_.insert(out_.end(), nb, nb + lower_name.size());
+    emit_value(out_, value);
+    remaining_ -= 32 + lower_name.size() + value.size();
+    ++fields_;
+    return true;
+}
+
 bool ResponseEncoder::append_static_security_headers() {
     struct StaticSecBlock {
         std::vector<std::uint8_t> bytes;
@@ -599,6 +637,31 @@ bool ResponseEncoder::append_static_security_headers() {
     out_.insert(out_.end(), block.bytes.begin(), block.bytes.end());
     remaining_ -= block.list_bytes;
     fields_ += block.field_count;
+    return true;
+}
+
+bool ResponseEncoder::append_static_hsts() {
+    struct StaticHstsBlock {
+        std::vector<std::uint8_t> bytes;
+        std::size_t list_bytes = 0;
+        StaticHstsBlock() {
+            std::vector<std::uint8_t> tmp;
+            ResponseEncoder enc(tmp);
+            (void)enc.begin(200);
+            const std::size_t wire_start = tmp.size();
+            const std::size_t list_start = enc.header_list_bytes();
+            (void)enc.append_static_name(56, "max-age=31536000; includeSubDomains");
+            bytes.assign(tmp.begin() + static_cast<std::ptrdiff_t>(wire_start), tmp.end());
+            list_bytes = enc.header_list_bytes() - list_start;
+        }
+    };
+    static const StaticHstsBlock block;
+    if (!started_ || fields_ + 1 > MaxFields || remaining_ < block.list_bytes) {
+        return false;
+    }
+    out_.insert(out_.end(), block.bytes.begin(), block.bytes.end());
+    remaining_ -= block.list_bytes;
+    ++fields_;
     return true;
 }
 

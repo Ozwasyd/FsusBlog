@@ -129,10 +129,15 @@ private:
         Stream& operator=(const Stream&) = delete;
 
         void reset_for_reuse() noexcept {
-            request.reset_for_reuse();
+            request.reset_non_headers_for_reuse();
+            if (request.headers.size() > 32) request.headers.resize(16);
             if (request.body.capacity() > 64 * 1024) std::vector<std::uint8_t>{}.swap(request.body);
             length.reset();
             response.reset();
+            shared_body = {};
+            if (inline_owned_body.capacity() > 8192) std::vector<std::uint8_t>{}.swap(inline_owned_body);
+            else inline_owned_body.clear();
+            owned_cost = 0;
             file.reset();
             send_credit = 65'535;
             recv_window = LocalStreamRecvWindow;
@@ -144,9 +149,23 @@ private:
             replied = false;
         }
 
+        [[nodiscard]] std::span<const std::uint8_t> response_payload() const noexcept {
+            if (!shared_body.empty()) return shared_body;
+            if (!inline_owned_body.empty()) return inline_owned_body;
+            if (response) {
+                return response->shared_body.empty()
+                    ? std::span<const std::uint8_t>(response->owned_body)
+                    : response->shared_body;
+            }
+            return {};
+        }
+
         http::Request request;
         std::optional<std::size_t> length;
         Owner response;
+        std::span<const std::uint8_t> shared_body{};
+        std::vector<std::uint8_t> inline_owned_body;
+        std::size_t owned_cost = 0;
         std::unique_ptr<FileStream> file;
         std::int64_t send_credit = 65'535;
         std::uint32_t recv_window = LocalStreamRecvWindow;

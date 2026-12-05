@@ -66,6 +66,34 @@ std::size_t owned_response_cost(const http::Response& response) noexcept {
     return response.shared_body.empty() ? response.owned_body.capacity() : 0;
 }
 
+// Static sentinel Response whose shared_body is non-empty so OutputQueue::push
+// treats aliased lifetime_guard pins as charge==0 (zero owners_ hash-map ops, zero heap alloc!).
+const http::Response& shared_pin_sentinel() noexcept {
+    static constexpr std::uint8_t kSentinelByte = 0;
+    static const http::Response kSentinel = [] {
+        http::Response r;
+        r.shared_body = std::span<const std::uint8_t>(&kSentinelByte, 1);
+        return r;
+    }();
+    return kSentinel;
+}
+
+[[nodiscard]] Connection::Owner make_zero_alloc_pin(std::shared_ptr<const void> guard) noexcept {
+    return Connection::Owner(std::move(guard), &shared_pin_sentinel());
+}
+
+[[nodiscard]] std::uint8_t hpack_static_idx_for_fast_header(http::Response::FastHeaderId id) noexcept {
+    using Id = http::Response::FastHeaderId;
+    switch (id) {
+        case Id::CacheControl: return 24;
+        case Id::ContentEncoding: return 26;
+        case Id::ETag: return 34;
+        case Id::RetryAfter: return 53;
+        case Id::Vary: return 59;
+        default: return 0;
+    }
+}
+
 bool is_valid_trailer_block(std::span<const hpack::Header> fields) noexcept {
     for (const auto& f : fields) {
         const std::string_view name = f.name;
@@ -277,7 +305,7 @@ void Connection::release(std::size_t slot) noexcept {
     send_ready_ &= mask;
     auto& stream = streams_[slot];
     buffered_ -= stream.received;
-    if (stream.response) owned_response_bytes_ -= owned_response_cost(*stream.response);
+    owned_response_bytes_ -= stream.owned_cost;
     stream_ids_[slot] = 0;
     --active_streams_;
     stream.reset_for_reuse();
@@ -553,13 +581,13 @@ bool Connection::respond(std::size_t slot, http::Response response, SinkRef sink
         return stream_error(sink, id, Internal);
     }
     if (!no_content) {
-        if (const auto type = response.content_type(); !type.empty() && !encoder.append("content-type", type)) {
+        if (const auto type = response.content_type(); !type.empty() && !encoder.append_static_name(31, type)) {
             close_resp_fd();
             return stream_error(sink, id, Internal);
         }
         char digits[32];
         const auto [last, ec] = std::to_chars(digits, digits + sizeof(digits), size);
-        if (ec != std::errc{} || !encoder.append("content-length", std::string_view(digits, last))) {
+        if (ec != std::errc{} || !encoder.append_static_name(28, std::string_view(digits, last))) {
             close_resp_fd();
             return stream_error(sink, id, Internal);
         }
@@ -567,7 +595,11 @@ bool Connection::respond(std::size_t slot, http::Response response, SinkRef sink
 
     // Emit inline zero-alloc fast headers first (guaranteed non-hop-by-hop, non-security, pre-lowercased).
     for (const auto& fh : response.fast_headers()) {
-        if (!encoder.append(http::Response::fast_header_lower_name(fh.id), fh.value())) {
+        const std::uint8_t sidx = hpack_static_idx_for_fast_header(fh.id);
+        const bool ok = sidx != 0
+            ? encoder.append_static_name(sidx, fh.value())
+            : encoder.append_known_lower(http::Response::fast_header_lower_name(fh.id), fh.value());
+        if (!ok) {
             close_resp_fd();
             return stream_error(sink, id, Internal);
         }
@@ -615,14 +647,14 @@ bool Connection::respond(std::size_t slot, http::Response response, SinkRef sink
 
     const std::string_view eff_alt_svc = !meta.alt_svc.empty() ? meta.alt_svc : std::string_view(alt_svc_header_);
     if (!has_alt_svc && !eff_alt_svc.empty()) {
-        if (!encoder.append("alt-svc", eff_alt_svc)) {
+        if (!encoder.append_known_lower("alt-svc", eff_alt_svc)) {
             close_resp_fd();
             return stream_error(sink, id, Internal);
         }
     }
 
     if (response.use_static_security_headers) {
-        if (!has_trace && !meta.trace_id.empty() && !encoder.append(wire::headers::TraceId, meta.trace_id)) {
+        if (!has_trace && !meta.trace_id.empty() && !encoder.append_known_lower("x-fsus-trace-id", meta.trace_id)) {
             close_resp_fd();
             return stream_error(sink, id, Internal);
         }
@@ -632,17 +664,16 @@ bool Connection::respond(std::size_t slot, http::Response response, SinkRef sink
                 return stream_error(sink, id, Internal);
             }
         } else {
-            if ((!ov_nosniff && !encoder.append("x-content-type-options", "nosniff")) ||
-                (!ov_xfo && !encoder.append("x-frame-options", "DENY")) ||
-                (!ov_ref && !encoder.append("referrer-policy", "same-origin")) ||
-                (!ov_perm && !encoder.append("permissions-policy", "camera=(), microphone=(), geolocation=()")) ||
-                (!ov_csp && !encoder.append("content-security-policy", http::kStaticCspHeader))) {
+            if ((!ov_nosniff && !encoder.append_known_lower("x-content-type-options", "nosniff")) ||
+                (!ov_xfo && !encoder.append_known_lower("x-frame-options", "DENY")) ||
+                (!ov_ref && !encoder.append_known_lower("referrer-policy", "same-origin")) ||
+                (!ov_perm && !encoder.append_known_lower("permissions-policy", "camera=(), microphone=(), geolocation=()")) ||
+                (!ov_csp && !encoder.append_known_lower("content-security-policy", http::kStaticCspHeader))) {
                 close_resp_fd();
                 return stream_error(sink, id, Internal);
             }
         }
-        if (meta.is_https && !ov_hsts &&
-            !encoder.append("strict-transport-security", http::kStaticHstsHeader)) {
+        if (meta.is_https && !ov_hsts && !encoder.append_static_hsts()) {
             close_resp_fd();
             return stream_error(sink, id, Internal);
         }
@@ -665,7 +696,7 @@ bool Connection::respond(std::size_t slot, http::Response response, SinkRef sink
     } else if (is_file) {
         buffered_ -= stream.received;
         stream.received = 0;
-        stream.request.reset_for_reuse();
+        stream.request.reset_non_headers_for_reuse();
         auto fd = sys::FileFd(std::exchange(response.sendfile_fd, -1));
         stream.file = std::make_unique<FileStream>();
         stream.file->fd = std::make_shared<sys::FileFd>(std::move(fd));
@@ -679,10 +710,20 @@ bool Connection::respond(std::size_t slot, http::Response response, SinkRef sink
         refresh_send_ready(slot);
     } else {
         owned_response_bytes_ += owned_cost;
+        stream.owned_cost = owned_cost;
         buffered_ -= stream.received;
         stream.received = 0;
-        stream.request.reset_for_reuse();
-        stream.response = std::make_shared<http::Response>(std::move(response));
+        stream.request.reset_non_headers_for_reuse();
+        if (!response.shared_body.empty()) {
+            // Zero-alloc aliased pin: keeps snapshot/cache lifetime_guard alive with 0 make_shared<Response>!
+            stream.shared_body = response.shared_body;
+            stream.response = make_zero_alloc_pin(std::move(response.lifetime_guard));
+        } else if (response.owned_body.size() <= 4096) {
+            // Small owned body: move vector onto Stream and let OutputQueue::copy_slab_ copy on emit (0 make_shared<Response>, 0 owners_ map!).
+            stream.inline_owned_body = std::move(response.owned_body);
+        } else {
+            stream.response = std::make_shared<http::Response>(std::move(response));
+        }
         stream.replied = true;
         replied_mask_ |= (ReadyMask{1} << slot);
         refresh_send_ready(slot);
@@ -976,10 +1017,7 @@ std::optional<std::size_t> Connection::pump(SinkRef sink, std::int64_t now_ns, s
             }
             const bool last = (limit == remaining);
             if (!file.chunk_owner) {
-                auto pin = std::make_shared<http::Response>();
-                pin->shared_body = std::span<const std::uint8_t>(file.read->bytes.get(), file.read->received);
-                pin->lifetime_guard = file.read;
-                file.chunk_owner = std::move(pin);
+                file.chunk_owner = make_zero_alloc_pin(file.read);
             }
             if (!emit(sink, Data, last ? End : 0, stream_ids_[slot],
                       std::span(file.read->bytes.get() + file.read_sent, limit), file.chunk_owner)) {
@@ -1015,7 +1053,7 @@ std::optional<std::size_t> Connection::pump(SinkRef sink, std::int64_t now_ns, s
                 }
             }
         } else {
-            const auto remaining = body(*stream.response).subspan(stream.sent);
+            const auto remaining = stream.response_payload().subspan(stream.sent);
             const auto n = std::min({remaining.size(), cap,
                                      static_cast<std::size_t>(credit),
                                      static_cast<std::size_t>(stream.send_credit)});

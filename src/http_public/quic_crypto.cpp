@@ -40,9 +40,7 @@ void PacketKeys::init_from_secret(CipherSuite cs, std::span<const std::uint8_t> 
 
 std::array<std::uint8_t, 12> PacketKeys::make_nonce(std::uint64_t packet_number) const noexcept {
     std::array<std::uint8_t, 12> nonce = iv;
-    for (int i = 0; i < 8; ++i) {
-        nonce[11 - i] ^= static_cast<std::uint8_t>((packet_number >> (i * 8)) & 0xFFu);
-    }
+    write_u64_be(nonce.data() + 4, read_u64_be(nonce.data() + 4) ^ packet_number);
     return nonce;
 }
 
