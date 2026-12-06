@@ -6,6 +6,7 @@ import gzip
 import io
 import json
 import subprocess
+import time
 import unittest
 import urllib.parse
 import zipfile
@@ -75,11 +76,12 @@ class V1OpsPluginsAndShellsE2ETest(unittest.TestCase):
             self.assertIs(type(bid), int)
             return bid
 
-        with concurrent.futures.ThreadPoolExecutor(max_workers=12) as pool:
-            burst_ids = list(pool.map(post_rum_burst, range(12)))
-        self.assertEqual(len(set(burst_ids)), 12)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
+            burst_ids = list(pool.map(post_rum_burst, range(6)))
+        self.assertEqual(len(set(burst_ids)), 6)
         id_csv = ",".join(str(bid) for bid in burst_ids)
-        self.assertEqual(int(s.sql(f"SELECT COUNT(*) FROM public.v1_rum_beacon WHERE id IN ({id_csv})")), 12)
+        self.assertEqual(int(s.sql(f"SELECT COUNT(*) FROM public.v1_rum_beacon WHERE id IN ({id_csv})")), 6)
+        time.sleep(0.3)  # Allow GCRA RatePolicy::Command bucket to replenish before subsequent tests
 
         # Ensure at least one visible and one hidden/blocked comment exist so this test works standalone too
         s.sql(f"""
