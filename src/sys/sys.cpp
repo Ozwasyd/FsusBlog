@@ -665,7 +665,20 @@ std::optional<RegularFile> try_open_static_file(std::string_view root, std::stri
     if (!file.valid() || ::fstat(file.native(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
         return std::nullopt;
     }
-    return RegularFile{std::move(file), static_cast<std::size_t>(st.st_size)};
+#if defined(__APPLE__)
+    const std::int64_t mtime_ns = static_cast<std::int64_t>(st.st_mtimespec.tv_sec) * 1'000'000'000LL +
+                                  static_cast<std::int64_t>(st.st_mtimespec.tv_nsec);
+#else
+    const std::int64_t mtime_ns = static_cast<std::int64_t>(st.st_mtim.tv_sec) * 1'000'000'000LL +
+                                  static_cast<std::int64_t>(st.st_mtim.tv_nsec);
+#endif
+    return RegularFile{
+        std::move(file),
+        static_cast<std::size_t>(st.st_size),
+        static_cast<std::uint64_t>(st.st_dev),
+        static_cast<std::uint64_t>(st.st_ino),
+        mtime_ns,
+    };
 }
 
 FileFd DirFd::open_readonly_no_follow(std::string_view rel_name) const {
@@ -1127,19 +1140,30 @@ EventPoller::~EventPoller() {
     if (wake_write_fd_ >= 0) ::close(wake_write_fd_);
 }
 
+EventPoller::TrackedFd* EventPoller::tracked_slot(int fd, bool create) {
+    if (fd < 0) return nullptr;
+    const std::size_t ufd = static_cast<std::size_t>(fd);
+    const std::size_t page_idx = ufd >> kTrackedPageBits;
+    if (page_idx >= kTrackedMaxPages) return nullptr;
+    if (page_idx >= tracked_pages_.size()) {
+        if (!create) return nullptr;
+        tracked_pages_.resize(page_idx + 1);
+    }
+    auto& page = tracked_pages_[page_idx];
+    if (!page) {
+        if (!create) return nullptr;
+        page = std::make_unique<std::array<TrackedFd, kTrackedPageSize>>();
+    }
+    return &(*page)[ufd & (kTrackedPageSize - 1)];
+}
+
 void EventPoller::add_or_modify(int fd, std::uint64_t user_data, bool want_read, bool want_write) {
     if (fd < 0) return;
     const std::uint8_t new_mask =
         static_cast<std::uint8_t>((want_read ? 1u : 0u) | (want_write ? 2u : 0u));
-    TrackedFd* tr = nullptr;
-    if (fd < 65536) {
-        if (static_cast<std::size_t>(fd) >= tracked_.size()) {
-            tracked_.resize(static_cast<std::size_t>(fd) + 64);
-        }
-        tr = &tracked_[static_cast<std::size_t>(fd)];
-        if (tr->registered && tr->user_data == user_data && tr->mask == new_mask) {
-            return;
-        }
+    TrackedFd* tr = tracked_slot(fd, true);
+    if (tr && tr->registered && tr->user_data == user_data && tr->mask == new_mask) {
+        return;
     }
 #if defined(__APPLE__)
     struct kevent changes[2]{};
@@ -1183,9 +1207,11 @@ void EventPoller::add_or_modify(int fd, std::uint64_t user_data, bool want_read,
 void EventPoller::remove(int fd) noexcept {
     if (fd < 0) return;
     bool was_registered = true;
-    if (static_cast<std::size_t>(fd) < tracked_.size()) {
-        was_registered = tracked_[static_cast<std::size_t>(fd)].registered;
-        tracked_[static_cast<std::size_t>(fd)] = TrackedFd{};
+    if (TrackedFd* tr = tracked_slot(fd, false)) {
+        was_registered = tr->registered;
+        *tr = TrackedFd{};
+    } else if (static_cast<std::size_t>(fd) < (kTrackedMaxPages << kTrackedPageBits)) {
+        was_registered = false;
     }
     if (!was_registered) return;
 #if defined(__APPLE__)
@@ -1203,15 +1229,9 @@ void EventPoller::queue_modify(int fd, std::uint64_t user_data, bool want_read, 
 #if defined(__APPLE__)
     const std::uint8_t new_mask =
         static_cast<std::uint8_t>((want_read ? 1u : 0u) | (want_write ? 2u : 0u));
-    TrackedFd* tr = nullptr;
-    if (fd < 65536) {
-        if (static_cast<std::size_t>(fd) >= tracked_.size()) {
-            tracked_.resize(static_cast<std::size_t>(fd) + 64);
-        }
-        tr = &tracked_[static_cast<std::size_t>(fd)];
-        if (tr->registered && tr->user_data == user_data && tr->mask == new_mask) {
-            return;
-        }
+    TrackedFd* tr = tracked_slot(fd, true);
+    if (tr && tr->registered && tr->user_data == user_data && tr->mask == new_mask) {
+        return;
     }
     const bool prev_reg = tr && tr->registered;
     const bool same_udata = prev_reg && tr->user_data == user_data;
@@ -1269,8 +1289,8 @@ void EventPoller::queue_remove(int fd) noexcept {
 void EventPoller::forget_closed_fd(int fd) noexcept {
     if (fd < 0) return;
 #if defined(__APPLE__)
-    if (static_cast<std::size_t>(fd) < tracked_.size()) {
-        tracked_[static_cast<std::size_t>(fd)] = TrackedFd{};
+    if (TrackedFd* tr = tracked_slot(fd, false)) {
+        *tr = TrackedFd{};
     }
     if (!pending_changes_.empty()) {
         auto* ch = reinterpret_cast<struct kevent*>(pending_changes_.data());
@@ -1308,6 +1328,11 @@ void EventPoller::wake() noexcept {
 }
 
 std::size_t EventPoller::wait(std::span<Event> out_events, int timeout_ms) {
+    const std::int64_t timeout_ns = (timeout_ms < 0) ? -1LL : (static_cast<std::int64_t>(timeout_ms) * 1'000'000LL);
+    return wait_ns(out_events, timeout_ns);
+}
+
+std::size_t EventPoller::wait_ns(std::span<Event> out_events, std::int64_t timeout_ns) {
     if (out_events.empty()) return 0;
 #if defined(__APPLE__)
     const std::size_t need_bytes = out_events.size() * sizeof(struct kevent);
@@ -1315,9 +1340,9 @@ std::size_t EventPoller::wait(std::span<Event> out_events, int timeout_ms) {
     auto* kevs = reinterpret_cast<struct kevent*>(scratch_events_.data());
     struct timespec ts{};
     struct timespec* tsp = nullptr;
-    if (timeout_ms >= 0) {
-        ts.tv_sec = timeout_ms / 1000;
-        ts.tv_nsec = (timeout_ms % 1000) * 1'000'000L;
+    if (timeout_ns >= 0) {
+        ts.tv_sec = static_cast<time_t>(timeout_ns / 1'000'000'000LL);
+        ts.tv_nsec = static_cast<long>(timeout_ns % 1'000'000'000LL);
         tsp = &ts;
     }
     const struct kevent* ch_ptr = pending_changes_.empty()
@@ -1353,7 +1378,27 @@ std::size_t EventPoller::wait(std::span<Event> out_events, int timeout_ms) {
     const std::size_t need_bytes = out_events.size() * sizeof(struct epoll_event);
     if (scratch_events_.size() < need_bytes) scratch_events_.resize(need_bytes);
     auto* evs = reinterpret_cast<struct epoll_event*>(scratch_events_.data());
-    int n = ::epoll_wait(poll_fd_, evs, static_cast<int>(out_events.size()), timeout_ms);
+    int n = -1;
+#if defined(SYS_epoll_pwait2)
+    static std::atomic<bool> has_pwait2{true};
+    if (timeout_ns >= 0 && timeout_ns < 50'000'000LL && has_pwait2.load(std::memory_order_relaxed)) {
+        struct timespec ts{};
+        ts.tv_sec = static_cast<time_t>(timeout_ns / 1'000'000'000LL);
+        ts.tv_nsec = static_cast<long>(timeout_ns % 1'000'000'000LL);
+        n = static_cast<int>(::syscall(SYS_epoll_pwait2, poll_fd_, evs, static_cast<int>(out_events.size()), &ts, nullptr, 0));
+        if (n < 0 && errno == ENOSYS) {
+            has_pwait2.store(false, std::memory_order_relaxed);
+            const int fallback_ms = static_cast<int>((timeout_ns + 999'999LL) / 1'000'000LL);
+            n = ::epoll_wait(poll_fd_, evs, static_cast<int>(out_events.size()), fallback_ms);
+        }
+    } else
+#endif
+    {
+        const int timeout_ms = (timeout_ns < 0)
+            ? -1
+            : static_cast<int>(std::min<std::int64_t>((timeout_ns + 999'999LL) / 1'000'000LL, 2'000'000'000LL));
+        n = ::epoll_wait(poll_fd_, evs, static_cast<int>(out_events.size()), timeout_ms);
+    }
     if (n <= 0) return 0;
     std::size_t count = 0;
     for (int i = 0; i < n; ++i) {

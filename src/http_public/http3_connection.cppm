@@ -203,6 +203,9 @@ private:
         std::size_t body_sent = 0;
         std::unique_ptr<FileStream> file;
         bool response_complete = false;
+        std::size_t slot_idx = 0;
+        std::size_t respond_rr_pos = std::numeric_limits<std::size_t>::max();
+        bool counted_paced_file = false;
 
         void reset_for_reuse() noexcept {
             id = 0;
@@ -224,6 +227,8 @@ private:
             body_sent = 0;
             file.reset();
             response_complete = false;
+            respond_rr_pos = std::numeric_limits<std::size_t>::max();
+            counted_paced_file = false;
         }
     };
 
@@ -248,13 +253,15 @@ private:
     bool any_bidi_accepted_ = false;
 
     std::unordered_map<std::uint64_t, UniStreamState> peer_uni_streams_;
-    // Flat zero-node-alloc pooled request-stream table (contiguous ID scan + pointer-stable deque storage).
+    // Flat zero-node-alloc pooled request-stream table (linear scan <=16 + hash index >16, O(1) swap-remove respond queue).
     std::vector<std::uint64_t> req_slot_ids_;
+    std::unordered_map<std::uint64_t, std::size_t> req_slot_map_;
     std::deque<RequestStream> req_slots_;
     std::vector<std::size_t> free_req_slots_;
     std::size_t active_req_streams_ = 0;
+    std::size_t paced_file_streams_ = 0;
     std::vector<quic::QuicStreamEvent> events_scratch_;
-    std::vector<std::uint64_t> respond_rr_order_;
+    std::vector<std::size_t> respond_rr_order_;
     std::size_t respond_rr_cursor_ = 0;
     std::size_t owned_response_bytes_ = 0;
     std::uint64_t streams_completed_delta_ = 0;

@@ -434,7 +434,7 @@ public:
     void add_methods(std::span<const Method> methods, std::string_view pattern, RouteHandler handler, RouteMetadata meta = {});
     void add_websocket(std::string_view exact_path, WebSocketHandler ws_handler, bool admin_only_origin = false);
     void add_static_get(std::string_view exact_path, RouteHandler handler);
-    void set_fallback(RouteHandler fallback_handler);
+    void set_fallback(RouteHandler fallback_handler, RouteMetadata meta = {});
 
     struct AllowedMethods {
         std::array<Method, 7> data_{};
@@ -468,6 +468,7 @@ private:
     std::unique_ptr<Node> root_;
     std::vector<CompiledWsRoute> ws_routes_;
     RouteHandler fallback_;
+    RouteMetadata fallback_meta_{};
 };
 
 enum class ServerPressureLevel : std::uint8_t {

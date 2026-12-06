@@ -86,7 +86,7 @@ private:
     bool has_peer_tp_ = false;
 
     std::vector<std::uint8_t> recv_buf_;
-    std::vector<std::uint8_t> transcript_; // Bounded handshake transcript (supports switching to SHA-256 or SHA-384 after CH)
+    tls::TlsTranscriptHash transcript_{}; // Zero-alloc incremental SHA-256 / SHA-384 handshake transcript
     std::array<std::uint8_t, 48> client_hs_secret_{};
     std::array<std::uint8_t, 48> server_hs_secret_{};
     std::array<std::uint8_t, 48> th_server_finished_{};
@@ -144,7 +144,7 @@ private:
     std::array<std::uint8_t, 32> x25519_pub_{};
     pqc::MlKem768KeyPair mlkem_kp_{};
     crypto::P256KeyPair p256_kp_{};
-    std::vector<std::uint8_t> transcript_;
+    tls::TlsTranscriptHash transcript_{};
     std::vector<std::uint8_t> recv_buf_;
     std::array<std::uint8_t, 48> handshake_secret_{};
     std::array<std::uint8_t, 48> client_hs_secret_{};

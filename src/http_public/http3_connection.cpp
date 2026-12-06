@@ -149,6 +149,10 @@ ServerConnection::~ServerConnection() {
 }
 
 std::size_t ServerConnection::find_req_slot(std::uint64_t sid) const noexcept {
+    if (!req_slot_map_.empty()) {
+        auto it = req_slot_map_.find(sid);
+        return (it != req_slot_map_.end()) ? it->second : kNoReqSlot;
+    }
     const std::size_t n = req_slot_ids_.size();
     const std::uint64_t* ids = req_slot_ids_.data();
     for (std::size_t i = 0; i < n; ++i) {
@@ -168,9 +172,18 @@ ServerConnection::RequestStream& ServerConnection::open_req_slot(std::uint64_t s
         req_slot_ids_.push_back(kEmptyReqSlot);
     }
     req_slot_ids_[idx] = sid;
+    if (!req_slot_map_.empty()) {
+        req_slot_map_.emplace(sid, idx);
+    } else if (req_slot_ids_.size() > 16) {
+        req_slot_map_.reserve(req_slot_ids_.size() * 2);
+        for (std::size_t i = 0; i < req_slot_ids_.size(); ++i) {
+            if (req_slot_ids_[i] != kEmptyReqSlot) req_slot_map_.emplace(req_slot_ids_[i], i);
+        }
+    }
     ++active_req_streams_;
     auto& st = req_slots_[idx];
     st.id = sid;
+    st.slot_idx = idx;
     return st;
 }
 
@@ -466,15 +479,23 @@ void ServerConnection::release_request_stream(std::uint64_t sid) {
         sys::close_fd(st.response.sendfile_fd);
         st.response.sendfile_fd = -1;
     }
-    st.reset_for_reuse();
-    req_slot_ids_[idx] = kEmptyReqSlot;
-    --active_req_streams_;
-    free_req_slots_.push_back(idx);
-    if (!respond_rr_order_.empty()) {
-        std::erase(respond_rr_order_, sid);
+    if (st.counted_paced_file && paced_file_streams_ > 0) {
+        --paced_file_streams_;
+    }
+    const std::size_t rr_pos = st.respond_rr_pos;
+    if (rr_pos < respond_rr_order_.size()) {
+        const std::size_t last_slot = respond_rr_order_.back();
+        respond_rr_order_[rr_pos] = last_slot;
+        respond_rr_order_.pop_back();
+        if (last_slot != idx) req_slots_[last_slot].respond_rr_pos = rr_pos;
         if (!respond_rr_order_.empty()) respond_rr_cursor_ %= respond_rr_order_.size();
         else respond_rr_cursor_ = 0;
     }
+    st.reset_for_reuse();
+    req_slot_ids_[idx] = kEmptyReqSlot;
+    if (!req_slot_map_.empty()) req_slot_map_.erase(sid);
+    --active_req_streams_;
+    free_req_slots_.push_back(idx);
 }
 
 bool ServerConnection::emit_413_and_reject(std::uint64_t sid, bool rx_fin) {
@@ -731,6 +752,10 @@ bool ServerConnection::respond_on_stream(RequestStream& st, http::Response respo
         st.file->pace_bytes_per_sec = response.sendfile_pace_bytes_per_sec;
         st.file->still_valid = std::move(response.sendfile_still_valid);
         st.file->next_pace_ns = 0;
+        if (st.file->pace_bytes_per_sec > 0 && !st.counted_paced_file) {
+            st.counted_paced_file = true;
+            ++paced_file_streams_;
+        }
     } else {
         // Promote any borrowed RcuBorrowPin before buffering across QUIC network RTTs!
         response.materialize_lifetime_guard();
@@ -739,8 +764,9 @@ bool ServerConnection::respond_on_stream(RequestStream& st, http::Response respo
         st.response = std::move(response);
     }
 
-    if (std::find(respond_rr_order_.begin(), respond_rr_order_.end(), sid) == respond_rr_order_.end()) {
-        respond_rr_order_.push_back(sid);
+    if (st.respond_rr_pos == kNoReqSlot) {
+        st.respond_rr_pos = respond_rr_order_.size();
+        respond_rr_order_.push_back(st.slot_idx);
     }
     return true;
 }
@@ -1034,10 +1060,10 @@ std::size_t ServerConnection::pump(std::int64_t now_ns, FileReaderRef read_file)
 
     for (std::size_t step = 0; step < n && frames_written < 64 && finished_cnt < finished_sids.size(); ++step) {
         const std::size_t idx = (respond_rr_cursor_ + step) % n;
-        const std::uint64_t sid = respond_rr_order_[idx];
-        const std::size_t slot_idx = find_req_slot(sid);
-        if (slot_idx == kNoReqSlot || req_slots_[slot_idx].phase != ReqPhase::Responding) continue;
+        const std::size_t slot_idx = respond_rr_order_[idx];
         auto& st = req_slots_[slot_idx];
+        if (st.phase != ReqPhase::Responding) continue;
+        const std::uint64_t sid = st.id;
 
         const std::size_t buffered = quic_.stream_send_buffered(sid);
         if (buffered >= StreamSendHighWater || !quic_.stream_can_send_more(sid)) {
@@ -1198,11 +1224,12 @@ std::int64_t ServerConnection::next_deadline_ns() const noexcept {
     std::int64_t dl = quic_.next_deadline_ns();
     if (file_retry_ns_ > 0 && (dl == 0 || file_retry_ns_ < dl)) dl = file_retry_ns_;
     if (file_window_retry_ns_ > 0 && (dl == 0 || file_window_retry_ns_ < dl)) dl = file_window_retry_ns_;
-    for (std::size_t i = 0; i < req_slot_ids_.size(); ++i) {
-        if (req_slot_ids_[i] == kEmptyReqSlot) continue;
-        const auto& st = req_slots_[i];
-        if (st.phase == ReqPhase::Responding && st.file && st.file->next_pace_ns > 0) {
-            if (dl == 0 || st.file->next_pace_ns < dl) dl = st.file->next_pace_ns;
+    if (paced_file_streams_ > 0) {
+        for (std::size_t slot_idx : respond_rr_order_) {
+            const auto& st = req_slots_[slot_idx];
+            if (st.phase == ReqPhase::Responding && st.file && st.file->next_pace_ns > 0) {
+                if (dl == 0 || st.file->next_pace_ns < dl) dl = st.file->next_pace_ns;
+            }
         }
     }
     return dl;

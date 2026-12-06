@@ -20,7 +20,6 @@ constexpr std::uint8_t kHsEncryptedExtensions = 8;
 constexpr std::uint8_t kHsCertificate        = 11;
 constexpr std::uint8_t kHsCertificateVerify  = 15;
 constexpr std::uint8_t kHsFinished           = 20;
-constexpr std::uint8_t kHsMessageHash        = 254;
 
 constexpr std::uint16_t kExtServerName       = 0x0000;
 constexpr std::uint16_t kExtSupportedGroups  = 0x000A;
@@ -102,13 +101,7 @@ bool Tls13QuicServer::fail_quic(std::uint64_t err) noexcept {
 }
 
 void Tls13QuicServer::compute_transcript_hash(std::span<std::uint8_t> out_digest) const noexcept {
-    if (cipher_ == CipherSuite::Aes256GcmSha384) {
-        auto d = crypto::Sha384::hash(transcript_);
-        std::memcpy(out_digest.data(), d.data(), 48);
-    } else {
-        auto d = crypto::Sha256::hash(transcript_);
-        std::memcpy(out_digest.data(), d.data(), 32);
-    }
+    transcript_.snapshot(out_digest, cipher_ == CipherSuite::Aes256GcmSha384);
 }
 
 void Tls13QuicServer::compute_empty_hash(std::span<std::uint8_t> out_digest) const noexcept {
@@ -401,13 +394,7 @@ bool Tls13QuicServer::handle_client_hello(
         else return fail_alert(tls_alert::HandshakeFailure);
 
         // RFC 8446 §4.4.1: Replace CH1 in transcript with synthetic message_hash(Hash(CH1))
-        transcript_.assign(full_msg.begin(), full_msg.end());
-        std::array<std::uint8_t, 48> ch1_hash{};
-        compute_transcript_hash(std::span(ch1_hash).first(hash_len_));
-        transcript_.clear();
-        transcript_.push_back(kHsMessageHash);
-        push_u24(transcript_, hash_len_);
-        transcript_.insert(transcript_.end(), ch1_hash.begin(), ch1_hash.begin() + static_cast<std::ptrdiff_t>(hash_len_));
+        transcript_.init_from_message_hash(full_msg, cipher_ == CipherSuite::Aes256GcmSha384);
 
         std::vector<std::uint8_t> hrr_body;
         push_u16(hrr_body, 0x0303u);
@@ -426,7 +413,7 @@ bool Tls13QuicServer::handle_client_hello(
         hrr_body.insert(hrr_body.end(), hrr_exts.begin(), hrr_exts.end());
 
         auto hrr_msg = wrap_hs_msg(kHsServerHello, hrr_body);
-        transcript_.insert(transcript_.end(), hrr_msg.begin(), hrr_msg.end());
+        transcript_.update(hrr_msg);
         out.initial_crypto.insert(out.initial_crypto.end(), hrr_msg.begin(), hrr_msg.end());
         out.sent_hello_retry_request = true;
         state_ = State::ExpectClientHelloAfterHrr;
@@ -435,6 +422,9 @@ bool Tls13QuicServer::handle_client_hello(
 
     if (state_ == State::ExpectClientHelloAfterHrr && selected_group != hrr_group_) {
         return fail_alert(tls_alert::IllegalParameter);
+    }
+    if (state_ == State::ExpectClientHello) {
+        transcript_.select_hash(cipher_ == CipherSuite::Aes256GcmSha384);
     }
 
     selected_group_ = selected_group;
@@ -479,7 +469,7 @@ bool Tls13QuicServer::handle_client_hello(
     }
 
     // Append ClientHello to transcript
-    transcript_.insert(transcript_.end(), full_msg.begin(), full_msg.end());
+    transcript_.update(full_msg);
 
     // 1. Build ServerHello (Initial encryption level)
     std::vector<std::uint8_t> sh_body;
@@ -506,7 +496,7 @@ bool Tls13QuicServer::handle_client_hello(
     sh_body.insert(sh_body.end(), sh_exts.begin(), sh_exts.end());
 
     auto sh_msg = wrap_hs_msg(kHsServerHello, sh_body);
-    transcript_.insert(transcript_.end(), sh_msg.begin(), sh_msg.end());
+    transcript_.update(sh_msg);
     out.initial_crypto.insert(out.initial_crypto.end(), sh_msg.begin(), sh_msg.end());
 
     // 2. Derive Handshake Traffic Secrets (RFC 8446 §7.1)
@@ -556,7 +546,7 @@ bool Tls13QuicServer::handle_client_hello(
     push_u16(ee_body, static_cast<std::uint16_t>(ee_exts.size()));
     ee_body.insert(ee_body.end(), ee_exts.begin(), ee_exts.end());
     auto ee_msg = wrap_hs_msg(kHsEncryptedExtensions, ee_body);
-    transcript_.insert(transcript_.end(), ee_msg.begin(), ee_msg.end());
+    transcript_.update(ee_msg);
     out.handshake_crypto.insert(out.handshake_crypto.end(), ee_msg.begin(), ee_msg.end());
 
     // 4. Build Certificate
@@ -571,7 +561,7 @@ bool Tls13QuicServer::handle_client_hello(
     push_u24(cert_body, cert_entries.size());
     cert_body.insert(cert_body.end(), cert_entries.begin(), cert_entries.end());
     auto cert_msg = wrap_hs_msg(kHsCertificate, cert_body);
-    transcript_.insert(transcript_.end(), cert_msg.begin(), cert_msg.end());
+    transcript_.update(cert_msg);
     out.handshake_crypto.insert(out.handshake_crypto.end(), cert_msg.begin(), cert_msg.end());
 
     // 5. Build CertificateVerify (RFC 8446 §4.4.3 — supports ML-DSA-65, Ed25519, and ECDSA P-256)
@@ -585,7 +575,7 @@ bool Tls13QuicServer::handle_client_hello(
     push_u16(cv_body, static_cast<std::uint16_t>(sig_bytes.size()));
     cv_body.insert(cv_body.end(), sig_bytes.begin(), sig_bytes.end());
     auto cv_msg = wrap_hs_msg(kHsCertificateVerify, cv_body);
-    transcript_.insert(transcript_.end(), cv_msg.begin(), cv_msg.end());
+    transcript_.update(cv_msg);
     out.handshake_crypto.insert(out.handshake_crypto.end(), cv_msg.begin(), cv_msg.end());
 
     // 6. Build Server Finished (RFC 8446 §4.4.4)
@@ -597,7 +587,7 @@ bool Tls13QuicServer::handle_client_hello(
     hmac_hash(std::span(srv_fin_key).first(hash_len_), std::span(th_cv).first(hash_len_), std::span(srv_verify_data).first(hash_len_));
 
     auto sf_msg = wrap_hs_msg(kHsFinished, std::span(srv_verify_data).first(hash_len_));
-    transcript_.insert(transcript_.end(), sf_msg.begin(), sf_msg.end());
+    transcript_.update(sf_msg);
     out.handshake_crypto.insert(out.handshake_crypto.end(), sf_msg.begin(), sf_msg.end());
 
     // 7. Derive Application (1-RTT) Traffic Secrets
@@ -636,8 +626,8 @@ bool Tls13QuicServer::handle_client_finished(std::span<const std::uint8_t> body,
     }
     state_ = State::Complete;
     out.handshake_complete = true;
-    // Free transcript buffer after handshake finishes
-    std::vector<std::uint8_t>{}.swap(transcript_);
+    // Wipe incremental transcript state after handshake finishes
+    transcript_.wipe();
     return true;
 }
 
@@ -652,13 +642,7 @@ Tls13QuicClient::Tls13QuicClient(TlsClientConfig cfg) : cfg_(std::move(cfg)) {
 }
 
 void Tls13QuicClient::compute_transcript_hash(std::span<std::uint8_t> out) const noexcept {
-    if (cipher_ == CipherSuite::Aes256GcmSha384) {
-        auto d = crypto::Sha384::hash(transcript_);
-        std::memcpy(out.data(), d.data(), 48);
-    } else {
-        auto d = crypto::Sha256::hash(transcript_);
-        std::memcpy(out.data(), d.data(), 32);
-    }
+    transcript_.snapshot(out, cipher_ == CipherSuite::Aes256GcmSha384);
 }
 
 void Tls13QuicClient::compute_empty_hash(std::span<std::uint8_t> out) const noexcept {
@@ -802,14 +786,19 @@ std::vector<std::uint8_t> Tls13QuicClient::build_client_hello(std::uint16_t shar
 }
 
 bool Tls13QuicClient::start(TlsClientOutput& out) {
+    transcript_.reset();
     auto ch = build_client_hello(cfg_.key_share_group);
-    transcript_.assign(ch.begin(), ch.end());
+    transcript_.update(ch);
     out.initial_crypto.insert(out.initial_crypto.end(), ch.begin(), ch.end());
     return true;
 }
 
 bool Tls13QuicClient::on_crypto_data(EncryptionLevel level, std::span<const std::uint8_t> data, TlsClientOutput& out) {
-    if (complete_ || data.empty()) return !data.empty() ? false : true;
+    if (data.empty()) return true;
+    if (complete_) {
+        // Ignore post-handshake NewSessionTicket frames cleanly on Application CRYPTO stream
+        return level == EncryptionLevel::Application;
+    }
     recv_buf_.insert(recv_buf_.end(), data.begin(), data.end());
 
     while (recv_buf_.size() >= 4) {
@@ -863,15 +852,10 @@ bool Tls13QuicClient::on_crypto_data(EncryptionLevel level, std::span<const std:
                 if (srv_group != kGroupX25519MlKem768 && srv_group != kGroupMlKem768 &&
                     srv_group != kGroupX25519 && srv_group != kGroupSecp256r1) return false;
                 if (cfg_.pq_only && !tls::is_pq_group(srv_group)) return false;
-                std::array<std::uint8_t, 48> ch1_h{};
-                compute_transcript_hash(std::span(ch1_h).first(hash_len_));
-                transcript_.clear();
-                transcript_.push_back(kHsMessageHash);
-                push_u24(transcript_, hash_len_);
-                transcript_.insert(transcript_.end(), ch1_h.begin(), ch1_h.begin() + static_cast<std::ptrdiff_t>(hash_len_));
-                transcript_.insert(transcript_.end(), full.begin(), full.end());
+                transcript_.replace_with_current_message_hash(cipher_ == CipherSuite::Aes256GcmSha384);
+                transcript_.update(full);
                 auto ch2 = build_client_hello(srv_group);
-                transcript_.insert(transcript_.end(), ch2.begin(), ch2.end());
+                transcript_.update(ch2);
                 out.initial_crypto.insert(out.initial_crypto.end(), ch2.begin(), ch2.end());
                 continue;
             }
@@ -906,7 +890,8 @@ bool Tls13QuicClient::on_crypto_data(EncryptionLevel level, std::span<const std:
                 return false;
             }
 
-            transcript_.insert(transcript_.end(), full.begin(), full.end());
+            transcript_.select_hash(cipher_ == CipherSuite::Aes256GcmSha384);
+            transcript_.update(full);
             std::array<std::uint8_t, 48> zeros{}, empty_h{}, early{}, derived1{}, th_sh{};
             compute_empty_hash(std::span(empty_h).first(hash_len_));
             hkdf_extract(std::span(zeros).first(hash_len_), std::span(zeros).first(hash_len_), std::span(early).first(hash_len_));
@@ -945,15 +930,15 @@ bool Tls13QuicClient::on_crypto_data(EncryptionLevel level, std::span<const std:
                 }
                 ep += el;
             }
-            transcript_.insert(transcript_.end(), full.begin(), full.end());
+            transcript_.update(full);
             saw_ee_ = true;
         } else if (!saw_cert_) {
             if (msg_type != kHsCertificate || body.size() < 4) return false;
-            transcript_.insert(transcript_.end(), full.begin(), full.end());
+            transcript_.update(full);
             saw_cert_ = true;
         } else if (!saw_cv_) {
             if (msg_type != kHsCertificateVerify || body.size() < 4) return false;
-            transcript_.insert(transcript_.end(), full.begin(), full.end());
+            transcript_.update(full);
             saw_cv_ = true;
         } else {
             if (msg_type != kHsFinished || body.size() != hash_len_) return false;
@@ -963,7 +948,7 @@ bool Tls13QuicClient::on_crypto_data(EncryptionLevel level, std::span<const std:
             hmac_hash(std::span(srv_fk).first(hash_len_), std::span(th_cv).first(hash_len_), std::span(exp_sf).first(hash_len_));
             if (!crypto::fixed_time_equals(std::span(exp_sf).first(hash_len_), body)) return false;
 
-            transcript_.insert(transcript_.end(), full.begin(), full.end());
+            transcript_.update(full);
             std::array<std::uint8_t, 48> th_sf{}, zeros{}, empty_h{}, derived2{}, master{}, c_app{}, s_app{}, cli_fk{}, cli_vd{};
             compute_transcript_hash(std::span(th_sf).first(hash_len_));
             compute_empty_hash(std::span(empty_h).first(hash_len_));

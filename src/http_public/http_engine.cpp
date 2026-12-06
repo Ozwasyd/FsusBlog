@@ -2598,37 +2598,193 @@ void strip_head_body(Response& resp) noexcept {
 HttpServer::HttpServer(Router& router, RequestPipelineConfig pipeline_cfg)
     : impl_(std::make_shared<Impl>(router, std::move(pipeline_cfg))) {
     if (!impl_->cfg.web_dist_dir.empty()) {
-        std::string dist_root = impl_->cfg.web_dist_dir;
-        router.set_fallback([dist_root](const Request& req) -> Response {
+        constexpr std::size_t kMinCachedBytes = 512;
+        constexpr std::size_t kMaxFileBytes = 2 * 1024 * 1024;
+        constexpr std::size_t kMaxCacheBytes = 64 * 1024 * 1024;
+        struct StaticDistAsset {
+            std::uint64_t dev = 0;
+            std::uint64_t ino = 0;
+            std::size_t size = 0;
+            std::int64_t mtime_ns = 0;
+            std::string mime;
+            std::string etag;
+            std::vector<std::uint8_t> raw;
+            std::vector<std::uint8_t> gzip;
+        };
+        struct StaticDistCache {
+            std::string dist_root;
+            mutable std::shared_mutex mu;
+            std::unordered_map<std::string, std::shared_ptr<const StaticDistAsset>, TransparentStrHash, std::equal_to<>> assets;
+            std::size_t total_bytes = 0;
+
+            static bool is_compressible_ext(std::string_view p) noexcept {
+                return p.ends_with(".js") || p.ends_with(".mjs") || p.ends_with(".css") ||
+                       p.ends_with(".html") || p.ends_with(".svg") || p.ends_with(".json") ||
+                       p.ends_with(".wasm") || p.ends_with(".webmanifest") ||
+                       p.ends_with(".xml") || p.ends_with(".txt") || p.ends_with(".map");
+            }
+
+            std::shared_ptr<const StaticDistAsset> build_asset(std::string_view rel, sys::RegularFile& opened) const {
+                auto raw = opened.file.read_all(kMaxFileBytes);
+                if (raw.size() != opened.size) return nullptr;
+                auto asset = std::make_shared<StaticDistAsset>();
+                asset->dev = opened.dev;
+                asset->ino = opened.ino;
+                asset->size = opened.size;
+                asset->mtime_ns = opened.mtime_ns;
+                asset->mime = std::string(guess_static_mime(rel));
+                const auto dig = crypto::Sha256::hash(raw);
+                asset->etag = "W/\"" + to_lower_hex(std::span<const std::uint8_t>(dig.data(), 12)) + "\"";
+                auto gz = zip::gzip_compress(raw, 6);
+                if (!gz.empty() && gz.size() + 64 < raw.size()) {
+                    asset->gzip = std::move(gz);
+                }
+                asset->raw = std::move(raw);
+                return asset;
+            }
+
+            void prewarm_dir(const sys::DirFd& dir, const std::string& prefix, int depth) {
+                if (depth > 6) return;
+                for (const auto& entry : dir.list_entries()) {
+                    if (entry.empty() || entry[0] == '.') continue;
+                    const auto st = dir.stat_no_follow(entry);
+                    if (!st.exists || st.is_symlink) continue;
+                    const std::string rel = prefix.empty() ? entry : (prefix + "/" + entry);
+                    if (st.is_directory) {
+                        try {
+                            auto sub = dir.open_subdir_no_follow(entry, false);
+                            prewarm_dir(sub, rel, depth + 1);
+                        } catch (...) {}
+                        continue;
+                    }
+                    if (!st.is_regular || st.size < kMinCachedBytes || st.size > kMaxFileBytes ||
+                        !is_compressible_ext(rel)) {
+                        continue;
+                    }
+                    if (total_bytes + st.size > kMaxCacheBytes) continue;
+                    try {
+                        auto opened = sys::try_open_static_file(dist_root, rel);
+                        if (!opened) continue;
+                        if (auto asset = build_asset(rel, *opened)) {
+                            const std::size_t cost = asset->raw.size() + asset->gzip.size();
+                            if (total_bytes + cost <= kMaxCacheBytes) {
+                                total_bytes += cost;
+                                assets.emplace(rel, std::move(asset));
+                            }
+                        }
+                    } catch (...) {}
+                }
+            }
+
+            std::shared_ptr<const StaticDistAsset> get_or_refresh(std::string_view rel, sys::RegularFile& opened) {
+                {
+                    std::shared_lock rlk(mu);
+                    if (auto it = assets.find(rel); it != assets.end()) {
+                        const auto& a = it->second;
+                        if (a->dev == opened.dev && a->ino == opened.ino &&
+                            a->size == opened.size && a->mtime_ns == opened.mtime_ns) {
+                            return a;
+                        }
+                    }
+                }
+                auto fresh = build_asset(rel, opened);
+                if (!fresh) return nullptr;
+                const std::size_t fresh_cost = fresh->raw.size() + fresh->gzip.size();
+                {
+                    std::unique_lock wlk(mu);
+                    auto it = assets.find(rel);
+                    if (it != assets.end()) {
+                        const std::size_t old_cost = it->second->raw.size() + it->second->gzip.size();
+                        total_bytes = (total_bytes > old_cost) ? (total_bytes - old_cost) : 0;
+                        if (total_bytes + fresh_cost <= kMaxCacheBytes) {
+                            total_bytes += fresh_cost;
+                            it->second = fresh;
+                        } else {
+                            assets.erase(it);
+                        }
+                    } else if (total_bytes + fresh_cost <= kMaxCacheBytes) {
+                        total_bytes += fresh_cost;
+                        assets.emplace(std::string(rel), fresh);
+                    }
+                }
+                return fresh;
+            }
+        };
+
+        auto cache = std::make_shared<StaticDistCache>();
+        cache->dist_root = impl_->cfg.web_dist_dir;
+        if (auto root_dir = sys::DirFd::try_open_dir(cache->dist_root, false)) {
+            cache->prewarm_dir(*root_dir, "", 0);
+        }
+
+        router.set_fallback([cache](const Request& req) -> Response {
             if (req.path == "/api" || req.path.starts_with("/api/")) {
                 return Response::aeds_error(404, "Unknown API route.", {}, req.trace_id);
             }
             if (req.method != Method::Get && req.method != Method::Head) {
                 return Response::text("Not found.", 404, "text/plain; charset=utf-8");
             }
-            auto serve_rel = [&](std::string_view rel_path, std::optional<std::string_view> explicit_cache) -> std::optional<Response> {
+            auto serve = [&](std::string_view rel_path, std::optional<std::string_view> explicit_cache) -> std::optional<Response> {
                 auto name = rel_path;
                 while (name.starts_with('/')) name.remove_prefix(1);
-                auto opened = sys::try_open_static_file(dist_root, name);
+                auto opened = sys::try_open_static_file(cache->dist_root, name);
                 if (!opened) return std::nullopt;
+
+                std::optional<std::string_view> cc = explicit_cache;
+                if (!cc) {
+                    if (name.starts_with("assets/favicon/")) cc = "public, max-age=86400";
+                    else if (name.starts_with("assets/")) cc = "public, max-age=31536000, immutable";
+                }
+
+                // For compressible static assets (>=512 B, <=2 MiB), serve stat-validated precompressed gzip + ETag/304 from RAM!
+                if (opened->size >= kMinCachedBytes &&
+                    opened->size <= kMaxFileBytes &&
+                    StaticDistCache::is_compressible_ext(name)) {
+                    if (auto asset = cache->get_or_refresh(name, *opened)) {
+                        if (const auto inm = req.header("if-none-match"); inm && *inm == asset->etag) {
+                            Response r;
+                            r.status = 304;
+                            r.set_header("ETag", asset->etag);
+                            if (cc) r.set_header("Cache-Control", *cc);
+                            r.allow_dynamic_gzip = false;
+                            return r;
+                        }
+                        const auto ae = req.header("accept-encoding");
+                        const bool want_gz = !asset->gzip.empty() && ae && ae->find("gzip") != std::string_view::npos;
+                        Response r;
+                        r.set_content_type(asset->mime);
+                        r.set_header("ETag", asset->etag);
+                        if (cc) r.set_header("Cache-Control", *cc);
+                        if (want_gz) {
+                            r.set_header("Content-Encoding", "gzip");
+                            r.set_header("Vary", "Accept-Encoding");
+                            r.shared_body = asset->gzip;
+                        } else {
+                            if (!asset->gzip.empty()) r.set_header("Vary", "Accept-Encoding");
+                            r.shared_body = asset->raw;
+                        }
+                        r.lifetime_guard = std::move(asset);
+                        r.allow_dynamic_gzip = false;
+                        return r;
+                    }
+                }
+
                 Response r;
                 r.set_content_type(guess_static_mime(rel_path));
-                if (explicit_cache) r.set_header("Cache-Control", *explicit_cache);
-                else if (rel_path.starts_with("assets/favicon/")) r.set_header("Cache-Control", "public, max-age=86400");
-                else if (rel_path.starts_with("assets/")) r.set_header("Cache-Control", "public, max-age=31536000, immutable");
+                if (cc) r.set_header("Cache-Control", *cc);
                 r.sendfile_length = opened->size;
                 r.sendfile_fd = opened->file.release();
                 return r;
             };
             if (ascii_iequals(req.path, "/favicon.ico")) {
                 for (std::string_view cand : {"favicon.ico", "assets/favicon/favicon.ico", "public/favicon.ico"}) {
-                    if (auto r = serve_rel(cand, "public, max-age=86400")) return std::move(*r);
+                    if (auto r = serve(cand, "public, max-age=86400")) return std::move(*r);
                 }
                 return Response::text("Not found.", 404);
             }
             const std::string_view path = req.path;
             const auto rel = path.empty() || path == "/" ? std::string_view("index.html") : path.substr(1);
-            if (auto r = serve_rel(rel, std::nullopt)) return std::move(*r);
+            if (auto r = serve(rel, std::nullopt)) return std::move(*r);
             return Response::text("Not found.", 404);
         });
     }
@@ -2776,12 +2932,14 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
             std::uint64_t local_conn_seq = 1;
             const std::uint64_t reactor_id_prefix = static_cast<std::uint64_t>(wi) << 48;
 
-            // O(1) flat direct-indexed FD table + dense active list + per-reactor ConnState freelist
-            constexpr int kFlatLimit = 65536;
+            // O(1) 2-level paged direct-indexed FD table (up to 1,048,576 FDs with zero hash-map cliff) + ConnState freelist
+            constexpr std::size_t kPageBits = 12;
+            constexpr std::size_t kPageSize = 1u << kPageBits;
+            constexpr std::size_t kMaxPages = 256;
             constexpr std::size_t kMaxConnFreePool = 256;
             constexpr std::size_t kMaxH2FreePool = 16;
             struct FlatConnTable {
-                std::vector<std::unique_ptr<ConnState>> flat;
+                std::vector<std::unique_ptr<std::array<std::unique_ptr<ConnState>, kPageSize>>> pages;
                 std::unordered_map<int, std::unique_ptr<ConnState>> overflow;
                 std::vector<int> active_fds;
                 std::vector<std::unique_ptr<ConnState>> free_pool;
@@ -2807,8 +2965,14 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 }
 
                 ConnState* find(int fd) noexcept {
-                    if (fd >= 0 && static_cast<std::size_t>(fd) < flat.size()) return flat[static_cast<std::size_t>(fd)].get();
-                    if (fd >= kFlatLimit) {
+                    if (fd < 0) return nullptr;
+                    const std::size_t ufd = static_cast<std::size_t>(fd);
+                    const std::size_t pi = ufd >> kPageBits;
+                    if (pi < pages.size()) {
+                        const auto& pg = pages[pi];
+                        return pg ? (*pg)[ufd & (kPageSize - 1)].get() : nullptr;
+                    }
+                    if (pi >= kMaxPages) {
                         auto it = overflow.find(fd);
                         return (it != overflow.end()) ? it->second.get() : nullptr;
                     }
@@ -2819,12 +2983,16 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     int fd = ptr->fd;
                     ptr->active_idx = active_fds.size();
                     active_fds.push_back(fd);
-                    if (fd >= 0 && fd < kFlatLimit) {
-                        if (static_cast<std::size_t>(fd) >= flat.size()) {
-                            flat.resize(static_cast<std::size_t>(fd) + 256);
+                    if (fd >= 0) {
+                        const std::size_t ufd = static_cast<std::size_t>(fd);
+                        const std::size_t pi = ufd >> kPageBits;
+                        if (pi < kMaxPages) {
+                            if (pi >= pages.size()) pages.resize(pi + 1);
+                            if (!pages[pi]) pages[pi] = std::make_unique<std::array<std::unique_ptr<ConnState>, kPageSize>>();
+                            auto& slot = (*pages[pi])[ufd & (kPageSize - 1)];
+                            slot = std::move(ptr);
+                            return *slot;
                         }
-                        flat[static_cast<std::size_t>(fd)] = std::move(ptr);
-                        return *flat[static_cast<std::size_t>(fd)];
                     }
                     auto [it, _] = overflow.emplace(fd, std::move(ptr));
                     return *it->second;
@@ -2843,11 +3011,15 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         }
                     }
                     std::unique_ptr<ConnState> recycled;
-                    if (fd >= 0 && static_cast<std::size_t>(fd) < flat.size()) {
-                        recycled = std::move(flat[static_cast<std::size_t>(fd)]);
-                    } else if (auto it = overflow.find(fd); it != overflow.end()) {
-                        recycled = std::move(it->second);
-                        overflow.erase(it);
+                    if (fd >= 0) {
+                        const std::size_t ufd = static_cast<std::size_t>(fd);
+                        const std::size_t pi = ufd >> kPageBits;
+                        if (pi < pages.size() && pages[pi]) {
+                            recycled = std::move((*pages[pi])[ufd & (kPageSize - 1)]);
+                        } else if (auto it = overflow.find(fd); it != overflow.end()) {
+                            recycled = std::move(it->second);
+                            overflow.erase(it);
+                        }
                     }
                     if (recycled) {
                         if (recycled->h2 && h2_free_pool.size() < kMaxH2FreePool) {
@@ -2919,6 +3091,13 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         cs.last_activity_ns = now_ns;
                         cs.tls_tx_sent += static_cast<std::size_t>(n);
                     } else if (wb) {
+                        // Amortized O(1) dead-prefix compaction prevents unbounded multi-GB growth under sustained backpressure!
+                        if (cs.tls_tx_sent >= 32768 && cs.tls_tx_sent * 2 >= cs.tls_tx_buf.size()) {
+                            const std::size_t rem = cs.tls_tx_buf.size() - cs.tls_tx_sent;
+                            std::memmove(cs.tls_tx_buf.data(), cs.tls_tx_buf.data() + cs.tls_tx_sent, rem);
+                            cs.tls_tx_buf.resize(rem);
+                            cs.tls_tx_sent = 0;
+                        }
                         return 0;
                     } else {
                         return -1;
@@ -4342,13 +4521,13 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     }
                 }
 
-                int poll_ms = static_cast<int>(std::clamp<std::int64_t>(sweep_interval_ns / 1'000'000LL, 10, 200));
+                std::int64_t poll_wait_ns = std::clamp<std::int64_t>(sweep_interval_ns, 10'000'000LL, 200'000'000LL);
                 if (!paced_heap.empty()) {
-                    std::int64_t rem_ms = (paced_heap.top().due_ns - now_ns + 999'999LL) / 1'000'000LL;
-                    poll_ms = static_cast<int>(std::clamp<std::int64_t>(rem_ms, 1, poll_ms));
+                    const std::int64_t rem_ns = paced_heap.top().due_ns - now_ns;
+                    poll_wait_ns = std::clamp<std::int64_t>(rem_ns, 50'000LL, poll_wait_ns);
                 }
 
-                std::size_t nev = wctx.poller.wait(evs, poll_ms);
+                std::size_t nev = wctx.poller.wait_ns(evs, poll_wait_ns);
                 now_ns = monotonic_ns();
                 if (nev == 0) continue;
 
@@ -4531,6 +4710,9 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                                 }
                                 if (cs.in_consumed == cs.in_buf.size()) {
                                     cs.in_buf.clear();
+                                    cs.in_consumed = 0;
+                                } else if (cs.in_consumed >= 32768 && cs.in_consumed * 2 >= cs.in_buf.size()) {
+                                    cs.in_buf.erase(0, cs.in_consumed);
                                     cs.in_consumed = 0;
                                 }
                                 if (fatal_ws || !cs.ws_conn->is_open()) {
@@ -4878,26 +5060,44 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 ConnGcraLease gcra_lease{};
                 http3::ServerConnection conn;
                 FlatCancelMap<std::uint64_t> in_flight_cancels;
+                std::size_t peers_idx = std::numeric_limits<std::size_t>::max();
+                std::size_t responding_idx = std::numeric_limits<std::size_t>::max();
+                std::int64_t scheduled_deadline_ns = 0;
+                std::uint64_t peer_id = 0;
+                bool alive = true;
 
                 H3PeerState(const quic::QuicConnectionConfig& qcfg,
                             quic::ConnectionId lscid,
                             quic::ConnectionId odcid,
                             quic::ConnectionId pscid,
                             const sys::UdpEndpoint& ep,
-                            std::int64_t now_ns)
+                            std::int64_t now_ns,
+                            std::uint64_t pid)
                     : local_scid(lscid),
                       orig_dcid(odcid),
                       peer_ep(ep),
                       remote_ip(ep.to_ip_string()),
                       is_loopback(ep.is_loopback),
-                      conn(qcfg, lscid, odcid, pscid, now_ns) {
+                      conn(qcfg, lscid, odcid, pscid, now_ns),
+                      peer_id(pid) {
                     gcra_lease.ip_hash = static_cast<std::uint64_t>(TransparentStrHash{}(remote_ip));
                 }
             };
 
+            struct H3TimerEntry {
+                std::int64_t deadline_ns = 0;
+                std::uint64_t peer_id = 0;
+                std::weak_ptr<H3PeerState> peer;
+                bool operator>(const H3TimerEntry& o) const noexcept { return deadline_ns > o.deadline_ns; }
+            };
+
             FlatCidMap<std::shared_ptr<H3PeerState>> by_cid{128};
             std::vector<std::shared_ptr<H3PeerState>> peers;
+            std::vector<H3PeerState*> responding_peers;
+            std::priority_queue<H3TimerEntry, std::vector<H3TimerEntry>, std::greater<H3TimerEntry>> timer_heap;
+            std::uint64_t next_peer_id = 1;
             peers.reserve(64);
+            responding_peers.reserve(64);
 
             h3_ctx->poller.add_or_modify(impl_->udp_fd, 1, true, false);
             std::array<sys::EventPoller::Event, 8> evs{};
@@ -4909,6 +5109,52 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
 
             std::vector<std::array<std::uint8_t, quic::MaxUdpDatagramBytes>> tx_storage(kBatch);
             std::array<sys::UdpTxDatagram, kBatch> tx_batch{};
+            std::size_t tx_queued = 0;
+
+            auto flush_tx_batch = [&]() {
+                if (tx_queued == 0) return;
+                bool wb = false;
+#if defined(__linux__)
+                const std::size_t sent_cnt = sys::udp_send_segmented_batch(
+                    impl_->udp_fd, std::span<const sys::UdpTxDatagram>(tx_batch.data(), tx_queued), wb);
+#else
+                const std::size_t sent_cnt = sys::udp_send_batch(
+                    impl_->udp_fd, std::span<const sys::UdpTxDatagram>(tx_batch.data(), tx_queued), wb);
+#endif
+                if (sent_cnt > 0) impl_->server_stats.add(ServerStat::H3PacketsOut, sent_cnt);
+                tx_queued = 0;
+            };
+
+            auto sync_responding_membership = [&](H3PeerState& peer) {
+                const bool need = peer.alive && !peer.conn.is_closed() &&
+                    (peer.conn.has_responding_streams() || peer.conn.wants_file_window_poll());
+                if (need) {
+                    if (peer.responding_idx == std::numeric_limits<std::size_t>::max()) {
+                        peer.responding_idx = responding_peers.size();
+                        responding_peers.push_back(&peer);
+                    }
+                } else if (peer.responding_idx != std::numeric_limits<std::size_t>::max()) {
+                    const std::size_t ridx = peer.responding_idx;
+                    H3PeerState* last = responding_peers.back();
+                    responding_peers[ridx] = last;
+                    responding_peers.pop_back();
+                    if (last != &peer) last->responding_idx = ridx;
+                    peer.responding_idx = std::numeric_limits<std::size_t>::max();
+                }
+            };
+
+            auto schedule_peer_timer = [&](const std::shared_ptr<H3PeerState>& peer) {
+                if (!peer || !peer->alive || peer->conn.is_closed()) return;
+                const std::int64_t dl = peer->conn.next_deadline_ns();
+                if (dl <= 0) {
+                    peer->scheduled_deadline_ns = 0;
+                    return;
+                }
+                if (dl != peer->scheduled_deadline_ns) {
+                    peer->scheduled_deadline_ns = dl;
+                    timer_heap.push(H3TimerEntry{dl, peer->peer_id, peer});
+                }
+            };
 
             auto make_file_reader = [&](const H3PeerState& peer) {
                 const quic::ConnectionId cid = peer.local_scid;
@@ -4938,39 +5184,35 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 };
             };
 
-            auto flush_peer = [&](H3PeerState& peer, std::int64_t now_ns) {
+            auto flush_peer = [&](H3PeerState& peer, std::int64_t now_ns, bool immediate_send = false) {
                 const auto read_file = make_file_reader(peer);
                 for (unsigned burst = 0; burst < 4; ++burst) {
-                    std::size_t queued = 0;
+                    bool hit_backpressure = false;
                     const auto sink = [&](std::span<const std::uint8_t> dg) -> bool {
-                        if (queued >= kBatch || dg.size() > tx_storage[queued].size()) return false;
-                        std::memcpy(tx_storage[queued].data(), dg.data(), dg.size());
-                        tx_batch[queued] = sys::UdpTxDatagram{tx_storage[queued].data(), dg.size(), peer.peer_ep};
-                        ++queued;
+                        if (tx_queued >= kBatch) {
+                            flush_tx_batch();
+                        }
+                        if (tx_queued >= kBatch || dg.size() > tx_storage[tx_queued].size()) {
+                            hit_backpressure = true;
+                            return false;
+                        }
+                        std::memcpy(tx_storage[tx_queued].data(), dg.data(), dg.size());
+                        tx_batch[tx_queued] = sys::UdpTxDatagram{tx_storage[tx_queued].data(), dg.size(), peer.peer_ep};
+                        ++tx_queued;
                         return true;
                     };
                     // Zero-allocation FunctionRef consumes the stack lambdas synchronously.
                     const std::size_t n = peer.conn.poll_transmit(now_ns, sink, kBatch, read_file);
-                    if (queued > 0) {
-                        bool wb = false;
-#if defined(__linux__)
-                        const std::size_t sent_cnt = sys::udp_send_segmented_batch(
-                            impl_->udp_fd, std::span<const sys::UdpTxDatagram>(tx_batch.data(), queued), wb);
-#else
-                        const std::size_t sent_cnt = sys::udp_send_batch(
-                            impl_->udp_fd, std::span<const sys::UdpTxDatagram>(tx_batch.data(), queued), wb);
-#endif
-                        if (sent_cnt > 0) impl_->server_stats.add(ServerStat::H3PacketsOut, sent_cnt);
-                        if (sent_cnt < queued || wb) break;
-                    }
-                    if (n < kBatch && !peer.conn.wants_file_window_poll()) break;
+                    if (hit_backpressure || (n < kBatch && !peer.conn.wants_file_window_poll())) break;
                 }
+                if (immediate_send) flush_tx_batch();
                 if (const auto done = peer.conn.take_streams_completed_delta(); done > 0) {
                     impl_->server_stats.add(ServerStat::H3Streams, done);
                 }
                 if (const auto grows = peer.conn.take_bdp_window_grows(); grows > 0) {
                     impl_->server_stats.add(ServerStat::H3BdpGrows, grows);
                 }
+                sync_responding_membership(peer);
             };
 
             auto offload_h3_stream = [&](H3PeerState& peer, std::uint64_t stream_id, Request& req,
@@ -5127,11 +5369,23 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
             };
 
             auto erase_peer = [&](const std::shared_ptr<H3PeerState>& peer) {
+                if (!peer || !peer->alive) return;
+                peer->alive = false;
+                sync_responding_membership(*peer);
                 peer->in_flight_cancels.cancel_all();
                 by_cid.erase(peer->local_scid);
                 if (auto* found = by_cid.find(peer->orig_dcid); found && found->get() == peer.get()) {
                     by_cid.erase(peer->orig_dcid);
                 }
+                const std::size_t pidx = peer->peers_idx;
+                if (pidx < peers.size() && peers[pidx].get() == peer.get()) {
+                    if (pidx + 1 < peers.size()) {
+                        peers[pidx] = std::move(peers.back());
+                        peers[pidx]->peers_idx = pidx;
+                    }
+                    peers.pop_back();
+                }
+                peer->peers_idx = std::numeric_limits<std::size_t>::max();
             };
 
             std::int64_t last_pressure_push_ns = monotonic_ns();
@@ -5147,31 +5401,37 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             if (item.resp.sendfile_fd >= 0) sys::close_fd(item.resp.sendfile_fd);
                             return;
                         }
-                        auto& peer = **found;
-                        peer.in_flight_cancels.erase(item.stream_id);
-                        (void)peer.conn.complete(item.stream_id, std::move(item.resp),
-                                                 http3::ResponseMeta{item.trace_id, impl_->alt_svc_header});
-                        flush_peer(peer, now_ns);
+                        auto peer = *found;
+                        peer->in_flight_cancels.erase(item.stream_id);
+                        (void)peer->conn.complete(item.stream_id, std::move(item.resp),
+                                                  http3::ResponseMeta{item.trace_id, impl_->alt_svc_header});
+                        flush_peer(*peer, now_ns);
+                        if (peer->conn.is_closed()) erase_peer(peer);
+                        else schedule_peer_timer(peer);
                     });
+                    flush_tx_batch();
                 }
                 if (h3_ctx->completed_file_reads.has_ready()) {
-                    std::array<H3PeerState*, Impl::H2FileReadCap> ready_peers{};
+                    std::array<std::shared_ptr<H3PeerState>, Impl::H2FileReadCap> ready_peers{};
                     std::size_t ready_cnt = 0;
                     h3_ctx->completed_file_reads.try_drain([&](CompletedH3FileRead& item) {
                         auto* found = by_cid.find(item.cid);
                         if (!found) return;
-                        auto& peer = **found;
-                        if (peer.conn.complete_file_read(item.stream_id, item.read)) {
+                        auto& peer = *found;
+                        if (peer->conn.complete_file_read(item.stream_id, item.read)) {
                             bool seen = false;
                             for (std::size_t k = 0; k < ready_cnt; ++k) {
-                                if (ready_peers[k] == &peer) { seen = true; break; }
+                                if (ready_peers[k].get() == peer.get()) { seen = true; break; }
                             }
-                            if (!seen && ready_cnt < ready_peers.size()) ready_peers[ready_cnt++] = &peer;
+                            if (!seen && ready_cnt < ready_peers.size()) ready_peers[ready_cnt++] = peer;
                         }
                     });
                     for (std::size_t k = 0; k < ready_cnt; ++k) {
                         flush_peer(*ready_peers[k], now_ns);
+                        if (ready_peers[k]->conn.is_closed()) erase_peer(ready_peers[k]);
+                        else schedule_peer_timer(ready_peers[k]);
                     }
+                    flush_tx_batch();
                 }
 
                 // 2. Receive incoming UDP datagrams in batches (recvmmsg on Linux, nonblocking batch on macOS)
@@ -5180,11 +5440,11 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     const std::size_t cnt = sys::udp_recv_batch(impl_->udp_fd, rx_ptrs, 2048, rx_meta, would_block);
                     if (cnt == 0) break;
                     now_ns = monotonic_ns();
-                    std::array<H3PeerState*, kBatch> dirty_peers{};
+                    std::array<std::shared_ptr<H3PeerState>, kBatch> dirty_peers{};
                     std::size_t dirty_cnt = 0;
-                    auto mark_dirty = [&](H3PeerState* p) {
+                    auto mark_dirty = [&](const std::shared_ptr<H3PeerState>& p) {
                         for (std::size_t di = 0; di < dirty_cnt; ++di) {
-                            if (dirty_peers[di] == p) return;
+                            if (dirty_peers[di].get() == p.get()) return;
                         }
                         if (dirty_cnt < kBatch) dirty_peers[dirty_cnt++] = p;
                     };
@@ -5209,7 +5469,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                                     peer->gcra_lease = ConnGcraLease{};
                                     peer->gcra_lease.ip_hash = static_cast<std::uint64_t>(TransparentStrHash{}(peer->remote_ip));
                                 }
-                                mark_dirty(peer.get());
+                                mark_dirty(peer);
                             }
                             continue;
                         }
@@ -5246,7 +5506,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             qcfg.max_concurrent_bidi_streams = impl_->cfg.h2_max_concurrent_streams;
                             qcfg.adaptive_transport = impl_->cfg.adaptive_transport;
 
-                            auto peer = std::make_shared<H3PeerState>(qcfg, lscid, hdr.dcid, hdr.scid, from_ep, now_ns);
+                            auto peer = std::make_shared<H3PeerState>(qcfg, lscid, hdr.dcid, hdr.scid, from_ep, now_ns, next_peer_id++);
                             peer->conn.set_alt_svc(impl_->alt_svc_header);
                             peer->conn.apply_pressure(impl_->current_pressure());
 
@@ -5258,71 +5518,120 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                                 if (!(hdr.dcid == lscid) && !by_cid.contains(hdr.dcid)) {
                                     by_cid.emplace(hdr.dcid, peer);
                                 }
+                                peer->peers_idx = peers.size();
                                 peers.push_back(peer);
                                 impl_->server_stats.add(ServerStat::H3Connections);
-                                mark_dirty(peer.get());
+                                mark_dirty(peer);
                             }
                         }
                     }
+                    // Cross-peer TX batch coalescing across all dirty peers!
                     for (std::size_t di = 0; di < dirty_cnt; ++di) {
-                        flush_peer(*dirty_peers[di], now_ns);
+                        auto& p = dirty_peers[di];
+                        flush_peer(*p, now_ns);
+                        if (p->conn.is_closed()) erase_peer(p);
+                        else schedule_peer_timer(p);
                     }
+                    flush_tx_batch();
                     if (would_block || cnt < kBatch) break;
                 }
 
-                // 3. Drive timers, pressure feedback, and reap closed connections
+                // 3. Drive O(log P) min-heap timers, active responding peers, and 100ms pressure feedback
                 now_ns = monotonic_ns();
                 const bool push_pressure = (now_ns - last_pressure_push_ns) >= 100'000'000LL;
-                ServerPressureLevel cur_pressure = impl_->current_pressure();
                 if (push_pressure) {
                     last_pressure_push_ns = now_ns;
-                    cur_pressure = impl_->evaluate_pressure(now_ns);
+                    const ServerPressureLevel cur_pressure = impl_->evaluate_pressure(now_ns);
+                    for (std::size_t i = 0; i < peers.size(); ++i) {
+                        peers[i]->conn.apply_pressure(cur_pressure);
+                    }
+                }
+
+                // Pump ONLY peers with actively responding streams or file-window polling (O(active_responding))
+                if (!responding_peers.empty()) {
+                    for (std::size_t ri = responding_peers.size(); ri-- > 0;) {
+                        if (ri >= responding_peers.size()) continue;
+                        H3PeerState* raw_peer = responding_peers[ri];
+                        if (!raw_peer->alive) continue;
+                        const std::size_t pidx = raw_peer->peers_idx;
+                        if (pidx >= peers.size()) continue;
+                        auto peer = peers[pidx];
+                        flush_peer(*peer, now_ns);
+                        if (peer->conn.is_closed()) erase_peer(peer);
+                        else schedule_peer_timer(peer);
+                    }
+                    flush_tx_batch();
+                }
+
+                // Pop ONLY due timers from min-heap (O(due * log P), zero full-peer scan, zero same-tick spin!).
+                std::vector<std::shared_ptr<H3PeerState>> due_peers;
+                while (!timer_heap.empty()) {
+                    const auto& top = timer_heap.top();
+                    auto peer = top.peer.lock();
+                    if (!peer || !peer->alive || peer->peer_id != top.peer_id ||
+                        peer->scheduled_deadline_ns != top.deadline_ns) {
+                        timer_heap.pop();
+                        continue;
+                    }
+                    if (top.deadline_ns > now_ns) break;
+                    timer_heap.pop();
+                    peer->scheduled_deadline_ns = 0;
+                    due_peers.push_back(std::move(peer));
+                }
+                for (auto& peer : due_peers) {
+                    if (!peer->alive) continue;
+                    peer->conn.on_timeout(now_ns, make_file_reader(*peer));
+                    flush_peer(*peer, now_ns);
+                    if (peer->conn.is_closed()) {
+                        erase_peer(peer);
+                    } else {
+                        schedule_peer_timer(peer);
+                    }
+                }
+                flush_tx_batch();
+
+                // Periodic heap compaction if stale lazy entries grew > 4x active peers
+                if (timer_heap.size() > peers.size() * 4 + 64) {
+                    decltype(timer_heap) fresh;
+                    for (const auto& peer : peers) {
+                        if (peer && peer->alive && peer->scheduled_deadline_ns > 0) {
+                            fresh.push(H3TimerEntry{peer->scheduled_deadline_ns, peer->peer_id, peer});
+                        }
+                    }
+                    timer_heap.swap(fresh);
                 }
 
                 std::int64_t earliest_dl = 0;
-                for (std::size_t i = 0; i < peers.size();) {
-                    auto& peer = *peers[i];
-                    if (push_pressure) peer.conn.apply_pressure(cur_pressure);
-                    const std::int64_t dl = peer.conn.next_deadline_ns();
-                    bool mutated = false;
-                    if (dl > 0 && dl <= now_ns) {
-                        peer.conn.on_timeout(now_ns, make_file_reader(peer));
-                        flush_peer(peer, now_ns);
-                        mutated = true;
-                    } else if (peer.conn.has_responding_streams() || peer.conn.wants_file_window_poll()) {
-                        flush_peer(peer, now_ns);
-                        mutated = true;
-                    }
-                    if (peer.conn.is_closed()) {
-                        erase_peer(peers[i]);
-                        peers[i] = std::move(peers.back());
-                        peers.pop_back();
+                while (!timer_heap.empty()) {
+                    const auto& top = timer_heap.top();
+                    auto peer = top.peer.lock();
+                    if (!peer || !peer->alive || peer->peer_id != top.peer_id ||
+                        peer->scheduled_deadline_ns != top.deadline_ns) {
+                        timer_heap.pop();
                         continue;
                     }
-                    const std::int64_t next_dl = mutated ? peer.conn.next_deadline_ns() : dl;
-                    if (next_dl > 0 && (earliest_dl == 0 || next_dl < earliest_dl)) {
-                        earliest_dl = next_dl;
-                    }
-                    ++i;
+                    earliest_dl = top.deadline_ns;
+                    break;
                 }
 
-                int poll_ms = peers.empty() ? 200 : 25;
+                std::int64_t poll_wait_ns = peers.empty() ? 200'000'000LL : 25'000'000LL;
                 if (earliest_dl > 0) {
-                    const std::int64_t rem_ms = (earliest_dl - now_ns + 999'999LL) / 1'000'000LL;
-                    poll_ms = static_cast<int>(std::clamp<std::int64_t>(rem_ms, 1, poll_ms));
+                    const std::int64_t rem_ns = earliest_dl - now_ns;
+                    poll_wait_ns = std::clamp<std::int64_t>(rem_ns, 50'000LL, poll_wait_ns);
                 }
-                (void)h3_ctx->poller.wait(evs, poll_ms);
+                (void)h3_ctx->poller.wait_ns(evs, poll_wait_ns);
             }
 
             // Graceful HTTP/3 shutdown: send GOAWAY + CONNECTION_CLOSE(H3_NO_ERROR) and best-effort flush
             const std::int64_t stop_ns = monotonic_ns();
-            for (auto& peer : peers) {
+            while (!peers.empty()) {
+                auto peer = peers.back();
                 peer->conn.goaway();
                 peer->conn.quic().close(true, http3::h3_error::NoError, "shutdown");
-                flush_peer(*peer, stop_ns);
+                flush_peer(*peer, stop_ns, true);
                 erase_peer(peer);
             }
-            peers.clear();
+            responding_peers.clear();
             by_cid.clear();
             h3_ctx->completed.drain([](CompletedH3Resp& item) {
                 if (item.resp.sendfile_fd >= 0) sys::close_fd(item.resp.sendfile_fd);

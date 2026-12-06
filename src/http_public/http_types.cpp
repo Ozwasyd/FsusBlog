@@ -1492,8 +1492,9 @@ void Router::add_static_get(std::string_view exact_path, RouteHandler handler) {
     entry = Node::MethodEntry{true, std::move(handler), {RatePolicy::None, false, false, true}};
 }
 
-void Router::set_fallback(RouteHandler fallback_handler) {
+void Router::set_fallback(RouteHandler fallback_handler, RouteMetadata meta) {
     fallback_ = std::move(fallback_handler);
+    fallback_meta_ = meta;
 }
 
 Router::MatchResult Router::match(
@@ -1574,6 +1575,7 @@ Router::MatchResult Router::match(
                     while (q < end && *q == '/') ++q;
                 }
                 res.handler = &fallback_;
+                res.meta = fallback_meta_;
             }
             return res;
         }
@@ -1601,7 +1603,10 @@ Router::MatchResult Router::match(
             collect_allowed(present, res.allowed_methods);
             return res;
         }
-        if (fallback_ && (method == Method::Get || method == Method::Head)) res.handler = &fallback_;
+        if (fallback_ && (method == Method::Get || method == Method::Head)) {
+            res.handler = &fallback_;
+            res.meta = fallback_meta_;
+        }
         return res;
     }
 
@@ -1754,6 +1759,7 @@ Router::MatchResult Router::match(
     }
     if (fallback_ && (method == Method::Get || method == Method::Head)) {
         res.handler = &fallback_;
+        res.meta = fallback_meta_;
     }
     return res;
 }
@@ -1815,7 +1821,8 @@ bool Router::is_nonblocking_fast_path(Method method, std::string_view path) cons
         return -1;
     };
 
-    return dfs(dfs, root_->trie_root, 0) == 1;
+    const int r = dfs(dfs, root_->trie_root, 0);
+    return (r == 1) || (r < 0 && fallback_ && fallback_meta_.nonblocking_fast_path);
 }
 
 const WebSocketHandler* Router::match_websocket(std::string_view path, bool& out_admin_only) const noexcept {

@@ -186,31 +186,151 @@ int main(int argc, char** argv) {
         pipe_cfg.web_dist_dir = caps.web_dist_dir;
         pipe_cfg.pre_route_shield_into = &server::evaluate_v1_waf_shield_into;
         struct TrafficObserverState {
-            struct RegionRule { IpCidrTable table; std::size_t region_idx = 0; };
+            struct Interval {
+                std::uint32_t lo = 0;
+                std::uint32_t hi = 0;
+                std::uint32_t region_idx = 0;
+            };
+            struct BucketSlice {
+                std::uint32_t begin = 0;
+                std::uint32_t end = 0;
+            };
             server::ServerRuntimeContext* runtime = nullptr;
-            std::vector<RegionRule> region_rules;
+            std::vector<Interval> intervals;
+            // O(1) /16 L1 table: bit 31 clear => direct region_idx (0 = unknown);
+            // bit 31 set => index into l1_slices for a small sub-slice binary search.
+            std::vector<std::uint32_t> l1_direct;
+            std::vector<BucketSlice> l1_slices;
+
+            [[nodiscard]] std::size_t lookup_v4(std::uint32_t ip) const noexcept {
+                if (l1_direct.empty()) return 0;
+                const std::uint32_t entry = l1_direct[ip >> 16];
+                if ((entry & 0x80000000u) == 0u) [[likely]] return entry;
+                const auto slice = l1_slices[entry & 0x7FFFFFFFu];
+                std::size_t lo = slice.begin;
+                std::size_t hi = slice.end;
+                while (lo < hi) {
+                    const std::size_t mid = lo + ((hi - lo) >> 1);
+                    if (intervals[mid].lo <= ip) lo = mid + 1;
+                    else hi = mid;
+                }
+                if (lo == slice.begin) return 0;
+                const auto& iv = intervals[lo - 1];
+                return (ip <= iv.hi) ? iv.region_idx : 0;
+            }
         };
-        TrafficObserverState traffic_observer{&runtime, {}};
+        TrafficObserverState traffic_observer{&runtime, {}, {}, {}};
         if (caps.site_traffic_collect || caps.site_traffic) {
             if (!caps.traffic_regions_path.empty() && sys::stat_path(caps.traffic_regions_path).exists) {
+                struct RawCidr {
+                    std::uint32_t lo = 0;
+                    std::uint32_t hi = 0;
+                    std::uint32_t region_idx = 0;
+                };
                 std::ifstream rf(caps.traffic_regions_path);
-                std::unordered_map<std::string, std::vector<std::string>> by_code;
+                std::unordered_map<std::string, std::uint32_t> region_ids;
+                std::vector<RawCidr> raw_cidrs;
                 std::string line;
                 while (std::getline(rf, line)) {
                     if (line.empty() || line[0] == '#') continue;
                     auto comma = line.find(',');
                     if (comma == std::string::npos) continue;
-                    std::string cidr = line.substr(0, comma);
+                    std::string_view cidr_sv(line.data(), comma);
                     std::string code = line.substr(comma + 1);
                     while (!code.empty() && (code.back() == '\r' || code.back() == ' ')) code.pop_back();
-                    if (!cidr.empty() && !code.empty()) by_code[code].push_back(std::move(cidr));
+                    if (cidr_sv.empty() || code.empty()) continue;
+                    auto slash = cidr_sv.find('/');
+                    std::string_view ip_part = (slash == std::string_view::npos) ? cidr_sv : cidr_sv.substr(0, slash);
+                    int prefix = 32;
+                    if (slash != std::string_view::npos) {
+                        auto psv = cidr_sv.substr(slash + 1);
+                        auto [p, ec] = std::from_chars(psv.data(), psv.data() + psv.size(), prefix);
+                        if (ec != std::errc{} || p != psv.data() + psv.size() || prefix < 0 || prefix > 32) continue;
+                    }
+                    auto ip = IpCidrTable::parse_ipv4(ip_part);
+                    if (!ip) continue;
+                    auto [it, inserted] = region_ids.emplace(code, 0u);
+                    if (inserted) {
+                        it->second = static_cast<std::uint32_t>(
+                            runtime.traffic_agg ? runtime.traffic_agg->register_region(code) : 0u);
+                    }
+                    const std::uint32_t mask = (prefix == 0) ? 0u : (~0u << (32 - prefix));
+                    const std::uint32_t lo = *ip & mask;
+                    const std::uint32_t hi = lo | (~mask);
+                    raw_cidrs.push_back(RawCidr{lo, hi, it->second});
                 }
-                for (const auto& [code, cidrs] : by_code) {
-                    TrafficObserverState::RegionRule rr;
-                    rr.region_idx = runtime.traffic_agg ? runtime.traffic_agg->register_region(code) : 0;
-                    for (const auto& c : cidrs) (void)rr.table.add_cidr_v4(c);
-                    rr.table.finalize();
-                    traffic_observer.region_rules.push_back(std::move(rr));
+                if (!raw_cidrs.empty()) {
+                    // Build disjoint longest-prefix-first interval table in O(N log N).
+                    std::sort(raw_cidrs.begin(), raw_cidrs.end(), [](const RawCidr& a, const RawCidr& b) {
+                        return a.lo < b.lo || (a.lo == b.lo && a.hi < b.hi);
+                    });
+                    std::vector<std::uint64_t> pts;
+                    pts.reserve(raw_cidrs.size() * 2);
+                    for (const auto& rc : raw_cidrs) {
+                        pts.push_back(rc.lo);
+                        pts.push_back(static_cast<std::uint64_t>(rc.hi) + 1ULL);
+                    }
+                    std::sort(pts.begin(), pts.end());
+                    pts.erase(std::unique(pts.begin(), pts.end()), pts.end());
+
+                    struct ActiveEntry {
+                        std::uint32_t span = 0;
+                        std::uint32_t hi = 0;
+                        std::uint32_t region_idx = 0;
+                        bool operator>(const ActiveEntry& o) const noexcept { return span > o.span; }
+                    };
+                    std::priority_queue<ActiveEntry, std::vector<ActiveEntry>, std::greater<ActiveEntry>> active;
+                    std::size_t ri = 0;
+                    for (std::size_t pi = 0; pi + 1 < pts.size(); ++pi) {
+                        const std::uint64_t seg_lo = pts[pi];
+                        const std::uint64_t seg_hi = pts[pi + 1] - 1ULL;
+                        while (ri < raw_cidrs.size() && raw_cidrs[ri].lo == seg_lo) {
+                            const auto& rc = raw_cidrs[ri++];
+                            active.push(ActiveEntry{rc.hi - rc.lo, rc.hi, rc.region_idx});
+                        }
+                        while (!active.empty() && active.top().hi < seg_lo) active.pop();
+                        if (active.empty()) continue;
+                        const std::uint32_t reg = active.top().region_idx;
+                        if (!traffic_observer.intervals.empty() &&
+                            traffic_observer.intervals.back().region_idx == reg &&
+                            static_cast<std::uint64_t>(traffic_observer.intervals.back().hi) + 1ULL == seg_lo) {
+                            traffic_observer.intervals.back().hi = static_cast<std::uint32_t>(seg_hi);
+                        } else {
+                            traffic_observer.intervals.push_back(TrafficObserverState::Interval{
+                                static_cast<std::uint32_t>(seg_lo), static_cast<std::uint32_t>(seg_hi), reg});
+                        }
+                    }
+
+                    // Populate 65,536-entry /16 L1 lookup table in O(65536 + intervals).
+                    constexpr std::uint32_t kEmptyBucket = 0xFFFFFFFFu;
+                    std::vector<TrafficObserverState::BucketSlice> bucket_slices(
+                        65536, TrafficObserverState::BucketSlice{kEmptyBucket, 0});
+                    for (std::uint32_t idx = 0; idx < traffic_observer.intervals.size(); ++idx) {
+                        const auto& iv = traffic_observer.intervals[idx];
+                        const std::uint32_t b_lo = iv.lo >> 16;
+                        const std::uint32_t b_hi = iv.hi >> 16;
+                        for (std::uint32_t b = b_lo; b <= b_hi; ++b) {
+                            if (bucket_slices[b].begin == kEmptyBucket) bucket_slices[b].begin = idx;
+                            bucket_slices[b].end = idx + 1;
+                        }
+                    }
+                    traffic_observer.l1_direct.assign(65536, 0u);
+                    for (std::uint32_t b = 0; b < 65536; ++b) {
+                        const auto sl = bucket_slices[b];
+                        if (sl.begin == kEmptyBucket) continue;
+                        if (sl.end - sl.begin == 1u) {
+                            const auto& iv = traffic_observer.intervals[sl.begin];
+                            const std::uint32_t b_lo = b << 16;
+                            const std::uint32_t b_hi = b_lo | 0xFFFFu;
+                            if (iv.lo <= b_lo && iv.hi >= b_hi && (iv.region_idx & 0x80000000u) == 0u) {
+                                traffic_observer.l1_direct[b] = iv.region_idx;
+                                continue;
+                            }
+                        }
+                        const std::uint32_t slice_idx = static_cast<std::uint32_t>(traffic_observer.l1_slices.size());
+                        traffic_observer.l1_slices.push_back(sl);
+                        traffic_observer.l1_direct[b] = 0x80000000u | slice_idx;
+                    }
                 }
             }
             pipe_cfg.observe_traffic_ctx = &traffic_observer;
@@ -229,14 +349,9 @@ int main(int argc, char** argv) {
                     return;
                 }
                 std::size_t region_idx = 0; // Slot 0 = "unknown" (zero allocs, zero locks!)
-                if (!st->region_rules.empty()) {
+                if (!st->l1_direct.empty()) {
                     if (auto ip4 = IpCidrTable::parse_ipv4(req.remote_ip)) {
-                        for (const auto& rr : st->region_rules) {
-                            if (rr.table.contains_v4(*ip4)) {
-                                region_idx = rr.region_idx;
-                                break;
-                            }
-                        }
+                        region_idx = st->lookup_v4(*ip4);
                     }
                 }
                 st->runtime->traffic_agg->record_hit_indexed(region_idx);

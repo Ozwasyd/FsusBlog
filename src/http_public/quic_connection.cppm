@@ -191,7 +191,7 @@ private:
             if (head > 0 && head == buf.size()) {
                 buf.clear();
                 head = 0;
-            } else if (head >= 8192 && buf.size() + data.size() > buf.capacity()) {
+            } else if (head >= 8192 && head * 2 >= buf.size()) {
                 const std::size_t rem = buf.size() - head;
                 std::memmove(buf.data(), buf.data() + head, rem);
                 buf.resize(rem);
@@ -241,6 +241,108 @@ private:
         SmallList<SentStreamChunk, 2> stream_chunks;
     };
 
+    // O(1) PN-indexed circular ring buffer for unacknowledged SentPackets (RFC 9002).
+    // Supports direct PN lookup, O(1) erase/pop_front, and strictly O(newly_acked) ACK range walks.
+    struct SentPacketRing {
+        std::vector<SentPacket> slots;
+        std::vector<std::uint8_t> live;
+        std::uint64_t head_pn = 0;
+        std::uint64_t tail_pn = 0; // exclusive upper bound
+        std::size_t live_count = 0;
+
+        [[nodiscard]] bool empty() const noexcept { return live_count == 0; }
+        [[nodiscard]] std::size_t size() const noexcept { return live_count; }
+
+        void clear() noexcept {
+            std::ranges::fill(live, std::uint8_t{0});
+            head_pn = 0;
+            tail_pn = 0;
+            live_count = 0;
+        }
+
+        void grow_to(std::size_t need) {
+            std::size_t cap = slots.empty() ? 64 : slots.size();
+            while (cap < need) cap <<= 1;
+            std::vector<SentPacket> ns(cap);
+            std::vector<std::uint8_t> nl(cap, 0);
+            const std::size_t old_mask = slots.empty() ? 0 : (slots.size() - 1);
+            const std::size_t new_mask = cap - 1;
+            for (std::uint64_t pn = head_pn; pn < tail_pn; ++pn) {
+                const std::size_t oi = static_cast<std::size_t>(pn) & old_mask;
+                if (live[oi]) {
+                    const std::size_t ni = static_cast<std::size_t>(pn) & new_mask;
+                    ns[ni] = std::move(slots[oi]);
+                    nl[ni] = 1;
+                }
+            }
+            slots = std::move(ns);
+            live = std::move(nl);
+        }
+
+        void push_back(SentPacket pkt) {
+            const std::uint64_t pn = pkt.pn;
+            if (live_count == 0) {
+                if (slots.empty()) grow_to(64);
+                head_pn = pn;
+                tail_pn = pn + 1;
+            } else {
+                const std::uint64_t span = (pn >= head_pn) ? (pn - head_pn + 1) : 1;
+                if (span > slots.size()) grow_to(static_cast<std::size_t>(span));
+                if (pn + 1 > tail_pn) tail_pn = pn + 1;
+            }
+            const std::size_t idx = static_cast<std::size_t>(pn) & (slots.size() - 1);
+            slots[idx] = std::move(pkt);
+            if (!live[idx]) {
+                live[idx] = 1;
+                ++live_count;
+            }
+        }
+
+        [[nodiscard]] SentPacket* find_live(std::uint64_t pn) noexcept {
+            if (live_count == 0 || pn < head_pn || pn >= tail_pn) return nullptr;
+            const std::size_t idx = static_cast<std::size_t>(pn) & (slots.size() - 1);
+            return live[idx] ? &slots[idx] : nullptr;
+        }
+
+        [[nodiscard]] const SentPacket* front_live() const noexcept {
+            if (live_count == 0) return nullptr;
+            const std::size_t idx = static_cast<std::size_t>(head_pn) & (slots.size() - 1);
+            return live[idx] ? &slots[idx] : nullptr;
+        }
+
+        void advance_head() noexcept {
+            if (live_count == 0) {
+                head_pn = tail_pn;
+                return;
+            }
+            const std::size_t mask = slots.size() - 1;
+            while (head_pn < tail_pn && !live[static_cast<std::size_t>(head_pn) & mask]) {
+                ++head_pn;
+            }
+        }
+
+        void erase_pn(std::uint64_t pn) noexcept {
+            if (live_count == 0 || pn < head_pn || pn >= tail_pn) return;
+            const std::size_t idx = static_cast<std::size_t>(pn) & (slots.size() - 1);
+            if (!live[idx]) return;
+            live[idx] = 0;
+            slots[idx].crypto_ranges.overflow.clear();
+            slots[idx].stream_chunks.overflow.clear();
+            --live_count;
+            if (pn == head_pn) advance_head();
+        }
+
+        template <typename Fn>
+        void for_each_live(Fn&& fn) const {
+            if (live_count == 0) return;
+            const std::size_t mask = slots.size() - 1;
+            for (std::uint64_t pn = head_pn; pn < tail_pn; ++pn) {
+                const std::size_t idx = static_cast<std::size_t>(pn) & mask;
+                if (live[idx]) fn(slots[idx]);
+            }
+        }
+    };
+
     struct SpaceState {
         std::uint64_t next_tx_pn = 0;
         std::optional<std::uint64_t> largest_rx_pn;
@@ -251,7 +353,9 @@ private:
         std::uint32_t ack_eliciting_rx = 0;
         std::int64_t ack_deadline_ns = 0;
 
-        std::deque<SentPacket> sent_packets;
+        SentPacketRing sent_packets;
+        std::size_t ack_eliciting_in_flight = 0;
+        std::int64_t last_ack_eliciting_sent_ns = 0;
         std::int64_t loss_time_ns = 0;
 
         // CRYPTO stream state
@@ -287,6 +391,7 @@ private:
         ByteQueue tx_buf; // Holds unacknowledged bytes from tx_ack_base_off onward
         std::uint64_t tx_ack_base_off = 0;
         std::uint64_t tx_next_off = 0;    // Next fresh stream offset to transmit
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> tx_acked_gaps; // Sorted disjoint [start, end) acked above tx_ack_base_off
         std::deque<ByteRange> tx_retransmit;
         std::uint64_t tx_max_data = 0;    // Peer's advertised stream send credit
         bool tx_fin_queued = false;
@@ -297,6 +402,9 @@ private:
         std::uint64_t tx_reset_error = 0;
         std::uint32_t in_flight_chunks = 0;
         bool peer_stopped_sending = false;
+        std::size_t slot_idx = 0;
+        std::size_t rr_pos = std::numeric_limits<std::size_t>::max();
+        std::size_t tx_ready_pos = std::numeric_limits<std::size_t>::max();
 
         void reset_for_reuse() noexcept {
             id = 0;
@@ -317,6 +425,7 @@ private:
             tx_buf.clear();
             tx_ack_base_off = 0;
             tx_next_off = 0;
+            tx_acked_gaps.clear();
             tx_retransmit.clear();
             tx_max_data = 0;
             tx_fin_queued = false;
@@ -327,6 +436,8 @@ private:
             tx_reset_error = 0;
             in_flight_chunks = 0;
             peer_stopped_sending = false;
+            rr_pos = std::numeric_limits<std::size_t>::max();
+            tx_ready_pos = std::numeric_limits<std::size_t>::max();
         }
     };
 
@@ -411,11 +522,13 @@ private:
     PacketKeys prev_rx_app_keys_{};
 
     std::array<SpaceState, NumSpaces> spaces_{};
-    // Flat zero-node-alloc pooled QUIC stream table (contiguous ID scan + pointer-stable deque storage).
+    // Flat zero-node-alloc pooled QUIC stream table (contiguous ID scan <=16 + hash index >16, O(1) active-ready queue).
     std::vector<std::uint64_t> stream_slot_ids_;
+    std::unordered_map<std::uint64_t, std::size_t> stream_slot_map_;
     std::deque<StreamState> stream_slots_;
     std::vector<std::size_t> free_stream_slots_;
-    std::vector<std::uint64_t> stream_rr_order_;
+    std::vector<std::size_t> stream_rr_slots_;
+    std::vector<std::size_t> tx_ready_slots_;
     std::size_t stream_rr_cursor_ = 0;
     std::vector<QuicStreamEvent> pending_events_;
 
@@ -512,6 +625,9 @@ private:
     [[nodiscard]] const StreamState* find_stream(std::uint64_t stream_id) const noexcept;
     [[nodiscard]] StreamState& open_stream_slot(std::uint64_t stream_id);
     [[nodiscard]] StreamState* get_or_open_peer_stream(std::uint64_t stream_id);
+    void mark_stream_tx_ready(StreamState& st) noexcept;
+    void unmark_stream_tx_ready(StreamState& st) noexcept;
+    void record_stream_tx_ack(StreamState& st, std::uint64_t offset, std::size_t length) noexcept;
     [[nodiscard]] bool is_peer_stream_closed(std::uint64_t stream_id) const noexcept {
         const std::uint64_t seq = stream_id >> 2;
         return is_bidi_stream(stream_id) ? closed_peer_bidi_.contains(seq) : closed_peer_uni_.contains(seq);
