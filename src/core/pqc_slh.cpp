@@ -56,6 +56,9 @@ extern "C" void fsus_slh_fors_auth_x2_arm64(
     std::uint32_t idx0, std::uint32_t idx1,
     std::uint8_t out0[24], std::uint8_t out1[24]) noexcept;
 #endif
+#if defined(__x86_64__)
+extern "C" void fsus_keccak_f1600_x8_avx512(std::uint64_t state_x8[200]) noexcept;
+#endif
 
 namespace fsus::pqc {
 
@@ -86,6 +89,20 @@ namespace {
 }
 #endif
 
+#if defined(__x86_64__)
+[[nodiscard]] inline bool slh_x86_has_avx512f() noexcept {
+#if defined(__AVX512F__)
+    return true;
+#else
+    static const bool ok = []() noexcept -> bool {
+        __builtin_cpu_init();
+        return __builtin_cpu_supports("avx512f") != 0;
+    }();
+    return ok;
+#endif
+}
+#endif
+
 constexpr std::size_t kN       = 24;
 constexpr std::size_t kH       = 63;
 constexpr std::size_t kD       = 7;
@@ -107,6 +124,40 @@ constexpr std::uint32_t kAdrsForsPrf  = 6;
 
 using Adrs = std::array<std::uint8_t, 32>;
 using Node = std::array<std::uint8_t, kN>;
+
+#if defined(__x86_64__)
+inline void slh_shake256_x8_80_24_avx512(
+    const std::uint8_t pk_seed[24],
+    const Adrs adrs[8],
+    const std::uint8_t* const in[8],
+    std::uint8_t* const out[8]) noexcept {
+    alignas(64) std::uint64_t st[200]{};
+    const std::uint64_t pk0 = read_u64_le(pk_seed + 0);
+    const std::uint64_t pk1 = read_u64_le(pk_seed + 8);
+    const std::uint64_t pk2 = read_u64_le(pk_seed + 16);
+    for (int k = 0; k < 8; ++k) {
+        st[0 * 8 + k] = pk0;
+        st[1 * 8 + k] = pk1;
+        st[2 * 8 + k] = pk2;
+        st[3 * 8 + k] = read_u64_le(adrs[k].data() + 0);
+        st[4 * 8 + k] = read_u64_le(adrs[k].data() + 8);
+        st[5 * 8 + k] = read_u64_le(adrs[k].data() + 16);
+        st[6 * 8 + k] = read_u64_le(adrs[k].data() + 24);
+        st[7 * 8 + k] = read_u64_le(in[k] + 0);
+        st[8 * 8 + k] = read_u64_le(in[k] + 8);
+        st[9 * 8 + k] = read_u64_le(in[k] + 16);
+        st[10 * 8 + k] = 0x1FULL;
+        st[16 * 8 + k] = (0x80ULL << 56);
+    }
+    fsus_keccak_f1600_x8_avx512(st);
+    for (int k = 0; k < 8; ++k) {
+        write_u64_le(out[k] + 0,  st[0 * 8 + k]);
+        write_u64_le(out[k] + 8,  st[1 * 8 + k]);
+        write_u64_le(out[k] + 16, st[2 * 8 + k]);
+    }
+    sec::secure_zero(st, sizeof(st));
+}
+#endif
 
 inline void adrs_set_layer(Adrs& a, std::uint32_t v) noexcept { write_u32_be(a.data() + 0, v); }
 inline void adrs_set_tree(Adrs& a, std::uint64_t v) noexcept {
@@ -465,6 +516,33 @@ void wots_pk_gen(
                 tmp.data() + (c + 0) * kN,
                 tmp.data() + (c + 1) * kN);
         }
+        done = true;
+    }
+#endif
+#if defined(__x86_64__)
+    if (!done && slh_x86_has_avx512f()) {
+        std::array<std::uint8_t, 56 * kN> tmp56{};
+        for (std::uint32_t c = 0; c < 56; c += 8) {
+            Adrs pa[8] = {sk_adrs, sk_adrs, sk_adrs, sk_adrs, sk_adrs, sk_adrs, sk_adrs, sk_adrs};
+            Adrs ha[8] = {hash_adrs, hash_adrs, hash_adrs, hash_adrs, hash_adrs, hash_adrs, hash_adrs, hash_adrs};
+            const std::uint8_t* sk_in[8] = {sk_seed, sk_seed, sk_seed, sk_seed, sk_seed, sk_seed, sk_seed, sk_seed};
+            std::uint8_t* ptrs[8];
+            const std::uint8_t* cptrs[8];
+            for (std::uint32_t j = 0; j < 8; ++j) {
+                const std::uint32_t ch = (c + j < kLen) ? (c + j) : (kLen - 1);
+                adrs_set_chain(pa[j], ch);
+                adrs_set_chain(ha[j], ch);
+                ptrs[j] = tmp56.data() + (c + j) * kN;
+                cptrs[j] = ptrs[j];
+            }
+            slh_shake256_x8_80_24_avx512(pk_seed, pa, sk_in, ptrs);
+            for (std::uint32_t s = 0; s < kW - 1; ++s) {
+                for (std::uint32_t j = 0; j < 8; ++j) adrs_set_hash(ha[j], s);
+                slh_shake256_x8_80_24_avx512(pk_seed, ha, cptrs, ptrs);
+            }
+        }
+        std::memcpy(tmp.data(), tmp56.data(), kLen * kN);
+        sec::secure_zero(tmp56);
         done = true;
     }
 #endif

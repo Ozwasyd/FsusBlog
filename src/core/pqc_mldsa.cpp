@@ -41,7 +41,7 @@ extern "C" void fsus_shake128_x2_nblocks_arm64(
     std::uint8_t* out0, std::uint8_t* out1, std::uint64_t state_out[50], std::uint32_t nblocks) noexcept;
 extern "C" void fsus_keccak_f1600_x2_arm64(std::uint64_t state_x2[50]) noexcept;
 #endif
-#if defined(__x86_64__) && defined(__AVX2__)
+#if defined(__x86_64__)
 extern "C" void fsus_mldsa_ntt_avx2(std::int32_t a[256], const std::int32_t* zetas) noexcept;
 extern "C" void fsus_mldsa_invntt_avx2(std::int32_t a[256], const std::int32_t* inv_zetas) noexcept;
 extern "C" void fsus_mldsa_pointwise_acc_avx2(std::int32_t r[256], const std::int32_t a[256], const std::int32_t b[256], int acc) noexcept;
@@ -73,6 +73,20 @@ namespace {
 #endif
     }();
     return supported;
+}
+#endif
+
+#if defined(__x86_64__)
+[[nodiscard]] inline bool dsa_x86_has_avx2() noexcept {
+#if defined(__AVX2__)
+    return true;
+#else
+    static const bool ok = []() noexcept -> bool {
+        __builtin_cpu_init();
+        return __builtin_cpu_supports("avx2") != 0;
+    }();
+    return ok;
+#endif
 }
 #endif
 
@@ -168,9 +182,13 @@ constexpr DsaTables kDsaTbl = build_dsa_tables();
 void dsa_poly_ntt(std::int32_t a[256]) noexcept {
 #if defined(__aarch64__)
     fsus_mldsa_ntt_arm64(a, kDsaTbl.zetas.data(), kDsaTbl.zetas_qinv.data());
-#elif defined(__x86_64__) && defined(__AVX2__)
-    fsus_mldsa_ntt_avx2(a, kDsaTbl.zetas.data());
 #else
+#if defined(__x86_64__)
+    if (dsa_x86_has_avx2()) [[likely]] {
+        fsus_mldsa_ntt_avx2(a, kDsaTbl.zetas.data());
+        return;
+    }
+#endif
     std::size_t k = 0;
     for (std::size_t len = 128; len >= 1; len >>= 1) {
         for (std::size_t start = 0; start < 256; start += 2 * len) {
@@ -188,9 +206,13 @@ void dsa_poly_ntt(std::int32_t a[256]) noexcept {
 void dsa_poly_invntt(std::int32_t a[256]) noexcept {
 #if defined(__aarch64__)
     fsus_mldsa_invntt_arm64(a, kDsaTbl.inv_zetas.data(), kDsaTbl.inv_zetas_qinv.data());
-#elif defined(__x86_64__) && defined(__AVX2__)
-    fsus_mldsa_invntt_avx2(a, kDsaTbl.inv_zetas.data());
 #else
+#if defined(__x86_64__)
+    if (dsa_x86_has_avx2()) [[likely]] {
+        fsus_mldsa_invntt_avx2(a, kDsaTbl.inv_zetas.data());
+        return;
+    }
+#endif
     std::size_t k = 256;
     for (std::size_t len = 1; len < 256; len <<= 1) {
         for (std::size_t start = 0; start < 256; start += 2 * len) {
@@ -211,9 +233,13 @@ void dsa_poly_invntt(std::int32_t a[256]) noexcept {
 [[maybe_unused]] void dsa_poly_pointwise_acc(std::int32_t r[256], const std::int32_t a[256], const std::int32_t b[256], bool acc) noexcept {
 #if defined(__aarch64__)
     fsus_mldsa_pointwise_acc_arm64(r, a, b, acc ? 1 : 0);
-#elif defined(__x86_64__) && defined(__AVX2__)
-    fsus_mldsa_pointwise_acc_avx2(r, a, b, acc ? 1 : 0);
 #else
+#if defined(__x86_64__)
+    if (dsa_x86_has_avx2()) [[likely]] {
+        fsus_mldsa_pointwise_acc_avx2(r, a, b, acc ? 1 : 0);
+        return;
+    }
+#endif
     for (int i = 0; i < 256; ++i) {
         const std::int32_t prod = dsa_mont_reduce(static_cast<std::int64_t>(a[i]) * b[i]);
         r[i] = acc ? (r[i] + prod) : prod;
@@ -249,9 +275,13 @@ inline void dsa_poly_pointwise_c(
 void dsa_polyvec_dot5(std::int32_t r[256], const std::int32_t a_row[5][256], const std::int32_t b_vec[5][256]) noexcept {
 #if defined(__aarch64__)
     fsus_mldsa_polyvec_dot5_arm64(r, a_row, b_vec);
-#elif defined(__x86_64__) && defined(__AVX2__)
-    fsus_mldsa_polyvec_dot5_avx2(r, a_row, b_vec);
 #else
+#if defined(__x86_64__)
+    if (dsa_x86_has_avx2()) [[likely]] {
+        fsus_mldsa_polyvec_dot5_avx2(r, a_row, b_vec);
+        return;
+    }
+#endif
     for (int i = 0; i < 256; ++i) {
         std::int64_t acc = static_cast<std::int64_t>(a_row[0][i]) * b_vec[0][i] +
                            static_cast<std::int64_t>(a_row[1][i]) * b_vec[1][i] +
@@ -269,9 +299,13 @@ void dsa_polyvec_dot5_sub(
     const std::int32_t c[256], const std::int32_t t1[256]) noexcept {
 #if defined(__aarch64__)
     fsus_mldsa_polyvec_dot5_sub_arm64(r, a_row, b_vec, c, t1);
-#elif defined(__x86_64__) && defined(__AVX2__)
-    fsus_mldsa_polyvec_dot5_sub_avx2(r, a_row, b_vec, c, t1);
 #else
+#if defined(__x86_64__)
+    if (dsa_x86_has_avx2()) [[likely]] {
+        fsus_mldsa_polyvec_dot5_sub_avx2(r, a_row, b_vec, c, t1);
+        return;
+    }
+#endif
     for (int i = 0; i < 256; ++i) {
         std::int64_t acc = static_cast<std::int64_t>(a_row[0][i]) * b_vec[0][i] +
                            static_cast<std::int64_t>(a_row[1][i]) * b_vec[1][i] +

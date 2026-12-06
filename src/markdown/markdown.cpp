@@ -540,7 +540,12 @@ void render_inlines(MdOut& out, std::string_view line, const HtmlRenderOptions& 
     const std::size_t n = line.size();
     // Avoid O(N^2) rescans on unmatched delimiters in adversarial lines
     std::uint16_t no_close_mask = 0;
-    constexpr std::uint16_t kNoTick1  = 1u << 0;
+    std::uint64_t no_close_ticks_mask = 0;
+    std::size_t no_close_long_tick_min = std::string_view::npos;
+    std::size_t cached_next_rb = 0;
+    bool cached_rb_valid = false;
+    std::size_t cached_next_rp = 0;
+    bool cached_rp_valid = false;
     constexpr std::uint16_t kNoDol1   = 1u << 1;
     constexpr std::uint16_t kNoDol2   = 1u << 2;
     constexpr std::uint16_t kNoRBrack = 1u << 3;
@@ -575,7 +580,10 @@ void render_inlines(MdOut& out, std::string_view line, const HtmlRenderOptions& 
             case '`': {
                 std::size_t ticks = 1;
                 while (i + ticks < n && line[i + ticks] == '`') ++ticks;
-                if (ticks > 1 || (no_close_mask & kNoTick1) == 0) {
+                const bool known_unclosed = (ticks < 64)
+                    ? ((no_close_ticks_mask & (1ULL << ticks)) != 0)
+                    : (ticks >= no_close_long_tick_min);
+                if (!known_unclosed) {
                     auto close = (ticks == 1)
                         ? find_byte_simd(line.data(), i + 1, n, '`')
                         : line.find(line.substr(i, ticks), i + ticks);
@@ -586,9 +594,12 @@ void render_inlines(MdOut& out, std::string_view line, const HtmlRenderOptions& 
                         i = close + ticks;
                         continue;
                     }
-                    if (ticks == 1) no_close_mask |= kNoTick1;
+                    if (ticks < 64) no_close_ticks_mask |= (1ULL << ticks);
+                    else if (ticks < no_close_long_tick_min) no_close_long_tick_min = ticks;
                 }
-                break;
+                out.append(line.data() + i, ticks);
+                i += ticks;
+                continue;
             }
             case '$': {
                 const bool dbl = (i + 1 < n && line[i + 1] == '$');
@@ -617,11 +628,25 @@ void render_inlines(MdOut& out, std::string_view line, const HtmlRenderOptions& 
                 if ((!is_img || (i + 1 < n && line[i + 1] == '[')) &&
                     (no_close_mask & (kNoRBrack | kNoRParen)) == 0) {
                     std::size_t lb = is_img ? (i + 1) : i;
-                    auto rb = find_byte_simd(line.data(), lb + 1, n, ']');
+                    std::size_t rb;
+                    if (cached_rb_valid && cached_next_rb > lb) {
+                        rb = cached_next_rb;
+                    } else {
+                        rb = find_byte_simd(line.data(), lb + 1, n, ']');
+                        cached_next_rb = rb;
+                        cached_rb_valid = (rb != std::string_view::npos);
+                    }
                     if (rb == std::string_view::npos) {
                         no_close_mask |= kNoRBrack;
                     } else if (rb + 1 < n && line[rb + 1] == '(') {
-                        auto rp = find_byte_simd(line.data(), rb + 2, n, ')');
+                        std::size_t rp;
+                        if (cached_rp_valid && cached_next_rp >= rb + 2) {
+                            rp = cached_next_rp;
+                        } else {
+                            rp = find_byte_simd(line.data(), rb + 2, n, ')');
+                            cached_next_rp = rp;
+                            cached_rp_valid = (rp != std::string_view::npos);
+                        }
                         if (rp == std::string_view::npos) {
                             no_close_mask |= kNoRParen;
                         } else {

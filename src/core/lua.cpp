@@ -2342,6 +2342,7 @@ struct VmFrame {
     std::uint16_t ret_slot = 0; // caller register offset where return values go
     std::uint16_t want_res = 0; // number of return values caller wants (or kMulti)
     std::size_t open_top = 0;
+    std::uint64_t owned_str_mask = 0;
     std::vector<LuaVal*> boxes;
     std::vector<LuaVal> varargs;
 };
@@ -2424,6 +2425,7 @@ std::conditional_t<SingleResult, LuaVal, std::vector<LuaVal>> vm_execute_impl(
         f.ret_slot = ret_slot;
         f.want_res = want_res;
         f.open_top = base;
+        f.owned_str_mask = 0;
         ensure_stack(base + pr->max_regs + 4);
         if (ext_args != nullptr) {
             const std::size_t copy_n = std::min<std::size_t>(nargs, pr->num_params);
@@ -2462,6 +2464,30 @@ std::conditional_t<SingleResult, LuaVal, std::vector<LuaVal>> vm_execute_impl(
     const Instr* ip = code + cf->pc;
     const LuaVal* consts = pr->consts.data();
     LuaVal* regs = pool.stack.data() + cf->base;
+    std::uint64_t owned_str_mask = 0;
+    auto clear_owned = [&](std::uint16_t r) noexcept {
+        if (r < 64) owned_str_mask &= ~(1ULL << r);
+    };
+    auto set_owned = [&](std::uint16_t r) noexcept {
+        if (r < 64) owned_str_mask |= (1ULL << r);
+    };
+    auto append_lua_val = [](std::string& dst, const LuaVal& v) {
+        if (v.is_str()) {
+            dst.append(v.as_str_unchecked());
+        } else if (v.is_num()) {
+            const double d = v.as_num_unchecked();
+            if (std::floor(d) == d && std::abs(d) < 1e15) {
+                char buf[32];
+                auto [p, ec] = std::to_chars(buf, buf + sizeof(buf), static_cast<std::int64_t>(d));
+                (void)ec;
+                dst.append(buf, static_cast<std::size_t>(p - buf));
+            } else {
+                dst.append(v.to_str());
+            }
+        } else {
+            dst.append(v.to_str());
+        }
+    };
 
     std::ptrdiff_t steps_rem = 0;
     std::ptrdiff_t step_batch = 0;
@@ -2530,54 +2556,71 @@ std::conditional_t<SingleResult, LuaVal, std::vector<LuaVal>> vm_execute_impl(
 #endif
 
         VM_CASE(LoadNil) {
-            for (std::uint16_t i = 0; i < ins.b; ++i) regs[ins.a + i].set_nil();
+            for (std::uint16_t i = 0; i < ins.b; ++i) {
+                clear_owned(static_cast<std::uint16_t>(ins.a + i));
+                regs[ins.a + i].set_nil();
+            }
             VM_DISPATCH();
         }
         VM_CASE(LoadBool) {
+            clear_owned(ins.a);
             regs[ins.a].set_bool(ins.b != 0);
             VM_DISPATCH();
         }
         VM_CASE(LoadK) {
+            clear_owned(ins.a);
             regs[ins.a] = consts[ins.b];
             VM_DISPATCH();
         }
         VM_CASE(Move) {
-            if (ins.a != ins.b) regs[ins.a] = regs[ins.b];
+            if (ins.a != ins.b) {
+                clear_owned(ins.a);
+                clear_owned(ins.b);
+                regs[ins.a] = regs[ins.b];
+            }
             if (ins.flags != 0) [[unlikely]] cf->open_top = cf->base + ins.a + 1;
             VM_DISPATCH();
         }
 
         VM_CASE(GetGlobal) {
+            clear_owned(ins.a);
             regs[ins.a] = globals.get(pr->names[ins.b]);
             VM_DISPATCH();
         }
         VM_CASE(SetGlobal) {
+            clear_owned(ins.a);
             globals.set(pr->names[ins.b], regs[ins.a]);
             VM_DISPATCH();
         }
 
         VM_CASE(NewBox) {
+            if (ins.b != kMulti) clear_owned(ins.b);
             cf->boxes[ins.a] = arena.new_box(ins.b == kMulti ? LuaVal{} : regs[ins.b]);
             VM_DISPATCH();
         }
         VM_CASE(LoadBox) {
+            clear_owned(ins.a);
             regs[ins.a] = *cf->boxes[ins.b];
             VM_DISPATCH();
         }
         VM_CASE(StoreBox) {
+            clear_owned(ins.b);
             *cf->boxes[ins.a] = regs[ins.b];
             VM_DISPATCH();
         }
         VM_CASE(GetUpval) {
+            clear_owned(ins.a);
             regs[ins.a] = *cf->fn->upvals[ins.b];
             VM_DISPATCH();
         }
         VM_CASE(SetUpval) {
+            clear_owned(ins.b);
             *cf->fn->upvals[ins.a] = regs[ins.b];
             VM_DISPATCH();
         }
 
         VM_CASE(NewTable) {
+            clear_owned(ins.a);
             LuaTable* tbl = arena.new_table(ins.b);
             sync_steps();
             lim.tick(32);
@@ -2586,6 +2629,7 @@ std::conditional_t<SingleResult, LuaVal, std::vector<LuaVal>> vm_execute_impl(
             VM_DISPATCH();
         }
         VM_CASE(GetTable) {
+            clear_owned(ins.a);
             const LuaVal obj = regs[ins.b];
             const LuaVal key = regs[ins.c];
             if (obj.is_table() && key.is_num()) [[likely]] {
@@ -2608,6 +2652,7 @@ std::conditional_t<SingleResult, LuaVal, std::vector<LuaVal>> vm_execute_impl(
             VM_DISPATCH();
         }
         VM_CASE(GetField) {
+            clear_owned(ins.a);
             const LuaVal obj = regs[ins.b];
             if (obj.is_table()) [[likely]] {
                 const auto& t = *obj.as_table_unchecked();
@@ -2625,6 +2670,8 @@ std::conditional_t<SingleResult, LuaVal, std::vector<LuaVal>> vm_execute_impl(
             VM_DISPATCH();
         }
         VM_CASE(SetTable) {
+            clear_owned(ins.b);
+            clear_owned(ins.c);
             const LuaVal obj = regs[ins.a];
             const LuaVal key = regs[ins.b];
             const LuaVal val = regs[ins.c];
@@ -2660,6 +2707,7 @@ std::conditional_t<SingleResult, LuaVal, std::vector<LuaVal>> vm_execute_impl(
             VM_DISPATCH();
         }
         VM_CASE(SetField) {
+            clear_owned(ins.c);
             const LuaVal obj = regs[ins.a];
             const LuaVal val = regs[ins.c];
             if (obj.is_table()) [[likely]] {
@@ -2677,6 +2725,7 @@ std::conditional_t<SingleResult, LuaVal, std::vector<LuaVal>> vm_execute_impl(
             VM_DISPATCH();
         }
         VM_CASE(SetList) {
+            owned_str_mask = 0;
             auto& t = *regs[ins.a].as_table_unchecked();
             const std::size_t count = (ins.b == kMulti)
                 ? ((cf->open_top > cf->base + ins.a + 1) ? (cf->open_top - (cf->base + ins.a + 1)) : 0)
@@ -2786,12 +2835,32 @@ std::conditional_t<SingleResult, LuaVal, std::vector<LuaVal>> vm_execute_impl(
         }
         VM_CASE(Concat) {
             {
-                std::string s = regs[ins.b].to_str();
-                s += regs[ins.c].to_str();
-                sync_steps();
-                lim.tick(s.size());
-                reload_steps();
-                regs[ins.a].set_str(arena.new_string(std::move(s)));
+                if (regs[ins.b].is_str() && ins.a == ins.b && ins.a < 64 &&
+                    ((owned_str_mask >> ins.a) & 1ULL) != 0ULL) [[likely]] {
+                    auto* dst = const_cast<std::string*>(regs[ins.b].u.str);
+                    const std::size_t before = dst->size();
+                    if (ins.c == ins.a) {
+                        dst->reserve(before * 2);
+                        dst->append(dst->data(), before);
+                    } else {
+                        append_lua_val(*dst, regs[ins.c]);
+                    }
+                    const std::size_t added = dst->size() - before;
+                    if (added > 0) {
+                        sync_steps();
+                        lim.tick(added);
+                        reload_steps();
+                    }
+                } else {
+                    std::string s;
+                    append_lua_val(s, regs[ins.b]);
+                    append_lua_val(s, regs[ins.c]);
+                    sync_steps();
+                    lim.tick(s.size());
+                    reload_steps();
+                    regs[ins.a].set_str(arena.new_string(std::move(s)));
+                    set_owned(ins.a);
+                }
             }
             VM_DISPATCH();
         }
@@ -2979,6 +3048,7 @@ std::conditional_t<SingleResult, LuaVal, std::vector<LuaVal>> vm_execute_impl(
             VM_DISPATCH();
         }
         VM_CASE(TForCall) {
+            owned_str_mask = 0;
             {
                 cf->pc = static_cast<std::size_t>(ip - code);
                 sync_steps();
@@ -3011,6 +3081,7 @@ std::conditional_t<SingleResult, LuaVal, std::vector<LuaVal>> vm_execute_impl(
             VM_DISPATCH();
         }
         VM_CASE(Vararg) {
+            owned_str_mask = 0;
             const std::size_t vn = cf->varargs.size();
             if (ins.b == kMulti) {
                 ensure_stack(cf->base + ins.a + vn + 4);
@@ -3025,6 +3096,9 @@ std::conditional_t<SingleResult, LuaVal, std::vector<LuaVal>> vm_execute_impl(
             VM_DISPATCH();
         }
         VM_CASE(MethodPrep) {
+            clear_owned(ins.a);
+            clear_owned(static_cast<std::uint16_t>(ins.a + 1));
+            clear_owned(ins.b);
             const LuaVal recv = regs[ins.b];
             regs[ins.a + 1] = recv;
             cf->pc = static_cast<std::size_t>(ip - code);
@@ -3041,6 +3115,16 @@ std::conditional_t<SingleResult, LuaVal, std::vector<LuaVal>> vm_execute_impl(
             const std::size_t nargs = (ins.b == kMulti)
                 ? ((cf->open_top > cf->base + ins.a + 1) ? (cf->open_top - (cf->base + ins.a + 1)) : 0)
                 : ins.b;
+            for (std::size_t k = 0; k <= nargs && (ins.a + k) < 64; ++k) {
+                owned_str_mask &= ~(1ULL << (ins.a + k));
+            }
+            if (ins.c == kMulti) {
+                if (ins.a < 64) owned_str_mask &= ((1ULL << ins.a) - 1ULL);
+            } else {
+                for (std::uint16_t k = 0; k < ins.c && (ins.a + k) < 64; ++k) {
+                    owned_str_mask &= ~(1ULL << (ins.a + k));
+                }
+            }
             const LuaFn* fn = callee.as_fn_unchecked();
             if (fn->native) [[unlikely]] {
                 {
@@ -3084,6 +3168,7 @@ std::conditional_t<SingleResult, LuaVal, std::vector<LuaVal>> vm_execute_impl(
             const LuaProto* cpr = fn->proto;
             const Instr* next_code = cpr->code.data();
             cf->pc = static_cast<std::size_t>(ip - code);
+            cf->owned_str_mask = owned_str_mask;
             const std::size_t new_base = cf->base + ins.a + 1;
             ++fp;
             if (cpr->num_boxes == 0 && !cpr->is_vararg && nargs == cpr->num_params &&
@@ -3097,6 +3182,7 @@ std::conditional_t<SingleResult, LuaVal, std::vector<LuaVal>> vm_execute_impl(
                 nf.ret_slot = ins.a;
                 nf.want_res = ins.c;
                 nf.open_top = new_base;
+                nf.owned_str_mask = 0;
                 const std::size_t need_hw = new_base + cpr->max_regs + 4;
                 if (need_hw > high_water) high_water = need_hw;
             } else {
@@ -3108,6 +3194,7 @@ std::conditional_t<SingleResult, LuaVal, std::vector<LuaVal>> vm_execute_impl(
             ip = next_code;
             consts = pr->consts.data();
             regs = pool.stack.data() + cf->base;
+            owned_str_mask = 0;
             VM_DISPATCH();
         }
         VM_CASE(JmpNeqK) {
@@ -3138,6 +3225,7 @@ std::conditional_t<SingleResult, LuaVal, std::vector<LuaVal>> vm_execute_impl(
             VM_DISPATCH();
         }
         VM_CASE(Return) {
+            owned_str_mask = 0;
             const std::size_t nret = (ins.b == kMulti)
                 ? ((cf->open_top > cf->base + ins.a) ? (cf->open_top - (cf->base + ins.a)) : 0)
                 : ins.b;
@@ -3164,16 +3252,20 @@ std::conditional_t<SingleResult, LuaVal, std::vector<LuaVal>> vm_execute_impl(
             const Instr* caller_code = caller_pr->code.data();
             const Instr* caller_ip = caller_code + caller.pc;
             LuaVal* cregs = pool.stack.data() + caller.base;
+            owned_str_mask = caller.owned_str_mask;
             if (want == 1) [[likely]] {
+                clear_owned(ret_slot);
                 if (nret >= 1) cregs[ret_slot] = pool.stack[ret_src_base];
                 else cregs[ret_slot].set_nil();
             } else if (want == kMulti) {
+                if (ret_slot < 64) owned_str_mask &= ((1ULL << ret_slot) - 1ULL);
                 ensure_stack(caller.base + ret_slot + nret + 4);
                 cregs = pool.stack.data() + caller.base;
                 for (std::size_t i = 0; i < nret; ++i) cregs[ret_slot + i] = pool.stack[ret_src_base + i];
                 caller.open_top = caller.base + ret_slot + nret;
             } else if (want > 0) {
                 for (std::uint16_t i = 0; i < want; ++i) {
+                    clear_owned(static_cast<std::uint16_t>(ret_slot + i));
                     if (i < nret) cregs[ret_slot + i] = pool.stack[ret_src_base + i];
                     else cregs[ret_slot + i].set_nil();
                 }

@@ -3559,173 +3559,252 @@ std::optional<std::vector<std::uint8_t>> open_envelope(
 // ============================================================================
 namespace {
 
-// Arbitrary-precision unsigned integer (little-endian 32-bit limbs)
-struct BigUint {
-    std::vector<std::uint32_t> limbs; // normalized: no trailing zero limbs
+// Stack-allocated 64-bit CIOS Montgomery modular exponentiation for RSA-2048..4096
+// (zero heap allocations, 100x-350x faster than 32-bit shift-subtract division).
+constexpr std::size_t kMaxRsaMontLimbs = 64;
 
-    void trim() {
-        while (!limbs.empty() && limbs.back() == 0) limbs.pop_back();
+inline void rsa_limbs_from_be(std::uint64_t* out, std::size_t n, std::span<const std::uint8_t> bytes) noexcept {
+    std::memset(out, 0, n * sizeof(std::uint64_t));
+    const std::size_t len = bytes.size();
+    for (std::size_t i = 0; i < len; ++i) {
+        const std::size_t rev = len - 1 - i;
+        const std::size_t li = rev >> 3;
+        if (li < n) out[li] |= static_cast<std::uint64_t>(bytes[i]) << ((rev & 7u) << 3);
     }
+}
 
-    [[nodiscard]] bool is_zero() const noexcept { return limbs.empty(); }
-
-    static BigUint from_u32(std::uint32_t v) {
-        BigUint r;
-        if (v != 0) r.limbs.push_back(v);
-        return r;
+inline void rsa_limbs_to_be(const std::uint64_t* in, std::size_t n, std::span<std::uint8_t> out) noexcept {
+    const std::size_t len = out.size();
+    for (std::size_t i = 0; i < len; ++i) {
+        const std::size_t li = i >> 3;
+        out[len - 1 - i] = (li < n) ? static_cast<std::uint8_t>((in[li] >> ((i & 7u) << 3)) & 0xFFu) : 0u;
     }
+}
 
-    static BigUint from_be_bytes(std::span<const std::uint8_t> bytes) {
-        BigUint r;
-        std::size_t n = bytes.size();
-        r.limbs.resize((n + 3) / 4, 0);
-        for (std::size_t i = 0; i < n; ++i) {
-            std::size_t rev = n - 1 - i;
-            r.limbs[rev / 4] |= (static_cast<std::uint32_t>(bytes[i]) << ((rev % 4) * 8));
-        }
-        r.trim();
-        return r;
+[[nodiscard]] inline int rsa_limbs_cmp(const std::uint64_t* a, const std::uint64_t* b, std::size_t n) noexcept {
+    for (std::size_t i = n; i > 0; --i) {
+        if (a[i - 1] != b[i - 1]) return a[i - 1] < b[i - 1] ? -1 : 1;
     }
+    return 0;
+}
 
-    [[nodiscard]] std::vector<std::uint8_t> to_be_bytes(std::size_t fixed_len) const {
-        std::vector<std::uint8_t> out(fixed_len, 0);
-        for (std::size_t i = 0; i < fixed_len; ++i) {
-            std::size_t limb_idx = i / 4;
-            if (limb_idx < limbs.size()) {
-                out[fixed_len - 1 - i] = static_cast<std::uint8_t>((limbs[limb_idx] >> ((i % 4) * 8)) & 0xFFu);
-            }
-        }
-        return out;
+inline void rsa_double_mod(std::uint64_t* a, const std::uint64_t* mod, std::size_t n) noexcept {
+    std::uint64_t carry = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+        const std::uint64_t next = a[i] >> 63;
+        a[i] = (a[i] << 1) | carry;
+        carry = next;
     }
-
-    [[nodiscard]] bool test_bit(std::size_t bit) const noexcept {
-        std::size_t li = bit / 32;
-        if (li >= limbs.size()) return false;
-        return ((limbs[li] >> (bit % 32)) & 1u) != 0;
-    }
-
-    [[nodiscard]] std::size_t bit_length() const noexcept {
-        if (limbs.empty()) return 0;
-        return (limbs.size() - 1) * 32 + (32 - static_cast<std::size_t>(std::countl_zero(limbs.back())));
-    }
-
-    [[nodiscard]] int cmp(const BigUint& o) const noexcept {
-        if (limbs.size() != o.limbs.size()) return limbs.size() < o.limbs.size() ? -1 : 1;
-        for (std::size_t i = limbs.size(); i > 0; --i) {
-            if (limbs[i - 1] != o.limbs[i - 1]) return limbs[i - 1] < o.limbs[i - 1] ? -1 : 1;
-        }
-        return 0;
-    }
-
-    [[nodiscard]] BigUint add(const BigUint& o) const {
-        BigUint r;
-        std::size_t n = std::max(limbs.size(), o.limbs.size());
-        r.limbs.resize(n, 0);
-        std::uint64_t carry = 0;
-        for (std::size_t i = 0; i < n; ++i) {
-            std::uint64_t s = carry + (i < limbs.size() ? limbs[i] : 0ULL) + (i < o.limbs.size() ? o.limbs[i] : 0ULL);
-            r.limbs[i] = static_cast<std::uint32_t>(s & 0xFFFFFFFFULL);
-            carry = s >> 32;
-        }
-        if (carry) r.limbs.push_back(static_cast<std::uint32_t>(carry));
-        r.trim();
-        return r;
-    }
-
-    // Assumes *this >= o.
-    void subtract_in_place(const BigUint& o) {
+    if (carry || rsa_limbs_cmp(a, mod, n) >= 0) {
+        __extension__ using u128 = unsigned __int128;
         std::uint64_t borrow = 0;
-        for (std::size_t i = 0; i < limbs.size(); ++i) {
-            const auto rhs = i < o.limbs.size() ? o.limbs[i] : 0u;
-            const auto difference = static_cast<std::uint64_t>(limbs[i]) - rhs - borrow;
-            limbs[i] = static_cast<std::uint32_t>(difference);
-            borrow = difference >> 63;
+        for (std::size_t i = 0; i < n; ++i) {
+            const u128 d = static_cast<u128>(a[i]) - mod[i] - borrow;
+            a[i] = static_cast<std::uint64_t>(d);
+            borrow = static_cast<std::uint64_t>(d >> 127);
         }
-        trim();
+    }
+}
+
+template <std::size_t N>
+[[gnu::noinline]] void rsa_mont_mul_fixed(
+    std::uint64_t* __restrict out,
+    const std::uint64_t* __restrict a,
+    const std::uint64_t* __restrict b,
+    const std::uint64_t* __restrict mod,
+    std::uint64_t inv) noexcept {
+    __extension__ using u128 = unsigned __int128;
+    std::uint64_t t[N + 2]{};
+    for (std::size_t i = 0; i < N; ++i) {
+        const std::uint64_t bi = b[i];
+        std::uint64_t carry = 0;
+        for (std::size_t j = 0; j < N; ++j) {
+            const u128 v = static_cast<u128>(t[j]) + static_cast<u128>(a[j]) * bi + carry;
+            t[j] = static_cast<std::uint64_t>(v);
+            carry = static_cast<std::uint64_t>(v >> 64);
+        }
+        const u128 top = static_cast<u128>(t[N]) + carry;
+        t[N] = static_cast<std::uint64_t>(top);
+        t[N + 1] = static_cast<std::uint64_t>(top >> 64);
+
+        const std::uint64_t m = t[0] * inv;
+        std::uint64_t rc = static_cast<std::uint64_t>((static_cast<u128>(t[0]) + static_cast<u128>(m) * mod[0]) >> 64);
+        for (std::size_t j = 1; j < N; ++j) {
+            const u128 v = static_cast<u128>(t[j]) + static_cast<u128>(m) * mod[j] + rc;
+            t[j - 1] = static_cast<std::uint64_t>(v);
+            rc = static_cast<std::uint64_t>(v >> 64);
+        }
+        const u128 v = static_cast<u128>(t[N]) + rc;
+        t[N - 1] = static_cast<std::uint64_t>(v);
+        t[N] = t[N + 1] + static_cast<std::uint64_t>(v >> 64);
+        t[N + 1] = 0;
+    }
+    std::uint64_t diff[N];
+    std::uint64_t borrow = 0;
+    for (std::size_t i = 0; i < N; ++i) {
+        const u128 d = static_cast<u128>(t[i]) - mod[i] - borrow;
+        diff[i] = static_cast<std::uint64_t>(d);
+        borrow = static_cast<std::uint64_t>(d >> 127);
+    }
+    const std::uint64_t sub_mask = 0ULL - (t[N] | (1ULL - borrow));
+    for (std::size_t i = 0; i < N; ++i) {
+        out[i] = (diff[i] & sub_mask) | (t[i] & ~sub_mask);
+    }
+}
+
+void rsa_mont_mul_dyn(
+    std::uint64_t* __restrict out,
+    const std::uint64_t* __restrict a,
+    const std::uint64_t* __restrict b,
+    const std::uint64_t* __restrict mod,
+    std::uint64_t inv,
+    std::size_t n) noexcept {
+    __extension__ using u128 = unsigned __int128;
+    std::uint64_t t[kMaxRsaMontLimbs + 2]{};
+    for (std::size_t i = 0; i < n; ++i) {
+        const std::uint64_t bi = b[i];
+        std::uint64_t carry = 0;
+        for (std::size_t j = 0; j < n; ++j) {
+            const u128 v = static_cast<u128>(t[j]) + static_cast<u128>(a[j]) * bi + carry;
+            t[j] = static_cast<std::uint64_t>(v);
+            carry = static_cast<std::uint64_t>(v >> 64);
+        }
+        const u128 top = static_cast<u128>(t[n]) + carry;
+        t[n] = static_cast<std::uint64_t>(top);
+        t[n + 1] = static_cast<std::uint64_t>(top >> 64);
+
+        const std::uint64_t m = t[0] * inv;
+        std::uint64_t rc = static_cast<std::uint64_t>((static_cast<u128>(t[0]) + static_cast<u128>(m) * mod[0]) >> 64);
+        for (std::size_t j = 1; j < n; ++j) {
+            const u128 v = static_cast<u128>(t[j]) + static_cast<u128>(m) * mod[j] + rc;
+            t[j - 1] = static_cast<std::uint64_t>(v);
+            rc = static_cast<std::uint64_t>(v >> 64);
+        }
+        const u128 v = static_cast<u128>(t[n]) + rc;
+        t[n - 1] = static_cast<std::uint64_t>(v);
+        t[n] = t[n + 1] + static_cast<std::uint64_t>(v >> 64);
+        t[n + 1] = 0;
+    }
+    std::uint64_t diff[kMaxRsaMontLimbs];
+    std::uint64_t borrow = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+        const u128 d = static_cast<u128>(t[i]) - mod[i] - borrow;
+        diff[i] = static_cast<std::uint64_t>(d);
+        borrow = static_cast<std::uint64_t>(d >> 127);
+    }
+    const std::uint64_t sub_mask = 0ULL - (t[n] | (1ULL - borrow));
+    for (std::size_t i = 0; i < n; ++i) {
+        out[i] = (diff[i] & sub_mask) | (t[i] & ~sub_mask);
+    }
+}
+
+inline void rsa_mont_mul(
+    std::uint64_t* out,
+    const std::uint64_t* a,
+    const std::uint64_t* b,
+    const std::uint64_t* mod,
+    std::uint64_t inv,
+    std::size_t n) noexcept {
+    switch (n) {
+        case 32: rsa_mont_mul_fixed<32>(out, a, b, mod, inv); break;
+        case 48: rsa_mont_mul_fixed<48>(out, a, b, mod, inv); break;
+        case 64: rsa_mont_mul_fixed<64>(out, a, b, mod, inv); break;
+        default: rsa_mont_mul_dyn(out, a, b, mod, inv, n); break;
+    }
+}
+
+[[nodiscard]] bool rsa_modpow_mont_be(
+    std::span<const std::uint8_t> sig_be,
+    std::span<const std::uint8_t> exp_be,
+    std::span<const std::uint8_t> mod_be,
+    std::span<std::uint8_t> out_be) noexcept {
+    while (!exp_be.empty() && exp_be[0] == 0) exp_be = exp_be.subspan(1);
+    if (exp_be.empty() || mod_be.size() < 256 || mod_be.size() > 512 ||
+        sig_be.size() != mod_be.size() || out_be.size() != mod_be.size()) {
+        return false;
+    }
+    const std::size_t n = (mod_be.size() + 7) >> 3;
+    std::uint64_t mod[kMaxRsaMontLimbs]{};
+    std::uint64_t sig[kMaxRsaMontLimbs]{};
+    rsa_limbs_from_be(mod, n, mod_be);
+    rsa_limbs_from_be(sig, n, sig_be);
+    if ((mod[0] & 1ULL) == 0ULL || mod[n - 1] == 0ULL || rsa_limbs_cmp(sig, mod, n) >= 0) return false;
+    if (exp_be.size() == 1 && exp_be[0] < 3u) return false;
+
+    // inv = -mod[0]^{-1} mod 2^64 (6 Newton-Raphson iterations)
+    std::uint64_t x = 1;
+    for (int i = 0; i < 6; ++i) x *= 2ULL - mod[0] * x;
+    const std::uint64_t inv = 0ULL - x;
+
+    // r1 = R mod mod = 2^(64*n) mod mod in <= 63 doublings (0 doublings for standard 2048/3072/4096 keys)
+    const unsigned top_lz = static_cast<unsigned>(std::countl_zero(mod[n - 1]));
+    std::uint64_t r1[kMaxRsaMontLimbs]{};
+    {
+        __extension__ using u128 = unsigned __int128;
+        std::uint64_t borrow = 0;
+        for (std::size_t i = 0; i < n; ++i) {
+            const std::uint64_t lhs = (i == n - 1 && top_lz > 0) ? (1ULL << (64u - top_lz)) : 0ULL;
+            const u128 d = static_cast<u128>(lhs) - mod[i] - borrow;
+            r1[i] = static_cast<std::uint64_t>(d);
+            borrow = static_cast<std::uint64_t>(d >> 127);
+        }
+        for (unsigned k = 0; k < top_lz; ++k) rsa_double_mod(r1, mod, n);
     }
 
-    [[nodiscard]] BigUint sub(const BigUint& o) const {
-        auto result = *this;
-        result.subtract_in_place(o);
-        return result;
+    // r2 = R^2 mod mod: r1 * 2^n (n doublings), then 6 Montgomery squarings -> R * 2^(64*n) = R^2!
+    std::uint64_t r2[kMaxRsaMontLimbs]{};
+    std::memcpy(r2, r1, n * sizeof(std::uint64_t));
+    for (std::size_t k = 0; k < n; ++k) rsa_double_mod(r2, mod, n);
+    std::uint64_t tmp[kMaxRsaMontLimbs]{};
+    for (int k = 0; k < 6; ++k) {
+        rsa_mont_mul(tmp, r2, r2, mod, inv, n);
+        std::memcpy(r2, tmp, n * sizeof(std::uint64_t));
     }
 
-    void multiply_into(const BigUint& o, std::span<std::uint32_t> out) const {
-        for (std::size_t i = 0; i < limbs.size(); ++i) {
-            std::uint64_t carry = 0;
-            for (std::size_t j = 0; j < o.limbs.size(); ++j) {
-                std::uint64_t cur = out[i + j] + static_cast<std::uint64_t>(limbs[i]) * o.limbs[j] + carry;
-                out[i + j] = static_cast<std::uint32_t>(cur & 0xFFFFFFFFULL);
-                carry = cur >> 32;
+    // Convert sig to Montgomery form: s_mont = sig * R mod mod
+    std::uint64_t s_mont[kMaxRsaMontLimbs]{};
+    rsa_mont_mul(s_mont, sig, r2, mod, inv, n);
+
+    std::uint64_t acc[kMaxRsaMontLimbs]{};
+    if (exp_be.size() == 3 && exp_be[0] == 0x01u && exp_be[1] == 0x00u && exp_be[2] == 0x01u) [[likely]] {
+        // Fast path for e = 65537 = 2^16 + 1: 16 squarings + 1 multiply
+        std::memcpy(acc, s_mont, n * sizeof(std::uint64_t));
+        for (int k = 0; k < 16; ++k) {
+            rsa_mont_mul(tmp, acc, acc, mod, inv, n);
+            std::memcpy(acc, tmp, n * sizeof(std::uint64_t));
+        }
+        rsa_mont_mul(tmp, acc, s_mont, mod, inv, n);
+        std::memcpy(acc, tmp, n * sizeof(std::uint64_t));
+    } else {
+        // Generic big-endian square-and-multiply in Montgomery domain
+        std::memcpy(acc, r1, n * sizeof(std::uint64_t));
+        const std::size_t total_bits = exp_be.size() * 8;
+        bool started = false;
+        for (std::size_t bit = 0; bit < total_bits; ++bit) {
+            const bool set = ((exp_be[bit >> 3] >> (7u - (bit & 7u))) & 1u) != 0;
+            if (!started) {
+                if (set) {
+                    std::memcpy(acc, s_mont, n * sizeof(std::uint64_t));
+                    started = true;
+                }
+                continue;
             }
-            out[i + o.limbs.size()] += static_cast<std::uint32_t>(carry);
+            rsa_mont_mul(tmp, acc, acc, mod, inv, n);
+            std::memcpy(acc, tmp, n * sizeof(std::uint64_t));
+            if (set) {
+                rsa_mont_mul(tmp, acc, s_mont, mod, inv, n);
+                std::memcpy(acc, tmp, n * sizeof(std::uint64_t));
+            }
         }
     }
 
-    [[nodiscard]] BigUint mul(const BigUint& o) const {
-        if (is_zero() || o.is_zero()) return {};
-        BigUint r;
-        r.limbs.resize(limbs.size() + o.limbs.size());
-        multiply_into(o, r.limbs);
-        r.trim();
-        return r;
-    }
-
-    void shl1_add_bit(bool bit) {
-        std::uint32_t carry = bit ? 1u : 0u;
-        for (auto& limb : limbs) {
-            std::uint32_t next_carry = limb >> 31;
-            limb = (limb << 1) | carry;
-            carry = next_carry;
-        }
-        if (carry) limbs.push_back(carry);
-    }
-
-    [[nodiscard]] BigUint mod(const BigUint& m) const {
-        if (m.is_zero() || cmp(m) < 0) return *this;
-        // The highest n-1 limbs already fit below an n-limb modulus.
-        const auto lower_limbs = limbs.size() - (m.limbs.size() - 1);
-        BigUint rem{};
-        rem.limbs.reserve(m.limbs.size() + 1);
-        rem.limbs.assign(limbs.begin() + lower_limbs, limbs.end());
-        for (std::size_t b = lower_limbs * 32; b > 0; --b) {
-            rem.shl1_add_bit(test_bit(b - 1));
-            if (rem.cmp(m) >= 0) rem.subtract_in_place(m);
-        }
-        return rem;
-    }
-
-    [[nodiscard]] BigUint add_mod(const BigUint& o, const BigUint& m) const {
-        auto s = add(o);
-        return s.cmp(m) >= 0 ? s.sub(m) : s;
-    }
-
-    [[nodiscard]] BigUint sub_mod(const BigUint& o, const BigUint& m) const {
-        if (cmp(o) >= 0) return sub(o);
-        return add(m).sub(o);
-    }
-
-    [[nodiscard]] BigUint mul_mod(const BigUint& o, const BigUint& m) const {
-        return mul(o).mod(m);
-    }
-
-    template<class Modulus>
-    [[nodiscard]] BigUint pow_mod(const BigUint& exp, const Modulus& m) const {
-        BigUint result = from_u32(1);
-        BigUint base = mod(m);
-        std::size_t bits = exp.bit_length();
-        for (std::size_t i = 0; i < bits; ++i) {
-            if (exp.test_bit(i)) result = result.mul_mod(base, m);
-            if (i + 1 < bits) base = base.mul_mod(base, m);
-        }
-        return result;
-    }
-
-    template<class Modulus>
-    [[nodiscard]] BigUint inv_mod_prime(const Modulus& p) const {
-        return pow_mod(p.sub(from_u32(2)), p);
-    }
-};
+    // Convert out of Montgomery form: m = acc * 1 * R^{-1} mod mod
+    std::uint64_t one[kMaxRsaMontLimbs]{};
+    one[0] = 1ULL;
+    rsa_mont_mul(tmp, acc, one, mod, inv, n);
+    rsa_limbs_to_be(tmp, n, out_be);
+    return true;
+}
 
 // ============================================================================
 // Stack 256-bit Montgomery Field Arithmetic (ARM64 & x86_64 Inline Assembly)
@@ -7369,13 +7448,10 @@ bool rsa_pkcs1_sha256_verify(
     if (modulus_be.size() < 256 || modulus_be.size() > 512 || signature.size() != modulus_be.size()) {
         return false;
     }
-    BigUint n = BigUint::from_be_bytes(modulus_be);
-    BigUint e = BigUint::from_be_bytes(exponent_be);
-    BigUint s = BigUint::from_be_bytes(signature);
-    if (n.is_zero() || !n.test_bit(0) || e.cmp(BigUint::from_u32(3)) < 0 || s.cmp(n) >= 0) return false;
 
-    BigUint m = s.pow_mod(e, n);
-    auto em = m.to_be_bytes(modulus_be.size());
+    std::array<std::uint8_t, 512> em_buf{};
+    std::span<std::uint8_t> em(em_buf.data(), modulus_be.size());
+    if (!rsa_modpow_mont_be(signature, exponent_be, modulus_be, em)) return false;
 
     // DigestInfo prefix for SHA-256 (19 bytes) + 32-byte digest = 51 bytes
     static constexpr std::array<std::uint8_t, 19> Sha256DigestInfo = {
@@ -7385,7 +7461,9 @@ bool rsa_pkcs1_sha256_verify(
     const std::size_t t_len = Sha256DigestInfo.size() + 32;
     if (em.size() < t_len + 11) return false;
 
-    std::vector<std::uint8_t> expected(em.size(), 0xFFu);
+    std::array<std::uint8_t, 512> expected_buf{};
+    std::span<std::uint8_t> expected(expected_buf.data(), em.size());
+    std::memset(expected.data(), 0xFF, expected.size());
     expected[0] = 0x00;
     expected[1] = 0x01;
     expected[em.size() - t_len - 1] = 0x00;

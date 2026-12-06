@@ -232,6 +232,547 @@ alignas(64) constexpr auto kAsciiLowerLut = build_ascii_lower_lut();
     return true;
 }
 
+// =============================================================================
+// Linear-Time Stackless Thompson NFA / PikeVM RegExp Engine (Zero std::regex!)
+// Guarantees O(N * M) worst-case time (zero ReDoS), RuntimeLimits metering,
+// plus O(N) memchr/memmem fast path for literal alternations.
+// =============================================================================
+enum class NfaOp : std::uint8_t {
+    Match = 0,
+    Byte,
+    Bitset,
+    Any,
+    AnchorStart,
+    AnchorEnd,
+    WordBound,
+    NotWordBound,
+    Jmp,
+    Split,
+};
+
+struct NfaInst {
+    NfaOp op = NfaOp::Match;
+    std::uint8_t byte_val = 0;
+    std::uint16_t out1 = 0;
+    std::uint16_t out2 = 0;
+};
+
+struct NfaBitset {
+    std::array<std::uint64_t, 4> words{};
+    inline void set(std::uint8_t b) noexcept { words[b >> 6] |= (1ULL << (b & 63u)); }
+    [[nodiscard]] inline bool test(std::uint8_t b) const noexcept {
+        return ((words[b >> 6] >> (b & 63u)) & 1ULL) != 0ULL;
+    }
+    inline void invert() noexcept {
+        for (auto& w : words) w = ~w;
+    }
+    inline void or_with(const NfaBitset& o) noexcept {
+        for (std::size_t i = 0; i < 4; ++i) words[i] |= o.words[i];
+    }
+    inline void apply_icase() noexcept {
+        for (std::uint8_t c = 'a'; c <= 'z'; ++c) {
+            const std::uint8_t u = static_cast<std::uint8_t>(c - 'a' + 'A');
+            if (test(c) || test(u)) { set(c); set(u); }
+        }
+    }
+};
+
+[[nodiscard]] inline bool nfa_is_word_byte(std::uint8_t b) noexcept {
+    return (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_';
+}
+
+struct NfaProgram {
+    static constexpr std::size_t kMaxInsts = 2048;
+    static constexpr std::uint32_t kMaxRepeat = 64;
+
+    std::vector<NfaInst> insts;
+    std::vector<NfaBitset> bitsets;
+    std::uint16_t start_pc = 0;
+    bool anchored_start = false;
+    bool icase = false;
+
+    static void add_class_escape(NfaBitset& bs, char esc) noexcept {
+        auto add_digits = [&]() { for (int c = '0'; c <= '9'; ++c) bs.set(static_cast<std::uint8_t>(c)); };
+        auto add_word = [&]() {
+            add_digits();
+            for (int c = 'a'; c <= 'z'; ++c) bs.set(static_cast<std::uint8_t>(c));
+            for (int c = 'A'; c <= 'Z'; ++c) bs.set(static_cast<std::uint8_t>(c));
+            bs.set('_');
+        };
+        auto add_space = [&]() {
+            bs.set(' '); bs.set('\t'); bs.set('\n'); bs.set('\r'); bs.set('\f'); bs.set('\v');
+        };
+        switch (esc) {
+            case 'd': add_digits(); break;
+            case 'D': { NfaBitset t; for (int c = '0'; c <= '9'; ++c) t.set(static_cast<std::uint8_t>(c)); t.invert(); bs.or_with(t); break; }
+            case 'w': add_word(); break;
+            case 'W': {
+                NfaBitset t;
+                for (int c = '0'; c <= '9'; ++c) t.set(static_cast<std::uint8_t>(c));
+                for (int c = 'a'; c <= 'z'; ++c) t.set(static_cast<std::uint8_t>(c));
+                for (int c = 'A'; c <= 'Z'; ++c) t.set(static_cast<std::uint8_t>(c));
+                t.set('_');
+                t.invert();
+                bs.or_with(t);
+                break;
+            }
+            case 's': add_space(); break;
+            case 'S': {
+                NfaBitset t;
+                t.set(' '); t.set('\t'); t.set('\n'); t.set('\r'); t.set('\f'); t.set('\v');
+                t.invert();
+                bs.or_with(t);
+                break;
+            }
+            default: break;
+        }
+    }
+
+    struct Compiler {
+        std::string_view pat;
+        std::size_t pos = 0;
+        bool icase = false;
+        int depth = 0;
+        NfaProgram& prog;
+
+        struct Frag {
+            std::uint16_t start = 0;
+            std::vector<std::uint32_t> outs; // (pc << 1) | (0=out1, 1=out2)
+        };
+
+        std::uint16_t emit(NfaInst inst) {
+            if (prog.insts.size() >= kMaxInsts) throw JsError("RegExp pattern too complex");
+            const auto pc = static_cast<std::uint16_t>(prog.insts.size());
+            prog.insts.push_back(inst);
+            return pc;
+        }
+
+        std::uint16_t add_bitset(NfaBitset bs) {
+            if (icase) bs.apply_icase();
+            const auto idx = static_cast<std::uint16_t>(prog.bitsets.size());
+            prog.bitsets.push_back(bs);
+            return idx;
+        }
+
+        void patch(const std::vector<std::uint32_t>& outs, std::uint16_t target) {
+            for (std::uint32_t ref : outs) {
+                NfaInst& ins = prog.insts[ref >> 1];
+                if (ref & 1u) ins.out2 = target;
+                else ins.out1 = target;
+            }
+        }
+
+        static std::vector<std::uint32_t> join_outs(std::vector<std::uint32_t> a, const std::vector<std::uint32_t>& b) {
+            a.insert(a.end(), b.begin(), b.end());
+            return a;
+        }
+
+        Frag make_empty() {
+            const auto pc = emit(NfaInst{NfaOp::Jmp, 0, 0, 0});
+            return Frag{pc, {static_cast<std::uint32_t>(pc) << 1}};
+        }
+
+        Frag concat(Frag a, Frag b) {
+            patch(a.outs, b.start);
+            return Frag{a.start, std::move(b.outs)};
+        }
+
+        Frag alt(Frag a, Frag b) {
+            const auto pc = emit(NfaInst{NfaOp::Split, 0, a.start, b.start});
+            return Frag{pc, join_outs(std::move(a.outs), b.outs)};
+        }
+
+        Frag clone_frag(std::size_t atom_start_pos, std::size_t atom_end_pos) {
+            const std::size_t saved_pos = pos;
+            const std::string_view saved_pat = pat;
+            pat = saved_pat.substr(atom_start_pos, atom_end_pos - atom_start_pos);
+            pos = 0;
+            Frag f = parse_atom();
+            pat = saved_pat;
+            pos = saved_pos;
+            return f;
+        }
+
+        [[nodiscard]] int hex_val(char c) const noexcept {
+            if (c >= '0' && c <= '9') return c - '0';
+            if (c >= 'a' && c <= 'f') return 10 + (c - 'a');
+            if (c >= 'A' && c <= 'F') return 10 + (c - 'A');
+            return -1;
+        }
+
+        [[nodiscard]] std::uint8_t parse_escape_byte(bool in_class, bool& is_shorthand, char& shorthand_ch) {
+            if (pos >= pat.size()) throw JsError("Invalid RegExp pattern");
+            const char c = pat[pos++];
+            is_shorthand = false;
+            switch (c) {
+                case 'd': case 'D': case 'w': case 'W': case 's': case 'S':
+                    is_shorthand = true;
+                    shorthand_ch = c;
+                    return 0;
+                case 'n': return '\n';
+                case 'r': return '\r';
+                case 't': return '\t';
+                case 'f': return '\f';
+                case 'v': return '\v';
+                case '0': return '\0';
+                case 'x': {
+                    if (pos + 2 <= pat.size()) {
+                        const int h1 = hex_val(pat[pos]);
+                        const int h2 = hex_val(pat[pos + 1]);
+                        if (h1 >= 0 && h2 >= 0) {
+                            pos += 2;
+                            return static_cast<std::uint8_t>((h1 << 4) | h2);
+                        }
+                    }
+                    return 'x';
+                }
+                default:
+                    if (!in_class && c >= '1' && c <= '9') throw JsError("Invalid RegExp pattern");
+                    return static_cast<std::uint8_t>(c);
+            }
+        }
+
+        Frag parse_class() {
+            bool negate = false;
+            if (pos < pat.size() && pat[pos] == '^') { negate = true; ++pos; }
+            NfaBitset bs{};
+            bool first = true;
+            bool closed = false;
+            while (pos < pat.size()) {
+                if (!first && pat[pos] == ']') { ++pos; closed = true; break; }
+                first = false;
+                bool is_sh = false;
+                char sh_ch = 0;
+                std::uint8_t ch = 0;
+                if (pat[pos] == '\\') {
+                    ++pos;
+                    ch = parse_escape_byte(true, is_sh, sh_ch);
+                } else {
+                    ch = static_cast<std::uint8_t>(pat[pos++]);
+                }
+                if (is_sh) {
+                    add_class_escape(bs, sh_ch);
+                    continue;
+                }
+                if (pos + 1 < pat.size() && pat[pos] == '-' && pat[pos + 1] != ']') {
+                    ++pos; // consume '-'
+                    bool is_sh2 = false;
+                    char sh_ch2 = 0;
+                    std::uint8_t hi = 0;
+                    if (pat[pos] == '\\') {
+                        ++pos;
+                        hi = parse_escape_byte(true, is_sh2, sh_ch2);
+                        if (is_sh2) throw JsError("Invalid RegExp pattern");
+                    } else {
+                        hi = static_cast<std::uint8_t>(pat[pos++]);
+                    }
+                    if (hi < ch) throw JsError("Invalid RegExp pattern");
+                    for (unsigned v = ch; v <= hi; ++v) bs.set(static_cast<std::uint8_t>(v));
+                } else {
+                    bs.set(ch);
+                }
+            }
+            if (!closed) throw JsError("Invalid RegExp pattern");
+            if (icase) bs.apply_icase();
+            if (negate) bs.invert();
+            const auto bidx = static_cast<std::uint16_t>(prog.bitsets.size());
+            prog.bitsets.push_back(bs);
+            const auto pc = emit(NfaInst{NfaOp::Bitset, 0, 0, bidx});
+            return Frag{pc, {static_cast<std::uint32_t>(pc) << 1}};
+        }
+
+        Frag parse_atom() {
+            if (pos >= pat.size()) throw JsError("Invalid RegExp pattern");
+            const char c = pat[pos++];
+            switch (c) {
+                case '^': {
+                    const auto pc = emit(NfaInst{NfaOp::AnchorStart, 0, 0, 0});
+                    return Frag{pc, {static_cast<std::uint32_t>(pc) << 1}};
+                }
+                case '$': {
+                    const auto pc = emit(NfaInst{NfaOp::AnchorEnd, 0, 0, 0});
+                    return Frag{pc, {static_cast<std::uint32_t>(pc) << 1}};
+                }
+                case '.': {
+                    const auto pc = emit(NfaInst{NfaOp::Any, 0, 0, 0});
+                    return Frag{pc, {static_cast<std::uint32_t>(pc) << 1}};
+                }
+                case '[':
+                    return parse_class();
+                case '(': {
+                    if (++depth > 32) throw JsError("RegExp pattern too complex");
+                    if (pos < pat.size() && pat[pos] == '?') {
+                        if (pos + 1 < pat.size() && pat[pos + 1] == ':') {
+                            pos += 2; // non-capturing group (?:...)
+                        } else {
+                            throw JsError("Invalid RegExp pattern"); // reject lookarounds fail-closed
+                        }
+                    }
+                    Frag inner = parse_alt();
+                    if (pos >= pat.size() || pat[pos] != ')') throw JsError("Invalid RegExp pattern");
+                    ++pos;
+                    --depth;
+                    return inner;
+                }
+                case '\\': {
+                    if (pos >= pat.size()) throw JsError("Invalid RegExp pattern");
+                    if (pat[pos] == 'b' || pat[pos] == 'B') {
+                        const NfaOp op = (pat[pos++] == 'b') ? NfaOp::WordBound : NfaOp::NotWordBound;
+                        const auto pc = emit(NfaInst{op, 0, 0, 0});
+                        return Frag{pc, {static_cast<std::uint32_t>(pc) << 1}};
+                    }
+                    bool is_sh = false;
+                    char sh_ch = 0;
+                    const std::uint8_t b = parse_escape_byte(false, is_sh, sh_ch);
+                    if (is_sh) {
+                        NfaBitset bs{};
+                        add_class_escape(bs, sh_ch);
+                        const auto bidx = add_bitset(bs);
+                        const auto pc = emit(NfaInst{NfaOp::Bitset, 0, 0, bidx});
+                        return Frag{pc, {static_cast<std::uint32_t>(pc) << 1}};
+                    }
+                    const std::uint8_t folded = icase ? kAsciiLowerLut[b] : b;
+                    const auto pc = emit(NfaInst{NfaOp::Byte, folded, 0, 0});
+                    return Frag{pc, {static_cast<std::uint32_t>(pc) << 1}};
+                }
+                case '*': case '+': case '?': case ')': case '|':
+                    throw JsError("Invalid RegExp pattern");
+                default: {
+                    const std::uint8_t b = static_cast<std::uint8_t>(c);
+                    const std::uint8_t folded = icase ? kAsciiLowerLut[b] : b;
+                    const auto pc = emit(NfaInst{NfaOp::Byte, folded, 0, 0});
+                    return Frag{pc, {static_cast<std::uint32_t>(pc) << 1}};
+                }
+            }
+        }
+
+        Frag parse_piece() {
+            const std::size_t atom_start = pos;
+            Frag f = parse_atom();
+            const std::size_t atom_end = pos;
+            if (pos >= pat.size()) return f;
+
+            const char q = pat[pos];
+            if (q == '*' || q == '+' || q == '?') {
+                ++pos;
+                if (pos < pat.size() && pat[pos] == '?') ++pos; // lazy modifier (same boolean match)
+                if (q == '?') {
+                    const auto sp = emit(NfaInst{NfaOp::Split, 0, f.start, 0});
+                    return Frag{sp, join_outs(std::move(f.outs), {((static_cast<std::uint32_t>(sp) << 1) | 1u)})};
+                }
+                if (q == '*') {
+                    const auto sp = emit(NfaInst{NfaOp::Split, 0, f.start, 0});
+                    patch(f.outs, sp);
+                    return Frag{sp, {((static_cast<std::uint32_t>(sp) << 1) | 1u)}};
+                }
+                // '+'
+                const auto sp = emit(NfaInst{NfaOp::Split, 0, f.start, 0});
+                patch(f.outs, sp);
+                return Frag{f.start, {((static_cast<std::uint32_t>(sp) << 1) | 1u)}};
+            }
+            if (q == '{') {
+                const std::size_t save = pos;
+                ++pos;
+                std::uint32_t min_r = 0;
+                std::size_t d1 = 0;
+                while (pos < pat.size() && pat[pos] >= '0' && pat[pos] <= '9') {
+                    min_r = min_r * 10u + static_cast<std::uint32_t>(pat[pos++] - '0');
+                    if (++d1 > 4) throw JsError("RegExp pattern too complex");
+                }
+                bool unbounded = false;
+                std::uint32_t max_r = min_r;
+                if (d1 > 0 && pos < pat.size() && pat[pos] == ',') {
+                    ++pos;
+                    if (pos < pat.size() && pat[pos] == '}') {
+                        unbounded = true;
+                    } else {
+                        max_r = 0;
+                        std::size_t d2 = 0;
+                        while (pos < pat.size() && pat[pos] >= '0' && pat[pos] <= '9') {
+                            max_r = max_r * 10u + static_cast<std::uint32_t>(pat[pos++] - '0');
+                            if (++d2 > 4) throw JsError("RegExp pattern too complex");
+                        }
+                        if (d2 == 0) { pos = save; return f; }
+                    }
+                }
+                if (d1 == 0 || pos >= pat.size() || pat[pos] != '}') {
+                    pos = save;
+                    return f;
+                }
+                ++pos; // consume '}'
+                if (pos < pat.size() && pat[pos] == '?') ++pos;
+                if ((!unbounded && max_r < min_r) || min_r > kMaxRepeat || (!unbounded && max_r > kMaxRepeat)) {
+                    throw JsError("RegExp pattern too complex");
+                }
+
+                Frag res = (min_r == 0) ? make_empty() : std::move(f);
+                if (min_r == 0) {
+                    // Discard initial compiled atom from the fragment chain (still harmless unreachable insts)
+                }
+                for (std::uint32_t k = 1; k < min_r; ++k) {
+                    res = concat(std::move(res), clone_frag(atom_start, atom_end));
+                }
+                if (unbounded) {
+                    Frag tail = (min_r == 0) ? std::move(f) : clone_frag(atom_start, atom_end);
+                    const auto sp = emit(NfaInst{NfaOp::Split, 0, tail.start, 0});
+                    patch(tail.outs, sp);
+                    Frag star{sp, {((static_cast<std::uint32_t>(sp) << 1) | 1u)}};
+                    res = (min_r == 0) ? std::move(star) : concat(std::move(res), std::move(star));
+                } else {
+                    for (std::uint32_t k = min_r; k < max_r; ++k) {
+                        Frag opt_atom = (k == 0) ? std::move(f) : clone_frag(atom_start, atom_end);
+                        const auto sp = emit(NfaInst{NfaOp::Split, 0, opt_atom.start, 0});
+                        Frag opt_frag{sp, join_outs(std::move(opt_atom.outs), {((static_cast<std::uint32_t>(sp) << 1) | 1u)})};
+                        res = (min_r == 0 && k == 0) ? std::move(opt_frag) : concat(std::move(res), std::move(opt_frag));
+                    }
+                }
+                return res;
+            }
+            return f;
+        }
+
+        Frag parse_concat() {
+            if (pos >= pat.size() || pat[pos] == '|' || pat[pos] == ')') return make_empty();
+            Frag f = parse_piece();
+            while (pos < pat.size() && pat[pos] != '|' && pat[pos] != ')') {
+                f = concat(std::move(f), parse_piece());
+            }
+            return f;
+        }
+
+        Frag parse_alt() {
+            Frag f = parse_concat();
+            while (pos < pat.size() && pat[pos] == '|') {
+                ++pos;
+                f = alt(std::move(f), parse_concat());
+            }
+            return f;
+        }
+    };
+
+    static NfaProgram compile(std::string_view pat, bool icase) {
+        NfaProgram prog{};
+        prog.icase = icase;
+        prog.insts.reserve(std::min<std::size_t>(pat.size() * 2 + 8, kMaxInsts));
+        Compiler c{pat, 0, icase, 0, prog};
+        auto frag = c.parse_alt();
+        if (c.pos != pat.size()) throw JsError("Invalid RegExp pattern");
+        const auto match_pc = c.emit(NfaInst{NfaOp::Match, 0, 0, 0});
+        c.patch(frag.outs, match_pc);
+        prog.start_pc = frag.start;
+        prog.anchored_start = (prog.insts[frag.start].op == NfaOp::AnchorStart);
+        return prog;
+    }
+
+    [[nodiscard]] bool search(std::string_view input, RuntimeLimits* lim) const {
+        struct Scratch {
+            std::vector<std::uint16_t> curr;
+            std::vector<std::uint16_t> next;
+            std::vector<std::uint16_t> eps;
+            std::vector<std::uint32_t> seen_gen;
+            std::uint32_t gen = 1;
+        };
+        thread_local Scratch sc;
+        const std::size_t n_insts = insts.size();
+        if (sc.seen_gen.size() < n_insts) sc.seen_gen.assign(n_insts, 0);
+        sc.curr.clear();
+        sc.next.clear();
+
+        auto next_gen = [&]() noexcept -> std::uint32_t {
+            if (++sc.gen == 0) {
+                std::fill(sc.seen_gen.begin(), sc.seen_gen.end(), 0u);
+                sc.gen = 1;
+            }
+            return sc.gen;
+        };
+
+        const std::size_t n = input.size();
+        const auto* data = reinterpret_cast<const std::uint8_t*>(input.data());
+        bool matched = false;
+
+        auto add_closure = [&](std::vector<std::uint16_t>& dst, std::uint16_t start, std::size_t pos, std::uint32_t g) noexcept {
+            sc.eps.clear();
+            sc.eps.push_back(start);
+            while (!sc.eps.empty()) {
+                const std::uint16_t pc = sc.eps.back();
+                sc.eps.pop_back();
+                if (sc.seen_gen[pc] == g) continue;
+                sc.seen_gen[pc] = g;
+                const NfaInst& ins = insts[pc];
+                switch (ins.op) {
+                    case NfaOp::Match:
+                        matched = true;
+                        return;
+                    case NfaOp::Jmp:
+                        sc.eps.push_back(ins.out1);
+                        break;
+                    case NfaOp::Split:
+                        sc.eps.push_back(ins.out2);
+                        sc.eps.push_back(ins.out1);
+                        break;
+                    case NfaOp::AnchorStart:
+                        if (pos == 0) sc.eps.push_back(ins.out1);
+                        break;
+                    case NfaOp::AnchorEnd:
+                        if (pos == n) sc.eps.push_back(ins.out1);
+                        break;
+                    case NfaOp::WordBound: {
+                        const bool prev_w = (pos > 0) && nfa_is_word_byte(data[pos - 1]);
+                        const bool cur_w = (pos < n) && nfa_is_word_byte(data[pos]);
+                        if (prev_w != cur_w) sc.eps.push_back(ins.out1);
+                        break;
+                    }
+                    case NfaOp::NotWordBound: {
+                        const bool prev_w = (pos > 0) && nfa_is_word_byte(data[pos - 1]);
+                        const bool cur_w = (pos < n) && nfa_is_word_byte(data[pos]);
+                        if (prev_w == cur_w) sc.eps.push_back(ins.out1);
+                        break;
+                    }
+                    default:
+                        dst.push_back(pc);
+                        break;
+                }
+            }
+        };
+
+        std::uint32_t cur_g = next_gen();
+        add_closure(sc.curr, start_pc, 0, cur_g);
+        if (matched) return true;
+
+        for (std::size_t pos = 0; pos < n; ++pos) {
+            if (lim != nullptr && (pos & 63u) == 63u) [[unlikely]] lim->tick(0);
+            const std::uint8_t raw = data[pos];
+            const std::uint8_t folded = icase ? kAsciiLowerLut[raw] : raw;
+            sc.next.clear();
+            const std::uint32_t ng = next_gen();
+
+            for (std::uint16_t pc : sc.curr) {
+                const NfaInst& ins = insts[pc];
+                bool ok = false;
+                if (ins.op == NfaOp::Byte) {
+                    ok = (folded == ins.byte_val);
+                } else if (ins.op == NfaOp::Bitset) {
+                    ok = bitsets[ins.out2].test(raw);
+                } else if (ins.op == NfaOp::Any) {
+                    ok = (raw != '\n' && raw != '\r');
+                }
+                if (ok) {
+                    add_closure(sc.next, ins.out1, pos + 1, ng);
+                    if (matched) return true;
+                }
+            }
+            if (!anchored_start) {
+                add_closure(sc.next, start_pc, pos + 1, ng);
+                if (matched) return true;
+            } else if (sc.next.empty()) {
+                return false;
+            }
+            sc.curr.swap(sc.next);
+        }
+        return false;
+    }
+};
+
 struct FastRegExp {
     struct Branch {
         std::string needle;
@@ -243,9 +784,9 @@ struct FastRegExp {
     bool icase = false;
     bool use_fast_alts = false;
     std::vector<Branch> branches;
-    std::optional<std::regex> std_re;
+    NfaProgram nfa;
 
-    [[nodiscard]] bool test(std::string_view input) const {
+    [[nodiscard]] bool test(std::string_view input, RuntimeLimits* lim = nullptr) const {
         if (use_fast_alts) [[likely]] {
             if (!icase) {
                 for (const auto& b : branches) {
@@ -274,7 +815,7 @@ struct FastRegExp {
             }
             return false;
         }
-        return std::regex_search(input.begin(), input.end(), *std_re);
+        return nfa.search(input, lim);
     }
 
     static std::shared_ptr<const FastRegExp> compile(std::string_view pat, bool icase) {
@@ -316,13 +857,7 @@ struct FastRegExp {
             re->branches = std::move(brs);
             return re;
         }
-        auto opt = std::regex::ECMAScript;
-        if (icase) opt |= std::regex::icase;
-        try {
-            re->std_re.emplace(pat.data(), pat.size(), opt);
-        } catch (const std::regex_error&) {
-            throw JsError("Invalid RegExp pattern");
-        }
+        re->nfa = NfaProgram::compile(pat, icase);
         return re;
     }
 };
@@ -361,24 +896,83 @@ struct JsFn {
 };
 
 struct JsObj {
+    static constexpr std::uint32_t kEmptyBucket = 0xFFFFFFFFu;
     bool frozen = false;
     std::vector<std::pair<std::string, JsVal>> props;
+    std::vector<std::uint64_t> prop_hashes;
+    std::vector<std::uint32_t> hash_buckets;
     std::shared_ptr<const FastRegExp> regex_data;
 
-    [[nodiscard]] bool has_own(std::string_view k) const noexcept {
-        for (const auto& [pk, _] : props) {
-            if (pk == k) return true;
+    void rehash(std::size_t cap) {
+        hash_buckets.assign(cap, kEmptyBucket);
+        const std::size_t mask = cap - 1;
+        if (prop_hashes.size() < props.size()) {
+            prop_hashes.resize(props.size());
+            for (std::size_t i = 0; i < props.size(); ++i) {
+                prop_hashes[i] = js_hash_str(props[i].first);
+            }
         }
+        for (std::uint32_t i = 0; i < static_cast<std::uint32_t>(props.size()); ++i) {
+            std::size_t slot = static_cast<std::size_t>(prop_hashes[i]) & mask;
+            while (hash_buckets[slot] != kEmptyBucket) slot = (slot + 1) & mask;
+            hash_buckets[slot] = i;
+        }
+    }
+
+    [[nodiscard]] std::size_t find_idx(std::string_view k) const noexcept {
+        if (hash_buckets.empty()) [[likely]] {
+            for (std::size_t i = 0; i < props.size(); ++i) {
+                if (props[i].first == k) return i;
+            }
+            return std::string_view::npos;
+        }
+        const std::uint64_t h = js_hash_str(k);
+        const std::size_t mask = hash_buckets.size() - 1;
+        std::size_t slot = static_cast<std::size_t>(h) & mask;
+        for (;;) {
+            const std::uint32_t idx = hash_buckets[slot];
+            if (idx == kEmptyBucket) return std::string_view::npos;
+            if (prop_hashes[idx] == h && props[idx].first == k) return idx;
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    [[nodiscard]] bool has_own(std::string_view k) const noexcept {
+        if (find_idx(k) != std::string_view::npos) return true;
         if (regex_data && (k == "source" || k == "test")) return true;
         return false;
     }
     [[nodiscard]] JsVal get(std::string_view k) const;
     void set(std::string_view k, JsVal val) {
         if (frozen) [[unlikely]] throw JsError("Cannot modify frozen object");
-        for (auto& [pk, pv] : props) {
-            if (pk == k) { pv = val; return; }
+        if (hash_buckets.empty()) {
+            for (auto& [pk, pv] : props) {
+                if (pk == k) { pv = val; return; }
+            }
+            props.emplace_back(std::string(k), val);
+            if (props.size() > 8) rehash(32);
+            return;
         }
+        const std::uint64_t h = js_hash_str(k);
+        const std::size_t mask = hash_buckets.size() - 1;
+        std::size_t slot = static_cast<std::size_t>(h) & mask;
+        for (;;) {
+            const std::uint32_t idx = hash_buckets[slot];
+            if (idx == kEmptyBucket) break;
+            if (prop_hashes[idx] == h && props[idx].first == k) {
+                props[idx].second = val;
+                return;
+            }
+            slot = (slot + 1) & mask;
+        }
+        const auto new_idx = static_cast<std::uint32_t>(props.size());
         props.emplace_back(std::string(k), val);
+        prop_hashes.push_back(h);
+        if ((props.size() * 10) >= (hash_buckets.size() * 7)) {
+            rehash(hash_buckets.size() * 2);
+        } else {
+            hash_buckets[slot] = new_idx;
+        }
     }
 };
 
@@ -421,6 +1015,8 @@ struct JsArena {
         JsObj* o = objs.alloc_raw();
         o->frozen = false;
         o->props.clear();
+        o->prop_hashes.clear();
+        o->hash_buckets.clear();
         if (reserve_props > o->props.capacity()) o->props.reserve(reserve_props);
         o->regex_data.reset();
         return o;
@@ -470,8 +1066,15 @@ struct JsArena {
             const std::size_t n = std::min<std::size_t>(objs.used, 64);
             for (std::size_t i = 0; i < n; ++i) {
                 auto& o = objs.slabs[0]->items[i];
-                if (o.props.capacity() > 64) std::vector<std::pair<std::string, JsVal>>().swap(o.props);
-                else o.props.clear();
+                if (o.props.capacity() > 64) {
+                    std::vector<std::pair<std::string, JsVal>>().swap(o.props);
+                    std::vector<std::uint64_t>().swap(o.prop_hashes);
+                    std::vector<std::uint32_t>().swap(o.hash_buckets);
+                } else {
+                    o.props.clear();
+                    o.prop_hashes.clear();
+                    o.hash_buckets.clear();
+                }
                 o.regex_data.reset();
                 o.frozen = false;
             }
@@ -523,8 +1126,8 @@ struct JsArenaScope {
 };
 
 JsVal JsObj::get(std::string_view k) const {
-    for (const auto& [pk, pv] : props) {
-        if (pk == k) return pv;
+    if (const std::size_t idx = find_idx(k); idx != std::string_view::npos) {
+        return props[idx].second;
     }
     if (regex_data) {
         if (k == "source") return JsVal{&regex_data->source};
@@ -532,17 +1135,17 @@ JsVal JsObj::get(std::string_view k) const {
             JsFn* tf = tls_js_arena().new_fn();
             auto re = regex_data;
             tf->native_closure = [re = std::move(re)](RuntimeLimits& l, std::span<const JsVal> ta) -> JsVal {
-                if (ta.empty()) { l.tick(0); return JsVal{re->test({})}; }
+                if (ta.empty()) { l.tick(0); return JsVal{re->test({}, &l)}; }
                 if (ta[0].is_str()) {
                     const auto& s = ta[0].as_str_unchecked();
                     if (s.size() > 16384) throw JsError("RegExp input too long");
                     l.tick(s.size());
-                    return JsVal{re->test(s)};
+                    return JsVal{re->test(s, &l)};
                 }
                 std::string s = ta[0].to_str();
                 if (s.size() > 16384) throw JsError("RegExp input too long");
                 l.tick(s.size());
-                return JsVal{re->test(s)};
+                return JsVal{re->test(s, &l)};
             };
             return JsVal{tf};
         }
@@ -2821,6 +3424,7 @@ struct JsVmFrame {
     std::size_t pc = 0;
     std::size_t base = 0;
     std::uint16_t ret_slot = 0;
+    std::uint64_t owned_str_mask = 0;
     std::vector<JsVal*> boxes;
     std::vector<ActiveTry> tries;
 };
@@ -2942,6 +3546,37 @@ struct JsVmRunState {
     const Instr* ip = code + cf->pc;
     const JsVal* consts = pr->consts.data();
     JsVal* regs = pool.stack.data() + cf->base;
+    std::uint64_t owned_str_mask = 0;
+    auto clear_owned = [&](std::uint16_t r) noexcept {
+        if (r < 64) owned_str_mask &= ~(1ULL << r);
+    };
+    auto set_owned = [&](std::uint16_t r) noexcept {
+        if (r < 64) owned_str_mask |= (1ULL << r);
+    };
+    auto clear_owned_range = [&](std::uint16_t start, std::uint16_t count) noexcept {
+        for (std::uint16_t k = 0; k < count; ++k) {
+            const std::uint16_t r = static_cast<std::uint16_t>(start + k);
+            if (r >= 64) break;
+            owned_str_mask &= ~(1ULL << r);
+        }
+    };
+    auto append_val_to_str = [](std::string& dst, const JsVal& v) {
+        if (v.is_str()) {
+            dst.append(v.as_str_unchecked());
+        } else if (v.is_num()) {
+            const double d = v.as_num_unchecked();
+            if (std::floor(d) == d && std::abs(d) < 1e15) {
+                char buf[32];
+                auto [p, ec] = std::to_chars(buf, buf + sizeof(buf), static_cast<std::int64_t>(d));
+                (void)ec;
+                dst.append(buf, static_cast<std::size_t>(p - buf));
+            } else {
+                dst.append(v.to_str());
+            }
+        } else {
+            dst.append(v.to_str());
+        }
+    };
 
     std::ptrdiff_t steps_rem = 0;
     std::ptrdiff_t step_batch = 0;
@@ -3021,32 +3656,42 @@ struct JsVmRunState {
 #endif
 
         JS_CASE(LoadUndef) {
+            clear_owned(ins.a);
             regs[ins.a].set_undef();
             JS_DISPATCH();
         }
         JS_CASE(LoadNull) {
+            clear_owned(ins.a);
             regs[ins.a].set_null();
             JS_DISPATCH();
         }
         JS_CASE(LoadBool) {
+            clear_owned(ins.a);
             regs[ins.a].set_bool(ins.b != 0);
             JS_DISPATCH();
         }
         JS_CASE(LoadK) {
+            clear_owned(ins.a);
             regs[ins.a] = consts[ins.b];
             JS_DISPATCH();
         }
         JS_CASE(Move) {
-            regs[ins.a] = regs[ins.b];
+            if (ins.a != ins.b) {
+                clear_owned(ins.a);
+                clear_owned(ins.b);
+                regs[ins.a] = regs[ins.b];
+            }
             JS_DISPATCH();
         }
         JS_CASE(GetGlobal) {
             auto v = stdlib.try_get(pr->names[ins.b]);
             if (!v) [[unlikely]] { sync_steps(); throw JsError("ReferenceError: " + pr->names[ins.b]); }
+            clear_owned(ins.a);
             regs[ins.a] = *v;
             JS_DISPATCH();
         }
         JS_CASE(TypeofGlobal) {
+            clear_owned(ins.a);
             auto v = stdlib.try_get(pr->names[ins.b]);
             if (!v || v->is_undef()) regs[ins.a].set_str(&kJsStrUndefined);
             else if (v->is_bool()) regs[ins.a].set_str(&kJsStrBoolean);
@@ -3066,43 +3711,52 @@ struct JsVmRunState {
         }
 
         JS_CASE(NewBox) {
+            if (ins.b != kNoSlot) clear_owned(ins.b);
             cf->boxes[ins.a] = arena.new_box(ins.b == kNoSlot ? JsVal{} : regs[ins.b]);
             JS_DISPATCH();
         }
         JS_CASE(LoadBox) {
+            clear_owned(ins.a);
             regs[ins.a] = *cf->boxes[ins.b];
             JS_DISPATCH();
         }
         JS_CASE(StoreBox) {
+            clear_owned(ins.b);
             *cf->boxes[ins.a] = regs[ins.b];
             JS_DISPATCH();
         }
         JS_CASE(GetUpval) {
+            clear_owned(ins.a);
             regs[ins.a] = *cf->fn->upvals[ins.b];
             JS_DISPATCH();
         }
         JS_CASE(SetUpval) {
+            clear_owned(ins.b);
             *cf->fn->upvals[ins.a] = regs[ins.b];
             JS_DISPATCH();
         }
 
         JS_CASE(NewObj) {
+            clear_owned(ins.a);
             JsObj* o = arena.new_obj(ins.b);
             charge_mem(static_cast<std::size_t>(ins.b) * 32);
             regs[ins.a].set_obj(o);
             JS_DISPATCH();
         }
         JS_CASE(NewArr) {
+            clear_owned(ins.a);
             JsArr* a = arena.new_arr(ins.b);
             charge_mem(static_cast<std::size_t>(ins.b) * 16);
             regs[ins.a].set_arr(a);
             JS_DISPATCH();
         }
         JS_CASE(ArrPushReg) {
+            clear_owned(ins.b);
             regs[ins.a].as_arr_unchecked()->items.push_back(regs[ins.b]);
             JS_DISPATCH();
         }
         JS_CASE(GetProp) {
+            clear_owned(ins.a);
             const JsVal recv = regs[ins.b];
             if (ins.flags != 0 && (recv.is_undef() || recv.is_null())) {
                 regs[ins.a].set_undef();
@@ -3113,6 +3767,7 @@ struct JsVmRunState {
             JS_DISPATCH();
         }
         JS_CASE(SetProp) {
+            clear_owned(ins.c);
             const JsVal recv = regs[ins.a];
             if (!recv.is_obj()) [[unlikely]] { sync_steps(); throw JsError("Cannot set property on non-object"); }
             JsObj* o = recv.as_obj_unchecked();
@@ -3121,6 +3776,7 @@ struct JsVmRunState {
             JS_DISPATCH();
         }
         JS_CASE(GetIdx) {
+            clear_owned(ins.a);
             const JsVal recv = regs[ins.b];
             const JsVal idx = regs[ins.c];
             if (recv.is_arr() && idx.is_num()) {
@@ -3150,13 +3806,37 @@ struct JsVmRunState {
             const JsVal l = regs[ins.b];
             const JsVal r = regs[ins.c];
             if (l.is_num() && r.is_num()) [[likely]] {
+                clear_owned(ins.a);
                 regs[ins.a].set_num(l.as_num_unchecked() + r.as_num_unchecked());
             } else if (l.is_str() || r.is_str()) {
-                std::string cat = l.to_str();
-                cat += r.to_str();
-                charge_mem(cat.size());
-                regs[ins.a].set_str(arena.new_string(std::move(cat)));
+                if (l.is_str() && ins.a == ins.b && ins.a < 64 && ((owned_str_mask >> ins.a) & 1ULL) != 0ULL) [[likely]] {
+                    auto* dst = const_cast<std::string*>(l.u.str);
+                    const std::size_t before = dst->size();
+                    if (ins.c == ins.a) {
+                        dst->reserve(before * 2);
+                        dst->append(dst->data(), before);
+                    } else {
+                        append_val_to_str(*dst, r);
+                    }
+                    charge_mem(dst->size() - before);
+                } else {
+                    std::string cat;
+                    if (l.is_str() && r.is_str()) {
+                        const auto& ls = l.as_str_unchecked();
+                        const auto& rs = r.as_str_unchecked();
+                        cat.reserve(ls.size() + rs.size());
+                        cat.append(ls);
+                        cat.append(rs);
+                    } else {
+                        append_val_to_str(cat, l);
+                        append_val_to_str(cat, r);
+                    }
+                    charge_mem(cat.size());
+                    regs[ins.a].set_str(arena.new_string(std::move(cat)));
+                    set_owned(ins.a);
+                }
             } else {
+                clear_owned(ins.a);
                 regs[ins.a].set_num((l.is_num() ? l.as_num_unchecked() : 0.0) +
                                     (r.is_num() ? r.as_num_unchecked() : 0.0));
             }
@@ -3187,13 +3867,23 @@ struct JsVmRunState {
             const JsVal l = regs[ins.b];
             const double rk = consts[ins.c].as_num_unchecked();
             if (l.is_num()) [[likely]] {
+                clear_owned(ins.a);
                 regs[ins.a].set_num(l.as_num_unchecked() + rk);
             } else if (l.is_str()) {
-                std::string cat = l.as_str_unchecked();
-                cat += consts[ins.c].to_str();
-                charge_mem(cat.size());
-                regs[ins.a].set_str(arena.new_string(std::move(cat)));
+                if (ins.a == ins.b && ins.a < 64 && ((owned_str_mask >> ins.a) & 1ULL) != 0ULL) [[likely]] {
+                    auto* dst = const_cast<std::string*>(l.u.str);
+                    const std::size_t before = dst->size();
+                    append_val_to_str(*dst, consts[ins.c]);
+                    charge_mem(dst->size() - before);
+                } else {
+                    std::string cat = l.as_str_unchecked();
+                    append_val_to_str(cat, consts[ins.c]);
+                    charge_mem(cat.size());
+                    regs[ins.a].set_str(arena.new_string(std::move(cat)));
+                    set_owned(ins.a);
+                }
             } else {
+                clear_owned(ins.a);
                 regs[ins.a].set_num(rk);
             }
             JS_DISPATCH();
@@ -3244,6 +3934,7 @@ struct JsVmRunState {
             JS_DISPATCH();
         }
         JS_CASE(Typeof) {
+            clear_owned(ins.a);
             const JsVal v = regs[ins.b];
             if (v.is_undef()) regs[ins.a].set_str(&kJsStrUndefined);
             else if (v.is_bool()) regs[ins.a].set_str(&kJsStrBoolean);
@@ -3342,6 +4033,7 @@ struct JsVmRunState {
             if (idx >= items.size()) {
                 ip += ins.sbx();
             } else {
+                clear_owned(static_cast<std::uint16_t>(ins.a + 2));
                 regs[ins.a + 2] = items[idx];
                 regs[ins.a + 1].set_num(static_cast<double>(idx + 1));
             }
@@ -3358,6 +4050,7 @@ struct JsVmRunState {
             if (idx >= props.size()) {
                 ip += ins.sbx();
             } else {
+                clear_owned(static_cast<std::uint16_t>(ins.a + 2));
                 regs[ins.a + 2].set_str(arena.new_string(props[idx].first));
                 regs[ins.a + 1].set_num(static_cast<double>(idx + 1));
             }
@@ -3377,6 +4070,7 @@ struct JsVmRunState {
             JS_DISPATCH();
         }
         JS_CASE(Call) {
+            clear_owned_range(ins.a, static_cast<std::uint16_t>(ins.b + 1));
             const JsVal callee = regs[ins.a];
             if (!callee.is_fn()) [[unlikely]] { sync_steps(); throw JsError("Value is not callable"); }
             const JsFn* fn = callee.as_fn_unchecked();
@@ -3421,6 +4115,7 @@ struct JsVmRunState {
             const JsProto* cpr = fn->proto;
             const Instr* next_code = cpr->code.data();
             cf->pc = static_cast<std::size_t>(ip - code);
+            cf->owned_str_mask = owned_str_mask;
             const std::size_t new_base = cf->base + ins.a + 1;
             ++fp;
             if (cpr->num_boxes == 0 && ins.b == cpr->num_params &&
@@ -3432,10 +4127,12 @@ struct JsVmRunState {
                 nf.pc = 0;
                 nf.base = new_base;
                 nf.ret_slot = ins.a;
+                nf.owned_str_mask = 0;
                 const std::size_t need_hw = new_base + cpr->max_regs + 4;
                 if (need_hw > st.high_water) st.high_water = need_hw;
             } else {
                 st.init_frame(fp, fn, new_base, ins.b, ins.a, nullptr);
+                pool.frames[fp].owned_str_mask = 0;
             }
             cf = &pool.frames[fp];
             pr = cpr;
@@ -3443,9 +4140,11 @@ struct JsVmRunState {
             ip = next_code;
             consts = pr->consts.data();
             regs = pool.stack.data() + cf->base;
+            owned_str_mask = 0;
             JS_DISPATCH();
         }
         JS_CASE(CallMethod) {
+            clear_owned_range(ins.a, static_cast<std::uint16_t>(ins.c + 1));
             const bool opt = (ins.flags & 0x80u) != 0;
             const auto mid = static_cast<MethodId>(ins.flags & 0x7Fu);
             const JsVal recv = regs[ins.a];
@@ -3494,21 +4193,27 @@ struct JsVmRunState {
             }
             if (recv.is_obj()) [[likely]] {
                 const auto& obj = *recv.as_obj_unchecked();
-                // Zero-alloc direct RegExp.test() fast path!
+                // Zero-alloc direct RegExp.test() fast path with Thompson NFA metering!
                 if (mid == MethodId::Test && obj.regex_data) [[likely]] {
                     const auto& re = *obj.regex_data;
                     if (ins.c == 0) {
-                        regs[ins.a].set_bool(re.test({}));
+                        regs[ins.a].set_bool(re.test({}, &lim));
                     } else if (regs[ins.a + 1].is_str()) [[likely]] {
                         const auto& s = regs[ins.a + 1].as_str_unchecked();
                         if (s.size() > 16384) { sync_steps(); throw JsError("RegExp input too long"); }
                         charge_mem(s.size());
-                        regs[ins.a].set_bool(re.test(s));
+                        if (!re.use_fast_alts) sync_steps();
+                        const bool matched = re.test(s, &lim);
+                        if (!re.use_fast_alts) reload_steps();
+                        regs[ins.a].set_bool(matched);
                     } else {
                         std::string s = regs[ins.a + 1].to_str();
                         if (s.size() > 16384) { sync_steps(); throw JsError("RegExp input too long"); }
                         charge_mem(s.size());
-                        regs[ins.a].set_bool(re.test(s));
+                        if (!re.use_fast_alts) sync_steps();
+                        const bool matched = re.test(s, &lim);
+                        if (!re.use_fast_alts) reload_steps();
+                        regs[ins.a].set_bool(matched);
                     }
                     JS_DISPATCH();
                 }
@@ -3556,21 +4261,25 @@ struct JsVmRunState {
                 const JsProto* cpr = fn->proto;
                 const Instr* next_code = cpr->code.data();
                 cf->pc = static_cast<std::size_t>(ip - code);
+                cf->owned_str_mask = owned_str_mask;
                 const std::size_t new_base = cf->base + ins.a + 1;
                 ++fp;
                 st.init_frame(fp, fn, new_base, ins.c, ins.a, nullptr);
+                pool.frames[fp].owned_str_mask = 0;
                 cf = &pool.frames[fp];
                 pr = cpr;
                 code = next_code;
                 ip = next_code;
                 consts = pr->consts.data();
                 regs = pool.stack.data() + cf->base;
+                owned_str_mask = 0;
                 JS_DISPATCH();
             }
             sync_steps();
             throw JsError("Cannot read property '" + pr->names[ins.b] + "' of primitive/undefined");
         }
         JS_CASE(Return) {
+            owned_str_mask = 0;
             const JsVal rv = (ins.b != 0) ? regs[ins.a] : JsVal{};
             if (!cf->tries.empty()) [[unlikely]] {
                 sync_steps();
@@ -3585,6 +4294,7 @@ struct JsVmRunState {
                 ip = code + cf->pc;
                 consts = pr->consts.data();
                 regs = pool.stack.data() + cf->base;
+                owned_str_mask = 0;
                 JS_DISPATCH();
             }
             if (fp == entry_fp) [[unlikely]] {
@@ -3607,15 +4317,19 @@ struct JsVmRunState {
             ip = caller_ip;
             consts = pr->consts.data();
             regs = cregs;
+            owned_str_mask = caller.owned_str_mask;
+            clear_owned(ret_slot);
             JS_DISPATCH();
         }
         JS_CASE(ExportDefault) {
+            clear_owned(ins.a);
             if (!out_export || out_export->has_value()) { sync_steps(); throw JsError("Invalid export default"); }
             *out_export = regs[ins.a];
             JS_DISPATCH();
         }
 
         JS_CASE(EnterTry) {
+            owned_str_mask = 0;
             {
                 ActiveTry tr{};
                 tr.desc = &pr->try_descs[ins.a];
@@ -3628,6 +4342,7 @@ struct JsVmRunState {
             JS_DISPATCH();
         }
         JS_CASE(LeaveTryFinally) {
+            owned_str_mask = 0;
             ActiveTry& tr = cf->tries.back();
             tr.in_finally = true;
             tr.pending = ActiveTry::Pending::None;
@@ -3636,6 +4351,7 @@ struct JsVmRunState {
             JS_DISPATCH();
         }
         JS_CASE(EndFinally) {
+            owned_str_mask = 0;
             {
                 sync_steps();
                 ActiveTry tr = std::move(cf->tries.back());
@@ -3665,6 +4381,7 @@ struct JsVmRunState {
             JS_DISPATCH();
         }
         JS_CASE(ExitViaTry) {
+            owned_str_mask = 0;
             sync_steps();
             const std::size_t cur_pc = static_cast<std::size_t>(ip - code);
             const std::size_t target = static_cast<std::size_t>(static_cast<std::ptrdiff_t>(cur_pc) + ins.sbx());

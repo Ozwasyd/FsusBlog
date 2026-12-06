@@ -69,6 +69,73 @@ void save_ext_state(const sys::DirFd& dir, const json::Value& doc) {
     dir.fsync_dir();
 }
 
+[[nodiscard]] std::vector<std::uint8_t> read_file_fast_bytes(std::string_view path, std::string_view err_msg) {
+    std::ifstream ifs(std::string(path), std::ios::binary | std::ios::ate);
+    if (!ifs) throw std::runtime_error(std::string(err_msg));
+    const std::streampos end_pos = ifs.tellg();
+    std::vector<std::uint8_t> out;
+    if (end_pos > 0) {
+        out.resize(static_cast<std::size_t>(end_pos));
+        ifs.seekg(0, std::ios::beg);
+        if (!ifs.read(reinterpret_cast<char*>(out.data()), static_cast<std::streamsize>(out.size()))) {
+            throw std::runtime_error(std::string(err_msg));
+        }
+        return out;
+    }
+    ifs.seekg(0, std::ios::beg);
+    std::array<char, 65536> buf{};
+    while (ifs) {
+        ifs.read(buf.data(), static_cast<std::streamsize>(buf.size()));
+        const std::streamsize got = ifs.gcount();
+        if (got > 0) {
+            out.insert(out.end(), reinterpret_cast<const std::uint8_t*>(buf.data()),
+                       reinterpret_cast<const std::uint8_t*>(buf.data()) + got);
+        }
+    }
+    return out;
+}
+
+[[nodiscard]] std::string read_file_fast_str(std::string_view path, std::string_view err_msg) {
+    std::ifstream ifs(std::string(path), std::ios::binary | std::ios::ate);
+    if (!ifs) throw std::runtime_error(std::string(err_msg));
+    const std::streampos end_pos = ifs.tellg();
+    std::string out;
+    if (end_pos > 0) {
+        out.resize(static_cast<std::size_t>(end_pos));
+        ifs.seekg(0, std::ios::beg);
+        if (!ifs.read(out.data(), static_cast<std::streamsize>(out.size()))) {
+            throw std::runtime_error(std::string(err_msg));
+        }
+        return out;
+    }
+    ifs.seekg(0, std::ios::beg);
+    std::array<char, 65536> buf{};
+    while (ifs) {
+        ifs.read(buf.data(), static_cast<std::streamsize>(buf.size()));
+        const std::streamsize got = ifs.gcount();
+        if (got > 0) out.append(buf.data(), static_cast<std::size_t>(got));
+    }
+    return out;
+}
+
+[[nodiscard]] std::optional<std::array<std::uint8_t, 48>> stream_sha384_file(
+    const sys::FileFd& fd, std::size_t max_bytes) {
+    const auto st = fd.fstat_info();
+    if (!st.is_regular || st.size > max_bytes) return std::nullopt;
+    crypto::Sha384 h;
+    std::vector<std::uint8_t> chunk(std::min<std::size_t>(st.size > 0 ? st.size : 1, 256 * 1024));
+    std::uint64_t off = 0;
+    while (off < st.size) {
+        const std::size_t want = std::min<std::size_t>(chunk.size(), st.size - off);
+        const std::size_t got = fd.pread_exact(std::span<std::uint8_t>(chunk.data(), want), off);
+        if (got == 0) break;
+        h.update(std::span<const std::uint8_t>(chunk.data(), got));
+        off += got;
+    }
+    if (off != st.size) return std::nullopt;
+    return h.finalize();
+}
+
 } // namespace
 
 // =============================================================================
@@ -81,45 +148,65 @@ int cmd_publication_canonical_verify_ext(std::span<const std::string_view> rest)
 
     pg::PgResult rows;
     if (filter_pub) {
-        rows = db.query_args("SELECT ap.publication_id, ap.article_id, ap.revision, ap.published_at, ar.title, "
+        rows = db.query_args(
+            "SELECT ap.publication_id, ap.article_id, ap.revision, ap.published_at, ar.title, "
             "       COALESCE(ar.author_summary, ''), ar.body, COALESCE(arc.category_id, 0), "
-            "       encode(c.content_sha384, 'hex') "
+            "       encode(c.content_sha384, 'hex'), "
+            "       COALESCE(rt.tag_ids, ARRAY[]::int4[]) "
             "FROM public.article_publication ap "
             "JOIN public.article_revision ar ON ar.article_id = ap.article_id AND ar.revision = ap.revision "
             "LEFT JOIN public.article_revision_category arc ON arc.article_id = ap.article_id AND arc.revision = ap.revision "
             "LEFT JOIN public.article_publication_canonical c ON c.publication_id = ap.publication_id "
+            "LEFT JOIN LATERAL ("
+            "  SELECT array_agg(t.tag_id ORDER BY t.tag_id ASC) AS tag_ids "
+            "  FROM public.article_revision_tag t "
+            "  WHERE t.article_id = ap.article_id AND t.revision = ap.revision"
+            ") rt ON true "
             "WHERE ap.publication_id = $1",
             *filter_pub);
     } else {
         rows = db.query(
             "SELECT ap.publication_id, ap.article_id, ap.revision, ap.published_at, ar.title, "
             "       COALESCE(ar.author_summary, ''), ar.body, COALESCE(arc.category_id, 0), "
-            "       encode(c.content_sha384, 'hex') "
+            "       encode(c.content_sha384, 'hex'), "
+            "       COALESCE(rt.tag_ids, ARRAY[]::int4[]) "
             "FROM public.article_publication ap "
             "JOIN public.article_revision ar ON ar.article_id = ap.article_id AND ar.revision = ap.revision "
             "LEFT JOIN public.article_revision_category arc ON arc.article_id = ap.article_id AND arc.revision = ap.revision "
             "LEFT JOIN public.article_publication_canonical c ON c.publication_id = ap.publication_id "
+            "LEFT JOIN LATERAL ("
+            "  SELECT array_agg(t.tag_id ORDER BY t.tag_id ASC) AS tag_ids "
+            "  FROM public.article_revision_tag t "
+            "  WHERE t.article_id = ap.article_id AND t.revision = ap.revision"
+            ") rt ON true "
             "ORDER BY ap.publication_id ASC");
     }
 
-    std::vector<std::array<std::uint8_t, 48>> leaves;
+    const std::size_t n = rows.rows.size();
+    std::vector<std::array<std::uint8_t, 48>> leaves(n);
+    std::vector<std::uint8_t> statuses(n, 0); // 0 = no canonical row, 1 = verified, 2 = mismatched
+    auto process_row = [&](std::size_t i) {
+        const auto& r = rows.rows[i];
+        const std::int32_t aid = r[1].as_i32();
+        const std::int64_t rev = r[2].as_i64();
+        auto tids = r[9].as_i32_array();
+        auto computed = contracts::compute_article_canonical_sha384(
+            aid, rev, r[3].as_unix_ms(), r[4].as_str_view(), r[6].as_str_view(), r[5].as_str_view(), r[7].as_i32(), tids);
+        leaves[i] = computed;
+        if (!r[8].is_null) {
+            statuses[i] = (to_lower_hex(computed) == r[8].as_str_view()) ? 1 : 2;
+        }
+    };
+    if (n >= 32) {
+        sys::run_heavy_cpu_batch(n, 0, process_row);
+    } else {
+        for (std::size_t i = 0; i < n; ++i) process_row(i);
+    }
     std::int64_t verified = 0;
     std::int64_t mismatched = 0;
-    for (const auto& r : rows.rows) {
-        std::int32_t aid = r[1].as_i32();
-        std::int64_t rev = r[2].as_i64();
-        auto trows = db.query_args("SELECT tag_id FROM public.article_revision_tag WHERE article_id = $1 AND revision = $2 ORDER BY tag_id ASC",
-            aid, rev);
-        std::vector<std::int32_t> tids;
-        for (const auto& tr : trows.rows) tids.push_back(tr[0].as_i32());
-
-        auto computed = contracts::compute_article_canonical_sha384(
-            aid, rev, r[3].as_unix_ms(), r[4].as_str(), r[6].as_str(), r[5].as_str(), r[7].as_i32(), tids);
-        if (!r[8].is_null) {
-            if (to_lower_hex(computed) == r[8].as_str()) ++verified;
-            else ++mismatched;
-        }
-        leaves.push_back(computed);
+    for (std::uint8_t st : statuses) {
+        if (st == 1) ++verified;
+        else if (st == 2) ++mismatched;
     }
     auto root = contracts::compute_merkle_root_384(leaves);
     std::cout << json::stringify(json::obj(
@@ -489,9 +576,7 @@ int cmd_extension_ext(std::span<const std::string_view> rest) {
 
     if (sub == "inspect-fstheme") {
         if (args.empty()) throw std::runtime_error("Usage: fsusblog-cli extension inspect-fstheme <FILE.fstheme|.fsfont>");
-        std::ifstream ifs(std::string(args[0]), std::ios::binary);
-        if (!ifs) throw std::runtime_error("Cannot open package file.");
-        std::vector<std::uint8_t> raw((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+        auto raw = read_file_fast_bytes(args[0], "Cannot open package file.");
         auto entries = zip::read_zip_archive(raw, 128, 16 * 1024 * 1024);
         if (!entries) throw std::runtime_error("Invalid ZIP archive.");
         const std::vector<std::uint8_t>* manifest = nullptr;
@@ -701,40 +786,92 @@ int cmd_article_public_media_ext(std::span<const std::string_view> rest) {
         priv_dir = sys::DirFd::open_dir(priv_root, false, false);
     }
 
-    std::int64_t ok_cnt = 0;
-    std::int64_t missing_cnt = 0;
-    std::int64_t corrupt_cnt = 0;
-    std::int64_t rebuilt_cnt = 0;
-
+    struct UniqueMedia {
+        std::string hash_hex;
+        std::string ext;
+        std::string pub_rel;
+        std::vector<Uuid> asset_ids;
+        std::int64_t ref_count = 0;
+        std::uint8_t status = 0; // 0 = missing, 1 = ok, 2 = corrupt
+    };
+    std::unordered_map<std::string, std::size_t> uniq_idx;
+    uniq_idx.reserve(rows.rows.size() * 2 + 1);
+    std::vector<UniqueMedia> uniq;
+    uniq.reserve(rows.rows.size());
     for (const auto& r : rows.rows) {
         std::string hash_hex = r[3].as_str();
         std::string ext = media_ext_for_format(r[4].as_i16());
         std::string pub_rel = hash_hex + ext;
-        bool valid_file = false;
-        if (pub_dir.stat_no_follow(pub_rel).is_regular) {
-            auto raw = pub_dir.open_readonly_no_follow(pub_rel).read_all(32 * 1024 * 1024);
-            if (to_lower_hex(crypto::Sha384::hash(raw)) == hash_hex) {
-                valid_file = true;
-                ++ok_cnt;
-            } else {
-                ++corrupt_cnt;
-            }
+        auto [it, ins] = uniq_idx.emplace(pub_rel, uniq.size());
+        if (ins) {
+            UniqueMedia um;
+            um.hash_hex = std::move(hash_hex);
+            um.ext = std::move(ext);
+            um.pub_rel = std::move(pub_rel);
+            um.asset_ids.push_back(r[2].as_uuid());
+            um.ref_count = 1;
+            uniq.push_back(std::move(um));
         } else {
-            ++missing_cnt;
+            uniq[it->second].ref_count++;
+            if (do_rebuild) uniq[it->second].asset_ids.push_back(r[2].as_uuid());
         }
+    }
 
-        if (!valid_file && do_rebuild && priv_dir) {
-            std::string asset_file = r[2].as_uuid().to_string() + ext;
-            if (!priv_dir->stat_no_follow(asset_file).is_regular) {
-                asset_file = r[2].as_uuid().to_string() + ".bin";
-            }
-            if (priv_dir->stat_no_follow(asset_file).is_regular) {
-                auto bytes = priv_dir->open_readonly_no_follow(asset_file).read_all(32 * 1024 * 1024);
-                if (to_lower_hex(crypto::Sha384::hash(bytes)) == hash_hex) {
-                    pub_dir.atomic_write_file(pub_rel, bytes);
-                    ++rebuilt_cnt;
+    auto verify_one = [&](std::size_t i) {
+        auto& u = uniq[i];
+        if (!pub_dir.stat_no_follow(u.pub_rel).is_regular) {
+            u.status = 0;
+            return;
+        }
+        auto fd = pub_dir.try_open_readonly_no_follow(u.pub_rel);
+        if (!fd) {
+            u.status = 0;
+            return;
+        }
+        auto dig = stream_sha384_file(*fd, 32 * 1024 * 1024);
+        u.status = (dig && to_lower_hex(*dig) == u.hash_hex) ? 1 : 2;
+    };
+    if (uniq.size() >= 8) {
+        sys::run_heavy_cpu_batch(uniq.size(), 0, verify_one);
+    } else {
+        for (std::size_t i = 0; i < uniq.size(); ++i) verify_one(i);
+    }
+
+    std::int64_t ok_cnt = 0;
+    std::int64_t missing_cnt = 0;
+    std::int64_t corrupt_cnt = 0;
+    std::int64_t rebuilt_cnt = 0;
+    for (const auto& u : uniq) {
+        if (u.status == 1) {
+            ok_cnt += u.ref_count;
+            continue;
+        }
+        bool rebuilt_now = false;
+        if (do_rebuild && priv_dir) {
+            for (const Uuid& aid : u.asset_ids) {
+                std::string asset_file = aid.to_string() + u.ext;
+                if (!priv_dir->stat_no_follow(asset_file).is_regular) {
+                    asset_file = aid.to_string() + ".bin";
+                }
+                if (priv_dir->stat_no_follow(asset_file).is_regular) {
+                    auto bytes = priv_dir->open_readonly_no_follow(asset_file).read_all(32 * 1024 * 1024);
+                    if (to_lower_hex(crypto::Sha384::hash(bytes)) == u.hash_hex) {
+                        pub_dir.atomic_write_file(u.pub_rel, bytes);
+                        ++rebuilt_cnt;
+                        rebuilt_now = true;
+                        break;
+                    }
                 }
             }
+        }
+        if (rebuilt_now) {
+            // First row saw missing/corrupt and rebuilt it; remaining duplicate refs now observe a valid file.
+            if (u.status == 0) ++missing_cnt;
+            else ++corrupt_cnt;
+            if (u.ref_count > 1) ok_cnt += (u.ref_count - 1);
+        } else {
+            if (u.status == 0) missing_cnt += u.ref_count;
+            else corrupt_cnt += u.ref_count;
         }
     }
 
@@ -893,37 +1030,92 @@ int cmd_backup_measure_ext(std::span<const std::string_view> rest) {
         if (auto sc = db.scalar("SELECT pg_catalog.pg_export_snapshot()")) snapshot_id = sc->as_str();
     }
 
-    auto sz_cell = db.scalar("SELECT pg_catalog.pg_database_size(current_database())");
-    auto art_cell = db.scalar("SELECT COUNT(*) FROM public.article WHERE NOT deleted");
-    auto pub_cell = db.scalar("SELECT COUNT(*) FROM public.article_publication");
-    auto med_cell = db.scalar("SELECT COALESCE(SUM(length), 0) FROM public.private_media WHERE phase = 1");
+    auto summary_row = db.query(
+        "SELECT pg_catalog.pg_database_size(current_database()), "
+        "       (SELECT COUNT(*) FROM public.article WHERE NOT deleted), "
+        "       (SELECT COUNT(*) FROM public.article_publication), "
+        "       (SELECT COALESCE(SUM(length), 0) FROM public.private_media WHERE phase = 1)");
+    const std::int64_t db_bytes = (!summary_row.empty()) ? summary_row[0][0].as_i64() : 0;
+    const std::int64_t live_articles = (!summary_row.empty()) ? summary_row[0][1].as_i64() : 0;
+    const std::int64_t active_pubs = (!summary_row.empty()) ? summary_row[0][2].as_i64() : 0;
+    const std::int64_t priv_media_bytes = (!summary_row.empty()) ? summary_row[0][3].as_i64() : 0;
 
-    // Deterministic per-relation row counts & content digest across public tables
+    // Deterministic per-relation row counts & content digest across public tables (O(1) RAM streaming + parallel snapshot!)
     auto tables = db.query(
         "SELECT c.relname FROM pg_catalog.pg_class c "
         "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
         "WHERE n.nspname = 'public' AND c.relkind = 'r' ORDER BY c.relname ASC");
 
+    const std::size_t n_tables = tables.rows.size();
+    struct TableDigest {
+        std::string name;
+        std::int64_t rows = 0;
+        std::string sha384;
+        bool done = false;
+    };
+    std::vector<TableDigest> digests(n_tables);
+    for (std::size_t i = 0; i < n_tables; ++i) digests[i].name = tables.rows[i][0].as_str();
+
+    auto hash_table_streaming = [](pg::PgConnection& conn, TableDigest& td) {
+        crypto::Sha384 th;
+        std::int64_t rcnt = 0;
+        conn.query_each(
+            std::format("SELECT t::text FROM public.\"{}\" t ORDER BY 1 ASC", td.name),
+            {},
+            [&](const pg::PgRowView& row) {
+                th.update(row.as_str_view(0));
+                th.update("\n");
+                ++rcnt;
+            });
+        td.rows = rcnt;
+        td.sha384 = to_lower_hex(th.finalize());
+        td.done = true;
+    };
+
+    const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
+    const std::size_t num_workers = (n_tables >= 8) ? std::min<std::size_t>(4, hw) : 1;
+    std::string shared_snap = snapshot_id;
+    if (num_workers > 1 && shared_snap.empty()) {
+        if (auto sc = db.scalar("SELECT pg_catalog.pg_export_snapshot()")) shared_snap = sc->as_str();
+    }
+    if (num_workers > 1 && !shared_snap.empty()) {
+        std::atomic<std::size_t> next_idx{0};
+        std::vector<std::jthread> workers;
+        workers.reserve(num_workers);
+        for (std::size_t w = 0; w < num_workers; ++w) {
+            workers.emplace_back([&]() {
+                try {
+                    auto wdb = connect_db();
+                    pg::PgTransaction wtx(wdb, pg::IsolationLevel::RepeatableRead, true);
+                    wdb.execute(std::format("SET TRANSACTION SNAPSHOT '{}'", shared_snap));
+                    for (;;) {
+                        const std::size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
+                        if (idx >= n_tables) break;
+                        hash_table_streaming(wdb, digests[idx]);
+                    }
+                    wtx.commit();
+                } catch (...) {
+                    // Any unprocessed table falls back cleanly to the primary transaction below.
+                }
+            });
+        }
+        workers.clear();
+    }
+    for (auto& td : digests) {
+        if (!td.done) hash_table_streaming(db, td);
+    }
+
     json::Array rel_manifest;
     crypto::Sha384 overall_hash;
-    for (const auto& tr : tables.rows) {
-        std::string tname = tr[0].as_str();
-        auto rrows = db.query(std::format("SELECT t::text FROM public.\"{}\" t ORDER BY 1 ASC", tname));
-        std::int64_t rcnt = static_cast<std::int64_t>(rrows.row_count());
-        crypto::Sha384 th;
-        for (const auto& rr : rrows.rows) {
-            th.update(rr[0].as_str());
-            th.update("\n");
-        }
-        std::string tdig = to_lower_hex(th.finalize());
-        overall_hash.update(tname);
+    for (const auto& td : digests) {
+        overall_hash.update(td.name);
         overall_hash.update(":");
-        overall_hash.update(std::to_string(rcnt));
+        overall_hash.update(std::to_string(td.rows));
         overall_hash.update(":");
-        overall_hash.update(tdig);
+        overall_hash.update(td.sha384);
         overall_hash.update("\n");
-        if (rcnt > 0) {
-            rel_manifest.emplace_back(json::obj("table", tname, "rows", rcnt, "sha384", tdig));
+        if (td.rows > 0) {
+            rel_manifest.emplace_back(json::obj("table", td.name, "rows", td.rows, "sha384", td.sha384));
         }
     }
     tx.commit();
@@ -945,11 +1137,11 @@ int cmd_backup_measure_ext(std::span<const std::string_view> rest) {
     }
 
     json::Object out;
-    out.emplace_back("databaseBytes", sz_cell ? sz_cell->as_i64() : 0);
+    out.emplace_back("databaseBytes", db_bytes);
     out.emplace_back("tableCount", static_cast<std::int64_t>(tables.row_count()));
-    out.emplace_back("liveArticles", art_cell ? art_cell->as_i64() : 0);
-    out.emplace_back("activePublications", pub_cell ? pub_cell->as_i64() : 0);
-    out.emplace_back("privateMediaBytes", med_cell ? med_cell->as_i64() : 0);
+    out.emplace_back("liveArticles", live_articles);
+    out.emplace_back("activePublications", active_pubs);
+    out.emplace_back("privateMediaBytes", priv_media_bytes);
     out.emplace_back("diskMediaFiles", disk_media_files);
     out.emplace_back("diskMediaBytes", disk_media_bytes);
     out.emplace_back("manifestSha384", to_lower_hex(overall_hash.finalize()));
@@ -979,8 +1171,7 @@ int cmd_platform_plugin_render_ext(std::span<const std::string_view> rest) {
         }
         std::string md;
         if (rest.size() >= 3) {
-            std::ifstream ifs(std::string(rest[2]), std::ios::binary);
-            md.assign((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+            md = read_file_fast_str(rest[2], "Cannot open plugin markdown file.");
         } else {
             md.assign((std::istreambuf_iterator<char>(std::cin)), std::istreambuf_iterator<char>());
         }
@@ -991,10 +1182,7 @@ int cmd_platform_plugin_render_ext(std::span<const std::string_view> rest) {
             "timeoutMs", std::int64_t{200}));
         req_bytes.assign(s.begin(), s.end());
     } else if (!rest.empty()) {
-        std::ifstream ifs(std::string(rest[0]), std::ios::binary);
-        if (!ifs) throw std::runtime_error("Cannot open plugin request JSON file.");
-        std::string s((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
-        req_bytes.assign(s.begin(), s.end());
+        req_bytes = read_file_fast_bytes(rest[0], "Cannot open plugin request JSON file.");
     } else {
         std::string s((std::istreambuf_iterator<char>(std::cin)), std::istreambuf_iterator<char>());
         req_bytes.assign(s.begin(), s.end());
