@@ -2316,8 +2316,34 @@ Publications::SnapshotBuildInput Publications::load_snapshot_inputs(pg::PgConnec
         }
         tx.commit();
 
-        const std::int64_t gen = 1 + snap->max_publication_id + tax_ep_rev + cfg_rev + pages_rev_sum;
-        snap->generation = std::max<std::int64_t>(1, gen);
+        // A high-water publication ID does not identify the visible set: retracting
+        // an earlier publication can change compact corpus pages without moving it.
+        // Hash stable, ordered coordinates in chunks to keep warm scans inexpensive.
+        crypto::Sha256 generation_hash;
+        generation_hash.update(std::string_view{"fsus.public-snapshot-generation.v2"});
+        std::array<std::uint8_t, 8 * 3> versions{};
+        write_i64_le(versions.data(), tax_ep_rev);
+        write_i64_le(versions.data() + 8, cfg_rev);
+        write_i64_le(versions.data() + 16, pages_rev_sum);
+        generation_hash.update(versions);
+        constexpr std::size_t kCoordinateBytes = 20;
+        std::array<std::uint8_t, kCoordinateBytes * 128> coordinates;
+        std::size_t used = 0;
+        for (const auto& article : snap->articles) {
+            auto* at = coordinates.data() + used;
+            write_i32_le(at, article.id);
+            write_i64_le(at + 4, article.revision);
+            write_i64_le(at + 12, article.published_generation);
+            used += kCoordinateBytes;
+            if (used == coordinates.size()) {
+                generation_hash.update(coordinates);
+                used = 0;
+            }
+        }
+        generation_hash.update(std::span(coordinates).first(used));
+        const auto identity = generation_hash.finalize();
+        constexpr std::uint64_t kMaxSafeInteger = (1ULL << 53) - 1;
+        snap->generation = static_cast<std::int64_t>(1 + (read_u64_le(identity.data()) % kMaxSafeInteger));
     }
     return input;
 }
