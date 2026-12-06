@@ -549,10 +549,10 @@ void map_v1_cluster_ops_telemetry_endpoints(http::Router& router, ServerRuntimeC
     // =========================================================================
     struct RumPending {
         std::string route;
-        std::string lcp_s;
-        std::string inp_s;
-        std::string cls_s;
-        std::string ttfb_s;
+        std::optional<double> lcp;
+        std::optional<double> inp;
+        std::optional<std::int32_t> cls;
+        std::optional<double> ttfb;
         std::string ua;
         std::string region;
         std::int64_t beacon_id = 0;
@@ -590,26 +590,14 @@ void map_v1_cluster_ops_telemetry_endpoints(http::Router& router, ServerRuntimeC
                 if (batch.size() == 1) {
                     // Single-item zero-array fast path (zero added wait, native binary OIDs!)
                     const auto* b = batch[0];
-                    auto parse_opt_f64 = [](const std::string& s) -> pg::PgParam {
-                        if (s.empty()) return pg::PgParam::null(pg::oid::Float8);
-                        double v = 0.0;
-                        auto [ep, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
-                        return (ec == std::errc{} && ep == s.data() + s.size()) ? pg::PgParam::f64(v) : pg::PgParam::null(pg::oid::Float8);
-                    };
-                    auto parse_opt_i32 = [](const std::string& s) -> pg::PgParam {
-                        if (s.empty()) return pg::PgParam::null(pg::oid::Int4);
-                        std::int32_t v = 0;
-                        auto [ep, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
-                        return (ec == std::errc{} && ep == s.data() + s.size()) ? pg::PgParam::i32(v) : pg::PgParam::null(pg::oid::Int4);
-                    };
                     const std::array<pg::PgParam, 7> rum_p = {
-                        pg::PgParam::text(b->route),
-                        parse_opt_f64(b->lcp_s),
-                        parse_opt_f64(b->inp_s),
-                        parse_opt_i32(b->cls_s),
-                        parse_opt_f64(b->ttfb_s),
-                        pg::PgParam::text(b->ua),
-                        pg::PgParam::text(b->region),
+                        pg::PgParam::text_view(b->route),
+                        b->lcp ? pg::PgParam::f64(*b->lcp) : pg::PgParam::null(pg::oid::Float8),
+                        b->inp ? pg::PgParam::f64(*b->inp) : pg::PgParam::null(pg::oid::Float8),
+                        b->cls ? pg::PgParam::i32(*b->cls) : pg::PgParam::null(pg::oid::Int4),
+                        b->ttfb ? pg::PgParam::f64(*b->ttfb) : pg::PgParam::null(pg::oid::Float8),
+                        pg::PgParam::text_view(b->ua),
+                        pg::PgParam::text_view(b->region),
                     };
                     ids.push_back(runtime.lease.run_protected_returning_i64_on(conn.get(),
                         "INSERT INTO public.v1_rum_beacon (route, lcp_ms, inp_ms, cls_x1000, ttfb_ms, ua_family, region) "
@@ -621,10 +609,10 @@ void map_v1_cluster_ops_telemetry_endpoints(http::Router& router, ServerRuntimeC
                     clss.reserve(batch.size()); ttfbs.reserve(batch.size()); uas.reserve(batch.size()); regions.reserve(batch.size());
                     for (const auto* b : batch) {
                         routes.push_back(b->route);
-                        lcps.push_back(b->lcp_s);
-                        inps.push_back(b->inp_s);
-                        clss.push_back(b->cls_s);
-                        ttfbs.push_back(b->ttfb_s);
+                        lcps.push_back(b->lcp ? std::format("{}", *b->lcp) : std::string{});
+                        inps.push_back(b->inp ? std::format("{}", *b->inp) : std::string{});
+                        clss.push_back(b->cls ? std::to_string(*b->cls) : std::string{});
+                        ttfbs.push_back(b->ttfb ? std::format("{}", *b->ttfb) : std::string{});
                         uas.push_back(b->ua);
                         regions.push_back(b->region);
                     }
@@ -676,13 +664,13 @@ void map_v1_cluster_ops_telemetry_endpoints(http::Router& router, ServerRuntimeC
         if (pending.region.size() > 16) pending.region.resize(16);
 
         const auto finite_nonneg = [](double v) noexcept { return std::isfinite(v) && v >= 0.0; };
-        if (finite_nonneg(lcp)) pending.lcp_s = std::format("{}", lcp);
-        if (finite_nonneg(inp)) pending.inp_s = std::format("{}", inp);
+        if (finite_nonneg(lcp)) pending.lcp = lcp;
+        if (finite_nonneg(inp)) pending.inp = inp;
         if (finite_nonneg(cls)) {
             const double scaled = std::clamp(cls * 1000.0, 0.0, 2147483647.0);
-            pending.cls_s = std::to_string(static_cast<std::int32_t>(std::llround(scaled)));
+            pending.cls = static_cast<std::int32_t>(std::llround(scaled));
         }
-        if (finite_nonneg(ttfb)) pending.ttfb_s = std::format("{}", ttfb);
+        if (finite_nonneg(ttfb)) pending.ttfb = ttfb;
 
         const std::int64_t bid = rum_committer->submit(runtime, std::move(pending));
         ct_state().rum_ingested.fetch_add(1, std::memory_order_relaxed);
