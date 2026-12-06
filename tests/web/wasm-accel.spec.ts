@@ -1138,4 +1138,60 @@ test('Phase 26: Wasm SHA-256 PoW midstate (>=64B prefix), zero-DataView ByteView
   assert.equal(solvePowBatchWasm(enc.encode('p'.repeat(64)), enc.encode('s'), 0x7fff_ffff, 1, 8), null)
   assert.equal(solvePowBatchWasm(enc.encode('p'.repeat(64)), enc.encode('s'), 1.5, 16, 8), null)
   assert.equal(solvePowBatchWasm(enc.encode('p'.repeat(64)), enc.encode('s'), 0, 16.5, 8), null)
+
+  // 6. Phase 41 8-way decade-paired SIMD128 SHA-256 PoW lowest-nonce parity across 1-block, 2-block & midstate
+  const refSha256Pow = (prefix: string, suffix: string, start: number, count: number, diff: number): number => {
+    for (let n = start; n < start + count; n++) {
+      const h = crypto.createHash('sha256').update(prefix + String(n) + suffix).digest()
+      let lz = 0
+      for (let i = 0; i < h.length; i++) {
+        if (h[i] === 0) { lz += 8 } else { lz += Math.clz32(h[i]) - 24; break }
+      }
+      if (lz >= diff) return n
+    }
+    return -1
+  }
+  const powCases: ReadonlyArray<[string, string, number, number, number]> = [
+    ['p41-1blk:', ':end', 93, 180, 5],
+    ['p41-1blk:', ':end', 997, 220, 6],
+    ['p41-2blk-' + 'a'.repeat(40) + ':', ':' + 'z'.repeat(16), 101, 200, 5],
+    ['m'.repeat(66) + ':', ':mid', 107, 240, 6],
+    ['m'.repeat(70) + ':', ':mid', 9993, 240, 7],
+  ]
+  for (const [p, s, st, cnt, d] of powCases) {
+    assert.equal(
+      solvePowBatchWasm(enc.encode(p), enc.encode(s), st, cnt, d),
+      refSha256Pow(p, s, st, cnt, d),
+      `8-way SHA-256 PoW mismatch for prefixLen=${p.length}, start=${st}, diff=${d}`,
+    )
+  }
+
+  // 7. Phase 41 FSPK shard staging memoization survives small-scratch hash calls & refreshes cleanly across shards
+  const shardA = buildSyntheticFspkPage(
+    [{ id: 1, title: 'alpha', summary: 'alpha summary', views: 10, length: 120, publishedAt: 1_700_000_000_000 }],
+    [{ hash: hashTerm32('alpha'), idf: 1.5, postings: [{ docId: 1, titleBucket: 2, metaBucket: 0, bodyBucket: 1, positions: [] }] }],
+  ).subarray(L.SearchPackagePayloadOffset)
+  const shardB = buildSyntheticFspkPage(
+    [{ id: 2, title: 'beta', summary: 'beta summary', views: 20, length: 240, publishedAt: 1_700_000_100_000 }],
+    [{ hash: hashTerm32('beta'), idf: 2.0, postings: [{ docId: 2, titleBucket: 1, metaBucket: 1, bodyBucket: 2, positions: [] }] }],
+  ).subarray(L.SearchPackagePayloadOffset)
+  const hA = hashTerm32('alpha')
+  const hB = hashTerm32('beta')
+  const dfA1 = fspkAccumulateDfWasm(shardA, [hA, hB])
+  assert.ok(dfA1 !== null)
+  assert.deepEqual(Array.from(dfA1.dfs), [1, 0])
+  // Interleave small-scratch hash calls (must not corrupt staged shardA!)
+  assert.equal(fnv1a64Wasm(enc.encode('alpha-query-term')) !== null, true)
+  assert.equal(murmur32Wasm(enc.encode('alpha-query-term')) !== null, true)
+  const scoreA = fspkScorePageWasm(shardA, [hA], 1)
+  assert.ok(scoreA !== null && scoreA.matchedRows.length === 1 && scoreA.scores[0] > 0)
+  // Switch to shardB and verify staging cache updates immediately
+  const dfB = fspkAccumulateDfWasm(shardB, [hA, hB])
+  assert.ok(dfB !== null)
+  assert.deepEqual(Array.from(dfB.dfs), [0, 1])
+  // Large hash (>1024B) spills to DATA_OFFSET and invalidates staged shard cleanly
+  assert.ok(crc16Wasm(new Uint8Array(2048)) !== null)
+  const dfA2 = fspkAccumulateDfWasm(shardA, [hA, hB])
+  assert.ok(dfA2 !== null)
+  assert.deepEqual(Array.from(dfA2.dfs), [1, 0])
 })

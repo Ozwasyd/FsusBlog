@@ -175,14 +175,32 @@ struct PublishedMediaKeyHash {
     }
 };
 
+// Zero-copy shared immutable vector view (enables O(1) refcount sharing across snapshot rebuilds
+// while keeping operator[] / size() / empty() source-compatible with std::vector<T>).
+template <typename T>
+class SharedImmutableVec {
+public:
+    SharedImmutableVec() noexcept = default;
+    explicit SharedImmutableVec(std::shared_ptr<const std::vector<T>> ptr) noexcept : ptr_(std::move(ptr)) {}
+    explicit SharedImmutableVec(std::vector<T> vec) : ptr_(std::make_shared<const std::vector<T>>(std::move(vec))) {}
+
+    [[nodiscard]] const T& operator[](std::size_t idx) const noexcept { return (*ptr_)[idx]; }
+    [[nodiscard]] std::size_t size() const noexcept { return ptr_ ? ptr_->size() : 0; }
+    [[nodiscard]] bool empty() const noexcept { return !ptr_ || ptr_->empty(); }
+    [[nodiscard]] const std::shared_ptr<const std::vector<T>>& shared() const noexcept { return ptr_; }
+
+private:
+    std::shared_ptr<const std::vector<T>> ptr_;
+};
+
 // Pre-encoded Hot Articles Projection for all sizes 1..PublicArticleHotMaxSize (V2 PublicHotArticles parity)
 struct HotArticlesProjection {
     std::int64_t generation = 1;
     std::string generation_header = "1";
     std::weak_ptr<const struct PublicSnapshot> bound_snapshot;
     // Index [size] for size in 1..max_size (index 0 unused)
-    std::vector<PrecompressedBlob> frames_by_size;
-    std::vector<std::string> etags_by_size;
+    SharedImmutableVec<PrecompressedBlob> frames_by_size;
+    SharedImmutableVec<std::string> etags_by_size;
     std::vector<std::pair<std::int32_t, std::int32_t>> ranked_views;
 };
 

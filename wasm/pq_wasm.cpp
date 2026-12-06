@@ -42,11 +42,18 @@ namespace {
 
 inline void secure_zero(void* ptr, usize n) noexcept {
     auto* p = static_cast<u8*>(ptr);
-    while (n > 0 && (reinterpret_cast<usize>(p) & 7u) != 0u) {
+    while (n > 0 && (reinterpret_cast<usize>(p) & 15u) != 0u) {
         *static_cast<volatile u8*>(p) = 0;
         ++p;
         --n;
     }
+    const v128_t vzero = wasm_i64x2_const_splat(0);
+    auto* p128 = reinterpret_cast<volatile v128_t*>(p);
+    while (n >= 16) {
+        *p128++ = vzero;
+        n -= 16;
+    }
+    p = reinterpret_cast<u8*>(const_cast<v128_t*>(p128));
     auto* p64 = reinterpret_cast<volatile u64*>(p);
     while (n >= 8) {
         *p64++ = 0ULL;
@@ -433,6 +440,16 @@ consteval DsaZetas build_dsa_zetas() noexcept {
 
 constexpr DsaZetas kDsaZetas = build_dsa_zetas();
 
+consteval DsaZetas build_dsa_zetas_qinv() noexcept {
+    DsaZetas t{};
+    for (int i = 0; i < 256; ++i) {
+        t.z[i] = static_cast<i32>(static_cast<u32>(kDsaZetas.z[i]) * kDsaQInv);
+    }
+    return t;
+}
+
+constexpr DsaZetas kDsaZetasQinv = build_dsa_zetas_qinv();
+
 consteval i32 dsa_mont_mul_const(i32 a, i32 b) noexcept {
     const i64 prod = static_cast<i64>(a) * static_cast<i64>(b);
     const i32 t = static_cast<i32>(static_cast<u32>(prod) * kDsaQInv);
@@ -441,6 +458,18 @@ consteval i32 dsa_mont_mul_const(i32 a, i32 b) noexcept {
 
 // Pre-multiplied (-z[1] * MontF) mod q eliminates 128 Montgomery multiplies per invNTT!
 constexpr i32 kDsaMontFZ1 = dsa_mont_mul_const(-kDsaZetas.z[1], kDsaMontF);
+constexpr i32 kDsaMontFQinv = static_cast<i32>(static_cast<u32>(kDsaMontF) * kDsaQInv);
+constexpr i32 kDsaMontFZ1Qinv = static_cast<i32>(static_cast<u32>(kDsaMontFZ1) * kDsaQInv);
+
+inline v128_t dsa_mont_mul_const_4x(v128_t z, v128_t z_qinv, v128_t b) noexcept {
+    const v128_t vq = wasm_i32x4_const_splat(kDsaQ);
+    const v128_t plo = wasm_i64x2_extmul_low_i32x4(z, b);
+    const v128_t phi = wasm_i64x2_extmul_high_i32x4(z, b);
+    const v128_t t = wasm_i32x4_mul(b, z_qinv);
+    const v128_t rlo = wasm_i64x2_sub(plo, wasm_i64x2_extmul_low_i32x4(t, vq));
+    const v128_t rhi = wasm_i64x2_sub(phi, wasm_i64x2_extmul_high_i32x4(t, vq));
+    return wasm_i32x4_shuffle(rlo, rhi, 1, 3, 5, 7);
+}
 
 inline v128_t dsa_mont_reduce_i64x2(v128_t plo, v128_t phi) noexcept {
     const v128_t vq = wasm_i32x4_const_splat(kDsaQ);
@@ -483,23 +512,35 @@ inline i32 dsa_freeze(i32 a) noexcept {
 
 [[gnu::noinline]] void dsa_poly_ntt(i32 a[256]) noexcept {
     usize k = 0;
-    for (usize len = 128; len >= 4; len >>= 1) {
+    for (usize len = 128; len >= 8; len >>= 1) {
         for (usize start = 0; start < 256; start += 2 * len) {
-            const v128_t vz = wasm_i32x4_splat(kDsaZetas.z[++k]);
+            ++k;
+            const v128_t vz = wasm_i32x4_splat(kDsaZetas.z[k]);
+            const v128_t vzq = wasm_i32x4_splat(kDsaZetasQinv.z[k]);
             for (usize j = start; j < start + len; j += 4) {
                 const v128_t va = wasm_v128_load(a + j);
                 const v128_t vb = wasm_v128_load(a + j + len);
-                const v128_t t = dsa_mont_mul_4x(vz, vb);
+                const v128_t t = dsa_mont_mul_const_4x(vz, vzq, vb);
                 wasm_v128_store(a + j + len, wasm_i32x4_sub(va, t));
                 wasm_v128_store(a + j, wasm_i32x4_add(va, t));
             }
         }
     }
+    // Stage len = 4 (single vector butterfly per zeta: single-table load beats dual-table)
+    for (usize start = 0; start < 256; start += 8) {
+        ++k;
+        const v128_t vz = wasm_i32x4_splat(kDsaZetas.z[k]);
+        const v128_t va = wasm_v128_load(a + start);
+        const v128_t vb = wasm_v128_load(a + start + 4);
+        const v128_t t = dsa_mont_mul_4x(vz, vb);
+        wasm_v128_store(a + start + 4, wasm_i32x4_sub(va, t));
+        wasm_v128_store(a + start, wasm_i32x4_add(va, t));
+    }
     // Stage len = 2 (process 8 elements = 2 butterflies of width 2 per step)
     for (usize start = 0; start < 256; start += 8) {
-        const i32 z0 = kDsaZetas.z[++k];
-        const i32 z1 = kDsaZetas.z[++k];
-        const v128_t vz = wasm_i32x4_make(z0, z0, z1, z1);
+        const usize k0 = ++k;
+        const usize k1 = ++k;
+        const v128_t vz = wasm_i32x4_make(kDsaZetas.z[k0], kDsaZetas.z[k0], kDsaZetas.z[k1], kDsaZetas.z[k1]);
         const v128_t v0 = wasm_v128_load(a + start);
         const v128_t v1 = wasm_v128_load(a + start + 4);
         const v128_t va = wasm_i32x4_shuffle(v0, v1, 0, 1, 4, 5);
@@ -544,8 +585,10 @@ inline i32 dsa_freeze(i32 a) noexcept {
     }
     // Stage len = 2
     for (usize start = 0; start < 256; start += 8) {
-        const i32 z0 = -kDsaZetas.z[--k];
-        const i32 z1 = -kDsaZetas.z[--k];
+        const usize k0 = --k;
+        const usize k1 = --k;
+        const i32 z0 = -kDsaZetas.z[k0];
+        const i32 z1 = -kDsaZetas.z[k1];
         const v128_t vz = wasm_i32x4_make(z0, z0, z1, z1);
         const v128_t v0 = wasm_v128_load(a + start);
         const v128_t v1 = wasm_v128_load(a + start + 4);
@@ -556,33 +599,55 @@ inline i32 dsa_freeze(i32 a) noexcept {
         wasm_v128_store(a + start, wasm_i32x4_shuffle(hi, lo, 0, 1, 4, 5));
         wasm_v128_store(a + start + 4, wasm_i32x4_shuffle(hi, lo, 2, 3, 6, 7));
     }
-    // Stages len = 4, 8, 16, 32, 64
-    for (usize len = 4; len <= 64; len <<= 1) {
+    // Stage len = 4
+    for (usize start = 0; start < 256; start += 8) {
+        --k;
+        const v128_t vz = wasm_i32x4_splat(-kDsaZetas.z[k]);
+        const v128_t va = wasm_v128_load(a + start);
+        const v128_t vb = wasm_v128_load(a + start + 4);
+        wasm_v128_store(a + start, wasm_i32x4_add(va, vb));
+        wasm_v128_store(a + start + 4, dsa_mont_mul_4x(vz, wasm_i32x4_sub(va, vb)));
+    }
+    // Stages len = 8, 16, 32, 64 (hoisted vz + vzq reused 2..16 times)
+    for (usize len = 8; len <= 64; len <<= 1) {
         for (usize start = 0; start < 256; start += 2 * len) {
-            const v128_t vz = wasm_i32x4_splat(-kDsaZetas.z[--k]);
+            --k;
+            const v128_t vz = wasm_i32x4_splat(-kDsaZetas.z[k]);
+            const v128_t vzq = wasm_i32x4_splat(static_cast<i32>(-static_cast<u32>(kDsaZetasQinv.z[k])));
             for (usize j = start; j < start + len; j += 4) {
                 const v128_t va = wasm_v128_load(a + j);
                 const v128_t vb = wasm_v128_load(a + j + len);
                 wasm_v128_store(a + j, wasm_i32x4_add(va, vb));
-                wasm_v128_store(a + j + len, dsa_mont_mul_4x(vz, wasm_i32x4_sub(va, vb)));
+                wasm_v128_store(a + j + len, dsa_mont_mul_const_4x(vz, vzq, wasm_i32x4_sub(va, vb)));
             }
         }
     }
-    // Stage len = 128 fused with final MontF scaling using pre-multiplied (-z[1] * MontF)!
+    // Stage len = 128 fused with final MontF scaling using pre-multiplied (-z[1] * MontF) and precomputed qinv!
     --k;
     const v128_t vf = wasm_i32x4_const_splat(kDsaMontF);
+    const v128_t vfq = wasm_i32x4_const_splat(kDsaMontFQinv);
     const v128_t vfz = wasm_i32x4_const_splat(kDsaMontFZ1);
+    const v128_t vfzq = wasm_i32x4_const_splat(kDsaMontFZ1Qinv);
     for (usize j = 0; j < 128; j += 4) {
         const v128_t va = wasm_v128_load(a + j);
         const v128_t vb = wasm_v128_load(a + j + 128);
-        wasm_v128_store(a + j, dsa_mont_mul_4x(vf, wasm_i32x4_add(va, vb)));
-        wasm_v128_store(a + j + 128, dsa_mont_mul_4x(vfz, wasm_i32x4_sub(va, vb)));
+        wasm_v128_store(a + j, dsa_mont_mul_const_4x(vf, vfq, wasm_i32x4_add(va, vb)));
+        wasm_v128_store(a + j + 128, dsa_mont_mul_const_4x(vfz, vfzq, wasm_i32x4_sub(va, vb)));
     }
 }
 
-void dsa_poly_pointwise(i32 r[256], const i32 a[256], const i32 b[256]) noexcept {
+void dsa_poly_precompute_qinv(i32 out_qinv[256], const i32 a[256]) noexcept {
+    const v128_t vqinv = wasm_i32x4_const_splat(static_cast<i32>(kDsaQInv));
     for (usize i = 0; i < 256; i += 4) {
-        wasm_v128_store(r + i, dsa_mont_mul_4x(wasm_v128_load(a + i), wasm_v128_load(b + i)));
+        wasm_v128_store(out_qinv + i, wasm_i32x4_mul(wasm_v128_load(a + i), vqinv));
+    }
+}
+
+void dsa_poly_pointwise_precomp(i32 r[256], const i32 a[256], const i32 a_qinv[256], const i32 b[256]) noexcept {
+    for (usize i = 0; i < 256; i += 4) {
+        wasm_v128_store(
+            r + i,
+            dsa_mont_mul_const_4x(wasm_v128_load(a + i), wasm_v128_load(a_qinv + i), wasm_v128_load(b + i)));
     }
 }
 
@@ -633,22 +698,40 @@ void dsa_poly_verify_row(i32 r[256], const i32 a[5][256], const i32 z[5][256], c
     }
 }
 
-void dsa_poly_reduce(i32 a[256]) noexcept {
+bool dsa_poly_reduce_chknorm(i32 a[256], i32 bound) noexcept {
+    if (bound > (kDsaQ - 1) / 8) return true;
+    const v128_t vbound = wasm_i32x4_splat(bound);
+    v128_t bad = wasm_i32x4_const_splat(0);
     for (usize i = 0; i < 256; i += 4) {
-        wasm_v128_store(a + i, dsa_reduce32_4x(wasm_v128_load(a + i)));
+        const v128_t r = dsa_reduce32_4x(wasm_v128_load(a + i));
+        wasm_v128_store(a + i, r);
+        bad = wasm_v128_or(bad, wasm_u32x4_ge(wasm_i32x4_abs(r), vbound));
     }
+    return wasm_v128_any_true(bad);
 }
 
-void dsa_poly_add_reduce(i32 dst[256], const i32 a[256], const i32 b[256]) noexcept {
+bool dsa_poly_add_reduce_chknorm(i32 dst[256], const i32 a[256], const i32 b[256], i32 bound) noexcept {
+    if (bound > (kDsaQ - 1) / 8) return true;
+    const v128_t vbound = wasm_i32x4_splat(bound);
+    v128_t bad = wasm_i32x4_const_splat(0);
     for (usize i = 0; i < 256; i += 4) {
-        wasm_v128_store(dst + i, dsa_reduce32_4x(wasm_i32x4_add(wasm_v128_load(a + i), wasm_v128_load(b + i))));
+        const v128_t r = dsa_reduce32_4x(wasm_i32x4_add(wasm_v128_load(a + i), wasm_v128_load(b + i)));
+        wasm_v128_store(dst + i, r);
+        bad = wasm_v128_or(bad, wasm_u32x4_ge(wasm_i32x4_abs(r), vbound));
     }
+    return wasm_v128_any_true(bad);
 }
 
-void dsa_poly_sub_reduce(i32 dst[256], const i32 a[256], const i32 b[256]) noexcept {
+bool dsa_poly_sub_reduce_chknorm(i32 dst[256], const i32 a[256], const i32 b[256], i32 bound) noexcept {
+    if (bound > (kDsaQ - 1) / 8) return true;
+    const v128_t vbound = wasm_i32x4_splat(bound);
+    v128_t bad = wasm_i32x4_const_splat(0);
     for (usize i = 0; i < 256; i += 4) {
-        wasm_v128_store(dst + i, dsa_reduce32_4x(wasm_i32x4_sub(wasm_v128_load(a + i), wasm_v128_load(b + i))));
+        const v128_t r = dsa_reduce32_4x(wasm_i32x4_sub(wasm_v128_load(a + i), wasm_v128_load(b + i)));
+        wasm_v128_store(dst + i, r);
+        bad = wasm_v128_or(bad, wasm_u32x4_ge(wasm_i32x4_abs(r), vbound));
     }
+    return wasm_v128_any_true(bad);
 }
 
 inline void dsa_power2round(i32 a_canon, i32& a1, i32& a0) noexcept {
@@ -1107,12 +1190,17 @@ bool dsa_unpack_sig(const u8* sig, u8 c_tilde[kDsaCTilde], i32 z[5][256], u8 h[6
 // Static scratchpad in BSS (single-threaded Wasm instance, 16-byte aligned for SIMD128,
 // wiped via volatile 64-bit secure_zero after every secret op!).
 struct alignas(16) DsaWorkspace {
+    // Key-expansion area (not touched by cached dsa_sign_with_key calls)
     alignas(16) i32 a_hat[6][5][256];
     alignas(16) i32 s1[5][256];
     alignas(16) i32 s2[6][256];
     alignas(16) i32 s1_hat[5][256];
     alignas(16) i32 s2_hat[6][256];
     alignas(16) i32 t0_hat[6][256];
+    u8 K[32];
+    u8 tr[64];
+    u8 pk[kMlDsa65PkBytes];
+    // Ephemeral signing/verifying scratch area (contiguous for single fast wipe_ephemeral())
     alignas(16) i32 y[5][256];
     alignas(16) i32 y_hat[5][256];
     alignas(16) i32 w[6][256];
@@ -1122,14 +1210,18 @@ struct alignas(16) DsaWorkspace {
     alignas(16) i32 h_poly[6][256];
     alignas(16) i32 ct0[6][256];
     alignas(16) i32 c_poly[256];
+    alignas(16) i32 c_poly_qinv[256];
     alignas(16) i32 tmp_poly[256];
     alignas(16) i32 t1_poly[256];
-    u8 K[32];
-    u8 tr[64];
-    u8 pk[kMlDsa65PkBytes];
     u8 w1_packed[kDsaK * 128];
     u8 hints[6][256];
     u8 c_tilde[kDsaCTilde];
+
+    void wipe_ephemeral() noexcept {
+        auto* start = reinterpret_cast<u8*>(&y);
+        auto* end = reinterpret_cast<u8*>(this) + sizeof(*this);
+        secure_zero(start, static_cast<usize>(end - start));
+    }
 
     void wipe() noexcept {
         secure_zero(this, sizeof(*this));
@@ -1146,10 +1238,35 @@ struct alignas(16) DsaVerifyKeyCache {
     bool valid;
 };
 
+// Pre-expanded ML-DSA-65 signing key cache (keyed by seed32 via constant-time compare).
+// Eliminates 30x SHAKE128 ExpandA + s1/s2 sampling + 6x5 dot + 6x invNTT + 17x NTT on repeat device signs.
+// Wiped via volatile secure_zero on key eviction or explicit mldsa65_wipe_sign_cache() call.
+struct alignas(16) DsaSignKeyCache {
+    alignas(16) i32 a_hat[6][5][256];
+    alignas(16) i32 s1_hat[5][256];
+    alignas(16) i32 s2_hat[6][256];
+    alignas(16) i32 t0_hat[6][256];
+    u8 K[32];
+    u8 tr[64];
+    u8 seed32[32];
+    bool valid;
+
+    void wipe() noexcept {
+        secure_zero(this, sizeof(*this));
+    }
+};
+
 DsaWorkspace g_ws;
 DsaVerifyKeyCache g_vfy_cache;
+DsaSignKeyCache g_sign_cache;
 
-bool dsa_sign_loaded_ws(
+bool dsa_sign_with_key(
+    const i32 a_hat[6][5][256],
+    const i32 s1_hat[5][256],
+    const i32 s2_hat[6][256],
+    const i32 t0_hat[6][256],
+    const u8 K[32],
+    const u8 tr[64],
     const u8* msg,
     usize msg_len,
     const u8* ctx,
@@ -1160,10 +1277,10 @@ bool dsa_sign_loaded_ws(
     if (ctx_len > 255) return false;
 
     u8 mu[64];
-    dsa_compute_mu(g_ws.tr, msg, msg_len, ctx, ctx_len, external_domain_sep, mu);
+    dsa_compute_mu(tr, msg, msg_len, ctx, ctx_len, external_domain_sep, mu);
 
     u8 krm[128];
-    __builtin_memcpy(krm, g_ws.K, 32);
+    __builtin_memcpy(krm, K, 32);
     __builtin_memcpy(krm + 32, rnd, 32);
     __builtin_memcpy(krm + 64, mu, 64);
     u8 rho_pp[64];
@@ -1180,7 +1297,7 @@ bool dsa_sign_loaded_ws(
         for (usize j = 0; j < kDsaL; ++j) dsa_poly_ntt(g_ws.y_hat[j]);
 
         for (usize i = 0; i < kDsaK; ++i) {
-            dsa_poly_dot5_reduce(g_ws.w[i], g_ws.a_hat[i], g_ws.y_hat);
+            dsa_poly_dot5_reduce(g_ws.w[i], a_hat[i], g_ws.y_hat);
             dsa_poly_invntt(g_ws.w[i]);
             dsa_poly_decompose_pack_w1(g_ws.w[i], g_ws.w1[i], g_ws.w0[i], g_ws.w1_packed + i * 128);
         }
@@ -1194,13 +1311,13 @@ bool dsa_sign_loaded_ws(
 
         dsa_sample_in_ball(g_ws.c_poly, g_ws.c_tilde);
         dsa_poly_ntt(g_ws.c_poly);
+        dsa_poly_precompute_qinv(g_ws.c_poly_qinv, g_ws.c_poly);
 
         bool reject = false;
         for (usize j = 0; j < kDsaL; ++j) {
-            dsa_poly_pointwise(g_ws.z[j], g_ws.c_poly, g_ws.s1_hat[j]);
+            dsa_poly_pointwise_precomp(g_ws.z[j], g_ws.c_poly, g_ws.c_poly_qinv, s1_hat[j]);
             dsa_poly_invntt(g_ws.z[j]);
-            dsa_poly_add_reduce(g_ws.z[j], g_ws.z[j], g_ws.y[j]);
-            if (dsa_poly_chknorm(g_ws.z[j], kDsaGamma1 - kDsaBeta)) {
+            if (dsa_poly_add_reduce_chknorm(g_ws.z[j], g_ws.z[j], g_ws.y[j], kDsaGamma1 - kDsaBeta)) {
                 reject = true;
                 break;
             }
@@ -1208,10 +1325,9 @@ bool dsa_sign_loaded_ws(
         if (reject) continue;
 
         for (usize i = 0; i < kDsaK; ++i) {
-            dsa_poly_pointwise(g_ws.h_poly[i], g_ws.c_poly, g_ws.s2_hat[i]);
+            dsa_poly_pointwise_precomp(g_ws.h_poly[i], g_ws.c_poly, g_ws.c_poly_qinv, s2_hat[i]);
             dsa_poly_invntt(g_ws.h_poly[i]);
-            dsa_poly_sub_reduce(g_ws.h_poly[i], g_ws.w0[i], g_ws.h_poly[i]);
-            if (dsa_poly_chknorm(g_ws.h_poly[i], kDsaGamma2 - kDsaBeta)) {
+            if (dsa_poly_sub_reduce_chknorm(g_ws.h_poly[i], g_ws.w0[i], g_ws.h_poly[i], kDsaGamma2 - kDsaBeta)) {
                 reject = true;
                 break;
             }
@@ -1220,10 +1336,9 @@ bool dsa_sign_loaded_ws(
 
         usize hint_weight = 0;
         for (usize i = 0; i < kDsaK; ++i) {
-            dsa_poly_pointwise(g_ws.ct0[i], g_ws.c_poly, g_ws.t0_hat[i]);
+            dsa_poly_pointwise_precomp(g_ws.ct0[i], g_ws.c_poly, g_ws.c_poly_qinv, t0_hat[i]);
             dsa_poly_invntt(g_ws.ct0[i]);
-            dsa_poly_reduce(g_ws.ct0[i]);
-            if (dsa_poly_chknorm(g_ws.ct0[i], kDsaGamma2)) {
+            if (dsa_poly_reduce_chknorm(g_ws.ct0[i], kDsaGamma2)) {
                 reject = true;
                 break;
             }
@@ -1262,7 +1377,16 @@ bool dsa_sign_loaded_ws(
     return ok;
 }
 
-void dsa_expand_seed_into_ws(const u8 seed32[32], u8* out_pk_opt, u8* out_sk_opt) noexcept {
+void dsa_expand_seed_into(
+    const u8 seed32[32],
+    i32 dst_a_hat[6][5][256],
+    i32 dst_s1_hat[5][256],
+    i32 dst_s2_hat[6][256],
+    i32 dst_t0_hat[6][256],
+    u8 dst_K[32],
+    u8 dst_tr[64],
+    u8* out_pk_opt,
+    u8* out_sk_opt) noexcept {
     u8 xi_dom[34];
     __builtin_memcpy(xi_dom, seed32, 32);
     xi_dom[32] = static_cast<u8>(kDsaK);
@@ -1275,46 +1399,47 @@ void dsa_expand_seed_into_ws(const u8 seed32[32], u8* out_pk_opt, u8* out_sk_opt
     u8 rho_prime[64];
     __builtin_memcpy(rho, seedbuf, 32);
     __builtin_memcpy(rho_prime, seedbuf + 32, 64);
-    __builtin_memcpy(g_ws.K, seedbuf + 96, 32);
+    __builtin_memcpy(dst_K, seedbuf + 96, 32);
     secure_zero(seedbuf, sizeof(seedbuf));
 
-    dsa_expand_matrix_a(rho, g_ws.a_hat);
+    dsa_expand_matrix_a(rho, dst_a_hat);
     dsa_expand_s_eta4(rho_prime, g_ws.s1, g_ws.s2);
     secure_zero(rho_prime, sizeof(rho_prime));
 
-    __builtin_memcpy(g_ws.s1_hat, g_ws.s1, sizeof(g_ws.s1));
-    for (usize j = 0; j < kDsaL; ++j) dsa_poly_ntt(g_ws.s1_hat[j]);
+    __builtin_memcpy(dst_s1_hat, g_ws.s1, sizeof(g_ws.s1));
+    for (usize j = 0; j < kDsaL; ++j) dsa_poly_ntt(dst_s1_hat[j]);
 
     __builtin_memcpy(g_ws.pk, rho, 32);
     for (usize i = 0; i < kDsaK; ++i) {
-        dsa_poly_dot5_reduce(g_ws.tmp_poly, g_ws.a_hat[i], g_ws.s1_hat);
+        dsa_poly_dot5_reduce(g_ws.tmp_poly, dst_a_hat[i], dst_s1_hat);
         dsa_poly_invntt(g_ws.tmp_poly);
         for (int n = 0; n < 256; ++n) {
             const i32 canon = dsa_freeze(g_ws.tmp_poly[n] + g_ws.s2[i][n]);
-            dsa_power2round(canon, g_ws.t1_poly[n], g_ws.t0_hat[i][n]);
+            dsa_power2round(canon, g_ws.t1_poly[n], dst_t0_hat[i][n]);
         }
         dsa_pack_t1(g_ws.pk + 32 + i * 320, g_ws.t1_poly);
     }
 
-    shake256(g_ws.pk, kMlDsa65PkBytes, g_ws.tr, 64);
+    shake256(g_ws.pk, kMlDsa65PkBytes, dst_tr, 64);
     if (out_pk_opt != nullptr) __builtin_memcpy(out_pk_opt, g_ws.pk, kMlDsa65PkBytes);
 
     if (out_sk_opt != nullptr) {
         usize off = 0;
         __builtin_memcpy(out_sk_opt + off, rho, 32); off += 32;
-        __builtin_memcpy(out_sk_opt + off, g_ws.K, 32); off += 32;
-        __builtin_memcpy(out_sk_opt + off, g_ws.tr, 64); off += 64;
+        __builtin_memcpy(out_sk_opt + off, dst_K, 32); off += 32;
+        __builtin_memcpy(out_sk_opt + off, dst_tr, 64); off += 64;
         for (usize j = 0; j < kDsaL; ++j) { dsa_pack_eta4(out_sk_opt + off, g_ws.s1[j]); off += 128; }
         for (usize i = 0; i < kDsaK; ++i) { dsa_pack_eta4(out_sk_opt + off, g_ws.s2[i]); off += 128; }
-        for (usize i = 0; i < kDsaK; ++i) { dsa_pack_t0(out_sk_opt + off, g_ws.t0_hat[i]); off += 416; }
+        for (usize i = 0; i < kDsaK; ++i) { dsa_pack_t0(out_sk_opt + off, dst_t0_hat[i]); off += 416; }
     }
 
     // Prepare NTT(s2) and NTT(t0) for direct signing without repacking
-    __builtin_memcpy(g_ws.s2_hat, g_ws.s2, sizeof(g_ws.s2));
+    __builtin_memcpy(dst_s2_hat, g_ws.s2, sizeof(g_ws.s2));
     for (usize i = 0; i < kDsaK; ++i) {
-        dsa_poly_ntt(g_ws.s2_hat[i]);
-        dsa_poly_ntt(g_ws.t0_hat[i]);
+        dsa_poly_ntt(dst_s2_hat[i]);
+        dsa_poly_ntt(dst_t0_hat[i]);
     }
+    secure_zero(rho, sizeof(rho));
 }
 
 // =============================================================================
@@ -1660,9 +1785,15 @@ u32 pq_alloc_offset() noexcept {
 PQ_EXPORT("mldsa65_keygen_from_seed")
 i32 mldsa65_keygen_from_seed(const u8* seed32, u8* out_pk1952, u8* out_sk4032) noexcept {
     if (!seed32 || !out_pk1952) return 0;
-    dsa_expand_seed_into_ws(seed32, out_pk1952, out_sk4032);
+    dsa_expand_seed_into(
+        seed32, g_ws.a_hat, g_ws.s1_hat, g_ws.s2_hat, g_ws.t0_hat, g_ws.K, g_ws.tr, out_pk1952, out_sk4032);
     g_ws.wipe();
     return 1;
+}
+
+PQ_EXPORT("mldsa65_wipe_sign_cache")
+void mldsa65_wipe_sign_cache() noexcept {
+    g_sign_cache.wipe();
 }
 
 PQ_EXPORT("mldsa65_sign_from_seed")
@@ -1675,9 +1806,24 @@ i32 mldsa65_sign_from_seed(
     const u8* rnd32,
     u8* out_sig3309) noexcept {
     if (!seed32 || !rnd32 || !out_sig3309 || ctx_len > 255) return 0;
-    dsa_expand_seed_into_ws(seed32, nullptr, nullptr);
-    const bool ok = dsa_sign_loaded_ws(msg, msg_len, ctx, ctx_len, rnd32, out_sig3309, true);
-    g_ws.wipe();
+    const bool cache_hit = g_sign_cache.valid && ct_equal(g_sign_cache.seed32, seed32, 32);
+    if (!cache_hit) {
+        if (g_sign_cache.valid) g_sign_cache.wipe();
+        dsa_expand_seed_into(
+            seed32, g_sign_cache.a_hat, g_sign_cache.s1_hat, g_sign_cache.s2_hat, g_sign_cache.t0_hat,
+            g_sign_cache.K, g_sign_cache.tr, nullptr, nullptr);
+        __builtin_memcpy(g_sign_cache.seed32, seed32, 32);
+        g_sign_cache.valid = true;
+    }
+    const bool ok = dsa_sign_with_key(
+        g_sign_cache.a_hat, g_sign_cache.s1_hat, g_sign_cache.s2_hat, g_sign_cache.t0_hat,
+        g_sign_cache.K, g_sign_cache.tr,
+        msg, msg_len, ctx, ctx_len, rnd32, out_sig3309, true);
+    if (cache_hit) {
+        g_ws.wipe_ephemeral();
+    } else {
+        g_ws.wipe();
+    }
     return ok ? 1 : 0;
 }
 
@@ -1729,7 +1875,10 @@ i32 mldsa65_sign_from_sk(
         dsa_poly_ntt(g_ws.s2_hat[i]);
         dsa_poly_ntt(g_ws.t0_hat[i]);
     }
-    const bool ok = dsa_sign_loaded_ws(msg, msg_len, ctx, ctx_len, rnd32, out_sig3309, external_domain_sep != 0);
+    const bool ok = dsa_sign_with_key(
+        g_ws.a_hat, g_ws.s1_hat, g_ws.s2_hat, g_ws.t0_hat,
+        g_ws.K, g_ws.tr,
+        msg, msg_len, ctx, ctx_len, rnd32, out_sig3309, external_domain_sep != 0);
     g_ws.wipe();
     return ok ? 1 : 0;
 }

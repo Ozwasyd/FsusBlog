@@ -3,6 +3,8 @@ import {
   WASM_ACCEL_DATA_OFFSET,
   WASM_ACCEL_POW_PREFIX_OFFSET,
   WASM_ACCEL_POW_SUFFIX_OFFSET,
+  WASM_ACCEL_SMALL_SCRATCH_CAP,
+  WASM_ACCEL_SMALL_SCRATCH_OFFSET,
 } from './wasm-accel.generated.ts';
 
 interface WasmAccelExports {
@@ -55,6 +57,9 @@ interface WasmRuntime {
   i32: Int32Array;
   f64: Float64Array;
   postingsBorrowed: boolean;
+  stagedShardBuf: ArrayBufferLike | null;
+  stagedShardOffset: number;
+  stagedShardLength: number;
 }
 
 function syncViews(rt: WasmRuntime): void {
@@ -64,7 +69,22 @@ function syncViews(rt: WasmRuntime): void {
     rt.u32 = new Uint32Array(buf);
     rt.i32 = new Int32Array(buf);
     rt.f64 = new Float64Array(buf);
+    rt.stagedShardBuf = null;
   }
+}
+
+function stageFspkShard(rt: WasmRuntime, mem: Uint8Array, shard: Uint8Array): void {
+  if (
+    rt.stagedShardBuf === shard.buffer &&
+    rt.stagedShardOffset === shard.byteOffset &&
+    rt.stagedShardLength === shard.byteLength
+  ) {
+    return;
+  }
+  mem.set(shard, WASM_ACCEL_DATA_OFFSET);
+  rt.stagedShardBuf = shard.buffer;
+  rt.stagedShardOffset = shard.byteOffset;
+  rt.stagedShardLength = shard.byteLength;
 }
 
 let cachedRuntime: WasmRuntime | false | undefined;
@@ -96,6 +116,9 @@ function getRuntime(): WasmRuntime | null {
       i32: new Int32Array(buf),
       f64: new Float64Array(buf),
       postingsBorrowed: false,
+      stagedShardBuf: null,
+      stagedShardOffset: 0,
+      stagedShardLength: 0,
     };
     return cachedRuntime;
   } catch {
@@ -127,8 +150,15 @@ export function isWasmAccelReady(): boolean {
 export function crc16Wasm(payload: Uint8Array): number | null {
   const rt = getRuntime();
   if (!rt) return null;
+  if (payload.byteLength <= WASM_ACCEL_SMALL_SCRATCH_CAP) {
+    if (rt.postingsBorrowed) return null;
+    syncViews(rt);
+    rt.mem.set(payload, WASM_ACCEL_SMALL_SCRATCH_OFFSET);
+    return rt.exports.crc16_modbus(WASM_ACCEL_SMALL_SCRATCH_OFFSET, payload.byteLength) & 0xffff;
+  }
   const mem = ensureBuffer(rt, payload.byteLength);
   if (!mem) return null;
+  rt.stagedShardBuf = null;
   mem.set(payload, WASM_ACCEL_DATA_OFFSET);
   return rt.exports.crc16_modbus(WASM_ACCEL_DATA_OFFSET, payload.byteLength) & 0xffff;
 }
@@ -136,8 +166,15 @@ export function crc16Wasm(payload: Uint8Array): number | null {
 export function fnv1a64Wasm(bytes: Uint8Array): bigint | null {
   const rt = getRuntime();
   if (!rt) return null;
+  if (bytes.byteLength <= WASM_ACCEL_SMALL_SCRATCH_CAP) {
+    if (rt.postingsBorrowed) return null;
+    syncViews(rt);
+    rt.mem.set(bytes, WASM_ACCEL_SMALL_SCRATCH_OFFSET);
+    return BigInt.asUintN(64, rt.exports.fnv1a_64(WASM_ACCEL_SMALL_SCRATCH_OFFSET, bytes.byteLength));
+  }
   const mem = ensureBuffer(rt, bytes.byteLength);
   if (!mem) return null;
+  rt.stagedShardBuf = null;
   mem.set(bytes, WASM_ACCEL_DATA_OFFSET);
   return BigInt.asUintN(64, rt.exports.fnv1a_64(WASM_ACCEL_DATA_OFFSET, bytes.byteLength));
 }
@@ -145,8 +182,15 @@ export function fnv1a64Wasm(bytes: Uint8Array): bigint | null {
 export function murmur32Wasm(bytes: Uint8Array): number | null {
   const rt = getRuntime();
   if (!rt) return null;
+  if (bytes.byteLength <= WASM_ACCEL_SMALL_SCRATCH_CAP) {
+    if (rt.postingsBorrowed) return null;
+    syncViews(rt);
+    rt.mem.set(bytes, WASM_ACCEL_SMALL_SCRATCH_OFFSET);
+    return rt.exports.murmur3_32(WASM_ACCEL_SMALL_SCRATCH_OFFSET, bytes.byteLength) >>> 0;
+  }
   const mem = ensureBuffer(rt, bytes.byteLength);
   if (!mem) return null;
+  rt.stagedShardBuf = null;
   mem.set(bytes, WASM_ACCEL_DATA_OFFSET);
   return rt.exports.murmur3_32(WASM_ACCEL_DATA_OFFSET, bytes.byteLength) >>> 0;
 }
@@ -154,9 +198,18 @@ export function murmur32Wasm(bytes: Uint8Array): number | null {
 export function sha256OnceWasm(bytes: Uint8Array): Uint8Array | null {
   const rt = getRuntime();
   if (!rt) return null;
+  if (bytes.byteLength + 32 <= WASM_ACCEL_SMALL_SCRATCH_CAP) {
+    if (rt.postingsBorrowed) return null;
+    syncViews(rt);
+    const outOffset = WASM_ACCEL_SMALL_SCRATCH_OFFSET + bytes.byteLength;
+    rt.mem.set(bytes, WASM_ACCEL_SMALL_SCRATCH_OFFSET);
+    rt.exports.sha256_once(WASM_ACCEL_SMALL_SCRATCH_OFFSET, bytes.byteLength, outOffset);
+    return rt.mem.slice(outOffset, outOffset + 32);
+  }
   const outOffset = WASM_ACCEL_DATA_OFFSET + bytes.byteLength;
   const mem = ensureBuffer(rt, bytes.byteLength + 32);
   if (!mem) return null;
+  rt.stagedShardBuf = null;
   mem.set(bytes, WASM_ACCEL_DATA_OFFSET);
   rt.exports.sha256_once(WASM_ACCEL_DATA_OFFSET, bytes.byteLength, outOffset);
   return mem.slice(outOffset, outOffset + 32);
@@ -228,7 +281,7 @@ function useFspkScorePageWasm<T>(
   if (!mem) return null;
   rt.postingsBorrowed = true;
   try {
-    mem.set(shard, shardPtr);
+    stageFspkShard(rt, mem, shard);
 
     const u32 = rt.u32;
     const hashesWord = hashesPtr >>> 2;
@@ -320,7 +373,7 @@ export function fspkAccumulateDfWasm(
 
   const mem = ensureBuffer(rt, totalBytes);
   if (!mem) return null;
-  mem.set(shard, shardPtr);
+  stageFspkShard(rt, mem, shard);
 
   const u32 = rt.u32;
   if (hashes.length > 0) {
@@ -374,7 +427,7 @@ function useFspkPostingsWasm<T>(
   if (!mem) return null;
   rt.postingsBorrowed = true;
   try {
-    mem.set(shard, shardPtr);
+    stageFspkShard(rt, mem, shard);
     const u32 = rt.u32;
     const hashesWord = hashesPtr >>> 2;
     for (let i = 0; i < hashes.length; i++) u32[hashesWord + i] = hashes[i] >>> 0;

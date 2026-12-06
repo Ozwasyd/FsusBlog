@@ -5,6 +5,7 @@ import {
   mlDsa65GenerateKeypair,
   mlDsa65SignFromSeed,
   sha384OnceWasm,
+  wipeMlDsa65SignCache,
 } from './pq-crypto.generated.ts';
 import { v3Request } from './v3-transport.ts';
 import { WireHeaders } from './wire.generated.ts';
@@ -97,17 +98,22 @@ function openDeviceDb(): Promise<IDBDatabase> {
   });
 }
 
+let cachedDeviceRecord: StoredDevicePqRecord | null | undefined;
+
 async function readStoredRecord(): Promise<StoredDevicePqRecord | null> {
   if (!storageAvailable()) return null;
+  if (cachedDeviceRecord !== undefined) return cachedDeviceRecord;
   let db: IDBDatabase | null = null;
   try {
     db = await openDeviceDb();
-    return await new Promise<StoredDevicePqRecord | null>((resolve, reject) => {
+    const rec = await new Promise<StoredDevicePqRecord | null>((resolve, reject) => {
       const tx = db!.transaction(STORE_NAME, 'readonly');
       const req = tx.objectStore(STORE_NAME).get(PRIMARY_KEY);
       req.onsuccess = () => resolve((req.result as StoredDevicePqRecord | undefined) ?? null);
       req.onerror = () => reject(req.error ?? new Error('Unable to read PQ device key'));
     });
+    cachedDeviceRecord = rec;
+    return rec;
   } catch {
     return null;
   } finally {
@@ -124,12 +130,15 @@ async function writeStoredRecord(record: StoredDevicePqRecord): Promise<void> {
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error ?? new Error('Unable to persist PQ device key'));
     });
+    cachedDeviceRecord = record;
   } finally {
     db.close();
   }
 }
 
 export async function clearLocalDevicePqKey(): Promise<void> {
+  cachedDeviceRecord = null;
+  await wipeMlDsa65SignCache().catch(() => {});
   if (!storageAvailable()) return;
   let db: IDBDatabase | null = null;
   try {

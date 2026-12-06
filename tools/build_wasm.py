@@ -133,6 +133,7 @@ interface PqWasmExports {{
   readonly memory: WebAssembly.Memory;
   readonly pq_alloc_offset: () => number;
   readonly mldsa65_keygen_from_seed: (seedPtr: number, pkPtr: number, skPtr: number) => number;
+  readonly mldsa65_wipe_sign_cache: () => void;
   readonly mldsa65_sign_from_seed: (
     seedPtr: number,
     msgPtr: number,
@@ -262,6 +263,12 @@ export async function mlDsa65GenerateKeypair(): Promise<{{
   const {{ publicKey, secretKey }} = await mlDsa65KeygenFromSeed(seed);
   secretKey.fill(0);
   return {{ seed, publicKey }};
+}}
+
+export async function wipeMlDsa65SignCache(): Promise<void> {{
+  if (!runtimePromise) return;
+  const rt = await runtimePromise;
+  rt.exports.mldsa65_wipe_sign_cache();
 }}
 
 export async function mlDsa65SignFromSeed(

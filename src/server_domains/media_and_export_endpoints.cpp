@@ -813,72 +813,171 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
             if (!uid) throw BusinessError(Rejection::NotFound, "Upload not found.");
             auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
             auto admin = runtime.require_admin(conn.get(), req, false);
-            Uuid asset_id{};
 
+            // Step 1: Read upload manifest & parts in a 1-RTT pipeline OUTSIDE the publication lease lock!
+            bool found_upload = false;
+            bool already_complete = false;
+            Uuid existing_asset_id{};
+            Uuid cmd_id{};
+            std::string name;
+            image::MediaFormat fmt = image::MediaFormat::Png;
+            std::size_t expected_len = 0;
+            std::vector<std::uint8_t> expected_dig;
+            std::vector<std::pair<std::int32_t, std::vector<std::uint8_t>>> parts_raw;
+            {
+                const std::array<pg::PgParam, 2> up_params = {pg::PgParam::uuid(*uid), pg::PgParam::uuid(admin.uuid)};
+                const std::array<pg::PgParam, 1> qp = {pg::PgParam::uuid(*uid)};
+                const std::array<pg::PgPipelineItem, 2> read_pipe = {{
+                    {
+                        "SELECT command_id, name, format, length, digest, complete, asset_id "
+                        "FROM public.private_media_upload WHERE id = $1 AND owner_id = $2",
+                        up_params,
+                        [&](const pg::PgRowView& r) {
+                            found_upload = true;
+                            cmd_id = r.as_uuid(0);
+                            name = r.as_str(1);
+                            fmt = static_cast<image::MediaFormat>(r.as_i16(2));
+                            expected_len = static_cast<std::size_t>(r.as_i32(3));
+                            expected_dig = r.as_bytes(4);
+                            already_complete = r.as_bool(5);
+                            if (already_complete) existing_asset_id = r.as_uuid(6);
+                        },
+                        false,
+                    },
+                    {
+                        "SELECT part, bytes FROM public.private_media_upload_part WHERE upload_id = $1 ORDER BY part ASC",
+                        qp,
+                        [&](const pg::PgRowView& pr) {
+                            parts_raw.emplace_back(pr.as_i32(0), pr.as_bytes(1));
+                        },
+                        false,
+                    },
+                }};
+                conn.get().execute_pipeline_discard(read_pipe);
+            }
+            if (!found_upload) throw BusinessError(Rejection::NotFound, "Upload not found.");
+
+            auto encode_single_item = [](const Uuid& id, std::int16_t format_i16, std::int32_t len,
+                                         std::int32_t w_px, std::int32_t h_px, std::int64_t created_ms,
+                                         std::string_view item_name) {
+                wire::Writer w;
+                w.i32(static_cast<std::int32_t>(wire::layouts::PrivateMediaVersion)).boolean(false).i32(1);
+                w.uuid(id).i32(format_i16).i32(len).i32(w_px).i32(h_px)
+                 .i64(created_ms * 10000LL + 621355968000000000LL).text(item_name, 255);
+                auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::PrivateMediaItems, w.written()));
+                resp.set_no_store();
+                return resp;
+            };
+            auto fetch_existing_resp = [&](const Uuid& id) {
+                auto mrows = conn.get().query_args(
+                    "SELECT id, format, length, width, height, created_at, name FROM public.private_media WHERE id = $1", id);
+                wire::Writer w;
+                w.i32(static_cast<std::int32_t>(wire::layouts::PrivateMediaVersion)).boolean(false)
+                 .i32(static_cast<std::int32_t>(mrows.row_count()));
+                for (const auto& r : mrows.rows) {
+                    w.uuid(r[0].as_uuid()).i32(r[1].as_i16()).i32(r[2].as_i32())
+                     .i32(r[3].as_i32()).i32(r[4].as_i32())
+                     .i64(r[5].as_unix_ms() * 10000LL + 621355968000000000LL).text(r[6].as_str(), 255);
+                }
+                auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::PrivateMediaItems, w.written()));
+                resp.set_no_store();
+                return resp;
+            };
+
+            if (already_complete) {
+                return fetch_existing_resp(existing_asset_id);
+            }
+
+            // Step 2: Run CPU-heavy SHA-384 verification, image transcoding & disk fsync OUTSIDE the DB tx & lease lock!
+            std::vector<std::uint8_t> assembled;
+            assembled.reserve(expected_len);
+            std::int32_t expected_part = 0;
+            for (const auto& [pno, pbytes] : parts_raw) {
+                if (pno != expected_part++) throw BusinessError(Rejection::Conflict, "Missing upload part.");
+                assembled.insert(assembled.end(), pbytes.begin(), pbytes.end());
+            }
+            if (assembled.size() != expected_len || !crypto::fixed_time_equals(crypto::Sha384::hash(assembled), expected_dig)) {
+                throw BusinessError(Rejection::Invalid, "Reassembled upload size or SHA-384 mismatch.");
+            }
+            auto norm = image::normalize_media_image(name, fmt, assembled);
+            Uuid asset_id = crypto::make_uuid_v4();
+            write_private_media_bytes(runtime, asset_id, norm.bytes);
+            bool committed_new_asset = false;
+            struct OrphanFileGuard {
+                const ServerRuntimeContext& rt;
+                const Uuid& id;
+                bool& committed;
+                ~OrphanFileGuard() {
+                    if (!committed) {
+                        try {
+                            if (auto root = sys::DirFd::try_open_dir(rt.capabilities.private_media_root, false)) {
+                                (void)root->unlink_file(id.to_string());
+                            }
+                        } catch (...) {}
+                    }
+                }
+            } orphan_guard{runtime, asset_id, committed_new_asset};
+
+            // Step 3: Minimal sub-millisecond critical section under publication lease with 1-RTT pipelined DML!
+            std::int64_t created_ms = 0;
+            bool raced_complete = false;
             runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-                auto rows = db.query_args("SELECT command_id, name, format, length, part_size, digest, complete, asset_id "
-                    "FROM public.private_media_upload WHERE id = $1 AND owner_id = $2 FOR UPDATE",
+                auto rows = db.query_args(
+                    "SELECT complete, asset_id FROM public.private_media_upload WHERE id = $1 AND owner_id = $2 FOR UPDATE",
                     *uid, admin.uuid);
                 if (rows.empty()) throw BusinessError(Rejection::NotFound, "Upload not found.");
-                if (rows[0][6].as_bool()) {
-                    asset_id = rows[0][7].as_uuid();
+                if (rows[0][0].as_bool()) {
+                    raced_complete = true;
+                    existing_asset_id = rows[0][1].as_uuid();
                     return;
                 }
-                Uuid cmd_id = rows[0][0].as_uuid();
-                std::string name = rows[0][1].as_str();
-                auto fmt = static_cast<image::MediaFormat>(rows[0][2].as_i16());
-                std::size_t expected_len = static_cast<std::size_t>(rows[0][3].as_i32());
-                auto expected_dig = rows[0][5].as_bytes();
-
-                std::array<pg::PgParam, 1> qp = {pg::PgParam::uuid(*uid)};
-                auto prows = db.query("SELECT part, bytes FROM public.private_media_upload_part WHERE upload_id = $1 ORDER BY part ASC", qp);
-                std::vector<std::uint8_t> assembled;
-                assembled.reserve(expected_len);
-                std::int32_t expected_part = 0;
-                for (const auto& pr : prows.rows) {
-                    if (pr[0].as_i32() != expected_part++) throw BusinessError(Rejection::Conflict, "Missing upload part.");
-                    auto b = pr[1].as_bytes();
-                    assembled.insert(assembled.end(), b.begin(), b.end());
-                }
-                if (assembled.size() != expected_len || !crypto::fixed_time_equals(crypto::Sha384::hash(assembled), expected_dig)) {
-                    throw BusinessError(Rejection::Invalid, "Reassembled upload size or SHA-384 mismatch.");
-                }
-                auto norm = image::normalize_media_image(name, fmt, assembled);
-                asset_id = crypto::make_uuid_v4();
-                write_private_media_bytes(runtime, asset_id, norm.bytes);
-
-                db.execute_args("INSERT INTO public.private_media "
-                    "(id, owner_id, command_id, request_hash, content_hash, name, format, length, width, height, phase) "
-                    "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 1)",
-                    asset_id,
-                    admin.uuid,
-                    cmd_id,
-                    norm.request_hash,
-                    norm.content_hash,
-                    norm.name,
-                    static_cast<std::int16_t>(norm.format),
-                    static_cast<std::int32_t>(norm.bytes.size()),
-                    norm.width,
-                    norm.height);
-                db.execute_args("UPDATE public.private_media_upload SET complete = true, asset_id = $1 WHERE id = $2",
-                    asset_id, *uid);
-                db.execute("DELETE FROM public.private_media_upload_part WHERE upload_id = $1", qp);
+                const std::array<pg::PgParam, 10> ins_params = {
+                    pg::PgParam::uuid(asset_id),
+                    pg::PgParam::uuid(admin.uuid),
+                    pg::PgParam::uuid(cmd_id),
+                    pg::PgParam::bytea(norm.request_hash),
+                    pg::PgParam::bytea(norm.content_hash),
+                    pg::PgParam::text(norm.name),
+                    pg::PgParam::i16(static_cast<std::int16_t>(norm.format)),
+                    pg::PgParam::i32(static_cast<std::int32_t>(norm.bytes.size())),
+                    pg::PgParam::i32(norm.width),
+                    pg::PgParam::i32(norm.height),
+                };
+                const std::array<pg::PgParam, 2> upd_params = {pg::PgParam::uuid(asset_id), pg::PgParam::uuid(*uid)};
+                const std::array<pg::PgParam, 1> del_params = {pg::PgParam::uuid(*uid)};
+                const std::array<pg::PgPipelineItem, 3> dml_pipe = {{
+                    {
+                        "INSERT INTO public.private_media "
+                        "(id, owner_id, command_id, request_hash, content_hash, name, format, length, width, height, phase) "
+                        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 1) RETURNING created_at",
+                        ins_params,
+                        [&created_ms](const pg::PgRowView& r) { if (r.size() > 0) created_ms = r.as_unix_ms(0); },
+                        false,
+                    },
+                    {
+                        "UPDATE public.private_media_upload SET complete = true, asset_id = $1 WHERE id = $2",
+                        upd_params,
+                        {},
+                        false,
+                    },
+                    {
+                        "DELETE FROM public.private_media_upload_part WHERE upload_id = $1",
+                        del_params,
+                        {},
+                        false,
+                    },
+                }};
+                db.execute_pipeline_discard(dml_pipe);
             });
 
-            // Return PrivateMediaItems containing the newly finalized asset
-            auto mrows = conn.get().query_args("SELECT id, format, length, width, height, created_at, name FROM public.private_media WHERE id = $1",
-                asset_id);
-            wire::Writer w;
-            w.i32(static_cast<std::int32_t>(wire::layouts::PrivateMediaVersion)).boolean(false)
-             .i32(static_cast<std::int32_t>(mrows.row_count()));
-            for (const auto& r : mrows.rows) {
-                w.uuid(r[0].as_uuid()).i32(r[1].as_i16()).i32(r[2].as_i32())
-                 .i32(r[3].as_i32()).i32(r[4].as_i32())
-                 .i64(r[5].as_unix_ms() * 10000LL + 621355968000000000LL).text(r[6].as_str(), 255);
+            if (raced_complete) {
+                return fetch_existing_resp(existing_asset_id);
             }
-            auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::PrivateMediaItems, w.written()));
-            resp.set_no_store();
-            return resp;
+            committed_new_asset = true;
+            return encode_single_item(
+                asset_id, static_cast<std::int16_t>(norm.format),
+                static_cast<std::int32_t>(norm.bytes.size()),
+                norm.width, norm.height, created_ms, norm.name);
         }, {RatePolicy::Command, true});
 
         router.add(Method::Post, wire::routes::PrivateMediaUploadCancel, [&runtime](const http::Request& req) {

@@ -2997,17 +2997,26 @@ bool PgPool::try_reserve_class(std::size_t ci) noexcept {
     return false;
 }
 
+namespace {
+thread_local std::uint32_t g_tls_pg_slot_hint = 0;
+} // namespace
+
 std::unique_ptr<PgConnection> PgPool::try_pop_fast_idle() noexcept {
     std::uint64_t m = fast_idle_mask_.load(std::memory_order_acquire);
     while (m != 0) {
-        // Lowest-slot-first (LIFO-like) checkout keeps the smallest active set of PG backends warm
-        // (preserving per-backend prepared statements, relcache, and query plans).
-        const unsigned bit = static_cast<unsigned>(std::countr_zero(m));
+        // Per-thread slot affinity eliminates cross-core CAS contention on slot 0 under high concurrency
+        // while keeping each thread sticky to its warm PG backend (prepared statements + relcache).
+        const std::uint32_t hint = g_tls_pg_slot_hint & 63u;
+        const std::uint64_t hint_mask = 1ULL << hint;
+        const unsigned bit = (m & hint_mask) != 0ULL
+            ? hint
+            : static_cast<unsigned>(std::countr_zero(m));
         const std::uint64_t mask = 1ULL << bit;
         if (fast_idle_mask_.compare_exchange_weak(
                 m, m & ~mask, std::memory_order_acq_rel, std::memory_order_acquire)) {
             auto conn = std::move(fast_slots_[bit].conn);
             fast_empty_mask_.fetch_or(mask, std::memory_order_release);
+            g_tls_pg_slot_hint = bit;
             return conn;
         }
     }
@@ -3017,12 +3026,17 @@ std::unique_ptr<PgConnection> PgPool::try_pop_fast_idle() noexcept {
 bool PgPool::try_push_fast_idle(std::unique_ptr<PgConnection>& conn) noexcept {
     std::uint64_t m = fast_empty_mask_.load(std::memory_order_acquire);
     while (m != 0) {
-        const unsigned bit = static_cast<unsigned>(std::countr_zero(m));
+        const std::uint32_t hint = g_tls_pg_slot_hint & 63u;
+        const std::uint64_t hint_mask = 1ULL << hint;
+        const unsigned bit = (m & hint_mask) != 0ULL
+            ? hint
+            : static_cast<unsigned>(std::countr_zero(m));
         const std::uint64_t mask = 1ULL << bit;
         if (fast_empty_mask_.compare_exchange_weak(
                 m, m & ~mask, std::memory_order_acq_rel, std::memory_order_acquire)) {
             fast_slots_[bit].conn = std::move(conn);
             fast_idle_mask_.fetch_or(mask, std::memory_order_release);
+            g_tls_pg_slot_hint = bit;
             return true;
         }
     }
