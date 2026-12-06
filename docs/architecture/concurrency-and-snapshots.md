@@ -39,7 +39,7 @@ Defined in `src/base/types.cppm` (`WaitFreeStripedRcu<T, NumStripes, NumSlots>`)
 
 ### 3.1 Generation Formula & Coalesced Refresh
 
-- The public generation is `max(1, 1 + max_pub_id + tax_ep_rev + cfg_rev + pages_rev_sum)`. A refresh can publish a fresh snapshot at the same generation.
+- The public generation is a positive, opaque 53-bit identity derived from the ordered visible article IDs, revisions, and publication IDs, plus taxonomy, configuration, and site-page revision inputs. It is compared for equality, not order. Removing an older publication changes this identity even when the maximum publication ID is unchanged. A refresh with the same inputs may retain the identity.
 - **Coalesced Refresh (`Publications`)**:
   - Interactive writes (`publish`, `retract`, manual Vault sync, site config/page publish) call `refresh_coalesced(pool)`: atomically bumps `requested_epoch_` and coalesces concurrent callers onto a single in-flight or follow-up candidate build.
   - Background triggers (scheduled publishing, automatic 10 s Vault sync) call `request_background_refresh()` to wake `snapshot_worker` asynchronously without holding up background commits (1 s backoff on failure while retaining pending epoch).

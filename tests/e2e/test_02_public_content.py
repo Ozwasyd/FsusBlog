@@ -13,7 +13,7 @@ import urllib.parse
 import uuid
 import xml.etree.ElementTree as ET
 
-from tests.e2e.base import shared_stack
+from tests.e2e.base import isolated_stack, shared_stack
 from tests.support.aeds_client import aeds_text, decode_aeds, encode_aeds
 
 
@@ -69,6 +69,40 @@ class PublicContentAndHttp2E2ETest(unittest.TestCase):
         self.assertEqual(gz_hdrs.get("content-encoding"), "gzip")
         self.assertIn("accept-encoding", gz_hdrs.get("vary", "").lower())
         self.assertEqual(gzip.decompress(gz_det), raw_det)
+
+    def test_compact_corpus_rejects_generation_after_older_article_retraction(self) -> None:
+        with isolated_stack(extra_env={"FSUSBLOG_LOCAL_SEARCH_CORPUS": "1"}) as s:
+            older, newer = s.ensure_articles()
+            _, _, auth = s.ensure_admin()
+            route = "/api/v2/public/search-corpus"
+            generation_header = "x-fsus-search-index-generation"
+            st, headers, _, body = s.req("GET", route)
+            self.assertEqual(st, 200)
+            generation = headers[generation_header]
+            etag = headers["etag"]
+            old_url = f"{route}?generation={generation}&page=1"
+            s.restart_server()
+            st, stable, _, cached = s.req("GET", old_url, headers={"If-None-Match": etag})
+            self.assertEqual((st, stable[generation_header], cached), (304, generation, b""))
+
+            high_water = s.sql("SELECT max(publication_id) FROM public.article_publication")
+            self.assertEqual(high_water, s.sql(
+                f"SELECT publication_id FROM public.article_publication WHERE article_id={newer}"))
+            command = struct.pack("<iq", older, s.art_rev) + uuid.uuid4().bytes
+            command += aeds_text(s.art_title) + aeds_text(s.art_body)
+            st, _, _, _ = s.req("POST", "/api/v2/authoring/retract.aeds", encode_aeds(32771, command), auth)
+            self.assertEqual(st, 200)
+            self.assertEqual(s.sql("SELECT max(publication_id) FROM public.article_publication"), high_water)
+
+            self.assertEqual(s.req("HEAD", old_url)[0], 409)
+            self.assertEqual(s.req("GET", old_url, headers={"If-None-Match": etag})[0], 409)
+            st, updated, _, new_body = s.req("GET", route)
+            self.assertEqual(st, 200)
+            self.assertNotEqual(updated[generation_header], generation)
+            self.assertNotEqual(new_body, body)
+            new_url = f"{route}?generation={updated[generation_header]}&page=1"
+            self.assertEqual(s.req("HEAD", new_url)[0], 204)
+            self.assertEqual(s.req("GET", f"/article/{older}")[0], 404)
 
     def test_02_integrated_http2_preface_gzip_and_multiplex(self) -> None:
         s = shared_stack()
