@@ -13,6 +13,7 @@ import {
   parseMlDsa65Spki,
   sha384OnceWasm,
   solvePowSha384BatchWasm,
+  wipeMlDsa65SignCache,
 } from '../../web/src/Contracts/pq-crypto.generated'
 
 const utf8 = new TextEncoder()
@@ -29,10 +30,15 @@ test('Wasm ML-DSA-65 keygen, hedged & deterministic signing, and strict tamper r
   const ctx = utf8.encode('fsus:device-pq:v1')
   const zeroRnd = new Uint8Array(32)
 
-  // Deterministic seed-based signing matches sk-based signing bit-for-bit
+  // Deterministic seed-based signing matches sk-based signing bit-for-bit across cache hit, wipe, and eviction
   const sigFromSeed = await mlDsa65SignFromSeed(seed, msg, ctx, zeroRnd)
+  const sigCached = await mlDsa65SignFromSeed(seed, msg, ctx, zeroRnd)
+  await wipeMlDsa65SignCache()
+  const sigAfterWipe = await mlDsa65SignFromSeed(seed, msg, ctx, zeroRnd)
   const sigFromSk = await mlDsa65SignFromSk(secretKey, msg, ctx, zeroRnd, true)
   assert.equal(sigFromSeed.byteLength, ML_DSA_65_SIG_BYTES)
+  assert.deepEqual(sigFromSeed, sigCached)
+  assert.deepEqual(sigFromSeed, sigAfterWipe)
   assert.deepEqual(sigFromSeed, sigFromSk)
   assert.equal(await mlDsa65Verify(publicKey, msg, sigFromSeed, ctx), true)
 
@@ -57,6 +63,10 @@ test('Wasm ML-DSA-65 keygen, hedged & deterministic signing, and strict tamper r
   assert.equal(await mlDsa65Verify(publicKey, msg, sigFromSeed, ctx), true)
   assert.equal(await mlDsa65Verify(publicKey, msg, sig2, ctx), false)
   assert.equal(await mlDsa65Verify(fresh.publicKey, msg, sigFromSeed, ctx), false)
+  // Re-signing with original seed after cache eviction produces exact bit-identical signature
+  const sigAfterEvict = await mlDsa65SignFromSeed(seed, msg, ctx, zeroRnd)
+  assert.deepEqual(sigAfterEvict, sigFromSeed)
+  await wipeMlDsa65SignCache()
 })
 
 test('RFC 9881 ML-DSA-65 SPKI parser validates OID 2.16.840.1.101.3.4.3.18', async () => {

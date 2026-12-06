@@ -1053,13 +1053,14 @@ using ArticleSfcNeighbors = std::array<std::optional<ArticleSfcNeighbor>, 2>;
         prev_hot->etags_by_size.size() == wire::limits::PublicArticleHotMaxSize + 1;
     const std::size_t safe_reuse = valid_prev ? std::min(reuse_prefix, max_sz) : 0;
     if (valid_prev && safe_reuse == max_sz && prev_hot->ranked_views.size() == max_sz) {
+        // Zero-copy refcount share: avoids copying 101 PrecompressedBlobs (202 vectors) + 101 ETags!
         proj->frames_by_size = prev_hot->frames_by_size;
         proj->etags_by_size = prev_hot->etags_by_size;
         return proj;
     }
 
-    proj->frames_by_size.resize(wire::limits::PublicArticleHotMaxSize + 1);
-    proj->etags_by_size.resize(wire::limits::PublicArticleHotMaxSize + 1);
+    auto frames = std::make_shared<std::vector<PrecompressedBlob>>(wire::limits::PublicArticleHotMaxSize + 1);
+    auto etags = std::make_shared<std::vector<std::string>>(wire::limits::PublicArticleHotMaxSize + 1);
     auto encode_one = [&](std::size_t sz, std::size_t take) {
         auto frame = contracts::encode_article_hot_frame_ptrs(snap->generation, ranked_ptrs.first(take));
         auto dig = crypto::Sha384::hash(frame);
@@ -1068,22 +1069,24 @@ using ArticleSfcNeighbors = std::array<std::optional<ArticleSfcNeighbor>, 2>;
         etag.push_back('"');
         etag.append(to_lower_hex(dig));
         etag.push_back('"');
-        proj->etags_by_size[sz] = std::move(etag);
-        proj->frames_by_size[sz] = make_precompressed(std::move(frame));
+        (*etags)[sz] = std::move(etag);
+        (*frames)[sz] = make_precompressed(std::move(frame));
     };
 
     if (max_sz == 0) {
         encode_one(1, 0);
         for (std::size_t sz = 2; sz <= wire::limits::PublicArticleHotMaxSize; ++sz) {
-            proj->frames_by_size[sz] = proj->frames_by_size[1];
-            proj->etags_by_size[sz] = proj->etags_by_size[1];
+            (*frames)[sz] = (*frames)[1];
+            (*etags)[sz] = (*etags)[1];
         }
+        proj->frames_by_size = SharedImmutableVec<PrecompressedBlob>(std::move(frames));
+        proj->etags_by_size = SharedImmutableVec<std::string>(std::move(etags));
         return proj;
     }
 
     for (std::size_t sz = 1; sz <= safe_reuse; ++sz) {
-        proj->frames_by_size[sz] = prev_hot->frames_by_size[sz];
-        proj->etags_by_size[sz] = prev_hot->etags_by_size[sz];
+        (*frames)[sz] = prev_hot->frames_by_size[sz];
+        (*etags)[sz] = prev_hot->etags_by_size[sz];
     }
     const std::size_t to_build = max_sz - safe_reuse;
     if (to_build > 0) {
@@ -1093,9 +1096,11 @@ using ArticleSfcNeighbors = std::array<std::optional<ArticleSfcNeighbor>, 2>;
         });
     }
     for (std::size_t sz = max_sz + 1; sz <= wire::limits::PublicArticleHotMaxSize; ++sz) {
-        proj->frames_by_size[sz] = proj->frames_by_size[max_sz];
-        proj->etags_by_size[sz] = proj->etags_by_size[max_sz];
+        (*frames)[sz] = (*frames)[max_sz];
+        (*etags)[sz] = (*etags)[max_sz];
     }
+    proj->frames_by_size = SharedImmutableVec<PrecompressedBlob>(std::move(frames));
+    proj->etags_by_size = SharedImmutableVec<std::string>(std::move(etags));
     return proj;
 }
 
@@ -2583,23 +2588,39 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
         snap->prewarmed_articles.emplace(source.articles[*extra_sfc].id, prepare_article(*extra_sfc));
     }
 
-    // Pre-sort popular article index order using packed (views, id) sort keys (zero random PublishedArticleRecord cache misses!)
+    // Pre-sort popular article index order using packed (views, id) sort keys,
+    // or reuse prev_snap->popular_article_order in O(N) when article (id, views) sequence is unchanged!
     {
         const std::size_t n = snap->articles.size();
-        std::vector<std::pair<std::uint64_t, std::uint32_t>> sort_keys;
-        sort_keys.reserve(n);
-        for (std::size_t i = 0; i < n; ++i) {
-            const auto& a = snap->articles[i];
-            const std::uint64_t key =
-                (static_cast<std::uint64_t>(static_cast<std::uint32_t>(a.views) ^ 0x80000000u) << 32) |
-                (static_cast<std::uint32_t>(a.id) ^ 0x80000000u);
-            sort_keys.emplace_back(key, static_cast<std::uint32_t>(i));
+        bool same_popular_inputs = prev_snap && prev_snap->articles.size() == n &&
+            prev_snap->popular_article_order.size() == n;
+        if (same_popular_inputs) {
+            for (std::size_t i = 0; i < n; ++i) {
+                if (snap->articles[i].id != prev_snap->articles[i].id ||
+                    snap->articles[i].views != prev_snap->articles[i].views) {
+                    same_popular_inputs = false;
+                    break;
+                }
+            }
         }
-        std::sort(sort_keys.begin(), sort_keys.end(), [](const auto& x, const auto& y) noexcept {
-            return x.first > y.first;
-        });
-        snap->popular_article_order.resize(n);
-        for (std::size_t i = 0; i < n; ++i) snap->popular_article_order[i] = sort_keys[i].second;
+        if (same_popular_inputs) [[likely]] {
+            snap->popular_article_order = prev_snap->popular_article_order;
+        } else {
+            std::vector<std::pair<std::uint64_t, std::uint32_t>> sort_keys;
+            sort_keys.reserve(n);
+            for (std::size_t i = 0; i < n; ++i) {
+                const auto& a = snap->articles[i];
+                const std::uint64_t key =
+                    (static_cast<std::uint64_t>(static_cast<std::uint32_t>(a.views) ^ 0x80000000u) << 32) |
+                    (static_cast<std::uint32_t>(a.id) ^ 0x80000000u);
+                sort_keys.emplace_back(key, static_cast<std::uint32_t>(i));
+            }
+            std::sort(sort_keys.begin(), sort_keys.end(), [](const auto& x, const auto& y) noexcept {
+                return x.first > y.first;
+            });
+            snap->popular_article_order.resize(n);
+            for (std::size_t i = 0; i < n; ++i) snap->popular_article_order[i] = sort_keys[i].second;
+        }
     }
 
     // Pre-encode hottest 3 listing pages (Home10, Home20, Archive10 — V2 PublicListProjection parity!)
