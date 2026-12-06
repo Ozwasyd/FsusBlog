@@ -834,8 +834,8 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
         router.add(Method::Post, wire::routes::PrivateMediaUploadFinalize, [&runtime](const http::Request& req) {
             auto uid = Uuid::parse(req.route_param("id").value_or(""));
             if (!uid) throw BusinessError(Rejection::NotFound, "Upload not found.");
-            auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
-            auto admin = runtime.require_admin(conn.get(), req, false);
+            auto conn = std::optional{runtime.pool.acquire(pg::DbClass::Mutation)};
+            auto admin = runtime.require_admin(conn->get(), req, false);
 
             // Step 1: Read upload manifest & parts in a 1-RTT pipeline OUTSIDE the publication lease lock!
             bool found_upload = false;
@@ -876,7 +876,7 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
                         false,
                     },
                 }};
-                conn.get().execute_pipeline_discard(read_pipe);
+                conn->get().execute_pipeline_discard(read_pipe);
             }
             if (!found_upload) throw BusinessError(Rejection::NotFound, "Upload not found.");
 
@@ -892,7 +892,7 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
                 return resp;
             };
             auto fetch_existing_resp = [&](const Uuid& id) {
-                auto mrows = conn.get().query_args(
+                auto mrows = conn->get().query_args(
                     "SELECT id, format, length, width, height, created_at, name FROM public.private_media WHERE id = $1", id);
                 wire::Writer w;
                 w.i32(static_cast<std::int32_t>(wire::layouts::PrivateMediaVersion)).boolean(false)
@@ -911,18 +911,23 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
                 return fetch_existing_resp(existing_asset_id);
             }
 
-            // Step 2: Run CPU-heavy SHA-384 verification, image transcoding & disk fsync OUTSIDE the DB tx & lease lock!
-            std::vector<std::uint8_t> assembled;
-            assembled.reserve(expected_len);
-            std::int32_t expected_part = 0;
-            for (const auto& [pno, pbytes] : parts_raw) {
-                if (pno != expected_part++) throw BusinessError(Rejection::Conflict, "Missing upload part.");
-                assembled.insert(assembled.end(), pbytes.begin(), pbytes.end());
-            }
-            if (assembled.size() != expected_len || !crypto::fixed_time_equals(crypto::Sha384::hash(assembled), expected_dig)) {
-                throw BusinessError(Rejection::Invalid, "Reassembled upload size or SHA-384 mismatch.");
-            }
-            auto norm = image::normalize_media_image(name, fmt, assembled);
+            // The manifest, parts and authenticated actor are owned by this request.
+            // No PostgreSQL connection is needed while validating or writing the image.
+            conn.reset();
+            auto norm = [&] {
+                std::vector<std::uint8_t> assembled;
+                assembled.reserve(expected_len);
+                std::int32_t expected_part = 0;
+                for (const auto& [pno, pbytes] : parts_raw) {
+                    if (pno != expected_part++) throw BusinessError(Rejection::Conflict, "Missing upload part.");
+                    assembled.insert(assembled.end(), pbytes.begin(), pbytes.end());
+                }
+                parts_raw.clear();
+                if (assembled.size() != expected_len || !crypto::fixed_time_equals(crypto::Sha384::hash(assembled), expected_dig)) {
+                    throw BusinessError(Rejection::Invalid, "Reassembled upload size or SHA-384 mismatch.");
+                }
+                return image::normalize_media_image(name, fmt, assembled);
+            }();
             Uuid asset_id = crypto::make_uuid_v4();
             write_private_media_bytes(runtime, asset_id, norm.bytes);
             bool committed_new_asset = false;
@@ -944,7 +949,8 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
             // Step 3: Minimal sub-millisecond critical section under publication lease with 1-RTT pipelined DML!
             std::int64_t created_ms = 0;
             bool raced_complete = false;
-            runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
+            conn.emplace(runtime.pool.acquire(pg::DbClass::Mutation));
+            runtime.lease.run_protected_on(conn->get(), [&](pg::PgConnection& db) {
                 auto rows = db.query_args(
                     "SELECT complete, asset_id FROM public.private_media_upload WHERE id = $1 AND owner_id = $2 FOR UPDATE",
                     *uid, admin.uuid);
