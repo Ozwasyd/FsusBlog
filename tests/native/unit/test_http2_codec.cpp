@@ -1760,6 +1760,119 @@ void test_http2_phase35_inline_data_and_slab_coalesce() {
     std::cout << "  [PASS] Phase 35 H2 Inline Single-Frame DATA, Zero-Atomic Copy-Slab Coalescing & Fallback\n";
 }
 
+void test_phase40_fast_headers_reuse_and_path_validation() {
+    using namespace fsus::http2;
+    using fsus::test::check;
+    using fsus::test::require;
+
+    // 1. Response::FastHeaderSlot: fixed X-Fsus-Public-Article-Media (27 B) stays inline + lean move/copy parity!
+    {
+        http::Response r;
+        r.set_header("Cache-Control", "public, max-age=31536000, immutable"); // 35 B
+        r.set_header("Vary", "Accept-Encoding");
+        r.set_header("X-Fsus-Search-Index-Generation", "123456789");
+        r.set_header("X-Fsus-Public-Article-Media", "1");
+        require(r.headers.empty() && r.fast_headers().size() == 4,
+                "Phase 40 all 4 hot article headers including X-Fsus-Public-Article-Media stay inline with zero heap alloc");
+        check(r.header("X-Fsus-Public-Article-Media") == "1" &&
+              r.header("Cache-Control") == "public, max-age=31536000, immutable" &&
+              http::Response::fast_header_lower_name(http::Response::FastHeaderId::PublicArticleMediaPresent) == "x-fsus-public-article-media" &&
+              http::Response::fast_header_h1_prefix(http::Response::FastHeaderId::PublicArticleMediaPresent) == "X-Fsus-Public-Article-Media: ",
+              "Phase 40 PublicArticleMediaPresent wire header name and lookup exact match");
+
+        // Verify copy & move preserve all 4 inline slots cleanly
+        http::Response copied(r);
+        check(copied.headers.empty() && copied.fast_headers().size() == 4 &&
+              copied.header("X-Fsus-Public-Article-Media") == "1" && copied.header("Vary") == "Accept-Encoding",
+              "Phase 40 Response copy preserves all 4 inline FastHeaderSlots");
+        http::Response moved(std::move(copied));
+        check(moved.headers.empty() && moved.fast_headers().size() == 4 &&
+              moved.header("X-Fsus-Public-Article-Media") == "1" && moved.header("X-Fsus-Search-Index-Generation") == "123456789" &&
+              copied.fast_headers().empty(),
+              "Phase 40 Response move preserves all 4 inline FastHeaderSlots and resets source count");
+    }
+
+    // 2. HTTP/2 Connection + OutputQueue reset_for_reuse across 4 consecutive connection lifecycles
+    {
+        ConnectionConfig cfg{};
+        cfg.inline_single_frame_data = true;
+        Connection conn(cfg);
+        OutputQueue q;
+        const std::vector<std::uint8_t> req_hdr = {0x82, 0x86, 0x84, 0x41, 0x09, 'l', 'o', 'c', 'a', 'l', 'h', 'o', 's', 't'};
+        for (int cycle = 0; cycle < 4; ++cycle) {
+            if (cycle > 0) {
+                conn.reset_for_reuse(cfg);
+                q.reset_for_reuse();
+            }
+            const auto sink = [&](auto hdr, auto pay, const Connection::Owner& owner) {
+                return q.push(hdr, pay, owner);
+            };
+            require(conn.begin(sink), "Phase 40 H2 reused connection begin()");
+            require(conn.accept(FrameView{{}, 0, 4, 0}, sink,
+                                [](std::uint32_t, http::Request&) -> std::optional<http::Response> { return std::nullopt; }),
+                    "Phase 40 H2 reused connection SETTINGS");
+            const std::vector<std::uint8_t> body(1200, static_cast<std::uint8_t>(0x30 + cycle));
+            require(conn.accept(FrameView{req_hdr, 1, 1, 0x05}, sink,
+                                [&](std::uint32_t, http::Request&) -> std::optional<http::Response> {
+                                    return http::Response::bytes_owned(body, "application/octet-stream", 200);
+                                }),
+                    "Phase 40 H2 reused connection serves stream 1");
+            std::vector<std::uint8_t> wire;
+            while (!q.empty()) {
+                const auto wr = q.flush([&](std::span<const fsus::sys::IoSpan> spans, bool& wb) -> std::ptrdiff_t {
+                    wb = false;
+                    std::ptrdiff_t n = 0;
+                    for (const auto& sp : spans) {
+                        wire.insert(wire.end(), sp.data, sp.data + sp.size);
+                        n += static_cast<std::ptrdiff_t>(sp.size);
+                    }
+                    return n;
+                });
+                require(wr == WriteResult::Progress, "Phase 40 H2 reused OutputQueue flushes cleanly");
+            }
+            bool saw_data = false;
+            std::size_t off = 0;
+            while (off < wire.size()) {
+                FrameView fv;
+                require(read_frame(std::span(wire).subspan(off), DefaultMaxFramePayload, fv) == FrameState::Ready,
+                        "Phase 40 H2 reused connection emits valid wire frames");
+                off += fv.wire_size();
+                if (fv.type == 0 && fv.stream_id == 1) {
+                    check(fv.payload.size() == body.size() &&
+                          std::equal(fv.payload.begin(), fv.payload.end(), body.begin()),
+                          "Phase 40 H2 reused connection delivers exact payload");
+                    saw_data = true;
+                }
+            }
+            check(saw_data && !conn.active(), "Phase 40 H2 reused connection completes cleanly");
+        }
+    }
+
+    // 3. Single-pass :path validation parity in prepare_h2c_request (OWS/space/tab/CTL/DEL/# fail-closed)
+    {
+        auto try_path = [](std::string method, std::string path) {
+            std::vector<hpack::Header> hdrs = {
+                {":method", std::move(method), false},
+                {":scheme", "http", false},
+                {":path", std::move(path), false},
+                {":authority", "localhost", false},
+            };
+            http::Request req;
+            std::optional<std::size_t> cl;
+            return http::prepare_h2c_request(hdrs, true, req, cl);
+        };
+        check(try_path("GET", "/api/binary/article/1.aeds") == http::H2RequestStatus::Ok, "Valid :path accepted");
+        check(try_path("GET", " /leading") == http::H2RequestStatus::Malformed, "Leading space :path rejected");
+        check(try_path("GET", "/has space") == http::H2RequestStatus::Malformed, "Inner space :path rejected");
+        check(try_path("GET", "/has\ttab") == http::H2RequestStatus::Malformed, "Tab :path rejected");
+        check(try_path("GET", "/has#frag") == http::H2RequestStatus::Malformed, "Fragment :path rejected");
+        check(try_path("GET", std::string("/has\x7f" "del")) == http::H2RequestStatus::Malformed, "DEL :path rejected");
+        check(try_path("OPTIONS", "*") == http::H2RequestStatus::Unsupported, "OPTIONS * still returns Unsupported");
+    }
+
+    std::cout << "  [PASS] Phase 40 Compact FastHeaderSlot(4x38B+MediaFix), H2 Connection/OutputQueue Reuse & Single-Pass :path Validation\n";
+}
+
 const fsus::test::Registrar reg_h2_frames{"http2", "frame_codec", fsus::test::Tier::Fast, test_http2_frame_codec};
 const fsus::test::Registrar reg_h2_hpack{"http2", "hpack", fsus::test::Tier::Fast, test_http2_hpack};
 const fsus::test::Registrar reg_h2_ingress{"http2", "connection_ingress", fsus::test::Tier::Fast, test_http2_connection_ingress};
@@ -1776,5 +1889,6 @@ const fsus::test::Registrar reg_h2_interleaved{"http2", "interleaved_output_owne
 const fsus::test::Registrar reg_h2_ring{"http2", "output_ring_wraparound", fsus::test::Tier::Fast, test_http2_output_ring_wraparound};
 const fsus::test::Registrar reg_h2_p12{"http2", "phase12_slab_shared_pin_and_fast_headers", fsus::test::Tier::Fast, test_http2_phase12_slab_shared_pin_and_fast_headers};
 const fsus::test::Registrar reg_h2_p35{"http2", "phase35_inline_data_and_slab_coalesce", fsus::test::Tier::Fast, test_http2_phase35_inline_data_and_slab_coalesce};
+const fsus::test::Registrar reg_h2_p40{"http2", "phase40_fast_headers_reuse_and_path_validation", fsus::test::Tier::Fast, test_phase40_fast_headers_reuse_and_path_validation};
 
 } // namespace

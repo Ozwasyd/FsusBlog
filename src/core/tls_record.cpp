@@ -437,33 +437,48 @@ bool Tls13TcpServer::feed_encrypted(
         consumed += 5u + rlen;
 
         if (rtype == kRecApplicationData && state_ == State::Complete) [[likely]] {
-            // Zero-copy direct-into-out_app_plain AEAD decrypt fast path (0 plain_scratch alloc, 0 memcpy!)
+            // Zero-copy, zero-fill-free direct-into-out_app_plain AEAD decrypt fast path!
             if (!rx_app_keys_.active || body.size() < 17 || body.size() > kMaxRecordPlaintext + 256) {
                 return fail_with_alert(kAlertBadRecordMac, "TLS 1.3 record AEAD verification failed", out_wire_tx);
             }
             const std::size_t pt_len = body.size() - 16u;
             const std::size_t old_sz = out_app_plain.size();
-            out_app_plain.resize(old_sz + pt_len);
-            auto* dst = reinterpret_cast<std::uint8_t*>(out_app_plain.data() + old_sz);
             const auto nonce = make_record_nonce(rx_app_keys_.iv, rx_app_keys_.seq++);
-            if (!rx_app_keys_.aead.open(nonce, hdr, body.first(pt_len),
-                                        std::span<const std::uint8_t, 16>(body.data() + pt_len, 16), dst)) [[unlikely]] {
-                sec::secure_zero(dst, pt_len);
-                out_app_plain.resize(old_sz);
+            bool aead_ok = false;
+            bool missing_ctype = false;
+            std::uint8_t inner_type = 0;
+            std::size_t payload_len = 0;
+            out_app_plain.resize_and_overwrite(old_sz + pt_len, [&](char* buf, std::size_t) noexcept -> std::size_t {
+                auto* dst = reinterpret_cast<std::uint8_t*>(buf + old_sz);
+                if (!rx_app_keys_.aead.open(nonce, hdr, body.first(pt_len),
+                                            std::span<const std::uint8_t, 16>(body.data() + pt_len, 16), dst)) [[unlikely]] {
+                    sec::secure_zero(dst, pt_len);
+                    return old_sz;
+                }
+                aead_ok = true;
+                std::size_t end = pt_len;
+                while (end > 0 && dst[end - 1] == 0) --end;
+                if (end == 0) [[unlikely]] {
+                    missing_ctype = true;
+                    return old_sz;
+                }
+                inner_type = dst[end - 1];
+                payload_len = end - 1;
+                if (inner_type == kRecApplicationData) [[likely]] {
+                    return old_sz + payload_len;
+                }
+                return old_sz + pt_len;
+            });
+            if (!aead_ok) [[unlikely]] {
                 return fail_with_alert(kAlertBadRecordMac, "TLS 1.3 record AEAD verification failed", out_wire_tx);
             }
-            std::size_t end = old_sz + pt_len;
-            while (end > old_sz && out_app_plain[end - 1] == 0) --end;
-            if (end == old_sz) [[unlikely]] {
-                out_app_plain.resize(old_sz);
+            if (missing_ctype) [[unlikely]] {
                 return fail_with_alert(kAlertBadRecordMac, "TLS 1.3 record missing content type", out_wire_tx);
             }
-            const std::uint8_t inner_type = static_cast<std::uint8_t>(out_app_plain[end - 1]);
-            const std::size_t payload_len = (end - 1) - old_sz;
             if (inner_type == kRecApplicationData) [[likely]] {
-                out_app_plain.resize(old_sz + payload_len);
                 continue;
             }
+            auto* dst = reinterpret_cast<std::uint8_t*>(out_app_plain.data() + old_sz);
             plain_scratch.assign(dst, dst + payload_len);
             sec::secure_zero(dst, pt_len);
             out_app_plain.resize(old_sz);

@@ -39,6 +39,17 @@ public:
     [[nodiscard]] const PeerSettings& peer_settings() const noexcept { return settings_; }
     [[nodiscard]] bool has_pending_headers() const noexcept { return pending_id_ != 0; }
 
+    void reset() noexcept {
+        if (fragments_.capacity() > 64 * 1024) std::vector<std::uint8_t>{}.swap(fragments_);
+        else fragments_.clear();
+        settings_ = PeerSettings{};
+        pending_id_ = 0;
+        fragment_count_ = 0;
+        pending_end_stream_ = false;
+        awaiting_settings_ = true;
+        failed_ = false;
+    }
+
 private:
     std::vector<std::uint8_t> fragments_;
     PeerSettings settings_;

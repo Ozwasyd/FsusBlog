@@ -26,6 +26,29 @@ bool OutputQueue::can_pump(std::size_t max_frame_payload) const noexcept {
     return pump_frame_budget(max_frame_payload) > 0;
 }
 
+void OutputQueue::reset_for_reuse() noexcept {
+    Frame* ring = ring_data();
+    const std::size_t mask = cap_ - 1;
+    for (std::size_t i = 0; i < count_; ++i) {
+        auto& f = ring[(head_ + i) & mask];
+        f.copied.reset();
+        f.pin.reset();
+        f.data = {};
+        f.charge = nullptr;
+        f.slab_consume = 0;
+        f.sent = 0;
+        f.prefix_size = FrameHeaderSize;
+    }
+    owners_.clear();
+    slab_head_ = 0;
+    slab_tail_ = 0;
+    slab_used_ = 0;
+    head_ = 0;
+    count_ = 0;
+    wire_ = 0;
+    owned_ = 0;
+}
+
 void OutputQueue::grow_ring() {
     const std::size_t next_cap = std::min<std::size_t>(cap_ * 2, FrameCap);
     auto next = std::make_unique<Frame[]>(next_cap);
@@ -48,10 +71,10 @@ bool OutputQueue::push(std::span<const std::uint8_t> header,
         grow_ring();
     }
     Frame frame;
-    std::memcpy(frame.prefix.data(), header.data(), FrameHeaderSize);
     Frame* ring = ring_data();
     const std::size_t mask = cap_ - 1;
     if (owner) {
+        std::memcpy(frame.prefix.data(), header.data(), FrameHeaderSize);
         frame.data = payload;
         // Shared immutable snapshot buffers & file chunks have zero owned-body heap charge:
         // pin directly on the Frame and bypass owners_ hash-map lookup/allocation/erase completely!
@@ -79,6 +102,7 @@ bool OutputQueue::push(std::span<const std::uint8_t> header,
         }
     } else if (!payload.empty()) {
         if (payload.size() <= InlinePayload) {
+            std::memcpy(frame.prefix.data(), header.data(), FrameHeaderSize);
             std::memcpy(frame.prefix.data() + FrameHeaderSize, payload.data(), payload.size());
             frame.prefix_size = static_cast<std::uint8_t>(FrameHeaderSize + payload.size());
         } else {
@@ -134,11 +158,14 @@ bool OutputQueue::push(std::span<const std::uint8_t> header,
                 }
             }
             if (!placed_in_slab) [[unlikely]] {
+                std::memcpy(frame.prefix.data(), header.data(), FrameHeaderSize);
                 frame.copied = std::make_unique_for_overwrite<std::uint8_t[]>(plen);
                 std::memcpy(frame.copied.get(), payload.data(), plen);
                 frame.data = {frame.copied.get(), plen};
             }
         }
+    } else {
+        std::memcpy(frame.prefix.data(), header.data(), FrameHeaderSize);
     }
     auto& slot = ring[(head_ + count_) & mask];
     slot = std::move(frame);

@@ -143,6 +143,65 @@ Connection::Connection(Config cfg) noexcept
     acked_max_streams_ = advertised_max_streams_;
 }
 
+void Connection::reset_for_reuse(Config cfg) noexcept {
+    stream_ids_.fill(0);
+    for (auto& st : streams_) {
+        st.reset_for_reuse();
+        st.request.headers.clear();
+    }
+    ingress_.reset();
+    decoder_.reset();
+    headers_.clear();
+    if (encoded_.capacity() > 64 * 1024) std::vector<std::uint8_t>{}.swap(encoded_);
+    else encoded_.clear();
+    pending_local_settings_.clear();
+
+    max_streams_ceiling_ = std::clamp<std::uint32_t>(cfg.max_concurrent_streams, 4, static_cast<std::uint32_t>(StreamCap));
+    pressure_ = cfg.initial_pressure;
+    advertised_max_streams_ = target_streams_for(pressure_);
+    acked_max_streams_ = advertised_max_streams_;
+    local_initial_recv_window_ = LocalStreamRecvWindow;
+    target_stream_window_ = LocalStreamRecvWindow;
+    target_conn_window_ = LocalConnRecvWindow;
+    adaptive_bdp_ = cfg.adaptive_bdp;
+    is_tls_ = cfg.is_tls;
+    inline_single_frame_data_ = cfg.inline_single_frame_data;
+    alt_svc_header_ = std::move(cfg.alt_svc_header);
+
+    ping_probe_in_flight_ = false;
+    ping_probe_payload_.fill(0);
+    ping_probe_seq_ = 0;
+    probe_sent_ns_ = 0;
+    srtt_ns_ = 0;
+    last_bdp_adjust_ns_ = 0;
+    last_pressure_settings_ns_ = 0;
+    total_recv_data_bytes_ = 0;
+    probe_recv_bytes_start_ = 0;
+    bdp_window_grows_ = 0;
+
+    last_stream_ = 0;
+    goaway_last_stream_ = 0;
+    initial_credit_ = 65'535;
+    send_credit_ = 65'535;
+    conn_recv_window_ = 65'535;
+    conn_recv_consumed_ = 0;
+    buffered_ = 0;
+    owned_response_bytes_ = 0;
+    active_streams_ = 0;
+    active_mask_ = 0;
+    receiving_mask_ = 0;
+    replied_mask_ = 0;
+    send_ready_ = 0;
+    file_retry_ns_ = 0;
+    cursor_ = 0;
+    rapid_reset_score_ = 0;
+    control_flood_score_ = 0;
+    begun_ = false;
+    stopped_ = false;
+    local_going_away_ = false;
+    peer_going_away_ = false;
+}
+
 std::uint32_t Connection::target_streams_for(http::ServerPressureLevel level) const noexcept {
     switch (level) {
         case http::ServerPressureLevel::Normal: return max_streams_ceiling_;

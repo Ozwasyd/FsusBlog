@@ -67,6 +67,7 @@ public:
     ~Connection() = default;
     Connection(const Connection&) = delete;
     Connection& operator=(const Connection&) = delete;
+    void reset_for_reuse(Config cfg) noexcept;
 
     [[nodiscard]] bool begin(SinkRef sink);
     // Initiate graceful shutdown (code == 0 -> NO_ERROR) or fatal GOAWAY.
