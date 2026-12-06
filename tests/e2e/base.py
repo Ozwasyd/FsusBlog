@@ -75,7 +75,7 @@ class E2EStack:
             self.env[k] = v
 
         apply_out = self.pg.apply_schema(cli_bin=self.cli_bin)
-        assert apply_out["applied"] is True and apply_out["tableCount"] == 186, f"Unexpected tableCount: {apply_out}"
+        assert apply_out["applied"] is True and apply_out["tableCount"] == 187, f"Unexpected tableCount: {apply_out}"
 
         self.op_out = self.cli_json("operator", "lyuao")
         self.boot_out = self.cli_json("admin-identity", "bootstrap", "lyuao")

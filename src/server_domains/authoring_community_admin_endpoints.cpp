@@ -365,7 +365,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         std::int32_t id = req.route_i32("id").value_or(0);
         if (id <= 0) throw BusinessError(Rejection::NotFound, "Draft not found.");
         runtime.precheck_admin_request(req);
-        auto conn = runtime.pool.acquire();
+        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         auto admin = runtime.require_admin(conn.get(), req, false);
         wire::Draft d;
         std::string cover = "none";
@@ -478,7 +478,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
 
         auto fp = article_command_fingerprint("save|", cmd);
 
-        auto conn = runtime.pool.acquire();
+        auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto admin = runtime.require_admin(conn.get(), req, false);
         wire::Draft result{};
 
@@ -1038,7 +1038,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         auto cmd = wire::Aeds::decode_record<wire::ArticleCommand>(
             req.require_aeds_body(wire::limits::MaxCommandFrameBytes),
             wire::limits::MaxCommandFrameBytes);
-        auto conn = runtime.pool.acquire();
+        auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto admin = runtime.require_admin(conn.get(), req, false);
         wire::Draft result{};
 
@@ -1065,7 +1065,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
     // =========================================================================
     router.add(Method::Get, wire::routes::DraftTaxonomy, [&runtime](const http::Request& req) {
         std::int32_t id = req.route_i32("id").value_or(0);
-        auto conn = runtime.pool.acquire();
+        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         auto admin = runtime.require_admin(conn.get(), req, false);
         wire::DraftTaxonomy dt;
         dt.id = id;
@@ -1149,7 +1149,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
 
     router.add(Method::Get, wire::routes::DraftRights, [&runtime](const http::Request& req) {
         std::int32_t id = req.route_i32("id").value_or(0);
-        auto conn = runtime.pool.acquire();
+        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         auto admin = runtime.require_admin(conn.get(), req, false);
         auto arows = conn.get().query_args("SELECT revision FROM public.article WHERE id = $1 AND owner_id = $2", id, admin.uuid);
         if (arows.empty()) throw BusinessError(Rejection::NotFound, "Draft not found.");
@@ -1184,7 +1184,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         auto cmd = wire::Aeds::decode_record<wire::ArticleRightsCommand>(
             req.require_aeds_body(wire::limits::MaxArticleRightsFrameBytes),
             wire::limits::MaxArticleRightsFrameBytes);
-        auto conn = runtime.pool.acquire();
+        auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto admin = runtime.require_admin(conn.get(), req, false);
         wire::ArticleRightsPolicy out{};
 
@@ -1250,7 +1250,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
             throw BusinessError(Rejection::Invalid, "Invalid article summary revision.");
         }
 
-        auto conn = runtime.pool.acquire();
+        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         auto admin = runtime.require_admin(conn.get(), req, false);
         auto arows = conn.get().query_args("SELECT revision FROM public.article WHERE id = $1 AND owner_id = $2", id, admin.uuid);
         if (arows.empty()) throw BusinessError(Rejection::NotFound, "Article not found.");
@@ -1283,7 +1283,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         r.finish();
         (void)req_id;
 
-        auto conn = runtime.pool.acquire();
+        auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto admin = runtime.require_admin(conn.get(), req, false);
         wire::Draft draft{};
 
@@ -1340,7 +1340,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
 
     router.add(Method::Get, wire::routes::DraftSchedule, [&runtime](const http::Request& req) {
         std::int32_t id = req.route_i32("id").value_or(0);
-        auto conn = runtime.pool.acquire();
+        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         auto admin = runtime.require_admin(conn.get(), req, false);
         auto rows = conn.get().query_args("SELECT a.revision, COALESCE(a.published_revision, 0), s.due_at "
             "FROM public.article a "
@@ -1366,7 +1366,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         auto rev_q = req.query_bounded("revision", 19);
         auto cur_q = req.query_bounded("cursor", 64);
 
-        auto conn = runtime.pool.acquire();
+        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         auto admin = runtime.require_admin(conn.get(), req, false);
         auto arows = conn.get().query_args("SELECT revision, COALESCE(published_revision, 0) FROM public.article WHERE id = $1 AND owner_id = $2",
             id, admin.uuid);
@@ -1455,7 +1455,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         auto rev_q = req.query_bounded("revision", 19);
         auto map_q = req.query_bounded("map", 32).value_or("");
 
-        auto conn = runtime.pool.acquire();
+        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         auto admin = runtime.require_admin(conn.get(), req, false);
         if (map_q == "metadata") {
             const std::optional<std::int64_t> expected_revision = (rev_q && !rev_q->empty())
@@ -1658,7 +1658,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         auto cmd = wire::Aeds::decode_record<wire::DraftRollback>(
             req.require_aeds_body(wire::limits::MaxDraftRollbackFrameBytes),
             wire::limits::MaxDraftRollbackFrameBytes);
-        auto conn = runtime.pool.acquire();
+        auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto admin = runtime.require_admin(conn.get(), req, false);
         wire::Draft result{};
 
@@ -1699,7 +1699,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
 
     // Authoring Workspace & Recovery Scope
     router.add(Method::Get, wire::routes::DraftRecoveryScope, [&runtime](const http::Request& req) {
-        auto conn = runtime.pool.acquire();
+        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         auto admin = runtime.require_admin(conn.get(), req, false);
         auto site_cell = conn.get().scalar("SELECT site_id FROM public.authoring_recovery_site WHERE singleton");
         wire::DraftRecoveryScope sc{site_cell ? site_cell->as_uuid() : crypto::make_uuid_v4(), admin.uuid};
@@ -1707,7 +1707,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
     }, {RatePolicy::Query});
 
     router.add(Method::Get, wire::routes::AuthoringWorkspace, [&runtime](const http::Request& req) {
-        auto conn = runtime.pool.acquire();
+        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         auto admin = runtime.require_admin(conn.get(), req, false);
         auto rows = conn.get().query_args("SELECT schema_version, revision, updated_at, active_article_id, tabs "
             "FROM public.authoring_workspace WHERE user_id = $1",
@@ -1727,7 +1727,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         auto cmd = wire::Aeds::decode_record<wire::AuthoringWorkspaceCommand>(
             req.require_aeds_body(wire::limits::MaxAuthoringWorkspaceFrameBytes),
             wire::limits::MaxAuthoringWorkspaceFrameBytes);
-        auto conn = runtime.pool.acquire();
+        auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto admin = runtime.require_admin(conn.get(), req, false);
         wire::AuthoringWorkspaceSnapshot snap{1, 1, unix_ms_now(), cmd.active_article_id, cmd.tabs, 0};
 
@@ -1776,7 +1776,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
             auto src_rev = src_q ? parse_int<std::int64_t>(*src_q, true) : exp_rev;
             if (id <= 0) throw BusinessError(Rejection::Invalid, "Invalid article id.");
 
-            auto conn = runtime.pool.acquire();
+            auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
             auto admin = runtime.require_admin(conn.get(), req, false);
             auto arows = conn.get().query_args("SELECT revision FROM public.article WHERE id = $1 AND owner_id = $2",
                 id, admin.uuid);
@@ -2018,7 +2018,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         }
         const std::int64_t pub_id = snap->articles[idx_it->second].published_generation;
 
-        auto conn = runtime.pool.acquire();
+        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         auto actor = runtime.require_reader(conn.get(), req);
         auto hcell = conn.get().scalar_args("SELECT display_name FROM public.comment_public_handle WHERE user_id = $1", actor.uuid);
 
@@ -2068,7 +2068,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         auto fp = crypto::Sha384::hash(std::format("root-comment|{}|{}|{}|{}",
             sub.article_id, sub.publication, sub.display_name, sub.body));
 
-        auto conn = runtime.pool.acquire();
+        auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto actor = runtime.require_reader(conn.get(), req);
         wire::PublicCommentSubmissionResult res{};
 
@@ -2153,7 +2153,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         auto fp = crypto::Sha384::hash(std::format("reply|{}|{}|{}|{}|{}",
             sub.article_id, sub.publication, sub.parent_id, sub.display_name, sub.body));
 
-        auto conn = runtime.pool.acquire();
+        auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto actor = runtime.require_reader(conn.get(), req);
         wire::PublicCommentSubmissionResult res{};
 
@@ -2258,7 +2258,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         auto id_sv = req.route_param("id");
         auto conv_id = id_sv ? parse_int<std::int64_t>(*id_sv, true) : std::nullopt;
         if (!conv_id || *conv_id <= 0) throw BusinessError(Rejection::NotFound, "Conversation not found.");
-        auto conn = runtime.pool.acquire();
+        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         auto actor = runtime.require_reader(conn.get(), req);
         return runtime.issue_scoped_pow( req, std::format("inbox-reply:{}:{}", actor.uuid.to_string(), *conv_id));
     }, {RatePolicy::Command});
@@ -2344,7 +2344,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         }
         auto fp = crypto::Sha384::hash(std::format("inbox-create|{}|{}", subject, body));
 
-        auto conn = runtime.pool.acquire();
+        auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto actor = runtime.require_reader(conn.get(), req);
         contracts::InboxDetailWireItem detail{};
         bool created_new = false;
@@ -2402,7 +2402,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         auto id_sv = req.route_param("id");
         auto conv_id = id_sv ? parse_int<std::int64_t>(*id_sv, true) : std::nullopt;
         if (!conv_id || *conv_id <= 0) throw BusinessError(Rejection::NotFound, "Conversation not found.");
-        auto conn = runtime.pool.acquire();
+        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         auto actor = runtime.require_reader(conn.get(), req);
         auto own = conn.get().scalar_args("SELECT EXISTS (SELECT 1 FROM public.inbox_conversation WHERE id = $1 AND account_id = $2)",
             *conv_id, actor.uuid);
@@ -2428,7 +2428,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         }
         auto fp = crypto::Sha384::hash(std::format("inbox-reply|{}|{}", *conv_id, body));
 
-        auto conn = runtime.pool.acquire();
+        auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto actor = runtime.require_reader(conn.get(), req);
         contracts::InboxMessageWireItem out_msg{};
 
@@ -2491,7 +2491,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         if (!conv_id || *conv_id <= 0) throw BusinessError(Rejection::NotFound, "Conversation not found.");
         std::int64_t read_to = contracts::decode_inbox_read_frame(req.require_aeds_body(128));
 
-        auto conn = runtime.pool.acquire();
+        auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto actor = runtime.require_reader(conn.get(), req);
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
             auto upd = db.execute_args("UPDATE public.inbox_conversation SET read_through = GREATEST(COALESCE(read_through, 0), $1) "
@@ -2506,7 +2506,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
     router.add(Method::Get, wire::routes::InboxReplay, [&runtime, make_inbox_replay_cursor, parse_inbox_replay_cursor](const http::Request& req) {
         auto after_q = req.query_bounded("after", 64);
 
-        auto conn = runtime.pool.acquire();
+        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         auto actor = runtime.require_reader(conn.get(), req);
         std::int64_t after_seq = 0;
         if (after_q && !after_q->empty()) {
@@ -2541,7 +2541,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
     router.add_websocket(wire::routes::InboxStream, http::WebSocketHandler{
         .authorize = [&runtime](const http::Request& req, http::Response& reject_resp) {
             try {
-                auto conn = runtime.pool.acquire();
+                auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
                 (void)runtime.require_reader(conn.get(), req);
                 return true;
             } catch (...) {
@@ -2551,8 +2551,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         },
         .on_open = [&runtime](std::shared_ptr<http::WebSocketConnection> ws, const http::Request& req) {
             try {
-                auto conn = runtime.pool.acquire();
-                if (auto reader = runtime.optional_reader(conn.get(), req)) {
+                if (auto reader = runtime.optional_reader_pooled(req, pg::DbClass::AuthSession)) {
                     runtime.inbox_hub.register_reader_socket(reader->uuid, std::move(ws));
                 }
             } catch (...) {
@@ -2561,14 +2560,14 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         },
         .on_message = [](std::shared_ptr<http::WebSocketConnection>, std::span<const std::uint8_t>, bool) {},
         .on_close = [&runtime](std::shared_ptr<http::WebSocketConnection> ws) {
-            runtime.inbox_hub.unregister_admin_socket(ws);
+            runtime.inbox_hub.unregister_reader_socket(ws);
         }
     }, false);
 
     router.add_websocket(wire::routes::AdminInboxQueueWake, http::WebSocketHandler{
         .authorize = [&runtime](const http::Request& req, http::Response& reject_resp) {
             try {
-                auto conn = runtime.pool.acquire();
+                auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
                 (void)runtime.require_admin(conn.get(), req, false);
                 return true;
             } catch (...) {
@@ -2642,7 +2641,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         auto creq = wire::Aeds::decode_record<wire::AdminModerationClaimRequest>(
             req.require_aeds_body(wire::limits::AdminModerationClaimRequestFrameBytes),
             wire::limits::AdminModerationClaimRequestFrameBytes);
-        auto conn = runtime.pool.acquire();
+        auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto admin = runtime.require_admin(conn.get(), req, false);
 
         auto raw_tok = crypto::random_bytes(32);
@@ -2777,7 +2776,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         auto mut_id = req.header(wire::headers::ClientMutationId).value_or("admin-reply");
         auto fp = crypto::Sha384::hash(std::format("admin-reply|{}|{}", *conv_id, body));
 
-        auto conn = runtime.pool.acquire();
+        auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto admin = runtime.require_admin(conn.get(), req, false);
         contracts::InboxMessageWireItem out_msg{};
         Uuid reader_uuid{};
@@ -2825,7 +2824,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         if (!conv_id || *conv_id <= 0) throw BusinessError(Rejection::NotFound, "Conversation not found.");
         auto [next_status, reason] = contracts::decode_admin_inbox_status_frame(req.require_aeds_body(4096));
 
-        auto conn = runtime.pool.acquire();
+        auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto admin = runtime.require_admin(conn.get(), req, false);
         std::int32_t prev_status = 0;
 
@@ -2900,12 +2899,16 @@ struct BackgroundWorkers::Impl {
             if (!runtime.lease.is_current()) continue;
             ++tick;
 
-            // 1. Every 2s: Scheduled publishing & stale PoW cleanup
+            // 1. Every 2s: Scheduled publishing & stale PoW cleanup (skip protected write tx on idle ticks!)
             try {
                 bool published_any = false;
                 {
                     auto conn = runtime.pool.acquire(pg::DbClass::Background);
-                    runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
+                    auto has_work = conn.get().scalar(
+                        "SELECT EXISTS (SELECT 1 FROM public.article_schedule WHERE due_at <= pg_catalog.clock_timestamp()) "
+                        "    OR EXISTS (SELECT 1 FROM public.scoped_pow_consumed WHERE expires_at < pg_catalog.clock_timestamp())");
+                    if (has_work && has_work->as_bool()) {
+                        runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
                         auto due_rows = db.query(
                             "SELECT s.article_id, s.revision, s.actor_id, s.command_id, a.publication_count "
                             "FROM public.article_schedule s "
@@ -2984,6 +2987,7 @@ struct BackgroundWorkers::Impl {
                         scheduled_head.finish(db);
                         db.execute("DELETE FROM public.scoped_pow_consumed WHERE expires_at < pg_catalog.clock_timestamp()");
                     });
+                    }
                 }
                 if (published_any) runtime.publications.request_background_refresh();
             } catch (...) {}
@@ -2993,33 +2997,47 @@ struct BackgroundWorkers::Impl {
                 run_author_text_rebuild_tick(runtime);
             }
 
-            // 2. Every 10s (5 ticks): Batch-flush SiteTrafficAggregator and Cluster Heartbeat/Fence/OTLP
+            // 2. Every 10s (5 ticks): Batch-flush SiteTrafficAggregator (skip DB tx when empty!) and Cluster Heartbeat/Fence/OTLP
             if ((tick % 5) == 0) {
                 if (runtime.traffic_agg && (runtime.capabilities.site_traffic_collect || runtime.capabilities.site_traffic)) {
                     try {
-                        auto conn = runtime.pool.acquire(pg::DbClass::Background);
-                        runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-                            (void)runtime.traffic_agg->flush_to_db(db);
-                        });
+                        std::vector<std::string> days;
+                        std::vector<std::string> regions;
+                        std::vector<std::int64_t> counts;
+                        if (runtime.traffic_agg->drain_pending(days, regions, counts) > 0) {
+                            auto conn = runtime.pool.acquire(pg::DbClass::Background);
+                            runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
+                                SiteTrafficAggregator::flush_drained_to_db(db, days, regions, counts);
+                            });
+                        }
                     } catch (...) {}
                 }
                 run_v1_cluster_and_telemetry_tick(runtime);
             }
 
-            // 3. Every 30s (15 ticks): Refresh HotArticlesProjection, Media Orphan GC & 29-day Traffic Prune
+            // 3. Every 30s (15 ticks): Refresh HotArticlesProjection, Media Orphan GC, 29-day Traffic & 30-day RUM Prune
             if ((tick % 15) == 0) {
                 if (runtime.capabilities.public_hot_articles) {
                     runtime.publications.refresh_hot_articles_from_db(runtime.pool, pg::DbClass::Background);
                 }
                 run_media_orphan_gc_tick(runtime);
-                if (runtime.capabilities.site_traffic_collect || runtime.capabilities.site_traffic) {
-                    try {
-                        auto conn = runtime.pool.acquire(pg::DbClass::Background);
+                try {
+                    const bool prune_traffic = runtime.capabilities.site_traffic_collect || runtime.capabilities.site_traffic;
+                    auto conn = runtime.pool.acquire(pg::DbClass::Background);
+                    auto need_prune = conn.get().scalar(
+                        prune_traffic
+                            ? "SELECT EXISTS (SELECT 1 FROM public.site_traffic_daily WHERE day < (CURRENT_DATE - INTERVAL '29 days')) "
+                              "    OR EXISTS (SELECT 1 FROM public.v1_rum_beacon WHERE recorded_at < (pg_catalog.clock_timestamp() - INTERVAL '30 days'))"
+                            : "SELECT EXISTS (SELECT 1 FROM public.v1_rum_beacon WHERE recorded_at < (pg_catalog.clock_timestamp() - INTERVAL '30 days'))");
+                    if (need_prune && need_prune->as_bool()) {
                         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-                            db.execute("DELETE FROM public.site_traffic_daily WHERE day < (CURRENT_DATE - INTERVAL '29 days')");
+                            if (prune_traffic) {
+                                db.execute("DELETE FROM public.site_traffic_daily WHERE day < (CURRENT_DATE - INTERVAL '29 days')");
+                            }
+                            db.execute("DELETE FROM public.v1_rum_beacon WHERE recorded_at < (pg_catalog.clock_timestamp() - INTERVAL '30 days')");
                         });
-                    } catch (...) {}
-                }
+                    }
+                } catch (...) {}
             }
         }
     }

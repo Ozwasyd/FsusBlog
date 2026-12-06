@@ -109,7 +109,7 @@ int main(int argc, char** argv) {
         };
 
         const std::string kReaderAuthSql =
-            "SELECT u.id, u.name, u.generation, s.expires_at, COALESCE(ps.account_id, 0), s.totp_verified_at, "
+            "SELECT u.id, u.name, u.generation, s.expires_at, COALESCE(ps.account_id, 0), s.device_pq_id, s.totp_verified_at, "
             "       sr.family_id, sr.idle_expires_at "
             "FROM public.user_session s "
             "JOIN public.blog_user u ON u.id = s.user_id "
@@ -120,10 +120,10 @@ int main(int argc, char** argv) {
         {
             const std::array<pg::PgParam, 1> p = {pg::PgParam::bytea(seeded.user_digests[42])};
             const std::array<std::string_view, 5> want = {
-                "Index Only Scan using user_session_auth_cover",
+                "Index Only Scan using user_session_pk",
                 "Index Only Scan using blog_user_auth_cover",
-                "Index Only Scan using passkey_subject_account_cover",
-                "Index Only Scan using site_session_refresh_access_cover",
+                "Index Only Scan using passkey_subject_pkey",
+                "Index Only Scan using site_session_refresh_access_digest_key",
                 "Heap Fetches: 0",
             };
             const std::array<std::string_view, 1> forbid = {"Seq Scan"};
@@ -131,7 +131,7 @@ int main(int argc, char** argv) {
         }
 
         const std::string kAdminAuthSql =
-            "SELECT u.id, u.name, u.generation, s.expires_at, s.sign_in_id "
+            "SELECT u.id, u.name, u.generation, s.expires_at, s.device_pq_id, s.sign_in_id "
             "FROM public.user_session s "
             "JOIN public.blog_user u ON u.id = s.user_id "
             "WHERE s.digest = $1 AND u.enabled AND u.role = 'admin' AND s.generation = u.generation "
@@ -139,7 +139,7 @@ int main(int argc, char** argv) {
         {
             const std::array<pg::PgParam, 1> p = {pg::PgParam::bytea(seeded.admin_digests[7])};
             const std::array<std::string_view, 3> want = {
-                "Index Only Scan using user_session_auth_cover",
+                "Index Only Scan using user_session_pk",
                 "Index Only Scan using blog_user_auth_cover",
                 "Heap Fetches: 0",
             };
@@ -165,7 +165,7 @@ int main(int argc, char** argv) {
             check_plan(
                 "4. Admin Pending Moderation Partial Index Queue (5% of 20K rows)",
                 "SELECT article_id, id, body, created_at FROM public.comment "
-                "WHERE moderation_status = 0 AND NOT deleted ORDER BY created_at DESC, id DESC LIMIT 20",
+                "WHERE moderation_status = 0 AND NOT deleted ORDER BY id ASC, article_id ASC LIMIT 20",
                 {}, want, forbid);
         }
 

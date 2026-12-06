@@ -791,8 +791,8 @@ void test_http_pipeline_router_gzip_and_live_reactor() {
           "Radix Router classifies PublicSearchCorpus as nonblocking_fast_path");
     check(router.is_nonblocking_fast_path(http::Method::Get, "/api/binary/article/hot/10.aeds"),
           "Radix Router classifies PublicArticleHot as nonblocking_fast_path");
-    check(!router.is_nonblocking_fast_path(http::Method::Get, "/api/v2/public/search.aeds"),
-          "Radix Router offloads dynamic search to Work Thread Pool");
+    check(router.is_nonblocking_fast_path(http::Method::Get, "/api/v2/public/search.aeds"),
+          "Radix Router enables nonblocking cache-hit fast path on PublicSearchV2 (misses defer to work pool)");
     check(!router.is_nonblocking_fast_path(http::Method::Post, "/api/v2/media/upload.aeds"),
           "Radix Router offloads media upload to Work Thread Pool");
 
@@ -804,7 +804,7 @@ void test_http_pipeline_router_gzip_and_live_reactor() {
 
     http::HttpServer srv(router, pcfg);
 
-    auto dispatch = [&](http::Method m, std::string path, std::string query = {}, std::vector<http::HeaderPair> hdrs = {}) {
+    auto dispatch = [&](http::Method m, std::string path, std::string query = {}, std::vector<http::HeaderPair> hdrs = {}, bool on_reactor = false) {
         http::Request req;
         req.method = m;
         req.raw_method = (m == http::Method::Get) ? "GET" : (m == http::Method::Head ? "HEAD" : "POST");
@@ -813,6 +813,7 @@ void test_http_pipeline_router_gzip_and_live_reactor() {
         req.path = std::move(path);
         req.raw_query = std::move(query);
         req.peer_is_loopback = true;
+        req.on_reactor_thread = on_reactor;
         req.headers = std::move(hdrs);
         if (!req.raw_query.empty()) {
             std::string_view q = req.raw_query;
@@ -845,9 +846,19 @@ void test_http_pipeline_router_gzip_and_live_reactor() {
     check(det_ungz.has_value() && crypto::fixed_time_equals(*det_ungz, r_det.shared_body),
           "Precompressed Gzip body decompresses bit-exact to raw ARD5 frame");
 
-    // 2. SC/TC Folding Search (cached zero-copy shared_body)
+    // 2. SC/TC Folding Search (reactor-thread miss defers to work pool; warm hit completes inline zero-copy!)
+    auto r_v2_cold_reactor = dispatch(http::Method::Get, "/api/v2/public/search.aeds", "q=软件", {}, true);
+    check(r_v2_cold_reactor.worker_lane != http::WorkerLane::None,
+          "Cold PublicSearchV2 on reactor defers to Work Thread Pool");
     auto r_v2 = dispatch(http::Method::Get, "/api/v2/public/search.aeds", "q=软件");
     check(r_v2.status == 200 && !r_v2.shared_body.empty(), "PublicSearchV2 200 zero-copy cached frame");
+    auto r_v2_warm_reactor = dispatch(http::Method::Get, "/api/v2/public/search.aeds", "q=软件", {}, true);
+    check(r_v2_warm_reactor.worker_lane == http::WorkerLane::None && r_v2_warm_reactor.status == 200 &&
+          r_v2_warm_reactor.shared_body.data() == r_v2.shared_body.data(),
+          "Warm PublicSearchV2 identity hit serves zero-copy inline on reactor");
+    auto r_v2_gz_cold_reactor = dispatch(http::Method::Get, "/api/v2/public/search.aeds", "q=软件", {{"Accept-Encoding", "gzip"}}, true);
+    check(r_v2_gz_cold_reactor.worker_lane != http::WorkerLane::None,
+          "Warm PublicSearchV2 defers first-time gzip compression to Work Thread Pool");
     auto sr = wire::Aeds::decode_record<wire::PublicSearchResult>(resp_body_span(r_v2));
     check(sr.total_count == 1 && sr.items.size() == 1 && sr.items[0].id == 1 && !sr.items[0].highlights.empty(),
           "BM25 SC/TC search + UTF-16 highlight verified");
@@ -878,6 +889,11 @@ void test_http_pipeline_router_gzip_and_live_reactor() {
     check(!v2_cold_gzip.shared_body.empty() && v2_warm_gzip.shared_body.data() == v2_cold_gzip.shared_body.data() &&
           std::ranges::equal(v2_warm_gzip.shared_body, zip::gzip_compress(r_v2.shared_body, 1)),
           "Cold and warm search share the existing level-1 wire representation");
+    auto r_v2_gz_warm_reactor = dispatch(http::Method::Get, "/api/v2/public/search.aeds", "q=软件", {{"Accept-Encoding", "gzip"}}, true);
+    check(r_v2_gz_warm_reactor.worker_lane == http::WorkerLane::None && r_v2_gz_warm_reactor.status == 200 &&
+          resp_header(r_v2_gz_warm_reactor, "Content-Encoding") == "gzip" &&
+          r_v2_gz_warm_reactor.shared_body.data() == v2_cold_gzip.shared_body.data(),
+          "Warm PublicSearchV2 precompressed gzip hit serves zero-copy inline on reactor");
 
     // 3. FSPK v4 Local Search Corpus + ETag + 304 + HEAD 204
     auto r_corp = dispatch(http::Method::Get, "/api/v2/public/search-corpus");

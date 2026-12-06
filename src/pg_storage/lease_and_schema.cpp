@@ -209,23 +209,14 @@ SchemaVerificationReport InstanceLease::start(SchemaAdmission admission) {
 
     auto ident = owner_->query(
         "SELECT pg_catalog.pg_backend_pid(), "
-        "       (EXTRACT(EPOCH FROM backend_start) * 1000000)::bigint "
-        "FROM pg_catalog.pg_stat_activity "
-        "WHERE pid = pg_catalog.pg_backend_pid()");
+        "       (EXTRACT(EPOCH FROM a.backend_start) * 1000000)::bigint "
+        "FROM pg_catalog.pg_stat_get_activity(pg_catalog.pg_backend_pid()) a");
     if (ident.empty()) {
         owner_->close();
         throw std::runtime_error("Could not observe PostgreSQL lease backend identity.");
     }
     owner_pid_ = ident[0][0].as_i32();
     owner_backend_start_us_ = ident[0][1].as_i64();
-
-    // Wait for any draining previous instance's protected transactions via exclusive handoff lock
-    {
-        PgTransaction drain_tx(*owner_, IsolationLevel::ReadCommitted, false);
-        std::array<PgParam, 2> ho = {PgParam::i32(locks::HandoffClass), PgParam::i32(locks::HandoffObject)};
-        (void)owner_->execute("SELECT pg_catalog.pg_advisory_xact_lock($1, $2)", ho);
-        drain_tx.commit();
-    }
 
     report_ = verify_current_schema(*owner_, admission);
     if (!report_.ok) {
@@ -236,6 +227,32 @@ SchemaVerificationReport InstanceLease::start(SchemaAdmission admission) {
         }
         owner_->close();
         throw std::runtime_error(std::format("Schema verification failed: {}", joined));
+    }
+
+    // Wait for any draining previous instance's protected transactions via exclusive handoff lock,
+    // and atomically advance the fenced 1-row lease epoch so late zombie writers fail closed without
+    // scanning pg_locks (zero LockMgrLock partition contention on every protected transaction!).
+    {
+        PgTransaction drain_tx(*owner_, IsolationLevel::ReadCommitted, false);
+        std::array<PgParam, 2> ho = {PgParam::i32(locks::HandoffClass), PgParam::i32(locks::HandoffObject)};
+        (void)owner_->execute("SELECT pg_catalog.pg_advisory_xact_lock($1, $2)", ho);
+        auto ep = owner_->scalar_args(
+            "INSERT INTO public.instance_lease_state (singleton, epoch, owner_pid, owner_backend_start_us, updated_at) "
+            "VALUES (true, 1, $1, $2, pg_catalog.clock_timestamp()) "
+            "ON CONFLICT (singleton) DO UPDATE SET "
+            "  epoch = public.instance_lease_state.epoch + 1, "
+            "  owner_pid = EXCLUDED.owner_pid, "
+            "  owner_backend_start_us = EXCLUDED.owner_backend_start_us, "
+            "  updated_at = EXCLUDED.updated_at "
+            "RETURNING epoch",
+            owner_pid_, owner_backend_start_us_);
+        if (!ep) {
+            drain_tx.rollback();
+            owner_->close();
+            throw std::runtime_error("Could not establish fenced PostgreSQL lease epoch.");
+        }
+        owner_epoch_ = ep->as_i64();
+        drain_tx.commit();
     }
 
     if (!verify_ownership_on(*owner_)) {
@@ -281,7 +298,7 @@ bool InstanceLease::verify_ownership_on(PgConnection& db) {
     auto ok = db.scalar(
         "SELECT EXISTS ("
         "  SELECT 1 FROM pg_catalog.pg_locks l "
-        "  JOIN pg_catalog.pg_stat_activity a ON a.pid = l.pid "
+        "  JOIN pg_catalog.pg_stat_get_activity($1) a ON a.pid = l.pid "
         "  WHERE l.locktype = 'advisory' AND l.granted "
         "    AND l.pid = $1 "
         "    AND (EXTRACT(EPOCH FROM a.backend_start) * 1000000)::bigint = $2 "
@@ -298,29 +315,25 @@ void InstanceLease::begin_and_enter_protected_tx(PgConnection& db, IsolationLeve
         case IsolationLevel::Serializable: begin_sql = "BEGIN ISOLATION LEVEL SERIALIZABLE"; break;
     }
 
-    std::uint32_t hi = static_cast<std::uint32_t>(static_cast<std::uint64_t>(locks::Ownership) >> 32);
-    std::uint32_t lo = static_cast<std::uint32_t>(static_cast<std::uint64_t>(locks::Ownership) & 0xFFFFFFFFu);
     std::array<PgParam, 2> ho = {PgParam::i32(locks::HandoffClass), PgParam::i32(locks::HandoffObject)};
-    std::array<PgParam, 4> own_p = {
+    std::array<PgParam, 3> own_p = {
+        PgParam::i64(owner_epoch_),
         PgParam::i32(owner_pid_),
         PgParam::i64(owner_backend_start_us_),
-        PgParam::i32(static_cast<std::int32_t>(hi)),
-        PgParam::i32(static_cast<std::int32_t>(lo)),
     };
 
     bool owned = false;
-    // Fuse BEGIN + pg_advisory_xact_lock_shared + ownership check into ONE strict FIFO PG v3 Pipeline RTT (3 RTTs -> 1 RTT!)
+    // Fuse BEGIN + pg_advisory_xact_lock_shared + zero-LockMgrLock 1-row fenced epoch & O(1) PID probe
+    // into ONE strict FIFO PG v3 Pipeline RTT (zero pg_locks 16-partition LWLock scan!).
     std::array<PgPipelineItem, 3> pipe = {{
         {begin_sql, {}, {}, true},
         {"SELECT pg_catalog.pg_advisory_xact_lock_shared($1, $2)", ho, {}, true},
         {
             "SELECT EXISTS ("
-            "  SELECT 1 FROM pg_catalog.pg_locks l "
-            "  JOIN pg_catalog.pg_stat_activity a ON a.pid = l.pid "
-            "  WHERE l.locktype = 'advisory' AND l.granted "
-            "    AND l.pid = $1 "
-            "    AND (EXTRACT(EPOCH FROM a.backend_start) * 1000000)::bigint = $2 "
-            "    AND l.classid = ($3::int4)::oid AND l.objid = ($4::int4)::oid AND l.objsubid = 1)",
+            "  SELECT 1 FROM public.instance_lease_state s "
+            "  CROSS JOIN LATERAL pg_catalog.pg_stat_get_activity($2) a "
+            "  WHERE s.singleton AND s.epoch = $1 AND s.owner_pid = $2 "
+            "    AND (EXTRACT(EPOCH FROM a.backend_start) * 1000000)::bigint = $3)",
             own_p,
             [&owned](const PgRowView& rv) { if (rv.size() > 0) owned = rv.as_bool(0); },
             false,

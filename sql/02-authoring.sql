@@ -494,14 +494,13 @@ CREATE TABLE public.article_publication_media (
     width integer NOT NULL CHECK (width >= 1 AND width <= 8192),
     height integer NOT NULL CHECK (height >= 1 AND height <= 8192),
     PRIMARY KEY (article_id, publication_id, ordinal),
-    UNIQUE (article_id, publication_id, asset_id),
+    CONSTRAINT article_publication_media_asset_key UNIQUE (article_id, publication_id, asset_id) INCLUDE (content_hash, format, length),
     UNIQUE (article_id, publication_id, content_hash),
     FOREIGN KEY (article_id, publication_id, revision)
         REFERENCES public.article_publication_history (article_id, publication_id, revision),
     FOREIGN KEY (article_id, revision, asset_id)
         REFERENCES public.article_revision_media (article_id, revision, asset_id)
 );
-CREATE INDEX article_publication_media_cover ON public.article_publication_media (article_id, publication_id, asset_id) INCLUDE (content_hash, format, length);
 
 CREATE TABLE public.article_publication_cover (
     article_id integer NOT NULL,

@@ -737,12 +737,12 @@ void map_v1_cluster_ops_telemetry_endpoints(http::Router& router, ServerRuntimeC
         return aeds_json_resp(json::obj("regions", std::move(arr)));
     }, {RatePolicy::Query});
 
-    add_admin_route(router, runtime, Method::Get, "/api/binary/author/analytics", [](pg::PgConnection& db, const AuthenticatedActor&, const http::Request&) {
+    add_admin_route(router, runtime, Method::Get, "/api/binary/author/analytics", [&runtime](pg::PgConnection& db, const AuthenticatedActor&, const http::Request&) {
         std::int64_t total_reads = 0, total_views = 0, rum_beacons = 0;
         double avg_lcp = 0.0, avg_inp = 0.0, avg_cls = 0.0, avg_ttfb = 0.0;
         json::Array top_arr;
-        // Pipeline all 3 analytics queries in ONE network RTT!
-        const std::array<pg::PgPipelineItem, 3> pipe = {{
+        // Pipeline aggregate analytics queries in ONE network RTT; top-10 articles are served directly from the RCU PublicSnapshot!
+        const std::array<pg::PgPipelineItem, 2> pipe = {{
             {"SELECT (SELECT COALESCE(SUM(views), 0)::bigint FROM public.article_read_total), "
              "       (SELECT COALESCE(SUM(views), 0)::bigint FROM public.site_traffic_daily)",
              {},
@@ -762,19 +762,20 @@ void map_v1_cluster_ops_telemetry_endpoints(http::Router& router, ServerRuntimeC
                  avg_ttfb = rv.as_f64(4);
              },
              false},
-            {"SELECT a.id, a.title, COALESCE(rt.views, 0)::bigint "
-             "FROM public.article a LEFT JOIN public.article_read_total rt ON rt.article_id = a.id "
-             "WHERE NOT a.deleted AND a.published_revision IS NOT NULL ORDER BY 3 DESC, a.id DESC LIMIT 10",
-             {},
-             [&](const pg::PgRowView& rv) {
-                 top_arr.emplace_back(json::obj(
-                     "articleId", static_cast<std::int64_t>(rv.as_i32(0)),
-                     "title", rv.as_str(1),
-                     "reads", rv.as_i64(2)));
-             },
-             false},
         }};
         (void)db.execute_pipeline(pipe);
+
+        if (auto snap = runtime.publications.current(); snap && !snap->popular_article_order.empty()) {
+            const std::size_t n = std::min<std::size_t>(10, snap->popular_article_order.size());
+            top_arr.reserve(n);
+            for (std::size_t i = 0; i < n; ++i) {
+                const auto& art = snap->articles[snap->popular_article_order[i]];
+                top_arr.emplace_back(json::obj(
+                    "articleId", static_cast<std::int64_t>(art.id),
+                    "title", std::string(art.title()),
+                    "reads", static_cast<std::int64_t>(art.views)));
+            }
+        }
 
         json::Object rum_obj;
         rum_obj.emplace_back("beacons", rum_beacons);

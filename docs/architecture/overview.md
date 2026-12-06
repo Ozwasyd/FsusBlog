@@ -42,7 +42,7 @@ flowchart TB
         Lanes --> Deferred
     end
 
-    ServerInternals -->|"Native PG18 Wire (PQ-TLS 1.3 / SCRAM-PLUS) + Exclusive Lease"| PG["PostgreSQL 18 (186 core+fusion tables)"]
+    ServerInternals -->|"Native PG18 Wire (PQ-TLS 1.3 / SCRAM-PLUS) + Exclusive Lease"| PG["PostgreSQL 18 (187 core+fusion tables)"]
     ServerInternals -.->|"Optional RESP2/3 L2 & Pub/Sub"| Redis["Redis 7 (Optional)"]
     ServerInternals -.->|"Optional OTLP/HTTP JSON"| OTLP["OTLP Collector (Optional)"]
     ServerInternals -.->|"OS Sandbox (Seatbelt / rlimit + bwrap)"| Worker["fsusblog-plugin-worker / pdf-render.py / node SSR"]

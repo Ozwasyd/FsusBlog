@@ -74,9 +74,15 @@ struct PqAnonIssuerRecord {
     std::unique_ptr<pqc::MlDsa65SigningContext> sign_ctx;
     std::unique_ptr<pqc::MlDsa65VerifyContext> verify_ctx;
     std::vector<std::uint8_t> public_frame;
+    std::vector<std::uint8_t> circuit_frame;
 };
 
-void prepare_pq_issuer_frame(PqAnonIssuerRecord& record, std::int32_t mix_window_ms, std::int32_t mix_min_batch) {
+void prepare_pq_issuer_frame(
+    PqAnonIssuerRecord& record,
+    std::int32_t mix_window_ms,
+    std::int32_t mix_min_batch,
+    std::int32_t epoch = 1,
+    std::string_view scheme_id = kAnonSchemeId) {
     auto dig = crypto::Sha384::hash(record.pk);
     record.pub_hash_hex = to_lower_hex(dig);
     record.pk_b64url = base64url_encode(record.pk);
@@ -91,39 +97,72 @@ void prepare_pq_issuer_frame(PqAnonIssuerRecord& record, std::int32_t mix_window
         "issuerPublicKeyHash", record.pub_hash_hex,
         "mixWindowMs", static_cast<std::int64_t>(mix_window_ms),
         "mixMinBatch", static_cast<std::int64_t>(mix_min_batch))).owned_body;
+    record.circuit_frame = aeds_json_resp(json::obj(
+        "epoch", static_cast<std::int64_t>(epoch),
+        "schemeId", std::string(scheme_id),
+        "circuitId", std::string(scheme_id),
+        "proofSystem", "ML-DSA-65-Mixed",
+        "signatureAlgorithm", "ML_DSA_65",
+        "hashAlgorithm", "SHA-384",
+        "mixWindowMs", static_cast<std::int64_t>(mix_window_ms),
+        "mixMinBatch", static_cast<std::int64_t>(mix_min_batch),
+        "specJson", std::string(resources::zk_comment_v5_circuit_json()))).owned_body;
 }
 
 [[nodiscard]] std::shared_ptr<const PqAnonIssuerRecord> load_pq_issuer(
     const ServerRuntimeContext& runtime,
     pg::PgConnection& db) {
-    std::shared_ptr<const PqAnonIssuerRecord> loaded;
-    (void)db.query_each(
-        "SELECT key_id, public_key, public_key_digest, sealed_private_key "
-        "FROM public.v1_anon_issuer_key WHERE active ORDER BY created_at DESC LIMIT 1",
-        {}, [&](const pg::PgRowView& row) {
-            auto pk_bytes = row.as_bytes(1);
-            auto dig_bytes = row.as_bytes(2);
-            auto sealed_sk = row.as_bytes(3);
-            if (pk_bytes.size() != pqc::kMlDsa65PkBytes || dig_bytes.size() != 48 || sealed_sk.empty()) {
-                throw PublicUnavailableError();
-            }
-            auto opened = runtime.open_secret_envelope(sealed_sk, kAnonIssuerEnvelopeAad);
-            if (!opened || opened->size() != pqc::kMlDsa65SkBytes) {
-                throw PublicUnavailableError();
-            }
-            auto record = std::make_shared<PqAnonIssuerRecord>();
-            record->key_id = row.as_str(0);
-            std::memcpy(record->pk.data(), pk_bytes.data(), pqc::kMlDsa65PkBytes);
-            record->sign_ctx = std::make_unique<pqc::MlDsa65SigningContext>();
-            const bool sk_ok = record->sign_ctx->init_from_sk(
-                std::span<const std::uint8_t, pqc::kMlDsa65SkBytes>(opened->data(), pqc::kMlDsa65SkBytes));
-            sec::secure_zero(*opened);
-            record->verify_ctx = std::make_unique<pqc::MlDsa65VerifyContext>();
-            const bool pk_ok = record->verify_ctx->init_from_pk(record->pk);
-            if (!sk_ok || !pk_ok) throw PublicUnavailableError();
-            prepare_pq_issuer_frame(*record, runtime.capabilities.anon_mix_window_ms, runtime.capabilities.anon_mix_min_batch);
-            loaded = std::move(record);
-        });
+    std::shared_ptr<PqAnonIssuerRecord> loaded;
+    std::int32_t active_epoch = 1;
+    std::string active_scheme(kAnonSchemeId);
+    std::int32_t active_window = runtime.capabilities.anon_mix_window_ms;
+    std::int32_t active_batch = runtime.capabilities.anon_mix_min_batch;
+    const std::array<pg::PgPipelineItem, 2> pipe = {{
+        {
+            "SELECT key_id, public_key, public_key_digest, sealed_private_key "
+            "FROM public.v1_anon_issuer_key WHERE active ORDER BY created_at DESC LIMIT 1",
+            {},
+            [&](const pg::PgRowView& row) {
+                auto pk_bytes = row.as_bytes(1);
+                auto dig_bytes = row.as_bytes(2);
+                auto sealed_sk = row.as_bytes(3);
+                if (pk_bytes.size() != pqc::kMlDsa65PkBytes || dig_bytes.size() != 48 || sealed_sk.empty()) {
+                    throw PublicUnavailableError();
+                }
+                auto opened = runtime.open_secret_envelope(sealed_sk, kAnonIssuerEnvelopeAad);
+                if (!opened || opened->size() != pqc::kMlDsa65SkBytes) {
+                    throw PublicUnavailableError();
+                }
+                auto record = std::make_shared<PqAnonIssuerRecord>();
+                record->key_id = row.as_str(0);
+                std::memcpy(record->pk.data(), pk_bytes.data(), pqc::kMlDsa65PkBytes);
+                record->sign_ctx = std::make_unique<pqc::MlDsa65SigningContext>();
+                const bool sk_ok = record->sign_ctx->init_from_sk(
+                    std::span<const std::uint8_t, pqc::kMlDsa65SkBytes>(opened->data(), pqc::kMlDsa65SkBytes));
+                sec::secure_zero(*opened);
+                record->verify_ctx = std::make_unique<pqc::MlDsa65VerifyContext>();
+                const bool pk_ok = record->verify_ctx->init_from_pk(record->pk);
+                if (!sk_ok || !pk_ok) throw PublicUnavailableError();
+                loaded = std::move(record);
+            },
+            false,
+        },
+        {
+            "SELECT epoch, scheme_id, mix_window_ms, mix_min_batch FROM public.v1_anon_credential_epoch WHERE active ORDER BY epoch DESC LIMIT 1",
+            {},
+            [&](const pg::PgRowView& row) {
+                active_epoch = row.as_i32(0);
+                active_scheme = row.as_str(1);
+                active_window = row.as_i32(2);
+                active_batch = row.as_i32(3);
+            },
+            false,
+        },
+    }};
+    (void)db.execute_pipeline(pipe);
+    if (loaded) {
+        prepare_pq_issuer_frame(*loaded, active_window, active_batch, active_epoch, active_scheme);
+    }
     return loaded;
 }
 
@@ -318,7 +357,7 @@ std::size_t flush_anon_mix_pool_if_due(
             if (j != i - 1) std::swap(batch[i - 1], batch[j]);
         }
 
-        // Parallelize ML-DSA-65 signing across CPU cores for multi-item batches (MlDsa65SigningContext is const/thread-safe).
+        // Parallelize ML-DSA-65 signing via the pre-warmed persistent heavy CPU pool (zero std::thread spawn/join!).
         const std::size_t total = batch.size();
         std::vector<std::array<std::uint8_t, pqc::kMlDsa65SigBytes>> sigs(total);
         std::atomic<bool> all_signed{true};
@@ -332,22 +371,12 @@ std::size_t flush_anon_mix_pool_if_due(
                 }
             }
         } else {
-            std::atomic<std::size_t> next_idx{0};
-            std::vector<std::thread> workers;
-            workers.reserve(threads - 1);
-            auto worker_fn = [&]() {
-                while (all_signed.load(std::memory_order_relaxed)) {
-                    const std::size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
-                    if (idx >= total) break;
-                    if (!issuer.sign_ctx->sign_hedged(as_bytes(batch[idx].ticket_message), sigs[idx], as_bytes(kAnonCredCtx))) {
-                        all_signed.store(false, std::memory_order_relaxed);
-                        break;
-                    }
+            sys::run_heavy_cpu_batch(total, threads, [&](std::size_t idx) {
+                if (!all_signed.load(std::memory_order_relaxed)) return;
+                if (!issuer.sign_ctx->sign_hedged(as_bytes(batch[idx].ticket_message), sigs[idx], as_bytes(kAnonCredCtx))) {
+                    all_signed.store(false, std::memory_order_relaxed);
                 }
-            };
-            for (std::size_t t = 1; t < threads; ++t) workers.emplace_back(worker_fn);
-            worker_fn();
-            for (auto& w : workers) w.join();
+            });
         }
         if (!all_signed.load(std::memory_order_relaxed)) {
             throw PublicUnavailableError();
@@ -472,39 +501,55 @@ void map_v1_zk_comments_endpoints(http::Router& router, ServerRuntimeContext& ru
     router.add(Method::Get, "/api/binary/anonymous-credential/root", [&runtime](const http::Request&) {
         auto conn = runtime.pool.acquire(pg::DbClass::PublicRead);
         auto issuer = ensure_pq_issuer(runtime, &conn.get());
-        auto root_r = conn.get().query("SELECT epoch, root_hex, member_count FROM public.v1_anon_identity_root WHERE status = 'active' ORDER BY id DESC LIMIT 1");
-        auto rev_r = conn.get().query("SELECT version, root_hex FROM public.v1_anon_revocation_accumulator ORDER BY epoch DESC, version DESC LIMIT 1");
+        std::int32_t root_epoch = 1;
+        std::string cred_root;
+        std::int32_t member_count = 0;
+        std::int64_t rev_ver = 0;
+        std::string rev_root;
+        const std::array<pg::PgPipelineItem, 2> pipe = {{
+            {
+                "SELECT epoch, root_hex, member_count FROM public.v1_anon_identity_root WHERE status = 'active' ORDER BY id DESC LIMIT 1",
+                {},
+                [&](const pg::PgRowView& rv) {
+                    root_epoch = rv.as_i32(0);
+                    cred_root = rv.as_str(1);
+                    member_count = rv.as_i32(2);
+                },
+                false,
+            },
+            {
+                "SELECT version, root_hex FROM public.v1_anon_revocation_accumulator ORDER BY epoch DESC, version DESC LIMIT 1",
+                {},
+                [&](const pg::PgRowView& rv) {
+                    rev_ver = rv.as_i64(0);
+                    rev_root = rv.as_str(1);
+                },
+                false,
+            },
+        }};
+        (void)conn.get().execute_pipeline(pipe);
         return aeds_json_resp(json::obj(
             "schemeId", std::string(kAnonSchemeId),
             "circuitId", std::string(kAnonSchemeId),
             "algorithm", "ML_DSA_65",
             "hashAlgorithm", "SHA-384",
             "publicInputLayoutVersion", std::int64_t{7},
-            "epoch", static_cast<std::int64_t>(root_r.empty() ? 1 : root_r[0][0].as_i32()),
-            "credentialRoot", root_r.empty() ? "" : root_r[0][1].as_str(),
-            "memberCount", static_cast<std::int64_t>(root_r.empty() ? 0 : root_r[0][2].as_i32()),
-            "revocationVersion", rev_r.empty() ? std::int64_t{0} : rev_r[0][0].as_i64(),
-            "revocationRoot", rev_r.empty() ? "" : rev_r[0][1].as_str(),
+            "epoch", static_cast<std::int64_t>(root_epoch),
+            "credentialRoot", std::move(cred_root),
+            "memberCount", static_cast<std::int64_t>(member_count),
+            "revocationVersion", rev_ver,
+            "revocationRoot", std::move(rev_root),
             "issuerPublicKeyHash", issuer->pub_hash_hex,
             "mixWindowMs", static_cast<std::int64_t>(runtime.capabilities.anon_mix_window_ms),
             "mixMinBatch", static_cast<std::int64_t>(runtime.capabilities.anon_mix_min_batch)));
     }, {RatePolicy::Query});
 
     router.add(Method::Get, "/api/binary/anonymous-credential/circuit", [&runtime](const http::Request&) {
-        auto conn = runtime.pool.acquire(pg::DbClass::PublicRead);
-        (void)ensure_pq_issuer(runtime, &conn.get());
-        auto ep = conn.get().query(
-            "SELECT epoch, scheme_id, mix_window_ms, mix_min_batch FROM public.v1_anon_credential_epoch WHERE active ORDER BY epoch DESC LIMIT 1");
-        return aeds_json_resp(json::obj(
-            "epoch", static_cast<std::int64_t>(ep.empty() ? 1 : ep[0][0].as_i32()),
-            "schemeId", ep.empty() ? std::string(kAnonSchemeId) : ep[0][1].as_str(),
-            "circuitId", ep.empty() ? std::string(kAnonSchemeId) : ep[0][1].as_str(),
-            "proofSystem", "ML-DSA-65-Mixed",
-            "signatureAlgorithm", "ML_DSA_65",
-            "hashAlgorithm", "SHA-384",
-            "mixWindowMs", static_cast<std::int64_t>(ep.empty() ? runtime.capabilities.anon_mix_window_ms : ep[0][2].as_i32()),
-            "mixMinBatch", static_cast<std::int64_t>(ep.empty() ? runtime.capabilities.anon_mix_min_batch : ep[0][3].as_i32()),
-            "specJson", std::string(resources::zk_comment_v5_circuit_json())));
+        auto issuer = ensure_pq_issuer(runtime);
+        const std::span<const std::uint8_t> frame = issuer->circuit_frame;
+        auto response = http::Response::aeds_shared(std::move(issuer), frame);
+        response.set_no_store();
+        return response;
     }, {RatePolicy::Query});
 
     router.add(Method::Get, "/api/binary/anonymous-credential/revocation/{epoch:long}/{version:long}/{revocationRoot}/full.aeds",

@@ -1022,19 +1022,51 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
         }
 
         const bool sort_latest = (sort_mode == "latest");
-        std::string cache_key = std::format("v2|{}|{}|{}|{}", sort_latest ? 1 : 0, offset, size, keyword);
-        auto cached_frame = snap->search_engine.get_or_compute_cached_frame(cache_key, [&]() {
-            auto sr = snap->search_engine.search_page(keyword, std::nullopt, std::nullopt, sort_latest, offset, static_cast<std::size_t>(size));
-            std::string next_cursor;
-            if (sr.has_more && !sr.page_hits.empty()) {
-                next_cursor = make_search_cursor(
-                    runtime.cursor_key, snap->generation, keyword, sort_mode,
-                    static_cast<std::int32_t>(offset + sr.page_hits.size()));
+        char key_buf[640];
+        std::string cache_key_heap;
+        std::string_view cache_key;
+        {
+            char* p = key_buf;
+            std::memcpy(p, sort_latest ? "v2|1|" : "v2|0|", 5);
+            p += 5;
+            p = std::to_chars(p, key_buf + 48, offset).ptr;
+            *p++ = '|';
+            p = std::to_chars(p, key_buf + 64, size).ptr;
+            *p++ = '|';
+            const std::size_t prefix_len = static_cast<std::size_t>(p - key_buf);
+            if (prefix_len + keyword.size() <= sizeof(key_buf)) [[likely]] {
+                std::memcpy(p, keyword.data(), keyword.size());
+                cache_key = std::string_view(key_buf, prefix_len + keyword.size());
+            } else {
+                cache_key_heap.reserve(prefix_len + keyword.size());
+                cache_key_heap.append(key_buf, prefix_len);
+                cache_key_heap.append(keyword);
+                cache_key = cache_key_heap;
             }
-            return snap->search_engine.encode_public_search_v2_frame(
-                snap->generation, sr.total_matches, sr.page_hits, snap->articles, next_cursor,
-                sr.total_relation, sr.primary_count, sr.relaxed_count);
-        });
+        }
+
+        std::shared_ptr<const contracts::PublicSearchEngine::CachedFrame> cached_frame;
+        if (req.on_reactor_thread) {
+            cached_frame = snap->search_engine.try_get_cached_frame_nonblocking(cache_key);
+            if (!cached_frame) return http::Response::defer_to_work_pool();
+            const bool need_worker_gz = cached_frame->may_cache_gzip && !cached_frame->gzip() &&
+                http::dynamic_gzip_size_eligible(cached_frame->raw.size()) &&
+                req.method == Method::Get && req.accepts_gzip();
+            if (need_worker_gz) return http::Response::defer_to_work_pool();
+        } else {
+            cached_frame = snap->search_engine.get_or_compute_cached_frame(cache_key, [&]() {
+                auto sr = snap->search_engine.search_page(keyword, std::nullopt, std::nullopt, sort_latest, offset, static_cast<std::size_t>(size));
+                std::string next_cursor;
+                if (sr.has_more && !sr.page_hits.empty()) {
+                    next_cursor = make_search_cursor(
+                        runtime.cursor_key, snap->generation, keyword, sort_mode,
+                        static_cast<std::int32_t>(offset + sr.page_hits.size()));
+                }
+                return snap->search_engine.encode_public_search_v2_frame(
+                    snap->generation, sr.total_matches, sr.page_hits, snap->articles, next_cursor,
+                    sr.total_relation, sr.primary_count, sr.relaxed_count);
+            });
+        }
 
         runtime.publications.require_same(snap);
         const std::span<const std::uint8_t> raw = cached_frame->raw;
@@ -1055,7 +1087,7 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
         resp.set_no_store();
         resp.set_header(wire::headers::SearchIndexGeneration, snap->generation_header);
         return resp;
-    }, {RatePolicy::Query});
+    }, {RatePolicy::Query, false, false, true});
 
     router.add(Method::Get, wire::routes::PublicIndex, [&runtime](const http::Request& req) {
         auto snap = require_snapshot(runtime.publications);
@@ -1974,7 +2006,7 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
             image::MediaFormat fmt{};
             std::size_t len = 0;
             {
-                auto conn = runtime.pool.acquire();
+                auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
                 auto actor = runtime.require_admin(conn.get(), req, false);
                 (void)conn.get().query_each_args(
                     "SELECT format, length FROM public.private_media WHERE id = $1 AND owner_id = $2 AND phase = 1",

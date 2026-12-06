@@ -4,6 +4,7 @@ module;
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <netdb.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
@@ -23,6 +24,7 @@ module;
 
 #if defined(__APPLE__)
 #include <crt_externs.h>
+#include <mach-o/dyld.h>
 #include <pthread.h>
 #include <sys/event.h>
 #include <sys/qos.h>
@@ -1055,6 +1057,25 @@ std::size_t BlockingSocket::read_with_pending_write(
     std::span<std::uint8_t> dst, std::span<const std::uint8_t>& pending, int timeout_ms) {
     if (dst.empty()) return 0;
     if (pending.empty()) return read_some(dst);
+    constexpr int kSendFlags = MSG_DONTWAIT
+#if !defined(__APPLE__)
+        | MSG_NOSIGNAL
+#endif
+        ;
+    // Optimistic non-blocking drain avoids ::poll() completely whenever the pipeline write fits in SO_SNDBUF.
+    while (!pending.empty()) {
+        const auto slice = pending.first(std::min<std::size_t>(pending.size(), 64 * 1024));
+        const auto n = ::send(fd_, slice.data(), slice.size(), kSendFlags);
+        if (n > 0) {
+            pending = pending.subspan(static_cast<std::size_t>(n));
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) break;
+        throw std::runtime_error("Socket duplex send failed");
+    }
+    if (pending.empty()) return read_some(dst);
+
     using Clock = std::chrono::steady_clock;
     const auto deadline = Clock::now() + std::chrono::milliseconds(timeout_ms);
     for (;;) {
@@ -1066,13 +1087,8 @@ std::size_t BlockingSocket::read_with_pending_write(
         if (ready <= 0 || (event.revents & POLLNVAL)) throw std::runtime_error("Socket duplex poll failed or timed out");
 
         if (event.revents & POLLOUT && !pending.empty()) {
-            constexpr int flags = MSG_DONTWAIT
-#if !defined(__APPLE__)
-                | MSG_NOSIGNAL
-#endif
-                ;
             const auto slice = pending.first(std::min<std::size_t>(pending.size(), 64 * 1024));
-            const auto n = ::send(fd_, slice.data(), slice.size(), flags);
+            const auto n = ::send(fd_, slice.data(), slice.size(), kSendFlags);
             if (n > 0) pending = pending.subspan(static_cast<std::size_t>(n));
             else if (n == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
                 throw std::runtime_error("Socket duplex send failed");
@@ -2500,6 +2516,52 @@ SubprocessResult run_sandboxed_subprocess(
         result.exit_code = WIFEXITED(status) ? WEXITSTATUS(status) : 128 + WTERMSIG(status);
     }
     return result;
+}
+
+std::string current_executable_path() {
+#if defined(__APPLE__)
+    std::uint32_t sz = 0;
+    (void)_NSGetExecutablePath(nullptr, &sz);
+    if (sz == 0) return {};
+    std::string buf(sz, '\0');
+    if (_NSGetExecutablePath(buf.data(), &sz) != 0) return {};
+    buf.resize(std::strlen(buf.c_str()));
+    char real_buf[PATH_MAX];
+    if (::realpath(buf.c_str(), real_buf) != nullptr) {
+        return std::string(real_buf);
+    }
+    return buf;
+#elif defined(__linux__)
+    std::string buf(4096, '\0');
+    for (;;) {
+        const ssize_t n = ::readlink("/proc/self/exe", buf.data(), buf.size());
+        if (n < 0) return {};
+        if (static_cast<std::size_t>(n) < buf.size()) {
+            buf.resize(static_cast<std::size_t>(n));
+            return buf;
+        }
+        buf.resize(buf.size() * 2);
+    }
+#else
+    return {};
+#endif
+}
+
+std::string resolve_sibling_executable(std::string_view name) {
+    if (name.empty()) return {};
+    if (const std::string exe = current_executable_path(); !exe.empty()) {
+        if (const std::size_t slash = exe.find_last_of('/'); slash != std::string::npos) {
+            std::string candidate;
+            candidate.reserve(slash + 1 + name.size());
+            candidate.append(exe.data(), slash + 1);
+            candidate.append(name);
+            if (stat_path(candidate).is_regular) return candidate;
+        }
+    }
+    std::string fallback("build/bin/");
+    fallback.append(name);
+    if (stat_path(fallback).is_regular) return fallback;
+    return {};
 }
 
 } // namespace fsus::sys

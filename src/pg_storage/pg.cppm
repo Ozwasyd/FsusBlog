@@ -247,9 +247,9 @@ concept PgBindable = requires(const T& v) {
     { PgParam::from(v) } -> std::same_as<PgParam>;
 };
 
-// Small-Buffer-Optimized (32-byte inline SSO) PostgreSQL cell: zero heap allocs for scalars, UUIDs, and SHA-256 digests
+// Small-Buffer-Optimized (48-byte inline SSO) PostgreSQL cell: zero heap allocs for scalars, UUIDs, and SHA-384 digests
 struct PgCell {
-    static constexpr std::size_t InlineCap = 32;
+    static constexpr std::size_t InlineCap = 48;
 
     bool is_null = true;
     bool is_binary = false;
@@ -412,6 +412,116 @@ private:
         }
     }
 
+    std::vector<std::uint8_t> buf_;
+};
+
+// Streaming 64 KiB framed PostgreSQL COPY (FORMAT BINARY) sink (zero multi-MB accumulation buffer).
+class PgBinaryCopyStream {
+public:
+    using FlushFn = void (*)(void*, std::span<const std::uint8_t>);
+
+    PgBinaryCopyStream(void* ctx, FlushFn flush_fn) : ctx_(ctx), flush_fn_(flush_fn) {
+        buf_.reserve(kChunkBytes + 512);
+        static constexpr std::uint8_t kHeader[19] = {
+            'P', 'G', 'C', 'O', 'P', 'Y', '\n', 0xFF, '\r', '\n', '\0',
+            0, 0, 0, 0,
+            0, 0, 0, 0
+        };
+        buf_.insert(buf_.end(), std::begin(kHeader), std::end(kHeader));
+    }
+
+    void begin_row(std::int16_t num_cols) {
+        maybe_flush();
+        const std::size_t off = buf_.size();
+        buf_.resize(off + 2);
+        write_i16_be(buf_.data() + off, num_cols);
+    }
+    void field_null() {
+        const std::size_t off = buf_.size();
+        buf_.resize(off + 4);
+        write_i32_be(buf_.data() + off, -1);
+    }
+    void field_i32(std::int32_t v) {
+        const std::size_t off = buf_.size();
+        buf_.resize(off + 8);
+        write_i32_be(buf_.data() + off, 4);
+        write_i32_be(buf_.data() + off + 4, v);
+    }
+    void field_i64(std::int64_t v) {
+        const std::size_t off = buf_.size();
+        buf_.resize(off + 12);
+        write_i32_be(buf_.data() + off, 8);
+        write_i64_be(buf_.data() + off + 4, v);
+    }
+    void field_bool(bool v) {
+        const std::size_t off = buf_.size();
+        buf_.resize(off + 5);
+        write_i32_be(buf_.data() + off, 1);
+        buf_[off + 4] = v ? 1 : 0;
+    }
+    void field_uuid(const Uuid& u) {
+        const std::size_t off = buf_.size();
+        buf_.resize(off + 20);
+        write_i32_be(buf_.data() + off, 16);
+        std::memcpy(buf_.data() + off + 4, u.bytes.data(), 16);
+    }
+    void field_bytes(std::span<const std::uint8_t> b) {
+        const std::size_t off = buf_.size();
+        buf_.resize(off + 4 + b.size());
+        write_i32_be(buf_.data() + off, static_cast<std::int32_t>(b.size()));
+        if (!b.empty()) std::memcpy(buf_.data() + off + 4, b.data(), b.size());
+    }
+    void field_text(std::string_view s) {
+        field_bytes(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(s.data()), s.size()));
+    }
+
+    template <typename... Args>
+    void write_row(const Args&... args) {
+        begin_row(static_cast<std::int16_t>(sizeof...(Args)));
+        (write_one_field(args), ...);
+    }
+
+    void flush_chunk() {
+        if (!buf_.empty()) {
+            flush_fn_(ctx_, buf_);
+            buf_.clear();
+        }
+    }
+
+    void finish() {
+        const std::size_t off = buf_.size();
+        buf_.resize(off + 2);
+        write_i16_be(buf_.data() + off, -1);
+        flush_chunk();
+    }
+
+private:
+    static constexpr std::size_t kChunkBytes = 65536;
+
+    void maybe_flush() {
+        if (buf_.size() >= kChunkBytes) flush_chunk();
+    }
+
+    template <typename T>
+    void write_one_field(const T& v) {
+        using D = std::remove_cvref_t<T>;
+        if constexpr (std::same_as<D, std::nullptr_t>) field_null();
+        else if constexpr (std::same_as<D, bool>) field_bool(v);
+        else if constexpr (std::same_as<D, std::int32_t>) field_i32(v);
+        else if constexpr (std::same_as<D, std::int64_t>) field_i64(v);
+        else if constexpr (std::same_as<D, Uuid>) field_uuid(v);
+        else if constexpr (std::convertible_to<D, std::string_view>) field_text(v);
+        else if constexpr (std::convertible_to<D, std::span<const std::uint8_t>>) field_bytes(v);
+        else if constexpr (requires { typename D::value_type; } && std::same_as<D, std::optional<typename D::value_type>>) {
+            if (v.has_value()) write_one_field(*v);
+            else field_null();
+        } else {
+            static_assert(!sizeof(D), "Unsupported PgBinaryCopyStream field type");
+        }
+    }
+
+    void* ctx_ = nullptr;
+    FlushFn flush_fn_ = nullptr;
     std::vector<std::uint8_t> buf_;
 };
 
@@ -635,8 +745,10 @@ public:
         }
     }
 
-    // Native PG Wire v3 COPY ... FROM STDIN (FORMAT BINARY) bulk loader
+    // Native PG Wire v3 COPY ... FROM STDIN (FORMAT BINARY) bulk loader (buffer & streaming)
     std::int64_t copy_in_binary(std::string_view copy_sql, std::span<const std::uint8_t> binary_stream);
+    std::int64_t copy_in_binary_stream(std::string_view copy_sql,
+                                       const std::function<void(PgBinaryCopyStream&)>& producer);
 
     // Native PG Wire v3 LISTEN / async NotificationResponse reader (for dedicated non-pooled connections)
     void listen(std::string_view channel);
@@ -723,7 +835,8 @@ public:
     PgPool(PgConnectionConfig cfg, std::size_t max_connections = 32);
     ~PgPool();
 
-    [[nodiscard]] Lease acquire(DbClass cls = DbClass::PublicRead);
+    // Explicit DbClass enforces 4-class bulkhead isolation at every caller.
+    [[nodiscard]] Lease acquire(DbClass cls);
     [[nodiscard]] Lease acquire(DbClass cls, std::chrono::milliseconds timeout);
     // Never waits for a slot; establishing a connection can still block.
     [[nodiscard]] std::optional<Lease> try_acquire_available(DbClass cls);
@@ -746,8 +859,12 @@ public:
 
 private:
     static constexpr std::size_t kFastSlotCap = 64;
+    static constexpr std::uint8_t kSlotEmpty = 0;
+    static constexpr std::uint8_t kSlotIdle = 1;
+    static constexpr std::uint8_t kSlotClaimed = 2;
 
     struct alignas(kCacheLine) FastSlot {
+        std::atomic<std::uint8_t> state{kSlotEmpty};
         std::unique_ptr<PgConnection> conn;
     };
     struct alignas(kCacheLine) PaddedAtomicSize {
@@ -760,6 +877,7 @@ private:
 
     [[nodiscard]] std::int64_t sample_lease_start_ns(DbClass cls) const noexcept;
     [[nodiscard]] bool try_reserve_class(std::size_t ci) noexcept;
+    [[nodiscard]] bool has_fast_idle() const noexcept;
     [[nodiscard]] std::unique_ptr<PgConnection> try_pop_fast_idle() noexcept;
     [[nodiscard]] bool try_push_fast_idle(std::unique_ptr<PgConnection>& conn) noexcept;
     void notify_sync_waiters_locked() noexcept;
@@ -769,8 +887,6 @@ private:
     std::size_t fast_cap_ = 0;
     std::array<std::size_t, 4> class_caps_{};
     std::array<PaddedAtomicSize, 4> class_active_{};
-    alignas(kCacheLine) std::atomic<std::uint64_t> fast_idle_mask_{0};
-    alignas(kCacheLine) std::atomic<std::uint64_t> fast_empty_mask_{0};
     alignas(kCacheLine) std::atomic<std::size_t> total_waiters_{0};
     std::array<std::atomic<bool>, 4> has_first_lease_sample_{};
     std::array<FastSlot, kFastSlotCap> fast_slots_{};
@@ -969,6 +1085,7 @@ private:
     std::unique_ptr<PgConnection> owner_;
     std::int32_t owner_pid_ = 0;
     std::int64_t owner_backend_start_us_ = 0;
+    std::int64_t owner_epoch_ = 0;
     SchemaVerificationReport report_{};
     mutable std::atomic<std::int64_t> valid_until_ns_{-1};
     std::atomic<bool> stop_requested_{false};

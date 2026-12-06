@@ -21,10 +21,10 @@ Defined in `fsus::pg::locks` (`src/pg_storage/pg.cppm`, `src/pg_storage/lease_an
 
 1. Opens a dedicated non-pooled PostgreSQL connection (`application_name = "fsusblog-v3-lease"`, `command_timeout_ms = 2000`).
 2. Attempts nonblocking `pg_try_advisory_lock(locks::Ownership)`. If another live instance holds the lock, startup aborts fail-closed.
-3. Queries `pg_stat_activity` on `owner_` to record `(owner_pid_, owner_backend_start_us_)`.
-4. **Handoff Drain Fence**: Runs an exclusive transaction lock `pg_advisory_xact_lock(HandoffClass, HandoffObject)` so the new instance waits until every in-flight protected transaction of a draining previous owner has committed or rolled back.
-5. **Read-Only Schema Admission**: Executes `verify_current_schema` (`REPEATABLE READ READ ONLY`, `SET LOCAL search_path TO pg_catalog`) checking `session_replication_role = 'origin'`, no `fsus_legacy_candidate` namespace, all expected persistent tables from embedded `sql/01..05` (with `article_summary = true`, `document_exports = caps.document_export_tasks`, `admin_identity = caps.admin_enabled`), zero user triggers/rules/RLS/inheritance, `public.v2_schema` singleton `version = 1`, `article_revision.author_summary`, and `private_media` WebP constraint `<= 3`.
-6. Re-verifies ownership (`pg_locks` joined with `pg_stat_activity` on `pid`, `backend_start`, `classid`, `objid`, `objsubid = 1`), sets `valid_until_ns_ = monotonic_ns() + 1,000,000,000` (`kLeaseDurationNs = 1 s`), and spawns `monitor_thread_`.
+3. Queries `pg_catalog.pg_stat_get_activity(pg_catalog.pg_backend_pid())` on `owner_` to record `(owner_pid_, owner_backend_start_us_)`.
+4. **Read-Only Schema Admission**: Executes `verify_current_schema` (`REPEATABLE READ READ ONLY`, `SET LOCAL search_path TO pg_catalog`) checking `session_replication_role = 'origin'`, no `fsus_legacy_candidate` namespace, all expected persistent tables from embedded `sql/01..05` (with `article_summary = true`, `document_exports = caps.document_export_tasks`, `admin_identity = caps.admin_enabled`), zero user triggers/rules/RLS/inheritance, `public.v2_schema` singleton `version = 1`, `article_revision.author_summary`, and `private_media` WebP constraint `<= 3`.
+5. **Handoff Drain Fence & Epoch Bump**: Runs an exclusive transaction lock `pg_advisory_xact_lock(HandoffClass, HandoffObject)` so the new instance waits until every in-flight protected transaction of a draining previous owner has committed or rolled back, and atomically increments `public.instance_lease_state.epoch` (`owner_pid`, `owner_backend_start_us`).
+6. Re-verifies ownership (`pg_locks` joined with `pg_catalog.pg_stat_get_activity($1)` on `pid`, `backend_start`, `classid`, `objid`, `objsubid = 1`), sets `valid_until_ns_ = monotonic_ns() + 1,000,000,000` (`kLeaseDurationNs = 1 s`), and spawns `monitor_thread_`.
 
 ```mermaid
 sequenceDiagram
@@ -56,7 +56,7 @@ Every authoritative state mutation executes through `lease.run_protected(...)` o
 2. **`begin_and_enter_protected_tx()` (1-RTT 3-item PG pipeline)**:
    - `BEGIN ISOLATION LEVEL <level>`
    - `SELECT pg_catalog.pg_advisory_xact_lock_shared(HandoffClass, HandoffObject)`
-   - `SELECT EXISTS(...)` verifying `pg_locks` + `pg_stat_activity` still show `(owner_pid_, owner_backend_start_us_)` holding `Ownership`.
+   - `SELECT EXISTS(...)` verifying `public.instance_lease_state` (`epoch = owner_epoch_`, `owner_pid = owner_pid_`) joined with O(1) `pg_catalog.pg_stat_get_activity(owner_pid_)` (`backend_start = owner_backend_start_us_`), eliminating `pg_locks` 16-partition `LockMgrLock` contention on every transaction while `monitor_thread_` validates the full `pg_locks` ownership lock every 250 ms.
 3. If `!is_current()` or ownership returned `false`, rolls back immediately, latches `valid_until_ns_ = -2`, and throws HTTP `503`.
 4. Executes caller transaction body `fn(db)`.
 5. Re-checks `require_current()` immediately before `COMMIT` and again after `COMMIT`.
