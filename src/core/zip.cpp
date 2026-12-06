@@ -110,7 +110,16 @@ inline std::uint32_t crc32_slice8_raw(std::uint32_t c, const std::uint8_t* p, st
 class BitWriter {
 public:
     explicit BitWriter(std::vector<std::uint8_t>& out) noexcept
-        : out_(out), ptr_(chunk_), end_(chunk_ + sizeof(chunk_) - 16) {}
+        : out_(out), ptr_(chunk_), end_(chunk_ + sizeof(chunk_) - 24) {}
+
+    inline void write_aligned_bytes(const std::uint8_t* src, std::size_t n) {
+        if (static_cast<std::size_t>((chunk_ + sizeof(chunk_)) - ptr_) < n) [[unlikely]] {
+            flush_chunk();
+        }
+        std::memcpy(ptr_, src, n);
+        ptr_ += n;
+        if (ptr_ >= end_) [[unlikely]] flush_chunk();
+    }
 
     inline void write_bits(std::uint64_t bits, int count) {
 #if defined(__aarch64__) || defined(_M_ARM64) || defined(__x86_64__) || defined(_M_X64)
@@ -138,7 +147,7 @@ public:
 #endif
     }
 
-    void flush_byte_align() {
+    void align_to_byte_buffered() {
         while (bit_cnt_ >= 8) {
             *ptr_++ = static_cast<std::uint8_t>(bit_buf_ & 0xFFu);
             bit_buf_ >>= 8;
@@ -149,7 +158,22 @@ public:
             bit_buf_ = 0;
             bit_cnt_ = 0;
         }
+    }
+
+    void flush_byte_align() {
+        align_to_byte_buffered();
         flush_chunk();
+    }
+
+    void finish() {
+        if (ptr_ != chunk_) {
+            if (out_.empty()) {
+                out_.assign(chunk_, ptr_);
+            } else {
+                out_.insert(out_.end(), chunk_, ptr_);
+            }
+            ptr_ = chunk_;
+        }
     }
 
     std::vector<std::uint8_t>& buffer() noexcept { return out_; }
@@ -978,9 +1002,9 @@ std::uint32_t adler32(std::span<const std::uint8_t> data) noexcept {
 
 namespace {
 
-void deflate_raw_into(std::vector<std::uint8_t>& out, std::span<const std::uint8_t> input, int level) {
-    BitWriter bw(out);
+[[gnu::always_inline]] inline void deflate_raw_bw(BitWriter& bw, std::span<const std::uint8_t> input, int level) {
     if (level <= 0 || input.empty()) {
+        std::vector<std::uint8_t>& out = bw.buffer();
         std::size_t off = 0;
         do {
             std::size_t chunk = std::min<std::size_t>(input.size() - off, 65535);
@@ -1068,16 +1092,30 @@ void deflate_raw_into(std::vector<std::uint8_t>& out, std::span<const std::uint8
                                     l = std::countr_zero(diff0) >> 3;
                                 } else {
                                     l = 8;
+                                    while (l + 16 <= max_len) {
+                                        const std::uint64_t d1 = read_u64_le(pcur + l) ^ read_u64_le(ppos + l);
+                                        if (d1 != 0) {
+                                            l += std::countr_zero(d1) >> 3;
+                                            goto match_len_done;
+                                        }
+                                        const std::uint64_t d2 = read_u64_le(pcur + l + 8) ^ read_u64_le(ppos + l + 8);
+                                        if (d2 != 0) {
+                                            l += 8 + (std::countr_zero(d2) >> 3);
+                                            goto match_len_done;
+                                        }
+                                        l += 16;
+                                    }
                                     while (l + 8 <= max_len) {
                                         const std::uint64_t diff = read_u64_le(pcur + l) ^ read_u64_le(ppos + l);
                                         if (diff != 0) {
                                             l += std::countr_zero(diff) >> 3;
-                                            break;
+                                            goto match_len_done;
                                         }
                                         l += 8;
                                     }
                                     while (l < max_len && pcur[l] == ppos[l]) ++l;
                                 }
+                            match_len_done:
                                 if (l > best_len) {
                                     best_len = l;
                                     best_dist = static_cast<int>(dist);
@@ -1133,72 +1171,82 @@ void deflate_raw_into(std::vector<std::uint8_t>& out, std::span<const std::uint8
         }
     }
     emit_fixed_lit(bw, 256); // End-of-block
-    bw.flush_byte_align();
+    bw.align_to_byte_buffered();
 }
 
-} // namespace
-
-std::vector<std::uint8_t> deflate_raw(std::span<const std::uint8_t> input, int level) {
-    std::vector<std::uint8_t> out;
-    deflate_raw_into(out, input, level);
-    return out;
+void deflate_raw_into(std::vector<std::uint8_t>& out, std::span<const std::uint8_t> input, int level) {
+    BitWriter bw(out);
+    deflate_raw_bw(bw, input, level);
+    bw.finish();
 }
 
-std::optional<std::vector<std::uint8_t>> inflate_raw(
-    std::span<const std::uint8_t> compressed,
-    std::size_t max_output_bytes) {
-    BitReader br(compressed);
+// Reusable per-thread dynamic-Huffman workspace so fixed-Huffman inflate (BTYPE=1)
+// never zero-initializes 28 KiB of HuffTree tables on the stack!
+struct DynHuffScratch {
+    HuffTree lit;
+    HuffTree dist;
+    HuffTree code;
+};
 
-    // Zero-zero-fill output buffer with 32B wild-copy slack (reuses 64 KiB TLS buffer for small/medium payloads)
-    struct RawInflateBuf {
-        std::uint8_t* data = nullptr;
-        std::size_t len = 0;
-        std::size_t cap = 0;
-        bool using_tls = false;
-        std::unique_ptr<std::uint8_t[]> heap;
+inline DynHuffScratch& tls_dyn_huff() noexcept {
+    thread_local DynHuffScratch scratch;
+    return scratch;
+}
 
-        static std::unique_ptr<std::uint8_t[]>& tls_storage(std::size_t& tls_cap) noexcept {
-            thread_local std::size_t s_cap = 0;
-            thread_local std::unique_ptr<std::uint8_t[]> s_buf;
-            if (!s_buf) {
-                s_cap = 131072;
-                s_buf = std::make_unique_for_overwrite<std::uint8_t[]>(s_cap + 64);
-            }
-            tls_cap = s_cap;
-            return s_buf;
+// Zero-zero-fill output buffer with 64B wild-copy slack (reuses 128 KiB TLS buffer for small/medium payloads)
+struct RawInflateBuf {
+    std::uint8_t* data = nullptr;
+    std::size_t len = 0;
+    std::size_t cap = 0;
+    bool using_tls = false;
+    std::unique_ptr<std::uint8_t[]> heap;
+
+    static std::unique_ptr<std::uint8_t[]>& tls_storage(std::size_t& tls_cap) noexcept {
+        thread_local std::size_t s_cap = 0;
+        thread_local std::unique_ptr<std::uint8_t[]> s_buf;
+        if (!s_buf) {
+            s_cap = 131072;
+            s_buf = std::make_unique_for_overwrite<std::uint8_t[]>(s_cap + 64);
         }
+        tls_cap = s_cap;
+        return s_buf;
+    }
 
-        void init(std::size_t hint) {
-            std::size_t tcap = 0;
-            auto& tbuf = tls_storage(tcap);
-            if (hint <= tcap) {
-                data = tbuf.get();
-                cap = tcap;
-                using_tls = true;
-            } else {
-                cap = hint;
-                heap = std::make_unique_for_overwrite<std::uint8_t[]>(cap + 64);
-                data = heap.get();
-                using_tls = false;
-            }
-        }
-
-        bool ensure(std::size_t need, std::size_t max_out) {
-            if (need <= cap) return true;
-            if (need > max_out) return false;
-            std::size_t new_cap = std::max(need, cap * 2);
-            if (new_cap > max_out) new_cap = max_out;
-            auto next = std::make_unique_for_overwrite<std::uint8_t[]>(new_cap + 64);
-            if (len > 0) std::memcpy(next.get(), data, len);
-            heap = std::move(next);
+    void init(std::size_t hint) {
+        std::size_t tcap = 0;
+        auto& tbuf = tls_storage(tcap);
+        if (hint <= tcap) {
+            data = tbuf.get();
+            cap = tcap;
+            using_tls = true;
+        } else {
+            cap = hint;
+            heap = std::make_unique_for_overwrite<std::uint8_t[]>(cap + 64);
             data = heap.get();
-            cap = new_cap;
             using_tls = false;
-            return true;
         }
-    };
+    }
 
-    RawInflateBuf out;
+    bool ensure(std::size_t need, std::size_t max_out) {
+        if (need <= cap) return true;
+        if (need > max_out) return false;
+        std::size_t new_cap = std::max(need, cap * 2);
+        if (new_cap > max_out) new_cap = max_out;
+        auto next = std::make_unique_for_overwrite<std::uint8_t[]>(new_cap + 64);
+        if (len > 0) std::memcpy(next.get(), data, len);
+        heap = std::move(next);
+        data = heap.get();
+        cap = new_cap;
+        using_tls = false;
+        return true;
+    }
+};
+
+bool inflate_raw_into_buf(
+    std::span<const std::uint8_t> compressed,
+    std::size_t max_output_bytes,
+    RawInflateBuf& out) {
+    BitReader br(compressed);
     out.init(std::min<std::size_t>(std::max<std::size_t>(compressed.size() * 3 + 512, 4096),
                                    std::max<std::size_t>(max_output_bytes, 4096)));
 
@@ -1206,25 +1254,24 @@ std::optional<std::vector<std::uint8_t>> inflate_raw(
     while (!final_block) {
         auto bfinal = br.read_bits(1);
         auto btype = br.read_bits(2);
-        if (!bfinal || !btype) return std::nullopt;
+        if (!bfinal || !btype) return false;
         final_block = (*bfinal == 1u);
 
         if (*btype == 0u) {
             auto hdr = br.read_aligned_bytes(4);
-            if (!hdr) return std::nullopt;
+            if (!hdr) return false;
             std::uint16_t len = read_u16_le(hdr->data());
             std::uint16_t nlen = read_u16_le(hdr->data() + 2);
-            if ((len ^ nlen) != 0xFFFFu) return std::nullopt;
-            if (out.len + len > max_output_bytes) return std::nullopt;
+            if ((len ^ nlen) != 0xFFFFu) return false;
+            if (out.len + len > max_output_bytes) return false;
             auto blk = br.read_aligned_bytes(len);
-            if (!blk) return std::nullopt;
-            if (!out.ensure(out.len + len, max_output_bytes)) return std::nullopt;
+            if (!blk) return false;
+            if (!out.ensure(out.len + len, max_output_bytes)) return false;
             if (len > 0) {
                 std::memcpy(out.data + out.len, blk->data(), len);
                 out.len += len;
             }
         } else if (*btype == 1u || *btype == 2u) {
-            HuffTree dyn_lit{}, dyn_dist{};
             const HuffTree* lit_ptr = nullptr;
             const HuffTree* dist_ptr = nullptr;
             if (*btype == 1u) {
@@ -1235,11 +1282,11 @@ std::optional<std::vector<std::uint8_t>> inflate_raw(
                 auto hlit = br.read_bits(5);
                 auto hdist = br.read_bits(5);
                 auto hclen = br.read_bits(4);
-                if (!hlit || !hdist || !hclen) return std::nullopt;
+                if (!hlit || !hdist || !hclen) return false;
                 std::size_t num_lit = *hlit + 257;
                 std::size_t num_dist = *hdist + 1;
                 std::size_t num_clen = *hclen + 4;
-                if (num_lit > 286 || num_dist > 30) return std::nullopt;
+                if (num_lit > 286 || num_dist > 30) return false;
 
                 static constexpr std::array<std::size_t, 19> Order = {
                     16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15
@@ -1247,53 +1294,53 @@ std::optional<std::vector<std::uint8_t>> inflate_raw(
                 std::array<std::uint8_t, 19> clens{};
                 for (std::size_t i = 0; i < num_clen; ++i) {
                     auto cl = br.read_bits(3);
-                    if (!cl) return std::nullopt;
+                    if (!cl) return false;
                     clens[Order[i]] = static_cast<std::uint8_t>(*cl);
                 }
-                HuffTree code_tree{};
-                if (!code_tree.build(clens)) return std::nullopt;
+                DynHuffScratch& dyn = tls_dyn_huff();
+                if (!dyn.code.build(clens)) return false;
 
                 std::array<std::uint8_t, 320> all_lens{};
                 std::size_t lens_n = 0;
                 const std::size_t total_lens = num_lit + num_dist;
                 while (lens_n < total_lens) {
-                    auto sym = code_tree.decode(br);
-                    if (!sym) return std::nullopt;
+                    auto sym = dyn.code.decode(br);
+                    if (!sym) return false;
                     if (*sym < 16) {
                         all_lens[lens_n++] = static_cast<std::uint8_t>(*sym);
                     } else if (*sym == 16) {
-                        if (lens_n == 0) return std::nullopt;
+                        if (lens_n == 0) return false;
                         auto rep = br.read_bits(2);
-                        if (!rep) return std::nullopt;
+                        if (!rep) return false;
                         const std::size_t cnt = *rep + 3;
-                        if (lens_n + cnt > total_lens) return std::nullopt;
+                        if (lens_n + cnt > total_lens) return false;
                         std::memset(all_lens.data() + lens_n, all_lens[lens_n - 1], cnt);
                         lens_n += cnt;
                     } else if (*sym == 17) {
                         auto rep = br.read_bits(3);
-                        if (!rep) return std::nullopt;
+                        if (!rep) return false;
                         const std::size_t cnt = *rep + 3;
-                        if (lens_n + cnt > total_lens) return std::nullopt;
+                        if (lens_n + cnt > total_lens) return false;
                         std::memset(all_lens.data() + lens_n, 0, cnt);
                         lens_n += cnt;
                     } else if (*sym == 18) {
                         auto rep = br.read_bits(7);
-                        if (!rep) return std::nullopt;
+                        if (!rep) return false;
                         const std::size_t cnt = *rep + 11;
-                        if (lens_n + cnt > total_lens) return std::nullopt;
+                        if (lens_n + cnt > total_lens) return false;
                         std::memset(all_lens.data() + lens_n, 0, cnt);
                         lens_n += cnt;
                     } else {
-                        return std::nullopt;
+                        return false;
                     }
                 }
                 std::span<const std::uint8_t> s_all(all_lens.data(), total_lens);
-                if (!dyn_lit.build_lit(s_all.first(num_lit)) ||
-                    !dyn_dist.build_dist(s_all.subspan(num_lit, num_dist))) {
-                    return std::nullopt;
+                if (!dyn.lit.build_lit(s_all.first(num_lit)) ||
+                    !dyn.dist.build_dist(s_all.subspan(num_lit, num_dist))) {
+                    return false;
                 }
-                lit_ptr = &dyn_lit;
-                dist_ptr = &dyn_dist;
+                lit_ptr = &dyn.lit;
+                dist_ptr = &dyn.dist;
             }
 
             const HuffTree& lit_tree = *lit_ptr;
@@ -1310,7 +1357,7 @@ std::optional<std::vector<std::uint8_t>> inflate_raw(
                 // Grow proactively if approaching capacity while max_output_bytes allows
                 if (out.len + 320 > out.cap && out.cap < max_output_bytes) {
                     if (!out.ensure(std::min<std::size_t>(out.len + 4096, max_output_bytes), max_output_bytes)) {
-                        return std::nullopt;
+                        return false;
                     }
                 }
 
@@ -1364,11 +1411,11 @@ std::optional<std::vector<std::uint8_t>> inflate_raw(
                                 br.sync(static_cast<std::size_t>(in_ptr - in_base), bit_buf, bit_cnt);
                                 out.len = static_cast<std::size_t>(op - out_base);
                                 auto dsym = dist_tree.decode_slow(br);
-                                if (!dsym || *dsym >= DistBase.size()) return std::nullopt;
+                                if (!dsym || *dsym >= DistBase.size()) return false;
                                 auto dex = br.read_bits(DistExtra[*dsym]);
-                                if (!dex) return std::nullopt;
+                                if (!dex) return false;
                                 const std::size_t dist = DistBase[*dsym] + *dex;
-                                if (dist == 0 || dist > out.len) return std::nullopt;
+                                if (dist == 0 || dist > out.len) return false;
                                 std::uint8_t* dst = out.data + out.len;
                                 const std::uint8_t* src = dst - dist;
                                 if (dist >= length) std::memcpy(dst, src, length);
@@ -1390,7 +1437,7 @@ std::optional<std::vector<std::uint8_t>> inflate_raw(
                             bit_cnt -= (dhl + dex);
 
                             if (dist == 0 || dist > static_cast<std::size_t>(op - out_base)) [[unlikely]] {
-                                return std::nullopt;
+                                return false;
                             }
 
                             std::uint8_t* dst = op;
@@ -1455,8 +1502,8 @@ std::optional<std::vector<std::uint8_t>> inflate_raw(
                     const int nb = static_cast<int>(e & 0xFFu);
                     br.drop_bits(nb);
                     if (e & kHuffLitFlag) {
-                        if (out.len + 1 > max_output_bytes) return std::nullopt;
-                        if (!out.ensure(out.len + 1, max_output_bytes)) return std::nullopt;
+                        if (out.len + 1 > max_output_bytes) return false;
+                        if (!out.ensure(out.len + 1, max_output_bytes)) return false;
                         out.data[out.len++] = static_cast<std::uint8_t>(e >> 8);
                         continue;
                     }
@@ -1464,7 +1511,7 @@ std::optional<std::vector<std::uint8_t>> inflate_raw(
                     // Length symbol directly decoded from lit_lut
                     const int ex = static_cast<int>((e >> 8) & 0xFFu);
                     auto lex = br.read_bits(ex);
-                    if (!lex) return std::nullopt;
+                    if (!lex) return false;
                     const std::size_t length = static_cast<std::size_t>((e >> 16) & 0x1FFu) + *lex;
 
                     br.refill();
@@ -1473,17 +1520,17 @@ std::optional<std::vector<std::uint8_t>> inflate_raw(
                     if (de != 0 && br.avail_bits() >= static_cast<int>(de & 0xFFu)) {
                         br.drop_bits(static_cast<int>(de & 0xFFu));
                         auto dex = br.read_bits(static_cast<int>((de >> 8) & 0xFFu));
-                        if (!dex) return std::nullopt;
+                        if (!dex) return false;
                         dist = static_cast<std::size_t>(de >> 16) + *dex;
                     } else {
                         auto dsym = dist_tree.decode_slow(br);
-                        if (!dsym || *dsym >= DistBase.size()) return std::nullopt;
+                        if (!dsym || *dsym >= DistBase.size()) return false;
                         auto dex = br.read_bits(DistExtra[*dsym]);
-                        if (!dex) return std::nullopt;
+                        if (!dex) return false;
                         dist = DistBase[*dsym] + *dex;
                     }
-                    if (dist == 0 || dist > out.len || out.len + length > max_output_bytes) return std::nullopt;
-                    if (!out.ensure(out.len + length, max_output_bytes)) return std::nullopt;
+                    if (dist == 0 || dist > out.len || out.len + length > max_output_bytes) return false;
+                    if (!out.ensure(out.len + length, max_output_bytes)) return false;
                     std::uint8_t* dst = out.data + out.len;
                     const std::uint8_t* src = dst - dist;
                     if (dist >= length) std::memcpy(dst, src, length);
@@ -1494,28 +1541,28 @@ std::optional<std::vector<std::uint8_t>> inflate_raw(
                 }
 
                 auto slow_sym = lit_tree.decode_slow(br);
-                if (!slow_sym) return std::nullopt;
+                if (!slow_sym) return false;
                 sym = *slow_sym;
                 if (sym < 256) {
-                    if (out.len + 1 > max_output_bytes) return std::nullopt;
-                    if (!out.ensure(out.len + 1, max_output_bytes)) return std::nullopt;
+                    if (out.len + 1 > max_output_bytes) return false;
+                    if (!out.ensure(out.len + 1, max_output_bytes)) return false;
                     out.data[out.len++] = static_cast<std::uint8_t>(sym);
                 } else if (sym == 256) {
                     break;
                 } else {
                     const std::size_t lidx = sym - 257;
-                    if (lidx >= LenBase.size()) return std::nullopt;
+                    if (lidx >= LenBase.size()) return false;
                     auto lex = br.read_bits(LenExtra[lidx]);
-                    if (!lex) return std::nullopt;
+                    if (!lex) return false;
                     const std::size_t length = LenBase[lidx] + *lex;
 
                     auto dsym = dist_tree.decode_slow(br);
-                    if (!dsym || *dsym >= DistBase.size()) return std::nullopt;
+                    if (!dsym || *dsym >= DistBase.size()) return false;
                     auto dex = br.read_bits(DistExtra[*dsym]);
-                    if (!dex) return std::nullopt;
+                    if (!dex) return false;
                     const std::size_t dist = DistBase[*dsym] + *dex;
-                    if (dist == 0 || dist > out.len || out.len + length > max_output_bytes) return std::nullopt;
-                    if (!out.ensure(out.len + length, max_output_bytes)) return std::nullopt;
+                    if (dist == 0 || dist > out.len || out.len + length > max_output_bytes) return false;
+                    if (!out.ensure(out.len + length, max_output_bytes)) return false;
                     std::uint8_t* dst = out.data + out.len;
                     const std::uint8_t* src = dst - dist;
                     if (dist >= length) std::memcpy(dst, src, length);
@@ -1525,21 +1572,38 @@ std::optional<std::vector<std::uint8_t>> inflate_raw(
                 }
             }
         } else {
-            return std::nullopt;
+            return false;
         }
     }
+    return true;
+}
+
+} // namespace
+
+std::vector<std::uint8_t> deflate_raw(std::span<const std::uint8_t> input, int level) {
+    std::vector<std::uint8_t> out;
+    deflate_raw_into(out, input, level);
+    return out;
+}
+
+std::optional<std::vector<std::uint8_t>> inflate_raw(
+    std::span<const std::uint8_t> compressed,
+    std::size_t max_output_bytes) {
+    RawInflateBuf out;
+    if (!inflate_raw_into_buf(compressed, max_output_bytes, out)) return std::nullopt;
     return std::vector<std::uint8_t>(out.data, out.data + out.len);
 }
 
 std::vector<std::uint8_t> zlib_compress(std::span<const std::uint8_t> input, int level) {
     std::vector<std::uint8_t> out;
-    out.reserve(input.size() / 2 + 70);
-    out.push_back(0x78); // CM=8 (Deflate), CINFO=7 (32K window)
-    out.push_back(0x9C); // FCHECK so 0x789C % 31 == 0
-    deflate_raw_into(out, input, level);
-    const std::size_t trl_off = out.size();
-    out.resize(trl_off + 4);
-    write_u32_be(out.data() + trl_off, adler32(input));
+    BitWriter bw(out);
+    static constexpr std::uint8_t hdr[2] = {0x78, 0x9C}; // CM=8 (Deflate), CINFO=7 (32K window), FCHECK
+    bw.write_aligned_bytes(hdr, 2);
+    deflate_raw_bw(bw, input, level);
+    std::uint8_t trl[4];
+    write_u32_be(trl, adler32(input));
+    bw.write_aligned_bytes(trl, 4);
+    bw.finish();
     return out;
 }
 
@@ -1552,25 +1616,28 @@ std::optional<std::vector<std::uint8_t>> zlib_decompress(
     if ((cmf & 0x0Fu) != 8u || ((cmf >> 4) > 7u)) return std::nullopt;
     if ((((static_cast<std::uint16_t>(cmf) << 8) | flg) % 31u) != 0u) return std::nullopt;
     if ((flg & 0x20u) != 0u) return std::nullopt; // preset dictionary not allowed
-    auto raw = compressed.subspan(2, compressed.size() - 6);
-    auto inflated = inflate_raw(raw, max_output_bytes);
-    if (!inflated) return std::nullopt;
-    std::uint32_t expected_adler = read_u32_be(compressed.data() + compressed.size() - 4);
-    if (adler32(*inflated) != expected_adler) return std::nullopt;
-    return inflated;
+    RawInflateBuf out;
+    if (!inflate_raw_into_buf(compressed.subspan(2, compressed.size() - 6), max_output_bytes, out)) {
+        return std::nullopt;
+    }
+    const std::uint32_t expected_adler = read_u32_be(compressed.data() + compressed.size() - 4);
+    if (adler32(std::span<const std::uint8_t>(out.data, out.len)) != expected_adler) return std::nullopt;
+    return std::vector<std::uint8_t>(out.data, out.data + out.len);
 }
 
 std::vector<std::uint8_t> gzip_compress(std::span<const std::uint8_t> input, int level) {
-    // Avoid over-allocating input.size()/2 for highly compressible payloads (BitWriter stages up to 4 KiB on stack!)
+    // Stage gzip header + DEFLATE stream + CRC32/ISIZE trailer inside BitWriter's 4 KiB stack chunk
+    // so payloads whose compressed output fits <= 4 KiB perform ONE exact-sized vector allocation!
     std::vector<std::uint8_t> out;
+    BitWriter bw(out);
     static constexpr std::uint8_t hdr[10] = {0x1F, 0x8B, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0x03};
-    out.reserve(std::min<std::size_t>(input.size() / 2 + 82, 512));
-    out.insert(out.end(), hdr, hdr + 10);
-    deflate_raw_into(out, input, level);
-    const std::size_t trl_off = out.size();
-    out.resize(trl_off + 8);
-    write_u32_le(out.data() + trl_off, crc32(input));
-    write_u32_le(out.data() + trl_off + 4, static_cast<std::uint32_t>(input.size()));
+    bw.write_aligned_bytes(hdr, 10);
+    deflate_raw_bw(bw, input, level);
+    std::uint8_t trl[8];
+    write_u32_le(trl, crc32(input));
+    write_u32_le(trl + 4, static_cast<std::uint32_t>(input.size()));
+    bw.write_aligned_bytes(trl, 8);
+    bw.finish();
     return out;
 }
 
@@ -1597,15 +1664,17 @@ std::optional<std::vector<std::uint8_t>> gzip_decompress(
     }
     if (flg & 0x02u) off += 2;
     if (off > compressed.size() - 8) return std::nullopt;
-    auto inflated = inflate_raw(compressed.subspan(off, compressed.size() - 8 - off), max_output_bytes);
-    if (!inflated) return std::nullopt;
-    std::uint32_t expected_crc = read_u32_le(compressed.data() + compressed.size() - 8);
-    std::uint32_t expected_isize = read_u32_le(compressed.data() + compressed.size() - 4);
-    if (crc32(*inflated) != expected_crc ||
-        static_cast<std::uint32_t>(inflated->size()) != expected_isize) {
+    RawInflateBuf out;
+    if (!inflate_raw_into_buf(compressed.subspan(off, compressed.size() - 8 - off), max_output_bytes, out)) {
         return std::nullopt;
     }
-    return inflated;
+    const std::uint32_t expected_crc = read_u32_le(compressed.data() + compressed.size() - 8);
+    const std::uint32_t expected_isize = read_u32_le(compressed.data() + compressed.size() - 4);
+    if (static_cast<std::uint32_t>(out.len) != expected_isize ||
+        crc32(std::span<const std::uint8_t>(out.data, out.len)) != expected_crc) {
+        return std::nullopt;
+    }
+    return std::vector<std::uint8_t>(out.data, out.data + out.len);
 }
 
 namespace {

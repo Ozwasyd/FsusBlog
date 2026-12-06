@@ -533,6 +533,8 @@ private:
                 std::size_t dup_size = 0;
                 std::size_t dup_mask = 0;
                 std::uint64_t bloom = 0;
+                bool key0_hashed = false;
+                std::string key_esc;
 
                 auto cleanup_obj = [&]() noexcept {
                     if (dup_size != 0) {
@@ -551,9 +553,9 @@ private:
                 while (true) {
                     skip_ws();
                     std::string_view key_sv;
-                    std::string key_esc;
                     const bool is_fast_key = try_parse_ascii_string_view(key_sv);
                     if (!is_fast_key) [[unlikely]] {
+                        key_esc.clear();
                         if (!parse_string_into(key_esc)) {
                             cleanup_obj();
                             return false;
@@ -561,9 +563,14 @@ private:
                         key_sv = key_esc;
                     }
                     const std::size_t cur_cnt = obj.size();
-                    std::uint64_t kh = 0;
-                    if (opts_.reject_duplicate_keys) {
-                        kh = hash_key_sv(key_sv);
+                    if (opts_.reject_duplicate_keys && cur_cnt != 0) {
+                        if (!key0_hashed) {
+                            const std::uint64_t h0 = hash_key_sv(obj[0].first);
+                            bloom = (1ULL << (h0 & 63u)) | (1ULL << ((h0 >> 6) & 63u));
+                            small_hashes[0] = h0;
+                            key0_hashed = true;
+                        }
+                        const std::uint64_t kh = hash_key_sv(key_sv);
                         if (dup_size == 0 && cur_cnt < 16) [[likely]] {
                             const std::uint64_t bit = (1ULL << (kh & 63u)) | (1ULL << ((kh >> 6) & 63u));
                             if ((bloom & bit) == bit) {
@@ -650,8 +657,8 @@ private:
                     ++pos_;
                     return true;
                 }
-                // Direct in-place construction into arr (eliminates arr_stage double-moves & destructors!)
-                arr.reserve(8);
+                // Direct in-place construction into arr with remaining-bytes reserve hint to avoid repeated reallocs
+                arr.reserve(std::clamp<std::size_t>((size_ - pos_) / 96, 8uz, 64uz));
                 while (true) {
                     arr.emplace_back();
                     if (!parse_value_into(arr.back(), depth + 1)) {
@@ -692,6 +699,15 @@ inline constexpr char kDigitPairs[201] =
     "4041424344454647484950515253545556575859"
     "6061626364656667686970717273747576777879"
     "8081828384858687888990919293949596979899";
+
+consteval std::array<std::uint8_t, 256> build_json_escape_lut() noexcept {
+    std::array<std::uint8_t, 256> t{};
+    for (std::size_t i = 0; i < 0x20u; ++i) t[i] = 1;
+    t[static_cast<std::size_t>('"')] = 1;
+    t[static_cast<std::size_t>('\\')] = 1;
+    return t;
+}
+alignas(64) constexpr auto kJsonEscapeLut = build_json_escape_lut();
 
 // Raw-pointer 8 KiB chunked JSON output buffer (eliminates per-byte std::string capacity checks)
 class JsonOut {
@@ -762,10 +778,40 @@ public:
 
     inline void append_double(double v) {
         ensure_small();
-        if (!std::isfinite(v)) {
+        if (!std::isfinite(v)) [[unlikely]] {
             std::memcpy(p_, "null", 4);
             p_ += 4;
             return;
+        }
+        if (v == 0.0) {
+            if (std::signbit(v)) *p_++ = '-';
+            *p_++ = '0';
+            return;
+        }
+        const double av = std::abs(v);
+        // For |v| < 100000.0, fixed representation is never longer than scientific
+        // (<= 5 chars for integers vs >= 5 for Xe+0Y; strictly shorter for hundredths >= 0.01),
+        // guaranteeing bit-for-bit parity with std::to_chars default general format.
+        if (av < 100000.0) [[likely]] {
+            const double tr = std::trunc(v);
+            if (tr == v) {
+                append_i64(static_cast<std::int64_t>(tr));
+                return;
+            }
+            if (av >= 0.01) {
+                const auto scaled = static_cast<std::uint64_t>(std::llround(av * 100.0));
+                if (static_cast<double>(scaled) / 100.0 == av) [[likely]] {
+                    if (v < 0.0) *p_++ = '-';
+                    const std::uint64_t whole = scaled / 100ULL;
+                    const std::uint64_t frac = scaled - whole * 100ULL;
+                    append_i64(static_cast<std::int64_t>(whole));
+                    *p_++ = '.';
+                    const std::size_t r = static_cast<std::size_t>(frac) * 2;
+                    *p_++ = kDigitPairs[r];
+                    if (kDigitPairs[r + 1] != '0') *p_++ = kDigitPairs[r + 1];
+                    return;
+                }
+            }
         }
         auto [ptr, ec] = std::to_chars(p_, p_ + 32, v);
         if (ec == std::errc{}) [[likely]] {
@@ -781,13 +827,13 @@ public:
         const std::size_t n = raw.size();
         if (n < 16 && avail() >= n + 3) [[likely]] {
             char* dst = p_ + 1;
-            bool clean = true;
+            std::uint8_t dirty = 0;
             for (std::size_t i = 0; i < n; ++i) {
                 const auto c = static_cast<unsigned char>(data[i]);
-                if (c < 0x20u || c == '"' || c == '\\') [[unlikely]] { clean = false; break; }
+                dirty |= kJsonEscapeLut[c];
                 dst[i] = static_cast<char>(c);
             }
-            if (clean) [[likely]] {
+            if (dirty == 0) [[likely]] {
                 p_[0] = '"';
                 p_[n + 1] = '"';
                 p_[n + 2] = ':';
@@ -803,16 +849,16 @@ public:
         static constexpr char hex[] = "0123456789abcdef";
         const char* data = raw.data();
         const std::size_t n = raw.size();
-        // Single-pass copy-and-check for short strings (< 16 B, covers nearly all JSON keys!)
+        // Single-pass branchless-check copy for short strings (< 16 B, covers nearly all JSON keys!)
         if (n < 16 && avail() >= n + 2) [[likely]] {
             char* dst = p_ + 1;
-            bool clean = true;
+            std::uint8_t dirty = 0;
             for (std::size_t i = 0; i < n; ++i) {
                 const auto c = static_cast<unsigned char>(data[i]);
-                if (c < 0x20u || c == '"' || c == '\\') [[unlikely]] { clean = false; break; }
+                dirty |= kJsonEscapeLut[c];
                 dst[i] = static_cast<char>(c);
             }
-            if (clean) [[likely]] {
+            if (dirty == 0) [[likely]] {
                 p_[0] = '"';
                 p_[n + 1] = '"';
                 p_ += n + 2;

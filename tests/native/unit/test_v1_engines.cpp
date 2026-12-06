@@ -3,6 +3,9 @@ import fsus.types;
 import fsus.sys;
 import fsus.crypto;
 import fsus.zip;
+import fsus.json;
+import fsus.markdown;
+import fsus.contracts;
 import fsus.image;
 import fsus.js;
 import fsus.lua;
@@ -1190,6 +1193,194 @@ void test_phase36_p256_argon2_jpeg_simd() {
     std::cout << "  [PASS] Phase 36 P-256 Half-Z/Shamir/Co-Z, ARM64 FEAT_SHA3 Argon2id/BLAKE2b & SIMD JPEG\n";
 }
 
+void test_phase39_data_engines_and_vms() {
+    // 1. Gzip/Zlib single-alloc staging & TLS dynamic-Huffman inflate boundaries + corrupt trailer rejection
+    {
+        for (const std::size_t sz : {0uz, 1uz, 63uz, 4070uz, 4096uz, 4120uz, 16384uz}) {
+            std::vector<std::uint8_t> payload(sz);
+            for (std::size_t i = 0; i < sz; ++i) {
+                payload[i] = static_cast<std::uint8_t>((i * 131u + (i >> 3)) & 0xFFu);
+            }
+            auto gz = zip::gzip_compress(payload, 1);
+            auto ung = zip::gzip_decompress(gz, sz + 64);
+            require(ung.has_value() && *ung == payload, "Phase 39 gzip boundary roundtrip");
+            if (gz.size() >= 18) {
+                auto bad_crc = gz;
+                bad_crc[bad_crc.size() - 8] ^= 0x01u;
+                check(!zip::gzip_decompress(bad_crc, sz + 64).has_value(), "Phase 39 gzip bad CRC fail-closed");
+                auto bad_sz = gz;
+                bad_sz[bad_sz.size() - 4] ^= 0x01u;
+                check(!zip::gzip_decompress(bad_sz, sz + 64).has_value(), "Phase 39 gzip bad ISIZE fail-closed");
+            }
+            auto zl = zip::zlib_compress(payload, 1);
+            auto unz = zip::zlib_decompress(zl, sz + 64);
+            require(unz.has_value() && *unz == payload, "Phase 39 zlib boundary roundtrip");
+            if (zl.size() >= 6) {
+                auto bad_adler = zl;
+                bad_adler.back() ^= 0x01u;
+                check(!zip::zlib_decompress(bad_adler, sz + 64).has_value(), "Phase 39 zlib bad Adler32 fail-closed");
+            }
+        }
+    }
+
+    // 2. JSON append_double exact parity against std::to_chars across edge cases & 1000 decimal values
+    {
+        const double edges[] = {
+            0.0, -0.0, 1.0, -1.0, 0.01, -0.01, 0.05, 0.1, 0.25, 0.5, 1.5, 98.75, -98.75,
+            1000.0, 10000.0, -10000.0, 99999.0, 99999.99, -99999.99, 100000.0, -100000.0,
+            123456.0, 999999.0, 1700000000.0,
+            0.001, 1e-5, 1e-12, 1e11, 1e12, 1e15, 0.010000000000000002, 3.141592653589793,
+            999999999999.99, -999999999999.99
+        };
+        for (double d : edges) {
+            char ref_buf[48];
+            auto [rp, ec] = std::to_chars(ref_buf, ref_buf + sizeof(ref_buf), d);
+            require(ec == std::errc{}, "std::to_chars succeeds for finite double");
+            const std::string expected(ref_buf, static_cast<std::size_t>(rp - ref_buf));
+            const std::string got = json::stringify(json::Value(d));
+            check(got == expected, "Phase 39 JSON append_double exact parity vs std::to_chars");
+        }
+        for (int n = -500; n <= 500; ++n) {
+            const double d = static_cast<double>(n) / 100.0;
+            char ref_buf[48];
+            auto [rp, ec] = std::to_chars(ref_buf, ref_buf + sizeof(ref_buf), d);
+            require(ec == std::errc{}, "std::to_chars grid");
+            const std::string expected(ref_buf, static_cast<std::size_t>(rp - ref_buf));
+            check(json::stringify(json::Value(d)) == expected, "Phase 39 JSON hundredths grid exact parity");
+        }
+        check(json::stringify(json::Value(std::numeric_limits<double>::quiet_NaN())) == "null", "JSON NaN -> null");
+        check(json::stringify(json::Value(std::numeric_limits<double>::infinity())) == "null", "JSON Inf -> null");
+    }
+
+    // 3. Markdown extract_for_search_spans exact parity vs extract_for_search & single-pass heading slugs
+    {
+        const std::string sample =
+            "# Hello *World* & `Code` [Link](/x(y)z) \\_esc\\_\r\n\r\n"
+            "Paragraph with **bold** and `tick`.\n"
+            "~~~cpp\r\nint a = 1;\r\nint b = 2;\r\n~~~\r\n"
+            "## Duplicate Heading\n"
+            "## Duplicate Heading\n"
+            "| A | B |\n|---|---|\n| 1 | 2 |\n";
+        const auto doc = markdown::extract_for_search(sample);
+        const auto spans = markdown::extract_for_search_spans(sample);
+        require(doc.body_text == spans.body_text, "Phase 39 extract_for_search_spans body_text parity");
+        require(doc.headings.size() == spans.heading_spans.size(), "Phase 39 heading_spans count parity");
+        for (std::size_t i = 0; i < doc.headings.size(); ++i) {
+            check(spans.slice(spans.heading_spans[i]) == doc.headings[i], "Phase 39 heading slice parity");
+        }
+        require(doc.code_blocks.size() == spans.code_block_spans.size(), "Phase 39 code_block_spans count parity");
+        for (std::size_t i = 0; i < doc.code_blocks.size(); ++i) {
+            check(spans.slice(spans.code_block_spans[i]) == doc.code_blocks[i], "Phase 39 code_block slice parity");
+        }
+        const auto html = markdown::render_safe_html(sample);
+        check(html.find("<h1 id=\"hello-world-code-link-esc\">") != std::string::npos,
+              "Phase 39 single-pass heading slug preserves escaped underscore & strips inline syntax");
+        check(html.find("<h2 id=\"duplicate-heading\">") != std::string::npos &&
+              html.find("<h2 id=\"duplicate-heading-1\">") != std::string::npos &&
+              html.find("<table><thead><tr><th>A</th><th>B</th></tr></thead>") != std::string::npos,
+              "Phase 39 heading dedup & GFM table prefix filter preserve exact HTML");
+    }
+
+    // 4. Lua small-hash -> promoted-hash table, ForLoop1 & negative step, and pcall Div quota enforcement
+    {
+        const char* lua_tbl_src = R"(
+            local t = { a = 1, b = 2, c = 3 }
+            t.b = 20
+            t.c = nil
+            local s1 = 0
+            for k, v in pairs(t) do s1 = s1 + v end
+            for i = 1, 12 do t["k" .. tostring(i)] = i end
+            t.k5 = nil
+            t.k6 = 60
+            local s2 = 0
+            for k, v in pairs(t) do s2 = s2 + v end
+            local rev = 0
+            for i = 10, 1, -2 do rev = rev + i end
+            return s1 * 1000 + s2 * 10 + rev
+        )";
+        auto lr = lua::eval_sandboxed_lua(lua_tbl_src, 500);
+        // s1 = 1 + 20 = 21; s2 = 21 + (1..12 = 78) - 5 + (60 - 6) = 148; rev = 10+8+6+4+2 = 30
+        check(lr.ok && lr.result_json == "22510", "Phase 39 Lua small->promoted hash table & ForLoop1/ForLoop parity");
+
+        const char* lua_div_quota = R"(
+            local function burn()
+                local s = 0
+                for i = 1, 800 do s = s + 1 end
+                local x = nil / 1
+            end
+            for k = 1, 400 do pcall(burn) end
+            return 1
+        )";
+        auto lq = lua::eval_sandboxed_lua(lua_div_quota, 1000);
+        check(!lq.ok && lq.error.find("quota") != std::string::npos &&
+              lq.instructions_used > lua::MaxLuaInstructions,
+              "Phase 39 Lua pcall(nil/1) enforces MaxLuaInstructions deterministically");
+    }
+
+    // 5. JS ForIncLeK (<=, <, continue, break, zero-trip, post-loop counter value) + zero-DOM JSON serializer
+    {
+        const js::JsHookRequest jreq{
+            .plugin_id = "phase39-js",
+            .source = R"(export default {
+                id: "phase39-js",
+                hooks: {
+                    "comment.submit.before": (ctx) => {
+                        let a = 0;
+                        let i = 0;
+                        for (i = 1; i <= 10; i++) {
+                            if (i === 5) continue;
+                            a += i;
+                        }
+                        let b = 0;
+                        let j = 0;
+                        for (j = 0; j < 6; j++) {
+                            if (j === 4) break;
+                            b += j;
+                        }
+                        let c = 0;
+                        let k = 10;
+                        for (k = 10; k <= 5; k++) { c += 1; }
+                        let caught = "";
+                        try { throw "boom"; } catch (e) { caught = e.message; }
+                        return { a, i, b, j, c, k, caught, arr: [1, 2.5, true, null] };
+                    }
+                }
+            };)",
+            .hook_name = "comment.submit.before",
+            .payload_json = "{}",
+            .config_json = "{}",
+            .capabilities = {},
+            .timeout_ms = 500,
+        };
+        auto jr = js::run_v1_plugin_hook(jreq);
+        // a = 55 - 5 = 50, i = 11; b = 0+1+2+3 = 6, j = 4; c = 0, k = 10
+        check(jr.ok &&
+              jr.result_json == R"({"a":50,"i":11,"b":6,"j":4,"c":0,"k":10,"caught":"boom","arr":[1,2.5,true,null]})",
+              "Phase 39 JS ForIncLeK, try/catch dispatch trampoline & zero-DOM JSON serializer parity");
+    }
+
+    // 6. PublicSearchEngine exact_corpus_reuse when local_corpus=true, wide_corpus=false
+    {
+        std::vector<contracts::PublishedArticleRecord> docs(16);
+        for (std::size_t i = 0; i < docs.size(); ++i) {
+            docs[i].id = static_cast<std::int32_t>(i + 1);
+            docs[i].revision = 1;
+            docs[i].published_generation = 1;
+            docs[i].published_at_ms = 1730000000000LL + static_cast<std::int64_t>(i) * 1000LL;
+            docs[i].revision_text = std::make_shared<const contracts::PublishedRevisionText>(
+                contracts::PublishedRevisionText{"Title " + std::to_string(i), "Body text reactor " + std::to_string(i), "Sum"});
+        }
+        contracts::PublicSearchEngine e1, e2;
+        e1.build_incremental(1, docs, nullptr, true, false);
+        e2.build_incremental(1, docs, &e1, true, false);
+        check(e2.build_stats().reused_docs == docs.size() && e2.build_stats().reused_fspk_pages >= 1 &&
+              e2.local_fspk_etag() == e1.local_fspk_etag(),
+              "Phase 39 Search exact_corpus_reuse works when local_corpus=true and wide_corpus=false");
+    }
+
+    std::cout << "  [PASS] Phase 39 Gzip/Zlib, JSON Double, Markdown Spans, Search Reuse, Lua 5.4 & JS VMs\n";
+}
+
 // Fast buffered HTTP/1.1 Keep-Alive client for real tail-latency measurements (zero 1-byte read overhead)
 
 const fsus::test::Registrar reg_zip_img_js{"engines", "zip_image_js", fsus::test::Tier::Fast, test_zip_and_image_and_js};
@@ -1199,5 +1390,6 @@ const fsus::test::Registrar reg_v1_stack{"engines", "v1_crypto_redis_js_lua", fs
 const fsus::test::Registrar reg_redis_pool{"engines", "redis_lockfree_pool_and_pipeline", fsus::test::Tier::Fast, test_redis_lockfree_pool_and_pipeline};
 const fsus::test::Registrar reg_vm_safety{"engines", "wave3_vm_safety_and_quota", fsus::test::Tier::Fast, test_wave3_vm_safety_and_quota_regressions};
 const fsus::test::Registrar reg_phase36{"engines", "phase36_p256_argon2_jpeg_simd", fsus::test::Tier::Fast, test_phase36_p256_argon2_jpeg_simd};
+const fsus::test::Registrar reg_phase39{"engines", "phase39_data_engines_and_vms", fsus::test::Tier::Fast, test_phase39_data_engines_and_vms};
 
 } // namespace

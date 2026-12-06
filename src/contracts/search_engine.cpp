@@ -229,6 +229,20 @@ public:
         }
     }
 
+    void clear_keep_cap(std::size_t max_keep_slots = 4096) {
+        if (slots_.size() > max_keep_slots) {
+            slots_.assign(256, Slot{});
+        } else if (!slots_.empty()) {
+            if constexpr (std::is_trivially_copyable_v<V>) {
+                std::memset(slots_.data(), 0, slots_.size() * sizeof(Slot));
+            } else {
+                std::fill(slots_.begin(), slots_.end(), Slot{});
+            }
+        }
+        size_ = 0;
+        used_ = 0;
+    }
+
     [[nodiscard]] std::size_t size() const noexcept { return size_; }
     [[nodiscard]] bool empty() const noexcept { return size_ == 0; }
 
@@ -624,13 +638,14 @@ consteval std::array<std::uint8_t, 128> build_ascii_word_fold_lut() noexcept {
 
 alignas(64) constexpr auto AsciiWordFoldLut = build_ascii_word_fold_lut();
 
-[[nodiscard]] std::vector<TokenSpan> tokenize_text(std::string_view text, bool is_query, int& io_pos) {
+void tokenize_text_into(std::string_view text, bool is_query, int& io_pos, std::vector<TokenSpan>& tokens) {
+    tokens.clear();
     const auto& tables = AnalyzerTables::instance();
 
     // Pure-ASCII zero-MappedChar fast path (skips 256 KiB BMP table lookups & MappedChar vector alloc!)
     if (is_pure_ascii_swar(text)) [[likely]] {
-        std::vector<TokenSpan> tokens;
-        tokens.reserve(text.size() / 5 + 8);
+        const std::size_t want = text.size() / 5 + 8;
+        if (tokens.capacity() < want) tokens.reserve(want);
         char word_buf[128];
         const auto* p = reinterpret_cast<const std::uint8_t*>(text.data());
         const std::size_t n = text.size();
@@ -653,7 +668,7 @@ alignas(64) constexpr auto AsciiWordFoldLut = build_ascii_word_fold_lut();
                 });
             }
         }
-        return tokens;
+        return;
     }
 
     // Streaming non-ASCII / CJK tokenizer (zero full-document MappedChar vector allocation!)
@@ -663,8 +678,8 @@ alignas(64) constexpr auto AsciiWordFoldLut = build_ascii_word_fold_lut();
         std::size_t byte_end;
     };
 
-    std::vector<TokenSpan> tokens;
-    tokens.reserve(text.size() / 4 + 8);
+    const std::size_t want = text.size() / 4 + 8;
+    if (tokens.capacity() < want) tokens.reserve(want);
 
     std::string word_scratch;
     word_scratch.reserve(128);
@@ -791,6 +806,11 @@ alignas(64) constexpr auto AsciiWordFoldLut = build_ascii_word_fold_lut();
     }
     flush_word();
     flush_cjk();
+}
+
+[[nodiscard]] std::vector<TokenSpan> tokenize_text(std::string_view text, bool is_query, int& io_pos) {
+    std::vector<TokenSpan> tokens;
+    tokenize_text_into(text, is_query, io_pos, tokens);
     return tokens;
 }
 
@@ -901,26 +921,51 @@ struct AnalyzedDoc {
     std::size_t corpus_estimated_bytes = 0;
 };
 
+struct AnalyzeScratch {
+    std::vector<TokenSpan> toks;
+    FlatU32Map<float> wmap;
+    FlatU32Map<std::uint32_t> corpus_term_idx;
+    std::vector<CorpusTermAcc> corpus_accs;
+    std::vector<std::pair<std::uint32_t, CorpusPosition>> flat_positions;
+    std::vector<CorpusPosition> pos_slab;
+
+    void prepare(bool need_corpus) {
+        toks.clear();
+        if (toks.capacity() > 4096) std::vector<TokenSpan>{}.swap(toks);
+        wmap.clear_keep_cap();
+        if (wmap.empty()) wmap.reserve(64);
+        if (need_corpus) {
+            corpus_term_idx.clear_keep_cap();
+            if (corpus_term_idx.empty()) corpus_term_idx.reserve(64);
+            corpus_accs.clear();
+            if (corpus_accs.capacity() > 2048) std::vector<CorpusTermAcc>{}.swap(corpus_accs);
+            else if (corpus_accs.capacity() < 64) corpus_accs.reserve(64);
+            flat_positions.clear();
+            if (flat_positions.capacity() > 8192) std::vector<std::pair<std::uint32_t, CorpusPosition>>{}.swap(flat_positions);
+            else if (flat_positions.capacity() < 128) flat_positions.reserve(128);
+        }
+    }
+};
+
 [[nodiscard]] std::shared_ptr<AnalyzedDoc> analyze_article_once(
     const PublishedArticleRecord& a,
     const std::array<std::uint8_t, 32>& fp,
     bool need_corpus_data) {
+    thread_local AnalyzeScratch scratch;
+    scratch.prepare(need_corpus_data);
+
     auto doc = std::make_shared<AnalyzedDoc>();
     doc->fingerprint = fp;
     doc->article = a;
 
-    auto ext = markdown::extract_for_search(a.body_markdown());
+    // Zero-copy span extraction: headings & code blocks are slices of ext.body_text (0 heap std::string allocs!)
+    auto ext = markdown::extract_for_search_spans(a.body_markdown());
 
-    FlatU32Map<std::uint32_t> corpus_term_idx;
-    std::vector<CorpusTermAcc> corpus_accs;
-    std::vector<std::pair<std::uint32_t, CorpusPosition>> flat_positions;
-    if (need_corpus_data) {
-        corpus_term_idx.reserve(64);
-        corpus_accs.reserve(64);
-        flat_positions.reserve(128);
-    }
-    FlatU32Map<float> wmap;
-    wmap.reserve(64);
+    auto& corpus_term_idx = scratch.corpus_term_idx;
+    auto& corpus_accs = scratch.corpus_accs;
+    auto& flat_positions = scratch.flat_positions;
+    auto& wmap = scratch.wmap;
+    auto& tks = scratch.toks;
     int total_toks = 0;
     int corpus_total_len = 0;
     int max_pos_end = 0;
@@ -929,7 +974,7 @@ struct AnalyzedDoc {
     auto ingest = [&](std::string_view s, float weight, bool record_corpus, std::uint8_t wire_field) {
         if (s.empty()) return;
         int pos = 0;
-        auto tks = tokenize_text(s, false, pos);
+        tokenize_text_into(s, false, pos, tks);
         total_toks += pos;
         if (need_corpus_data && record_corpus) corpus_total_len += pos;
         for (const auto& tk : tks) {
@@ -958,8 +1003,8 @@ struct AnalyzedDoc {
     ingest(a.summary(), 2.2f, true, 0);
     if (a.category_id > 0) ingest(a.category_name, 3.0f, true, 0);
     for (const auto& t : a.tags) ingest(t.name, 3.0f, true, 0);
-    for (const auto& h : ext.headings) ingest(h, 2.5f, false, 0);
-    for (const auto& c : ext.code_blocks) ingest(c, 1.4f, false, 0);
+    for (const auto& h : ext.heading_spans) ingest(ext.slice(h), 2.5f, false, 0);
+    for (const auto& c : ext.code_block_spans) ingest(ext.slice(c), 1.4f, false, 0);
     ingest(ext.body_text, 1.0f, true, 4);
 
     doc->doc_len = static_cast<float>(std::max(1, total_toks));
@@ -969,13 +1014,15 @@ struct AnalyzedDoc {
     });
 
     if (need_corpus_data) {
-        // Bucket flat_positions into a single contiguous slab in O(P) without per-term vector allocations!
+        // Bucket flat_positions into a single contiguous reusable slab in O(P) without per-term vector allocations!
         std::uint32_t running_pos = 0;
         for (auto& acc : corpus_accs) {
             acc.pos_cursor = running_pos;
             running_pos += acc.pos_count;
         }
-        std::vector<CorpusPosition> pos_slab(running_pos);
+        auto& pos_slab = scratch.pos_slab;
+        if (pos_slab.capacity() > 8192 && running_pos <= 2048) std::vector<CorpusPosition>{}.swap(pos_slab);
+        pos_slab.resize(running_pos);
         for (const auto& [tidx, cp] : flat_positions) {
             pos_slab[corpus_accs[tidx].pos_cursor++] = cp;
         }
@@ -1519,17 +1566,17 @@ struct AsciiQueryFilter {
     auto try_field = [&](std::string_view src, wire::PublicSearchSnippetField fkind) -> std::optional<SnippetResult> {
         if (src.empty()) return std::nullopt;
 
-        std::array<std::pair<std::size_t, std::size_t>, 64> stack_matched{};
+        std::pair<std::size_t, std::size_t> stack_matched[64];
         std::size_t match_n = 0;
         std::vector<std::pair<std::size_t, std::size_t>> overflow_matched;
         const bool ascii_src = is_pure_ascii_swar(src);
 
         auto record_match = [&](std::size_t bs, std::size_t be) {
-            if (match_n < stack_matched.size() && overflow_matched.empty()) [[likely]] {
+            if (match_n < 64 && overflow_matched.empty()) [[likely]] {
                 stack_matched[match_n++] = {bs, be};
             } else {
                 if (overflow_matched.empty()) {
-                    overflow_matched.assign(stack_matched.begin(), stack_matched.end());
+                    overflow_matched.assign(stack_matched, stack_matched + 64);
                 }
                 overflow_matched.emplace_back(bs, be);
             }
@@ -1578,7 +1625,7 @@ struct AsciiQueryFilter {
         }
 
         std::span<std::pair<std::size_t, std::size_t>> matched = overflow_matched.empty()
-            ? std::span<std::pair<std::size_t, std::size_t>>(stack_matched.data(), match_n)
+            ? std::span<std::pair<std::size_t, std::size_t>>(stack_matched, match_n)
             : std::span<std::pair<std::size_t, std::size_t>>(overflow_matched);
         if (matched.empty()) return std::nullopt;
         if (!ascii_src && matched.size() > 1) {
@@ -1595,22 +1642,24 @@ struct AsciiQueryFilter {
         }
 
         const std::size_t win_len = win_end - win_start;
-        std::string clean(win_len, '\0');
+        std::string clean;
         const char* sptr = src.data() + win_start;
-        char* dptr = clean.data();
-        for (std::size_t ci = 0; ci < win_len; ++ci) {
-            const char ch = sptr[ci];
-            dptr[ci] = (ch == '\r' || ch == '\n' || ch == '\t' || ch == '\0') ? ' ' : ch;
-        }
+        clean.resize_and_overwrite(win_len, [sptr](char* dptr, std::size_t n) noexcept {
+            for (std::size_t ci = 0; ci < n; ++ci) {
+                const char ch = sptr[ci];
+                dptr[ci] = (ch == '\r' || ch == '\n' || ch == '\t' || ch == '\0') ? ' ' : ch;
+            }
+            return n;
+        });
 
-        std::array<std::pair<std::size_t, std::size_t>, 64> merged{};
+        std::pair<std::size_t, std::size_t> merged[64];
         std::size_t merged_n = 0;
         for (auto [ms, me] : matched) {
             if (ms < win_start || me > win_end) continue;
             std::size_t rs = ms - win_start;
             std::size_t re = me - win_start;
             if (merged_n == 0 || rs > merged[merged_n - 1].second) {
-                if (merged_n < merged.size()) merged[merged_n++] = {rs, re};
+                if (merged_n < 64) merged[merged_n++] = {rs, re};
             } else {
                 merged[merged_n - 1].second = std::max(merged[merged_n - 1].second, re);
             }
@@ -2195,20 +2244,23 @@ void PublicSearchEngine::build_incremental(
         need_corpus && prev_impl && pending.empty() &&
         reused_cnt == articles.size() && reused_cnt == prev_impl->live_doc_count &&
         !duplicate_previous_ids && prev_impl->generation == generation &&
-        build_local_corpus && build_wide_corpus &&
-        !prev_impl->local_pages.empty() && !prev_impl->wide_pages.empty() &&
-        !prev_impl->wide_spool_fd &&
-        (prev_impl->wide_pages.back().spool_offset + prev_impl->wide_pages.back().byte_length) <= wide_ram_cap_bytes;
+        (!build_local_corpus || !prev_impl->local_pages.empty()) &&
+        (!build_wide_corpus || (!prev_impl->wide_pages.empty() && !prev_impl->wide_spool_fd &&
+                                (prev_impl->wide_pages.back().spool_offset + prev_impl->wide_pages.back().byte_length) <= wide_ram_cap_bytes));
     if (exact_corpus_reuse) {
-        next->local_prefix_sha = prev_impl->local_prefix_sha;
-        next->local_etag = prev_impl->local_etag;
-        next->local_pages = prev_impl->local_pages;
-        next->v2_page_patches.resize(next->local_pages.size());
-        next->wide_manifest_aeds = prev_impl->wide_manifest_aeds;
-        next->wide_manifest_gzip = prev_impl->wide_manifest_gzip;
-        next->wide_manifest_digest_hex = prev_impl->wide_manifest_digest_hex;
-        next->wide_pages = prev_impl->wide_pages;
-        reused_pages = next->wide_pages.size();
+        if (build_local_corpus) {
+            next->local_prefix_sha = prev_impl->local_prefix_sha;
+            next->local_etag = prev_impl->local_etag;
+            next->local_pages = prev_impl->local_pages;
+            next->v2_page_patches.resize(next->local_pages.size());
+        }
+        if (build_wide_corpus) {
+            next->wide_manifest_aeds = prev_impl->wide_manifest_aeds;
+            next->wide_manifest_gzip = prev_impl->wide_manifest_gzip;
+            next->wide_manifest_digest_hex = prev_impl->wide_manifest_digest_hex;
+            next->wide_pages = prev_impl->wide_pages;
+        }
+        reused_pages = build_wide_corpus ? next->wide_pages.size() : next->local_pages.size();
     } else if (need_corpus) {
         std::vector<const AnalyzedDoc*> asc = std::move(all_live_ptrs);
         std::sort(asc.begin(), asc.end(), [](const AnalyzedDoc* x, const AnalyzedDoc* y) {
@@ -2526,8 +2578,8 @@ SearchPageResult PublicSearchEngine::search_page(
     SearchPageResult out{};
     if (!impl_ || impl_->live_doc_count == 0 || page_size == 0) return out;
 
-    // Stack-only unique query hashes (ZERO heap allocs on pure-ASCII queries!)
-    std::array<std::uint32_t, 32> stack_qhashes{};
+    // Stack-only unique query hashes (ZERO heap allocs & ZERO stack zero-fill on pure-ASCII queries!)
+    std::uint32_t stack_qhashes[32];
     std::size_t qhash_n = 0;
     std::vector<std::uint32_t> overflow_qhashes;
 
@@ -2536,11 +2588,11 @@ SearchPageResult PublicSearchEngine::search_page(
             for (std::size_t i = 0; i < qhash_n; ++i) {
                 if (stack_qhashes[i] == h) return;
             }
-            if (qhash_n < stack_qhashes.size()) {
+            if (qhash_n < 32) {
                 stack_qhashes[qhash_n++] = h;
                 return;
             }
-            overflow_qhashes.assign(stack_qhashes.begin(), stack_qhashes.end());
+            overflow_qhashes.assign(stack_qhashes, stack_qhashes + 32);
         } else {
             if (std::find(overflow_qhashes.begin(), overflow_qhashes.end(), h) != overflow_qhashes.end()) return;
         }
@@ -2550,7 +2602,7 @@ SearchPageResult PublicSearchEngine::search_page(
     AsciiQueryFilter ascii_qfilter{};
     if (is_pure_ascii_swar(query_text)) [[likely]] {
         const auto& tables = AnalyzerTables::instance();
-        std::array<std::uint32_t, 32> all_ascii_h{};
+        std::uint32_t all_ascii_h[32];
         std::size_t all_ascii_n = 0;
         std::uint64_t nonstop_first = 0, nonstop_len = 0;
         std::uint64_t all_first = 0, all_len = 0;
@@ -2572,7 +2624,7 @@ SearchPageResult PublicSearchEngine::search_page(
                 const std::uint32_t h = hash_term(std::string_view(word_buf, wlen));
                 const std::uint64_t fb = ascii_word_bit(static_cast<std::uint8_t>(word_buf[0]));
                 const std::uint64_t lb = ascii_len_bit(wlen);
-                if (all_ascii_n < all_ascii_h.size()) {
+                if (all_ascii_n < 32) {
                     all_ascii_h[all_ascii_n++] = h;
                     all_first |= fb;
                     all_len |= lb;
@@ -2605,7 +2657,7 @@ SearchPageResult PublicSearchEngine::search_page(
         }
     }
     std::span<const std::uint32_t> unique_hashes = overflow_qhashes.empty()
-        ? std::span<const std::uint32_t>(stack_qhashes.data(), qhash_n)
+        ? std::span<const std::uint32_t>(stack_qhashes, qhash_n)
         : std::span<const std::uint32_t>(overflow_qhashes);
     if (unique_hashes.empty()) return out;
 
@@ -2614,11 +2666,11 @@ SearchPageResult PublicSearchEngine::search_page(
     const std::size_t top_k = std::min<std::size_t>(offset + page_size + 1, 512);
 
     struct QueryTerm {
-        std::uint32_t hash = 0;
-        double idf = 0.0;
-        std::uint32_t global_df = 0;
+        std::uint32_t hash;
+        double idf;
+        std::uint32_t global_df;
     };
-    std::array<QueryTerm, 32> stack_qterms{};
+    QueryTerm stack_qterms[32];
     std::size_t qterm_n = 0;
     std::vector<QueryTerm> overflow_qterms;
     for (std::uint32_t h : unique_hashes) {
@@ -2627,15 +2679,15 @@ SearchPageResult PublicSearchEngine::search_page(
         double df = static_cast<double>(*dfp);
         double idf = std::log(1.0 + (N - df + 0.5) / (df + 0.5));
         QueryTerm qt{h, idf, *dfp};
-        if (qterm_n < stack_qterms.size() && overflow_qterms.empty()) {
+        if (qterm_n < 32 && overflow_qterms.empty()) {
             stack_qterms[qterm_n++] = qt;
         } else {
-            if (overflow_qterms.empty()) overflow_qterms.assign(stack_qterms.begin(), stack_qterms.end());
+            if (overflow_qterms.empty()) overflow_qterms.assign(stack_qterms, stack_qterms + 32);
             overflow_qterms.push_back(qt);
         }
     }
     std::span<QueryTerm> qterms = overflow_qterms.empty()
-        ? std::span<QueryTerm>(stack_qterms.data(), qterm_n)
+        ? std::span<QueryTerm>(stack_qterms, qterm_n)
         : std::span<QueryTerm>(overflow_qterms);
     if (qterms.empty()) return out;
 
@@ -2661,11 +2713,11 @@ SearchPageResult PublicSearchEngine::search_page(
 
     // Inline tie-breaker fields (published_at_ms, article_id) right inside HeapItem -> ZERO pointer chases in heap ops!
     struct HeapItem {
-        const AnalyzedDoc* doc = nullptr;
-        double score = 0.0;
-        std::int64_t published_at_ms = 0;
-        std::int32_t article_id = 0;
-        wire::PublicSearchMatchTier tier = wire::PublicSearchMatchTier::Primary;
+        const AnalyzedDoc* doc;
+        double score;
+        std::int64_t published_at_ms;
+        std::int32_t article_id;
+        wire::PublicSearchMatchTier tier;
     };
 
     auto ranks_ahead = [sort_latest](const HeapItem& a, const HeapItem& b) noexcept -> bool {
@@ -2719,17 +2771,17 @@ SearchPageResult PublicSearchEngine::search_page(
     // Flat pointer-cached SoA Block-Max WAND cursor (16 doc IDs per 64B cache line!)
     static constexpr std::uint32_t kSentinelDoc = std::numeric_limits<std::uint32_t>::max();
     struct SegTermCursor {
-        const std::uint32_t* doc_ids = nullptr;
-        const float* tf_norms = nullptr;
-        const std::uint32_t* blk_max_docs = nullptr;
-        const float* blk_max_tf = nullptr;
-        std::size_t n_ps = 0;
-        std::size_t n_bs = 0;
-        double idf = 0.0;
-        double max_score = 0.0;
-        std::size_t pos = 0;
-        std::size_t blk = 0;
-        std::uint32_t cur_doc = kSentinelDoc;
+        const std::uint32_t* doc_ids;
+        const float* tf_norms;
+        const std::uint32_t* blk_max_docs;
+        const float* blk_max_tf;
+        std::size_t n_ps;
+        std::size_t n_bs;
+        double idf;
+        double max_score;
+        std::size_t pos;
+        std::size_t blk;
+        std::uint32_t cur_doc;
 
         [[nodiscard]] inline bool exhausted() const noexcept { return cur_doc == kSentinelDoc; }
         [[nodiscard]] inline float tf_norm() const noexcept { return tf_norms[pos]; }
@@ -2809,7 +2861,7 @@ SearchPageResult PublicSearchEngine::search_page(
         const AnalyzedDoc* const* seg_docs = seg.doc_ptrs.data();
         const bool all_alive = (sref.live_count == seg.docs.size());
 
-        std::array<SegTermCursor, 32> stack_cursors{};
+        SegTermCursor stack_cursors[32];
         std::size_t active_n = 0;
         std::vector<SegTermCursor> overflow_cursors;
         for (const auto& qt : qterms) {
@@ -2834,16 +2886,16 @@ SearchPageResult PublicSearchEngine::search_page(
                 0,
                 dptr[0],
             };
-            if (active_n < stack_cursors.size() && overflow_cursors.empty()) {
+            if (active_n < 32 && overflow_cursors.empty()) {
                 stack_cursors[active_n++] = cur;
             } else {
-                if (overflow_cursors.empty()) overflow_cursors.assign(stack_cursors.begin(), stack_cursors.end());
+                if (overflow_cursors.empty()) overflow_cursors.assign(stack_cursors, stack_cursors + 32);
                 overflow_cursors.push_back(cur);
                 active_n = overflow_cursors.size();
             }
         }
         if (active_n == 0) continue;
-        SegTermCursor* cursors = overflow_cursors.empty() ? stack_cursors.data() : overflow_cursors.data();
+        SegTermCursor* cursors = overflow_cursors.empty() ? stack_cursors : overflow_cursors.data();
 
         // Adaptive Fast Path 1: Single-term Block-Max 64-doc block skipping + SoA SIMD filter
         if (active_n == 1) {
