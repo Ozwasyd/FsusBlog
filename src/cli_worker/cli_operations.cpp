@@ -140,9 +140,25 @@ int cmd_apply(std::span<const std::string_view> rest) {
     if (rest.empty()) {
         throw std::runtime_error("Usage: fsusblog-cli apply <PLAN.json>");
     }
-    std::ifstream ifs(std::string(rest[0]), std::ios::binary);
+    std::ifstream ifs(std::string(rest[0]), std::ios::binary | std::ios::ate);
     if (!ifs) throw std::runtime_error(std::format("Cannot open plan file: {}", rest[0]));
-    std::string content((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    const std::streampos end_pos = ifs.tellg();
+    std::string content;
+    if (end_pos > 0) {
+        content.resize(static_cast<std::size_t>(end_pos));
+        ifs.seekg(0, std::ios::beg);
+        if (!ifs.read(content.data(), static_cast<std::streamsize>(content.size()))) {
+            throw std::runtime_error(std::format("Failed reading plan file: {}", rest[0]));
+        }
+    } else {
+        ifs.seekg(0, std::ios::beg);
+        std::array<char, 65536> buf{};
+        while (ifs) {
+            ifs.read(buf.data(), static_cast<std::streamsize>(buf.size()));
+            const std::streamsize got = ifs.gcount();
+            if (got > 0) content.append(buf.data(), static_cast<std::size_t>(got));
+        }
+    }
     auto parsed = json::parse(content);
     if (!parsed || !parsed->is_object()) {
         throw std::runtime_error("Invalid PLAN.json format.");

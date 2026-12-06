@@ -1,7 +1,7 @@
 // Hand-written x86_64 AVX2 (4-way) and AVX-512 (8-way, register-resident) Keccak-f[1600] kernels.
 // System V AMD64 ABI; strictly constant-time (zero secret-dependent branches or memory accesses).
 
-#if defined(__x86_64__) && defined(__AVX2__)
+#if defined(__x86_64__)
 
 #if defined(__APPLE__)
 #define SYM(name) _##name
@@ -147,7 +147,6 @@ L_avx2_k4_round:
     popq    %rbp
     ret
 
-#if defined(__AVX512F__)
 // -----------------------------------------------------------------------------
 // void fsus_keccak_f1600_x8_avx512(uint64_t state_x8[200])
 //   ALL 25 8-way 512-bit lanes pinned in zmm0..zmm24 — ZERO stack spills across 24 rounds!
@@ -316,7 +315,6 @@ L_avx512_k8_round:
     vmovdqu64 %zmm24, (24*64)(%rdi)
     vzeroupper
     ret
-#endif // __AVX512F__
 
     .section .rodata
     .p2align 4
@@ -346,7 +344,7 @@ L_x86_keccak_rc:
     .quad 0x0000000080000001
     .quad 0x8000000080008008
 
-#endif // __x86_64__ && __AVX2__
+#endif // __x86_64__
 
 #if defined(__linux__) && defined(__ELF__)
     .section .note.GNU-stack,"",@progbits

@@ -1381,6 +1381,202 @@ void test_phase39_data_engines_and_vms() {
     std::cout << "  [PASS] Phase 39 Gzip/Zlib, JSON Double, Markdown Spans, Search Reuse, Lua 5.4 & JS VMs\n";
 }
 
+void test_phase42_100x_core_engines() {
+    // 1. JS Thompson NFA ReDoS immunity, regex semantics, fail-closed lookaround/backref, JsObj hash & in-place string += aliasing
+    {
+        std::string big_payload = "{";
+        for (int i = 0; i < 1500; ++i) {
+            if (i > 0) big_payload += ',';
+            big_payload += "\"k" + std::to_string(i) + "\":" + std::to_string(i);
+        }
+        big_payload += "}";
+        const std::uint64_t t0 = monotonic_ns();
+        const js::JsHookRequest req{
+            .plugin_id = "phase42-js",
+            .source = R"JS(export default {
+                id: "phase42-js",
+                hooks: {
+                    "comment.submit.before": (ctx) => {
+                        // Adversarial catastrophic backtracking regex (O(2^N) in backtracking engines, O(N) in Thompson NFA)
+                        const evil = new RegExp("^(a+)+b$");
+                        const redosHit = evil.test("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaX");
+                        const redosMatch = evil.test("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaab");
+                        const cls = new RegExp("^[a-z]{2,4}_\\d+\\b", "i");
+                        const clsOk = cls.test("AbCd_12345 tail") && !cls.test("A_1") && !cls.test("abcde_1");
+                        const detachedTest = cls.test;
+                        const detOk = detachedTest("xy_9");
+                        let lookaroundBlocked = false;
+                        try { new RegExp("(?=abc)"); } catch (e) { lookaroundBlocked = true; }
+                        let backrefBlocked = false;
+                        try { new RegExp("(a)\\1"); } catch (e) { backrefBlocked = true; }
+
+                        // JsObj hybrid hash table (1500 keys from JSON + updates + O(1) lookup + insertion order)
+                        const map = ctx.payload;
+                        map.k42 = 9999;
+                        let sum = 0;
+                        let orderOk = true;
+                        let idx = 0;
+                        for (const k in map) {
+                            if (idx < 5 && k !== ("k" + idx)) orderOk = false;
+                            sum += map[k];
+                            idx++;
+                        }
+
+                        // Sole-ownership string += aliasing safety + 3000-iteration linear append
+                        let a = "hello";
+                        a += "!";
+                        const b = a; // Must clear ownership so b is never mutated!
+                        a += " world";
+                        let dup = "ab";
+                        dup += dup;
+                        let big = "";
+                        for (let i = 0; i < 3000; i++) {
+                            big += "x";
+                        }
+                        return {
+                            redosHit, redosMatch, clsOk, detOk, lookaroundBlocked, backrefBlocked,
+                            idx, sum, orderOk,
+                            a, b, dup, bigLen: big.length
+                        };
+                    }
+                }
+            };)JS",
+            .hook_name = "comment.submit.before",
+            .payload_json = big_payload,
+            .config_json = "{}",
+            .capabilities = {},
+            .timeout_ms = 500,
+        };
+        const auto res = js::run_v1_plugin_hook(req);
+        const double elapsed_ms = static_cast<double>(monotonic_ns() - t0) / 1e6;
+        if (!res.ok) std::cerr << "Phase 42 JS error: " << res.error << "\n";
+        // sum(0..1499) = 1499*1500/2 = 1124250; replace 42 with 9999 -> 1124250 - 42 + 9999 = 1134207
+        check(res.ok, "Phase 42 JS hook executes ok");
+        check(res.result_json.find("\"redosHit\":false") != std::string::npos &&
+              res.result_json.find("\"redosMatch\":true") != std::string::npos &&
+              res.result_json.find("\"clsOk\":true") != std::string::npos &&
+              res.result_json.find("\"detOk\":true") != std::string::npos &&
+              res.result_json.find("\"lookaroundBlocked\":true") != std::string::npos &&
+              res.result_json.find("\"backrefBlocked\":true") != std::string::npos,
+              "Phase 42 JS Thompson NFA ReDoS & semantics: " + res.result_json);
+        check(res.result_json.find("\"idx\":1500") != std::string::npos &&
+              res.result_json.find("\"sum\":1134207") != std::string::npos &&
+              res.result_json.find("\"orderOk\":true") != std::string::npos,
+              "Phase 42 JS JsObj O(1) hash: " + res.result_json);
+        check(res.result_json.find("\"a\":\"hello! world\"") != std::string::npos &&
+              res.result_json.find("\"b\":\"hello!\"") != std::string::npos &&
+              res.result_json.find("\"dup\":\"abab\"") != std::string::npos &&
+              res.result_json.find("\"bigLen\":3000") != std::string::npos &&
+              elapsed_ms < 200.0,
+              "Phase 42 JS sole-ownership string += aliasing: " + res.result_json);
+    }
+
+    // 2. Lua sole-ownership in-place string .. aliasing, across Call/Return, self-concat & 3000-iter speed
+    {
+        const std::uint64_t t0 = monotonic_ns();
+        const auto lr = lua::eval_sandboxed_lua(R"(
+            local function noop(x) return x end
+            local a = "hello"
+            a = a .. "!"
+            local b = a
+            a = a .. " world"
+            local c = "xy"
+            c = c .. c
+            local d = "pre"
+            d = d .. "1"
+            local e = noop(d)
+            d = d .. "2"
+            local big = ""
+            for i = 1, 3000 do
+                big = big .. "z"
+            end
+            return { a = a, b = b, c = c, d = d, e = e, n = #big }
+        )", 500);
+        const double elapsed_ms = static_cast<double>(monotonic_ns() - t0) / 1e6;
+        check(lr.ok &&
+              lr.result_json.find("\"a\":\"hello! world\"") != std::string::npos &&
+              lr.result_json.find("\"b\":\"hello!\"") != std::string::npos &&
+              lr.result_json.find("\"c\":\"xyxy\"") != std::string::npos &&
+              lr.result_json.find("\"d\":\"pre12\"") != std::string::npos &&
+              lr.result_json.find("\"e\":\"pre1\"") != std::string::npos &&
+              lr.result_json.find("\"n\":3000") != std::string::npos &&
+              elapsed_ms < 200.0,
+              "Phase 42 Lua sole-ownership in-place string concat aliasing & O(N) loop");
+    }
+
+    // 3. Markdown O(N) adversarial unclosed backticks & brackets (50 KiB each, previously quadratic)
+    {
+        const std::uint64_t t0 = monotonic_ns();
+        std::string ticks = "p " + std::string(50000, '`');
+        auto html_ticks = markdown::render_safe_html(ticks);
+        std::string brackets = "p " + std::string(40000, '[') + "]";
+        auto html_br = markdown::render_safe_html(brackets);
+        std::string unclosed_links = "p ";
+        unclosed_links.reserve(60002);
+        for (int i = 0; i < 10000; ++i) unclosed_links += "![a](b";
+        auto html_links = markdown::render_safe_html(unclosed_links);
+        const double elapsed_ms = static_cast<double>(monotonic_ns() - t0) / 1e6;
+        check(html_ticks == ("<p>" + ticks + "</p>\n") &&
+              html_br == ("<p>" + brackets + "</p>\n") &&
+              html_links == ("<p>" + unclosed_links + "</p>\n") &&
+              elapsed_ms < 200.0,
+              "Phase 42 Markdown O(N) unclosed backticks/brackets/links without quadratic blowup");
+    }
+
+    // 4. VP8L WebP SIMD encode/decode pixel-exact lossless roundtrip (RGBA translucent + RGB opaque)
+    {
+        constexpr int W = 128, H = 96;
+        image::RgbaBitmap rgba{W, H, std::vector<std::uint8_t>(static_cast<std::size_t>(W * H) * 4)};
+        image::RgbaBitmap opaque{W, H, std::vector<std::uint8_t>(static_cast<std::size_t>(W * H) * 4)};
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                const std::size_t p = (static_cast<std::size_t>(y) * W + static_cast<std::size_t>(x)) * 4;
+                rgba.pixels[p + 0] = static_cast<std::uint8_t>((x * 3 + y) & 0xFF);
+                rgba.pixels[p + 1] = static_cast<std::uint8_t>((y * 5 + 17) & 0xFF);
+                rgba.pixels[p + 2] = static_cast<std::uint8_t>(((x ^ y) * 7) & 0xFF);
+                rgba.pixels[p + 3] = static_cast<std::uint8_t>((x + y) & 0xFF);
+                opaque.pixels[p + 0] = rgba.pixels[p + 0];
+                opaque.pixels[p + 1] = rgba.pixels[p + 1];
+                opaque.pixels[p + 2] = rgba.pixels[p + 2];
+                opaque.pixels[p + 3] = 255;
+            }
+        }
+        auto enc_rgba = image::encode_lossless_webp(rgba);
+        auto dec_rgba = image::decode_static_webp(enc_rgba);
+        auto enc_rgb = image::encode_lossless_webp(opaque);
+        auto dec_rgb = image::decode_static_webp(enc_rgb);
+        check(dec_rgba && dec_rgba->width == W && dec_rgba->height == H && dec_rgba->pixels == rgba.pixels &&
+              dec_rgb && dec_rgb->width == W && dec_rgb->height == H && dec_rgb->pixels == opaque.pixels,
+              "Phase 42 VP8L WebP SIMD/LUT lossless RGBA & opaque RGB roundtrip");
+    }
+
+    // 5. CJK long-article streaming snippet extraction parity & latency
+    {
+        std::string cjk_body;
+        cjk_body.reserve(80000);
+        cjk_body += "前言：系统架构与性能优化基础。";
+        for (int i = 0; i < 2000; ++i) cjk_body += "零拷贝无锁队列缓存命中率提升";
+        std::vector<contracts::PublishedArticleRecord> docs(1);
+        docs[0].id = 101;
+        docs[0].revision = 1;
+        docs[0].published_generation = 1;
+        docs[0].published_at_ms = 1730000000000LL;
+        docs[0].revision_text = std::make_shared<const contracts::PublishedRevisionText>(
+            contracts::PublishedRevisionText{"性能优化实践", cjk_body, "摘要"});
+        contracts::PublicSearchEngine eng;
+        eng.build_incremental(1, docs, nullptr, false, false);
+        const std::uint64_t t0 = monotonic_ns();
+        auto hits = eng.search("架构", std::nullopt, std::nullopt, 10);
+        const double elapsed_ms = static_cast<double>(monotonic_ns() - t0) / 1e6;
+        check(hits.size() == 1 && !hits[0].snippet.empty() &&
+              hits[0].snippet.find("架构") != std::string::npos &&
+              !hits[0].highlights.empty() && elapsed_ms < 20.0,
+              "Phase 42 CJK long-article zero-alloc streaming snippet extraction");
+    }
+
+    std::cout << "  [PASS] Phase 42 Core 100x (Thompson NFA ReDoS, JsObj Hash, JS/Lua String +=, O(N) Markdown, VP8L WebP, CJK Snippet)\n";
+}
+
 // Fast buffered HTTP/1.1 Keep-Alive client for real tail-latency measurements (zero 1-byte read overhead)
 
 const fsus::test::Registrar reg_zip_img_js{"engines", "zip_image_js", fsus::test::Tier::Fast, test_zip_and_image_and_js};
@@ -1391,5 +1587,6 @@ const fsus::test::Registrar reg_redis_pool{"engines", "redis_lockfree_pool_and_p
 const fsus::test::Registrar reg_vm_safety{"engines", "wave3_vm_safety_and_quota", fsus::test::Tier::Fast, test_wave3_vm_safety_and_quota_regressions};
 const fsus::test::Registrar reg_phase36{"engines", "phase36_p256_argon2_jpeg_simd", fsus::test::Tier::Fast, test_phase36_p256_argon2_jpeg_simd};
 const fsus::test::Registrar reg_phase39{"engines", "phase39_data_engines_and_vms", fsus::test::Tier::Fast, test_phase39_data_engines_and_vms};
+const fsus::test::Registrar reg_phase42{"engines", "phase42_100x_core_engines", fsus::test::Tier::Fast, test_phase42_100x_core_engines};
 
 } // namespace

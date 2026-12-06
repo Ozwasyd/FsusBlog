@@ -314,9 +314,28 @@ private:
 };
 
 [[nodiscard]] LegacyDataset read_legacy_sqlite(std::string_view path) {
-    std::ifstream ifs(std::string(path), std::ios::binary);
+    std::ifstream ifs(std::string(path), std::ios::binary | std::ios::ate);
     if (!ifs) throw std::runtime_error(std::format("Cannot open SQLite file: {}", path));
-    std::vector<std::uint8_t> bytes((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
+    const std::streampos end_pos = ifs.tellg();
+    std::vector<std::uint8_t> bytes;
+    if (end_pos > 0) {
+        bytes.resize(static_cast<std::size_t>(end_pos));
+        ifs.seekg(0, std::ios::beg);
+        if (!ifs.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()))) {
+            throw std::runtime_error(std::format("Failed reading SQLite file: {}", path));
+        }
+    } else {
+        ifs.seekg(0, std::ios::beg);
+        std::array<char, 65536> chunk{};
+        while (ifs) {
+            ifs.read(chunk.data(), static_cast<std::streamsize>(chunk.size()));
+            const std::streamsize got = ifs.gcount();
+            if (got > 0) {
+                bytes.insert(bytes.end(), reinterpret_cast<const std::uint8_t*>(chunk.data()),
+                             reinterpret_cast<const std::uint8_t*>(chunk.data()) + got);
+            }
+        }
+    }
     PureSqliteReader reader(std::move(bytes));
     auto tables = reader.read_schema();
 
@@ -477,12 +496,35 @@ public:
     }
 
 private:
+    void read_buffered(std::span<std::uint8_t> dst) {
+        std::size_t out_off = 0;
+        while (out_off < dst.size()) {
+            const std::size_t avail = rx_tail_ - rx_head_;
+            if (avail > 0) {
+                const std::size_t take = std::min(avail, dst.size() - out_off);
+                std::memcpy(dst.data() + out_off, rx_buf_.data() + rx_head_, take);
+                rx_head_ += take;
+                out_off += take;
+                continue;
+            }
+            const std::size_t rem = dst.size() - out_off;
+            if (rem >= rx_buf_.size()) {
+                sock_.read_exact(dst.subspan(out_off));
+                return;
+            }
+            rx_head_ = 0;
+            rx_tail_ = sock_.read_some(rx_buf_);
+            if (rx_tail_ == 0) {
+                throw std::runtime_error("Unexpected EOF from MySQL server.");
+            }
+        }
+    }
     std::vector<std::uint8_t> read_packet() {
         std::array<std::uint8_t, 4> hdr{};
-        sock_.read_exact(hdr);
+        read_buffered(hdr);
         std::size_t len = hdr[0] | (static_cast<std::size_t>(hdr[1]) << 8) | (static_cast<std::size_t>(hdr[2]) << 16);
         std::vector<std::uint8_t> body(len);
-        if (len > 0) sock_.read_exact(body);
+        if (len > 0) read_buffered(body);
         return body;
     }
     void write_packet(std::span<const std::uint8_t> body, std::uint8_t seq) {
@@ -497,6 +539,9 @@ private:
     }
 
     sys::BlockingSocket sock_;
+    std::array<std::uint8_t, 65536> rx_buf_{};
+    std::size_t rx_head_ = 0;
+    std::size_t rx_tail_ = 0;
 };
 
 [[nodiscard]] LegacyDataset read_legacy_mysql(std::string_view url) {
@@ -594,67 +639,225 @@ int cmd_migrate_legacy_ext(std::span<const std::string_view> rest) {
         Uuid owner_id = owner_c->as_uuid();
 
         std::unordered_map<std::int64_t, std::int32_t> cat_map;
-        for (const auto& c : ds.categories) {
-            std::string nm = c.name.substr(0, 128);
-            std::string desc = c.description.substr(0, 500);
-            auto nid = db.scalar_args("INSERT INTO public.category (name, description) VALUES ($1, $2) "
-                "ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name RETURNING id",
-                nm, desc.empty() ? pg::PgParam::null(pg::oid::Text) : pg::PgParam::text(desc))->as_i32();
-            cat_map[c.old_id] = nid;
-            ++imp_cats;
+        cat_map.reserve(ds.categories.size() * 2 + 1);
+        if (!ds.categories.empty()) {
+            std::unordered_map<std::string, std::size_t> name_to_idx;
+            name_to_idx.reserve(ds.categories.size() * 2 + 1);
+            std::vector<std::string> names;
+            std::vector<std::string> descs;
+            std::vector<std::vector<std::int64_t>> old_ids;
+            names.reserve(ds.categories.size());
+            descs.reserve(ds.categories.size());
+            old_ids.reserve(ds.categories.size());
+            for (const auto& c : ds.categories) {
+                std::string nm = c.name.substr(0, 128);
+                std::string desc = c.description.substr(0, 500);
+                auto [it, ins] = name_to_idx.emplace(nm, names.size());
+                if (ins) {
+                    names.push_back(std::move(nm));
+                    descs.push_back(std::move(desc));
+                    old_ids.push_back({c.old_id});
+                } else {
+                    old_ids[it->second].push_back(c.old_id);
+                }
+            }
+            auto crows = db.query_args(
+                "INSERT INTO public.category (name, description) "
+                "SELECT u.n, NULLIF(u.d, '') FROM unnest($1::text[], $2::text[]) AS u(n, d) "
+                "ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name RETURNING name, id",
+                names, descs);
+            for (const auto& r : crows.rows) {
+                const std::string nm = r[0].as_str();
+                const std::int32_t nid = r[1].as_i32();
+                if (auto it = name_to_idx.find(nm); it != name_to_idx.end()) {
+                    for (std::int64_t oid : old_ids[it->second]) cat_map[oid] = nid;
+                }
+            }
+            imp_cats = static_cast<std::int64_t>(ds.categories.size());
         }
-        for (const auto& t : ds.tags) {
-            std::string nm = t.name.substr(0, 128);
-            std::string desc = t.description.substr(0, 500);
-            auto nid = db.scalar_args("INSERT INTO public.tag (name, description) VALUES ($1, $2) "
-                "ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name RETURNING id",
-                nm, desc.empty() ? pg::PgParam::null(pg::oid::Text) : pg::PgParam::text(desc))->as_i32();
-            db.execute_args("INSERT INTO public.tag_url_name (name_key, tag_id) VALUES ($1, $2) ON CONFLICT DO NOTHING",
-                to_lower_ascii(nm), nid);
-            ++imp_tags;
+
+        if (!ds.tags.empty()) {
+            std::unordered_map<std::string, std::size_t> name_to_idx;
+            name_to_idx.reserve(ds.tags.size() * 2 + 1);
+            std::vector<std::string> names;
+            std::vector<std::string> descs;
+            std::vector<std::string> keys;
+            names.reserve(ds.tags.size());
+            descs.reserve(ds.tags.size());
+            keys.reserve(ds.tags.size());
+            for (const auto& t : ds.tags) {
+                std::string nm = t.name.substr(0, 128);
+                std::string desc = t.description.substr(0, 500);
+                auto [it, ins] = name_to_idx.emplace(nm, names.size());
+                if (ins) {
+                    keys.push_back(to_lower_ascii(nm));
+                    names.push_back(std::move(nm));
+                    descs.push_back(std::move(desc));
+                }
+            }
+            db.execute_args(
+                "WITH src AS ("
+                "  SELECT u.n, u.d, u.k FROM unnest($1::text[], $2::text[], $3::text[]) AS u(n, d, k)"
+                "), ins AS ("
+                "  INSERT INTO public.tag (name, description) "
+                "  SELECT n, NULLIF(d, '') FROM src "
+                "  ON CONFLICT (name) DO UPDATE SET name = EXCLUDED.name RETURNING id, name"
+                ") "
+                "INSERT INTO public.tag_url_name (name_key, tag_id) "
+                "SELECT s.k, ins.id FROM ins JOIN src s ON s.n = ins.name ON CONFLICT DO NOTHING",
+                names, descs, keys);
+            imp_tags = static_cast<std::int64_t>(ds.tags.size());
         }
 
         std::unordered_map<std::int64_t, std::int32_t> art_map;
+        art_map.reserve(ds.articles.size() * 2 + 1);
         const std::int64_t now_ms = unix_ms_now();
-        for (const auto& a : ds.articles) {
-            std::string title = a.title.substr(0, 256);
-            std::string body = a.body.empty() ? "\n" : a.body;
-            std::string sum = a.summary.substr(0, 512);
-            auto aid = db.scalar_args("INSERT INTO public.article (owner_id, revision, title, body, published_revision, publication_count, deleted) "
-                "VALUES ($1, 1, $2, $3, $4, $5, false) RETURNING id",
-                owner_id, title, body, a.published ? pg::PgParam::i64(1) : pg::PgParam::null(pg::oid::Int8), a.published ? 1 : 0)->as_i32();
-            db.execute_args("INSERT INTO public.article_revision (article_id, revision, title, body, happened_at, author_summary) "
-                "VALUES ($1, 1, $2, $3, $4, $5)",
-                aid,
-                title,
-                body,
-                pg::PgTimestamptz{now_ms},
-                sum.empty() ? pg::PgParam::null(pg::oid::Text) : pg::PgParam::text(sum));
-            if (auto it = cat_map.find(a.old_category_id); it != cat_map.end()) {
-                db.execute_args("INSERT INTO public.article_revision_category (article_id, revision, category_id) VALUES ($1, 1, $2) ON CONFLICT DO NOTHING",
-                    aid, it->second);
+        constexpr std::size_t kArtBatch = 512;
+        for (std::size_t off = 0; off < ds.articles.size(); off += kArtBatch) {
+            const std::size_t cnt = std::min(kArtBatch, ds.articles.size() - off);
+            std::vector<std::int64_t> b_old_ids;
+            std::vector<std::string> b_titles;
+            std::vector<std::string> b_bodies;
+            std::vector<std::string> b_sums;
+            std::vector<std::int64_t> b_pub_revs;
+            std::vector<std::int32_t> b_pub_cnts;
+            b_old_ids.reserve(cnt);
+            b_titles.reserve(cnt);
+            b_bodies.reserve(cnt);
+            b_sums.reserve(cnt);
+            b_pub_revs.reserve(cnt);
+            b_pub_cnts.reserve(cnt);
+            for (std::size_t i = 0; i < cnt; ++i) {
+                const auto& a = ds.articles[off + i];
+                b_old_ids.push_back(a.old_id);
+                b_titles.push_back(a.title.substr(0, 256));
+                b_bodies.push_back(a.body.empty() ? "\n" : a.body);
+                b_sums.push_back(a.summary.substr(0, 512));
+                b_pub_revs.push_back(a.published ? 1 : 0);
+                b_pub_cnts.push_back(a.published ? 1 : 0);
             }
-            if (a.published) {
-                db.execute_args("INSERT INTO public.article_publication (article_id, revision, publication_no, published_at) VALUES ($1, 1, 1, $2)",
-                    aid, pg::PgTimestamptz{now_ms});
-                db.execute_args("INSERT INTO public.comment_public_write (article_id) VALUES ($1) ON CONFLICT DO NOTHING", aid);
+            auto arows = db.query_args(
+                "WITH src AS ("
+                "  SELECT nextval(pg_get_serial_sequence('public.article', 'id'))::int4 AS id,"
+                "         u.ord, u.title, u.body, u.pub_rev, u.pub_cnt "
+                "  FROM unnest($2::text[], $3::text[], $4::int8[], $5::int4[]) WITH ORDINALITY AS u(title, body, pub_rev, pub_cnt, ord)"
+                "), ins AS ("
+                "  INSERT INTO public.article (id, owner_id, revision, title, body, published_revision, publication_count, deleted) "
+                "  OVERRIDING SYSTEM VALUE "
+                "  SELECT id, $1, 1, title, body, NULLIF(pub_rev, 0), pub_cnt, false FROM src RETURNING id"
+                ") "
+                "SELECT src.ord, src.id FROM src JOIN ins ON ins.id = src.id ORDER BY src.ord ASC",
+                owner_id, b_titles, b_bodies, b_pub_revs, b_pub_cnts);
+
+            std::vector<std::int32_t> b_aids(cnt, 0);
+            std::vector<std::int32_t> cat_aids;
+            std::vector<std::int32_t> cat_cids;
+            std::vector<std::int32_t> pub_aids;
+            cat_aids.reserve(cnt);
+            cat_cids.reserve(cnt);
+            pub_aids.reserve(cnt);
+            for (const auto& r : arows.rows) {
+                const auto idx = static_cast<std::size_t>(r[0].as_i64() - 1);
+                const std::int32_t aid = r[1].as_i32();
+                if (idx < cnt) {
+                    b_aids[idx] = aid;
+                    art_map[b_old_ids[idx]] = aid;
+                    if (auto it = cat_map.find(ds.articles[off + idx].old_category_id); it != cat_map.end()) {
+                        cat_aids.push_back(aid);
+                        cat_cids.push_back(it->second);
+                    }
+                    if (ds.articles[off + idx].published) {
+                        pub_aids.push_back(aid);
+                    }
+                }
             }
-            art_map[a.old_id] = aid;
-            ++imp_arts;
+
+            std::array<pg::PgParam, 5> p_rev = {
+                pg::PgParam::i32_array(b_aids),
+                pg::PgParam::text_array(b_titles),
+                pg::PgParam::text_array(b_bodies),
+                pg::PgParam::timestamptz_ms(now_ms),
+                pg::PgParam::text_array(b_sums),
+            };
+            std::array<pg::PgParam, 2> p_cat = {
+                pg::PgParam::i32_array(cat_aids),
+                pg::PgParam::i32_array(cat_cids),
+            };
+            std::array<pg::PgParam, 2> p_pub = {
+                pg::PgParam::i32_array(pub_aids),
+                pg::PgParam::timestamptz_ms(now_ms),
+            };
+            std::array<pg::PgParam, 1> p_cpw = {
+                pg::PgParam::i32_array(pub_aids),
+            };
+            std::vector<pg::PgPipelineItem> pipe;
+            pipe.reserve(4);
+            pipe.push_back({
+                "INSERT INTO public.article_revision (article_id, revision, title, body, happened_at, author_summary) "
+                "SELECT u.aid, 1, u.title, u.body, $4, NULLIF(u.sum, '') "
+                "FROM unnest($1::int4[], $2::text[], $3::text[], $5::text[]) AS u(aid, title, body, sum)",
+                p_rev, {}, true
+            });
+            if (!cat_aids.empty()) {
+                pipe.push_back({
+                    "INSERT INTO public.article_revision_category (article_id, revision, category_id) "
+                    "SELECT u.aid, 1, u.cid FROM unnest($1::int4[], $2::int4[]) AS u(aid, cid) ON CONFLICT DO NOTHING",
+                    p_cat, {}, true
+                });
+            }
+            if (!pub_aids.empty()) {
+                pipe.push_back({
+                    "INSERT INTO public.article_publication (article_id, revision, publication_no, published_at) "
+                    "SELECT aid, 1, 1, $2 FROM unnest($1::int4[]) AS aid",
+                    p_pub, {}, true
+                });
+                pipe.push_back({
+                    "INSERT INTO public.comment_public_write (article_id) "
+                    "SELECT aid FROM unnest($1::int4[]) AS aid ON CONFLICT DO NOTHING",
+                    p_cpw, {}, true
+                });
+            }
+            db.execute_pipeline_discard(pipe);
+            imp_arts += static_cast<std::int64_t>(cnt);
         }
 
+        constexpr std::size_t kCommentBatch = 2000;
+        std::vector<std::int32_t> c_aids;
+        std::vector<std::int32_t> c_mstats;
+        std::vector<std::string> c_bodies;
+        std::vector<std::string> c_dns;
+        c_aids.reserve(kCommentBatch);
+        c_mstats.reserve(kCommentBatch);
+        c_bodies.reserve(kCommentBatch);
+        c_dns.reserve(kCommentBatch);
+        auto flush_comments = [&]() {
+            if (c_aids.empty()) return;
+            db.execute_args(
+                "INSERT INTO public.comment (article_id, id, parent_id, root_id, parent_depth, reply_to_id, depth, "
+                "moderation_status, deleted, body, author_mode, display_name, display_language, created_at) "
+                "SELECT t.aid, t.cid, NULL, t.cid, NULL, NULL, 0, t.mstat, false, t.body, 4, t.dn, 'zh-CN', $5 "
+                "FROM ("
+                "  SELECT aid, nextval(pg_get_serial_sequence('public.comment', 'id')) AS cid, "
+                "         mstat::smallint AS mstat, body, dn "
+                "  FROM unnest($1::int4[], $2::int4[], $3::text[], $4::text[]) AS u(aid, mstat, body, dn)"
+                ") t",
+                c_aids, c_mstats, c_bodies, c_dns, pg::PgTimestamptz{now_ms});
+            imp_comms += static_cast<std::int64_t>(c_aids.size());
+            c_aids.clear();
+            c_mstats.clear();
+            c_bodies.clear();
+            c_dns.clear();
+        };
         for (const auto& cm : ds.comments) {
             auto it = art_map.find(cm.old_article_id);
             if (it == art_map.end()) continue;
-            std::string body = cm.body.substr(0, 12000);
-            std::string dn = cm.display_name.empty() ? "LegacyReader" : cm.display_name.substr(0, 128);
-            db.execute_args("INSERT INTO public.comment (article_id, id, parent_id, root_id, parent_depth, reply_to_id, depth, "
-                "moderation_status, deleted, body, author_mode, display_name, display_language, created_at) "
-                "SELECT $1, cid, NULL, cid, NULL, NULL, 0, $2, false, $3, 4, $4, 'zh-CN', $5 "
-                "FROM (SELECT nextval(pg_get_serial_sequence('public.comment', 'id')) AS cid) s",
-                it->second, static_cast<std::int16_t>(cm.approved ? 1 : 0), body, dn, pg::PgTimestamptz{now_ms});
-            ++imp_comms;
+            c_aids.push_back(it->second);
+            c_mstats.push_back(cm.approved ? 1 : 0);
+            c_bodies.push_back(cm.body.substr(0, 12000));
+            c_dns.push_back(cm.display_name.empty() ? "LegacyReader" : cm.display_name.substr(0, 128));
+            if (c_aids.size() >= kCommentBatch) flush_comments();
         }
+        flush_comments();
         tx.commit();
     }
 

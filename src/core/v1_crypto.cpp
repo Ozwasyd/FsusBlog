@@ -1645,6 +1645,8 @@ struct CachedOddMont {
             case 16: mont_mul_fixed<16>(out, a, b, mod.data(), inv); break;
 #endif
             case 32: mont_mul_fixed<32>(out, a, b, mod.data(), inv); break;
+            case 48: mont_mul_fixed<48>(out, a, b, mod.data(), inv); break;
+            case 64: mont_mul_fixed<64>(out, a, b, mod.data(), inv); break;
             default: mont_mul_dyn(out, a, b, mod.data(), inv, n); break;
         }
     }
@@ -1660,6 +1662,8 @@ struct CachedOddMont {
             case 16: mont_sqr_fixed<16>(out, a, mod.data(), inv); break;
 #endif
             case 32: mont_sqr_fixed<32>(out, a, mod.data(), inv); break;
+            case 48: mont_sqr_fixed<48>(out, a, mod.data(), inv); break;
+            case 64: mont_sqr_fixed<64>(out, a, mod.data(), inv); break;
             default: mont_sqr_dyn(out, a, mod.data(), inv, n); break;
         }
     }

@@ -40,7 +40,7 @@ extern "C" void fsus_shake128_x1_nblocks_arm64(
     const std::uint8_t rho[32], std::uint16_t ij,
     std::uint8_t* out, std::uint64_t state_out[25], std::uint32_t nblocks) noexcept;
 #endif
-#if defined(__x86_64__) && defined(__AVX2__)
+#if defined(__x86_64__)
 extern "C" void fsus_keccak_f1600_x4_avx2(std::uint64_t state_x4[100]) noexcept;
 extern "C" void fsus_mlkem_ntt_avx2(std::int16_t a[256], const std::int16_t* zetas, const std::int16_t* zetas_qinv) noexcept;
 extern "C" void fsus_mlkem_invntt_avx2(std::int16_t a[256], const std::int16_t* inv_zetas, const std::int16_t* inv_zetas_qinv) noexcept;
@@ -136,6 +136,20 @@ constexpr std::array<int, 24> kKeccakPi = {
 }
 #endif
 
+#if defined(__x86_64__)
+[[nodiscard]] inline bool x86_has_avx2() noexcept {
+#if defined(__AVX2__)
+    return true;
+#else
+    static const bool ok = []() noexcept -> bool {
+        __builtin_cpu_init();
+        return __builtin_cpu_supports("avx2") != 0;
+    }();
+    return ok;
+#endif
+}
+#endif
+
 } // namespace
 
 void keccak_f1600(std::uint64_t state[25]) noexcept {
@@ -152,9 +166,11 @@ void keccak_f1600(std::uint64_t state[25]) noexcept {
 }
 
 void keccak_f1600_x4(std::uint64_t state_x4[100]) noexcept {
-#if defined(__x86_64__) && defined(__AVX2__)
-    fsus_keccak_f1600_x4_avx2(state_x4);
-    return;
+#if defined(__x86_64__)
+    if (x86_has_avx2()) [[likely]] {
+        fsus_keccak_f1600_x4_avx2(state_x4);
+        return;
+    }
 #elif defined(__aarch64__)
 #if !defined(__ARM_FEATURE_SHA3)
     if (arm64_has_sha3())
@@ -687,13 +703,17 @@ void kem_polyvec_dot3(KemPoly& r, const KemPoly a[3], const KemPoly b[3]) noexce
         reinterpret_cast<const std::int16_t(*)[256]>(a),
         reinterpret_cast<const std::int16_t(*)[256]>(b),
         kKemTbl.bm_zetas.data());
-#elif defined(__x86_64__) && defined(__AVX2__)
-    fsus_mlkem_polyvec_dot3_avx2(
-        r.c,
-        reinterpret_cast<const std::int16_t(*)[256]>(a),
-        reinterpret_cast<const std::int16_t(*)[256]>(b),
-        kKemTbl.bm_zetas.data());
 #else
+#if defined(__x86_64__)
+    if (x86_has_avx2()) [[likely]] {
+        fsus_mlkem_polyvec_dot3_avx2(
+            r.c,
+            reinterpret_cast<const std::int16_t(*)[256]>(a),
+            reinterpret_cast<const std::int16_t(*)[256]>(b),
+            kKemTbl.bm_zetas.data());
+        return;
+    }
+#endif
     for (int i = 0; i < 128; ++i) {
         std::int32_t s0 = 0, s1 = 0, sx = 0;
         for (int k = 0; k < 3; ++k) {
@@ -715,9 +735,13 @@ void kem_polyvec_dot3(KemPoly& r, const KemPoly a[3], const KemPoly b[3]) noexce
 void kem_poly_ntt(KemPoly& p) noexcept {
 #if defined(__aarch64__)
     fsus_mlkem_ntt_arm64(p.c, kKemTbl.zetas.data(), kKemTbl.zetas_qinv.data());
-#elif defined(__x86_64__) && defined(__AVX2__)
-    fsus_mlkem_ntt_avx2(p.c, kKemTbl.zetas.data(), kKemTbl.zetas_qinv.data());
 #else
+#if defined(__x86_64__)
+    if (x86_has_avx2()) [[likely]] {
+        fsus_mlkem_ntt_avx2(p.c, kKemTbl.zetas.data(), kKemTbl.zetas_qinv.data());
+        return;
+    }
+#endif
     std::size_t k = 1;
     for (std::size_t len = 128; len >= 2; len >>= 1) {
         for (std::size_t start = 0; start < 256; start += 2 * len) {
@@ -736,9 +760,13 @@ void kem_poly_ntt(KemPoly& p) noexcept {
 void kem_poly_invntt(KemPoly& p) noexcept {
 #if defined(__aarch64__)
     fsus_mlkem_invntt_arm64(p.c, kKemTbl.inv_zetas.data(), kKemTbl.inv_zetas_qinv.data());
-#elif defined(__x86_64__) && defined(__AVX2__)
-    fsus_mlkem_invntt_avx2(p.c, kKemTbl.inv_zetas.data(), kKemTbl.inv_zetas_qinv.data());
 #else
+#if defined(__x86_64__)
+    if (x86_has_avx2()) [[likely]] {
+        fsus_mlkem_invntt_avx2(p.c, kKemTbl.inv_zetas.data(), kKemTbl.inv_zetas_qinv.data());
+        return;
+    }
+#endif
     std::size_t k = 127;
     for (std::size_t len = 2; len <= 128; len <<= 1) {
         for (std::size_t start = 0; start < 256; start += 2 * len) {
@@ -757,9 +785,13 @@ void kem_poly_invntt(KemPoly& p) noexcept {
 [[maybe_unused]] void kem_poly_basemul_acc(KemPoly& r, const KemPoly& a, const KemPoly& b, bool acc) noexcept {
 #if defined(__aarch64__)
     fsus_mlkem_basemul_acc_arm64(r.c, a.c, b.c, kKemTbl.bm_zetas.data(), kKemTbl.bm_zetas_qinv.data(), acc ? 1 : 0);
-#elif defined(__x86_64__) && defined(__AVX2__)
-    fsus_mlkem_basemul_acc_avx2(r.c, a.c, b.c, kKemTbl.bm_zetas.data(), kKemTbl.bm_zetas_qinv.data(), acc ? 1 : 0);
 #else
+#if defined(__x86_64__)
+    if (x86_has_avx2()) [[likely]] {
+        fsus_mlkem_basemul_acc_avx2(r.c, a.c, b.c, kKemTbl.bm_zetas.data(), kKemTbl.bm_zetas_qinv.data(), acc ? 1 : 0);
+        return;
+    }
+#endif
     for (std::size_t i = 0; i < 128; ++i) {
         const std::int16_t a0 = a.c[2 * i], a1 = a.c[2 * i + 1];
         const std::int16_t b0 = b.c[2 * i], b1 = b.c[2 * i + 1];

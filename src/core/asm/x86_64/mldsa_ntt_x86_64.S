@@ -2,7 +2,7 @@
 // Uses 8-wide AVX2 32x32->64 signed Montgomery reduction (vpmuldq / vpsubq / vpblendd).
 // System V AMD64 ABI; strictly constant-time (zero secret-dependent branches or memory accesses).
 
-#if defined(__x86_64__) && defined(__AVX2__)
+#if defined(__x86_64__)
 
 #if defined(__APPLE__)
 #define SYM(name) _##name
@@ -421,7 +421,7 @@ L_dsa_q:
 L_dsa_qinv:
     .long 58728449
 
-#endif // __x86_64__ && __AVX2__
+#endif // __x86_64__
 
 #if defined(__linux__) && defined(__ELF__)
     .section .note.GNU-stack,"",@progbits

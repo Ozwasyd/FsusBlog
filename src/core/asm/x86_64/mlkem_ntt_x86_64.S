@@ -2,7 +2,7 @@
 // Uses 4-instruction 16-wide signed Montgomery multiply (vpmullw / vpmulhw / vpmulhw / vpsubw).
 // System V AMD64 ABI; strictly constant-time (zero secret-dependent branches or memory accesses).
 
-#if defined(__x86_64__) && defined(__AVX2__)
+#if defined(__x86_64__)
 
 #if defined(__APPLE__)
 #define SYM(name) _##name
@@ -584,7 +584,7 @@ L_kem_deint_shuf:
     .byte 0,1, 4,5, 8,9, 12,13, 2,3, 6,7, 10,11, 14,15
     .byte 0,1, 4,5, 8,9, 12,13, 2,3, 6,7, 10,11, 14,15
 
-#endif // __x86_64__ && __AVX2__
+#endif // __x86_64__
 
 #if defined(__linux__) && defined(__ELF__)
     .section .note.GNU-stack,"",@progbits
