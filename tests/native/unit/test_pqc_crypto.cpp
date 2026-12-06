@@ -960,6 +960,106 @@ void test_phase31_pqc_asm_and_stitched_siv() {
     std::cout << "  [PASS] Phase 31 PQC Lazy-Dot ASM, NEON Codecs & Stitched AES-256-GCM-SIV\n";
 }
 
+void test_phase38_slh_kem_dsa_parity() {
+    // 1. SLH-DSA-192s: cold Layer-6 fill vs warm Layer-6 cache hit determinism & cross-key cache invalidation!
+    {
+        std::array<std::uint8_t, 24> s1{}, s2{}, s3{}, opt{};
+        s1.fill(0x11u); s2.fill(0x22u); s3.fill(0x33u); opt.fill(0x44u);
+        const auto kp1 = pqc::slh_dsa_shake_192s_keygen_internal(s1, s2, s3);
+
+        std::array<std::uint8_t, 24> s1b{}, s2b{}, s3b{};
+        s1b.fill(0x55u); s2b.fill(0x66u); s3b.fill(0x77u);
+        const auto kp2 = pqc::slh_dsa_shake_192s_keygen_internal(s1b, s2b, s3b);
+
+        // Now Layer-6 cache holds kp2; signing with kp1 misses cache and fills kp1,
+        // second sign with kp1 hits cache — BOTH signatures MUST be bit-for-bit identical!
+        const auto msg = as_bytes("phase38-slh-layer6-cache-determinism");
+        std::vector<std::uint8_t> sig_cold(pqc::kSlhDsa192sSigBytes);
+        std::vector<std::uint8_t> sig_warm(pqc::kSlhDsa192sSigBytes);
+        require(pqc::slh_dsa_shake_192s_sign_internal(
+                    kp1.sk.cspan(), msg, {}, opt,
+                    std::span<std::uint8_t, pqc::kSlhDsa192sSigBytes>(sig_cold.data(), sig_cold.size()), true),
+                "SLH-DSA-192s cold sign succeeds");
+        require(pqc::slh_dsa_shake_192s_sign_internal(
+                    kp1.sk.cspan(), msg, {}, opt,
+                    std::span<std::uint8_t, pqc::kSlhDsa192sSigBytes>(sig_warm.data(), sig_warm.size()), true),
+                "SLH-DSA-192s warm cached-Layer-6 sign succeeds");
+        require(sig_cold == sig_warm, "SLH-DSA-192s cold and Layer-6-cached signatures are bit-identical");
+        require(pqc::slh_dsa_shake_192s_verify(
+                    kp1.pk, msg,
+                    std::span<const std::uint8_t, pqc::kSlhDsa192sSigBytes>(sig_warm.data(), sig_warm.size()), {}, true),
+                "SLH-DSA-192s fused in-register verify accepts valid signature");
+
+        // Signing with kp2 after kp1 MUST invalidate cache and verify against kp2.pk!
+        std::vector<std::uint8_t> sig_k2(pqc::kSlhDsa192sSigBytes);
+        require(pqc::slh_dsa_shake_192s_sign_internal(
+                    kp2.sk.cspan(), msg, {}, opt,
+                    std::span<std::uint8_t, pqc::kSlhDsa192sSigBytes>(sig_k2.data(), sig_k2.size()), true),
+                "SLH-DSA-192s cross-key sign invalidates Layer-6 cache cleanly");
+        require(pqc::slh_dsa_shake_192s_verify(
+                    kp2.pk, msg,
+                    std::span<const std::uint8_t, pqc::kSlhDsa192sSigBytes>(sig_k2.data(), sig_k2.size()), {}, true),
+                "SLH-DSA-192s verifies cross-key signature");
+        require(!pqc::slh_dsa_shake_192s_verify(
+                    kp1.pk, msg,
+                    std::span<const std::uint8_t, pqc::kSlhDsa192sSigBytes>(sig_k2.data(), sig_k2.size()), {}, true),
+                "SLH-DSA-192s rejects mismatched public key");
+    }
+
+    // 2. ML-KEM-768 2-way Decaps (H(ek) + J(z||ct)) implicit rejection & tampered-ek fail-closed check
+    {
+        std::array<std::uint8_t, 32> d{}, z{}, m{};
+        d.fill(0x91u); z.fill(0xA2u); m.fill(0xB3u);
+        auto kp = pqc::ml_kem_768_keygen_internal(d, z);
+        auto enc = pqc::ml_kem_768_encaps_internal(kp.ek, m);
+        require(enc.has_value(), "ML-KEM-768 fused validate+decode encaps succeeds");
+
+        std::array<std::uint8_t, pqc::kMlKem768SsBytes> ss_ok{}, ss_bad_ct{};
+        require(pqc::ml_kem_768_decaps_internal(kp.dk.cspan(), enc->ct, ss_ok) &&
+                sec::ct_equal(enc->ss.cspan(), ss_ok),
+                "ML-KEM-768 2-way batched Decaps matches Encaps shared secret");
+
+        auto bad_ct = enc->ct;
+        bad_ct[512] ^= 0x80u;
+        require(pqc::ml_kem_768_decaps_internal(kp.dk.cspan(), bad_ct, ss_bad_ct),
+                "ML-KEM-768 tampered ct triggers implicit rejection");
+        std::vector<std::uint8_t> zct(32 + bad_ct.size());
+        std::memcpy(zct.data(), z.data(), 32);
+        std::memcpy(zct.data() + 32, bad_ct.data(), bad_ct.size());
+        std::array<std::uint8_t, 32> expected_kbar{};
+        pqc::shake256(zct, expected_kbar);
+        require(sec::ct_equal(ss_bad_ct, expected_kbar),
+                "ML-KEM-768 2-way batched J(z||ct) matches reference SHAKE256(z||ct) bit-exact");
+
+        std::array<std::uint8_t, pqc::kMlKem768DkBytes> bad_dk{};
+        std::memcpy(bad_dk.data(), kp.dk.data(), bad_dk.size());
+        bad_dk[1152] ^= 0x01u; // corrupt embedded ek -> H(ek) mismatch!
+        std::array<std::uint8_t, pqc::kMlKem768SsBytes> ss_bad_dk{};
+        require(!pqc::ml_kem_768_decaps_internal(bad_dk, enc->ct, ss_bad_dk),
+                "ML-KEM-768 Decaps fails closed on corrupted embedded ek");
+    }
+
+    // 3. ML-DSA-65 speculative y[4]+y_next[0] pairing, verify_after_sign & short/long mu paths
+    {
+        std::array<std::uint8_t, pqc::kMlDsa65SeedBytes> seed{};
+        seed.fill(0x7Du);
+        pqc::MlDsa65SigningContext sctx;
+        require(sctx.init_from_seed(seed), "ML-DSA-65 signing ctx init");
+        pqc::MlDsa65VerifyContext vctx;
+        require(vctx.init_from_pk(sctx.public_key()), "ML-DSA-65 verify ctx init");
+
+        for (const std::size_t mlen : {std::size_t{0}, std::size_t{63}, std::size_t{384}, std::size_t{1024}}) {
+            std::vector<std::uint8_t> msg(mlen, 0x5Au);
+            std::array<std::uint8_t, pqc::kMlDsa65SigBytes> sig{};
+            require(sctx.sign_hedged(msg, sig, as_bytes("ctx:p38"), true),
+                    "ML-DSA-65 sign_hedged(verify_after_sign=true) succeeds across short/long messages");
+            require(vctx.verify(msg, sig, as_bytes("ctx:p38"), true),
+                    "ML-DSA-65 verify succeeds with contiguous ch_buf and mu");
+        }
+    }
+    std::cout << "  [PASS] Phase 38 SLH-DSA Unified LPT/Layer6-Cache, ML-KEM 2-Way Decaps & ML-DSA Speculative ExpandMask\n";
+}
+
 const fsus::test::Registrar reg_pqc_post{"pqc", "post_and_acvp_kats", fsus::test::Tier::Fast, test_pqc_post_and_acvp_kats};
 const fsus::test::Registrar reg_pqc_life{"pqc", "mlkem768_mldsa65_slhdsa_lifecycle", fsus::test::Tier::Fast, test_pqc_mlkem768_and_mldsa65_lifecycle};
 const fsus::test::Registrar reg_pqc_sec{"pqc", "secure_mem_drbg_envelope_v3", fsus::test::Tier::Fast, test_pqc_secure_mem_drbg_and_envelope_v3};
@@ -969,5 +1069,6 @@ const fsus::test::Registrar reg_pqc_tls{"pqc", "tls13_tcp_and_x509", fsus::test:
 const fsus::test::Registrar reg_pqc_webauthn{"pqc", "webauthn_cose_mldsa65", fsus::test::Tier::Fast, test_pqc_webauthn_cose_mldsa65};
 const fsus::test::Registrar reg_pqc_p30{"pqc", "phase30_flat_lru_and_key_zeroization", fsus::test::Tier::Fast, test_phase30_flat_lru_and_key_zeroization};
 const fsus::test::Registrar reg_pqc_p31{"pqc", "phase31_pqc_asm_and_stitched_siv", fsus::test::Tier::Fast, test_phase31_pqc_asm_and_stitched_siv};
+const fsus::test::Registrar reg_pqc_p38{"pqc", "phase38_slh_kem_dsa_parity", fsus::test::Tier::Fast, test_phase38_slh_kem_dsa_parity};
 
 } // namespace

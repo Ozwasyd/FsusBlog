@@ -244,7 +244,11 @@ public:
             active_ctx_ = ctx;
             active_count_ = count;
             active_helpers_ = active_helpers;
-            active_chunk_ = std::clamp<std::size_t>(count / ((active_helpers + 1) * 8), 1, 16);
+            // Use chunk=1 for heavy/medium batches (<= 256 items, e.g. SLH-DSA subtrees) so slower
+            // Efficiency cores on heterogeneous CPUs never stall the tail with multi-item chunks.
+            active_chunk_ = (count <= 256)
+                ? 1
+                : std::clamp<std::size_t>(count / ((active_helpers + 1) * 16), 1, 16);
             next_idx_.store(0, std::memory_order_relaxed);
             remaining_helpers_.store(active_helpers, std::memory_order_relaxed);
             errors_.fill(nullptr);
@@ -283,7 +287,11 @@ private:
 
     void worker_loop(std::size_t wid) noexcept {
         g_in_cpu_batch_worker = true;
-        set_thread_worker_priority();
+#if defined(__APPLE__)
+        // Synchronous CPU batch helpers must run on Performance cores alongside the caller,
+        // not QOS_CLASS_UTILITY (which pins helper threads onto slower Efficiency cores).
+        (void)::pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+#endif
         std::uint64_t my_gen = 0;
         for (;;) {
             void (*thunk)(void*, std::size_t) = nullptr;
