@@ -410,8 +410,8 @@ inline void blake2_p16_scalar(std::uint64_t* v[16]) noexcept {
 __attribute__((target("avx2")))
 void argon2_g_into_avx2(Argon2Block& dst, const Argon2Block& x, const Argon2Block& y, bool xor_dst) noexcept {
     // 256-bit AVX2 fused 2-pass BlaMka: 4x u64 per YMM register (2x width, 50% memory traffic!)
-    alignas(32) Argon2Block r;
-    alignas(32) Argon2Block z;
+    Argon2Block r;
+    Argon2Block z;
     const __m256i rot24 = _mm256_set_epi8(
         10, 9, 8, 15, 14, 13, 12, 11, 2, 1, 0, 7, 6, 5, 4, 3,
         10, 9, 8, 15, 14, 13, 12, 11, 2, 1, 0, 7, 6, 5, 4, 3);
