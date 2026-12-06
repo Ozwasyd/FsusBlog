@@ -60,7 +60,7 @@ public:
     static constexpr std::uint32_t MaxConnRecvWindow = 8 * 1024 * 1024;
     static constexpr std::size_t MaxAdaptiveDataFrame = 64 * 1024;
     static constexpr std::size_t MaxBurstFileReadWindow = 256 * 1024;
-    static constexpr std::size_t InlineCopyDataLimit = 8192;
+    static constexpr std::size_t InlineCopyDataLimit = 16384;
 
     Connection() = default;
     explicit Connection(Config cfg) noexcept;

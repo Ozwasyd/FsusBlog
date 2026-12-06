@@ -860,23 +860,29 @@ void test_tiered_caches_and_projections() {
     check(saw_render_failure && !cold.try_get_nonblocking(44, Format::Html),
           "Cold render failure reaches its caller without caching a result");
 
-    server::ColdArticleCache tiny(1024 * 1024); // 64 KiB per shard
+    constexpr int shard_step = static_cast<int>(server::ColdArticleCache::NumShards);
+    server::ColdArticleCache tiny(server::ColdArticleCache::NumShards * 64 * 1024); // 64 KiB per shard
     auto render_sized = [](std::size_t bytes) {
         auto result = std::make_shared<server::PublishedArticleArtifact>();
         result->page_html.resize(bytes);
         return result;
     };
-    auto first = tiny.get_or_render(44, Format::Html, [&] { return render_sized(20 * 1024); });
-    (void)tiny.get_or_render(60, Format::Html, [&] { return render_sized(20 * 1024); });
-    auto pinned = tiny.get_or_render(76, Format::Html, [&] { return render_sized(20 * 1024); });
-    auto uncached = tiny.get_or_render(92, Format::Html, [&] { return render_sized(64 * 1024); });
-    check(uncached && !tiny.try_get_nonblocking(92, Format::Html) &&
-          tiny.try_get_nonblocking(44, Format::Html) == first,
+    const int id0 = 44;
+    const int id1 = id0 + shard_step;
+    const int id2 = id0 + 2 * shard_step;
+    const int id3 = id0 + 3 * shard_step;
+    const int id4 = id0 + 4 * shard_step;
+    auto first = tiny.get_or_render(id0, Format::Html, [&] { return render_sized(20 * 1024); });
+    (void)tiny.get_or_render(id1, Format::Html, [&] { return render_sized(20 * 1024); });
+    auto pinned = tiny.get_or_render(id2, Format::Html, [&] { return render_sized(20 * 1024); });
+    auto uncached = tiny.get_or_render(id3, Format::Html, [&] { return render_sized(64 * 1024); });
+    check(uncached && !tiny.try_get_nonblocking(id3, Format::Html) &&
+          tiny.try_get_nonblocking(id0, Format::Html) == first,
           "Oversized cold render is served without clearing the shard");
-    auto newest = tiny.get_or_render(108, Format::Html, [&] { return render_sized(40 * 1024); });
-    check(newest && tiny.try_get_nonblocking(108, Format::Html) == newest &&
-          !tiny.try_get_nonblocking(44, Format::Html) && !tiny.try_get_nonblocking(60, Format::Html) &&
-          tiny.try_get_nonblocking(76, Format::Html) == pinned && first->page_html.size() == 20 * 1024,
+    auto newest = tiny.get_or_render(id4, Format::Html, [&] { return render_sized(40 * 1024); });
+    check(newest && tiny.try_get_nonblocking(id4, Format::Html) == newest &&
+          !tiny.try_get_nonblocking(id0, Format::Html) && !tiny.try_get_nonblocking(id1, Format::Html) &&
+          tiny.try_get_nonblocking(id2, Format::Html) == pinned && first->page_html.size() == 20 * 1024,
           "Cold eviction honors the shard byte cap while existing response owners retain their buffers");
 
     const auto retried = cold.get_or_render(44, Format::Html, [&] { return render_sized(4); });

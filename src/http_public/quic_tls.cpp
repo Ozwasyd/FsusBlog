@@ -549,20 +549,16 @@ bool Tls13QuicServer::handle_client_hello(
     transcript_.update(ee_msg);
     out.handshake_crypto.insert(out.handshake_crypto.end(), ee_msg.begin(), ee_msg.end());
 
-    // 4. Build Certificate
-    std::vector<std::uint8_t> cert_entries;
-    for (const auto& der : cfg_.identity->cert_chain_der) {
-        push_u24(cert_entries, der.size());
-        cert_entries.insert(cert_entries.end(), der.begin(), der.end());
-        push_u16(cert_entries, 0); // Empty per-certificate extensions
+    // 4. Build Certificate (zero-alloc reuse of pre-serialized RFC 8446 Certificate message)
+    if (!cfg_.identity->tls13_cert_handshake_msg.empty()) [[likely]] {
+        const auto& cert_msg = cfg_.identity->tls13_cert_handshake_msg;
+        transcript_.update(cert_msg);
+        out.handshake_crypto.insert(out.handshake_crypto.end(), cert_msg.begin(), cert_msg.end());
+    } else {
+        auto cert_msg = crypto::encode_tls13_certificate_message(cfg_.identity->cert_chain_der);
+        transcript_.update(cert_msg);
+        out.handshake_crypto.insert(out.handshake_crypto.end(), cert_msg.begin(), cert_msg.end());
     }
-    std::vector<std::uint8_t> cert_body;
-    cert_body.push_back(0x00u); // Empty certificate_request_context
-    push_u24(cert_body, cert_entries.size());
-    cert_body.insert(cert_body.end(), cert_entries.begin(), cert_entries.end());
-    auto cert_msg = wrap_hs_msg(kHsCertificate, cert_body);
-    transcript_.update(cert_msg);
-    out.handshake_crypto.insert(out.handshake_crypto.end(), cert_msg.begin(), cert_msg.end());
 
     // 5. Build CertificateVerify (RFC 8446 §4.4.3 — supports ML-DSA-65, Ed25519, and ECDSA P-256)
     std::array<std::uint8_t, 48> th_cert{};

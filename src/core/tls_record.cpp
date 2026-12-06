@@ -1201,19 +1201,15 @@ bool Tls13TcpServer::handle_client_hello(
     flight.insert(flight.end(), ee_msg.begin(), ee_msg.end());
 
     if (!resumed_psk_) {
-        std::vector<std::uint8_t> cert_entries;
-        for (const auto& der : cfg_.identity->cert_chain_der) {
-            push_u24(cert_entries, der.size());
-            cert_entries.insert(cert_entries.end(), der.begin(), der.end());
-            push_u16(cert_entries, 0);
+        if (!cfg_.identity->tls13_cert_handshake_msg.empty()) [[likely]] {
+            const auto& cert_msg = cfg_.identity->tls13_cert_handshake_msg;
+            transcript_.update(cert_msg);
+            flight.insert(flight.end(), cert_msg.begin(), cert_msg.end());
+        } else {
+            auto cert_msg = crypto::encode_tls13_certificate_message(cfg_.identity->cert_chain_der);
+            transcript_.update(cert_msg);
+            flight.insert(flight.end(), cert_msg.begin(), cert_msg.end());
         }
-        std::vector<std::uint8_t> cert_body;
-        cert_body.push_back(0x00u);
-        push_u24(cert_body, cert_entries.size());
-        cert_body.insert(cert_body.end(), cert_entries.begin(), cert_entries.end());
-        auto cert_msg = wrap_hs_msg(kHsCertificate, cert_body);
-        transcript_.update(cert_msg);
-        flight.insert(flight.end(), cert_msg.begin(), cert_msg.end());
 
         std::array<std::uint8_t, 48> th_cert{};
         compute_transcript_hash(std::span(th_cert).first(hash_len_));

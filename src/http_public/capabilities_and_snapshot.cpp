@@ -1347,7 +1347,7 @@ SiteCapabilities SiteCapabilities::from_environment() {
 }
 
 // =============================================================================
-// ColdArticleCache (16-Shard Wait-Free Reactor Probe + WorkPool SingleFlight)
+// ColdArticleCache (64-Shard FastParkingMutex Reactor Probe + WorkPool SingleFlight)
 // =============================================================================
 ColdArticleCache::ColdArticleCache(std::size_t max_bytes)
     : max_bytes_per_shard_(std::max<std::size_t>(64 * 1024, max_bytes / NumShards)) {}
@@ -1357,8 +1357,8 @@ std::shared_ptr<const PublishedArticleArtifact> ColdArticleCache::try_get_nonblo
     const auto key = (static_cast<std::uint64_t>(static_cast<std::uint32_t>(article_id)) << 1) |
         static_cast<std::uint8_t>(format);
     Shard& sh = shards_[static_cast<std::size_t>(static_cast<std::uint32_t>(article_id) * 2654435761u) & (NumShards - 1)];
-    std::unique_lock lk(sh.mu, std::try_to_lock);
-    if (!lk.owns_lock()) return nullptr; // Never wait on reactor thread!
+    if (!sh.mu.try_lock()) return nullptr; // Never wait on reactor thread!
+    std::unique_lock lk(sh.mu, std::adopt_lock);
     auto it = sh.index.find(key);
     if (it == sh.index.end()) return nullptr;
     return it->second->art;
@@ -1375,7 +1375,9 @@ std::shared_ptr<const PublishedArticleArtifact> ColdArticleCache::get_or_render(
     {
         std::lock_guard lk(sh.mu);
         if (auto it = sh.index.find(key); it != sh.index.end()) {
-            sh.lru.splice(sh.lru.begin(), sh.lru, it->second);
+            if (it->second != sh.lru.begin()) {
+                sh.lru.splice(sh.lru.begin(), sh.lru, it->second);
+            }
             return it->second->art;
         }
         auto pit = sh.pending.find(key);
@@ -3382,11 +3384,23 @@ std::size_t SiteTrafficAggregator::register_region(std::string_view region) noex
 
 void SiteTrafficAggregator::record_hit_indexed(std::size_t region_idx) noexcept {
     if (region_idx >= MaxRegions) return;
-    const std::int64_t utc_day = std::chrono::floor<std::chrono::days>(
-        std::chrono::system_clock::now()).time_since_epoch().count();
+    // Cache UTC day per thread for 1 second (steady_clock / monotonic_ns) to eliminate
+    // system_clock::now() + floor<days> overhead on every public HTML hit.
+    thread_local std::int64_t cached_day = 0;
+    thread_local std::int64_t cached_until_ns = 0;
+    const std::int64_t now_mono = monotonic_ns();
+    std::int64_t utc_day = cached_day;
+    if (now_mono >= cached_until_ns || utc_day == 0) [[unlikely]] {
+        utc_day = std::chrono::floor<std::chrono::days>(
+            std::chrono::system_clock::now()).time_since_epoch().count();
+        cached_day = utc_day;
+        cached_until_ns = now_mono + 1'000'000'000LL;
+    }
     const std::size_t parity = static_cast<std::size_t>(utc_day & 1);
     DayCounter& cell = (*stripes_)[thread_stripe()].by_parity[parity][region_idx];
-    cell.day.store(utc_day, std::memory_order_relaxed);
+    if (cell.day.load(std::memory_order_relaxed) != utc_day) [[unlikely]] {
+        cell.day.store(utc_day, std::memory_order_relaxed);
+    }
     cell.count.fetch_add(1, std::memory_order_release);
 }
 
