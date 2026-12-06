@@ -41,7 +41,23 @@ struct ExtractedSearchDocument {
     std::vector<std::string> code_blocks;
 };
 
+struct TextSpan {
+    std::uint32_t offset = 0;
+    std::uint32_t length = 0;
+};
+
+struct ExtractedSearchSpans {
+    std::string body_text;
+    std::vector<TextSpan> heading_spans;
+    std::vector<TextSpan> code_block_spans;
+
+    [[nodiscard]] std::string_view slice(TextSpan s) const noexcept {
+        return std::string_view(body_text).substr(s.offset, s.length);
+    }
+};
+
 [[nodiscard]] ExtractedSearchDocument extract_for_search(std::string_view markdown);
+[[nodiscard]] ExtractedSearchSpans extract_for_search_spans(std::string_view markdown);
 [[nodiscard]] std::string extract_summary(std::string_view markdown);
 
 } // namespace fsus::markdown
