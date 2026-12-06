@@ -904,8 +904,25 @@ void dsa_unpack_eta4(std::int32_t p[256], const std::uint8_t* in128) noexcept {
     }
 }
 
-// 20-bit packing for z and y (gamma1 = 2^19 -> 640 bytes per poly; 4 coeffs -> 10 bytes via 64+16-bit stores!)
+// 20-bit packing for z and y (gamma1 = 2^19 -> 640 bytes per poly; 4 coeffs -> 10 bytes)
 void dsa_pack_z20(std::uint8_t* out640, const std::int32_t p[256]) noexcept {
+#if defined(__aarch64__)
+    static constexpr std::uint8_t kPack10[16] = {
+        0, 1, 2, 3, 4,  8, 9, 10, 11, 12,  255, 255, 255, 255, 255, 255
+    };
+    const uint8x16_t vpack = vld1q_u8(kPack10);
+    const int32x4_t vg1 = vdupq_n_s32(kDsaGamma1);
+    const uint64x2_t vmask20 = vdupq_n_u64(0xFFFFFULL);
+    for (std::size_t i = 0; i < 64; ++i) {
+        const uint32x4_t t = vreinterpretq_u32_s32(vsubq_s32(vg1, vld1q_s32(p + 4 * i)));
+        const uint64x2_t u = vreinterpretq_u64_u32(t);
+        const uint64x2_t p40 = vorrq_u64(vandq_u64(u, vmask20), vshlq_n_u64(vshrq_n_u64(u, 32), 20));
+        const uint8x16_t bytes = vqtbl1q_u8(vreinterpretq_u8_u64(p40), vpack);
+        vst1_u8(out640 + 10 * i, vget_low_u8(bytes));
+        const std::uint16_t hi2 = vgetq_lane_u16(vreinterpretq_u16_u8(bytes), 4);
+        std::memcpy(out640 + 10 * i + 8, &hi2, 2);
+    }
+#else
     for (std::size_t i = 0; i < 64; ++i) {
         const std::uint64_t t0 = static_cast<std::uint32_t>(kDsaGamma1 - p[4 * i + 0]);
         const std::uint64_t t1 = static_cast<std::uint32_t>(kDsaGamma1 - p[4 * i + 1]);
@@ -916,6 +933,7 @@ void dsa_pack_z20(std::uint8_t* out640, const std::int32_t p[256]) noexcept {
         std::memcpy(out640 + 10 * i + 0, &w0, 8);
         std::memcpy(out640 + 10 * i + 8, &w1, 2);
     }
+#endif
 }
 
 void dsa_unpack_z20(std::int32_t p[256], const std::uint8_t* in640) noexcept {
@@ -1026,7 +1044,7 @@ void dsa_unpack_z20(std::int32_t p[256], const std::uint8_t* in640) noexcept {
 }
 
 // Batched ExpandMask for l=5 (gamma1 = 2^19, 640 bytes/poly)
-void dsa_expand_mask_l5(
+[[maybe_unused]] void dsa_expand_mask_l5(
     std::span<const std::uint8_t, 64> rho_pp,
     std::uint16_t kappa,
     std::int32_t y[5][256]) noexcept {
@@ -1115,6 +1133,27 @@ void dsa_compute_mu(
     std::span<const std::uint8_t> ctx,
     bool external_domain_sep,
     std::span<std::uint8_t, 64> out_mu) noexcept {
+    const std::size_t total = 64 + (external_domain_sep ? (2 + ctx.size()) : 0) + msg.size();
+    if (total <= 576) {
+        alignas(16) std::uint8_t buf[576];
+        std::size_t off = 0;
+        std::memcpy(buf, tr.data(), 64);
+        off = 64;
+        if (external_domain_sep) {
+            buf[off++] = 0x00u;
+            buf[off++] = static_cast<std::uint8_t>(ctx.size());
+            if (!ctx.empty()) {
+                std::memcpy(buf + off, ctx.data(), ctx.size());
+                off += ctx.size();
+            }
+        }
+        if (!msg.empty()) {
+            std::memcpy(buf + off, msg.data(), msg.size());
+            off += msg.size();
+        }
+        shake256(std::span<const std::uint8_t>(buf, off), out_mu);
+        return;
+    }
     KeccakSponge sp(136, 0x1Fu);
     sp.absorb(tr);
     if (external_domain_sep) {
@@ -1371,6 +1410,11 @@ bool MlDsa65SigningContext::sign_internal(
     shake256(krm.cspan(), rho_pp.span());
 
     alignas(64) std::int32_t y[5][256], y_hat[5][256];
+#if defined(__aarch64__)
+    alignas(64) std::int32_t cached_y0[256];
+    alignas(16) std::uint8_t mask_b0[640], mask_b1[640];
+    bool has_cached_y0 = false;
+#endif
     alignas(64) std::int32_t w[6][256], w1[6][256], w0[6][256];
     alignas(64) std::int32_t c_poly[256], c_qinv[256], z[5][256], h_poly[6][256], ct0[6][256];
     alignas(64) std::uint8_t ch_buf[64 + kDsaK * 128];
@@ -1378,9 +1422,58 @@ bool MlDsa65SigningContext::sign_internal(
     std::array<std::uint8_t, kDsaCTilde> c_tilde{};
     std::uint8_t hints[6][256];
 
+    auto cleanup_sign_locals = [&]() noexcept {
+        sec::secure_zero(y, sizeof(y));
+        sec::secure_zero(y_hat, sizeof(y_hat));
+#if defined(__aarch64__)
+        sec::secure_zero(cached_y0, sizeof(cached_y0));
+        sec::secure_zero(mask_b0, sizeof(mask_b0));
+        sec::secure_zero(mask_b1, sizeof(mask_b1));
+#endif
+        sec::secure_zero(w, sizeof(w));
+        sec::secure_zero(w0, sizeof(w0));
+        sec::secure_zero(h_poly, sizeof(h_poly));
+        sec::secure_zero(ct0, sizeof(ct0));
+        sec::secure_zero(z, sizeof(z));
+    };
+
     std::uint16_t kappa = 0;
     for (int attempt = 0; attempt < 1024; ++attempt) {
-        dsa_expand_mask_l5(rho_pp.cspan(), kappa, y);
+        bool expanded_spec = false;
+#if defined(__aarch64__)
+#if !defined(__ARM_FEATURE_SHA3)
+        if (dsa_arm64_has_sha3())
+#endif
+        {
+            // Speculative 2-way pairing: since rejection probability is ~76.5%, pair y[4] of
+            // even attempts with y[0] of the next attempt (5 x2 calls per 2 attempts vs 6 -> -16.7%!).
+            if (!has_cached_y0) {
+                fsus_shake256_x2_mask640_arm64(rho_pp.data(), static_cast<std::uint16_t>(kappa + 0), static_cast<std::uint16_t>(kappa + 1), mask_b0, mask_b1);
+                dsa_unpack_z20(y[0], mask_b0);
+                dsa_unpack_z20(y[1], mask_b1);
+                fsus_shake256_x2_mask640_arm64(rho_pp.data(), static_cast<std::uint16_t>(kappa + 2), static_cast<std::uint16_t>(kappa + 3), mask_b0, mask_b1);
+                dsa_unpack_z20(y[2], mask_b0);
+                dsa_unpack_z20(y[3], mask_b1);
+                fsus_shake256_x2_mask640_arm64(rho_pp.data(), static_cast<std::uint16_t>(kappa + 4), static_cast<std::uint16_t>(kappa + 5), mask_b0, mask_b1);
+                dsa_unpack_z20(y[4], mask_b0);
+                dsa_unpack_z20(cached_y0, mask_b1);
+                has_cached_y0 = true;
+            } else {
+                std::memcpy(y[0], cached_y0, sizeof(cached_y0));
+                has_cached_y0 = false;
+                fsus_shake256_x2_mask640_arm64(rho_pp.data(), static_cast<std::uint16_t>(kappa + 1), static_cast<std::uint16_t>(kappa + 2), mask_b0, mask_b1);
+                dsa_unpack_z20(y[1], mask_b0);
+                dsa_unpack_z20(y[2], mask_b1);
+                fsus_shake256_x2_mask640_arm64(rho_pp.data(), static_cast<std::uint16_t>(kappa + 3), static_cast<std::uint16_t>(kappa + 4), mask_b0, mask_b1);
+                dsa_unpack_z20(y[3], mask_b0);
+                dsa_unpack_z20(y[4], mask_b1);
+            }
+            expanded_spec = true;
+        }
+#endif
+        if (!expanded_spec) {
+            dsa_expand_mask_l5(rho_pp.cspan(), kappa, y);
+        }
         kappa = static_cast<std::uint16_t>(kappa + kDsaL);
 
         std::memcpy(y_hat, y, sizeof(y));
@@ -1441,23 +1534,11 @@ bool MlDsa65SigningContext::sign_internal(
         if (reject) continue;
 
         dsa_pack_sig(out_sig, c_tilde, z, hints);
-        sec::secure_zero(y, sizeof(y));
-        sec::secure_zero(y_hat, sizeof(y_hat));
-        sec::secure_zero(w, sizeof(w));
-        sec::secure_zero(w0, sizeof(w0));
-        sec::secure_zero(h_poly, sizeof(h_poly));
-        sec::secure_zero(ct0, sizeof(ct0));
-        sec::secure_zero(z, sizeof(z));
+        cleanup_sign_locals();
         return true;
     }
 
-    sec::secure_zero(y, sizeof(y));
-    sec::secure_zero(y_hat, sizeof(y_hat));
-    sec::secure_zero(w, sizeof(w));
-    sec::secure_zero(w0, sizeof(w0));
-    sec::secure_zero(h_poly, sizeof(h_poly));
-    sec::secure_zero(ct0, sizeof(ct0));
-    sec::secure_zero(z, sizeof(z));
+    cleanup_sign_locals();
     return false;
 }
 
@@ -1485,21 +1566,17 @@ bool MlDsa65SigningContext::sign_hedged(
         dsa_sample_in_ball(c_poly, c_tilde);
         dsa_poly_ntt(c_poly);
 
-        std::array<std::uint8_t, 64> mu{};
-        dsa_compute_mu(tr_, msg, ctx, true, mu);
+        alignas(64) std::uint8_t ch_buf[64 + kDsaK * 128];
+        dsa_compute_mu(tr_, msg, ctx, true, std::span<std::uint8_t, 64>(ch_buf, 64));
 
-        std::uint8_t w1_packed[kDsaK * 128];
         alignas(64) std::int32_t w_acc[256];
         for (std::size_t i = 0; i < kDsaK; ++i) {
             dsa_polyvec_dot5_sub(w_acc, a_hat_[i], z, c_poly, t1_2d_hat_[i]);
             dsa_poly_invntt(w_acc);
-            dsa_freeze_use_hint_pack_w1(w_acc, hints[i], w1_packed + i * 128);
+            dsa_freeze_use_hint_pack_w1(w_acc, hints[i], ch_buf + 64 + i * 128);
         }
-        KeccakSponge ch_xof(136, 0x1Fu);
-        ch_xof.absorb(mu);
-        ch_xof.absorb(w1_packed);
         std::array<std::uint8_t, kDsaCTilde> c_check{};
-        ch_xof.squeeze(c_check);
+        shake256(ch_buf, c_check);
         if (!sec::ct_equal(c_tilde, c_check)) {
             sec::secure_zero(out_sig);
             return false;
@@ -1539,26 +1616,22 @@ bool MlDsa65VerifyContext::verify(
         dsa_poly_ntt(z[j]);
     }
 
-    std::array<std::uint8_t, 64> mu{};
-    dsa_compute_mu(tr_, msg, ctx, external_domain_sep, mu);
+    alignas(64) std::uint8_t ch_buf[64 + kDsaK * 128];
+    dsa_compute_mu(tr_, msg, ctx, external_domain_sep, std::span<std::uint8_t, 64>(ch_buf, 64));
 
     alignas(64) std::int32_t c_poly[256];
     dsa_sample_in_ball(c_poly, c_tilde);
     dsa_poly_ntt(c_poly);
 
-    std::uint8_t w1_packed[kDsaK * 128];
     alignas(64) std::int32_t w_acc[256];
     for (std::size_t i = 0; i < kDsaK; ++i) {
         dsa_polyvec_dot5_sub(w_acc, a_hat_[i], z, c_poly, t1_2d_hat_[i]);
         dsa_poly_invntt(w_acc);
-        dsa_freeze_use_hint_pack_w1(w_acc, hints[i], w1_packed + i * 128);
+        dsa_freeze_use_hint_pack_w1(w_acc, hints[i], ch_buf + 64 + i * 128);
     }
 
-    KeccakSponge ch_xof(136, 0x1Fu);
-    ch_xof.absorb(mu);
-    ch_xof.absorb(w1_packed);
     std::array<std::uint8_t, kDsaCTilde> c_check{};
-    ch_xof.squeeze(c_check);
+    shake256(ch_buf, c_check);
     return sec::ct_equal(c_tilde, c_check);
 }
 

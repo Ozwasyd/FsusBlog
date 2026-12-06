@@ -1379,6 +1379,26 @@ void kem_decode_v4(KemPoly& v, const std::uint8_t* in128) noexcept {
 }
 
 void kem_msg_to_poly(KemPoly& p, std::span<const std::uint8_t, 32> msg) noexcept {
+#if defined(__aarch64__) || defined(__ARM_NEON)
+    // Branchless hardware NEON bit-test: 100% constant-time, eliminates 256 scalar asm barriers!
+    static constexpr std::uint16_t kBitMasks[8] = {1u, 2u, 4u, 8u, 16u, 32u, 64u, 128u};
+    const uint16x8_t vbits = vld1q_u16(kBitMasks);
+    const uint16x8_t vhalf = vdupq_n_u16(1665u); // ceil(3329/2)
+    for (std::size_t i = 0; i < 32; ++i) {
+        const uint16x8_t vb = vdupq_n_u16(static_cast<std::uint16_t>(msg[i]));
+        const uint16x8_t mask = vtstq_u16(vb, vbits);
+        vst1q_s16(p.c + 8 * i, vreinterpretq_s16_u16(vandq_u16(mask, vhalf)));
+    }
+#elif defined(__x86_64__) || defined(_M_X64)
+    const __m128i vbits = _mm_setr_epi16(1, 2, 4, 8, 16, 32, 64, 128);
+    const __m128i vhalf = _mm_set1_epi16(1665);
+    const __m128i vzero = _mm_setzero_si128();
+    for (std::size_t i = 0; i < 32; ++i) {
+        const __m128i vb = _mm_set1_epi16(static_cast<short>(msg[i]));
+        const __m128i mask = _mm_cmpeq_epi16(_mm_and_si128(vb, vbits), vzero);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(p.c + 8 * i), _mm_andnot_si128(mask, vhalf));
+    }
+#else
     for (std::size_t i = 0; i < 32; ++i) {
         for (std::size_t j = 0; j < 8; ++j) {
             const std::uint32_t bit = (static_cast<std::uint32_t>(msg[i]) >> j) & 1u;
@@ -1386,6 +1406,7 @@ void kem_msg_to_poly(KemPoly& p, std::span<const std::uint8_t, 32> msg) noexcept
             p.c[8 * i + j] = static_cast<std::int16_t>(mask & 1665u); // ceil(3329/2) = 1665
         }
     }
+#endif
 }
 
 void kem_poly_to_msg(std::span<std::uint8_t, 32> msg, const KemPoly& p) noexcept {
@@ -1414,15 +1435,12 @@ void kem_poly_to_msg(std::span<std::uint8_t, 32> msg, const KemPoly& p) noexcept
 #endif
 }
 
-void kpke_encrypt(
-    std::span<const std::uint8_t, kMlKem768EkBytes> ek,
+void kpke_encrypt_t_hat(
+    const KemPoly t_hat[3],
+    std::span<const std::uint8_t, 32> rho,
     std::span<const std::uint8_t, 32> m,
     std::span<const std::uint8_t, 32> coins,
     std::span<std::uint8_t, kMlKem768CtBytes> out_ct) noexcept {
-    alignas(64) KemPoly t_hat[3];
-    for (std::size_t i = 0; i < 3; ++i) kem_decode_12(t_hat[i], ek.data() + i * 384);
-    const std::span<const std::uint8_t, 32> rho(ek.data() + 1152, 32);
-
     alignas(64) KemPoly at[3][3];
     kem_expand_matrix(rho, at, true);
 
@@ -1453,6 +1471,115 @@ void kpke_encrypt(
     sec::secure_zero(e1, sizeof(e1));
     sec::secure_zero(&e2, sizeof(e2));
     sec::secure_zero(&mpoly, sizeof(mpoly));
+}
+
+void kpke_encrypt(
+    std::span<const std::uint8_t, kMlKem768EkBytes> ek,
+    std::span<const std::uint8_t, 32> m,
+    std::span<const std::uint8_t, 32> coins,
+    std::span<std::uint8_t, kMlKem768CtBytes> out_ct) noexcept {
+    alignas(64) KemPoly t_hat[3];
+    for (std::size_t i = 0; i < 3; ++i) kem_decode_12(t_hat[i], ek.data() + i * 384);
+    const std::span<const std::uint8_t, 32> rho(ek.data() + 1152, 32);
+    kpke_encrypt_t_hat(t_hat, rho, m, coins, out_ct);
+}
+
+// Single-pass FIPS 203 §7.2 encapsulation key validation + ByteDecode_12 (eliminates double unpack in Encaps!)
+[[nodiscard]] bool kem_validate_and_decode_ek(
+    std::span<const std::uint8_t, kMlKem768EkBytes> ek,
+    KemPoly t_hat[3]) noexcept {
+#if defined(__aarch64__)
+    static constexpr std::uint8_t kIdx[16] = {
+        0, 1,  1, 2,  3, 4,  4, 5,  6, 7,  7, 8,  9, 10,  10, 11
+    };
+    static constexpr std::int16_t kShift[8] = {0, -4, 0, -4, 0, -4, 0, -4};
+    const uint8x16_t vidx = vld1q_u8(kIdx);
+    const int16x8_t vshift = vld1q_s16(kShift);
+    const uint16x8_t vmask = vdupq_n_u16(0x0FFFu);
+    const uint16x8_t vq = vdupq_n_u16(static_cast<std::uint16_t>(kKemQ));
+    uint16x8_t bad = vdupq_n_u16(0);
+    for (std::size_t k = 0; k < 3; ++k) {
+        const std::uint8_t* src = ek.data() + k * 384;
+        for (std::size_t i = 0; i < 32; ++i) {
+            const uint8x16_t raw = vld1q_u8(src + 12 * i);
+            const uint16x8_t u = vandq_u16(vshlq_u16(vreinterpretq_u16_u8(vqtbl1q_u8(raw, vidx)), vshift), vmask);
+            bad = vorrq_u16(bad, vcgeq_u16(u, vq));
+            vst1q_s16(t_hat[k].c + 8 * i, vreinterpretq_s16_u16(u));
+        }
+    }
+    return vmaxvq_u16(bad) == 0u;
+#else
+    for (std::size_t k = 0; k < 3; ++k) {
+        const std::uint8_t* src = ek.data() + k * 384;
+        for (std::size_t i = 0; i < 128; ++i) {
+            const std::uint16_t c0 = static_cast<std::uint16_t>(src[3 * i + 0]) | (static_cast<std::uint16_t>(src[3 * i + 1] & 0x0Fu) << 8);
+            const std::uint16_t c1 = static_cast<std::uint16_t>(src[3 * i + 1] >> 4) | (static_cast<std::uint16_t>(src[3 * i + 2]) << 4);
+            if (c0 >= static_cast<std::uint16_t>(kKemQ) || c1 >= static_cast<std::uint16_t>(kKemQ)) return false;
+            t_hat[k].c[2 * i + 0] = static_cast<std::int16_t>(c0);
+            t_hat[k].c[2 * i + 1] = static_cast<std::int16_t>(c1);
+        }
+    }
+    return true;
+#endif
+}
+
+// Batched 2-way H(ek) = SHA3-256(ek[1184]) + J(z||ct) = SHAKE256(z[32]||ct[1088]) in 9 x2 perms (vs 18 1-way perms!)
+void kem_decaps_hash_pair(
+    std::span<const std::uint8_t, kMlKem768EkBytes> ek,
+    std::span<const std::uint8_t, 32> z,
+    std::span<const std::uint8_t, kMlKem768CtBytes> ct,
+    std::array<std::uint8_t, 32>& out_h_ek,
+    std::span<std::uint8_t, 32> out_k_bar) noexcept {
+#if defined(__aarch64__)
+#if !defined(__ARM_FEATURE_SHA3)
+    if (arm64_has_sha3())
+#endif
+    {
+        // ek: 1184 = 8 * 136 + 96 (domain 0x06 at byte 96 = word 12, pad 0x80 at byte 135)
+        // z||ct: 1120 = 8 * 136 + 32 (domain 0x1F at byte 32 = word 4, pad 0x80 at byte 135)
+        alignas(16) std::uint8_t zct[32 + kMlKem768CtBytes];
+        std::memcpy(zct, z.data(), 32);
+        std::memcpy(zct + 32, ct.data(), kMlKem768CtBytes);
+
+        alignas(16) std::uint64_t st[50]{};
+        for (std::size_t blk = 0; blk < 8; ++blk) {
+            const std::size_t off = blk * 136;
+            for (std::size_t w = 0; w < 17; ++w) {
+                st[2 * w + 0] ^= read_u64_le(ek.data() + off + w * 8);
+                st[2 * w + 1] ^= read_u64_le(zct + off + w * 8);
+            }
+            fsus_keccak_f1600_x2_arm64(st);
+        }
+        // Final block (block 8, offset 1088): ek has 96 B (12 words), z||ct has 32 B (4 words)
+        constexpr std::size_t kTailOff = 8 * 136;
+        for (std::size_t w = 0; w < 4; ++w) {
+            st[2 * w + 0] ^= read_u64_le(ek.data() + kTailOff + w * 8);
+            st[2 * w + 1] ^= read_u64_le(zct + kTailOff + w * 8);
+        }
+        for (std::size_t w = 4; w < 12; ++w) {
+            st[2 * w + 0] ^= read_u64_le(ek.data() + kTailOff + w * 8);
+        }
+        st[2 * 12 + 0] ^= 0x06ULL;
+        st[2 * 4  + 1] ^= 0x1FULL;
+        st[2 * 16 + 0] ^= (0x80ULL << 56);
+        st[2 * 16 + 1] ^= (0x80ULL << 56);
+        fsus_keccak_f1600_x2_arm64(st);
+
+        for (std::size_t w = 0; w < 4; ++w) {
+            write_u64_le(out_h_ek.data() + w * 8, st[2 * w + 0]);
+            write_u64_le(out_k_bar.data() + w * 8, st[2 * w + 1]);
+        }
+        sec::secure_zero(st, sizeof(st));
+        sec::secure_zero(zct, sizeof(zct));
+        return;
+    }
+#endif
+    out_h_ek = sha3_256(ek);
+    alignas(16) std::uint8_t zct[32 + kMlKem768CtBytes];
+    std::memcpy(zct, z.data(), 32);
+    std::memcpy(zct + 32, ct.data(), kMlKem768CtBytes);
+    shake256(zct, out_k_bar);
+    sec::secure_zero(zct, sizeof(zct));
 }
 
 void kpke_decrypt(
@@ -1565,7 +1692,8 @@ MlKem768KeyPair ml_kem_768_keygen_internal(
 std::optional<MlKem768EncapsResult> ml_kem_768_encaps_internal(
     std::span<const std::uint8_t, kMlKem768EkBytes> ek,
     std::span<const std::uint8_t, 32> m) noexcept {
-    if (!ml_kem_768_validate_ek(ek)) return std::nullopt;
+    alignas(64) KemPoly t_hat[3];
+    if (!kem_validate_and_decode_ek(ek, t_hat)) return std::nullopt;
 
     const auto h_ek = sha3_256(ek);
     sec::SecretBytes<64> mh{};
@@ -1579,7 +1707,8 @@ std::optional<MlKem768EncapsResult> ml_kem_768_encaps_internal(
     std::memcpy(r_coins.data(), kr.data() + 32, 32);
     sec::secure_zero(kr);
 
-    kpke_encrypt(ek, m, r_coins.cspan(), res.ct);
+    const std::span<const std::uint8_t, 32> rho(ek.data() + 1152, 32);
+    kpke_encrypt_t_hat(t_hat, rho, m, r_coins.cspan(), res.ct);
     return res;
 }
 
@@ -1591,8 +1720,10 @@ bool ml_kem_768_decaps_internal(
     const std::span<const std::uint8_t, 32> h_stored(dk.data() + 2336, 32);
     const std::span<const std::uint8_t, 32> z(dk.data() + 2368, 32);
 
-    // FIPS 203 §7.3 decapsulation key hash check
-    const auto h_calc = sha3_256(ek);
+    // FIPS 203 §7.3 H(ek) check + implicit rejection key K_bar = J(z || ct) batched 2-way (9 perms vs 18)!
+    std::array<std::uint8_t, 32> h_calc{};
+    sec::SecretBytes<32> k_bar{};
+    kem_decaps_hash_pair(ek, z, ct, h_calc, k_bar.span());
     if (!sec::ct_equal(h_calc, h_stored)) {
         sec::secure_zero(out_ss);
         return false;
@@ -1612,21 +1743,30 @@ bool ml_kem_768_decaps_internal(
     std::memcpy(r_prime.data(), kr_prime.data() + 32, 32);
     sec::secure_zero(kr_prime);
 
-    // Implicit rejection key: K_bar = SHAKE256(z || ct, 32)
-    KeccakSponge j_xof(136, 0x1Fu);
-    j_xof.absorb(z);
-    j_xof.absorb(ct);
-    sec::SecretBytes<32> k_bar{};
-    j_xof.squeeze(k_bar.span());
-
-    // Re-encrypt and compare c == c' in strictly constant time
+    // Re-encrypt and compare c == c' in strictly constant time (SIMD vectorized 1088 = 68 x 16 B)
     std::array<std::uint8_t, kMlKem768CtBytes> ct_prime{};
     kpke_encrypt(ek, m_prime.cspan(), r_prime.cspan(), ct_prime);
 
     std::uint32_t diff = 0;
+#if defined(__aarch64__) || defined(__ARM_NEON)
+    uint8x16_t vacc = vdupq_n_u8(0);
+    for (std::size_t i = 0; i < kMlKem768CtBytes; i += 16) {
+        vacc = vorrq_u8(vacc, veorq_u8(vld1q_u8(ct.data() + i), vld1q_u8(ct_prime.data() + i)));
+    }
+    diff = static_cast<std::uint32_t>(vmaxvq_u8(vacc));
+#elif defined(__x86_64__) || defined(_M_X64)
+    __m128i vacc = _mm_setzero_si128();
+    for (std::size_t i = 0; i < kMlKem768CtBytes; i += 16) {
+        const __m128i a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ct.data() + i));
+        const __m128i b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ct_prime.data() + i));
+        vacc = _mm_or_si128(vacc, _mm_xor_si128(a, b));
+    }
+    diff = static_cast<std::uint32_t>(_mm_movemask_epi8(_mm_cmpeq_epi8(vacc, _mm_setzero_si128())) ^ 0xFFFFu);
+#else
     for (std::size_t i = 0; i < kMlKem768CtBytes; ++i) {
         diff |= static_cast<std::uint32_t>(ct[i] ^ ct_prime[i]);
     }
+#endif
     const std::uint32_t eq_mask = sec::ct_is_zero_u32(diff);
 
     std::memcpy(out_ss.data(), k_bar.data(), 32);

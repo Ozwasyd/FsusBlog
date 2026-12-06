@@ -811,10 +811,19 @@ L_wots_step:
 //   Requires hash_adrs0/1 hash field (bytes 28..31) == 0 on entry.
 // -----------------------------------------------------------------------------
     .p2align 4
+    .globl SYM(fsus_slh_wots_steps_x2_pub_arm64)
+SYM(fsus_slh_wots_steps_x2_pub_arm64):
+    cbz     w7, L_wsteps_ret
+    mov     w11, #0
+    b       L_wsteps_common
+
+    .p2align 4
     .globl SYM(fsus_slh_wots_steps_x2_arm64)
 SYM(fsus_slh_wots_steps_x2_arm64):
     cbz     w7, L_wsteps_ret
+    mov     w11, #1
 
+L_wsteps_common:
     stp     x29, x30, [sp, #-80]!
     stp     d8,  d9,  [sp, #16]
     stp     d10, d11, [sp, #32]
@@ -888,7 +897,9 @@ L_wsteps_loop:
     ext     v27.16b, v2.16b, v2.16b, #8
     str     d27, [x4, #16]
 
+    cbz     w11, L_wsteps_no_scrub
     SCRUB_CALLER_VREGS
+L_wsteps_no_scrub:
     ldp     d14, d15, [sp, #64]
     ldp     d12, d13, [sp, #48]
     ldp     d10, d11, [sp, #32]
@@ -1074,6 +1085,364 @@ L_shk128x1_done:
     ldp     d8,  d9,  [sp, #16]
     ldp     x29, x30, [sp], #80
 L_shk128x1_ret:
+    ret
+
+// -----------------------------------------------------------------------------
+// void fsus_slh_fors_leaf_x2_arm64(
+//     const uint8_t pk_seed[24], const uint8_t sk_seed[24],
+//     const uint8_t prf_adrs0[32], const uint8_t prf_adrs1[32],
+//     const uint8_t tree_adrs0[32], const uint8_t tree_adrs1[32],
+//     uint8_t out0[24], uint8_t out1[24])
+//   Fused FORS PRF -> F completely in NEON registers (zero secret sk stack spill!).
+// -----------------------------------------------------------------------------
+    .p2align 4
+    .globl SYM(fsus_slh_fors_leaf_x2_arm64)
+SYM(fsus_slh_fors_leaf_x2_arm64):
+    stp     x29, x30, [sp, #-80]!
+    stp     d8,  d9,  [sp, #16]
+    stp     d10, d11, [sp, #32]
+    stp     d12, d13, [sp, #48]
+    stp     d14, d15, [sp, #64]
+
+    mov     x8, x1                      // sk_seed
+    mov     x9, x0
+    ld1r    {v0.2d}, [x9], #8
+    ld1r    {v1.2d}, [x9], #8
+    ld1r    {v2.2d}, [x9]
+
+    ld1     {v25.2d, v26.2d}, [x2]
+    ld1     {v27.2d, v28.2d}, [x3]
+    zip1    v3.2d, v25.2d, v27.2d
+    zip2    v4.2d, v25.2d, v27.2d
+    zip1    v5.2d, v26.2d, v28.2d
+    zip2    v6.2d, v26.2d, v28.2d
+
+    ld1r    {v7.2d}, [x8], #8
+    ld1r    {v8.2d}, [x8], #8
+    ld1r    {v9.2d}, [x8]
+
+    mov     x10, #0x1F
+    dup     v10.2d, x10
+    movi    v11.16b, #0
+    movi    v12.16b, #0
+    movi    v13.16b, #0
+    movi    v14.16b, #0
+    movi    v15.16b, #0
+    movz    x10, #0x8000, lsl #48
+    dup     v16.2d, x10
+    movi    v17.16b, #0
+    movi    v18.16b, #0
+    movi    v19.16b, #0
+    movi    v20.16b, #0
+    movi    v21.16b, #0
+    movi    v22.16b, #0
+    movi    v23.16b, #0
+    movi    v24.16b, #0
+
+    bl      L_keccak_f1600_x2_core
+
+    // F(pk_seed, tree_adrs0/1, sk=v0..v2) -> leaf in v0..v2
+    mov     v7.16b, v0.16b
+    mov     v8.16b, v1.16b
+    mov     v9.16b, v2.16b
+
+    mov     x9, x0
+    ld1r    {v0.2d}, [x9], #8
+    ld1r    {v1.2d}, [x9], #8
+    ld1r    {v2.2d}, [x9]
+
+    ld1     {v25.2d, v26.2d}, [x4]
+    ld1     {v27.2d, v28.2d}, [x5]
+    zip1    v3.2d, v25.2d, v27.2d
+    zip2    v4.2d, v25.2d, v27.2d
+    zip1    v5.2d, v26.2d, v28.2d
+    zip2    v6.2d, v26.2d, v28.2d
+
+    mov     x10, #0x1F
+    dup     v10.2d, x10
+    movi    v11.16b, #0
+    movi    v12.16b, #0
+    movi    v13.16b, #0
+    movi    v14.16b, #0
+    movi    v15.16b, #0
+    movz    x10, #0x8000, lsl #48
+    dup     v16.2d, x10
+    movi    v17.16b, #0
+    movi    v18.16b, #0
+    movi    v19.16b, #0
+    movi    v20.16b, #0
+    movi    v21.16b, #0
+    movi    v22.16b, #0
+    movi    v23.16b, #0
+    movi    v24.16b, #0
+
+    bl      L_keccak_f1600_x2_core
+
+    uzp1    v25.2d, v0.2d, v1.2d
+    uzp2    v26.2d, v0.2d, v1.2d
+    str     q25, [x6]
+    str     d2,  [x6, #16]
+    str     q26, [x7]
+    ext     v27.16b, v2.16b, v2.16b, #8
+    str     d27, [x7, #16]
+
+    SCRUB_CALLER_VREGS
+    ldp     d14, d15, [sp, #64]
+    ldp     d12, d13, [sp, #48]
+    ldp     d10, d11, [sp, #32]
+    ldp     d8,  d9,  [sp, #16]
+    ldp     x29, x30, [sp], #80
+    ret
+
+// -----------------------------------------------------------------------------
+// void fsus_slh_merkle_auth_x1_arm64(
+//     const uint8_t pk_seed[24], const uint8_t tree_adrs[32],
+//     uint8_t cur_inout[24], const uint8_t* auth_path,
+//     uint32_t leaf_idx, uint32_t tree_height)
+//   Runs all `tree_height` Merkle auth steps in-register (public verify path).
+// -----------------------------------------------------------------------------
+    .p2align 4
+    .globl SYM(fsus_slh_merkle_auth_x1_arm64)
+SYM(fsus_slh_merkle_auth_x1_arm64):
+    cbz     w5, L_merkle_x1_ret
+
+    stp     x29, x30, [sp, #-80]!
+    stp     d8,  d9,  [sp, #16]
+    stp     d10, d11, [sp, #32]
+    stp     d12, d13, [sp, #48]
+    stp     d14, d15, [sp, #64]
+
+    mov     x8, x1                      // tree_adrs (preserved across L_keccak_f1600_x1_core)
+    ldp     d0, d1, [x2]
+    ldr     d2,     [x2, #16]
+    mov     w6, #1                      // height = 1..tree_height
+
+    .p2align 4
+L_merkle_x1_loop:
+    ldp     d25, d26, [x3]
+    ldr     d27,      [x3, #16]
+    add     x3, x3, #24
+
+    tst     w4, #1
+    lsr     w4, w4, #1
+    b.ne    L_merkle_x1_right
+    mov     v7.8b,  v0.8b
+    mov     v8.8b,  v1.8b
+    mov     v9.8b,  v2.8b
+    mov     v10.8b, v25.8b
+    mov     v11.8b, v26.8b
+    mov     v12.8b, v27.8b
+    b       L_merkle_x1_hash
+L_merkle_x1_right:
+    mov     v7.8b,  v25.8b
+    mov     v8.8b,  v26.8b
+    mov     v9.8b,  v27.8b
+    mov     v10.8b, v0.8b
+    mov     v11.8b, v1.8b
+    mov     v12.8b, v2.8b
+L_merkle_x1_hash:
+    ldp     d0, d1, [x0]
+    ldr     d2,     [x0, #16]
+    ldp     d3, d4, [x8]
+    ldr     d5,     [x8, #16]
+
+    rev     w9,  w6                     // big-endian height
+    rev     w10, w4                     // big-endian tree_index
+    orr     x9,  x9, x10, lsl #32
+    fmov    d6,  x9
+
+    mov     x9, #0x1F
+    fmov    d13, x9
+    movi    v14.8b, #0
+    movi    v15.8b, #0
+    movz    x9, #0x8000, lsl #48
+    fmov    d16, x9
+    movi    v17.8b, #0
+    movi    v18.8b, #0
+    movi    v19.8b, #0
+    movi    v20.8b, #0
+    movi    v21.8b, #0
+    movi    v22.8b, #0
+    movi    v23.8b, #0
+    movi    v24.8b, #0
+
+    bl      L_keccak_f1600_x1_core
+
+    add     w6, w6, #1
+    subs    w5, w5, #1
+    b.ne    L_merkle_x1_loop
+
+    stp     d0, d1, [x2]
+    str     d2,     [x2, #16]
+
+    ldp     d14, d15, [sp, #64]
+    ldp     d12, d13, [sp, #48]
+    ldp     d10, d11, [sp, #32]
+    ldp     d8,  d9,  [sp, #16]
+    ldp     x29, x30, [sp], #80
+L_merkle_x1_ret:
+    ret
+
+// -----------------------------------------------------------------------------
+// void fsus_slh_fors_auth_x2_arm64(
+//     const uint8_t pk_seed[24], const uint8_t tree_adrs_base[32],
+//     const uint8_t sig0[24], const uint8_t sig1[24],
+//     const uint8_t* auth0, const uint8_t* auth1,
+//     uint32_t idx0, uint32_t idx1,
+//     uint8_t out0[24], uint8_t out1[24])
+//   Fused FORS F + 14 Merkle H steps for 2 trees completely in NEON registers!
+//   Args: x0..x7 = args 0..7, [sp+80] = out0, [sp+88] = out1.
+// -----------------------------------------------------------------------------
+    .p2align 4
+    .globl SYM(fsus_slh_fors_auth_x2_arm64)
+SYM(fsus_slh_fors_auth_x2_arm64):
+    stp     x29, x30, [sp, #-80]!
+    stp     d8,  d9,  [sp, #16]
+    stp     d10, d11, [sp, #32]
+    stp     d12, d13, [sp, #48]
+    stp     d14, d15, [sp, #64]
+
+    mov     x8, x1                      // tree_adrs_base (bytes 0..23 shared across both trees!)
+
+    // Step 0: F(pk_seed, adrs(h=0, idx0/idx1), sig0/sig1) -> v0..v2
+    mov     x9, x0
+    ld1r    {v0.2d}, [x9], #8
+    ld1r    {v1.2d}, [x9], #8
+    ld1r    {v2.2d}, [x9]
+
+    mov     x9, x8
+    ld1r    {v3.2d}, [x9], #8
+    ld1r    {v4.2d}, [x9], #8
+    ld1r    {v5.2d}, [x9]
+
+    rev     w9,  w6
+    rev     w10, w7
+    lsl     x9,  x9,  #32
+    lsl     x10, x10, #32
+    fmov    d6,  x9
+    ins     v6.d[1], x10
+
+    ldp     d25, d26, [x2]
+    ldr     d27,      [x2, #16]
+    ldp     d28, d29, [x3]
+    ldr     d30,      [x3, #16]
+    zip1    v7.2d, v25.2d, v28.2d
+    zip1    v8.2d, v26.2d, v29.2d
+    zip1    v9.2d, v27.2d, v30.2d
+
+    mov     x9, #0x1F
+    dup     v10.2d, x9
+    movi    v11.16b, #0
+    movi    v12.16b, #0
+    movi    v13.16b, #0
+    movi    v14.16b, #0
+    movi    v15.16b, #0
+    movz    x9, #0x8000, lsl #48
+    dup     v16.2d, x9
+    movi    v17.16b, #0
+    movi    v18.16b, #0
+    movi    v19.16b, #0
+    movi    v20.16b, #0
+    movi    v21.16b, #0
+    movi    v22.16b, #0
+    movi    v23.16b, #0
+    movi    v24.16b, #0
+
+    bl      L_keccak_f1600_x2_core
+
+    // Steps h = 1..14: branchless bsl left/right swap + 2-way H completely in NEON regs!
+    mov     w11, #1
+    .p2align 4
+L_fors_auth_x2_loop:
+    ldp     d25, d26, [x4]
+    ldr     d27,      [x4, #16]
+    add     x4, x4, #24
+    ldp     d28, d29, [x5]
+    ldr     d30,      [x5, #16]
+    add     x5, x5, #24
+    zip1    v25.2d, v25.2d, v28.2d
+    zip1    v26.2d, v26.2d, v29.2d
+    zip1    v27.2d, v27.2d, v30.2d
+
+    // Lane masks: ~0 if (idx & 1) != 0 (cur is right -> lhs=auth, rhs=cur), else 0
+    tst     w6, #1
+    csetm   x9, ne
+    tst     w7, #1
+    csetm   x10, ne
+    fmov    d28, x9
+    ins     v28.d[1], x10
+
+    mov     v7.16b,  v28.16b
+    mov     v8.16b,  v28.16b
+    mov     v9.16b,  v28.16b
+    bsl     v7.16b,  v25.16b, v0.16b
+    bsl     v8.16b,  v26.16b, v1.16b
+    bsl     v9.16b,  v27.16b, v2.16b
+
+    mov     v10.16b, v28.16b
+    mov     v11.16b, v28.16b
+    mov     v12.16b, v28.16b
+    bsl     v10.16b, v0.16b,  v25.16b
+    bsl     v11.16b, v1.16b,  v26.16b
+    bsl     v12.16b, v2.16b,  v27.16b
+
+    lsr     w6, w6, #1
+    lsr     w7, w7, #1
+
+    mov     x9, x0
+    ld1r    {v0.2d}, [x9], #8
+    ld1r    {v1.2d}, [x9], #8
+    ld1r    {v2.2d}, [x9]
+
+    mov     x9, x8
+    ld1r    {v3.2d}, [x9], #8
+    ld1r    {v4.2d}, [x9], #8
+    ld1r    {v5.2d}, [x9]
+
+    rev     w12, w11                    // big-endian height
+    rev     w9,  w6                     // big-endian idx0
+    rev     w10, w7                     // big-endian idx1
+    orr     x9,  x12, x9,  lsl #32
+    orr     x10, x12, x10, lsl #32
+    fmov    d6,  x9
+    ins     v6.d[1], x10
+
+    mov     x9, #0x1F
+    dup     v13.2d, x9
+    movi    v14.16b, #0
+    movi    v15.16b, #0
+    movz    x9, #0x8000, lsl #48
+    dup     v16.2d, x9
+    movi    v17.16b, #0
+    movi    v18.16b, #0
+    movi    v19.16b, #0
+    movi    v20.16b, #0
+    movi    v21.16b, #0
+    movi    v22.16b, #0
+    movi    v23.16b, #0
+    movi    v24.16b, #0
+
+    bl      L_keccak_f1600_x2_core
+
+    add     w11, w11, #1
+    cmp     w11, #15
+    b.ne    L_fors_auth_x2_loop
+
+    ldr     x9,  [sp, #80]              // out0
+    ldr     x10, [sp, #88]              // out1
+    uzp1    v25.2d, v0.2d, v1.2d
+    uzp2    v26.2d, v0.2d, v1.2d
+    str     q25, [x9]
+    str     d2,  [x9, #16]
+    str     q26, [x10]
+    ext     v27.16b, v2.16b, v2.16b, #8
+    str     d27, [x10, #16]
+
+    ldp     d14, d15, [sp, #64]
+    ldp     d12, d13, [sp, #48]
+    ldp     d10, d11, [sp, #32]
+    ldp     d8,  d9,  [sp, #16]
+    ldp     x29, x30, [sp], #80
     ret
 
 #if defined(__APPLE__)
