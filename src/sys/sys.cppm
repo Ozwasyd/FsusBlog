@@ -249,6 +249,9 @@ public:
     // Reactor-thread-only batched interest updates (submitted atomically inside wait() on kqueue!)
     void queue_modify(int fd, std::uint64_t user_data, bool want_read, bool want_write);
     void queue_remove(int fd) noexcept;
+    // On macOS kqueue, ::close(fd) automatically deletes all attached kevents in-kernel;
+    // forget_closed_fd strips pending changelist entries and clears tracked state with zero syscalls.
+    void forget_closed_fd(int fd) noexcept;
     void wake() noexcept;
     [[nodiscard]] std::size_t wait(std::span<Event> out_events, int timeout_ms);
 

@@ -836,28 +836,53 @@ void QuicConnection::on_ack_frame(PnSpace space, const ParsedFrame& f, std::int6
         else acked_overflow.push_back(sid);
     };
 
-    for (auto it = sp.sent_packets.begin(); it != sp.sent_packets.end();) {
-        if (ack_contains(f, it->pn)) {
-            if (it->pn == f.largest_acked) {
-                newly_acked_largest = true;
-                largest_sent_ns = it->sent_ns;
+    auto process_acked = [&](const SentPacket& pkt) {
+        if (pkt.pn == f.largest_acked) {
+            newly_acked_largest = true;
+            largest_sent_ns = pkt.sent_ns;
+        }
+        if (pkt.ack_eliciting) newly_acked_ack_eliciting = true;
+        if (pkt.in_flight) {
+            newly_acked_bytes += pkt.bytes;
+            bytes_in_flight_ = (bytes_in_flight_ > pkt.bytes) ? (bytes_in_flight_ - pkt.bytes) : 0;
+        }
+        if (space == SpaceApp) {
+            pkt.stream_chunks.for_each([&](const SentStreamChunk& sc) {
+                if (auto* st = find_stream(sc.stream_id)) {
+                    if (st->in_flight_chunks > 0) --st->in_flight_chunks;
+                }
+                record_acked_sid(sc.stream_id);
+            });
+        }
+    };
+
+    // sent_packets is strictly sorted by ascending pn: O(1) pop_front for in-order ACKs,
+    // single-pass O(N) compaction for out-of-order ranges, and immediate break past largest_acked.
+    while (!sp.sent_packets.empty()) {
+        const auto& front = sp.sent_packets.front();
+        if (front.pn > f.largest_acked || !ack_contains(f, front.pn)) break;
+        process_acked(front);
+        sp.sent_packets.pop_front();
+    }
+    if (!sp.sent_packets.empty() && sp.sent_packets.front().pn <= f.largest_acked) {
+        const std::size_t n = sp.sent_packets.size();
+        std::size_t write_idx = 0;
+        std::size_t i = 0;
+        for (; i < n; ++i) {
+            auto& pkt = sp.sent_packets[i];
+            if (pkt.pn > f.largest_acked) break;
+            if (ack_contains(f, pkt.pn)) {
+                process_acked(pkt);
+            } else {
+                if (write_idx != i) sp.sent_packets[write_idx] = std::move(pkt);
+                ++write_idx;
             }
-            if (it->ack_eliciting) newly_acked_ack_eliciting = true;
-            if (it->in_flight) {
-                newly_acked_bytes += it->bytes;
-                bytes_in_flight_ = (bytes_in_flight_ > it->bytes) ? (bytes_in_flight_ - it->bytes) : 0;
+        }
+        if (write_idx != i) {
+            for (; i < n; ++i) {
+                sp.sent_packets[write_idx++] = std::move(sp.sent_packets[i]);
             }
-            if (space == SpaceApp) {
-                it->stream_chunks.for_each([&](const SentStreamChunk& sc) {
-                    if (auto* st = find_stream(sc.stream_id)) {
-                        if (st->in_flight_chunks > 0) --st->in_flight_chunks;
-                    }
-                    record_acked_sid(sc.stream_id);
-                });
-            }
-            it = sp.sent_packets.erase(it);
-        } else {
-            ++it;
+            sp.sent_packets.resize(write_idx);
         }
     }
 
@@ -925,33 +950,56 @@ void QuicConnection::detect_lost_packets(PnSpace space, std::int64_t now_ns) {
 
     std::int64_t latest_lost_sent_ns = 0;
     bool any_in_flight_lost = false;
-    for (auto it = sp.sent_packets.begin(); it != sp.sent_packets.end();) {
-        if (it->pn > *sp.largest_acked) {
-            ++it;
-            continue;
+    const std::uint64_t largest_acked = *sp.largest_acked;
+    auto handle_lost = [&](const SentPacket& pkt) {
+        if (pkt.in_flight) {
+            bytes_in_flight_ = (bytes_in_flight_ > pkt.bytes) ? (bytes_in_flight_ - pkt.bytes) : 0;
+            any_in_flight_lost = true;
+            latest_lost_sent_ns = std::max(latest_lost_sent_ns, pkt.sent_ns);
         }
-        const bool lost_by_pn = (*sp.largest_acked >= it->pn + kPacketThreshold);
-        const bool lost_by_time = (it->sent_ns <= lost_send_time);
-        if (lost_by_pn || lost_by_time) {
-            if (it->in_flight) {
-                bytes_in_flight_ = (bytes_in_flight_ > it->bytes) ? (bytes_in_flight_ - it->bytes) : 0;
-                any_in_flight_lost = true;
-                latest_lost_sent_ns = std::max(latest_lost_sent_ns, it->sent_ns);
+        ++stat_packets_lost_;
+        if (space == SpaceApp) {
+            pkt.stream_chunks.for_each([&](const SentStreamChunk& sc) {
+                if (auto* st = find_stream(sc.stream_id)) {
+                    if (st->in_flight_chunks > 0) --st->in_flight_chunks;
+                }
+            });
+        }
+        on_packet_lost(space, pkt);
+    };
+
+    while (!sp.sent_packets.empty()) {
+        const auto& front = sp.sent_packets.front();
+        if (front.pn > largest_acked) break;
+        const bool lost_by_pn = (largest_acked >= front.pn + kPacketThreshold);
+        const bool lost_by_time = (front.sent_ns <= lost_send_time);
+        if (!lost_by_pn && !lost_by_time) break;
+        handle_lost(front);
+        sp.sent_packets.pop_front();
+    }
+    if (!sp.sent_packets.empty() && sp.sent_packets.front().pn <= largest_acked) {
+        const std::size_t n = sp.sent_packets.size();
+        std::size_t write_idx = 0;
+        std::size_t i = 0;
+        for (; i < n; ++i) {
+            auto& pkt = sp.sent_packets[i];
+            if (pkt.pn > largest_acked) break;
+            const bool lost_by_pn = (largest_acked >= pkt.pn + kPacketThreshold);
+            const bool lost_by_time = (pkt.sent_ns <= lost_send_time);
+            if (lost_by_pn || lost_by_time) {
+                handle_lost(pkt);
+            } else {
+                const std::int64_t due = pkt.sent_ns + loss_delay;
+                if (sp.loss_time_ns == 0 || due < sp.loss_time_ns) sp.loss_time_ns = due;
+                if (write_idx != i) sp.sent_packets[write_idx] = std::move(pkt);
+                ++write_idx;
             }
-            ++stat_packets_lost_;
-            if (space == SpaceApp) {
-                it->stream_chunks.for_each([&](const SentStreamChunk& sc) {
-                    if (auto* st = find_stream(sc.stream_id)) {
-                        if (st->in_flight_chunks > 0) --st->in_flight_chunks;
-                    }
-                });
+        }
+        if (write_idx != i) {
+            for (; i < n; ++i) {
+                sp.sent_packets[write_idx++] = std::move(sp.sent_packets[i]);
             }
-            on_packet_lost(space, *it);
-            it = sp.sent_packets.erase(it);
-        } else {
-            const std::int64_t due = it->sent_ns + loss_delay;
-            if (sp.loss_time_ns == 0 || due < sp.loss_time_ns) sp.loss_time_ns = due;
-            ++it;
+            sp.sent_packets.resize(write_idx);
         }
     }
 
@@ -1656,9 +1704,11 @@ std::size_t QuicConnection::read_stream(std::uint64_t stream_id, std::vector<std
     auto& st = *st_ptr;
     const std::size_t take = std::min(max_bytes, st.rx_ready.size());
     if (take > 0) {
-        // A small final read can hand off the allocation without growing either buffer.
+        // A small final read can hand off the allocation without growing either buffer,
+        // including into recycled RequestStream buffers that already have bounded capacity.
         if (st.rx_fin_seen && st.rx_ready.head == 0 && take == st.rx_ready.buf.size() &&
-            st.rx_ready.buf.capacity() <= MaxUdpDatagramBytes && out.capacity() == 0) {
+            st.rx_ready.buf.capacity() <= MaxUdpDatagramBytes &&
+            out.empty() && out.capacity() <= MaxUdpDatagramBytes) {
             out.swap(st.rx_ready.buf);
         } else {
             st.rx_ready.read_into(out, take);

@@ -1882,6 +1882,22 @@ struct H2ConnState {
     H2ConnState(const H2ConnState&) = delete;
     H2ConnState& operator=(const H2ConnState&) = delete;
 
+    void reset_for_reuse(http2::ConnectionConfig cfg) noexcept {
+        in_flight_cancels.cancel_all();
+        for (auto& item : pending_completions) {
+            if (item.response.sendfile_fd >= 0) sys::close_fd(item.response.sendfile_fd);
+        }
+        pending_completions.clear();
+        input_end = 0;
+        consumed = 0;
+        connection.reset_for_reuse(std::move(cfg));
+        output.reset_for_reuse();
+        next_send_wake_ns = 0;
+        file_read_ready_for_drive = false;
+        read_eof = false;
+        closing = false;
+    }
+
     // Leave receive buffer uninitialized: only bytes written by recv/handoff are read.
     std::array<std::uint8_t, InputCap> input;
     std::size_t input_end = 0;
@@ -2082,8 +2098,8 @@ ParseStep try_parse_http_view(ConnState& cs, const char* base, std::size_t avail
     }
     if (target.empty() || target[0] != '/') [[unlikely]] return ParseStep::BadRequest;
 
-    // Recycle BOTH out_req.headers vector storage AND inner std::string capacities in place (zero malloc/free!).
-    out_req.reset_non_headers_for_reuse();
+    // Recycle BOTH out_req.headers vector storage AND inner std::string/route_params capacities in place!
+    out_req.reset_non_headers_for_reuse(true);
     const std::size_t prev_hdr_cnt = out_req.headers.size();
     if (out_req.headers.capacity() < 16) out_req.headers.reserve(16);
     out_req.remote_ip.assign(cs.remote_ip);
@@ -2319,7 +2335,31 @@ inline constexpr std::string_view kStaticSecBlockH1 =
 [[nodiscard]] std::size_t serialize_http_headers_fast(
     const Request& req, const Response& resp, bool keep_alive,
     std::string_view alt_svc, char* dst, std::size_t dst_cap) noexcept {
-    if (!resp.headers.empty()) [[unlikely]] return 0;
+    if (!resp.headers.empty()) {
+        for (const auto& h : resp.headers) {
+            const std::size_t hlen = h.name.size();
+            switch (hlen) {
+                case 7:  if (ascii_iequals(h.name, "Alt-Svc")) return 0; break;
+                case 10: if (ascii_iequals(h.name, "Connection")) return 0; break;
+                case 12: if (ascii_iequals(h.name, "Content-Type")) return 0; break;
+                case 14: if (ascii_iequals(h.name, "Content-Length")) return 0; break;
+                case 15:
+                    if (resp.use_static_security_headers &&
+                        (ascii_iequals(h.name, "X-Frame-Options") ||
+                         ascii_iequals(h.name, "Referrer-Policy") ||
+                         ascii_iequals(h.name, wire::headers::TraceId))) return 0;
+                    break;
+                case 18: if (resp.use_static_security_headers && ascii_iequals(h.name, "Permissions-Policy")) return 0; break;
+                case 22: if (resp.use_static_security_headers && ascii_iequals(h.name, "X-Content-Type-Options")) return 0; break;
+                case 23: if (resp.use_static_security_headers && ascii_iequals(h.name, "Content-Security-Policy")) return 0; break;
+                case 25: if (resp.use_static_security_headers && ascii_iequals(h.name, "Strict-Transport-Security")) return 0; break;
+                default:
+                    if (resp.use_static_security_headers && hlen == wire::headers::TraceId.size() &&
+                        ascii_iequals(h.name, wire::headers::TraceId)) return 0;
+                    break;
+            }
+        }
+    }
 
     char* p = dst;
     char* const end = dst + dst_cap;
@@ -2377,6 +2417,15 @@ inline constexpr std::string_view kStaticSecBlockH1 =
         if (!put_sv(Response::fast_header_h1_prefix(fh.id))) return 0;
         if (!put_raw(fh.val, fh.len)) return 0;
         if (!put_raw("\r\n", 2)) return 0;
+    }
+
+    if (!resp.headers.empty()) {
+        for (const auto& h : resp.headers) {
+            if (!put_raw(h.name.data(), h.name.size())) return 0;
+            if (!put_raw(": ", 2)) return 0;
+            if (!put_raw(h.value.data(), h.value.size())) return 0;
+            if (!put_raw("\r\n", 2)) return 0;
+        }
     }
 
     if (!alt_svc.empty()) {
@@ -2730,11 +2779,13 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
             // O(1) flat direct-indexed FD table + dense active list + per-reactor ConnState freelist
             constexpr int kFlatLimit = 65536;
             constexpr std::size_t kMaxConnFreePool = 256;
+            constexpr std::size_t kMaxH2FreePool = 16;
             struct FlatConnTable {
                 std::vector<std::unique_ptr<ConnState>> flat;
                 std::unordered_map<int, std::unique_ptr<ConnState>> overflow;
                 std::vector<int> active_fds;
                 std::vector<std::unique_ptr<ConnState>> free_pool;
+                std::vector<std::unique_ptr<H2ConnState>> h2_free_pool;
 
                 std::unique_ptr<ConnState> acquire() {
                     if (!free_pool.empty()) {
@@ -2743,6 +2794,16 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         return ptr;
                     }
                     return std::make_unique<ConnState>();
+                }
+
+                std::unique_ptr<H2ConnState> acquire_h2(http2::ConnectionConfig cfg) {
+                    if (!h2_free_pool.empty()) {
+                        auto ptr = std::move(h2_free_pool.back());
+                        h2_free_pool.pop_back();
+                        ptr->reset_for_reuse(std::move(cfg));
+                        return ptr;
+                    }
+                    return std::make_unique<H2ConnState>(std::move(cfg));
                 }
 
                 ConnState* find(int fd) noexcept {
@@ -2788,9 +2849,15 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         recycled = std::move(it->second);
                         overflow.erase(it);
                     }
-                    if (recycled && free_pool.size() < kMaxConnFreePool) {
-                        recycled->reset_for_reuse();
-                        free_pool.push_back(std::move(recycled));
+                    if (recycled) {
+                        if (recycled->h2 && h2_free_pool.size() < kMaxH2FreePool) {
+                            recycled->h2->reset_for_reuse(http2::ConnectionConfig{});
+                            h2_free_pool.push_back(std::move(recycled->h2));
+                        }
+                        if (free_pool.size() < kMaxConnFreePool) {
+                            recycled->reset_for_reuse();
+                            free_pool.push_back(std::move(recycled));
+                        }
                     }
                 }
             } conns;
@@ -2836,7 +2903,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     }
                     conns.erase(cfd);
                 }
-                wctx.poller.queue_remove(cfd);
+                wctx.poller.forget_closed_fd(cfd);
                 sys::close_fd(cfd);
             };
 
@@ -3742,8 +3809,9 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     }
                     drain_tls_into_h2();
                 } else {
-                    const auto buffered = h2.input_end - h2.consumed;
-                    if (readable && !h2.closing && !h2.read_eof && h2.output.can_accept() && buffered < H2ConnState::InputCap) {
+                    for (unsigned rpass = 0; rpass < 4 && readable && !h2.closing && !h2.read_eof && h2.output.can_accept(); ++rpass) {
+                        const auto buffered = h2.input_end - h2.consumed;
+                        if (buffered >= H2ConnState::InputCap) break;
                         const std::size_t desired_read = h2.connection.has_receiving_stream()
                             ? (32 * 1024)
                             : http2::DefaultMaxFramePayload;
@@ -3761,11 +3829,14 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         if (n == 0 && !blocked) {
                             h2.read_eof = true;
                             if (!h2.connection.active() && h2.pending_completions.empty()) h2.closing = true;
+                            break;
                         }
                         if (n > 0) {
                             h2.input_end += static_cast<std::size_t>(n);
                             cs.last_activity_ns = now_ns;
+                            if (static_cast<std::size_t>(n) < limit) break;
                         }
+                        if (blocked) break;
                     }
                 }
 
@@ -4526,7 +4597,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                                     cs.protocol = ConnProtocol::Http2;
                                     cs.header_start_ns = 0;
                                     impl_->server_stats.add(ServerStat::H2Connections);
-                                    cs.h2 = std::make_unique<H2ConnState>(http2::ConnectionConfig{
+                                    cs.h2 = conns.acquire_h2(http2::ConnectionConfig{
                                         .max_concurrent_streams = impl_->cfg.h2_max_concurrent_streams,
                                         .adaptive_bdp = impl_->cfg.adaptive_transport,
                                         .initial_pressure = impl_->current_pressure(),
@@ -4663,7 +4734,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             cs.protocol = ConnProtocol::Http2;
                             cs.header_start_ns = 0;
                             impl_->server_stats.add(ServerStat::H2Connections);
-                            cs.h2 = std::make_unique<H2ConnState>(http2::ConnectionConfig{
+                            cs.h2 = conns.acquire_h2(http2::ConnectionConfig{
                                 .max_concurrent_streams = impl_->cfg.h2_max_concurrent_streams,
                                 .adaptive_bdp = impl_->cfg.adaptive_transport,
                                 .initial_pressure = impl_->current_pressure(),
@@ -5213,11 +5284,14 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     auto& peer = *peers[i];
                     if (push_pressure) peer.conn.apply_pressure(cur_pressure);
                     const std::int64_t dl = peer.conn.next_deadline_ns();
+                    bool mutated = false;
                     if (dl > 0 && dl <= now_ns) {
                         peer.conn.on_timeout(now_ns, make_file_reader(peer));
                         flush_peer(peer, now_ns);
+                        mutated = true;
                     } else if (peer.conn.has_responding_streams() || peer.conn.wants_file_window_poll()) {
                         flush_peer(peer, now_ns);
+                        mutated = true;
                     }
                     if (peer.conn.is_closed()) {
                         erase_peer(peers[i]);
@@ -5225,7 +5299,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         peers.pop_back();
                         continue;
                     }
-                    const std::int64_t next_dl = peer.conn.next_deadline_ns();
+                    const std::int64_t next_dl = mutated ? peer.conn.next_deadline_ns() : dl;
                     if (next_dl > 0 && (earliest_dl == 0 || next_dl < earliest_dl)) {
                         earliest_dl = next_dl;
                     }

@@ -483,11 +483,13 @@ namespace {
         case 25:
             if (ascii_iequals(name, wire::headers::SearchIndexPages)) return static_cast<int>(Response::FastHeaderId::SearchIndexPages);
             return -1;
-        case 30:
-            if (ascii_iequals(name, wire::headers::SearchIndexGeneration)) return static_cast<int>(Response::FastHeaderId::SearchIndexGeneration);
-            return -1;
-        case 35:
+        case 27:
+            static_assert(wire::headers::PublicArticleMediaPresent.size() == 27);
             if (ascii_iequals(name, wire::headers::PublicArticleMediaPresent)) return static_cast<int>(Response::FastHeaderId::PublicArticleMediaPresent);
+            return -1;
+        case 30:
+            static_assert(wire::headers::SearchIndexGeneration.size() == 30);
+            if (ascii_iequals(name, wire::headers::SearchIndexGeneration)) return static_cast<int>(Response::FastHeaderId::SearchIndexGeneration);
             return -1;
         default:
             return -1;
@@ -610,11 +612,81 @@ void Response::clear_cookie(std::string_view name, bool secure) {
     add_set_cookie(name, "", opts);
 }
 
+Response::Response(Response&& other) noexcept
+    : status(other.status),
+      content_type_kind_(other.content_type_kind_),
+      custom_content_type_(std::move(other.custom_content_type_)),
+      fast_header_count_(other.fast_header_count_),
+      fast_header_mask_(other.fast_header_mask_),
+      headers(std::move(other.headers)),
+      lifetime_guard(std::move(other.lifetime_guard)),
+      rcu_pin(std::move(other.rcu_pin)),
+      shared_body(other.shared_body),
+      precompressed_gzip_body(other.precompressed_gzip_body),
+      owned_body(std::move(other.owned_body)),
+      allow_dynamic_gzip(other.allow_dynamic_gzip),
+      worker_lane(other.worker_lane),
+      use_static_security_headers(other.use_static_security_headers),
+      deferred_registration(std::move(other.deferred_registration)),
+      deferred_work(std::move(other.deferred_work)),
+      sendfile_fd(other.sendfile_fd),
+      sendfile_offset(other.sendfile_offset),
+      sendfile_length(other.sendfile_length),
+      sendfile_burst_bytes(other.sendfile_burst_bytes),
+      sendfile_pace_bytes_per_sec(other.sendfile_pace_bytes_per_sec),
+      sendfile_still_valid(std::move(other.sendfile_still_valid)) {
+    for (std::uint8_t i = 0; i < fast_header_count_; ++i) {
+        fast_headers_[i].id = other.fast_headers_[i].id;
+        fast_headers_[i].len = other.fast_headers_[i].len;
+        if (other.fast_headers_[i].len > 0) {
+            std::memcpy(fast_headers_[i].val, other.fast_headers_[i].val, other.fast_headers_[i].len);
+        }
+    }
+    other.fast_header_count_ = 0;
+    other.fast_header_mask_ = 0;
+}
+
+Response& Response::operator=(Response&& other) noexcept {
+    if (this != &other) {
+        status = other.status;
+        content_type_kind_ = other.content_type_kind_;
+        custom_content_type_ = std::move(other.custom_content_type_);
+        fast_header_count_ = other.fast_header_count_;
+        fast_header_mask_ = other.fast_header_mask_;
+        for (std::uint8_t i = 0; i < fast_header_count_; ++i) {
+            fast_headers_[i].id = other.fast_headers_[i].id;
+            fast_headers_[i].len = other.fast_headers_[i].len;
+            if (other.fast_headers_[i].len > 0) {
+                std::memcpy(fast_headers_[i].val, other.fast_headers_[i].val, other.fast_headers_[i].len);
+            }
+        }
+        other.fast_header_count_ = 0;
+        other.fast_header_mask_ = 0;
+        headers = std::move(other.headers);
+        lifetime_guard = std::move(other.lifetime_guard);
+        rcu_pin = std::move(other.rcu_pin);
+        shared_body = other.shared_body;
+        precompressed_gzip_body = other.precompressed_gzip_body;
+        owned_body = std::move(other.owned_body);
+        allow_dynamic_gzip = other.allow_dynamic_gzip;
+        worker_lane = other.worker_lane;
+        use_static_security_headers = other.use_static_security_headers;
+        deferred_registration = std::move(other.deferred_registration);
+        deferred_work = std::move(other.deferred_work);
+        sendfile_fd = other.sendfile_fd;
+        sendfile_offset = other.sendfile_offset;
+        sendfile_length = other.sendfile_length;
+        sendfile_burst_bytes = other.sendfile_burst_bytes;
+        sendfile_pace_bytes_per_sec = other.sendfile_pace_bytes_per_sec;
+        sendfile_still_valid = std::move(other.sendfile_still_valid);
+    }
+    return *this;
+}
+
 Response::Response(const Response& other)
     : status(other.status),
       content_type_kind_(other.content_type_kind_),
       custom_content_type_(other.custom_content_type_),
-      fast_headers_(other.fast_headers_),
       fast_header_count_(other.fast_header_count_),
       fast_header_mask_(other.fast_header_mask_),
       headers(other.headers),
@@ -632,7 +704,15 @@ Response::Response(const Response& other)
       sendfile_length(other.sendfile_length),
       sendfile_burst_bytes(other.sendfile_burst_bytes),
       sendfile_pace_bytes_per_sec(other.sendfile_pace_bytes_per_sec),
-      sendfile_still_valid(other.sendfile_still_valid) {}
+      sendfile_still_valid(other.sendfile_still_valid) {
+    for (std::uint8_t i = 0; i < fast_header_count_; ++i) {
+        fast_headers_[i].id = other.fast_headers_[i].id;
+        fast_headers_[i].len = other.fast_headers_[i].len;
+        if (other.fast_headers_[i].len > 0) {
+            std::memcpy(fast_headers_[i].val, other.fast_headers_[i].val, other.fast_headers_[i].len);
+        }
+    }
+}
 
 Response& Response::operator=(const Response& other) {
     if (this != &other) {
@@ -1832,22 +1912,17 @@ H2RequestStatus prepare_framed_request(
 
     for (const auto& f : fields) {
         const std::string_view name = f.name, value = f.value;
-        if (name.empty() || trim_ows(value) != value) [[unlikely]] {
+        if (name.empty()) [[unlikely]] {
             request.headers.clear();
             return H2RequestStatus::Malformed;
-        }
-        for (unsigned char c : value) {
-            if ((c < 0x20u && c != '\t') || c == 0x7fu) [[unlikely]] {
-                request.headers.clear();
-                return H2RequestStatus::Malformed;
-            }
         }
         if (name.front() == ':') {
             if (regular != 0) [[unlikely]] { request.headers.clear(); return H2RequestStatus::Malformed; }
             std::optional<std::string_view>* slot = nullptr;
+            bool is_path = false;
             switch (name.size()) {
                 case 5:
-                    if (name == ":path") slot = &target;
+                    if (name == ":path") { slot = &target; is_path = true; }
                     break;
                 case 7:
                     if (name == ":method") slot = &method;
@@ -1860,8 +1935,35 @@ H2RequestStatus prepare_framed_request(
                     break;
             }
             if (!slot || slot->has_value()) [[unlikely]] { request.headers.clear(); return H2RequestStatus::Malformed; }
+            if (is_path) {
+                // Single-pass strict :path validation: rejects CTLs, SP/TAB (hence OWS), DEL, and '#'.
+                for (unsigned char c : value) {
+                    if (c <= 0x20u || c == 0x7fu || c == '#') [[unlikely]] {
+                        request.headers.clear();
+                        return H2RequestStatus::Malformed;
+                    }
+                }
+            } else {
+                if (trim_ows(value) != value) [[unlikely]] { request.headers.clear(); return H2RequestStatus::Malformed; }
+                for (unsigned char c : value) {
+                    if ((c < 0x20u && c != '\t') || c == 0x7fu) [[unlikely]] {
+                        request.headers.clear();
+                        return H2RequestStatus::Malformed;
+                    }
+                }
+            }
             *slot = value;
             continue;
+        }
+        if (trim_ows(value) != value) [[unlikely]] {
+            request.headers.clear();
+            return H2RequestStatus::Malformed;
+        }
+        for (unsigned char c : value) {
+            if ((c < 0x20u && c != '\t') || c == 0x7fu) [[unlikely]] {
+                request.headers.clear();
+                return H2RequestStatus::Malformed;
+            }
         }
         ++regular;
         if (!is_valid_token_lower(name)) [[unlikely]] { request.headers.clear(); return H2RequestStatus::Malformed; }
@@ -1925,9 +2027,6 @@ H2RequestStatus prepare_framed_request(
         (host && (!is_valid_authority_sv(*host) || !ascii_iequals(canonical_host, *host)))) [[unlikely]] {
         request.headers.clear();
         return H2RequestStatus::Malformed;
-    }
-    for (unsigned char c : *target) {
-        if (c <= 0x20u || c == 0x7fu || c == '#') [[unlikely]] { request.headers.clear(); return H2RequestStatus::Malformed; }
     }
     if (end_stream && declared.value_or(0) != 0) [[unlikely]] { request.headers.clear(); return H2RequestStatus::Malformed; }
     if (!assign_request_target(*target, request)) [[unlikely]] {

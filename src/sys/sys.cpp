@@ -1266,6 +1266,29 @@ void EventPoller::queue_remove(int fd) noexcept {
 #endif
 }
 
+void EventPoller::forget_closed_fd(int fd) noexcept {
+    if (fd < 0) return;
+#if defined(__APPLE__)
+    if (static_cast<std::size_t>(fd) < tracked_.size()) {
+        tracked_[static_cast<std::size_t>(fd)] = TrackedFd{};
+    }
+    if (!pending_changes_.empty()) {
+        auto* ch = reinterpret_cast<struct kevent*>(pending_changes_.data());
+        const std::size_t cnt = pending_changes_.size() / sizeof(struct kevent);
+        std::size_t keep = 0;
+        for (std::size_t i = 0; i < cnt; ++i) {
+            if (static_cast<int>(ch[i].ident) != fd) {
+                if (keep != i) ch[keep] = ch[i];
+                ++keep;
+            }
+        }
+        pending_changes_.resize(keep * sizeof(struct kevent));
+    }
+#else
+    remove(fd);
+#endif
+}
+
 void EventPoller::wake() noexcept {
     // Full fence ensures producer's queued item is globally visible before wake_signaled_ test
     std::atomic_thread_fence(std::memory_order_seq_cst);

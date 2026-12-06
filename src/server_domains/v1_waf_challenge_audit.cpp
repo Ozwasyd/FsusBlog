@@ -42,19 +42,47 @@ namespace {
     return true;
 }
 
-// Single-pass scan for "googlebot", "bingbot", or "baiduspider" (eliminates 3 full UA scans per request)
+// Single-pass SWAR-accelerated scan for "googlebot", "bingbot", or "baiduspider"
+// (skips 8 bytes per cycle on normal User-Agent headers with zero false negatives).
 [[nodiscard]] bool ua_claims_search_crawler(std::string_view ua) noexcept {
     const std::size_t n = ua.size();
     if (n < 7) return false;
-    const char* p = ua.data();
-    for (std::size_t i = 0; i + 7 <= n; ++i) {
-        const char ch = p[i];
+    const char* const p = ua.data();
+    const std::size_t limit = n - 6; // valid start indices are [0, limit)
+    std::size_t i = 0;
+    auto check_at = [&](std::size_t idx) noexcept -> bool {
+        const char ch = p[idx];
         if (ch == 'b' || ch == 'B') {
-            if (icase_prefix_eq(p + i + 1, "ingbot")) return true;
-            if (i + 11 <= n && icase_prefix_eq(p + i + 1, "aiduspider")) return true;
+            if (icase_prefix_eq(p + idx + 1, "ingbot")) return true;
+            if (idx + 11 <= n && icase_prefix_eq(p + idx + 1, "aiduspider")) return true;
         } else if (ch == 'g' || ch == 'G') {
-            if (i + 9 <= n && icase_prefix_eq(p + i + 1, "ooglebot")) return true;
+            if (idx + 9 <= n && icase_prefix_eq(p + idx + 1, "ooglebot")) return true;
         }
+        return false;
+    };
+    if constexpr (std::endian::native == std::endian::little) {
+        constexpr std::uint64_t kOnes = 0x0101010101010101ULL;
+        constexpr std::uint64_t kHigh = 0x8080808080808080ULL;
+        constexpr std::uint64_t kLowBit = 0x2020202020202020ULL;
+        constexpr std::uint64_t kB = 0x6262626262626262ULL;
+        constexpr std::uint64_t kG = 0x6767676767676767ULL;
+        while (i + 8 <= limit) {
+            std::uint64_t w;
+            std::memcpy(&w, p + i, 8);
+            const std::uint64_t lw = w | kLowBit;
+            const std::uint64_t xb = lw ^ kB;
+            const std::uint64_t xg = lw ^ kG;
+            std::uint64_t mask = (((xb - kOnes) & ~xb) | ((xg - kOnes) & ~xg)) & kHigh;
+            while (mask != 0) {
+                const std::size_t off = static_cast<std::size_t>(std::countr_zero(mask)) >> 3;
+                if (check_at(i + off)) [[unlikely]] return true;
+                mask &= (mask - 1);
+            }
+            i += 8;
+        }
+    }
+    for (; i < limit; ++i) {
+        if (check_at(i)) [[unlikely]] return true;
     }
     return false;
 }

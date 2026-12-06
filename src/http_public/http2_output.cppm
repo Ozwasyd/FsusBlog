@@ -35,6 +35,7 @@ public:
     [[nodiscard]] WriteResult flush_wide(WriteRef writer);
     [[nodiscard]] WriteResult flush_fd(int fd) noexcept;
     [[nodiscard]] bool empty() const noexcept { return count_ == 0; }
+    void reset_for_reuse() noexcept;
 
 private:
     struct Charge {
@@ -43,11 +44,11 @@ private:
         std::size_t bytes = 0;
     };
     static constexpr std::size_t InlinePayload = 8;
-    static constexpr std::size_t InlineRingCap = 16;
+    static constexpr std::size_t InlineRingCap = 32;
     static constexpr std::size_t CopySlabCap = 65536; // Power-of-two circular byte slab for contiguous HEADERS+DATA coalescing
     static constexpr std::size_t CopySlabMaxEntry = 8192;
     struct Frame {
-        // Keep a small control payload adjacent to its header for writev.
+        // Keep a small control payload adjacent to its header for writev (uninitialized until written).
         std::array<std::uint8_t, FrameHeaderSize + InlinePayload> prefix;
         std::uint8_t prefix_size = FrameHeaderSize;
         std::uint32_t slab_consume = 0;

@@ -105,11 +105,11 @@ public:
     [[nodiscard]] std::span<const std::uint8_t> require_aeds_body(std::size_t max_bytes) const;
 
     void reset_for_reuse() noexcept {
-        reset_non_headers_for_reuse();
+        reset_non_headers_for_reuse(false);
         headers.clear();
     }
 
-    void reset_non_headers_for_reuse() noexcept {
+    void reset_non_headers_for_reuse(bool preserve_route_params = false) noexcept {
         method = Method::Get;
         raw_method.clear();
         scheme.assign("http");
@@ -126,7 +126,7 @@ public:
         trace_id.clear();
         query_params.clear();
         cookies.clear();
-        route_params.clear();
+        if (!preserve_route_params) route_params.clear();
         body.clear();
         fast_hdr_idx_.fill(-1);
         fast_hdr_indexed_ = false;
@@ -155,8 +155,8 @@ class Response {
 public:
     Response() noexcept = default;
     ~Response() noexcept = default;
-    Response(Response&&) noexcept = default;
-    Response& operator=(Response&&) noexcept = default;
+    Response(Response&& other) noexcept;
+    Response& operator=(Response&& other) noexcept;
     Response(const Response& other);
     Response& operator=(const Response& other);
 
@@ -205,15 +205,15 @@ public:
         Count = 10,
     };
 
-    struct FastHeaderSlot {
-        FastHeaderId id = FastHeaderId::CacheControl;
-        std::uint8_t len = 0;
-        char val[38]{};
-        [[nodiscard]] std::string_view value() const noexcept { return {val, len}; }
-    };
-
     static constexpr std::size_t kInlineFastHeaders = 4;
     static constexpr std::size_t kInlineFastHeaderMaxVal = 38;
+
+    struct FastHeaderSlot {
+        FastHeaderId id;
+        std::uint8_t len;
+        char val[kInlineFastHeaderMaxVal];
+        [[nodiscard]] std::string_view value() const noexcept { return {val, len}; }
+    };
 
     [[nodiscard]] static constexpr std::string_view fast_header_name(FastHeaderId id) noexcept {
         switch (id) {
@@ -238,7 +238,7 @@ public:
             case FastHeaderId::Vary: return "vary";
             case FastHeaderId::ETag: return "etag";
             case FastHeaderId::SearchIndexGeneration: return "x-fsus-search-index-generation";
-            case FastHeaderId::PublicArticleMediaPresent: return "x-fsus-public-article-media-present";
+            case FastHeaderId::PublicArticleMediaPresent: return "x-fsus-public-article-media";
             case FastHeaderId::SearchTotal: return "x-fsus-search-total";
             case FastHeaderId::SearchIndexPages: return "x-fsus-search-index-pages";
             case FastHeaderId::RetryAfter: return "retry-after";
@@ -254,7 +254,7 @@ public:
             case FastHeaderId::Vary: return "Vary: ";
             case FastHeaderId::ETag: return "ETag: ";
             case FastHeaderId::SearchIndexGeneration: return "X-Fsus-Search-Index-Generation: ";
-            case FastHeaderId::PublicArticleMediaPresent: return "X-Fsus-Public-Article-Media-Present: ";
+            case FastHeaderId::PublicArticleMediaPresent: return "X-Fsus-Public-Article-Media: ";
             case FastHeaderId::SearchTotal: return "X-Fsus-Search-Total: ";
             case FastHeaderId::SearchIndexPages: return "X-Fsus-Search-Index-Pages: ";
             case FastHeaderId::RetryAfter: return "Retry-After: ";
@@ -263,7 +263,9 @@ public:
         }
     }
 
-    std::array<FastHeaderSlot, kInlineFastHeaders> fast_headers_{};
+    // Leave fast_headers_ uninitialized on construction: only indices [0, fast_header_count_) are read,
+    // saving 160 B of zero-fill per Response while keeping sizeof(Response) compact.
+    std::array<FastHeaderSlot, kInlineFastHeaders> fast_headers_;
     std::uint8_t fast_header_count_ = 0;
     std::uint16_t fast_header_mask_ = 0;
 

@@ -26,6 +26,13 @@ class Decoder {
 public:
     [[nodiscard]] DecodeStatus decode(std::span<const std::uint8_t> block, std::vector<Header>& output);
 
+    void reset() noexcept {
+        dynamic_.clear();
+        bytes_ = 0;
+        capacity_ = DynamicCapacity;
+        usable_ = true;
+    }
+
 private:
     std::deque<Header> dynamic_;
     std::size_t bytes_ = 0;
