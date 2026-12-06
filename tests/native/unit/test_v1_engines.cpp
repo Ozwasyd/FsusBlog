@@ -1063,6 +1063,133 @@ void test_wave3_vm_safety_and_quota_regressions() {
     std::cout << "  [PASS] Wave-3 Lua/JS VM Memory-Safety & Deterministic Quota Hardening\n";
 }
 
+void test_phase36_p256_argon2_jpeg_simd() {
+    // 1. P-256 Half-Z + Single-Frame Shamir + Co-Z edge cases (including d=1 -> Q==G!)
+    {
+        std::array<std::uint8_t, 32> d_one{};
+        d_one[31] = 1;
+        auto kp_g = crypto::p256_load_pkcs8(d_one);
+        require(kp_g.has_value(), "Phase 36 P-256 d=1 (Q==G) keypair loads");
+        const std::string msg_g = "phase36-p256-q-equals-g-edge";
+        auto sig_g = crypto::p256_sign_p1363(kp_g->private_scalar, as_bytes(msg_g));
+        check(crypto::p256_verify_p1363(kp_g->uncompressed_public, as_bytes(msg_g), sig_g),
+              "Phase 36 P-256 Half-Z Shamir verify passes for Q==G");
+        auto der_g = crypto::p256_sign_der(kp_g->private_scalar, as_bytes(msg_g));
+        check(crypto::p256_verify_der(kp_g->uncompressed_public, as_bytes(msg_g), der_g),
+              "Phase 36 P-256 DER verify passes for Q==G");
+
+        auto bad_sig = sig_g;
+        bad_sig[0] ^= 0x01u;
+        check(!crypto::p256_verify_p1363(kp_g->uncompressed_public, as_bytes(msg_g), bad_sig),
+              "Phase 36 P-256 rejects tampered r");
+        auto bad_pub = kp_g->uncompressed_public;
+        bad_pub[64] ^= 0x01u;
+        check(!crypto::p256_verify_p1363(bad_pub, as_bytes(msg_g), sig_g),
+              "Phase 36 P-256 rejects off-curve public key");
+
+        for (int i = 0; i < 16; ++i) {
+            auto kp = crypto::p256_generate_keypair();
+            const std::string m = std::format("phase36-msg-{}-{}", i, i * 1337);
+            auto s = crypto::p256_sign_p1363(kp.private_scalar, as_bytes(m));
+            check(crypto::p256_verify_p1363(kp.uncompressed_public, as_bytes(m), s),
+                  "Phase 36 P-256 random keypair sign+verify parity");
+        }
+    }
+
+    // 2. BLAKE2b RFC 7693 + Argon2id RFC 9106 (p=4 multi-lane xor_dst=true & p=1 single-lane)
+    {
+        auto b2_empty = v1_crypto::blake2b({}, 64);
+        check(to_lower_hex(b2_empty).starts_with("786a02f742015903c6c6fd852552d272"),
+              "Phase 36 BLAKE2b-512 empty RFC 7693 vector");
+        const std::string abc = "abc";
+        auto b2_abc = v1_crypto::blake2b(as_bytes(abc), 64);
+        check(to_lower_hex(b2_abc) ==
+              "ba80a53f981c4d0d6a2797b69f12f6e94c212f14685ac4b74b12bb6fdbffa2d1"
+              "7d87c5392aab792dc252d5de4533cc9518d38aa8dbf1925ab92386edd4009923",
+              "Phase 36 BLAKE2b-512 'abc' RFC 7693 vector");
+
+        // RFC 9106 Section 5.3 Argon2id test vector: t=3, m=32 KiB, p=4, tag=32B
+        std::array<std::uint8_t, 32> pwd{}; pwd.fill(0x01);
+        std::array<std::uint8_t, 16> salt{}; salt.fill(0x02);
+        std::array<std::uint8_t, 8> sec{}; sec.fill(0x03);
+        std::array<std::uint8_t, 12> ad{}; ad.fill(0x04);
+        auto tag_rfc = v1_crypto::argon2id_hash(
+            pwd, salt, v1_crypto::Argon2Params{.time_cost = 3, .memory_kib = 32, .parallelism = 4, .tag_len = 32}, sec, ad);
+        check(to_lower_hex(tag_rfc) == "0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659",
+              "Phase 36 Argon2id RFC 9106 Section 5.3 official vector (p=4, t=3, m=32, FEAT_SHA3 4-way XAR/EOR3)");
+
+        // Single-lane p=1 multi-pass determinism
+        auto tag_p1_a = v1_crypto::argon2id_hash(
+            pwd, salt, v1_crypto::Argon2Params{.time_cost = 2, .memory_kib = 64, .parallelism = 1, .tag_len = 32});
+        auto tag_p1_b = v1_crypto::argon2id_hash(
+            pwd, salt, v1_crypto::Argon2Params{.time_cost = 2, .memory_kib = 64, .parallelism = 1, .tag_len = 32});
+        check(tag_p1_a.size() == 32 && tag_p1_a == tag_p1_b,
+              "Phase 36 Argon2id p=1 t=2 m=64KiB deterministic parity");
+    }
+
+    // 3. JPEG Q90 NEON ZigZag + 64-bit nz_mask sparse AC encode & in-place DHT decode edge cases
+    {
+        auto roundtrip_check = [&](const image::RgbaBitmap& src, int max_err, const char* label) {
+            auto jpg = image::encode_jpeg_q90(src);
+            require(jpg.size() > 100 && jpg[0] == 0xFF && jpg[1] == 0xD8, label);
+            auto dec = image::decode_jpeg(jpg);
+            require(dec.has_value() && dec->width == src.width && dec->height == src.height, label);
+            int worst = 0;
+            for (std::size_t i = 0; i < src.pixels.size(); i += 4) {
+                for (int c = 0; c < 3; ++c) {
+                    const int d = std::abs(static_cast<int>(src.pixels[i + c]) - static_cast<int>(dec->pixels[i + c]));
+                    if (d > worst) worst = d;
+                }
+                check(dec->pixels[i + 3] == 255, "JPEG decoded alpha is 255");
+            }
+            check(worst <= max_err, label);
+        };
+
+        // 3a. Solid flat color (ac_mask == 0 EOB-only path)
+        image::RgbaBitmap flat{16, 16, std::vector<std::uint8_t>(16 * 16 * 4, 255)};
+        for (std::size_t i = 0; i < flat.pixels.size(); i += 4) {
+            flat.pixels[i + 0] = 64; flat.pixels[i + 1] = 128; flat.pixels[i + 2] = 192;
+        }
+        roundtrip_check(flat, 4, "Phase 36 JPEG solid-flat (ac_mask==0) roundtrip");
+
+        // 3b. High-frequency alternating checkerboard (dense AC + bit-63 nz_mask)
+        image::RgbaBitmap checker{24, 24, std::vector<std::uint8_t>(24 * 24 * 4, 255)};
+        for (int y = 0; y < 24; ++y) {
+            for (int x = 0; x < 24; ++x) {
+                const std::uint8_t v = ((x ^ y) & 1) ? 240u : 16u;
+                const std::size_t o = (static_cast<std::size_t>(y) * 24 + static_cast<std::size_t>(x)) * 4;
+                checker.pixels[o + 0] = v; checker.pixels[o + 1] = static_cast<std::uint8_t>(255u - v); checker.pixels[o + 2] = v;
+            }
+        }
+        roundtrip_check(checker, 32, "Phase 36 JPEG high-frequency checkerboard (bit-63 AC) roundtrip");
+
+        // 3c. Non-multiple-of-8 odd dimensions (13x19 partial MCU edge clamping)
+        image::RgbaBitmap odd{13, 19, std::vector<std::uint8_t>(13 * 19 * 4, 255)};
+        for (int y = 0; y < 19; ++y) {
+            for (int x = 0; x < 13; ++x) {
+                const std::size_t o = (static_cast<std::size_t>(y) * 13 + static_cast<std::size_t>(x)) * 4;
+                odd.pixels[o + 0] = static_cast<std::uint8_t>(x * 19);
+                odd.pixels[o + 1] = static_cast<std::uint8_t>(y * 13);
+                odd.pixels[o + 2] = static_cast<std::uint8_t>((x + y) * 7);
+            }
+        }
+        roundtrip_check(odd, 16, "Phase 36 JPEG non-multiple-of-8 (13x19) roundtrip");
+
+        // 3d. Malformed DHT overflow (count=255 at bit-length 1 overflows FastSize=512) -> fail closed
+        const std::vector<std::uint8_t> bad_dht = {
+            0xFF, 0xD8,
+            0xFF, 0xC4, 0x00, 0x16, 0x00,
+            0x03, 0,0,0,0,0,0,0,0,0,0,0,0,0,0,0, // 3 codes of length 1 (> 2 possible!)
+            0x00, 0x01, 0x02,
+            0xFF, 0xD9
+        };
+        check(!image::decode_jpeg(bad_dht).has_value(),
+              "Phase 36 JPEG rejects malformed over-subscribed DHT fail-closed");
+    }
+
+    std::cout << "  [PASS] Phase 36 P-256 Half-Z/Shamir/Co-Z, ARM64 FEAT_SHA3 Argon2id/BLAKE2b & SIMD JPEG\n";
+}
+
 // Fast buffered HTTP/1.1 Keep-Alive client for real tail-latency measurements (zero 1-byte read overhead)
 
 const fsus::test::Registrar reg_zip_img_js{"engines", "zip_image_js", fsus::test::Tier::Fast, test_zip_and_image_and_js};
@@ -1071,5 +1198,6 @@ const fsus::test::Registrar reg_v1_biguint{"engines", "v1_biguint_division", fsu
 const fsus::test::Registrar reg_v1_stack{"engines", "v1_crypto_redis_js_lua", fsus::test::Tier::Fast, test_v1_crypto_redis_js_lua};
 const fsus::test::Registrar reg_redis_pool{"engines", "redis_lockfree_pool_and_pipeline", fsus::test::Tier::Fast, test_redis_lockfree_pool_and_pipeline};
 const fsus::test::Registrar reg_vm_safety{"engines", "wave3_vm_safety_and_quota", fsus::test::Tier::Fast, test_wave3_vm_safety_and_quota_regressions};
+const fsus::test::Registrar reg_phase36{"engines", "phase36_p256_argon2_jpeg_simd", fsus::test::Tier::Fast, test_phase36_p256_argon2_jpeg_simd};
 
 } // namespace

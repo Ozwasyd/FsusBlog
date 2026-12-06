@@ -396,12 +396,12 @@ struct JpegHuffTable {
     static constexpr int FastBits = 9;
     static constexpr int FastSize = 1 << FastBits;
     bool present = false;
-    std::array<int, 17> min_code{};
-    std::array<int, 17> max_code{};
-    std::array<int, 17> val_ptr{};
-    std::array<std::uint8_t, FastSize> fast_sym{};
-    std::array<std::uint8_t, FastSize> fast_len{};
-    std::vector<std::uint8_t> vals;
+    std::array<int, 17> min_code;
+    std::array<int, 17> max_code;
+    std::array<int, 17> val_ptr;
+    // Packed single-load fast LUT: (code_len << 8) | sym; 0 means > FastBits slow path.
+    alignas(64) std::array<std::uint16_t, FastSize> fast_lut;
+    std::array<std::uint8_t, 256> vals;
 };
 
 constexpr std::int64_t dct_descale(std::int64_t x, int n) noexcept {
@@ -714,7 +714,37 @@ inline void idct_8x8_simd_s16(const std::int16_t coef[64], std::uint8_t out[64])
     vst1_u8(out + 56, vqmovun_s16(vaddq_s16(vrshrq_n_s16(r7, 3), bias)));
 }
 
-inline void fdct_quant_8x8_neon(
+// Compile-time vqtbl4q_u8 byte permutation tables for 8x8 int16 ZigZag gather (0 memory spills!)
+struct NeonZzTables {
+    alignas(16) std::array<std::array<std::uint8_t, 16>, 8> lo{};
+    alignas(16) std::array<std::array<std::uint8_t, 16>, 8> hi{};
+};
+
+consteval NeonZzTables make_neon_zz_tables() noexcept {
+    NeonZzTables t{};
+    for (std::size_t c = 0; c < 8; ++c) {
+        for (std::size_t e = 0; e < 8; ++e) {
+            const int src = ZigZag[c * 8 + e];
+            if (src < 32) {
+                t.lo[c][e * 2 + 0] = static_cast<std::uint8_t>(src * 2);
+                t.lo[c][e * 2 + 1] = static_cast<std::uint8_t>(src * 2 + 1);
+                t.hi[c][e * 2 + 0] = 0xFFu;
+                t.hi[c][e * 2 + 1] = 0xFFu;
+            } else {
+                t.lo[c][e * 2 + 0] = 0xFFu;
+                t.lo[c][e * 2 + 1] = 0xFFu;
+                t.hi[c][e * 2 + 0] = static_cast<std::uint8_t>((src - 32) * 2);
+                t.hi[c][e * 2 + 1] = static_cast<std::uint8_t>((src - 32) * 2 + 1);
+            }
+        }
+    }
+    return t;
+}
+
+inline constexpr NeonZzTables kNeonZzTbl = make_neon_zz_tables();
+
+// Returns 64-bit non-zero bitmask over out_zz[0..63] (bit k == 1 iff out_zz[k] != 0)
+[[nodiscard]] inline std::uint64_t fdct_quant_8x8_neon(
     int16x8_t r0, int16x8_t r1, int16x8_t r2, int16x8_t r3,
     int16x8_t r4, int16x8_t r5, int16x8_t r6, int16x8_t r7,
     const Q90QuantTable& qt, std::int16_t out_zz[64]) noexcept {
@@ -729,8 +759,7 @@ inline void fdct_quant_8x8_neon(
     transpose_8x8_s16_neon(r0, r1, r2, r3, r4, r5, r6, r7);
 
     // Exact reciprocal-multiply quantization (0 divisions!): sign(v) * ((((abs(v) + q4) >> 3) * recip) >> 16)
-    alignas(16) std::int16_t qbuf[64];
-    auto quant_row = [&](int16x8_t v, std::size_t off) noexcept {
+    auto quant_row = [&](int16x8_t v, std::size_t off) noexcept -> uint8x16_t {
         v = vrshrq_n_s16(v, 1);
         const int16x8_t sign = vshrq_n_s16(v, 15);
         const uint16x8_t absv = vreinterpretq_u16_s16(vabsq_s16(v));
@@ -740,12 +769,47 @@ inline void fdct_quant_8x8_neon(
         const uint16x4_t lo = vshrn_n_u32(vmull_u16(vget_low_u16(u), vget_low_u16(rec)), 16);
         const uint16x4_t hi = vshrn_n_u32(vmull_high_u16(u, rec), 16);
         const int16x8_t mag = vreinterpretq_s16_u16(vcombine_u16(lo, hi));
-        const int16x8_t res = vsubq_s16(veorq_s16(mag, sign), sign);
-        vst1q_s16(qbuf + off, res);
+        return vreinterpretq_u8_s16(vsubq_s16(veorq_s16(mag, sign), sign));
     };
-    quant_row(r0, 0);  quant_row(r1, 8);  quant_row(r2, 16); quant_row(r3, 24);
-    quant_row(r4, 32); quant_row(r5, 40); quant_row(r6, 48); quant_row(r7, 56);
-    for (std::size_t i = 0; i < 64; ++i) out_zz[i] = qbuf[static_cast<std::size_t>(ZigZag[i])];
+    const uint8x16x4_t lo_tbl = {{quant_row(r0, 0),  quant_row(r1, 8),  quant_row(r2, 16), quant_row(r3, 24)}};
+    const uint8x16x4_t hi_tbl = {{quant_row(r4, 32), quant_row(r5, 40), quant_row(r6, 48), quant_row(r7, 56)}};
+
+    // Register-only ZigZag gather via vqtbl4q_u8 (chunk 0 is all lo_tbl; chunk 7 is all hi_tbl!)
+    const int16x8_t z0 = vreinterpretq_s16_u8(vqtbl4q_u8(lo_tbl, vld1q_u8(kNeonZzTbl.lo[0].data())));
+    const int16x8_t z1 = vreinterpretq_s16_u8(vorrq_u8(vqtbl4q_u8(lo_tbl, vld1q_u8(kNeonZzTbl.lo[1].data())),
+                                                       vqtbl4q_u8(hi_tbl, vld1q_u8(kNeonZzTbl.hi[1].data()))));
+    const int16x8_t z2 = vreinterpretq_s16_u8(vorrq_u8(vqtbl4q_u8(lo_tbl, vld1q_u8(kNeonZzTbl.lo[2].data())),
+                                                       vqtbl4q_u8(hi_tbl, vld1q_u8(kNeonZzTbl.hi[2].data()))));
+    const int16x8_t z3 = vreinterpretq_s16_u8(vorrq_u8(vqtbl4q_u8(lo_tbl, vld1q_u8(kNeonZzTbl.lo[3].data())),
+                                                       vqtbl4q_u8(hi_tbl, vld1q_u8(kNeonZzTbl.hi[3].data()))));
+    const int16x8_t z4 = vreinterpretq_s16_u8(vorrq_u8(vqtbl4q_u8(lo_tbl, vld1q_u8(kNeonZzTbl.lo[4].data())),
+                                                       vqtbl4q_u8(hi_tbl, vld1q_u8(kNeonZzTbl.hi[4].data()))));
+    const int16x8_t z5 = vreinterpretq_s16_u8(vorrq_u8(vqtbl4q_u8(lo_tbl, vld1q_u8(kNeonZzTbl.lo[5].data())),
+                                                       vqtbl4q_u8(hi_tbl, vld1q_u8(kNeonZzTbl.hi[5].data()))));
+    const int16x8_t z6 = vreinterpretq_s16_u8(vorrq_u8(vqtbl4q_u8(lo_tbl, vld1q_u8(kNeonZzTbl.lo[6].data())),
+                                                       vqtbl4q_u8(hi_tbl, vld1q_u8(kNeonZzTbl.hi[6].data()))));
+    const int16x8_t z7 = vreinterpretq_s16_u8(vqtbl4q_u8(hi_tbl, vld1q_u8(kNeonZzTbl.hi[7].data())));
+
+    vst1q_s16(out_zz + 0,  z0); vst1q_s16(out_zz + 8,  z1);
+    vst1q_s16(out_zz + 16, z2); vst1q_s16(out_zz + 24, z3);
+    vst1q_s16(out_zz + 32, z4); vst1q_s16(out_zz + 40, z5);
+    vst1q_s16(out_zz + 48, z6); vst1q_s16(out_zz + 56, z7);
+
+    // 64-bit non-zero bitmask via 3-stage vpaddq_u8 (1 single NEON->GPR move!)
+    static constexpr std::uint8_t kBitWeights[16] = {
+        1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128
+    };
+    const uint8x16_t bw = vld1q_u8(kBitWeights);
+    auto nz16 = [&](int16x8_t lo, int16x8_t hi) noexcept -> uint8x16_t {
+        const uint16x8_t nlo = vtstq_u16(vreinterpretq_u16_s16(lo), vreinterpretq_u16_s16(lo));
+        const uint16x8_t nhi = vtstq_u16(vreinterpretq_u16_s16(hi), vreinterpretq_u16_s16(hi));
+        return vandq_u8(vcombine_u8(vmovn_u16(nlo), vmovn_u16(nhi)), bw);
+    };
+    const uint8x16_t p0 = vpaddq_u8(nz16(z0, z1), nz16(z2, z3));
+    const uint8x16_t p1 = vpaddq_u8(nz16(z4, z5), nz16(z6, z7));
+    const uint8x16_t q0 = vpaddq_u8(p0, p1);
+    const uint8x16_t m64 = vpaddq_u8(q0, q0);
+    return vgetq_lane_u64(vreinterpretq_u64_u8(m64), 0);
 }
 
 #elif (defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__)
@@ -872,7 +936,7 @@ inline void idct_8x8_simd_s16(const std::int16_t coef[64], std::uint8_t out[64])
     pack_pair(r6, r7, out + 48);
 }
 
-inline void fdct_quant_8x8_sse(
+[[nodiscard]] inline std::uint64_t fdct_quant_8x8_sse(
     __m128i r0, __m128i r1, __m128i r2, __m128i r3,
     __m128i r4, __m128i r5, __m128i r6, __m128i r7,
     const Q90QuantTable& qt, std::int16_t out_zz[64]) noexcept {
@@ -901,12 +965,21 @@ inline void fdct_quant_8x8_sse(
     quant_row(r0, 0);  quant_row(r1, 8);  quant_row(r2, 16); quant_row(r3, 24);
     quant_row(r4, 32); quant_row(r5, 40); quant_row(r6, 48); quant_row(r7, 56);
     for (std::size_t i = 0; i < 64; ++i) out_zz[i] = qbuf[static_cast<std::size_t>(ZigZag[i])];
+    const __m128i zero = _mm_setzero_si128();
+    auto nz16 = [&](std::size_t off) noexcept -> std::uint64_t {
+        const __m128i a = _mm_cmpeq_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(out_zz + off)), zero);
+        const __m128i b = _mm_cmpeq_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(out_zz + off + 8)), zero);
+        const std::uint32_t zmask = static_cast<std::uint32_t>(_mm_movemask_epi8(_mm_packs_epi16(a, b)));
+        return static_cast<std::uint64_t>((~zmask) & 0xFFFFu);
+    };
+    return nz16(0) | (nz16(16) << 16) | (nz16(32) << 32) | (nz16(48) << 48);
 }
 
 #else
 
 // 13-bit scalar Loeffler-LLM 8x8 FDCT with reciprocal-multiply quantization (portable fallback).
-void fdct_quant_8x8_scalar(const std::array<int, 64>& blk, const Q90QuantTable& qt, std::int16_t out_zz[64]) noexcept {
+[[nodiscard]] std::uint64_t fdct_quant_8x8_scalar(
+    const std::array<int, 64>& blk, const Q90QuantTable& qt, std::int16_t out_zz[64]) noexcept {
     constexpr int ConstBits = 13;
     constexpr int Pass1Bits = 2;
     constexpr std::int64_t F_0_298 =  2446;
@@ -975,13 +1048,17 @@ void fdct_quant_8x8_scalar(const std::array<int, 64>& blk, const Q90QuantTable& 
         dct[1 * 8 + x] = static_cast<int>(dct_descale(tmp7 + z1 + z4, ConstBits + Pass1Bits));
     }
 
+    std::uint64_t nz_mask = 0;
     for (std::size_t i = 0; i < 64; ++i) {
         const std::size_t idx = static_cast<std::size_t>(ZigZag[i]);
         const int v = dct[idx];
         const unsigned av = static_cast<unsigned>(v >= 0 ? v : -v);
         const unsigned q = (((av + qt.q4[idx]) >> 3) * qt.recip[idx]) >> 16;
-        out_zz[i] = static_cast<std::int16_t>(v >= 0 ? static_cast<int>(q) : -static_cast<int>(q));
+        const std::int16_t qv = static_cast<std::int16_t>(v >= 0 ? static_cast<int>(q) : -static_cast<int>(q));
+        out_zz[i] = qv;
+        if (qv != 0) nz_mask |= (1ULL << i);
     }
+    return nz_mask;
 }
 #endif
 
@@ -1064,9 +1141,12 @@ std::optional<RgbaBitmap> decode_jpeg(std::span<const std::uint8_t> bytes) {
     if (bytes.size() < 4 || bytes[0] != 0xFF || bytes[1] != 0xD8) return std::nullopt;
     std::size_t pos = 2;
 
-    std::array<std::array<int, 64>, 4> qtables{};
+    std::array<std::array<int, 64>, 4> qtables_zz; // DQT directly in ZigZag order (zero dependent indirection!)
     std::array<bool, 4> qpresent{};
-    std::array<JpegHuffTable, 4> dc_huff{}, ac_huff{};
+    // Uninitialized tables: each slot is initialized in-place only when its DHT marker is parsed (saves ~10 KiB dead memset!)
+    std::array<JpegHuffTable, 4> dc_huff, ac_huff;
+    for (auto& h : dc_huff) h.present = false;
+    for (auto& h : ac_huff) h.present = false;
 
     struct Comp {
         std::uint8_t id = 0;
@@ -1075,7 +1155,8 @@ std::optional<RgbaBitmap> decode_jpeg(std::span<const std::uint8_t> bytes) {
         int dc_id = 0, ac_id = 0;
         int dc_pred = 0;
     };
-    std::vector<Comp> comps;
+    std::array<Comp, 3> comps{};
+    std::size_t ncomps = 0;
     int width = 0, height = 0;
     int max_h = 1, max_v = 1;
     std::uint16_t restart_interval = 0;
@@ -1109,10 +1190,11 @@ std::optional<RgbaBitmap> decode_jpeg(std::span<const std::uint8_t> bytes) {
                 if (tq > 3 || pq > 1) return std::nullopt;
                 std::size_t need = (pq == 0) ? 64 : 128;
                 if (o + need > seg.size()) return std::nullopt;
+                auto& qt = qtables_zz[static_cast<std::size_t>(tq)];
                 for (std::size_t i = 0; i < 64; ++i) {
                     int qv = (pq == 0) ? seg[o + i] : read_u16_be(seg.data() + o + i * 2);
                     if (qv <= 0) return std::nullopt;
-                    qtables[static_cast<std::size_t>(tq)][static_cast<std::size_t>(ZigZag[i])] = qv;
+                    qt[i] = qv;
                 }
                 qpresent[static_cast<std::size_t>(tq)] = true;
                 o += need;
@@ -1124,19 +1206,21 @@ std::optional<RgbaBitmap> decode_jpeg(std::span<const std::uint8_t> bytes) {
                 int tc = tc_th >> 4;
                 int th = tc_th & 0x0F;
                 if (tc > 1 || th > 3) return std::nullopt;
-                std::array<int, 17> bits{};
+                std::array<int, 17> bits;
                 int total_syms = 0;
                 for (int i = 1; i <= 16; ++i) {
                     bits[static_cast<std::size_t>(i)] = seg[o++];
                     total_syms += bits[static_cast<std::size_t>(i)];
                 }
                 if (total_syms > 256 || o + static_cast<std::size_t>(total_syms) > seg.size()) return std::nullopt;
-                JpegHuffTable ht{};
+                JpegHuffTable& ht = (tc == 0)
+                    ? dc_huff[static_cast<std::size_t>(th)]
+                    : ac_huff[static_cast<std::size_t>(th)];
                 ht.present = true;
-                ht.vals.assign(seg.begin() + static_cast<std::ptrdiff_t>(o),
-                               seg.begin() + static_cast<std::ptrdiff_t>(o + total_syms));
+                if (total_syms > 0) std::memcpy(ht.vals.data(), seg.data() + o, static_cast<std::size_t>(total_syms));
                 o += static_cast<std::size_t>(total_syms);
                 int code = 0, k = 0;
+                int filled_end = 0;
                 for (int i = 1; i <= 16; ++i) {
                     const int count = bits[static_cast<std::size_t>(i)];
                     if (count == 0) {
@@ -1147,14 +1231,14 @@ std::optional<RgbaBitmap> decode_jpeg(std::span<const std::uint8_t> bytes) {
                         if (i <= JpegHuffTable::FastBits) {
                             const int shift = JpegHuffTable::FastBits - i;
                             const int span = 1 << shift;
+                            if (((code + count) << shift) > JpegHuffTable::FastSize) return std::nullopt;
                             for (int j = 0; j < count; ++j) {
                                 const int base = (code + j) << shift;
-                                const std::uint8_t sym = ht.vals[static_cast<std::size_t>(k + j)];
-                                for (int s = 0; s < span; ++s) {
-                                    ht.fast_sym[static_cast<std::size_t>(base + s)] = sym;
-                                    ht.fast_len[static_cast<std::size_t>(base + s)] = static_cast<std::uint8_t>(i);
-                                }
+                                const std::uint16_t packed = static_cast<std::uint16_t>(
+                                    (static_cast<unsigned>(i) << 8) | ht.vals[static_cast<std::size_t>(k + j)]);
+                                std::fill_n(ht.fast_lut.data() + base, span, packed);
                             }
+                            filled_end = (code + count) << shift;
                         }
                         code += count - 1;
                         ht.max_code[static_cast<std::size_t>(i)] = code;
@@ -1163,8 +1247,9 @@ std::optional<RgbaBitmap> decode_jpeg(std::span<const std::uint8_t> bytes) {
                     }
                     code <<= 1;
                 }
-                if (tc == 0) dc_huff[static_cast<std::size_t>(th)] = std::move(ht);
-                else ac_huff[static_cast<std::size_t>(th)] = std::move(ht);
+                if (filled_end < JpegHuffTable::FastSize) {
+                    std::fill_n(ht.fast_lut.data() + filled_end, JpegHuffTable::FastSize - filled_end, std::uint16_t{0});
+                }
             }
             if (o != seg.size()) return std::nullopt;
         } else if (marker == 0xDD) {
@@ -1178,30 +1263,31 @@ std::optional<RgbaBitmap> decode_jpeg(std::span<const std::uint8_t> bytes) {
             int ncomp = seg[5];
             if (!valid_dimensions(width, height) || (ncomp != 1 && ncomp != 3) ||
                 seg.size() != static_cast<std::size_t>(6 + ncomp * 3)) return std::nullopt;
-            comps.resize(static_cast<std::size_t>(ncomp));
+            ncomps = static_cast<std::size_t>(ncomp);
             max_h = 1; max_v = 1;
             for (int i = 0; i < ncomp; ++i) {
-                comps[static_cast<std::size_t>(i)].id = seg[static_cast<std::size_t>(6 + i * 3)];
+                auto& ci = comps[static_cast<std::size_t>(i)];
+                ci = Comp{};
+                ci.id = seg[static_cast<std::size_t>(6 + i * 3)];
                 std::uint8_t hv = seg[static_cast<std::size_t>(7 + i * 3)];
-                comps[static_cast<std::size_t>(i)].h = hv >> 4;
-                comps[static_cast<std::size_t>(i)].v = hv & 0x0F;
-                comps[static_cast<std::size_t>(i)].qid = seg[static_cast<std::size_t>(8 + i * 3)];
-                if (comps[static_cast<std::size_t>(i)].h < 1 || comps[static_cast<std::size_t>(i)].h > 2 ||
-                    comps[static_cast<std::size_t>(i)].v < 1 || comps[static_cast<std::size_t>(i)].v > 2 ||
-                    comps[static_cast<std::size_t>(i)].qid > 3) return std::nullopt;
-                max_h = std::max(max_h, comps[static_cast<std::size_t>(i)].h);
-                max_v = std::max(max_v, comps[static_cast<std::size_t>(i)].v);
+                ci.h = hv >> 4;
+                ci.v = hv & 0x0F;
+                ci.qid = seg[static_cast<std::size_t>(8 + i * 3)];
+                if (ci.h < 1 || ci.h > 2 || ci.v < 1 || ci.v > 2 || ci.qid > 3) return std::nullopt;
+                max_h = std::max(max_h, ci.h);
+                max_v = std::max(max_v, ci.v);
             }
         } else if (marker == 0xDA) {
             // Start of Scan (SOS)
-            if (comps.empty() || seg.size() < 1 + comps.size() * 2 + 3) return std::nullopt;
+            if (ncomps == 0 || seg.size() < 1 + ncomps * 2 + 3) return std::nullopt;
             int ns = seg[0];
-            if (static_cast<std::size_t>(ns) != comps.size()) return std::nullopt;
+            if (static_cast<std::size_t>(ns) != ncomps) return std::nullopt;
             for (int i = 0; i < ns; ++i) {
                 std::uint8_t cid = seg[static_cast<std::size_t>(1 + i * 2)];
                 std::uint8_t td_ta = seg[static_cast<std::size_t>(2 + i * 2)];
                 bool matched = false;
-                for (auto& c : comps) {
+                for (std::size_t ci = 0; ci < ncomps; ++ci) {
+                    auto& c = comps[ci];
                     if (c.id == cid) {
                         c.dc_id = td_ta >> 4;
                         c.ac_id = td_ta & 0x0F;
@@ -1225,6 +1311,8 @@ std::optional<RgbaBitmap> decode_jpeg(std::span<const std::uint8_t> bytes) {
             const std::size_t bsize = bytes.size();
 
             auto refill = [&]() noexcept {
+                // SWAR 32-bit 0xFF-free fast path: when bit_cnt <= 24, +32 bits yields [32..56] bits
+                // (strictly >= 27 bits needed for max 16b Huffman + 11b extra value, fitting in 8-bit stuff_bits).
                 if (bit_cnt <= 24 && !hit_marker && pos + 4 <= bsize) [[likely]] {
                     const std::uint32_t w = read_u32_be(bdata + pos);
                     const std::uint32_t nw = ~w;
@@ -1233,7 +1321,7 @@ std::optional<RgbaBitmap> decode_jpeg(std::span<const std::uint8_t> bytes) {
                         bit_buf = (bit_buf << 32) | w;
                         bit_cnt += 32;
                         stuff_bits = static_cast<std::uint8_t>(stuff_bits << 4);
-                        if (bit_cnt > 56) return;
+                        return;
                     }
                 }
                 while (bit_cnt <= 56 && !hit_marker && pos < bsize) {
@@ -1281,14 +1369,16 @@ std::optional<RgbaBitmap> decode_jpeg(std::span<const std::uint8_t> bytes) {
                 return true;
             };
             auto decode_huff_fast = [&](const JpegHuffTable& ht, std::uint8_t& out_sym) noexcept -> bool {
-                if (bit_cnt < 16) refill();
+                // Refill proactively at < 24 bits so a fast-LUT hit (<= 9b) leaves >= 15 bits
+                // already buffered for the following extra-value read (<= 11b) with zero 2nd refill!
+                if (bit_cnt < 24) refill();
                 if (bit_cnt >= JpegHuffTable::FastBits) [[likely]] {
                     const std::size_t peek = static_cast<std::size_t>(
                         (bit_buf >> (bit_cnt - JpegHuffTable::FastBits)) & (JpegHuffTable::FastSize - 1));
-                    const std::uint8_t flen = ht.fast_len[peek];
-                    if (flen != 0) [[likely]] {
-                        bit_cnt -= flen;
-                        out_sym = ht.fast_sym[peek];
+                    const std::uint16_t entry = ht.fast_lut[peek];
+                    if (entry != 0) [[likely]] {
+                        bit_cnt -= static_cast<int>(entry >> 8);
+                        out_sym = static_cast<std::uint8_t>(entry);
                         return true;
                     }
                 }
@@ -1319,8 +1409,8 @@ std::optional<RgbaBitmap> decode_jpeg(std::span<const std::uint8_t> bytes) {
             const int mcus_y = (height + mcu_h - 1) / mcu_h;
             bmp = RgbaBitmap{width, height, std::vector<std::uint8_t>(static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4)};
 
-            const bool is_444 = (comps.size() == 3 && max_h == 1 && max_v == 1);
-            const bool is_420 = (comps.size() == 3 && max_h == 2 && max_v == 2 &&
+            const bool is_444 = (ncomps == 3 && max_h == 1 && max_v == 1);
+            const bool is_420 = (ncomps == 3 && max_h == 2 && max_v == 2 &&
                                  comps[0].h == 2 && comps[0].v == 2 &&
                                  comps[1].h == 1 && comps[1].v == 1 &&
                                  comps[2].h == 1 && comps[2].v == 1);
@@ -1334,22 +1424,22 @@ std::optional<RgbaBitmap> decode_jpeg(std::span<const std::uint8_t> bytes) {
                             return std::nullopt;
                         }
                         pos += 2;
-                        for (auto& c : comps) c.dc_pred = 0;
+                        for (std::size_t ci = 0; ci < ncomps; ++ci) comps[ci].dc_pred = 0;
                     }
                     ++mcu_counter;
 
                     // Up to 3 components, up to 2x2 blocks per component in MCU
                     alignas(16) std::array<std::array<std::array<std::uint8_t, 64>, 4>, 3> comp_blocks;
-                    for (std::size_t ci = 0; ci < comps.size(); ++ci) {
+                    for (std::size_t ci = 0; ci < ncomps; ++ci) {
                         auto& c = comps[ci];
                         int bidx = 0;
                         const auto& dch = dc_huff[static_cast<std::size_t>(c.dc_id)];
                         const auto& ach = ac_huff[static_cast<std::size_t>(c.ac_id)];
-                        const auto& qtbl = qtables[static_cast<std::size_t>(c.qid)];
+                        const auto& qtbl = qtables_zz[static_cast<std::size_t>(c.qid)];
                         for (int bv = 0; bv < c.v; ++bv) {
                             for (int bh = 0; bh < c.h; ++bh) {
                                 alignas(16) std::int16_t coef16[64]{};
-                                std::array<int, 64> coef32{};
+                                std::array<int, 64> coef32; // Uninitialized on fast path (saves 256 B dead memset/block!)
                                 bool use_safe = false;
                                 std::uint32_t abs_sum = 0;
 
@@ -1360,8 +1450,9 @@ std::optional<RgbaBitmap> decode_jpeg(std::span<const std::uint8_t> bytes) {
                                 c.dc_pred += extend_val(diff_bits, s_dc);
                                 const int dc_val = c.dc_pred * qtbl[0];
                                 abs_sum = static_cast<std::uint32_t>(dc_val >= 0 ? dc_val : -dc_val);
-                                if (abs_sum > 5000u) {
+                                if (abs_sum > 5000u) [[unlikely]] {
                                     use_safe = true;
+                                    coef32.fill(0);
                                     coef32[0] = dc_val;
                                 } else {
                                     coef16[0] = static_cast<std::int16_t>(dc_val);
@@ -1381,9 +1472,14 @@ std::optional<RgbaBitmap> decode_jpeg(std::span<const std::uint8_t> bytes) {
                                     k += r;
                                     if (k >= 64) return std::nullopt;
                                     int ac_bits = 0;
-                                    if (!read_bits_fast(s, ac_bits)) return std::nullopt;
+                                    if (bit_cnt >= s) [[likely]] {
+                                        bit_cnt -= s;
+                                        ac_bits = static_cast<int>((bit_buf >> bit_cnt) & ((1ULL << s) - 1ULL));
+                                    } else {
+                                        if (!read_bits_fast(s, ac_bits)) return std::nullopt;
+                                    }
                                     const std::size_t zz = static_cast<std::size_t>(ZigZag[static_cast<std::size_t>(k)]);
-                                    const int ac_val = extend_val(ac_bits, s) * qtbl[zz];
+                                    const int ac_val = extend_val(ac_bits, s) * qtbl[static_cast<std::size_t>(k)];
                                     has_ac = true;
                                     abs_sum += static_cast<std::uint32_t>(ac_val >= 0 ? ac_val : -ac_val);
                                     if (!use_safe && abs_sum > 5000u) [[unlikely]] {
@@ -1456,11 +1552,25 @@ std::optional<RgbaBitmap> decode_jpeg(std::span<const std::uint8_t> bytes) {
                             const int ly8 = (py & 7) * 8;
                             const int cy8 = (py >> 1) * 8;
                             if (x_lim == 16) [[likely]] {
-                                std::uint8_t cb16[16], cr16[16];
+                                alignas(16) std::uint8_t cb16[16], cr16[16];
+#if defined(__aarch64__) || defined(__ARM_NEON)
+                                const uint8x8_t cb8 = vld1_u8(cbblk.data() + cy8);
+                                const uint8x8_t cr8 = vld1_u8(crblk.data() + cy8);
+                                vst1_u8(cb16,     vzip1_u8(cb8, cb8));
+                                vst1_u8(cb16 + 8, vzip2_u8(cb8, cb8));
+                                vst1_u8(cr16,     vzip1_u8(cr8, cr8));
+                                vst1_u8(cr16 + 8, vzip2_u8(cr8, cr8));
+#elif (defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__)
+                                const __m128i cb8 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(cbblk.data() + cy8));
+                                const __m128i cr8 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(crblk.data() + cy8));
+                                _mm_store_si128(reinterpret_cast<__m128i*>(cb16), _mm_unpacklo_epi8(cb8, cb8));
+                                _mm_store_si128(reinterpret_cast<__m128i*>(cr16), _mm_unpacklo_epi8(cr8, cr8));
+#else
                                 for (int c = 0; c < 8; ++c) {
                                     cb16[c * 2] = cb16[c * 2 + 1] = cbblk[static_cast<std::size_t>(cy8 + c)];
                                     cr16[c * 2] = cr16[c * 2 + 1] = crblk[static_cast<std::size_t>(cy8 + c)];
                                 }
+#endif
                                 ycbcr8_to_rgba_row(comp_blocks[0][static_cast<std::size_t>(by_off)].data() + ly8, cb16, cr16, row);
                                 ycbcr8_to_rgba_row(comp_blocks[0][static_cast<std::size_t>(by_off + 1)].data() + ly8, cb16 + 8, cr16 + 8, row + 32);
                             } else {
@@ -1489,7 +1599,7 @@ std::optional<RgbaBitmap> decode_jpeg(std::span<const std::uint8_t> bytes) {
                                     return comp_blocks[ci][static_cast<std::size_t>(by * c.h + bx)][static_cast<std::size_t>((cy % 8) * 8 + (cx % 8))];
                                 };
                                 std::uint8_t r = 0, g = 0, b = 0;
-                                if (comps.size() == 1) {
+                                if (ncomps == 1) {
                                     r = g = b = static_cast<std::uint8_t>(sample_comp(0));
                                 } else {
                                     const int y_val = sample_comp(0);
@@ -1537,9 +1647,13 @@ std::vector<std::uint8_t> encode_jpeg_q90(const RgbaBitmap& bmp) {
         0xf9,0xfa
     };
 
+    struct EncSym {
+        std::uint16_t code = 0;
+        std::uint8_t len = 0;
+        std::uint8_t pad = 0;
+    };
     struct EncHuff {
-        std::array<std::uint16_t, 256> code{};
-        std::array<std::uint8_t, 256> len{};
+        alignas(64) std::array<EncSym, 256> sym{};
     };
     auto build_enc = [](std::span<const std::uint8_t, 16> bits, std::span<const std::uint8_t> vals) {
         EncHuff eh{};
@@ -1547,9 +1661,9 @@ std::vector<std::uint8_t> encode_jpeg_q90(const RgbaBitmap& bmp) {
         std::size_t idx = 0;
         for (int l = 1; l <= 16; ++l) {
             for (int k = 0; k < bits[static_cast<std::size_t>(l - 1)]; ++k) {
-                std::uint8_t sym = vals[idx++];
-                eh.code[sym] = c++;
-                eh.len[sym] = static_cast<std::uint8_t>(l);
+                std::uint8_t s = vals[idx++];
+                eh.sym[s].code = c++;
+                eh.sym[s].len = static_cast<std::uint8_t>(l);
             }
             c <<= 1;
         }
@@ -1645,40 +1759,51 @@ std::vector<std::uint8_t> encode_jpeg_q90(const RgbaBitmap& bmp) {
         }
     };
 
-    auto encode_block = [&](const std::int16_t zz[64], int& prev_dc, const EncHuff& dc_h, const EncHuff& ac_h) {
+    // O(nnz) sparse AC encoder driven by SIMD 64-bit non-zero bitmask + std::countr_zero!
+    auto encode_block = [&](const std::int16_t zz[64], std::uint64_t nz_mask, int& prev_dc,
+                            const EncHuff& dc_h, const EncHuff& ac_h) {
         const int diff = static_cast<int>(zz[0]) - prev_dc;
         prev_dc = zz[0];
         const int mask = diff >> 31;
         const std::uint32_t abs_d = static_cast<std::uint32_t>((diff ^ mask) - mask);
         if (abs_d == 0) {
-            put_bits(dc_h.code[0], dc_h.len[0]);
+            const EncSym s0 = dc_h.sym[0];
+            put_bits(s0.code, s0.len);
         } else {
             const int cat = 32 - std::countl_zero(abs_d);
+            const EncSym sc = dc_h.sym[static_cast<std::size_t>(cat)];
             const std::uint32_t mag = static_cast<std::uint32_t>(diff + mask) & ((1u << cat) - 1u);
-            put_bits((static_cast<std::uint32_t>(dc_h.code[static_cast<std::size_t>(cat)]) << cat) | mag,
-                     dc_h.len[static_cast<std::size_t>(cat)] + cat);
+            put_bits((static_cast<std::uint32_t>(sc.code) << cat) | mag, sc.len + cat);
         }
-        int run = 0;
-        for (std::size_t k = 1; k < 64; ++k) {
-            const int v = zz[k];
-            if (v == 0) {
-                ++run;
-                continue;
-            }
-            while (run >= 16) {
-                put_bits(ac_h.code[0xF0], ac_h.len[0xF0]);
+        std::uint64_t ac_mask = nz_mask & ~1ULL;
+        if (ac_mask == 0ULL) {
+            const EncSym eob = ac_h.sym[0x00];
+            put_bits(eob.code, eob.len);
+            return;
+        }
+        int prev_k = 0;
+        while (ac_mask != 0ULL) {
+            const int k = std::countr_zero(ac_mask);
+            ac_mask &= (ac_mask - 1ULL);
+            int run = k - prev_k - 1;
+            prev_k = k;
+            while (run >= 16) [[unlikely]] {
+                const EncSym zrl = ac_h.sym[0xF0];
+                put_bits(zrl.code, zrl.len);
                 run -= 16;
             }
+            const int v = zz[k];
             const int vm = v >> 31;
             const std::uint32_t av = static_cast<std::uint32_t>((v ^ vm) - vm);
             const int acat = 32 - std::countl_zero(av);
-            const std::uint8_t sym = static_cast<std::uint8_t>((run << 4) | acat);
+            const EncSym sa = ac_h.sym[static_cast<std::size_t>((run << 4) | acat)];
             const std::uint32_t mag = static_cast<std::uint32_t>(v + vm) & ((1u << acat) - 1u);
-            put_bits((static_cast<std::uint32_t>(ac_h.code[sym]) << acat) | mag,
-                     ac_h.len[sym] + acat);
-            run = 0;
+            put_bits((static_cast<std::uint32_t>(sa.code) << acat) | mag, sa.len + acat);
         }
-        if (run > 0) put_bits(ac_h.code[0x00], ac_h.len[0x00]);
+        if (prev_k < 63) {
+            const EncSym eob = ac_h.sym[0x00];
+            put_bits(eob.code, eob.len);
+        }
     };
 
     const std::size_t row_stride = static_cast<std::size_t>(bmp.width) * 4;
@@ -1729,9 +1854,9 @@ std::vector<std::uint8_t> encode_jpeg_q90(const RgbaBitmap& bmp) {
                     crr[y] = vld1q_s16(bcr_s + y * 8);
                 }
             }
-            fdct_quant_8x8_neon(yr[0],  yr[1],  yr[2],  yr[3],  yr[4],  yr[5],  yr[6],  yr[7],  kQ90Lum, zz_y);
-            fdct_quant_8x8_neon(cbr[0], cbr[1], cbr[2], cbr[3], cbr[4], cbr[5], cbr[6], cbr[7], kQ90Chr, zz_cb);
-            fdct_quant_8x8_neon(crr[0], crr[1], crr[2], crr[3], crr[4], crr[5], crr[6], crr[7], kQ90Chr, zz_cr);
+            const std::uint64_t nz_y  = fdct_quant_8x8_neon(yr[0],  yr[1],  yr[2],  yr[3],  yr[4],  yr[5],  yr[6],  yr[7],  kQ90Lum, zz_y);
+            const std::uint64_t nz_cb = fdct_quant_8x8_neon(cbr[0], cbr[1], cbr[2], cbr[3], cbr[4], cbr[5], cbr[6], cbr[7], kQ90Chr, zz_cb);
+            const std::uint64_t nz_cr = fdct_quant_8x8_neon(crr[0], crr[1], crr[2], crr[3], crr[4], crr[5], crr[6], crr[7], kQ90Chr, zz_cr);
 #elif (defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__)
             __m128i yr[8], cbr[8], crr[8];
             if (full_blk) [[likely]] {
@@ -1779,9 +1904,9 @@ std::vector<std::uint8_t> encode_jpeg_q90(const RgbaBitmap& bmp) {
                     crr[y] = _mm_load_si128(reinterpret_cast<const __m128i*>(bcr_s + y * 8));
                 }
             }
-            fdct_quant_8x8_sse(yr[0],  yr[1],  yr[2],  yr[3],  yr[4],  yr[5],  yr[6],  yr[7],  kQ90Lum, zz_y);
-            fdct_quant_8x8_sse(cbr[0], cbr[1], cbr[2], cbr[3], cbr[4], cbr[5], cbr[6], cbr[7], kQ90Chr, zz_cb);
-            fdct_quant_8x8_sse(crr[0], crr[1], crr[2], crr[3], crr[4], crr[5], crr[6], crr[7], kQ90Chr, zz_cr);
+            const std::uint64_t nz_y  = fdct_quant_8x8_sse(yr[0],  yr[1],  yr[2],  yr[3],  yr[4],  yr[5],  yr[6],  yr[7],  kQ90Lum, zz_y);
+            const std::uint64_t nz_cb = fdct_quant_8x8_sse(cbr[0], cbr[1], cbr[2], cbr[3], cbr[4], cbr[5], cbr[6], cbr[7], kQ90Chr, zz_cb);
+            const std::uint64_t nz_cr = fdct_quant_8x8_sse(crr[0], crr[1], crr[2], crr[3], crr[4], crr[5], crr[6], crr[7], kQ90Chr, zz_cr);
 #else
             (void)full_blk;
             std::array<int, 64> blk_y{}, blk_cb{}, blk_cr{};
@@ -1798,13 +1923,13 @@ std::vector<std::uint8_t> encode_jpeg_q90(const RgbaBitmap& bmp) {
                     blk_cr[i] = (( 32768 * r - 27439 * g -  5329 * b + 32768) >> 16);
                 }
             }
-            fdct_quant_8x8_scalar(blk_y, kQ90Lum, zz_y);
-            fdct_quant_8x8_scalar(blk_cb, kQ90Chr, zz_cb);
-            fdct_quant_8x8_scalar(blk_cr, kQ90Chr, zz_cr);
+            const std::uint64_t nz_y  = fdct_quant_8x8_scalar(blk_y, kQ90Lum, zz_y);
+            const std::uint64_t nz_cb = fdct_quant_8x8_scalar(blk_cb, kQ90Chr, zz_cb);
+            const std::uint64_t nz_cr = fdct_quant_8x8_scalar(blk_cr, kQ90Chr, zz_cr);
 #endif
-            encode_block(zz_y, dc_y, eh_dc_lum, eh_ac);
-            encode_block(zz_cb, dc_cb, eh_dc_chr, eh_ac);
-            encode_block(zz_cr, dc_cr, eh_dc_chr, eh_ac);
+            encode_block(zz_y, nz_y, dc_y, eh_dc_lum, eh_ac);
+            encode_block(zz_cb, nz_cb, dc_cb, eh_dc_chr, eh_ac);
+            encode_block(zz_cr, nz_cr, dc_cr, eh_dc_chr, eh_ac);
         }
     }
 
