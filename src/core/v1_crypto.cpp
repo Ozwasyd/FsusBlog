@@ -29,6 +29,15 @@ extern "C" void fsus_mont_sqr8_arm64(
 extern "C" void fsus_mont_sqrn8_arm64(
     std::uint64_t acc[8], const std::uint64_t mod[8],
     std::uint64_t inv, std::uint64_t count) noexcept;
+extern "C" void fsus_mont_mul16_arm64(
+    std::uint64_t out[16], const std::uint64_t a[16], const std::uint64_t b[16],
+    const std::uint64_t mod[16], std::uint64_t inv) noexcept;
+extern "C" void fsus_mont_sqr16_arm64(
+    std::uint64_t out[16], const std::uint64_t a[16],
+    const std::uint64_t mod[16], std::uint64_t inv) noexcept;
+extern "C" void fsus_mont_sqrn16_arm64(
+    std::uint64_t acc[16], const std::uint64_t mod[16],
+    std::uint64_t inv, std::uint64_t count) noexcept;
 #endif
 
 namespace fsus::v1_crypto {
@@ -1302,89 +1311,89 @@ std::uint64_t addmul4_x86_64_bmi2(
 template <std::size_t N>
 void mont_mul_fixed(std::uint64_t* out, const std::uint64_t* a, const std::uint64_t* b,
                     const std::uint64_t* mod, std::uint64_t inv) noexcept {
-    std::uint64_t t[N + 2] = {};
+    // Zero-shift sliding-window CIOS: window advances as (t + i), eliminating O(N^2) shift copies!
+    std::uint64_t t[2 * N + 1] = {};
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
     const bool use_bmi2 = x86_has_bmi2_adx();
 #endif
     for (std::size_t i = 0; i < N; ++i) {
         const std::uint64_t ai = a[i];
+        std::uint64_t* win = t + i;
 #if defined(__aarch64__)
         static_assert(N % 4 == 0);
         std::uint64_t carry = 0;
         for (std::size_t j = 0; j < N; j += 4) {
-            carry = addmul4_arm64(t + j, b + j, ai, carry);
+            carry = addmul4_arm64(win + j, b + j, ai, carry);
         }
-        const u128 top1 = static_cast<u128>(t[N]) + carry;
-        t[N] = static_cast<std::uint64_t>(top1);
-        t[N + 1] = static_cast<std::uint64_t>(top1 >> 64);
+        const u128 top1 = static_cast<u128>(win[N]) + carry;
+        win[N] = static_cast<std::uint64_t>(top1);
+        const std::uint64_t top_hi = static_cast<std::uint64_t>(top1 >> 64);
 
-        const std::uint64_t m = t[0] * inv;
+        const std::uint64_t m = win[0] * inv;
         std::uint64_t rcarry = 0;
         for (std::size_t j = 0; j < N; j += 4) {
-            rcarry = addmul4_arm64(t + j, mod + j, m, rcarry);
+            rcarry = addmul4_arm64(win + j, mod + j, m, rcarry);
         }
-        const u128 top2 = static_cast<u128>(t[N]) + rcarry;
-        // Shift down by 1 limb (t[0] is now 0!)
-        for (std::size_t j = 0; j < N - 1; ++j) t[j] = t[j + 1];
-        t[N - 1] = static_cast<std::uint64_t>(top2);
-        t[N] = t[N + 1] + static_cast<std::uint64_t>(top2 >> 64);
+        const u128 top2 = static_cast<u128>(win[N]) + rcarry;
+        win[N] = static_cast<std::uint64_t>(top2);
+        win[N + 1] = top_hi + static_cast<std::uint64_t>(top2 >> 64);
 #else
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
         if (use_bmi2) {
             static_assert(N % 4 == 0);
             std::uint64_t carry = 0;
             for (std::size_t j = 0; j < N; j += 4) {
-                carry = addmul4_x86_64_bmi2(t + j, b + j, ai, carry);
+                carry = addmul4_x86_64_bmi2(win + j, b + j, ai, carry);
             }
-            const u128 top1 = static_cast<u128>(t[N]) + carry;
-            t[N] = static_cast<std::uint64_t>(top1);
-            t[N + 1] = static_cast<std::uint64_t>(top1 >> 64);
+            const u128 top1 = static_cast<u128>(win[N]) + carry;
+            win[N] = static_cast<std::uint64_t>(top1);
+            const std::uint64_t top_hi = static_cast<std::uint64_t>(top1 >> 64);
 
-            const std::uint64_t m = t[0] * inv;
+            const std::uint64_t m = win[0] * inv;
             std::uint64_t rcarry = 0;
             for (std::size_t j = 0; j < N; j += 4) {
-                rcarry = addmul4_x86_64_bmi2(t + j, mod + j, m, rcarry);
+                rcarry = addmul4_x86_64_bmi2(win + j, mod + j, m, rcarry);
             }
-            const u128 top2 = static_cast<u128>(t[N]) + rcarry;
-            for (std::size_t j = 0; j < N - 1; ++j) t[j] = t[j + 1];
-            t[N - 1] = static_cast<std::uint64_t>(top2);
-            t[N] = t[N + 1] + static_cast<std::uint64_t>(top2 >> 64);
+            const u128 top2 = static_cast<u128>(win[N]) + rcarry;
+            win[N] = static_cast<std::uint64_t>(top2);
+            win[N + 1] = top_hi + static_cast<std::uint64_t>(top2 >> 64);
             continue;
         }
 #endif
         u128 c = 0;
         for (std::size_t j = 0; j < N; ++j) {
-            c += static_cast<u128>(ai) * b[j] + t[j];
-            t[j] = static_cast<std::uint64_t>(c);
+            c += static_cast<u128>(ai) * b[j] + win[j];
+            win[j] = static_cast<std::uint64_t>(c);
             c >>= 64;
         }
-        c += t[N];
-        t[N] = static_cast<std::uint64_t>(c);
-        t[N + 1] = static_cast<std::uint64_t>(c >> 64);
+        c += win[N];
+        win[N] = static_cast<std::uint64_t>(c);
+        const std::uint64_t top_hi = static_cast<std::uint64_t>(c >> 64);
 
-        const std::uint64_t m = t[0] * inv;
-        c = static_cast<u128>(m) * mod[0] + t[0];
+        const std::uint64_t m = win[0] * inv;
+        c = static_cast<u128>(m) * mod[0] + win[0];
         c >>= 64;
         for (std::size_t j = 1; j < N; ++j) {
-            c += static_cast<u128>(m) * mod[j] + t[j];
-            t[j - 1] = static_cast<std::uint64_t>(c);
+            c += static_cast<u128>(m) * mod[j] + win[j];
+            win[j] = static_cast<std::uint64_t>(c);
             c >>= 64;
         }
-        c += t[N];
-        t[N - 1] = static_cast<std::uint64_t>(c);
-        t[N] = t[N + 1] + static_cast<std::uint64_t>(c >> 64);
+        c += win[N];
+        win[N] = static_cast<std::uint64_t>(c);
+        win[N + 1] = top_hi + static_cast<std::uint64_t>(c >> 64);
 #endif
     }
+    const std::uint64_t* res = t + N;
     std::uint64_t diff[N];
     std::uint64_t borrow = 0;
     for (std::size_t i = 0; i < N; ++i) {
-        const u128 d = static_cast<u128>(t[i]) - mod[i] - borrow;
+        const u128 d = static_cast<u128>(res[i]) - mod[i] - borrow;
         diff[i] = static_cast<std::uint64_t>(d);
         borrow = static_cast<std::uint64_t>(d >> 127);
     }
-    const std::uint64_t mask = hide_mask_from_optimizer(0ULL - (t[N] | (1ULL - borrow)));
+    const std::uint64_t mask = hide_mask_from_optimizer(0ULL - (res[N] | (1ULL - borrow)));
     for (std::size_t i = 0; i < N; ++i) {
-        out[i] = (diff[i] & mask) | (t[i] & ~mask);
+        out[i] = (diff[i] & mask) | (res[i] & ~mask);
     }
 }
 
@@ -1630,10 +1639,11 @@ struct CachedOddMont {
             case 4:  mont_mul_fixed<4>(out, a, b, mod.data(), inv); break;
 #if defined(__aarch64__)
             case 8:  fsus_mont_mul8_arm64(out, a, b, mod.data(), inv); break;
+            case 16: fsus_mont_mul16_arm64(out, a, b, mod.data(), inv); break;
 #else
             case 8:  mont_mul_fixed<8>(out, a, b, mod.data(), inv); break;
-#endif
             case 16: mont_mul_fixed<16>(out, a, b, mod.data(), inv); break;
+#endif
             case 32: mont_mul_fixed<32>(out, a, b, mod.data(), inv); break;
             default: mont_mul_dyn(out, a, b, mod.data(), inv, n); break;
         }
@@ -1644,10 +1654,11 @@ struct CachedOddMont {
             case 4:  mont_sqr_fixed<4>(out, a, mod.data(), inv); break;
 #if defined(__aarch64__)
             case 8:  fsus_mont_sqr8_arm64(out, a, mod.data(), inv); break;
+            case 16: fsus_mont_sqr16_arm64(out, a, mod.data(), inv); break;
 #else
             case 8:  mont_sqr_fixed<8>(out, a, mod.data(), inv); break;
-#endif
             case 16: mont_sqr_fixed<16>(out, a, mod.data(), inv); break;
+#endif
             case 32: mont_sqr_fixed<32>(out, a, mod.data(), inv); break;
             default: mont_sqr_dyn(out, a, mod.data(), inv, n); break;
         }
@@ -1657,6 +1668,10 @@ struct CachedOddMont {
 #if defined(__aarch64__)
         if (n == 8) {
             fsus_mont_sqrn8_arm64(acc, mod.data(), inv, count);
+            return;
+        }
+        if (n == 16) {
+            fsus_mont_sqrn16_arm64(acc, mod.data(), inv, count);
             return;
         }
 #endif
@@ -1715,6 +1730,73 @@ struct CachedOddMont {
                     vst1q_u64(sel + 2, s1);
                     vst1q_u64(sel + 4, s2);
                     vst1q_u64(sel + 6, s3);
+                } else if (n == 16) {
+                    uint64x2_t s0 = vdupq_n_u64(0), s1 = vdupq_n_u64(0), s2 = vdupq_n_u64(0), s3 = vdupq_n_u64(0);
+                    uint64x2_t s4 = vdupq_n_u64(0), s5 = vdupq_n_u64(0), s6 = vdupq_n_u64(0), s7 = vdupq_n_u64(0);
+                    for (std::uint64_t k = 0; k < 32; ++k) {
+                        const uint64x2_t mv = vdupq_n_u64(hide_mask_from_optimizer(0ULL - static_cast<std::uint64_t>(k == win)));
+                        const std::uint64_t* rp = tbl_buf + k * 16;
+                        s0 = vbslq_u64(mv, vld1q_u64(rp + 0),  s0);
+                        s1 = vbslq_u64(mv, vld1q_u64(rp + 2),  s1);
+                        s2 = vbslq_u64(mv, vld1q_u64(rp + 4),  s2);
+                        s3 = vbslq_u64(mv, vld1q_u64(rp + 6),  s3);
+                        s4 = vbslq_u64(mv, vld1q_u64(rp + 8),  s4);
+                        s5 = vbslq_u64(mv, vld1q_u64(rp + 10), s5);
+                        s6 = vbslq_u64(mv, vld1q_u64(rp + 12), s6);
+                        s7 = vbslq_u64(mv, vld1q_u64(rp + 14), s7);
+                    }
+                    vst1q_u64(sel + 0,  s0);
+                    vst1q_u64(sel + 2,  s1);
+                    vst1q_u64(sel + 4,  s2);
+                    vst1q_u64(sel + 6,  s3);
+                    vst1q_u64(sel + 8,  s4);
+                    vst1q_u64(sel + 10, s5);
+                    vst1q_u64(sel + 12, s6);
+                    vst1q_u64(sel + 14, s7);
+                } else
+#elif defined(__x86_64__) || defined(_M_X64)
+                if (n == 8) {
+                    __m128i s0 = _mm_setzero_si128(), s1 = _mm_setzero_si128();
+                    __m128i s2 = _mm_setzero_si128(), s3 = _mm_setzero_si128();
+                    for (std::uint64_t k = 0; k < 32; ++k) {
+                        const __m128i mv = _mm_set1_epi64x(static_cast<std::int64_t>(
+                            hide_mask_from_optimizer(0ULL - static_cast<std::uint64_t>(k == win))));
+                        const std::uint64_t* rp = tbl_buf + k * 8;
+                        s0 = _mm_or_si128(s0, _mm_and_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(rp + 0)), mv));
+                        s1 = _mm_or_si128(s1, _mm_and_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(rp + 2)), mv));
+                        s2 = _mm_or_si128(s2, _mm_and_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(rp + 4)), mv));
+                        s3 = _mm_or_si128(s3, _mm_and_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(rp + 6)), mv));
+                    }
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(sel + 0), s0);
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(sel + 2), s1);
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(sel + 4), s2);
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(sel + 6), s3);
+                } else if (n == 16) {
+                    __m128i s0 = _mm_setzero_si128(), s1 = _mm_setzero_si128();
+                    __m128i s2 = _mm_setzero_si128(), s3 = _mm_setzero_si128();
+                    __m128i s4 = _mm_setzero_si128(), s5 = _mm_setzero_si128();
+                    __m128i s6 = _mm_setzero_si128(), s7 = _mm_setzero_si128();
+                    for (std::uint64_t k = 0; k < 32; ++k) {
+                        const __m128i mv = _mm_set1_epi64x(static_cast<std::int64_t>(
+                            hide_mask_from_optimizer(0ULL - static_cast<std::uint64_t>(k == win))));
+                        const std::uint64_t* rp = tbl_buf + k * 16;
+                        s0 = _mm_or_si128(s0, _mm_and_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(rp + 0)),  mv));
+                        s1 = _mm_or_si128(s1, _mm_and_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(rp + 2)),  mv));
+                        s2 = _mm_or_si128(s2, _mm_and_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(rp + 4)),  mv));
+                        s3 = _mm_or_si128(s3, _mm_and_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(rp + 6)),  mv));
+                        s4 = _mm_or_si128(s4, _mm_and_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(rp + 8)),  mv));
+                        s5 = _mm_or_si128(s5, _mm_and_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(rp + 10)), mv));
+                        s6 = _mm_or_si128(s6, _mm_and_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(rp + 12)), mv));
+                        s7 = _mm_or_si128(s7, _mm_and_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(rp + 14)), mv));
+                    }
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(sel + 0),  s0);
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(sel + 2),  s1);
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(sel + 4),  s2);
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(sel + 6),  s3);
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(sel + 8),  s4);
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(sel + 10), s5);
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(sel + 12), s6);
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(sel + 14), s7);
                 } else
 #endif
                 {

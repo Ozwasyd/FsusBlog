@@ -41,6 +41,9 @@ public:
     [[nodiscard]] bool append(std::string_view name, std::string_view value, bool never_index = false);
     // Fast emitter for pre-validated server-managed lowercase response headers (still validates value & list limits).
     [[nodiscard]] bool append_known_lower(std::string_view lower_name, std::string_view value, bool never_index = false);
+    // Zero-scan fast emitters for hot response content-type and content-length headers (static index or pre-baked wire).
+    [[nodiscard]] bool append_content_type(std::string_view type);
+    [[nodiscard]] bool append_content_length(std::size_t size);
     // Appends the five invariant FsusBlog security headers from one pre-encoded stateless QPACK block.
     [[nodiscard]] bool append_static_security_headers();
     // Appends the five security headers plus HSTS (always set on TLS 1.3 HTTP/3) in one pre-encoded block.
