@@ -1304,6 +1304,12 @@ void EventPoller::forget_closed_fd(int fd) noexcept {
         }
         pending_changes_.resize(keep * sizeof(struct kevent));
     }
+#elif defined(__linux__)
+    // Linux kernel automatically removes the file description from epoll when the final
+    // fd is closed; avoid an unnecessary epoll_ctl(EPOLL_CTL_DEL) syscall right before close().
+    if (TrackedFd* tr = tracked_slot(fd, false)) {
+        *tr = TrackedFd{};
+    }
 #else
     remove(fd);
 #endif
@@ -2016,8 +2022,16 @@ std::size_t udp_send_segmented_batch(
             const std::size_t limit = packet.size == 0 ? 1 : MaxSegmentedPayload / packet.size;
             std::size_t end = first + 1;
             while (end < datagrams.size() && end - first < limit &&
-                   datagrams[end].size == packet.size && datagrams[end].peer == packet.peer) {
-                ++end;
+                   datagrams[end].peer == packet.peer) {
+                if (datagrams[end].size == packet.size) {
+                    ++end;
+                } else if (datagrams[end].size > 0 && datagrams[end].size < packet.size) {
+                    // Linux UDP_SEGMENT allows the final segment in a GSO burst to be smaller.
+                    ++end;
+                    break;
+                } else {
+                    break;
+                }
             }
             original_ends[group_count++] = end;
             first = end;

@@ -126,7 +126,17 @@ void write_prefixed_int(std::vector<std::uint8_t>& out, std::uint8_t prefix_bits
     out.push_back(static_cast<std::uint8_t>(value));
 }
 
-void write_raw_string_7(std::vector<std::uint8_t>& out, std::string_view value) {
+void write_string_7(std::vector<std::uint8_t>& out, std::string_view value, bool allow_huffman) {
+    if (allow_huffman && value.size() >= 6) {
+        const std::size_t hlen = http2::hpack::huffman_encoded_len(value);
+        if (hlen < value.size()) {
+            write_prefixed_int(out, 0x80u, 7, hlen);
+            const std::size_t pos = out.size();
+            out.resize(pos + hlen);
+            http2::hpack::huffman_encode_into(value, out.data() + pos);
+            return;
+        }
+    }
     write_prefixed_int(out, 0x00u, 7, value.size());
     out.insert(out.end(),
                reinterpret_cast<const std::uint8_t*>(value.data()),
@@ -143,28 +153,56 @@ void write_static_name_ref(std::vector<std::uint8_t>& out, std::uint32_t static_
     // RFC 9204 §4.5.4: 01 | N | T=1 | Name Index (4+)
     const std::uint8_t prefix = static_cast<std::uint8_t>(0x50u | (never_index ? 0x20u : 0x00u));
     write_prefixed_int(out, prefix, 4, static_idx);
-    write_raw_string_7(out, value);
+    write_string_7(out, value, !never_index);
 }
 
 void write_literal_name(std::vector<std::uint8_t>& out, std::string_view name,
                         std::string_view value, bool never_index) {
-    // RFC 9204 §4.5.6: 001 | N | H=0 | Name Length (3+)
+    // RFC 9204 §4.5.6: 001 | N | H | Name Length (3+)
+    if (!never_index && name.size() >= 6) {
+        std::string lower_tmp;
+        lower_tmp.resize(name.size());
+        for (std::size_t i = 0; i < name.size(); ++i) {
+            const unsigned char c = static_cast<unsigned char>(name[i]);
+            lower_tmp[i] = static_cast<char>((c >= 'A' && c <= 'Z') ? (c + ('a' - 'A')) : c);
+        }
+        const std::size_t hlen = http2::hpack::huffman_encoded_len(lower_tmp);
+        if (hlen < name.size()) {
+            write_prefixed_int(out, 0x28u, 3, hlen);
+            const std::size_t pos = out.size();
+            out.resize(pos + hlen);
+            http2::hpack::huffman_encode_into(lower_tmp, out.data() + pos);
+            write_string_7(out, value, true);
+            return;
+        }
+    }
     const std::uint8_t prefix = static_cast<std::uint8_t>(0x20u | (never_index ? 0x10u : 0x00u));
     write_prefixed_int(out, prefix, 3, name.size());
     for (unsigned char c : name) {
         out.push_back((c >= 'A' && c <= 'Z') ? static_cast<std::uint8_t>(c + ('a' - 'A')) : c);
     }
-    write_raw_string_7(out, value);
+    write_string_7(out, value, !never_index);
 }
 
 void write_literal_name_lower(std::vector<std::uint8_t>& out, std::string_view lower_name,
                               std::string_view value, bool never_index) {
-    // RFC 9204 §4.5.6: 001 | N | H=0 | Name Length (3+)
+    // RFC 9204 §4.5.6: 001 | N | H | Name Length (3+)
+    if (!never_index && lower_name.size() >= 6) {
+        const std::size_t hlen = http2::hpack::huffman_encoded_len(lower_name);
+        if (hlen < lower_name.size()) {
+            write_prefixed_int(out, 0x28u, 3, hlen);
+            const std::size_t pos = out.size();
+            out.resize(pos + hlen);
+            http2::hpack::huffman_encode_into(lower_name, out.data() + pos);
+            write_string_7(out, value, true);
+            return;
+        }
+    }
     const std::uint8_t prefix = static_cast<std::uint8_t>(0x20u | (never_index ? 0x10u : 0x00u));
     write_prefixed_int(out, prefix, 3, lower_name.size());
     const auto* nb = reinterpret_cast<const std::uint8_t*>(lower_name.data());
     out.insert(out.end(), nb, nb + lower_name.size());
-    write_raw_string_7(out, value);
+    write_string_7(out, value, !never_index);
 }
 
 consteval std::array<bool, 256> build_qpack_name_lut() noexcept {

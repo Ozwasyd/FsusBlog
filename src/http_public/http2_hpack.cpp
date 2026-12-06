@@ -512,7 +512,17 @@ void emit_int(std::vector<std::uint8_t>& out, unsigned prefix, unsigned flags, s
     out.push_back(static_cast<std::uint8_t>(n));
 }
 
-void emit_value(std::vector<std::uint8_t>& out, std::string_view value) {
+void emit_value(std::vector<std::uint8_t>& out, std::string_view value, bool allow_huffman = true) {
+    if (allow_huffman && value.size() >= 6) {
+        const std::size_t hlen = huffman_encoded_len(value);
+        if (hlen < value.size()) {
+            emit_int(out, 7, 0x80u, hlen);
+            const std::size_t pos = out.size();
+            out.resize(pos + hlen);
+            huffman_encode_into(value, out.data() + pos);
+            return;
+        }
+    }
     emit_int(out, 7, 0, value.size());
     if (!value.empty()) {
         const auto* bytes = reinterpret_cast<const std::uint8_t*>(value.data());
@@ -520,7 +530,63 @@ void emit_value(std::vector<std::uint8_t>& out, std::string_view value) {
     }
 }
 
+void emit_lower_name(std::vector<std::uint8_t>& out, std::string_view name, bool allow_huffman = true) {
+    if (allow_huffman && name.size() >= 6) {
+        std::size_t bits = 0;
+        for (unsigned char c : name) bits += HuffmanCodes[lower(c)].width;
+        const std::size_t hlen = (bits + 7u) >> 3;
+        if (hlen < name.size()) {
+            emit_int(out, 7, 0x80u, hlen);
+            const std::size_t pos = out.size();
+            out.resize(pos + hlen);
+            std::uint8_t* dst = out.data() + pos;
+            std::uint64_t acc = 0;
+            unsigned nbits = 0;
+            for (unsigned char c : name) {
+                const auto [code, width] = HuffmanCodes[lower(c)];
+                acc = (acc << width) | code;
+                nbits += width;
+                while (nbits >= 8u) {
+                    nbits -= 8u;
+                    *dst++ = static_cast<std::uint8_t>(acc >> nbits);
+                }
+            }
+            if (nbits > 0u) {
+                const unsigned pad = 8u - nbits;
+                *dst++ = static_cast<std::uint8_t>((acc << pad) | ((1u << pad) - 1u));
+            }
+            return;
+        }
+    }
+    emit_int(out, 7, 0, name.size());
+    for (unsigned char c : name) out.push_back(lower(c));
+}
+
 } // namespace
+
+std::size_t huffman_encoded_len(std::string_view input) noexcept {
+    std::size_t bits = 0;
+    for (unsigned char c : input) bits += HuffmanCodes[c].width;
+    return (bits + 7u) >> 3;
+}
+
+void huffman_encode_into(std::string_view input, std::uint8_t* dst) noexcept {
+    std::uint64_t acc = 0;
+    unsigned nbits = 0;
+    for (unsigned char c : input) {
+        const auto [code, width] = HuffmanCodes[c];
+        acc = (acc << width) | code;
+        nbits += width;
+        while (nbits >= 8u) {
+            nbits -= 8u;
+            *dst++ = static_cast<std::uint8_t>(acc >> nbits);
+        }
+    }
+    if (nbits > 0u) {
+        const unsigned pad = 8u - nbits;
+        *dst++ = static_cast<std::uint8_t>((acc << pad) | ((1u << pad) - 1u));
+    }
+}
 
 bool ResponseEncoder::begin(int status) {
     out_.clear();
@@ -570,10 +636,9 @@ bool ResponseEncoder::append(std::string_view name, std::string_view value, bool
     // per-field charge exceeds the length-prefix and index overhead.
     emit_int(out_, 4, never_index ? 0x10 : 0, index);
     if (index == 0) {
-        emit_int(out_, 7, 0, name.size());
-        for (unsigned char c : name) out_.push_back(lower(c));
+        emit_lower_name(out_, name, !never_index);
     }
-    emit_value(out_, value);
+    emit_value(out_, value, !never_index);
     remaining_ -= 32 + name.size() + value.size();
     ++fields_;
     return true;
@@ -587,7 +652,7 @@ bool ResponseEncoder::append_static_name(std::uint8_t static_idx, std::string_vi
     if (!valid_response_value(value)) return false;
     if (static_idx == 23 || static_idx == 32 || static_idx == 49 || static_idx == 55) never_index = true;
     emit_int(out_, 4, never_index ? 0x10 : 0, static_idx);
-    emit_value(out_, value);
+    emit_value(out_, value, !never_index);
     remaining_ -= 32 + name_len + value.size();
     ++fields_;
     return true;
@@ -661,10 +726,8 @@ bool ResponseEncoder::append_known_lower(std::string_view lower_name, std::strin
         lower_name.size() > remaining_ - 32 || value.size() > remaining_ - 32 - lower_name.size()) return false;
     if (!valid_response_value(value)) return false;
     out_.push_back(never_index ? 0x10u : 0x00u);
-    emit_int(out_, 7, 0, lower_name.size());
-    const auto* nb = reinterpret_cast<const std::uint8_t*>(lower_name.data());
-    out_.insert(out_.end(), nb, nb + lower_name.size());
-    emit_value(out_, value);
+    emit_lower_name(out_, lower_name, !never_index);
+    emit_value(out_, value, !never_index);
     remaining_ -= 32 + lower_name.size() + value.size();
     ++fields_;
     return true;

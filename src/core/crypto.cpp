@@ -7498,6 +7498,34 @@ std::optional<std::array<std::uint8_t, 32>> load_tls_private_key(
     return std::nullopt;
 }
 
+std::vector<std::uint8_t> encode_tls13_certificate_message(
+    std::span<const std::vector<std::uint8_t>> cert_chain_der) {
+    std::size_t entries_len = 0;
+    for (const auto& der : cert_chain_der) {
+        entries_len += 3u + der.size() + 2u;
+    }
+    const std::size_t body_len = 1u + 3u + entries_len;
+    std::vector<std::uint8_t> msg;
+    msg.reserve(4u + body_len);
+    msg.push_back(11u); // RFC 8446 HandshakeType::certificate
+    msg.push_back(static_cast<std::uint8_t>((body_len >> 16) & 0xFFu));
+    msg.push_back(static_cast<std::uint8_t>((body_len >> 8) & 0xFFu));
+    msg.push_back(static_cast<std::uint8_t>(body_len & 0xFFu));
+    msg.push_back(0x00u); // Empty certificate_request_context
+    msg.push_back(static_cast<std::uint8_t>((entries_len >> 16) & 0xFFu));
+    msg.push_back(static_cast<std::uint8_t>((entries_len >> 8) & 0xFFu));
+    msg.push_back(static_cast<std::uint8_t>(entries_len & 0xFFu));
+    for (const auto& der : cert_chain_der) {
+        msg.push_back(static_cast<std::uint8_t>((der.size() >> 16) & 0xFFu));
+        msg.push_back(static_cast<std::uint8_t>((der.size() >> 8) & 0xFFu));
+        msg.push_back(static_cast<std::uint8_t>(der.size() & 0xFFu));
+        msg.insert(msg.end(), der.begin(), der.end());
+        msg.push_back(0x00u);
+        msg.push_back(0x00u); // Empty per-certificate extensions
+    }
+    return msg;
+}
+
 std::optional<TlsIdentity> load_tls_identity_pem(
     std::string_view cert_pem,
     std::span<const std::uint8_t> key_pem_or_der) {
@@ -7510,6 +7538,7 @@ std::optional<TlsIdentity> load_tls_identity_pem(
     id.key_type = kt;
     id.private_key = *key;
     id.cert_chain_der = std::move(*certs);
+    id.tls13_cert_handshake_msg = encode_tls13_certificate_message(id.cert_chain_der);
     return id;
 }
 
@@ -7612,6 +7641,7 @@ TlsIdentity generate_self_signed_p256_identity(
     id.key_type = TlsKeyType::P256;
     id.private_key = kp.private_scalar;
     id.cert_chain_der.push_back(std::move(cert_der));
+    id.tls13_cert_handshake_msg = encode_tls13_certificate_message(id.cert_chain_der);
     return id;
 }
 

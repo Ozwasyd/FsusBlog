@@ -289,7 +289,11 @@ struct TlsIdentity {
     std::array<std::uint8_t, 32> private_key{}; // P-256 scalar, Ed25519 seed, or ML-DSA-65 32B seed
     std::vector<std::uint8_t> extended_private_key; // Optional full 4032B ML-DSA-65 sk (when not seed-backed)
     std::vector<std::vector<std::uint8_t>> cert_chain_der; // Leaf certificate first
+    std::vector<std::uint8_t> tls13_cert_handshake_msg; // Pre-serialized RFC 8446 Certificate handshake message
 };
+
+[[nodiscard]] std::vector<std::uint8_t> encode_tls13_certificate_message(
+    std::span<const std::vector<std::uint8_t>> cert_chain_der);
 
 [[nodiscard]] std::optional<std::vector<std::vector<std::uint8_t>>> load_pem_certificates(std::string_view pem);
 [[nodiscard]] std::optional<std::array<std::uint8_t, 32>> load_tls_private_key(

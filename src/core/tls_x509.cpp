@@ -723,6 +723,7 @@ std::optional<crypto::TlsIdentity> load_tls_identity_any(
         std::memcpy(id.private_key.data(), dsa_kp->seed.data(), 32);
         id.extended_private_key.assign(dsa_kp->sk.data(), dsa_kp->sk.data() + dsa_kp->sk.size());
         id.cert_chain_der = std::move(*certs);
+        id.tls13_cert_handshake_msg = crypto::encode_tls13_certificate_message(id.cert_chain_der);
         if (!unwrapped.empty()) sec::secure_zero(unwrapped);
         return id;
     }
@@ -858,6 +859,7 @@ crypto::TlsIdentity generate_self_signed_mldsa65_identity(
     std::memcpy(id.private_key.data(), kp.seed.data(), 32);
     id.extended_private_key.assign(kp.sk.data(), kp.sk.data() + kp.sk.size());
     id.cert_chain_der.push_back(std::move(cert_der));
+    id.tls13_cert_handshake_msg = crypto::encode_tls13_certificate_message(id.cert_chain_der);
     return id;
 }
 

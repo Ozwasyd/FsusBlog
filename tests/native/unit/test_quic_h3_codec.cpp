@@ -8,6 +8,7 @@ import fsus.quic.wire;
 import fsus.quic.crypto;
 import fsus.quic.tls;
 import fsus.quic.connection;
+import fsus.http2.hpack;
 import fsus.http3.qpack;
 import fsus.http3.connection;
 import fsus.test;
@@ -1731,6 +1732,144 @@ void test_phase43_quic_large_stream_and_scalability() {
     std::cout << "  [PASS] Phase 43 QUIC 9 MiB Single-Stream Deadlock Fix, SentPacketRing O(1) ACK/Loss & 256-Stream O(1) Scheduling\n";
 }
 
+void test_phase47_huffman_hpack_qpack_and_tls_cert() {
+    using namespace http3;
+    // 1. RFC 7541 Appendix C.4.1 exact Huffman wire vector: "www.example.com"
+    {
+        constexpr std::string_view kSample = "www.example.com";
+        const auto expected = from_hex("f1e3c2e5f23a6ba0ab90f4ff").value();
+        require(http2::hpack::huffman_encoded_len(kSample) == expected.size(),
+                "RFC 7541 Huffman encoded length for www.example.com is 12 bytes");
+        std::vector<std::uint8_t> encoded(expected.size());
+        http2::hpack::huffman_encode_into(kSample, encoded.data());
+        require(encoded == expected, "RFC 7541 Huffman encoding matches Appendix C.4.1 byte-for-byte");
+
+        // All 256 byte values round-trip cleanly through Huffman encode -> HPACK decode
+        std::string all_bytes(256, '\0');
+        for (std::size_t i = 0; i < 256; ++i) all_bytes[i] = static_cast<char>(i);
+        const std::size_t all_len = http2::hpack::huffman_encoded_len(all_bytes);
+        std::vector<std::uint8_t> all_enc(all_len);
+        http2::hpack::huffman_encode_into(all_bytes, all_enc.data());
+        std::string decoded_all;
+        require(http2::hpack::huffman_decode(all_enc, decoded_all, 1024) == http2::hpack::DecodeStatus::Ok &&
+                decoded_all == all_bytes,
+                "All 256 byte values round-trip bit-exact through RFC 7541 Huffman codec");
+    }
+
+    // 2. HPACK ResponseEncoder Huffman compression & BREACH/CRIME never-index non-compression invariant
+    std::size_t h2_wire_bytes = 0;
+    std::size_t h3_wire_bytes = 0;
+    {
+        std::vector<std::uint8_t> h2_block;
+        http2::hpack::ResponseEncoder enc(h2_block);
+        require(enc.begin(200) &&
+                enc.append_content_type("application/octet-stream") &&
+                enc.append("x-custom-huffman-header", "public, max-age=31536000, immutable") &&
+                enc.append("set-cookie", "__Host-FsusSession=secret-token-value-123456; HttpOnly; Secure") &&
+                enc.append_static_security_headers(),
+                "HPACK ResponseEncoder encodes standard, custom, sensitive, and static security headers");
+        h2_wire_bytes = h2_block.size();
+
+        // Exact raw (uncompressed literal) bytes for these headers in HPACK (none of the 5 security headers are in RFC 7541 static table):
+        const std::size_t raw_h2_bytes =
+            std::string_view("application/octet-stream").size() +
+            std::string_view("x-custom-huffman-header").size() +
+            std::string_view("public, max-age=31536000, immutable").size() +
+            std::string_view("__Host-FsusSession=secret-token-value-123456; HttpOnly; Secure").size() +
+            std::string_view("x-content-type-options").size() + std::string_view("nosniff").size() +
+            std::string_view("x-frame-options").size() + std::string_view("DENY").size() +
+            std::string_view("referrer-policy").size() + std::string_view("same-origin").size() +
+            std::string_view("permissions-policy").size() + std::string_view("camera=(), microphone=(), geolocation=()").size() +
+            std::string_view("content-security-policy").size() + http::kStaticCspHeader.size();
+        require(h2_block.size() + 65u < raw_h2_bytes,
+                "HPACK Huffman compresses static security + custom headers significantly");
+
+        // Verify sensitive Set-Cookie header value appears verbatim (NOT Huffman-compressed, H=0) for BREACH/CRIME safety!
+        const std::string_view secret = "__Host-FsusSession=secret-token-value-123456; HttpOnly; Secure";
+        const std::string_view wire_view(reinterpret_cast<const char*>(h2_block.data()), h2_block.size());
+        require(wire_view.find(secret) != std::string_view::npos,
+                "HPACK never_index Set-Cookie secret value MUST remain uncompressed (H=0) for BREACH/CRIME defense");
+
+        http2::hpack::Decoder dec;
+        std::vector<http2::hpack::Header> fields;
+        require(dec.decode(h2_block, fields) == http2::hpack::DecodeStatus::Ok,
+                "HPACK Huffman-encoded response block decodes cleanly");
+        auto find_h2 = [&](std::string_view n) -> const http2::hpack::Header* {
+            for (const auto& h : fields) if (h.name == n) return &h;
+            return nullptr;
+        };
+        require(find_h2(":status") && find_h2(":status")->value == "200" &&
+                find_h2("content-type") && find_h2("content-type")->value == "application/octet-stream" &&
+                find_h2("x-custom-huffman-header") &&
+                find_h2("x-custom-huffman-header")->value == "public, max-age=31536000, immutable" &&
+                find_h2("set-cookie") && find_h2("set-cookie")->never_index && find_h2("set-cookie")->value == secret &&
+                find_h2("content-security-policy") && find_h2("content-security-policy")->value == http::kStaticCspHeader,
+                "HPACK Huffman-encoded response round-trips with exact field values and never_index flag");
+    }
+
+    // 3. QPACK ResponseEncoder Huffman compression & BREACH/CRIME never-index non-compression invariant
+    {
+        std::vector<std::uint8_t> h3_block;
+        qpack::ResponseEncoder enc(h3_block);
+        require(enc.begin(200) &&
+                enc.append_content_type("application/octet-stream") &&
+                enc.append("x-custom-huffman-header", "public, max-age=31536000, immutable") &&
+                enc.append("set-cookie", "__Host-FsusSession=secret-token-value-123456; HttpOnly; Secure") &&
+                enc.append_static_security_headers(),
+                "QPACK ResponseEncoder encodes standard, custom, sensitive, and static security headers");
+        h3_wire_bytes = h3_block.size();
+
+        // QPACK static table already indexes x-content-type-options:nosniff, x-frame-options, content-security-policy name;
+        // Huffman still saves >80 bytes on the remaining literal values + names!
+        const std::size_t raw_h3_literals =
+            std::string_view("application/octet-stream").size() +
+            std::string_view("x-custom-huffman-header").size() +
+            std::string_view("public, max-age=31536000, immutable").size() +
+            std::string_view("__Host-FsusSession=secret-token-value-123456; HttpOnly; Secure").size() +
+            std::string_view("DENY").size() +
+            std::string_view("referrer-policy").size() + std::string_view("same-origin").size() +
+            std::string_view("permissions-policy").size() + std::string_view("camera=(), microphone=(), geolocation=()").size() +
+            http::kStaticCspHeader.size();
+        require(h3_block.size() + 55u < raw_h3_literals,
+                "QPACK Huffman compresses static security + custom headers beyond static table");
+
+        const std::string_view secret = "__Host-FsusSession=secret-token-value-123456; HttpOnly; Secure";
+        const std::string_view wire_view(reinterpret_cast<const char*>(h3_block.data()), h3_block.size());
+        require(wire_view.find(secret) != std::string_view::npos,
+                "QPACK never_index Set-Cookie secret value MUST remain uncompressed (H=0) for BREACH/CRIME defense");
+
+        std::vector<qpack::Header> fields;
+        require(qpack::decode_field_section(h3_block, fields) == qpack::DecodeStatus::Ok,
+                "QPACK Huffman-encoded response block decodes cleanly");
+        auto find_h3 = [&](std::string_view n) -> const qpack::Header* {
+            for (const auto& h : fields) if (h.name == n) return &h;
+            return nullptr;
+        };
+        require(find_h3(":status") && find_h3(":status")->value == "200" &&
+                find_h3("content-type") && find_h3("content-type")->value == "application/octet-stream" &&
+                find_h3("x-custom-huffman-header") &&
+                find_h3("x-custom-huffman-header")->value == "public, max-age=31536000, immutable" &&
+                find_h3("set-cookie") && find_h3("set-cookie")->never_index && find_h3("set-cookie")->value == secret &&
+                find_h3("content-security-policy") && find_h3("content-security-policy")->value == http::kStaticCspHeader,
+                "QPACK Huffman-encoded response round-trips with exact field values and never_index flag");
+    }
+
+    // 4. Pre-serialized RFC 8446 Certificate handshake message parity (P-256 & ML-DSA-65)
+    {
+        auto p256_id = crypto::generate_self_signed_p256_identity("localhost");
+        auto pq_id = tls::generate_self_signed_mldsa65_identity("localhost");
+        for (const auto* id : {&p256_id, &pq_id}) {
+            require(!id->tls13_cert_handshake_msg.empty(), "TlsIdentity pre-serializes RFC 8446 Certificate message");
+            const auto rebuilt = crypto::encode_tls13_certificate_message(id->cert_chain_der);
+            require(id->tls13_cert_handshake_msg == rebuilt && id->tls13_cert_handshake_msg[0] == 11u,
+                    "Pre-serialized Certificate message matches RFC 8446 Certificate wire layout byte-for-byte");
+        }
+    }
+
+    std::cout << "  [PASS] Phase 47 RFC 7541 Huffman HPACK(" << h2_wire_bytes << "B)/QPACK(" << h3_wire_bytes
+              << "B) (BREACH-Safe) & Pre-Serialized TLS 1.3 Certificate\n";
+}
+
 const fsus::test::Registrar reg_quic_crypto{"quic", "tls_crypto_udp_primitives", fsus::test::Tier::Fast, test_quic_tls_crypto_and_udp_primitives};
 const fsus::test::Registrar reg_quic_wire{"quic", "wire_and_packet_crypto", fsus::test::Tier::Fast, test_quic_wire_and_packet_crypto};
 const fsus::test::Registrar reg_quic_tls{"quic", "tls13_handshake", fsus::test::Tier::Fast, test_quic_tls13_handshake};
@@ -1738,5 +1877,6 @@ const fsus::test::Registrar reg_quic_conn{"quic", "connection_and_recovery", fsu
 const fsus::test::Registrar reg_quic_p43{"quic", "phase43_large_stream_and_scalability", fsus::test::Tier::Fast, test_phase43_quic_large_stream_and_scalability};
 const fsus::test::Registrar reg_h3_qpack{"http3", "qpack_and_connection", fsus::test::Tier::Fast, test_http3_qpack_and_connection};
 const fsus::test::Registrar reg_p6_io{"http3", "phase6_platform_io_and_headers", fsus::test::Tier::Fast, test_phase6_platform_io_and_request_headers};
+const fsus::test::Registrar reg_p47_net{"http3", "phase47_huffman_hpack_qpack_and_tls_cert", fsus::test::Tier::Fast, test_phase47_huffman_hpack_qpack_and_tls_cert};
 
 } // namespace

@@ -45,8 +45,8 @@ private:
     };
     static constexpr std::size_t InlinePayload = 8;
     static constexpr std::size_t InlineRingCap = 32;
-    static constexpr std::size_t CopySlabCap = 65536; // Power-of-two circular byte slab for contiguous HEADERS+DATA coalescing
-    static constexpr std::size_t CopySlabMaxEntry = 8192;
+    static constexpr std::size_t CopySlabCap = 131072; // Power-of-two circular byte slab for contiguous HEADERS+DATA coalescing
+    static constexpr std::size_t CopySlabMaxEntry = 16384;
     struct Frame {
         // Keep a small control payload adjacent to its header for writev (uninitialized until written).
         std::array<std::uint8_t, FrameHeaderSize + InlinePayload> prefix;

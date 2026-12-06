@@ -204,10 +204,10 @@ struct HotArticlesProjection {
     std::vector<std::pair<std::int32_t, std::int32_t>> ranked_views;
 };
 
-// Sharded Tiered Cold Article LRU + SingleFlight Cache (16-shard wait-free reactor probe + bounded work-pool build)
+// Sharded Tiered Cold Article LRU + SingleFlight Cache (64-shard wait-free reactor probe + bounded work-pool build)
 class ColdArticleCache {
 public:
-    static constexpr std::size_t NumShards = 16;
+    static constexpr std::size_t NumShards = 64;
 
     explicit ColdArticleCache(std::size_t max_bytes = 96 * 1024 * 1024);
 
@@ -240,7 +240,7 @@ private:
         std::vector<Waiter> waiters;
     };
     struct alignas(kCacheLine) Shard {
-        std::mutex mu;
+        FastParkingMutex mu;
         std::list<LruItem> lru;
         std::unordered_map<std::uint64_t, std::list<LruItem>::iterator> index;
         std::unordered_map<std::uint64_t, std::shared_ptr<InFlight>> pending;
