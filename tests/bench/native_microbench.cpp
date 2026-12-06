@@ -268,6 +268,20 @@ void run_microbenchmarks() {
     const double rsa_power_ms = static_cast<double>(monotonic_ns() - t0) / (1e6 * rsa_power_count);
     std::cout << std::format("  V1 RSA mod_pow (512-bit) : {:8.3f} ms/op\n", rsa_power_ms);
 
+    std::array<std::uint8_t, 128> rsa1024_bytes;
+    rsa1024_bytes.fill(0xdb);
+    const auto rsa1024_mod = v1_crypto::BigUint::from_be_bytes(rsa1024_bytes);
+    rsa1024_bytes.fill(0xa5);
+    const auto rsa1024_exp = v1_crypto::BigUint::from_be_bytes(rsa1024_bytes);
+    constexpr int rsa1024_count = 8;
+    t0 = monotonic_ns();
+    for (int i = 0; i < rsa1024_count; ++i) {
+        const auto result = v1_crypto::BigUint::mod_pow(v1_crypto::BigUint(3 + i), rsa1024_exp, rsa1024_mod);
+        sink = static_cast<std::uint8_t>(sink ^ result.get_bit(i));
+    }
+    const double rsa1024_ms = static_cast<double>(monotonic_ns() - t0) / (1e6 * rsa1024_count);
+    std::cout << std::format("  V1 RSA mod_pow (1024-bit): {:8.3f} ms/op\n", rsa1024_ms);
+
     // V1 Argon2id (64 KiB, t=2, p=1, 48-byte SHA-384-aligned tag)
     std::array<std::uint8_t, 16> a2_pass{};
     std::array<std::uint8_t, 16> a2_salt{};

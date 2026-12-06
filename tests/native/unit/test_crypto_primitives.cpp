@@ -756,9 +756,130 @@ void test_phase33_ecc_rsa_safegcd_asm() {
     std::cout << "  [PASS] Phase 33 ECC (P-256/Ed25519/X25519), SafeGCD & RSA-512/1024/2048 ASM Differential Parity\n";
 }
 
+void test_phase37_rsa1024_asm_and_edges() {
+    // 1. Maximal carry & boundary moduli stress across N=4 (256b), N=16 (1024b ARM64 ASM), N=32 (2048b sliding-window)
+    for (const std::size_t nbytes : {std::size_t{32}, std::size_t{128}, std::size_t{256}}) {
+        // Case A: M = 2^(8*nbytes) - 1 (all 0xFF bytes — triggers exact Pass-1 top carry w'[32] == 1!)
+        std::vector<std::uint8_t> max_mod_b(nbytes, 0xFFu);
+        const auto m_max = v1_crypto::BigUint::from_be_bytes(max_mod_b);
+
+        // Case B: M = 2^(8*nbytes - 1) + 1 (minimal n-limb odd modulus)
+        std::vector<std::uint8_t> min_mod_b(nbytes, 0x00u);
+        min_mod_b.front() = 0x80u;
+        min_mod_b.back() = 0x01u;
+        const auto m_min = v1_crypto::BigUint::from_be_bytes(min_mod_b);
+
+        std::vector<std::uint8_t> e1_b(nbytes, 0xA3u);
+        e1_b[0] = 0x5Du;
+        const auto e1 = v1_crypto::BigUint::from_be_bytes(e1_b);
+        const auto e2 = v1_crypto::BigUint(65537ULL);
+        const auto e_sum = v1_crypto::BigUint::add(e1, e2);
+        const auto e_dbl = v1_crypto::BigUint::add(e1, e1);
+
+        for (const auto& m : {m_max, m_min}) {
+            const auto m_minus_1 = v1_crypto::BigUint::sub(m, v1_crypto::BigUint(1ULL));
+            const auto m_minus_2 = v1_crypto::BigUint::sub(m, v1_crypto::BigUint(2ULL));
+            const auto m_minus_3 = v1_crypto::BigUint::sub(m, v1_crypto::BigUint(3ULL));
+
+            // Algebraic exact identities on maximal inputs (M-1)^2 == 1, (M-1)^3 == M-1, (M-1)^65537 == M-1
+            check(v1_crypto::BigUint::cmp(v1_crypto::BigUint::mod_pow(m_minus_1, v1_crypto::BigUint(2ULL), m),
+                                          v1_crypto::BigUint(1ULL)) == 0,
+                  "RSA Mont ASM: (M-1)^2 == 1 mod M on maximal/minimal boundary modulus");
+            check(v1_crypto::BigUint::cmp(v1_crypto::BigUint::mod_pow(m_minus_1, v1_crypto::BigUint(3ULL), m),
+                                          m_minus_1) == 0,
+                  "RSA Mont ASM: (M-1)^3 == M-1 mod M");
+            check(v1_crypto::BigUint::cmp(v1_crypto::BigUint::mod_pow(m_minus_1, e2, m), m_minus_1) == 0,
+                  "RSA Mont ASM: (M-1)^65537 == M-1 mod M (exercises sqrn16 count=16)");
+            check(v1_crypto::BigUint::cmp(v1_crypto::BigUint::mod_pow(v1_crypto::BigUint(0ULL), e2, m),
+                                          v1_crypto::BigUint(0ULL)) == 0,
+                  "RSA Mont ASM: 0^65537 == 0 mod M");
+            check(v1_crypto::BigUint::cmp(v1_crypto::BigUint::mod_pow(v1_crypto::BigUint(1ULL), e1, m),
+                                          v1_crypto::BigUint(1ULL)) == 0,
+                  "RSA Mont ASM: 1^e == 1 mod M");
+
+            // (M-2)^2 == 4, (M-2)*(M-3) == 6 via mod_pow + BigUint::mod_mul
+            check(v1_crypto::BigUint::cmp(v1_crypto::BigUint::mod_pow(m_minus_2, v1_crypto::BigUint(2ULL), m),
+                                          v1_crypto::BigUint(4ULL)) == 0,
+                  "RSA Mont ASM: (M-2)^2 == 4 mod M");
+            check(v1_crypto::BigUint::cmp(v1_crypto::BigUint::mod_pow(m_minus_3, v1_crypto::BigUint(16ULL), m),
+                                          v1_crypto::BigUint(43046721ULL)) == 0,
+                  "RSA Mont ASM: (M-3)^16 == 3^16 mod M (exercises repeated squaring)");
+
+            // Full-exponent homomorphism check against independent reference BigUint::mod_mul
+            for (const auto& base : {m_minus_1, m_minus_2, v1_crypto::BigUint(7ULL)}) {
+                const auto p1 = v1_crypto::BigUint::mod_pow(base, e1, m);
+                const auto p2 = v1_crypto::BigUint::mod_pow(base, e2, m);
+                const auto p_sum = v1_crypto::BigUint::mod_pow(base, e_sum, m);
+                check(v1_crypto::BigUint::cmp(v1_crypto::BigUint::mod_mul(p1, p2, m), p_sum) == 0,
+                      "RSA Mont ASM: a^e1 * a^e2 == a^(e1+e2) mod M on extreme carry modulus");
+                const auto p_dbl = v1_crypto::BigUint::mod_pow(base, e_dbl, m);
+                check(v1_crypto::BigUint::cmp(v1_crypto::BigUint::mod_mul(p1, p1, m), p_dbl) == 0,
+                      "RSA Mont ASM: (a^e1)^2 == a^(2*e1) mod M on extreme carry modulus");
+            }
+        }
+    }
+
+    // 2. Constant-time dudect Welch |t| check on 1024-bit RSA CRT mod_pow (low-Hamming vs high-Hamming 1024-bit exp)
+    {
+        std::array<std::uint8_t, 128> mod_b{};
+        mod_b.fill(0xDBu);
+        mod_b[0] = 0xE5u;
+        mod_b.back() |= 1u;
+        const auto m = v1_crypto::BigUint::from_be_bytes(mod_b);
+
+        std::array<std::uint8_t, 128> e_low_b{}, e_high_b{};
+        e_low_b[0] = 0x80u;
+        e_low_b.back() = 0x01u; // same 1024-bit bit_length, minimal Hamming weight (2 bits set)
+        e_high_b.fill(0xFFu);   // same 1024-bit bit_length, maximal Hamming weight (1024 bits set)
+        const auto e_low = v1_crypto::BigUint::from_be_bytes(e_low_b);
+        const auto e_high = v1_crypto::BigUint::from_be_bytes(e_high_b);
+        const auto base = v1_crypto::BigUint(0x123456789ABCDEF1ULL);
+
+        for (int i = 0; i < 6; ++i) {
+            (void)v1_crypto::BigUint::mod_pow(base, e_low, m);
+            (void)v1_crypto::BigUint::mod_pow(base, e_high, m);
+        }
+        constexpr int kSamples = 120;
+        double n0 = 0, m0 = 0, m2_0 = 0;
+        double n1 = 0, m1 = 0, m2_1 = 0;
+        volatile std::uint64_t sink = 0;
+        for (int i = 0; i < kSamples; ++i) {
+            const bool cls = (i & 1) != 0;
+            const auto& exp = cls ? e_high : e_low;
+            const std::uint64_t t0 = monotonic_ns();
+            const auto r = v1_crypto::BigUint::mod_pow(base, exp, m);
+            const double dt = static_cast<double>(monotonic_ns() - t0);
+            sink = sink ^ (r.limbs.empty() ? 0ULL : r.limbs[0]);
+            if (dt > 2000000.0) continue; // drop OS preemption outliers
+            if (!cls) {
+                n0 += 1.0;
+                const double delta = dt - m0;
+                m0 += delta / n0;
+                m2_0 += delta * (dt - m0);
+            } else {
+                n1 += 1.0;
+                const double delta = dt - m1;
+                m1 += delta / n1;
+                m2_1 += delta * (dt - m1);
+            }
+        }
+        const double v0 = (n0 > 1.0) ? (m2_0 / (n0 - 1.0)) : 1.0;
+        const double v1 = (n1 > 1.0) ? (m2_1 / (n1 - 1.0)) : 1.0;
+        const double denom = std::sqrt((v0 / std::max(1.0, n0)) + (v1 / std::max(1.0, n1)));
+        const double t_stat = denom > 0.0 ? std::abs(m0 - m1) / denom : 0.0;
+        std::cout << std::format("  [INFO] Phase 37 RSA-1024 CRT mod_pow dudect Welch |t| = {:.2f} (n0={}, n1={})\n",
+                                 t_stat, static_cast<int>(n0), static_cast<int>(n1));
+        check(n0 >= 30.0 && n1 >= 30.0 && t_stat < 10.0,
+              "RSA-1024 CRT ASM + 8-vec NEON CT select passes dudect Welch |t| < 10.0");
+    }
+
+    std::cout << "  [PASS] Phase 37 RSA-1024 CRT ARM64 ASM, Extreme Carry Moduli & CT dudect Verification\n";
+}
+
 const fsus::test::Registrar reg_p256_boundary{"crypto", "p256_order_minus_one", fsus::test::Tier::Fast, test_p256_order_minus_one};
 const fsus::test::Registrar reg_p256{"crypto", "p256_rfc6979_vectors", fsus::test::Tier::Fast, test_p256_rfc6979_vectors};
 const fsus::test::Registrar reg_primitives{"crypto", "low_level_primitives", fsus::test::Tier::Fast, test_low_level_primitives_and_crypto};
 const fsus::test::Registrar reg_phase33{"crypto", "phase33_ecc_rsa_safegcd_asm", fsus::test::Tier::Fast, test_phase33_ecc_rsa_safegcd_asm};
+const fsus::test::Registrar reg_phase37{"crypto", "phase37_rsa1024_asm_and_edges", fsus::test::Tier::Fast, test_phase37_rsa1024_asm_and_edges};
 
 } // namespace

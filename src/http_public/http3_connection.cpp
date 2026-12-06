@@ -480,7 +480,7 @@ void ServerConnection::release_request_stream(std::uint64_t sid) {
 bool ServerConnection::emit_413_and_reject(std::uint64_t sid, bool rx_fin) {
     qpack::ResponseEncoder enc(encoded_headers_);
     if (!enc.begin(413) ||
-        !enc.append_known_lower("content-length", "0") ||
+        !enc.append_content_length(0) ||
         !enc.append_known_lower("cache-control", "no-store") ||
         !enc.append_static_security_headers_with_hsts() ||
         enc.header_list_bytes() > peer_max_field_section_size_) {
@@ -542,15 +542,13 @@ bool ServerConnection::respond_on_stream(RequestStream& st, http::Response respo
         return true;
     }
     if (!no_content) {
-        if (const auto type = response.content_type(); !type.empty() && !enc.append_known_lower("content-type", type)) {
+        if (const auto type = response.content_type(); !type.empty() && !enc.append_content_type(type)) {
             close_resp_fd();
             quic_.reset_stream(sid, h3_error::InternalError);
             release_request_stream(sid);
             return true;
         }
-        char digits[32];
-        const auto [last, ec] = std::to_chars(digits, digits + sizeof(digits), size);
-        if (ec != std::errc{} || !enc.append_known_lower("content-length", std::string_view(digits, last))) {
+        if (!enc.append_content_length(size)) {
             close_resp_fd();
             quic_.reset_stream(sid, h3_error::InternalError);
             release_request_stream(sid);

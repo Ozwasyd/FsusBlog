@@ -122,4 +122,23 @@ test('Wasm SHA-384 and batched SHA-384 PoW solver match OpenSSL SHA-384', async 
     assert.equal(digest[0], 0)
     assert.equal(digest[1] >>> 6, 0)
   }
+
+  // Exact lowest-nonce parity across 4-way (20-nonce) batches and decimal carry boundaries
+  for (let seed = 0; seed < 12; seed++) {
+    const prefix = utf8.encode(`fsus:p37:x4:${seed}:`)
+    const suffix = utf8.encode(':end')
+    const start = seed % 2 === 0 ? 10 : 75
+    const count = 60
+    const diff = 3
+    let expected: number | null = null
+    for (let n = start; n < start + count; n++) {
+      const h = createHash('sha384').update(prefix).update(String(n)).update(suffix).digest()
+      if ((h[0] >>> (8 - diff)) === 0) {
+        expected = n
+        break
+      }
+    }
+    const actual = await solvePowSha384BatchWasm(prefix, suffix, start, count, diff)
+    assert.equal(actual, expected, `4-way PoW lowest-nonce mismatch for seed=${seed}`)
+  }
 })

@@ -528,6 +528,7 @@ DecodeStatus decode_field_section(
 
 bool ResponseEncoder::begin(int status) {
     out_.clear();
+    if (out_.capacity() < 512) out_.reserve(512);
     started_ = false;
     remaining_ = MaxHeaderListBytes;
     fields_ = 0;
@@ -598,6 +599,84 @@ bool ResponseEncoder::append_known_lower(std::string_view lower_name, std::strin
     } else {
         write_literal_name_lower(out_, lower_name, value, never_index);
     }
+    return true;
+}
+
+bool ResponseEncoder::append_content_type(std::string_view type) {
+    if (!started_ || fields_ >= MaxFields) return false;
+    struct FixedCt {
+        std::string_view value;
+        std::array<std::uint8_t, 48> wire{};
+        std::uint8_t wire_len = 0;
+        std::uint8_t list_cost = 0;
+    };
+    static const std::array<FixedCt, 8> kFixed = [] {
+        std::array<FixedCt, 8> arr{};
+        auto make_indexed = [](std::string_view v, std::uint32_t idx) {
+            FixedCt f{};
+            f.value = v;
+            f.list_cost = static_cast<std::uint8_t>(32 + 12 + v.size());
+            std::vector<std::uint8_t> tmp;
+            write_static_indexed(tmp, idx);
+            f.wire_len = static_cast<std::uint8_t>(tmp.size());
+            std::memcpy(f.wire.data(), tmp.data(), tmp.size());
+            return f;
+        };
+        auto make_name_ref = [](std::string_view v) {
+            FixedCt f{};
+            f.value = v;
+            f.list_cost = static_cast<std::uint8_t>(32 + 12 + v.size());
+            std::vector<std::uint8_t> tmp;
+            write_static_name_ref(tmp, 44, v, false);
+            f.wire_len = static_cast<std::uint8_t>(tmp.size());
+            std::memcpy(f.wire.data(), tmp.data(), tmp.size());
+            return f;
+        };
+        arr[0] = make_name_ref("application/octet-stream");
+        arr[1] = make_indexed("text/html; charset=utf-8", 52);
+        arr[2] = make_name_ref("application/javascript; charset=utf-8");
+        arr[3] = make_name_ref("text/css; charset=utf-8");
+        arr[4] = make_indexed("application/json", 46);
+        arr[5] = make_name_ref("text/plain; charset=utf-8");
+        arr[6] = make_indexed("text/css", 51);
+        arr[7] = make_indexed("text/plain", 53);
+        return arr;
+    }();
+    for (const auto& f : kFixed) {
+        if (type == f.value) {
+            if (f.list_cost > remaining_) return false;
+            remaining_ -= f.list_cost;
+            ++fields_;
+            out_.insert(out_.end(), f.wire.data(), f.wire.data() + f.wire_len);
+            return true;
+        }
+    }
+    return append_known_lower("content-type", type);
+}
+
+bool ResponseEncoder::append_content_length(std::size_t size) {
+    if (!started_ || fields_ >= MaxFields) return false;
+    if (size == 0) {
+        constexpr std::size_t cost = 32 + 14 + 1;
+        if (cost > remaining_) return false;
+        remaining_ -= cost;
+        ++fields_;
+        out_.push_back(0xC4u); // Static table index 4: ("content-length", "0")
+        return true;
+    }
+    char digits[24];
+    const auto [last, ec] = std::to_chars(digits, digits + sizeof(digits), size);
+    if (ec != std::errc{}) return false;
+    const std::size_t dlen = static_cast<std::size_t>(last - digits);
+    const std::size_t cost = 32 + 14 + dlen;
+    if (cost > remaining_) return false;
+    remaining_ -= cost;
+    ++fields_;
+    out_.push_back(0x54u); // Literal with static name ref 4 ("content-length"): 01 | N=0 | T=1 | 4
+    out_.push_back(static_cast<std::uint8_t>(dlen));
+    out_.insert(out_.end(),
+                reinterpret_cast<const std::uint8_t*>(digits),
+                reinterpret_cast<const std::uint8_t*>(last));
     return true;
 }
 

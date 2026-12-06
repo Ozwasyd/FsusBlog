@@ -1407,23 +1407,21 @@ inline v128_t rotr64x2(v128_t x, u32 r) noexcept {
     return wasm_v128_or(wasm_u64x2_shr(x, r), wasm_i64x2_shl(x, 64u - r));
 }
 
-// 2-way SIMD128 SHA-512 block compression (hashes 2 independent nonces simultaneously in i64x2!)
-[[gnu::noinline]] void sha512_compress_x2(v128_t st[8], const u8 blk0[128], const u8 blk1[128]) noexcept {
+// 2-way SIMD128 SHA-512 block compression from pre-loaded big-endian v128_t words.
+// Reassociates t1 = (((H + K) + W) + ch) + S1 so H+K+W overlaps with S1/ch off the E critical path!
+[[gnu::noinline]] void sha512_compress_x2_words(v128_t st[8], const v128_t w_in[16]) noexcept {
     v128_t w[16];
-    for (int i = 0; i < 16; ++i) {
-        w[i] = wasm_i64x2_make(
-            static_cast<i64>(read_u64_be(blk0 + i * 8)),
-            static_cast<i64>(read_u64_be(blk1 + i * 8)));
-    }
+    for (int i = 0; i < 16; ++i) w[i] = w_in[i];
     v128_t a = st[0], b = st[1], c = st[2], d = st[3];
     v128_t e = st[4], f = st[5], g = st[6], h = st[7];
 
 #define SHA512X2_STEP(A, B, C, D, E, F, G, H, K, W)                                        \
     do {                                                                                   \
+        const v128_t hw = wasm_i64x2_add(                                                  \
+            wasm_i64x2_add((H), wasm_i64x2_splat(static_cast<i64>(K))), (W));              \
         const v128_t S1 = wasm_v128_xor(wasm_v128_xor(rotr64x2((E), 14), rotr64x2((E), 18)), rotr64x2((E), 41)); \
         const v128_t ch = wasm_v128_bitselect((F), (G), (E));                              \
-        const v128_t t1 = wasm_i64x2_add(wasm_i64x2_add(wasm_i64x2_add((H), S1), ch),      \
-                                         wasm_i64x2_add(wasm_i64x2_splat(static_cast<i64>(K)), (W))); \
+        const v128_t t1 = wasm_i64x2_add(wasm_i64x2_add(hw, ch), S1);                      \
         const v128_t S0 = wasm_v128_xor(wasm_v128_xor(rotr64x2((A), 28), rotr64x2((A), 34)), rotr64x2((A), 39)); \
         const v128_t maj = wasm_v128_bitselect((C), (B), wasm_v128_xor((A), (B)));         \
         (D) = wasm_i64x2_add((D), t1);                                                     \
@@ -1471,6 +1469,105 @@ inline v128_t rotr64x2(v128_t x, u32 r) noexcept {
     st[6] = wasm_i64x2_add(st[6], g); st[7] = wasm_i64x2_add(st[7], h);
 }
 
+// 4-way SIMD128 (2 independent v128_t chains) SHA-512 single-block PoW compression.
+// Unrolled by 16 so every w[0..15] index is a compile-time constant (promoted to Wasm locals, zero dynamic indexing!).
+[[gnu::noinline]] void sha512_compress_x4_words_h0(
+    const v128_t base_st[8],
+    const v128_t wa_in[16],
+    const v128_t wb_in[16],
+    v128_t& out_h0_a,
+    v128_t& out_h0_b) noexcept {
+    v128_t wa[16];
+    v128_t wb[16];
+    for (int i = 0; i < 16; ++i) {
+        wa[i] = wa_in[i];
+        wb[i] = wb_in[i];
+    }
+    v128_t a0 = base_st[0], b0 = base_st[1], c0 = base_st[2], d0 = base_st[3];
+    v128_t e0 = base_st[4], f0 = base_st[5], g0 = base_st[6], h0 = base_st[7];
+    v128_t a1 = base_st[0], b1 = base_st[1], c1 = base_st[2], d1 = base_st[3];
+    v128_t e1 = base_st[4], f1 = base_st[5], g1 = base_st[6], h1 = base_st[7];
+
+#define SHA512X4_STEP(A0, B0, C0, D0, E0, F0, G0, H0, A1, B1, C1, D1, E1, F1, G1, H1, K, WA, WB) \
+    do {                                                                                           \
+        const v128_t kv  = wasm_i64x2_splat(static_cast<i64>(K));                                  \
+        const v128_t hw0 = wasm_i64x2_add(wasm_i64x2_add((H0), kv), (WA));                         \
+        const v128_t hw1 = wasm_i64x2_add(wasm_i64x2_add((H1), kv), (WB));                         \
+        const v128_t ch0 = wasm_v128_bitselect((F0), (G0), (E0));                                  \
+        const v128_t ch1 = wasm_v128_bitselect((F1), (G1), (E1));                                  \
+        const v128_t S10 = wasm_v128_xor(wasm_v128_xor(rotr64x2((E0), 14), rotr64x2((E0), 18)), rotr64x2((E0), 41)); \
+        const v128_t S11 = wasm_v128_xor(wasm_v128_xor(rotr64x2((E1), 14), rotr64x2((E1), 18)), rotr64x2((E1), 41)); \
+        const v128_t t10 = wasm_i64x2_add(wasm_i64x2_add(hw0, ch0), S10);                          \
+        const v128_t t11 = wasm_i64x2_add(wasm_i64x2_add(hw1, ch1), S11);                          \
+        const v128_t m0  = wasm_v128_bitselect((C0), (B0), wasm_v128_xor((A0), (B0)));             \
+        const v128_t m1  = wasm_v128_bitselect((C1), (B1), wasm_v128_xor((A1), (B1)));             \
+        const v128_t S00 = wasm_v128_xor(wasm_v128_xor(rotr64x2((A0), 28), rotr64x2((A0), 34)), rotr64x2((A0), 39)); \
+        const v128_t S01 = wasm_v128_xor(wasm_v128_xor(rotr64x2((A1), 28), rotr64x2((A1), 34)), rotr64x2((A1), 39)); \
+        (D0) = wasm_i64x2_add((D0), t10);                                                          \
+        (D1) = wasm_i64x2_add((D1), t11);                                                          \
+        (H0) = wasm_i64x2_add(t10, wasm_i64x2_add(S00, m0));                                       \
+        (H1) = wasm_i64x2_add(t11, wasm_i64x2_add(S01, m1));                                       \
+    } while (0)
+
+#define SHA512X4_MSG_UPD(IDX)                                                                      \
+    do {                                                                                           \
+        const v128_t w15a = wa[((IDX) + 1) & 15];                                                  \
+        const v128_t w15b = wb[((IDX) + 1) & 15];                                                  \
+        const v128_t w2a  = wa[((IDX) + 14) & 15];                                                 \
+        const v128_t w2b  = wb[((IDX) + 14) & 15];                                                 \
+        const v128_t s0a  = wasm_v128_xor(wasm_v128_xor(rotr64x2(w15a, 1), rotr64x2(w15a, 8)), wasm_u64x2_shr(w15a, 7)); \
+        const v128_t s0b  = wasm_v128_xor(wasm_v128_xor(rotr64x2(w15b, 1), rotr64x2(w15b, 8)), wasm_u64x2_shr(w15b, 7)); \
+        const v128_t s1a  = wasm_v128_xor(wasm_v128_xor(rotr64x2(w2a, 19), rotr64x2(w2a, 61)), wasm_u64x2_shr(w2a, 6));  \
+        const v128_t s1b  = wasm_v128_xor(wasm_v128_xor(rotr64x2(w2b, 19), rotr64x2(w2b, 61)), wasm_u64x2_shr(w2b, 6));  \
+        wa[(IDX) & 15] = wasm_i64x2_add(wasm_i64x2_add(wa[(IDX) & 15], s0a),                       \
+                                        wasm_i64x2_add(wa[((IDX) + 9) & 15], s1a));                \
+        wb[(IDX) & 15] = wasm_i64x2_add(wasm_i64x2_add(wb[(IDX) & 15], s0b),                       \
+                                        wasm_i64x2_add(wb[((IDX) + 9) & 15], s1b));                \
+    } while (0)
+
+    SHA512X4_STEP(a0, b0, c0, d0, e0, f0, g0, h0, a1, b1, c1, d1, e1, f1, g1, h1, kSha512K[0],  wa[0],  wb[0]);
+    SHA512X4_STEP(h0, a0, b0, c0, d0, e0, f0, g0, h1, a1, b1, c1, d1, e1, f1, g1, kSha512K[1],  wa[1],  wb[1]);
+    SHA512X4_STEP(g0, h0, a0, b0, c0, d0, e0, f0, g1, h1, a1, b1, c1, d1, e1, f1, kSha512K[2],  wa[2],  wb[2]);
+    SHA512X4_STEP(f0, g0, h0, a0, b0, c0, d0, e0, f1, g1, h1, a1, b1, c1, d1, e1, kSha512K[3],  wa[3],  wb[3]);
+    SHA512X4_STEP(e0, f0, g0, h0, a0, b0, c0, d0, e1, f1, g1, h1, a1, b1, c1, d1, kSha512K[4],  wa[4],  wb[4]);
+    SHA512X4_STEP(d0, e0, f0, g0, h0, a0, b0, c0, d1, e1, f1, g1, h1, a1, b1, c1, kSha512K[5],  wa[5],  wb[5]);
+    SHA512X4_STEP(c0, d0, e0, f0, g0, h0, a0, b0, c1, d1, e1, f1, g1, h1, a1, b1, kSha512K[6],  wa[6],  wb[6]);
+    SHA512X4_STEP(b0, c0, d0, e0, f0, g0, h0, a0, b1, c1, d1, e1, f1, g1, h1, a1, kSha512K[7],  wa[7],  wb[7]);
+    SHA512X4_STEP(a0, b0, c0, d0, e0, f0, g0, h0, a1, b1, c1, d1, e1, f1, g1, h1, kSha512K[8],  wa[8],  wb[8]);
+    SHA512X4_STEP(h0, a0, b0, c0, d0, e0, f0, g0, h1, a1, b1, c1, d1, e1, f1, g1, kSha512K[9],  wa[9],  wb[9]);
+    SHA512X4_STEP(g0, h0, a0, b0, c0, d0, e0, f0, g1, h1, a1, b1, c1, d1, e1, f1, kSha512K[10], wa[10], wb[10]);
+    SHA512X4_STEP(f0, g0, h0, a0, b0, c0, d0, e0, f1, g1, h1, a1, b1, c1, d1, e1, kSha512K[11], wa[11], wb[11]);
+    SHA512X4_STEP(e0, f0, g0, h0, a0, b0, c0, d0, e1, f1, g1, h1, a1, b1, c1, d1, kSha512K[12], wa[12], wb[12]);
+    SHA512X4_STEP(d0, e0, f0, g0, h0, a0, b0, c0, d1, e1, f1, g1, h1, a1, b1, c1, kSha512K[13], wa[13], wb[13]);
+    SHA512X4_STEP(c0, d0, e0, f0, g0, h0, a0, b0, c1, d1, e1, f1, g1, h1, a1, b1, kSha512K[14], wa[14], wb[14]);
+    SHA512X4_STEP(b0, c0, d0, e0, f0, g0, h0, a0, b1, c1, d1, e1, f1, g1, h1, a1, kSha512K[15], wa[15], wb[15]);
+
+    #pragma clang loop unroll(disable)
+    for (int r = 16; r < 80; r += 16) {
+        SHA512X4_MSG_UPD(0);  SHA512X4_STEP(a0, b0, c0, d0, e0, f0, g0, h0, a1, b1, c1, d1, e1, f1, g1, h1, kSha512K[r + 0],  wa[0],  wb[0]);
+        SHA512X4_MSG_UPD(1);  SHA512X4_STEP(h0, a0, b0, c0, d0, e0, f0, g0, h1, a1, b1, c1, d1, e1, f1, g1, kSha512K[r + 1],  wa[1],  wb[1]);
+        SHA512X4_MSG_UPD(2);  SHA512X4_STEP(g0, h0, a0, b0, c0, d0, e0, f0, g1, h1, a1, b1, c1, d1, e1, f1, kSha512K[r + 2],  wa[2],  wb[2]);
+        SHA512X4_MSG_UPD(3);  SHA512X4_STEP(f0, g0, h0, a0, b0, c0, d0, e0, f1, g1, h1, a1, b1, c1, d1, e1, kSha512K[r + 3],  wa[3],  wb[3]);
+        SHA512X4_MSG_UPD(4);  SHA512X4_STEP(e0, f0, g0, h0, a0, b0, c0, d0, e1, f1, g1, h1, a1, b1, c1, d1, kSha512K[r + 4],  wa[4],  wb[4]);
+        SHA512X4_MSG_UPD(5);  SHA512X4_STEP(d0, e0, f0, g0, h0, a0, b0, c0, d1, e1, f1, g1, h1, a1, b1, c1, kSha512K[r + 5],  wa[5],  wb[5]);
+        SHA512X4_MSG_UPD(6);  SHA512X4_STEP(c0, d0, e0, f0, g0, h0, a0, b0, c1, d1, e1, f1, g1, h1, a1, b1, kSha512K[r + 6],  wa[6],  wb[6]);
+        SHA512X4_MSG_UPD(7);  SHA512X4_STEP(b0, c0, d0, e0, f0, g0, h0, a0, b1, c1, d1, e1, f1, g1, h1, a1, kSha512K[r + 7],  wa[7],  wb[7]);
+        SHA512X4_MSG_UPD(8);  SHA512X4_STEP(a0, b0, c0, d0, e0, f0, g0, h0, a1, b1, c1, d1, e1, f1, g1, h1, kSha512K[r + 8],  wa[8],  wb[8]);
+        SHA512X4_MSG_UPD(9);  SHA512X4_STEP(h0, a0, b0, c0, d0, e0, f0, g0, h1, a1, b1, c1, d1, e1, f1, g1, kSha512K[r + 9],  wa[9],  wb[9]);
+        SHA512X4_MSG_UPD(10); SHA512X4_STEP(g0, h0, a0, b0, c0, d0, e0, f0, g1, h1, a1, b1, c1, d1, e1, f1, kSha512K[r + 10], wa[10], wb[10]);
+        SHA512X4_MSG_UPD(11); SHA512X4_STEP(f0, g0, h0, a0, b0, c0, d0, e0, f1, g1, h1, a1, b1, c1, d1, e1, kSha512K[r + 11], wa[11], wb[11]);
+        SHA512X4_MSG_UPD(12); SHA512X4_STEP(e0, f0, g0, h0, a0, b0, c0, d0, e1, f1, g1, h1, a1, b1, c1, d1, kSha512K[r + 12], wa[12], wb[12]);
+        SHA512X4_MSG_UPD(13); SHA512X4_STEP(d0, e0, f0, g0, h0, a0, b0, c0, d1, e1, f1, g1, h1, a1, b1, c1, kSha512K[r + 13], wa[13], wb[13]);
+        SHA512X4_MSG_UPD(14); SHA512X4_STEP(c0, d0, e0, f0, g0, h0, a0, b0, c1, d1, e1, f1, g1, h1, a1, b1, kSha512K[r + 14], wa[14], wb[14]);
+        SHA512X4_MSG_UPD(15); SHA512X4_STEP(b0, c0, d0, e0, f0, g0, h0, a0, b1, c1, d1, e1, f1, g1, h1, a1, kSha512K[r + 15], wa[15], wb[15]);
+    }
+#undef SHA512X4_MSG_UPD
+#undef SHA512X4_STEP
+
+    out_h0_a = wasm_i64x2_add(base_st[0], a0);
+    out_h0_b = wasm_i64x2_add(base_st[0], a1);
+}
+
 void sha384_compute(const u8* data, usize len, u8 out48[48]) noexcept {
     u64 st[8];
     for (int i = 0; i < 8; ++i) st[i] = kSha384Iv[i];
@@ -1498,16 +1595,6 @@ void sha384_compute(const u8* data, usize len, u8 out48[48]) noexcept {
     for (int i = 0; i < 6; ++i) write_u64_be(out48 + i * 8, st[i]);
 }
 
-inline u32 leading_zero_bits_u64(u64 x) noexcept {
-    return x == 0ULL ? 64u : static_cast<u32>(__builtin_clzll(x));
-}
-
-struct PowNonceBuf {
-    u8 buf[256];
-    u32 dlen = 0;
-    u32 pad_blocks = 1;
-};
-
 inline void format_u32_ascii(u32 v, u8 out_digits[12], u32& out_len) noexcept {
     u8 rev[12];
     u32 n = 0;
@@ -1519,45 +1606,45 @@ inline void format_u32_ascii(u32 v, u8 out_digits[12], u32& out_len) noexcept {
     out_len = n;
 }
 
-inline void inc_decimal_ascii(u8 digits[12], u32& dlen) noexcept {
-    for (i32 k = static_cast<i32>(dlen) - 1; k >= 0; --k) {
-        if (digits[k] < '9') {
-            ++digits[k];
-            return;
-        }
-        digits[k] = '0';
-    }
-    // Carry out: power of 10 boundary (e.g. 99 -> 100)
-    digits[0] = '1';
-    for (u32 k = 1; k <= dlen; ++k) digits[k] = '0';
-    ++dlen;
-}
-
-inline void sync_pow_buf(
-    PowNonceBuf& nb,
-    u32 base_off,
+inline u32 build_pow_padded_block(
+    u8 blk[256],
+    const u8* prefix_rem,
     u32 rem_prefix,
+    u32 base_off,
     const u8* suffix,
     u32 suffix_len,
     const u8 digits[12],
     u32 dlen) noexcept {
-    for (u32 k = 0; k < dlen; ++k) nb.buf[rem_prefix + k] = digits[k];
-    if (dlen != nb.dlen) {
-        nb.dlen = dlen;
-        u32 pos = rem_prefix + dlen;
-        if (suffix_len > 0) {
-            __builtin_memcpy(nb.buf + pos, suffix, suffix_len);
-            pos += suffix_len;
-        }
-        const u32 rem_len = pos;
-        const u32 total_len = base_off + rem_len;
-        nb.buf[rem_len] = 0x80u;
-        nb.pad_blocks = (rem_len + 1u > 112u) ? 2u : 1u;
-        const u32 padded_bytes = nb.pad_blocks * 128u;
-        __builtin_memset(nb.buf + rem_len + 1u, 0, padded_bytes - 16u - (rem_len + 1u));
-        write_u64_be(nb.buf + padded_bytes - 16u, 0ULL);
-        write_u64_be(nb.buf + padded_bytes - 8u, static_cast<u64>(total_len) << 3);
+    if (rem_prefix > 0) __builtin_memcpy(blk, prefix_rem, rem_prefix);
+    for (u32 k = 0; k < dlen; ++k) blk[rem_prefix + k] = digits[k];
+    u32 pos = rem_prefix + dlen;
+    if (suffix_len > 0) {
+        __builtin_memcpy(blk + pos, suffix, suffix_len);
+        pos += suffix_len;
     }
+    const u32 rem_len = pos;
+    const u32 total_len = base_off + rem_len;
+    blk[rem_len] = 0x80u;
+    const u32 pad_blocks = (rem_len + 1u > 112u) ? 2u : 1u;
+    const u32 padded_bytes = pad_blocks * 128u;
+    __builtin_memset(blk + rem_len + 1u, 0, padded_bytes - 16u - (rem_len + 1u));
+    write_u64_be(blk + padded_bytes - 16u, 0ULL);
+    write_u64_be(blk + padded_bytes - 8u, static_cast<u64>(total_len) << 3);
+    return pad_blocks;
+}
+
+// Compute the exclusive upper bound (next power of 10) for constant decimal digit length dlen of v.
+inline u64 next_pow10_u64(u32 v) noexcept {
+    if (v < 10u) return 10ULL;
+    if (v < 100u) return 100ULL;
+    if (v < 1000u) return 1000ULL;
+    if (v < 10000u) return 10000ULL;
+    if (v < 100000u) return 100000ULL;
+    if (v < 1000000u) return 1000000ULL;
+    if (v < 10000000u) return 10000000ULL;
+    if (v < 100000000u) return 100000000ULL;
+    if (v < 1000000000u) return 1000000000ULL;
+    return 0x100000000ULL;
 }
 
 } // namespace
@@ -1729,65 +1816,212 @@ i32 sha384_pow_batch(
         base_off = 128u;
     }
     const u32 rem_prefix = prefix_len - base_off;
+    const u8* prefix_rem = prefix + base_off;
 
     v128_t base_st_x2[8];
     for (int s = 0; s < 8; ++s) base_st_x2[s] = wasm_i64x2_splat(static_cast<i64>(base_st[s]));
 
-    PowNonceBuf nb0{};
-    PowNonceBuf nb1{};
-    if (rem_prefix > 0) {
-        __builtin_memcpy(nb0.buf, prefix + base_off, rem_prefix);
-        __builtin_memcpy(nb1.buf, prefix + base_off, rem_prefix);
-    }
+    const u64 diff_mask = (difficulty == 64u) ? ~0ULL : (~0ULL << (64u - difficulty));
+    const v128_t mask_v = wasm_i64x2_splat(static_cast<i64>(diff_mask));
+    const v128_t zero_v = wasm_i64x2_splat(0);
 
+    u8 blk[256];
     u8 digits[12];
-    u32 dlen = 0;
-    format_u32_ascii(start_nonce, digits, dlen);
+    u32 rem = count;
+    u32 cur = start_nonce;
 
-    u32 i = 0;
-    while (i + 1u < count) {
-        const u32 n0 = start_nonce + i;
-        sync_pow_buf(nb0, base_off, rem_prefix, suffix, suffix_len, digits, dlen);
-        inc_decimal_ascii(digits, dlen);
-        const u32 n1 = n0 + 1u;
-        sync_pow_buf(nb1, base_off, rem_prefix, suffix, suffix_len, digits, dlen);
-        inc_decimal_ascii(digits, dlen);
+    auto check_scalar_nonce = [&](u32 n) noexcept -> bool {
+        u32 dlen = 0;
+        format_u32_ascii(n, digits, dlen);
+        const u32 pb = build_pow_padded_block(blk, prefix_rem, rem_prefix, base_off, suffix, suffix_len, digits, dlen);
+        u64 st[8];
+        for (int s = 0; s < 8; ++s) st[s] = base_st[s];
+        sha512_compress(st, blk);
+        if (pb == 2u) sha512_compress(st, blk + 128u);
+        return (st[0] & diff_mask) == 0ULL;
+    };
 
-        if (nb0.pad_blocks == nb1.pad_blocks) {
+    // Process power-of-10 constant-digit-length segments with word-resident v128_t w[16]!
+    while (rem > 0u) {
+        const u64 p10_end = next_pow10_u64(cur);
+        const u64 avail = p10_end - static_cast<u64>(cur);
+        u32 seg_rem = (static_cast<u64>(rem) < avail) ? rem : static_cast<u32>(avail);
+
+        // Align segment start to an even nonce so every pair (2k, 2k+1) has identical upper digits!
+        if ((cur & 1u) != 0u || seg_rem == 1u) {
+            if (check_scalar_nonce(cur)) return static_cast<i32>(cur);
+            ++cur;
+            --rem;
+            --seg_rem;
+            if (seg_rem == 0u) continue;
+        }
+
+        // Build padded block ONCE for the entire constant-digit-length segment!
+        u32 dlen = 0;
+        format_u32_ascii(cur, digits, dlen);
+        const u32 pad_blocks = build_pow_padded_block(
+            blk, prefix_rem, rem_prefix, base_off, suffix, suffix_len, digits, dlen);
+
+        // Pre-load all 16 big-endian 64-bit words ONCE (eliminates 32 bswaps/pair!)
+        v128_t w0[16];
+        for (int i = 0; i < 16; ++i) {
+            w0[i] = wasm_i64x2_splat(static_cast<i64>(read_u64_be(blk + i * 8)));
+        }
+        v128_t w1[16];
+        if (pad_blocks == 2u) {
+            for (int i = 0; i < 16; ++i) {
+                w1[i] = wasm_i64x2_splat(static_cast<i64>(read_u64_be(blk + 128 + i * 8)));
+            }
+        }
+
+        const u32 first_pos = rem_prefix;
+        const u32 last_pos = rem_prefix + dlen - 1u;
+        const u32 first_w = first_pos >> 3;
+        const u32 last_w = last_pos >> 3;
+        const u32 last_shift = 56u - ((last_pos & 7u) << 3);
+        const u64 delta1_u64 = 1ULL << last_shift;
+        const v128_t delta_01 = wasm_i64x2_make(0LL, static_cast<i64>(delta1_u64));
+        const v128_t delta_22 = wasm_i64x2_splat(static_cast<i64>(2ULL << last_shift));
+
+        // Add +1 to lane 1 at last_pos; now lane 0 = cur (even), lane 1 = cur+1 (odd)!
+        if (last_w < 16u) {
+            w0[last_w] = wasm_i64x2_add(w0[last_w], delta_01);
+        } else {
+            w1[last_w - 16u] = wasm_i64x2_add(w1[last_w - 16u], delta_01);
+        }
+        u32 ones = cur % 10u; // Guaranteed in {0, 2, 4, 6, 8}
+
+        auto inc_tens_and_reload_1blk = [&](v128_t dst_w0[16]) noexcept {
+            blk[last_pos] = '0';
+            for (i32 p = static_cast<i32>(last_pos) - 1; p >= static_cast<i32>(first_pos); --p) {
+                if (blk[p] < '9') {
+                    ++blk[p];
+                    break;
+                }
+                blk[p] = '0';
+            }
+            for (u32 wi = first_w; wi <= last_w; ++wi) {
+                dst_w0[wi] = wasm_i64x2_splat(static_cast<i64>(read_u64_be(blk + wi * 8)));
+            }
+            dst_w0[last_w] = wasm_i64x2_add(dst_w0[last_w], delta_01);
+        };
+
+        // 4-way (2x v128_t interleaved) single-block fast path: processes 20 nonces/iter
+        // (Pair A = [cur..cur+9], Pair B = [cur+10..cur+19]) while preserving exact lowest-nonce parity!
+        if (pad_blocks == 1u && seg_rem >= 20u) {
+            while (seg_rem >= 2u && ones != 0u) {
+                v128_t stx2[8];
+                for (int s = 0; s < 8; ++s) stx2[s] = base_st_x2[s];
+                sha512_compress_x2_words(stx2, w0);
+                const v128_t h0 = stx2[0];
+                if (__builtin_expect(wasm_v128_any_true(wasm_i64x2_eq(wasm_v128_and(h0, mask_v), zero_v)), 0)) {
+                    const u64 lane0 = static_cast<u64>(wasm_i64x2_extract_lane(h0, 0));
+                    if ((lane0 & diff_mask) == 0ULL) return static_cast<i32>(cur);
+                    return static_cast<i32>(cur + 1u);
+                }
+                cur += 2u;
+                rem -= 2u;
+                seg_rem -= 2u;
+                if (ones < 8u) {
+                    ones += 2u;
+                    w0[last_w] = wasm_i64x2_add(w0[last_w], delta_22);
+                } else {
+                    ones = 0u;
+                    if (seg_rem >= 2u) inc_tens_and_reload_1blk(w0);
+                }
+            }
+
+            if (seg_rem >= 20u) {
+                v128_t wb0[16];
+                for (int i = 0; i < 16; ++i) wb0[i] = w0[i];
+
+                while (seg_rem >= 20u) {
+                    inc_tens_and_reload_1blk(wb0);
+                    for (u32 step = 0u; step < 5u; ++step) {
+                        v128_t h0_a, h0_b;
+                        sha512_compress_x4_words_h0(base_st_x2, w0, wb0, h0_a, h0_b);
+                        const v128_t hit_a = wasm_i64x2_eq(wasm_v128_and(h0_a, mask_v), zero_v);
+                        const v128_t hit_b = wasm_i64x2_eq(wasm_v128_and(h0_b, mask_v), zero_v);
+                        if (__builtin_expect(wasm_v128_any_true(wasm_v128_or(hit_a, hit_b)), 0)) {
+                            if (wasm_v128_any_true(hit_a)) {
+                                const u64 la0 = static_cast<u64>(wasm_i64x2_extract_lane(h0_a, 0));
+                                if ((la0 & diff_mask) == 0ULL) return static_cast<i32>(cur + step * 2u);
+                                return static_cast<i32>(cur + step * 2u + 1u);
+                            }
+                            for (u32 rem_a = cur + step * 2u + 2u; rem_a < cur + 10u; ++rem_a) {
+                                if (check_scalar_nonce(rem_a)) return static_cast<i32>(rem_a);
+                            }
+                            const u64 lb0 = static_cast<u64>(wasm_i64x2_extract_lane(h0_b, 0));
+                            if ((lb0 & diff_mask) == 0ULL) return static_cast<i32>(cur + 10u + step * 2u);
+                            return static_cast<i32>(cur + 10u + step * 2u + 1u);
+                        }
+                        if (step < 4u) {
+                            w0[last_w]  = wasm_i64x2_add(w0[last_w], delta_22);
+                            wb0[last_w] = wasm_i64x2_add(wb0[last_w], delta_22);
+                        }
+                    }
+                    cur += 20u;
+                    rem -= 20u;
+                    seg_rem -= 20u;
+                    if (seg_rem >= 2u) inc_tens_and_reload_1blk(w0);
+                }
+            }
+        }
+
+        while (seg_rem >= 2u) {
             v128_t stx2[8];
             for (int s = 0; s < 8; ++s) stx2[s] = base_st_x2[s];
-            sha512_compress_x2(stx2, nb0.buf, nb1.buf);
-            if (nb0.pad_blocks == 2u) {
-                sha512_compress_x2(stx2, nb0.buf + 128u, nb1.buf + 128u);
+            sha512_compress_x2_words(stx2, w0);
+            if (pad_blocks == 2u) sha512_compress_x2_words(stx2, w1);
+            const v128_t h0 = stx2[0];
+            if (__builtin_expect(wasm_v128_any_true(wasm_i64x2_eq(wasm_v128_and(h0, mask_v), zero_v)), 0)) {
+                const u64 lane0 = static_cast<u64>(wasm_i64x2_extract_lane(h0, 0));
+                if ((lane0 & diff_mask) == 0ULL) return static_cast<i32>(cur);
+                return static_cast<i32>(cur + 1u);
             }
-            const u64 h0 = static_cast<u64>(wasm_i64x2_extract_lane(stx2[0], 0));
-            if (leading_zero_bits_u64(h0) >= difficulty) return static_cast<i32>(n0);
-            const u64 h1 = static_cast<u64>(wasm_i64x2_extract_lane(stx2[0], 1));
-            if (leading_zero_bits_u64(h1) >= difficulty) return static_cast<i32>(n1);
-        } else {
-            u64 st0[8];
-            for (int s = 0; s < 8; ++s) st0[s] = base_st[s];
-            sha512_compress(st0, nb0.buf);
-            if (nb0.pad_blocks == 2u) sha512_compress(st0, nb0.buf + 128u);
-            if (leading_zero_bits_u64(st0[0]) >= difficulty) return static_cast<i32>(n0);
 
-            u64 st1[8];
-            for (int s = 0; s < 8; ++s) st1[s] = base_st[s];
-            sha512_compress(st1, nb1.buf);
-            if (nb1.pad_blocks == 2u) sha512_compress(st1, nb1.buf + 128u);
-            if (leading_zero_bits_u64(st1[0]) >= difficulty) return static_cast<i32>(n1);
+            cur += 2u;
+            rem -= 2u;
+            seg_rem -= 2u;
+            if (seg_rem < 2u) break;
+
+            if (ones < 8u) {
+                // 80% fast path: 0/1 -> 2/3 -> 4/5 -> 6/7 -> 8/9 in ONE i64x2.add!
+                ones += 2u;
+                if (last_w < 16u) {
+                    w0[last_w] = wasm_i64x2_add(w0[last_w], delta_22);
+                } else {
+                    w1[last_w - 16u] = wasm_i64x2_add(w1[last_w - 16u], delta_22);
+                }
+            } else {
+                // Tens carry (every 10 nonces): increment ASCII digits in blk[first_pos..last_pos]
+                ones = 0u;
+                blk[last_pos] = '0';
+                for (i32 p = static_cast<i32>(last_pos) - 1; p >= static_cast<i32>(first_pos); --p) {
+                    if (blk[p] < '9') {
+                        ++blk[p];
+                        break;
+                    }
+                    blk[p] = '0';
+                }
+                for (u32 wi = first_w; wi <= last_w; ++wi) {
+                    const v128_t wv = wasm_i64x2_splat(static_cast<i64>(read_u64_be(blk + wi * 8)));
+                    if (wi < 16u) w0[wi] = wv;
+                    else w1[wi - 16u] = wv;
+                }
+                if (last_w < 16u) {
+                    w0[last_w] = wasm_i64x2_add(w0[last_w], delta_01);
+                } else {
+                    w1[last_w - 16u] = wasm_i64x2_add(w1[last_w - 16u], delta_01);
+                }
+            }
         }
-        i += 2u;
-    }
 
-    if (i < count) {
-        const u32 n0 = start_nonce + i;
-        sync_pow_buf(nb0, base_off, rem_prefix, suffix, suffix_len, digits, dlen);
-        u64 st0[8];
-        for (int s = 0; s < 8; ++s) st0[s] = base_st[s];
-        sha512_compress(st0, nb0.buf);
-        if (nb0.pad_blocks == 2u) sha512_compress(st0, nb0.buf + 128u);
-        if (leading_zero_bits_u64(st0[0]) >= difficulty) return static_cast<i32>(n0);
+        if (seg_rem == 1u) {
+            if (check_scalar_nonce(cur)) return static_cast<i32>(cur);
+            ++cur;
+            --rem;
+        }
     }
     return -1;
 }

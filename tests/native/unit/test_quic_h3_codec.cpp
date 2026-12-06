@@ -894,6 +894,57 @@ void test_http3_qpack_and_connection() {
               find_hdr("content-security-policy") && find_hdr("content-security-policy")->value == http::kStaticCspHeader,
               "QPACK decoded response headers match HTTP/1.1 & HTTP/2 security header parity");
 
+        // Phase 37: Pre-baked append_content_type & zero-scan append_content_length exact parity + fail-closed checks
+        {
+            const std::array<std::pair<std::string_view, bool>, 10> mime_cases{{
+                {"text/html; charset=utf-8", true},
+                {"application/json", true},
+                {"image/png", true},
+                {"image/jpeg", true},
+                {"application/octet-stream", false},
+                {"text/plain; charset=utf-8", false},
+                {"text/css; charset=utf-8", false},
+                {"application/javascript; charset=utf-8", false},
+                {"application/wasm", false},
+                {"image/webp", false},
+            }};
+            for (const auto& [mime, is_static_1b] : mime_cases) {
+                std::vector<std::uint8_t> ct_block;
+                qpack::ResponseEncoder ct_enc(ct_block);
+                check(ct_enc.begin(200) && ct_enc.append_content_type(mime),
+                      "QPACK append_content_type encodes MIME cleanly");
+                if (is_static_1b) {
+                    // Prefix (2B) + :status 200 (1B) + static indexed content-type (1B) == 4B
+                    check(ct_block.size() == 4, "QPACK static-indexed MIME encodes as exact 1-byte representation");
+                }
+                std::vector<qpack::Header> ct_dec;
+                check(qpack::decode_field_section(ct_block, ct_dec) == qpack::DecodeStatus::Ok &&
+                      ct_dec.size() == 2 && ct_dec[1].name == "content-type" && ct_dec[1].value == mime,
+                      "QPACK append_content_type round-trips byte-exact through decode_field_section");
+            }
+            std::vector<std::uint8_t> bad_ct;
+            qpack::ResponseEncoder bad_enc(bad_ct);
+            check(bad_enc.begin(200) && !bad_enc.append_content_type("text/plain\r\nX-Inject: 1"),
+                  "QPACK append_content_type rejects CRLF header injection fail-closed");
+
+            const std::array<std::size_t, 7> len_cases{0, 1, 9, 42, 1024, 16777216, 999999999999ULL};
+            for (const std::size_t sz : len_cases) {
+                std::vector<std::uint8_t> cl_block;
+                qpack::ResponseEncoder cl_enc(cl_block);
+                check(cl_enc.begin(200) && cl_enc.append_content_length(sz),
+                      "QPACK append_content_length encodes numeric length cleanly");
+                if (sz == 0) {
+                    check(cl_block.size() == 4 && cl_block[3] == 0xC4u,
+                          "QPACK append_content_length(0) uses 1-byte static table index 4 (0xC4)");
+                }
+                std::vector<qpack::Header> cl_dec;
+                check(qpack::decode_field_section(cl_block, cl_dec) == qpack::DecodeStatus::Ok &&
+                      cl_dec.size() == 2 && cl_dec[1].name == "content-length" &&
+                      cl_dec[1].value == std::to_string(sz),
+                      "QPACK append_content_length round-trips exact decimal value");
+            }
+        }
+
         // Huffman-encoded literal name + value decoding (RFC 9204 §4.5.6: "www.example.com" = f1e3c2e5f23a6ba0ab90f4ff)
         // Name "x-h": raw len 3; Value Huffman "www.example.com" (12 bytes):
         const std::vector<std::uint8_t> huff_block{
