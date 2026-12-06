@@ -132,6 +132,108 @@ struct ParsedX509Cert {
     std::uint16_t& out_sig_scheme);
 
 // =============================================================================
+// Zero-Allocation Incremental TLS 1.3 Transcript Hasher (SHA-256 / SHA-384)
+// =============================================================================
+class TlsTranscriptHash {
+public:
+    TlsTranscriptHash() noexcept { reset(); }
+
+    void reset() noexcept {
+        sha256_.reset();
+        sha384_.reset();
+        mode_ = Mode::Both;
+    }
+
+    void select_hash(bool use_sha384) noexcept {
+        mode_ = use_sha384 ? Mode::Sha384 : Mode::Sha256;
+    }
+
+    void update(std::span<const std::uint8_t> data) noexcept {
+        if (data.empty()) return;
+        if (mode_ == Mode::Sha384) {
+            sha384_.update(data);
+        } else if (mode_ == Mode::Sha256) {
+            sha256_.update(data);
+        } else {
+            sha256_.update(data);
+            sha384_.update(data);
+        }
+    }
+
+    void snapshot(std::span<std::uint8_t> out, bool use_sha384) const noexcept {
+        if (use_sha384) {
+            crypto::Sha384 copy = sha384_;
+            const auto d = copy.finalize();
+            std::memcpy(out.data(), d.data(), 48);
+        } else {
+            crypto::Sha256 copy = sha256_;
+            const auto d = copy.finalize();
+            std::memcpy(out.data(), d.data(), 32);
+        }
+    }
+
+    void snapshot_with_extra(std::span<const std::uint8_t> extra, std::span<std::uint8_t> out, bool use_sha384) const noexcept {
+        if (use_sha384) {
+            crypto::Sha384 copy = sha384_;
+            if (!extra.empty()) copy.update(extra);
+            const auto d = copy.finalize();
+            std::memcpy(out.data(), d.data(), 48);
+        } else {
+            crypto::Sha256 copy = sha256_;
+            if (!extra.empty()) copy.update(extra);
+            const auto d = copy.finalize();
+            std::memcpy(out.data(), d.data(), 32);
+        }
+    }
+
+    // RFC 8446 §4.4.1: Replace transcript containing CH1 with message_hash(Hash(CH1)).
+    void replace_with_current_message_hash(bool use_sha384) noexcept {
+        std::array<std::uint8_t, 48> h{};
+        const std::size_t hlen = use_sha384 ? 48u : 32u;
+        snapshot(std::span(h).first(hlen), use_sha384);
+        reset();
+        select_hash(use_sha384);
+        const std::array<std::uint8_t, 4> hdr = {
+            254u, 0u, 0u, static_cast<std::uint8_t>(hlen)
+        };
+        update(hdr);
+        update(std::span(h).first(hlen));
+    }
+
+    void init_from_message_hash(std::span<const std::uint8_t> ch1_full, bool use_sha384) noexcept {
+        reset();
+        select_hash(use_sha384);
+        update(ch1_full);
+        replace_with_current_message_hash(use_sha384);
+    }
+
+    void wipe() noexcept {
+        sec::secure_zero(&sha256_, sizeof(sha256_));
+        sec::secure_zero(&sha384_, sizeof(sha384_));
+        reset();
+    }
+
+private:
+    enum class Mode : std::uint8_t { Both = 0, Sha256 = 1, Sha384 = 2 };
+    crypto::Sha256 sha256_{};
+    crypto::Sha384 sha384_{};
+    Mode mode_ = Mode::Both;
+};
+
+// RFC 8446 §4.6.1 TLS 1.3 Session Resumption Ticket (psk_dhe_ke only; zero 0-RTT early_data)
+struct Tls13SessionTicket {
+    std::vector<std::uint8_t> ticket;
+    std::array<std::uint8_t, 48> psk{};
+    std::size_t psk_len = 0;
+    std::uint16_t cipher = 0;
+    std::uint32_t lifetime_s = 0;
+    std::uint32_t age_add = 0;
+    std::int64_t received_mono_ms = 0;
+    std::string alpn;
+    std::string sni;
+};
+
+// =============================================================================
 // Full-Chain RFC 8446 §5 Native PQ-TLS 1.3 TCP Server & Client State Machines
 // =============================================================================
 struct TlsTcpServerConfig {
@@ -175,6 +277,7 @@ public:
     [[nodiscard]] bool is_complete() const noexcept { return state_ == State::Complete; }
     [[nodiscard]] bool is_failed() const noexcept { return state_ == State::Failed; }
     [[nodiscard]] bool peer_closed() const noexcept { return peer_closed_; }
+    [[nodiscard]] bool resumed_psk() const noexcept { return resumed_psk_; }
     [[nodiscard]] std::uint16_t negotiated_cipher() const noexcept { return cipher_; }
     [[nodiscard]] std::uint16_t negotiated_group() const noexcept { return selected_group_; }
     [[nodiscard]] bool is_pq_kex() const noexcept { return is_pq_group(selected_group_); }
@@ -214,13 +317,15 @@ private:
     std::string negotiated_alpn_;
     std::string error_;
     bool peer_closed_ = false;
+    bool resumed_psk_ = false;
 
     std::vector<std::uint8_t> wire_rx_buf_;
     std::size_t wire_rx_head_ = 0;
     std::vector<std::uint8_t> hs_rx_buf_;
-    std::vector<std::uint8_t> transcript_;
+    TlsTranscriptHash transcript_{};
     std::array<std::uint8_t, 48> client_hs_secret_{};
     std::array<std::uint8_t, 48> server_hs_secret_{};
+    std::array<std::uint8_t, 48> master_secret_{};
     std::array<std::uint8_t, 48> th_server_finished_{};
 
     RecordKeys rx_hs_keys_{};
@@ -235,7 +340,7 @@ private:
                                       std::uint8_t& out_inner_type, std::vector<std::uint8_t>& out_plain);
     [[nodiscard]] bool process_handshake_bytes(std::span<const std::uint8_t> data, bool encrypted, std::vector<std::uint8_t>& out_tx);
     [[nodiscard]] bool handle_client_hello(std::span<const std::uint8_t> full_msg, std::span<const std::uint8_t> body, std::vector<std::uint8_t>& out_tx);
-    [[nodiscard]] bool handle_client_finished(std::span<const std::uint8_t> body, std::vector<std::uint8_t>& out_tx);
+    [[nodiscard]] bool handle_client_finished(std::span<const std::uint8_t> full_msg, std::span<const std::uint8_t> body, std::vector<std::uint8_t>& out_tx);
 
     void compute_transcript_hash(std::span<std::uint8_t> out) const noexcept;
     void compute_empty_hash(std::span<std::uint8_t> out) const noexcept;
@@ -251,6 +356,7 @@ struct TlsTcpClientConfig {
     bool verify_peer = true;        // Verify certificate chain against trust_roots_der
     bool verify_hostname = true;    // Verify SNI / hostname against certificate SAN/CN
     std::vector<std::vector<std::uint8_t>> trust_roots_der; // Root CA DER certs
+    std::optional<Tls13SessionTicket> resumption_ticket;    // Optional PSK (psk_dhe_ke) resumption ticket
 };
 
 class Tls13TcpClient {
@@ -280,12 +386,18 @@ public:
     [[nodiscard]] bool is_complete() const noexcept { return complete_; }
     [[nodiscard]] bool is_failed() const noexcept { return failed_; }
     [[nodiscard]] bool peer_closed() const noexcept { return peer_closed_; }
+    [[nodiscard]] bool resumed_psk() const noexcept { return resumed_psk_; }
     [[nodiscard]] std::uint16_t negotiated_cipher() const noexcept { return cipher_; }
     [[nodiscard]] std::uint16_t negotiated_group() const noexcept { return selected_group_; }
     [[nodiscard]] bool is_pq_kex() const noexcept { return is_pq_group(selected_group_); }
     [[nodiscard]] const std::string& negotiated_alpn() const noexcept { return negotiated_alpn_; }
     [[nodiscard]] const std::vector<std::uint8_t>& peer_leaf_cert_der() const noexcept { return peer_leaf_cert_der_; }
     [[nodiscard]] const std::string& error() const noexcept { return error_; }
+    [[nodiscard]] std::optional<Tls13SessionTicket> take_received_ticket() noexcept {
+        auto t = std::move(received_ticket_);
+        received_ticket_.reset();
+        return t;
+    }
 
 private:
     struct RecordKeys {
@@ -312,6 +424,8 @@ private:
     bool saw_ee_ = false;
     bool saw_cert_ = false;
     bool saw_cv_ = false;
+    bool offered_psk_ = false;
+    bool resumed_psk_ = false;
     bool complete_ = false;
     bool failed_ = false;
     bool peer_closed_ = false;
@@ -325,10 +439,12 @@ private:
     std::vector<std::uint8_t> wire_rx_buf_;
     std::size_t wire_rx_head_ = 0;
     std::vector<std::uint8_t> hs_rx_buf_;
-    std::vector<std::uint8_t> transcript_;
+    TlsTranscriptHash transcript_{};
     std::array<std::uint8_t, 48> handshake_secret_{};
     std::array<std::uint8_t, 48> client_hs_secret_{};
     std::array<std::uint8_t, 48> server_hs_secret_{};
+    std::array<std::uint8_t, 48> resumption_master_secret_{};
+    std::optional<Tls13SessionTicket> received_ticket_;
 
     std::vector<std::vector<std::uint8_t>> peer_chain_der_;
     std::vector<std::uint8_t> peer_leaf_cert_der_;

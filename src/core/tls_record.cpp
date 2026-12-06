@@ -24,14 +24,20 @@ constexpr std::uint8_t kHsCertificate         = 11;
 constexpr std::uint8_t kHsCertificateVerify   = 15;
 constexpr std::uint8_t kHsFinished            = 20;
 constexpr std::uint8_t kHsKeyUpdate           = 24;
-constexpr std::uint8_t kHsMessageHash         = 254;
 
-constexpr std::uint16_t kExtServerName      = 0x0000u;
-constexpr std::uint16_t kExtSupportedGroups = 0x000Au;
-constexpr std::uint16_t kExtSigAlgs         = 0x000Du;
-constexpr std::uint16_t kExtAlpn            = 0x0010u;
-constexpr std::uint16_t kExtSupportedVers   = 0x002Bu;
-constexpr std::uint16_t kExtKeyShare        = 0x0033u;
+constexpr std::uint16_t kExtServerName         = 0x0000u;
+constexpr std::uint16_t kExtSupportedGroups    = 0x000Au;
+constexpr std::uint16_t kExtSigAlgs            = 0x000Du;
+constexpr std::uint16_t kExtAlpn               = 0x0010u;
+constexpr std::uint16_t kExtPreSharedKey       = 0x0029u;
+constexpr std::uint16_t kExtSupportedVers      = 0x002Bu;
+constexpr std::uint16_t kExtPskKeyExchangeModes= 0x002Du;
+constexpr std::uint16_t kExtKeyShare           = 0x0033u;
+
+constexpr std::uint8_t kPskModeDheKe           = 1u;
+constexpr std::uint8_t kTicketFormatVersion    = 1u;
+constexpr std::uint32_t kDefaultTicketLifetimeS = 3600u;
+constexpr std::int64_t kStekRotateIntervalS    = 3600;
 
 constexpr std::uint8_t kAlertCloseNotify          = 0;
 constexpr std::uint8_t kAlertUnexpectedMessage    = 10;
@@ -59,6 +65,165 @@ inline void push_u24(std::vector<std::uint8_t>& out, std::size_t v) {
     out.push_back(static_cast<std::uint8_t>((v >> 8) & 0xFFu));
     out.push_back(static_cast<std::uint8_t>(v & 0xFFu));
 }
+
+inline void push_u32(std::vector<std::uint8_t>& out, std::uint32_t v) {
+    out.push_back(static_cast<std::uint8_t>((v >> 24) & 0xFFu));
+    out.push_back(static_cast<std::uint8_t>((v >> 16) & 0xFFu));
+    out.push_back(static_cast<std::uint8_t>((v >> 8) & 0xFFu));
+    out.push_back(static_cast<std::uint8_t>(v & 0xFFu));
+}
+
+inline void push_u64(std::vector<std::uint8_t>& out, std::uint64_t v) {
+    push_u32(out, static_cast<std::uint32_t>(v >> 32));
+    push_u32(out, static_cast<std::uint32_t>(v & 0xFFFFFFFFu));
+}
+
+[[nodiscard]] inline std::int64_t steady_now_ms() noexcept {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+               std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
+[[nodiscard]] inline std::int64_t steady_now_s() noexcept {
+    return steady_now_ms() / 1000;
+}
+
+struct SealedTicketPayload {
+    std::uint16_t cipher = 0;
+    bool pq_only = false;
+    std::array<std::uint8_t, 48> psk{};
+    std::size_t psk_len = 0;
+    std::int64_t issued_s = 0;
+    std::int64_t expires_s = 0;
+    std::uint32_t age_add = 0;
+    std::string alpn;
+    std::string sni;
+};
+
+[[nodiscard]] std::vector<std::uint8_t> encode_ticket_payload(const SealedTicketPayload& p) {
+    std::vector<std::uint8_t> out;
+    out.reserve(32 + p.psk_len + p.alpn.size() + p.sni.size());
+    push_u16(out, p.cipher);
+    out.push_back(p.pq_only ? 1u : 0u);
+    out.push_back(static_cast<std::uint8_t>(p.psk_len));
+    out.insert(out.end(), p.psk.data(), p.psk.data() + p.psk_len);
+    push_u64(out, static_cast<std::uint64_t>(p.issued_s));
+    push_u64(out, static_cast<std::uint64_t>(p.expires_s));
+    push_u32(out, p.age_add);
+    out.push_back(static_cast<std::uint8_t>(std::min<std::size_t>(p.alpn.size(), 255u)));
+    out.insert(out.end(), p.alpn.begin(), p.alpn.begin() + static_cast<std::ptrdiff_t>(std::min<std::size_t>(p.alpn.size(), 255u)));
+    const std::size_t sni_n = std::min<std::size_t>(p.sni.size(), 255u);
+    push_u16(out, static_cast<std::uint16_t>(sni_n));
+    out.insert(out.end(), p.sni.begin(), p.sni.begin() + static_cast<std::ptrdiff_t>(sni_n));
+    return out;
+}
+
+[[nodiscard]] bool decode_ticket_payload(std::span<const std::uint8_t> buf, SealedTicketPayload& out) {
+    if (buf.size() < 4 + 32 + 20 + 3) return false;
+    std::size_t pos = 0;
+    out.cipher = read_u16_be(buf.data() + pos); pos += 2;
+    out.pq_only = (buf[pos++] != 0u);
+    out.psk_len = buf[pos++];
+    if ((out.psk_len != 32u && out.psk_len != 48u) || pos + out.psk_len + 23u > buf.size()) return false;
+    std::memcpy(out.psk.data(), buf.data() + pos, out.psk_len);
+    pos += out.psk_len;
+    out.issued_s = static_cast<std::int64_t>(read_u64_be(buf.data() + pos)); pos += 8;
+    out.expires_s = static_cast<std::int64_t>(read_u64_be(buf.data() + pos)); pos += 8;
+    out.age_add = read_u32_be(buf.data() + pos); pos += 4;
+    const std::size_t alpn_len = buf[pos++];
+    if (pos + alpn_len + 2u > buf.size()) return false;
+    out.alpn.assign(reinterpret_cast<const char*>(buf.data() + pos), alpn_len);
+    pos += alpn_len;
+    const std::size_t sni_len = read_u16_be(buf.data() + pos); pos += 2;
+    if (pos + sni_len != buf.size() || sni_len > 255u) return false;
+    out.sni.assign(reinterpret_cast<const char*>(buf.data() + pos), sni_len);
+    return true;
+}
+
+// Process-local hourly-rotating stateless AES-256-GCM Session Ticket Encryption Key (STEK).
+// Readers take shared_lock (zero contention across IO threads); rotation runs once per hour.
+class StekManager {
+public:
+    static StekManager& instance() {
+        static StekManager mgr;
+        return mgr;
+    }
+
+    [[nodiscard]] std::vector<std::uint8_t> seal_ticket(std::span<const std::uint8_t> plaintext) {
+        const std::int64_t now_s = steady_now_s();
+        {
+            std::shared_lock rlk(mu_);
+            if (cur_.valid && (now_s - cur_.created_s) < kStekRotateIntervalS) {
+                return seal_with_key(cur_, plaintext);
+            }
+        }
+        {
+            std::unique_lock wlk(mu_);
+            if (!cur_.valid || (now_s - cur_.created_s) >= kStekRotateIntervalS) {
+                prev_ = cur_;
+                std::array<std::uint8_t, 32> raw_key{};
+                drbg::fill_random(raw_key);
+                drbg::fill_random(cur_.key_id);
+                cur_.aead.init_aes256(raw_key);
+                sec::secure_zero(raw_key);
+                cur_.created_s = now_s;
+                cur_.valid = true;
+            }
+            return seal_with_key(cur_, plaintext);
+        }
+    }
+
+    [[nodiscard]] bool open_ticket(std::span<const std::uint8_t> wire, std::vector<std::uint8_t>& out_plain) const {
+        if (wire.size() < 1u + 8u + 12u + 16u || wire.size() > 1024u) return false;
+        if (wire[0] != kTicketFormatVersion) return false;
+        const auto aad = wire.first(9);
+        const auto key_id = wire.subspan(1, 8);
+        const auto nonce = std::span<const std::uint8_t, 12>(wire.data() + 9, 12);
+        const std::size_t ct_len = wire.size() - 9u - 12u - 16u;
+        const auto ct = wire.subspan(21, ct_len);
+        const auto tag = std::span<const std::uint8_t, 16>(wire.data() + 21 + ct_len, 16);
+
+        std::shared_lock rlk(mu_);
+        const StekKey* match = nullptr;
+        if (cur_.valid && sec::ct_equal(cur_.key_id, key_id)) match = &cur_;
+        else if (prev_.valid && sec::ct_equal(prev_.key_id, key_id)) match = &prev_;
+        if (!match) return false;
+
+        out_plain.resize(ct_len);
+        if (!match->aead.open(nonce, aad, ct, tag, out_plain.data())) {
+            sec::secure_zero(out_plain);
+            out_plain.clear();
+            return false;
+        }
+        return true;
+    }
+
+private:
+    struct StekKey {
+        std::array<std::uint8_t, 8> key_id{};
+        crypto::AesGcmContext aead{};
+        std::int64_t created_s = 0;
+        bool valid = false;
+    };
+
+    static std::vector<std::uint8_t> seal_with_key(const StekKey& k, std::span<const std::uint8_t> plaintext) {
+        std::array<std::uint8_t, 12> nonce{};
+        drbg::fill_random(nonce);
+        std::vector<std::uint8_t> out;
+        out.resize(1u + 8u + 12u + plaintext.size() + 16u);
+        out[0] = kTicketFormatVersion;
+        std::memcpy(out.data() + 1, k.key_id.data(), 8);
+        std::memcpy(out.data() + 9, nonce.data(), 12);
+        std::array<std::uint8_t, 16> tag{};
+        k.aead.seal(nonce, std::span<const std::uint8_t>(out.data(), 9), plaintext, out.data() + 21, tag);
+        std::memcpy(out.data() + 21 + plaintext.size(), tag.data(), 16);
+        return out;
+    }
+
+    mutable std::shared_mutex mu_;
+    StekKey cur_{};
+    StekKey prev_{};
+};
 
 inline void push_ext(std::vector<std::uint8_t>& out, std::uint16_t type, std::span<const std::uint8_t> data) {
     push_u16(out, type);
@@ -231,7 +396,9 @@ Tls13TcpServer::Tls13TcpServer(TlsTcpServerConfig cfg) : cfg_(std::move(cfg)) {}
 Tls13TcpServer::~Tls13TcpServer() noexcept {
     sec::secure_zero(client_hs_secret_);
     sec::secure_zero(server_hs_secret_);
+    sec::secure_zero(master_secret_);
     sec::secure_zero(th_server_finished_);
+    transcript_.wipe();
     rx_hs_keys_.wipe();
     tx_hs_keys_.wipe();
     rx_app_keys_.wipe();
@@ -239,13 +406,7 @@ Tls13TcpServer::~Tls13TcpServer() noexcept {
 }
 
 void Tls13TcpServer::compute_transcript_hash(std::span<std::uint8_t> out) const noexcept {
-    if (cipher_ == kCipherAes256GcmSha384) {
-        auto d = crypto::Sha384::hash(transcript_);
-        std::memcpy(out.data(), d.data(), 48);
-    } else {
-        auto d = crypto::Sha256::hash(transcript_);
-        std::memcpy(out.data(), d.data(), 32);
-    }
+    transcript_.snapshot(out, cipher_ == kCipherAes256GcmSha384);
 }
 
 void Tls13TcpServer::compute_empty_hash(std::span<std::uint8_t> out) const noexcept {
@@ -585,7 +746,7 @@ bool Tls13TcpServer::process_handshake_bytes(std::span<const std::uint8_t> data,
             if (!encrypted || mtype != kHsFinished) {
                 return fail_with_alert(kAlertUnexpectedMessage, "Expected encrypted ClientFinished", out_tx);
             }
-            if (!handle_client_finished(body, out_tx)) return false;
+            if (!handle_client_finished(full, body, out_tx)) return false;
         } else if (state_ == State::Complete) {
             if (mtype == kHsKeyUpdate && body.size() == 1 && (body[0] == 0 || body[0] == 1)) {
                 rx_app_keys_.rotate(cipher_);
@@ -649,9 +810,13 @@ bool Tls13TcpServer::handle_client_hello(
     bool supports_tls13 = false;
     bool supports_hybrid = false, supports_mlkem = false, supports_x25519 = false, supports_p256 = false;
     bool supports_our_sig = false;
+    bool supports_psk_dhe_ke = false;
     bool saw_alpn = false;
     bool saw_sni = false;
     std::vector<std::string> client_alpns;
+    std::vector<std::span<const std::uint8_t>> offered_psk_ids;
+    std::vector<std::span<const std::uint8_t>> offered_psk_binders;
+    std::size_t psk_binders_wire_len = 0;
 
     const std::uint16_t required_sig = (cfg_.identity->key_type == crypto::TlsKeyType::MlDsa65)
         ? kSigMlDsa65
@@ -713,6 +878,51 @@ bool Tls13TcpServer::handle_client_hello(
                 client_alpns.emplace_back(reinterpret_cast<const char*>(edata.data() + ap), plen);
                 ap += plen;
             }
+        } else if (etype == kExtPskKeyExchangeModes && edata.size() >= 2) {
+            const std::uint8_t mlen = edata[0];
+            if (1u + mlen == edata.size()) {
+                for (std::size_t i = 1; i < edata.size(); ++i) {
+                    if (edata[i] == kPskModeDheKe) supports_psk_dhe_ke = true;
+                }
+            }
+        } else if (etype == kExtPreSharedKey) {
+            // RFC 8446 §4.2.11: pre_shared_key MUST be the last extension in ClientHello.
+            if (epos != exts_span.size()) {
+                return fail_with_alert(kAlertIllegalParameter, "pre_shared_key must be the last ClientHello extension", out_tx);
+            }
+            if (edata.size() < 4) return fail_with_alert(kAlertDecodeError, "Malformed pre_shared_key extension", out_tx);
+            const std::uint16_t ids_len = read_u16_be(edata.data());
+            if (2u + ids_len + 2u > edata.size()) {
+                return fail_with_alert(kAlertDecodeError, "Invalid pre_shared_key identities length", out_tx);
+            }
+            std::size_t ip = 2;
+            while (ip < 2u + ids_len) {
+                if (ip + 2u > 2u + ids_len) return fail_with_alert(kAlertDecodeError, "Truncated PSK identity", out_tx);
+                const std::uint16_t idl = read_u16_be(edata.data() + ip);
+                ip += 2u;
+                if (idl == 0 || ip + idl + 4u > 2u + ids_len) {
+                    return fail_with_alert(kAlertDecodeError, "Malformed PSK identity entry", out_tx);
+                }
+                offered_psk_ids.push_back(edata.subspan(ip, idl));
+                ip += idl + 4u; // identity + obfuscated_ticket_age
+            }
+            const std::uint16_t binders_len = read_u16_be(edata.data() + 2u + ids_len);
+            if (2u + ids_len + 2u + binders_len != edata.size()) {
+                return fail_with_alert(kAlertDecodeError, "Invalid pre_shared_key binders length", out_tx);
+            }
+            std::size_t bp = 2u + ids_len + 2u;
+            while (bp < edata.size()) {
+                const std::uint8_t bl = edata[bp++];
+                if (bl < 32u || bp + bl > edata.size()) {
+                    return fail_with_alert(kAlertDecodeError, "Malformed PSK binder entry", out_tx);
+                }
+                offered_psk_binders.push_back(edata.subspan(bp, bl));
+                bp += bl;
+            }
+            if (offered_psk_ids.empty() || offered_psk_ids.size() != offered_psk_binders.size()) {
+                return fail_with_alert(kAlertIllegalParameter, "Mismatched PSK identity and binder counts", out_tx);
+            }
+            psk_binders_wire_len = 2u + binders_len;
         } else if (etype == kExtKeyShare && edata.size() >= 2) {
             std::size_t kp = 2;
             while (kp + 4 <= edata.size()) {
@@ -743,7 +953,6 @@ bool Tls13TcpServer::handle_client_hello(
     }
 
     if (!supports_tls13) return fail_with_alert(kAlertProtocolVersion, "Client does not support TLS 1.3", out_tx);
-    if (!supports_our_sig) return fail_with_alert(kAlertHandshakeFailure, "Client does not support server certificate signature scheme", out_tx);
 
     // Server-preference ALPN selection
     negotiated_alpn_.clear();
@@ -783,13 +992,7 @@ bool Tls13TcpServer::handle_client_hello(
         else if (!cfg_.pq_only && supports_p256) hrr_group_ = kGroupSecp256r1;
         else return fail_with_alert(kAlertHandshakeFailure, "No mutually supported PQ/hybrid key exchange group", out_tx);
 
-        transcript_.assign(full_msg.begin(), full_msg.end());
-        std::array<std::uint8_t, 48> ch1_hash{};
-        compute_transcript_hash(std::span(ch1_hash).first(hash_len_));
-        transcript_.clear();
-        transcript_.push_back(kHsMessageHash);
-        push_u24(transcript_, hash_len_);
-        transcript_.insert(transcript_.end(), ch1_hash.begin(), ch1_hash.begin() + static_cast<std::ptrdiff_t>(hash_len_));
+        transcript_.init_from_message_hash(full_msg, cipher_ == kCipherAes256GcmSha384);
 
         std::vector<std::uint8_t> hrr_body;
         push_u16(hrr_body, 0x0303u);
@@ -807,7 +1010,7 @@ bool Tls13TcpServer::handle_client_hello(
         hrr_body.insert(hrr_body.end(), hrr_exts.begin(), hrr_exts.end());
 
         auto hrr_msg = wrap_hs_msg(kHsServerHello, hrr_body);
-        transcript_.insert(transcript_.end(), hrr_msg.begin(), hrr_msg.end());
+        transcript_.update(hrr_msg);
         write_plaintext_record(kRecHandshake, hrr_msg, out_tx);
         const std::array<std::uint8_t, 1> ccs = {0x01u};
         write_plaintext_record(kRecChangeCipherSpec, ccs, out_tx);
@@ -819,7 +1022,69 @@ bool Tls13TcpServer::handle_client_hello(
         return fail_with_alert(kAlertIllegalParameter, "Key share group mismatch after HRR", out_tx);
     }
 
-    // Perform PQ / Hybrid / Classical Key Exchange
+    if (state_ == State::ExpectClientHello) {
+        transcript_.select_hash(cipher_ == kCipherAes256GcmSha384);
+    }
+
+    // Attempt RFC 8446 §4.2.11 stateless PSK (psk_dhe_ke only) resumption before certificate auth.
+    resumed_psk_ = false;
+    std::uint16_t selected_psk_identity = 0;
+    std::array<std::uint8_t, 48> zeros{}, empty_hash{}, early_sec{};
+    compute_empty_hash(std::span(empty_hash).first(hash_len_));
+    if (supports_psk_dhe_ke && !offered_psk_ids.empty() && psk_binders_wire_len < full_msg.size()) {
+        const std::int64_t now_s = steady_now_s();
+        const auto truncated_ch = full_msg.first(full_msg.size() - psk_binders_wire_len);
+        std::vector<std::uint8_t> plain_ticket;
+        for (std::size_t idx = 0; idx < offered_psk_ids.size(); ++idx) {
+            plain_ticket.clear();
+            if (!StekManager::instance().open_ticket(offered_psk_ids[idx], plain_ticket)) continue;
+            SealedTicketPayload tkt{};
+            const bool parsed = decode_ticket_payload(plain_ticket, tkt);
+            sec::secure_zero(plain_ticket);
+            if (!parsed) {
+                sec::secure_zero(tkt.psk);
+                continue;
+            }
+            const bool compatible =
+                (now_s >= tkt.issued_s && now_s <= tkt.expires_s) &&
+                (tkt.cipher == cipher_) &&
+                (tkt.psk_len == hash_len_) &&
+                (!cfg_.pq_only || tkt.pq_only) &&
+                (tkt.alpn == negotiated_alpn_) &&
+                (tkt.sni == client_sni_);
+            if (!compatible) {
+                sec::secure_zero(tkt.psk);
+                continue;
+            }
+            // Ticket decrypted and matched policy -> RFC 8446 §4.2.11.2 MUST verify binder or abort with decrypt_error!
+            if (offered_psk_binders[idx].size() != hash_len_) {
+                sec::secure_zero(tkt.psk);
+                return fail_with_alert(kAlertDecryptError, "PSK binder length mismatch", out_tx);
+            }
+            hkdf_extract(std::span(zeros).first(hash_len_), std::span(tkt.psk).first(hash_len_), std::span(early_sec).first(hash_len_));
+            sec::secure_zero(tkt.psk);
+            std::array<std::uint8_t, 48> binder_key{}, fin_key{}, partial_th{}, expected_binder{};
+            hkdf_expand_label(std::span(early_sec).first(hash_len_), "res binder", std::span(empty_hash).first(hash_len_), std::span(binder_key).first(hash_len_));
+            hkdf_expand_label(std::span(binder_key).first(hash_len_), "finished", {}, std::span(fin_key).first(hash_len_));
+            transcript_.snapshot_with_extra(truncated_ch, std::span(partial_th).first(hash_len_), cipher_ == kCipherAes256GcmSha384);
+            hmac_hash(std::span(fin_key).first(hash_len_), std::span(partial_th).first(hash_len_), std::span(expected_binder).first(hash_len_));
+            sec::secure_zero(binder_key);
+            sec::secure_zero(fin_key);
+            if (!sec::ct_equal(std::span(expected_binder).first(hash_len_), offered_psk_binders[idx])) {
+                sec::secure_zero(early_sec);
+                return fail_with_alert(kAlertDecryptError, "PSK binder verification failed", out_tx);
+            }
+            resumed_psk_ = true;
+            selected_psk_identity = static_cast<std::uint16_t>(idx);
+            break;
+        }
+    }
+
+    if (!resumed_psk_ && !supports_our_sig) {
+        return fail_with_alert(kAlertHandshakeFailure, "Client does not support server certificate signature scheme", out_tx);
+    }
+
+    // Perform PQ / Hybrid / Classical Key Exchange (ALWAYS fresh ephemeral KEX even on PSK resumption!)
     std::vector<std::uint8_t> shared_secret;
     std::vector<std::uint8_t> server_key_share;
     if (selected_group_ == kGroupX25519MlKem768) {
@@ -860,7 +1125,7 @@ bool Tls13TcpServer::handle_client_hello(
         server_key_share.assign(kp.uncompressed_public.begin(), kp.uncompressed_public.end());
     }
 
-    transcript_.insert(transcript_.end(), full_msg.begin(), full_msg.end());
+    transcript_.update(full_msg);
 
     // 1. ServerHello (plaintext record)
     std::vector<std::uint8_t> sh_body;
@@ -882,11 +1147,18 @@ bool Tls13TcpServer::handle_client_hello(
     push_u16(ks_entry, static_cast<std::uint16_t>(server_key_share.size()));
     ks_entry.insert(ks_entry.end(), server_key_share.begin(), server_key_share.end());
     push_ext(sh_exts, kExtKeyShare, ks_entry);
+    if (resumed_psk_) {
+        const std::array<std::uint8_t, 2> psk_sel{
+            static_cast<std::uint8_t>(selected_psk_identity >> 8),
+            static_cast<std::uint8_t>(selected_psk_identity & 0xFFu),
+        };
+        push_ext(sh_exts, kExtPreSharedKey, psk_sel);
+    }
     push_u16(sh_body, static_cast<std::uint16_t>(sh_exts.size()));
     sh_body.insert(sh_body.end(), sh_exts.begin(), sh_exts.end());
 
     auto sh_msg = wrap_hs_msg(kHsServerHello, sh_body);
-    transcript_.insert(transcript_.end(), sh_msg.begin(), sh_msg.end());
+    transcript_.update(sh_msg);
     write_plaintext_record(kRecHandshake, sh_msg, out_tx);
 
     // Middlebox compatibility CCS
@@ -894,10 +1166,12 @@ bool Tls13TcpServer::handle_client_hello(
     write_plaintext_record(kRecChangeCipherSpec, ccs, out_tx);
 
     // 2. Derive Handshake Traffic Secrets
-    std::array<std::uint8_t, 48> zeros{}, empty_hash{}, early_sec{}, derived1{}, hs_secret{}, th_sh{};
-    compute_empty_hash(std::span(empty_hash).first(hash_len_));
-    hkdf_extract(std::span(zeros).first(hash_len_), std::span(zeros).first(hash_len_), std::span(early_sec).first(hash_len_));
+    std::array<std::uint8_t, 48> derived1{}, hs_secret{}, th_sh{};
+    if (!resumed_psk_) {
+        hkdf_extract(std::span(zeros).first(hash_len_), std::span(zeros).first(hash_len_), std::span(early_sec).first(hash_len_));
+    }
     hkdf_expand_label(std::span(early_sec).first(hash_len_), "derived", std::span(empty_hash).first(hash_len_), std::span(derived1).first(hash_len_));
+    sec::secure_zero(early_sec);
     hkdf_extract(std::span(derived1).first(hash_len_), shared_secret, std::span(hs_secret).first(hash_len_));
     sec::secure_zero(shared_secret);
 
@@ -907,7 +1181,7 @@ bool Tls13TcpServer::handle_client_hello(
     rx_hs_keys_.init(cipher_, std::span(client_hs_secret_).first(hash_len_));
     tx_hs_keys_.init(cipher_, std::span(server_hs_secret_).first(hash_len_));
 
-    // 3. EncryptedExtensions + Certificate + CertificateVerify + ServerFinished (single coalesced handshake flight)
+    // 3. EncryptedExtensions + [Certificate + CertificateVerify unless PSK-resumed] + ServerFinished
     std::vector<std::uint8_t> flight;
 
     std::vector<std::uint8_t> ee_exts;
@@ -923,57 +1197,58 @@ bool Tls13TcpServer::handle_client_hello(
     push_u16(ee_body, static_cast<std::uint16_t>(ee_exts.size()));
     ee_body.insert(ee_body.end(), ee_exts.begin(), ee_exts.end());
     auto ee_msg = wrap_hs_msg(kHsEncryptedExtensions, ee_body);
-    transcript_.insert(transcript_.end(), ee_msg.begin(), ee_msg.end());
+    transcript_.update(ee_msg);
     flight.insert(flight.end(), ee_msg.begin(), ee_msg.end());
 
-    std::vector<std::uint8_t> cert_entries;
-    for (const auto& der : cfg_.identity->cert_chain_der) {
-        push_u24(cert_entries, der.size());
-        cert_entries.insert(cert_entries.end(), der.begin(), der.end());
-        push_u16(cert_entries, 0);
-    }
-    std::vector<std::uint8_t> cert_body;
-    cert_body.push_back(0x00u);
-    push_u24(cert_body, cert_entries.size());
-    cert_body.insert(cert_body.end(), cert_entries.begin(), cert_entries.end());
-    auto cert_msg = wrap_hs_msg(kHsCertificate, cert_body);
-    transcript_.insert(transcript_.end(), cert_msg.begin(), cert_msg.end());
-    flight.insert(flight.end(), cert_msg.begin(), cert_msg.end());
+    if (!resumed_psk_) {
+        std::vector<std::uint8_t> cert_entries;
+        for (const auto& der : cfg_.identity->cert_chain_der) {
+            push_u24(cert_entries, der.size());
+            cert_entries.insert(cert_entries.end(), der.begin(), der.end());
+            push_u16(cert_entries, 0);
+        }
+        std::vector<std::uint8_t> cert_body;
+        cert_body.push_back(0x00u);
+        push_u24(cert_body, cert_entries.size());
+        cert_body.insert(cert_body.end(), cert_entries.begin(), cert_entries.end());
+        auto cert_msg = wrap_hs_msg(kHsCertificate, cert_body);
+        transcript_.update(cert_msg);
+        flight.insert(flight.end(), cert_msg.begin(), cert_msg.end());
 
-    std::array<std::uint8_t, 48> th_cert{};
-    compute_transcript_hash(std::span(th_cert).first(hash_len_));
-    const auto cv_in = make_server_cv_input(std::span(th_cert).first(hash_len_));
-    std::uint16_t used_sig_scheme = 0;
-    const auto sig_bytes = sign_tls_cert_verify(*cfg_.identity, cv_in, used_sig_scheme);
-    std::vector<std::uint8_t> cv_body;
-    push_u16(cv_body, used_sig_scheme);
-    push_u16(cv_body, static_cast<std::uint16_t>(sig_bytes.size()));
-    cv_body.insert(cv_body.end(), sig_bytes.begin(), sig_bytes.end());
-    auto cv_msg = wrap_hs_msg(kHsCertificateVerify, cv_body);
-    transcript_.insert(transcript_.end(), cv_msg.begin(), cv_msg.end());
-    flight.insert(flight.end(), cv_msg.begin(), cv_msg.end());
+        std::array<std::uint8_t, 48> th_cert{};
+        compute_transcript_hash(std::span(th_cert).first(hash_len_));
+        const auto cv_in = make_server_cv_input(std::span(th_cert).first(hash_len_));
+        std::uint16_t used_sig_scheme = 0;
+        const auto sig_bytes = sign_tls_cert_verify(*cfg_.identity, cv_in, used_sig_scheme);
+        std::vector<std::uint8_t> cv_body;
+        push_u16(cv_body, used_sig_scheme);
+        push_u16(cv_body, static_cast<std::uint16_t>(sig_bytes.size()));
+        cv_body.insert(cv_body.end(), sig_bytes.begin(), sig_bytes.end());
+        auto cv_msg = wrap_hs_msg(kHsCertificateVerify, cv_body);
+        transcript_.update(cv_msg);
+        flight.insert(flight.end(), cv_msg.begin(), cv_msg.end());
+    }
 
     std::array<std::uint8_t, 48> srv_fin_key{}, th_cv{}, srv_verify{};
     hkdf_expand_label(std::span(server_hs_secret_).first(hash_len_), "finished", {}, std::span(srv_fin_key).first(hash_len_));
     compute_transcript_hash(std::span(th_cv).first(hash_len_));
     hmac_hash(std::span(srv_fin_key).first(hash_len_), std::span(th_cv).first(hash_len_), std::span(srv_verify).first(hash_len_));
     auto sf_msg = wrap_hs_msg(kHsFinished, std::span(srv_verify).first(hash_len_));
-    transcript_.insert(transcript_.end(), sf_msg.begin(), sf_msg.end());
+    transcript_.update(sf_msg);
     flight.insert(flight.end(), sf_msg.begin(), sf_msg.end());
 
     write_encrypted_record(tx_hs_keys_, kRecHandshake, flight, out_tx);
 
-    // 4. Derive Application Traffic Secrets
+    // 4. Derive Application Traffic Secrets (retain master_secret_ until ClientFinished for NewSessionTicket)
     compute_transcript_hash(std::span(th_server_finished_).first(hash_len_));
-    std::array<std::uint8_t, 48> derived2{}, master_sec{}, c_app{}, s_app{};
+    std::array<std::uint8_t, 48> derived2{}, c_app{}, s_app{};
     hkdf_expand_label(std::span(hs_secret).first(hash_len_), "derived", std::span(empty_hash).first(hash_len_), std::span(derived2).first(hash_len_));
-    hkdf_extract(std::span(derived2).first(hash_len_), std::span(zeros).first(hash_len_), std::span(master_sec).first(hash_len_));
-    hkdf_expand_label(std::span(master_sec).first(hash_len_), "c ap traffic", std::span(th_server_finished_).first(hash_len_), std::span(c_app).first(hash_len_));
-    hkdf_expand_label(std::span(master_sec).first(hash_len_), "s ap traffic", std::span(th_server_finished_).first(hash_len_), std::span(s_app).first(hash_len_));
+    hkdf_extract(std::span(derived2).first(hash_len_), std::span(zeros).first(hash_len_), std::span(master_secret_).first(hash_len_));
+    hkdf_expand_label(std::span(master_secret_).first(hash_len_), "c ap traffic", std::span(th_server_finished_).first(hash_len_), std::span(c_app).first(hash_len_));
+    hkdf_expand_label(std::span(master_secret_).first(hash_len_), "s ap traffic", std::span(th_server_finished_).first(hash_len_), std::span(s_app).first(hash_len_));
     rx_app_keys_.init(cipher_, std::span(c_app).first(hash_len_));
     tx_app_keys_.init(cipher_, std::span(s_app).first(hash_len_));
     sec::secure_zero(hs_secret);
-    sec::secure_zero(master_sec);
     sec::secure_zero(c_app);
     sec::secure_zero(s_app);
 
@@ -981,7 +1256,10 @@ bool Tls13TcpServer::handle_client_hello(
     return true;
 }
 
-bool Tls13TcpServer::handle_client_finished(std::span<const std::uint8_t> body, std::vector<std::uint8_t>& out_tx) {
+bool Tls13TcpServer::handle_client_finished(
+    std::span<const std::uint8_t> full_msg,
+    std::span<const std::uint8_t> body,
+    std::vector<std::uint8_t>& out_tx) {
     if (body.size() != hash_len_) return fail_with_alert(kAlertDecodeError, "Invalid ClientFinished length", out_tx);
     std::array<std::uint8_t, 48> cli_fin_key{}, expected{};
     hkdf_expand_label(std::span(client_hs_secret_).first(hash_len_), "finished", {}, std::span(cli_fin_key).first(hash_len_));
@@ -989,9 +1267,52 @@ bool Tls13TcpServer::handle_client_finished(std::span<const std::uint8_t> body, 
     if (!sec::ct_equal(std::span(expected).first(hash_len_), body)) {
         return fail_with_alert(kAlertDecryptError, "ClientFinished MAC mismatch", out_tx);
     }
+
+    // Derive RFC 8446 §4.6.1 / §7.1 stateless NewSessionTicket (psk_dhe_ke only; zero early_data).
+    transcript_.update(full_msg);
+    std::array<std::uint8_t, 48> th_cf{}, res_master{};
+    compute_transcript_hash(std::span(th_cf).first(hash_len_));
+    hkdf_expand_label(std::span(master_secret_).first(hash_len_), "res master", std::span(th_cf).first(hash_len_), std::span(res_master).first(hash_len_));
+
+    std::array<std::uint8_t, 8> ticket_nonce{};
+    std::array<std::uint8_t, 4> age_add_bytes{};
+    drbg::fill_random(ticket_nonce);
+    drbg::fill_random(age_add_bytes);
+    const std::uint32_t age_add = read_u32_be(age_add_bytes.data());
+
+    SealedTicketPayload payload{};
+    payload.cipher = cipher_;
+    payload.pq_only = cfg_.pq_only;
+    payload.psk_len = hash_len_;
+    hkdf_expand_label(std::span(res_master).first(hash_len_), "resumption", ticket_nonce, std::span(payload.psk).first(hash_len_));
+    payload.issued_s = steady_now_s();
+    payload.expires_s = payload.issued_s + static_cast<std::int64_t>(kDefaultTicketLifetimeS);
+    payload.age_add = age_add;
+    payload.alpn = negotiated_alpn_;
+    payload.sni = client_sni_;
+
+    auto plain_tkt = encode_ticket_payload(payload);
+    auto sealed_tkt = StekManager::instance().seal_ticket(plain_tkt);
+    sec::secure_zero(plain_tkt);
+    sec::secure_zero(payload.psk);
+    sec::secure_zero(res_master);
+    sec::secure_zero(master_secret_);
+
+    std::vector<std::uint8_t> nst_body;
+    nst_body.reserve(16 + sealed_tkt.size());
+    push_u32(nst_body, kDefaultTicketLifetimeS);
+    push_u32(nst_body, age_add);
+    nst_body.push_back(static_cast<std::uint8_t>(ticket_nonce.size()));
+    nst_body.insert(nst_body.end(), ticket_nonce.begin(), ticket_nonce.end());
+    push_u16(nst_body, static_cast<std::uint16_t>(sealed_tkt.size()));
+    nst_body.insert(nst_body.end(), sealed_tkt.begin(), sealed_tkt.end());
+    push_u16(nst_body, 0u); // Zero extensions (strictly NO early_data!)
+    auto nst_msg = wrap_hs_msg(kHsNewSessionTicket, nst_body);
+    write_encrypted_record(tx_app_keys_, kRecHandshake, nst_msg, out_tx);
+
     rx_hs_keys_.wipe();
     tx_hs_keys_.wipe();
-    std::vector<std::uint8_t>{}.swap(transcript_);
+    transcript_.wipe();
     state_ = State::Complete;
     return true;
 }
@@ -1025,7 +1346,11 @@ Tls13TcpClient::~Tls13TcpClient() noexcept {
     sec::secure_zero(handshake_secret_);
     sec::secure_zero(client_hs_secret_);
     sec::secure_zero(server_hs_secret_);
+    sec::secure_zero(resumption_master_secret_);
     sec::secure_zero(p256_kp_.private_scalar);
+    if (cfg_.resumption_ticket) sec::secure_zero(cfg_.resumption_ticket->psk);
+    if (received_ticket_) sec::secure_zero(received_ticket_->psk);
+    transcript_.wipe();
     rx_hs_keys_.wipe();
     tx_hs_keys_.wipe();
     rx_app_keys_.wipe();
@@ -1039,13 +1364,7 @@ bool Tls13TcpClient::fail(std::string_view reason) noexcept {
 }
 
 void Tls13TcpClient::compute_transcript_hash(std::span<std::uint8_t> out) const noexcept {
-    if (cipher_ == kCipherAes256GcmSha384) {
-        auto d = crypto::Sha384::hash(transcript_);
-        std::memcpy(out.data(), d.data(), 48);
-    } else {
-        auto d = crypto::Sha256::hash(transcript_);
-        std::memcpy(out.data(), d.data(), 32);
-    }
+    transcript_.snapshot(out, cipher_ == kCipherAes256GcmSha384);
 }
 
 void Tls13TcpClient::compute_empty_hash(std::span<std::uint8_t> out) const noexcept {
@@ -1230,14 +1549,86 @@ std::vector<std::uint8_t> Tls13TcpClient::build_client_hello(std::uint16_t hrr_g
         push_ext(exts, kExtKeyShare, ks);
     }
 
+    // RFC 8446 §4.2.11 PSK resumption (psk_dhe_ke only; pre_shared_key MUST be last extension!)
+    offered_psk_ = false;
+    bool emit_psk = false;
+    std::size_t psk_binder_len = 0;
+    if (cfg_.resumption_ticket) {
+        const auto& tkt = *cfg_.resumption_ticket;
+        const std::size_t expected_hlen = cipher_hlen(tkt.cipher);
+        const std::int64_t elapsed_ms = std::max<std::int64_t>(0, steady_now_ms() - tkt.received_mono_ms);
+        const bool cipher_ok = (tkt.cipher == kCipherAes256GcmSha384) ||
+                               (tkt.cipher == kCipherAes128GcmSha256 && !cfg_.pq_only);
+        if (!tkt.ticket.empty() && tkt.ticket.size() <= 4096 && cipher_ok &&
+            tkt.psk_len == expected_hlen && tkt.lifetime_s > 0 &&
+            elapsed_ms < static_cast<std::int64_t>(tkt.lifetime_s) * 1000) {
+            const std::array<std::uint8_t, 2> ke_modes{1u, kPskModeDheKe};
+            push_ext(exts, kExtPskKeyExchangeModes, ke_modes);
+
+            std::vector<std::uint8_t> psk_ext;
+            const std::size_t id_entry_len = 2u + tkt.ticket.size() + 4u;
+            const std::size_t binders_list_len = 1u + tkt.psk_len;
+            psk_ext.reserve(2u + id_entry_len + 2u + binders_list_len);
+            push_u16(psk_ext, static_cast<std::uint16_t>(id_entry_len));
+            push_u16(psk_ext, static_cast<std::uint16_t>(tkt.ticket.size()));
+            psk_ext.insert(psk_ext.end(), tkt.ticket.begin(), tkt.ticket.end());
+            const std::uint32_t obf_age = static_cast<std::uint32_t>(elapsed_ms) + tkt.age_add;
+            push_u32(psk_ext, obf_age);
+            push_u16(psk_ext, static_cast<std::uint16_t>(binders_list_len));
+            psk_ext.push_back(static_cast<std::uint8_t>(tkt.psk_len));
+            psk_ext.insert(psk_ext.end(), tkt.psk_len, 0u); // Placeholder binder patched below
+            push_ext(exts, kExtPreSharedKey, psk_ext);
+
+            emit_psk = true;
+            psk_binder_len = tkt.psk_len;
+        }
+    }
+
     push_u16(body, static_cast<std::uint16_t>(exts.size()));
     body.insert(body.end(), exts.begin(), exts.end());
-    return wrap_hs_msg(kHsClientHello, body);
+    auto full_ch = wrap_hs_msg(kHsClientHello, body);
+
+    if (emit_psk) {
+        const auto& tkt = *cfg_.resumption_ticket;
+        const bool tkt_is_384 = (tkt.cipher == kCipherAes256GcmSha384);
+        const std::size_t hlen = psk_binder_len;
+        const std::size_t binders_wire_len = 2u + 1u + hlen;
+        const auto truncated_ch = std::span<const std::uint8_t>(full_ch).first(full_ch.size() - binders_wire_len);
+
+        std::array<std::uint8_t, 48> zeros{}, empty_h{}, early_s{}, binder_key{}, fin_key{}, partial_th{}, binder{};
+        transcript_.snapshot_with_extra(truncated_ch, std::span(partial_th).first(hlen), tkt_is_384);
+        if (tkt_is_384) {
+            const auto eh = crypto::Sha384::hash(std::span<const std::uint8_t>{});
+            std::memcpy(empty_h.data(), eh.data(), 48);
+            const auto es = crypto::hkdf_extract_sha384(std::span(zeros).first(48), std::span(tkt.psk).first(48));
+            std::memcpy(early_s.data(), es.data(), 48);
+            crypto::hkdf_expand_label_sha384(std::span<const std::uint8_t, 48>(early_s.data(), 48), "res binder", std::span(empty_h).first(48), std::span(binder_key).first(48));
+            crypto::hkdf_expand_label_sha384(std::span<const std::uint8_t, 48>(binder_key.data(), 48), "finished", {}, std::span(fin_key).first(48));
+            const auto b = crypto::hmac_sha384(std::span(fin_key).first(48), std::span(partial_th).first(48));
+            std::memcpy(binder.data(), b.data(), 48);
+        } else {
+            const auto eh = crypto::Sha256::hash(std::span<const std::uint8_t>{});
+            std::memcpy(empty_h.data(), eh.data(), 32);
+            const auto es = crypto::hkdf_extract_sha256(std::span(zeros).first(32), std::span(tkt.psk).first(32));
+            std::memcpy(early_s.data(), es.data(), 32);
+            crypto::hkdf_expand_label_sha256(std::span<const std::uint8_t, 32>(early_s.data(), 32), "res binder", std::span(empty_h).first(32), std::span(binder_key).first(32));
+            crypto::hkdf_expand_label_sha256(std::span<const std::uint8_t, 32>(binder_key.data(), 32), "finished", {}, std::span(fin_key).first(32));
+            const auto b = crypto::hmac_sha256(std::span(fin_key).first(32), std::span(partial_th).first(32));
+            std::memcpy(binder.data(), b.data(), 32);
+        }
+        std::memcpy(full_ch.data() + full_ch.size() - hlen, binder.data(), hlen);
+        sec::secure_zero(early_s);
+        sec::secure_zero(binder_key);
+        sec::secure_zero(fin_key);
+        offered_psk_ = true;
+    }
+    return full_ch;
 }
 
 void Tls13TcpClient::start(std::vector<std::uint8_t>& out_wire_tx) {
+    transcript_.reset();
     auto ch = build_client_hello(0);
-    transcript_.assign(ch.begin(), ch.end());
+    transcript_.update(ch);
     write_plaintext_record(kRecHandshake, ch, out_wire_tx);
 }
 
@@ -1420,6 +1811,8 @@ bool Tls13TcpClient::handle_server_hello(
     const auto exts = body.subspan(pos, exts_len);
 
     bool tls13_ok = false;
+    bool saw_psk_ext = false;
+    std::uint16_t selected_psk_id = 0;
     std::uint16_t ks_grp = 0;
     std::span<const std::uint8_t> ks_data;
     std::size_t ep = 0;
@@ -1431,7 +1824,10 @@ bool Tls13TcpClient::handle_server_hello(
         const auto ed = exts.subspan(ep, el);
         ep += el;
         if (et == kExtSupportedVers && el == 2 && read_u16_be(ed.data()) == 0x0304u) tls13_ok = true;
-        else if (et == kExtKeyShare) {
+        else if (et == kExtPreSharedKey && !is_hrr && el == 2) {
+            saw_psk_ext = true;
+            selected_psk_id = read_u16_be(ed.data());
+        } else if (et == kExtKeyShare) {
             if (is_hrr && el == 2) {
                 ks_grp = read_u16_be(ed.data());
             } else if (!is_hrr && el >= 4) {
@@ -1449,17 +1845,21 @@ bool Tls13TcpClient::handle_server_hello(
     if (is_hrr) {
         if (did_hrr_) return fail("Server sent duplicate HelloRetryRequest");
         did_hrr_ = true;
-        std::array<std::uint8_t, 48> ch1_h{};
-        compute_transcript_hash(std::span(ch1_h).first(hash_len_));
-        transcript_.clear();
-        transcript_.push_back(kHsMessageHash);
-        push_u24(transcript_, hash_len_);
-        transcript_.insert(transcript_.end(), ch1_h.begin(), ch1_h.begin() + static_cast<std::ptrdiff_t>(hash_len_));
-        transcript_.insert(transcript_.end(), full_msg.begin(), full_msg.end());
+        transcript_.replace_with_current_message_hash(cipher_ == kCipherAes256GcmSha384);
+        transcript_.update(full_msg);
         auto ch2 = build_client_hello(ks_grp);
-        transcript_.insert(transcript_.end(), ch2.begin(), ch2.end());
+        transcript_.update(ch2);
         write_plaintext_record(kRecHandshake, ch2, out_tx);
         return true;
+    }
+
+    resumed_psk_ = false;
+    if (saw_psk_ext) {
+        if (!offered_psk_ || selected_psk_id != 0 || !cfg_.resumption_ticket ||
+            cfg_.resumption_ticket->cipher != cipher_ || cfg_.resumption_ticket->psk_len != hash_len_) {
+            return fail("Server selected unoffered or mismatched PSK identity");
+        }
+        resumed_psk_ = true;
     }
 
     selected_group_ = ks_grp;
@@ -1491,11 +1891,19 @@ bool Tls13TcpClient::handle_server_hello(
         return fail("Server sent unsupported or malformed key_share");
     }
 
-    transcript_.insert(transcript_.end(), full_msg.begin(), full_msg.end());
+    transcript_.select_hash(cipher_ == kCipherAes256GcmSha384);
+    transcript_.update(full_msg);
     std::array<std::uint8_t, 48> zeros{}, empty_h{}, early_s{}, derived1{}, th_sh{};
     compute_empty_hash(std::span(empty_h).first(hash_len_));
-    hkdf_extract(std::span(zeros).first(hash_len_), std::span(zeros).first(hash_len_), std::span(early_s).first(hash_len_));
+    if (resumed_psk_) {
+        hkdf_extract(std::span(zeros).first(hash_len_),
+                     std::span(cfg_.resumption_ticket->psk).first(hash_len_),
+                     std::span(early_s).first(hash_len_));
+    } else {
+        hkdf_extract(std::span(zeros).first(hash_len_), std::span(zeros).first(hash_len_), std::span(early_s).first(hash_len_));
+    }
     hkdf_expand_label(std::span(early_s).first(hash_len_), "derived", std::span(empty_h).first(hash_len_), std::span(derived1).first(hash_len_));
+    sec::secure_zero(early_s);
     hkdf_extract(std::span(derived1).first(hash_len_), shared_secret, std::span(handshake_secret_).first(hash_len_));
     sec::secure_zero(shared_secret);
 
@@ -1527,7 +1935,36 @@ bool Tls13TcpClient::process_handshake_bytes(std::span<const std::uint8_t> data,
         }
 
         if (complete_) {
-            if (mtype == kHsNewSessionTicket) continue; // Ignore tickets
+            if (mtype == kHsNewSessionTicket) {
+                if (body.size() >= 13) {
+                    const std::uint32_t lifetime = read_u32_be(body.data());
+                    const std::uint32_t age_add = read_u32_be(body.data() + 4);
+                    const std::uint8_t nlen = body[8];
+                    std::size_t np = 9u + nlen;
+                    if (np + 2u <= body.size()) {
+                        const auto nonce = body.subspan(9, nlen);
+                        const std::uint16_t tlen = read_u16_be(body.data() + np);
+                        np += 2u;
+                        if (tlen > 0 && tlen <= 4096 && np + tlen + 2u <= body.size() &&
+                            lifetime > 0 && lifetime <= 604800u) {
+                            Tls13SessionTicket tkt{};
+                            tkt.ticket.assign(body.data() + np, body.data() + np + tlen);
+                            tkt.psk_len = hash_len_;
+                            hkdf_expand_label(std::span(resumption_master_secret_).first(hash_len_),
+                                              "resumption", nonce, std::span(tkt.psk).first(hash_len_));
+                            tkt.cipher = cipher_;
+                            tkt.lifetime_s = lifetime;
+                            tkt.age_add = age_add;
+                            tkt.received_mono_ms = steady_now_ms();
+                            tkt.alpn = negotiated_alpn_;
+                            tkt.sni = cfg_.sni;
+                            if (received_ticket_) sec::secure_zero(received_ticket_->psk);
+                            received_ticket_ = std::move(tkt);
+                        }
+                    }
+                }
+                continue;
+            }
             if (mtype == kHsKeyUpdate && body.size() == 1) {
                 rx_app_keys_.rotate(cipher_);
                 if (body[0] == 1) {
@@ -1561,9 +1998,10 @@ bool Tls13TcpClient::process_handshake_bytes(std::span<const std::uint8_t> data,
                     ep += l;
                 }
             }
-            transcript_.insert(transcript_.end(), full.begin(), full.end());
+            transcript_.update(full);
             saw_ee_ = true;
         } else if (mtype == kHsCertificate) {
+            if (resumed_psk_) return fail("Unexpected Certificate message on PSK-resumed handshake");
             if (body.size() < 4) return fail("Truncated Certificate message");
             const std::uint8_t ctx_len = body[0];
             if (1u + ctx_len + 3 > body.size()) return fail("Malformed Certificate context");
@@ -1592,9 +2030,10 @@ bool Tls13TcpClient::process_handshake_bytes(std::span<const std::uint8_t> data,
                     return fail(verr);
                 }
             }
-            transcript_.insert(transcript_.end(), full.begin(), full.end());
+            transcript_.update(full);
             saw_cert_ = true;
         } else if (mtype == kHsCertificateVerify) {
+            if (resumed_psk_) return fail("Unexpected CertificateVerify message on PSK-resumed handshake");
             if (!saw_cert_ || !peer_leaf_parsed_ || body.size() < 4) return fail("Invalid CertificateVerify");
             const std::uint16_t sig_alg = read_u16_be(body.data());
             const std::uint16_t slen = read_u16_be(body.data() + 2);
@@ -1605,10 +2044,10 @@ bool Tls13TcpClient::process_handshake_bytes(std::span<const std::uint8_t> data,
             if (!verify_tls_certificate_verify(*peer_leaf_parsed_, sig_alg, cv_in, body.subspan(4, slen))) {
                 return fail("TLS 1.3 Server CertificateVerify signature verification failed");
             }
-            transcript_.insert(transcript_.end(), full.begin(), full.end());
+            transcript_.update(full);
             saw_cv_ = true;
         } else if (mtype == kHsFinished) {
-            if (!saw_ee_ || !saw_cert_ || !saw_cv_ || body.size() != hash_len_) {
+            if (!saw_ee_ || (!resumed_psk_ && (!saw_cert_ || !saw_cv_)) || body.size() != hash_len_) {
                 return fail("Unexpected or malformed ServerFinished");
             }
             std::array<std::uint8_t, 48> srv_fin_key{}, th_cv{}, expected{};
@@ -1618,7 +2057,7 @@ bool Tls13TcpClient::process_handshake_bytes(std::span<const std::uint8_t> data,
             if (!sec::ct_equal(std::span(expected).first(hash_len_), body)) {
                 return fail("ServerFinished MAC verification failed");
             }
-            transcript_.insert(transcript_.end(), full.begin(), full.end());
+            transcript_.update(full);
 
             // Derive application keys
             std::array<std::uint8_t, 48> th_sf{}, zeros{}, empty_h{}, derived2{}, master_s{}, c_app{}, s_app{};
@@ -1630,11 +2069,17 @@ bool Tls13TcpClient::process_handshake_bytes(std::span<const std::uint8_t> data,
             hkdf_expand_label(std::span(master_s).first(hash_len_), "s ap traffic", std::span(th_sf).first(hash_len_), std::span(s_app).first(hash_len_));
 
             // Send Client Finished encrypted under client handshake keys
-            std::array<std::uint8_t, 48> cli_fin_key{}, cli_verify{};
+            std::array<std::uint8_t, 48> cli_fin_key{}, cli_verify{}, th_cf{};
             hkdf_expand_label(std::span(client_hs_secret_).first(hash_len_), "finished", {}, std::span(cli_fin_key).first(hash_len_));
             hmac_hash(std::span(cli_fin_key).first(hash_len_), std::span(th_sf).first(hash_len_), std::span(cli_verify).first(hash_len_));
             auto cf_msg = wrap_hs_msg(kHsFinished, std::span(cli_verify).first(hash_len_));
             write_encrypted_record(tx_hs_keys_, kRecHandshake, cf_msg, out_tx);
+
+            // Derive resumption_master_secret over ClientHello..ClientFinished for incoming NewSessionTicket
+            transcript_.update(cf_msg);
+            compute_transcript_hash(std::span(th_cf).first(hash_len_));
+            hkdf_expand_label(std::span(master_s).first(hash_len_), "res master", std::span(th_cf).first(hash_len_),
+                              std::span(resumption_master_secret_).first(hash_len_));
 
             rx_app_keys_.init(cipher_, std::span(s_app).first(hash_len_));
             tx_app_keys_.init(cipher_, std::span(c_app).first(hash_len_));
@@ -1644,7 +2089,7 @@ bool Tls13TcpClient::process_handshake_bytes(std::span<const std::uint8_t> data,
             sec::secure_zero(master_s);
             sec::secure_zero(c_app);
             sec::secure_zero(s_app);
-            std::vector<std::uint8_t>{}.swap(transcript_);
+            transcript_.wipe();
             complete_ = true;
         }
     }

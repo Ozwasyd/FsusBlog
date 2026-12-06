@@ -1127,11 +1127,107 @@ void test_http1_wave4_smuggling_boundaries_and_inline_flush() {
     std::cout << "  [PASS] HTTP/1.1 Wave 4 Hardening (RFC 9112 Smuggling/NUL/CTL 400s, Connection token list, 4096B tx_buf boundary sweep, split pipelining)\n";
 }
 
+void test_phase43_static_dist_cache_and_fallback() {
+    const auto tmp_dir = std::filesystem::temp_directory_path() /
+                         std::format("fsus-p43-static-{}", monotonic_ns());
+    std::filesystem::create_directories(tmp_dir / "assets");
+    struct DirCleanup {
+        std::filesystem::path p;
+        ~DirCleanup() { std::error_code ec; std::filesystem::remove_all(p, ec); }
+    } cleanup{tmp_dir};
+
+    std::string app_js;
+    app_js.reserve(8192);
+    for (int i = 0; i < 120; ++i) {
+        app_js += std::format("export const fsusChunk{} = 'precompressed-static-dist-cache-line-0123456789';\n", i);
+    }
+    {
+        std::ofstream ofs(tmp_dir / "assets" / "app.js", std::ios::binary);
+        ofs.write(app_js.data(), static_cast<std::streamsize>(app_js.size()));
+    }
+    {
+        std::ofstream ofs(tmp_dir / "index.html", std::ios::binary);
+        ofs << "<!doctype html><html><body>FsusBlogV3-Static-Cache</body></html>";
+    }
+    std::error_code sym_ec;
+    std::filesystem::create_symlink("/etc/hosts", tmp_dir / "assets" / "escape.js", sym_ec);
+
+    http::Router router;
+    http::RequestPipelineConfig cfg{};
+    cfg.web_dist_dir = tmp_dir.string();
+    cfg.enable_http2 = false;
+    cfg.enable_http3 = false;
+    cfg.query_rate_per_sec = 5000;
+
+    http::HttpServer srv(router, std::move(cfg));
+    srv.bind_and_start("127.0.0.1", 0, 1);
+    const std::uint16_t port = srv.bound_port();
+    const std::string host = std::format("127.0.0.1:{}", port);
+
+    // 1. Precompressed level-6 gzip hit + weak ETag + immutable Cache-Control
+    const auto gz_resp = http_loopback_request(port, "GET", "/assets/app.js", "Accept-Encoding: br, gzip\r\n");
+    const auto etag = gz_resp.header("ETag");
+    check(gz_resp.status == 200 &&
+          gz_resp.header("Content-Encoding") == "gzip" &&
+          gz_resp.header("Vary") == "Accept-Encoding" &&
+          gz_resp.header("Cache-Control") == "public, max-age=31536000, immutable" &&
+          etag.has_value() && etag->starts_with("W/\""),
+          "StaticDistCache serves precompressed level-6 gzip asset with weak ETag");
+    const auto gunzipped = zip::gzip_decompress(gz_resp.body);
+    check(gunzipped.has_value() &&
+          std::string_view(reinterpret_cast<const char*>(gunzipped->data()), gunzipped->size()) == app_js,
+          "Precompressed StaticDistCache gzip payload decompresses bit-exact");
+
+    // 2. If-None-Match -> 304 Not Modified
+    const auto r304 = http_loopback_request(port, "GET", "/assets/app.js",
+                                            std::format("If-None-Match: {}\r\n", *etag));
+    check(r304.status == 304 && r304.body.empty() && r304.header("ETag") == *etag,
+          "StaticDistCache returns 304 Not Modified on matching If-None-Match");
+
+    // 3. Symlink file MUST NOT be cached or served (O_NOFOLLOW fail-closed)
+    const auto r_sym = http_loopback_request(port, "GET", "/assets/escape.js");
+    check(r_sym.status == 404, "StaticDistCache skips and blocks symlinks fail-closed");
+
+    // 4. Atomic live replacement immediately refreshes cache + ETag without restart!
+    std::string app_js_v2;
+    for (int i = 0; i < 120; ++i) {
+        app_js_v2 += std::format("export const fsusChunkV2_{} = 'atomic-release-swap-refreshed-asset-9876543210';\n", i);
+    }
+    {
+        std::ofstream ofs(tmp_dir / "assets" / "app.js.staged", std::ios::binary);
+        ofs.write(app_js_v2.data(), static_cast<std::streamsize>(app_js_v2.size()));
+    }
+    std::filesystem::rename(tmp_dir / "assets" / "app.js.staged", tmp_dir / "assets" / "app.js");
+    const auto r_v2 = http_loopback_request(port, "GET", "/assets/app.js",
+                                            std::format("Accept-Encoding: gzip\r\nIf-None-Match: {}\r\n", *etag));
+    const auto gunz_v2 = zip::gzip_decompress(r_v2.body);
+    check(r_v2.status == 200 && r_v2.header("ETag").has_value() && *r_v2.header("ETag") != *etag &&
+          gunz_v2.has_value() &&
+          std::string_view(reinterpret_cast<const char*>(gunz_v2->data()), gunz_v2->size()) == app_js_v2,
+          "Atomic file replacement immediately invalidates old ETag and refreshes precompressed cache");
+
+    // 5. Small file created AFTER startup serves cleanly via kernel sendfile_fd
+    const std::string late_body = "late-created-disk-fallback-ok";
+    {
+        std::ofstream ofs(tmp_dir / "assets" / "late.txt", std::ios::binary);
+        ofs << late_body;
+    }
+    const auto r_late = http_loopback_request(port, "GET", "/assets/late.txt");
+    check(r_late.status == 200 &&
+          std::string_view(reinterpret_cast<const char*>(r_late.body.data()), r_late.body.size()) == late_body,
+          "Small post-startup static file serves cleanly via sendfile fallback");
+    (void)host;
+
+    srv.stop();
+    std::cout << "  [PASS] Phase 43 Stat-Validated Precompressed StaticDistCache (gzip, ETag 304, O_NOFOLLOW, live atomic swap)\n";
+}
+
 // Opt-in topology probe, not an absolute latency gate or a production load test.
 
 const fsus::test::Registrar reg_h1_frag{"http1", "fragmented_body_pipeline", fsus::test::Tier::Fast, test_http1_fragmented_body_pipeline};
 const fsus::test::Registrar reg_h2_live{"http2", "integrated_pipeline", fsus::test::Tier::Fast, test_http2_integrated_pipeline};
 const fsus::test::Registrar reg_h1_live{"http1", "pipeline_router_gzip_reactor", fsus::test::Tier::Fast, test_http_pipeline_router_gzip_and_live_reactor};
 const fsus::test::Registrar reg_h1_w4{"http1", "wave4_smuggling_and_boundaries", fsus::test::Tier::Fast, test_http1_wave4_smuggling_boundaries_and_inline_flush};
+const fsus::test::Registrar reg_h1_p43{"http1", "phase43_static_dist_cache_and_fallback", fsus::test::Tier::Fast, test_phase43_static_dist_cache_and_fallback};
 
 } // namespace

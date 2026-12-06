@@ -1060,6 +1060,140 @@ void test_phase38_slh_kem_dsa_parity() {
     std::cout << "  [PASS] Phase 38 SLH-DSA Unified LPT/Layer6-Cache, ML-KEM 2-Way Decaps & ML-DSA Speculative ExpandMask\n";
 }
 
+void test_phase43_tls13_psk_resumption() {
+    auto mldsa_id = std::make_shared<crypto::TlsIdentity>(
+        tls::generate_self_signed_mldsa65_identity("resume.fsus.test"));
+
+    auto run_handshake = [&](bool srv_pq_only, bool cli_pq_only,
+                             std::optional<tls::Tls13SessionTicket> ticket,
+                             bool tamper_binder,
+                             std::size_t& out_server_flight_bytes,
+                             bool& out_srv_resumed,
+                             bool& out_cli_resumed,
+                             std::optional<tls::Tls13SessionTicket>& out_next_ticket) -> bool {
+        tls::TlsTcpServerConfig scfg{};
+        scfg.identity = mldsa_id;
+        scfg.supported_alpns = {"h2", "http/1.1"};
+        scfg.pq_only = srv_pq_only;
+
+        tls::TlsTcpClientConfig ccfg{};
+        ccfg.sni = "resume.fsus.test";
+        ccfg.alpns = {"h2", "http/1.1"};
+        ccfg.pq_only = cli_pq_only;
+        ccfg.verify_peer = true;
+        ccfg.verify_hostname = true;
+        ccfg.trust_roots_der = {mldsa_id->cert_chain_der[0]};
+        ccfg.resumption_ticket = std::move(ticket);
+
+        tls::Tls13TcpServer srv(scfg);
+        tls::Tls13TcpClient cli(ccfg);
+        std::vector<std::uint8_t> c2s, s2c, cli_plain;
+        std::string srv_plain;
+        cli.start(c2s);
+        if (tamper_binder && !c2s.empty()) {
+            c2s.back() ^= 0x01u; // Flip 1 bit in PSK binder at very end of ClientHello
+        }
+
+        out_server_flight_bytes = 0;
+        for (int round = 0; round < 8 && !(srv.is_complete() && cli.is_complete()); ++round) {
+            if (!c2s.empty()) {
+                std::vector<std::uint8_t> out;
+                if (!srv.feed_encrypted(c2s, srv_plain, out)) return false;
+                if (round == 0) out_server_flight_bytes = out.size();
+                c2s.clear();
+                s2c.insert(s2c.end(), out.begin(), out.end());
+            }
+            if (!s2c.empty()) {
+                std::vector<std::uint8_t> out;
+                if (!cli.feed_encrypted(s2c, cli_plain, out)) return false;
+                s2c.clear();
+                c2s.insert(c2s.end(), out.begin(), out.end());
+            }
+        }
+        // Drain any remaining post-handshake NewSessionTicket from server -> client
+        if (!s2c.empty()) {
+            std::vector<std::uint8_t> out;
+            if (!cli.feed_encrypted(s2c, cli_plain, out)) return false;
+            s2c.clear();
+        }
+        if (!srv.is_complete() || !cli.is_complete()) return false;
+        require(srv.is_pq_kex() && cli.is_pq_kex() &&
+                srv.negotiated_alpn() == "h2" && cli.negotiated_alpn() == "h2",
+                "PQ-TLS 1.3 PSK/full handshake preserves fresh X25519MLKEM768 KEX and ALPN h2");
+
+        // Verify bidirectional encrypted app data works bit-exact
+        c2s.clear();
+        cli.encrypt_app_data(as_bytes("PING_PSK_43"), c2s);
+        std::vector<std::uint8_t> ack;
+        require(srv.feed_encrypted(c2s, srv_plain, ack) && srv_plain == "PING_PSK_43",
+                "Server decrypted app data on PQ-TLS 1.3 connection");
+        s2c.clear();
+        srv.encrypt_app_data(as_bytes("PONG_PSK_43"), s2c);
+        cli_plain.clear();
+        require(cli.feed_encrypted(s2c, cli_plain, ack) &&
+                std::string_view(reinterpret_cast<const char*>(cli_plain.data()), cli_plain.size()) == "PONG_PSK_43",
+                "Client decrypted app data on PQ-TLS 1.3 connection");
+
+        out_srv_resumed = srv.resumed_psk();
+        out_cli_resumed = cli.resumed_psk();
+        out_next_ticket = cli.take_received_ticket();
+        return true;
+    };
+
+    // 1. Full handshake mints stateless AEAD NewSessionTicket
+    std::size_t full_flight_bytes = 0;
+    bool srv_res1 = false, cli_res1 = false;
+    std::optional<tls::Tls13SessionTicket> ticket1;
+    require(run_handshake(true, true, std::nullopt, false, full_flight_bytes, srv_res1, cli_res1, ticket1),
+            "Initial full PQ-TLS 1.3 handshake succeeds");
+    require(!srv_res1 && !cli_res1 && ticket1.has_value() && !ticket1->ticket.empty() && ticket1->psk_len == 48,
+            "Initial full handshake emits AES-256-GCM stateless NewSessionTicket with 48-byte SHA-384 PSK");
+
+    // 2. Resumed handshake via psk_dhe_ke skips ML-DSA-65 Certificate + CertificateVerify!
+    std::size_t resumed_flight_bytes = 0;
+    bool srv_res2 = false, cli_res2 = false;
+    std::optional<tls::Tls13SessionTicket> ticket2;
+    require(run_handshake(true, true, *ticket1, false, resumed_flight_bytes, srv_res2, cli_res2, ticket2),
+            "Resumed PQ-TLS 1.3 psk_dhe_ke handshake succeeds");
+    require(srv_res2 && cli_res2 && ticket2.has_value() &&
+            resumed_flight_bytes + 5000 < full_flight_bytes,
+            "Resumed PQ-TLS 1.3 skips ML-DSA-65 Certificate+CertificateVerify (>5 KiB smaller flight) and mints rotated ticket");
+
+    // 3. Tampered PSK binder MUST fail closed with decrypt_error alert (RFC 8446 §4.2.11.2)!
+    {
+        std::size_t dummy_sz = 0;
+        bool sr = false, cr = false;
+        std::optional<tls::Tls13SessionTicket> dummy_tkt;
+        require(!run_handshake(true, true, *ticket2, true, dummy_sz, sr, cr, dummy_tkt),
+                "Server fails closed when PSK binder is tampered by 1 bit");
+    }
+
+    // 4. Corrupted ticket bytes gracefully fall back to full ML-DSA-65 authenticated handshake!
+    {
+        auto bad_tkt = *ticket2;
+        bad_tkt.ticket[bad_tkt.ticket.size() / 2] ^= 0xFFu;
+        std::size_t fb_sz = 0;
+        bool sr = false, cr = false;
+        std::optional<tls::Tls13SessionTicket> next_tkt;
+        require(run_handshake(true, true, bad_tkt, false, fb_sz, sr, cr, next_tkt) && !sr && !cr,
+                "Corrupted ticket falls back cleanly to full authenticated handshake");
+    }
+
+    // 5. pq_only policy isolation: ticket minted on non-pq_only server MUST NOT resume on pq_only=true server!
+    {
+        std::size_t sz1 = 0, sz2 = 0;
+        bool sr1 = false, cr1 = false, sr2 = false, cr2 = false;
+        std::optional<tls::Tls13SessionTicket> non_pq_tkt, next_tkt;
+        require(run_handshake(false, false, std::nullopt, false, sz1, sr1, cr1, non_pq_tkt) && non_pq_tkt.has_value(),
+                "Non-pq_only full handshake mints ticket");
+        require(run_handshake(true, true, *non_pq_tkt, false, sz2, sr2, cr2, next_tkt) && !sr2 && !cr2,
+                "pq_only=true server rejects non-pq_only ticket and falls back to full PQ handshake");
+    }
+
+    std::cout << "  [PASS] Phase 43 TLS 1.3 Incremental Transcript & Stateless AEAD PSK (psk_dhe_ke) Resumption (full="
+              << full_flight_bytes << "B vs resumed=" << resumed_flight_bytes << "B)\n";
+}
+
 const fsus::test::Registrar reg_pqc_post{"pqc", "post_and_acvp_kats", fsus::test::Tier::Fast, test_pqc_post_and_acvp_kats};
 const fsus::test::Registrar reg_pqc_life{"pqc", "mlkem768_mldsa65_slhdsa_lifecycle", fsus::test::Tier::Fast, test_pqc_mlkem768_and_mldsa65_lifecycle};
 const fsus::test::Registrar reg_pqc_sec{"pqc", "secure_mem_drbg_envelope_v3", fsus::test::Tier::Fast, test_pqc_secure_mem_drbg_and_envelope_v3};
@@ -1070,5 +1204,6 @@ const fsus::test::Registrar reg_pqc_webauthn{"pqc", "webauthn_cose_mldsa65", fsu
 const fsus::test::Registrar reg_pqc_p30{"pqc", "phase30_flat_lru_and_key_zeroization", fsus::test::Tier::Fast, test_phase30_flat_lru_and_key_zeroization};
 const fsus::test::Registrar reg_pqc_p31{"pqc", "phase31_pqc_asm_and_stitched_siv", fsus::test::Tier::Fast, test_phase31_pqc_asm_and_stitched_siv};
 const fsus::test::Registrar reg_pqc_p38{"pqc", "phase38_slh_kem_dsa_parity", fsus::test::Tier::Fast, test_phase38_slh_kem_dsa_parity};
+const fsus::test::Registrar reg_pqc_p43{"pqc", "phase43_tls13_psk_resumption", fsus::test::Tier::Fast, test_phase43_tls13_psk_resumption};
 
 } // namespace

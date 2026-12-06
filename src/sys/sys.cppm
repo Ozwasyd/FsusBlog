@@ -113,7 +113,10 @@ private:
 
 struct RegularFile {
     FileFd file;
-    std::size_t size;
+    std::size_t size = 0;
+    std::uint64_t dev = 0;
+    std::uint64_t ino = 0;
+    std::int64_t mtime_ns = 0;
 };
 
 // Re-resolve the configured root per request. The returned size describes the owned descriptor.
@@ -254,13 +257,20 @@ public:
     void forget_closed_fd(int fd) noexcept;
     void wake() noexcept;
     [[nodiscard]] std::size_t wait(std::span<Event> out_events, int timeout_ms);
+    [[nodiscard]] std::size_t wait_ns(std::span<Event> out_events, std::int64_t timeout_ns);
 
 private:
+    static constexpr std::size_t kTrackedPageBits = 12; // 4096 FDs per page
+    static constexpr std::size_t kTrackedPageSize = 1u << kTrackedPageBits;
+    static constexpr std::size_t kTrackedMaxPages = 256; // Up to 1,048,576 FDs in O(1)
+
     struct TrackedFd {
         std::uint64_t user_data = 0;
         std::uint8_t mask = 0; // bit 0: read, bit 1: write
         bool registered = false;
     };
+
+    [[nodiscard]] TrackedFd* tracked_slot(int fd, bool create);
 
     int poll_fd_ = -1;
     int wake_read_fd_ = -1;
@@ -268,7 +278,7 @@ private:
     std::atomic<bool> wake_signaled_{false};
     std::vector<std::uint8_t> scratch_events_;
     std::vector<std::uint8_t> pending_changes_;
-    std::vector<TrackedFd> tracked_;
+    std::vector<std::unique_ptr<std::array<TrackedFd, kTrackedPageSize>>> tracked_pages_;
 };
 
 [[nodiscard]] int create_nonblocking_listener(std::string_view bind_host, std::uint16_t port, int backlog = 1024);

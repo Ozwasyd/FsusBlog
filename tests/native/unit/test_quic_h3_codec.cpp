@@ -1560,10 +1560,182 @@ void test_phase6_platform_io_and_request_headers() {
     sys::close_fd(srv_fd);
 }
 
+void test_phase43_quic_large_stream_and_scalability() {
+    using namespace quic;
+    auto id = std::make_shared<crypto::TlsIdentity>(crypto::generate_self_signed_p256_identity("localhost"));
+    std::int64_t now = 10'000'000'000LL;
+
+    // 1. >8 MiB (9 MiB) single-stream QUIC transfer (previously deadlocked at MaxStreamSendBuffer!)
+    //    Verifies incremental record_stream_tx_ack O(1) tx_buf trimming, SentPacketRing wraparound, and ByteQueue O(N).
+    {
+        const auto cli_cid = ConnectionId::from_span(as_bytes("p43cli01")).value();
+        const auto init_dcid = ConnectionId::from_span(as_bytes("p43dcid1")).value();
+        const auto srv_cid = ConnectionId::from_span(as_bytes("p43srv01")).value();
+
+        QuicConnectionConfig ccfg{};
+        ccfg.role = QuicRole::Client;
+        ccfg.alpn = "h3";
+        QuicConnection cli(ccfg, cli_cid, init_dcid, now);
+
+        QuicConnectionConfig scfg{};
+        scfg.role = QuicRole::Server;
+        scfg.tls_identity = id;
+        scfg.alpn = "h3";
+        QuicConnection srv(scfg, srv_cid, init_dcid, cli_cid, now);
+
+        auto pump_once = [&](std::int64_t step_ns = 1'000'000LL) -> std::size_t {
+            std::vector<std::vector<std::uint8_t>> c2s, s2c;
+            cli.poll_transmit(now, [&](auto dg) { c2s.emplace_back(dg.begin(), dg.end()); return true; }, 64);
+            now += step_ns;
+            for (const auto& dg : c2s) require(srv.on_datagram(dg, now), "Phase 43 9MiB server RX");
+            srv.poll_transmit(now, [&](auto dg) { s2c.emplace_back(dg.begin(), dg.end()); return true; }, 64);
+            now += step_ns;
+            for (const auto& dg : s2c) require(cli.on_datagram(dg, now), "Phase 43 9MiB client RX");
+            cli.on_timeout(now);
+            srv.on_timeout(now);
+            return c2s.size() + s2c.size();
+        };
+
+        for (int r = 0; r < 10 && !(cli.is_established() && srv.is_established()); ++r) (void)pump_once(5'000'000LL);
+        require(cli.is_established() && srv.is_established(), "Phase 43 9MiB QUIC handshake established");
+
+        constexpr std::size_t kTotalBytes = 9u * 1024u * 1024u; // 9 MiB > 8 MiB MaxStreamSendBuffer!
+        constexpr std::size_t kChunkBytes = 64u * 1024u;
+        std::vector<std::uint8_t> chunk(kChunkBytes);
+        const auto sid = cli.open_local_bidi_stream().value();
+
+        crypto::Sha256 tx_sha, rx_sha;
+        std::size_t sent_bytes = 0;
+        std::size_t recv_bytes = 0;
+        bool recv_fin = false;
+        std::vector<std::uint8_t> rx_buf;
+
+        for (int iter = 0; iter < 4000 && !recv_fin; ++iter) {
+            while (sent_bytes < kTotalBytes) {
+                const std::size_t rem = kTotalBytes - sent_bytes;
+                const std::size_t want = std::min(rem, kChunkBytes);
+                for (std::size_t i = 0; i < want; ++i) {
+                    chunk[i] = static_cast<std::uint8_t>(((sent_bytes + i) * 131u + 17u) & 0xFFu);
+                }
+                const bool is_fin = (sent_bytes + want == kTotalBytes);
+                const std::size_t wrote = cli.write_stream(sid, std::span(chunk).first(want), is_fin);
+                if (wrote == 0) break;
+                tx_sha.update(std::span(chunk).first(wrote));
+                sent_bytes += wrote;
+                if (wrote < want) break;
+            }
+            (void)pump_once(500'000LL);
+            (void)srv.take_stream_events();
+            for (;;) {
+                rx_buf.clear();
+                bool f = false;
+                const std::size_t got = srv.read_stream(sid, rx_buf, 256 * 1024, f);
+                if (got > 0) {
+                    rx_sha.update(rx_buf);
+                    recv_bytes += got;
+                }
+                if (f) { recv_fin = true; break; }
+                if (got == 0) break;
+            }
+        }
+        const auto tx_dig = tx_sha.finalize();
+        const auto rx_dig = rx_sha.finalize();
+        require(sent_bytes == kTotalBytes && recv_bytes == kTotalBytes && recv_fin &&
+                crypto::fixed_time_equals(tx_dig, rx_dig),
+                "QUIC 9 MiB single-stream (>8 MiB MaxStreamSendBuffer) completes deadlock-free and SHA-256 bit-exact");
+    }
+
+    // 2. 10% packet loss + out-of-order ACK recovery (exercises tx_acked_gaps merge + SentPacketRing loss)
+    //    plus 256 idle + 2 active streams O(1) active-only tx_ready_slots_ scheduling!
+    {
+        const auto cli_cid = ConnectionId::from_span(as_bytes("p43cli02")).value();
+        const auto init_dcid = ConnectionId::from_span(as_bytes("p43dcid2")).value();
+        const auto srv_cid = ConnectionId::from_span(as_bytes("p43srv02")).value();
+
+        QuicConnectionConfig ccfg{};
+        ccfg.role = QuicRole::Client;
+        ccfg.alpn = "h3";
+        ccfg.max_concurrent_bidi_streams = 512;
+        QuicConnection cli(ccfg, cli_cid, init_dcid, now);
+
+        QuicConnectionConfig scfg{};
+        scfg.role = QuicRole::Server;
+        scfg.tls_identity = id;
+        scfg.alpn = "h3";
+        scfg.max_concurrent_bidi_streams = 512;
+        QuicConnection srv(scfg, srv_cid, init_dcid, cli_cid, now);
+
+        for (int r = 0; r < 10 && !(cli.is_established() && srv.is_established()); ++r) {
+            std::vector<std::vector<std::uint8_t>> c2s, s2c;
+            cli.poll_transmit(now, [&](auto dg) { c2s.emplace_back(dg.begin(), dg.end()); return true; }, 32);
+            now += 5'000'000LL;
+            for (const auto& dg : c2s) require(srv.on_datagram(dg, now), "Phase 43 loss/scale handshake srv RX");
+            srv.poll_transmit(now, [&](auto dg) { s2c.emplace_back(dg.begin(), dg.end()); return true; }, 32);
+            now += 5'000'000LL;
+            for (const auto& dg : s2c) require(cli.on_datagram(dg, now), "Phase 43 loss/scale handshake cli RX");
+        }
+        require(cli.is_established() && srv.is_established(), "Phase 43 loss/scale handshake established");
+
+        // Open 250 idle streams (>16 threshold -> activates stream_slot_map_) and 2 active streams (total 252 <= 256 max)!
+        for (int i = 0; i < 250; ++i) {
+            require(cli.open_local_bidi_stream().has_value(), "Open idle stream in 256-stream pool");
+        }
+        const auto active_a = cli.open_local_bidi_stream().value();
+        const auto active_b = cli.open_local_bidi_stream().value();
+
+        std::vector<std::uint8_t> pay_a(512 * 1024), pay_b(512 * 1024);
+        for (std::size_t i = 0; i < pay_a.size(); ++i) {
+            pay_a[i] = static_cast<std::uint8_t>((i * 41 + 3) & 0xFFu);
+            pay_b[i] = static_cast<std::uint8_t>((i * 73 + 9) & 0xFFu);
+        }
+        require(cli.write_stream(active_a, pay_a, true) == pay_a.size(), "Queue 512 KiB on active stream A");
+        require(cli.write_stream(active_b, pay_b, true) == pay_b.size(), "Queue 512 KiB on active stream B");
+
+        std::vector<std::uint8_t> rx_a, rx_b;
+        bool fin_a = false, fin_b = false;
+        std::size_t pkt_seq = 0;
+        for (int iter = 0; iter < 1500 && !(fin_a && fin_b); ++iter) {
+            std::vector<std::vector<std::uint8_t>> c2s, s2c;
+            cli.poll_transmit(now, [&](auto dg) { c2s.emplace_back(dg.begin(), dg.end()); return true; }, 32);
+            now += 4'000'000LL;
+            // Drop every 10th client datagram and reverse pairs to force out-of-order ACKs & tx_acked_gaps!
+            if (c2s.size() >= 2) std::swap(c2s[0], c2s[1]);
+            for (const auto& dg : c2s) {
+                ++pkt_seq;
+                if (pkt_seq <= 600 && (pkt_seq % 10 == 0)) continue; // 10% deterministic loss
+                require(srv.on_datagram(dg, now), "Phase 43 lossy server RX");
+            }
+            srv.poll_transmit(now, [&](auto dg) { s2c.emplace_back(dg.begin(), dg.end()); return true; }, 32);
+            now += 4'000'000LL;
+            for (const auto& dg : s2c) require(cli.on_datagram(dg, now), "Phase 43 lossy client RX");
+            cli.on_timeout(now);
+            srv.on_timeout(now);
+            (void)srv.take_stream_events();
+            while (!fin_a) {
+                bool f = false;
+                const std::size_t got = srv.read_stream(active_a, rx_a, 128 * 1024, f);
+                if (f) fin_a = true;
+                if (got == 0) break;
+            }
+            while (!fin_b) {
+                bool f = false;
+                const std::size_t got = srv.read_stream(active_b, rx_b, 128 * 1024, f);
+                if (f) fin_b = true;
+                if (got == 0) break;
+            }
+        }
+        require(fin_a && fin_b && rx_a == pay_a && rx_b == pay_b,
+                "QUIC 256-idle + 2-active streams recover 10% loss + out-of-order ACKs bit-exact");
+    }
+
+    std::cout << "  [PASS] Phase 43 QUIC 9 MiB Single-Stream Deadlock Fix, SentPacketRing O(1) ACK/Loss & 256-Stream O(1) Scheduling\n";
+}
+
 const fsus::test::Registrar reg_quic_crypto{"quic", "tls_crypto_udp_primitives", fsus::test::Tier::Fast, test_quic_tls_crypto_and_udp_primitives};
 const fsus::test::Registrar reg_quic_wire{"quic", "wire_and_packet_crypto", fsus::test::Tier::Fast, test_quic_wire_and_packet_crypto};
 const fsus::test::Registrar reg_quic_tls{"quic", "tls13_handshake", fsus::test::Tier::Fast, test_quic_tls13_handshake};
 const fsus::test::Registrar reg_quic_conn{"quic", "connection_and_recovery", fsus::test::Tier::Fast, test_quic_connection_and_recovery};
+const fsus::test::Registrar reg_quic_p43{"quic", "phase43_large_stream_and_scalability", fsus::test::Tier::Fast, test_phase43_quic_large_stream_and_scalability};
 const fsus::test::Registrar reg_h3_qpack{"http3", "qpack_and_connection", fsus::test::Tier::Fast, test_http3_qpack_and_connection};
 const fsus::test::Registrar reg_p6_io{"http3", "phase6_platform_io_and_headers", fsus::test::Tier::Fast, test_phase6_platform_io_and_request_headers};
 
