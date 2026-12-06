@@ -35,6 +35,47 @@ alignas(16) constexpr std::uint8_t kHexDigitsLut[16] = {
     '0', '1', '2', '3', '4', '5', '6', '7',
     '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
 };
+alignas(16) constexpr std::uint8_t kB64StdTbl[64] = {
+    'A','B','C','D','E','F','G','H','I','J','K','L','M','N','O','P',
+    'Q','R','S','T','U','V','W','X','Y','Z','a','b','c','d','e','f',
+    'g','h','i','j','k','l','m','n','o','p','q','r','s','t','u','v',
+    'w','x','y','z','0','1','2','3','4','5','6','7','8','9','+','/',
+};
+alignas(16) constexpr std::uint8_t kB64UrlTbl[64] = {
+    'A','B','C','D','E','F','G','H','I','J','K','L','M','N','O','P',
+    'Q','R','S','T','U','V','W','X','Y','Z','a','b','c','d','e','f',
+    'g','h','i','j','k','l','m','n','o','p','q','r','s','t','u','v',
+    'w','x','y','z','0','1','2','3','4','5','6','7','8','9','-','_',
+};
+
+consteval std::array<std::uint8_t, 64> make_b64_lo64_lut(bool url_safe) noexcept {
+    std::array<std::uint8_t, 64> t{};
+    // Covers ASCII [0x2B .. 0x6A]; stores (value + 1), 0 == invalid.
+    for (std::size_t i = 0; i < 64; ++i) {
+        const std::uint8_t c = static_cast<std::uint8_t>(0x2Bu + i);
+        if (c >= 'A' && c <= 'Z') t[i] = static_cast<std::uint8_t>((c - 'A') + 1u);
+        else if (c >= 'a' && c <= 'j') t[i] = static_cast<std::uint8_t>((c - 'a' + 26u) + 1u);
+        else if (c >= '0' && c <= '9') t[i] = static_cast<std::uint8_t>((c - '0' + 52u) + 1u);
+        else if (!url_safe && c == '+') t[i] = 63u;
+        else if (!url_safe && c == '/') t[i] = 64u;
+        else if (url_safe && c == '-') t[i] = 63u;
+        else if (url_safe && c == '_') t[i] = 64u;
+    }
+    return t;
+}
+
+alignas(16) constexpr auto kB64DecLo64Std = make_b64_lo64_lut(false);
+alignas(16) constexpr auto kB64DecLo64Url = make_b64_lo64_lut(true);
+// Covers ASCII [0x6B .. 0x7A] ('k'..'z'); stores (value + 1) = 37..52.
+alignas(16) constexpr std::uint8_t kB64DecHi16[16] = {
+    37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52,
+};
+alignas(16) constexpr std::uint8_t kHexDecDigit16[16] = {
+    1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 0, 0, 0, 0, 0, 0,
+};
+alignas(16) constexpr std::uint8_t kHexDecAlpha16[16] = {
+    11, 12, 13, 14, 15, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+};
 
 } // namespace
 
@@ -180,6 +221,146 @@ void to_lower_hex_simd(char* dst, const std::uint8_t* src, std::size_t n) noexce
         const std::uint16_t pair = HexPairLut[src[i]];
         std::memcpy(dst + i * 2, &pair, 2);
     }
+}
+
+bool from_hex_simd(std::uint8_t* dst, const std::uint8_t* src, std::size_t out_len, bool lower_only) noexcept {
+    const uint8x16_t lut_dig = vld1q_u8(kHexDecDigit16);
+    const uint8x16_t lut_alp = vld1q_u8(kHexDecAlpha16);
+    const uint8x16_t k0 = vdupq_n_u8('0');
+    const uint8x16_t ka = vdupq_n_u8('a');
+    const uint8x16_t kA = vdupq_n_u8('A');
+    const uint8x16_t k1 = vdupq_n_u8(1);
+    uint8x16_t min_raw = vdupq_n_u8(0xFFu);
+
+    auto map_hex = [&](uint8x16_t c) noexcept -> uint8x16_t {
+        uint8x16_t r = vorrq_u8(vqtbl1q_u8(lut_dig, vsubq_u8(c, k0)),
+                                vqtbl1q_u8(lut_alp, vsubq_u8(c, ka)));
+        if (!lower_only) {
+            r = vorrq_u8(r, vqtbl1q_u8(lut_alp, vsubq_u8(c, kA)));
+        }
+        return r;
+    };
+
+    std::size_t i = 0;
+    for (; i + 16 <= out_len; i += 16) {
+        const uint8x16x2_t pair = vld2q_u8(src + i * 2);
+        const uint8x16_t rhi = map_hex(pair.val[0]);
+        const uint8x16_t rlo = map_hex(pair.val[1]);
+        min_raw = vminq_u8(min_raw, vminq_u8(rhi, rlo));
+        const uint8x16_t hi = vsubq_u8(rhi, k1);
+        const uint8x16_t lo = vsubq_u8(rlo, k1);
+        vst1q_u8(dst + i, vorrq_u8(vshlq_n_u8(hi, 4), lo));
+    }
+    if (vminvq_u8(min_raw) == 0u) [[unlikely]] return false;
+    const auto& tbl = lower_only ? HexDecodeLower : HexDecodeAny;
+    for (; i < out_len; ++i) {
+        const std::uint8_t hi = tbl[src[i * 2]];
+        const std::uint8_t lo = tbl[src[i * 2 + 1]];
+        if (((hi | lo) & 0xF0u) != 0) [[unlikely]] return false;
+        dst[i] = static_cast<std::uint8_t>((hi << 4) | lo);
+    }
+    return true;
+}
+
+void base64_encode_simd(char* dst, const std::uint8_t* src, std::size_t full_triplets, bool url_safe) noexcept {
+    const std::uint8_t* raw_tbl = url_safe ? kB64UrlTbl : kB64StdTbl;
+    const uint8x16x4_t lut = {{
+        vld1q_u8(raw_tbl + 0),
+        vld1q_u8(raw_tbl + 16),
+        vld1q_u8(raw_tbl + 32),
+        vld1q_u8(raw_tbl + 48),
+    }};
+    const uint8x16_t mask3f = vdupq_n_u8(0x3Fu);
+
+    std::size_t i = 0;
+    for (; i + 16 <= full_triplets; i += 16) {
+        const uint8x16x3_t in = vld3q_u8(src);
+        const uint8x16_t a = in.val[0];
+        const uint8x16_t b = in.val[1];
+        const uint8x16_t c = in.val[2];
+        const uint8x16_t i0 = vshrq_n_u8(a, 2);
+        const uint8x16_t i1 = vandq_u8(vorrq_u8(vshlq_n_u8(a, 4), vshrq_n_u8(b, 4)), mask3f);
+        const uint8x16_t i2 = vandq_u8(vorrq_u8(vshlq_n_u8(b, 2), vshrq_n_u8(c, 6)), mask3f);
+        const uint8x16_t i3 = vandq_u8(c, mask3f);
+        const uint8x16x4_t out = {{
+            vqtbl4q_u8(lut, i0),
+            vqtbl4q_u8(lut, i1),
+            vqtbl4q_u8(lut, i2),
+            vqtbl4q_u8(lut, i3),
+        }};
+        vst4q_u8(reinterpret_cast<std::uint8_t*>(dst), out);
+        src += 48;
+        dst += 64;
+    }
+    const char* ctbl = reinterpret_cast<const char*>(raw_tbl);
+    for (; i < full_triplets; ++i) {
+        const std::uint32_t v = (std::uint32_t{src[0]} << 16) | (std::uint32_t{src[1]} << 8) | std::uint32_t{src[2]};
+        dst[0] = ctbl[(v >> 18) & 0x3Fu];
+        dst[1] = ctbl[(v >> 12) & 0x3Fu];
+        dst[2] = ctbl[(v >> 6) & 0x3Fu];
+        dst[3] = ctbl[v & 0x3Fu];
+        src += 3;
+        dst += 4;
+    }
+}
+
+bool base64_decode_simd(std::uint8_t* dst, const std::uint8_t* src, std::size_t quads, bool url_safe) noexcept {
+    const std::uint8_t* lo_ptr = url_safe ? kB64DecLo64Url.data() : kB64DecLo64Std.data();
+    const uint8x16x4_t lut_lo = {{
+        vld1q_u8(lo_ptr + 0),
+        vld1q_u8(lo_ptr + 16),
+        vld1q_u8(lo_ptr + 32),
+        vld1q_u8(lo_ptr + 48),
+    }};
+    const uint8x16_t lut_hi = vld1q_u8(kB64DecHi16);
+    const uint8x16_t k2B = vdupq_n_u8(0x2Bu);
+    const uint8x16_t k6B = vdupq_n_u8(0x6Bu);
+    const uint8x16_t k1 = vdupq_n_u8(1u);
+    uint8x16_t min_raw = vdupq_n_u8(0xFFu);
+
+    auto map_b64 = [&](uint8x16_t c) noexcept -> uint8x16_t {
+        return vorrq_u8(vqtbl4q_u8(lut_lo, vsubq_u8(c, k2B)),
+                        vqtbl1q_u8(lut_hi, vsubq_u8(c, k6B)));
+    };
+
+    std::size_t q = 0;
+    for (; q + 16 <= quads; q += 16) {
+        const uint8x16x4_t in = vld4q_u8(src);
+        const uint8x16_t r0 = map_b64(in.val[0]);
+        const uint8x16_t r1 = map_b64(in.val[1]);
+        const uint8x16_t r2 = map_b64(in.val[2]);
+        const uint8x16_t r3 = map_b64(in.val[3]);
+        min_raw = vminq_u8(min_raw, vminq_u8(vminq_u8(r0, r1), vminq_u8(r2, r3)));
+        const uint8x16_t v0 = vsubq_u8(r0, k1);
+        const uint8x16_t v1 = vsubq_u8(r1, k1);
+        const uint8x16_t v2 = vsubq_u8(r2, k1);
+        const uint8x16_t v3 = vsubq_u8(r3, k1);
+        const uint8x16x3_t out = {{
+            vorrq_u8(vshlq_n_u8(v0, 2), vshrq_n_u8(v1, 4)),
+            vorrq_u8(vshlq_n_u8(v1, 4), vshrq_n_u8(v2, 2)),
+            vorrq_u8(vshlq_n_u8(v2, 6), v3),
+        }};
+        vst3q_u8(dst, out);
+        src += 64;
+        dst += 48;
+    }
+    if (vminvq_u8(min_raw) == 0u) [[unlikely]] return false;
+    const auto& tbl = url_safe ? B64DecodeUrl : B64DecodeStd;
+    for (; q < quads; ++q) {
+        const std::uint8_t a = tbl[src[0]];
+        const std::uint8_t b = tbl[src[1]];
+        const std::uint8_t c = tbl[src[2]];
+        const std::uint8_t d = tbl[src[3]];
+        if (((a | b | c | d) & 0xC0u) != 0) [[unlikely]] return false;
+        const std::uint32_t v = (std::uint32_t{a} << 18) | (std::uint32_t{b} << 12) |
+                                (std::uint32_t{c} << 6) | std::uint32_t{d};
+        dst[0] = static_cast<std::uint8_t>(v >> 16);
+        dst[1] = static_cast<std::uint8_t>(v >> 8);
+        dst[2] = static_cast<std::uint8_t>(v);
+        src += 4;
+        dst += 3;
+    }
+    return true;
 }
 
 std::size_t find_crlfcrlf_simd(const char* data, std::size_t len) noexcept {
@@ -447,6 +628,140 @@ void to_lower_hex_simd(char* dst, const std::uint8_t* src, std::size_t n) noexce
         const std::uint16_t pair = HexPairLut[src[i]];
         std::memcpy(dst + i * 2, &pair, 2);
     }
+}
+
+bool from_hex_simd(std::uint8_t* dst, const std::uint8_t* src, std::size_t out_len, bool lower_only) noexcept {
+    const __m128i kOff0 = _mm_set1_epi8(static_cast<char>('0' + 128));
+    const __m128i kOffa = _mm_set1_epi8(static_cast<char>('a' + 128));
+    const __m128i kOffA = _mm_set1_epi8(static_cast<char>('A' + 128));
+    const __m128i kLim10 = _mm_set1_epi8(static_cast<char>(10 - 128));
+    const __m128i kLim6 = _mm_set1_epi8(static_cast<char>(6 - 128));
+    const __m128i k0 = _mm_set1_epi8('0');
+    const __m128i ka10 = _mm_set1_epi8('a' - 10);
+    const __m128i kA10 = _mm_set1_epi8('A' - 10);
+    const __m128i kPackNib = _mm_set1_epi16(0x0110);
+
+    std::size_t i = 0;
+    for (; i + 8 <= out_len; i += 8) {
+        const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i * 2));
+        const __m128i is_dig = _mm_cmpgt_epi8(kLim10, _mm_sub_epi8(v, kOff0));
+        const __m128i is_lo = _mm_cmpgt_epi8(kLim6, _mm_sub_epi8(v, kOffa));
+        __m128i valid = _mm_or_si128(is_dig, is_lo);
+        __m128i nib = _mm_or_si128(_mm_and_si128(is_dig, _mm_sub_epi8(v, k0)),
+                                   _mm_and_si128(is_lo, _mm_sub_epi8(v, ka10)));
+        if (!lower_only) {
+            const __m128i is_hi = _mm_cmpgt_epi8(kLim6, _mm_sub_epi8(v, kOffA));
+            valid = _mm_or_si128(valid, is_hi);
+            nib = _mm_or_si128(nib, _mm_and_si128(is_hi, _mm_sub_epi8(v, kA10)));
+        }
+        if (_mm_movemask_epi8(valid) != 0xFFFF) [[unlikely]] return false;
+        const __m128i bytes16 = _mm_maddubs_epi16(nib, kPackNib);
+        const __m128i packed = _mm_packus_epi16(bytes16, bytes16);
+        _mm_storel_epi64(reinterpret_cast<__m128i*>(dst + i), packed);
+    }
+    const auto& tbl = lower_only ? HexDecodeLower : HexDecodeAny;
+    for (; i < out_len; ++i) {
+        const std::uint8_t hi = tbl[src[i * 2]];
+        const std::uint8_t lo = tbl[src[i * 2 + 1]];
+        if (((hi | lo) & 0xF0u) != 0) [[unlikely]] return false;
+        dst[i] = static_cast<std::uint8_t>((hi << 4) | lo);
+    }
+    return true;
+}
+
+void base64_encode_simd(char* dst, const std::uint8_t* src, std::size_t full_triplets, bool url_safe) noexcept {
+    const __m128i shuf = _mm_setr_epi8(1, 0, 2, 1, 4, 3, 5, 4, 7, 6, 8, 7, 10, 9, 11, 10);
+    const __m128i mask0 = _mm_set1_epi32(0x0FC0FC00);
+    const __m128i mul0 = _mm_set1_epi32(0x04000040);
+    const __m128i mask1 = _mm_set1_epi32(0x003F03F0);
+    const __m128i mul1 = _mm_set1_epi32(0x01000010);
+    const __m128i k51 = _mm_set1_epi8(51);
+    const __m128i k26 = _mm_set1_epi8(26);
+    const __m128i k13 = _mm_set1_epi8(13);
+    const __m128i lut = url_safe
+        ? _mm_setr_epi8(71, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -17, 32, 65, 0, 0)
+        : _mm_setr_epi8(71, -4, -4, -4, -4, -4, -4, -4, -4, -4, -4, -19, -16, 65, 0, 0);
+
+    std::size_t i = 0;
+    for (; i + 6 <= full_triplets; i += 4) {
+        const __m128i in = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(src)), shuf);
+        const __m128i t0 = _mm_mulhi_epu16(_mm_and_si128(in, mask0), mul0);
+        const __m128i t1 = _mm_mullo_epi16(_mm_and_si128(in, mask1), mul1);
+        const __m128i idx = _mm_or_si128(t0, t1);
+        const __m128i res = _mm_subs_epu8(idx, k51);
+        const __m128i less = _mm_cmpgt_epi8(k26, idx);
+        const __m128i lut_idx = _mm_or_si128(res, _mm_and_si128(less, k13));
+        const __m128i ascii = _mm_add_epi8(idx, _mm_shuffle_epi8(lut, lut_idx));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst), ascii);
+        src += 12;
+        dst += 16;
+    }
+    const char* ctbl = reinterpret_cast<const char*>(url_safe ? kB64UrlTbl : kB64StdTbl);
+    for (; i < full_triplets; ++i) {
+        const std::uint32_t v = (std::uint32_t{src[0]} << 16) | (std::uint32_t{src[1]} << 8) | std::uint32_t{src[2]};
+        dst[0] = ctbl[(v >> 18) & 0x3Fu];
+        dst[1] = ctbl[(v >> 12) & 0x3Fu];
+        dst[2] = ctbl[(v >> 6) & 0x3Fu];
+        dst[3] = ctbl[v & 0x3Fu];
+        src += 3;
+        dst += 4;
+    }
+}
+
+bool base64_decode_simd(std::uint8_t* dst, const std::uint8_t* src, std::size_t quads, bool url_safe) noexcept {
+    const __m128i kOffA = _mm_set1_epi8(static_cast<char>('A' + 128));
+    const __m128i kOffa = _mm_set1_epi8(static_cast<char>('a' + 128));
+    const __m128i kOff0 = _mm_set1_epi8(static_cast<char>('0' + 128));
+    const __m128i kLim26 = _mm_set1_epi8(static_cast<char>(26 - 128));
+    const __m128i kLim10 = _mm_set1_epi8(static_cast<char>(10 - 128));
+    const __m128i kA = _mm_set1_epi8('A');
+    const __m128i ka26 = _mm_set1_epi8('a' - 26);
+    const __m128i k052 = _mm_set1_epi8(static_cast<char>(52 - '0'));
+    const __m128i kC62 = _mm_set1_epi8(url_safe ? '-' : '+');
+    const __m128i kC63 = _mm_set1_epi8(url_safe ? '_' : '/');
+    const __m128i kV62 = _mm_set1_epi8(62);
+    const __m128i kV63 = _mm_set1_epi8(63);
+    const __m128i kMul1 = _mm_set1_epi32(0x01400140);
+    const __m128i kMul2 = _mm_set1_epi32(0x00011000);
+    const __m128i kPack = _mm_setr_epi8(2, 1, 0, 6, 5, 4, 10, 9, 8, 14, 13, 12, -1, -1, -1, -1);
+
+    std::size_t q = 0;
+    for (; q + 6 <= quads; q += 4) {
+        const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src));
+        const __m128i is_up = _mm_cmpgt_epi8(kLim26, _mm_sub_epi8(v, kOffA));
+        const __m128i is_lo = _mm_cmpgt_epi8(kLim26, _mm_sub_epi8(v, kOffa));
+        const __m128i is_dg = _mm_cmpgt_epi8(kLim10, _mm_sub_epi8(v, kOff0));
+        const __m128i is_62 = _mm_cmpeq_epi8(v, kC62);
+        const __m128i is_63 = _mm_cmpeq_epi8(v, kC63);
+        const __m128i valid = _mm_or_si128(_mm_or_si128(_mm_or_si128(is_up, is_lo), _mm_or_si128(is_dg, is_62)), is_63);
+        if (_mm_movemask_epi8(valid) != 0xFFFF) [[unlikely]] return false;
+        const __m128i vals = _mm_or_si128(
+            _mm_or_si128(_mm_and_si128(is_up, _mm_sub_epi8(v, kA)),
+                         _mm_and_si128(is_lo, _mm_sub_epi8(v, ka26))),
+            _mm_or_si128(_mm_and_si128(is_dg, _mm_add_epi8(v, k052)),
+                         _mm_or_si128(_mm_and_si128(is_62, kV62), _mm_and_si128(is_63, kV63))));
+        const __m128i merged = _mm_maddubs_epi16(vals, kMul1);
+        const __m128i packed = _mm_madd_epi16(merged, kMul2);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst), _mm_shuffle_epi8(packed, kPack));
+        src += 16;
+        dst += 12;
+    }
+    const auto& tbl = url_safe ? B64DecodeUrl : B64DecodeStd;
+    for (; q < quads; ++q) {
+        const std::uint8_t a = tbl[src[0]];
+        const std::uint8_t b = tbl[src[1]];
+        const std::uint8_t c = tbl[src[2]];
+        const std::uint8_t d = tbl[src[3]];
+        if (((a | b | c | d) & 0xC0u) != 0) [[unlikely]] return false;
+        const std::uint32_t v = (std::uint32_t{a} << 18) | (std::uint32_t{b} << 12) |
+                                (std::uint32_t{c} << 6) | std::uint32_t{d};
+        dst[0] = static_cast<std::uint8_t>(v >> 16);
+        dst[1] = static_cast<std::uint8_t>(v >> 8);
+        dst[2] = static_cast<std::uint8_t>(v);
+        src += 4;
+        dst += 3;
+    }
+    return true;
 }
 
 std::size_t find_crlfcrlf_simd(const char* data, std::size_t len) noexcept {

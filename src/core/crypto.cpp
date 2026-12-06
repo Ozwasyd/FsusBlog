@@ -3698,6 +3698,70 @@ void rsa_mont_mul_dyn(
     }
 }
 
+template <std::size_t N>
+[[gnu::noinline]] void rsa_mont_sqr_fixed(
+    std::uint64_t* __restrict out,
+    const std::uint64_t* __restrict a,
+    const std::uint64_t* __restrict mod,
+    std::uint64_t inv) noexcept {
+    __extension__ using u128 = unsigned __int128;
+    // Symmetric squaring: N*(N-1)/2 cross products (doubled) + N diagonal squares -> ~2x fewer 64x64 muls!
+    std::uint64_t t[2 * N + 2]{};
+    for (std::size_t i = 0; i < N; ++i) {
+        const std::uint64_t ai = a[i];
+        std::uint64_t carry = 0;
+        for (std::size_t j = i + 1; j < N; ++j) {
+            const u128 v = static_cast<u128>(t[i + j]) + static_cast<u128>(ai) * a[j] + carry;
+            t[i + j] = static_cast<std::uint64_t>(v);
+            carry = static_cast<std::uint64_t>(v >> 64);
+        }
+        t[i + N] = carry;
+    }
+    // Shift off-diagonal sum left by 1 bit and add diagonal squares a[i]*a[i]
+    std::uint64_t carry = 0;
+    for (std::size_t i = 0; i < N; ++i) {
+        const u128 sq = static_cast<u128>(a[i]) * a[i];
+        const std::uint64_t lo0 = t[2 * i];
+        const std::uint64_t lo1 = t[2 * i + 1];
+        const u128 d0 = (static_cast<u128>(lo0) << 1) + static_cast<std::uint64_t>(sq) + carry;
+        t[2 * i] = static_cast<std::uint64_t>(d0);
+        const u128 d1 = (static_cast<u128>(lo1) << 1) + static_cast<std::uint64_t>(sq >> 64) + static_cast<std::uint64_t>(d0 >> 64);
+        t[2 * i + 1] = static_cast<std::uint64_t>(d1);
+        carry = static_cast<std::uint64_t>(d1 >> 64);
+    }
+    t[2 * N] = carry;
+
+    // Montgomery reduction (SOS): reduce 2N-limb product mod N-limb modulus
+    for (std::size_t i = 0; i < N; ++i) {
+        const std::uint64_t m = t[i] * inv;
+        std::uint64_t rc = static_cast<std::uint64_t>((static_cast<u128>(t[i]) + static_cast<u128>(m) * mod[0]) >> 64);
+        for (std::size_t j = 1; j < N; ++j) {
+            const u128 v = static_cast<u128>(t[i + j]) + static_cast<u128>(m) * mod[j] + rc;
+            t[i + j] = static_cast<std::uint64_t>(v);
+            rc = static_cast<std::uint64_t>(v >> 64);
+        }
+        std::size_t k = i + N;
+        while (rc != 0ULL) {
+            const u128 v = static_cast<u128>(t[k]) + rc;
+            t[k] = static_cast<std::uint64_t>(v);
+            rc = static_cast<std::uint64_t>(v >> 64);
+            ++k;
+        }
+    }
+    const std::uint64_t* res = t + N;
+    std::uint64_t diff[N];
+    std::uint64_t borrow = 0;
+    for (std::size_t i = 0; i < N; ++i) {
+        const u128 d = static_cast<u128>(res[i]) - mod[i] - borrow;
+        diff[i] = static_cast<std::uint64_t>(d);
+        borrow = static_cast<std::uint64_t>(d >> 127);
+    }
+    const std::uint64_t sub_mask = 0ULL - (res[N] | (1ULL - borrow));
+    for (std::size_t i = 0; i < N; ++i) {
+        out[i] = (diff[i] & sub_mask) | (res[i] & ~sub_mask);
+    }
+}
+
 inline void rsa_mont_mul(
     std::uint64_t* out,
     const std::uint64_t* a,
@@ -3710,6 +3774,20 @@ inline void rsa_mont_mul(
         case 48: rsa_mont_mul_fixed<48>(out, a, b, mod, inv); break;
         case 64: rsa_mont_mul_fixed<64>(out, a, b, mod, inv); break;
         default: rsa_mont_mul_dyn(out, a, b, mod, inv, n); break;
+    }
+}
+
+inline void rsa_mont_sqr(
+    std::uint64_t* out,
+    const std::uint64_t* a,
+    const std::uint64_t* mod,
+    std::uint64_t inv,
+    std::size_t n) noexcept {
+    switch (n) {
+        case 32: rsa_mont_sqr_fixed<32>(out, a, mod, inv); break;
+        case 48: rsa_mont_sqr_fixed<48>(out, a, mod, inv); break;
+        case 64: rsa_mont_sqr_fixed<64>(out, a, mod, inv); break;
+        default: rsa_mont_mul_dyn(out, a, a, mod, inv, n); break;
     }
 }
 
@@ -3751,14 +3829,15 @@ inline void rsa_mont_mul(
         for (unsigned k = 0; k < top_lz; ++k) rsa_double_mod(r1, mod, n);
     }
 
-    // r2 = R^2 mod mod: r1 * 2^n (n doublings), then 6 Montgomery squarings -> R * 2^(64*n) = R^2!
+    // r2 = R^2 mod mod: r1 * 2^n (n doublings), then 6 symmetric Montgomery squarings -> R^2!
     std::uint64_t r2[kMaxRsaMontLimbs]{};
     std::memcpy(r2, r1, n * sizeof(std::uint64_t));
     for (std::size_t k = 0; k < n; ++k) rsa_double_mod(r2, mod, n);
     std::uint64_t tmp[kMaxRsaMontLimbs]{};
-    for (int k = 0; k < 6; ++k) {
-        rsa_mont_mul(tmp, r2, r2, mod, inv, n);
-        std::memcpy(r2, tmp, n * sizeof(std::uint64_t));
+    // Ping-pong 6 squarings: r2 -> tmp -> r2 (zero memcpy!)
+    for (int k = 0; k < 3; ++k) {
+        rsa_mont_sqr(tmp, r2, mod, inv, n);
+        rsa_mont_sqr(r2, tmp, mod, inv, n);
     }
 
     // Convert sig to Montgomery form: s_mont = sig * R mod mod
@@ -3766,17 +3845,21 @@ inline void rsa_mont_mul(
     rsa_mont_mul(s_mont, sig, r2, mod, inv, n);
 
     std::uint64_t acc[kMaxRsaMontLimbs]{};
+    std::uint64_t* cur_p = acc;
+    std::uint64_t* nxt_p = tmp;
     if (exp_be.size() == 3 && exp_be[0] == 0x01u && exp_be[1] == 0x00u && exp_be[2] == 0x01u) [[likely]] {
-        // Fast path for e = 65537 = 2^16 + 1: 16 squarings + 1 multiply
-        std::memcpy(acc, s_mont, n * sizeof(std::uint64_t));
-        for (int k = 0; k < 16; ++k) {
-            rsa_mont_mul(tmp, acc, acc, mod, inv, n);
-            std::memcpy(acc, tmp, n * sizeof(std::uint64_t));
+        // Fast path for e = 65537 = 2^16 + 1: 16 symmetric squarings (ping-pong) + 1 multiply
+        rsa_mont_sqr(tmp, s_mont, mod, inv, n);
+        rsa_mont_sqr(acc, tmp, mod, inv, n);
+        for (int k = 0; k < 7; ++k) {
+            rsa_mont_sqr(tmp, acc, mod, inv, n);
+            rsa_mont_sqr(acc, tmp, mod, inv, n);
         }
         rsa_mont_mul(tmp, acc, s_mont, mod, inv, n);
-        std::memcpy(acc, tmp, n * sizeof(std::uint64_t));
+        cur_p = tmp;
+        nxt_p = acc;
     } else {
-        // Generic big-endian square-and-multiply in Montgomery domain
+        // Generic big-endian square-and-multiply in Montgomery domain (zero memcpy ping-pong!)
         std::memcpy(acc, r1, n * sizeof(std::uint64_t));
         const std::size_t total_bits = exp_be.size() * 8;
         bool started = false;
@@ -3784,16 +3867,16 @@ inline void rsa_mont_mul(
             const bool set = ((exp_be[bit >> 3] >> (7u - (bit & 7u))) & 1u) != 0;
             if (!started) {
                 if (set) {
-                    std::memcpy(acc, s_mont, n * sizeof(std::uint64_t));
+                    std::memcpy(cur_p, s_mont, n * sizeof(std::uint64_t));
                     started = true;
                 }
                 continue;
             }
-            rsa_mont_mul(tmp, acc, acc, mod, inv, n);
-            std::memcpy(acc, tmp, n * sizeof(std::uint64_t));
+            rsa_mont_sqr(nxt_p, cur_p, mod, inv, n);
+            std::swap(cur_p, nxt_p);
             if (set) {
-                rsa_mont_mul(tmp, acc, s_mont, mod, inv, n);
-                std::memcpy(acc, tmp, n * sizeof(std::uint64_t));
+                rsa_mont_mul(nxt_p, cur_p, s_mont, mod, inv, n);
+                std::swap(cur_p, nxt_p);
             }
         }
     }
@@ -3801,8 +3884,8 @@ inline void rsa_mont_mul(
     // Convert out of Montgomery form: m = acc * 1 * R^{-1} mod mod
     std::uint64_t one[kMaxRsaMontLimbs]{};
     one[0] = 1ULL;
-    rsa_mont_mul(tmp, acc, one, mod, inv, n);
-    rsa_limbs_to_be(tmp, n, out_be);
+    rsa_mont_mul(nxt_p, cur_p, one, mod, inv, n);
+    rsa_limbs_to_be(nxt_p, n, out_be);
     return true;
 }
 
@@ -5428,7 +5511,7 @@ static_assert(sizeof(P256Jac) == 96 && __builtin_offsetof(P256Jac, Y) == 32 && _
 }
 
 // Renes-Costello-Batina (2015) Alg 5: 100% complete mixed addition for a = -3 (11M, branchless, requires Q != O)
-[[nodiscard]] inline P256Proj p256_rcb_madd(const P256Proj& P, const P256Affine& Q) noexcept {
+[[maybe_unused]] [[nodiscard]] inline P256Proj p256_rcb_madd(const P256Proj& P, const P256Affine& Q) noexcept {
     U256 t0 = p256_mont_mul(P.X, Q.x);
     U256 t1 = p256_mont_mul(P.Y, Q.y);
     U256 t3 = p256_add(Q.x, Q.y);
@@ -5768,16 +5851,52 @@ template <bool Complete>
     return acc;
 }
 
-// Constant-time arbitrary-base scalar multiplication k * P (4-bit signed Booth + RCB complete formulas)
-[[nodiscard]] inline P256Proj p256_scalar_mul_ct(const U256& k, const P256Affine& P) noexcept {
-    // Precompute [1..8] * P in projective coordinates
-    std::array<P256Proj, 8> tbl{};
-    tbl[0] = P256Proj{P.x, P.y, kP256OneMont};
-    tbl[1] = p256_rcb_dbl(tbl[0]);
+// Constant-time arbitrary-base scalar multiplication k * P in Jacobian coordinates:
+// - Precomputes [1..8] * P in Jacobian, batch-normalizes [2..8]*P to affine with ONE Montgomery inversion.
+// - Executes 64 signed 4-bit Booth windows using ARM64 ASM jac_dbl_n + NEON/SSE CT affine select +
+//   jac_madd_ct_arm64 on windows 63..1 (where |acc| <= n/16 + 16 << n - 8 so acc != +/-sel unconditionally!)
+//   and complete CT mixed add on final window w = 0.
+[[nodiscard]] inline P256Jac p256_scalar_mul_ct(const U256& k, const P256Affine& P) noexcept {
+    // 1. Precompute [1..8] * P in Jacobian (P is valid on-curve prime-order point -> all Z != 0)
+    std::array<P256Jac, 8> jtbl{};
+    jtbl[0] = P256Jac{P.x, P.y, kP256OneMont};
+    jtbl[1] = jtbl[0];
+#if defined(__aarch64__)
+    fsus_p256_jac_dbl_n_arm64(jtbl[1].X.data(), 1);
     for (std::size_t j = 2; j < 8; ++j) {
-        tbl[j] = p256_rcb_madd(tbl[j - 1], P);
+        jtbl[j] = jtbl[j - 1];
+        fsus_p256_jac_madd_ct_arm64(jtbl[j].X.data(), P.x.data(), 1ULL);
     }
-    // Recode k into 64 signed 4-bit digits in [-8..+8] + top carry in {0, 1}
+#else
+    jtbl[1] = p256_jac_dbl_ct(jtbl[0]);
+    for (std::size_t j = 2; j < 8; ++j) {
+        jtbl[j] = p256_jac_madd_ct<false>(jtbl[j - 1], P);
+    }
+#endif
+
+    // 2. Montgomery batch inversion of jtbl[1..7].Z -> 7 affine points in 1 field inversion!
+    std::array<P256Affine, 8> aff_tbl{};
+    aff_tbl[0] = P;
+    std::array<U256, 7> pref{};
+    pref[0] = jtbl[1].Z;
+    for (std::size_t i = 1; i < 7; ++i) {
+        pref[i] = p256_mont_mul(pref[i - 1], jtbl[i + 1].Z);
+    }
+    U256 inv_acc = p256_mont_inv(pref[6]);
+    for (std::size_t i = 6; i > 0; --i) {
+        const U256 zi = p256_mont_mul(inv_acc, pref[i - 1]);
+        inv_acc = p256_mont_mul(inv_acc, jtbl[i + 1].Z);
+        const U256 zi2 = p256_mont_sqr(zi);
+        const U256 zi3 = p256_mont_mul(zi2, zi);
+        aff_tbl[i + 1] = P256Affine{p256_mont_mul(jtbl[i + 1].X, zi2), p256_mont_mul(jtbl[i + 1].Y, zi3)};
+    }
+    {
+        const U256 zi2 = p256_mont_sqr(inv_acc);
+        const U256 zi3 = p256_mont_mul(zi2, inv_acc);
+        aff_tbl[1] = P256Affine{p256_mont_mul(jtbl[1].X, zi2), p256_mont_mul(jtbl[1].Y, zi3)};
+    }
+
+    // 3. Recode k into 64 signed 4-bit Booth digits in [-8..+8] + top carry in {0, 1}
     std::array<std::int8_t, 64> digits{};
     std::uint32_t carry = 0;
     for (std::size_t w = 0; w < 64; ++w) {
@@ -5786,30 +5905,63 @@ template <bool Complete>
         carry = neg;
         digits[w] = static_cast<std::int8_t>(neg ? (static_cast<int>(nib) - 16) : static_cast<int>(nib));
     }
-    P256Proj acc = P256Proj::infinity();
-    u256_cmov(acc.X, tbl[0].X, carry);
-    u256_cmov(acc.Y, tbl[0].Y, carry);
-    u256_cmov(acc.Z, tbl[0].Z, carry);
 
-    for (std::size_t w = 64; w-- > 0;) {
-        acc = p256_rcb_dbl(acc);
-        acc = p256_rcb_dbl(acc);
-        acc = p256_rcb_dbl(acc);
-        acc = p256_rcb_dbl(acc);
+    P256Jac acc = P256Jac::infinity();
+    u256_cmov(acc.X, aff_tbl[0].x, carry);
+    u256_cmov(acc.Y, aff_tbl[0].y, carry);
+    u256_cmov(acc.Z, kP256OneMont, carry);
+
+    // 4. Windows 63..1: |16*acc_prev| <= n/16 + 16 << n - 8 -> acc != +/-sel unconditionally!
+    for (std::size_t w = 63; w >= 1; --w) {
+#if defined(__aarch64__)
+        fsus_p256_jac_dbl_n_arm64(acc.X.data(), 4);
+#else
+        acc = p256_jac_dbl_ct(acc);
+        acc = p256_jac_dbl_ct(acc);
+        acc = p256_jac_dbl_ct(acc);
+        acc = p256_jac_dbl_ct(acc);
+#endif
         const int d = digits[w];
         const std::uint64_t neg = (d < 0) ? 1ULL : 0ULL;
         const std::uint32_t abs_d = static_cast<std::uint32_t>(d < 0 ? -d : d);
-        P256Proj sel = P256Proj::infinity();
-        for (std::size_t j = 0; j < 8; ++j) {
-            const std::uint64_t eq = (abs_d == static_cast<std::uint32_t>(j + 1)) ? 1ULL : 0ULL;
-            u256_cmov(sel.X, tbl[j].X, eq);
-            u256_cmov(sel.Y, tbl[j].Y, eq);
-            u256_cmov(sel.Z, tbl[j].Z, eq);
-        }
-        const U256 neg_y = p256_neg(sel.Y);
-        u256_cmov(sel.Y, neg_y, neg);
-        acc = p256_rcb_add(acc, sel);
+        P256Affine sel = p256_select_affine_ct(aff_tbl, abs_d);
+        const U256 neg_y = p256_neg(sel.y);
+        u256_cmov(sel.y, neg_y, neg);
+        const std::uint64_t nz = (abs_d != 0u) ? 1ULL : 0ULL;
+#if defined(__aarch64__)
+        fsus_p256_jac_madd_ct_arm64(acc.X.data(), sel.x.data(), nz);
+#else
+        const P256Jac added = p256_jac_madd_ct<false>(acc, sel);
+        u256_cmov(acc.X, added.X, nz);
+        u256_cmov(acc.Y, added.Y, nz);
+        u256_cmov(acc.Z, added.Z, nz);
+#endif
     }
+
+    // 5. Final window w = 0: complete CT mixed addition handles any wrap mod n!
+    {
+#if defined(__aarch64__)
+        fsus_p256_jac_dbl_n_arm64(acc.X.data(), 4);
+#else
+        acc = p256_jac_dbl_ct(acc);
+        acc = p256_jac_dbl_ct(acc);
+        acc = p256_jac_dbl_ct(acc);
+        acc = p256_jac_dbl_ct(acc);
+#endif
+        const int d = digits[0];
+        const std::uint64_t neg = (d < 0) ? 1ULL : 0ULL;
+        const std::uint32_t abs_d = static_cast<std::uint32_t>(d < 0 ? -d : d);
+        P256Affine sel = p256_select_affine_ct(aff_tbl, abs_d);
+        const U256 neg_y = p256_neg(sel.y);
+        u256_cmov(sel.y, neg_y, neg);
+        const std::uint64_t nz = (abs_d != 0u) ? 1ULL : 0ULL;
+        const P256Jac added = p256_jac_madd_ct<true>(acc, sel);
+        u256_cmov(acc.X, added.X, nz);
+        u256_cmov(acc.Y, added.Y, nz);
+        u256_cmov(acc.Z, added.Z, nz);
+    }
+
+    sec::secure_zero(digits.data(), sizeof(digits));
     return acc;
 }
 
@@ -7219,8 +7371,22 @@ std::vector<std::uint8_t> der_concat(std::initializer_list<std::span<const std::
 } // namespace
 
 std::array<std::uint8_t, 32> x25519_public_from_private(std::span<const std::uint8_t, 32> private_key) noexcept {
-    static constexpr std::array<std::uint8_t, 32> kBasepoint{9};
-    return x25519_scalarmult(private_key, kBasepoint);
+    // Fixed-base X25519 keygen via precomputed Ed25519 5-bit Booth comb table (~360 fe_mul vs ~2295 ladder ops!)
+    // followed by the RFC 7748 §4.1 birational Edwards->Montgomery map u = (1 + y)/(1 - y) = (Z + Y)/(Z - Y).
+    std::array<std::uint8_t, 32> clamped{};
+    std::memcpy(clamped.data(), private_key.data(), 32);
+    clamped[0] &= 248u;
+    clamped[31] = static_cast<std::uint8_t>((clamped[31] & 127u) | 64u);
+    GeP3 pt = ed_scalarmult_base_ct(clamped);
+    sec::secure_zero(clamped.data(), clamped.size());
+    Fe25519 num{}, den{}, den_inv{}, u{};
+    fe_add(num, pt.Z, pt.Y);
+    fe_sub(den, pt.Z, pt.Y);
+    fe_invert(den_inv, den);
+    fe_mul(u, num, den_inv);
+    auto out = fe_to_bytes(u);
+    sec::secure_zero(&pt, sizeof(pt));
+    return out;
 }
 
 std::optional<std::array<std::uint8_t, 32>> x25519_shared_secret(
@@ -7238,15 +7404,25 @@ std::optional<std::array<std::uint8_t, 32>> p256_ecdhe_shared_secret(
     std::span<const std::uint8_t, 32> private_scalar,
     std::span<const std::uint8_t, 65> peer_uncompressed_public) {
     if (peer_uncompressed_public[0] != 0x04) return std::nullopt;
-    const U256 d = u256_from_be(private_scalar);
-    if (u256_is_zero(d) || u256_cmp(d, kP256N) >= 0) return std::nullopt;
+    U256 d = u256_from_be(private_scalar);
+    if (u256_is_zero(d) || u256_cmp(d, kP256N) >= 0) {
+        sec::secure_zero(&d, sizeof(d));
+        return std::nullopt;
+    }
     const U256 px = u256_from_be(std::span<const std::uint8_t, 32>(peer_uncompressed_public.data() + 1, 32));
     const U256 py = u256_from_be(std::span<const std::uint8_t, 32>(peer_uncompressed_public.data() + 33, 32));
-    if (!p256_is_on_curve_u256(px, py)) return std::nullopt;
+    if (!p256_is_on_curve_u256(px, py)) {
+        sec::secure_zero(&d, sizeof(d));
+        return std::nullopt;
+    }
     const P256Affine P{p256_to_mont(px), p256_to_mont(py)};
-    const P256Proj shared = p256_scalar_mul_ct(d, P);
+    P256Jac shared = p256_scalar_mul_ct(d, P);
+    sec::secure_zero(&d, sizeof(d));
     if (u256_is_zero(shared.Z)) return std::nullopt;
-    const U256 x_norm = p256_from_mont(p256_mont_mul(shared.X, p256_mont_inv(shared.Z)));
+    const U256 z_inv = p256_mont_inv(shared.Z);
+    const U256 z_inv2 = p256_mont_sqr(z_inv);
+    const U256 x_norm = p256_from_mont(p256_mont_mul(shared.X, z_inv2));
+    sec::secure_zero(&shared, sizeof(shared));
     return u256_to_be(x_norm);
 }
 

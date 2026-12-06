@@ -256,10 +256,14 @@ struct LuaKeyEq {
 
 struct LuaTable {
     static constexpr std::size_t kMaxEntries = 65536;
+    static constexpr std::uint32_t kEmptyBucket = 0xFFFFFFFFu;
+    static constexpr std::uint32_t kTombstoneBucket = 0xFFFFFFFEu;
     std::vector<LuaVal> array_part; // 1-indexed positive integers: key i -> array_part[i - 1]
     std::size_t array_non_nil = 0;
     std::vector<std::pair<LuaVal, LuaVal>> hash_entries;
-    std::unordered_map<LuaVal, std::size_t, LuaKeyHash, LuaKeyEq> hash_index;
+    // Flat open-addressed power-of-2 hash index (zero per-key malloc/free node chasing!)
+    std::vector<std::uint32_t> hash_buckets;
+    std::size_t hash_used_slots = 0; // live + tombstones
     LuaTable* metatable = nullptr;
     bool read_only = false;
 
@@ -268,7 +272,8 @@ struct LuaTable {
         if (reserve_arr > array_part.capacity()) array_part.reserve(reserve_arr);
         array_non_nil = 0;
         hash_entries.clear();
-        if (!hash_index.empty()) hash_index.clear();
+        if (!hash_buckets.empty()) hash_buckets.clear();
+        hash_used_slots = 0;
         metatable = nullptr;
         read_only = false;
     }
@@ -290,17 +295,68 @@ struct LuaTable {
 
     static constexpr std::size_t kSmallHashLimit = 8;
 
+    void rehash_buckets(std::size_t min_cap) {
+        std::size_t cap = 32;
+        while (cap < min_cap) cap <<= 1;
+        hash_buckets.assign(cap, kEmptyBucket);
+        const std::size_t mask = cap - 1;
+        for (std::size_t i = 0; i < hash_entries.size(); ++i) {
+            std::size_t slot = LuaKeyHash{}(hash_entries[i].first) & mask;
+            while (hash_buckets[slot] != kEmptyBucket) slot = (slot + 1) & mask;
+            hash_buckets[slot] = static_cast<std::uint32_t>(i);
+        }
+        hash_used_slots = hash_entries.size();
+    }
+
+    [[nodiscard]] std::size_t find_bucket_sv(std::string_view key) const noexcept {
+        const std::size_t mask = hash_buckets.size() - 1;
+        std::size_t slot = LuaKeyHash{}(key) & mask;
+        while (true) {
+            const std::uint32_t b = hash_buckets[slot];
+            if (b == kEmptyBucket) return hash_buckets.size();
+            if (b != kTombstoneBucket) {
+                const auto& k = hash_entries[b].first;
+                if (k.tag == ValTag::Str && *k.u.str == key) return slot;
+            }
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    [[nodiscard]] std::size_t find_bucket_val(const LuaVal& key) const noexcept {
+        const std::size_t mask = hash_buckets.size() - 1;
+        std::size_t slot = LuaKeyHash{}(key) & mask;
+        while (true) {
+            const std::uint32_t b = hash_buckets[slot];
+            if (b == kEmptyBucket) return hash_buckets.size();
+            if (b != kTombstoneBucket && lua_eq(hash_entries[b].first, key)) return slot;
+            slot = (slot + 1) & mask;
+        }
+    }
+
+    void insert_bucket_entry(std::size_t entry_idx) {
+        if (hash_buckets.empty() || (hash_used_slots + 1) * 10 >= hash_buckets.size() * 7) {
+            rehash_buckets(std::max<std::size_t>(32, hash_entries.size() * 2 + 8));
+            return;
+        }
+        const std::size_t mask = hash_buckets.size() - 1;
+        std::size_t slot = LuaKeyHash{}(hash_entries[entry_idx].first) & mask;
+        while (hash_buckets[slot] != kEmptyBucket && hash_buckets[slot] != kTombstoneBucket) {
+            slot = (slot + 1) & mask;
+        }
+        if (hash_buckets[slot] == kEmptyBucket) ++hash_used_slots;
+        hash_buckets[slot] = static_cast<std::uint32_t>(entry_idx);
+    }
+
     [[nodiscard]] LuaVal rawget_sv(std::string_view key) const {
         if (hash_entries.empty()) return LuaVal{};
-        if (hash_index.empty()) {
+        if (hash_buckets.empty()) {
             for (const auto& [k, v] : hash_entries) {
                 if (k.tag == ValTag::Str && *k.u.str == key) return v;
             }
             return LuaVal{};
         }
-        if (auto it = hash_index.find(key); it != hash_index.end()) {
-            return hash_entries[it->second].second;
-        }
+        const std::size_t slot = find_bucket_sv(key);
+        if (slot < hash_buckets.size()) return hash_entries[hash_buckets[slot]].second;
         return LuaVal{};
     }
 
@@ -311,32 +367,30 @@ struct LuaTable {
             if (hash_entries.empty()) return LuaVal{};
         }
         if (hash_entries.empty()) return LuaVal{};
-        if (hash_index.empty()) {
+        if (hash_buckets.empty()) {
             for (const auto& [k, v] : hash_entries) {
                 if (lua_eq(k, key)) return v;
             }
             return LuaVal{};
         }
-        if (auto it = hash_index.find(key); it != hash_index.end()) {
-            return hash_entries[it->second].second;
-        }
+        const std::size_t slot = find_bucket_val(key);
+        if (slot < hash_buckets.size()) return hash_entries[hash_buckets[slot]].second;
         return LuaVal{};
     }
 
     void promote_hash_index() {
-        hash_index.reserve(hash_entries.size() * 2);
-        for (std::size_t i = 0; i < hash_entries.size(); ++i) {
-            hash_index.emplace(hash_entries[i].first, i);
-        }
+        rehash_buckets(hash_entries.size() * 2 + 8);
     }
 
     void erase_hash_idx(std::size_t idx) {
         const std::size_t last = hash_entries.size() - 1;
-        if (!hash_index.empty()) {
-            hash_index.erase(hash_entries[idx].first);
+        if (!hash_buckets.empty()) {
+            const std::size_t del_slot = find_bucket_val(hash_entries[idx].first);
+            if (del_slot < hash_buckets.size()) hash_buckets[del_slot] = kTombstoneBucket;
             if (idx != last) {
+                const std::size_t moved_slot = find_bucket_val(hash_entries[last].first);
                 hash_entries[idx] = hash_entries[last];
-                hash_index[hash_entries[idx].first] = idx;
+                if (moved_slot < hash_buckets.size()) hash_buckets[moved_slot] = static_cast<std::uint32_t>(idx);
             }
         } else if (idx != last) {
             hash_entries[idx] = hash_entries[last];
@@ -348,12 +402,13 @@ struct LuaTable {
         while (!hash_entries.empty() && array_part.size() < kMaxEntries) {
             LuaVal next_k{static_cast<double>(array_part.size() + 1)};
             std::size_t hidx = hash_entries.size();
-            if (hash_index.empty()) {
+            if (hash_buckets.empty()) {
                 for (std::size_t i = 0; i < hash_entries.size(); ++i) {
                     if (lua_eq(hash_entries[i].first, next_k)) { hidx = i; break; }
                 }
-            } else if (auto it = hash_index.find(next_k); it != hash_index.end()) {
-                hidx = it->second;
+            } else {
+                const std::size_t slot = find_bucket_val(next_k);
+                if (slot < hash_buckets.size()) hidx = hash_buckets[slot];
             }
             if (hidx == hash_entries.size()) break;
             LuaVal moved_val = hash_entries[hidx].second;
@@ -402,7 +457,7 @@ struct LuaTable {
                 }
             }
         }
-        if (hash_index.empty()) {
+        if (hash_buckets.empty()) {
             for (std::size_t i = 0; i < hash_entries.size(); ++i) {
                 if (lua_eq(hash_entries[i].first, key)) {
                     if (val.is_nil()) erase_hash_idx(i);
@@ -417,11 +472,12 @@ struct LuaTable {
             }
             return;
         }
-        if (auto it = hash_index.find(key); it != hash_index.end()) {
+        if (const std::size_t slot = find_bucket_val(key); slot < hash_buckets.size()) {
+            const std::size_t idx = hash_buckets[slot];
             if (val.is_nil()) {
-                erase_hash_idx(it->second);
+                erase_hash_idx(idx);
             } else {
-                hash_entries[it->second].second = val;
+                hash_entries[idx].second = val;
             }
             return;
         }
@@ -429,7 +485,7 @@ struct LuaTable {
             if (total_size() >= kMaxEntries) [[unlikely]] throw LuaError("Table size limit exceeded");
             const std::size_t new_idx = hash_entries.size();
             hash_entries.emplace_back(key, val);
-            hash_index.emplace(hash_entries[new_idx].first, new_idx);
+            insert_bucket_entry(new_idx);
         }
     }
 
@@ -461,7 +517,7 @@ struct LuaTable {
             }
             return first_hash();
         }
-        if (hash_index.empty()) {
+        if (hash_buckets.empty()) {
             for (std::size_t i = 0; i < hash_entries.size(); ++i) {
                 if (lua_eq(hash_entries[i].first, prev_key)) {
                     if (i + 1 < hash_entries.size()) return hash_entries[i + 1];
@@ -470,8 +526,8 @@ struct LuaTable {
             }
             return {LuaVal{}, LuaVal{}};
         }
-        if (auto it = hash_index.find(prev_key); it != hash_index.end()) {
-            const std::size_t next_i = it->second + 1;
+        if (const std::size_t slot = find_bucket_val(prev_key); slot < hash_buckets.size()) {
+            const std::size_t next_i = static_cast<std::size_t>(hash_buckets[slot]) + 1;
             if (next_i < hash_entries.size()) return hash_entries[next_i];
         }
         return {LuaVal{}, LuaVal{}};
@@ -560,11 +616,12 @@ struct LuaArena {
                 else t.array_part.clear();
                 if (t.hash_entries.capacity() > 256) {
                     std::vector<std::pair<LuaVal, LuaVal>>().swap(t.hash_entries);
-                    t.hash_index.clear();
+                    std::vector<std::uint32_t>().swap(t.hash_buckets);
                 } else {
                     t.hash_entries.clear();
-                    if (!t.hash_index.empty()) t.hash_index.clear();
+                    if (!t.hash_buckets.empty()) t.hash_buckets.clear();
                 }
+                t.hash_used_slots = 0;
                 t.array_non_nil = 0;
                 t.metatable = nullptr;
                 t.read_only = false;
@@ -607,7 +664,7 @@ struct LuaArenaScope {
 
 void LuaTable::rawset_sv(std::string_view key, LuaVal val, LuaArena& arena) {
     if (read_only) [[unlikely]] throw LuaError("Cannot modify read-only stdlib table");
-    if (hash_index.empty()) {
+    if (hash_buckets.empty()) {
         for (std::size_t i = 0; i < hash_entries.size(); ++i) {
             if (hash_entries[i].first.tag == ValTag::Str && *hash_entries[i].first.u.str == key) {
                 if (val.is_nil()) erase_hash_idx(i);
@@ -622,11 +679,12 @@ void LuaTable::rawset_sv(std::string_view key, LuaVal val, LuaArena& arena) {
         }
         return;
     }
-    if (auto it = hash_index.find(key); it != hash_index.end()) {
+    if (const std::size_t slot = find_bucket_sv(key); slot < hash_buckets.size()) {
+        const std::size_t idx = hash_buckets[slot];
         if (val.is_nil()) {
-            erase_hash_idx(it->second);
+            erase_hash_idx(idx);
         } else {
-            hash_entries[it->second].second = val;
+            hash_entries[idx].second = val;
         }
         return;
     }
@@ -634,7 +692,7 @@ void LuaTable::rawset_sv(std::string_view key, LuaVal val, LuaArena& arena) {
         if (total_size() >= kMaxEntries) [[unlikely]] throw LuaError("Table size limit exceeded");
         const std::size_t new_idx = hash_entries.size();
         hash_entries.emplace_back(LuaVal{arena.new_string(key)}, val);
-        hash_index.emplace(hash_entries[new_idx].first, new_idx);
+        insert_bucket_entry(new_idx);
     }
 }
 

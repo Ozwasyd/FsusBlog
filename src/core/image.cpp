@@ -205,58 +205,211 @@ std::optional<RgbaBitmap> decode_png(std::span<const std::uint8_t> bytes) {
     auto raw = zip::zlib_decompress(idat, raw_expected + 16);
     if (!raw || raw->size() != raw_expected) return std::nullopt;
 
-    std::vector<std::uint8_t> cur_row(stride, 0), prev_row(stride, 0);
+    const bool direct_rgba8 = (bit_depth == 8 && color_type == 6);
+    std::vector<std::uint8_t> cur_row(direct_rgba8 ? 0 : stride, 0);
+    std::vector<std::uint8_t> prev_row(stride, 0);
     RgbaBitmap bmp{width, height, std::vector<std::uint8_t>(static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4)};
 
     for (int y = 0; y < height; ++y) {
         const std::uint8_t* src = raw->data() + static_cast<std::size_t>(y) * (1 + stride);
         std::uint8_t filter = src[0];
         const std::uint8_t* fdata = src + 1;
-        std::uint8_t* cur = cur_row.data();
-        const std::uint8_t* prev = prev_row.data();
+        std::uint8_t* dst = bmp.pixels.data() + static_cast<std::size_t>(y) * static_cast<std::size_t>(width) * 4;
+        std::uint8_t* cur = direct_rgba8 ? dst : cur_row.data();
+        const std::uint8_t* prev = (direct_rgba8 && y > 0) ? (dst - stride) : prev_row.data();
 
         switch (filter) {
             case 0:
                 std::memcpy(cur, fdata, stride);
                 break;
-            case 1:
-                for (std::size_t x = 0; x < bpp && x < stride; ++x) {
-                    cur[x] = fdata[x];
+            case 1: {
+                std::size_t x = 0;
+#if defined(__aarch64__) || defined(__ARM_NEON)
+                if (bpp == 4 && stride >= 16) {
+                    const uint8x16_t zero = vdupq_n_u8(0);
+                    uint8x16_t carry = zero;
+                    for (; x + 16 <= stride; x += 16) {
+                        uint8x16_t v = vaddq_u8(vld1q_u8(fdata + x), carry);
+                        v = vaddq_u8(v, vextq_u8(zero, v, 12));
+                        v = vaddq_u8(v, vextq_u8(zero, v, 8));
+                        vst1q_u8(cur + x, v);
+                        carry = vextq_u8(v, zero, 12);
+                    }
                 }
-                for (std::size_t x = bpp; x < stride; ++x) {
+#elif (defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__)
+                if (bpp == 4 && stride >= 16) {
+                    __m128i carry = _mm_setzero_si128();
+                    for (; x + 16 <= stride; x += 16) {
+                        __m128i v = _mm_add_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(fdata + x)), carry);
+                        v = _mm_add_epi8(v, _mm_slli_si128(v, 4));
+                        v = _mm_add_epi8(v, _mm_slli_si128(v, 8));
+                        _mm_storeu_si128(reinterpret_cast<__m128i*>(cur + x), v);
+                        carry = _mm_srli_si128(v, 12);
+                    }
+                }
+#endif
+                for (; x < bpp && x < stride; ++x) cur[x] = fdata[x];
+                for (; x < stride; ++x) {
                     cur[x] = static_cast<std::uint8_t>(fdata[x] + cur[x - bpp]);
                 }
                 break;
-            case 2:
-                for (std::size_t x = 0; x < stride; ++x) {
+            }
+            case 2: {
+                std::size_t x = 0;
+#if defined(__aarch64__) || defined(__ARM_NEON)
+                for (; x + 16 <= stride; x += 16) {
+                    vst1q_u8(cur + x, vaddq_u8(vld1q_u8(fdata + x), vld1q_u8(prev + x)));
+                }
+#elif (defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__)
+                for (; x + 16 <= stride; x += 16) {
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(cur + x),
+                        _mm_add_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(fdata + x)),
+                                     _mm_loadu_si128(reinterpret_cast<const __m128i*>(prev + x))));
+                }
+#endif
+                for (; x < stride; ++x) {
                     cur[x] = static_cast<std::uint8_t>(fdata[x] + prev[x]);
                 }
                 break;
-            case 3:
-                for (std::size_t x = 0; x < bpp && x < stride; ++x) {
+            }
+            case 3: {
+                std::size_t x = 0;
+                for (; x < bpp && x < stride; ++x) {
                     cur[x] = static_cast<std::uint8_t>(fdata[x] + (prev[x] >> 1));
                 }
-                for (std::size_t x = bpp; x < stride; ++x) {
+#if defined(__aarch64__) || defined(__ARM_NEON)
+                if (bpp == 4 && x == 4 && stride >= 8) {
+                    std::uint32_t a32 = 0;
+                    std::memcpy(&a32, cur, 4);
+                    uint8x8_t a = vreinterpret_u8_u32(vdup_n_u32(a32));
+                    for (; x + 4 <= stride; x += 4) {
+                        std::uint32_t f32 = 0, b32 = 0;
+                        std::memcpy(&f32, fdata + x, 4);
+                        std::memcpy(&b32, prev + x, 4);
+                        const uint8x8_t f = vreinterpret_u8_u32(vdup_n_u32(f32));
+                        const uint8x8_t b = vreinterpret_u8_u32(vdup_n_u32(b32));
+                        a = vadd_u8(f, vhadd_u8(a, b));
+                        const std::uint32_t out32 = vget_lane_u32(vreinterpret_u32_u8(a), 0);
+                        std::memcpy(cur + x, &out32, 4);
+                    }
+                }
+#elif (defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__)
+                if (bpp == 4 && x == 4 && stride >= 8) {
+                    const __m128i k7F = _mm_set1_epi8(0x7F);
+                    std::uint32_t a32 = 0;
+                    std::memcpy(&a32, cur, 4);
+                    __m128i a = _mm_cvtsi32_si128(static_cast<int>(a32));
+                    for (; x + 4 <= stride; x += 4) {
+                        std::uint32_t f32 = 0, b32 = 0;
+                        std::memcpy(&f32, fdata + x, 4);
+                        std::memcpy(&b32, prev + x, 4);
+                        const __m128i f = _mm_cvtsi32_si128(static_cast<int>(f32));
+                        const __m128i b = _mm_cvtsi32_si128(static_cast<int>(b32));
+                        const __m128i avg = _mm_add_epi8(
+                            _mm_and_si128(a, b),
+                            _mm_and_si128(_mm_srli_epi16(_mm_xor_si128(a, b), 1), k7F));
+                        a = _mm_add_epi8(f, avg);
+                        const std::uint32_t out32 = static_cast<std::uint32_t>(_mm_cvtsi128_si32(a));
+                        std::memcpy(cur + x, &out32, 4);
+                    }
+                }
+#endif
+                for (; x < stride; ++x) {
                     cur[x] = static_cast<std::uint8_t>(fdata[x] + ((static_cast<int>(cur[x - bpp]) + static_cast<int>(prev[x])) >> 1));
                 }
                 break;
-            case 4:
-                for (std::size_t x = 0; x < bpp && x < stride; ++x) {
+            }
+            case 4: {
+                std::size_t x = 0;
+                for (; x < bpp && x < stride; ++x) {
                     cur[x] = static_cast<std::uint8_t>(fdata[x] + prev[x]);
                 }
-                for (std::size_t x = bpp; x < stride; ++x) {
+#if defined(__aarch64__) || defined(__ARM_NEON)
+                if (bpp == 4 && x == 4 && stride >= 8) {
+                    std::uint32_t a32 = 0, c32 = 0;
+                    std::memcpy(&a32, cur, 4);
+                    std::memcpy(&c32, prev, 4);
+                    uint8x8_t a8 = vreinterpret_u8_u32(vdup_n_u32(a32));
+                    uint8x8_t c8 = vreinterpret_u8_u32(vdup_n_u32(c32));
+                    for (; x + 4 <= stride; x += 4) {
+                        std::uint32_t f32 = 0, b32 = 0;
+                        std::memcpy(&f32, fdata + x, 4);
+                        std::memcpy(&b32, prev + x, 4);
+                        const uint8x8_t f8 = vreinterpret_u8_u32(vdup_n_u32(f32));
+                        const uint8x8_t b8 = vreinterpret_u8_u32(vdup_n_u32(b32));
+                        const int16x4_t a16 = vreinterpret_s16_u16(vget_low_u16(vmovl_u8(a8)));
+                        const int16x4_t b16 = vreinterpret_s16_u16(vget_low_u16(vmovl_u8(b8)));
+                        const int16x4_t c16 = vreinterpret_s16_u16(vget_low_u16(vmovl_u8(c8)));
+                        const int16x4_t da = vsub_s16(b16, c16);
+                        const int16x4_t db = vsub_s16(a16, c16);
+                        const int16x4_t pa = vabs_s16(da);
+                        const int16x4_t pb = vabs_s16(db);
+                        const int16x4_t pc = vabs_s16(vadd_s16(da, db));
+                        const uint16x4_t use_a = vand_u16(vcle_s16(pa, pb), vcle_s16(pa, pc));
+                        const uint16x4_t use_b = vcle_s16(pb, pc);
+                        const int16x4_t pred16 = vbsl_s16(use_a, a16, vbsl_s16(use_b, b16, c16));
+                        const uint8x8_t pred8 = vmovn_u16(vcombine_u16(vreinterpret_u16_s16(pred16), vreinterpret_u16_s16(pred16)));
+                        a8 = vadd_u8(f8, pred8);
+                        c8 = b8;
+                        const std::uint32_t out32 = vget_lane_u32(vreinterpret_u32_u8(a8), 0);
+                        std::memcpy(cur + x, &out32, 4);
+                    }
+                }
+#elif (defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__)
+                if (bpp == 4 && x == 4 && stride >= 8) {
+                    const __m128i zero = _mm_setzero_si128();
+                    std::uint32_t a32 = 0, c32 = 0;
+                    std::memcpy(&a32, cur, 4);
+                    std::memcpy(&c32, prev, 4);
+                    __m128i a8 = _mm_cvtsi32_si128(static_cast<int>(a32));
+                    __m128i c8 = _mm_cvtsi32_si128(static_cast<int>(c32));
+                    for (; x + 4 <= stride; x += 4) {
+                        std::uint32_t f32 = 0, b32 = 0;
+                        std::memcpy(&f32, fdata + x, 4);
+                        std::memcpy(&b32, prev + x, 4);
+                        const __m128i f8 = _mm_cvtsi32_si128(static_cast<int>(f32));
+                        const __m128i b8 = _mm_cvtsi32_si128(static_cast<int>(b32));
+                        const __m128i a16 = _mm_unpacklo_epi8(a8, zero);
+                        const __m128i b16 = _mm_unpacklo_epi8(b8, zero);
+                        const __m128i c16 = _mm_unpacklo_epi8(c8, zero);
+                        const __m128i da = _mm_sub_epi16(b16, c16);
+                        const __m128i db = _mm_sub_epi16(a16, c16);
+                        const __m128i pa = _mm_abs_epi16(da);
+                        const __m128i pb = _mm_abs_epi16(db);
+                        const __m128i pc = _mm_abs_epi16(_mm_add_epi16(da, db));
+                        const __m128i not_a = _mm_or_si128(_mm_cmpgt_epi16(pa, pb), _mm_cmpgt_epi16(pa, pc));
+                        const __m128i not_b = _mm_cmpgt_epi16(pb, pc);
+                        const __m128i bc = _mm_or_si128(_mm_andnot_si128(not_b, b16), _mm_and_si128(not_b, c16));
+                        const __m128i pred16 = _mm_or_si128(_mm_andnot_si128(not_a, a16), _mm_and_si128(not_a, bc));
+                        a8 = _mm_add_epi8(f8, _mm_packus_epi16(pred16, pred16));
+                        c8 = b8;
+                        const std::uint32_t out32 = static_cast<std::uint32_t>(_mm_cvtsi128_si32(a8));
+                        std::memcpy(cur + x, &out32, 4);
+                    }
+                }
+#endif
+                for (; x < stride; ++x) {
                     cur[x] = static_cast<std::uint8_t>(fdata[x] + paeth_predictor(cur[x - bpp], prev[x], prev[x - bpp]));
                 }
                 break;
+            }
             default:
                 return std::nullopt;
         }
 
-        std::uint8_t* dst = bmp.pixels.data() + static_cast<std::size_t>(y) * static_cast<std::size_t>(width) * 4;
-        if (bit_depth == 8 && color_type == 6) {
-            std::memcpy(dst, cur, static_cast<std::size_t>(width) * 4);
+        if (direct_rgba8) {
+            // Already decoded directly into bmp.pixels!
         } else if (bit_depth == 8 && color_type == 2 && trns.size() != 6) {
-            for (int x = 0; x < width; ++x) {
+            int x = 0;
+#if defined(__aarch64__) || defined(__ARM_NEON)
+            const uint8x16_t alpha255 = vdupq_n_u8(255);
+            for (; x + 16 <= width; x += 16) {
+                const uint8x16x3_t rgb = vld3q_u8(cur + static_cast<std::size_t>(x) * 3);
+                const uint8x16x4_t rgba = {{rgb.val[0], rgb.val[1], rgb.val[2], alpha255}};
+                vst4q_u8(dst + static_cast<std::size_t>(x) * 4, rgba);
+            }
+#endif
+            for (; x < width; ++x) {
                 std::size_t si = static_cast<std::size_t>(x) * 3;
                 std::size_t di = static_cast<std::size_t>(x) * 4;
                 dst[di + 0] = cur[si + 0];
@@ -326,7 +479,7 @@ std::optional<RgbaBitmap> decode_png(std::span<const std::uint8_t> bytes) {
                 dst[x * 4 + 3] = a;
             }
         }
-        std::swap(cur_row, prev_row);
+        if (!direct_rgba8) std::swap(cur_row, prev_row);
     }
     return bmp;
 }
@@ -365,7 +518,19 @@ std::vector<std::uint8_t> encode_png(const RgbaBitmap& bmp) {
         for (std::size_t x = 0; x < prefix; ++x) {
             dst_raw[x] = row[x];
         }
-        for (std::size_t x = prefix; x < row_bytes; ++x) {
+        std::size_t x = prefix;
+#if defined(__aarch64__) || defined(__ARM_NEON)
+        for (; x + 16 <= row_bytes; x += 16) {
+            vst1q_u8(dst_raw + x, vsubq_u8(vld1q_u8(row + x), vld1q_u8(row + x - 4)));
+        }
+#elif (defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__)
+        for (; x + 16 <= row_bytes; x += 16) {
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst_raw + x),
+                _mm_sub_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(row + x)),
+                             _mm_loadu_si128(reinterpret_cast<const __m128i*>(row + x - 4))));
+        }
+#endif
+        for (; x < row_bytes; ++x) {
             dst_raw[x] = static_cast<std::uint8_t>(row[x] - row[x - 4]);
         }
         dst_raw += row_bytes;
@@ -2016,6 +2181,13 @@ public:
 
     [[nodiscard]] inline std::uint64_t peek() const noexcept { return buf_; }
     [[nodiscard]] inline int bits_avail() const noexcept { return cnt_; }
+    [[nodiscard]] inline std::size_t bytes_left() const noexcept { return size_ - pos_; }
+    [[nodiscard]] inline const std::uint8_t* raw_ptr() const noexcept { return data_ + pos_; }
+    inline void sync_state(std::uint64_t buf, int cnt, const std::uint8_t* p) noexcept {
+        buf_ = buf;
+        cnt_ = cnt;
+        pos_ = static_cast<std::size_t>(p - data_);
+    }
     inline void consume(int n) noexcept {
         buf_ >>= n;
         cnt_ -= n;
@@ -2306,7 +2478,78 @@ std::optional<RgbaBitmap> decode_static_webp(std::span<const std::uint8_t> bytes
             };
 
             std::size_t idx = 0;
+            const bool a_single = h_a->single_symbol;
+            const std::uint32_t a_const_shifted = static_cast<std::uint32_t>(h_a->single_val) << 24;
+            const bool r_single = h_r->single_symbol;
+            const std::uint32_t r_const_shifted = static_cast<std::uint32_t>(h_r->single_val) << 16;
+            const bool b_single = h_b->single_symbol;
+            const std::uint32_t b_const = static_cast<std::uint32_t>(h_b->single_val);
+            const std::uint32_t* const lut_g = h_g->fast_lut.data();
+            const std::uint32_t* const lut_r = h_r->fast_lut.data();
+            const std::uint32_t* const lut_b = h_b->fast_lut.data();
+            const std::uint32_t* const lut_a = h_a->fast_lut.data();
+            const std::uint32_t cc_shift = cc_bits > 0 ? static_cast<std::uint32_t>(32 - cc_bits) : 0u;
+            std::uint32_t* const argb_p = argb.data();
+
             while (idx < num_px) {
+                // Register-resident unchecked fast path for literal pixels when >= 16 raw bytes remain
+                // and all 4 channel symbols hit the 10-bit LUT (single 64-bit refill/pixel, zero std::optional!)
+                if (!h_g->single_symbol && br.bytes_left() >= 16) {
+                    const std::uint8_t* p = br.raw_ptr();
+                    const std::uint8_t* const safe_end = p + (br.bytes_left() - 16);
+                    std::uint64_t bbuf = br.peek();
+                    int bcnt = br.bits_avail();
+                    while (idx < num_px && p < safe_end) {
+                        if (bcnt < 40) {
+                            std::uint64_t w = 0;
+                            std::memcpy(&w, p, 8);
+                            const int fb = (64 - bcnt) >> 3;
+                            bbuf |= (w << bcnt);
+                            p += fb;
+                            bcnt += fb << 3;
+                        }
+                        const std::uint32_t eg = lut_g[bbuf & Vp8lPrefixCode::kFastMask];
+                        const int lg = static_cast<int>(eg >> 16);
+                        const std::uint32_t gsym = eg & 0xFFFFu;
+                        if (lg == 0 || gsym >= 256u) break;
+                        const std::uint64_t b1 = bbuf >> lg;
+                        std::uint32_t r_sh = r_const_shifted;
+                        int lr = 0;
+                        if (!r_single) {
+                            const std::uint32_t er = lut_r[b1 & Vp8lPrefixCode::kFastMask];
+                            lr = static_cast<int>(er >> 16);
+                            if (lr == 0) break;
+                            r_sh = (er & 0xFFFFu) << 16;
+                        }
+                        const std::uint64_t b2 = b1 >> lr;
+                        std::uint32_t b_val = b_const;
+                        int lb = 0;
+                        if (!b_single) {
+                            const std::uint32_t eb = lut_b[b2 & Vp8lPrefixCode::kFastMask];
+                            lb = static_cast<int>(eb >> 16);
+                            if (lb == 0) break;
+                            b_val = eb & 0xFFFFu;
+                        }
+                        const std::uint64_t b3 = b2 >> lb;
+                        std::uint32_t a_sh = a_const_shifted;
+                        int la = 0;
+                        if (!a_single) {
+                            const std::uint32_t ea = lut_a[b3 & Vp8lPrefixCode::kFastMask];
+                            la = static_cast<int>(ea >> 16);
+                            if (la == 0) break;
+                            a_sh = (ea & 0xFFFFu) << 24;
+                        }
+                        bbuf = b3 >> la;
+                        bcnt -= (lg + lr + lb + la);
+                        const std::uint32_t px = a_sh | r_sh | (gsym << 8) | b_val;
+                        argb_p[idx++] = px;
+                        if (cc_bits > 0) {
+                            color_cache[(0x1e35a7bdu * px) >> cc_shift] = px;
+                        }
+                    }
+                    br.sync_state(bbuf, bcnt, p);
+                    if (idx >= num_px) break;
+                }
                 auto gsym = h_g->read_sym(br);
                 if (!gsym) return std::nullopt;
                 if (*gsym < 256) {
@@ -2318,7 +2561,7 @@ std::optional<RgbaBitmap> decode_static_webp(std::span<const std::uint8_t> bytes
                                        (static_cast<std::uint32_t>(*r) << 16) |
                                        (static_cast<std::uint32_t>(*gsym) << 8) |
                                        static_cast<std::uint32_t>(*b);
-                    argb[idx++] = px;
+                    argb_p[idx++] = px;
                     insert_cc(px);
                 } else if (*gsym < 280) {
                     auto len = decode_prefix_len_or_dist(*gsym - 256);
@@ -2378,6 +2621,17 @@ std::optional<RgbaBitmap> decode_static_webp(std::span<const std::uint8_t> bytes
                 }
                 uint8x16x4_t rgba{{r, g, b, a}};
                 vst4q_u8(bmp.pixels.data() + i * 4, rgba);
+            }
+#elif (defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__)
+            const __m128i bgra_to_rgba = _mm_setr_epi8(2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15);
+            const __m128i green_dup = _mm_setr_epi8(1, -1, 1, -1, 5, -1, 5, -1, 9, -1, 9, -1, 13, -1, 13, -1);
+            for (; i + 4 <= num_px; i += 4) {
+                __m128i px = _mm_loadu_si128(reinterpret_cast<const __m128i*>(argb.data() + i));
+                px = _mm_shuffle_epi8(px, bgra_to_rgba);
+                if (subtract_green) {
+                    px = _mm_add_epi8(px, _mm_shuffle_epi8(px, green_dup));
+                }
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(bmp.pixels.data() + i * 4), px);
             }
 #endif
             for (; i < num_px; ++i) {

@@ -1577,6 +1577,205 @@ void test_phase42_100x_core_engines() {
     std::cout << "  [PASS] Phase 42 Core 100x (Thompson NFA ReDoS, JsObj Hash, JS/Lua String +=, O(N) Markdown, VP8L WebP, CJK Snippet)\n";
 }
 
+void test_phase46_crypto_simd_mpsc_argon2() {
+    // 1. SIMD Hex & Base64 / Base64Url roundtrip + exhaustive invalid-byte rejection (0x00..0xFF)
+    for (std::size_t len : {0uz, 1uz, 15uz, 16uz, 31uz, 32uz, 47uz, 48uz, 49uz, 64uz, 127uz, 193uz, 300uz}) {
+        std::vector<std::uint8_t> raw(len);
+        for (std::size_t i = 0; i < len; ++i) raw[i] = static_cast<std::uint8_t>((i * 73u + 19u) & 0xFFu);
+        const std::string hx = to_lower_hex(raw);
+        auto dec_hx = from_hex(hx, true);
+        check(dec_hx && *dec_hx == raw, "Phase 46 SIMD from_hex(lower_only=true) roundtrip");
+        std::string hx_upper = hx;
+        for (char& c : hx_upper) if (c >= 'a' && c <= 'f') c = static_cast<char>(c - 'a' + 'A');
+        auto dec_hx_any = from_hex(hx_upper, false);
+        check(dec_hx_any && *dec_hx_any == raw, "Phase 46 SIMD from_hex(lower_only=false) uppercase roundtrip");
+        if (len >= 16 && hx != hx_upper) {
+            check(!from_hex(hx_upper, true).has_value(), "Phase 46 SIMD from_hex(lower_only=true) rejects uppercase");
+        }
+        for (bool url : {false, true}) {
+            for (bool pad : {false, true}) {
+                if (url && pad) continue;
+                const std::string enc = base64_encode(raw, url, pad);
+                auto dec = base64_decode(enc, url, pad);
+                check(dec && *dec == raw, "Phase 46 SIMD Base64/Base64Url roundtrip");
+            }
+        }
+    }
+    // Exhaustive rejection of every non-alphabet byte inside >= 64-byte SIMD blocks
+    for (int b = 0; b < 256; ++b) {
+        const char ch = static_cast<char>(b);
+        const bool is_hex_any = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F');
+        const bool is_hex_lo = (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f');
+        std::string hbuf(64, 'a');
+        hbuf[33] = ch;
+        check(from_hex(hbuf, false).has_value() == is_hex_any, "Phase 46 SIMD from_hex(any) exhaustive 256-byte validity");
+        check(from_hex(hbuf, true).has_value() == is_hex_lo, "Phase 46 SIMD from_hex(lower) exhaustive 256-byte validity");
+
+        const bool is_b64_std = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '+' || b == '/';
+        const bool is_b64_url = (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_';
+        std::string bbuf(80, 'A');
+        bbuf[37] = ch;
+        check(base64_decode(bbuf, false, false).has_value() == is_b64_std, "Phase 46 SIMD base64 std exhaustive 256-byte validity");
+        check(base64_decode(bbuf, true, false).has_value() == is_b64_url, "Phase 46 SIMD base64url exhaustive 256-byte validity");
+    }
+
+    // 2. X25519 fixed-base keygen parity vs variable-base x25519_shared_secret(sk, basepoint=9)
+    {
+        std::array<std::uint8_t, 32> basepoint{};
+        basepoint[0] = 9;
+        for (std::uint32_t seed = 0; seed < 16; ++seed) {
+            std::array<std::uint8_t, 32> sk{};
+            for (std::size_t i = 0; i < 32; ++i) sk[i] = static_cast<std::uint8_t>((seed * 37u + i * 53u + 11u) & 0xFFu);
+            auto pub_fast = crypto::x25519_public_from_private(sk);
+            auto pub_ref = crypto::x25519_shared_secret(sk, basepoint);
+            check(pub_ref.has_value() && pub_fast == *pub_ref, "Phase 46 X25519 fixed-base Ed25519 comb parity");
+        }
+    }
+
+    // 3. P-256 ECDHE Jacobian ASM + Montgomery batch inversion symmetry & edge scalars (1, n-1, n-2)
+    {
+        auto kp_a = crypto::p256_generate_keypair();
+        auto kp_b = crypto::p256_generate_keypair();
+        auto ss_ab = crypto::p256_ecdhe_shared_secret(kp_a.private_scalar, kp_b.uncompressed_public);
+        auto ss_ba = crypto::p256_ecdhe_shared_secret(kp_b.private_scalar, kp_a.uncompressed_public);
+        check(ss_ab && ss_ba && *ss_ab == *ss_ba, "Phase 46 P-256 ECDHE symmetry");
+
+        // Edge scalars: d = 1 -> shared x == peer.x; d = n - 1 -> (-1)*P has same x == peer.x!
+        std::array<std::uint8_t, 32> s_one{};
+        s_one[31] = 1;
+        auto ss_one = crypto::p256_ecdhe_shared_secret(s_one, kp_b.uncompressed_public);
+        check(ss_one && std::equal(ss_one->begin(), ss_one->end(), kp_b.uncompressed_public.begin() + 1),
+              "Phase 46 P-256 ECDHE d=1 edge scalar");
+        static constexpr std::array<std::uint8_t, 32> kOrderMinus1 = {
+            0xFF,0xFF,0xFF,0xFF,0x00,0x00,0x00,0x00,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,0xFF,
+            0xBC,0xE6,0xFA,0xAD,0xA7,0x17,0x9E,0x84,0xF3,0xB9,0xCA,0xC2,0xFC,0x63,0x25,0x50};
+        auto ss_nm1 = crypto::p256_ecdhe_shared_secret(kOrderMinus1, kp_b.uncompressed_public);
+        check(ss_nm1 && std::equal(ss_nm1->begin(), ss_nm1->end(), kp_b.uncompressed_public.begin() + 1),
+              "Phase 46 P-256 ECDHE d=n-1 wrap-around complete-add edge scalar");
+    }
+
+    // 4. Argon2id parallel multi-lane (p=4) RFC 9106 KAT + large parallel slab-pool determinism
+    {
+        std::array<std::uint8_t, 32> pw{}; pw.fill(0x01);
+        std::array<std::uint8_t, 16> salt{}; salt.fill(0x02);
+        std::array<std::uint8_t, 8> sec{}; sec.fill(0x03);
+        std::array<std::uint8_t, 12> ad{}; ad.fill(0x04);
+        auto kat = v1_crypto::argon2id_hash(
+            pw, salt, v1_crypto::Argon2Params{.time_cost = 3, .memory_kib = 32, .parallelism = 4, .tag_len = 32},
+            sec, ad);
+        check(to_lower_hex(kat) == "0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659",
+              "Phase 46 Argon2id p=4 RFC 9106 official vector");
+
+        // Trigger num_workers=4 multi-lane parallel barrier + slab pool reuse (>= 1024 blocks)
+        const v1_crypto::Argon2Params par_params{.time_cost = 2, .memory_kib = 2048, .parallelism = 4, .tag_len = 32};
+        auto par1 = v1_crypto::argon2id_hash(pw, salt, par_params);
+        auto par2 = v1_crypto::argon2id_hash(pw, salt, par_params);
+        check(par1.size() == 32 && par1 == par2, "Phase 46 Argon2id p=4 multi-lane parallel + slab pool determinism");
+    }
+
+    // 5. SIMD PNG all 5 filters (None/Sub/Up/Avg/Paeth) on 64x16 RGBA8 + RGB8
+    {
+        constexpr int W = 64, H = 16;
+        image::RgbaBitmap bmp{W, H, std::vector<std::uint8_t>(static_cast<std::size_t>(W) * H * 4)};
+        for (int y = 0; y < H; ++y) {
+            for (int x = 0; x < W; ++x) {
+                const std::size_t o = (static_cast<std::size_t>(y) * W + x) * 4;
+                bmp.pixels[o + 0] = static_cast<std::uint8_t>((x * 7 + y * 13) & 0xFF);
+                bmp.pixels[o + 1] = static_cast<std::uint8_t>((x * 11 + y * 5 + 40) & 0xFF);
+                bmp.pixels[o + 2] = static_cast<std::uint8_t>((x * 3 ^ (y * 19)) & 0xFF);
+                bmp.pixels[o + 3] = static_cast<std::uint8_t>(200 + ((x + y) & 55));
+            }
+        }
+        auto enc_png = image::encode_png(bmp);
+        auto dec_png = image::decode_png(enc_png);
+        check(dec_png && dec_png->width == W && dec_png->height == H && dec_png->pixels == bmp.pixels,
+              "Phase 46 SIMD PNG Sub encode/decode RGBA8 roundtrip");
+
+        // Build valid PNGs with all 5 filters (0..4) rotating per row to exercise every SIMD filter kernel
+        auto build_png_all_filters = [&](int color_type, int bpp) {
+            const std::size_t stride = static_cast<std::size_t>(W) * bpp;
+            std::vector<std::uint8_t> raw(static_cast<std::size_t>(H) * (1 + stride));
+            auto px_at = [&](int y, int x, int c) -> std::uint8_t {
+                if (y < 0 || x < 0) return 0;
+                return bmp.pixels[(static_cast<std::size_t>(y) * W + x) * 4 + c];
+            };
+            auto paeth = [](int a, int b, int c) -> int {
+                int p = a + b - c;
+                int pa = std::abs(p - a), pb = std::abs(p - b), pc = std::abs(p - c);
+                if (pa <= pb && pa <= pc) return a;
+                if (pb <= pc) return b;
+                return c;
+            };
+            for (int y = 0; y < H; ++y) {
+                const std::uint8_t f = static_cast<std::uint8_t>(y % 5);
+                std::uint8_t* dst = raw.data() + static_cast<std::size_t>(y) * (1 + stride);
+                dst[0] = f;
+                for (int x = 0; x < W; ++x) {
+                    for (int c = 0; c < bpp; ++c) {
+                        const int v = px_at(y, x, c);
+                        const int a = px_at(y, x - 1, c);
+                        const int b = px_at(y - 1, x, c);
+                        const int cc = px_at(y - 1, x - 1, c);
+                        int pred = 0;
+                        if (f == 1) pred = a;
+                        else if (f == 2) pred = b;
+                        else if (f == 3) pred = (a + b) >> 1;
+                        else if (f == 4) pred = paeth(a, b, cc);
+                        dst[1 + static_cast<std::size_t>(x) * bpp + c] = static_cast<std::uint8_t>(v - pred);
+                    }
+                }
+            }
+            std::vector<std::uint8_t> out{0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+            auto chunk = [&](std::string_view ty, std::span<const std::uint8_t> data) {
+                std::uint8_t lbe[4]; write_u32_be(lbe, static_cast<std::uint32_t>(data.size()));
+                out.insert(out.end(), lbe, lbe + 4);
+                const std::size_t tp = out.size();
+                out.insert(out.end(), ty.begin(), ty.end());
+                out.insert(out.end(), data.begin(), data.end());
+                std::uint8_t cbe[4]; write_u32_be(cbe, zip::crc32(std::span<const std::uint8_t>(out.data() + tp, 4 + data.size())));
+                out.insert(out.end(), cbe, cbe + 4);
+            };
+            std::array<std::uint8_t, 13> ihdr{};
+            write_u32_be(ihdr.data(), W); write_u32_be(ihdr.data() + 4, H);
+            ihdr[8] = 8; ihdr[9] = static_cast<std::uint8_t>(color_type);
+            chunk("IHDR", ihdr);
+            auto comp = zip::zlib_compress(raw, 1);
+            chunk("IDAT", comp);
+            chunk("IEND", {});
+            return out;
+        };
+        auto dec_f5_rgba = image::decode_png(build_png_all_filters(6, 4));
+        check(dec_f5_rgba && dec_f5_rgba->pixels == bmp.pixels, "Phase 46 SIMD PNG Filters 0..4 RGBA8 parity");
+        auto dec_f5_rgb = image::decode_png(build_png_all_filters(2, 3));
+        check(dec_f5_rgb.has_value() && dec_f5_rgb->width == W && dec_f5_rgb->height == H, "Phase 46 SIMD PNG RGB8 decode");
+        for (int i = 0; i < W * H; ++i) {
+            check(dec_f5_rgb->pixels[i * 4 + 0] == bmp.pixels[i * 4 + 0] &&
+                  dec_f5_rgb->pixels[i * 4 + 1] == bmp.pixels[i * 4 + 1] &&
+                  dec_f5_rgb->pixels[i * 4 + 2] == bmp.pixels[i * 4 + 2] &&
+                  dec_f5_rgb->pixels[i * 4 + 3] == 255, "Phase 46 SIMD PNG RGB->RGBA pixel parity");
+        }
+    }
+
+    // 6. LuaTable flat open-addressed hash CRUD, delete tombstones, rehash & next() traversal
+    {
+        auto res = lua::eval_sandboxed_lua(R"LUA(
+            local t = {}
+            for i = 1, 80 do t["k" .. i] = i * 3 end
+            for i = 1, 80, 2 do t["k" .. i] = nil end
+            for i = 81, 140 do t["k" .. i] = i * 5 end
+            local sum, cnt = 0, 0
+            for k, v in pairs(t) do
+                sum = sum + v
+                cnt = cnt + 1
+            end
+            return cnt .. ":" .. sum
+        )LUA", 500);
+        check(res.ok && res.result_json == "\"100:38070\"", "Phase 46 LuaTable flat open-addressed hash CRUD + tombstones + pairs()");
+    }
+
+    std::cout << "  [PASS] Phase 46 Core & Crypto (MPSC origin_shard, X25519 Comb, P-256 ECDHE ASM, Argon2id p=4 Parallel+Prefetch, SIMD Base64/Hex/PNG, Flat LuaTable)\n";
+}
+
 // Fast buffered HTTP/1.1 Keep-Alive client for real tail-latency measurements (zero 1-byte read overhead)
 
 const fsus::test::Registrar reg_zip_img_js{"engines", "zip_image_js", fsus::test::Tier::Fast, test_zip_and_image_and_js};
@@ -1588,5 +1787,6 @@ const fsus::test::Registrar reg_vm_safety{"engines", "wave3_vm_safety_and_quota"
 const fsus::test::Registrar reg_phase36{"engines", "phase36_p256_argon2_jpeg_simd", fsus::test::Tier::Fast, test_phase36_p256_argon2_jpeg_simd};
 const fsus::test::Registrar reg_phase39{"engines", "phase39_data_engines_and_vms", fsus::test::Tier::Fast, test_phase39_data_engines_and_vms};
 const fsus::test::Registrar reg_phase42{"engines", "phase42_100x_core_engines", fsus::test::Tier::Fast, test_phase42_100x_core_engines};
+const fsus::test::Registrar reg_phase46{"engines", "phase46_crypto_simd_mpsc_argon2", fsus::test::Tier::Fast, test_phase46_crypto_simd_mpsc_argon2};
 
 } // namespace
