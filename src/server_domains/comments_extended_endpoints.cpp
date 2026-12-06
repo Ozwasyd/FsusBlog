@@ -154,22 +154,83 @@ struct ApprovedReplyItem {
     return recipients_to_notify;
 }
 
-static std::string sibling_side_sql(bool has_parent, bool before) {
-    return std::format(R"SQL(
-        SELECT c.id, c.parent_id, c.root_id, c.reply_to_id, c.depth, c.moderation_status, c.deleted,
-               c.body, c.author_mode, c.display_name, c.display_language, COALESCE(c.scope_label, ''),
-               c.created_at, c.edited_at IS NOT NULL, false,
-               (SELECT COUNT(*)::int FROM public.comment ch
-                 WHERE ch.article_id = c.article_id AND ch.parent_id = c.id AND ch.moderation_status = 1 AND NOT ch.deleted),
-               COALESCE(c.author_badge, '')
-        FROM public.comment c
-        WHERE c.article_id = $1 AND {} AND {} AND c.moderation_status = 1 AND NOT c.deleted
-          AND NOT EXISTS (SELECT 1 FROM public.comment_blocked_region br
-                          WHERE br.article_id = c.article_id AND br.comment_id = c.id)
-        ORDER BY c.id {} LIMIT {}
-    )SQL", has_parent ? "c.parent_id = $5" : "c.parent_id IS NULL",
-           before ? "c.id < $2" : "c.id > $2", before ? "DESC" : "ASC", before ? "$3" : "$4");
-}
+// Compile-time static SQL variants for CommentContext sibling window (stable pointer -> L0 prepared-cache hit!).
+static constexpr std::string_view kCommentSiblingsSql[2] = {
+    // [0] has_parent == false (root comments)
+    R"SQL(
+        WITH prev_side AS (
+            SELECT c.id, c.parent_id, c.root_id, c.reply_to_id, c.depth, c.moderation_status, c.deleted,
+                   c.body, c.author_mode, c.display_name, c.display_language, COALESCE(c.scope_label, ''),
+                   c.created_at, c.edited_at IS NOT NULL, false,
+                   (SELECT COUNT(*)::int FROM public.comment ch
+                     WHERE ch.article_id = c.article_id AND ch.parent_id = c.id AND ch.moderation_status = 1 AND NOT ch.deleted),
+                   COALESCE(c.author_badge, '')
+            FROM public.comment c
+            WHERE c.article_id = $1 AND c.parent_id IS NULL AND c.id < $2 AND c.moderation_status = 1 AND NOT c.deleted
+              AND NOT EXISTS (SELECT 1 FROM public.comment_blocked_region br
+                              WHERE br.article_id = c.article_id AND br.comment_id = c.id)
+            ORDER BY c.id DESC LIMIT $3
+        ),
+             next_side AS (
+            SELECT c.id, c.parent_id, c.root_id, c.reply_to_id, c.depth, c.moderation_status, c.deleted,
+                   c.body, c.author_mode, c.display_name, c.display_language, COALESCE(c.scope_label, ''),
+                   c.created_at, c.edited_at IS NOT NULL, false,
+                   (SELECT COUNT(*)::int FROM public.comment ch
+                     WHERE ch.article_id = c.article_id AND ch.parent_id = c.id AND ch.moderation_status = 1 AND NOT ch.deleted),
+                   COALESCE(c.author_badge, '')
+            FROM public.comment c
+            WHERE c.article_id = $1 AND c.parent_id IS NULL AND c.id > $2 AND c.moderation_status = 1 AND NOT c.deleted
+              AND NOT EXISTS (SELECT 1 FROM public.comment_blocked_region br
+                              WHERE br.article_id = c.article_id AND br.comment_id = c.id)
+            ORDER BY c.id ASC LIMIT $4
+        )
+        SELECT * FROM (
+            SELECT nodes.*, true AS before_target FROM prev_side nodes
+            UNION ALL
+            SELECT nodes.*, false AS before_target FROM next_side nodes
+        ) siblings
+        ORDER BY before_target DESC,
+                 CASE WHEN before_target THEN id END DESC,
+                 CASE WHEN NOT before_target THEN id END ASC
+    )SQL",
+    // [1] has_parent == true (reply comments)
+    R"SQL(
+        WITH prev_side AS (
+            SELECT c.id, c.parent_id, c.root_id, c.reply_to_id, c.depth, c.moderation_status, c.deleted,
+                   c.body, c.author_mode, c.display_name, c.display_language, COALESCE(c.scope_label, ''),
+                   c.created_at, c.edited_at IS NOT NULL, false,
+                   (SELECT COUNT(*)::int FROM public.comment ch
+                     WHERE ch.article_id = c.article_id AND ch.parent_id = c.id AND ch.moderation_status = 1 AND NOT ch.deleted),
+                   COALESCE(c.author_badge, '')
+            FROM public.comment c
+            WHERE c.article_id = $1 AND c.parent_id = $5 AND c.id < $2 AND c.moderation_status = 1 AND NOT c.deleted
+              AND NOT EXISTS (SELECT 1 FROM public.comment_blocked_region br
+                              WHERE br.article_id = c.article_id AND br.comment_id = c.id)
+            ORDER BY c.id DESC LIMIT $3
+        ),
+             next_side AS (
+            SELECT c.id, c.parent_id, c.root_id, c.reply_to_id, c.depth, c.moderation_status, c.deleted,
+                   c.body, c.author_mode, c.display_name, c.display_language, COALESCE(c.scope_label, ''),
+                   c.created_at, c.edited_at IS NOT NULL, false,
+                   (SELECT COUNT(*)::int FROM public.comment ch
+                     WHERE ch.article_id = c.article_id AND ch.parent_id = c.id AND ch.moderation_status = 1 AND NOT ch.deleted),
+                   COALESCE(c.author_badge, '')
+            FROM public.comment c
+            WHERE c.article_id = $1 AND c.parent_id = $5 AND c.id > $2 AND c.moderation_status = 1 AND NOT c.deleted
+              AND NOT EXISTS (SELECT 1 FROM public.comment_blocked_region br
+                              WHERE br.article_id = c.article_id AND br.comment_id = c.id)
+            ORDER BY c.id ASC LIMIT $4
+        )
+        SELECT * FROM (
+            SELECT nodes.*, true AS before_target FROM prev_side nodes
+            UNION ALL
+            SELECT nodes.*, false AS before_target FROM next_side nodes
+        ) siblings
+        ORDER BY before_target DESC,
+                 CASE WHEN before_target THEN id END DESC,
+                 CASE WHEN NOT before_target THEN id END ASC
+    )SQL",
+};
 
 void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext& runtime) {
     using http::Method;
@@ -226,26 +287,14 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
             const auto& target = chain[chain.row_count() - 1];
             if (target[5].as_i16() != 1 || target[6].as_bool() || target[14].as_bool()) return {};
 
-            // Fetch both sides in one statement. Keep the parent predicate indexable for root and reply targets.
+            // Fetch both sides in one static prepared statement (zero std::format + L0 prepared-cache hit!).
             const bool has_parent = !target[1].is_null;
-            const auto sql = std::format(R"SQL(
-                WITH {} AS ({}),
-                     {} AS ({})
-                SELECT * FROM (
-                    SELECT nodes.*, true AS before_target FROM prev_side nodes
-                    UNION ALL
-                    SELECT nodes.*, false AS before_target FROM next_side nodes
-                ) siblings
-                ORDER BY before_target DESC,
-                         CASE WHEN before_target THEN id END DESC,
-                         CASE WHEN NOT before_target THEN id END ASC
-            )SQL", "prev_side", sibling_side_sql(has_parent, true), "next_side", sibling_side_sql(has_parent, false));
             const std::array sp{
                 pg::PgParam::i32(art_id), pg::PgParam::i64(*cid),
                 pg::PgParam::i32(half + 1), pg::PgParam::i32(window - half + 1),
                 has_parent ? pg::PgParam::i64(target[1].as_i64()) : pg::PgParam::null(pg::oid::Int8),
             };
-            auto siblings = conn.get().query(sql, std::span(sp).first(has_parent ? 5 : 4));
+            auto siblings = conn.get().query(kCommentSiblingsSql[has_parent ? 1u : 0u], std::span(sp).first(has_parent ? 5 : 4));
             return {std::move(chain), std::move(siblings)};
         }(); // Both results own their bytes; return the lease before decoding or encoding.
         if (rows.chain.empty()) {

@@ -505,7 +505,7 @@ void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeC
     router.add(Method::Get, "/integrity/v2/keys.json", [&runtime](const http::Request&) {
         auto conn = runtime.pool.acquire(pg::DbClass::PublicRead);
         auto rows = conn.get().query(
-            "SELECT key_id, version, algorithm, encode(spki_sha384, 'hex'), public_key, not_before, not_after, revoked_at, compromised_at "
+            "SELECT key_id, version, algorithm, spki_sha384, public_key, not_before, not_after, revoked_at, compromised_at "
             "FROM public.publication_proof_key ORDER BY key_id ASC");
         json::Array keys;
         for (const auto& r : rows.rows) {
@@ -513,7 +513,7 @@ void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeC
             k.emplace_back("keyId", r[0].as_str());
             k.emplace_back("version", static_cast<std::int64_t>(r[1].as_i32()));
             k.emplace_back("algorithm", r[2].as_str());
-            k.emplace_back("spkiSha384", r[3].as_str());
+            k.emplace_back("spkiSha384", to_lower_hex(r[3].as_bytes()));
             if (!r[4].is_null) {
                 auto pk_bytes = r[4].as_bytes();
                 k.emplace_back("publicKey", base64url_encode(pk_bytes));
@@ -534,18 +534,18 @@ void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeC
     router.add(Method::Get, "/integrity/v2/log/head.json", [&runtime](const http::Request&) {
         auto conn = runtime.pool.acquire(pg::DbClass::PublicRead);
         auto rows = conn.get().query(
-            "SELECT seq, encode(entry_sha384, 'hex'), origin, key_id, key_version, encode(key_sha384, 'hex'), "
-            "       attested_at, encode(signature, 'hex') FROM public.publication_transparency_head WHERE singleton");
+            "SELECT seq, entry_sha384, origin, key_id, key_version, key_sha384, "
+            "       attested_at, signature FROM public.publication_transparency_head WHERE singleton");
         if (rows.empty()) return http::Response::text("Not found.", 404);
         json::Object o;
         o.emplace_back("seq", rows[0][0].as_i64());
-        o.emplace_back("entrySha384", rows[0][1].as_str());
+        o.emplace_back("entrySha384", to_lower_hex(rows[0][1].as_bytes()));
         o.emplace_back("origin", rows[0][2].as_str());
         o.emplace_back("keyId", rows[0][3].as_str());
         o.emplace_back("keyVersion", static_cast<std::int64_t>(rows[0][4].as_i32()));
-        o.emplace_back("keySha384", rows[0][5].as_str());
+        o.emplace_back("keySha384", to_lower_hex(rows[0][5].as_bytes()));
         o.emplace_back("attestedAtUtc", format_iso8601_utc(rows[0][6].as_unix_ms()));
-        o.emplace_back("signatureHex", rows[0][7].as_str());
+        o.emplace_back("signatureHex", to_lower_hex(rows[0][7].as_bytes()));
         return json_ok(json::Value(std::move(o)), "public, max-age=30");
     }, {RatePolicy::Query});
 
@@ -557,7 +557,7 @@ void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeC
         auto rows = conn.get().query_args("SELECT r.id, r.revision, rr.enabled, rr.license_type, rr.copyright_holder, rr.copyright_year, "
             "       rr.rights_statement, rr.attribution_template, rr.copy_policy, rr.max_excerpt_chars, "
             "       rr.allow_code_copy, rr.show_public_badge, rr.proof_binding_enabled, "
-            "       encode(c.content_sha384, 'hex'), encode(c.policy_sha384, 'hex'), encode(pf.signature, 'hex') "
+            "       c.content_sha384, c.policy_sha384, pf.signature "
             "FROM public.article_publication_rights r "
             "JOIN public.article_revision_rights rr ON rr.article_id = r.article_id AND rr.revision = r.revision "
             "LEFT JOIN public.article_publication_canonical c ON c.publication_id = r.publication_id "
@@ -582,9 +582,9 @@ void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeC
         o.emplace_back("allowCodeCopy", r[10].as_bool());
         o.emplace_back("showPublicBadge", r[11].as_bool());
         o.emplace_back("proofBindingEnabled", r[12].as_bool());
-        if (!r[13].is_null) o.emplace_back("contentSha384", r[13].as_str());
-        if (!r[14].is_null) o.emplace_back("policySha384", r[14].as_str());
-        if (!r[15].is_null) o.emplace_back("signatureHex", r[15].as_str());
+        if (!r[13].is_null) o.emplace_back("contentSha384", to_lower_hex(r[13].as_bytes()));
+        if (!r[14].is_null) o.emplace_back("policySha384", to_lower_hex(r[14].as_bytes()));
+        if (!r[15].is_null) o.emplace_back("signatureHex", to_lower_hex(r[15].as_bytes()));
         return json_ok(json::Value(std::move(o)), "public, max-age=300");
     }, {RatePolicy::Query});
 
@@ -593,9 +593,9 @@ void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeC
         auto pub_id = parse_int<std::int64_t>(req.route_param("pub").value_or(""));
         if (art_id <= 0 || !pub_id || *pub_id <= 0) return http::Response::text("Not found.", 404);
         auto conn = runtime.pool.acquire(pg::DbClass::PublicRead);
-        auto rows = conn.get().query_args("SELECT c.revision, c.publication_no, c.published_at, encode(c.content_sha384, 'hex'), "
-            "       encode(c.policy_sha384, 'hex'), pf.key_id, encode(pf.signature, 'hex'), "
-            "       t.seq, encode(t.prev_sha384, 'hex'), encode(t.entry_sha384, 'hex') "
+        auto rows = conn.get().query_args("SELECT c.revision, c.publication_no, c.published_at, c.content_sha384, "
+            "       c.policy_sha384, pf.key_id, pf.signature, "
+            "       t.seq, t.prev_sha384, t.entry_sha384 "
             "FROM public.article_publication_canonical c "
             "JOIN public.article_publication_proof pf ON pf.publication_id = c.publication_id "
             "LEFT JOIN public.article_publication_transparency t ON t.publication_id = c.publication_id "
@@ -609,14 +609,14 @@ void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeC
         o.emplace_back("revision", r[0].as_i64());
         o.emplace_back("publicationNo", static_cast<std::int64_t>(r[1].as_i32()));
         o.emplace_back("publishedAtUtc", format_iso8601_utc(r[2].as_unix_ms()));
-        o.emplace_back("contentSha384", r[3].as_str());
-        o.emplace_back("policySha384", r[4].as_str());
+        o.emplace_back("contentSha384", to_lower_hex(r[3].as_bytes()));
+        o.emplace_back("policySha384", to_lower_hex(r[4].as_bytes()));
         o.emplace_back("keyId", r[5].as_str());
-        o.emplace_back("signatureHex", r[6].as_str());
+        o.emplace_back("signatureHex", to_lower_hex(r[6].as_bytes()));
         if (!r[7].is_null) {
             o.emplace_back("transparencySeq", r[7].as_i64());
-            o.emplace_back("prevSha384", r[8].as_str());
-            o.emplace_back("entrySha384", r[9].as_str());
+            o.emplace_back("prevSha384", to_lower_hex(r[8].as_bytes()));
+            o.emplace_back("entrySha384", to_lower_hex(r[9].as_bytes()));
         }
         return json_ok(json::Value(std::move(o)), "public, max-age=300");
     }, {RatePolicy::Query});
@@ -1120,8 +1120,8 @@ void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeC
                 "timeoutMs", std::int64_t{200}));
             std::vector<std::uint8_t> stdin_b(req_str.begin(), req_str.end());
 
-            std::string worker_exe = "build/bin/fsusblog-plugin-worker";
-            if (sys::stat_path(worker_exe).exists) {
+            std::string worker_exe = sys::resolve_sibling_executable("fsusblog-plugin-worker");
+            if (!worker_exe.empty()) {
                 sys::SandboxPolicy pol;
                 pol.deny_network = true;
                 pol.deny_host_files = true;

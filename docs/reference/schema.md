@@ -4,19 +4,19 @@
 > **Audience**: DBAs, backend engineers, and maintainers
 > **Authority**: Authoritative DDL lives in `sql/01-core.sql`, `sql/02-authoring.sql`, `sql/03-community.sql`, `sql/04-operations.sql`, `sql/05-v1-fusion.sql`, and `sql/optional/private-media-import-origin.sql`, embedded into `fsus.resources` via `tools/embed_resources.py` and verified read-only by `src/pg_storage/lease_and_schema.cpp`. SQL file coverage is enforced by `python3 tools/check-docs.py`.
 
-FsusBlogV3 targets **vanilla PostgreSQL 18** with **186 core + V1-Fusion tables** applied by `fsusblog-cli apply` (`sql/01..05`) plus **2 optional tables** in `sql/optional/` (**188 tables total** across 6 SQL files). All persistent cryptographic digest columns use **48-byte SHA-384** (`bytea(48)` / 96-char lowercase hex).
+FsusBlogV3 targets **vanilla PostgreSQL 18** with **187 core + V1-Fusion tables** applied by `fsusblog-cli apply` (`sql/01..05`) plus **2 optional tables** in `sql/optional/` (**189 tables total** across 6 SQL files). All persistent cryptographic digest columns use **48-byte SHA-384** (`bytea(48)` / 96-char lowercase hex).
 
 ## 1. SQL File Inventory
 
 | SQL File | Embedded Resource | Tables | Scope |
 | --- | --- | --- | --- |
-| `sql/01-core.sql` | `sql_01_core` | `57` | Schema marker, unified identity/Passkey/per-device ML-DSA-65 binding/MFA/Argon2id Recovery/Refresh/Admin Step-Up, articles, taxonomy, scheduling, rollback/trash, SHA-384 publication canonicals, ML-DSA-65 proofs & transparency log |
+| `sql/01-core.sql` | `sql_01_core` | `58` | Schema marker, fenced lease epoch (`instance_lease_state`), unified identity/Passkey/per-device ML-DSA-65 binding/MFA/Argon2id Recovery/Refresh/Admin Step-Up, articles, taxonomy, scheduling, rollback/trash, SHA-384 publication canonicals, ML-DSA-65 proofs & transparency log |
 | `sql/02-authoring.sql` | `sql_02_authoring` | `41` | Authoring workspace, recovery scope, recent opens, saved views, 8-type properties, author full-text search index, Canvas graph/history/links, private & public media (SHA-384), async document exports |
 | `sql/03-community.sql` | `sql_03_community` | `39` | Private inbox & admin queue, comments, moderation logs/claims/batches, author edit/delete/appeals (dual-control), reports, root PoW policy & consumed proofs, site subscriptions |
 | `sql/04-operations.sql` | `sql_04_operations` | `14` | Signed appearance activation (96-hex SHA-384), site page editor, runtime site config overrides, article read-proof totals/hourly/dwell, 30-day site traffic |
 | `sql/05-v1-fusion.sql` | `sql_05_v1_fusion` | `35` | Strictly additive V1-Fusion extensions: PQ ML-DSA-65 + SHA-384 mix-pool anonymous comments, content filters & ML-DSA-65 signed anti-spam models, regional legal moderation, WAF & 8-provider challenges, SHA-384/HMAC-SHA384/ML-DSA-65 audit, RUM/cluster/deployment fence, JS+Lua plugins, themes/fonts/customization, templates & pins |
 | `sql/optional/private-media-import-origin.sql` | `sql_opt_private_media_import_origin` | `2` | Optional offline/CLI private media import provenance (`private_media_import`, `article_revision_media_import` + `private_media.import_origin_id`) |
-| **Total** | **6 files** | **188** | **186 applied by `fsusblog-cli apply` + 2 optional** |
+| **Total** | **6 files** | **189** | **187 applied by `fsusblog-cli apply` + 2 optional** |
 
 ## 2. Read-Only Schema Admission Invariants
 
@@ -32,9 +32,9 @@ Every startup of `fsusblog-server` (and `fsusblog-cli verify`) executes `pg::ver
 
 ## 3. Complete Table Catalog by SQL File & Functional Domain
 
-### 3.1 `sql/01-core.sql` (57 Tables)
+### 3.1 `sql/01-core.sql` (58 Tables)
 
-- **Schema Marker (1)**: `v2_schema`
+- **Schema Marker & Lease Epoch (2)**: `v2_schema`, `instance_lease_state`
 - **Unified Identity, Passkey, Per-Device PQ Binding, Sessions & Refresh (12)**: `blog_user` (covering partial index `blog_user_auth_cover ON (id, generation) INCLUDE (name, role) WHERE enabled`), `login_ticket`, `passkey_subject`, `passkey_credential`, `site_passkey_name`, `passkey_device_pq_key`, `passkey_device_pq_enroll`, `admin_sign_in`, `user_session`, `passkey_challenge`, `site_session_refresh`, `site_session_refresh_tombstone`
 - **TOTP MFA & Recovery Key (7)**: `mfa_totp`, `mfa_recovery_code`, `mfa_setup`, `mfa_flow`, `site_recovery_key`, `site_recovery_flow`, `site_recovery_rebind`
 - **Admin Governance, Handle Rename & Step-Up (6)**: `admin_identity_audit`, `admin_step_up`, `admin_reader_governance_step_up`, `admin_reader_governance_audit`, `admin_handle_step_up`, `admin_handle_rename_audit`

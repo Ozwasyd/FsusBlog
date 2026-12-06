@@ -241,13 +241,43 @@ int cmd_inventory(std::span<const std::string_view> rest) {
         "JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
         "WHERE n.nspname = 'public' AND c.relkind = 'r' ORDER BY c.relname ASC");
     json::Array tables;
-    for (const auto& r : rows.rows) {
-        std::string tname = r[0].as_str();
-        if (with_counts) {
-            auto cnt = db.scalar(std::format("SELECT COUNT(*) FROM public.\"{}\"", tname));
-            tables.emplace_back(json::obj("table", tname, "rows", cnt ? cnt->as_i64() : 0));
-        } else {
-            tables.emplace_back(tname);
+    tables.reserve(rows.rows.size());
+    if (!with_counts) {
+        for (const auto& r : rows.rows) {
+            tables.emplace_back(r[0].as_str());
+        }
+    } else {
+        // Pipeline COUNT(*) queries in batches of 32 (187 serial RTTs -> 6 pipelined RTTs!).
+        constexpr std::size_t kBatchSize = 32;
+        std::vector<std::string> names;
+        names.reserve(rows.rows.size());
+        for (const auto& r : rows.rows) names.push_back(r[0].as_str());
+        std::vector<std::int64_t> counts(names.size(), 0);
+        std::vector<std::string> sql_buf;
+        std::vector<pg::PgPipelineItem> pipe;
+        sql_buf.reserve(kBatchSize);
+        pipe.reserve(kBatchSize);
+        for (std::size_t base = 0; base < names.size(); base += kBatchSize) {
+            const std::size_t end = std::min(base + kBatchSize, names.size());
+            sql_buf.clear();
+            pipe.clear();
+            for (std::size_t i = base; i < end; ++i) {
+                sql_buf.push_back(std::format("SELECT COUNT(*)::bigint FROM public.\"{}\"", names[i]));
+            }
+            for (std::size_t i = base; i < end; ++i) {
+                pipe.push_back(pg::PgPipelineItem{
+                    sql_buf[i - base],
+                    {},
+                    [&counts, i](const pg::PgRowView& rv) {
+                        if (rv.size() > 0 && !rv.is_null(0)) counts[i] = rv.as_i64(0);
+                    },
+                    false,
+                });
+            }
+            (void)db.execute_pipeline(pipe);
+        }
+        for (std::size_t i = 0; i < names.size(); ++i) {
+            tables.emplace_back(json::obj("table", std::move(names[i]), "rows", counts[i]));
         }
     }
     std::cout << json::stringify(json::obj("tableCount", rows.row_count(), "tables", std::move(tables))) << "\n";

@@ -185,9 +185,57 @@ struct WafEngineState {
     }
 
     std::shared_ptr<const WafCompiledSnapshot> reload_from_db(pg::PgConnection& db) {
+        // Fetch and compile all 3 WAF tables in ONE pipelined RTT outside writer_mu!
+        auto next = std::make_shared<WafCompiledSnapshot>();
+        const std::array<pg::PgPipelineItem, 3> pipe = {{
+            {
+                "SELECT cidr, list_kind FROM public.v1_waf_ip_list WHERE expires_at IS NULL OR expires_at > pg_catalog.clock_timestamp()",
+                {},
+                [&](const pg::PgRowView& rv) {
+                    std::string cidr = rv.as_str(0);
+                    if (cidr.find('/') == std::string::npos) cidr += "/32";
+                    std::string kind = rv.as_str(1);
+                    if (kind == "allow") (void)next->allow_cidrs.add_cidr_v4(cidr);
+                    else if (kind == "block") (void)next->block_cidrs.add_cidr_v4(cidr);
+                    else if (kind == "challenge") (void)next->challenge_cidrs.add_cidr_v4(cidr);
+                },
+                false,
+            },
+            {
+                "SELECT cidr FROM public.v1_waf_crawler_cidr WHERE verified",
+                {},
+                [&](const pg::PgRowView& rv) {
+                    (void)next->verified_crawlers.add_cidr_v4(rv.as_str(0));
+                },
+                false,
+            },
+            {
+                "SELECT id, name, priority, action, match_json FROM public.v1_waf_rule WHERE enabled ORDER BY priority ASC, id ASC",
+                {},
+                [&](const pg::PgRowView& rv) {
+                    WafRuleCompiled rc;
+                    rc.id = rv.as_str(0);
+                    rc.name = rv.as_str(1);
+                    rc.priority = rv.as_i32(2);
+                    rc.action = rv.as_str(3);
+                    if (auto doc = json::parse(rv.as_str(4)); doc && doc->is_object()) {
+                        if (auto* p = doc->find("pathPrefix")) rc.path_prefix = std::string(p->as_str());
+                        if (auto* u = doc->find("uaContains")) rc.ua_contains = to_ascii_lower(u->as_str());
+                        if (auto* m = doc->find("method")) rc.method_filter = to_ascii_lower(m->as_str());
+                    }
+                    next->rules.push_back(std::move(rc));
+                },
+                false,
+            },
+        }};
+        (void)db.execute_pipeline(pipe);
+        next->allow_cidrs.finalize();
+        next->block_cidrs.finalize();
+        next->challenge_cidrs.finalize();
+        next->verified_crawlers.finalize();
+
         std::lock_guard lk(writer_mu);
         auto prev = canonical_snap;
-        auto next = std::make_shared<WafCompiledSnapshot>();
         next->generation = prev->generation + 1;
         next->enabled = prev->enabled;
         next->block_spoofed_crawlers = prev->block_spoofed_crawlers;
@@ -196,39 +244,6 @@ struct WafEngineState {
         next->risk_block_threshold = prev->risk_block_threshold;
         next->risk_challenge_threshold = prev->risk_challenge_threshold;
         next->perception_v2_enabled = prev->perception_v2_enabled;
-
-        auto ips = db.query("SELECT cidr, list_kind FROM public.v1_waf_ip_list WHERE expires_at IS NULL OR expires_at > pg_catalog.clock_timestamp()");
-        for (const auto& r : ips.rows) {
-            std::string cidr = r[0].as_str();
-            if (cidr.find('/') == std::string::npos) cidr += "/32";
-            std::string kind = r[1].as_str();
-            if (kind == "allow") (void)next->allow_cidrs.add_cidr_v4(cidr);
-            else if (kind == "block") (void)next->block_cidrs.add_cidr_v4(cidr);
-            else if (kind == "challenge") (void)next->challenge_cidrs.add_cidr_v4(cidr);
-        }
-        next->allow_cidrs.finalize();
-        next->block_cidrs.finalize();
-        next->challenge_cidrs.finalize();
-
-        auto crawlers = db.query("SELECT cidr FROM public.v1_waf_crawler_cidr WHERE verified");
-        for (const auto& r : crawlers.rows) (void)next->verified_crawlers.add_cidr_v4(r[0].as_str());
-        next->verified_crawlers.finalize();
-
-        auto rules = db.query("SELECT id, name, priority, action, match_json FROM public.v1_waf_rule WHERE enabled ORDER BY priority ASC, id ASC");
-        for (const auto& r : rules.rows) {
-            WafRuleCompiled rc;
-            rc.id = r[0].as_str();
-            rc.name = r[1].as_str();
-            rc.priority = r[2].as_i32();
-            rc.action = r[3].as_str();
-            if (auto doc = json::parse(r[4].as_str()); doc && doc->is_object()) {
-                if (auto* p = doc->find("pathPrefix")) rc.path_prefix = std::string(p->as_str());
-                if (auto* u = doc->find("uaContains")) rc.ua_contains = to_ascii_lower(u->as_str());
-                if (auto* m = doc->find("method")) rc.method_filter = to_ascii_lower(m->as_str());
-            }
-            next->rules.push_back(std::move(rc));
-        }
-
         publish_locked(next);
         return next;
     }
@@ -654,77 +669,101 @@ void map_v1_waf_challenge_audit_endpoints(http::Router& router, ServerRuntimeCon
         std::string cid = std::string(doc.str_or("challengeId"));
         if (cid.empty()) throw BusinessError(Rejection::Invalid, "Missing challengeId.");
 
-        auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
-        std::string pass_token;
+        // 1. Read challenge row outside any Mutation transaction or row lock (zero DB lock across Argon2id!).
         std::string provider;
-
-        runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
+        std::string scope;
+        std::string challenge_json;
+        std::vector<std::uint8_t> ans_hash;
+        int diff = 0;
+        {
+            auto read_conn = runtime.pool.acquire(pg::DbClass::PublicRead);
             std::array<pg::PgParam, 1> p = {pg::PgParam::text(cid)};
-            auto rows = db.query(
+            auto rows = read_conn.get().query(
                 "SELECT provider, scope, challenge_json, answer_hash, difficulty, status "
-                "FROM public.v1_security_challenge WHERE id = $1 AND expires_at > pg_catalog.clock_timestamp() FOR UPDATE", p);
+                "FROM public.v1_security_challenge WHERE id = $1 AND expires_at > pg_catalog.clock_timestamp()", p);
             if (rows.empty() || rows[0][5].as_str() != "pending") {
                 throw BusinessError(Rejection::Conflict, "Challenge expired, missing, or already consumed.");
             }
             provider = rows[0][0].as_str();
-            std::string scope = rows[0][1].as_str();
-            auto cdoc = json::parse(rows[0][2].as_str());
-            auto ans_hash = rows[0][3].as_bytes();
-            int diff = rows[0][4].as_i32();
-            std::string salt = (cdoc && cdoc->find("salt")) ? std::string(cdoc->find("salt")->as_str()) : "";
+            scope = rows[0][1].as_str();
+            challenge_json = rows[0][2].as_str();
+            ans_hash = rows[0][3].as_bytes();
+            diff = rows[0][4].as_i32();
+        }
 
-            bool ok = false;
-            if (provider == "pow_sha384") {
-                std::string nonce = std::string(doc.str_or("nonce"));
-                auto h = crypto::Sha384::hash(salt + ":" + nonce);
-                ok = crypto::verify_leading_zero_bits_384(h, static_cast<std::uint32_t>(diff));
-            } else if (provider == "pow_sha256") {
-                std::string nonce = std::string(doc.str_or("nonce"));
-                auto h = crypto::Sha384::hash(salt + ":" + nonce);
-                ok = crypto::verify_leading_zero_bits_384(h, static_cast<std::uint32_t>(diff)) ||
-                     crypto::verify_leading_zero_bits(crypto::Sha256::hash(salt + ":" + nonce), static_cast<std::uint32_t>(diff));
-            } else if (provider == "pospace_argon2id_v1") {
-                std::string nonce = std::string(doc.str_or("nonce"));
-                v1_crypto::Argon2Params ap{.time_cost = 2, .memory_kib = 32, .parallelism = 1, .tag_len = 48};
-                auto tag = v1_crypto::argon2id_hash(as_bytes(salt + ":" + nonce), as_bytes(salt), ap);
-                std::array<std::uint8_t, 48> dig{};
-                std::memcpy(dig.data(), tag.data(), 48);
-                ok = crypto::verify_leading_zero_bits_384(dig, static_cast<std::uint32_t>(diff));
-            } else if (provider == "human_read_proof_v1") {
-                std::int64_t dwell = doc.i64_or("dwellMs", 0);
-                double scroll = doc.f64_or("scrollRatio", 0.0);
-                ok = (dwell >= 800 && scroll >= 0.25);
-            } else if (provider == "passkey_step_up_v1") {
-                ok = runtime.optional_reader(db, req).has_value();
-            } else if (provider == "admin_passkey_step_up_v1") {
-                try { (void)runtime.require_admin(db, req, false); ok = true; } catch (...) { ok = false; }
-            } else if (provider == "perception_localization_v2" && cdoc) {
-                std::int64_t cx = doc.i64_or("x", -1000);
-                std::int64_t cy = doc.i64_or("y", -1000);
-                std::int64_t tx = cdoc->find("_targetX") ? cdoc->find("_targetX")->as_i64(0) : 0;
-                std::int64_t ty = cdoc->find("_targetY") ? cdoc->find("_targetY")->as_i64(0) : 0;
-                std::int64_t rad = cdoc->find("radius") ? cdoc->find("radius")->as_i64(22) : 22;
-                std::int64_t dx = cx - tx, dy = cy - ty;
-                ok = (dx * dx + dy * dy) <= (rad * rad);
-            } else if (provider == "perception_micro_interaction_v2" && cdoc) {
-                std::int64_t off = doc.i64_or("offsetPx", -999);
-                std::int64_t dur = doc.i64_or("durationMs", 0);
-                std::int64_t tgt = cdoc->find("targetOffsetPx") ? cdoc->find("targetOffsetPx")->as_i64(0) : 0;
-                std::int64_t tol = cdoc->find("tolerancePx") ? cdoc->find("tolerancePx")->as_i64(12) : 12;
-                ok = (std::abs(off - tgt) <= tol && dur >= 120);
-            } else if (provider == "perception_character_v3") {
-                std::string ans = doc.find("answer") ? to_ascii_lower(doc.find("answer")->as_str()) : "";
-                auto h = crypto::Sha384::hash(ans);
-                ok = crypto::fixed_time_equals(h, ans_hash);
+        // 2. Run CPU-heavy PoW/Argon2id/Perception verification strictly outside any DB connection or transaction.
+        auto cdoc = json::parse(challenge_json);
+        std::string salt = (cdoc && cdoc->find("salt")) ? std::string(cdoc->find("salt")->as_str()) : "";
+
+        bool ok = false;
+        if (provider == "pow_sha384") {
+            std::string nonce = std::string(doc.str_or("nonce"));
+            auto h = crypto::Sha384::hash(salt + ":" + nonce);
+            ok = crypto::verify_leading_zero_bits_384(h, static_cast<std::uint32_t>(diff));
+        } else if (provider == "pow_sha256") {
+            std::string nonce = std::string(doc.str_or("nonce"));
+            auto h = crypto::Sha384::hash(salt + ":" + nonce);
+            ok = crypto::verify_leading_zero_bits_384(h, static_cast<std::uint32_t>(diff)) ||
+                 crypto::verify_leading_zero_bits(crypto::Sha256::hash(salt + ":" + nonce), static_cast<std::uint32_t>(diff));
+        } else if (provider == "pospace_argon2id_v1") {
+            std::string nonce = std::string(doc.str_or("nonce"));
+            v1_crypto::Argon2Params ap{.time_cost = 2, .memory_kib = 32, .parallelism = 1, .tag_len = 48};
+            auto tag = v1_crypto::argon2id_hash(as_bytes(salt + ":" + nonce), as_bytes(salt), ap);
+            std::array<std::uint8_t, 48> dig{};
+            std::memcpy(dig.data(), tag.data(), 48);
+            ok = crypto::verify_leading_zero_bits_384(dig, static_cast<std::uint32_t>(diff));
+        } else if (provider == "human_read_proof_v1") {
+            std::int64_t dwell = doc.i64_or("dwellMs", 0);
+            double scroll = doc.f64_or("scrollRatio", 0.0);
+            ok = (dwell >= 800 && scroll >= 0.25);
+        } else if (provider == "passkey_step_up_v1") {
+            ok = runtime.optional_reader_pooled(req).has_value();
+        } else if (provider == "admin_passkey_step_up_v1") {
+            try {
+                auto rc = runtime.pool.acquire(pg::DbClass::PublicRead);
+                (void)runtime.require_admin(rc.get(), req, false);
+                ok = true;
+            } catch (...) { ok = false; }
+        } else if (provider == "perception_localization_v2" && cdoc) {
+            std::int64_t cx = doc.i64_or("x", -1000);
+            std::int64_t cy = doc.i64_or("y", -1000);
+            std::int64_t tx = cdoc->find("_targetX") ? cdoc->find("_targetX")->as_i64(0) : 0;
+            std::int64_t ty = cdoc->find("_targetY") ? cdoc->find("_targetY")->as_i64(0) : 0;
+            std::int64_t rad = cdoc->find("radius") ? cdoc->find("radius")->as_i64(22) : 22;
+            std::int64_t dx = cx - tx, dy = cy - ty;
+            ok = (dx * dx + dy * dy) <= (rad * rad);
+        } else if (provider == "perception_micro_interaction_v2" && cdoc) {
+            std::int64_t off = doc.i64_or("offsetPx", -999);
+            std::int64_t dur = doc.i64_or("durationMs", 0);
+            std::int64_t tgt = cdoc->find("targetOffsetPx") ? cdoc->find("targetOffsetPx")->as_i64(0) : 0;
+            std::int64_t tol = cdoc->find("tolerancePx") ? cdoc->find("tolerancePx")->as_i64(12) : 12;
+            ok = (std::abs(off - tgt) <= tol && dur >= 120);
+        } else if (provider == "perception_character_v3") {
+            std::string ans = doc.find("answer") ? to_ascii_lower(doc.find("answer")->as_str()) : "";
+            auto h = crypto::Sha384::hash(ans);
+            ok = crypto::fixed_time_equals(h, ans_hash);
+        }
+
+        if (!ok) throw BusinessError(Rejection::Unauthorized, "Security challenge solution rejected.");
+
+        // 3. Atomic single-use consume in a short protected Mutation transaction (race-safe CAS!).
+        {
+            auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
+            std::int64_t consumed = 0;
+            runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
+                std::array<pg::PgParam, 1> p = {pg::PgParam::text(cid)};
+                consumed = db.execute(
+                    "UPDATE public.v1_security_challenge SET status = 'verified' "
+                    "WHERE id = $1 AND status = 'pending' AND expires_at > pg_catalog.clock_timestamp()", p);
+            });
+            if (consumed != 1) {
+                throw BusinessError(Rejection::Conflict, "Challenge expired, missing, or already consumed.");
             }
+        }
 
-            if (!ok) throw BusinessError(Rejection::Unauthorized, "Security challenge solution rejected.");
-            db.execute("UPDATE public.v1_security_challenge SET status = 'verified' WHERE id = $1", p);
-
-            std::string tok_msg = std::format("chal-pass|{}|{}|{}|{}", cid, provider, scope, unix_ms_now() + 300000LL);
-            pass_token = base64url_encode(as_bytes(tok_msg)) + "." + to_lower_hex(crypto::hmac_sha384(runtime.pow_hmac_key, as_bytes(tok_msg)));
-        });
-
+        std::string tok_msg = std::format("chal-pass|{}|{}|{}|{}", cid, provider, scope, unix_ms_now() + 300000LL);
+        std::string pass_token = base64url_encode(as_bytes(tok_msg)) + "." +
+            to_lower_hex(crypto::hmac_sha384(runtime.pow_hmac_key, as_bytes(tok_msg)));
         return aeds_json_resp(json::obj("verified", true, "provider", provider, "passToken", pass_token));
     }, {RatePolicy::Command});
 

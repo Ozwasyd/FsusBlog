@@ -612,6 +612,7 @@ class InboxStreamHub {
 public:
     void register_reader_socket(Uuid user_uuid, std::shared_ptr<http::WebSocketConnection> ws);
     void unregister_reader_socket(Uuid user_uuid, const std::shared_ptr<http::WebSocketConnection>& ws);
+    void unregister_reader_socket(const std::shared_ptr<http::WebSocketConnection>& ws);
     void notify_reader(Uuid user_uuid, std::span<const std::uint8_t> wake_frame);
 
     void register_admin_socket(std::shared_ptr<http::WebSocketConnection> ws);
@@ -621,6 +622,7 @@ public:
 private:
     std::mutex mu_;
     std::unordered_map<Uuid, std::vector<std::weak_ptr<http::WebSocketConnection>>, UuidHash> reader_sockets_;
+    std::unordered_map<const http::WebSocketConnection*, Uuid> reader_socket_owner_;
     std::unordered_map<Uuid, std::int64_t, UuidHash> reader_last_wake_ns_;
     std::vector<std::weak_ptr<http::WebSocketConnection>> admin_sockets_;
     std::int64_t admin_last_wake_ns_ = 0;
@@ -718,6 +720,10 @@ public:
                               std::vector<std::int64_t>& counts);
 
     std::size_t flush_to_db(pg::PgConnection& db);
+    static void flush_drained_to_db(pg::PgConnection& db,
+                                    const std::vector<std::string>& days,
+                                    const std::vector<std::string>& regions,
+                                    const std::vector<std::int64_t>& counts);
 
 private:
     struct RegionSlot {

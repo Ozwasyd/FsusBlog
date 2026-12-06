@@ -448,6 +448,102 @@ void test_pg_tls13_scram_plus_live() {
               << ", SCRAM-SHA-256-PLUS channel binding=true)\n";
 }
 
+void test_pg_phase48_wire_stream_copy_and_fenced_lease() {
+    static_assert(pg::PgCell::InlineCap == 48, "PgCell inline buffer must fit 48-byte SHA-384 digests");
+
+    const auto cfg = fsus::test::require_pg_config();
+    pg::PgConnection db(cfg);
+
+    // 1. 48-byte SHA-384 inline cell + binary oid::Date, oid::TextArray, oid::UuidArray decoding
+    std::array<std::uint8_t, 48> sha384_in{};
+    for (std::size_t i = 0; i < 48; ++i) sha384_in[i] = static_cast<std::uint8_t>((i * 7u + 3u) & 0xFFu);
+    const std::string expected_uuid_str = "01234567-89ab-cdef-0123-456789abcdef";
+    const auto expected_uuid = Uuid::parse(expected_uuid_str).value();
+    const std::array<pg::PgParam, 2> params = {
+        pg::PgParam::bytea_view(sha384_in),
+        pg::PgParam::uuid(expected_uuid),
+    };
+    constexpr std::string_view kTypesSql =
+        "SELECT $1::bytea, DATE '2026-12-06', ARRAY['alpha', 'b\"c', '']::text[], ARRAY[$2::uuid]::uuid[]";
+    // Run twice: pass 0 exercises cold text-format result decoding; pass 1 exercises warm prepared-cache binary decoding!
+    for (int pass = 0; pass < 2; ++pass) {
+        const auto r = db.query(kTypesSql, params);
+        require(r.row_count() == 1, "Phase 48 binary type query returned 1 row");
+        if (pass == 1) {
+            require(r[0][0].is_binary && r[0][1].is_binary && r[0][2].is_binary && r[0][3].is_binary,
+                    "Second execution hits L0 prepared cache and negotiates binary result format for bytea/date/text[]/uuid[]");
+        }
+        const auto got_sha = r[0][0].as_bytes();
+        require(got_sha.size() == 48 && std::memcmp(got_sha.data(), sha384_in.data(), 48) == 0,
+                "48-byte SHA-384 bytea round-trips intact in PgCell inline storage");
+        // 2026-12-06 00:00:00 UTC = 1796515200000 ms
+        require(r[0][1].as_unix_ms() == 1796515200000LL && r[0][1].as_str() == "2026-12-06",
+                "oid::Date decodes both as_unix_ms() and ISO-8601 as_str() across text and binary");
+        require(r[0][2].as_str() == "{\"alpha\",\"b\\\"c\",\"\"}" || r[0][2].as_str() == "{alpha,\"b\\\"c\",\"\"}",
+                "oid::TextArray decodes cleanly via as_str() across text and binary");
+        require(r[0][3].as_str().find(expected_uuid_str) != std::string::npos,
+                "oid::UuidArray decodes UUID text cleanly across text and binary");
+    }
+
+    // 2. Streaming PgConnection::copy_in_binary_stream (>64 KiB across multiple CopyData chunks)
+    db.execute("CREATE TEMP TABLE phase48_stream_copy (id int4 NOT NULL, payload text NOT NULL)");
+    constexpr std::int32_t kRows = 2000;
+    const std::string sample_payload(64, 'z');
+    std::int64_t copied = db.copy_in_binary_stream(
+        "COPY phase48_stream_copy (id, payload) FROM STDIN WITH (FORMAT binary)",
+        [&](pg::PgBinaryCopyStream& stream) {
+            for (std::int32_t i = 1; i <= kRows; ++i) {
+                stream.begin_row(2);
+                stream.field_i32(i);
+                stream.field_text(sample_payload);
+            }
+        });
+    require(copied == kRows, "copy_in_binary_stream reports exact row count");
+    const auto agg = db.query("SELECT COUNT(*)::int4, SUM(id)::bigint FROM phase48_stream_copy");
+    require(agg[0][0].as_i32() == kRows && agg[0][1].as_i64() == (static_cast<std::int64_t>(kRows) * (kRows + 1) / 2),
+            "copy_in_binary_stream persisted all rows intact");
+
+    // 3. Zero-LockMgrLock InstanceLease fenced epoch handoff & fail-closed rejection
+    pg::InstanceLease lease1(cfg);
+    require(lease1.start().ok, "lease1 starts cleanly with instance_lease_state epoch");
+    const auto epoch1 = db.scalar("SELECT epoch FROM public.instance_lease_state WHERE singleton");
+    require(epoch1 && epoch1->as_i64() >= 1, "instance_lease_state epoch persisted");
+
+    int protected_ok = 0;
+    lease1.run_protected_on(db, [&](pg::PgConnection& txdb) {
+        auto v = txdb.scalar("SELECT 48::int4");
+        if (v) protected_ok = v->as_i32();
+    });
+    require(protected_ok == 48, "lease1 executes protected transaction via fenced epoch check");
+
+    // Simulate an epoch bump (split-brain takeover): stale lease1 MUST fail closed immediately!
+    (void)db.execute("UPDATE public.instance_lease_state SET epoch = epoch + 1 WHERE singleton");
+    bool fenced_rejected = false;
+    try {
+        lease1.run_protected_on(db, [&](pg::PgConnection& txdb) {
+            (void)txdb.scalar("SELECT 1::int4");
+        });
+    } catch (const PublicUnavailableError&) {
+        fenced_rejected = true;
+    }
+    require(fenced_rejected, "Stale lease1 rejected fail-closed immediately after epoch bump");
+    lease1.stop();
+
+    // Handoff to lease2 advances epoch again and executes protected transactions cleanly
+    pg::InstanceLease lease2(cfg);
+    require(lease2.start().ok, "lease2 starts cleanly after lease1 stops");
+    const auto epoch2 = db.scalar("SELECT epoch FROM public.instance_lease_state WHERE singleton");
+    require(epoch2 && epoch2->as_i64() >= epoch1->as_i64() + 2, "lease2 atomically incremented instance_lease_state.epoch");
+
+    int lease2_ok = 0;
+    lease2.run_protected_on(db, [&](pg::PgConnection& txdb) {
+        auto v = txdb.scalar("SELECT 49::int4");
+        if (v) lease2_ok = v->as_i32();
+    });
+    require(lease2_ok == 49, "New lease2 executes protected transaction cleanly");
+    lease2.stop();
+}
+
 const fsus::test::Registrar reg_arr{"pg", "int4_array_pipeline", fsus::test::Tier::Fast, test_pg_int4_array_pipeline};
 const fsus::test::Registrar reg_gucs{"pg", "vanilla_gucs_and_extensions", fsus::test::Tier::Fast, test_pg_vanilla_gucs_and_extensions};
 const fsus::test::Registrar reg_step{"pg", "stepped_query", fsus::test::Tier::Full, test_pg_stepped_query};
@@ -455,5 +551,6 @@ const fsus::test::Registrar reg_sched{"pg", "query_scheduler", fsus::test::Tier:
 const fsus::test::Registrar reg_duplex{"pg", "pipeline_duplex", fsus::test::Tier::Full, test_pg_pipeline_duplex};
 const fsus::test::Registrar reg_phase7{"pg", "phase7_prepared_async_and_pool_recovery", fsus::test::Tier::Full, test_pg_phase7_prepared_async_and_pool_recovery};
 const fsus::test::Registrar reg_tls{"pg", "tls13_scram_plus", fsus::test::Tier::Fast, test_pg_tls13_scram_plus_live};
+const fsus::test::Registrar reg_phase48{"pg", "phase48_wire_stream_copy_and_fenced_lease", fsus::test::Tier::Fast, test_pg_phase48_wire_stream_copy_and_fenced_lease};
 
 } // namespace

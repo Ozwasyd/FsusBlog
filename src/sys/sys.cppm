@@ -393,4 +393,9 @@ struct SandboxPolicy {
     const SandboxPolicy& policy,
     std::size_t max_output_bytes = 32 * 1024 * 1024);
 
+// Resolve the running binary's canonical path (macOS _NSGetExecutablePath / Linux /proc/self/exe)
+// and locate sibling executables (e.g. fsusblog-plugin-worker) independently of working directory.
+[[nodiscard]] std::string current_executable_path();
+[[nodiscard]] std::string resolve_sibling_executable(std::string_view name);
+
 } // namespace fsus::sys

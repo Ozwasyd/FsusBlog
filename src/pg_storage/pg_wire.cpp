@@ -149,14 +149,24 @@ private:
 }
 
 [[nodiscard]] std::int64_t parse_pg_timestamp_text_ms(std::string_view s) {
-    // Formats: "2026-11-27 20:03:01.123456+00", "2026-11-27T20:03:01Z", "2026-11-27 12:03:01-08:00"
+    // Formats: "2026-11-27", "2026-11-27 20:03:01.123456+00", "2026-11-27T20:03:01Z", "2026-11-27 12:03:01-08:00"
     while (!s.empty() && s.front() == ' ') s.remove_prefix(1);
-    if (s.size() < 19) return 0;
     auto parse_int = [](std::string_view part) -> int {
         int v = 0;
         std::from_chars(part.data(), part.data() + part.size(), v);
         return v;
     };
+    if (s.size() >= 10 && s[4] == '-' && s[7] == '-' && (s.size() == 10 || (s[10] == ' ' && s.size() < 19))) {
+        const int year = parse_int(s.substr(0, 4));
+        const unsigned month = static_cast<unsigned>(parse_int(s.substr(5, 2)));
+        const unsigned day = static_cast<unsigned>(parse_int(s.substr(8, 2)));
+        const std::chrono::year_month_day ymd{
+            std::chrono::year{year}, std::chrono::month{month}, std::chrono::day{day}};
+        if (!ymd.ok()) return 0;
+        const std::chrono::sys_days sd{ymd};
+        return std::chrono::duration_cast<std::chrono::milliseconds>(sd.time_since_epoch()).count();
+    }
+    if (s.size() < 19) return 0;
     int year = parse_int(s.substr(0, 4));
     unsigned month = static_cast<unsigned>(parse_int(s.substr(5, 2)));
     unsigned day = static_cast<unsigned>(parse_int(s.substr(8, 2)));
@@ -748,8 +758,13 @@ struct CellRef {
     }
     [[nodiscard]] std::int64_t as_unix_ms() const {
         if (is_null || bytes.empty()) return 0;
-        if (is_binary && bytes.size() == 8) {
-            return kPgEpochUnixMs + (read_i64_be(bytes.data()) / 1000LL);
+        if (is_binary) {
+            if (type_oid == oid::Date && bytes.size() == 4) {
+                return kPgEpochUnixMs + static_cast<std::int64_t>(read_i32_be(bytes.data())) * 86'400'000LL;
+            }
+            if (bytes.size() == 8) {
+                return kPgEpochUnixMs + (read_i64_be(bytes.data()) / 1000LL);
+            }
         }
         return parse_pg_timestamp_text_ms(str_view());
     }
@@ -819,7 +834,61 @@ struct CellRef {
             if ((type_oid == oid::Timestamptz || type_oid == oid::Timestamp) && bytes.size() == 8) {
                 return format_iso8601_utc(as_unix_ms());
             }
+            if (type_oid == oid::Date && bytes.size() == 4) {
+                // PG binary date = signed 32-bit days since 2000-01-01 (Unix epoch + 10957 days).
+                const std::int64_t unix_days = 10957LL + static_cast<std::int64_t>(read_i32_be(bytes.data()));
+                const std::chrono::year_month_day ymd{std::chrono::sys_days{std::chrono::days{unix_days}}};
+                char buf[] = "0000-00-00";
+                const auto y = static_cast<unsigned>(static_cast<int>(ymd.year()));
+                const auto m = static_cast<unsigned>(ymd.month());
+                const auto d = static_cast<unsigned>(ymd.day());
+                buf[0] = static_cast<char>('0' + (y / 1000) % 10);
+                buf[1] = static_cast<char>('0' + (y / 100) % 10);
+                buf[2] = static_cast<char>('0' + (y / 10) % 10);
+                buf[3] = static_cast<char>('0' + y % 10);
+                buf[5] = static_cast<char>('0' + m / 10);
+                buf[6] = static_cast<char>('0' + m % 10);
+                buf[8] = static_cast<char>('0' + d / 10);
+                buf[9] = static_cast<char>('0' + d % 10);
+                return std::string(buf, 10);
+            }
             if (type_oid == oid::Bytea) return "\\x" + to_lower_hex(bytes);
+            if (format_arrays && type_oid == oid::TextArray) {
+                const auto arr = as_text_array();
+                std::string s = "{";
+                for (std::size_t i = 0; i < arr.size(); ++i) {
+                    if (i > 0) s.push_back(',');
+                    s.push_back('"');
+                    for (char c : arr[i]) {
+                        if (c == '"' || c == '\\') s.push_back('\\');
+                        s.push_back(c);
+                    }
+                    s.push_back('"');
+                }
+                s.push_back('}');
+                return s;
+            }
+            if (format_arrays && type_oid == oid::UuidArray) {
+                std::size_t count = 0, off = 0;
+                std::string s = "{";
+                if (parse_binary_array_header(bytes, count, off)) {
+                    for (std::size_t i = 0; i < count && off + 4 <= bytes.size(); ++i) {
+                        const std::int32_t elen = read_i32_be(bytes.data() + off);
+                        off += 4;
+                        if (elen < 0) continue;
+                        if (off + static_cast<std::size_t>(elen) > bytes.size()) break;
+                        if (i > 0) s.push_back(',');
+                        if (elen == 16) {
+                            Uuid u{};
+                            std::memcpy(u.bytes.data(), bytes.data() + off, 16);
+                            s += u.to_string();
+                        }
+                        off += static_cast<std::size_t>(elen);
+                    }
+                }
+                s.push_back('}');
+                return s;
+            }
             if (format_arrays && (type_oid == oid::Int4Array || type_oid == oid::Int8Array)) {
                 auto fmt_arr = [](const auto& arr) {
                     std::string s = "{";
@@ -920,10 +989,13 @@ namespace {
         case oid::Float8:
         case oid::Bytea:
         case oid::Uuid:
+        case oid::Date:
         case oid::Timestamp:
         case oid::Timestamptz:
         case oid::Int4Array:
         case oid::Int8Array:
+        case oid::TextArray:
+        case oid::UuidArray:
             return true;
         default:
             return false;
@@ -1247,14 +1319,27 @@ struct PgConnection::Impl {
 
     static void build_result_fmt_suffix(CachedStmt& cs) {
         cs.bind_result_fmt_suffix.clear();
-        if (!cs.cols.empty()) {
+        if (cs.cols.empty()) {
+            append_i16_be(cs.bind_result_fmt_suffix, 0);
+            return;
+        }
+        bool all_binary = true;
+        bool all_text = true;
+        for (const auto& cd : cs.cols) {
+            if (cd.want_binary) all_text = false;
+            else all_binary = false;
+        }
+        if (all_text) {
+            append_i16_be(cs.bind_result_fmt_suffix, 0);
+        } else if (all_binary) {
+            // Uniform single-code Bind result format (4 bytes instead of 2 + 2*N)
+            cs.bind_result_fmt_suffix = {0, 1, 0, 1};
+        } else {
             cs.bind_result_fmt_suffix.reserve(2 + cs.cols.size() * 2);
             append_i16_be(cs.bind_result_fmt_suffix, static_cast<std::int16_t>(cs.cols.size()));
             for (const auto& cd : cs.cols) {
                 append_i16_be(cs.bind_result_fmt_suffix, cd.want_binary ? 1 : 0);
             }
-        } else {
-            append_i16_be(cs.bind_result_fmt_suffix, 0);
         }
     }
 
@@ -1334,10 +1419,21 @@ struct PgConnection::Impl {
         pending_closes.clear();
     }
 
-    void store_prepared_stmt(std::string key, CachedStmt&& cs) {
+    void store_prepared_stmt(std::string key, CachedStmt&& cs,
+                             const char* l0_sql_ptr = nullptr, std::size_t l0_sql_len = 0, std::size_t l0_params = 0) {
+        auto update_l0 = [&](const std::string* full_key, CachedStmt* stmt_ptr) noexcept {
+            if (l0_sql_ptr == nullptr) return;
+            const std::size_t l0_idx =
+                (((reinterpret_cast<std::uintptr_t>(l0_sql_ptr) * 0x9E3779B97F4A7C15ULL) >> 57) ^
+                 (l0_sql_len + (l0_params * 17u))) &
+                (kL0PreparedSlots - 1);
+            l0_prepared[l0_idx] = L0PreparedSlot{
+                full_key, stmt_ptr, static_cast<std::uint32_t>(l0_sql_len), static_cast<std::uint32_t>(l0_params)};
+        };
         if (auto it = prepared_cache.find(key); it != prepared_cache.end()) {
             pending_closes.push_back(std::move(it->second.name));
             it->second = std::move(cs);
+            update_l0(&it->first, &it->second);
             return;
         }
         while (prepared_cache.size() >= kMaxPreparedCache && !prepared_order.empty()) {
@@ -1351,7 +1447,8 @@ struct PgConnection::Impl {
             }
         }
         prepared_order.push_back(key);
-        prepared_cache.emplace(std::move(key), std::move(cs));
+        auto [it, _] = prepared_cache.emplace(std::move(key), std::move(cs));
+        update_l0(&it->first, &it->second);
     }
 
     std::string_view fill_cache_key(std::string_view sql, std::span<const PgParam> params) {
@@ -2111,7 +2208,7 @@ struct PgConnection::Impl {
                 if (described_ok) {
                     populate_cached_cols(cs, std::move(cols_owned));
                 }
-                store_prepared_stmt(reusable_key_buf, std::move(cs));
+                store_prepared_stmt(reusable_key_buf, std::move(cs), sql.data(), sql.size(), params.size());
             } else if (need_update_cols && described_ok && cached != nullptr) {
                 populate_cached_cols(*cached, std::move(cols_owned));
             }
@@ -2285,6 +2382,12 @@ void PgConnection::start_query(std::string_view sql, std::span<const PgParam> pa
     }();
     const Impl::CachedStmt* fmt_hint = binary_results ? &binary_format : cached;
     Impl::append_parse_bind_desc_exec(packet, stmt_name_sv, sql, params, need_parse, need_describe, false, fmt_hint, /*append_sync=*/true);
+    // Immediate optimistic non-blocking flush puts query bytes on the wire before waking the scheduler thread.
+    if (!impl_->tls_active && !packet.empty()) {
+        bool blocked = false;
+        const auto sent = impl_->sock.try_write(as_bytes(packet), blocked);
+        if (sent > 0) state.written = static_cast<std::size_t>(sent);
+    }
     impl_->inflight_active = true;
 }
 
@@ -2323,18 +2426,20 @@ PgConnection::QueryStep PgConnection::advance_query_nothrow(std::exception_ptr& 
     const auto now = std::chrono::steady_clock::now();
     if (now >= state.deadline) return fail("PostgreSQL stepped query timed out.");
 
-    unsigned budget = 0;
-    while (budget < 32 && !finished) {
+    unsigned io_budget = 0;
+    unsigned msg_budget = 0;
+    while (io_budget < 32 && msg_budget < 256 && !finished) {
         bool in_callback = false;
         try {
-            for (; budget < 32; ++budget) {
-                if (budget > 0 && (budget & 7u) == 0 && std::chrono::steady_clock::now() >= state.deadline) {
+            for (; io_budget < 32 && msg_budget < 256; ) {
+                if ((msg_budget > 0 && (msg_budget & 31u) == 0) && std::chrono::steady_clock::now() >= state.deadline) {
                     return fail("PostgreSQL stepped query timed out.");
                 }
                 if (!conn.sock.valid()) return fail("PostgreSQL stepped query was cancelled.");
                 Impl::MsgView msg;
                 if (!conn.tls_active) {
                     if (state.written < conn.reusable_pkt.size()) {
+                        ++io_budget;
                         const auto pending = as_bytes(conn.reusable_pkt).subspan(state.written);
                         bool blocked = false;
                         const auto sent = conn.sock.try_write(pending.first(std::min(pending.size(), io_chunk)), blocked);
@@ -2342,6 +2447,7 @@ PgConnection::QueryStep PgConnection::advance_query_nothrow(std::exception_ptr& 
                         if (sent > 0) state.written += static_cast<std::size_t>(sent);
                     }
                     if (!conn.rx.take(msg)) {
+                        ++io_budget;
                         const auto room = conn.rx.writable();
                         bool blocked = false;
                         const auto n = conn.sock.try_read(room.first(std::min(room.size(), io_chunk)), blocked);
@@ -2352,6 +2458,7 @@ PgConnection::QueryStep PgConnection::advance_query_nothrow(std::exception_ptr& 
                         conn.rx.commit(static_cast<std::size_t>(n));
                         continue;
                     }
+                    ++msg_budget;
                 } else {
                     if (state.written < conn.reusable_pkt.size() && conn.tls_tx_off == conn.tls_tx_cipher.size()) {
                         conn.tls_tx_cipher.clear();
@@ -2362,6 +2469,7 @@ PgConnection::QueryStep PgConnection::advance_query_nothrow(std::exception_ptr& 
                         state.written += take;
                     }
                     if (conn.tls_tx_off < conn.tls_tx_cipher.size()) {
+                        ++io_budget;
                         const auto rem = std::span<const std::uint8_t>(conn.tls_tx_cipher).subspan(conn.tls_tx_off);
                         bool blocked = false;
                         const auto sent = conn.sock.try_write(rem.first(std::min(rem.size(), io_chunk)), blocked);
@@ -2389,6 +2497,7 @@ PgConnection::QueryStep PgConnection::advance_query_nothrow(std::exception_ptr& 
                         }
                         conn.tls_rx_plain.clear();
                         conn.tls_rx_off = 0;
+                        ++io_budget;
                         std::array<std::uint8_t, 16384> raw_buf;
                         bool blocked = false;
                         const auto n = conn.sock.try_read(raw_buf, blocked);
@@ -2410,6 +2519,7 @@ PgConnection::QueryStep PgConnection::advance_query_nothrow(std::exception_ptr& 
                         }
                         continue;
                     }
+                    ++msg_budget;
                 }
                 switch (msg.type) {
                     case 'D':
@@ -2455,7 +2565,7 @@ PgConnection::QueryStep PgConnection::advance_query_nothrow(std::exception_ptr& 
         } catch (...) {
             if (in_callback) {
                 state.callback_error = std::current_exception();
-                ++budget;
+                ++msg_budget;
                 continue;
             }
             close();
@@ -2875,6 +2985,94 @@ std::int64_t PgConnection::copy_in_binary(std::string_view copy_sql, std::span<c
     return affected;
 }
 
+std::int64_t PgConnection::copy_in_binary_stream(
+    std::string_view copy_sql,
+    const std::function<void(PgBinaryCopyStream&)>& producer) {
+    if (!impl_ || !impl_->sock.valid()) throw PgError("PostgreSQL connection is closed.");
+    if (impl_->inflight_active) throw PgError("PostgreSQL connection has an active stepped query.");
+    impl_->write_simple_query(copy_sql);
+
+    bool copy_in_ready = false;
+    std::optional<PgError> pending_err;
+    while (!copy_in_ready) {
+        auto m = impl_->read_message_view();
+        if (m.type == 'G') {
+            copy_in_ready = true;
+        } else if (m.type == 'A') {
+            impl_->pending_notifications.push_back(Impl::parse_notification(m.body));
+        } else if (m.type == 'E' && !pending_err) {
+            pending_err.emplace(Impl::decode_error_response(m.body));
+        } else if (m.type == 'Z') {
+            if (!m.body.empty()) impl_->tx_status = static_cast<char>(m.body[0]);
+            break;
+        }
+    }
+    if (pending_err) throw *pending_err;
+    if (!copy_in_ready) throw PgError("PostgreSQL did not enter CopyIn state.");
+
+    auto flush_cb = [](void* ctx, std::span<const std::uint8_t> chunk) {
+        auto* imp = static_cast<Impl*>(ctx);
+        constexpr std::size_t kChunk = 65536;
+        std::size_t off = 0;
+        while (off < chunk.size()) {
+            const std::size_t take = std::min<std::size_t>(kChunk, chunk.size() - off);
+            std::uint8_t hdr[5];
+            hdr[0] = 'd';
+            write_i32_be(hdr + 1, static_cast<std::int32_t>(4 + take));
+            std::array<std::span<const std::uint8_t>, 2> vecs = {
+                std::span<const std::uint8_t>(hdr, 5),
+                chunk.subspan(off, take),
+            };
+            imp->wire_writev_all(vecs);
+            off += take;
+        }
+    };
+
+    try {
+        PgBinaryCopyStream stream(impl_.get(), flush_cb);
+        producer(stream);
+        stream.finish();
+    } catch (...) {
+        // Send CopyFail ('f') so the PostgreSQL backend leaves CopyIn state cleanly.
+        try {
+            static constexpr std::uint8_t kCopyFail[] = {'f', 0, 0, 0, 12, 'a', 'b', 'o', 'r', 't', 'e', 'd', 0};
+            impl_->wire_write_all(kCopyFail);
+            while (true) {
+                auto m = impl_->read_message_view();
+                if (m.type == 'Z') {
+                    if (!m.body.empty()) impl_->tx_status = static_cast<char>(m.body[0]);
+                    break;
+                }
+            }
+        } catch (...) {
+            close();
+        }
+        throw;
+    }
+
+    static constexpr std::uint8_t kCopyDone[5] = {'c', 0, 0, 0, 4};
+    impl_->wire_write_all(kCopyDone);
+
+    std::int64_t affected = 0;
+    while (true) {
+        auto m = impl_->read_message_view();
+        if (m.type == 'C') {
+            std::size_t nul = 0;
+            while (nul < m.body.size() && m.body[nul] != 0) ++nul;
+            affected = parse_command_affected_rows(std::string_view(reinterpret_cast<const char*>(m.body.data()), nul));
+        } else if (m.type == 'A') {
+            impl_->pending_notifications.push_back(Impl::parse_notification(m.body));
+        } else if (m.type == 'E' && !pending_err) {
+            pending_err.emplace(Impl::decode_error_response(m.body));
+        } else if (m.type == 'Z') {
+            if (!m.body.empty()) impl_->tx_status = static_cast<char>(m.body[0]);
+            break;
+        }
+    }
+    if (pending_err) throw *pending_err;
+    return affected;
+}
+
 void PgConnection::listen(std::string_view channel) {
     for (char c : channel) {
         if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_')) {
@@ -3029,22 +3227,26 @@ namespace {
 thread_local std::uint32_t g_tls_pg_slot_hint = 0;
 } // namespace
 
+bool PgPool::has_fast_idle() const noexcept {
+    for (std::size_t i = 0; i < fast_cap_; ++i) {
+        if (fast_slots_[i].state.load(std::memory_order_seq_cst) == kSlotIdle) return true;
+    }
+    return false;
+}
+
 std::unique_ptr<PgConnection> PgPool::try_pop_fast_idle() noexcept {
-    std::uint64_t m = fast_idle_mask_.load(std::memory_order_acquire);
-    while (m != 0) {
-        // Per-thread slot affinity eliminates cross-core CAS contention on slot 0 under high concurrency
-        // while keeping each thread sticky to its warm PG backend (prepared statements + relcache).
-        const std::uint32_t hint = g_tls_pg_slot_hint & 63u;
-        const std::uint64_t hint_mask = 1ULL << hint;
-        const unsigned bit = (m & hint_mask) != 0ULL
-            ? hint
-            : static_cast<unsigned>(std::countr_zero(m));
-        const std::uint64_t mask = 1ULL << bit;
-        if (fast_idle_mask_.compare_exchange_weak(
-                m, m & ~mask, std::memory_order_acq_rel, std::memory_order_acquire)) {
-            auto conn = std::move(fast_slots_[bit].conn);
-            fast_empty_mask_.fetch_or(mask, std::memory_order_release);
-            g_tls_pg_slot_hint = bit;
+    // Per-slot cache-line atomic state with TLS affinity hint eliminates global bitmask CAS ping-pong!
+    const std::size_t cap = fast_cap_;
+    const std::size_t start = static_cast<std::size_t>(g_tls_pg_slot_hint) % cap;
+    for (std::size_t k = 0; k < cap; ++k) {
+        const std::size_t idx = (start + k < cap) ? (start + k) : (start + k - cap);
+        FastSlot& sl = fast_slots_[idx];
+        if (sl.state.load(std::memory_order_relaxed) != kSlotIdle) continue;
+        std::uint8_t exp = kSlotIdle;
+        if (sl.state.compare_exchange_strong(exp, kSlotClaimed, std::memory_order_acquire, std::memory_order_relaxed)) {
+            auto conn = std::move(sl.conn);
+            sl.state.store(kSlotEmpty, std::memory_order_release);
+            g_tls_pg_slot_hint = static_cast<std::uint32_t>(idx);
             return conn;
         }
     }
@@ -3052,19 +3254,17 @@ std::unique_ptr<PgConnection> PgPool::try_pop_fast_idle() noexcept {
 }
 
 bool PgPool::try_push_fast_idle(std::unique_ptr<PgConnection>& conn) noexcept {
-    std::uint64_t m = fast_empty_mask_.load(std::memory_order_acquire);
-    while (m != 0) {
-        const std::uint32_t hint = g_tls_pg_slot_hint & 63u;
-        const std::uint64_t hint_mask = 1ULL << hint;
-        const unsigned bit = (m & hint_mask) != 0ULL
-            ? hint
-            : static_cast<unsigned>(std::countr_zero(m));
-        const std::uint64_t mask = 1ULL << bit;
-        if (fast_empty_mask_.compare_exchange_weak(
-                m, m & ~mask, std::memory_order_acq_rel, std::memory_order_acquire)) {
-            fast_slots_[bit].conn = std::move(conn);
-            fast_idle_mask_.fetch_or(mask, std::memory_order_release);
-            g_tls_pg_slot_hint = bit;
+    const std::size_t cap = fast_cap_;
+    const std::size_t start = static_cast<std::size_t>(g_tls_pg_slot_hint) % cap;
+    for (std::size_t k = 0; k < cap; ++k) {
+        const std::size_t idx = (start + k < cap) ? (start + k) : (start + k - cap);
+        FastSlot& sl = fast_slots_[idx];
+        if (sl.state.load(std::memory_order_relaxed) != kSlotEmpty) continue;
+        std::uint8_t exp = kSlotEmpty;
+        if (sl.state.compare_exchange_strong(exp, kSlotClaimed, std::memory_order_acquire, std::memory_order_relaxed)) {
+            sl.conn = std::move(conn);
+            sl.state.store(kSlotIdle, std::memory_order_release);
+            g_tls_pg_slot_hint = static_cast<std::uint32_t>(idx);
             return true;
         }
     }
@@ -3079,9 +3279,6 @@ PgPool::PgPool(PgConnectionConfig cfg, std::size_t max_connections)
     class_caps_[static_cast<std::size_t>(DbClass::AuthSession)] = std::max<std::size_t>(1, (max_size_ * 3) / 4);
     class_caps_[static_cast<std::size_t>(DbClass::Mutation)] = std::max<std::size_t>(1, (max_size_ * 5) / 8);
     class_caps_[static_cast<std::size_t>(DbClass::Background)] = std::max<std::size_t>(1, max_size_ / 4);
-    const std::uint64_t init_empty =
-        (fast_cap_ == 64) ? ~0ULL : ((1ULL << fast_cap_) - 1ULL);
-    fast_empty_mask_.store(init_empty, std::memory_order_relaxed);
 }
 
 PgPool::~PgPool() {
@@ -3092,8 +3289,10 @@ PgPool::~PgPool() {
     async_cv_.notify_one();
     if (async_worker_.joinable()) async_worker_.join();
     std::lock_guard lk(mu_);
-    for (auto& s : fast_slots_) s.conn.reset();
-    fast_idle_mask_.store(0, std::memory_order_relaxed);
+    for (std::size_t i = 0; i < fast_cap_; ++i) {
+        fast_slots_[i].conn.reset();
+        fast_slots_[i].state.store(kSlotEmpty, std::memory_order_relaxed);
+    }
     idle_.clear();
 }
 
@@ -3185,7 +3384,7 @@ PgPool::Lease PgPool::acquire(DbClass cls, std::chrono::milliseconds timeout) {
         std::unique_lock lk(mu_);
         auto slot_available = [&] {
             return class_active_[ci].value.load(std::memory_order_seq_cst) < class_caps_[ci] &&
-                   (fast_idle_mask_.load(std::memory_order_seq_cst) != 0 || !idle_.empty() || active_total_ < max_size_);
+                   (has_fast_idle() || !idle_.empty() || active_total_ < max_size_);
         };
         auto pop_any_idle = [&]() -> std::unique_ptr<PgConnection> {
             if (auto c = try_pop_fast_idle()) return c;
@@ -3306,7 +3505,7 @@ std::optional<PgPool::Lease> PgPool::try_acquire_available(DbClass cls) {
         std::unique_lock lk(mu_);
         if (class_active_[ci].value.load(std::memory_order_relaxed) >= class_caps_[ci]) return std::nullopt;
         // Leave an available idle connection to an already eligible waiter.
-        const bool has_idle = (fast_idle_mask_.load(std::memory_order_seq_cst) != 0) || !idle_.empty();
+        const bool has_idle = has_fast_idle() || !idle_.empty();
         if (has_idle && std::ranges::any_of(async_queue_, [this](const auto& job) {
             const auto index = std::min<std::size_t>(static_cast<std::size_t>(job->cls), 3);
             return class_active_[index].value.load(std::memory_order_relaxed) < class_caps_[index];

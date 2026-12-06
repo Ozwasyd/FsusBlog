@@ -144,8 +144,8 @@ CREATE TABLE public.comment (
 CREATE INDEX comment_scope_parent ON public.comment (article_id, parent_id, id);
 CREATE INDEX comment_public_roots ON public.comment (article_id, id DESC) WHERE parent_id IS NULL AND moderation_status = 1;
 CREATE INDEX comment_public_thread ON public.comment (article_id, root_id, id ASC) WHERE moderation_status = 1;
-CREATE INDEX comment_public_children ON public.comment (article_id, parent_id, id ASC) WHERE moderation_status = 1;
-CREATE INDEX comment_pending_moderation ON public.comment (created_at DESC, id DESC) WHERE moderation_status = 0 AND NOT deleted;
+CREATE INDEX comment_public_children ON public.comment (article_id, parent_id, id ASC) WHERE moderation_status = 1 AND NOT deleted;
+CREATE INDEX comment_pending_moderation ON public.comment (id ASC, article_id ASC) WHERE moderation_status = 0 AND NOT deleted;
 CREATE INDEX comment_approved_recent ON public.comment (created_at DESC, id DESC) WHERE moderation_status = 1 AND NOT deleted;
 CREATE INDEX comment_by_id ON public.comment (id) INCLUDE (article_id, moderation_status, deleted);
 

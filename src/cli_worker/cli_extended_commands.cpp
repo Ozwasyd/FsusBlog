@@ -357,16 +357,19 @@ int cmd_publication_transparency_ext(std::span<const std::string_view> rest) {
         const std::int64_t now_ms = unix_ms_now();
         const std::string day = format_utc_day(now_ms);
 
-        // Compute Merkle root across all transparency entries up to seq
-        auto erows = db.query_args("SELECT entry_sha384 FROM public.article_publication_transparency WHERE seq <= $1 ORDER BY seq ASC",
-            seq);
+        // Stream all transparency entries up to seq directly into leaf vector (zero PgResult materialization!)
         std::vector<std::array<std::uint8_t, 48>> leaves;
-        for (const auto& er : erows.rows) {
-            auto b = er[0].as_bytes();
-            std::array<std::uint8_t, 48> leaf{};
-            if (b.size() == 48) std::memcpy(leaf.data(), b.data(), 48);
-            leaves.push_back(leaf);
-        }
+        leaves.reserve(static_cast<std::size_t>(std::max<std::int64_t>(0, seq)));
+        const std::array<pg::PgParam, 1> sp = {pg::PgParam::i64(seq)};
+        (void)db.query_each(
+            "SELECT entry_sha384 FROM public.article_publication_transparency WHERE seq <= $1 ORDER BY seq ASC",
+            sp,
+            [&](const pg::PgRowView& rv) {
+                auto b = rv.as_bytes(0);
+                std::array<std::uint8_t, 48> leaf{};
+                if (b.size() == 48) std::memcpy(leaf.data(), b.data(), 48);
+                leaves.push_back(leaf);
+            });
         auto merkle_root = contracts::compute_merkle_root_384(leaves);
         std::string merkle_hex = to_lower_hex(merkle_root);
 
@@ -456,44 +459,49 @@ int cmd_publication_transparency_ext(std::span<const std::string_view> rest) {
 
     if (sub == "verify") {
         auto db = connect_db();
-        auto entries = db.query(
-            "SELECT seq, publication_id, prev_sha384, receipt_sha384, entry_sha384 "
-            "FROM public.article_publication_transparency ORDER BY seq ASC");
         std::array<std::uint8_t, 48> expected_prev{};
         std::int64_t expected_seq = 1;
+        std::int64_t entry_count = 0;
         bool chain_ok = true;
         bool head_sig_ok = true;
         bool slh_sig_ok = true;
         std::string err_msg;
 
-        for (const auto& r : entries.rows) {
-            std::int64_t seq = r[0].as_i64();
-            auto prev = r[2].as_bytes();
-            auto rcpt = r[3].as_bytes();
-            auto ent = r[4].as_bytes();
-            if (seq != expected_seq || prev.size() != 48 || rcpt.size() != 48 || ent.size() != 48) {
-                chain_ok = false;
-                err_msg = std::format("Transparency sequence gap or invalid hash size at seq {}", seq);
-                break;
-            }
-            if (!crypto::fixed_time_equals(prev, expected_prev)) {
-                chain_ok = false;
-                err_msg = std::format("Transparency prev_sha384 chain break at seq {}", seq);
-                break;
-            }
-            crypto::Sha384 h;
-            h.update("fsusblog:transparency-entry:v3");
-            h.update(prev);
-            h.update(rcpt);
-            auto calc = h.finalize();
-            if (!crypto::fixed_time_equals(calc, ent)) {
-                chain_ok = false;
-                err_msg = std::format("Transparency entry_sha384 mismatch at seq {}", seq);
-                break;
-            }
-            std::memcpy(expected_prev.data(), ent.data(), 48);
-            ++expected_seq;
-        }
+        // Stream every transparency row in O(1) memory via query_each instead of materializing the full table.
+        (void)db.query_each(
+            "SELECT seq, prev_sha384, receipt_sha384, entry_sha384 "
+            "FROM public.article_publication_transparency ORDER BY seq ASC",
+            {},
+            [&](const pg::PgRowView& rv) {
+                ++entry_count;
+                if (!chain_ok) return;
+                const std::int64_t seq = rv.as_i64(0);
+                const auto prev = rv.as_bytes(1);
+                const auto rcpt = rv.as_bytes(2);
+                const auto ent = rv.as_bytes(3);
+                if (seq != expected_seq || prev.size() != 48 || rcpt.size() != 48 || ent.size() != 48) {
+                    chain_ok = false;
+                    err_msg = std::format("Transparency sequence gap or invalid hash size at seq {}", seq);
+                    return;
+                }
+                if (!crypto::fixed_time_equals(prev, expected_prev)) {
+                    chain_ok = false;
+                    err_msg = std::format("Transparency prev_sha384 chain break at seq {}", seq);
+                    return;
+                }
+                crypto::Sha384 h;
+                h.update("fsusblog:transparency-entry:v3");
+                h.update(prev);
+                h.update(rcpt);
+                auto calc = h.finalize();
+                if (!crypto::fixed_time_equals(calc, ent)) {
+                    chain_ok = false;
+                    err_msg = std::format("Transparency entry_sha384 mismatch at seq {}", seq);
+                    return;
+                }
+                std::memcpy(expected_prev.data(), ent.data(), 48);
+                ++expected_seq;
+            });
 
         auto head = db.query(
             "SELECT h.seq, h.entry_sha384, h.origin, h.signature, k.public_key "
@@ -553,7 +561,7 @@ int cmd_publication_transparency_ext(std::span<const std::string_view> rest) {
         out.emplace_back("ok", chain_ok);
         out.emplace_back("mlDsa65HeadVerified", head_sig_ok);
         out.emplace_back("slhDsa192sCheckpointVerified", slh_sig_ok);
-        out.emplace_back("entryCount", static_cast<std::int64_t>(entries.row_count()));
+        out.emplace_back("entryCount", entry_count);
         out.emplace_back("headSha384", to_lower_hex(expected_prev));
         if (!err_msg.empty()) out.emplace_back("error", err_msg);
         std::cout << json::stringify(json::Value(std::move(out))) << "\n";
@@ -1188,8 +1196,8 @@ int cmd_platform_plugin_render_ext(std::span<const std::string_view> rest) {
         req_bytes.assign(s.begin(), s.end());
     }
 
-    std::string worker = "build/bin/fsusblog-plugin-worker";
-    if (sys::stat_path(worker).exists) {
+    std::string worker = sys::resolve_sibling_executable("fsusblog-plugin-worker");
+    if (!worker.empty()) {
         sys::SandboxPolicy pol;
         pol.deny_network = true;
         pol.deny_host_files = true;

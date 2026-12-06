@@ -558,7 +558,7 @@ void TieredL2Cache::invalidate(std::string_view key, bool broadcast) {
         auto dispatch = [&](std::string_view full_key) {
             if (broadcast) {
                 std::array<std::string_view, 2> del_cmd = {"DEL", full_key};
-                std::array<std::string_view, 3> pub_cmd = {"PUBLISH", "fsus:v3:cache:inv", key};
+                std::array<std::string_view, 3> pub_cmd = {"PUBLISH", "fsus:v3:invalidate", key};
                 (void)redis_->pipeline_two(del_cmd, pub_cmd);
             } else {
                 (void)redis_->del(full_key);

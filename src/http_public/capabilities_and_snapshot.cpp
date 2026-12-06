@@ -1991,29 +1991,42 @@ Publications::SnapshotBuildInput Publications::load_snapshot_inputs(pg::PgConnec
                 snap->articles[slot].revision_text = std::move(text);
             }
         };
-        std::string art_sql = std::format(
-            "SELECT a.id, ap.revision, ap.publication_id, ap.publication_no, {}"
-            "       a.created_at, a.updated_at, ap.published_at, "
-            "       arc.category_id, "
-            "       {}, "
-            "       {} "
-            "FROM public.article_publication ap "
-            "JOIN public.article a ON a.id = ap.article_id "
-            "{} "
-            "LEFT JOIN public.article_revision_category arc ON arc.article_id = ap.article_id AND arc.revision = ap.revision "
-            "{} "
-            "{} "
-            "WHERE NOT a.deleted "
-            "ORDER BY a.created_at DESC, a.id DESC",
-            use_manifest ? "" : "       ar.title, ar.body, COALESCE(ar.author_summary, ''), ",
-            has_views_tbl ? "COALESCE(art.views, 0)::int4" : "0::int4",
-            has_pub_cover ? "COALESCE(encode(apm.content_hash, 'hex'), '')" : "''::text",
-            use_manifest ? "" : "JOIN public.article_revision ar ON ar.article_id = ap.article_id AND ar.revision = ap.revision",
-            has_views_tbl ? "LEFT JOIN public.article_read_total art ON art.article_id = a.id" : "",
-            has_pub_cover
-                ? "LEFT JOIN public.article_publication_cover apc ON apc.article_id = ap.article_id AND apc.publication_id = ap.publication_id "
-                  "LEFT JOIN public.article_publication_media apm ON apm.article_id = apc.article_id AND apm.publication_id = apc.publication_id AND apm.asset_id = apc.asset_id"
-                : "");
+        // Static lookup table of the 8 SQL variants gives a stable pointer for PgConnection L0 prepared-cache hits
+        // AND streams raw binary bytea(48) content_hash instead of server-side encode(..., 'hex') (2x smaller + 0 PG hex CPU!).
+        static const std::array<std::string, 8> kArtSqlVariants = [] {
+            std::array<std::string, 8> arr{};
+            for (std::size_t idx = 0; idx < 8; ++idx) {
+                const bool m = (idx & 1u) != 0;
+                const bool v = (idx & 2u) != 0;
+                const bool c = (idx & 4u) != 0;
+                arr[idx] = std::format(
+                    "SELECT a.id, ap.revision, ap.publication_id, ap.publication_no, {}"
+                    "       a.created_at, a.updated_at, ap.published_at, "
+                    "       arc.category_id, "
+                    "       {}, "
+                    "       {} "
+                    "FROM public.article_publication ap "
+                    "JOIN public.article a ON a.id = ap.article_id "
+                    "{} "
+                    "LEFT JOIN public.article_revision_category arc ON arc.article_id = ap.article_id AND arc.revision = ap.revision "
+                    "{} "
+                    "{} "
+                    "WHERE NOT a.deleted "
+                    "ORDER BY a.created_at DESC, a.id DESC",
+                    m ? "" : "       ar.title, ar.body, COALESCE(ar.author_summary, ''), ",
+                    v ? "COALESCE(art.views, 0)::int4" : "0::int4",
+                    c ? "apm.content_hash" : "NULL::bytea",
+                    m ? "" : "JOIN public.article_revision ar ON ar.article_id = ap.article_id AND ar.revision = ap.revision",
+                    v ? "LEFT JOIN public.article_read_total art ON art.article_id = a.id" : "",
+                    c ? "LEFT JOIN public.article_publication_cover apc ON apc.article_id = ap.article_id AND apc.publication_id = ap.publication_id "
+                        "LEFT JOIN public.article_publication_media apm ON apm.article_id = apc.article_id AND apm.publication_id = apc.publication_id AND apm.asset_id = apc.asset_id"
+                      : "");
+            }
+            return arr;
+        }();
+        const std::size_t art_sql_idx =
+            (use_manifest ? 1uz : 0uz) | (has_views_tbl ? 2uz : 0uz) | (has_pub_cover ? 4uz : 0uz);
+        const std::string_view art_sql = kArtSqlVariants[art_sql_idx];
 
         auto& raw_cats = input.raw_cats;
         auto& raw_tags = input.raw_tags;
@@ -2127,9 +2140,18 @@ Publications::SnapshotBuildInput Publications::load_snapshot_inputs(pg::PgConnec
                 rec.category_id = rv.as_i32(metadata + 3);
                 input.article_has_category.push_back(!rv.is_null(metadata + 3));
                 rec.views = rv.as_i32(metadata + 4);
-                auto cover_hex = rv.as_str_view(metadata + 5);
-                if (!cover_hex.empty()) {
-                    rec.cover_url = std::format("/public-media/{}/{}/{}", rec.id, rec.published_generation, cover_hex);
+                if (!rv.is_null(metadata + 5)) {
+                    std::string cover_hex;
+                    if (rv.is_binary(metadata + 5)) {
+                        const auto raw_hash = rv.as_bytes_view(metadata + 5);
+                        if (!raw_hash.empty()) cover_hex = to_lower_hex(raw_hash);
+                    } else {
+                        const auto raw_hash = rv.as_bytes(metadata + 5);
+                        if (!raw_hash.empty()) cover_hex = to_lower_hex(raw_hash);
+                    }
+                    if (!cover_hex.empty()) {
+                        rec.cover_url = std::format("/public-media/{}/{}/{}", rec.id, rec.published_generation, cover_hex);
+                    }
                 }
                 snap->articles.push_back(std::move(rec));
                 if (!use_manifest) assign_revision(slot, rv, 4);
@@ -2305,12 +2327,20 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
     auto& snap = input.snapshot;
     auto& db_pages = input.db_pages;
     std::vector<std::uint32_t> reused_prev_slot(snap->articles.size(), std::numeric_limits<std::uint32_t>::max());
-    // Finish fresh summaries after returning the database lease and before sharing the text.
+    // Finish fresh summaries in parallel across CPU cores after returning the database lease.
     {
         auto pending_summaries = std::move(input.pending_summaries);
-        for (auto& [slot, text] : pending_summaries) {
-            text->summary = markdown::extract_summary(text->body_markdown);
-            snap->articles[slot].revision_text = std::move(text);
+        if (pending_summaries.size() >= 16) {
+            sys::run_bounded_cpu_batch(pending_summaries.size(), caps_.snapshot_prewarm_workers, [&](std::size_t idx) {
+                auto& [slot, text] = pending_summaries[idx];
+                text->summary = markdown::extract_summary(text->body_markdown);
+                snap->articles[slot].revision_text = std::move(text);
+            });
+        } else {
+            for (auto& [slot, text] : pending_summaries) {
+                text->summary = markdown::extract_summary(text->body_markdown);
+                snap->articles[slot].revision_text = std::move(text);
+            }
         }
     }
     for (const auto& [slot, previous_slot] : input.reused_revisions) {
@@ -3214,12 +3244,34 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
 }
 
 void InboxStreamHub::register_reader_socket(Uuid user_uuid, std::shared_ptr<http::WebSocketConnection> ws) {
+    if (!ws) return;
     std::lock_guard lk(mu_);
+    reader_socket_owner_[ws.get()] = user_uuid;
     reader_sockets_[user_uuid].push_back(std::move(ws));
 }
 
 void InboxStreamHub::unregister_reader_socket(Uuid user_uuid, const std::shared_ptr<http::WebSocketConnection>& ws) {
     std::lock_guard lk(mu_);
+    if (ws) reader_socket_owner_.erase(ws.get());
+    auto it = reader_sockets_.find(user_uuid);
+    if (it == reader_sockets_.end()) return;
+    std::erase_if(it->second, [&](const std::weak_ptr<http::WebSocketConnection>& w) {
+        auto sp = w.lock();
+        return !sp || sp == ws;
+    });
+    if (it->second.empty()) {
+        reader_sockets_.erase(it);
+        reader_last_wake_ns_.erase(user_uuid);
+    }
+}
+
+void InboxStreamHub::unregister_reader_socket(const std::shared_ptr<http::WebSocketConnection>& ws) {
+    if (!ws) return;
+    std::lock_guard lk(mu_);
+    auto oit = reader_socket_owner_.find(ws.get());
+    if (oit == reader_socket_owner_.end()) return;
+    const Uuid user_uuid = oit->second;
+    reader_socket_owner_.erase(oit);
     auto it = reader_sockets_.find(user_uuid);
     if (it == reader_sockets_.end()) return;
     std::erase_if(it->second, [&](const std::weak_ptr<http::WebSocketConnection>& w) {
@@ -3469,15 +3521,24 @@ std::size_t SiteTrafficAggregator::drain_pending(std::vector<std::string>& days,
     return days.size();
 }
 
+void SiteTrafficAggregator::flush_drained_to_db(
+    pg::PgConnection& db,
+    const std::vector<std::string>& days,
+    const std::vector<std::string>& regions,
+    const std::vector<std::int64_t>& counts) {
+    if (days.empty()) return;
+    db.execute_args("INSERT INTO public.site_traffic_daily (day, region, views) "
+        "SELECT d, r, v FROM unnest($1::date[], $2::text[], $3::bigint[]) AS t(d, r, v) "
+        "ON CONFLICT (day, region) DO UPDATE SET views = public.site_traffic_daily.views + EXCLUDED.views",
+        pg::PgDateArray{days}, regions, counts);
+}
+
 std::size_t SiteTrafficAggregator::flush_to_db(pg::PgConnection& db) {
     std::vector<std::string> days;
     std::vector<std::string> regions;
     std::vector<std::int64_t> counts;
     if (drain_pending(days, regions, counts) == 0) return 0;
-    db.execute_args("INSERT INTO public.site_traffic_daily (day, region, views) "
-        "SELECT d, r, v FROM unnest($1::date[], $2::text[], $3::bigint[]) AS t(d, r, v) "
-        "ON CONFLICT (day, region) DO UPDATE SET views = public.site_traffic_daily.views + EXCLUDED.views",
-        pg::PgDateArray{days}, regions, counts);
+    flush_drained_to_db(db, days, regions, counts);
     return days.size();
 }
 
@@ -3581,6 +3642,83 @@ std::string ServerRuntimeContext::admin_permission_binding(std::span<const std::
     return to_lower_hex(sha.finalize());
 }
 
+namespace {
+struct StepUpSqlBundle {
+    std::string begin_sql;
+    std::string consume_challenge_sql;
+    std::string store_proof_sql;
+    std::string consume_proof_sql;
+};
+
+[[nodiscard]] std::size_t step_up_table_slot(AdminStepUpAction action) {
+    switch (action) {
+        case AdminStepUpAction::ModerateComment: return 0;
+        case AdminStepUpAction::PublishSitePage: return 1;
+        case AdminStepUpAction::PublishArticleRollback:
+        case AdminStepUpAction::DraftArticleRollback:
+        case AdminStepUpAction::ArticleArchive:
+        case AdminStepUpAction::RestoreDeletedPublication: return 2;
+        case AdminStepUpAction::ActivateAppearance: return 3;
+        case AdminStepUpAction::ReviewCommentAppeal: return 4;
+        case AdminStepUpAction::ModerateCommentBatch: return 5;
+        case AdminStepUpAction::ActivateRootCommentPow: return 6;
+        case AdminStepUpAction::RestoreArticleTrash:
+        case AdminStepUpAction::PurgeArticleTrash: return 7;
+        case AdminStepUpAction::ChangeReaderStatus: return 8;
+        case AdminStepUpAction::UpdateSiteConfig: return 9;
+        case AdminStepUpAction::RenameAdminHandle: return 10;
+    }
+    throw BusinessError(Rejection::Invalid, "Unsupported administrator step-up action.");
+}
+
+[[nodiscard]] const StepUpSqlBundle& step_up_sql_for(AdminStepUpAction action) {
+    static constexpr std::array<std::string_view, 11> kTables = {
+        "public.admin_step_up",
+        "public.admin_site_page_step_up",
+        "public.admin_article_rollback_step_up",
+        "public.admin_appearance_step_up",
+        "public.comment_appeal_admin_step_up",
+        "public.admin_comment_batch_step_up",
+        "public.admin_root_comment_pow_step_up",
+        "public.admin_article_trash_step_up",
+        "public.admin_reader_governance_step_up",
+        "public.admin_site_config_step_up",
+        "public.admin_handle_step_up",
+    };
+    static const auto kBundles = [] {
+        std::array<StepUpSqlBundle, 11> b{};
+        for (std::size_t i = 0; i < kTables.size(); ++i) {
+            b[i].begin_sql = std::format(
+                "INSERT INTO {} (digest, principal_id, session_digest, generation, action, body_digest, options, expires_at, kind) "
+                "VALUES ($1, $2, $3, $4, $5, $6, $7, pg_catalog.clock_timestamp() + interval '120 seconds', 1) "
+                "ON CONFLICT (session_digest, kind) DO UPDATE SET "
+                "digest = EXCLUDED.digest, action = EXCLUDED.action, body_digest = EXCLUDED.body_digest, "
+                "options = EXCLUDED.options, expires_at = EXCLUDED.expires_at",
+                kTables[i]);
+            b[i].consume_challenge_sql = std::format(
+                "DELETE FROM {} WHERE digest = $1 AND principal_id = $2 AND session_digest = $3 "
+                "AND generation = $4 AND kind = 1 AND action = $5 AND expires_at > pg_catalog.clock_timestamp() "
+                "RETURNING options, body_digest",
+                kTables[i]);
+            b[i].store_proof_sql = std::format(
+                "INSERT INTO {} (digest, principal_id, session_digest, generation, action, body_digest, options, expires_at, kind) "
+                "VALUES ($1, $2, $3, $4, $5, $6, NULL, pg_catalog.clock_timestamp() + interval '45 seconds', 2) "
+                "ON CONFLICT (session_digest, kind) DO UPDATE SET "
+                "digest = EXCLUDED.digest, action = EXCLUDED.action, body_digest = EXCLUDED.body_digest, "
+                "options = NULL, expires_at = EXCLUDED.expires_at",
+                kTables[i]);
+            b[i].consume_proof_sql = std::format(
+                "DELETE FROM {} WHERE digest = $1 AND principal_id = $2 AND session_digest = $3 "
+                "AND generation = $4 AND kind = 2 AND action = $5 AND body_digest = $6 "
+                "AND expires_at > pg_catalog.clock_timestamp()",
+                kTables[i]);
+        }
+        return b;
+    }();
+    return kBundles[step_up_table_slot(action)];
+}
+} // namespace
+
 std::string_view ServerRuntimeContext::admin_step_up_table(AdminStepUpAction action) {
     switch (action) {
         case AdminStepUpAction::ModerateComment: return "public.admin_step_up";
@@ -3632,14 +3770,7 @@ std::vector<std::uint8_t> ServerRuntimeContext::begin_admin_step_up(
         "challenge", base64url_encode(challenge),
         "rpId", *capabilities.passkey_rp_id));
 
-    std::string sql = std::format(
-        "INSERT INTO {} (digest, principal_id, session_digest, generation, action, body_digest, options, expires_at, kind) "
-        "VALUES ($1, $2, $3, $4, $5, $6, $7, pg_catalog.clock_timestamp() + interval '120 seconds', 1) "
-        "ON CONFLICT (session_digest, kind) DO UPDATE SET "
-        "digest = EXCLUDED.digest, action = EXCLUDED.action, body_digest = EXCLUDED.body_digest, "
-        "options = EXCLUDED.options, expires_at = EXCLUDED.expires_at",
-        admin_step_up_table(action));
-    db.execute_args(sql,
+    db.execute_args(step_up_sql_for(action).begin_sql,
         tok_dig, admin.uuid, admin.token_digest, admin.generation, static_cast<std::int32_t>(action), body_digest, opts_json);
 
     return contracts::encode_passkey_login_begin_frame(state_tok, 60000, *capabilities.passkey_rp_id, challenge, allowed);
@@ -3664,12 +3795,8 @@ std::vector<std::uint8_t> ServerRuntimeContext::complete_admin_step_up(
     auto state_dig = crypto::Sha384::hash(*state_raw);
     sec::secure_zero(*state_raw);
 
-    std::string del_sql = std::format(
-        "DELETE FROM {} WHERE digest = $1 AND principal_id = $2 AND session_digest = $3 "
-        "AND generation = $4 AND kind = 1 AND action = $5 AND expires_at > pg_catalog.clock_timestamp() "
-        "RETURNING options, body_digest",
-        admin_step_up_table(action));
-    auto ch_rows = db.query_args(del_sql,
+    const auto& step_sql = step_up_sql_for(action);
+    auto ch_rows = db.query_args(step_sql.consume_challenge_sql,
         state_dig, admin.uuid, admin.token_digest, admin.generation, static_cast<std::int32_t>(action));
     if (ch_rows.empty()) {
         throw BusinessError(Rejection::Unauthorized, "Administrator step-up challenge expired or mismatched.");
@@ -3711,14 +3838,7 @@ std::vector<std::uint8_t> ServerRuntimeContext::complete_admin_step_up(
     std::string proof_tok = base64url_encode(proof_raw);
     auto proof_dig = crypto::Sha384::hash(proof_raw);
     sec::secure_zero(proof_raw);
-    std::string ins_sql = std::format(
-        "INSERT INTO {} (digest, principal_id, session_digest, generation, action, body_digest, options, expires_at, kind) "
-        "VALUES ($1, $2, $3, $4, $5, $6, NULL, pg_catalog.clock_timestamp() + interval '45 seconds', 2) "
-        "ON CONFLICT (session_digest, kind) DO UPDATE SET "
-        "digest = EXCLUDED.digest, action = EXCLUDED.action, body_digest = EXCLUDED.body_digest, "
-        "options = NULL, expires_at = EXCLUDED.expires_at",
-        admin_step_up_table(action));
-    db.execute_args(ins_sql,
+    db.execute_args(step_sql.store_proof_sql,
         proof_dig, admin.uuid, admin.token_digest, admin.generation, static_cast<std::int32_t>(action), body_digest);
     return contracts::encode_mfa_challenge_result_frame(true, "admin-sensitive", proof_tok);
 }
@@ -3734,12 +3854,7 @@ bool ServerRuntimeContext::consume_admin_step_up_proof(
     if (!raw || raw->size() != 32) return false;
     auto proof_dig = crypto::Sha384::hash(*raw);
     sec::secure_zero(*raw);
-    std::string sql = std::format(
-        "DELETE FROM {} WHERE digest = $1 AND principal_id = $2 AND session_digest = $3 "
-        "AND generation = $4 AND kind = 2 AND action = $5 AND body_digest = $6 "
-        "AND expires_at > pg_catalog.clock_timestamp()",
-        admin_step_up_table(action));
-    return db.execute_args(sql,
+    return db.execute_args(step_up_sql_for(action).consume_proof_sql,
         proof_dig, admin.uuid, admin.token_digest, admin.generation, static_cast<std::int32_t>(action), body_digest) == 1;
 }
 

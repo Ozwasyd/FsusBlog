@@ -1918,6 +1918,14 @@ struct BoundedSearchFrameCache {
         return true;
     }
 
+    std::shared_ptr<const Frame> try_get_nonblocking(std::string_view key) noexcept {
+        Shard& sh = shards_[std::hash<std::string_view>{}(key) & (NumShards - 1)];
+        if (!sh.mu.try_lock()) return nullptr;
+        std::unique_lock lk(sh.mu, std::adopt_lock);
+        auto it = sh.index.find(key);
+        return it == sh.index.end() ? nullptr : it->second->value;
+    }
+
     std::shared_ptr<const Frame> get_or_compute(
         std::string_view key,
         const std::function<std::vector<std::uint8_t>()>& compute_fn) {
@@ -1927,7 +1935,9 @@ struct BoundedSearchFrameCache {
         {
             std::lock_guard lk(sh.mu);
             if (auto it = sh.index.find(key); it != sh.index.end()) {
-                sh.lru.splice(sh.lru.begin(), sh.lru, it->second);
+                if (it->second != sh.lru.begin()) {
+                    sh.lru.splice(sh.lru.begin(), sh.lru, it->second);
+                }
                 return it->second->value;
             }
             if (auto pit = sh.pending.find(key); pit != sh.pending.end()) {
@@ -2108,10 +2118,12 @@ struct PublicSearchEngine::Impl {
     // Bounded LRU + SingleFlight encoded search result cache (lazily allocated on first cached-frame lookup)
     mutable std::once_flag frame_cache_once;
     mutable std::unique_ptr<BoundedSearchFrameCache> frame_cache;
+    mutable std::atomic<BoundedSearchFrameCache*> frame_cache_ptr{nullptr};
 
     [[nodiscard]] BoundedSearchFrameCache& ensure_frame_cache() const {
         std::call_once(frame_cache_once, [this]() {
             frame_cache = std::make_unique<BoundedSearchFrameCache>();
+            frame_cache_ptr.store(frame_cache.get(), std::memory_order_release);
         });
         return *frame_cache;
     }
@@ -2505,7 +2517,8 @@ void PublicSearchEngine::build_incremental(
 
         // Wide shard responses do not use precompressed pages. Only a local corpus
         // needs page gzip; offsets and digests keep the same order either way.
-        sys::run_bounded_cpu_batch(pages_to_prepare.size(), analysis_workers, [&](std::size_t job) {
+        // Use heavy-work batching (min 2 items) because each FSPK page does full shard encoding + SHA-256 + gzip!
+        sys::run_heavy_cpu_batch(pages_to_prepare.size(), analysis_workers, [&](std::size_t job) {
             const auto i = pages_to_prepare[job];
             auto& rec = built_pages[i];
             if (!rec.ram_bytes) {
@@ -3557,6 +3570,14 @@ std::vector<SearchHit> PublicSearchEngine::search(
 PublicSearchEngine::CachedFrame::CachedFrame(std::vector<std::uint8_t> frame, bool in_cache)
     : raw(std::move(frame)),
       may_cache_gzip(in_cache && raw.capacity() <= BoundedSearchFrameCache::MaxBytesPerShard / 2) {}
+
+std::shared_ptr<const PublicSearchEngine::CachedFrame> PublicSearchEngine::try_get_cached_frame_nonblocking(
+    std::string_view cache_key) const noexcept {
+    if (!impl_) return nullptr;
+    auto* cache = impl_->frame_cache_ptr.load(std::memory_order_acquire);
+    if (!cache) return nullptr;
+    return cache->try_get_nonblocking(cache_key);
+}
 
 std::shared_ptr<const PublicSearchEngine::CachedFrame> PublicSearchEngine::get_or_compute_cached_frame(
     std::string_view cache_key,

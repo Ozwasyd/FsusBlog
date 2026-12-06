@@ -529,6 +529,8 @@ public:
     };
 
     // Raw and compressed bytes share the same bounded 512-entry / 8 MiB LRU.
+    [[nodiscard]] std::shared_ptr<const CachedFrame> try_get_cached_frame_nonblocking(
+        std::string_view cache_key) const noexcept;
     [[nodiscard]] std::shared_ptr<const CachedFrame> get_or_compute_cached_frame(
         std::string_view cache_key,
         const std::function<std::vector<std::uint8_t>()>& compute_fn) const;

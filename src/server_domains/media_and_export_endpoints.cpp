@@ -579,6 +579,14 @@ void run_document_export_worker_tick(ServerRuntimeContext& runtime, std::stop_to
     };
 
     try {
+        // Skip opening a protected write transaction when no export task is queued, running, or expired.
+        {
+            auto probe_conn = runtime.pool.acquire(pg::DbClass::Background);
+            auto any_work = probe_conn.get().scalar(
+                "SELECT EXISTS (SELECT 1 FROM public.author_document_export "
+                "WHERE state IN (1, 2) OR expires_at <= pg_catalog.clock_timestamp())");
+            if (!any_work || !any_work->as_bool()) return;
+        }
         for (int i = 0; i < 2 && !stop.stop_requested(); ++i) {
             std::optional<ExportInput> job;
             {
@@ -1243,10 +1251,21 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
         auto rows = conn.get().query_args("SELECT format FROM public.private_media WHERE id = $1 AND owner_id = $2 AND phase = 1",
             *asset_id, admin.uuid);
         if (rows.empty()) return http::Response::text("Not found.", 404);
-        auto bytes = read_private_media_bytes(runtime, *asset_id);
-        if (!bytes) return http::Response::text("Not found.", 404);
-        std::vector<std::uint8_t> body = (req.method == Method::Head) ? std::vector<std::uint8_t>{} : std::move(*bytes);
-        auto resp = http::Response::bytes_owned(std::move(body), image::content_type_for(static_cast<image::MediaFormat>(rows[0][0].as_i16())), 200);
+        const std::string_view media_ct = image::content_type_for(static_cast<image::MediaFormat>(rows[0][0].as_i16()));
+        std::vector<std::uint8_t> body;
+        if (req.method == Method::Head) {
+            // Stat without reading up to 32 MiB from disk just to discard it on HEAD!
+            auto root = sys::DirFd::try_open_dir(runtime.capabilities.private_media_root, false);
+            if (!root) return http::Response::text("Not found.", 404);
+            const auto st1 = root->stat_no_follow(uuid_no_hyphens(*asset_id) + ".media");
+            const auto st2 = st1.exists ? st1 : root->stat_no_follow(asset_id->to_string());
+            if (!st2.exists || !st2.is_regular || st2.is_symlink) return http::Response::text("Not found.", 404);
+        } else {
+            auto bytes = read_private_media_bytes(runtime, *asset_id);
+            if (!bytes) return http::Response::text("Not found.", 404);
+            body = std::move(*bytes);
+        }
+        auto resp = http::Response::bytes_owned(std::move(body), media_ct, 200);
         resp.set_no_store();
         resp.set_header("Referrer-Policy", "no-referrer");
         resp.set_header("X-Content-Type-Options", "nosniff");
@@ -1397,12 +1416,25 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
             wire::FrameType::DocumentExportTaskRef));
         Uuid task_id = r.uuid();
         r.finish();
+        auto accept = req.header("Accept").value_or("");
+        const bool want_v2 = accept.find("application/vnd.fsus.document-export-receipt.v2+json") != std::string_view::npos;
+        const bool want_v1 = !want_v2 && (accept.find("application/vnd.fsus.document-export-receipt+json") != std::string_view::npos);
+        const bool receipt_only = want_v1 || want_v2;
+
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         auto admin = runtime.require_admin(conn.get(), req, false);
-        auto rows = conn.get().query_args("SELECT article_id, expected_revision, source_revision, format, state, provider, "
-            "       created_at, started_at, finished_at, expires_at, source_digest, output_digest, output "
-            "FROM public.author_document_export "
-            "WHERE owner_id = $1 AND id = $2 AND expires_at > pg_catalog.clock_timestamp()",
+        // Receipt requests only need octet_length(output) — never drag multi-MB PDF/DOCX/EPUB bytea over the wire!
+        auto rows = conn.get().query_args(
+            receipt_only
+                ? "SELECT article_id, expected_revision, source_revision, format, state, provider, "
+                  "       created_at, started_at, finished_at, expires_at, source_digest, output_digest, "
+                  "       octet_length(output)::bigint "
+                  "FROM public.author_document_export "
+                  "WHERE owner_id = $1 AND id = $2 AND expires_at > pg_catalog.clock_timestamp()"
+                : "SELECT article_id, expected_revision, source_revision, format, state, provider, "
+                  "       created_at, started_at, finished_at, expires_at, source_digest, output_digest, output "
+                  "FROM public.author_document_export "
+                  "WHERE owner_id = $1 AND id = $2 AND expires_at > pg_catalog.clock_timestamp()",
             admin.uuid, task_id);
         if (rows.empty()) throw BusinessError(Rejection::NotFound, "Export task not found or expired.");
         if (rows[0][4].as_i16() != 3 || rows[0][12].is_null) {
@@ -1414,15 +1446,10 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
             : (fmt == 2 ? "application/pdf"
             : (fmt == 3 ? "application/vnd.openxmlformats-officedocument.wordprocessingml.document" : "application/epub+zip"));
         std::string_view ext = fmt_name;
-        auto out_bytes = rows[0][12].as_bytes();
-
-        auto accept = req.header("Accept").value_or("");
-        const bool want_v2 = accept.find("application/vnd.fsus.document-export-receipt.v2+json") != std::string_view::npos;
-        const bool want_v1 = !want_v2 && (accept.find("application/vnd.fsus.document-export-receipt+json") != std::string_view::npos);
-        if (want_v1 || want_v2) {
+        if (receipt_only) {
             json::Object out_obj;
             out_obj.emplace_back("mime", std::string(ct));
-            out_obj.emplace_back("bytes", static_cast<std::int64_t>(out_bytes.size()));
+            out_obj.emplace_back("bytes", rows[0][12].as_i64());
             out_obj.emplace_back("sha384", to_lower_hex(rows[0][11].as_bytes()));
 
             json::Object doc;
@@ -1457,6 +1484,7 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
             return resp;
         }
 
+        auto out_bytes = rows[0][12].as_bytes();
         auto resp = http::Response::bytes_owned(std::move(out_bytes), ct, 200);
         resp.set_no_store();
         resp.set_header("Vary", "Accept");

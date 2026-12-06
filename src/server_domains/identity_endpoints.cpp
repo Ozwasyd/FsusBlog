@@ -282,7 +282,7 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
         auto cmd = wire::Aeds::decode_record<wire::SiteDisplayNameCommand>(
             req.require_aeds_body(wire::limits::SiteDisplayNameFrameBytes),
             wire::limits::SiteDisplayNameFrameBytes);
-        auto conn = runtime.pool.acquire();
+        auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto actor = runtime.require_reader(conn.get(), req);
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
             db.execute_args("INSERT INTO public.comment_public_handle (user_id, display_name) VALUES ($1, $2) "
@@ -313,7 +313,7 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
             "challenge", base64url_encode(challenge),
             "rpId", *runtime.capabilities.passkey_rp_id));
 
-        auto conn = runtime.pool.acquire();
+        auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
             db.execute_args("INSERT INTO public.passkey_challenge (digest, options, expires_at) "
                 "VALUES ($1, $2, pg_catalog.clock_timestamp() + interval '5 minutes')",
@@ -841,7 +841,7 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
         if (!runtime.capabilities.recovery_key_pepper) {
             return http::Response::aeds_error(404, "Recovery keys are not enabled.", {}, req.trace_id);
         }
-        auto conn = runtime.pool.acquire();
+        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         auto actor = runtime.require_reader(conn.get(), req);
         auto active = conn.get().scalar_args("SELECT EXISTS (SELECT 1 FROM public.site_recovery_key WHERE user_id = $1 AND used_at IS NULL)",
             actor.uuid);
@@ -995,7 +995,7 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
             req.require_aeds_body(wire::limits::AdminSiteConfigFrameBytes),
             wire::limits::AdminSiteConfigFrameBytes);
 
-        auto conn = runtime.pool.acquire();
+        auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto admin = runtime.require_admin(conn.get(), req, false);
 
         std::string next_seo_str = json::stringify(json::obj(
@@ -1100,7 +1100,7 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
 
     router.add(Method::Get, wire::routes::AdminSitePageRevision, [&runtime](const http::Request& req) {
         auto slug = req.route_param("slug").value_or("");
-        auto conn = runtime.pool.acquire();
+        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         (void)runtime.require_admin(conn.get(), req, false);
         auto rows = conn.get().query_args("SELECT revision, COALESCE(markdown, '') FROM public.site_page_content WHERE slug = $1",
             slug);
@@ -1117,7 +1117,7 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
         auto cmd = wire::Aeds::decode_record<wire::AdminSitePagePublish>(
             req.require_aeds_body(wire::limits::AdminSitePagePublishFrameBytes),
             wire::limits::AdminSitePagePublishFrameBytes);
-        auto conn = runtime.pool.acquire();
+        auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto admin = runtime.require_admin(conn.get(), req, false);
         std::int64_t next_rev = 0;
         const auto next_dig_arr = crypto::Sha384::hash(cmd.markdown);

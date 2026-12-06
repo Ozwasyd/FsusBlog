@@ -432,33 +432,6 @@ struct AuthorTextToken {
     return out;
 }
 
-// Parameters stay owned until the native wire pipeline has consumed the batch.
-template<std::size_t Columns>
-class PostingPipeline {
-public:
-    PostingPipeline(pg::PgConnection& db, std::string_view sql) : db_(db), sql_(sql) {
-        pending_.reserve(kBatchSize);
-    }
-    void push(std::array<pg::PgParam, Columns> row) {
-        pending_.push_back(std::move(row));
-        if (pending_.size() == kBatchSize) flush();
-    }
-    void flush() {
-        if (pending_.empty()) return;
-        std::array<pg::PgPipelineItem, kBatchSize> items{};
-        for (std::size_t i = 0; i < pending_.size(); ++i) {
-            items[i] = {sql_, pending_[i], {}, true};
-        }
-        (void)db_.execute_pipeline(std::span(items).first(pending_.size()));
-        pending_.clear();
-    }
-private:
-    static constexpr std::size_t kBatchSize = 128;
-    pg::PgConnection& db_;
-    std::string_view sql_;
-    std::vector<std::array<pg::PgParam, Columns>> pending_;
-};
-
 struct PrecomputedAuthorTextDoc {
     Uuid owner_id;
     std::int32_t article_id = 0;
@@ -526,19 +499,23 @@ void write_precomputed_article_author_text(pg::PgConnection& db, const Precomput
     db.execute_args("DELETE FROM public.author_text_posting WHERE owner_id = $1 AND article_id = $2",
         doc.owner_id, doc.article_id);
 
-    PostingPipeline<10> postings(db,
-        "INSERT INTO public.author_text_posting "
-        "(owner_id, article_id, field, ordinal, term, start_u16, end_u16, start_u8, end_u8, segment) "
-        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) ON CONFLICT DO NOTHING");
-    for (const auto& pr : doc.postings) {
-        postings.push({
-            pg::PgParam::uuid(doc.owner_id), pg::PgParam::i32(doc.article_id), pg::PgParam::i32(pr.field),
-            pg::PgParam::i32(pr.ordinal), pg::PgParam::bytea(as_bytes(pr.tok.term)),
-            pg::PgParam::i32(pr.tok.start_u16), pg::PgParam::i32(pr.tok.end_u16),
-            pg::PgParam::i32(pr.tok.start_u8), pg::PgParam::i32(pr.tok.end_u8), pg::PgParam::i32(pr.seg),
-        });
+    if (!doc.postings.empty()) {
+        // Stream binary COPY chunks directly to PostgreSQL 18 (zero per-row SQL parse/bind overhead, zero multi-MB buffer).
+        (void)db.copy_in_binary_stream(
+            "COPY public.author_text_posting "
+            "(owner_id, article_id, field, ordinal, term, start_u16, end_u16, start_u8, end_u8, segment) "
+            "FROM STDIN (FORMAT BINARY)",
+            [&](pg::PgBinaryCopyStream& stream) {
+                for (const auto& pr : doc.postings) {
+                    stream.write_row(
+                        doc.owner_id, doc.article_id, pr.field, pr.ordinal,
+                        as_bytes(pr.tok.term),
+                        pr.tok.start_u16, pr.tok.end_u16,
+                        pr.tok.start_u8, pr.tok.end_u8,
+                        pr.seg);
+                }
+            });
     }
-    postings.flush();
 }
 
 void ensure_property_schema(pg::PgConnection& db, Uuid owner_id) {
@@ -556,8 +533,9 @@ void ensure_property_schema(pg::PgConnection& db, Uuid owner_id) {
 
 void run_author_text_rebuild_tick(ServerRuntimeContext& runtime) {
     try {
-        // 1. Read stale articles outside write tx, then run SHA-384 + Markdown + Tokenization completely out-of-lock!
+        // 1. Read stale articles & check due rebuild jobs outside write tx (skip opening protected tx on idle ticks!).
         std::vector<PrecomputedAuthorTextDoc> prepared_docs;
+        bool has_due_jobs = false;
         {
             auto conn = runtime.pool.acquire(pg::DbClass::Background);
             auto stale = conn.get().query(
@@ -567,6 +545,12 @@ void run_author_text_rebuild_tick(ServerRuntimeContext& runtime) {
                 "LEFT JOIN public.author_text_document d ON d.owner_id = a.owner_id AND d.article_id = a.id "
                 "WHERE NOT a.deleted AND (d.revision IS NULL OR d.revision <> a.revision) "
                 "LIMIT 8");
+            if (stale.empty()) {
+                auto due = conn.get().scalar(
+                    "SELECT EXISTS (SELECT 1 FROM public.author_text_rebuild_job WHERE available_at <= pg_catalog.clock_timestamp())");
+                has_due_jobs = due && due->as_bool();
+                if (!has_due_jobs) return;
+            }
             prepared_docs.reserve(stale.row_count());
             for (const auto& r : stale.rows) {
                 prepared_docs.push_back(prepare_article_author_text(
@@ -604,10 +588,6 @@ void run_author_text_rebuild_tick(ServerRuntimeContext& runtime) {
                         "JOIN public.property_article pa ON pa.article_id = pv.article_id AND pa.owner_id = pv.owner_id "
                         "WHERE pv.owner_id = $1 AND pv.definition_id = $2",
                         owner, def_id);
-                    PostingPipeline<9> postings(db,
-                        "INSERT INTO public.author_text_property_posting "
-                        "(owner_id, definition_id, article_id, ordinal, term, start_u16, end_u16, start_u8, end_u8) "
-                        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT DO NOTHING");
                     for (const auto& v : vals.rows) {
                         std::int32_t aid = v[0].as_i32();
                         std::string_view raw_txt = v[3].as_str_view();
@@ -622,17 +602,23 @@ void run_author_text_rebuild_tick(ServerRuntimeContext& runtime) {
                         db.execute_args("DELETE FROM public.author_text_property_posting WHERE owner_id = $1 AND definition_id = $2 AND article_id = $3",
                             owner, def_id, aid);
                         auto toks = tokenize_author_text(raw_txt, 512);
-                        for (std::size_t ti = 0; ti < toks.size(); ++ti) {
-                            const auto& tok = toks[ti];
-                            if (tok.end_u16 > 16384 || tok.end_u8 > 65536) break;
-                            postings.push({
-                                pg::PgParam::uuid(owner), pg::PgParam::uuid(def_id), pg::PgParam::i32(aid),
-                                pg::PgParam::i32(static_cast<std::int32_t>(ti)), pg::PgParam::bytea(as_bytes(tok.term)),
-                                pg::PgParam::i32(tok.start_u16), pg::PgParam::i32(tok.end_u16),
-                                pg::PgParam::i32(tok.start_u8), pg::PgParam::i32(tok.end_u8),
-                            });
+                        if (!toks.empty()) {
+                            (void)db.copy_in_binary_stream(
+                                "COPY public.author_text_property_posting "
+                                "(owner_id, definition_id, article_id, ordinal, term, start_u16, end_u16, start_u8, end_u8) "
+                                "FROM STDIN (FORMAT BINARY)",
+                                [&](pg::PgBinaryCopyStream& stream) {
+                                    for (std::size_t ti = 0; ti < toks.size(); ++ti) {
+                                        const auto& tok = toks[ti];
+                                        if (tok.end_u16 > 16384 || tok.end_u8 > 65536) break;
+                                        stream.write_row(
+                                            owner, def_id, aid,
+                                            static_cast<std::int32_t>(ti), as_bytes(tok.term),
+                                            tok.start_u16, tok.end_u16,
+                                            tok.start_u8, tok.end_u8);
+                                    }
+                                });
                         }
-                        postings.flush();
                     }
                 }
             }
