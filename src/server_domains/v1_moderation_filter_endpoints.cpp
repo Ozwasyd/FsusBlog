@@ -105,15 +105,30 @@ struct CompiledFilterSnapshot {
     FlatAcAutomaton sensitive_ac;
     FlatAcAutomaton ad_ac;
 
-    // Anti-spam signed token-weight scoring model
+    // Anti-spam signed token-weight scoring model (3rd FlatAcAutomaton eliminates O(T*|norm|) linear scan!)
     std::string model_id = "builtin-v1";
     int model_version = 1;
     double bias = -2.2;
     double threshold = 0.75;
     std::unordered_map<std::string, double> token_weights;
+    FlatAcAutomaton spam_token_ac;
+    std::vector<double> spam_token_weights;
     double url_weight = 1.4;
     double repeat_char_weight = 1.6;
     double upper_ratio_weight = 0.9;
+
+    void compile_spam_token_ac() {
+        std::vector<std::string_view> toks;
+        toks.reserve(token_weights.size());
+        spam_token_weights.clear();
+        spam_token_weights.reserve(token_weights.size());
+        for (const auto& [tok, w] : token_weights) {
+            if (tok.empty()) continue;
+            toks.push_back(tok);
+            spam_token_weights.push_back(w);
+        }
+        spam_token_ac.build(toks, false); // norm is already normalized/lowercased!
+    }
 
     // Global runtime override
     bool global_comments_enabled = true;
@@ -134,6 +149,7 @@ struct FilterEngineState {
             {"telegram", 1.2}, {"whatsapp", 1.2}, {"加微", 2.5}, {"代开发票", 3.2},
             {"博彩", 3.0}, {"兼职刷单", 3.2}, {"点击链接", 2.0}, {"vx", 1.5},
         };
+        init->compile_spam_token_ac();
         canonical_snap = init;
         rcu_.store(std::move(init));
     }
@@ -203,6 +219,7 @@ struct FilterEngineState {
                 }
             }
         }
+        next->compile_spam_token_ac();
 
         std::lock_guard lk(writer_mu);
         next->generation = canonical_snap->generation + 1;
@@ -246,9 +263,33 @@ FilterEngineState& filter_engine() {
         z += snap.upper_ratio_weight;
     }
 
-    // Token-weight lookup
-    for (const auto& [tok, weight] : snap.token_weights) {
-        if (!tok.empty() && norm.find(tok) != std::string_view::npos) z += weight;
+    // Single-pass O(|norm|) DFA Aho-Corasick token-weight scoring (each distinct token contributes once)
+    const std::size_t ntok = snap.spam_token_weights.size();
+    if (ntok > 0) {
+        if (ntok <= 256) {
+            std::array<std::uint64_t, 4> seen{};
+            snap.spam_token_ac.scan(norm, [&](const FlatAcAutomaton::Match& m) {
+                const std::size_t pid = m.pattern_id;
+                if (pid < ntok) {
+                    const std::uint64_t bit = 1ULL << (pid & 63u);
+                    if ((seen[pid >> 6] & bit) == 0) {
+                        seen[pid >> 6] |= bit;
+                        z += snap.spam_token_weights[pid];
+                    }
+                }
+                return true;
+            });
+        } else {
+            std::vector<std::uint8_t> seen(ntok, 0);
+            snap.spam_token_ac.scan(norm, [&](const FlatAcAutomaton::Match& m) {
+                const std::size_t pid = m.pattern_id;
+                if (pid < ntok && !seen[pid]) {
+                    seen[pid] = 1;
+                    z += snap.spam_token_weights[pid];
+                }
+                return true;
+            });
+        }
     }
     return 1.0 / (1.0 + std::exp(-z));
 }

@@ -492,29 +492,44 @@ void materialize_publication_media(
     if (mrows.empty()) return;
 
     auto pub_root = sys::DirFd::open_dir(runtime.capabilities.public_media_root, true, false);
+    constexpr std::string_view kInsertPubMediaSql =
+        "INSERT INTO public.article_publication_media "
+        "(article_id, publication_id, revision, ordinal, asset_id, content_hash, format, length, width, height) "
+        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) ON CONFLICT DO NOTHING";
+    std::deque<std::vector<pg::PgParam>> param_arena;
+    std::vector<pg::PgPipelineItem> pipe;
+    pipe.reserve(mrows.rows.size());
     std::int32_t ord = 1;
     for (const auto& r : mrows.rows) {
         Uuid aid = r[0].as_uuid();
         auto hash_bytes = r[1].as_bytes();
         std::string hex = to_lower_hex(hash_bytes);
-        if (auto raw = read_private_media_bytes(runtime, aid)) {
-            if (!pub_root.stat_no_follow(hex).exists) {
+        // Check content-addressed public media file first to avoid re-reading multi-MB private blobs on republish!
+        bool ready = pub_root.stat_no_follow(hex).exists;
+        if (!ready) {
+            if (auto raw = read_private_media_bytes(runtime, aid)) {
                 pub_root.atomic_write_file(hex, *raw);
+                ready = true;
             }
-            db.execute_args("INSERT INTO public.article_publication_media "
-                "(article_id, publication_id, revision, ordinal, asset_id, content_hash, format, length, width, height) "
-                "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) ON CONFLICT DO NOTHING",
-                article_id,
-                publication_id,
-                revision,
-                ord++,
-                aid,
-                hash_bytes,
-                static_cast<std::int16_t>(r[2].as_i16()),
-                r[3].as_i32(),
-                r[4].as_i32(),
-                r[5].as_i32());
         }
+        if (ready) {
+            auto& p = param_arena.emplace_back(std::vector<pg::PgParam>{
+                pg::PgParam::i32(article_id),
+                pg::PgParam::i64(publication_id),
+                pg::PgParam::i64(revision),
+                pg::PgParam::i32(ord++),
+                pg::PgParam::uuid(aid),
+                pg::PgParam::bytea(hash_bytes),
+                pg::PgParam::i16(static_cast<std::int16_t>(r[2].as_i16())),
+                pg::PgParam::i32(r[3].as_i32()),
+                pg::PgParam::i32(r[4].as_i32()),
+                pg::PgParam::i32(r[5].as_i32()),
+            });
+            pipe.push_back({kInsertPubMediaSql, p, {}, true});
+        }
+    }
+    if (!pipe.empty()) {
+        db.execute_pipeline_discard(pipe);
     }
 
     auto cov = db.scalar("SELECT asset_id FROM public.article_revision_cover WHERE article_id = $1 AND revision = $2", rp);
@@ -1166,9 +1181,11 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
             db.execute_args("INSERT INTO public.article_revision (article_id, revision, title, body, happened_at) VALUES ($1, $2, $3, $4, pg_catalog.clock_timestamp())",
                 article_id, next_rev, arows[0][1].as_str(), arows[0][2].as_str());
             copy_revision_metadata(db, article_id, cur_rev, next_rev);
-            for (const auto& aid : assets) {
-                db.execute_args("INSERT INTO public.article_revision_media (article_id, revision, asset_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
-                    article_id, next_rev, aid);
+            if (!assets.empty()) {
+                db.execute_args(
+                    "INSERT INTO public.article_revision_media (article_id, revision, asset_id) "
+                    "SELECT $1, $2, unnest($3::uuid[]) ON CONFLICT DO NOTHING",
+                    article_id, next_rev, assets);
             }
             db.execute_args("UPDATE public.article SET revision = $1, published_revision = $1, publication_count = $2, updated_at = pg_catalog.clock_timestamp() WHERE id = $3",
                 next_rev, next_pub_no, article_id);

@@ -147,12 +147,84 @@ struct ParsedFrontmatter {
     return aid;
 }
 
+[[nodiscard]] std::vector<std::int32_t> insert_imported_articles_batch(
+    pg::PgConnection& db,
+    const Uuid& owner_id,
+    std::span<const ParsedFrontmatter> batch) {
+    std::vector<std::int32_t> created;
+    if (batch.empty()) return created;
+    created.reserve(batch.size());
+    const std::int64_t now_ms = unix_ms_now();
+    constexpr std::size_t kChunk = 256;
+    for (std::size_t base = 0; base < batch.size(); base += kChunk) {
+        const std::size_t n = std::min(kChunk, batch.size() - base);
+        std::vector<std::string> titles, bodies, summaries;
+        std::vector<std::int32_t> pub_flags;
+        titles.reserve(n);
+        bodies.reserve(n);
+        summaries.reserve(n);
+        pub_flags.reserve(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            const auto& pm = batch[base + i];
+            std::string t(pm.title.empty() ? "Untitled Import" : pm.title);
+            if (t.size() > 256) t.resize(256);
+            std::string b(pm.body.empty() ? "\n" : pm.body);
+            std::string s(pm.summary);
+            if (s.size() > 512) s.resize(512);
+            titles.push_back(std::move(t));
+            bodies.push_back(std::move(b));
+            summaries.push_back(std::move(s));
+            pub_flags.push_back(pm.publish ? 1 : 0);
+        }
+        // Single 1-RTT CTE inserts articles, revisions, publications, and comment_public_write for up to 256 docs!
+        auto rows = db.query_args(
+            "WITH inp AS ("
+            "  SELECT ord, title, body, NULLIF(summary, '') AS summary, (pub_flag <> 0) AS is_pub "
+            "  FROM unnest($2::text[], $3::text[], $4::text[], $5::int4[]) WITH ORDINALITY AS u(title, body, summary, pub_flag, ord)"
+            "), ins_art AS ("
+            "  INSERT INTO public.article (owner_id, revision, title, body, published_revision, publication_count, deleted) "
+            "  SELECT $1, 1, title, body, CASE WHEN is_pub THEN 1 ELSE NULL END, CASE WHEN is_pub THEN 1 ELSE 0 END, false "
+            "  FROM inp ORDER BY ord "
+            "  RETURNING id, title, body, (published_revision IS NOT NULL) AS is_pub"
+            "), numbered AS ("
+            "  SELECT id, title, body, is_pub, ROW_NUMBER() OVER (ORDER BY id) AS rn FROM ins_art"
+            "), ins_rev AS ("
+            "  INSERT INTO public.article_revision (article_id, revision, title, body, happened_at, author_summary) "
+            "  SELECT n.id, 1, n.title, n.body, $6, i.summary "
+            "  FROM numbered n JOIN inp i ON i.ord = n.rn"
+            "), ins_pub AS ("
+            "  INSERT INTO public.article_publication (article_id, revision, publication_no, published_at) "
+            "  SELECT id, 1, 1, $6 FROM ins_art WHERE is_pub ON CONFLICT DO NOTHING"
+            "), ins_cw AS ("
+            "  INSERT INTO public.comment_public_write (article_id) "
+            "  SELECT id FROM ins_art WHERE is_pub ON CONFLICT DO NOTHING"
+            ") "
+            "SELECT id FROM ins_art ORDER BY id ASC",
+            owner_id, titles, bodies, summaries, pub_flags, pg::PgTimestamptz{now_ms});
+        for (const auto& r : rows.rows) created.push_back(r[0].as_i32());
+    }
+    return created;
+}
+
 // Vault Watcher State (tracks mtime + size of .md files in FSUSBLOG_VAULT_DIR)
 struct VaultWatcherState {
     std::mutex mu;
     std::unordered_map<std::string, std::pair<std::int64_t, std::uint64_t>> seen_files;
     std::atomic<std::int64_t> synced_count{0};
 };
+
+struct NavSnapshotCache {
+    std::shared_mutex mu;
+    std::atomic<std::uint64_t> pin_epoch{1};
+    std::int64_t cached_gen = -1;
+    std::uint64_t cached_pin_epoch = 0;
+    std::shared_ptr<const std::vector<std::uint8_t>> frame;
+};
+
+NavSnapshotCache& nav_snapshot_cache() {
+    static NavSnapshotCache c;
+    return c;
+}
 
 VaultWatcherState& vault_state() {
     static VaultWatcherState s;
@@ -204,10 +276,10 @@ std::int64_t sync_vault_directory(ServerRuntimeContext& runtime, std::string_vie
         auto adm = db.scalar("SELECT id FROM public.blog_user WHERE role = 'admin' AND enabled ORDER BY generation_changed_at ASC LIMIT 1");
         if (!adm) return;
         Uuid owner = adm->as_uuid();
+        auto ids = insert_imported_articles_batch(db, owner, changed);
+        imported = static_cast<std::int64_t>(ids.size());
         for (const auto& pm : changed) {
-            (void)insert_imported_article(db, owner, pm.title, pm.body, pm.summary, std::nullopt, pm.publish);
-            ++imported;
-            if (pm.publish) need_refresh = true;
+            if (pm.publish) { need_refresh = true; break; }
         }
     });
     if (need_refresh) {
@@ -799,15 +871,21 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
         if (req.body.size() >= 4 && req.body[0] == 'P' && req.body[1] == 'K' && req.body[2] == 0x03 && req.body[3] == 0x04) {
             auto entries = zip::read_zip_archive(req.body, 256, 32 * 1024 * 1024);
             if (!entries) throw BusinessError(Rejection::Invalid, "Invalid ZIP archive.");
-            runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-                for (const auto& e : *entries) {
-                    if (!e.path.ends_with(".md")) continue;
-                    std::string_view raw(reinterpret_cast<const char*>(e.data.data()), e.data.size());
-                    auto pm = parse_markdown_frontmatter(raw, e.path);
-                    created_ids.push_back(insert_imported_article(db, admin.uuid, pm.title, pm.body, pm.summary, std::nullopt, pm.publish));
-                    if (pm.publish) need_refresh = true;
-                }
-            });
+            // Parse all markdown frontmatter out-of-transaction before acquiring DB write lock!
+            std::vector<ParsedFrontmatter> parsed_batch;
+            parsed_batch.reserve(entries->size());
+            for (const auto& e : *entries) {
+                if (!e.path.ends_with(".md")) continue;
+                std::string_view raw(reinterpret_cast<const char*>(e.data.data()), e.data.size());
+                auto pm = parse_markdown_frontmatter(raw, e.path);
+                if (pm.publish) need_refresh = true;
+                parsed_batch.push_back(std::move(pm));
+            }
+            if (!parsed_batch.empty()) {
+                runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
+                    created_ids = insert_imported_articles_batch(db, admin.uuid, parsed_batch);
+                });
+            }
         } else {
             auto doc = decode_json_or_aeds_body(req, 4 * 1024 * 1024);
             std::string title = std::string(doc.str_or("title"));
@@ -917,6 +995,7 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
                 "ON CONFLICT (article_id) DO UPDATE SET pin_order = EXCLUDED.pin_order, pinned_at = EXCLUDED.pinned_at",
                 aid, order);
         });
+        nav_snapshot_cache().pin_epoch.fetch_add(1, std::memory_order_release);
         return aeds_json_resp(json::obj(
             "pinned", true,
             "articleId", static_cast<std::int64_t>(aid),
@@ -929,6 +1008,7 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
             db.execute_args("DELETE FROM public.v1_article_pin WHERE article_id = $1", aid);
         });
+        nav_snapshot_cache().pin_epoch.fetch_add(1, std::memory_order_release);
         return aeds_json_resp(json::obj("pinned", false, "articleId", static_cast<std::int64_t>(aid)));
     }, {RatePolicy::Command, true});
 
@@ -1016,8 +1096,21 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
             "totalSynced", vault_state().synced_count.load(std::memory_order_relaxed)));
     }, {RatePolicy::Command, true});
 
-    router.add(Method::Get, "/api/public/navigation-snapshot.aeds", [&runtime](const http::Request& /*req*/) {
+    router.add(Method::Get, "/api/public/navigation-snapshot.aeds", [&runtime](const http::Request& req) {
         auto snap = runtime.publications.current();
+        const std::int64_t cur_gen = snap ? snap->generation : std::int64_t{0};
+        auto& ncache = nav_snapshot_cache();
+        const std::uint64_t cur_pe = ncache.pin_epoch.load(std::memory_order_acquire);
+        {
+            std::shared_lock rlk(ncache.mu);
+            if (ncache.frame && ncache.cached_gen == cur_gen && ncache.cached_pin_epoch == cur_pe) {
+                auto r = http::Response::aeds_shared(ncache.frame, *ncache.frame);
+                r.set_no_store();
+                return r;
+            }
+        }
+        if (req.on_reactor_thread) return http::Response::defer_to_work_pool(http::WorkerLane::General);
+
         json::Array cats, tags, recent;
         if (snap) {
             for (const auto& c : snap->categories) {
@@ -1040,13 +1133,26 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
             }();
             for (const auto& r : pins.rows) pinned.emplace_back(static_cast<std::int64_t>(r[0].as_i32()));
         } catch (...) {}
-        return aeds_json_resp(json::obj(
-            "generation", snap ? snap->generation : std::int64_t{0},
+        const std::string body_str = json::stringify(json::obj(
+            "generation", cur_gen,
             "categories", std::move(cats),
             "tags", std::move(tags),
             "pinnedArticleIds", std::move(pinned),
             "recentArticles", std::move(recent)));
-    }, {RatePolicy::Query});
+        auto encoded = std::make_shared<std::vector<std::uint8_t>>(
+            wire::Aeds::encode(wire::FrameType::EmptySuccess, as_bytes(body_str)));
+        {
+            std::unique_lock wlk(ncache.mu);
+            if (ncache.pin_epoch.load(std::memory_order_acquire) == cur_pe) {
+                ncache.cached_gen = cur_gen;
+                ncache.cached_pin_epoch = cur_pe;
+                ncache.frame = encoded;
+            }
+        }
+        auto r = http::Response::aeds_shared(encoded, *encoded);
+        r.set_no_store();
+        return r;
+    }, http::RouteMetadata{.rate_policy = RatePolicy::Query, .nonblocking_fast_path = true});
 
     router.add(Method::Get, "/internal/public-aot/manifest", [&runtime](const http::Request& /*req*/) {
         auto snap = runtime.publications.current();

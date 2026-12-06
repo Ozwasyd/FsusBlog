@@ -510,7 +510,9 @@ bool QuicConnection::process_decrypted_payload(
                 if (f.value > peer_max_uni_streams_) peer_max_uni_streams_ = f.value;
                 break;
             case FrameKind::ResetStream: {
-                if (!is_local_stream(f.stream_id) && is_peer_stream_closed(f.stream_id)) {
+                if ((!is_local_stream(f.stream_id) && is_peer_stream_closed(f.stream_id)) ||
+                    (is_local_stream(f.stream_id) && is_bidi_stream(f.stream_id) &&
+                     f.stream_id < next_local_bidi_id_ && find_stream(f.stream_id) == nullptr)) {
                     break;
                 }
                 auto* st = get_or_open_peer_stream(f.stream_id);
@@ -811,8 +813,10 @@ QuicConnection::StreamState* QuicConnection::get_or_open_peer_stream(std::uint64
 }
 
 bool QuicConnection::on_stream_frame(const ParsedFrame& f, std::int64_t now_ns) {
-    if (!is_local_stream(f.stream_id) && is_peer_stream_closed(f.stream_id)) {
-        // RFC 9000 §3.2: ignore retransmitted/late STREAM frames for already-closed peer streams.
+    if ((!is_local_stream(f.stream_id) && is_peer_stream_closed(f.stream_id)) ||
+        (is_local_stream(f.stream_id) && is_bidi_stream(f.stream_id) &&
+         f.stream_id < next_local_bidi_id_ && find_stream(f.stream_id) == nullptr)) {
+        // RFC 9000 §3.2: ignore retransmitted/late STREAM frames for already-closed streams.
         return true;
     }
     auto* st = get_or_open_peer_stream(f.stream_id);

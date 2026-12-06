@@ -96,6 +96,7 @@ CREATE TABLE public.v1_anon_comment_meta (
     PRIMARY KEY (article_id, comment_id),
     FOREIGN KEY (article_id, comment_id) REFERENCES public.comment (article_id, id) ON DELETE CASCADE
 );
+CREATE INDEX v1_anon_comment_meta_comment_id ON public.v1_anon_comment_meta (comment_id);
 
 -- =============================================================================
 -- 2. Content Filter Dictionaries, Anti-Spam Model & Multi-Region Legal Policies
@@ -276,6 +277,7 @@ CREATE TABLE public.v1_audit_checkpoint (
     key_id text NOT NULL,
     created_at timestamptz NOT NULL DEFAULT clock_timestamp()
 );
+CREATE INDEX v1_audit_checkpoint_seq_to ON public.v1_audit_checkpoint (seq_to DESC);
 
 -- =============================================================================
 -- 5. Observability / RUM, Cluster Membership & Zero-Downtime Deployment Fence
@@ -293,6 +295,7 @@ CREATE TABLE public.v1_rum_beacon (
 );
 CREATE INDEX v1_rum_beacon_time ON public.v1_rum_beacon (recorded_at DESC);
 CREATE INDEX v1_rum_beacon_route_time ON public.v1_rum_beacon (route, recorded_at DESC);
+CREATE INDEX v1_rum_beacon_region ON public.v1_rum_beacon (region);
 
 CREATE TABLE public.v1_cluster_node (
     node_id text PRIMARY KEY,

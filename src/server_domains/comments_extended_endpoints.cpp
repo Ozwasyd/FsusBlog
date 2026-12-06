@@ -73,6 +73,87 @@ void deliver_approved_reply_notice(
     runtime.inbox_hub.notify_reader(recipient, wire::Aeds::empty_success_frame_view());
 }
 
+struct ApprovedReplyItem {
+    std::int32_t article_id = 0;
+    std::int64_t reply_id = 0;
+    std::int64_t moderation_version = 0;
+};
+
+// Batched reply-notice delivery for AdminModerationBatchDecision: 1 query to locate all parent recipients
+// across the batch, returns recipient UUIDs to notify over WebSocket AFTER transaction commit!
+[[nodiscard]] std::vector<Uuid> deliver_approved_reply_notices_batch(
+    pg::PgConnection& db,
+    std::span<const ApprovedReplyItem> items) {
+    std::vector<Uuid> recipients_to_notify;
+    if (items.empty()) return recipients_to_notify;
+    std::vector<std::int32_t> aids;
+    std::vector<std::int64_t> cids;
+    std::vector<std::int64_t> mvers;
+    aids.reserve(items.size());
+    cids.reserve(items.size());
+    mvers.reserve(items.size());
+    for (const auto& it : items) {
+        aids.push_back(it.article_id);
+        cids.push_back(it.reply_id);
+        mvers.push_back(it.moderation_version);
+    }
+    auto rows = db.query_args(
+        "SELECT c.article_id, c.id, u.mver, p_own.user_id, c.display_name, LEFT(c.body, 300), a.title "
+        "FROM unnest($1::int4[], $2::bigint[], $3::bigint[]) AS u(aid, cid, mver) "
+        "JOIN public.comment c ON c.article_id = u.aid AND c.id = u.cid AND c.parent_id IS NOT NULL "
+        "JOIN public.comment_account_owner c_own ON c_own.article_id = c.article_id AND c_own.comment_id = c.id "
+        "JOIN public.comment_account_owner p_own ON p_own.article_id = c.article_id AND p_own.comment_id = c.parent_id "
+        "JOIN public.article a ON a.id = c.article_id "
+        "WHERE p_own.user_id <> c_own.user_id",
+        aids, cids, mvers);
+    if (rows.empty()) return recipients_to_notify;
+
+    recipients_to_notify.reserve(rows.row_count());
+    for (const auto& r : rows.rows) {
+        const std::int32_t aid = r[0].as_i32();
+        const std::int64_t rid = r[1].as_i64();
+        const std::int64_t mver = r[2].as_i64();
+        const Uuid recipient = r[3].as_uuid();
+        std::string subj = std::format("New reply on: {}", r[6].as_str().substr(0, 120));
+        std::string body = std::format("{} replied to your comment:\n\n{}", r[4].as_str(), r[5].as_str());
+
+        // Collapse 7 per-reply statements into a single 1-RTT CTE per eligible reply!
+        db.execute_args(
+            "WITH ins_conv AS ("
+            "  INSERT INTO public.inbox_conversation (account_id, subject, status, is_system, last_message_at) "
+            "  VALUES ($1, $2, 2, true, pg_catalog.clock_timestamp()) RETURNING id"
+            "), ins_msg AS ("
+            "  INSERT INTO public.inbox_message (conversation_id, sender, is_internal, body, sent_at) "
+            "  SELECT id, 2, false, $3, pg_catalog.clock_timestamp() FROM ins_conv RETURNING conversation_id, id"
+            "), upd_conv AS ("
+            "  UPDATE public.inbox_conversation c SET last_message_id = m.id FROM ins_msg m WHERE c.id = m.conversation_id"
+            "), ins_not AS ("
+            "  INSERT INTO public.comment_reply_notice "
+            "  (article_id, reply_id, recipient_id, conversation_id, message_id, moderation_version, delivered_at) "
+            "  SELECT $4, $5, $1, m.conversation_id, m.id, $6, pg_catalog.clock_timestamp() FROM ins_msg m ON CONFLICT DO NOTHING"
+            "), upd_del AS ("
+            "  INSERT INTO public.inbox_delivery (account_id, last_sequence) VALUES ($1, 1) "
+            "  ON CONFLICT (account_id) DO UPDATE SET last_sequence = public.inbox_delivery.last_sequence + 1 RETURNING last_sequence"
+            ") "
+            "INSERT INTO public.inbox_event (account_id, sequence, kind, conversation_id, message_id, occurred_at) "
+            "SELECT $1, d.last_sequence, 12::smallint, m.conversation_id, m.id, pg_catalog.clock_timestamp() "
+            "FROM ins_msg m CROSS JOIN upd_del d",
+            recipient, subj, body, aid, rid, mver);
+        recipients_to_notify.push_back(recipient);
+    }
+    // Single coalesced pg_notify per distinct recipient in the batch
+    std::vector<std::string> notif_ids;
+    notif_ids.reserve(recipients_to_notify.size());
+    for (const auto& rec : recipients_to_notify) {
+        std::string s = rec.to_string();
+        if (std::find(notif_ids.begin(), notif_ids.end(), s) == notif_ids.end()) notif_ids.push_back(std::move(s));
+    }
+    if (!notif_ids.empty()) {
+        db.execute_args("SELECT pg_catalog.pg_notify('fsus_v2_inbox', u) FROM unnest($1::text[]) AS u", notif_ids);
+    }
+    return recipients_to_notify;
+}
+
 static std::string sibling_side_sql(bool has_parent, bool before) {
     return std::format(R"SQL(
         SELECT c.id, c.parent_id, c.root_id, c.reply_to_id, c.depth, c.moderation_status, c.deleted,
@@ -945,6 +1026,7 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
         auto admin = runtime.require_admin(conn.get(), req, true);
         std::int64_t batch_id = 0;
         bool need_proof = false;
+        std::vector<Uuid> pending_ws_recipients;
 
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
             if (!runtime.consume_admin_step_up_proof(db, admin, AdminStepUpAction::ModerateCommentBatch,
@@ -1030,13 +1112,22 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
                 "SELECT $1, unnest($2::bigint[])",
                 batch_id, mod_ids);
 
+            std::vector<Uuid> notify_after_commit;
             if (decision == 1) {
+                std::vector<ApprovedReplyItem> reply_items;
+                reply_items.reserve(items.size());
                 for (const auto& it : items) {
-                    deliver_approved_reply_notice(runtime, db, it.aid, it.cid, it.cver + 1);
+                    reply_items.push_back(ApprovedReplyItem{it.aid, it.cid, it.cver + 1});
                 }
+                notify_after_commit = deliver_approved_reply_notices_batch(db, reply_items);
             }
+            // Note: WebSocket notifications fire post-commit below so rolled-back transactions never notify!
+            pending_ws_recipients = std::move(notify_after_commit);
         });
         if (need_proof) return http::Response::aeds_error(428, "MFA_PROOF_REQUIRED", {}, req.trace_id);
+        for (const auto& rec : pending_ws_recipients) {
+            runtime.inbox_hub.notify_reader(rec, wire::Aeds::empty_success_frame_view());
+        }
         wire::Writer w;
         w.i64(batch_id).i32(cnt);
         auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::AdminModerationBatchReceipt, w.written()));

@@ -325,8 +325,21 @@ void apply_canvas_snapshot(
     std::array<pg::PgParam, 1> dp = {pg::PgParam::uuid(canvas_id)};
     db.execute("DELETE FROM public.canvas_edge WHERE canvas_id = $1", dp);
     db.execute("DELETE FROM public.canvas_node WHERE canvas_id = $1", dp);
-    for (const auto& n : nodes) upsert_canvas_node(db, canvas_id, n);
-    for (const auto& e : edges) upsert_canvas_edge(db, canvas_id, e);
+    if (!nodes.empty() || !edges.empty()) {
+        std::vector<std::vector<pg::PgParam>> param_arena;
+        param_arena.reserve(nodes.size() + edges.size());
+        std::vector<pg::PgPipelineItem> pipe;
+        pipe.reserve(nodes.size() + edges.size());
+        for (const auto& n : nodes) {
+            param_arena.push_back(make_canvas_node_params(canvas_id, n));
+            pipe.push_back({kUpsertCanvasNodeSql, param_arena.back(), {}, true});
+        }
+        for (const auto& e : edges) {
+            param_arena.push_back(make_canvas_edge_params(canvas_id, e));
+            pipe.push_back({kUpsertCanvasEdgeSql, param_arena.back(), {}, true});
+        }
+        (void)db.execute_pipeline(pipe);
+    }
     ncnt_out = nc;
     ecnt_out = ec;
 }
@@ -440,67 +453,90 @@ public:
         pending_.clear();
     }
 private:
-    static constexpr std::size_t kBatchSize = 64;
+    static constexpr std::size_t kBatchSize = 128;
     pg::PgConnection& db_;
     std::string_view sql_;
     std::vector<std::array<pg::PgParam, Columns>> pending_;
 };
 
-void index_article_author_text(
-    pg::PgConnection& db,
+struct PrecomputedAuthorTextDoc {
+    Uuid owner_id;
+    std::int32_t article_id = 0;
+    std::int64_t revision = 0;
+    std::array<std::uint8_t, 48> t_dig{};
+    std::array<std::uint8_t, 48> b_dig{};
+    std::array<std::uint8_t, 48> s_dig{};
+    struct PostingRow {
+        std::int32_t field = 0;
+        std::int32_t ordinal = 0;
+        AuthorTextToken tok;
+        std::int32_t seg = 0;
+    };
+    std::vector<PostingRow> postings;
+};
+
+[[nodiscard]] PrecomputedAuthorTextDoc prepare_article_author_text(
     Uuid owner_id,
     std::int32_t article_id,
     std::int64_t revision,
     std::string_view title,
     std::string_view body,
     std::string_view summary) {
-    auto t_dig = crypto::Sha384::hash(title);
-    auto b_dig = crypto::Sha384::hash(body);
-    auto s_dig = crypto::Sha384::hash(summary);
+    PrecomputedAuthorTextDoc doc;
+    doc.owner_id = owner_id;
+    doc.article_id = article_id;
+    doc.revision = revision;
+    doc.t_dig = crypto::Sha384::hash(title);
+    doc.b_dig = crypto::Sha384::hash(body);
+    doc.s_dig = crypto::Sha384::hash(summary);
 
+    auto append_field = [&](std::int32_t field, std::string_view content) {
+        auto toks = tokenize_author_text(content, 2000);
+        for (std::size_t idx = 0; idx < toks.size(); ++idx) {
+            auto& tk = toks[idx];
+            if (tk.term.empty() || tk.term.size() > 512) continue;
+            doc.postings.push_back({field, static_cast<std::int32_t>(idx), std::move(tk), 0});
+        }
+    };
+    append_field(1, title);
+    append_field(2, body);
+    if (!summary.empty()) append_field(3, summary);
+
+    auto analyzed = markdown::analyze_markdown(body, false);
+    std::int32_t ord4 = 0;
+    for (std::size_t hi = 0; hi < analyzed.headings.size() && ord4 < 2000; ++hi) {
+        auto htoks = tokenize_author_text(analyzed.headings[hi].text, 64);
+        for (auto& tk : htoks) {
+            if (tk.term.empty() || tk.term.size() > 512) continue;
+            doc.postings.push_back({4, ord4++, std::move(tk), static_cast<std::int32_t>(hi + 1)});
+        }
+    }
+    return doc;
+}
+
+void write_precomputed_article_author_text(pg::PgConnection& db, const PrecomputedAuthorTextDoc& doc) {
     db.execute_args("INSERT INTO public.author_text_document "
         "(owner_id, article_id, revision, profile, title_digest, body_digest, summary_digest) "
         "VALUES ($1, $2, $3, $4, $5, $6, $7) "
         "ON CONFLICT (owner_id, article_id) DO UPDATE SET "
         "revision = EXCLUDED.revision, profile = EXCLUDED.profile, "
         "title_digest = EXCLUDED.title_digest, body_digest = EXCLUDED.body_digest, summary_digest = EXCLUDED.summary_digest",
-        owner_id, article_id, revision, 3, t_dig, b_dig, s_dig);
+        doc.owner_id, doc.article_id, doc.revision, 3, doc.t_dig, doc.b_dig, doc.s_dig);
 
-    db.execute_args("DELETE FROM public.author_text_posting WHERE owner_id = $1 AND article_id = $2", owner_id, article_id);
+    db.execute_args("DELETE FROM public.author_text_posting WHERE owner_id = $1 AND article_id = $2",
+        doc.owner_id, doc.article_id);
 
     PostingPipeline<10> postings(db,
         "INSERT INTO public.author_text_posting "
         "(owner_id, article_id, field, ordinal, term, start_u16, end_u16, start_u8, end_u8, segment) "
         "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) ON CONFLICT DO NOTHING");
-    auto enqueue_posting = [&](std::int32_t field, std::int32_t ordinal, const AuthorTextToken& tk, std::int32_t seg) {
+    for (const auto& pr : doc.postings) {
         postings.push({
-            pg::PgParam::uuid(owner_id), pg::PgParam::i32(article_id), pg::PgParam::i32(field),
-            pg::PgParam::i32(ordinal), pg::PgParam::bytea(as_bytes(tk.term)),
-            pg::PgParam::i32(tk.start_u16), pg::PgParam::i32(tk.end_u16),
-            pg::PgParam::i32(tk.start_u8), pg::PgParam::i32(tk.end_u8), pg::PgParam::i32(seg),
+            pg::PgParam::uuid(doc.owner_id), pg::PgParam::i32(doc.article_id), pg::PgParam::i32(pr.field),
+            pg::PgParam::i32(pr.ordinal), pg::PgParam::bytea(as_bytes(pr.tok.term)),
+            pg::PgParam::i32(pr.tok.start_u16), pg::PgParam::i32(pr.tok.end_u16),
+            pg::PgParam::i32(pr.tok.start_u8), pg::PgParam::i32(pr.tok.end_u8), pg::PgParam::i32(pr.seg),
         });
-    };
-    auto insert_field = [&](std::int32_t field, std::string_view content) {
-        auto toks = tokenize_author_text(content, 2000);
-        for (std::size_t idx = 0; idx < toks.size(); ++idx) {
-            const auto& tk = toks[idx];
-            if (tk.term.empty() || tk.term.size() > 512) continue;
-            enqueue_posting(field, static_cast<std::int32_t>(idx), tk, 0);
-        }
-    };
-
-    insert_field(1, title);
-    insert_field(2, body);
-    if (!summary.empty()) insert_field(3, summary);
-
-    auto analyzed = markdown::analyze_markdown(body, false);
-    std::int32_t ord4 = 0;
-    for (std::size_t hi = 0; hi < analyzed.headings.size() && ord4 < 2000; ++hi) {
-        auto htoks = tokenize_author_text(analyzed.headings[hi].text, 64);
-        for (const auto& tk : htoks) {
-            if (tk.term.empty() || tk.term.size() > 512) continue;
-            enqueue_posting(4, ord4++, tk, static_cast<std::int32_t>(hi + 1));
-        }
     }
     postings.flush();
 }
@@ -520,20 +556,34 @@ void ensure_property_schema(pg::PgConnection& db, Uuid owner_id) {
 
 void run_author_text_rebuild_tick(ServerRuntimeContext& runtime) {
     try {
-        auto conn = runtime.pool.acquire(pg::DbClass::Background);
-        runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            // 1. Index up to 8 stale or missing articles per tick
-            auto stale = db.query(
+        // 1. Read stale articles outside write tx, then run SHA-384 + Markdown + Tokenization completely out-of-lock!
+        std::vector<PrecomputedAuthorTextDoc> prepared_docs;
+        {
+            auto conn = runtime.pool.acquire(pg::DbClass::Background);
+            auto stale = conn.get().query(
                 "SELECT a.owner_id, a.id, a.revision, a.title, a.body, COALESCE(ar.author_summary, '') "
                 "FROM public.article a "
                 "JOIN public.article_revision ar ON ar.article_id = a.id AND ar.revision = a.revision "
                 "LEFT JOIN public.author_text_document d ON d.owner_id = a.owner_id AND d.article_id = a.id "
                 "WHERE NOT a.deleted AND (d.revision IS NULL OR d.revision <> a.revision) "
                 "LIMIT 8");
+            prepared_docs.reserve(stale.row_count());
             for (const auto& r : stale.rows) {
-                index_article_author_text(
-                    db, r[0].as_uuid(), r[1].as_i32(), r[2].as_i64(),
-                    r[3].as_str(), r[4].as_str(), r[5].as_str());
+                prepared_docs.push_back(prepare_article_author_text(
+                    r[0].as_uuid(), r[1].as_i32(), r[2].as_i64(),
+                    r[3].as_str_view(), r[4].as_str_view(), r[5].as_str_view()));
+            }
+        }
+
+        auto conn = runtime.pool.acquire(pg::DbClass::Background);
+        runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
+            for (const auto& doc : prepared_docs) {
+                // Re-check current revision inside short write tx to prevent stale overwrite under concurrent edits.
+                auto cur_rev = db.scalar_args(
+                    "SELECT revision FROM public.article WHERE id = $1 AND owner_id = $2 AND NOT deleted",
+                    doc.article_id, doc.owner_id);
+                if (!cur_rev || cur_rev->as_i64() != doc.revision) continue;
+                write_precomputed_article_author_text(db, doc);
             }
 
             // 2. Process queued author_text_rebuild_job rows
@@ -560,7 +610,7 @@ void run_author_text_rebuild_tick(ServerRuntimeContext& runtime) {
                         "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT DO NOTHING");
                     for (const auto& v : vals.rows) {
                         std::int32_t aid = v[0].as_i32();
-                        std::string raw_txt = v[3].as_str();
+                        std::string_view raw_txt = v[3].as_str_view();
                         auto sdig = crypto::Sha384::hash(raw_txt);
                         db.execute_args("INSERT INTO public.author_text_property_document "
                             "(owner_id, definition_id, article_id, definition_revision, value_revision, source_digest) "
@@ -1345,73 +1395,93 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
         auto bundle = r.bytes(wire::limits::CanvasBundleBytes);
         r.finish();
 
-        if (to_lower_hex(crypto::Sha384::hash(bundle)) != expected_dig) {
+        const auto bundle_dig = crypto::Sha384::hash(bundle);
+        if (to_lower_hex(bundle_dig) != expected_dig) {
             throw BusinessError(Rejection::Invalid, "Canvas bundle digest mismatch.");
         }
         auto doc = parse_canvas_bundle_json(bundle);
         if (!doc || !doc->is_object()) throw BusinessError(Rejection::Invalid, "Invalid bundle JSON.");
+
+        // Parse & validate all canvas nodes/edges outside DB connection and write transaction!
+        std::string title = doc->find("title") ? std::string(doc->find("title")->as_str()) : std::string("Imported Canvas");
+        std::int32_t vx = static_cast<std::int32_t>(doc->find("viewportX") ? doc->find("viewportX")->as_i64(0) : 0);
+        std::int32_t vy = static_cast<std::int32_t>(doc->find("viewportY") ? doc->find("viewportY")->as_i64(0) : 0);
+        std::int32_t vz = std::clamp(static_cast<std::int32_t>(doc->find("viewportZoom") ? doc->find("viewportZoom")->as_i64(1000) : 1000), 100, 4000);
+        std::vector<CanvasNodeModel> parsed_nodes;
+        std::vector<CanvasEdgeModel> parsed_edges;
+        if (auto* jn = doc->find("nodes"); jn && jn->is_array()) {
+            parsed_nodes.reserve(jn->as_array().size());
+            std::int32_t slot = 1;
+            for (const auto& item : jn->as_array()) {
+                CanvasNodeModel n;
+                n.id = Uuid::parse(item.find("id") ? item.find("id")->as_str() : "").value_or(crypto::make_uuid_v4());
+                n.kind = static_cast<std::int32_t>(item.i64_or("kind", 3));
+                n.x = static_cast<std::int32_t>(item.i64_or("x", 0));
+                n.y = static_cast<std::int32_t>(item.i64_or("y", 0));
+                n.width = std::clamp(static_cast<std::int32_t>(item.i64_or("width", 3200)), 2400, 409600);
+                n.height = std::clamp(static_cast<std::int32_t>(item.i64_or("height", 2400)), 2400, 409600);
+                if (n.kind <= 2) {
+                    if (auto mit = mappings.find(slot); mit != mappings.end()) {
+                        n.article_id = mit->second.first;
+                        if (mit->second.second > 0) n.pinned_revision = mit->second.second;
+                    }
+                    if (item.find("anchor")) n.anchor = item.find("anchor")->as_str();
+                    ++slot;
+                } else if (item.find("text")) {
+                    n.text = item.find("text")->as_str();
+                }
+                parsed_nodes.push_back(std::move(n));
+            }
+        }
+        if (auto* je = doc->find("edges"); je && je->is_array()) {
+            parsed_edges.reserve(je->as_array().size());
+            for (const auto& item : je->as_array()) {
+                auto src = Uuid::parse(item.find("source") ? item.find("source")->as_str() : "");
+                auto dst = Uuid::parse(item.find("target") ? item.find("target")->as_str() : "");
+                if (!src || !dst) continue;
+                CanvasEdgeModel e;
+                e.id = Uuid::parse(item.find("id") ? item.find("id")->as_str() : "").value_or(crypto::make_uuid_v4());
+                e.kind = static_cast<std::int32_t>(item.i64_or("kind", 0));
+                e.source_node_id = *src;
+                e.target_node_id = *dst;
+                e.sort_order = static_cast<std::int32_t>(item.i64_or("order", 0));
+                if (item.find("label")) e.label = item.find("label")->as_str();
+                parsed_edges.push_back(std::move(e));
+            }
+        }
+        const std::int32_t ncnt = static_cast<std::int32_t>(parsed_nodes.size());
+        const std::int32_t ecnt = static_cast<std::int32_t>(parsed_edges.size());
 
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto admin = runtime.require_admin(conn.get(), req, false);
         wire::Writer out_w;
 
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            std::string title = doc->find("title") ? std::string(doc->find("title")->as_str()) : std::string("Imported Canvas");
-            std::int32_t vx = static_cast<std::int32_t>(doc->find("viewportX") ? doc->find("viewportX")->as_i64(0) : 0);
-            std::int32_t vy = static_cast<std::int32_t>(doc->find("viewportY") ? doc->find("viewportY")->as_i64(0) : 0);
-            std::int32_t vz = std::clamp(static_cast<std::int32_t>(doc->find("viewportZoom") ? doc->find("viewportZoom")->as_i64(1000) : 1000), 100, 4000);
-
             db.execute_args("INSERT INTO public.authoring_canvas "
                 "(id, owner_id, revision, title, viewport_x, viewport_y, viewport_zoom, deleted, touched_at) "
                 "VALUES ($1, $2, 1, $3, $4, $5, $6, false, pg_catalog.clock_timestamp())",
                 canvas_id, admin.uuid, title, vx, vy, vz);
 
-            std::int32_t ncnt = 0, ecnt = 0, slot = 1;
-            if (auto* jn = doc->find("nodes"); jn && jn->is_array()) {
-                for (const auto& item : jn->as_array()) {
-                    CanvasNodeModel n;
-                    n.id = Uuid::parse(item.find("id") ? item.find("id")->as_str() : "").value_or(crypto::make_uuid_v4());
-                    n.kind = static_cast<std::int32_t>(item.i64_or("kind", 3));
-                    n.x = static_cast<std::int32_t>(item.i64_or("x", 0));
-                    n.y = static_cast<std::int32_t>(item.i64_or("y", 0));
-                    n.width = std::clamp(static_cast<std::int32_t>(item.i64_or("width", 3200)), 2400, 409600);
-                    n.height = std::clamp(static_cast<std::int32_t>(item.i64_or("height", 2400)), 2400, 409600);
-                    if (n.kind <= 2) {
-                        if (auto mit = mappings.find(slot); mit != mappings.end()) {
-                            n.article_id = mit->second.first;
-                            if (mit->second.second > 0) n.pinned_revision = mit->second.second;
-                        }
-                        if (item.find("anchor")) n.anchor = item.find("anchor")->as_str();
-                        ++slot;
-                    } else if (item.find("text")) {
-                        n.text = item.find("text")->as_str();
-                    }
-                    upsert_canvas_node(db, canvas_id, n);
-                    ++ncnt;
+            if (!parsed_nodes.empty() || !parsed_edges.empty()) {
+                std::vector<std::vector<pg::PgParam>> param_arena;
+                param_arena.reserve(parsed_nodes.size() + parsed_edges.size());
+                std::vector<pg::PgPipelineItem> pipe;
+                pipe.reserve(parsed_nodes.size() + parsed_edges.size());
+                for (const auto& n : parsed_nodes) {
+                    param_arena.push_back(make_canvas_node_params(canvas_id, n));
+                    pipe.push_back({kUpsertCanvasNodeSql, param_arena.back(), {}, true});
                 }
-            }
-            if (auto* je = doc->find("edges"); je && je->is_array()) {
-                for (const auto& item : je->as_array()) {
-                    auto src = Uuid::parse(item.find("source") ? item.find("source")->as_str() : "");
-                    auto dst = Uuid::parse(item.find("target") ? item.find("target")->as_str() : "");
-                    if (!src || !dst) continue;
-                    CanvasEdgeModel e;
-                    e.id = Uuid::parse(item.find("id") ? item.find("id")->as_str() : "").value_or(crypto::make_uuid_v4());
-                    e.kind = static_cast<std::int32_t>(item.i64_or("kind", 0));
-                    e.source_node_id = *src;
-                    e.target_node_id = *dst;
-                    e.sort_order = static_cast<std::int32_t>(item.i64_or("order", 0));
-                    if (item.find("label")) e.label = item.find("label")->as_str();
-                    upsert_canvas_edge(db, canvas_id, e);
-                    ++ecnt;
+                for (const auto& e : parsed_edges) {
+                    param_arena.push_back(make_canvas_edge_params(canvas_id, e));
+                    pipe.push_back({kUpsertCanvasEdgeSql, param_arena.back(), {}, true});
                 }
+                (void)db.execute_pipeline(pipe);
             }
-            auto fp = crypto::Sha384::hash(bundle);
             auto ts = db.scalar_args("INSERT INTO public.canvas_document_event "
                 "(canvas_id, revision, actor_id, command_id, command_kind, fingerprint, title, "
                 " viewport_x, viewport_y, viewport_zoom, deleted, node_count, edge_count, touched_at) "
                 "VALUES ($1, 1, $2, $3, 0, $4, $5, $6, $7, $8, false, $9, $10, pg_catalog.clock_timestamp()) RETURNING touched_at",
-                canvas_id, admin.uuid, command_id, fp, title, vx, vy, vz, ncnt, ecnt);
+                canvas_id, admin.uuid, command_id, bundle_dig, title, vx, vy, vz, ncnt, ecnt);
             write_canvas_receipt(out_w, canvas_id, 1, title, vx, vy, vz, false, ncnt, ecnt, ts ? ts->as_unix_ms() : unix_ms_now());
         });
         auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::CanvasGraphReceipt, out_w.written()));
@@ -1926,17 +1996,32 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
             auto vrev = db.scalar_args("INSERT INTO public.property_article (article_id, owner_id, revision) VALUES ($1, $2, 1) "
                 "ON CONFLICT (article_id) DO UPDATE SET revision = public.property_article.revision + 1 RETURNING revision",
                 article_id, admin.uuid)->as_i64();
-            for (const auto& it : items) {
-                if (it.val.tag == -2) {
-                    db.execute_args("DELETE FROM public.property_value WHERE article_id = $1 AND definition_id = $2",
-                        article_id, it.def_id);
-                } else {
-                    std::string jv = prop_val_to_json(it.val);
-                    db.execute_args("INSERT INTO public.property_value (article_id, owner_id, definition_id, data, references_ids) "
-                        "VALUES ($1, $2, $3, $4::jsonb, $5) "
-                        "ON CONFLICT (article_id, definition_id) DO UPDATE SET data = EXCLUDED.data, references_ids = EXCLUDED.references_ids",
-                        article_id, admin.uuid, it.def_id, jv, it.val.int_list);
+            if (!items.empty()) {
+                static constexpr std::string_view kDelPropSql =
+                    "DELETE FROM public.property_value WHERE article_id = $1 AND definition_id = $2";
+                static constexpr std::string_view kUpsertPropSql =
+                    "INSERT INTO public.property_value (article_id, owner_id, definition_id, data, references_ids) "
+                    "VALUES ($1, $2, $3, $4::jsonb, $5) "
+                    "ON CONFLICT (article_id, definition_id) DO UPDATE SET data = EXCLUDED.data, references_ids = EXCLUDED.references_ids";
+                std::vector<std::vector<pg::PgParam>> param_arena;
+                param_arena.reserve(items.size());
+                std::vector<pg::PgPipelineItem> pipe;
+                pipe.reserve(items.size());
+                for (const auto& it : items) {
+                    if (it.val.tag == -2) {
+                        param_arena.push_back({pg::PgParam::i32(article_id), pg::PgParam::uuid(it.def_id)});
+                        pipe.push_back({kDelPropSql, param_arena.back(), {}, true});
+                    } else {
+                        std::string jv = prop_val_to_json(it.val);
+                        param_arena.push_back({
+                            pg::PgParam::i32(article_id), pg::PgParam::uuid(admin.uuid),
+                            pg::PgParam::uuid(it.def_id), pg::PgParam::text(jv),
+                            pg::PgParam::i32_array(it.val.int_list),
+                        });
+                        pipe.push_back({kUpsertPropSql, param_arena.back(), {}, true});
+                    }
                 }
+                (void)db.execute_pipeline(pipe);
             }
             std::int64_t sr = db.scalar_args("SELECT revision FROM public.property_schema WHERE owner_id = $1", admin.uuid)->as_i64();
             out = wire::PropertyValueBatchReceipt{article_id, sr, vrev, req_id};
@@ -2365,10 +2450,12 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
                 }
                 auto pos = std::find(order.begin(), order.end(), before_id);
                 order.insert(pos, vid);
-                for (std::size_t idx = 0; idx < order.size(); ++idx) {
-                    db.execute_args("INSERT INTO public.author_saved_view_pin (site_id, owner_id, view_id, pin_order) VALUES ($1, $2, $3, $4) "
+                if (!order.empty()) {
+                    db.execute_args(
+                        "INSERT INTO public.author_saved_view_pin (site_id, owner_id, view_id, pin_order) "
+                        "SELECT $1, $2, u.vid, u.ord::int FROM unnest($3::uuid[]) WITH ORDINALITY AS u(vid, ord) "
                         "ON CONFLICT (site_id, owner_id, view_id) DO UPDATE SET pin_order = EXCLUDED.pin_order",
-                        site_id, admin.uuid, order[idx], static_cast<std::int32_t>(idx + 1));
+                        site_id, admin.uuid, order);
                 }
             }
 
@@ -2798,13 +2885,19 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
 
         std::vector<pg::PgParam> qp;
         qp.push_back(pg::PgParam::uuid(admin.uuid));
-        std::string sql =
-            "SELECT a.id, a.revision, a.title, a.body, COALESCE(ar.author_summary, ''), "
-            "       (a.published_revision IS NOT NULL), (s.article_id IS NOT NULL), a.publication_count "
-            "FROM public.article a "
-            "LEFT JOIN public.article_revision ar ON ar.article_id = a.id AND ar.revision = a.revision "
-            "LEFT JOIN public.article_schedule s ON s.article_id = a.id AND s.revision = a.revision "
-            "WHERE a.owner_id = $1 AND NOT a.deleted";
+        // Avoid transferring multi-MB article bodies when max_field < 2 or when SQL can filter non-matching rows!
+        std::string sql = (max_field >= 2)
+            ? "SELECT a.id, a.revision, a.title, a.body, COALESCE(ar.author_summary, ''), "
+              "       (a.published_revision IS NOT NULL), (s.article_id IS NOT NULL), a.publication_count "
+              "FROM public.article a "
+              "LEFT JOIN public.article_revision ar ON ar.article_id = a.id AND ar.revision = a.revision "
+              "LEFT JOIN public.article_schedule s ON s.article_id = a.id AND s.revision = a.revision "
+              "WHERE a.owner_id = $1 AND NOT a.deleted"
+            : "SELECT a.id, a.revision, a.title, ''::text, ''::text, "
+              "       (a.published_revision IS NOT NULL), (s.article_id IS NOT NULL), a.publication_count "
+              "FROM public.article a "
+              "LEFT JOIN public.article_schedule s ON s.article_id = a.id AND s.revision = a.revision "
+              "WHERE a.owner_id = $1 AND NOT a.deleted";
         if (from_ms) {
             qp.push_back(pg::PgParam::timestamptz_ms(*from_ms));
             sql += std::format(" AND a.updated_at >= ${}", qp.size());
@@ -2812,6 +2905,18 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
         if (until_ms) {
             qp.push_back(pg::PgParam::timestamptz_ms(*until_ms));
             sql += std::format(" AND a.updated_at < ${}", qp.size());
+        }
+        if (!needle.empty() && !prop_text_id) {
+            std::string like_pat = "%" + escape_sql_like(needle) + "%";
+            qp.push_back(pg::PgParam::text(like_pat));
+            const std::size_t p_idx = qp.size();
+            if (max_field == 1) {
+                sql += std::format(" AND a.title ILIKE ${} ESCAPE '\\'", p_idx);
+            } else if (max_field == 2) {
+                sql += std::format(" AND (a.title ILIKE ${0} ESCAPE '\\' OR a.body ILIKE ${0} ESCAPE '\\')", p_idx);
+            } else {
+                sql += std::format(" AND (a.title ILIKE ${0} ESCAPE '\\' OR a.body ILIKE ${0} ESCAPE '\\' OR COALESCE(ar.author_summary, '') ILIKE ${0} ESCAPE '\\')", p_idx);
+            }
         }
         sql += " ORDER BY a.id DESC LIMIT 200";
         auto arows = conn.get().query(sql, qp);
