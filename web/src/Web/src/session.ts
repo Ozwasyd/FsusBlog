@@ -1,8 +1,7 @@
 import { createSessionExpiry, createSessionRead } from './sessionLifecycle'
 import { computed, shallowRef } from 'vue'
 import { api, ApiError, type Session } from '../../Contracts/client'
-import { beginPasskeyProvision, completePasskeyProvision, loginWithPasskey } from '../../Contracts/passkey'
-import { completeMfaLogin, type Factor } from '../../Contracts/mfa'
+import type { Factor } from '../../Contracts/mfa'
 import { hasSiteRefreshCookie, signOutSiteRefresh } from '../../Contracts/site-refresh'
 import { purgeVerifiedDraftScope, verifyDraftScope } from './authoring/draftScope'
 import { announceSiteAuthChange, readSiteAuthority, refreshSiteAuthority, withSiteAuthMutation } from './site-refresh-coordination'
@@ -80,6 +79,7 @@ export async function signInWithPasskey(signal?: AbortSignal, rememberMe = false
   pendingMfa = undefined
   const box: { outcome: PasskeySignInResult } = { outcome: { kind: 'aborted' } }
   const accepted = await mutateLogin(async () => {
+    const { loginWithPasskey } = await import('../../Contracts/passkey')
     const result = await loginWithPasskey(signal, rememberMe)
     if (result.status === 'mfa') {
       box.outcome = { kind: 'mfa', token: result.token }
@@ -95,7 +95,10 @@ export async function signInWithPasskey(signal?: AbortSignal, rememberMe = false
 }
 
 export async function signInWithMfa(token: string, factor: Factor, signal?: AbortSignal) {
-  if (await mutateLogin(() => completeMfaLogin(token, factor, signal), signal)) cancelMfaLogin(token)
+  if (await mutateLogin(async () => {
+    const { completeMfaLogin } = await import('../../Contracts/mfa')
+    return completeMfaLogin(token, factor, signal)
+  }, signal)) cancelMfaLogin(token)
 }
 
 export function cancelMfaLogin(token: string) {
@@ -105,6 +108,7 @@ export function cancelMfaLogin(token: string) {
 export async function registerFirstPasskey(ticket: string, signal?: AbortSignal) {
   pendingMfa = undefined
   await mutateLogin(async () => {
+    const { beginPasskeyProvision, completePasskeyProvision } = await import('../../Contracts/passkey')
     const started = await beginPasskeyProvision(ticket, signal)
     await completePasskeyProvision(started, signal)
     return null

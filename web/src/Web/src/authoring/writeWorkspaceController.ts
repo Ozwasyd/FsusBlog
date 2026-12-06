@@ -182,14 +182,33 @@ export function createWriteWorkspaceController(ports: WriteWorkspaceControllerPo
   let state: WriteWorkspaceState = initialWorkspaceState(ports.initialPersistentWorkspace, ports.initialAuthorizationReady)
   let layoutStarted = false, workspaceIdentity: number | undefined, persistedSession: string | undefined
   let navigation = 0, explicitNavigation: NavigationIntent | undefined, summarySaveSequence = 0, disposed = false
+  let cachedFlags: {
+    state: WriteWorkspaceState; articleId: number | undefined; session: Session | null
+    recoveryItemsCount: number; recoveryChecking: boolean; value: WriteWorkspaceFlags
+  } | undefined
 
   function emit(): void { for (const listener of listeners) listener() }
   function patch(partial: Partial<WriteWorkspaceState>): void { state = { ...state, ...partial }; emit() }
   function flags(): WriteWorkspaceFlags {
-    return deriveWorkspaceFlags({
-      state, articleId: router.articleId(), session: session.current(),
-      recoveryItemsCount: recovery.candidates().length, recoveryChecking: recovery.guarded(),
+    const articleId = router.articleId()
+    const currentSession = session.current()
+    const recoveryItemsCount = recovery.candidates().length
+    const recoveryChecking = recovery.guarded()
+    if (
+      cachedFlags &&
+      cachedFlags.state === state &&
+      cachedFlags.articleId === articleId &&
+      cachedFlags.session === currentSession &&
+      cachedFlags.recoveryItemsCount === recoveryItemsCount &&
+      cachedFlags.recoveryChecking === recoveryChecking
+    ) {
+      return cachedFlags.value
+    }
+    const value = deriveWorkspaceFlags({
+      state, articleId, session: currentSession, recoveryItemsCount, recoveryChecking,
     })
+    cachedFlags = { state, articleId, session: currentSession, recoveryItemsCount, recoveryChecking, value }
+    return value
   }
 
   const unsubscribeRegistry = registry.subscribe(() => {
@@ -207,7 +226,8 @@ export function createWriteWorkspaceController(ports: WriteWorkspaceControllerPo
   })
 
   function paneFocused(pane: WorkspaceSource<Draft>): boolean {
-    return flags().editable && pane.selected && pane.tab.active && state.tab?.sessionId === pane.tab.sessionId
+    if (!pane.selected || !pane.tab.active || state.tab?.sessionId !== pane.tab.sessionId) return false
+    return Boolean(session.current()?.canAuthor && state.original?.id === router.articleId() && !state.loading)
   }
   function activationFailure(receipt: Activation): string {
     return receipt.kind === 'blocked' ? format(failureMessageKeyByReason[receipt.reason])

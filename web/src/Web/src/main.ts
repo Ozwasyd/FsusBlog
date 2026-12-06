@@ -14,7 +14,6 @@ import { installRouteTransitions } from './routeTransition'
 import { siteTitle } from './siteBrand'
 import { preloadWorkspaceLocale, siteLocale, t, type MessageKey } from './siteLocale'
 import { captureInitialSitePage, isSitePageSlug, sitePages } from './sitePageEntry'
-import { initWasmAccel } from '../../Contracts/wasm-accel'
 import { installV3RumTelemetry } from './v3RumTelemetry'
 
 const publicListing = () => import('./views/PublicListing.vue')
@@ -135,7 +134,6 @@ watch([siteLocale, siteTitle], () => {
 })
 
 try { syncThemeMode(readThemeMode()) } catch { syncThemeMode('system') }
-void initWasmAccel()
 if (import.meta.env.DEV) {
   void import('./devDebug').then(module => module.installDevAedsInspector())
 }

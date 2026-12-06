@@ -47,7 +47,7 @@ type Session<Draft> = {
   id: number; sessionId: number; group: WorkspaceGroup; mode: TabMode; controller: AbortController
   phase: 'loading' | 'ready' | 'blocked'; loading?: Promise<DraftLoad<Draft> | undefined>; draft?: Draft
   dirty: boolean; writing?: WriteCommand; conflict: boolean; recovery: boolean; pending: boolean
-  block?: WorkspaceBlock; edit: number; bodyEdits?: readonly BodyEdit[]
+  block?: WorkspaceBlock; edit: number; bodyEdits?: readonly BodyEdit[]; bodyEditBytes?: number
   request?: { command: WriteCommand; key: string; draft: Draft; edit: number; perform: ContentCommand<Draft>;
     bodyEdits?: readonly BodyEdit[]; settleRecovery?: boolean }
 }
@@ -495,13 +495,20 @@ export class WorkspaceRegistry<Draft extends ArticleDraft> {
     if (session.writing && session.writing !== 'save') return false
     const risk = this.#risk(session)
     const prior = risk === 'clean' ? [] : risk === 'dirty' ? session.bodyEdits : undefined
+    const priorBytes = risk === 'clean' ? 0 : risk === 'dirty' ? (session.bodyEditBytes ?? 0) : 0
     const bodyUnchanged = typeof draft.body === 'string' && draft.body === session.draft.body
     const appended = edits?.length ? edits : bodyUnchanged ? [] : undefined
     session.bodyEdits = undefined
+    session.bodyEditBytes = 0
     if (draft.revision > 0n && prior && appended && prior.length + appended.length <= WireLimits.ArticleBodyInsertionOperations) {
-      const combined = [...prior, ...appended.map(edit => ({ ...edit }))]
-      if (combined.reduce((bytes, edit) => bytes + utf8ByteLength(edit.insert), 0) <= WireLimits.BodyBytes)
+      let appendedBytes = 0
+      for (let i = 0; i < appended.length; i++) appendedBytes += utf8ByteLength(appended[i].insert)
+      const totalBytes = priorBytes + appendedBytes
+      if (totalBytes <= WireLimits.BodyBytes) {
+        const combined = appended.length === 0 ? prior : [...prior, ...appended.map(edit => ({ ...edit }))]
         session.bodyEdits = combined
+        session.bodyEditBytes = totalBytes
+      }
     }
     session.draft = cloneDraft(draft)
     session.mode = 'pinned'
@@ -573,6 +580,7 @@ export class WorkspaceRegistry<Draft extends ArticleDraft> {
     if (result.kind === 'conflict' || result.kind === 'rejected') delete session.request
     if (result.kind === 'saved') {
       session.bodyEdits = undefined
+      session.bodyEditBytes = 0
       const articleId = result.draft.id
       const creating = session.id === 0
       const wrongRevision = request.settleRecovery ? result.draft.revision !== draft.revision + 1n : result.draft.revision <= draft.revision

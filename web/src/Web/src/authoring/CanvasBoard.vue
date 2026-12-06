@@ -9,6 +9,7 @@ import {
 
 const props = defineProps<{
   nodes: readonly CanvasNode[]; edges: readonly CanvasGraphEdge[]; viewport: CanvasViewport
+  nodesById?: ReadonlyMap<string, CanvasNode>
   selectedNodeId?: string | null; selectedEdgeId?: string | null; focusRequestId?: string; disabled?: boolean
 }>()
 
@@ -21,7 +22,7 @@ const board = ref<HTMLElement>()
 const keyboardHelpId = useId()
 const size = shallowRef({ width: 0, height: 0 })
 const position = shallowRef<{ x: number; y: number }>()
-const nodesById = computed(() => new Map(props.nodes.map(node => [node.id, node])))
+const nodesById = computed(() => props.nodesById ?? new Map(props.nodes.map(node => [node.id, node])))
 const labels: Record<CanvasNode['kind'], MessageKey> = {
   'article-reference': 'author.properties.articleReference',
   'heading-reference': 'author.canvasBoard.headingReference',
@@ -101,9 +102,41 @@ const firstNode = computed(() => visibleNodes.value.find(box => box.node.id === 
   ?? visibleNodes.value.find(box => box.node.id === props.selectedNodeId)?.node.id
   ?? visibleNodes.value[0]?.node.id)
 
-const visibleEdges = computed(() =>
-  queryVisibleCanvasEdges(props.edges, visibleNodes.value, nodesById.value, viewport.value, geometry),
+const idleEdges = computed(() =>
+  queryVisibleCanvasEdges(props.edges, idleProjection.value, nodesById.value, props.viewport),
 )
+
+const visibleEdges = computed(() => {
+  const drag = gesture.value
+  if (!drag || !position.value) return idleEdges.value
+  if (drag.kind === 'pan') {
+    return queryVisibleCanvasEdges(props.edges, visibleNodes.value, nodesById.value, viewport.value)
+  }
+  const draggedNode = nodesById.value.get(drag.id)
+  if (!draggedNode) return idleEdges.value
+  const draggedBox = projectCanvasNode(draggedNode, viewport.value, geometry(draggedNode))
+  const cx = draggedBox.x + draggedBox.width / 2
+  const cy = draggedBox.y + draggedBox.height / 2
+  const base = idleEdges.value
+  let changed = false
+  for (let i = 0; i < base.length; i++) {
+    const e = base[i].edge
+    if (e.sourceNodeId === drag.id || e.targetNodeId === drag.id) { changed = true; break }
+  }
+  if (!changed) return base
+  return base.map(line => {
+    const isSrc = line.edge.sourceNodeId === drag.id
+    const isDst = line.edge.targetNodeId === drag.id
+    if (!isSrc && !isDst) return line
+    return {
+      edge: line.edge,
+      x1: isSrc ? cx : line.x1,
+      y1: isSrc ? cy : line.y1,
+      x2: isDst ? cx : line.x2,
+      y2: isDst ? cy : line.y2,
+    }
+  })
+})
 
 function description(node: CanvasNode): string {
   if (node.kind === 'plain-text-note') return node.text.slice(0, 240)
@@ -203,7 +236,7 @@ function focusVisible(event: KeyboardEvent, node: CanvasNode) {
       </svg>
       <button v-for="box in visibleNodes" :key="box.node.id" :id="`canvas-board-node-${box.node.id}`" type="button"
         class="canvas-board__node" :class="[{ frame: box.node.kind === 'group-frame', note: box.node.kind === 'plain-text-note' }]"
-        :style="{ left: `${box.x}px`, top: `${box.y}px`, width: `${box.width}px`, height: `${box.height}px` }"
+        :style="{ transform: `translate3d(${box.x}px, ${box.y}px, 0)`, width: `${box.width}px`, height: `${box.height}px` }"
         :aria-pressed="selectedNodeId === box.node.id" :aria-describedby="keyboardHelpId" :tabindex="firstNode === box.node.id ? 0 : -1"
         :disabled="disabled" @pointerdown.stop="begin($event, box.node)" @focus="nodeFocus = box.node.id"
         @click="!gesture && emit('select-node', box.node.id)" @keydown="arrow($event, box.node)"
@@ -227,7 +260,7 @@ function focusVisible(event: KeyboardEvent, node: CanvasNode) {
 .explicit .canvas-board__line { stroke-dasharray: 5 3; }
 .selected .canvas-board__line { stroke: var(--fsus-color-action-primary); stroke-width: 3; }
 .canvas-board__line-hit { stroke: transparent; stroke-width: 12; pointer-events: stroke; cursor: pointer; }
-.canvas-board__node { position: absolute; z-index: 2; display: flex; min-block-size: 0; flex-direction: column; align-items: flex-start; overflow: hidden; gap: .3rem; border: 1px solid var(--fsus-border); border-radius: var(--fsus-radius-panel); padding: .4rem; background: var(--fsus-paper); color: inherit; font: inherit; text-align: start; cursor: grab; }
+.canvas-board__node { position: absolute; left: 0; top: 0; z-index: 2; display: flex; min-block-size: 0; flex-direction: column; align-items: flex-start; overflow: hidden; gap: .3rem; border: 1px solid var(--fsus-border); border-radius: var(--fsus-radius-panel); padding: .4rem; background: var(--fsus-paper); color: inherit; font: inherit; text-align: start; cursor: grab; }
 .canvas-board__node.frame { z-index: 0; border-style: dashed; background: transparent; }
 .canvas-board__node.note { border-inline-start-width: .2rem; }
 .canvas-board__node[aria-pressed="true"] { border-color: var(--fsus-color-action-primary); }

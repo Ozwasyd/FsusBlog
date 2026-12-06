@@ -1,5 +1,6 @@
 import { ApiError } from '../../Contracts/aeds.ts'
 import { createCorpusSearch, type PublicSearchSort } from '../../Contracts/local-search.ts'
+import { initWasmAccel } from '../../Contracts/wasm-accel.ts'
 import { compactSearchStorage } from './compactSearchStorage.ts'
 import { createWideSearch } from './wideSearch.ts'
 import { canUseWideSearchStorage } from './wideSearchStorage.ts'
@@ -29,6 +30,7 @@ export type SearchWorkerMessage = SearchReply | { id: number; stage: 'wide-admis
 
 const compact = createCorpusSearch({ storage: compactSearchStorage })
 const wide = createWideSearch()
+void initWasmAccel()
 let pending: SearchRequest | undefined
 let running: { id: number; controller: AbortController; wideAdmission: boolean } | undefined
 

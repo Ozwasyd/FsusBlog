@@ -1,11 +1,10 @@
 import { toHex } from './binary.ts';
-import {
-  mlDsa65GenerateKeypair,
-  mlDsa65SignFromSeed,
-  mlDsa65Verify,
-  sha384OnceWasm,
-} from './pq-crypto.generated.ts';
 import { v3Request } from './v3-transport.ts';
+
+let pqCryptoModulePromise: Promise<typeof import('./pq-crypto.generated.ts')> | null = null;
+function loadPqCrypto() {
+  return (pqCryptoModulePromise ??= import('./pq-crypto.generated.ts'));
+}
 
 export type V3AnonCredentialRoot = Readonly<{
   schemeId?: string;
@@ -66,7 +65,18 @@ const utf8 = new TextEncoder();
 const ANON_CRED_CTX = utf8.encode('fsus:anon-cred:v1');
 const ANON_MGMT_CTX = utf8.encode('fsus:anon-mgmt:v1');
 
+type Uint8ArrayBase64 = Uint8Array & {
+  toBase64?: (options?: { alphabet?: 'base64' | 'base64url'; omitPadding?: boolean }) => string;
+};
+type Uint8ArrayCtorBase64 = typeof Uint8Array & {
+  fromBase64?: (value: string, options?: { alphabet?: 'base64' | 'base64url' }) => Uint8Array<ArrayBuffer>;
+};
+
 function toBase64Url(bytes: Uint8Array): string {
+  const native = (bytes as Uint8ArrayBase64).toBase64;
+  if (typeof native === 'function') {
+    return native.call(bytes, { alphabet: 'base64url', omitPadding: true });
+  }
   let bin = '';
   for (let i = 0; i < bytes.length; i += 16_384) {
     bin += String.fromCharCode(...bytes.subarray(i, i + 16_384));
@@ -75,6 +85,10 @@ function toBase64Url(bytes: Uint8Array): string {
 }
 
 function fromBase64Url(value: string): Uint8Array<ArrayBuffer> {
+  const native = (Uint8Array as Uint8ArrayCtorBase64).fromBase64;
+  if (typeof native === 'function') {
+    return native.call(Uint8Array, value, { alphabet: 'base64url' });
+  }
   const norm = value.replace(/-/g, '+').replace(/_/g, '/');
   const pad = norm.length % 4 === 0 ? '' : '='.repeat(4 - (norm.length % 4));
   const bin = atob(norm + pad);
@@ -116,8 +130,9 @@ export async function acquirePqMixedCredential(
   const credentialToken = new Uint8Array(new ArrayBuffer(32));
   crypto.getRandomValues(credentialToken);
 
+  const pq = await loadPqCrypto();
   const claimSecretHex = toHex(claimSecret);
-  const claimTagHex = toHex(await sha384OnceWasm(claimSecret));
+  const claimTagHex = toHex(await pq.sha384OnceWasm(claimSecret));
   const credentialTokenHex = toHex(credentialToken);
   claimSecret.fill(0);
   credentialToken.fill(0);
@@ -134,7 +149,7 @@ export async function acquirePqMixedCredential(
     if (collected.ready && collected.credentialMessage && collected.credentialSignatureB64) {
       const issuerPk = fromBase64Url(issuer.publicKeyB64);
       const sigBytes = fromBase64Url(collected.credentialSignatureB64);
-      const ok = await mlDsa65Verify(
+      const ok = await pq.mlDsa65Verify(
         issuerPk,
         utf8.encode(collected.credentialMessage),
         sigBytes,
@@ -162,10 +177,12 @@ export async function deriveArticleNullifierHex(
   articleId: number,
   epoch: number,
 ): Promise<string> {
+  const { sha384OnceWasm } = await loadPqCrypto();
   return toHex(await sha384OnceWasm(utf8.encode(`fsus:anon-nullifier:${epoch}:${articleId}:${credentialMessage}`)));
 }
 
 export async function generateMlDsa65MgmtKeypair(): Promise<V3MlDsa65MgmtKeypair> {
+  const { mlDsa65GenerateKeypair } = await loadPqCrypto();
   const { seed, publicKey } = await mlDsa65GenerateKeypair();
   try {
     return {
@@ -186,6 +203,7 @@ export async function signAnonMgmtChallenge(
 ): Promise<string> {
   const seed = fromBase64Url(seedB64);
   try {
+    const { mlDsa65SignFromSeed } = await loadPqCrypto();
     const payload = utf8.encode(`fsus:anon-mgmt:${commentId}:${nonce}:${extraMsg}`);
     const sig = await mlDsa65SignFromSeed(seed, payload, ANON_MGMT_CTX);
     return toBase64Url(sig);

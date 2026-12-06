@@ -16,7 +16,9 @@ import {
   scoreAdmittedCorpusGlobal,
   scoreAdmittedCorpusPage,
   scoreAdmittedCorpusPageGlobal,
+  validateCorpusPage,
 } from '../../web/src/Contracts/local-search'
+import { utf8ByteLength, validDraftBody, validDraftTitle } from '../../web/src/Web/src/authoring/draftMarkdownImport'
 import { analyzeQuery, hashTerm32, hashTerm64, normalizeWithOffsets } from '../../web/src/Contracts/search-analyzer'
 import { inverseDocumentFrequency } from '../../web/src/Contracts/search-query-plan'
 import { solveV3PowSha256 } from '../../web/src/Contracts/v3-security'
@@ -26,7 +28,9 @@ import {
   fspkAccumulateDfWasm,
   fspkExtractPostingsWasm,
   fspkScorePageWasm,
+  getWasmAccelModule,
   initWasmAccel,
+  initWasmAccelFromModule,
   isWasmAccelReady,
   murmur32Wasm,
   sha256OnceWasm,
@@ -346,7 +350,7 @@ function buildSyntheticFspkPage(
   dv.setUint32(L.SearchPackageEntryOffset + 12, shardLen, true)
 
   const base = L.SearchPackagePayloadOffset
-  const avg = sortedDocs.reduce((acc, d) => acc + d.length, 0) / sortedDocs.length
+  const avg = sortedDocs.length > 0 ? sortedDocs.reduce((acc, d) => acc + d.length, 0) / sortedDocs.length : 1
   // Shard header
   dv.setUint32(base + 0, L.SearchShardMagic, true)
   dv.setUint32(base + 4, L.SearchArtifactVersion, true)
@@ -1273,4 +1277,59 @@ test('Phase 45: async initWasmAccel, BMP NFKC fast path, zero-alloc site-page UT
   const sorted = [...fastHits].sort((a, b) => b.score - a.score)
   assert.equal(sorted[0]!.id, 101, 'exact phrase doc must rank above tight-proximity doc')
   assert.ok(sorted[0]!.score > sorted[1]!.score)
+})
+
+test('Phase 49: Wasm module sharing, zero-alloc validateCorpusPage parity, and zero-alloc draft UTF-8 checks', async () => {
+  const mod = await getWasmAccelModule()
+  assert.ok(mod instanceof WebAssembly.Module)
+  assert.equal(await initWasmAccelFromModule(mod), true)
+  assert.equal(isWasmAccelReady(), true)
+
+  // Zero-alloc validateCorpusPage enforces identical wire invariants to queryCorpusPage
+  const hAlpha = hashTerm32('alpha')
+  const validPage = buildSyntheticFspkPage(
+    [
+      { id: 11, title: 'Alpha One', summary: 'first', views: 5, length: 120, publishedAt: 1_700_000_000_000, category: 0, tags: [0, 1] },
+      { id: 22, title: 'Alpha Two', summary: 'second', views: 7, length: 240, publishedAt: 1_700_000_001_000, tags: [1] },
+    ],
+    [{
+      hash: hAlpha,
+      idf: 1.25,
+      postings: [
+        { docId: 11, titleBucket: 1, metaBucket: 0, bodyBucket: 2, positions: [{ pos: 0, width: 1, field: 1 }, { pos: 10, width: 1, field: 4 }] },
+        { docId: 22, titleBucket: 1, metaBucket: 0, bodyBucket: 1, positions: [{ pos: 0, width: 1, field: 1 }] },
+      ],
+    }],
+    { categories: ['Systems'], tags: ['Wasm', 'Perf'] },
+  )
+  const seen = new Set<number>()
+  validateCorpusPage(validPage, seen, false)
+  assert.deepEqual([...seen], [11, 22])
+  // Duplicate doc ID across pages must fail closed without mutating seen
+  assert.throws(() => validateCorpusPage(validPage, seen, false), ProtocolError)
+
+  // Empty page rejected when allowEmptyPage=false, accepted when true
+  const emptyPage = buildSyntheticFspkPage([], [])
+  assert.throws(() => validateCorpusPage(emptyPage, new Set(), false), ProtocolError)
+  validateCorpusPage(emptyPage, new Set(), true)
+
+  // Corrupt doc ID in posting reference fails closed atomically
+  const corruptDoc = validPage.slice()
+  const docAt = L.SearchPackagePayloadOffset + new DataView(corruptDoc.buffer).getUint32(L.SearchPackagePayloadOffset + 40, true)
+  new DataView(corruptDoc.buffer).setUint32(docAt, 999_999, true)
+  const atomicSeen = new Set<number>()
+  assert.throws(() => validateCorpusPage(corruptDoc, atomicSeen, false), ProtocolError)
+  assert.equal(atomicSeen.size, 0)
+
+  // Zero-alloc utf8ByteLength matches TextEncoder across ASCII, CJK, emoji pairs, and lone surrogates
+  const enc = new TextEncoder()
+  for (const s of ['', 'Hello world!', '性能优化测试', '🚀🔥✨ Café é', 'a\u07ff\u0800\uffff', 'lone\uD800high', 'lone\uDC00low']) {
+    assert.equal(utf8ByteLength(s), enc.encode(s).byteLength)
+  }
+  assert.equal(validDraftTitle('  Valid Title 标题  '), true)
+  assert.equal(validDraftTitle('   '), false)
+  assert.equal(validDraftTitle('Bad\x07Control'), false)
+  assert.equal(validDraftBody('Hello Markdown'), true)
+  assert.equal(validDraftBody('Has\0Null'), false)
+  assert.equal(validDraftBody('x'.repeat(200_001)), false)
 })

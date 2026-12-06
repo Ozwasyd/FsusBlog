@@ -11,7 +11,7 @@ import {
 import type { PopularArticle } from '../../../Contracts/article-hot'
 import {
   normalizeLocalSearchQuery, normalizePublicSearchSort, type PublicSearchSort,
-} from '../../../Contracts/local-search.ts'
+} from '../../../Contracts/local-search-wire.ts'
 import {
   taxonomyArticles, taxonomyMetadata, type TaxonomyKind, type TaxonomyMetadata,
 } from '../../../Contracts/taxonomy-client'
@@ -137,6 +137,19 @@ const hasSearchTitleHighlight = (item: PublicSearchResultItem) =>
   item.snippetField === 'title' && item.snippet === item.title && item.highlights.length > 0
 const hasSearchBodySnippet = (item: PublicSearchResultItem) =>
   item.snippet.length > 0 && item.snippetField !== 'none' && !hasSearchTitleHighlight(item)
+const searchHighlightsById = computed(() => {
+  const map = new Map<number, { title?: ReturnType<typeof sliceSnippetHighlights>; body?: ReturnType<typeof sliceSnippetHighlights> }>()
+  if (!isSearch.value) return map
+  for (const item of articles.value) {
+    if (!('snippetField' in item)) continue
+    if (hasSearchTitleHighlight(item)) {
+      map.set(item.id, { title: sliceSnippetHighlights(item.title, item.highlights) })
+    } else if (hasSearchBodySnippet(item)) {
+      map.set(item.id, { body: sliceSnippetHighlights(item.snippet, item.highlights) })
+    }
+  }
+  return map
+})
 const localSearch = createLocalSearch()
 onScopeDispose(localSearch.dispose)
 
@@ -359,8 +372,8 @@ const date = (value: number) => new Date(value).toISOString().slice(0, 10)
         <article>
           <h2>
             <RouterLink :to="{ name: 'article', params: { id: item.id } }">
-              <template v-if="isSearchHit(item) && hasSearchTitleHighlight(item)">
-                <template v-for="(seg, idx) in sliceSnippetHighlights(item.title, item.highlights)" :key="idx">
+              <template v-if="searchHighlightsById.get(item.id)?.title">
+                <template v-for="(seg, idx) in searchHighlightsById.get(item.id)!.title" :key="idx">
                   <mark v-if="seg.highlight" class="search-highlight">{{ seg.text }}</mark>
                   <template v-else>{{ seg.text }}</template>
                 </template>
@@ -374,8 +387,8 @@ const date = (value: number) => new Date(value).toISOString().slice(0, 10)
             <RouterLink v-for="tag in item.tags" :key="tag.id" :to="{ name: 'tag', params: { id: tag.id } }">#{{ tag.name }}</RouterLink>
             <span v-if="isSearchHit(item) && item.matchTier === 'relaxed'">{{ t('reading.searchPartialMatch') }}</span>
           </div>
-          <p v-if="isSearchHit(item) && hasSearchBodySnippet(item)" class="search-snippet" :class="{ 'search-snippet--code': item.snippetField === 'code' }">
-            <template v-for="(seg, idx) in sliceSnippetHighlights(item.snippet, item.highlights)" :key="idx">
+          <p v-if="isSearchHit(item) && searchHighlightsById.get(item.id)?.body" class="search-snippet" :class="{ 'search-snippet--code': item.snippetField === 'code' }">
+            <template v-for="(seg, idx) in searchHighlightsById.get(item.id)!.body" :key="idx">
               <mark v-if="seg.highlight" class="search-highlight">{{ seg.text }}</mark>
               <template v-else>{{ seg.text }}</template>
             </template>

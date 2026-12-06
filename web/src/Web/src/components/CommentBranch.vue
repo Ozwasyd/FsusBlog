@@ -145,7 +145,7 @@ function toggle(show = !expanded.value) {
         </FsusButton>
         <FsusButton v-if="showReportAction" class="comment-action" variant="ghost" size="sm" @click="report?.start(node)">{{ t('comment.report') }}</FsusButton>
       </footer>
-      <FsusDialog v-if="showDeleteAction" v-model:open="confirmRemoval" :title="t('comment.deleteTitle')"
+      <FsusDialog v-if="showDeleteAction && confirmRemoval" v-model:open="confirmRemoval" :title="t('comment.deleteTitle')"
         :close-on-click-backdrop="false" width="min(calc(100vw - 2rem), 28rem)">
         <p>{{ t('comment.deleteNotice') }}</p>
         <template #footer>

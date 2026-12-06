@@ -1,4 +1,4 @@
-import type { CompactSearchStorage, PersistedCompactCorpus } from '../../Contracts/local-search.ts'
+import type { CompactSearchStorage, PersistedCompactCorpus } from '../../Contracts/local-search-wire.ts'
 import { WireLimits } from '../../Contracts/wire.generated.ts'
 import * as corpusDb from './searchStorageDatabase.ts'
 

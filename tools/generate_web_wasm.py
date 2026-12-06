@@ -1994,14 +1994,60 @@ def build_fn_sha256_pow_batch(
 
 
 def build_fn_fspk_bsearch_u32() -> WasmFunc:
-    """Internal helper fn(base: i32, count: i32, stride: i32, target: i32, low: i32) -> i32."""
+    """Internal helper fn(base: i32, count: i32, stride: i32, target: i32, low: i32) -> i32.
+    Uses L1-cache-local exponential galloping when low > 0 (monotonic sorted posting lookups),
+    falling back to classic binary search over the narrowed bracket or full table when low == 0."""
     f = WasmFunc([I32, I32, I32, I32, I32], [I32])
     base, count, stride, target, low = 0, 1, 2, 3, 4
     high = f.alloc_local(I32)
     mid = f.alloc_local(I32)
     val = f.alloc_local(I32)
+    step = f.alloc_local(I32)
+    probe = f.alloc_local(I32)
 
     f.get(count); f.i32_const(1); f.i32_sub(); f.set(high)
+
+    # Exponential galloping fast path for monotonic posting lookups (low > 0)
+    f.get(low); f.i32_const(0); f.i32_gt_s()
+    f.get(low); f.get(high); f.i32_le_s()
+    f.i32_and()
+    f.if_()
+    f.get(base); f.get(low); f.get(stride); f.i32_mul(); f.i32_add(); f.i32_load(0, align=0); f.set(val)
+    f.get(val); f.get(target); f.i32_eq()
+    f.if_()
+    f.get(low); f.ret()
+    f.end()
+    f.get(val); f.get(target); f.i32_gt_u()
+    f.if_()
+    f.i32_const(-1); f.ret()
+    f.end()
+    f.i32_const(1); f.set(step)
+    f.block()
+    f.loop()
+    f.get(low); f.get(step); f.i32_add(); f.tee(probe)
+    f.get(high); f.i32_gt_s()
+    f.if_()
+    f.get(low); f.i32_const(1); f.i32_add(); f.set(low)
+    f.br(2)
+    f.end()
+    f.get(base); f.get(probe); f.get(stride); f.i32_mul(); f.i32_add(); f.i32_load(0, align=0); f.set(val)
+    f.get(val); f.get(target); f.i32_eq()
+    f.if_()
+    f.get(probe); f.ret()
+    f.end()
+    f.get(val); f.get(target); f.i32_lt_u()
+    f.if_()
+    f.get(probe); f.set(low)
+    f.get(step); f.i32_const(1); f.i32_shl(); f.set(step)
+    f.br(1)
+    f.else_()
+    f.get(low); f.i32_const(1); f.i32_add(); f.set(low)
+    f.get(probe); f.i32_const(1); f.i32_sub(); f.set(high)
+    f.br(2)
+    f.end()
+    f.end()
+    f.end()
+    f.end()
 
     f.block()
     f.loop()
@@ -2226,8 +2272,8 @@ def build_fn_fspk_score_page(bsearch_idx: int) -> WasmFunc:
     tmp_shift = f.alloc_local(I32)
     delta = f.alloc_local(I32)
 
-    avg = f.alloc_local(F64)
-    idf = f.alloc_local(F64)
+    inv_avg_09 = f.alloc_local(F64)
+    idf_22 = f.alloc_local(F64)
     prev_score = f.alloc_local(F64)
     freq = f.alloc_local(F64)
 
@@ -2240,7 +2286,10 @@ def build_fn_fspk_score_page(bsearch_idx: int) -> WasmFunc:
     f.i32_const(0); f.ret()
     f.end()
 
-    f.get(shard_ptr); f.f32_load(68, align=2); f.f64_promote_f32(); f.set(avg)
+    # Hoist 0.9 / avg out of the inner posting loop (eliminates 1 f64.div + 2 f64.mul per posting!)
+    f.f64_const(0.9)
+    f.get(shard_ptr); f.f32_load(68, align=2); f.f64_promote_f32()
+    f.f64_div(); f.set(inv_avg_09)
 
     # Zero scores[0..doc_count-1] via bulk memory.fill
     f.get(scores_ptr)
@@ -2275,7 +2324,7 @@ def build_fn_fspk_score_page(bsearch_idx: int) -> WasmFunc:
     f.get(shard_ptr); f.get(term_at); f.i32_add()
     f.get(t_idx); f.i32_const(24); f.i32_mul(); f.i32_add(); f.set(t_addr)
 
-    f.get(t_addr); f.f32_load(4, align=2); f.f64_promote_f32(); f.set(idf)
+    f.get(t_addr); f.f32_load(4, align=2); f.f64_promote_f32(); f.f64_const(2.2); f.f64_mul(); f.set(idf_22)
     f.get(t_addr); f.i32_load(8, align=2); f.set(rel_off)
     f.get(t_addr); f.i32_load(12, align=2); f.set(t_len)
 
@@ -2388,22 +2437,19 @@ def build_fn_fspk_score_page(bsearch_idx: int) -> WasmFunc:
     f.f64_add()
     f.set(freq)
 
-    # scores[row] = prev_score + idf * (freq * 2.2) / (freq + 1.2 * (0.25 + 0.75 * docLength / avg))
+    # scores[row] = prev_score + (idf_22 * freq) / (freq + 0.3 + docLength * inv_avg_09)
     f.get(score_addr)
     f.get(prev_score)
-    f.get(idf)
-    f.get(freq); f.f64_const(2.2); f.f64_mul()
+    f.get(idf_22)
+    f.get(freq)
     f.f64_mul()
     f.get(freq)
-    f.f64_const(1.2)
-    f.f64_const(0.25)
-    f.f64_const(0.75)
+    f.f64_const(0.3)
+    f.f64_add()
     f.get(shard_ptr); f.get(doc_at); f.i32_add()
     f.get(row); f.i32_const(76); f.i32_mul(); f.i32_add()
     f.i32_load(20, align=2); f.f64_convert_i32_u()
-    f.f64_mul()
-    f.get(avg); f.f64_div()
-    f.f64_add()
+    f.get(inv_avg_09)
     f.f64_mul()
     f.f64_add()
     f.f64_div()

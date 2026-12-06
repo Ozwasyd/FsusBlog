@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { HTMLAttributes } from 'vue'
-import { onMounted, reactive, ref, shallowRef } from 'vue'
+import { onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import {
   FsusAlert, FsusButton, FsusCopyableDetail, FsusEmptyState, FsusInlineActions, FsusInput,
   FsusKeyValueGrid, FsusKeyValueItem, FsusResourceList, FsusResourceListItem,
@@ -17,6 +17,7 @@ import {
   type V3PluginRecord, type V3ThemeRecord,
 } from '../../../Contracts/v3-extensions'
 import { siteLocale, t, type MessageKey } from '../siteLocale'
+import { getMediumShortDateTimeFormatter } from '../dateFormatCache'
 import { isAdminSessionLost, useAdminRequests } from './adminSessionClear'
 
 const props = defineProps<{ sessionSignal: AbortSignal }>()
@@ -67,12 +68,19 @@ const profileForm = reactive({ id: 'default', name: 'Default Profile', draftJson
 const vaultDir = ref('')
 const vaultResult = shallowRef<{ syncedNow: number; totalSynced: number } | null>(null)
 
+const loadedTabs = new Set<string>()
+
 const requests = useAdminRequests(() => props.sessionSignal, () => {
+  loadedTabs.clear()
   clusterStatus.value = null
   clusterNodes.value = []
   deployStatus.value = null
   cacheDiag.value = null
   opsHealth.value = null
+  backupSummary.value = null
+  dangerousPolicy.value = null
+  integrity.value = null
+  analytics.value = null
   plugins.value = []
   themes.value = []
   fonts.value = []
@@ -87,48 +95,66 @@ function handleError(cause: unknown, fallbackKey: MessageKey) {
   error.value = fallbackKey
 }
 
-async function loadAll() {
+async function loadTab(tabName: string, force = false) {
   if (props.sessionSignal.aborted) return
+  if (!force && loadedTabs.has(tabName)) return
   const req = requests.start()
   loading.value = true
   error.value = ''
   try {
-    const [cs, cn, ds, cd, hl, bk, dp, ig, an, pl, th, fn, pr] = await Promise.all([
-      v3OpsApi.clusterStatus(req.signal),
-      v3OpsApi.clusterNodes(req.signal),
-      v3OpsApi.deploymentStatus(req.signal),
-      v3OpsApi.cacheDiagnostics(req.signal),
-      v3OpsApi.health(req.signal),
-      v3OpsApi.backupSummary(req.signal),
-      v3OpsApi.dangerousOpsPolicy(req.signal),
-      v3OpsApi.integrityReport(req.signal),
-      v3OpsApi.analytics(req.signal),
-      v3ExtensionsApi.listPlugins(req.signal),
-      v3ExtensionsApi.listThemes(req.signal),
-      v3ExtensionsApi.listFonts(req.signal),
-      v3ExtensionsApi.listCustomizationProfiles(req.signal),
-    ])
-    if (!req.isCurrent() || req.signal.aborted) return
-    clusterStatus.value = cs
-    clusterNodes.value = cn.nodes
-    deployStatus.value = ds
-    cacheDiag.value = cd
-    opsHealth.value = hl
-    backupSummary.value = bk
-    dangerousPolicy.value = dp
-    integrity.value = ig
-    analytics.value = an
-    plugins.value = pl.plugins
-    supportedHooks.value = pl.supportedHooks
-    if (!testHookForm.pluginId && pl.plugins.length > 0) testHookForm.pluginId = pl.plugins[0].id
-    themes.value = th.themes
-    fonts.value = fn.fonts
-    profiles.value = pr.profiles
+    if (tabName === 'cluster') {
+      const [cs, cn, ds] = await Promise.all([
+        v3OpsApi.clusterStatus(req.signal),
+        v3OpsApi.clusterNodes(req.signal),
+        v3OpsApi.deploymentStatus(req.signal),
+      ])
+      if (!req.isCurrent() || req.signal.aborted) return
+      clusterStatus.value = cs
+      clusterNodes.value = cn.nodes
+      deployStatus.value = ds
+    } else if (tabName === 'runtime') {
+      const [cd, hl, bk, dp, ig, an] = await Promise.all([
+        v3OpsApi.cacheDiagnostics(req.signal),
+        v3OpsApi.health(req.signal),
+        v3OpsApi.backupSummary(req.signal),
+        v3OpsApi.dangerousOpsPolicy(req.signal),
+        v3OpsApi.integrityReport(req.signal),
+        v3OpsApi.analytics(req.signal),
+      ])
+      if (!req.isCurrent() || req.signal.aborted) return
+      cacheDiag.value = cd
+      opsHealth.value = hl
+      backupSummary.value = bk
+      dangerousPolicy.value = dp
+      integrity.value = ig
+      analytics.value = an
+    } else if (tabName === 'plugins') {
+      const pl = await v3ExtensionsApi.listPlugins(req.signal)
+      if (!req.isCurrent() || req.signal.aborted) return
+      plugins.value = pl.plugins
+      supportedHooks.value = pl.supportedHooks
+      if (!testHookForm.pluginId && pl.plugins.length > 0) testHookForm.pluginId = pl.plugins[0].id
+    } else if (tabName === 'themes') {
+      const [th, fn, pr] = await Promise.all([
+        v3ExtensionsApi.listThemes(req.signal),
+        v3ExtensionsApi.listFonts(req.signal),
+        v3ExtensionsApi.listCustomizationProfiles(req.signal),
+      ])
+      if (!req.isCurrent() || req.signal.aborted) return
+      themes.value = th.themes
+      fonts.value = fn.fonts
+      profiles.value = pr.profiles
+    }
+    loadedTabs.add(tabName)
   } catch (cause) {
     if (!req.signal.aborted) handleError(cause, 'admin.v3.loadFailed')
   } finally {
     if (req.finish()) loading.value = false
   }
+}
+
+function refreshCurrentTab() {
+  void loadTab(String(activeTab.value), true)
 }
 
 async function runAction(task: (signal: AbortSignal) => Promise<void>, successMsg?: string) {
@@ -358,10 +384,11 @@ function formatBytes(bytes: number): string {
 
 function formatUtc(iso: string): string {
   const parsed = Date.parse(iso)
-  return Number.isFinite(parsed) ? new Date(parsed).toLocaleString(siteLocale.value) : iso
+  return Number.isFinite(parsed) ? getMediumShortDateTimeFormatter(siteLocale.value).format(parsed) : iso
 }
 
-onMounted(() => { void loadAll() })
+watch(activeTab, tab => { void loadTab(String(tab)) })
+onMounted(() => { void loadTab(String(activeTab.value)) })
 </script>
 
 <template>
@@ -379,7 +406,7 @@ onMounted(() => { void loadAll() })
                 <p>{{ t('admin.v3.ops.clusterDesc') }}</p>
               </div>
               <FsusInlineActions v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes">
-                <FsusButton native-type="button" variant="ghost" :loading="loading" @click="loadAll">{{ t('admin.v3.refresh') }}</FsusButton>
+                <FsusButton native-type="button" variant="ghost" :loading="loading" @click="refreshCurrentTab">{{ t('admin.v3.refresh') }}</FsusButton>
                 <FsusButton native-type="button" variant="danger" :disabled="actionBusy" @click="toggleReadOnlyFence">
                   {{ t('admin.v3.ops.toggleReadOnly') }}
                 </FsusButton>
@@ -514,7 +541,7 @@ onMounted(() => { void loadAll() })
                 <h2 id="v3-plugins-heading">{{ t('admin.v3.ops.pluginsTitle') }}</h2>
                 <p>{{ t('admin.v3.ops.pluginsDesc') }}</p>
               </div>
-              <FsusButton native-type="button" variant="ghost" :loading="loading" @click="loadAll">{{ t('admin.v3.refresh') }}</FsusButton>
+              <FsusButton native-type="button" variant="ghost" :loading="loading" @click="refreshCurrentTab">{{ t('admin.v3.refresh') }}</FsusButton>
             </header>
 
             <FsusResourceList v-if="plugins.length">

@@ -1,10 +1,10 @@
-import { solvePowSha384BatchWasm } from './pq-crypto.generated.ts';
-import { initWasmAccel, solvePowBatchWasm } from './wasm-accel.ts';
+import { initPqWasmFromModule, solvePowSha384BatchWasm } from './pq-crypto.generated.ts';
+import { initWasmAccel, initWasmAccelFromModule, solvePowBatchWasm } from './wasm-accel.ts';
 import { WireLimits } from './wire.generated.ts';
 
 type Input =
-  | { salt: string; clientNonce: string; difficulty: number; algorithm?: 'sha384' | 'sha256'; maxNonces?: number; timeoutMs?: number; startNonce?: number; stride?: number }
-  | { prefix: string; suffix: string; difficulty: number; algorithm?: 'sha384' | 'sha256'; maxNonces?: number; timeoutMs?: number; startNonce?: number; stride?: number };
+  | { salt: string; clientNonce: string; difficulty: number; algorithm?: 'sha384' | 'sha256'; maxNonces?: number; timeoutMs?: number; startNonce?: number; stride?: number; wasmModule?: WebAssembly.Module }
+  | { prefix: string; suffix: string; difficulty: number; algorithm?: 'sha384' | 'sha256'; maxNonces?: number; timeoutMs?: number; startNonce?: number; stride?: number; wasmModule?: WebAssembly.Module };
 
 const DEFAULT_MAX_NONCES = 131_072;
 const WASM_BATCH_SIZE = 32_768;
@@ -48,7 +48,10 @@ async function solve(input: Input): Promise<string | null> {
   const suffix = encoder.encode(suffixStr);
 
   if (algorithm === 'sha256') {
-    await initWasmAccel();
+    if (input.wasmModule) await initWasmAccelFromModule(input.wasmModule);
+    else await initWasmAccel();
+  } else if (input.wasmModule) {
+    await initPqWasmFromModule(input.wasmModule);
   }
 
   // Fast batched WebAssembly SIMD128 SHA-384 / SHA-256 PoW solver with multi-core striding support

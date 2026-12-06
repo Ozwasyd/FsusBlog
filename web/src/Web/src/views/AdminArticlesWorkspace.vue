@@ -6,9 +6,10 @@ import { t } from '../siteLocale'
 import { currentAuthorSession as currentSession, refreshSession } from '../session'
 import { savedViewLink } from '../authoring/savedViewLink'
 import AdminArticleInventory from './AdminArticleInventory.vue'
-import AdminTaxonomy from './AdminTaxonomy.vue'
-import AdminArticleRollback from './AdminArticleRollback.vue'
-import AdminV3AuthoringTools from './AdminV3AuthoringTools.vue'
+
+const AdminTaxonomy = defineAsyncComponent(() => import('./AdminTaxonomy.vue'))
+const AdminArticleRollback = defineAsyncComponent(() => import('./AdminArticleRollback.vue'))
+const AdminV3AuthoringTools = defineAsyncComponent(() => import('./AdminV3AuthoringTools.vue'))
 
 export type AdminArticleTaxonomyFilter = Readonly<{
   kind: 'category' | 'tag'
@@ -23,6 +24,8 @@ const route = useRoute()
 const showSavedView = computed(() => savedViewLink(route.query) !== undefined)
 const savedViewAuthorized = ref<boolean>()
 const selected = ref<string | number>('articles')
+const visited = reactive<Record<string, boolean>>({ articles: true })
+watch(selected, tab => { visited[String(tab)] = true })
 const keyword = ref('')
 const taxonomyFilter = shallowRef<AdminArticleTaxonomyFilter>()
 const working = reactive({ articles: false, trash: false, recovery: false })
@@ -68,11 +71,12 @@ function openArticlesByTaxonomy(filter: AdminArticleTaxonomyFilter) {
       />
     </FsusTabPane>
     <FsusTabPane name="trash" :label="t('admin.articles.trash')" :disabled="locked && selected !== 'trash'">
-      <AdminArticleInventory v-model:keyword="keyword" trash :session-signal="sessionSignal" :active="selected === 'trash'"
+      <AdminArticleInventory v-if="visited.trash" v-model:keyword="keyword" trash :session-signal="sessionSignal" :active="selected === 'trash'"
         @busy="working.trash = $event" @session-lost="emit('session-lost', $event)" />
     </FsusTabPane>
     <FsusTabPane name="categories" :label="t('admin.taxonomy.m5')" :disabled="locked && selected !== 'categories'">
       <AdminTaxonomy
+        v-if="visited.categories"
         initial-kind="categories"
         :active="selected === 'categories'"
         @view-articles="openArticlesByTaxonomy"
@@ -81,6 +85,7 @@ function openArticlesByTaxonomy(filter: AdminArticleTaxonomyFilter) {
     </FsusTabPane>
     <FsusTabPane name="tags" :label="t('admin.taxonomy.m6')" :disabled="locked && selected !== 'tags'">
       <AdminTaxonomy
+        v-if="visited.tags"
         initial-kind="tags"
         :active="selected === 'tags'"
         @view-articles="openArticlesByTaxonomy"
@@ -88,11 +93,11 @@ function openArticlesByTaxonomy(filter: AdminArticleTaxonomyFilter) {
       />
     </FsusTabPane>
     <FsusTabPane v-if="canRollback !== false" name="recovery" :label="t('admin.articles.recovery')" :disabled="locked && selected !== 'recovery'">
-      <AdminArticleRollback :session-signal="sessionSignal" @busy="working.recovery = $event"
+      <AdminArticleRollback v-if="visited.recovery" :session-signal="sessionSignal" @busy="working.recovery = $event"
         @session-lost="emit('session-lost', $event)" />
     </FsusTabPane>
     <FsusTabPane name="v3-tools" :label="t('admin.v3.authoring.tab')" :disabled="locked && selected !== 'v3-tools'">
-      <AdminV3AuthoringTools :session-signal="sessionSignal" @session-lost="emit('session-lost', $event)" />
+      <AdminV3AuthoringTools v-if="visited['v3-tools']" :session-signal="sessionSignal" @session-lost="emit('session-lost', $event)" />
     </FsusTabPane>
   </FsusTabs>
 </template>

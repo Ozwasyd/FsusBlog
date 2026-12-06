@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import type { HTMLAttributes } from 'vue'
-import { computed, onMounted, reactive, ref, shallowRef } from 'vue'
+import { computed, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import {
   FsusAlert, FsusButton, FsusCopyableDetail, FsusEmptyState, FsusInlineActions, FsusInput,
   FsusKeyValueGrid, FsusKeyValueItem, FsusResourceList, FsusResourceListItem,
@@ -13,6 +13,7 @@ import {
   type V3RiskEvent, type V3SecurityOverview, type V3WafIpEntry, type V3WafOptions, type V3WafRule,
 } from '../../../Contracts/v3-security'
 import { siteLocale, t, type MessageKey } from '../siteLocale'
+import { getMediumShortDateTimeFormatter } from '../dateFormatCache'
 import { isAdminSessionLost, useAdminRequests } from './adminSessionClear'
 
 const props = defineProps<{ sessionSignal: AbortSignal }>()
@@ -83,7 +84,10 @@ const auditSummary = shallowRef<V3AuditSummary | null>(null)
 const auditEntries = shallowRef<readonly V3AuditEntry[]>([])
 const auditVerification = shallowRef<V3AuditVerifyResult | null>(null)
 
+const loadedTabs = new Set<string>()
+
 const requests = useAdminRequests(() => props.sessionSignal, () => {
+  loadedTabs.clear()
   overview.value = null
   rules.value = []
   allowlist.value = []
@@ -113,38 +117,51 @@ function applyOptionsToForm(opts: V3WafOptions) {
   optionsForm.readOnlyCircuitBreaker = opts.readOnlyCircuitBreaker
 }
 
-async function loadAll() {
+async function loadTab(tabName: string, force = false) {
   if (props.sessionSignal.aborted) return
+  if (tabName === 'challenge') return
+  if (!force && loadedTabs.has(tabName)) return
   const req = requests.start()
   loading.value = true
   error.value = ''
   try {
-    const [ov, opts, ruleRes, allowRes, blockRes, crawlerRes, evRes, audSum, audList] = await Promise.all([
-      v3SecurityApi.overview(req.signal),
-      v3SecurityApi.getOptions(req.signal),
-      v3SecurityApi.listRules(req.signal),
-      v3SecurityApi.listAllowlist(req.signal),
-      v3SecurityApi.listBlocklist(req.signal),
-      v3SecurityApi.crawlerRangesStatus(req.signal),
-      v3SecurityApi.listRiskEvents(req.signal),
-      v3SecurityApi.auditSummary(req.signal),
-      v3SecurityApi.listAudit(auditStream.value.trim() || undefined, req.signal),
-    ])
-    if (!req.isCurrent() || req.signal.aborted) return
-    overview.value = ov
-    applyOptionsToForm(opts)
-    rules.value = ruleRes.rules
-    allowlist.value = allowRes.entries
-    blocklist.value = blockRes.entries
-    verifiedCidrCount.value = crawlerRes.verifiedCidrCount
-    riskEvents.value = evRes.events
-    auditSummary.value = audSum
-    auditEntries.value = audList.entries
+    if (tabName === 'waf') {
+      const [ov, opts, ruleRes, allowRes, blockRes, crawlerRes, evRes] = await Promise.all([
+        v3SecurityApi.overview(req.signal),
+        v3SecurityApi.getOptions(req.signal),
+        v3SecurityApi.listRules(req.signal),
+        v3SecurityApi.listAllowlist(req.signal),
+        v3SecurityApi.listBlocklist(req.signal),
+        v3SecurityApi.crawlerRangesStatus(req.signal),
+        v3SecurityApi.listRiskEvents(req.signal),
+      ])
+      if (!req.isCurrent() || req.signal.aborted) return
+      overview.value = ov
+      applyOptionsToForm(opts)
+      rules.value = ruleRes.rules
+      allowlist.value = allowRes.entries
+      blocklist.value = blockRes.entries
+      verifiedCidrCount.value = crawlerRes.verifiedCidrCount
+      riskEvents.value = evRes.events
+    } else if (tabName === 'audit') {
+      const [audSum, audList] = await Promise.all([
+        v3SecurityApi.auditSummary(req.signal),
+        v3SecurityApi.listAudit(auditStream.value.trim() || undefined, req.signal),
+      ])
+      if (!req.isCurrent() || req.signal.aborted) return
+      auditSummary.value = audSum
+      auditEntries.value = audList.entries
+    }
+    loadedTabs.add(tabName)
   } catch (cause) {
     if (!req.signal.aborted) handleError(cause, 'admin.v3.loadFailed')
   } finally {
     if (req.finish()) loading.value = false
   }
+}
+
+function refreshCurrentTab() {
+  void loadTab(String(activeTab.value), true)
 }
 
 async function runAction(task: (signal: AbortSignal) => Promise<void>, successMsg?: string) {
@@ -421,10 +438,11 @@ async function createAuditCheckpoint() {
 
 function formatUtc(iso: string): string {
   const parsed = Date.parse(iso)
-  return Number.isFinite(parsed) ? new Date(parsed).toLocaleString(siteLocale.value) : iso
+  return Number.isFinite(parsed) ? getMediumShortDateTimeFormatter(siteLocale.value).format(parsed) : iso
 }
 
-onMounted(() => { void loadAll() })
+watch(activeTab, tab => { void loadTab(String(tab)) })
+onMounted(() => { void loadTab(String(activeTab.value)) })
 </script>
 
 <template>
@@ -441,7 +459,7 @@ onMounted(() => { void loadAll() })
                 <h2 id="v3-waf-overview-heading">{{ t('admin.v3.shield.overviewTitle') }}</h2>
                 <p>{{ t('admin.v3.shield.overviewDesc') }}</p>
               </div>
-              <FsusButton variant="ghost" :loading="loading" @click="loadAll">{{ t('admin.v3.refresh') }}</FsusButton>
+              <FsusButton variant="ghost" :loading="loading" @click="refreshCurrentTab">{{ t('admin.v3.refresh') }}</FsusButton>
             </header>
             <FsusSkeleton v-if="loading && !overview" :rows="3" animated />
             <template v-else-if="overview">

@@ -88,10 +88,13 @@ function stageFspkShard(rt: WasmRuntime, mem: Uint8Array, shard: Uint8Array): vo
 }
 
 let cachedRuntime: WasmRuntime | false | undefined;
+let modulePromise: Promise<WebAssembly.Module | null> | null = null;
 let initPromise: Promise<WasmRuntime | null> | null = null;
 let syncAttempted = false;
 
 function decodeBase64Bytes(b64: string): Uint8Array<ArrayBuffer> {
+  const fromB64 = (Uint8Array as unknown as { fromBase64?: (s: string) => Uint8Array<ArrayBuffer> }).fromBase64;
+  if (typeof fromB64 === 'function') return fromB64(b64);
   const binary = atob(b64);
   const out = new Uint8Array(binary.length);
   for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
@@ -114,6 +117,36 @@ function buildRuntime(inst: WebAssembly.Instance): WasmRuntime {
   };
 }
 
+export function getWasmAccelModule(): Promise<WebAssembly.Module | null> {
+  if (typeof WebAssembly === 'undefined') return Promise.resolve(null);
+  if (!modulePromise) {
+    modulePromise = WebAssembly.compile(decodeBase64Bytes(WASM_ACCEL_BASE64)).catch(() => null);
+  }
+  return modulePromise;
+}
+
+export function initWasmAccelFromModule(mod: WebAssembly.Module): Promise<boolean> {
+  if (cachedRuntime && typeof cachedRuntime === 'object') return Promise.resolve(true);
+  if (typeof WebAssembly === 'undefined') {
+    cachedRuntime = false;
+    return Promise.resolve(false);
+  }
+  if (!modulePromise) modulePromise = Promise.resolve(mod);
+  if (!initPromise) {
+    initPromise = (async () => {
+      try {
+        const instance = await WebAssembly.instantiate(mod);
+        cachedRuntime = buildRuntime(instance);
+        return cachedRuntime;
+      } catch {
+        cachedRuntime = false;
+        return null;
+      }
+    })();
+  }
+  return initPromise.then(rt => rt !== null);
+}
+
 /**
  * Non-blocking async Wasm instantiation for Chromium main threads where synchronous
  * WebAssembly.Module compilation of >4 KiB modules throws RangeError.
@@ -127,8 +160,12 @@ export function initWasmAccel(): Promise<boolean> {
   if (!initPromise) {
     initPromise = (async () => {
       try {
-        const bytes = decodeBase64Bytes(WASM_ACCEL_BASE64);
-        const { instance } = await WebAssembly.instantiate(bytes);
+        const mod = await getWasmAccelModule();
+        if (!mod) {
+          cachedRuntime = false;
+          return null;
+        }
+        const instance = await WebAssembly.instantiate(mod);
         cachedRuntime = buildRuntime(instance);
         return cachedRuntime;
       } catch {
