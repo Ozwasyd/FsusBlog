@@ -1,5 +1,4 @@
 import { decodeFixedText, PodWriter, ProtocolError } from './binary.ts';
-import { crc16Wasm } from './wasm-accel.ts';
 import { FrameType, WireHeader, WireLayouts, WireLimits } from './wire.generated.ts';
 
 export { ProtocolError } from './binary.ts';
@@ -23,10 +22,6 @@ const crcTable = (() => {
 })();
 
 function crc16(payload: Uint8Array): number {
-  if (payload.length >= 1024) {
-    const w = crc16Wasm(payload);
-    if (w !== null) return w;
-  }
   let crc: number = WireHeader.CrcInitial;
   let i = 0;
   for (; i + 8 <= payload.length; i += 8) {

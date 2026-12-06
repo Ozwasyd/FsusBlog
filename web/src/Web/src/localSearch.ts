@@ -2,7 +2,7 @@ import { ApiError, ProtocolError } from '../../Contracts/aeds.ts'
 import { api, type PublicSearchResultItem, type PublicSearchV2Page } from '../../Contracts/client.ts'
 import {
   decodeLocalSearchResult, verifySearchGeneration, type PublicSearchSort,
-} from '../../Contracts/local-search.ts'
+} from '../../Contracts/local-search-wire.ts'
 import { WireLimits } from '../../Contracts/wire.generated.ts'
 import { discardCompactSearchCorpus } from './compactSearchStorage.ts'
 import type { SearchCommand, SearchReply, SearchWorkerMessage, WorkerSearchMode } from './search.worker.ts'

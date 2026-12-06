@@ -180,9 +180,12 @@ interface PqWasmRuntime {{
   mem: Uint8Array<ArrayBuffer>;
 }}
 
+let modulePromise: Promise<WebAssembly.Module> | null = null;
 let runtimePromise: Promise<PqWasmRuntime> | null = null;
 
 function decodeBase64(b64: string): Uint8Array<ArrayBuffer> {{
+  const fromB64 = (Uint8Array as unknown as {{ fromBase64?: (s: string) => Uint8Array<ArrayBuffer> }}).fromBase64;
+  if (typeof fromB64 === 'function') return fromB64(b64);
   const binary = atob(b64);
   const out = new Uint8Array(new ArrayBuffer(binary.length));
   for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
@@ -206,12 +209,36 @@ function ensureCapacity(rt: PqWasmRuntime, neededBytes: number): Uint8Array<Arra
   return mem;
 }}
 
+export function getPqWasmModule(): Promise<WebAssembly.Module> {{
+  if (!modulePromise) {{
+    modulePromise = WebAssembly.compile(decodeBase64(PQ_WASM_BASE64));
+  }}
+  return modulePromise;
+}}
+
+export function initPqWasmFromModule(mod: WebAssembly.Module): Promise<void> {{
+  if (!modulePromise) modulePromise = Promise.resolve(mod);
+  if (!runtimePromise) {{
+    runtimePromise = (async () => {{
+      const instance = await WebAssembly.instantiate(mod, {{}});
+      const exports = instance.exports as unknown as PqWasmExports;
+      const baseOffset = exports.pq_alloc_offset() >>> 0;
+      return {{
+        exports,
+        baseOffset,
+        mem: new Uint8Array(exports.memory.buffer as ArrayBuffer),
+      }};
+    }})();
+  }}
+  return runtimePromise.then(() => undefined);
+}}
+
 async function getPqWasmRuntime(): Promise<PqWasmRuntime> {{
   if (!runtimePromise) {{
     runtimePromise = (async () => {{
-      const bytes = decodeBase64(PQ_WASM_BASE64);
-      const instantiated = await WebAssembly.instantiate(bytes, {{}});
-      const exports = instantiated.instance.exports as unknown as PqWasmExports;
+      const mod = await getPqWasmModule();
+      const instance = await WebAssembly.instantiate(mod, {{}});
+      const exports = instance.exports as unknown as PqWasmExports;
       const baseOffset = exports.pq_alloc_offset() >>> 0;
       return {{
         exports,

@@ -101,12 +101,12 @@ function edgeLabel(edge: CanvasGraphEdge) {
   return edge.label || `${from ? nodeLabel(from) : t('author.canvas.unloaded_node')} → ${to ? nodeLabel(to) : t('author.canvas.unloaded_node')}`
 }
 
-const outlineQuery = computed(() => state.value.outlineSearch.trim().toLowerCase())
-const matchingNodes = computed(() => filterOutlineNodes(state.value.nodes, state.value.outlineSearch, nodeLabel))
-const matchingEdges = computed(() => filterOutlineEdges(state.value.edges, state.value.outlineSearch, edgeLabel))
-const outlineNodes = computed(() => sliceOutlineRecords(matchingNodes.value, state.value.outlinePage))
-const outlineEdges = computed(() => sliceOutlineRecords(matchingEdges.value, state.value.outlinePage))
-const hasNextOutline = computed(() => hasNextOutlinePage(matchingNodes.value.length, matchingEdges.value.length, state.value.outlinePage))
+const outlineQuery = computed(() => state.value.view === 'outline' ? state.value.outlineSearch.trim().toLowerCase() : '')
+const matchingNodes = computed(() => state.value.view === 'outline' ? filterOutlineNodes(state.value.nodes, state.value.outlineSearch, nodeLabel) : [])
+const matchingEdges = computed(() => state.value.view === 'outline' ? filterOutlineEdges(state.value.edges, state.value.outlineSearch, edgeLabel) : [])
+const outlineNodes = computed(() => state.value.view === 'outline' ? sliceOutlineRecords(matchingNodes.value, state.value.outlinePage) : [])
+const outlineEdges = computed(() => state.value.view === 'outline' ? sliceOutlineRecords(matchingEdges.value, state.value.outlinePage) : [])
+const hasNextOutline = computed(() => state.value.view === 'outline' && hasNextOutlinePage(matchingNodes.value.length, matchingEdges.value.length, state.value.outlinePage))
 const memberChoices = computed(() => filterMemberChoices(state.value.nodes, choiceFilter.value, nodeLabel))
 const memberIdSet = computed(() => new Set(state.value.members))
 const endpointChoices = computed(() => filterEndpointChoices(state.value.nodes, state.value.byId, endpoint.value, choiceFilter.value, nodeLabel))
@@ -230,7 +230,7 @@ function historyShortcut(event: KeyboardEvent) {
           <button type="button" class="canvas-mode" :aria-pressed="state.view === 'outline'" @click="controller.setView(state.view === 'canvas' ? 'outline' : 'canvas')">{{ t('author.canvas.outline') }}</button>
         </div>
         <div ref="graph" class="canvas-graph">
-          <CanvasBoard v-if="state.view === 'canvas'" :nodes="state.nodes" :edges="state.edges" :viewport="state.document.viewport"
+          <CanvasBoard v-if="state.view === 'canvas'" :nodes="state.nodes" :edges="state.edges" :nodes-by-id="state.byId" :viewport="state.document.viewport"
             :selected-node-id="state.nodeId" :selected-edge-id="state.edgeId" :focus-request-id="state.focusBoardNode" :disabled="state.disabled"
             @focus-request-handled="controller.clearFocusRequest()"
             @select-node="controller.chooseNode($event)" @select-edge="controller.chooseEdge($event)"

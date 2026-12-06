@@ -1,14 +1,14 @@
 import { toHex } from './binary.ts';
-import {
-  ML_DSA_65_PK_BYTES,
-  ML_DSA_65_SEED_BYTES,
-  mlDsa65GenerateKeypair,
-  mlDsa65SignFromSeed,
-  sha384OnceWasm,
-  wipeMlDsa65SignCache,
-} from './pq-crypto.generated.ts';
 import { v3Request } from './v3-transport.ts';
 import { WireHeaders } from './wire.generated.ts';
+
+const ML_DSA_65_PK_BYTES = 1952;
+const ML_DSA_65_SEED_BYTES = 32;
+
+let pqCryptoModulePromise: Promise<typeof import('./pq-crypto.generated.ts')> | null = null;
+function loadPqCrypto() {
+  return (pqCryptoModulePromise ??= import('./pq-crypto.generated.ts'));
+}
 
 const DB_NAME = 'fsus-pq-device-keys';
 const STORE_NAME = 'devices';
@@ -48,7 +48,18 @@ export type BoundDevicePqKey = Readonly<{
   current: boolean;
 }>;
 
+type Uint8ArrayBase64 = Uint8Array & {
+  toBase64?: (options?: { alphabet?: 'base64' | 'base64url'; omitPadding?: boolean }) => string;
+};
+type Uint8ArrayCtorBase64 = typeof Uint8Array & {
+  fromBase64?: (value: string, options?: { alphabet?: 'base64' | 'base64url' }) => Uint8Array<ArrayBuffer>;
+};
+
 function toBase64Url(bytes: Uint8Array): string {
+  const native = (bytes as Uint8ArrayBase64).toBase64;
+  if (typeof native === 'function') {
+    return native.call(bytes, { alphabet: 'base64url', omitPadding: true });
+  }
   let bin = '';
   for (let i = 0; i < bytes.length; i += 16_384) {
     bin += String.fromCharCode(...bytes.subarray(i, i + 16_384));
@@ -57,6 +68,10 @@ function toBase64Url(bytes: Uint8Array): string {
 }
 
 function fromBase64Url(value: string): Uint8Array<ArrayBuffer> {
+  const native = (Uint8Array as Uint8ArrayCtorBase64).fromBase64;
+  if (typeof native === 'function') {
+    return native.call(Uint8Array, value, { alphabet: 'base64url' });
+  }
   const norm = value.replace(/-/g, '+').replace(/_/g, '/');
   const pad = norm.length % 4 === 0 ? '' : '='.repeat(4 - (norm.length % 4));
   const bin = atob(norm + pad);
@@ -138,7 +153,9 @@ async function writeStoredRecord(record: StoredDevicePqRecord): Promise<void> {
 
 export async function clearLocalDevicePqKey(): Promise<void> {
   cachedDeviceRecord = null;
-  await wipeMlDsa65SignCache().catch(() => {});
+  if (pqCryptoModulePromise) {
+    await pqCryptoModulePromise.then(m => m.wipeMlDsa65SignCache()).catch(() => {});
+  }
   if (!storageAvailable()) return;
   let db: IDBDatabase | null = null;
   try {
@@ -169,7 +186,8 @@ async function ensureStoredRecord(labelOverride?: string): Promise<StoredDeviceP
   }
   const deviceId = crypto.randomUUID();
   const label = (labelOverride?.trim() || defaultDeviceLabel()).slice(0, 128);
-  const { seed, publicKey } = await mlDsa65GenerateKeypair();
+  const pq = await loadPqCrypto();
+  const { seed, publicKey } = await pq.mlDsa65GenerateKeypair();
   try {
     // Non-extractable AES-256-GCM wrapping key stays opaque inside IndexedDB / WebCrypto
     const wrappingKey = await crypto.subtle.generateKey(
@@ -184,7 +202,7 @@ async function ensureStoredRecord(labelOverride?: string): Promise<StoredDeviceP
       wrappingKey,
       seed,
     );
-    const pkDigest = await sha384OnceWasm(publicKey);
+    const pkDigest = await pq.sha384OnceWasm(publicKey);
     const record: StoredDevicePqRecord = {
       deviceId,
       label,
@@ -219,6 +237,7 @@ async function unwrapSeedAndSign(
     if (seed.byteLength !== ML_DSA_65_SEED_BYTES) {
       throw new Error('Corrupt wrapped ML-DSA-65 device seed');
     }
+    const { mlDsa65SignFromSeed } = await loadPqCrypto();
     return await mlDsa65SignFromSeed(seed, message, context);
   } finally {
     seed.fill(0);
@@ -272,6 +291,7 @@ export async function createDevicePqPopPayload(labelOverride?: string): Promise<
   if (pkRaw.byteLength !== ML_DSA_65_PK_BYTES) {
     throw new Error('Stored ML-DSA-65 device public key is invalid.');
   }
+  const { sha384OnceWasm } = await loadPqCrypto();
   const pkDigest = await sha384OnceWasm(pkRaw);
   const sig = await unwrapSeedAndSign(record, pkDigest, DEVICE_PQ_POP_CTX);
   return {

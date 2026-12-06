@@ -187,7 +187,7 @@ export default defineConfig({
     },
   },
   resolve: {
-    dedupe: ['vue'],
+    dedupe: ['vue', 'katex'],
   },
   optimizeDeps: {
     exclude: ['@ozwasyd/fsusui', '@ozwasyd/fsusui/markdown', '@ozwasyd/fsusui/wasm'],

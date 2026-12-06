@@ -27,6 +27,22 @@ const POW_WORKER_CHUNK = 32_768;
 const POW_MULTICORE_MIN_DIFFICULTY = 14;
 type IdlePowWorker = { worker: Worker; timer: ReturnType<typeof setTimeout> };
 const idlePowWorkers: IdlePowWorker[] = [];
+const seededSha384Workers = new WeakSet<Worker>();
+const seededSha256Workers = new WeakSet<Worker>();
+
+async function loadSharedPowWasmModule(algorithm: 'sha384' | 'sha256'): Promise<WebAssembly.Module | undefined> {
+  if (typeof WebAssembly === 'undefined') return undefined;
+  try {
+    if (algorithm === 'sha256') {
+      const { getWasmAccelModule } = await import('./wasm-accel.ts');
+      return (await getWasmAccelModule()) ?? undefined;
+    }
+    const { getPqWasmModule } = await import('./pq-crypto.generated.ts');
+    return await getPqWasmModule();
+  } catch {
+    return undefined;
+  }
+}
 
 function acquirePowWorker(): Worker {
   const pooled = idlePowWorkers.pop();
@@ -62,13 +78,18 @@ function powWorkerConcurrency(difficulty: number, maxNonces?: number): number {
   return Math.min(Math.max(1, hw - 1), MAX_IDLE_POW_WORKERS, maxByBudget);
 }
 
-export function solvePowInWorker(
+export async function solvePowInWorker(
   task: PowWorkerTask,
   timeoutMs: number,
   signal?: AbortSignal,
 ): Promise<string> {
   signal?.throwIfAborted();
   const count = powWorkerConcurrency(task.difficulty, task.maxNonces);
+  const algorithm = task.algorithm ?? 'sha384';
+  const seededSet = algorithm === 'sha256' ? seededSha256Workers : seededSha384Workers;
+  // Compile Wasm ONCE and structured-clone the compiled WebAssembly.Module to unseeded workers (eliminates N-way recompile!)
+  const sharedModule = count > 1 ? await loadSharedPowWasmModule(algorithm) : undefined;
+  signal?.throwIfAborted();
   return new Promise((resolve, reject) => {
     const workers: Worker[] = [];
     const finished = new Uint8Array(count);
@@ -124,7 +145,14 @@ export function solvePowInWorker(
         if (remaining === 0) finish(null, -1);
       };
       try {
-        worker.postMessage(count === 1 ? task : { ...task, startNonce: idx * POW_WORKER_CHUNK, stride });
+        const attachModule = sharedModule !== undefined && !seededSet.has(worker);
+        if (attachModule) seededSet.add(worker);
+        const msg = count === 1
+          ? (attachModule ? { ...task, wasmModule: sharedModule } : task)
+          : (attachModule
+            ? { ...task, startNonce: idx * POW_WORKER_CHUNK, stride, wasmModule: sharedModule }
+            : { ...task, startNonce: idx * POW_WORKER_CHUNK, stride });
+        worker.postMessage(msg);
       } catch (error) {
         finish(null, -1, error);
         return;

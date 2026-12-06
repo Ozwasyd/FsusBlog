@@ -5,6 +5,8 @@ import {
   ML_DSA_65_PK_BYTES,
   ML_DSA_65_SIG_BYTES,
   ML_DSA_65_SK_BYTES,
+  getPqWasmModule,
+  initPqWasmFromModule,
   mlDsa65GenerateKeypair,
   mlDsa65KeygenFromSeed,
   mlDsa65SignFromSeed,
@@ -173,4 +175,33 @@ test('Wasm SHA-384 and batched SHA-384 PoW solver match OpenSSL SHA-384', async 
   }
   // Fail-closed on oversized prefix+suffix > 220 B
   assert.equal(await solvePowSha384BatchWasm(utf8.encode('m'.repeat(221)), new Uint8Array(0), 0, 64, 1), null)
+})
+
+test('Phase 49: compiled WebAssembly.Module sharing & intra-block SHA-384 PoW midstate skip_rounds={0,4,8}', async () => {
+  const mod = await getPqWasmModule()
+  assert.ok(mod instanceof WebAssembly.Module)
+  await initPqWasmFromModule(mod)
+
+  // Verify skip_rounds=0 (<32B), skip_rounds=4 (32..63B, e.g. 33B scoped PoW), and skip_rounds=8 (>=64B)
+  // across both 1-block and 2-block inputs against OpenSSL SHA-384.
+  const midstateCases: ReadonlyArray<{ prefix: Uint8Array; suffix: Uint8Array; start: number; count: number; diff: number; label: string }> = [
+    { prefix: utf8.encode('short:'), suffix: utf8.encode(':s'), start: 0, count: 64, diff: 4, label: 'skip0-1blk' },
+    { prefix: utf8.encode('a'.repeat(32) + ':'), suffix: utf8.encode(':end'), start: 7, count: 64, diff: 4, label: 'skip4-33B-1blk' },
+    { prefix: utf8.encode('b'.repeat(64) + ':'), suffix: utf8.encode(':end'), start: 95, count: 64, diff: 4, label: 'skip8-65B-1blk' },
+    { prefix: utf8.encode('c'.repeat(64) + ':'), suffix: utf8.encode(':' + 'd'.repeat(55)), start: 98, count: 64, diff: 4, label: 'skip8-2blk' },
+    { prefix: utf8.encode('e'.repeat(160) + ':'), suffix: utf8.encode(':f'), start: 996, count: 64, diff: 4, label: 'blk0-plus-skip4' },
+    { prefix: utf8.encode('g'.repeat(192) + ':'), suffix: utf8.encode(':h'), start: 996, count: 64, diff: 4, label: 'blk0-plus-skip8' },
+  ]
+  for (const tc of midstateCases) {
+    let expected: number | null = null
+    for (let n = tc.start; n < tc.start + tc.count; n++) {
+      const h = createHash('sha384').update(tc.prefix).update(String(n)).update(tc.suffix).digest()
+      if ((h[0] >>> (8 - tc.diff)) === 0) {
+        expected = n
+        break
+      }
+    }
+    const actual = await solvePowSha384BatchWasm(tc.prefix, tc.suffix, tc.start, tc.count, tc.diff)
+    assert.equal(actual, expected, `Phase 49 intra-block midstate mismatch for ${tc.label}`)
+  }
 })

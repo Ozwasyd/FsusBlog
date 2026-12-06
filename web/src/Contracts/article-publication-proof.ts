@@ -1,7 +1,11 @@
 import { toHex } from './binary.ts'
-import { mlDsa65Verify, parseMlDsa65Spki, sha384OnceWasm } from './pq-crypto.generated.ts'
 import type { Article } from './public-articles.ts'
 import { managedArticleCoverDigest } from './published-media.ts'
+
+let pqCryptoModulePromise: Promise<typeof import('./pq-crypto.generated.ts')> | null = null
+function loadPqCrypto() {
+  return (pqCryptoModulePromise ??= import('./pq-crypto.generated.ts'))
+}
 
 const keysPath = '/integrity/v2/keys.json'
 const algorithm = 'ML_DSA_65'
@@ -47,8 +51,20 @@ function fromHex(hex: string): Uint8Array<ArrayBuffer> {
   return out
 }
 
+type Uint8ArrayCtorBase64 = typeof Uint8Array & {
+  fromBase64?: (value: string, options?: { alphabet?: 'base64' | 'base64url' }) => Uint8Array<ArrayBuffer>
+}
+
 function fromBase64Url(value: unknown): Uint8Array<ArrayBuffer> {
   check(typeof value === 'string' && value.length > 0 && /^[A-Za-z0-9_-]+$/.test(value))
+  const native = (Uint8Array as Uint8ArrayCtorBase64).fromBase64
+  if (typeof native === 'function') {
+    try {
+      return native.call(Uint8Array, value, { alphabet: 'base64url' })
+    } catch {
+      throw new PublicationProofError('invalid')
+    }
+  }
   const norm = value.replace(/-/g, '+').replace(/_/g, '/')
   const pad = norm.length % 4 === 0 ? '' : '='.repeat(4 - (norm.length % 4))
   const bin = atob(norm + pad)
@@ -58,6 +74,7 @@ function fromBase64Url(value: unknown): Uint8Array<ArrayBuffer> {
 }
 
 async function sha384Hex(bytes: Uint8Array): Promise<string> {
+  const { sha384OnceWasm } = await loadPqCrypto()
   return toHex(await sha384OnceWasm(bytes))
 }
 
@@ -198,14 +215,15 @@ export async function verifyCurrentPublication(article: Article, origin: string,
   check(validHex96(key.spkiSha384) && !key.compromisedAtUtc)
   const spkiBytes = fromBase64Url(key.publicKey)
   check(await sha384Hex(spkiBytes) === key.spkiSha384)
-  const rawPk = parseMlDsa65Spki(spkiBytes)
+  const pq = await loadPqCrypto()
+  const rawPk = pq.parseMlDsa65Spki(spkiBytes)
   check(rawPk !== null)
 
   const receiptPayload = encoder.encode(
     `fsusblog:publication-proof:v3|${origin}|${article.id}|${article.publication}|${article.revision}|${article.publicationNo}|${content}|${policy}`,
   )
   const signature = fromHex(proof.signatureHex)
-  const verified = await mlDsa65Verify(rawPk, receiptPayload, signature, proofContext)
+  const verified = await pq.mlDsa65Verify(rawPk, receiptPayload, signature, proofContext)
   check(verified)
 
   // Re-verify publication proof did not change mid-flight

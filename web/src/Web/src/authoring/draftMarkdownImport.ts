@@ -1,6 +1,5 @@
 import { WireLimits } from '../../../Contracts/wire.generated.ts'
 
-const encoder = new TextEncoder()
 const invalidSurrogate = /[\uD800-\uDFFF]/u
 const headerBytes = WireLimits.TitleBytes * 6 + 128
 const maxGenericFrontmatterCharacters = 16_384
@@ -24,13 +23,30 @@ export function normalizeDraftTitle(title: string) {
   return title.replace(/^[\u0009-\u000d\u0085\p{Z}]+|[\u0009-\u000d\u0085\p{Z}]+$/gu, '')
 }
 
+export function utf8ByteLength(value: string): number {
+  let bytes = 0
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i)
+    if (code < 0x80) bytes += 1
+    else if (code < 0x800) bytes += 2
+    else if (code >= 0xd800 && code <= 0xdbff && i + 1 < value.length) {
+      const next = value.charCodeAt(i + 1)
+      if (next >= 0xdc00 && next <= 0xdfff) { bytes += 4; i++ }
+      else bytes += 3
+    } else bytes += 3
+  }
+  return bytes
+}
+
 export function validDraftTitle(title: string) {
   const name = normalizeDraftTitle(title)
-  return name.length > 0 && encoder.encode(name).length <= WireLimits.TitleBytes && !/[\x00-\x1f\x7f-\x9f]/.test(name)
+  return name.length > 0 && utf8ByteLength(name) <= WireLimits.TitleBytes && !/[\x00-\x1f\x7f-\x9f]/.test(name)
 }
 
 export function validDraftBody(body: string) {
-  return body.length <= 200_000 && !body.includes('\0') && encoder.encode(body).length <= WireLimits.BodyBytes
+  if (body.length > 200_000 || body.includes('\0')) return false
+  if (body.length * 3 <= WireLimits.BodyBytes) return true
+  return utf8ByteLength(body) <= WireLimits.BodyBytes
 }
 
 function parseYamlTitleValue(raw: string): string | undefined {

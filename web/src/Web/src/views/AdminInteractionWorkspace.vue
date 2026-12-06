@@ -1,15 +1,16 @@
 <script setup lang="ts">
-import { ref } from 'vue'
+import { defineAsyncComponent, reactive, ref, watch } from 'vue'
 import { FsusTabPane, FsusTabs } from '@ozwasyd/fsusui'
 import type { AdminSession } from '../../../Contracts/admin-identity'
 import { t } from '../siteLocale'
 import AdminModerationControls from './AdminModerationControls.vue'
-import AdminAppealReview from './AdminAppealReview.vue'
-import AdminInbox from './AdminInbox.vue'
-import AdminReaderGovernance from './AdminReaderGovernance.vue'
-import AdminRiskReadiness from './AdminRiskReadiness.vue'
-import AdminV3ModerationPolicyPanel from './AdminV3ModerationPolicyPanel.vue'
-import AdminV3AnonGovernancePanel from './AdminV3AnonGovernancePanel.vue'
+
+const AdminAppealReview = defineAsyncComponent(() => import('./AdminAppealReview.vue'))
+const AdminInbox = defineAsyncComponent(() => import('./AdminInbox.vue'))
+const AdminReaderGovernance = defineAsyncComponent(() => import('./AdminReaderGovernance.vue'))
+const AdminRiskReadiness = defineAsyncComponent(() => import('./AdminRiskReadiness.vue'))
+const AdminV3ModerationPolicyPanel = defineAsyncComponent(() => import('./AdminV3ModerationPolicyPanel.vue'))
+const AdminV3AnonGovernancePanel = defineAsyncComponent(() => import('./AdminV3AnonGovernancePanel.vue'))
 
 defineProps<{
   session: AdminSession
@@ -18,6 +19,8 @@ defineProps<{
 }>()
 const emit = defineEmits<{ 'session-lost': [error: unknown] }>()
 const selected = ref<string | number>('queue')
+const visited = reactive<Record<string, boolean>>({ queue: true })
+watch(selected, tab => { visited[String(tab)] = true })
 </script>
 
 <template>
@@ -30,18 +33,21 @@ const selected = ref<string | number>('queue')
     </FsusTabPane>
     <FsusTabPane name="appeals" :label="t('admin.appeals.m1')">
       <AdminAppealReview
+        v-if="visited.appeals"
         :session-signal="sessionSignal"
         @session-lost="emit('session-lost', $event)"
       />
     </FsusTabPane>
     <FsusTabPane name="inbox" :label="t('admin.inbox.m1')">
       <AdminInbox
+        v-if="visited.inbox"
         :session-signal="sessionSignal"
         @session-lost="emit('session-lost', $event)"
       />
     </FsusTabPane>
     <FsusTabPane name="readers" :label="t('admin.readers.tab')">
       <AdminReaderGovernance
+        v-if="visited.readers"
         :session="session"
         :session-signal="sessionSignal"
         @session-lost="emit('session-lost', $event)"
@@ -49,6 +55,7 @@ const selected = ref<string | number>('queue')
     </FsusTabPane>
     <FsusTabPane v-if="showRiskControls" name="protection" :label="t('admin.riskControls')">
       <AdminRiskReadiness
+        v-if="visited.protection"
         :session="session"
         :session-signal="sessionSignal"
         @session-lost="emit('session-lost', $event)"
@@ -56,12 +63,14 @@ const selected = ref<string | number>('queue')
     </FsusTabPane>
     <FsusTabPane name="v3-filter-policies" :label="t('admin.v3.mod.tab')">
       <AdminV3ModerationPolicyPanel
+        v-if="visited['v3-filter-policies']"
         :session-signal="sessionSignal"
         @session-lost="emit('session-lost', $event)"
       />
     </FsusTabPane>
     <FsusTabPane name="v3-anon-governance" :label="t('admin.v3.mod.anonTab')">
       <AdminV3AnonGovernancePanel
+        v-if="visited['v3-anon-governance']"
         :session-signal="sessionSignal"
         @session-lost="emit('session-lost', $event)"
       />

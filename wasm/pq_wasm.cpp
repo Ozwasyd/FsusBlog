@@ -218,86 +218,80 @@ inline v128_t chi_x2(v128_t t0, v128_t t1, v128_t t2) noexcept {
 }
 
 [[gnu::noinline]] void keccak_f1600x2(v128_t st[25]) noexcept {
+    // In-place 25-vector Keccak-f[1600] 2-way SIMD128 (30 live v128 locals vs 65 in ping-pong):
+    // fits within ARM64's 32 NEON registers with zero spills and halves x86-64 XMM spill traffic.
     v128_t a00 = st[0],  a01 = st[1],  a02 = st[2],  a03 = st[3],  a04 = st[4];
     v128_t a10 = st[5],  a11 = st[6],  a12 = st[7],  a13 = st[8],  a14 = st[9];
     v128_t a20 = st[10], a21 = st[11], a22 = st[12], a23 = st[13], a24 = st[14];
     v128_t a30 = st[15], a31 = st[16], a32 = st[17], a33 = st[18], a34 = st[19];
     v128_t a40 = st[20], a41 = st[21], a42 = st[22], a43 = st[23], a44 = st[24];
-    v128_t b00, b01, b02, b03, b04, b10, b11, b12, b13, b14;
-    v128_t b20, b21, b22, b23, b24, b30, b31, b32, b33, b34;
-    v128_t b40, b41, b42, b43, b44;
-
-#define KECCAK_X2_R1(A, B, RC)                                                  \
-    do {                                                                        \
-        const v128_t c0 = xor5x2(A##00, A##10, A##20, A##30, A##40);            \
-        const v128_t c1 = xor5x2(A##01, A##11, A##21, A##31, A##41);            \
-        const v128_t c2 = xor5x2(A##02, A##12, A##22, A##32, A##42);            \
-        const v128_t c3 = xor5x2(A##03, A##13, A##23, A##33, A##43);            \
-        const v128_t c4 = xor5x2(A##04, A##14, A##24, A##34, A##44);            \
-        const v128_t d0 = wasm_v128_xor(c4, rotl64x2(c1, 1));                   \
-        const v128_t d1 = wasm_v128_xor(c0, rotl64x2(c2, 1));                   \
-        const v128_t d2 = wasm_v128_xor(c1, rotl64x2(c3, 1));                   \
-        const v128_t d3 = wasm_v128_xor(c2, rotl64x2(c4, 1));                   \
-        const v128_t d4 = wasm_v128_xor(c3, rotl64x2(c0, 1));                   \
-        v128_t t0, t1, t2, t3, t4;                                              \
-        t0 = wasm_v128_xor(A##00, d0);                                          \
-        t1 = rotl64x2(wasm_v128_xor(A##11, d1), 44);                            \
-        t2 = rotl64x2(wasm_v128_xor(A##22, d2), 43);                            \
-        t3 = rotl64x2(wasm_v128_xor(A##33, d3), 21);                            \
-        t4 = rotl64x2(wasm_v128_xor(A##44, d4), 14);                            \
-        B##00 = wasm_v128_xor(chi_x2(t0, t1, t2), wasm_i64x2_splat(static_cast<i64>(RC))); \
-        B##01 = chi_x2(t1, t2, t3);                                             \
-        B##02 = chi_x2(t2, t3, t4);                                             \
-        B##03 = chi_x2(t3, t4, t0);                                             \
-        B##04 = chi_x2(t4, t0, t1);                                             \
-        t0 = rotl64x2(wasm_v128_xor(A##03, d3), 28);                            \
-        t1 = rotl64x2(wasm_v128_xor(A##14, d4), 20);                            \
-        t2 = rotl64x2(wasm_v128_xor(A##20, d0), 3);                             \
-        t3 = rotl64x2(wasm_v128_xor(A##31, d1), 45);                            \
-        t4 = rotl64x2(wasm_v128_xor(A##42, d2), 61);                            \
-        B##10 = chi_x2(t0, t1, t2);                                             \
-        B##11 = chi_x2(t1, t2, t3);                                             \
-        B##12 = chi_x2(t2, t3, t4);                                             \
-        B##13 = chi_x2(t3, t4, t0);                                             \
-        B##14 = chi_x2(t4, t0, t1);                                             \
-        t0 = rotl64x2(wasm_v128_xor(A##01, d1), 1);                             \
-        t1 = rotl64x2(wasm_v128_xor(A##12, d2), 6);                             \
-        t2 = rotl64x2(wasm_v128_xor(A##23, d3), 25);                            \
-        t3 = rotl64x2(wasm_v128_xor(A##34, d4), 8);                             \
-        t4 = rotl64x2(wasm_v128_xor(A##40, d0), 18);                            \
-        B##20 = chi_x2(t0, t1, t2);                                             \
-        B##21 = chi_x2(t1, t2, t3);                                             \
-        B##22 = chi_x2(t2, t3, t4);                                             \
-        B##23 = chi_x2(t3, t4, t0);                                             \
-        B##24 = chi_x2(t4, t0, t1);                                             \
-        t0 = rotl64x2(wasm_v128_xor(A##04, d4), 27);                            \
-        t1 = rotl64x2(wasm_v128_xor(A##10, d0), 36);                            \
-        t2 = rotl64x2(wasm_v128_xor(A##21, d1), 10);                            \
-        t3 = rotl64x2(wasm_v128_xor(A##32, d2), 15);                            \
-        t4 = rotl64x2(wasm_v128_xor(A##43, d3), 56);                            \
-        B##30 = chi_x2(t0, t1, t2);                                             \
-        B##31 = chi_x2(t1, t2, t3);                                             \
-        B##32 = chi_x2(t2, t3, t4);                                             \
-        B##33 = chi_x2(t3, t4, t0);                                             \
-        B##34 = chi_x2(t4, t0, t1);                                             \
-        t0 = rotl64x2(wasm_v128_xor(A##02, d2), 62);                            \
-        t1 = rotl64x2(wasm_v128_xor(A##13, d3), 55);                            \
-        t2 = rotl64x2(wasm_v128_xor(A##24, d4), 39);                            \
-        t3 = rotl64x2(wasm_v128_xor(A##30, d0), 41);                            \
-        t4 = rotl64x2(wasm_v128_xor(A##41, d1), 2);                             \
-        B##40 = chi_x2(t0, t1, t2);                                             \
-        B##41 = chi_x2(t1, t2, t3);                                             \
-        B##42 = chi_x2(t2, t3, t4);                                             \
-        B##43 = chi_x2(t3, t4, t0);                                             \
-        B##44 = chi_x2(t4, t0, t1);                                             \
-    } while (0)
 
     #pragma clang loop unroll(disable)
-    for (int r = 0; r < 24; r += 2) {
-        KECCAK_X2_R1(a, b, kKeccakRc[r]);
-        KECCAK_X2_R1(b, a, kKeccakRc[r + 1]);
+    for (int r = 0; r < 24; ++r) {
+        // Theta
+        const v128_t c0 = xor5x2(a00, a10, a20, a30, a40);
+        const v128_t c1 = xor5x2(a01, a11, a21, a31, a41);
+        const v128_t c2 = xor5x2(a02, a12, a22, a32, a42);
+        const v128_t c3 = xor5x2(a03, a13, a23, a33, a43);
+        const v128_t c4 = xor5x2(a04, a14, a24, a34, a44);
+        const v128_t d0 = wasm_v128_xor(c4, rotl64x2(c1, 1));
+        const v128_t d1 = wasm_v128_xor(c0, rotl64x2(c2, 1));
+        const v128_t d2 = wasm_v128_xor(c1, rotl64x2(c3, 1));
+        const v128_t d3 = wasm_v128_xor(c2, rotl64x2(c4, 1));
+        const v128_t d4 = wasm_v128_xor(c3, rotl64x2(c0, 1));
+        a00 = wasm_v128_xor(a00, d0); a10 = wasm_v128_xor(a10, d0); a20 = wasm_v128_xor(a20, d0); a30 = wasm_v128_xor(a30, d0); a40 = wasm_v128_xor(a40, d0);
+        a01 = wasm_v128_xor(a01, d1); a11 = wasm_v128_xor(a11, d1); a21 = wasm_v128_xor(a21, d1); a31 = wasm_v128_xor(a31, d1); a41 = wasm_v128_xor(a41, d1);
+        a02 = wasm_v128_xor(a02, d2); a12 = wasm_v128_xor(a12, d2); a22 = wasm_v128_xor(a22, d2); a32 = wasm_v128_xor(a32, d2); a42 = wasm_v128_xor(a42, d2);
+        a03 = wasm_v128_xor(a03, d3); a13 = wasm_v128_xor(a13, d3); a23 = wasm_v128_xor(a23, d3); a33 = wasm_v128_xor(a33, d3); a43 = wasm_v128_xor(a43, d3);
+        a04 = wasm_v128_xor(a04, d4); a14 = wasm_v128_xor(a14, d4); a24 = wasm_v128_xor(a24, d4); a34 = wasm_v128_xor(a34, d4); a44 = wasm_v128_xor(a44, d4);
+
+        // In-place 24-step Rho + Pi cycle (only 2 live temps cur/nxt!)
+        v128_t cur = rotl64x2(a01, 1);
+        v128_t nxt;
+        #define RHO_PI_STEP(LANE, ROT) do { nxt = rotl64x2((LANE), (ROT)); (LANE) = cur; cur = nxt; } while (0)
+        RHO_PI_STEP(a20,  3);
+        RHO_PI_STEP(a12,  6);
+        RHO_PI_STEP(a21, 10);
+        RHO_PI_STEP(a32, 15);
+        RHO_PI_STEP(a33, 21);
+        RHO_PI_STEP(a03, 28);
+        RHO_PI_STEP(a10, 36);
+        RHO_PI_STEP(a31, 45);
+        RHO_PI_STEP(a13, 55);
+        RHO_PI_STEP(a41,  2);
+        RHO_PI_STEP(a44, 14);
+        RHO_PI_STEP(a04, 27);
+        RHO_PI_STEP(a30, 41);
+        RHO_PI_STEP(a43, 56);
+        RHO_PI_STEP(a34,  8);
+        RHO_PI_STEP(a23, 25);
+        RHO_PI_STEP(a22, 43);
+        RHO_PI_STEP(a02, 62);
+        RHO_PI_STEP(a40, 18);
+        RHO_PI_STEP(a24, 39);
+        RHO_PI_STEP(a42, 61);
+        RHO_PI_STEP(a14, 20);
+        RHO_PI_STEP(a11, 44);
+        a01 = cur;
+        #undef RHO_PI_STEP
+
+        // Row-by-row in-place Chi + Iota
+        #define CHI_ROW(R0, R1, R2, R3, R4) do { \
+            const v128_t t0 = (R0), t1 = (R1), t2 = (R2), t3 = (R3), t4 = (R4); \
+            (R0) = chi_x2(t0, t1, t2); \
+            (R1) = chi_x2(t1, t2, t3); \
+            (R2) = chi_x2(t2, t3, t4); \
+            (R3) = chi_x2(t3, t4, t0); \
+            (R4) = chi_x2(t4, t0, t1); \
+        } while (0)
+        CHI_ROW(a00, a01, a02, a03, a04);
+        a00 = wasm_v128_xor(a00, wasm_i64x2_splat(static_cast<i64>(kKeccakRc[r])));
+        CHI_ROW(a10, a11, a12, a13, a14);
+        CHI_ROW(a20, a21, a22, a23, a24);
+        CHI_ROW(a30, a31, a32, a33, a34);
+        CHI_ROW(a40, a41, a42, a43, a44);
+        #undef CHI_ROW
     }
-#undef KECCAK_X2_R1
 
     st[0]  = a00; st[1]  = a01; st[2]  = a02; st[3]  = a03; st[4]  = a04;
     st[5]  = a10; st[6]  = a11; st[7]  = a12; st[8]  = a13; st[9]  = a14;
@@ -739,6 +733,17 @@ inline void dsa_power2round(i32 a_canon, i32& a1, i32& a0) noexcept {
     a0 = a_canon - (a1 << 13);
 }
 
+inline void store_w1_16_nibbles_simd(v128_t h0, v128_t h1, v128_t h2, v128_t h3, u8* out8) noexcept {
+    // Narrow 16 u32 coefficients in [0, 15] -> 16 bytes -> 8 packed nibble pairs in ONE 64-bit store!
+    const v128_t u16_lo = wasm_u16x8_narrow_i32x4(h0, h1);
+    const v128_t u16_hi = wasm_u16x8_narrow_i32x4(h2, h3);
+    const v128_t bytes = wasm_u8x16_narrow_i16x8(u16_lo, u16_hi);
+    const v128_t evens = wasm_i8x16_shuffle(bytes, bytes, 0, 2, 4, 6, 8, 10, 12, 14, 0, 0, 0, 0, 0, 0, 0, 0);
+    const v128_t odds  = wasm_i8x16_shuffle(bytes, bytes, 1, 3, 5, 7, 9, 11, 13, 15, 0, 0, 0, 0, 0, 0, 0, 0);
+    const v128_t packed = wasm_v128_or(evens, wasm_i8x16_shl(odds, 4));
+    wasm_v128_store64_lane(out8, packed, 0);
+}
+
 void dsa_poly_decompose_pack_w1(const i32 w[256], i32 w1[256], i32 w0[256], u8 out128[128]) noexcept {
     const v128_t v127 = wasm_i32x4_const_splat(127);
     const v128_t v1025 = wasm_i32x4_const_splat(1025);
@@ -748,8 +753,8 @@ void dsa_poly_decompose_pack_w1(const i32 w[256], i32 w1[256], i32 w0[256], u8 o
     const v128_t vqhalf = wasm_i32x4_const_splat((kDsaQ - 1) / 2);
     const v128_t vq = wasm_i32x4_const_splat(kDsaQ);
 
-    for (usize i = 0; i < 256; i += 4) {
-        const v128_t v = wasm_v128_load(w + i);
+    auto decomp4 = [&](usize idx) noexcept -> v128_t {
+        const v128_t v = wasm_v128_load(w + idx);
         // InvNTT output satisfies |w| < 0.51q < q -> single conditional +q maps (-q, q) -> [0, q-1]!
         const v128_t a_canon = wasm_i32x4_add(v, wasm_v128_and(wasm_i32x4_shr(v, 31), vq));
         v128_t h = wasm_i32x4_shr(wasm_i32x4_add(a_canon, v127), 7);
@@ -757,14 +762,17 @@ void dsa_poly_decompose_pack_w1(const i32 w[256], i32 w1[256], i32 w0[256], u8 o
         h = wasm_v128_and(h, v15);
         v128_t lo = wasm_i32x4_sub(a_canon, wasm_i32x4_mul(h, v2g2));
         lo = wasm_i32x4_sub(lo, wasm_v128_and(wasm_i32x4_shr(wasm_i32x4_sub(vqhalf, lo), 31), vq));
-        wasm_v128_store(w1 + i, h);
-        wasm_v128_store(w0 + i, lo);
-        const i32 h0 = wasm_i32x4_extract_lane(h, 0);
-        const i32 h1 = wasm_i32x4_extract_lane(h, 1);
-        const i32 h2 = wasm_i32x4_extract_lane(h, 2);
-        const i32 h3 = wasm_i32x4_extract_lane(h, 3);
-        out128[(i >> 1) + 0] = static_cast<u8>(h0 | (h1 << 4));
-        out128[(i >> 1) + 1] = static_cast<u8>(h2 | (h3 << 4));
+        wasm_v128_store(w1 + idx, h);
+        wasm_v128_store(w0 + idx, lo);
+        return h;
+    };
+
+    for (usize i = 0; i < 256; i += 16) {
+        const v128_t h0 = decomp4(i + 0);
+        const v128_t h1 = decomp4(i + 4);
+        const v128_t h2 = decomp4(i + 8);
+        const v128_t h3 = decomp4(i + 12);
+        store_w1_16_nibbles_simd(h0, h1, h2, h3, out128 + (i >> 1));
     }
 }
 
@@ -780,8 +788,8 @@ void dsa_poly_use_hint_pack_w1(const i32 w[256], const u8 hint[256], u8 out128[1
     const v128_t vone = wasm_i32x4_const_splat(1);
     const v128_t vm1 = wasm_i32x4_const_splat(-1);
 
-    for (usize i = 0; i < 256; i += 4) {
-        const v128_t v = wasm_v128_load(w + i);
+    auto use_hint4 = [&](usize idx) noexcept -> v128_t {
+        const v128_t v = wasm_v128_load(w + idx);
         const v128_t a_canon = wasm_i32x4_add(v, wasm_v128_and(wasm_i32x4_shr(v, 31), vq));
         v128_t h = wasm_i32x4_shr(wasm_i32x4_add(a_canon, v127), 7);
         h = wasm_i32x4_shr(wasm_i32x4_add(wasm_i32x4_mul(h, v1025), v1shl21), 22);
@@ -789,17 +797,18 @@ void dsa_poly_use_hint_pack_w1(const i32 w[256], const u8 hint[256], u8 out128[1
         v128_t lo = wasm_i32x4_sub(a_canon, wasm_i32x4_mul(h, v2g2));
         lo = wasm_i32x4_sub(lo, wasm_v128_and(wasm_i32x4_shr(wasm_i32x4_sub(vqhalf, lo), 31), vq));
 
-        const v128_t vh = wasm_u32x4_extend_low_u16x8(wasm_u16x8_extend_low_u8x16(wasm_v128_load32_zero(hint + i)));
+        const v128_t vh = wasm_u32x4_extend_low_u16x8(wasm_u16x8_extend_low_u8x16(wasm_v128_load32_zero(hint + idx)));
         const v128_t hmask = wasm_i32x4_ne(vh, vzero);
         const v128_t delta = wasm_v128_bitselect(vone, vm1, wasm_i32x4_gt(lo, vzero));
-        const v128_t adj = wasm_v128_and(wasm_i32x4_add(h, wasm_v128_and(delta, hmask)), v15);
+        return wasm_v128_and(wasm_i32x4_add(h, wasm_v128_and(delta, hmask)), v15);
+    };
 
-        const i32 r0 = wasm_i32x4_extract_lane(adj, 0);
-        const i32 r1 = wasm_i32x4_extract_lane(adj, 1);
-        const i32 r2 = wasm_i32x4_extract_lane(adj, 2);
-        const i32 r3 = wasm_i32x4_extract_lane(adj, 3);
-        out128[(i >> 1) + 0] = static_cast<u8>(r0 | (r1 << 4));
-        out128[(i >> 1) + 1] = static_cast<u8>(r2 | (r3 << 4));
+    for (usize i = 0; i < 256; i += 16) {
+        const v128_t a0 = use_hint4(i + 0);
+        const v128_t a1 = use_hint4(i + 4);
+        const v128_t a2 = use_hint4(i + 8);
+        const v128_t a3 = use_hint4(i + 12);
+        store_w1_16_nibbles_simd(a0, a1, a2, a3, out128 + (i >> 1));
     }
 }
 
@@ -1594,24 +1603,58 @@ inline v128_t rotr64x2(v128_t x, u32 r) noexcept {
     st[6] = wasm_i64x2_add(st[6], g); st[7] = wasm_i64x2_add(st[7], h);
 }
 
-// 4-way SIMD128 (2 independent v128_t chains) SHA-512 block compression.
-// Unrolled by 16 so every w[0..15] index is a compile-time constant (promoted to Wasm locals, zero dynamic indexing!).
-// Supports both 1-block and 2-block PoW inputs without duplicating round logic.
-[[gnu::noinline]] void sha512_compress_x4_words_state(
-    v128_t st_a[8],
-    v128_t st_b[8],
+// Run the first `nrounds` (0..15) of SHA-512 over invariant prefix words w[0..nrounds-1]
+// to produce an intra-block midstate (a..h) rotated to round `nrounds`.
+void sha512_precompute_intra_block(const u64 base_st[8], const u8 blk[128], u32 nrounds, u64 out_st[8]) noexcept {
+    u64 a = base_st[0], b = base_st[1], c = base_st[2], d = base_st[3];
+    u64 e = base_st[4], f = base_st[5], g = base_st[6], h = base_st[7];
+    for (u32 r = 0; r < nrounds; ++r) {
+        const u64 w = read_u64_be(blk + r * 8u);
+        const u64 S1 = rotr64(e, 14) ^ rotr64(e, 18) ^ rotr64(e, 41);
+        const u64 ch = (e & (f ^ g)) ^ g;
+        const u64 t1 = h + S1 + ch + kSha512K[r] + w;
+        const u64 S0 = rotr64(a, 28) ^ rotr64(a, 34) ^ rotr64(a, 39);
+        const u64 maj = ((a | b) & c) | (a & b);
+        const u64 next_a = t1 + S0 + maj;
+        const u64 next_e = d + t1;
+        h = g; g = f; f = e; e = next_e;
+        d = c; c = b; b = a; a = next_a;
+    }
+    out_st[0] = a; out_st[1] = b; out_st[2] = c; out_st[3] = d;
+    out_st[4] = e; out_st[5] = f; out_st[6] = g; out_st[7] = h;
+}
+
+// 4-way SIMD128 (2 independent v128_t chains) SHA-512 block compression for PoW.
+// Single non-duplicated kernel: supports intra-block midstate skipping (skip_rounds in {0, 4, 8})
+// and h0_only mode (skips dead round-79 D+=t1 and 14 dead st[1..7] adds) with ZERO binary bloat!
+[[gnu::noinline]] void sha512_compress_x4_pow(
+    const v128_t init_a[8],
+    const v128_t init_b[8],
+    v128_t base_a[8],
+    v128_t base_b[8],
     const v128_t wa_in[16],
-    const v128_t wb_in[16]) noexcept {
+    const v128_t wb_in[16],
+    u32 skip_rounds,
+    bool h0_only) noexcept {
     v128_t wa[16];
     v128_t wb[16];
     for (int i = 0; i < 16; ++i) {
         wa[i] = wa_in[i];
         wb[i] = wb_in[i];
     }
-    v128_t a0 = st_a[0], b0 = st_a[1], c0 = st_a[2], d0 = st_a[3];
-    v128_t e0 = st_a[4], f0 = st_a[5], g0 = st_a[6], h0 = st_a[7];
-    v128_t a1 = st_b[0], b1 = st_b[1], c1 = st_b[2], d1 = st_b[3];
-    v128_t e1 = st_b[4], f1 = st_b[5], g1 = st_b[6], h1 = st_b[7];
+    v128_t a0, b0, c0, d0, e0, f0, g0, h0;
+    v128_t a1, b1, c1, d1, e1, f1, g1, h1;
+    if (skip_rounds == 4u) {
+        e0 = init_a[0]; f0 = init_a[1]; g0 = init_a[2]; h0 = init_a[3];
+        a0 = init_a[4]; b0 = init_a[5]; c0 = init_a[6]; d0 = init_a[7];
+        e1 = init_b[0]; f1 = init_b[1]; g1 = init_b[2]; h1 = init_b[3];
+        a1 = init_b[4]; b1 = init_b[5]; c1 = init_b[6]; d1 = init_b[7];
+    } else {
+        a0 = init_a[0]; b0 = init_a[1]; c0 = init_a[2]; d0 = init_a[3];
+        e0 = init_a[4]; f0 = init_a[5]; g0 = init_a[6]; h0 = init_a[7];
+        a1 = init_b[0]; b1 = init_b[1]; c1 = init_b[2]; d1 = init_b[3];
+        e1 = init_b[4]; f1 = init_b[5]; g1 = init_b[6]; h1 = init_b[7];
+    }
 
 #define SHA512X4_STEP(A0, B0, C0, D0, E0, F0, G0, H0, A1, B1, C1, D1, E1, F1, G1, H1, K, WA, WB) \
     do {                                                                                           \
@@ -1650,14 +1693,18 @@ inline v128_t rotr64x2(v128_t x, u32 r) noexcept {
                                         wasm_i64x2_add(wb[((IDX) + 9) & 15], s1b));                \
     } while (0)
 
-    SHA512X4_STEP(a0, b0, c0, d0, e0, f0, g0, h0, a1, b1, c1, d1, e1, f1, g1, h1, kSha512K[0],  wa[0],  wb[0]);
-    SHA512X4_STEP(h0, a0, b0, c0, d0, e0, f0, g0, h1, a1, b1, c1, d1, e1, f1, g1, kSha512K[1],  wa[1],  wb[1]);
-    SHA512X4_STEP(g0, h0, a0, b0, c0, d0, e0, f0, g1, h1, a1, b1, c1, d1, e1, f1, kSha512K[2],  wa[2],  wb[2]);
-    SHA512X4_STEP(f0, g0, h0, a0, b0, c0, d0, e0, f1, g1, h1, a1, b1, c1, d1, e1, kSha512K[3],  wa[3],  wb[3]);
-    SHA512X4_STEP(e0, f0, g0, h0, a0, b0, c0, d0, e1, f1, g1, h1, a1, b1, c1, d1, kSha512K[4],  wa[4],  wb[4]);
-    SHA512X4_STEP(d0, e0, f0, g0, h0, a0, b0, c0, d1, e1, f1, g1, h1, a1, b1, c1, kSha512K[5],  wa[5],  wb[5]);
-    SHA512X4_STEP(c0, d0, e0, f0, g0, h0, a0, b0, c1, d1, e1, f1, g1, h1, a1, b1, kSha512K[6],  wa[6],  wb[6]);
-    SHA512X4_STEP(b0, c0, d0, e0, f0, g0, h0, a0, b1, c1, d1, e1, f1, g1, h1, a1, kSha512K[7],  wa[7],  wb[7]);
+    if (skip_rounds == 0u) {
+        SHA512X4_STEP(a0, b0, c0, d0, e0, f0, g0, h0, a1, b1, c1, d1, e1, f1, g1, h1, kSha512K[0],  wa[0],  wb[0]);
+        SHA512X4_STEP(h0, a0, b0, c0, d0, e0, f0, g0, h1, a1, b1, c1, d1, e1, f1, g1, kSha512K[1],  wa[1],  wb[1]);
+        SHA512X4_STEP(g0, h0, a0, b0, c0, d0, e0, f0, g1, h1, a1, b1, c1, d1, e1, f1, kSha512K[2],  wa[2],  wb[2]);
+        SHA512X4_STEP(f0, g0, h0, a0, b0, c0, d0, e0, f1, g1, h1, a1, b1, c1, d1, e1, kSha512K[3],  wa[3],  wb[3]);
+    }
+    if (skip_rounds <= 4u) {
+        SHA512X4_STEP(e0, f0, g0, h0, a0, b0, c0, d0, e1, f1, g1, h1, a1, b1, c1, d1, kSha512K[4],  wa[4],  wb[4]);
+        SHA512X4_STEP(d0, e0, f0, g0, h0, a0, b0, c0, d1, e1, f1, g1, h1, a1, b1, c1, kSha512K[5],  wa[5],  wb[5]);
+        SHA512X4_STEP(c0, d0, e0, f0, g0, h0, a0, b0, c1, d1, e1, f1, g1, h1, a1, b1, kSha512K[6],  wa[6],  wb[6]);
+        SHA512X4_STEP(b0, c0, d0, e0, f0, g0, h0, a0, b1, c1, d1, e1, f1, g1, h1, a1, kSha512K[7],  wa[7],  wb[7]);
+    }
     SHA512X4_STEP(a0, b0, c0, d0, e0, f0, g0, h0, a1, b1, c1, d1, e1, f1, g1, h1, kSha512K[8],  wa[8],  wb[8]);
     SHA512X4_STEP(h0, a0, b0, c0, d0, e0, f0, g0, h1, a1, b1, c1, d1, e1, f1, g1, kSha512K[9],  wa[9],  wb[9]);
     SHA512X4_STEP(g0, h0, a0, b0, c0, d0, e0, f0, g1, h1, a1, b1, c1, d1, e1, f1, kSha512K[10], wa[10], wb[10]);
@@ -1689,14 +1736,18 @@ inline v128_t rotr64x2(v128_t x, u32 r) noexcept {
 #undef SHA512X4_MSG_UPD
 #undef SHA512X4_STEP
 
-    st_a[0] = wasm_i64x2_add(st_a[0], a0); st_a[1] = wasm_i64x2_add(st_a[1], b0);
-    st_a[2] = wasm_i64x2_add(st_a[2], c0); st_a[3] = wasm_i64x2_add(st_a[3], d0);
-    st_a[4] = wasm_i64x2_add(st_a[4], e0); st_a[5] = wasm_i64x2_add(st_a[5], f0);
-    st_a[6] = wasm_i64x2_add(st_a[6], g0); st_a[7] = wasm_i64x2_add(st_a[7], h0);
-    st_b[0] = wasm_i64x2_add(st_b[0], a1); st_b[1] = wasm_i64x2_add(st_b[1], b1);
-    st_b[2] = wasm_i64x2_add(st_b[2], c1); st_b[3] = wasm_i64x2_add(st_b[3], d1);
-    st_b[4] = wasm_i64x2_add(st_b[4], e1); st_b[5] = wasm_i64x2_add(st_b[5], f1);
-    st_b[6] = wasm_i64x2_add(st_b[6], g1); st_b[7] = wasm_i64x2_add(st_b[7], h1);
+    base_a[0] = wasm_i64x2_add(base_a[0], a0);
+    base_b[0] = wasm_i64x2_add(base_b[0], a1);
+    if (!h0_only) {
+        base_a[1] = wasm_i64x2_add(base_a[1], b0); base_a[2] = wasm_i64x2_add(base_a[2], c0);
+        base_a[3] = wasm_i64x2_add(base_a[3], d0); base_a[4] = wasm_i64x2_add(base_a[4], e0);
+        base_a[5] = wasm_i64x2_add(base_a[5], f0); base_a[6] = wasm_i64x2_add(base_a[6], g0);
+        base_a[7] = wasm_i64x2_add(base_a[7], h0);
+        base_b[1] = wasm_i64x2_add(base_b[1], b1); base_b[2] = wasm_i64x2_add(base_b[2], c1);
+        base_b[3] = wasm_i64x2_add(base_b[3], d1); base_b[4] = wasm_i64x2_add(base_b[4], e1);
+        base_b[5] = wasm_i64x2_add(base_b[5], f1); base_b[6] = wasm_i64x2_add(base_b[6], g1);
+        base_b[7] = wasm_i64x2_add(base_b[7], h1);
+    }
 }
 
 void sha384_compute(const u8* data, usize len, u8 out48[48]) noexcept {
@@ -2095,6 +2146,17 @@ i32 sha384_pow_batch(
             }
 
             if (seg_rem >= 20u) {
+                // Precompute intra-block midstate across invariant prefix words w0[0..skip_r-1] ONCE per segment!
+                const u32 skip_r = (first_w >= 8u) ? 8u : ((first_w >= 4u) ? 4u : 0u);
+                v128_t pre_st_x2[8];
+                if (skip_r > 0u) {
+                    u64 pre_scalar[8];
+                    sha512_precompute_intra_block(base_st, blk, skip_r, pre_scalar);
+                    for (int s = 0; s < 8; ++s) pre_st_x2[s] = wasm_i64x2_splat(static_cast<i64>(pre_scalar[s]));
+                } else {
+                    for (int s = 0; s < 8; ++s) pre_st_x2[s] = base_st_x2[s];
+                }
+
                 v128_t wb0[16];
                 v128_t wb1[16];
                 for (int i = 0; i < 16; ++i) wb0[i] = w0[i];
@@ -2107,13 +2169,17 @@ i32 sha384_pow_batch(
                     for (u32 step = 0u; step < 5u; ++step) {
                         v128_t st_a[8];
                         v128_t st_b[8];
-                        for (int s = 0; s < 8; ++s) {
-                            st_a[s] = base_st_x2[s];
-                            st_b[s] = base_st_x2[s];
-                        }
-                        sha512_compress_x4_words_state(st_a, st_b, w0, wb0);
-                        if (pad_blocks == 2u) {
-                            sha512_compress_x4_words_state(st_a, st_b, w1, wb1);
+                        if (pad_blocks == 1u) {
+                            st_a[0] = base_st_x2[0];
+                            st_b[0] = base_st_x2[0];
+                            sha512_compress_x4_pow(pre_st_x2, pre_st_x2, st_a, st_b, w0, wb0, skip_r, true);
+                        } else {
+                            for (int s = 0; s < 8; ++s) {
+                                st_a[s] = base_st_x2[s];
+                                st_b[s] = base_st_x2[s];
+                            }
+                            sha512_compress_x4_pow(pre_st_x2, pre_st_x2, st_a, st_b, w0, wb0, skip_r, false);
+                            sha512_compress_x4_pow(st_a, st_b, st_a, st_b, w1, wb1, 0u, true);
                         }
                         const v128_t h0_a = st_a[0];
                         const v128_t h0_b = st_b[0];

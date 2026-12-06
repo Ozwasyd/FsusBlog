@@ -25,25 +25,36 @@ import {
   type SearchQueryPlan,
 } from './search-query-plan.ts';
 
+import {
+  decodeLocalSearchResult,
+  normalizeLocalSearchQuery,
+  normalizePublicSearchSort,
+  verifySearchGeneration,
+  type CompactSearchStorage,
+  type PersistedCompactCorpus,
+  type PublicSearchSort,
+} from './local-search-wire.ts';
+export {
+  decodeLocalSearchResult,
+  normalizeLocalSearchQuery,
+  normalizePublicSearchSort,
+  verifySearchGeneration,
+  type CompactSearchStorage,
+  type PersistedCompactCorpus,
+  type PublicSearchSort,
+};
+
 export const LOCAL_SEARCH_PROFILE = 'local-fspk-v4-global-concept-v3';
 
 type Term = { offset: number; end: number; idf: number; hasPositions: boolean };
 type SearchArticle = ArticleCard & { length: number; row: number };
 type Taxon = ArticleCard['category'];
 type Shard = { documents: Map<number, SearchArticle>; matches: Map<number, number> };
-type Result = { items: ArticleCard[]; total: number; nextCursor: null };
 type PositionSpan = (row: number, start: number, end: number) => void;
 type CorpusPages = { generation: string; pages: Uint8Array[] };
 type CorpusCache = { corpus?: CorpusPages };
 type PreviousCorpusPage = { generation: string; bytes: Uint8Array };
 
-export type PublicSearchSort = 'relevance' | 'latest';
-export type PersistedCompactCorpus = Readonly<{ generation: string; pages: readonly Uint8Array[] }>;
-export interface CompactSearchStorage {
-  load(signal?: AbortSignal): Promise<PersistedCompactCorpus | undefined>;
-  save(corpus: PersistedCompactCorpus, signal?: AbortSignal): Promise<void>;
-  discard(generation: string, signal?: AbortSignal): Promise<void>;
-}
 export type AdmittedHit = Readonly<{ row: number; id: number; publishedAt: number; views: number; score: number; tier?: SearchMatchTier }>;
 export interface GlobalCorpusStats {
   totalDocs: number;
@@ -51,10 +62,6 @@ export interface GlobalCorpusStats {
   avgLength: number;
   docFreqs: Map<number, number>;
   shortPrefixDfs: Map<string, number>;
-}
-
-export function normalizePublicSearchSort(value: unknown): PublicSearchSort {
-  return value === 'latest' ? 'latest' : 'relevance';
 }
 
 const utf8 = new TextEncoder();
@@ -68,9 +75,13 @@ const shortPrefixTitleBoost = 0.6;
 const shortPrefixMetaBoost = 0.25;
 const corpusPatchType = 'application/vnd.fsus.search-patch';
 const cjk = /^[\u3400-\u4dbf\u4e00-\u9fff\u3040-\u30ff\uac00-\ud7af]+$/u;
-const weights = new Map(Object.entries(lexicon.words).filter(([word]) => cjk.test(word)));
-for (const word of lexicon.stopwords) if (!weights.has(word)) weights.set(word, 1);
-const maxWord = Math.max(...[...weights.keys()].map(word => word.length));
+let maxWord = 1;
+for (const word in lexicon.words) {
+  if (word.length > maxWord && cjk.test(word)) maxWord = word.length;
+}
+for (const word of lexicon.stopwords) {
+  if (word.length > maxWord) maxWord = word.length;
+}
 
 const failWire = (field: string): never => { throw new ProtocolError(`Invalid local search ${field}`); };
 function requireWire(condition: boolean, field: string): asserts condition {
@@ -112,13 +123,6 @@ function isAsciiString(value: string): boolean {
     if (value.charCodeAt(i) >= 0x80) return false;
   }
   return true;
-}
-
-export function normalizeLocalSearchQuery(query: string): string | undefined {
-  if (query.length > Limit.SearchQueryChars) return undefined;
-  if (isAsciiString(query)) return query;
-  const normalized = query.normalize('NFKC');
-  return normalized.length <= Limit.SearchQueryChars ? normalized : undefined;
 }
 
 function requireNormalizedQuery(query: string): string {
@@ -455,6 +459,189 @@ function hasPhrase(positions: PositionStream[], expected: bigint): boolean {
     endpoints[next] = end;
   }
   return false;
+}
+
+function validateDictionary(bytes: ByteView, start: number, count: number, strings: number, end: number): void {
+  let previous = 0;
+  for (let i = 0; i < count; i++) {
+    const at = start + i * L.SearchDictionaryRecordSize;
+    const id = bytes.u32(at);
+    requireWire(id > previous && id <= 0x7fffffff, 'dictionary identity');
+    previous = id;
+    bytes.zero(at + 10, L.SearchDictionaryRecordSize - 10);
+    text(bytes, strings, bytes.u32(at + 4), bytes.u16(at + 8), end, Limit.TaxonomyNameBytes);
+  }
+}
+
+function findSortedU32(arr: Uint32Array, target: number, low: number): number {
+  const n = arr.length;
+  if (low >= n) return -1;
+  let step = 1;
+  let hi = low;
+  while (hi < n && arr[hi] < target) {
+    low = hi + 1;
+    hi += step;
+    step <<= 1;
+  }
+  let right = hi < n ? hi : n - 1;
+  let left = low;
+  while (left <= right) {
+    const mid = (left + right) >>> 1;
+    const value = arr[mid];
+    if (value === target) return mid;
+    if (value < target) left = mid + 1;
+    else right = mid - 1;
+  }
+  return -1;
+}
+
+/** Zero-allocation canonical FSPK v4 shard validation enforcing every wire invariant on cold admission. */
+export function validateCorpusPage(payload: Uint8Array, seenIds: Set<number>, allowEmptyPage: boolean): void {
+  if (!(payload.buffer instanceof ArrayBuffer)) {
+    requireWire(payload.length <= Limit.SearchCorpusPageBytes, 'package header');
+    payload = Uint8Array.from(payload);
+  }
+  try {
+    const p = openBytes(payload);
+    requireWire(p.length >= L.SearchPackagePayloadOffset + L.SearchShardHeaderSize &&
+      p.length <= Limit.SearchCorpusPageBytes && p.u32(0) === L.SearchPackageMagic &&
+      p.u32(4) === L.SearchArtifactVersion && p.u32(8) === 1, 'package header');
+    const entry = L.SearchPackageEntryOffset;
+    const start = p.u32(entry + 8);
+    requireWire(p.u32(entry) === 0 && p.u32(entry + 4) === 0 && start === L.SearchPackagePayloadOffset &&
+      p.u32(entry + 12) === p.length - start, 'core package entry');
+    p.zero(entry + 16, start - (entry + 16));
+
+    const b = openBytes(p.sub(start, p.length));
+    const {
+      termCount, docCount, categoryCount, tagCount, referenceCount,
+      termAt, docAt, categoryAt, tagAt, tagRefAt, stringAt, postingAt, end, average,
+    } = readShardHeader(b);
+    requireWire(b.u32(0) === L.SearchShardMagic && b.u32(4) === L.SearchArtifactVersion &&
+      b.u32(8) === 0 && b.u32(12) === 1 && docCount <= Limit.SearchIndexPageSize &&
+      categoryCount < 65535 && tagCount < 65535 && referenceCount <= docCount * Limit.TaxonomyTagCount &&
+      Number.isFinite(average) && average >= 1 && termAt === L.SearchShardHeaderSize &&
+      docAt === align(termAt + termCount * L.SearchTermRecordSize) &&
+      categoryAt === align(docAt + docCount * L.SearchDocumentRecordSize) &&
+      tagAt === align(categoryAt + categoryCount * L.SearchDictionaryRecordSize) &&
+      tagRefAt === align(tagAt + tagCount * L.SearchDictionaryRecordSize) &&
+      stringAt === align(tagRefAt + referenceCount * 2) && postingAt >= stringAt && postingAt === align(postingAt) &&
+      end === b.length, 'shard layout');
+    requireWire(allowEmptyPage || docCount > 0, 'empty corpus page');
+
+    b.zero(termAt + termCount * L.SearchTermRecordSize, docAt - (termAt + termCount * L.SearchTermRecordSize));
+    b.zero(docAt + docCount * L.SearchDocumentRecordSize, categoryAt - (docAt + docCount * L.SearchDocumentRecordSize));
+    b.zero(tagRefAt + referenceCount * 2, stringAt - (tagRefAt + referenceCount * 2));
+    validateDictionary(b, categoryAt, categoryCount, stringAt, postingAt);
+    validateDictionary(b, tagAt, tagCount, stringAt, postingAt);
+
+    const docIds = new Uint32Array(docCount);
+    const docLengths = new Uint32Array(docCount);
+    const tagSeenStamp = tagCount > 0 ? new Uint32Array(tagCount) : undefined;
+    let lastId = 0;
+    let consumedReferences = 0;
+    for (let i = 0; i < docCount; i++) {
+      const at = docAt + i * L.SearchDocumentRecordSize;
+      const id = b.u32(at);
+      const categoryIndex = b.u16(at + 4);
+      const references = b.u16(at + 6);
+      const views = b.u32(at + 12);
+      const length = b.u32(at + 20);
+      b.timestamp(at + 24, false);
+      requireWire(id > lastId && id <= 0x7fffffff &&
+        (categoryIndex === 65535 || categoryIndex < categoryCount) &&
+        length > 0 && views <= 0x7fffffff &&
+        b.u32(at + 8) === consumedReferences && references <= Limit.TaxonomyTagCount &&
+        consumedReferences + references <= referenceCount, 'document identity or tags');
+      requireWire(!seenIds.has(id), 'duplicate corpus article');
+      lastId = id;
+      docIds[i] = id;
+      docLengths[i] = length;
+      b.zero(at + 38, 2);
+      b.zero(at + 46, 6);
+      const title = text(b, stringAt, b.u32(at + 32), b.u16(at + 36), postingAt, Limit.TitleBytes);
+      requireWire(title.length > 0 && !title.includes('\0'), 'document title');
+      text(b, stringAt, b.u32(at + 40), b.u16(at + 44), postingAt, 2048);
+      const stamp = i + 1;
+      for (let j = 0; j < references; j++) {
+        const tagIndex = b.u16(tagRefAt + consumedReferences++ * 2);
+        requireWire(tagIndex < tagCount && tagSeenStamp![tagIndex] !== stamp, 'document tag order');
+        tagSeenStamp![tagIndex] = stamp;
+      }
+      const rev = b.i64(at + 52);
+      const revNo = b.u32(at + 60);
+      const pub = b.i64(at + 64);
+      const pubNo = b.u32(at + 72);
+      requireWire(rev > 0n && pub > 0n && revNo > 0 && revNo <= 0x7fffffff &&
+        pubNo > 0 && pubNo <= 0x7fffffff, 'publication coordinates');
+    }
+    requireWire(consumedReferences === referenceCount, 'shard tag references');
+
+    let priorHash = -1;
+    let consumed = postingAt;
+    for (let i = 0; i < termCount; i++) {
+      const at = termAt + i * L.SearchTermRecordSize;
+      const hash = b.u32(at);
+      const idf = b.f32(at + 4);
+      const offset = postingAt + b.u32(at + 8);
+      const length = b.u32(at + 12);
+      const positionFlag = b.u32(at + 16);
+      requireWire(hash > priorHash && Number.isFinite(idf) && idf > 0 && offset === consumed &&
+        length > 0 && offset + length <= end && positionFlag <= 1 && b.u32(at + 20) === 0, 'term metadata');
+      const termEnd = offset + length;
+      const hasPosFlag = positionFlag === 1;
+      const read = new PostingReader(b, offset, termEnd);
+      const count = read.vint();
+      requireWire(count > 0 && count <= docCount, 'posting document count');
+      let id = 0;
+      let rowHint = 0;
+      let hasPositions = false;
+      for (let d = 0; d < count; d++) {
+        const delta = read.vint();
+        id += delta;
+        const row = delta > 0 ? findSortedU32(docIds, id, rowHint) : -1;
+        requireWire(delta > 0 && row >= 0 && read.offset + 3 < termEnd, 'posting document ID');
+        rowHint = row + 1;
+        const docLen = docLengths[row];
+        const title = tf[b.u8(read.offset++)];
+        const meta = tf[b.u8(read.offset++)];
+        const body = tf[b.u8(read.offset++)];
+        requireWire(title !== undefined && meta !== undefined && body !== undefined && title + meta + body > 0, 'term frequency');
+        const positions = read.vint();
+        requireWire((hasPosFlag || positions === 0) && positions <= docLen * maxWord &&
+          positions * 3 <= termEnd - read.offset, 'posting position count');
+        if (positions > 0) hasPositions = true;
+        let position = 0;
+        let previousField = 0;
+        let previousWidth = 0;
+        let titlePositions = 0;
+        let bodyPositions = 0;
+        for (let j = 0; j < positions; j++) {
+          const pDelta = read.vint();
+          const width = read.vint();
+          const field = read.vint();
+          position += pDelta;
+          requireWire(width > 0 && width <= maxWord && position + width <= docLen &&
+            (field === titleField || field === bodyField) &&
+            (pDelta > 0 || field > previousField || (field === previousField && width > previousWidth)), 'posting position');
+          previousField = field;
+          previousWidth = width;
+          if (field === titleField) titlePositions++;
+          else bodyPositions++;
+        }
+        requireWire((titlePositions === 0 || title > 0) && (bodyPositions === 0 || body > 0), 'posting position fields');
+      }
+      requireWire(read.offset === termEnd && hasPosFlag === hasPositions, 'posting end or position flag');
+      priorHash = hash;
+      consumed += length;
+    }
+    requireWire(consumed === end, 'shard trailing bytes');
+
+    for (let i = 0; i < docCount; i++) seenIds.add(docIds[i]);
+  } catch (error) {
+    if (error instanceof RangeError) throw new ProtocolError('Truncated local search corpus');
+    throw error;
+  }
 }
 
 /** Parses a complete core shard, including all posting lists even when their terms do not match. */
@@ -872,61 +1059,6 @@ export function encodeLocalSearchResult(articles: readonly ArticleCard[], total:
     }
   }
   return bytes;
-}
-
-export function decodeLocalSearchResult(payload: Uint8Array): Result {
-  try {
-    return parseLocalSearchResult(payload);
-  } catch (error) {
-    if (error instanceof RangeError) throw new ProtocolError('Truncated local search result');
-    throw error;
-  }
-}
-
-function parseLocalSearchResult(payload: Uint8Array): Result {
-  const b = openBytes(payload);
-  const total = b.u32(8);
-  const count = b.u32(12);
-  const tags = b.u32(16);
-  const blob = b.u32(20);
-  requireWire(b.u32(0) === L.SearchResultMagic && b.u32(4) === L.SearchArtifactVersion &&
-    count <= Math.min(total, 100) && tags === L.SearchResultHeaderSize + count * L.SearchResultRecordSize &&
-    blob >= tags && blob <= b.length && (blob - tags) % L.SearchResultTagRecordSize === 0, 'result layout');
-  const items: ArticleCard[] = [];
-  const ids = new Set<number>();
-  let tagIndex = 0;
-  let textOffset = 0;
-  function readText(at: number, limit: number) {
-    const start = b.u32(at);
-    const length = b.u32(at + 4);
-    requireWire(start === textOffset, 'result string order');
-    textOffset += length;
-    return text(b, blob, start, length, b.length, limit);
-  }
-  for (let i = 0; i < count; i++) {
-    const at = L.SearchResultHeaderSize + i * L.SearchResultRecordSize;
-    const id = b.u32(at);
-    const publishedAt = b.timestamp(at + 8, false);
-    const name = readText(at + 20, Limit.TaxonomyNameBytes);
-    const title = readText(at + 28, Limit.TitleBytes);
-    const summary = readText(at + 36, 2048);
-    const refs = b.u32(at + 48);
-    requireWire(id > 0 && id <= 0x7fffffff && !ids.has(id) && title.length > 0 && !title.includes('\0') &&
-      b.u32(at + 44) === tagIndex && refs <= Limit.TaxonomyTagCount &&
-      tags + (tagIndex + refs) * L.SearchResultTagRecordSize <= blob, 'result identity or tags');
-    ids.add(id);
-    const articleTags: Taxon[] = [];
-    for (let j = 0; j < refs; j++) {
-      const tagAt = tags + tagIndex++ * L.SearchResultTagRecordSize;
-      articleTags.push({ id: b.u32(tagAt), name: readText(tagAt + 4, Limit.TaxonomyNameBytes) });
-    }
-    items.push({
-      id, views: b.u32(at + 4), publishedAt, createdAt: publishedAt, updatedAt: null, scheduledPublishAt: null,
-      category: { id: b.u32(at + 16), name }, title, summary, tags: articleTags, ...coordinates(b, at + 52),
-    });
-  }
-  requireWire(tags + tagIndex * L.SearchResultTagRecordSize === blob && blob + textOffset === b.length, 'result trailing bytes');
-  return { items, total, nextCursor: null };
 }
 
 async function readBytes(response: Response, limit: number): Promise<Uint8Array> {
@@ -1877,13 +2009,8 @@ async function runCorpusSearch(
       totalBytes += bytes.length;
       requireWire(totalBytes <= Limit.SearchCorpusTotalBytes, 'corpus pages or byte budget');
       onLoaded?.(bytes, totalBytes);
-      // Full canonical wire validation on admission before scoring with global statistics
-      const shard = queryCorpusPage(bytes, [], []);
-      requireWire(pageCount === 1 || shard.documents.size > 0, 'empty corpus page');
-      for (const article of shard.documents.values()) {
-        requireWire(!ids.has(article.id), 'duplicate corpus article');
-        ids.add(article.id);
-      }
+      // Full canonical wire validation on admission with zero per-document card/Map/Set allocations
+      validateCorpusPage(bytes, ids, pageCount === 1);
       admittedPages.push(bytes);
     }
     const encoded = scoreAdmittedCorpusGlobal(admittedPages, plan, page, size, sort, signal);
@@ -1962,10 +2089,4 @@ async function runCorpusSearch(
     if (previous) await storage?.discard(previous.generation).catch(() => {});
     throw error;
   }
-}
-
-/** Final same-origin visibility check before a worker result is made visible. */
-export async function verifySearchGeneration(generation: string, signal?: AbortSignal): Promise<void> {
-  await corpusRequest(signal, generation, undefined);
-  signal?.throwIfAborted();
 }

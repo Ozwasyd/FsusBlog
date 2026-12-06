@@ -1,6 +1,4 @@
-import { solvePowSha384BatchWasm } from './pq-crypto.generated.ts';
 import { v3Request } from './v3-transport.ts';
-import { initWasmAccel, solvePowBatchWasm } from './wasm-accel.ts';
 
 export type V3SecurityOverview = Readonly<{
   wafEnabled: boolean;
@@ -169,6 +167,7 @@ export async function solveV3PowSha384(
     }
   }
 
+  const { solvePowSha384BatchWasm } = await import('./pq-crypto.generated.ts');
   const prefixBytes = powEncoder.encode(prefix);
   let startNonce = 0;
   for (let batch = 0; startNonce < V3_POW_MAX_NONCES; batch++, startNonce += V3_POW_WASM_BATCH) {
@@ -221,6 +220,7 @@ export async function solveV3PowSha256(
     }
   }
 
+  const { initWasmAccel, solvePowBatchWasm } = await import('./wasm-accel.ts');
   await initWasmAccel();
   const prefixBytes = powEncoder.encode(prefix);
   let startNonce = 0;

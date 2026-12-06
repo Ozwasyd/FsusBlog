@@ -14,6 +14,7 @@ import { WireLimits } from '../../../Contracts/wire.generated'
 import ArticleOutlineRail from './ArticleOutlineRail.vue'
 import type { EditorSourceSeek } from './canvasEditorHandoff'
 import { hasUniformCrlf, normalizeCrlf, restoreCrlf, textareaSourceRange, verifySourceMatch } from './sourceCoordinates'
+import { utf8ByteLength } from './draftMarkdownImport'
 import { captureBodyEdits } from './savedBodyInsertion'
 import type { WorkspaceSource } from './workspaceRegistry'
 
@@ -48,8 +49,7 @@ const titleId = computed(() => props.focus ? 'article-title' : `article-title-${
 const bodyId = computed(() => props.focus ? 'article-body' : `article-body-${props.pane.tab.sessionId}`)
 const groupName = computed(() => props.pane.tab.group === 'main' ? t('author.workspaceSourcePane.primary.article.group') : t('author.workspaceSourcePane.secondary.article.group'))
 const identity = computed(() => ({ id: `blog-editor-${props.pane.tab.sessionId}`, epoch: props.pane.tab.sessionId }))
-const encoder = new TextEncoder()
-const titleLength = computed(() => encoder.encode(props.pane.draft.title.trim()).length)
+const titleLength = computed(() => utf8ByteLength(props.pane.draft.title.trim()))
 const crlf = ref(false)
 watch(() => props.pane.draft.body, body => {
   // Leaving all line breaks out of a source edit keeps the established style for undo and new input.
@@ -86,18 +86,31 @@ watch([outlineVisible, outlineDisabled, outlineArticle, outlineDocument, foregro
     outlineState.value = 'unavailable'
     return
   }
-  const frame = requestAnimationFrame(() => {
-    try {
-      const model = createMarkdownOutlineModel(source.source, identity.value, previousOutline)
-      previousOutline = model.projection
-      outlineSnapshot.value = { model, articleId, document: source }
-      outlineState.value = 'ready'
-    } catch {
-      previousOutline = undefined
-      outlineState.value = 'unavailable'
-    }
+  let frame = 0
+  let timer: ReturnType<typeof setTimeout> | undefined
+  const rebuild = () => {
+    frame = requestAnimationFrame(() => {
+      frame = 0
+      try {
+        const model = createMarkdownOutlineModel(source.source, identity.value, previousOutline)
+        previousOutline = model.projection
+        outlineSnapshot.value = { model, articleId, document: source }
+        outlineState.value = 'ready'
+      } catch {
+        previousOutline = undefined
+        outlineState.value = 'unavailable'
+      }
+    })
+  }
+  if (previousOutline !== undefined) {
+    timer = setTimeout(rebuild, 120)
+  } else {
+    rebuild()
+  }
+  cleanup(() => {
+    if (timer !== undefined) clearTimeout(timer)
+    if (frame) cancelAnimationFrame(frame)
   })
-  cleanup(() => cancelAnimationFrame(frame))
 }, { flush: 'sync' })
 
 const outlineActive = computed(() => {
