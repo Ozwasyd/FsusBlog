@@ -415,12 +415,18 @@ inline void blake2_p16_scalar(std::uint64_t* v[16]) noexcept {
 }
 #endif
 
+struct Argon2Scratch {
+    alignas(64) Argon2Block r;
+    alignas(64) Argon2Block z;
+};
+
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__))
 __attribute__((target("avx2")))
-void argon2_g_into_avx2(Argon2Block& dst, const Argon2Block& x, const Argon2Block& y, bool xor_dst) noexcept {
+void argon2_g_into_avx2(
+    Argon2Block& dst, const Argon2Block& x, const Argon2Block& y, bool xor_dst, Argon2Scratch& scratch) noexcept {
     // 256-bit AVX2 fused 2-pass BlaMka: 4x u64 per YMM register (2x width, 50% memory traffic!)
-    Argon2Block r;
-    Argon2Block z;
+    Argon2Block& r = scratch.r;
+    Argon2Block& z = scratch.z;
     const __m256i rot24 = _mm256_set_epi8(
         10, 9, 8, 15, 14, 13, 12, 11, 2, 1, 0, 7, 6, 5, 4, 3,
         10, 9, 8, 15, 14, 13, 12, 11, 2, 1, 0, 7, 6, 5, 4, 3);
@@ -528,9 +534,10 @@ void argon2_g_into_avx2(Argon2Block& dst, const Argon2Block& x, const Argon2Bloc
 //     in 16 state registers (out of 32 NEON regs -> 0 spills), saturating all 4 NEON pipes!
 template <bool XorDst>
 __attribute__((target("+sha3")))
-void argon2_g_into_arm64_sha3_impl(Argon2Block& dst, const Argon2Block& x, const Argon2Block& y) noexcept {
-    alignas(64) std::uint64_t r[128];
-    alignas(64) std::uint64_t z[128];
+void argon2_g_into_arm64_sha3_impl(
+    Argon2Block& dst, const Argon2Block& x, const Argon2Block& y, Argon2Scratch& scratch) noexcept {
+    std::uint64_t* __restrict r = scratch.r.v.data();
+    std::uint64_t* __restrict z = scratch.z.v.data();
 
     #define SHA3_BLAMKA_4(A0, B0, A1, B1, A2, B2, A3, B3)                                     \
         do {                                                                                  \
@@ -679,20 +686,22 @@ void argon2_g_into_arm64_sha3_impl(Argon2Block& dst, const Argon2Block& x, const
     #undef SHA3_BLAMKA_4
 }
 
-inline void argon2_g_into_arm64_sha3(Argon2Block& dst, const Argon2Block& x, const Argon2Block& y, bool xor_dst) noexcept {
-    if (xor_dst) argon2_g_into_arm64_sha3_impl<true>(dst, x, y);
-    else argon2_g_into_arm64_sha3_impl<false>(dst, x, y);
+inline void argon2_g_into_arm64_sha3(
+    Argon2Block& dst, const Argon2Block& x, const Argon2Block& y, bool xor_dst, Argon2Scratch& scratch) noexcept {
+    if (xor_dst) argon2_g_into_arm64_sha3_impl<true>(dst, x, y, scratch);
+    else argon2_g_into_arm64_sha3_impl<false>(dst, x, y, scratch);
 }
 #endif
 
-inline void argon2_g_into(Argon2Block& dst, const Argon2Block& x, const Argon2Block& y, bool xor_dst) noexcept {
+inline void argon2_g_into(
+    Argon2Block& dst, const Argon2Block& x, const Argon2Block& y, bool xor_dst, Argon2Scratch& scratch) noexcept {
 #if defined(__aarch64__) && (defined(__clang__) || defined(__GNUC__))
 #if defined(__ARM_FEATURE_SHA3)
-    argon2_g_into_arm64_sha3(dst, x, y, xor_dst);
+    argon2_g_into_arm64_sha3(dst, x, y, xor_dst, scratch);
     return;
 #else
     if (arm64_has_sha3()) {
-        argon2_g_into_arm64_sha3(dst, x, y, xor_dst);
+        argon2_g_into_arm64_sha3(dst, x, y, xor_dst, scratch);
         return;
     }
 #endif
@@ -700,12 +709,12 @@ inline void argon2_g_into(Argon2Block& dst, const Argon2Block& x, const Argon2Bl
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__))
     static const bool has_avx2 = __builtin_cpu_supports("avx2");
     if (has_avx2) {
-        argon2_g_into_avx2(dst, x, y, xor_dst);
+        argon2_g_into_avx2(dst, x, y, xor_dst, scratch);
         return;
     }
 #endif
-    Argon2Block r;
-    Argon2Block z;
+    Argon2Block& r = scratch.r;
+    Argon2Block& z = scratch.z;
 #if defined(__aarch64__) || defined(__ARM_NEON)
     auto p16_neon = [](uint64x2_t& r0l, uint64x2_t& r0h, uint64x2_t& r1l, uint64x2_t& r1h,
                        uint64x2_t& r2l, uint64x2_t& r2h, uint64x2_t& r3l, uint64x2_t& r3h) noexcept {
@@ -2108,8 +2117,47 @@ std::vector<std::uint8_t> argon2id_hash(
     const std::uint32_t q = m_prime / p;
     const std::uint32_t seg_len = q / 4u;
 
-    auto mem = std::make_unique_for_overwrite<Argon2Block[]>(m_prime);
-    auto blk_at = [&](std::uint32_t lane, std::uint32_t idx) noexcept -> Argon2Block& {
+    // Bounded pre-faulted slab pool (<= 2 slabs, <= 64 MiB each): eliminates ~16,384 minor page faults per
+    // 64 MiB login while ALWAYS scrubbing slabs with sec::secure_zero before returning them to the pool.
+    static constexpr std::size_t kMaxSlabs = 2;
+    static constexpr std::uint32_t kMaxPoolBlocks = 65536u; // 64 MiB
+    struct PooledSlab {
+        std::unique_ptr<Argon2Block[]> ptr;
+        std::uint32_t cap = 0;
+    };
+    struct SlabPool {
+        std::mutex mu;
+        std::array<PooledSlab, kMaxSlabs> slots{};
+        std::size_t count = 0;
+
+        PooledSlab acquire(std::uint32_t blocks) {
+            if (blocks >= 1024u && blocks <= kMaxPoolBlocks) {
+                std::lock_guard lk(mu);
+                for (std::size_t i = 0; i < count; ++i) {
+                    if (slots[i].cap >= blocks) {
+                        PooledSlab out = std::move(slots[i]);
+                        if (i + 1 < count) slots[i] = std::move(slots[count - 1]);
+                        slots[count - 1] = {};
+                        --count;
+                        return out;
+                    }
+                }
+            }
+            return {std::make_unique_for_overwrite<Argon2Block[]>(blocks), blocks};
+        }
+
+        void release(PooledSlab&& slab) noexcept {
+            if (!slab.ptr || slab.cap < 1024u || slab.cap > kMaxPoolBlocks) return;
+            std::lock_guard lk(mu);
+            if (count < kMaxSlabs) {
+                slots[count++] = std::move(slab);
+            }
+        }
+    };
+    static SlabPool s_slab_pool;
+    PooledSlab slab = s_slab_pool.acquire(m_prime);
+    Argon2Block* const mem = slab.ptr.get();
+    auto blk_at = [mem, q](std::uint32_t lane, std::uint32_t idx) noexcept -> Argon2Block& {
         return mem[static_cast<std::size_t>(lane) * q + idx];
     };
 
@@ -2130,64 +2178,130 @@ std::vector<std::uint8_t> argon2id_hash(
         }
     }
 
+    auto prefetch_block_read = [](const Argon2Block& b) noexcept {
+        const auto* base = reinterpret_cast<const char*>(b.v.data());
+#if defined(__aarch64__)
+        for (std::size_t off = 0; off < 1024; off += 128) __builtin_prefetch(base + off, 0, 1);
+#else
+        for (std::size_t off = 0; off < 1024; off += 64) __builtin_prefetch(base + off, 0, 1);
+#endif
+    };
+
+    auto compute_ref = [&](std::uint32_t pass, std::uint32_t slice, std::uint32_t lane,
+                           std::uint32_t index, std::uint64_t pseudo,
+                           std::uint32_t& out_lane, std::uint32_t& out_idx) noexcept {
+        const std::uint64_t j1 = pseudo & 0xFFFFFFFFULL;
+        const std::uint32_t j2 = static_cast<std::uint32_t>(pseudo >> 32);
+        const std::uint32_t ref_lane = (p == 1u || (pass == 0 && slice == 0)) ? lane : (j2 % p);
+        const bool same_lane = (ref_lane == lane);
+        std::uint32_t ref_area = 0;
+        if (pass == 0) {
+            if (slice == 0) ref_area = index - 1;
+            else ref_area = same_lane ? (slice * seg_len + index - 1) : (slice * seg_len - (index == 0 ? 1u : 0u));
+        } else {
+            ref_area = same_lane ? (q - seg_len + index - 1) : (q - seg_len - (index == 0 ? 1u : 0u));
+        }
+        std::uint64_t rel = (j1 * j1) >> 32;
+        rel = ref_area - 1u - ((static_cast<std::uint64_t>(ref_area) * rel) >> 32);
+        const std::uint32_t start_pos = (pass == 0) ? 0u : ((slice == 3) ? 0u : (slice + 1u) * seg_len);
+        const std::uint32_t raw_idx = start_pos + static_cast<std::uint32_t>(rel);
+        out_lane = ref_lane;
+        out_idx = (raw_idx >= q) ? (raw_idx - q) : raw_idx;
+    };
+
     const Argon2Block zero_blk{};
-    Argon2Block addr_blk, in_blk, tmp_blk;
-    for (std::uint32_t pass = 0; pass < t; ++pass) {
-        for (std::uint32_t slice = 0; slice < 4; ++slice) {
-            const bool data_indep = (pass == 0 && slice < 2);
-            const bool xor_mode = (pass != 0);
-            for (std::uint32_t lane = 0; lane < p; ++lane) {
-                if (data_indep) {
-                    in_blk.v.fill(0);
-                    in_blk.v[0] = pass;
-                    in_blk.v[1] = lane;
-                    in_blk.v[2] = slice;
-                    in_blk.v[3] = m_prime;
-                    in_blk.v[4] = t;
-                    in_blk.v[5] = type_id;
-                    in_blk.v[6] = 0;
+    auto run_lane_slice = [&](std::uint32_t pass, std::uint32_t slice, std::uint32_t lane,
+                              Argon2Block& addr_blk, Argon2Block& in_blk, Argon2Block& tmp_blk,
+                              Argon2Scratch& scratch) noexcept {
+        const bool data_indep = (pass == 0 && slice < 2);
+        const bool xor_mode = (pass != 0);
+        if (data_indep) {
+            in_blk.v.fill(0);
+            in_blk.v[0] = pass;
+            in_blk.v[1] = lane;
+            in_blk.v[2] = slice;
+            in_blk.v[3] = m_prime;
+            in_blk.v[4] = t;
+            in_blk.v[5] = type_id;
+            in_blk.v[6] = 0;
+        }
+        const std::uint32_t start_idx = (pass == 0 && slice == 0) ? 2u : 0u;
+        for (std::uint32_t index = start_idx; index < seg_len; ++index) {
+            const std::uint32_t cur = slice * seg_len + index;
+            const std::uint32_t prev = (cur == 0) ? (q - 1) : (cur - 1);
+
+            std::uint64_t pseudo = 0;
+            if (data_indep) {
+                const std::uint32_t pos_in_addr = index & 127u;
+                if (pos_in_addr == 0 || (index == start_idx && in_blk.v[6] == 0)) {
+                    in_blk.v[6] = (index >> 7) + 1;
+                    argon2_g_into(tmp_blk, zero_blk, in_blk, false, scratch);
+                    argon2_g_into(addr_blk, zero_blk, tmp_blk, false, scratch);
                 }
-                const std::uint32_t start_idx = (pass == 0 && slice == 0) ? 2u : 0u;
-                for (std::uint32_t index = start_idx; index < seg_len; ++index) {
-                    const std::uint32_t cur = slice * seg_len + index;
-                    const std::uint32_t prev = (cur == 0) ? (q - 1) : (cur - 1);
+                pseudo = addr_blk.v[pos_in_addr];
+                // Lookahead DRAM prefetch: overlap next 1 KiB random reference fetch with current G compression!
+                if (index + 1u < seg_len && pos_in_addr < 127u) {
+                    std::uint32_t next_rl = 0, next_ri = 0;
+                    compute_ref(pass, slice, lane, index + 1u, addr_blk.v[pos_in_addr + 1u], next_rl, next_ri);
+                    prefetch_block_read(blk_at(next_rl, next_ri));
+                }
+            } else {
+                pseudo = blk_at(lane, prev).v[0];
+            }
 
-                    std::uint64_t pseudo = 0;
-                    if (data_indep) {
-                        const std::uint32_t pos_in_addr = index & 127u;
-                        if (pos_in_addr == 0 || (index == start_idx && in_blk.v[6] == 0)) {
-                            in_blk.v[6] = (index >> 7) + 1;
-                            argon2_g_into(tmp_blk, zero_blk, in_blk, false);
-                            argon2_g_into(addr_blk, zero_blk, tmp_blk, false);
-                        }
-                        pseudo = addr_blk.v[pos_in_addr];
-                    } else {
-                        pseudo = blk_at(lane, prev).v[0];
-                    }
+            std::uint32_t ref_lane = 0, ref_idx = 0;
+            compute_ref(pass, slice, lane, index, pseudo, ref_lane, ref_idx);
+            if (!data_indep) {
+                prefetch_block_read(blk_at(ref_lane, ref_idx));
+                if (xor_mode && index + 1u < seg_len) {
+                    prefetch_block_read(blk_at(lane, cur + 1u));
+                }
+            }
+            argon2_g_into(blk_at(lane, cur), blk_at(lane, prev), blk_at(ref_lane, ref_idx), xor_mode, scratch);
+        }
+    };
 
-                    const std::uint64_t j1 = pseudo & 0xFFFFFFFFULL;
-                    const std::uint32_t j2 = static_cast<std::uint32_t>(pseudo >> 32);
-                    const std::uint32_t ref_lane = (p == 1u || (pass == 0 && slice == 0)) ? lane : (j2 % p);
-                    const bool same_lane = (ref_lane == lane);
-
-                    std::uint32_t ref_area = 0;
-                    if (pass == 0) {
-                        if (slice == 0) ref_area = index - 1;
-                        else ref_area = same_lane ? (slice * seg_len + index - 1) : (slice * seg_len - (index == 0 ? 1u : 0u));
-                    } else {
-                        ref_area = same_lane ? (q - seg_len + index - 1) : (q - seg_len - (index == 0 ? 1u : 0u));
-                    }
-
-                    std::uint64_t rel = (j1 * j1) >> 32;
-                    rel = ref_area - 1u - ((static_cast<std::uint64_t>(ref_area) * rel) >> 32);
-                    const std::uint32_t start_pos = (pass == 0) ? 0u : ((slice == 3) ? 0u : (slice + 1u) * seg_len);
-                    const std::uint32_t raw_idx = start_pos + static_cast<std::uint32_t>(rel);
-                    const std::uint32_t ref_idx = (raw_idx >= q) ? (raw_idx - q) : raw_idx;
-
-                    argon2_g_into(blk_at(lane, cur), blk_at(lane, prev), blk_at(ref_lane, ref_idx), xor_mode);
+    const std::uint32_t hw_threads = std::max(1u, std::thread::hardware_concurrency());
+    const std::uint32_t num_workers = (p > 1u && m_prime >= 256u) ? std::min(p, hw_threads) : 1u;
+    if (num_workers <= 1u) {
+        Argon2Block addr_blk, in_blk, tmp_blk;
+        Argon2Scratch scratch;
+        for (std::uint32_t pass = 0; pass < t; ++pass) {
+            for (std::uint32_t slice = 0; slice < 4; ++slice) {
+                for (std::uint32_t lane = 0; lane < p; ++lane) {
+                    run_lane_slice(pass, slice, lane, addr_blk, in_blk, tmp_blk, scratch);
                 }
             }
         }
+        sec::secure_zero(&addr_blk, sizeof(addr_blk));
+        sec::secure_zero(&in_blk, sizeof(in_blk));
+        sec::secure_zero(&tmp_blk, sizeof(tmp_blk));
+        sec::secure_zero(&scratch, sizeof(scratch));
+    } else {
+        std::barrier sync_point(static_cast<std::ptrdiff_t>(num_workers));
+        auto worker_fn = [&](std::uint32_t tid) noexcept {
+            Argon2Block addr_blk, in_blk, tmp_blk;
+            Argon2Scratch scratch;
+            for (std::uint32_t pass = 0; pass < t; ++pass) {
+                for (std::uint32_t slice = 0; slice < 4; ++slice) {
+                    for (std::uint32_t lane = tid; lane < p; lane += num_workers) {
+                        run_lane_slice(pass, slice, lane, addr_blk, in_blk, tmp_blk, scratch);
+                    }
+                    sync_point.arrive_and_wait();
+                }
+            }
+            sec::secure_zero(&addr_blk, sizeof(addr_blk));
+            sec::secure_zero(&in_blk, sizeof(in_blk));
+            sec::secure_zero(&tmp_blk, sizeof(tmp_blk));
+            sec::secure_zero(&scratch, sizeof(scratch));
+        };
+        std::vector<std::thread> threads;
+        threads.reserve(num_workers - 1u);
+        for (std::uint32_t tid = 1; tid < num_workers; ++tid) {
+            threads.emplace_back(worker_fn, tid);
+        }
+        worker_fn(0u);
+        for (auto& th : threads) th.join();
     }
 
     Argon2Block final_blk = blk_at(0, q - 1);
@@ -2205,7 +2319,8 @@ std::vector<std::uint8_t> argon2id_hash(
         argon2_h_prime_into(tag.data(), tag_len, final_bytes);
         sec::secure_zero(final_bytes, sizeof(final_bytes));
     }
-    sec::secure_zero(mem.get(), static_cast<std::size_t>(m_prime) * sizeof(Argon2Block));
+    sec::secure_zero(mem, static_cast<std::size_t>(m_prime) * sizeof(Argon2Block));
+    s_slab_pool.release(std::move(slab));
     sec::secure_zero(h0, sizeof(h0));
     sec::secure_zero(init_in, sizeof(init_in));
     sec::secure_zero(&final_blk, sizeof(final_blk));

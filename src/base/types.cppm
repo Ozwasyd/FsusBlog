@@ -289,6 +289,9 @@ template <bool RejectNul>
 [[nodiscard]] bool validate_utf8_simd(std::span<const std::uint8_t> data) noexcept;
 [[nodiscard]] bool validate_utf8_no_nul_simd(std::span<const std::uint8_t> data) noexcept;
 void to_lower_hex_simd(char* dst, const std::uint8_t* src, std::size_t n) noexcept;
+[[nodiscard]] bool from_hex_simd(std::uint8_t* dst, const std::uint8_t* src, std::size_t out_len, bool lower_only) noexcept;
+void base64_encode_simd(char* dst, const std::uint8_t* src, std::size_t full_triplets, bool url_safe) noexcept;
+[[nodiscard]] bool base64_decode_simd(std::uint8_t* dst, const std::uint8_t* src, std::size_t quads, bool url_safe) noexcept;
 [[nodiscard]] std::size_t find_crlfcrlf_simd(const char* data, std::size_t len) noexcept;
 #endif
 
@@ -559,11 +562,17 @@ inline void to_lower_hex_into(char* dst, std::span<const std::uint8_t> data) noe
 
 [[nodiscard]] inline std::optional<std::vector<std::uint8_t>> from_hex(std::string_view hex, bool lower_only = false) {
     if ((hex.size() & 1uz) != 0) return std::nullopt;
-    const auto& tbl = lower_only ? detail::HexDecodeLower : detail::HexDecodeAny;
     const std::size_t out_len = hex.size() >> 1;
     std::vector<std::uint8_t> out(out_len);
     const auto* src = reinterpret_cast<const std::uint8_t*>(hex.data());
     std::uint8_t* dst = out.data();
+#if (defined(__aarch64__) || defined(__ARM_NEON)) || ((defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__))
+    if (out_len >= 16) {
+        if (!detail::from_hex_simd(dst, src, out_len, lower_only)) [[unlikely]] return std::nullopt;
+        return out;
+    }
+#endif
+    const auto& tbl = lower_only ? detail::HexDecodeLower : detail::HexDecodeAny;
     for (std::size_t i = 0; i < out_len; ++i) {
         std::uint8_t hi = tbl[src[i * 2]];
         std::uint8_t lo = tbl[src[i * 2 + 1]];
@@ -601,6 +610,13 @@ inline void to_lower_hex_into(char* dst, std::span<const std::uint8_t> data) noe
     char* dst = out.data();
     const std::uint8_t* src = data.data();
 
+#if (defined(__aarch64__) || defined(__ARM_NEON)) || ((defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__))
+    if (full >= 16) {
+        detail::base64_encode_simd(dst, src, full, url_safe);
+        src += full * 3;
+        dst += full * 4;
+    } else
+#endif
     for (std::size_t i = 0; i < full; ++i) {
         std::uint32_t v = (std::uint32_t{src[0]} << 16) | (std::uint32_t{src[1]} << 8) | std::uint32_t{src[2]};
         dst[0] = tbl[(v >> 18) & 0x3Fu];
@@ -646,6 +662,13 @@ inline void to_lower_hex_into(char* dst, std::span<const std::uint8_t> data) noe
     const auto* src = reinterpret_cast<const std::uint8_t*>(input.data());
     std::uint8_t* dst = out.data();
 
+#if (defined(__aarch64__) || defined(__ARM_NEON)) || ((defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__))
+    if (quads >= 16) {
+        if (!detail::base64_decode_simd(dst, src, quads, url_safe)) [[unlikely]] return std::nullopt;
+        src += quads * 4;
+        dst += quads * 3;
+    } else
+#endif
     for (std::size_t q = 0; q < quads; ++q) {
         std::uint8_t a = tbl[src[0]];
         std::uint8_t b = tbl[src[1]];
@@ -1035,6 +1058,7 @@ class LockFreeMpscQueue {
     struct Node {
         std::atomic<Node*> next{nullptr};
         alignas(T) unsigned char storage[sizeof(T)]{};
+        std::uint8_t origin_shard = 0;
         bool has_value = false;
 
         Node() noexcept = default;
@@ -1078,8 +1102,9 @@ class LockFreeMpscQueue {
 
     template <typename... Args>
     Node* acquire_node(Args&&... args) {
+        const std::size_t shard_idx = producer_pool_shard();
         if (free_pools_) [[likely]] {
-            PoolShard& sh = free_pools_[producer_pool_shard()];
+            PoolShard& sh = free_pools_[shard_idx];
             std::size_t pos = sh.take_pos.load(std::memory_order_relaxed);
             auto& slot = sh.slots[pos & ShardMask];
             const std::size_t seq = slot.seq.load(std::memory_order_acquire);
@@ -1088,6 +1113,7 @@ class LockFreeMpscQueue {
                 Node* n = slot.ptr;
                 slot.seq.store(pos + ShardCap, std::memory_order_release);
                 n->next.store(nullptr, std::memory_order_relaxed);
+                n->origin_shard = static_cast<std::uint8_t>(shard_idx);
                 try {
                     std::construct_at(reinterpret_cast<T*>(n->storage), std::forward<Args>(args)...);
                 } catch (...) {
@@ -1098,14 +1124,15 @@ class LockFreeMpscQueue {
                 return n;
             }
         }
-        return new Node(std::in_place, std::forward<Args>(args)...);
+        Node* n = new Node(std::in_place, std::forward<Args>(args)...);
+        n->origin_shard = static_cast<std::uint8_t>(shard_idx);
+        return n;
     }
 
-    // Consumer-only round-robin push across cache-line-isolated shards (zero CAS, zero false sharing!).
+    // Consumer-only return directly to the producing thread's shard (100% steady-state recycling, zero heap churn!).
     void recycle_node(Node* n) noexcept {
         if (free_pools_) [[likely]] {
-            PoolShard& sh = free_pools_[pool_rr_ & (PoolShards - 1)];
-            ++pool_rr_;
+            PoolShard& sh = free_pools_[n->origin_shard & (PoolShards - 1)];
             const std::size_t pos = sh.put_pos;
             auto& slot = sh.slots[pos & ShardMask];
             if (slot.seq.load(std::memory_order_acquire) == pos) [[likely]] {
@@ -1214,7 +1241,6 @@ public:
 private:
     alignas(kCacheLine) std::atomic<Node*> head_{nullptr};
     alignas(kCacheLine) Node* tail_ = nullptr;
-    std::size_t pool_rr_ = 0;
     std::unique_ptr<PoolShard[]> free_pools_;
 };
 
