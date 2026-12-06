@@ -404,7 +404,7 @@ enum class FastQueryResult : std::uint8_t { Missing, Ok, Duplicate, TooLong };
 
 struct PrivateMediaQuery {
     std::string_view sql;
-    std::array<pg::PgParam, 3> params;
+    std::array<pg::PgParam, 4> params;
     std::size_t count;
 };
 
@@ -413,20 +413,23 @@ PrivateMediaQuery private_media_query(Uuid owner, std::optional<Uuid> single_id,
     if (single_id) {
         return {"SELECT id, name, format, length, width, height, created_at "
                 "FROM public.private_media WHERE owner_id = $1 AND id = $2 AND phase = 1",
-                {pg::PgParam::uuid(owner), pg::PgParam::uuid(*single_id), {}}, 2};
+                {pg::PgParam::uuid(owner), pg::PgParam::uuid(*single_id), {}, {}}, 2};
     }
     if (before_ticks && before_id) {
         const auto before_ms = (*before_ticks - 621355968000000000LL) / 10000LL;
+        // Exact sargable equivalent of (FLOOR(EXTRACT(EPOCH FROM created_at)*1000)::bigint, id) < (before_ms, before_id),
+        // enabling direct B-tree index range scan on private_media_owner_listing(owner_id, created_at DESC, id DESC)!
         return {"SELECT id, name, format, length, width, height, created_at "
                 "FROM public.private_media WHERE owner_id = $1 AND phase = 1 "
-                "  AND (FLOOR(EXTRACT(EPOCH FROM created_at) * 1000)::bigint, id) < ($2, $3) "
+                "  AND created_at < $3 AND (created_at < $2 OR id < $4) "
                 "ORDER BY created_at DESC, id DESC LIMIT 51",
-                {pg::PgParam::uuid(owner), pg::PgParam::i64(before_ms), pg::PgParam::uuid(*before_id)}, 3};
+                {pg::PgParam::uuid(owner), pg::PgParam::timestamptz_ms(before_ms),
+                 pg::PgParam::timestamptz_ms(before_ms + 1), pg::PgParam::uuid(*before_id)}, 4};
     }
     return {"SELECT id, name, format, length, width, height, created_at "
             "FROM public.private_media WHERE owner_id = $1 AND phase = 1 "
             "ORDER BY created_at DESC, id DESC LIMIT 51",
-            {pg::PgParam::uuid(owner), {}, {}}, 1};
+            {pg::PgParam::uuid(owner), {}, {}, {}}, 1};
 }
 
 struct PrivateMediaRows {

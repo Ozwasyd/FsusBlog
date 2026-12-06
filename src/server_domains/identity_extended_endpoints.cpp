@@ -1378,45 +1378,63 @@ void map_identity_extended_endpoints(http::Router& router, ServerRuntimeContext&
             auto proof_dig = proof_hdr ? crypto::hash_session_token_384(*proof_hdr) : std::nullopt;
             if (!proof_dig) return http::Response::aeds_error(428, "MFA_PROOF_REQUIRED", {}, req.trace_id);
 
-            auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-            auto actor = runtime.require_reader(conn.get(), req);
+            auto actor = [&] {
+                auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
+                auto a = runtime.require_reader(conn.get(), req);
+                // Pre-check MFA proof existence before spending 64 MiB Argon2id CPU (zero DB lock held during KDF!).
+                auto has_proof = conn.get().scalar_args(
+                    "SELECT 1 FROM public.site_recovery_flow WHERE digest = $1 AND user_id = $2 AND generation = $3 "
+                    "AND session_digest = $4 AND purpose = $5 AND kind = 2 AND expires_at > pg_catalog.clock_timestamp()",
+                    *proof_dig, a.uuid, a.generation, a.token_digest, static_cast<std::int16_t>(op.operation));
+                if (!has_proof) {
+                    return std::optional<AuthenticatedActor>{};
+                }
+                return std::optional<AuthenticatedActor>{std::move(a)};
+            }();
+            if (!actor) return http::Response::aeds_error(428, "MFA_PROOF_REQUIRED", {}, req.trace_id);
+
+            // Compute 64 MiB Argon2id verifier completely outside DB connection & transaction lock!
+            auto raw_key = crypto::random_bytes(24);
+            std::string key_str = "FSUS-" + base64url_encode(raw_key);
+            sec::secure_zero(raw_key);
+            auto lookup = recovery_lookup(key_str);
+            auto salt = crypto::random_bytes(16);
+            const v1_crypto::Argon2Params kdf{
+                runtime.capabilities.argon2_time_cost,
+                runtime.capabilities.argon2_memory_kib,
+                1,
+                48,
+            };
+            const std::string kdf_params = std::format("argon2id:m={},t={},p=1", kdf.memory_kib, kdf.time_cost);
+            auto verifier = v1_crypto::argon2id_hash(
+                as_bytes(key_str), salt, kdf, *runtime.capabilities.recovery_key_pepper, as_bytes("fsus:recovery-key:v3"));
+
             wire::RecoveryKeyIssued issued{};
             bool ok = false;
-
-            runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-                if (db.execute_args("DELETE FROM public.site_recovery_flow WHERE digest = $1 AND user_id = $2 AND generation = $3 "
-                               "AND session_digest = $4 AND purpose = $5 AND kind = 2 AND expires_at > pg_catalog.clock_timestamp()",
-                    *proof_dig, actor.uuid, actor.generation, actor.token_digest, static_cast<std::int16_t>(op.operation)) == 0) {
-                    return;
-                }
-                auto raw_key = crypto::random_bytes(24);
-                std::string key_str = "FSUS-" + base64url_encode(raw_key);
-                sec::secure_zero(raw_key);
-                auto lookup = recovery_lookup(key_str);
-                auto salt = crypto::random_bytes(16);
-                const v1_crypto::Argon2Params kdf{
-                    runtime.capabilities.argon2_time_cost,
-                    runtime.capabilities.argon2_memory_kib,
-                    1,
-                    48,
-                };
-                const std::string kdf_params = std::format("argon2id:m={},t={},p=1", kdf.memory_kib, kdf.time_cost);
-                auto verifier = v1_crypto::argon2id_hash(
-                    as_bytes(key_str), salt, kdf, *runtime.capabilities.recovery_key_pepper, as_bytes("fsus:recovery-key:v3"));
-
-                auto r = db.query_args(
-                    "INSERT INTO public.site_recovery_key (user_id, lookup_digest, salt, verifier, kdf_params, version, created_at, used_at, failed_count, failure_until) "
-                    "VALUES ($1, $2, $3, $4, $5, 1, pg_catalog.clock_timestamp(), NULL, 0, pg_catalog.clock_timestamp()) "
-                    "ON CONFLICT (user_id) DO UPDATE SET lookup_digest = EXCLUDED.lookup_digest, salt = EXCLUDED.salt, "
-                    "verifier = EXCLUDED.verifier, kdf_params = EXCLUDED.kdf_params, version = public.site_recovery_key.version + 1, "
-                    "created_at = pg_catalog.clock_timestamp(), used_at = NULL, failed_count = 0, failure_until = pg_catalog.clock_timestamp() "
-                    "RETURNING version, created_at",
-                    actor.uuid, lookup, salt, verifier, kdf_params);
-                issued.key = std::move(key_str);
-                issued.version = r[0][0].as_i64();
-                issued.created_at = r[0][1].as_unix_ms();
-                ok = true;
-            });
+            {
+                auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
+                runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
+                    if (db.execute_args("DELETE FROM public.site_recovery_flow WHERE digest = $1 AND user_id = $2 AND generation = $3 "
+                                   "AND session_digest = $4 AND purpose = $5 AND kind = 2 AND expires_at > pg_catalog.clock_timestamp()",
+                        *proof_dig, actor->uuid, actor->generation, actor->token_digest, static_cast<std::int16_t>(op.operation)) == 0) {
+                        return;
+                    }
+                    auto r = db.query_args(
+                        "INSERT INTO public.site_recovery_key (user_id, lookup_digest, salt, verifier, kdf_params, version, created_at, used_at, failed_count, failure_until) "
+                        "VALUES ($1, $2, $3, $4, $5, 1, pg_catalog.clock_timestamp(), NULL, 0, pg_catalog.clock_timestamp()) "
+                        "ON CONFLICT (user_id) DO UPDATE SET lookup_digest = EXCLUDED.lookup_digest, salt = EXCLUDED.salt, "
+                        "verifier = EXCLUDED.verifier, kdf_params = EXCLUDED.kdf_params, version = public.site_recovery_key.version + 1, "
+                        "created_at = pg_catalog.clock_timestamp(), used_at = NULL, failed_count = 0, failure_until = pg_catalog.clock_timestamp() "
+                        "RETURNING version, created_at",
+                        actor->uuid, lookup, salt, verifier, kdf_params);
+                    issued.key = std::move(key_str);
+                    issued.version = r[0][0].as_i64();
+                    issued.created_at = r[0][1].as_unix_ms();
+                    ok = true;
+                });
+            }
+            sec::secure_zero(key_str.data(), key_str.size());
+            sec::secure_zero(verifier);
             if (!ok) return http::Response::aeds_error(428, "MFA_PROOF_REQUIRED", {}, req.trace_id);
             return aeds_no_store(issued);
         }, {RatePolicy::Command});
@@ -1434,41 +1452,67 @@ void map_identity_extended_endpoints(http::Router& router, ServerRuntimeContext&
                 wire::limits::RecoveryKeyVerifyFrameBytes);
             auto lookup = recovery_lookup(rk.key);
             auto [rebind_tok, rebind_dig] = crypto::generate_token_43_sha384();
-            auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
+            // Phase 1 (<0.2 ms): consume scoped PoW and fetch KDF parameters without holding FOR UPDATE across Argon2id!
+            Uuid uid{};
+            std::vector<std::uint8_t> salt, expected_ver;
+            std::string kdf_str;
+            {
+                auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
+                runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
+                    runtime.verify_and_consume_scoped_pow(db, req, std::format("site-recovery:{}", to_lower_hex(lookup)));
+                    auto rows = db.query_args(
+                        "SELECT r.user_id, r.salt, r.verifier, r.kdf_params, u.enabled "
+                        "FROM public.site_recovery_key r JOIN public.blog_user u ON u.id = r.user_id "
+                        "WHERE r.lookup_digest = $1 AND r.used_at IS NULL AND r.failure_until <= pg_catalog.clock_timestamp()",
+                        lookup);
+                    if (rows.empty() || !rows[0][4].as_bool()) {
+                        throw BusinessError(Rejection::Unauthorized, "Recovery key is invalid or unavailable.");
+                    }
+                    uid = rows[0][0].as_uuid();
+                    salt = rows[0][1].as_bytes();
+                    expected_ver = rows[0][2].as_bytes();
+                    kdf_str = rows[0][3].as_str();
+                });
+            }
 
-            runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-                runtime.verify_and_consume_scoped_pow( db, req, std::format("site-recovery:{}", to_lower_hex(lookup)));
-                auto rows = db.query_args("SELECT r.user_id, r.salt, r.verifier, r.kdf_params, r.failed_count, u.enabled, u.generation "
-                    "FROM public.site_recovery_key r JOIN public.blog_user u ON u.id = r.user_id "
-                    "WHERE r.lookup_digest = $1 AND r.used_at IS NULL AND r.failure_until <= pg_catalog.clock_timestamp() FOR UPDATE OF r, u",
-                    lookup);
-                if (rows.empty() || !rows[0][5].as_bool()) {
-                    throw BusinessError(Rejection::Unauthorized, "Recovery key is invalid or unavailable.");
-                }
-                Uuid uid = rows[0][0].as_uuid();
-                auto salt = rows[0][1].as_bytes();
-                auto expected_ver = rows[0][2].as_bytes();
-                std::string kdf_str = rows[0][3].as_str();
-                std::int16_t fails = rows[0][4].as_i16();
-                std::int64_t ugen = rows[0][6].as_i64();
+            // Phase 2: 64 MiB Argon2id completely outside DB pool slot and row locks!
+            auto kdf = parse_recovery_kdf_params(kdf_str, runtime.capabilities.argon2_memory_kib, runtime.capabilities.argon2_time_cost);
+            auto actual_ver = v1_crypto::argon2id_hash(
+                as_bytes(rk.key), salt, kdf, *runtime.capabilities.recovery_key_pepper, as_bytes("fsus:recovery-key:v3"));
+            const bool ver_ok = crypto::fixed_time_equals(actual_ver, expected_ver);
+            sec::secure_zero(actual_ver);
 
-                auto kdf = parse_recovery_kdf_params(kdf_str, runtime.capabilities.argon2_memory_kib, runtime.capabilities.argon2_time_cost);
-                auto actual_ver = v1_crypto::argon2id_hash(
-                    as_bytes(rk.key), salt, kdf, *runtime.capabilities.recovery_key_pepper, as_bytes("fsus:recovery-key:v3"));
-                if (!crypto::fixed_time_equals(actual_ver, expected_ver)) {
-                    std::int16_t nf = static_cast<std::int16_t>(std::min<int>(8, fails + 1));
-                    db.execute_args("UPDATE public.site_recovery_key SET failed_count = $2, "
-                        "failure_until = pg_catalog.clock_timestamp() + ($2 * interval '30 seconds') WHERE user_id = $1",
-                        uid, static_cast<std::int16_t>(nf));
+            // Phase 3 (<0.2 ms): commit failure backoff (so rollback never erases failed_count!) or re-verify TOCTOU + issue rebind!
+            {
+                auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
+                if (!ver_ok) {
+                    runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
+                        db.execute_args(
+                            "UPDATE public.site_recovery_key SET failed_count = LEAST(8, failed_count + 1), "
+                            "failure_until = pg_catalog.clock_timestamp() + (LEAST(8, failed_count + 1) * interval '30 seconds') "
+                            "WHERE user_id = $1 AND used_at IS NULL",
+                            uid);
+                    });
                     throw BusinessError(Rejection::Unauthorized, "Recovery key is invalid.");
                 }
-                db.execute_args("INSERT INTO public.site_recovery_rebind (user_id, generation, ticket_digest, expires_at) "
-                    "VALUES ($1, $2, $3, pg_catalog.clock_timestamp() + interval '10 minutes') "
-                    "ON CONFLICT (user_id) DO UPDATE SET generation = EXCLUDED.generation, ticket_digest = EXCLUDED.ticket_digest, "
-                    "expires_at = EXCLUDED.expires_at, challenge_digest = NULL, options = NULL, challenge_expires_at = NULL, "
-                    "request_digest = NULL, completed_at = NULL",
-                    uid, ugen, rebind_dig);
-            });
+                runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
+                    auto recheck = db.query_args(
+                        "SELECT u.generation FROM public.site_recovery_key r JOIN public.blog_user u ON u.id = r.user_id "
+                        "WHERE r.user_id = $1 AND r.verifier = $2 AND r.used_at IS NULL "
+                        "  AND r.failure_until <= pg_catalog.clock_timestamp() AND u.enabled FOR UPDATE OF r, u",
+                        uid, expected_ver);
+                    if (recheck.empty()) {
+                        throw BusinessError(Rejection::Unauthorized, "Recovery key is invalid or unavailable.");
+                    }
+                    const std::int64_t ugen = recheck[0][0].as_i64();
+                    db.execute_args("INSERT INTO public.site_recovery_rebind (user_id, generation, ticket_digest, expires_at) "
+                        "VALUES ($1, $2, $3, pg_catalog.clock_timestamp() + interval '10 minutes') "
+                        "ON CONFLICT (user_id) DO UPDATE SET generation = EXCLUDED.generation, ticket_digest = EXCLUDED.ticket_digest, "
+                        "expires_at = EXCLUDED.expires_at, challenge_digest = NULL, options = NULL, challenge_expires_at = NULL, "
+                        "request_digest = NULL, completed_at = NULL",
+                        uid, ugen, rebind_dig);
+                });
+            }
             auto resp = http::Response::aeds_empty_success();
             resp.set_no_store();
             http::CookieOptions copts;
@@ -1689,44 +1733,66 @@ void map_identity_extended_endpoints(http::Router& router, ServerRuntimeContext&
             }
 
             auto lookup = recovery_lookup(rec_key);
-            auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
             Uuid affected_uid{};
-            runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-                auto rows = db.query_args(
-                    "SELECT r.user_id, r.salt, r.verifier, r.kdf_params, r.failed_count, u.enabled "
+            std::vector<std::uint8_t> salt, expected_ver;
+            std::string kdf_str;
+            {
+                auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
+                auto rows = conn.get().query_args(
+                    "SELECT r.user_id, r.salt, r.verifier, r.kdf_params, u.enabled "
                     "FROM public.site_recovery_key r JOIN public.blog_user u ON u.id = r.user_id "
-                    "WHERE r.lookup_digest = $1 AND r.used_at IS NULL AND r.failure_until <= pg_catalog.clock_timestamp() FOR UPDATE OF r, u",
+                    "WHERE r.lookup_digest = $1 AND r.used_at IS NULL AND r.failure_until <= pg_catalog.clock_timestamp()",
                     lookup);
-                if (rows.empty() || !rows[0][5].as_bool()) {
+                if (rows.empty() || !rows[0][4].as_bool()) {
                     throw BusinessError(Rejection::Unauthorized, "Recovery key is invalid or unavailable.");
                 }
                 affected_uid = rows[0][0].as_uuid();
-                auto salt = rows[0][1].as_bytes();
-                auto expected_ver = rows[0][2].as_bytes();
-                std::string kdf_str = rows[0][3].as_str();
-                std::int16_t fails = rows[0][4].as_i16();
-                auto kdf = parse_recovery_kdf_params(kdf_str, runtime.capabilities.argon2_memory_kib, runtime.capabilities.argon2_time_cost);
-                auto actual_ver = v1_crypto::argon2id_hash(
-                    as_bytes(rec_key), salt, kdf, *runtime.capabilities.recovery_key_pepper, as_bytes("fsus:recovery-key:v3"));
-                if (!crypto::fixed_time_equals(actual_ver, expected_ver)) {
-                    std::int16_t nf = static_cast<std::int16_t>(std::min<int>(8, fails + 1));
-                    db.execute_args("UPDATE public.site_recovery_key SET failed_count = $2, "
-                        "failure_until = pg_catalog.clock_timestamp() + ($2 * interval '30 seconds') WHERE user_id = $1",
-                        affected_uid, static_cast<std::int16_t>(nf));
+                salt = rows[0][1].as_bytes();
+                expected_ver = rows[0][2].as_bytes();
+                kdf_str = rows[0][3].as_str();
+            }
+
+            // Compute 64 MiB Argon2id outside DB connection & transaction locks!
+            auto kdf = parse_recovery_kdf_params(kdf_str, runtime.capabilities.argon2_memory_kib, runtime.capabilities.argon2_time_cost);
+            auto actual_ver = v1_crypto::argon2id_hash(
+                as_bytes(rec_key), salt, kdf, *runtime.capabilities.recovery_key_pepper, as_bytes("fsus:recovery-key:v3"));
+            const bool ver_ok = crypto::fixed_time_equals(actual_ver, expected_ver);
+            sec::secure_zero(actual_ver);
+
+            {
+                auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
+                if (!ver_ok) {
+                    runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
+                        db.execute_args(
+                            "UPDATE public.site_recovery_key SET failed_count = LEAST(8, failed_count + 1), "
+                            "failure_until = pg_catalog.clock_timestamp() + (LEAST(8, failed_count + 1) * interval '30 seconds') "
+                            "WHERE user_id = $1 AND used_at IS NULL",
+                            affected_uid);
+                    });
                     throw BusinessError(Rejection::Unauthorized, "Recovery key is invalid.");
                 }
-                if (revoke_existing) {
-                    db.execute_args("UPDATE public.passkey_device_pq_key SET revoked_at = pg_catalog.clock_timestamp() "
-                        "WHERE user_id = $1 AND revoked_at IS NULL", affected_uid);
-                    db.execute_args("DELETE FROM public.user_session WHERE user_id = $1", affected_uid);
-                }
-                db.execute_args(
-                    "INSERT INTO public.passkey_device_pq_key (device_id, user_id, label, algorithm, public_key, public_key_digest) "
-                    "VALUES ($1, $2, $3, 'ML_DSA_65', $4, $5)",
-                    dev_id, affected_uid, label,
-                    std::span<const std::uint8_t>(pk_span),
-                    std::span<const std::uint8_t>(pk_dig));
-            });
+                runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
+                    auto recheck = db.query_args(
+                        "SELECT 1 FROM public.site_recovery_key r JOIN public.blog_user u ON u.id = r.user_id "
+                        "WHERE r.user_id = $1 AND r.verifier = $2 AND r.used_at IS NULL "
+                        "  AND r.failure_until <= pg_catalog.clock_timestamp() AND u.enabled FOR UPDATE OF r, u",
+                        affected_uid, expected_ver);
+                    if (recheck.empty()) {
+                        throw BusinessError(Rejection::Unauthorized, "Recovery key is invalid or unavailable.");
+                    }
+                    if (revoke_existing) {
+                        db.execute_args("UPDATE public.passkey_device_pq_key SET revoked_at = pg_catalog.clock_timestamp() "
+                            "WHERE user_id = $1 AND revoked_at IS NULL", affected_uid);
+                        db.execute_args("DELETE FROM public.user_session WHERE user_id = $1", affected_uid);
+                    }
+                    db.execute_args(
+                        "INSERT INTO public.passkey_device_pq_key (device_id, user_id, label, algorithm, public_key, public_key_digest) "
+                        "VALUES ($1, $2, $3, 'ML_DSA_65', $4, $5)",
+                        dev_id, affected_uid, label,
+                        std::span<const std::uint8_t>(pk_span),
+                        std::span<const std::uint8_t>(pk_dig));
+                });
+            }
             if (revoke_existing && runtime.session_cache && !affected_uid.is_empty()) {
                 runtime.session_cache->invalidate_actor(affected_uid, false);
             }

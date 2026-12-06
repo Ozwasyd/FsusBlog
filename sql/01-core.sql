@@ -103,6 +103,7 @@ CREATE TABLE public.user_session (
         REFERENCES public.admin_sign_in (principal_id, id)
 );
 CREATE INDEX user_session_user ON public.user_session (user_id);
+CREATE INDEX user_session_expiry ON public.user_session (expires_at);
 CREATE INDEX user_session_auth_cover ON public.user_session (digest) INCLUDE (user_id, generation, expires_at, totp_verified_at, sign_in_id);
 CREATE INDEX user_session_user_active ON public.user_session (user_id, generation, expires_at DESC) INCLUDE (digest, passkey_credential_id, totp_verified_at);
 
@@ -406,7 +407,7 @@ CREATE TABLE public.article_revision_category (
     PRIMARY KEY (article_id, revision),
     FOREIGN KEY (article_id, revision) REFERENCES public.article_revision (article_id, revision)
 );
-CREATE INDEX article_revision_category_find ON public.article_revision_category (category_id);
+CREATE INDEX article_revision_category_find ON public.article_revision_category (category_id) INCLUDE (article_id, revision);
 CREATE INDEX article_revision_category_cover ON public.article_revision_category (article_id, revision) INCLUDE (category_id);
 
 CREATE TABLE public.article_revision_tag (
@@ -416,7 +417,8 @@ CREATE TABLE public.article_revision_tag (
     PRIMARY KEY (article_id, revision, tag_id),
     FOREIGN KEY (article_id, revision) REFERENCES public.article_revision (article_id, revision)
 );
-CREATE INDEX article_revision_tag_find ON public.article_revision_tag (tag_id);
+CREATE INDEX article_revision_tag_find ON public.article_revision_tag (tag_id) INCLUDE (article_id, revision);
+CREATE INDEX article_revision_tag_article ON public.article_revision_tag (article_id, tag_id);
 
 CREATE TABLE public.taxonomy_epoch (
     singleton boolean PRIMARY KEY CHECK (singleton),

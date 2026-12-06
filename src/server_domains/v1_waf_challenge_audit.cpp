@@ -1098,38 +1098,139 @@ void map_v1_waf_challenge_audit_endpoints(http::Router& router, ServerRuntimeCon
     router.add(Method::Get, "/api/binary/author/audit/{id:long}/verify", [&runtime](const http::Request& req) {
         std::int64_t target_seq = 0;
         if (auto sv = req.route_param("id")) std::from_chars(sv->data(), sv->data() + sv->size(), target_seq);
+        const bool force_full = req.query_bounded("full", 8).value_or("") == "1";
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         (void)runtime.require_admin(conn.get(), req, false);
-        auto rows = conn.get().query_args("SELECT seq, stream, actor_id, actor_role, action, target_type, target_id, outcome, detail_json, "
-            "       prev_sha384, entry_sha384, hmac_sha384 FROM public.v1_audit_log WHERE seq <= $1 ORDER BY seq ASC",
-            target_seq);
-        if (rows.empty()) throw BusinessError(Rejection::NotFound, "Audit log entry not found.");
+
         std::array<std::uint8_t, 48> expected_prev{};
+        std::int64_t start_seq = 0;
+        bool resumed_from_checkpoint = false;
+
+        // Fail-closed checkpoint fast path: resume from latest verified signed checkpoint with seq_to < target_seq
+        // unless ?full=1 requests a full-history sweep from seq=1.
+        if (!force_full && target_seq > 1) {
+            auto cp = conn.get().query_args(
+                "SELECT seq_from, seq_to, tip_sha384, signature_hex, key_id "
+                "FROM public.v1_audit_checkpoint "
+                "WHERE seq_to > 0 AND seq_to < $1 "
+                "ORDER BY seq_to DESC LIMIT 1",
+                target_seq);
+            if (!cp.empty()) {
+                const std::int64_t cp_from = cp[0][0].as_i64();
+                const std::int64_t cp_to = cp[0][1].as_i64();
+                const auto cp_tip = cp[0][2].as_bytes();
+                const std::string cp_sig_hex = cp[0][3].as_str();
+                const std::string cp_kid = cp[0][4].as_str();
+                if (cp_tip.size() == 48) {
+                    const std::string cp_msg = std::format(
+                        "fsus:audit-checkpoint:v3|{}|{}|{}", cp_from, cp_to, to_lower_hex(cp_tip));
+                    bool sig_valid = false;
+                    if (cp_kid == "hmac-sha384-v3") {
+                        if (auto sig_b = from_hex(cp_sig_hex, false); sig_b && sig_b->size() == 48) {
+                            auto calc_mac = crypto::hmac_sha384(runtime.audit_hmac_key(), as_bytes(cp_msg));
+                            sig_valid = crypto::fixed_time_equals(calc_mac, *sig_b);
+                        }
+                    } else if (auto signer = runtime.get_pq_signer();
+                               signer && signer->ready() && signer->key_id() == cp_kid) {
+                        if (auto sig_b = from_hex(cp_sig_hex, false); sig_b && sig_b->size() == pqc::kMlDsa65SigBytes) {
+                            sig_valid = pqc::ml_dsa_65_verify(
+                                signer->public_key(), as_bytes(cp_msg),
+                                std::span<const std::uint8_t, pqc::kMlDsa65SigBytes>(sig_b->data(), pqc::kMlDsa65SigBytes),
+                                as_bytes("fsus:audit-checkpoint:v3"));
+                        }
+                    }
+                    if (sig_valid) {
+                        std::memcpy(expected_prev.data(), cp_tip.data(), 48);
+                        start_seq = cp_to;
+                        resumed_from_checkpoint = true;
+                    }
+                }
+            }
+        }
+
+        // O(1) RAM streaming verification via query_each_args + piecewise SHA-384 (zero std::format / bytea heap allocs!)
         bool chain_ok = true;
         bool hmac_ok = true;
         std::int64_t broken_at = 0;
+        std::size_t checked_count = 0;
+        const auto audit_key = runtime.audit_hmac_key();
+        static constexpr std::string_view kPrefix = "fsus:audit:v1|";
+        static constexpr std::string_view kPipe = "|";
 
-        for (const auto& r : rows.rows) {
-            auto prev = r[9].as_bytes();
-            auto ent = r[10].as_bytes();
-            auto mac = r[11].as_bytes();
-            if (!crypto::fixed_time_equals(prev, expected_prev)) { chain_ok = false; broken_at = r[0].as_i64(); break; }
-            std::string canonical = std::format("fsus:audit:v1|{}|{}|{}|{}|{}|{}|{}|{}",
-                r[1].as_str(), r[2].as_str(), r[3].as_str(), r[4].as_str(),
-                r[5].as_str(), r[6].as_str(), r[7].as_str(), r[8].as_str());
-            crypto::Sha384 h; h.update(prev); h.update(canonical);
-            auto calc = h.finalize();
-            if (!crypto::fixed_time_equals(calc, ent)) { chain_ok = false; broken_at = r[0].as_i64(); break; }
-            auto calc_mac384 = crypto::hmac_sha384(runtime.audit_hmac_key(), calc);
-            if (!crypto::fixed_time_equals(calc_mac384, mac)) hmac_ok = false;
-            std::memcpy(expected_prev.data(), ent.data(), 48);
-        }
+        auto decode_bytea48 = [](const pg::PgRowView& rv, std::size_t col,
+                                 std::array<std::uint8_t, 48>& out) noexcept -> bool {
+            if (rv.is_null(col)) return false;
+            const auto raw = rv.as_bytes_view(col);
+            if (raw.size() == 48) {
+                std::memcpy(out.data(), raw.data(), 48);
+                return true;
+            }
+            // PostgreSQL text-format bytea: "\x" followed by 96 hex characters
+            if (raw.size() == 98 && raw[0] == '\\' && (raw[1] == 'x' || raw[1] == 'X')) {
+                auto hex_nib = [](std::uint8_t c) noexcept -> int {
+                    if (c >= '0' && c <= '9') return c - '0';
+                    if (c >= 'a' && c <= 'f') return c - 'a' + 10;
+                    if (c >= 'A' && c <= 'F') return c - 'A' + 10;
+                    return -1;
+                };
+                for (std::size_t i = 0; i < 48; ++i) {
+                    const int hi = hex_nib(raw[2 + i * 2]);
+                    const int lo = hex_nib(raw[3 + i * 2]);
+                    if (hi < 0 || lo < 0) return false;
+                    out[i] = static_cast<std::uint8_t>((hi << 4) | lo);
+                }
+                return true;
+            }
+            return false;
+        };
+
+        (void)conn.get().query_each_args(
+            "SELECT seq, stream, actor_id, actor_role, action, target_type, target_id, outcome, detail_json, "
+            "       prev_sha384, entry_sha384, hmac_sha384 "
+            "FROM public.v1_audit_log WHERE seq > $1 AND seq <= $2 ORDER BY seq ASC",
+            [&](const pg::PgRowView& rv) {
+                ++checked_count;
+                if (!chain_ok) return;
+                std::array<std::uint8_t, 48> prev{};
+                std::array<std::uint8_t, 48> ent{};
+                std::array<std::uint8_t, 48> mac{};
+                if (!decode_bytea48(rv, 9, prev) || !decode_bytea48(rv, 10, ent) || !decode_bytea48(rv, 11, mac) ||
+                    !crypto::fixed_time_equals(prev, expected_prev)) {
+                    chain_ok = false;
+                    broken_at = rv.as_i64(0);
+                    return;
+                }
+                crypto::Sha384 h;
+                h.update(prev);
+                h.update(kPrefix);
+                h.update(rv.as_str_view(1)); h.update(kPipe);
+                h.update(rv.as_str_view(2)); h.update(kPipe);
+                h.update(rv.as_str_view(3)); h.update(kPipe);
+                h.update(rv.as_str_view(4)); h.update(kPipe);
+                h.update(rv.as_str_view(5)); h.update(kPipe);
+                h.update(rv.as_str_view(6)); h.update(kPipe);
+                h.update(rv.as_str_view(7)); h.update(kPipe);
+                h.update(rv.as_str_view(8));
+                const auto calc = h.finalize();
+                if (!crypto::fixed_time_equals(calc, ent)) {
+                    chain_ok = false;
+                    broken_at = rv.as_i64(0);
+                    return;
+                }
+                const auto calc_mac384 = crypto::hmac_sha384(audit_key, calc);
+                if (!crypto::fixed_time_equals(calc_mac384, mac)) hmac_ok = false;
+                expected_prev = ent;
+            },
+            start_seq, target_seq);
+
+        if (checked_count == 0) throw BusinessError(Rejection::NotFound, "Audit log entry not found.");
 
         return aeds_json_resp(json::obj(
             "verified", chain_ok && hmac_ok,
             "chainValid", chain_ok,
             "hmacValid", hmac_ok,
-            "checkedCount", rows.row_count(),
+            "checkedCount", static_cast<std::int64_t>(checked_count),
+            "resumedFromSeq", resumed_from_checkpoint ? start_seq : std::int64_t{0},
             "brokenAtSeq", broken_at,
             "tipSha384", to_lower_hex(expected_prev)));
     }, {RatePolicy::Query, true});

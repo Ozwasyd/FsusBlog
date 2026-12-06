@@ -41,6 +41,7 @@ struct AppearancePackageInfo {
     std::string id;
     std::string version;
     std::string digest;
+    std::string woff2_digest; // Precomputed SHA-384 hex of woff2_bytes (zero per-request re-hashing!)
     bool is_font = false;
     std::string css_content;
     std::vector<std::uint8_t> woff2_bytes;
@@ -57,22 +58,53 @@ struct AppearancePackageInfo {
     std::string source_upstream;
 };
 
-// Scans FSUSBLOG_APPEARANCE_ROOT for .fstheme / .fsfont ZIP bundles (validating manifest + CSS safety + optional Ed25519 signature)
-// Stat-fingerprinted cache avoids disk reads, ZIP decompression, SHA-256 & Ed25519 verification when directory entries are unchanged.
-[[nodiscard]] std::shared_ptr<const std::vector<AppearancePackageInfo>> scan_appearance_catalog_cached(const ServerRuntimeContext& runtime) {
+struct AppearanceHotState {
+    std::shared_mutex mu;
+    std::string root;
+    std::array<std::uint8_t, 48> stat_sha{};
+    std::int64_t catalog_checked_ns = 0;
+    std::shared_ptr<const std::vector<AppearancePackageInfo>> pkgs;
+
+    std::string active_theme_digest;
+    std::int64_t active_checked_ns = 0;
+};
+
+AppearanceHotState& appearance_hot_state() {
+    static AppearanceHotState st;
+    return st;
+}
+
+void invalidate_appearance_hot_cache() noexcept {
+    auto& st = appearance_hot_state();
+    std::unique_lock lk(st.mu);
+    st.catalog_checked_ns = 0;
+    st.active_checked_ns = 0;
+}
+
+// Scans FSUSBLOG_APPEARANCE_ROOT for .fstheme / .fsfont ZIP bundles (validating manifest + CSS safety + ML-DSA-65 signature).
+// TTL-guarded stat-fingerprinted cache avoids disk syscalls, ZIP decompression, SHA-384 & ML-DSA-65 verify on hot requests.
+[[nodiscard]] std::shared_ptr<const std::vector<AppearancePackageInfo>> scan_appearance_catalog_cached(
+    const ServerRuntimeContext& runtime,
+    bool force_revalidate = false) {
     static const auto kEmpty = std::make_shared<const std::vector<AppearancePackageInfo>>();
     const std::string& root = runtime.capabilities.appearance_root;
-    if (root.empty() || !sys::stat_path(root).is_directory) {
+    if (root.empty()) {
         return kEmpty;
     }
 
-    struct AppearanceCacheEntry {
-        std::string root;
-        std::array<std::uint8_t, 48> stat_sha{};
-        std::shared_ptr<const std::vector<AppearancePackageInfo>> pkgs;
-    };
-    static std::mutex cache_mu;
-    static AppearanceCacheEntry cache;
+    auto& st = appearance_hot_state();
+    const std::int64_t now_ns = monotonic_ns();
+    constexpr std::int64_t kCatalogTtlNs = 2'000'000'000LL; // 2s TTL (bypassed on admin routes & mutations)
+    if (!force_revalidate) {
+        std::shared_lock rlk(st.mu);
+        if (st.pkgs && st.root == root && (now_ns - st.catalog_checked_ns) < kCatalogTtlNs) {
+            return st.pkgs;
+        }
+    }
+
+    if (!sys::stat_path(root).is_directory) {
+        return kEmpty;
+    }
 
     std::vector<std::string> candidate_names;
     std::array<std::uint8_t, 48> stat_sha{};
@@ -87,19 +119,20 @@ struct AppearancePackageInfo {
             bool is_theme = name.ends_with(".fstheme") || name.ends_with(".css");
             bool is_font = name.ends_with(".fsfont") || name.ends_with(".woff2");
             if (!is_theme && !is_font) continue;
-            const auto st = dir.stat_no_follow(name);
-            if (!st.exists || !st.is_regular) continue;
+            const auto fst = dir.stat_no_follow(name);
+            if (!fst.exists || !fst.is_regular) continue;
             candidate_names.push_back(name);
             h.update(name);
-            feed_u64(st.size);
-            feed_u64(static_cast<std::uint64_t>(st.mtime_unix_ms));
-            feed_u64(st.inode);
+            feed_u64(fst.size);
+            feed_u64(static_cast<std::uint64_t>(fst.mtime_unix_ms));
+            feed_u64(fst.inode);
         }
         stat_sha = h.finalize();
         {
-            std::lock_guard lk(cache_mu);
-            if (cache.pkgs && cache.root == root && cache.stat_sha == stat_sha) {
-                return cache.pkgs;
+            std::unique_lock wlk(st.mu);
+            if (st.pkgs && st.root == root && st.stat_sha == stat_sha) {
+                st.catalog_checked_ns = now_ns;
+                return st.pkgs;
             }
         }
 
@@ -123,6 +156,7 @@ struct AppearancePackageInfo {
                 continue;
             }
             if (name.ends_with(".woff2")) {
+                info.woff2_digest = dig;
                 info.woff2_bytes = std::move(raw);
                 info.name = name;
                 info.family = "FsusCustomFont";
@@ -151,6 +185,9 @@ struct AppearancePackageInfo {
                 !keystore::verify_against_pinned_keys(*trust_store, *manifest_b, *sig_mldsa_b, as_bytes("fsus:appearance:v3"))) {
                 continue;
             }
+            if (!info.woff2_bytes.empty()) {
+                info.woff2_digest = to_lower_hex(crypto::Sha384::hash(info.woff2_bytes));
+            }
             if (manifest_b) {
                 if (auto doc = json::parse(*manifest_b); doc && doc->is_object()) {
                     if (auto* v = doc->find("id")) info.id = std::string(v->as_str());
@@ -167,10 +204,11 @@ struct AppearancePackageInfo {
         }
         std::shared_ptr<const std::vector<AppearancePackageInfo>> frozen = std::move(out);
         {
-            std::lock_guard lk(cache_mu);
-            cache.root = root;
-            cache.stat_sha = stat_sha;
-            cache.pkgs = frozen;
+            std::unique_lock wlk(st.mu);
+            st.root = root;
+            st.stat_sha = stat_sha;
+            st.catalog_checked_ns = now_ns;
+            st.pkgs = frozen;
         }
         return frozen;
     } catch (...) {}
@@ -712,7 +750,7 @@ void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeC
     });
 
     add_admin_cached_route(router, runtime, Method::Get, wire::routes::AdminAppearanceCatalog, [&runtime](const AuthenticatedActor& admin, const http::Request&) {
-        auto pkgs_ptr = scan_appearance_catalog_cached(runtime);
+        auto pkgs_ptr = scan_appearance_catalog_cached(runtime, true);
         const auto& pkgs = *pkgs_ptr;
         wire::Writer w;
         w.i32(static_cast<std::int32_t>(pkgs.size()));
@@ -763,11 +801,11 @@ void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeC
         auto dig = req.query_bounded("digest", 96).value_or("");
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         auto admin = runtime.require_admin(conn.get(), req, false);
-        for (const auto& p : *scan_appearance_catalog_cached(runtime)) {
+        for (const auto& p : *scan_appearance_catalog_cached(runtime, true)) {
             if (p.is_font && p.digest == dig) {
                 wire::AdminAppearanceFontDetail det{
                     p.id, p.version, p.digest, p.name, p.family, p.license_name, p.license_text,
-                    p.face_weight, p.face_style, p.woff2_bytes.empty() ? p.digest : to_lower_hex(crypto::Sha384::hash(p.woff2_bytes)),
+                    p.face_weight, p.face_style, p.woff2_digest.empty() ? p.digest : p.woff2_digest,
                     static_cast<std::int32_t>(p.woff2_bytes.size()), p.unicode_range,
                     p.source_kind, p.source_package, p.source_version, p.source_upstream
                 };
@@ -816,58 +854,105 @@ void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeC
                 next_rev, admin.uuid, cmd.rollback, prev_t, prev_f, cmd.theme, cmd.font);
         });
         if (need_proof) return http::Response::aeds_error(428, "MFA_PROOF_REQUIRED", {}, req.trace_id);
+        invalidate_appearance_hot_cache();
         return aeds_empty_no_store(admin.permission_session);
     }, {RatePolicy::Command, true});
 
-    // Public Appearance Asset Serving (5 routes)
-    auto serve_appearance_css = [&runtime](std::string_view expected_digest) -> http::Response {
-        auto conn = runtime.pool.acquire(pg::DbClass::PublicRead);
-        auto cur = conn.get().query("SELECT theme_digest FROM public.appearance_activation WHERE singleton");
-        std::string active = cur.empty() ? "" : cur[0][0].as_str();
+    // Public Appearance Asset Serving (5 routes — zero-copy shared_body, TTL-cached active digest, precomputed font digest, ETag 304!)
+    auto serve_appearance_css = [&runtime](const http::Request& req, std::string_view expected_digest) -> http::Response {
+        auto& st = appearance_hot_state();
+        const std::int64_t now_ns = monotonic_ns();
+        constexpr std::int64_t kActiveTtlNs = 2'000'000'000LL;
+        std::string active;
+        bool cache_hit = false;
+        {
+            std::shared_lock rlk(st.mu);
+            if (st.active_checked_ns > 0 && (now_ns - st.active_checked_ns) < kActiveTtlNs) {
+                active = st.active_theme_digest;
+                cache_hit = true;
+            }
+        }
+        if (!cache_hit) {
+            auto conn = runtime.pool.acquire(pg::DbClass::PublicRead);
+            auto cur = conn.get().query("SELECT theme_digest FROM public.appearance_activation WHERE singleton");
+            active = cur.empty() ? "" : cur[0][0].as_str();
+            std::unique_lock wlk(st.mu);
+            st.active_theme_digest = active;
+            st.active_checked_ns = now_ns;
+        }
         if (active.empty() || (!expected_digest.empty() && active != expected_digest)) {
             auto r = http::Response::bytes_owned({}, "text/css; charset=utf-8", expected_digest.empty() ? 200 : 404);
             r.set_header("Cache-Control", expected_digest.empty() ? "public, max-age=60" : "no-store");
             return r;
         }
-        for (const auto& p : *scan_appearance_catalog_cached(runtime)) {
+        const std::string etag = std::format("\"{}\"", active);
+        if (const auto inm = req.header("if-none-match"); inm && *inm == etag) {
+            http::Response r;
+            r.status = 304;
+            r.set_header("ETag", etag);
+            r.set_header("Cache-Control", expected_digest.empty() ? "public, max-age=60" : "public, max-age=31536000, immutable");
+            r.allow_dynamic_gzip = false;
+            return r;
+        }
+        auto catalog = scan_appearance_catalog_cached(runtime, false);
+        for (const auto& p : *catalog) {
             if (!p.is_font && p.digest == active) {
-                std::vector<std::uint8_t> b(p.css_content.begin(), p.css_content.end());
-                auto r = http::Response::bytes_owned(std::move(b), "text/css; charset=utf-8", 200);
+                http::Response r;
+                r.status = 200;
+                r.set_content_type("text/css; charset=utf-8");
+                r.shared_body = std::span<const std::uint8_t>(
+                    reinterpret_cast<const std::uint8_t*>(p.css_content.data()), p.css_content.size());
+                r.lifetime_guard = std::move(catalog);
                 r.set_header("Cache-Control", expected_digest.empty() ? "public, max-age=60" : "public, max-age=31536000, immutable");
-                r.set_header("ETag", std::format("\"{}\"", active));
+                r.set_header("ETag", etag);
                 return r;
             }
         }
         return http::Response::text("Not found.", 404);
     };
 
-    auto serve_appearance_font = [&runtime](std::string_view expected_digest) -> http::Response {
+    auto serve_appearance_font = [&runtime](const http::Request& req, std::string_view expected_digest) -> http::Response {
         if (!is_lower_hex(expected_digest, 96)) return http::Response::text("Not found.", 404);
-        for (const auto& p : *scan_appearance_catalog_cached(runtime)) {
-            if (p.is_font && (p.digest == expected_digest || (!p.woff2_bytes.empty() && to_lower_hex(crypto::Sha384::hash(p.woff2_bytes)) == expected_digest))) {
-                auto r = http::Response::bytes_owned(p.woff2_bytes, "font/woff2", 200);
+        const std::string etag = std::format("\"{}\"", expected_digest);
+        if (const auto inm = req.header("if-none-match"); inm && *inm == etag) {
+            http::Response r;
+            r.status = 304;
+            r.set_header("ETag", etag);
+            r.set_header("Cache-Control", "public, max-age=31536000, immutable");
+            r.allow_dynamic_gzip = false;
+            return r;
+        }
+        auto catalog = scan_appearance_catalog_cached(runtime, false);
+        for (const auto& p : *catalog) {
+            if (p.is_font && (p.digest == expected_digest || (!p.woff2_digest.empty() && p.woff2_digest == expected_digest))) {
+                http::Response r;
+                r.status = 200;
+                r.set_content_type("font/woff2");
+                r.shared_body = p.woff2_bytes;
+                r.lifetime_guard = std::move(catalog);
                 r.set_header("Cache-Control", "public, max-age=31536000, immutable");
-                r.set_header("ETag", std::format("\"{}\"", expected_digest));
+                r.set_header("ETag", etag);
+                r.allow_dynamic_gzip = false;
                 return r;
             }
         }
         return http::Response::text("Not found.", 404);
     };
 
-    router.add(Method::Get, "/site-appearance/current.css", [serve_appearance_css](const http::Request&) {
-        return serve_appearance_css("");
+    router.add(Method::Get, "/site-appearance/current.css", [serve_appearance_css](const http::Request& req) {
+        return serve_appearance_css(req, "");
     }, {RatePolicy::Query});
     router.add(Method::Get, "/site-appearance/{digest}.css", [serve_appearance_css](const http::Request& req) {
-        return serve_appearance_css(req.route_param("digest").value_or(""));
+        return serve_appearance_css(req, req.route_param("digest").value_or(""));
     }, {RatePolicy::Query});
     router.add(Method::Get, "/site-appearance/{rev:long}/{digest}.css", [serve_appearance_css](const http::Request& req) {
-        return serve_appearance_css(req.route_param("digest").value_or(""));
+        return serve_appearance_css(req, req.route_param("digest").value_or(""));
     }, {RatePolicy::Query});
     router.add(Method::Get, "/site-appearance/font/{digest}.woff2", [serve_appearance_font](const http::Request& req) {
-        return serve_appearance_font(req.route_param("digest").value_or(""));
+        return serve_appearance_font(req, req.route_param("digest").value_or(""));
     }, {RatePolicy::Query});
     router.add(Method::Get, "/site-appearance/font/{rev:long}/{digest}.woff2", [serve_appearance_font](const http::Request& req) {
-        return serve_appearance_font(req.route_param("digest").value_or(""));
+        return serve_appearance_font(req, req.route_param("digest").value_or(""));
     }, {RatePolicy::Query});
 
     // =========================================================================

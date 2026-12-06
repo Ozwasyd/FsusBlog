@@ -545,41 +545,146 @@ void map_v1_cluster_ops_telemetry_endpoints(http::Router& router, ServerRuntimeC
     }, {RatePolicy::Command, true});
 
     // =========================================================================
-    // C. Public RUM Telemetry, Stats, Regions, Recent Comments & Author Analytics
+    // C. Public RUM Telemetry (Synchronous Group-Commit), Stats, Regions, Recent Comments & Author Analytics
     // =========================================================================
-    router.add(Method::Post, "/api/binary/telemetry/rum", [&runtime](const http::Request& req) {
+    struct RumPending {
+        std::string route;
+        std::string lcp_s;
+        std::string inp_s;
+        std::string cls_s;
+        std::string ttfb_s;
+        std::string ua;
+        std::string region;
+        std::int64_t beacon_id = 0;
+        std::exception_ptr error;
+        bool done = false;
+    };
+    struct RumGroupCommitter {
+        std::mutex mu;
+        std::condition_variable cv;
+        std::vector<RumPending*> queue;
+        bool flushing = false;
+
+        std::int64_t submit(ServerRuntimeContext& runtime, RumPending item) {
+            std::unique_lock lk(mu);
+            queue.push_back(&item);
+            if (flushing) {
+                cv.wait(lk, [&] { return item.done || !flushing; });
+                if (item.done) {
+                    if (item.error) std::rethrow_exception(item.error);
+                    return item.beacon_id;
+                }
+            }
+            // Leader election: drain up to 256 waiting RUM beacons and commit in ONE unnest RETURNING id RTT!
+            flushing = true;
+            std::vector<RumPending*> batch;
+            const std::size_t take = std::min<std::size_t>(queue.size(), 256u);
+            batch.assign(queue.begin(), queue.begin() + static_cast<std::ptrdiff_t>(take));
+            queue.erase(queue.begin(), queue.begin() + static_cast<std::ptrdiff_t>(take));
+            lk.unlock();
+
+            std::exception_ptr batch_err;
+            std::vector<std::int64_t> ids;
+            try {
+                auto conn = runtime.pool.acquire(pg::DbClass::Background);
+                if (batch.size() == 1) {
+                    // Single-item zero-array fast path (zero added wait, native binary OIDs!)
+                    const auto* b = batch[0];
+                    auto parse_opt_f64 = [](const std::string& s) -> pg::PgParam {
+                        if (s.empty()) return pg::PgParam::null(pg::oid::Float8);
+                        double v = 0.0;
+                        auto [ep, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
+                        return (ec == std::errc{} && ep == s.data() + s.size()) ? pg::PgParam::f64(v) : pg::PgParam::null(pg::oid::Float8);
+                    };
+                    auto parse_opt_i32 = [](const std::string& s) -> pg::PgParam {
+                        if (s.empty()) return pg::PgParam::null(pg::oid::Int4);
+                        std::int32_t v = 0;
+                        auto [ep, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
+                        return (ec == std::errc{} && ep == s.data() + s.size()) ? pg::PgParam::i32(v) : pg::PgParam::null(pg::oid::Int4);
+                    };
+                    const std::array<pg::PgParam, 7> rum_p = {
+                        pg::PgParam::text(b->route),
+                        parse_opt_f64(b->lcp_s),
+                        parse_opt_f64(b->inp_s),
+                        parse_opt_i32(b->cls_s),
+                        parse_opt_f64(b->ttfb_s),
+                        pg::PgParam::text(b->ua),
+                        pg::PgParam::text(b->region),
+                    };
+                    ids.push_back(runtime.lease.run_protected_returning_i64_on(conn.get(),
+                        "INSERT INTO public.v1_rum_beacon (route, lcp_ms, inp_ms, cls_x1000, ttfb_ms, ua_family, region) "
+                        "VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id",
+                        rum_p));
+                } else {
+                    std::vector<std::string> routes, lcps, inps, clss, ttfbs, uas, regions;
+                    routes.reserve(batch.size()); lcps.reserve(batch.size()); inps.reserve(batch.size());
+                    clss.reserve(batch.size()); ttfbs.reserve(batch.size()); uas.reserve(batch.size()); regions.reserve(batch.size());
+                    for (const auto* b : batch) {
+                        routes.push_back(b->route);
+                        lcps.push_back(b->lcp_s);
+                        inps.push_back(b->inp_s);
+                        clss.push_back(b->cls_s);
+                        ttfbs.push_back(b->ttfb_s);
+                        uas.push_back(b->ua);
+                        regions.push_back(b->region);
+                    }
+                    runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
+                        auto res = db.query_args(
+                            "INSERT INTO public.v1_rum_beacon (route, lcp_ms, inp_ms, cls_x1000, ttfb_ms, ua_family, region) "
+                            "SELECT route, NULLIF(lcp, '')::double precision, NULLIF(inp, '')::double precision, "
+                            "       NULLIF(cls, '')::integer, NULLIF(ttfb, '')::double precision, ua, reg "
+                            "FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[]) "
+                            "     WITH ORDINALITY AS u(route, lcp, inp, cls, ttfb, ua, reg, ord) "
+                            "ORDER BY ord RETURNING id",
+                            routes, lcps, inps, clss, ttfbs, uas, regions);
+                        ids.reserve(res.row_count());
+                        for (const auto& r : res.rows) ids.push_back(r[0].as_i64());
+                    });
+                }
+            } catch (...) {
+                batch_err = std::current_exception();
+            }
+
+            lk.lock();
+            for (std::size_t i = 0; i < batch.size(); ++i) {
+                batch[i]->error = batch_err;
+                batch[i]->beacon_id = (!batch_err && i < ids.size()) ? ids[i] : 0;
+                batch[i]->done = true;
+            }
+            flushing = false;
+            lk.unlock();
+            cv.notify_all();
+
+            if (item.error) std::rethrow_exception(item.error);
+            return item.beacon_id;
+        }
+    };
+    auto rum_committer = std::make_shared<RumGroupCommitter>();
+
+    router.add(Method::Post, "/api/binary/telemetry/rum", [&runtime, rum_committer](const http::Request& req) {
         auto doc = decode_json_or_aeds_body(req, 16384);
-        std::string route = std::string(doc.str_or("route", "/"));
-        if (route.size() > 256) route.resize(256);
-        double lcp = doc.f64_or("lcpMs", -1.0);
-        double inp = doc.f64_or("inpMs", -1.0);
-        double cls = doc.f64_or("cls", -1.0);
-        double ttfb = doc.f64_or("ttfbMs", -1.0);
-        std::string ua = std::string(doc.str_or("uaFamily", "browser"));
-        std::string region = std::string(doc.str_or("region", "unknown"));
-        if (ua.size() > 64) ua.resize(64);
-        if (region.size() > 16) region.resize(16);
+        RumPending pending{};
+        pending.route = std::string(doc.str_or("route", "/"));
+        if (pending.route.size() > 256) pending.route.resize(256);
+        const double lcp = doc.f64_or("lcpMs", -1.0);
+        const double inp = doc.f64_or("inpMs", -1.0);
+        const double cls = doc.f64_or("cls", -1.0);
+        const double ttfb = doc.f64_or("ttfbMs", -1.0);
+        pending.ua = std::string(doc.str_or("uaFamily", "browser"));
+        pending.region = std::string(doc.str_or("region", "unknown"));
+        if (pending.ua.size() > 64) pending.ua.resize(64);
+        if (pending.region.size() > 16) pending.region.resize(16);
 
         const auto finite_nonneg = [](double v) noexcept { return std::isfinite(v) && v >= 0.0; };
-        const auto cls_param = [&]() -> pg::PgParam {
-            if (!finite_nonneg(cls)) return pg::PgParam::null(pg::oid::Int4);
+        if (finite_nonneg(lcp)) pending.lcp_s = std::format("{}", lcp);
+        if (finite_nonneg(inp)) pending.inp_s = std::format("{}", inp);
+        if (finite_nonneg(cls)) {
             const double scaled = std::clamp(cls * 1000.0, 0.0, 2147483647.0);
-            return pg::PgParam::i32(static_cast<std::int32_t>(std::llround(scaled)));
-        }();
-        auto conn = runtime.pool.acquire(pg::DbClass::Background);
-        const std::array<pg::PgParam, 7> rum_p = {
-            pg::PgParam::text(route),
-            finite_nonneg(lcp) ? pg::PgParam::f64(lcp) : pg::PgParam::null(pg::oid::Float8),
-            finite_nonneg(inp) ? pg::PgParam::f64(inp) : pg::PgParam::null(pg::oid::Float8),
-            cls_param,
-            finite_nonneg(ttfb) ? pg::PgParam::f64(ttfb) : pg::PgParam::null(pg::oid::Float8),
-            pg::PgParam::text(ua),
-            pg::PgParam::text(region),
-        };
-        const auto bid = runtime.lease.run_protected_returning_i64_on(conn.get(),
-            "INSERT INTO public.v1_rum_beacon (route, lcp_ms, inp_ms, cls_x1000, ttfb_ms, ua_family, region) "
-            "VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id",
-            rum_p);
+            pending.cls_s = std::to_string(static_cast<std::int32_t>(std::llround(scaled)));
+        }
+        if (finite_nonneg(ttfb)) pending.ttfb_s = std::format("{}", ttfb);
+
+        const std::int64_t bid = rum_committer->submit(runtime, std::move(pending));
         ct_state().rum_ingested.fetch_add(1, std::memory_order_relaxed);
         return aeds_json_resp(json::obj("accepted", true, "beaconId", bid));
     }, {RatePolicy::Command});
@@ -645,28 +750,50 @@ void map_v1_cluster_ops_telemetry_endpoints(http::Router& router, ServerRuntimeC
     }, {RatePolicy::Query});
 
     add_admin_route(router, runtime, Method::Get, "/api/binary/author/analytics", [](pg::PgConnection& db, const AuthenticatedActor&, const http::Request&) {
-        auto total_reads = db.scalar("SELECT COALESCE(SUM(views), 0)::bigint FROM public.article_read_total")->as_i64(0);
-        auto total_views = db.scalar("SELECT COALESCE(SUM(views), 0)::bigint FROM public.site_traffic_daily")->as_i64(0);
-        auto rum = db.query(
-            "SELECT COUNT(*)::bigint, COALESCE(AVG(lcp_ms), 0.0), COALESCE(AVG(inp_ms), 0.0), "
-            "       COALESCE(AVG(cls_x1000), 0.0), COALESCE(AVG(ttfb_ms), 0.0) FROM public.v1_rum_beacon");
-        auto top = db.query(
-            "SELECT a.id, a.title, COALESCE(rt.views, 0)::bigint "
-            "FROM public.article a LEFT JOIN public.article_read_total rt ON rt.article_id = a.id "
-            "WHERE NOT a.deleted AND a.published_revision IS NOT NULL ORDER BY 3 DESC, a.id DESC LIMIT 10");
+        std::int64_t total_reads = 0, total_views = 0, rum_beacons = 0;
+        double avg_lcp = 0.0, avg_inp = 0.0, avg_cls = 0.0, avg_ttfb = 0.0;
         json::Array top_arr;
-        for (const auto& r : top.rows) {
-            top_arr.emplace_back(json::obj(
-                "articleId", static_cast<std::int64_t>(r[0].as_i32()),
-                "title", r[1].as_str(),
-                "reads", r[2].as_i64()));
-        }
+        // Pipeline all 3 analytics queries in ONE network RTT!
+        const std::array<pg::PgPipelineItem, 3> pipe = {{
+            {"SELECT (SELECT COALESCE(SUM(views), 0)::bigint FROM public.article_read_total), "
+             "       (SELECT COALESCE(SUM(views), 0)::bigint FROM public.site_traffic_daily)",
+             {},
+             [&](const pg::PgRowView& rv) {
+                 total_reads = rv.as_i64(0);
+                 total_views = rv.as_i64(1);
+             },
+             false},
+            {"SELECT COUNT(*)::bigint, COALESCE(AVG(lcp_ms), 0.0), COALESCE(AVG(inp_ms), 0.0), "
+             "       COALESCE(AVG(cls_x1000), 0.0), COALESCE(AVG(ttfb_ms), 0.0) FROM public.v1_rum_beacon",
+             {},
+             [&](const pg::PgRowView& rv) {
+                 rum_beacons = rv.as_i64(0);
+                 avg_lcp = rv.as_f64(1);
+                 avg_inp = rv.as_f64(2);
+                 avg_cls = rv.as_f64(3) / 1000.0;
+                 avg_ttfb = rv.as_f64(4);
+             },
+             false},
+            {"SELECT a.id, a.title, COALESCE(rt.views, 0)::bigint "
+             "FROM public.article a LEFT JOIN public.article_read_total rt ON rt.article_id = a.id "
+             "WHERE NOT a.deleted AND a.published_revision IS NOT NULL ORDER BY 3 DESC, a.id DESC LIMIT 10",
+             {},
+             [&](const pg::PgRowView& rv) {
+                 top_arr.emplace_back(json::obj(
+                     "articleId", static_cast<std::int64_t>(rv.as_i32(0)),
+                     "title", rv.as_str(1),
+                     "reads", rv.as_i64(2)));
+             },
+             false},
+        }};
+        (void)db.execute_pipeline(pipe);
+
         json::Object rum_obj;
-        rum_obj.emplace_back("beacons", rum.empty() ? std::int64_t{0} : rum[0][0].as_i64());
-        rum_obj.emplace_back("avgLcpMs", rum.empty() ? 0.0 : rum[0][1].as_f64(0.0));
-        rum_obj.emplace_back("avgInpMs", rum.empty() ? 0.0 : rum[0][2].as_f64(0.0));
-        rum_obj.emplace_back("avgCls", rum.empty() ? 0.0 : (rum[0][3].as_f64(0.0) / 1000.0));
-        rum_obj.emplace_back("avgTtfbMs", rum.empty() ? 0.0 : rum[0][4].as_f64(0.0));
+        rum_obj.emplace_back("beacons", rum_beacons);
+        rum_obj.emplace_back("avgLcpMs", avg_lcp);
+        rum_obj.emplace_back("avgInpMs", avg_inp);
+        rum_obj.emplace_back("avgCls", avg_cls);
+        rum_obj.emplace_back("avgTtfbMs", avg_ttfb);
 
         return json::obj(
             "totalReads", total_reads,

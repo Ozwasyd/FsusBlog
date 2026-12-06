@@ -56,6 +56,7 @@ CREATE TABLE public.inbox_event (
 );
 
 CREATE INDEX inbox_conversation_activity ON public.inbox_conversation (account_id, last_message_id DESC);
+CREATE INDEX inbox_conversation_admin_activity ON public.inbox_conversation (last_message_at DESC, id DESC);
 CREATE INDEX inbox_message_visible ON public.inbox_message (conversation_id, id) WHERE NOT is_internal;
 CREATE INDEX inbox_admin_unread_messages ON public.inbox_message (conversation_id, id) WHERE sender = 0 AND NOT is_internal;
 CREATE INDEX inbox_command_audience ON public.inbox_command (account_id, conversation_id);
@@ -145,6 +146,7 @@ CREATE INDEX comment_public_roots ON public.comment (article_id, id DESC) WHERE 
 CREATE INDEX comment_public_thread ON public.comment (article_id, root_id, id ASC) WHERE moderation_status = 1;
 CREATE INDEX comment_public_children ON public.comment (article_id, parent_id, id ASC) WHERE moderation_status = 1;
 CREATE INDEX comment_pending_moderation ON public.comment (created_at DESC, id DESC) WHERE moderation_status = 0 AND NOT deleted;
+CREATE INDEX comment_approved_recent ON public.comment (created_at DESC, id DESC) WHERE moderation_status = 1 AND NOT deleted;
 CREATE INDEX comment_by_id ON public.comment (id) INCLUDE (article_id, moderation_status, deleted);
 
 CREATE TABLE public.comment_blocked_region (

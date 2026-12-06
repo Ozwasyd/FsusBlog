@@ -231,15 +231,45 @@ std::size_t flush_anon_mix_pool_if_due(
     const std::int32_t min_batch = std::max<std::int32_t>(1, runtime.capabilities.anon_mix_min_batch);
     const std::int32_t window_ms = std::max<std::int32_t>(0, runtime.capabilities.anon_mix_window_ms);
 
+    // Fast-path non-transactional probe: avoid opening a write transaction on every
+    // collect poll when v1_anon_mix_queue is empty or not yet due for flush!
+    static std::atomic<std::int64_t> last_cleanup_ns{0};
+    constexpr std::int64_t kCleanupIntervalNs = 30'000'000'000LL;
+    auto should_cleanup_expired = [&]() noexcept -> bool {
+        const std::int64_t now = monotonic_ns();
+        std::int64_t prev = last_cleanup_ns.load(std::memory_order_relaxed);
+        if (prev != 0 && (now - prev) < kCleanupIntervalNs) return false;
+        return last_cleanup_ns.compare_exchange_strong(prev, now, std::memory_order_relaxed);
+    };
+
+    constexpr std::string_view kQueueStatsSql =
+        "SELECT COUNT(*), "
+        "       COALESCE(EXTRACT(EPOCH FROM (pg_catalog.clock_timestamp() - MIN(enqueued_at))) * 1000.0, 0)::bigint "
+        "FROM public.v1_anon_mix_queue";
+    {
+        auto pre_stats = db.query(kQueueStatsSql);
+        const std::int64_t pending = pre_stats.empty() ? 0 : pre_stats[0][0].as_i64(0);
+        const std::int64_t oldest_ms = pre_stats.empty() ? 0 : pre_stats[0][1].as_i64(0);
+        const bool pre_due = pending > 0 &&
+                             ((window_ms == 0) || (pending >= min_batch) ||
+                              (force_if_window_elapsed && oldest_ms >= window_ms));
+        if (!pre_due) {
+            if (should_cleanup_expired()) {
+                runtime.lease.run_protected_on(db, [&](pg::PgConnection& txdb) {
+                    txdb.execute("DELETE FROM public.v1_anon_mix_released_ticket WHERE expires_at <= pg_catalog.clock_timestamp()");
+                });
+            }
+            return 0;
+        }
+    }
+
     std::size_t released = 0;
     runtime.lease.run_protected_on(db, [&](pg::PgConnection& txdb) {
-        // Clean up expired uncollected tickets
-        txdb.execute("DELETE FROM public.v1_anon_mix_released_ticket WHERE expires_at <= pg_catalog.clock_timestamp()");
+        if (should_cleanup_expired()) {
+            txdb.execute("DELETE FROM public.v1_anon_mix_released_ticket WHERE expires_at <= pg_catalog.clock_timestamp()");
+        }
 
-        auto stats = txdb.query(
-            "SELECT COUNT(*), "
-            "       COALESCE(EXTRACT(EPOCH FROM (pg_catalog.clock_timestamp() - MIN(enqueued_at))) * 1000.0, 0)::bigint "
-            "FROM public.v1_anon_mix_queue");
+        auto stats = txdb.query(kQueueStatsSql);
         if (stats.empty()) return;
         const std::int64_t pending = stats[0][0].as_i64(0);
         const std::int64_t oldest_ms = stats[0][1].as_i64(0);
@@ -288,36 +318,82 @@ std::size_t flush_anon_mix_pool_if_due(
             if (j != i - 1) std::swap(batch[i - 1], batch[j]);
         }
 
-        std::int64_t real_count = 0;
-        for (const auto& item : batch) {
-            std::array<std::uint8_t, pqc::kMlDsa65SigBytes> sig{};
-            if (!issuer.sign_ctx->sign_hedged(as_bytes(item.ticket_message), sig, as_bytes(kAnonCredCtx))) {
-                throw PublicUnavailableError();
+        // Parallelize ML-DSA-65 signing across CPU cores for multi-item batches (MlDsa65SigningContext is const/thread-safe).
+        const std::size_t total = batch.size();
+        std::vector<std::array<std::uint8_t, pqc::kMlDsa65SigBytes>> sigs(total);
+        std::atomic<bool> all_signed{true};
+        const std::size_t hw = std::clamp<std::size_t>(std::thread::hardware_concurrency(), 1u, 8u);
+        const std::size_t threads = (total >= 4 && hw > 1) ? std::min<std::size_t>(total, hw) : 1u;
+        if (threads == 1) {
+            for (std::size_t i = 0; i < total; ++i) {
+                if (!issuer.sign_ctx->sign_hedged(as_bytes(batch[i].ticket_message), sigs[i], as_bytes(kAnonCredCtx))) {
+                    all_signed.store(false, std::memory_order_relaxed);
+                    break;
+                }
             }
-            if (item.is_cover) continue; // Discard cover traffic after signing (constant-time cover)
+        } else {
+            std::atomic<std::size_t> next_idx{0};
+            std::vector<std::thread> workers;
+            workers.reserve(threads - 1);
+            auto worker_fn = [&]() {
+                while (all_signed.load(std::memory_order_relaxed)) {
+                    const std::size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
+                    if (idx >= total) break;
+                    if (!issuer.sign_ctx->sign_hedged(as_bytes(batch[idx].ticket_message), sigs[idx], as_bytes(kAnonCredCtx))) {
+                        all_signed.store(false, std::memory_order_relaxed);
+                        break;
+                    }
+                }
+            };
+            for (std::size_t t = 1; t < threads; ++t) workers.emplace_back(worker_fn);
+            worker_fn();
+            for (auto& w : workers) w.join();
+        }
+        if (!all_signed.load(std::memory_order_relaxed)) {
+            throw PublicUnavailableError();
+        }
 
-            txdb.execute_args(
-                "INSERT INTO public.v1_anon_mix_released_ticket "
-                "(claim_tag_digest, epoch, key_id, ticket_message, signature, expires_at) "
-                "VALUES ($1, $2, $3, $4, $5, pg_catalog.clock_timestamp() + interval '30 minutes') "
-                "ON CONFLICT (claim_tag_digest) DO UPDATE SET "
-                "ticket_message = EXCLUDED.ticket_message, signature = EXCLUDED.signature, expires_at = EXCLUDED.expires_at",
-                std::span<const std::uint8_t>(item.claim_tag_digest),
-                item.epoch,
-                issuer.key_id,
-                item.ticket_message,
-                std::span<const std::uint8_t>(sig));
+        // Pipeline all released-ticket inserts + active identity root update in ONE PG v3 RTT!
+        constexpr std::string_view kInsertReleasedSql =
+            "INSERT INTO public.v1_anon_mix_released_ticket "
+            "(claim_tag_digest, epoch, key_id, ticket_message, signature, expires_at) "
+            "VALUES ($1, $2, $3, $4, $5, pg_catalog.clock_timestamp() + interval '30 minutes') "
+            "ON CONFLICT (claim_tag_digest) DO UPDATE SET "
+            "ticket_message = EXCLUDED.ticket_message, signature = EXCLUDED.signature, expires_at = EXCLUDED.expires_at";
+        std::deque<std::vector<pg::PgParam>> param_arena;
+        std::vector<pg::PgPipelineItem> pipe;
+        pipe.reserve(total + 1);
+        std::int64_t real_count = 0;
+        for (std::size_t i = 0; i < total; ++i) {
+            if (batch[i].is_cover) continue; // Discard cover traffic after signing (constant-time cover)
+            auto& p = param_arena.emplace_back(std::vector<pg::PgParam>{
+                pg::PgParam::bytea_view(batch[i].claim_tag_digest),
+                pg::PgParam::i32(batch[i].epoch),
+                pg::PgParam::text_view(issuer.key_id),
+                pg::PgParam::text_view(batch[i].ticket_message),
+                pg::PgParam::bytea_view(sigs[i]),
+            });
+            pipe.push_back({kInsertReleasedSql, p, {}, true});
             ++real_count;
             ++released;
         }
 
+        std::string new_root;
         if (real_count > 0) {
-            std::string new_root = to_lower_hex(crypto::Sha384::hash(
+            new_root = to_lower_hex(crypto::Sha384::hash(
                 std::format("anon-root:{}:{}:{}", issuer.pub_hash_hex, unix_ms_now(), real_count)));
-            txdb.execute_args(
+            auto& rp = param_arena.emplace_back(std::vector<pg::PgParam>{
+                pg::PgParam::text_view(new_root),
+                pg::PgParam::i32(static_cast<std::int32_t>(real_count)),
+            });
+            pipe.push_back({
                 "UPDATE public.v1_anon_identity_root SET root_hex = $1, member_count = member_count + $2 "
                 "WHERE id = (SELECT id FROM public.v1_anon_identity_root WHERE status = 'active' ORDER BY id DESC LIMIT 1)",
-                new_root, static_cast<std::int32_t>(real_count));
+                rp, {}, true,
+            });
+        }
+        if (!pipe.empty()) {
+            txdb.execute_pipeline_discard(pipe);
         }
     });
     return released;

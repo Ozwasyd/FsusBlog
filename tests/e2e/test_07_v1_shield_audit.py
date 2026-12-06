@@ -281,7 +281,51 @@ class V1ShieldChallengesAndAuditE2ETest(unittest.TestCase):
 
         st, _, _, raw = s.req("POST", "/api/binary/author/audit/checkpoint", encode_aeds(240, b"{}"), auth)
         self.assertEqual(st, 200)
-        self.assertGreaterEqual(json.loads(decode_aeds(raw)[1])["checkpointId"], 1)
+        cp_doc = json.loads(decode_aeds(raw)[1])
+        cp_id = cp_doc["checkpointId"]
+        cp_seq = cp_doc["seqTo"]
+        self.assertGreaterEqual(cp_id, 1)
+
+        # Phase 44: Verify checkpoint-resumed fast path, ?full=1 full sweep, and fail-closed tampered-checkpoint fallback
+        st, _, _, _ = s.req(
+            "POST", "/api/binary/admin/security/anti-crawler/rules",
+            encode_aeds(240, json.dumps({"id": "audit-cp-probe", "name": "Probe", "priority": 999, "action": "log", "match": {"pathPrefix": "/__probe__"}}).encode()),
+            auth,
+        )
+        self.assertEqual(st, 200)
+        st, _, _, _ = s.req("DELETE", "/api/binary/admin/security/anti-crawler/rules/audit-cp-probe", headers=auth)
+        self.assertEqual(st, 200)
+
+        st, _, _, raw = s.req("GET", "/api/binary/author/audit/summary", headers=auth)
+        self.assertEqual(st, 200)
+        new_seq = json.loads(decode_aeds(raw)[1])["latestSeq"]
+        self.assertGreater(new_seq, cp_seq)
+
+        st, _, _, raw = s.req("GET", f"/api/binary/author/audit/{new_seq}/verify", headers=auth)
+        self.assertEqual(st, 200)
+        fast_ver = json.loads(decode_aeds(raw)[1])
+        self.assertTrue(fast_ver["verified"] and fast_ver["chainValid"] and fast_ver["hmacValid"])
+        self.assertEqual(fast_ver["resumedFromSeq"], cp_seq)
+        self.assertEqual(fast_ver["checkedCount"], new_seq - cp_seq)
+
+        st, _, _, raw = s.req("GET", f"/api/binary/author/audit/{new_seq}/verify?full=1", headers=auth)
+        self.assertEqual(st, 200)
+        full_ver = json.loads(decode_aeds(raw)[1])
+        self.assertTrue(full_ver["verified"] and full_ver["chainValid"] and full_ver["hmacValid"])
+        self.assertEqual(full_ver["resumedFromSeq"], 0)
+        self.assertEqual(full_ver["checkedCount"], new_seq)
+
+        orig_sig = s.sql(f"SELECT signature_hex FROM public.v1_audit_checkpoint WHERE id = {cp_id}")
+        try:
+            s.sql(f"UPDATE public.v1_audit_checkpoint SET signature_hex = repeat('0', length(signature_hex)) WHERE id = {cp_id}")
+            st, _, _, raw = s.req("GET", f"/api/binary/author/audit/{new_seq}/verify", headers=auth)
+            self.assertEqual(st, 200)
+            tampered_ver = json.loads(decode_aeds(raw)[1])
+            self.assertTrue(tampered_ver["verified"] and tampered_ver["chainValid"] and tampered_ver["hmacValid"])
+            self.assertEqual(tampered_ver["resumedFromSeq"], 0, "Tampered checkpoint signature must fail closed to full sweep")
+            self.assertEqual(tampered_ver["checkedCount"], new_seq)
+        finally:
+            s.sql(f"UPDATE public.v1_audit_checkpoint SET signature_hex = '{orig_sig}' WHERE id = {cp_id}")
 
 
 if __name__ == "__main__":

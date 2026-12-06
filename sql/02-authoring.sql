@@ -343,6 +343,7 @@ CREATE TABLE public.canvas_node (
     PRIMARY KEY (canvas_id, id),
     FOREIGN KEY (article_id, pinned_revision) REFERENCES public.article_revision (article_id, revision)
 );
+CREATE INDEX canvas_node_article ON public.canvas_node (article_id) WHERE article_id IS NOT NULL;
 
 CREATE TABLE public.canvas_edge (
     canvas_id uuid NOT NULL REFERENCES public.authoring_canvas (id),
@@ -395,6 +396,7 @@ CREATE TABLE public.canvas_link_plan (
     FOREIGN KEY (applied_article_id, applied_revision) REFERENCES public.article_revision (article_id, revision)
 );
 CREATE INDEX canvas_links_owner ON public.canvas_link_plan (canvas_id, edge_id, expires_at);
+CREATE INDEX canvas_link_plan_applied_article ON public.canvas_link_plan (applied_article_id) WHERE applied_article_id IS NOT NULL;
 
 CREATE TABLE public.canvas_history_patch (
     canvas_id uuid NOT NULL,

@@ -1007,30 +1007,36 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
             std::int32_t after_id = after_q ? parse_int<std::int32_t>(*after_q).value_or(0) : 0;
             std::array<pg::PgParam, 1> p = {pg::PgParam::i32(after_id)};
             std::string sql = is_tag
-                ? "SELECT t.id, t.name, "
+                ? "WITH page AS ("
+                  "  SELECT id, name FROM public.tag WHERE ($1 = 0 OR id > $1) ORDER BY id ASC LIMIT 25"
+                  ") "
+                  "SELECT t.id, t.name, "
                   "       COUNT(DISTINCT a.id) FILTER (WHERE a.published_revision IS NOT NULL AND NOT a.deleted)::int, "
                   "       COUNT(DISTINCT a.id) FILTER (WHERE a.published_revision IS NULL AND NOT a.deleted AND s.article_id IS NULL AND a.publication_count = 0)::int, "
                   "       COUNT(DISTINCT a.id) FILTER (WHERE a.published_revision IS NULL AND NOT a.deleted AND s.article_id IS NOT NULL)::int, "
                   "       COUNT(DISTINCT a.id) FILTER (WHERE a.published_revision IS NULL AND NOT a.deleted AND s.article_id IS NULL AND a.publication_count > 0)::int, "
                   "       COUNT(DISTINCT a.id) FILTER (WHERE a.deleted AND a.purged_at IS NULL)::int, "
                   "       COUNT(DISTINCT art.article_id)::int "
-                  "FROM public.tag t "
+                  "FROM page t "
                   "LEFT JOIN public.article_revision_tag art ON art.tag_id = t.id "
                   "LEFT JOIN public.article a ON a.id = art.article_id AND a.revision = art.revision "
                   "LEFT JOIN public.article_schedule s ON s.article_id = a.id AND s.revision = a.revision AND s.due_at IS NOT NULL "
-                  "WHERE ($1 = 0 OR t.id > $1) GROUP BY t.id, t.name ORDER BY t.id ASC LIMIT 25"
-                : "SELECT c.id, c.name, "
+                  "GROUP BY t.id, t.name ORDER BY t.id ASC"
+                : "WITH page AS ("
+                  "  SELECT id, name FROM public.category WHERE ($1 = 0 OR id > $1) ORDER BY id ASC LIMIT 25"
+                  ") "
+                  "SELECT c.id, c.name, "
                   "       COUNT(DISTINCT a.id) FILTER (WHERE a.published_revision IS NOT NULL AND NOT a.deleted)::int, "
                   "       COUNT(DISTINCT a.id) FILTER (WHERE a.published_revision IS NULL AND NOT a.deleted AND s.article_id IS NULL AND a.publication_count = 0)::int, "
                   "       COUNT(DISTINCT a.id) FILTER (WHERE a.published_revision IS NULL AND NOT a.deleted AND s.article_id IS NOT NULL)::int, "
                   "       COUNT(DISTINCT a.id) FILTER (WHERE a.published_revision IS NULL AND NOT a.deleted AND s.article_id IS NULL AND a.publication_count > 0)::int, "
                   "       COUNT(DISTINCT a.id) FILTER (WHERE a.deleted AND a.purged_at IS NULL)::int, "
                   "       COUNT(DISTINCT arc.article_id)::int "
-                  "FROM public.category c "
+                  "FROM page c "
                   "LEFT JOIN public.article_revision_category arc ON arc.category_id = c.id "
                   "LEFT JOIN public.article a ON a.id = arc.article_id AND a.revision = arc.revision "
                   "LEFT JOIN public.article_schedule s ON s.article_id = a.id AND s.revision = a.revision AND s.due_at IS NOT NULL "
-                  "WHERE ($1 = 0 OR c.id > $1) GROUP BY c.id, c.name ORDER BY c.id ASC LIMIT 25";
+                  "GROUP BY c.id, c.name ORDER BY c.id ASC";
             auto rows = db.query(sql, p);
             bool has_more = rows.row_count() > wire::limits::AdminTaxonomyPageSize;
             std::size_t cnt = std::min<std::size_t>(wire::limits::AdminTaxonomyPageSize, rows.row_count());
@@ -1276,9 +1282,13 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
             if (activity_order) {
                 auto dec = decode_admin_inbox_activity_cursor75(runtime.cursor_key, *cur_q);
                 if (!dec) throw BusinessError(Rejection::Invalid, "Invalid admin inbox activity cursor.");
-                params.push_back(pg::PgParam::i64(dec->first));
+                // Exact sargable equivalent of (FLOOR(EXTRACT(EPOCH FROM c.last_message_at)*1000)::bigint, c.id) < (ms, id),
+                // enabling direct B-tree index scan on inbox_conversation_admin_activity(last_message_at DESC, id DESC)!
+                params.push_back(pg::PgParam::timestamptz_ms(dec->first));
+                params.push_back(pg::PgParam::timestamptz_ms(dec->first + 1));
                 params.push_back(pg::PgParam::i64(dec->second));
-                where += std::format(" AND (FLOOR(EXTRACT(EPOCH FROM c.last_message_at) * 1000)::bigint, c.id) < (${}, ${})", params.size() - 1, params.size());
+                where += std::format(" AND c.last_message_at < ${} AND (c.last_message_at < ${} OR c.id < ${})",
+                                     params.size() - 1, params.size() - 2, params.size());
             } else {
                 auto dec = decode_admin_inbox_cursor64(runtime.cursor_key, *cur_q);
                 if (!dec) throw BusinessError(Rejection::Invalid, "Invalid admin inbox cursor.");

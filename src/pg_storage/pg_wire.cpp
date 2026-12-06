@@ -273,14 +273,42 @@ private:
 }
 
 [[nodiscard]] std::vector<std::vector<std::uint8_t>> load_pg_trust_roots(const std::string& explicit_path) {
+    struct CachedCaBundle {
+        std::uint64_t size = 0;
+        std::int64_t mtime_ms = 0;
+        std::uint64_t inode = 0;
+        std::vector<std::vector<std::uint8_t>> certs;
+    };
+    struct CaCache {
+        std::shared_mutex mu;
+        std::unordered_map<std::string, CachedCaBundle> by_path;
+    };
+    static CaCache ca_cache;
+
     auto try_file = [](const std::string& path) -> std::vector<std::vector<std::uint8_t>> {
         if (path.empty()) return {};
+        const auto st = sys::stat_path(path);
+        if (!st.exists || !st.is_regular || st.size == 0) return {};
+        {
+            std::shared_lock rlk(ca_cache.mu);
+            if (auto it = ca_cache.by_path.find(path);
+                it != ca_cache.by_path.end() &&
+                it->second.size == st.size &&
+                it->second.mtime_ms == st.mtime_unix_ms &&
+                it->second.inode == st.inode) {
+                return it->second.certs;
+            }
+        }
         std::ifstream ifs(path, std::ios::binary);
         if (!ifs) return {};
         std::string text((std::istreambuf_iterator<char>(ifs)), std::istreambuf_iterator<char>());
         if (text.empty()) return {};
         auto certs = crypto::load_pem_certificates(text);
         if (!certs || certs->empty()) return {};
+        {
+            std::unique_lock wlk(ca_cache.mu);
+            ca_cache.by_path[path] = CachedCaBundle{st.size, st.mtime_unix_ms, st.inode, *certs};
+        }
         return std::move(*certs);
     };
     if (!explicit_path.empty()) {
