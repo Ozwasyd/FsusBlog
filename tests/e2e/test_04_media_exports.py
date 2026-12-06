@@ -10,6 +10,8 @@ import time
 import unittest
 import uuid
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 
 from tests.e2e.base import isolated_stack, shared_stack
 from tests.support.aeds_client import (
@@ -67,6 +69,36 @@ class MediaExportsAndGovernanceE2ETest(unittest.TestCase):
         # EnsureUnreferenced blocks PrivateMediaRemove with 409
         st, _, _, _ = s.req("POST", f"/api/v2/media/{media_uuid}/remove.aeds", b"", auth)
         self.assertEqual(st, 409)
+
+    def test_resumable_finalize_is_idempotent_under_concurrency(self) -> None:
+        with isolated_stack() as s:
+            _, _, auth = s.ensure_admin()
+            png = make_tiny_png()
+            part_headers = {**auth, "X-Fsus-Private-Media-SHA256": hashlib.sha384(png).hexdigest()}
+            status, _, _, raw = s.req(
+                "POST", f"/api/v2/media/resumable/begin.aeds?name=resume.png&type=image%2Fpng&length={len(png)}",
+                b"", {**part_headers, "X-Fsus-Client-Mutation-Id": str(uuid.uuid4())},
+            )
+            self.assertEqual(status, 200)
+            upload_id = uuid.UUID(bytes=decode_aeds(raw)[1][:16])
+            prefix = f"/api/v2/media/resumable/{upload_id}"
+            self.assertEqual(s.req("POST", f"{prefix}/finalize.aeds", b"", auth)[0], 400)
+            self.assertEqual(s.req("PUT", f"{prefix}/parts/0.aeds?offset=0", png, part_headers)[0], 200)
+
+            rendezvous = Barrier(2)
+
+            def finalize() -> tuple[int, bytes]:
+                rendezvous.wait(timeout=5)
+                status, _, _, payload = s.req("POST", f"{prefix}/finalize.aeds", b"", auth)
+                return status, payload
+
+            with ThreadPoolExecutor(max_workers=2) as workers:
+                first, second = [future.result() for future in (workers.submit(finalize), workers.submit(finalize))]
+            self.assertEqual(first[0], 200)
+            self.assertEqual(second, first)
+            retry_status, _, _, retry = s.req("POST", f"{prefix}/finalize.aeds", b"", auth)
+            self.assertEqual((retry_status, retry), first)
+            self.assertEqual(s.sql("SELECT count(*) FROM public.private_media"), "1")
 
     def test_02_canvas_workspace_and_async_document_exports_with_recovery(self) -> None:
         s = shared_stack()
