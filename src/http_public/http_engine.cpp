@@ -2624,7 +2624,7 @@ HttpServer::HttpServer(Router& router, RequestPipelineConfig pipeline_cfg)
             };
             std::string dist_root;
             std::array<Shard, kStaticDistShards> shards;
-            std::atomic<std::size_t> total_bytes{0};
+            StaticDistCacheBudget budget{kMaxCacheBytes};
 
             Shard& shard_for(std::string_view rel) noexcept {
                 return shards[TransparentStrHash{}(rel) & (kStaticDistShards - 1)];
@@ -2676,18 +2676,34 @@ HttpServer::HttpServer(Router& router, RequestPipelineConfig pipeline_cfg)
                         !is_compressible_ext(rel)) {
                         continue;
                     }
-                    if (total_bytes.load(std::memory_order_relaxed) + st.size > kMaxCacheBytes) continue;
+                    if (budget.used() + st.size > kMaxCacheBytes) continue;
                     try {
                         auto opened = sys::try_open_static_file(dist_root, rel);
                         if (!opened) continue;
                         if (auto asset = build_asset(rel, *opened)) {
-                            const std::size_t cost = asset->raw.size() + asset->gzip.size();
-                            if (total_bytes.load(std::memory_order_relaxed) + cost <= kMaxCacheBytes) {
-                                total_bytes.fetch_add(cost, std::memory_order_relaxed);
-                                shard_for(rel).assets.emplace(rel, std::move(asset));
-                            }
+                            retain(rel, asset);
                         }
                     } catch (...) {}
+                }
+            }
+
+            void retain(std::string_view rel, const std::shared_ptr<const StaticDistAsset>& fresh) {
+                Shard& sh = shard_for(rel);
+                std::unique_lock lock(sh.mu);
+                auto it = sh.assets.find(rel);
+                if (it == sh.assets.end()) {
+                    // Allocate the map entry before reserving bytes, so an exception
+                    // cannot leak a reservation. The shard lock hides the placeholder.
+                    it = sh.assets.try_emplace(std::string(rel)).first;
+                }
+                const auto& previous = it->second;
+                const auto old_cost = previous ? previous->raw.size() + previous->gzip.size() : 0;
+                const auto fresh_cost = fresh->raw.size() + fresh->gzip.size();
+                if (budget.try_replace(old_cost, fresh_cost)) {
+                    it->second = fresh;
+                } else {
+                    sh.assets.erase(it);
+                    budget.release(old_cost);
                 }
             }
 
@@ -2705,26 +2721,7 @@ HttpServer::HttpServer(Router& router, RequestPipelineConfig pipeline_cfg)
                 }
                 auto fresh = build_asset(rel, opened);
                 if (!fresh) return nullptr;
-                const std::size_t fresh_cost = fresh->raw.size() + fresh->gzip.size();
-                {
-                    std::unique_lock wlk(sh.mu);
-                    auto it = sh.assets.find(rel);
-                    if (it != sh.assets.end()) {
-                        const std::size_t old_cost = it->second->raw.size() + it->second->gzip.size();
-                        std::size_t cur = total_bytes.load(std::memory_order_relaxed);
-                        const std::size_t base = (cur > old_cost) ? (cur - old_cost) : 0;
-                        if (base + fresh_cost <= kMaxCacheBytes) {
-                            total_bytes.store(base + fresh_cost, std::memory_order_relaxed);
-                            it->second = fresh;
-                        } else {
-                            total_bytes.store(base, std::memory_order_relaxed);
-                            sh.assets.erase(it);
-                        }
-                    } else if (total_bytes.load(std::memory_order_relaxed) + fresh_cost <= kMaxCacheBytes) {
-                        total_bytes.fetch_add(fresh_cost, std::memory_order_relaxed);
-                        sh.assets.emplace(std::string(rel), fresh);
-                    }
-                }
+                retain(rel, fresh);
                 return fresh;
             }
         };

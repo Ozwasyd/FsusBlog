@@ -1143,6 +1143,52 @@ void test_http1_wave4_smuggling_boundaries_and_inline_flush() {
     std::cout << "  [PASS] HTTP/1.1 Wave 4 Hardening (RFC 9112 Smuggling/NUL/CTL 400s, Connection token list, 4096B tx_buf boundary sweep, split pipelining)\n";
 }
 
+void test_static_dist_shared_budget() {
+    constexpr std::size_t shard_count = 16;
+    constexpr std::size_t limit = 64;
+    http::StaticDistCacheBudget budget(limit);
+    std::array<std::size_t, shard_count> retained{};
+    {
+        std::latch start(1);
+        std::array<std::jthread, shard_count> workers;
+        for (std::size_t i = 0; i < workers.size(); ++i) {
+            workers[i] = std::jthread([&, i] {
+                start.wait();
+                if (budget.try_replace(0, 8)) retained[i] = 8;
+            });
+        }
+        start.count_down();
+    }
+    check(std::ranges::count(retained, 8u) == 8 && budget.used() == limit,
+          "Concurrent shard admissions share an exact global capacity");
+
+    {
+        std::latch start(1);
+        std::array<std::jthread, shard_count> workers;
+        for (std::size_t i = 0; i < workers.size(); ++i) {
+            workers[i] = std::jthread([&, i] {
+                start.wait();
+                auto& cost = retained[i];
+                if (cost == 8) {
+                    if (budget.try_replace(8, 4)) cost = 4;
+                } else {
+                    if (budget.try_replace(0, 4)) cost = 4;
+                }
+            });
+        }
+        start.count_down();
+    }
+    check(budget.used() == std::accumulate(retained.begin(), retained.end(), std::size_t{0}) &&
+              budget.used() <= limit,
+          "Replacing one shard entry never loses concurrent charges from another");
+
+    for (auto cost : retained) budget.release(cost);
+    check(budget.used() == 0 && budget.try_replace(0, limit),
+          "Eviction releases the entire reservation and leaves capacity reusable");
+    check(!budget.try_replace(limit, limit + 1) && budget.used() == limit,
+          "A rejected replacement leaves the existing entry charged");
+}
+
 void test_phase43_static_dist_cache_and_fallback() {
     const auto tmp_dir = std::filesystem::temp_directory_path() /
                          std::format("fsus-p43-static-{}", monotonic_ns());
@@ -1244,6 +1290,7 @@ const fsus::test::Registrar reg_h1_frag{"http1", "fragmented_body_pipeline", fsu
 const fsus::test::Registrar reg_h2_live{"http2", "integrated_pipeline", fsus::test::Tier::Fast, test_http2_integrated_pipeline};
 const fsus::test::Registrar reg_h1_live{"http1", "pipeline_router_gzip_reactor", fsus::test::Tier::Fast, test_http_pipeline_router_gzip_and_live_reactor};
 const fsus::test::Registrar reg_h1_w4{"http1", "wave4_smuggling_and_boundaries", fsus::test::Tier::Fast, test_http1_wave4_smuggling_boundaries_and_inline_flush};
+const fsus::test::Registrar reg_h1_dist_budget{"http1", "static_dist_shared_budget", fsus::test::Tier::Fast, test_static_dist_shared_budget};
 const fsus::test::Registrar reg_h1_p43{"http1", "phase43_static_dist_cache_and_fallback", fsus::test::Tier::Fast, test_phase43_static_dist_cache_and_fallback};
 
 } // namespace

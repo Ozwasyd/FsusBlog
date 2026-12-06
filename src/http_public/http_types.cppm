@@ -50,6 +50,37 @@ struct CookieOptions {
     return bytes >= 1024 && bytes <= 4 * 1024 * 1024;
 }
 
+// Tracks encoded bytes retained by the static distribution cache, not in-flight responses.
+class StaticDistCacheBudget {
+public:
+    explicit StaticDistCacheBudget(std::size_t limit) noexcept : limit_(limit) {}
+
+    [[nodiscard]] std::size_t used() const noexcept {
+        return used_.load(std::memory_order_relaxed);
+    }
+
+    // The caller holds the entry's shard lock. On rejection the old entry is
+    // still charged; the caller can remove it explicitly.
+    [[nodiscard]] bool try_replace(std::size_t previous, std::size_t next) noexcept {
+        if (previous == next) return true;
+        auto used = used_.load(std::memory_order_relaxed);
+        for (;;) {
+            if (previous > used) return false;
+            const auto base = used - previous;
+            if (next > limit_ - base) return false;
+            if (used_.compare_exchange_weak(used, base + next, std::memory_order_relaxed)) return true;
+        }
+    }
+
+    void release(std::size_t bytes) noexcept {
+        if (bytes != 0) used_.fetch_sub(bytes, std::memory_order_relaxed);
+    }
+
+private:
+    const std::size_t limit_;
+    std::atomic<std::size_t> used_{0};
+};
+
 class Request {
 public:
     Method method = Method::Get;
