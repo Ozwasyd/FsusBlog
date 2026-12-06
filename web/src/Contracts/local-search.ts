@@ -5,7 +5,7 @@ import type { ArticleCard } from './public-articles.ts';
 import { FrameType, WireHeaders, WireLayouts as L, WireLimits as Limit, WireRoutes } from './wire.generated.ts';
 import lexicon from './search-lexicon.json' with { type: 'json' };
 import { analyzeQuery, hashTerm32, isStrictExactIdentifier } from './search-analyzer.ts';
-import { fspkAccumulateDfWasm, fspkScorePageWasm, withFspkPostingsWasm, withFspkScorePageWasm } from './wasm-accel.ts';
+import { fspkScorePageWasm, withFspkPostingsWasm, withFspkScorePageWasm } from './wasm-accel.ts';
 import {
   allowsRelaxation,
   BODY_PHRASE_BONUS_FACTOR,
@@ -169,6 +169,40 @@ function isSubwordBoundary(value: string, end: number, index: number): boolean {
 function startsWithLowerAscii(value: string, at: number, prefix: string): boolean {
   for (let i = 0; i < prefix.length; i++) if (lowerAscii(value.charCodeAt(at + i)) !== prefix.charCodeAt(i)) return false;
   return true;
+}
+
+function addAsciiPrefixMatchesMulti(
+  value: string,
+  prefixes: readonly string[],
+  out: Uint32Array,
+  minPrefixLen: number,
+): void {
+  if (value.length <= minPrefixLen) return;
+  let source = value;
+  for (let i = 0; i < value.length; i++) {
+    if (value.charCodeAt(i) >= 0x80) { source = value.normalize('NFKC'); break; }
+  }
+  const pCount = prefixes.length;
+  for (let offset = 0; offset < source.length;) {
+    if (!isAsciiWord(source.charCodeAt(offset))) { offset++; continue; }
+    const start = offset++;
+    while (offset < source.length && isAsciiWord(source.charCodeAt(offset))) offset++;
+    const wordLen = offset - start;
+    if (wordLen <= minPrefixLen) continue;
+    for (let pi = 0; pi < pCount; pi++) {
+      const prefix = prefixes[pi];
+      if (wordLen <= prefix.length) continue;
+      if (startsWithLowerAscii(source, start, prefix)) { out[pi]++; continue; }
+      for (let segmentStart = start, i = start + 1; i <= offset; i++) {
+        if (i < offset && !isSubwordBoundary(source, offset, i)) continue;
+        if (segmentStart > start && i - segmentStart > prefix.length && startsWithLowerAscii(source, segmentStart, prefix)) {
+          out[pi]++;
+          break;
+        }
+        segmentStart = i;
+      }
+    }
+  }
 }
 
 function countAsciiPrefixMatches(value: string, prefix: string): number {
@@ -1124,28 +1158,37 @@ function shortPrefixWeights(
   output?: Float64Array<ArrayBuffer>,
 ): Float64Array<ArrayBuffer> {
   const { docCount, categoryCount, tagCount, docAt, categoryAt, tagAt, tagRefAt, stringAt, postingAt } = header;
-  const length = prefixes.length * docCount;
+  const pCount = prefixes.length;
+  const length = pCount * docCount;
   if (output) requireWire(output.length === length, 'short prefix weight count');
   const weights = output ?? new Float64Array(length);
   const dictionaryCounts = new Map<number, Uint32Array>();
-  const metadataHits = new Uint32Array(prefixes.length);
+  const titleHits = new Uint32Array(pCount);
+  const metaHits = new Uint32Array(pCount);
+  let minPrefixLen = prefixes[0]?.length ?? 0;
+  for (let i = 1; i < pCount; i++) {
+    if (prefixes[i].length < minPrefixLen) minPrefixLen = prefixes[i].length;
+  }
 
   function addDictionaryHits(at: number) {
     let counts = dictionaryCounts.get(at);
     if (!counts) {
       const name = text(b, stringAt, b.u32(at + 4), b.u16(at + 8), postingAt, Limit.TaxonomyNameBytes);
-      counts = new Uint32Array(prefixes.length);
-      for (let i = 0; i < prefixes.length; i++) counts[i] = countAsciiPrefixMatches(name, prefixes[i]);
+      counts = new Uint32Array(pCount);
+      addAsciiPrefixMatchesMulti(name, prefixes, counts, minPrefixLen);
       dictionaryCounts.set(at, counts);
     }
-    for (let i = 0; i < prefixes.length; i++) metadataHits[i] += counts[i];
+    for (let i = 0; i < pCount; i++) metaHits[i] += counts[i];
   }
 
   for (let row = 0; row < docCount; row++) {
     const at = docAt + row * L.SearchDocumentRecordSize;
     const title = text(b, stringAt, b.u32(at + 32), b.u16(at + 36), postingAt, Limit.TitleBytes);
     const summary = text(b, stringAt, b.u32(at + 40), b.u16(at + 44), postingAt, 2048);
-    metadataHits.fill(0);
+    titleHits.fill(0);
+    metaHits.fill(0);
+    addAsciiPrefixMatchesMulti(title, prefixes, titleHits, minPrefixLen);
+    addAsciiPrefixMatchesMulti(summary, prefixes, metaHits, minPrefixLen);
 
     const category = b.u16(at + 4);
     if (category !== 65535) {
@@ -1160,10 +1203,8 @@ function shortPrefixWeights(
       addDictionaryHits(tagAt + tag * L.SearchDictionaryRecordSize);
     }
 
-    for (let i = 0; i < prefixes.length; i++) {
-      const tHits = countAsciiPrefixMatches(title, prefixes[i]);
-      const mHits = countAsciiPrefixMatches(summary, prefixes[i]) + metadataHits[i];
-      weights[i * docCount + row] = tHits * (4.5 * 0.5) + mHits * (2.2 * 0.25);
+    for (let i = 0; i < pCount; i++) {
+      weights[i * docCount + row] = titleHits[i] * (4.5 * 0.5) + metaHits[i] * (2.2 * 0.25);
     }
   }
   return weights;
@@ -1176,41 +1217,22 @@ export function accumulateGlobalCorpusStats(
   stats: GlobalCorpusStats,
   prefixWeights?: Float64Array<ArrayBuffer>,
 ): void {
+  // Zero-copy JS ByteView scan directly on shardBytes: avoids copying every multi-MB shard into Wasm
+  // linear memory in Pass 1 (only ~docCount u32 reads + ~hashes.length binary searches = ~2 us vs ~1 ms memcpy!).
   const shardBytes = payload.subarray(L.SearchPackagePayloadOffset);
   const { hashes, shortPrefixes } = collectPlanHashes(plan);
-  const wasmDf = fspkAccumulateDfWasm(shardBytes, hashes);
-  if (wasmDf !== null) {
-    if (wasmDf.docCount === 0) return;
-    stats.totalDocs += wasmDf.docCount;
-    stats.totalDocLength += wasmDf.totalDocLength;
-    for (let i = 0; i < hashes.length; i++) {
-      const df = wasmDf.dfs[i];
-      if (df > 0) stats.docFreqs.set(hashes[i], (stats.docFreqs.get(hashes[i]) ?? 0) + df);
-    }
-    if (shortPrefixes.length > 0) {
-      const b = openBytes(shardBytes);
-      const header = readShardHeader(b);
-      const docCount = header.docCount;
-      const weights = shortPrefixWeights(b, header, shortPrefixes, prefixWeights);
-      for (let i = 0; i < shortPrefixes.length; i++) {
-        const prefix = shortPrefixes[i];
-        let count = 0;
-        for (let row = 0; row < docCount; row++) if (weights[i * docCount + row] > 0) count++;
-        if (count > 0) stats.shortPrefixDfs.set(prefix, (stats.shortPrefixDfs.get(prefix) ?? 0) + count);
-      }
-    }
-    return;
-  }
-
   const b = openBytes(shardBytes);
   const header = readShardHeader(b);
   const { termCount, docCount, termAt, docAt, postingAt } = header;
   if (docCount === 0) return;
   stats.totalDocs += docCount;
+  let pageDocLength = 0;
   for (let row = 0; row < docCount; row++) {
-    stats.totalDocLength += b.u32(docAt + row * L.SearchDocumentRecordSize + 20);
+    pageDocLength += b.u32(docAt + row * L.SearchDocumentRecordSize + 20);
   }
-  for (const hash of hashes) {
+  stats.totalDocLength += pageDocLength;
+  for (let i = 0; i < hashes.length; i++) {
+    const hash = hashes[i];
     const df = exactDocumentFrequency(b, termAt, termCount, postingAt, hash);
     if (df > 0) stats.docFreqs.set(hash, (stats.docFreqs.get(hash) ?? 0) + df);
   }
@@ -1219,7 +1241,8 @@ export function accumulateGlobalCorpusStats(
     for (let i = 0; i < shortPrefixes.length; i++) {
       const prefix = shortPrefixes[i];
       let count = 0;
-      for (let row = 0; row < docCount; row++) if (weights[i * docCount + row] > 0) count++;
+      const base = i * docCount;
+      for (let row = 0; row < docCount; row++) if (weights[base + row] > 0) count++;
       if (count > 0) stats.shortPrefixDfs.set(prefix, (stats.shortPrefixDfs.get(prefix) ?? 0) + count);
     }
   }
@@ -1240,25 +1263,60 @@ type FlatPostingsTable = {
   readonly hashToIdx: ReadonlyMap<number, number>;
 };
 
-type DecodedPos = { field: number; pos: number };
+type DecodedFieldPositions = {
+  readonly title: Int32Array;
+  readonly body: Int32Array;
+};
 
-function decodeRowPositions(b: ByteView, start: number, end: number): DecodedPos[] {
-  if (end <= start) return [];
+const emptyI32 = new Int32Array(0);
+const emptyFieldPositions: DecodedFieldPositions = { title: emptyI32, body: emptyI32 };
+
+function decodeRowPositions(b: ByteView, start: number, end: number): DecodedFieldPositions {
+  if (end <= start) return emptyFieldPositions;
   const read = new PostingReader(b, start, end);
-  const out: DecodedPos[] = [];
+  const titleTmp: number[] = [];
+  const bodyTmp: number[] = [];
   let pos = 0;
   while (read.offset < read.end) {
     pos += read.vint();
     read.vint(); // width
     const field = read.vint();
-    out.push({ field, pos });
+    if (field === titleField) titleTmp.push(pos);
+    else if (field === bodyField) bodyTmp.push(pos);
   }
-  return out;
+  return {
+    title: titleTmp.length > 0 ? Int32Array.from(titleTmp) : emptyI32,
+    body: bodyTmp.length > 0 ? Int32Array.from(bodyTmp) : emptyI32,
+  };
 }
 
-function hasFieldAndPos(list: readonly DecodedPos[], field: number, targetPos: number): boolean {
-  for (let i = 0; i < list.length; i++) {
-    if (list[i].field === field && list[i].pos === targetPos) return true;
+function fieldMatchesExactSequence(
+  fieldLists: readonly Int32Array[],
+  relOffsets: readonly number[],
+): boolean {
+  const stepCount = fieldLists.length;
+  const baseList = fieldLists[0];
+  if (baseList.length === 0) return false;
+  if (stepCount === 1) return true;
+  for (let s = 1; s < stepCount; s++) {
+    if (fieldLists[s].length === 0) return false;
+  }
+  // Strictly O(sum(P_i)) monotonic k-way advancing pointers over sorted Int32Array position lists!
+  const cursors = new Int32Array(stepCount);
+  const baseOffset = relOffsets[0];
+  for (let i = 0; i < baseList.length; i++) {
+    const pos0 = baseList[i];
+    let ok = true;
+    for (let s = 1; s < stepCount; s++) {
+      const target = pos0 + (relOffsets[s] - baseOffset);
+      const listS = fieldLists[s];
+      let c = cursors[s];
+      while (c < listS.length && listS[c] < target) c++;
+      cursors[s] = c;
+      if (c >= listS.length) return false; // Monotonic: all subsequent pos0 are >= current pos0!
+      if (listS[c] !== target) { ok = false; break; }
+    }
+    if (ok) return true;
   }
   return false;
 }
@@ -1268,12 +1326,16 @@ function localMatchesExactSequence(
   steps: readonly SearchConceptStep[],
   row: number,
   postings: FlatPostingsTable,
-  posCache: Map<number, DecodedPos[]>,
+  posCache: Map<number, DecodedFieldPositions>,
 ): { matched: boolean; inTitle: boolean } {
   const active = steps.filter(s => !s.isStopword);
   if (active.length === 0) return { matched: false, inTitle: false };
-  const lists: DecodedPos[][] = [];
+  const titleLists: Int32Array[] = [];
+  const bodyLists: Int32Array[] = [];
+  const relOffsets: number[] = [];
   const { table, docCount, hashToIdx } = postings;
+  let anyTitle = true;
+  let anyBody = true;
   for (const st of active) {
     const hIdx = hashToIdx.get(st.canonicalHash32);
     if (hIdx === undefined) return { matched: false, inTitle: false };
@@ -1288,26 +1350,62 @@ function localMatchesExactSequence(
       decoded = decodeRowPositions(b, posStart, posEnd);
       posCache.set(slot, decoded);
     }
-    if (decoded.length === 0) return { matched: false, inTitle: false };
-    lists.push(decoded);
+    if (decoded.title.length === 0) anyTitle = false;
+    if (decoded.body.length === 0) anyBody = false;
+    if (!anyTitle && !anyBody) return { matched: false, inTitle: false };
+    titleLists.push(decoded.title);
+    bodyLists.push(decoded.body);
+    relOffsets.push(st.relativeOffset);
   }
-  const baseList = lists[0];
-  const baseOffset = active[0].relativeOffset;
-  let found = false;
-  let inTitle = false;
+  if (anyTitle && fieldMatchesExactSequence(titleLists, relOffsets)) {
+    return { matched: true, inTitle: true };
+  }
+  if (anyBody && fieldMatchesExactSequence(bodyLists, relOffsets)) {
+    return { matched: true, inTitle: false };
+  }
+  return { matched: false, inTitle: false };
+}
+
+function fieldMatchesTightProximity(
+  fieldLists: readonly Int32Array[],
+  maxSpan: number,
+): boolean {
+  const stepCount = fieldLists.length;
+  const baseList = fieldLists[0];
+  if (baseList.length === 0) return false;
+  for (let s = 1; s < stepCount; s++) {
+    if (fieldLists[s].length === 0) return false;
+  }
+  // Strictly O(sum(P_i)) monotonic nearest-neighbor cursor per list as anchor increases!
+  // Exact tie-breaking parity with scanning listS left-to-right for minimum |pos - anchor|.
+  const cursors = new Int32Array(stepCount);
   for (let i = 0; i < baseList.length; i++) {
-    const { field, pos: pos0 } = baseList[i];
+    const anchor = baseList[i];
+    let minP = anchor;
+    let maxP = anchor;
     let ok = true;
-    for (let s = 1; s < active.length; s++) {
-      const target = pos0 + (active[s].relativeOffset - baseOffset);
-      if (!hasFieldAndPos(lists[s], field, target)) { ok = false; break; }
+    for (let s = 1; s < stepCount; s++) {
+      const listS = fieldLists[s];
+      let c = cursors[s];
+      while (c < listS.length && listS[c] < anchor) c++;
+      cursors[s] = c;
+      let closest: number;
+      if (c === 0) {
+        closest = listS[0];
+      } else if (c >= listS.length) {
+        closest = listS[listS.length - 1];
+      } else {
+        const left = listS[c - 1];
+        const right = listS[c];
+        closest = (anchor - left <= right - anchor) ? left : right;
+      }
+      if (closest < minP) minP = closest;
+      if (closest > maxP) maxP = closest;
+      if (maxP - minP > maxSpan) { ok = false; break; }
     }
-    if (ok) {
-      found = true;
-      if (field === titleField) { inTitle = true; return { matched: true, inTitle: true }; }
-    }
+    if (ok) return true;
   }
-  return { matched: found, inTitle };
+  return false;
 }
 
 function localMatchesTightProximity(
@@ -1315,13 +1413,16 @@ function localMatchesTightProximity(
   steps: readonly SearchConceptStep[],
   row: number,
   postings: FlatPostingsTable,
-  posCache: Map<number, DecodedPos[]>,
+  posCache: Map<number, DecodedFieldPositions>,
   maxSpan: number,
 ): boolean {
   const active = steps.filter(s => !s.isStopword);
   if (active.length < 2) return false;
-  const lists: DecodedPos[][] = [];
+  const titleLists: Int32Array[] = [];
+  const bodyLists: Int32Array[] = [];
   const { table, docCount, hashToIdx } = postings;
+  let anyTitle = true;
+  let anyBody = true;
   for (const st of active) {
     const hIdx = hashToIdx.get(st.canonicalHash32);
     if (hIdx === undefined) return false;
@@ -1336,35 +1437,14 @@ function localMatchesTightProximity(
       decoded = decodeRowPositions(b, posStart, posEnd);
       posCache.set(slot, decoded);
     }
-    if (decoded.length === 0) return false;
-    lists.push(decoded);
+    if (decoded.title.length === 0) anyTitle = false;
+    if (decoded.body.length === 0) anyBody = false;
+    if (!anyTitle && !anyBody) return false;
+    titleLists.push(decoded.title);
+    bodyLists.push(decoded.body);
   }
-  for (const field of [titleField, bodyField]) {
-    const baseList = lists[0];
-    for (let i = 0; i < baseList.length; i++) {
-      if (baseList[i].field !== field) continue;
-      const anchor = baseList[i].pos;
-      let minP = anchor;
-      let maxP = anchor;
-      let ok = true;
-      for (let s = 1; s < lists.length; s++) {
-        let bestDist = Infinity;
-        let closest = 0;
-        const listS = lists[s];
-        for (let k = 0; k < listS.length; k++) {
-          if (listS[k].field !== field) continue;
-          const d = Math.abs(listS[k].pos - anchor);
-          if (d < bestDist) { bestDist = d; closest = listS[k].pos; }
-        }
-        if (bestDist === Infinity) { ok = false; break; }
-        if (closest < minP) minP = closest;
-        if (closest > maxP) maxP = closest;
-        if (maxP - minP > maxSpan) { ok = false; break; }
-      }
-      if (ok) return true;
-    }
-  }
-  return false;
+  return (anyTitle && fieldMatchesTightProximity(titleLists, maxSpan)) ||
+    (anyBody && fieldMatchesTightProximity(bodyLists, maxSpan));
 }
 
 function computeLocalConceptIdf(concept: SearchConcept, stats: GlobalCorpusStats): number {
@@ -1511,7 +1591,7 @@ export function scoreAdmittedCorpusPageGlobal(
 
     if (candList.length === 0) return [];
     const postings: FlatPostingsTable = { table, docCount, hashToIdx };
-    const posCache = new Map<number, DecodedPos[]>();
+    const posCache = new Map<number, DecodedFieldPositions>();
     const hits: AdmittedHit[] = [];
     const avgLen = stats.avgLength;
 
@@ -1684,17 +1764,30 @@ export function scoreAdmittedCorpusGlobal(
   if (plan.isEmpty || plan.isOverlongExactIdentifier || pages.length === 0) {
     return encodeLocalSearchResult([], 0);
   }
+  const { shortPrefixes } = collectPlanHashes(plan);
+  // Reuse Pass-1 short-prefix weights directly in Pass 2 to avoid decoding every title/summary/taxon UTF-8 string twice!
+  const pagePrefixWeights: (Float64Array<ArrayBuffer> | undefined)[] | undefined = shortPrefixes.length > 0
+    ? new Array(pages.length)
+    : undefined;
   const stats = createGlobalCorpusStats();
   for (let i = 0; i < pages.length; i++) {
     signal?.throwIfAborted();
-    accumulateGlobalCorpusStats(pages[i], plan, stats);
+    let pw: Float64Array<ArrayBuffer> | undefined;
+    if (pagePrefixWeights) {
+      const docCount = openBytes(pages[i].subarray(L.SearchPackagePayloadOffset)).u32(20);
+      if (docCount > 0) {
+        pw = new Float64Array(shortPrefixes.length * docCount);
+        pagePrefixWeights[i] = pw;
+      }
+    }
+    accumulateGlobalCorpusStats(pages[i], plan, stats, pw);
   }
   finalizeGlobalCorpusStats(stats);
 
   const rawHits: (AdmittedHit & { pageIndex: number })[] = [];
   for (let i = 0; i < pages.length; i++) {
     signal?.throwIfAborted();
-    for (const hit of scoreAdmittedCorpusPageGlobal(pages[i], plan, stats)) {
+    for (const hit of scoreAdmittedCorpusPageGlobal(pages[i], plan, stats, pagePrefixWeights?.[i])) {
       rawHits.push({ ...hit, pageIndex: i });
     }
   }
@@ -1827,14 +1920,39 @@ async function runCorpusSearch(
   try {
     const first = await corpusRequest(signal, undefined, 1, takePrevious(1));
     const pendingPages: Uint8Array[] | undefined = cache ? [] : undefined;
-    const frame = await admitAndScorePages(first.pages, async i => {
-      const loaded = i === 0 ? first : await corpusRequest(signal, first.generation, i + 1, takePrevious(i + 1));
-      requireWire(loaded.pages === first.pages, 'corpus pages or byte budget');
-      return loaded.bytes;
-    }, (bytes, totalBytes) => {
-      if (reusable && totalBytes + unusedBytes > Limit.SearchCorpusTotalBytes) { reusable.fill(undefined); unusedBytes = 0; }
-      pendingPages?.push(bytes);
-    });
+    // Bounded 4-way concurrent prefetch of compact pages 2..N while preserving strict in-order admission & byte budget.
+    const fetchCtrl = new AbortController();
+    const fetchSignal = signal ? AbortSignal.any([signal, fetchCtrl.signal]) : fetchCtrl.signal;
+    const inflight = new Map<number, Promise<{ generation: string; pages: number; bytes: Uint8Array }>>();
+    const compactPrefetchConcurrency = 4;
+    let nextToFetch = 2;
+    const schedulePrefetch = () => {
+      while (nextToFetch <= first.pages && inflight.size < compactPrefetchConcurrency) {
+        const pageNum = nextToFetch++;
+        const p = corpusRequest(fetchSignal, first.generation, pageNum, takePrevious(pageNum));
+        p.catch(() => {}); // Handled deterministically in in-order consumer below
+        inflight.set(pageNum, p);
+      }
+    };
+    let frame: Uint8Array<ArrayBuffer>;
+    try {
+      schedulePrefetch();
+      frame = await admitAndScorePages(first.pages, async i => {
+        if (i === 0) return first.bytes;
+        const pageNum = i + 1;
+        const pending = inflight.get(pageNum) ?? corpusRequest(fetchSignal, first.generation, pageNum, takePrevious(pageNum));
+        inflight.delete(pageNum);
+        const loaded = await pending;
+        schedulePrefetch();
+        requireWire(loaded.pages === first.pages, 'corpus pages or byte budget');
+        return loaded.bytes;
+      }, (bytes, totalBytes) => {
+        if (reusable && totalBytes + unusedBytes > Limit.SearchCorpusTotalBytes) { reusable.fill(undefined); unusedBytes = 0; }
+        pendingPages?.push(bytes);
+      });
+    } finally {
+      fetchCtrl.abort();
+    }
     if (cache && pendingPages) {
       cache.corpus = { generation: first.generation, pages: pendingPages };
       await storage?.save({ generation: first.generation, pages: pendingPages }, signal).catch(() => {});

@@ -32,6 +32,35 @@ function isWellFormedUtf16(value: string): boolean {
 }
 
 export const ZERO_UUID = '00000000-0000-0000-0000-000000000000';
+
+/**
+ * Single-pass zero-allocation UTF-8 byte counter that strictly rejects NUL bytes and lone UTF-16
+ * surrogates (exact parity with TextEncoder.encode + fatal UTF-8 round-trip decode).
+ * Returns -1 when invalid.
+ */
+export function strictUtf8ByteLength(value: string): number {
+  let bytes = 0;
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i);
+    if (code === 0) return -1;
+    if (code < 0x80) {
+      bytes += 1;
+    } else if (code < 0x800) {
+      bytes += 2;
+    } else if (code >= 0xd800 && code <= 0xdbff) {
+      if (i + 1 >= value.length) return -1;
+      const next = value.charCodeAt(i + 1);
+      if (next < 0xdc00 || next > 0xdfff) return -1;
+      bytes += 4;
+      i++;
+    } else if (code >= 0xdc00 && code <= 0xdfff) {
+      return -1;
+    } else {
+      bytes += 3;
+    }
+  }
+  return bytes;
+}
 export const isNonZeroUuid = (value: string): boolean =>
   /^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(value) && value.toLowerCase() !== ZERO_UUID;
 export const isValidUnixMs = (value: bigint): boolean => value >= -62_135_596_800_000n && value <= 253_402_300_799_999n;

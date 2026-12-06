@@ -48,11 +48,27 @@ export function useCommentAuthorEligibility(article: () => number, nodes: Comput
   const candidates = computed(() => [...new Set(nodes.value.filter(node => node.author.mode === 'public' && !node.deleted)
     .map(node => node.id))].join(','))
   let request: AbortController | undefined
+  // Incremental eligibility cache keyed by (articleId, identityEpoch, siteSessionId) so expanding
+  // a reply thread only queries newly revealed comment IDs instead of re-checking all loaded comments!
+  let cacheKey = ''
+  let checkedIds = new Set<string>()
+  let cachedDeletable = new Set<string>()
+  let cachedEditable = new Set<string>()
   onBeforeUnmount(() => request?.abort())
   watch([article, candidates, identityEpoch, () => currentSession.value?.siteSessionId], async ([id, keys, epoch, handle], _, cleanup) => {
-    allowed.value = { deletable: new Set(), editable: new Set() }
+    const nextCacheKey = `${id}:${epoch}:${handle ?? ''}`
+    if (nextCacheKey !== cacheKey) {
+      cacheKey = nextCacheKey
+      checkedIds = new Set()
+      cachedDeletable = new Set()
+      cachedEditable = new Set()
+      allowed.value = { deletable: new Set(), editable: new Set() }
+    }
     const session = currentSession.value
-    if (!keys || !handle || !session || session.expiresAt <= Date.now()) return
+    if (!keys || !handle || !session || session.expiresAt <= Date.now()) {
+      allowed.value = { deletable: new Set(), editable: new Set() }
+      return
+    }
     const controller = new AbortController()
     request = controller
     let expiry: ReturnType<typeof setTimeout> | undefined
@@ -61,17 +77,30 @@ export function useCommentAuthorEligibility(article: () => number, nodes: Comput
       clearTimeout(expiry)
     })
     const ids = keys.split(',')
-    const deletable = new Set<string>()
-    const editableIds = new Set<string>()
+    const missing = ids.filter(cid => !checkedIds.has(cid))
     try {
-      for (let index = 0; index < ids.length; index += WireLimits.CommentAuthorBatchSize) {
-        const page = await commentAuthorEligibility(id, ids.slice(index, index + WireLimits.CommentAuthorBatchSize), handle, controller.signal)
-        for (const eligible of page.ids) {
-          deletable.add(eligible)
-          if (page.editEnabled) editableIds.add(eligible)
+      if (missing.length > 0) {
+        const chunks: string[][] = []
+        for (let index = 0; index < missing.length; index += WireLimits.CommentAuthorBatchSize) {
+          chunks.push(missing.slice(index, index + WireLimits.CommentAuthorBatchSize))
+        }
+        const pages = await Promise.all(
+          chunks.map(chunk => commentAuthorEligibility(id, chunk, handle, controller.signal)),
+        )
+        if (controller.signal.aborted || cacheKey !== nextCacheKey) return
+        for (let i = 0; i < chunks.length; i++) {
+          for (const cid of chunks[i]) checkedIds.add(cid)
+          const page = pages[i]
+          for (const eligible of page.ids) {
+            cachedDeletable.add(eligible)
+            if (page.editEnabled) cachedEditable.add(eligible)
+          }
         }
       }
-      const editCandidates = nodes.value.filter(node => editableIds.has(node.id))
+      const idSet = new Set(ids)
+      const deletable = new Set<string>()
+      for (const cid of cachedDeletable) if (idSet.has(cid)) deletable.add(cid)
+      const editCandidates = nodes.value.filter(node => cachedEditable.has(node.id))
       const update = () => {
         if (controller.signal.aborted || identityEpoch.value !== epoch || handle !== currentSession.value?.siteSessionId) return
         const now = Date.now()

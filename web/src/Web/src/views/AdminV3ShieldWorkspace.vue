@@ -163,6 +163,36 @@ async function runAction(task: (signal: AbortSignal) => Promise<void>, successMs
   }
 }
 
+async function refreshWafPolicy(signal: AbortSignal) {
+  const [ov, opts] = await Promise.all([
+    v3SecurityApi.overview(signal),
+    v3SecurityApi.getOptions(signal),
+  ])
+  if (signal.aborted) return
+  overview.value = ov
+  applyOptionsToForm(opts)
+}
+
+async function refreshWafRules(signal: AbortSignal) {
+  const [ov, ruleRes] = await Promise.all([
+    v3SecurityApi.overview(signal),
+    v3SecurityApi.listRules(signal),
+  ])
+  if (signal.aborted) return
+  overview.value = ov
+  rules.value = ruleRes.rules
+}
+
+async function refreshIpLists(signal: AbortSignal) {
+  const [allowRes, blockRes] = await Promise.all([
+    v3SecurityApi.listAllowlist(signal),
+    v3SecurityApi.listBlocklist(signal),
+  ])
+  if (signal.aborted) return
+  allowlist.value = allowRes.entries
+  blocklist.value = blockRes.entries
+}
+
 async function saveWafOptions() {
   await runAction(async signal => {
     await v3SecurityApi.saveOptions({
@@ -175,14 +205,14 @@ async function saveWafOptions() {
       perceptionV2Enabled: optionsForm.perceptionV2Enabled,
       readOnlyCircuitBreaker: optionsForm.readOnlyCircuitBreaker,
     }, signal)
-    await loadAll()
+    await refreshWafPolicy(signal)
   }, t('admin.v3.saved'))
 }
 
 async function rollbackWafOptions() {
   await runAction(async signal => {
     await v3SecurityApi.rollbackOptions(signal)
-    await loadAll()
+    await refreshWafPolicy(signal)
   }, t('admin.v3.saved'))
 }
 
@@ -190,14 +220,21 @@ async function syncCrawlers() {
   await runAction(async signal => {
     const res = await v3SecurityApi.syncCrawlerRanges(signal)
     verifiedCidrCount.value = res.count
-    await loadAll()
+    const crawlerRes = await v3SecurityApi.crawlerRangesStatus(signal)
+    if (!signal.aborted) verifiedCidrCount.value = crawlerRes.verifiedCidrCount
   }, t('admin.v3.saved'))
 }
 
 async function resetRiskWindow() {
   await runAction(async signal => {
     await v3SecurityApi.resetRiskDimension('all', signal)
-    await loadAll()
+    const [ov, evRes] = await Promise.all([
+      v3SecurityApi.overview(signal),
+      v3SecurityApi.listRiskEvents(signal),
+    ])
+    if (signal.aborted) return
+    overview.value = ov
+    riskEvents.value = evRes.events
   }, t('admin.v3.saved'))
 }
 
@@ -221,14 +258,14 @@ async function createWafRule() {
     newRule.name = ''
     newRule.pathPrefix = ''
     newRule.uaContains = ''
-    await loadAll()
+    await refreshWafRules(signal)
   }, t('admin.v3.saved'))
 }
 
 async function removeWafRule(id: string) {
   await runAction(async signal => {
     await v3SecurityApi.deleteRule(id, signal)
-    await loadAll()
+    await refreshWafRules(signal)
   }, t('admin.v3.saved'))
 }
 
@@ -239,7 +276,7 @@ async function addIpEntry(kind: 'allow' | 'block') {
     else await v3SecurityApi.addBlocklist(ipForm.cidr.trim(), ipForm.reason.trim(), signal)
     ipForm.cidr = ''
     ipForm.reason = ''
-    await loadAll()
+    await refreshIpLists(signal)
   }, t('admin.v3.saved'))
 }
 
@@ -247,7 +284,7 @@ async function removeIpEntry(kind: 'allow' | 'block', cidr: string) {
   await runAction(async signal => {
     if (kind === 'allow') await v3SecurityApi.deleteAllowlist(cidr, signal)
     else await v3SecurityApi.deleteBlocklist(cidr, signal)
-    await loadAll()
+    await refreshIpLists(signal)
   }, t('admin.v3.saved'))
 }
 

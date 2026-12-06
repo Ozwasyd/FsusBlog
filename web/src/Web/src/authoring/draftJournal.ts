@@ -39,9 +39,24 @@ function documentKey(target: DraftTarget): string {
   throw new TypeError('Invalid draft identity')
 }
 
+function utf8ByteLength(value: string): number {
+  let bytes = 0
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i)
+    if (code < 0x80) bytes += 1
+    else if (code < 0x800) bytes += 2
+    else if (code >= 0xd800 && code <= 0xdbff && i + 1 < value.length) {
+      const next = value.charCodeAt(i + 1)
+      if (next >= 0xdc00 && next <= 0xdfff) { bytes += 4; i++ }
+      else bytes += 3
+    } else bytes += 3
+  }
+  return bytes
+}
+
 function sourceBytes(source: JournalSource): number {
-  const title = encoder.encode(source.title).length
-  const body = encoder.encode(source.body).length
+  const title = utf8ByteLength(source.title)
+  const body = utf8ByteLength(source.body)
   if (title > WireLimits.TitleBytes || body > WireLimits.BodyBytes) throw new RangeError('Recovery record is too large')
   return title + body
 }
@@ -272,9 +287,14 @@ export class DraftJournal {
 
   async #readCandidates(records: readonly RecoveryRecord[],
     describe: (record: RecoveryRecord) => Pick<RecoveryCandidate, 'relationship' | 'target'>): Promise<readonly RecoveryCandidate[]> {
+    const now = Date.now()
+    const unexpired = records.filter(record => record.expiresAt > now)
+    const digests = await Promise.all(unexpired.map(record => sourceDigest(record)))
+    const checkedAt = Date.now()
     const candidates: RecoveryCandidate[] = []
-    for (const record of records) {
-      if (record.digest !== await sourceDigest(record) || record.expiresAt <= Date.now()) continue
+    for (let i = 0; i < unexpired.length; i++) {
+      const record = unexpired[i]
+      if (record.digest !== digests[i] || record.expiresAt <= checkedAt) continue
       candidates.push(Object.freeze({
         writer: record.writer, baseRevision: record.baseRevision, editSequence: record.editSequence,
         updatedAt: record.updatedAt, expiresAt: record.expiresAt, title: record.title, body: record.body,

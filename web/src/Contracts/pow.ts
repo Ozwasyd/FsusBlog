@@ -18,11 +18,13 @@ export type ScopedPowRequest<T> = {
 };
 
 export type PowWorkerTask =
-  | { salt: string; clientNonce: string; difficulty: number; algorithm?: 'sha384' | 'sha256'; maxNonces?: number; timeoutMs?: number }
-  | { prefix: string; suffix: string; difficulty: number; algorithm?: 'sha384' | 'sha256'; maxNonces?: number; timeoutMs?: number };
+  | { salt: string; clientNonce: string; difficulty: number; algorithm?: 'sha384' | 'sha256'; maxNonces?: number; timeoutMs?: number; startNonce?: number; stride?: number }
+  | { prefix: string; suffix: string; difficulty: number; algorithm?: 'sha384' | 'sha256'; maxNonces?: number; timeoutMs?: number; startNonce?: number; stride?: number };
 
 const POW_WORKER_IDLE_MS = 60_000;
-const MAX_IDLE_POW_WORKERS = 2;
+const MAX_IDLE_POW_WORKERS = 8;
+const POW_WORKER_CHUNK = 32_768;
+const POW_MULTICORE_MIN_DIFFICULTY = 14;
 type IdlePowWorker = { worker: Worker; timer: ReturnType<typeof setTimeout> };
 const idlePowWorkers: IdlePowWorker[] = [];
 
@@ -51,29 +53,47 @@ function releasePowWorker(worker: Worker): void {
   idlePowWorkers.push(entry);
 }
 
+function powWorkerConcurrency(difficulty: number, maxNonces?: number): number {
+  if (difficulty < POW_MULTICORE_MIN_DIFFICULTY) return 1;
+  const hw = typeof navigator !== 'undefined' && Number.isFinite(navigator.hardwareConcurrency)
+    ? navigator.hardwareConcurrency
+    : 2;
+  const maxByBudget = maxNonces ? Math.max(1, Math.ceil(maxNonces / POW_WORKER_CHUNK)) : 8;
+  return Math.min(Math.max(1, hw - 1), MAX_IDLE_POW_WORKERS, maxByBudget);
+}
+
 export function solvePowInWorker(
   task: PowWorkerTask,
   timeoutMs: number,
   signal?: AbortSignal,
 ): Promise<string> {
   signal?.throwIfAborted();
+  const count = powWorkerConcurrency(task.difficulty, task.maxNonces);
   return new Promise((resolve, reject) => {
-    const worker = acquirePowWorker();
+    const workers: Worker[] = [];
+    const finished = new Uint8Array(count);
+    let remaining = count;
     let settled = false;
-    const finish = (nonce: string | null, reusable: boolean, failure?: unknown) => {
+
+    const finish = (nonce: string | null, reusableIdx: number, failure?: unknown) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       signal?.removeEventListener('abort', cancel);
-      worker.onmessage = null;
-      worker.onerror = null;
-      if (reusable) releasePowWorker(worker);
-      else worker.terminate();
+      for (let i = 0; i < workers.length; i++) {
+        const w = workers[i];
+        w.onmessage = null;
+        w.onerror = null;
+        // Return already-idle workers to pool; immediately terminate still-crunching siblings to free CPU cores!
+        if (i === reusableIdx || finished[i] === 1) releasePowWorker(w);
+        else w.terminate();
+      }
       if (nonce !== null) resolve(nonce);
       else reject(failure ?? new Error('The security challenge could not be solved'));
     };
-    const cancel = () => finish(null, false, signal?.reason);
-    const timer = setTimeout(() => finish(null, false, new Error('The security challenge timed out')), timeoutMs);
+
+    const cancel = () => finish(null, -1, signal?.reason);
+    const timer = setTimeout(() => finish(null, -1, new Error('The security challenge timed out')), timeoutMs);
     if (signal) {
       signal.addEventListener('abort', cancel, { once: true });
       if (signal.aborted) {
@@ -81,15 +101,34 @@ export function solvePowInWorker(
         return;
       }
     }
-    worker.onmessage = (event: MessageEvent<unknown>) => {
-      const value = event.data;
-      finish(typeof value === 'string' && /^[0-9]{1,10}$/.test(value) ? value : null, true);
-    };
-    worker.onerror = () => finish(null, false);
-    try {
-      worker.postMessage(task);
-    } catch (error) {
-      finish(null, false, error);
+
+    const stride = count * POW_WORKER_CHUNK;
+    for (let i = 0; i < count; i++) {
+      const worker = acquirePowWorker();
+      workers.push(worker);
+      const idx = i;
+      worker.onmessage = (event: MessageEvent<unknown>) => {
+        if (settled) return;
+        finished[idx] = 1;
+        const value = event.data;
+        if (typeof value === 'string' && /^[0-9]{1,10}$/.test(value)) {
+          finish(value, idx);
+          return;
+        }
+        remaining--;
+        if (remaining === 0) finish(null, idx);
+      };
+      worker.onerror = () => {
+        if (settled) return;
+        remaining--;
+        if (remaining === 0) finish(null, -1);
+      };
+      try {
+        worker.postMessage(count === 1 ? task : { ...task, startNonce: idx * POW_WORKER_CHUNK, stride });
+      } catch (error) {
+        finish(null, -1, error);
+        return;
+      }
     }
   });
 }

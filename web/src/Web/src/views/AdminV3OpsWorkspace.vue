@@ -147,17 +147,61 @@ async function runAction(task: (signal: AbortSignal) => Promise<void>, successMs
   }
 }
 
+async function refreshCluster(signal: AbortSignal) {
+  const [cs, cn, ds] = await Promise.all([
+    v3OpsApi.clusterStatus(signal),
+    v3OpsApi.clusterNodes(signal),
+    v3OpsApi.deploymentStatus(signal),
+  ])
+  if (signal.aborted) return
+  clusterStatus.value = cs
+  clusterNodes.value = cn.nodes
+  deployStatus.value = ds
+}
+
+async function refreshCacheAndIntegrity(signal: AbortSignal) {
+  const [cd, hl, ig] = await Promise.all([
+    v3OpsApi.cacheDiagnostics(signal),
+    v3OpsApi.health(signal),
+    v3OpsApi.integrityReport(signal),
+  ])
+  if (signal.aborted) return
+  cacheDiag.value = cd
+  opsHealth.value = hl
+  integrity.value = ig
+}
+
+async function refreshPlugins(signal: AbortSignal) {
+  const pl = await v3ExtensionsApi.listPlugins(signal)
+  if (signal.aborted) return
+  plugins.value = pl.plugins
+  supportedHooks.value = pl.supportedHooks
+  if (!testHookForm.pluginId && pl.plugins.length > 0) testHookForm.pluginId = pl.plugins[0].id
+}
+
+async function refreshAppearance(signal: AbortSignal) {
+  const [th, fn, pr] = await Promise.all([
+    v3ExtensionsApi.listThemes(signal),
+    v3ExtensionsApi.listFonts(signal),
+    v3ExtensionsApi.listCustomizationProfiles(signal),
+  ])
+  if (signal.aborted) return
+  themes.value = th.themes
+  fonts.value = fn.fonts
+  profiles.value = pr.profiles
+}
+
 async function toggleNodeDrain(node: V3ClusterNode) {
   await runAction(async signal => {
     await v3OpsApi.drainNode(node.nodeId, node.status !== 'draining', signal)
-    await loadAll()
+    await refreshCluster(signal)
   }, t('admin.v3.saved'))
 }
 
 async function toggleReadOnlyFence() {
   await runAction(async signal => {
     await v3OpsApi.toggleReadOnlyFence(undefined, signal)
-    await loadAll()
+    await refreshCluster(signal)
   }, t('admin.v3.saved'))
 }
 
@@ -172,14 +216,14 @@ async function activateRelease() {
     releaseForm.releaseId = ''
     releaseForm.version = ''
     releaseForm.gitSha = ''
-    await loadAll()
+    await refreshCluster(signal)
   }, t('admin.v3.saved'))
 }
 
 async function drainCurrentRelease() {
   await runAction(async signal => {
     await v3OpsApi.drainRelease(deployStatus.value?.activeReleaseId, signal)
-    await loadAll()
+    await refreshCluster(signal)
   }, t('admin.v3.saved'))
 }
 
@@ -187,14 +231,14 @@ async function runCacheAction(action: 'warm' | 'clear' | 'evict') {
   await runAction(async signal => {
     await v3OpsApi.cacheAction(action, action === 'evict' ? evictKey.value.trim() : undefined, signal)
     if (action === 'evict') evictKey.value = ''
-    await loadAll()
+    await refreshCacheAndIntegrity(signal)
   }, t('admin.v3.saved'))
 }
 
 async function runIntegrityFix() {
   await runAction(async signal => {
     integrity.value = await v3OpsApi.fixIntegrity(signal)
-    await loadAll()
+    await refreshCacheAndIntegrity(signal)
   }, t('admin.v3.saved'))
 }
 
@@ -211,21 +255,21 @@ async function installPlugin() {
       capabilities: [],
     }, signal)
     testHookForm.pluginId = pluginForm.id.trim()
-    await loadAll()
+    await refreshPlugins(signal)
   }, t('admin.v3.saved'))
 }
 
 async function runPluginAction(id: string, action: 'enable' | 'disable' | 'quarantine' | 'release') {
   await runAction(async signal => {
     await v3ExtensionsApi.pluginAction(id, action, undefined, signal)
-    await loadAll()
+    await refreshPlugins(signal)
   }, t('admin.v3.saved'))
 }
 
 async function removePlugin(id: string) {
   await runAction(async signal => {
     await v3ExtensionsApi.deletePlugin(id, signal)
-    await loadAll()
+    await refreshPlugins(signal)
   }, t('admin.v3.saved'))
 }
 
@@ -246,14 +290,14 @@ async function registerTheme() {
       css: themeForm.css,
     }, signal)
     themeForm.id = ''
-    await loadAll()
+    await refreshAppearance(signal)
   }, t('admin.v3.saved'))
 }
 
 async function activateTheme(id: string) {
   await runAction(async signal => {
     await v3ExtensionsApi.activateTheme(id, signal)
-    await loadAll()
+    await refreshAppearance(signal)
   }, t('admin.v3.saved'))
 }
 
@@ -267,14 +311,14 @@ async function registerFont() {
     }, signal)
     fontForm.id = ''
     fontForm.family = ''
-    await loadAll()
+    await refreshAppearance(signal)
   }, t('admin.v3.saved'))
 }
 
 async function toggleFont(font: V3FontRecord) {
   await runAction(async signal => {
     await v3ExtensionsApi.activateFont(font.id, font.status !== 'active', signal)
-    await loadAll()
+    await refreshAppearance(signal)
   }, t('admin.v3.saved'))
 }
 
@@ -287,7 +331,7 @@ async function saveProfile() {
       name: profileForm.name.trim() || profileForm.id.trim(),
       draft,
     }, signal)
-    await loadAll()
+    await refreshAppearance(signal)
   }, t('admin.v3.saved'))
 }
 
@@ -295,7 +339,7 @@ async function publishProfile(id: string) {
   await runAction(async signal => {
     const res = await v3ExtensionsApi.publishCustomizationProfile(id, undefined, signal)
     notice.value = `${res.id} v${res.version} (${res.sha384.slice(0, 12)})`
-    await loadAll()
+    await refreshAppearance(signal)
   })
 }
 

@@ -151,4 +151,26 @@ test('Wasm SHA-384 and batched SHA-384 PoW solver match OpenSSL SHA-384', async 
     const actual = await solvePowSha384BatchWasm(prefix, suffix, start, count, diff)
     assert.equal(actual, expected, `4-way PoW lowest-nonce mismatch for seed=${seed}`)
   }
+
+  // Phase 45: 4-way SIMD128 2-block (tail >= 112B), block-boundary-straddling (tail_len=127B), & midstate exact parity
+  const twoBlockCases: ReadonlyArray<{ prefix: Uint8Array; suffix: Uint8Array; start: number; count: number; diff: number; label: string }> = [
+    { prefix: utf8.encode('p'.repeat(110) + ':'), suffix: utf8.encode(':end'), start: 10, count: 64, diff: 3, label: '2blk-117B' },
+    { prefix: utf8.encode('q'.repeat(126) + ':'), suffix: utf8.encode(':s'), start: 97, count: 64, diff: 3, label: 'straddle-127B' },
+    { prefix: utf8.encode('m'.repeat(160) + ':'), suffix: utf8.encode(':tail'), start: 100, count: 64, diff: 3, label: 'midstate-1blk' },
+    { prefix: utf8.encode('z'.repeat(120) + ':'), suffix: utf8.encode(':' + 'y'.repeat(16)), start: 995, count: 48, diff: 4, label: '2blk-decade-carry' },
+  ]
+  for (const tc of twoBlockCases) {
+    let expected: number | null = null
+    for (let n = tc.start; n < tc.start + tc.count; n++) {
+      const h = createHash('sha384').update(tc.prefix).update(String(n)).update(tc.suffix).digest()
+      if ((h[0] >>> (8 - tc.diff)) === 0) {
+        expected = n
+        break
+      }
+    }
+    const actual = await solvePowSha384BatchWasm(tc.prefix, tc.suffix, tc.start, tc.count, tc.diff)
+    assert.equal(actual, expected, `Phase 45 2-block 4-way PoW mismatch for ${tc.label}`)
+  }
+  // Fail-closed on oversized prefix+suffix > 220 B
+  assert.equal(await solvePowSha384BatchWasm(utf8.encode('m'.repeat(221)), new Uint8Array(0), 0, 64, 1), null)
 })

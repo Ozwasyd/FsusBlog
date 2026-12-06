@@ -396,16 +396,17 @@ export class AdminModerationController {
   }
 
   private async releaseBatchClaims(receipts: readonly AdminModerationClaim[], ctx: AdminOperationContext): Promise<boolean> {
+    if (!ctx.isCurrent()) return false
+    const outcomes = await Promise.allSettled(
+      receipts.map(receipt => this.transport.releaseCommentClaim(receipt, ctx.signal)),
+    )
+    if (!ctx.isCurrent()) return false
     let released = true
-    for (const receipt of receipts) {
-      if (!ctx.isCurrent()) return false
-      try {
-        await this.transport.releaseCommentClaim(receipt, ctx.signal)
-      } catch (error) {
-        if (!ctx.isCurrent()) throw error
-        if (error instanceof ApiError && (error.status === 401 || error.status === 403)) throw error
-        if (!repeatableConflict(error)) released = false
-      }
+    for (const outcome of outcomes) {
+      if (outcome.status === 'fulfilled') continue
+      const error = outcome.reason
+      if (error instanceof ApiError && (error.status === 401 || error.status === 403)) throw error
+      if (!repeatableConflict(error)) released = false
     }
     return released
   }

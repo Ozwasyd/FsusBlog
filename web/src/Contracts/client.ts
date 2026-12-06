@@ -254,14 +254,38 @@ export const api = {
     const items = [...first.items];
     const articleIds = new Set(items.map(article => article.id));
     if (articleIds.size !== items.length) throw new ProtocolError('Duplicate articles in public search index');
-    for (let page = 2; page <= first.pages; page++) {
-      const next = await indexPage(page, first.generation, signal);
-      if (next.pages !== first.pages || next.items.length === 0)
-        throw new ProtocolError('Public search index pages changed');
-      for (const article of next.items) {
-        if (articleIds.has(article.id)) throw new ProtocolError('Duplicate articles in public search index');
-        articleIds.add(article.id);
-        items.push(article);
+    if (first.pages > 1) {
+      // Bounded 4-way concurrent fetch of pages 2..N while preserving exact page order and deduplication.
+      const fetchCtrl = new AbortController();
+      const fetchSignal = signal ? AbortSignal.any([signal, fetchCtrl.signal]) : fetchCtrl.signal;
+      const inflight = new Map<number, Promise<Awaited<ReturnType<typeof indexPage>>>>();
+      const concurrency = 4;
+      let nextToFetch = 2;
+      const schedule = () => {
+        while (nextToFetch <= first.pages && inflight.size < concurrency) {
+          const p = nextToFetch++;
+          const req = indexPage(p, first.generation, fetchSignal);
+          req.catch(() => {});
+          inflight.set(p, req);
+        }
+      };
+      try {
+        schedule();
+        for (let page = 2; page <= first.pages; page++) {
+          const req = inflight.get(page) ?? indexPage(page, first.generation, fetchSignal);
+          inflight.delete(page);
+          const next = await req;
+          schedule();
+          if (next.pages !== first.pages || next.items.length === 0)
+            throw new ProtocolError('Public search index pages changed');
+          for (const article of next.items) {
+            if (articleIds.has(article.id)) throw new ProtocolError('Duplicate articles in public search index');
+            articleIds.add(article.id);
+            items.push(article);
+          }
+        }
+      } finally {
+        fetchCtrl.abort();
       }
     }
     return { items, total: items.length, generation: first.generation };

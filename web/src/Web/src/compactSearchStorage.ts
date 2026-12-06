@@ -97,16 +97,24 @@ export const compactSearchStorage: CompactSearchStorage = {
       const clearAndEmpty = async () => { await clearDatabase(db).catch(() => {}); return undefined }
       if (!state) return rawPresent ? clearAndEmpty() : undefined
       let total = 0
-      const pages: Uint8Array[] = []
       for (let i = 0; i < state.pageCount; i++) {
-        signal?.throwIfAborted()
         const buffer = buffers[i]
         if (!buffer || !corpusDb.validPageLength(buffer.byteLength)) return clearAndEmpty()
         total += buffer.byteLength
-        if (await corpusDb.sha256Hex(buffer) !== state.digests[i]) return clearAndEmpty()
-        pages.push(new Uint8Array(buffer))
       }
-      return total === state.totalBytes ? { generation: state.generation, pages } : clearAndEmpty()
+      if (total !== state.totalBytes) return clearAndEmpty()
+      signal?.throwIfAborted()
+      // Verify all stored compact page SHA-256 digests concurrently across WebCrypto workers!
+      const actualDigests = await Promise.all(
+        Array.from({ length: state.pageCount }, (_, i) => corpusDb.sha256Hex(buffers[i])),
+      )
+      signal?.throwIfAborted()
+      const pages: Uint8Array[] = new Array(state.pageCount)
+      for (let i = 0; i < state.pageCount; i++) {
+        if (actualDigests[i] !== state.digests[i]) return clearAndEmpty()
+        pages[i] = new Uint8Array(buffers[i])
+      }
+      return { generation: state.generation, pages }
     })
   },
 
@@ -114,16 +122,16 @@ export const compactSearchStorage: CompactSearchStorage = {
     if (!canUseCompactSearchStorage() || !corpusDb.validGeneration(corpus.generation)) return
     const pageCount = corpus.pages.length
     if (pageCount < 1 || pageCount > WireLimits.SearchCorpusMaxPages) return
-    const buffers: ArrayBuffer[] = [], digests: string[] = []
+    const buffers: ArrayBuffer[] = []
     let totalBytes = 0
     for (const page of corpus.pages) {
       signal?.throwIfAborted()
       if (!corpusDb.validPageLength(page.byteLength)) return
       if ((totalBytes += page.byteLength) > WireLimits.SearchCorpusTotalBytes) return
-      const buffer = corpusDb.exactPageBuffer(page)
-      buffers.push(buffer)
-      digests.push(await corpusDb.sha256Hex(buffer))
+      buffers.push(corpusDb.exactPageBuffer(page))
     }
+    const digests = await Promise.all(buffers.map(buffer => corpusDb.sha256Hex(buffer)))
+    signal?.throwIfAborted()
     const state: CompactState = { generation: corpus.generation, pageCount, totalBytes, digests, status: 'sealed' }
     await withLock(signal, db => writeSealed(db, state, buffers))
   },

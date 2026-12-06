@@ -1,13 +1,14 @@
 import { encodeFrame, ProtocolError } from './aeds.ts';
+import { strictUtf8ByteLength } from './binary.ts';
 import { proveAndSubmitAdminPow } from './admin-step-up.ts';
-import { decodeUtf8 } from './binary.ts';
 import { request } from './client.ts';
 import { decodeSitePage, sitePages, type SitePageSlug } from './site-pages.ts';
 import { decodeAdminSitePageRevision, decodeAdminSitePages, encodeAdminSitePagePublish,
   FrameType, WireHeaders, WireLimits, WireRoutes, type AdminSitePagePublish } from './wire.generated.ts';
 
 const slugs = ['about', 'privacy', 'guidelines', 'copyright'] as const;
-const encoder = new TextEncoder();
+
+export const sitePageUtf8ByteLength = strictUtf8ByteLength;
 
 export function readAdminSitePages(signal: AbortSignal) {
   return request(WireRoutes.AdminSitePages, FrameType.AdminSitePages, (payload, headers) => {
@@ -30,9 +31,9 @@ export function readSitePageRevision(slug: SitePageSlug, signal: AbortSignal) {
 }
 
 export function validPageMarkdown(markdown: string): boolean {
-  if (markdown.length > WireLimits.PageContentChars || markdown.includes('\0')) return false;
-  const bytes = encoder.encode(markdown);
-  return bytes.length <= WireLimits.PageContentBytes && decodeUtf8(bytes) === markdown;
+  if (markdown.length > WireLimits.PageContentChars) return false;
+  const bytes = sitePageUtf8ByteLength(markdown);
+  return bytes >= 0 && bytes <= WireLimits.PageContentBytes;
 }
 
 export function publishAdminSitePage(intent: AdminSitePagePublish, signal: AbortSignal): Promise<void> {

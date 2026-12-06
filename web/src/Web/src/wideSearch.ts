@@ -125,9 +125,11 @@ async function readResults(manifest: WideSearchManifest, positions: Uint32Array,
     selection.push({ row: position % rowsPerSlot, result })
     needed.set(ordinal, selection)
   }
-  for (const [ordinal, selection] of needed) {
-    const bytes = await read(manifest.pages[ordinal])
-    const decoded = decodeCorpusDocuments(bytes, selection.map(entry => entry.row))
+  const entries = [...needed.entries()]
+  const loadedPages = await Promise.all(entries.map(([ordinal]) => read(manifest.pages[ordinal])))
+  for (let p = 0; p < entries.length; p++) {
+    const [, selection] = entries[p]
+    const decoded = decodeCorpusDocuments(loadedPages[p], selection.map(entry => entry.row))
     for (let i = 0; i < selection.length; i++) items[selection[i].result] = decoded[i]
   }
   return encodeLocalSearchResult(items, positions.length)
@@ -137,10 +139,18 @@ export function createWideSearch() {
   let preferred = false
   let retained: CachedCorpus | undefined
   let ranking: CachedRanking | undefined
+  // Retain up to 32 MiB of already-verified pages across consecutive searches of the same
+  // generation+digest+owner (strictly consulted only after live verifyWideSearchGeneration succeeds!).
+  let retainedVerified: {
+    corpus: CachedCorpus
+    pages: Map<number, Uint8Array<ArrayBuffer>>
+    bytes: number
+  } | undefined
 
   async function forget(storage: WideSearchStorage, corpus: CachedCorpus) {
     if (sameOwner(retained, corpus)) retained = undefined
     if (sameOwner(ranking?.corpus, corpus)) ranking = undefined
+    if (sameOwner(retainedVerified?.corpus, corpus)) retainedVerified = undefined
     await storage.discard(corpus)
   }
 
@@ -149,6 +159,7 @@ export function createWideSearch() {
     if (!corpus || !sameIdentity(corpus.manifest, identity)) return
     retained = undefined
     ranking = undefined
+    retainedVerified = undefined
     await discardOwned(corpus)
   }
 
@@ -218,8 +229,12 @@ export function createWideSearch() {
       const owner = existing ?? await storage.begin(manifest, windows.length)
       const corpus: CachedCorpus = { manifest, ...owner }
       let sealed = existing !== undefined
-      const verifiedPages = new Map<number, Uint8Array<ArrayBuffer>>()
-      let verifiedCacheBytes = 0
+      const reuseVerified = sealed && retainedVerified !== undefined &&
+        sameOwner(retainedVerified.corpus, corpus) &&
+        sameIdentity(retainedVerified.corpus.manifest, manifest)
+      const verifiedPages = reuseVerified ? retainedVerified!.pages : new Map<number, Uint8Array<ArrayBuffer>>()
+      let verifiedCacheBytes = reuseVerified ? retainedVerified!.bytes : 0
+      if (!reuseVerified) retainedVerified = undefined
       const rememberVerifiedPage = (pageNumber: number, bytes: Uint8Array<ArrayBuffer>) => {
         if (verifiedPages.has(pageNumber) || verifiedCacheBytes + bytes.byteLength > maxVerifiedPageCacheBytes) return
         // A page retained on its own needs a page-sized buffer.
@@ -298,15 +313,27 @@ export function createWideSearch() {
               missing.length === window.parts.length && backingBytes === window.length &&
               verifiedCacheBytes + backingBytes <= maxVerifiedPageCacheBytes &&
               loaded.every(bytes => bytes.buffer === backing)
-            let offset = 0
-            for (const part of window.parts) {
+            if (missing.length > 1) {
+              // Verify all loaded pages in this window concurrently across WebCrypto SHA-256 workers!
+              await Promise.all(missing.map((part, idx) => verifyStoredPage(part, loaded[idx], !retainWindow)))
               check(scoring)
-              let bytes = verifiedPages.get(part.number)
-              if (!bytes) {
-                bytes = await verifyStoredPage(part, loaded[offset], !retainWindow)
-                offset++
+              let offset = 0
+              for (const part of window.parts) {
+                check(scoring)
+                const bytes = verifiedPages.get(part.number) ?? loaded[offset++]
+                visit(bytes, part)
               }
-              visit(bytes, part)
+            } else {
+              let offset = 0
+              for (const part of window.parts) {
+                check(scoring)
+                let bytes = verifiedPages.get(part.number)
+                if (!bytes) {
+                  bytes = await verifyStoredPage(part, loaded[offset], !retainWindow)
+                  offset++
+                }
+                visit(bytes, part)
+              }
             }
             if (retainWindow) {
               // All pages in this backing buffer have now passed their digest checks.
@@ -323,6 +350,9 @@ export function createWideSearch() {
         ranking = current
         const frame = await readResults(manifest, current.positions, page, size, read)
         check(scoring)
+        if (sealed && verifiedPages.size > 0) {
+          retainedVerified = { corpus, pages: verifiedPages, bytes: verifiedCacheBytes }
+        }
         const { generation, digest, pageCount } = manifest
         return { frame, identity: { generation, digest, pageCount } }
       } catch (error) {
