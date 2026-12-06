@@ -30,6 +30,9 @@ extern "C" std::int64_t fsus_safegcd_divsteps62_arm64(
     std::int64_t zeta, std::uint64_t f0, std::uint64_t g0, std::int64_t out_uvqr[4]) noexcept;
 extern "C" void fsus_p256_jac_dbl_n_arm64(std::uint64_t R[12], std::uint64_t count) noexcept;
 extern "C" void fsus_p256_jac_madd_arm64(std::uint64_t R[12], const std::uint64_t Q[8], int neg_y) noexcept;
+extern "C" void fsus_p256_shamir_loop_arm64(
+    std::uint64_t R[12], const std::int8_t* naf1, const std::int8_t* naf2,
+    std::int64_t top, const std::uint64_t* g_tbl, const std::uint64_t* q_aff) noexcept;
 extern "C" void fsus_p256_jac_madd_ct_arm64(std::uint64_t R[12], const std::uint64_t Q[8], std::uint64_t nz) noexcept;
 #endif
 
@@ -4246,6 +4249,68 @@ inline void u256_cmov(U256& dst, const U256& src, std::uint64_t cond) noexcept {
     return p256_add(a, a);
 }
 
+// Branchless a / 2 mod kP256P: (a & 1) ? ((a + P) >> 1) : (a >> 1)
+[[nodiscard]] inline U256 p256_halve(const U256& a) noexcept {
+#if defined(__aarch64__)
+    std::uint64_t r0 = a[0], r1 = a[1], r2 = a[2], r3 = a[3];
+    std::uint64_t m, t1, t3, c;
+    __asm__ (
+        "sbfx %[m],  %[r0], #0, #1\n\t"
+        "and  %[t1], %[p1], %[m]\n\t"
+        "and  %[t3], %[p3], %[m]\n\t"
+        "adds %[r0], %[r0], %[m]\n\t"
+        "adcs %[r1], %[r1], %[t1]\n\t"
+        "adcs %[r2], %[r2], xzr\n\t"
+        "adcs %[r3], %[r3], %[t3]\n\t"
+        "adc  %[c],  xzr,   xzr\n\t"
+        "extr %[r0], %[r1], %[r0], #1\n\t"
+        "extr %[r1], %[r2], %[r1], #1\n\t"
+        "extr %[r2], %[r3], %[r2], #1\n\t"
+        "extr %[r3], %[c],  %[r3], #1\n\t"
+        : [r0] "+&r" (r0), [r1] "+&r" (r1), [r2] "+&r" (r2), [r3] "+&r" (r3),
+          [m] "=&r" (m), [t1] "=&r" (t1), [t3] "=&r" (t3), [c] "=&r" (c)
+        : [p1] "r" (kP256P[1]), [p3] "r" (kP256P[3])
+        : "cc"
+    );
+    return {r0, r1, r2, r3};
+#elif defined(__x86_64__)
+    std::uint64_t r0 = a[0], r1 = a[1], r2 = a[2], r3 = a[3];
+    const std::uint64_t m = 0ULL - (r0 & 1ULL);
+    const std::uint64_t t1 = kP256P[1] & m;
+    const std::uint64_t t3 = kP256P[3] & m;
+    std::uint64_t c = 0;
+    __asm__ (
+        "addq  %[m],  %[r0]\n\t"
+        "adcq  %[t1], %[r1]\n\t"
+        "adcq  $0,    %[r2]\n\t"
+        "adcq  %[t3], %[r3]\n\t"
+        "adcq  $0,    %[c]\n\t"
+        "shrdq $1, %[r1], %[r0]\n\t"
+        "shrdq $1, %[r2], %[r1]\n\t"
+        "shrdq $1, %[r3], %[r2]\n\t"
+        "shrdq $1, %[c],  %[r3]\n\t"
+        : [r0] "+&r" (r0), [r1] "+&r" (r1), [r2] "+&r" (r2), [r3] "+&r" (r3), [c] "+&r" (c)
+        : [m] "r" (m), [t1] "r" (t1), [t3] "r" (t3)
+        : "cc"
+    );
+    return {r0, r1, r2, r3};
+#else
+    __extension__ using u128 = unsigned __int128;
+    const std::uint64_t m = 0ULL - (a[0] & 1ULL);
+    u128 s = u128(a[0]) + (kP256P[0] & m); const std::uint64_t r0 = static_cast<std::uint64_t>(s); s >>= 64;
+    s += u128(a[1]) + (kP256P[1] & m);     const std::uint64_t r1 = static_cast<std::uint64_t>(s); s >>= 64;
+    s += u128(a[2]);                       const std::uint64_t r2 = static_cast<std::uint64_t>(s); s >>= 64;
+    s += u128(a[3]) + (kP256P[3] & m);     const std::uint64_t r3 = static_cast<std::uint64_t>(s);
+    const std::uint64_t c = static_cast<std::uint64_t>(s >> 64);
+    return {
+        (r0 >> 1) | (r1 << 63),
+        (r1 >> 1) | (r2 << 63),
+        (r2 >> 1) | (r3 << 63),
+        (r3 >> 1) | (c << 63),
+    };
+#endif
+}
+
 [[nodiscard]] inline U256 p256_mont_reduce(
     std::uint64_t r0, std::uint64_t r1, std::uint64_t r2, std::uint64_t r3,
     std::uint64_t t4, std::uint64_t t5, std::uint64_t t6, std::uint64_t t7) noexcept {
@@ -5363,43 +5428,38 @@ static_assert(sizeof(P256Jac) == 96 && __builtin_offsetof(P256Jac, Y) == 32 && _
     return {X3, Y3, Z3};
 }
 
-// Fast Jacobian arithmetic (used for public-input ECDSA verification)
+// Fast Half-Z Jacobian doubling (4M + 4S for a = -3, ~50% fewer modular add/sub/dbl ops)
 [[nodiscard]] inline P256Jac p256_jac_dbl(const P256Jac& P) noexcept {
     if (u256_is_zero(P.Z) || u256_is_zero(P.Y)) return P256Jac::infinity();
     const U256 delta = p256_mont_sqr(P.Z);
     const U256 gamma = p256_mont_sqr(P.Y);
-    const U256 beta = p256_mont_mul(P.X, gamma);
-    U256 alpha = p256_mont_mul(p256_sub(P.X, delta), p256_add(P.X, delta));
-    alpha = p256_add(p256_dbl(alpha), alpha); // 3 * (X - Z^2) * (X + Z^2)
-    const U256 beta4 = p256_dbl(p256_dbl(beta));
-    const U256 beta8 = p256_dbl(beta4);
-    const U256 X3 = p256_sub(p256_mont_sqr(alpha), beta8);
-    const U256 Z3 = p256_sub(p256_sub(p256_mont_sqr(p256_add(P.Y, P.Z)), gamma), delta);
-    const U256 g2 = p256_mont_sqr(gamma);
-    const U256 g2_8 = p256_dbl(p256_dbl(p256_dbl(g2)));
-    const U256 Y3 = p256_sub(p256_mont_mul(alpha, p256_sub(beta4, X3)), g2_8);
+    const U256 s = p256_mont_mul(P.X, gamma);
+    const U256 t = p256_mont_mul(p256_sub(P.X, delta), p256_add(P.X, delta));
+    const U256 m = p256_add(t, p256_halve(t)); // (3/2) * (X - Z^2) * (X + Z^2)
+    const U256 X3 = p256_sub(p256_mont_sqr(m), p256_dbl(s));
+    const U256 Z3 = p256_mont_mul(P.Y, P.Z);
+    const U256 Y3 = p256_sub(p256_mont_mul(m, p256_sub(s, X3)), p256_mont_sqr(gamma));
     return {X3, Y3, Z3};
 }
 
+// Fast 8M + 3S Jacobian mixed addition (madd-2004-hmv; eliminates 4 DBLs & (Z+h)^2)
 [[maybe_unused]] [[nodiscard]] inline P256Jac p256_jac_madd(const P256Jac& P, const P256Affine& Q) noexcept {
     if (u256_is_zero(P.Z)) return {Q.x, Q.y, kP256OneMont};
     const U256 z1z1 = p256_mont_sqr(P.Z);
     const U256 u2 = p256_mont_mul(Q.x, z1z1);
     const U256 s2 = p256_mont_mul(Q.y, p256_mont_mul(P.Z, z1z1));
     const U256 h = p256_sub(u2, P.X);
-    const U256 diff_y = p256_sub(s2, P.Y);
+    const U256 r = p256_sub(s2, P.Y);
     if (u256_is_zero(h)) {
-        if (u256_is_zero(diff_y)) return p256_jac_dbl(P);
+        if (u256_is_zero(r)) return p256_jac_dbl(P);
         return P256Jac::infinity();
     }
-    const U256 r = p256_dbl(diff_y);
     const U256 hh = p256_mont_sqr(h);
-    const U256 i = p256_dbl(p256_dbl(hh));
-    const U256 j = p256_mont_mul(h, i);
-    const U256 v = p256_mont_mul(P.X, i);
-    const U256 X3 = p256_sub(p256_sub(p256_mont_sqr(r), j), p256_dbl(v));
-    const U256 Y3 = p256_sub(p256_mont_mul(r, p256_sub(v, X3)), p256_dbl(p256_mont_mul(P.Y, j)));
-    const U256 Z3 = p256_sub(p256_sub(p256_mont_sqr(p256_add(P.Z, h)), z1z1), hh);
+    const U256 hhh = p256_mont_mul(h, hh);
+    const U256 v = p256_mont_mul(P.X, hh);
+    const U256 X3 = p256_sub(p256_sub(p256_mont_sqr(r), hhh), p256_dbl(v));
+    const U256 Y3 = p256_sub(p256_mont_mul(r, p256_sub(v, X3)), p256_mont_mul(P.Y, hhh));
+    const U256 Z3 = p256_mont_mul(P.Z, h);
     return {X3, Y3, Z3};
 }
 
@@ -5735,36 +5795,63 @@ struct P256JacPre {
     return {X3, Y3, Z3};
 }
 
-// Public-input Shamir w=7(G) / w=5(Q) wNAF double scalar multiplication u1*G + u2*Q in Jacobian coordinates.
-// Batch-normalizes odd multiples [3,5,7,9,11,13,15]*Q to AFFINE via 1 vartime Binary GCD inversion so EVERY Q-addition
-// uses 7M+4S mixed addition (instead of 10M+4S Jacobian addition)!
+// Public-input Shamir w=8(G) / w=5(Q) wNAF double scalar multiplication u1*G + u2*Q in Jacobian coordinates.
+// Uses Meloni Co-Z odd-multiples generation [3,5,7,9,11,13,15]*Q (6M+2S per step vs 10M+4S Jacobian add!)
+// with single-chain SafeGCD affine normalization, then runs the entire Shamir loop inside one ARM64 ASM frame.
 [[nodiscard]] inline P256Jac p256_shamir_mul_vartime(const U256& u1, const U256& u2, const P256Affine& Q) noexcept {
     const auto& tbl = P256BaseTable::instance();
-    std::array<P256Jac, 8> q_jac{};
-    q_jac[0] = {Q.x, Q.y, kP256OneMont};
-    const P256Jac q2 = p256_jac_dbl(q_jac[0]);
-    const U256 q2_z2 = p256_mont_sqr(q2.Z);
-    const P256JacPre q2_pre{q2.X, q2.Y, q2.Z, q2_z2, p256_mont_mul(q2.Z, q2_z2)};
-    bool all_nz = !u256_is_zero(q2.Z);
-    for (std::size_t j = 1; j < 8; ++j) {
-        q_jac[j] = p256_jac_add_pre(q_jac[j - 1], q2_pre, false);
-        if (u256_is_zero(q_jac[j].Z)) all_nz = false;
-    }
-
     std::array<P256Affine, 8> q_aff{};
     q_aff[0] = Q;
+    bool all_nz = !u256_is_zero(Q.y);
+
     if (all_nz) [[likely]] {
-        // Montgomery batch inversion on q_jac[1..7].Z using fast public-input SafeGCD (direct Mont output!)
-        std::array<U256, 7> pref{};
-        pref[0] = q_jac[1].Z;
-        for (std::size_t i = 1; i < 7; ++i) pref[i] = p256_mont_mul(pref[i - 1], q_jac[i + 1].Z);
-        U256 inv_all = u256_inv_mod_safegcd_vartime(pref[6], kS62P256P, kInv62P256P, kP256R2Mont);
-        for (std::size_t i = 7; i-- > 0;) {
-            const U256 zi = (i == 0) ? inv_all : p256_mont_mul(inv_all, pref[i - 1]);
-            inv_all = p256_mont_mul(inv_all, q_jac[i + 1].Z);
-            const U256 zi2 = p256_mont_sqr(zi);
-            const U256 zi3 = p256_mont_mul(zi2, zi);
-            q_aff[i + 1] = {p256_mont_mul(q_jac[i + 1].X, zi2), p256_mont_mul(q_jac[i + 1].Y, zi3)};
+        // Step 0: Half-Z 2*Q with Z_0 = Q.y (3M + 3S) + free Co-Z lift of Q = (s, gamma^2, Q.y)!
+        const U256 gamma = p256_mont_sqr(Q.y);
+        const U256 g2 = p256_mont_sqr(gamma);
+        const U256 s = p256_mont_mul(Q.x, gamma);
+        const U256 t = p256_mont_mul(p256_sub(Q.x, kP256OneMont), p256_add(Q.x, kP256OneMont));
+        const U256 m = p256_add(t, p256_halve(t));
+        U256 dx = p256_sub(p256_mont_sqr(m), p256_dbl(s));
+        U256 dy = p256_sub(p256_mont_mul(m, p256_sub(s, dx)), g2);
+        U256 px = s;
+        U256 py = g2;
+        U256 z_acc = Q.y;
+
+        std::array<U256, 8> qx{}, qy{}, h_chain{};
+        for (std::size_t j = 1; j < 8; ++j) {
+            const U256 h = p256_sub(dx, px);
+            if (u256_is_zero(h)) [[unlikely]] {
+                all_nz = false;
+                break;
+            }
+            h_chain[j] = h;
+            z_acc = p256_mont_mul(z_acc, h);
+            const U256 hh = p256_mont_sqr(h);
+            const U256 w1 = p256_mont_mul(px, hh);
+            const U256 w2 = p256_mont_mul(dx, hh);
+            const U256 hhh = p256_sub(w2, w1); // h^3 with zero extra mul!
+            const U256 r = p256_sub(dy, py);
+            const U256 a1 = p256_mont_mul(py, hhh);
+            const U256 nx = p256_sub(p256_sub(p256_mont_sqr(r), w1), w2);
+            const U256 ny = p256_sub(p256_mont_mul(r, p256_sub(w1, nx)), a1);
+            qx[j] = nx;
+            qy[j] = ny;
+            px = nx;
+            py = ny;
+            if (j < 7) {
+                dx = w2;
+                dy = p256_mont_mul(dy, hhh);
+            }
+        }
+        if (all_nz) [[likely]] {
+            // Single SafeGCD inversion of Z_7 = Q.y * h_1 * ... * h_7, then walk backwards multiplying by h_j!
+            U256 inv = u256_inv_mod_safegcd_vartime(z_acc, kS62P256P, kInv62P256P, kP256R2Mont);
+            for (std::size_t j = 7; j >= 1; --j) {
+                const U256 inv2 = p256_mont_sqr(inv);
+                const U256 inv3 = p256_mont_mul(inv2, inv);
+                q_aff[j] = {p256_mont_mul(qx[j], inv2), p256_mont_mul(qy[j], inv3)};
+                if (j > 1) inv = p256_mont_mul(inv, h_chain[j]);
+            }
         }
     }
 
@@ -5776,52 +5863,55 @@ struct P256JacPre {
     while (top >= 0 && naf1[static_cast<std::size_t>(top)] == 0 && naf2[static_cast<std::size_t>(top)] == 0) --top;
 
     P256Jac R = P256Jac::infinity();
-    std::uint64_t pending_dbl = 0;
-    auto flush_dbl = [&]() noexcept {
-        if (pending_dbl > 0) {
+    if (all_nz) [[likely]] {
 #if defined(__aarch64__)
-            fsus_p256_jac_dbl_n_arm64(R.X.data(), pending_dbl);
+        fsus_p256_shamir_loop_arm64(
+            R.X.data(), naf1.data(), naf2.data(), static_cast<std::int64_t>(top),
+            tbl.wnaf_g[0].x.data(), q_aff[0].x.data());
+        return R;
 #else
-            for (std::uint64_t k = 0; k < pending_dbl; ++k) R = p256_jac_dbl(R);
-#endif
-            pending_dbl = 0;
+        for (int i = top; i >= 0; --i) {
+            if (i < top) R = p256_jac_dbl(R);
+            const int d1 = naf1[static_cast<std::size_t>(i)];
+            const int d2 = naf2[static_cast<std::size_t>(i)];
+            if (d1 != 0) {
+                P256Affine tmp = tbl.wnaf_g[static_cast<std::size_t>((d1 > 0 ? d1 : -d1) >> 1)];
+                if (d1 < 0) tmp.y = p256_neg(tmp.y);
+                R = p256_jac_madd(R, tmp);
+            }
+            if (d2 != 0) {
+                P256Affine tmp = q_aff[static_cast<std::size_t>((d2 > 0 ? d2 : -d2) >> 1)];
+                if (d2 < 0) tmp.y = p256_neg(tmp.y);
+                R = p256_jac_madd(R, tmp);
+            }
         }
-    };
+        return R;
+#endif
+    }
+
+    // Defensive fallback if Q ever has degenerate small-order multiples (impossible for valid P-256 curve points)
+    std::array<P256Jac, 8> q_jac{};
+    q_jac[0] = {Q.x, Q.y, kP256OneMont};
+    const P256Jac q2 = p256_jac_dbl(q_jac[0]);
+    const U256 q2_z2 = p256_mont_sqr(q2.Z);
+    const P256JacPre q2_pre{q2.X, q2.Y, q2.Z, q2_z2, p256_mont_mul(q2.Z, q2_z2)};
+    for (std::size_t j = 1; j < 8; ++j) q_jac[j] = p256_jac_add_pre(q_jac[j - 1], q2_pre, false);
     for (int i = top; i >= 0; --i) {
-        if (!u256_is_zero(R.Z)) ++pending_dbl;
+        if (!u256_is_zero(R.Z)) R = p256_jac_dbl(R);
         const int d1 = naf1[static_cast<std::size_t>(i)];
         const int d2 = naf2[static_cast<std::size_t>(i)];
-        if (d1 == 0 && d2 == 0) continue;
-        flush_dbl();
         if (d1 != 0) {
-            const P256Affine& pt = tbl.wnaf_g[static_cast<std::size_t>((d1 > 0 ? d1 : -d1) >> 1)];
-#if defined(__aarch64__)
-            fsus_p256_jac_madd_arm64(R.X.data(), pt.x.data(), d1 < 0 ? 1 : 0);
-#else
-            P256Affine tmp = pt;
+            P256Affine tmp = tbl.wnaf_g[static_cast<std::size_t>((d1 > 0 ? d1 : -d1) >> 1)];
             if (d1 < 0) tmp.y = p256_neg(tmp.y);
             R = p256_jac_madd(R, tmp);
-#endif
         }
         if (d2 != 0) {
             const std::size_t idx = static_cast<std::size_t>((d2 > 0 ? d2 : -d2) >> 1);
-            if (all_nz || idx == 0) [[likely]] {
-                const P256Affine& pt = q_aff[idx];
-#if defined(__aarch64__)
-                fsus_p256_jac_madd_arm64(R.X.data(), pt.x.data(), d2 < 0 ? 1 : 0);
-#else
-                P256Affine tmp = pt;
-                if (d2 < 0) tmp.y = p256_neg(tmp.y);
-                R = p256_jac_madd(R, tmp);
-#endif
-            } else {
-                const U256 z2 = p256_mont_sqr(q_jac[idx].Z);
-                const P256JacPre pre{q_jac[idx].X, q_jac[idx].Y, q_jac[idx].Z, z2, p256_mont_mul(q_jac[idx].Z, z2)};
-                R = p256_jac_add_pre(R, pre, d2 < 0);
-            }
+            const U256 z2 = p256_mont_sqr(q_jac[idx].Z);
+            const P256JacPre pre{q_jac[idx].X, q_jac[idx].Y, q_jac[idx].Z, z2, p256_mont_mul(q_jac[idx].Z, z2)};
+            R = p256_jac_add_pre(R, pre, d2 < 0);
         }
     }
-    flush_dbl();
     return R;
 }
 
@@ -5834,16 +5924,18 @@ struct P256JacPre {
                           p256_from_mont(p256_mont_mul(P.Y, z_inv3)));
 }
 
-[[nodiscard]] inline bool p256_is_on_curve_u256(const U256& x, const U256& y) noexcept {
-    if (u256_cmp(x, kP256P) >= 0 || u256_cmp(y, kP256P) >= 0) return false;
-    const U256 xm = p256_to_mont(x);
-    const U256 ym = p256_to_mont(y);
+[[nodiscard]] inline bool p256_is_on_curve_mont(const U256& xm, const U256& ym) noexcept {
     const U256 lhs = p256_mont_sqr(ym);
     const U256 x2 = p256_mont_sqr(xm);
     const U256 x3 = p256_mont_mul(x2, xm);
     const U256 three_x = p256_add(p256_dbl(xm), xm);
     const U256 rhs = p256_add(p256_sub(x3, three_x), kP256BMont);
     return lhs == rhs;
+}
+
+[[nodiscard]] inline bool p256_is_on_curve_u256(const U256& x, const U256& y) noexcept {
+    if (u256_cmp(x, kP256P) >= 0 || u256_cmp(y, kP256P) >= 0) return false;
+    return p256_is_on_curve_mont(p256_to_mont(x), p256_to_mont(y));
 }
 
 [[nodiscard]] inline bool p256_is_on_curve_be(
@@ -6109,7 +6201,9 @@ bool p256_verify_p1363(
     if (uncompressed_public[0] != 0x04) return false;
     const U256 qx = u256_from_be(std::span<const std::uint8_t, 32>(uncompressed_public.data() + 1, 32));
     const U256 qy = u256_from_be(std::span<const std::uint8_t, 32>(uncompressed_public.data() + 33, 32));
-    if (!p256_is_on_curve_u256(qx, qy)) return false;
+    if (u256_cmp(qx, kP256P) >= 0 || u256_cmp(qy, kP256P) >= 0) return false;
+    const P256Affine Q{p256_to_mont(qx), p256_to_mont(qy)};
+    if (!p256_is_on_curve_mont(Q.x, Q.y)) return false;
 
     const U256 r = u256_from_be(std::span<const std::uint8_t, 32>(sig_r_s.data(), 32));
     const U256 s = u256_from_be(std::span<const std::uint8_t, 32>(sig_r_s.data() + 32, 32));
@@ -6123,13 +6217,13 @@ bool p256_verify_p1363(
     const U256 u1 = p256_n_mul(z, w_m);
     const U256 u2 = p256_n_mul(r, w_m);
 
-    const P256Affine Q{p256_to_mont(qx), p256_to_mont(qy)};
     const P256Jac R = p256_shamir_mul_vartime(u1, u2, Q);
     if (u256_is_zero(R.Z)) return false;
 
-    // Zero-inversion Jacobian verification: X == r * Z^2 (mod p), or if r + n < p, X == (r + n) * Z^2 (mod p)
+    // Zero-inversion Jacobian verification: X*R^-1 == r * (Z^2 * R) * R^-1 (saves p256_to_mont(r)!)
     const U256 z2 = p256_mont_sqr(R.Z);
-    if (R.X == p256_mont_mul(p256_to_mont(r), z2)) return true;
+    const U256 rx_norm = p256_from_mont(R.X);
+    if (rx_norm == p256_mont_mul(r, z2)) return true;
 
     __extension__ using u128 = unsigned __int128;
     u128 sum = u128(r[0]) + kP256N[0];
@@ -6142,7 +6236,7 @@ bool p256_verify_p1363(
     const std::uint64_t rn3 = static_cast<std::uint64_t>(sum);
     if ((sum >> 64) == 0) {
         const U256 rn{rn0, rn1, rn2, rn3};
-        if (u256_cmp(rn, kP256P) < 0 && R.X == p256_mont_mul(p256_to_mont(rn), z2)) return true;
+        if (u256_cmp(rn, kP256P) < 0 && rx_norm == p256_mont_mul(rn, z2)) return true;
     }
     return false;
 }
