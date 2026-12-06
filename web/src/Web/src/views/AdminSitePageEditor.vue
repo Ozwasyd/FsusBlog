@@ -3,12 +3,12 @@ import type { HTMLAttributes, InputHTMLAttributes } from 'vue'
 import '@ozwasyd/fsusui/styles/markdown.css'
 import { FsusMarkdownRenderer } from '@ozwasyd/fsusui/markdown'
 import { siteLocale, t, type MessageKey } from '../siteLocale'
-import { computed, onMounted, onScopeDispose, ref, shallowRef } from 'vue'
+import { computed, onMounted, onScopeDispose, ref, shallowRef, watch } from 'vue'
 import {
   FsusAlert, FsusButton, FsusCheckbox, FsusFormSection, FsusInlineActions, FsusInput, FsusRadioButton, FsusRadioGroup, FsusSkeleton, FsusTag,
 } from '@ozwasyd/fsusui'
 import { ApiError } from '../../../Contracts/aeds'
-import { publishAdminSitePage, readSitePageRevision, validPageMarkdown } from '../../../Contracts/admin-site-pages'
+import { publishAdminSitePage, readSitePageRevision, sitePageUtf8ByteLength } from '../../../Contracts/admin-site-pages'
 import type { SitePageSlug } from '../../../Contracts/site-pages'
 import { WireLimits } from '../../../Contracts/wire.generated'
 import { useMediaQuery } from '../delayedBusy'
@@ -31,12 +31,13 @@ const emit = defineEmits<{
 }>()
 
 const nativeMarkdown = Boolean(import.meta.env.FSUS_MARKDOWN_NATIVE)
-const utf8 = new TextEncoder()
 const lifetime = new AbortController()
 const signal = AbortSignal.any([lifetime.signal, props.sessionSignal])
 
 const page = shallowRef<Awaited<ReturnType<typeof readSitePageRevision>>>()
 const markdown = ref('')
+const previewMarkdown = ref('')
+let previewTimer: ReturnType<typeof setTimeout> | undefined
 const confirmed = ref(false)
 const busy = ref(false)
 const stale = ref(false)
@@ -47,10 +48,36 @@ const narrowViewport = useMediaQuery('(max-width: 860px)')
 const selectedMode = ref<ViewMode>(narrowViewport.value ? 'edit' : 'split')
 const effectiveMode = computed<ViewMode>(() => (narrowViewport.value && selectedMode.value === 'split' ? 'edit' : selectedMode.value))
 
-const byteLength = computed(() => utf8.encode(markdown.value).length)
-const valid = computed(() => validPageMarkdown(markdown.value))
+// Single-pass zero-allocation UTF-8 byte counter (eliminates 2x full TextEncoder + TextDecoder per keystroke!)
+const strictByteLength = computed(() => sitePageUtf8ByteLength(markdown.value))
+const byteLength = computed(() => strictByteLength.value >= 0 ? strictByteLength.value : markdown.value.length)
+const valid = computed(() =>
+  markdown.value.length <= WireLimits.PageContentChars &&
+  strictByteLength.value >= 0 &&
+  strictByteLength.value <= WireLimits.PageContentBytes)
 const dirty = computed(() => Boolean(page.value) && markdown.value !== page.value!.markdown)
 const canPublish = computed(() => Boolean(page.value) && !busy.value && !stale.value && valid.value && dirty.value && confirmed.value)
+
+function syncPreviewNow() {
+  if (previewTimer !== undefined) {
+    clearTimeout(previewTimer)
+    previewTimer = undefined
+  }
+  previewMarkdown.value = markdown.value
+}
+
+watch(markdown, value => {
+  if (effectiveMode.value === 'edit') return
+  if (previewTimer !== undefined) clearTimeout(previewTimer)
+  previewTimer = setTimeout(() => {
+    previewTimer = undefined
+    previewMarkdown.value = value
+  }, 150)
+})
+
+watch(effectiveMode, mode => {
+  if (mode !== 'edit') syncPreviewNow()
+})
 
 const revisionTagType = computed(() => (page.value && page.value.revision> 0n ? 'success' : 'info'))
 const revisionLabel = computed(() => {
@@ -95,6 +122,7 @@ const starterTemplates: Record<'zh-CN' | 'en', Record<SitePageSlug, string>> = {
 function insertStarterTemplate() {
   const locale = siteLocale.value === 'en' ? 'en' : 'zh-CN'
   markdown.value = starterTemplates[locale][props.slug]
+  syncPreviewNow()
   confirmed.value = false
   updated.value = false
 }
@@ -102,6 +130,7 @@ function insertStarterTemplate() {
 function discardChanges() {
   if (!page.value) return
   markdown.value = page.value.markdown
+  syncPreviewNow()
   confirmed.value = false
   error.value = ''
 }
@@ -116,6 +145,7 @@ async function load() {
     if (signal.aborted) return
     page.value = revision
     markdown.value = revision.markdown
+    syncPreviewNow()
     stale.value = false
     updated.value = false
   })
@@ -136,6 +166,7 @@ async function publish() {
     if (signal.aborted) return
     page.value = next
     markdown.value = next.markdown
+    syncPreviewNow()
     stale.value = false
   })
 }
@@ -166,7 +197,10 @@ async function run(action: () => Promise<void>) {
 }
 
 onMounted(() => { void load() })
-onScopeDispose(() => lifetime.abort())
+onScopeDispose(() => {
+  if (previewTimer !== undefined) clearTimeout(previewTimer)
+  lifetime.abort()
+})
 </script>
 
 <template>
@@ -206,9 +240,9 @@ onScopeDispose(() => lifetime.abort())
           <div v-if="effectiveMode !== 'edit'" class="site-page-pane">
             <span class="site-page-pane-label">{{ t('admin.sitePages.previewLabel') }}</span>
             <div class="site-page-preview-surface blog-markdown">
-              <p v-if="markdown.trim().length === 0" class="site-page-preview-empty">{{ t('admin.sitePages.previewEmpty') }}</p>
-              <FsusMarkdownRenderer v-else-if="nativeMarkdown" :content="markdown" mode="preview" />
-              <pre v-else class="site-page-preview-fallback">{{ markdown }}</pre>
+              <p v-if="previewMarkdown.trim().length === 0" class="site-page-preview-empty">{{ t('admin.sitePages.previewEmpty') }}</p>
+              <FsusMarkdownRenderer v-else-if="nativeMarkdown" :content="previewMarkdown" mode="preview" />
+              <pre v-else class="site-page-preview-fallback">{{ previewMarkdown }}</pre>
             </div>
           </div>
         </div>

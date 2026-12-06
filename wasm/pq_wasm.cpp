@@ -1594,24 +1594,24 @@ inline v128_t rotr64x2(v128_t x, u32 r) noexcept {
     st[6] = wasm_i64x2_add(st[6], g); st[7] = wasm_i64x2_add(st[7], h);
 }
 
-// 4-way SIMD128 (2 independent v128_t chains) SHA-512 single-block PoW compression.
+// 4-way SIMD128 (2 independent v128_t chains) SHA-512 block compression.
 // Unrolled by 16 so every w[0..15] index is a compile-time constant (promoted to Wasm locals, zero dynamic indexing!).
-[[gnu::noinline]] void sha512_compress_x4_words_h0(
-    const v128_t base_st[8],
+// Supports both 1-block and 2-block PoW inputs without duplicating round logic.
+[[gnu::noinline]] void sha512_compress_x4_words_state(
+    v128_t st_a[8],
+    v128_t st_b[8],
     const v128_t wa_in[16],
-    const v128_t wb_in[16],
-    v128_t& out_h0_a,
-    v128_t& out_h0_b) noexcept {
+    const v128_t wb_in[16]) noexcept {
     v128_t wa[16];
     v128_t wb[16];
     for (int i = 0; i < 16; ++i) {
         wa[i] = wa_in[i];
         wb[i] = wb_in[i];
     }
-    v128_t a0 = base_st[0], b0 = base_st[1], c0 = base_st[2], d0 = base_st[3];
-    v128_t e0 = base_st[4], f0 = base_st[5], g0 = base_st[6], h0 = base_st[7];
-    v128_t a1 = base_st[0], b1 = base_st[1], c1 = base_st[2], d1 = base_st[3];
-    v128_t e1 = base_st[4], f1 = base_st[5], g1 = base_st[6], h1 = base_st[7];
+    v128_t a0 = st_a[0], b0 = st_a[1], c0 = st_a[2], d0 = st_a[3];
+    v128_t e0 = st_a[4], f0 = st_a[5], g0 = st_a[6], h0 = st_a[7];
+    v128_t a1 = st_b[0], b1 = st_b[1], c1 = st_b[2], d1 = st_b[3];
+    v128_t e1 = st_b[4], f1 = st_b[5], g1 = st_b[6], h1 = st_b[7];
 
 #define SHA512X4_STEP(A0, B0, C0, D0, E0, F0, G0, H0, A1, B1, C1, D1, E1, F1, G1, H1, K, WA, WB) \
     do {                                                                                           \
@@ -1689,8 +1689,14 @@ inline v128_t rotr64x2(v128_t x, u32 r) noexcept {
 #undef SHA512X4_MSG_UPD
 #undef SHA512X4_STEP
 
-    out_h0_a = wasm_i64x2_add(base_st[0], a0);
-    out_h0_b = wasm_i64x2_add(base_st[0], a1);
+    st_a[0] = wasm_i64x2_add(st_a[0], a0); st_a[1] = wasm_i64x2_add(st_a[1], b0);
+    st_a[2] = wasm_i64x2_add(st_a[2], c0); st_a[3] = wasm_i64x2_add(st_a[3], d0);
+    st_a[4] = wasm_i64x2_add(st_a[4], e0); st_a[5] = wasm_i64x2_add(st_a[5], f0);
+    st_a[6] = wasm_i64x2_add(st_a[6], g0); st_a[7] = wasm_i64x2_add(st_a[7], h0);
+    st_b[0] = wasm_i64x2_add(st_b[0], a1); st_b[1] = wasm_i64x2_add(st_b[1], b1);
+    st_b[2] = wasm_i64x2_add(st_b[2], c1); st_b[3] = wasm_i64x2_add(st_b[3], d1);
+    st_b[4] = wasm_i64x2_add(st_b[4], e1); st_b[5] = wasm_i64x2_add(st_b[5], f1);
+    st_b[6] = wasm_i64x2_add(st_b[6], g1); st_b[7] = wasm_i64x2_add(st_b[7], h1);
 }
 
 void sha384_compute(const u8* data, usize len, u8 out48[48]) noexcept {
@@ -2040,7 +2046,7 @@ i32 sha384_pow_batch(
         }
         u32 ones = cur % 10u; // Guaranteed in {0, 2, 4, 6, 8}
 
-        auto inc_tens_and_reload_1blk = [&](v128_t dst_w0[16]) noexcept {
+        auto inc_tens_and_reload = [&](v128_t dst_w0[16], v128_t dst_w1[16]) noexcept {
             blk[last_pos] = '0';
             for (i32 p = static_cast<i32>(last_pos) - 1; p >= static_cast<i32>(first_pos); --p) {
                 if (blk[p] < '9') {
@@ -2050,18 +2056,25 @@ i32 sha384_pow_batch(
                 blk[p] = '0';
             }
             for (u32 wi = first_w; wi <= last_w; ++wi) {
-                dst_w0[wi] = wasm_i64x2_splat(static_cast<i64>(read_u64_be(blk + wi * 8)));
+                const v128_t wv = wasm_i64x2_splat(static_cast<i64>(read_u64_be(blk + wi * 8)));
+                if (wi < 16u) dst_w0[wi] = wv;
+                else dst_w1[wi - 16u] = wv;
             }
-            dst_w0[last_w] = wasm_i64x2_add(dst_w0[last_w], delta_01);
+            if (last_w < 16u) {
+                dst_w0[last_w] = wasm_i64x2_add(dst_w0[last_w], delta_01);
+            } else {
+                dst_w1[last_w - 16u] = wasm_i64x2_add(dst_w1[last_w - 16u], delta_01);
+            }
         };
 
-        // 4-way (2x v128_t interleaved) single-block fast path: processes 20 nonces/iter
-        // (Pair A = [cur..cur+9], Pair B = [cur+10..cur+19]) while preserving exact lowest-nonce parity!
-        if (pad_blocks == 1u && seg_rem >= 20u) {
+        // 4-way (2x v128_t interleaved) fast path for BOTH 1-block and 2-block SHA-384 PoW inputs:
+        // processes 20 nonces/iter (Pair A = [cur..cur+9], Pair B = [cur+10..cur+19]) while preserving exact lowest-nonce parity!
+        if (seg_rem >= 20u) {
             while (seg_rem >= 2u && ones != 0u) {
                 v128_t stx2[8];
                 for (int s = 0; s < 8; ++s) stx2[s] = base_st_x2[s];
                 sha512_compress_x2_words(stx2, w0);
+                if (pad_blocks == 2u) sha512_compress_x2_words(stx2, w1);
                 const v128_t h0 = stx2[0];
                 if (__builtin_expect(wasm_v128_any_true(wasm_i64x2_eq(wasm_v128_and(h0, mask_v), zero_v)), 0)) {
                     const u64 lane0 = static_cast<u64>(wasm_i64x2_extract_lane(h0, 0));
@@ -2073,22 +2086,37 @@ i32 sha384_pow_batch(
                 seg_rem -= 2u;
                 if (ones < 8u) {
                     ones += 2u;
-                    w0[last_w] = wasm_i64x2_add(w0[last_w], delta_22);
+                    if (last_w < 16u) w0[last_w] = wasm_i64x2_add(w0[last_w], delta_22);
+                    else w1[last_w - 16u] = wasm_i64x2_add(w1[last_w - 16u], delta_22);
                 } else {
                     ones = 0u;
-                    if (seg_rem >= 2u) inc_tens_and_reload_1blk(w0);
+                    if (seg_rem >= 2u) inc_tens_and_reload(w0, w1);
                 }
             }
 
             if (seg_rem >= 20u) {
                 v128_t wb0[16];
+                v128_t wb1[16];
                 for (int i = 0; i < 16; ++i) wb0[i] = w0[i];
+                if (pad_blocks == 2u) {
+                    for (int i = 0; i < 16; ++i) wb1[i] = w1[i];
+                }
 
                 while (seg_rem >= 20u) {
-                    inc_tens_and_reload_1blk(wb0);
+                    inc_tens_and_reload(wb0, wb1);
                     for (u32 step = 0u; step < 5u; ++step) {
-                        v128_t h0_a, h0_b;
-                        sha512_compress_x4_words_h0(base_st_x2, w0, wb0, h0_a, h0_b);
+                        v128_t st_a[8];
+                        v128_t st_b[8];
+                        for (int s = 0; s < 8; ++s) {
+                            st_a[s] = base_st_x2[s];
+                            st_b[s] = base_st_x2[s];
+                        }
+                        sha512_compress_x4_words_state(st_a, st_b, w0, wb0);
+                        if (pad_blocks == 2u) {
+                            sha512_compress_x4_words_state(st_a, st_b, w1, wb1);
+                        }
+                        const v128_t h0_a = st_a[0];
+                        const v128_t h0_b = st_b[0];
                         const v128_t hit_a = wasm_i64x2_eq(wasm_v128_and(h0_a, mask_v), zero_v);
                         const v128_t hit_b = wasm_i64x2_eq(wasm_v128_and(h0_b, mask_v), zero_v);
                         if (__builtin_expect(wasm_v128_any_true(wasm_v128_or(hit_a, hit_b)), 0)) {
@@ -2105,14 +2133,19 @@ i32 sha384_pow_batch(
                             return static_cast<i32>(cur + 10u + step * 2u + 1u);
                         }
                         if (step < 4u) {
-                            w0[last_w]  = wasm_i64x2_add(w0[last_w], delta_22);
-                            wb0[last_w] = wasm_i64x2_add(wb0[last_w], delta_22);
+                            if (last_w < 16u) {
+                                w0[last_w]  = wasm_i64x2_add(w0[last_w], delta_22);
+                                wb0[last_w] = wasm_i64x2_add(wb0[last_w], delta_22);
+                            } else {
+                                w1[last_w - 16u]  = wasm_i64x2_add(w1[last_w - 16u], delta_22);
+                                wb1[last_w - 16u] = wasm_i64x2_add(wb1[last_w - 16u], delta_22);
+                            }
                         }
                     }
                     cur += 20u;
                     rem -= 20u;
                     seg_rem -= 20u;
-                    if (seg_rem >= 2u) inc_tens_and_reload_1blk(w0);
+                    if (seg_rem >= 2u) inc_tens_and_reload(w0, w1);
                 }
             }
         }

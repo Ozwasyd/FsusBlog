@@ -408,16 +408,24 @@ export function startReaderComments({ coordinate, section, locale, session, init
         if (enabled) for (const { add } of nodes) add('comment.report', 'report')
       })
       const candidates = nodes.filter(({ node }) => node.author.mode === 'public')
+      if (candidates.length === 0) return
+      const batches: ActionTarget[][] = []
       for (let start = 0; start < candidates.length; start += WireLimits.CommentAuthorBatchSize) {
-        const batch = candidates.slice(start, start + WireLimits.CommentAuthorBatchSize)
-        const allowed = await commentAuthorEligibility(id, batch.map(({ node }) => node.id), handle, signal).catch(() => null)
-        if (signal.aborted) return
+        batches.push(candidates.slice(start, start + WireLimits.CommentAuthorBatchSize))
+      }
+      const results = await Promise.all(
+        batches.map(batch => commentAuthorEligibility(id, batch.map(({ node }) => node.id), handle, signal).catch(() => null)),
+      )
+      if (signal.aborted) return
+      const now = Date.now()
+      for (let bi = 0; bi < batches.length; bi++) {
+        const allowed = results[bi]
         if (!allowed) continue
         const owned = new Set(allowed.ids)
-        for (const { node, add } of batch) {
+        for (const { node, add } of batches[bi]) {
           if (!owned.has(node.id)) continue
           add('comment.deleteMine', 'delete')
-          if (allowed.editEnabled && Date.now() < node.createdAt + WireLimits.CommentAuthorEditWindowMinutes * 60_000) {
+          if (allowed.editEnabled && now < node.createdAt + WireLimits.CommentAuthorEditWindowMinutes * 60_000) {
             add('comment.editMine', 'edit')
           }
         }

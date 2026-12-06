@@ -159,31 +159,41 @@ function isIsolatedSurrogate(s: string, index: number, len: number): boolean {
   return c >= 0xd800 && c <= 0xdfff;
 }
 
+function isNfkcStableBmp(c: number): boolean {
+  return c < 0x80 ||
+    (c >= 0x4e00 && c <= 0x9fff) ||
+    (c >= 0x3400 && c <= 0x4dbf) ||
+    (c >= 0xac00 && c <= 0xd7af);
+}
+
 export function normalizeWithOffsets(source: string, baseOffset = 0): { normalized: string; origStart: number[]; origEnd: number[] } {
-  if (source.length === 0) return { normalized: '', origStart: [], origEnd: [] };
-  let allAscii = true;
-  for (let i = 0; i < source.length; i++) {
-    if (source.charCodeAt(i) >= 0x80) { allAscii = false; break; }
+  const len = source.length;
+  if (len === 0) return { normalized: '', origStart: [], origEnd: [] };
+  let allStable = true;
+  for (let i = 0; i < len; i++) {
+    if (!isNfkcStableBmp(source.charCodeAt(i))) { allStable = false; break; }
   }
-  if (allAscii) {
-    const origStart = new Array<number>(source.length);
-    const origEnd = new Array<number>(source.length);
-    for (let i = 0; i < source.length; i++) {
+  if (allStable) {
+    const origStart = new Array<number>(len);
+    const origEnd = new Array<number>(len);
+    for (let i = 0; i < len; i++) {
       origStart[i] = baseOffset + i;
       origEnd[i] = baseOffset + i + 1;
     }
     return { normalized: source, origStart, origEnd };
   }
 
-  let normalized = '';
+  const chunks: string[] = [];
   const origStart: number[] = [];
   const origEnd: number[] = [];
   let idx = 0;
-  while (idx < source.length) {
+  while (idx < len) {
     const clusterStart = idx;
     const firstLen = decodeCodePointLen(source, idx);
     idx += firstLen;
-    while (idx < source.length) {
+    while (idx < len) {
+      const nextCode = source.charCodeAt(idx);
+      if (isNfkcStableBmp(nextCode)) break;
       const nextLen = decodeCodePointLen(source, idx);
       if (isIsolatedSurrogate(source, idx, nextLen)) break;
       const ch = source.slice(idx, idx + nextLen);
@@ -194,20 +204,25 @@ export function normalizeWithOffsets(source: string, baseOffset = 0): { normaliz
     const rawStart = baseOffset + clusterStart;
     const rawEnd = baseOffset + clusterEnd;
     let norm: string;
-    if (clusterEnd - clusterStart === 1 && isIsolatedSurrogate(source, clusterStart, 1)) {
-      norm = '\uFFFD';
-    } else if (clusterEnd - clusterStart === 1 && source.charCodeAt(clusterStart) < 0x80) {
-      norm = source[clusterStart];
+    if (clusterEnd - clusterStart === 1) {
+      const c = source.charCodeAt(clusterStart);
+      if (isNfkcStableBmp(c)) {
+        norm = source[clusterStart];
+      } else if (c >= 0xd800 && c <= 0xdfff) {
+        norm = '\uFFFD';
+      } else {
+        norm = source[clusterStart].normalize('NFKC');
+      }
     } else {
       norm = source.slice(clusterStart, clusterEnd).normalize('NFKC');
     }
-    normalized += norm;
+    chunks.push(norm);
     for (let j = 0; j < norm.length; j++) {
       origStart.push(rawStart);
       origEnd.push(rawEnd);
     }
   }
-  return { normalized, origStart, origEnd };
+  return { normalized: chunks.join(''), origStart, origEnd };
 }
 
 export function isStrictExactIdentifier(token: string): boolean {

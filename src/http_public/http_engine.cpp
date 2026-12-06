@@ -2651,6 +2651,7 @@ HttpServer::HttpServer(Router& router, RequestPipelineConfig pipeline_cfg)
                     if (!st.exists || st.is_symlink) continue;
                     const std::string rel = prefix.empty() ? entry : (prefix + "/" + entry);
                     if (st.is_directory) {
+                        if (rel == "assets/sfc" || rel == "sfc") continue;
                         try {
                             auto sub = dir.open_subdir_no_follow(entry, false);
                             prewarm_dir(sub, rel, depth + 1);
@@ -2658,6 +2659,7 @@ HttpServer::HttpServer(Router& router, RequestPipelineConfig pipeline_cfg)
                         continue;
                     }
                     if (!st.is_regular || st.size < kMinCachedBytes || st.size > kMaxFileBytes ||
+                        rel.starts_with("assets/sfc/") || rel.starts_with("sfc/") ||
                         !is_compressible_ext(rel)) {
                         continue;
                     }
@@ -2736,9 +2738,13 @@ HttpServer::HttpServer(Router& router, RequestPipelineConfig pipeline_cfg)
                     else if (name.starts_with("assets/")) cc = "public, max-age=31536000, immutable";
                 }
 
-                // For compressible static assets (>=512 B, <=2 MiB), serve stat-validated precompressed gzip + ETag/304 from RAM!
+                // For compressible non-SFC static assets (>=512 B, <=2 MiB), serve stat-validated precompressed gzip + ETag/304 from RAM!
+                // Public-article SFC assets (`assets/sfc/*`) have their own explicit startup budget & admission contract
+                // (docs/architecture/vue-sfc-artifacts.md); unbudgeted/deferred/disabled SFC files must use the ordinary sendfile path.
                 if (opened->size >= kMinCachedBytes &&
                     opened->size <= kMaxFileBytes &&
+                    !name.starts_with("assets/sfc/") &&
+                    !name.starts_with("sfc/") &&
                     StaticDistCache::is_compressible_ext(name)) {
                     if (auto asset = cache->get_or_refresh(name, *opened)) {
                         if (const auto inm = req.header("if-none-match"); inm && *inm == asset->etag) {
@@ -2749,8 +2755,7 @@ HttpServer::HttpServer(Router& router, RequestPipelineConfig pipeline_cfg)
                             r.allow_dynamic_gzip = false;
                             return r;
                         }
-                        const auto ae = req.header("accept-encoding");
-                        const bool want_gz = !asset->gzip.empty() && ae && ae->find("gzip") != std::string_view::npos;
+                        const bool want_gz = !asset->gzip.empty() && req.accepts_gzip();
                         Response r;
                         r.set_content_type(asset->mime);
                         r.set_header("ETag", asset->etag);

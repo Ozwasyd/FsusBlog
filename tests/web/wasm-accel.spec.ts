@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import crypto from 'node:crypto'
 import { test } from '@playwright/test'
 import { decodeApiError, decodeFrame, decodeSuccess, encodeFrame, encodePod, ProtocolError } from '../../web/src/Contracts/aeds'
-import { ByteView, decodePod, PodReader, PodWriter, toHex, writePod } from '../../web/src/Contracts/binary'
+import { ByteView, decodePod, PodReader, PodWriter, strictUtf8ByteLength, toHex, writePod } from '../../web/src/Contracts/binary'
 import { decodePowChallenge, encodePowProof } from '../../web/src/Contracts/pow-codec'
 import { definePodRecord, podField } from '../../web/src/Contracts/pod-record'
 import { decodeCommentChildren, decodeCommentContext, decodeCommentRoots } from '../../web/src/Contracts/comment-read'
@@ -17,7 +17,7 @@ import {
   scoreAdmittedCorpusPage,
   scoreAdmittedCorpusPageGlobal,
 } from '../../web/src/Contracts/local-search'
-import { analyzeQuery, hashTerm32, hashTerm64 } from '../../web/src/Contracts/search-analyzer'
+import { analyzeQuery, hashTerm32, hashTerm64, normalizeWithOffsets } from '../../web/src/Contracts/search-analyzer'
 import { inverseDocumentFrequency } from '../../web/src/Contracts/search-query-plan'
 import { solveV3PowSha256 } from '../../web/src/Contracts/v3-security'
 import {
@@ -26,6 +26,7 @@ import {
   fspkAccumulateDfWasm,
   fspkExtractPostingsWasm,
   fspkScorePageWasm,
+  initWasmAccel,
   isWasmAccelReady,
   murmur32Wasm,
   sha256OnceWasm,
@@ -1194,4 +1195,82 @@ test('Phase 26: Wasm SHA-256 PoW midstate (>=64B prefix), zero-DataView ByteView
   const dfA2 = fspkAccumulateDfWasm(shardA, [hA, hB])
   assert.ok(dfA2 !== null)
   assert.deepEqual(Array.from(dfA2.dfs), [1, 0])
+})
+
+test('Phase 45: async initWasmAccel, BMP NFKC fast path, zero-alloc site-page UTF-8, and k-way phrase/proximity search', async () => {
+  assert.equal(await initWasmAccel(), true)
+  assert.equal(isWasmAccelReady(), true)
+
+  // Zero-alloc UTF-8 byte counter matches TextEncoder and fails closed on NUL / lone surrogates
+  const enc = new TextEncoder()
+  for (const s of ['', 'hello world', '高性能搜索引擎', 'Emoji 🚀🔥 Café é', 'a\u07ff\u0800\uffff']) {
+    assert.equal(strictUtf8ByteLength(s), enc.encode(s).byteLength)
+  }
+  assert.equal(strictUtf8ByteLength('bad\0null'), -1)
+  assert.equal(strictUtf8ByteLength('loneHigh\uD800x'), -1)
+  assert.equal(strictUtf8ByteLength('loneLow\uDC00x'), -1)
+
+  // BMP NFKC fast path matches full normalize('NFKC') and tracks exact UTF-16 source offset spans
+  for (const sample of ['FsusBlogV3 100x', '中文检索性能优化', '한글 테스트', 'Ｆｕｌｌｗｉｄｔｈ Café\u0301 ①']) {
+    const out = normalizeWithOffsets(sample)
+    const ref = sample.normalize('NFKC')
+    assert.equal(out.normalized, ref)
+    assert.equal(out.origStart.length, out.normalized.length)
+    assert.equal(out.origEnd.length, out.normalized.length)
+  }
+
+  // K-way monotonic pointer merge for exact phrase and tight proximity matches high-density postings
+  const repeatedPositionsA: Array<{ pos: number; width: number; field: number }> = []
+  const repeatedPositionsB: Array<{ pos: number; width: number; field: number }> = []
+  const repeatedPositionsC: Array<{ pos: number; width: number; field: number }> = []
+  for (let i = 0; i < 64; i++) {
+    repeatedPositionsA.push({ pos: i * 10 + 1, width: 1, field: 4 })
+    repeatedPositionsB.push({ pos: i * 10 + 2, width: 1, field: 4 })
+    repeatedPositionsC.push({ pos: i * 10 + 3, width: 1, field: 4 })
+  }
+  const hAlpha = hashTerm32('alpha')
+  const hBeta = hashTerm32('beta')
+  const hGamma = hashTerm32('gamma')
+  const page = buildSyntheticFspkPage(
+    [
+      { id: 101, title: 'alpha beta gamma exact phrase', summary: 'exact phrase doc', views: 10, length: 2000, publishedAt: 1_700_000_000_000 },
+      { id: 102, title: 'alpha scattered gamma', summary: 'tight proximity doc', views: 10, length: 2000, publishedAt: 1_700_000_000_000 },
+    ],
+    [
+      {
+        hash: hAlpha,
+        idf: 1.5,
+        postings: [
+          { docId: 101, titleBucket: 2, metaBucket: 0, bodyBucket: 3, positions: repeatedPositionsA },
+          { docId: 102, titleBucket: 2, metaBucket: 0, bodyBucket: 3, positions: [{ pos: 5, width: 1, field: 4 }, { pos: 50, width: 1, field: 4 }] },
+        ],
+      },
+      {
+        hash: hBeta,
+        idf: 1.5,
+        postings: [
+          { docId: 101, titleBucket: 2, metaBucket: 0, bodyBucket: 3, positions: repeatedPositionsB },
+          { docId: 102, titleBucket: 2, metaBucket: 0, bodyBucket: 3, positions: [{ pos: 8, width: 1, field: 4 }, { pos: 90, width: 1, field: 4 }] },
+        ],
+      },
+      {
+        hash: hGamma,
+        idf: 1.5,
+        postings: [
+          { docId: 101, titleBucket: 2, metaBucket: 0, bodyBucket: 3, positions: repeatedPositionsC },
+          { docId: 102, titleBucket: 2, metaBucket: 0, bodyBucket: 3, positions: [{ pos: 10, width: 1, field: 4 }, { pos: 120, width: 1, field: 4 }] },
+        ],
+      },
+    ],
+  )
+  const refRes = queryCorpusPage(page, [hAlpha, hBeta, hGamma])
+  const fastHits = scoreAdmittedCorpusPage(page, [hAlpha, hBeta, hGamma])
+  assert.equal(fastHits.length, 2)
+  assert.equal(refRes.matches.size, 2)
+  for (const hit of fastHits) {
+    assert.ok(Math.abs(hit.score - (refRes.matches.get(hit.id) ?? 0)) < 1e-12)
+  }
+  const sorted = [...fastHits].sort((a, b) => b.score - a.score)
+  assert.equal(sorted[0]!.id, 101, 'exact phrase doc must rank above tight-proximity doc')
+  assert.ok(sorted[0]!.score > sorted[1]!.score)
 })

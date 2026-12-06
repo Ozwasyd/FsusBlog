@@ -52,7 +52,30 @@ type Session<Draft> = {
     bodyEdits?: readonly BodyEdit[]; settleRecovery?: boolean }
 }
 
-const utf8 = new TextEncoder()
+function utf8ByteLength(value: string): number {
+  let bytes = 0
+  for (let i = 0; i < value.length; i++) {
+    const code = value.charCodeAt(i)
+    if (code < 0x80) bytes += 1
+    else if (code < 0x800) bytes += 2
+    else if (code >= 0xd800 && code <= 0xdbff && i + 1 < value.length) {
+      const next = value.charCodeAt(i + 1)
+      if (next >= 0xdc00 && next <= 0xdfff) { bytes += 4; i++ }
+      else bytes += 3
+    } else bytes += 3
+  }
+  return bytes
+}
+
+function cloneDraft<T extends object>(draft: T): T {
+  for (const key in draft) {
+    if (Object.prototype.hasOwnProperty.call(draft, key)) {
+      const value = (draft as Record<string, unknown>)[key]
+      if (typeof value === 'object' && value !== null) return structuredClone(draft)
+    }
+  }
+  return { ...draft }
+}
 
 const equalIdentity = (a: WorkspaceIdentity | null, b: WorkspaceIdentity | null): boolean =>
   a === b || (a !== null && b !== null && a.site === b.site && a.principalId === b.principalId
@@ -119,7 +142,7 @@ export class WorkspaceRegistry<Draft extends ArticleDraft> {
 
   get activeDraft(): Draft | undefined {
     const draft = this.#currentIdentity() && this.#active?.draft
-    return draft ? structuredClone(draft) : undefined
+    return draft ? cloneDraft(draft) : undefined
   }
 
   get activeEditSequence(): number {
@@ -136,7 +159,7 @@ export class WorkspaceRegistry<Draft extends ArticleDraft> {
     const panes: WorkspaceSource<Draft>[] = []
     const append = (session: Session<Draft> | undefined, selected: boolean) => {
       if (session?.phase === 'ready' && session.draft)
-        panes.push(Object.freeze({ tab: this.#view(session), draft: structuredClone(session.draft), selected }))
+        panes.push(Object.freeze({ tab: this.#view(session), draft: cloneDraft(session.draft), selected }))
     }
     append(this.#selected.main, true)
     append(this.#selected.secondary, true)
@@ -477,10 +500,10 @@ export class WorkspaceRegistry<Draft extends ArticleDraft> {
     session.bodyEdits = undefined
     if (draft.revision > 0n && prior && appended && prior.length + appended.length <= WireLimits.ArticleBodyInsertionOperations) {
       const combined = [...prior, ...appended.map(edit => ({ ...edit }))]
-      if (combined.reduce((bytes, edit) => bytes + utf8.encode(edit.insert).length, 0) <= WireLimits.BodyBytes)
+      if (combined.reduce((bytes, edit) => bytes + utf8ByteLength(edit.insert), 0) <= WireLimits.BodyBytes)
         session.bodyEdits = combined
     }
-    session.draft = structuredClone(draft)
+    session.draft = cloneDraft(draft)
     session.mode = 'pinned'
     session.dirty = true
     session.edit = ++this.#editSequence

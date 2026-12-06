@@ -244,14 +244,36 @@ async function uploadResumable(input: NonNullable<typeof selected.value>, curren
   uploadState.value = state
   if (!state.reserved) {
     const count = Math.ceil(file.size / state.partSize)
+    const received = new Set(state.received)
+    const pendingParts: number[] = []
     for (let part = 0; part < count; part++) {
-      if (state.received.includes(part)) continue
-      const offset = part * state.partSize
-      const bytes = file.slice(offset, Math.min(file.size, offset + state.partSize), 'application/octet-stream')
-      const digest = await mediaDigest(bytes, signal)
-      state = await sendMediaPart(file, state, part, bytes, digest, currentId, signal)
-      signal.throwIfAborted()
-      uploadState.value = state
+      if (!received.has(part)) pendingParts.push(part)
+    }
+    if (pendingParts.length > 0) {
+      // Bounded 3-way concurrent part hashing + upload over HTTP/2/3 multiplexed streams!
+      const uploadCtrl = new AbortController()
+      const partSignal = AbortSignal.any([signal, uploadCtrl.signal])
+      const workers = Math.min(3, pendingParts.length)
+      let cursor = 0
+      try {
+        await Promise.all(Array.from({ length: workers }, async () => {
+          while (cursor < pendingParts.length) {
+            const part = pendingParts[cursor++]
+            partSignal.throwIfAborted()
+            const offset = part * state.partSize
+            const bytes = file.slice(offset, Math.min(file.size, offset + state.partSize), 'application/octet-stream')
+            const digest = await mediaDigest(bytes, partSignal)
+            const nextState = await sendMediaPart(file, state, part, bytes, digest, currentId, partSignal)
+            partSignal.throwIfAborted()
+            if (nextState.received.length >= state.received.length) {
+              state = nextState
+              uploadState.value = state
+            }
+          }
+        }))
+      } finally {
+        uploadCtrl.abort()
+      }
     }
   }
   return finalizeMediaUpload(file, state, currentId, signal)

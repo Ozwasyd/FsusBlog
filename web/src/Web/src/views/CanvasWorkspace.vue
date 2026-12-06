@@ -108,6 +108,7 @@ const outlineNodes = computed(() => sliceOutlineRecords(matchingNodes.value, sta
 const outlineEdges = computed(() => sliceOutlineRecords(matchingEdges.value, state.value.outlinePage))
 const hasNextOutline = computed(() => hasNextOutlinePage(matchingNodes.value.length, matchingEdges.value.length, state.value.outlinePage))
 const memberChoices = computed(() => filterMemberChoices(state.value.nodes, choiceFilter.value, nodeLabel))
+const memberIdSet = computed(() => new Set(state.value.members))
 const endpointChoices = computed(() => filterEndpointChoices(state.value.nodes, state.value.byId, endpoint.value, choiceFilter.value, nodeLabel))
 
 const referenceStatus = computed(() => ({
@@ -343,7 +344,7 @@ function historyShortcut(event: KeyboardEvent) {
               <input id="canvas-filter-members" v-model="choiceFilter" :disabled="formLocked" />
               <label for="canvas-members">{{ t('author.canvas.loaded_frame_members') }}</label>
               <select id="canvas-members" multiple :disabled="formLocked" @change="setMembers">
-                <option v-for="node in memberChoices" :key="node.id" :value="node.id" :selected="state.members.includes(node.id)">{{ nodeLabel(node) }}</option>
+                <option v-for="node in memberChoices" :key="node.id" :value="node.id" :selected="memberIdSet.has(node.id)">{{ nodeLabel(node) }}</option>
               </select>
               <p>{{ t('author.canvas.count_selected', { count: state.members.length }) }}</p>
             </template>

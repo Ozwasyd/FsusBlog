@@ -117,8 +117,11 @@ export function useWriteWorkspace() {
   onBeforeRouteUpdate((to, from) => controller.beforeRouteUpdate({ toPath: to.path, fromPath: from.path, toArticleId: articleRouteId(to.name, to.params.id) }))
   onBeforeRouteLeave(() => controller.beforeRouteLeave())
 
-  const onUnload = (event: BeforeUnloadEvent) => { if (controller.shouldPreventUnload()) event.preventDefault() }
-  const flushWorkspace = () => { void persistence.flush() }
+  const onUnload = (event: BeforeUnloadEvent) => {
+    void recovery.flush()
+    if (controller.shouldPreventUnload()) event.preventDefault()
+  }
+  const flushWorkspace = () => { void recovery.flush(); void persistence.flush() }
   const flushHiddenWorkspace = () => { if (document.visibilityState === 'hidden') flushWorkspace() }
   const toggleListeners = (op: 'addEventListener' | 'removeEventListener') => {
     window[op]('beforeunload', onUnload)
