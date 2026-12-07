@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Deterministic, zero-dependency WebAssembly SIMD128 generator for FsusBlogV3 frontend hot paths.
 
-Emits web/src/Contracts/wasm-accel.generated.ts containing an embedded, verified Wasm module with:
+Emits web/contracts/wasm-accel.generated.ts containing an embedded, verified Wasm module with:
   - crc16_modbus(ptr, len) -> i32           (Slice-by-8 table in linear memory)
   - fnv1a_64(ptr, len) -> i64               (Native 64-bit FNV-1a without JS BigInt allocs)
   - murmur3_32(ptr, len) -> i32             (Native i32.rotl MurmurHash3-32)
@@ -40,7 +40,7 @@ import struct
 import sys
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
-OUT_FILE = REPO_ROOT / "web" / "src" / "Contracts" / "wasm-accel.generated.ts"
+OUT_FILE = REPO_ROOT / "web" / "contracts" / "wasm-accel.generated.ts"
 
 # WebAssembly value types
 I32 = 0x7F
@@ -518,7 +518,7 @@ def build_fn_fnv1a_64() -> WasmFunc:
 
 
 def build_fn_murmur3_32() -> WasmFunc:
-    # fn(ptr: i32, len: i32) -> i32 (exact parity with web/src/Contracts/search-analyzer.ts)
+    # fn(ptr: i32, len: i32) -> i32 (exact parity with web/contracts/search-analyzer.ts)
     f = WasmFunc([I32, I32], [I32])
     ptr, length = 0, 1
     h = f.alloc_local(I32)

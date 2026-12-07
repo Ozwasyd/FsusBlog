@@ -19,6 +19,6 @@ __pycache__/
 /.dev-data/
 
 # Frontend dependencies & build outputs
-/web/src/Web/node_modules/
-/web/src/Web/dist/
-/web/src/Web/tsconfig.tsbuildinfo
+/web/node_modules/
+/web/dist/
+/web/tsconfig.tsbuildinfo

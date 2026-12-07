@@ -16,7 +16,7 @@ import {
   sha384OnceWasm,
   solvePowSha384BatchWasm,
   wipeMlDsa65SignCache,
-} from '../../web/src/Contracts/pq-crypto.generated'
+} from '../../web/contracts/pq-crypto.generated'
 
 const utf8 = new TextEncoder()
 

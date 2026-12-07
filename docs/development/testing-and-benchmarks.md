@@ -88,7 +88,7 @@ Executed via `python3 tools/test.py web` (or `tests/web/run_web_e2e.py`):
 
 1. `vue-tsc --noEmit` strict TypeScript/SFC typecheck.
 2. `vite build` production Rollup bundle with fail-closed verification of all 7 `@ozwasyd/fsusui@2.0.0` bundled Wasm assets.
-3. Playwright (`tests/web/playwright.config.ts` + `tests/web/smoke.spec.ts` + `tests/web/pq-crypto.spec.ts`) running against an isolated `TempPgCluster` + `fsusblog-server` serving `web/src/Web/dist` across 4 projects: `desktop-light`, `desktop-dark`, `mobile-light`, `mobile-dark`, covering both UI smoke flows and freestanding `wasm32` ML-DSA-65 / SHA-384 / PoW / IndexedDB device-key verification.
+3. Playwright (`tests/web/playwright.config.ts` + `tests/web/smoke.spec.ts` + `tests/web/pq-crypto.spec.ts`) running against an isolated `TempPgCluster` + `fsusblog-server` serving `web/dist` across 4 projects: `desktop-light`, `desktop-dark`, `mobile-light`, `mobile-dark`, covering both UI smoke flows and freestanding `wasm32` ML-DSA-65 / SHA-384 / PoW / IndexedDB device-key verification.
 
 See [Web Build and End-to-End Validation](../web-validation.md) for visual and interactive acceptance criteria.
 

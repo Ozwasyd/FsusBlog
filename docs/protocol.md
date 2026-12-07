@@ -2,7 +2,7 @@
 
 > **Role**: Protocol contract and technical reference
 > **Audience**: Backend/frontend engineers and protocol implementers
-> **Authority**: Authoritative schema is `contracts/wire.schema.json`, generated into `src/wire/wire_generated.cppm` by `tools/generate_wire.py` (with TypeScript counterpart `web/src/Contracts/wire.schema.json` / `wire.generated.ts`); runtime framing and validation live in `src/wire/aeds.cpp{,m}`, `src/wire/wire_records_validate.cpp`, `src/contracts/wire_custom.cpp`, and `web/src/Contracts/v3-transport.ts`.
+> **Authority**: Authoritative schema is `contracts/wire.schema.json`, generated into `src/wire/wire_generated.cppm` by `tools/generate_wire.py` (with TypeScript counterpart `web/contracts/wire.generated.ts`); runtime framing and validation live in `src/wire/aeds.cpp{,m}`, `src/wire/wire_records_validate.cpp`, `src/contracts/wire_custom.cpp`, and `web/contracts/v3-transport.ts`.
 
 Runtime business endpoints in FsusBlogV3 communicate using **AEDS v2** (`application/octet-stream`) binary frames. V2 endpoints carry strictly typed binary payloads with zero JSON fallbacks; V1-Fusion endpoints carry strict UTF-8 JSON payloads wrapped inside AEDS v2 `FrameType::EmptySuccess` envelopes (see Section 5).
 
@@ -88,7 +88,7 @@ The wide search manifest digest hashes the 30 ASCII bytes of `public-search-fspk
 
 ## 5. V1-Fusion JSON-in-AEDS Envelope Convention
 
-All five V1-Fusion domain files under `src/server_domains/v1_*.cpp` and their TypeScript clients (`web/src/Contracts/v3-transport.ts`) transport structured JSON payloads over AEDS v2 frames:
+All five V1-Fusion domain files under `src/server_domains/v1_*.cpp` and their TypeScript clients (`web/contracts/v3-transport.ts`) transport structured JSON payloads over AEDS v2 frames:
 
 - **Responses (`aeds_json_resp`)**: Serializes strict UTF-8 JSON into an AEDS v2 frame with `FrameType::EmptySuccess (240)`, `Content-Type: application/octet-stream`, and `Cache-Control: no-store` (exceptions: immutable raw revocation accumulator bytes, `/internal/public-aot/{manifest,health,render}`, ZIP/Markdown export streams, and `204` CSP reports).
 - **Requests**:
@@ -99,4 +99,4 @@ All five V1-Fusion domain files under `src/server_domains/v1_*.cpp` and their Ty
 
 - Regenerate C++23 wire module: `python3 tools/generate_wire.py`
 - Native AEDS framing, CRC-16 parity against a bitwise reference, and record validation tests: `python3 tools/test.py native --filter 'aeds.*'` (`aeds.wire_records`, `aeds.crc16_fold_boundaries`).
-- TypeScript contract typecheck: `pnpm --dir web/src/Web typecheck`.
+- TypeScript contract typecheck: `pnpm --dir web typecheck`.

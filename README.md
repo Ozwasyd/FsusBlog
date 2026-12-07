@@ -26,7 +26,7 @@ FsusBlogV3 is a zero-dependency, deployment-oriented content platform built on *
 | `src/server_domains/`, `src/server_main/` | Identity, authoring, properties, Canvas, comments, inbox, media/exports, integrity/appearance/plugins, all 5 V1-Fusion domains, and `fsusblog-server` entrypoint |
 | `src/cli_worker/` | Offline `fsusblog-cli` (22 top-level commands, including `keystore` and pure-C++ SQLite3/MySQL/PG `migrate-legacy`) and OS-sandboxed `fsusblog-plugin-worker` |
 | `sql/` | Authoritative PostgreSQL 18 schema: `01-core.sql` (57), `02-authoring.sql` (41), `03-community.sql` (39), `04-operations.sql` (14), `05-v1-fusion.sql` (35), plus `optional/private-media-import-origin.sql` (2) |
-| `wasm/`, `web/` | Freestanding `wasm32` PQC kernel (`wasm/pq_wasm.cpp` -> `web/src/Contracts/pq-crypto.generated.ts`), TypeScript AEDS/V3/PQC contracts (`web/src/Contracts/`), and Vue 3.5 + `@ozwasyd/fsusui@2.0.0` frontend (`web/src/Web/`) |
+| `wasm/`, `web/` | Freestanding `wasm32` PQC kernel (`wasm/pq_wasm.cpp` -> `web/contracts/pq-crypto.generated.ts`), TypeScript AEDS/V3/PQC contracts (`web/contracts/`), and Vue 3.5 + `@ozwasyd/fsusui@2.0.0` frontend (`web/`) |
 | `deploy/`, `tools/`, `tests/` | Caddy/Nginx/Docker Compose/systemd templates, C++23 module DAG build/codegen/unified test runner (`tools/test.py`), modular C++23 native/PG18/Python E2E/Playwright tests and benchmarks |
 
 See [System Architecture Overview](docs/architecture/overview.md) and [C++23 Modules and Build System](docs/architecture/modules-and-build.md) for full architectural details.
@@ -98,9 +98,9 @@ export FSUSBLOG_PUBLIC_ORIGIN="http://localhost:5080"
 Requires **Node 24 + pnpm 10** and `@ozwasyd/fsusui@2.0.0` (with bundled native Wasm assets):
 
 ```sh
-pnpm --dir web/src/Web install --frozen-lockfile
-pnpm --dir web/src/Web dev       # Vite dev server on http://localhost:5173 proxying to 127.0.0.1:5080
-pnpm --dir web/src/Web typecheck && pnpm --dir web/src/Web build
+pnpm --dir web install --frozen-lockfile
+pnpm --dir web dev       # Vite dev server on http://localhost:5173 proxying to 127.0.0.1:5080
+pnpm --dir web typecheck && pnpm --dir web build
 ```
 
 ## Verification Suite

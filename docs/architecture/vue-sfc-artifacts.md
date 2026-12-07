@@ -2,11 +2,11 @@
 
 > **Role**: Build and serving contract
 > **Audience**: Frontend contributors and public snapshot maintainers
-> **Authority**: Version 1 registration and output examples in `web/src/Web/sfc-artifacts/examples/`
+> **Authority**: Version 1 registration and output examples in `web/sfc-artifacts/examples/`
 
 ## Entry registration
 
-From `web/src/Web`, run `pnpm build:sfc <registry.json> <output-dir> [entry]`. Omit the entry to build the complete registry. Run `pnpm check:sfc` for the contract fixtures.
+From `web`, run `pnpm build:sfc <registry.json> <output-dir> [entry]`. Omit the entry to build the complete registry. Run `pnpm check:sfc` for the contract fixtures.
 
 A registry is a JSON object with `schema: 1` and an `entries` map. An entry name starts with a lowercase letter and uses lowercase ASCII letters, digits and hyphens. A registration points to a `.vue` file relative to the web root. The resolved file must stay within that root. Use the same command for every registered SFC.
 
@@ -51,7 +51,7 @@ Only static entries accept request-independent public snapshot data. In an SFC, 
 - `text` accepts UTF-8 text. Escape `&`, `<`, `>`, `"` and `'` before inserting in the child position.
 - `trusted-html` accepts balanced HTML from an existing trusted renderer that is valid as a child of the slot's parent. Use the safe public article Markdown renderer for article bodies. Raw Markdown, request text, private data and user-provided HTML are invalid inputs.
 
-The consumer must supply exactly the manifest's slot set. Consume the original template markers in a single pass so inserted content is never interpreted as a template. The [example fragment](../../web/src/Web/sfc-artifacts/examples/template.html) and [example manifest](../../web/src/Web/sfc-artifacts/examples/manifest.json) define the handoff without requiring C++ to inspect the SFC's DOM hierarchy.
+The consumer must supply exactly the manifest's slot set. Consume the original template markers in a single pass so inserted content is never interpreted as a template. The [example fragment](../../web/sfc-artifacts/examples/template.html) and [example manifest](../../web/sfc-artifacts/examples/manifest.json) define the handoff without requiring C++ to inspect the SFC's DOM hierarchy.
 
 ## Output and cache identity
 

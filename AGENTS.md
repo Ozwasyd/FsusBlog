@@ -23,14 +23,14 @@ Read only the entry points, source files, and tests relevant to the current task
 | AEDS v2 wire protocol, POD, code generation | [`docs/protocol.md`](docs/protocol.md), [`contracts/wire.schema.json`](contracts/wire.schema.json), [`tools/generate_wire.py`](tools/generate_wire.py) |
 | PostgreSQL schema, `fsusblog-cli`, backup, V1 migration | [`docs/migration.md`](docs/migration.md), [`docs/reference/cli.md`](docs/reference/cli.md), [`docs/reference/schema.md`](docs/reference/schema.md) |
 | Routes, headers, product domain contracts | [`docs/reference/api-and-routes.md`](docs/reference/api-and-routes.md), [`docs/index.md`](docs/index.md) |
-| Web frontend, `@ozwasyd/fsusui`, `v3-*.ts` | [`docs/fsusui.md`](docs/fsusui.md), [`docs/web-validation.md`](docs/web-validation.md), [`web/src/Web/package.json`](web/src/Web/package.json) |
+| Web frontend, `@ozwasyd/fsusui`, `v3-*.ts` | [`docs/fsusui.md`](docs/fsusui.md), [`docs/web-validation.md`](docs/web-validation.md), [`web/package.json`](web/package.json) |
 | Deployment, CI, tests, documentation policy | [`deploy/README.md`](deploy/README.md), [`docs/development/ci.md`](docs/development/ci.md), [`docs/development/testing-and-benchmarks.md`](docs/development/testing-and-benchmarks.md), [`docs/development/documentation-policy.md`](docs/development/documentation-policy.md) |
 
 ## Technical Boundaries That Must Not Be Bypassed
 
 - **Zero external C/C++ runtime dependencies**: `src/` compiles strictly as C++23 Named Modules against `import std;` and OS POSIX/BSD/Linux syscalls. Do not link OpenSSL, BoringSSL, libpq, ngtcp2, hiredis, libsqlite3, libmysqlclient, zlib, QuickJS, or C Lua into `fsusblog-server`, `fsusblog-cli`, or `fsusblog-plugin-worker`.
 - **Generated sources are never hand-edited**:
-  - Wire schema edits go through `contracts/wire.schema.json` and `python3 tools/generate_wire.py` (producing `src/wire/wire_generated.cppm`); keep `web/src/Contracts/wire.schema.json` and `web/src/Contracts/wire.generated.ts` synchronized when wire contracts change.
+  - Wire schema edits go through `contracts/wire.schema.json` and `python3 tools/generate_wire.py` (producing `src/wire/wire_generated.cppm`); keep `web/contracts/wire.generated.ts` synchronized when wire contracts change.
   - Embedded SQL/JSON/Unicode/script assets go through `sql/`, `contracts/`, `data/` and `python3 tools/embed_resources.py` (producing `src/base/resources.cppm` and `src/base/resources.cpp`).
 - **AEDS v2 binary protocol**: Business endpoints use AEDS v2 frames (`application/octet-stream`); V1-Fusion endpoints wrap strict JSON inside AEDS `FrameType::EmptySuccess` envelopes (see [`docs/protocol.md`](docs/protocol.md)). Never introduce unframed JSON fallbacks on V2 AEDS endpoints.
 - **Online Server vs. Offline CLI isolation**: `fsusblog-server` assumes a DML-only PostgreSQL 18 role and runs read-only schema admission (`pg::verify_current_schema`) fail-closed at startup; it must never mutate schema on startup or expose break-glass role grants over HTTP. DDL (`plan`/`apply`/`verify`), secret generation (`init-secrets`), admin break-glass (`admin-identity`), daily Merkle checkpoints, backup measurement, and `migrate-legacy` stay strictly in `src/cli_worker/`.

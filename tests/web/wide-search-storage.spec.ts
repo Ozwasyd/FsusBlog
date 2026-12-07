@@ -3,12 +3,12 @@ import { createRequire } from 'node:module'
 import { join, resolve } from 'node:path'
 import { expect, test } from '@playwright/test'
 
-const sourceRoot = resolve(__dirname, '../../web/src')
-const compiler = createRequire(join(sourceRoot, 'Web/package.json'))('typescript') as typeof import('typescript')
+const sourceRoot = resolve(__dirname, '../../web')
+const compiler = createRequire(join(sourceRoot, 'package.json'))('typescript') as typeof import('typescript')
 const origin = 'http://127.0.0.1:53773'
 
-type StorageFixture = Pick<typeof import('../../web/src/Web/src/wideSearchStorage.ts'), 'withWideSearchStorage'> &
-  Pick<typeof import('../../web/src/Web/src/searchStorageDatabase.ts'), 'minimumPageBytes' | 'open' | 'pageStore'>
+type StorageFixture = Pick<typeof import('../../web/src/wideSearchStorage.ts'), 'withWideSearchStorage'> &
+  Pick<typeof import('../../web/src/searchStorageDatabase.ts'), 'minimumPageBytes' | 'open' | 'pageStore'>
 
 test('wide search packs ordered windows and keeps v1 pages usable', async ({ page }) => {
   const pageErrors: string[] = []
@@ -20,13 +20,13 @@ test('wide search packs ordered windows and keeps v1 pages usable', async ({ pag
       return route.fulfill({
         contentType: 'text/html',
         body: `<!doctype html><script type="module">
-          import { withWideSearchStorage } from '/Web/src/wideSearchStorage.ts'
-          import { minimumPageBytes, open, pageStore } from '/Web/src/searchStorageDatabase.ts'
+          import { withWideSearchStorage } from '/src/wideSearchStorage.ts'
+          import { minimumPageBytes, open, pageStore } from '/src/searchStorageDatabase.ts'
           globalThis.storageFixture = { withWideSearchStorage, minimumPageBytes, open, pageStore }
         </script>`,
       })
     }
-    if (!/^\/(?:Web\/src|Contracts)\/[\w.-]+\.ts$/.test(path)) return route.abort()
+    if (!/^\/(?:src|contracts)\/[\w.-]+\.ts$/.test(path)) return route.abort()
     const file = join(sourceRoot, path.slice(1))
     const source = await readFile(file, 'utf8')
     const { outputText } = compiler.transpileModule(source, {

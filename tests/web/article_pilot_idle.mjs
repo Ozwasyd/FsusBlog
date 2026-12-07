@@ -3,7 +3,7 @@ import { readFile, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { join } from 'node:path'
 
-const requireWeb = createRequire(new URL('../../web/src/Web/package.json', import.meta.url))
+const requireWeb = createRequire(new URL('../../web/package.json', import.meta.url))
 const { chromium, expect } = requireWeb('@playwright/test')
 const chunks = []
 for await (const chunk of process.stdin) chunks.push(chunk)

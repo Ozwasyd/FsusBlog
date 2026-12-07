@@ -69,7 +69,7 @@ Two Python 3 zero-dependency generators produce checked-in C++23 modules (automa
    - Always rerun `python3 tools/embed_resources.py` after modifying any of those 14 files.
 
 3. **Freestanding Browser PQC Wasm Generator (`python3 tools/build_wasm.py`)**:
-   - Compiles freestanding zero-libc `wasm/pq_wasm.cpp` (`--target=wasm32 -O3 -flto -nostdlib -fuse-ld=wasm-ld`) into `web/src/Contracts/pq-crypto.generated.ts`, embedding FIPS 202 (Keccak/SHAKE), FIPS 204 ML-DSA-65 (keygen/sign/verify + RFC 9881 SPKI parser), and FIPS 180-4 SHA-384 + batched SHA-384 PoW solver.
+   - Compiles freestanding zero-libc `wasm/pq_wasm.cpp` (`--target=wasm32 -O3 -flto -nostdlib -fuse-ld=wasm-ld`) into `web/contracts/pq-crypto.generated.ts`, embedding FIPS 202 (Keccak/SHAKE), FIPS 204 ML-DSA-65 (keygen/sign/verify + RFC 9881 SPKI parser), and FIPS 180-4 SHA-384 + batched SHA-384 PoW solver.
    - `python3 tools/build_wasm.py --check` verifies source & binary SHA-384 parity in `tools/test.py static`.
 
 ## 3. Build System (`tools/build.py`)

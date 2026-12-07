@@ -465,7 +465,7 @@ ARTICLE
         'Notes on reading typography, FsusUI token discipline, and live local iteration.' \
         Essays "'vue'" <<'ARTICLE'
          'Designing for Quiet Restraint in Reading Interfaces',
-         E'## Intellectual Minimalism\n\nGood editorial software stays out of the reader''s way. Clear hierarchy, crisp spacing, and deterministic interactions matter more than ornamental chrome.\n\n### Local Live Editing\n\nEdit any file under `web/src/Web/src/` and watch Vite HMR update the page instantaneously.\n',
+         E'## Intellectual Minimalism\n\nGood editorial software stays out of the reader''s way. Clear hierarchy, crisp spacing, and deterministic interactions matter more than ornamental chrome.\n\n### Local Live Editing\n\nEdit any file under `web/src/` and watch Vite HMR update the page instantaneously.\n',
 ARTICLE
       # Seed one unpublished draft visible inside /admin/articles.
       write_demo_article 3 '2 hours' <<'ARTICLE'
@@ -708,8 +708,8 @@ if (( db_only )); then
   exit 0
 fi
 
-export FSUSBLOG_WEB_DIST_DIR="$repo/web/src/Web"
-[[ -f "$repo/web/src/Web/dist/index.html" ]] && export FSUSBLOG_WEB_DIST_DIR="$repo/web/src/Web/dist"
+export FSUSBLOG_WEB_DIST_DIR="$repo/web"
+[[ -f "$repo/web/dist/index.html" ]] && export FSUSBLOG_WEB_DIST_DIR="$repo/web/dist"
 
 printf '[dev] Starting fsusblog-server on http://127.0.0.1:%s...\n' "$api_port"
 "$server_bin" --host 127.0.0.1 --port "$api_port" &
@@ -737,14 +737,14 @@ wait_for_dev_http() {
 
 wait_for_dev_http 80 "http://127.0.0.1:$api_port/health/ready" "$server_pid" '[dev] fsusblog-server exited before becoming ready.' 204
 
-if [[ ! -d "$repo/web/src/Web/node_modules" ]]; then
-  printf '[dev] Installing frontend dependencies in web/src/Web...\n'
-  pnpm --dir "$repo/web/src/Web" install --frozen-lockfile
+if [[ ! -d "$repo/web/node_modules" ]]; then
+  printf '[dev] Installing frontend dependencies in web/...\n'
+  (cd "$repo/web" && pnpm install --frozen-lockfile)
 fi
 
 printf '[dev] Starting Vite HMR dev server on port %s (proxying to http://127.0.0.1:%s)...\n' "$web_port" "$api_port"
 (
-  cd "$repo/web/src/Web"
+  cd "$repo/web"
   FSUS_SERVER_URL="http://127.0.0.1:$api_port" \
   FSUS_WEB_PORT="$web_port" \
   pnpm run dev

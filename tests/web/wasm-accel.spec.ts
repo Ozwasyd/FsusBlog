@@ -1,11 +1,11 @@
 import assert from 'node:assert/strict'
 import crypto from 'node:crypto'
 import { test } from '@playwright/test'
-import { decodeApiError, decodeFrame, decodeSuccess, encodeFrame, encodePod, ProtocolError } from '../../web/src/Contracts/aeds'
-import { ByteView, decodePod, PodReader, PodWriter, strictUtf8ByteLength, toHex, writePod } from '../../web/src/Contracts/binary'
-import { decodePowChallenge, encodePowProof } from '../../web/src/Contracts/pow-codec'
-import { definePodRecord, podField } from '../../web/src/Contracts/pod-record'
-import { decodeCommentChildren, decodeCommentContext, decodeCommentRoots } from '../../web/src/Contracts/comment-read'
+import { decodeApiError, decodeFrame, decodeSuccess, encodeFrame, encodePod, ProtocolError } from '../../web/contracts/aeds'
+import { ByteView, decodePod, PodReader, PodWriter, strictUtf8ByteLength, toHex, writePod } from '../../web/contracts/binary'
+import { decodePowChallenge, encodePowProof } from '../../web/contracts/pow-codec'
+import { definePodRecord, podField } from '../../web/contracts/pod-record'
+import { decodeCommentChildren, decodeCommentContext, decodeCommentRoots } from '../../web/contracts/comment-read'
 import {
   accumulateGlobalCorpusStats,
   createGlobalCorpusStats,
@@ -17,11 +17,11 @@ import {
   scoreAdmittedCorpusPage,
   scoreAdmittedCorpusPageGlobal,
   validateCorpusPage,
-} from '../../web/src/Contracts/local-search'
-import { utf8ByteLength, validDraftBody, validDraftTitle } from '../../web/src/Web/src/authoring/draftMarkdownImport'
-import { analyzeQuery, hashTerm32, hashTerm64, normalizeWithOffsets } from '../../web/src/Contracts/search-analyzer'
-import { inverseDocumentFrequency } from '../../web/src/Contracts/search-query-plan'
-import { solveV3PowSha256 } from '../../web/src/Contracts/v3-security'
+} from '../../web/contracts/local-search'
+import { utf8ByteLength, validDraftBody, validDraftTitle } from '../../web/src/authoring/draftMarkdownImport'
+import { analyzeQuery, hashTerm32, hashTerm64, normalizeWithOffsets } from '../../web/contracts/search-analyzer'
+import { inverseDocumentFrequency } from '../../web/contracts/search-query-plan'
+import { solveV3PowSha256 } from '../../web/contracts/v3-security'
 import {
   crc16Wasm,
   fnv1a64Wasm,
@@ -37,8 +37,8 @@ import {
   solvePowBatchWasm,
   withFspkPostingsWasm,
   withFspkScorePageWasm,
-} from '../../web/src/Contracts/wasm-accel'
-import { FrameType, WireLayouts as L } from '../../web/src/Contracts/wire.generated'
+} from '../../web/contracts/wasm-accel'
+import { FrameType, WireLayouts as L } from '../../web/contracts/wire.generated'
 
 function refCrc16(payload: Uint8Array): number {
   let crc = 0xffff

@@ -59,7 +59,7 @@ Only two command-line flags are accepted (`src/server_main/server_main.cpp`; unk
 | `FSUSBLOG_DATA_DIR` | `"data"` | directory path | Base directory for default media, extension, and checkpoint paths (`fsusblog-server` & `fsusblog-cli`) |
 | `FSUSBLOG_PRIVATE_MEDIA_ROOT` | `<data_dir>/private-media` | directory path (`0700`) | Private uploaded media storage (`fsusblog-server` & `fsusblog-cli`) |
 | `FSUSBLOG_PUBLIC_MEDIA_ROOT` | `<data_dir>/public-media` | directory path | Published article media storage; non-empty enables public media serving (`fsusblog-server` & `fsusblog-cli`) |
-| `FSUSBLOG_WEB_DIST_DIR` | `""` (auto-probed) | directory path | Built frontend `dist/` directory; auto-probes `{web,../web,../../web}/src/Web/dist/index.html` if empty |
+| `FSUSBLOG_WEB_DIST_DIR` | `""` (auto-probed) | directory path | Built frontend `dist/` directory; auto-probes `{web,../web,../../web}/dist/index.html` if empty |
 | `FSUSBLOG_WEB_DIST` | `""` | directory path | Fallback alias when `FSUSBLOG_WEB_DIST_DIR` is unset |
 | `FSUSBLOG_PUBLIC_ARTICLE_SFC_ID` | unset (automatic) | unset, `0`, or positive int32 | Uses compatible artifacts among the newest 32 published articles by creation order. A positive article ID selects only that article. Set to `0` and restart the server to restore the original article shell. |
 | `FSUSBLOG_PUBLIC_ARTICLE_EDITOR_PREWARM` | `1` | bool | Allows speculative comment editor downloads on the SFC article page after the reader is ready. Set to `0` and restart the server to disable prewarming while still loading the editor when requested. |
@@ -155,7 +155,7 @@ Only two command-line flags are accepted (`src/server_main/server_main.cpp`; unk
   - `PG_BIN`: override PostgreSQL 18 `bin/` discovery in `tests/support/pg_cluster.py` (used by `tools/test.py`).
   - `FSUSBLOG_CLI_BIN`: override `fsusblog-cli` path in `tools/ops-backup.sh`.
   - `FSUSBLOG_H3_CURL`: override HTTP/3-capable `curl` binary path in `tests/native/integration/test_http3_live.cpp`.
-- **Frontend Dev (`web/src/Web/vite.config.ts`) & Local Demo Launcher (`tools/dev.sh`)**:
+- **Frontend Dev (`web/vite.config.ts`) & Local Demo Launcher (`tools/dev.sh`)**:
   - `FSUS_SERVER_URL` (default `http://127.0.0.1:5080`), `FSUS_WEB_PORT` (default `5173`).
   - `FSUS_DEV_PG_PORT` (default `55432`), `FSUS_DEV_API_PORT` (default `5080`), `FSUS_DEV_WEB_PORT` (default `5173`).
 - **Test Runner & Tiers**: Managed via `tools/test.py` (`--tier fast|full|soak|all`, `--filter`, `bench --suite ...`); see [Testing and Benchmarks](../development/testing-and-benchmarks.md).

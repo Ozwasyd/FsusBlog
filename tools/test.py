@@ -51,7 +51,7 @@ def cmd_static(args: argparse.Namespace) -> int:
         ),
     ]
     if getattr(args, "with_web", False):
-        steps.append(("Web TypeScript typecheck", ["pnpm", "typecheck"], REPO_ROOT / "web" / "src" / "Web"))
+        steps.append(("Web TypeScript typecheck", ["pnpm", "typecheck"], REPO_ROOT / "web"))
 
     for item in steps:
         label, cmd = item[0], item[1]
@@ -220,7 +220,7 @@ def cmd_bench(args: argparse.Namespace) -> int:
 
 
 def cmd_web(args: argparse.Namespace) -> int:
-    web_dir = REPO_ROOT / "web" / "src" / "Web"
+    web_dir = REPO_ROOT / "web"
     for label, cmd in (
         ("Web TypeScript typecheck", ["pnpm", "typecheck"]),
         ("Web production Vite build", ["pnpm", "build"]),
@@ -346,7 +346,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_list.add_argument("-j", "--jobs", type=int, default=None)
 
     p_static = sub.add_parser("static", help="Run docs, wire/resource generation parity, and support unit checks")
-    p_static.add_argument("--with-web", action="store_true", help="Also run pnpm --dir web/src/Web typecheck")
+    p_static.add_argument("--with-web", action="store_true", help="Also run pnpm typecheck in web/")
 
     p_native = sub.add_parser("native", help="Build and run native C++23 unit & loopback integration tests")
     add_common_build_flags(p_native)

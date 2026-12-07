@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run Playwright browser smoke tests against an isolated PG18 + fsusblog-server serving web/src/Web/dist."""
+"""Run Playwright browser smoke tests against an isolated PG18 + fsusblog-server serving web/dist."""
 from __future__ import annotations
 
 import argparse
@@ -23,7 +23,7 @@ def main() -> int:
     ap.add_argument("--project", action="append", default=[], help="Optional Playwright project filter(s)")
     args = ap.parse_args()
 
-    web_dir = REPO_ROOT / "web" / "src" / "Web"
+    web_dir = REPO_ROOT / "web"
     dist_dir = web_dir / "dist"
     if not (dist_dir / "index.html").exists():
         if args.no_build:

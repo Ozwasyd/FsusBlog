@@ -3,7 +3,7 @@ import { mkdir, readFile, writeFile } from 'node:fs/promises'
 import { createRequire } from 'node:module'
 import { join } from 'node:path'
 
-const requireFromWeb = createRequire(new URL('../../web/src/Web/package.json', import.meta.url))
+const requireFromWeb = createRequire(new URL('../../web/package.json', import.meta.url))
 const { chromium, expect } = requireFromWeb('@playwright/test')
 const job = JSON.parse(process.env.FSUS_ARTICLE_PILOT_JOB)
 const browser = await chromium.launch({
