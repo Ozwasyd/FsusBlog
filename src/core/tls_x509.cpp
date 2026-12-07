@@ -722,6 +722,10 @@ std::optional<crypto::TlsIdentity> load_tls_identity_any(
         id.key_type = crypto::TlsKeyType::MlDsa65;
         std::memcpy(id.private_key.data(), dsa_kp->seed.data(), 32);
         id.extended_private_key.assign(dsa_kp->sk.data(), dsa_kp->sk.data() + dsa_kp->sk.size());
+        auto pre_ctx = std::make_shared<pqc::MlDsa65SigningContext>();
+        if (pre_ctx->init_from_sk(dsa_kp->sk.cspan())) {
+            id.preexpanded_mldsa65 = std::move(pre_ctx);
+        }
         id.cert_chain_der = std::move(*certs);
         id.tls13_cert_handshake_msg = crypto::encode_tls13_certificate_message(id.cert_chain_der);
         if (!unwrapped.empty()) sec::secure_zero(unwrapped);
@@ -845,7 +849,14 @@ crypto::TlsIdentity generate_self_signed_mldsa65_identity(
     tbs_body.insert(tbs_body.end(), exts_field.begin(), exts_field.end());
     auto tbs_der = der_wrap(0x30u, tbs_body);
 
-    auto sig = pqc::ml_dsa_65_sign(kp.sk.cspan(), tbs_der, {}, true);
+    auto pre_ctx = std::make_shared<pqc::MlDsa65SigningContext>();
+    const bool pre_ok = pre_ctx->init_from_sk(kp.sk.cspan());
+    std::array<std::uint8_t, pqc::kMlDsa65SigBytes> sig{};
+    if (pre_ok) {
+        (void)pre_ctx->sign_hedged(tbs_der, sig, {}, true);
+    } else {
+        sig = pqc::ml_dsa_65_sign(kp.sk.cspan(), tbs_der, {}, true);
+    }
     auto sig_bits = der_bitstring(sig);
 
     std::vector<std::uint8_t> cert_body;
@@ -858,34 +869,60 @@ crypto::TlsIdentity generate_self_signed_mldsa65_identity(
     id.key_type = crypto::TlsKeyType::MlDsa65;
     std::memcpy(id.private_key.data(), kp.seed.data(), 32);
     id.extended_private_key.assign(kp.sk.data(), kp.sk.data() + kp.sk.size());
+    if (pre_ok) id.preexpanded_mldsa65 = std::move(pre_ctx);
     id.cert_chain_der.push_back(std::move(cert_der));
     id.tls13_cert_handshake_msg = crypto::encode_tls13_certificate_message(id.cert_chain_der);
     return id;
+}
+
+std::size_t sign_tls_cert_verify_into(
+    const crypto::TlsIdentity& id,
+    std::span<const std::uint8_t> cv_input,
+    std::span<std::uint8_t> out_sig,
+    std::uint16_t& out_sig_scheme) {
+    if (id.key_type == crypto::TlsKeyType::MlDsa65) {
+        out_sig_scheme = kSigMlDsa65;
+        if (out_sig.size() < pqc::kMlDsa65SigBytes) return 0;
+        auto sig_span = std::span<std::uint8_t, pqc::kMlDsa65SigBytes>(out_sig.data(), pqc::kMlDsa65SigBytes);
+        if (id.preexpanded_mldsa65) [[likely]] {
+            const auto* ctx = static_cast<const pqc::MlDsa65SigningContext*>(id.preexpanded_mldsa65.get());
+            if (ctx->initialized() && ctx->sign_hedged(cv_input, sig_span, {}, false)) {
+                return pqc::kMlDsa65SigBytes;
+            }
+        }
+        if (id.extended_private_key.size() == pqc::kMlDsa65SkBytes) {
+            auto sig = pqc::ml_dsa_65_sign(
+                std::span<const std::uint8_t, pqc::kMlDsa65SkBytes>(id.extended_private_key.data(), pqc::kMlDsa65SkBytes),
+                cv_input, {}, false);
+            std::memcpy(out_sig.data(), sig.data(), pqc::kMlDsa65SigBytes);
+            return pqc::kMlDsa65SigBytes;
+        }
+        auto kp = pqc::ml_dsa_65_keygen_internal(id.private_key);
+        auto sig = pqc::ml_dsa_65_sign(kp.sk.cspan(), cv_input, {}, false);
+        std::memcpy(out_sig.data(), sig.data(), pqc::kMlDsa65SigBytes);
+        return pqc::kMlDsa65SigBytes;
+    }
+    if (id.key_type == crypto::TlsKeyType::Ed25519) {
+        out_sig_scheme = kSigEd25519;
+        if (out_sig.size() < 64) return 0;
+        auto sig = crypto::ed25519_sign(id.private_key, cv_input);
+        std::memcpy(out_sig.data(), sig.data(), 64);
+        return 64;
+    }
+    out_sig_scheme = kSigEcdsaP256Sha256;
+    auto der = crypto::p256_sign_der(id.private_key, cv_input);
+    if (der.size() > out_sig.size()) return 0;
+    std::memcpy(out_sig.data(), der.data(), der.size());
+    return der.size();
 }
 
 std::vector<std::uint8_t> sign_tls_cert_verify(
     const crypto::TlsIdentity& id,
     std::span<const std::uint8_t> cv_input,
     std::uint16_t& out_sig_scheme) {
-    if (id.key_type == crypto::TlsKeyType::MlDsa65) {
-        out_sig_scheme = kSigMlDsa65;
-        if (id.extended_private_key.size() == pqc::kMlDsa65SkBytes) {
-            auto sig = pqc::ml_dsa_65_sign(
-                std::span<const std::uint8_t, pqc::kMlDsa65SkBytes>(id.extended_private_key.data(), pqc::kMlDsa65SkBytes),
-                cv_input, {}, false);
-            return std::vector<std::uint8_t>(sig.begin(), sig.end());
-        }
-        auto kp = pqc::ml_dsa_65_keygen_internal(id.private_key);
-        auto sig = pqc::ml_dsa_65_sign(kp.sk.cspan(), cv_input, {}, false);
-        return std::vector<std::uint8_t>(sig.begin(), sig.end());
-    }
-    if (id.key_type == crypto::TlsKeyType::Ed25519) {
-        out_sig_scheme = kSigEd25519;
-        auto sig = crypto::ed25519_sign(id.private_key, cv_input);
-        return std::vector<std::uint8_t>(sig.begin(), sig.end());
-    }
-    out_sig_scheme = kSigEcdsaP256Sha256;
-    return crypto::p256_sign_der(id.private_key, cv_input);
+    std::array<std::uint8_t, pqc::kMlDsa65SigBytes> buf{};
+    const std::size_t n = sign_tls_cert_verify_into(id, cv_input, buf, out_sig_scheme);
+    return std::vector<std::uint8_t>(buf.data(), buf.data() + n);
 }
 
 } // namespace fsus::tls

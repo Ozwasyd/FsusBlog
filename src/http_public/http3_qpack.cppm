@@ -41,6 +41,8 @@ public:
     [[nodiscard]] bool append(std::string_view name, std::string_view value, bool never_index = false);
     // Fast emitter for pre-validated server-managed lowercase response headers (still validates value & list limits).
     [[nodiscard]] bool append_known_lower(std::string_view lower_name, std::string_view value, bool never_index = false);
+    // Direct static-index emitter for fast headers (skips static table name scan; static_idx < 0 emits literal lower name).
+    [[nodiscard]] bool append_fast_header(int static_name_idx, std::string_view lower_name, std::string_view value, bool never_index = false);
     // Zero-scan fast emitters for hot response content-type and content-length headers (static index or pre-baked wire).
     [[nodiscard]] bool append_content_type(std::string_view type);
     [[nodiscard]] bool append_content_length(std::size_t size);

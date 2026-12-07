@@ -130,6 +130,12 @@ public:
                               quic::QuicConnection::DatagramSinkRef sink,
                               std::size_t max_datagrams = 64,
                               FileReaderRef read_file = {});
+    // Zero-copy direct-into-caller-slot transmit variant (seals straight into UDP tx_storage).
+    std::size_t poll_transmit_direct(std::int64_t now_ns,
+                                     quic::QuicConnection::DirectSlotAcquireRef acquire_slot,
+                                     quic::QuicConnection::DirectSlotCommitRef commit_slot,
+                                     std::size_t max_datagrams = 64,
+                                     FileReaderRef read_file = {});
 
     void on_timeout(std::int64_t now_ns, FileReaderRef read_file = {});
     [[nodiscard]] std::int64_t next_deadline_ns() const noexcept;

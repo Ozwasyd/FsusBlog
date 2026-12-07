@@ -577,9 +577,27 @@ bool ServerConnection::respond_on_stream(RequestStream& st, http::Response respo
         }
     }
 
-    // Emit zero-alloc inline fast headers first (guaranteed non-hop-by-hop, non-security, pre-lowercased).
+    // Emit zero-alloc inline fast headers first (direct QPACK static table index lookup; skips name scan).
+    auto qpack_static_idx_for_fast_header = [](http::Response::FastHeaderId id) noexcept -> int {
+        switch (id) {
+            case http::Response::FastHeaderId::CacheControl: return 36;
+            case http::Response::FastHeaderId::ContentEncoding: return 43;
+            case http::Response::FastHeaderId::Vary: return 59;
+            case http::Response::FastHeaderId::ETag: return 7;
+            default: return -1;
+        }
+    };
     for (const auto& fh : response.fast_headers()) {
-        if (!enc.append_known_lower(http::Response::fast_header_lower_name(fh.id), fh.value())) {
+        if (!enc.append_fast_header(qpack_static_idx_for_fast_header(fh.id),
+                                    http::Response::fast_header_lower_name(fh.id), fh.value())) {
+            close_resp_fd();
+            quic_.reset_stream(sid, h3_error::InternalError);
+            release_request_stream(sid);
+            return true;
+        }
+    }
+    if (const auto etag = response.fast_etag(); !etag.empty()) {
+        if (!enc.append_fast_header(7, "etag", etag)) {
             close_resp_fd();
             quic_.reset_stream(sid, h3_error::InternalError);
             release_request_stream(sid);
@@ -692,46 +710,40 @@ bool ServerConnection::respond_on_stream(RequestStream& st, http::Response respo
     std::array<std::uint8_t, 16> fh_buf;
     const std::size_t tlen = quic::write_varint(fh_buf.data(), fh_buf.size(), frame_type::Headers);
     const std::size_t llen = quic::write_varint(fh_buf.data() + tlen, fh_buf.size() - tlen, encoded_headers_.size());
-    const std::size_t hdr_total = tlen + llen + encoded_headers_.size();
-    const std::size_t wrote_hdr = quic_.write_stream_pair(
-        sid, std::span<const std::uint8_t>(fh_buf.data(), tlen + llen), encoded_headers_, end_with_headers);
-    if (wrote_hdr != hdr_total) {
+
+    // Fused single-lookup HEADERS (+ immediate DATA+FIN for in-memory responses fitting the QUIC send window):
+    // replaces 4 find_stream() lookups with 1 and skips moving Response onto RequestStream!
+    std::array<std::uint8_t, 16> dfh_buf;
+    std::span<const std::uint8_t> data_prefix{};
+    std::span<const std::uint8_t> data_body{};
+    if (!end_with_headers && !is_file) {
+        const auto mem = response_mem_body(response);
+        if (mem.size() <= OutboundDataFrameChunk) [[likely]] {
+            const std::size_t dtlen = quic::write_varint(dfh_buf.data(), dfh_buf.size(), frame_type::Data);
+            const std::size_t dllen = quic::write_varint(dfh_buf.data() + dtlen, dfh_buf.size() - dtlen, mem.size());
+            data_prefix = std::span<const std::uint8_t>(dfh_buf.data(), dtlen + dllen);
+            data_body = mem;
+        }
+    }
+    const auto wr = quic_.write_h3_response_inline(
+        sid,
+        std::span<const std::uint8_t>(fh_buf.data(), tlen + llen),
+        encoded_headers_,
+        end_with_headers,
+        data_prefix,
+        data_body,
+        StreamSendHighWater);
+    if (wr == quic::QuicConnection::InlineH3WriteResult::Failed) {
         close_resp_fd();
         quic_.reset_stream(sid, h3_error::InternalError);
         release_request_stream(sid);
         return true;
     }
-
-    if (end_with_headers) {
-        close_resp_fd();
+    if (wr == quic::QuicConnection::InlineH3WriteResult::Complete) {
+        if (end_with_headers) close_resp_fd();
         ++streams_completed_delta_;
         release_request_stream(sid);
         return true;
-    }
-
-    // Shortest-path immediate DATA+FIN emission for in-memory responses fitting the QUIC stream send window:
-    // eliminates moving Response onto RequestStream, pushing/erasing respond_rr_order_, and an extra pump() pass!
-    if (!is_file) {
-        const auto mem = response_mem_body(response);
-        if (mem.size() <= OutboundDataFrameChunk) [[likely]] {
-            std::array<std::uint8_t, 16> dfh_buf;
-            const std::size_t dtlen = quic::write_varint(dfh_buf.data(), dfh_buf.size(), frame_type::Data);
-            const std::size_t dllen = quic::write_varint(dfh_buf.data() + dtlen, dfh_buf.size() - dtlen, mem.size());
-            const std::size_t need = dtlen + dllen + mem.size();
-            const std::size_t buffered = quic_.stream_send_buffered(sid);
-            if (buffered < StreamSendHighWater && quic_.stream_send_room(sid) >= need) [[likely]] {
-                const std::size_t wrote_data = quic_.write_stream_pair(
-                    sid, std::span<const std::uint8_t>(dfh_buf.data(), dtlen + dllen), mem, true);
-                if (wrote_data == need) [[likely]] {
-                    ++streams_completed_delta_;
-                    release_request_stream(sid);
-                    return true;
-                }
-                quic_.reset_stream(sid, h3_error::InternalError);
-                release_request_stream(sid);
-                return true;
-            }
-        }
     }
 
     // Release oversized request buffers while preserving warm small capacities for recycling.
@@ -1213,6 +1225,16 @@ std::size_t ServerConnection::poll_transmit(std::int64_t now_ns,
     ensure_local_uni_streams();
     (void)pump(now_ns, read_file);
     return quic_.poll_transmit(now_ns, sink, max_datagrams);
+}
+
+std::size_t ServerConnection::poll_transmit_direct(std::int64_t now_ns,
+                                                   quic::QuicConnection::DirectSlotAcquireRef acquire_slot,
+                                                   quic::QuicConnection::DirectSlotCommitRef commit_slot,
+                                                   std::size_t max_datagrams,
+                                                   FileReaderRef read_file) {
+    ensure_local_uni_streams();
+    (void)pump(now_ns, read_file);
+    return quic_.poll_transmit_direct(now_ns, acquire_slot, commit_slot, max_datagrams);
 }
 
 void ServerConnection::on_timeout(std::int64_t now_ns, FileReaderRef read_file) {

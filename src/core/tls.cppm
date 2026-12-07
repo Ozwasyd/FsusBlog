@@ -130,6 +130,29 @@ struct ParsedX509Cert {
     const crypto::TlsIdentity& id,
     std::span<const std::uint8_t> cv_input,
     std::uint16_t& out_sig_scheme);
+// Zero-allocation variant writing directly into a caller-provided stack buffer (returns bytes written, 0 on failure).
+[[nodiscard]] std::size_t sign_tls_cert_verify_into(
+    const crypto::TlsIdentity& id,
+    std::span<const std::uint8_t> cv_input,
+    std::span<std::uint8_t> out_sig,
+    std::uint16_t& out_sig_scheme);
+
+// Process-local wait-free RCU STEK stateless ticket sealer/opener shared by TCP TLS 1.3 and QUIC/HTTP/3.
+struct TlsSealedTicketPayload {
+    std::uint16_t cipher = 0;
+    bool pq_only = false;
+    std::array<std::uint8_t, 48> psk{};
+    std::size_t psk_len = 0;
+    std::int64_t issued_s = 0;
+    std::int64_t expires_s = 0;
+    std::uint32_t age_add = 0;
+    std::string alpn;
+    std::string sni;
+};
+
+inline constexpr std::uint32_t kDefaultTlsTicketLifetimeS = 3600;
+[[nodiscard]] std::vector<std::uint8_t> seal_stateless_session_ticket(const TlsSealedTicketPayload& payload);
+[[nodiscard]] bool open_stateless_session_ticket(std::span<const std::uint8_t> wire, TlsSealedTicketPayload& out);
 
 // =============================================================================
 // Zero-Allocation Incremental TLS 1.3 Transcript Hasher (SHA-256 / SHA-384)
@@ -252,6 +275,9 @@ public:
     Tls13TcpServer(const Tls13TcpServer&) = delete;
     Tls13TcpServer& operator=(const Tls13TcpServer&) = delete;
 
+    // Securely wipes all cryptographic state and resets buffers for connection-pool reuse.
+    void reset_for_reuse(TlsTcpServerConfig cfg) noexcept;
+
     // Feeds encrypted TCP bytes from the wire.
     // Appends decrypted application bytes to out_app_plain (once handshake completes) and
     // appends outgoing encrypted/handshake TLS records to out_wire_tx.
@@ -259,6 +285,14 @@ public:
     [[nodiscard]] bool feed_encrypted(
         std::span<const std::uint8_t> wire_rx,
         std::string& out_app_plain,
+        std::vector<std::uint8_t>& out_wire_tx);
+    // Direct binary RX overload (e.g., H2-over-TLS decrypting straight into h2.input without intermediate copy).
+    [[nodiscard]] bool feed_encrypted_into(
+        std::span<const std::uint8_t> wire_rx,
+        std::uint8_t* dst,
+        std::size_t& dst_end,
+        std::size_t dst_cap,
+        std::string& overflow_plain,
         std::vector<std::uint8_t>& out_wire_tx);
 
     // Encrypts application plaintext into one or more RFC 8446 §5 TLS 1.3 application records.
@@ -322,6 +356,7 @@ private:
     std::vector<std::uint8_t> wire_rx_buf_;
     std::size_t wire_rx_head_ = 0;
     std::vector<std::uint8_t> hs_rx_buf_;
+    std::size_t hs_rx_head_ = 0;
     TlsTranscriptHash transcript_{};
     std::array<std::uint8_t, 48> client_hs_secret_{};
     std::array<std::uint8_t, 48> server_hs_secret_{};
@@ -435,10 +470,12 @@ private:
     std::array<std::uint8_t, 32> x25519_pub_{};
     pqc::MlKem768KeyPair mlkem_kp_{};
     crypto::P256KeyPair p256_kp_{};
+    bool has_p256_kp_ = false;
 
     std::vector<std::uint8_t> wire_rx_buf_;
     std::size_t wire_rx_head_ = 0;
     std::vector<std::uint8_t> hs_rx_buf_;
+    std::size_t hs_rx_head_ = 0;
     TlsTranscriptHash transcript_{};
     std::array<std::uint8_t, 48> handshake_secret_{};
     std::array<std::uint8_t, 48> client_hs_secret_{};

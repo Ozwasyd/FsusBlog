@@ -288,6 +288,7 @@ struct TlsIdentity {
     TlsKeyType key_type = TlsKeyType::P256;
     std::array<std::uint8_t, 32> private_key{}; // P-256 scalar, Ed25519 seed, or ML-DSA-65 32B seed
     std::vector<std::uint8_t> extended_private_key; // Optional full 4032B ML-DSA-65 sk (when not seed-backed)
+    std::shared_ptr<const void> preexpanded_mldsa65; // Optional immutable pqc::MlDsa65SigningContext (zero Matrix A expand per handshake)
     std::vector<std::vector<std::uint8_t>> cert_chain_der; // Leaf certificate first
     std::vector<std::uint8_t> tls13_cert_handshake_msg; // Pre-serialized RFC 8446 Certificate handshake message
 };

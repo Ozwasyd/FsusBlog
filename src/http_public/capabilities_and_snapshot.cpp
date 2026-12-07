@@ -5,6 +5,7 @@ import fsus.types;
 import fsus.sys;
 import fsus.secure_mem;
 import fsus.crypto;
+import fsus.drbg;
 import fsus.pqc;
 import fsus.pkcs11;
 import fsus.keystore;
@@ -1347,7 +1348,7 @@ SiteCapabilities SiteCapabilities::from_environment() {
 }
 
 // =============================================================================
-// ColdArticleCache (64-Shard FastParkingMutex Reactor Probe + WorkPool SingleFlight)
+// ColdArticleCache (64-Shard Wait-Free RCU Reactor Probe + WorkPool SingleFlight)
 // =============================================================================
 ColdArticleCache::ColdArticleCache(std::size_t max_bytes)
     : max_bytes_per_shard_(std::max<std::size_t>(64 * 1024, max_bytes / NumShards)) {}
@@ -1356,12 +1357,13 @@ std::shared_ptr<const PublishedArticleArtifact> ColdArticleCache::try_get_nonblo
     std::int32_t article_id, ArticleArtifactFormat format) noexcept {
     const auto key = (static_cast<std::uint64_t>(static_cast<std::uint32_t>(article_id)) << 1) |
         static_cast<std::uint8_t>(format);
-    Shard& sh = shards_[static_cast<std::size_t>(static_cast<std::uint32_t>(article_id) * 2654435761u) & (NumShards - 1)];
-    if (!sh.mu.try_lock()) return nullptr; // Never wait on reactor thread!
-    std::unique_lock lk(sh.mu, std::adopt_lock);
-    auto it = sh.index.find(key);
-    if (it == sh.index.end()) return nullptr;
-    return it->second->art;
+    const Shard& sh = shards_[static_cast<std::size_t>(static_cast<std::uint32_t>(article_id) * 2654435761u) & (NumShards - 1)];
+    const auto guard = sh.read_index.read_guard();
+    if (!guard) return nullptr;
+    for (const auto& e : *guard.get()) {
+        if (e.key == key) return e.art;
+    }
+    return nullptr;
 }
 
 std::shared_ptr<const PublishedArticleArtifact> ColdArticleCache::get_or_render(
@@ -1429,8 +1431,9 @@ std::shared_ptr<const PublishedArticleArtifact> ColdArticleCache::get_or_render(
         }
     }
 
-    // Destroy evicted response buffers outside the shard lock, after waking followers.
+    // Destroy evicted response buffers and retired RCU shard snapshots outside the shard lock, after waking followers.
     std::list<LruItem> evicted;
+    std::vector<std::shared_ptr<const ShardIndex>> retired_indices;
     {
         std::lock_guard lk(sh.mu);
         if (produced) {
@@ -1453,6 +1456,15 @@ std::shared_ptr<const PublishedArticleArtifact> ColdArticleCache::get_or_render(
                         evicted.splice(evicted.end(), sh.lru, std::prev(sh.lru.end()));
                     }
                     sh.current_bytes += item_bytes;
+                    // Publish wait-free RCU snapshot of shard entries in MRU order for zero-lock reactor probes.
+                    auto next_idx = std::make_shared<ShardIndex>();
+                    next_idx->reserve(sh.lru.size());
+                    for (const auto& item : sh.lru) {
+                        next_idx->push_back(ReadEntry{item.key, item.art});
+                    }
+                    sh.read_index.store(std::move(next_idx), [&](std::shared_ptr<const ShardIndex> old) noexcept {
+                        try { retired_indices.push_back(std::move(old)); } catch (...) {}
+                    });
                 } catch (const std::bad_alloc&) {
                     // A successful render is still usable if the optional cache cannot store it.
                 }
@@ -1479,20 +1491,40 @@ std::shared_ptr<const PublishedArticleArtifact> ColdArticleCache::get_or_render(
 }
 
 // =============================================================================
-// RelatedReadingLru (Bounded 256-Entry LRU Cache with Wait-Free Reactor Probe)
+// RelatedReadingLru (Bounded 256-Entry LRU Cache with Single-Owner PrecompressedBlob)
 // =============================================================================
-std::shared_ptr<const std::vector<std::uint8_t>> RelatedReadingLru::get(std::int32_t article_id) {
+std::shared_ptr<const PrecompressedBlob> RelatedReadingLru::get_blob(std::int32_t article_id) {
     auto e = cache_.get(article_id);
-    return e ? std::move(e->frame) : nullptr;
+    return e ? std::move(*e) : nullptr;
+}
+
+std::shared_ptr<const PrecompressedBlob> RelatedReadingLru::try_get_blob_nonblocking(std::int32_t article_id) noexcept {
+    auto e = cache_.try_get_nonblocking(article_id);
+    return e ? std::move(*e) : nullptr;
+}
+
+void RelatedReadingLru::put_blob(std::int32_t article_id, std::shared_ptr<const PrecompressedBlob> blob) {
+    if (!blob) return;
+    cache_.put(article_id, std::move(blob));
+}
+
+std::shared_ptr<const std::vector<std::uint8_t>> RelatedReadingLru::get(std::int32_t article_id) {
+    auto blob = get_blob(article_id);
+    if (!blob) return nullptr;
+    return std::shared_ptr<const std::vector<std::uint8_t>>(blob, &blob->raw);
 }
 
 std::shared_ptr<const std::vector<std::uint8_t>> RelatedReadingLru::try_get_nonblocking(
     std::int32_t article_id,
     std::shared_ptr<const std::vector<std::uint8_t>>* out_gzip) noexcept {
-    auto e = cache_.try_get_nonblocking(article_id);
-    if (!e) return nullptr;
-    if (out_gzip) *out_gzip = std::move(e->gzip);
-    return std::move(e->frame);
+    auto blob = try_get_blob_nonblocking(article_id);
+    if (!blob) return nullptr;
+    if (out_gzip) {
+        *out_gzip = blob->gzip.empty()
+            ? nullptr
+            : std::shared_ptr<const std::vector<std::uint8_t>>(blob, &blob->gzip);
+    }
+    return std::shared_ptr<const std::vector<std::uint8_t>>(blob, &blob->raw);
 }
 
 void RelatedReadingLru::put(std::int32_t article_id, std::shared_ptr<const std::vector<std::uint8_t>> frame) {
@@ -1504,7 +1536,10 @@ void RelatedReadingLru::put_with_gzip(
     std::shared_ptr<const std::vector<std::uint8_t>> frame,
     std::shared_ptr<const std::vector<std::uint8_t>> gzip_frame) {
     if (!frame) return;
-    cache_.put(article_id, Entry{std::move(frame), std::move(gzip_frame)});
+    auto blob = std::make_shared<PrecompressedBlob>();
+    blob->raw = *frame;
+    if (gzip_frame) blob->gzip = *gzip_frame;
+    cache_.put(article_id, std::move(blob));
 }
 
 std::shared_ptr<const PublishedArticleArtifact> PublicSnapshot::try_resolve_article_artifact_nonblocking(
@@ -1545,11 +1580,16 @@ std::shared_ptr<const PublishedArticleArtifact> PublicSnapshot::resolve_article_
 void Publications::map_sfc_startup_assets(http::Router& router) const {
     if (!article_sfc_) return;
     const auto add_asset = [&](std::string_view path, const PrecompressedBlob& body, std::string_view content_type) {
-        router.add_static_get(path, [sfc = article_sfc_, blob = &body, content_type](const http::Request& request) {
+        router.add_static_get(path, [sfc_rcu = &article_sfc_rcu_, sfc = article_sfc_, blob = &body, content_type](const http::Request& request) {
             const bool gzip = request.accepts_gzip();
             http::Response response;
             response.shared_body = gzip ? blob->gzip : blob->raw;
-            response.lifetime_guard = sfc;
+            if (request.on_reactor_thread) {
+                auto g = sfc_rcu->read_guard();
+                response.rcu_pin = g.detach_pin();
+            } else {
+                response.lifetime_guard = sfc;
+            }
             response.set_content_type(content_type);
             response.set_header("Cache-Control", "public, max-age=31536000, immutable");
             response.set_header("Vary", "Accept-Encoding");
@@ -1562,10 +1602,15 @@ void Publications::map_sfc_startup_assets(http::Router& router) const {
     }
     for (const auto& style : article_sfc_->styles) add_asset(style.url, style.body, "text/css; charset=utf-8");
     for (const auto& font : article_sfc_->fonts) {
-        router.add_static_get(font.url, [sfc = article_sfc_, lease = &lease_, bytes = std::span{font.body}](const http::Request&) {
+        router.add_static_get(font.url, [sfc_rcu = &article_sfc_rcu_, sfc = article_sfc_, lease = &lease_, bytes = std::span{font.body}](const http::Request& request) {
             http::Response response;
             response.shared_body = bytes;
-            response.lifetime_guard = sfc;
+            if (request.on_reactor_thread) {
+                auto g = sfc_rcu->read_guard();
+                response.rcu_pin = g.detach_pin();
+            } else {
+                response.lifetime_guard = sfc;
+            }
             response.set_content_type("font/woff2");
             response.set_header("Cache-Control", "public, max-age=31536000, immutable");
             lease->require_current();
@@ -1576,6 +1621,7 @@ void Publications::map_sfc_startup_assets(http::Router& router) const {
 
 Publications::Publications(const SiteCapabilities& caps, pg::InstanceLease& lease)
     : caps_(caps), article_sfc_(load_public_article_sfc(caps)), lease_(lease) {
+    if (article_sfc_) article_sfc_rcu_.store(article_sfc_);
     reaper_thread_ = std::jthread([this]() {
         sys::set_thread_worker_priority();
         while (true) {
@@ -3993,11 +4039,14 @@ http::Response ServerRuntimeContext::issue_scoped_pow(
     const http::Request& req,
     std::string_view scope_key,
     std::int32_t ttl_seconds) const {
-    auto salt_raw = crypto::random_bytes(16);
-    std::string salt_hex = to_lower_hex(salt_raw);
+    std::array<std::uint8_t, 16> salt_raw{};
+    drbg::fill_random(salt_raw);
+    char salt_hex_buf[32];
+    to_lower_hex_into(salt_hex_buf, salt_raw);
+    const std::string_view salt_hex(salt_hex_buf, 32);
     const std::int32_t diff = static_cast<std::int32_t>(wire::limits::PowChallengeDifficulty);
     const std::int64_t ts_ms = unix_ms_now();
-    std::string client_nonce;
+    std::string_view client_nonce;
     if (auto cn = req.header(wire::headers::PowClientNonce); cn && !cn->empty()) {
         if (cn->size() != 32) {
             throw BusinessError(Rejection::Invalid, "Invalid proof-of-work client nonce.");
@@ -4006,9 +4055,33 @@ http::Response ServerRuntimeContext::issue_scoped_pow(
             bool hex = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
             if (!hex) throw BusinessError(Rejection::Invalid, "Invalid proof-of-work client nonce.");
         }
-        client_nonce = std::string(*cn);
+        client_nonce = *cn;
     }
-    std::string msg = std::format("{}|{}|{}|{}|{}|{}", scope_key, salt_hex, diff, ts_ms, ttl_seconds, client_nonce);
+    char msg_buf[256];
+    std::string msg_heap;
+    std::string_view msg;
+    const std::size_t est = scope_key.size() + 32 + client_nonce.size() + 48;
+    if (est <= sizeof(msg_buf)) [[likely]] {
+        char* p = msg_buf;
+        std::memcpy(p, scope_key.data(), scope_key.size()); p += scope_key.size();
+        *p++ = '|';
+        std::memcpy(p, salt_hex.data(), 32); p += 32;
+        *p++ = '|';
+        p = std::to_chars(p, msg_buf + sizeof(msg_buf), diff).ptr;
+        *p++ = '|';
+        p = std::to_chars(p, msg_buf + sizeof(msg_buf), ts_ms).ptr;
+        *p++ = '|';
+        p = std::to_chars(p, msg_buf + sizeof(msg_buf), ttl_seconds).ptr;
+        *p++ = '|';
+        if (!client_nonce.empty()) {
+            std::memcpy(p, client_nonce.data(), client_nonce.size());
+            p += client_nonce.size();
+        }
+        msg = std::string_view(msg_buf, static_cast<std::size_t>(p - msg_buf));
+    } else {
+        msg_heap = std::format("{}|{}|{}|{}|{}|{}", scope_key, salt_hex, diff, ts_ms, ttl_seconds, client_nonce);
+        msg = msg_heap;
+    }
     auto sig = crypto::hmac_sha384(pow_hmac_key, std::span<const std::uint8_t>(
         reinterpret_cast<const std::uint8_t*>(msg.data()), msg.size()));
     std::string sig_b64url = base64url_encode(sig); // 64-char base64url HMAC-SHA384

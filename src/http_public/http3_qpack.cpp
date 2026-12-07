@@ -1,3 +1,9 @@
+module;
+
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
+
 module fsus.http3.qpack;
 
 import std;
@@ -160,18 +166,24 @@ void write_literal_name(std::vector<std::uint8_t>& out, std::string_view name,
                         std::string_view value, bool never_index) {
     // RFC 9204 §4.5.6: 001 | N | H | Name Length (3+)
     if (!never_index && name.size() >= 6) {
-        std::string lower_tmp;
-        lower_tmp.resize(name.size());
+        char stack_buf[256];
+        std::string heap_buf;
+        char* dst = stack_buf;
+        if (name.size() > sizeof(stack_buf)) [[unlikely]] {
+            heap_buf.resize(name.size());
+            dst = heap_buf.data();
+        }
         for (std::size_t i = 0; i < name.size(); ++i) {
             const unsigned char c = static_cast<unsigned char>(name[i]);
-            lower_tmp[i] = static_cast<char>((c >= 'A' && c <= 'Z') ? (c + ('a' - 'A')) : c);
+            dst[i] = static_cast<char>((c >= 'A' && c <= 'Z') ? (c + ('a' - 'A')) : c);
         }
-        const std::size_t hlen = http2::hpack::huffman_encoded_len(lower_tmp);
+        const std::string_view lower_sv(dst, name.size());
+        const std::size_t hlen = http2::hpack::huffman_encoded_len(lower_sv);
         if (hlen < name.size()) {
             write_prefixed_int(out, 0x28u, 3, hlen);
             const std::size_t pos = out.size();
             out.resize(pos + hlen);
-            http2::hpack::huffman_encode_into(lower_tmp, out.data() + pos);
+            http2::hpack::huffman_encode_into(lower_sv, out.data() + pos);
             write_string_7(out, value, true);
             return;
         }
@@ -227,6 +239,24 @@ bool valid_header_name(std::string_view name) noexcept {
 }
 
 bool valid_header_value(std::string_view value) noexcept {
+    while (value.size() >= 16) {
+#if defined(__aarch64__) && defined(__clang__)
+        using Bytes = std::uint8_t __attribute__((ext_vector_type(16)));
+        Bytes bytes;
+        std::memcpy(&bytes, value.data(), sizeof bytes);
+        if (__builtin_reduce_or(((bytes < 0x20) & (bytes != '\t')) | (bytes == 0x7f)) != 0) return false;
+#elif defined(__x86_64__) || defined(_M_X64)
+        const auto bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(value.data()));
+        const auto threshold = _mm_set1_epi8(0x1f);
+        const auto control = _mm_cmpeq_epi8(_mm_max_epu8(bytes, threshold), threshold);
+        const auto tab = _mm_cmpeq_epi8(bytes, _mm_set1_epi8('\t'));
+        const auto del = _mm_cmpeq_epi8(bytes, _mm_set1_epi8(0x7f));
+        if (_mm_movemask_epi8(_mm_or_si128(_mm_andnot_si128(tab, control), del))) return false;
+#else
+        break;
+#endif
+        value.remove_prefix(16);
+    }
     for (unsigned char c : value) {
         if ((c < 0x20u && c != '\t') || c == 0x7fu) return false;
     }
@@ -640,6 +670,42 @@ bool ResponseEncoder::append_known_lower(std::string_view lower_name, std::strin
     return true;
 }
 
+bool ResponseEncoder::append_fast_header(int static_name_idx, std::string_view lower_name, std::string_view value, bool never_index) {
+    if (!started_ || fields_ >= MaxFields || lower_name.empty()) return false;
+    if (!valid_header_value(value)) return false;
+
+    const std::size_t cost = 32 + lower_name.size() + value.size();
+    if (cost > remaining_) return false;
+    remaining_ -= cost;
+    ++fields_;
+
+    if (!never_index && static_name_idx >= 0) {
+        // Fast exact-value checks for high-frequency static entries
+        if (static_name_idx == 43 && value == "gzip") {
+            write_static_indexed(out_, 43u);
+            return true;
+        }
+        if (static_name_idx == 59 && value == "Accept-Encoding") {
+            write_static_name_ref(out_, 59u, value, false);
+            return true;
+        }
+        if (static_name_idx == 36) {
+            if (value == "no-store") { write_static_indexed(out_, 40u); return true; }
+            if (value == "no-cache") { write_static_indexed(out_, 39u); return true; }
+            if (value == "max-age=0") { write_static_indexed(out_, 36u); return true; }
+            if (value == "public, max-age=31536000") { write_static_indexed(out_, 41u); return true; }
+        }
+        write_static_name_ref(out_, static_cast<std::uint32_t>(static_name_idx), value, false);
+        return true;
+    }
+    if (static_name_idx >= 0) {
+        write_static_name_ref(out_, static_cast<std::uint32_t>(static_name_idx), value, never_index);
+    } else {
+        write_literal_name_lower(out_, lower_name, value, never_index);
+    }
+    return true;
+}
+
 bool ResponseEncoder::append_content_type(std::string_view type) {
     if (!started_ || fields_ >= MaxFields) return false;
     struct FixedCt {
@@ -672,7 +738,7 @@ bool ResponseEncoder::append_content_type(std::string_view type) {
         };
         arr[0] = make_name_ref("application/octet-stream");
         arr[1] = make_indexed("text/html; charset=utf-8", 52);
-        arr[2] = make_name_ref("application/javascript; charset=utf-8");
+        arr[2] = make_name_ref("text/javascript; charset=utf-8");
         arr[3] = make_name_ref("text/css; charset=utf-8");
         arr[4] = make_indexed("application/json", 46);
         arr[5] = make_name_ref("text/plain; charset=utf-8");

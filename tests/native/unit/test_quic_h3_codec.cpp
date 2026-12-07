@@ -2,6 +2,7 @@ import std;
 import fsus.types;
 import fsus.sys;
 import fsus.crypto;
+import fsus.pqc;
 import fsus.tls;
 import fsus.http;
 import fsus.quic.wire;
@@ -1870,6 +1871,173 @@ void test_phase47_huffman_hpack_qpack_and_tls_cert() {
               << "B) (BREACH-Safe) & Pre-Serialized TLS 1.3 Certificate\n";
 }
 
+void test_phase51_quic_psk_resumption_qpack_and_direct_tx() {
+    using namespace fsus::quic;
+    using namespace fsus::http3;
+    using fsus::test::check;
+    using fsus::test::require;
+
+    // 1. Pre-expanded ML-DSA-65 TlsIdentity + zero-alloc sign_tls_cert_verify_into + verify
+    auto pq_id = std::make_shared<crypto::TlsIdentity>(tls::generate_self_signed_mldsa65_identity("resume.h3.test"));
+    require(pq_id->preexpanded_mldsa65 != nullptr, "ML-DSA-65 TlsIdentity pre-expands signing context at load/keygen");
+    {
+        std::array<std::uint8_t, 128> cv_in{};
+        for (std::size_t i = 0; i < cv_in.size(); ++i) cv_in[i] = static_cast<std::uint8_t>(i * 7 + 3);
+        std::array<std::uint8_t, 4096> sig_buf{};
+        std::uint16_t sig_scheme = 0;
+        const std::size_t sig_len = tls::sign_tls_cert_verify_into(*pq_id, cv_in, sig_buf, sig_scheme);
+        require(sig_len == pqc::kMlDsa65SigBytes && sig_scheme == 0x0905u,
+                "sign_tls_cert_verify_into writes ML-DSA-65 signature directly into stack buffer");
+        auto parsed_leaf = tls::parse_x509_der(pq_id->cert_chain_der[0]);
+        require(parsed_leaf.has_value() &&
+                tls::verify_tls_certificate_verify(*parsed_leaf, sig_scheme, cv_in, std::span(sig_buf).first(sig_len)),
+                "Pre-expanded ML-DSA-65 stack signature verifies cleanly against X.509 leaf");
+    }
+
+    // 2. QUIC Stateless psk_dhe_ke Session Resumption (Full -> NST -> Resumed + Tampered Fallback + Zero 0-RTT)
+    auto run_quic_hs = [&](std::optional<tls::Tls13SessionTicket> ticket,
+                           std::size_t& out_srv_tx_bytes,
+                           bool& out_srv_resumed,
+                           bool& out_cli_resumed,
+                           std::optional<tls::Tls13SessionTicket>& out_ticket) -> bool {
+        std::int64_t now = 5'000'000'000LL;
+        const auto cli_cid = ConnectionId::from_span(as_bytes("q51cli01")).value();
+        const auto init_dcid = ConnectionId::from_span(as_bytes("q51dci01")).value();
+        const auto srv_cid = ConnectionId::from_span(as_bytes("q51srv01")).value();
+
+        QuicConnectionConfig ccfg{};
+        ccfg.role = QuicRole::Client;
+        ccfg.alpn = "h3";
+        ccfg.client_sni = "resume.h3.test";
+        ccfg.resumption_ticket = std::move(ticket);
+        QuicConnection cli(ccfg, cli_cid, init_dcid, now);
+
+        QuicConnectionConfig scfg{};
+        scfg.role = QuicRole::Server;
+        scfg.tls_identity = pq_id;
+        scfg.alpn = "h3";
+        QuicConnection srv(scfg, srv_cid, init_dcid, cli_cid, now);
+
+        out_srv_tx_bytes = 0;
+        std::array<std::uint8_t, MaxUdpDatagramBytes> direct_buf{};
+        for (int round = 0; round < 16; ++round) {
+            std::size_t moved = 0;
+            // Client -> Server using poll_transmit_direct (tests zero-memcpy direct slot emission!)
+            (void)cli.poll_transmit_direct(
+                now,
+                [&]() noexcept { return std::span<std::uint8_t>(direct_buf); },
+                [&](std::size_t n) noexcept -> bool {
+                    if (n > 0) {
+                        ++moved;
+                        (void)srv.on_datagram_inplace(std::span<std::uint8_t>(direct_buf.data(), n), now);
+                    }
+                    return true;
+                },
+                32);
+            // Server -> Client using poll_transmit_direct
+            (void)srv.poll_transmit_direct(
+                now,
+                [&]() noexcept { return std::span<std::uint8_t>(direct_buf); },
+                [&](std::size_t n) noexcept -> bool {
+                    if (n > 0) {
+                        ++moved;
+                        out_srv_tx_bytes += n;
+                        (void)cli.on_datagram_inplace(std::span<std::uint8_t>(direct_buf.data(), n), now);
+                    }
+                    return true;
+                },
+                32);
+            if (cli.is_established() && srv.is_established() && moved == 0) break;
+            now += 5'000'000LL;
+        }
+        if (!cli.is_established() || !srv.is_established()) return false;
+        out_srv_resumed = srv.resumed_psk();
+        out_cli_resumed = cli.resumed_psk();
+        out_ticket = cli.take_received_ticket();
+        return true;
+    };
+
+    std::size_t full_tx = 0, resumed_tx = 0, bad_tx = 0;
+    bool sr1 = false, cr1 = false, sr2 = false, cr2 = false, sr3 = false, cr3 = false;
+    std::optional<tls::Tls13SessionTicket> tkt1, tkt2, tkt3;
+    require(run_quic_hs(std::nullopt, full_tx, sr1, cr1, tkt1), "Full QUIC PQ-TLS 1.3 handshake succeeds");
+    require(!sr1 && !cr1 && tkt1.has_value() && !tkt1->ticket.empty() && tkt1->alpn == "h3",
+            "Full QUIC handshake mints stateless NewSessionTicket bound to ALPN h3");
+
+    require(run_quic_hs(*tkt1, resumed_tx, sr2, cr2, tkt2), "Resumed QUIC psk_dhe_ke handshake succeeds");
+    require(sr2 && cr2 && resumed_tx + 4000 < full_tx && tkt2.has_value(),
+            "Resumed QUIC handshake skips ML-DSA-65 Certificate+CertificateVerify (>4 KiB smaller) and rotates ticket");
+
+    auto bad_tkt = *tkt2;
+    bad_tkt.ticket[bad_tkt.ticket.size() / 2] ^= 0xFFu;
+    require(run_quic_hs(bad_tkt, bad_tx, sr3, cr3, tkt3) && !sr3 && !cr3,
+            "Tampered QUIC resumption ticket gracefully falls back to full authenticated handshake");
+
+    // 3. QPACK fixed "text/javascript; charset=utf-8" content-type + 98B inline SHA-384 ETag round-trip over H3
+    {
+        std::vector<std::uint8_t> block;
+        qpack::ResponseEncoder enc(block);
+        const std::string sha384_etag = "\"" + std::string(96, 'f') + "\"";
+        require(enc.begin(200) &&
+                enc.append_content_type("text/javascript; charset=utf-8") &&
+                enc.append_fast_header(7, "etag", sha384_etag),
+                "QPACK encodes text/javascript; charset=utf-8 and 98B ETag via static index 7");
+        std::vector<qpack::Header> decoded;
+        require(qpack::decode_field_section(block, decoded) == qpack::DecodeStatus::Ok,
+                "QPACK block decodes cleanly");
+        bool saw_js = false, saw_etag = false;
+        for (const auto& h : decoded) {
+            if (h.name == "content-type" && h.value == "text/javascript; charset=utf-8") saw_js = true;
+            if (h.name == "etag" && h.value == sha384_etag) saw_etag = true;
+        }
+        require(saw_js && saw_etag, "QPACK preserves exact text/javascript; charset=utf-8 and 98B ETag");
+    }
+
+    // 4. EventPoller Dekker wait-elision + DirWatcher synchronous rename detection
+    {
+        sys::EventPoller ep;
+        ep.enable_wait_elision();
+        // Wake while NOT in wait_ns: elided cleanly with zero block
+        ep.wake();
+        ep.enter_wait_check();
+        ep.cancel_wait();
+        // Wake from another thread while inside wait_ns: wakes immediately!
+        std::jthread waker([&ep]() {
+            std::this_thread::sleep_for(std::chrono::milliseconds(15));
+            ep.wake();
+        });
+        std::array<sys::EventPoller::Event, 4> evs{};
+        const auto t0 = monotonic_ns();
+        ep.enter_wait_check();
+        (void)ep.wait_ns(evs, 2'000'000'000LL);
+        const auto dt_ms = (monotonic_ns() - t0) / 1'000'000LL;
+        require(dt_ms < 1000, "EventPoller Dekker wait-elision wakes sleeping reactor promptly");
+    }
+    {
+        const auto wdir = std::filesystem::temp_directory_path() / std::format("fsus-dw-{}", monotonic_ns());
+        std::filesystem::create_directories(wdir);
+        struct WCleanup {
+            std::filesystem::path p;
+            ~WCleanup() { std::error_code ec; std::filesystem::remove_all(p, ec); }
+        } wc{wdir};
+        sys::DirWatcher dw;
+        require(dw.valid() && dw.watch_dir(wdir.string()), "DirWatcher watches temp directory");
+        (void)dw.poll_dirty();
+        require(!dw.has_pending_nonblocking(), "DirWatcher starts clean");
+        {
+            std::ofstream ofs(wdir / "a.tmp", std::ios::binary);
+            ofs << "hello";
+        }
+        std::filesystem::rename(wdir / "a.tmp", wdir / "a.js");
+        require(dw.has_pending_nonblocking() && dw.poll_dirty(),
+                "DirWatcher detects atomic rename immediately and non-destructively via has_pending_nonblocking()");
+        require(!dw.has_pending_nonblocking(), "DirWatcher returns clean after poll_dirty()");
+    }
+
+    std::cout << "  [PASS] Phase 51 QUIC Stateless PSK Resumption (full=" << full_tx
+              << "B vs resumed=" << resumed_tx << "B), Pre-Expanded ML-DSA-65, QPACK & DirWatcher\n";
+}
+
 const fsus::test::Registrar reg_quic_crypto{"quic", "tls_crypto_udp_primitives", fsus::test::Tier::Fast, test_quic_tls_crypto_and_udp_primitives};
 const fsus::test::Registrar reg_quic_wire{"quic", "wire_and_packet_crypto", fsus::test::Tier::Fast, test_quic_wire_and_packet_crypto};
 const fsus::test::Registrar reg_quic_tls{"quic", "tls13_handshake", fsus::test::Tier::Fast, test_quic_tls13_handshake};
@@ -1878,5 +2046,6 @@ const fsus::test::Registrar reg_quic_p43{"quic", "phase43_large_stream_and_scala
 const fsus::test::Registrar reg_h3_qpack{"http3", "qpack_and_connection", fsus::test::Tier::Fast, test_http3_qpack_and_connection};
 const fsus::test::Registrar reg_p6_io{"http3", "phase6_platform_io_and_headers", fsus::test::Tier::Fast, test_phase6_platform_io_and_request_headers};
 const fsus::test::Registrar reg_p47_net{"http3", "phase47_huffman_hpack_qpack_and_tls_cert", fsus::test::Tier::Fast, test_phase47_huffman_hpack_qpack_and_tls_cert};
+const fsus::test::Registrar reg_p51_quic{"http3", "phase51_quic_psk_resumption_qpack_and_direct_tx", fsus::test::Tier::Fast, test_phase51_quic_psk_resumption_qpack_and_direct_tx};
 
 } // namespace

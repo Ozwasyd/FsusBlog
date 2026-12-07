@@ -1240,11 +1240,14 @@ void test_phase43_static_dist_cache_and_fallback() {
           std::string_view(reinterpret_cast<const char*>(gunzipped->data()), gunzipped->size()) == app_js,
           "Precompressed StaticDistCache gzip payload decompresses bit-exact");
 
-    // 2. If-None-Match -> 304 Not Modified
+    // 2. If-None-Match -> 304 Not Modified (served strictly inline on reactor via WaitFreeStripedRcu!)
     const auto r304 = http_loopback_request(port, "GET", "/assets/app.js",
                                             std::format("If-None-Match: {}\r\n", *etag));
     check(r304.status == 304 && r304.body.empty() && r304.header("ETag") == *etag,
           "StaticDistCache returns 304 Not Modified on matching If-None-Match");
+    const auto st_after_hits = srv.stats();
+    check(st_after_hits.fast_path_inline_total >= 2 && st_after_hits.worker_pool_total == 0,
+          "StaticDistCache serves clean prewarmed 200+304 strictly inline on reactor with zero WorkPool handoffs");
 
     // 3. Symlink file MUST NOT be cached or served (O_NOFOLLOW fail-closed)
     const auto r_sym = http_loopback_request(port, "GET", "/assets/escape.js");
@@ -1278,6 +1281,11 @@ void test_phase43_static_dist_cache_and_fallback() {
     check(r_late.status == 200 &&
           std::string_view(reinterpret_cast<const char*>(r_late.body.data()), r_late.body.size()) == late_body,
           "Small post-startup static file serves cleanly via sendfile fallback");
+
+    // 6. Unlinking a previously cached asset immediately evicts it from WaitFreeStripedRcu and returns 404!
+    std::filesystem::remove(tmp_dir / "assets" / "app.js");
+    const auto r_deleted = http_loopback_request(port, "GET", "/assets/app.js", "Accept-Encoding: gzip\r\n");
+    check(r_deleted.status == 404, "Deleting a cached static asset immediately evicts RCU entry and returns 404");
     (void)host;
 
     srv.stop();

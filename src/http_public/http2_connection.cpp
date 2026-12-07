@@ -663,6 +663,12 @@ bool Connection::respond(std::size_t slot, http::Response response, SinkRef sink
             return stream_error(sink, id, Internal);
         }
     }
+    if (const auto etag = response.fast_etag(); !etag.empty()) {
+        if (!encoder.append_static_name(34, etag)) {
+            close_resp_fd();
+            return stream_error(sink, id, Internal);
+        }
+    }
 
     bool has_trace = false, has_alt_svc = false;
     bool ov_nosniff = false, ov_xfo = false, ov_ref = false, ov_perm = false, ov_csp = false, ov_hsts = false;
