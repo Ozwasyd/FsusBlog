@@ -5,14 +5,16 @@ import concurrent.futures
 import gzip
 import io
 import json
+import struct
 import subprocess
 import time
 import unittest
 import urllib.parse
+import uuid
 import zipfile
 
-from tests.e2e.base import shared_stack
-from tests.support.aeds_client import decode_aeds, encode_aeds
+from tests.e2e.base import isolated_stack, shared_stack
+from tests.support.aeds_client import aeds_text, decode_aeds, encode_aeds
 
 
 class V1OpsPluginsAndShellsE2ETest(unittest.TestCase):
@@ -386,6 +388,59 @@ class V1OpsPluginsAndShellsE2ETest(unittest.TestCase):
 
         with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
             list(ex.map(burst_worker, range(32)))
+
+
+
+    def test_04_published_imports_can_be_republished(self) -> None:
+        with isolated_stack(prefix="fsusv3_import_history_") as s:
+            _, _, auth = s.ensure_admin()
+            route = "/api/binary/author/articles/import"
+
+            st, _, _, raw = s.req("POST", route, encode_aeds(240, json.dumps({
+                "title": "Single publication", "body": "Imported directly.", "published": True,
+            }).encode()), auth)
+            self.assertEqual(st, 200)
+            single, = json.loads(decode_aeds(raw)[1])["articleIds"]
+
+            zipped = io.BytesIO()
+            with zipfile.ZipFile(zipped, "w") as archive:
+                archive.writestr("published.md", "---\ntitle: ZIP publication\npublished: true\n---\nZIP body.")
+                archive.writestr("draft.md", "---\ntitle: ZIP draft\n---\nDraft body.")
+            st, _, _, raw = s.req("POST", route, zipped.getvalue(), auth)
+            self.assertEqual(st, 200)
+            zipped_public, draft = json.loads(decode_aeds(raw)[1])["articleIds"]
+
+            vault_dir = s.tmpdir / "import-history-vault"
+            vault_dir.mkdir()
+            (vault_dir / "note.md").write_text(
+                "---\ntitle: Vault publication\npublished: true\n---\nVault body.", encoding="utf-8")
+            payload = encode_aeds(240, json.dumps({"vaultDir": str(vault_dir)}).encode())
+            st, _, _, raw = s.req("POST", "/api/binary/author/ops/vault/sync", payload, auth)
+            self.assertEqual(st, 200)
+            self.assertEqual(json.loads(decode_aeds(raw)[1])["syncedNow"], 1)
+            vault = int(s.sql("SELECT id FROM public.article WHERE title = 'Vault publication'"))
+
+            for article in (single, zipped_public, vault):
+                with self.subTest(article=article):
+                    self.assertEqual(s.req("GET", f"/article/{article}")[0], 200)
+                    old = int(s.sql(f"SELECT publication_id FROM public.article_publication WHERE article_id = {article}"))
+                    recorded = s.sql(
+                        "SELECT count(*) FROM public.article_publication_history h "
+                        "JOIN public.article_publication p USING (article_id, publication_id, revision, publication_no) "
+                        f"WHERE h.article_id = {article} AND h.event_no = 1 AND h.kind = 'publish' "
+                        "AND h.happened_at = p.published_at AND h.xmin = p.xmin"
+                    )
+                    publish = struct.pack("<iq", article, 1) + uuid.uuid4().bytes + aeds_text("Republished import")
+                    publish += aeds_text("Replacement body.")
+                    st, _, _, _ = s.req("POST", "/api/v2/authoring/publish.aeds", encode_aeds(32771, publish), auth)
+                    self.assertEqual(st, 200, "An imported publication must support normal replacement")
+                    self.assertEqual(recorded, "1", "Initial history and publication must be committed together")
+                    self.assertEqual(s.sql(
+                        f"SELECT supersedes_id FROM public.article_publication_history WHERE article_id = {article} AND event_no = 2"
+                    ), str(old))
+
+            self.assertEqual(s.req("GET", f"/article/{draft}")[0], 404)
+            self.assertEqual(s.sql(f"SELECT count(*) FROM public.article_publication_history WHERE article_id = {draft}"), "0")
 
 
 if __name__ == "__main__":

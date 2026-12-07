@@ -125,7 +125,7 @@ class IntegrityThemeAndCliE2ETest(unittest.TestCase):
 
     def test_03_offline_cli_operations_and_sqlite_legacy_migration(self) -> None:
         s = shared_stack()
-        s.ensure_admin()
+        _, _, auth = s.ensure_admin()
         art_id, _ = s.ensure_articles()
         sub_frame = s.ensure_subscription()
 
@@ -183,6 +183,23 @@ class IntegrityThemeAndCliE2ETest(unittest.TestCase):
         )
         got_ovf = int(s.sql("SELECT length(body) FROM public.article WHERE title = 'Legacy V1 Overflow'"))
         self.assertEqual(got_ovf, len(long_overflow_body))
+
+        imported = int(s.sql("SELECT id FROM public.article WHERE title = 'Legacy V1 Short'"))
+        old_publication = s.sql(f"SELECT publication_id FROM public.article_publication WHERE article_id = {imported}")
+        recorded = s.sql(
+            "SELECT count(*) FROM public.article_publication_history h "
+            "JOIN public.article_publication p USING (article_id, publication_id, revision, publication_no) "
+            f"WHERE h.article_id = {imported} AND h.event_no = 1 AND h.kind = 'publish' "
+            "AND h.happened_at = p.published_at AND h.xmin = p.xmin"
+        )
+        frame = encode_aeds(32771, struct.pack("<iq", imported, 1) + uuid.uuid4().bytes
+                            + aeds_text("Legacy V1 Short") + aeds_text("Replacement legacy body."))
+        st, _, _, _ = s.req("POST", "/api/v2/authoring/publish.aeds", frame, auth)
+        self.assertEqual(st, 200)
+        self.assertEqual(recorded, "1")
+        self.assertEqual(s.sql(
+            f"SELECT supersedes_id FROM public.article_publication_history WHERE article_id = {imported} AND event_no = 2"
+        ), old_publication)
 
     def test_04_publish_saved_revision_retains_bytes_and_receipt(self) -> None:
         s = shared_stack()

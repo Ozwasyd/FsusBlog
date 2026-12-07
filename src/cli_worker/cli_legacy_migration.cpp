@@ -807,8 +807,14 @@ int cmd_migrate_legacy_ext(std::span<const std::string_view> rest) {
             }
             if (!pub_aids.empty()) {
                 pipe.push_back({
-                    "INSERT INTO public.article_publication (article_id, revision, publication_no, published_at) "
-                    "SELECT aid, 1, 1, $2 FROM unnest($1::int4[]) AS aid",
+                    "WITH ins_pub AS ("
+                    "  INSERT INTO public.article_publication (article_id, revision, publication_no, published_at) "
+                    "  SELECT aid, 1, 1, $2 FROM unnest($1::int4[]) AS aid "
+                    "  RETURNING article_id, revision, publication_no, publication_id, published_at"
+                    ") INSERT INTO public.article_publication_history "
+                    "  (article_id, event_no, revision, publication_no, publication_id, kind, reason, happened_at) "
+                    "SELECT article_id, 1, revision, publication_no, publication_id, 'publish', 'legacy-migration', published_at "
+                    "FROM ins_pub",
                     p_pub, {}, true
                 });
                 pipe.push_back({
