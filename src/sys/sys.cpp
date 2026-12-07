@@ -37,6 +37,7 @@ module;
 #endif
 #include <sys/epoll.h>
 #include <sys/eventfd.h>
+#include <sys/inotify.h>
 #include <sys/prctl.h>
 #include <sys/random.h>
 #include <sys/sendfile.h>
@@ -635,33 +636,48 @@ std::optional<RegularFile> try_open_static_file(std::string_view root, std::stri
         return std::nullopt;
     }
     while (root.size() > 1 && root.back() == '/') root.remove_suffix(1);
-    const auto path = std::format("{}/{}", root, relative);
+    if (root.size() + 1 + relative.size() >= 4096) return std::nullopt;
+    char path_buf[4096];
+    std::memcpy(path_buf, root.data(), root.size());
+    path_buf[root.size()] = '/';
+    std::memcpy(path_buf + root.size() + 1, relative.data(), relative.size());
+    path_buf[root.size() + 1 + relative.size()] = '\0';
     constexpr int flags = O_RDONLY | O_CLOEXEC | O_NONBLOCK;
     FileFd file;
 #if defined(__APPLE__) && defined(O_NOFOLLOW_ANY)
-    file = FileFd(::open(path.c_str(), flags | O_NOFOLLOW_ANY));
+    file = FileFd(::open(path_buf, flags | O_NOFOLLOW_ANY));
     if (!file.valid() && errno != ELOOP && errno != EINVAL) return std::nullopt;
 #elif defined(__linux__) && defined(SYS_openat2) && defined(RESOLVE_NO_SYMLINKS)
     const struct open_how how{.flags = flags, .mode = 0, .resolve = RESOLVE_NO_SYMLINKS};
-    file = FileFd(static_cast<int>(::syscall(SYS_openat2, AT_FDCWD, path.c_str(), &how, sizeof(how))));
+    file = FileFd(static_cast<int>(::syscall(SYS_openat2, AT_FDCWD, path_buf, &how, sizeof(how))));
     if (!file.valid() && errno != ELOOP && errno != ENOSYS && errno != EPERM) return std::nullopt;
 #endif
     if (!file.valid()) {
         // Older kernels and trusted symlink ancestors of the configured root use an anchored walk.
         // This name-based check rejects misses cheaply; only fstat below authorizes the response.
         struct stat hint{};
-        if (::lstat(path.c_str(), &hint) != 0 || !S_ISREG(hint.st_mode)) return std::nullopt;
+        if (::lstat(path_buf, &hint) != 0 || !S_ISREG(hint.st_mode)) return std::nullopt;
         constexpr int directory_flags = O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW;
-        DirFd dir(::open(std::string(root).c_str(), directory_flags));
+        char root_buf[4096];
+        std::memcpy(root_buf, root.data(), root.size());
+        root_buf[root.size()] = '\0';
+        DirFd dir(::open(root_buf, directory_flags));
         if (!dir.valid()) return std::nullopt;
+        char comp_buf[512];
         for (auto slash = relative.find('/'); slash != std::string_view::npos; slash = relative.find('/')) {
             const auto component = relative.substr(0, slash);
             relative.remove_prefix(slash + 1);
             if (component.empty() || component == ".") continue;
-            dir = DirFd(::openat(dir.native(), std::string(component).c_str(), directory_flags));
+            if (component.size() >= sizeof(comp_buf)) return std::nullopt;
+            std::memcpy(comp_buf, component.data(), component.size());
+            comp_buf[component.size()] = '\0';
+            dir = DirFd(::openat(dir.native(), comp_buf, directory_flags));
             if (!dir.valid()) return std::nullopt;
         }
-        file = FileFd(::openat(dir.native(), std::string(relative).c_str(), flags | O_NOFOLLOW));
+        if (relative.size() >= sizeof(comp_buf)) return std::nullopt;
+        std::memcpy(comp_buf, relative.data(), relative.size());
+        comp_buf[relative.size()] = '\0';
+        file = FileFd(::openat(dir.native(), comp_buf, flags | O_NOFOLLOW));
     }
     struct stat st{};
     if (!file.valid() || ::fstat(file.native(), &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
@@ -681,6 +697,135 @@ std::optional<RegularFile> try_open_static_file(std::string_view root, std::stri
         static_cast<std::uint64_t>(st.st_ino),
         mtime_ns,
     };
+}
+
+std::optional<StaticFileStat> try_stat_static_file_at(int dir_fd, std::string_view basename) noexcept {
+    if (dir_fd < 0 || basename.empty() || basename.size() >= 256 ||
+        basename.contains('/') || basename.contains('\0') || basename == "." || basename == "..") {
+        return std::nullopt;
+    }
+    char name_buf[256];
+    std::memcpy(name_buf, basename.data(), basename.size());
+    name_buf[basename.size()] = '\0';
+    struct stat st{};
+    if (::fstatat(dir_fd, name_buf, &st, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
+        return std::nullopt;
+    }
+#if defined(__APPLE__)
+    const std::int64_t mtime_ns = static_cast<std::int64_t>(st.st_mtimespec.tv_sec) * 1'000'000'000LL +
+                                  static_cast<std::int64_t>(st.st_mtimespec.tv_nsec);
+#else
+    const std::int64_t mtime_ns = static_cast<std::int64_t>(st.st_mtim.tv_sec) * 1'000'000'000LL +
+                                  static_cast<std::int64_t>(st.st_mtim.tv_nsec);
+#endif
+    return StaticFileStat{
+        static_cast<std::size_t>(st.st_size),
+        static_cast<std::uint64_t>(st.st_dev),
+        static_cast<std::uint64_t>(st.st_ino),
+        mtime_ns,
+    };
+}
+
+DirWatcher::DirWatcher() noexcept {
+#if defined(__linux__)
+    watch_fd_ = ::inotify_init1(IN_NONBLOCK | IN_CLOEXEC);
+#elif defined(__APPLE__)
+    watch_fd_ = ::kqueue();
+    if (watch_fd_ >= 0) set_cloexec_nonblock(watch_fd_, false);
+#endif
+}
+
+DirWatcher::~DirWatcher() noexcept {
+    for (int fd : dir_fds_) {
+        if (fd >= 0) ::close(fd);
+    }
+    dir_fds_.clear();
+    if (watch_fd_ >= 0) {
+        ::close(watch_fd_);
+        watch_fd_ = -1;
+    }
+}
+
+bool DirWatcher::watch_dir(std::string_view dir_path) noexcept {
+    if (watch_fd_ < 0 || dir_path.empty() || dir_path.size() >= 4096 || dir_path.contains('\0')) return false;
+    for (const auto& existing : watched_paths_) {
+        if (existing == dir_path) return true;
+    }
+    if (watched_paths_.size() >= 64) return false; // Bound kernel watch descriptors
+    char path_buf[4096];
+    std::memcpy(path_buf, dir_path.data(), dir_path.size());
+    path_buf[dir_path.size()] = '\0';
+#if defined(__linux__)
+    constexpr std::uint32_t kMask =
+        IN_MOVED_TO | IN_MOVED_FROM | IN_CREATE | IN_DELETE | IN_CLOSE_WRITE | IN_MODIFY | IN_ATTRIB | IN_MOVE_SELF | IN_DELETE_SELF;
+    const int wd = ::inotify_add_watch(watch_fd_, path_buf, kMask);
+    if (wd < 0) return false;
+    watched_paths_.emplace_back(dir_path);
+    return true;
+#elif defined(__APPLE__)
+    const int dfd = ::open(path_buf, O_EVTONLY | O_CLOEXEC | O_DIRECTORY);
+    if (dfd < 0) return false;
+    struct kevent kev{};
+    constexpr unsigned int kNotes = NOTE_WRITE | NOTE_RENAME | NOTE_DELETE | NOTE_ATTRIB | NOTE_EXTEND | NOTE_REVOKE;
+    EV_SET(&kev, static_cast<std::uintptr_t>(dfd), EVFILT_VNODE, EV_ADD | EV_CLEAR, kNotes, 0, nullptr);
+    if (::kevent(watch_fd_, &kev, 1, nullptr, 0, nullptr) != 0) {
+        ::close(dfd);
+        return false;
+    }
+    dir_fds_.push_back(dfd);
+    watched_paths_.emplace_back(dir_path);
+    return true;
+#else
+    return false;
+#endif
+}
+
+bool DirWatcher::has_pending_nonblocking() const noexcept {
+    if (watch_fd_ < 0) return true;
+    struct pollfd pfd{};
+    pfd.fd = watch_fd_;
+    pfd.events = POLLIN;
+    int rc = 0;
+    do {
+        rc = ::poll(&pfd, 1, 0);
+    } while (rc < 0 && errno == EINTR);
+    if (rc < 0) return true; // Fail-closed on poll error
+    return rc > 0 && (pfd.revents & (POLLIN | POLLERR | POLLHUP | POLLNVAL)) != 0;
+}
+
+bool DirWatcher::poll_dirty() noexcept {
+    if (watch_fd_ < 0) return true;
+#if defined(__linux__)
+    alignas(8) char buf[4096];
+    bool dirty = false;
+    while (true) {
+        const ssize_t n = ::read(watch_fd_, buf, sizeof(buf));
+        if (n > 0) {
+            dirty = true;
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        break;
+    }
+    return dirty;
+#elif defined(__APPLE__)
+    struct kevent evs[16];
+    struct timespec zero_ts{0, 0};
+    bool dirty = false;
+    while (true) {
+        const int n = ::kevent(watch_fd_, nullptr, 0, evs, 16, &zero_ts);
+        if (n > 0) {
+            dirty = true;
+            if (n < 16) break;
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        break;
+    }
+    return dirty;
+#else
+    return true;
+#endif
 }
 
 FileFd DirFd::open_readonly_no_follow(std::string_view rel_name) const {
@@ -1215,8 +1360,11 @@ void EventPoller::add_or_modify(int fd, std::uint64_t user_data, bool want_read,
 #endif
     if (tr) {
         tr->user_data = user_data;
+        tr->desired_user_data = user_data;
         tr->mask = new_mask;
+        tr->desired_mask = new_mask;
         tr->registered = true;
+        tr->dirty = false;
     }
 }
 
@@ -1275,6 +1423,23 @@ void EventPoller::queue_modify(int fd, std::uint64_t user_data, bool want_read, 
         tr->mask = new_mask;
         tr->registered = true;
     }
+#elif defined(__linux__)
+    const std::uint8_t new_mask =
+        static_cast<std::uint8_t>((want_read ? 1u : 0u) | (want_write ? 2u : 0u));
+    TrackedFd* tr = tracked_slot(fd, true);
+    if (!tr) {
+        add_or_modify(fd, user_data, want_read, want_write);
+        return;
+    }
+    tr->desired_user_data = user_data;
+    tr->desired_mask = new_mask;
+    if (!tr->dirty) {
+        if (tr->registered && tr->user_data == user_data && tr->mask == new_mask) {
+            return;
+        }
+        tr->dirty = true;
+        pending_linux_dirty_.push_back(fd);
+    }
 #else
     add_or_modify(fd, user_data, want_read, want_write);
 #endif
@@ -1332,8 +1497,11 @@ void EventPoller::forget_closed_fd(int fd) noexcept {
 }
 
 void EventPoller::wake() noexcept {
-    // Full fence ensures producer's queued item is globally visible before wake_signaled_ test
+    // Full fence ensures producer's queued item is globally visible before in_wait_ / wake_signaled_ check
     std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (use_wait_elision_ && !in_wait_.load(std::memory_order_seq_cst)) {
+        return;
+    }
     if (!wake_signaled_.exchange(true, std::memory_order_seq_cst)) {
 #if defined(__APPLE__)
         struct kevent kev{};
@@ -1372,6 +1540,7 @@ std::size_t EventPoller::wait_ns(std::span<Event> out_events, std::int64_t timeo
         : reinterpret_cast<const struct kevent*>(pending_changes_.data());
     const int ch_cnt = static_cast<int>(pending_changes_.size() / sizeof(struct kevent));
     int n = ::kevent(poll_fd_, ch_ptr, ch_cnt, kevs, static_cast<int>(out_events.size()), tsp);
+    in_wait_.store(false, std::memory_order_relaxed);
     pending_changes_.clear();
     if (n <= 0) return 0;
     std::size_t count = 0;
@@ -1397,6 +1566,33 @@ std::size_t EventPoller::wait_ns(std::span<Event> out_events, std::int64_t timeo
     }
     return count;
 #elif defined(__linux__)
+    // Flush coalesced per-turn epoll_ctl diffs (cancels transient off->on toggles with zero syscalls!).
+    if (!pending_linux_dirty_.empty()) {
+        for (int dfd : pending_linux_dirty_) {
+            TrackedFd* tr = tracked_slot(dfd, false);
+            if (!tr || !tr->dirty) continue;
+            tr->dirty = false;
+            if (tr->registered && tr->user_data == tr->desired_user_data && tr->mask == tr->desired_mask) {
+                continue;
+            }
+            struct epoll_event ev{};
+            ev.events = ((tr->desired_mask & 1u) ? EPOLLIN : 0) | ((tr->desired_mask & 2u) ? EPOLLOUT : 0);
+            ev.data.u64 = tr->desired_user_data;
+            if (tr->registered) {
+                if (::epoll_ctl(poll_fd_, EPOLL_CTL_MOD, dfd, &ev) != 0 && errno == ENOENT) {
+                    ::epoll_ctl(poll_fd_, EPOLL_CTL_ADD, dfd, &ev);
+                }
+            } else {
+                if (::epoll_ctl(poll_fd_, EPOLL_CTL_ADD, dfd, &ev) != 0 && errno == EEXIST) {
+                    ::epoll_ctl(poll_fd_, EPOLL_CTL_MOD, dfd, &ev);
+                }
+            }
+            tr->user_data = tr->desired_user_data;
+            tr->mask = tr->desired_mask;
+            tr->registered = true;
+        }
+        pending_linux_dirty_.clear();
+    }
     const std::size_t need_bytes = out_events.size() * sizeof(struct epoll_event);
     if (scratch_events_.size() < need_bytes) scratch_events_.resize(need_bytes);
     auto* evs = reinterpret_cast<struct epoll_event*>(scratch_events_.data());
@@ -1421,13 +1617,14 @@ std::size_t EventPoller::wait_ns(std::span<Event> out_events, std::int64_t timeo
             : static_cast<int>(std::min<std::int64_t>((timeout_ns + 999'999LL) / 1'000'000LL, 2'000'000'000LL));
         n = ::epoll_wait(poll_fd_, evs, static_cast<int>(out_events.size()), timeout_ms);
     }
+    in_wait_.store(false, std::memory_order_relaxed);
     if (n <= 0) return 0;
     std::size_t count = 0;
     for (int i = 0; i < n; ++i) {
         if (evs[i].data.u64 == std::numeric_limits<std::uint64_t>::max()) {
-            // CRITICAL: Drain eventfd FIRST, THEN clear wake_signaled_ (eliminates lost-wakeup race!)
+            // CRITICAL: Drain eventfd FIRST (one read drains the full 64-bit counter), THEN clear wake_signaled_!
             std::uint64_t drain = 0;
-            while (::read(wake_read_fd_, &drain, sizeof(drain)) > 0) {}
+            while (::read(wake_read_fd_, &drain, sizeof(drain)) < 0 && errno == EINTR) {}
             wake_signaled_.store(false, std::memory_order_seq_cst);
             continue;
         }
@@ -1757,15 +1954,16 @@ void sockaddr_to_udp_endpoint(const struct sockaddr_storage& ss, UdpEndpoint& ou
 }
 
 socklen_t udp_endpoint_to_sockaddr(const UdpEndpoint& ep, struct sockaddr_storage& ss) noexcept {
-    std::memset(&ss, 0, sizeof(ss));
     if (!ep.is_ipv6) {
         auto* a4 = reinterpret_cast<struct sockaddr_in*>(&ss);
+        std::memset(a4, 0, sizeof(struct sockaddr_in));
         a4->sin_family = AF_INET;
         a4->sin_port = htons(ep.port);
         std::memcpy(&a4->sin_addr.s_addr, ep.addr_bytes.data(), 4);
         return static_cast<socklen_t>(sizeof(struct sockaddr_in));
     }
     auto* a6 = reinterpret_cast<struct sockaddr_in6*>(&ss);
+    std::memset(a6, 0, sizeof(struct sockaddr_in6));
     a6->sin6_family = AF_INET6;
     a6->sin6_port = htons(ep.port);
     std::memcpy(&a6->sin6_addr.s6_addr, ep.addr_bytes.data(), 16);
@@ -1878,7 +2076,7 @@ std::ptrdiff_t udp_recvfrom_nonblocking(
     UdpEndpoint& out_peer,
     bool& would_block) noexcept {
     would_block = false;
-    struct sockaddr_storage ss{};
+    struct sockaddr_storage ss;
     socklen_t slen = sizeof(ss);
     while (true) {
         ssize_t n = ::recvfrom(fd, buf.data(), buf.size(), 0,
@@ -1902,7 +2100,7 @@ std::ptrdiff_t udp_sendto_nonblocking(
     const UdpEndpoint& peer,
     bool& would_block) noexcept {
     would_block = false;
-    struct sockaddr_storage ss{};
+    struct sockaddr_storage ss;
     const socklen_t slen = udp_endpoint_to_sockaddr(peer, ss);
     while (true) {
         ssize_t n = ::sendto(fd, buf.data(), buf.size(), 0,
@@ -1927,9 +2125,10 @@ std::size_t udp_recv_batch(
     const std::size_t max_n = std::min({bufs.size(), out_meta.size(), std::size_t{64}});
     if (max_n == 0 || buf_cap == 0) return 0;
 #if defined(__linux__) && defined(MSG_WAITFORONE)
-    std::array<struct mmsghdr, 64> msgs{};
-    std::array<struct iovec, 64> iovs{};
-    std::array<struct sockaddr_storage, 64> addrs{};
+    // Avoid ~13 KiB stack zero-initialization; populate only [0, max_n) descriptors directly.
+    struct mmsghdr msgs[64];
+    struct iovec iovs[64];
+    struct sockaddr_storage addrs[64];
     for (std::size_t i = 0; i < max_n; ++i) {
         iovs[i].iov_base = bufs[i];
         iovs[i].iov_len = buf_cap;
@@ -1937,10 +2136,14 @@ std::size_t udp_recv_batch(
         msgs[i].msg_hdr.msg_namelen = sizeof(struct sockaddr_storage);
         msgs[i].msg_hdr.msg_iov = &iovs[i];
         msgs[i].msg_hdr.msg_iovlen = 1;
+        msgs[i].msg_hdr.msg_control = nullptr;
+        msgs[i].msg_hdr.msg_controllen = 0;
+        msgs[i].msg_hdr.msg_flags = 0;
+        msgs[i].msg_len = 0;
     }
     int rc = 0;
     while (true) {
-        rc = ::recvmmsg(fd, msgs.data(), static_cast<unsigned int>(max_n), MSG_DONTWAIT, nullptr);
+        rc = ::recvmmsg(fd, msgs, static_cast<unsigned int>(max_n), MSG_DONTWAIT, nullptr);
         if (rc >= 0) break;
         if (errno == EINTR) continue;
         if (errno == EAGAIN || errno == EWOULDBLOCK) {
@@ -1979,9 +2182,9 @@ std::size_t udp_send_batch(
     const std::size_t max_n = std::min<std::size_t>(datagrams.size(), 64);
     if (max_n == 0) return 0;
 #if defined(__linux__) && defined(MSG_WAITFORONE)
-    std::array<struct mmsghdr, 64> msgs{};
-    std::array<struct iovec, 64> iovs{};
-    std::array<struct sockaddr_storage, 64> addrs{};
+    struct mmsghdr msgs[64];
+    struct iovec iovs[64];
+    struct sockaddr_storage addrs[64];
     for (std::size_t i = 0; i < max_n; ++i) {
         iovs[i].iov_base = const_cast<std::uint8_t*>(datagrams[i].data);
         iovs[i].iov_len = datagrams[i].size;
@@ -1990,9 +2193,13 @@ std::size_t udp_send_batch(
         msgs[i].msg_hdr.msg_namelen = slen;
         msgs[i].msg_hdr.msg_iov = &iovs[i];
         msgs[i].msg_hdr.msg_iovlen = 1;
+        msgs[i].msg_hdr.msg_control = nullptr;
+        msgs[i].msg_hdr.msg_controllen = 0;
+        msgs[i].msg_hdr.msg_flags = 0;
+        msgs[i].msg_len = 0;
     }
     while (true) {
-        int rc = ::sendmmsg(fd, msgs.data(), static_cast<unsigned int>(max_n), MSG_DONTWAIT);
+        int rc = ::sendmmsg(fd, msgs, static_cast<unsigned int>(max_n), MSG_DONTWAIT);
         if (rc >= 0) return static_cast<std::size_t>(rc);
         if (errno == EINTR) continue;
         if (errno == EAGAIN || errno == EWOULDBLOCK) {

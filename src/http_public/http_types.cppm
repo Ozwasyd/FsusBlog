@@ -238,6 +238,7 @@ public:
 
     static constexpr std::size_t kInlineFastHeaders = 4;
     static constexpr std::size_t kInlineFastHeaderMaxVal = 38;
+    static constexpr std::size_t kInlineEtagMaxVal = 104;
 
     struct FastHeaderSlot {
         FastHeaderId id;
@@ -294,14 +295,20 @@ public:
         }
     }
 
-    // Leave fast_headers_ uninitialized on construction: only indices [0, fast_header_count_) are read,
-    // saving 160 B of zero-fill per Response while keeping sizeof(Response) compact.
+    // Leave fast_headers_ and etag_inline_ uninitialized on construction: only populated lengths are read.
+    // etag_inline_ holds up to 104 B (covering 66 B quoted SHA-256 and 98 B quoted SHA-384 ETags)
+    // without spilling into Response::headers or consuming any of the 4 FastHeaderSlots.
     std::array<FastHeaderSlot, kInlineFastHeaders> fast_headers_;
     std::uint8_t fast_header_count_ = 0;
     std::uint16_t fast_header_mask_ = 0;
+    char etag_inline_[kInlineEtagMaxVal];
+    std::uint8_t etag_inline_len_ = 0;
 
     [[nodiscard]] std::span<const FastHeaderSlot> fast_headers() const noexcept {
         return {fast_headers_.data(), fast_header_count_};
+    }
+    [[nodiscard]] std::string_view fast_etag() const noexcept {
+        return {etag_inline_, etag_inline_len_};
     }
     [[nodiscard]] bool has_fast_content_encoding() const noexcept {
         return (fast_header_mask_ & (1u << static_cast<unsigned>(FastHeaderId::ContentEncoding))) != 0;

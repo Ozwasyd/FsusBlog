@@ -122,6 +122,39 @@ struct RegularFile {
 // Re-resolve the configured root per request. The returned size describes the owned descriptor.
 [[nodiscard]] std::optional<RegularFile> try_open_static_file(std::string_view root, std::string_view relative);
 
+struct StaticFileStat {
+    std::size_t size = 0;
+    std::uint64_t dev = 0;
+    std::uint64_t ino = 0;
+    std::int64_t mtime_ns = 0;
+};
+
+// Single-syscall non-symlink stat relative to an anchored directory fd (no heap allocation).
+[[nodiscard]] std::optional<StaticFileStat> try_stat_static_file_at(int dir_fd, std::string_view basename) noexcept;
+
+// Cross-platform nonblocking directory change watcher (Linux inotify / macOS kqueue EVFILT_VNODE).
+// Rename(2) queues the kernel event synchronously before returning, enabling zero-stale-window cache validation.
+class DirWatcher {
+public:
+    DirWatcher() noexcept;
+    ~DirWatcher() noexcept;
+    DirWatcher(const DirWatcher&) = delete;
+    DirWatcher& operator=(const DirWatcher&) = delete;
+
+    [[nodiscard]] bool valid() const noexcept { return watch_fd_ >= 0; }
+    // Registers a directory path to watch (idempotent for already-watched directories).
+    bool watch_dir(std::string_view dir_path) noexcept;
+    // Non-destructive lock-free readiness check: true if any directory change event is queued (or watcher invalid).
+    [[nodiscard]] bool has_pending_nonblocking() const noexcept;
+    // Nonblocking drain: returns true if any watched directory was modified/renamed/deleted since last poll.
+    [[nodiscard]] bool poll_dirty() noexcept;
+
+private:
+    int watch_fd_ = -1;
+    std::vector<int> dir_fds_; // macOS kqueue tracked vnode fds
+    std::vector<std::string> watched_paths_;
+};
+
 // Zero-copy read-only mmap view (covers V1 MemoryMappedFile lexicon/shard mapping)
 class MmapView {
 public:
@@ -255,6 +288,12 @@ public:
     // On macOS kqueue, ::close(fd) automatically deletes all attached kevents in-kernel;
     // forget_closed_fd strips pending changelist entries and clears tracked state with zero syscalls.
     void forget_closed_fd(int fd) noexcept;
+    // Dekker wait-elision protocol for reactor loops:
+    // Reactor calls enable_wait_elision() once; before sleeping, calls enter_wait_check(), re-checks queues,
+    // and either calls wait_ns() (which clears in_wait_ on return) or cancel_wait().
+    void enable_wait_elision() noexcept { use_wait_elision_ = true; }
+    void enter_wait_check() noexcept { in_wait_.store(true, std::memory_order_seq_cst); }
+    void cancel_wait() noexcept { in_wait_.store(false, std::memory_order_relaxed); }
     void wake() noexcept;
     [[nodiscard]] std::size_t wait(std::span<Event> out_events, int timeout_ms);
     [[nodiscard]] std::size_t wait_ns(std::span<Event> out_events, std::int64_t timeout_ns);
@@ -266,8 +305,11 @@ private:
 
     struct TrackedFd {
         std::uint64_t user_data = 0;
-        std::uint8_t mask = 0; // bit 0: read, bit 1: write
+        std::uint64_t desired_user_data = 0;
+        std::uint8_t mask = 0;         // kernel-installed mask (bit 0: read, bit 1: write)
+        std::uint8_t desired_mask = 0; // pending mask for Linux queue_modify coalescing
         bool registered = false;
+        bool dirty = false;
     };
 
     [[nodiscard]] TrackedFd* tracked_slot(int fd, bool create);
@@ -275,9 +317,12 @@ private:
     int poll_fd_ = -1;
     int wake_read_fd_ = -1;
     int wake_write_fd_ = -1;
-    std::atomic<bool> wake_signaled_{false};
+    bool use_wait_elision_ = false;
+    alignas(kCacheLine) std::atomic<bool> wake_signaled_{false};
+    alignas(kCacheLine) std::atomic<bool> in_wait_{false};
     std::vector<std::uint8_t> scratch_events_;
     std::vector<std::uint8_t> pending_changes_;
+    std::vector<int> pending_linux_dirty_;
     std::vector<std::unique_ptr<std::array<TrackedFd, kTrackedPageSize>>> tracked_pages_;
 };
 

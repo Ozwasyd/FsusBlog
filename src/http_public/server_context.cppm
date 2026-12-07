@@ -239,7 +239,13 @@ private:
         std::exception_ptr err;
         std::vector<Waiter> waiters;
     };
+    struct ReadEntry {
+        std::uint64_t key = 0;
+        std::shared_ptr<const PublishedArticleArtifact> art;
+    };
+    using ShardIndex = std::vector<ReadEntry>;
     struct alignas(kCacheLine) Shard {
+        WaitFreeStripedRcu<ShardIndex, 8, 8> read_index;
         FastParkingMutex mu;
         std::list<LruItem> lru;
         std::unordered_map<std::uint64_t, std::list<LruItem>::iterator> index;
@@ -251,10 +257,14 @@ private:
     std::counting_semaphore<4> render_sem_{4};
 };
 
-// Bounded 256-entry LRU cache for related reading AEDS frames (with try_lock non-blocking reactor probe + precompressed gzip)
+// Bounded 256-entry LRU cache for related reading AEDS frames (single-owner PrecompressedBlob; zero DualGuard alloc)
 class RelatedReadingLru {
 public:
     static constexpr std::size_t MaxEntries = 256;
+
+    [[nodiscard]] std::shared_ptr<const PrecompressedBlob> get_blob(std::int32_t article_id);
+    [[nodiscard]] std::shared_ptr<const PrecompressedBlob> try_get_blob_nonblocking(std::int32_t article_id) noexcept;
+    void put_blob(std::int32_t article_id, std::shared_ptr<const PrecompressedBlob> blob);
 
     [[nodiscard]] std::shared_ptr<const std::vector<std::uint8_t>> get(std::int32_t article_id);
     [[nodiscard]] std::shared_ptr<const std::vector<std::uint8_t>> try_get_nonblocking(
@@ -267,12 +277,8 @@ public:
         std::shared_ptr<const std::vector<std::uint8_t>> gzip_frame);
 
 private:
-    struct Entry {
-        std::shared_ptr<const std::vector<std::uint8_t>> frame;
-        std::shared_ptr<const std::vector<std::uint8_t>> gzip;
-    };
     static constexpr std::size_t NumShards = 16;
-    ShardedLruCache<std::int32_t, Entry, NumShards> cache_{MaxEntries / NumShards};
+    ShardedLruCache<std::int32_t, std::shared_ptr<const PrecompressedBlob>, NumShards> cache_{MaxEntries / NumShards};
 };
 
 // Bounded reuse with worker-only admission for filtered list pages. The snapshot instance, not
@@ -553,6 +559,7 @@ public:
 private:
     const SiteCapabilities& caps_;
     std::shared_ptr<const PublicArticleSfc> article_sfc_;
+    WaitFreeStripedRcu<PublicArticleSfc, 64, 16> article_sfc_rcu_;
     pg::InstanceLease& lease_;
     std::array<std::uint8_t, 48> cursor_key_{};
     WaitFreeStripedRcu<PublicSnapshot> snap_rcu_;

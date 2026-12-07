@@ -560,25 +560,30 @@ inline void to_lower_hex_into(char* dst, std::span<const std::uint8_t> data) noe
     return out;
 }
 
-[[nodiscard]] inline std::optional<std::vector<std::uint8_t>> from_hex(std::string_view hex, bool lower_only = false) {
-    if ((hex.size() & 1uz) != 0) return std::nullopt;
-    const std::size_t out_len = hex.size() >> 1;
-    std::vector<std::uint8_t> out(out_len);
+[[nodiscard]] inline bool from_hex_into(
+    std::string_view hex, std::span<std::uint8_t> dst, bool lower_only = false) noexcept {
+    if (hex.size() != dst.size() * 2) [[unlikely]] return false;
+    const std::size_t out_len = dst.size();
     const auto* src = reinterpret_cast<const std::uint8_t*>(hex.data());
-    std::uint8_t* dst = out.data();
 #if (defined(__aarch64__) || defined(__ARM_NEON)) || ((defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__))
     if (out_len >= 16) {
-        if (!detail::from_hex_simd(dst, src, out_len, lower_only)) [[unlikely]] return std::nullopt;
-        return out;
+        return detail::from_hex_simd(dst.data(), src, out_len, lower_only);
     }
 #endif
     const auto& tbl = lower_only ? detail::HexDecodeLower : detail::HexDecodeAny;
     for (std::size_t i = 0; i < out_len; ++i) {
         std::uint8_t hi = tbl[src[i * 2]];
         std::uint8_t lo = tbl[src[i * 2 + 1]];
-        if (((hi | lo) & 0xF0u) != 0) [[unlikely]] return std::nullopt;
+        if (((hi | lo) & 0xF0u) != 0) [[unlikely]] return false;
         dst[i] = static_cast<std::uint8_t>((hi << 4) | lo);
     }
+    return true;
+}
+
+[[nodiscard]] inline std::optional<std::vector<std::uint8_t>> from_hex(std::string_view hex, bool lower_only = false) {
+    if ((hex.size() & 1uz) != 0) return std::nullopt;
+    std::vector<std::uint8_t> out(hex.size() >> 1);
+    if (!from_hex_into(hex, out, lower_only)) [[unlikely]] return std::nullopt;
     return out;
 }
 

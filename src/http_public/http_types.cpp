@@ -1,3 +1,9 @@
+module;
+#if defined(__aarch64__) || defined(__ARM_NEON)
+#include <arm_neon.h>
+#elif defined(__SSE2__)
+#include <emmintrin.h>
+#endif
 module fsus.http.types;
 
 import std;
@@ -501,11 +507,15 @@ namespace {
 std::optional<std::string_view> Response::header(std::string_view name) const noexcept {
     const int fast_id = classify_fast_response_header(name);
     if (fast_id >= 0) {
-        const std::uint16_t bit = static_cast<std::uint16_t>(1u << static_cast<unsigned>(fast_id));
-        if ((fast_header_mask_ & bit) != 0) {
-            const auto target = static_cast<FastHeaderId>(fast_id);
-            for (std::uint8_t i = 0; i < fast_header_count_; ++i) {
-                if (fast_headers_[i].id == target) return fast_headers_[i].value();
+        const auto target = static_cast<FastHeaderId>(fast_id);
+        if (target == FastHeaderId::ETag) {
+            if (etag_inline_len_ != 0) return fast_etag();
+        } else {
+            const std::uint16_t bit = static_cast<std::uint16_t>(1u << static_cast<unsigned>(fast_id));
+            if ((fast_header_mask_ & bit) != 0) {
+                for (std::uint8_t i = 0; i < fast_header_count_; ++i) {
+                    if (fast_headers_[i].id == target) return fast_headers_[i].value();
+                }
             }
         }
     }
@@ -519,39 +529,51 @@ void Response::set_header(std::string_view name, std::string_view value) {
     const int fast_id = classify_fast_response_header(name);
     if (fast_id >= 0) {
         const auto fid = static_cast<FastHeaderId>(fast_id);
-        const std::uint16_t bit = static_cast<std::uint16_t>(1u << static_cast<unsigned>(fast_id));
-        if (value.size() <= kInlineFastHeaderMaxVal) {
+        if (fid == FastHeaderId::ETag) {
+            if (!value.empty() && value.size() <= kInlineEtagMaxVal) [[likely]] {
+                if (etag_inline_len_ == 0 && !headers.empty()) {
+                    std::erase_if(headers, [&](const HeaderPair& h) { return ascii_iequals(h.name, name); });
+                }
+                std::memcpy(etag_inline_, value.data(), value.size());
+                etag_inline_len_ = static_cast<std::uint8_t>(value.size());
+                return;
+            }
+            etag_inline_len_ = 0;
+        } else {
+            const std::uint16_t bit = static_cast<std::uint16_t>(1u << static_cast<unsigned>(fast_id));
+            if (value.size() <= kInlineFastHeaderMaxVal) {
+                if ((fast_header_mask_ & bit) != 0) {
+                    for (std::uint8_t i = 0; i < fast_header_count_; ++i) {
+                        if (fast_headers_[i].id == fid) {
+                            if (!value.empty()) std::memcpy(fast_headers_[i].val, value.data(), value.size());
+                            fast_headers_[i].len = static_cast<std::uint8_t>(value.size());
+                            return;
+                        }
+                    }
+                }
+                if (fast_header_count_ < kInlineFastHeaders) {
+                    if (!headers.empty()) {
+                        std::erase_if(headers, [&](const HeaderPair& h) { return ascii_iequals(h.name, name); });
+                    }
+                    auto& dst = fast_headers_[fast_header_count_++];
+                    dst.id = fid;
+                    if (!value.empty()) std::memcpy(dst.val, value.data(), value.size());
+                    dst.len = static_cast<std::uint8_t>(value.size());
+                    fast_header_mask_ |= bit;
+                    return;
+                }
+            }
+            // Value exceeds inline capacity or inline slots full: evict any inline copy before storing in vector.
             if ((fast_header_mask_ & bit) != 0) {
                 for (std::uint8_t i = 0; i < fast_header_count_; ++i) {
                     if (fast_headers_[i].id == fid) {
-                        if (!value.empty()) std::memcpy(fast_headers_[i].val, value.data(), value.size());
-                        fast_headers_[i].len = static_cast<std::uint8_t>(value.size());
-                        return;
+                        for (std::uint8_t j = i + 1; j < fast_header_count_; ++j) {
+                            fast_headers_[j - 1] = fast_headers_[j];
+                        }
+                        --fast_header_count_;
+                        fast_header_mask_ = static_cast<std::uint16_t>(fast_header_mask_ & ~bit);
+                        break;
                     }
-                }
-            }
-            if (fast_header_count_ < kInlineFastHeaders) {
-                if (!headers.empty()) {
-                    std::erase_if(headers, [&](const HeaderPair& h) { return ascii_iequals(h.name, name); });
-                }
-                auto& dst = fast_headers_[fast_header_count_++];
-                dst.id = fid;
-                if (!value.empty()) std::memcpy(dst.val, value.data(), value.size());
-                dst.len = static_cast<std::uint8_t>(value.size());
-                fast_header_mask_ |= bit;
-                return;
-            }
-        }
-        // Value exceeds inline capacity or inline slots full: evict any inline copy before storing in vector.
-        if ((fast_header_mask_ & bit) != 0) {
-            for (std::uint8_t i = 0; i < fast_header_count_; ++i) {
-                if (fast_headers_[i].id == fid) {
-                    for (std::uint8_t j = i + 1; j < fast_header_count_; ++j) {
-                        fast_headers_[j - 1] = fast_headers_[j];
-                    }
-                    --fast_header_count_;
-                    fast_header_mask_ = static_cast<std::uint16_t>(fast_header_mask_ & ~bit);
-                    break;
                 }
             }
         }
@@ -568,17 +590,21 @@ void Response::set_header(std::string_view name, std::string_view value) {
 void Response::remove_header(std::string_view name) {
     const int fast_id = classify_fast_response_header(name);
     if (fast_id >= 0) {
-        const std::uint16_t bit = static_cast<std::uint16_t>(1u << static_cast<unsigned>(fast_id));
-        if ((fast_header_mask_ & bit) != 0) {
-            const auto fid = static_cast<FastHeaderId>(fast_id);
-            for (std::uint8_t i = 0; i < fast_header_count_; ++i) {
-                if (fast_headers_[i].id == fid) {
-                    for (std::uint8_t j = i + 1; j < fast_header_count_; ++j) {
-                        fast_headers_[j - 1] = fast_headers_[j];
+        const auto fid = static_cast<FastHeaderId>(fast_id);
+        if (fid == FastHeaderId::ETag) {
+            etag_inline_len_ = 0;
+        } else {
+            const std::uint16_t bit = static_cast<std::uint16_t>(1u << static_cast<unsigned>(fast_id));
+            if ((fast_header_mask_ & bit) != 0) {
+                for (std::uint8_t i = 0; i < fast_header_count_; ++i) {
+                    if (fast_headers_[i].id == fid) {
+                        for (std::uint8_t j = i + 1; j < fast_header_count_; ++j) {
+                            fast_headers_[j - 1] = fast_headers_[j];
+                        }
+                        --fast_header_count_;
+                        fast_header_mask_ = static_cast<std::uint16_t>(fast_header_mask_ & ~bit);
+                        break;
                     }
-                    --fast_header_count_;
-                    fast_header_mask_ = static_cast<std::uint16_t>(fast_header_mask_ & ~bit);
-                    break;
                 }
             }
         }
@@ -618,6 +644,7 @@ Response::Response(Response&& other) noexcept
       custom_content_type_(std::move(other.custom_content_type_)),
       fast_header_count_(other.fast_header_count_),
       fast_header_mask_(other.fast_header_mask_),
+      etag_inline_len_(other.etag_inline_len_),
       headers(std::move(other.headers)),
       lifetime_guard(std::move(other.lifetime_guard)),
       rcu_pin(std::move(other.rcu_pin)),
@@ -642,8 +669,12 @@ Response::Response(Response&& other) noexcept
             std::memcpy(fast_headers_[i].val, other.fast_headers_[i].val, other.fast_headers_[i].len);
         }
     }
+    if (etag_inline_len_ > 0) {
+        std::memcpy(etag_inline_, other.etag_inline_, etag_inline_len_);
+    }
     other.fast_header_count_ = 0;
     other.fast_header_mask_ = 0;
+    other.etag_inline_len_ = 0;
 }
 
 Response& Response::operator=(Response&& other) noexcept {
@@ -653,6 +684,7 @@ Response& Response::operator=(Response&& other) noexcept {
         custom_content_type_ = std::move(other.custom_content_type_);
         fast_header_count_ = other.fast_header_count_;
         fast_header_mask_ = other.fast_header_mask_;
+        etag_inline_len_ = other.etag_inline_len_;
         for (std::uint8_t i = 0; i < fast_header_count_; ++i) {
             fast_headers_[i].id = other.fast_headers_[i].id;
             fast_headers_[i].len = other.fast_headers_[i].len;
@@ -660,8 +692,12 @@ Response& Response::operator=(Response&& other) noexcept {
                 std::memcpy(fast_headers_[i].val, other.fast_headers_[i].val, other.fast_headers_[i].len);
             }
         }
+        if (etag_inline_len_ > 0) {
+            std::memcpy(etag_inline_, other.etag_inline_, etag_inline_len_);
+        }
         other.fast_header_count_ = 0;
         other.fast_header_mask_ = 0;
+        other.etag_inline_len_ = 0;
         headers = std::move(other.headers);
         lifetime_guard = std::move(other.lifetime_guard);
         rcu_pin = std::move(other.rcu_pin);
@@ -689,6 +725,7 @@ Response::Response(const Response& other)
       custom_content_type_(other.custom_content_type_),
       fast_header_count_(other.fast_header_count_),
       fast_header_mask_(other.fast_header_mask_),
+      etag_inline_len_(other.etag_inline_len_),
       headers(other.headers),
       lifetime_guard(other.lifetime_guard ? other.lifetime_guard : other.rcu_pin.clone_shared()),
       shared_body(other.shared_body),
@@ -711,6 +748,9 @@ Response::Response(const Response& other)
         if (other.fast_headers_[i].len > 0) {
             std::memcpy(fast_headers_[i].val, other.fast_headers_[i].val, other.fast_headers_[i].len);
         }
+    }
+    if (etag_inline_len_ > 0) {
+        std::memcpy(etag_inline_, other.etag_inline_, etag_inline_len_);
     }
 }
 
@@ -1881,6 +1921,75 @@ alignas(64) constexpr auto kLowerTokenLut = build_token_lut(false);
 alignas(64) constexpr auto kAnyTokenLut = build_token_lut(true);
 alignas(64) constexpr auto kAuthorityLut = build_authority_lut();
 
+[[nodiscard]] inline bool is_valid_framed_header_value(std::string_view value) noexcept {
+    const auto* p = reinterpret_cast<const std::uint8_t*>(value.data());
+    const std::size_t n = value.size();
+    std::size_t i = 0;
+#if defined(__aarch64__) || defined(__ARM_NEON)
+    const uint8x16_t v20 = vdupq_n_u8(0x20u);
+    const uint8x16_t vtab = vdupq_n_u8('\t');
+    const uint8x16_t v7f = vdupq_n_u8(0x7fu);
+    for (; i + 16 <= n; i += 16) {
+        const uint8x16_t v = vld1q_u8(p + i);
+        const uint8x16_t bad = vorrq_u8(
+            vandq_u8(vcltq_u8(v, v20), vmvnq_u8(vceqq_u8(v, vtab))),
+            vceqq_u8(v, v7f));
+        if (vmaxvq_u8(bad) != 0) [[unlikely]] return false;
+    }
+#elif defined(__SSE2__)
+    const __m128i v80 = _mm_set1_epi8(static_cast<char>(0x80u));
+    const __m128i v20_bias = _mm_set1_epi8(static_cast<char>(0x20u ^ 0x80u));
+    const __m128i vtab = _mm_set1_epi8('\t');
+    const __m128i v7f = _mm_set1_epi8(0x7f);
+    for (; i + 16 <= n; i += 16) {
+        const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i));
+        const __m128i lt20 = _mm_cmplt_epi8(_mm_xor_si128(v, v80), v20_bias);
+        const __m128i bad = _mm_or_si128(
+            _mm_andnot_si128(_mm_cmpeq_epi8(v, vtab), lt20),
+            _mm_cmpeq_epi8(v, v7f));
+        if (_mm_movemask_epi8(bad) != 0) [[unlikely]] return false;
+    }
+#endif
+    for (; i < n; ++i) {
+        const std::uint8_t c = p[i];
+        if ((c < 0x20u && c != '\t') || c == 0x7fu) [[unlikely]] return false;
+    }
+    return true;
+}
+
+[[nodiscard]] inline bool is_valid_framed_path(std::string_view value) noexcept {
+    const auto* p = reinterpret_cast<const std::uint8_t*>(value.data());
+    const std::size_t n = value.size();
+    std::size_t i = 0;
+#if defined(__aarch64__) || defined(__ARM_NEON)
+    const uint8x16_t v20 = vdupq_n_u8(0x20u);
+    const uint8x16_t v7f = vdupq_n_u8(0x7fu);
+    const uint8x16_t vhash = vdupq_n_u8('#');
+    for (; i + 16 <= n; i += 16) {
+        const uint8x16_t v = vld1q_u8(p + i);
+        const uint8x16_t bad = vorrq_u8(vorrq_u8(vcleq_u8(v, v20), vceqq_u8(v, v7f)), vceqq_u8(v, vhash));
+        if (vmaxvq_u8(bad) != 0) [[unlikely]] return false;
+    }
+#elif defined(__SSE2__)
+    const __m128i v80 = _mm_set1_epi8(static_cast<char>(0x80u));
+    const __m128i v21_bias = _mm_set1_epi8(static_cast<char>(0x21u ^ 0x80u));
+    const __m128i v7f = _mm_set1_epi8(0x7f);
+    const __m128i vhash = _mm_set1_epi8('#');
+    for (; i + 16 <= n; i += 16) {
+        const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i));
+        const __m128i bad = _mm_or_si128(
+            _mm_or_si128(_mm_cmplt_epi8(_mm_xor_si128(v, v80), v21_bias), _mm_cmpeq_epi8(v, v7f)),
+            _mm_cmpeq_epi8(v, vhash));
+        if (_mm_movemask_epi8(bad) != 0) [[unlikely]] return false;
+    }
+#endif
+    for (; i < n; ++i) {
+        const std::uint8_t c = p[i];
+        if (c <= 0x20u || c == 0x7fu || c == '#') [[unlikely]] return false;
+    }
+    return true;
+}
+
 [[nodiscard]] inline bool is_valid_token_lower(std::string_view value) noexcept {
     if (value.empty()) return false;
     for (unsigned char c : value) {
@@ -1943,34 +2052,23 @@ H2RequestStatus prepare_framed_request(
             }
             if (!slot || slot->has_value()) [[unlikely]] { request.headers.clear(); return H2RequestStatus::Malformed; }
             if (is_path) {
-                // Single-pass strict :path validation: rejects CTLs, SP/TAB (hence OWS), DEL, and '#'.
-                for (unsigned char c : value) {
-                    if (c <= 0x20u || c == 0x7fu || c == '#') [[unlikely]] {
-                        request.headers.clear();
-                        return H2RequestStatus::Malformed;
-                    }
+                // Single-pass SIMD strict :path validation: rejects CTLs, SP/TAB (hence OWS), DEL, and '#'.
+                if (!is_valid_framed_path(value)) [[unlikely]] {
+                    request.headers.clear();
+                    return H2RequestStatus::Malformed;
                 }
             } else {
-                if (trim_ows(value) != value) [[unlikely]] { request.headers.clear(); return H2RequestStatus::Malformed; }
-                for (unsigned char c : value) {
-                    if ((c < 0x20u && c != '\t') || c == 0x7fu) [[unlikely]] {
-                        request.headers.clear();
-                        return H2RequestStatus::Malformed;
-                    }
+                if (trim_ows(value) != value || !is_valid_framed_header_value(value)) [[unlikely]] {
+                    request.headers.clear();
+                    return H2RequestStatus::Malformed;
                 }
             }
             *slot = value;
             continue;
         }
-        if (trim_ows(value) != value) [[unlikely]] {
+        if (trim_ows(value) != value || !is_valid_framed_header_value(value)) [[unlikely]] {
             request.headers.clear();
             return H2RequestStatus::Malformed;
-        }
-        for (unsigned char c : value) {
-            if ((c < 0x20u && c != '\t') || c == 0x7fu) [[unlikely]] {
-                request.headers.clear();
-                return H2RequestStatus::Malformed;
-            }
         }
         ++regular;
         if (!is_valid_token_lower(name)) [[unlikely]] { request.headers.clear(); return H2RequestStatus::Malformed; }

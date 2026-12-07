@@ -1399,10 +1399,16 @@ void test_http2_phase12_slab_shared_pin_and_fast_headers() {
         // Overwrite in place
         r.set_header("cache-control", "no-store");
         check(r.headers.empty() && r.header("Cache-Control") == "no-store", "Inline overwrite updates in place");
-        // Overflow >38B moves out of inline into vector without leaving stale inline value
-        const std::string long_etag(64, 'a');
-        r.set_header("ETag", long_etag);
-        check(r.header("ETag") == long_etag && r.headers.size() == 1, "Long ETag spills cleanly to vector");
+        // Dedicated 104B inline ETag holds 66B SHA-256 and 98B SHA-384 quoted ETags with zero vector allocation;
+        // >104B ETag evicts inline buffer and spills cleanly to vector.
+        const std::string sha384_etag = "\"" + std::string(96, 'a') + "\"";
+        r.set_header("ETag", sha384_etag);
+        check(r.header("ETag") == sha384_etag && r.fast_etag() == sha384_etag && r.headers.empty() && r.fast_headers().size() == 4,
+              "98B SHA-384 ETag stays inline with zero vector allocation and preserves all 4 FastHeaderSlots");
+        const std::string oversized_etag(120, 'e');
+        r.set_header("ETag", oversized_etag);
+        check(r.header("ETag") == oversized_etag && r.fast_etag().empty() && r.headers.size() == 1,
+              "Oversized >104B ETag evicts inline buffer and spills cleanly to vector");
         r.set_header("Cache-Control", std::string(45, 'c'));
         check(r.header("Cache-Control") == std::string(45, 'c') && r.fast_headers().size() == 3,
               "Overwriting inline slot with >38B value evicts inline slot cleanly");

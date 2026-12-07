@@ -32,6 +32,7 @@ struct QuicConnectionConfig {
     std::uint64_t max_concurrent_bidi_streams = 64;
     std::uint64_t max_concurrent_uni_streams = 16;
     bool adaptive_transport = true;
+    std::optional<tls::Tls13SessionTicket> resumption_ticket; // Client-only optional stateless psk_dhe_ke ticket
 };
 
 struct QuicStreamEvent {
@@ -72,6 +73,14 @@ public:
 
     using DatagramSink = std::function<bool(std::span<const std::uint8_t>)>;
     using DatagramSinkRef = FunctionRef<bool(std::span<const std::uint8_t>)>;
+    using DirectSlotAcquireRef = FunctionRef<std::span<std::uint8_t>()>;
+    using DirectSlotCommitRef = FunctionRef<bool(std::size_t)>;
+
+    enum class InlineH3WriteResult : std::uint8_t {
+        Failed = 0,
+        HeadersOnly = 1,
+        Complete = 2,
+    };
 
     // Construct a server connection from the client's first Initial packet CIDs.
     QuicConnection(QuicConnectionConfig cfg, ConnectionId local_scid, ConnectionId client_initial_dcid, ConnectionId client_scid, std::int64_t now_ns);
@@ -89,6 +98,12 @@ public:
     // Generate & emit ready QUIC datagrams (coalescing Initial/Handshake/1-RTT when appropriate)
     // subject to anti-amplification, congestion window, and pacing. Returns number of datagrams emitted.
     std::size_t poll_transmit(std::int64_t now_ns, DatagramSinkRef sink, std::size_t max_datagrams = 16);
+    // Zero-copy direct-into-caller-slot variant (seals straight into tx_storage with zero intermediate dgram copy).
+    std::size_t poll_transmit_direct(
+        std::int64_t now_ns,
+        DirectSlotAcquireRef acquire_slot,
+        DirectSlotCommitRef commit_slot,
+        std::size_t max_datagrams = 16);
 
     // Advance loss detection, PTO, ACK delay, and idle timeouts.
     void on_timeout(std::int64_t now_ns);
@@ -108,6 +123,15 @@ public:
         std::span<const std::uint8_t> head,
         std::span<const std::uint8_t> body,
         bool fin = false);
+    // Fused single-lookup HTTP/3 HEADERS + optional inline DATA+FIN emitter (replaces 4 find_stream calls with 1).
+    [[nodiscard]] InlineH3WriteResult write_h3_response_inline(
+        std::uint64_t stream_id,
+        std::span<const std::uint8_t> hdr_prefix,
+        std::span<const std::uint8_t> hdr_block,
+        bool end_with_headers,
+        std::span<const std::uint8_t> data_prefix,
+        std::span<const std::uint8_t> data_body,
+        std::size_t send_high_water);
     [[nodiscard]] std::size_t stream_send_buffered(std::uint64_t stream_id) const noexcept;
     [[nodiscard]] std::size_t stream_send_room(std::uint64_t stream_id) const noexcept;
     [[nodiscard]] bool stream_can_send_more(std::uint64_t stream_id) const noexcept;
@@ -137,6 +161,8 @@ public:
     [[nodiscard]] const ConnectionId& original_dcid() const noexcept { return original_dcid_; }
     [[nodiscard]] const std::string& peer_sni() const noexcept;
     [[nodiscard]] const std::string& negotiated_alpn() const noexcept;
+    [[nodiscard]] bool resumed_psk() const noexcept;
+    [[nodiscard]] std::optional<tls::Tls13SessionTicket> take_received_ticket() noexcept;
     [[nodiscard]] QuicConnectionStats stats() const noexcept;
     [[nodiscard]] std::uint64_t target_stream_recv_window() const noexcept { return target_stream_recv_window_; }
     [[nodiscard]] std::uint64_t target_conn_recv_window() const noexcept { return target_conn_recv_window_; }

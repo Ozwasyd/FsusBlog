@@ -3,6 +3,7 @@ module fsus.quic.connection;
 import std;
 import fsus.types;
 import fsus.crypto;
+import fsus.drbg;
 import fsus.http.types;
 import fsus.quic.wire;
 import fsus.quic.crypto;
@@ -102,6 +103,7 @@ QuicConnection::QuicConnection(
     ccfg.key_share_group = cfg_.client_key_share_group;
     ccfg.local_transport_params = local_tp_;
     ccfg.pq_only = cfg_.tls_pq_only;
+    ccfg.resumption_ticket = cfg_.resumption_ticket;
     tls_client_ = std::make_unique<Tls13QuicClient>(std::move(ccfg));
 
     const auto ik = derive_initial_keys(original_dcid_.span());
@@ -121,7 +123,7 @@ void QuicConnection::init_common(std::int64_t now_ns) {
     created_ns_ = now_ns;
     last_activity_ns_ = now_ns;
     last_bdp_eval_ns_ = now_ns;
-    crypto::fill_random(stateless_reset_token_);
+    drbg::fill_random(stateless_reset_token_);
 
     max_peer_bidi_streams_ = std::clamp<std::uint64_t>(cfg_.max_concurrent_bidi_streams, 4, 256);
     max_peer_uni_streams_ = std::clamp<std::uint64_t>(cfg_.max_concurrent_uni_streams, 4, 64);
@@ -149,6 +151,15 @@ const std::string& QuicConnection::negotiated_alpn() const noexcept {
     if (tls_server_) return tls_server_->negotiated_alpn();
     if (tls_client_) return tls_client_->negotiated_alpn();
     return empty;
+}
+
+bool QuicConnection::resumed_psk() const noexcept {
+    if (tls_server_) return tls_server_->resumed_psk();
+    return tls_client_ ? tls_client_->resumed_psk() : false;
+}
+
+std::optional<tls::Tls13SessionTicket> QuicConnection::take_received_ticket() noexcept {
+    return tls_client_ ? tls_client_->take_received_ticket() : std::nullopt;
 }
 
 QuicConnectionStats QuicConnection::stats() const noexcept {
@@ -645,6 +656,10 @@ bool QuicConnection::on_crypto_frame(PnSpace space, std::uint64_t offset, std::s
         }
         if (tout.client_app_keys) spaces_[SpaceApp].rx_keys = *tout.client_app_keys;
         if (tout.server_app_keys) spaces_[SpaceApp].tx_keys = *tout.server_app_keys;
+        if (!tout.app_crypto.empty()) {
+            auto& dst = spaces_[SpaceApp].tx_crypto;
+            dst.insert(dst.end(), tout.app_crypto.begin(), tout.app_crypto.end());
+        }
         if (tout.handshake_complete) {
             state_ = QuicState::Established;
             handshake_confirmed_ = true;
@@ -1367,9 +1382,9 @@ std::size_t QuicConnection::build_space_packet(
         if (send_new_cid_) {
             ConnectionId spare{};
             spare.len = ServerConnectionIdLen;
-            crypto::fill_random(std::span<std::uint8_t>(spare.bytes.data(), spare.len));
+            drbg::fill_random(std::span<std::uint8_t>(spare.bytes.data(), spare.len));
             std::array<std::uint8_t, 16> rtok{};
-            crypto::fill_random(rtok);
+            drbg::fill_random(rtok);
             if (const std::size_t n = write_new_connection_id_frame(rem_span(), 1, 0, spare, rtok); n > 0) {
                 flen += n;
                 send_new_cid_ = false;
@@ -1624,6 +1639,17 @@ std::size_t QuicConnection::build_space_packet(
 }
 
 std::size_t QuicConnection::poll_transmit(std::int64_t now_ns, DatagramSinkRef sink, std::size_t max_datagrams) {
+    std::array<std::uint8_t, MaxUdpDatagramBytes> dgram;
+    const auto acquire = [&]() noexcept -> std::span<std::uint8_t> { return dgram; };
+    const auto commit = [&](std::size_t len) -> bool { return sink(std::span<const std::uint8_t>(dgram.data(), len)); };
+    return poll_transmit_direct(now_ns, acquire, commit, max_datagrams);
+}
+
+std::size_t QuicConnection::poll_transmit_direct(
+    std::int64_t now_ns,
+    DirectSlotAcquireRef acquire_slot,
+    DirectSlotCommitRef commit_slot,
+    std::size_t max_datagrams) {
     if (state_ == QuicState::Closed || max_datagrams == 0) return 0;
     if (state_ == QuicState::Draining && !close_pending_) return 0;
 
@@ -1642,7 +1668,6 @@ std::size_t QuicConnection::poll_transmit(std::int64_t now_ns, DatagramSinkRef s
     }
 
     std::size_t sent_dgrams = 0;
-    std::array<std::uint8_t, MaxUdpDatagramBytes> dgram;
 
     while (sent_dgrams < max_datagrams) {
         // Check congestion window & pacing for App-space bulk traffic (never block Handshake/ACK/CLOSE!)
@@ -1660,8 +1685,11 @@ std::size_t QuicConnection::poll_transmit(std::int64_t now_ns, DatagramSinkRef s
             break;
         }
 
+        const auto slot = acquire_slot();
+        if (slot.empty()) break;
+
         std::size_t dgram_len = 0;
-        const std::size_t cap = std::min<std::size_t>(max_datagram_size_, dgram.size());
+        const std::size_t cap = std::min<std::size_t>(max_datagram_size_, slot.size());
         bool any_ack_eliciting = false;
 
         // Coalesce Initial + Handshake + 1-RTT into a single UDP datagram when space allows!
@@ -1690,7 +1718,7 @@ std::size_t QuicConnection::poll_transmit(std::int64_t now_ns, DatagramSinkRef s
             }
             bool ae = false;
             const std::size_t n = build_space_packet(
-                static_cast<PnSpace>(s), std::span(dgram).subspan(dgram_len), allowed, now_ns, min_pkt_bytes, ae);
+                static_cast<PnSpace>(s), slot.subspan(dgram_len), allowed, now_ns, min_pkt_bytes, ae);
             if (n > 0) {
                 dgram_len += n;
                 any_ack_eliciting = any_ack_eliciting || ae;
@@ -1701,8 +1729,7 @@ std::size_t QuicConnection::poll_transmit(std::int64_t now_ns, DatagramSinkRef s
 
         if (dgram_len == 0) break;
 
-        // RFC 9000 §14.1: Client datagrams containing Initial must be >= 1200 bytes.
-        if (!sink(std::span(dgram).first(dgram_len))) break;
+        if (!commit_slot(dgram_len)) break;
 
         stat_bytes_out_ += dgram_len;
         if (!peer_address_validated_) pre_val_bytes_tx_ += dgram_len;
@@ -1784,6 +1811,58 @@ std::size_t QuicConnection::write_stream_pair(
     if (fin && take == total) st.tx_fin_queued = true;
     if (take > 0 || (fin && take == total)) mark_stream_tx_ready(st);
     return take;
+}
+
+QuicConnection::InlineH3WriteResult QuicConnection::write_h3_response_inline(
+    std::uint64_t stream_id,
+    std::span<const std::uint8_t> hdr_prefix,
+    std::span<const std::uint8_t> hdr_block,
+    bool end_with_headers,
+    std::span<const std::uint8_t> data_prefix,
+    std::span<const std::uint8_t> data_body,
+    std::size_t send_high_water) {
+    auto* st_ptr = find_stream(stream_id);
+    if (!st_ptr) return InlineH3WriteResult::Failed;
+    auto& st = *st_ptr;
+    if (st.tx_fin_queued || st.tx_reset_queued || st.tx_reset_sent || st.peer_stopped_sending) {
+        return InlineH3WriteResult::Failed;
+    }
+
+    if (st.in_flight_chunks == 0 && st.tx_retransmit.empty() && st.tx_next_off > st.tx_ack_base_off) {
+        const auto drop = static_cast<std::size_t>(st.tx_next_off - st.tx_ack_base_off);
+        st.tx_buf.consume_prefix(std::min(drop, st.tx_buf.size()));
+        st.tx_ack_base_off = st.tx_next_off;
+        st.tx_acked_gaps.clear();
+    }
+
+    const std::size_t hdr_total = hdr_prefix.size() + hdr_block.size();
+    const std::size_t room = (st.tx_buf.size() < MaxStreamSendBuffer) ? (MaxStreamSendBuffer - st.tx_buf.size()) : 0;
+    if (room < hdr_total) return InlineH3WriteResult::Failed;
+
+    if (!hdr_prefix.empty()) st.tx_buf.append(hdr_prefix);
+    if (!hdr_block.empty()) st.tx_buf.append(hdr_block);
+    if (end_with_headers) {
+        st.tx_fin_queued = true;
+        mark_stream_tx_ready(st);
+        return InlineH3WriteResult::Complete;
+    }
+
+    const std::size_t data_total = data_prefix.size() + data_body.size();
+    if (data_total > 0) {
+        const std::uint64_t end = st.tx_ack_base_off + st.tx_buf.size();
+        const std::size_t buffered = (end > st.tx_next_off) ? static_cast<std::size_t>(end - st.tx_next_off) : 0;
+        const std::size_t rem_room = (st.tx_buf.size() < MaxStreamSendBuffer) ? (MaxStreamSendBuffer - st.tx_buf.size()) : 0;
+        if (buffered < send_high_water && rem_room >= data_total) [[likely]] {
+            if (!data_prefix.empty()) st.tx_buf.append(data_prefix);
+            if (!data_body.empty()) st.tx_buf.append(data_body);
+            st.tx_fin_queued = true;
+            mark_stream_tx_ready(st);
+            return InlineH3WriteResult::Complete;
+        }
+    }
+
+    mark_stream_tx_ready(st);
+    return InlineH3WriteResult::HeadersOnly;
 }
 
 std::size_t QuicConnection::stream_send_buffered(std::uint64_t stream_id) const noexcept {
@@ -1938,8 +2017,8 @@ void QuicConnection::mark_stream_event(std::uint64_t id, bool readable, bool fin
 }
 
 void QuicConnection::drain_stream_events_into(std::vector<QuicStreamEvent>& out) {
-    out.assign(pending_events_.begin(), pending_events_.end());
-    pending_events_.clear();
+    out.clear();
+    out.swap(pending_events_);
 }
 
 std::vector<QuicStreamEvent> QuicConnection::take_stream_events() {
