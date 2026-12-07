@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { t, type MessageKey } from '../siteLocale'
-import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, provide, ref, shallowRef, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, provide, ref, shallowRef, watch } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
 import { FsusAlert, FsusButton, FsusDialog, FsusFormItem, FsusInput } from '@ozwasyd/fsusui'
 import { commentAuthorEditDetail, deleteOwnComment, editOwnComment } from '../../../Contracts/comment-author'
@@ -38,7 +38,9 @@ const replyAvailable = ref(false)
 const replyTarget = shallowRef<{ id: string; name: string }>()
 const reportTarget = ref<string>()
 const composerOpen = ref(!props.island)
-const anonymousOpen = ref(!props.island)
+const anonymousOpen = ref(!props.island && typeof IntersectionObserver === 'undefined')
+const commentsSection = ref<HTMLElement>()
+let anonymousObserver: IntersectionObserver | undefined
 const removeTarget = ref<string>()
 const removalPending = ref(false)
 let removal: AbortController | undefined
@@ -101,7 +103,21 @@ async function refreshAfterMutation(id: string, message: MessageKey) {
     commentTitle.value?.focus()
 }
 
+onMounted(() => {
+  if (props.island || anonymousOpen.value || typeof IntersectionObserver === 'undefined' || !commentsSection.value) return
+  anonymousObserver = new IntersectionObserver(entries => {
+    if (entries.some(entry => entry.isIntersecting)) {
+      anonymousOpen.value = true
+      anonymousObserver?.disconnect()
+      anonymousObserver = undefined
+    }
+  }, { rootMargin: '300px 0px' })
+  anonymousObserver.observe(commentsSection.value)
+})
+
 onBeforeUnmount(() => {
+  anonymousObserver?.disconnect()
+  anonymousObserver = undefined
   request?.abort()
   closeEditor()
   removal?.abort()
@@ -281,7 +297,7 @@ defineExpose({ open, clearReply })
 </script>
 
 <template>
-  <section :class="island ? undefined : 'article-comments'" aria-labelledby="article-comments-title">
+  <section ref="commentsSection" :class="island ? undefined : 'article-comments'" aria-labelledby="article-comments-title">
     <template v-if="!island">
     <h2 id="article-comments-title" ref="commentTitle" class="article-comments-heading" tabindex="-1">{{ t('comment.heading') }}</h2>
     <p v-if="mutationNotice" class="comment-status" role="status">{{ t(mutationNotice) }}</p>

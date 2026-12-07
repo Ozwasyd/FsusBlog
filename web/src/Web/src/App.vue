@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { RouterLink, RouterView, useRoute, useRouter } from 'vue-router'
 import { readThemeMode, subscribeThemeMode, syncThemeMode, writeThemeMode, type ThemeMode } from '@ozwasyd/fsusui/theme'
 import { FsusConfigProvider, FsusPublicShell, FsusButton, FsusFormItem, FsusInput } from '@ozwasyd/fsusui'
@@ -7,8 +7,8 @@ import { runSiteViewTransition } from './viewTransition'
 import { en, zhCN } from '@ozwasyd/fsusui/locale'
 import SiteHeaderPreferences from './SiteHeaderPreferences.vue'
 import { siteLocale, t } from './siteLocale'
-import SiteAuthLayout from './SiteAuthLayout.vue'
-import AccountWorkspace from './AccountWorkspace.vue'
+const SiteAuthLayout = defineAsyncComponent(() => import('./SiteAuthLayout.vue'))
+const AccountWorkspace = defineAsyncComponent(() => import('./AccountWorkspace.vue'))
 import { currentAuthorSession, currentSession, refreshSession, signOut } from './session'
 import { observeSiteRefresh, siteRenewalDelay } from './site-refresh-coordination'
 import { isSitePageSlug, sitePages } from './sitePageEntry'

@@ -151,8 +151,8 @@ export async function solveV3PowSha384(
   const prefix = `${salt}:`;
   if (typeof Worker === 'function') {
     try {
-      const { solvePowInWorker } = await import('./pow.ts');
-      return await solvePowInWorker(
+      const { solveSha384PowInWorker } = await import('./pow.ts');
+      return await solveSha384PowInWorker(
         { prefix, suffix: '', difficulty, algorithm: 'sha384', maxNonces: V3_POW_MAX_NONCES, timeoutMs: V3_POW_WORKER_TIMEOUT_MS },
         V3_POW_WORKER_TIMEOUT_MS,
         signal,

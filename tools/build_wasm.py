@@ -110,8 +110,9 @@ def _compile_wasm() -> bytes:
 def _render_ts(source_sha384: str, wasm_bytes: bytes) -> str:
     binary_sha384 = _sha384_hex(wasm_bytes)
     b64 = base64.b64encode(wasm_bytes).decode("ascii")
-    # Wrap base64 neatly at 100 chars per line for clean git diffs
-    wrapped = " +\n".join(f"  '{b64[i : i + 100]}'" for i in range(0, len(b64), 100))
+    # Wrap base64 at 100 chars via JS LineContinuation (single StringLiteral AST node,
+    # avoiding O(N) binary '+' tree recursion limits in Babel/Playwright TS loaders).
+    wrapped = "\\\n".join(b64[i : i + 100] for i in range(0, len(b64), 100))
     return f"""// GENERATED FILE — DO NOT HAND-EDIT.
 // Source: wasm/pq_wasm.cpp
 // Producer: python3 tools/build_wasm.py
@@ -127,7 +128,8 @@ export const ML_DSA_65_SIG_BYTES = 3309;
 export const SHA_384_BYTES = 48;
 
 export const PQ_WASM_BASE64 =
-{wrapped};
+  '\\
+{wrapped}';
 
 interface PqWasmExports {{
   readonly memory: WebAssembly.Memory;
@@ -529,8 +531,12 @@ def _check_generated() -> int:
             "Run: python3 tools/build_wasm.py\n"
         )
         return 1
-    b64_chunks = re.findall(r"'([A-Za-z0-9+/=]+)'", m_b64.group(1))
-    wasm_bytes = base64.b64decode("".join(b64_chunks))
+    raw_b64 = m_b64.group(1).strip()
+    if raw_b64.startswith("'") and raw_b64.endswith("'") and "'" not in raw_b64[1:-1]:
+        b64_joined = re.sub(r"\\\r?\n", "", raw_b64[1:-1])
+    else:
+        b64_joined = "".join(re.findall(r"'([A-Za-z0-9+/=]+)'", raw_b64))
+    wasm_bytes = base64.b64decode(b64_joined, validate=True)
     if len(wasm_bytes) != int(m_len.group(1)):
         sys.stderr.write("PQC Wasm byte length mismatch.\n")
         return 1

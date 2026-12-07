@@ -1,9 +1,11 @@
 import { encodeFrame, ProtocolError } from './aeds.ts';
 import { dataView as view, decodeUtf8 } from './binary.ts';
 import { api, validSiteSessionId, type Session } from './client.ts';
-import { post, postEmpty, readAvailability } from './internal/http.ts';
+import { post, postEmpty } from './internal/http.ts';
 import { mfaAction, mfaStartData, readMfaProof } from './mfa.ts';
+import { passkeyAvailable } from './passkey-availability.ts';
 import { signDevicePqHeaders } from './pq-device-key.ts';
+export { passkeyAvailable };
 import { encodeSignIn, FrameType, WireHeader, WireHeaders, WireLayouts, WireLimits, WireRoutes } from './wire.generated.ts';
 
 const encoder = new TextEncoder();
@@ -30,11 +32,6 @@ export async function withDevicePqHeaders(
     for (const [k, v] of Object.entries(pqHeaders)) merged.set(k, v);
   }
   return merged;
-}
-
-export async function passkeyAvailable(signal?: AbortSignal, serverAvailability?: boolean): Promise<boolean> {
-  if (!globalThis.isSecureContext || typeof PublicKeyCredential !== 'function') return false;
-  return serverAvailability ?? readAvailability(WireRoutes.PasskeyAvailability, signal);
 }
 
 export type PasskeyLogin =

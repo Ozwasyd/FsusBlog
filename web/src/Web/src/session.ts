@@ -3,7 +3,6 @@ import { computed, shallowRef } from 'vue'
 import { api, ApiError, type Session } from '../../Contracts/client'
 import type { Factor } from '../../Contracts/mfa'
 import { hasSiteRefreshCookie, signOutSiteRefresh } from '../../Contracts/site-refresh'
-import { purgeVerifiedDraftScope, verifyDraftScope } from './authoring/draftScope'
 import { announceSiteAuthChange, readSiteAuthority, refreshSiteAuthority, withSiteAuthMutation } from './site-refresh-coordination'
 
 const authority = shallowRef<{ session: Session | null; identity: number; credential: number }>({
@@ -144,9 +143,11 @@ export async function signOut(signal?: AbortSignal) {
   try {
     await withSiteAuthMutation(signal, async () => {
       if (request !== requestEpoch || signal?.aborted) return
+      let draftScope: typeof import('./authoring/draftScope') | undefined
       if (author) {
         try {
-          await verifyDraftScope(epoch, () => request === requestEpoch && epoch === identityEpoch.value,
+          draftScope = await import('./authoring/draftScope')
+          await draftScope.verifyDraftScope(epoch, () => request === requestEpoch && epoch === identityEpoch.value,
             () => currentAuthorSession.value?.siteSessionId, signal)
         } catch (error) {
           if (!(error instanceof ApiError && error.status === 401)) {
@@ -156,7 +157,7 @@ export async function signOut(signal?: AbortSignal) {
       }
       if (request !== requestEpoch || signal?.aborted) return
       updateSession(null)
-      if (author) await purgeVerifiedDraftScope(epoch).catch(() => {})
+      if (author) await (draftScope ?? await import('./authoring/draftScope')).purgeVerifiedDraftScope(epoch).catch(() => {})
       const hasRefresh = persistent || await hasSiteRefreshCookie(signal)
       if (request !== requestEpoch || signal?.aborted) return
       if (hasRefresh) await signOutSiteRefresh(signal)

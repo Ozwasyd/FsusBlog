@@ -205,3 +205,43 @@ test('Phase 49: compiled WebAssembly.Module sharing & intra-block SHA-384 PoW mi
     assert.equal(actual, expected, `Phase 49 intra-block midstate mismatch for ${tc.label}`)
   }
 })
+
+test('Phase 53: fused 3-pass NTT ML-DSA-65 speculative masking & SHA-384 PoW skip_rounds=12 parity', async () => {
+  const seed = new Uint8Array(32)
+  for (let i = 0; i < 32; i++) seed[i] = (i * 29 + 7) & 0xff
+  const { publicKey, secretKey } = await mlDsa65KeygenFromSeed(seed)
+  const zeroRnd = new Uint8Array(32)
+
+  // Exercise multiple messages so rejection-sampling hits both even and odd kappa attempts
+  // (verifying speculative 2-way mask expansion and L1d-shrunk DsaWorkspace reuse).
+  for (let idx = 0; idx < 12; idx++) {
+    const msg = utf8.encode(`fsusblog-phase53-mldsa-msg-${idx}-speculative-ntt-verification`)
+    const ctx = utf8.encode(`ctx-${idx}`)
+    const sigFromSeed = await mlDsa65SignFromSeed(seed, msg, ctx, zeroRnd)
+    const sigFromSk = await mlDsa65SignFromSk(secretKey, msg, ctx, zeroRnd, true)
+    assert.deepEqual(sigFromSeed, sigFromSk, `deterministic seed vs sk mismatch on msg ${idx}`)
+    assert.equal(await mlDsa65Verify(publicKey, msg, sigFromSeed, ctx, true), true)
+    const badMsg = new Uint8Array(msg)
+    badMsg[0] ^= 0x01
+    assert.equal(await mlDsa65Verify(publicKey, badMsg, sigFromSeed, ctx, true), false)
+  }
+
+  // SHA-384 PoW skip_rounds=12 (96..127B in current block) across 1-block and 2-block boundaries
+  const skip12Cases: ReadonlyArray<{ prefix: Uint8Array; suffix: Uint8Array; start: number; count: number; diff: number; label: string }> = [
+    { prefix: utf8.encode('p'.repeat(97)), suffix: utf8.encode(':ok'), start: 0, count: 64, diff: 4, label: 'skip12-97B-1blk' },
+    { prefix: utf8.encode('q'.repeat(104)), suffix: utf8.encode(':' + 'r'.repeat(24)), start: 94, count: 64, diff: 4, label: 'skip12-104B-2blk' },
+    { prefix: utf8.encode('s'.repeat(110)), suffix: utf8.encode(':end'), start: 995, count: 64, diff: 4, label: 'skip12-110B-len-cross' },
+  ]
+  for (const tc of skip12Cases) {
+    let expected: number | null = null
+    for (let n = tc.start; n < tc.start + tc.count; n++) {
+      const h = createHash('sha384').update(tc.prefix).update(String(n)).update(tc.suffix).digest()
+      if ((h[0] >>> (8 - tc.diff)) === 0) {
+        expected = n
+        break
+      }
+    }
+    const actual = await solvePowSha384BatchWasm(tc.prefix, tc.suffix, tc.start, tc.count, tc.diff)
+    assert.equal(actual, expected, `Phase 53 skip_rounds=12 mismatch for ${tc.label}`)
+  }
+})

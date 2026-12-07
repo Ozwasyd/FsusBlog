@@ -1,24 +1,12 @@
 import { ProtocolError, encodeFrame } from './aeds.ts';
 import { request, siteSessionHeader } from './client.ts';
-import { requestWithScopedPow } from './pow.ts';
+import { commentEligibility } from './comment-eligibility.ts';
 import {
-  decodePublicCommentEligibility, decodePublicCommentSubmissionResult, encodePublicCommentSubmission, encodePublicCommentReply,
+  decodePublicCommentSubmissionResult, encodePublicCommentSubmission, encodePublicCommentReply,
   FrameType, WireHeaders, WireRoutes,
 } from './wire.generated.ts';
 
-export async function commentEligibility(articleId: number, publication: bigint, signal: AbortSignal) {
-  const route = WireRoutes.PublicCommentEligibility.replace('{articleId:int}', String(articleId));
-  return request(`${route}?publication=${publication}`, FrameType.PublicCommentEligibility, (payload, headers) => {
-    const value = decodePublicCommentEligibility(payload);
-    if (value.articleId !== articleId || value.publication !== publication || !value.displayName.trim())
-      throw new ProtocolError('AEDS comment eligibility publication mismatch');
-    const reply = headers.get(WireHeaders.CommentReplyEnabled);
-    if (reply !== null && reply !== '1') throw new ProtocolError('Invalid AEDS comment reply availability');
-    const powExempt = headers.get(WireHeaders.PublicCommentPowExempt);
-    if (powExempt !== null && powExempt !== '1') throw new ProtocolError('Invalid AEDS comment PoW exemption');
-    return { ...value, canReply: reply === '1', powExempt: powExempt === '1' };
-  }, signal);
-}
+export { commentEligibility };
 
 export async function submitPublicComment(articleId: number, publication: bigint, displayName: string, body: string, key: string,
   signal: AbortSignal, reply?: { parent: string; session: string }, powExempt = false) {
@@ -40,6 +28,7 @@ export async function submitPublicComment(articleId: number, publication: bigint
   if (powExempt) {
     return request(submitPath, FrameType.PublicCommentSubmissionResult, decode, signal, 'POST', frame, headers);
   }
+  const { requestWithScopedPow } = await import('./pow.ts');
   return requestWithScopedPow({
     challengePath: reply ? WireRoutes.PublicCommentReplyPow : WireRoutes.PublicCommentPowChallenge,
     submitPath,

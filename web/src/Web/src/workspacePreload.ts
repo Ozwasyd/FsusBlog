@@ -1,7 +1,7 @@
 import type { RouteLocationNormalized, RouteLocationRaw } from 'vue-router'
 import { readAdminAuthority, type AdminAuthority } from '../../Contracts/admin-identity'
 import type { CanvasGraphHeader } from '../../Contracts/canvas-graph'
-import { passkeyAvailable } from '../../Contracts/passkey'
+import { passkeyAvailable } from '../../Contracts/passkey-availability'
 import type { listMedia } from '../../Contracts/private-media'
 import { readerRegistrationAvailable } from '../../Contracts/reader-registration'
 import { siteRecoveryAvailable } from '../../Contracts/recovery-key'

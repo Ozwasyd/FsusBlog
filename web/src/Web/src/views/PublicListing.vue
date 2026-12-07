@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { t, type MessageKey } from '../siteLocale'
-import ArchiveTimeline from '../components/ArchiveTimeline.vue'
-import { computed, onScopeDispose, shallowRef, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, onScopeDispose, shallowRef, ref, watch } from 'vue'
 import { RouterLink, useRoute, useRouter, type LocationQueryRaw } from 'vue-router'
 import { FsusAlert, FsusButton, FsusInput, FsusLink } from '@ozwasyd/fsusui'
 import {
@@ -12,15 +11,15 @@ import type { PopularArticle } from '../../../Contracts/article-hot'
 import {
   normalizeLocalSearchQuery, normalizePublicSearchSort, type PublicSearchSort,
 } from '../../../Contracts/local-search-wire.ts'
-import {
-  taxonomyArticles, taxonomyMetadata, type TaxonomyKind, type TaxonomyMetadata,
-} from '../../../Contracts/taxonomy-client'
+import type { TaxonomyKind, TaxonomyMetadata } from '../../../Contracts/taxonomy-client'
 import { pageNumber, readInitialListing, readInitialTaxonomy } from '../publicEntry'
-import { createLocalSearch } from '../localSearch'
+import type { createLocalSearch } from '../localSearch'
 import { useMediaQuery } from '../delayedBusy'
 import { loadPublicHotArticles } from '../publicHotArticles'
 import { siteTitle } from '../siteBrand'
 import { WireLimits } from '../../../Contracts/wire.generated.ts'
+
+const ArchiveTimeline = defineAsyncComponent(() => import('../components/ArchiveTimeline.vue'))
 
 const route = useRoute()
 const router = useRouter()
@@ -150,8 +149,16 @@ const searchHighlightsById = computed(() => {
   }
   return map
 })
-const localSearch = createLocalSearch()
-onScopeDispose(localSearch.dispose)
+let localSearchInstance: ReturnType<typeof createLocalSearch> | undefined
+let localSearchModule: Promise<typeof import('../localSearch')> | undefined
+async function ensureLocalSearch() {
+  if (!localSearchInstance) {
+    const mod = await (localSearchModule ??= import('../localSearch'))
+    localSearchInstance ??= mod.createLocalSearch()
+  }
+  return localSearchInstance
+}
+onScopeDispose(() => { localSearchInstance?.dispose() })
 
 const hotEnabled = document.head.querySelector<HTMLMetaElement>('meta[name="fsus-public-hot-articles"]')?.content === '1'
 const hotRoute = computed(() => hotEnabled && isHome.value && page.value === 1 && !cursor.value ? route.fullPath : undefined)
@@ -186,7 +193,7 @@ watch([isSearch, isHome, taxonomy, taxonomyId, page, cursor, query, searchSort, 
   cursorExpired.value = false
   failed.value = false
   input.value = text
-  if (!search) localSearch.dispose()
+  if (!search) localSearchInstance?.dispose()
   if (search && (!text || searchRouteTooLong.value)) {
     loading.value = false
     return
@@ -200,6 +207,8 @@ watch([isSearch, isHome, taxonomy, taxonomyId, page, cursor, query, searchSort, 
   try {
     const currentCursor = ordinal > 1 ? token : undefined
     if (search) {
+      const localSearch = await ensureLocalSearch()
+      if (request.signal.aborted) return
       const res = await localSearch.search(text, request.signal, ordinal, pageSize, sort, currentCursor)
       if (!request.signal.aborted) {
         if (res.restartedFromGenerationChange) previousByCursor.clear()
@@ -230,6 +239,8 @@ watch([isSearch, isHome, taxonomy, taxonomyId, page, cursor, query, searchSort, 
         document.title = `${initial.metadata.name} · ${siteTitle.value}`
         result = initial.result
       } else {
+        const { taxonomyArticles, taxonomyMetadata } = await import('../../../Contracts/taxonomy-client')
+        if (request.signal.aborted) return
         const [metadata, page] = await Promise.all([
           taxonomyMetadata(kind, categoryOrTagId, request.signal),
           taxonomyArticles(kind, categoryOrTagId, ordinal, pageSize, request.signal, currentCursor),
