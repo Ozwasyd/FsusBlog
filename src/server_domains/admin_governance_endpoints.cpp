@@ -42,6 +42,28 @@ namespace {
     return {rights_id, resp_id};
 }
 
+// A restored publication needs its history row before media binding or later replacement.
+void append_admin_restored_publication_history(
+    pg::PgConnection& db, const AuthenticatedActor& admin, std::int32_t article_id,
+    std::int64_t publication_id, const Uuid& command_id, std::string_view reason) {
+    const auto inserted = db.execute_args(
+        "WITH prior AS (SELECT COALESCE(MAX(event_no), 0) + 1 AS next_event "
+        "                 FROM public.article_publication_history WHERE article_id = $1), "
+        "     predecessor AS (SELECT publication_id FROM public.article_publication_history "
+        "                     WHERE article_id = $1 AND publication_id IS NOT NULL "
+        "                     ORDER BY event_no DESC LIMIT 1) "
+        "INSERT INTO public.article_publication_history "
+        "(article_id, event_no, revision, publication_no, publication_id, supersedes_id, kind, "
+        " reason, happened_at, admin_actor_id, admin_command_id) "
+        "SELECT ap.article_id, prior.next_event, ap.revision, ap.publication_no, ap.publication_id, "
+        "       predecessor.publication_id, CASE WHEN predecessor.publication_id IS NULL THEN 'publish' ELSE 'replace' END, "
+        "       $5, ap.published_at, $3, $4 "
+        "FROM public.article_publication ap CROSS JOIN prior LEFT JOIN predecessor ON true "
+        "WHERE ap.article_id = $1 AND ap.publication_id = $2",
+        article_id, publication_id, admin.uuid, command_id, reason);
+    if (inserted != 1) throw std::logic_error("Restored publication history was not written.");
+}
+
 void write_admin_inbox_row(
     wire::Writer& w,
     std::int64_t id,
@@ -641,6 +663,7 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
                 admin.uuid, cmd.idempotency_key, fp, cmd.article_id, cmd.expected_revision, cmd.source_revision,
                 next_rev, cmd.source_publication_id, cmd.source_publication_id, new_pub_id, next_pub_no,
                 pg::PgTimestamptz{unix_ms_now()}, rights_id, resp_id, cmd.reason);
+            append_admin_restored_publication_history(db, admin, cmd.article_id, new_pub_id, cmd.idempotency_key, cmd.reason);
             materialize_publication_media(runtime, db, cmd.article_id, new_pub_id, next_rev);
             return wire::AdminArticleTrashPublicationReceipt{
                 cmd.article_id, next_rev, cmd.source_revision, cmd.source_publication_id, new_pub_id
@@ -912,7 +935,7 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
     add_admin_step_up_execute<AdminStepUpAction::ArticleArchive, wire::AdminArticleArchiveIntent,
                               wire::limits::MaxAdminArticleArchiveFrameBytes, true>(
         router, runtime, wire::routes::AdminArticleArchiveExecute,
-        [](pg::PgConnection& db, const AuthenticatedActor& admin, const wire::AdminArticleArchiveIntent& cmd, const std::array<std::uint8_t, 48>& fp) {
+        [&runtime](pg::PgConnection& db, const AuthenticatedActor& admin, const wire::AdminArticleArchiveIntent& cmd, const std::array<std::uint8_t, 48>& fp) {
             if (cmd.target_status != 2 && cmd.target_status != 3) throw BusinessError(Rejection::Invalid, "Invalid archive destination.");
             auto arows = db.query_args("SELECT revision, publication_count, title, body FROM public.article WHERE id = $1 AND NOT deleted FOR UPDATE", cmd.article_id);
             if (arows.empty() || arows[0][0].as_i64() != cmd.expected_revision) throw BusinessError(Rejection::Conflict, "Article revision changed.");
@@ -955,6 +978,10 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
                 admin.uuid, cmd.idempotency_key, fp, cmd.article_id, cmd.expected_revision, src_rev,
                 next_rev, exp_rel, exp_rel, new_rel_id, next_pub_no, pg::PgTimestamptz{now_ms},
                 rights_id, resp_id, cmd.reason, cmd.target_status, to_published);
+            if (to_published) {
+                append_admin_restored_publication_history(db, admin, cmd.article_id, new_rel_id, cmd.idempotency_key, cmd.reason);
+                materialize_publication_media(runtime, db, cmd.article_id, new_rel_id, next_rev);
+            }
             return wire::AdminArticleArchiveReceipt{
                 cmd.article_id, next_rev, cmd.source_revision, cmd.expected_release_id, new_rel_id,
                 next_pub_no, now_ms, rights_id, resp_id, cmd.target_status
