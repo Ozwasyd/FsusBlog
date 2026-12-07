@@ -33,7 +33,29 @@ See [System Architecture Overview](docs/architecture/overview.md) and [C++23 Mod
 
 ## Quick Start
 
-### 1. Build & Run Native Tests
+### 1. One-Command Local Demo & HMR Stack (`tools/dev.sh`)
+
+For interactive local exploration or frontend/backend development, `tools/dev.sh` boots an isolated persistent PostgreSQL 18 cluster under `.dev-data/`, initializes the schema via `fsusblog-cli`, starts `fsusblog-server`, and launches Vite HMR (`http://localhost:5173/`):
+
+```sh
+# First launch: build native binaries if needed, seed demo articles, taxonomy, comments,
+# read counts, traffic stats, ML-DSA-65 signed themes, transparency key, site pages & inbox
+./tools/dev.sh --seed
+
+# Wipe .dev-data/ and rebuild a clean seeded demo database
+./tools/dev.sh --reset --seed
+
+# Also provision a 24h local dev admin session cookie in .dev-data/dev-admin-session.txt
+./tools/dev.sh --seed --admin-session
+
+# Start only the isolated PostgreSQL 18 cluster & data directory (for native debugging)
+./tools/dev.sh --db-only
+```
+
+- Unified single-origin entry: `http://localhost:5173/` (public site), `http://localhost:5173/login` (unified Passkey sign-in for readers and administrators), and `http://localhost:5173/admin/site` (admin console).
+- In browser DevTools during `vite dev`, run `__fsusDebug.aeds(true)` to inspect live AEDS v2 binary frames and `X-Fsus-*` headers (stripped from production builds).
+
+### 2. Build & Run Native Tests
 
 Prerequisites: **Clang 19 or 20** with `libc++` `std.cppm` (on macOS: `brew install llvm postgresql@18`; on Ubuntu 24.04: `clang-19 lld-19 libc++-19-dev libc++abi-19-dev postgresql-18`) and **Python 3**.
 
@@ -50,7 +72,7 @@ Built binaries land in `build/bin/`:
 - `build/bin/fsusblog-cli`
 - `build/bin/fsusblog-plugin-worker`
 
-### 2. Initialize PostgreSQL 18 & Start Server
+### 3. Manual PostgreSQL 18 Bootstrap & Server Startup
 
 ```sh
 # 1. Generate 32-byte CSPRNG secrets (export into server environment)
@@ -71,7 +93,7 @@ export FSUSBLOG_PUBLIC_ORIGIN="http://localhost:5080"
 ./build/bin/fsusblog-server --host 127.0.0.1 --port 5080
 ```
 
-### 3. Optional Frontend Development (`web/`)
+### 4. Manual Frontend Development (`web/`)
 
 Requires **Node 24 + pnpm 10** and `@ozwasyd/fsusui@2.0.0` (with bundled native Wasm assets):
 

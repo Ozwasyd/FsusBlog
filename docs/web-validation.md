@@ -26,7 +26,7 @@ What this verifies:
 
 ## 2. Live Integration Against `fsusblog-server`
 
-For interactive feature verification beyond the automated smoke suite, start an isolated PostgreSQL 18 database and `fsusblog-server` serving the built bundle (`FSUSBLOG_WEB_DIST_DIR="$(pwd)/web/src/Web/dist"`) or proxied through `cd web/src/Web && pnpm dev`:
+For interactive feature verification beyond the automated smoke suite, run `./tools/dev.sh --seed` (or `./tools/dev.sh --reset --seed --admin-session`) to boot an isolated `.dev-data/` PostgreSQL 18 cluster, seeded demo content (including ML-DSA-65 signed `.fstheme` packages and publication signing keys), `fsusblog-server`, and Vite HMR (`http://localhost:5173/`), or start `fsusblog-server` manually serving `FSUSBLOG_WEB_DIST_DIR="$(pwd)/web/src/Web/dist"` / proxied through `cd web/src/Web && pnpm dev`:
 
 - **Public entry & SSR hydration**: Confirm `/`, `/archive`, `/search`, `/article/<id>`, `/about`, `/privacy`, `/guidelines`, `/copyright` render with matching SSR `<meta name="fsus-*">`, zero hydration mismatches, and active `/site-appearance/...` styles.
 - Open a **long article** directly, delay the Markdown renderer, and verify that the server text remains readable. Select text or scroll to a passage before Vue mounts. Check the same selection or passage after takeover, then navigate away and back. With JavaScript disabled, check the complete article and its links.
