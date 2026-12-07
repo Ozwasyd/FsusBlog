@@ -1,9 +1,9 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, shallowRef } from 'vue'
+import { RouterLink } from 'vue-router'
 import {
   FsusAlert, FsusButton, FsusDistributionList, FsusEmptyState, FsusInlineActions,
-  FsusKpiGroup, FsusProgress, FsusSettingsSection, FsusSkeleton, FsusStatistic, FsusTable,
-  type FsusTableColumnDef,
+  FsusKpiGroup, FsusProgress, FsusSettingsSection, FsusSkeleton, FsusStatistic,
 } from '@ozwasyd/fsusui'
 import { ApiError } from '../../contracts/aeds'
 import type { AdminSession } from '../../contracts/admin-identity'
@@ -11,67 +11,40 @@ import { readAdminSiteTraffic } from '../../contracts/admin-site-traffic'
 import { siteLocale, t, type MessageKey } from '../siteLocale'
 import { useDelayedBusy } from '../delayedBusy'
 import { isAdminSessionLost, useAdminRequests } from './adminSessionClear'
+import { formatCount, formatPeriodDelta, formatRegionName, formatShare } from './trafficFormatting'
 
 const props = defineProps<{ session: AdminSession; sessionSignal: AbortSignal }>()
 const emit = defineEmits<{ 'session-lost': [error: ApiError] }>()
-const DAILY_PAGE_SIZE = 7
 const observation = shallowRef<Awaited<ReturnType<typeof readAdminSiteTraffic>>>()
 const busy = ref(false)
 const refreshLoading = useDelayedBusy(() => busy.value)
 const error = ref<MessageKey | ''>('')
-const dailyPage = ref(1)
-const total = computed(() => observation.value?.days.reduce((sum, day) => sum + day.views, 0) ?? 0)
+
+const total = computed(() => observation.value?.totalViews ?? 0)
+const pvDelta = computed(() => observation.value ? formatPeriodDelta(observation.value.totalViews, observation.value.prevTotalViews) : null)
 const peak = computed(() => Math.max(1, ...observation.value?.days.map(day => day.views) ?? []))
 const points = computed(() => observation.value?.days.map((day, index, days) =>
   `${days.length === 1 ? 150 : index * 300 / (days.length - 1)},${90 - day.views / peak.value * 80}`).join(' ') ?? '')
-const days = computed(() => [...observation.value?.days ?? []].reverse())
-const dailyPageCount = computed(() => Math.max(1, Math.ceil(days.value.length / DAILY_PAGE_SIZE)))
-const currentDailyPage = computed(() => Math.min(Math.max(1, dailyPage.value), dailyPageCount.value))
-const pagedDays = computed(() => {
-  const start = (currentDailyPage.value - 1) * DAILY_PAGE_SIZE
-  return days.value.slice(start, start + DAILY_PAGE_SIZE)
-})
-const regions = computed(() => [...observation.value?.regions ?? []].sort((a, b) => b.views - a.views))
-const regionPeak = computed(() => Math.max(1, ...regions.value.map(region => region.views)))
+const topRegions = computed(() => [...observation.value?.regions ?? []].sort((a, b) => b.views - a.views).slice(0, 6))
+const regionTotal = computed(() => observation.value?.regions.reduce((sum, r) => sum + r.views, 0) ?? 0)
+const regionPeak = computed(() => Math.max(1, ...topRegions.value.map(region => region.views)))
 const regionNames = computed(() => new Intl.DisplayNames([siteLocale.value], { type: 'region' }))
-const subdivisions: Readonly<Record<string, MessageKey>> = {
-  'CN-BJ': 'admin.traffic.region.beijing', 'CN-SH': 'admin.traffic.region.shanghai',
-  'CN-GD': 'admin.traffic.region.guangdong', 'CN-ZJ': 'admin.traffic.region.zhejiang',
-  'CN-JS': 'admin.traffic.region.jiangsu', 'CN-SC': 'admin.traffic.region.sichuan',
-  'CN-HK': 'admin.traffic.region.hongKong', 'CN-MO': 'admin.traffic.region.macao',
-}
-function regionName(code: string) {
-  if (code.toLowerCase() === 'unknown') return t('admin.traffic.unknown')
-  const subdivision = subdivisions[code.toUpperCase()]
-  if (subdivision) return t(subdivision)
-  try { return regionNames.value.of(code.toUpperCase()) ?? code } catch { return code }
-}
-const number = (value: number) => new Intl.NumberFormat(siteLocale.value).format(value)
-const dailyColumns = computed<FsusTableColumnDef[]>(() => [
-  { key: 'date', prop: 'date', label: t('admin.traffic.date'), minWidth: 120 },
-  { key: 'views', prop: 'views', label: t('admin.traffic.views'), minWidth: 90, align: 'right' },
-])
-
-function setDailyPage(next: number) {
-  dailyPage.value = Math.min(Math.max(1, next), dailyPageCount.value)
-}
 
 const requests = useAdminRequests(() => [props.session, props.sessionSignal] as const, () => {
   observation.value = undefined
   busy.value = false
   error.value = ''
-  dailyPage.value = 1
 })
+
 async function load() {
   if (busy.value || props.sessionSignal.aborted) return
   const req = requests.start()
   busy.value = true
   error.value = ''
   try {
-    const result = await readAdminSiteTraffic(props.session, req.signal)
+    const result = await readAdminSiteTraffic(props.session, { window: '30d', includeBots: false }, req.signal)
     if (!req.signal.aborted) {
       observation.value = result
-      dailyPage.value = 1
     }
   } catch (cause) {
     if (req.signal.aborted) return
@@ -92,7 +65,10 @@ onMounted(() => { void load() })
         <h2 id="admin-traffic-heading">{{ t('admin.traffic.title') }}</h2>
         <p>{{ t('admin.traffic.period') }}</p>
       </div>
-      <FsusButton :loading="refreshLoading" @click="load">{{ t('admin.traffic.refresh') }}</FsusButton>
+      <FsusInlineActions>
+        <RouterLink class="traffic-full-link" to="/admin/analytics">{{ t('admin.traffic.openFull') }}</RouterLink>
+        <FsusButton :loading="refreshLoading" @click="load">{{ t('admin.traffic.refresh') }}</FsusButton>
+      </FsusInlineActions>
     </header>
 
     <div v-if="busy && !observation" class="traffic-loading" role="status">
@@ -103,7 +79,12 @@ onMounted(() => { void load() })
     <FsusEmptyState v-else-if="observation && !observation.enabled" :title="t('admin.traffic.disabled')" :description="t('admin.traffic.disabledHint')" role="status" />
     <template v-else-if="observation">
       <FsusKpiGroup>
-        <FsusStatistic class="traffic-total" :title="t('admin.traffic.total')" :value="number(total)" />
+        <div class="traffic-kpi-cell">
+          <FsusStatistic class="traffic-total" :title="t('admin.traffic.total')" :value="formatCount(observation.totalViews)" />
+          <span v-if="pvDelta" class="traffic-delta" :class="`traffic-delta--${pvDelta.tone}`">{{ pvDelta.text }}</span>
+        </div>
+        <FsusStatistic :title="t('admin.traffic.avgDailyUv')" :value="formatCount(observation.avgDailyUniqueVisitors)" />
+        <FsusStatistic :title="t('admin.traffic.verifiedReads')" :value="formatCount(observation.verifiedReads)" />
       </FsusKpiGroup>
       <div class="traffic-grid">
         <section class="traffic-card" aria-labelledby="traffic-trend-heading">
@@ -116,26 +97,18 @@ onMounted(() => { void load() })
             </svg>
             <p class="traffic-range"><span>{{ observation.days[0]?.date }}</span><span>{{ observation.days.at(-1)?.date }}</span></p>
           </template>
-          <details v-if="observation.days.length" class="traffic-details">
-            <summary>{{ t('admin.traffic.dailyData') }}</summary>
-            <FsusTable :data="pagedDays" :columns="dailyColumns" row-key="date" border stripe>
-              <template #cell-views="{ row }">{{ number(row.views) }}</template>
-            </FsusTable>
-            <FsusInlineActions v-if="dailyPageCount > 1" class="traffic-pagination" v-bind="{ 'role': 'group', 'aria-label': t('admin.traffic.dailyPagination') }">
-              <span class="traffic-page-status" role="status">{{ t('admin.traffic.dailyPageSummary', { page: currentDailyPage, total: dailyPageCount }) }}</span>
-              <FsusButton size="sm" native-type="button" :disabled="currentDailyPage <= 1" @click="setDailyPage(currentDailyPage - 1)">{{ t('reading.previous') }}</FsusButton>
-              <FsusButton size="sm" native-type="button" :disabled="currentDailyPage >= dailyPageCount" @click="setDailyPage(currentDailyPage + 1)">{{ t('reading.next') }}</FsusButton>
-            </FsusInlineActions>
-          </details>
         </section>
         <section class="traffic-card" aria-labelledby="traffic-regions-heading">
           <h3 id="traffic-regions-heading">{{ t('admin.traffic.regions') }}</h3>
           <FsusEmptyState v-if="!observation.regionsConfigured" :title="t('admin.traffic.regionsUnconfigured')" role="status" />
-          <FsusEmptyState v-else-if="!regions.length" :title="t('admin.traffic.regionsEmpty')" role="status" />
+          <FsusEmptyState v-else-if="!topRegions.length" :title="t('admin.traffic.regionsEmpty')" role="status" />
           <FsusDistributionList v-else>
-            <div v-for="row in regions" :key="row.region" class="traffic-region">
-              <div class="traffic-region-meta"><span>{{ regionName(row.region) }}</span><span>{{ number(row.views) }}</span></div>
-              <FsusProgress :percentage="row.views / regionPeak * 100" :show-text="false" :aria-label="regionName(row.region)" />
+            <div v-for="row in topRegions" :key="row.region" class="traffic-region">
+              <div class="traffic-region-meta">
+                <span>{{ formatRegionName(row.region, regionNames) }}</span>
+                <span>{{ formatCount(row.views) }} · {{ formatShare(row.views, regionTotal) }}</span>
+              </div>
+              <FsusProgress :percentage="row.views / regionPeak * 100" :show-text="false" :aria-label="formatRegionName(row.region, regionNames)" />
             </div>
           </FsusDistributionList>
         </section>
@@ -146,22 +119,26 @@ onMounted(() => { void load() })
 
 <style scoped>
 .traffic-heading { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: var(--fsus-space-3); margin-block-end: var(--fsus-space-4); }
-.traffic-heading > div { flex: 1 1 16rem; min-width: 0; }
+.traffic-heading > div { flex: 1 1 16rem; min-inline-size: 0; }
 .traffic-heading h2 { margin: 0; font-size: var(--fsus-typography-heading-sm-size); }
 .traffic-heading p { margin: var(--fsus-space-1) 0 0; font-size: var(--fsus-typography-caption-md-size); color: var(--fsus-color-text-quiet); }
-.traffic-grid { margin-block-start: var(--fsus-space-4); }
-.traffic-region { display: grid; gap: var(--fsus-space-2); padding-block: var(--fsus-space-2); }
-.traffic-region-meta { display: flex; justify-content: space-between; gap: var(--fsus-space-3); font-variant-numeric: tabular-nums; }
-.traffic-loading { display: grid; gap: 8px; }
-.traffic-loading p { margin: 0; font-size: var(--fsus-typography-caption-md-size); color: var(--fsus-color-text-muted); }
-.traffic-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); align-items: start; gap: 16px; }
-.traffic-card { display: grid; align-content: start; gap: 12px; padding: 16px; border: 1px solid var(--fsus-color-border-lighter); border-radius: var(--fsus-radius-panel, 12px); background: var(--fsus-color-surface-base); }
+.traffic-full-link { display: inline-flex; align-items: center; min-block-size: 36px; padding-inline: var(--fsus-space-3); border-radius: var(--fsus-radius-control, 8px); border: 1px solid var(--fsus-color-border-light); color: var(--fsus-color-text-primary); text-decoration: none; font-size: var(--fsus-typography-caption-md-size); font-weight: 500; }
+.traffic-full-link:hover { border-color: var(--fsus-color-action-primary); color: var(--fsus-color-action-primary); }
+.traffic-full-link:focus-visible { outline: 2px solid var(--fsus-color-action-primary); outline-offset: 2px; }
+.traffic-kpi-cell { display: grid; align-content: start; gap: var(--fsus-space-1); }
+.traffic-delta { font-size: var(--fsus-typography-caption-sm-size); font-weight: 600; font-variant-numeric: tabular-nums; }
+.traffic-delta--positive { color: var(--fsus-status-success); }
+.traffic-delta--negative { color: var(--fsus-status-danger); }
+.traffic-delta--neutral { color: var(--fsus-color-text-muted); }
+.traffic-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr)); align-items: start; gap: var(--fsus-space-4); margin-block-start: var(--fsus-space-4); }
+.traffic-card { display: grid; align-content: start; gap: var(--fsus-space-3); padding: var(--fsus-space-4); border: 1px solid var(--fsus-color-border-lighter); border-radius: var(--fsus-radius-panel, 12px); background: var(--fsus-color-surface-base); min-inline-size: 0; }
 .traffic-card h3 { margin: 0; font-size: var(--fsus-typography-body-md-size); font-weight: 600; color: var(--fsus-color-text-primary); }
-.traffic-chart { width: 100%; height: auto; overflow: visible; }
+.traffic-chart { display: block; inline-size: 100%; block-size: auto; overflow: visible; }
 .traffic-axis { stroke: var(--fsus-color-border-subtle); stroke-width: 1; }
 .traffic-line { fill: none; stroke: var(--fsus-color-action-primary); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
 .traffic-range { display: flex; justify-content: space-between; margin: 0; font-size: var(--fsus-typography-caption-sm-size); font-variant-numeric: tabular-nums; color: var(--fsus-color-text-muted); }
-.traffic-details { display: grid; gap: 10px; }
-.traffic-details summary { cursor: pointer; font-size: var(--fsus-typography-caption-md-size); font-weight: 500; color: var(--fsus-color-text-primary); }
-.traffic-page-status { font-variant-numeric: tabular-nums; }
+.traffic-region { display: grid; gap: var(--fsus-space-2); padding-block: var(--fsus-space-2); }
+.traffic-region-meta { display: flex; justify-content: space-between; gap: var(--fsus-space-3); font-variant-numeric: tabular-nums; }
+.traffic-loading { display: grid; gap: var(--fsus-space-2); }
+.traffic-loading p { margin: 0; font-size: var(--fsus-typography-caption-md-size); color: var(--fsus-color-text-muted); }
 </style>

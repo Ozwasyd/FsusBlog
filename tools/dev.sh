@@ -266,16 +266,18 @@ os.chmod(trust_path, 0o600)
 PY
 fi
 
-# Seed an RFC 5737 documentation-only offline IPv4 traffic region CSV map when --seed is enabled
-# so /admin/site renders the seeded region ranking on local loopback dev without matching public IPs.
+# Seed an RFC 5737 / RFC 3849 documentation-only offline IPv4 + IPv6 traffic region CSV map when --seed is enabled
+# so /admin/site and /admin/analytics render realistic region rankings on local loopback dev without matching public IPs.
 traffic_regions_file="$site_data/traffic-regions.csv"
 if (( seed_demo )) && [[ ! -f "$traffic_regions_file" ]]; then
-  printf '[dev] Provisioning demo offline traffic region map in %s...\n' "$traffic_regions_file"
+  printf '[dev] Provisioning demo offline traffic region map (IPv4 + IPv6) in %s...\n' "$traffic_regions_file"
   cat > "$traffic_regions_file" <<'CSV'
-# RFC 5737 documentation-only IPv4 CIDRs for local loopback demo
+# RFC 5737 / RFC 3849 documentation-only IPv4 & IPv6 CIDRs for local loopback demo
 192.0.2.0/24,CN-SH
 198.51.100.0/24,CN-BJ
 203.0.113.0/24,US
+2001:db8:1::/48,JP
+2001:db8:2::/48,CN-GD
 CSV
   chmod 600 "$traffic_regions_file"
 fi
@@ -586,26 +588,126 @@ COMMIT;
 SQL
   fi
 
-  if db_empty "public.site_traffic_daily WHERE day >= (now() AT TIME ZONE 'UTC')::date - 29"; then
-    apply_seed_sql <<'SQL'
-BEGIN;
+  if db_empty "public.site_traffic_daily_summary WHERE day >= (now() AT TIME ZONE 'UTC')::date - 29"; then
+    python3 - <<'PY' | apply_seed_sql
+import datetime, hashlib, math, struct
 
--- Seed 7 days of sample site traffic aggregates (visible in /admin/site).
-INSERT INTO public.site_traffic_daily (day, region, views)
-SELECT ((now() AT TIME ZONE 'UTC')::date - v.days_ago), v.region, v.views
-FROM (VALUES
-  (6, 'CN-SH', 24::bigint), (6, 'CN-BJ', 14::bigint), (6, 'US',  8::bigint), (6, 'unknown', 5::bigint),
-  (5, 'CN-SH', 31::bigint), (5, 'CN-BJ', 19::bigint), (5, 'JP',  7::bigint), (5, 'unknown', 6::bigint),
-  (4, 'CN-SH', 28::bigint), (4, 'US',    12::bigint), (4, 'JP',  9::bigint), (4, 'unknown', 4::bigint),
-  (3, 'CN-SH', 36::bigint), (3, 'CN-BJ', 22::bigint), (3, 'US', 15::bigint), (3, 'unknown', 7::bigint),
-  (2, 'CN-SH', 42::bigint), (2, 'CN-BJ', 26::bigint), (2, 'JP', 11::bigint), (2, 'unknown', 8::bigint),
-  (1, 'CN-SH', 39::bigint), (1, 'CN-BJ', 24::bigint), (1, 'US', 16::bigint), (1, 'JP',      9::bigint),
-  (0, 'CN-SH', 33::bigint), (0, 'CN-BJ', 18::bigint), (0, 'US', 13::bigint), (0, 'unknown', 6::bigint)
-) AS v(days_ago, region, views)
-ON CONFLICT (day, region) DO NOTHING;
+def make_hll_hex(seed_tag: str, count: int) -> str:
+    regs = bytearray(4096)
+    for i in range(max(0, count)):
+        digest = hashlib.sha256(f"{seed_tag}:{i}".encode("utf-8")).digest()
+        h = struct.unpack_from("<Q", digest, 0)[0]
+        idx = h >> 52
+        w = (h << 12) & ((1 << 64) - 1)
+        if w == 0:
+            rho = 53
+        else:
+            rho = (64 - w.bit_length()) + 1
+        if rho > regs[idx]:
+            regs[idx] = rho
+    return regs.hex()
 
-COMMIT;
-SQL
+now_utc = datetime.datetime.now(datetime.timezone.utc).replace(minute=0, second=0, microsecond=0)
+today = now_utc.date()
+
+print("BEGIN;")
+
+# 1. Seed 120 days of daily traffic summaries (human + bot), regions, paths, referrers, and clients
+#    so 7d / 30d / 90d trends, period-over-period deltas, HLL UV, and breakdowns work out of the box.
+for days_ago in range(119, -1, -1):
+    day = today - datetime.timedelta(days=days_ago)
+    day_s = day.isoformat()
+    # Smooth upward trend with weekly wave so recent 30d shows realistic growth over previous 30d
+    growth = 1.0 + (119 - days_ago) * 0.0045
+    wave = 1.0 + 0.22 * math.sin(days_ago * 0.9) + 0.1 * math.cos(days_ago * 0.35)
+    human_pv = max(24, int(round(68 * growth * wave)))
+    human_uv = max(12, int(round(human_pv * 0.54)))
+    bot_pv = max(6, int(round(18 * growth * (0.9 + 0.15 * math.cos(days_ago * 0.7)))))
+    bot_uv = max(3, int(round(bot_pv * 0.35)))
+
+    h_hll = make_hll_hex(f"day-h-{day_s}", human_uv)
+    b_hll = make_hll_hex(f"day-b-{day_s}", bot_uv)
+    print(f"INSERT INTO public.site_traffic_daily_summary (day, is_bot, views, uv_hll) VALUES "
+          f"('{day_s}', false, {human_pv}, decode('{h_hll}', 'hex')), "
+          f"('{day_s}', true, {bot_pv}, decode('{b_hll}', 'hex')) "
+          f"ON CONFLICT (day, is_bot) DO NOTHING;")
+
+    # Regions (human + bot)
+    r_sh = int(round(human_pv * 0.34))
+    r_bj = int(round(human_pv * 0.22))
+    r_gd = int(round(human_pv * 0.15))
+    r_us = int(round(human_pv * 0.13))
+    r_jp = int(round(human_pv * 0.10))
+    r_unk = max(1, human_pv - (r_sh + r_bj + r_gd + r_us + r_jp))
+    print("INSERT INTO public.site_traffic_daily (day, region, is_bot, views) VALUES "
+          f"('{day_s}','CN-SH',false,{r_sh}),('{day_s}','CN-BJ',false,{r_bj}),('{day_s}','CN-GD',false,{r_gd}),"
+          f"('{day_s}','US',false,{r_us}),('{day_s}','JP',false,{r_jp}),('{day_s}','unknown',false,{r_unk}),"
+          f"('{day_s}','US',true,{max(1, bot_pv // 2)}),('{day_s}','unknown',true,{max(1, bot_pv - bot_pv // 2)}) "
+          "ON CONFLICT (day, region, is_bot) DO NOTHING;")
+
+    # Canonical paths (linked to seeded published articles 1 & 2)
+    p_home = int(round(human_pv * 0.32))
+    p_a1 = int(round(human_pv * 0.34))
+    p_a2 = int(round(human_pv * 0.18))
+    p_arch = int(round(human_pv * 0.10))
+    p_about = max(1, human_pv - (p_home + p_a1 + p_a2 + p_arch))
+    b_rss = max(1, int(round(bot_pv * 0.45)))
+    b_home = max(1, bot_pv - b_rss)
+    print("INSERT INTO public.site_traffic_path_daily (day, path, is_bot, views) VALUES "
+          f"('{day_s}','/',false,{p_home}),('{day_s}','/article/1',false,{p_a1}),('{day_s}','/article/2',false,{p_a2}),"
+          f"('{day_s}','/archive',false,{p_arch}),('{day_s}','/about',false,{p_about}),"
+          f"('{day_s}','/feed/rss.xml',true,{b_rss}),('{day_s}','/',true,{b_home}) "
+          "ON CONFLICT (day, path, is_bot) DO NOTHING;")
+
+    # Referrers & Feed channels (only initial entry visits ~58% of PV + feed fetches)
+    entries = max(10, int(round(human_pv * 0.58)))
+    rf_dir = max(1, int(round(entries * 0.36)))
+    rf_goo = max(1, int(round(entries * 0.24)))
+    rf_bing = max(1, int(round(entries * 0.10)))
+    rf_gh = max(1, int(round(entries * 0.18)))
+    rf_hn = max(1, entries - (rf_dir + rf_goo + rf_bing + rf_gh))
+    fd_rss = max(1, int(round(b_rss * 0.65)))
+    fd_atom = max(1, int(round(b_rss * 0.25)))
+    fd_json = max(1, b_rss - fd_rss - fd_atom)
+    print("INSERT INTO public.site_traffic_referrer_daily (day, channel, domain, views) VALUES "
+          f"('{day_s}',0,'direct',{rf_dir}),('{day_s}',1,'google.com',{rf_goo}),('{day_s}',1,'bing.com',{rf_bing}),"
+          f"('{day_s}',2,'github.com',{rf_gh}),('{day_s}',2,'news.ycombinator.com',{rf_hn}),"
+          f"('{day_s}',3,'rss',{fd_rss}),('{day_s}',3,'atom',{fd_atom}),('{day_s}',3,'json',{fd_json}) "
+          "ON CONFLICT (day, channel, domain) DO NOTHING;")
+
+    # Clients: device x browser x is_bot
+    c_dc = max(1, int(round(human_pv * 0.38)))
+    c_ds = max(1, int(round(human_pv * 0.16)))
+    c_df = max(1, int(round(human_pv * 0.11)))
+    c_de = max(1, int(round(human_pv * 0.08)))
+    c_ms = max(1, int(round(human_pv * 0.14)))
+    c_mc = max(1, int(round(human_pv * 0.09)))
+    c_ts = max(1, human_pv - (c_dc + c_ds + c_df + c_de + c_ms + c_mc))
+    print("INSERT INTO public.site_traffic_client_daily (day, device, browser, is_bot, views) VALUES "
+          f"('{day_s}',0,1,false,{c_dc}),('{day_s}',0,2,false,{c_ds}),('{day_s}',0,3,false,{c_df}),('{day_s}',0,4,false,{c_de}),"
+          f"('{day_s}',1,2,false,{c_ms}),('{day_s}',1,1,false,{c_mc}),('{day_s}',2,2,false,{c_ts}),"
+          f"('{day_s}',3,5,true,{b_home}),('{day_s}',3,6,true,{b_rss}) "
+          "ON CONFLICT (day, device, browser, is_bot) DO NOTHING;")
+
+# 2. Seed 48 hours of hourly traffic (for 24h hourly curve + previous-24h comparison)
+for hours_ago in range(47, -1, -1):
+    hr = now_utc - datetime.timedelta(hours=hours_ago)
+    hr_s = hr.strftime("%Y-%m-%dT%H:00:00Z")
+    diurnal = 0.55 + 0.65 * (0.5 + 0.5 * math.sin((hr.hour - 4) * math.pi / 12.0))
+    boost = 1.18 if hours_ago < 24 else 1.0
+    hpv = max(2, int(round(9 * diurnal * boost)))
+    huv = max(1, int(round(hpv * 0.65)))
+    bpv = max(1, int(round(2.5 * boost)))
+    buv = max(1, int(round(bpv * 0.5)))
+    hh = make_hll_hex(f"hr-h-{hr_s}", huv)
+    bh = make_hll_hex(f"hr-b-{hr_s}", buv)
+    print(f"INSERT INTO public.site_traffic_hourly (hour_utc, is_bot, views, uv_hll) VALUES "
+          f"('{hr_s}', false, {hpv}, decode('{hh}', 'hex')), "
+          f"('{hr_s}', true, {bpv}, decode('{bh}', 'hex')) "
+          f"ON CONFLICT (hour_utc, is_bot) DO NOTHING;")
+
+print("COMMIT;")
+PY
   fi
 
   if db_empty "public.site_page_content WHERE revision > 0"; then
@@ -759,10 +861,11 @@ printf '========================================================================
 printf ' Site (HMR)        : http://localhost:%s/\n' "$web_port"
 printf ' Unified login     : http://localhost:%s/login\n' "$web_port"
 printf ' Admin console     : http://localhost:%s/admin/site\n' "$web_port"
+printf ' Traffic analytics : http://localhost:%s/admin/analytics\n' "$web_port"
 printf ' Backend API       : http://127.0.0.1:%s\n' "$api_port"
 printf ' PostgreSQL 18     : %s\n' "$FSUSBLOG_DB"
 printf ' AEDS console debug: __fsusDebug.aeds(true)  (in browser DevTools)\n'
-if [[ -n "$admin_bootstrap_key" ]]; then
+if [[ -n "$admin_bootstrap_key" && -z "$dev_admin_cookie" ]]; then
   printf '%s\n' '------------------------------------------------------------------------'
   printf ' Admin bootstrap key (dev-admin, 10m): %s\n' "$admin_bootstrap_key"
 fi
@@ -770,10 +873,13 @@ if [[ -n "$reader_login_ticket" ]]; then
   printf ' Reader login ticket (dev-reader, 15m): %s\n' "$reader_login_ticket"
 fi
 if [[ -n "$dev_admin_cookie" ]]; then
+  printf '%s\n' '------------------------------------------------------------------------'
   printf ' Dev admin session cookie (24h, set on http://localhost:%s):\n' "$web_port"
   printf '   Cookie name : fsus-v2-session\n'
   printf '   Cookie value: %s\n' "$dev_admin_cookie"
   printf '   Saved in    : .dev-data/dev-admin-session.txt\n'
+  printf '   Note        : --admin-session provisions a dev Passkey fixture for dev-admin;\n'
+  printf '                 run without --admin-session to test first-time admin Passkey setup.\n'
 fi
 printf '========================================================================\n'
 printf 'Press Ctrl+C to stop Vite, fsusblog-server, and PostgreSQL cleanly.\n\n'

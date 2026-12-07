@@ -2,6 +2,10 @@ import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { test } from '@playwright/test'
 import { decodeFrame, encodeFrame, ProtocolError } from '../../web/contracts/aeds'
+import { PodWriter } from '../../web/contracts/binary'
+import {
+  buildSiteTrafficCsv, decodeAdminSiteTraffic, decodeAdminSiteTrafficArticleDetail,
+} from '../../web/contracts/admin-site-traffic'
 import { FrameType, WireHeader, WireHeaders, WireLayouts, WireRoutes } from '../../web/contracts/wire.generated'
 import { fetchWideSearchManifest } from '../../web/src/wideSearchWire'
 
@@ -89,4 +93,50 @@ test('Wide search manifests verify the native digest domain', async () => {
   } finally {
     globalThis.fetch = originalFetch
   }
+})
+
+test('Site traffic analytics POD decoders and CSV export neutralize formulas and enforce bounds', () => {
+  const w = new PodWriter()
+  w.bool(true).bool(true).i32(1).bool(false).i32(180).i32(14)
+  // 11 KPIs
+  w.i64(120n).i64(100n).i64(64n).i64(50n).i64(9n).i64(33n).i64(25n).i64(18n).i64(14n).i64(7n).i64(5n)
+  // 1 series point
+  w.i32(1).text('2026-12-07', 20).i64(120n).i64(64n).i64(100n).i64(33n)
+  // 1 region
+  w.i32(1).text('CN-SH', 7).i64(90n)
+  // 1 path with formula-like article title to test CSV sanitization
+  w.i32(1).text('/article/1', 128).i32(1).text('=HYPERLINK("bad")', 256).i64(60n).i64(33n)
+  // 1 channel
+  w.i32(1).i32(1).i64(40n)
+  // 1 referrer
+  w.i32(1).i32(1).text('google.com', 128).i64(40n)
+  // 1 device
+  w.i32(1).i32(0).i64(80n)
+  // 2 browsers (human + bot)
+  w.i32(2).i32(1).bool(false).i64(80n).i32(5).bool(true).i64(18n)
+  // 4 dwell buckets
+  w.i64(5n).i64(10n).i64(12n).i64(6n)
+
+  const snap = decodeAdminSiteTraffic(w.finish())
+  assert.equal(snap.window, '7d')
+  assert.equal(snap.totalViews, 120)
+  assert.equal(snap.totalUniqueVisitors, 64)
+  assert.equal(snap.topPaths[0]?.title, '=HYPERLINK("bad")')
+  assert.equal(snap.dwell.from60To180s, 12)
+
+  const csv = buildSiteTrafficCsv(snap)
+  assert.ok(csv.startsWith('\uFEFFsection,key,label,value,secondary,tertiary\r\n'))
+  assert.ok(csv.includes("'=HYPERLINK("))
+
+  // Article drill-down decoder
+  const aw = new PodWriter()
+  aw.i32(1).text('Test Article', 256).i32(0).i64(128n).i64(60n).i64(33n)
+  aw.i64(5n).i64(10n).i64(12n).i64(6n)
+  aw.i32(1).text('2026-12-07T12:00Z', 20).i64(8n)
+  for (let h = 0; h < 24; h++) aw.i64(BigInt(h === 12 ? 8 : 0))
+  const detail = decodeAdminSiteTrafficArticleDetail(aw.finish())
+  assert.equal(detail.articleId, 1)
+  assert.equal(detail.window, '24h')
+  assert.equal(detail.points[0]?.reads, 8)
+  assert.equal(detail.hourOfDay[12], 8)
 })

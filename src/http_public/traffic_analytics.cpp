@@ -1,0 +1,1229 @@
+module fsus.server.context;
+
+import std;
+import fsus.types;
+import fsus.crypto;
+import fsus.sys;
+import fsus.pg;
+import fsus.http;
+
+namespace fsus::server {
+
+namespace {
+
+constexpr std::uint64_t hash_region_sv(std::string_view sv) noexcept {
+    std::uint64_t h = 14695981039346656037ULL;
+    for (unsigned char c : sv) {
+        h ^= static_cast<std::uint64_t>(c);
+        h *= 1099511628211ULL;
+    }
+    return h ^ (h >> 33);
+}
+
+[[nodiscard]] char ascii_lower(char c) noexcept {
+    return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
+}
+
+[[nodiscard]] bool contains_ci(std::string_view haystack, std::string_view needle) noexcept {
+    if (needle.empty() || needle.size() > haystack.size()) return false;
+    const std::size_t limit = haystack.size() - needle.size();
+    for (std::size_t i = 0; i <= limit; ++i) {
+        bool ok = true;
+        for (std::size_t j = 0; j < needle.size(); ++j) {
+            if (ascii_lower(haystack[i + j]) != ascii_lower(needle[j])) {
+                ok = false;
+                break;
+            }
+        }
+        if (ok) return true;
+    }
+    return false;
+}
+
+[[nodiscard]] bool is_valid_region_code(std::string_view code) noexcept {
+    if (code == "unknown") return true;
+    if (code.size() < 2 || code.size() > 6) return false;
+    auto is_upper = [](char c) { return c >= 'A' && c <= 'Z'; };
+    auto is_alnum_upper = [](char c) { return (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9'); };
+    if (!is_upper(code[0]) || !is_upper(code[1])) return false;
+    if (code.size() == 2) return true;
+    if (code[2] != '-' || code.size() < 4 || code.size() > 6) return false;
+    for (std::size_t i = 3; i < code.size(); ++i) {
+        if (!is_alnum_upper(code[i])) return false;
+    }
+    return true;
+}
+
+[[nodiscard]] bool parse_positive_id_segment(std::string_view seg, std::int32_t& out) noexcept {
+    if (seg.empty() || seg.size() > 10 || seg[0] == '0') return false;
+    std::int64_t val = 0;
+    auto [p, ec] = std::from_chars(seg.data(), seg.data() + seg.size(), val);
+    if (ec != std::errc{} || p != seg.data() + seg.size() || val <= 0 || val > 2'147'483'647LL) {
+        return false;
+    }
+    out = static_cast<std::int32_t>(val);
+    return true;
+}
+
+[[nodiscard]] std::string normalize_host_for_compare(std::string_view raw) {
+    while (!raw.empty() && (raw.front() == ' ' || raw.front() == '\t')) raw.remove_prefix(1);
+    while (!raw.empty() && (raw.back() == ' ' || raw.back() == '\t')) raw.remove_suffix(1);
+    if (const auto colon = raw.find(':'); colon != std::string_view::npos) {
+        raw = raw.substr(0, colon);
+    }
+    std::string out;
+    out.reserve(raw.size());
+    for (char c : raw) out.push_back(ascii_lower(c));
+    while (!out.empty() && out.back() == '.') out.pop_back();
+    if (out.starts_with("www.") && out.size() > 4) {
+        out.erase(0, 4);
+    }
+    return out;
+}
+
+[[nodiscard]] bool is_search_engine_domain(std::string_view host) noexcept {
+    if (host == "google.com" || host.starts_with("google.") || host.ends_with(".google.com") ||
+        host == "bing.com" || host.ends_with(".bing.com") ||
+        host == "baidu.com" || host.ends_with(".baidu.com") ||
+        host == "duckduckgo.com" || host.ends_with(".duckduckgo.com") ||
+        host == "yandex.com" || host == "yandex.ru" || host.starts_with("yandex.") ||
+        host == "sogou.com" || host.ends_with(".sogou.com") ||
+        host == "so.com" || host.ends_with(".so.com") ||
+        host == "ecosia.org" || host.ends_with(".ecosia.org") ||
+        host == "kagi.com" || host.ends_with(".kagi.com") ||
+        host == "search.brave.com" ||
+        host == "startpage.com" || host.ends_with(".startpage.com") ||
+        host == "qwant.com" || host.ends_with(".qwant.com") ||
+        host == "naver.com" || host.ends_with(".naver.com") ||
+        host == "sm.cn" || host.ends_with(".sm.cn") ||
+        host == "search.yahoo.com" || host.starts_with("search.yahoo.") || host == "yahoo.co.jp") {
+        return true;
+    }
+    return false;
+}
+
+[[nodiscard]] std::string format_utc_day(std::int64_t day_epoch) {
+    const auto sd = std::chrono::sys_days{std::chrono::days{day_epoch}};
+    return std::format("{:%Y-%m-%d}", sd);
+}
+
+[[nodiscard]] std::string format_utc_hour_iso(std::int64_t hour_epoch) {
+    const auto tp = std::chrono::sys_time<std::chrono::hours>{std::chrono::hours{hour_epoch}};
+    return std::format("{:%Y-%m-%dT%H:00:00Z}", tp);
+}
+
+struct EndpointV6 {
+    IpCidrTable::IpV6Addr addr{};
+    bool overflow = false; // true represents 2^128 (exclusive upper bound past ffff:...:ffff)
+    auto operator<=>(const EndpointV6& o) const noexcept {
+        if (overflow != o.overflow) return overflow <=> o.overflow;
+        return addr <=> o.addr;
+    }
+    bool operator==(const EndpointV6& o) const noexcept = default;
+};
+
+[[nodiscard]] EndpointV6 add_one_v6(IpCidrTable::IpV6Addr a) noexcept {
+    if (a.lo != ~0ULL) {
+        return EndpointV6{{a.hi, a.lo + 1ULL}, false};
+    }
+    if (a.hi != ~0ULL) {
+        return EndpointV6{{a.hi + 1ULL, 0ULL}, false};
+    }
+    return EndpointV6{{0ULL, 0ULL}, true};
+}
+
+[[nodiscard]] IpCidrTable::IpV6Addr sub_one_v6(EndpointV6 e) noexcept {
+    if (e.overflow) return {~0ULL, ~0ULL};
+    if (e.addr.lo != 0ULL) return {e.addr.hi, e.addr.lo - 1ULL};
+    return {e.addr.hi - 1ULL, ~0ULL};
+}
+
+struct Span128 {
+    std::uint64_t hi = 0;
+    std::uint64_t lo = 0;
+    auto operator<=>(const Span128&) const noexcept = default;
+};
+
+[[nodiscard]] Span128 sub_v6(IpCidrTable::IpV6Addr a, IpCidrTable::IpV6Addr b) noexcept {
+    const std::uint64_t lo = a.lo - b.lo;
+    const std::uint64_t borrow = (a.lo < b.lo) ? 1ULL : 0ULL;
+    const std::uint64_t hi = a.hi - b.hi - borrow;
+    return Span128{hi, lo};
+}
+
+} // namespace
+
+std::optional<std::string> normalize_public_traffic_path(std::string_view raw_path) {
+    if (raw_path.empty() || raw_path.size() > 256 || raw_path[0] != '/') return std::nullopt;
+    if (const auto q = raw_path.find_first_of("?#"); q != std::string_view::npos) {
+        raw_path = raw_path.substr(0, q);
+    }
+    while (raw_path.size() > 1 && raw_path.back() == '/') {
+        raw_path.remove_suffix(1);
+    }
+    if (raw_path == "/" || raw_path == "/archive" || raw_path == "/search" ||
+        raw_path == "/about" || raw_path == "/privacy" ||
+        raw_path == "/guidelines" || raw_path == "/copyright") {
+        return std::string(raw_path);
+    }
+    std::int32_t id = 0;
+    if (raw_path.starts_with("/article/") && parse_positive_id_segment(raw_path.substr(9), id)) {
+        return std::format("/article/{}", id);
+    }
+    if (raw_path.starts_with("/articles/") && parse_positive_id_segment(raw_path.substr(10), id)) {
+        return std::format("/article/{}", id);
+    }
+    if (raw_path.starts_with("/category/") && parse_positive_id_segment(raw_path.substr(10), id)) {
+        return std::format("/category/{}", id);
+    }
+    if (raw_path.starts_with("/tag/") && parse_positive_id_segment(raw_path.substr(5), id)) {
+        return std::format("/tag/{}", id);
+    }
+    return std::nullopt;
+}
+
+std::optional<std::string_view> classify_feed_path(std::string_view raw_path) noexcept {
+    if (const auto q = raw_path.find_first_of("?#"); q != std::string_view::npos) {
+        raw_path = raw_path.substr(0, q);
+    }
+    if (raw_path == "/feed/rss.xml" || raw_path == "/rss.xml" || raw_path == "/api/Article/rss") {
+        return "rss";
+    }
+    if (raw_path == "/feed/atom.xml" || raw_path == "/atom.xml") {
+        return "atom";
+    }
+    if (raw_path == "/feed/feed.json" || raw_path == "/feed.json") {
+        return "json";
+    }
+    return std::nullopt;
+}
+
+TrafficReferrerInfo classify_referrer(std::string_view referer_hdr, std::string_view public_host) {
+    TrafficReferrerInfo direct{TrafficChannel::Direct, "direct"};
+    while (!referer_hdr.empty() && (referer_hdr.front() == ' ' || referer_hdr.front() == '\t')) {
+        referer_hdr.remove_prefix(1);
+    }
+    if (referer_hdr.size() < 8) return direct;
+
+    std::size_t host_start = 0;
+    if (referer_hdr.size() >= 8 &&
+        ascii_lower(referer_hdr[0]) == 'h' && ascii_lower(referer_hdr[1]) == 't' &&
+        ascii_lower(referer_hdr[2]) == 't' && ascii_lower(referer_hdr[3]) == 'p') {
+        if (referer_hdr.substr(4, 3) == "://") {
+            host_start = 7;
+        } else if (ascii_lower(referer_hdr[4]) == 's' && referer_hdr.substr(5, 3) == "://") {
+            host_start = 8;
+        } else {
+            return direct;
+        }
+    } else {
+        return direct;
+    }
+
+    std::string_view rest = referer_hdr.substr(host_start);
+    const std::size_t auth_end = rest.find_first_of("/?#");
+    std::string_view authority = (auth_end == std::string_view::npos) ? rest : rest.substr(0, auth_end);
+    if (const auto at = authority.rfind('@'); at != std::string_view::npos) {
+        authority = authority.substr(at + 1);
+    }
+    if (authority.empty() || authority.front() == '[') return direct; // reject IPv6 literal referer
+    if (const auto colon = authority.find(':'); colon != std::string_view::npos) {
+        authority = authority.substr(0, colon);
+    }
+    if (authority.empty() || authority.size() > 128) return direct;
+
+    std::string host;
+    host.reserve(authority.size());
+    bool has_alpha = false;
+    bool has_dot = false;
+    for (char c : authority) {
+        const char lc = ascii_lower(c);
+        if ((lc >= 'a' && lc <= 'z')) {
+            has_alpha = true;
+            host.push_back(lc);
+        } else if ((lc >= '0' && lc <= '9') || lc == '-' || lc == '.') {
+            if (lc == '.') has_dot = true;
+            host.push_back(lc);
+        } else {
+            return direct;
+        }
+    }
+    while (!host.empty() && host.back() == '.') host.pop_back();
+    if (host.starts_with("www.") && host.size() > 4) host.erase(0, 4);
+    if (host.empty() || host.front() == '.' || host.front() == '-' || host.back() == '-' ||
+        host.find("..") != std::string::npos || !has_alpha || (!has_dot && host != "localhost")) {
+        return direct;
+    }
+
+    const std::string own_host = normalize_host_for_compare(public_host);
+    if (!own_host.empty() && host == own_host) {
+        return direct;
+    }
+
+    if (is_search_engine_domain(host)) {
+        return TrafficReferrerInfo{TrafficChannel::Search, std::move(host)};
+    }
+    return TrafficReferrerInfo{TrafficChannel::Referral, std::move(host)};
+}
+
+TrafficClientInfo classify_user_agent(std::string_view ua) noexcept {
+    if (ua.empty()) {
+        return TrafficClientInfo{TrafficDevice::Other, TrafficBrowser::Bot, true};
+    }
+
+    // 1. Feed readers (classified separately from general crawlers)
+    static constexpr std::array<std::string_view, 16> kFeedNeedles = {
+        "feedly", "inoreader", "netnewswire", "freshrss", "miniflux", "reeder",
+        "newsblur", "tiny tiny rss", "ttrss", "folo", "follow/", "feedbin",
+        "bazqux", "the old reader", "feedfetcher", "rss",
+    };
+    for (std::string_view n : kFeedNeedles) {
+        if (contains_ci(ua, n)) {
+            return TrafficClientInfo{TrafficDevice::Other, TrafficBrowser::FeedReader, true};
+        }
+    }
+
+    // 2. Search/AI crawlers, link previewers, monitors, and CLI HTTP clients
+    static constexpr std::array<std::string_view, 32> kBotNeedles = {
+        "bot", "spider", "crawler", "slurp", "curl/", "wget/",
+        "python-requests", "python-urllib", "httpx", "go-http-client", "axios/",
+        "node-fetch", "undici", "scrapy", "headlesschrome", "playwright",
+        "puppeteer", "lighthouse", "facebookexternalhit", "twitterbot",
+        "linkedinbot", "discordbot", "telegrambot", "whatsapp", "slackbot",
+        "applebot", "gptbot", "claudebot", "anthropic-ai", "bytespider",
+        "uptime", "pingdom",
+    };
+    for (std::string_view n : kBotNeedles) {
+        if (contains_ci(ua, n)) {
+            return TrafficClientInfo{TrafficDevice::Other, TrafficBrowser::Bot, true};
+        }
+    }
+
+    // 3. Human device classification
+    TrafficDevice dev = TrafficDevice::Other;
+    const bool has_android = contains_ci(ua, "android");
+    const bool has_mobile = contains_ci(ua, "mobile") || contains_ci(ua, "mobi");
+    if (contains_ci(ua, "ipad") || contains_ci(ua, "tablet") || (has_android && !has_mobile)) {
+        dev = TrafficDevice::Tablet;
+    } else if (has_mobile || contains_ci(ua, "iphone") || contains_ci(ua, "ipod") ||
+               contains_ci(ua, "windows phone")) {
+        dev = TrafficDevice::Mobile;
+    } else if (contains_ci(ua, "windows") || contains_ci(ua, "macintosh") ||
+               contains_ci(ua, "mac os x") || contains_ci(ua, "linux") ||
+               contains_ci(ua, "x11") || contains_ci(ua, "cros")) {
+        dev = TrafficDevice::Desktop;
+    }
+
+    // 4. Human browser family classification
+    TrafficBrowser br = TrafficBrowser::Other;
+    if (contains_ci(ua, "edg/") || contains_ci(ua, "edga/") || contains_ci(ua, "edgios/") ||
+        contains_ci(ua, "edge/")) {
+        br = TrafficBrowser::Edge;
+    } else if (contains_ci(ua, "firefox/") || contains_ci(ua, "fxios/")) {
+        br = TrafficBrowser::Firefox;
+    } else if (contains_ci(ua, "chrome/") || contains_ci(ua, "crios/") || contains_ci(ua, "chromium/")) {
+        br = TrafficBrowser::Chrome;
+    } else if (contains_ci(ua, "safari/")) {
+        br = TrafficBrowser::Safari;
+    }
+
+    return TrafficClientInfo{dev, br, false};
+}
+
+// =============================================================================
+// TrafficRegionMatcher (IPv4 /16 L1 + IPv6 Disjoint Longest-Prefix-First)
+// =============================================================================
+bool TrafficRegionMatcher::load_from_file(std::string_view path, SiteTrafficAggregator& agg) {
+    if (path.empty() || !sys::stat_path(path).exists) return false;
+    std::ifstream in{std::string(path)};
+    if (!in) return false;
+    return load_from_stream(in, agg);
+}
+
+bool TrafficRegionMatcher::load_from_stream(std::istream& in, SiteTrafficAggregator& agg) {
+    intervals_v4_.clear();
+    l1_direct_.clear();
+    l1_slices_.clear();
+    intervals_v6_.clear();
+
+    struct RawV4 {
+        std::uint32_t lo = 0;
+        std::uint32_t hi = 0;
+        std::uint32_t region_idx = 0;
+    };
+    struct RawV6 {
+        IpCidrTable::IpV6Addr lo{};
+        IpCidrTable::IpV6Addr hi{};
+        std::uint32_t region_idx = 0;
+    };
+
+    std::unordered_map<std::string, std::uint32_t> region_ids;
+    std::vector<RawV4> raw_v4;
+    std::vector<RawV6> raw_v6;
+
+    std::string line;
+    while (std::getline(in, line)) {
+        if (line.empty() || line[0] == '#') continue;
+        const auto comma = line.find(',');
+        if (comma == std::string::npos) continue;
+        std::string_view cidr_sv(line.data(), comma);
+        while (!cidr_sv.empty() && (cidr_sv.front() == ' ' || cidr_sv.front() == '\t')) cidr_sv.remove_prefix(1);
+        while (!cidr_sv.empty() && (cidr_sv.back() == ' ' || cidr_sv.back() == '\t')) cidr_sv.remove_suffix(1);
+        std::string code = line.substr(comma + 1);
+        while (!code.empty() && (code.back() == '\r' || code.back() == ' ' || code.back() == '\t')) code.pop_back();
+        std::size_t lead = 0;
+        while (lead < code.size() && (code[lead] == ' ' || code[lead] == '\t')) ++lead;
+        if (lead > 0) code.erase(0, lead);
+        if (cidr_sv.empty() || code.empty() || !is_valid_region_code(code)) continue;
+
+        auto get_region_id = [&]() -> std::uint32_t {
+            auto [it, inserted] = region_ids.emplace(code, 0u);
+            if (inserted) {
+                const std::size_t idx = agg.register_region(code);
+                it->second = (idx < SiteTrafficAggregator::MaxRegions) ? static_cast<std::uint32_t>(idx) : 0u;
+            }
+            return it->second;
+        };
+
+        if (cidr_sv.find(':') != std::string_view::npos) {
+            auto range6 = IpCidrTable::parse_cidr_v6(cidr_sv);
+            if (!range6) continue;
+            raw_v6.push_back(RawV6{range6->first, range6->second, get_region_id()});
+        } else {
+            const auto slash = cidr_sv.find('/');
+            const std::string_view ip_part = (slash == std::string_view::npos) ? cidr_sv : cidr_sv.substr(0, slash);
+            int prefix = 32;
+            if (slash != std::string_view::npos) {
+                const auto psv = cidr_sv.substr(slash + 1);
+                auto [p, ec] = std::from_chars(psv.data(), psv.data() + psv.size(), prefix);
+                if (ec != std::errc{} || p != psv.data() + psv.size() || prefix < 0 || prefix > 32) continue;
+            }
+            auto ip = IpCidrTable::parse_ipv4(ip_part);
+            if (!ip) continue;
+            const std::uint32_t mask = (prefix == 0) ? 0u : (~0u << (32 - prefix));
+            const std::uint32_t lo = *ip & mask;
+            const std::uint32_t hi = lo | (~mask);
+            raw_v4.push_back(RawV4{lo, hi, get_region_id()});
+        }
+    }
+
+    if (!raw_v4.empty()) {
+        std::sort(raw_v4.begin(), raw_v4.end(), [](const RawV4& a, const RawV4& b) {
+            return a.lo < b.lo || (a.lo == b.lo && a.hi < b.hi);
+        });
+        std::vector<std::uint64_t> pts;
+        pts.reserve(raw_v4.size() * 2);
+        for (const auto& rc : raw_v4) {
+            pts.push_back(rc.lo);
+            pts.push_back(static_cast<std::uint64_t>(rc.hi) + 1ULL);
+        }
+        std::sort(pts.begin(), pts.end());
+        pts.erase(std::unique(pts.begin(), pts.end()), pts.end());
+
+        struct ActiveV4 {
+            std::uint32_t span = 0;
+            std::uint32_t hi = 0;
+            std::uint32_t region_idx = 0;
+            bool operator>(const ActiveV4& o) const noexcept { return span > o.span; }
+        };
+        std::priority_queue<ActiveV4, std::vector<ActiveV4>, std::greater<ActiveV4>> active;
+        std::size_t ri = 0;
+        for (std::size_t pi = 0; pi + 1 < pts.size(); ++pi) {
+            const std::uint64_t seg_lo = pts[pi];
+            const std::uint64_t seg_hi = pts[pi + 1] - 1ULL;
+            while (ri < raw_v4.size() && raw_v4[ri].lo == seg_lo) {
+                const auto& rc = raw_v4[ri++];
+                active.push(ActiveV4{rc.hi - rc.lo, rc.hi, rc.region_idx});
+            }
+            while (!active.empty() && active.top().hi < seg_lo) active.pop();
+            if (active.empty()) continue;
+            const std::uint32_t reg = active.top().region_idx;
+            if (!intervals_v4_.empty() &&
+                intervals_v4_.back().region_idx == reg &&
+                static_cast<std::uint64_t>(intervals_v4_.back().hi) + 1ULL == seg_lo) {
+                intervals_v4_.back().hi = static_cast<std::uint32_t>(seg_hi);
+            } else {
+                intervals_v4_.push_back(IntervalV4{
+                    static_cast<std::uint32_t>(seg_lo), static_cast<std::uint32_t>(seg_hi), reg});
+            }
+        }
+
+        constexpr std::uint32_t kEmptyBucket = 0xFFFFFFFFu;
+        std::vector<BucketSlice> bucket_slices(65536, BucketSlice{kEmptyBucket, 0});
+        for (std::uint32_t idx = 0; idx < intervals_v4_.size(); ++idx) {
+            const auto& iv = intervals_v4_[idx];
+            const std::uint32_t b_lo = iv.lo >> 16;
+            const std::uint32_t b_hi = iv.hi >> 16;
+            for (std::uint32_t b = b_lo; b <= b_hi; ++b) {
+                if (bucket_slices[b].begin == kEmptyBucket) bucket_slices[b].begin = idx;
+                bucket_slices[b].end = idx + 1;
+            }
+        }
+        l1_direct_.assign(65536, 0u);
+        for (std::uint32_t b = 0; b < 65536; ++b) {
+            const auto sl = bucket_slices[b];
+            if (sl.begin == kEmptyBucket) continue;
+            if (sl.end - sl.begin == 1u) {
+                const auto& iv = intervals_v4_[sl.begin];
+                const std::uint32_t b_lo = b << 16;
+                const std::uint32_t b_hi = b_lo | 0xFFFFu;
+                if (iv.lo <= b_lo && iv.hi >= b_hi && (iv.region_idx & 0x80000000u) == 0u) {
+                    l1_direct_[b] = iv.region_idx;
+                    continue;
+                }
+            }
+            const std::uint32_t slice_idx = static_cast<std::uint32_t>(l1_slices_.size());
+            l1_slices_.push_back(sl);
+            l1_direct_[b] = 0x80000000u | slice_idx;
+        }
+    }
+
+    if (!raw_v6.empty()) {
+        std::sort(raw_v6.begin(), raw_v6.end(), [](const RawV6& a, const RawV6& b) {
+            return a.lo < b.lo || (a.lo == b.lo && a.hi < b.hi);
+        });
+        std::vector<EndpointV6> pts;
+        pts.reserve(raw_v6.size() * 2);
+        for (const auto& rc : raw_v6) {
+            pts.push_back(EndpointV6{rc.lo, false});
+            pts.push_back(add_one_v6(rc.hi));
+        }
+        std::sort(pts.begin(), pts.end());
+        pts.erase(std::unique(pts.begin(), pts.end()), pts.end());
+
+        struct ActiveV6 {
+            Span128 span{};
+            IpCidrTable::IpV6Addr hi{};
+            std::uint32_t region_idx = 0;
+            bool operator>(const ActiveV6& o) const noexcept { return span > o.span; }
+        };
+        std::priority_queue<ActiveV6, std::vector<ActiveV6>, std::greater<ActiveV6>> active;
+        std::size_t ri = 0;
+        for (std::size_t pi = 0; pi + 1 < pts.size(); ++pi) {
+            if (pts[pi].overflow) break;
+            const IpCidrTable::IpV6Addr seg_lo = pts[pi].addr;
+            const IpCidrTable::IpV6Addr seg_hi = sub_one_v6(pts[pi + 1]);
+            while (ri < raw_v6.size() && raw_v6[ri].lo == seg_lo) {
+                const auto& rc = raw_v6[ri++];
+                active.push(ActiveV6{sub_v6(rc.hi, rc.lo), rc.hi, rc.region_idx});
+            }
+            while (!active.empty() && active.top().hi < seg_lo) active.pop();
+            if (active.empty()) continue;
+            const std::uint32_t reg = active.top().region_idx;
+            if (!intervals_v6_.empty() && intervals_v6_.back().region_idx == reg) {
+                const auto next_after_prev = add_one_v6(intervals_v6_.back().hi);
+                if (!next_after_prev.overflow && next_after_prev.addr == seg_lo) {
+                    intervals_v6_.back().hi = seg_hi;
+                    continue;
+                }
+            }
+            intervals_v6_.push_back(IntervalV6{seg_lo, seg_hi, reg});
+        }
+    }
+
+    return !empty();
+}
+
+std::size_t TrafficRegionMatcher::lookup_v4(std::uint32_t ip) const noexcept {
+    if (l1_direct_.empty()) return 0;
+    const std::uint32_t entry = l1_direct_[ip >> 16];
+    if ((entry & 0x80000000u) == 0u) return entry;
+    const BucketSlice sl = l1_slices_[entry & 0x7FFFFFFFu];
+    std::size_t lo = sl.begin;
+    std::size_t hi = sl.end;
+    while (lo < hi) {
+        const std::size_t mid = lo + ((hi - lo) >> 1);
+        if (intervals_v4_[mid].lo <= ip) lo = mid + 1;
+        else hi = mid;
+    }
+    if (lo <= sl.begin) return 0;
+    const auto& iv = intervals_v4_[lo - 1];
+    return (ip <= iv.hi) ? iv.region_idx : 0;
+}
+
+std::size_t TrafficRegionMatcher::lookup_v6(IpCidrTable::IpV6Addr ip) const noexcept {
+    if (intervals_v6_.empty()) return 0;
+    std::size_t lo = 0;
+    std::size_t hi = intervals_v6_.size();
+    while (lo < hi) {
+        const std::size_t mid = lo + ((hi - lo) >> 1);
+        if (intervals_v6_[mid].lo <= ip) lo = mid + 1;
+        else hi = mid;
+    }
+    if (lo == 0) return 0;
+    const auto& iv = intervals_v6_[lo - 1];
+    return (ip <= iv.hi) ? iv.region_idx : 0;
+}
+
+std::size_t TrafficRegionMatcher::lookup(std::string_view ip_text) const noexcept {
+    if (empty() || ip_text.empty()) return 0;
+    if (ip_text.find(':') == std::string_view::npos) {
+        if (auto ip4 = IpCidrTable::parse_ipv4(ip_text)) {
+            return lookup_v4(*ip4);
+        }
+        return 0;
+    }
+    auto ip6 = IpCidrTable::parse_ipv6(ip_text);
+    if (!ip6) return 0;
+    if (auto mapped_v4 = IpCidrTable::extract_ipv4_mapped_v6(*ip6); mapped_v4 && !l1_direct_.empty()) {
+        if (const std::size_t r = lookup_v4(*mapped_v4); r != 0) return r;
+    }
+    return lookup_v6(*ip6);
+}
+
+// =============================================================================
+// SiteTrafficAggregator (10-Second Sharded Multi-Dimensional Aggregation)
+// =============================================================================
+SiteTrafficAggregator::SiteTrafficAggregator()
+    : stripes_(std::make_unique<std::array<Stripe, NumStripes>>()),
+      detail_shards_(std::make_unique<std::array<DetailShard, NumStripes>>()) {
+    constexpr std::string_view kUnknown = "unknown";
+    regions_[0].len = static_cast<std::uint8_t>(kUnknown.size());
+    std::memcpy(regions_[0].name, kUnknown.data(), kUnknown.size());
+    regions_[0].state.store(2, std::memory_order_release);
+    active_mask_[0].store(1ULL, std::memory_order_release);
+}
+
+std::size_t SiteTrafficAggregator::register_region(std::string_view region) noexcept {
+    if (region.empty() || region == "unknown") return 0;
+    if (region.size() > sizeof(RegionSlot::name)) {
+        region = region.substr(0, sizeof(RegionSlot::name));
+    }
+    constexpr std::size_t kMask = MaxRegions - 1;
+    const std::size_t start = static_cast<std::size_t>(hash_region_sv(region)) & kMask;
+    for (std::size_t step = 0; step < MaxRegions; ++step) {
+        const std::size_t idx = (start + step) & kMask;
+        if (idx == 0) continue;
+        RegionSlot& slot = regions_[idx];
+        std::uint8_t st = slot.state.load(std::memory_order_acquire);
+        if (st == 0) {
+            std::uint8_t expected = 0;
+            if (slot.state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
+                slot.len = static_cast<std::uint8_t>(region.size());
+                std::memcpy(slot.name, region.data(), region.size());
+                slot.state.store(2, std::memory_order_release);
+                active_mask_[idx >> 6].fetch_or(1ULL << (idx & 63u), std::memory_order_release);
+                return idx;
+            }
+            st = expected;
+        }
+        while (st == 1) {
+            std::this_thread::yield();
+            st = slot.state.load(std::memory_order_acquire);
+        }
+        if (st == 2 && slot.len == region.size() && std::memcmp(slot.name, region.data(), slot.len) == 0) {
+            return idx;
+        }
+    }
+    return kInvalidRegion;
+}
+
+std::string SiteTrafficAggregator::region_name(std::size_t region_idx) const {
+    if (region_idx >= MaxRegions || regions_[region_idx].state.load(std::memory_order_acquire) != 2) {
+        return "unknown";
+    }
+    return std::string(regions_[region_idx].name, regions_[region_idx].len);
+}
+
+void SiteTrafficAggregator::record_hit_indexed(std::size_t region_idx) noexcept {
+    if (region_idx >= MaxRegions) return;
+    thread_local std::int64_t cached_day = 0;
+    thread_local std::int64_t cached_until_ns = 0;
+    const std::int64_t now_mono = monotonic_ns();
+    std::int64_t utc_day = cached_day;
+    if (now_mono >= cached_until_ns || utc_day == 0) [[unlikely]] {
+        utc_day = std::chrono::floor<std::chrono::days>(
+            std::chrono::system_clock::now()).time_since_epoch().count();
+        cached_day = utc_day;
+        cached_until_ns = now_mono + 1'000'000'000LL;
+    }
+    const std::size_t parity = static_cast<std::size_t>(utc_day & 1);
+    DayCounter& cell = (*stripes_)[thread_stripe()].by_parity[parity][region_idx];
+    if (cell.day.load(std::memory_order_relaxed) != utc_day) [[unlikely]] {
+        cell.day.store(utc_day, std::memory_order_relaxed);
+    }
+    cell.count.fetch_add(1, std::memory_order_release);
+}
+
+void SiteTrafficAggregator::record_hit(std::string_view region) noexcept {
+    const std::size_t idx = register_region(region);
+    if (idx < MaxRegions) record_hit_indexed(idx);
+}
+
+std::uint64_t SiteTrafficAggregator::hash_visitor_daily(std::int64_t utc_day,
+                                                        std::string_view remote_ip,
+                                                        TrafficDevice device,
+                                                        TrafficBrowser browser) noexcept {
+    const std::size_t parity = static_cast<std::size_t>(utc_day & 1);
+    if (salt_days_[parity].load(std::memory_order_acquire) != utc_day) [[unlikely]] {
+        std::lock_guard lk(salt_mu_);
+        if (salt_days_[parity].load(std::memory_order_relaxed) != utc_day) {
+            try {
+                auto rnd = crypto::random_bytes(32);
+                std::memcpy(daily_salts_[parity].data(), rnd.data(), 32);
+            } catch (...) {
+                // Fallback deterministic-free mix from steady_clock if entropy fails transiently
+                const std::uint64_t seed = static_cast<std::uint64_t>(monotonic_ns()) ^
+                                           (static_cast<std::uint64_t>(utc_day) * 0x9E3779B97F4A7C15ULL);
+                for (std::size_t i = 0; i < 32; ++i) {
+                    daily_salts_[parity][i] = static_cast<std::uint8_t>((seed >> ((i & 7) * 8)) ^ (i * 31));
+                }
+            }
+            salt_days_[parity].store(utc_day, std::memory_order_release);
+        }
+    }
+
+    crypto::Sha256 sha;
+    sha.update(daily_salts_[parity]);
+    const std::uint8_t meta[3] = {
+        0x1F,
+        static_cast<std::uint8_t>(device),
+        static_cast<std::uint8_t>(browser),
+    };
+    sha.update(meta);
+    if (!remote_ip.empty()) {
+        sha.update(as_bytes(remote_ip));
+    }
+    const auto digest = sha.finalize();
+    return read_u64_le(digest.data());
+}
+
+void SiteTrafficAggregator::record_observation(const TrafficObservation& obs) noexcept {
+    thread_local std::int64_t cached_day = 0;
+    thread_local std::int64_t cached_hour = 0;
+    thread_local std::int64_t cached_until_ns = 0;
+    const std::int64_t now_mono = monotonic_ns();
+    std::int64_t utc_day = cached_day;
+    std::int64_t utc_hour = cached_hour;
+    if (now_mono >= cached_until_ns || utc_day == 0) [[unlikely]] {
+        const auto now = std::chrono::system_clock::now();
+        utc_day = std::chrono::floor<std::chrono::days>(now).time_since_epoch().count();
+        utc_hour = std::chrono::floor<std::chrono::hours>(now).time_since_epoch().count();
+        cached_day = utc_day;
+        cached_hour = utc_hour;
+        cached_until_ns = now_mono + 1'000'000'000LL;
+    }
+    record_observation_at(obs, utc_day, utc_hour);
+}
+
+void SiteTrafficAggregator::record_observation_at(const TrafficObservation& obs,
+                                                  std::int64_t utc_day,
+                                                  std::int64_t utc_hour) noexcept {
+    try {
+        const std::size_t ridx = (obs.region_idx < MaxRegions) ? obs.region_idx : 0u;
+        const std::uint64_t bot_bit = obs.is_bot ? 1ULL : 0ULL;
+        const std::uint64_t visitor_hash = obs.remote_ip.empty()
+            ? 0ULL
+            : hash_visitor_daily(utc_day, obs.remote_ip, obs.device, obs.browser);
+
+        DetailShard& shard = (*detail_shards_)[thread_stripe()];
+        std::lock_guard lk(shard.mu);
+
+        // 1. Daily summary (PV + HLL UV)
+        {
+            const std::uint64_t dkey = (static_cast<std::uint64_t>(utc_day) << 1) | bot_bit;
+            auto& acc = shard.daily_summary[dkey];
+            acc.views += 1;
+            if (visitor_hash != 0ULL) acc.hll.add_hash(visitor_hash);
+        }
+
+        // 2. Hourly summary (PV + HLL UV)
+        {
+            const std::uint64_t hkey = (static_cast<std::uint64_t>(utc_hour) << 1) | bot_bit;
+            auto& acc = shard.hourly_summary[hkey];
+            acc.views += 1;
+            if (visitor_hash != 0ULL) acc.hll.add_hash(visitor_hash);
+        }
+
+        // 3. Region daily count
+        {
+            const std::uint64_t rkey = (static_cast<std::uint64_t>(utc_day) << 11) |
+                                       (static_cast<std::uint64_t>(ridx) << 1) | bot_bit;
+            shard.region_counts[rkey] += 1;
+        }
+
+        // 4. Canonical path daily count (bounded cardinality per shard)
+        if (!obs.path.empty() && obs.path.size() <= 128) {
+            std::string pkey = std::format("{}\x1f{}\x1f{}", utc_day, obs.is_bot ? '1' : '0', obs.path);
+            auto it = shard.path_counts.find(pkey);
+            if (it != shard.path_counts.end()) {
+                it->second += 1;
+            } else if (shard.path_counts.size() < kMaxUniquePathsPerShard) {
+                shard.path_counts.emplace(std::move(pkey), 1);
+            } else {
+                shard.path_counts[std::format("{}\x1f{}\x1f/__other__", utc_day, obs.is_bot ? '1' : '0')] += 1;
+            }
+        }
+
+        // 5. Referrer / acquisition channel (only on initial entry & feed fetches, never on SPA internal jumps)
+        if (obs.record_referrer && !obs.domain.empty() && obs.domain.size() <= 128) {
+            const auto ch = static_cast<unsigned>(obs.channel);
+            std::string rfkey = std::format("{}\x1f{}\x1f{}", utc_day, ch, obs.domain);
+            auto it = shard.referrer_counts.find(rfkey);
+            if (it != shard.referrer_counts.end()) {
+                it->second += 1;
+            } else if (shard.referrer_counts.size() < kMaxUniqueDomainsPerShard) {
+                shard.referrer_counts.emplace(std::move(rfkey), 1);
+            } else {
+                shard.referrer_counts[std::format("{}\x1f{}\x1fother", utc_day, ch)] += 1;
+            }
+        }
+
+        // 6. Client device x browser x bot
+        {
+            const std::uint64_t ckey = (static_cast<std::uint64_t>(utc_day) << 8) |
+                                       (static_cast<std::uint64_t>(obs.device) << 5) |
+                                       (static_cast<std::uint64_t>(obs.browser) << 1) |
+                                       bot_bit;
+            shard.client_counts[ckey] += 1;
+        }
+    } catch (...) {
+        // Never throw from traffic observation hot path.
+    }
+}
+
+std::size_t SiteTrafficAggregator::drain_pending(std::vector<std::string>& days,
+                                                 std::vector<std::string>& regions,
+                                                 std::vector<std::int64_t>& counts) {
+    days.clear();
+    regions.clear();
+    counts.clear();
+
+    struct DayRegionKey {
+        std::int64_t day = 0;
+        std::size_t region_idx = 0;
+        bool operator==(const DayRegionKey&) const noexcept = default;
+    };
+    struct DayRegionKeyHash {
+        std::size_t operator()(const DayRegionKey& k) const noexcept {
+            return static_cast<std::size_t>(k.day * 1315423911LL) ^ (k.region_idx * 2654435761ULL);
+        }
+    };
+
+    std::unordered_map<DayRegionKey, std::int64_t, DayRegionKeyHash> agg;
+    for (std::size_t word_idx = 0; word_idx < active_mask_.size(); ++word_idx) {
+        std::uint64_t bits = active_mask_[word_idx].load(std::memory_order_acquire);
+        while (bits != 0) {
+            const unsigned bit = static_cast<unsigned>(std::countr_zero(bits));
+            bits &= (bits - 1);
+            const std::size_t ridx = (word_idx << 6) | static_cast<std::size_t>(bit);
+            if (regions_[ridx].state.load(std::memory_order_acquire) != 2) continue;
+
+            for (std::size_t parity = 0; parity < 2; ++parity) {
+                for (std::size_t s = 0; s < NumStripes; ++s) {
+                    DayCounter& cell = (*stripes_)[s].by_parity[parity][ridx];
+                    if (cell.count.load(std::memory_order_relaxed) == 0) continue;
+                    const std::uint64_t c = cell.count.exchange(0, std::memory_order_acq_rel);
+                    if (c == 0) continue;
+                    const std::int64_t d = cell.day.load(std::memory_order_acquire);
+                    agg[DayRegionKey{d, ridx}] += static_cast<std::int64_t>(c);
+                }
+            }
+        }
+    }
+    if (agg.empty()) return 0;
+
+    std::unordered_map<std::int64_t, std::string> formatted_days;
+    days.reserve(agg.size());
+    regions.reserve(agg.size());
+    counts.reserve(agg.size());
+    for (const auto& [k, v] : agg) {
+        if (v <= 0) continue;
+        auto dit = formatted_days.find(k.day);
+        if (dit == formatted_days.end()) {
+            dit = formatted_days.emplace(k.day, format_utc_day(k.day)).first;
+        }
+        const RegionSlot& slot = regions_[k.region_idx];
+        days.push_back(dit->second);
+        regions.emplace_back(slot.name, slot.len);
+        counts.push_back(v);
+    }
+    return days.size();
+}
+
+bool SiteTrafficAggregator::drain_all_pending(DrainedTrafficBatch& out) {
+    out = DrainedTrafficBatch{};
+
+    std::unordered_map<std::uint64_t, SummaryAccum> merged_daily;
+    std::unordered_map<std::uint64_t, SummaryAccum> merged_hourly;
+    std::unordered_map<std::uint64_t, std::int64_t> merged_regions;
+    std::unordered_map<std::string, std::int64_t> merged_paths;
+    std::unordered_map<std::string, std::int64_t> merged_referrers;
+    std::unordered_map<std::uint64_t, std::int64_t> merged_clients;
+
+    // Drain any legacy region-only hits from stripes_ and include them in human regions + daily summary.
+    for (std::size_t word_idx = 0; word_idx < active_mask_.size(); ++word_idx) {
+        std::uint64_t bits = active_mask_[word_idx].load(std::memory_order_acquire);
+        while (bits != 0) {
+            const unsigned bit = static_cast<unsigned>(std::countr_zero(bits));
+            bits &= (bits - 1);
+            const std::size_t ridx = (word_idx << 6) | static_cast<std::size_t>(bit);
+            if (regions_[ridx].state.load(std::memory_order_acquire) != 2) continue;
+            for (std::size_t parity = 0; parity < 2; ++parity) {
+                for (std::size_t s = 0; s < NumStripes; ++s) {
+                    DayCounter& cell = (*stripes_)[s].by_parity[parity][ridx];
+                    if (cell.count.load(std::memory_order_relaxed) == 0) continue;
+                    const std::uint64_t c = cell.count.exchange(0, std::memory_order_acq_rel);
+                    if (c == 0) continue;
+                    const std::int64_t d = cell.day.load(std::memory_order_acquire);
+                    const std::uint64_t rkey = (static_cast<std::uint64_t>(d) << 11) |
+                                               (static_cast<std::uint64_t>(ridx) << 1);
+                    merged_regions[rkey] += static_cast<std::int64_t>(c);
+                    merged_daily[static_cast<std::uint64_t>(d) << 1].views += static_cast<std::int64_t>(c);
+                }
+            }
+        }
+    }
+
+    // Drain all 16 detail shards by swapping maps under brief per-shard lock.
+    for (std::size_t s = 0; s < NumStripes; ++s) {
+        std::unordered_map<std::uint64_t, SummaryAccum> ld;
+        std::unordered_map<std::uint64_t, SummaryAccum> lh;
+        std::unordered_map<std::uint64_t, std::int64_t> lr;
+        std::unordered_map<std::string, std::int64_t> lp;
+        std::unordered_map<std::string, std::int64_t> lrf;
+        std::unordered_map<std::uint64_t, std::int64_t> lc;
+        {
+            DetailShard& shard = (*detail_shards_)[s];
+            std::lock_guard lk(shard.mu);
+            ld.swap(shard.daily_summary);
+            lh.swap(shard.hourly_summary);
+            lr.swap(shard.region_counts);
+            lp.swap(shard.path_counts);
+            lrf.swap(shard.referrer_counts);
+            lc.swap(shard.client_counts);
+        }
+        for (const auto& [k, v] : ld) {
+            auto& dst = merged_daily[k];
+            dst.views += v.views;
+            dst.hll.merge(v.hll);
+        }
+        for (const auto& [k, v] : lh) {
+            auto& dst = merged_hourly[k];
+            dst.views += v.views;
+            dst.hll.merge(v.hll);
+        }
+        for (const auto& [k, v] : lr) merged_regions[k] += v;
+        for (const auto& [k, v] : lp) merged_paths[k] += v;
+        for (const auto& [k, v] : lrf) merged_referrers[k] += v;
+        for (const auto& [k, v] : lc) merged_clients[k] += v;
+    }
+
+    if (merged_daily.empty() && merged_hourly.empty() && merged_regions.empty() &&
+        merged_paths.empty() && merged_referrers.empty() && merged_clients.empty()) {
+        return false;
+    }
+
+    std::unordered_map<std::int64_t, std::string> day_cache;
+    auto day_str = [&](std::int64_t d) -> const std::string& {
+        auto it = day_cache.find(d);
+        if (it == day_cache.end()) {
+            it = day_cache.emplace(d, format_utc_day(d)).first;
+        }
+        return it->second;
+    };
+
+    out.daily_summaries.reserve(merged_daily.size());
+    for (const auto& [k, acc] : merged_daily) {
+        if (acc.views <= 0 && acc.hll.empty()) continue;
+        const std::int64_t d = static_cast<std::int64_t>(k >> 1);
+        out.daily_summaries.push_back(DrainedTrafficBatch::SummaryRow{
+            day_str(d), (k & 1ULL) != 0ULL, acc.views, acc.hll});
+    }
+
+    out.hourly_summaries.reserve(merged_hourly.size());
+    for (const auto& [k, acc] : merged_hourly) {
+        if (acc.views <= 0 && acc.hll.empty()) continue;
+        const std::int64_t h = static_cast<std::int64_t>(k >> 1);
+        out.hourly_summaries.push_back(DrainedTrafficBatch::SummaryRow{
+            format_utc_hour_iso(h), (k & 1ULL) != 0ULL, acc.views, acc.hll});
+    }
+
+    out.regions.reserve(merged_regions.size());
+    for (const auto& [k, v] : merged_regions) {
+        if (v <= 0) continue;
+        const std::int64_t d = static_cast<std::int64_t>(k >> 11);
+        const std::size_t ridx = static_cast<std::size_t>((k >> 1) & 0x3FFu);
+        const bool is_bot = (k & 1ULL) != 0ULL;
+        out.regions.push_back(DrainedTrafficBatch::RegionRow{
+            day_str(d), region_name(ridx), is_bot, v});
+    }
+
+    out.paths.reserve(merged_paths.size());
+    for (const auto& [k, v] : merged_paths) {
+        if (v <= 0) continue;
+        const auto p1 = k.find('\x1f');
+        if (p1 == std::string::npos) continue;
+        const auto p2 = k.find('\x1f', p1 + 1);
+        if (p2 == std::string::npos) continue;
+        std::int64_t d = 0;
+        auto [ptr, ec] = std::from_chars(k.data(), k.data() + p1, d);
+        if (ec != std::errc{} || ptr != k.data() + p1) continue;
+        const bool is_bot = (p2 == p1 + 2 && k[p1 + 1] == '1');
+        out.paths.push_back(DrainedTrafficBatch::PathRow{
+            day_str(d), k.substr(p2 + 1), is_bot, v});
+    }
+
+    out.referrers.reserve(merged_referrers.size());
+    for (const auto& [k, v] : merged_referrers) {
+        if (v <= 0) continue;
+        const auto p1 = k.find('\x1f');
+        if (p1 == std::string::npos) continue;
+        const auto p2 = k.find('\x1f', p1 + 1);
+        if (p2 == std::string::npos) continue;
+        std::int64_t d = 0;
+        unsigned ch = 0;
+        auto [ptr1, ec1] = std::from_chars(k.data(), k.data() + p1, d);
+        auto [ptr2, ec2] = std::from_chars(k.data() + p1 + 1, k.data() + p2, ch);
+        if (ec1 != std::errc{} || ptr1 != k.data() + p1 || ec2 != std::errc{} || ptr2 != k.data() + p2 || ch > 3) continue;
+        out.referrers.push_back(DrainedTrafficBatch::ReferrerRow{
+            day_str(d), static_cast<std::int16_t>(ch), k.substr(p2 + 1), v});
+    }
+
+    out.clients.reserve(merged_clients.size());
+    for (const auto& [k, v] : merged_clients) {
+        if (v <= 0) continue;
+        const std::int64_t d = static_cast<std::int64_t>(k >> 8);
+        const auto dev = static_cast<std::int16_t>((k >> 5) & 0x7u);
+        const auto br = static_cast<std::int16_t>((k >> 1) & 0xFu);
+        const bool is_bot = (k & 1ULL) != 0ULL;
+        out.clients.push_back(DrainedTrafficBatch::ClientRow{day_str(d), dev, br, is_bot, v});
+    }
+
+    return !out.empty();
+}
+
+void SiteTrafficAggregator::flush_drained_to_db(
+    pg::PgConnection& db,
+    const std::vector<std::string>& days,
+    const std::vector<std::string>& regions,
+    const std::vector<std::int64_t>& counts) {
+    if (days.empty()) return;
+    db.execute_args("INSERT INTO public.site_traffic_daily (day, region, is_bot, views) "
+        "SELECT d, r, false, v FROM unnest($1::date[], $2::text[], $3::bigint[]) AS t(d, r, v) "
+        "ON CONFLICT (day, region, is_bot) DO UPDATE SET views = public.site_traffic_daily.views + EXCLUDED.views",
+        pg::PgDateArray{days}, regions, counts);
+}
+
+void SiteTrafficAggregator::flush_drained_batch_to_db(pg::PgConnection& db, const DrainedTrafficBatch& batch) {
+    if (batch.empty()) return;
+
+    // 1. Merge daily HLL sketches + views (typically 1-4 rows per 10s flush; race-free FOR UPDATE)
+    for (const auto& row : batch.daily_summaries) {
+        std::span<const std::uint8_t> init_hll(row.hll.regs.data(), row.hll.regs.size());
+        db.execute_args(
+            "INSERT INTO public.site_traffic_daily_summary (day, is_bot, views, uv_hll) "
+            "VALUES ($1::date, $2, 0, $3) ON CONFLICT (day, is_bot) DO NOTHING",
+            row.bucket, row.is_bot, init_hll);
+        auto existing = db.query_args(
+            "SELECT uv_hll FROM public.site_traffic_daily_summary WHERE day = $1::date AND is_bot = $2 FOR UPDATE",
+            row.bucket, row.is_bot);
+        HyperLogLog4096 merged = row.hll;
+        if (!existing.empty() && !existing[0][0].is_null) {
+            merged.merge_bytes(existing[0][0].as_bytes());
+        }
+        std::span<const std::uint8_t> merged_bytes(merged.regs.data(), merged.regs.size());
+        db.execute_args(
+            "UPDATE public.site_traffic_daily_summary SET views = views + $3, uv_hll = $4 "
+            "WHERE day = $1::date AND is_bot = $2",
+            row.bucket, row.is_bot, row.views, merged_bytes);
+    }
+
+    // 2. Merge hourly HLL sketches + views
+    for (const auto& row : batch.hourly_summaries) {
+        std::span<const std::uint8_t> init_hll(row.hll.regs.data(), row.hll.regs.size());
+        db.execute_args(
+            "INSERT INTO public.site_traffic_hourly (hour_utc, is_bot, views, uv_hll) "
+            "VALUES ($1::timestamptz, $2, 0, $3) ON CONFLICT (hour_utc, is_bot) DO NOTHING",
+            row.bucket, row.is_bot, init_hll);
+        auto existing = db.query_args(
+            "SELECT uv_hll FROM public.site_traffic_hourly WHERE hour_utc = $1::timestamptz AND is_bot = $2 FOR UPDATE",
+            row.bucket, row.is_bot);
+        HyperLogLog4096 merged = row.hll;
+        if (!existing.empty() && !existing[0][0].is_null) {
+            merged.merge_bytes(existing[0][0].as_bytes());
+        }
+        std::span<const std::uint8_t> merged_bytes(merged.regs.data(), merged.regs.size());
+        db.execute_args(
+            "UPDATE public.site_traffic_hourly SET views = views + $3, uv_hll = $4 "
+            "WHERE hour_utc = $1::timestamptz AND is_bot = $2",
+            row.bucket, row.is_bot, row.views, merged_bytes);
+    }
+
+    // 3. Batch upsert regions
+    if (!batch.regions.empty()) {
+        std::vector<std::string> days, regions;
+        std::vector<std::int32_t> bots;
+        std::vector<std::int64_t> views;
+        days.reserve(batch.regions.size());
+        regions.reserve(batch.regions.size());
+        bots.reserve(batch.regions.size());
+        views.reserve(batch.regions.size());
+        for (const auto& r : batch.regions) {
+            days.push_back(r.day);
+            regions.push_back(r.region);
+            bots.push_back(r.is_bot ? 1 : 0);
+            views.push_back(r.views);
+        }
+        db.execute_args(
+            "INSERT INTO public.site_traffic_daily (day, region, is_bot, views) "
+            "SELECT d, r, (b <> 0), v FROM unnest($1::date[], $2::text[], $3::int4[], $4::bigint[]) AS t(d, r, b, v) "
+            "ON CONFLICT (day, region, is_bot) DO UPDATE SET views = public.site_traffic_daily.views + EXCLUDED.views",
+            pg::PgDateArray{days}, regions, bots, views);
+    }
+
+    // 4. Batch upsert canonical paths
+    if (!batch.paths.empty()) {
+        std::vector<std::string> days, paths;
+        std::vector<std::int32_t> bots;
+        std::vector<std::int64_t> views;
+        days.reserve(batch.paths.size());
+        paths.reserve(batch.paths.size());
+        bots.reserve(batch.paths.size());
+        views.reserve(batch.paths.size());
+        for (const auto& p : batch.paths) {
+            days.push_back(p.day);
+            paths.push_back(p.path);
+            bots.push_back(p.is_bot ? 1 : 0);
+            views.push_back(p.views);
+        }
+        db.execute_args(
+            "INSERT INTO public.site_traffic_path_daily (day, path, is_bot, views) "
+            "SELECT d, p, (b <> 0), v FROM unnest($1::date[], $2::text[], $3::int4[], $4::bigint[]) AS t(d, p, b, v) "
+            "ON CONFLICT (day, path, is_bot) DO UPDATE SET views = public.site_traffic_path_daily.views + EXCLUDED.views",
+            pg::PgDateArray{days}, paths, bots, views);
+    }
+
+    // 5. Batch upsert referrers
+    if (!batch.referrers.empty()) {
+        std::vector<std::string> days, domains;
+        std::vector<std::int32_t> channels;
+        std::vector<std::int64_t> views;
+        days.reserve(batch.referrers.size());
+        channels.reserve(batch.referrers.size());
+        domains.reserve(batch.referrers.size());
+        views.reserve(batch.referrers.size());
+        for (const auto& rf : batch.referrers) {
+            days.push_back(rf.day);
+            channels.push_back(static_cast<std::int32_t>(rf.channel));
+            domains.push_back(rf.domain);
+            views.push_back(rf.views);
+        }
+        db.execute_args(
+            "INSERT INTO public.site_traffic_referrer_daily (day, channel, domain, views) "
+            "SELECT d, c::smallint, dm, v FROM unnest($1::date[], $2::int4[], $3::text[], $4::bigint[]) AS t(d, c, dm, v) "
+            "ON CONFLICT (day, channel, domain) DO UPDATE SET views = public.site_traffic_referrer_daily.views + EXCLUDED.views",
+            pg::PgDateArray{days}, channels, domains, views);
+    }
+
+    // 6. Batch upsert clients
+    if (!batch.clients.empty()) {
+        std::vector<std::string> days;
+        std::vector<std::int32_t> devices, browsers, bots;
+        std::vector<std::int64_t> views;
+        days.reserve(batch.clients.size());
+        devices.reserve(batch.clients.size());
+        browsers.reserve(batch.clients.size());
+        bots.reserve(batch.clients.size());
+        views.reserve(batch.clients.size());
+        for (const auto& c : batch.clients) {
+            days.push_back(c.day);
+            devices.push_back(static_cast<std::int32_t>(c.device));
+            browsers.push_back(static_cast<std::int32_t>(c.browser));
+            bots.push_back(c.is_bot ? 1 : 0);
+            views.push_back(c.views);
+        }
+        db.execute_args(
+            "INSERT INTO public.site_traffic_client_daily (day, device, browser, is_bot, views) "
+            "SELECT d, dv::smallint, br::smallint, (b <> 0), v "
+            "FROM unnest($1::date[], $2::int4[], $3::int4[], $4::int4[], $5::bigint[]) AS t(d, dv, br, b, v) "
+            "ON CONFLICT (day, device, browser, is_bot) DO UPDATE SET views = public.site_traffic_client_daily.views + EXCLUDED.views",
+            pg::PgDateArray{days}, devices, browsers, bots, views);
+    }
+}
+
+std::size_t SiteTrafficAggregator::flush_to_db(pg::PgConnection& db) {
+    DrainedTrafficBatch batch;
+    if (!drain_all_pending(batch)) return 0;
+    flush_drained_batch_to_db(db, batch);
+    return batch.daily_summaries.size() + batch.regions.size();
+}
+
+// =============================================================================
+// AdminSessionDigestTracker (Zero-DB Hot-Path Self-Visit Exclusion)
+// =============================================================================
+void AdminSessionDigestTracker::replace_all(std::vector<Digest> digests) {
+    std::sort(digests.begin(), digests.end());
+    digests.erase(std::unique(digests.begin(), digests.end()), digests.end());
+    std::lock_guard lk(write_mu_);
+    rcu_.store(std::make_shared<std::vector<Digest>>(std::move(digests)));
+}
+
+void AdminSessionDigestTracker::mark_active(const Digest& digest) {
+    std::lock_guard lk(write_mu_);
+    std::vector<Digest> next;
+    if (auto g = rcu_.read_guard(); g) {
+        const auto& cur = *g.get();
+        if (std::binary_search(cur.begin(), cur.end(), digest)) return;
+        next = cur;
+    }
+    auto pos = std::lower_bound(next.begin(), next.end(), digest);
+    next.insert(pos, digest);
+    rcu_.store(std::make_shared<std::vector<Digest>>(std::move(next)));
+}
+
+void AdminSessionDigestTracker::evict(const Digest& digest) {
+    std::lock_guard lk(write_mu_);
+    std::vector<Digest> next;
+    if (auto g = rcu_.read_guard(); g) {
+        const auto& cur = *g.get();
+        auto it = std::lower_bound(cur.begin(), cur.end(), digest);
+        if (it == cur.end() || *it != digest) return;
+        next = cur;
+    } else {
+        return;
+    }
+    auto it = std::lower_bound(next.begin(), next.end(), digest);
+    if (it != next.end() && *it == digest) {
+        next.erase(it);
+        rcu_.store(std::make_shared<std::vector<Digest>>(std::move(next)));
+    }
+}
+
+bool AdminSessionDigestTracker::contains(const Digest& digest) const noexcept {
+    auto g = rcu_.read_guard();
+    if (!g || g.get()->empty()) return false;
+    return std::binary_search(g.get()->begin(), g.get()->end(), digest);
+}
+
+bool ServerRuntimeContext::is_active_admin_request(const http::Request& req) const noexcept {
+    if (!capabilities.admin_enabled || !admin_session_digests) return false;
+    auto tok = req.cookie(capabilities.session_cookie_name());
+    if (!tok || tok->empty()) return false;
+    auto dig = crypto::hash_session_token_384(*tok);
+    if (!dig) return false;
+    return admin_session_digests->contains(*dig);
+}
+
+void ServerRuntimeContext::refresh_active_admin_sessions(pg::PgConnection& db) const {
+    if (!capabilities.admin_enabled || !admin_session_digests) return;
+    std::vector<AdminSessionDigestTracker::Digest> active;
+    (void)db.query_each(
+        "SELECT s.digest "
+        "FROM public.user_session s "
+        "JOIN public.blog_user u ON u.id = s.user_id "
+        "WHERE u.enabled AND u.role = 'admin' AND s.generation = u.generation "
+        "  AND s.expires_at > pg_catalog.clock_timestamp()",
+        {},
+        [&](const pg::PgRowView& rv) {
+            if (rv.size() == 0 || rv.is_null(0)) return;
+            auto b = rv.as_bytes(0);
+            if (b.size() != 48) return;
+            AdminSessionDigestTracker::Digest dig{};
+            std::memcpy(dig.data(), b.data(), 48);
+            active.push_back(dig);
+        });
+    admin_session_digests->replace_all(std::move(active));
+}
+
+} // namespace fsus::server

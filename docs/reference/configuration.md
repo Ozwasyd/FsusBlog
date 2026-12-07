@@ -66,7 +66,7 @@ Only two command-line flags are accepted (`src/server_main/server_main.cpp`; unk
 | `FSUSBLOG_SITE_PAGES` | `""` | directory path | Static fallback directory for `/about`, `/privacy`, `/guidelines`, `/copyright` |
 | `FSUSBLOG_SITE_PAGES_DIR` | `""` | directory path | Fallback alias when `FSUSBLOG_SITE_PAGES` is unset |
 | `FSUSBLOG_APPEARANCE_ROOT` | `""` | directory path | Directory scanned for `.fstheme`/`.css` and `.fsfont`/`.woff2`; non-empty enables signed appearance activation |
-| `FSUSBLOG_SITE_TRAFFIC_REGIONS` | `""` | CSV file (`cidr,code`) | Optional IPv4 CIDR-to-region map (max 512 regions) loaded when traffic collection/display is enabled |
+| `FSUSBLOG_SITE_TRAFFIC_REGIONS` | `""` | CSV file (`cidr,code`) | Optional IPv4 + IPv6 CIDR-to-region map (max 512 regions) loaded when traffic collection/display is enabled |
 | `FSUSBLOG_EXTENSIONS_DIR` | `<data_dir>/extensions` | directory path | `fsusblog-cli extension` registry directory (`registry.json`) |
 
 ## 5. Secrets, Keystore, PKCS#11 HSM & Cryptographic Material
@@ -115,8 +115,10 @@ Only two command-line flags are accepted (`src/server_main/server_main.cpp`; unk
 | `FSUSBLOG_SNAPSHOT_SEARCH_WORKERS` | `0` (auto) | integer `0..16` | CPU-only changed-document search analysis workers (`0..16`; empty `""` throws) |
 | `FSUSBLOG_PUBLIC_HOT_ARTICLES` | `1` | bool | Enables `/api/binary/article/hot/{size}.aeds` and 30 s hot-ranking refresh |
 | `FSUSBLOG_ARTICLE_READ_PROOF` | `1` | bool | Enables verified `8000 ms` dwell article read-proof endpoints |
-| `FSUSBLOG_SITE_TRAFFIC` | `1` | bool | Enables 30-day traffic observation, 10 s flush, 29-day prune, and admin traffic report |
+| `FSUSBLOG_SITE_TRAFFIC` | `1` | bool | Enables cookieless multi-dimensional traffic analytics (`24h/7d/30d/90d`, daily memory-salt HLL UV, referrers, clients, regions, SPA beacon, admin self-exclusion), 10 s flush, and admin analytics endpoints |
 | `FSUSBLOG_SITE_TRAFFIC_COLLECT` | `0` | bool | Gates active traffic collection flag alongside `FSUSBLOG_SITE_TRAFFIC` |
+| `FSUSBLOG_SITE_TRAFFIC_RETENTION_DAYS` | `180` | integer `30..3650` | Retention period (days) for daily traffic rollup tables (`site_traffic_daily*`, `path`, `referrer`, `client`) |
+| `FSUSBLOG_SITE_TRAFFIC_HOURLY_RETENTION_DAYS` | `14` | integer `2..90` | Retention period (days) for hourly traffic rollups (`site_traffic_hourly`) powering `24h` charts and comparisons |
 | `FSUSBLOG_PUBLIC_COMMENT_SUBMISSIONS` | `1` | bool | Enables public root comment submissions |
 | `FSUSBLOG_PUBLIC_COMMENTS` | `1` | bool | Fallback alias when `FSUSBLOG_PUBLIC_COMMENT_SUBMISSIONS` is unset |
 | `FSUSBLOG_SIGNED_IN_COMMENT_REPLIES` | `1` | bool | Enables signed-in comment replies |

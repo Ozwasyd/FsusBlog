@@ -667,6 +667,87 @@ class MediaExportsAndGovernanceE2ETest(unittest.TestCase):
             step_up("/rollback", 32924, fields)
             assert_republished(archived_pub, pixels, rollback=True)
 
+    def test_07_site_traffic_analytics_windows_spa_beacon_and_drilldown(self) -> None:
+        s = shared_stack()
+        _, _, auth = s.ensure_admin()
+        s.ensure_articles()
+
+        # 1. /admin/analytics SPA shell serves 200 with noindex
+        st, hdrs, _, _ = s.req("GET", "/admin/analytics")
+        self.assertEqual(st, 200)
+        self.assertIn("noindex", hdrs.get("x-robots-tag", "").lower())
+
+        # 2. Public SPA pageview beacon (human UA, no admin cookie) -> 204
+        human_hdrs = {
+            **s.base_mut,
+            "User-Agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Chrome/131.0.0.0 Safari/537.36",
+        }
+        pv_frame = encode_aeds(33085, aeds_text(f"/article/{s.art_id}"))
+        st, _, _, _ = s.req("POST", "/api/v2/public/traffic/pageview.aeds", pv_frame, human_hdrs)
+        self.assertEqual(st, 204)
+
+        # 3. Admin self-visit on public SPA beacon -> 204 (excluded from public traffic)
+        admin_hdrs = dict(auth, **human_hdrs)
+        st, _, _, _ = s.req("POST", "/api/v2/public/traffic/pageview.aeds", encode_aeds(33085, aeds_text("/about")), admin_hdrs)
+        self.assertEqual(st, 204)
+
+        # 4. Seed verified traffic & article read depth rows directly for deterministic window & drill-down assertions
+        s.sql(f"""
+            INSERT INTO public.site_traffic_daily_summary (day, is_bot, views, uv_hll)
+            VALUES (CURRENT_DATE, false, 42, decode(repeat('01', 4096), 'hex')),
+                   (CURRENT_DATE, true, 9, decode(repeat('01', 4096), 'hex'))
+            ON CONFLICT (day, is_bot) DO UPDATE SET views = GREATEST(public.site_traffic_daily_summary.views, EXCLUDED.views);
+            INSERT INTO public.site_traffic_hourly (hour_utc, is_bot, views, uv_hll)
+            VALUES (date_trunc('hour', clock_timestamp(), 'UTC'), false, 15, decode(repeat('01', 4096), 'hex'))
+            ON CONFLICT (hour_utc, is_bot) DO UPDATE SET views = GREATEST(public.site_traffic_hourly.views, EXCLUDED.views);
+            INSERT INTO public.site_traffic_path_daily (day, path, is_bot, views)
+            VALUES (CURRENT_DATE, '/article/{s.art_id}', false, 27)
+            ON CONFLICT (day, path, is_bot) DO UPDATE SET views = GREATEST(public.site_traffic_path_daily.views, EXCLUDED.views);
+            INSERT INTO public.site_traffic_referrer_daily (day, channel, domain, views)
+            VALUES (CURRENT_DATE, 1, 'google.com', 12), (CURRENT_DATE, 3, 'rss', 5)
+            ON CONFLICT (day, channel, domain) DO UPDATE SET views = GREATEST(public.site_traffic_referrer_daily.views, EXCLUDED.views);
+            INSERT INTO public.site_traffic_client_daily (day, device, browser, is_bot, views)
+            VALUES (CURRENT_DATE, 0, 1, false, 20), (CURRENT_DATE, 3, 5, true, 9)
+            ON CONFLICT (day, device, browser, is_bot) DO UPDATE SET views = GREATEST(public.site_traffic_client_daily.views, EXCLUDED.views);
+            INSERT INTO public.article_read_hour (article_id, hour_utc, count)
+            VALUES ({s.art_id}, date_trunc('hour', clock_timestamp(), 'UTC'), 8)
+            ON CONFLICT (article_id, hour_utc) DO UPDATE SET count = GREATEST(public.article_read_hour.count, EXCLUDED.count);
+            INSERT INTO public.article_read_dwell (article_id, day_utc, bucket, count)
+            VALUES ({s.art_id}, CURRENT_DATE, 2, 6), ({s.art_id}, CURRENT_DATE, 3, 2)
+            ON CONFLICT (article_id, day_utc, bucket) DO UPDATE SET count = GREATEST(public.article_read_dwell.count, EXCLUDED.count);
+        """)
+
+        # 5. All 4 windows + bots flag decode cleanly
+        for win, expected_points in (("24h", 24), ("7d", 7), ("30d", 30), ("90d", 90)):
+            for bots in ("0", "1"):
+                st, _, _, raw = s.req("GET", f"/api/v2/admin/identity/site-traffic.aeds?window={win}&bots={bots}", headers=auth)
+                self.assertEqual(st, 200)
+                ftype, pay = decode_aeds(raw)
+                self.assertEqual(ftype, 33071)
+                enabled, _reg_cfg, wkind, inc_bots, ret_d, hr_ret_d = struct.unpack_from("<BBiBii", pay, 0)
+                self.assertEqual(enabled, 1)
+                self.assertEqual(inc_bots, int(bots))
+                self.assertGreaterEqual(ret_d, 30)
+                self.assertGreaterEqual(hr_ret_d, 2)
+                kpis = struct.unpack_from("<11q", pay, 15)
+                self.assertGreater(kpis[0], 0, f"window={win} bots={bots} totalViews > 0")
+                series_cnt = struct.unpack_from("<i", pay, 15 + 88)[0]
+                self.assertEqual(series_cnt, expected_points, f"window={win} dense series length")
+
+        # 6. Invalid window & bots flag rejected fail-closed with 400
+        self.assertEqual(s.req("GET", "/api/v2/admin/identity/site-traffic.aeds?window=999d", headers=auth)[0], 400)
+        self.assertEqual(s.req("GET", "/api/v2/admin/identity/site-traffic.aeds?bots=maybe", headers=auth)[0], 400)
+
+        # 7. Single-article reading depth drill-down (FrameType 33086)
+        st, _, _, raw = s.req("GET", f"/api/v2/admin/identity/site-traffic/article/{s.art_id}.aeds?window=30d", headers=auth)
+        self.assertEqual(st, 200)
+        ftype, pay = decode_aeds(raw)
+        self.assertEqual(ftype, 33086)
+        art_id = struct.unpack_from("<i", pay, 0)[0]
+        self.assertEqual(art_id, s.art_id)
+        # Missing article returns 404
+        self.assertEqual(s.req("GET", "/api/v2/admin/identity/site-traffic/article/999999.aeds?window=30d", headers=auth)[0], 404)
+
 
 if __name__ == "__main__":
     unittest.main()

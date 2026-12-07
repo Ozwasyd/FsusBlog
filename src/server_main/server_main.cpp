@@ -185,176 +185,74 @@ int main(int argc, char** argv) {
         pipe_cfg.admin_enabled = caps.admin_enabled;
         pipe_cfg.web_dist_dir = caps.web_dist_dir;
         pipe_cfg.pre_route_shield_into = &server::evaluate_v1_waf_shield_into;
-        struct TrafficObserverState {
-            struct Interval {
-                std::uint32_t lo = 0;
-                std::uint32_t hi = 0;
-                std::uint32_t region_idx = 0;
-            };
-            struct BucketSlice {
-                std::uint32_t begin = 0;
-                std::uint32_t end = 0;
-            };
-            server::ServerRuntimeContext* runtime = nullptr;
-            std::vector<Interval> intervals;
-            // O(1) /16 L1 table: bit 31 clear => direct region_idx (0 = unknown);
-            // bit 31 set => index into l1_slices for a small sub-slice binary search.
-            std::vector<std::uint32_t> l1_direct;
-            std::vector<BucketSlice> l1_slices;
-
-            [[nodiscard]] std::size_t lookup_v4(std::uint32_t ip) const noexcept {
-                if (l1_direct.empty()) return 0;
-                const std::uint32_t entry = l1_direct[ip >> 16];
-                if ((entry & 0x80000000u) == 0u) [[likely]] return entry;
-                const auto slice = l1_slices[entry & 0x7FFFFFFFu];
-                std::size_t lo = slice.begin;
-                std::size_t hi = slice.end;
-                while (lo < hi) {
-                    const std::size_t mid = lo + ((hi - lo) >> 1);
-                    if (intervals[mid].lo <= ip) lo = mid + 1;
-                    else hi = mid;
-                }
-                if (lo == slice.begin) return 0;
-                const auto& iv = intervals[lo - 1];
-                return (ip <= iv.hi) ? iv.region_idx : 0;
-            }
-        };
-        TrafficObserverState traffic_observer{&runtime, {}, {}, {}};
+        if (caps.admin_enabled) {
+            try {
+                auto conn = pool.acquire(pg::DbClass::AuthSession);
+                runtime.refresh_active_admin_sessions(conn.get());
+            } catch (...) {}
+        }
         if (caps.site_traffic_collect || caps.site_traffic) {
-            if (!caps.traffic_regions_path.empty() && sys::stat_path(caps.traffic_regions_path).exists) {
-                struct RawCidr {
-                    std::uint32_t lo = 0;
-                    std::uint32_t hi = 0;
-                    std::uint32_t region_idx = 0;
-                };
-                std::ifstream rf(caps.traffic_regions_path);
-                std::unordered_map<std::string, std::uint32_t> region_ids;
-                std::vector<RawCidr> raw_cidrs;
-                std::string line;
-                while (std::getline(rf, line)) {
-                    if (line.empty() || line[0] == '#') continue;
-                    auto comma = line.find(',');
-                    if (comma == std::string::npos) continue;
-                    std::string_view cidr_sv(line.data(), comma);
-                    std::string code = line.substr(comma + 1);
-                    while (!code.empty() && (code.back() == '\r' || code.back() == ' ')) code.pop_back();
-                    if (cidr_sv.empty() || code.empty()) continue;
-                    auto slash = cidr_sv.find('/');
-                    std::string_view ip_part = (slash == std::string_view::npos) ? cidr_sv : cidr_sv.substr(0, slash);
-                    int prefix = 32;
-                    if (slash != std::string_view::npos) {
-                        auto psv = cidr_sv.substr(slash + 1);
-                        auto [p, ec] = std::from_chars(psv.data(), psv.data() + psv.size(), prefix);
-                        if (ec != std::errc{} || p != psv.data() + psv.size() || prefix < 0 || prefix > 32) continue;
-                    }
-                    auto ip = IpCidrTable::parse_ipv4(ip_part);
-                    if (!ip) continue;
-                    auto [it, inserted] = region_ids.emplace(code, 0u);
-                    if (inserted) {
-                        it->second = static_cast<std::uint32_t>(
-                            runtime.traffic_agg ? runtime.traffic_agg->register_region(code) : 0u);
-                    }
-                    const std::uint32_t mask = (prefix == 0) ? 0u : (~0u << (32 - prefix));
-                    const std::uint32_t lo = *ip & mask;
-                    const std::uint32_t hi = lo | (~mask);
-                    raw_cidrs.push_back(RawCidr{lo, hi, it->second});
-                }
-                if (!raw_cidrs.empty()) {
-                    // Build disjoint longest-prefix-first interval table in O(N log N).
-                    std::sort(raw_cidrs.begin(), raw_cidrs.end(), [](const RawCidr& a, const RawCidr& b) {
-                        return a.lo < b.lo || (a.lo == b.lo && a.hi < b.hi);
-                    });
-                    std::vector<std::uint64_t> pts;
-                    pts.reserve(raw_cidrs.size() * 2);
-                    for (const auto& rc : raw_cidrs) {
-                        pts.push_back(rc.lo);
-                        pts.push_back(static_cast<std::uint64_t>(rc.hi) + 1ULL);
-                    }
-                    std::sort(pts.begin(), pts.end());
-                    pts.erase(std::unique(pts.begin(), pts.end()), pts.end());
-
-                    struct ActiveEntry {
-                        std::uint32_t span = 0;
-                        std::uint32_t hi = 0;
-                        std::uint32_t region_idx = 0;
-                        bool operator>(const ActiveEntry& o) const noexcept { return span > o.span; }
-                    };
-                    std::priority_queue<ActiveEntry, std::vector<ActiveEntry>, std::greater<ActiveEntry>> active;
-                    std::size_t ri = 0;
-                    for (std::size_t pi = 0; pi + 1 < pts.size(); ++pi) {
-                        const std::uint64_t seg_lo = pts[pi];
-                        const std::uint64_t seg_hi = pts[pi + 1] - 1ULL;
-                        while (ri < raw_cidrs.size() && raw_cidrs[ri].lo == seg_lo) {
-                            const auto& rc = raw_cidrs[ri++];
-                            active.push(ActiveEntry{rc.hi - rc.lo, rc.hi, rc.region_idx});
-                        }
-                        while (!active.empty() && active.top().hi < seg_lo) active.pop();
-                        if (active.empty()) continue;
-                        const std::uint32_t reg = active.top().region_idx;
-                        if (!traffic_observer.intervals.empty() &&
-                            traffic_observer.intervals.back().region_idx == reg &&
-                            static_cast<std::uint64_t>(traffic_observer.intervals.back().hi) + 1ULL == seg_lo) {
-                            traffic_observer.intervals.back().hi = static_cast<std::uint32_t>(seg_hi);
-                        } else {
-                            traffic_observer.intervals.push_back(TrafficObserverState::Interval{
-                                static_cast<std::uint32_t>(seg_lo), static_cast<std::uint32_t>(seg_hi), reg});
-                        }
-                    }
-
-                    // Populate 65,536-entry /16 L1 lookup table in O(65536 + intervals).
-                    constexpr std::uint32_t kEmptyBucket = 0xFFFFFFFFu;
-                    std::vector<TrafficObserverState::BucketSlice> bucket_slices(
-                        65536, TrafficObserverState::BucketSlice{kEmptyBucket, 0});
-                    for (std::uint32_t idx = 0; idx < traffic_observer.intervals.size(); ++idx) {
-                        const auto& iv = traffic_observer.intervals[idx];
-                        const std::uint32_t b_lo = iv.lo >> 16;
-                        const std::uint32_t b_hi = iv.hi >> 16;
-                        for (std::uint32_t b = b_lo; b <= b_hi; ++b) {
-                            if (bucket_slices[b].begin == kEmptyBucket) bucket_slices[b].begin = idx;
-                            bucket_slices[b].end = idx + 1;
-                        }
-                    }
-                    traffic_observer.l1_direct.assign(65536, 0u);
-                    for (std::uint32_t b = 0; b < 65536; ++b) {
-                        const auto sl = bucket_slices[b];
-                        if (sl.begin == kEmptyBucket) continue;
-                        if (sl.end - sl.begin == 1u) {
-                            const auto& iv = traffic_observer.intervals[sl.begin];
-                            const std::uint32_t b_lo = b << 16;
-                            const std::uint32_t b_hi = b_lo | 0xFFFFu;
-                            if (iv.lo <= b_lo && iv.hi >= b_hi && (iv.region_idx & 0x80000000u) == 0u) {
-                                traffic_observer.l1_direct[b] = iv.region_idx;
-                                continue;
-                            }
-                        }
-                        const std::uint32_t slice_idx = static_cast<std::uint32_t>(traffic_observer.l1_slices.size());
-                        traffic_observer.l1_slices.push_back(sl);
-                        traffic_observer.l1_direct[b] = 0x80000000u | slice_idx;
-                    }
-                }
+            if (!caps.traffic_regions_path.empty() && runtime.traffic_regions && runtime.traffic_agg) {
+                (void)runtime.traffic_regions->load_from_file(caps.traffic_regions_path, *runtime.traffic_agg);
             }
-            pipe_cfg.observe_traffic_ctx = &traffic_observer;
+            pipe_cfg.observe_traffic_ctx = &runtime;
             pipe_cfg.observe_traffic_fn = [](void* ctx, const http::Request& req, int status) noexcept {
-                const auto* st = static_cast<const TrafficObserverState*>(ctx);
+                const auto* rt = static_cast<const server::ServerRuntimeContext*>(ctx);
                 if (status != 200 || (req.method != http::Method::Get && req.method != http::Method::Head) ||
-                    !st->runtime->traffic_agg) {
+                    !rt->traffic_agg) {
                     return;
                 }
-                const std::string_view p = req.path;
-                // Count public HTML document views only (V2 parity)
-                if (p.starts_with("/api/") || p.starts_with("/admin") || p.starts_with("/feed/") ||
-                    p.starts_with("/public-media/") || p.starts_with("/assets/") || p.starts_with("/site-appearance/") ||
-                    p.starts_with("/health") || p.starts_with("/ready") || p == "/favicon.ico" ||
-                    p == "/robots.txt" || p.starts_with("/sitemap") || p == "/manifest.webmanifest") {
+                if (rt->is_active_admin_request(req)) {
                     return;
                 }
-                std::size_t region_idx = 0; // Slot 0 = "unknown" (zero allocs, zero locks!)
-                if (!st->l1_direct.empty()) {
-                    if (auto ip4 = IpCidrTable::parse_ipv4(req.remote_ip)) {
-                        region_idx = st->lookup_v4(*ip4);
+                try {
+                    const std::string_view ua = req.header("User-Agent").value_or("");
+                    const std::size_t region_idx = rt->traffic_regions ? rt->traffic_regions->lookup(req.remote_ip) : 0u;
+
+                    // 1. Feed subscriptions (/feed/rss.xml, /feed/atom.xml, /feed/feed.json, and aliases)
+                    if (auto feed_kind = server::classify_feed_path(req.path)) {
+                        auto client = server::classify_user_agent(ua);
+                        const std::string feed_path = (*feed_kind == "rss")
+                            ? "/feed/rss.xml"
+                            : ((*feed_kind == "atom") ? "/feed/atom.xml" : "/feed/feed.json");
+                        server::TrafficObservation obs{};
+                        obs.region_idx = region_idx;
+                        obs.path = feed_path;
+                        obs.domain = *feed_kind;
+                        obs.remote_ip = req.remote_ip;
+                        obs.channel = server::TrafficChannel::Feed;
+                        obs.device = server::TrafficDevice::Other;
+                        obs.browser = (client.browser == server::TrafficBrowser::Bot)
+                            ? server::TrafficBrowser::Bot
+                            : server::TrafficBrowser::FeedReader;
+                        obs.is_bot = true;
+                        obs.record_referrer = true;
+                        rt->traffic_agg->record_observation(obs);
+                        return;
                     }
-                }
-                st->runtime->traffic_agg->record_hit_indexed(region_idx);
+
+                    // 2. Canonical public HTML document views (automatically excludes /api, /admin, assets, 404 probes)
+                    auto norm_path = server::normalize_public_traffic_path(req.path);
+                    if (!norm_path) return;
+
+                    const auto client = server::classify_user_agent(ua);
+                    const std::string_view own_host = rt->capabilities.public_authority
+                        ? std::string_view(*rt->capabilities.public_authority)
+                        : std::string_view(req.host);
+                    const auto ref = server::classify_referrer(req.header("Referer").value_or(""), own_host);
+
+                    server::TrafficObservation obs{};
+                    obs.region_idx = region_idx;
+                    obs.path = *norm_path;
+                    obs.domain = ref.domain;
+                    obs.remote_ip = req.remote_ip;
+                    obs.channel = ref.channel;
+                    obs.device = client.device;
+                    obs.browser = client.browser;
+                    obs.is_bot = client.is_bot;
+                    obs.record_referrer = !client.is_bot; // Keep external referrer rankings focused on real visits (feeds tracked above)
+                    rt->traffic_agg->record_observation(obs);
+                } catch (...) {}
             };
         }
 

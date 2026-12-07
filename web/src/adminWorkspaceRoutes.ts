@@ -1,5 +1,6 @@
 export const adminWorkspacePages = [
   { section: 'site', name: 'admin-site', path: '/admin/site', label: 'admin.workspace.site' },
+  { section: 'analytics', name: 'admin-analytics', path: '/admin/analytics', label: 'admin.workspace.analytics' },
   { section: 'articles', name: 'admin-articles', path: '/admin/articles', label: 'admin.articles.articles' },
   { section: 'interaction', name: 'admin-interaction', path: '/admin/interaction', label: 'admin.workspace.interaction' },
   { section: 'shield', name: 'admin-shield', path: '/admin/shield', label: 'admin.workspace.shield' },
@@ -9,6 +10,7 @@ export const adminWorkspacePages = [
 
 export const adminWorkspaceNavLinks = [
   { path: '/admin/site', label: 'admin.workspace.site' },
+  { path: '/admin/analytics', label: 'admin.workspace.analytics' },
   { path: '/admin/articles', label: 'admin.articles.articles' },
   { path: '/admin/assets', label: 'nav.assets' },
   { path: '/admin/interaction', label: 'admin.workspace.interaction' },

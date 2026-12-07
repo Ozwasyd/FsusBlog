@@ -1943,8 +1943,213 @@ public:
         return out;
     }
 
+    struct IpV6Addr {
+        std::uint64_t hi = 0;
+        std::uint64_t lo = 0;
+        auto operator<=>(const IpV6Addr&) const noexcept = default;
+        bool operator==(const IpV6Addr&) const noexcept = default;
+    };
+
+    [[nodiscard]] static std::optional<IpV6Addr> parse_ipv6(std::string_view s) noexcept {
+        if (s.size() >= 2 && s.front() == '[' && s.back() == ']') {
+            s = s.substr(1, s.size() - 2);
+        }
+        if (const auto pct = s.find('%'); pct != std::string_view::npos) {
+            s = s.substr(0, pct);
+        }
+        if (s.empty() || s.find(':') == std::string_view::npos) return std::nullopt;
+
+        std::array<std::uint16_t, 8> head{};
+        std::array<std::uint16_t, 8> tail{};
+        std::size_t head_len = 0;
+        std::size_t tail_len = 0;
+        bool seen_double = false;
+
+        auto push_group = [&](std::uint16_t g) noexcept -> bool {
+            if (head_len + tail_len >= 8) return false;
+            if (!seen_double) head[head_len++] = g;
+            else tail[tail_len++] = g;
+            return true;
+        };
+
+        std::size_t pos = 0;
+        if (s.size() >= 2 && s[0] == ':' && s[1] == ':') {
+            seen_double = true;
+            pos = 2;
+            if (pos == s.size()) return IpV6Addr{0, 0};
+        } else if (s[0] == ':') {
+            return std::nullopt;
+        }
+
+        while (pos < s.size()) {
+            const std::size_t next_colon = s.find(':', pos);
+            const std::size_t tok_end = (next_colon == std::string_view::npos) ? s.size() : next_colon;
+            const std::string_view tok = s.substr(pos, tok_end - pos);
+            if (tok.empty()) return std::nullopt;
+
+            if (tok.find('.') != std::string_view::npos) {
+                if (next_colon != std::string_view::npos) return std::nullopt;
+                auto v4 = parse_ipv4(tok);
+                if (!v4) return std::nullopt;
+                if (!push_group(static_cast<std::uint16_t>((*v4 >> 16) & 0xFFFFu)) ||
+                    !push_group(static_cast<std::uint16_t>(*v4 & 0xFFFFu))) {
+                    return std::nullopt;
+                }
+                pos = tok_end;
+                break;
+            }
+
+            if (tok.size() > 4) return std::nullopt;
+            unsigned val = 0;
+            auto [p, ec] = std::from_chars(tok.data(), tok.data() + tok.size(), val, 16);
+            if (ec != std::errc{} || p != tok.data() + tok.size() || val > 0xFFFFu) return std::nullopt;
+            if (!push_group(static_cast<std::uint16_t>(val))) return std::nullopt;
+
+            if (next_colon == std::string_view::npos) {
+                pos = tok_end;
+                break;
+            }
+            if (next_colon + 1 >= s.size()) return std::nullopt; // trailing single ':'
+            if (s[next_colon + 1] == ':') {
+                if (seen_double) return std::nullopt;
+                seen_double = true;
+                pos = next_colon + 2;
+                if (pos < s.size() && s[pos] == ':') return std::nullopt; // ':::'
+            } else {
+                pos = next_colon + 1;
+            }
+        }
+
+        if (seen_double) {
+            if (head_len + tail_len >= 8) return std::nullopt;
+        } else {
+            if (head_len != 8) return std::nullopt;
+        }
+
+        std::array<std::uint16_t, 8> groups{};
+        for (std::size_t i = 0; i < head_len; ++i) groups[i] = head[i];
+        const std::size_t tail_start = 8 - tail_len;
+        for (std::size_t i = 0; i < tail_len; ++i) groups[tail_start + i] = tail[i];
+
+        IpV6Addr out{};
+        out.hi = (static_cast<std::uint64_t>(groups[0]) << 48) |
+                 (static_cast<std::uint64_t>(groups[1]) << 32) |
+                 (static_cast<std::uint64_t>(groups[2]) << 16) |
+                 static_cast<std::uint64_t>(groups[3]);
+        out.lo = (static_cast<std::uint64_t>(groups[4]) << 48) |
+                 (static_cast<std::uint64_t>(groups[5]) << 32) |
+                 (static_cast<std::uint64_t>(groups[6]) << 16) |
+                 static_cast<std::uint64_t>(groups[7]);
+        return out;
+    }
+
+    [[nodiscard]] static std::optional<std::uint32_t> extract_ipv4_mapped_v6(IpV6Addr ip) noexcept {
+        if (ip.hi == 0 && (ip.lo >> 32) == 0xFFFFULL) {
+            return static_cast<std::uint32_t>(ip.lo & 0xFFFFFFFFULL);
+        }
+        return std::nullopt;
+    }
+
+    [[nodiscard]] static std::optional<std::pair<IpV6Addr, IpV6Addr>> parse_cidr_v6(std::string_view cidr) noexcept {
+        const auto slash = cidr.find('/');
+        const std::string_view ip_part = (slash == std::string_view::npos) ? cidr : cidr.substr(0, slash);
+        int prefix = 128;
+        if (slash != std::string_view::npos) {
+            const auto psv = cidr.substr(slash + 1);
+            auto [p, ec] = std::from_chars(psv.data(), psv.data() + psv.size(), prefix);
+            if (ec != std::errc{} || p != psv.data() + psv.size() || prefix < 0 || prefix > 128) return std::nullopt;
+        }
+        auto ip = parse_ipv6(ip_part);
+        if (!ip) return std::nullopt;
+        IpV6Addr lo{}, hi{};
+        if (prefix == 0) {
+            lo = {0ULL, 0ULL};
+            hi = {~0ULL, ~0ULL};
+        } else if (prefix < 64) {
+            const std::uint64_t mask_hi = (~0ULL) << (64 - prefix);
+            lo = {ip->hi & mask_hi, 0ULL};
+            hi = {lo.hi | (~mask_hi), ~0ULL};
+        } else if (prefix == 64) {
+            lo = {ip->hi, 0ULL};
+            hi = {ip->hi, ~0ULL};
+        } else if (prefix < 128) {
+            const std::uint64_t mask_lo = (~0ULL) << (128 - prefix);
+            lo = {ip->hi, ip->lo & mask_lo};
+            hi = {ip->hi, lo.lo | (~mask_lo)};
+        } else {
+            lo = *ip;
+            hi = *ip;
+        }
+        return std::pair{lo, hi};
+    }
+
 private:
     std::vector<RangeV4> ranges_v4_;
+};
+
+// Privacy-preserving fixed-size HyperLogLog (p=12, m=4096 registers, 4 KiB, ~1.6% std error)
+// Used for cookieless, zero-PII daily/hourly unique visitor estimation with lossless multi-instance union merge.
+class HyperLogLog4096 {
+public:
+    static constexpr std::size_t kPrecision = 12;
+    static constexpr std::size_t kRegisters = 1u << kPrecision; // 4096 bytes
+
+    std::array<std::uint8_t, kRegisters> regs{};
+
+    void clear() noexcept { regs.fill(0); }
+
+    void add_hash(std::uint64_t h) noexcept {
+        const std::size_t idx = static_cast<std::size_t>(h >> (64 - kPrecision));
+        const std::uint64_t w = h << kPrecision;
+        const std::uint8_t rho = static_cast<std::uint8_t>(w == 0 ? (64 - kPrecision + 1) : (std::countl_zero(w) + 1));
+        if (rho > regs[idx]) regs[idx] = rho;
+    }
+
+    void merge(const HyperLogLog4096& other) noexcept {
+        for (std::size_t i = 0; i < kRegisters; ++i) {
+            if (other.regs[i] > regs[i]) regs[i] = other.regs[i];
+        }
+    }
+
+    void merge_bytes(std::span<const std::uint8_t> bytes) noexcept {
+        if (bytes.size() != kRegisters) return;
+        for (std::size_t i = 0; i < kRegisters; ++i) {
+            if (bytes[i] > regs[i]) regs[i] = bytes[i];
+        }
+    }
+
+    [[nodiscard]] bool empty() const noexcept {
+        for (std::uint8_t v : regs) {
+            if (v != 0) return false;
+        }
+        return true;
+    }
+
+    [[nodiscard]] static std::int64_t estimate_bytes(std::span<const std::uint8_t> bytes) noexcept {
+        if (bytes.size() != kRegisters) return 0;
+        constexpr double m = static_cast<double>(kRegisters);
+        constexpr double alpha_m = 0.7213 / (1.0 + 1.079 / m);
+        double sum = 0.0;
+        std::size_t zeros = 0;
+        for (std::uint8_t r : bytes) {
+            if (r == 0) {
+                ++zeros;
+                sum += 1.0;
+            } else {
+                sum += std::ldexp(1.0, -static_cast<int>(r));
+            }
+        }
+        if (zeros == kRegisters) return 0;
+        double est = alpha_m * m * m / sum;
+        if (est <= 2.5 * m && zeros > 0) {
+            est = m * std::log(m / static_cast<double>(zeros));
+        }
+        return static_cast<std::int64_t>(std::llround(std::max(0.0, est)));
+    }
+
+    [[nodiscard]] std::int64_t estimate() const noexcept {
+        return estimate_bytes(regs);
+    }
 };
 
 // Compact flat-array Aho-Corasick multi-pattern matcher (zero heap allocations during scan)

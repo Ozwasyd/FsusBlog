@@ -130,6 +130,48 @@ CREATE INDEX article_read_total_rank ON public.article_read_total (views DESC, a
 CREATE TABLE public.site_traffic_daily (
     day date NOT NULL CHECK (isfinite(day)),
     region text NOT NULL CHECK (region ~ '^([A-Z]{2}(-[A-Z0-9]{1,3})?|unknown)$'),
+    is_bot boolean NOT NULL DEFAULT false,
     views bigint NOT NULL CHECK (views > 0),
-    PRIMARY KEY (day, region)
+    PRIMARY KEY (day, region, is_bot)
+) WITH (fillfactor = 80);
+
+CREATE TABLE public.site_traffic_daily_summary (
+    day date NOT NULL CHECK (isfinite(day)),
+    is_bot boolean NOT NULL,
+    views bigint NOT NULL CHECK (views >= 0),
+    uv_hll bytea NOT NULL CHECK (octet_length(uv_hll) = 4096),
+    PRIMARY KEY (day, is_bot)
+) WITH (fillfactor = 80);
+
+CREATE TABLE public.site_traffic_hourly (
+    hour_utc timestamptz NOT NULL CHECK (isfinite(hour_utc)) CHECK (hour_utc = date_trunc('hour', hour_utc, 'UTC')),
+    is_bot boolean NOT NULL,
+    views bigint NOT NULL CHECK (views >= 0),
+    uv_hll bytea NOT NULL CHECK (octet_length(uv_hll) = 4096),
+    PRIMARY KEY (hour_utc, is_bot)
+) WITH (fillfactor = 80);
+
+CREATE TABLE public.site_traffic_path_daily (
+    day date NOT NULL CHECK (isfinite(day)),
+    path text NOT NULL CHECK (octet_length(path) BETWEEN 1 AND 128),
+    is_bot boolean NOT NULL,
+    views bigint NOT NULL CHECK (views > 0),
+    PRIMARY KEY (day, path, is_bot)
+) WITH (fillfactor = 80);
+
+CREATE TABLE public.site_traffic_referrer_daily (
+    day date NOT NULL CHECK (isfinite(day)),
+    channel smallint NOT NULL CHECK (channel BETWEEN 0 AND 3),
+    domain text NOT NULL CHECK (octet_length(domain) BETWEEN 1 AND 128),
+    views bigint NOT NULL CHECK (views > 0),
+    PRIMARY KEY (day, channel, domain)
+) WITH (fillfactor = 80);
+
+CREATE TABLE public.site_traffic_client_daily (
+    day date NOT NULL CHECK (isfinite(day)),
+    device smallint NOT NULL CHECK (device BETWEEN 0 AND 3),
+    browser smallint NOT NULL CHECK (browser BETWEEN 0 AND 6),
+    is_bot boolean NOT NULL,
+    views bigint NOT NULL CHECK (views > 0),
+    PRIMARY KEY (day, device, browser, is_bot)
 ) WITH (fillfactor = 80);
