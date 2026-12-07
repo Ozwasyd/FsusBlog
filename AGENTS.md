@@ -1,6 +1,6 @@
 # AGENTS.md: FsusBlogV3
 
-FsusBlogV3 is a zero-dependency, deployment-oriented content platform built on **pure C++23 Named Modules** (`import std;`, Clang 19/20 + `libc++`), **PostgreSQL 18** (native v3 wire engine), and a **Vue 3 / TypeScript** frontend (`web/`) consuming `@ozwasyd/fsusui@2.0.0`. It fuses FsusBlog V2 (`sql/01..04`) and FsusBlog V1-Fusion (`sql/05-v1-fusion.sql`) into three native binaries (`fsusblog-server`, `fsusblog-cli`, `fsusblog-plugin-worker`). Prefer Chinese in conversation with the user; keep all repository documentation, code identifiers, paths, and commands in English.
+FsusBlogV3 is a zero-dependency, deployment-oriented content platform built on **pure C++23 Named Modules** (`import std;`, Clang 19/20 + `libc++`), **PostgreSQL 18** (native v3 wire engine), and a **Vue 3 / TypeScript** frontend (`web/`) consuming `@ozwasyd/fsusui@2.0.1-preview.2`. It fuses FsusBlog V2 (`sql/01..04`) and FsusBlog V1-Fusion (`sql/05-v1-fusion.sql`) into three native binaries (`fsusblog-server`, `fsusblog-cli`, `fsusblog-plugin-worker`). Prefer Chinese in conversation with the user; keep all repository documentation, code identifiers, paths, and commands in English.
 
 ## Scope, Development Posture, and Git Workflow
 
