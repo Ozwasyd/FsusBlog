@@ -580,5 +580,93 @@ class MediaExportsAndGovernanceE2ETest(unittest.TestCase):
             self.assertEqual(s.req("POST", "/api/v2/media/upload.aeds?name=cold.png", diff_png, media_hdrs)[0], 409)
 
 
+    def test_08_admin_restores_preserve_media_and_history_for_later_rollback(self) -> None:
+        with isolated_stack(prefix="fsusv3_admin_restore_history_") as s:
+            key, _, auth = s.ensure_admin()
+            s.ensure_media_attached()
+            article = s.art_id
+            base = "/api/v2/admin/identity/articles"
+
+            def edit_revision() -> int:
+                return int(s.sql(f"SELECT revision FROM public.article WHERE id = {article}"))
+
+            def publication() -> tuple[int, int]:
+                coords = s.sql(f"SELECT revision || ':' || publication_id FROM public.article_publication WHERE article_id = {article}")
+                rev, pub = coords.split(":")
+                return int(rev), int(pub)
+
+            def step_up(route: str, frame_type: int, fields: bytes) -> None:
+                payload = encode_aeds(frame_type, fields)
+                path = base + route
+                st, _, _, raw = s.req("POST", path + "/step-up/begin.aeds", payload, auth)
+                self.assertEqual(st, 200)
+                state, _, challenge = decode_passkey_login_begin(raw)
+                assertion = key.make_assertion(state, challenge, discoverable=False)
+                st, _, _, raw = s.req("POST", path + "/step-up/complete.aeds", assertion, auth)
+                self.assertEqual(st, 200)
+                headers = {**auth, "X-Fsus-Mfa-Proof": decode_mfa_challenge_result_proof(raw)}
+                st, _, _, _ = s.req("POST", path + "/execute.aeds", payload, headers)
+                self.assertEqual(st, 200, route)
+
+            def path_to_media(pub: int) -> str:
+                digest = s.sql(f"SELECT encode(content_hash, 'hex') FROM public.article_publication_media "
+                               f"WHERE article_id = {article} AND publication_id = {pub}")
+                self.assertEqual(len(digest), 96)
+                return f"/public-media/{article}/{pub}/{digest}"
+
+            def assert_republished(predecessor: int, expected_bytes: bytes, *, rollback: bool = False) -> tuple[int, int]:
+                rev, pub = publication()
+                self.assertNotEqual(predecessor, pub)
+                # The existing rollback receipt stores the timestamp at millisecond precision.
+                expected_time = "date_trunc('milliseconds', ap.published_at)" if rollback else "ap.published_at"
+                history = s.sql(f"""
+                    SELECT h.supersedes_id || ':' || h.kind || ':' ||
+                           (h.happened_at = {expected_time})::int || ':' || (h.xmin = m.xmin)::int
+                    FROM public.article_publication_history h
+                    JOIN public.article_publication ap ON (ap.article_id, ap.revision, ap.publication_id) =
+                                                          (h.article_id, h.revision, h.publication_id)
+                    JOIN public.article_publication_media m ON (m.article_id, m.revision, m.publication_id) =
+                                                                 (h.article_id, h.revision, h.publication_id)
+                    WHERE h.article_id = {article} AND h.revision = {rev} AND h.publication_id = {pub}
+                """)
+                self.assertEqual(history, f"{predecessor}:replace:1:1")
+                st, _, _, body = s.req("GET", path_to_media(pub))
+                self.assertEqual((st, body), (200, expected_bytes))
+                return rev, pub
+
+            fields = (struct.pack("<iq", article, edit_revision()) + uuid.uuid4().bytes
+                      + aeds_text("Restorable media") + aeds_text("Restorable article with its attached image."))
+            self.assertEqual(s.req("POST", "/api/v2/authoring/publish.aeds", encode_aeds(32771, fields), auth)[0], 200)
+            source_rev, source_pub = publication()
+            old_media = path_to_media(source_pub)
+            st, _, _, pixels = s.req("GET", old_media)
+            self.assertEqual(st, 200)
+            self.assertGreater(len(pixels), 0)
+
+            self.assertEqual(s.req("POST", f"{base}/{article}/delete.aeds", headers=auth)[0], 200)
+            self.assertEqual(s.req("GET", old_media)[0], 404)
+            fields = (struct.pack("<iqqq", article, edit_revision(), source_rev, source_pub) + uuid.uuid4().bytes
+                      + aeds_text("Restore publication from trash"))
+            step_up("/trash/publication", 33065, fields)
+            live_rev, live_pub = assert_republished(source_pub, pixels)
+            self.assertEqual(s.req("GET", old_media)[0], 404)
+            restored_media = path_to_media(live_pub)
+
+            fields = (struct.pack("<iqqq", article, edit_revision(), live_pub, source_rev) + uuid.uuid4().bytes
+                      + aeds_text("Archive restored publication") + struct.pack("<i", 3))
+            step_up("/archive", 32999, fields)
+            self.assertEqual(s.req("GET", restored_media)[0], 404)
+            fields = (struct.pack("<iqqq", article, edit_revision(), live_pub, live_rev) + uuid.uuid4().bytes
+                      + aeds_text("Restore publication from archive") + struct.pack("<i", 2))
+            step_up("/archive", 32999, fields)
+            _, archived_pub = assert_republished(live_pub, pixels)
+            self.assertEqual(s.req("GET", restored_media)[0], 404)
+
+            fields = (struct.pack("<iqqq", article, edit_revision(), archived_pub, source_rev) + uuid.uuid4().bytes
+                      + aeds_text("Roll back a restored publication"))
+            step_up("/rollback", 32924, fields)
+            assert_republished(archived_pub, pixels, rollback=True)
+
+
 if __name__ == "__main__":
     unittest.main()
