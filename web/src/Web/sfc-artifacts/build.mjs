@@ -87,7 +87,7 @@ function virtualEntry(source) {
 async function bundle(spec, target) {
   const ssr = target === 'ssr'
   const standalone = spec[target]
-  const plugins = () => [vue({ isProduction: false, features: { componentIdGenerator: 'filepath-source' } }), vueJsx()]
+  const plugins = () => [vue({ isProduction: !ssr, features: { componentIdGenerator: 'filepath-source' } }), vueJsx()]
   const output = await build({
     root: webRoot,
     configFile: false,

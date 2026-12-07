@@ -4,8 +4,8 @@ import { computed, onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
 import { FsusAlert, FsusButton, FsusCheckbox, FsusFormItem, FsusInput } from '@ozwasyd/fsusui'
 import { ApiError } from '../../../Contracts/client'
-import { commentEligibility, submitPublicComment } from '../../../Contracts/comment-write'
-import { passkeyAvailable } from '../../../Contracts/passkey'
+import { commentEligibility } from '../../../Contracts/comment-eligibility'
+import { passkeyAvailable } from '../../../Contracts/passkey-availability'
 import type { PublicCommentEligibility } from '../../../Contracts/wire.generated'
 import { currentSession, identityEpoch } from '../session'
 
@@ -88,6 +88,7 @@ async function send() {
   result.value = ''
   const epoch = identityEpoch.value
   try {
+    const { submitPublicComment } = await import('../../../Contracts/comment-write')
     const receipt = await submitPublicComment(props.articleId, props.publication, eligibility.value.displayName,
       candidate.value.body, candidate.value.id, controller.signal, reply, eligibility.value.powExempt)
     if (controller.signal.aborted || identityEpoch.value !== epoch) return

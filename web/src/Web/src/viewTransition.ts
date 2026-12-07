@@ -1,4 +1,4 @@
-import { runViewTransition, type ViewTransitionRunOptions, type ViewTransitionRunResult } from '@ozwasyd/fsusui'
+import { runViewTransition, type ViewTransitionRunOptions, type ViewTransitionRunResult } from '@ozwasyd/fsusui/motion'
 
 let activeTransitions = 0
 

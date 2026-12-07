@@ -1,5 +1,7 @@
 import { createApp, h, nextTick, ref } from 'vue'
 import { createMemoryHistory, createRouter } from 'vue-router'
+import '@ozwasyd/fsusui/styles/forms.css'
+import '@ozwasyd/fsusui/styles/overlays.css'
 import { FsusConfigProvider } from '@ozwasyd/fsusui'
 import { en, zhCN } from '@ozwasyd/fsusui/locale'
 import ArticleComments from '../components/ArticleComments.vue'

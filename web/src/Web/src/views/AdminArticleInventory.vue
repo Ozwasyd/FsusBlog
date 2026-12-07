@@ -91,12 +91,14 @@ onScopeDispose(() => {
 
 onMounted(() => {
   if (props.active) void search(query.value.trash, 'initial')
-  for (const [available, read] of [
-    [restoreAvailable, readTrashRestoreAvailability],
-    [publicationAvailable, readTrashPublicationAvailability],
-    [purgeAvailable, readTrashPurgeAvailability],
-  ] as const) {
-    void read(signal).then(value => { if (!signal.aborted) available.value = value }).catch(sessionError)
+  if (props.trash) {
+    for (const [available, read] of [
+      [restoreAvailable, readTrashRestoreAvailability],
+      [publicationAvailable, readTrashPublicationAvailability],
+      [purgeAvailable, readTrashPurgeAvailability],
+    ] as const) {
+      void read(signal).then(value => { if (!signal.aborted) available.value = value }).catch(sessionError)
+    }
   }
 })
 

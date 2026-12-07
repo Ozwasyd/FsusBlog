@@ -4,7 +4,7 @@ import { computed, onMounted, onUnmounted, ref, type InputHTMLAttributes } from 
 import { RouterLink, useRoute, useRouter } from 'vue-router'
 import { FsusAlert, FsusButton, FsusCheckbox, FsusTransition, FsusInput } from '@ozwasyd/fsusui'
 import { WireLimits } from '../../../Contracts/wire.generated'
-import { passkeyAvailable } from '../../../Contracts/passkey'
+import { passkeyAvailable } from '../../../Contracts/passkey-availability'
 import { readerRegistrationAvailable } from '../../../Contracts/reader-registration'
 import { validMfaFactor } from '../../../Contracts/mfa'
 import { siteRefreshAvailable } from '../../../Contracts/site-refresh'

@@ -1,6 +1,6 @@
 import { api } from '../../Contracts/client'
 import { fetchPublicArticleMedia, type PublicArticleImage } from '../../Contracts/published-media'
-import { taxonomyArticles, taxonomyMetadata, type TaxonomyKind, type TaxonomyMetadata } from '../../Contracts/taxonomy-client'
+import type { TaxonomyKind, TaxonomyMetadata } from '../../Contracts/taxonomy-client'
 import { isSitePageSlug, preloadSitePage } from './sitePageEntry'
 
 type ListingScope = 'home' | 'archive'
@@ -79,10 +79,11 @@ async function fetchPublicRoute(
     } else if ((route.name === 'category' || route.name === 'tag') && pageNumber(route.query.page) === 1 && !route.query.cursor) {
       const id = Number(route.params.id)
       const kind = route.name
-      const request = Promise.all([
-        taxonomyMetadata(kind, id, signal),
-        taxonomyArticles(kind, id, 1, 10, signal),
-      ]).then(([metadata, result]) => ({ metadata, result }))
+      const request = import('../../Contracts/taxonomy-client').then(({ taxonomyArticles, taxonomyMetadata }) =>
+        Promise.all([
+          taxonomyMetadata(kind, id, signal),
+          taxonomyArticles(kind, id, 1, 10, signal),
+        ]).then(([metadata, result]) => ({ metadata, result })))
       const value = lifetime ? request : preloadedValue(request, signal)
       taxonomy = { kind, id, page: 1, value, lifetime }
       await value

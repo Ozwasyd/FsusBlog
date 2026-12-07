@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { t, type MessageKey } from '../siteLocale'
+import { siteLocale, t, type MessageKey } from '../siteLocale'
 import { computed, onMounted, onScopeDispose, ref, shallowRef, useId, watch } from 'vue'
 import type { CanvasGeometry, CanvasGraphEdge, CanvasNode, CanvasViewport } from '../../../Contracts/canvas-graph'
 import {
@@ -138,12 +138,28 @@ const visibleEdges = computed(() => {
   })
 })
 
+const descriptionsById = computed(() => {
+  void siteLocale.value
+  const map = new Map<string, string>()
+  for (const node of props.nodes) {
+    if (node.kind === 'plain-text-note') {
+      map.set(node.id, node.text.slice(0, 240))
+    } else if (node.kind === 'group-frame') {
+      map.set(node.id, node.text)
+    } else {
+      const destination = node.kind === 'article-reference'
+        ? t('author.canvasBoard.article', { article: node.articleId })
+        : t('author.canvasBoard.anchor', { article: node.articleId, anchor: node.anchor })
+      map.set(node.id, node.pinnedRevision === null
+        ? destination
+        : t('author.canvasBoard.revision', { destination, revision: node.pinnedRevision.toString() }))
+    }
+  }
+  return map
+})
+
 function description(node: CanvasNode): string {
-  if (node.kind === 'plain-text-note') return node.text.slice(0, 240)
-  if (node.kind === 'group-frame') return node.text
-  const destination = node.kind === 'article-reference' ? t('author.canvasBoard.article', { article: node.articleId })
-    : t('author.canvasBoard.anchor', { article: node.articleId, anchor: node.anchor })
-  return node.pinnedRevision === null ? destination : t('author.canvasBoard.revision', { destination, revision: node.pinnedRevision.toString() })
+  return descriptionsById.value.get(node.id) ?? ''
 }
 
 function begin(event: PointerEvent, node?: CanvasNode) {

@@ -30,15 +30,21 @@ const idlePowWorkers: IdlePowWorker[] = [];
 const seededSha384Workers = new WeakSet<Worker>();
 const seededSha256Workers = new WeakSet<Worker>();
 
-async function loadSharedPowWasmModule(algorithm: 'sha384' | 'sha256'): Promise<WebAssembly.Module | undefined> {
+async function loadSharedSha384WasmModule(): Promise<WebAssembly.Module | undefined> {
   if (typeof WebAssembly === 'undefined') return undefined;
   try {
-    if (algorithm === 'sha256') {
-      const { getWasmAccelModule } = await import('./wasm-accel.ts');
-      return (await getWasmAccelModule()) ?? undefined;
-    }
     const { getPqWasmModule } = await import('./pq-crypto.generated.ts');
     return await getPqWasmModule();
+  } catch {
+    return undefined;
+  }
+}
+
+async function loadSharedSha256WasmModule(): Promise<WebAssembly.Module | undefined> {
+  if (typeof WebAssembly === 'undefined') return undefined;
+  try {
+    const { getWasmAccelModule } = await import('./wasm-accel.ts');
+    return (await getWasmAccelModule()) ?? undefined;
   } catch {
     return undefined;
   }
@@ -78,17 +84,19 @@ function powWorkerConcurrency(difficulty: number, maxNonces?: number): number {
   return Math.min(Math.max(1, hw - 1), MAX_IDLE_POW_WORKERS, maxByBudget);
 }
 
-export async function solvePowInWorker(
+async function solvePowWithLoader(
   task: PowWorkerTask,
+  algorithm: 'sha384' | 'sha256',
+  loadModule: () => Promise<WebAssembly.Module | undefined>,
   timeoutMs: number,
   signal?: AbortSignal,
 ): Promise<string> {
   signal?.throwIfAborted();
   const count = powWorkerConcurrency(task.difficulty, task.maxNonces);
-  const algorithm = task.algorithm ?? 'sha384';
   const seededSet = algorithm === 'sha256' ? seededSha256Workers : seededSha384Workers;
-  // Compile Wasm ONCE and structured-clone the compiled WebAssembly.Module to unseeded workers (eliminates N-way recompile!)
-  const sharedModule = count > 1 ? await loadSharedPowWasmModule(algorithm) : undefined;
+  // Always compile Wasm ONCE on caller side and structured-clone the compiled WebAssembly.Module
+  // to unseeded workers (keeps pow.worker.ts ~3 KB with zero duplicated embedded Wasm bytes!).
+  const sharedModule = await loadModule();
   signal?.throwIfAborted();
   return new Promise((resolve, reject) => {
     const workers: Worker[] = [];
@@ -148,10 +156,10 @@ export async function solvePowInWorker(
         const attachModule = sharedModule !== undefined && !seededSet.has(worker);
         if (attachModule) seededSet.add(worker);
         const msg = count === 1
-          ? (attachModule ? { ...task, wasmModule: sharedModule } : task)
+          ? (attachModule ? { ...task, algorithm, wasmModule: sharedModule } : { ...task, algorithm })
           : (attachModule
-            ? { ...task, startNonce: idx * POW_WORKER_CHUNK, stride, wasmModule: sharedModule }
-            : { ...task, startNonce: idx * POW_WORKER_CHUNK, stride });
+            ? { ...task, algorithm, startNonce: idx * POW_WORKER_CHUNK, stride, wasmModule: sharedModule }
+            : { ...task, algorithm, startNonce: idx * POW_WORKER_CHUNK, stride });
         worker.postMessage(msg);
       } catch (error) {
         finish(null, -1, error);
@@ -161,11 +169,34 @@ export async function solvePowInWorker(
   });
 }
 
+export function solveSha384PowInWorker(
+  task: PowWorkerTask,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<string> {
+  return solvePowWithLoader(task, 'sha384', loadSharedSha384WasmModule, timeoutMs, signal);
+}
+
+export function solvePowInWorker(
+  task: PowWorkerTask,
+  timeoutMs: number,
+  signal?: AbortSignal,
+): Promise<string> {
+  const algorithm = task.algorithm ?? 'sha384';
+  return solvePowWithLoader(
+    task,
+    algorithm,
+    algorithm === 'sha256' ? loadSharedSha256WasmModule : loadSharedSha384WasmModule,
+    timeoutMs,
+    signal,
+  );
+}
+
 export function solveScopedPow(challenge: PowChallenge, clientNonce: string, signal: AbortSignal): Promise<string> {
   if (!/^[A-Fa-f0-9]{32}$/.test(challenge.salt) || !/^[A-Za-z0-9_-]{64}$/.test(challenge.signature) ||
       !/^[A-Fa-f0-9]{32}$/.test(clientNonce) || challenge.difficulty !== WireLimits.PowChallengeDifficulty)
     throw new ProtocolError('Unsupported security challenge');
-  return solvePowInWorker(
+  return solveSha384PowInWorker(
     { salt: challenge.salt, difficulty: challenge.difficulty, clientNonce, algorithm: 'sha384' },
     WireLimits.PowWorkerMilliseconds,
     signal,

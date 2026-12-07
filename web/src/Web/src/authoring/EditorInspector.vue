@@ -22,6 +22,7 @@ const emit = defineEmits<{ 'update:opened': [value: boolean] }>()
 const compactQuery = '(max-width: 1023px)'
 const host = ref<InspectorHost>('pane')
 const expanded = ref(false)
+const hasOpened = ref(false)
 const drawerOpened = ref(false)
 const inspectorId = useId()
 const titleId = `${inspectorId}-title`
@@ -81,6 +82,7 @@ function renderHost() {
 
 function open(requested = false) {
   if (expanded.value) return
+  hasOpened.value = true
   current = focus.open(host.value, requested ? launcherElement() : null)
   expanded.value = true
   renderHost()
@@ -170,8 +172,8 @@ onBeforeUnmount(() => {
     <div :id="inspectorId" :ref="drawer.mount" class="inspector-drawer-content" />
   </FsusDrawer>
   <div ref="parking" hidden />
-  <!-- A single slot tree moves into the live host when that host's body mounts. -->
-  <Teleport v-if="contentTarget" :to="contentTarget">
+  <!-- Defer mounting the inspector slot tree until the inspector is opened once; then preserve state across toggles/rehosts. -->
+  <Teleport v-if="hasOpened && contentTarget" :to="contentTarget">
     <div class="inspector-content"><slot :ready="expanded && (host === 'pane' || drawerOpened)" /></div>
   </Teleport>
 </template>

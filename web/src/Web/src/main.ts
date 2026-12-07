@@ -14,7 +14,6 @@ import { installRouteTransitions } from './routeTransition'
 import { siteTitle } from './siteBrand'
 import { preloadWorkspaceLocale, siteLocale, t, type MessageKey } from './siteLocale'
 import { captureInitialSitePage, isSitePageSlug, sitePages } from './sitePageEntry'
-import { installV3RumTelemetry } from './v3RumTelemetry'
 
 const publicListing = () => import('./views/PublicListing.vue')
 const editor = () => import('./views/Write.vue')
@@ -140,10 +139,13 @@ if (import.meta.env.DEV) {
 const app = createApp(App)
 app.use(router)
 await router.isReady()
-installV3RumTelemetry(router)
 captureInitialSitePage(router.currentRoute.value.name)
 if (router.currentRoute.value.name === 'article') {
   await initialPublicEntry
   captureInitialArticleBody(router.currentRoute.value.params.id)
 }
 app.mount('#app')
+// Defer buffered Web Vitals RUM setup post-mount so v3-transport stays out of the critical landing waterfall.
+queueMicrotask(() => {
+  void import('./v3RumTelemetry').then(module => module.installV3RumTelemetry(router)).catch(() => {})
+})

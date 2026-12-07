@@ -53,7 +53,8 @@ VOID = 0x40
 # Memory layout constants
 CRC_TABLE_ADDR = 0x0000
 SHA256_K_ADDR = 0x1000
-SHA256_W_ADDR = 0x1100
+SHA256_PRE4_ADDR = 0x1100      # 8 * 16 B = 128 B (Shared post-skip_rounds intra-block midstate)
+SHA256_BASE4_ADDR = 0x1180     # 8 * 16 B = 128 B (Shared base H[0..7] for 1-block/block-0 accumulate)
 POW_PREFIX_ADDR = 0x1200
 POW_SUFFIX_ADDR = 0x1280
 SHA256_BLK_ADDR = 0x1300
@@ -839,15 +840,97 @@ def build_fn_sha256_compress_x4() -> WasmFunc:
     return f
 
 
+def build_fn_sha256_precompute_intra() -> WasmFunc:
+    """Scalar intra-block midstate precomputer fn(blk_ptr: i32, skip_rounds: i32) -> void.
+
+    Reads base state H[0..7] from SHA256_H_ADDR, splats it into SHA256_BASE4_ADDR[0..7],
+    executes the first `skip_rounds` (0, 4, 8, or 12) invariant rounds over blk_ptr, and
+    stores the splatted rotated state into SHA256_PRE4_ADDR[0..7] aligned to the symbolic
+    rotation of sha256_compress_x8 at round `skip_rounds`.
+    """
+    f = WasmFunc([I32, I32], [])
+    blk_ptr, skip_rounds = 0, 1
+    a, b, c, d, e, fl, g, h = [f.alloc_local(I32) for _ in range(8)]
+    r = f.alloc_local(I32)
+    w = f.alloc_local(I32)
+    t1 = f.alloc_local(I32)
+    t2 = f.alloc_local(I32)
+    tmp = f.alloc_local(I32)
+
+    for idx, loc in enumerate([a, b, c, d, e, fl, g, h]):
+        f.i32_const(SHA256_H_ADDR + idx * 4)
+        f.i32_load(0, align=2)
+        f.set(loc)
+        f.i32_const(SHA256_BASE4_ADDR + idx * 16)
+        f.get(loc); f.i32x4_splat()
+        f.v128_store(0, align=4)
+
+    f.i32_const(0); f.set(r)
+    f.block()
+    f.loop()
+    f.get(r); f.get(skip_rounds); f.i32_ge_u(); f.br_if(1)
+    # w = bswap32(load32(blk_ptr + r * 4))
+    f.get(blk_ptr); f.get(r); f.i32_const(2); f.i32_shl(); f.i32_add()
+    f.i32_load(0, align=0); f.tee(tmp)
+    f.i32_const(8); f.i32_rotr(); f.i32_const(0xFF00FF00); f.i32_and()
+    f.get(tmp); f.i32_const(8); f.i32_rotl(); f.i32_const(0x00FF00FF); f.i32_and()
+    f.i32_or(); f.set(w)
+    # t1 = h + S1(e) + Ch(e, fl, g) + K[r] + w
+    f.get(h)
+    f.get(e); f.i32_const(6); f.i32_rotr()
+    f.get(e); f.i32_const(11); f.i32_rotr(); f.i32_xor()
+    f.get(e); f.i32_const(25); f.i32_rotr(); f.i32_xor()
+    f.i32_add()
+    f.get(g); f.get(e); f.get(fl); f.get(g); f.i32_xor(); f.i32_and(); f.i32_xor()
+    f.i32_add()
+    f.get(r); f.i32_const(2); f.i32_shl(); f.i32_load(SHA256_K_ADDR, align=2)
+    f.i32_add()
+    f.get(w); f.i32_add(); f.set(t1)
+    # t2 = S0(a) + Maj(a, b, c)
+    f.get(a); f.i32_const(2); f.i32_rotr()
+    f.get(a); f.i32_const(13); f.i32_rotr(); f.i32_xor()
+    f.get(a); f.i32_const(22); f.i32_rotr(); f.i32_xor()
+    f.get(a); f.get(b); f.i32_and()
+    f.get(c); f.get(a); f.get(b); f.i32_or(); f.i32_and()
+    f.i32_or(); f.i32_add(); f.set(t2)
+    # Rotate scalar working variables
+    f.get(g); f.set(h)
+    f.get(fl); f.set(g)
+    f.get(e); f.set(fl)
+    f.get(d); f.get(t1); f.i32_add(); f.set(e)
+    f.get(c); f.set(d)
+    f.get(b); f.set(c)
+    f.get(a); f.set(b)
+    f.get(t1); f.get(t2); f.i32_add(); f.set(a)
+    f.get(r); f.i32_const(1); f.i32_add(); f.set(r)
+    f.br(0)
+    f.end()
+    f.end()
+
+    f.get(skip_rounds); f.i32_const(4); f.i32_and()
+    f.if_()
+    for idx, loc in enumerate([e, fl, g, h, a, b, c, d]):
+        f.i32_const(SHA256_PRE4_ADDR + idx * 16)
+        f.get(loc); f.i32x4_splat()
+        f.v128_store(0, align=4)
+    f.else_()
+    for idx, loc in enumerate([a, b, c, d, e, fl, g, h]):
+        f.i32_const(SHA256_PRE4_ADDR + idx * 16)
+        f.get(loc); f.i32x4_splat()
+        f.v128_store(0, align=4)
+    f.end()
+    return f
+
+
 def build_fn_sha256_compress_x8() -> WasmFunc:
     """Interleaved 8-way (2x v128 i32x4) Wasm SIMD128 FIPS 180-4 SHA-256 compression.
 
-    Compresses two independent 4-lane chains (Chain A at wa_ptr/SHA256_H4_ADDR and Chain B at
-    wb_ptr/SHA256_H4B_ADDR) in lockstep, sharing every K[r] splat load and saturating multi-pipe
-    SIMD execution units across the serial e -> t1 -> e SHA-256 dependency chain.
+    fn(wa_ptr, wb_ptr, shared_init, skip_rounds, h0_only) -> void.
+    Supports intra-block midstate skipping (skip_rounds in {0, 4, 8, 12}), shared-base
+    zero-setup loading from SHA256_PRE4_ADDR/SHA256_BASE4_ADDR, and h0_only dead H[1..7] pruning.
     """
-    f = WasmFunc([I32, I32], [])
-    wa_ptr, wb_ptr = 0, 1
+    f = WasmFunc([I32, I32, I32, I32, I32], [])
+    wa_ptr, wb_ptr, shared_init, skip_rounds, h0_only = 0, 1, 2, 3, 4
     wa = [f.alloc_local(V128) for _ in range(16)]
     wb = [f.alloc_local(V128) for _ in range(16)]
     stA = [f.alloc_local(V128) for _ in range(8)]
@@ -868,9 +951,16 @@ def build_fn_sha256_compress_x8() -> WasmFunc:
         f.get(wa_ptr); f.v128_load(idx * 16, align=4); f.set(wa[idx])
         f.get(wb_ptr); f.v128_load(idx * 16, align=4); f.set(wb[idx])
 
+    f.get(shared_init)
+    f.if_()
+    for idx in range(8):
+        f.i32_const(SHA256_PRE4_ADDR + idx * 16); f.v128_load(0, align=4)
+        f.tee(stA[idx]); f.set(stB[idx])
+    f.else_()
     for idx in range(8):
         f.i32_const(SHA256_H4_ADDR + idx * 16); f.v128_load(0, align=4); f.set(stA[idx])
         f.i32_const(SHA256_H4B_ADDR + idx * 16); f.v128_load(0, align=4); f.set(stB[idx])
+    f.end()
 
     def emit_round_pair(
         a0, b0, c0, d0, e0, f0, g0, h0, w0,
@@ -934,14 +1024,20 @@ def build_fn_sha256_compress_x8() -> WasmFunc:
 
     a0, b0, c0, d0, e0, f0, g0, h0 = stA
     a1, b1, c1, d1, e1, f1, g1, h1 = stB
-    for r in range(16):
-        emit_round_pair(
-            a0, b0, c0, d0, e0, f0, g0, h0, wa[r],
-            a1, b1, c1, d1, e1, f1, g1, h1, wb[r],
-            lambda r=r: (f.i32_const(0), f.v128_load32_splat(SHA256_K_ADDR + r * 4, align=2)),
-        )
-        a0, b0, c0, d0, e0, f0, g0, h0 = h0, a0, b0, c0, d0, e0, f0, g0
-        a1, b1, c1, d1, e1, f1, g1, h1 = h1, a1, b1, c1, d1, e1, f1, g1
+    for group_start in (0, 4, 8, 12):
+        if group_start < 12:
+            f.get(skip_rounds); f.i32_const(group_start); f.i32_le_u()
+            f.if_()
+        for r in range(group_start, group_start + 4):
+            emit_round_pair(
+                a0, b0, c0, d0, e0, f0, g0, h0, wa[r],
+                a1, b1, c1, d1, e1, f1, g1, h1, wb[r],
+                lambda r=r: (f.i32_const(0), f.v128_load32_splat(SHA256_K_ADDR + r * 4, align=2)),
+            )
+            a0, b0, c0, d0, e0, f0, g0, h0 = h0, a0, b0, c0, d0, e0, f0, g0
+            a1, b1, c1, d1, e1, f1, g1, h1 = h1, a1, b1, c1, d1, e1, f1, g1
+        if group_start < 12:
+            f.end()
 
     f.i32_const(SHA256_K_ADDR + 64); f.set(k_ptr)
     f.loop()
@@ -961,14 +1057,36 @@ def build_fn_sha256_compress_x8() -> WasmFunc:
     f.br_if(0)
     f.end()
 
-    for idx, loc in enumerate([a0, b0, c0, d0, e0, f0, g0, h0]):
+    # Accumulate H[0] (always needed) and H[1..7] (skipped when h0_only != 0!)
+    f.get(shared_init)
+    f.if_()
+    f.i32_const(SHA256_BASE4_ADDR); f.v128_load(0, align=4); f.set(kv)
+    f.i32_const(SHA256_H4_ADDR); f.get(kv); f.get(a0); f.i32x4_add(); f.v128_store(0, align=4)
+    f.i32_const(SHA256_H4B_ADDR); f.get(kv); f.get(a1); f.i32x4_add(); f.v128_store(0, align=4)
+    f.get(h0_only); f.i32_eqz()
+    f.if_()
+    for idx, (loc0, loc1) in enumerate(zip([b0, c0, d0, e0, f0, g0, h0], [b1, c1, d1, e1, f1, g1, h1]), start=1):
+        f.i32_const(SHA256_BASE4_ADDR + idx * 16); f.v128_load(0, align=4); f.set(kv)
+        f.i32_const(SHA256_H4_ADDR + idx * 16); f.get(kv); f.get(loc0); f.i32x4_add(); f.v128_store(0, align=4)
+        f.i32_const(SHA256_H4B_ADDR + idx * 16); f.get(kv); f.get(loc1); f.i32x4_add(); f.v128_store(0, align=4)
+    f.end()
+    f.else_()
+    f.i32_const(SHA256_H4_ADDR); f.i32_const(SHA256_H4_ADDR); f.v128_load(0, align=4)
+    f.get(a0); f.i32x4_add(); f.v128_store(0, align=4)
+    f.i32_const(SHA256_H4B_ADDR); f.i32_const(SHA256_H4B_ADDR); f.v128_load(0, align=4)
+    f.get(a1); f.i32x4_add(); f.v128_store(0, align=4)
+    f.get(h0_only); f.i32_eqz()
+    f.if_()
+    for idx, loc in enumerate([b0, c0, d0, e0, f0, g0, h0], start=1):
         addr = SHA256_H4_ADDR + idx * 16
         f.i32_const(addr); f.i32_const(addr); f.v128_load(0, align=4)
         f.get(loc); f.i32x4_add(); f.v128_store(0, align=4)
-    for idx, loc in enumerate([a1, b1, c1, d1, e1, f1, g1, h1]):
+    for idx, loc in enumerate([b1, c1, d1, e1, f1, g1, h1], start=1):
         addr = SHA256_H4B_ADDR + idx * 16
         f.i32_const(addr); f.i32_const(addr); f.v128_load(0, align=4)
         f.get(loc); f.i32x4_add(); f.v128_store(0, align=4)
+    f.end()
+    f.end()
 
     return f
 
@@ -1215,6 +1333,7 @@ def build_fn_sha256_pow_batch(
     compress_x4_idx: int,
     compress_x8_idx: int,
     check_one_idx: int,
+    precompute_intra_idx: int,
 ) -> WasmFunc:
     """fn(prefix_len, suffix_len, start_nonce, count, difficulty) -> i32 (-1 if none found).
 
@@ -1250,6 +1369,8 @@ def build_fn_sha256_pow_batch(
     tmp = f.alloc_local(I32)
     lane_base = f.alloc_local(I32)
     is_le31 = f.alloc_local(I32)
+    is_le32 = f.alloc_local(I32)
+    skip_r = f.alloc_local(I32)
     units = f.alloc_local(I32)
     carry = f.alloc_local(I32)
 
@@ -1335,6 +1456,7 @@ def build_fn_sha256_pow_batch(
 
     # Precompute SIMD difficulty screen vectors
     f.i32_const(0); f.i32x4_splat(); f.set(zero_v)
+    f.get(difficulty); f.i32_const(32); f.i32_le_u(); f.set(is_le32)
     f.get(difficulty); f.i32_const(31); f.i32_le_u(); f.tee(is_le31)
     f.if_()
     f.i32_const(1)
@@ -1519,20 +1641,21 @@ def build_fn_sha256_pow_batch(
     def emit_run_compress_x8_and_screen() -> None:
         f.get(has_midstate)
         f.if_()
-        for idx in range(8):
-            f.i32_const(SHA256_H4_ADDR + idx * 16); f.get(mid_v[idx]); f.v128_store(0, align=4)
-            f.i32_const(SHA256_H4B_ADDR + idx * 16); f.get(mid_v[idx]); f.v128_store(0, align=4)
         f.i32_const(SHA256_W4_BLK1_ADDR); f.i32_const(SHA256_W4B_BLK1_ADDR)
+        f.i32_const(1); f.get(skip_r); f.get(is_le32)
         f.call(compress_x8_idx)
         f.else_()
-        for idx in range(8):
-            f.i32_const(SHA256_H4_ADDR + idx * 16); f.get(iv_v[idx]); f.v128_store(0, align=4)
-            f.i32_const(SHA256_H4B_ADDR + idx * 16); f.get(iv_v[idx]); f.v128_store(0, align=4)
-        f.i32_const(SHA256_W4_BLK0_ADDR); f.i32_const(SHA256_W4B_BLK0_ADDR)
-        f.call(compress_x8_idx)
         f.get(padded_len); f.i32_const(128); f.i32_eq()
         f.if_()
+        f.i32_const(SHA256_W4_BLK0_ADDR); f.i32_const(SHA256_W4B_BLK0_ADDR)
+        f.i32_const(1); f.get(skip_r); f.i32_const(0)
+        f.call(compress_x8_idx)
         f.i32_const(SHA256_W4_BLK1_ADDR); f.i32_const(SHA256_W4B_BLK1_ADDR)
+        f.i32_const(0); f.i32_const(0); f.get(is_le32)
+        f.call(compress_x8_idx)
+        f.else_()
+        f.i32_const(SHA256_W4_BLK0_ADDR); f.i32_const(SHA256_W4B_BLK0_ADDR)
+        f.i32_const(1); f.get(skip_r); f.get(is_le32)
         f.call(compress_x8_idx)
         f.end()
         f.end()
@@ -1585,6 +1708,28 @@ def build_fn_sha256_pow_batch(
     # 8-way (2x v128) decade-paired fast path: 40 nonces per 5 compress_x8 calls (100% SIMD utilization!)
     f.get(seg_end); f.get(nonce); f.i32_sub(); f.i32_const(49); f.i32_ge_u()
     f.if_()
+    # Precompute intra-block midstate across invariant prefix words ONCE for this segment!
+    f.get(has_midstate)
+    f.if_()
+    for idx in range(8):
+        f.i32_const(SHA256_H_ADDR + idx * 4); f.get(mid[idx]); f.i32_store(0, align=2)
+    f.get(w_start); f.i32_const(16); f.i32_sub(); f.i32_const(-4); f.i32_and(); f.tee(skip_r)
+    f.i32_const(12); f.i32_gt_u()
+    f.if_()
+    f.i32_const(12); f.set(skip_r)
+    f.end()
+    f.i32_const(SHA256_BLK_ADDR + 64); f.get(skip_r)
+    f.call(precompute_intra_idx)
+    f.else_()
+    emit_sha256_init_iv(f)
+    f.get(w_start); f.i32_const(-4); f.i32_and(); f.tee(skip_r)
+    f.i32_const(12); f.i32_gt_u()
+    f.if_()
+    f.i32_const(12); f.set(skip_r)
+    f.end()
+    f.i32_const(SHA256_BLK_ADDR); f.get(skip_r)
+    f.call(precompute_intra_idx)
+    f.end()
     # Align nonce to multiple of 10 (at most 9 scalar checks once per power-of-10 segment)
     f.block()
     f.loop()
@@ -2779,13 +2924,14 @@ def assemble_wasm_module() -> bytes:
     #  10: sha256_compress_x4 (internal, Wasm SIMD128 4-way)
     #  11: sha256_compress_x8 (internal, Wasm SIMD128 8-way 2x v128 interleaved)
     #  12: sha256_pow_check_one (internal, scalar single-nonce verifier)
+    #  13: sha256_precompute_intra (internal, scalar intra-block midstate precomputer)
     funcs: list[tuple[str | None, WasmFunc]] = [
         (None, build_fn_sha256_compress()),
         ("crc16_modbus", build_fn_crc16_modbus()),
         ("fnv1a_64", build_fn_fnv1a_64()),
         ("murmur3_32", build_fn_murmur3_32()),
         ("sha256_once", build_fn_sha256_once(0)),
-        ("sha256_pow_batch", build_fn_sha256_pow_batch(0, 10, 11, 12)),
+        ("sha256_pow_batch", build_fn_sha256_pow_batch(0, 10, 11, 12, 13)),
         (None, build_fn_fspk_bsearch_u32()),
         ("fspk_score_page", build_fn_fspk_score_page(6)),
         ("fspk_extract_postings", build_fn_fspk_extract_postings(6)),
@@ -2793,6 +2939,7 @@ def assemble_wasm_module() -> bytes:
         (None, build_fn_sha256_compress_x4()),
         (None, build_fn_sha256_compress_x8()),
         (None, build_fn_sha256_pow_check_one(0)),
+        (None, build_fn_sha256_precompute_intra()),
     ]
 
     # Deduplicate function signatures

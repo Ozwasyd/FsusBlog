@@ -96,7 +96,7 @@ export function hashTerm64(term: string): bigint {
 }
 
 function hashBytes64(bytes: Uint8Array): bigint {
-  if (bytes.length >= 6) {
+  if (bytes.length >= 64) {
     const wasm = fnv1a64Wasm(bytes);
     if (wasm !== null) return wasm;
   }

@@ -1333,3 +1333,60 @@ test('Phase 49: Wasm module sharing, zero-alloc validateCorpusPage parity, and z
   assert.equal(validDraftBody('Has\0Null'), false)
   assert.equal(validDraftBody('x'.repeat(200_001)), false)
 })
+
+test('Phase 53: SHA-256 PoW intra-block skip_rounds={0,4,8,12}, h0_only pruning, and zero-alloc validateCorpusPage bounds', async () => {
+  await initWasmAccel()
+  assert.equal(isWasmAccelReady(), true)
+  const enc = new TextEncoder()
+
+  // Test SHA-256 intra-block midstate across skip_rounds = 0 (<16B), 4 (16..31B),
+  // 8 (32..47B), 12 (48..63B), and multi-block prefixes (65B, 81B, 97B) against Node OpenSSL.
+  const cases: ReadonlyArray<{ prefix: Uint8Array; suffix: Uint8Array; start: number; count: number; diff: number; label: string }> = [
+    { prefix: enc.encode('p0:'), suffix: enc.encode(':s'), start: 0, count: 128, diff: 4, label: 'skip0-3B' },
+    { prefix: enc.encode('a'.repeat(17)), suffix: enc.encode(':s'), start: 5, count: 128, diff: 4, label: 'skip4-17B' },
+    { prefix: enc.encode('b'.repeat(33)), suffix: enc.encode(':s'), start: 94, count: 128, diff: 4, label: 'skip8-33B-len-cross' },
+    { prefix: enc.encode('y'.repeat(48)), suffix: enc.encode(':s'), start: 0, count: 128, diff: 4, label: 'skip12-48B-1blk' },
+    { prefix: enc.encode('c'.repeat(49)), suffix: enc.encode(':s'), start: 995, count: 128, diff: 4, label: 'skip12-49B-2blk' },
+    { prefix: enc.encode('d'.repeat(65)), suffix: enc.encode(':s'), start: 12, count: 128, diff: 4, label: 'blk0+skip0-65B' },
+    { prefix: enc.encode('e'.repeat(81)), suffix: enc.encode(':s'), start: 96, count: 128, diff: 4, label: 'blk0+skip4-81B' },
+    { prefix: enc.encode('f'.repeat(97)), suffix: enc.encode(':s'), start: 996, count: 128, diff: 4, label: 'blk0+skip8-97B' },
+    { prefix: enc.encode('g'.repeat(107)), suffix: enc.encode(':s'), start: 3, count: 128, diff: 4, label: 'blk0+skip8-109B-max' },
+  ]
+  for (const tc of cases) {
+    let expected = -1
+    for (let n = tc.start; n < tc.start + tc.count; n++) {
+      const h = crypto.createHash('sha256').update(tc.prefix).update(String(n)).update(tc.suffix).digest()
+      if ((h[0] >>> (8 - tc.diff)) === 0) {
+        expected = n
+        break
+      }
+    }
+    assert.ok(expected >= tc.start, `expected a matching nonce within ${tc.count} tries for ${tc.label}`)
+    const actual = solvePowBatchWasm(tc.prefix, tc.suffix, tc.start, tc.count, tc.diff)
+    assert.equal(actual, expected, `Phase 53 SHA-256 intra-block midstate mismatch for ${tc.label}`)
+  }
+  // Fail-closed over 109B prefix+suffix limit and exercise difficulty > 32 (h0_only = 0) path
+  assert.equal(solvePowBatchWasm(enc.encode('h'.repeat(110)), new Uint8Array(0), 0, 64, 4), null)
+  assert.equal(solvePowBatchWasm(enc.encode('i'.repeat(33)), enc.encode(':s'), 0, 16, 33), -1)
+
+  // validateCorpusPage returns exact docCount/firstArticleId/lastArticleId without allocating article objects
+  const hBeta = hashTerm32('beta')
+  const page = buildSyntheticFspkPage(
+    [
+      { id: 303, title: 'Beta One', summary: 'first', views: 1, length: 80, publishedAt: 1_700_000_000_000 },
+      { id: 404, title: 'Beta Two', summary: 'second', views: 2, length: 90, publishedAt: 1_700_000_001_000 },
+    ],
+    [{
+      hash: hBeta,
+      idf: 1.0,
+      postings: [
+        { docId: 303, titleBucket: 1, metaBucket: 0, bodyBucket: 1, positions: [{ pos: 0, width: 1, field: 1 }] },
+        { docId: 404, titleBucket: 1, metaBucket: 0, bodyBucket: 1, positions: [{ pos: 0, width: 1, field: 1 }] },
+      ],
+    }],
+  )
+  const meta = validateCorpusPage(page, undefined, false)
+  assert.deepEqual(meta, { docCount: 2, firstArticleId: 303, lastArticleId: 404 })
+  const emptyMeta = validateCorpusPage(buildSyntheticFspkPage([], []), undefined, true)
+  assert.deepEqual(emptyMeta, { docCount: 0, firstArticleId: 0, lastArticleId: 0 })
+})

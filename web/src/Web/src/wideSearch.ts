@@ -1,8 +1,8 @@
 import { ApiError, ProtocolError } from '../../Contracts/aeds.ts'
 import {
   accumulateGlobalCorpusStats, allocateSinglePrefixWeights, createGlobalCorpusStats, decodeCorpusDocuments,
-  encodeLocalSearchResult, finalizeGlobalCorpusStats, planLocalSearchQuery, queryCorpusPage, scoreAdmittedCorpusPageGlobal,
-  selectGlobalTieredHits, type PublicSearchSort,
+  encodeLocalSearchResult, finalizeGlobalCorpusStats, planLocalSearchQuery, scoreAdmittedCorpusPageGlobal,
+  selectGlobalTieredHits, validateCorpusPage, type PublicSearchSort,
 } from '../../Contracts/local-search.ts'
 import type { SearchQueryPlan } from '../../Contracts/search-query-plan.ts'
 import type { ArticleCard } from '../../Contracts/public-articles.ts'
@@ -54,15 +54,12 @@ function corpusWindows(pages: readonly WideSearchPage[]): CorpusWindow[] {
   return windows
 }
 
-function parsePage(bytes: Uint8Array, page: WideSearchPage, terms: readonly number[]) {
-  const shard = queryCorpusPage(bytes, terms)
-  let last = 0
-  for (const id of shard.documents.keys()) last = id
-  if (shard.documents.size !== page.documentCount ||
-      (shard.documents.keys().next().value ?? 0) !== page.firstArticleId || last !== page.lastArticleId) {
+function validatePage(bytes: Uint8Array, page: WideSearchPage) {
+  const summary = validateCorpusPage(bytes, undefined, true)
+  if (summary.docCount !== page.documentCount ||
+      summary.firstArticleId !== page.firstArticleId || summary.lastArticleId !== page.lastArticleId) {
     throw new ProtocolError('Invalid wide search corpus article range')
   }
-  return shard
 }
 
 type ReadPageBytes = (page: WideSearchPage) => Promise<Uint8Array<ArrayBuffer>>
@@ -268,7 +265,7 @@ export function createWideSearch() {
                 inflight.delete(part.number)
                 const bytes = await pending
                 schedulePrefetch()
-                parsePage(bytes, part, [])
+                validatePage(bytes, part)
                 bodies.push(bytes)
               }
               check(attempt)
