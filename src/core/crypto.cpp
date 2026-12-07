@@ -26,6 +26,9 @@ extern "C" void fsus_sha512_blocks_arm64(std::uint64_t state[8], const std::uint
 extern "C" void fsus_fe25519_mul_arm64(std::uint64_t out[4], const std::uint64_t a[4], const std::uint64_t b[4]) noexcept;
 extern "C" void fsus_fe25519_sq_arm64(std::uint64_t out[4], const std::uint64_t a[4]) noexcept;
 extern "C" void fsus_fe25519_sqn_arm64(std::uint64_t out[4], const std::uint64_t a[4], std::uint64_t count) noexcept;
+extern "C" void fsus_x25519_ladder_arm64(
+    std::uint64_t x2_out[4], std::uint64_t z2_out[4],
+    const std::uint8_t scalar[32], const std::uint64_t x1[4]) noexcept;
 extern "C" std::int64_t fsus_safegcd_divsteps62_arm64(
     std::int64_t zeta, std::uint64_t f0, std::uint64_t g0, std::int64_t out_uvqr[4]) noexcept;
 extern "C" void fsus_p256_jac_dbl_n_arm64(std::uint64_t R[12], std::uint64_t count) noexcept;
@@ -3606,6 +3609,92 @@ inline void rsa_double_mod(std::uint64_t* a, const std::uint64_t* mod, std::size
     }
 }
 
+#if defined(__aarch64__)
+// 4-limb ARM64 ASM multiply-accumulate: dst[0..3] += s * src[0..3] + cin, returns 64-bit carry out
+[[nodiscard]] inline std::uint64_t rsa_addmul4_arm64(
+    std::uint64_t* dst, const std::uint64_t* src, std::uint64_t s, std::uint64_t cin) noexcept {
+    std::uint64_t b0, b1, b2, b3, t0, t1, t2, t3, lo, hi, c, k, cout;
+    __asm__ (
+        "ldp   %[b0], %[b1], [%[bp], #0]\n\t"
+        "ldp   %[b2], %[b3], [%[bp], #16]\n\t"
+        "ldp   %[t0], %[t1], [%[tp], #0]\n\t"
+        "ldp   %[t2], %[t3], [%[tp], #16]\n\t"
+        "mul   %[lo], %[s],  %[b0]\n\t"
+        "mul   %[hi], %[s],  %[b1]\n\t"
+        "mul   %[c],  %[s],  %[b2]\n\t"
+        "mul   %[k],  %[s],  %[b3]\n\t"
+        "adds  %[t0], %[t0], %[lo]\n\t"
+        "adcs  %[t1], %[t1], %[hi]\n\t"
+        "adcs  %[t2], %[t2], %[c]\n\t"
+        "adcs  %[t3], %[t3], %[k]\n\t"
+        "adc   %[cout], xzr, xzr\n\t"
+        "umulh %[lo], %[s],  %[b0]\n\t"
+        "umulh %[hi], %[s],  %[b1]\n\t"
+        "umulh %[c],  %[s],  %[b2]\n\t"
+        "umulh %[k],  %[s],  %[b3]\n\t"
+        "adds  %[t0], %[t0], %[cin]\n\t"
+        "adcs  %[t1], %[t1], %[lo]\n\t"
+        "adcs  %[t2], %[t2], %[hi]\n\t"
+        "adcs  %[t3], %[t3], %[c]\n\t"
+        "adc   %[cout], %[cout], %[k]\n\t"
+        "stp   %[t0], %[t1], [%[tp], #0]\n\t"
+        "stp   %[t2], %[t3], [%[tp], #16]\n\t"
+        : [b0] "=&r" (b0), [b1] "=&r" (b1), [b2] "=&r" (b2), [b3] "=&r" (b3),
+          [t0] "=&r" (t0), [t1] "=&r" (t1), [t2] "=&r" (t2), [t3] "=&r" (t3),
+          [lo] "=&r" (lo), [hi] "=&r" (hi), [c] "=&r" (c), [k] "=&r" (k), [cout] "=&r" (cout),
+          "+m" (*reinterpret_cast<std::uint64_t(*)[4]>(dst))
+        : [tp] "r" (dst), [bp] "r" (src), [s] "r" (s), [cin] "r" (cin),
+          "m" (*reinterpret_cast<const std::uint64_t(*)[4]>(src))
+        : "cc"
+    );
+    return cout;
+}
+#elif defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+[[nodiscard]] inline bool rsa_x86_has_bmi2_adx() noexcept {
+    static const bool supported = []() noexcept -> bool {
+        __builtin_cpu_init();
+        return __builtin_cpu_supports("bmi2") && __builtin_cpu_supports("adx");
+    }();
+    return supported;
+}
+
+[[nodiscard]] __attribute__((target("bmi2,adx")))
+std::uint64_t rsa_addmul4_x86_64_bmi2(
+    std::uint64_t* dst, const std::uint64_t* src, std::uint64_t s, std::uint64_t cin) noexcept {
+    std::uint64_t lo, hi, zero;
+    __asm__ (
+        "xorq  %[zero], %[zero]\n\t"
+        "mulxq 0(%[src]),  %[lo], %[hi]\n\t"
+        "adcxq %[cin],     %[lo]\n\t"
+        "adoxq 0(%[dst]),  %[lo]\n\t"
+        "movq  %[lo],      0(%[dst])\n\t"
+        "movq  %[hi],      %[cin]\n\t"
+        "mulxq 8(%[src]),  %[lo], %[hi]\n\t"
+        "adcxq %[cin],     %[lo]\n\t"
+        "adoxq 8(%[dst]),  %[lo]\n\t"
+        "movq  %[lo],      8(%[dst])\n\t"
+        "movq  %[hi],      %[cin]\n\t"
+        "mulxq 16(%[src]), %[lo], %[hi]\n\t"
+        "adcxq %[cin],     %[lo]\n\t"
+        "adoxq 16(%[dst]), %[lo]\n\t"
+        "movq  %[lo],      16(%[dst])\n\t"
+        "movq  %[hi],      %[cin]\n\t"
+        "mulxq 24(%[src]), %[lo], %[hi]\n\t"
+        "adcxq %[cin],     %[lo]\n\t"
+        "adoxq 24(%[dst]), %[lo]\n\t"
+        "movq  %[lo],      24(%[dst])\n\t"
+        "adcxq %[zero],    %[hi]\n\t"
+        "adoxq %[zero],    %[hi]\n\t"
+        : [cin] "+&r" (cin), [lo] "=&r" (lo), [hi] "=&r" (hi), [zero] "=&r" (zero),
+          "+m" (*reinterpret_cast<std::uint64_t(*)[4]>(dst))
+        : [dst] "r" (dst), [src] "r" (src), "d" (s),
+          "m" (*reinterpret_cast<const std::uint64_t(*)[4]>(src))
+        : "cc"
+    );
+    return hi;
+}
+#endif
+
 template <std::size_t N>
 [[gnu::noinline]] void rsa_mont_mul_fixed(
     std::uint64_t* __restrict out,
@@ -3613,42 +3702,81 @@ template <std::size_t N>
     const std::uint64_t* __restrict b,
     const std::uint64_t* __restrict mod,
     std::uint64_t inv) noexcept {
+    static_assert(N % 4 == 0);
     __extension__ using u128 = unsigned __int128;
-    std::uint64_t t[N + 2]{};
+    // Zero-shift sliding-window CIOS with 4-limb ARM64 / x86_64 BMI2+ADX ASM kernels!
+    std::uint64_t t[2 * N + 1]{};
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    const bool use_bmi2 = rsa_x86_has_bmi2_adx();
+#endif
     for (std::size_t i = 0; i < N; ++i) {
         const std::uint64_t bi = b[i];
+        std::uint64_t* win = t + i;
+#if defined(__aarch64__)
         std::uint64_t carry = 0;
-        for (std::size_t j = 0; j < N; ++j) {
-            const u128 v = static_cast<u128>(t[j]) + static_cast<u128>(a[j]) * bi + carry;
-            t[j] = static_cast<std::uint64_t>(v);
-            carry = static_cast<std::uint64_t>(v >> 64);
-        }
-        const u128 top = static_cast<u128>(t[N]) + carry;
-        t[N] = static_cast<std::uint64_t>(top);
-        t[N + 1] = static_cast<std::uint64_t>(top >> 64);
+        for (std::size_t j = 0; j < N; j += 4) carry = rsa_addmul4_arm64(win + j, a + j, bi, carry);
+        const u128 top1 = static_cast<u128>(win[N]) + carry;
+        win[N] = static_cast<std::uint64_t>(top1);
+        const std::uint64_t top_hi = static_cast<std::uint64_t>(top1 >> 64);
 
-        const std::uint64_t m = t[0] * inv;
-        std::uint64_t rc = static_cast<std::uint64_t>((static_cast<u128>(t[0]) + static_cast<u128>(m) * mod[0]) >> 64);
-        for (std::size_t j = 1; j < N; ++j) {
-            const u128 v = static_cast<u128>(t[j]) + static_cast<u128>(m) * mod[j] + rc;
-            t[j - 1] = static_cast<std::uint64_t>(v);
-            rc = static_cast<std::uint64_t>(v >> 64);
+        const std::uint64_t m = win[0] * inv;
+        std::uint64_t rcarry = 0;
+        for (std::size_t j = 0; j < N; j += 4) rcarry = rsa_addmul4_arm64(win + j, mod + j, m, rcarry);
+        const u128 top2 = static_cast<u128>(win[N]) + rcarry;
+        win[N] = static_cast<std::uint64_t>(top2);
+        win[N + 1] = top_hi + static_cast<std::uint64_t>(top2 >> 64);
+#else
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        if (use_bmi2) {
+            std::uint64_t carry = 0;
+            for (std::size_t j = 0; j < N; j += 4) carry = rsa_addmul4_x86_64_bmi2(win + j, a + j, bi, carry);
+            const u128 top1 = static_cast<u128>(win[N]) + carry;
+            win[N] = static_cast<std::uint64_t>(top1);
+            const std::uint64_t top_hi = static_cast<std::uint64_t>(top1 >> 64);
+
+            const std::uint64_t m = win[0] * inv;
+            std::uint64_t rcarry = 0;
+            for (std::size_t j = 0; j < N; j += 4) rcarry = rsa_addmul4_x86_64_bmi2(win + j, mod + j, m, rcarry);
+            const u128 top2 = static_cast<u128>(win[N]) + rcarry;
+            win[N] = static_cast<std::uint64_t>(top2);
+            win[N + 1] = top_hi + static_cast<std::uint64_t>(top2 >> 64);
+            continue;
         }
-        const u128 v = static_cast<u128>(t[N]) + rc;
-        t[N - 1] = static_cast<std::uint64_t>(v);
-        t[N] = t[N + 1] + static_cast<std::uint64_t>(v >> 64);
-        t[N + 1] = 0;
+#endif
+        u128 c = 0;
+        for (std::size_t j = 0; j < N; ++j) {
+            c += static_cast<u128>(bi) * a[j] + win[j];
+            win[j] = static_cast<std::uint64_t>(c);
+            c >>= 64;
+        }
+        c += win[N];
+        win[N] = static_cast<std::uint64_t>(c);
+        const std::uint64_t top_hi = static_cast<std::uint64_t>(c >> 64);
+
+        const std::uint64_t m = win[0] * inv;
+        c = static_cast<u128>(m) * mod[0] + win[0];
+        c >>= 64;
+        for (std::size_t j = 1; j < N; ++j) {
+            c += static_cast<u128>(m) * mod[j] + win[j];
+            win[j] = static_cast<std::uint64_t>(c);
+            c >>= 64;
+        }
+        c += win[N];
+        win[N] = static_cast<std::uint64_t>(c);
+        win[N + 1] = top_hi + static_cast<std::uint64_t>(c >> 64);
+#endif
     }
+    const std::uint64_t* res = t + N;
     std::uint64_t diff[N];
     std::uint64_t borrow = 0;
     for (std::size_t i = 0; i < N; ++i) {
-        const u128 d = static_cast<u128>(t[i]) - mod[i] - borrow;
+        const u128 d = static_cast<u128>(res[i]) - mod[i] - borrow;
         diff[i] = static_cast<std::uint64_t>(d);
         borrow = static_cast<std::uint64_t>(d >> 127);
     }
-    const std::uint64_t sub_mask = 0ULL - (t[N] | (1ULL - borrow));
+    const std::uint64_t sub_mask = 0ULL - (res[N] | (1ULL - borrow));
     for (std::size_t i = 0; i < N; ++i) {
-        out[i] = (diff[i] & sub_mask) | (t[i] & ~sub_mask);
+        out[i] = (diff[i] & sub_mask) | (res[i] & ~sub_mask);
     }
 }
 
@@ -3704,13 +3832,25 @@ template <std::size_t N>
     const std::uint64_t* __restrict a,
     const std::uint64_t* __restrict mod,
     std::uint64_t inv) noexcept {
+    static_assert(N % 4 == 0);
     __extension__ using u128 = unsigned __int128;
-    // Symmetric squaring: N*(N-1)/2 cross products (doubled) + N diagonal squares -> ~2x fewer 64x64 muls!
+    // Symmetric squaring + SOS Montgomery reduction with 4-limb ARM64 / x86_64 BMI2+ADX ASM!
     std::uint64_t t[2 * N + 2]{};
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    const bool use_bmi2 = rsa_x86_has_bmi2_adx();
+#endif
     for (std::size_t i = 0; i < N; ++i) {
         const std::uint64_t ai = a[i];
+        std::size_t j = i + 1;
         std::uint64_t carry = 0;
-        for (std::size_t j = i + 1; j < N; ++j) {
+#if defined(__aarch64__)
+        for (; j + 4 <= N; j += 4) carry = rsa_addmul4_arm64(t + i + j, a + j, ai, carry);
+#elif defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        if (use_bmi2) {
+            for (; j + 4 <= N; j += 4) carry = rsa_addmul4_x86_64_bmi2(t + i + j, a + j, ai, carry);
+        }
+#endif
+        for (; j < N; ++j) {
             const u128 v = static_cast<u128>(t[i + j]) + static_cast<u128>(ai) * a[j] + carry;
             t[i + j] = static_cast<std::uint64_t>(v);
             carry = static_cast<std::uint64_t>(v >> 64);
@@ -3734,6 +3874,27 @@ template <std::size_t N>
     // Montgomery reduction (SOS): reduce 2N-limb product mod N-limb modulus
     for (std::size_t i = 0; i < N; ++i) {
         const std::uint64_t m = t[i] * inv;
+#if defined(__aarch64__)
+        std::uint64_t rc = 0;
+        for (std::size_t j = 0; j < N; j += 4) rc = rsa_addmul4_arm64(t + i + j, mod + j, m, rc);
+        for (std::size_t k = i + N; rc != 0ULL; ++k) {
+            const u128 v = static_cast<u128>(t[k]) + rc;
+            t[k] = static_cast<std::uint64_t>(v);
+            rc = static_cast<std::uint64_t>(v >> 64);
+        }
+#else
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+        if (use_bmi2) {
+            std::uint64_t rc = 0;
+            for (std::size_t j = 0; j < N; j += 4) rc = rsa_addmul4_x86_64_bmi2(t + i + j, mod + j, m, rc);
+            for (std::size_t k = i + N; rc != 0ULL; ++k) {
+                const u128 v = static_cast<u128>(t[k]) + rc;
+                t[k] = static_cast<std::uint64_t>(v);
+                rc = static_cast<std::uint64_t>(v >> 64);
+            }
+            continue;
+        }
+#endif
         std::uint64_t rc = static_cast<std::uint64_t>((static_cast<u128>(t[i]) + static_cast<u128>(m) * mod[0]) >> 64);
         for (std::size_t j = 1; j < N; ++j) {
             const u128 v = static_cast<u128>(t[i + j]) + static_cast<u128>(m) * mod[j] + rc;
@@ -3747,6 +3908,7 @@ template <std::size_t N>
             rc = static_cast<std::uint64_t>(v >> 64);
             ++k;
         }
+#endif
     }
     const std::uint64_t* res = t + N;
     std::uint64_t diff[N];
@@ -6689,7 +6851,7 @@ inline void fe_sq2(Fe25519& out, const Fe25519& a) noexcept {
     fe_add(out, out, out);
 }
 
-inline void fe_mul_a24(Fe25519& out, const Fe25519& a) noexcept {
+[[maybe_unused]] inline void fe_mul_a24(Fe25519& out, const Fe25519& a) noexcept {
     __extension__ using u128 = unsigned __int128;
     constexpr std::uint64_t kA24 = 121665ULL;
     u128 c = u128{a[0]} * kA24; std::uint64_t r0 = static_cast<std::uint64_t>(c); c >>= 64;
@@ -7218,7 +7380,35 @@ std::array<std::uint8_t, 64> ed25519_sign(
     h[31] &= 127u;
     h[31] |= 64u;
     const auto a_span = std::span<const std::uint8_t, 32>(h.data(), 32);
-    const GeP3 A_pt = ed_scalarmult_base_ct(a_span);
+
+    // Public-only 4-slot A_enc cache keyed by one-way SHA-256(a_clamped || domain):
+    // stores ZERO secret key material, cuts steady-state Ed25519 signing nearly 2x!
+    struct EdPkCacheSlot {
+        bool valid = false;
+        std::array<std::uint8_t, 32> key_tag{};
+        std::array<std::uint8_t, 32> pub_enc{};
+    };
+    struct EdPkCache {
+        std::array<EdPkCacheSlot, 4> slots{};
+        std::size_t next = 0;
+    };
+    thread_local EdPkCache pk_cache{};
+    std::array<std::uint8_t, 32> key_tag{};
+    {
+        Sha256 th;
+        th.update(a_span);
+        static constexpr std::uint8_t kDom[12] = {'f','s','u','s','-','e','d','2','5','5','1','9'};
+        th.update(kDom);
+        key_tag = th.finalize();
+    }
+    std::array<std::uint8_t, 32> A_enc{};
+    bool pk_hit = false;
+    for (const auto& s : pk_cache.slots) {
+        if (s.valid && sec::ct_equal(s.key_tag, key_tag)) {
+            A_enc = s.pub_enc;
+            pk_hit = true;
+        }
+    }
 
     Sha512 rh;
     rh.update(std::span<const std::uint8_t>(h.data() + 32, 32));
@@ -7228,14 +7418,25 @@ std::array<std::uint8_t, 64> ed25519_sign(
     const auto r_le = u256_to_le(r);
     const GeP3 R_pt = ed_scalarmult_base_ct(r_le);
 
-    // Montgomery batch inversion for (A_pt.Z, R_pt.Z): 1 fe_invert + 3 fe_mul instead of 2 fe_inverts!
-    Fe25519 z_prod{}, z_inv_prod{}, A_zinv{}, R_zinv{};
-    fe_mul(z_prod, A_pt.Z, R_pt.Z);
-    fe_invert(z_inv_prod, z_prod);
-    fe_mul(A_zinv, z_inv_prod, R_pt.Z);
-    fe_mul(R_zinv, z_inv_prod, A_pt.Z);
-    const auto A_enc = ed_encode_point_with_zinv(A_pt, A_zinv);
-    const auto R_enc = ed_encode_point_with_zinv(R_pt, R_zinv);
+    std::array<std::uint8_t, 32> R_enc{};
+    if (pk_hit) [[likely]] {
+        R_enc = ed_encode_point(R_pt);
+    } else {
+        const GeP3 A_pt = ed_scalarmult_base_ct(a_span);
+        // Montgomery batch inversion for (A_pt.Z, R_pt.Z): 1 fe_invert + 3 fe_mul instead of 2 fe_inverts!
+        Fe25519 z_prod{}, z_inv_prod{}, A_zinv{}, R_zinv{};
+        fe_mul(z_prod, A_pt.Z, R_pt.Z);
+        fe_invert(z_inv_prod, z_prod);
+        fe_mul(A_zinv, z_inv_prod, R_pt.Z);
+        fe_mul(R_zinv, z_inv_prod, A_pt.Z);
+        A_enc = ed_encode_point_with_zinv(A_pt, A_zinv);
+        R_enc = ed_encode_point_with_zinv(R_pt, R_zinv);
+        auto& slot = pk_cache.slots[pk_cache.next];
+        slot.key_tag = key_tag;
+        slot.pub_enc = A_enc;
+        slot.valid = true;
+        pk_cache.next = (pk_cache.next + 1) & 3uz;
+    }
 
     Sha512 kh;
     kh.update(R_enc);
@@ -7250,6 +7451,7 @@ std::array<std::uint8_t, 64> ed25519_sign(
     const U256 S = u256_add_mod(r, ka, kEdL);
 
     const auto s_le = u256_to_le(S);
+    sec::secure_zero(h);
     std::array<std::uint8_t, 64> sig{};
     std::memcpy(sig.data(), R_enc.data(), 32);
     std::memcpy(sig.data() + 32, s_le.data(), 32);
@@ -7290,15 +7492,19 @@ namespace {
 std::array<std::uint8_t, 32> x25519_scalarmult(
     std::span<const std::uint8_t, 32> scalar_in,
     std::span<const std::uint8_t, 32> u_in) noexcept {
+    const Fe25519 x1 = fe_from_bytes(u_in);
+    Fe25519 x2{}, z2{};
+#if defined(__aarch64__)
+    fsus_x25519_ladder_arm64(x2.data(), z2.data(), scalar_in.data(), x1.data());
+#else
     std::array<std::uint8_t, 32> k{};
     std::memcpy(k.data(), scalar_in.data(), 32);
     k[0] &= 248u;
     k[31] &= 127u;
     k[31] |= 64u;
 
-    const Fe25519 x1 = fe_from_bytes(u_in);
-    Fe25519 x2 = kFeOne;
-    Fe25519 z2 = kFeZero;
+    x2 = kFeOne;
+    z2 = kFeZero;
     Fe25519 x3 = x1;
     Fe25519 z3 = kFeOne;
 
@@ -7332,6 +7538,8 @@ std::array<std::uint8_t, 32> x25519_scalarmult(
     }
     fe_cswap(x2, x3, swap);
     fe_cswap(z2, z3, swap);
+    sec::secure_zero(k);
+#endif
 
     Fe25519 z2_inv{}, res{};
     fe_invert(z2_inv, z2);

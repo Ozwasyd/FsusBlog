@@ -178,6 +178,24 @@ public:
 
     std::vector<std::uint8_t>& buffer() noexcept { return out_; }
 
+    // Register-resident state transfer for hot LZ77 compression loops (avoids alias reloads on every symbol).
+    void export_state(std::uint8_t*& ptr, std::uint8_t*& end, std::uint64_t& buf, int& cnt) noexcept {
+        ptr = ptr_;
+        end = end_;
+        buf = bit_buf_;
+        cnt = bit_cnt_;
+    }
+    void import_state(std::uint8_t* ptr, std::uint64_t buf, int cnt) noexcept {
+        ptr_ = ptr;
+        bit_buf_ = buf;
+        bit_cnt_ = cnt;
+    }
+    std::uint8_t* flush_reg_chunk(std::uint8_t* ptr) {
+        ptr_ = ptr;
+        flush_chunk();
+        return ptr_;
+    }
+
 private:
     void flush_chunk() {
         if (ptr_ != chunk_) {
@@ -293,10 +311,12 @@ constexpr std::array<std::uint8_t, 30> DistExtra = {
     7, 7, 8, 8, 9, 9, 10, 10, 11, 11, 12, 12, 13, 13
 };
 
-// Fused Huffman entry tags for 11-bit lit/len LUT and 9-bit dist LUT
+// Fused Huffman entry tags for 11-bit lit/len LUT and 9-bit dist LUT (with O(1) 2-level subtable!)
 inline constexpr std::uint32_t kHuffLitFlag = 0x80000000u; // [bits:8][byte:8]
 inline constexpr std::uint32_t kHuffLenFlag = 0x40000000u; // [huff_bits:8][extra_bits:8][base_len:13]
 inline constexpr std::uint32_t kHuffEobFlag = 0x20000000u; // [bits:8]
+inline constexpr std::uint32_t kHuffSubFlag = 0x10000000u; // lit_lut: [sub_bits:8][sub_off:20]
+inline constexpr std::uint32_t kDistSubFlag = 0x80000000u; // dist_lut: bit 31 is always 0 for DistBase <= 24577 (0x6001)
 
 struct HuffTree {
     static constexpr int MaxBits = 15;
@@ -311,15 +331,16 @@ struct HuffTree {
     std::array<std::uint8_t, FastSize> fast_len{};
     std::array<int, MaxBits + 1> counts{};
     std::array<std::uint16_t, 320> symbols{};
-    // Fused decode LUTs (populated by build_lit / build_dist)
+    // Fused decode LUTs (populated by build_lit / build_dist) + reusable O(1) 2nd-level subtable
     std::array<std::uint32_t, LitLutSize> lit_lut{};
     std::array<std::uint32_t, DistLutSize> dist_lut{};
+    std::vector<std::uint32_t> sub_lut;
 
     bool build_core(std::span<const std::uint8_t> lengths, int mode) noexcept {
         counts.fill(0);
         if (mode == 0) fast_len.fill(0);
-        else if (mode == 1) lit_lut.fill(0);
-        else dist_lut.fill(0);
+        else if (mode == 1) { lit_lut.fill(0); sub_lut.clear(); }
+        else { dist_lut.fill(0); sub_lut.clear(); }
 
         for (std::uint8_t l : lengths) {
             if (l > MaxBits) return false;
@@ -348,46 +369,105 @@ struct HuffTree {
 
         const int lut_bits = (mode == 1) ? LitLutBits : ((mode == 2) ? DistLutBits : FastBits);
         const int lut_size = 1 << lut_bits;
+        const int lut_mask = lut_size - 1;
+
+        struct LongSym {
+            std::uint16_t sym;
+            std::uint16_t rev_full;
+            std::uint8_t len;
+        };
+        std::array<LongSym, 320> long_syms{};
+        std::size_t n_long = 0;
+        std::array<std::uint8_t, LitLutSize> root_sub_bits{};
+
+        auto make_entry = [mode](std::size_t sym, int bits) noexcept -> std::uint32_t {
+            if (mode == 1) {
+                if (sym < 256) {
+                    return kHuffLitFlag | static_cast<std::uint32_t>(bits) | (static_cast<std::uint32_t>(sym) << 8);
+                }
+                if (sym == 256) {
+                    return kHuffEobFlag | static_cast<std::uint32_t>(bits);
+                }
+                if (sym - 257 < LenBase.size()) {
+                    const std::size_t li = sym - 257;
+                    return kHuffLenFlag | static_cast<std::uint32_t>(bits) |
+                           (static_cast<std::uint32_t>(LenExtra[li]) << 8) |
+                           (static_cast<std::uint32_t>(LenBase[li]) << 16);
+                }
+                return 0u;
+            }
+            if (sym < DistBase.size()) {
+                return static_cast<std::uint32_t>(bits) |
+                       (static_cast<std::uint32_t>(DistExtra[sym]) << 8) |
+                       (static_cast<std::uint32_t>(DistBase[sym]) << 16);
+            }
+            return 0u;
+        };
 
         for (std::size_t sym = 0; sym < lengths.size(); ++sym) {
             int l = lengths[sym];
             if (l == 0) continue;
             symbols[static_cast<std::size_t>(offs[l]++)] = static_cast<std::uint16_t>(sym);
             int c = next_code[l]++;
+            int rev = 0;
+            for (int i = 0; i < l; ++i) rev |= (((c >> (l - 1 - i)) & 1) << i);
             if (l <= lut_bits) {
-                int rev = 0;
-                for (int i = 0; i < l; ++i) rev |= (((c >> (l - 1 - i)) & 1) << i);
                 const int step = 1 << l;
                 if (mode == 0) {
                     for (int fill = rev; fill < lut_size; fill += step) {
                         fast_sym[static_cast<std::size_t>(fill)] = static_cast<std::uint16_t>(sym);
                         fast_len[static_cast<std::size_t>(fill)] = static_cast<std::uint8_t>(l);
                     }
-                } else if (mode == 1) {
-                    std::uint32_t entry = 0;
-                    if (sym < 256) {
-                        entry = kHuffLitFlag | static_cast<std::uint32_t>(l) | (static_cast<std::uint32_t>(sym) << 8);
-                    } else if (sym == 256) {
-                        entry = kHuffEobFlag | static_cast<std::uint32_t>(l);
-                    } else if (sym - 257 < LenBase.size()) {
-                        const std::size_t li = sym - 257;
-                        entry = kHuffLenFlag | static_cast<std::uint32_t>(l) |
-                                (static_cast<std::uint32_t>(LenExtra[li]) << 8) |
-                                (static_cast<std::uint32_t>(LenBase[li]) << 16);
-                    }
-                    if (entry != 0) {
-                        for (int fill = rev; fill < lut_size; fill += step) {
-                            lit_lut[static_cast<std::size_t>(fill)] = entry;
-                        }
-                    }
                 } else {
-                    if (sym < DistBase.size()) {
-                        const std::uint32_t entry = static_cast<std::uint32_t>(l) |
-                            (static_cast<std::uint32_t>(DistExtra[sym]) << 8) |
-                            (static_cast<std::uint32_t>(DistBase[sym]) << 16);
+                    const std::uint32_t entry = make_entry(sym, l);
+                    if (entry != 0) {
+                        auto* lut = (mode == 1) ? lit_lut.data() : dist_lut.data();
                         for (int fill = rev; fill < lut_size; fill += step) {
-                            dist_lut[static_cast<std::size_t>(fill)] = entry;
+                            lut[static_cast<std::size_t>(fill)] = entry;
                         }
+                    }
+                }
+            } else if (mode != 0 && n_long < long_syms.size()) {
+                const int root_idx = rev & lut_mask;
+                const auto sb = static_cast<std::uint8_t>(l - lut_bits);
+                if (sb > root_sub_bits[static_cast<std::size_t>(root_idx)]) {
+                    root_sub_bits[static_cast<std::size_t>(root_idx)] = sb;
+                }
+                long_syms[n_long++] = LongSym{
+                    static_cast<std::uint16_t>(sym),
+                    static_cast<std::uint16_t>(rev),
+                    static_cast<std::uint8_t>(l),
+                };
+            }
+        }
+
+        if (mode != 0 && n_long > 0) {
+            auto* lut = (mode == 1) ? lit_lut.data() : dist_lut.data();
+            const std::uint32_t sub_flag = (mode == 1) ? kHuffSubFlag : kDistSubFlag;
+            std::size_t total_sub = 0;
+            for (int r = 0; r < lut_size; ++r) {
+                const std::uint8_t sb = root_sub_bits[static_cast<std::size_t>(r)];
+                if (sb > 0) {
+                    lut[static_cast<std::size_t>(r)] =
+                        sub_flag | static_cast<std::uint32_t>(sb) | (static_cast<std::uint32_t>(total_sub) << 8);
+                    total_sub += (1uz << sb);
+                }
+            }
+            sub_lut.assign(total_sub, 0u);
+            for (std::size_t i = 0; i < n_long; ++i) {
+                const LongSym& ls = long_syms[i];
+                const int root_idx = ls.rev_full & lut_mask;
+                const std::uint32_t re = lut[static_cast<std::size_t>(root_idx)];
+                const int sb = static_cast<int>(re & 0xFFu);
+                const std::size_t soff = static_cast<std::size_t>((re >> 8) & 0xFFFFFu);
+                const int sub_len = static_cast<int>(ls.len) - lut_bits;
+                const int sub_rev = static_cast<int>(ls.rev_full) >> lut_bits;
+                const int sub_size = 1 << sb;
+                const int step = 1 << sub_len;
+                const std::uint32_t entry = make_entry(ls.sym, sub_len);
+                if (entry != 0) {
+                    for (int fill = sub_rev; fill < sub_size; fill += step) {
+                        sub_lut[soff + static_cast<std::size_t>(fill)] = entry;
                     }
                 }
             }
@@ -539,10 +619,6 @@ inline constexpr auto PackedLength = build_packed_lengths();
 
 inline constexpr auto DistCodeLut = build_dist_code_lut();
 
-inline void emit_fixed_lit(BitWriter& bw, std::uint16_t sym) {
-    bw.write_bits(FixedLitCodes[sym], FixedLitLens[sym]);
-}
-
 #if defined(__aarch64__) || defined(_M_ARM64) || defined(__x86_64__) || defined(_M_X64)
 // Distances 1–256 need at most 11 bits: keep the encoded word and its width together.
 consteval std::array<std::uint16_t, 256> build_near_distances() noexcept {
@@ -556,36 +632,6 @@ consteval std::array<std::uint16_t, 256> build_near_distances() noexcept {
 }
 inline constexpr auto NearDistance = build_near_distances();
 #endif
-
-// A Fixed-Huffman length/distance pair needs at most 31 bits, so append it in one write.
-inline void emit_fixed_match(BitWriter& bw, int length, int distance) {
-    const auto token = PackedLength[static_cast<std::size_t>(length)];
-#if defined(__aarch64__) || defined(_M_ARM64) || defined(__x86_64__) || defined(_M_X64)
-    std::uint64_t dword;
-    int width;
-    if (distance <= 256) {
-        const auto near_token = NearDistance[static_cast<std::size_t>(distance - 1)];
-        dword = near_token & 0x7ffu;
-        width = near_token >> 11;
-    } else {
-        const auto d = static_cast<std::size_t>(distance - 1);
-        const auto dcode = DistCodeLut[256 + (d >> 7)];
-        dword = FixedDistRev5[dcode] | (static_cast<std::uint64_t>(distance - DistBase[dcode]) << 5);
-        width = 5 + DistExtra[dcode];
-    }
-    const int prefix_bits = static_cast<int>(token >> 16);
-    bw.write_bits((token & 0xffffu) | (dword << prefix_bits), prefix_bits + width);
-#else
-    const std::size_t dcode = (distance <= 256)
-        ? DistCodeLut[static_cast<std::size_t>(distance - 1)]
-        : DistCodeLut[static_cast<std::size_t>(256 + ((distance - 1) >> 7))];
-    const int dex = DistExtra[dcode];
-    const std::uint64_t dword = static_cast<std::uint64_t>(FixedDistRev5[dcode]) |
-                                (static_cast<std::uint64_t>(distance - DistBase[dcode]) << 5);
-    const int prefix_bits = static_cast<int>(token >> 16);
-    bw.write_bits((token & 0xffffu) | (dword << prefix_bits), prefix_bits + 5 + dex);
-#endif
-}
 
 } // namespace
 
@@ -1025,10 +1071,12 @@ namespace {
         return;
     }
 
-    // Fast LZ77 32 KiB sliding-window hash-chain matcher + RFC 1951 Fixed Huffman block
-    // Zero-alloc sliding-epoch thread-local hash/prev tables (BitWriter flushes in 4 KiB bursts; avoid premature 8 KiB alloc!)
+    // Fast LZ77 + RFC 1951 Fixed Huffman block
     bw.write_bits(1u, 1); // BFINAL = 1
     bw.write_bits(1u, 2); // BTYPE = 01 (Fixed Huffman)
+
+    const std::size_t n = input.size();
+    const std::uint8_t* const raw = input.data();
 
     constexpr std::size_t HashBits = 15;
     constexpr std::size_t HashSize = 1u << HashBits;
@@ -1041,7 +1089,6 @@ namespace {
         std::uint32_t base = 32768u;
     };
     thread_local DeflateTls tls;
-    const std::size_t n = input.size();
     const std::size_t stride = ((n + 32767uz) & ~32767uz) + 32768uz;
     if (stride > 0x70000000uz || tls.base > 0xF0000000u - static_cast<std::uint32_t>(stride)) [[unlikely]] {
         tls.slots.fill(0u);
@@ -1050,12 +1097,80 @@ namespace {
     }
     const std::uint32_t base = tls.base;
     tls.base = base + static_cast<std::uint32_t>(stride);
+    std::uint32_t* const slots = tls.slots.data();
+    std::uint32_t* const prev = tls.prev.data();
 
-    const int max_chain = (level <= 1) ? 4 : ((level >= 6) ? 64 : 16);
-    const int lazy_skip_insert = (level <= 1) ? 16 : 258;
-    const std::uint8_t* const raw = input.data();
+    // Register-resident BitWriter hot state (eliminates C++ pointer-aliasing reloads on every symbol).
+    std::uint8_t* out_ptr = nullptr;
+    std::uint8_t* out_end = nullptr;
+    std::uint64_t bit_buf = 0;
+    int bit_cnt = 0;
+    bw.export_state(out_ptr, out_end, bit_buf, bit_cnt);
 
-    auto hash3 = [raw, n](std::size_t p) noexcept -> std::size_t {
+    auto write_bits_reg = [&] [[gnu::always_inline]] (std::uint64_t bits, int count) {
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(__x86_64__) || defined(_M_X64)
+        const int old_count = bit_cnt;
+        bit_buf |= bits << old_count;
+        bit_cnt += count;
+        if (bit_cnt >= 64) {
+            write_u64_le(out_ptr, bit_buf);
+            out_ptr += 8;
+            if (out_ptr >= out_end) [[unlikely]] out_ptr = bw.flush_reg_chunk(out_ptr);
+            bit_buf = bits >> (64 - old_count);
+            bit_cnt -= 64;
+        }
+#else
+        bit_buf |= bits << bit_cnt;
+        bit_cnt += count;
+        if (bit_cnt >= 32) {
+            write_u32_le(out_ptr, static_cast<std::uint32_t>(bit_buf));
+            out_ptr += 4;
+            if (out_ptr >= out_end) [[unlikely]] out_ptr = bw.flush_reg_chunk(out_ptr);
+            bit_buf >>= 32;
+            bit_cnt -= 32;
+        }
+#endif
+    };
+
+    auto emit_lit_reg = [&] [[gnu::always_inline]] (std::uint16_t sym) {
+        write_bits_reg(FixedLitCodes[sym], FixedLitLens[sym]);
+    };
+
+    auto emit_match_reg = [&] [[gnu::always_inline]] (int length, int distance) {
+        const auto token = PackedLength[static_cast<std::size_t>(length)];
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(__x86_64__) || defined(_M_X64)
+        std::uint64_t dword;
+        int width;
+        if (distance <= 256) {
+            const auto near_token = NearDistance[static_cast<std::size_t>(distance - 1)];
+            dword = near_token & 0x7ffu;
+            width = near_token >> 11;
+        } else {
+            const auto d = static_cast<std::size_t>(distance - 1);
+            const auto dcode = DistCodeLut[256 + (d >> 7)];
+            dword = FixedDistRev5[dcode] | (static_cast<std::uint64_t>(distance - DistBase[dcode]) << 5);
+            width = 5 + DistExtra[dcode];
+        }
+        const int prefix_bits = static_cast<int>(token >> 16);
+        write_bits_reg((token & 0xffffu) | (dword << prefix_bits), prefix_bits + width);
+#else
+        const std::size_t dcode = (distance <= 256)
+            ? DistCodeLut[static_cast<std::size_t>(distance - 1)]
+            : DistCodeLut[static_cast<std::size_t>(256 + ((distance - 1) >> 7))];
+        const int dex = DistExtra[dcode];
+        const std::uint64_t dword = static_cast<std::uint64_t>(FixedDistRev5[dcode]) |
+                                    (static_cast<std::uint64_t>(distance - DistBase[dcode]) << 5);
+        const int prefix_bits = static_cast<int>(token >> 16);
+        write_bits_reg((token & 0xffffu) | (dword << prefix_bits), prefix_bits + 5 + dex);
+#endif
+    };
+
+    auto hash3_fast = [](const std::uint8_t* p) noexcept -> std::size_t {
+        const std::uint32_t v = read_u32_be(p) >> 8;
+        return static_cast<std::size_t>((v * 2654435761u) >> (32 - HashBits));
+    };
+
+    auto hash3_safe = [raw, n](std::size_t p) noexcept -> std::size_t {
         const std::uint32_t v = (p + 4 <= n)
             ? (read_u32_be(raw + p) >> 8)
             : ((static_cast<std::uint32_t>(raw[p]) << 16) |
@@ -1063,72 +1178,120 @@ namespace {
         return static_cast<std::size_t>((v * 2654435761u) >> (32 - HashBits));
     };
 
-    std::size_t pos = 0;
-    while (pos < n) {
-        int best_len = 0;
-        int best_dist = 0;
-        if (pos + 3 <= n) [[likely]] {
-            const std::size_t h = hash3(pos);
-            const std::uint32_t pos_abs = base + static_cast<std::uint32_t>(pos);
-            std::uint32_t cur = tls.slots[h];
-            tls.prev[pos & WinMask] = cur;
-            tls.slots[h] = pos_abs;
+    auto run_lz77 = [&]<bool FastLevel>(int max_chain_param, int lazy_skip_param) {
+        const int max_chain = FastLevel ? 4 : max_chain_param;
+        const int lazy_skip_insert = FastLevel ? 16 : lazy_skip_param;
+        std::size_t pos = 0;
 
+        // Branch-reduced hot loop: pos + 8 <= n guarantees 4-byte hash read and 8-byte SWAR match reads are in bounds.
+        const std::size_t fast_limit = (n >= 8) ? (n - 8) : 0;
+        while (pos <= fast_limit && n >= 8) {
+            const std::uint8_t* const ppos = raw + pos;
+            const std::size_t h = hash3_fast(ppos);
+            const std::uint32_t pos_abs = base + static_cast<std::uint32_t>(pos);
+            std::uint32_t cur = slots[h];
+            prev[pos & WinMask] = cur;
+            slots[h] = pos_abs;
+
+            int best_len = 0;
+            int best_dist = 0;
             if ((pos_abs - cur) - 1u < 32767u) {
                 int chain = 0;
                 const int max_len = static_cast<int>(std::min<std::size_t>(258, n - pos));
-                const std::uint8_t* const ppos = raw + pos;
-                if (max_len >= 8) [[likely]] {
-                    const std::uint64_t pos_w0 = read_u64_le(ppos);
-                    while (chain < max_chain) {
-                        const std::uint32_t dist = pos_abs - cur;
-                        if (dist - 1u >= 32767u) break;
-                        const std::uint8_t* const pcur = ppos - dist;
-                        if (pcur[best_len] == ppos[best_len]) {
-                            const std::uint64_t diff0 = read_u64_le(pcur) ^ pos_w0;
-                            if ((diff0 & 0x00FFFFFFULL) == 0) {
-                                int l;
-                                if (diff0 != 0) {
-                                    l = std::countr_zero(diff0) >> 3;
-                                } else {
-                                    l = 8;
-                                    while (l + 16 <= max_len) {
-                                        const std::uint64_t d1 = read_u64_le(pcur + l) ^ read_u64_le(ppos + l);
-                                        if (d1 != 0) {
-                                            l += std::countr_zero(d1) >> 3;
-                                            goto match_len_done;
-                                        }
-                                        const std::uint64_t d2 = read_u64_le(pcur + l + 8) ^ read_u64_le(ppos + l + 8);
-                                        if (d2 != 0) {
-                                            l += 8 + (std::countr_zero(d2) >> 3);
-                                            goto match_len_done;
-                                        }
-                                        l += 16;
+                const std::uint64_t pos_w0 = read_u64_le(ppos);
+                while (chain < max_chain) {
+                    const std::uint32_t dist = pos_abs - cur;
+                    if (dist - 1u >= 32767u) break;
+                    const std::uint8_t* const pcur = ppos - dist;
+                    if (best_len == 0 || pcur[best_len] == ppos[best_len]) {
+                        const std::uint64_t diff0 = read_u64_le(pcur) ^ pos_w0;
+                        if ((diff0 & 0x00FFFFFFULL) == 0) {
+                            int l;
+                            if (diff0 != 0) {
+                                l = std::countr_zero(diff0) >> 3;
+                            } else {
+                                l = 8;
+                                while (l + 16 <= max_len) {
+                                    const std::uint64_t d1 = read_u64_le(pcur + l) ^ read_u64_le(ppos + l);
+                                    if (d1 != 0) {
+                                        l += std::countr_zero(d1) >> 3;
+                                        goto match_len_done;
                                     }
-                                    while (l + 8 <= max_len) {
-                                        const std::uint64_t diff = read_u64_le(pcur + l) ^ read_u64_le(ppos + l);
-                                        if (diff != 0) {
-                                            l += std::countr_zero(diff) >> 3;
-                                            goto match_len_done;
-                                        }
-                                        l += 8;
+                                    const std::uint64_t d2 = read_u64_le(pcur + l + 8) ^ read_u64_le(ppos + l + 8);
+                                    if (d2 != 0) {
+                                        l += 8 + (std::countr_zero(d2) >> 3);
+                                        goto match_len_done;
                                     }
-                                    while (l < max_len && pcur[l] == ppos[l]) ++l;
+                                    l += 16;
                                 }
-                            match_len_done:
-                                if (l > best_len) {
-                                    best_len = l;
-                                    best_dist = static_cast<int>(dist);
-                                    if (l == max_len || (level <= 1 && l >= 32)) break;
+                                while (l + 8 <= max_len) {
+                                    const std::uint64_t diff = read_u64_le(pcur + l) ^ read_u64_le(ppos + l);
+                                    if (diff != 0) {
+                                        l += std::countr_zero(diff) >> 3;
+                                        goto match_len_done;
+                                    }
+                                    l += 8;
                                 }
+                                while (l < max_len && pcur[l] == ppos[l]) ++l;
+                            }
+                        match_len_done:
+                            if (l > best_len) {
+                                best_len = l;
+                                best_dist = static_cast<int>(dist);
+                                if (l == max_len || (FastLevel && l >= 32)) break;
                             }
                         }
-                        const std::uint32_t next_cur = tls.prev[cur & WinMask];
-                        if (next_cur >= cur) break;
-                        cur = next_cur;
-                        ++chain;
                     }
-                } else {
+                    const std::uint32_t next_cur = prev[cur & WinMask];
+                    if (next_cur >= cur) break;
+                    cur = next_cur;
+                    ++chain;
+                }
+            }
+
+            if (best_len >= 3) {
+                emit_match_reg(best_len, best_dist);
+                if (best_len <= lazy_skip_insert) {
+                    if (pos + static_cast<std::size_t>(best_len) + 4 <= n) [[likely]] {
+                        for (int k = 1; k < best_len; ++k) {
+                            const std::size_t pk = pos + static_cast<std::size_t>(k);
+                            const std::size_t hk = hash3_fast(raw + pk);
+                            prev[pk & WinMask] = slots[hk];
+                            slots[hk] = base + static_cast<std::uint32_t>(pk);
+                        }
+                    } else {
+                        for (int k = 1; k < best_len; ++k) {
+                            const std::size_t pk = pos + static_cast<std::size_t>(k);
+                            if (pk + 3 <= n) {
+                                const std::size_t hk = hash3_safe(pk);
+                                prev[pk & WinMask] = slots[hk];
+                                slots[hk] = base + static_cast<std::uint32_t>(pk);
+                            }
+                        }
+                    }
+                }
+                pos += static_cast<std::size_t>(best_len);
+            } else {
+                emit_lit_reg(raw[pos]);
+                ++pos;
+            }
+        }
+
+        // Tail loop (remaining < 8 bytes)
+        while (pos < n) {
+            int best_len = 0;
+            int best_dist = 0;
+            if (pos + 3 <= n) {
+                const std::size_t h = hash3_safe(pos);
+                const std::uint32_t pos_abs = base + static_cast<std::uint32_t>(pos);
+                std::uint32_t cur = slots[h];
+                prev[pos & WinMask] = cur;
+                slots[h] = pos_abs;
+
+                if ((pos_abs - cur) - 1u < 32767u) {
+                    int chain = 0;
+                    const int max_len = static_cast<int>(n - pos);
+                    const std::uint8_t* const ppos = raw + pos;
                     const std::uint16_t head2 = read_u16_le(ppos);
                     const std::uint8_t b2 = ppos[2];
                     while (chain < max_chain) {
@@ -1144,33 +1307,41 @@ namespace {
                                 if (l == max_len) break;
                             }
                         }
-                        const std::uint32_t next_cur = tls.prev[cur & WinMask];
+                        const std::uint32_t next_cur = prev[cur & WinMask];
                         if (next_cur >= cur) break;
                         cur = next_cur;
                         ++chain;
                     }
                 }
             }
-        }
-        if (best_len >= 3) {
-            emit_fixed_match(bw, best_len, best_dist);
-            if (best_len <= lazy_skip_insert) {
-                for (int k = 1; k < best_len; ++k) {
-                    const std::size_t pk = pos + static_cast<std::size_t>(k);
-                    if (pk + 3 <= n) {
-                        const std::size_t hk = hash3(pk);
-                        tls.prev[pk & WinMask] = tls.slots[hk];
-                        tls.slots[hk] = base + static_cast<std::uint32_t>(pk);
+            if (best_len >= 3) {
+                emit_match_reg(best_len, best_dist);
+                if (best_len <= lazy_skip_insert) {
+                    for (int k = 1; k < best_len; ++k) {
+                        const std::size_t pk = pos + static_cast<std::size_t>(k);
+                        if (pk + 3 <= n) {
+                            const std::size_t hk = hash3_safe(pk);
+                            prev[pk & WinMask] = slots[hk];
+                            slots[hk] = base + static_cast<std::uint32_t>(pk);
+                        }
                     }
                 }
+                pos += static_cast<std::size_t>(best_len);
+            } else {
+                emit_lit_reg(raw[pos]);
+                ++pos;
             }
-            pos += static_cast<std::size_t>(best_len);
-        } else {
-            emit_fixed_lit(bw, raw[pos]);
-            ++pos;
         }
+    };
+
+    if (level <= 1) {
+        run_lz77.template operator()<true>(4, 16);
+    } else {
+        run_lz77.template operator()<false>((level >= 6) ? 64 : 16, 258);
     }
-    emit_fixed_lit(bw, 256); // End-of-block
+
+    emit_lit_reg(256); // End-of-block
+    bw.import_state(out_ptr, bit_buf, bit_cnt);
     bw.align_to_byte_buffered();
 }
 
@@ -1346,7 +1517,9 @@ bool inflate_raw_into_buf(
             const HuffTree& lit_tree = *lit_ptr;
             const HuffTree& dist_tree = *dist_ptr;
             const std::uint32_t* const lit_lut = lit_tree.lit_lut.data();
+            const std::uint32_t* const lit_sub = lit_tree.sub_lut.data();
             const std::uint32_t* const dist_lut = dist_tree.dist_lut.data();
+            const std::uint32_t* const dist_sub = dist_tree.sub_lut.data();
             constexpr std::uint64_t kLitMask = HuffTree::LitLutSize - 1;
             constexpr std::uint64_t kDistMask = HuffTree::DistLutSize - 1;
             const std::uint8_t* const in_base = br.data();
@@ -1373,7 +1546,8 @@ bool inflate_raw_into_buf(
 
                     bool block_done = false;
                     while (in_ptr <= in_fast_end && op <= op_fast_end) {
-                        // Branchless 64-bit refill: guarantees bit_cnt in [56, 63] (>= 11+5+9+13 = 38 bits!)
+                        // Branchless 64-bit refill: guarantees bit_cnt in [56, 63]
+                        // Enough for 4 x 11-bit literals (44 bits) OR 15+5+15+13 = 48 bits for a full match!
                         bit_buf |= read_u64_le(in_ptr) << bit_cnt;
                         in_ptr += (63 - bit_cnt) >> 3;
                         bit_cnt |= 56;
@@ -1385,13 +1559,55 @@ bool inflate_raw_into_buf(
                             bit_buf >>= n1;
                             bit_cnt -= n1;
 
-                            // Second literal back-to-back without refill (still >= 45 bits available!)
+                            // Unroll up to 4 back-to-back literals per 64-bit refill!
                             e = lit_lut[bit_buf & kLitMask];
                             if (e & kHuffLitFlag) {
                                 *op++ = static_cast<std::uint8_t>(e >> 8);
                                 const int n2 = static_cast<int>(e & 0xFFu);
                                 bit_buf >>= n2;
                                 bit_cnt -= n2;
+
+                                e = lit_lut[bit_buf & kLitMask];
+                                if (e & kHuffLitFlag) {
+                                    *op++ = static_cast<std::uint8_t>(e >> 8);
+                                    const int n3 = static_cast<int>(e & 0xFFu);
+                                    bit_buf >>= n3;
+                                    bit_cnt -= n3;
+
+                                    e = lit_lut[bit_buf & kLitMask];
+                                    if (e & kHuffLitFlag) {
+                                        *op++ = static_cast<std::uint8_t>(e >> 8);
+                                        const int n4 = static_cast<int>(e & 0xFFu);
+                                        bit_buf >>= n4;
+                                        bit_cnt -= n4;
+                                        continue;
+                                    }
+                                    // Refill before decoding non-literal so >= 48 bits are guaranteed!
+                                    bit_buf |= read_u64_le(in_ptr) << bit_cnt;
+                                    in_ptr += (63 - bit_cnt) >> 3;
+                                    bit_cnt |= 56;
+                                }
+                            }
+                            if (bit_cnt < 48) {
+                                bit_buf |= read_u64_le(in_ptr) << bit_cnt;
+                                in_ptr += (63 - bit_cnt) >> 3;
+                                bit_cnt |= 56;
+                            }
+                        }
+
+                        if (e & kHuffSubFlag) [[unlikely]] {
+                            // O(1) 2nd-level subtable decode for 12..15-bit dynamic lit/len codes!
+                            bit_buf >>= HuffTree::LitLutBits;
+                            bit_cnt -= HuffTree::LitLutBits;
+                            const int sb = static_cast<int>(e & 0xFFu);
+                            const std::size_t soff = static_cast<std::size_t>((e >> 8) & 0xFFFFFu);
+                            e = lit_sub[soff + (bit_buf & ((1ULL << sb) - 1ULL))];
+                            if (e == 0) [[unlikely]] return false;
+                            if (e & kHuffLitFlag) {
+                                *op++ = static_cast<std::uint8_t>(e >> 8);
+                                const int nb = static_cast<int>(e & 0xFFu);
+                                bit_buf >>= nb;
+                                bit_cnt -= nb;
                                 continue;
                             }
                         }
@@ -1405,29 +1621,15 @@ bool inflate_raw_into_buf(
                             bit_buf >>= ex;
                             bit_cnt -= (hl + ex);
 
-                            const std::uint32_t de = dist_lut[bit_buf & kDistMask];
-                            if (de == 0) [[unlikely]] {
-                                // Long distance code (> 9 bits): fallback to slow decode for this match
-                                br.sync(static_cast<std::size_t>(in_ptr - in_base), bit_buf, bit_cnt);
-                                out.len = static_cast<std::size_t>(op - out_base);
-                                auto dsym = dist_tree.decode_slow(br);
-                                if (!dsym || *dsym >= DistBase.size()) return false;
-                                auto dex = br.read_bits(DistExtra[*dsym]);
-                                if (!dex) return false;
-                                const std::size_t dist = DistBase[*dsym] + *dex;
-                                if (dist == 0 || dist > out.len) return false;
-                                std::uint8_t* dst = out.data + out.len;
-                                const std::uint8_t* src = dst - dist;
-                                if (dist >= length) std::memcpy(dst, src, length);
-                                else if (dist == 1) std::memset(dst, src[0], length);
-                                else for (std::size_t i = 0; i < length; ++i) dst[i] = src[i];
-                                out.len += length;
-                                in_ptr = in_base + br.pos();
-                                op = out.data + out.len;
-                                bit_buf = br.raw_buf();
-                                bit_cnt = br.raw_cnt();
-                                continue;
+                            std::uint32_t de = dist_lut[bit_buf & kDistMask];
+                            if (de & kDistSubFlag) [[unlikely]] {
+                                bit_buf >>= HuffTree::DistLutBits;
+                                bit_cnt -= HuffTree::DistLutBits;
+                                const int dsb = static_cast<int>(de & 0xFFu);
+                                const std::size_t dsoff = static_cast<std::size_t>((de >> 8) & 0xFFFFFu);
+                                de = dist_sub[dsoff + (bit_buf & ((1ULL << dsb) - 1ULL))];
                             }
+                            if (de == 0) [[unlikely]] return false;
                             const int dhl = static_cast<int>(de & 0xFFu);
                             const int dex = static_cast<int>((de >> 8) & 0xFFu);
                             bit_buf >>= dhl;
@@ -1468,8 +1670,22 @@ bool inflate_raw_into_buf(
                                     dst += 8;
                                     src += 8;
                                 } while (dst < op);
+                            } else if (dist == 2) {
+                                const std::uint64_t fill8 = static_cast<std::uint64_t>(read_u16_le(src)) * 0x0001000100010001ULL;
+                                do {
+                                    write_u64_le(dst, fill8);
+                                    write_u64_le(dst + 8, fill8);
+                                    dst += 16;
+                                } while (dst < op);
+                            } else if (dist == 4) {
+                                const std::uint64_t fill8 = static_cast<std::uint64_t>(read_u32_le(src)) * 0x0000000100000001ULL;
+                                do {
+                                    write_u64_le(dst, fill8);
+                                    write_u64_le(dst + 8, fill8);
+                                    dst += 16;
+                                } while (dst < op);
                             } else {
-                                const std::size_t step = (dist == 2 || dist == 4) ? 8uz : (dist == 3 ? 9uz : dist * 2uz);
+                                const std::size_t step = (dist == 3) ? 9uz : (dist * 2uz);
                                 for (std::size_t i = 0; i < step; ++i) dst[i] = src[i];
                                 for (std::size_t i = step; i < length; i += 8) {
                                     std::memcpy(dst + i, dst + (i - step), 8);
@@ -1482,8 +1698,7 @@ bool inflate_raw_into_buf(
                             block_done = true;
                             break;
                         } else {
-                            // Long lit/len code (> 11 bits): drop out to safe slow handler
-                            break;
+                            return false;
                         }
                     }
 
@@ -1498,7 +1713,7 @@ bool inflate_raw_into_buf(
                 const std::uint32_t look = static_cast<std::uint32_t>(br.raw_buf() & kLitMask);
                 const std::uint32_t e = lit_lut[look];
                 std::uint16_t sym = 0;
-                if (e != 0 && br.avail_bits() >= static_cast<int>(e & 0xFFu)) {
+                if (e != 0 && !(e & kHuffSubFlag) && br.avail_bits() >= static_cast<int>(e & 0xFFu)) {
                     const int nb = static_cast<int>(e & 0xFFu);
                     br.drop_bits(nb);
                     if (e & kHuffLitFlag) {
@@ -1517,7 +1732,7 @@ bool inflate_raw_into_buf(
                     br.refill();
                     const std::uint32_t de = dist_lut[br.raw_buf() & kDistMask];
                     std::size_t dist = 0;
-                    if (de != 0 && br.avail_bits() >= static_cast<int>(de & 0xFFu)) {
+                    if (de != 0 && !(de & kDistSubFlag) && br.avail_bits() >= static_cast<int>(de & 0xFFu)) {
                         br.drop_bits(static_cast<int>(de & 0xFFu));
                         auto dex = br.read_bits(static_cast<int>((de >> 8) & 0xFFu));
                         if (!dex) return false;
