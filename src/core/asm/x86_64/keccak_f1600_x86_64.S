@@ -181,110 +181,142 @@ SYM(fsus_keccak_f1600_x8_avx512):
     vmovdqu64 (23*64)(%rdi), %zmm23
     vmovdqu64 (24*64)(%rdi), %zmm24
 
+    // Phase 50: Zero-vmovdqa64 6-round cyclic register renaming in AVX-512 Keccak-f[1600]!
+    // Eliminates 41 redundant vmovdqa64 copies per round (984 vector moves per 8-way permutation).
+    // Inputs: 5 rows (r00..r44) + 5 free scratch regs (f0..f4); zmm30, zmm31 always free.
+    // Outputs: new Row0 = r40..r44, new Row1 = r00..r04, new Row2 = f0..f4,
+    //          new Row3 = r20..r24, new Row4 = r30..r34, new Free = r10..r14.
+    .macro AVX512_K8_CHI_ROW dst0,dst1,dst2,dst3,dst4, s0,s1,s2,s3,s4
+        vmovdqa64 \s0, \dst0
+        vpternlogq $0xD2, \s2, \s1, \dst0
+        vmovdqa64 \s1, \dst1
+        vpternlogq $0xD2, \s3, \s2, \dst1
+        vmovdqa64 \s2, \dst2
+        vpternlogq $0xD2, \s4, \s3, \dst2
+        vmovdqa64 \s3, \dst3
+        vpternlogq $0xD2, \s0, \s4, \dst3
+        vmovdqa64 \s4, \dst4
+        vpternlogq $0xD2, \s1, \s0, \dst4
+    .endm
+
+    .macro AVX512_K8_ROUND r00,r01,r02,r03,r04, r10,r11,r12,r13,r14, r20,r21,r22,r23,r24, r30,r31,r32,r33,r34, r40,r41,r42,r43,r44, f0,f1,f2,f3,f4
+        // Theta C[0..4] -> f0..f4
+        vmovdqa64 \r00, \f0
+        vpternlogq $0x96, \r10, \r20, \f0
+        vpternlogq $0x96, \r30, \r40, \f0
+        vmovdqa64 \r01, \f1
+        vpternlogq $0x96, \r11, \r21, \f1
+        vpternlogq $0x96, \r31, \r41, \f1
+        vmovdqa64 \r02, \f2
+        vpternlogq $0x96, \r12, \r22, \f2
+        vpternlogq $0x96, \r32, \r42, \f2
+        vmovdqa64 \r03, \f3
+        vpternlogq $0x96, \r13, \r23, \f3
+        vpternlogq $0x96, \r33, \r43, \f3
+        vmovdqa64 \r04, \f4
+        vpternlogq $0x96, \r14, \r24, \f4
+        vpternlogq $0x96, \r34, \r44, \f4
+
+        // D[0..4] applied to columns 0..4
+        vprolq  $1, \f1, %zmm30
+        vpxorq \f4, %zmm30, %zmm30
+        vpxorq  %zmm30, \r00, \r00
+        vpxorq %zmm30, \r10, \r10
+        vpxorq %zmm30, \r20, \r20
+        vpxorq %zmm30, \r30, \r30
+        vpxorq %zmm30, \r40, \r40
+
+        vprolq  $1, \f2, %zmm30
+        vpxorq \f0, %zmm30, %zmm30
+        vpxorq  %zmm30, \r01, \r01
+        vpxorq %zmm30, \r11, \r11
+        vpxorq %zmm30, \r21, \r21
+        vpxorq %zmm30, \r31, \r31
+        vpxorq %zmm30, \r41, \r41
+
+        vprolq  $1, \f3, %zmm30
+        vpxorq \f1, %zmm30, %zmm30
+        vpxorq  %zmm30, \r02, \r02
+        vpxorq %zmm30, \r12, \r12
+        vpxorq %zmm30, \r22, \r22
+        vpxorq %zmm30, \r32, \r32
+        vpxorq %zmm30, \r42, \r42
+
+        vprolq  $1, \f4, %zmm30
+        vpxorq \f2, %zmm30, %zmm30
+        vpxorq  %zmm30, \r03, \r03
+        vpxorq %zmm30, \r13, \r13
+        vpxorq %zmm30, \r23, \r23
+        vpxorq %zmm30, \r33, \r33
+        vpxorq %zmm30, \r43, \r43
+
+        vprolq  $1, \f0, %zmm30
+        vpxorq \f3, %zmm30, %zmm30
+        vpxorq  %zmm30, \r04, \r04
+        vpxorq %zmm30, \r14, \r14
+        vpxorq %zmm30, \r24, \r24
+        vpxorq %zmm30, \r34, \r34
+        vpxorq %zmm30, \r44, \r44
+
+        // Rho + Pi along the single 24-cycle (new lane 10 kept directly in f4!)
+        vprolq  $1,  \r01, \f4
+        vprolq  $44, \r11, \r01
+        vprolq  $20, \r14, \r11
+        vprolq  $61, \r42, \r14
+        vprolq  $39, \r24, \r42
+        vprolq  $18, \r40, \r24
+        vprolq  $62, \r02, \r40
+        vprolq  $43, \r22, \r02
+        vprolq  $25, \r23, \r22
+        vprolq  $8,  \r34, \r23
+        vprolq  $56, \r43, \r34
+        vprolq  $41, \r30, \r43
+        vprolq  $27, \r04, \r30
+        vprolq  $14, \r44, \r04
+        vprolq  $2,  \r41, \r44
+        vprolq  $55, \r13, \r41
+        vprolq  $45, \r31, \r13
+        vprolq  $36, \r10, \r31
+        vprolq  $28, \r03, \r10
+        vprolq  $21, \r33, \r03
+        vprolq  $15, \r32, \r33
+        vprolq  $10, \r21, \r32
+        vprolq  $6,  \r12, \r21
+        vprolq  $3,  \r20, \r12
+
+        // Cyclic Chi: write each row directly into the vacated registers (saves 15 moves/round!)
+        // Row 2 -> f0..f4 (note f4 holds new lane 10; compute f0..f3 first, then overwrite f4 in-place!)
+        vmovdqa64 \f4,  \f0
+        vpternlogq $0xD2, \r22, \r21, \f0
+        vmovdqa64 \r21, \f1
+        vpternlogq $0xD2, \r23, \r22, \f1
+        vmovdqa64 \r22, \f2
+        vpternlogq $0xD2, \r24, \r23, \f2
+        vmovdqa64 \r23, \f3
+        vpternlogq $0xD2, \f4,  \r24, \f3
+        vmovdqa64 \r24, %zmm30
+        vpternlogq $0xD2, \r21, \f4, %zmm30
+        vmovdqa64 %zmm30, \f4
+
+        AVX512_K8_CHI_ROW \r20,\r21,\r22,\r23,\r24, \r30,\r31,\r32,\r33,\r34
+        AVX512_K8_CHI_ROW \r30,\r31,\r32,\r33,\r34, \r40,\r41,\r42,\r43,\r44
+        AVX512_K8_CHI_ROW \r40,\r41,\r42,\r43,\r44, \r00,\r01,\r02,\r03,\r04
+        vpxorq  (%rsi){1to8}, \r40, \r40
+        addq    $8, %rsi
+        AVX512_K8_CHI_ROW \r00,\r01,\r02,\r03,\r04, \r10,\r11,\r12,\r13,\r14
+    .endm
+
     leaq    L_x86_keccak_rc(%rip), %rsi
-    movl    $24, %ecx
+    movl    $4, %ecx
 
     .p2align 4
 L_avx512_k8_round:
-    // Theta C[0..4] -> zmm25..zmm29 via 3-input vpternlogq $0x96
-    vmovdqa64 %zmm0, %zmm25
-    vpternlogq $0x96, %zmm5,  %zmm10, %zmm25
-    vpternlogq $0x96, %zmm15, %zmm20, %zmm25
-
-    vmovdqa64 %zmm1, %zmm26
-    vpternlogq $0x96, %zmm6,  %zmm11, %zmm26
-    vpternlogq $0x96, %zmm16, %zmm21, %zmm26
-
-    vmovdqa64 %zmm2, %zmm27
-    vpternlogq $0x96, %zmm7,  %zmm12, %zmm27
-    vpternlogq $0x96, %zmm17, %zmm22, %zmm27
-
-    vmovdqa64 %zmm3, %zmm28
-    vpternlogq $0x96, %zmm8,  %zmm13, %zmm28
-    vpternlogq $0x96, %zmm18, %zmm23, %zmm28
-
-    vmovdqa64 %zmm4, %zmm29
-    vpternlogq $0x96, %zmm9,  %zmm14, %zmm29
-    vpternlogq $0x96, %zmm19, %zmm24, %zmm29
-
-    // Apply Theta D[0..4] directly to columns 0..4 using zmm30 (zero stack spills!)
-    vprolq  $1, %zmm26, %zmm30 ; vpxorq %zmm29, %zmm30, %zmm30
-    vpxorq  %zmm30, %zmm0,  %zmm0  ; vpxorq %zmm30, %zmm5,  %zmm5
-    vpxorq  %zmm30, %zmm10, %zmm10 ; vpxorq %zmm30, %zmm15, %zmm15
-    vpxorq  %zmm30, %zmm20, %zmm20
-
-    vprolq  $1, %zmm27, %zmm30 ; vpxorq %zmm25, %zmm30, %zmm30
-    vpxorq  %zmm30, %zmm1,  %zmm1  ; vpxorq %zmm30, %zmm6,  %zmm6
-    vpxorq  %zmm30, %zmm11, %zmm11 ; vpxorq %zmm30, %zmm16, %zmm16
-    vpxorq  %zmm30, %zmm21, %zmm21
-
-    vprolq  $1, %zmm28, %zmm30 ; vpxorq %zmm26, %zmm30, %zmm30
-    vpxorq  %zmm30, %zmm2,  %zmm2  ; vpxorq %zmm30, %zmm7,  %zmm7
-    vpxorq  %zmm30, %zmm12, %zmm12 ; vpxorq %zmm30, %zmm17, %zmm17
-    vpxorq  %zmm30, %zmm22, %zmm22
-
-    vprolq  $1, %zmm29, %zmm30 ; vpxorq %zmm27, %zmm30, %zmm30
-    vpxorq  %zmm30, %zmm3,  %zmm3  ; vpxorq %zmm30, %zmm8,  %zmm8
-    vpxorq  %zmm30, %zmm13, %zmm13 ; vpxorq %zmm30, %zmm18, %zmm18
-    vpxorq  %zmm30, %zmm23, %zmm23
-
-    vprolq  $1, %zmm25, %zmm30 ; vpxorq %zmm28, %zmm30, %zmm30
-    vpxorq  %zmm30, %zmm4,  %zmm4  ; vpxorq %zmm30, %zmm9,  %zmm9
-    vpxorq  %zmm30, %zmm14, %zmm14 ; vpxorq %zmm30, %zmm19, %zmm19
-    vpxorq  %zmm30, %zmm24, %zmm24
-
-    // Rho + Pi along the single 24-cycle (zmm29 saves new zmm10)
-    vprolq  $1,  %zmm1,  %zmm29
-    vprolq  $44, %zmm6,  %zmm1
-    vprolq  $20, %zmm9,  %zmm6
-    vprolq  $61, %zmm22, %zmm9
-    vprolq  $39, %zmm14, %zmm22
-    vprolq  $18, %zmm20, %zmm14
-    vprolq  $62, %zmm2,  %zmm20
-    vprolq  $43, %zmm12, %zmm2
-    vprolq  $25, %zmm13, %zmm12
-    vprolq  $8,  %zmm19, %zmm13
-    vprolq  $56, %zmm23, %zmm19
-    vprolq  $41, %zmm15, %zmm23
-    vprolq  $27, %zmm4,  %zmm15
-    vprolq  $14, %zmm24, %zmm4
-    vprolq  $2,  %zmm21, %zmm24
-    vprolq  $55, %zmm8,  %zmm21
-    vprolq  $45, %zmm16, %zmm8
-    vprolq  $36, %zmm5,  %zmm16
-    vprolq  $28, %zmm3,  %zmm5
-    vprolq  $21, %zmm18, %zmm3
-    vprolq  $15, %zmm17, %zmm18
-    vprolq  $10, %zmm11, %zmm17
-    vprolq  $6,  %zmm7,  %zmm11
-    vprolq  $3,  %zmm10, %zmm7
-    vmovdqa64 %zmm29, %zmm10
-
-    // Chi using single-instruction vpternlogq $0xD2:
-    //   vpternlogq $0xD2, src2(C), src1(B), dst(A) -> A ^ (~B & C)
-    //   Verify truth table: A=4, B=2, C=1 -> (~B & C) true when B=0,C=1 (bits 1, 5):
-    //   A ^ (~B & C): 000->0, 001->1, 010->0, 011->0, 100->1, 101->0, 110->1, 111->1 -> 0b11010010 = 0xD2!
-    .macro AVX512_CHI r0, r1, r2, r3, r4
-        vmovdqa64 \r0, %zmm25 ; vpternlogq $0xD2, \r2, \r1, %zmm25
-        vmovdqa64 \r1, %zmm26 ; vpternlogq $0xD2, \r3, \r2, %zmm26
-        vmovdqa64 \r2, %zmm27 ; vpternlogq $0xD2, \r4, \r3, %zmm27
-        vmovdqa64 \r3, %zmm28 ; vpternlogq $0xD2, \r0, \r4, %zmm28
-        vpternlogq $0xD2, \r1, \r0, \r4
-        vmovdqa64 %zmm25, \r0
-        vmovdqa64 %zmm26, \r1
-        vmovdqa64 %zmm27, \r2
-        vmovdqa64 %zmm28, \r3
-    .endm
-
-    AVX512_CHI %zmm0,  %zmm1,  %zmm2,  %zmm3,  %zmm4
-    AVX512_CHI %zmm5,  %zmm6,  %zmm7,  %zmm8,  %zmm9
-    AVX512_CHI %zmm10, %zmm11, %zmm12, %zmm13, %zmm14
-    AVX512_CHI %zmm15, %zmm16, %zmm17, %zmm18, %zmm19
-    AVX512_CHI %zmm20, %zmm21, %zmm22, %zmm23, %zmm24
-
-    // Iota
-    vpxorq  (%rsi){1to8}, %zmm0, %zmm0
-    addq    $8, %rsi
+    AVX512_K8_ROUND %zmm0,%zmm1,%zmm2,%zmm3,%zmm4, %zmm5,%zmm6,%zmm7,%zmm8,%zmm9, %zmm10,%zmm11,%zmm12,%zmm13,%zmm14, %zmm15,%zmm16,%zmm17,%zmm18,%zmm19, %zmm20,%zmm21,%zmm22,%zmm23,%zmm24, %zmm25,%zmm26,%zmm27,%zmm28,%zmm29
+    AVX512_K8_ROUND %zmm20,%zmm21,%zmm22,%zmm23,%zmm24, %zmm0,%zmm1,%zmm2,%zmm3,%zmm4, %zmm25,%zmm26,%zmm27,%zmm28,%zmm29, %zmm10,%zmm11,%zmm12,%zmm13,%zmm14, %zmm15,%zmm16,%zmm17,%zmm18,%zmm19, %zmm5,%zmm6,%zmm7,%zmm8,%zmm9
+    AVX512_K8_ROUND %zmm15,%zmm16,%zmm17,%zmm18,%zmm19, %zmm20,%zmm21,%zmm22,%zmm23,%zmm24, %zmm5,%zmm6,%zmm7,%zmm8,%zmm9, %zmm25,%zmm26,%zmm27,%zmm28,%zmm29, %zmm10,%zmm11,%zmm12,%zmm13,%zmm14, %zmm0,%zmm1,%zmm2,%zmm3,%zmm4
+    AVX512_K8_ROUND %zmm10,%zmm11,%zmm12,%zmm13,%zmm14, %zmm15,%zmm16,%zmm17,%zmm18,%zmm19, %zmm0,%zmm1,%zmm2,%zmm3,%zmm4, %zmm5,%zmm6,%zmm7,%zmm8,%zmm9, %zmm25,%zmm26,%zmm27,%zmm28,%zmm29, %zmm20,%zmm21,%zmm22,%zmm23,%zmm24
+    AVX512_K8_ROUND %zmm25,%zmm26,%zmm27,%zmm28,%zmm29, %zmm10,%zmm11,%zmm12,%zmm13,%zmm14, %zmm20,%zmm21,%zmm22,%zmm23,%zmm24, %zmm0,%zmm1,%zmm2,%zmm3,%zmm4, %zmm5,%zmm6,%zmm7,%zmm8,%zmm9, %zmm15,%zmm16,%zmm17,%zmm18,%zmm19
+    AVX512_K8_ROUND %zmm5,%zmm6,%zmm7,%zmm8,%zmm9, %zmm25,%zmm26,%zmm27,%zmm28,%zmm29, %zmm15,%zmm16,%zmm17,%zmm18,%zmm19, %zmm20,%zmm21,%zmm22,%zmm23,%zmm24, %zmm0,%zmm1,%zmm2,%zmm3,%zmm4, %zmm10,%zmm11,%zmm12,%zmm13,%zmm14
     decl    %ecx
     jnz     L_avx512_k8_round
 

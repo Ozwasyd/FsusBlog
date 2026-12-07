@@ -133,7 +133,9 @@ std::optional<RgbaBitmap> decode_png(std::span<const std::uint8_t> bytes) {
     std::uint8_t bit_depth = 0, color_type = 0, interlace = 0;
     std::vector<std::uint8_t> plte;
     std::vector<std::uint8_t> trns;
-    std::vector<std::uint8_t> idat;
+    std::span<const std::uint8_t> single_idat;
+    std::vector<std::uint8_t> idat_multi;
+    int idat_chunks = 0;
 
     while (pos + 12 <= bytes.size()) {
         std::uint32_t len = read_u32_be(bytes.data() + pos);
@@ -184,7 +186,16 @@ std::optional<RgbaBitmap> decode_png(std::span<const std::uint8_t> bytes) {
         } else if (type == "tRNS") {
             trns.assign(data.begin(), data.end());
         } else if (type == "IDAT") {
-            idat.insert(idat.end(), data.begin(), data.end());
+            if (idat_chunks == 0) {
+                single_idat = data;
+            } else {
+                if (idat_chunks == 1) {
+                    idat_multi.reserve(single_idat.size() + data.size());
+                    idat_multi.insert(idat_multi.end(), single_idat.begin(), single_idat.end());
+                }
+                idat_multi.insert(idat_multi.end(), data.begin(), data.end());
+            }
+            ++idat_chunks;
         } else if (type == "IEND") {
             if (len != 0) return std::nullopt;
             seen_iend = true;
@@ -192,7 +203,8 @@ std::optional<RgbaBitmap> decode_png(std::span<const std::uint8_t> bytes) {
         }
     }
 
-    if (!seen_ihdr || !seen_iend || pos != bytes.size() || idat.empty()) return std::nullopt;
+    const std::span<const std::uint8_t> idat_span = (idat_chunks == 1) ? single_idat : std::span<const std::uint8_t>(idat_multi);
+    if (!seen_ihdr || !seen_iend || pos != bytes.size() || idat_span.empty()) return std::nullopt;
     if (color_type == 3 && plte.empty()) return std::nullopt;
     if (interlace != 0) return std::nullopt; // Standard non-interlaced fast path (strict validation)
 
@@ -202,7 +214,7 @@ std::optional<RgbaBitmap> decode_png(std::span<const std::uint8_t> bytes) {
     const std::size_t stride = (static_cast<std::size_t>(width) * bits_per_pixel + 7) / 8;
     const std::size_t raw_expected = static_cast<std::size_t>(height) * (1 + stride);
 
-    auto raw = zip::zlib_decompress(idat, raw_expected + 16);
+    auto raw = zip::zlib_decompress(idat_span, raw_expected + 16);
     if (!raw || raw->size() != raw_expected) return std::nullopt;
 
     const bool direct_rgba8 = (bit_depth == 8 && color_type == 6);
@@ -235,6 +247,23 @@ std::optional<RgbaBitmap> decode_png(std::span<const std::uint8_t> bytes) {
                         vst1q_u8(cur + x, v);
                         carry = vextq_u8(v, zero, 12);
                     }
+                } else if (bpp == 3 && stride >= 16) {
+                    // 24-bit RGB8 PNG Sub unfilter via NEON (4 pixels = 12 bytes/iter, safe +4 guard!)
+                    static constexpr std::uint8_t kCarry3Mask[16] = {
+                        0xFF, 0xFF, 0xFF, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0
+                    };
+                    const uint8x16_t zero = vdupq_n_u8(0);
+                    const uint8x16_t carry_mask = vld1q_u8(kCarry3Mask);
+                    uint8x16_t carry = zero;
+                    for (; x + 16 <= stride; x += 12) {
+                        uint8x16_t v = vaddq_u8(vld1q_u8(fdata + x), carry);
+                        v = vaddq_u8(v, vextq_u8(zero, v, 13));
+                        v = vaddq_u8(v, vextq_u8(zero, v, 10));
+                        vst1_u8(cur + x, vget_low_u8(v));
+                        const std::uint32_t hi4 = vgetq_lane_u32(vreinterpretq_u32_u8(v), 2);
+                        std::memcpy(cur + x + 8, &hi4, 4);
+                        carry = vandq_u8(vextq_u8(v, zero, 9), carry_mask);
+                    }
                 }
 #elif (defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__)
                 if (bpp == 4 && stride >= 16) {
@@ -245,6 +274,18 @@ std::optional<RgbaBitmap> decode_png(std::span<const std::uint8_t> bytes) {
                         v = _mm_add_epi8(v, _mm_slli_si128(v, 8));
                         _mm_storeu_si128(reinterpret_cast<__m128i*>(cur + x), v);
                         carry = _mm_srli_si128(v, 12);
+                    }
+                } else if (bpp == 3 && stride >= 16) {
+                    const __m128i carry_shuf = _mm_setr_epi8(9, 10, 11, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1);
+                    __m128i carry = _mm_setzero_si128();
+                    for (; x + 16 <= stride; x += 12) {
+                        __m128i v = _mm_add_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(fdata + x)), carry);
+                        v = _mm_add_epi8(v, _mm_slli_si128(v, 3));
+                        v = _mm_add_epi8(v, _mm_slli_si128(v, 6));
+                        _mm_storel_epi64(reinterpret_cast<__m128i*>(cur + x), v);
+                        const std::uint32_t hi4 = static_cast<std::uint32_t>(_mm_cvtsi128_si32(_mm_srli_si128(v, 8)));
+                        std::memcpy(cur + x + 8, &hi4, 4);
+                        carry = _mm_shuffle_epi8(v, carry_shuf);
                     }
                 }
 #endif
@@ -278,11 +319,11 @@ std::optional<RgbaBitmap> decode_png(std::span<const std::uint8_t> bytes) {
                     cur[x] = static_cast<std::uint8_t>(fdata[x] + (prev[x] >> 1));
                 }
 #if defined(__aarch64__) || defined(__ARM_NEON)
-                if (bpp == 4 && x == 4 && stride >= 8) {
+                if ((bpp == 4 || bpp == 3) && x == bpp && stride >= bpp + 4) {
                     std::uint32_t a32 = 0;
-                    std::memcpy(&a32, cur, 4);
+                    std::memcpy(&a32, cur, bpp);
                     uint8x8_t a = vreinterpret_u8_u32(vdup_n_u32(a32));
-                    for (; x + 4 <= stride; x += 4) {
+                    for (; x + 4 <= stride; x += bpp) {
                         std::uint32_t f32 = 0, b32 = 0;
                         std::memcpy(&f32, fdata + x, 4);
                         std::memcpy(&b32, prev + x, 4);
@@ -290,16 +331,16 @@ std::optional<RgbaBitmap> decode_png(std::span<const std::uint8_t> bytes) {
                         const uint8x8_t b = vreinterpret_u8_u32(vdup_n_u32(b32));
                         a = vadd_u8(f, vhadd_u8(a, b));
                         const std::uint32_t out32 = vget_lane_u32(vreinterpret_u32_u8(a), 0);
-                        std::memcpy(cur + x, &out32, 4);
+                        std::memcpy(cur + x, &out32, bpp);
                     }
                 }
 #elif (defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__)
-                if (bpp == 4 && x == 4 && stride >= 8) {
+                if ((bpp == 4 || bpp == 3) && x == bpp && stride >= bpp + 4) {
                     const __m128i k7F = _mm_set1_epi8(0x7F);
                     std::uint32_t a32 = 0;
-                    std::memcpy(&a32, cur, 4);
+                    std::memcpy(&a32, cur, bpp);
                     __m128i a = _mm_cvtsi32_si128(static_cast<int>(a32));
-                    for (; x + 4 <= stride; x += 4) {
+                    for (; x + 4 <= stride; x += bpp) {
                         std::uint32_t f32 = 0, b32 = 0;
                         std::memcpy(&f32, fdata + x, 4);
                         std::memcpy(&b32, prev + x, 4);
@@ -310,7 +351,7 @@ std::optional<RgbaBitmap> decode_png(std::span<const std::uint8_t> bytes) {
                             _mm_and_si128(_mm_srli_epi16(_mm_xor_si128(a, b), 1), k7F));
                         a = _mm_add_epi8(f, avg);
                         const std::uint32_t out32 = static_cast<std::uint32_t>(_mm_cvtsi128_si32(a));
-                        std::memcpy(cur + x, &out32, 4);
+                        std::memcpy(cur + x, &out32, bpp);
                     }
                 }
 #endif
@@ -325,13 +366,13 @@ std::optional<RgbaBitmap> decode_png(std::span<const std::uint8_t> bytes) {
                     cur[x] = static_cast<std::uint8_t>(fdata[x] + prev[x]);
                 }
 #if defined(__aarch64__) || defined(__ARM_NEON)
-                if (bpp == 4 && x == 4 && stride >= 8) {
+                if ((bpp == 4 || bpp == 3) && x == bpp && stride >= bpp + 4) {
                     std::uint32_t a32 = 0, c32 = 0;
-                    std::memcpy(&a32, cur, 4);
-                    std::memcpy(&c32, prev, 4);
+                    std::memcpy(&a32, cur, bpp);
+                    std::memcpy(&c32, prev, bpp);
                     uint8x8_t a8 = vreinterpret_u8_u32(vdup_n_u32(a32));
                     uint8x8_t c8 = vreinterpret_u8_u32(vdup_n_u32(c32));
-                    for (; x + 4 <= stride; x += 4) {
+                    for (; x + 4 <= stride; x += bpp) {
                         std::uint32_t f32 = 0, b32 = 0;
                         std::memcpy(&f32, fdata + x, 4);
                         std::memcpy(&b32, prev + x, 4);
@@ -352,18 +393,18 @@ std::optional<RgbaBitmap> decode_png(std::span<const std::uint8_t> bytes) {
                         a8 = vadd_u8(f8, pred8);
                         c8 = b8;
                         const std::uint32_t out32 = vget_lane_u32(vreinterpret_u32_u8(a8), 0);
-                        std::memcpy(cur + x, &out32, 4);
+                        std::memcpy(cur + x, &out32, bpp);
                     }
                 }
 #elif (defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__)
-                if (bpp == 4 && x == 4 && stride >= 8) {
+                if ((bpp == 4 || bpp == 3) && x == bpp && stride >= bpp + 4) {
                     const __m128i zero = _mm_setzero_si128();
                     std::uint32_t a32 = 0, c32 = 0;
-                    std::memcpy(&a32, cur, 4);
-                    std::memcpy(&c32, prev, 4);
+                    std::memcpy(&a32, cur, bpp);
+                    std::memcpy(&c32, prev, bpp);
                     __m128i a8 = _mm_cvtsi32_si128(static_cast<int>(a32));
                     __m128i c8 = _mm_cvtsi32_si128(static_cast<int>(c32));
-                    for (; x + 4 <= stride; x += 4) {
+                    for (; x + 4 <= stride; x += bpp) {
                         std::uint32_t f32 = 0, b32 = 0;
                         std::memcpy(&f32, fdata + x, 4);
                         std::memcpy(&b32, prev + x, 4);
@@ -384,7 +425,7 @@ std::optional<RgbaBitmap> decode_png(std::span<const std::uint8_t> bytes) {
                         a8 = _mm_add_epi8(f8, _mm_packus_epi16(pred16, pred16));
                         c8 = b8;
                         const std::uint32_t out32 = static_cast<std::uint32_t>(_mm_cvtsi128_si32(a8));
-                        std::memcpy(cur + x, &out32, 4);
+                        std::memcpy(cur + x, &out32, bpp);
                     }
                 }
 #endif
@@ -717,6 +758,8 @@ struct Q90QuantTable {
     alignas(16) std::array<std::uint16_t, 64> q_raw{};
     alignas(16) std::array<std::uint16_t, 64> q4{};     // q * 4 (rounding bias before >> 3)
     alignas(16) std::array<std::uint16_t, 64> recip{};  // ceil(65536 / q) for exact ((v + q4) >> 3) * recip >> 16
+    alignas(16) std::array<std::uint16_t, 64> q4_t{};   // Transposed layout for zero-2nd-transpose NEON FDCT!
+    alignas(16) std::array<std::uint16_t, 64> recip_t{};
 };
 
 consteval Q90QuantTable make_q90_table(const std::array<int, 64>& base) noexcept {
@@ -728,6 +771,9 @@ consteval Q90QuantTable make_q90_table(const std::array<int, 64>& base) noexcept
         t.q_raw[i] = static_cast<std::uint16_t>(q);
         t.q4[i] = static_cast<std::uint16_t>(q * 4);
         t.recip[i] = static_cast<std::uint16_t>((65536u + static_cast<unsigned>(q) - 1u) / static_cast<unsigned>(q));
+        const std::size_t it = (i & 7uz) * 8uz + (i >> 3);
+        t.q4_t[it] = t.q4[i];
+        t.recip_t[it] = t.recip[i];
     }
     return t;
 }
@@ -885,11 +931,13 @@ struct NeonZzTables {
     alignas(16) std::array<std::array<std::uint8_t, 16>, 8> hi{};
 };
 
-consteval NeonZzTables make_neon_zz_tables() noexcept {
+consteval NeonZzTables make_neon_zz_tables_transposed() noexcept {
     NeonZzTables t{};
     for (std::size_t c = 0; c < 8; ++c) {
         for (std::size_t e = 0; e < 8; ++e) {
-            const int src = ZigZag[c * 8 + e];
+            const int orig = ZigZag[c * 8 + e];
+            // Fold the 2nd 8x8 transpose directly into vqtbl4q_u8 gather indices!
+            const int src = (orig & 7) * 8 + (orig >> 3);
             if (src < 32) {
                 t.lo[c][e * 2 + 0] = static_cast<std::uint8_t>(src * 2);
                 t.lo[c][e * 2 + 1] = static_cast<std::uint8_t>(src * 2 + 1);
@@ -906,14 +954,15 @@ consteval NeonZzTables make_neon_zz_tables() noexcept {
     return t;
 }
 
-inline constexpr NeonZzTables kNeonZzTbl = make_neon_zz_tables();
+inline constexpr NeonZzTables kNeonZzTbl = make_neon_zz_tables_transposed();
 
 // Returns 64-bit non-zero bitmask over out_zz[0..63] (bit k == 1 iff out_zz[k] != 0)
 [[nodiscard]] inline std::uint64_t fdct_quant_8x8_neon(
     int16x8_t r0, int16x8_t r1, int16x8_t r2, int16x8_t r3,
     int16x8_t r4, int16x8_t r5, int16x8_t r6, int16x8_t r7,
     const Q90QuantTable& qt, std::int16_t out_zz[64]) noexcept {
-    // Pass 1 (scale << 1) on columns, transpose, Pass 2 on rows, transpose back -> 8*DCT
+    // Pass 1 (scale << 1) on columns, transpose, Pass 2 on rows -> stays transposed;
+    // quantize via transposed qt.{q4_t,recip_t} and gather via transposed kNeonZzTbl (eliminates 2nd transpose!).
     r0 = vshlq_n_s16(r0, 1); r1 = vshlq_n_s16(r1, 1);
     r2 = vshlq_n_s16(r2, 1); r3 = vshlq_n_s16(r3, 1);
     r4 = vshlq_n_s16(r4, 1); r5 = vshlq_n_s16(r5, 1);
@@ -921,15 +970,14 @@ inline constexpr NeonZzTables kNeonZzTbl = make_neon_zz_tables();
     fdct_1d_8col_neon(r0, r1, r2, r3, r4, r5, r6, r7);
     transpose_8x8_s16_neon(r0, r1, r2, r3, r4, r5, r6, r7);
     fdct_1d_8col_neon(r0, r1, r2, r3, r4, r5, r6, r7);
-    transpose_8x8_s16_neon(r0, r1, r2, r3, r4, r5, r6, r7);
 
     // Exact reciprocal-multiply quantization (0 divisions!): sign(v) * ((((abs(v) + q4) >> 3) * recip) >> 16)
     auto quant_row = [&](int16x8_t v, std::size_t off) noexcept -> uint8x16_t {
         v = vrshrq_n_s16(v, 1);
         const int16x8_t sign = vshrq_n_s16(v, 15);
         const uint16x8_t absv = vreinterpretq_u16_s16(vabsq_s16(v));
-        const uint16x8_t q4v = vld1q_u16(qt.q4.data() + off);
-        const uint16x8_t rec = vld1q_u16(qt.recip.data() + off);
+        const uint16x8_t q4v = vld1q_u16(qt.q4_t.data() + off);
+        const uint16x8_t rec = vld1q_u16(qt.recip_t.data() + off);
         const uint16x8_t u = vshrq_n_u16(vaddq_u16(absv, q4v), 3);
         const uint16x4_t lo = vshrn_n_u32(vmull_u16(vget_low_u16(u), vget_low_u16(rec)), 16);
         const uint16x4_t hi = vshrn_n_u32(vmull_high_u16(u, rec), 16);
@@ -2593,10 +2641,26 @@ std::optional<RgbaBitmap> decode_static_webp(std::span<const std::uint8_t> bytes
                     if (static_cast<std::size_t>(dist) > idx || idx + static_cast<std::size_t>(*len) > num_px) {
                         return std::nullopt;
                     }
-                    for (int k = 0; k < *len; ++k) {
-                        std::uint32_t px = argb[idx - static_cast<std::size_t>(dist)];
-                        argb[idx++] = px;
-                        insert_cc(px);
+                    if (cc_bits == 0) {
+                        if (dist == 1) {
+                            std::fill_n(argb_p + idx, *len, argb_p[idx - 1]);
+                            idx += static_cast<std::size_t>(*len);
+                        } else if (dist >= *len) {
+                            std::memcpy(argb_p + idx, argb_p + idx - static_cast<std::size_t>(dist),
+                                        static_cast<std::size_t>(*len) * sizeof(std::uint32_t));
+                            idx += static_cast<std::size_t>(*len);
+                        } else {
+                            for (int k = 0; k < *len; ++k) {
+                                argb_p[idx] = argb_p[idx - static_cast<std::size_t>(dist)];
+                                ++idx;
+                            }
+                        }
+                    } else {
+                        for (int k = 0; k < *len; ++k) {
+                            std::uint32_t px = argb_p[idx - static_cast<std::size_t>(dist)];
+                            argb_p[idx++] = px;
+                            color_cache[(0x1e35a7bdu * px) >> cc_shift] = px;
+                        }
                     }
                 } else {
                     std::size_t cc_idx = *gsym - 280;
@@ -2805,15 +2869,30 @@ std::vector<std::uint8_t> encode_lossless_webp(const RgbaBitmap& bmp) {
             alignas(16) std::uint8_t blk[16];
             const __m128i g_bcast = _mm_setr_epi8(1, 1, 1, -1, 5, 5, 5, -1, 9, 9, 9, -1, 13, 13, 13, -1);
             const __m128i grba_shuf = _mm_setr_epi8(1, 0, 2, 3, 5, 4, 6, 7, 9, 8, 10, 11, 13, 12, 14, 15);
+            const __m128i g_mask = _mm_set1_epi32(0x0000FF00);
             for (; i + 4 <= num_px; i += 4) {
                 const __m128i px = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i * 4));
                 const __m128i g_sub = _mm_shuffle_epi8(px, g_bcast);
                 const __m128i diff = _mm_sub_epi8(px, g_sub);
                 // Put original G into slot 0, R-G into slot 1, B-G into slot 2, A into slot 3
-                const __m128i reord = _mm_shuffle_epi8(_mm_or_si128(_mm_andnot_si128(_mm_set1_epi32(0x0000FF00), diff),
-                                                                    _mm_and_si128(px, _mm_set1_epi32(0x0000FF00))), grba_shuf);
+                const __m128i reord = _mm_shuffle_epi8(_mm_or_si128(_mm_andnot_si128(g_mask, diff),
+                                                                    _mm_and_si128(px, g_mask)), grba_shuf);
                 _mm_store_si128(reinterpret_cast<__m128i*>(blk), rbit16(reord));
                 emit_block_aligned(blk, 16);
+            }
+        } else {
+            alignas(16) std::uint8_t blk[16];
+            const __m128i g_bcast = _mm_setr_epi8(1, 1, 1, -1, 5, 5, 5, -1, 9, 9, 9, -1, 13, 13, 13, -1);
+            const __m128i grb_pack = _mm_setr_epi8(1, 0, 2, 5, 4, 6, 9, 8, 10, 13, 12, 14, -1, -1, -1, -1);
+            const __m128i g_mask = _mm_set1_epi32(0x0000FF00);
+            for (; i + 4 <= num_px; i += 4) {
+                const __m128i px = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i * 4));
+                const __m128i g_sub = _mm_shuffle_epi8(px, g_bcast);
+                const __m128i diff = _mm_sub_epi8(px, g_sub);
+                const __m128i reord = _mm_shuffle_epi8(_mm_or_si128(_mm_andnot_si128(g_mask, diff),
+                                                                    _mm_and_si128(px, g_mask)), grb_pack);
+                _mm_store_si128(reinterpret_cast<__m128i*>(blk), rbit16(reord));
+                emit_block_aligned(blk, 12);
             }
         }
     }
@@ -2865,11 +2944,6 @@ NormalizedMediaImage normalize_media_image(
     }
     if (!decoded || !valid_dimensions(decoded->width, decoded->height)) {
         throw BusinessError(Rejection::Invalid, "Invalid or unsupported image.");
-    }
-
-    // Premultiply alpha for PNG/WebP matching MediaImages.cs SKAlphaType.Premul, or force opaque for JPEG
-    if (format == MediaFormat::Jpeg) {
-        for (std::size_t i = 3; i < decoded->pixels.size(); i += 4) decoded->pixels[i] = 255;
     }
 
     std::vector<std::uint8_t> normalized;

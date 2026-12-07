@@ -1,3 +1,11 @@
+module;
+
+#if defined(__aarch64__) || defined(__ARM_NEON)
+#include <arm_neon.h>
+#elif defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
+
 module fsus.lua;
 
 import std;
@@ -534,13 +542,107 @@ struct LuaTable {
     }
 };
 
-using NativeFn = std::vector<LuaVal>(*)(LuaLimits&, LuaGlobals&, std::span<const LuaVal>);
+struct NativeResultSink {
+    LuaVal inline_buf[8]{};
+    std::size_t count = 0;
+    std::vector<LuaVal> overflow;
+
+    inline void push(const LuaVal& v) {
+        if (count < 8 && overflow.empty()) [[likely]] {
+            inline_buf[count++] = v;
+        } else {
+            if (overflow.empty()) {
+                overflow.reserve(16);
+                overflow.insert(overflow.end(), inline_buf, inline_buf + count);
+            }
+            overflow.push_back(v);
+            ++count;
+        }
+    }
+
+    inline void set1(const LuaVal& v) noexcept {
+        inline_buf[0] = v;
+        count = 1;
+    }
+
+    inline void set2(const LuaVal& v0, const LuaVal& v1) noexcept {
+        inline_buf[0] = v0;
+        inline_buf[1] = v1;
+        count = 2;
+    }
+
+    inline void set3(const LuaVal& v0, const LuaVal& v1, const LuaVal& v2) noexcept {
+        inline_buf[0] = v0;
+        inline_buf[1] = v1;
+        inline_buf[2] = v2;
+        count = 3;
+    }
+
+    [[nodiscard]] inline const LuaVal* data() const noexcept {
+        return overflow.empty() ? inline_buf : overflow.data();
+    }
+};
+
+using NativeFn = void(*)(LuaLimits&, LuaGlobals&, std::span<const LuaVal>, NativeResultSink&);
 
 struct LuaFn {
     const LuaProto* proto = nullptr;
     std::vector<LuaVal*> upvals;
     NativeFn native = nullptr;
+    std::uint8_t native_kind = 0; // 1 = ipairs_iter, 2 = pairs_next
 };
+
+inline void ascii_lower_inplace(char* p, std::size_t n) noexcept {
+    std::size_t i = 0;
+#if defined(__aarch64__) || defined(__ARM_NEON)
+    const uint8x16_t v_A = vdupq_n_u8(static_cast<std::uint8_t>('A'));
+    const uint8x16_t v_Z = vdupq_n_u8(static_cast<std::uint8_t>('Z'));
+    const uint8x16_t v_32 = vdupq_n_u8(0x20u);
+    for (; i + 16 <= n; i += 16) {
+        const uint8x16_t v = vld1q_u8(reinterpret_cast<const std::uint8_t*>(p + i));
+        const uint8x16_t mask = vandq_u8(vcgeq_u8(v, v_A), vcleq_u8(v, v_Z));
+        vst1q_u8(reinterpret_cast<std::uint8_t*>(p + i), vorrq_u8(v, vandq_u8(mask, v_32)));
+    }
+#elif (defined(__x86_64__) || defined(_M_X64)) && defined(__SSE2__)
+    const __m128i v_sub = _mm_set1_epi8(static_cast<char>(128 + 'A'));
+    const __m128i v_lim = _mm_set1_epi8(static_cast<char>(-128 + 26));
+    const __m128i v_32 = _mm_set1_epi8(0x20);
+    for (; i + 16 <= n; i += 16) {
+        const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i));
+        const __m128i mask = _mm_cmplt_epi8(_mm_sub_epi8(v, v_sub), v_lim);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(p + i), _mm_or_si128(v, _mm_and_si128(mask, v_32)));
+    }
+#endif
+    for (; i < n; ++i) {
+        if (p[i] >= 'A' && p[i] <= 'Z') p[i] = static_cast<char>(p[i] + 32);
+    }
+}
+
+inline void ascii_upper_inplace(char* p, std::size_t n) noexcept {
+    std::size_t i = 0;
+#if defined(__aarch64__) || defined(__ARM_NEON)
+    const uint8x16_t v_a = vdupq_n_u8(static_cast<std::uint8_t>('a'));
+    const uint8x16_t v_z = vdupq_n_u8(static_cast<std::uint8_t>('z'));
+    const uint8x16_t v_32 = vdupq_n_u8(0x20u);
+    for (; i + 16 <= n; i += 16) {
+        const uint8x16_t v = vld1q_u8(reinterpret_cast<const std::uint8_t*>(p + i));
+        const uint8x16_t mask = vandq_u8(vcgeq_u8(v, v_a), vcleq_u8(v, v_z));
+        vst1q_u8(reinterpret_cast<std::uint8_t*>(p + i), vbicq_u8(v, vandq_u8(mask, v_32)));
+    }
+#elif (defined(__x86_64__) || defined(_M_X64)) && defined(__SSE2__)
+    const __m128i v_sub = _mm_set1_epi8(static_cast<char>(128 + 'a'));
+    const __m128i v_lim = _mm_set1_epi8(static_cast<char>(-128 + 26));
+    const __m128i v_32 = _mm_set1_epi8(0x20);
+    for (; i + 16 <= n; i += 16) {
+        const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i));
+        const __m128i mask = _mm_cmplt_epi8(_mm_sub_epi8(v, v_sub), v_lim);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(p + i), _mm_andnot_si128(_mm_and_si128(mask, v_32), v));
+    }
+#endif
+    for (; i < n; ++i) {
+        if (p[i] >= 'a' && p[i] <= 'z') p[i] = static_cast<char>(p[i] - 32);
+    }
+}
 
 struct LuaArena {
     template <typename T, std::size_t SlabSize>
@@ -577,11 +679,12 @@ struct LuaArena {
         return t;
     }
 
-    LuaFn* new_fn(const LuaProto* proto = nullptr, NativeFn native = nullptr) {
+    LuaFn* new_fn(const LuaProto* proto = nullptr, NativeFn native = nullptr, std::uint8_t native_kind = 0) {
         LuaFn* f = fns.alloc_raw();
         f->proto = proto;
         f->upvals.clear();
         f->native = native;
+        f->native_kind = native_kind;
         return f;
     }
 
@@ -2291,6 +2394,7 @@ struct CompiledChunkCache {
 // Register-Frame Bytecode Virtual Machine (Zero Heap Allocs per Call/Loop!)
 // =============================================================================
 std::vector<LuaVal> invoke_lua(const LuaVal& callee, std::span<const LuaVal> args, LuaLimits& lim, LuaGlobals& globals);
+LuaVal invoke_lua_one(const LuaVal& callee, std::span<const LuaVal> args, LuaLimits& lim, LuaGlobals& globals);
 
 [[nodiscard]] inline double lua_mod(double ld, double rd) noexcept {
     if (ld >= 0.0 && rd > 0.0 && ld < 4503599627370496.0 && rd < 4503599627370496.0) [[likely]] {
@@ -2330,8 +2434,7 @@ LuaVal table_get_sv(const LuaVal& obj, std::string_view key, LuaLimits& lim, Lua
             if (idx.is_table()) return table_get_sv(idx, key, lim, globals);
             if (idx.is_fn()) {
                 std::array<LuaVal, 2> a = {obj, LuaVal{globals.arena.new_string(key)}};
-                auto r = invoke_lua(idx, a, lim, globals);
-                return r.empty() ? LuaVal{} : r[0];
+                return invoke_lua_one(idx, a, lim, globals);
             }
         }
         return LuaVal{};
@@ -2352,8 +2455,7 @@ LuaVal table_get(const LuaVal& obj, const LuaVal& key, LuaLimits& lim, LuaGlobal
             if (idx.is_table()) return table_get(idx, key, lim, globals);
             if (idx.is_fn()) {
                 std::array<LuaVal, 2> a = {obj, key};
-                auto r = invoke_lua(idx, a, lim, globals);
-                return r.empty() ? LuaVal{} : r[0];
+                return invoke_lua_one(idx, a, lim, globals);
             }
         }
         return LuaVal{};
@@ -3107,11 +3209,52 @@ std::conditional_t<SingleResult, LuaVal, std::vector<LuaVal>> vm_execute_impl(
         }
         VM_CASE(TForCall) {
             owned_str_mask = 0;
+            const LuaVal iter_v = regs[ins.a];
+            if (iter_v.is_fn()) [[likely]] {
+                const LuaFn* ifn = iter_v.as_fn_unchecked();
+                if (ifn->native_kind == 1 && regs[ins.a + 1].is_table() && regs[ins.a + 2].is_num()) [[likely]] {
+                    // Inline zero-alloc ipairs iterator fast path!
+                    const double next_i = regs[ins.a + 2].as_num_unchecked() + 1.0;
+                    const LuaTable* t = regs[ins.a + 1].as_table_unchecked();
+                    LuaVal v;
+                    if (next_i >= 1.0 && next_i <= static_cast<double>(t->array_part.size()) &&
+                        std::floor(next_i) == next_i) [[likely]] {
+                        v = t->array_part[static_cast<std::size_t>(next_i) - 1];
+                    } else {
+                        v = t->rawget(LuaVal{next_i});
+                    }
+                    if (v.is_nil()) {
+                        ip += ins.sbx();
+                    } else {
+                        const LuaVal kv{next_i};
+                        regs[ins.a + 2] = kv;
+                        if (ins.flags >= 1) regs[ins.a + 3] = kv;
+                        if (ins.flags >= 2) regs[ins.a + 4] = v;
+                        for (std::uint8_t vi = 2; vi < ins.flags; ++vi) regs[ins.a + 3 + vi].set_nil();
+                    }
+                    charge_steps(2);
+                    VM_DISPATCH();
+                }
+                if (ifn->native_kind == 2 && regs[ins.a + 1].is_table()) [[likely]] {
+                    // Inline zero-alloc pairs iterator fast path!
+                    const auto [k, v] = regs[ins.a + 1].as_table_unchecked()->next_pair(regs[ins.a + 2]);
+                    if (k.is_nil()) {
+                        ip += ins.sbx();
+                    } else {
+                        regs[ins.a + 2] = k;
+                        if (ins.flags >= 1) regs[ins.a + 3] = k;
+                        if (ins.flags >= 2) regs[ins.a + 4] = v;
+                        for (std::uint8_t vi = 2; vi < ins.flags; ++vi) regs[ins.a + 3 + vi].set_nil();
+                    }
+                    charge_steps(3);
+                    VM_DISPATCH();
+                }
+            }
             {
                 cf->pc = static_cast<std::size_t>(ip - code);
                 sync_steps();
                 std::array<LuaVal, 2> ia = {regs[ins.a + 1], regs[ins.a + 2]};
-                auto res = invoke_lua(regs[ins.a], ia, lim, globals);
+                auto res = invoke_lua(iter_v, ia, lim, globals);
                 reload_steps();
                 regs = pool.stack.data() + cf->base;
                 if (res.empty() || res[0].is_nil()) {
@@ -3159,6 +3302,19 @@ std::conditional_t<SingleResult, LuaVal, std::vector<LuaVal>> vm_execute_impl(
             clear_owned(ins.b);
             const LuaVal recv = regs[ins.b];
             regs[ins.a + 1] = recv;
+            if (recv.is_table()) [[likely]] {
+                const auto& t = *recv.as_table_unchecked();
+                if (!t.metatable) [[likely]] {
+                    regs[ins.a] = t.rawget_sv(pr->names[ins.c]);
+                    VM_DISPATCH();
+                }
+            } else if (recv.is_str()) [[likely]] {
+                const LuaVal slib = globals.get("string");
+                if (slib.is_table() && !slib.as_table_unchecked()->metatable) [[likely]] {
+                    regs[ins.a] = slib.as_table_unchecked()->rawget_sv(pr->names[ins.c]);
+                    VM_DISPATCH();
+                }
+            }
             cf->pc = static_cast<std::size_t>(ip - code);
             sync_steps();
             const LuaVal val = table_get_sv(recv, pr->names[ins.c], lim, globals);
@@ -3191,26 +3347,27 @@ std::conditional_t<SingleResult, LuaVal, std::vector<LuaVal>> vm_execute_impl(
                     cf->pc = static_cast<std::size_t>(ip - code);
                     sync_steps();
                     pool.active_top = std::max(pool.active_top, cf->base + ins.a + 1 + nargs);
-                    std::vector<LuaVal> nres_vec;
+                    NativeResultSink nres;
                     if (nargs <= 6) {
                         std::array<LuaVal, 6> sargs;
                         for (std::size_t i = 0; i < nargs; ++i) sargs[i] = regs[ins.a + 1 + i];
-                        nres_vec = fn->native(lim, globals, std::span<const LuaVal>(sargs.data(), nargs));
+                        fn->native(lim, globals, std::span<const LuaVal>(sargs.data(), nargs), nres);
                     } else {
                         std::vector<LuaVal> vargs(regs + ins.a + 1, regs + ins.a + 1 + nargs);
-                        nres_vec = fn->native(lim, globals, vargs);
+                        fn->native(lim, globals, vargs, nres);
                     }
                     reload_steps();
                     pool.active_top = cf->base + pr->max_regs;
                     regs = pool.stack.data() + cf->base;
+                    const LuaVal* rdata = nres.data();
                     if (ins.c == kMulti) {
-                        ensure_stack(cf->base + ins.a + nres_vec.size() + 4);
+                        ensure_stack(cf->base + ins.a + nres.count + 4);
                         regs = pool.stack.data() + cf->base;
-                        for (std::size_t i = 0; i < nres_vec.size(); ++i) regs[ins.a + i] = nres_vec[i];
-                        cf->open_top = cf->base + ins.a + nres_vec.size();
+                        for (std::size_t i = 0; i < nres.count; ++i) regs[ins.a + i] = rdata[i];
+                        cf->open_top = cf->base + ins.a + nres.count;
                     } else {
                         for (std::uint16_t i = 0; i < ins.c; ++i) {
-                            if (i < nres_vec.size()) regs[ins.a + i] = nres_vec[i];
+                            if (i < nres.count) regs[ins.a + i] = rdata[i];
                             else regs[ins.a + i].set_nil();
                         }
                     }
@@ -3368,8 +3525,9 @@ LuaVal invoke_lua_one(const LuaVal& callee, std::span<const LuaVal> args, LuaLim
     if (fn->native) {
         if (++lim.depth > MaxLuaRecursionDepth) throw LuaError("Lua recursion depth exceeded", true);
         struct DepthGuard { std::size_t& d; ~DepthGuard() { --d; } } dg{lim.depth};
-        auto r = fn->native(lim, globals, args);
-        return r.empty() ? LuaVal{} : r[0];
+        NativeResultSink out;
+        fn->native(lim, globals, args, out);
+        return out.count == 0 ? LuaVal{} : out.data()[0];
     }
     return vm_execute_one(fn, args, lim, globals);
 }
@@ -3387,7 +3545,10 @@ std::vector<LuaVal> invoke_lua(const LuaVal& callee, std::span<const LuaVal> arg
     if (fn->native) {
         if (++lim.depth > MaxLuaRecursionDepth) throw LuaError("Lua recursion depth exceeded", true);
         struct DepthGuard { std::size_t& d; ~DepthGuard() { --d; } } dg{lim.depth};
-        return fn->native(lim, globals, args);
+        NativeResultSink out;
+        fn->native(lim, globals, args, out);
+        if (!out.overflow.empty()) return std::move(out.overflow);
+        return std::vector<LuaVal>(out.inline_buf, out.inline_buf + out.count);
     }
     return vm_execute(fn, args, lim, globals);
 }
@@ -3467,100 +3628,106 @@ LuaTable build_sandbox_stdlib() {
     LuaArena& sa = stdlib_lua_arena();
     LuaTable g;
 
-    g.rawset_sv("type", make_native([](LuaLimits&, LuaGlobals&, std::span<const LuaVal> a) -> std::vector<LuaVal> {
-        if (a.empty() || a[0].is_nil()) return {LuaVal{&kStrNil}};
-        if (a[0].is_bool()) return {LuaVal{&kStrBoolean}};
-        if (a[0].is_num()) return {LuaVal{&kStrNumber}};
-        if (a[0].is_str()) return {LuaVal{&kStrString}};
-        if (a[0].is_table()) return {LuaVal{&kStrTable}};
-        return {LuaVal{&kStrFunction}};
+    g.rawset_sv("type", make_native([](LuaLimits&, LuaGlobals&, std::span<const LuaVal> a, NativeResultSink& out) {
+        if (a.empty() || a[0].is_nil()) { out.set1(LuaVal{&kStrNil}); return; }
+        if (a[0].is_bool()) { out.set1(LuaVal{&kStrBoolean}); return; }
+        if (a[0].is_num()) { out.set1(LuaVal{&kStrNumber}); return; }
+        if (a[0].is_str()) { out.set1(LuaVal{&kStrString}); return; }
+        if (a[0].is_table()) { out.set1(LuaVal{&kStrTable}); return; }
+        out.set1(LuaVal{&kStrFunction});
     }, sa), sa);
-    g.rawset_sv("tostring", make_native([](LuaLimits&, LuaGlobals& gl, std::span<const LuaVal> a) -> std::vector<LuaVal> {
-        if (a.empty()) return {LuaVal{&kStrNil}};
-        if (a[0].is_str()) return {a[0]};
-        return {LuaVal{gl.arena.new_string(a[0].to_str())}};
+    g.rawset_sv("tostring", make_native([](LuaLimits&, LuaGlobals& gl, std::span<const LuaVal> a, NativeResultSink& out) {
+        if (a.empty()) { out.set1(LuaVal{&kStrNil}); return; }
+        if (a[0].is_str()) { out.set1(a[0]); return; }
+        out.set1(LuaVal{gl.arena.new_string(a[0].to_str())});
     }, sa), sa);
-    g.rawset_sv("tonumber", make_native([](LuaLimits&, LuaGlobals&, std::span<const LuaVal> a) -> std::vector<LuaVal> {
-        if (a.empty()) return {LuaVal{}};
-        if (auto n = a[0].try_as_num()) return {LuaVal{*n}};
-        return {LuaVal{}};
+    g.rawset_sv("tonumber", make_native([](LuaLimits&, LuaGlobals&, std::span<const LuaVal> a, NativeResultSink& out) {
+        if (a.empty()) { out.set1(LuaVal{}); return; }
+        if (auto n = a[0].try_as_num()) { out.set1(LuaVal{*n}); return; }
+        out.set1(LuaVal{});
     }, sa), sa);
-    g.rawset_sv("error", make_native([](LuaLimits&, LuaGlobals&, std::span<const LuaVal> a) -> std::vector<LuaVal> {
+    g.rawset_sv("error", make_native([](LuaLimits&, LuaGlobals&, std::span<const LuaVal> a, NativeResultSink&) {
         throw LuaError(a.empty() ? "Lua error" : a[0].to_str());
     }, sa), sa);
-    g.rawset_sv("assert", make_native([](LuaLimits&, LuaGlobals&, std::span<const LuaVal> a) -> std::vector<LuaVal> {
+    g.rawset_sv("assert", make_native([](LuaLimits&, LuaGlobals&, std::span<const LuaVal> a, NativeResultSink& out) {
         if (a.empty() || !a[0].truthy()) throw LuaError(a.size() >= 2 ? a[1].to_str() : "assertion failed!");
-        return std::vector<LuaVal>(a.begin(), a.end());
+        for (const auto& v : a) out.push(v);
     }, sa), sa);
-    g.rawset_sv("pcall", make_native([](LuaLimits& l, LuaGlobals& gl, std::span<const LuaVal> a) -> std::vector<LuaVal> {
-        if (a.empty()) return {LuaVal{false}, LuaVal{&kStrMissingFn}};
+    g.rawset_sv("pcall", make_native([](LuaLimits& l, LuaGlobals& gl, std::span<const LuaVal> a, NativeResultSink& out) {
+        if (a.empty()) { out.set2(LuaVal{false}, LuaVal{&kStrMissingFn}); return; }
         try {
             auto r = invoke_lua(a[0], a.subspan(1), l, gl);
-            std::vector<LuaVal> out; out.reserve(r.size() + 1);
-            out.push_back(LuaVal{true});
-            for (const auto& v : r) out.push_back(v);
-            return out;
+            out.push(LuaVal{true});
+            for (const auto& v : r) out.push(v);
         } catch (const LuaError& ex) {
             if (ex.uncatchable) throw;
-            return {LuaVal{false}, LuaVal{gl.arena.new_string(ex.what())}};
+            out.set2(LuaVal{false}, LuaVal{gl.arena.new_string(ex.what())});
         } catch (const std::exception& ex) {
-            return {LuaVal{false}, LuaVal{gl.arena.new_string(ex.what())}};
+            out.set2(LuaVal{false}, LuaVal{gl.arena.new_string(ex.what())});
         }
     }, sa), sa);
-    g.rawset_sv("setmetatable", make_native([](LuaLimits&, LuaGlobals&, std::span<const LuaVal> a) -> std::vector<LuaVal> {
+    g.rawset_sv("setmetatable", make_native([](LuaLimits&, LuaGlobals&, std::span<const LuaVal> a, NativeResultSink& out) {
         if (a.size() < 2 || !a[0].is_table()) throw LuaError("setmetatable expects table");
         auto& t = *a[0].as_table_unchecked();
         if (t.read_only) throw LuaError("Cannot modify read-only stdlib table");
         t.metatable = a[1].is_table() ? a[1].as_table_unchecked() : nullptr;
-        return {a[0]};
+        out.set1(a[0]);
     }, sa), sa);
-    g.rawset_sv("getmetatable", make_native([](LuaLimits&, LuaGlobals&, std::span<const LuaVal> a) -> std::vector<LuaVal> {
-        if (a.empty() || !a[0].is_table() || !a[0].as_table_unchecked()->metatable) return {LuaVal{}};
-        return {LuaVal{a[0].as_table_unchecked()->metatable}};
+    g.rawset_sv("getmetatable", make_native([](LuaLimits&, LuaGlobals&, std::span<const LuaVal> a, NativeResultSink& out) {
+        if (a.empty() || !a[0].is_table() || !a[0].as_table_unchecked()->metatable) { out.set1(LuaVal{}); return; }
+        out.set1(LuaVal{a[0].as_table_unchecked()->metatable});
     }, sa), sa);
-    g.rawset_sv("ipairs", make_native([](LuaLimits&, LuaGlobals&, std::span<const LuaVal> a) -> std::vector<LuaVal> {
-        static LuaFn kIpairsIterFn{nullptr, {}, [](LuaLimits&, LuaGlobals&, std::span<const LuaVal> ia) -> std::vector<LuaVal> {
-            if (ia.size() < 2 || !ia[0].is_table()) return {LuaVal{}};
+    g.rawset_sv("ipairs", make_native([](LuaLimits&, LuaGlobals&, std::span<const LuaVal> a, NativeResultSink& out) {
+        static LuaFn kIpairsIterFn{nullptr, {}, [](LuaLimits&, LuaGlobals&, std::span<const LuaVal> ia, NativeResultSink& iout) {
+            if (ia.size() < 2 || !ia[0].is_table()) { iout.set1(LuaVal{}); return; }
             double next_i = ia[1].as_num() + 1.0;
             LuaVal v = ia[0].as_table_unchecked()->rawget(LuaVal{next_i});
-            if (v.is_nil()) return {LuaVal{}};
-            return {LuaVal{next_i}, v};
-        }};
-        return {LuaVal{&kIpairsIterFn}, a.empty() ? LuaVal{} : a[0], LuaVal{0.0}};
+            if (v.is_nil()) { iout.set1(LuaVal{}); return; }
+            iout.set2(LuaVal{next_i}, v);
+        }, 1};
+        out.set3(LuaVal{&kIpairsIterFn}, a.empty() ? LuaVal{} : a[0], LuaVal{0.0});
     }, sa), sa);
-    g.rawset_sv("pairs", make_native([](LuaLimits&, LuaGlobals&, std::span<const LuaVal> a) -> std::vector<LuaVal> {
-        static LuaFn kPairsNextFn{nullptr, {}, [](LuaLimits&, LuaGlobals&, std::span<const LuaVal> ia) -> std::vector<LuaVal> {
-            if (ia.empty() || !ia[0].is_table()) return {LuaVal{}};
+    g.rawset_sv("pairs", make_native([](LuaLimits&, LuaGlobals&, std::span<const LuaVal> a, NativeResultSink& out) {
+        static LuaFn kPairsNextFn{nullptr, {}, [](LuaLimits&, LuaGlobals&, std::span<const LuaVal> ia, NativeResultSink& iout) {
+            if (ia.empty() || !ia[0].is_table()) { iout.set1(LuaVal{}); return; }
             const auto& t = *ia[0].as_table_unchecked();
             LuaVal prev = (ia.size() >= 2) ? ia[1] : LuaVal{};
             auto [k, v] = t.next_pair(prev);
-            if (k.is_nil()) return {LuaVal{}};
-            return {k, v};
-        }};
-        return {LuaVal{&kPairsNextFn}, a.empty() ? LuaVal{} : a[0], LuaVal{}};
+            if (k.is_nil()) { iout.set1(LuaVal{}); return; }
+            iout.set2(k, v);
+        }, 2};
+        out.set3(LuaVal{&kPairsNextFn}, a.empty() ? LuaVal{} : a[0], LuaVal{});
     }, sa), sa);
 
     // string.* library
     LuaTable* str_lib = sa.new_table();
-    str_lib->rawset_sv("len", make_native([](LuaLimits&, LuaGlobals&, std::span<const LuaVal> a) -> std::vector<LuaVal> {
-        if (a.empty()) return {LuaVal{0.0}};
-        if (a[0].is_str()) return {LuaVal{static_cast<double>(a[0].as_str_unchecked().size())}};
-        return {LuaVal{static_cast<double>(a[0].to_str().size())}};
+    str_lib->rawset_sv("len", make_native([](LuaLimits&, LuaGlobals&, std::span<const LuaVal> a, NativeResultSink& out) {
+        if (a.empty()) { out.set1(LuaVal{0.0}); return; }
+        if (a[0].is_str()) { out.set1(LuaVal{static_cast<double>(a[0].as_str_unchecked().size())}); return; }
+        out.set1(LuaVal{static_cast<double>(a[0].to_str().size())});
     }, sa), sa);
-    str_lib->rawset_sv("lower", make_native([](LuaLimits&, LuaGlobals& gl, std::span<const LuaVal> a) -> std::vector<LuaVal> {
-        std::string s = a.empty() ? "" : a[0].to_str();
-        for (char& c : s) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
-        return {LuaVal{gl.arena.new_string(std::move(s))}};
+    str_lib->rawset_sv("lower", make_native([](LuaLimits&, LuaGlobals& gl, std::span<const LuaVal> a, NativeResultSink& out) {
+        std::string* dst = gl.arena.strings.alloc_raw();
+        if (a.empty()) { dst->clear(); }
+        else if (a[0].is_str()) { *dst = a[0].as_str_unchecked(); }
+        else { *dst = a[0].to_str(); }
+        ascii_lower_inplace(dst->data(), dst->size());
+        out.set1(LuaVal{static_cast<const std::string*>(dst)});
     }, sa), sa);
-    str_lib->rawset_sv("upper", make_native([](LuaLimits&, LuaGlobals& gl, std::span<const LuaVal> a) -> std::vector<LuaVal> {
-        std::string s = a.empty() ? "" : a[0].to_str();
-        for (char& c : s) if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
-        return {LuaVal{gl.arena.new_string(std::move(s))}};
+    str_lib->rawset_sv("upper", make_native([](LuaLimits&, LuaGlobals& gl, std::span<const LuaVal> a, NativeResultSink& out) {
+        std::string* dst = gl.arena.strings.alloc_raw();
+        if (a.empty()) { dst->clear(); }
+        else if (a[0].is_str()) { *dst = a[0].as_str_unchecked(); }
+        else { *dst = a[0].to_str(); }
+        ascii_upper_inplace(dst->data(), dst->size());
+        out.set1(LuaVal{static_cast<const std::string*>(dst)});
     }, sa), sa);
-    str_lib->rawset_sv("sub", make_native([](LuaLimits&, LuaGlobals& gl, std::span<const LuaVal> a) -> std::vector<LuaVal> {
-        if (a.size() < 2) return {LuaVal{&kStrEmpty}};
-        std::string s = a[0].to_str();
-        const auto len = static_cast<std::int64_t>(s.size());
+    str_lib->rawset_sv("sub", make_native([](LuaLimits&, LuaGlobals& gl, std::span<const LuaVal> a, NativeResultSink& out) {
+        if (a.size() < 2) { out.set1(LuaVal{&kStrEmpty}); return; }
+        std::string tmp_s;
+        std::string_view sv = a[0].is_str() ? std::string_view(a[0].as_str_unchecked())
+                                            : std::string_view(tmp_s = a[0].to_str());
+        const auto len = static_cast<std::int64_t>(sv.size());
         std::int64_t i = clamp_lua_str_index(a[1].as_num(), -(len + 1), len + 1);
         std::int64_t j = (a.size() >= 3 && !a[2].is_nil())
             ? clamp_lua_str_index(a[2].as_num(), -(len + 1), len)
@@ -3569,43 +3736,52 @@ LuaTable build_sandbox_stdlib() {
         if (j < 0) j = len + j + 1;
         i = std::max<std::int64_t>(1, i);
         j = std::min<std::int64_t>(len, j);
-        if (i > j) return {LuaVal{&kStrEmpty}};
-        return {LuaVal{gl.arena.new_string(std::string_view(s).substr(static_cast<std::size_t>(i - 1), static_cast<std::size_t>(j - i + 1)))}};
+        if (i > j) { out.set1(LuaVal{&kStrEmpty}); return; }
+        out.set1(LuaVal{gl.arena.new_string(sv.substr(static_cast<std::size_t>(i - 1), static_cast<std::size_t>(j - i + 1)))});
     }, sa), sa);
-    str_lib->rawset_sv("find", make_native([](LuaLimits&, LuaGlobals&, std::span<const LuaVal> a) -> std::vector<LuaVal> {
-        if (a.size() < 2) return {LuaVal{}};
-        std::string s = a[0].to_str();
-        std::string pat = a[1].to_str();
-        const auto len = static_cast<std::int64_t>(s.size());
+    str_lib->rawset_sv("find", make_native([](LuaLimits&, LuaGlobals&, std::span<const LuaVal> a, NativeResultSink& out) {
+        if (a.size() < 2) { out.set1(LuaVal{}); return; }
+        std::string tmp_s, tmp_p;
+        std::string_view sv = a[0].is_str() ? std::string_view(a[0].as_str_unchecked())
+                                            : std::string_view(tmp_s = a[0].to_str());
+        std::string_view pat = a[1].is_str() ? std::string_view(a[1].as_str_unchecked())
+                                             : std::string_view(tmp_p = a[1].to_str());
+        const auto len = static_cast<std::int64_t>(sv.size());
         std::int64_t init_i = (a.size() >= 3 && !a[2].is_nil())
             ? clamp_lua_str_index(a[2].as_num(), -(len + 1), len + 1)
             : 1;
         if (init_i < 0) init_i = len + init_i + 1;
         const std::size_t init = static_cast<std::size_t>(std::max<std::int64_t>(1, init_i) - 1);
-        if (init > s.size()) return {LuaVal{}};
-        auto pos = s.find(pat, init);
-        if (pos == std::string::npos) return {LuaVal{}};
-        return {LuaVal{static_cast<double>(pos + 1)}, LuaVal{static_cast<double>(pos + pat.size())}};
+        if (init > sv.size()) { out.set1(LuaVal{}); return; }
+        auto pos = sv.find(pat, init);
+        if (pos == std::string_view::npos) { out.set1(LuaVal{}); return; }
+        out.set2(LuaVal{static_cast<double>(pos + 1)}, LuaVal{static_cast<double>(pos + pat.size())});
     }, sa), sa);
-    str_lib->rawset_sv("gsub", make_native([](LuaLimits& l, LuaGlobals& gl, std::span<const LuaVal> a) -> std::vector<LuaVal> {
-        if (a.size() < 3) return {a.empty() ? LuaVal{&kStrEmpty} : a[0], LuaVal{0.0}};
-        std::string s = a[0].to_str(), from = a[1].to_str(), to = a[2].to_str();
-        if (from.empty()) return {LuaVal{gl.arena.new_string(std::move(s))}, LuaVal{0.0}};
-        std::string out; out.reserve(s.size()); std::size_t pos = 0; int cnt = 0;
+    str_lib->rawset_sv("gsub", make_native([](LuaLimits& l, LuaGlobals& gl, std::span<const LuaVal> a, NativeResultSink& out) {
+        if (a.size() < 3) { out.set2(a.empty() ? LuaVal{&kStrEmpty} : a[0], LuaVal{0.0}); return; }
+        std::string tmp_s, tmp_f, tmp_t;
+        std::string_view sv = a[0].is_str() ? std::string_view(a[0].as_str_unchecked()) : std::string_view(tmp_s = a[0].to_str());
+        std::string_view from = a[1].is_str() ? std::string_view(a[1].as_str_unchecked()) : std::string_view(tmp_f = a[1].to_str());
+        std::string_view to = a[2].is_str() ? std::string_view(a[2].as_str_unchecked()) : std::string_view(tmp_t = a[2].to_str());
+        if (from.empty()) {
+            out.set2(a[0].is_str() ? a[0] : LuaVal{gl.arena.new_string(sv)}, LuaVal{0.0});
+            return;
+        }
+        std::string res; res.reserve(sv.size()); std::size_t pos = 0; int cnt = 0;
         while (true) {
-            auto f = s.find(from, pos);
-            if (f == std::string::npos) { out.append(s.data() + pos, s.size() - pos); break; }
-            out.append(s.data() + pos, f - pos); out.append(to);
+            auto f = sv.find(from, pos);
+            if (f == std::string_view::npos) { res.append(sv.data() + pos, sv.size() - pos); break; }
+            res.append(sv.data() + pos, f - pos); res.append(to.data(), to.size());
             pos = f + from.size(); ++cnt; l.tick(to.size());
         }
-        return {LuaVal{gl.arena.new_string(std::move(out))}, LuaVal{static_cast<double>(cnt)}};
+        out.set2(LuaVal{gl.arena.new_string(std::move(res))}, LuaVal{static_cast<double>(cnt)});
     }, sa), sa);
     str_lib->read_only = true;
     g.rawset_sv("string", LuaVal{str_lib}, sa);
 
     // table.* library
     LuaTable* tbl_lib = sa.new_table();
-    tbl_lib->rawset_sv("insert", make_native([](LuaLimits& l, LuaGlobals&, std::span<const LuaVal> a) -> std::vector<LuaVal> {
+    tbl_lib->rawset_sv("insert", make_native([](LuaLimits& l, LuaGlobals&, std::span<const LuaVal> a, NativeResultSink&) {
         if (a.size() < 2 || !a[0].is_table()) throw LuaError("table.insert expects table");
         auto& t = *a[0].as_table_unchecked();
         std::int64_t len = t.array_len();
@@ -3620,63 +3796,103 @@ LuaTable build_sandbox_stdlib() {
             }
             t.rawset(LuaVal{static_cast<double>(pos)}, a[2]);
         }
-        return {};
     }, sa), sa);
-    tbl_lib->rawset_sv("concat", make_native([](LuaLimits& l, LuaGlobals& gl, std::span<const LuaVal> a) -> std::vector<LuaVal> {
-        if (a.empty() || !a[0].is_table()) return {LuaVal{&kStrEmpty}};
+    tbl_lib->rawset_sv("concat", make_native([](LuaLimits& l, LuaGlobals& gl, std::span<const LuaVal> a, NativeResultSink& out) {
+        if (a.empty() || !a[0].is_table()) { out.set1(LuaVal{&kStrEmpty}); return; }
         const auto& t = *a[0].as_table_unchecked();
-        std::string sep = (a.size() >= 2 && !a[1].is_nil()) ? a[1].to_str() : "";
-        std::int64_t len = t.array_len();
-        std::string out;
+        std::string tmp_sep;
+        std::string_view sep = (a.size() >= 2 && !a[1].is_nil())
+            ? (a[1].is_str() ? std::string_view(a[1].as_str_unchecked()) : std::string_view(tmp_sep = a[1].to_str()))
+            : std::string_view{};
+        const std::int64_t len = t.array_len();
+        if (len <= 0) { out.set1(LuaVal{&kStrEmpty}); return; }
+        const std::size_t n = static_cast<std::size_t>(len);
+        std::string* dst = gl.arena.strings.alloc_raw();
+        dst->clear();
+        if (n <= t.array_part.size()) [[likely]] {
+            std::size_t total = (n - 1) * sep.size();
+            bool all_str = true;
+            for (std::size_t i = 0; i < n; ++i) {
+                if (t.array_part[i].is_str()) total += t.array_part[i].as_str_unchecked().size();
+                else { all_str = false; total += 16; }
+            }
+            dst->reserve(total);
+            if (all_str) [[likely]] {
+                for (std::size_t i = 0; i < n; ++i) {
+                    if (i > 0 && !sep.empty()) dst->append(sep.data(), sep.size());
+                    const auto& s = t.array_part[i].as_str_unchecked();
+                    dst->append(s.data(), s.size());
+                }
+                l.tick(n * 8);
+                out.set1(LuaVal{static_cast<const std::string*>(dst)});
+                return;
+            }
+            for (std::size_t i = 0; i < n; ++i) {
+                if (i > 0 && !sep.empty()) dst->append(sep.data(), sep.size());
+                if (t.array_part[i].is_str()) {
+                    const auto& s = t.array_part[i].as_str_unchecked();
+                    dst->append(s.data(), s.size());
+                } else {
+                    dst->append(t.array_part[i].to_str());
+                }
+                l.tick(8);
+            }
+            out.set1(LuaVal{static_cast<const std::string*>(dst)});
+            return;
+        }
         for (std::int64_t i = 1; i <= len; ++i) {
-            if (i > 1) out += sep;
-            out += t.rawget(LuaVal{static_cast<double>(i)}).to_str();
+            if (i > 1 && !sep.empty()) dst->append(sep.data(), sep.size());
+            const LuaVal el = t.rawget(LuaVal{static_cast<double>(i)});
+            if (el.is_str()) dst->append(el.as_str_unchecked());
+            else dst->append(el.to_str());
             l.tick(8);
         }
-        return {LuaVal{gl.arena.new_string(std::move(out))}};
+        out.set1(LuaVal{static_cast<const std::string*>(dst)});
     }, sa), sa);
     tbl_lib->read_only = true;
     g.rawset_sv("table", LuaVal{tbl_lib}, sa);
 
     // math.* library (deterministic — no math.random!)
     LuaTable* math_lib = sa.new_table();
-    math_lib->rawset_sv("floor", make_native([](LuaLimits&, LuaGlobals&, std::span<const LuaVal> a) -> std::vector<LuaVal> {
+    math_lib->rawset_sv("floor", make_native([](LuaLimits&, LuaGlobals&, std::span<const LuaVal> a, NativeResultSink& out) {
         if (a.empty()) throw LuaError("Expected number");
-        return {LuaVal{std::floor(a[0].as_num())}};
+        out.set1(LuaVal{std::floor(a[0].as_num())});
     }, sa), sa);
-    math_lib->rawset_sv("ceil", make_native([](LuaLimits&, LuaGlobals&, std::span<const LuaVal> a) -> std::vector<LuaVal> {
+    math_lib->rawset_sv("ceil", make_native([](LuaLimits&, LuaGlobals&, std::span<const LuaVal> a, NativeResultSink& out) {
         if (a.empty()) throw LuaError("Expected number");
-        return {LuaVal{std::ceil(a[0].as_num())}};
+        out.set1(LuaVal{std::ceil(a[0].as_num())});
     }, sa), sa);
-    math_lib->rawset_sv("abs", make_native([](LuaLimits&, LuaGlobals&, std::span<const LuaVal> a) -> std::vector<LuaVal> {
+    math_lib->rawset_sv("abs", make_native([](LuaLimits&, LuaGlobals&, std::span<const LuaVal> a, NativeResultSink& out) {
         if (a.empty()) throw LuaError("Expected number");
-        return {LuaVal{std::abs(a[0].as_num())}};
+        out.set1(LuaVal{std::abs(a[0].as_num())});
     }, sa), sa);
-    math_lib->rawset_sv("sqrt", make_native([](LuaLimits&, LuaGlobals&, std::span<const LuaVal> a) -> std::vector<LuaVal> {
+    math_lib->rawset_sv("sqrt", make_native([](LuaLimits&, LuaGlobals&, std::span<const LuaVal> a, NativeResultSink& out) {
         if (a.empty()) throw LuaError("Expected number");
-        return {LuaVal{std::sqrt(a[0].as_num())}};
+        out.set1(LuaVal{std::sqrt(a[0].as_num())});
     }, sa), sa);
-    math_lib->rawset_sv("min", make_native([](LuaLimits&, LuaGlobals&, std::span<const LuaVal> a) -> std::vector<LuaVal> {
+    math_lib->rawset_sv("min", make_native([](LuaLimits&, LuaGlobals&, std::span<const LuaVal> a, NativeResultSink& out) {
         if (a.empty()) throw LuaError("Expected number");
-        double m = a[0].as_num(); for (std::size_t i = 1; i < a.size(); ++i) m = std::min(m, a[i].as_num()); return {LuaVal{m}};
+        double m = a[0].as_num(); for (std::size_t i = 1; i < a.size(); ++i) m = std::min(m, a[i].as_num());
+        out.set1(LuaVal{m});
     }, sa), sa);
-    math_lib->rawset_sv("max", make_native([](LuaLimits&, LuaGlobals&, std::span<const LuaVal> a) -> std::vector<LuaVal> {
+    math_lib->rawset_sv("max", make_native([](LuaLimits&, LuaGlobals&, std::span<const LuaVal> a, NativeResultSink& out) {
         if (a.empty()) throw LuaError("Expected number");
-        double m = a[0].as_num(); for (std::size_t i = 1; i < a.size(); ++i) m = std::max(m, a[i].as_num()); return {LuaVal{m}};
+        double m = a[0].as_num(); for (std::size_t i = 1; i < a.size(); ++i) m = std::max(m, a[i].as_num());
+        out.set1(LuaVal{m});
     }, sa), sa);
     math_lib->read_only = true;
     g.rawset_sv("math", LuaVal{math_lib}, sa);
 
     // json.* helper library
     LuaTable* json_lib = sa.new_table();
-    json_lib->rawset_sv("encode", make_native([](LuaLimits&, LuaGlobals& gl, std::span<const LuaVal> a) -> std::vector<LuaVal> {
-        if (a.empty()) return {LuaVal{&kStrNullJson}};
-        return {LuaVal{gl.arena.new_string(json::stringify(lua_to_json(a[0])))}};
+    json_lib->rawset_sv("encode", make_native([](LuaLimits&, LuaGlobals& gl, std::span<const LuaVal> a, NativeResultSink& out) {
+        if (a.empty()) { out.set1(LuaVal{&kStrNullJson}); return; }
+        out.set1(LuaVal{gl.arena.new_string(json::stringify(lua_to_json(a[0])))});
     }, sa), sa);
-    json_lib->rawset_sv("decode", make_native([](LuaLimits&, LuaGlobals& gl, std::span<const LuaVal> a) -> std::vector<LuaVal> {
-        if (a.empty() || !a[0].is_str()) return {LuaVal{}};
+    json_lib->rawset_sv("decode", make_native([](LuaLimits&, LuaGlobals& gl, std::span<const LuaVal> a, NativeResultSink& out) {
+        if (a.empty() || !a[0].is_str()) { out.set1(LuaVal{}); return; }
         auto p = json::parse(a[0].as_str_unchecked());
-        return {p ? json_to_lua(*p, gl.arena) : LuaVal{}};
+        out.set1(p ? json_to_lua(*p, gl.arena) : LuaVal{});
     }, sa), sa);
     json_lib->read_only = true;
     g.rawset_sv("json", LuaVal{json_lib}, sa);

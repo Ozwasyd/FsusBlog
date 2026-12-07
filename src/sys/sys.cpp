@@ -246,9 +246,9 @@ public:
             active_ctx_ = ctx;
             active_count_ = count;
             active_helpers_ = active_helpers;
-            // Use chunk=1 for heavy/medium batches (<= 256 items, e.g. SLH-DSA subtrees) so slower
-            // Efficiency cores on heterogeneous CPUs never stall the tail with multi-item chunks.
-            active_chunk_ = (count <= 256)
+            // Use chunk=1 for heavy/medium batches (<= 512 items, e.g. SLH-DSA 16-leaf subtrees & FORS)
+            // so slower Efficiency cores on heterogeneous CPUs never stall the tail with multi-item chunks.
+            active_chunk_ = (count <= 512)
                 ? 1
                 : std::clamp<std::size_t>(count / ((active_helpers + 1) * 16), 1, 16);
             next_idx_.store(0, std::memory_order_relaxed);

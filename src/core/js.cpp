@@ -1,3 +1,11 @@
+module;
+
+#if defined(__aarch64__) || defined(__ARM_NEON)
+#include <arm_neon.h>
+#elif defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
+
 module fsus.js;
 
 import std;
@@ -290,6 +298,11 @@ struct NfaProgram {
     std::uint16_t start_pc = 0;
     bool anchored_start = false;
     bool icase = false;
+    bool has_start_filter = false;
+    std::uint8_t single_start_mode = 0; // 0=bitset, 1=exact byte, 2=ascii letter ci (lower in single_start_byte)
+    std::uint8_t single_start_byte = 0;
+    NfaBitset start_filter{};
+    std::vector<std::uint16_t> start_states;
 
     static void add_class_escape(NfaBitset& bs, char esc) noexcept {
         auto add_digits = [&]() { for (int c = '0'; c <= '9'; ++c) bs.set(static_cast<std::uint8_t>(c)); };
@@ -661,7 +674,110 @@ struct NfaProgram {
         c.patch(frag.outs, match_pc);
         prog.start_pc = frag.start;
         prog.anchored_start = (prog.insts[frag.start].op == NfaOp::AnchorStart);
+        // Precompute exact start-byte prefilter for unanchored patterns (strict O(N*M) ReDoS-safe!)
+        if (!prog.anchored_start) {
+            std::vector<std::uint8_t> vis(prog.insts.size(), 0);
+            std::vector<std::uint16_t> stk;
+            stk.push_back(prog.start_pc);
+            bool ok = true;
+            NfaBitset sf{};
+            std::vector<std::uint16_t> sstates;
+            while (!stk.empty()) {
+                const std::uint16_t pc = stk.back();
+                stk.pop_back();
+                if (vis[pc]) continue;
+                vis[pc] = 1;
+                const NfaInst& ins = prog.insts[pc];
+                switch (ins.op) {
+                    case NfaOp::Jmp:
+                        stk.push_back(ins.out1);
+                        break;
+                    case NfaOp::Split:
+                        stk.push_back(ins.out2);
+                        stk.push_back(ins.out1);
+                        break;
+                    case NfaOp::Byte:
+                        sf.set(ins.byte_val);
+                        if (prog.icase && ins.byte_val >= 'a' && ins.byte_val <= 'z') {
+                            sf.set(static_cast<std::uint8_t>(ins.byte_val - 'a' + 'A'));
+                        }
+                        sstates.push_back(pc);
+                        break;
+                    case NfaOp::Bitset:
+                        sf.or_with(prog.bitsets[ins.out2]);
+                        sstates.push_back(pc);
+                        break;
+                    default:
+                        // Match / Any / AnchorStart / AnchorEnd / WordBound / NotWordBound -> disable start filter
+                        ok = false;
+                        break;
+                }
+                if (!ok) break;
+            }
+            if (ok && !sstates.empty()) {
+                prog.has_start_filter = true;
+                prog.start_filter = sf;
+                prog.start_states = std::move(sstates);
+                int pop = 0;
+                std::uint8_t first_b = 0, second_b = 0;
+                for (std::size_t w = 0; w < 4; ++w) pop += std::popcount(sf.words[w]);
+                if (pop == 1 || pop == 2) {
+                    int found = 0;
+                    for (int b = 0; b < 256; ++b) {
+                        if (sf.test(static_cast<std::uint8_t>(b))) {
+                            if (found == 0) first_b = static_cast<std::uint8_t>(b);
+                            else second_b = static_cast<std::uint8_t>(b);
+                            ++found;
+                        }
+                    }
+                    if (pop == 1) {
+                        prog.single_start_mode = 1;
+                        prog.single_start_byte = first_b;
+                    } else if (first_b >= 'A' && first_b <= 'Z' && second_b == static_cast<std::uint8_t>(first_b + 32)) {
+                        prog.single_start_mode = 2;
+                        prog.single_start_byte = second_b;
+                    }
+                }
+            }
+        }
         return prog;
+    }
+
+    [[nodiscard]] std::size_t find_next_start(const std::uint8_t* data, std::size_t pos, std::size_t n) const noexcept {
+        if (single_start_mode == 1) {
+            const void* hit = std::memchr(data + pos, single_start_byte, n - pos);
+            return hit ? static_cast<std::size_t>(static_cast<const std::uint8_t*>(hit) - data) : n;
+        }
+        if (single_start_mode == 2) {
+            const std::uint8_t low = single_start_byte;
+#if defined(__aarch64__) || defined(__ARM_NEON)
+            const uint8x16_t v_low = vdupq_n_u8(low);
+            const uint8x16_t v_20 = vdupq_n_u8(0x20u);
+            while (pos + 16 <= n) {
+                const uint8x16_t v = vld1q_u8(data + pos);
+                const uint8x16_t eq = vceqq_u8(vorrq_u8(v, v_20), v_low);
+                if (vmaxvq_u8(eq) != 0) {
+                    for (std::size_t k = 0; k < 16; ++k) {
+                        if ((data[pos + k] | 0x20u) == low) return pos + k;
+                    }
+                }
+                pos += 16;
+            }
+#elif (defined(__x86_64__) || defined(_M_X64)) && defined(__SSE2__)
+            const __m128i v_low = _mm_set1_epi8(static_cast<char>(low));
+            const __m128i v_20 = _mm_set1_epi8(0x20);
+            while (pos + 16 <= n) {
+                const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data + pos));
+                const int mask = _mm_movemask_epi8(_mm_cmpeq_epi8(_mm_or_si128(v, v_20), v_low));
+                if (mask != 0) return pos + static_cast<std::size_t>(std::countr_zero(static_cast<unsigned>(mask)));
+                pos += 16;
+            }
+#endif
+            while (pos < n && (data[pos] | 0x20u) != low) ++pos;
+            return pos;
+        }
+        while (pos < n && !start_filter.test(data[pos])) ++pos;
+        return pos;
     }
 
     [[nodiscard]] bool search(std::string_view input, RuntimeLimits* lim) const {
@@ -735,12 +851,25 @@ struct NfaProgram {
             }
         };
 
-        std::uint32_t cur_g = next_gen();
-        add_closure(sc.curr, start_pc, 0, cur_g);
-        if (matched) return true;
+        bool at_start_only = false;
+        if (has_start_filter) {
+            sc.curr.assign(start_states.begin(), start_states.end());
+            at_start_only = true;
+        } else {
+            std::uint32_t cur_g = next_gen();
+            add_closure(sc.curr, start_pc, 0, cur_g);
+            if (matched) return true;
+        }
 
         for (std::size_t pos = 0; pos < n; ++pos) {
-            if (lim != nullptr && (pos & 63u) == 63u) [[unlikely]] lim->tick(0);
+            if (has_start_filter && at_start_only) {
+                const std::size_t next_pos = find_next_start(data, pos, n);
+                if (lim != nullptr && ((next_pos >> 6) != (pos >> 6))) lim->tick(0);
+                if (next_pos >= n) return false;
+                pos = next_pos;
+            } else if (lim != nullptr && (pos & 63u) == 63u) [[unlikely]] {
+                lim->tick(0);
+            }
             const std::uint8_t raw = data[pos];
             const std::uint8_t folded = icase ? kAsciiLowerLut[raw] : raw;
             sc.next.clear();
@@ -761,12 +890,18 @@ struct NfaProgram {
                     if (matched) return true;
                 }
             }
+            if (has_start_filter && sc.next.empty()) {
+                sc.curr.assign(start_states.begin(), start_states.end());
+                at_start_only = true;
+                continue;
+            }
             if (!anchored_start) {
                 add_closure(sc.next, start_pc, pos + 1, ng);
                 if (matched) return true;
             } else if (sc.next.empty()) {
                 return false;
             }
+            at_start_only = false;
             sc.curr.swap(sc.next);
         }
         return false;
@@ -827,14 +962,49 @@ struct FastRegExp {
         std::vector<Branch> brs;
         std::size_t pos = 0;
         while (pos <= pat.size()) {
-            std::size_t bar = pat.find('|', pos);
+            // Scan to next unescaped '|'
+            std::size_t bar = std::string_view::npos;
+            for (std::size_t i = pos; i < pat.size(); ++i) {
+                if (pat[i] == '\\') { ++i; continue; }
+                if (pat[i] == '|') { bar = i; break; }
+            }
             std::string_view part = (bar == std::string_view::npos) ? pat.substr(pos) : pat.substr(pos, bar - pos);
             Branch b{};
             if (!part.empty() && part.front() == '^') { b.anchor_start = true; part.remove_prefix(1); }
-            if (!part.empty() && part.back() == '$') { b.anchor_end = true; part.remove_suffix(1); }
+            if (!part.empty() && part.back() == '$') {
+                // Only treat trailing '$' as anchor if NOT escaped by an odd number of backslashes!
+                std::size_t bs_cnt = 0;
+                for (std::size_t k = part.size() - 1; k > 0 && part[k - 1] == '\\'; --k) ++bs_cnt;
+                if ((bs_cnt & 1uz) == 0uz) {
+                    b.anchor_end = true;
+                    part.remove_suffix(1);
+                }
+            }
             b.needle.reserve(part.size());
-            for (unsigned char ch : part) {
-                if (ch == '\\' || ch == '.' || ch == '+' || ch == '*' || ch == '?' ||
+            for (std::size_t i = 0; i < part.size(); ++i) {
+                const unsigned char ch = static_cast<unsigned char>(part[i]);
+                if (ch == '\\') {
+                    if (i + 1 >= part.size()) { can_fast = false; break; }
+                    const unsigned char nc = static_cast<unsigned char>(part[++i]);
+                    unsigned char lit = 0;
+                    if (nc == 'n') lit = '\n';
+                    else if (nc == 'r') lit = '\r';
+                    else if (nc == 't') lit = '\t';
+                    else if (nc == '.' || nc == '/' || nc == '-' || nc == '\\' || nc == '(' || nc == ')' ||
+                             nc == '[' || nc == ']' || nc == '{' || nc == '}' || nc == '+' || nc == '*' ||
+                             nc == '?' || nc == '^' || nc == '$' || nc == '|' || nc == ':' || nc == '_' ||
+                             nc == ',' || nc == ';' || nc == '!' || nc == '@' || nc == '#' || nc == '%' ||
+                             nc == '&' || nc == '=' || nc == '~' || nc == '\'' || nc == '"' || nc == '`' ||
+                             nc == '<' || nc == '>') {
+                        lit = nc;
+                    } else {
+                        can_fast = false;
+                        break;
+                    }
+                    b.needle.push_back(static_cast<char>(icase ? kAsciiLowerLut[lit] : lit));
+                    continue;
+                }
+                if (ch == '.' || ch == '+' || ch == '*' || ch == '?' ||
                     ch == '(' || ch == ')' || ch == '[' || ch == ']' || ch == '{' || ch == '}' ||
                     ch == '^' || ch == '$' || (icase && ch >= 0x80u)) {
                     can_fast = false;
@@ -2959,6 +3129,60 @@ const std::string kJsStrEmpty{};
 const std::string kJsStrNullJson{"null"};
 const std::string kJsStrPureRenderHook{PureRenderHook};
 
+inline void js_ascii_lower_inplace(char* p, std::size_t n) noexcept {
+    std::size_t i = 0;
+#if defined(__aarch64__) || defined(__ARM_NEON)
+    const uint8x16_t v_A = vdupq_n_u8(static_cast<std::uint8_t>('A'));
+    const uint8x16_t v_Z = vdupq_n_u8(static_cast<std::uint8_t>('Z'));
+    const uint8x16_t v_32 = vdupq_n_u8(0x20u);
+    for (; i + 16 <= n; i += 16) {
+        const uint8x16_t v = vld1q_u8(reinterpret_cast<const std::uint8_t*>(p + i));
+        const uint8x16_t mask = vandq_u8(vcgeq_u8(v, v_A), vcleq_u8(v, v_Z));
+        vst1q_u8(reinterpret_cast<std::uint8_t*>(p + i), vorrq_u8(v, vandq_u8(mask, v_32)));
+    }
+#elif (defined(__x86_64__) || defined(_M_X64)) && defined(__SSE2__)
+    const __m128i v_sub = _mm_set1_epi8(static_cast<char>(128 + 'A'));
+    const __m128i v_lim = _mm_set1_epi8(static_cast<char>(-128 + 26));
+    const __m128i v_32 = _mm_set1_epi8(0x20);
+    for (; i + 16 <= n; i += 16) {
+        const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i));
+        const __m128i mask = _mm_cmplt_epi8(_mm_sub_epi8(v, v_sub), v_lim);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(p + i), _mm_or_si128(v, _mm_and_si128(mask, v_32)));
+    }
+#endif
+    for (; i < n; ++i) {
+        if (p[i] >= 'A' && p[i] <= 'Z') p[i] = static_cast<char>(p[i] + 32);
+    }
+}
+
+inline void js_ascii_upper_inplace(char* p, std::size_t n) noexcept {
+    std::size_t i = 0;
+#if defined(__aarch64__) || defined(__ARM_NEON)
+    const uint8x16_t v_a = vdupq_n_u8(static_cast<std::uint8_t>('a'));
+    const uint8x16_t v_z = vdupq_n_u8(static_cast<std::uint8_t>('z'));
+    const uint8x16_t v_32 = vdupq_n_u8(0x20u);
+    for (; i + 16 <= n; i += 16) {
+        const uint8x16_t v = vld1q_u8(reinterpret_cast<const std::uint8_t*>(p + i));
+        const uint8x16_t mask = vandq_u8(vcgeq_u8(v, v_a), vcleq_u8(v, v_z));
+        vst1q_u8(reinterpret_cast<std::uint8_t*>(p + i), vbicq_u8(v, vandq_u8(mask, v_32)));
+    }
+#elif (defined(__x86_64__) || defined(_M_X64)) && defined(__SSE2__)
+    const __m128i v_sub = _mm_set1_epi8(static_cast<char>(128 + 'a'));
+    const __m128i v_lim = _mm_set1_epi8(static_cast<char>(-128 + 26));
+    const __m128i v_32 = _mm_set1_epi8(0x20);
+    for (; i + 16 <= n; i += 16) {
+        const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i));
+        const __m128i mask = _mm_cmplt_epi8(_mm_sub_epi8(v, v_sub), v_lim);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(p + i), _mm_andnot_si128(_mm_and_si128(mask, v_32), v));
+    }
+#endif
+    for (; i < n; ++i) {
+        if (p[i] >= 'a' && p[i] <= 'z') p[i] = static_cast<char>(p[i] - 32);
+    }
+}
+
+JsVal js_vm_run_array_cb(const JsFn* fn, JsArr* arr, MethodId mid, RuntimeLimits& lim);
+
 JsVal call_string_method_id(const std::string& s, MethodId mid, std::string_view prop, std::span<const JsVal> args, RuntimeLimits& l) {
     JsArena& arena = tls_js_arena();
     auto arg_sv = [&](std::size_t idx, std::string& storage) -> std::string_view {
@@ -2976,14 +3200,16 @@ JsVal call_string_method_id(const std::string& s, MethodId mid, std::string_view
             return JsVal{arena.new_string(std::string_view(s.data() + a, b - a))};
         }
         case MethodId::ToLowerCase: {
-            std::string r = s;
-            for (char& c : r) if (c >= 'A' && c <= 'Z') c = static_cast<char>(c - 'A' + 'a');
-            return JsVal{arena.new_string(std::move(r))};
+            std::string* dst = arena.strings.alloc_raw();
+            *dst = s;
+            js_ascii_lower_inplace(dst->data(), dst->size());
+            return JsVal{static_cast<const std::string*>(dst)};
         }
         case MethodId::ToUpperCase: {
-            std::string r = s;
-            for (char& c : r) if (c >= 'a' && c <= 'z') c = static_cast<char>(c - 'a' + 'A');
-            return JsVal{arena.new_string(std::move(r))};
+            std::string* dst = arena.strings.alloc_raw();
+            *dst = s;
+            js_ascii_upper_inplace(dst->data(), dst->size());
+            return JsVal{static_cast<const std::string*>(dst)};
         }
         case MethodId::StartsWith: {
             std::string tmp;
@@ -3092,14 +3318,44 @@ JsVal call_array_method_id(JsArr* arr, MethodId mid, std::string_view prop, std:
     JsArena& arena = tls_js_arena();
     switch (mid) {
         case MethodId::Join: {
-            std::string sep = (args.empty() || args[0].is_undef()) ? "," : args[0].to_str();
-            std::string out;
-            for (std::size_t i = 0; i < arr->items.size(); ++i) {
-                if (i > 0) out += sep;
-                if (!arr->items[i].is_undef() && !arr->items[i].is_null()) out += arr->items[i].to_str();
+            std::string sep_tmp;
+            std::string_view sep = (args.empty() || args[0].is_undef())
+                ? std::string_view(",")
+                : (args[0].is_str() ? std::string_view(args[0].as_str_unchecked()) : std::string_view(sep_tmp = args[0].to_str()));
+            const std::size_t n = arr->items.size();
+            if (n == 0) return JsVal{&kJsStrEmpty};
+            std::string* dst = arena.strings.alloc_raw();
+            dst->clear();
+            std::size_t total = (n - 1) * sep.size();
+            bool all_str = true;
+            for (std::size_t i = 0; i < n; ++i) {
+                const JsVal& item = arr->items[i];
+                if (item.is_str()) total += item.as_str_unchecked().size();
+                else if (!item.is_undef() && !item.is_null()) { all_str = false; total += 16; }
+                else { all_str = false; }
+            }
+            dst->reserve(total);
+            if (all_str) [[likely]] {
+                for (std::size_t i = 0; i < n; ++i) {
+                    if (i > 0 && !sep.empty()) dst->append(sep.data(), sep.size());
+                    const auto& s = arr->items[i].as_str_unchecked();
+                    dst->append(s.data(), s.size());
+                }
+                l.tick(n * 8);
+                return JsVal{static_cast<const std::string*>(dst)};
+            }
+            for (std::size_t i = 0; i < n; ++i) {
+                if (i > 0 && !sep.empty()) dst->append(sep.data(), sep.size());
+                const JsVal& item = arr->items[i];
+                if (item.is_str()) {
+                    const auto& s = item.as_str_unchecked();
+                    dst->append(s.data(), s.size());
+                } else if (!item.is_undef() && !item.is_null()) {
+                    dst->append(item.to_str());
+                }
                 l.tick(8);
             }
-            return JsVal{arena.new_string(std::move(out))};
+            return JsVal{static_cast<const std::string*>(dst)};
         }
         case MethodId::Push: {
             if (arr->frozen) throw JsError("Frozen array");
@@ -3109,34 +3365,14 @@ JsVal call_array_method_id(JsArr* arr, MethodId mid, std::string_view prop, std:
             }
             return JsVal{static_cast<double>(arr->items.size())};
         }
-        case MethodId::Map: {
-            if (args.empty() || !args[0].is_fn()) throw JsError("map expects function");
-            const JsFn* fn = args[0].as_fn_unchecked();
-            JsArr* mapped = arena.new_arr(arr->items.size());
-            for (std::size_t i = 0; i < arr->items.size(); ++i) {
-                std::array<JsVal, 2> cb_args = {arr->items[i], JsVal{static_cast<double>(i)}};
-                mapped->items.push_back(invoke_fn(fn, cb_args, l));
-            }
-            return JsVal{mapped};
-        }
-        case MethodId::Filter: {
-            if (args.empty() || !args[0].is_fn()) throw JsError("filter expects function");
-            const JsFn* fn = args[0].as_fn_unchecked();
-            JsArr* filtered = arena.new_arr();
-            for (std::size_t i = 0; i < arr->items.size(); ++i) {
-                std::array<JsVal, 2> cb_args = {arr->items[i], JsVal{static_cast<double>(i)}};
-                if (invoke_fn(fn, cb_args, l).truthy()) filtered->items.push_back(arr->items[i]);
-            }
-            return JsVal{filtered};
-        }
+        case MethodId::Map:
+        case MethodId::Filter:
         case MethodId::Every: {
-            if (args.empty() || !args[0].is_fn()) throw JsError("every expects function");
-            const JsFn* fn = args[0].as_fn_unchecked();
-            for (std::size_t i = 0; i < arr->items.size(); ++i) {
-                std::array<JsVal, 2> cb_args = {arr->items[i], JsVal{static_cast<double>(i)}};
-                if (!invoke_fn(fn, cb_args, l).truthy()) return JsVal{false};
+            if (args.empty() || !args[0].is_fn()) {
+                throw JsError(mid == MethodId::Map ? "map expects function"
+                                                   : (mid == MethodId::Filter ? "filter expects function" : "every expects function"));
             }
-            return JsVal{true};
+            return js_vm_run_array_cb(args[0].as_fn_unchecked(), arr, mid, l);
         }
         default:
             throw JsError("Unsupported array method: " + std::string(prop));
@@ -3210,6 +3446,14 @@ void append_js_json(const JsVal& v, std::string& out, int depth = 0) {
         if (std::floor(d) == d && std::abs(d) < 1e15) {
             char buf[32];
             auto [p, ec] = std::to_chars(buf, buf + sizeof(buf), static_cast<std::int64_t>(d));
+            if (ec == std::errc{}) [[likely]] {
+                out.append(buf, static_cast<std::size_t>(p - buf));
+                return;
+            }
+        }
+        {
+            char buf[48];
+            auto [p, ec] = std::to_chars(buf, buf + sizeof(buf), d);
             if (ec == std::errc{}) [[likely]] {
                 out.append(buf, static_cast<std::size_t>(p - buf));
                 return;
@@ -3758,10 +4002,24 @@ struct JsVmRunState {
         JS_CASE(GetProp) {
             clear_owned(ins.a);
             const JsVal recv = regs[ins.b];
-            if (ins.flags != 0 && (recv.is_undef() || recv.is_null())) {
+            if (recv.is_obj()) [[likely]] {
+                regs[ins.a] = recv.as_obj_unchecked()->get(pr->names[ins.c]);
+            } else if (recv.is_arr()) {
+                if (pr->names[ins.c] == "length") [[likely]] {
+                    regs[ins.a].set_num(static_cast<double>(recv.as_arr_unchecked()->items.size()));
+                } else {
+                    regs[ins.a] = eval_member_or_method(recv, pr->names[ins.c]);
+                }
+            } else if (recv.is_str()) {
+                if (pr->names[ins.c] == "length") [[likely]] {
+                    regs[ins.a].set_num(static_cast<double>(utf16_length(recv.as_str_unchecked())));
+                } else {
+                    regs[ins.a] = eval_member_or_method(recv, pr->names[ins.c]);
+                }
+            } else if (ins.flags != 0 && (recv.is_undef() || recv.is_null())) {
                 regs[ins.a].set_undef();
             } else {
-                if (recv.is_undef() || recv.is_null()) [[unlikely]] sync_steps();
+                sync_steps();
                 regs[ins.a] = eval_member_or_method(recv, pr->names[ins.c]);
             }
             JS_DISPATCH();
@@ -4535,6 +4793,149 @@ JsVal js_vm_execute(
             if (!handle_error(err)) throw;
         }
     }
+}
+
+// Single-entry batch executor for Array.prototype.{map, filter, every}: eliminates per-element
+// js_vm_execute() Guard/try-catch/TLS/stack-clear overhead!
+JsVal js_vm_run_array_cb(const JsFn* fn, JsArr* arr, MethodId mid, RuntimeLimits& lim) {
+    JsArena& arena = tls_js_arena();
+    JsArr* out_arr = (mid == MethodId::Map) ? arena.new_arr(arr->items.size())
+                                            : (mid == MethodId::Filter ? arena.new_arr() : nullptr);
+
+    if (fn->native_ptr || fn->native_closure) {
+        if (++lim.recursion > MaxRecursionDepth) throw JsError("Recursion depth exceeded", true);
+        struct RGuard { std::size_t& r; ~RGuard() { --r; } } rg{lim.recursion};
+        for (std::size_t i = 0; i < arr->items.size(); ++i) {
+            lim.tick();
+            std::array<JsVal, 2> cb_args = {arr->items[i], JsVal{static_cast<double>(i)}};
+            JsVal res = fn->native_ptr ? fn->native_ptr(lim, cb_args) : fn->native_closure(lim, cb_args);
+            if (mid == MethodId::Map) out_arr->items.push_back(res);
+            else if (mid == MethodId::Filter) { if (res.truthy()) out_arr->items.push_back(arr->items[i]); }
+            else if (!res.truthy()) return JsVal{false};
+        }
+        return (mid == MethodId::Every) ? JsVal{true} : JsVal{out_arr};
+    }
+
+    if (arr->items.empty()) {
+        return (mid == MethodId::Every) ? JsVal{true} : JsVal{out_arr};
+    }
+
+    thread_local JsVmPool pool;
+    const JsStdlib& stdlib = js_stdlib();
+    const std::size_t entry_base = pool.active_top;
+    const std::size_t entry_fp = pool.active_fp;
+    std::size_t high_water = entry_base;
+    std::size_t max_fp_used = entry_fp;
+
+    struct Guard {
+        JsVmPool& p;
+        std::size_t prev_top;
+        std::size_t prev_fp;
+        std::size_t& hw;
+        std::size_t& mfp;
+        std::size_t& rec;
+        std::size_t start_rec;
+        ~Guard() {
+            const std::size_t limit = std::min(hw, p.stack.size());
+            if (limit > prev_top) {
+                std::memset(p.stack.data() + prev_top, 0, (limit - prev_top) * sizeof(JsVal));
+            }
+            for (std::size_t f = prev_fp; f <= mfp && f < p.frames.size(); ++f) {
+                if (!p.frames[f].boxes.empty()) p.frames[f].boxes.clear();
+                if (!p.frames[f].tries.empty()) p.frames[f].tries.clear();
+            }
+            p.active_top = prev_top;
+            p.active_fp = prev_fp;
+            rec = start_rec;
+        }
+    } guard{pool, entry_base, entry_fp, high_water, max_fp_used, lim.recursion, lim.recursion};
+
+    if (++lim.recursion > MaxRecursionDepth || entry_fp >= pool.frames.size()) {
+        throw JsError("Recursion depth exceeded", true);
+    }
+
+    std::size_t fp = entry_fp;
+    JsVmRunState st{pool, arena, stdlib, lim, nullptr, entry_fp, fp, high_water, max_fp_used};
+    const JsProto* cpr = fn->proto;
+    const bool fast_reinit = (cpr->num_boxes == 0 && entry_base + cpr->max_regs + 4 <= pool.stack.size());
+
+    auto handle_error = [&](const JsError& err) -> bool {
+        if (err.uncatchable) return false;
+        while (true) {
+            JsVmFrame& cf = pool.frames[fp];
+            while (!cf.tries.empty()) {
+                ActiveTry& tr = cf.tries.back();
+                if (!tr.in_catch && !tr.in_finally && tr.desc->catch_pc != kNoPc) {
+                    tr.in_catch = true;
+                    if (tr.desc->catch_slot != kNoSlot) {
+                        JsObj* eobj = arena.new_obj(1);
+                        eobj->set("message", JsVal{arena.new_string(err.what())});
+                        if (tr.desc->catch_boxed) cf.boxes[tr.desc->catch_slot] = arena.new_box(JsVal{eobj});
+                        else pool.stack[cf.base + tr.desc->catch_slot].set_obj(eobj);
+                    }
+                    cf.pc = tr.desc->catch_pc;
+                    return true;
+                }
+                if (!tr.in_finally && tr.desc->finally_pc != kNoPc) {
+                    tr.in_finally = true;
+                    tr.pending = ActiveTry::Pending::Throw;
+                    tr.pending_err = err.what();
+                    cf.pc = tr.desc->finally_pc;
+                    return true;
+                }
+                cf.tries.pop_back();
+            }
+            if (fp == entry_fp) return false;
+            if (!cf.boxes.empty()) cf.boxes.clear();
+            --lim.recursion;
+            --fp;
+            pool.active_top = pool.frames[fp].base + pool.frames[fp].proto->max_regs;
+            pool.active_fp = fp + 1;
+        }
+    };
+
+    if (fast_reinit) {
+        const std::size_t need_hw = entry_base + cpr->max_regs + 4;
+        if (need_hw > high_water) high_water = need_hw;
+        JsVmFrame& nf = pool.frames[entry_fp];
+        nf.proto = cpr;
+        nf.fn = fn;
+        nf.base = entry_base;
+        nf.ret_slot = 0;
+    }
+
+    for (std::size_t i = 0; i < arr->items.size(); ++i) {
+        lim.tick();
+        fp = entry_fp;
+        if (fast_reinit) [[likely]] {
+            JsVal* regs = pool.stack.data() + entry_base;
+            if (cpr->max_regs > 0) std::memset(regs, 0, cpr->max_regs * sizeof(JsVal));
+            if (cpr->num_params >= 1) regs[0] = arr->items[i];
+            if (cpr->num_params >= 2) regs[1].set_num(static_cast<double>(i));
+            JsVmFrame& nf = pool.frames[entry_fp];
+            nf.pc = 0;
+            nf.owned_str_mask = 0;
+            if (!nf.tries.empty()) nf.tries.clear();
+            pool.active_top = entry_base + cpr->max_regs;
+            pool.active_fp = entry_fp + 1;
+        } else {
+            std::array<JsVal, 2> cb_args = {arr->items[i], JsVal{static_cast<double>(i)}};
+            st.init_frame(entry_fp, fn, entry_base, 2, 0, cb_args.data());
+        }
+        JsVal res;
+        for (;;) {
+            try {
+                res = js_vm_dispatch_inner(st);
+                break;
+            } catch (const JsError& err) {
+                if (!handle_error(err)) throw;
+            }
+        }
+        if (mid == MethodId::Map) out_arr->items.push_back(res);
+        else if (mid == MethodId::Filter) { if (res.truthy()) out_arr->items.push_back(arr->items[i]); }
+        else if (!res.truthy()) return JsVal{false};
+    }
+    return (mid == MethodId::Every) ? JsVal{true} : JsVal{out_arr};
 }
 
 #if defined(__clang__)

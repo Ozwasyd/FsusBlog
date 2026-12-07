@@ -717,9 +717,61 @@ void dsa_freeze_use_hint_pack_w1(
 #endif
 }
 
-// FIPS 204 Alg 30 RejNTTPoly (SHAKE128 rejection sampling into [0, q-1])
+// FIPS 204 Alg 30 RejNTTPoly (SHAKE128 rejection sampling into [0, q-1]).
+// Public seed rho only: 4-wide NEON / 8-wide AVX2 fast path hits 99.6%/99.2% of chunks with zero branches!
 std::size_t dsa_rej_uniform(std::int32_t* dst, std::size_t filled, const std::uint8_t* buf, std::size_t len) noexcept {
     std::size_t pos = 0;
+#if defined(__aarch64__)
+    alignas(16) static constexpr std::uint8_t kUnpack4[16] = {
+        0, 1, 2, 0xFF, 3, 4, 5, 0xFF, 6, 7, 8, 0xFF, 9, 10, 11, 0xFF
+    };
+    const uint8x16_t tbl = vld1q_u8(kUnpack4);
+    const uint32x4_t vmask = vdupq_n_u32(0x7FFFFFu);
+    const uint32x4_t vq = vdupq_n_u32(static_cast<std::uint32_t>(kDsaQ));
+    while (filled + 4 <= 256 && pos + 16 <= len) {
+        const uint8x16_t raw = vld1q_u8(buf + pos);
+        const uint32x4_t vals = vandq_u32(vreinterpretq_u32_u8(vqtbl1q_u8(raw, tbl)), vmask);
+        const uint32x4_t lt = vcltq_u32(vals, vq);
+        if (vminvq_u32(lt) != 0u) [[likely]] {
+            vst1q_s32(dst + filled, vreinterpretq_s32_u32(vals));
+            filled += 4;
+            pos += 12;
+        } else {
+            alignas(16) std::uint32_t tmp[4];
+            vst1q_u32(tmp, vals);
+            for (int j = 0; j < 4; ++j) {
+                if (tmp[j] < static_cast<std::uint32_t>(kDsaQ)) {
+                    dst[filled++] = static_cast<std::int32_t>(tmp[j]);
+                }
+            }
+            pos += 12;
+        }
+    }
+#elif defined(__AVX2__)
+    const __m128i shuf = _mm_setr_epi8(0, 1, 2, -1, 3, 4, 5, -1, 6, 7, 8, -1, 9, 10, 11, -1);
+    const __m256i shuf2 = _mm256_broadcastsi128_si256(shuf);
+    const __m256i vmask = _mm256_set1_epi32(0x7FFFFF);
+    const __m256i vq = _mm256_set1_epi32(kDsaQ);
+    while (filled + 8 <= 256 && pos + 28 <= len) {
+        const __m128i lo = _mm_loadu_si128(reinterpret_cast<const __m128i*>(buf + pos));
+        const __m128i hi = _mm_loadu_si128(reinterpret_cast<const __m128i*>(buf + pos + 12));
+        const __m256i raw = _mm256_inserti128_si256(_mm256_castsi128_si256(lo), hi, 1);
+        const __m256i vals = _mm256_and_si256(_mm256_shuffle_epi8(raw, shuf2), vmask);
+        const __m256i lt = _mm256_cmpgt_epi32(vq, vals);
+        if (_mm256_movemask_ps(_mm256_castsi256_ps(lt)) == 0xFF) [[likely]] {
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + filled), vals);
+            filled += 8;
+            pos += 24;
+        } else {
+            alignas(32) std::int32_t tmp[8];
+            _mm256_store_si256(reinterpret_cast<__m256i*>(tmp), vals);
+            for (int j = 0; j < 8; ++j) {
+                if (tmp[j] < kDsaQ) dst[filled++] = tmp[j];
+            }
+            pos += 24;
+        }
+    }
+#endif
     while (filled < 256 && pos + 3 <= len) {
         std::uint32_t t = static_cast<std::uint32_t>(buf[pos]) |
                           (static_cast<std::uint32_t>(buf[pos + 1]) << 8) |

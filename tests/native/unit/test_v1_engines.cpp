@@ -2,6 +2,7 @@ import std;
 import fsus.types;
 import fsus.sys;
 import fsus.crypto;
+import fsus.pqc;
 import fsus.zip;
 import fsus.json;
 import fsus.markdown;
@@ -1776,6 +1777,295 @@ void test_phase46_crypto_simd_mpsc_argon2() {
     std::cout << "  [PASS] Phase 46 Core & Crypto (MPSC origin_shard, X25519 Comb, P-256 ECDHE ASM, Argon2id p=4 Parallel+Prefetch, SIMD Base64/Hex/PNG, Flat LuaTable)\n";
 }
 
+void test_phase50_crypto_vm_zip_image() {
+    // 1. SLH-DSA-192s 3-way hybrid Keccak + SharedSlhL6CachePool multi-key / multi-thread deterministic parity
+    {
+        std::array<std::uint8_t, 24> sk_a{}, prf_a{}, pk_a{};
+        std::array<std::uint8_t, 24> sk_b{}, prf_b{}, pk_b{};
+        for (std::size_t i = 0; i < 24; ++i) {
+            sk_a[i] = static_cast<std::uint8_t>(0x11u + i * 3u);
+            prf_a[i] = static_cast<std::uint8_t>(0x41u + i * 5u);
+            pk_a[i] = static_cast<std::uint8_t>(0x71u + i * 7u);
+            sk_b[i] = static_cast<std::uint8_t>(0xA5u ^ (i * 5u));
+            prf_b[i] = static_cast<std::uint8_t>(0xC3u ^ (i * 3u));
+            pk_b[i] = static_cast<std::uint8_t>(0xE7u ^ (i * 7u));
+        }
+        auto kp_a = pqc::slh_dsa_shake_192s_keygen_internal(sk_a, prf_a, pk_a);
+        auto kp_b = pqc::slh_dsa_shake_192s_keygen_internal(sk_b, prf_b, pk_b);
+        const auto msg1 = as_bytes("Phase 50 SLH-DSA-192s 3-way hybrid Keccak & L6 cache verification");
+        const auto msg2 = as_bytes("Phase 50 SLH-DSA-192s second message");
+        std::vector<std::uint8_t> sig_a1(pqc::kSlhDsa192sSigBytes), sig_a2(pqc::kSlhDsa192sSigBytes),
+            sig_b1(pqc::kSlhDsa192sSigBytes), sig_a1_repeat(pqc::kSlhDsa192sSigBytes);
+        bool ok_a1 = false, ok_a2 = false, ok_b1 = false;
+        {
+            std::jthread t1([&] {
+                ok_a1 = pqc::slh_dsa_shake_192s_sign_internal(
+                    kp_a.sk.span(), msg1, {}, pk_a, std::span<std::uint8_t, pqc::kSlhDsa192sSigBytes>(sig_a1));
+            });
+            std::jthread t2([&] {
+                ok_b1 = pqc::slh_dsa_shake_192s_sign_internal(
+                    kp_b.sk.span(), msg1, {}, pk_b, std::span<std::uint8_t, pqc::kSlhDsa192sSigBytes>(sig_b1));
+            });
+            ok_a2 = pqc::slh_dsa_shake_192s_sign_internal(
+                kp_a.sk.span(), msg2, {}, pk_a, std::span<std::uint8_t, pqc::kSlhDsa192sSigBytes>(sig_a2));
+        }
+        const bool ok_rep = pqc::slh_dsa_shake_192s_sign_internal(
+            kp_a.sk.span(), msg1, {}, pk_a, std::span<std::uint8_t, pqc::kSlhDsa192sSigBytes>(sig_a1_repeat));
+        check(ok_a1 && ok_a2 && ok_b1 && ok_rep && sig_a1 == sig_a1_repeat,
+              "Phase 50 SLH-DSA-192s deterministic sign matches across threads/L6 cache");
+        check(pqc::slh_dsa_shake_192s_verify(kp_a.pk, msg1, std::span<const std::uint8_t, pqc::kSlhDsa192sSigBytes>(sig_a1)),
+              "Phase 50 SLH-DSA-192s verify A1");
+        check(pqc::slh_dsa_shake_192s_verify(kp_a.pk, msg2, std::span<const std::uint8_t, pqc::kSlhDsa192sSigBytes>(sig_a2)),
+              "Phase 50 SLH-DSA-192s verify A2");
+        check(pqc::slh_dsa_shake_192s_verify(kp_b.pk, msg1, std::span<const std::uint8_t, pqc::kSlhDsa192sSigBytes>(sig_b1)),
+              "Phase 50 SLH-DSA-192s verify B1");
+        check(!pqc::slh_dsa_shake_192s_verify(kp_a.pk, msg1, std::span<const std::uint8_t, pqc::kSlhDsa192sSigBytes>(sig_b1)),
+              "Phase 50 SLH-DSA-192s cross-key reject");
+    }
+
+    // 2. X25519 single-frame ladder + Ed25519 public-key cache (>4 keys eviction + tamper reject) + RSA-2048/3072/4096 addmul4
+    {
+        std::array<std::uint8_t, 32> sk_a{}, sk_b{};
+        for (std::size_t i = 0; i < 32; ++i) {
+            sk_a[i] = static_cast<std::uint8_t>(0x31u + i * 7u);
+            sk_b[i] = static_cast<std::uint8_t>(0xC7u - i * 3u);
+        }
+        auto pk_a = crypto::x25519_public_from_private(sk_a);
+        auto pk_b = crypto::x25519_public_from_private(sk_b);
+        auto ss_ab = crypto::x25519_shared_secret(sk_a, pk_b);
+        auto ss_ba = crypto::x25519_shared_secret(sk_b, pk_a);
+        check(ss_ab && ss_ba && *ss_ab == *ss_ba, "Phase 50 X25519 single-frame ARM64 ladder DH symmetry");
+
+        // Exercise >4 distinct Ed25519 seeds to verify 4-slot public-key cache eviction and reuse
+        for (int k = 0; k < 6; ++k) {
+            std::array<std::uint8_t, 32> seed{};
+            for (std::size_t i = 0; i < 32; ++i) seed[i] = static_cast<std::uint8_t>((k + 1) * 29 + i * 11);
+            auto pk = crypto::ed25519_public_from_seed(seed);
+            const std::string m = "phase50-ed25519-msg-" + std::to_string(k);
+            auto s1 = crypto::ed25519_sign(seed, as_bytes(m));
+            auto s2 = crypto::ed25519_sign(seed, as_bytes(m));
+            check(s1 == s2 && crypto::ed25519_verify(pk, as_bytes(m), s1), "Phase 50 Ed25519 cache sign/verify");
+            s2[0] ^= 0x01u;
+            check(!crypto::ed25519_verify(pk, as_bytes(m), s2), "Phase 50 Ed25519 tamper reject");
+        }
+
+        // Verify RSA-2048/3072/4096 addmul4 Montgomery mul/sqr via exact synthetic PKCS#1 v1.5 (e=3, n = sig^3 - EM)
+        static constexpr std::array<std::uint8_t, 19> Sha256DigestInfo = {
+            0x30, 0x31, 0x30, 0x0d, 0x06, 0x09, 0x60, 0x86, 0x48, 0x01,
+            0x65, 0x03, 0x04, 0x02, 0x01, 0x05, 0x00, 0x04, 0x20
+        };
+        const auto rsa_msg = as_bytes("Phase 50 RSA-2048/3072/4096 addmul4 parity");
+        const auto rsa_digest = crypto::Sha256::hash(rsa_msg);
+        for (std::size_t bytes : {256uz, 384uz, 512uz}) {
+            std::vector<std::uint8_t> em(bytes, 0xFFu);
+            const std::size_t t_len = Sha256DigestInfo.size() + 32;
+            em[0] = 0x00; em[1] = 0x01; em[bytes - t_len - 1] = 0x00;
+            std::memcpy(em.data() + (bytes - t_len), Sha256DigestInfo.data(), Sha256DigestInfo.size());
+            std::memcpy(em.data() + (bytes - 32), rsa_digest.data(), 32);
+
+            // Pick sig ~ 2^(8*bytes/3 - 1) so sig^3 has exact `bytes` width with MSB set and odd n = sig^3 - EM.
+            const std::size_t sig_bytes = (bytes + 2) / 3;
+            std::vector<std::uint8_t> sig_be(bytes, 0u);
+            const std::size_t start = bytes - sig_bytes;
+            sig_be[start] = (bytes == 256) ? 0x05u : ((bytes == 384) ? 0xDCu : 0x24u);
+            for (std::size_t i = start + 1; i < bytes; ++i) {
+                sig_be[i] = static_cast<std::uint8_t>(0x35u + i * 19u);
+            }
+            sig_be[start + 1] = 0x80u;
+            if (((sig_be.back() ^ em.back()) & 1u) == 0u) sig_be.back() ^= 1u;
+            const auto b_sig = v1_crypto::BigUint::from_be_bytes(sig_be);
+            const auto b_sig3 = v1_crypto::BigUint::mul(v1_crypto::BigUint::mul(b_sig, b_sig), b_sig);
+            const auto b_em = v1_crypto::BigUint::from_be_bytes(em);
+            const auto b_n = v1_crypto::BigUint::sub(b_sig3, b_em);
+            const auto mod_be = b_n.to_be_bytes(bytes);
+            check(mod_be.size() == bytes && (mod_be.front() & 0x80u) != 0 && (mod_be.back() & 1u) == 1u,
+                  "Phase 50 synthetic RSA modulus exact width");
+            const std::array<std::uint8_t, 1> exp3{0x03};
+            check(crypto::rsa_pkcs1_sha256_verify(mod_be, exp3, rsa_msg, sig_be),
+                  "Phase 50 RSA-2048/3072/4096 addmul4 verify pass");
+            sig_be.back() ^= 0x02u;
+            check(!crypto::rsa_pkcs1_sha256_verify(mod_be, exp3, rsa_msg, sig_be),
+                  "Phase 50 RSA-2048/3072/4096 addmul4 tamper reject");
+        }
+    }
+
+    // 3. Lua 5.4 VM: NativeResultSink multi-return, inline ipairs/pairs, MethodPrep, SIMD upper/lower, 2-pass table.concat
+    {
+        auto res = lua::eval_sandboxed_lua(R"LUA(
+            local arr = {"alpha", "beta", "gamma", "delta", "epsilon"}
+            local idx_sum = 0
+            for i, v in ipairs(arr) do idx_sum = idx_sum + i + #v end
+            local map = {a = 10, b = 20, c = 30}
+            local map_sum = 0
+            for k, v in pairs(map) do map_sum = map_sum + v end
+            local ok1, r1, r2 = pcall(function() return 7, 13 end)
+            local ok2, err2 = pcall(function() error("boom") end)
+            local f1, f2 = string.find("hello-fsusblog-v3-world", "fsusblog", 1, true)
+            local g1, g2 = string.gsub("a-b-c-d", "-", "X")
+            local s0 = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-中文!"
+            local long_s = s0 .. s0 .. s0 .. s0
+            local up = long_s:upper()
+            local lo = up:lower()
+            local cat = table.concat(arr, "|")
+            local ok_case = (up:sub(1, 26) == "ABCDEFGHIJKLMNOPQRSTUVWXYZ") and (lo:sub(1, 26) == "abcdefghijklmnopqrstuvwxyz") and (up:find("中文", 1, true) ~= nil)
+            return idx_sum .. ":" .. map_sum .. ":" .. tostring(ok1) .. ":" .. (r1 + r2) .. ":" .. tostring(ok2) .. ":" .. f1 .. "-" .. f2 .. ":" .. g1 .. "/" .. g2 .. ":" .. cat .. ":" .. tostring(ok_case)
+        )LUA", 500);
+        check(res.ok && res.result_json == "\"41:60:true:20:false:7-14:aXbXcXd/3:alpha|beta|gamma|delta|epsilon:true\"",
+              "Phase 50 Lua NativeResultSink, inline ipairs/pairs, MethodPrep, SIMD case & 2-pass table.concat");
+    }
+
+    // 4. JS VM: single-entry map/filter/every, FastRegExp escaped literals, NFA start-byte prefilter, SIMD case, 2-pass join, to_chars float, inline GetProp
+    {
+        js::JsHookRequest req{
+            .plugin_id = "phase50-js-test",
+            .source = R"JS(
+                export default {
+                    id: "phase50-js-test",
+                    hooks: {
+                        "markdown.render.before": (h) => {
+                            const nums = [1, 2, 3, 4, 5, 6, 7, 8];
+                            const mapped = nums.map((x, i) => x * 10 + i);
+                            const evens = mapped.filter(x => x % 2 === 0);
+                            let visits = 0;
+                            const allSmall = nums.every(x => { visits = visits + 1; return x < 4; });
+                            const rxDot = new RegExp("v3\\.0\\/api\\+ok", "");
+                            const rxHit = rxDot.test("prefix v3.0/api+ok suffix") && !rxDot.test("prefix v3X0/api+ok suffix");
+                            let b4k = "bbbbbbbbbbbbbbbb";
+                            for (let k = 0; k < 8; k = k + 1) b4k = b4k + b4k;
+                            const bigHay = b4k + "target_needle_99";
+                            const rxNfa = new RegExp("target_(?:foo|needle)_[0-9]+", "");
+                            const nfaHit = rxNfa.test(bigHay) && !rxNfa.test(b4k);
+                            const s0 = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789-中文!";
+                            const longMixed = s0 + s0 + s0 + s0;
+                            const up = longMixed.toUpperCase();
+                            const lo = up.toLowerCase();
+                            const caseOk = up.startsWith("ABCDEFGHIJKLMNOPQRSTUVWXYZ") && lo.startsWith("abcdefghijklmnopqrstuvwxyz") && up.indexOf("中文") > 0;
+                            const joined = ["aa", "bbb", "cccc"].join("::");
+                            const obj = { a: 1.25, b: -0.5, c: "ok" };
+                            const propSum = obj.a + obj.b + evens.length + joined.length;
+                            return { evens: evens, allSmall: allSmall, visits: visits, rxHit: rxHit, nfaHit: nfaHit, caseOk: caseOk, joined: joined, propSum: propSum, f: 3.14159 };
+                        }
+                    }
+                };
+            )JS",
+            .hook_name = "markdown.render.before",
+            .payload_json = "{}",
+            .config_json = "{}",
+            .capabilities = {},
+            .timeout_ms = 500,
+        };
+        auto res = js::run_v1_plugin_hook(req);
+        check(res.ok &&
+              res.result_json.find("\"allSmall\":false") != std::string::npos &&
+              res.result_json.find("\"visits\":4") != std::string::npos &&
+              res.result_json.find("\"rxHit\":true") != std::string::npos &&
+              res.result_json.find("\"nfaHit\":true") != std::string::npos &&
+              res.result_json.find("\"caseOk\":true") != std::string::npos &&
+              res.result_json.find("\"joined\":\"aa::bbb::cccc\"") != std::string::npos &&
+              res.result_json.find("\"f\":3.14159") != std::string::npos,
+              "Phase 50 JS single-entry map/filter/every, FastRegExp escape, NFA prefilter, SIMD case, join & GetProp");
+    }
+
+    // 5. Zip: 2-level dynamic Huffman (>11-bit lit AND >9-bit dist) + dist>=4097 without flag collision + dist==2/4 wide copy
+    {
+        std::vector<std::uint8_t> big(48000);
+        for (std::size_t i = 0; i < 16000; ++i) {
+            big[i] = static_cast<std::uint8_t>((i * 131u + (i >> 3) * 17u) & 0xFFu);
+        }
+        std::memcpy(big.data() + 16000, big.data(), 16000);       // dist = 16000 (> 8193)
+        std::memcpy(big.data() + 32000, big.data() + 4096, 8000); // dist = 27904 (> 24577!)
+        for (std::size_t i = 40000; i < 48000; i += 4) {
+            big[i] = 'W'; big[i + 1] = 'X'; big[i + 2] = 'Y'; big[i + 3] = 'Z'; // dist == 4
+        }
+        for (int lvl : {1, 6}) {
+            auto gz = zip::gzip_compress(big, lvl);
+            auto dec = zip::gzip_decompress(gz);
+            check(dec.has_value() && *dec == big, "Phase 50 DEFLATE large dist>=24577 & dist==4 roundtrip");
+        }
+    }
+
+    // 6. Image: 24-bit RGB8 PNG Sub/Average/Paeth SIMD across odd/SIMD boundary widths + opaque WebP + VP8L
+    {
+        for (int W : {1, 3, 15, 16, 17, 63, 64, 65}) {
+            constexpr int H = 10;
+            image::RgbaBitmap bmp;
+            bmp.width = W;
+            bmp.height = H;
+            bmp.pixels.resize(static_cast<std::size_t>(W) * H * 4);
+            for (int y = 0; y < H; ++y) {
+                for (int x = 0; x < W; ++x) {
+                    const std::size_t p = (static_cast<std::size_t>(y) * W + x) * 4;
+                    bmp.pixels[p + 0] = static_cast<std::uint8_t>((x * 23 + y * 41) & 0xFF);
+                    bmp.pixels[p + 1] = static_cast<std::uint8_t>((x * 13 + y * 67 + 19) & 0xFF);
+                    bmp.pixels[p + 2] = static_cast<std::uint8_t>((x * 53 + y * 11 + 91) & 0xFF);
+                    bmp.pixels[p + 3] = 255;
+                }
+            }
+            const std::size_t stride = static_cast<std::size_t>(W) * 3;
+            std::vector<std::uint8_t> raw(static_cast<std::size_t>(H) * (1 + stride));
+            auto px_at = [&](int y, int x, int c) -> int {
+                if (x < 0 || y < 0) return 0;
+                return bmp.pixels[(static_cast<std::size_t>(y) * W + x) * 4 + c];
+            };
+            auto paeth = [](int a, int b, int c) -> int {
+                int p = a + b - c;
+                int pa = std::abs(p - a), pb = std::abs(p - b), pc = std::abs(p - c);
+                if (pa <= pb && pa <= pc) return a;
+                if (pb <= pc) return b;
+                return c;
+            };
+            for (int y = 0; y < H; ++y) {
+                const std::uint8_t f = static_cast<std::uint8_t>(y % 5);
+                std::uint8_t* dst = raw.data() + static_cast<std::size_t>(y) * (1 + stride);
+                dst[0] = f;
+                for (int x = 0; x < W; ++x) {
+                    for (int c = 0; c < 3; ++c) {
+                        const int v = px_at(y, x, c);
+                        const int a = px_at(y, x - 1, c);
+                        const int b = px_at(y - 1, x, c);
+                        const int cc = px_at(y - 1, x - 1, c);
+                        int pred = 0;
+                        if (f == 1) pred = a;
+                        else if (f == 2) pred = b;
+                        else if (f == 3) pred = (a + b) >> 1;
+                        else if (f == 4) pred = paeth(a, b, cc);
+                        dst[1 + static_cast<std::size_t>(x) * 3 + c] = static_cast<std::uint8_t>(v - pred);
+                    }
+                }
+            }
+            std::vector<std::uint8_t> png{0x89, 'P', 'N', 'G', 0x0D, 0x0A, 0x1A, 0x0A};
+            auto chunk = [&](std::string_view ty, std::span<const std::uint8_t> data) {
+                std::uint8_t lbe[4]; write_u32_be(lbe, static_cast<std::uint32_t>(data.size()));
+                png.insert(png.end(), lbe, lbe + 4);
+                const std::size_t tp = png.size();
+                png.insert(png.end(), ty.begin(), ty.end());
+                png.insert(png.end(), data.begin(), data.end());
+                std::uint8_t cbe[4]; write_u32_be(cbe, zip::crc32(std::span<const std::uint8_t>(png.data() + tp, 4 + data.size())));
+                png.insert(png.end(), cbe, cbe + 4);
+            };
+            std::array<std::uint8_t, 13> ihdr{};
+            write_u32_be(ihdr.data(), static_cast<std::uint32_t>(W));
+            write_u32_be(ihdr.data() + 4, static_cast<std::uint32_t>(H));
+            ihdr[8] = 8; ihdr[9] = 2; // RGB8
+            chunk("IHDR", ihdr);
+            auto comp = zip::zlib_compress(raw, 1);
+            chunk("IDAT", comp);
+            chunk("IEND", {});
+            auto dec = image::decode_png(png);
+            check(dec.has_value() && dec->width == W && dec->height == H && dec->pixels == bmp.pixels,
+                  "Phase 50 RGB8 PNG Sub/Avg/Paeth SIMD width sweep parity");
+
+            if (W == 64) {
+                auto webp = image::encode_lossless_webp(bmp);
+                auto dec_w = image::decode_static_webp(webp);
+                check(dec_w.has_value() && dec_w->pixels == bmp.pixels, "Phase 50 opaque VP8L WebP roundtrip");
+            }
+        }
+    }
+
+    std::cout << "  [PASS] Phase 50 SLH-DSA-192s x3/L6, X25519/Ed25519/RSA4x, Lua/JS VMs, 2-Level Inflate & RGB8 PNG/WebP\n";
+}
+
 // Fast buffered HTTP/1.1 Keep-Alive client for real tail-latency measurements (zero 1-byte read overhead)
 
 const fsus::test::Registrar reg_zip_img_js{"engines", "zip_image_js", fsus::test::Tier::Fast, test_zip_and_image_and_js};
@@ -1788,5 +2078,6 @@ const fsus::test::Registrar reg_phase36{"engines", "phase36_p256_argon2_jpeg_sim
 const fsus::test::Registrar reg_phase39{"engines", "phase39_data_engines_and_vms", fsus::test::Tier::Fast, test_phase39_data_engines_and_vms};
 const fsus::test::Registrar reg_phase42{"engines", "phase42_100x_core_engines", fsus::test::Tier::Fast, test_phase42_100x_core_engines};
 const fsus::test::Registrar reg_phase46{"engines", "phase46_crypto_simd_mpsc_argon2", fsus::test::Tier::Fast, test_phase46_crypto_simd_mpsc_argon2};
+const fsus::test::Registrar reg_phase50{"engines", "phase50_crypto_vm_zip_image", fsus::test::Tier::Fast, test_phase50_crypto_vm_zip_image};
 
 } // namespace

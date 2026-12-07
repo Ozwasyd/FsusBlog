@@ -55,6 +55,37 @@ extern "C" void fsus_slh_fors_auth_x2_arm64(
     const std::uint8_t* auth0, const std::uint8_t* auth1,
     std::uint32_t idx0, std::uint32_t idx1,
     std::uint8_t out0[24], std::uint8_t out1[24]) noexcept;
+extern "C" void fsus_slh_tl_wots_x2_arm64(
+    const std::uint8_t pk_seed[24], const std::uint8_t adrs0[32], const std::uint8_t adrs1[32],
+    const std::uint8_t ml0[1224], const std::uint8_t ml1[1224],
+    std::uint8_t out0[24], std::uint8_t out1[24]) noexcept;
+struct SlhWots3Args {
+    const std::uint8_t* pk_seed;
+    const std::uint8_t* sk_seed;
+    const std::uint8_t* prf_adrs0;
+    const std::uint8_t* prf_adrs1;
+    const std::uint8_t* prf_adrs2;
+    const std::uint8_t* hash_adrs0;
+    const std::uint8_t* hash_adrs1;
+    const std::uint8_t* hash_adrs2;
+    std::uint8_t* out0;
+    std::uint8_t* out1;
+    std::uint8_t* out2;
+};
+extern "C" void fsus_slh_wots_chain_x3_arm64(const SlhWots3Args* args) noexcept;
+extern "C" void fsus_slh_fors_leaf_x3_arm64(const SlhWots3Args* args) noexcept;
+extern "C" void fsus_slh_wots_leaf_x3_arm64(
+    const std::uint8_t pk_seed[24], const std::uint8_t sk_seed[24],
+    const std::uint8_t prf_adrs_base[32], const std::uint8_t hash_adrs_base[32],
+    std::uint8_t out_1224[1224]) noexcept;
+extern "C" void fsus_slh_fors_leaves30_x3_arm64(
+    const std::uint8_t pk_seed[24], const std::uint8_t sk_seed[24],
+    const std::uint8_t prf_adrs_base[32], const std::uint8_t tree_adrs_base[32],
+    std::uint32_t base_tree_idx, std::uint8_t out_720[720]) noexcept;
+extern "C" void fsus_slh_h_batch_x3_arm64(
+    const std::uint8_t pk_seed[24], const std::uint8_t tree_adrs_base[32],
+    std::uint32_t height, std::uint32_t base_tree_idx,
+    const std::uint8_t* pairs_in, std::uint8_t* out, std::uint32_t triples) noexcept;
 #endif
 #if defined(__x86_64__)
 extern "C" void fsus_keccak_f1600_x8_avx512(std::uint64_t state_x8[200]) noexcept;
@@ -231,43 +262,7 @@ void slh_tl_wots_x2(
     if (slh_arm64_has_sha3())
 #endif
     {
-        constexpr std::size_t kTotal = kN + 32 + kLen * kN; // 1280 = 9 * 136 + 56
-        alignas(16) std::uint8_t b0[kTotal];
-        alignas(16) std::uint8_t b1[kTotal];
-        std::memcpy(b0, pk_seed, kN);
-        std::memcpy(b0 + kN, adrs0.data(), 32);
-        std::memcpy(b0 + kN + 32, ml0, kLen * kN);
-        std::memcpy(b1, pk_seed, kN);
-        std::memcpy(b1 + kN, adrs1.data(), 32);
-        std::memcpy(b1 + kN + 32, ml1, kLen * kN);
-
-        alignas(16) std::uint64_t st[50]{};
-        for (std::size_t blk = 0; blk < 9; ++blk) {
-            const std::size_t off = blk * 136;
-            for (std::size_t w = 0; w < 17; ++w) {
-                st[2 * w + 0] ^= read_u64_le(b0 + off + w * 8);
-                st[2 * w + 1] ^= read_u64_le(b1 + off + w * 8);
-            }
-            fsus_keccak_f1600_x2_arm64(st);
-        }
-        // Final partial block: 56 bytes (7 words) + domain 0x1F at byte 56 + pad 0x80 at byte 135
-        constexpr std::size_t kTailOff = 9 * 136;
-        for (std::size_t w = 0; w < 7; ++w) {
-            st[2 * w + 0] ^= read_u64_le(b0 + kTailOff + w * 8);
-            st[2 * w + 1] ^= read_u64_le(b1 + kTailOff + w * 8);
-        }
-        st[2 * 7 + 0] ^= 0x1FULL;
-        st[2 * 7 + 1] ^= 0x1FULL;
-        st[2 * 16 + 0] ^= (0x80ULL << 56);
-        st[2 * 16 + 1] ^= (0x80ULL << 56);
-        fsus_keccak_f1600_x2_arm64(st);
-
-        write_u64_le(out0 + 0,  st[0]);
-        write_u64_le(out0 + 8,  st[2]);
-        write_u64_le(out0 + 16, st[4]);
-        write_u64_le(out1 + 0,  st[1]);
-        write_u64_le(out1 + 8,  st[3]);
-        write_u64_le(out1 + 16, st[5]);
+        fsus_slh_tl_wots_x2_arm64(pk_seed, adrs0.data(), adrs1.data(), ml0, ml1, out0, out1);
         return;
     }
 #endif
@@ -500,22 +495,8 @@ void wots_pk_gen(
     if (slh_arm64_has_sha3())
 #endif
     {
-        Adrs pa0 = sk_adrs, pa1 = sk_adrs;
-        Adrs ha0 = hash_adrs, ha1 = hash_adrs;
-        for (std::uint32_t c = 0; c < 52; c += 2) {
-            const std::uint32_t c0 = c;
-            const std::uint32_t c1 = (c + 1 < kLen) ? (c + 1) : (kLen - 1);
-            adrs_set_chain(pa0, c0);
-            adrs_set_chain(pa1, c1);
-            adrs_set_chain(ha0, c0);
-            adrs_set_chain(ha1, c1);
-            fsus_slh_wots_chain_x2_arm64(
-                pk_seed, sk_seed,
-                pa0.data(), pa1.data(),
-                ha0.data(), ha1.data(),
-                tmp.data() + (c + 0) * kN,
-                tmp.data() + (c + 1) * kN);
-        }
+        // All 51 chains (17 x hybrid 3-way) in ONE single ASM call (zero per-triple prologue/scrub!).
+        fsus_slh_wots_leaf_x3_arm64(pk_seed, sk_seed, sk_adrs.data(), hash_adrs.data(), tmp.data());
         done = true;
     }
 #endif
@@ -590,56 +571,27 @@ void wots_pk_gen_x2(
         alignas(16) std::uint8_t tmp0[kLen * kN];
         alignas(16) std::uint8_t tmp1[kLen * kN];
 
-        Adrs pa0 = base_adrs0, pa1 = base_adrs0;
+        // 2 single-frame ASM calls (51 chains each via 17 x hybrid 3-way) + 1 register-resident tl_wots_x2!
+        Adrs pa0 = base_adrs0;
         adrs_set_type_and_clear(pa0, kAdrsWotsPrf);
         adrs_set_keypair(pa0, adrs_get_keypair(base_adrs0));
-        pa1 = pa0;
 
-        Adrs ha0 = base_adrs0, ha1 = base_adrs0;
+        Adrs ha0 = base_adrs0;
         adrs_set_type_and_clear(ha0, kAdrsWotsHash);
         adrs_set_keypair(ha0, adrs_get_keypair(base_adrs0));
-        ha1 = ha0;
 
-        // Leaf 0 chains 0..49 (25 full pairs)
-        for (std::uint32_t c = 0; c < 50; c += 2) {
-            adrs_set_chain(pa0, c);     adrs_set_chain(pa1, c + 1);
-            adrs_set_chain(ha0, c);     adrs_set_chain(ha1, c + 1);
-            fsus_slh_wots_chain_x2_arm64(
-                pk_seed, sk_seed, pa0.data(), pa1.data(), ha0.data(), ha1.data(),
-                tmp0 + c * kN, tmp0 + (c + 1) * kN);
-        }
+        fsus_slh_wots_leaf_x3_arm64(pk_seed, sk_seed, pa0.data(), ha0.data(), tmp0);
 
-        // Bridge pair: Leaf 0 chain 50 paired with Leaf 1 chain 0 (zero idle lane!)
-        Adrs pb0 = base_adrs1, pb1 = base_adrs1;
-        adrs_set_type_and_clear(pb0, kAdrsWotsPrf);
-        adrs_set_keypair(pb0, adrs_get_keypair(base_adrs1));
-        pb1 = pb0;
-
-        Adrs hb0 = base_adrs1, hb1 = base_adrs1;
-        adrs_set_type_and_clear(hb0, kAdrsWotsHash);
-        adrs_set_keypair(hb0, adrs_get_keypair(base_adrs1));
-        hb1 = hb0;
-
-        adrs_set_chain(pa0, 50); adrs_set_chain(pb0, 0);
-        adrs_set_chain(ha0, 50); adrs_set_chain(hb0, 0);
-        fsus_slh_wots_chain_x2_arm64(
-            pk_seed, sk_seed, pa0.data(), pb0.data(), ha0.data(), hb0.data(),
-            tmp0 + 50 * kN, tmp1 + 0 * kN);
-
-        // Leaf 1 chains 1..50 (25 full pairs)
-        for (std::uint32_t c = 1; c < 51; c += 2) {
-            adrs_set_chain(pb0, c);     adrs_set_chain(pb1, c + 1);
-            adrs_set_chain(hb0, c);     adrs_set_chain(hb1, c + 1);
-            fsus_slh_wots_chain_x2_arm64(
-                pk_seed, sk_seed, pb0.data(), pb1.data(), hb0.data(), hb1.data(),
-                tmp1 + c * kN, tmp1 + (c + 1) * kN);
-        }
+        const std::uint32_t kp1 = adrs_get_keypair(base_adrs1);
+        adrs_set_keypair(pa0, kp1);
+        adrs_set_keypair(ha0, kp1);
+        fsus_slh_wots_leaf_x3_arm64(pk_seed, sk_seed, pa0.data(), ha0.data(), tmp1);
 
         Adrs pk_a0 = base_adrs0, pk_a1 = base_adrs1;
         adrs_set_type_and_clear(pk_a0, kAdrsWotsPk);
         adrs_set_keypair(pk_a0, adrs_get_keypair(base_adrs0));
         adrs_set_type_and_clear(pk_a1, kAdrsWotsPk);
-        adrs_set_keypair(pk_a1, adrs_get_keypair(base_adrs1));
+        adrs_set_keypair(pk_a1, kp1);
         slh_tl_wots_x2(pk_seed, pk_a0, pk_a1, tmp0, tmp1, out_pk0, out_pk1);
         sec::secure_zero(tmp0, sizeof(tmp0));
         sec::secure_zero(tmp1, sizeof(tmp1));
@@ -838,18 +790,52 @@ struct SlhLayer6Cache {
     }
 };
 
-thread_local SlhLayer6Cache g_slh_l6_cache{};
+// Process-wide 4-slot shared cache for public-only Layer-6 XMSS trees (24.5 KiB each).
+// Keygen populates it and all worker threads share immutable snapshots lock-free after lookup!
+struct SharedSlhL6CachePool {
+    static constexpr std::size_t kSlots = 4;
+    mutable std::shared_mutex mu;
+    std::array<std::shared_ptr<const SlhLayer6Cache>, kSlots> slots{};
+    std::size_t next_evict = 0;
 
-// Compute one 32-leaf XMSS subtree (height 5): 16x wots_pk_gen_x2 + fully batched 4-way/2-way Merkle H!
-void compute_xmss_subtree_32(
+    [[nodiscard]] std::shared_ptr<const SlhLayer6Cache> find(
+        const std::array<std::uint8_t, 32>& key_digest) const noexcept {
+        std::shared_lock lk(mu);
+        for (const auto& entry : slots) {
+            if (entry && entry->valid && entry->key_digest == key_digest) return entry;
+        }
+        return nullptr;
+    }
+
+    void publish(std::shared_ptr<const SlhLayer6Cache> entry) noexcept {
+        if (!entry || !entry->valid) return;
+        std::unique_lock lk(mu);
+        for (auto& slot : slots) {
+            if (slot && slot->key_digest == entry->key_digest) {
+                slot = std::move(entry);
+                return;
+            }
+        }
+        slots[next_evict] = std::move(entry);
+        next_evict = (next_evict + 1) % kSlots;
+    }
+};
+
+SharedSlhL6CachePool& shared_slh_l6_pool() noexcept {
+    static SharedSlhL6CachePool pool{};
+    return pool;
+}
+
+// Compute one 16-leaf XMSS subtree (height 4): 8x wots_pk_gen_x2 + batched Merkle H!
+void compute_xmss_subtree_16(
     const std::uint8_t sk_seed[kN], const std::uint8_t pk_seed[kN],
     std::uint32_t layer, std::uint64_t tree_addr, std::uint32_t s,
     std::optional<std::uint32_t> target_leaf,
     Node& out_subroot,
     std::uint8_t* out_auth_path,
     SlhLayer6Cache* fill_l6_cache) noexcept {
-    constexpr std::uint32_t kSubHeight = 5;
-    constexpr std::uint32_t kSubLeaves = 1u << kSubHeight; // 32
+    constexpr std::uint32_t kSubHeight = 4;
+    constexpr std::uint32_t kSubLeaves = 1u << kSubHeight; // 16
     const std::uint32_t base_idx = s * kSubLeaves;
     const bool has_target = target_leaf.has_value() && ((*target_leaf >> kSubHeight) == s);
 
@@ -858,7 +844,7 @@ void compute_xmss_subtree_32(
     adrs_set_tree(leaf_a0, tree_addr);
     leaf_a1 = leaf_a0;
 
-    Node l0[32];
+    Node l0[16];
     for (std::uint32_t local = 0; local < kSubLeaves; local += 2) {
         adrs_set_keypair(leaf_a0, base_idx + local + 0);
         adrs_set_keypair(leaf_a1, base_idx + local + 1);
@@ -876,10 +862,10 @@ void compute_xmss_subtree_32(
     adrs_set_tree(node_adrs, tree_addr);
     adrs_set_type_and_clear(node_adrs, kAdrsTree);
 
-    // Height 0 -> 1: 16 nodes via 4 x slh_h_x4
-    Node l1[16];
+    // Height 0 -> 1: 8 nodes via 2 x slh_h_x4
+    Node l1[8];
     const std::uint32_t h1_base = base_idx >> 1;
-    for (std::uint32_t g = 0; g < 16; g += 4) {
+    for (std::uint32_t g = 0; g < 8; g += 4) {
         Adrs ha[4] = {node_adrs, node_adrs, node_adrs, node_adrs};
         for (std::uint32_t w = 0; w < 4; ++w) {
             adrs_set_tree_height(ha[w], 1);
@@ -895,68 +881,49 @@ void compute_xmss_subtree_32(
         std::memcpy(out_auth_path + 1 * kN, l1[((*target_leaf >> 1) ^ 1u) - h1_base].data(), kN);
     }
 
-    // Height 1 -> 2: 8 nodes via 2 x slh_h_x4
-    Node l2[8];
+    // Height 1 -> 2: 4 nodes via 1 x slh_h_x4
+    Node l2[4];
     const std::uint32_t h2_base = base_idx >> 2;
-    for (std::uint32_t g = 0; g < 8; g += 4) {
+    {
         Adrs ha[4] = {node_adrs, node_adrs, node_adrs, node_adrs};
         for (std::uint32_t w = 0; w < 4; ++w) {
             adrs_set_tree_height(ha[w], 2);
-            adrs_set_tree_index(ha[w], h2_base + g + w);
+            adrs_set_tree_index(ha[w], h2_base + w);
         }
         slh_h_x4(pk_seed, ha,
-                 l1[2 * (g + 0)].data(), l1[2 * (g + 1)].data(), l1[2 * (g + 2)].data(), l1[2 * (g + 3)].data(),
-                 l1[2 * (g + 0) + 1].data(), l1[2 * (g + 1) + 1].data(), l1[2 * (g + 2) + 1].data(), l1[2 * (g + 3) + 1].data(),
-                 l2[g + 0].data(), l2[g + 1].data(), l2[g + 2].data(), l2[g + 3].data());
+                 l1[0].data(), l1[2].data(), l1[4].data(), l1[6].data(),
+                 l1[1].data(), l1[3].data(), l1[5].data(), l1[7].data(),
+                 l2[0].data(), l2[1].data(), l2[2].data(), l2[3].data());
     }
     if (fill_l6_cache) std::memcpy(fill_l6_cache->lvl2.data() + h2_base, l2, sizeof(l2));
     if (has_target && out_auth_path) {
         std::memcpy(out_auth_path + 2 * kN, l2[((*target_leaf >> 2) ^ 1u) - h2_base].data(), kN);
     }
 
-    // Height 2 -> 3: 4 nodes via 1 x slh_h_x4
-    Node l3[4];
+    // Height 2 -> 3: 2 nodes via 1 x slh_h_x2
+    Node l3[2];
     const std::uint32_t h3_base = base_idx >> 3;
     {
-        Adrs ha[4] = {node_adrs, node_adrs, node_adrs, node_adrs};
-        for (std::uint32_t w = 0; w < 4; ++w) {
-            adrs_set_tree_height(ha[w], 3);
-            adrs_set_tree_index(ha[w], h3_base + w);
-        }
-        slh_h_x4(pk_seed, ha,
-                 l2[0].data(), l2[2].data(), l2[4].data(), l2[6].data(),
-                 l2[1].data(), l2[3].data(), l2[5].data(), l2[7].data(),
-                 l3[0].data(), l3[1].data(), l3[2].data(), l3[3].data());
+        Adrs a0 = node_adrs, a1 = node_adrs;
+        adrs_set_tree_height(a0, 3); adrs_set_tree_index(a0, h3_base + 0);
+        adrs_set_tree_height(a1, 3); adrs_set_tree_index(a1, h3_base + 1);
+        slh_h_x2(pk_seed, a0, a1, l2[0].data(), l2[2].data(), l2[1].data(), l2[3].data(), l3[0].data(), l3[1].data());
     }
     if (fill_l6_cache) std::memcpy(fill_l6_cache->lvl3.data() + h3_base, l3, sizeof(l3));
     if (has_target && out_auth_path) {
         std::memcpy(out_auth_path + 3 * kN, l3[((*target_leaf >> 3) ^ 1u) - h3_base].data(), kN);
     }
 
-    // Height 3 -> 4: 2 nodes via 1 x slh_h_x2
-    Node l4[2];
-    const std::uint32_t h4_base = base_idx >> 4;
-    {
-        Adrs a0 = node_adrs, a1 = node_adrs;
-        adrs_set_tree_height(a0, 4); adrs_set_tree_index(a0, h4_base + 0);
-        adrs_set_tree_height(a1, 4); adrs_set_tree_index(a1, h4_base + 1);
-        slh_h_x2(pk_seed, a0, a1, l3[0].data(), l3[2].data(), l3[1].data(), l3[3].data(), l4[0].data(), l4[1].data());
-    }
-    if (fill_l6_cache) std::memcpy(fill_l6_cache->lvl4.data() + h4_base, l4, sizeof(l4));
-    if (has_target && out_auth_path) {
-        std::memcpy(out_auth_path + 4 * kN, l4[((*target_leaf >> 4) ^ 1u) - h4_base].data(), kN);
-    }
-
-    // Height 4 -> 5: 1 subtree root
-    adrs_set_tree_height(node_adrs, 5);
+    // Height 3 -> 4: 1 subtree root
+    adrs_set_tree_height(node_adrs, 4);
     adrs_set_tree_index(node_adrs, s);
-    slh_h(pk_seed, node_adrs, l4[0].data(), l4[1].data(), out_subroot.data());
-    if (fill_l6_cache) fill_l6_cache->lvl5[s] = out_subroot;
+    slh_h(pk_seed, node_adrs, l3[0].data(), l3[1].data(), out_subroot.data());
+    if (fill_l6_cache) fill_l6_cache->lvl4[s] = out_subroot;
 }
 
-void merge_xmss_subroots_16(
+void merge_xmss_subroots_32(
     const std::uint8_t pk_seed[kN], std::uint32_t layer, std::uint64_t tree_addr,
-    const std::array<Node, 16>& subroots, std::optional<std::uint32_t> target_leaf,
+    const std::array<Node, 32>& subroots, std::optional<std::uint32_t> target_leaf,
     std::uint8_t out_root[kN], std::uint8_t* out_auth_path,
     SlhLayer6Cache* fill_l6_cache) noexcept {
     Adrs node_adrs{};
@@ -965,8 +932,28 @@ void merge_xmss_subroots_16(
     adrs_set_type_and_clear(node_adrs, kAdrsTree);
 
     if (target_leaf && out_auth_path) {
+        const std::uint32_t sib4 = (*target_leaf >> 4) ^ 1u;
+        std::memcpy(out_auth_path + 4 * kN, subroots[sib4].data(), kN);
+    }
+
+    std::array<Node, 16> lvl5{};
+    for (std::uint32_t g = 0; g < 16; g += 4) {
+        Adrs ha[4] = {node_adrs, node_adrs, node_adrs, node_adrs};
+        for (std::uint32_t w = 0; w < 4; ++w) {
+            adrs_set_tree_height(ha[w], 5);
+            adrs_set_tree_index(ha[w], g + w);
+        }
+        slh_h_x4(pk_seed, ha,
+                 subroots[2 * (g + 0)].data(), subroots[2 * (g + 1)].data(),
+                 subroots[2 * (g + 2)].data(), subroots[2 * (g + 3)].data(),
+                 subroots[2 * (g + 0) + 1].data(), subroots[2 * (g + 1) + 1].data(),
+                 subroots[2 * (g + 2) + 1].data(), subroots[2 * (g + 3) + 1].data(),
+                 lvl5[g + 0].data(), lvl5[g + 1].data(), lvl5[g + 2].data(), lvl5[g + 3].data());
+    }
+    if (fill_l6_cache) fill_l6_cache->lvl5 = lvl5;
+    if (target_leaf && out_auth_path) {
         const std::uint32_t sib5 = (*target_leaf >> 5) ^ 1u;
-        std::memcpy(out_auth_path + 5 * kN, subroots[sib5].data(), kN);
+        std::memcpy(out_auth_path + 5 * kN, lvl5[sib5].data(), kN);
     }
 
     std::array<Node, 8> lvl6{};
@@ -977,10 +964,10 @@ void merge_xmss_subroots_16(
             adrs_set_tree_index(ha[w], g + w);
         }
         slh_h_x4(pk_seed, ha,
-                 subroots[2 * (g + 0)].data(), subroots[2 * (g + 1)].data(),
-                 subroots[2 * (g + 2)].data(), subroots[2 * (g + 3)].data(),
-                 subroots[2 * (g + 0) + 1].data(), subroots[2 * (g + 1) + 1].data(),
-                 subroots[2 * (g + 2) + 1].data(), subroots[2 * (g + 3) + 1].data(),
+                 lvl5[2 * (g + 0)].data(), lvl5[2 * (g + 1)].data(),
+                 lvl5[2 * (g + 2)].data(), lvl5[2 * (g + 3)].data(),
+                 lvl5[2 * (g + 0) + 1].data(), lvl5[2 * (g + 1) + 1].data(),
+                 lvl5[2 * (g + 2) + 1].data(), lvl5[2 * (g + 3) + 1].data(),
                  lvl6[g + 0].data(), lvl6[g + 1].data(), lvl6[g + 2].data(), lvl6[g + 3].data());
     }
     if (fill_l6_cache) fill_l6_cache->lvl6 = lvl6;
@@ -1032,21 +1019,25 @@ void xmss_treehash(
     std::optional<std::uint32_t> target_leaf,
     std::uint8_t out_root[kN],
     std::uint8_t* out_auth_path) noexcept {
-    constexpr std::uint32_t kSubtrees = 16;
+    constexpr std::uint32_t kSubtrees = 32;
     std::array<Node, kSubtrees> subroots{};
+    std::shared_ptr<SlhLayer6Cache> new_l6_cache;
     SlhLayer6Cache* cache_target = nullptr;
     if (layer == static_cast<std::uint32_t>(kD - 1) && tree_addr == 0) {
-        g_slh_l6_cache.valid = false;
-        g_slh_l6_cache.key_digest = SlhLayer6Cache::compute_key_digest(sk_seed, pk_seed);
-        cache_target = &g_slh_l6_cache;
+        new_l6_cache = std::make_shared<SlhLayer6Cache>();
+        new_l6_cache->key_digest = SlhLayer6Cache::compute_key_digest(sk_seed, pk_seed);
+        cache_target = new_l6_cache.get();
     }
 
     sys::run_heavy_cpu_batch(kSubtrees, 0, [&](std::size_t s) noexcept {
-        compute_xmss_subtree_32(sk_seed, pk_seed, layer, tree_addr, static_cast<std::uint32_t>(s),
+        compute_xmss_subtree_16(sk_seed, pk_seed, layer, tree_addr, static_cast<std::uint32_t>(s),
                                 target_leaf, subroots[s], out_auth_path, cache_target);
     });
-    merge_xmss_subroots_16(pk_seed, layer, tree_addr, subroots, target_leaf, out_root, out_auth_path, cache_target);
-    if (cache_target) cache_target->valid = true;
+    merge_xmss_subroots_32(pk_seed, layer, tree_addr, subroots, target_leaf, out_root, out_auth_path, cache_target);
+    if (new_l6_cache) {
+        new_l6_cache->valid = true;
+        shared_slh_l6_pool().publish(std::move(new_l6_cache));
+    }
 }
 
 void compute_merkle_root_from_auth(
@@ -1098,17 +1089,17 @@ void fors_extract_indices(const std::uint8_t md[30], std::uint32_t indices[kK]) 
     }
 }
 
-// Compute 1 of 4 quarter-subtrees (4,096 leaves, height 12) for FORS tree `tree_i`!
-// Splitting 17 FORS trees into 68 quarters eliminates tail stragglers across 8..16+ cores
-// and uses fused ARM64 PRF+F (zero secret sk stack spill!).
-void compute_fors_quarter_4096(
-    std::uint32_t tree_i, std::uint32_t quarter_idx, std::uint32_t target,
+// Compute 1 of 8 eighth-subtrees (2,048 leaves, height 11) for FORS tree `tree_i`!
+// 136 light tasks (~6,143 perms each) run at the LPT tail after heavier XMSS 16-leaf subtrees
+// and use hybrid 3-way ARM64 PRF+F (zero secret sk stack spill!).
+void compute_fors_eighth_2048(
+    std::uint32_t tree_i, std::uint32_t eighth_idx, std::uint32_t target,
     const std::uint8_t sk_seed[kN], const std::uint8_t pk_seed[kN],
     const Adrs& base_adrs,
-    std::uint8_t* out_sig, Node& out_quarter_root) noexcept {
+    std::uint8_t* out_sig, Node& out_eighth_root) noexcept {
     constexpr std::uint32_t kLeaves = 1u << kA;           // 16384
-    constexpr std::uint32_t kQuarterHeight = kA - 2;      // 12
-    constexpr std::uint32_t kQuarterLeaves = 1u << kQuarterHeight; // 4096
+    constexpr std::uint32_t kEighthHeight = kA - 3;       // 11
+    constexpr std::uint32_t kEighthLeaves = 1u << kEighthHeight; // 2048
 
     Adrs sk_adrs = base_adrs;
     adrs_set_type_and_clear(sk_adrs, kAdrsForsPrf);
@@ -1119,9 +1110,9 @@ void compute_fors_quarter_4096(
     adrs_set_keypair(tree_adrs, adrs_get_keypair(base_adrs));
 
     const std::uint32_t offset = tree_i * kLeaves;
-    const std::uint32_t q_start = quarter_idx * kQuarterLeaves;
-    const std::uint32_t q_end = q_start + kQuarterLeaves;
-    const bool has_target = (target >= q_start && target < q_end);
+    const std::uint32_t e_start = eighth_idx * kEighthLeaves;
+    const std::uint32_t e_end = e_start + kEighthLeaves;
+    const bool has_target = (target >= e_start && target < e_end);
     std::uint8_t* sig_i = out_sig + tree_i * (kA + 1) * kN;
     std::uint8_t* auth_i = sig_i + kN;
 
@@ -1131,11 +1122,11 @@ void compute_fors_quarter_4096(
         slh_prf(pk_seed, sk_seed, sk_adrs, sig_i);
     }
 
-    Node stack[kQuarterHeight + 1]{};
-    std::uint32_t heights[kQuarterHeight + 1]{};
+    Node stack[kEighthHeight + 1]{};
+    std::uint32_t heights[kEighthHeight + 1]{};
     std::size_t sp = 0;
 
-    for (std::uint32_t base_j = q_start; base_j < q_end; base_j += 32) {
+    for (std::uint32_t base_j = e_start; base_j < e_end; base_j += 32) {
         Node leaf32[32];
         bool fused_done = false;
 #if defined(__aarch64__)
@@ -1143,18 +1134,20 @@ void compute_fors_quarter_4096(
         if (slh_arm64_has_sha3())
 #endif
         {
+            // 1 single-frame ASM call for leaves 0..29 (10 x hybrid 3-way) + 1 x 2-way for leaves 30..31!
+            fsus_slh_fors_leaves30_x3_arm64(
+                pk_seed, sk_seed, sk_adrs.data(), tree_adrs.data(),
+                offset + base_j, leaf32[0].data());
             Adrs pa0 = sk_adrs, pa1 = sk_adrs;
             Adrs fa0 = tree_adrs, fa1 = tree_adrs;
             adrs_set_tree_height(pa0, 0); adrs_set_tree_height(pa1, 0);
             adrs_set_tree_height(fa0, 0); adrs_set_tree_height(fa1, 0);
-            for (std::uint32_t p = 0; p < 32; p += 2) {
-                const std::uint32_t idx0 = offset + base_j + p;
-                adrs_set_tree_index(pa0, idx0 + 0); adrs_set_tree_index(pa1, idx0 + 1);
-                adrs_set_tree_index(fa0, idx0 + 0); adrs_set_tree_index(fa1, idx0 + 1);
-                fsus_slh_fors_leaf_x2_arm64(
-                    pk_seed, sk_seed, pa0.data(), pa1.data(), fa0.data(), fa1.data(),
-                    leaf32[p + 0].data(), leaf32[p + 1].data());
-            }
+            const std::uint32_t idx30 = offset + base_j + 30;
+            adrs_set_tree_index(pa0, idx30 + 0); adrs_set_tree_index(pa1, idx30 + 1);
+            adrs_set_tree_index(fa0, idx30 + 0); adrs_set_tree_index(fa1, idx30 + 1);
+            fsus_slh_fors_leaf_x2_arm64(
+                pk_seed, sk_seed, pa0.data(), pa1.data(), fa0.data(), fa1.data(),
+                leaf32[30].data(), leaf32[31].data());
             fused_done = true;
         }
 #endif
@@ -1184,21 +1177,31 @@ void compute_fors_quarter_4096(
             }
         }
 
-        // Height 0 -> 1: 16 nodes via 4 x slh_h_x4
+        // Height 0 -> 1: 16 nodes (ARM64: 1 x batch 3-way for 15 nodes + 1 x slh_h; else 4 x slh_h_x4)
         Node h1[16];
         const std::uint32_t h1_base = (offset + base_j) >> 1;
-        for (std::uint32_t g = 0; g < 16; g += 4) {
-            Adrs ha[4] = {tree_adrs, tree_adrs, tree_adrs, tree_adrs};
-            for (std::uint32_t w = 0; w < 4; ++w) {
-                adrs_set_tree_height(ha[w], 1);
-                adrs_set_tree_index(ha[w], h1_base + g + w);
+        if (fused_done) {
+#if defined(__aarch64__)
+            fsus_slh_h_batch_x3_arm64(pk_seed, tree_adrs.data(), 1, h1_base, leaf32[0].data(), h1[0].data(), 5);
+            Adrs hlast = tree_adrs;
+            adrs_set_tree_height(hlast, 1);
+            adrs_set_tree_index(hlast, h1_base + 15);
+            slh_h(pk_seed, hlast, leaf32[30].data(), leaf32[31].data(), h1[15].data());
+#endif
+        } else {
+            for (std::uint32_t g = 0; g < 16; g += 4) {
+                Adrs ha[4] = {tree_adrs, tree_adrs, tree_adrs, tree_adrs};
+                for (std::uint32_t w = 0; w < 4; ++w) {
+                    adrs_set_tree_height(ha[w], 1);
+                    adrs_set_tree_index(ha[w], h1_base + g + w);
+                }
+                slh_h_x4(pk_seed, ha,
+                         leaf32[2 * (g + 0)].data(), leaf32[2 * (g + 1)].data(),
+                         leaf32[2 * (g + 2)].data(), leaf32[2 * (g + 3)].data(),
+                         leaf32[2 * (g + 0) + 1].data(), leaf32[2 * (g + 1) + 1].data(),
+                         leaf32[2 * (g + 2) + 1].data(), leaf32[2 * (g + 3) + 1].data(),
+                         h1[g + 0].data(), h1[g + 1].data(), h1[g + 2].data(), h1[g + 3].data());
             }
-            slh_h_x4(pk_seed, ha,
-                     leaf32[2 * (g + 0)].data(), leaf32[2 * (g + 1)].data(),
-                     leaf32[2 * (g + 2)].data(), leaf32[2 * (g + 3)].data(),
-                     leaf32[2 * (g + 0) + 1].data(), leaf32[2 * (g + 1) + 1].data(),
-                     leaf32[2 * (g + 2) + 1].data(), leaf32[2 * (g + 3) + 1].data(),
-                     h1[g + 0].data(), h1[g + 1].data(), h1[g + 2].data(), h1[g + 3].data());
         }
         if (has_target) {
             const std::uint32_t sib1 = (target >> 1) ^ 1u;
@@ -1207,21 +1210,31 @@ void compute_fors_quarter_4096(
             }
         }
 
-        // Height 1 -> 2: 8 nodes via 2 x slh_h_x4
+        // Height 1 -> 2: 8 nodes (ARM64: 1 x batch 3-way for 6 nodes + 1 x slh_h_x2; else 2 x slh_h_x4)
         Node h2[8];
         const std::uint32_t h2_base = (offset + base_j) >> 2;
-        for (std::uint32_t g = 0; g < 8; g += 4) {
-            Adrs ha[4] = {tree_adrs, tree_adrs, tree_adrs, tree_adrs};
-            for (std::uint32_t w = 0; w < 4; ++w) {
-                adrs_set_tree_height(ha[w], 2);
-                adrs_set_tree_index(ha[w], h2_base + g + w);
+        if (fused_done) {
+#if defined(__aarch64__)
+            fsus_slh_h_batch_x3_arm64(pk_seed, tree_adrs.data(), 2, h2_base, h1[0].data(), h2[0].data(), 2);
+            Adrs a0 = tree_adrs, a1 = tree_adrs;
+            adrs_set_tree_height(a0, 2); adrs_set_tree_index(a0, h2_base + 6);
+            adrs_set_tree_height(a1, 2); adrs_set_tree_index(a1, h2_base + 7);
+            slh_h_x2(pk_seed, a0, a1, h1[12].data(), h1[14].data(), h1[13].data(), h1[15].data(), h2[6].data(), h2[7].data());
+#endif
+        } else {
+            for (std::uint32_t g = 0; g < 8; g += 4) {
+                Adrs ha[4] = {tree_adrs, tree_adrs, tree_adrs, tree_adrs};
+                for (std::uint32_t w = 0; w < 4; ++w) {
+                    adrs_set_tree_height(ha[w], 2);
+                    adrs_set_tree_index(ha[w], h2_base + g + w);
+                }
+                slh_h_x4(pk_seed, ha,
+                         h1[2 * (g + 0)].data(), h1[2 * (g + 1)].data(),
+                         h1[2 * (g + 2)].data(), h1[2 * (g + 3)].data(),
+                         h1[2 * (g + 0) + 1].data(), h1[2 * (g + 1) + 1].data(),
+                         h1[2 * (g + 2) + 1].data(), h1[2 * (g + 3) + 1].data(),
+                         h2[g + 0].data(), h2[g + 1].data(), h2[g + 2].data(), h2[g + 3].data());
             }
-            slh_h_x4(pk_seed, ha,
-                     h1[2 * (g + 0)].data(), h1[2 * (g + 1)].data(),
-                     h1[2 * (g + 2)].data(), h1[2 * (g + 3)].data(),
-                     h1[2 * (g + 0) + 1].data(), h1[2 * (g + 1) + 1].data(),
-                     h1[2 * (g + 2) + 1].data(), h1[2 * (g + 3) + 1].data(),
-                     h2[g + 0].data(), h2[g + 1].data(), h2[g + 2].data(), h2[g + 3].data());
         }
         if (has_target) {
             const std::uint32_t sib2 = (target >> 2) ^ 1u;
@@ -1251,7 +1264,7 @@ void compute_fors_quarter_4096(
             }
         }
 
-        // Height 3 -> 4: 2 nodes via 1 x slh_h_x2, then fold heights 4..12 up to quarter root
+        // Height 3 -> 4: 2 nodes via 1 x slh_h_x2, then fold heights 4..11 up to eighth root
         Node h4[2];
         const std::uint32_t h4_base = (offset + base_j) >> 4;
         {
@@ -1277,7 +1290,7 @@ void compute_fors_quarter_4096(
                 cur = parent;
                 --sp;
                 ++h;
-                if (has_target && h < kQuarterHeight && nidx == ((target >> h) ^ 1u)) {
+                if (has_target && h < kEighthHeight && nidx == ((target >> h) ^ 1u)) {
                     std::memcpy(auth_i + h * kN, cur.data(), kN);
                 }
             }
@@ -1286,12 +1299,12 @@ void compute_fors_quarter_4096(
             ++sp;
         }
     }
-    out_quarter_root = stack[0];
+    out_eighth_root = stack[0];
 }
 
-void merge_fors_quarters(
+void merge_fors_eighths(
     const std::uint32_t indices[kK],
-    const std::array<Node, kK * 4>& quarter_roots,
+    const std::array<Node, kK * 8>& eighth_roots,
     const std::uint8_t pk_seed[kN],
     const Adrs& base_adrs,
     std::uint8_t* out_sig,
@@ -1304,15 +1317,29 @@ void merge_fors_quarters(
     for (std::uint32_t i = 0; i < kK; ++i) {
         const std::uint32_t target = indices[i];
         std::uint8_t* auth_i = out_sig + i * (kA + 1) * kN + kN;
-        const Node* q = quarter_roots.data() + i * 4;
+        const Node* e = eighth_roots.data() + i * 8;
 
-        std::memcpy(auth_i + 12 * kN, q[(target >> 12) ^ 1u].data(), kN);
+        std::memcpy(auth_i + 11 * kN, e[(target >> 11) ^ 1u].data(), kN);
+
+        Node h12[4];
+        {
+            Adrs ha[4] = {tree_adrs, tree_adrs, tree_adrs, tree_adrs};
+            for (std::uint32_t w = 0; w < 4; ++w) {
+                adrs_set_tree_height(ha[w], 12);
+                adrs_set_tree_index(ha[w], i * 4 + w);
+            }
+            slh_h_x4(pk_seed, ha,
+                     e[0].data(), e[2].data(), e[4].data(), e[6].data(),
+                     e[1].data(), e[3].data(), e[5].data(), e[7].data(),
+                     h12[0].data(), h12[1].data(), h12[2].data(), h12[3].data());
+        }
+        std::memcpy(auth_i + 12 * kN, h12[(target >> 12) ^ 1u].data(), kN);
 
         Node h13[2];
         Adrs a0 = tree_adrs, a1 = tree_adrs;
         adrs_set_tree_height(a0, 13); adrs_set_tree_index(a0, i * 2 + 0);
         adrs_set_tree_height(a1, 13); adrs_set_tree_index(a1, i * 2 + 1);
-        slh_h_x2(pk_seed, a0, a1, q[0].data(), q[2].data(), q[1].data(), q[3].data(), h13[0].data(), h13[1].data());
+        slh_h_x2(pk_seed, a0, a1, h12[0].data(), h12[2].data(), h12[1].data(), h12[3].data(), h13[0].data(), h13[1].data());
 
         std::memcpy(auth_i + 13 * kN, h13[(target >> 13) ^ 1u].data(), kN);
 
@@ -1563,49 +1590,52 @@ bool slh_dsa_shake_192s_sign_internal(
     }
 
     const auto key_digest = SlhLayer6Cache::compute_key_digest(sk_seed, pk_seed);
-    const bool l6_cache_hit = g_slh_l6_cache.valid && (g_slh_l6_cache.key_digest == key_digest);
+    auto cached_l6 = shared_slh_l6_pool().find(key_digest);
+    const bool l6_cache_hit = static_cast<bool>(cached_l6);
     const std::uint32_t active_xmss_layers = l6_cache_hit ? static_cast<std::uint32_t>(kD - 1) : static_cast<std::uint32_t>(kD);
+    std::shared_ptr<SlhLayer6Cache> new_l6_cache;
     SlhLayer6Cache* fill_l6 = nullptr;
     if (!l6_cache_hit) {
-        g_slh_l6_cache.valid = false;
-        g_slh_l6_cache.key_digest = key_digest;
-        fill_l6 = &g_slh_l6_cache;
+        new_l6_cache = std::make_shared<SlhLayer6Cache>();
+        new_l6_cache->key_digest = key_digest;
+        fill_l6 = new_l6_cache.get();
     }
 
-    constexpr std::size_t kForsTasks = kK * 4; // 68 quarters of 4,096 leaves each
-    constexpr std::size_t kSubtreesPerLayer = 16;
-    const std::size_t total_tasks = kForsTasks + static_cast<std::size_t>(active_xmss_layers) * kSubtreesPerLayer;
+    constexpr std::size_t kSubtreesPerLayer = 32; // 16 leaves each (~13,231 perms)
+    constexpr std::size_t kForsTasks = kK * 8;    // 136 eighths of 2,048 leaves (~6,143 perms)
+    const std::size_t xmss_tasks = static_cast<std::size_t>(active_xmss_layers) * kSubtreesPerLayer;
+    const std::size_t total_tasks = xmss_tasks + kForsTasks;
 
-    std::array<Node, kForsTasks> fors_quarter_roots{};
+    std::array<Node, kForsTasks> fors_eighth_roots{};
     std::array<std::array<Node, kSubtreesPerLayer>, kD> xmss_subroots{};
     constexpr std::size_t kHypertreeBase = kN + kK * (kA + 1) * kN;
 
-    // LPT (Longest Processing Time first) scheduling: run heavier FORS 4,096-leaf quarters first
-    // (0..67) and lighter XMSS 32-leaf subtrees at the tail (68..total_tasks-1) so even slower
-    // heterogeneous cores finish the final 1-item tail with minimal straggler latency!
+    // True LPT (Longest Processing Time first) scheduling: run heavier XMSS 16-leaf subtrees first
+    // (0..xmss_tasks-1, ~13,231 perms each) and lighter FORS 2,048-leaf eighths at the tail
+    // (xmss_tasks..total_tasks-1, ~6,143 perms each) with chunk=1 work stealing!
     sys::run_heavy_cpu_batch(total_tasks, 0, [&](std::size_t task_id) noexcept {
-        if (task_id < kForsTasks) {
-            const std::uint32_t tree_i = static_cast<std::uint32_t>(task_id / 4);
-            const std::uint32_t q_idx = static_cast<std::uint32_t>(task_id % 4);
-            compute_fors_quarter_4096(
-                tree_i, q_idx, fors_indices[tree_i],
-                sk_seed, pk_seed, fors_adrs,
-                out_sig.data() + kN, fors_quarter_roots[task_id]);
-        } else {
-            const std::size_t xid = task_id - kForsTasks;
-            const std::uint32_t layer = static_cast<std::uint32_t>(xid / kSubtreesPerLayer);
-            const std::uint32_t s = static_cast<std::uint32_t>(xid % kSubtreesPerLayer);
+        if (task_id < xmss_tasks) {
+            const std::uint32_t layer = static_cast<std::uint32_t>(task_id / kSubtreesPerLayer);
+            const std::uint32_t s = static_cast<std::uint32_t>(task_id % kSubtreesPerLayer);
             std::uint8_t* auth_path = out_sig.data() + kHypertreeBase + layer * (kLen + kHp) * kN + kLen * kN;
             SlhLayer6Cache* l6_ptr = (layer == static_cast<std::uint32_t>(kD - 1)) ? fill_l6 : nullptr;
-            compute_xmss_subtree_32(
+            compute_xmss_subtree_16(
                 sk_seed, pk_seed, layer, layer_trees[layer], s,
                 layer_leaves[layer], xmss_subroots[layer][s], auth_path, l6_ptr);
+        } else {
+            const std::size_t fid = task_id - xmss_tasks;
+            const std::uint32_t tree_i = static_cast<std::uint32_t>(fid / 8);
+            const std::uint32_t e_idx = static_cast<std::uint32_t>(fid % 8);
+            compute_fors_eighth_2048(
+                tree_i, e_idx, fors_indices[tree_i],
+                sk_seed, pk_seed, fors_adrs,
+                out_sig.data() + kN, fors_eighth_roots[fid]);
         }
     });
 
-    // 4. Merge 68 FORS quarter roots -> FORS public key (cur_msg)
+    // 4. Merge 136 FORS eighth roots -> FORS public key (cur_msg)
     Node cur_msg{};
-    merge_fors_quarters(fors_indices, fors_quarter_roots, pk_seed, fors_adrs, out_sig.data() + kN, cur_msg.data());
+    merge_fors_eighths(fors_indices, fors_eighth_roots, pk_seed, fors_adrs, out_sig.data() + kN, cur_msg.data());
 
     // 5. Chain the 7 tiny WOTS+ signatures + XMSS subroot merges (all heavy leaves already computed!)
     std::size_t sig_off = kHypertreeBase;
@@ -1622,13 +1652,16 @@ bool slh_dsa_shake_192s_sign_internal(
 
         Node root{};
         if (layer == static_cast<std::uint32_t>(kD - 1) && l6_cache_hit) {
-            g_slh_l6_cache.extract(layer_leaves[layer], root.data(), auth_path);
+            cached_l6->extract(layer_leaves[layer], root.data(), auth_path);
         } else {
             SlhLayer6Cache* l6_ptr = (layer == static_cast<std::uint32_t>(kD - 1)) ? fill_l6 : nullptr;
-            merge_xmss_subroots_16(
+            merge_xmss_subroots_32(
                 pk_seed, layer, layer_trees[layer], xmss_subroots[layer],
                 layer_leaves[layer], root.data(), auth_path, l6_ptr);
-            if (l6_ptr) l6_ptr->valid = true;
+            if (new_l6_cache && l6_ptr) {
+                new_l6_cache->valid = true;
+                shared_slh_l6_pool().publish(std::move(new_l6_cache));
+            }
         }
         cur_msg = root;
         sig_off += (kLen + kHp) * kN;
