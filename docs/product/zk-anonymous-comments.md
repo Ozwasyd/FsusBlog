@@ -2,7 +2,7 @@
 
 > **Role**: Functional contract
 > **Audience**: Security engineers, cryptographers, and full-stack maintainers
-> **Authority**: Implemented in `sql/05-v1-fusion.sql`, `contracts/comment_v5.circuit.json`, `src/core/pqc.cpp{,m}`, `src/core/keystore.cpp{,m}`, `src/server_domains/v1_zk_comments_endpoints.cpp`, and `web/src/Contracts/v3-zk-comments.ts`.
+> **Authority**: Implemented in `sql/05-v1-fusion.sql`, `contracts/comment_v5.circuit.json`, `src/core/pqc.cpp{,m}`, `src/core/keystore.cpp{,m}`, `src/server_domains/v1_zk_comments_endpoints.cpp`, and `web/contracts/v3-zk-comments.ts`.
 
 ## 1. Scope & Boundaries
 

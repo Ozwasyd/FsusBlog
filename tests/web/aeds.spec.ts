@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { test } from '@playwright/test'
-import { decodeFrame, encodeFrame, ProtocolError } from '../../web/src/Contracts/aeds'
-import { FrameType, WireHeader, WireHeaders, WireLayouts, WireRoutes } from '../../web/src/Contracts/wire.generated'
-import { fetchWideSearchManifest } from '../../web/src/Web/src/wideSearchWire'
+import { decodeFrame, encodeFrame, ProtocolError } from '../../web/contracts/aeds'
+import { FrameType, WireHeader, WireHeaders, WireLayouts, WireRoutes } from '../../web/contracts/wire.generated'
+import { fetchWideSearchManifest } from '../../web/src/wideSearchWire'
 
 function referenceCrc16(payload: Uint8Array): number {
   let crc = 0xffff

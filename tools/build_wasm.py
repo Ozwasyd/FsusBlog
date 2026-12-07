@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build or verify the freestanding wasm32 PQC kernel (wasm/pq_wasm.cpp -> web/src/Contracts/pq-crypto.generated.ts)."""
+"""Build or verify the freestanding wasm32 PQC kernel (wasm/pq_wasm.cpp -> web/contracts/pq-crypto.generated.ts)."""
 from __future__ import annotations
 
 import argparse
@@ -15,7 +15,7 @@ import tempfile
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 SRC_FILE = REPO_ROOT / "wasm" / "pq_wasm.cpp"
-OUT_FILE = REPO_ROOT / "web" / "src" / "Contracts" / "pq-crypto.generated.ts"
+OUT_FILE = REPO_ROOT / "web" / "contracts" / "pq-crypto.generated.ts"
 
 
 def _find_tool(env_key: str, candidates: list[str]) -> str | None:

@@ -41,14 +41,14 @@ python3 tools/test.py full --clean
 For frontend development against a running local `fsusblog-server` (`127.0.0.1:5080`):
 
 ```sh
-pnpm --dir web/src/Web dev
+pnpm --dir web dev
 ```
 
 ## 3. Core Engineering Conventions
 
 - **Zero C/C++ External Runtime Dependencies**: All server, CLI, and plugin worker functionality lives in pure C++23 Named Modules (`src/**/*.cppm`, `src/**/*.cpp`) importing `std` and OS syscalls only. Keep the module graph strictly acyclic (enforced by `tools/build.py`).
 - **Pre-Release Schema Evolution**: Modify `sql/01..05*.sql` (and `sql/optional/*.sql`) directly, then run `python3 tools/embed_resources.py` so `src/base/resources.cppm`/`.cpp` stay synchronized. Do not hand-edit `src/base/resources.cppm` or `src/base/resources.cpp`.
-- **Wire Protocol Codegen**: Edit `contracts/wire.schema.json` and run `python3 tools/generate_wire.py` to regenerate `src/wire/wire_generated.cppm`. Keep `web/src/Contracts/wire.schema.json` and `web/src/Contracts/wire.generated.ts` aligned for frontend contract changes.
+- **Wire Protocol Codegen**: Edit `contracts/wire.schema.json` and run `python3 tools/generate_wire.py` to regenerate `src/wire/wire_generated.cppm`. Keep `web/contracts/wire.generated.ts` aligned for frontend contract changes.
 - **Compiler Warnings Are Errors in Review**: Keep `-Wall -Wextra -Wpedantic` clean across Clang 19/20 on both Linux x86_64 and macOS ARM64.
 - **Documentation Parity**: Synchronize active English documentation under `docs/` whenever adding or changing `FSUSBLOG_*` environment variables, C++23 modules, CLI commands, SQL files, HTTP/AEDS routes, or security semantics, and run `python3 tools/check-docs.py`. Never commit `.DS_Store` or chronological benchmark logs into active docs.
 
@@ -57,7 +57,7 @@ pnpm --dir web/src/Web dev
 | Scope of Change | Required Local Checks |
 | --- | --- |
 | C++23 core, transport, storage, or server domains | `python3 tools/test.py ci --clean` |
-| Wire protocol (`contracts/wire.schema.json`) | `python3 tools/generate_wire.py` + `python3 tools/test.py ci --clean`; keep `web/src/Contracts/` synchronized |
+| Wire protocol (`contracts/wire.schema.json`) | `python3 tools/generate_wire.py` + `python3 tools/test.py ci --clean`; keep `web/contracts/` synchronized |
 | Embedded SQL/JSON/Unicode assets | `python3 tools/embed_resources.py` + `python3 tools/test.py ci --clean` |
 | Concurrency, HTTP/2, HTTP/3, PG scheduling | `python3 tools/test.py full --clean` + relevant suites in `python3 tools/test.py bench` |
 | Web frontend (`web/`) | `python3 tools/test.py web` + browser verification per [Web Validation](docs/web-validation.md) |

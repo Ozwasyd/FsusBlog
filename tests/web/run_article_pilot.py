@@ -466,7 +466,7 @@ def authority_failures(stack: E2EStack) -> dict[int, str]:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--candidate-dist", type=pathlib.Path, default=ROOT / "web/src/Web/dist")
+    parser.add_argument("--candidate-dist", type=pathlib.Path, default=ROOT / "web/dist")
     parser.add_argument("--baseline-dist", type=pathlib.Path)
     parser.add_argument("--baseline-server", type=pathlib.Path)
     parser.add_argument("--baseline-revision")

@@ -2,7 +2,7 @@
 
 > **Role**: Functional contract
 > **Audience**: Security engineers, SREs, and auditors
-> **Authority**: Implemented in `sql/05-v1-fusion.sql`, `src/server_domains/v1_waf_challenge_audit.cpp`, `src/http_public/http_engine.cpp`, and `web/src/Contracts/v3-security.ts`.
+> **Authority**: Implemented in `sql/05-v1-fusion.sql`, `src/server_domains/v1_waf_challenge_audit.cpp`, `src/http_public/http_engine.cpp`, and `web/contracts/v3-security.ts`.
 
 ## 1. Scope & Boundaries
 

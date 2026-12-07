@@ -108,7 +108,7 @@ def build(spec: str) -> dict[str, str]:
     label, sha, root = spec.split("=", 2)
     checkout = pathlib.Path(root).resolve(strict=True)
     return dict(label=label, revision=sha, server=str(checkout / "build/bin/fsusblog-server"),
-                dist=str(checkout / "web/src/Web/dist"))
+                dist=str((checkout / "web/dist") if (checkout / "web/dist").exists() else (checkout / "web/src/Web/dist")))
 
 
 def main() -> None:

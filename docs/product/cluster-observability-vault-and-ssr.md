@@ -2,7 +2,7 @@
 
 > **Role**: Functional contract
 > **Audience**: SREs, site operators, and maintainers
-> **Authority**: Implemented in `sql/05-v1-fusion.sql`, `src/core/redis_resp.cpp{,m}`, `src/server_domains/v1_cluster_ops_telemetry_endpoints.cpp`, `src/server_domains/v1_plugins_themes_vault_ssr_endpoints.cpp`, and `web/src/Contracts/v3-{ops,extensions}.ts`.
+> **Authority**: Implemented in `sql/05-v1-fusion.sql`, `src/core/redis_resp.cpp{,m}`, `src/server_domains/v1_cluster_ops_telemetry_endpoints.cpp`, `src/server_domains/v1_plugins_themes_vault_ssr_endpoints.cpp`, and `web/contracts/v3-{ops,extensions}.ts`.
 
 ## 1. Scope & Boundaries
 

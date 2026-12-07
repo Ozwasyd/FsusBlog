@@ -2,9 +2,9 @@
 
 > **Role**: Frontend verification guide
 > **Audience**: Frontend contributors, reviewers, and release engineers
-> **Authority**: Authoritative frontend scripts live in `web/src/Web/package.json` and `web/src/Web/vite.config.ts`; automated Playwright smoke lives in `tests/web/`; serving integration lives in `src/http_public/public_and_media_endpoints.cpp`.
+> **Authority**: Authoritative frontend scripts live in `web/package.json` and `web/vite.config.ts`; automated Playwright smoke lives in `tests/web/`; serving integration lives in `src/http_public/public_and_media_endpoints.cpp`.
 
-This guide defines the local and CI verification gates for changes touching `web/src/Contracts/` or `web/src/Web/`.
+This guide defines the local and CI verification gates for changes touching `web/contracts/` or `web/src/`.
 
 ## 1. Unified Frontend Gate (`tools/test.py web`)
 
@@ -21,17 +21,17 @@ python3 tools/test.py web --skip-playwright
 What this verifies:
 - Strict TypeScript + Vue SFC checking via `vue-tsc --noEmit` (`typescript@6.0.2`).
 - Fail-closed presence of all 7 bundled `@ozwasyd/fsusui@2.0.0` native Wasm assets inside `vite.config.ts`.
-- Production Rollup bundle output into `web/src/Web/dist/` with manual chunks (`authoring-model`, `diagram-primitives`) and zero private `@fsusui/*` leaks.
-- Real Chromium rendering via `tests/web/run_web_e2e.py` + `tests/web/playwright.config.ts` + `tests/web/smoke.spec.ts` against an isolated PostgreSQL 18 + `fsusblog-server` serving `web/src/Web/dist` across all four viewport/theme quadrants (`desktop-light`, `desktop-dark`, `mobile-light`, `mobile-dark`).
+- Production Rollup bundle output into `web/dist/` with manual chunks (`authoring-model`, `diagram-primitives`) and zero private `@fsusui/*` leaks.
+- Real Chromium rendering via `tests/web/run_web_e2e.py` + `tests/web/playwright.config.ts` + `tests/web/smoke.spec.ts` against an isolated PostgreSQL 18 + `fsusblog-server` serving `web/dist` across all four viewport/theme quadrants (`desktop-light`, `desktop-dark`, `mobile-light`, `mobile-dark`).
 
 ## 2. Live Integration Against `fsusblog-server`
 
-For interactive feature verification beyond the automated smoke suite, run `./tools/dev.sh --seed` (or `./tools/dev.sh --reset --seed --admin-session`) to boot an isolated `.dev-data/` PostgreSQL 18 cluster, seeded demo content (including ML-DSA-65 signed `.fstheme` packages and publication signing keys), `fsusblog-server`, and Vite HMR (`http://localhost:5173/`), or start `fsusblog-server` manually serving `FSUSBLOG_WEB_DIST_DIR="$(pwd)/web/src/Web/dist"` / proxied through `cd web/src/Web && pnpm dev`:
+For interactive feature verification beyond the automated smoke suite, run `./tools/dev.sh --seed` (or `./tools/dev.sh --reset --seed --admin-session`) to boot an isolated `.dev-data/` PostgreSQL 18 cluster, seeded demo content (including ML-DSA-65 signed `.fstheme` packages and publication signing keys), `fsusblog-server`, and Vite HMR (`http://localhost:5173/`), or start `fsusblog-server` manually serving `FSUSBLOG_WEB_DIST_DIR="$(pwd)/web/dist"` / proxied through `cd web && pnpm dev`:
 
 - **Public entry & SSR hydration**: Confirm `/`, `/archive`, `/search`, `/article/<id>`, `/about`, `/privacy`, `/guidelines`, `/copyright` render with matching SSR `<meta name="fsus-*">`, zero hydration mismatches, and active `/site-appearance/...` styles.
 - Open a **long article** directly, delay the Markdown renderer, and verify that the server text remains readable. Select text or scroll to a passage before Vue mounts. Check the same selection or passage after takeover, then navigate away and back. With JavaScript disabled, check the complete article and its links.
 - Open a long article with headings, links, and fenced code from the home page. After rendering completes, scroll to the final heading and paragraph. Confirm that the final link works and the print preview includes the end of the article.
-- **AEDS binary inspection (dev mode)**: In browser DevTools console during `vite dev`, call `__fsusDebug.aeds(true)` (`web/src/Web/src/devDebug.ts`) to log AEDS v2 binary frame types, byte lengths, and `X-Fsus-*` response headers in real time (stripped from production builds).
+- **AEDS binary inspection (dev mode)**: In browser DevTools console during `vite dev`, call `__fsusDebug.aeds(true)` (`web/src/devDebug.ts`) to log AEDS v2 binary frame types, byte lengths, and `X-Fsus-*` response headers in real time (stripped from production builds).
 - **WebSocket wake streams**: Verify live inbox notifications over `WS /api/v2/notifications/inbox/wake`, `/api/v2/admin/identity/inbox/wake`, and `/api/v2/admin/identity/inbox/{id}/wake` (`fsus-inbox-wake.v2`).
 - **V3 / V1-Fusion consoles**: Exercise `/admin/shield` (WAF rules, 8-provider security challenges, audit verify), `/admin/ops` (cluster, deployment fence, cache diagnostics, themes/fonts/Vault/plugins), and anonymous comment flows via `v3-zk-comments.ts` ensuring zero `Cookie`/`Authorization` headers leak on anonymous endpoints.
 

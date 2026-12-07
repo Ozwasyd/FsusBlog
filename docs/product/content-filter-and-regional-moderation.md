@@ -2,7 +2,7 @@
 
 > **Role**: Functional contract
 > **Audience**: Moderators, backend engineers, and compliance operators
-> **Authority**: Implemented in `sql/05-v1-fusion.sql`, `src/base/types.cppm` (`FlatAcAutomaton`, `TcScNormalizer`), `src/server_domains/v1_moderation_filter_endpoints.cpp`, and `web/src/Contracts/v3-moderation.ts`.
+> **Authority**: Implemented in `sql/05-v1-fusion.sql`, `src/base/types.cppm` (`FlatAcAutomaton`, `TcScNormalizer`), `src/server_domains/v1_moderation_filter_endpoints.cpp`, and `web/contracts/v3-moderation.ts`.
 
 ## 1. Scope & Boundaries
 

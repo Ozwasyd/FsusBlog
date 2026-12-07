@@ -124,7 +124,7 @@ jobs:
           scope: "@ozwasyd"
 
       - name: Install frontend dependencies and Playwright Chromium
-        working-directory: web/src/Web
+        working-directory: web
         env:
           NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |

@@ -1147,7 +1147,7 @@ SiteCapabilities SiteCapabilities::from_environment() {
     caps.web_dist_dir = sys::getenv_opt("FSUSBLOG_WEB_DIST_DIR")
         .value_or(sys::getenv_opt("FSUSBLOG_WEB_DIST").value_or(""));
     if (caps.web_dist_dir.empty()) {
-        for (const char* cand : {"web/src/Web/dist", "../web/src/Web/dist", "../../web/src/Web/dist"}) {
+        for (const char* cand : {"web/dist", "../web/dist", "../../web/dist"}) {
             if (sys::stat_path(std::string(cand) + "/index.html").exists) {
                 caps.web_dist_dir = cand;
                 break;
@@ -1155,7 +1155,7 @@ SiteCapabilities SiteCapabilities::from_environment() {
         }
     }
     if (caps.web_dist_dir.empty()) {
-        for (const char* cand : {"web/src/Web/public", "../web/src/Web/public", "../../web/src/Web/public"}) {
+        for (const char* cand : {"web/public", "../web/public", "../../web/public"}) {
             if (sys::stat_path(std::string(cand) + "/favicon.ico").exists) {
                 caps.web_dist_dir = cand;
                 break;

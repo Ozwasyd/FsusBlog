@@ -2,7 +2,7 @@
 // Implements FIPS 202 (Keccak-f[1600] 1x/2x SIMD128, SHAKE128/256), FIPS 204 (ML-DSA-65
 // keygen/sign/verify with 4-lane SIMD128 NTT/Montgomery & cached public verify key expansion),
 // and FIPS 180-4 (SHA-384 + 2-way SIMD128 midstate batched SHA-384 Proof-of-Work solver).
-// Compiled via: tools/build_wasm.py -> web/src/Contracts/pq-crypto.generated.ts
+// Compiled via: tools/build_wasm.py -> web/contracts/pq-crypto.generated.ts
 
 #include <wasm_simd128.h>
 
