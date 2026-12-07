@@ -42,7 +42,7 @@ flowchart TB
         Lanes --> Deferred
     end
 
-    ServerInternals -->|"Native PG18 Wire (PQ-TLS 1.3 / SCRAM-PLUS) + Exclusive Lease"| PG["PostgreSQL 18 (187 core+fusion tables)"]
+    ServerInternals -->|"Native PG18 Wire (PQ-TLS 1.3 / SCRAM-PLUS) + Exclusive Lease"| PG["PostgreSQL 18 (192 core+fusion tables)"]
     ServerInternals -.->|"Optional RESP2/3 L2 & Pub/Sub"| Redis["Redis 7 (Optional)"]
     ServerInternals -.->|"Optional OTLP/HTTP JSON"| OTLP["OTLP Collector (Optional)"]
     ServerInternals -.->|"OS Sandbox (Seatbelt / rlimit + bwrap)"| Worker["fsusblog-plugin-worker / pdf-render.py / node SSR"]
@@ -67,7 +67,7 @@ Defined in `src/server_main/server_main.cpp`:
 
 | Thread | Schedule / Trigger | Database Connection | Responsibilities |
 | --- | --- | --- | --- |
-| `worker` | 2 s / 4 s / 10 s / 30 s ticks | Pooled (`DbClass::Background`) | 2 s: publish up to 5 due `article_schedule` rows + prune `scoped_pow_consumed`; 4 s: `run_author_text_rebuild_tick` (8 articles + 4 property jobs); 10 s: flush `site_traffic_daily` + V1 cluster heartbeat/fence/OTLP tick; 30 s: refresh `HotArticlesProjection`, orphan media GC, prune `site_traffic_daily` > 29 days |
+| `worker` | 2 s / 4 s / 10 s / 30 s ticks | Pooled (`DbClass::Background`) | 2 s: publish up to 5 due `article_schedule` rows + prune `scoped_pow_consumed`; 4 s: `run_author_text_rebuild_tick` (8 articles + 4 property jobs); 10 s: flush multi-dimensional `SiteTrafficAggregator` batch (HLL UV + regions/paths/referrers/clients) + refresh active admin self-exclusion digest cache + V1 cluster heartbeat/fence/OTLP tick; 30 s: refresh `HotArticlesProjection`, orphan media GC, prune daily (`180 d`) & hourly (`14 d`) traffic tables and `v1_rum_beacon` (`30 d`) |
 | `listen_worker` | Blocking `poll_notification(500 ms)` | Dedicated non-pooled PG conn | `LISTEN fsus_v2_inbox` and `LISTEN fsus_inbox_wake`; fans out AEDS wake frames to `InboxStreamHub` WebSocket peers with 250 ms burst coalescing |
 | `snapshot_worker` | Condition-variable coalesced wake (1 s failure backoff) | Pooled (`DbClass::PublicRead` during read phase only) | Runs asynchronous `PublicSnapshot` rebuilds triggered by scheduled publishing and automatic Vault sync without blocking DB commits |
 | `export_worker` | 2 s tick (when `FSUSBLOG_DOCUMENT_EXPORTS=1`) | Pooled (brief claim & write-back tx only) | Processes up to 2 async document export tasks per tick (HTML/DOCX/EPUB/PDF); rendering & hashing run outside DB leases |

@@ -14,6 +14,7 @@ import {
 const AdminInteractionWorkspace = defineAsyncComponent(() => import('./AdminInteractionWorkspace.vue'))
 const AdminArticlesWorkspace = defineAsyncComponent(() => import('./AdminArticlesWorkspace.vue'))
 const AdminSiteTraffic = defineAsyncComponent(() => import('./AdminSiteTraffic.vue'))
+const AdminAnalyticsWorkspace = defineAsyncComponent(() => import('./AdminAnalyticsWorkspace.vue'))
 const AdminSiteConfig = defineAsyncComponent(() => import('./AdminSiteConfig.vue'))
 const AdminSitePages = defineAsyncComponent(() => import('./AdminSitePages.vue'))
 const AdminSessionHistory = defineAsyncComponent(() => import('./AdminSessionHistory.vue'))
@@ -395,6 +396,8 @@ const nativeInputAttrs = {
         <AdminArticlesWorkspace v-if="section.section === 'articles'" :key="sessionEpoch"
           :session-signal="sessionAuthority.signal" :can-rollback="canUsePasskeys" @session-lost="handleSessionLoss" />
         <AdminSiteTraffic v-if="section.section === 'site'" :key="sessionEpoch"
+          :session="authority.session" :session-signal="sessionAuthority.signal" @session-lost="handleSessionLoss" />
+        <AdminAnalyticsWorkspace v-if="section.section === 'analytics'" :key="sessionEpoch"
           :session="authority.session" :session-signal="sessionAuthority.signal" @session-lost="handleSessionLoss" />
         <AdminSiteConfig v-if="section.section === 'site' && authority.session.siteConfigEnabled" :key="sessionEpoch"
           :session-signal="sessionAuthority.signal" @session-lost="handleSessionLoss" />

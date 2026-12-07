@@ -1597,32 +1597,298 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
     }, {RatePolicy::Command, true});
 
     // =========================================================================
-    // 9. Admin Site Traffic (GET /api/v2/admin/identity/site-traffic.aeds)
+    // 9. Admin Site Traffic & Analytics (GET /api/v2/admin/identity/site-traffic.aeds)
     // =========================================================================
-    add_admin_route(router, runtime, Method::Get, wire::routes::AdminSiteTraffic, [&runtime](pg::PgConnection& db, const AuthenticatedActor& admin, const http::Request&) {
+    auto parse_traffic_window = [](const http::Request& req) -> std::pair<std::int32_t, std::int32_t> {
+        // Returns {windowKind (0=24h,1=7d,2=30d,3=90d), spanDays (1/7/30/90)}
+        auto w = req.query_bounded("window", 8).value_or("30d");
+        if (w == "24h") return {0, 1};
+        if (w == "7d") return {1, 7};
+        if (w == "30d") return {2, 30};
+        if (w == "90d") return {3, 90};
+        throw BusinessError(Rejection::Invalid, "Invalid traffic window; expected 24h, 7d, 30d, or 90d.");
+    };
+
+    auto parse_article_id_from_path = [](std::string_view p) -> std::int32_t {
+        if (!p.starts_with("/article/")) return 0;
+        std::string_view seg = p.substr(9);
+        if (seg.empty() || seg.size() > 10 || seg[0] == '0') return 0;
+        std::int64_t val = 0;
+        auto [ptr, ec] = std::from_chars(seg.data(), seg.data() + seg.size(), val);
+        if (ec != std::errc{} || ptr != seg.data() + seg.size() || val <= 0 || val > 2'147'483'647LL) return 0;
+        return static_cast<std::int32_t>(val);
+    };
+
+    add_admin_route(router, runtime, Method::Get, wire::routes::AdminSiteTraffic, [&runtime, parse_traffic_window, parse_article_id_from_path](pg::PgConnection& db, const AuthenticatedActor& admin, const http::Request& req) {
+        const auto [window_kind, span_days] = parse_traffic_window(req);
+        const auto bots_q = req.query_bounded("bots", 4).value_or("0");
+        if (bots_q != "0" && bots_q != "1") {
+            throw BusinessError(Rejection::Invalid, "Invalid bots flag; expected 0 or 1.");
+        }
+        const bool include_bots = (bots_q == "1");
         const bool enabled = runtime.capabilities.site_traffic || runtime.capabilities.site_traffic_collect;
         const bool regions_cfg = !runtime.capabilities.traffic_regions_path.empty();
+        const std::int32_t retention_days = std::clamp(runtime.capabilities.site_traffic_retention_days, 30, 3650);
+        const std::int32_t hourly_retention_days = std::clamp(runtime.capabilities.site_traffic_hourly_retention_days, 2, 90);
 
         wire::Writer w;
-        w.boolean(enabled).boolean(enabled && regions_cfg);
+        w.boolean(enabled)
+         .boolean(enabled && regions_cfg)
+         .i32(window_kind)
+         .boolean(include_bots)
+         .i32(retention_days)
+         .i32(hourly_retention_days);
+
         if (!enabled) {
-            w.i32(0).i32(0);
+            // 11 KPI i64s + 7 empty counts + 4 dwell i64s
+            for (int i = 0; i < 11; ++i) w.i64(0);
+            for (int i = 0; i < 7; ++i) w.i32(0);
+            for (int i = 0; i < 4; ++i) w.i64(0);
         } else {
-            auto day_rows = db.query(
-                "SELECT to_char(day, 'YYYY-MM-DD'), SUM(views)::bigint "
-                "FROM public.site_traffic_daily "
-                "WHERE day >= (CURRENT_DATE - INTERVAL '29 days') "
-                "GROUP BY day ORDER BY day ASC LIMIT 30");
-            w.i32(static_cast<std::int32_t>(day_rows.row_count()));
-            for (const auto& r : day_rows.rows) {
-                w.text(r[0].as_str(), 10).i64(r[1].as_i64());
+            const auto now_tp = std::chrono::system_clock::now();
+            const std::int64_t today_epoch = std::chrono::floor<std::chrono::days>(now_tp).time_since_epoch().count();
+            const std::int64_t cur_hour_epoch = std::chrono::floor<std::chrono::hours>(now_tp).time_since_epoch().count();
+
+            auto fmt_day = [](std::int64_t d) {
+                return std::format("{:%Y-%m-%d}", std::chrono::sys_days{std::chrono::days{d}});
+            };
+            auto fmt_hour = [](std::int64_t h) {
+                return std::format("{:%Y-%m-%dT%H:00Z}", std::chrono::sys_time<std::chrono::hours>{std::chrono::hours{h}});
+            };
+
+            struct SeriesPoint {
+                std::string label;
+                std::int64_t views = 0;
+                std::int64_t uv = 0;
+                std::int64_t prev_views = 0;
+                std::int64_t verified_reads = 0;
+            };
+            std::vector<SeriesPoint> series;
+            std::int64_t total_views = 0, prev_total_views = 0;
+            std::int64_t total_uv = 0, prev_uv = 0, avg_daily_uv = 0;
+            std::int64_t verified_reads = 0, prev_verified_reads = 0;
+            std::int64_t bot_views = 0, prev_bot_views = 0;
+            std::int64_t feed_views = 0, prev_feed_views = 0;
+
+            // Calendar day window for daily dimension tables (for 24h, include yesterday & today UTC)
+            const std::int32_t dim_lookback_days = (window_kind == 0) ? 1 : (span_days - 1);
+            const std::int32_t prev_dim_start_days = (window_kind == 0) ? 3 : (span_days * 2 - 1);
+            const std::int32_t prev_dim_end_days = (window_kind == 0) ? 2 : span_days;
+
+            if (window_kind == 0) {
+                // 24h hourly mode: [cur_hour - 23 .. cur_hour] vs [cur_hour - 47 .. cur_hour - 24]
+                struct HourBucket {
+                    std::int64_t human_views = 0;
+                    std::int64_t bot_views = 0;
+                    HyperLogLog4096 human_hll{};
+                    HyperLogLog4096 bot_hll{};
+                    std::int64_t reads = 0;
+                };
+                std::unordered_map<std::string, HourBucket> by_hour;
+                auto hrows = db.query(
+                    "SELECT to_char(hour_utc AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:00\"Z\"'), is_bot, views, uv_hll "
+                    "FROM public.site_traffic_hourly "
+                    "WHERE hour_utc >= date_trunc('hour', pg_catalog.clock_timestamp(), 'UTC') - INTERVAL '47 hours'");
+                for (const auto& r : hrows.rows) {
+                    auto& b = by_hour[r[0].as_str()];
+                    const bool is_bot = r[1].as_bool();
+                    if (is_bot) {
+                        b.bot_views += r[2].as_i64();
+                        if (!r[3].is_null) b.bot_hll.merge_bytes(r[3].as_bytes());
+                    } else {
+                        b.human_views += r[2].as_i64();
+                        if (!r[3].is_null) b.human_hll.merge_bytes(r[3].as_bytes());
+                    }
+                }
+                auto rrows = db.query(
+                    "SELECT to_char(hour_utc AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:00\"Z\"'), SUM(count)::bigint "
+                    "FROM public.article_read_hour "
+                    "WHERE hour_utc >= date_trunc('hour', pg_catalog.clock_timestamp(), 'UTC') - INTERVAL '47 hours' "
+                    "GROUP BY hour_utc");
+                for (const auto& r : rrows.rows) {
+                    by_hour[r[0].as_str()].reads += r[1].as_i64();
+                }
+
+                // Merge hourly HLLs within each UTC calendar day (consistent with daily-rotating salt)
+                std::unordered_map<std::int64_t, HyperLogLog4096> cur_day_hlls;
+                std::unordered_map<std::int64_t, HyperLogLog4096> prev_day_hlls;
+                series.reserve(24);
+                for (int i = 0; i < 24; ++i) {
+                    const std::int64_t ch = cur_hour_epoch - (23 - i);
+                    const std::int64_t ph = ch - 24;
+                    const std::string clabel = fmt_hour(ch);
+                    const std::string plabel = fmt_hour(ph);
+                    const std::int64_t cday = (ch >= 0) ? (ch / 24) : ((ch - 23) / 24);
+                    const std::int64_t pday = (ph >= 0) ? (ph / 24) : ((ph - 23) / 24);
+
+                    SeriesPoint pt;
+                    pt.label = clabel;
+                    if (auto it = by_hour.find(clabel); it != by_hour.end()) {
+                        const auto& hb = it->second;
+                        pt.views = hb.human_views + (include_bots ? hb.bot_views : 0);
+                        HyperLogLog4096 hll = hb.human_hll;
+                        if (include_bots) hll.merge(hb.bot_hll);
+                        pt.uv = hll.estimate();
+                        cur_day_hlls[cday].merge(hll);
+                        pt.verified_reads = hb.reads;
+                        bot_views += hb.bot_views;
+                        verified_reads += hb.reads;
+                    }
+                    if (auto it = by_hour.find(plabel); it != by_hour.end()) {
+                        const auto& hb = it->second;
+                        pt.prev_views = hb.human_views + (include_bots ? hb.bot_views : 0);
+                        HyperLogLog4096 hll = hb.human_hll;
+                        if (include_bots) hll.merge(hb.bot_hll);
+                        prev_day_hlls[pday].merge(hll);
+                        prev_bot_views += hb.bot_views;
+                        prev_verified_reads += hb.reads;
+                    }
+                    total_views += pt.views;
+                    prev_total_views += pt.prev_views;
+                    series.push_back(std::move(pt));
+                }
+                for (const auto& [_, hll] : cur_day_hlls) total_uv += hll.estimate();
+                for (const auto& [_, hll] : prev_day_hlls) prev_uv += hll.estimate();
+                avg_daily_uv = total_uv;
+            } else {
+                // Daily mode: 7d / 30d / 90d
+                struct DayBucket {
+                    std::int64_t human_views = 0;
+                    std::int64_t bot_views = 0;
+                    std::int64_t fallback_human_views = 0;
+                    std::int64_t fallback_bot_views = 0;
+                    HyperLogLog4096 human_hll{};
+                    HyperLogLog4096 bot_hll{};
+                    std::int64_t reads = 0;
+                };
+                std::unordered_map<std::string, DayBucket> by_day;
+                const std::int32_t total_lookback = span_days * 2 - 1;
+                auto srows = db.query_args(
+                    "SELECT to_char(day, 'YYYY-MM-DD'), is_bot, views, uv_hll "
+                    "FROM public.site_traffic_daily_summary "
+                    "WHERE day >= (CURRENT_DATE - make_interval(days => $1))",
+                    total_lookback);
+                for (const auto& r : srows.rows) {
+                    auto& b = by_day[r[0].as_str()];
+                    if (r[1].as_bool()) {
+                        b.bot_views += r[2].as_i64();
+                        if (!r[3].is_null) b.bot_hll.merge_bytes(r[3].as_bytes());
+                    } else {
+                        b.human_views += r[2].as_i64();
+                        if (!r[3].is_null) b.human_hll.merge_bytes(r[3].as_bytes());
+                    }
+                }
+                // Fallback compatibility when rows exist only in site_traffic_daily
+                auto drows = db.query_args(
+                    "SELECT to_char(day, 'YYYY-MM-DD'), is_bot, SUM(views)::bigint "
+                    "FROM public.site_traffic_daily "
+                    "WHERE day >= (CURRENT_DATE - make_interval(days => $1)) "
+                    "GROUP BY day, is_bot",
+                    total_lookback);
+                for (const auto& r : drows.rows) {
+                    auto& b = by_day[r[0].as_str()];
+                    if (r[1].as_bool()) b.fallback_bot_views += r[2].as_i64();
+                    else b.fallback_human_views += r[2].as_i64();
+                }
+                auto rrows = db.query_args(
+                    "SELECT to_char((hour_utc AT TIME ZONE 'UTC')::date, 'YYYY-MM-DD'), SUM(count)::bigint "
+                    "FROM public.article_read_hour "
+                    "WHERE hour_utc >= ((CURRENT_DATE - make_interval(days => $1))::timestamp AT TIME ZONE 'UTC') "
+                    "GROUP BY 1",
+                    total_lookback);
+                for (const auto& r : rrows.rows) {
+                    by_day[r[0].as_str()].reads += r[1].as_i64();
+                }
+
+                series.reserve(static_cast<std::size_t>(span_days));
+                for (int i = 0; i < span_days; ++i) {
+                    const std::int64_t cd = today_epoch - (span_days - 1 - i);
+                    const std::int64_t pd = cd - span_days;
+                    const std::string clabel = fmt_day(cd);
+                    const std::string plabel = fmt_day(pd);
+
+                    SeriesPoint pt;
+                    pt.label = clabel;
+                    if (auto it = by_day.find(clabel); it != by_day.end()) {
+                        const auto& dbk = it->second;
+                        const std::int64_t hv = (dbk.human_views > 0) ? dbk.human_views : dbk.fallback_human_views;
+                        const std::int64_t bv = (dbk.bot_views > 0) ? dbk.bot_views : dbk.fallback_bot_views;
+                        pt.views = hv + (include_bots ? bv : 0);
+                        HyperLogLog4096 hll = dbk.human_hll;
+                        if (include_bots) hll.merge(dbk.bot_hll);
+                        pt.uv = hll.estimate();
+                        pt.verified_reads = dbk.reads;
+                        bot_views += bv;
+                        verified_reads += dbk.reads;
+                    }
+                    if (auto it = by_day.find(plabel); it != by_day.end()) {
+                        const auto& dbk = it->second;
+                        const std::int64_t hv = (dbk.human_views > 0) ? dbk.human_views : dbk.fallback_human_views;
+                        const std::int64_t bv = (dbk.bot_views > 0) ? dbk.bot_views : dbk.fallback_bot_views;
+                        pt.prev_views = hv + (include_bots ? bv : 0);
+                        HyperLogLog4096 hll = dbk.human_hll;
+                        if (include_bots) hll.merge(dbk.bot_hll);
+                        prev_uv += hll.estimate();
+                        prev_bot_views += bv;
+                        prev_verified_reads += dbk.reads;
+                    }
+                    total_views += pt.views;
+                    prev_total_views += pt.prev_views;
+                    total_uv += pt.uv;
+                    series.push_back(std::move(pt));
+                }
+                avg_daily_uv = static_cast<std::int64_t>(
+                    std::llround(static_cast<double>(total_uv) / static_cast<double>(span_days)));
             }
+
+            // Feed views (current & previous)
+            if (auto f_cur = db.scalar_args(
+                    "SELECT COALESCE(SUM(views), 0)::bigint FROM public.site_traffic_referrer_daily "
+                    "WHERE channel = 3 AND day >= (CURRENT_DATE - make_interval(days => $1))",
+                    dim_lookback_days)) {
+                feed_views = f_cur->as_i64();
+            }
+            if (auto f_prev = db.scalar_args(
+                    "SELECT COALESCE(SUM(views), 0)::bigint FROM public.site_traffic_referrer_daily "
+                    "WHERE channel = 3 AND day >= (CURRENT_DATE - make_interval(days => $1)) "
+                    "  AND day <= (CURRENT_DATE - make_interval(days => $2))",
+                    prev_dim_start_days, prev_dim_end_days)) {
+                prev_feed_views = f_prev->as_i64();
+            }
+
+            // Write 11 KPI i64s
+            w.i64(total_views)
+             .i64(prev_total_views)
+             .i64(total_uv)
+             .i64(prev_uv)
+             .i64(avg_daily_uv)
+             .i64(verified_reads)
+             .i64(prev_verified_reads)
+             .i64(bot_views)
+             .i64(prev_bot_views)
+             .i64(feed_views)
+             .i64(prev_feed_views);
+
+            // 1. Time Series
+            w.i32(static_cast<std::int32_t>(series.size()));
+            for (const auto& pt : series) {
+                w.text(pt.label, 20)
+                 .i64(pt.views)
+                 .i64(pt.uv)
+                 .i64(pt.prev_views)
+                 .i64(pt.verified_reads);
+            }
+
+            // 2. Regions (Top 30)
             if (regions_cfg) {
-                auto reg_rows = db.query(
+                auto reg_rows = db.query_args(
                     "SELECT region, SUM(views)::bigint "
                     "FROM public.site_traffic_daily "
-                    "WHERE day >= (CURRENT_DATE - INTERVAL '29 days') "
-                    "GROUP BY region HAVING SUM(views) > 0 ORDER BY SUM(views) DESC, region ASC LIMIT 30");
+                    "WHERE day >= (CURRENT_DATE - make_interval(days => $1)) "
+                    "  AND ($2 OR NOT is_bot) "
+                    "GROUP BY region HAVING SUM(views) > 0 "
+                    "ORDER BY SUM(views) DESC, region ASC LIMIT 30",
+                    dim_lookback_days, include_bots);
                 w.i32(static_cast<std::int32_t>(reg_rows.row_count()));
                 for (const auto& r : reg_rows.rows) {
                     w.text(r[0].as_str(), 7).i64(r[1].as_i64());
@@ -1630,8 +1896,293 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
             } else {
                 w.i32(0);
             }
+
+            // 3. Top Paths + Article Read Depth enrichment (Top 30)
+            struct PathEntry {
+                std::string path;
+                std::int32_t article_id = 0;
+                std::string title;
+                std::int64_t views = 0;
+                std::int64_t reads = 0;
+            };
+            std::unordered_map<std::string, PathEntry> path_map;
+            auto path_rows = db.query_args(
+                "SELECT path, SUM(views)::bigint "
+                "FROM public.site_traffic_path_daily "
+                "WHERE day >= (CURRENT_DATE - make_interval(days => $1)) "
+                "  AND ($2 OR NOT is_bot) "
+                "GROUP BY path HAVING SUM(views) > 0 "
+                "ORDER BY SUM(views) DESC, path ASC LIMIT 40",
+                dim_lookback_days, include_bots);
+            for (const auto& r : path_rows.rows) {
+                std::string p = r[0].as_str();
+                PathEntry e;
+                e.path = p;
+                e.article_id = parse_article_id_from_path(p);
+                e.views = r[1].as_i64();
+                path_map.emplace(std::move(p), std::move(e));
+            }
+            // Also merge window verified reads per article so read-proofed articles surface even before path hits
+            auto art_read_rows = (window_kind == 0)
+                ? db.query(
+                    "SELECT article_id, SUM(count)::bigint FROM public.article_read_hour "
+                    "WHERE hour_utc >= date_trunc('hour', pg_catalog.clock_timestamp(), 'UTC') - INTERVAL '23 hours' "
+                    "GROUP BY article_id ORDER BY 2 DESC LIMIT 30")
+                : db.query_args(
+                    "SELECT article_id, SUM(count)::bigint FROM public.article_read_hour "
+                    "WHERE hour_utc >= ((CURRENT_DATE - make_interval(days => $1))::timestamp AT TIME ZONE 'UTC') "
+                    "GROUP BY article_id ORDER BY 2 DESC LIMIT 30",
+                    dim_lookback_days);
+            for (const auto& r : art_read_rows.rows) {
+                const std::int32_t aid = r[0].as_i32();
+                const std::string apath = std::format("/article/{}", aid);
+                auto& entry = path_map[apath];
+                if (entry.path.empty()) {
+                    entry.path = apath;
+                    entry.article_id = aid;
+                }
+                entry.reads = r[1].as_i64();
+            }
+
+            // Enrich article titles from lock-free PublicSnapshot first, falling back to public.article
+            std::vector<std::int32_t> missing_title_ids;
+            auto snap = runtime.publications.current();
+            for (auto& [_, e] : path_map) {
+                if (e.article_id <= 0) continue;
+                if (snap) {
+                    if (auto it = snap->article_index_by_id.find(e.article_id); it != snap->article_index_by_id.end()) {
+                        e.title = std::string(snap->articles[it->second].title());
+                        continue;
+                    }
+                }
+                missing_title_ids.push_back(e.article_id);
+            }
+            if (!missing_title_ids.empty()) {
+                auto trows = db.query_args(
+                    "SELECT id, title FROM public.article WHERE id = ANY($1::int4[])",
+                    missing_title_ids);
+                for (const auto& r : trows.rows) {
+                    const std::string apath = std::format("/article/{}", r[0].as_i32());
+                    if (auto it = path_map.find(apath); it != path_map.end()) {
+                        it->second.title = r[1].as_str();
+                    }
+                }
+            }
+
+            std::vector<PathEntry> top_paths;
+            top_paths.reserve(path_map.size());
+            for (auto& [_, e] : path_map) top_paths.push_back(std::move(e));
+            std::sort(top_paths.begin(), top_paths.end(), [](const PathEntry& a, const PathEntry& b) {
+                if (a.views != b.views) return a.views > b.views;
+                if (a.reads != b.reads) return a.reads > b.reads;
+                return a.path < b.path;
+            });
+            if (top_paths.size() > 30) top_paths.resize(30);
+            w.i32(static_cast<std::int32_t>(top_paths.size()));
+            for (const auto& e : top_paths) {
+                std::string t_trimmed = e.title;
+                if (t_trimmed.size() > 256) {
+                    std::size_t n = 256;
+                    while (n > 0 && (static_cast<unsigned char>(t_trimmed[n]) & 0xC0u) == 0x80u) --n;
+                    t_trimmed.resize(n);
+                }
+                w.text(e.path, 128)
+                 .i32(e.article_id)
+                 .text(t_trimmed, 256)
+                 .i64(e.views)
+                 .i64(e.reads);
+            }
+
+            // 4. Acquisition Channels (0..3)
+            auto ch_rows = db.query_args(
+                "SELECT channel::int4, SUM(views)::bigint "
+                "FROM public.site_traffic_referrer_daily "
+                "WHERE day >= (CURRENT_DATE - make_interval(days => $1)) "
+                "GROUP BY channel HAVING SUM(views) > 0 ORDER BY SUM(views) DESC, channel ASC LIMIT 4",
+                dim_lookback_days);
+            w.i32(static_cast<std::int32_t>(ch_rows.row_count()));
+            for (const auto& r : ch_rows.rows) {
+                w.i32(r[0].as_i32()).i64(r[1].as_i64());
+            }
+
+            // 5. Top Referrers (Top 30)
+            auto ref_rows = db.query_args(
+                "SELECT channel::int4, domain, SUM(views)::bigint "
+                "FROM public.site_traffic_referrer_daily "
+                "WHERE day >= (CURRENT_DATE - make_interval(days => $1)) "
+                "GROUP BY channel, domain HAVING SUM(views) > 0 "
+                "ORDER BY SUM(views) DESC, domain ASC LIMIT 30",
+                dim_lookback_days);
+            w.i32(static_cast<std::int32_t>(ref_rows.row_count()));
+            for (const auto& r : ref_rows.rows) {
+                w.i32(r[0].as_i32()).text(r[1].as_str(), 128).i64(r[2].as_i64());
+            }
+
+            // 6. Devices (0..3, honoring include_bots)
+            auto dev_rows = db.query_args(
+                "SELECT device::int4, SUM(views)::bigint "
+                "FROM public.site_traffic_client_daily "
+                "WHERE day >= (CURRENT_DATE - make_interval(days => $1)) "
+                "  AND ($2 OR NOT is_bot) "
+                "GROUP BY device HAVING SUM(views) > 0 "
+                "ORDER BY SUM(views) DESC, device ASC LIMIT 4",
+                dim_lookback_days, include_bots);
+            w.i32(static_cast<std::int32_t>(dev_rows.row_count()));
+            for (const auto& r : dev_rows.rows) {
+                w.i32(r[0].as_i32()).i64(r[1].as_i64());
+            }
+
+            // 7. Browsers & Bots (return all rows tagged with is_bot so both human browsers & crawler cards render!)
+            auto br_rows = db.query_args(
+                "SELECT browser::int4, is_bot, SUM(views)::bigint "
+                "FROM public.site_traffic_client_daily "
+                "WHERE day >= (CURRENT_DATE - make_interval(days => $1)) "
+                "GROUP BY browser, is_bot HAVING SUM(views) > 0 "
+                "ORDER BY SUM(views) DESC, browser ASC LIMIT 14",
+                dim_lookback_days);
+            w.i32(static_cast<std::int32_t>(br_rows.row_count()));
+            for (const auto& r : br_rows.rows) {
+                w.i32(r[0].as_i32()).boolean(r[1].as_bool()).i64(r[2].as_i64());
+            }
+
+            // 8. Site-wide Reading Dwell Distribution (4 buckets from article_read_dwell)
+            std::array<std::int64_t, 4> dwell{0, 0, 0, 0};
+            auto dwell_rows = db.query_args(
+                "SELECT bucket, SUM(count)::bigint FROM public.article_read_dwell "
+                "WHERE day_utc >= (CURRENT_DATE - make_interval(days => $1)) "
+                "GROUP BY bucket",
+                dim_lookback_days);
+            for (const auto& r : dwell_rows.rows) {
+                const std::int32_t bk = r[0].as_i32();
+                if (bk >= 0 && bk < 4) dwell[static_cast<std::size_t>(bk)] = r[1].as_i64();
+            }
+            for (std::int64_t d : dwell) w.i64(d);
         }
+
         auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::AdminSiteTraffic, w.written()));
+        resp.set_no_store();
+        resp.set_header(wire::headers::AdminPermissionSession, admin.permission_session);
+        return resp;
+    });
+
+    // =========================================================================
+    // 10. Admin Site Traffic Article Drill-Down (GET /api/v2/admin/identity/site-traffic/article/{id:int}.aeds)
+    // =========================================================================
+    add_admin_route(router, runtime, Method::Get, wire::routes::AdminSiteTrafficArticleDetail, [parse_traffic_window](pg::PgConnection& db, const AuthenticatedActor& admin, const http::Request& req) {
+        const auto art_id_opt = req.route_i32("id");
+        if (!art_id_opt || *art_id_opt <= 0) {
+            throw BusinessError(Rejection::Invalid, "Invalid article id.");
+        }
+        const std::int32_t art_id = *art_id_opt;
+        const auto [window_kind, span_days] = parse_traffic_window(req);
+        const std::int32_t dim_lookback_days = (window_kind == 0) ? 1 : (span_days - 1);
+
+        auto title_cell = db.scalar_args("SELECT title FROM public.article WHERE id = $1", art_id);
+        if (!title_cell || title_cell->is_null) {
+            throw BusinessError(Rejection::NotFound, "Article not found.");
+        }
+        std::string title = title_cell->as_str();
+        if (title.size() > 256) {
+            std::size_t n = 256;
+            while (n > 0 && (static_cast<unsigned char>(title[n]) & 0xC0u) == 0x80u) --n;
+            title.resize(n);
+        }
+
+        std::int64_t all_time_reads = 0;
+        if (auto c = db.scalar_args("SELECT views::bigint FROM public.article_read_total WHERE article_id = $1", art_id)) {
+            all_time_reads = c->as_i64();
+        }
+        std::int64_t window_views = 0;
+        const std::string apath = std::format("/article/{}", art_id);
+        if (auto c = db.scalar_args(
+                "SELECT COALESCE(SUM(views), 0)::bigint FROM public.site_traffic_path_daily "
+                "WHERE path = $1 AND NOT is_bot AND day >= (CURRENT_DATE - make_interval(days => $2))",
+                apath, dim_lookback_days)) {
+            window_views = c->as_i64();
+        }
+
+        std::array<std::int64_t, 4> dwell{0, 0, 0, 0};
+        auto dwell_rows = db.query_args(
+            "SELECT bucket, SUM(count)::bigint FROM public.article_read_dwell "
+            "WHERE article_id = $1 AND day_utc >= (CURRENT_DATE - make_interval(days => $2)) "
+            "GROUP BY bucket",
+            art_id, dim_lookback_days);
+        for (const auto& r : dwell_rows.rows) {
+            const std::int32_t bk = r[0].as_i32();
+            if (bk >= 0 && bk < 4) dwell[static_cast<std::size_t>(bk)] = r[1].as_i64();
+        }
+
+        const auto now_tp = std::chrono::system_clock::now();
+        const std::int64_t today_epoch = std::chrono::floor<std::chrono::days>(now_tp).time_since_epoch().count();
+        const std::int64_t cur_hour_epoch = std::chrono::floor<std::chrono::hours>(now_tp).time_since_epoch().count();
+
+        std::vector<std::pair<std::string, std::int64_t>> points;
+        std::array<std::int64_t, 24> hour_of_day{};
+        std::int64_t window_reads = 0;
+
+        if (window_kind == 0) {
+            std::unordered_map<std::string, std::int64_t> by_hour;
+            auto rows = db.query_args(
+                "SELECT to_char(hour_utc AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:00\"Z\"'), "
+                "       EXTRACT(HOUR FROM (hour_utc AT TIME ZONE 'UTC'))::int4, count "
+                "FROM public.article_read_hour "
+                "WHERE article_id = $1 "
+                "  AND hour_utc >= date_trunc('hour', pg_catalog.clock_timestamp(), 'UTC') - INTERVAL '23 hours'",
+                art_id);
+            for (const auto& r : rows.rows) {
+                const std::int64_t cnt = r[2].as_i64();
+                by_hour[r[0].as_str()] += cnt;
+                const std::int32_t hr = r[1].as_i32();
+                if (hr >= 0 && hr < 24) hour_of_day[static_cast<std::size_t>(hr)] += cnt;
+            }
+            points.reserve(24);
+            for (int i = 0; i < 24; ++i) {
+                const std::int64_t h = cur_hour_epoch - (23 - i);
+                std::string lbl = std::format("{:%Y-%m-%dT%H:00Z}", std::chrono::sys_time<std::chrono::hours>{std::chrono::hours{h}});
+                const std::int64_t v = by_hour.contains(lbl) ? by_hour[lbl] : 0;
+                window_reads += v;
+                points.emplace_back(std::move(lbl), v);
+            }
+        } else {
+            std::unordered_map<std::string, std::int64_t> by_day;
+            auto rows = db.query_args(
+                "SELECT to_char((hour_utc AT TIME ZONE 'UTC')::date, 'YYYY-MM-DD'), "
+                "       EXTRACT(HOUR FROM (hour_utc AT TIME ZONE 'UTC'))::int4, count "
+                "FROM public.article_read_hour "
+                "WHERE article_id = $1 "
+                "  AND hour_utc >= ((CURRENT_DATE - make_interval(days => $2))::timestamp AT TIME ZONE 'UTC')",
+                art_id, dim_lookback_days);
+            for (const auto& r : rows.rows) {
+                const std::int64_t cnt = r[2].as_i64();
+                by_day[r[0].as_str()] += cnt;
+                const std::int32_t hr = r[1].as_i32();
+                if (hr >= 0 && hr < 24) hour_of_day[static_cast<std::size_t>(hr)] += cnt;
+            }
+            points.reserve(static_cast<std::size_t>(span_days));
+            for (int i = 0; i < span_days; ++i) {
+                const std::int64_t d = today_epoch - (span_days - 1 - i);
+                std::string lbl = std::format("{:%Y-%m-%d}", std::chrono::sys_days{std::chrono::days{d}});
+                const std::int64_t v = by_day.contains(lbl) ? by_day[lbl] : 0;
+                window_reads += v;
+                points.emplace_back(std::move(lbl), v);
+            }
+        }
+
+        wire::Writer w;
+        w.i32(art_id)
+         .text(title, 256)
+         .i32(window_kind)
+         .i64(all_time_reads)
+         .i64(window_views)
+         .i64(window_reads);
+        for (std::int64_t d : dwell) w.i64(d);
+        w.i32(static_cast<std::int32_t>(points.size()));
+        for (const auto& [lbl, cnt] : points) {
+            w.text(lbl, 20).i64(cnt);
+        }
+        for (std::int64_t hc : hour_of_day) w.i64(hc);
+
+        auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::AdminSiteTrafficArticleDetail, w.written()));
         resp.set_no_store();
         resp.set_header(wire::headers::AdminPermissionSession, admin.permission_session);
         return resp;

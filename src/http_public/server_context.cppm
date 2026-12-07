@@ -63,6 +63,8 @@ struct SiteCapabilities {
     bool article_read_proof = false;
     bool site_traffic = false;
     bool site_traffic_collect = false;
+    int site_traffic_retention_days = 180;
+    int site_traffic_hourly_retention_days = 14;
     bool public_comment_submissions = true;
     bool signed_in_comment_replies = true;
     bool private_inbox_writes = true;
@@ -701,36 +703,141 @@ private:
     mutable ShardedLruCache<std::array<std::uint8_t, 48>, Entry, NumShards, KeyHash> cache_{MaxEntriesPerShard};
 };
 
-// 10-Second Lock-Free Striped Site Traffic Aggregator flushed via single unnest() upsert (V2 SiteTraffic parity)
-// - Hot path (`record_hit_indexed` / `record_hit`): ZERO mutexes, ZERO heap allocations, ZERO std::format.
-// - Per-thread 64B-aligned stripes x 2 UTC-day parity buckets give a full 24h rollover window for 10s flushes.
+enum class TrafficChannel : std::uint8_t {
+    Direct = 0,
+    Search = 1,
+    Referral = 2,
+    Feed = 3,
+};
+
+enum class TrafficDevice : std::uint8_t {
+    Desktop = 0,
+    Mobile = 1,
+    Tablet = 2,
+    Other = 3,
+};
+
+enum class TrafficBrowser : std::uint8_t {
+    Other = 0,
+    Chrome = 1,
+    Safari = 2,
+    Firefox = 3,
+    Edge = 4,
+    Bot = 5,
+    FeedReader = 6,
+};
+
+struct TrafficReferrerInfo {
+    TrafficChannel channel = TrafficChannel::Direct;
+    std::string domain;
+};
+
+struct TrafficClientInfo {
+    TrafficDevice device = TrafficDevice::Other;
+    TrafficBrowser browser = TrafficBrowser::Other;
+    bool is_bot = false;
+};
+
+struct TrafficObservation {
+    std::size_t region_idx = 0;
+    std::string_view path;
+    std::string_view domain;
+    std::string_view remote_ip;
+    TrafficChannel channel = TrafficChannel::Direct;
+    TrafficDevice device = TrafficDevice::Other;
+    TrafficBrowser browser = TrafficBrowser::Other;
+    bool is_bot = false;
+    bool record_referrer = true;
+};
+
+[[nodiscard]] std::optional<std::string> normalize_public_traffic_path(std::string_view raw_path);
+[[nodiscard]] std::optional<std::string_view> classify_feed_path(std::string_view raw_path) noexcept;
+[[nodiscard]] TrafficReferrerInfo classify_referrer(std::string_view referer_hdr, std::string_view public_host);
+[[nodiscard]] TrafficClientInfo classify_user_agent(std::string_view ua) noexcept;
+
+struct DrainedTrafficBatch {
+    struct SummaryRow {
+        std::string bucket; // YYYY-MM-DD (daily) or YYYY-MM-DDTHH:00:00Z (hourly)
+        bool is_bot = false;
+        std::int64_t views = 0;
+        HyperLogLog4096 hll{};
+    };
+    struct RegionRow {
+        std::string day;
+        std::string region;
+        bool is_bot = false;
+        std::int64_t views = 0;
+    };
+    struct PathRow {
+        std::string day;
+        std::string path;
+        bool is_bot = false;
+        std::int64_t views = 0;
+    };
+    struct ReferrerRow {
+        std::string day;
+        std::int16_t channel = 0;
+        std::string domain;
+        std::int64_t views = 0;
+    };
+    struct ClientRow {
+        std::string day;
+        std::int16_t device = 0;
+        std::int16_t browser = 0;
+        bool is_bot = false;
+        std::int64_t views = 0;
+    };
+
+    std::vector<SummaryRow> daily_summaries;
+    std::vector<SummaryRow> hourly_summaries;
+    std::vector<RegionRow> regions;
+    std::vector<PathRow> paths;
+    std::vector<ReferrerRow> referrers;
+    std::vector<ClientRow> clients;
+
+    [[nodiscard]] bool empty() const noexcept {
+        return daily_summaries.empty() && hourly_summaries.empty() && regions.empty() &&
+               paths.empty() && referrers.empty() && clients.empty();
+    }
+};
+
+// 10-Second Sharded Site Traffic Aggregator flushed via batch upserts (daily/hourly HLL UV + region/path/referrer/client)
 class SiteTrafficAggregator {
 public:
     static constexpr std::size_t MaxRegions = 512;
     static constexpr std::size_t NumStripes = 16;
     static constexpr std::size_t kInvalidRegion = MaxRegions;
+    static constexpr std::size_t kMaxUniquePathsPerShard = 1024;
+    static constexpr std::size_t kMaxUniqueDomainsPerShard = 256;
 
     SiteTrafficAggregator();
 
     // Lock-free idempotent region registration (slot 0 is always "unknown").
     [[nodiscard]] std::size_t register_region(std::string_view region) noexcept;
+    [[nodiscard]] std::string region_name(std::size_t region_idx) const;
 
-    // Strictly wait-free O(1) hot-path counter increment (zero locks, zero allocations).
+    // Legacy wait-free O(1) hot-path counter increment (updates human region + daily/hourly summary).
     void record_hit_indexed(std::size_t region_idx) noexcept;
-
-    // Lock-free string entry point (zero allocs; fast-paths "" / "unknown" directly to slot 0).
     void record_hit(std::string_view region = "unknown") noexcept;
 
-    // Drain aggregated counts into caller-provided (day_str, region, count) vectors without touching DB (for tests).
+    // Full multi-dimensional observation (region, HLL UV with daily memory-only salt, path, referrer, client).
+    void record_observation(const TrafficObservation& obs) noexcept;
+    void record_observation_at(const TrafficObservation& obs, std::int64_t utc_day, std::int64_t utc_hour) noexcept;
+
+    // Legacy drain for unit tests exercising region-only counters.
     std::size_t drain_pending(std::vector<std::string>& days,
                               std::vector<std::string>& regions,
                               std::vector<std::int64_t>& counts);
+
+    // Full multi-dimensional drain for 10s background DB flush and unit tests.
+    bool drain_all_pending(DrainedTrafficBatch& out);
 
     std::size_t flush_to_db(pg::PgConnection& db);
     static void flush_drained_to_db(pg::PgConnection& db,
                                     const std::vector<std::string>& days,
                                     const std::vector<std::string>& regions,
                                     const std::vector<std::int64_t>& counts);
+    static void flush_drained_batch_to_db(pg::PgConnection& db, const DrainedTrafficBatch& batch);
 
 private:
     struct RegionSlot {
@@ -748,15 +855,89 @@ private:
         std::array<std::array<DayCounter, MaxRegions>, 2> by_parity{};
     };
 
+    struct SummaryAccum {
+        std::int64_t views = 0;
+        HyperLogLog4096 hll{};
+    };
+
+    struct alignas(kCacheLine) DetailShard {
+        std::mutex mu;
+        std::unordered_map<std::uint64_t, SummaryAccum> daily_summary;  // key: (day << 1) | is_bot
+        std::unordered_map<std::uint64_t, SummaryAccum> hourly_summary; // key: (hour << 1) | is_bot
+        std::unordered_map<std::uint64_t, std::int64_t> region_counts;  // key: (day << 11) | (ridx << 1) | is_bot
+        std::unordered_map<std::string, std::int64_t> path_counts;      // key: "<day>\x1f<0|1>\x1f<path>"
+        std::unordered_map<std::string, std::int64_t> referrer_counts;  // key: "<day>\x1f<ch>\x1f<domain>"
+        std::unordered_map<std::uint64_t, std::int64_t> client_counts;  // key: (day<<8)|(dev<<5)|(br<<1)|bot
+    };
+
     static std::size_t thread_stripe() noexcept {
         static std::atomic<std::size_t> next_id{0};
         thread_local const std::size_t id = next_id.fetch_add(1, std::memory_order_relaxed) & (NumStripes - 1);
         return id;
     }
 
+    [[nodiscard]] std::uint64_t hash_visitor_daily(std::int64_t utc_day,
+                                                   std::string_view remote_ip,
+                                                   TrafficDevice device,
+                                                   TrafficBrowser browser) noexcept;
+
     std::array<RegionSlot, MaxRegions> regions_{};
     std::array<std::atomic<std::uint64_t>, MaxRegions / 64> active_mask_{};
     std::unique_ptr<std::array<Stripe, NumStripes>> stripes_;
+    std::unique_ptr<std::array<DetailShard, NumStripes>> detail_shards_;
+
+    // Daily memory-only rotating 32-byte salt (never persisted to disk or database).
+    std::array<std::atomic<std::int64_t>, 2> salt_days_{{-1, -1}};
+    std::array<std::array<std::uint8_t, 32>, 2> daily_salts_{};
+    std::mutex salt_mu_;
+};
+
+// Unified IPv4 (/16 L1 direct table + binary search) and IPv6 (disjoint 128-bit interval binary search) CIDR region matcher.
+class TrafficRegionMatcher {
+public:
+    bool load_from_file(std::string_view path, SiteTrafficAggregator& agg);
+    bool load_from_stream(std::istream& in, SiteTrafficAggregator& agg);
+    [[nodiscard]] std::size_t lookup(std::string_view ip_text) const noexcept;
+    [[nodiscard]] bool empty() const noexcept { return l1_direct_.empty() && intervals_v6_.empty(); }
+
+private:
+    struct IntervalV4 {
+        std::uint32_t lo = 0;
+        std::uint32_t hi = 0;
+        std::uint32_t region_idx = 0;
+    };
+    struct BucketSlice {
+        std::uint32_t begin = 0;
+        std::uint32_t end = 0;
+    };
+    struct IntervalV6 {
+        IpCidrTable::IpV6Addr lo{};
+        IpCidrTable::IpV6Addr hi{};
+        std::uint32_t region_idx = 0;
+    };
+
+    [[nodiscard]] std::size_t lookup_v4(std::uint32_t ip) const noexcept;
+    [[nodiscard]] std::size_t lookup_v6(IpCidrTable::IpV6Addr ip) const noexcept;
+
+    std::vector<IntervalV4> intervals_v4_;
+    std::vector<std::uint32_t> l1_direct_;
+    std::vector<BucketSlice> l1_slices_;
+    std::vector<IntervalV6> intervals_v6_;
+};
+
+// Wait-free RCU set of active admin session SHA-384 digests for zero-DB self-visit exclusion on public hot paths.
+class AdminSessionDigestTracker {
+public:
+    using Digest = std::array<std::uint8_t, 48>;
+
+    void replace_all(std::vector<Digest> digests);
+    void mark_active(const Digest& digest);
+    void evict(const Digest& digest);
+    [[nodiscard]] bool contains(const Digest& digest) const noexcept;
+
+private:
+    std::mutex write_mu_;
+    WaitFreeStripedRcu<std::vector<Digest>, 16, 16> rcu_{};
 };
 
 struct ServerRuntimeContext {
@@ -802,6 +983,11 @@ struct ServerRuntimeContext {
     };
     WaitFreeStripedRcu<ProofKeyFingerprint, 16, 16> proof_key_fingerprint_rcu{};
     mutable std::shared_ptr<SiteTrafficAggregator> traffic_agg = std::make_shared<SiteTrafficAggregator>();
+    mutable std::shared_ptr<TrafficRegionMatcher> traffic_regions = std::make_shared<TrafficRegionMatcher>();
+    mutable std::shared_ptr<AdminSessionDigestTracker> admin_session_digests = std::make_shared<AdminSessionDigestTracker>();
+
+    [[nodiscard]] bool is_active_admin_request(const http::Request& req) const noexcept;
+    void refresh_active_admin_sessions(pg::PgConnection& db) const;
 
     pg::PgQueryScheduler* query_scheduler = nullptr;
 

@@ -3097,17 +3097,21 @@ struct BackgroundWorkers::Impl {
                 run_author_text_rebuild_tick(runtime);
             }
 
-            // 2. Every 10s (5 ticks): Batch-flush SiteTrafficAggregator (skip DB tx when empty!) and Cluster Heartbeat/Fence/OTLP
+            // 2. Every 10s (5 ticks): Batch-flush SiteTrafficAggregator, refresh active admin self-exclusion cache, and Cluster Heartbeat/Fence/OTLP
             if ((tick % 5) == 0) {
+                if (runtime.capabilities.admin_enabled && runtime.admin_session_digests) {
+                    try {
+                        auto conn = runtime.pool.acquire(pg::DbClass::Background);
+                        runtime.refresh_active_admin_sessions(conn.get());
+                    } catch (...) {}
+                }
                 if (runtime.traffic_agg && (runtime.capabilities.site_traffic_collect || runtime.capabilities.site_traffic)) {
                     try {
-                        std::vector<std::string> days;
-                        std::vector<std::string> regions;
-                        std::vector<std::int64_t> counts;
-                        if (runtime.traffic_agg->drain_pending(days, regions, counts) > 0) {
+                        DrainedTrafficBatch batch;
+                        if (runtime.traffic_agg->drain_all_pending(batch)) {
                             auto conn = runtime.pool.acquire(pg::DbClass::Background);
                             runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-                                SiteTrafficAggregator::flush_drained_to_db(db, days, regions, counts);
+                                SiteTrafficAggregator::flush_drained_batch_to_db(db, batch);
                             });
                         }
                     } catch (...) {}
@@ -3115,7 +3119,7 @@ struct BackgroundWorkers::Impl {
                 run_v1_cluster_and_telemetry_tick(runtime);
             }
 
-            // 3. Every 30s (15 ticks): Refresh HotArticlesProjection, Media Orphan GC, 29-day Traffic & 30-day RUM Prune
+            // 3. Every 30s (15 ticks): Refresh HotArticlesProjection, Media Orphan GC, Configurable Traffic & 30-day RUM Prune
             if ((tick % 15) == 0) {
                 if (runtime.capabilities.public_hot_articles) {
                     runtime.publications.refresh_hot_articles_from_db(runtime.pool, pg::DbClass::Background);
@@ -3123,16 +3127,30 @@ struct BackgroundWorkers::Impl {
                 run_media_orphan_gc_tick(runtime);
                 try {
                     const bool prune_traffic = runtime.capabilities.site_traffic_collect || runtime.capabilities.site_traffic;
+                    const std::int32_t daily_keep = std::clamp(runtime.capabilities.site_traffic_retention_days, 30, 3650);
+                    const std::int32_t hourly_keep = std::clamp(runtime.capabilities.site_traffic_hourly_retention_days, 2, 90);
                     auto conn = runtime.pool.acquire(pg::DbClass::Background);
-                    auto need_prune = conn.get().scalar(
-                        prune_traffic
-                            ? "SELECT EXISTS (SELECT 1 FROM public.site_traffic_daily WHERE day < (CURRENT_DATE - INTERVAL '29 days')) "
-                              "    OR EXISTS (SELECT 1 FROM public.v1_rum_beacon WHERE recorded_at < (pg_catalog.clock_timestamp() - INTERVAL '30 days'))"
-                            : "SELECT EXISTS (SELECT 1 FROM public.v1_rum_beacon WHERE recorded_at < (pg_catalog.clock_timestamp() - INTERVAL '30 days'))");
+                    auto need_prune = prune_traffic
+                        ? conn.get().scalar_args(
+                            "SELECT EXISTS (SELECT 1 FROM public.site_traffic_daily WHERE day < (CURRENT_DATE - make_interval(days => $1))) "
+                            "    OR EXISTS (SELECT 1 FROM public.site_traffic_daily_summary WHERE day < (CURRENT_DATE - make_interval(days => $1))) "
+                            "    OR EXISTS (SELECT 1 FROM public.site_traffic_path_daily WHERE day < (CURRENT_DATE - make_interval(days => $1))) "
+                            "    OR EXISTS (SELECT 1 FROM public.site_traffic_referrer_daily WHERE day < (CURRENT_DATE - make_interval(days => $1))) "
+                            "    OR EXISTS (SELECT 1 FROM public.site_traffic_client_daily WHERE day < (CURRENT_DATE - make_interval(days => $1))) "
+                            "    OR EXISTS (SELECT 1 FROM public.site_traffic_hourly WHERE hour_utc < (pg_catalog.clock_timestamp() - make_interval(days => $2))) "
+                            "    OR EXISTS (SELECT 1 FROM public.v1_rum_beacon WHERE recorded_at < (pg_catalog.clock_timestamp() - INTERVAL '30 days'))",
+                            daily_keep, hourly_keep)
+                        : conn.get().scalar(
+                            "SELECT EXISTS (SELECT 1 FROM public.v1_rum_beacon WHERE recorded_at < (pg_catalog.clock_timestamp() - INTERVAL '30 days'))");
                     if (need_prune && need_prune->as_bool()) {
                         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
                             if (prune_traffic) {
-                                db.execute("DELETE FROM public.site_traffic_daily WHERE day < (CURRENT_DATE - INTERVAL '29 days')");
+                                db.execute_args("DELETE FROM public.site_traffic_daily WHERE day < (CURRENT_DATE - make_interval(days => $1))", daily_keep);
+                                db.execute_args("DELETE FROM public.site_traffic_daily_summary WHERE day < (CURRENT_DATE - make_interval(days => $1))", daily_keep);
+                                db.execute_args("DELETE FROM public.site_traffic_path_daily WHERE day < (CURRENT_DATE - make_interval(days => $1))", daily_keep);
+                                db.execute_args("DELETE FROM public.site_traffic_referrer_daily WHERE day < (CURRENT_DATE - make_interval(days => $1))", daily_keep);
+                                db.execute_args("DELETE FROM public.site_traffic_client_daily WHERE day < (CURRENT_DATE - make_interval(days => $1))", daily_keep);
+                                db.execute_args("DELETE FROM public.site_traffic_hourly WHERE hour_utc < (pg_catalog.clock_timestamp() - make_interval(days => $1))", hourly_keep);
                             }
                             db.execute("DELETE FROM public.v1_rum_beacon WHERE recorded_at < (pg_catalog.clock_timestamp() - INTERVAL '30 days')");
                         });

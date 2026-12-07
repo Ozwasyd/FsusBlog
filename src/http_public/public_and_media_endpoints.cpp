@@ -1756,7 +1756,7 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
         const http::RouteMetadata kAdminHtml{RatePolicy::None, true, false, true, false, true};
         for (std::string_view p : {
                  "/admin", "/admin/articles", "/admin/articles/write", "/admin/articles/workspace",
-                 "/admin/canvas", "/admin/assets", "/admin/interaction", "/admin/site", "/admin/identity",
+                 "/admin/canvas", "/admin/assets", "/admin/interaction", "/admin/site", "/admin/analytics", "/admin/identity",
                  "/admin/shield", "/admin/ops",
                  "/admin/articles/edit/{id:int}", "/admin/canvas/{id:guid}"}) {
             router.add(Method::Get, p, serve_admin_shell, kAdminHtml);
@@ -2304,6 +2304,44 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
             return resp;
         }, {RatePolicy::Command});
     }
+
+    // SPA in-app route transition cookieless pageview beacon (zero DB hit on hot path)
+    router.add(Method::Post, wire::routes::PublicTrafficPageview, [&runtime](const http::Request& req) {
+        auto pay = wire::Aeds::decode(req.require_aeds_body(256), wire::FrameType::PublicTrafficPageview);
+        wire::Reader r(pay);
+        const std::string raw_path = r.text(128);
+        r.finish();
+
+        http::Response resp;
+        resp.status = 204;
+        resp.set_no_store();
+        if (!(runtime.capabilities.site_traffic_collect || runtime.capabilities.site_traffic) ||
+            !runtime.traffic_agg || runtime.is_active_admin_request(req)) {
+            return resp;
+        }
+        auto norm_path = normalize_public_traffic_path(raw_path);
+        if (!norm_path) {
+            return resp;
+        }
+        const std::string_view ua = req.header("User-Agent").value_or("");
+        const auto client = classify_user_agent(ua);
+        if (client.is_bot) {
+            return resp;
+        }
+        const std::size_t region_idx = runtime.traffic_regions ? runtime.traffic_regions->lookup(req.remote_ip) : 0u;
+        TrafficObservation obs{};
+        obs.region_idx = region_idx;
+        obs.path = *norm_path;
+        obs.domain = "";
+        obs.remote_ip = req.remote_ip;
+        obs.channel = TrafficChannel::Direct;
+        obs.device = client.device;
+        obs.browser = client.browser;
+        obs.is_bot = false;
+        obs.record_referrer = false; // External acquisition referrer belongs strictly to initial entry
+        runtime.traffic_agg->record_observation(obs);
+        return resp;
+    }, {RatePolicy::Query});
 
     if (runtime.capabilities.subscription_hmac_key.has_value()) {
         auto handle_sub = [&runtime](const http::Request& req, bool cancel) {

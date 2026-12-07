@@ -242,9 +242,9 @@ test.describe('FsusBlogV3 Web Smoke Suite', () => {
     assertCleanDiagnostics(diag)
   })
 
-  test('V3 admin SPA shells (/admin/shield, /admin/ops) mount cleanly with noindex and zero page crashes', async ({ page }) => {
+  test('V3 admin SPA shells (/admin/analytics, /admin/shield, /admin/ops) mount cleanly with noindex and zero page crashes', async ({ page }) => {
     const diag = attachDiagnostics(page, true)
-    for (const route of ['/admin/shield', '/admin/ops']) {
+    for (const route of ['/admin/analytics', '/admin/shield', '/admin/ops']) {
       const resp = await page.goto(route, { waitUntil: 'networkidle' })
       expect(resp?.status(), `Admin shell ${route}`).toBe(200)
       expect(resp?.headers()['x-robots-tag'] || '').toContain('noindex')

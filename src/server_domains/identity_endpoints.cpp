@@ -166,6 +166,9 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
                 if (runtime.session_cache) {
                     runtime.session_cache->invalidate_digest(reader->token_digest);
                 }
+                if (runtime.admin_session_digests) {
+                    runtime.admin_session_digests->evict(reader->token_digest);
+                }
             }
         }
         auto resp = http::Response::aeds_empty_success();
@@ -247,10 +250,11 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
                 *target_dig, actor.uuid);
             if (!del || del->as_i64() == 0) throw BusinessError(Rejection::NotFound, "Session not found.");
         });
-        if (runtime.session_cache && target_dig && target_dig->size() == 48) {
+        if (target_dig && target_dig->size() == 48) {
             std::array<std::uint8_t, 48> d{};
             std::memcpy(d.data(), target_dig->data(), 48);
-            runtime.session_cache->invalidate_digest(d);
+            if (runtime.session_cache) runtime.session_cache->invalidate_digest(d);
+            if (runtime.admin_session_digests) runtime.admin_session_digests->evict(d);
         }
         return http::Response::aeds_empty_success();
     }, {RatePolicy::Command});
@@ -267,6 +271,9 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
         });
         if (runtime.session_cache) {
             runtime.session_cache->invalidate_actor(actor.uuid, false);
+        }
+        if (actor.is_admin) {
+            runtime.refresh_active_admin_sessions(conn_db);
         }
         return http::Response::aeds_empty_success();
     }, RatePolicy::Command);
@@ -530,6 +537,9 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
                     sdig, user_id, user_gen, pg::PgTimestamptz{expires_ms}, input.raw_id,
                     bound_device_pq_id ? pg::PgParam::uuid(*bound_device_pq_id) : pg::PgParam::null(pg::oid::Uuid),
                     sign_in_id ? pg::PgParam::i64(*sign_in_id) : pg::PgParam::null(pg::oid::Int8));
+                if (is_admin_account && runtime.admin_session_digests) {
+                    runtime.admin_session_digests->mark_active(sdig);
+                }
                 if (persistent) {
                     auto raw_r = crypto::random_bytes(32);
                     refresh_tok = to_lower_hex(raw_r);
@@ -925,6 +935,9 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
 
         if (runtime.session_cache) {
             runtime.session_cache->invalidate_actor(actor.uuid, false);
+        }
+        if (actor.is_admin) {
+            runtime.refresh_active_admin_sessions(conn.get());
         }
         auto resp = http::Response::aeds_owned(contracts::encode_mfa_setup_verified_frame(recovery_codes));
         resp.set_no_store();

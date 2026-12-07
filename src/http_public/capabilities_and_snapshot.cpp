@@ -441,6 +441,9 @@ void replace_first_substr(std::string& doc, std::string_view needle, std::string
     if (caps.article_read_proof) {
         markers += "<meta name=\"fsus-article-read-proof\" content=\"enabled\">";
     }
+    if (caps.site_traffic_collect || caps.site_traffic) {
+        markers += "<meta name=\"fsus-site-traffic\" content=\"enabled\">";
+    }
     if (!markers.empty()) {
         if (auto pos = raw.find("</head>"); pos != std::string::npos) {
             raw.insert(pos, markers);
@@ -563,6 +566,7 @@ constexpr std::string_view sfc_slot_marker = "<!--fsus-slot:";
             "<meta name=\"viewport\" content=\"width=device-width, initial-scale=1, viewport-fit=cover\">"
             "<meta name=\"color-scheme\" content=\"light dark\"><title>Fsu's Blog</title>";
         if (caps.article_read_proof) shell += "<meta name=\"fsus-article-read-proof\" content=\"enabled\">";
+        if (caps.site_traffic_collect || caps.site_traffic) shell += "<meta name=\"fsus-site-traffic\" content=\"enabled\">";
         std::unordered_set<std::string_view> cacheable_styles;
         for (const auto& css : styles->as_array()) {
             const auto path = css.as_str();
@@ -1202,6 +1206,20 @@ SiteCapabilities SiteCapabilities::from_environment() {
     caps.article_read_proof = parse_env_bool("FSUSBLOG_ARTICLE_READ_PROOF", true);
     caps.site_traffic = parse_env_bool("FSUSBLOG_SITE_TRAFFIC", true);
     caps.site_traffic_collect = parse_env_bool("FSUSBLOG_SITE_TRAFFIC_COLLECT", false);
+    if (auto v = sys::getenv_opt("FSUSBLOG_SITE_TRAFFIC_RETENTION_DAYS"); v && !v->empty()) {
+        auto parsed = parse_int<int>(*v, true);
+        if (!parsed || *parsed < 30 || *parsed > 3650) {
+            throw std::runtime_error("FSUSBLOG_SITE_TRAFFIC_RETENTION_DAYS must be an integer between 30 and 3650.");
+        }
+        caps.site_traffic_retention_days = *parsed;
+    }
+    if (auto v = sys::getenv_opt("FSUSBLOG_SITE_TRAFFIC_HOURLY_RETENTION_DAYS"); v && !v->empty()) {
+        auto parsed = parse_int<int>(*v, true);
+        if (!parsed || *parsed < 2 || *parsed > 90) {
+            throw std::runtime_error("FSUSBLOG_SITE_TRAFFIC_HOURLY_RETENTION_DAYS must be an integer between 2 and 90.");
+        }
+        caps.site_traffic_hourly_retention_days = *parsed;
+    }
     caps.public_comment_submissions = sys::getenv_opt("FSUSBLOG_PUBLIC_COMMENT_SUBMISSIONS").has_value()
         ? parse_env_bool("FSUSBLOG_PUBLIC_COMMENT_SUBMISSIONS", true)
         : parse_env_bool("FSUSBLOG_PUBLIC_COMMENTS", true);
@@ -3436,171 +3454,7 @@ void SessionProjection::invalidate_actor(const Uuid& actor_uuid, bool /*is_admin
 }
 
 // =============================================================================
-// SiteTrafficAggregator (10-Second Lock-Free Striped Aggregation + Single unnest Upsert)
-// =============================================================================
-namespace {
-constexpr std::uint64_t hash_region_sv(std::string_view sv) noexcept {
-    std::uint64_t h = 14695981039346656037ULL;
-    for (unsigned char c : sv) {
-        h ^= static_cast<std::uint64_t>(c);
-        h *= 1099511628211ULL;
-    }
-    return h ^ (h >> 33);
-}
-} // namespace
-
-SiteTrafficAggregator::SiteTrafficAggregator()
-    : stripes_(std::make_unique<std::array<Stripe, NumStripes>>()) {
-    // Slot 0 is permanently reserved for "unknown" so default traffic needs zero hashing.
-    constexpr std::string_view kUnknown = "unknown";
-    regions_[0].len = static_cast<std::uint8_t>(kUnknown.size());
-    std::memcpy(regions_[0].name, kUnknown.data(), kUnknown.size());
-    regions_[0].state.store(2, std::memory_order_release);
-    active_mask_[0].store(1ULL, std::memory_order_release);
-}
-
-std::size_t SiteTrafficAggregator::register_region(std::string_view region) noexcept {
-    if (region.empty() || region == "unknown") return 0;
-    if (region.size() > sizeof(RegionSlot::name)) {
-        region = region.substr(0, sizeof(RegionSlot::name));
-    }
-    constexpr std::size_t kMask = MaxRegions - 1;
-    // Start probing in [1, MaxRegions-1] since slot 0 is permanently "unknown".
-    std::size_t start = static_cast<std::size_t>(hash_region_sv(region)) & kMask;
-    for (std::size_t step = 0; step < MaxRegions; ++step) {
-        const std::size_t idx = (start + step) & kMask;
-        if (idx == 0) continue;
-        RegionSlot& slot = regions_[idx];
-        std::uint8_t st = slot.state.load(std::memory_order_acquire);
-        if (st == 0) {
-            std::uint8_t expected = 0;
-            if (slot.state.compare_exchange_strong(expected, 1, std::memory_order_acq_rel, std::memory_order_acquire)) {
-                slot.len = static_cast<std::uint8_t>(region.size());
-                std::memcpy(slot.name, region.data(), region.size());
-                slot.state.store(2, std::memory_order_release);
-                active_mask_[idx >> 6].fetch_or(1ULL << (idx & 63u), std::memory_order_release);
-                return idx;
-            }
-            st = expected;
-        }
-        while (st == 1) {
-            std::this_thread::yield();
-            st = slot.state.load(std::memory_order_acquire);
-        }
-        if (st == 2 && slot.len == region.size() && std::memcmp(slot.name, region.data(), slot.len) == 0) {
-            return idx;
-        }
-    }
-    return kInvalidRegion;
-}
-
-void SiteTrafficAggregator::record_hit_indexed(std::size_t region_idx) noexcept {
-    if (region_idx >= MaxRegions) return;
-    // Cache UTC day per thread for 1 second (steady_clock / monotonic_ns) to eliminate
-    // system_clock::now() + floor<days> overhead on every public HTML hit.
-    thread_local std::int64_t cached_day = 0;
-    thread_local std::int64_t cached_until_ns = 0;
-    const std::int64_t now_mono = monotonic_ns();
-    std::int64_t utc_day = cached_day;
-    if (now_mono >= cached_until_ns || utc_day == 0) [[unlikely]] {
-        utc_day = std::chrono::floor<std::chrono::days>(
-            std::chrono::system_clock::now()).time_since_epoch().count();
-        cached_day = utc_day;
-        cached_until_ns = now_mono + 1'000'000'000LL;
-    }
-    const std::size_t parity = static_cast<std::size_t>(utc_day & 1);
-    DayCounter& cell = (*stripes_)[thread_stripe()].by_parity[parity][region_idx];
-    if (cell.day.load(std::memory_order_relaxed) != utc_day) [[unlikely]] {
-        cell.day.store(utc_day, std::memory_order_relaxed);
-    }
-    cell.count.fetch_add(1, std::memory_order_release);
-}
-
-void SiteTrafficAggregator::record_hit(std::string_view region) noexcept {
-    const std::size_t idx = register_region(region);
-    if (idx < MaxRegions) record_hit_indexed(idx);
-}
-
-std::size_t SiteTrafficAggregator::drain_pending(std::vector<std::string>& days,
-                                                 std::vector<std::string>& regions,
-                                                 std::vector<std::int64_t>& counts) {
-    days.clear();
-    regions.clear();
-    counts.clear();
-
-    struct DayRegionKey {
-        std::int64_t day = 0;
-        std::size_t region_idx = 0;
-        bool operator==(const DayRegionKey&) const noexcept = default;
-    };
-    struct DayRegionKeyHash {
-        std::size_t operator()(const DayRegionKey& k) const noexcept {
-            return static_cast<std::size_t>(k.day * 1315423911LL) ^ (k.region_idx * 2654435761ULL);
-        }
-    };
-
-    std::unordered_map<DayRegionKey, std::int64_t, DayRegionKeyHash> agg;
-    for (std::size_t word_idx = 0; word_idx < active_mask_.size(); ++word_idx) {
-        std::uint64_t bits = active_mask_[word_idx].load(std::memory_order_acquire);
-        while (bits != 0) {
-            const unsigned bit = static_cast<unsigned>(std::countr_zero(bits));
-            bits &= (bits - 1);
-            const std::size_t ridx = (word_idx << 6) | static_cast<std::size_t>(bit);
-            if (regions_[ridx].state.load(std::memory_order_acquire) != 2) continue;
-
-            for (std::size_t parity = 0; parity < 2; ++parity) {
-                for (std::size_t s = 0; s < NumStripes; ++s) {
-                    DayCounter& cell = (*stripes_)[s].by_parity[parity][ridx];
-                    if (cell.count.load(std::memory_order_relaxed) == 0) continue;
-                    const std::uint64_t c = cell.count.exchange(0, std::memory_order_acq_rel);
-                    if (c == 0) continue;
-                    const std::int64_t d = cell.day.load(std::memory_order_acquire);
-                    agg[DayRegionKey{d, ridx}] += static_cast<std::int64_t>(c);
-                }
-            }
-        }
-    }
-    if (agg.empty()) return 0;
-
-    std::unordered_map<std::int64_t, std::string> formatted_days;
-    days.reserve(agg.size());
-    regions.reserve(agg.size());
-    counts.reserve(agg.size());
-    for (const auto& [k, v] : agg) {
-        if (v <= 0) continue;
-        auto dit = formatted_days.find(k.day);
-        if (dit == formatted_days.end()) {
-            const auto sd = std::chrono::sys_days{std::chrono::days{k.day}};
-            dit = formatted_days.emplace(k.day, std::format("{:%Y-%m-%d}", sd)).first;
-        }
-        const RegionSlot& slot = regions_[k.region_idx];
-        days.push_back(dit->second);
-        regions.emplace_back(slot.name, slot.len);
-        counts.push_back(v);
-    }
-    return days.size();
-}
-
-void SiteTrafficAggregator::flush_drained_to_db(
-    pg::PgConnection& db,
-    const std::vector<std::string>& days,
-    const std::vector<std::string>& regions,
-    const std::vector<std::int64_t>& counts) {
-    if (days.empty()) return;
-    db.execute_args("INSERT INTO public.site_traffic_daily (day, region, views) "
-        "SELECT d, r, v FROM unnest($1::date[], $2::text[], $3::bigint[]) AS t(d, r, v) "
-        "ON CONFLICT (day, region) DO UPDATE SET views = public.site_traffic_daily.views + EXCLUDED.views",
-        pg::PgDateArray{days}, regions, counts);
-}
-
-std::size_t SiteTrafficAggregator::flush_to_db(pg::PgConnection& db) {
-    std::vector<std::string> days;
-    std::vector<std::string> regions;
-    std::vector<std::int64_t> counts;
-    if (drain_pending(days, regions, counts) == 0) return 0;
-    flush_drained_to_db(db, days, regions, counts);
-    return days.size();
-}
+// SiteTrafficAggregator, TrafficRegionMatcher, and AdminSessionDigestTracker live in traffic_analytics.cpp.
 
 std::optional<AuthenticatedActor> ServerRuntimeContext::optional_reader(
     pg::PgConnection& db,
@@ -3988,6 +3842,7 @@ AuthenticatedActor ServerRuntimeContext::require_admin(
         throw BusinessError(Rejection::Unauthorized, "Administrator session invalid or expired.");
     }
     if (session_cache) session_cache->store_positive(digest, *found, 5000);
+    if (admin_session_digests) admin_session_digests->mark_active(digest);
     return std::move(*found);
 }
 

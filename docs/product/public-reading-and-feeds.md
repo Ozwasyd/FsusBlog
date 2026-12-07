@@ -11,7 +11,7 @@ Covers all unauthenticated public reading surfaces served from the lock-free imm
 - Home/archive/taxonomy article lists, single-article AEDS + SSR HTML shells, related reading, and 30 s hot-article rankings.
 - Site capabilities (`<meta name="fsus-*">`), runtime SEO/compliance configuration overrides, static/DB-edited site pages (`/about`, `/privacy`, `/guidelines`, `/copyright`), locales (`zh-CN` / `en`), and navigation snapshots.
 - Feeds (RSS 2.0, Atom, JSON Feed), paginated Sitemaps (`45,000` URLs/page), `robots.txt`, and `manifest.webmanifest`.
-- Dwell-verified article read-proofs (`8000 ms`) and cookieless 30-day traffic analytics.
+- Dwell-verified article read-proofs (`8000 ms`) and cookieless multi-dimensional traffic analytics (`24h`/`7d`/`30d`/`90d`, daily memory-only salt HyperLogLog UV, regions, paths, referrers, clients, and crawler/feed separation).
 - **Explicit non-goals**: Does not track individual visitors via cookies, client fingerprints, or raw IP storage.
 
 ## 2. Prerequisites & Configuration
@@ -23,8 +23,9 @@ Covers all unauthenticated public reading surfaces served from the lock-free imm
 | `FSUSBLOG_SITE_PAGES` / `FSUSBLOG_SITE_PAGES_DIR` | `""` | Static Markdown fallback directory for `/about`, `/privacy`, `/guidelines`, `/copyright` |
 | `FSUSBLOG_PUBLIC_HOT_ARTICLES` | `1` | Enables `/api/binary/article/hot/{size}.aeds` and 30 s background ranking refresh |
 | `FSUSBLOG_ARTICLE_READ_PROOF` | `1` | Enables `/api/v2/public/articles/{id}/{pub}/read/{challenge,submit}.aeds` |
-| `FSUSBLOG_SITE_TRAFFIC` / `FSUSBLOG_SITE_TRAFFIC_COLLECT` | `1` / `0` | Controls traffic display, 10 s flush to `site_traffic_daily`, and 29-day pruning |
-| `FSUSBLOG_SITE_TRAFFIC_REGIONS` | `""` | CSV (`cidr,code`) IPv4 CIDR region lookup table (max `512` regions) |
+| `FSUSBLOG_SITE_TRAFFIC` / `FSUSBLOG_SITE_TRAFFIC_COLLECT` | `1` / `0` | Controls traffic display, 10 s batch flush to traffic rollup tables, configurable pruning, and admin analytics endpoints |
+| `FSUSBLOG_SITE_TRAFFIC_RETENTION_DAYS` / `FSUSBLOG_SITE_TRAFFIC_HOURLY_RETENTION_DAYS` | `180` / `14` | Daily (`30..3650`) and hourly (`2..90`) traffic retention windows |
+| `FSUSBLOG_SITE_TRAFFIC_REGIONS` | `""` | CSV (`cidr,code`) IPv4 + IPv6 CIDR region lookup table (max `512` regions) |
 
 ## 3. Behavior Contract
 
@@ -50,13 +51,18 @@ Covers all unauthenticated public reading surfaces served from the lock-free imm
 - **Verified Read-Proof**:
   1. `POST /api/v2/public/articles/{id:int}/{publication:long}/read/challenge.aeds` issues a 56-byte HMAC-SHA256 ticket (`ArticleReadDwellMs = 8000 ms`).
   2. `POST .../read/submit.aeds` enforces dwell `7500 ms .. 3600 s`, maps dwell to buckets (`<20s=0`, `20-60s=1`, `60-180s=2`, `>=180s=3`), checks a wait-free 65,536-slot 4-way deduplication filter, and atomically records into `scoped_pow_consumed` (2 h TTL), `article_read_total`, `article_read_hour`, and `article_read_dwell`, returning a 1-byte receipt (`0|1`).
-- **30-Day Site Traffic**: `server_main.cpp` observes HTTP `200` `GET`/`HEAD` public HTML routes inside a lock-free 16-stripe `SiteTrafficAggregator`, flushes every `10 s` to `site_traffic_daily`, and prunes rows older than `29` days every `30 s`. Admin reads 30-day totals and top-30 regions via `GET /api/v2/admin/identity/site-traffic.aeds`.
+- **Cookieless Multi-Dimensional Site Traffic & Analytics**:
+  - `server_main.cpp` observes HTTP `200` `GET`/`HEAD` canonical public HTML pages and `/feed/*` subscriptions inside the 16-shard `SiteTrafficAggregator`, automatically excluding active administrator sessions via a wait-free RCU digest cache (`AdminSessionDigestTracker`).
+  - In-app Vue Router public route transitions (excluding initial SSR load and active admin sessions) send a cookieless `POST /api/v2/public/traffic/pageview.aeds` (`204`) frame to capture SPA page views without double-counting external referrers.
+  - Unique visitors (UV) use a daily memory-only rotating 32-byte salt (`SHA-256`) folded into a fixed 4096-byte HyperLogLog sketch (`p = 12`), merged losslessly into `site_traffic_daily_summary` and `site_traffic_hourly` every `10 s` alongside `site_traffic_daily` (IPv4 + IPv6 CIDR regions), `site_traffic_path_daily`, `site_traffic_referrer_daily` (host-only domains, path/query stripped), and `site_traffic_client_daily` (devices, browsers, crawlers, and feed readers).
+  - Background worker prunes expired rows every `30 s` per `FSUSBLOG_SITE_TRAFFIC_RETENTION_DAYS` (`180` d) and `FSUSBLOG_SITE_TRAFFIC_HOURLY_RETENTION_DAYS` (`14` d).
+  - Admin reads full multi-window analytics (`24h`/`7d`/`30d`/`90d`, human-only or including bots) via `GET /api/v2/admin/identity/site-traffic.aeds` and single-article read depth drill-downs via `GET /api/v2/admin/identity/site-traffic/article/{id:int}.aeds` (rendered at `/admin/analytics`, with a compact 30-day summary at `/admin/site`).
 
 ## 4. Security & Privacy Boundaries
 
 - Retracted or deleted articles vanish immediately upon `PublicSnapshot` swap; stale publication IDs fail closed with `404`.
 - Public HTML shells enforce strict CSP, `X-Frame-Options: DENY`, `X-Content-Type-Options: nosniff`, `Referrer-Policy: same-origin`, and HSTS on HTTPS.
-- Traffic analytics stores only daily aggregates and optional coarse CIDR region codes—never raw IP addresses or session identifiers.
+- Traffic analytics stores only aggregated counts, coarse IPv4/IPv6 CIDR region codes, host-only referrer domains, and lossy daily-salted 4096-byte HyperLogLog sketches—never raw IP addresses, tracking cookies, client fingerprints, or session identifiers. Active administrator sessions are excluded automatically.
 
 ## 5. Verification Entry Points
 

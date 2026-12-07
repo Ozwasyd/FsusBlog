@@ -145,7 +145,8 @@ if (router.currentRoute.value.name === 'article') {
   captureInitialArticleBody(router.currentRoute.value.params.id)
 }
 app.mount('#app')
-// Defer buffered Web Vitals RUM setup post-mount so v3-transport stays out of the critical landing waterfall.
+// Defer buffered Web Vitals RUM and cookieless SPA pageview beacon post-mount so telemetry stays out of the critical landing waterfall.
 queueMicrotask(() => {
   void import('./v3RumTelemetry').then(module => module.installV3RumTelemetry(router)).catch(() => {})
+  void import('./spaTrafficBeacon').then(module => module.installSpaTrafficBeacon(router)).catch(() => {})
 })

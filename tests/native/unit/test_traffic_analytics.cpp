@@ -1,0 +1,184 @@
+import std;
+import fsus.types;
+import fsus.crypto;
+import fsus.server.context;
+import fsus.test;
+
+using namespace fsus;
+using fsus::test::check;
+using fsus::test::require;
+
+namespace {
+
+void test_hll4096_accuracy_and_merge() {
+    HyperLogLog4096 empty;
+    check(empty.empty(), "Fresh HLL is empty");
+    check(empty.estimate() == 0, "Empty HLL estimates 0");
+
+    auto hash_key = [](std::string_view k) -> std::uint64_t {
+        auto d = crypto::Sha256::hash(k);
+        return read_u64_le(d.data());
+    };
+
+    // Small range exactness (LinearCounting)
+    HyperLogLog4096 small;
+    for (int i = 0; i < 10; ++i) {
+        small.add_hash(hash_key(std::format("visitor-{}", i)));
+    }
+    const auto small_est = small.estimate();
+    check(small_est >= 9 && small_est <= 11, "Small-range HLL estimates ~10 visitors accurately");
+
+    // Duplicate insertion idempotency
+    for (int i = 0; i < 10; ++i) {
+        small.add_hash(hash_key(std::format("visitor-{}", i)));
+    }
+    check(small.estimate() == small_est, "Duplicate visitor hashes do not inflate HLL estimate");
+
+    // Medium range + lossless multi-instance union merge
+    HyperLogLog4096 a, b, direct_union;
+    for (int i = 0; i < 1500; ++i) {
+        const std::uint64_t h = hash_key(std::format("user-{}", i));
+        a.add_hash(h);
+        direct_union.add_hash(h);
+    }
+    for (int i = 500; i < 2500; ++i) {
+        const std::uint64_t h = hash_key(std::format("user-{}", i));
+        b.add_hash(h);
+        direct_union.add_hash(h);
+    }
+    HyperLogLog4096 merged = a;
+    merged.merge(b);
+    check(merged.regs == direct_union.regs, "Merged HLL registers equal direct union bit-for-bit");
+    const auto union_est = merged.estimate();
+    check(union_est >= 2300 && union_est <= 2700, "2500-visitor HLL union within expected error bounds");
+}
+
+void test_ipv6_cidr_and_region_matcher() {
+    auto v6_loop = IpCidrTable::parse_ipv6("::1");
+    require(v6_loop.has_value(), "Parse ::1");
+    check(v6_loop->hi == 0 && v6_loop->lo == 1, "::1 binary representation");
+
+    auto v6_mapped = IpCidrTable::parse_ipv6("::ffff:192.0.2.42");
+    require(v6_mapped.has_value(), "Parse IPv4-mapped IPv6");
+    auto extracted = IpCidrTable::extract_ipv4_mapped_v6(*v6_mapped);
+    require(extracted.has_value(), "Extract mapped IPv4");
+    check(*extracted == IpCidrTable::parse_ipv4("192.0.2.42").value(), "Mapped IPv4 value exact");
+
+    check(!IpCidrTable::parse_ipv6("2001:db8:::1").has_value(), "Reject triple colon");
+    check(!IpCidrTable::parse_ipv6("2001:db8::1::2").has_value(), "Reject double ::");
+    check(!IpCidrTable::parse_ipv6(":1").has_value(), "Reject leading single colon");
+
+    server::SiteTrafficAggregator agg;
+    server::TrafficRegionMatcher matcher;
+    std::istringstream csv(
+        "# Mixed IPv4 + IPv6 longest-prefix test\n"
+        "192.0.2.0/24,CN-SH\n"
+        "192.0.2.128/25,CN-BJ\n"
+        "2001:db8::/32,US\n"
+        "2001:db8:abcd::/48,JP\n"
+        "invalid-cidr,ZZ\n"
+        "2001:db8:1::/48,bad_region_code\n");
+    require(matcher.load_from_stream(csv, agg), "Load mixed IPv4/IPv6 CSV");
+
+    check(agg.region_name(matcher.lookup("192.0.2.10")) == "CN-SH", "IPv4 /24 match");
+    check(agg.region_name(matcher.lookup("192.0.2.200")) == "CN-BJ", "IPv4 longest-prefix /25 overrides /24");
+    check(agg.region_name(matcher.lookup("::ffff:192.0.2.10")) == "CN-SH", "IPv4-mapped IPv6 falls back to IPv4 table");
+    check(agg.region_name(matcher.lookup("2001:db8::1")) == "US", "IPv6 /32 match");
+    check(agg.region_name(matcher.lookup("2001:db8:abcd::cafe")) == "JP", "IPv6 longest-prefix /48 overrides /32");
+    check(agg.region_name(matcher.lookup("[2001:db8:abcd::1]")) == "JP", "Bracketed IPv6 matches");
+    check(agg.region_name(matcher.lookup("2001:db9::1")) == "unknown", "Unmatched IPv6 -> unknown");
+}
+
+void test_path_referrer_ua_classifiers() {
+    // Path normalization
+    check(server::normalize_public_traffic_path("/") == "/", "Root path");
+    check(server::normalize_public_traffic_path("/archive/") == "/archive", "Trim trailing slash");
+    check(server::normalize_public_traffic_path("/articles/42?ref=x") == "/article/42", "Canonicalize /articles/42");
+    check(server::normalize_public_traffic_path("/article/123") == "/article/123", "Canonical /article/123");
+    check(server::normalize_public_traffic_path("/category/7") == "/category/7", "Canonical /category/7");
+    check(server::normalize_public_traffic_path("/tag/9") == "/tag/9", "Canonical /tag/9");
+    check(!server::normalize_public_traffic_path("/wp-login.php").has_value(), "Reject scanner path");
+    check(!server::normalize_public_traffic_path("/admin/site").has_value(), "Reject admin path");
+    check(!server::normalize_public_traffic_path("/article/0").has_value(), "Reject zero article id");
+
+    // Feed classification
+    check(server::classify_feed_path("/feed/rss.xml") == "rss", "RSS feed");
+    check(server::classify_feed_path("/atom.xml") == "atom", "Atom feed");
+    check(server::classify_feed_path("/feed/feed.json") == "json", "JSON feed");
+    check(!server::classify_feed_path("/article/1").has_value(), "Non-feed path");
+
+    // Referrer classification
+    auto r_direct = server::classify_referrer("", "blog.example.com");
+    check(r_direct.channel == server::TrafficChannel::Direct && r_direct.domain == "direct", "Empty referer -> direct");
+    auto r_self = server::classify_referrer("https://www.blog.example.com/archive?page=2", "blog.example.com");
+    check(r_self.channel == server::TrafficChannel::Direct && r_self.domain == "direct", "Same-origin referer -> direct");
+    auto r_search = server::classify_referrer("https://www.google.com/search?q=fsusblog", "blog.example.com");
+    check(r_search.channel == server::TrafficChannel::Search && r_search.domain == "google.com", "Google -> search, strips path/query/www");
+    auto r_ext = server::classify_referrer("https://github.com/Ozwasyd/FsusBlogV3/issues/1", "blog.example.com");
+    check(r_ext.channel == server::TrafficChannel::Referral && r_ext.domain == "github.com", "GitHub -> referral domain only");
+
+    // UA classification
+    auto u_chrome = server::classify_user_agent("Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 Chrome/131.0.0.0 Safari/537.36");
+    check(!u_chrome.is_bot && u_chrome.device == server::TrafficDevice::Desktop && u_chrome.browser == server::TrafficBrowser::Chrome, "Desktop Chrome");
+    auto u_iphone = server::classify_user_agent("Mozilla/5.0 (iPhone; CPU iPhone OS 18_0 like Mac OS X) AppleWebKit/605.1.15 Version/18.0 Mobile/15E148 Safari/604.1");
+    check(!u_iphone.is_bot && u_iphone.device == server::TrafficDevice::Mobile && u_iphone.browser == server::TrafficBrowser::Safari, "Mobile Safari");
+    auto u_bot = server::classify_user_agent("Mozilla/5.0 (compatible; Googlebot/2.1; +http://www.google.com/bot.html)");
+    check(u_bot.is_bot && u_bot.browser == server::TrafficBrowser::Bot, "Googlebot classified as bot");
+    auto u_feed = server::classify_user_agent("NetNewsWire (RSS Reader; https://netnewswire.com/)");
+    check(u_feed.is_bot && u_feed.browser == server::TrafficBrowser::FeedReader, "NetNewsWire classified as feed reader");
+}
+
+void test_aggregator_and_admin_exclusion_tracker() {
+    server::SiteTrafficAggregator agg;
+    const std::size_t sh_idx = agg.register_region("CN-SH");
+
+    // Same visitor visits / (SSR) then /article/1 (SPA) -> 2 PV, 1 UV, 1 referrer
+    server::TrafficObservation entry{};
+    entry.region_idx = sh_idx;
+    entry.path = "/";
+    entry.domain = "github.com";
+    entry.remote_ip = "192.0.2.9";
+    entry.channel = server::TrafficChannel::Referral;
+    entry.device = server::TrafficDevice::Desktop;
+    entry.browser = server::TrafficBrowser::Chrome;
+    entry.is_bot = false;
+    entry.record_referrer = true;
+    agg.record_observation_at(entry, 20000, 480005);
+
+    server::TrafficObservation spa = entry;
+    spa.path = "/article/1";
+    spa.domain = "";
+    spa.record_referrer = false;
+    agg.record_observation_at(spa, 20000, 480005);
+
+    server::DrainedTrafficBatch batch;
+    require(agg.drain_all_pending(batch), "Batch drained non-empty");
+    require(batch.daily_summaries.size() == 1, "Single human daily summary");
+    check(batch.daily_summaries[0].views == 2, "2 total PV across entry + SPA");
+    check(batch.daily_summaries[0].hll.estimate() == 1, "1 deduplicated UV for same visitor");
+    check(batch.paths.size() == 2, "Both / and /article/1 paths recorded");
+    require(batch.referrers.size() == 1, "Only entry referrer recorded (no SPA double-count)");
+    check(batch.referrers[0].domain == "github.com" && batch.referrers[0].views == 1, "github.com count = 1");
+
+    // Admin session digest wait-free RCU tracker
+    server::AdminSessionDigestTracker tracker;
+    server::AdminSessionDigestTracker::Digest d1{};
+    d1[0] = 0xAA;
+    server::AdminSessionDigestTracker::Digest d2{};
+    d2[0] = 0xBB;
+    check(!tracker.contains(d1), "Empty tracker contains nothing");
+    tracker.mark_active(d1);
+    tracker.mark_active(d2);
+    check(tracker.contains(d1) && tracker.contains(d2), "Marked admin digests found");
+    tracker.evict(d1);
+    check(!tracker.contains(d1) && tracker.contains(d2), "Evicted digest removed immediately");
+    tracker.replace_all({d1});
+    check(tracker.contains(d1) && !tracker.contains(d2), "replace_all swaps active set atomically");
+}
+
+const fsus::test::Registrar reg_hll{"traffic", "hll4096_accuracy_and_merge", fsus::test::Tier::Fast, test_hll4096_accuracy_and_merge};
+const fsus::test::Registrar reg_v6{"traffic", "ipv6_cidr_and_region_matcher", fsus::test::Tier::Fast, test_ipv6_cidr_and_region_matcher};
+const fsus::test::Registrar reg_cls{"traffic", "path_referrer_ua_classifiers", fsus::test::Tier::Fast, test_path_referrer_ua_classifiers};
+const fsus::test::Registrar reg_agg{"traffic", "aggregator_and_admin_exclusion", fsus::test::Tier::Fast, test_aggregator_and_admin_exclusion_tracker};
+
+} // namespace
