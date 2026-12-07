@@ -12,7 +12,11 @@ struct PgQueryScheduler::Impl {
 
     struct PollerWaker {
         sys::EventPoller* poller = nullptr;
-        void operator()() const noexcept { poller->wake(); }
+        std::atomic<bool>* cancel_pending = nullptr;
+        void operator()() const noexcept {
+            if (cancel_pending) cancel_pending->store(true, std::memory_order_seq_cst);
+            poller->wake();
+        }
     };
 
     // Fixed-capacity cache-line-aligned slot pool (eliminates per-submit heap allocs & MPSC nodes!)
@@ -35,6 +39,7 @@ struct PgQueryScheduler::Impl {
     alignas(kCacheLine) std::atomic<std::uint64_t> state_{0};
     alignas(kCacheLine) std::array<std::atomic<std::uint64_t>, 2> free_mask_{};
     alignas(kCacheLine) std::array<std::atomic<std::uint64_t>, 2> ready_mask_{};
+    alignas(kCacheLine) std::atomic<bool> cancel_pending_{false};
     std::vector<Slot> slots;
 
     // Everything below is confined to the readiness thread.
@@ -52,6 +57,7 @@ struct PgQueryScheduler::Impl {
         free_mask_[1].store(m1, std::memory_order_relaxed);
         ready_mask_[0].store(0, std::memory_order_relaxed);
         ready_mask_[1].store(0, std::memory_order_relaxed);
+        poller.enable_wait_elision();
         worker = std::jthread([this](std::stop_token stop) { run(stop); });
     }
 
@@ -183,6 +189,14 @@ struct PgQueryScheduler::Impl {
                             timeout_ms = timeout_ms < 0 ? wait : std::min(timeout_ms, wait);
                         }
                     }
+                    poller.enter_wait_check();
+                    const bool has_new = (ready_mask_[0].load(std::memory_order_seq_cst) |
+                                          ready_mask_[1].load(std::memory_order_seq_cst)) != 0ULL;
+                    const bool has_cancel = cancel_pending_.exchange(false, std::memory_order_seq_cst);
+                    if (stop.stop_requested() || has_new || has_cancel) {
+                        poller.cancel_wait();
+                        continue;
+                    }
                     const auto count = poller.wait(events, timeout_ms);
                     if (stop.stop_requested()) break;
                     for (const auto& event : std::span(events).first(count)) {
@@ -192,6 +206,13 @@ struct PgQueryScheduler::Impl {
                         }
                     }
                 } else {
+                    poller.enter_wait_check();
+                    const bool has_new = (ready_mask_[0].load(std::memory_order_seq_cst) |
+                                          ready_mask_[1].load(std::memory_order_seq_cst)) != 0ULL;
+                    if (stop.stop_requested() || has_new) {
+                        poller.cancel_wait();
+                        continue;
+                    }
                     (void)poller.wait(events, -1);
                 }
             }
@@ -252,7 +273,7 @@ bool PgQueryScheduler::submit(PgPool::Lease lease, std::string_view sql, std::sp
         lease->start_query(sql, params, std::move(row), deadline, binary_results);
         sl.fd = lease->query_socket();
         sl.lease.emplace(std::move(lease));
-        sl.wake_on_cancel.emplace(cancel, Impl::PollerWaker{&impl_->poller});
+        sl.wake_on_cancel.emplace(cancel, Impl::PollerWaker{&impl_->poller, &impl_->cancel_pending_});
     } catch (...) {
         sl.wake_on_cancel.reset();
         if (sl.lease) {

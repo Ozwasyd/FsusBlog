@@ -1274,34 +1274,63 @@ void map_v1_waf_challenge_audit_endpoints(http::Router& router, ServerRuntimeCon
             "tipSha384", to_lower_hex(expected_prev)));
     }, {RatePolicy::Query, true});
 
-    add_admin_route<pg::DbClass::Mutation>(router, runtime, Method::Post, "/api/binary/author/audit/checkpoint", [&runtime](pg::PgConnection& conn_db, const AuthenticatedActor&, const http::Request&) {
-        std::int64_t cp_id = 0, seq_to = 0;
+    router.add(Method::Post, "/api/binary/author/audit/checkpoint", [&runtime](const http::Request& req) {
+        std::int64_t cp_id = 0, seq_to = 0, prev_to = 0;
+        std::vector<std::uint8_t> tip_b;
         std::string tip_hex;
-        runtime.lease.run_protected_on(conn_db, [&](pg::PgConnection& db) {
-            auto tip = db.query("SELECT seq, entry_sha384 FROM public.v1_audit_log ORDER BY seq DESC LIMIT 1");
-            if (tip.empty()) throw BusinessError(Rejection::Conflict, "No audit entries to checkpoint.");
-            seq_to = tip[0][0].as_i64();
-            auto tip_b = tip[0][1].as_bytes();
-            tip_hex = to_lower_hex(tip_b);
-            auto prev_to = db.scalar("SELECT COALESCE(MAX(seq_to), 0) FROM public.v1_audit_checkpoint")->as_i64(0);
-            std::string sig_hex;
-            std::string kid;
-            const std::string cp_msg = std::format("fsus:audit-checkpoint:v3|{}|{}|{}", prev_to, seq_to, tip_hex);
-            if (auto signer = runtime.get_pq_signer(); signer && signer->ready()) {
-                // Bank-grade ML-DSA-65 signature with mandatory verify-after-sign fault injection guard
-                auto pq_sig = signer->sign_ml_dsa_65(as_bytes(cp_msg), as_bytes("fsus:audit-checkpoint:v3"), true);
-                sig_hex = to_lower_hex(pq_sig);
-                kid = std::string(signer->key_id());
-            } else {
-                sig_hex = to_lower_hex(crypto::hmac_sha384(runtime.audit_hmac_key(), as_bytes(cp_msg)));
-                kid = "hmac-sha384-v3";
-            }
-            cp_id = db.scalar_args("INSERT INTO public.v1_audit_checkpoint (seq_from, seq_to, tip_sha384, signature_hex, key_id) "
-                "VALUES ($1, $2, $3, $4, $5) RETURNING id",
-                prev_to, seq_to, tip_b, sig_hex, kid)->as_i64();
-        });
-        return json::obj("checkpointId", cp_id, "seqTo", seq_to, "tipSha384", tip_hex);
-    }, RatePolicy::Command);
+        // Phase 1: Authenticate & read current audit tip + previous checkpoint watermark (release conn BEFORE ML-DSA-65 signing!).
+        {
+            auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
+            (void)runtime.require_admin(conn.get(), req, false);
+            bool has_tip = false;
+            const std::array<pg::PgPipelineItem, 2> rpipe = {{
+                {"SELECT seq, entry_sha384 FROM public.v1_audit_log ORDER BY seq DESC LIMIT 1", {},
+                 [&](const pg::PgRowView& rv) {
+                     if (rv.size() >= 2) {
+                         has_tip = true;
+                         seq_to = rv.as_i64(0);
+                         tip_b = rv.as_bytes(1);
+                     }
+                 }, false},
+                {"SELECT COALESCE(MAX(seq_to), 0) FROM public.v1_audit_checkpoint", {},
+                 [&](const pg::PgRowView& rv) {
+                     if (rv.size() > 0 && !rv.is_null(0)) prev_to = rv.as_i64(0);
+                 }, false},
+            }};
+            conn.get().execute_pipeline_discard(rpipe);
+            if (!has_tip) throw BusinessError(Rejection::Conflict, "No audit entries to checkpoint.");
+        } // DB connection returned to pool BEFORE ML-DSA-65 sign + verify-after-sign!
+
+        // Phase 2: Sign checkpoint outside DB connection/tx!
+        tip_hex = to_lower_hex(tip_b);
+        std::string sig_hex;
+        std::string kid;
+        const std::string cp_msg = std::format("fsus:audit-checkpoint:v3|{}|{}|{}", prev_to, seq_to, tip_hex);
+        if (auto signer = runtime.get_pq_signer(); signer && signer->ready()) {
+            // Bank-grade ML-DSA-65 signature with mandatory verify-after-sign fault injection guard
+            auto pq_sig = signer->sign_ml_dsa_65(as_bytes(cp_msg), as_bytes("fsus:audit-checkpoint:v3"), true);
+            sig_hex = to_lower_hex(pq_sig);
+            kid = std::string(signer->key_id());
+        } else {
+            sig_hex = to_lower_hex(crypto::hmac_sha384(runtime.audit_hmac_key(), as_bytes(cp_msg)));
+            kid = "hmac-sha384-v3";
+        }
+
+        // Phase 3: Ultra-short 1-RTT fused protected insert!
+        auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
+        const std::array<pg::PgParam, 5> cp_p = {
+            pg::PgParam::i64(prev_to),
+            pg::PgParam::i64(seq_to),
+            pg::PgParam::bytea_view(tip_b),
+            pg::PgParam::text_view(sig_hex),
+            pg::PgParam::text_view(kid),
+        };
+        cp_id = runtime.lease.run_protected_returning_i64_on(conn.get(),
+            "INSERT INTO public.v1_audit_checkpoint (seq_from, seq_to, tip_sha384, signature_hex, key_id) "
+            "VALUES ($1, $2, $3, $4, $5) RETURNING id",
+            cp_p);
+        return aeds_json_resp(json::obj("checkpointId", cp_id, "seqTo", seq_to, "tipSha384", tip_hex));
+    }, {RatePolicy::Command, true});
 }
 
 } // namespace fsus::server

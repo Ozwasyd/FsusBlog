@@ -227,12 +227,16 @@ struct VaultWatcherState {
     std::atomic<std::int64_t> synced_count{0};
 };
 
-struct NavSnapshotCache {
-    std::shared_mutex mu;
-    std::atomic<std::uint64_t> pin_epoch{1};
+struct NavSnapshotEntry {
     std::int64_t cached_gen = -1;
     std::uint64_t cached_pin_epoch = 0;
     std::shared_ptr<const std::vector<std::uint8_t>> frame;
+};
+
+struct NavSnapshotCache {
+    std::mutex writer_mu; // Writer-only; reactor fast-path reads via WaitFreeStripedRcu!
+    std::atomic<std::uint64_t> pin_epoch{1};
+    WaitFreeStripedRcu<NavSnapshotEntry, 32, 16> rcu;
 };
 
 NavSnapshotCache& nav_snapshot_cache() {
@@ -441,6 +445,8 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
             auto caps = parse_pg_text_array(rows[0][3].as_str());
             std::string cfg = rows[0][4].as_str();
             if (rows[0][6].as_bool()) throw BusinessError(Rejection::Forbidden, "Plugin is quarantined.");
+            // Release DB connection BEFORE running Lua/JS sandbox VM (up to 100ms timeout)!
+            { auto release_conn = std::move(conn); }
             std::string hook = std::string(doc.str_or("hook", "markdown.render.before"));
             if (!lua::is_valid_plugin_hook(hook)) throw BusinessError(Rejection::Invalid, "Unknown hook.");
             std::string payload = doc.find("payload") ? json::stringify(*doc.find("payload")) : "{}";
@@ -467,7 +473,8 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
             }
 
             if (!ok) {
-                runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
+                auto err_conn = runtime.pool.acquire(pg::DbClass::Mutation);
+                runtime.lease.run_protected_on(err_conn.get(), [&](pg::PgConnection& db) {
                     db.execute(
                         "UPDATE public.v1_plugin SET error_count = error_count + 1, "
                         "quarantined = (error_count + 1 >= 5), status = CASE WHEN error_count + 1 >= 5 THEN 'quarantined' ELSE status END "
@@ -877,8 +884,11 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
     }, {RatePolicy::Query, true});
 
     router.add(Method::Post, "/api/binary/author/articles/import", [&runtime](const http::Request& req) {
-        auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
-        auto admin = runtime.require_admin(conn.get(), req, false);
+        Uuid admin_uuid{};
+        {
+            auto auth_conn = runtime.pool.acquire(pg::DbClass::AuthSession);
+            admin_uuid = runtime.require_admin(auth_conn.get(), req, false).uuid;
+        } // Release DB connection BEFORE up-to-32MiB ZIP decompression & Markdown frontmatter parsing!
         std::vector<std::int32_t> created_ids;
         bool need_refresh = false;
 
@@ -896,8 +906,9 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
                 parsed_batch.push_back(std::move(pm));
             }
             if (!parsed_batch.empty()) {
+                auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
                 runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-                    created_ids = insert_imported_articles_batch(db, admin.uuid, parsed_batch);
+                    created_ids = insert_imported_articles_batch(db, admin_uuid, parsed_batch);
                 });
             }
         } else {
@@ -916,12 +927,12 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
                 if (!pub) pub = pm.publish;
             }
             if (title.empty()) throw BusinessError(Rejection::Invalid, "Missing article title.");
+            auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
             runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-                created_ids.push_back(insert_imported_article(db, admin.uuid, title, body, summary, cat_id, pub));
+                created_ids.push_back(insert_imported_article(db, admin_uuid, title, body, summary, cat_id, pub));
                 if (pub) need_refresh = true;
             });
         }
-        { auto release_conn = std::move(conn); }
         if (need_refresh) (void)runtime.publications.refresh_coalesced(runtime.pool);
         json::Array ids;
         for (auto id : created_ids) ids.emplace_back(static_cast<std::int64_t>(id));
@@ -1029,18 +1040,21 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
     // Prepublish Check & Live Markdown Preview
     router.add(Method::Post, "/api/binary/author/prepublish-check", [&runtime](const http::Request& req) {
         auto doc = decode_json_or_aeds_body(req);
-        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        (void)runtime.require_admin(conn.get(), req, false);
         std::string title = std::string(doc.str_or("title"));
         std::string body = std::string(doc.str_or("body"));
         std::string summary = std::string(doc.str_or("summary"));
+        ContentScreeningDecision scr{};
+        {
+            auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
+            (void)runtime.require_admin(conn.get(), req, false);
+            scr = screen_comment_content(runtime, conn.get(), 0, "GLOBAL", title + "\n" + body, false);
+        } // Release DB connection BEFORE CPU-heavy markdown analysis!
         json::Array issues;
         if (title.empty()) issues.emplace_back("Title is empty.");
         if (body.size() < 20) issues.emplace_back("Body is shorter than 20 bytes.");
         if (summary.size() > 512) issues.emplace_back("Summary exceeds 512 characters.");
         auto feats = markdown::analyze_markdown(body, true);
         if (feats.headings.empty()) issues.emplace_back("No headings detected (recommended for ToC).");
-        auto scr = screen_comment_content(runtime, conn.get(), 0, "GLOBAL", title + "\n" + body, false);
         if (scr.blocked) issues.emplace_back("Content matched sensitive/blocked dictionary terms.");
         return aeds_json_resp(json::obj(
             "passed", issues.empty(),
@@ -1053,8 +1067,10 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
 
     router.add(Method::Post, "/api/binary/author/preview", [&runtime](const http::Request& req) {
         auto doc = decode_json_or_aeds_body(req);
-        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        (void)runtime.require_admin(conn.get(), req, false);
+        {
+            auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
+            (void)runtime.require_admin(conn.get(), req, false);
+        } // Release DB connection BEFORE CPU-heavy markdown analysis & HTML rendering!
         std::string md = doc.find("markdown") ? std::string(doc.find("markdown")->as_str())
             : (std::string(doc.str_or("body")));
         auto feats = markdown::analyze_markdown(md, true);
@@ -1111,20 +1127,29 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
     }, {RatePolicy::Command, true});
 
     router.add(Method::Get, "/api/public/navigation-snapshot.aeds", [&runtime](const http::Request& req) {
-        auto snap = runtime.publications.current();
-        const std::int64_t cur_gen = snap ? snap->generation : std::int64_t{0};
+        auto snap_guard = runtime.publications.current_guard();
+        const std::int64_t cur_gen = snap_guard ? snap_guard.get()->generation : std::int64_t{0};
         auto& ncache = nav_snapshot_cache();
         const std::uint64_t cur_pe = ncache.pin_epoch.load(std::memory_order_acquire);
-        {
-            std::shared_lock rlk(ncache.mu);
-            if (ncache.frame && ncache.cached_gen == cur_gen && ncache.cached_pin_epoch == cur_pe) {
-                auto r = http::Response::aeds_shared(ncache.frame, *ncache.frame);
+        if (auto ng = ncache.rcu.read_guard(); ng && ng.get()->frame &&
+            ng.get()->cached_gen == cur_gen && ng.get()->cached_pin_epoch == cur_pe) {
+            if (req.on_reactor_thread) {
+                http::Response r;
+                r.status = 200;
+                r.set_content_type("application/octet-stream");
+                r.shared_body = *ng.get()->frame;
+                r.rcu_pin = ng.detach_pin();
                 r.set_no_store();
                 return r;
             }
+            auto r = http::Response::aeds_shared(ng.get()->frame, *ng.get()->frame);
+            r.set_no_store();
+            return r;
         }
         if (req.on_reactor_thread) return http::Response::defer_to_work_pool(http::WorkerLane::General);
 
+        auto snap = runtime.publications.current();
+        const std::int64_t build_gen = snap ? snap->generation : std::int64_t{0};
         json::Array cats, tags, recent;
         if (snap) {
             for (const auto& c : snap->categories) {
@@ -1148,7 +1173,7 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
             for (const auto& r : pins.rows) pinned.emplace_back(static_cast<std::int64_t>(r[0].as_i32()));
         } catch (...) {}
         const std::string body_str = json::stringify(json::obj(
-            "generation", cur_gen,
+            "generation", build_gen,
             "categories", std::move(cats),
             "tags", std::move(tags),
             "pinnedArticleIds", std::move(pinned),
@@ -1156,11 +1181,9 @@ void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRunti
         auto encoded = std::make_shared<std::vector<std::uint8_t>>(
             wire::Aeds::encode(wire::FrameType::EmptySuccess, as_bytes(body_str)));
         {
-            std::unique_lock wlk(ncache.mu);
+            std::lock_guard wlk(ncache.writer_mu);
             if (ncache.pin_epoch.load(std::memory_order_acquire) == cur_pe) {
-                ncache.cached_gen = cur_gen;
-                ncache.cached_pin_epoch = cur_pe;
-                ncache.frame = encoded;
+                ncache.rcu.store(std::make_shared<NavSnapshotEntry>(NavSnapshotEntry{build_gen, cur_pe, encoded}));
             }
         }
         auto r = http::Response::aeds_shared(encoded, *encoded);

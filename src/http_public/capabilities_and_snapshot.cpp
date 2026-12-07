@@ -1062,8 +1062,7 @@ using ArticleSfcNeighbors = std::array<std::optional<ArticleSfcNeighbor>, 2>;
 
     auto frames = std::make_shared<std::vector<PrecompressedBlob>>(wire::limits::PublicArticleHotMaxSize + 1);
     auto etags = std::make_shared<std::vector<std::string>>(wire::limits::PublicArticleHotMaxSize + 1);
-    auto encode_one = [&](std::size_t sz, std::size_t take) {
-        auto frame = contracts::encode_article_hot_frame_ptrs(snap->generation, ranked_ptrs.first(take));
+    auto finalize_one = [&](std::size_t sz, std::vector<std::uint8_t> frame) {
         auto dig = crypto::Sha384::hash(frame);
         std::string etag;
         etag.reserve(98);
@@ -1075,7 +1074,7 @@ using ArticleSfcNeighbors = std::array<std::optional<ArticleSfcNeighbor>, 2>;
     };
 
     if (max_sz == 0) {
-        encode_one(1, 0);
+        finalize_one(1, contracts::encode_article_hot_frame_ptrs(snap->generation, ranked_ptrs.first(0)));
         for (std::size_t sz = 2; sz <= wire::limits::PublicArticleHotMaxSize; ++sz) {
             (*frames)[sz] = (*frames)[1];
             (*etags)[sz] = (*etags)[1];
@@ -1091,9 +1090,11 @@ using ArticleSfcNeighbors = std::array<std::optional<ArticleSfcNeighbor>, 2>;
     }
     const std::size_t to_build = max_sz - safe_reuse;
     if (to_build > 0) {
+        std::vector<std::vector<std::uint8_t>> raw_frames(to_build);
+        contracts::encode_article_hot_frames_range(
+            snap->generation, ranked_ptrs, safe_reuse + 1, max_sz, raw_frames);
         sys::run_bounded_cpu_batch(to_build, worker_limit, [&](std::size_t idx) {
-            const std::size_t sz = safe_reuse + 1 + idx;
-            encode_one(sz, sz);
+            finalize_one(safe_reuse + 1 + idx, std::move(raw_frames[idx]));
         });
     }
     for (std::size_t sz = max_sz + 1; sz <= wire::limits::PublicArticleHotMaxSize; ++sz) {
@@ -2508,19 +2509,6 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
             }
             if (auto rit = rights_by_article.find(rec.id); rit != rights_by_article.end()) {
                 rec.rights = std::move(rit->second);
-            }
-            if (row_i < 20) {
-                if (prev_snap) {
-                    if (auto pit = prev_snap->article_index_by_id.find(rec.id);
-                        pit != prev_snap->article_index_by_id.end() &&
-                        prev_snap->articles[pit->second].revision == rec.revision &&
-                        !prev_snap->articles[pit->second].body_html.empty()) {
-                        rec.body_html = prev_snap->articles[pit->second].body_html;
-                    }
-                }
-                if (rec.body_html.empty()) {
-                    rec.body_html = markdown::render_safe_html(rec.body_markdown(), {.group_article_paragraphs = true});
-                }
             }
             if (!has_tag_edges) article_index.emplace(rec.id, pos_idx);
             if (auto media = input.media_by_article.find(rec.id); media != input.media_by_article.end()) {

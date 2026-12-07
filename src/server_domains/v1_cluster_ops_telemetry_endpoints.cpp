@@ -55,6 +55,17 @@ struct ClusterTelemetryState {
     std::atomic<std::uint64_t> otlp_exports_ok{0};
     std::atomic<std::uint64_t> otlp_exports_err{0};
     std::atomic<std::uint64_t> rum_ingested{0};
+    // Short-TTL Wait-Free RCU caches for aggregate stats & regions (immediately invalidated on RUM commit!)
+    std::atomic<std::uint64_t> stats_epoch{1};
+    struct CachedStatsFrame {
+        std::int64_t checked_ns = 0;
+        std::int64_t snap_gen = -1;
+        std::uint64_t epoch = 0;
+        std::shared_ptr<const std::vector<std::uint8_t>> frame;
+    };
+    WaitFreeStripedRcu<CachedStatsFrame, 16, 8> public_stats_rcu;
+    WaitFreeStripedRcu<CachedStatsFrame, 16, 8> regions_stats_rcu;
+    std::mutex stats_writer_mu;
     std::string active_node_id;
     mutable std::mutex release_mu;
     std::string active_release = "v3-main";
@@ -616,18 +627,31 @@ void map_v1_cluster_ops_telemetry_endpoints(http::Router& router, ServerRuntimeC
                         uas.push_back(b->ua);
                         regions.push_back(b->region);
                     }
-                    runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-                        auto res = db.query_args(
-                            "INSERT INTO public.v1_rum_beacon (route, lcp_ms, inp_ms, cls_x1000, ttfb_ms, ua_family, region) "
-                            "SELECT route, NULLIF(lcp, '')::double precision, NULLIF(inp, '')::double precision, "
-                            "       NULLIF(cls, '')::integer, NULLIF(ttfb, '')::double precision, ua, reg "
-                            "FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[]) "
-                            "     WITH ORDINALITY AS u(route, lcp, inp, cls, ttfb, ua, reg, ord) "
-                            "ORDER BY ord RETURNING id",
-                            routes, lcps, inps, clss, ttfbs, uas, regions);
-                        ids.reserve(res.row_count());
-                        for (const auto& r : res.rows) ids.push_back(r[0].as_i64());
-                    });
+                    // 1-RTT fused protected pipeline (BEGIN + lock + lease guard + unnest INSERT RETURNING id + COMMIT)!
+                    ids.reserve(batch.size());
+                    const std::array<pg::PgParam, 7> batch_p = {
+                        pg::PgParam::text_array(routes),
+                        pg::PgParam::text_array(lcps),
+                        pg::PgParam::text_array(inps),
+                        pg::PgParam::text_array(clss),
+                        pg::PgParam::text_array(ttfbs),
+                        pg::PgParam::text_array(uas),
+                        pg::PgParam::text_array(regions),
+                    };
+                    const std::array<pg::PgPipelineItem, 1> pipe = {{
+                        {"INSERT INTO public.v1_rum_beacon (route, lcp_ms, inp_ms, cls_x1000, ttfb_ms, ua_family, region) "
+                         "SELECT route, NULLIF(lcp, '')::double precision, NULLIF(inp, '')::double precision, "
+                         "       NULLIF(cls, '')::integer, NULLIF(ttfb, '')::double precision, ua, reg "
+                         "FROM unnest($1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[]) "
+                         "     WITH ORDINALITY AS u(route, lcp, inp, cls, ttfb, ua, reg, ord) "
+                         "ORDER BY ord RETURNING id",
+                         batch_p,
+                         [&ids](const pg::PgRowView& rv) {
+                             if (rv.size() > 0 && !rv.is_null(0)) ids.push_back(rv.as_i64(0));
+                         },
+                         false},
+                    }};
+                    runtime.lease.run_protected_pipeline_on(conn.get(), pipe);
                 }
             } catch (...) {
                 batch_err = std::current_exception();
@@ -674,11 +698,23 @@ void map_v1_cluster_ops_telemetry_endpoints(http::Router& router, ServerRuntimeC
 
         const std::int64_t bid = rum_committer->submit(runtime, std::move(pending));
         ct_state().rum_ingested.fetch_add(1, std::memory_order_relaxed);
+        ct_state().stats_epoch.fetch_add(1, std::memory_order_release);
         return aeds_json_resp(json::obj("accepted", true, "beaconId", bid));
     }, {RatePolicy::Command});
 
     router.add(Method::Get, "/api/binary/stats", [&runtime](const http::Request& /*req*/) {
         auto snap = runtime.publications.current();
+        const std::int64_t sgen = snap ? snap->generation : std::int64_t{0};
+        auto& st = ct_state();
+        const std::int64_t now_ns = monotonic_ns();
+        const std::uint64_t cur_ep = st.stats_epoch.load(std::memory_order_acquire);
+        constexpr std::int64_t kStatsTtlNs = 1'000'000'000LL; // 1s short-TTL RCU cache
+        if (auto g = st.public_stats_rcu.read_guard(); g && g.get()->frame &&
+            g.get()->snap_gen == sgen && g.get()->epoch == cur_ep && (now_ns - g.get()->checked_ns) < kStatsTtlNs) {
+            auto r = http::Response::aeds_shared(g.get()->frame, *g.get()->frame);
+            r.set_no_store();
+            return r;
+        }
         const auto [total_reads, total_comments] = [&] {
             auto conn = runtime.pool.acquire(pg::DbClass::PublicRead);
             const auto totals = conn->query(
@@ -686,13 +722,25 @@ void map_v1_cluster_ops_telemetry_endpoints(http::Router& router, ServerRuntimeC
                 "       (SELECT COUNT(*) FROM public.comment WHERE moderation_status = 1 AND NOT deleted)");
             return std::pair{totals[0][0].as_i64(), totals[0][1].as_i64()};
         }();
-        return aeds_json_resp(json::obj(
+        std::string payload = json::stringify(json::obj(
             "publishedArticles", static_cast<std::int64_t>(snap ? snap->articles.size() : 0),
             "categories", static_cast<std::int64_t>(snap ? snap->categories.size() : 0),
             "tags", static_cast<std::int64_t>(snap ? snap->tags.size() : 0),
             "totalReads", total_reads,
             "approvedComments", total_comments,
-            "snapshotGeneration", snap ? snap->generation : std::int64_t{0}));
+            "snapshotGeneration", sgen));
+        auto encoded = std::make_shared<std::vector<std::uint8_t>>(
+            wire::Aeds::encode(wire::FrameType::EmptySuccess, as_bytes(payload)));
+        {
+            std::lock_guard lk(st.stats_writer_mu);
+            if (st.stats_epoch.load(std::memory_order_acquire) == cur_ep) {
+                st.public_stats_rcu.store(std::make_shared<ClusterTelemetryState::CachedStatsFrame>(
+                    ClusterTelemetryState::CachedStatsFrame{now_ns, sgen, cur_ep, encoded}));
+            }
+        }
+        auto r = http::Response::aeds_shared(encoded, *encoded);
+        r.set_no_store();
+        return r;
     }, {RatePolicy::Query});
 
     router.add(Method::Get, "/api/binary/stats/recent-comments", [&runtime](const http::Request& /*req*/) {
@@ -721,6 +769,16 @@ void map_v1_cluster_ops_telemetry_endpoints(http::Router& router, ServerRuntimeC
     }, {RatePolicy::Query});
 
     router.add(Method::Get, "/api/binary/stats/regions", [&runtime](const http::Request& /*req*/) {
+        auto& st = ct_state();
+        const std::int64_t now_ns = monotonic_ns();
+        const std::uint64_t cur_ep = st.stats_epoch.load(std::memory_order_acquire);
+        constexpr std::int64_t kRegionsTtlNs = 2'000'000'000LL; // 2s short-TTL RCU cache (busted immediately on RUM commit!)
+        if (auto g = st.regions_stats_rcu.read_guard(); g && g.get()->frame &&
+            g.get()->epoch == cur_ep && (now_ns - g.get()->checked_ns) < kRegionsTtlNs) {
+            auto r = http::Response::aeds_shared(g.get()->frame, *g.get()->frame);
+            r.set_no_store();
+            return r;
+        }
         auto rows = [&] {
             auto conn = runtime.pool.acquire(pg::DbClass::PublicRead);
             return conn->query(
@@ -734,7 +792,19 @@ void map_v1_cluster_ops_telemetry_endpoints(http::Router& router, ServerRuntimeC
         for (const auto& r : rows.rows) {
             arr.emplace_back(json::obj("region", r[0].as_str(), "hits", r[1].as_i64()));
         }
-        return aeds_json_resp(json::obj("regions", std::move(arr)));
+        std::string payload = json::stringify(json::obj("regions", std::move(arr)));
+        auto encoded = std::make_shared<std::vector<std::uint8_t>>(
+            wire::Aeds::encode(wire::FrameType::EmptySuccess, as_bytes(payload)));
+        {
+            std::lock_guard lk(st.stats_writer_mu);
+            if (st.stats_epoch.load(std::memory_order_acquire) == cur_ep) {
+                st.regions_stats_rcu.store(std::make_shared<ClusterTelemetryState::CachedStatsFrame>(
+                    ClusterTelemetryState::CachedStatsFrame{now_ns, 0, cur_ep, encoded}));
+            }
+        }
+        auto r = http::Response::aeds_shared(encoded, *encoded);
+        r.set_no_store();
+        return r;
     }, {RatePolicy::Query});
 
     add_admin_route(router, runtime, Method::Get, "/api/binary/author/analytics", [&runtime](pg::PgConnection& db, const AuthenticatedActor&, const http::Request&) {

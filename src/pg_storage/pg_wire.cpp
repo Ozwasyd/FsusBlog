@@ -1176,6 +1176,9 @@ struct PgConnection::Impl {
         std::string new_stmt_name;
         CachedStmt* cached = nullptr;
         const std::string* cached_key_ptr = nullptr;
+        const char* l0_sql_ptr = nullptr;
+        std::size_t l0_sql_len = 0;
+        std::size_t l0_param_count = 0;
         bool need_parse = false;
         bool need_describe = false;
         bool need_update_cols = false;
@@ -1188,6 +1191,9 @@ struct PgConnection::Impl {
             if (!new_stmt_name.empty()) new_stmt_name.clear();
             cached = nullptr;
             cached_key_ptr = nullptr;
+            l0_sql_ptr = nullptr;
+            l0_sql_len = 0;
+            l0_param_count = 0;
             need_parse = false;
             need_describe = false;
             need_update_cols = false;
@@ -1208,6 +1214,9 @@ struct PgConnection::Impl {
         const std::string* cached_key_ptr = nullptr;
         std::string cache_key;
         std::string new_stmt_name;
+        const char* l0_sql_ptr = nullptr;
+        std::size_t l0_sql_len = 0;
+        std::size_t l0_param_count = 0;
         bool need_parse = false;
         bool need_update_cols = false;
         bool parse_succeeded = false;
@@ -1224,6 +1233,9 @@ struct PgConnection::Impl {
             cached_key_ptr = nullptr;
             cache_key.clear();
             new_stmt_name.clear();
+            l0_sql_ptr = nullptr;
+            l0_sql_len = 0;
+            l0_param_count = 0;
             need_parse = false;
             need_update_cols = false;
             parse_succeeded = false;
@@ -2364,6 +2376,9 @@ void PgConnection::start_query(std::string_view sql, std::span<const PgParam> pa
             format_stmt_name(++impl_->next_stmt_seq, state.new_stmt_name);
             stmt_name_sv = state.new_stmt_name;
             state.cache_key.assign(impl_->reusable_key_buf);
+            state.l0_sql_ptr = sql.data();
+            state.l0_sql_len = sql.size();
+            state.l0_param_count = params.size();
         }
     }
     state.need_parse = need_parse;
@@ -2585,7 +2600,9 @@ PgConnection::QueryStep PgConnection::advance_query_nothrow(std::exception_ptr& 
                 if (state.described_ok) {
                     Impl::populate_cached_cols(cs, std::move(state.columns));
                 }
-                conn.store_prepared_stmt(std::move(state.cache_key), std::move(cs));
+                conn.store_prepared_stmt(
+                    std::move(state.cache_key), std::move(cs),
+                    state.l0_sql_ptr, state.l0_sql_len, state.l0_param_count);
             } else if (state.need_update_cols && state.described_ok && state.cached_stmt != nullptr) {
                 Impl::populate_cached_cols(*state.cached_stmt, std::move(state.columns));
             }
@@ -2748,6 +2765,9 @@ void PgConnection::execute_pipeline_impl(std::span<const PgPipelineItem> items, 
                 pl.need_describe = !skip_describe;
                 if (impl_->tx_status != 'E') {
                     pl.cache_key.assign(key_sv);
+                    pl.l0_sql_ptr = sql.data();
+                    pl.l0_sql_len = sql.size();
+                    pl.l0_param_count = params.size();
                     format_stmt_name(++impl_->next_stmt_seq, pl.new_stmt_name);
                     stmt_name_sv = pl.new_stmt_name;
                     batch_new_stmts.emplace_back(std::string_view(pl.cache_key), i);
@@ -2877,7 +2897,9 @@ void PgConnection::execute_pipeline_impl(std::span<const PgPipelineItem> items, 
                 if (pl.described_ok) {
                     Impl::populate_cached_cols(cs, std::move(pl.cols_owned));
                 }
-                impl_->store_prepared_stmt(std::move(pl.cache_key), std::move(cs));
+                impl_->store_prepared_stmt(
+                    std::move(pl.cache_key), std::move(cs),
+                    pl.l0_sql_ptr, pl.l0_sql_len, pl.l0_param_count);
             } else if (pl.need_update_cols && pl.described_ok && pl.cached != nullptr) {
                 Impl::populate_cached_cols(*pl.cached, std::move(pl.cols_owned));
             }
@@ -3228,23 +3250,27 @@ thread_local std::uint32_t g_tls_pg_slot_hint = 0;
 } // namespace
 
 bool PgPool::has_fast_idle() const noexcept {
-    for (std::size_t i = 0; i < fast_cap_; ++i) {
-        if (fast_slots_[i].state.load(std::memory_order_seq_cst) == kSlotIdle) return true;
-    }
-    return false;
+    return fast_idle_mask_.load(std::memory_order_seq_cst) != 0ULL;
 }
 
 std::unique_ptr<PgConnection> PgPool::try_pop_fast_idle() noexcept {
-    // Per-slot cache-line atomic state with TLS affinity hint eliminates global bitmask CAS ping-pong!
-    const std::size_t cap = fast_cap_;
-    const std::size_t start = static_cast<std::size_t>(g_tls_pg_slot_hint) % cap;
-    for (std::size_t k = 0; k < cap; ++k) {
-        const std::size_t idx = (start + k < cap) ? (start + k) : (start + k - cap);
+    // O(1) bitmask countr_zero with TLS affinity rotation eliminates 64-slot cacheline scans.
+    std::uint64_t mask = fast_idle_mask_.load(std::memory_order_acquire);
+    if (mask == 0ULL) return nullptr;
+    const unsigned rot = static_cast<unsigned>(g_tls_pg_slot_hint & 63u);
+    std::uint64_t rmask = std::rotr(mask, rot);
+    while (rmask != 0ULL) {
+        const unsigned bit = static_cast<unsigned>(std::countr_zero(rmask));
+        rmask &= rmask - 1ULL;
+        const std::size_t idx = (static_cast<std::size_t>(bit) + rot) & 63u;
+        if (idx >= fast_cap_) continue;
         FastSlot& sl = fast_slots_[idx];
         if (sl.state.load(std::memory_order_relaxed) != kSlotIdle) continue;
         std::uint8_t exp = kSlotIdle;
         if (sl.state.compare_exchange_strong(exp, kSlotClaimed, std::memory_order_acquire, std::memory_order_relaxed)) {
             auto conn = std::move(sl.conn);
+            // Clear bit WHILE holding kSlotClaimed so no ABA race with a subsequent pusher is possible!
+            fast_idle_mask_.fetch_and(~(1ULL << idx), std::memory_order_release);
             sl.state.store(kSlotEmpty, std::memory_order_release);
             g_tls_pg_slot_hint = static_cast<std::uint32_t>(idx);
             return conn;
@@ -3254,16 +3280,24 @@ std::unique_ptr<PgConnection> PgPool::try_pop_fast_idle() noexcept {
 }
 
 bool PgPool::try_push_fast_idle(std::unique_ptr<PgConnection>& conn) noexcept {
-    const std::size_t cap = fast_cap_;
-    const std::size_t start = static_cast<std::size_t>(g_tls_pg_slot_hint) % cap;
-    for (std::size_t k = 0; k < cap; ++k) {
-        const std::size_t idx = (start + k < cap) ? (start + k) : (start + k - cap);
+    const std::uint64_t valid_mask = (fast_cap_ >= 64) ? ~0ULL : ((1ULL << fast_cap_) - 1ULL);
+    const std::uint64_t free_bits = (~fast_idle_mask_.load(std::memory_order_relaxed)) & valid_mask;
+    if (free_bits == 0ULL) return false;
+    const unsigned rot = static_cast<unsigned>(g_tls_pg_slot_hint & 63u);
+    std::uint64_t rmask = std::rotr(free_bits, rot);
+    while (rmask != 0ULL) {
+        const unsigned bit = static_cast<unsigned>(std::countr_zero(rmask));
+        rmask &= rmask - 1ULL;
+        const std::size_t idx = (static_cast<std::size_t>(bit) + rot) & 63u;
+        if (idx >= fast_cap_) continue;
         FastSlot& sl = fast_slots_[idx];
         if (sl.state.load(std::memory_order_relaxed) != kSlotEmpty) continue;
         std::uint8_t exp = kSlotEmpty;
         if (sl.state.compare_exchange_strong(exp, kSlotClaimed, std::memory_order_acquire, std::memory_order_relaxed)) {
             sl.conn = std::move(conn);
-            sl.state.store(kSlotIdle, std::memory_order_release);
+            // Set bit WHILE holding kSlotClaimed before exposing kSlotIdle (strict ABA-free ordering!).
+            fast_idle_mask_.fetch_or(1ULL << idx, std::memory_order_release);
+            sl.state.store(kSlotIdle, std::memory_order_seq_cst);
             g_tls_pg_slot_hint = static_cast<std::uint32_t>(idx);
             return true;
         }
@@ -3289,6 +3323,7 @@ PgPool::~PgPool() {
     async_cv_.notify_one();
     if (async_worker_.joinable()) async_worker_.join();
     std::lock_guard lk(mu_);
+    fast_idle_mask_.store(0ULL, std::memory_order_relaxed);
     for (std::size_t i = 0; i < fast_cap_; ++i) {
         fast_slots_[i].conn.reset();
         fast_slots_[i].state.store(kSlotEmpty, std::memory_order_relaxed);
@@ -3326,20 +3361,24 @@ void PgPool::prewarm(std::size_t count) {
         std::lock_guard lk(mu_);
         if (failed > 0 && active_total_ >= failed) active_total_ -= failed;
         for (auto& c : overflow) idle_.push_back(std::move(c));
-        if (waiters_ > 0 && any_created) cv_.notify_all();
+        if (any_created) {
+            for (std::size_t c = 0; c < 4; ++c) {
+                if (class_sync_waiters_[c] > 0) class_cv_[c].notify_all();
+            }
+        }
         if (!async_queue_.empty() && any_created) async_cv_.notify_one();
     }
 }
 
 void PgPool::notify_sync_waiters_locked() noexcept {
-    if (waiters_ == 0) return;
-    const bool any_capped =
-        class_active_[0].value.load(std::memory_order_relaxed) >= class_caps_[0] ||
-        class_active_[1].value.load(std::memory_order_relaxed) >= class_caps_[1] ||
-        class_active_[2].value.load(std::memory_order_relaxed) >= class_caps_[2] ||
-        class_active_[3].value.load(std::memory_order_relaxed) >= class_caps_[3];
-    if (any_capped) cv_.notify_all();
-    else cv_.notify_one();
+    // Targeted per-DbClass priority wakeup: eliminates thundering-herd cv_.notify_all() under class saturation!
+    for (std::size_t c = 0; c < 4; ++c) {
+        if (class_sync_waiters_[c] > 0 &&
+            class_active_[c].value.load(std::memory_order_relaxed) < class_caps_[c]) {
+            class_cv_[c].notify_one();
+            return;
+        }
+    }
 }
 
 PgPool::Lease PgPool::acquire(DbClass cls) {
@@ -3402,22 +3441,22 @@ PgPool::Lease PgPool::acquire(DbClass cls, std::chrono::milliseconds timeout) {
             if (!slot_available()) {
                 if (!counted_wait) {
                     queued_ns = monotonic_ns();
-                    ++waiters_;
+                    ++class_sync_waiters_[ci];
                     total_waiters_.fetch_add(1, std::memory_order_seq_cst);
                     slot_waiters_[ci].value.fetch_add(1, std::memory_order_relaxed);
                     counted_wait = true;
                 }
                 bool ready = false;
                 if (timeout.count() > 0) {
-                    ready = cv_.wait_until(lk, deadline, slot_available);
+                    ready = class_cv_[ci].wait_until(lk, deadline, slot_available);
                 } else {
-                    cv_.wait(lk, slot_available);
+                    class_cv_[ci].wait(lk, slot_available);
                     ready = true;
                 }
                 if (!ready) {
                     slot_waiters_[ci].value.fetch_sub(1, std::memory_order_relaxed);
                     total_waiters_.fetch_sub(1, std::memory_order_seq_cst);
-                    --waiters_;
+                    --class_sync_waiters_[ci];
                     throw PgError("PostgreSQL connection pool acquire timed out.");
                 }
             }
@@ -3431,7 +3470,7 @@ PgPool::Lease PgPool::acquire(DbClass cls, std::chrono::milliseconds timeout) {
                     if (counted_wait) {
                         slot_waiters_[ci].value.fetch_sub(1, std::memory_order_relaxed);
                         total_waiters_.fetch_sub(1, std::memory_order_seq_cst);
-                        --waiters_;
+                        --class_sync_waiters_[ci];
                         slot_wait_rings_[ci].record(monotonic_ns() - queued_ns);
                     }
                     conn = std::move(c);
@@ -3448,14 +3487,15 @@ PgPool::Lease PgPool::acquire(DbClass cls, std::chrono::milliseconds timeout) {
                 if (counted_wait) {
                     slot_waiters_[ci].value.fetch_sub(1, std::memory_order_relaxed);
                     total_waiters_.fetch_sub(1, std::memory_order_seq_cst);
-                    --waiters_;
+                    --class_sync_waiters_[ci];
                     slot_wait_rings_[ci].record(monotonic_ns() - queued_ns);
                 }
                 break;
             }
 
-            // A concurrent fast-path caller took the last idle slot before our pop; retry cleanly
+            // A concurrent fast-path caller took (or is finishing publishing) the last idle slot; retry cleanly
             class_active_[ci].value.fetch_sub(1, std::memory_order_seq_cst);
+            if (has_fast_idle()) std::this_thread::yield();
         }
     }
     dead.clear();

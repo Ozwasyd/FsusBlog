@@ -301,57 +301,60 @@ int cmd_admin_identity(std::span<const std::string_view> rest) {
     auto db = connect_from_env();
     pg::PgTransaction tx(db);
 
-    auto retire_sessions = [&](const Uuid& pid) {
-        std::array<pg::PgParam, 1> dp = {pg::PgParam::uuid(pid)};
-        db.execute(
+    auto append_retire_sessions = [](std::vector<pg::PgPipelineItem>& pipe, std::span<const pg::PgParam> dp) {
+        pipe.push_back({
             "WITH retired AS (DELETE FROM public.user_session WHERE user_id = $1 RETURNING user_id, sign_in_id) "
             "UPDATE public.admin_sign_in si "
             "SET ended_at = LEAST(si.expires_at, GREATEST(si.started_at, date_trunc('milliseconds', pg_catalog.clock_timestamp()))) "
             "FROM retired WHERE retired.sign_in_id IS NOT NULL "
             "  AND si.principal_id = retired.user_id AND si.id = retired.sign_in_id AND si.ended_at IS NULL",
-            dp);
-        db.execute(
+            dp, {}, true});
+        pipe.push_back({
             "UPDATE public.admin_sign_in SET ended_at = LEAST(expires_at, GREATEST(started_at, date_trunc('milliseconds', pg_catalog.clock_timestamp()))) "
             "WHERE principal_id = $1 AND ended_at IS NULL",
-            dp);
+            dp, {}, true});
     };
 
     if (sub == "bootstrap") {
         auto existing = db.query_args("SELECT id, generation FROM public.blog_user WHERE name = $1 FOR UPDATE", handle);
         Uuid pid{};
         std::int64_t next_gen = 1;
+        auto [tok, dig] = crypto::generate_token_43_sha384();
+        const std::int64_t exp_ms = unix_ms_now() + 10 * 60 * 1000LL;
+        std::vector<pg::PgPipelineItem> pipe;
+        pipe.reserve(16);
+        std::array<pg::PgParam, 1> dp{};
+        std::array<pg::PgParam, 2> ins_user_p{};
+        std::array<pg::PgParam, 2> upd_user_p{};
+        std::array<pg::PgParam, 3> ticket_p{};
+
         if (existing.empty()) {
             pid = crypto::make_uuid_v4();
-            db.execute_args("INSERT INTO public.blog_user (id, name, role, enabled, generation) "
-                "VALUES ($1, $2, 'admin', true, 1)",
-                pid, handle);
+            dp = {pg::PgParam::uuid(pid)};
+            ins_user_p = {pg::PgParam::uuid(pid), pg::PgParam::text_view(handle)};
+            pipe.push_back({"INSERT INTO public.blog_user (id, name, role, enabled, generation) VALUES ($1, $2, 'admin', true, 1)", ins_user_p, {}, true});
         } else {
             pid = existing[0][0].as_uuid();
             next_gen = existing[0][1].as_i64() + 1;
-            db.execute_args("UPDATE public.blog_user SET role = 'admin', enabled = true, generation = $1, "
-                "generation_changed_at = pg_catalog.clock_timestamp() WHERE id = $2",
-                next_gen, pid);
-            retire_sessions(pid);
-            std::array<pg::PgParam, 1> dp = {pg::PgParam::uuid(pid)};
-            db.execute("DELETE FROM public.login_ticket WHERE user_id = $1", dp);
-            db.execute("DELETE FROM public.passkey_challenge WHERE user_id = $1", dp);
-            db.execute("DELETE FROM public.mfa_setup WHERE user_id = $1", dp);
-            db.execute("DELETE FROM public.mfa_flow WHERE user_id = $1", dp);
-            db.execute("DELETE FROM public.site_recovery_flow WHERE user_id = $1", dp);
-            db.execute("DELETE FROM public.site_recovery_rebind WHERE user_id = $1", dp);
-            db.execute("DELETE FROM public.site_recovery_key WHERE user_id = $1", dp);
-            db.execute("DELETE FROM public.passkey_credential WHERE user_id = $1", dp);
-            db.execute("DELETE FROM public.passkey_device_pq_enroll WHERE user_id = $1", dp);
-            db.execute("DELETE FROM public.passkey_device_pq_key WHERE user_id = $1", dp);
+            dp = {pg::PgParam::uuid(pid)};
+            upd_user_p = {pg::PgParam::i64(next_gen), pg::PgParam::uuid(pid)};
+            pipe.push_back({"UPDATE public.blog_user SET role = 'admin', enabled = true, generation = $1, generation_changed_at = pg_catalog.clock_timestamp() WHERE id = $2", upd_user_p, {}, true});
+            append_retire_sessions(pipe, dp);
+            pipe.push_back({"DELETE FROM public.login_ticket WHERE user_id = $1", dp, {}, true});
+            pipe.push_back({"DELETE FROM public.passkey_challenge WHERE user_id = $1", dp, {}, true});
+            pipe.push_back({"DELETE FROM public.mfa_setup WHERE user_id = $1", dp, {}, true});
+            pipe.push_back({"DELETE FROM public.mfa_flow WHERE user_id = $1", dp, {}, true});
+            pipe.push_back({"DELETE FROM public.site_recovery_flow WHERE user_id = $1", dp, {}, true});
+            pipe.push_back({"DELETE FROM public.site_recovery_rebind WHERE user_id = $1", dp, {}, true});
+            pipe.push_back({"DELETE FROM public.site_recovery_key WHERE user_id = $1", dp, {}, true});
+            pipe.push_back({"DELETE FROM public.passkey_credential WHERE user_id = $1", dp, {}, true});
+            pipe.push_back({"DELETE FROM public.passkey_device_pq_enroll WHERE user_id = $1", dp, {}, true});
+            pipe.push_back({"DELETE FROM public.passkey_device_pq_key WHERE user_id = $1", dp, {}, true});
         }
-
-        auto [tok, dig] = crypto::generate_token_43_sha384();
-        const std::int64_t exp_ms = unix_ms_now() + 10 * 60 * 1000LL;
-        db.execute_args("INSERT INTO public.login_ticket (digest, user_id, expires_at) VALUES ($1, $2, $3)",
-            dig, pid, pg::PgTimestamptz{exp_ms});
-        db.execute_args("INSERT INTO public.admin_identity_audit (principal_id, action, happened_at, actor) "
-            "VALUES ($1, 'bootstrap', pg_catalog.clock_timestamp(), 'fsusblog-cli')",
-            pid);
+        ticket_p = {pg::PgParam::bytea_view(dig), pg::PgParam::uuid(pid), pg::PgParam::timestamptz_ms(exp_ms)};
+        pipe.push_back({"INSERT INTO public.login_ticket (digest, user_id, expires_at) VALUES ($1, $2, $3)", ticket_p, {}, true});
+        pipe.push_back({"INSERT INTO public.admin_identity_audit (principal_id, action, happened_at, actor) VALUES ($1, 'bootstrap', pg_catalog.clock_timestamp(), 'fsusblog-cli')", dp, {}, true});
+        db.execute_pipeline_discard(pipe);
         tx.commit();
 
         std::cout << json::stringify(json::obj(
@@ -372,18 +375,18 @@ int cmd_admin_identity(std::span<const std::string_view> rest) {
         if (rows.empty()) throw std::runtime_error("Enabled non-administrator account not found.");
         Uuid pid = rows[0][0].as_uuid();
         std::int64_t next_gen = rows[0][1].as_i64() + 1;
-        db.execute_args(
-            "UPDATE public.blog_user SET role = 'admin', generation = $1, generation_changed_at = pg_catalog.clock_timestamp() WHERE id = $2",
-            next_gen, pid);
-        retire_sessions(pid);
-        std::array<pg::PgParam, 1> dp = {pg::PgParam::uuid(pid)};
-        db.execute("DELETE FROM public.login_ticket WHERE user_id = $1", dp);
-        db.execute("DELETE FROM public.passkey_challenge WHERE user_id = $1", dp);
-        db.execute("DELETE FROM public.mfa_setup WHERE user_id = $1", dp);
-        db.execute("DELETE FROM public.mfa_flow WHERE user_id = $1", dp);
-        db.execute_args("INSERT INTO public.admin_identity_audit (principal_id, action, happened_at, actor) "
-            "VALUES ($1, 'promote', pg_catalog.clock_timestamp(), 'fsusblog-cli')",
-            pid);
+        const std::array<pg::PgParam, 1> dp = {pg::PgParam::uuid(pid)};
+        const std::array<pg::PgParam, 2> upd_p = {pg::PgParam::i64(next_gen), pg::PgParam::uuid(pid)};
+        std::vector<pg::PgPipelineItem> pipe;
+        pipe.reserve(8);
+        pipe.push_back({"UPDATE public.blog_user SET role = 'admin', generation = $1, generation_changed_at = pg_catalog.clock_timestamp() WHERE id = $2", upd_p, {}, true});
+        append_retire_sessions(pipe, dp);
+        pipe.push_back({"DELETE FROM public.login_ticket WHERE user_id = $1", dp, {}, true});
+        pipe.push_back({"DELETE FROM public.passkey_challenge WHERE user_id = $1", dp, {}, true});
+        pipe.push_back({"DELETE FROM public.mfa_setup WHERE user_id = $1", dp, {}, true});
+        pipe.push_back({"DELETE FROM public.mfa_flow WHERE user_id = $1", dp, {}, true});
+        pipe.push_back({"INSERT INTO public.admin_identity_audit (principal_id, action, happened_at, actor) VALUES ($1, 'promote', pg_catalog.clock_timestamp(), 'fsusblog-cli')", dp, {}, true});
+        db.execute_pipeline_discard(pipe);
         tx.commit();
 
         std::cout << json::stringify(json::obj(
@@ -404,36 +407,42 @@ int cmd_admin_identity(std::span<const std::string_view> rest) {
         std::int64_t next_gen = rows[0][1].as_i64() + 1;
         const std::string next_role = (sub == "demote") ? "user" : "admin";
         const bool next_enabled = (sub != "disable");
-        db.execute_args(
-            "UPDATE public.blog_user SET role = $1, enabled = $2, generation = $3, generation_changed_at = pg_catalog.clock_timestamp() WHERE id = $4",
-            next_role, next_enabled, next_gen, pid);
-        retire_sessions(pid);
-        std::array<pg::PgParam, 1> dp = {pg::PgParam::uuid(pid)};
-        db.execute("DELETE FROM public.login_ticket WHERE user_id = $1", dp);
-        db.execute("DELETE FROM public.passkey_challenge WHERE user_id = $1", dp);
-        db.execute("DELETE FROM public.mfa_setup WHERE user_id = $1", dp);
-        db.execute("DELETE FROM public.mfa_flow WHERE user_id = $1", dp);
-        db.execute("DELETE FROM public.site_recovery_flow WHERE user_id = $1", dp);
+        const std::array<pg::PgParam, 1> dp = {pg::PgParam::uuid(pid)};
+        const std::array<pg::PgParam, 4> upd_p = {
+            pg::PgParam::text_view(next_role), pg::PgParam::boolean(next_enabled),
+            pg::PgParam::i64(next_gen), pg::PgParam::uuid(pid),
+        };
+        const std::array<pg::PgParam, 2> aud_p = {pg::PgParam::uuid(pid), pg::PgParam::text_view(sub)};
+        std::vector<pg::PgPipelineItem> pipe;
+        pipe.reserve(18);
+        pipe.push_back({"UPDATE public.blog_user SET role = $1, enabled = $2, generation = $3, generation_changed_at = pg_catalog.clock_timestamp() WHERE id = $4", upd_p, {}, true});
+        append_retire_sessions(pipe, dp);
+        pipe.push_back({"DELETE FROM public.login_ticket WHERE user_id = $1", dp, {}, true});
+        pipe.push_back({"DELETE FROM public.passkey_challenge WHERE user_id = $1", dp, {}, true});
+        pipe.push_back({"DELETE FROM public.mfa_setup WHERE user_id = $1", dp, {}, true});
+        pipe.push_back({"DELETE FROM public.mfa_flow WHERE user_id = $1", dp, {}, true});
+        pipe.push_back({"DELETE FROM public.site_recovery_flow WHERE user_id = $1", dp, {}, true});
         if (sub == "rotate-passkey" || sub == "disable") {
-            db.execute("DELETE FROM public.site_recovery_rebind WHERE user_id = $1", dp);
-            db.execute("DELETE FROM public.site_recovery_key WHERE user_id = $1", dp);
-            db.execute("DELETE FROM public.passkey_credential WHERE user_id = $1", dp);
-            db.execute("DELETE FROM public.passkey_device_pq_enroll WHERE user_id = $1", dp);
-            db.execute("DELETE FROM public.passkey_device_pq_key WHERE user_id = $1", dp);
+            pipe.push_back({"DELETE FROM public.site_recovery_rebind WHERE user_id = $1", dp, {}, true});
+            pipe.push_back({"DELETE FROM public.site_recovery_key WHERE user_id = $1", dp, {}, true});
+            pipe.push_back({"DELETE FROM public.passkey_credential WHERE user_id = $1", dp, {}, true});
+            pipe.push_back({"DELETE FROM public.passkey_device_pq_enroll WHERE user_id = $1", dp, {}, true});
+            pipe.push_back({"DELETE FROM public.passkey_device_pq_key WHERE user_id = $1", dp, {}, true});
         }
         if (sub == "disable") {
-            db.execute("DELETE FROM public.mfa_recovery_code WHERE user_id = $1", dp);
-            db.execute("DELETE FROM public.mfa_totp WHERE user_id = $1", dp);
+            pipe.push_back({"DELETE FROM public.mfa_recovery_code WHERE user_id = $1", dp, {}, true});
+            pipe.push_back({"DELETE FROM public.mfa_totp WHERE user_id = $1", dp, {}, true});
         }
-        db.execute_args("INSERT INTO public.admin_identity_audit (principal_id, action, happened_at, actor) "
-            "VALUES ($1, $2, pg_catalog.clock_timestamp(), 'fsusblog-cli')",
-            pid, sub);
+        pipe.push_back({"INSERT INTO public.admin_identity_audit (principal_id, action, happened_at, actor) VALUES ($1, $2, pg_catalog.clock_timestamp(), 'fsusblog-cli')", aud_p, {}, true});
 
         if (sub == "rotate-passkey") {
             auto [tok, dig] = crypto::generate_token_43_sha384();
             const std::int64_t exp_ms = unix_ms_now() + 10 * 60 * 1000LL;
-            db.execute_args("INSERT INTO public.login_ticket (digest, user_id, expires_at) VALUES ($1, $2, $3)",
-                dig, pid, pg::PgTimestamptz{exp_ms});
+            const std::array<pg::PgParam, 3> ticket_p = {
+                pg::PgParam::bytea_view(dig), pg::PgParam::uuid(pid), pg::PgParam::timestamptz_ms(exp_ms),
+            };
+            pipe.push_back({"INSERT INTO public.login_ticket (digest, user_id, expires_at) VALUES ($1, $2, $3)", ticket_p, {}, true});
+            db.execute_pipeline_discard(pipe);
             tx.commit();
             std::cout << json::stringify(json::obj(
                 "principalId", pid.to_string(),
@@ -445,6 +454,7 @@ int cmd_admin_identity(std::span<const std::string_view> rest) {
                 "expiresAtUtc", format_iso8601_utc(exp_ms))) << "\n";
             return 0;
         }
+        db.execute_pipeline_discard(pipe);
         tx.commit();
         std::cout << json::stringify(json::obj(
             "principalId", pid.to_string(),

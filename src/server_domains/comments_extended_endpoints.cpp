@@ -51,25 +51,31 @@ void deliver_approved_reply_notice(
 
     std::string subj = std::format("New reply on: {}", rows[0][3].as_str().substr(0, 120));
     std::string body = std::format("{} replied to your comment:\n\n{}", rows[0][1].as_str(), rows[0][2].as_str());
-    auto conv_id = db.scalar_args("INSERT INTO public.inbox_conversation (account_id, subject, status, is_system, last_message_at) "
-        "VALUES ($1, $2, 2, true, pg_catalog.clock_timestamp()) RETURNING id",
-        recipient, subj)->as_i64();
-    auto msg_id = db.scalar_args("INSERT INTO public.inbox_message (conversation_id, sender, is_internal, body, sent_at) "
-        "VALUES ($1, 2, false, $2, pg_catalog.clock_timestamp()) RETURNING id",
-        conv_id, body)->as_i64();
-    db.execute_args("UPDATE public.inbox_conversation SET last_message_id = $1 WHERE id = $2", msg_id, conv_id);
-
-    db.execute_args("INSERT INTO public.comment_reply_notice "
-        "(article_id, reply_id, recipient_id, conversation_id, message_id, moderation_version, delivered_at) "
-        "VALUES ($1, $2, $3, $4, $5, $6, pg_catalog.clock_timestamp()) ON CONFLICT DO NOTHING",
-        article_id, reply_id, recipient, conv_id, msg_id, moderation_version);
-
-    auto seq = db.scalar_args("INSERT INTO public.inbox_delivery (account_id, last_sequence) VALUES ($1, 1) "
-        "ON CONFLICT (account_id) DO UPDATE SET last_sequence = public.inbox_delivery.last_sequence + 1 RETURNING last_sequence",
-        recipient)->as_i64();
-    db.execute_args("INSERT INTO public.inbox_event (account_id, sequence, kind, conversation_id, message_id, occurred_at) VALUES ($1, $2, $3, $4, $5, pg_catalog.clock_timestamp())",
-        recipient, seq, static_cast<std::int16_t>(12), conv_id, msg_id);
-    db.execute_args("SELECT pg_catalog.pg_notify('fsus_v2_inbox', $1)", recipient.to_string());
+    // Collapse 7 sequential inbox/notice/notify RTTs into 1 single atomic multi-CTE query!
+    db.execute_args(
+        "WITH conv AS ("
+        "  INSERT INTO public.inbox_conversation (account_id, subject, status, is_system, last_message_at) "
+        "  VALUES ($1, $2, 2, true, pg_catalog.clock_timestamp()) RETURNING id"
+        "), msg AS ("
+        "  INSERT INTO public.inbox_message (conversation_id, sender, is_internal, body, sent_at) "
+        "  SELECT conv.id, 2, false, $3, pg_catalog.clock_timestamp() FROM conv RETURNING conversation_id, id"
+        "), upd AS ("
+        "  UPDATE public.inbox_conversation c SET last_message_id = msg.id FROM msg WHERE c.id = msg.conversation_id"
+        "), notice AS ("
+        "  INSERT INTO public.comment_reply_notice "
+        "    (article_id, reply_id, recipient_id, conversation_id, message_id, moderation_version, delivered_at) "
+        "  SELECT $4, $5, $1, msg.conversation_id, msg.id, $6, pg_catalog.clock_timestamp() FROM msg "
+        "  ON CONFLICT DO NOTHING"
+        "), deliv AS ("
+        "  INSERT INTO public.inbox_delivery (account_id, last_sequence) VALUES ($1, 1) "
+        "  ON CONFLICT (account_id) DO UPDATE SET last_sequence = public.inbox_delivery.last_sequence + 1 "
+        "  RETURNING last_sequence"
+        "), ev AS ("
+        "  INSERT INTO public.inbox_event (account_id, sequence, kind, conversation_id, message_id, occurred_at) "
+        "  SELECT $1, deliv.last_sequence, 12::smallint, msg.conversation_id, msg.id, pg_catalog.clock_timestamp() "
+        "  FROM msg CROSS JOIN deliv"
+        ") SELECT pg_catalog.pg_notify('fsus_v2_inbox', $7)",
+        recipient, subj, body, article_id, reply_id, moderation_version, recipient.to_string());
     runtime.inbox_hub.notify_reader(recipient, wire::Aeds::empty_success_frame_view());
 }
 

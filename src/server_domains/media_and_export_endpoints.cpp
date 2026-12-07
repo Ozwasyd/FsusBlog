@@ -1258,6 +1258,8 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
             *asset_id, admin.uuid);
         if (rows.empty()) return http::Response::text("Not found.", 404);
         const std::string_view media_ct = image::content_type_for(static_cast<image::MediaFormat>(rows[0][0].as_i16()));
+        // Return DB connection BEFORE disk stat / up to 32 MiB private media disk read!
+        { auto release_conn = std::move(conn); }
         std::vector<std::uint8_t> body;
         if (req.method == Method::Head) {
             // Stat without reading up to 32 MiB from disk just to discard it on HEAD!

@@ -161,34 +161,37 @@ private:
         return data_.data() + off;
     }
 
-    [[nodiscard]] std::vector<std::uint8_t> assemble_payload(
-        const std::uint8_t* cell_payload, std::size_t max_cell_avail, std::uint64_t total_len) const {
+    // Zero-copy span view for non-overflow SQLite leaf cells (avoids heap vector alloc per row!).
+    [[nodiscard]] std::span<const std::uint8_t> resolve_payload_span(
+        const std::uint8_t* cell_payload,
+        std::size_t max_cell_avail,
+        std::uint64_t total_len,
+        std::vector<std::uint8_t>& overflow_scratch) const {
         const std::uint32_t U = usable_size_;
         const std::uint32_t X = U - 35;
-        const std::uint32_t M = ((U - 12) * 32 / 255) - 23;
-        std::uint32_t local_len = 0;
         if (total_len <= X) {
-            local_len = static_cast<std::uint32_t>(total_len);
-        } else {
-            std::uint32_t K = M + static_cast<std::uint32_t>((total_len - M) % (U - 4));
-            local_len = (K <= X) ? K : M;
+            if (total_len > max_cell_avail) return {};
+            return {cell_payload, static_cast<std::size_t>(total_len)};
         }
+        const std::uint32_t M = ((U - 12) * 32 / 255) - 23;
+        std::uint32_t K = M + static_cast<std::uint32_t>((total_len - M) % (U - 4));
+        std::uint32_t local_len = (K <= X) ? K : M;
         if (local_len > max_cell_avail) return {};
-        std::vector<std::uint8_t> buf;
-        buf.reserve(static_cast<std::size_t>(std::min<std::uint64_t>(total_len, 16 * 1024 * 1024)));
-        buf.insert(buf.end(), cell_payload, cell_payload + local_len);
+        overflow_scratch.clear();
+        overflow_scratch.reserve(static_cast<std::size_t>(std::min<std::uint64_t>(total_len, 16 * 1024 * 1024)));
+        overflow_scratch.insert(overflow_scratch.end(), cell_payload, cell_payload + local_len);
         if (total_len > local_len && local_len + 4 <= max_cell_avail) {
             std::uint32_t ovf_page = be32(cell_payload + local_len);
             int hops = 0;
-            while (ovf_page != 0 && buf.size() < total_len && ++hops < 4096) {
+            while (ovf_page != 0 && overflow_scratch.size() < total_len && ++hops < 4096) {
                 const auto* op = page_ptr(ovf_page);
                 if (!op) break;
                 ovf_page = be32(op);
-                std::size_t take = std::min<std::size_t>(U - 4, static_cast<std::size_t>(total_len) - buf.size());
-                buf.insert(buf.end(), op + 4, op + 4 + take);
+                std::size_t take = std::min<std::size_t>(U - 4, static_cast<std::size_t>(total_len) - overflow_scratch.size());
+                overflow_scratch.insert(overflow_scratch.end(), op + 4, op + 4 + take);
             }
         }
-        return buf;
+        return overflow_scratch;
     }
 
     [[nodiscard]] static std::vector<SqliteVal> decode_record(std::span<const std::uint8_t> rec) {
@@ -255,6 +258,7 @@ private:
             std::uint32_t right_child = be32(pg + hdr_off + 8);
             scan_page(right_child, out, depth + 1);
         } else if (ptype == 0x0D) { // Table B-Tree Leaf Page
+            std::vector<std::uint8_t> ovf_scratch;
             for (std::uint16_t i = 0; i < cell_cnt; ++i) {
                 std::uint16_t coff = be16(pg + ptr_array_off + i * 2);
                 if (coff >= page_size_) continue;
@@ -263,7 +267,7 @@ private:
                 std::size_t n2 = read_varint(pg + coff + n1, page_size_ - coff - n1, rowid);
                 if (n1 == 0 || n2 == 0) continue;
                 std::size_t pstart = coff + n1 + n2;
-                auto payload = assemble_payload(pg + pstart, page_size_ - pstart, pay_len);
+                auto payload = resolve_payload_span(pg + pstart, page_size_ - pstart, pay_len, ovf_scratch);
                 out.emplace_back(static_cast<std::int64_t>(rowid), decode_record(payload));
             }
         }
@@ -519,13 +523,13 @@ private:
             }
         }
     }
-    std::vector<std::uint8_t> read_packet() {
+    std::span<const std::uint8_t> read_packet() {
         std::array<std::uint8_t, 4> hdr{};
         read_buffered(hdr);
         std::size_t len = hdr[0] | (static_cast<std::size_t>(hdr[1]) << 8) | (static_cast<std::size_t>(hdr[2]) << 16);
-        std::vector<std::uint8_t> body(len);
-        if (len > 0) read_buffered(body);
-        return body;
+        pkt_buf_.resize(len);
+        if (len > 0) read_buffered(pkt_buf_);
+        return pkt_buf_;
     }
     void write_packet(std::span<const std::uint8_t> body, std::uint8_t seq) {
         std::array<std::uint8_t, 4> hdr = {
@@ -542,6 +546,7 @@ private:
     std::array<std::uint8_t, 65536> rx_buf_{};
     std::size_t rx_head_ = 0;
     std::size_t rx_tail_ = 0;
+    std::vector<std::uint8_t> pkt_buf_;
 };
 
 [[nodiscard]] LegacyDataset read_legacy_mysql(std::string_view url) {
@@ -727,6 +732,8 @@ int cmd_migrate_legacy_ext(std::span<const std::string_view> rest) {
             b_sums.reserve(cnt);
             b_pub_revs.reserve(cnt);
             b_pub_cnts.reserve(cnt);
+            std::vector<std::int32_t> b_cat_ids;
+            b_cat_ids.reserve(cnt);
             for (std::size_t i = 0; i < cnt; ++i) {
                 const auto& a = ds.articles[off + i];
                 b_old_ids.push_back(a.old_id);
@@ -735,95 +742,50 @@ int cmd_migrate_legacy_ext(std::span<const std::string_view> rest) {
                 b_sums.push_back(a.summary.substr(0, 512));
                 b_pub_revs.push_back(a.published ? 1 : 0);
                 b_pub_cnts.push_back(a.published ? 1 : 0);
+                auto cit = cat_map.find(a.old_category_id);
+                b_cat_ids.push_back(cit != cat_map.end() ? cit->second : 0);
             }
+            // Single 1-RTT multi-CTE batch inserts article + article_revision + category + publication + history + comment_public_write
+            // (halves article body wire traffic and batch RTTs while preserving 753ab1d publication history!).
             auto arows = db.query_args(
                 "WITH src AS ("
                 "  SELECT nextval(pg_get_serial_sequence('public.article', 'id'))::int4 AS id,"
-                "         u.ord, u.title, u.body, u.pub_rev, u.pub_cnt "
-                "  FROM unnest($2::text[], $3::text[], $4::int8[], $5::int4[]) WITH ORDINALITY AS u(title, body, pub_rev, pub_cnt, ord)"
-                "), ins AS ("
+                "         u.ord, u.title, u.body, u.sum, u.pub_rev, u.pub_cnt, u.cat_id "
+                "  FROM unnest($2::text[], $3::text[], $4::text[], $5::int8[], $6::int4[], $7::int4[]) "
+                "       WITH ORDINALITY AS u(title, body, sum, pub_rev, pub_cnt, cat_id, ord)"
+                "), ins_art AS ("
                 "  INSERT INTO public.article (id, owner_id, revision, title, body, published_revision, publication_count, deleted) "
                 "  OVERRIDING SYSTEM VALUE "
                 "  SELECT id, $1, 1, title, body, NULLIF(pub_rev, 0), pub_cnt, false FROM src RETURNING id"
+                "), ins_rev AS ("
+                "  INSERT INTO public.article_revision (article_id, revision, title, body, happened_at, author_summary) "
+                "  SELECT id, 1, title, body, $8, NULLIF(sum, '') FROM src"
+                "), ins_cat AS ("
+                "  INSERT INTO public.article_revision_category (article_id, revision, category_id) "
+                "  SELECT id, 1, cat_id FROM src WHERE cat_id > 0 ON CONFLICT DO NOTHING"
+                "), ins_pub AS ("
+                "  INSERT INTO public.article_publication (article_id, revision, publication_no, published_at) "
+                "  SELECT id, 1, 1, $8 FROM src WHERE pub_rev > 0 "
+                "  RETURNING article_id, revision, publication_no, publication_id, published_at"
+                "), ins_hist AS ("
+                "  INSERT INTO public.article_publication_history "
+                "    (article_id, event_no, revision, publication_no, publication_id, kind, reason, happened_at) "
+                "  SELECT article_id, 1, revision, publication_no, publication_id, 'publish', 'legacy-migration', published_at "
+                "  FROM ins_pub"
+                "), ins_cpw AS ("
+                "  INSERT INTO public.comment_public_write (article_id) "
+                "  SELECT id FROM src WHERE pub_rev > 0 ON CONFLICT DO NOTHING"
                 ") "
-                "SELECT src.ord, src.id FROM src JOIN ins ON ins.id = src.id ORDER BY src.ord ASC",
-                owner_id, b_titles, b_bodies, b_pub_revs, b_pub_cnts);
+                "SELECT src.ord, src.id FROM src JOIN ins_art ON ins_art.id = src.id ORDER BY src.ord ASC",
+                owner_id, b_titles, b_bodies, b_sums, b_pub_revs, b_pub_cnts, b_cat_ids, pg::PgTimestamptz{now_ms});
 
-            std::vector<std::int32_t> b_aids(cnt, 0);
-            std::vector<std::int32_t> cat_aids;
-            std::vector<std::int32_t> cat_cids;
-            std::vector<std::int32_t> pub_aids;
-            cat_aids.reserve(cnt);
-            cat_cids.reserve(cnt);
-            pub_aids.reserve(cnt);
             for (const auto& r : arows.rows) {
                 const auto idx = static_cast<std::size_t>(r[0].as_i64() - 1);
                 const std::int32_t aid = r[1].as_i32();
                 if (idx < cnt) {
-                    b_aids[idx] = aid;
                     art_map[b_old_ids[idx]] = aid;
-                    if (auto it = cat_map.find(ds.articles[off + idx].old_category_id); it != cat_map.end()) {
-                        cat_aids.push_back(aid);
-                        cat_cids.push_back(it->second);
-                    }
-                    if (ds.articles[off + idx].published) {
-                        pub_aids.push_back(aid);
-                    }
                 }
             }
-
-            std::array<pg::PgParam, 5> p_rev = {
-                pg::PgParam::i32_array(b_aids),
-                pg::PgParam::text_array(b_titles),
-                pg::PgParam::text_array(b_bodies),
-                pg::PgParam::timestamptz_ms(now_ms),
-                pg::PgParam::text_array(b_sums),
-            };
-            std::array<pg::PgParam, 2> p_cat = {
-                pg::PgParam::i32_array(cat_aids),
-                pg::PgParam::i32_array(cat_cids),
-            };
-            std::array<pg::PgParam, 2> p_pub = {
-                pg::PgParam::i32_array(pub_aids),
-                pg::PgParam::timestamptz_ms(now_ms),
-            };
-            std::array<pg::PgParam, 1> p_cpw = {
-                pg::PgParam::i32_array(pub_aids),
-            };
-            std::vector<pg::PgPipelineItem> pipe;
-            pipe.reserve(4);
-            pipe.push_back({
-                "INSERT INTO public.article_revision (article_id, revision, title, body, happened_at, author_summary) "
-                "SELECT u.aid, 1, u.title, u.body, $4, NULLIF(u.sum, '') "
-                "FROM unnest($1::int4[], $2::text[], $3::text[], $5::text[]) AS u(aid, title, body, sum)",
-                p_rev, {}, true
-            });
-            if (!cat_aids.empty()) {
-                pipe.push_back({
-                    "INSERT INTO public.article_revision_category (article_id, revision, category_id) "
-                    "SELECT u.aid, 1, u.cid FROM unnest($1::int4[], $2::int4[]) AS u(aid, cid) ON CONFLICT DO NOTHING",
-                    p_cat, {}, true
-                });
-            }
-            if (!pub_aids.empty()) {
-                pipe.push_back({
-                    "WITH ins_pub AS ("
-                    "  INSERT INTO public.article_publication (article_id, revision, publication_no, published_at) "
-                    "  SELECT aid, 1, 1, $2 FROM unnest($1::int4[]) AS aid "
-                    "  RETURNING article_id, revision, publication_no, publication_id, published_at"
-                    ") INSERT INTO public.article_publication_history "
-                    "  (article_id, event_no, revision, publication_no, publication_id, kind, reason, happened_at) "
-                    "SELECT article_id, 1, revision, publication_no, publication_id, 'publish', 'legacy-migration', published_at "
-                    "FROM ins_pub",
-                    p_pub, {}, true
-                });
-                pipe.push_back({
-                    "INSERT INTO public.comment_public_write (article_id) "
-                    "SELECT aid FROM unnest($1::int4[]) AS aid ON CONFLICT DO NOTHING",
-                    p_cpw, {}, true
-                });
-            }
-            db.execute_pipeline_discard(pipe);
             imp_arts += static_cast<std::int64_t>(cnt);
         }
 

@@ -1,6 +1,7 @@
 import std;
 import fsus.types;
 import fsus.sys;
+import fsus.contracts;
 import fsus.pg;
 import fsus.http;
 import fsus.server.context;
@@ -428,10 +429,132 @@ void test_pg_phase13_lockfree_pool_l0_cache_and_pipeline_commit() {
             "Sampled LatencyRing populates p99_lease_us for active classes");
 }
 
+void test_pg_phase52_1rtt_protected_tx_and_hot_batch() {
+    const auto cfg = fsus::test::require_pg_config();
+    pg::PgPool pool(cfg, 4);
+    pool.prewarm(2);
+
+    // 1. Verify encode_article_hot_frames_range byte-for-byte parity vs standalone encoder across sizes 1..100
+    {
+        std::vector<contracts::PublishedArticleRecord> recs(100);
+        std::vector<const contracts::PublishedArticleRecord*> ptrs(100);
+        for (std::size_t i = 0; i < 100; ++i) {
+            recs[i].id = static_cast<std::int32_t>(i + 1);
+            recs[i].views = static_cast<std::int32_t>(1000 - i * 7);
+            auto text = std::make_shared<contracts::PublishedRevisionText>();
+            text->title = std::format("Hot Article #{} — Phase 52 前缀批量编码", i + 1);
+            recs[i].revision_text = std::move(text);
+            ptrs[i] = &recs[i];
+        }
+        std::vector<std::vector<std::uint8_t>> batch_frames(100);
+        contracts::encode_article_hot_frames_range(42, ptrs, 1, 100, batch_frames);
+        for (std::size_t sz = 1; sz <= 100; ++sz) {
+            auto single = contracts::encode_article_hot_frame_ptrs(42, std::span(ptrs).first(sz));
+            require(batch_frames[sz - 1] == single, "Hot prefix batch frame must match standalone encoder byte-for-byte");
+        }
+        // Duplicate ID must be rejected
+        std::array<const contracts::PublishedArticleRecord*, 2> dup = {ptrs[0], ptrs[0]};
+        bool rejected_dup = false;
+        try { (void)contracts::encode_article_hot_frame_ptrs(42, dup); } catch (const ProtocolError&) { rejected_dup = true; }
+        require(rejected_dup, "Hot encoder rejects duplicate article IDs via O(N) stack hash set");
+    }
+
+    // 2. Verify 1-RTT InstanceLease::run_protected_pipeline_on & run_protected_returning_i64_on
+    //    (both normal commit AND fail-closed 22012 rollback when lease is stolen!)
+    {
+        auto conn = pool.acquire(pg::DbClass::Mutation);
+        conn->execute_batch_sql("CREATE TEMP TABLE IF NOT EXISTS p52_1rtt_t (id int PRIMARY KEY, v text)");
+        conn->execute_batch_sql("TRUNCATE p52_1rtt_t");
+
+        pg::InstanceLease instance(cfg);
+        require(instance.start().ok, "Acquire instance lease for Phase 52 1-RTT protected tx verification");
+
+        // Normal 1-RTT multi-item protected pipeline with SBO row callback
+        std::string observed_v;
+        std::int64_t observed_cnt = 0;
+        const std::array<pg::PgParam, 2> p1 = {pg::PgParam::i32(10), pg::PgParam::text("ok-10")};
+        const std::array<pg::PgParam, 2> p2 = {pg::PgParam::i32(11), pg::PgParam::text("ok-11")};
+        const std::array<pg::PgPipelineItem, 3> items = {{
+            {"INSERT INTO p52_1rtt_t (id, v) VALUES ($1, $2)", p1, {}, true},
+            {"INSERT INTO p52_1rtt_t (id, v) VALUES ($1, $2)", p2, {}, true},
+            {"SELECT COUNT(*)::int8, MAX(v) FROM p52_1rtt_t", {},
+             [&observed_cnt, &observed_v](const pg::PgRowView& rv) {
+                 observed_cnt = rv.as_i64(0);
+                 observed_v = rv.as_str(1);
+             }, false},
+        }};
+        instance.run_protected_pipeline_on(*conn, items);
+        require(observed_cnt == 2 && observed_v == "ok-11" && !conn->in_transaction() && conn->is_healthy(),
+                "1-RTT run_protected_pipeline_on commits atomically and invokes SBO row callbacks");
+
+        const auto ret_id = instance.run_protected_returning_i64_on(
+            *conn, "INSERT INTO p52_1rtt_t (id, v) VALUES (12, 'ret-12') RETURNING id::int8", {});
+        require(ret_id == 12 && !conn->in_transaction() && conn->is_healthy(),
+                "1-RTT run_protected_returning_i64_on returns exact i64 and commits");
+
+        // Steal the singleton lease row using a separate DB connection so this instance's epoch no longer owns it!
+        {
+            pg::PgConnection thief(cfg);
+            thief.execute(
+                "UPDATE public.instance_lease_state "
+                "SET epoch = epoch + 1, owner_pid = pg_catalog.pg_backend_pid(), "
+                "    updated_at = pg_catalog.clock_timestamp() "
+                "WHERE singleton");
+        }
+
+        // 1-RTT run_protected_pipeline_on MUST abort on SQLSTATE 22012, roll back cleanly, persist 0 rows, and latch !is_current()!
+        bool caught_pipe_unavail = false;
+        try {
+            const std::array<pg::PgParam, 2> p_bad = {pg::PgParam::i32(99), pg::PgParam::text("must-not-commit")};
+            const std::array<pg::PgPipelineItem, 1> bad_pipe = {{
+                {"INSERT INTO p52_1rtt_t (id, v) VALUES ($1, $2)", p_bad, {}, true},
+            }};
+            instance.run_protected_pipeline_on(*conn, bad_pipe);
+        } catch (const PublicUnavailableError&) {
+            caught_pipe_unavail = true;
+        }
+        require(caught_pipe_unavail && !instance.is_current() && !conn->in_transaction() && conn->is_healthy(),
+                "1-RTT run_protected_pipeline_on fails closed on stolen lease with clean rollback");
+        require(!conn->scalar("SELECT 1 FROM p52_1rtt_t WHERE id = 99").has_value(),
+                "Stolen-lease 1-RTT pipeline must commit ZERO rows");
+        instance.stop();
+
+        // Verify a second stolen-lease instance fails closed on 1-RTT run_protected_returning_i64_on too!
+        pg::InstanceLease instance2(cfg);
+        require(instance2.start().ok, "Acquire second lease for returning_i64 revocation test");
+        {
+            pg::PgConnection thief2(cfg);
+            thief2.execute(
+                "UPDATE public.instance_lease_state "
+                "SET epoch = epoch + 1, owner_pid = pg_catalog.pg_backend_pid(), "
+                "    updated_at = pg_catalog.clock_timestamp() "
+                "WHERE singleton");
+        }
+        bool caught_ret_unavail = false;
+        try {
+            (void)instance2.run_protected_returning_i64_on(
+                *conn, "INSERT INTO p52_1rtt_t (id, v) VALUES (100, 'must-not-commit') RETURNING id::int8", {});
+        } catch (const PublicUnavailableError&) {
+            caught_ret_unavail = true;
+        }
+        require(caught_ret_unavail && !instance2.is_current() && !conn->in_transaction() && conn->is_healthy(),
+                "1-RTT run_protected_returning_i64_on fails closed on stolen lease with clean rollback");
+        require(!conn->scalar("SELECT 1 FROM p52_1rtt_t WHERE id = 100").has_value(),
+                "Stolen-lease 1-RTT returning_i64 must commit ZERO rows");
+
+        instance2.stop();
+        {
+            pg::PgConnection cleanup(cfg);
+            cleanup.execute("DELETE FROM public.instance_lease_state");
+        }
+    }
+}
+
 const fsus::test::Registrar reg_pool_wait{"pg", "pool_wait_worker_contention", fsus::test::Tier::Full, test_pg_pool_wait_worker_contention};
 const fsus::test::Registrar reg_pool_async{"pg", "pool_async_wait_and_cancel", fsus::test::Tier::Full, test_pg_pool_async_wait_and_cancel};
 const fsus::test::Registrar reg_snap_lease{"pg", "snapshot_lease_release", fsus::test::Tier::Full, test_pg_snapshot_lease_release};
 const fsus::test::Registrar reg_bg_refresh{"pg", "background_refresh_coalesce", fsus::test::Tier::Full, test_pg_background_refresh_coalesce};
 const fsus::test::Registrar reg_p13_pool{"pg", "phase13_lockfree_pool_l0_cache_and_pipeline_commit", fsus::test::Tier::Full, test_pg_phase13_lockfree_pool_l0_cache_and_pipeline_commit};
+const fsus::test::Registrar reg_p52_1rtt{"pg", "phase52_1rtt_protected_tx_and_hot_batch", fsus::test::Tier::Fast, test_pg_phase52_1rtt_protected_tx_and_hot_batch};
 
 } // namespace

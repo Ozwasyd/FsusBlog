@@ -67,16 +67,18 @@ void copy_revision_metadata(pg::PgConnection& db, std::int32_t article_id, std::
 
 std::int64_t append_inbox_event(
     pg::PgConnection& db, Uuid account_id, std::int16_t kind, std::int64_t conv_id, std::int64_t msg_id) {
+    // 1-RTT atomic CTE fuses inbox_delivery upsert + inbox_event insert (saves 1 full PG RTT per inbox event!).
     auto seq_cell = db.scalar_args(
-        "INSERT INTO public.inbox_delivery (account_id, last_sequence) VALUES ($1, 1) "
-        "ON CONFLICT (account_id) DO UPDATE SET last_sequence = public.inbox_delivery.last_sequence + 1 "
-        "RETURNING last_sequence", account_id);
-    std::int64_t seq = seq_cell ? seq_cell->as_i64(1) : 1;
-    db.execute_args(
-        "INSERT INTO public.inbox_event (account_id, sequence, kind, conversation_id, message_id, occurred_at) "
-        "VALUES ($1, $2, $3, $4, $5, pg_catalog.clock_timestamp())",
-        account_id, seq, kind, conv_id, msg_id);
-    return seq;
+        "WITH d AS ("
+        "  INSERT INTO public.inbox_delivery (account_id, last_sequence) VALUES ($1, 1) "
+        "  ON CONFLICT (account_id) DO UPDATE SET last_sequence = public.inbox_delivery.last_sequence + 1 "
+        "  RETURNING last_sequence"
+        "), ev AS ("
+        "  INSERT INTO public.inbox_event (account_id, sequence, kind, conversation_id, message_id, occurred_at) "
+        "  SELECT $1, d.last_sequence, $2, $3, $4, pg_catalog.clock_timestamp() FROM d"
+        ") SELECT last_sequence FROM d",
+        account_id, kind, conv_id, msg_id);
+    return seq_cell ? seq_cell->as_i64(1) : 1;
 }
 
 http::Response aeds_json_resp(const json::Value& v, wire::FrameType ft) {
@@ -1791,8 +1793,12 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
             auto rrows = conn.get().query_args("SELECT title, body FROM public.article_revision WHERE article_id = $1 AND revision = $2",
                 id, target_rev);
             if (rrows.empty()) throw BusinessError(Rejection::NotFound, "Source revision not found.");
+            std::string r_title = rrows[0][0].as_str();
+            std::string r_body = rrows[0][1].as_str();
+            // Return DB connection BEFORE CPU-heavy Markdown->HTML export rendering!
+            { auto release_conn = std::move(conn); }
 
-            auto bytes = render_fn(rrows[0][0].as_str(), rrows[0][1].as_str(), target_rev);
+            auto bytes = render_fn(r_title, r_body, target_rev);
             auto resp = http::Response::bytes_owned(std::move(bytes), media_type, 200);
             resp.set_header("Cache-Control", "private, no-store");
             resp.set_header("Content-Disposition", std::format("attachment; filename=\"{}\"", fname));
@@ -2073,33 +2079,61 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         wire::PublicCommentSubmissionResult res{};
 
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            auto existing = db.query_args("SELECT csc.fingerprint, csc.article_id, csc.comment_id, c.moderation_status "
-                "FROM public.comment_submit_command csc "
-                "JOIN public.comment c ON c.article_id = csc.article_id AND c.id = csc.comment_id "
-                "WHERE csc.user_id = $1 AND csc.command_id = $2",
-                actor.uuid, sub.idempotency_key);
-            if (!existing.empty()) {
-                if (!crypto::fixed_time_equals(existing[0][0].as_bytes(), fp)) {
+            const bool is_admin_direct = actor.is_admin && runtime.capabilities.admin_enabled;
+            // Pipeline prelude checks (idempotency + article/write check + PoW TTL) in ONE PG v3 RTT!
+            bool found_existing = false;
+            std::vector<std::uint8_t> existing_fp;
+            std::int32_t existing_aid = 0;
+            std::int64_t existing_cid = 0;
+            std::int32_t existing_status = 0;
+            std::int32_t pow_ttl = 120;
+            std::optional<Uuid> art_owner;
+            {
+                const std::array<pg::PgParam, 2> idemp_p = {
+                    pg::PgParam::uuid(actor.uuid), pg::PgParam::uuid(sub.idempotency_key)
+                };
+                const std::array<pg::PgParam, 1> aid_p = {pg::PgParam::i32(sub.article_id)};
+                const std::array<pg::PgPipelineItem, 3> pre_pipe = {{
+                    {"SELECT csc.fingerprint, csc.article_id, csc.comment_id, c.moderation_status "
+                     "FROM public.comment_submit_command csc "
+                     "JOIN public.comment c ON c.article_id = csc.article_id AND c.id = csc.comment_id "
+                     "WHERE csc.user_id = $1 AND csc.command_id = $2",
+                     idemp_p,
+                     [&](const pg::PgRowView& rv) {
+                         if (rv.size() >= 4) {
+                             found_existing = true;
+                             existing_fp = rv.as_bytes(0);
+                             existing_aid = rv.as_i32(1);
+                             existing_cid = rv.as_i64(2);
+                             existing_status = rv.as_i32(3);
+                         }
+                     }, false},
+                    {"SELECT a.owner_id FROM public.article a "
+                     "JOIN public.comment_public_write w ON w.article_id = a.id "
+                     "WHERE a.id = $1 AND NOT a.deleted",
+                     aid_p,
+                     [&](const pg::PgRowView& rv) {
+                         if (rv.size() > 0 && !rv.is_null(0)) art_owner = rv.as_uuid(0);
+                     }, false},
+                    {"SELECT proof_seconds FROM public.root_comment_pow_policy WHERE singleton",
+                     {},
+                     [&](const pg::PgRowView& rv) {
+                         if (rv.size() > 0 && !rv.is_null(0)) pow_ttl = rv.as_i32(0);
+                     }, false},
+                }};
+                db.execute_pipeline_discard(is_admin_direct ? std::span(pre_pipe).first(2) : std::span(pre_pipe));
+            }
+            if (found_existing) {
+                if (!crypto::fixed_time_equals(existing_fp, fp)) {
                     throw BusinessError(Rejection::Conflict, "Idempotency key reused with different comment.");
                 }
-                res = wire::PublicCommentSubmissionResult{
-                    existing[0][1].as_i32(), existing[0][2].as_i64(), existing[0][3].as_i32(), true
-                };
+                res = wire::PublicCommentSubmissionResult{existing_aid, existing_cid, existing_status, true};
                 return;
             }
 
-            const bool is_admin_direct = actor.is_admin && runtime.capabilities.admin_enabled;
             if (!is_admin_direct) {
-                auto sec_cell = db.scalar("SELECT proof_seconds FROM public.root_comment_pow_policy WHERE singleton");
-                std::int32_t ttl = sec_cell ? sec_cell->as_i32(120) : 120;
-                runtime.verify_and_consume_scoped_pow( db, req, std::format("root-comment:{}", actor.uuid.to_string()), ttl);
+                runtime.verify_and_consume_scoped_pow(db, req, std::format("root-comment:{}", actor.uuid.to_string()), pow_ttl);
             }
-
-            auto art_owner = db.scalar_args(
-                "SELECT a.owner_id FROM public.article a "
-                "JOIN public.comment_public_write w ON w.article_id = a.id "
-                "WHERE a.id = $1 AND NOT a.deleted",
-                sub.article_id);
             if (!art_owner) throw BusinessError(Rejection::Forbidden, "Comments are closed for this article.");
 
             if (!is_admin_direct) {
@@ -2110,28 +2144,43 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
 
             const std::int16_t mod_status = is_admin_direct ? 1 : 0;
             const pg::PgParam badge_param = is_admin_direct
-                ? pg::PgParam::text(art_owner->as_uuid() == actor.uuid ? "author" : "admin")
+                ? pg::PgParam::text(*art_owner == actor.uuid ? "author" : "admin")
                 : pg::PgParam::null(pg::oid::Text);
 
             auto next_id_cell = db.scalar("SELECT nextval(pg_get_serial_sequence('public.comment', 'id'))");
             std::int64_t cid = next_id_cell ? next_id_cell->as_i64() : 1;
 
-            db.execute_args("INSERT INTO public.comment "
-                "(article_id, id, parent_id, root_id, parent_depth, reply_to_id, depth, moderation_status, deleted, "
-                " body, author_mode, display_name, display_language, author_badge, created_at) "
-                "VALUES ($1, $2, NULL, $2, NULL, NULL, 0, $3, false, $4, 3, $5, 'zh-CN', $6, pg_catalog.clock_timestamp())",
-                sub.article_id, cid, mod_status, sub.body, sub.display_name, badge_param);
-
-            db.execute_args("INSERT INTO public.comment_public_handle (user_id, display_name) VALUES ($1, $2) "
-                "ON CONFLICT (user_id) DO UPDATE SET display_name = EXCLUDED.display_name",
-                actor.uuid, sub.display_name);
-
-            db.execute_args("INSERT INTO public.comment_account_owner (article_id, comment_id, user_id) VALUES ($1, $2, $3)",
-                sub.article_id, cid, actor.uuid);
-
-            db.execute_args("INSERT INTO public.comment_submit_command (user_id, command_id, fingerprint, article_id, comment_id) "
-                "VALUES ($1, $2, $3, $4, $5)",
-                actor.uuid, sub.idempotency_key, fp, sub.article_id, cid);
+            // Pipeline all 4 dependent inserts in ONE strict-FIFO PG v3 RTT (saves 3 full RTTs!).
+            const std::array<pg::PgParam, 6> p_comment = {
+                pg::PgParam::i32(sub.article_id), pg::PgParam::i64(cid), pg::PgParam::i16(mod_status),
+                pg::PgParam::text_view(sub.body), pg::PgParam::text_view(sub.display_name), badge_param,
+            };
+            const std::array<pg::PgParam, 2> p_handle = {
+                pg::PgParam::uuid(actor.uuid), pg::PgParam::text_view(sub.display_name),
+            };
+            const std::array<pg::PgParam, 3> p_owner = {
+                pg::PgParam::i32(sub.article_id), pg::PgParam::i64(cid), pg::PgParam::uuid(actor.uuid),
+            };
+            const std::array<pg::PgParam, 5> p_cmd = {
+                pg::PgParam::uuid(actor.uuid), pg::PgParam::uuid(sub.idempotency_key),
+                pg::PgParam::bytea_view(fp), pg::PgParam::i32(sub.article_id), pg::PgParam::i64(cid),
+            };
+            const std::array<pg::PgPipelineItem, 4> ins_pipe = {{
+                {"INSERT INTO public.comment "
+                 "(article_id, id, parent_id, root_id, parent_depth, reply_to_id, depth, moderation_status, deleted, "
+                 " body, author_mode, display_name, display_language, author_badge, created_at) "
+                 "VALUES ($1, $2, NULL, $2, NULL, NULL, 0, $3, false, $4, 3, $5, 'zh-CN', $6, pg_catalog.clock_timestamp())",
+                 p_comment, {}, true},
+                {"INSERT INTO public.comment_public_handle (user_id, display_name) VALUES ($1, $2) "
+                 "ON CONFLICT (user_id) DO UPDATE SET display_name = EXCLUDED.display_name",
+                 p_handle, {}, true},
+                {"INSERT INTO public.comment_account_owner (article_id, comment_id, user_id) VALUES ($1, $2, $3)",
+                 p_owner, {}, true},
+                {"INSERT INTO public.comment_submit_command (user_id, command_id, fingerprint, article_id, comment_id) "
+                 "VALUES ($1, $2, $3, $4, $5)",
+                 p_cmd, {}, true},
+            }};
+            db.execute_pipeline_discard(ins_pipe);
 
             res = wire::PublicCommentSubmissionResult{sub.article_id, cid, static_cast<std::int32_t>(mod_status), false};
         });
@@ -2158,31 +2207,75 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         wire::PublicCommentSubmissionResult res{};
 
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            auto existing = db.query_args("SELECT csc.fingerprint, csc.article_id, csc.comment_id, c.moderation_status "
-                "FROM public.comment_submit_command csc "
-                "JOIN public.comment c ON c.article_id = csc.article_id AND c.id = csc.comment_id "
-                "WHERE csc.user_id = $1 AND csc.command_id = $2",
-                actor.uuid, sub.idempotency_key);
-            if (!existing.empty()) {
-                if (!crypto::fixed_time_equals(existing[0][0].as_bytes(), fp)) {
+            const bool is_admin_direct = actor.is_admin && runtime.capabilities.admin_enabled;
+            // Pipeline idempotency + article/write owner + parent lookup + child count in ONE PG v3 RTT!
+            bool found_existing = false;
+            std::vector<std::uint8_t> existing_fp;
+            std::int32_t existing_aid = 0;
+            std::int64_t existing_cid = 0;
+            std::int32_t existing_status = 0;
+            std::optional<Uuid> art_owner;
+            bool parent_found = false;
+            std::int64_t root_id = 0;
+            std::int32_t p_depth = 0;
+            std::int64_t child_cnt = 0;
+            {
+                const std::array<pg::PgParam, 2> idemp_p = {
+                    pg::PgParam::uuid(actor.uuid), pg::PgParam::uuid(sub.idempotency_key)
+                };
+                const std::array<pg::PgParam, 1> aid_p = {pg::PgParam::i32(sub.article_id)};
+                const std::array<pg::PgParam, 2> pp = {pg::PgParam::i32(sub.article_id), pg::PgParam::i64(sub.parent_id)};
+                const std::array<pg::PgPipelineItem, 4> pre_pipe = {{
+                    {"SELECT csc.fingerprint, csc.article_id, csc.comment_id, c.moderation_status "
+                     "FROM public.comment_submit_command csc "
+                     "JOIN public.comment c ON c.article_id = csc.article_id AND c.id = csc.comment_id "
+                     "WHERE csc.user_id = $1 AND csc.command_id = $2",
+                     idemp_p,
+                     [&](const pg::PgRowView& rv) {
+                         if (rv.size() >= 4) {
+                             found_existing = true;
+                             existing_fp = rv.as_bytes(0);
+                             existing_aid = rv.as_i32(1);
+                             existing_cid = rv.as_i64(2);
+                             existing_status = rv.as_i32(3);
+                         }
+                     }, false},
+                    {"SELECT a.owner_id FROM public.article a "
+                     "JOIN public.comment_public_write w ON w.article_id = a.id "
+                     "WHERE a.id = $1 AND NOT a.deleted",
+                     aid_p,
+                     [&](const pg::PgRowView& rv) {
+                         if (rv.size() > 0 && !rv.is_null(0)) art_owner = rv.as_uuid(0);
+                     }, false},
+                    {"SELECT root_id, depth FROM public.comment "
+                     "WHERE article_id = $1 AND id = $2 AND moderation_status = 1 AND NOT deleted",
+                     pp,
+                     [&](const pg::PgRowView& rv) {
+                         if (rv.size() >= 2) {
+                             parent_found = true;
+                             root_id = rv.as_i64(0);
+                             p_depth = rv.as_i32(1);
+                         }
+                     }, false},
+                    {"SELECT COUNT(*) FROM public.comment WHERE article_id = $1 AND parent_id = $2",
+                     pp,
+                     [&](const pg::PgRowView& rv) {
+                         if (rv.size() > 0 && !rv.is_null(0)) child_cnt = rv.as_i64(0);
+                     }, false},
+                }};
+                db.execute_pipeline_discard(pre_pipe);
+            }
+            if (found_existing) {
+                if (!crypto::fixed_time_equals(existing_fp, fp)) {
                     throw BusinessError(Rejection::Conflict, "Idempotency key reused with different reply.");
                 }
-                res = wire::PublicCommentSubmissionResult{
-                    existing[0][1].as_i32(), existing[0][2].as_i64(), existing[0][3].as_i32(), true
-                };
+                res = wire::PublicCommentSubmissionResult{existing_aid, existing_cid, existing_status, true};
                 return;
             }
 
-            const bool is_admin_direct = actor.is_admin && runtime.capabilities.admin_enabled;
             if (!is_admin_direct) {
-                runtime.verify_and_consume_scoped_pow( db, req, std::format("reply-comment:{}", actor.uuid.to_string()));
+                runtime.verify_and_consume_scoped_pow(db, req, std::format("reply-comment:{}", actor.uuid.to_string()));
             }
-
-            auto art_owner = db.scalar_args(
-                "SELECT a.owner_id FROM public.article a "
-                "JOIN public.comment_public_write w ON w.article_id = a.id "
-                "WHERE a.id = $1 AND NOT a.deleted",
-                sub.article_id);
             if (!art_owner) throw BusinessError(Rejection::Forbidden, "Comments are closed for this article.");
 
             if (!is_admin_direct) {
@@ -2193,38 +2286,45 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
 
             const std::int16_t mod_status = is_admin_direct ? 1 : 0;
             const pg::PgParam badge_param = is_admin_direct
-                ? pg::PgParam::text(art_owner->as_uuid() == actor.uuid ? "author" : "admin")
+                ? pg::PgParam::text(*art_owner == actor.uuid ? "author" : "admin")
                 : pg::PgParam::null(pg::oid::Text);
 
-            std::array<pg::PgParam, 2> pp = {pg::PgParam::i32(sub.article_id), pg::PgParam::i64(sub.parent_id)};
-            auto prows = db.query(
-                "SELECT root_id, depth FROM public.comment "
-                "WHERE article_id = $1 AND id = $2 AND moderation_status = 1 AND NOT deleted",
-                pp);
-            if (prows.empty()) throw BusinessError(Rejection::NotFound, "Parent comment is not available.");
-            std::int64_t root_id = prows[0][0].as_i64();
-            std::int32_t p_depth = prows[0][1].as_i32();
+            if (!parent_found) throw BusinessError(Rejection::NotFound, "Parent comment is not available.");
             if (p_depth >= 32) throw BusinessError(Rejection::Invalid, "Maximum reply depth (32) reached.");
-            auto child_cnt = db.scalar("SELECT COUNT(*) FROM public.comment WHERE article_id = $1 AND parent_id = $2", pp);
-            if (child_cnt && child_cnt->as_i64() >= 500) {
+            if (child_cnt >= 500) {
                 throw BusinessError(Rejection::Conflict, "Maximum direct replies (500) reached for this comment.");
             }
 
             auto next_id_cell = db.scalar("SELECT nextval(pg_get_serial_sequence('public.comment', 'id'))");
             std::int64_t cid = next_id_cell ? next_id_cell->as_i64() : 1;
 
-            db.execute_args("INSERT INTO public.comment "
-                "(article_id, id, parent_id, root_id, parent_depth, reply_to_id, depth, moderation_status, deleted, "
-                " body, author_mode, display_name, display_language, author_badge, created_at) "
-                "VALUES ($1, $2, $3, $4, $5, $3, $6, $7, false, $8, 3, $9, 'zh-CN', $10, pg_catalog.clock_timestamp())",
-                sub.article_id, cid, sub.parent_id, root_id, p_depth, p_depth + 1, mod_status, sub.body, sub.display_name, badge_param);
-
-            db.execute_args("INSERT INTO public.comment_account_owner (article_id, comment_id, user_id) VALUES ($1, $2, $3)",
-                sub.article_id, cid, actor.uuid);
-
-            db.execute_args("INSERT INTO public.comment_submit_command (user_id, command_id, fingerprint, article_id, comment_id) "
-                "VALUES ($1, $2, $3, $4, $5)",
-                actor.uuid, sub.idempotency_key, fp, sub.article_id, cid);
+            // Pipeline all 3 dependent inserts in ONE strict-FIFO PG v3 RTT!
+            const std::array<pg::PgParam, 10> p_comment = {
+                pg::PgParam::i32(sub.article_id), pg::PgParam::i64(cid), pg::PgParam::i64(sub.parent_id),
+                pg::PgParam::i64(root_id), pg::PgParam::i32(p_depth), pg::PgParam::i32(p_depth + 1),
+                pg::PgParam::i16(mod_status), pg::PgParam::text_view(sub.body),
+                pg::PgParam::text_view(sub.display_name), badge_param,
+            };
+            const std::array<pg::PgParam, 3> p_owner = {
+                pg::PgParam::i32(sub.article_id), pg::PgParam::i64(cid), pg::PgParam::uuid(actor.uuid),
+            };
+            const std::array<pg::PgParam, 5> p_cmd = {
+                pg::PgParam::uuid(actor.uuid), pg::PgParam::uuid(sub.idempotency_key),
+                pg::PgParam::bytea_view(fp), pg::PgParam::i32(sub.article_id), pg::PgParam::i64(cid),
+            };
+            const std::array<pg::PgPipelineItem, 3> ins_pipe = {{
+                {"INSERT INTO public.comment "
+                 "(article_id, id, parent_id, root_id, parent_depth, reply_to_id, depth, moderation_status, deleted, "
+                 " body, author_mode, display_name, display_language, author_badge, created_at) "
+                 "VALUES ($1, $2, $3, $4, $5, $3, $6, $7, false, $8, 3, $9, 'zh-CN', $10, pg_catalog.clock_timestamp())",
+                 p_comment, {}, true},
+                {"INSERT INTO public.comment_account_owner (article_id, comment_id, user_id) VALUES ($1, $2, $3)",
+                 p_owner, {}, true},
+                {"INSERT INTO public.comment_submit_command (user_id, command_id, fingerprint, article_id, comment_id) "
+                 "VALUES ($1, $2, $3, $4, $5)",
+                 p_cmd, {}, true},
+            }};
+            db.execute_pipeline_discard(ins_pipe);
 
             if (mod_status == 1) {
                 deliver_approved_reply_notice(runtime, db, sub.article_id, cid, 1);
