@@ -139,10 +139,18 @@ struct ParsedFrontmatter {
             aid, *category_id);
     }
     if (auto_publish) {
-        db.execute_args("INSERT INTO public.article_publication (article_id, revision, publication_no, published_at) "
-            "VALUES ($1, 1, 1, $2) ON CONFLICT DO NOTHING",
+        db.execute_args(
+            "WITH ins_pub AS ("
+            "  INSERT INTO public.article_publication (article_id, revision, publication_no, published_at) "
+            "  VALUES ($1, 1, 1, $2) RETURNING article_id, revision, publication_no, publication_id, published_at"
+            "), ins_history AS ("
+            "  INSERT INTO public.article_publication_history "
+            "    (article_id, event_no, revision, publication_no, publication_id, kind, reason, happened_at) "
+            "  SELECT article_id, 1, revision, publication_no, publication_id, 'publish', 'markdown-import', published_at "
+            "  FROM ins_pub"
+            ") INSERT INTO public.comment_public_write (article_id) "
+            "SELECT article_id FROM ins_pub ON CONFLICT DO NOTHING",
             aid, pg::PgTimestamptz{now_ms});
-        db.execute_args("INSERT INTO public.comment_public_write (article_id) VALUES ($1) ON CONFLICT DO NOTHING", aid);
     }
     return aid;
 }
@@ -176,7 +184,7 @@ struct ParsedFrontmatter {
             summaries.push_back(std::move(s));
             pub_flags.push_back(pm.publish ? 1 : 0);
         }
-        // Single 1-RTT CTE inserts articles, revisions, publications, and comment_public_write for up to 256 docs!
+        // Insert articles, revisions, publications, history, and comment permissions in one round trip.
         auto rows = db.query_args(
             "WITH inp AS ("
             "  SELECT ord, title, body, NULLIF(summary, '') AS summary, (pub_flag <> 0) AS is_pub "
@@ -194,10 +202,16 @@ struct ParsedFrontmatter {
             "  FROM numbered n JOIN inp i ON i.ord = n.rn"
             "), ins_pub AS ("
             "  INSERT INTO public.article_publication (article_id, revision, publication_no, published_at) "
-            "  SELECT id, 1, 1, $6 FROM ins_art WHERE is_pub ON CONFLICT DO NOTHING"
+            "  SELECT id, 1, 1, $6 FROM ins_art WHERE is_pub "
+            "  RETURNING article_id, revision, publication_no, publication_id, published_at"
+            "), ins_history AS ("
+            "  INSERT INTO public.article_publication_history "
+            "    (article_id, event_no, revision, publication_no, publication_id, kind, reason, happened_at) "
+            "  SELECT article_id, 1, revision, publication_no, publication_id, 'publish', 'markdown-import', published_at "
+            "  FROM ins_pub"
             "), ins_cw AS ("
             "  INSERT INTO public.comment_public_write (article_id) "
-            "  SELECT id FROM ins_art WHERE is_pub ON CONFLICT DO NOTHING"
+            "  SELECT article_id FROM ins_pub ON CONFLICT DO NOTHING"
             ") "
             "SELECT id FROM ins_art ORDER BY id ASC",
             owner_id, titles, bodies, summaries, pub_flags, pg::PgTimestamptz{now_ms});
