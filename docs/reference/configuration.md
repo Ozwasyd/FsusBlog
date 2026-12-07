@@ -155,6 +155,7 @@ Only two command-line flags are accepted (`src/server_main/server_main.cpp`; unk
   - `PG_BIN`: override PostgreSQL 18 `bin/` discovery in `tests/support/pg_cluster.py` (used by `tools/test.py`).
   - `FSUSBLOG_CLI_BIN`: override `fsusblog-cli` path in `tools/ops-backup.sh`.
   - `FSUSBLOG_H3_CURL`: override HTTP/3-capable `curl` binary path in `tests/native/integration/test_http3_live.cpp`.
-- **Frontend Dev (`web/src/Web/vite.config.ts`)**:
+- **Frontend Dev (`web/src/Web/vite.config.ts`) & Local Demo Launcher (`tools/dev.sh`)**:
   - `FSUS_SERVER_URL` (default `http://127.0.0.1:5080`), `FSUS_WEB_PORT` (default `5173`).
+  - `FSUS_DEV_PG_PORT` (default `55432`), `FSUS_DEV_API_PORT` (default `5080`), `FSUS_DEV_WEB_PORT` (default `5173`).
 - **Test Runner & Tiers**: Managed via `tools/test.py` (`--tier fast|full|soak|all`, `--filter`, `bench --suite ...`); see [Testing and Benchmarks](../development/testing-and-benchmarks.md).
