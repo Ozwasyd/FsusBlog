@@ -58,15 +58,24 @@ struct AppearancePackageInfo {
     std::string source_upstream;
 };
 
-struct AppearanceHotState {
-    std::shared_mutex mu;
+struct AppearanceCatalogSnapshot {
     std::string root;
     std::array<std::uint8_t, 48> stat_sha{};
     std::int64_t catalog_checked_ns = 0;
     std::shared_ptr<const std::vector<AppearancePackageInfo>> pkgs;
+};
 
+struct AppearanceActiveSnapshot {
     std::string active_theme_digest;
     std::int64_t active_checked_ns = 0;
+};
+
+struct AppearanceHotState {
+    std::mutex writer_mu; // Writer-only; public CSS/font reads are strictly wait-free via Striped RCU!
+    WaitFreeStripedRcu<AppearanceCatalogSnapshot, 16, 16> catalog_rcu;
+    WaitFreeStripedRcu<AppearanceActiveSnapshot, 16, 16> active_rcu;
+    std::shared_ptr<const AppearanceCatalogSnapshot> canonical_catalog;
+    std::shared_ptr<const AppearanceActiveSnapshot> canonical_active;
 };
 
 AppearanceHotState& appearance_hot_state() {
@@ -76,13 +85,23 @@ AppearanceHotState& appearance_hot_state() {
 
 void invalidate_appearance_hot_cache() noexcept {
     auto& st = appearance_hot_state();
-    std::unique_lock lk(st.mu);
-    st.catalog_checked_ns = 0;
-    st.active_checked_ns = 0;
+    std::lock_guard lk(st.writer_mu);
+    if (st.canonical_catalog) {
+        auto c = std::make_shared<AppearanceCatalogSnapshot>(*st.canonical_catalog);
+        c->catalog_checked_ns = 0;
+        st.canonical_catalog = c;
+        st.catalog_rcu.store(std::move(c));
+    }
+    if (st.canonical_active) {
+        auto a = std::make_shared<AppearanceActiveSnapshot>(*st.canonical_active);
+        a->active_checked_ns = 0;
+        st.canonical_active = a;
+        st.active_rcu.store(std::move(a));
+    }
 }
 
 // Scans FSUSBLOG_APPEARANCE_ROOT for .fstheme / .fsfont ZIP bundles (validating manifest + CSS safety + ML-DSA-65 signature).
-// TTL-guarded stat-fingerprinted cache avoids disk syscalls, ZIP decompression, SHA-384 & ML-DSA-65 verify on hot requests.
+// Wait-free Striped RCU TTL-guarded stat-fingerprinted cache avoids disk syscalls, ZIP decompression, SHA-384 & ML-DSA-65 verify on hot requests.
 [[nodiscard]] std::shared_ptr<const std::vector<AppearancePackageInfo>> scan_appearance_catalog_cached(
     const ServerRuntimeContext& runtime,
     bool force_revalidate = false) {
@@ -96,9 +115,9 @@ void invalidate_appearance_hot_cache() noexcept {
     const std::int64_t now_ns = monotonic_ns();
     constexpr std::int64_t kCatalogTtlNs = 2'000'000'000LL; // 2s TTL (bypassed on admin routes & mutations)
     if (!force_revalidate) {
-        std::shared_lock rlk(st.mu);
-        if (st.pkgs && st.root == root && (now_ns - st.catalog_checked_ns) < kCatalogTtlNs) {
-            return st.pkgs;
+        if (auto g = st.catalog_rcu.read_guard(); g && g.get()->pkgs && g.get()->root == root &&
+            (now_ns - g.get()->catalog_checked_ns) < kCatalogTtlNs) {
+            return g.get()->pkgs;
         }
     }
 
@@ -129,10 +148,15 @@ void invalidate_appearance_hot_cache() noexcept {
         }
         stat_sha = h.finalize();
         {
-            std::unique_lock wlk(st.mu);
-            if (st.pkgs && st.root == root && st.stat_sha == stat_sha) {
-                st.catalog_checked_ns = now_ns;
-                return st.pkgs;
+            std::lock_guard wlk(st.writer_mu);
+            if (st.canonical_catalog && st.canonical_catalog->pkgs &&
+                st.canonical_catalog->root == root && st.canonical_catalog->stat_sha == stat_sha) {
+                auto refreshed = std::make_shared<AppearanceCatalogSnapshot>(*st.canonical_catalog);
+                refreshed->catalog_checked_ns = now_ns;
+                auto pkgs = refreshed->pkgs;
+                st.canonical_catalog = refreshed;
+                st.catalog_rcu.store(std::move(refreshed));
+                return pkgs;
             }
         }
 
@@ -204,11 +228,14 @@ void invalidate_appearance_hot_cache() noexcept {
         }
         std::shared_ptr<const std::vector<AppearancePackageInfo>> frozen = std::move(out);
         {
-            std::unique_lock wlk(st.mu);
-            st.root = root;
-            st.stat_sha = stat_sha;
-            st.catalog_checked_ns = now_ns;
-            st.pkgs = frozen;
+            std::lock_guard wlk(st.writer_mu);
+            auto next = std::make_shared<AppearanceCatalogSnapshot>();
+            next->root = root;
+            next->stat_sha = stat_sha;
+            next->catalog_checked_ns = now_ns;
+            next->pkgs = frozen;
+            st.canonical_catalog = next;
+            st.catalog_rcu.store(std::move(next));
         }
         return frozen;
     } catch (...) {}
@@ -393,34 +420,12 @@ void record_publication_proof_v2(
         found = true;
     };
 
-    if (deferred_head) {
+    // Fetch revision & upsert key metadata BEFORE locking singleton transparency_head FOR UPDATE,
+    // so canonical SHA-384 and receipt ML-DSA-65 signing run completely outside the global head lock!
+    {
         const std::array<pg::PgPipelineItem, 2> work{{
             {key_sql, kp, {}, true},
             {rev_query, revision_params, on_rev_row, false},
-        }};
-        db.execute_pipeline_discard(work);
-    } else {
-        // Fuse transparency-head FOR UPDATE read into the same pipeline RTT (saves 1 full PG RTT!).
-        const std::array<pg::PgPipelineItem, 3> work{{
-            {key_sql, kp, {}, true},
-            {rev_query, revision_params, on_rev_row, false},
-            {
-                "SELECT seq, entry_sha384 FROM public.publication_transparency_head WHERE singleton FOR UPDATE",
-                {},
-                [&](const pg::PgRowView& rv) {
-                    if (rv.size() >= 2) {
-                        next_seq = rv.as_i64(0) + 1;
-                        if (rv.is_binary(1)) {
-                            auto pb = rv.as_bytes_view(1);
-                            if (pb.size() == 48) std::memcpy(prev_sha.data(), pb.data(), 48);
-                        } else {
-                            auto pb = rv.as_bytes(1);
-                            if (pb.size() == 48) std::memcpy(prev_sha.data(), pb.data(), 48);
-                        }
-                    }
-                },
-                false,
-            },
         }};
         db.execute_pipeline_discard(work);
     }
@@ -452,6 +457,16 @@ void record_publication_proof_v2(
         });
         deferred_head->signer = std::move(signer);
         return;
+    }
+
+    // Acquire singleton transparency head FOR UPDATE only AFTER receipt ML-DSA-65 signing is done (halves global head lock hold time!).
+    {
+        auto hrows = db.query("SELECT seq, entry_sha384 FROM public.publication_transparency_head WHERE singleton FOR UPDATE");
+        if (!hrows.empty()) {
+            next_seq = hrows[0][0].as_i64() + 1;
+            auto pb = hrows[0][1].as_bytes();
+            if (pb.size() == 48) std::memcpy(prev_sha.data(), pb.data(), 48);
+        }
     }
 
     crypto::Sha384 eh;
@@ -799,8 +814,12 @@ void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeC
 
     router.add(Method::Get, wire::routes::AdminAppearanceFontDetail, [&runtime](const http::Request& req) {
         auto dig = req.query_bounded("digest", 96).value_or("");
-        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        auto admin = runtime.require_admin(conn.get(), req, false);
+        std::string perm_session;
+        {
+            auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
+            auto admin = runtime.require_admin(conn.get(), req, false);
+            perm_session = std::move(admin.permission_session);
+        } // Release DB connection BEFORE disk ZIP/ML-DSA-65 catalog scan!
         for (const auto& p : *scan_appearance_catalog_cached(runtime, true)) {
             if (p.is_font && p.digest == dig) {
                 wire::AdminAppearanceFontDetail det{
@@ -809,7 +828,7 @@ void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeC
                     static_cast<std::int32_t>(p.woff2_bytes.size()), p.unicode_range,
                     p.source_kind, p.source_package, p.source_version, p.source_upstream
                 };
-                return aeds_no_store(det, admin.permission_session);
+                return aeds_no_store(det, perm_session);
             }
         }
         throw BusinessError(Rejection::NotFound, "Appearance font package not found.");
@@ -865,20 +884,21 @@ void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeC
         constexpr std::int64_t kActiveTtlNs = 2'000'000'000LL;
         std::string active;
         bool cache_hit = false;
-        {
-            std::shared_lock rlk(st.mu);
-            if (st.active_checked_ns > 0 && (now_ns - st.active_checked_ns) < kActiveTtlNs) {
-                active = st.active_theme_digest;
-                cache_hit = true;
-            }
+        if (auto g = st.active_rcu.read_guard(); g && g.get()->active_checked_ns > 0 &&
+            (now_ns - g.get()->active_checked_ns) < kActiveTtlNs) {
+            active = g.get()->active_theme_digest;
+            cache_hit = true;
         }
         if (!cache_hit) {
-            auto conn = runtime.pool.acquire(pg::DbClass::PublicRead);
-            auto cur = conn.get().query("SELECT theme_digest FROM public.appearance_activation WHERE singleton");
-            active = cur.empty() ? "" : cur[0][0].as_str();
-            std::unique_lock wlk(st.mu);
-            st.active_theme_digest = active;
-            st.active_checked_ns = now_ns;
+            {
+                auto conn = runtime.pool.acquire(pg::DbClass::PublicRead);
+                auto cur = conn.get().query("SELECT theme_digest FROM public.appearance_activation WHERE singleton");
+                active = cur.empty() ? "" : cur[0][0].as_str();
+            }
+            std::lock_guard wlk(st.writer_mu);
+            auto next = std::make_shared<AppearanceActiveSnapshot>(AppearanceActiveSnapshot{active, now_ns});
+            st.canonical_active = next;
+            st.active_rcu.store(std::move(next));
         }
         if (active.empty() || (!expected_digest.empty() && active != expected_digest)) {
             auto r = http::Response::bytes_owned({}, "text/css; charset=utf-8", expected_digest.empty() ? 200 : 404);

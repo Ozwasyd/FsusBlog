@@ -356,18 +356,173 @@ void InstanceLease::begin_and_enter_protected_tx(PgConnection& db, IsolationLeve
     }
 }
 
+namespace {
+
+constexpr std::string_view kProtectedBeginReadCommitted = "BEGIN ISOLATION LEVEL READ COMMITTED";
+constexpr std::string_view kProtectedBeginRepeatableRead = "BEGIN ISOLATION LEVEL REPEATABLE READ";
+constexpr std::string_view kProtectedBeginSerializable = "BEGIN ISOLATION LEVEL SERIALIZABLE";
+constexpr std::string_view kProtectedHandoffLockSql = "SELECT pg_catalog.pg_advisory_xact_lock_shared($1, $2)";
+// Fail-closed 1-RTT SQL lease guard: aborts the pipelined transaction with SQLSTATE 22012
+// BEFORE any subsequent pipelined DML runs if lease ownership was revoked or handed off.
+constexpr std::string_view kProtectedLeaseGuard1RttSql =
+    "SELECT 1 / CASE WHEN EXISTS ("
+    "  SELECT 1 FROM public.instance_lease_state s "
+    "  CROSS JOIN LATERAL pg_catalog.pg_stat_get_activity($2) a "
+    "  WHERE s.singleton AND s.epoch = $1 AND s.owner_pid = $2 "
+    "    AND (EXTRACT(EPOCH FROM a.backend_start) * 1000000)::bigint = $3"
+    ") THEN 1 ELSE 0 END";
+constexpr std::string_view kProtectedCommitSql = "COMMIT";
+
+[[nodiscard]] constexpr std::string_view begin_sql_for(IsolationLevel level) noexcept {
+    switch (level) {
+        case IsolationLevel::ReadCommitted: return kProtectedBeginReadCommitted;
+        case IsolationLevel::RepeatableRead: return kProtectedBeginRepeatableRead;
+        case IsolationLevel::Serializable: return kProtectedBeginSerializable;
+    }
+    return kProtectedBeginReadCommitted;
+}
+
+} // namespace
+
+std::vector<std::int64_t> InstanceLease::run_protected_pipeline_on(
+    PgConnection& db,
+    std::span<const PgPipelineItem> items,
+    IsolationLevel level) {
+    require_current();
+    if (items.empty()) return {};
+
+    std::array<PgParam, 2> ho = {PgParam::i32(locks::HandoffClass), PgParam::i32(locks::HandoffObject)};
+    std::array<PgParam, 3> own_p = {
+        PgParam::i64(owner_epoch_),
+        PgParam::i32(owner_pid_),
+        PgParam::i64(owner_backend_start_us_),
+    };
+
+    const std::size_t n_user = items.size();
+    const std::size_t n_total = n_user + 4;
+    bool owned = false;
+
+    auto populate_pipe = [&](PgPipelineItem* dst) {
+        dst[0] = PgPipelineItem{begin_sql_for(level), {}, {}, true};
+        dst[1] = PgPipelineItem{kProtectedHandoffLockSql, ho, {}, true};
+        dst[2] = PgPipelineItem{
+            kProtectedLeaseGuard1RttSql,
+            own_p,
+            [&owned](const PgRowView& rv) noexcept {
+                if (rv.size() > 0 && !rv.is_null(0)) owned = true;
+            },
+            false,
+        };
+        for (std::size_t i = 0; i < n_user; ++i) {
+            const auto& src = items[i];
+            if (src.on_row) {
+                dst[3 + i] = PgPipelineItem{
+                    src.sql,
+                    src.params,
+                    [cb = &src.on_row](const PgRowView& rv) { (*cb)(rv); },
+                    src.skip_describe,
+                };
+            } else {
+                dst[3 + i] = PgPipelineItem{src.sql, src.params, {}, src.skip_describe};
+            }
+        }
+        dst[3 + n_user] = PgPipelineItem{kProtectedCommitSql, {}, {}, true};
+    };
+
+    std::vector<std::int64_t> all_affected;
+    try {
+        if (n_total <= 16) {
+            std::array<PgPipelineItem, 16> stack_pipe{};
+            populate_pipe(stack_pipe.data());
+            all_affected = db.execute_pipeline(std::span<const PgPipelineItem>(stack_pipe.data(), n_total));
+        } else {
+            std::vector<PgPipelineItem> heap_pipe(n_total);
+            populate_pipe(heap_pipe.data());
+            all_affected = db.execute_pipeline(heap_pipe);
+        }
+    } catch (const PgError& e) {
+        if (db.in_transaction()) {
+            try { db.execute_batch_sql("ROLLBACK"); } catch (...) { db.close(); }
+        }
+        if (!owned && e.sqlstate == "22012") {
+            valid_until_ns_.store(-2, std::memory_order_release);
+            throw PublicUnavailableError();
+        }
+        throw;
+    } catch (...) {
+        if (db.in_transaction()) {
+            try { db.execute_batch_sql("ROLLBACK"); } catch (...) { db.close(); }
+        }
+        throw;
+    }
+
+    if (!is_current() || !owned) {
+        valid_until_ns_.store(-2, std::memory_order_release);
+        throw PublicUnavailableError();
+    }
+    std::vector<std::int64_t> out(n_user, 0);
+    for (std::size_t i = 0; i < n_user && (3 + i) < all_affected.size(); ++i) {
+        out[i] = all_affected[3 + i];
+    }
+    return out;
+}
+
 std::int64_t InstanceLease::run_protected_returning_i64_on(
     PgConnection& db, std::string_view sql, std::span<const PgParam> params) {
     require_current();
-    begin_and_enter_protected_tx(db, IsolationLevel::ReadCommitted);
-    PgTransaction tx(db, PgTransaction::AlreadyBegun{});
+    std::array<PgParam, 2> ho = {PgParam::i32(locks::HandoffClass), PgParam::i32(locks::HandoffObject)};
+    std::array<PgParam, 3> own_p = {
+        PgParam::i64(owner_epoch_),
+        PgParam::i32(owner_pid_),
+        PgParam::i64(owner_backend_start_us_),
+    };
+
+    bool owned = false;
     std::int64_t result = 0;
-    const PgPipelineItem item{sql, params, [&result](const PgRowView& row) noexcept {
-        if (!row.is_null(0)) result = row.as_i64(0);
+    std::array<PgPipelineItem, 5> pipe = {{
+        {kProtectedBeginReadCommitted, {}, {}, true},
+        {kProtectedHandoffLockSql, ho, {}, true},
+        {
+            kProtectedLeaseGuard1RttSql,
+            own_p,
+            [&owned](const PgRowView& rv) noexcept {
+                if (rv.size() > 0 && !rv.is_null(0)) owned = true;
+            },
+            false,
+        },
+        {
+            sql,
+            params,
+            [&result](const PgRowView& row) noexcept {
+                if (!row.is_null(0)) result = row.as_i64(0);
+            },
+            false,
+        },
+        {kProtectedCommitSql, {}, {}, true},
     }};
-    require_current();
-    tx.commit_fused_discard(std::span(&item, 1));
-    require_current();
+
+    try {
+        db.execute_pipeline_discard(pipe);
+    } catch (const PgError& e) {
+        if (db.in_transaction()) {
+            try { db.execute_batch_sql("ROLLBACK"); } catch (...) { db.close(); }
+        }
+        if (!owned && e.sqlstate == "22012") {
+            valid_until_ns_.store(-2, std::memory_order_release);
+            throw PublicUnavailableError();
+        }
+        throw;
+    } catch (...) {
+        if (db.in_transaction()) {
+            try { db.execute_batch_sql("ROLLBACK"); } catch (...) { db.close(); }
+        }
+        throw;
+    }
+
+    if (!is_current() || !owned) {
+        valid_until_ns_.store(-2, std::memory_order_release);
+        throw PublicUnavailableError();
+    }
     return result;
 }
 

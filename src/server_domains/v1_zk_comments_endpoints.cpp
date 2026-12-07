@@ -227,15 +227,19 @@ std::shared_ptr<const PqAnonIssuerRecord> initialize_pq_issuer(
 std::shared_ptr<const PqAnonIssuerRecord> ensure_pq_issuer(
     ServerRuntimeContext& runtime,
     pg::PgConnection* db = nullptr) {
-    struct CacheSlot {
-        std::mutex mu;
+    struct CachedIssuer {
         Uuid instance_id{};
         std::shared_ptr<const PqAnonIssuerRecord> record;
     };
+    struct CacheSlot {
+        WaitFreeStripedRcu<CachedIssuer, 16, 8> rcu;
+        std::mutex writer_mu;
+        std::shared_ptr<const CachedIssuer> canonical;
+    };
     static CacheSlot cache;
-    {
-        std::lock_guard lk(cache.mu);
-        if (cache.record && cache.instance_id == runtime.instance_id) return cache.record;
+    // Strictly wait-free fast path (0 locks on every anonymous credential verification!)
+    if (auto g = cache.rcu.read_guard(); g && g.get()->record && g.get()->instance_id == runtime.instance_id) {
+        return g.get()->record;
     }
 
     std::optional<pg::PgPool::Lease> conn;
@@ -243,25 +247,29 @@ std::shared_ptr<const PqAnonIssuerRecord> ensure_pq_issuer(
         conn.emplace(runtime.pool.acquire(pg::DbClass::PublicRead));
         db = &conn->get();
     }
-    std::lock_guard lk(cache.mu);
-    if (cache.record && cache.instance_id == runtime.instance_id) return cache.record;
+    std::lock_guard lk(cache.writer_mu);
+    if (cache.canonical && cache.canonical->record && cache.canonical->instance_id == runtime.instance_id) {
+        return cache.canonical->record;
+    }
 
     auto record = load_pq_issuer(runtime, *db);
     if (!record) record = initialize_pq_issuer(runtime, *db);
-    cache.instance_id = runtime.instance_id;
-    cache.record = std::move(record);
-    return cache.record;
+    auto entry = std::make_shared<CachedIssuer>(CachedIssuer{runtime.instance_id, record});
+    cache.canonical = entry;
+    cache.rcu.store(std::move(entry));
+    return record;
 }
 
 struct QueuedMixItem {
+    std::int64_t queue_id = 0;
     std::array<std::uint8_t, 48> claim_tag_digest{};
     std::int32_t epoch = 1;
     std::string ticket_message;
     bool is_cover = false;
 };
 
-// Atomically drain, pad with dummy cover traffic, CSPRNG-shuffle, ML-DSA-65 sign, and release into
-// v1_anon_mix_released_ticket (which holds ZERO user_id column!).
+// Atomically drain, pad with dummy cover traffic, CSPRNG-shuffle, ML-DSA-65 sign (OUTSIDE DB tx!),
+// and release into v1_anon_mix_released_ticket (which holds ZERO user_id column!).
 std::size_t flush_anon_mix_pool_if_due(
     ServerRuntimeContext& runtime,
     pg::PgConnection& db,
@@ -269,6 +277,17 @@ std::size_t flush_anon_mix_pool_if_due(
     bool force_if_window_elapsed = true) {
     const std::int32_t min_batch = std::max<std::int32_t>(1, runtime.capabilities.anon_mix_min_batch);
     const std::int32_t window_ms = std::max<std::int32_t>(0, runtime.capabilities.anon_mix_window_ms);
+
+    // Single-flight flush guard ensures zero duplicate signing while allowing ML-DSA-65 signing completely outside DB tx!
+    static std::atomic<bool> mix_flushing{false};
+    bool expected = false;
+    if (!mix_flushing.compare_exchange_strong(expected, true, std::memory_order_acq_rel)) {
+        return 0;
+    }
+    struct FlushGuard {
+        std::atomic<bool>& flag;
+        ~FlushGuard() { flag.store(false, std::memory_order_release); }
+    } guard{mix_flushing};
 
     // Fast-path non-transactional probe: avoid opening a write transaction on every
     // collect poll when v1_anon_mix_queue is empty or not yet due for flush!
@@ -302,129 +321,119 @@ std::size_t flush_anon_mix_pool_if_due(
         }
     }
 
-    std::size_t released = 0;
-    runtime.lease.run_protected_on(db, [&](pg::PgConnection& txdb) {
-        if (should_cleanup_expired()) {
-            txdb.execute("DELETE FROM public.v1_anon_mix_released_ticket WHERE expires_at <= pg_catalog.clock_timestamp()");
-        }
+    // Phase 1: Snapshot queued rows (read-only, NO open tx or row lock during batch ML-DSA-65 signing!).
+    auto snap_rows = db.query(
+        "SELECT id, claim_tag_digest, epoch, ticket_message FROM public.v1_anon_mix_queue ORDER BY id ASC");
+    if (snap_rows.empty()) return 0;
 
-        auto stats = txdb.query(kQueueStatsSql);
-        if (stats.empty()) return;
-        const std::int64_t pending = stats[0][0].as_i64(0);
-        const std::int64_t oldest_ms = stats[0][1].as_i64(0);
-        if (pending == 0) return;
+    std::vector<QueuedMixItem> batch;
+    std::vector<std::int64_t> queue_ids;
+    batch.reserve(static_cast<std::size_t>(std::max<std::int64_t>(snap_rows.rows.size(), min_batch)));
+    queue_ids.reserve(snap_rows.rows.size());
+    for (const auto& r : snap_rows.rows) {
+        auto tag_b = r[1].as_bytes();
+        if (tag_b.size() != 48) continue;
+        QueuedMixItem item{};
+        item.queue_id = r[0].as_i64();
+        std::memcpy(item.claim_tag_digest.data(), tag_b.data(), 48);
+        item.epoch = r[2].as_i32();
+        item.ticket_message = r[3].as_str();
+        item.is_cover = false;
+        queue_ids.push_back(item.queue_id);
+        batch.push_back(std::move(item));
+    }
+    if (queue_ids.empty()) return 0;
 
-        const bool due = (window_ms == 0) ||
-                         (pending >= min_batch) ||
-                         (force_if_window_elapsed && oldest_ms >= window_ms);
-        if (!due) return;
+    // Phase 2: Cover traffic padding, CSPRNG Fisher-Yates shuffle & parallel ML-DSA-65 signing (0 DB tx held!).
+    const std::size_t target_size = (window_ms > 0) ? static_cast<std::size_t>(min_batch) : batch.size();
+    while (batch.size() < target_size) {
+        QueuedMixItem dummy{};
+        crypto::fill_random(dummy.claim_tag_digest);
+        dummy.epoch = 1;
+        dummy.ticket_message = std::format("fsus:anon-cred:v1:{}:1:{}", issuer.key_id, to_lower_hex(crypto::random_bytes(32)));
+        dummy.is_cover = true;
+        batch.push_back(std::move(dummy));
+    }
 
-        // Atomically delete queued rows (prevents double-release & immediately severs user_id + timestamps!)
-        auto drained = txdb.query(
-            "DELETE FROM public.v1_anon_mix_queue "
-            "RETURNING claim_tag_digest, epoch, ticket_message");
-        if (drained.empty()) return;
+    for (std::size_t i = batch.size(); i > 1; --i) {
+        auto rb = crypto::random_bytes(8);
+        const std::uint64_t rnd = read_u64_le(rb.data());
+        const std::size_t j = static_cast<std::size_t>(rnd % i);
+        if (j != i - 1) std::swap(batch[i - 1], batch[j]);
+    }
 
-        std::vector<QueuedMixItem> batch;
-        batch.reserve(static_cast<std::size_t>(std::max<std::int64_t>(drained.rows.size(), min_batch)));
-        for (const auto& r : drained.rows) {
-            auto tag_b = r[0].as_bytes();
-            if (tag_b.size() != 48) continue;
-            QueuedMixItem item{};
-            std::memcpy(item.claim_tag_digest.data(), tag_b.data(), 48);
-            item.epoch = r[1].as_i32();
-            item.ticket_message = r[2].as_str();
-            item.is_cover = false;
-            batch.push_back(std::move(item));
-        }
-
-        // Inject synthetic cover signatures when flushing a small window-triggered batch (masks real count/timing)
-        const std::size_t target_size = (window_ms > 0) ? static_cast<std::size_t>(min_batch) : batch.size();
-        while (batch.size() < target_size) {
-            QueuedMixItem dummy{};
-            crypto::fill_random(dummy.claim_tag_digest);
-            dummy.epoch = 1;
-            dummy.ticket_message = std::format("fsus:anon-cred:v1:{}:1:{}", issuer.key_id, to_lower_hex(crypto::random_bytes(32)));
-            dummy.is_cover = true;
-            batch.push_back(std::move(dummy));
-        }
-
-        // CSPRNG Fisher-Yates shuffle to break enqueue-to-release ordering correlation
-        for (std::size_t i = batch.size(); i > 1; --i) {
-            auto rb = crypto::random_bytes(8);
-            const std::uint64_t rnd = read_u64_le(rb.data());
-            const std::size_t j = static_cast<std::size_t>(rnd % i);
-            if (j != i - 1) std::swap(batch[i - 1], batch[j]);
-        }
-
-        // Parallelize ML-DSA-65 signing via the pre-warmed persistent heavy CPU pool (zero std::thread spawn/join!).
-        const std::size_t total = batch.size();
-        std::vector<std::array<std::uint8_t, pqc::kMlDsa65SigBytes>> sigs(total);
-        std::atomic<bool> all_signed{true};
-        const std::size_t hw = std::clamp<std::size_t>(std::thread::hardware_concurrency(), 1u, 8u);
-        const std::size_t threads = (total >= 4 && hw > 1) ? std::min<std::size_t>(total, hw) : 1u;
-        if (threads == 1) {
-            for (std::size_t i = 0; i < total; ++i) {
-                if (!issuer.sign_ctx->sign_hedged(as_bytes(batch[i].ticket_message), sigs[i], as_bytes(kAnonCredCtx))) {
-                    all_signed.store(false, std::memory_order_relaxed);
-                    break;
-                }
-            }
-        } else {
-            sys::run_heavy_cpu_batch(total, threads, [&](std::size_t idx) {
-                if (!all_signed.load(std::memory_order_relaxed)) return;
-                if (!issuer.sign_ctx->sign_hedged(as_bytes(batch[idx].ticket_message), sigs[idx], as_bytes(kAnonCredCtx))) {
-                    all_signed.store(false, std::memory_order_relaxed);
-                }
-            });
-        }
-        if (!all_signed.load(std::memory_order_relaxed)) {
-            throw PublicUnavailableError();
-        }
-
-        // Pipeline all released-ticket inserts + active identity root update in ONE PG v3 RTT!
-        constexpr std::string_view kInsertReleasedSql =
-            "INSERT INTO public.v1_anon_mix_released_ticket "
-            "(claim_tag_digest, epoch, key_id, ticket_message, signature, expires_at) "
-            "VALUES ($1, $2, $3, $4, $5, pg_catalog.clock_timestamp() + interval '30 minutes') "
-            "ON CONFLICT (claim_tag_digest) DO UPDATE SET "
-            "ticket_message = EXCLUDED.ticket_message, signature = EXCLUDED.signature, expires_at = EXCLUDED.expires_at";
-        std::deque<std::vector<pg::PgParam>> param_arena;
-        std::vector<pg::PgPipelineItem> pipe;
-        pipe.reserve(total + 1);
-        std::int64_t real_count = 0;
+    const std::size_t total = batch.size();
+    std::vector<std::array<std::uint8_t, pqc::kMlDsa65SigBytes>> sigs(total);
+    std::atomic<bool> all_signed{true};
+    const std::size_t hw = std::clamp<std::size_t>(std::thread::hardware_concurrency(), 1u, 8u);
+    const std::size_t threads = (total >= 4 && hw > 1) ? std::min<std::size_t>(total, hw) : 1u;
+    if (threads == 1) {
         for (std::size_t i = 0; i < total; ++i) {
-            if (batch[i].is_cover) continue; // Discard cover traffic after signing (constant-time cover)
-            auto& p = param_arena.emplace_back(std::vector<pg::PgParam>{
-                pg::PgParam::bytea_view(batch[i].claim_tag_digest),
-                pg::PgParam::i32(batch[i].epoch),
-                pg::PgParam::text_view(issuer.key_id),
-                pg::PgParam::text_view(batch[i].ticket_message),
-                pg::PgParam::bytea_view(sigs[i]),
-            });
-            pipe.push_back({kInsertReleasedSql, p, {}, true});
-            ++real_count;
-            ++released;
+            if (!issuer.sign_ctx->sign_hedged(as_bytes(batch[i].ticket_message), sigs[i], as_bytes(kAnonCredCtx))) {
+                all_signed.store(false, std::memory_order_relaxed);
+                break;
+            }
         }
+    } else {
+        sys::run_heavy_cpu_batch(total, threads, [&](std::size_t idx) {
+            if (!all_signed.load(std::memory_order_relaxed)) return;
+            if (!issuer.sign_ctx->sign_hedged(as_bytes(batch[idx].ticket_message), sigs[idx], as_bytes(kAnonCredCtx))) {
+                all_signed.store(false, std::memory_order_relaxed);
+            }
+        });
+    }
+    if (!all_signed.load(std::memory_order_relaxed)) {
+        throw PublicUnavailableError();
+    }
 
-        std::string new_root;
-        if (real_count > 0) {
-            new_root = to_lower_hex(crypto::Sha384::hash(
-                std::format("anon-root:{}:{}:{}", issuer.pub_hash_hex, unix_ms_now(), real_count)));
-            auto& rp = param_arena.emplace_back(std::vector<pg::PgParam>{
-                pg::PgParam::text_view(new_root),
-                pg::PgParam::i32(static_cast<std::int32_t>(real_count)),
-            });
-            pipe.push_back({
-                "UPDATE public.v1_anon_identity_root SET root_hex = $1, member_count = member_count + $2 "
-                "WHERE id = (SELECT id FROM public.v1_anon_identity_root WHERE status = 'active' ORDER BY id DESC LIMIT 1)",
-                rp, {}, true,
-            });
-        }
-        if (!pipe.empty()) {
-            txdb.execute_pipeline_discard(pipe);
-        }
-    });
+    // Phase 3: Ultra-short atomic 1-RTT pipeline tx: DELETE exact snapshotted queue_ids + INSERT released tickets + UPDATE root!
+    std::size_t released = 0;
+    const bool do_cleanup = should_cleanup_expired();
+    constexpr std::string_view kInsertReleasedSql =
+        "INSERT INTO public.v1_anon_mix_released_ticket "
+        "(claim_tag_digest, epoch, key_id, ticket_message, signature, expires_at) "
+        "VALUES ($1, $2, $3, $4, $5, pg_catalog.clock_timestamp() + interval '30 minutes') "
+        "ON CONFLICT (claim_tag_digest) DO UPDATE SET "
+        "ticket_message = EXCLUDED.ticket_message, signature = EXCLUDED.signature, expires_at = EXCLUDED.expires_at";
+    std::deque<std::vector<pg::PgParam>> param_arena;
+    std::vector<pg::PgPipelineItem> pipe;
+    pipe.reserve(total + 3);
+
+    if (do_cleanup) {
+        pipe.push_back({"DELETE FROM public.v1_anon_mix_released_ticket WHERE expires_at <= pg_catalog.clock_timestamp()", {}, {}, true});
+    }
+    const std::array<pg::PgParam, 1> del_p = {pg::PgParam::i64_array(queue_ids)};
+    pipe.push_back({"DELETE FROM public.v1_anon_mix_queue WHERE id = ANY($1::int8[])", del_p, {}, true});
+
+    std::int64_t real_count = 0;
+    for (std::size_t i = 0; i < total; ++i) {
+        if (batch[i].is_cover) continue; // Discard cover traffic after signing (constant-time cover)
+        auto& p = param_arena.emplace_back(std::vector<pg::PgParam>{
+            pg::PgParam::bytea_view(batch[i].claim_tag_digest),
+            pg::PgParam::i32(batch[i].epoch),
+            pg::PgParam::text_view(issuer.key_id),
+            pg::PgParam::text_view(batch[i].ticket_message),
+            pg::PgParam::bytea_view(sigs[i]),
+        });
+        pipe.push_back({kInsertReleasedSql, p, {}, true});
+        ++real_count;
+        ++released;
+    }
+    std::string new_root;
+    if (real_count > 0) {
+        new_root = to_lower_hex(crypto::Sha384::hash(
+            std::format("anon-root:{}:{}:{}", issuer.pub_hash_hex, unix_ms_now(), real_count)));
+        auto& rp = param_arena.emplace_back(std::vector<pg::PgParam>{
+            pg::PgParam::text_view(new_root),
+            pg::PgParam::i32(static_cast<std::int32_t>(real_count)),
+        });
+        pipe.push_back({
+            "UPDATE public.v1_anon_identity_root SET root_hex = $1, member_count = member_count + $2 "
+            "WHERE id = (SELECT id FROM public.v1_anon_identity_root WHERE status = 'active' ORDER BY id DESC LIMIT 1)",
+            rp, {}, true,
+        });
+    }
+    runtime.lease.run_protected_pipeline_on(db, pipe);
     return released;
 }
 
@@ -468,19 +477,25 @@ AnonMgmtStore& anon_mgmt_store() {
     return st;
 }
 
-[[nodiscard]] bool verify_anon_mgmt_sig(
-    pg::PgConnection& db,
+[[nodiscard]] bool verify_anon_mgmt_sig_out_of_pool(
+    ServerRuntimeContext& runtime,
     std::int64_t cid,
     std::string_view nonce,
     const json::Value& doc,
     std::string_view extra_msg,
     std::int32_t& out_article_id) {
-    auto rows = db.query_args("SELECT article_id, mgmt_pubkey_hex FROM public.v1_anon_comment_meta WHERE comment_id = $1", cid);
-    if (rows.empty()) return false;
-    out_article_id = rows[0][0].as_i32();
-    auto pk = from_hex(rows[0][1].as_str(), false);
     auto sig = decode_sig_hex_or_b64(doc, "signatureHex", "signatureB64");
-    if (!pk || pk->size() != pqc::kMlDsa65PkBytes || !sig || sig->size() != pqc::kMlDsa65SigBytes) return false;
+    if (!sig || sig->size() != pqc::kMlDsa65SigBytes) return false;
+    std::string pk_hex;
+    {
+        auto conn = runtime.pool.acquire(pg::DbClass::PublicRead);
+        auto rows = conn.get().query_args("SELECT article_id, mgmt_pubkey_hex FROM public.v1_anon_comment_meta WHERE comment_id = $1", cid);
+        if (rows.empty()) return false;
+        out_article_id = rows[0][0].as_i32();
+        pk_hex = rows[0][1].as_str();
+    } // Release DB connection BEFORE ML-DSA-65 verification!
+    auto pk = from_hex(pk_hex, false);
+    if (!pk || pk->size() != pqc::kMlDsa65PkBytes) return false;
     std::string msg = std::format("fsus:anon-mgmt:{}:{}:{}", cid, nonce, extra_msg);
     return pqc::ml_dsa_65_verify(
         std::span<const std::uint8_t, pqc::kMlDsa65PkBytes>(pk->data(), pqc::kMlDsa65PkBytes),
@@ -709,17 +724,9 @@ void map_v1_zk_comments_endpoints(http::Router& router, ServerRuntimeContext& ru
             throw BusinessError(Rejection::Invalid, "Invalid anonymous comment scope or 96-hex SHA-384 nullifier.");
         }
 
-        auto conn = runtime.pool.acquire(pg::DbClass::PublicRead);
-        auto issuer_ptr = ensure_pq_issuer(runtime, &conn.get());
+        // Wait-free issuer fetch + ML-DSA-65 cryptographic verification BEFORE acquiring any DB connection!
+        auto issuer_ptr = ensure_pq_issuer(runtime, nullptr);
         const auto& issuer = *issuer_ptr;
-
-        auto ex_n = conn.get().query_args(
-            "SELECT blocked FROM public.v1_anon_nullifier WHERE epoch = $1 AND nullifier_hex = $2 AND article_id = $3",
-            epoch, nullifier, article_id);
-        if (!ex_n.empty()) {
-            if (ex_n[0][0].as_bool()) throw BusinessError(Rejection::Forbidden, "Anonymous credential nullifier is blocked.");
-            throw BusinessError(Rejection::Conflict, "Anonymous credential nullifier already used for this article.");
-        }
 
         std::string cred_msg = std::string(doc.str_or("credentialMessage"));
         auto sig_b = decode_sig_hex_or_b64(doc, "credentialSignatureHex", "credentialSignatureB64");
@@ -740,6 +747,17 @@ void map_v1_zk_comments_endpoints(http::Router& router, ServerRuntimeContext& ru
                 std::span<const std::uint8_t, pqc::kMlDsa65SigBytes>(sig_b->data(), pqc::kMlDsa65SigBytes),
                 as_bytes(kAnonCredCtx))) {
             throw BusinessError(Rejection::Unauthorized, "ML-DSA-65 anonymous credential signature verification failed.");
+        }
+
+        {
+            auto conn = runtime.pool.acquire(pg::DbClass::PublicRead);
+            auto ex_n = conn.get().query_args(
+                "SELECT blocked FROM public.v1_anon_nullifier WHERE epoch = $1 AND nullifier_hex = $2 AND article_id = $3",
+                epoch, nullifier, article_id);
+            if (!ex_n.empty()) {
+                if (ex_n[0][0].as_bool()) throw BusinessError(Rejection::Forbidden, "Anonymous credential nullifier is blocked.");
+                throw BusinessError(Rejection::Conflict, "Anonymous credential nullifier already used for this article.");
+            }
         }
 
         const std::int64_t exp_ms = unix_ms_now() + 3 * 60 * 1000LL;
@@ -799,35 +817,78 @@ void map_v1_zk_comments_endpoints(http::Router& router, ServerRuntimeContext& ru
         auto proof_sha = crypto::Sha384::hash(ticket);
 
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            if (db.execute_args("INSERT INTO public.v1_anon_nullifier (epoch, nullifier_hex, article_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
-                epoch, nullifier, article_id) == 0) {
+            // Pipeline nullifier reserve + sequence nextval (+ optional parent lookup) in ONE PG v3 RTT!
+            std::int64_t root_id = 0;
+            std::int32_t pd = 0;
+            bool parent_found = false;
+            const std::array<pg::PgParam, 3> p_null = {
+                pg::PgParam::i32(epoch), pg::PgParam::text_view(nullifier), pg::PgParam::i32(article_id),
+            };
+            const std::array<pg::PgParam, 2> p_par = {pg::PgParam::i32(article_id), pg::PgParam::i64(parent_id)};
+            std::array<pg::PgPipelineItem, 3> pre_pipe = {{
+                {"INSERT INTO public.v1_anon_nullifier (epoch, nullifier_hex, article_id) VALUES ($1, $2, $3) ON CONFLICT DO NOTHING",
+                 p_null, {}, true},
+                {"SELECT nextval(pg_get_serial_sequence('public.comment', 'id'))",
+                 {}, [&](const pg::PgRowView& rv) { if (rv.size() > 0 && !rv.is_null(0)) cid = rv.as_i64(0); }, false},
+                {"SELECT root_id, depth FROM public.comment WHERE article_id = $1 AND id = $2 AND moderation_status = 1 AND NOT deleted",
+                 p_par,
+                 [&](const pg::PgRowView& rv) {
+                     if (rv.size() >= 2) { parent_found = true; root_id = rv.as_i64(0); pd = rv.as_i32(1); }
+                 }, false},
+            }};
+            auto pre_aff = db.execute_pipeline(parent_id > 0 ? std::span(pre_pipe) : std::span(pre_pipe).first(2));
+            if (pre_aff[0] == 0) {
                 throw BusinessError(Rejection::Conflict, "Anonymous nullifier already consumed.");
             }
-            cid = db.scalar("SELECT nextval(pg_get_serial_sequence('public.comment', 'id'))")->as_i64();
-            if (parent_id > 0) {
-                auto pr = db.query_args("SELECT root_id, depth FROM public.comment WHERE article_id = $1 AND id = $2 AND moderation_status = 1 AND NOT deleted",
-                    article_id, parent_id);
-                if (pr.empty()) throw BusinessError(Rejection::NotFound, "Parent comment not available.");
-                std::int64_t root_id = pr[0][0].as_i64();
-                std::int32_t pd = pr[0][1].as_i32();
-                db.execute_args("INSERT INTO public.comment (article_id, id, parent_id, root_id, parent_depth, reply_to_id, depth, "
-                    " moderation_status, deleted, body, author_mode, display_name, display_language, scope_label, created_at) "
-                    "VALUES ($1, $2, $3, $4, $5, $3, $6, $7, false, $8, 1, $9, 'zh-CN', $10, pg_catalog.clock_timestamp())",
-                    article_id, cid, parent_id, root_id, pd, pd + 1,
-                    static_cast<std::int16_t>(init_status), body, display_name, scope);
-            } else {
-                db.execute_args("INSERT INTO public.comment (article_id, id, parent_id, root_id, parent_depth, reply_to_id, depth, "
-                    " moderation_status, deleted, body, author_mode, display_name, display_language, scope_label, created_at) "
-                    "VALUES ($1, $2, NULL, $2, NULL, NULL, 0, $3, false, $4, 1, $5, 'zh-CN', $6, pg_catalog.clock_timestamp())",
-                    article_id, cid, static_cast<std::int16_t>(init_status), body, display_name, scope);
+            if (parent_id > 0 && !parent_found) {
+                throw BusinessError(Rejection::NotFound, "Parent comment not available.");
             }
 
-            db.execute_args("UPDATE public.v1_anon_nullifier SET comment_id = $1 WHERE epoch = $2 AND nullifier_hex = $3 AND article_id = $4",
-                cid, epoch, nullifier, article_id);
-
-            db.execute_args("INSERT INTO public.v1_anon_comment_meta (article_id, comment_id, epoch, nullifier_hex, mgmt_pubkey_hex, proof_sha384) "
-                "VALUES ($1, $2, $3, $4, $5, $6)",
-                article_id, cid, epoch, nullifier, *mgmt_pk, proof_sha);
+            // Pipeline comment insert + nullifier back-link + anon meta insert in ONE strict-FIFO PG v3 RTT!
+            const std::array<pg::PgParam, 4> p_upd_null = {
+                pg::PgParam::i64(cid), pg::PgParam::i32(epoch), pg::PgParam::text_view(nullifier), pg::PgParam::i32(article_id),
+            };
+            const std::array<pg::PgParam, 6> p_meta = {
+                pg::PgParam::i32(article_id), pg::PgParam::i64(cid), pg::PgParam::i32(epoch),
+                pg::PgParam::text_view(nullifier), pg::PgParam::text_view(*mgmt_pk), pg::PgParam::bytea_view(proof_sha),
+            };
+            if (parent_id > 0) {
+                const std::array<pg::PgParam, 10> p_c = {
+                    pg::PgParam::i32(article_id), pg::PgParam::i64(cid), pg::PgParam::i64(parent_id),
+                    pg::PgParam::i64(root_id), pg::PgParam::i32(pd), pg::PgParam::i32(pd + 1),
+                    pg::PgParam::i16(init_status), pg::PgParam::text_view(body),
+                    pg::PgParam::text_view(display_name), pg::PgParam::text_view(scope),
+                };
+                const std::array<pg::PgPipelineItem, 3> ins_pipe = {{
+                    {"INSERT INTO public.comment (article_id, id, parent_id, root_id, parent_depth, reply_to_id, depth, "
+                     " moderation_status, deleted, body, author_mode, display_name, display_language, scope_label, created_at) "
+                     "VALUES ($1, $2, $3, $4, $5, $3, $6, $7, false, $8, 1, $9, 'zh-CN', $10, pg_catalog.clock_timestamp())",
+                     p_c, {}, true},
+                    {"UPDATE public.v1_anon_nullifier SET comment_id = $1 WHERE epoch = $2 AND nullifier_hex = $3 AND article_id = $4",
+                     p_upd_null, {}, true},
+                    {"INSERT INTO public.v1_anon_comment_meta (article_id, comment_id, epoch, nullifier_hex, mgmt_pubkey_hex, proof_sha384) "
+                     "VALUES ($1, $2, $3, $4, $5, $6)",
+                     p_meta, {}, true},
+                }};
+                db.execute_pipeline_discard(ins_pipe);
+            } else {
+                const std::array<pg::PgParam, 6> p_c = {
+                    pg::PgParam::i32(article_id), pg::PgParam::i64(cid), pg::PgParam::i16(init_status),
+                    pg::PgParam::text_view(body), pg::PgParam::text_view(display_name), pg::PgParam::text_view(scope),
+                };
+                const std::array<pg::PgPipelineItem, 3> ins_pipe = {{
+                    {"INSERT INTO public.comment (article_id, id, parent_id, root_id, parent_depth, reply_to_id, depth, "
+                     " moderation_status, deleted, body, author_mode, display_name, display_language, scope_label, created_at) "
+                     "VALUES ($1, $2, NULL, $2, NULL, NULL, 0, $3, false, $4, 1, $5, 'zh-CN', $6, pg_catalog.clock_timestamp())",
+                     p_c, {}, true},
+                    {"UPDATE public.v1_anon_nullifier SET comment_id = $1 WHERE epoch = $2 AND nullifier_hex = $3 AND article_id = $4",
+                     p_upd_null, {}, true},
+                    {"INSERT INTO public.v1_anon_comment_meta (article_id, comment_id, epoch, nullifier_hex, mgmt_pubkey_hex, proof_sha384) "
+                     "VALUES ($1, $2, $3, $4, $5, $6)",
+                     p_meta, {}, true},
+                }};
+                db.execute_pipeline_discard(ins_pipe);
+            }
         });
 
         return aeds_json_resp(json::obj(
@@ -854,11 +915,11 @@ void map_v1_zk_comments_endpoints(http::Router& router, ServerRuntimeContext& ru
         auto doc = decode_aeds_json_body(req, 65536);
         std::string nonce = std::string(doc.str_or("nonce"));
         if (!anon_mgmt_store().consume(nonce, cid, "status")) throw BusinessError(Rejection::Unauthorized, "Challenge expired.");
-        auto conn = runtime.pool.acquire(pg::DbClass::PublicRead);
         std::int32_t art_id = 0;
-        if (!verify_anon_mgmt_sig(conn.get(), cid, nonce, doc, "status", art_id)) {
+        if (!verify_anon_mgmt_sig_out_of_pool(runtime, cid, nonce, doc, "status", art_id)) {
             throw BusinessError(Rejection::Unauthorized, "Invalid ML-DSA-65 management signature.");
         }
+        auto conn = runtime.pool.acquire(pg::DbClass::PublicRead);
         auto r = conn.get().query_args("SELECT moderation_status, deleted, moderation_version FROM public.comment WHERE article_id = $1 AND id = $2",
             art_id, cid);
         if (r.empty()) throw BusinessError(Rejection::NotFound, "Comment not found.");
@@ -878,11 +939,11 @@ void map_v1_zk_comments_endpoints(http::Router& router, ServerRuntimeContext& ru
         if (content.empty() || !anon_mgmt_store().consume(nonce, cid, "edit")) {
             throw BusinessError(Rejection::Unauthorized, "Invalid challenge or content.");
         }
-        auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         std::int32_t art_id = 0;
-        if (!verify_anon_mgmt_sig(conn.get(), cid, nonce, doc, content, art_id)) {
+        if (!verify_anon_mgmt_sig_out_of_pool(runtime, cid, nonce, doc, content, art_id)) {
             throw BusinessError(Rejection::Unauthorized, "Invalid ML-DSA-65 management signature.");
         }
+        auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto screen = screen_comment_content(runtime, conn.get(), art_id, "", content, true);
         if (screen.blocked) throw BusinessError(Rejection::Forbidden, screen.reason);
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
@@ -898,11 +959,11 @@ void map_v1_zk_comments_endpoints(http::Router& router, ServerRuntimeContext& ru
         auto doc = decode_aeds_json_body(req, 65536);
         std::string nonce = std::string(doc.str_or("nonce"));
         if (!anon_mgmt_store().consume(nonce, cid, "delete")) throw BusinessError(Rejection::Unauthorized, "Invalid challenge.");
-        auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         std::int32_t art_id = 0;
-        if (!verify_anon_mgmt_sig(conn.get(), cid, nonce, doc, "delete", art_id)) {
+        if (!verify_anon_mgmt_sig_out_of_pool(runtime, cid, nonce, doc, "delete", art_id)) {
             throw BusinessError(Rejection::Unauthorized, "Invalid ML-DSA-65 management signature.");
         }
+        auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
             db.execute_args("UPDATE public.comment SET deleted = true, body = '', moderation_version = moderation_version + 1 WHERE article_id = $1 AND id = $2",
                 art_id, cid);
@@ -919,11 +980,11 @@ void map_v1_zk_comments_endpoints(http::Router& router, ServerRuntimeContext& ru
         if (reason.size() < 10 || !anon_mgmt_store().consume(nonce, cid, "appeal")) {
             throw BusinessError(Rejection::Invalid, "Invalid appeal challenge or reason.");
         }
-        auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         std::int32_t art_id = 0;
-        if (!verify_anon_mgmt_sig(conn.get(), cid, nonce, doc, reason, art_id)) {
+        if (!verify_anon_mgmt_sig_out_of_pool(runtime, cid, nonce, doc, reason, art_id)) {
             throw BusinessError(Rejection::Unauthorized, "Invalid ML-DSA-65 management signature.");
         }
+        auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
             db.execute_args("UPDATE public.comment SET moderation_status = 0, moderation_version = moderation_version + 1 WHERE article_id = $1 AND id = $2 AND moderation_status = 2",
                 art_id, cid);

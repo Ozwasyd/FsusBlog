@@ -603,6 +603,52 @@ struct AnalyzerTables {
     }
 };
 
+[[nodiscard]] inline std::uint8_t encode_utf8_cp_stack(char32_t cp, char out[4]) noexcept {
+    if (cp < 0x80) {
+        out[0] = static_cast<char>(cp);
+        return 1;
+    }
+    if (cp < 0x800) {
+        out[0] = static_cast<char>(0xC0 | (cp >> 6));
+        out[1] = static_cast<char>(0x80 | (cp & 0x3F));
+        return 2;
+    }
+    if (cp < 0x10000) {
+        out[0] = static_cast<char>(0xE0 | (cp >> 12));
+        out[1] = static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+        out[2] = static_cast<char>(0x80 | (cp & 0x3F));
+        return 3;
+    }
+    out[0] = static_cast<char>(0xF0 | (cp >> 18));
+    out[1] = static_cast<char>(0x80 | ((cp >> 12) & 0x3F));
+    out[2] = static_cast<char>(0x80 | ((cp >> 6) & 0x3F));
+    out[3] = static_cast<char>(0x80 | (cp & 0x3F));
+    return 4;
+}
+
+struct TokenizeScratch {
+    struct MappedChar {
+        char32_t cp;
+        std::size_t byte_start;
+        std::size_t byte_end;
+    };
+    std::string word_scratch;
+    std::vector<MappedChar> cjk_overflow;
+    std::u32string folded_buf;
+
+    TokenizeScratch() {
+        word_scratch.reserve(128);
+        folded_buf.reserve(4);
+    }
+
+    void reset() {
+        word_scratch.clear();
+        cjk_overflow.clear();
+        if (cjk_overflow.capacity() > 512) std::vector<MappedChar>{}.swap(cjk_overflow);
+        folded_buf.clear();
+    }
+};
+
 struct TokenSpan {
     std::uint32_t hash32 = 0;
     int position = 0;
@@ -671,27 +717,22 @@ void tokenize_text_into(std::string_view text, bool is_query, int& io_pos, std::
         return;
     }
 
-    // Streaming non-ASCII / CJK tokenizer (zero full-document MappedChar vector allocation!)
-    struct MappedChar {
-        char32_t cp;
-        std::size_t byte_start;
-        std::size_t byte_end;
-    };
+    // Streaming non-ASCII / CJK tokenizer (thread_local scratch + single-encode stack CJK UTF-8!)
+    using MappedChar = TokenizeScratch::MappedChar;
+    thread_local TokenizeScratch tscratch;
+    tscratch.reset();
 
     const std::size_t want = text.size() / 4 + 8;
     if (tokens.capacity() < want) tokens.reserve(want);
 
-    std::string word_scratch;
-    word_scratch.reserve(128);
+    std::string& word_scratch = tscratch.word_scratch;
     bool in_word = false;
     std::size_t word_byte_start = 0;
     std::size_t word_byte_end = 0;
 
     std::array<MappedChar, 64> cjk_stack{};
     std::size_t cjk_n = 0;
-    std::vector<MappedChar> cjk_overflow;
-    std::string cjk_scratch;
-    cjk_scratch.reserve(16);
+    std::vector<MappedChar>& cjk_overflow = tscratch.cjk_overflow;
 
     auto flush_word = [&]() {
         if (!in_word) return;
@@ -710,33 +751,35 @@ void tokenize_text_into(std::string_view text, bool is_query, int& io_pos, std::
         if (run_len == 0) return;
         const MappedChar* run = cjk_overflow.empty() ? cjk_stack.data() : cjk_overflow.data();
         if (tokens.size() < 32768) {
+            char cur_buf[4];
+            std::uint8_t cur_len = encode_utf8_cp_stack(run[0].cp, cur_buf);
             if (run_len == 1) {
-                cjk_scratch.clear();
-                append_utf8_cp(cjk_scratch, run[0].cp);
-                std::uint32_t h = hash_term(cjk_scratch);
+                std::uint32_t h = hash_term(std::string_view(cur_buf, cur_len));
                 tokens.push_back(TokenSpan{
                     h, io_pos++, 1, run[0].byte_start, run[0].byte_end, tables.is_stopword(h)
                 });
             } else {
                 for (std::size_t k = 0; k < run_len; ++k) {
                     if (!is_query) {
-                        cjk_scratch.clear();
-                        append_utf8_cp(cjk_scratch, run[k].cp);
-                        std::uint32_t uh = hash_term(cjk_scratch);
+                        std::uint32_t uh = hash_term(std::string_view(cur_buf, cur_len));
                         tokens.push_back(TokenSpan{
                             uh, io_pos + static_cast<int>(k), 1,
                             run[k].byte_start, run[k].byte_end, tables.is_stopword(uh)
                         });
                     }
                     if (k + 1 < run_len) {
-                        cjk_scratch.clear();
-                        append_utf8_cp(cjk_scratch, run[k].cp);
-                        append_utf8_cp(cjk_scratch, run[k + 1].cp);
-                        std::uint32_t bh = hash_term(cjk_scratch);
+                        char next_buf[4];
+                        const std::uint8_t next_len = encode_utf8_cp_stack(run[k + 1].cp, next_buf);
+                        char bi_buf[8];
+                        std::memcpy(bi_buf, cur_buf, cur_len);
+                        std::memcpy(bi_buf + cur_len, next_buf, next_len);
+                        std::uint32_t bh = hash_term(std::string_view(bi_buf, static_cast<std::size_t>(cur_len + next_len)));
                         tokens.push_back(TokenSpan{
                             bh, io_pos + static_cast<int>(k), 2,
                             run[k].byte_start, run[k + 1].byte_end, false
                         });
+                        std::memcpy(cur_buf, next_buf, next_len);
+                        cur_len = next_len;
                     }
                 }
                 io_pos += static_cast<int>(run_len);
@@ -785,8 +828,7 @@ void tokenize_text_into(std::string_view text, bool is_query, int& io_pos, std::
     };
 
     std::size_t idx = 0;
-    std::u32string folded_buf;
-    folded_buf.reserve(4);
+    std::u32string& folded_buf = tscratch.folded_buf;
     while (idx < text.size() && tokens.size() < 32768) {
         std::size_t start_b = idx;
         char32_t raw_cp = next_utf8_cp(text, idx);
@@ -811,23 +853,18 @@ void tokenize_text_into(std::string_view text, bool is_query, int& io_pos, std::
 template <typename OnToken>
 void stream_utf8_tokens(std::string_view text, bool is_query, OnToken&& on_token) {
     const auto& tables = AnalyzerTables::instance();
-    struct MappedChar {
-        char32_t cp;
-        std::size_t byte_start;
-        std::size_t byte_end;
-    };
+    using MappedChar = TokenizeScratch::MappedChar;
+    thread_local TokenizeScratch tscratch;
+    tscratch.reset();
 
-    std::string word_scratch;
-    word_scratch.reserve(128);
+    std::string& word_scratch = tscratch.word_scratch;
     bool in_word = false;
     std::size_t word_byte_start = 0;
     std::size_t word_byte_end = 0;
 
     std::array<MappedChar, 64> cjk_stack{};
     std::size_t cjk_n = 0;
-    std::vector<MappedChar> cjk_overflow;
-    std::string cjk_scratch;
-    cjk_scratch.reserve(16);
+    std::vector<MappedChar>& cjk_overflow = tscratch.cjk_overflow;
 
     std::size_t emitted = 0;
     bool stopped = false;
@@ -852,22 +889,25 @@ void stream_utf8_tokens(std::string_view text, bool is_query, OnToken&& on_token
         if (run_len == 0) return;
         const MappedChar* run = cjk_overflow.empty() ? cjk_stack.data() : cjk_overflow.data();
         if (!stopped) {
+            char cur_buf[4];
+            std::uint8_t cur_len = encode_utf8_cp_stack(run[0].cp, cur_buf);
             if (run_len == 1) {
-                cjk_scratch.clear();
-                append_utf8_cp(cjk_scratch, run[0].cp);
-                emit(hash_term(cjk_scratch), run[0].byte_start, run[0].byte_end);
+                emit(hash_term(std::string_view(cur_buf, cur_len)), run[0].byte_start, run[0].byte_end);
             } else {
                 for (std::size_t k = 0; k < run_len && !stopped; ++k) {
                     if (!is_query) {
-                        cjk_scratch.clear();
-                        append_utf8_cp(cjk_scratch, run[k].cp);
-                        emit(hash_term(cjk_scratch), run[k].byte_start, run[k].byte_end);
+                        emit(hash_term(std::string_view(cur_buf, cur_len)), run[k].byte_start, run[k].byte_end);
                     }
                     if (k + 1 < run_len && !stopped) {
-                        cjk_scratch.clear();
-                        append_utf8_cp(cjk_scratch, run[k].cp);
-                        append_utf8_cp(cjk_scratch, run[k + 1].cp);
-                        emit(hash_term(cjk_scratch), run[k].byte_start, run[k + 1].byte_end);
+                        char next_buf[4];
+                        const std::uint8_t next_len = encode_utf8_cp_stack(run[k + 1].cp, next_buf);
+                        char bi_buf[8];
+                        std::memcpy(bi_buf, cur_buf, cur_len);
+                        std::memcpy(bi_buf + cur_len, next_buf, next_len);
+                        emit(hash_term(std::string_view(bi_buf, static_cast<std::size_t>(cur_len + next_len))),
+                             run[k].byte_start, run[k + 1].byte_end);
+                        std::memcpy(cur_buf, next_buf, next_len);
+                        cur_len = next_len;
                     }
                 }
             }
@@ -917,8 +957,7 @@ void stream_utf8_tokens(std::string_view text, bool is_query, OnToken&& on_token
     };
 
     std::size_t idx = 0;
-    std::u32string folded_buf;
-    folded_buf.reserve(4);
+    std::u32string& folded_buf = tscratch.folded_buf;
     while (idx < text.size() && !stopped) {
         std::size_t start_b = idx;
         char32_t raw_cp = next_utf8_cp(text, idx);
@@ -972,19 +1011,64 @@ inline void write_varint(std::vector<std::uint8_t>& out, std::uint32_t v) {
     return (v + 7uz) & ~7uz;
 }
 
+// Lean search document metadata: avoids cloning ArticleRightsSummary (5 strings), body_html, and cover_url!
+struct SearchDocRecord {
+    std::int32_t id = 0;
+    std::int64_t revision = 1;
+    std::int32_t revision_no = 1;
+    std::int64_t published_generation = 1;
+    std::int32_t publication_no = 1;
+    std::int32_t views = 0;
+    std::int64_t created_at_ms = 0;
+    std::int64_t published_at_ms = 0;
+    std::int32_t category_id = 0;
+    std::string category_name;
+    std::shared_ptr<const PublishedRevisionText> revision_text;
+    std::vector<ArticleTag> tags;
+
+    [[nodiscard]] std::string_view title() const noexcept {
+        return revision_text ? std::string_view(revision_text->title) : std::string_view{};
+    }
+    [[nodiscard]] std::string_view body_markdown() const noexcept {
+        return revision_text ? std::string_view(revision_text->body_markdown) : std::string_view{};
+    }
+    [[nodiscard]] std::string_view summary() const noexcept {
+        return revision_text ? std::string_view(revision_text->summary) : std::string_view{};
+    }
+
+    [[nodiscard]] static SearchDocRecord from_published(const PublishedArticleRecord& a) {
+        SearchDocRecord out;
+        out.id = a.id;
+        out.revision = a.revision;
+        out.revision_no = a.revision_no;
+        out.published_generation = a.published_generation;
+        out.publication_no = a.publication_no;
+        out.views = a.views;
+        out.created_at_ms = a.created_at_ms;
+        out.published_at_ms = a.published_at_ms;
+        out.category_id = a.category_id;
+        out.category_name = a.category_name;
+        out.revision_text = a.revision_text;
+        out.tags = a.tags;
+        return out;
+    }
+};
+
 // Keep byte comparison and hashing on the same ordered fields.
-[[nodiscard]] auto search_doc_header_fields(const PublishedArticleRecord& a) noexcept {
+template <typename Rec>
+[[nodiscard]] auto search_doc_header_fields(const Rec& a) noexcept {
     return std::tuple{
         a.id, a.revision, a.published_generation, a.published_at_ms, a.category_id,
         std::string_view{a.category_name},
     };
 }
 
-[[nodiscard]] auto search_doc_text_fields(const PublishedArticleRecord& a) noexcept {
+template <typename Rec>
+[[nodiscard]] auto search_doc_text_fields(const Rec& a) noexcept {
     return std::tuple{a.title(), a.summary(), a.body_markdown()};
 }
 
-[[nodiscard]] bool same_search_doc(const PublishedArticleRecord& a, const PublishedArticleRecord& b) noexcept {
+[[nodiscard]] bool same_search_doc(const PublishedArticleRecord& a, const SearchDocRecord& b) noexcept {
     return search_doc_header_fields(a) == search_doc_header_fields(b) &&
            (a.revision_text == b.revision_text || search_doc_text_fields(a) == search_doc_text_fields(b)) &&
            std::ranges::equal(a.tags, b.tags, [](const ArticleTag& x, const ArticleTag& y) {
@@ -1045,7 +1129,7 @@ struct EncodedCorpusTerm {
 
 struct AnalyzedDoc {
     std::array<std::uint8_t, 32> fingerprint{};
-    PublishedArticleRecord article;
+    SearchDocRecord article;
     std::string plain_body;
     float doc_len = 1.0f;
     std::vector<std::pair<std::uint32_t, float>> term_weights;
@@ -1091,7 +1175,7 @@ struct AnalyzeScratch {
 
     auto doc = std::make_shared<AnalyzedDoc>();
     doc->fingerprint = fp;
-    doc->article = a;
+    doc->article = SearchDocRecord::from_published(a);
 
     // Zero-copy span extraction: headings & code blocks are slices of ext.body_text (0 heap std::string allocs!)
     auto ext = markdown::extract_for_search_spans(a.body_markdown());
@@ -1138,9 +1222,60 @@ struct AnalyzeScratch {
     ingest(a.summary(), 2.2f, true, 0);
     if (a.category_id > 0) ingest(a.category_name, 3.0f, true, 0);
     for (const auto& t : a.tags) ingest(t.name, 3.0f, true, 0);
-    for (const auto& h : ext.heading_spans) ingest(ext.slice(h), 2.5f, false, 0);
-    for (const auto& c : ext.code_block_spans) ingest(ext.slice(c), 1.4f, false, 0);
-    ingest(ext.body_text, 1.0f, true, 4);
+    if (!ext.body_text.empty()) {
+        int body_pos = 0;
+        tokenize_text_into(ext.body_text, false, body_pos, tks);
+        if (tks.size() < 32768 || (ext.heading_spans.empty() && ext.code_block_spans.empty())) [[likely]] {
+            // Single-pass body + heading + code-block ingestion (exact parity with separate span passes!)
+            total_toks += body_pos;
+            if (need_corpus_data) corpus_total_len += body_pos;
+            std::size_t hi = 0;
+            std::size_t ci = 0;
+            const std::size_t hn = ext.heading_spans.size();
+            const std::size_t cn = ext.code_block_spans.size();
+            int extra_pos = 0;
+            for (const auto& tk : tks) {
+                float w = 1.0f;
+                while (hi < hn && static_cast<std::size_t>(ext.heading_spans[hi].offset) + ext.heading_spans[hi].length <= tk.byte_start) {
+                    ++hi;
+                }
+                while (ci < cn && static_cast<std::size_t>(ext.code_block_spans[ci].offset) + ext.code_block_spans[ci].length <= tk.byte_start) {
+                    ++ci;
+                }
+                if (hi < hn && tk.byte_start >= ext.heading_spans[hi].offset &&
+                    tk.byte_end <= static_cast<std::size_t>(ext.heading_spans[hi].offset) + ext.heading_spans[hi].length) {
+                    w = 3.5f; // 1.0f body + 2.5f heading
+                    if (tk.width == 1) ++extra_pos;
+                } else if (ci < cn && tk.byte_start >= ext.code_block_spans[ci].offset &&
+                           tk.byte_end <= static_cast<std::size_t>(ext.code_block_spans[ci].offset) + ext.code_block_spans[ci].length) {
+                    w = 2.4f; // 1.0f body + 1.4f code block
+                    if (tk.width == 1) ++extra_pos;
+                }
+                if (!tk.is_stopword) wmap.emplace_or_get(tk.hash32, 0.0f) += w;
+                if (need_corpus_data) {
+                    std::uint32_t& tidx = corpus_term_idx.emplace_or_get(tk.hash32, std::numeric_limits<std::uint32_t>::max());
+                    if (tidx == std::numeric_limits<std::uint32_t>::max()) {
+                        tidx = static_cast<std::uint32_t>(corpus_accs.size());
+                        corpus_accs.push_back(CorpusTermAcc{tk.hash32, 0, 0, 0, 0, 0});
+                    }
+                    auto& f = corpus_accs[tidx];
+                    ++f.body_tf;
+                    if (!tk.is_stopword && f.pos_count < 256) {
+                        flat_positions.emplace_back(tidx, CorpusPosition{tk.position, 4, tk.width});
+                        ++f.pos_count;
+                        max_pos_end = std::max(max_pos_end, tk.position + tk.width);
+                        ++pos_count;
+                    }
+                }
+            }
+            total_toks += extra_pos;
+        } else {
+            // Giant document >= 32768 tokens: preserve exact per-pass 32768 token cap semantics
+            for (const auto& h : ext.heading_spans) ingest(ext.slice(h), 2.5f, false, 0);
+            for (const auto& c : ext.code_block_spans) ingest(ext.slice(c), 1.4f, false, 0);
+            ingest(ext.body_text, 1.0f, true, 4);
+        }
+    }
 
     doc->doc_len = static_cast<float>(std::max(1, total_toks));
     doc->term_weights.reserve(wmap.size());
@@ -1206,6 +1341,13 @@ struct AnalyzeScratch {
 // Build-time mapping from a term hash to the dense run assigned on first use.
 class DenseTermSlots {
 public:
+    explicit DenseTermSlots(std::size_t expected_terms = 0) {
+        std::size_t cap = 64;
+        const std::size_t target = (expected_terms * 4) / 3 + 1;
+        while (cap < target && cap < (1uz << 24)) cap <<= 1;
+        slots_.resize(cap);
+    }
+
     [[nodiscard]] std::uint32_t find_or_insert(std::uint32_t hash, std::uint32_t next_index) {
         auto* slot = &locate(slots_, hash);
         if (slot->run_plus_one) return slot->run_plus_one - 1;
@@ -1226,7 +1368,7 @@ private:
         std::uint32_t hash = 0;
         std::uint32_t run_plus_one = 0; // zero denotes an empty slot, not an empty hash
     };
-    std::vector<Slot> slots_ = std::vector<Slot>(64);
+    std::vector<Slot> slots_;
 
     static Slot& locate(std::span<Slot> table, std::uint32_t hash) noexcept {
         const auto mask = table.size() - 1;
@@ -1236,6 +1378,14 @@ private:
         return table[i];
     }
 };
+
+inline void write_varint_ptr(std::uint8_t*& dst, std::uint32_t v) noexcept {
+    while (v >= 0x80u) {
+        *dst++ = static_cast<std::uint8_t>((v & 0x7Fu) | 0x80u);
+        v >>= 7;
+    }
+    *dst++ = static_cast<std::uint8_t>(v);
+}
 
 // Encodes one FSPK v4 / FHS2 v4 shard package directly from AnalyzedDoc pointers (zero copy!)
 [[nodiscard]] std::vector<std::uint8_t> encode_fspk_v4_shard(std::span<const AnalyzedDoc* const> docs) {
@@ -1251,16 +1401,19 @@ private:
         std::uint32_t cursor = 0;
         std::uint32_t count = 0;
     };
-    DenseTermSlots slots;
-    std::vector<TermRun> runs;
-    std::vector<std::uint64_t> ordered_terms;
-
     std::size_t payload_bytes = 0;
     std::size_t posting_count = 0;
     for (const auto* d : docs) {
         payload_bytes += d->corpus_posting_payload.size();
         posting_count += d->corpus_terms.size();
     }
+    const std::size_t est_terms = std::min(posting_count, std::max<std::size_t>(docs.size() * 16, 64));
+    DenseTermSlots slots(est_terms);
+    std::vector<TermRun> runs;
+    runs.reserve(est_terms);
+    std::vector<std::uint64_t> ordered_terms;
+    ordered_terms.reserve(est_terms);
+
     std::vector<std::uint32_t> posting_runs;
     posting_runs.reserve(posting_count);
     for (const auto* d : docs) {
@@ -1303,21 +1456,25 @@ private:
     };
     std::vector<TermRow> term_rows;
     term_rows.reserve(runs.size());
-    std::vector<std::uint8_t> posting_bytes;
-    posting_bytes.reserve(payload_bytes + item_count * 2 + runs.size());
+    // Pre-allocate exact worst-case posting buffer (5B max varint per run + 5B max varint per item + payload_bytes)
+    // and stream directly through a raw cursor with memcpy (0 vector resize checks!)
+    std::vector<std::uint8_t> posting_bytes(payload_bytes + static_cast<std::size_t>(item_count) * 5 + runs.size() * 5);
+    std::uint8_t* const pbase = posting_bytes.data();
+    std::uint8_t* pcur = pbase;
 
     for (const auto key : ordered_terms) {
         const auto hash = static_cast<std::uint32_t>(key >> 32);
         const auto& run = runs[static_cast<std::uint32_t>(key)];
         const auto plist = std::span(postings).subspan(run.cursor - run.count, run.count);
-        auto start = static_cast<std::int32_t>(posting_bytes.size());
-        write_varint(posting_bytes, static_cast<std::uint32_t>(plist.size()));
+        const auto start = static_cast<std::int32_t>(pcur - pbase);
+        write_varint_ptr(pcur, static_cast<std::uint32_t>(plist.size()));
         std::int32_t prev_id = 0;
         bool has_pos = false;
         for (const auto& p : plist) {
-            write_varint(posting_bytes, static_cast<std::uint32_t>(p.article_id - prev_id));
+            write_varint_ptr(pcur, static_cast<std::uint32_t>(p.article_id - prev_id));
             prev_id = p.article_id;
-            posting_bytes.insert(posting_bytes.end(), p.payload, p.payload + p.size);
+            std::memcpy(pcur, p.payload, p.size);
+            pcur += p.size;
             // The position-count varint starts immediately after the three
             // frequency bytes. Its first byte is zero only for count zero.
             has_pos |= p.payload[3] != 0;
@@ -1325,9 +1482,10 @@ private:
         float idf = static_cast<float>(std::log(1.0 + (static_cast<double>(docs.size()) - static_cast<double>(plist.size()) + 0.5) /
                                                       (static_cast<double>(plist.size()) + 0.5)));
         term_rows.push_back(TermRow{
-            hash, idf, start, static_cast<std::int32_t>(posting_bytes.size()) - start, has_pos
+            hash, idf, start, static_cast<std::int32_t>(pcur - pbase) - start, has_pos
         });
     }
+    posting_bytes.resize(static_cast<std::size_t>(pcur - pbase));
 
     std::vector<std::uint8_t> strings_blob;
     auto append_str = [&](std::string_view sv) -> std::pair<std::int32_t, std::uint16_t> {
@@ -1592,9 +1750,11 @@ struct LiveSegmentRef {
         TermPostingsBlock term;
         std::uint32_t hash;
     };
+    const std::size_t est_seg_terms = std::min(total_postings, std::max<std::size_t>(seg->doc_ptrs.size() * 24, 64));
     std::vector<TermRun> terms;
+    terms.reserve(est_seg_terms);
     {
-        DenseTermSlots slots;
+        DenseTermSlots slots(est_seg_terms);
         for (const AnalyzedDoc* doc : seg->doc_ptrs) {
             for (const auto& [term_h, _] : doc->term_weights) {
                 const auto index = slots.find_or_insert(term_h, static_cast<std::uint32_t>(terms.size()));
@@ -1692,7 +1852,7 @@ struct AsciiQueryFilter {
 }
 
 [[nodiscard]] SnippetResult extract_snippet_and_highlights(
-    const PublishedArticleRecord& a,
+    const SearchDocRecord& a,
     std::string_view plain_body,
     std::span<const std::uint32_t> query_hashes,
     const AsciiQueryFilter& qfilter) {
@@ -2000,7 +2160,7 @@ struct PageCacheKey {
 };
 
 struct SharedPageRecord {
-    PageCacheKey key;
+    std::shared_ptr<const PageCacheKey> key;
     std::shared_ptr<const std::vector<std::uint8_t>> ram_bytes; // empty when spooled to disk
     std::shared_ptr<const std::vector<std::uint8_t>> gzip_bytes; // precompressed level-1 gzip for zero-CPU reactor send
     std::uint64_t spool_offset = 0;
@@ -2009,6 +2169,31 @@ struct SharedPageRecord {
     std::string sha256_hex;
     std::string quoted_etag;
 };
+
+inline std::pair<std::size_t, std::size_t> common_prefix_suffix_swar(
+    std::span<const std::uint8_t> prev,
+    std::span<const std::uint8_t> target) noexcept {
+    const std::size_t min_len = std::min(prev.size(), target.size());
+    std::size_t prefix = 0;
+    while (prefix + 8 <= min_len &&
+           read_u64_le(prev.data() + prefix) == read_u64_le(target.data() + prefix)) {
+        prefix += 8;
+    }
+    while (prefix < min_len && prev[prefix] == target[prefix]) ++prefix;
+
+    std::size_t suffix = 0;
+    const std::size_t max_suffix = min_len - prefix;
+    while (suffix + 8 <= max_suffix &&
+           read_u64_le(prev.data() + prev.size() - suffix - 8) ==
+               read_u64_le(target.data() + target.size() - suffix - 8)) {
+        suffix += 8;
+    }
+    while (suffix < max_suffix &&
+           prev[prev.size() - 1 - suffix] == target[target.size() - 1 - suffix]) {
+        ++suffix;
+    }
+    return {prefix, suffix};
+}
 
 } // namespace
 
@@ -2020,20 +2205,7 @@ std::optional<std::vector<std::uint8_t>> create_fspk_delta_patch(
     std::span<const std::uint8_t> target_bytes,
     std::size_t max_patch_bytes) {
     if (previous_bytes.empty() || target_bytes.empty()) return std::nullopt;
-    const std::size_t min_len = std::min(previous_bytes.size(), target_bytes.size());
-    std::size_t prefix = 0;
-    while (prefix + 8 <= min_len &&
-           read_u64_le(previous_bytes.data() + prefix) == read_u64_le(target_bytes.data() + prefix)) {
-        prefix += 8;
-    }
-    while (prefix < min_len && previous_bytes[prefix] == target_bytes[prefix]) ++prefix;
-
-    std::size_t suffix = 0;
-    const std::size_t max_suffix = min_len - prefix;
-    while (suffix < max_suffix &&
-           previous_bytes[previous_bytes.size() - 1 - suffix] == target_bytes[target_bytes.size() - 1 - suffix]) {
-        ++suffix;
-    }
+    const auto [prefix, suffix] = common_prefix_suffix_swar(previous_bytes, target_bytes);
 
     const std::size_t mid_len = target_bytes.size() - prefix - suffix;
     const std::size_t patch_len = 24 + mid_len;
@@ -2426,8 +2598,8 @@ void PublicSearchEngine::build_incremental(
         if (prev_impl) {
             const auto& prev_src = !prev_impl->local_pages.empty() ? prev_impl->local_pages : prev_impl->wide_pages;
             for (const auto& pp : prev_src) {
-                if (pp.ram_bytes && !pp.key.docs.empty()) {
-                    prev_pages_by_first_id.emplace(pp.key.docs.front().first, &pp);
+                if (pp.ram_bytes && pp.key && !pp.key->docs.empty()) {
+                    prev_pages_by_first_id.emplace(pp.key->docs.front().first, &pp);
                 }
             }
         }
@@ -2473,15 +2645,24 @@ void PublicSearchEngine::build_incremental(
         auto gzip_eligible = [](std::size_t size) noexcept {
             return size >= 1024 && size <= 4 * 1024 * 1024;
         };
+        auto slice_matches_key = [](DocSlice slice, const PageCacheKey& k) noexcept {
+            if (k.docs.size() != slice.size()) return false;
+            for (std::size_t idx = 0; idx < slice.size(); ++idx) {
+                if (k.docs[idx].first != slice[idx]->article.id ||
+                    k.docs[idx].second != slice[idx]->fingerprint) {
+                    return false;
+                }
+            }
+            return true;
+        };
         std::vector<std::size_t> pages_to_prepare;
         for (std::size_t i = 0; i < slices.size(); ++i) {
             auto& rec = built_pages[i];
-            rec.key.docs.reserve(slices[i].size());
-            for (const auto* d : slices[i]) rec.key.docs.emplace_back(d->article.id, d->fingerprint);
-
-            if (!rec.key.docs.empty()) {
-                if (auto pit = prev_pages_by_first_id.find(rec.key.docs.front().first);
-                    pit != prev_pages_by_first_id.end() && pit->second->key == rec.key) {
+            if (!slices[i].empty()) {
+                if (auto pit = prev_pages_by_first_id.find(slices[i].front()->article.id);
+                    pit != prev_pages_by_first_id.end() && pit->second->key &&
+                    slice_matches_key(slices[i], *pit->second->key)) {
+                    rec.key = pit->second->key;
                     rec.ram_bytes = pit->second->ram_bytes;
                     if (may_build_local) rec.gzip_bytes = pit->second->gzip_bytes;
                     rec.byte_length = pit->second->byte_length;
@@ -2496,6 +2677,10 @@ void PublicSearchEngine::build_incremental(
                     continue;
                 }
             }
+            auto new_key = std::make_shared<PageCacheKey>();
+            new_key->docs.reserve(slices[i].size());
+            for (const auto* d : slices[i]) new_key->docs.emplace_back(d->article.id, d->fingerprint);
+            rec.key = std::move(new_key);
             pages_to_prepare.push_back(i);
         }
 
@@ -2506,9 +2691,12 @@ void PublicSearchEngine::build_incremental(
             const auto size = last.spool_offset + last.byte_length;
             const bool local_would_fit = may_build_local &&
                 size <= wire::limits::SearchCorpusTotalBytes;
+            auto keys_equal = [](const SharedPageRecord& x, const SharedPageRecord& y) noexcept {
+                if (x.key == y.key) return true;
+                return x.key && y.key && *x.key == *y.key;
+            };
             if (!local_would_fit && size > wide_ram_cap_bytes &&
-                std::ranges::equal(built_pages, prev_impl->wide_pages, {}, &SharedPageRecord::key,
-                                   &SharedPageRecord::key)) {
+                std::ranges::equal(built_pages, prev_impl->wide_pages, keys_equal)) {
                 built_pages = prev_impl->wide_pages;
                 reused_pages = built_pages.size();
                 pages_to_prepare.clear();
@@ -2608,12 +2796,7 @@ void PublicSearchEngine::build_incremental(
                     if (basis.empty() || target.empty() ||
                         basis.size() > wire::limits::SearchCorpusPatchPageBytes ||
                         target.size() > wire::limits::SearchCorpusPatchPageBytes) continue;
-                    const std::size_t common = std::min(basis.size(), target.size());
-                    std::size_t prefix = 0;
-                    while (prefix < common && basis[prefix] == target[prefix]) ++prefix;
-                    std::size_t suffix = 0;
-                    while (suffix < common - prefix &&
-                           basis[basis.size() - 1 - suffix] == target[target.size() - 1 - suffix]) ++suffix;
+                    const auto [prefix, suffix] = common_prefix_suffix_swar(basis, target);
                     const std::size_t lit_len = target.size() - prefix - suffix;
                     const std::size_t patch_len = wire::layouts::SearchCorpusPatchHeaderSize + lit_len;
                     const std::size_t budget = std::min<std::size_t>(wire::limits::SearchCorpusPatchBytes, target.size() / 2);
@@ -2855,7 +3038,7 @@ SearchPageResult PublicSearchEngine::search_page(
 
     const bool has_filter = category_id.has_value() || tag_id.has_value();
     const bool exact_single_latest = sort_latest && !has_filter && qterms.size() == 1;
-    auto passes_filter = [&](const PublishedArticleRecord& a) noexcept -> bool {
+    auto passes_filter = [&](const SearchDocRecord& a) noexcept -> bool {
         if (category_id.has_value() && a.category_id != *category_id) return false;
         if (tag_id.has_value()) {
             for (const auto& t : a.tags) {
@@ -3606,27 +3789,54 @@ std::vector<std::uint8_t> PublicSearchEngine::encode_legacy_fas4_frame(
     std::span<const SearchHit> hits,
     std::span<const PublishedArticleRecord> all_articles) const {
     using namespace wire;
+    struct HitMetaView {
+        std::int32_t id = 0;
+        std::int32_t views = 0;
+        std::int64_t created_at_ms = 0;
+        std::int32_t category_id = 0;
+        std::int64_t revision = 1;
+        std::int32_t revision_no = 1;
+        std::int64_t published_generation = 1;
+        std::int32_t publication_no = 1;
+        std::string_view title;
+        std::string_view summary;
+        std::string_view category_name;
+        std::span<const ArticleTag> tags;
+
+        static HitMetaView from(const SearchDocRecord& r) noexcept {
+            return {r.id, r.views, r.created_at_ms, r.category_id, r.revision, r.revision_no,
+                    r.published_generation, r.publication_no, r.title(), r.summary(),
+                    r.category_name, r.tags};
+        }
+        static HitMetaView from(const PublishedArticleRecord& r) noexcept {
+            return {r.id, r.views, r.created_at_ms, r.category_id, r.revision, r.revision_no,
+                    r.published_generation, r.publication_no, r.title(), r.summary(),
+                    r.category_name, r.tags};
+        }
+    };
     // O(1) article lookup via impl_->doc_loc_by_id (eliminates per-request O(N) unordered_map rebuild!)
-    std::vector<const PublishedArticleRecord*> matched;
+    std::vector<HitMetaView> matched;
     matched.reserve(hits.size());
     std::size_t var_bytes = 0;
 
     std::unordered_map<std::int32_t, const PublishedArticleRecord*> fallback_map;
     for (const auto& h : hits) {
-        const PublishedArticleRecord* a = nullptr;
+        std::optional<HitMetaView> v;
         if (impl_) {
-            if (const auto* d = impl_->find_doc(h.article_id)) a = &d->article;
+            if (const auto* d = impl_->find_doc(h.article_id)) v = HitMetaView::from(d->article);
         }
-        if (!a) {
+        if (!v) {
             if (fallback_map.empty() && !all_articles.empty()) {
                 fallback_map.reserve(all_articles.size());
                 for (const auto& ar : all_articles) fallback_map[ar.id] = &ar;
             }
-            if (auto it = fallback_map.find(h.article_id); it != fallback_map.end()) a = it->second;
+            if (auto it = fallback_map.find(h.article_id); it != fallback_map.end()) {
+                v = HitMetaView::from(*it->second);
+            }
         }
-        if (!a) continue;
-        matched.push_back(a);
-        var_bytes += a->summary().size() + a->tags.size() * layouts::ArticleSearchTagPodSize;
+        if (!v) continue;
+        var_bytes += v->summary.size() + v->tags.size() * layouts::ArticleSearchTagPodSize;
+        matched.push_back(*v);
     }
 
     constexpr std::size_t kItemFixed = layouts::ArticleSearchItemPodSize + 8 + layouts::ArticlePublicationCoordinateBytes;
@@ -3647,25 +3857,25 @@ std::vector<std::uint8_t> PublicSearchEngine::encode_legacy_fas4_frame(
     };
 
     std::size_t off = 12;
-    for (const auto* a : matched) {
-        const auto summary = a->summary();
+    for (const auto& a : matched) {
+        const auto summary = a.summary;
         std::uint8_t* rec = bytes + off;
-        write_i32_le(rec + layouts::ArticleIdOffset, a->id);
-        write_i32_le(rec + layouts::ArticleViewsOffset, a->views);
-        write_i64_le(rec + layouts::ArticleCreatedAtOffset, a->created_at_ms);
-        write_i32_le(rec + layouts::ArticleCategoryIdOffset, a->category_id);
-        copy_utf8_trunc(rec + layouts::ArticleSearchTitleOffset, layouts::ArticleSearchTitleBytes, a->title());
-        if (a->category_id > 0) {
-            copy_utf8_trunc(rec + layouts::ArticleSearchCategoryOffset, layouts::ArticleSearchCategoryBytes, a->category_name);
+        write_i32_le(rec + layouts::ArticleIdOffset, a.id);
+        write_i32_le(rec + layouts::ArticleViewsOffset, a.views);
+        write_i64_le(rec + layouts::ArticleCreatedAtOffset, a.created_at_ms);
+        write_i32_le(rec + layouts::ArticleCategoryIdOffset, a.category_id);
+        copy_utf8_trunc(rec + layouts::ArticleSearchTitleOffset, layouts::ArticleSearchTitleBytes, a.title);
+        if (a.category_id > 0) {
+            copy_utf8_trunc(rec + layouts::ArticleSearchCategoryOffset, layouts::ArticleSearchCategoryBytes, a.category_name);
         }
         write_i32_le(rec + layouts::ArticleSearchSummaryOffset, 0);
         write_i32_le(rec + layouts::ArticleSearchSummaryOffset + 4, static_cast<std::int32_t>(summary.size()));
         rec[layouts::ArticleSearchDeletedOffset + 1] = 1;
         off += layouts::ArticleSearchItemPodSize;
 
-        write_i32_le(bytes + off, static_cast<std::int32_t>(a->tags.size()));
+        write_i32_le(bytes + off, static_cast<std::int32_t>(a.tags.size()));
         off += 4;
-        for (const auto& t : a->tags) {
+        for (const auto& t : a.tags) {
             std::uint8_t* trec = bytes + off;
             write_i32_le(trec + 0, t.id);
             copy_utf8_trunc(trec + 4, layouts::ArticleSearchTagPodSize - 4, t.name);
@@ -3680,10 +3890,10 @@ std::vector<std::uint8_t> PublicSearchEngine::encode_legacy_fas4_frame(
         }
 
         std::uint8_t* coord = bytes + off;
-        write_i64_le(coord + 0, a->revision);
-        write_i32_le(coord + 8, a->revision_no > 0 ? a->revision_no : static_cast<std::int32_t>(a->revision));
-        write_i64_le(coord + 12, a->published_generation);
-        write_i32_le(coord + 20, a->publication_no > 0 ? a->publication_no : 1);
+        write_i64_le(coord + 0, a.revision);
+        write_i32_le(coord + 8, a.revision_no > 0 ? a.revision_no : static_cast<std::int32_t>(a.revision));
+        write_i64_le(coord + 12, a.published_generation);
+        write_i32_le(coord + 20, a.publication_no > 0 ? a.publication_no : 1);
         off += layouts::ArticlePublicationCoordinateBytes;
     }
 
@@ -3702,10 +3912,33 @@ std::vector<std::uint8_t> PublicSearchEngine::encode_public_search_v2_frame(
     std::int32_t exact_relaxed_count) const {
     using namespace wire;
 
-    // Resolve matched article pointers with zero string/vector copies
+    // Resolve matched article views with zero string/vector copies
     struct ResolvedHit {
-        const SearchHit* hit;
-        const PublishedArticleRecord* article;
+        const SearchHit* hit = nullptr;
+        std::int32_t id = 0;
+        std::int64_t revision = 1;
+        std::int32_t revision_no = 1;
+        std::int64_t published_generation = 1;
+        std::int32_t publication_no = 1;
+        std::int64_t published_at_ms = 0;
+        std::int64_t created_at_ms = 0;
+        std::int32_t views = 0;
+        std::int32_t category_id = 0;
+        std::string_view category_name;
+        std::string_view title;
+        std::string_view summary;
+        std::span<const ArticleTag> tags;
+
+        static ResolvedHit from(const SearchHit* h, const SearchDocRecord& r) noexcept {
+            return {h, r.id, r.revision, r.revision_no, r.published_generation, r.publication_no,
+                    r.published_at_ms, r.created_at_ms, r.views, r.category_id,
+                    r.category_name, r.title(), r.summary(), r.tags};
+        }
+        static ResolvedHit from(const SearchHit* h, const PublishedArticleRecord& r) noexcept {
+            return {h, r.id, r.revision, r.revision_no, r.published_generation, r.publication_no,
+                    r.published_at_ms, r.created_at_ms, r.views, r.category_id,
+                    r.category_name, r.title(), r.summary(), r.tags};
+        }
     };
     std::array<ResolvedHit, 32> stack_resolved{};
     std::size_t resolved_n = 0;
@@ -3716,28 +3949,29 @@ std::vector<std::uint8_t> PublicSearchEngine::encode_public_search_v2_frame(
     std::int32_t relx = 0;
     std::size_t est_bytes = 64 + next_cursor.size();
     for (const auto& h : page_hits) {
-        const PublishedArticleRecord* ap = nullptr;
+        std::optional<ResolvedHit> rh;
         if (impl_) {
-            if (const auto* d = impl_->find_doc(h.article_id)) ap = &d->article;
+            if (const auto* d = impl_->find_doc(h.article_id)) rh = ResolvedHit::from(&h, d->article);
         }
-        if (!ap) {
+        if (!rh) {
             if (fallback_map.empty() && !all_articles.empty()) {
                 fallback_map.reserve(all_articles.size());
                 for (const auto& ar : all_articles) fallback_map[ar.id] = &ar;
             }
-            if (auto it = fallback_map.find(h.article_id); it != fallback_map.end()) ap = it->second;
+            if (auto it = fallback_map.find(h.article_id); it != fallback_map.end()) {
+                rh = ResolvedHit::from(&h, *it->second);
+            }
         }
-        if (!ap) continue;
+        if (!rh) continue;
         if (h.match_tier == PublicSearchMatchTier::Primary) ++prim;
         else ++relx;
-        est_bytes += 96 + ap->category_name.size() + ap->title().size() + ap->summary().size() +
-                     h.snippet.size() + ap->tags.size() * 20 + h.highlights.size() * 8;
-        ResolvedHit rh{&h, ap};
+        est_bytes += 96 + rh->category_name.size() + rh->title.size() + rh->summary.size() +
+                     h.snippet.size() + rh->tags.size() * 20 + h.highlights.size() * 8;
         if (resolved_n < stack_resolved.size() && overflow_resolved.empty()) {
-            stack_resolved[resolved_n++] = rh;
+            stack_resolved[resolved_n++] = *rh;
         } else {
             if (overflow_resolved.empty()) overflow_resolved.assign(stack_resolved.begin(), stack_resolved.end());
-            overflow_resolved.push_back(rh);
+            overflow_resolved.push_back(*rh);
             resolved_n = overflow_resolved.size();
         }
     }
@@ -3789,13 +4023,12 @@ std::vector<std::uint8_t> PublicSearchEngine::encode_public_search_v2_frame(
      .text(next_cursor, limits::PublicSearchCursorMaxBytes)
      .i32(static_cast<std::int32_t>(resolved.size()));
 
-    for (const auto& [hp, ap] : resolved) {
-        const auto& h = *hp;
-        const auto& a = *ap;
-        const auto title = a.title();
+    for (const auto& a : resolved) {
+        const auto& h = *a.hit;
+        const auto title = a.title;
         const std::int32_t rev_no = a.revision_no > 0 ? a.revision_no : static_cast<std::int32_t>(a.revision);
         const std::int32_t pub_no = a.publication_no > 0 ? a.publication_no : 1;
-        const std::string_view cat_name = (a.category_id > 0) ? std::string_view(a.category_name) : std::string_view{};
+        const std::string_view cat_name = (a.category_id > 0) ? a.category_name : std::string_view{};
         if (a.id <= 0 || a.revision <= 0 || rev_no <= 0 || a.published_generation <= 0 || pub_no <= 0) {
             throw ProtocolError("Invalid public search hit coordinates.");
         }
@@ -3831,7 +4064,7 @@ std::vector<std::uint8_t> PublicSearchEngine::encode_public_search_v2_frame(
             w.i32(t.id).text(t.name, limits::TaxonomyNameBytes);
         }
         w.text(title, limits::TitleBytes)
-         .text(a.summary(), limits::PublicSearchSummaryBytes)
+         .text(a.summary, limits::PublicSearchSummaryBytes)
          .u8(static_cast<std::uint8_t>(h.match_tier))
          .u8(static_cast<std::uint8_t>(h.snippet_field))
          .text(h.snippet, limits::PublicSearchSnippetMaxBytes)

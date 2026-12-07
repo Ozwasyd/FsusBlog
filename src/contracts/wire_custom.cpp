@@ -288,41 +288,103 @@ std::vector<std::uint8_t> encode_article_detail_frame(
     return frame;
 }
 
-std::vector<std::uint8_t> encode_article_hot_frame_ptrs(
-    std::int64_t /*generation*/,
-    std::span<const PublishedArticleRecord* const> hot_items) {
+namespace {
+
+struct PreparedHotData {
+    std::vector<std::uint8_t> title_blob;
+    std::array<std::size_t, wire::limits::PublicArticleHotMaxSize + 1> prefix_blob_len{};
+    std::array<std::uint8_t, wire::limits::PublicArticleHotMaxSize * wire::layouts::ArticleHotRecordSize> records{};
+    std::size_t count = 0;
+};
+
+[[nodiscard]] PreparedHotData prepare_article_hot_data(std::span<const PublishedArticleRecord* const> hot_items) {
     using namespace wire;
     check_proto(hot_items.size() <= limits::PublicArticleHotMaxSize, "Too many popular articles");
-    std::size_t blob_size = 0;
+    PreparedHotData out;
+    out.count = hot_items.size();
+    // 256-slot open-addressed stack set (item.id > 0, so 0 is empty sentinel; max load 100/256 < 0.40)
+    std::array<std::int32_t, 256> seen{};
+    std::size_t total_blob = 0;
     for (std::size_t i = 0; i < hot_items.size(); ++i) {
         const auto& item = *hot_items[i];
         check_proto(item.id > 0 && item.views >= 0, "Invalid popular article identity or views");
-        for (std::size_t j = 0; j < i; ++j) {
-            check_proto(hot_items[j]->id != item.id, "Invalid popular article identity or views");
+        std::size_t slot = (static_cast<std::uint32_t>(item.id) * 0x9E3779B1u) >> 24;
+        while (seen[slot] != 0) {
+            check_proto(seen[slot] != item.id, "Invalid popular article identity or views");
+            slot = (slot + 1u) & 255u;
         }
+        seen[slot] = item.id;
         const auto title = item.title();
         check_utf8_no_nul(title, limits::TitleBytes, "Popular article title exceeds limit");
-        blob_size += title.size();
+        total_blob += title.size();
     }
-
-    const std::size_t records_at = layouts::ArticleHotHeaderSize + blob_size;
-    const std::size_t total_payload = records_at + hot_items.size() * layouts::ArticleHotRecordSize;
-    std::vector<std::uint8_t> frame(Aeds::HeaderSize + total_payload, 0);
-    std::uint8_t* pay = frame.data() + Aeds::HeaderSize;
-    write_i32_le(pay + 0, static_cast<std::int32_t>(hot_items.size()));
-    write_i32_le(pay + 4, static_cast<std::int32_t>(blob_size));
-
+    out.title_blob.resize(total_blob);
     std::int32_t offset = 0;
-    std::uint8_t* blob_base = pay + layouts::ArticleHotHeaderSize;
+    std::uint8_t* blob_base = out.title_blob.data();
+    out.prefix_blob_len[0] = 0;
     for (std::size_t i = 0; i < hot_items.size(); ++i) {
         const auto& item = *hot_items[i];
-        std::uint8_t* rec = pay + records_at + i * layouts::ArticleHotRecordSize;
+        const auto title = item.title();
+        std::uint8_t* rec = out.records.data() + i * layouts::ArticleHotRecordSize;
         write_i32_le(rec + 0, item.id);
         write_i32_le(rec + layouts::ArticleHotViewsOffset, item.views);
-        write_slice(rec + layouts::ArticleHotTitleOffset, blob_base, item.title(), offset);
+        write_i32_le(rec + layouts::ArticleHotTitleOffset, offset);
+        write_i32_le(rec + layouts::ArticleHotTitleOffset + 4, static_cast<std::int32_t>(title.size()));
+        if (!title.empty()) {
+            std::memcpy(blob_base + offset, title.data(), title.size());
+            offset += static_cast<std::int32_t>(title.size());
+        }
+        out.prefix_blob_len[i + 1] = static_cast<std::size_t>(offset);
+    }
+    return out;
+}
+
+[[nodiscard]] std::vector<std::uint8_t> build_hot_frame_from_prepared(
+    const PreparedHotData& prep, std::size_t take) {
+    using namespace wire;
+    const std::size_t blob_size = prep.prefix_blob_len[take];
+    const std::size_t records_bytes = take * layouts::ArticleHotRecordSize;
+    const std::size_t records_at = layouts::ArticleHotHeaderSize + blob_size;
+    const std::size_t total_payload = records_at + records_bytes;
+    std::vector<std::uint8_t> frame(Aeds::HeaderSize + total_payload);
+    std::uint8_t* pay = frame.data() + Aeds::HeaderSize;
+    write_i32_le(pay + 0, static_cast<std::int32_t>(take));
+    write_i32_le(pay + 4, static_cast<std::int32_t>(blob_size));
+    if (blob_size > 0) {
+        std::memcpy(pay + layouts::ArticleHotHeaderSize, prep.title_blob.data(), blob_size);
+    }
+    if (records_bytes > 0) {
+        std::memcpy(pay + records_at, prep.records.data(), records_bytes);
     }
     Aeds::seal_in_place(frame, FrameType::ArticleHot);
     return frame;
+}
+
+} // namespace
+
+std::vector<std::uint8_t> encode_article_hot_frame_ptrs(
+    std::int64_t /*generation*/,
+    std::span<const PublishedArticleRecord* const> hot_items) {
+    const auto prep = prepare_article_hot_data(hot_items);
+    return build_hot_frame_from_prepared(prep, hot_items.size());
+}
+
+void encode_article_hot_frames_range(
+    std::int64_t /*generation*/,
+    std::span<const PublishedArticleRecord* const> ranked_ptrs,
+    std::size_t first_size,
+    std::size_t last_size,
+    std::span<std::vector<std::uint8_t>> out_frames) {
+    using namespace wire;
+    check_proto(last_size <= ranked_ptrs.size() && last_size <= limits::PublicArticleHotMaxSize,
+                "Too many popular articles");
+    if (first_size > last_size) return;
+    const std::size_t count = last_size - first_size + 1;
+    check_proto(out_frames.size() >= count, "Insufficient hot frame output span");
+    const auto prep = prepare_article_hot_data(ranked_ptrs.first(last_size));
+    for (std::size_t i = 0; i < count; ++i) {
+        out_frames[i] = build_hot_frame_from_prepared(prep, first_size + i);
+    }
 }
 
 std::vector<std::uint8_t> encode_article_hot_frame(

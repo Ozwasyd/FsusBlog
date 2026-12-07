@@ -626,10 +626,129 @@ private:
     }
 };
 
+// Owning 48-byte SBO row callback for PgPipelineItem (zero heap allocation for lambdas up to 6 captured refs/ptrs,
+// lifetime-safe for temporaries inside std::array/std::vector pipeline initializers, heap fallback if >48B).
+class PgRowCallback {
+public:
+    static constexpr std::size_t kInlineBytes = 48;
+
+    PgRowCallback() noexcept = default;
+    PgRowCallback(std::nullptr_t) noexcept {}
+    ~PgRowCallback() noexcept { reset(); }
+
+    PgRowCallback(const PgRowCallback& other) {
+        if (other.ops_) {
+            other.ops_->copy(other.storage_, storage_);
+            ops_ = other.ops_;
+        }
+    }
+    PgRowCallback& operator=(const PgRowCallback& other) {
+        if (this != &other) {
+            PgRowCallback tmp(other);
+            *this = std::move(tmp);
+        }
+        return *this;
+    }
+    PgRowCallback(PgRowCallback&& other) noexcept {
+        if (other.ops_) {
+            other.ops_->move(other.storage_, storage_);
+            ops_ = other.ops_;
+            other.ops_ = nullptr;
+        }
+    }
+    PgRowCallback& operator=(PgRowCallback&& other) noexcept {
+        if (this != &other) {
+            reset();
+            if (other.ops_) {
+                other.ops_->move(other.storage_, storage_);
+                ops_ = other.ops_;
+                other.ops_ = nullptr;
+            }
+        }
+        return *this;
+    }
+
+    template <typename Fn>
+        requires (!std::same_as<std::remove_cvref_t<Fn>, PgRowCallback> &&
+                  !std::same_as<std::remove_cvref_t<Fn>, std::nullptr_t> &&
+                  std::invocable<const std::remove_cvref_t<Fn>&, const PgRowView&>)
+    PgRowCallback(Fn&& fn) {
+        using F = std::remove_cvref_t<Fn>;
+        if constexpr (std::same_as<F, std::function<void(const PgRowView&)>>) {
+            if (!fn) return;
+        }
+        if constexpr (sizeof(F) <= kInlineBytes && alignof(F) <= alignof(std::max_align_t) &&
+                      std::is_nothrow_move_constructible_v<F>) {
+            new (storage_) F(std::forward<Fn>(fn));
+            ops_ = &kInlineOps<F>;
+        } else {
+            F* ptr = new F(std::forward<Fn>(fn));
+            std::memcpy(storage_, &ptr, sizeof(ptr));
+            ops_ = &kHeapOps<F>;
+        }
+    }
+
+    void reset() noexcept {
+        if (ops_) {
+            ops_->destroy(storage_);
+            ops_ = nullptr;
+        }
+    }
+
+    [[nodiscard]] explicit operator bool() const noexcept { return ops_ != nullptr; }
+    void operator()(const PgRowView& row) const { ops_->invoke(storage_, row); }
+
+private:
+    struct Ops {
+        void (*invoke)(const std::byte*, const PgRowView&);
+        void (*copy)(const std::byte*, std::byte*);
+        void (*move)(std::byte*, std::byte*) noexcept;
+        void (*destroy)(std::byte*) noexcept;
+    };
+
+    template <typename F>
+    static constexpr Ops kInlineOps = {
+        [](const std::byte* src, const PgRowView& r) { (*std::launder(reinterpret_cast<const F*>(src)))(r); },
+        [](const std::byte* src, std::byte* dst) { new (dst) F(*std::launder(reinterpret_cast<const F*>(src))); },
+        [](std::byte* src, std::byte* dst) noexcept {
+            F* s = std::launder(reinterpret_cast<F*>(src));
+            new (dst) F(std::move(*s));
+            s->~F();
+        },
+        [](std::byte* src) noexcept { std::launder(reinterpret_cast<F*>(src))->~F(); },
+    };
+
+    template <typename F>
+    static constexpr Ops kHeapOps = {
+        [](const std::byte* src, const PgRowView& r) {
+            F* p = nullptr;
+            std::memcpy(&p, src, sizeof(p));
+            (*p)(r);
+        },
+        [](const std::byte* src, std::byte* dst) {
+            F* p = nullptr;
+            std::memcpy(&p, src, sizeof(p));
+            F* cp = new F(*p);
+            std::memcpy(dst, &cp, sizeof(cp));
+        },
+        [](std::byte* src, std::byte* dst) noexcept {
+            std::memcpy(dst, src, sizeof(F*));
+        },
+        [](std::byte* src) noexcept {
+            F* p = nullptr;
+            std::memcpy(&p, src, sizeof(p));
+            delete p;
+        },
+    };
+
+    alignas(std::max_align_t) std::byte storage_[kInlineBytes];
+    const Ops* ops_ = nullptr;
+};
+
 struct PgPipelineItem {
     std::string_view sql;
     std::span<const PgParam> params{};
-    std::function<void(const PgRowView&)> on_row;
+    PgRowCallback on_row;
     bool skip_describe = false;
 };
 
@@ -888,12 +1007,13 @@ private:
     std::array<std::size_t, 4> class_caps_{};
     std::array<PaddedAtomicSize, 4> class_active_{};
     alignas(kCacheLine) std::atomic<std::size_t> total_waiters_{0};
+    alignas(kCacheLine) std::atomic<std::uint64_t> fast_idle_mask_{0};
     std::array<std::atomic<bool>, 4> has_first_lease_sample_{};
     std::array<FastSlot, kFastSlotCap> fast_slots_{};
     std::size_t active_total_ = 0;
-    std::size_t waiters_ = 0;
+    std::array<std::size_t, 4> class_sync_waiters_{};
     std::mutex mu_;
-    std::condition_variable cv_;
+    std::array<std::condition_variable, 4> class_cv_;
     std::vector<std::unique_ptr<PgConnection>> idle_;
 
     struct AsyncWait {
@@ -1044,25 +1164,13 @@ public:
         require_current();
     }
 
+    // Fuses BEGIN + pg_advisory_xact_lock_shared + fail-closed SQL lease guard + items + COMMIT into 1 single PG v3 RTT!
     std::vector<std::int64_t> run_protected_pipeline_on(
         PgConnection& db,
         std::span<const PgPipelineItem> items,
-        IsolationLevel level = IsolationLevel::ReadCommitted) {
-        if (PgTransaction::has_row_callbacks(items)) {
-            return run_protected_on(db, [&](PgConnection& txdb) {
-                return txdb.execute_pipeline(items);
-            }, level);
-        }
-        require_current();
-        begin_and_enter_protected_tx(db, level);
-        PgTransaction tx(db, PgTransaction::AlreadyBegun{});
-        require_current();
-        auto affected = tx.commit_fused(items);
-        require_current();
-        return affected;
-    }
+        IsolationLevel level = IsolationLevel::ReadCommitted);
 
-    // Run one statement and commit together, capturing the last non-null
+    // Run one statement and commit together in 1 single PG v3 RTT, capturing the last non-null
     // integer in column zero. An empty result or null-only result returns zero.
     std::int64_t run_protected_returning_i64_on(
         PgConnection& db, std::string_view sql, std::span<const PgParam> params);

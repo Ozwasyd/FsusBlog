@@ -103,6 +103,15 @@ struct PublishedArticleRecord {
     std::int64_t generation,
     std::span<const PublishedArticleRecord* const> hot_items);
 
+// Single-pass O(N) prefix batch encoder for HotArticlesProjection sizes [first_size..last_size]
+// Validates IDs (via stack hash table) and UTF-8 titles ONCE instead of O(N^2) / O(N^3).
+void encode_article_hot_frames_range(
+    std::int64_t generation,
+    std::span<const PublishedArticleRecord* const> ranked_ptrs,
+    std::size_t first_size,
+    std::size_t last_size,
+    std::span<std::vector<std::uint8_t>> out_frames);
+
 // Text is borrowed until encoding completes.
 struct RelatedReadingEntry {
     std::int32_t id = 0;

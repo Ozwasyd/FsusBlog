@@ -193,12 +193,26 @@ http::Response handle_author_article_page_query(
         where += std::format(" AND a.id = ${}", params.size());
     }
 
-    const std::string from_clause =
+    // Strip unused LEFT JOINs from COUNT(*) so unfiltered/common author inventory counts run via index-only scans!
+    std::string count_from = "FROM public.article a ";
+    if (!kw.empty() && match_summary) {
+        count_from += "LEFT JOIN public.article_revision ar ON ar.article_id = a.id AND ar.revision = a.revision ";
+    }
+    if (!trash && (state_q == "scheduled" || state_q == "retracted" || state_q == "draft")) {
+        count_from += "LEFT JOIN public.article_schedule s ON s.article_id = a.id AND s.revision = a.revision AND s.due_at IS NOT NULL ";
+    }
+    if (cat_id) {
+        count_from += "LEFT JOIN public.article_revision_category arc ON arc.article_id = a.id AND arc.revision = a.revision ";
+    }
+
+    const std::string page_from =
         "FROM public.article a "
-        "LEFT JOIN public.article_revision ar ON ar.article_id = a.id AND ar.revision = a.revision "
         "LEFT JOIN public.article_schedule s ON s.article_id = a.id AND s.revision = a.revision AND s.due_at IS NOT NULL "
         "LEFT JOIN public.article_revision_category arc ON arc.article_id = a.id AND arc.revision = a.revision "
-        "LEFT JOIN public.category c ON c.id = arc.category_id ";
+        "LEFT JOIN public.category c ON c.id = arc.category_id " +
+        std::string((!kw.empty() && match_summary)
+            ? "LEFT JOIN public.article_revision ar ON ar.article_id = a.id AND ar.revision = a.revision "
+            : "");
 
     std::string page_where = where;
     std::vector<pg::PgParam> page_params = params;
@@ -224,11 +238,11 @@ http::Response handle_author_article_page_query(
     std::vector<PageItem> items;
     items.reserve(21);
 
-    const std::string count_sql = "SELECT COUNT(*)::int " + from_clause + where;
+    const std::string count_sql = "SELECT COUNT(*)::int " + count_from + where;
     const std::string page_sql =
         "SELECT a.id, a.revision, a.title, a.deleted, (a.published_revision IS NOT NULL) AS is_pub, "
         "       a.publication_count, a.updated_at, s.due_at, COALESCE(c.id, 0), COALESCE(c.name, '') " +
-        from_clause + page_where + " ORDER BY a.id DESC LIMIT 21";
+        page_from + page_where + " ORDER BY a.id DESC LIMIT 21";
     const std::array<pg::PgPipelineItem, 2> head_pipe = {{
         {
             count_sql,

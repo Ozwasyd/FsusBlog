@@ -32,9 +32,21 @@ namespace {
     return out;
 }
 
-[[nodiscard]] Uuid get_recovery_site_id(pg::PgConnection& db) {
+[[nodiscard]] Uuid get_recovery_site_id(pg::PgConnection& db, Uuid instance_id) {
+    struct Entry { Uuid instance_id{}; Uuid site_id{}; };
+    struct Cache {
+        WaitFreeStripedRcu<Entry, 8, 8> rcu;
+        std::mutex mu;
+    };
+    static Cache cache;
+    if (auto g = cache.rcu.read_guard(); g && g.get()->instance_id == instance_id) {
+        return g.get()->site_id;
+    }
     auto c = db.scalar("SELECT site_id FROM public.authoring_recovery_site WHERE singleton");
-    return c ? c->as_uuid() : crypto::make_uuid_v4();
+    const Uuid sid = c ? c->as_uuid() : crypto::make_uuid_v4();
+    std::lock_guard lk(cache.mu);
+    cache.rcu.store(std::make_shared<Entry>(Entry{instance_id, sid}));
+    return sid;
 }
 
 void validate_workspace_pane(std::int32_t active, const std::vector<std::int32_t>& tabs, std::unordered_set<std::int32_t>& seen) {
@@ -533,12 +545,12 @@ void ensure_property_schema(pg::PgConnection& db, Uuid owner_id) {
 
 void run_author_text_rebuild_tick(ServerRuntimeContext& runtime) {
     try {
-        // 1. Read stale articles & check due rebuild jobs outside write tx (skip opening protected tx on idle ticks!).
-        std::vector<PrecomputedAuthorTextDoc> prepared_docs;
+        // 1. Read stale articles & check due rebuild jobs; release DB connection BEFORE CPU-heavy tokenization/SHA-384!
+        pg::PgResult stale;
         bool has_due_jobs = false;
         {
             auto conn = runtime.pool.acquire(pg::DbClass::Background);
-            auto stale = conn.get().query(
+            stale = conn.get().query(
                 "SELECT a.owner_id, a.id, a.revision, a.title, a.body, COALESCE(ar.author_summary, '') "
                 "FROM public.article a "
                 "JOIN public.article_revision ar ON ar.article_id = a.id AND ar.revision = a.revision "
@@ -551,12 +563,14 @@ void run_author_text_rebuild_tick(ServerRuntimeContext& runtime) {
                 has_due_jobs = due && due->as_bool();
                 if (!has_due_jobs) return;
             }
-            prepared_docs.reserve(stale.row_count());
-            for (const auto& r : stale.rows) {
-                prepared_docs.push_back(prepare_article_author_text(
-                    r[0].as_uuid(), r[1].as_i32(), r[2].as_i64(),
-                    r[3].as_str_view(), r[4].as_str_view(), r[5].as_str_view()));
-            }
+        } // DB connection returned to pool before markdown analysis, tokenization & SHA-384!
+
+        std::vector<PrecomputedAuthorTextDoc> prepared_docs;
+        prepared_docs.reserve(stale.row_count());
+        for (const auto& r : stale.rows) {
+            prepared_docs.push_back(prepare_article_author_text(
+                r[0].as_uuid(), r[1].as_i32(), r[2].as_i64(),
+                r[3].as_str_view(), r[4].as_str_view(), r[5].as_str_view()));
         }
 
         auto conn = runtime.pool.acquire(pg::DbClass::Background);
@@ -1698,17 +1712,36 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
     router.add(Method::Get, wire::routes::PropertySchemaCommand, [&runtime, parse_prop_shape](const http::Request& req) {
         auto def_id = Uuid::parse(req.query_bounded("definition", 64).value_or(""));
         if (!def_id || def_id->is_empty()) throw BusinessError(Rejection::Invalid, "Invalid property definition ID.");
-        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        auto admin = runtime.require_admin(conn.get(), req, false);
-        ensure_property_schema(conn.get(), admin.uuid);
-        std::int64_t srev = conn.get().scalar_args("SELECT revision FROM public.property_schema WHERE owner_id = $1", admin.uuid)->as_i64(0);
-        auto rows = conn.get().query_args("SELECT machine_key, revision, digest, shape::text FROM public.property_definition WHERE owner_id = $1 AND id = $2",
-            admin.uuid, *def_id);
-        if (rows.empty()) throw BusinessError(Rejection::NotFound, "Property definition not found.");
-        auto sh = parse_prop_shape(rows[0][3].as_str(), rows[0][0].as_str());
+        std::int64_t srev = 0;
+        bool found_def = false;
+        std::string mkey, digest, shape_text;
+        std::int64_t drev = 0;
+        {
+            auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
+            auto admin = runtime.require_admin(conn.get(), req, false);
+            const std::array<pg::PgParam, 1> sp = {pg::PgParam::uuid(admin.uuid)};
+            const std::array<pg::PgParam, 2> dp = {pg::PgParam::uuid(admin.uuid), pg::PgParam::uuid(*def_id)};
+            const std::array<pg::PgPipelineItem, 2> pipe = {{
+                {"SELECT revision FROM public.property_schema WHERE owner_id = $1", sp,
+                 [&](const pg::PgRowView& rv) { if (rv.size() > 0 && !rv.is_null(0)) srev = rv.as_i64(0); }, false},
+                {"SELECT machine_key, revision, digest, shape::text FROM public.property_definition WHERE owner_id = $1 AND id = $2", dp,
+                 [&](const pg::PgRowView& rv) {
+                     if (rv.size() >= 4) {
+                         found_def = true;
+                         mkey = rv.as_str(0);
+                         drev = rv.as_i64(1);
+                         digest = rv.as_str(2);
+                         shape_text = rv.as_str(3);
+                     }
+                 }, false},
+            }};
+            conn.get().execute_pipeline_discard(pipe);
+        }
+        if (!found_def) throw BusinessError(Rejection::NotFound, "Property definition not found.");
+        auto sh = parse_prop_shape(shape_text, mkey);
         wire::PropertyDefinitionProjection proj{
-            *def_id, srev, rows[0][1].as_i64(), sh.deprecated,
-            sh.search_eligible, true, sh.sortable, rows[0][2].as_str()
+            *def_id, srev, drev, sh.deprecated,
+            sh.search_eligible, true, sh.sortable, digest
         };
         return aeds_no_store(proj);
     }, {RatePolicy::Query, true});
@@ -1771,10 +1804,6 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
         auto raw_body = req.require_aeds_body(1024);
         wire::FrameType ftype{};
         auto raw = wire::Aeds::decode_any(raw_body, ftype);
-        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        auto admin = runtime.require_admin(conn.get(), req, false);
-        ensure_property_schema(conn.get(), admin.uuid);
-
         if (editor_mode && ftype == wire::FrameType::PropertyTextHitRequest) {
             wire::Reader r(raw);
             std::int32_t art_id = r.i32();
@@ -1788,69 +1817,113 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
             (void)vrev;
             (void)drev;
 
-            auto vrev_c = conn.get().scalar_args("SELECT revision FROM public.property_article WHERE article_id = $1 AND owner_id = $2",
-                art_id, admin.uuid);
-            std::int64_t cur_vrev = vrev_c ? vrev_c->as_i64() : 1;
-            auto rows = conn.get().query_args("SELECT pd.id, pd.revision, pd.machine_key, pd.shape::text, COALESCE(pv.data::text, '') "
-                "FROM public.property_definition pd "
-                "LEFT JOIN public.property_value pv ON pv.owner_id = pd.owner_id AND pv.definition_id = pd.id AND pv.article_id = $2 "
-                "WHERE pd.owner_id = $1 AND pd.id = $3",
-                admin.uuid, art_id, def_id);
-            if (rows.empty()) throw BusinessError(Rejection::NotFound, "Property text hit not found.");
-            const auto& row = rows[0];
-            auto sh = parse_prop_shape(row[3].as_str(), row[2].as_str());
+            std::int64_t cur_vrev = 1;
+            bool found_hit = false;
+            Uuid r_id{};
+            std::int64_t r_rev = 0;
+            std::string r_mkey, r_shape, r_val;
+            {
+                auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
+                auto admin = runtime.require_admin(conn.get(), req, false);
+                const std::array<pg::PgParam, 2> vp = {pg::PgParam::i32(art_id), pg::PgParam::uuid(admin.uuid)};
+                const std::array<pg::PgParam, 3> dp = {pg::PgParam::uuid(admin.uuid), pg::PgParam::i32(art_id), pg::PgParam::uuid(def_id)};
+                const std::array<pg::PgPipelineItem, 2> pipe = {{
+                    {"SELECT revision FROM public.property_article WHERE article_id = $1 AND owner_id = $2", vp,
+                     [&](const pg::PgRowView& rv) { if (rv.size() > 0 && !rv.is_null(0)) cur_vrev = rv.as_i64(0); }, false},
+                    {"SELECT pd.id, pd.revision, pd.machine_key, pd.shape::text, COALESCE(pv.data::text, '') "
+                     "FROM public.property_definition pd "
+                     "LEFT JOIN public.property_value pv ON pv.owner_id = pd.owner_id AND pv.definition_id = pd.id AND pv.article_id = $2 "
+                     "WHERE pd.owner_id = $1 AND pd.id = $3", dp,
+                     [&](const pg::PgRowView& rv) {
+                         if (rv.size() >= 5) {
+                             found_hit = true;
+                             r_id = rv.as_uuid(0);
+                             r_rev = rv.as_i64(1);
+                             r_mkey = rv.as_str(2);
+                             r_shape = rv.as_str(3);
+                             r_val = rv.as_str(4);
+                         }
+                     }, false},
+                }};
+                conn.get().execute_pipeline_discard(pipe);
+            }
+            if (!found_hit) throw BusinessError(Rejection::NotFound, "Property text hit not found.");
+            auto sh = parse_prop_shape(r_shape, r_mkey);
             wire::Writer w;
             w.i32(art_id).i64(art_rev).i64(srev).i64(cur_vrev).text("", wire::limits::PropertyKeyBytes).i32(1);
-            w.uuid(row[0].as_uuid()).i64(row[1].as_i64())
-             .text(row[2].as_str(), wire::limits::PropertyKeyBytes)
+            w.uuid(r_id).i64(r_rev)
+             .text(r_mkey, wire::limits::PropertyKeyBytes)
              .text(sh.label, wire::limits::PropertyLabelBytes)
              .boolean(sh.deprecated).i32(sh.kind_tag)
              .i32(static_cast<std::int32_t>(sh.options.size()));
             for (const auto& [oid, olbl] : sh.options) w.uuid(oid).text(olbl, wire::limits::PropertyLabelBytes);
-            write_tagged_prop_val_from_json(w, sh.kind_tag, row[4].as_str());
+            write_tagged_prop_val_from_json(w, sh.kind_tag, r_val);
             auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::PropertyEditor, w.written()));
             resp.set_no_store();
             return resp;
         }
 
         auto cmd = wire::Aeds::decode_record<wire::PropertyWorkspaceRequest>(raw_body, 1024);
-        std::array<pg::PgParam, 2> ap = {pg::PgParam::i32(cmd.article_id), pg::PgParam::uuid(admin.uuid)};
-        auto art = conn.get().query("SELECT revision FROM public.article WHERE id = $1 AND owner_id = $2", ap);
-        if (art.empty()) throw BusinessError(Rejection::NotFound, "Article not found.");
-        std::int64_t srev = conn.get().scalar_args("SELECT revision FROM public.property_schema WHERE owner_id = $1", admin.uuid)->as_i64();
-        auto vrev_c = conn.get().scalar("SELECT revision FROM public.property_article WHERE article_id = $1 AND owner_id = $2", ap);
-        std::int64_t vrev = vrev_c ? vrev_c->as_i64() : 0;
+        bool art_found = false;
+        std::int64_t art_rev = 0;
+        std::int64_t srev = 0;
+        std::int64_t vrev = 0;
+        struct PropRow { Uuid id; std::string mkey; std::int64_t rev; std::string shape; std::string val; };
+        std::vector<PropRow> rows;
+        rows.reserve(26);
+        {
+            auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
+            auto admin = runtime.require_admin(conn.get(), req, false);
+            const std::array<pg::PgParam, 2> ap = {pg::PgParam::i32(cmd.article_id), pg::PgParam::uuid(admin.uuid)};
+            const std::array<pg::PgParam, 1> sp = {pg::PgParam::uuid(admin.uuid)};
+            const std::array<pg::PgParam, 3> dp = {
+                pg::PgParam::uuid(admin.uuid), pg::PgParam::i32(cmd.article_id), pg::PgParam::text_view(cmd.after_key)
+            };
+            const std::array<pg::PgPipelineItem, 4> pipe = {{
+                {"SELECT revision FROM public.article WHERE id = $1 AND owner_id = $2", ap,
+                 [&](const pg::PgRowView& rv) { if (rv.size() > 0 && !rv.is_null(0)) { art_found = true; art_rev = rv.as_i64(0); } }, false},
+                {"SELECT revision FROM public.property_schema WHERE owner_id = $1", sp,
+                 [&](const pg::PgRowView& rv) { if (rv.size() > 0 && !rv.is_null(0)) srev = rv.as_i64(0); }, false},
+                {"SELECT revision FROM public.property_article WHERE article_id = $1 AND owner_id = $2", ap,
+                 [&](const pg::PgRowView& rv) { if (rv.size() > 0 && !rv.is_null(0)) vrev = rv.as_i64(0); }, false},
+                {"SELECT pd.id, pd.machine_key, pd.revision, pd.shape::text, COALESCE(pv.data::text, '') "
+                 "FROM public.property_definition pd "
+                 "LEFT JOIN public.property_value pv ON pv.owner_id = pd.owner_id AND pv.definition_id = pd.id AND pv.article_id = $2 "
+                 "WHERE pd.owner_id = $1 AND ($3 = '' OR pd.machine_key > $3) "
+                 "ORDER BY pd.machine_key ASC LIMIT 26", dp,
+                 [&](const pg::PgRowView& rv) {
+                     if (rv.size() >= 5) {
+                         rows.push_back({rv.as_uuid(0), rv.as_str(1), rv.as_i64(2), rv.as_str(3), rv.as_str(4)});
+                     }
+                 }, false},
+            }};
+            conn.get().execute_pipeline_discard(pipe);
+        }
+        if (!art_found) throw BusinessError(Rejection::NotFound, "Article not found.");
 
-        auto rows = conn.get().query_args("SELECT pd.id, pd.machine_key, pd.revision, pd.shape::text, COALESCE(pv.data::text, '') "
-            "FROM public.property_definition pd "
-            "LEFT JOIN public.property_value pv ON pv.owner_id = pd.owner_id AND pv.definition_id = pd.id AND pv.article_id = $2 "
-            "WHERE pd.owner_id = $1 AND ($3 = '' OR pd.machine_key > $3) "
-            "ORDER BY pd.machine_key ASC LIMIT 26",
-            admin.uuid, cmd.article_id, cmd.after_key);
-
-        const bool has_more = rows.row_count() > wire::limits::PropertyPageSize;
-        const std::size_t cnt = std::min<std::size_t>(wire::limits::PropertyPageSize, rows.row_count());
-        const std::string next_key = (has_more && cnt > 0) ? rows[cnt - 1][1].as_str() : "";
+        const bool has_more = rows.size() > wire::limits::PropertyPageSize;
+        const std::size_t cnt = std::min<std::size_t>(wire::limits::PropertyPageSize, rows.size());
+        const std::string next_key = (has_more && cnt > 0) ? rows[cnt - 1].mkey : "";
 
         wire::Writer w;
-        w.i32(cmd.article_id).i64(art[0][0].as_i64()).i64(srev).i64(vrev)
+        w.i32(cmd.article_id).i64(art_rev).i64(srev).i64(vrev)
          .text(next_key, wire::limits::PropertyKeyBytes)
          .i32(static_cast<std::int32_t>(cnt));
         for (std::size_t i = 0; i < cnt; ++i) {
             const auto& r = rows[i];
-            auto sh = parse_prop_shape(r[3].as_str(), r[1].as_str());
-            w.uuid(r[0].as_uuid()).i64(r[2].as_i64())
-             .text(r[1].as_str(), wire::limits::PropertyKeyBytes)
+            auto sh = parse_prop_shape(r.shape, r.mkey);
+            w.uuid(r.id).i64(r.rev)
+             .text(r.mkey, wire::limits::PropertyKeyBytes)
              .text(sh.label, wire::limits::PropertyLabelBytes)
              .boolean(sh.deprecated);
             if (editor_mode) {
                 w.i32(sh.kind_tag).i32(static_cast<std::int32_t>(sh.options.size()));
                 for (const auto& [oid, olbl] : sh.options) w.uuid(oid).text(olbl, wire::limits::PropertyLabelBytes);
-                write_tagged_prop_val_from_json(w, sh.kind_tag, r[4].as_str());
+                write_tagged_prop_val_from_json(w, sh.kind_tag, r.val);
             } else {
                 std::optional<std::string> txt;
-                if (!r[4].as_str().empty()) {
-                    if (auto j = json::parse(r[4].as_str())) {
+                if (!r.val.empty()) {
+                    if (auto j = json::parse(r.val)) {
                         if (j->is_string()) txt = std::string(j->as_str());
                         else if (j->is_object() && j->find("value") && j->find("value")->is_string()) txt = std::string(j->find("value")->as_str());
                     }
@@ -2016,10 +2089,10 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
     }, {RatePolicy::Command, true});
 
     add_admin_route(router, runtime, Method::Get, wire::routes::PropertyFilterCatalog, [parse_prop_shape](pg::PgConnection& db, const AuthenticatedActor& admin, const http::Request& req) {
-        ensure_property_schema(db, admin.uuid);
         const bool projection = req.query_bounded("projection", 8).value_or("") == "1";
         std::string after_key = std::string(req.query_bounded("after", wire::limits::PropertyKeyBytes).value_or(""));
-        std::int64_t srev = db.scalar_args("SELECT revision FROM public.property_schema WHERE owner_id = $1", admin.uuid)->as_i64();
+        auto srev_c = db.scalar_args("SELECT revision FROM public.property_schema WHERE owner_id = $1", admin.uuid);
+        std::int64_t srev = srev_c ? srev_c->as_i64() : 0;
         if (auto sq = req.query_bounded("schema", 19); sq && !sq->empty()) {
             auto sv = parse_int<std::int64_t>(*sq);
             if (!sv || *sv != srev) throw BusinessError(Rejection::Conflict, "Property schema revision changed.");
@@ -2178,8 +2251,8 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
     // =========================================================================
     // 4. Saved Views, Workspace Layout/Groups, Recent Opens & Author Full-Text
     // =========================================================================
-    add_admin_route(router, runtime, Method::Get, wire::routes::SavedViews, [](pg::PgConnection& db, const AuthenticatedActor& admin, const http::Request& req) {
-        Uuid site_id = get_recovery_site_id(db);
+    add_admin_route(router, runtime, Method::Get, wire::routes::SavedViews, [&runtime](pg::PgConnection& db, const AuthenticatedActor& admin, const http::Request& req) {
+        Uuid site_id = get_recovery_site_id(db, runtime.instance_id);
         auto after_q = req.query_bounded("after", 64);
         auto rev_q = req.query_bounded("revision", 19);
         std::optional<Uuid> after_id;
@@ -2242,7 +2315,7 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
         wire::Writer out_w;
 
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            Uuid site_id = get_recovery_site_id(db);
+            Uuid site_id = get_recovery_site_id(db, runtime.instance_id);
             auto ex = db.query_args("SELECT c.fingerprint, c.view_id, c.revision, c.collection_revision, v.retired "
                 "FROM public.author_saved_view_command c "
                 "JOIN public.author_saved_view v ON v.site_id = c.site_id AND v.owner_id = c.owner_id AND v.id = c.view_id "
@@ -2316,7 +2389,7 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
 
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         auto admin = runtime.require_admin(conn.get(), req, false);
-        Uuid site_id = get_recovery_site_id(conn.get());
+        Uuid site_id = get_recovery_site_id(conn.get(), runtime.instance_id);
         auto vrows = conn.get().query_args("SELECT revision, definition FROM public.author_saved_view WHERE site_id = $1 AND owner_id = $2 AND id = $3 AND NOT retired",
             site_id, admin.uuid, vid);
         if (vrows.empty()) throw BusinessError(Rejection::NotFound, "Saved view not found.");
@@ -2326,8 +2399,8 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
         return resp;
     }, {RatePolicy::Query, true});
 
-    add_admin_route(router, runtime, Method::Get, wire::routes::SavedViewPlacement, [](pg::PgConnection& db, const AuthenticatedActor& admin, const http::Request& req) {
-        Uuid site_id = get_recovery_site_id(db);
+    add_admin_route(router, runtime, Method::Get, wire::routes::SavedViewPlacement, [&runtime](pg::PgConnection& db, const AuthenticatedActor& admin, const http::Request& req) {
+        Uuid site_id = get_recovery_site_id(db, runtime.instance_id);
         std::array<pg::PgParam, 2> sp = {pg::PgParam::uuid(site_id), pg::PgParam::uuid(admin.uuid)};
         auto col_c = db.scalar("SELECT revision FROM public.author_saved_view_collection WHERE site_id = $1 AND owner_id = $2", sp);
         std::int64_t col_rev = col_c ? col_c->as_i64() : 0;
@@ -2404,7 +2477,7 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
         wire::Writer out_w;
 
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            Uuid site_id = get_recovery_site_id(db);
+            Uuid site_id = get_recovery_site_id(db, runtime.instance_id);
             std::array<pg::PgParam, 2> sp = {pg::PgParam::uuid(site_id), pg::PgParam::uuid(admin.uuid)};
             auto col_rev = db.scalar(
                 "UPDATE public.author_saved_view_collection SET revision = revision + 1 WHERE site_id = $1 AND owner_id = $2 RETURNING revision",
@@ -2604,7 +2677,7 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
 
     // AuthorRecentOpens (GET + POST)
     add_admin_route(router, runtime, Method::Get, wire::routes::AuthorRecentOpens, [&runtime](pg::PgConnection& db, const AuthenticatedActor& admin, const http::Request& req) {
-        Uuid site_id = get_recovery_site_id(db);
+        Uuid site_id = get_recovery_site_id(db, runtime.instance_id);
         auto cur_q = req.query_bounded("cursor", wire::limits::AuthorRecentOpenCursorChars);
         std::int64_t before_seq = 0;
         if (cur_q && !cur_q->empty()) {
@@ -2668,7 +2741,7 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
         wire::AuthorRecentOpenReceipt out{};
 
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            Uuid site_id = get_recovery_site_id(db);
+            Uuid site_id = get_recovery_site_id(db, runtime.instance_id);
             auto ex = db.query_args("SELECT article_id, article_revision, sequence, opened_at "
                 "FROM public.author_recent_open_receipt WHERE site_id = $1 AND owner_id = $2 AND request_id = $3",
                 site_id, admin.uuid, cmd.request_id);
@@ -2928,22 +3001,47 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
             return std::string_view::npos;
         };
 
-        auto build_match = [&](std::int32_t field_code, std::string_view src) -> std::optional<MatchedRow> {
+        // Eliminate up to 200 N+1 property_value queries with ONE batched ANY($3::int4[]) lookup!
+        std::unordered_map<std::int32_t, std::string> prop_text_by_article;
+        if (prop_text_id && !arows.empty()) {
+            std::vector<std::int32_t> aids;
+            aids.reserve(arows.row_count());
+            for (const auto& ar : arows.rows) aids.push_back(ar[0].as_i32());
+            prop_text_by_article.reserve(aids.size());
+            const std::array<pg::PgParam, 3> pvp = {
+                pg::PgParam::uuid(admin.uuid),
+                pg::PgParam::uuid(*prop_text_id),
+                pg::PgParam::i32_array(aids),
+            };
+            (void)conn.get().query_each(
+                "SELECT article_id, data::text FROM public.property_value "
+                "WHERE owner_id = $1 AND definition_id = $2 AND article_id = ANY($3::int4[])",
+                pvp,
+                [&prop_text_by_article](const pg::PgRowView& rv) {
+                    if (rv.size() >= 2 && !rv.is_null(1)) {
+                        prop_text_by_article.emplace(rv.as_i32(0), rv.as_str(1));
+                    }
+                });
+        }
+        // Return DB connection BEFORE CPU-heavy substring scanning, UTF-16 offset counting, and SHA-384 hashing!
+        { auto release_conn = std::move(conn); }
+
+        // Check match existence cheaply first; compute snippet + UTF-16 offsets + SHA-384 ONLY for returned page rows!
+        auto find_match_pos = [&](std::string_view src) noexcept -> std::optional<std::pair<std::size_t, std::size_t>> {
             if (src.empty()) return std::nullopt;
-            std::size_t byte_pos = 0;
-            std::size_t match_bytes = 0;
             if (!needle.empty()) {
                 auto f = find_ascii_ci(src, needle);
                 if (f == std::string_view::npos) return std::nullopt;
-                byte_pos = f;
-                match_bytes = needle.size();
-            } else {
-                // Take first UTF-8 codepoint as highlight
-                unsigned char c0 = static_cast<unsigned char>(src[0]);
-                match_bytes = (c0 < 0x80) ? 1 : ((c0 & 0xE0) == 0xC0 ? 2 : ((c0 & 0xF0) == 0xE0 ? 3 : 4));
-                match_bytes = std::min(match_bytes, src.size());
+                return std::pair{f, needle.size()};
             }
-            if (match_bytes == 0) return std::nullopt;
+            unsigned char c0 = static_cast<unsigned char>(src[0]);
+            std::size_t mb = (c0 < 0x80) ? 1 : ((c0 & 0xE0) == 0xC0 ? 2 : ((c0 & 0xF0) == 0xE0 ? 3 : 4));
+            mb = std::min(mb, src.size());
+            if (mb == 0) return std::nullopt;
+            return std::pair<std::size_t, std::size_t>{0uz, mb};
+        };
+
+        auto materialize_match = [&](std::int32_t field_code, std::string_view src, std::size_t byte_pos, std::size_t match_bytes) -> std::optional<MatchedRow> {
             std::size_t win_start = (byte_pos > 40) ? (byte_pos - 40) : 0;
             while (win_start > 0 && win_start < src.size() && (static_cast<std::uint8_t>(src[win_start]) & 0xC0u) == 0x80u) ++win_start;
             if (win_start > byte_pos) win_start = byte_pos;
@@ -2970,31 +3068,11 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
             return m;
         };
 
-        // Eliminate up to 200 N+1 property_value queries with ONE batched ANY($3::int4[]) lookup!
-        std::unordered_map<std::int32_t, std::string> prop_text_by_article;
-        if (prop_text_id && !arows.empty()) {
-            std::vector<std::int32_t> aids;
-            aids.reserve(arows.row_count());
-            for (const auto& ar : arows.rows) aids.push_back(ar[0].as_i32());
-            prop_text_by_article.reserve(aids.size());
-            const std::array<pg::PgParam, 3> pvp = {
-                pg::PgParam::uuid(admin.uuid),
-                pg::PgParam::uuid(*prop_text_id),
-                pg::PgParam::i32_array(aids),
-            };
-            (void)conn.get().query_each(
-                "SELECT article_id, data::text FROM public.property_value "
-                "WHERE owner_id = $1 AND definition_id = $2 AND article_id = ANY($3::int4[])",
-                pvp,
-                [&prop_text_by_article](const pg::PgRowView& rv) {
-                    if (rv.size() >= 2 && !rv.is_null(1)) {
-                        prop_text_by_article.emplace(rv.as_i32(0), rv.as_str(1));
-                    }
-                });
-        }
-
-        std::vector<MatchedRow> all_matches;
+        std::int32_t total_matches = 0;
         std::array<std::int32_t, 4> state_counts{0, 0, 0, 0};
+        std::vector<MatchedRow> page_rows;
+        page_rows.reserve(wire::limits::AuthorTextSearchRows);
+        bool has_more = false;
         for (const auto& ar : arows.rows) {
             std::int32_t aid = ar[0].as_i32();
             std::int64_t rev = ar[1].as_i64();
@@ -3006,41 +3084,55 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
             std::int32_t pcnt = ar[7].as_i32();
             std::int32_t st_idx = is_pub ? 2 : (is_sched ? 1 : (pcnt > 0 ? 3 : 0));
 
-            std::optional<MatchedRow> hit;
+            std::int32_t hit_field = 0;
+            std::string prop_val_txt;
+            std::string_view hit_src;
+            std::pair<std::size_t, std::size_t> hit_span{0, 0};
+
             if (prop_text_id) {
                 if (auto pit = prop_text_by_article.find(aid); pit != prop_text_by_article.end()) {
-                    std::string val_txt;
                     if (auto j = json::parse(pit->second)) {
-                        if (j->is_string()) val_txt = std::string(j->as_str());
-                        else if (j->is_object() && j->find("value") && j->find("value")->is_string()) val_txt = std::string(j->find("value")->as_str());
+                        if (j->is_string()) prop_val_txt = std::string(j->as_str());
+                        else if (j->is_object() && j->find("value") && j->find("value")->is_string()) prop_val_txt = std::string(j->find("value")->as_str());
                     }
-                    if (!val_txt.empty()) hit = build_match(5, val_txt);
+                    if (!prop_val_txt.empty()) {
+                        if (auto mp = find_match_pos(prop_val_txt)) {
+                            hit_field = 5; hit_src = prop_val_txt; hit_span = *mp;
+                        }
+                    }
                 }
             }
-            if (!hit && !prop_text_only) {
-                hit = build_match(1, title);
-                if (!hit && max_field >= 2) hit = build_match(2, body);
-                if (!hit && max_field >= 3) hit = build_match(3, summary);
+            if (hit_field == 0 && !prop_text_only) {
+                if (auto mp = find_match_pos(title)) {
+                    hit_field = 1; hit_src = title; hit_span = *mp;
+                } else if (max_field >= 2) {
+                    if (auto mp2 = find_match_pos(body)) {
+                        hit_field = 2; hit_src = body; hit_span = *mp2;
+                    } else if (max_field >= 3) {
+                        if (auto mp3 = find_match_pos(summary)) {
+                            hit_field = 3; hit_src = summary; hit_span = *mp3;
+                        }
+                    }
+                }
             }
-            if (!hit) continue;
-            hit->id = aid;
-            hit->rev = rev;
-            hit->title = std::string(title);
-            hit->state_idx = st_idx;
-            state_counts[static_cast<std::size_t>(st_idx)]++;
-            all_matches.push_back(std::move(*hit));
-        }
+            if (hit_field == 0) continue;
 
-        const std::int32_t total_matches = static_cast<std::int32_t>(all_matches.size());
-        std::vector<MatchedRow> page_rows;
-        bool has_more = false;
-        for (const auto& m : all_matches) {
-            if (after_id > 0 && m.id >= after_id) continue;
-            if (page_rows.size() == wire::limits::AuthorTextSearchRows) {
-                has_more = true;
-                break;
+            // Validate non-empty clipped match window before counting
+            if (after_id == 0 || aid < after_id) {
+                if (page_rows.size() < wire::limits::AuthorTextSearchRows) {
+                    auto mat = materialize_match(hit_field, hit_src, hit_span.first, hit_span.second);
+                    if (!mat) continue;
+                    mat->id = aid;
+                    mat->rev = rev;
+                    mat->title = std::string(title);
+                    mat->state_idx = st_idx;
+                    page_rows.push_back(std::move(*mat));
+                } else {
+                    has_more = true;
+                }
             }
-            page_rows.push_back(m);
+            ++total_matches;
+            state_counts[static_cast<std::size_t>(st_idx)]++;
         }
         std::string next_cursor;
         if (has_more && !page_rows.empty()) {

@@ -334,7 +334,6 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
         auto state_dig = crypto::hash_session_token_384(input.state_token);
         if (!state_dig) throw BusinessError(Rejection::Unauthorized, "Invalid passkey state token.");
 
-        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         std::int32_t account_id = 0;
         bool is_admin_account = false;
         std::optional<std::string> mfa_pending_token;
@@ -345,65 +344,151 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
         const bool persistent = input.remember_me && runtime.capabilities.site_persistent_refresh;
         std::int64_t expires_ms = unix_ms_now() + 8LL * 3600 * 1000;
 
-        runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            auto crows = db.query_args("DELETE FROM public.passkey_challenge WHERE digest = $1 AND user_id IS NULL "
-                "AND expires_at > pg_catalog.clock_timestamp() RETURNING options, started_at",
-                *state_dig);
-            if (crows.empty()) {
-                throw BusinessError(Rejection::Unauthorized, "Passkey login challenge expired or invalid.");
-            }
-            auto opts_val = json::parse(crows[0][0].as_str());
-            const std::int64_t challenge_started_ms = crows[0][1].as_unix_ms();
-            auto chall_b64 = opts_val ? opts_val->find("challenge") : nullptr;
-            auto expected_challenge = chall_b64 ? base64url_decode(chall_b64->as_str()) : std::nullopt;
-            if (!expected_challenge) throw BusinessError(Rejection::Unauthorized, "Corrupt passkey challenge.");
+        // Phase 1: Atomically consume one-time challenge + fetch credential & active PQ device keys, then release DB conn!
+        std::vector<std::uint8_t> expected_challenge;
+        std::int64_t challenge_started_ms = 0;
+        Uuid user_id{};
+        std::vector<std::uint8_t> pub_key;
+        std::uint32_t stored_cnt = 0;
+        std::vector<std::uint8_t> expected_handle;
+        std::int64_t user_gen = 0;
+        std::int64_t gen_changed_ms = 0;
+        std::vector<std::pair<Uuid, std::vector<std::uint8_t>>> active_pq_keys;
+        {
+            auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
+            runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
+                auto crows = db.query_args("DELETE FROM public.passkey_challenge WHERE digest = $1 AND user_id IS NULL "
+                    "AND expires_at > pg_catalog.clock_timestamp() RETURNING options, started_at",
+                    *state_dig);
+                if (crows.empty()) {
+                    throw BusinessError(Rejection::Unauthorized, "Passkey login challenge expired or invalid.");
+                }
+                auto opts_val = json::parse(crows[0][0].as_str());
+                challenge_started_ms = crows[0][1].as_unix_ms();
+                auto chall_b64 = opts_val ? opts_val->find("challenge") : nullptr;
+                auto ec = chall_b64 ? base64url_decode(chall_b64->as_str()) : std::nullopt;
+                if (!ec) throw BusinessError(Rejection::Unauthorized, "Corrupt passkey challenge.");
+                expected_challenge = std::move(*ec);
 
-            auto krows = db.query_args(
-                "SELECT pc.user_id, pc.public_key, pc.sign_count, ps.account_id, ps.user_handle, u.enabled, u.generation, "
-                "       u.role, u.generation_changed_at "
-                "FROM public.passkey_credential pc "
-                "JOIN public.passkey_subject ps ON ps.user_id = pc.user_id "
-                "JOIN public.blog_user u ON u.id = pc.user_id "
-                "WHERE pc.credential_id = $1 FOR UPDATE OF u, pc",
-                input.raw_id);
-            if (krows.empty() || !krows[0][5].as_bool()) {
-                throw BusinessError(Rejection::Unauthorized, "Passkey credential is not recognized.");
+                auto krows = db.query_args(
+                    "SELECT pc.user_id, pc.public_key, pc.sign_count, ps.account_id, ps.user_handle, u.enabled, u.generation, "
+                    "       u.role, u.generation_changed_at "
+                    "FROM public.passkey_credential pc "
+                    "JOIN public.passkey_subject ps ON ps.user_id = pc.user_id "
+                    "JOIN public.blog_user u ON u.id = pc.user_id "
+                    "WHERE pc.credential_id = $1",
+                    input.raw_id);
+                if (krows.empty() || !krows[0][5].as_bool()) {
+                    throw BusinessError(Rejection::Unauthorized, "Passkey credential is not recognized.");
+                }
+                user_id = krows[0][0].as_uuid();
+                pub_key = krows[0][1].as_bytes();
+                stored_cnt = static_cast<std::uint32_t>(krows[0][2].as_i64());
+                account_id = krows[0][3].as_i32();
+                expected_handle = krows[0][4].as_bytes();
+                user_gen = krows[0][6].as_i64();
+                is_admin_account = (krows[0][7].as_str() == "admin");
+                gen_changed_ms = krows[0][8].as_unix_ms();
+
+                auto pq_rows = db.query_args(
+                    "SELECT device_id, public_key FROM public.passkey_device_pq_key "
+                    "WHERE user_id = $1 AND revoked_at IS NULL",
+                    user_id);
+                active_pq_keys.reserve(pq_rows.row_count());
+                for (const auto& r : pq_rows.rows) {
+                    active_pq_keys.emplace_back(r[0].as_uuid(), r[1].as_bytes());
+                }
+            });
+        } // DB connection & row locks released BEFORE WebAuthn & ML-DSA-65 cryptographic verification!
+
+        // Phase 2: Pure CPU cryptography (ECDSA/Ed25519/RSA WebAuthn + ML-DSA-65 device binding) with 0 DB locks!
+        if (challenge_started_ms < gen_changed_ms) {
+            throw BusinessError(Rejection::Unauthorized, "Account security state changed before sign-in completed.");
+        }
+        if (!input.user_handle.empty() && !crypto::fixed_time_equals(input.user_handle, expected_handle)) {
+            throw BusinessError(Rejection::Unauthorized, "Passkey user handle mismatch.");
+        }
+        auto verified = crypto::verify_webauthn_assertion(
+            *runtime.capabilities.passkey_rp_id,
+            *runtime.capabilities.passkey_origin,
+            expected_challenge,
+            pub_key,
+            stored_cnt,
+            input.authenticator_data,
+            input.client_data_json,
+            input.signature,
+            true);
+        if (!verified) {
+            throw BusinessError(Rejection::Unauthorized, "Passkey cryptographic assertion failed.");
+        }
+
+        std::optional<Uuid> bound_device_pq_id;
+        {
+            auto id_hdr = req.header(wire::headers::DevicePqId);
+            auto sig_hdr = req.header(wire::headers::DevicePqSig);
+            const bool has_headers = (id_hdr && !id_hdr->empty()) || (sig_hdr && !sig_hdr->empty());
+            if (active_pq_keys.empty()) {
+                if (has_headers) {
+                    throw BusinessError(Rejection::Unauthorized, "No active bound post-quantum device key exists for this account.");
+                }
+            } else {
+                if (!id_hdr || id_hdr->empty() || !sig_hdr || sig_hdr->empty()) {
+                    throw BusinessError(Rejection::Unauthorized, "Post-quantum device signature headers are required for this account.");
+                }
+                auto dev_id = Uuid::parse(*id_hdr);
+                if (!dev_id || dev_id->is_empty()) {
+                    throw BusinessError(Rejection::Unauthorized, "Invalid post-quantum device identifier.");
+                }
+                auto sig_bytes = base64url_decode(*sig_hdr);
+                if (!sig_bytes || sig_bytes->size() != pqc::kMlDsa65SigBytes) {
+                    throw BusinessError(Rejection::Unauthorized, "Invalid ML-DSA-65 device signature.");
+                }
+                const std::vector<std::uint8_t>* matched_pk = nullptr;
+                for (const auto& [did, pk] : active_pq_keys) {
+                    if (did == *dev_id && pk.size() == pqc::kMlDsa65PkBytes) { matched_pk = &pk; break; }
+                }
+                if (!matched_pk) {
+                    throw BusinessError(Rejection::Unauthorized, "Unrecognized or revoked post-quantum device key.");
+                }
+                if (!pqc::ml_dsa_65_verify(
+                        std::span<const std::uint8_t, pqc::kMlDsa65PkBytes>(matched_pk->data(), pqc::kMlDsa65PkBytes),
+                        as_bytes(input.state_token),
+                        std::span<const std::uint8_t, pqc::kMlDsa65SigBytes>(sig_bytes->data(), pqc::kMlDsa65SigBytes),
+                        as_bytes("fsus:device-pq:v1"))) {
+                    throw BusinessError(Rejection::Unauthorized, "Post-quantum device signature verification failed.");
+                }
+                bound_device_pq_id = *dev_id;
             }
-            Uuid user_id = krows[0][0].as_uuid();
-            auto pub_key = krows[0][1].as_bytes();
-            auto stored_cnt = static_cast<std::uint32_t>(krows[0][2].as_i64());
-            account_id = krows[0][3].as_i32();
-            auto expected_handle = krows[0][4].as_bytes();
-            std::int64_t user_gen = krows[0][6].as_i64();
-            is_admin_account = (krows[0][7].as_str() == "admin");
-            const std::int64_t gen_changed_ms = krows[0][8].as_unix_ms();
-            if (challenge_started_ms < gen_changed_ms) {
+        }
+
+        // Phase 3: Ultra-short CAS write tx enforcing sign_count & user generation atomicity!
+        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
+        runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
+            auto ucheck = db.query_args(
+                "SELECT enabled, generation, generation_changed_at FROM public.blog_user WHERE id = $1 FOR UPDATE",
+                user_id);
+            if (ucheck.empty() || !ucheck[0][0].as_bool() || ucheck[0][1].as_i64() != user_gen ||
+                challenge_started_ms < ucheck[0][2].as_unix_ms()) {
                 throw BusinessError(Rejection::Unauthorized, "Account security state changed before sign-in completed.");
             }
-
-            if (!input.user_handle.empty() && !crypto::fixed_time_equals(input.user_handle, expected_handle)) {
-                throw BusinessError(Rejection::Unauthorized, "Passkey user handle mismatch.");
+            if (bound_device_pq_id) {
+                auto pq_ok = db.scalar_args(
+                    "SELECT 1 FROM public.passkey_device_pq_key WHERE user_id = $1 AND device_id = $2 AND revoked_at IS NULL",
+                    user_id, *bound_device_pq_id);
+                if (!pq_ok) {
+                    throw BusinessError(Rejection::Unauthorized, "Unrecognized or revoked post-quantum device key.");
+                }
+                db.execute_args("UPDATE public.passkey_device_pq_key SET last_used_at = pg_catalog.clock_timestamp() WHERE device_id = $1",
+                    *bound_device_pq_id);
             }
-
-            auto verified = crypto::verify_webauthn_assertion(
-                *runtime.capabilities.passkey_rp_id,
-                *runtime.capabilities.passkey_origin,
-                *expected_challenge,
-                pub_key,
-                stored_cnt,
-                input.authenticator_data,
-                input.client_data_json,
-                input.signature,
-                true);
-            if (!verified) {
-                throw BusinessError(Rejection::Unauthorized, "Passkey cryptographic assertion failed.");
+            auto upd_cnt = db.execute_args(
+                "UPDATE public.passkey_credential SET sign_count = $1, backed_up = $2, last_used_at = pg_catalog.clock_timestamp() "
+                "WHERE credential_id = $3 AND sign_count = $4",
+                static_cast<std::int64_t>(verified->sign_count), verified->backup_state,
+                input.raw_id, static_cast<std::int64_t>(stored_cnt));
+            if (upd_cnt == 0) {
+                throw BusinessError(Rejection::Unauthorized, "Passkey credential state changed concurrently.");
             }
-            // Enforce bound per-device ML-DSA-65 signature whenever the account has active PQ device keys
-            auto bound_device_pq_id = runtime.verify_bound_device_pq_signature(db, user_id, req, input.state_token);
-
-            db.execute_args("UPDATE public.passkey_credential SET sign_count = $1, backed_up = $2, last_used_at = pg_catalog.clock_timestamp() "
-                "WHERE credential_id = $3",
-                static_cast<std::int64_t>(verified->sign_count), verified->backup_state, input.raw_id);
 
             auto has_mfa = db.scalar_args("SELECT EXISTS (SELECT 1 FROM public.mfa_totp WHERE user_id = $1)", user_id);
             if (has_mfa && has_mfa->as_bool()) {
@@ -580,49 +665,70 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
             throw BusinessError(Rejection::Unauthorized, "Passkey provisioning ceremony binding is required.");
         }
 
-        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            auto crows = db.query_args("DELETE FROM public.passkey_challenge "
+        // Phase 1: Read challenge options (without holding a DB tx across CBOR/WebAuthn & ML-DSA-65 verification!).
+        Uuid uid{};
+        std::int64_t expected_gen = 0;
+        std::vector<std::uint8_t> expected_challenge;
+        std::optional<std::vector<std::uint8_t>> ticket_digest_bytes;
+        {
+            auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
+            auto crows = conn.get().query_args(
+                "SELECT user_id, generation, options FROM public.passkey_challenge "
                 "WHERE digest = $1 AND binding_digest = $2 AND user_id IS NOT NULL "
-                "  AND expires_at > pg_catalog.clock_timestamp() "
-                "RETURNING user_id, generation, options",
+                "  AND expires_at > pg_catalog.clock_timestamp()",
                 *state_dig, *bind_dig);
             if (crows.empty()) {
                 throw BusinessError(Rejection::Unauthorized, "Passkey registration challenge expired or invalid.");
             }
-            Uuid uid = crows[0][0].as_uuid();
-            std::int64_t expected_gen = crows[0][1].as_i64();
+            uid = crows[0][0].as_uuid();
+            expected_gen = crows[0][1].as_i64();
             auto opts_val = json::parse(crows[0][2].as_str());
             auto chall_b64 = opts_val ? opts_val->find("challenge") : nullptr;
-            auto expected_challenge = chall_b64 ? base64url_decode(chall_b64->as_str()) : std::nullopt;
-            if (!expected_challenge) throw BusinessError(Rejection::Invalid, "Corrupt passkey challenge.");
-
+            auto ec = chall_b64 ? base64url_decode(chall_b64->as_str()) : std::nullopt;
+            if (!ec) throw BusinessError(Rejection::Invalid, "Corrupt passkey challenge.");
+            expected_challenge = std::move(*ec);
             if (auto td_hex = opts_val ? opts_val->find("ticketDigestHex") : nullptr; td_hex && td_hex->is_string()) {
                 if (auto td_bytes = from_hex(td_hex->as_str(), true); td_bytes && td_bytes->size() == 48) {
-                    auto del_t = db.execute_args("DELETE FROM public.login_ticket WHERE digest = $1 AND user_id = $2 "
-                        "AND expires_at > pg_catalog.clock_timestamp()",
-                        *td_bytes, uid);
-                    if (del_t == 0) {
-                        throw BusinessError(Rejection::Unauthorized, "Provisioning ticket was already consumed.");
-                    }
+                    ticket_digest_bytes = std::move(*td_bytes);
                 }
             }
+        } // DB connection returned to pool BEFORE WebAuthn attestation verification!
 
+        // Phase 2: Pure CPU WebAuthn attestation verification (0 DB connections/locks held!).
+        auto att = crypto::verify_webauthn_registration(
+            *runtime.capabilities.passkey_rp_id,
+            *runtime.capabilities.passkey_origin,
+            expected_challenge,
+            input.raw_id,
+            input.client_data_json,
+            input.attestation_object,
+            true);
+        if (!att) {
+            throw BusinessError(Rejection::Invalid, "Passkey attestation verification failed.");
+        }
+
+        // Phase 3: Atomic consume challenge + consume ticket + verify account generation + insert credential!
+        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
+        runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
+            auto del_c = db.execute_args(
+                "DELETE FROM public.passkey_challenge "
+                "WHERE digest = $1 AND binding_digest = $2 AND user_id = $3 AND generation = $4 "
+                "  AND expires_at > pg_catalog.clock_timestamp()",
+                *state_dig, *bind_dig, uid, expected_gen);
+            if (del_c == 0) {
+                throw BusinessError(Rejection::Unauthorized, "Passkey registration challenge expired or invalid.");
+            }
+            if (ticket_digest_bytes) {
+                auto del_t = db.execute_args("DELETE FROM public.login_ticket WHERE digest = $1 AND user_id = $2 "
+                    "AND expires_at > pg_catalog.clock_timestamp()",
+                    *ticket_digest_bytes, uid);
+                if (del_t == 0) {
+                    throw BusinessError(Rejection::Unauthorized, "Provisioning ticket was already consumed.");
+                }
+            }
             auto uok = db.scalar_args("SELECT 1 FROM public.blog_user WHERE id = $1 AND enabled AND generation = $2",
                 uid, expected_gen);
             if (!uok) throw BusinessError(Rejection::Unauthorized, "Account state changed.");
-
-            auto att = crypto::verify_webauthn_registration(
-                *runtime.capabilities.passkey_rp_id,
-                *runtime.capabilities.passkey_origin,
-                *expected_challenge,
-                input.raw_id,
-                input.client_data_json,
-                input.attestation_object,
-                true);
-            if (!att) {
-                throw BusinessError(Rejection::Invalid, "Passkey attestation verification failed.");
-            }
 
             db.execute_args("INSERT INTO public.passkey_credential "
                 "(credential_id, user_id, public_key, sign_count, backup_eligible, backed_up) "

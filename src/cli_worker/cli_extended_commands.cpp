@@ -146,68 +146,98 @@ int cmd_publication_canonical_verify_ext(std::span<const std::string_view> rest)
     std::optional<std::int64_t> filter_pub;
     if (!rest.empty()) filter_pub = parse_i64_arg(rest[0], "PUBLICATION_ID");
 
-    pg::PgResult rows;
-    if (filter_pub) {
-        rows = db.query_args(
-            "SELECT ap.publication_id, ap.article_id, ap.revision, ap.published_at, ar.title, "
-            "       COALESCE(ar.author_summary, ''), ar.body, COALESCE(arc.category_id, 0), "
-            "       encode(c.content_sha384, 'hex'), "
-            "       COALESCE(rt.tag_ids, ARRAY[]::int4[]) "
-            "FROM public.article_publication ap "
-            "JOIN public.article_revision ar ON ar.article_id = ap.article_id AND ar.revision = ap.revision "
-            "LEFT JOIN public.article_revision_category arc ON arc.article_id = ap.article_id AND arc.revision = ap.revision "
-            "LEFT JOIN public.article_publication_canonical c ON c.publication_id = ap.publication_id "
-            "LEFT JOIN LATERAL ("
-            "  SELECT array_agg(t.tag_id ORDER BY t.tag_id ASC) AS tag_ids "
-            "  FROM public.article_revision_tag t "
-            "  WHERE t.article_id = ap.article_id AND t.revision = ap.revision"
-            ") rt ON true "
-            "WHERE ap.publication_id = $1",
-            *filter_pub);
-    } else {
-        rows = db.query(
-            "SELECT ap.publication_id, ap.article_id, ap.revision, ap.published_at, ar.title, "
-            "       COALESCE(ar.author_summary, ''), ar.body, COALESCE(arc.category_id, 0), "
-            "       encode(c.content_sha384, 'hex'), "
-            "       COALESCE(rt.tag_ids, ARRAY[]::int4[]) "
-            "FROM public.article_publication ap "
-            "JOIN public.article_revision ar ON ar.article_id = ap.article_id AND ar.revision = ap.revision "
-            "LEFT JOIN public.article_revision_category arc ON arc.article_id = ap.article_id AND arc.revision = ap.revision "
-            "LEFT JOIN public.article_publication_canonical c ON c.publication_id = ap.publication_id "
-            "LEFT JOIN LATERAL ("
-            "  SELECT array_agg(t.tag_id ORDER BY t.tag_id ASC) AS tag_ids "
-            "  FROM public.article_revision_tag t "
-            "  WHERE t.article_id = ap.article_id AND t.revision = ap.revision"
-            ") rt ON true "
-            "ORDER BY ap.publication_id ASC");
-    }
-
-    const std::size_t n = rows.rows.size();
-    std::vector<std::array<std::uint8_t, 48>> leaves(n);
-    std::vector<std::uint8_t> statuses(n, 0); // 0 = no canonical row, 1 = verified, 2 = mismatched
-    auto process_row = [&](std::size_t i) {
-        const auto& r = rows.rows[i];
-        const std::int32_t aid = r[1].as_i32();
-        const std::int64_t rev = r[2].as_i64();
-        auto tids = r[9].as_i32_array();
-        auto computed = contracts::compute_article_canonical_sha384(
-            aid, rev, r[3].as_unix_ms(), r[4].as_str_view(), r[6].as_str_view(), r[5].as_str_view(), r[7].as_i32(), tids);
-        leaves[i] = computed;
-        if (!r[8].is_null) {
-            statuses[i] = (to_lower_hex(computed) == r[8].as_str_view()) ? 1 : 2;
-        }
+    // Stream raw binary bytea(48) content_sha384 in O(batch) memory (zero server-side hex encoding!).
+    struct BatchItem {
+        std::int32_t aid = 0;
+        std::int64_t rev = 0;
+        std::int64_t published_at_ms = 0;
+        std::int32_t category_id = 0;
+        std::string title;
+        std::string summary;
+        std::string body;
+        std::vector<std::int32_t> tag_ids;
+        bool has_canonical = false;
+        std::array<std::uint8_t, 48> expected_sha{};
     };
-    if (n >= 32) {
-        sys::run_heavy_cpu_batch(n, 0, process_row);
-    } else {
-        for (std::size_t i = 0; i < n; ++i) process_row(i);
-    }
+    constexpr std::size_t kBatchCap = 64;
+    std::vector<BatchItem> batch;
+    batch.reserve(kBatchCap);
+    std::vector<std::array<std::uint8_t, 48>> leaves;
     std::int64_t verified = 0;
     std::int64_t mismatched = 0;
-    for (std::uint8_t st : statuses) {
-        if (st == 1) ++verified;
-        else if (st == 2) ++mismatched;
+
+    auto flush_batch = [&]() {
+        if (batch.empty()) return;
+        const std::size_t bn = batch.size();
+        const std::size_t base = leaves.size();
+        leaves.resize(base + bn);
+        std::vector<std::uint8_t> statuses(bn, 0);
+        auto run_one = [&](std::size_t i) {
+            const auto& b = batch[i];
+            auto computed = contracts::compute_article_canonical_sha384(
+                b.aid, b.rev, b.published_at_ms, b.title, b.body, b.summary, b.category_id, b.tag_ids);
+            leaves[base + i] = computed;
+            if (b.has_canonical) {
+                statuses[i] = (computed == b.expected_sha) ? 1 : 2;
+            }
+        };
+        if (bn >= 8) sys::run_heavy_cpu_batch(bn, 0, run_one);
+        else for (std::size_t i = 0; i < bn; ++i) run_one(i);
+        for (std::uint8_t st : statuses) {
+            if (st == 1) ++verified;
+            else if (st == 2) ++mismatched;
+        }
+        batch.clear();
+    };
+
+    auto on_row = [&](const pg::PgRowView& r) {
+        if (r.size() < 10) return;
+        BatchItem item;
+        item.aid = r.as_i32(1);
+        item.rev = r.as_i64(2);
+        item.published_at_ms = r.as_unix_ms(3);
+        item.title = r.as_str(4);
+        item.summary = r.as_str(5);
+        item.body = r.as_str(6);
+        item.category_id = r.as_i32(7);
+        if (!r.is_null(8)) {
+            item.has_canonical = true;
+            if (r.is_binary(8)) {
+                auto bv = r.as_bytes_view(8);
+                if (bv.size() == 48) std::memcpy(item.expected_sha.data(), bv.data(), 48);
+            } else {
+                auto bv = r.as_bytes(8);
+                if (bv.size() == 48) std::memcpy(item.expected_sha.data(), bv.data(), 48);
+            }
+        }
+        item.tag_ids = r.as_i32_array(9);
+        batch.push_back(std::move(item));
+        if (batch.size() >= kBatchCap) flush_batch();
+    };
+
+    constexpr std::string_view kBaseSql =
+        "SELECT ap.publication_id, ap.article_id, ap.revision, ap.published_at, ar.title, "
+        "       COALESCE(ar.author_summary, ''), ar.body, COALESCE(arc.category_id, 0), "
+        "       c.content_sha384, "
+        "       COALESCE(rt.tag_ids, ARRAY[]::int4[]) "
+        "FROM public.article_publication ap "
+        "JOIN public.article_revision ar ON ar.article_id = ap.article_id AND ar.revision = ap.revision "
+        "LEFT JOIN public.article_revision_category arc ON arc.article_id = ap.article_id AND arc.revision = ap.revision "
+        "LEFT JOIN public.article_publication_canonical c ON c.publication_id = ap.publication_id "
+        "LEFT JOIN LATERAL ("
+        "  SELECT array_agg(t.tag_id ORDER BY t.tag_id ASC) AS tag_ids "
+        "  FROM public.article_revision_tag t "
+        "  WHERE t.article_id = ap.article_id AND t.revision = ap.revision"
+        ") rt ON true ";
+
+    if (filter_pub) {
+        const std::array<pg::PgParam, 1> fp = {pg::PgParam::i64(*filter_pub)};
+        (void)db.query_each(std::string(kBaseSql) + "WHERE ap.publication_id = $1", fp, on_row);
+    } else {
+        (void)db.query_each(std::string(kBaseSql) + "ORDER BY ap.publication_id ASC", {}, on_row);
     }
+    flush_batch();
+
     auto root = contracts::compute_merkle_root_384(leaves);
     std::cout << json::stringify(json::obj(
         "ok", mismatched == 0,
@@ -1064,6 +1094,39 @@ int cmd_backup_measure_ext(std::span<const std::string_view> rest) {
     std::vector<TableDigest> digests(n_tables);
     for (std::size_t i = 0; i < n_tables; ++i) digests[i].name = tables.rows[i][0].as_str();
 
+    // 1-RTT pipelined EXISTS pre-probe skips ~160 empty tables (bit-exact empty SHA-384, zero ORDER BY/sort overhead!).
+    static constexpr std::string_view kEmptySha384Hex =
+        "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b";
+    std::vector<std::size_t> nonempty_indices;
+    nonempty_indices.reserve(n_tables);
+    {
+        std::vector<std::string> probe_sqls(n_tables);
+        std::vector<std::uint8_t> has_row(n_tables, 1);
+        std::vector<pg::PgPipelineItem> probe_pipe;
+        probe_pipe.reserve(n_tables);
+        for (std::size_t i = 0; i < n_tables; ++i) {
+            probe_sqls[i] = std::format("SELECT EXISTS (SELECT 1 FROM public.\"{}\" LIMIT 1)", digests[i].name);
+            probe_pipe.push_back({
+                probe_sqls[i],
+                {},
+                [&has_row, i](const pg::PgRowView& rv) {
+                    if (rv.size() > 0 && !rv.is_null(0)) has_row[i] = rv.as_bool(0) ? 1 : 0;
+                },
+                false,
+            });
+        }
+        db.execute_pipeline_discard(probe_pipe);
+        for (std::size_t i = 0; i < n_tables; ++i) {
+            if (!has_row[i]) {
+                digests[i].rows = 0;
+                digests[i].sha384 = std::string(kEmptySha384Hex);
+                digests[i].done = true;
+            } else {
+                nonempty_indices.push_back(i);
+            }
+        }
+    }
+
     auto hash_table_streaming = [](pg::PgConnection& conn, TableDigest& td) {
         crypto::Sha384 th;
         std::int64_t rcnt = 0;
@@ -1081,13 +1144,13 @@ int cmd_backup_measure_ext(std::span<const std::string_view> rest) {
     };
 
     const unsigned hw = std::max(1u, std::thread::hardware_concurrency());
-    const std::size_t num_workers = (n_tables >= 8) ? std::min<std::size_t>(4, hw) : 1;
+    const std::size_t num_workers = (nonempty_indices.size() >= 8) ? std::min<std::size_t>(4, hw) : 1;
     std::string shared_snap = snapshot_id;
     if (num_workers > 1 && shared_snap.empty()) {
         if (auto sc = db.scalar("SELECT pg_catalog.pg_export_snapshot()")) shared_snap = sc->as_str();
     }
     if (num_workers > 1 && !shared_snap.empty()) {
-        std::atomic<std::size_t> next_idx{0};
+        std::atomic<std::size_t> next_pos{0};
         std::vector<std::jthread> workers;
         workers.reserve(num_workers);
         for (std::size_t w = 0; w < num_workers; ++w) {
@@ -1097,9 +1160,9 @@ int cmd_backup_measure_ext(std::span<const std::string_view> rest) {
                     pg::PgTransaction wtx(wdb, pg::IsolationLevel::RepeatableRead, true);
                     wdb.execute(std::format("SET TRANSACTION SNAPSHOT '{}'", shared_snap));
                     for (;;) {
-                        const std::size_t idx = next_idx.fetch_add(1, std::memory_order_relaxed);
-                        if (idx >= n_tables) break;
-                        hash_table_streaming(wdb, digests[idx]);
+                        const std::size_t pos = next_pos.fetch_add(1, std::memory_order_relaxed);
+                        if (pos >= nonempty_indices.size()) break;
+                        hash_table_streaming(wdb, digests[nonempty_indices[pos]]);
                     }
                     wtx.commit();
                 } catch (...) {
@@ -1109,8 +1172,8 @@ int cmd_backup_measure_ext(std::span<const std::string_view> rest) {
         }
         workers.clear();
     }
-    for (auto& td : digests) {
-        if (!td.done) hash_table_streaming(db, td);
+    for (std::size_t idx : nonempty_indices) {
+        if (!digests[idx].done) hash_table_streaming(db, digests[idx]);
     }
 
     json::Array rel_manifest;
