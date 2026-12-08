@@ -3,7 +3,7 @@ import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, r
 import { RouterLink, useRouter } from 'vue-router'
 import {
   FsusAlert, FsusButton, FsusDialog, FsusDropdown, FsusDropdownItem, FsusDropdownMenu,
-  FsusInput, FsusSettingsSection, FsusTag, FsusTooltip, FsusFormItem } from '@ozwasyd/fsusui'
+  FsusInput, FsusSettingsSection, FsusTag, FsusFormItem } from '@ozwasyd/fsusui'
 import { t } from '../siteLocale'
 import ArticleTaxonomy from './ArticleTaxonomy.vue'
 import WorkspaceTabs from '../authoring/WorkspaceTabs.vue'
@@ -11,6 +11,7 @@ import WorkspaceSourcePane from '../authoring/WorkspaceSourcePane.vue'
 import ArticleLibraryRail from '../authoring/ArticleLibraryRail.vue'
 import ArticleQuickSwitcher from '../authoring/ArticleQuickSwitcher.vue'
 import EditorInspector from '../authoring/EditorInspector.vue'
+import ArticleCover from '../authoring/ArticleCover.vue'
 import ArticleSummary from '../authoring/ArticleSummary.vue'
 import MarkdownExportControl from '../authoring/MarkdownExportControl.vue'
 const ArticleProperties = defineAsyncComponent(() => import('./ArticleProperties.vue'))
@@ -39,6 +40,7 @@ const workspaceDialogOpen = ref(false)
 let workspaceDialogFocus: (() => void) | undefined
 let workspaceDialogGeneration = 0
 const explicitTabStrip = ref(false)
+const localInspectorOpen = ref(false)
 const compactViewport = ref(false)
 const paneRefs = new Map<number, InstanceType<typeof WorkspaceSourcePane>>()
 
@@ -56,16 +58,16 @@ const {
   notice, failure, navigationNotice, groupNotice, layoutNotice, supportsSavedGroups,
   recentOpensVersion, recentOpensNotice, openInput, openAddress, inputArticle, selectedPanelTitle,
   articleDirty, summaryDirty, summarySaving, metadataDirty, dirty, hasConflict, articlePending, pending, canSwitch,
-  retry, validBody, editable, cannotWrite, credential, publishedPath, canImportDraft, canPreviewPlugin,
+  retry, validTitle, validBody, editable, cannotWrite, credential, publishedPath, canImportDraft, canChangeCover, canPreviewPlugin,
   canChangeSummary, summaryBlockReason, canArrangeGroups, otherGroup, activeGroupTabs, activeGroupIndex, canCloseGroupTabs,
-  canPublish, canPublishImages, revisionComparisonActive, taxonomyModalActive, sourceInspectorPending,
+  canPublish, canPublishImages, revisionComparisonActive, taxonomyModalActive, coverModalActive, sourceInspectorPending,
   sourceSeek, historicalSeek, propertySeek, summarySeek, finishSourceSeek, finishHistoricalSeek,
   closeHistoricalSeek, finishPropertySeek, recheckComparison, focusSource, focusGroup, reopenRecent,
   activateQuickResult, focusQuickResult, quickResultHref, openArticle, openSavedWorkspace, navigateTo,
   paneFocused, changeComposition, canMoveBackgroundTab, moveBackgroundTab, arrangeGroups,
   setInspectorOpen, togglePin, closeGroupTabs, closeTab, edit, loadImportedDraft, restoreDraft, submit,
-  publishSelectedImages, saveSummary, reloadDraft, setTaxonomyDirty, setSummaryDirty, markTaxonomyStale,
-  setPropertyPending, setRevisionComparisonActive, setTaxonomyModalActive,
+  publishSelectedImages, saveCover, saveSummary, reloadDraft, setTaxonomyDirty, setSummaryDirty, markTaxonomyStale,
+  setPropertyPending, setRevisionComparisonActive, setTaxonomyModalActive, setCoverModalActive,
 } = useWriteWorkspace()
 
 const {
@@ -103,8 +105,17 @@ const cannotPinActiveTab = computed(() => {
 watch(identityEpoch, () => {
   workspaceDialogGeneration++
   workspaceDialogFocus = undefined
-  workspaceDialogOpen.value = explicitTabStrip.value = false
+  workspaceDialogOpen.value = explicitTabStrip.value = localInspectorOpen.value = false
 })
+watch(id, (next, previous) => {
+  if (next === undefined || (previous !== undefined && previous !== 0 && next !== previous)) {
+    localInspectorOpen.value = false
+  }
+})
+function onInspectorOpened(open: boolean) {
+  localInspectorOpen.value = open
+  setInspectorOpen(open)
+}
 watch(() => workspaceTabs.value.length, count => { if (count === 0) explicitTabStrip.value = false })
 
 function togglePinFromDialog() {
@@ -233,10 +244,14 @@ function onMoreCommand(command: unknown) {
               {{ original?.published ? t('author.write.publishRevision') : t('author.write.publishArticle') }}
             </FsusButton>
           </span>
-          <span v-if="original && original.id > 0" class="studio-action-slot">
+          <span v-if="original" class="studio-action-slot">
             <EditorInspector v-slot="{ ready: inspectorReady }" :pane-target="rightDock"
-              :nested-modal-active="revisionComparisonActive || taxonomyModalActive"
-              :opened="persistentWorkspace ? !sourceInspectorPending && inspectorOpen : undefined" @update:opened="setInspectorOpen">
+              :nested-modal-active="revisionComparisonActive || taxonomyModalActive || coverModalActive"
+              :opened="persistentWorkspace ? !sourceInspectorPending && inspectorOpen : localInspectorOpen" @update:opened="onInspectorOpened">
+            <ArticleCover :article-id="original.id" :revision="original.revision" :credential="credential"
+              :can-change="canChangeCover" :valid-title="validTitle" :inspector-ready="inspectorReady"
+              :save-cover="saveCover" @modal-change="setCoverModalActive" />
+            <template v-if="original.id > 0">
             <ArticleTaxonomy ref="taxonomyEditor" :article-id="original.id" :revision="original.revision" :identity="identityEpoch"
               :disabled="articleDirty || summaryDirty || pending || recoveryBlocked || !!retry || hasConflict"
               @change="setTaxonomyDirty" @save="submit('assign-taxonomy', $event)" @stale="markTaxonomyStale" @modal-change="setTaxonomyModalActive" />
@@ -276,15 +291,9 @@ function onMoreCommand(command: unknown) {
               <AuthorPluginPreview :article="original.id" :revision="original.revision"
                 :active="inspectorReady && !revisionComparisonActive" :disabled="!canPreviewPlugin" />
             </FsusSettingsSection>
+            </template>
+            <p v-else class="inspector-draft-note">{{ t('author.write.saveDraftForInspector') }}</p>
             </EditorInspector>
-          </span>
-          <span v-else-if="original" class="studio-action-slot">
-            <FsusTooltip :content="t('author.write.saveDraftForInspector')" placement="bottom">
-              <FsusButton class="inspector-launcher" size="sm" variant="ghost" native-type="button" disabled
-                v-bind="{ 'aria-description': t('author.write.saveDraftForInspector') }">
-                {{ t('author.editorInspector.inspector') }}
-              </FsusButton>
-            </FsusTooltip>
           </span>
         </template>
         <FsusDropdown v-if="authorizationReady && currentSession?.canAuthor" trigger="click" placement="bottom-end" @command="onMoreCommand">
@@ -622,6 +631,7 @@ function onMoreCommand(command: unknown) {
 .workspace-open__link:hover, .workspace-open__link:focus-visible { text-decoration: underline; }
 .workspace-dialog__notice { margin: var(--fsus-space-2) 0 0; font-size: var(--fsus-typography-caption-md-size); color: var(--fsus-status-danger); }
 .workspace-recent-list { display: grid; gap: var(--fsus-space-1); margin: 0; padding: 0; list-style: none; }
+.inspector-draft-note { margin: 0; font-size: var(--fsus-typography-caption-md-size); line-height: 1.55; color: var(--fsus-color-text-muted); }
 .inspector-export-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 10rem), 1fr)); gap: var(--fsus-space-2); min-inline-size: 0; }
 @media (max-width: 1023px) {
   .studio-topbar { gap: var(--fsus-space-1); min-block-size: 56px; padding-inline: var(--fsus-space-2); }

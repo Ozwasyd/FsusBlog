@@ -84,7 +84,7 @@ const initialWorkspaceState = (persistentWorkspace: boolean, authorizationReady:
   persistentWorkspace, authorizationReady, layoutRestoring: false, loading: false, opening: false,
   closingTabs: false, recoveryWorking: false, composing: undefined as number | undefined,
   taxonomyDirty: false, summaryDirty: false, summarySaving: false, taxonomyStale: false, propertyPending: false,
-  revisionComparisonActive: false, taxonomyModalActive: false,
+  revisionComparisonActive: false, taxonomyModalActive: false, coverModalActive: false,
   notice: '', failure: '', navigationNotice: '', groupNotice: '', openInput: '',
 })
 
@@ -122,7 +122,7 @@ export function deriveWorkspaceFlags(input: DeriveWorkspaceFlagsInput) {
   const articlePending = tab?.risk === 'saving'
   const pending = articlePending || state.propertyPending || state.summarySaving
   const canSwitch = !state.layoutRestoring && !state.propertyPending && !state.summarySaving && !metadataDirty && !state.recoveryWorking &&
-    !state.closingTabs && !state.taxonomyModalActive && state.composing === undefined &&
+    !state.closingTabs && !state.taxonomyModalActive && !state.coverModalActive && state.composing === undefined &&
     !(articlePending && tab?.articleId === 0)
   const retry = tab?.retry
   const validTitle = validDraftTitle(original?.title ?? '')
@@ -134,8 +134,10 @@ export function deriveWorkspaceFlags(input: DeriveWorkspaceFlagsInput) {
   const cleanReady = !!credential && editable && canSwitch && !state.opening && !pending &&
     !recoveryBlocked && !hasConflict && !retry && tab?.risk === 'clean'
   const canImportDraft = !!credential && editable && !state.layoutRestoring && !state.propertyPending &&
-    !metadataDirty && !state.recoveryWorking && !state.closingTabs && !state.taxonomyModalActive &&
+    !metadataDirty && !state.recoveryWorking && !state.closingTabs && !state.taxonomyModalActive && !state.coverModalActive &&
     !state.opening && !pending && !recoveryBlocked && !hasConflict && !retry &&
+    (tab?.risk === 'clean' || tab?.risk === 'dirty')
+  const canChangeCover = !!credential && editable && !cannotWrite && !retry &&
     (tab?.risk === 'clean' || tab?.risk === 'dirty')
   const canPreviewPlugin = cleanReady && original !== undefined && original.id > 0 && original.revision > 0n
   const summaryBlockReason: WriteMessageKey | undefined =
@@ -163,7 +165,7 @@ export function deriveWorkspaceFlags(input: DeriveWorkspaceFlagsInput) {
 
   return {
     metadataDirty, recoveryBlocked, articleDirty, dirty, hasConflict, articlePending, pending, canSwitch, retry,
-    validTitle, validBody, editable, cannotWrite, credential, canImportDraft, canPreviewPlugin, canChangeSummary, summaryBlockReason,
+    validTitle, validBody, editable, cannotWrite, credential, canImportDraft, canChangeCover, canPreviewPlugin, canChangeSummary, summaryBlockReason,
     canArrangeGroups, otherGroup, activeGroupTabs, activeGroupIndex, canCloseGroupTabs, canPublish, canPublishImages, inputArticle,
   }
 }
@@ -399,6 +401,7 @@ export function createWriteWorkspaceController(ports: WriteWorkspaceControllerPo
     setPropertyPending: setField('propertyPending'),
     setRevisionComparisonActive: setField('revisionComparisonActive'),
     setTaxonomyModalActive: setField('taxonomyModalActive'),
+    setCoverModalActive: setField('coverModalActive'),
 
     syncIdentity(current: Session | null, epoch: number): void {
       const handle = current?.siteSessionId
@@ -773,6 +776,66 @@ export function createWriteWorkspaceController(ports: WriteWorkspaceControllerPo
 
     publishSelectedImages(selection: PublishImagesSelection): Promise<void> {
       return commitForActiveDocument('publish-images', flags().canPublishImages, selection, commands.publishImages(selection.assets.slice()))
+    },
+
+    async saveCover(cover: string | null): Promise<boolean> {
+      const currentFlags = flags(), current = state.tab, document = state.original, siteSession = session.current()?.siteSessionId
+      if (!current || !document || !siteSession || !currentFlags.canChangeCover) return false
+      if (document.id === 0 && cover === null) return true
+      const identity = session.identityEpoch()
+      const savedNotice = cover === null ? 'author.articleCover.removed' : 'author.articleCover.saved'
+      patch({ failure: '', notice: '' })
+
+      let targetTab = current
+      let createdArticleId: number | undefined
+      if (current.risk === 'dirty' || document.id === 0) {
+        const saveResult = await registry.save(current)
+        if (lifetime.signal.aborted || identity !== session.identityEpoch()) return false
+        if (saveResult.kind !== 'saved') {
+          if (router.articleId() === current.articleId) applySubmissionFailure(saveResult)
+          return false
+        }
+        if (saveResult.recoverySettled === false) {
+          if (router.articleId() === current.articleId) {
+            patch({ failure: format('author.write.draftSavedRecoveryCleanupIsUnfinishedTryAgain') })
+          }
+          return false
+        }
+        if (!document.id) createdArticleId = saveResult.articleId
+        const savedTab = state.tab, savedDocument = state.original, savedFlags = flags()
+        if (!savedTab || !savedDocument || savedTab.sessionId !== current.sessionId ||
+            savedTab.articleId !== saveResult.articleId || router.articleId() !== current.articleId) {
+          if (createdArticleId !== undefined) await router.replaceArticle(createdArticleId, state.persistentWorkspace)
+          return false
+        }
+        if (savedTab.risk !== 'clean' || state.closingTabs || state.recoveryWorking ||
+            state.taxonomyDirty || state.summaryDirty || state.taxonomyStale || !savedFlags.credential) {
+          patch({ notice: format('author.write.draftSaved') })
+          if (createdArticleId !== undefined) await router.replaceArticle(createdArticleId, state.persistentWorkspace)
+          return false
+        }
+        targetTab = savedTab
+      }
+
+      const coverResult = await registry.commit(targetTab, 'save-attachment', commands.updateAttachment({ cover }))
+      if (lifetime.signal.aborted || identity !== session.identityEpoch() || router.articleId() !== current.articleId) {
+        if (createdArticleId !== undefined && !lifetime.signal.aborted && identity === session.identityEpoch()) {
+          await router.replaceArticle(createdArticleId, state.persistentWorkspace)
+        }
+        return false
+      }
+      if (coverResult.kind === 'saved') {
+        if (coverResult.recoverySettled === false) {
+          patch({ failure: format('author.write.draftSavedRecoveryCleanupIsUnfinishedTryAgain') })
+        } else {
+          patch({ notice: format(savedNotice) })
+        }
+        if (createdArticleId !== undefined) await router.replaceArticle(createdArticleId, state.persistentWorkspace)
+        return true
+      }
+      applySubmissionFailure(coverResult)
+      if (createdArticleId !== undefined) await router.replaceArticle(createdArticleId, state.persistentWorkspace)
+      return false
     },
 
     async saveSummary(edit: DraftSummaryEdit): Promise<void> {
