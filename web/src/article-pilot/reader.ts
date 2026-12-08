@@ -233,8 +233,12 @@ function setupReader(root: HTMLElement, coordinate: ArticleCoordinate, signal: A
   }).catch(() => null)
   void session.then(current => {
     if (signal.aborted) return
-    for (const element of root.querySelectorAll<HTMLElement>('[data-reader-admin]')) element.hidden = !current?.canAuthor
-    for (const element of root.querySelectorAll<HTMLElement>('[data-reader-account]')) element.hidden = !current
+    const accountHref = current?.canAuthor ? '/admin/site' : '/user/identity/mfa'
+    for (const element of root.querySelectorAll<HTMLElement>('[data-reader-admin]')) element.hidden = true
+    for (const element of root.querySelectorAll<HTMLAnchorElement>('[data-reader-account]')) {
+      element.href = accountHref
+      element.hidden = !current
+    }
     for (const element of root.querySelectorAll<HTMLElement>('[data-reader-guest]')) element.hidden = Boolean(current)
   })
   const section = root.querySelector<HTMLElement>('[data-reader-comments]')!

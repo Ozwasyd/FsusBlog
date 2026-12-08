@@ -45,3 +45,16 @@ export const adminWorkspaceNavLinks = [
 ] as const
 
 export type AdminWorkspaceSection = typeof adminWorkspacePages[number]['section']
+
+export const adminIdentityTabs = ['overview', 'credentials', 'comments', 'messages'] as const
+export type AdminIdentityTab = typeof adminIdentityTabs[number]
+
+export function isAdminIdentityTab(value: unknown): value is AdminIdentityTab {
+  return typeof value === 'string' && (adminIdentityTabs as readonly string[]).includes(value)
+}
+
+export const adminUserRouteTabMap: Readonly<Record<string, AdminIdentityTab>> = {
+  security: 'credentials',
+  'own-comments': 'comments',
+  messages: 'messages',
+}

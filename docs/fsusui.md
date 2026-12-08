@@ -49,10 +49,10 @@ Running `pnpm --dir web dev` binds `localhost:5173` (`FSUS_WEB_PORT`, `strictPor
 Defined in `web/src/main.ts` and `web/src/adminWorkspaceRoutes.ts`:
 
 - **Public Routes**: `/` (`home`), `/archive`, `/search`, `/category/:id(\d+)`, `/tag/:id(\d+)`, `/article/:id(\d+)`, `/about`, `/privacy`, `/guidelines`, `/copyright`, `/login`, `/register`, `/subscribe`.
-- **Reader Account Routes**: `/user` (redirects to `/user/identity/mfa`), `/user/identity/mfa` (`security`), `/user/messagebox` (`messages`), `/user/comments` (`own-comments`).
+- **Reader Account Routes**: `/user` (redirects to `/user/identity/mfa`), `/user/identity/mfa` (`security`), `/user/messagebox` (`messages`), `/user/comments` (`own-comments`). Signed-in administrators on admin-enabled nodes (`canAuthor`) are automatically redirected from `/user/*` to the corresponding tab under `/admin/identity?tab=credentials|comments|messages` (falling back fail-closed to `/user/*` when `FSUSBLOG_ADMIN_ENABLED=0`).
 - **Admin Workspace Routes**:
   - `/admin` redirects to `/admin/site`.
-  - Six tabbed workspace sections rendered by `AdminIdentity.vue`: `/admin/site`, `/admin/articles`, `/admin/interaction`, `/admin/shield`, `/admin/ops`, `/admin/identity`.
+  - Seven workspace sections rendered by `AdminIdentity.vue`: `/admin/site`, `/admin/analytics`, `/admin/articles`, `/admin/interaction`, `/admin/shield`, `/admin/ops`, `/admin/identity` (unified administrator & account hub via `AdminAccountWorkspace.vue` with `overview`, `credentials`, `comments`, and `messages` tabs).
   - Dedicated authoring & asset views: `/admin/canvas`, `/admin/canvas/:id`, `/admin/assets` (`private-media`), `/admin/articles/write`, `/admin/articles/workspace`, `/admin/articles/edit/:id(\d+)`.
   - Catch-all `/:missing(.*)*` -> `NotFound.vue`.
 - **Boot Sequence**: Theme synchronization -> optional dev AEDS inspector (`devDebug.ts`) -> `router.isReady()` -> `installV3RumTelemetry(router)` -> `captureInitialSitePage()` -> `preloadPublicEntry()` -> `app.mount('#app')`.

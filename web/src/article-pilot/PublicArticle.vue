@@ -37,7 +37,6 @@ const policies = ['about', 'privacy', 'guidelines', 'copyright'] as const
           <button type="button" class="site-header-text-action" aria-expanded="false" aria-controls="public-header-search" v-bind="{ 'data-reader-text': 'nav.search' }">{{ text('nav.search') }}</button>
           <div class="public-header-desktop-actions">
             <ReaderPreferences />
-            <a class="site-header-text-action" href="/admin/site" hidden v-bind="{ 'data-reader-admin': '', 'data-reader-text': 'nav.admin' }">{{ text('nav.admin') }}</a>
             <a class="site-header-text-action" href="/user/identity/mfa" hidden v-bind="{ 'data-reader-account': '', 'data-reader-text': 'nav.security' }">{{ text('nav.security') }}</a>
             <a class="site-header-text-action" href="/login" v-bind="{ 'data-reader-guest': '', 'data-reader-text': 'nav.login' }">{{ text('nav.login') }}</a>
           </div>
@@ -55,7 +54,6 @@ const policies = ['about', 'privacy', 'guidelines', 'copyright'] as const
           <a v-for="item in primary" :key="item.href" :href="item.href" v-bind="{ 'data-reader-text': item.label }">{{ text(item.label) }}</a>
         </div>
         <div class="public-menu-links public-menu-account-links">
-          <a href="/admin/site" hidden v-bind="{ 'data-reader-admin': '', 'data-reader-text': 'nav.admin' }">{{ text('nav.admin') }}</a>
           <a href="/user/identity/mfa" hidden v-bind="{ 'data-reader-account': '', 'data-reader-text': 'nav.security' }">{{ text('nav.security') }}</a>
           <a href="/login" v-bind="{ 'data-reader-guest': '', 'data-reader-text': 'nav.login' }">{{ text('nav.login') }}</a>
         </div>

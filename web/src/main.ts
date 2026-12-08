@@ -8,9 +8,10 @@ import { readThemeMode, syncThemeMode } from '@ozwasyd/fsusui/theme'
 import './blog.css'
 import './reading-typography.css'
 import App from './App.vue'
-import { adminWorkspacePages } from './adminWorkspaceRoutes'
+import { adminUserRouteTabMap, adminWorkspacePages } from './adminWorkspaceRoutes'
 import { cancelInitialPublicListing, captureInitialArticleBody, preloadPublicEntry } from './publicEntry'
 import { installRouteTransitions } from './routeTransition'
+import { currentAuthorSession } from './session'
 import { siteTitle } from './siteBrand'
 import { preloadWorkspaceLocale, siteLocale, t, type MessageKey } from './siteLocale'
 import { captureInitialSitePage, isSitePageSlug, sitePages } from './sitePageEntry'
@@ -69,6 +70,11 @@ let initialPublicEntry: Promise<void> | undefined
 router.beforeEach(async (to, from) => {
   // Start article and listing reads while their lazy route components load.
   if (from === START_LOCATION) initialPublicEntry = preloadPublicEntry(to)
+  const adminAccountTab = typeof to.name === 'string' ? adminUserRouteTabMap[to.name] : undefined
+  if (adminAccountTab && currentAuthorSession.value) {
+    await preloadWorkspaceLocale()
+    return { name: 'admin-identity', query: { tab: adminAccountTab }, replace: true }
+  }
   if (to.path.startsWith('/user/') || to.path.startsWith('/admin') || to.meta.adminSection || to.name === 'subscribe')
     await preloadWorkspaceLocale()
 })

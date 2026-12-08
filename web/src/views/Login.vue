@@ -167,8 +167,8 @@ function cancelFactor() {
     <p>{{ t('login.subtitle') }}</p>
   </div>
   <div v-if="alreadySignedIn" class="signed-in-links">
-    <RouterLink v-if="adminActive" :to="adminRedirect ?? '/admin/site'">{{ t('login.adminWorkspace') }}</RouterLink>
-    <RouterLink v-if="currentSession" :to="readerRedirect ?? '/user/identity/mfa'">{{ t('login.security') }}</RouterLink>
+    <RouterLink v-if="adminActive" :to="adminRedirect ?? '/admin/site'">{{ t('login.security') }}</RouterLink>
+    <RouterLink v-else-if="currentSession" :to="readerRedirect ?? '/user/identity/mfa'">{{ t('login.security') }}</RouterLink>
   </div>
   <form v-else-if="pending" class="auth-form" @submit.prevent="verifyFactor">
     <label for="login-factor">{{ t('login.factor') }}</label>
