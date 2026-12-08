@@ -1,10 +1,10 @@
 <script setup lang="ts">
 import type { HTMLAttributes } from 'vue'
-import { onMounted, reactive, ref, shallowRef, watch } from 'vue'
+import { computed, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import {
   FsusAlert, FsusButton, FsusCopyableDetail, FsusEmptyState, FsusInlineActions, FsusInput,
   FsusKeyValueGrid, FsusKeyValueItem, FsusResourceList, FsusResourceListItem,
-  FsusSettingsSection, FsusSkeleton, FsusStatusSummary, FsusTabPane, FsusTabs, FsusTag,
+  FsusSelect, FsusSettingsSection, FsusSkeleton, FsusStatusSummary, FsusTabPane, FsusTabs, FsusTag,
 } from '@ozwasyd/fsusui'
 import {
   v3OpsApi,
@@ -62,7 +62,7 @@ const hookTestResult = shallowRef<V3PluginHookTestResult | null>(null)
 const themes = shallowRef<readonly V3ThemeRecord[]>([])
 const fonts = shallowRef<readonly V3FontRecord[]>([])
 const profiles = shallowRef<readonly V3CustomizationProfile[]>([])
-const themeForm = reactive({ id: '', version: '1.0.0', css: ':root { --site-accent: #1f4e79; }' })
+const themeForm = reactive({ id: '', version: '1.0.0', css: ':root { --site-accent: var(--fsus-color-action-primary); }' })
 const fontForm = reactive({ id: '', version: '1.0.0', family: '' })
 const profileForm = reactive({ id: 'default', name: 'Default Profile', draftJson: '{}' })
 const vaultDir = ref('')
@@ -387,6 +387,13 @@ function formatUtc(iso: string): string {
   return Number.isFinite(parsed) ? getMediumShortDateTimeFormatter(siteLocale.value).format(parsed) : iso
 }
 
+const pluginRuntimeOptions = [
+  { value: 'js', label: 'js (QuickJS)' },
+  { value: 'lua', label: 'lua (Lua 5.4)' },
+]
+const hookOptions = computed(() => supportedHooks.value.map(h => ({ value: h, label: h })))
+const pluginSelectOptions = computed(() => plugins.value.map(pl => ({ value: pl.id, label: `${pl.id} (${pl.runtime})` })))
+
 watch(activeTab, tab => { void loadTab(String(tab)) })
 onMounted(() => { void loadTab(String(activeTab.value)) })
 </script>
@@ -399,19 +406,19 @@ onMounted(() => { void loadTab(String(activeTab.value)) })
     <FsusTabs v-model="activeTab" class="v3-tabs">
       <FsusTabPane name="cluster" :label="t('admin.v3.ops.clusterTab')">
         <div class="v3-stack">
-          <FsusSettingsSection v-bind="({ 'data-fsus-density': 'compact', 'aria-labelledby': 'v3-cluster-heading' }) as HTMLAttributes">
-            <header class="v3-section-header">
-              <div>
-                <h2 id="v3-cluster-heading">{{ t('admin.v3.ops.clusterTitle') }}</h2>
-                <p>{{ t('admin.v3.ops.clusterDesc') }}</p>
-              </div>
+          <FsusSettingsSection
+            :title="t('admin.v3.ops.clusterTitle')"
+            :description="t('admin.v3.ops.clusterDesc')"
+            v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes"
+          >
+            <template #actions>
               <FsusInlineActions v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes">
                 <FsusButton native-type="button" variant="ghost" :loading="loading" @click="refreshCurrentTab">{{ t('admin.v3.refresh') }}</FsusButton>
                 <FsusButton native-type="button" variant="danger" :disabled="actionBusy" @click="toggleReadOnlyFence">
                   {{ t('admin.v3.ops.toggleReadOnly') }}
                 </FsusButton>
               </FsusInlineActions>
-            </header>
+            </template>
 
             <FsusSkeleton v-if="loading && !clusterStatus" :rows="3" animated />
             <template v-else-if="clusterStatus && deployStatus">
@@ -476,8 +483,7 @@ onMounted(() => { void loadTab(String(activeTab.value)) })
 
       <FsusTabPane name="runtime" :label="t('admin.v3.ops.runtimeTab')">
         <div class="v3-stack">
-          <FsusSettingsSection v-bind="({ 'data-fsus-density': 'compact', 'aria-labelledby': 'v3-cache-heading' }) as HTMLAttributes">
-            <h2 id="v3-cache-heading" class="v3-subheading">{{ t('admin.v3.ops.cacheTitle') }}</h2>
+          <FsusSettingsSection :title="t('admin.v3.ops.cacheTitle')" v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes">
             <FsusKeyValueGrid v-if="cacheDiag" v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes">
               <FsusKeyValueItem label="Snapshot Gen" :value="String(cacheDiag.snapshotGeneration)" />
               <FsusKeyValueItem label="Published / Prewarmed" :value="`${cacheDiag.publishedArticles} / ${cacheDiag.prewarmedArticles}`" />
@@ -496,11 +502,10 @@ onMounted(() => { void loadTab(String(activeTab.value)) })
             </FsusInlineActions>
           </FsusSettingsSection>
 
-          <FsusSettingsSection v-bind="({ 'data-fsus-density': 'compact', 'aria-labelledby': 'v3-health-heading' }) as HTMLAttributes">
-            <header class="v3-section-header">
-              <h2 id="v3-health-heading">{{ t('admin.v3.ops.healthTitle') }}</h2>
+          <FsusSettingsSection :title="t('admin.v3.ops.healthTitle')" v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes">
+            <template #actions>
               <FsusButton native-type="button" :loading="actionBusy" @click="runIntegrityFix">{{ t('admin.v3.ops.runIntegrityFix') }}</FsusButton>
-            </header>
+            </template>
             <FsusKeyValueGrid v-if="opsHealth && backupSummary && integrity" v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes">
               <FsusKeyValueItem label="DB Latency" :value="`${opsHealth.dbLatencyMs.toFixed(2)} ms`" />
               <FsusKeyValueItem label="Database Size" :value="`${formatBytes(backupSummary.databaseSizeBytes)} (${backupSummary.tableCount} tables)`" />
@@ -512,8 +517,7 @@ onMounted(() => { void loadTab(String(activeTab.value)) })
             <FsusCopyableDetail v-if="backupSummary" label="Offline Backup CLI" :value="backupSummary.cliBackupCommand" />
           </FsusSettingsSection>
 
-          <FsusSettingsSection v-if="analytics" v-bind="({ 'data-fsus-density': 'compact', 'aria-labelledby': 'v3-analytics-heading' }) as HTMLAttributes">
-            <h2 id="v3-analytics-heading" class="v3-subheading">{{ t('admin.v3.ops.analyticsTitle') }}</h2>
+          <FsusSettingsSection v-if="analytics" :title="t('admin.v3.ops.analyticsTitle')" v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes">
             <FsusKeyValueGrid v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes">
               <FsusKeyValueItem label="Total Reads" :value="String(analytics.totalReads)" />
               <FsusKeyValueItem label="Site Traffic Views" :value="String(analytics.siteTrafficViews)" />
@@ -535,14 +539,14 @@ onMounted(() => { void loadTab(String(activeTab.value)) })
 
       <FsusTabPane name="plugins" :label="t('admin.v3.ops.pluginsTab')">
         <div class="v3-stack">
-          <FsusSettingsSection v-bind="({ 'data-fsus-density': 'compact', 'aria-labelledby': 'v3-plugins-heading' }) as HTMLAttributes">
-            <header class="v3-section-header">
-              <div>
-                <h2 id="v3-plugins-heading">{{ t('admin.v3.ops.pluginsTitle') }}</h2>
-                <p>{{ t('admin.v3.ops.pluginsDesc') }}</p>
-              </div>
+          <FsusSettingsSection
+            :title="t('admin.v3.ops.pluginsTitle')"
+            :description="t('admin.v3.ops.pluginsDesc')"
+            v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes"
+          >
+            <template #actions>
               <FsusButton native-type="button" variant="ghost" :loading="loading" @click="refreshCurrentTab">{{ t('admin.v3.refresh') }}</FsusButton>
-            </header>
+            </template>
 
             <FsusResourceList v-if="plugins.length">
               <FsusResourceListItem v-for="pl in plugins" :key="pl.id">
@@ -578,10 +582,12 @@ onMounted(() => { void loadTab(String(activeTab.value)) })
                 </div>
                 <div class="v3-field">
                   <label for="v3-pl-rt">Runtime</label>
-                  <select id="v3-pl-rt" v-model="pluginForm.runtime" class="v3-select">
-                    <option value="js">js (QuickJS)</option>
-                    <option value="lua">lua (Lua 5.4)</option>
-                  </select>
+                  <FsusSelect
+                    :model-value="pluginForm.runtime"
+                    :options="pluginRuntimeOptions"
+                    v-bind="({ id: 'v3-pl-rt', 'aria-label': 'Runtime' }) as HTMLAttributes"
+                    @update:model-value="v => pluginForm.runtime = v === 'lua' ? 'lua' : 'js'"
+                  />
                 </div>
                 <div class="v3-field">
                   <label for="v3-pl-name">Name</label>
@@ -589,9 +595,12 @@ onMounted(() => { void loadTab(String(activeTab.value)) })
                 </div>
                 <div class="v3-field">
                   <label for="v3-pl-hook">Hook</label>
-                  <select id="v3-pl-hook" v-model="pluginForm.hook" class="v3-select">
-                    <option v-for="h in supportedHooks" :key="h" :value="h">{{ h }}</option>
-                  </select>
+                  <FsusSelect
+                    :model-value="pluginForm.hook"
+                    :options="hookOptions"
+                    v-bind="({ id: 'v3-pl-hook', 'aria-label': 'Hook' }) as HTMLAttributes"
+                    @update:model-value="v => pluginForm.hook = String(v ?? '')"
+                  />
                 </div>
               </div>
               <div class="v3-field">
@@ -607,15 +616,21 @@ onMounted(() => { void loadTab(String(activeTab.value)) })
               <div class="v3-field-grid">
                 <div class="v3-field">
                   <label for="v3-test-pl">Plugin</label>
-                  <select id="v3-test-pl" v-model="testHookForm.pluginId" class="v3-select">
-                    <option v-for="pl in plugins" :key="pl.id" :value="pl.id">{{ pl.id }} ({{ pl.runtime }})</option>
-                  </select>
+                  <FsusSelect
+                    :model-value="testHookForm.pluginId"
+                    :options="pluginSelectOptions"
+                    v-bind="({ id: 'v3-test-pl', 'aria-label': 'Plugin' }) as HTMLAttributes"
+                    @update:model-value="v => testHookForm.pluginId = String(v ?? '')"
+                  />
                 </div>
                 <div class="v3-field">
                   <label for="v3-test-hook">Hook</label>
-                  <select id="v3-test-hook" v-model="testHookForm.hook" class="v3-select">
-                    <option v-for="h in supportedHooks" :key="h" :value="h">{{ h }}</option>
-                  </select>
+                  <FsusSelect
+                    :model-value="testHookForm.hook"
+                    :options="hookOptions"
+                    v-bind="({ id: 'v3-test-hook', 'aria-label': 'Hook' }) as HTMLAttributes"
+                    @update:model-value="v => testHookForm.hook = String(v ?? '')"
+                  />
                 </div>
                 <div class="v3-field">
                   <label for="v3-test-payload">JSON Payload</label>
@@ -639,8 +654,7 @@ onMounted(() => { void loadTab(String(activeTab.value)) })
 
       <FsusTabPane name="themes" :label="t('admin.v3.ops.themesTab')">
         <div class="v3-stack">
-          <FsusSettingsSection v-bind="({ 'data-fsus-density': 'compact', 'aria-labelledby': 'v3-themes-heading' }) as HTMLAttributes">
-            <h2 id="v3-themes-heading" class="v3-subheading">{{ t('admin.v3.ops.themesTitle') }}</h2>
+          <FsusSettingsSection :title="t('admin.v3.ops.themesTitle')" v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes">
             <div class="v3-two-col">
               <form class="v3-form" @submit.prevent="registerTheme">
                 <div class="v3-field">
@@ -718,8 +732,7 @@ onMounted(() => { void loadTab(String(activeTab.value)) })
             </form>
           </FsusSettingsSection>
 
-          <FsusSettingsSection v-bind="({ 'data-fsus-density': 'compact', 'aria-labelledby': 'v3-vault-heading' }) as HTMLAttributes">
-            <h2 id="v3-vault-heading" class="v3-subheading">{{ t('admin.v3.ops.vaultTitle') }}</h2>
+          <FsusSettingsSection :title="t('admin.v3.ops.vaultTitle')" v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes">
             <form class="v3-form" @submit.prevent="runVaultSync">
               <div class="v3-field v3-narrow">
                 <label for="v3-vault-dir">Vault Directory (optional override)</label>
@@ -739,28 +752,10 @@ onMounted(() => { void loadTab(String(activeTab.value)) })
   </div>
 </template>
 
-<style scoped>
-.v3-ops-workspace, .v3-stack, .v3-form { display: grid; gap: var(--fsus-space-4); min-width: 0; }
-.v3-tabs { min-width: 0; }
-.v3-section-header { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: var(--fsus-space-3); }
-.v3-section-header h2, .v3-subheading { margin: 0; font-size: var(--fsus-typography-heading-sm-size); }
-.v3-section-header p, .v3-hint { margin: var(--fsus-space-1) 0 0; color: var(--fsus-color-text-quiet); font-size: var(--fsus-typography-caption-md-size); }
-.v3-field-grid { display: grid; gap: var(--fsus-space-3); grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr)); }
-.v3-two-col { display: grid; gap: var(--fsus-space-4); grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr)); }
-.v3-field { display: grid; gap: var(--fsus-space-1); min-width: 0; }
-.v3-field label { font-size: var(--fsus-typography-caption-md-size); font-weight: 500; color: var(--fsus-color-text-primary); }
-.v3-narrow { max-width: 24rem; }
-.v3-select {
-  min-block-size: 2.25rem;
-  padding: 0.375rem 0.625rem;
-  border: 1px solid var(--fsus-border);
-  border-radius: var(--fsus-radius-control);
-  background: var(--fsus-color-surface-base);
-  color: var(--fsus-color-text-primary);
-  font: inherit;
-}
-.v3-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--fsus-space-2); width: 100%; }
-.v3-row-main { display: grid; gap: var(--fsus-space-1); min-width: 0; }
-.v3-meta { display: flex; flex-wrap: wrap; align-items: center; gap: var(--fsus-space-2); color: var(--fsus-color-text-quiet); font-size: var(--fsus-typography-caption-md-size); }
-.v3-divider-top { padding-block-start: var(--fsus-space-4); border-block-start: 1px solid var(--fsus-border); }
+<style scoped lang="scss">
+@use '../admin-surface' as surface;
+
+.v3-ops-workspace { display: grid; gap: var(--fsus-space-4); min-inline-size: 0; }
+@include surface.v3-workspace-primitives;
+.v3-narrow { max-inline-size: 24rem; }
 </style>
