@@ -309,8 +309,8 @@ defineExpose({
 .workspace-source { display: flex; flex-direction: column; gap: var(--fsus-space-3); inline-size: min(50rem, 100%); min-inline-size: 0; min-block-size: 100%; margin-inline: auto; padding-block: var(--fsus-space-4) var(--fsus-space-5); }
 .workspace-source--split { inline-size: 100%; margin-inline: 0; padding-block: var(--fsus-space-3); }
 .workspace-source[hidden], .workspace-source__notices:empty, .workspace-source__import:empty, .workspace-source__after:empty { display: none; }
-.workspace-source__heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--fsus-space-2); padding-block-end: var(--fsus-space-2); border-block-end: 1px solid var(--fsus-border); }
-.workspace-source__heading h2 { margin: 0; font-size: var(--fsus-typography-heading-sm-size); font-weight: 600; }
+.workspace-source__heading { display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: var(--fsus-space-2); min-block-size: var(--fsus-control-height-action); padding-block-end: var(--fsus-space-2); border-block-end: 1px solid var(--fsus-border); }
+.workspace-source__heading h2 { margin: 0; font-size: var(--fsus-typography-heading-sm-size); font-weight: var(--fsus-typography-weight-medium); }
 .workspace-source__heading-actions { display: inline-flex; align-items: center; gap: var(--fsus-space-1); }
 .workspace-source__outline-slot { display: contents; }
 .workspace-source__notices, .workspace-source__after, .workspace-source__header { display: grid; gap: var(--fsus-space-2); }

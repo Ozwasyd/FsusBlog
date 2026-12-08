@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { t, type MessageKey } from '../siteLocale'
 import { computed, nextTick, onScopeDispose, ref, shallowRef, watch } from 'vue'
-import { FsusButton, FsusDialog } from '@ozwasyd/fsusui'
+import { FsusAlert, FsusButton, FsusDialog, FsusInlineActions, FsusInput } from '@ozwasyd/fsusui'
 import { ApiError } from '../../contracts/client'
 import { WireLimits } from '../../contracts/wire.generated'
 import { canvasBundle, type CanvasBundleExecute, type CanvasBundleMapping, type CanvasBundlePlan } from '../../contracts/canvas-bundle'
@@ -143,47 +143,68 @@ async function apply() {
     :show-close="!applying && !retry" :close-on-click-backdrop="!applying && !retry" :close-on-escape="!applying && !retry"
     @update:open="value => { if (!value) close() }">
     <div v-if="open" class="bundle-intake">
-      <p>{{ t('author.canvasBundle.explanation') }}</p>
-      <label for="canvas-bundle-file">{{ t('author.canvasBundle.file') }}</label>
-      <input id="canvas-bundle-file" type="file" accept=".fsuscanvas,application/vnd.fsus.canvas+json" :disabled="applying || !!retry" @change="load" />
-      <p v-if="loading" role="status">{{ t('author.canvasBundle.validating') }}</p>
-      <p v-if="status" role="status">{{ t(status) }}</p>
-      <p v-if="error" role="alert">{{ t(error) }}</p>
+      <p class="bundle-explanation">{{ t('author.canvasBundle.explanation') }}</p>
+      <div class="bundle-file-picker">
+        <input id="canvas-bundle-file" class="bundle-file-input" type="file" accept=".fsuscanvas,application/vnd.fsus.canvas+json" :disabled="applying || !!retry" @change="load" />
+        <label for="canvas-bundle-file" class="bundle-file-trigger" :class="{ 'is-disabled': applying || !!retry }">{{ t('author.canvasBundle.file') }}</label>
+      </div>
+      <p v-if="loading" class="bundle-status" role="status">{{ t('author.canvasBundle.validating') }}</p>
+      <p v-if="status" class="bundle-status" role="status">{{ t(status) }}</p>
+      <FsusAlert v-if="error" tone="danger" :title="t(error)" :closable="false" show-icon />
       <template v-if="plan">
-        <h3>{{ plan.title }}</h3>
-        <p>{{ t('author.canvasBundle.summary', { revision: plan.sourceRevision.toString(), nodes: plan.nodeCount, edges: plan.edgeCount }) }}</p>
-        <p v-if="refs">{{ t('author.canvasBundle.mapped', { mapped: mapped.length, refs }) }}</p>
+        <h3 class="bundle-plan-title">{{ plan.title }}</h3>
+        <p class="bundle-status">{{ t('author.canvasBundle.summary', { revision: plan.sourceRevision.toString(), nodes: plan.nodeCount, edges: plan.edgeCount }) }}</p>
+        <p v-if="refs" class="bundle-status">{{ t('author.canvasBundle.mapped', { mapped: mapped.length, refs }) }}</p>
         <div v-for="reference in shown" :key="reference.slot" class="bundle-reference">
           <label :for="`bundle-article-${reference.slot}`">
             {{ t('author.canvasBundle.article', { slot: reference.slot }) }}
             <span v-if="reference.anchor"> · {{ reference.anchor }}</span>
           </label>
-          <input :id="`bundle-article-${reference.slot}`" v-model="mappings[reference.slot].article"
-            inputmode="numeric" :disabled="applying || !!retry" />
+          <FsusInput
+            :id="`bundle-article-${reference.slot}`"
+            :model-value="mappings[reference.slot].article"
+            :disabled="applying || !!retry"
+            v-bind="{ inputmode: 'numeric' }"
+            @update:model-value="v => mappings[reference.slot].article = String(v)"
+          />
           <template v-if="reference.pinned">
             <label :for="`bundle-revision-${reference.slot}`">{{ t('author.canvasBundle.pin', { slot: reference.slot }) }}</label>
-            <input :id="`bundle-revision-${reference.slot}`" v-model="mappings[reference.slot].pin"
-              inputmode="numeric" :disabled="applying || !!retry" />
+            <FsusInput
+              :id="`bundle-revision-${reference.slot}`"
+              :model-value="mappings[reference.slot].pin"
+              :disabled="applying || !!retry"
+              v-bind="{ inputmode: 'numeric' }"
+              @update:model-value="v => mappings[reference.slot].pin = String(v)"
+            />
           </template>
         </div>
-        <div v-if="refs > size" class="bundle-actions">
+        <FsusInlineActions v-if="refs > size" class="bundle-actions">
           <FsusButton :disabled="page === 0" @click="page--">{{ t('author.canvasBundle.previous') }}</FsusButton>
           <FsusButton :disabled="(page + 1) * size >= refs" @click="page++">{{ t('author.canvasBundle.more') }}</FsusButton>
-        </div>
+        </FsusInlineActions>
       </template>
-      <div class="bundle-actions">
+      <FsusInlineActions class="bundle-actions">
         <FsusButton :disabled="applying || !!retry" @click="close">{{ t('nav.cancel') }}</FsusButton>
         <FsusButton v-if="plan" variant="primary" :disabled="applying || (!retry && !canImport)" @click="apply">
           {{ t(retry && !applying ? 'author.canvasBundle.retry' : 'author.canvasBundle.create') }}
         </FsusButton>
-      </div>
+      </FsusInlineActions>
     </div>
   </FsusDialog>
 </template>
 
-<style scoped>
-.bundle-intake,.bundle-reference { display:grid; gap:.45rem; }
-.bundle-reference { padding-block:.5rem; border-block-end:1px solid var(--fsus-color-border-subtle); }
-.bundle-reference input { font:inherit; background:var(--fsus-color-surface-base); border:1px solid var(--fsus-color-border-subtle); color:inherit; padding:.45rem; }
-.bundle-actions { display:flex; flex-wrap:wrap; gap:.5rem; padding-block-start:.5rem; }
+<style scoped lang="scss">
+@use '../admin-surface' as surface;
+
+.bundle-intake { display: grid; gap: var(--fsus-space-3); }
+.bundle-explanation, .bundle-status { margin: 0; font-size: var(--fsus-typography-caption-md-size); color: var(--fsus-color-text-quiet); line-height: 1.5; }
+.bundle-plan-title { @include surface.group-title; }
+.bundle-file-picker { position: relative; display: inline-flex; align-items: center; }
+.bundle-file-input { position: absolute; inset: 0; inline-size: 1px; block-size: 1px; opacity: 0; overflow: hidden; clip-path: inset(50%); }
+.bundle-file-trigger { @include surface.action-link; cursor: pointer; }
+.bundle-file-picker:has(.bundle-file-input:focus-visible) .bundle-file-trigger { outline: 2px solid var(--fsus-color-action-primary); outline-offset: 2px; }
+.bundle-file-trigger.is-disabled { pointer-events: none; opacity: 0.55; }
+.bundle-reference { display: grid; gap: var(--fsus-space-2); padding-block: var(--fsus-space-2); border-block-end: 1px solid var(--fsus-color-border-lighter); }
+.bundle-reference label { @include surface.field-label; }
+.bundle-actions { padding-block-start: var(--fsus-space-2); }
 </style>

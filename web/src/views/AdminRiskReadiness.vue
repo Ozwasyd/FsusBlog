@@ -90,14 +90,14 @@ const nativeInputAttrs = {
 </script>
 
 <template>
-  <FsusSettingsSection v-bind="({ 'aria-busy': busy, 'data-fsus-density': 'compact', 'aria-labelledby': 'admin-risk-controls-heading' }) as HTMLAttributes">
-    <header class="risk-heading">
-      <div>
-        <h2 id="admin-risk-controls-heading">{{ t('admin.riskControls') }}</h2>
-        <p>{{ t('admin.riskSummary') }}</p>
-      </div>
+  <FsusSettingsSection
+    :title="t('admin.riskControls')"
+    :description="t('admin.riskSummary')"
+    v-bind="({ 'aria-busy': busy, 'data-fsus-density': 'compact' }) as HTMLAttributes"
+  >
+    <template #actions>
       <FsusButton variant="ghost" :loading="checkLoading" @click="check(true)">{{ t('admin.checkRisk') }}</FsusButton>
-    </header>
+    </template>
     <FsusAlert v-if="error" :title="t(error)" :closable="false" tone="danger" show-icon />
     <div aria-live="polite">
       <FsusKeyValueGrid v-if="observation" v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes">
@@ -127,12 +127,10 @@ const nativeInputAttrs = {
 </template>
 
 <style scoped lang="scss">
+@use '../admin-surface' as surface;
 @use '../shared-fields' as fields;
-.risk-heading { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: var(--fsus-space-3); margin-block-end: var(--fsus-space-4); }
-.risk-heading > div { flex: 1 1 16rem; min-width: 0; }
-.risk-heading h2 { margin: 0; font-size: var(--fsus-typography-heading-sm-size); }
-.risk-heading p { margin: var(--fsus-space-1) 0 0; font-size: var(--fsus-typography-caption-md-size); color: var(--fsus-color-text-quiet); }
-.risk-policy-field { display: grid; gap: 6px; max-width: 280px; }
+.risk-policy-field { display: grid; gap: var(--fsus-space-2); max-inline-size: 280px; }
 .risk-policy-field label { @include fields.admin-label; }
 .policy-digest { overflow-wrap: anywhere; }
+h3 { @include surface.group-title; }
 </style>

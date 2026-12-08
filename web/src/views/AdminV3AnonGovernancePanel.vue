@@ -111,14 +111,14 @@ onMounted(() => { void loadAll() })
     <FsusAlert v-if="error" :title="t(error)" tone="danger" :closable="false" show-icon />
     <FsusAlert v-if="notice" :title="notice" tone="success" :closable="false" show-icon />
 
-    <FsusSettingsSection v-bind="({ 'data-fsus-density': 'compact', 'aria-labelledby': 'v3-anon-gov-h' }) as HTMLAttributes">
-      <header class="v3-section-header">
-        <div>
-          <h2 id="v3-anon-gov-h">{{ t('admin.v3.anon.title') }}</h2>
-          <p>{{ t('admin.v3.anon.desc') }}</p>
-        </div>
+    <FsusSettingsSection
+      :title="t('admin.v3.anon.title')"
+      :description="t('admin.v3.anon.desc')"
+      v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes"
+    >
+      <template #actions>
         <FsusButton native-type="button" variant="ghost" :loading="loading" @click="loadAll">{{ t('admin.v3.refresh') }}</FsusButton>
-      </header>
+      </template>
 
       <FsusSkeleton v-if="loading && !status" :rows="2" animated />
       <FsusKeyValueGrid v-else-if="status" v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes">
@@ -194,16 +194,9 @@ onMounted(() => { void loadAll() })
   </div>
 </template>
 
-<style scoped>
-.v3-anon-gov, .v3-form { display: grid; gap: var(--fsus-space-4); min-width: 0; }
-.v3-section-header { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: var(--fsus-space-3); }
-.v3-section-header h2 { margin: 0; font-size: var(--fsus-typography-heading-sm-size); }
-.v3-section-header p { margin: var(--fsus-space-1) 0 0; color: var(--fsus-color-text-quiet); font-size: var(--fsus-typography-caption-md-size); }
-.v3-two-col { display: grid; gap: var(--fsus-space-4); grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr)); }
-.v3-field-grid { display: grid; gap: var(--fsus-space-3); grid-template-columns: repeat(auto-fit, minmax(min(100%, 8rem), 1fr)); }
-.v3-field { display: grid; gap: var(--fsus-space-1); min-width: 0; }
-.v3-field label { font-size: var(--fsus-typography-caption-md-size); font-weight: 500; color: var(--fsus-color-text-primary); }
-.v3-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--fsus-space-2); width: 100%; }
-.v3-row-main { display: grid; gap: var(--fsus-space-1); min-width: 0; }
-.v3-meta { display: flex; flex-wrap: wrap; align-items: center; gap: var(--fsus-space-2); color: var(--fsus-color-text-quiet); font-size: var(--fsus-typography-caption-md-size); }
+<style scoped lang="scss">
+@use '../admin-surface' as surface;
+
+.v3-anon-gov { display: grid; gap: var(--fsus-space-4); min-inline-size: 0; }
+@include surface.v3-workspace-primitives;
 </style>

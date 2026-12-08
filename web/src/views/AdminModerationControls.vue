@@ -250,37 +250,39 @@ const nativeInputAttrs = {
 </template>
 
 <style scoped lang="scss">
+@use '../admin-surface' as surface;
 @use '../review-panel' as layout;
 @use '../shared-fields' as fields;
 @include layout.review-panel('.admin-moderation', '.moderation-sr-title', '.moderation-panel-actions', '.moderation-comments');
-.moderation-lookup-details { border: 1px solid var(--fsus-color-border-lighter); border-radius: var(--fsus-radius-panel, 12px); padding: 12px 16px; background: var(--fsus-color-surface-raised, var(--fsus-color-fill-light)); }
-.moderation-lookup-details summary { cursor: pointer; font-size: var(--fsus-typography-caption-md-size); font-weight: 500; color: var(--fsus-color-text-quiet); }
-.moderation-lookup-form { margin-top: 12px; }
-.moderation-lookup-form, .moderation-claim, .moderation-timeline-event, .moderation-history-dialog { display: grid; gap: 10px; }
-.moderation-lookup-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; }
-.moderation-field { display: grid; gap: 6px; }
+.moderation-lookup-details { border: 1px solid var(--fsus-color-border-lighter); border-radius: var(--fsus-radius-panel); padding: var(--fsus-space-3) var(--fsus-space-4); background: var(--fsus-color-surface-base); }
+.moderation-lookup-details summary { cursor: pointer; font-size: var(--fsus-typography-caption-md-size); font-weight: var(--fsus-typography-weight-medium); color: var(--fsus-color-text-quiet); }
+.moderation-lookup-details summary:focus-visible { outline: 2px solid var(--fsus-color-action-primary); outline-offset: 2px; border-radius: var(--fsus-radius-control-small); }
+.moderation-lookup-form { margin-block-start: var(--fsus-space-3); }
+.moderation-lookup-form, .moderation-claim, .moderation-timeline-event, .moderation-history-dialog { display: grid; gap: var(--fsus-space-3); }
+.moderation-lookup-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: var(--fsus-space-3); }
+.moderation-field { display: grid; gap: var(--fsus-space-1); }
 .moderation-field label { @include fields.admin-label; }
 .moderation-status, .moderation-expiry, .moderation-validation, .moderation-subheading, .moderation-body, .moderation-comment-meta { margin: 0; }
 .moderation-status, .moderation-expiry, .moderation-comment-meta { font-size: var(--fsus-typography-caption-md-size); color: var(--fsus-color-text-quiet); }
-.moderation-validation { font-size: var(--fsus-typography-caption-md-size); color: var(--fsus-color-status-danger); }
-.moderation-subheading { font-size: var(--fsus-typography-body-md-size); font-weight: 600; color: var(--fsus-color-text-primary); }
-.moderation-timeline { padding-inline-start: 4px; overflow-wrap: anywhere; }
+.moderation-validation { font-size: var(--fsus-typography-caption-md-size); color: var(--fsus-status-danger); }
+.moderation-subheading { @include surface.group-title; }
+.moderation-timeline { padding-inline-start: var(--fsus-space-1); overflow-wrap: anywhere; }
 .moderation-timeline-head { font-size: var(--fsus-typography-caption-md-size); color: var(--fsus-color-text-quiet); }
-.moderation-timeline-head strong { color: var(--fsus-color-text-primary); }
+.moderation-timeline-head strong { color: var(--fsus-color-text-primary); font-weight: var(--fsus-typography-weight-medium); }
 .moderation-body { white-space: pre-wrap; overflow-wrap: anywhere; font-size: var(--fsus-typography-body-md-size); line-height: 1.5; color: var(--fsus-color-text-primary); }
 .moderation-revision-meta { display: flex; flex-wrap: wrap; align-items: center; gap: var(--fsus-space-2); font-size: var(--fsus-typography-caption-md-size); color: var(--fsus-color-text-quiet); }
-.moderation-digest-details { display: grid; gap: 6px; }
+.moderation-digest-details { display: grid; gap: var(--fsus-space-2); }
 .moderation-digest-details summary { cursor: pointer; font-size: var(--fsus-typography-caption-md-size); color: var(--fsus-color-text-quiet); }
-.moderation-batch-panel { display: grid; gap: 10px; padding: 12px 16px; border: 1px solid var(--fsus-color-border-lighter); border-radius: var(--fsus-radius-panel, 12px); background: var(--fsus-color-surface-raised, var(--fsus-color-fill-light)); }
+.moderation-batch-panel { @include surface.data-region; background: var(--fsus-color-surface-raised); }
 .moderation-batch-panel h3, .moderation-batch-panel p { margin: 0; }
-.moderation-batch-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
-.moderation-comment-row { padding: 14px 16px; }
-.moderation-comment-row + .moderation-comment-row { border-top: 1px solid var(--fsus-color-border-lighter); }
-.moderation-comment-card { display: grid; gap: 10px; }
-.moderation-comment-header { display: grid; gap: 4px; }
+.moderation-batch-bar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--fsus-space-3); }
+.moderation-comment-row { padding: var(--fsus-space-4); }
+.moderation-comment-row + .moderation-comment-row { border-block-start: 1px solid var(--fsus-color-border-lighter); }
+.moderation-comment-card { display: grid; gap: var(--fsus-space-3); }
+.moderation-comment-header { display: grid; gap: var(--fsus-space-1); }
 .moderation-comment-header h3 { @include layout.review-item-heading; }
-.moderation-comment-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 12px; }
-.moderation-selection { max-width: 100%; height: auto; min-height: var(--fsus-control-height); margin-inline: 0; white-space: normal; overflow-wrap: anywhere; }
-.moderation-claim { width: 100%; padding: 12px; border: 1px solid var(--fsus-color-border-lighter); border-radius: var(--fsus-radius-control, 6px); background: var(--fsus-color-surface-raised, var(--fsus-color-fill-light)); }
+.moderation-comment-controls { display: flex; flex-wrap: wrap; align-items: center; gap: var(--fsus-space-3); }
+.moderation-selection { max-inline-size: 100%; block-size: auto; min-block-size: var(--fsus-control-height); margin-inline: 0; white-space: normal; overflow-wrap: anywhere; }
+.moderation-claim { inline-size: 100%; padding: var(--fsus-space-3); border: 1px solid var(--fsus-color-border-lighter); border-radius: var(--fsus-radius-control); background: var(--fsus-color-surface-raised); }
 .moderation-more { display: flex; justify-content: flex-start; }
 </style>
