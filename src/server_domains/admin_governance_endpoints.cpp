@@ -2068,13 +2068,20 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
     // =========================================================================
     // 10. Admin Site Traffic Article Drill-Down (GET /api/v2/admin/identity/site-traffic/article/{id:int}.aeds)
     // =========================================================================
-    add_admin_route(router, runtime, Method::Get, wire::routes::AdminSiteTrafficArticleDetail, [parse_traffic_window](pg::PgConnection& db, const AuthenticatedActor& admin, const http::Request& req) {
+    add_admin_route(router, runtime, Method::Get, wire::routes::AdminSiteTrafficArticleDetail, [&runtime, parse_traffic_window](pg::PgConnection& db, const AuthenticatedActor& admin, const http::Request& req) {
         const auto art_id_opt = req.route_i32("id");
         if (!art_id_opt || *art_id_opt <= 0) {
             throw BusinessError(Rejection::Invalid, "Invalid article id.");
         }
         const std::int32_t art_id = *art_id_opt;
         const auto [window_kind, span_days] = parse_traffic_window(req);
+        const std::string_view bots_q = req.query_bounded("bots", 8).value_or("0");
+        if (bots_q != "0" && bots_q != "1") {
+            throw BusinessError(Rejection::Invalid, "Invalid bots flag; expected 0 or 1.");
+        }
+        const bool include_bots = (bots_q == "1");
+        const bool enabled = runtime.capabilities.site_traffic || runtime.capabilities.site_traffic_collect;
+        const bool regions_cfg = enabled && !runtime.capabilities.traffic_regions_path.empty();
         const std::int32_t dim_lookback_days = (window_kind == 0) ? 1 : (span_days - 1);
 
         auto title_cell = db.scalar_args("SELECT title FROM public.article WHERE id = $1", art_id);
@@ -2094,11 +2101,17 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
         }
         std::int64_t window_views = 0;
         const std::string apath = std::format("/article/{}", art_id);
-        if (auto c = db.scalar_args(
-                "SELECT COALESCE(SUM(views), 0)::bigint FROM public.site_traffic_path_daily "
-                "WHERE path = $1 AND NOT is_bot AND day >= (CURRENT_DATE - make_interval(days => $2))",
-                apath, dim_lookback_days)) {
-            window_views = c->as_i64();
+        auto views_cell = include_bots
+            ? db.scalar_args(
+                  "SELECT COALESCE(SUM(views), 0)::bigint FROM public.site_traffic_path_daily "
+                  "WHERE path = $1 AND day >= (CURRENT_DATE - make_interval(days => $2))",
+                  apath, dim_lookback_days)
+            : db.scalar_args(
+                  "SELECT COALESCE(SUM(views), 0)::bigint FROM public.site_traffic_path_daily "
+                  "WHERE path = $1 AND NOT is_bot AND day >= (CURRENT_DATE - make_interval(days => $2))",
+                  apath, dim_lookback_days);
+        if (views_cell) {
+            window_views = views_cell->as_i64();
         }
 
         std::array<std::int64_t, 4> dwell{0, 0, 0, 0};
@@ -2168,6 +2181,29 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
             }
         }
 
+        std::vector<std::pair<std::string, std::int64_t>> art_regions;
+        if (regions_cfg) {
+            auto ar_rows = include_bots
+                ? db.query_args(
+                      "SELECT region, SUM(views)::bigint "
+                      "FROM public.site_traffic_article_region_daily "
+                      "WHERE article_id = $1 AND day >= (CURRENT_DATE - make_interval(days => $2)) "
+                      "GROUP BY region HAVING SUM(views) > 0 "
+                      "ORDER BY SUM(views) DESC, region ASC LIMIT 64",
+                      art_id, dim_lookback_days)
+                : db.query_args(
+                      "SELECT region, SUM(views)::bigint "
+                      "FROM public.site_traffic_article_region_daily "
+                      "WHERE article_id = $1 AND NOT is_bot AND day >= (CURRENT_DATE - make_interval(days => $2)) "
+                      "GROUP BY region HAVING SUM(views) > 0 "
+                      "ORDER BY SUM(views) DESC, region ASC LIMIT 64",
+                      art_id, dim_lookback_days);
+            art_regions.reserve(ar_rows.row_count());
+            for (const auto& r : ar_rows.rows) {
+                art_regions.emplace_back(r[0].as_str(), r[1].as_i64());
+            }
+        }
+
         wire::Writer w;
         w.i32(art_id)
          .text(title, 256)
@@ -2181,6 +2217,11 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
             w.text(lbl, 20).i64(cnt);
         }
         for (std::int64_t hc : hour_of_day) w.i64(hc);
+        w.boolean(regions_cfg);
+        w.i32(static_cast<std::int32_t>(art_regions.size()));
+        for (const auto& [reg, cnt] : art_regions) {
+            w.text(reg, 7).i64(cnt);
+        }
 
         auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::AdminSiteTrafficArticleDetail, w.written()));
         resp.set_no_store();

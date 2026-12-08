@@ -4,7 +4,7 @@
 > **Audience**: DBAs, backend engineers, and maintainers
 > **Authority**: Authoritative DDL lives in `sql/01-core.sql`, `sql/02-authoring.sql`, `sql/03-community.sql`, `sql/04-operations.sql`, `sql/05-v1-fusion.sql`, and `sql/optional/private-media-import-origin.sql`, embedded into `fsus.resources` via `tools/embed_resources.py` and verified read-only by `src/pg_storage/lease_and_schema.cpp`. SQL file coverage is enforced by `python3 tools/check-docs.py`.
 
-FsusBlogV3 targets **vanilla PostgreSQL 18** with **192 core + V1-Fusion tables** applied by `fsusblog-cli apply` (`sql/01..05`) plus **2 optional tables** in `sql/optional/` (**194 tables total** across 6 SQL files). All persistent cryptographic digest columns use **48-byte SHA-384** (`bytea(48)` / 96-char lowercase hex).
+FsusBlogV3 targets **vanilla PostgreSQL 18** with **193 core + V1-Fusion tables** applied by `fsusblog-cli apply` (`sql/01..05`) plus **2 optional tables** in `sql/optional/` (**195 tables total** across 6 SQL files). All persistent cryptographic digest columns use **48-byte SHA-384** (`bytea(48)` / 96-char lowercase hex).
 
 ## 1. SQL File Inventory
 
@@ -13,10 +13,10 @@ FsusBlogV3 targets **vanilla PostgreSQL 18** with **192 core + V1-Fusion tables*
 | `sql/01-core.sql` | `sql_01_core` | `58` | Schema marker, fenced lease epoch (`instance_lease_state`), unified identity/Passkey/per-device ML-DSA-65 binding/MFA/Argon2id Recovery/Refresh/Admin Step-Up, articles, taxonomy, scheduling, rollback/trash, SHA-384 publication canonicals, ML-DSA-65 proofs & transparency log |
 | `sql/02-authoring.sql` | `sql_02_authoring` | `41` | Authoring workspace, recovery scope, recent opens, saved views, 8-type properties, author full-text search index, Canvas graph/history/links, private & public media (SHA-384), async document exports |
 | `sql/03-community.sql` | `sql_03_community` | `39` | Private inbox & admin queue, comments, moderation logs/claims/batches, author edit/delete/appeals (dual-control), reports, root PoW policy & consumed proofs, site subscriptions |
-| `sql/04-operations.sql` | `sql_04_operations` | `19` | Signed appearance activation (96-hex SHA-384), site page editor, runtime site config overrides, article read-proof totals/hourly/dwell, multi-dimensional cookieless site traffic analytics (daily/hourly HLL UV, regions, paths, referrers, clients) |
+| `sql/04-operations.sql` | `sql_04_operations` | `20` | Signed appearance activation (96-hex SHA-384), site page editor, runtime site config overrides, article read-proof totals/hourly/dwell, multi-dimensional cookieless site traffic analytics (daily/hourly HLL UV, regions, per-article regions, paths, referrers, clients) |
 | `sql/05-v1-fusion.sql` | `sql_05_v1_fusion` | `35` | Strictly additive V1-Fusion extensions: PQ ML-DSA-65 + SHA-384 mix-pool anonymous comments, content filters & ML-DSA-65 signed anti-spam models, regional legal moderation, WAF & 8-provider challenges, SHA-384/HMAC-SHA384/ML-DSA-65 audit, RUM/cluster/deployment fence, JS+Lua plugins, themes/fonts/customization, templates & pins |
 | `sql/optional/private-media-import-origin.sql` | `sql_opt_private_media_import_origin` | `2` | Optional offline/CLI private media import provenance (`private_media_import`, `article_revision_media_import` + `private_media.import_origin_id`) |
-| **Total** | **6 files** | **194** | **192 applied by `fsusblog-cli apply` + 2 optional** |
+| **Total** | **6 files** | **195** | **193 applied by `fsusblog-cli apply` + 2 optional** |
 
 ## 2. Read-Only Schema Admission Invariants
 
@@ -58,12 +58,12 @@ Every startup of `fsusblog-server` (and `fsusblog-cli verify`) executes `pg::ver
 - **Comment Author Edit/Delete & Appeals (12)**: `comment_account_owner`, `comment_author_delete_challenge`, `comment_author_deleted`, `comment_author_delete_outbox`, `comment_author_edit_challenge`, `comment_author_edited`, `comment_author_edit_outbox`, `comment_appeal_challenge`, `comment_appeal`, `comment_appeal_decision`, `comment_appeal_event`, `comment_appeal_admin_step_up`
 - **Batch Moderation, Notices, Reports, PoW & Subscriptions (10)**: `admin_comment_batch`, `admin_comment_batch_item`, `admin_comment_batch_step_up`, `comment_reply_notice`, `comment_report`, `root_comment_pow_policy`, `root_comment_pow_policy_audit`, `admin_root_comment_pow_step_up`, `scoped_pow_consumed`, `site_subscription`
 
-### 3.4 `sql/04-operations.sql` (19 Tables)
+### 3.4 `sql/04-operations.sql` (20 Tables)
 
 - **Signed Appearance Activation (3)**: `appearance_activation`, `appearance_activation_audit`, `admin_appearance_step_up`
 - **Site Page Online Editor (3)**: `site_page_content`, `site_page_publish_audit`, `admin_site_page_step_up`
 - **Runtime Site Configuration Overrides (3)**: `site_config_override`, `site_config_audit`, `admin_site_config_step_up`
-- **Verified Article Reads & Multi-Dimensional Site Traffic Analytics (10)**: `article_read_hour`, `article_read_dwell`, `article_read_epoch`, `article_read_total`, `site_traffic_daily`, `site_traffic_daily_summary`, `site_traffic_hourly`, `site_traffic_path_daily`, `site_traffic_referrer_daily`, `site_traffic_client_daily`
+- **Verified Article Reads & Multi-Dimensional Site Traffic Analytics (11)**: `article_read_hour`, `article_read_dwell`, `article_read_epoch`, `article_read_total`, `site_traffic_daily`, `site_traffic_daily_summary`, `site_traffic_hourly`, `site_traffic_path_daily`, `site_traffic_referrer_daily`, `site_traffic_client_daily`, `site_traffic_article_region_daily`
 
 ### 3.5 `sql/05-v1-fusion.sql` (35 Tables — Strictly Additive)
 

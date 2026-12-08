@@ -75,7 +75,7 @@ class E2EStack:
             self.env[k] = v
 
         apply_out = self.pg.apply_schema(cli_bin=self.cli_bin)
-        assert apply_out["applied"] is True and apply_out["tableCount"] == 192, f"Unexpected tableCount: {apply_out}"
+        assert apply_out["applied"] is True and apply_out["tableCount"] == 193, f"Unexpected tableCount: {apply_out}"
 
         self.op_out = self.cli_json("operator", "lyuao")
         self.boot_out = self.cli_json("admin-identity", "bootstrap", "lyuao")
@@ -101,8 +101,14 @@ class E2EStack:
         self.env["FSUSBLOG_PUBLIC_ORIGIN"] = self.origin
         self.env["FSUSBLOG_DATA_DIR"] = str(self.data_dir.resolve())
         self.env["FSUSBLOG_ARTICLE_READ_PROOF"] = "1"
+        self.traffic_regions_path = self.tmpdir / "traffic-regions.csv"
+        self.traffic_regions_path.write_text(
+            "127.0.0.0/8,CN-SH\n198.51.100.0/24,SG\n203.0.113.0/24,US\n2001:db8::/32,JP\n",
+            encoding="utf-8",
+        )
         self.env["FSUSBLOG_SITE_TRAFFIC"] = "1"
         self.env["FSUSBLOG_SITE_TRAFFIC_COLLECT"] = "1"
+        self.env["FSUSBLOG_SITE_TRAFFIC_REGIONS"] = str(self.traffic_regions_path)
         self.env["FSUSBLOG_SITE_PERSISTENT_REFRESH"] = "1"
         self.env["FSUSBLOG_READER_REGISTRATION"] = "1"
         self.env["FSUSBLOG_PASSKEY_RP_ID"] = "127.0.0.1"

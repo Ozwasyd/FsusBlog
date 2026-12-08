@@ -151,14 +151,41 @@ void test_aggregator_and_admin_exclusion_tracker() {
     spa.record_referrer = false;
     agg.record_observation_at(spa, 20000, 480005);
 
+    const std::size_t us_idx = agg.register_region("US");
+    server::TrafficObservation bot_art{};
+    bot_art.region_idx = us_idx;
+    bot_art.path = "/article/1";
+    bot_art.domain = "direct";
+    bot_art.remote_ip = "203.0.113.5";
+    bot_art.channel = server::TrafficChannel::Direct;
+    bot_art.device = server::TrafficDevice::Other;
+    bot_art.browser = server::TrafficBrowser::Bot;
+    bot_art.is_bot = true;
+    bot_art.record_referrer = false;
+    agg.record_observation_at(bot_art, 20000, 480005);
+
     server::DrainedTrafficBatch batch;
     require(agg.drain_all_pending(batch), "Batch drained non-empty");
-    require(batch.daily_summaries.size() == 1, "Single human daily summary");
-    check(batch.daily_summaries[0].views == 2, "2 total PV across entry + SPA");
-    check(batch.daily_summaries[0].hll.estimate() == 1, "1 deduplicated UV for same visitor");
-    check(batch.paths.size() == 2, "Both / and /article/1 paths recorded");
+    require(batch.daily_summaries.size() == 2, "Human + bot daily summaries");
+    bool saw_human_summary = false;
+    for (const auto& ds : batch.daily_summaries) {
+        if (!ds.is_bot) {
+            saw_human_summary = true;
+            check(ds.views == 2, "2 total human PV across entry + SPA");
+            check(ds.hll.estimate() == 1, "1 deduplicated human UV for same visitor");
+        }
+    }
+    check(saw_human_summary, "Human daily summary present");
+    check(batch.paths.size() == 3, "Paths /, /article/1 (human), and /article/1 (bot) recorded");
     require(batch.referrers.size() == 1, "Only entry referrer recorded (no SPA double-count)");
     check(batch.referrers[0].domain == "github.com" && batch.referrers[0].views == 1, "github.com count = 1");
+    require(batch.article_regions.size() == 2, "Per-article region rows recorded for /article/1 human + bot only");
+    bool saw_ar_human = false, saw_ar_bot = false;
+    for (const auto& ar : batch.article_regions) {
+        if (ar.article_id == 1 && ar.region == "CN-SH" && !ar.is_bot && ar.views == 1) saw_ar_human = true;
+        if (ar.article_id == 1 && ar.region == "US" && ar.is_bot && ar.views == 1) saw_ar_bot = true;
+    }
+    check(saw_ar_human && saw_ar_bot, "Article region rows preserve article_id, region, and is_bot separation");
 
     // Admin session digest wait-free RCU tracker
     server::AdminSessionDigestTracker tracker;

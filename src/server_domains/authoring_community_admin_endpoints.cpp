@@ -3137,6 +3137,7 @@ struct BackgroundWorkers::Impl {
                             "    OR EXISTS (SELECT 1 FROM public.site_traffic_path_daily WHERE day < (CURRENT_DATE - make_interval(days => $1))) "
                             "    OR EXISTS (SELECT 1 FROM public.site_traffic_referrer_daily WHERE day < (CURRENT_DATE - make_interval(days => $1))) "
                             "    OR EXISTS (SELECT 1 FROM public.site_traffic_client_daily WHERE day < (CURRENT_DATE - make_interval(days => $1))) "
+                            "    OR EXISTS (SELECT 1 FROM public.site_traffic_article_region_daily WHERE day < (CURRENT_DATE - make_interval(days => $1))) "
                             "    OR EXISTS (SELECT 1 FROM public.site_traffic_hourly WHERE hour_utc < (pg_catalog.clock_timestamp() - make_interval(days => $2))) "
                             "    OR EXISTS (SELECT 1 FROM public.v1_rum_beacon WHERE recorded_at < (pg_catalog.clock_timestamp() - INTERVAL '30 days'))",
                             daily_keep, hourly_keep)
@@ -3150,6 +3151,7 @@ struct BackgroundWorkers::Impl {
                                 db.execute_args("DELETE FROM public.site_traffic_path_daily WHERE day < (CURRENT_DATE - make_interval(days => $1))", daily_keep);
                                 db.execute_args("DELETE FROM public.site_traffic_referrer_daily WHERE day < (CURRENT_DATE - make_interval(days => $1))", daily_keep);
                                 db.execute_args("DELETE FROM public.site_traffic_client_daily WHERE day < (CURRENT_DATE - make_interval(days => $1))", daily_keep);
+                                db.execute_args("DELETE FROM public.site_traffic_article_region_daily WHERE day < (CURRENT_DATE - make_interval(days => $1))", daily_keep);
                                 db.execute_args("DELETE FROM public.site_traffic_hourly WHERE hour_utc < (pg_catalog.clock_timestamp() - make_interval(days => $1))", hourly_keep);
                             }
                             db.execute("DELETE FROM public.v1_rum_beacon WHERE recorded_at < (pg_catalog.clock_timestamp() - INTERVAL '30 days')");

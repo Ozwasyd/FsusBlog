@@ -99,6 +99,8 @@ export type AdminSiteTrafficArticleDetail = Readonly<{
   dwell: TrafficDwellBuckets
   points: readonly { label: string; reads: number }[]
   hourOfDay: readonly number[]
+  regionsConfigured: boolean
+  regions: readonly TrafficRegionRow[]
 }>
 
 const WINDOW_BY_KIND: readonly TrafficWindow[] = ['24h', '7d', '30d', '90d']
@@ -144,14 +146,16 @@ export function readAdminSiteTraffic(
 export function readAdminSiteTrafficArticleDetail(
   session: AdminSession,
   articleId: number,
-  windowKind: TrafficWindow = '30d',
+  options?: { window?: TrafficWindow; includeBots?: boolean },
   signal?: AbortSignal,
 ): Promise<AdminSiteTrafficArticleDetail> {
   if (!Number.isSafeInteger(articleId) || articleId <= 0) {
     return Promise.reject(new ProtocolError('Invalid article id.'))
   }
+  const windowKind = options?.window ?? '30d'
+  const bots = options?.includeBots ? '1' : '0'
   const path = WireRoutes.AdminSiteTrafficArticleDetail.replace('{id:int}', String(articleId))
-  const url = `${path}?window=${encodeURIComponent(windowKind)}`
+  const url = `${path}?window=${encodeURIComponent(windowKind)}&bots=${bots}`
   return request(url, FrameType.AdminSiteTrafficArticleDetail, (payload, headers) => {
     assertAdminPermissionSession(session, headers)
     return decodeAdminSiteTrafficArticleDetail(payload)
@@ -368,6 +372,22 @@ export function decodeAdminSiteTrafficArticleDetail(payload: Uint8Array): AdminS
   for (let h = 0; h < 24; h++) {
     hourOfDay.push(requireNonNegI64(reader, 'article hourOfDay'))
   }
+  const regionsConfigured = reader.bool()
+  const regionCount = requireCount(reader.i32(), 64, 'article regions')
+  if (!regionsConfigured && regionCount !== 0) {
+    throw new ProtocolError('Invalid article traffic regions.')
+  }
+  const regions: TrafficRegionRow[] = []
+  const seenRegions = new Set<string>()
+  for (let i = 0; i < regionCount; i++) {
+    const region = reader.text(7)
+    const views = requireNonNegI64(reader, 'article region views')
+    if (!/^(?:[A-Z]{2}(?:-[A-Z0-9]{1,3})?|unknown)$/.test(region) || views <= 0 || seenRegions.has(region)) {
+      throw new ProtocolError('Invalid article traffic region.')
+    }
+    regions.push({ region, views })
+    seenRegions.add(region)
+  }
   reader.finish()
   return {
     articleId,
@@ -379,6 +399,8 @@ export function decodeAdminSiteTrafficArticleDetail(payload: Uint8Array): AdminS
     dwell,
     points,
     hourOfDay,
+    regionsConfigured,
+    regions,
   }
 }
 

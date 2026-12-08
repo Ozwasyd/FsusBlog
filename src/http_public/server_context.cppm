@@ -787,6 +787,13 @@ struct DrainedTrafficBatch {
         bool is_bot = false;
         std::int64_t views = 0;
     };
+    struct ArticleRegionRow {
+        std::string day;
+        std::int32_t article_id = 0;
+        std::string region;
+        bool is_bot = false;
+        std::int64_t views = 0;
+    };
 
     std::vector<SummaryRow> daily_summaries;
     std::vector<SummaryRow> hourly_summaries;
@@ -794,10 +801,11 @@ struct DrainedTrafficBatch {
     std::vector<PathRow> paths;
     std::vector<ReferrerRow> referrers;
     std::vector<ClientRow> clients;
+    std::vector<ArticleRegionRow> article_regions;
 
     [[nodiscard]] bool empty() const noexcept {
         return daily_summaries.empty() && hourly_summaries.empty() && regions.empty() &&
-               paths.empty() && referrers.empty() && clients.empty();
+               paths.empty() && referrers.empty() && clients.empty() && article_regions.empty();
     }
 };
 
@@ -809,6 +817,7 @@ public:
     static constexpr std::size_t kInvalidRegion = MaxRegions;
     static constexpr std::size_t kMaxUniquePathsPerShard = 1024;
     static constexpr std::size_t kMaxUniqueDomainsPerShard = 256;
+    static constexpr std::size_t kMaxUniqueArticleRegionsPerShard = 2048;
 
     SiteTrafficAggregator();
 
@@ -860,6 +869,23 @@ private:
         HyperLogLog4096 hll{};
     };
 
+    struct ArticleRegionKey {
+        std::int64_t day = 0;
+        std::int32_t article_id = 0;
+        std::uint16_t region_idx = 0;
+        bool is_bot = false;
+        bool operator==(const ArticleRegionKey&) const noexcept = default;
+    };
+
+    struct ArticleRegionKeyHash {
+        std::size_t operator()(const ArticleRegionKey& k) const noexcept {
+            std::uint64_t h = static_cast<std::uint64_t>(k.day) * 0x9E3779B97F4A7C15ULL;
+            h ^= static_cast<std::uint64_t>(static_cast<std::uint32_t>(k.article_id)) * 0xBF58476D1CE4E5B9ULL;
+            h ^= (static_cast<std::uint64_t>(k.region_idx) << 1) | (k.is_bot ? 1ULL : 0ULL);
+            return static_cast<std::size_t>(h ^ (h >> 30));
+        }
+    };
+
     struct alignas(kCacheLine) DetailShard {
         std::mutex mu;
         std::unordered_map<std::uint64_t, SummaryAccum> daily_summary;  // key: (day << 1) | is_bot
@@ -868,6 +894,7 @@ private:
         std::unordered_map<std::string, std::int64_t> path_counts;      // key: "<day>\x1f<0|1>\x1f<path>"
         std::unordered_map<std::string, std::int64_t> referrer_counts;  // key: "<day>\x1f<ch>\x1f<domain>"
         std::unordered_map<std::uint64_t, std::int64_t> client_counts;  // key: (day<<8)|(dev<<5)|(br<<1)|bot
+        std::unordered_map<ArticleRegionKey, std::int64_t, ArticleRegionKeyHash> article_region_counts;
     };
 
     static std::size_t thread_stripe() noexcept {

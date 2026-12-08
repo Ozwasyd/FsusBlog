@@ -175,3 +175,13 @@ CREATE TABLE public.site_traffic_client_daily (
     views bigint NOT NULL CHECK (views > 0),
     PRIMARY KEY (day, device, browser, is_bot)
 ) WITH (fillfactor = 80);
+
+CREATE TABLE public.site_traffic_article_region_daily (
+    day date NOT NULL CHECK (isfinite(day)),
+    article_id integer NOT NULL REFERENCES public.article (id) ON DELETE CASCADE CHECK (article_id > 0),
+    region text NOT NULL CHECK (region ~ '^([A-Z]{2}(-[A-Z0-9]{1,3})?|unknown)$'),
+    is_bot boolean NOT NULL DEFAULT false,
+    views bigint NOT NULL CHECK (views > 0),
+    PRIMARY KEY (day, article_id, region, is_bot)
+) WITH (fillfactor = 80);
+CREATE INDEX site_traffic_article_region_daily_article ON public.site_traffic_article_region_daily (article_id, day DESC);
