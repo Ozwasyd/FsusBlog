@@ -472,25 +472,25 @@ async function executePurge() {
 .inventory-toolbar {
   @include collection.toolbar;
 }
-.inventory-search { display: grid; grid-template-columns: auto minmax(12rem, 30rem) auto; align-items: center; justify-content: start; gap: 10px; flex: 1 1 20rem; }
+.inventory-search { display: grid; grid-template-columns: auto minmax(12rem, 30rem) auto; align-items: center; justify-content: start; gap: var(--fsus-space-3); flex: 1 1 20rem; }
 .inventory-write-link, .inventory-action-link { text-decoration: none; }
-.inventory-filter-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.inventory-filter-bar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--fsus-space-2); }
 .inventory-search label,
 .inventory-field label {
   @include fields.admin-label;
 }
-.inventory-record { display: grid; gap: 4px; min-width: 0; white-space: normal; }
-.inventory-record-head { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
-.inventory-record-head > strong { color: var(--fsus-color-text-primary); font-weight: 600; overflow-wrap: anywhere; }
+.inventory-record { display: grid; gap: var(--fsus-space-1); min-inline-size: 0; white-space: normal; }
+.inventory-record-head { display: flex; flex-wrap: wrap; align-items: center; gap: var(--fsus-space-2); }
+.inventory-record-head > strong { color: var(--fsus-color-text-primary); font-weight: var(--fsus-typography-weight-medium); overflow-wrap: anywhere; }
 .inventory-meta, .inventory-count, .inventory-status { color: var(--fsus-color-text-muted); font-size: var(--fsus-typography-caption-md-size); overflow-wrap: anywhere; }
-.inventory-count, .inventory-status { margin: 4px 0; }
-.inventory-table { min-width: 0; }
-.inventory-dialog-body, .inventory-publication, .inventory-field { display: grid; gap: 10px; }
+.inventory-count, .inventory-status { margin: var(--fsus-space-1) 0; }
+.inventory-table { min-inline-size: 0; }
+.inventory-dialog-body, .inventory-publication, .inventory-field { display: grid; gap: var(--fsus-space-3); }
 .inventory-dialog-body p { margin: 0; }
 @media (max-width: 40rem) {
   .inventory-search { grid-template-columns: minmax(0, 1fr) auto; }
   .inventory-search label { grid-column: 1 / -1; }
 }
 
-.inventory { display: grid; gap: var(--fsus-space-2); overflow-wrap: anywhere; }
+.inventory { display: grid; gap: var(--fsus-space-3); overflow-wrap: anywhere; }
 </style>

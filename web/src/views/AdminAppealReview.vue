@@ -137,7 +137,7 @@ const appealReasonInputAttrs = (id: string) => ({ id: `appeal-review-${id}` } sa
 .appeal-status { margin: 0; font-size: var(--fsus-typography-caption-md-size); color: var(--fsus-color-text-quiet); }
 .appeal-text { margin: 0; overflow-wrap: anywhere; white-space: pre-wrap; font-size: var(--fsus-typography-body-md-size); line-height: 1.5; color: var(--fsus-color-text-primary); }
 .appeal-reason { color: var(--fsus-color-text-quiet); font-size: var(--fsus-typography-caption-md-size); }
-.appeal-form, .appeal-field { display: grid; gap: 8px; }
+.appeal-form, .appeal-field { display: grid; gap: var(--fsus-space-2); }
 .appeal-field label { @include fields.admin-label; }
 .appeal-more { display: flex; justify-content: flex-start; }
 </style>

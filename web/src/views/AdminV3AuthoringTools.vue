@@ -206,11 +206,10 @@ onMounted(() => { void loadAll() })
     <FsusAlert v-if="notice" :title="notice" tone="success" :closable="false" show-icon />
     <FsusSkeleton v-if="loading && !templates.length && !pins.length" :rows="2" animated />
 
-    <FsusSettingsSection v-bind="({ 'data-fsus-density': 'compact', 'aria-labelledby': 'v3-tpl-h' }) as HTMLAttributes">
-      <header class="v3-section-header">
-        <h2 id="v3-tpl-h">{{ t('admin.v3.authoring.templatesTitle') }}</h2>
+    <FsusSettingsSection :title="t('admin.v3.authoring.templatesTitle')" v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes">
+      <template #actions>
         <FsusButton native-type="button" variant="ghost" :loading="loading" @click="loadAll">{{ t('admin.v3.refresh') }}</FsusButton>
-      </header>
+      </template>
       <form class="v3-form" @submit.prevent="saveTemplate">
         <div class="v3-field-grid">
           <div class="v3-field">
@@ -252,8 +251,7 @@ onMounted(() => { void loadAll() })
       <FsusEmptyState v-else :title="t('admin.v3.empty')" />
     </FsusSettingsSection>
 
-    <FsusSettingsSection v-bind="({ 'data-fsus-density': 'compact', 'aria-labelledby': 'v3-pins-h' }) as HTMLAttributes">
-      <h2 id="v3-pins-h" class="v3-subheading">{{ t('admin.v3.authoring.pinsTitle') }}</h2>
+    <FsusSettingsSection :title="t('admin.v3.authoring.pinsTitle')" v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes">
       <form class="v3-form" @submit.prevent="savePin">
         <div class="v3-field-grid">
           <div class="v3-field">
@@ -280,8 +278,7 @@ onMounted(() => { void loadAll() })
       <FsusEmptyState v-else :title="t('admin.v3.empty')" />
     </FsusSettingsSection>
 
-    <FsusSettingsSection v-bind="({ 'data-fsus-density': 'compact', 'aria-labelledby': 'v3-check-h' }) as HTMLAttributes">
-      <h2 id="v3-check-h" class="v3-subheading">{{ t('admin.v3.authoring.checkTitle') }}</h2>
+    <FsusSettingsSection :title="t('admin.v3.authoring.checkTitle')" v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes">
       <div class="v3-form">
         <div class="v3-field-grid">
           <div class="v3-field">
@@ -330,8 +327,7 @@ onMounted(() => { void loadAll() })
       </div>
     </FsusSettingsSection>
 
-    <FsusSettingsSection v-bind="({ 'data-fsus-density': 'compact', 'aria-labelledby': 'v3-io-h' }) as HTMLAttributes">
-      <h2 id="v3-io-h" class="v3-subheading">{{ t('admin.v3.authoring.ioTitle') }}</h2>
+    <FsusSettingsSection :title="t('admin.v3.authoring.ioTitle')" v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes">
       <div class="v3-two-col">
         <div class="v3-form">
           <FsusInlineActions v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes">
@@ -347,8 +343,11 @@ onMounted(() => { void loadAll() })
             </FsusButton>
           </FsusInlineActions>
           <div class="v3-field">
-            <label for="v3-zip-upload">{{ t('admin.v3.authoring.importZip') }}</label>
-            <input id="v3-zip-upload" ref="zipFileInput" type="file" accept=".zip,application/zip" @change="importZipFile">
+            <span class="v3-field-label">{{ t('admin.v3.authoring.importZip') }}</span>
+            <div class="v3-file-picker">
+              <input id="v3-zip-upload" ref="zipFileInput" class="v3-file-input" type="file" accept=".zip,application/zip" :disabled="actionBusy" @change="importZipFile">
+              <label for="v3-zip-upload" class="v3-file-trigger" :class="{ 'is-disabled': actionBusy }">{{ t('admin.v3.authoring.importZip') }}</label>
+            </div>
           </div>
         </div>
 
@@ -374,18 +373,17 @@ onMounted(() => { void loadAll() })
   </div>
 </template>
 
-<style scoped>
-.v3-authoring-tools, .v3-form { display: grid; gap: var(--fsus-space-4); min-width: 0; }
-.v3-section-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--fsus-space-3); }
-.v3-section-header h2, .v3-subheading { margin: 0; font-size: var(--fsus-typography-heading-sm-size); }
-.v3-field-grid { display: grid; gap: var(--fsus-space-3); grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr)); }
-.v3-two-col { display: grid; gap: var(--fsus-space-4); grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr)); }
-.v3-field { display: grid; gap: var(--fsus-space-1); min-width: 0; }
-.v3-field label { font-size: var(--fsus-typography-caption-md-size); font-weight: 500; color: var(--fsus-color-text-primary); }
-.v3-switch-row { display: flex; align-items: center; justify-content: space-between; gap: var(--fsus-space-2); font-size: var(--fsus-typography-body-md-size); }
-.v3-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--fsus-space-2); width: 100%; }
-.v3-row-main { display: grid; gap: var(--fsus-space-1); min-width: 0; }
-.v3-meta { display: flex; flex-wrap: wrap; align-items: center; gap: var(--fsus-space-2); color: var(--fsus-color-text-quiet); font-size: var(--fsus-typography-caption-md-size); }
-.v3-preview-summary { display: grid; gap: var(--fsus-space-2); padding-block-start: var(--fsus-space-3); border-block-start: 1px solid var(--fsus-border); }
-.v3-toc-list { margin: 0; padding-inline-start: 1.25rem; font-size: var(--fsus-typography-caption-md-size); color: var(--fsus-color-text-quiet); }
+<style scoped lang="scss">
+@use '../admin-surface' as surface;
+
+.v3-authoring-tools { display: grid; gap: var(--fsus-space-4); min-inline-size: 0; }
+@include surface.v3-workspace-primitives;
+.v3-field-label { @include surface.field-label; }
+.v3-file-picker { position: relative; display: inline-flex; align-items: center; }
+.v3-file-input { position: absolute; inset: 0; inline-size: 1px; block-size: 1px; opacity: 0; overflow: hidden; clip-path: inset(50%); }
+.v3-file-trigger { @include surface.action-link; cursor: pointer; }
+.v3-file-picker:has(.v3-file-input:focus-visible) .v3-file-trigger { outline: 2px solid var(--fsus-color-action-primary); outline-offset: 2px; }
+.v3-file-trigger.is-disabled { pointer-events: none; opacity: 0.55; }
+.v3-preview-summary { display: grid; gap: var(--fsus-space-2); padding-block-start: var(--fsus-space-3); border-block-start: 1px solid var(--fsus-color-border-lighter); }
+.v3-toc-list { margin: 0; padding-inline-start: var(--fsus-space-5); font-size: var(--fsus-typography-caption-md-size); color: var(--fsus-color-text-quiet); }
 </style>

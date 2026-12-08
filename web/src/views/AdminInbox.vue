@@ -265,20 +265,20 @@ onBeforeUnmount(() => { unsubscribe(); controller.dispose() })
 .inbox-admin-toolbar-actions, .inbox-admin-status-actions { display: flex; flex-wrap: wrap; gap: var(--fsus-space-2); align-items: safe center; }
 .inbox-admin-toolbar-actions { justify-content: space-between; }
 .inbox-admin-notice-form { display: grid; gap: var(--fsus-space-4); }
-.inbox-admin-status-form { display: grid; gap: 10px; padding: var(--fsus-space-3) var(--fsus-space-4); border-block-start: 1px solid var(--fsus-color-border-lighter); background: var(--fsus-color-surface-base); }
+.inbox-admin-status-form { display: grid; gap: var(--fsus-space-3); padding: var(--fsus-space-3) var(--fsus-space-4); border-block-start: 1px solid var(--fsus-color-border-lighter); background: var(--fsus-color-surface-base); }
 .inbox-admin-field { @include fields.account-field; }
 .inbox-admin-field label, .inbox-admin-field-label { @include fields.account-label; }
-.inbox-admin-item { display: grid; gap: 6px; padding: 10px 12px; background: transparent; transition: background-color 140ms ease, box-shadow 140ms ease; }
+.inbox-admin-item { display: grid; gap: var(--fsus-space-1); padding: var(--fsus-space-3); border-inline-start: 2px solid transparent; background: transparent; transition: background-color var(--fsus-motion-control-fast) var(--fsus-motion-standard), border-color var(--fsus-motion-control-fast) var(--fsus-motion-standard); }
 .inbox-admin-item + .inbox-admin-item { border-block-start: 1px solid var(--fsus-color-border-lighter); }
 .inbox-admin-item:hover { background: var(--fsus-color-fill-light); }
-.inbox-admin-item.is-selected { box-shadow: inset 3px 0 0 var(--fsus-scholarly-blue, #2a599c); background: var(--fsus-state-selected-bg, var(--fsus-color-fill-light)); }
-.inbox-admin-subject { display: block; inline-size: 100%; min-block-size: 44px; padding-block: 6px; padding-inline: 0; border: 0; background: transparent; color: var(--fsus-color-text-primary); font: inherit; font-size: var(--fsus-typography-body-md-size); font-weight: 700; line-height: 1.35; text-align: start; cursor: pointer; overflow-wrap: anywhere; }
-.inbox-admin-subject:focus-visible { outline: 2px solid var(--fsus-scholarly-blue, #2a599c); outline-offset: 2px; border-radius: var(--fsus-radius-control-small, 4px); }
+.inbox-admin-item.is-selected { border-inline-start-color: var(--fsus-color-action-primary); background: var(--fsus-state-selected-bg, var(--fsus-color-fill-light)); }
+.inbox-admin-subject { display: block; inline-size: 100%; min-block-size: var(--fsus-control-height); padding-block: var(--fsus-space-1); padding-inline: 0; border: 0; background: transparent; color: var(--fsus-color-text-primary); font: inherit; font-size: var(--fsus-typography-body-md-size); font-weight: var(--fsus-typography-weight-medium); line-height: 1.4; text-align: start; cursor: pointer; overflow-wrap: anywhere; }
+.inbox-admin-subject:focus-visible { outline: 2px solid var(--fsus-color-action-primary); outline-offset: 2px; border-radius: var(--fsus-radius-control-small); }
 .inbox-admin-item-meta { display: flex; flex-wrap: wrap; align-items: safe center; gap: var(--fsus-space-2); color: var(--fsus-color-text-muted); font-size: var(--fsus-typography-caption-sm-size); }
-.inbox-admin-unread { color: var(--fsus-scholarly-blue, #2a599c); font-weight: 600; }
+.inbox-admin-unread { color: var(--fsus-color-action-primary); font-weight: var(--fsus-typography-weight-medium); }
 .inbox-admin-time { margin-inline-start: auto; font-variant-numeric: tabular-nums; }
-.inbox-admin-alert-row { display: grid; gap: var(--fsus-space-2); padding: 8px 16px 12px; }
+.inbox-admin-alert-row { display: grid; gap: var(--fsus-space-2); padding: var(--fsus-space-2) var(--fsus-space-4) var(--fsus-space-3); }
 .inbox-admin-account { overflow-wrap: anywhere; }
 @container inbox-composer (inline-size >= 28rem) { .inbox-admin-status-form { grid-template-columns: minmax(8rem, 10rem) minmax(0, 1fr) auto; align-items: end; } }
-@media (prefers-reduced-motion: reduce) { .inbox-admin-item { transition: none; } }
+@media (prefers-reduced-motion: reduce) { .inbox-admin-item { transition-duration: 1ms; } }
 </style>

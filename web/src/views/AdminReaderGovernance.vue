@@ -3,7 +3,8 @@ import type { InputHTMLAttributes } from 'vue'
 import type { HTMLAttributes } from 'vue'
 import { computed, onMounted, ref, shallowRef, watch } from 'vue'
 import {
-  FsusInput, FsusAlert, FsusButton, FsusDialog, FsusEmptyState, FsusInlineActions, FsusRadioButton, FsusRadioGroup, FsusResourceList, FsusResourceListItem, FsusSkeleton, FsusTag,
+  FsusInput, FsusAlert, FsusButton, FsusDialog, FsusEmptyState, FsusInlineActions,
+  FsusResourceList, FsusResourceListItem, FsusSegmentedControl, FsusSkeleton, FsusTag, type FsusSegmentOption,
 } from '@ozwasyd/fsusui'
 import { ApiError } from '../../contracts/aeds'
 import type { AdminSession } from '../../contracts/admin-identity'
@@ -124,11 +125,17 @@ function clearSearch() {
 }
 
 function selectStatus(value: string | number | boolean | undefined) {
+  if (submitting.value) return
   if (value !== 'all' && value !== 'enabled' && value !== 'disabled') return
   if (statusFilter.value === value) return
   statusFilter.value = value
   void load(false, 'filter')
 }
+const statusFilterOptions = computed<FsusSegmentOption[]>(() => [
+  { value: 'all', label: page.value ? t('admin.readers.filterAllCount', { count: page.value.enabledTotal + page.value.disabledTotal }) : t('account.message129') },
+  { value: 'enabled', label: page.value ? t('admin.readers.filterEnabledCount', { count: page.value.enabledTotal }) : t('admin.readers.filterEnabled') },
+  { value: 'disabled', label: page.value ? t('admin.readers.filterDisabledCount', { count: page.value.disabledTotal }) : t('admin.readers.filterDisabled') },
+])
 
 async function submitGovernance() {
   const account = target.value
@@ -239,12 +246,14 @@ const nativeInputAttrs = {
         </form>
       </div>
       <div class="readers-filter-row">
-        <FsusRadioGroup class="readers-status-group" size="sm"
-          :model-value="statusFilter" :disabled="submitting" @update:model-value="selectStatus" v-bind="({ 'aria-label': t('admin.readers.statusFilter') }) as HTMLAttributes">
-          <FsusRadioButton value="all">{{ page ? t('admin.readers.filterAllCount', { count: page.enabledTotal + page.disabledTotal }) : t('account.message129') }}</FsusRadioButton>
-          <FsusRadioButton value="enabled">{{ page ? t('admin.readers.filterEnabledCount', { count: page.enabledTotal }) : t('admin.readers.filterEnabled') }}</FsusRadioButton>
-          <FsusRadioButton value="disabled">{{ page ? t('admin.readers.filterDisabledCount', { count: page.disabledTotal }) : t('admin.readers.filterDisabled') }}</FsusRadioButton>
-        </FsusRadioGroup>
+        <div class="readers-status-group">
+          <FsusSegmentedControl
+            :model-value="statusFilter"
+            :options="statusFilterOptions"
+            v-bind="({ 'aria-label': t('admin.readers.statusFilter') }) as HTMLAttributes"
+            @update:model-value="selectStatus"
+          />
+        </div>
         <FsusInlineActions>
           <FsusButton v-if="appliedKeyword || statusFilter !== 'all'" variant="ghost" :disabled="submitting" @click="clearSearch">{{ t('admin.readers.resetFilters') }}</FsusButton>
           <FsusButton variant="ghost" :loading="refreshLoading" :disabled="submitting" @click="load(false, 'refresh')">{{ t('account.inboxRefresh') }}</FsusButton>
@@ -333,23 +342,23 @@ const nativeInputAttrs = {
 .readers-sr-title { @include collection.sr-title; }
 .readers-toolbar { display: grid; gap: var(--fsus-space-3); }
 .readers-search-region { display: block; }
-.readers-search-form { display: grid; grid-template-columns: auto minmax(12rem, 28rem) auto; align-items: center; justify-content: start; gap: 10px; }
+.readers-search-form { display: grid; grid-template-columns: auto minmax(12rem, 28rem) auto; align-items: center; justify-content: start; gap: var(--fsus-space-3); }
 .readers-search-form label, .readers-field label { @include fields.admin-label; }
 .readers-filter-row { @include collection.toolbar; }
-.readers-status-group { max-inline-size: 100%; }
+.readers-status-group { max-inline-size: 100%; overflow-x: auto; white-space: nowrap; }
 .readers-summary { margin: 0; color: var(--fsus-color-text-quiet); font-size: var(--fsus-typography-caption-md-size); }
-.readers-item-tags { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-block-end: 4px; }
+.readers-item-tags { display: flex; flex-wrap: wrap; align-items: center; gap: var(--fsus-space-2); margin-block-end: var(--fsus-space-1); }
 .readers-mono { font-family: var(--fsus-typography-family-monospace, ui-monospace, SFMono-Regular, Menlo, monospace); font-size: var(--fsus-typography-caption-md-size); color: var(--fsus-color-text-quiet); overflow-wrap: anywhere; }
-.readers-meta-line { margin: 2px 0 0; color: var(--fsus-color-text-quiet); font-size: var(--fsus-typography-caption-md-size); line-height: 1.5; overflow-wrap: anywhere; }
+.readers-meta-line { margin: var(--fsus-space-1) 0 0; color: var(--fsus-color-text-quiet); font-size: var(--fsus-typography-caption-md-size); line-height: 1.5; overflow-wrap: anywhere; }
 .readers-audit-line { color: var(--fsus-color-text-primary); }
 .readers-more { display: flex; justify-content: flex-start; }
-.readers-dialog-body { display: grid; gap: 12px; }
+.readers-dialog-body { display: grid; gap: var(--fsus-space-3); }
 .readers-dialog-target, .readers-dialog-desc { margin: 0; line-height: 1.55; overflow-wrap: anywhere; }
 .readers-dialog-desc { color: var(--fsus-color-text-quiet); font-size: var(--fsus-typography-caption-md-size); }
-.readers-field { display: grid; gap: 6px; }
+.readers-field { display: grid; gap: var(--fsus-space-1); }
 .readers-hint, .readers-validation { margin: 0; font-size: var(--fsus-typography-caption-md-size); }
 .readers-hint { color: var(--fsus-color-text-quiet); }
-.readers-validation { color: var(--fsus-color-status-danger); }
+.readers-validation { color: var(--fsus-status-danger); }
 @media (max-width: 40rem) {
   .readers-search-form { grid-template-columns: minmax(0, 1fr) auto; }
   .readers-search-form label { grid-column: 1 / -1; }

@@ -200,11 +200,9 @@ const nativeInputAttrs = {
   <FsusSettingsSection
     v-if="available"
     class="article-rollback"
-
-    v-bind="({ ...({ 'aria-busy': busy || archiveWorking }), 'data-fsus-density': 'compact', 'aria-labelledby': 'admin-article-rollback-heading' }) as HTMLAttributes"
-
->
-    <header class="admin-section-header"><div><h2><span id="admin-article-rollback-heading">{{ t('admin.rollback.heading') }}</span></h2></div></header>
+    :title="t('admin.rollback.heading')"
+    v-bind="({ ...({ 'aria-busy': busy || archiveWorking }), 'data-fsus-density': 'compact' }) as HTMLAttributes"
+  >
 
     <FsusFormSection v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes">
       <form class="rollback-lookup-form" @submit.prevent="readPreview">
@@ -284,14 +282,9 @@ const nativeInputAttrs = {
 <style scoped lang="scss">
 @use '../review-panel' as layout;
 @use '../shared-fields' as fields;
-.rollback-lookup-form, .rollback-preview, .rollback-field { display: grid; gap: 10px; }
-.rollback-lookup-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: 12px; }
+.rollback-lookup-form, .rollback-preview, .rollback-field { display: grid; gap: var(--fsus-space-3); }
+.rollback-lookup-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(180px, 1fr)); gap: var(--fsus-space-3); }
+.rollback-field { gap: var(--fsus-space-1); }
 .rollback-field label { @include fields.admin-label; }
 .rollback-preview h3 { @include layout.review-item-heading; }
-
-.admin-section-header { display: flex; align-items: flex-start; justify-content: space-between; flex-wrap: wrap; gap: var(--fsus-space-3); margin-block-end: var(--fsus-space-4); }
-.admin-section-header > div:first-child { flex: 1 1 16rem; min-width: 0; }
-.admin-section-header h2 { margin: 0; font-size: var(--fsus-typography-heading-sm-size); }
-.admin-section-header p { margin: var(--fsus-space-1) 0 0; color: var(--fsus-color-text-quiet); font-size: var(--fsus-typography-caption-md-size); }
-.admin-section-actions { display: flex; align-items: center; gap: var(--fsus-space-2); }
 </style>

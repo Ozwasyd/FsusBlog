@@ -112,7 +112,7 @@ const metadataInputAttrs = (field: 'name' | 'description') => ({ id: `admin-${pr
 
 <style scoped lang="scss">
 @use '../shared-fields' as fields;
-.tag-metadata-editor, .tag-metadata-form, .tag-metadata-field { display: grid; gap: 12px; }
-.tag-metadata-field { gap: 6px; }
+.tag-metadata-editor, .tag-metadata-form, .tag-metadata-field { display: grid; gap: var(--fsus-space-3); }
+.tag-metadata-field { gap: var(--fsus-space-2); }
 .tag-metadata-field label { @include fields.admin-label; }
 </style>

@@ -301,7 +301,7 @@ async function leave() {
   <SiteAuthLayout v-if="siteAuthPage" ref="authLayout" :theme-mode="themeMode" @theme="useTheme">
     <RouterView />
   </SiteAuthLayout>
-  <RouterView v-else-if="adminArea || route.name === 'private-media'" v-slot="{ Component }">
+  <RouterView v-else-if="adminArea || route.name === 'private-media' || route.name === 'canvas' || route.name === 'canvas-document'" v-slot="{ Component }">
     <component :is="Component" :theme-mode="themeMode" @theme="useTheme" />
   </RouterView>
   <RouterView v-else-if="adminAuthoringArea" />

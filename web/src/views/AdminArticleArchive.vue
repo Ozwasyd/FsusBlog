@@ -228,9 +228,12 @@ onMounted(async () => {
       </FsusInlineActions>
     </component>
 
-    <FsusSettingsSection class="admin-archive-list-section" v-bind="({ 'aria-busy': reading, 'data-fsus-density': 'compact', 'aria-labelledby': 'archived-articles-heading' }) as HTMLAttributes">
-      <header class="archive-list-heading">
-        <h3 id="archived-articles-heading">{{ t('admin.archive.heading') }}</h3>
+    <FsusSettingsSection
+      class="admin-archive-list-section"
+      :title="t('admin.archive.heading')"
+      v-bind="({ 'aria-busy': reading, 'data-fsus-density': 'compact' }) as HTMLAttributes"
+    >
+      <template #actions>
         <FsusInlineActions>
           <FsusButton native-type="button" variant="ghost" :disabled="blocked || reading" @click="load()">
             {{ before === undefined ? t('admin.archive.refresh') : t('admin.archive.first') }}
@@ -238,7 +241,7 @@ onMounted(async () => {
           <FsusButton v-if="page?.nextId" native-type="button" variant="ghost" :disabled="blocked || reading"
             @click="load(page?.nextId ?? undefined)">{{ t('admin.archive.next') }}</FsusButton>
         </FsusInlineActions>
-      </header>
+      </template>
       <FsusAlert v-if="listFailure" :title="t(listFailure)" tone="danger" :closable="false" />
       <FsusEmptyState v-else-if="page?.items.length === 0" variant="inline" :title="t('admin.archive.empty')" role="status" />
       <FsusResourceList v-else-if="page" class="archive-list" v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes">
@@ -273,13 +276,11 @@ onMounted(async () => {
 <style scoped lang="scss">
 @use '../review-panel' as layout;
 @use '../shared-fields' as fields;
-.admin-archive { display: grid; gap: 16px; }
-.archive-list-heading { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--fsus-space-3); }
-.archive-list-heading h3 { margin: 0; font-size: var(--fsus-typography-heading-sm-size); }
-.archive-selected-head, .archive-field { display: grid; gap: 6px; }
+.admin-archive { display: grid; gap: var(--fsus-space-4); }
+.archive-selected-head, .archive-field { display: grid; gap: var(--fsus-space-2); }
 .archive-selected-head h3 { @include layout.review-item-heading; }
 .archive-coordinates { margin: 0; font-size: var(--fsus-typography-caption-md-size); color: var(--fsus-color-text-quiet); overflow-wrap: anywhere; }
 .archive-field label { @include fields.admin-label; }
-.archive-preview-title { margin: 0 0 10px; overflow-wrap: anywhere; }
-.archive-source { max-block-size: 55vh; margin: 0; padding: 12px; border: 1px solid var(--fsus-color-border-lighter); border-radius: var(--fsus-radius-control, 6px); background: var(--fsus-color-surface-raised, var(--fsus-color-fill-light)); overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+.archive-preview-title { margin: 0 0 var(--fsus-space-3); overflow-wrap: anywhere; }
+.archive-source { max-block-size: 55vh; margin: 0; padding: var(--fsus-space-3); border: 1px solid var(--fsus-color-border-lighter); border-radius: var(--fsus-radius-control); background: var(--fsus-color-surface-raised); overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 </style>

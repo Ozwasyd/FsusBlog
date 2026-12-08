@@ -4,7 +4,7 @@ import { onMounted, reactive, ref, shallowRef } from 'vue'
 import {
   FsusAlert, FsusButton, FsusEmptyState, FsusInlineActions, FsusInput,
   FsusKeyValueGrid, FsusKeyValueItem, FsusResourceList, FsusResourceListItem,
-  FsusSettingsSection, FsusSkeleton, FsusSwitch, FsusTag,
+  FsusSelect, FsusSettingsSection, FsusSkeleton, FsusSwitch, FsusTag,
 } from '@ozwasyd/fsusui'
 import {
   v3ModerationApi,
@@ -243,6 +243,21 @@ async function saveThreadPolicy() {
   }, t('admin.v3.saved'))
 }
 
+const dictKindOptions = [
+  { value: 'sensitive', label: 'sensitive' },
+  { value: 'ad', label: 'ad' },
+] as const
+const regionCommentModeOptions = [
+  { value: 'open', label: 'open' },
+  { value: 'moderated', label: 'moderated' },
+  { value: 'disabled', label: 'disabled' },
+] as const
+const articleCommentModeOptions = [
+  { value: 'open', label: 'open' },
+  { value: 'moderated', label: 'moderated' },
+  { value: 'closed', label: 'closed' },
+] as const
+
 onMounted(() => { void loadAll() })
 </script>
 
@@ -252,11 +267,10 @@ onMounted(() => { void loadAll() })
     <FsusAlert v-if="notice" :title="notice" tone="success" :closable="false" show-icon />
     <FsusSkeleton v-if="loading && !overview" :rows="3" animated />
 
-    <FsusSettingsSection v-bind="({ 'data-fsus-density': 'compact', 'aria-labelledby': 'v3-mod-runtime-h' }) as HTMLAttributes">
-      <header class="v3-section-header">
-        <h2 id="v3-mod-runtime-h">{{ t('admin.v3.mod.runtimeTitle') }}</h2>
+    <FsusSettingsSection :title="t('admin.v3.mod.runtimeTitle')" v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes">
+      <template #actions>
         <FsusButton native-type="button" variant="ghost" :loading="loading" @click="loadAll">{{ t('admin.v3.refresh') }}</FsusButton>
-      </header>
+      </template>
       <FsusKeyValueGrid v-if="overview" v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes">
         <FsusKeyValueItem label="Filter Gen" :value="String(overview.generation)" />
         <FsusKeyValueItem label="Dictionaries" :value="String(overview.enabledDictionaries)" />
@@ -284,8 +298,7 @@ onMounted(() => { void loadAll() })
       </form>
     </FsusSettingsSection>
 
-    <FsusSettingsSection v-bind="({ 'data-fsus-density': 'compact', 'aria-labelledby': 'v3-mod-dict-h' }) as HTMLAttributes">
-      <h2 id="v3-mod-dict-h" class="v3-subheading">{{ t('admin.v3.mod.dictTitle') }}</h2>
+    <FsusSettingsSection :title="t('admin.v3.mod.dictTitle')" v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes">
       <FsusResourceList v-if="dictionaries.length">
         <FsusResourceListItem v-for="dict in dictionaries" :key="dict.id">
           <div class="v3-row">
@@ -318,10 +331,12 @@ onMounted(() => { void loadAll() })
           </div>
           <div class="v3-field">
             <label for="v3-dict-kind">Kind</label>
-            <select id="v3-dict-kind" v-model="dictForm.kind" class="v3-select">
-              <option value="sensitive">sensitive</option>
-              <option value="ad">ad</option>
-            </select>
+            <FsusSelect
+              :model-value="dictForm.kind"
+              :options="[...dictKindOptions]"
+              v-bind="({ id: 'v3-dict-kind', 'aria-label': 'Kind' }) as HTMLAttributes"
+              @update:model-value="v => dictForm.kind = v === 'ad' ? 'ad' : 'sensitive'"
+            />
           </div>
           <div class="v3-field">
             <label for="v3-dict-name">Name</label>
@@ -338,8 +353,7 @@ onMounted(() => { void loadAll() })
       </form>
     </FsusSettingsSection>
 
-    <FsusSettingsSection v-bind="({ 'data-fsus-density': 'compact', 'aria-labelledby': 'v3-mod-model-h' }) as HTMLAttributes">
-      <h2 id="v3-mod-model-h" class="v3-subheading">{{ t('admin.v3.mod.modelTitle') }}</h2>
+    <FsusSettingsSection :title="t('admin.v3.mod.modelTitle')" v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes">
       <FsusKeyValueGrid v-if="modelStatus" v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes">
         <FsusKeyValueItem label="Model ID"><code>{{ modelStatus.modelId }}</code></FsusKeyValueItem>
         <FsusKeyValueItem label="Version" :value="String(modelStatus.version)" />
@@ -383,8 +397,7 @@ onMounted(() => { void loadAll() })
       </form>
     </FsusSettingsSection>
 
-    <FsusSettingsSection v-bind="({ 'data-fsus-density': 'compact', 'aria-labelledby': 'v3-mod-region-h' }) as HTMLAttributes">
-      <h2 id="v3-mod-region-h" class="v3-subheading">{{ t('admin.v3.mod.regionTitle') }}</h2>
+    <FsusSettingsSection :title="t('admin.v3.mod.regionTitle')" v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes">
       <form class="v3-form" @submit.prevent="saveRegionPolicy">
         <div class="v3-field-grid">
           <div class="v3-field">
@@ -393,11 +406,12 @@ onMounted(() => { void loadAll() })
           </div>
           <div class="v3-field">
             <label for="v3-reg-mode">Comment Mode</label>
-            <select id="v3-reg-mode" v-model="regionForm.commentMode" class="v3-select">
-              <option value="open">open</option>
-              <option value="moderated">moderated</option>
-              <option value="disabled">disabled</option>
-            </select>
+            <FsusSelect
+              :model-value="regionForm.commentMode"
+              :options="[...regionCommentModeOptions]"
+              v-bind="({ id: 'v3-reg-mode', 'aria-label': 'Comment Mode' }) as HTMLAttributes"
+              @update:model-value="v => regionForm.commentMode = String(v || 'moderated')"
+            />
           </div>
         </div>
         <div class="v3-switch-grid">
@@ -441,11 +455,12 @@ onMounted(() => { void loadAll() })
             </div>
             <div class="v3-field">
               <label for="v3-art-pol-mode">Mode</label>
-              <select id="v3-art-pol-mode" v-model="articlePolicyForm.commentMode" class="v3-select">
-                <option value="open">open</option>
-                <option value="moderated">moderated</option>
-                <option value="closed">closed</option>
-              </select>
+              <FsusSelect
+                :model-value="articlePolicyForm.commentMode"
+                :options="[...articleCommentModeOptions]"
+                v-bind="({ id: 'v3-art-pol-mode', 'aria-label': 'Mode' }) as HTMLAttributes"
+                @update:model-value="v => articlePolicyForm.commentMode = String(v || 'open')"
+              />
             </div>
           </div>
           <FsusInlineActions v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes">
@@ -479,27 +494,9 @@ onMounted(() => { void loadAll() })
   </div>
 </template>
 
-<style scoped>
-.v3-mod-panel, .v3-form { display: grid; gap: var(--fsus-space-4); min-width: 0; }
-.v3-section-header { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--fsus-space-3); }
-.v3-section-header h2, .v3-subheading { margin: 0; font-size: var(--fsus-typography-heading-sm-size); }
-.v3-switch-grid { display: grid; gap: var(--fsus-space-3); grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr)); }
-.v3-switch-row { display: flex; align-items: center; justify-content: space-between; gap: var(--fsus-space-2); font-size: var(--fsus-typography-body-md-size); }
-.v3-field-grid { display: grid; gap: var(--fsus-space-3); grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr)); }
-.v3-two-col { display: grid; gap: var(--fsus-space-4); grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr)); }
-.v3-field { display: grid; gap: var(--fsus-space-1); min-width: 0; }
-.v3-field label { font-size: var(--fsus-typography-caption-md-size); font-weight: 500; color: var(--fsus-color-text-primary); }
-.v3-select {
-  min-block-size: 2.25rem;
-  padding: 0.375rem 0.625rem;
-  border: 1px solid var(--fsus-border);
-  border-radius: var(--fsus-radius-control);
-  background: var(--fsus-color-surface-base);
-  color: var(--fsus-color-text-primary);
-  font: inherit;
-}
-.v3-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--fsus-space-2); width: 100%; }
-.v3-row-main { display: grid; gap: var(--fsus-space-1); min-width: 0; }
-.v3-meta { display: flex; flex-wrap: wrap; align-items: center; gap: var(--fsus-space-2); color: var(--fsus-color-text-quiet); font-size: var(--fsus-typography-caption-md-size); }
-.v3-divider-top { padding-block-start: var(--fsus-space-4); border-block-start: 1px solid var(--fsus-border); }
+<style scoped lang="scss">
+@use '../admin-surface' as surface;
+
+.v3-mod-panel { display: grid; gap: var(--fsus-space-4); min-inline-size: 0; }
+@include surface.v3-workspace-primitives;
 </style>

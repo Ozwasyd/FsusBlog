@@ -998,7 +998,7 @@ onBeforeUnmount(() => {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  min-block-size: 36px;
+  min-block-size: var(--fsus-control-height-action);
   padding-inline: var(--fsus-space-3);
   border: 1px solid var(--fsus-border);
   border-radius: var(--fsus-radius-control);
@@ -1285,7 +1285,7 @@ onBeforeUnmount(() => {
   background: var(--fsus-surface-overlay);
   color: var(--fsus-color-text-muted);
   font-family: var(--fsus-typography-family-monospace);
-  font-size: 11px;
+  font-size: var(--fsus-typography-caption-sm-size);
   font-weight: var(--fsus-typography-weight-medium);
   line-height: 1.3;
   letter-spacing: 0.02em;
@@ -1619,7 +1619,7 @@ onBeforeUnmount(() => {
 
 .media-removal-info {
   display: grid;
-  gap: 2px;
+  gap: var(--fsus-space-1);
   min-inline-size: 0;
 }
 
