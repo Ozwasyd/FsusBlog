@@ -122,11 +122,32 @@ async function runAction(task: (signal: AbortSignal) => Promise<void>, successMs
   }
 }
 
-async function saveGlobalState() {
-  await runAction(async signal => {
-    await v3ModerationApi.updateGlobalState({ ...globalState }, signal)
-    await loadAll()
-  }, t('admin.v3.saved'))
+type GlobalModerationKey = keyof typeof globalState
+
+async function toggleGlobalState(key: GlobalModerationKey, next: boolean) {
+  if (actionBusy.value || loading.value || props.sessionSignal.aborted) return
+  const previous = globalState[key]
+  if (previous === next) return
+  const signal = requests.signal()
+  actionBusy.value = true
+  error.value = ''
+  notice.value = ''
+  globalState[key] = next
+  try {
+    const res = await v3ModerationApi.updateGlobalState({ ...globalState }, signal)
+    if (signal.aborted) return
+    if (overview.value && typeof res.generation === 'number') {
+      overview.value = { ...overview.value, generation: res.generation }
+    }
+    notice.value = t('admin.v3.saved')
+  } catch (cause) {
+    if (!signal.aborted) {
+      globalState[key] = previous
+      handleError(cause, 'admin.v3.actionFailed')
+    }
+  } finally {
+    actionBusy.value = false
+  }
 }
 
 async function saveAndReloadDictionary() {
@@ -277,25 +298,32 @@ onMounted(() => { void loadAll() })
         <FsusKeyValueItem label="Sensitive / Ad Terms" :value="`${overview.sensitiveWordCount} / ${overview.adWordCount}`" />
         <FsusKeyValueItem label="Region Policies" :value="String(overview.regionPolicyCount)" />
       </FsusKeyValueGrid>
-      <form class="v3-form" @submit.prevent="saveGlobalState">
-        <div class="v3-switch-grid">
-          <label class="v3-switch-row">
-            <span>{{ t('admin.v3.mod.globalComments') }}</span>
-            <FsusSwitch v-model="globalState.globalCommentsEnabled" />
-          </label>
-          <label class="v3-switch-row">
-            <span>{{ t('admin.v3.mod.globalAnonymous') }}</span>
-            <FsusSwitch v-model="globalState.globalAnonymousEnabled" />
-          </label>
-          <label class="v3-switch-row">
-            <span>{{ t('admin.v3.mod.globalPreMod') }}</span>
-            <FsusSwitch v-model="globalState.globalPreModeration" />
-          </label>
-        </div>
-        <FsusInlineActions v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes">
-          <FsusButton native-type="submit" variant="primary" :loading="actionBusy">{{ t('admin.v3.save') }}</FsusButton>
-        </FsusInlineActions>
-      </form>
+      <div class="v3-switch-grid">
+        <label class="v3-switch-row">
+          <span>{{ t('admin.v3.mod.globalComments') }}</span>
+          <FsusSwitch
+            :model-value="globalState.globalCommentsEnabled"
+            :disabled="actionBusy || loading"
+            @update:model-value="v => toggleGlobalState('globalCommentsEnabled', Boolean(v))"
+          />
+        </label>
+        <label class="v3-switch-row">
+          <span>{{ t('admin.v3.mod.globalAnonymous') }}</span>
+          <FsusSwitch
+            :model-value="globalState.globalAnonymousEnabled"
+            :disabled="actionBusy || loading"
+            @update:model-value="v => toggleGlobalState('globalAnonymousEnabled', Boolean(v))"
+          />
+        </label>
+        <label class="v3-switch-row">
+          <span>{{ t('admin.v3.mod.globalPreMod') }}</span>
+          <FsusSwitch
+            :model-value="globalState.globalPreModeration"
+            :disabled="actionBusy || loading"
+            @update:model-value="v => toggleGlobalState('globalPreModeration', Boolean(v))"
+          />
+        </label>
+      </div>
     </FsusSettingsSection>
 
     <FsusSettingsSection :title="t('admin.v3.mod.dictTitle')" v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes">
