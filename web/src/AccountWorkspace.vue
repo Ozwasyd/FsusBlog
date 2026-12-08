@@ -89,9 +89,7 @@ const hasNav = computed(() =>
 <style scoped>
 .account-workspace-header { position: sticky; inset-block-start: 0; z-index: 50; border-block-end: 1px solid var(--fsus-color-border-lighter); background: var(--fsus-paper); }
 .account-workspace-bar { display: flex; align-items: center; justify-content: space-between; gap: var(--fsus-space-3); inline-size: min(76rem, 100%); min-block-size: 92px; margin-inline: auto; padding-inline: var(--fsus-space-6); }
-.account-workspace.is-task-surface .account-workspace-bar { min-block-size: var(--fsus-menu-horizontal-height, 60px); }
 .workspace-brand { display: inline-flex; align-items: center; min-inline-size: 0; min-block-size: var(--fsus-control-height); overflow: hidden; color: var(--fsus-color-text-primary); text-overflow: ellipsis; white-space: nowrap; }
-.account-workspace.is-task-surface .workspace-brand { font-size: var(--fsus-typography-heading-sm-size); }
 .account-workspace-actions { flex: 0 0 auto; display: flex; align-items: center; gap: var(--fsus-space-2); }
 .account-workspace-header-actions { display: flex; align-items: center; gap: var(--fsus-space-3); }
 .account-workspace-menu { display: none; min-block-size: var(--fsus-control-height); }
@@ -107,7 +105,7 @@ const hasNav = computed(() =>
 .account-workspace-drawer-actions { display: grid; gap: var(--fsus-space-2); }
 .account-workspace-drawer-actions :slotted(*) { inline-size: 100%; margin: 0; }
 .account-workspace-nav { padding-block: clamp(2.75rem, 8vw, 5rem); }
-.account-workspace.is-task-surface .account-workspace-nav { position: sticky; inset-block-start: var(--fsus-menu-horizontal-height, 60px); align-self: start; padding-block: var(--fsus-space-5); }
+.account-workspace.is-task-surface .account-workspace-nav { position: sticky; inset-block-start: 92px; align-self: start; padding-block: var(--fsus-space-5); }
 .account-workspace-content { min-inline-size: 0; }
 .account-workspace.is-task-surface .account-workspace-content { padding-block: var(--fsus-space-5) var(--fsus-space-8); }
 .account-workspace-nav a, .account-workspace-drawer-nav a { position: relative; display: flex; align-items: center; min-block-size: var(--fsus-control-height-compact); padding-inline: var(--fsus-space-3); border-radius: var(--fsus-radius-navigation); color: var(--fsus-color-text-muted); font-size: var(--fsus-typography-body-md-size); line-height: 1.4; text-decoration: none; transition: color var(--fsus-motion-control) var(--fsus-motion-standard), background-color var(--fsus-motion-control) var(--fsus-motion-standard); }
@@ -123,7 +121,6 @@ const hasNav = computed(() =>
 }
 @media (max-width: 767px) {
   .account-workspace-bar { min-block-size: 84px; padding-inline: var(--fsus-space-4); gap: var(--fsus-space-2); }
-  .account-workspace.is-task-surface .account-workspace-bar { min-block-size: 56px; }
   .account-workspace-header-actions { display: none; }
   .account-workspace-menu { display: inline-flex; }
   .account-workspace-frame { display: block; padding-inline: 0; }
