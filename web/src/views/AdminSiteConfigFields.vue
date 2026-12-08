@@ -25,3 +25,12 @@ function inputAttrs(field: SiteConfigField) {
     <p v-if="controls.error(field.key)" :id="fieldId('error', field.key)" class="config-error">{{ controls.error(field.key) }}</p>
   </div>
 </template>
+
+<style scoped lang="scss">
+@use '../admin-surface' as surface;
+
+.config-field { @include surface.field-stack; }
+.config-field label { @include surface.field-label; }
+.config-hint { @include surface.field-hint; }
+.config-error { @include surface.field-error; }
+</style>

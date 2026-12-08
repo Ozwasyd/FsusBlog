@@ -134,11 +134,10 @@ const requests = useAdminRequests(() => props.sessionSignal, () => {
 </script>
 
 <template>
-  <FsusSettingsSection v-bind="({ 'aria-labelledby': 'admin-appearance' }) as HTMLAttributes">
-    <header class="appearance-heading">
-      <h2 id="admin-appearance">{{ t('admin.siteAppearance') }}</h2>
+  <FsusSettingsSection :title="t('admin.siteAppearance')" v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes">
+    <template #actions>
       <FsusButton :loading="busy" @click="run(read)">{{ t('admin.checkAppearance') }}</FsusButton>
-    </header>
+    </template>
 
     <FsusAlert v-if="error" :title="t(error)" tone="danger" :closable="false" />
     <p v-if="notice" class="appearance-status" role="status">{{ t(notice) }}</p>
@@ -236,15 +235,14 @@ const requests = useAdminRequests(() => props.sessionSignal, () => {
 </template>
 
 <style scoped lang="scss">
-@use '../shared-fields' as fields;
+@use '../admin-surface' as surface;
+
 .appearance-status, .appearance-active { margin: 0; font-size: var(--fsus-typography-caption-md-size); color: var(--fsus-color-text-primary); }
-.appearance-heading { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: var(--fsus-space-3); margin-block-end: var(--fsus-space-4); }
-.appearance-heading h2 { margin: 0; font-size: var(--fsus-typography-heading-sm-size); }
 .appearance-history-meta { color: var(--fsus-color-text-muted); font-size: var(--fsus-typography-caption-md-size); }
-.appearance-summary { display: grid; gap: 8px; }
-.appearance-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(240px, 1fr)); gap: 12px; }
-.appearance-field { display: grid; gap: 6px; }
-.appearance-field label { @include fields.admin-label; }
-.font-license-text { margin: 0; padding: 12px; border: 1px solid var(--fsus-color-border-lighter); border-radius: var(--fsus-radius-control, 6px); background: var(--fsus-color-surface-raised, var(--fsus-color-fill-light)); color: var(--fsus-color-text-muted); font-size: var(--fsus-typography-caption-sm-size); line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; max-height: 16rem; overflow: auto; }
+.appearance-summary { display: grid; gap: var(--fsus-space-2); }
+.appearance-fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 240px), 1fr)); gap: var(--fsus-space-3); }
+.appearance-field { @include surface.field-stack; }
+.appearance-field label { @include surface.field-label; }
+.font-license-text { margin: 0; padding: var(--fsus-space-3); border: 1px solid var(--fsus-color-border-lighter); border-radius: var(--fsus-radius-control); background: var(--fsus-color-surface-raised); color: var(--fsus-color-text-muted); font-size: var(--fsus-typography-caption-sm-size); line-height: 1.5; white-space: pre-wrap; overflow-wrap: anywhere; max-block-size: 16rem; overflow: auto; }
 .appearance-history-more { display: flex; justify-content: flex-start; }
 </style>

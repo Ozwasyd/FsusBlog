@@ -43,14 +43,12 @@ async function loadHistory() {
 <template>
   <FsusSettingsSection
     class="admin-session-history"
-    v-bind="{ 'data-fsus-density': 'compact', 'aria-labelledby': 'admin-session-history-heading' }">
-    <header class="session-history-heading">
-      <div>
-        <h2 id="admin-session-history-heading">{{ t('admin.sessionHistory') }}</h2>
-        <p>{{ t('admin.sessionHistorySummary') }}</p>
-      </div>
+    :title="t('admin.sessionHistory')"
+    :description="t('admin.sessionHistorySummary')"
+    v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes">
+    <template #actions>
       <FsusButton variant="ghost" :loading="refreshLoading" @click="loadHistory">{{ t('account.inboxRefresh') }}</FsusButton>
-    </header>
+    </template>
     <FsusAlert v-if="failure" :title="t('admin.sessionHistoryFailed')" tone="danger" :closable="false" show-icon />
     <FsusSkeleton v-else-if="loading && !history" :rows="2" animated />
     <FsusEmptyState v-else-if="history?.length === 0" :title="t('admin.noSessionHistory')" role="status" />
@@ -77,10 +75,6 @@ async function loadHistory() {
 </template>
 
 <style scoped>
-.admin-session-history { min-width: 0; }
-.session-history-heading { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: var(--fsus-space-3); margin-block-end: var(--fsus-space-4); }
-.session-history-heading > div { flex: 1 1 16rem; min-width: 0; }
-.session-history-heading h2 { margin: 0; font-size: var(--fsus-typography-heading-sm-size); }
-.session-history-heading p { margin: var(--fsus-space-1) 0 0; font-size: var(--fsus-typography-caption-md-size); color: var(--fsus-color-text-quiet); }
+.admin-session-history { min-inline-size: 0; }
 .session-history-meta { display: flex; flex-wrap: wrap; align-items: center; gap: var(--fsus-space-2) var(--fsus-space-3); }
 </style>

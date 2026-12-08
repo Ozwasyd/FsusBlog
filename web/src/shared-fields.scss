@@ -1,18 +1,18 @@
 @mixin admin-label {
   font-size: var(--fsus-typography-caption-md-size);
-  font-weight: 500;
-  color: var(--fsus-form-readable-text);
+  font-weight: var(--fsus-typography-weight-medium);
+  color: var(--fsus-form-readable-text, var(--fsus-color-text-primary));
 }
 
 @mixin account-field {
   display: grid;
-  gap: 6px;
+  gap: var(--fsus-space-2);
   min-inline-size: 0;
 }
 
 @mixin account-label {
   font-size: var(--fsus-typography-caption-md-size);
-  font-weight: 500;
-  color: var(--fsus-form-readable-text);
+  font-weight: var(--fsus-typography-weight-medium);
+  color: var(--fsus-form-readable-text, var(--fsus-color-text-primary));
   line-height: 1.4;
 }

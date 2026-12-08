@@ -5,7 +5,8 @@ import { FsusMarkdownRenderer } from '@ozwasyd/fsusui/markdown'
 import { siteLocale, t, type MessageKey } from '../siteLocale'
 import { computed, onMounted, onScopeDispose, ref, shallowRef, watch } from 'vue'
 import {
-  FsusAlert, FsusButton, FsusCheckbox, FsusFormSection, FsusInlineActions, FsusInput, FsusRadioButton, FsusRadioGroup, FsusSkeleton, FsusTag,
+  FsusAlert, FsusButton, FsusCheckbox, FsusFormSection, FsusInlineActions, FsusInput,
+  FsusSegmentedControl, FsusSkeleton, FsusTag, type FsusSegmentOption,
 } from '@ozwasyd/fsusui'
 import { ApiError } from '../../contracts/aeds'
 import { publishAdminSitePage, readSitePageRevision, sitePageUtf8ByteLength } from '../../contracts/admin-site-pages'
@@ -47,6 +48,11 @@ const updated = ref(false)
 const narrowViewport = useMediaQuery('(max-width: 860px)')
 const selectedMode = ref<ViewMode>(narrowViewport.value ? 'edit' : 'split')
 const effectiveMode = computed<ViewMode>(() => (narrowViewport.value && selectedMode.value === 'split' ? 'edit' : selectedMode.value))
+const viewModeOptions = computed<FsusSegmentOption[]>(() => [
+  ...(narrowViewport.value ? [] : [{ value: 'split', label: t('admin.sitePages.modeSplit') }]),
+  { value: 'edit', label: t('admin.sitePages.modeEdit') },
+  { value: 'preview', label: t('admin.sitePages.modePreview') },
+])
 
 // Single-pass zero-allocation UTF-8 byte counter (eliminates 2x full TextEncoder + TextDecoder per keystroke!)
 const strictByteLength = computed(() => sitePageUtf8ByteLength(markdown.value))
@@ -221,11 +227,12 @@ onScopeDispose(() => {
             <span class="site-page-budget" :class="{ 'site-page-budget--over': !valid }">{{ byteBudgetLabel }}</span>
             <FsusButton v-if="canInsertTemplate" variant="ghost" size="sm" :disabled="busy" @click="insertStarterTemplate">{{ t('admin.sitePages.insertTemplate') }}</FsusButton>
           </div>
-          <FsusRadioGroup :model-value="effectiveMode" size="sm" @update:model-value="setMode" v-bind="({ 'aria-label': t('admin.sitePages.viewMode') }) as HTMLAttributes">
-            <FsusRadioButton v-if="!narrowViewport" value="split">{{ t('admin.sitePages.modeSplit') }}</FsusRadioButton>
-            <FsusRadioButton value="edit">{{ t('admin.sitePages.modeEdit') }}</FsusRadioButton>
-            <FsusRadioButton value="preview">{{ t('admin.sitePages.modePreview') }}</FsusRadioButton>
-          </FsusRadioGroup>
+          <FsusSegmentedControl
+            :model-value="effectiveMode"
+            :options="viewModeOptions"
+            v-bind="({ 'aria-label': t('admin.sitePages.viewMode') }) as HTMLAttributes"
+            @update:model-value="setMode"
+          />
         </div>
 
         <div class="site-page-workspace" :class="{ 'site-page-workspace--split': effectiveMode === 'split' }">
@@ -271,24 +278,26 @@ onScopeDispose(() => {
   </section>
 </template>
 
-<style scoped>
-.site-page-editor { margin-block: 12px 4px; padding: 16px; border: 1px solid var(--fsus-color-border-lighter); border-radius: var(--fsus-radius-panel, 10px); background: var(--fsus-color-surface-base); }
-.site-page-published-link { display: inline-block; margin-block-start: 4px; font-size: var(--fsus-typography-caption-md-size); color: var(--fsus-color-action-primary); text-decoration: none; }
+<style scoped lang="scss">
+@use '../admin-surface' as surface;
+
+.site-page-editor { @include surface.data-region; margin-block: var(--fsus-space-3) var(--fsus-space-1); }
+.site-page-published-link { display: inline-block; margin-block-start: var(--fsus-space-1); font-size: var(--fsus-typography-caption-md-size); color: var(--fsus-color-action-primary); text-decoration: none; }
 .site-page-published-link:hover, .site-page-published-link:focus-visible { text-decoration: underline; }
-.site-page-editor-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; }
-.site-page-editor-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; }
-.site-page-editor-title { font-size: var(--fsus-typography-body-md-size); font-weight: 600; color: var(--fsus-color-text-primary); }
+.site-page-editor-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--fsus-space-2) var(--fsus-space-3); }
+.site-page-editor-meta { display: flex; flex-wrap: wrap; align-items: center; gap: var(--fsus-space-2) var(--fsus-space-3); }
+.site-page-editor-title { font-size: var(--fsus-typography-body-md-size); font-weight: var(--fsus-typography-weight-medium); color: var(--fsus-color-text-primary); }
 .site-page-editor-slug { font-size: var(--fsus-typography-caption-sm-size); color: var(--fsus-color-text-quiet); }
 .site-page-budget { font-size: var(--fsus-typography-caption-sm-size); font-variant-numeric: tabular-nums; color: var(--fsus-color-text-quiet); }
-.site-page-budget--over { color: var(--fsus-color-status-danger); font-weight: 600; }
-.site-page-workspace { display: grid; grid-template-columns: minmax(0, 1fr); gap: 16px; }
+.site-page-budget--over { color: var(--fsus-status-danger); font-weight: var(--fsus-typography-weight-medium); }
+.site-page-workspace { display: grid; grid-template-columns: minmax(0, 1fr); gap: var(--fsus-space-4); }
 .site-page-workspace--split { grid-template-columns: repeat(2, minmax(0, 1fr)); align-items: stretch; }
-.site-page-pane { display: flex; flex-direction: column; gap: 6px; min-inline-size: 0; }
-.site-page-pane-label { font-size: var(--fsus-typography-caption-sm-size); font-weight: 500; color: var(--fsus-color-text-quiet); }
+.site-page-pane { display: flex; flex-direction: column; gap: var(--fsus-space-2); min-inline-size: 0; }
+.site-page-pane-label { @include surface.field-label; }
 .site-page-textarea { flex: 1; }
-.site-page-preview-surface { flex: 1; min-block-size: 17.5rem; max-block-size: 34rem; overflow: auto; padding: 12px 14px; border: 1px solid var(--fsus-color-border-subtle); border-radius: var(--fsus-radius-control); background: var(--fsus-color-surface-base); }
+.site-page-preview-surface { flex: 1; min-block-size: 17.5rem; max-block-size: 34rem; overflow: auto; padding: var(--fsus-space-3) var(--fsus-space-4); border: 1px solid var(--fsus-color-border-subtle); border-radius: var(--fsus-radius-control); background: var(--fsus-color-surface-base); }
 .site-page-preview-empty { margin: 0; font-size: var(--fsus-typography-caption-md-size); color: var(--fsus-color-text-muted); }
 .site-page-preview-fallback { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; font-size: var(--fsus-typography-caption-md-size); line-height: 1.55; }
-.site-page-commit { display: grid; gap: 10px; padding-block-start: 12px; border-block-start: 1px solid var(--fsus-color-border-lighter); }
+.site-page-commit { display: grid; gap: var(--fsus-space-3); padding-block-start: var(--fsus-space-3); border-block-start: 1px solid var(--fsus-color-border-lighter); }
 .site-page-dirty-row { display: flex; align-items: center; }
 </style>

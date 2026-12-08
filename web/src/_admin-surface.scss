@@ -1,0 +1,224 @@
+// Shared FsusUI task-surface layout & surface mixins for /admin/* views.
+// Strictly follows FsusUI design.md §3–§8:
+//   - Typography weights: 400 / 500 / 700 only (no synthetic 600).
+//   - Spacing: 4px token ladder (--fsus-space-*).
+//   - Radius: canonical control (6px) / small (4px) / panel (12px) / pill (999px) tokens only.
+//   - Surface taxonomy: border-first data-region, transparent flat document groups, no panel shadows.
+
+@mixin data-region {
+  display: grid;
+  align-content: start;
+  gap: var(--fsus-space-3);
+  padding: var(--fsus-space-4);
+  border: 1px solid var(--fsus-color-border-lighter);
+  border-radius: var(--fsus-radius-panel);
+  background: var(--fsus-color-surface-base);
+  box-shadow: var(--fsus-shadow-panel);
+  min-inline-size: 0;
+}
+
+@mixin flat-group {
+  display: grid;
+  align-content: start;
+  gap: var(--fsus-space-3);
+  margin: 0;
+  padding: var(--fsus-space-4) 0 0;
+  border: 0;
+  border-block-start: 1px solid var(--fsus-color-border-lighter);
+  min-inline-size: 0;
+
+  &:first-child {
+    padding-block-start: 0;
+    border-block-start: 0;
+  }
+}
+
+@mixin group-title {
+  margin: 0;
+  padding: 0;
+  font-size: var(--fsus-typography-body-md-size);
+  font-weight: var(--fsus-typography-weight-medium);
+  line-height: 1.4;
+  color: var(--fsus-color-text-primary);
+}
+
+@mixin subheading {
+  margin: 0;
+  font-size: var(--fsus-typography-caption-md-size);
+  font-weight: var(--fsus-typography-weight-medium);
+  line-height: 1.45;
+  color: var(--fsus-color-text-quiet);
+}
+
+@mixin action-link {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--fsus-space-2);
+  min-block-size: var(--fsus-control-height-action);
+  padding-inline: var(--fsus-space-3);
+  border: 1px solid var(--fsus-color-border-light);
+  border-radius: var(--fsus-radius-control);
+  background: var(--fsus-color-surface-base);
+  color: var(--fsus-color-text-primary);
+  font-size: var(--fsus-typography-caption-md-size);
+  font-weight: var(--fsus-typography-weight-medium);
+  text-decoration: none;
+  white-space: nowrap;
+  transition:
+    border-color var(--fsus-motion-control) var(--fsus-motion-standard),
+    color var(--fsus-motion-control) var(--fsus-motion-standard);
+
+  &:hover {
+    border-color: var(--fsus-color-action-primary);
+    color: var(--fsus-color-action-primary);
+  }
+
+  &:focus-visible {
+    outline: 2px solid var(--fsus-color-action-primary);
+    outline-offset: 2px;
+  }
+
+  @media (max-width: 767px), (pointer: coarse) {
+    min-block-size: var(--fsus-control-height);
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    transition-duration: 1ms;
+  }
+}
+
+@mixin field-stack {
+  display: grid;
+  align-content: start;
+  gap: var(--fsus-space-1);
+  min-inline-size: 0;
+}
+
+@mixin field-label {
+  font-size: var(--fsus-typography-caption-md-size);
+  font-weight: var(--fsus-typography-weight-medium);
+  line-height: 1.45;
+  color: var(--fsus-form-readable-text, var(--fsus-color-text-primary));
+}
+
+@mixin field-hint {
+  margin: 0;
+  font-size: var(--fsus-typography-caption-sm-size);
+  line-height: 1.45;
+  color: var(--fsus-color-text-quiet);
+}
+
+@mixin field-error {
+  margin: 0;
+  font-size: var(--fsus-typography-caption-sm-size);
+  line-height: 1.45;
+  color: var(--fsus-status-danger);
+}
+
+@mixin loading-stack {
+  display: grid;
+  gap: var(--fsus-space-2);
+
+  p {
+    margin: 0;
+    font-size: var(--fsus-typography-caption-md-size);
+    color: var(--fsus-color-text-quiet);
+  }
+}
+
+@mixin v3-workspace-primitives {
+  .v3-stack,
+  .v3-form {
+    display: grid;
+    gap: var(--fsus-space-4);
+    min-inline-size: 0;
+  }
+
+  .v3-tabs {
+    min-inline-size: 0;
+  }
+
+  .v3-subheading {
+    @include group-title;
+  }
+
+  .v3-mini-heading {
+    @include subheading;
+    margin-block-end: var(--fsus-space-2);
+  }
+
+  .v3-hint {
+    @include field-hint;
+  }
+
+  .v3-switch-grid {
+    display: grid;
+    gap: var(--fsus-space-3);
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr));
+  }
+
+  .v3-switch-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--fsus-space-2);
+    min-block-size: var(--fsus-control-height-compact);
+    font-size: var(--fsus-typography-body-md-size);
+    color: var(--fsus-color-text-primary);
+  }
+
+  .v3-field-grid {
+    display: grid;
+    gap: var(--fsus-space-3);
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr));
+  }
+
+  .v3-two-col {
+    display: grid;
+    gap: var(--fsus-space-4);
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr));
+    align-items: start;
+  }
+
+  .v3-field {
+    @include field-stack;
+
+    label {
+      @include field-label;
+    }
+  }
+
+  .v3-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: var(--fsus-space-2);
+    inline-size: 100%;
+  }
+
+  .v3-row-main {
+    display: grid;
+    gap: var(--fsus-space-1);
+    min-inline-size: 0;
+  }
+
+  .v3-meta {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: var(--fsus-space-2);
+    color: var(--fsus-color-text-quiet);
+    font-size: var(--fsus-typography-caption-md-size);
+
+    code {
+      overflow-wrap: anywhere;
+    }
+  }
+
+  .v3-divider-top {
+    padding-block-start: var(--fsus-space-4);
+    border-block-start: 1px solid var(--fsus-color-border-lighter);
+  }
+}
