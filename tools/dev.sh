@@ -652,12 +652,40 @@ for days_ago in range(119, -1, -1):
     p_arch = int(round(human_pv * 0.10))
     p_about = max(1, human_pv - (p_home + p_a1 + p_a2 + p_arch))
     b_rss = max(1, int(round(bot_pv * 0.45)))
-    b_home = max(1, bot_pv - b_rss)
+    b_a1 = max(1, int(round(bot_pv * 0.20)))
+    b_a2 = max(1, int(round(bot_pv * 0.10)))
+    b_home = max(1, bot_pv - b_rss - b_a1 - b_a2)
     print("INSERT INTO public.site_traffic_path_daily (day, path, is_bot, views) VALUES "
           f"('{day_s}','/',false,{p_home}),('{day_s}','/article/1',false,{p_a1}),('{day_s}','/article/2',false,{p_a2}),"
           f"('{day_s}','/archive',false,{p_arch}),('{day_s}','/about',false,{p_about}),"
-          f"('{day_s}','/feed/rss.xml',true,{b_rss}),('{day_s}','/',true,{b_home}) "
+          f"('{day_s}','/feed/rss.xml',true,{b_rss}),('{day_s}','/article/1',true,{b_a1}),"
+          f"('{day_s}','/article/2',true,{b_a2}),('{day_s}','/',true,{b_home}) "
           "ON CONFLICT (day, path, is_bot) DO NOTHING;")
+
+    # Per-article regional breakdown (distinct distributions for article 1 vs article 2, verbatim without folding)
+    a1_sh = max(1, int(round(p_a1 * 0.36)))
+    a1_bj = max(1, int(round(p_a1 * 0.24)))
+    a1_us = max(1, int(round(p_a1 * 0.16)))
+    a1_jp = max(1, int(round(p_a1 * 0.10)))
+    a1_gd = max(1, int(round(p_a1 * 0.08)))
+    a1_unk = max(1, p_a1 - (a1_sh + a1_bj + a1_us + a1_jp + a1_gd))
+    a2_gd = max(1, int(round(p_a2 * 0.34)))
+    a2_sh = max(1, int(round(p_a2 * 0.24)))
+    a2_jp = max(1, int(round(p_a2 * 0.17)))
+    a2_us = max(1, int(round(p_a2 * 0.12)))
+    a2_bj = max(1, int(round(p_a2 * 0.08)))
+    a2_unk = max(1, p_a2 - (a2_gd + a2_sh + a2_jp + a2_us + a2_bj))
+    extra_ar = ""
+    if days_ago == 0:
+        extra_ar = f",('{day_s}',1,'SG',false,1),('{day_s}',2,'DE',false,2)"
+    print("INSERT INTO public.site_traffic_article_region_daily (day, article_id, region, is_bot, views) VALUES "
+          f"('{day_s}',1,'CN-SH',false,{a1_sh}),('{day_s}',1,'CN-BJ',false,{a1_bj}),('{day_s}',1,'US',false,{a1_us}),"
+          f"('{day_s}',1,'JP',false,{a1_jp}),('{day_s}',1,'CN-GD',false,{a1_gd}),('{day_s}',1,'unknown',false,{a1_unk}),"
+          f"('{day_s}',1,'US',true,{b_a1}),"
+          f"('{day_s}',2,'CN-GD',false,{a2_gd}),('{day_s}',2,'CN-SH',false,{a2_sh}),('{day_s}',2,'JP',false,{a2_jp}),"
+          f"('{day_s}',2,'US',false,{a2_us}),('{day_s}',2,'CN-BJ',false,{a2_bj}),('{day_s}',2,'unknown',false,{a2_unk}),"
+          f"('{day_s}',2,'unknown',true,{b_a2}){extra_ar} "
+          "ON CONFLICT (day, article_id, region, is_bot) DO NOTHING;")
 
     # Referrers & Feed channels (only initial entry visits ~58% of PV + feed fetches)
     entries = max(10, int(round(human_pv * 0.58)))
@@ -683,10 +711,11 @@ for days_ago in range(119, -1, -1):
     c_ms = max(1, int(round(human_pv * 0.14)))
     c_mc = max(1, int(round(human_pv * 0.09)))
     c_ts = max(1, human_pv - (c_dc + c_ds + c_df + c_de + c_ms + c_mc))
+    b_crawler = max(1, bot_pv - b_rss)
     print("INSERT INTO public.site_traffic_client_daily (day, device, browser, is_bot, views) VALUES "
           f"('{day_s}',0,1,false,{c_dc}),('{day_s}',0,2,false,{c_ds}),('{day_s}',0,3,false,{c_df}),('{day_s}',0,4,false,{c_de}),"
           f"('{day_s}',1,2,false,{c_ms}),('{day_s}',1,1,false,{c_mc}),('{day_s}',2,2,false,{c_ts}),"
-          f"('{day_s}',3,5,true,{b_home}),('{day_s}',3,6,true,{b_rss}) "
+          f"('{day_s}',3,5,true,{b_crawler}),('{day_s}',3,6,true,{b_rss}) "
           "ON CONFLICT (day, device, browser, is_bot) DO NOTHING;")
 
 # 2. Seed 48 hours of hourly traffic (for 24h hourly curve + previous-24h comparison)

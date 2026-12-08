@@ -285,6 +285,9 @@ const articleSeriesPolyline = computed(() => {
 })
 
 const articleHourPeak = computed(() => Math.max(1, ...(drilldownDetail.value?.hourOfDay ?? [1])))
+const articleRegions = computed(() => drilldownDetail.value?.regions ?? [])
+const articleRegionTotal = computed(() => articleRegions.value.reduce((s, r) => s + r.views, 0))
+const articleRegionPeak = computed(() => Math.max(1, ...articleRegions.value.map(r => r.views)))
 
 const requests = useAdminRequests(() => [props.session, props.sessionSignal] as const, () => {
   observation.value = undefined
@@ -331,7 +334,12 @@ async function openArticleDrilldown(articleId: number) {
   drilldownError.value = ''
   drilldownDetail.value = undefined
   try {
-    const detail = await readAdminSiteTrafficArticleDetail(props.session, articleId, windowKind.value, signal)
+    const detail = await readAdminSiteTrafficArticleDetail(
+      props.session,
+      articleId,
+      { window: windowKind.value, includeBots: includeBots.value },
+      signal,
+    )
     if (!signal.aborted) {
       drilldownDetail.value = detail
     }
@@ -802,6 +810,25 @@ onMounted(() => { void load() })
             </FsusDistributionList>
           </section>
 
+          <section class="drilldown-section" aria-labelledby="drilldown-regions-heading">
+            <h4 id="drilldown-regions-heading">{{ t('admin.traffic.regions') }}</h4>
+            <FsusEmptyState v-if="!drilldownDetail.regionsConfigured" :title="t('admin.traffic.regionsUnconfigured')" role="status" />
+            <FsusEmptyState v-else-if="!articleRegions.length" :title="t('admin.traffic.regionsEmpty')" role="status" />
+            <FsusDistributionList v-else>
+              <div v-for="row in articleRegions" :key="row.region" class="analytics-bar-row">
+                <div class="analytics-bar-meta">
+                  <span>{{ formatRegionName(row.region, regionNames) }}</span>
+                  <span>{{ formatCount(row.views) }} · {{ formatShare(row.views, articleRegionTotal) }}</span>
+                </div>
+                <FsusProgress
+                  :percentage="(row.views / articleRegionPeak) * 100"
+                  :show-text="false"
+                  :aria-label="formatRegionName(row.region, regionNames)"
+                />
+              </div>
+            </FsusDistributionList>
+          </section>
+
           <section v-if="drilldownDetail.points.length" class="drilldown-section">
             <h4>{{ t('admin.traffic.articleTrend') }}</h4>
             <svg class="analytics-svg" viewBox="0 0 520 120" role="img" :aria-label="t('admin.traffic.articleTrend')">
@@ -914,7 +941,7 @@ onMounted(() => { void load() })
 .analytics-subgrid { display: grid; gap: var(--fsus-space-4); }
 .analytics-subblock { display: grid; gap: var(--fsus-space-2); }
 
-.drilldown-body { display: grid; gap: var(--fsus-space-4); }
+.drilldown-body { display: grid; gap: var(--fsus-space-4); overscroll-behavior: contain; }
 .drilldown-section { display: grid; gap: var(--fsus-space-2); }
 .drilldown-section h4 { margin: 0; font-size: var(--fsus-typography-caption-md-size); font-weight: 600; color: var(--fsus-color-text-primary); }
 .drilldown-range { display: flex; justify-content: space-between; margin: 0; font-size: var(--fsus-typography-caption-sm-size); color: var(--fsus-color-text-quiet); font-variant-numeric: tabular-nums; }

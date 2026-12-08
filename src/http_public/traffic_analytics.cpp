@@ -777,6 +777,29 @@ void SiteTrafficAggregator::record_observation_at(const TrafficObservation& obs,
                                        bot_bit;
             shard.client_counts[ckey] += 1;
         }
+
+        // 7. Per-article x region daily count (canonical /article/<id> only; bounded cardinality per shard)
+        if (obs.path.starts_with("/article/")) {
+            const std::string_view rest = obs.path.substr(9);
+            if (!rest.empty() && rest.size() <= 10 && rest[0] != '0') {
+                std::int32_t art_id = 0;
+                auto [ptr, ec] = std::from_chars(rest.data(), rest.data() + rest.size(), art_id);
+                if (ec == std::errc{} && ptr == rest.data() + rest.size() && art_id > 0) {
+                    const ArticleRegionKey akey{utc_day, art_id, static_cast<std::uint16_t>(ridx), obs.is_bot};
+                    auto it = shard.article_region_counts.find(akey);
+                    if (it != shard.article_region_counts.end()) {
+                        it->second += 1;
+                    } else if (shard.article_region_counts.size() < kMaxUniqueArticleRegionsPerShard) {
+                        shard.article_region_counts.emplace(akey, 1);
+                    } else {
+                        const ArticleRegionKey unk_key{utc_day, art_id, 0u, obs.is_bot};
+                        if (auto uit = shard.article_region_counts.find(unk_key); uit != shard.article_region_counts.end()) {
+                            uit->second += 1;
+                        }
+                    }
+                }
+            }
+        }
     } catch (...) {
         // Never throw from traffic observation hot path.
     }
@@ -850,6 +873,7 @@ bool SiteTrafficAggregator::drain_all_pending(DrainedTrafficBatch& out) {
     std::unordered_map<std::string, std::int64_t> merged_paths;
     std::unordered_map<std::string, std::int64_t> merged_referrers;
     std::unordered_map<std::uint64_t, std::int64_t> merged_clients;
+    std::unordered_map<ArticleRegionKey, std::int64_t, ArticleRegionKeyHash> merged_article_regions;
 
     // Drain any legacy region-only hits from stripes_ and include them in human regions + daily summary.
     for (std::size_t word_idx = 0; word_idx < active_mask_.size(); ++word_idx) {
@@ -883,6 +907,7 @@ bool SiteTrafficAggregator::drain_all_pending(DrainedTrafficBatch& out) {
         std::unordered_map<std::string, std::int64_t> lp;
         std::unordered_map<std::string, std::int64_t> lrf;
         std::unordered_map<std::uint64_t, std::int64_t> lc;
+        std::unordered_map<ArticleRegionKey, std::int64_t, ArticleRegionKeyHash> lar;
         {
             DetailShard& shard = (*detail_shards_)[s];
             std::lock_guard lk(shard.mu);
@@ -892,6 +917,7 @@ bool SiteTrafficAggregator::drain_all_pending(DrainedTrafficBatch& out) {
             lp.swap(shard.path_counts);
             lrf.swap(shard.referrer_counts);
             lc.swap(shard.client_counts);
+            lar.swap(shard.article_region_counts);
         }
         for (const auto& [k, v] : ld) {
             auto& dst = merged_daily[k];
@@ -907,10 +933,12 @@ bool SiteTrafficAggregator::drain_all_pending(DrainedTrafficBatch& out) {
         for (const auto& [k, v] : lp) merged_paths[k] += v;
         for (const auto& [k, v] : lrf) merged_referrers[k] += v;
         for (const auto& [k, v] : lc) merged_clients[k] += v;
+        for (const auto& [k, v] : lar) merged_article_regions[k] += v;
     }
 
     if (merged_daily.empty() && merged_hourly.empty() && merged_regions.empty() &&
-        merged_paths.empty() && merged_referrers.empty() && merged_clients.empty()) {
+        merged_paths.empty() && merged_referrers.empty() && merged_clients.empty() &&
+        merged_article_regions.empty()) {
         return false;
     }
 
@@ -988,6 +1016,13 @@ bool SiteTrafficAggregator::drain_all_pending(DrainedTrafficBatch& out) {
         const auto br = static_cast<std::int16_t>((k >> 1) & 0xFu);
         const bool is_bot = (k & 1ULL) != 0ULL;
         out.clients.push_back(DrainedTrafficBatch::ClientRow{day_str(d), dev, br, is_bot, v});
+    }
+
+    out.article_regions.reserve(merged_article_regions.size());
+    for (const auto& [k, v] : merged_article_regions) {
+        if (v <= 0 || k.article_id <= 0) continue;
+        out.article_regions.push_back(DrainedTrafficBatch::ArticleRegionRow{
+            day_str(k.day), k.article_id, region_name(k.region_idx), k.is_bot, v});
     }
 
     return !out.empty();
@@ -1139,6 +1174,33 @@ void SiteTrafficAggregator::flush_drained_batch_to_db(pg::PgConnection& db, cons
             "FROM unnest($1::date[], $2::int4[], $3::int4[], $4::int4[], $5::bigint[]) AS t(d, dv, br, b, v) "
             "ON CONFLICT (day, device, browser, is_bot) DO UPDATE SET views = public.site_traffic_client_daily.views + EXCLUDED.views",
             pg::PgDateArray{days}, devices, browsers, bots, views);
+    }
+
+    // 7. Batch upsert per-article regions (JOIN public.article prevents invalid/purged article IDs from aborting flush)
+    if (!batch.article_regions.empty()) {
+        std::vector<std::string> days, regions;
+        std::vector<std::int32_t> article_ids, bots;
+        std::vector<std::int64_t> views;
+        days.reserve(batch.article_regions.size());
+        article_ids.reserve(batch.article_regions.size());
+        regions.reserve(batch.article_regions.size());
+        bots.reserve(batch.article_regions.size());
+        views.reserve(batch.article_regions.size());
+        for (const auto& ar : batch.article_regions) {
+            days.push_back(ar.day);
+            article_ids.push_back(ar.article_id);
+            regions.push_back(ar.region);
+            bots.push_back(ar.is_bot ? 1 : 0);
+            views.push_back(ar.views);
+        }
+        db.execute_args(
+            "INSERT INTO public.site_traffic_article_region_daily (day, article_id, region, is_bot, views) "
+            "SELECT t.d, t.aid, t.r, (t.b <> 0), t.v "
+            "FROM unnest($1::date[], $2::int4[], $3::text[], $4::int4[], $5::bigint[]) AS t(d, aid, r, b, v) "
+            "JOIN public.article a ON a.id = t.aid "
+            "ON CONFLICT (day, article_id, region, is_bot) DO UPDATE "
+            "SET views = public.site_traffic_article_region_daily.views + EXCLUDED.views",
+            pg::PgDateArray{days}, article_ids, regions, bots, views);
     }
 }
 

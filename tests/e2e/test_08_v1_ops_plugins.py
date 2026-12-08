@@ -137,7 +137,7 @@ class V1OpsPluginsAndShellsE2ETest(unittest.TestCase):
             ("GET", "/api/binary/author/cache/diagnostics", None, "publishedArticles", None),
             ("POST", "/api/binary/author/cache/actions", encode_aeds(240, json.dumps({"action": "warm"}).encode()), "ok", True),
             ("GET", "/api/ops/health/ready-detail", None, "ok", True),
-            ("GET", "/api/binary/author/ops/backup", None, "tableCount", 192),
+            ("GET", "/api/binary/author/ops/backup", None, "tableCount", 193),
             ("GET", "/api/binary/author/ops/dangerous-operations/policy", None, "requirePasskeyStepUp", True),
             ("POST", "/api/binary/author/integrity/fix", encode_aeds(240, b"{}"), "healthy", True),
         ):

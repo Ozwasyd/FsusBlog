@@ -128,15 +128,29 @@ test('Site traffic analytics POD decoders and CSV export neutralize formulas and
   assert.ok(csv.startsWith('\uFEFFsection,key,label,value,secondary,tertiary\r\n'))
   assert.ok(csv.includes("'=HYPERLINK("))
 
-  // Article drill-down decoder
+  // Article drill-down decoder (including verbatim per-article regions)
   const aw = new PodWriter()
   aw.i32(1).text('Test Article', 256).i32(0).i64(128n).i64(60n).i64(33n)
   aw.i64(5n).i64(10n).i64(12n).i64(6n)
   aw.i32(1).text('2026-12-07T12:00Z', 20).i64(8n)
   for (let h = 0; h < 24; h++) aw.i64(BigInt(h === 12 ? 8 : 0))
+  aw.bool(true).i32(2).text('CN-SH', 7).i64(14n).text('SG', 7).i64(1n)
   const detail = decodeAdminSiteTrafficArticleDetail(aw.finish())
   assert.equal(detail.articleId, 1)
   assert.equal(detail.window, '24h')
   assert.equal(detail.points[0]?.reads, 8)
   assert.equal(detail.hourOfDay[12], 8)
+  assert.equal(detail.regionsConfigured, true)
+  assert.deepEqual(detail.regions, [
+    { region: 'CN-SH', views: 14 },
+    { region: 'SG', views: 1 },
+  ])
+
+  const badAw = new PodWriter()
+  badAw.i32(1).text('Test Article', 256).i32(0).i64(0n).i64(0n).i64(0n)
+  badAw.i64(0n).i64(0n).i64(0n).i64(0n)
+  badAw.i32(0)
+  for (let h = 0; h < 24; h++) badAw.i64(0n)
+  badAw.bool(false).i32(1).text('US', 7).i64(1n)
+  assert.throws(() => decodeAdminSiteTrafficArticleDetail(badAw.finish()), ProtocolError)
 })

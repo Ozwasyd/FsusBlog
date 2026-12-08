@@ -715,6 +715,11 @@ class MediaExportsAndGovernanceE2ETest(unittest.TestCase):
             INSERT INTO public.article_read_dwell (article_id, day_utc, bucket, count)
             VALUES ({s.art_id}, CURRENT_DATE, 2, 6), ({s.art_id}, CURRENT_DATE, 3, 2)
             ON CONFLICT (article_id, day_utc, bucket) DO UPDATE SET count = GREATEST(public.article_read_dwell.count, EXCLUDED.count);
+            INSERT INTO public.site_traffic_article_region_daily (day, article_id, region, is_bot, views)
+            VALUES (CURRENT_DATE, {s.art_id}, 'CN-SH', false, 14),
+                   (CURRENT_DATE, {s.art_id}, 'SG', false, 1),
+                   (CURRENT_DATE, {s.art_id}, 'US', true, 5)
+            ON CONFLICT (day, article_id, region, is_bot) DO UPDATE SET views = GREATEST(public.site_traffic_article_region_daily.views, EXCLUDED.views);
         """)
 
         # 5. All 4 windows + bots flag decode cleanly
@@ -737,14 +742,56 @@ class MediaExportsAndGovernanceE2ETest(unittest.TestCase):
         # 6. Invalid window & bots flag rejected fail-closed with 400
         self.assertEqual(s.req("GET", "/api/v2/admin/identity/site-traffic.aeds?window=999d", headers=auth)[0], 400)
         self.assertEqual(s.req("GET", "/api/v2/admin/identity/site-traffic.aeds?bots=maybe", headers=auth)[0], 400)
+        self.assertEqual(s.req("GET", f"/api/v2/admin/identity/site-traffic/article/{s.art_id}.aeds?bots=maybe", headers=auth)[0], 400)
 
-        # 7. Single-article reading depth drill-down (FrameType 33086)
-        st, _, _, raw = s.req("GET", f"/api/v2/admin/identity/site-traffic/article/{s.art_id}.aeds?window=30d", headers=auth)
+        # 7. Single-article reading depth + verbatim per-article regional breakdown (FrameType 33086)
+        def decode_article_detail_regions(pay: bytes) -> tuple[int, bool, list[tuple[str, int]]]:
+            off = 0
+            aid = struct.unpack_from("<i", pay, off)[0]
+            off += 4
+            tlen = struct.unpack_from("<i", pay, off)[0]
+            off += 4 + tlen
+            off += 4 + 3 * 8 + 4 * 8  # windowKind + 3 summary i64 + 4 dwell i64
+            pt_cnt = struct.unpack_from("<i", pay, off)[0]
+            off += 4
+            for _ in range(pt_cnt):
+                llen = struct.unpack_from("<i", pay, off)[0]
+                off += 4 + llen + 8
+            off += 24 * 8  # 24h UTC activity
+            reg_cfg = bool(pay[off])
+            off += 1
+            rcnt = struct.unpack_from("<i", pay, off)[0]
+            off += 4
+            regs: list[tuple[str, int]] = []
+            for _ in range(rcnt):
+                rlen = struct.unpack_from("<i", pay, off)[0]
+                off += 4
+                rname = pay[off:off + rlen].decode("utf-8")
+                off += rlen
+                rviews = struct.unpack_from("<q", pay, off)[0]
+                off += 8
+                regs.append((rname, rviews))
+            self.assertEqual(off, len(pay))
+            return aid, reg_cfg, regs
+
+        st, _, _, raw = s.req("GET", f"/api/v2/admin/identity/site-traffic/article/{s.art_id}.aeds?window=30d&bots=0", headers=auth)
         self.assertEqual(st, 200)
         ftype, pay = decode_aeds(raw)
         self.assertEqual(ftype, 33086)
-        art_id = struct.unpack_from("<i", pay, 0)[0]
-        self.assertEqual(art_id, s.art_id)
+        aid, reg_cfg, regs_human = decode_article_detail_regions(pay)
+        self.assertEqual(aid, s.art_id)
+        self.assertTrue(reg_cfg)
+        self.assertIn(("SG", 1), regs_human, "Small-count region SG shown verbatim without folding")
+        self.assertTrue(any(r == "CN-SH" and v >= 14 for r, v in regs_human), f"Expected CN-SH >= 14, got {regs_human}")
+        self.assertFalse(any(r == "US" for r, _ in regs_human), f"Bot-only region US excluded when bots=0: {regs_human}")
+
+        st, _, _, raw_bots = s.req("GET", f"/api/v2/admin/identity/site-traffic/article/{s.art_id}.aeds?window=30d&bots=1", headers=auth)
+        self.assertEqual(st, 200)
+        _, pay_bots = decode_aeds(raw_bots)
+        _, _, regs_all = decode_article_detail_regions(pay_bots)
+        self.assertIn(("US", 5), regs_all, f"Bot region US included when bots=1: {regs_all}")
+        self.assertIn(("SG", 1), regs_all)
+
         # Missing article returns 404
         self.assertEqual(s.req("GET", "/api/v2/admin/identity/site-traffic/article/999999.aeds?window=30d", headers=auth)[0], 404)
 

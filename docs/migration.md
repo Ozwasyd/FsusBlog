@@ -8,7 +8,7 @@ FsusBlogV3 enforces strict **online vs. offline database privilege separation**:
 
 ## 1. Pre-Release Schema Lifecycle (`plan` / `apply` / `verify`)
 
-Because FsusBlogV3 is in pre-release development, the authoritative schema lives directly in `sql/01-core.sql` through `sql/05-v1-fusion.sql` (192 core + fusion tables) plus optional `sql/optional/private-media-import-origin.sql` (2 optional tables, 194 total). All SQL files are embedded into `fsus.resources` by `python3 tools/embed_resources.py`.
+Because FsusBlogV3 is in pre-release development, the authoritative schema lives directly in `sql/01-core.sql` through `sql/05-v1-fusion.sql` (193 core + fusion tables) plus optional `sql/optional/private-media-import-origin.sql` (2 optional tables, 195 total). All SQL files are embedded into `fsus.resources` by `python3 tools/embed_resources.py`.
 
 ### Standard Database Bootstrap
 
@@ -34,7 +34,7 @@ export FSUSBLOG_DB="postgres://fsus_owner:PASSWORD@127.0.0.1:5432/fsusblog_v3"
 - **`apply <PLAN.json>`**:
   1. Verifies `schemaSha384` in `<PLAN.json>` matches the bundled `sql/01..05` SHA-384 and `target.database == current_database()`.
   2. Inside one transaction, acquires `pg_try_advisory_xact_lock(4815262471654073021)` and **refuses** to run if `public` already contains any regular table (`existingTables > 0`).
-  3. Executes embedded `01-core.sql` .. `05-v1-fusion.sql` (**192 tables**), inserts `(true, 1)` into `public.v2_schema`, commits, and runs `pg::verify_current_schema(...)`.
+  3. Executes embedded `01-core.sql` .. `05-v1-fusion.sql` (**193 tables**), inserts `(true, 1)` into `public.v2_schema`, commits, and runs `pg::verify_current_schema(...)`.
 - **`verify`** (and `fsusblog-server` startup admission):
   - Opens a `REPEATABLE READ READ ONLY` transaction with `SET LOCAL search_path TO pg_catalog`.
   - Requires `session_replication_role = 'origin'`, no `fsus_legacy_candidate` namespace, every expected persistent table present (respecting `SchemaAdmission` flags), zero user triggers/rules/RLS/table inheritance, `public.v2_schema` singleton `version = 1`, `article_revision.author_summary` column present, and inspects `private_media` WebP CHECK constraint (`format <= 3`).
@@ -122,5 +122,5 @@ All imported articles are owned by the earliest enabled administrator in `public
 ## 4. Related References
 
 - Complete CLI command catalog: [CLI Reference](reference/cli.md)
-- Complete 194-table schema catalog: [Schema Reference](reference/schema.md)
+- Complete 195-table schema catalog: [Schema Reference](reference/schema.md)
 - Release and backup scripts: [Production Deployment Guide](../deploy/README.md)
