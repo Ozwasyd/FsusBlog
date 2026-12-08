@@ -6,20 +6,16 @@ import { useRoute, useRouter } from 'vue-router'
 import type { ThemeMode } from '@ozwasyd/fsusui/theme'
 import AccountWorkspace from '../AccountWorkspace.vue'
 import SiteAuthLayout from '../SiteAuthLayout.vue'
-import { adminWorkspaceNavLinks, adminWorkspacePages } from '../adminWorkspaceRoutes'
+import { adminWorkspaceNavGroups, adminWorkspacePages } from '../adminWorkspaceRoutes'
 import {
   FsusInput, FsusAlert, FsusButton, FsusDialog, FsusInlineActions, FsusKeyValueGrid, FsusKeyValueItem,
   FsusSettingsSection, FsusSkeleton, FsusTag, FsusPageHeader,
 } from '@ozwasyd/fsusui'
 const AdminInteractionWorkspace = defineAsyncComponent(() => import('./AdminInteractionWorkspace.vue'))
 const AdminArticlesWorkspace = defineAsyncComponent(() => import('./AdminArticlesWorkspace.vue'))
-const AdminSiteTraffic = defineAsyncComponent(() => import('./AdminSiteTraffic.vue'))
+const AdminSiteWorkspace = defineAsyncComponent(() => import('./AdminSiteWorkspace.vue'))
 const AdminAnalyticsWorkspace = defineAsyncComponent(() => import('./AdminAnalyticsWorkspace.vue'))
-const AdminSiteConfig = defineAsyncComponent(() => import('./AdminSiteConfig.vue'))
-const AdminSitePages = defineAsyncComponent(() => import('./AdminSitePages.vue'))
 const AdminSessionHistory = defineAsyncComponent(() => import('./AdminSessionHistory.vue'))
-const AdminSystemDiagnostics = defineAsyncComponent(() => import('./AdminSystemDiagnostics.vue'))
-const AdminAppearance = defineAsyncComponent(() => import('./AdminAppearance.vue'))
 const AdminV3ShieldWorkspace = defineAsyncComponent(() => import('./AdminV3ShieldWorkspace.vue'))
 const AdminV3OpsWorkspace = defineAsyncComponent(() => import('./AdminV3OpsWorkspace.vue'))
 import { ApiError } from '../../contracts/aeds'
@@ -215,8 +211,12 @@ onUnmounted(() => {
   document.removeEventListener('visibilitychange', whenVisible)
 })
 
-const links = computed(() =>
-  adminWorkspaceNavLinks.map(({ path, label }) => ({ to: path, label: t(label) })),
+const navGroups = computed(() =>
+  adminWorkspaceNavGroups.map(group => ({
+    key: group.key,
+    label: t(group.label),
+    links: group.links.map(({ path, label }) => ({ to: path, label: t(label) })),
+  })),
 )
 
 function handleSessionLoss(error: unknown): boolean {
@@ -328,7 +328,7 @@ const nativeInputAttrs = {
 </script>
 
 <template>
-  <AccountWorkspace v-if="authority?.status === 'active'" home="/" :label="t('admin.menu')" :links="links"
+  <AccountWorkspace v-if="authority?.status === 'active'" home="/" :label="t('admin.menu')" :groups="navGroups"
     surface="task" :theme-mode="themeMode" @theme="emit('theme', $event)">
     <template #actions="{ drawer }">
       <FsusButton :variant="drawer ? 'default' : 'ghost'" :loading="busy" @click="logOut">{{ t('admin.logout') }}</FsusButton>
@@ -337,20 +337,19 @@ const nativeInputAttrs = {
       <FsusPageHeader :title="t(section.label)" :subtitle="section.section === 'identity' ? t('admin.accountSummary') : undefined" v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes" />
       <FsusAlert v-if="failure" :title="t(failure)" tone="danger" :closable="false" show-icon />
       <div class="admin-sections">
-        <FsusSettingsSection v-if="section.section === 'identity'" v-bind="({ 'data-fsus-density': 'compact', 'aria-labelledby': 'admin-session-heading' }) as HTMLAttributes">
-          <header class="admin-section-header">
-            <div>
-              <h2><span id="admin-session-heading">{{ t('admin.session') }}</span></h2>
-              <p>{{ t('admin.sessionSummary') }}</p>
-            </div>
-            <div class="admin-section-actions">
-              <FsusInlineActions class="admin-session-actions" v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes">
-                <FsusTag size="sm" tone="success">{{ t('admin.sessionActive') }}</FsusTag>
-                <FsusButton variant="ghost" :disabled="busy" @click="router.push('/user/identity/mfa')">{{ t('admin.accountSecurityLink') }}</FsusButton>
-                <FsusButton v-if="canUsePasskeys" variant="ghost" :disabled="busy" @click="openHandleRename">{{ t('admin.renameHandle') }}</FsusButton>
-              </FsusInlineActions>
-            </div>
-          </header>
+        <FsusSettingsSection
+          v-if="section.section === 'identity'"
+          :title="t('admin.session')"
+          :description="t('admin.sessionSummary')"
+          v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes"
+        >
+          <template #actions>
+            <FsusInlineActions class="admin-session-actions" v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes">
+              <FsusTag size="sm" tone="success">{{ t('admin.sessionActive') }}</FsusTag>
+              <FsusButton variant="ghost" :disabled="busy" @click="router.push('/user/identity/mfa')">{{ t('admin.accountSecurityLink') }}</FsusButton>
+              <FsusButton v-if="canUsePasskeys" variant="ghost" :disabled="busy" @click="openHandleRename">{{ t('admin.renameHandle') }}</FsusButton>
+            </FsusInlineActions>
+          </template>
           <FsusAlert v-if="handleNotice" :title="t('admin.renameHandleSuccess', { handle: handleNotice })" tone="success" :closable="false" show-icon />
           <FsusKeyValueGrid v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes">
             <FsusKeyValueItem :label="t('admin.handle')"><code>{{ authority.session.handle }}</code></FsusKeyValueItem>
@@ -395,18 +394,11 @@ const nativeInputAttrs = {
           :session-signal="sessionAuthority.signal" @session-lost="handleSessionLoss" />
         <AdminArticlesWorkspace v-if="section.section === 'articles'" :key="sessionEpoch"
           :session-signal="sessionAuthority.signal" :can-rollback="canUsePasskeys" @session-lost="handleSessionLoss" />
-        <AdminSiteTraffic v-if="section.section === 'site'" :key="sessionEpoch"
-          :session="authority.session" :session-signal="sessionAuthority.signal" @session-lost="handleSessionLoss" />
-        <AdminAnalyticsWorkspace v-if="section.section === 'analytics'" :key="sessionEpoch"
-          :session="authority.session" :session-signal="sessionAuthority.signal" @session-lost="handleSessionLoss" />
-        <AdminSiteConfig v-if="section.section === 'site' && authority.session.siteConfigEnabled" :key="sessionEpoch"
-          :session-signal="sessionAuthority.signal" @session-lost="handleSessionLoss" />
-        <AdminAppearance v-if="section.section === 'site' && authority.session.appearanceEnabled" :key="sessionEpoch"
-          :session-signal="sessionAuthority.signal" @session-lost="handleSessionLoss" />
-        <AdminSitePages v-if="section.section === 'site'" :key="sessionEpoch" :session-signal="sessionAuthority.signal" @session-lost="handleSessionLoss" />
-        <AdminSystemDiagnostics v-if="section.section === 'site'" :key="sessionEpoch"
+        <AdminSiteWorkspace v-if="section.section === 'site'" :key="sessionEpoch"
           :session="authority.session" :session-signal="sessionAuthority.signal"
           @session-lost="handleSessionLoss" @authority-changed="setAuthority" />
+        <AdminAnalyticsWorkspace v-if="section.section === 'analytics'" :key="sessionEpoch"
+          :session="authority.session" :session-signal="sessionAuthority.signal" @session-lost="handleSessionLoss" />
       </div>
     </main>
   </AccountWorkspace>
@@ -427,10 +419,11 @@ const nativeInputAttrs = {
   </SiteAuthLayout>
 </template>
 
-<style scoped>
-.admin-workspace { display: grid; gap: var(--fsus-space-5); min-width: 0; }
-.admin-sections { display: grid; gap: var(--fsus-space-6); min-width: 0; }
-.admin-sections > :deep(*) { margin-block: 0; }
+<style scoped lang="scss">
+@use '../admin-surface' as surface;
+
+.admin-workspace { display: grid; gap: var(--fsus-space-4); min-inline-size: 0; }
+.admin-sections { display: grid; gap: var(--fsus-space-5); min-inline-size: 0; }
 .admin-status-skeleton { display: grid; gap: var(--fsus-space-3); justify-items: stretch; }
 .admin-status-text { margin: 0; color: var(--fsus-color-text-quiet); font-size: var(--fsus-typography-body-md-size); }
 .admin-login-surface { display: grid; gap: var(--fsus-space-5); }
@@ -438,15 +431,8 @@ const nativeInputAttrs = {
 .admin-session-actions { align-items: center; }
 .admin-handle-dialog-body { display: grid; gap: var(--fsus-space-3); }
 .admin-handle-desc { margin: 0; color: var(--fsus-color-text-quiet); font-size: var(--fsus-typography-caption-md-size); line-height: 1.55; }
-.admin-handle-field { display: grid; gap: 6px; }
-.admin-handle-field label { color: var(--fsus-color-text-primary); font-size: var(--fsus-typography-caption-md-size); font-weight: 500; }
-.admin-handle-hint, .admin-handle-validation { margin: 0; font-size: var(--fsus-typography-caption-md-size); line-height: 1.5; }
-.admin-handle-hint { color: var(--fsus-color-text-quiet); }
-.admin-handle-validation { color: var(--fsus-color-status-danger); }
-
-.admin-section-header { display: flex; align-items: flex-start; justify-content: space-between; flex-wrap: wrap; gap: var(--fsus-space-3); margin-block-end: var(--fsus-space-4); }
-.admin-section-header > div:first-child { flex: 1 1 16rem; min-width: 0; }
-.admin-section-header h2 { margin: 0; font-size: var(--fsus-typography-heading-sm-size); }
-.admin-section-header p { margin: var(--fsus-space-1) 0 0; color: var(--fsus-color-text-quiet); font-size: var(--fsus-typography-caption-md-size); }
-.admin-section-actions { display: flex; align-items: center; gap: var(--fsus-space-2); }
+.admin-handle-field { @include surface.field-stack; }
+.admin-handle-field label { @include surface.field-label; }
+.admin-handle-hint { @include surface.field-hint; }
+.admin-handle-validation { @include surface.field-error; }
 </style>

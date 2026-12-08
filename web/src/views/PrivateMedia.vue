@@ -10,7 +10,7 @@ import {
 } from '@ozwasyd/fsusui'
 import AccountWorkspace from '../AccountWorkspace.vue'
 import SiteAuthLayout from '../SiteAuthLayout.vue'
-import { adminWorkspaceNavLinks } from '../adminWorkspaceRoutes'
+import { adminWorkspaceNavGroups } from '../adminWorkspaceRoutes'
 import { createPrivateMediaThumbnails } from '../privateMediaThumbnails'
 import { getMediumShortDateTimeFormatter } from '../dateFormatCache'
 import { siteLocale, t, type MessageKey } from '../siteLocale'
@@ -58,8 +58,12 @@ let scope = new AbortController()
 let previewOpener: HTMLElement | null = null
 let previewPressedOutside = false
 
-const links = computed(() =>
-  adminWorkspaceNavLinks.map(({ path, label }) => ({ to: path, label: t(label) })),
+const navGroups = computed(() =>
+  adminWorkspaceNavGroups.map(group => ({
+    key: group.key,
+    label: t(group.label),
+    links: group.links.map(({ path, label }) => ({ to: path, label: t(label) })),
+  })),
 )
 const viewOptions = computed(() => [
   { value: 'grid', label: t('media.viewGrid') },
@@ -464,7 +468,7 @@ onBeforeUnmount(() => {
     v-if="currentSession?.canAuthor"
     home="/"
     :label="t('admin.menu')"
-    :links="links"
+    :groups="navGroups"
     surface="task"
     :theme-mode="themeMode"
     @theme="emit('theme', $event)"

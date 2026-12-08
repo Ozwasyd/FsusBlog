@@ -1,7 +1,7 @@
 @mixin review-panel($panel, $heading, $actions, $list) {
   #{$panel} {
     display: grid;
-    gap: var(--fsus-space-2, 12px);
+    gap: var(--fsus-space-3);
   }
 
   #{$heading} {
@@ -20,7 +20,7 @@
 
   #{$list} {
     border: 1px solid var(--fsus-color-border-lighter);
-    border-radius: var(--fsus-radius-panel, 12px);
+    border-radius: var(--fsus-radius-panel);
     background: var(--fsus-color-surface-base);
     overflow: hidden;
   }
@@ -29,7 +29,7 @@
 @mixin review-item-heading {
   margin: 0;
   font-size: var(--fsus-typography-body-md-size);
-  font-weight: 600;
+  font-weight: var(--fsus-typography-weight-medium);
   color: var(--fsus-color-text-primary);
   overflow-wrap: anywhere;
 }

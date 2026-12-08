@@ -2,10 +2,11 @@
 import '@ozwasyd/fsusui/styles/markdown.css'
 import { FsusMarkdownRenderer } from '@ozwasyd/fsusui/markdown'
 import { t, type MessageKey } from '../siteLocale'
+import type { HTMLAttributes } from 'vue'
 import { computed, onMounted, ref, shallowRef } from 'vue'
 import {
-  FsusAlert, FsusButton, FsusInlineActions, FsusRadioButton, FsusRadioGroup,
-  FsusResourceList, FsusResourceListItem, FsusSettingsSection, FsusSkeleton, FsusTag,
+  FsusAlert, FsusButton, FsusInlineActions, FsusResourceList, FsusResourceListItem,
+  FsusSegmentedControl, FsusSettingsSection, FsusSkeleton, FsusTag, type FsusSegmentOption,
 } from '@ozwasyd/fsusui'
 import { ApiError } from '../../contracts/aeds'
 import { readAdminSitePage, readAdminSitePages } from '../../contracts/admin-site-pages'
@@ -27,6 +28,10 @@ const refreshLoading = useDelayedBusy(() => busy.value)
 const readingSlug = ref<SitePageSlug>()
 const error = ref<MessageKey | ''>('')
 
+const readOnlyModeOptions = computed<FsusSegmentOption[]>(() => [
+  { value: 'source', label: t('admin.sitePages.modeSource') },
+  { value: 'preview', label: t('admin.sitePages.modePreview') },
+])
 const sectionDescription = computed(() =>
   pages.value ? t(pages.value.editor ? 'admin.sitePages.editorDesc' : 'admin.sitePages.readOnlyDesc') : '')
 const publicHref = (slug: SitePageSlug) => `/${slug}`
@@ -101,14 +106,15 @@ onMounted(() => { void readOverview(false) })
 </script>
 
 <template>
-  <FsusSettingsSection class="admin-site-pages" v-bind="{ 'data-fsus-density': 'compact', 'aria-labelledby': 'admin-site-pages-heading' }">
-    <header class="site-pages-heading">
-      <div>
-        <h2 id="admin-site-pages-heading">{{ t('admin.sitePages') }}</h2>
-        <p v-if="sectionDescription">{{ sectionDescription }}</p>
-      </div>
+  <FsusSettingsSection
+    class="admin-site-pages"
+    :title="t('admin.sitePages')"
+    :description="sectionDescription"
+    v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes"
+  >
+    <template #actions>
       <FsusButton :loading="refreshLoading" @click="readOverview(true)">{{ t('admin.sitePages.refresh') }}</FsusButton>
-    </header>
+    </template>
 
     <FsusAlert v-if="error" :title="t(error)" :closable="false" tone="danger" show-icon />
 
@@ -151,11 +157,13 @@ onMounted(() => { void readOverview(false) })
           <code>/{{ selected.slug }}</code>
         </div>
         <div class="site-page-readonly-controls">
-          <FsusRadioGroup v-if="nativeMarkdown" :model-value="readOnlyMode" size="sm"
-            @update:model-value="readOnlyMode = $event === 'preview' ? 'preview' : 'source'" v-bind="{ 'aria-label': t('admin.sitePages.viewMode') }">
-            <FsusRadioButton value="source">{{ t('admin.sitePages.modeSource') }}</FsusRadioButton>
-            <FsusRadioButton value="preview">{{ t('admin.sitePages.modePreview') }}</FsusRadioButton>
-          </FsusRadioGroup>
+          <FsusSegmentedControl
+            v-if="nativeMarkdown"
+            :model-value="readOnlyMode"
+            :options="readOnlyModeOptions"
+            v-bind="({ 'aria-label': t('admin.sitePages.viewMode') }) as HTMLAttributes"
+            @update:model-value="value => readOnlyMode = value === 'preview' ? 'preview' : 'source'"
+          />
           <FsusButton variant="ghost" size="sm" @click="selected = undefined">{{ t('admin.sitePages.close') }}</FsusButton>
         </div>
       </div>
@@ -171,22 +179,19 @@ onMounted(() => { void readOverview(false) })
   </FsusSettingsSection>
 </template>
 
-<style scoped>
-.site-pages-heading { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: var(--fsus-space-3); margin-block-end: var(--fsus-space-4); }
-.site-pages-heading > div { flex: 1 1 16rem; min-width: 0; }
-.site-pages-heading h2 { margin: 0; font-size: var(--fsus-typography-heading-sm-size); }
-.site-pages-heading p { margin: var(--fsus-space-1) 0 0; font-size: var(--fsus-typography-caption-md-size); color: var(--fsus-color-text-quiet); }
-.site-pages-loading { display: grid; gap: 10px; }
-.site-pages-loading p { margin: 0; font-size: var(--fsus-typography-caption-md-size); color: var(--fsus-color-text-quiet); }
-.site-page-row-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin-block-start: var(--fsus-space-1); }
-.site-page-meta { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; }
+<style scoped lang="scss">
+@use '../admin-surface' as surface;
+
+.site-pages-loading { @include surface.loading-stack; }
+.site-page-row-meta { display: flex; flex-wrap: wrap; align-items: center; gap: var(--fsus-space-2) var(--fsus-space-3); margin-block-start: var(--fsus-space-1); }
+.site-page-meta { display: inline-flex; flex-wrap: wrap; align-items: center; gap: var(--fsus-space-1) var(--fsus-space-3); }
 .site-page-public-link { font-size: var(--fsus-typography-caption-sm-size); color: var(--fsus-color-text-quiet); text-decoration: none; }
 .site-page-public-link:hover, .site-page-public-link:focus-visible { color: var(--fsus-color-action-primary); text-decoration: underline; }
 .site-page-readonly-note { font-size: var(--fsus-typography-caption-sm-size); color: var(--fsus-color-text-muted); }
-.site-page-readonly-panel { display: grid; gap: 10px; margin-block: 10px 4px; padding: 12px 14px; border: 1px solid var(--fsus-color-border-lighter); border-radius: var(--fsus-radius-panel, 10px); background: var(--fsus-color-surface-base); }
-.site-page-readonly-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px 12px; }
-.site-page-readonly-heading, .site-page-readonly-controls { display: inline-flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.site-page-readonly-panel { @include surface.data-region; margin-block: var(--fsus-space-3) var(--fsus-space-1); }
+.site-page-readonly-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--fsus-space-2) var(--fsus-space-3); }
+.site-page-readonly-heading, .site-page-readonly-controls { display: inline-flex; flex-wrap: wrap; align-items: center; gap: var(--fsus-space-2); }
 .site-page-readonly-heading code { font-size: var(--fsus-typography-caption-sm-size); color: var(--fsus-color-text-quiet); }
-.site-page-readonly-rendered { padding: 4px 2px; max-block-size: 24rem; overflow: auto; }
-.site-page-preview { margin: 0; padding: 12px; border: 1px solid var(--fsus-color-border-lighter); border-radius: var(--fsus-radius-control, 6px); background: var(--fsus-color-fill-light); color: var(--fsus-color-text-primary); font-size: var(--fsus-typography-caption-md-size); line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; max-block-size: 22rem; overflow: auto; }
+.site-page-readonly-rendered { padding: var(--fsus-space-1) 0; max-block-size: 24rem; overflow: auto; }
+.site-page-preview { margin: 0; padding: var(--fsus-space-3); border: 1px solid var(--fsus-color-border-lighter); border-radius: var(--fsus-radius-control); background: var(--fsus-color-fill-light); color: var(--fsus-color-text-primary); font-size: var(--fsus-typography-caption-md-size); line-height: 1.55; white-space: pre-wrap; overflow-wrap: anywhere; max-block-size: 22rem; overflow: auto; }
 </style>

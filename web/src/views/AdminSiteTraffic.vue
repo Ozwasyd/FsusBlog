@@ -59,17 +59,18 @@ onMounted(() => { void load() })
 </script>
 
 <template>
-  <FsusSettingsSection class="admin-traffic" v-bind="{ 'aria-busy': busy, 'aria-labelledby': 'admin-traffic-heading' }">
-    <header class="traffic-heading">
-      <div>
-        <h2 id="admin-traffic-heading">{{ t('admin.traffic.title') }}</h2>
-        <p>{{ t('admin.traffic.period') }}</p>
-      </div>
+  <FsusSettingsSection
+    class="admin-traffic"
+    :title="t('admin.traffic.title')"
+    :description="t('admin.traffic.period')"
+    v-bind="{ 'aria-busy': busy, 'data-fsus-density': 'compact' }"
+  >
+    <template #actions>
       <FsusInlineActions>
         <RouterLink class="traffic-full-link" to="/admin/analytics">{{ t('admin.traffic.openFull') }}</RouterLink>
         <FsusButton :loading="refreshLoading" @click="load">{{ t('admin.traffic.refresh') }}</FsusButton>
       </FsusInlineActions>
-    </header>
+    </template>
 
     <div v-if="busy && !observation" class="traffic-loading" role="status">
       <p>{{ t('admin.traffic.loading') }}</p>
@@ -117,28 +118,23 @@ onMounted(() => { void load() })
   </FsusSettingsSection>
 </template>
 
-<style scoped>
-.traffic-heading { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: var(--fsus-space-3); margin-block-end: var(--fsus-space-4); }
-.traffic-heading > div { flex: 1 1 16rem; min-inline-size: 0; }
-.traffic-heading h2 { margin: 0; font-size: var(--fsus-typography-heading-sm-size); }
-.traffic-heading p { margin: var(--fsus-space-1) 0 0; font-size: var(--fsus-typography-caption-md-size); color: var(--fsus-color-text-quiet); }
-.traffic-full-link { display: inline-flex; align-items: center; min-block-size: 36px; padding-inline: var(--fsus-space-3); border-radius: var(--fsus-radius-control, 8px); border: 1px solid var(--fsus-color-border-light); color: var(--fsus-color-text-primary); text-decoration: none; font-size: var(--fsus-typography-caption-md-size); font-weight: 500; }
-.traffic-full-link:hover { border-color: var(--fsus-color-action-primary); color: var(--fsus-color-action-primary); }
-.traffic-full-link:focus-visible { outline: 2px solid var(--fsus-color-action-primary); outline-offset: 2px; }
+<style scoped lang="scss">
+@use '../admin-surface' as surface;
+
+.traffic-full-link { @include surface.action-link; }
 .traffic-kpi-cell { display: grid; align-content: start; gap: var(--fsus-space-1); }
-.traffic-delta { font-size: var(--fsus-typography-caption-sm-size); font-weight: 600; font-variant-numeric: tabular-nums; }
+.traffic-delta { font-size: var(--fsus-typography-caption-sm-size); font-weight: var(--fsus-typography-weight-medium); font-variant-numeric: tabular-nums; }
 .traffic-delta--positive { color: var(--fsus-status-success); }
 .traffic-delta--negative { color: var(--fsus-status-danger); }
 .traffic-delta--neutral { color: var(--fsus-color-text-muted); }
 .traffic-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr)); align-items: start; gap: var(--fsus-space-4); margin-block-start: var(--fsus-space-4); }
-.traffic-card { display: grid; align-content: start; gap: var(--fsus-space-3); padding: var(--fsus-space-4); border: 1px solid var(--fsus-color-border-lighter); border-radius: var(--fsus-radius-panel, 12px); background: var(--fsus-color-surface-base); min-inline-size: 0; }
-.traffic-card h3 { margin: 0; font-size: var(--fsus-typography-body-md-size); font-weight: 600; color: var(--fsus-color-text-primary); }
+.traffic-card { @include surface.data-region; }
+.traffic-card h3 { @include surface.group-title; }
 .traffic-chart { display: block; inline-size: 100%; block-size: auto; overflow: visible; }
 .traffic-axis { stroke: var(--fsus-color-border-subtle); stroke-width: 1; }
 .traffic-line { fill: none; stroke: var(--fsus-color-action-primary); stroke-width: 2; stroke-linejoin: round; stroke-linecap: round; }
 .traffic-range { display: flex; justify-content: space-between; margin: 0; font-size: var(--fsus-typography-caption-sm-size); font-variant-numeric: tabular-nums; color: var(--fsus-color-text-muted); }
 .traffic-region { display: grid; gap: var(--fsus-space-2); padding-block: var(--fsus-space-2); }
-.traffic-region-meta { display: flex; justify-content: space-between; gap: var(--fsus-space-3); font-variant-numeric: tabular-nums; }
-.traffic-loading { display: grid; gap: var(--fsus-space-2); }
-.traffic-loading p { margin: 0; font-size: var(--fsus-typography-caption-md-size); color: var(--fsus-color-text-muted); }
+.traffic-region-meta { display: flex; justify-content: space-between; gap: var(--fsus-space-3); font-size: var(--fsus-typography-caption-md-size); font-variant-numeric: tabular-nums; }
+.traffic-loading { @include surface.loading-stack; }
 </style>

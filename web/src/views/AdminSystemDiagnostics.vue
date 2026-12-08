@@ -93,14 +93,15 @@ onMounted(() => { void check(false) })
 </script>
 
 <template>
-  <FsusSettingsSection class="admin-runtime" v-bind="{ 'aria-busy': busy, 'data-fsus-density': 'compact', 'aria-labelledby': 'admin-runtime-heading' }">
-    <header class="runtime-heading">
-      <div>
-        <h2 id="admin-runtime-heading">{{ t('admin.runtimeTitle') }}</h2>
-        <p>{{ t('admin.runtimeSummary') }}</p>
-      </div>
+  <FsusSettingsSection
+    class="admin-runtime"
+    :title="t('admin.runtimeTitle')"
+    :description="t('admin.runtimeSummary')"
+    v-bind="{ 'aria-busy': busy, 'data-fsus-density': 'compact' }"
+  >
+    <template #actions>
       <FsusButton variant="ghost" :loading="checkLoading" @click="check(true)">{{ t('admin.runtimeRecheck') }}</FsusButton>
-    </header>
+    </template>
     <FsusAlert v-if="error" :title="t(error)" tone="danger" :closable="false" show-icon />
     <div v-if="state" class="runtime-body" aria-live="polite">
       <FsusStatusSummary :tone="summaryTone"
@@ -150,17 +151,13 @@ onMounted(() => { void check(false) })
 </template>
 
 <style scoped>
-.admin-runtime { min-width: 0; }
-.runtime-heading { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: var(--fsus-space-3); margin-block-end: var(--fsus-space-4); }
-.runtime-heading > div { flex: 1 1 16rem; min-width: 0; }
-.runtime-heading h2 { margin: 0; font-size: var(--fsus-typography-heading-sm-size); }
-.runtime-heading p { margin: var(--fsus-space-1) 0 0; font-size: var(--fsus-typography-caption-md-size); color: var(--fsus-color-text-quiet); }
+.admin-runtime { min-inline-size: 0; }
 .runtime-checked { color: var(--fsus-color-text-muted); font-size: var(--fsus-typography-caption-md-size); }
 .runtime-detail-item { list-style: none; }
 .runtime-detail-item summary { cursor: pointer; }
 .runtime-detail-item details[open] > summary { margin-block-end: var(--fsus-space-3); }
-.runtime-body, .runtime-technical { display: grid; gap: var(--fsus-space-3); min-width: 0; }
-.runtime-identifiers { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 20rem), 1fr)); gap: var(--fsus-space-3) var(--fsus-space-4); min-width: 0; }
-.runtime-identifier { display: grid; gap: var(--fsus-space-1); min-width: 0; }
-.runtime-identifier-label { color: var(--fsus-color-text-quiet); font-size: var(--fsus-typography-caption-sm-size); font-weight: 500; line-height: 1.45; }
+.runtime-body, .runtime-technical { display: grid; gap: var(--fsus-space-3); min-inline-size: 0; }
+.runtime-identifiers { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 20rem), 1fr)); gap: var(--fsus-space-3) var(--fsus-space-4); min-inline-size: 0; }
+.runtime-identifier { display: grid; gap: var(--fsus-space-1); min-inline-size: 0; }
+.runtime-identifier-label { color: var(--fsus-color-text-quiet); font-size: var(--fsus-typography-caption-sm-size); font-weight: var(--fsus-typography-weight-medium); line-height: 1.45; }
 </style>
