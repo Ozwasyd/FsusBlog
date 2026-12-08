@@ -16,6 +16,8 @@ import { WireLimits } from '../../contracts/wire.generated'
 import { useDelayedBusy } from '../delayedBusy'
 import { currentSession, credentialEpoch, identityEpoch } from '../session'
 
+const props = withDefaults(defineProps<{ embedded?: boolean }>(), { embedded: false })
+
 const searchInputAttrs = computed(() => ({
   id: 'own-comments-search', enterkeyhint: 'search', 'aria-label': t('account.commentsSearchLabel'),
 } satisfies InputHTMLAttributes))
@@ -363,8 +365,10 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <main class="own-comments-page" aria-labelledby="own-comments-title">
-    <FsusPageHeader class="own-comments-page-header" :subtitle="currentSession ? t('account.commentsSummary') : undefined">
+  <component :is="props.embedded ? 'section' : 'main'" class="own-comments-page" :class="{ 'is-embedded': props.embedded }"
+    :aria-labelledby="props.embedded ? undefined : 'own-comments-title'"
+    :aria-label="props.embedded ? t('page.own-comments') : undefined">
+    <FsusPageHeader v-if="!props.embedded" class="own-comments-page-header" :subtitle="currentSession ? t('account.commentsSummary') : undefined">
       <template #title><span id="own-comments-title">{{ t('page.own-comments') }}</span></template>
       <template v-if="currentSession" #actions>
         <FsusButton native-type="button" variant="ghost" :loading="refreshLoading" :disabled="locked" @click="load(false, 'refresh')">{{ t('account.message141') }}</FsusButton>
@@ -385,7 +389,10 @@ onBeforeUnmount(() => {
         <FsusSelect v-model="statusFilter" :options="statusFilterOptions" v-bind="{ 'aria-label': t('account.commentsStatusFilter') }"
           :disabled="locked" @change="onStatusFilterChange" />
       </div>
-      <FsusButton v-if="hasActiveFilter" class="own-comments-reset" native-type="button" variant="ghost" :disabled="locked" @click="resetFilters">{{ t('admin.readers.resetFilters') }}</FsusButton>
+      <div class="own-comments-toolbar-end">
+        <FsusButton v-if="hasActiveFilter" native-type="button" variant="ghost" :disabled="locked" @click="resetFilters">{{ t('admin.readers.resetFilters') }}</FsusButton>
+        <FsusButton v-if="props.embedded" native-type="button" variant="ghost" :loading="refreshLoading" :disabled="locked" @click="load(false, 'refresh')">{{ t('account.message141') }}</FsusButton>
+      </div>
     </div>
 
     <FsusAlert v-if="failure" :title="failure" tone="danger" :closable="false" show-icon />
@@ -496,22 +503,23 @@ onBeforeUnmount(() => {
         </FsusInlineActions>
       </template>
     </FsusDialog>
-  </main>
+  </component>
 </template>
 
 <style scoped lang="scss">
 @use '../shared-fields' as fields;
 .own-comments-page { display: grid; align-content: start; gap: var(--fsus-space-5); min-inline-size: 0; }
+.own-comments-page.is-embedded { gap: var(--fsus-space-4); }
 .own-comments-page-header { margin-block-end: 0; }
 .own-comments-toolbar { display: flex; flex-wrap: wrap; align-items: safe center; gap: var(--fsus-space-2); inline-size: 100%; min-inline-size: 0; }
 .own-comments-search-form { display: flex; flex: 1 1 20rem; max-inline-size: 32rem; gap: var(--fsus-space-2); align-items: safe center; min-inline-size: 0; }
 .own-comments-query { flex: 1 1 auto; min-inline-size: 0; }
 .own-comments-status-wrap { flex: 0 0 10.5rem; min-inline-size: 0; }
-.own-comments-reset { margin-inline-start: auto; }
+.own-comments-toolbar-end { display: inline-flex; flex-wrap: wrap; align-items: safe center; gap: var(--fsus-space-2); margin-inline-start: auto; }
 @media (max-width: 639px) {
   .own-comments-search-form { flex: 1 1 100%; max-inline-size: none; }
   .own-comments-status-wrap { flex: 1 1 100%; }
-  .own-comments-reset { margin-inline-start: 0; }
+  .own-comments-toolbar-end { margin-inline-start: 0; }
 }
 .own-comments-empty-surface { border: 1px solid var(--fsus-color-border-lighter); border-radius: var(--fsus-radius-panel, 12px); background: var(--fsus-color-surface-base); padding: var(--fsus-space-4); }
 .own-comments-empty-surface.is-signed-out { max-inline-size: 38rem; }

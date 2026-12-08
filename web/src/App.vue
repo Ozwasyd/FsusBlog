@@ -9,6 +9,7 @@ import SiteHeaderPreferences from './SiteHeaderPreferences.vue'
 import { siteLocale, t } from './siteLocale'
 const SiteAuthLayout = defineAsyncComponent(() => import('./SiteAuthLayout.vue'))
 const AccountWorkspace = defineAsyncComponent(() => import('./AccountWorkspace.vue'))
+import { adminUserRouteTabMap } from './adminWorkspaceRoutes'
 import { currentAuthorSession, currentSession, refreshSession, signOut } from './session'
 import { observeSiteRefresh, siteRenewalDelay } from './site-refresh-coordination'
 import { isSitePageSlug, sitePages } from './sitePageEntry'
@@ -124,14 +125,19 @@ function navigatePublic(event: MouseEvent) {
 const adminArea = computed(() => route.meta.adminSection !== undefined)
 const adminAuthoringArea = computed(() => route.path.startsWith('/admin/') && route.meta.adminSection === undefined && route.name !== 'missing')
 const accountArea = computed(() => route.path.startsWith('/user/') && route.name !== 'missing')
+const accountEntryTo = computed(() => currentAuthorSession.value ? '/admin/site' : '/user/identity/mfa')
 const accountLinks = computed(() => currentSession.value ? [
-  ...(currentAuthorSession.value ? [{ to: '/admin/site', label: t('nav.admin') }] : []),
   { to: '/user/identity/mfa', label: t('nav.security') },
   { to: '/user/messagebox', label: t('nav.messages') },
   { to: '/user/comments', label: t('page.own-comments') },
 ] : [])
 const authHref = computed(() => currentSession.value ? '' : '/login')
 const authLabel = computed(() => t('nav.login'))
+watch([currentAuthorSession, () => route.name], ([author, name]) => {
+  if (!author || typeof name !== 'string') return
+  const tab = adminUserRouteTabMap[name]
+  if (tab) void router.replace({ name: 'admin-identity', query: { tab } })
+}, { immediate: true })
 watch(() => route.path, () => {
   searchQuery.value = ''
   publicMenuOpen.value = false
@@ -340,8 +346,7 @@ async function leave() {
                 @click="togglePublicSearch">{{ t('nav.search') }}</FsusButton>
               <div class="public-header-desktop-actions">
                 <SiteHeaderPreferences :theme-mode="themeMode" @theme="useTheme" />
-                <RouterLink v-if="currentAuthorSession" class="site-header-text-action" to="/admin/site">{{ t('nav.admin') }}</RouterLink>
-                <RouterLink v-if="currentSession" class="site-header-text-action" to="/user/identity/mfa">{{ t('nav.security') }}</RouterLink>
+                <RouterLink v-if="currentSession" class="site-header-text-action" :to="accountEntryTo">{{ t('nav.security') }}</RouterLink>
                 <RouterLink v-if="authHref" class="site-header-text-action" :to="authHref">{{ authLabel }}</RouterLink>
               </div>
               <FsusButton ref="publicMenuButton" class="public-header-menu-trigger site-header-text-action" variant="ghost"
@@ -371,9 +376,8 @@ async function leave() {
                   <div class="public-menu-links">
                     <RouterLink v-for="item in publicNavigation" :key="item.key" :to="item.href">{{ item.label }}</RouterLink>
                   </div>
-                  <div v-if="currentAuthorSession || currentSession || authHref" class="public-menu-links public-menu-account-links">
-                    <RouterLink v-if="currentAuthorSession" to="/admin/site">{{ t('nav.admin') }}</RouterLink>
-                    <RouterLink v-if="currentSession" to="/user/identity/mfa">{{ t('nav.security') }}</RouterLink>
+                  <div v-if="currentSession || authHref" class="public-menu-links public-menu-account-links">
+                    <RouterLink v-if="currentSession" :to="accountEntryTo">{{ t('nav.security') }}</RouterLink>
                     <RouterLink v-if="authHref" :to="authHref">{{ authLabel }}</RouterLink>
                   </div>
                   <div class="public-menu-preferences"><SiteHeaderPreferences mobile :theme-mode="themeMode" @theme="useTheme" /></div>

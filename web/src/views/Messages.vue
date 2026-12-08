@@ -14,6 +14,8 @@ import { useDelayedBusy, useMediaQuery } from '../delayedBusy'
 import { createInboxTimeFormatter, inboxBubbleVariant, inboxStatusTagType, type InboxRenderedMessage } from '../inboxPresentation'
 import { credentialEpoch, currentSession, identityEpoch, recheckCredential, refreshSession } from '../session'
 
+const props = withDefaults(defineProps<{ embedded?: boolean }>(), { embedded: false })
+
 const ticketSubjectInputAttrs = { id: 'ticket-subject' } satisfies InputHTMLAttributes
 
 const filters = computed<Array<{ value: InboxFilter; label: string }>>(() => [
@@ -431,8 +433,9 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <main class="inbox-page">
-    <FsusPageHeader class="inbox-page-header" :title="t('account.message110')" :subtitle="currentSession ? t('account.inboxSummary') : undefined">
+  <component :is="props.embedded ? 'section' : 'main'" class="inbox-page" :class="{ 'is-embedded': props.embedded }"
+    :aria-label="props.embedded ? t('nav.messages') : undefined">
+    <FsusPageHeader v-if="!props.embedded" class="inbox-page-header" :title="t('account.message110')" :subtitle="currentSession ? t('account.inboxSummary') : undefined">
       <template v-if="currentSession" #actions>
         <FsusInlineActions class="inbox-header-actions">
           <FsusButton native-type="button" variant="ghost" :loading="refreshLoading" :disabled="sending" @click="reloadInbox(cursor, 'refresh')">{{ t('account.inboxRefresh') }}</FsusButton>
@@ -440,6 +443,13 @@ onBeforeUnmount(() => {
         </FsusInlineActions>
       </template>
     </FsusPageHeader>
+    <div v-else-if="currentSession" class="inbox-embedded-bar">
+      <p class="inbox-embedded-summary">{{ t('account.inboxSummary') }}</p>
+      <FsusInlineActions class="inbox-header-actions">
+        <FsusButton native-type="button" variant="ghost" :loading="refreshLoading" :disabled="sending" @click="reloadInbox(cursor, 'refresh')">{{ t('account.inboxRefresh') }}</FsusButton>
+        <FsusButton v-if="writable" native-type="button" variant="primary" :disabled="sending" @click="openCompose">{{ t('account.message115') }}</FsusButton>
+      </FsusInlineActions>
+    </div>
 
     <FsusAlert v-if="notice" :title="notice" tone="success" closable show-icon @close="notice = ''" />
 
@@ -544,13 +554,16 @@ onBeforeUnmount(() => {
         </FsusInlineActions>
       </template>
     </FsusDialog>
-  </main>
+  </component>
 </template>
 
 <style scoped lang="scss">
 @use '../shared-fields' as fields;
 .inbox-page { display: grid; align-content: start; gap: var(--fsus-space-5); min-inline-size: 0; }
+.inbox-page.is-embedded { gap: var(--fsus-space-4); }
 .inbox-page-header { margin-block-end: 0; }
+.inbox-embedded-bar { display: flex; flex-wrap: wrap; align-items: safe center; justify-content: space-between; gap: var(--fsus-space-3); min-inline-size: 0; }
+.inbox-embedded-summary { margin: 0; color: var(--fsus-color-text-muted); font-size: var(--fsus-typography-caption-md-size); line-height: 1.6; }
 .inbox-header-actions { align-items: safe center; }
 .inbox-empty-surface { max-inline-size: 38rem; border: 1px solid var(--fsus-color-border-lighter); border-radius: var(--fsus-radius-panel, 12px); background: var(--fsus-color-surface-base); padding: var(--fsus-space-5); }
 .inbox-conversation-row + .inbox-conversation-row { border-block-start: 1px solid var(--fsus-border-light); }

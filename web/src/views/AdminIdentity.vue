@@ -1,29 +1,24 @@
 <script setup lang="ts">
-import type { InputHTMLAttributes, HTMLAttributes } from 'vue'
-import { siteLocale, t, type MessageKey } from '../siteLocale'
+import type { HTMLAttributes } from 'vue'
+import { t, type MessageKey } from '../siteLocale'
 import { computed, defineAsyncComponent, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import type { ThemeMode } from '@ozwasyd/fsusui/theme'
 import AccountWorkspace from '../AccountWorkspace.vue'
 import SiteAuthLayout from '../SiteAuthLayout.vue'
 import { adminWorkspaceNavGroups, adminWorkspacePages } from '../adminWorkspaceRoutes'
-import {
-  FsusInput, FsusAlert, FsusButton, FsusDialog, FsusInlineActions, FsusKeyValueGrid, FsusKeyValueItem,
-  FsusSettingsSection, FsusSkeleton, FsusTag, FsusPageHeader,
-} from '@ozwasyd/fsusui'
+import { FsusAlert, FsusButton, FsusPageHeader, FsusSkeleton } from '@ozwasyd/fsusui'
+const AdminAccountWorkspace = defineAsyncComponent(() => import('./AdminAccountWorkspace.vue'))
 const AdminInteractionWorkspace = defineAsyncComponent(() => import('./AdminInteractionWorkspace.vue'))
 const AdminArticlesWorkspace = defineAsyncComponent(() => import('./AdminArticlesWorkspace.vue'))
 const AdminSiteWorkspace = defineAsyncComponent(() => import('./AdminSiteWorkspace.vue'))
 const AdminAnalyticsWorkspace = defineAsyncComponent(() => import('./AdminAnalyticsWorkspace.vue'))
-const AdminSessionHistory = defineAsyncComponent(() => import('./AdminSessionHistory.vue'))
 const AdminV3ShieldWorkspace = defineAsyncComponent(() => import('./AdminV3ShieldWorkspace.vue'))
 const AdminV3OpsWorkspace = defineAsyncComponent(() => import('./AdminV3OpsWorkspace.vue'))
 import { ApiError } from '../../contracts/aeds'
 import { currentAuthorSession, credentialEpoch, refreshSession, signOut } from '../session'
 import { readInitialAdminEntry } from '../workspacePreload'
 import { readAdminAuthority, type AdminAuthority, type AdminSession } from '../../contracts/admin-identity'
-import { executeAdminHandleRename, requestAdminHandleProof, validAdminHandle, type AdminHandleCommand } from '../../contracts/admin-handle'
-import { WireLimits } from '../../contracts/wire.generated'
 
 defineProps<{ themeMode?: ThemeMode }>()
 const emit = defineEmits<{ theme: [mode: ThemeMode] }>()
@@ -36,27 +31,10 @@ const authority = shallowRef<AdminAuthority | null>(null)
 const canUsePasskeys = globalThis.isSecureContext && typeof PublicKeyCredential === 'function'
 const busy = ref(false)
 const failure = ref<MessageKey | ''>('')
-const handleNotice = ref('')
-const handleDialogOpen = ref(false)
-const nextHandle = ref('')
-const nextHandleTouched = ref(false)
-const handleSubmitting = ref(false)
-const handleFailure = ref<MessageKey | ''>('')
-const handleRetryCommand = shallowRef<AdminHandleCommand | null>(null)
 const sessionAuthority = shallowRef(new AbortController())
 const sessionEpoch = ref(0)
 let expiryTimer: ReturnType<typeof setTimeout> | undefined
 let revalidateRequest: AbortController | undefined
-let handleRequest: AbortController | undefined
-
-const trimmedNextHandle = computed(() => nextHandle.value.trim())
-const nextHandleValid = computed(() => validAdminHandle(trimmedNextHandle.value))
-const nextHandleChanged = computed(() =>
-  authority.value?.status === 'active' && trimmedNextHandle.value !== authority.value.session.handle)
-const nextHandleInvalid = computed(() =>
-  nextHandleTouched.value && trimmedNextHandle.value.length > 0 && (!nextHandleValid.value || !nextHandleChanged.value))
-const canSubmitHandle = computed(() =>
-  !handleSubmitting.value && nextHandleValid.value && nextHandleChanged.value)
 
 function sameAdminAuthority(a: AdminAuthority | null, b: AdminAuthority | null): boolean {
   if (a === b) return true
@@ -85,8 +63,6 @@ function scheduleExpiry(session: AdminSession) {
 }
 
 function resetSessionScope() {
-  closeHandleRename(true)
-  handleNotice.value = ''
   sessionAuthority.value.abort()
   sessionAuthority.value = new AbortController()
   sessionEpoch.value++
@@ -227,89 +203,9 @@ function handleSessionLoss(error: unknown): boolean {
   return true
 }
 
-function resetHandleForm(handle = '', open = false) {
-  handleDialogOpen.value = open
-  nextHandle.value = handle
-  nextHandleTouched.value = false
-  handleFailure.value = ''
-  handleRetryCommand.value = null
-}
-
-function openHandleRename() {
-  if (authority.value?.status !== 'active' || busy.value || handleSubmitting.value) return
-  handleNotice.value = ''
-  resetHandleForm(authority.value.session.handle, true)
-}
-
-function closeHandleRename(force = false) {
-  if (handleSubmitting.value && !force) return
-  handleRequest?.abort()
-  handleRequest = undefined
-  resetHandleForm()
-  handleSubmitting.value = false
-}
-
-function onHandleInput() {
-  handleFailure.value = ''
-  handleRetryCommand.value = null
-}
-
-async function submitHandleRename() {
-  if (authority.value?.status !== 'active' || handleSubmitting.value || sessionAuthority.value.signal.aborted) return
-  const activeSession = authority.value.session
-  nextHandleTouched.value = true
-  const candidate = trimmedNextHandle.value
-  if (!validAdminHandle(candidate) || candidate === activeSession.handle) return
-
-  const pending = handleRetryCommand.value
-  const command: AdminHandleCommand = pending ?? {
-    expectedHandle: activeSession.handle,
-    newHandle: candidate,
-    idempotencyKey: crypto.randomUUID(),
-  }
-
-  handleRequest?.abort()
-  const current = handleRequest = new AbortController()
-  const signal = AbortSignal.any([current.signal, sessionAuthority.value.signal, lifetime.signal])
-  handleSubmitting.value = true
-  handleFailure.value = ''
-  let submitted = Boolean(pending)
-  try {
-    const proof = pending ? undefined : await requestAdminHandleProof(command, signal)
-    signal.throwIfAborted()
-    submitted = true
-    const receipt = await executeAdminHandleRename(activeSession, command, proof, signal)
-    if (signal.aborted) return
-    if (authority.value?.status === 'active' && authority.value.session.permissionSession === activeSession.permissionSession) {
-      authority.value = { status: 'active', session: { ...authority.value.session, handle: receipt.handle } }
-    }
-    closeHandleRename(true)
-    handleNotice.value = receipt.handle
-    void refreshSession(lifetime.signal, false).catch(() => {})
-  } catch (cause) {
-    if (signal.aborted) return
-    if (cause instanceof ApiError && cause.status === 401) {
-      closeHandleRename(true)
-      handleSessionLoss(cause)
-    } else if (cause instanceof ApiError && cause.status === 409) {
-      handleRetryCommand.value = null
-      handleFailure.value = 'admin.renameHandleConflict'
-      void revalidateOnVisible()
-    } else if (cause instanceof ApiError && cause.status === 428) {
-      handleRetryCommand.value = null
-      handleFailure.value = 'admin.renameHandleProofRequired'
-    } else if (submitted && (!(cause instanceof ApiError) || cause.status >= 500)) {
-      handleRetryCommand.value = command
-      handleFailure.value = 'admin.renameHandleUnconfirmed'
-    } else if (cause instanceof DOMException && cause.name === 'NotAllowedError') {
-      handleFailure.value = 'admin.renameHandleCanceled'
-    } else {
-      handleFailure.value = 'admin.renameHandleFailed'
-    }
-  } finally {
-    if (handleRequest === current) handleRequest = undefined
-    handleSubmitting.value = false
-  }
+function updateSessionHandle(handle: string) {
+  if (authority.value?.status !== 'active') return
+  authority.value = { status: 'active', session: { ...authority.value.session, handle } }
 }
 
 function logOut() {
@@ -321,10 +217,6 @@ function logOut() {
     await router.replace({ name: 'home' })
   }, 'admin.logoutUnconfirmed')
 }
-
-const nativeInputAttrs = {
-  handle: { id: 'admin-handle-rename-input' },
-} satisfies Record<string, InputHTMLAttributes>
 </script>
 
 <template>
@@ -337,55 +229,10 @@ const nativeInputAttrs = {
       <FsusPageHeader :title="t(section.label)" :subtitle="section.section === 'identity' ? t('admin.accountSummary') : undefined" v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes" />
       <FsusAlert v-if="failure" :title="t(failure)" tone="danger" :closable="false" show-icon />
       <div class="admin-sections">
-        <FsusSettingsSection
-          v-if="section.section === 'identity'"
-          :title="t('admin.session')"
-          :description="t('admin.sessionSummary')"
-          v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes"
-        >
-          <template #actions>
-            <FsusInlineActions class="admin-session-actions" v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes">
-              <FsusTag size="sm" tone="success">{{ t('admin.sessionActive') }}</FsusTag>
-              <FsusButton variant="ghost" :disabled="busy" @click="router.push('/user/identity/mfa')">{{ t('admin.accountSecurityLink') }}</FsusButton>
-              <FsusButton v-if="canUsePasskeys" variant="ghost" :disabled="busy" @click="openHandleRename">{{ t('admin.renameHandle') }}</FsusButton>
-            </FsusInlineActions>
-          </template>
-          <FsusAlert v-if="handleNotice" :title="t('admin.renameHandleSuccess', { handle: handleNotice })" tone="success" :closable="false" show-icon />
-          <FsusKeyValueGrid v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes">
-            <FsusKeyValueItem :label="t('admin.handle')"><code>{{ authority.session.handle }}</code></FsusKeyValueItem>
-            <FsusKeyValueItem :label="t('admin.sessionGeneration')"><code>{{ authority.session.generation.toString() }}</code></FsusKeyValueItem>
-            <FsusKeyValueItem :label="t('admin.expires')">
-              <time :datetime="new Date(authority.session.expiresAt).toISOString()">{{ new Date(authority.session.expiresAt).toLocaleString(siteLocale) }}</time>
-            </FsusKeyValueItem>
-          </FsusKeyValueGrid>
-        </FsusSettingsSection>
-        <FsusDialog v-if="section.section === 'identity'" :open="handleDialogOpen" :title="t('admin.renameHandleDialogTitle')"
-          width="min(30rem, calc(100vw - 2rem))" :close-on-escape="!handleSubmitting" :close-on-click-backdrop="!handleSubmitting"
-          :show-close="!handleSubmitting" @update:open="open => { if (!open) closeHandleRename() }">
-          <form id="admin-handle-rename-form" class="admin-handle-dialog-body" @submit.prevent="submitHandleRename">
-            <FsusAlert v-if="handleFailure" :title="t(handleFailure)" tone="danger" :closable="false" show-icon />
-            <p class="admin-handle-desc">{{ t('admin.renameHandlePasskeyNote') }}</p>
-            <div class="admin-handle-field">
-              <label for="admin-handle-rename-input">{{ t('admin.renameHandleLabel') }}</label>
-              <FsusInput :model-value="nextHandle" @update:model-value="value => nextHandle = String(value)" :disabled="handleSubmitting" :placeholder="authority.session.handle"
-                v-bind="{ ...nativeInputAttrs.handle, ...({ maxlength: WireLimits.AdminHandleBytes, autocorrect: 'off', autocapitalize: 'none', spellcheck: 'false', 'aria-describedby': 'admin-handle-rename-hint', 'aria-invalid': nextHandleInvalid ? 'true' : undefined }) }"
-                @input="onHandleInput" @blur="nextHandleTouched = true" />
-              <p id="admin-handle-rename-hint" :class="nextHandleInvalid ? 'admin-handle-validation' : 'admin-handle-hint'">
-                {{ t(nextHandleInvalid && !nextHandleValid ? 'admin.renameHandleInvalid' : 'admin.renameHandleHint') }}
-              </p>
-            </div>
-          </form>
-          <template #footer>
-            <FsusInlineActions v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes">
-              <FsusButton :disabled="handleSubmitting" @click="closeHandleRename()">{{ t('nav.cancel') }}</FsusButton>
-              <FsusButton native-type="submit" variant="primary" v-bind="{ form: 'admin-handle-rename-form' }" :loading="handleSubmitting" :disabled="!canSubmitHandle">
-                {{ t(handleRetryCommand ? 'admin.renameHandleRetry' : 'admin.renameHandleConfirm') }}
-              </FsusButton>
-            </FsusInlineActions>
-          </template>
-        </FsusDialog>
-        <AdminSessionHistory v-if="section.section === 'identity'" :key="sessionEpoch" :session="authority.session"
-          :session-signal="sessionAuthority.signal" @session-lost="handleSessionLoss" />
+        <AdminAccountWorkspace v-if="section.section === 'identity'" :key="sessionEpoch"
+          :session="authority.session" :session-signal="sessionAuthority.signal"
+          :can-use-passkeys="canUsePasskeys" :busy="busy"
+          @session-lost="handleSessionLoss" @handle-updated="updateSessionHandle" @revalidate="revalidateOnVisible" />
         <AdminInteractionWorkspace v-if="section.section === 'interaction'" :key="sessionEpoch" :session="authority.session"
           :session-signal="sessionAuthority.signal" :show-risk-controls="adminUsesHttps" @session-lost="handleSessionLoss" />
         <AdminV3ShieldWorkspace v-if="section.section === 'shield'" :key="sessionEpoch"
@@ -420,19 +267,10 @@ const nativeInputAttrs = {
 </template>
 
 <style scoped lang="scss">
-@use '../admin-surface' as surface;
-
 .admin-workspace { display: grid; gap: var(--fsus-space-4); min-inline-size: 0; }
 .admin-sections { display: grid; gap: var(--fsus-space-5); min-inline-size: 0; }
 .admin-status-skeleton { display: grid; gap: var(--fsus-space-3); justify-items: stretch; }
 .admin-status-text { margin: 0; color: var(--fsus-color-text-quiet); font-size: var(--fsus-typography-body-md-size); }
 .admin-login-surface { display: grid; gap: var(--fsus-space-5); }
 .admin-login-actions { display: flex; flex-wrap: wrap; gap: var(--fsus-space-2); align-items: center; }
-.admin-session-actions { align-items: center; }
-.admin-handle-dialog-body { display: grid; gap: var(--fsus-space-3); }
-.admin-handle-desc { margin: 0; color: var(--fsus-color-text-quiet); font-size: var(--fsus-typography-caption-md-size); line-height: 1.55; }
-.admin-handle-field { @include surface.field-stack; }
-.admin-handle-field label { @include surface.field-label; }
-.admin-handle-hint { @include surface.field-hint; }
-.admin-handle-validation { @include surface.field-error; }
 </style>
