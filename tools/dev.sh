@@ -303,26 +303,61 @@ psql_base=(psql -X -q --no-password -h 127.0.0.1 -p "$pg_port" -U postgres -v ON
 psql_db=("${psql_base[@]}" -d "$db_name")
 
 db_exists=$("${psql_base[@]}" -At -d postgres -c "SELECT 1 FROM pg_database WHERE datname = '$db_name'")
+reused_dev_data=0
 if [[ "$db_exists" != "1" ]]; then
   createdb -h 127.0.0.1 -p "$pg_port" -U postgres -T template0 "$db_name"
   printf '[dev] Applying FsusBlogV3 schema (01..05) via fsusblog-cli...\n'
   "$cli_bin" plan "$dev_root/plan.json"
   "$cli_bin" apply "$dev_root/plan.json" >/dev/null
+else
+  reused_dev_data=1
 fi
 
-"$cli_bin" verify >/dev/null
+if ! "$cli_bin" verify >/dev/null 2>&1; then
+  printf '[dev] Existing .dev-data/ database failed schema verification (schema likely changed).\n' >&2
+  printf '[dev] Your local data was NOT modified. Run '\''./tools/dev.sh --reset --seed'\'' to rebuild a fresh dev database.\n' >&2
+  exit 1
+fi
 
 admin_bootstrap_key=""
+admin_passkey_enrolled=0
 reader_login_ticket=""
+reader_passkey_enrolled=0
 dev_admin_cookie=""
 
 db_empty() {
   [[ "$("${psql_db[@]}" -Atc "SELECT count(*) FROM $1")" == "0" ]]
 }
 
+user_has_passkey() {
+  ! db_empty "public.passkey_credential c JOIN public.blog_user u ON u.id = c.user_id WHERE u.name = '$1'"
+}
+
 ensure_dev_admin() {
   if db_empty "public.blog_user WHERE name = 'dev-admin' AND role = 'admin'"; then
     admin_bootstrap_key=$("$cli_bin" admin-identity bootstrap dev-admin | json_field bootstrapToken)
+  elif user_has_passkey "dev-admin"; then
+    admin_passkey_enrolled=1
+  elif (( ! dev_admin_session )); then
+    # dev-admin exists without any enrolled Passkey yet; refresh its 10m bootstrap token non-destructively.
+    admin_bootstrap_key=$("$cli_bin" admin-identity bootstrap dev-admin | json_field bootstrapToken)
+  fi
+}
+
+refresh_existing_dev_identities() {
+  if ! db_empty "public.blog_user WHERE name = 'dev-admin' AND role = 'admin'"; then
+    if user_has_passkey "dev-admin"; then
+      admin_passkey_enrolled=1
+    elif (( ! dev_admin_session )) && [[ -z "$admin_bootstrap_key" ]]; then
+      admin_bootstrap_key=$("$cli_bin" admin-identity bootstrap dev-admin | json_field bootstrapToken)
+    fi
+  fi
+  if ! db_empty "public.blog_user WHERE name = 'dev-reader'"; then
+    if user_has_passkey "dev-reader"; then
+      reader_passkey_enrolled=1
+    elif [[ -z "$reader_login_ticket" ]]; then
+      reader_login_ticket=$("$cli_bin" ticket dev-reader | json_field ticket)
+    fi
   fi
 }
 
@@ -360,6 +395,8 @@ PY
   if db_empty "public.blog_user WHERE name = 'dev-reader'"; then
     reader_login_ticket=$("$cli_bin" operator --reader dev-reader | json_field ticket)
     "$cli_bin" comment handle dev-reader "Dev Reader" >/dev/null
+  elif user_has_passkey "dev-reader"; then
+    reader_passkey_enrolled=1
   else
     reader_login_ticket=$("$cli_bin" ticket dev-reader | json_field ticket)
   fi
@@ -794,6 +831,9 @@ SQL
   printf '%s\n' "$dev_admin_cookie" | write_secret "$dev_root/dev-admin-session.txt"
 fi
 
+# When reusing persisted .dev-data/ without --seed, still surface Passkey status or refresh un-enrolled tickets.
+refresh_existing_dev_identities
+
 # Export persisted runtime configuration and optional seeded capabilities so restarts reuse them automatically.
 export FSUSBLOG_DATA_DIR="$site_data"
 export FSUSBLOG_SITE_PAGES="$site_pages_dir"
@@ -830,7 +870,9 @@ if (( db_only )); then
     fi
   done
   [[ -n "$admin_bootstrap_key" ]] && printf '  Admin bootstrap key (dev-admin, 10m): %s\n' "$admin_bootstrap_key"
+  (( admin_passkey_enrolled )) && [[ -z "$dev_admin_cookie" ]] && printf '  Admin identity    : dev-admin (Passkey enrolled — sign in directly at /login)\n'
   [[ -n "$reader_login_ticket" ]] && printf '  Reader login ticket (dev-reader, 15m): %s\n' "$reader_login_ticket"
+  (( reader_passkey_enrolled )) && printf '  Reader identity   : dev-reader (Passkey enrolled — sign in directly at /login)\n'
   [[ -n "$dev_admin_cookie" ]] && printf '  Dev admin cookie (fsus-v2-session on localhost:%s): %s\n' "$web_port" "$dev_admin_cookie"
   printf '\nPress Ctrl+C to stop PostgreSQL (data persists in .dev-data/).\n'
   if (( started_pg )); then
@@ -893,13 +935,23 @@ printf ' Admin console     : http://localhost:%s/admin/site\n' "$web_port"
 printf ' Traffic analytics : http://localhost:%s/admin/analytics\n' "$web_port"
 printf ' Backend API       : http://127.0.0.1:%s\n' "$api_port"
 printf ' PostgreSQL 18     : %s\n' "$FSUSBLOG_DB"
+if (( reused_dev_data )); then
+  printf ' Local data state  : .dev-data/ preserved (existing articles, settings & Passkeys kept)\n'
+else
+  printf ' Local data state  : .dev-data/ initialized fresh\n'
+fi
 printf ' AEDS console debug: __fsusDebug.aeds(true)  (in browser DevTools)\n'
 if [[ -n "$admin_bootstrap_key" && -z "$dev_admin_cookie" ]]; then
   printf '%s\n' '------------------------------------------------------------------------'
   printf ' Admin bootstrap key (dev-admin, 10m): %s\n' "$admin_bootstrap_key"
+elif (( admin_passkey_enrolled )) && [[ -z "$dev_admin_cookie" ]]; then
+  printf '%s\n' '------------------------------------------------------------------------'
+  printf ' Admin identity    : dev-admin (Passkey enrolled — sign in directly at /login)\n'
 fi
 if [[ -n "$reader_login_ticket" ]]; then
   printf ' Reader login ticket (dev-reader, 15m): %s\n' "$reader_login_ticket"
+elif (( reader_passkey_enrolled )); then
+  printf ' Reader identity   : dev-reader (Passkey enrolled — sign in directly at /login)\n'
 fi
 if [[ -n "$dev_admin_cookie" ]]; then
   printf '%s\n' '------------------------------------------------------------------------'

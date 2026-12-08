@@ -53,6 +53,7 @@ For interactive local exploration or frontend/backend development, `tools/dev.sh
 ```
 
 - Unified single-origin entry: `http://localhost:5173/` (public site), `http://localhost:5173/login` (unified Passkey sign-in for readers and administrators), and `http://localhost:5173/admin/site` (admin console).
+- Persistent local data by default: re-running `./tools/dev.sh --seed` (or `./tools/dev.sh`) without `--reset` preserves `.dev-data/` (articles, settings, traffic, and enrolled Passkeys) and automatically refreshes the 10-minute `dev-admin` bootstrap key only if no Passkey has been enrolled yet. Use `--reset` only after schema changes or when you explicitly want a clean slate.
 - In browser DevTools during `vite dev`, run `__fsusDebug.aeds(true)` to inspect live AEDS v2 binary frames and `X-Fsus-*` headers (stripped from production builds).
 
 ### 2. Build & Run Native Tests
