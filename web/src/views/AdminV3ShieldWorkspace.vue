@@ -4,7 +4,7 @@ import { computed, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import {
   FsusAlert, FsusButton, FsusCopyableDetail, FsusEmptyState, FsusInlineActions, FsusInput,
   FsusKeyValueGrid, FsusKeyValueItem, FsusResourceList, FsusResourceListItem,
-  FsusSettingsSection, FsusSkeleton, FsusStatusSummary, FsusSwitch, FsusTabPane, FsusTabs, FsusTag,
+  FsusSelect, FsusSettingsSection, FsusSkeleton, FsusSlider, FsusStatusSummary, FsusSwitch, FsusTabPane, FsusTabs, FsusTag,
 } from '@ozwasyd/fsusui'
 import {
   solveV3PowSha256, solveV3PowSha384, v3SecurityApi,
@@ -441,6 +441,24 @@ function formatUtc(iso: string): string {
   return Number.isFinite(parsed) ? getMediumShortDateTimeFormatter(siteLocale.value).format(parsed) : iso
 }
 
+const ruleActionOptions = [
+  { value: 'block', label: 'block' },
+  { value: 'challenge', label: 'challenge' },
+  { value: 'log', label: 'log' },
+  { value: 'allow', label: 'allow' },
+]
+const providerOptions = challengeProviders.map(p => ({ value: p, label: p }))
+const auditStreamOptions = [
+  { value: '', label: 'all' },
+  { value: 'admin', label: 'admin' },
+  { value: 'security', label: 'security' },
+]
+
+function onAuditStreamChange(value: unknown) {
+  auditStream.value = String(value ?? '')
+  void refreshAudit()
+}
+
 watch(activeTab, tab => { void loadTab(String(tab)) })
 onMounted(() => { void loadTab(String(activeTab.value)) })
 </script>
@@ -453,14 +471,14 @@ onMounted(() => { void loadTab(String(activeTab.value)) })
     <FsusTabs v-model="activeTab" class="v3-tabs">
       <FsusTabPane name="waf" :label="t('admin.v3.shield.wafTab')">
         <div class="v3-stack">
-          <FsusSettingsSection v-bind="({ 'data-fsus-density': 'compact', 'aria-labelledby': 'v3-waf-overview-heading' }) as HTMLAttributes">
-            <header class="v3-section-header">
-              <div>
-                <h2 id="v3-waf-overview-heading">{{ t('admin.v3.shield.overviewTitle') }}</h2>
-                <p>{{ t('admin.v3.shield.overviewDesc') }}</p>
-              </div>
+          <FsusSettingsSection
+            :title="t('admin.v3.shield.overviewTitle')"
+            :description="t('admin.v3.shield.overviewDesc')"
+            v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes"
+          >
+            <template #actions>
               <FsusButton variant="ghost" :loading="loading" @click="refreshCurrentTab">{{ t('admin.v3.refresh') }}</FsusButton>
-            </header>
+            </template>
             <FsusSkeleton v-if="loading && !overview" :rows="3" animated />
             <template v-else-if="overview">
               <FsusStatusSummary
@@ -484,8 +502,7 @@ onMounted(() => { void loadTab(String(activeTab.value)) })
             </template>
           </FsusSettingsSection>
 
-          <FsusSettingsSection v-bind="({ 'data-fsus-density': 'compact', 'aria-labelledby': 'v3-waf-opts-heading' }) as HTMLAttributes">
-            <h2 id="v3-waf-opts-heading" class="v3-subheading">{{ t('admin.v3.shield.optionsTitle') }}</h2>
+          <FsusSettingsSection :title="t('admin.v3.shield.optionsTitle')" v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes">
             <form class="v3-form" @submit.prevent="saveWafOptions">
               <div class="v3-switch-grid">
                 <label class="v3-switch-row">
@@ -532,8 +549,7 @@ onMounted(() => { void loadTab(String(activeTab.value)) })
             </form>
           </FsusSettingsSection>
 
-          <FsusSettingsSection v-bind="({ 'data-fsus-density': 'compact', 'aria-labelledby': 'v3-waf-rules-heading' }) as HTMLAttributes">
-            <h2 id="v3-waf-rules-heading" class="v3-subheading">{{ t('admin.v3.shield.rulesTitle') }}</h2>
+          <FsusSettingsSection :title="t('admin.v3.shield.rulesTitle')" v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes">
             <form class="v3-form" @submit.prevent="createWafRule">
               <div class="v3-field-grid">
                 <div class="v3-field">
@@ -546,12 +562,12 @@ onMounted(() => { void loadTab(String(activeTab.value)) })
                 </div>
                 <div class="v3-field">
                   <label for="v3-rule-action">{{ t('admin.v3.shield.ruleAction') }}</label>
-                  <select id="v3-rule-action" v-model="newRule.action" class="v3-select">
-                    <option value="block">block</option>
-                    <option value="challenge">challenge</option>
-                    <option value="log">log</option>
-                    <option value="allow">allow</option>
-                  </select>
+                  <FsusSelect
+                    :model-value="newRule.action"
+                    :options="ruleActionOptions"
+                    v-bind="({ id: 'v3-rule-action', 'aria-label': t('admin.v3.shield.ruleAction') }) as HTMLAttributes"
+                    @update:model-value="v => newRule.action = String(v || 'block')"
+                  />
                 </div>
                 <div class="v3-field">
                   <label for="v3-rule-path">{{ t('admin.v3.shield.rulePathPrefix') }}</label>
@@ -587,8 +603,7 @@ onMounted(() => { void loadTab(String(activeTab.value)) })
             <FsusEmptyState v-else :title="t('admin.v3.empty')" />
           </FsusSettingsSection>
 
-          <FsusSettingsSection v-bind="({ 'data-fsus-density': 'compact', 'aria-labelledby': 'v3-waf-ip-heading' }) as HTMLAttributes">
-            <h2 id="v3-waf-ip-heading" class="v3-subheading">{{ t('admin.v3.shield.ipListsTitle') }}</h2>
+          <FsusSettingsSection :title="t('admin.v3.shield.ipListsTitle')" v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes">
             <div class="v3-field-grid">
               <div class="v3-field">
                 <label for="v3-ip-cidr">{{ t('admin.v3.shield.cidr') }}</label>
@@ -629,8 +644,7 @@ onMounted(() => { void loadTab(String(activeTab.value)) })
             </div>
           </FsusSettingsSection>
 
-          <FsusSettingsSection v-bind="({ 'data-fsus-density': 'compact', 'aria-labelledby': 'v3-waf-sim-heading' }) as HTMLAttributes">
-            <h2 id="v3-waf-sim-heading" class="v3-subheading">{{ t('admin.v3.shield.simTitle') }}</h2>
+          <FsusSettingsSection :title="t('admin.v3.shield.simTitle')" v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes">
             <form class="v3-form" @submit.prevent="runSimulation">
               <div class="v3-field-grid">
                 <div class="v3-field">
@@ -677,20 +691,21 @@ onMounted(() => { void loadTab(String(activeTab.value)) })
       </FsusTabPane>
 
       <FsusTabPane name="challenge" :label="t('admin.v3.shield.challengeTab')">
-        <FsusSettingsSection v-bind="({ 'data-fsus-density': 'compact', 'aria-labelledby': 'v3-challenge-heading' }) as HTMLAttributes">
-          <header class="v3-section-header">
-            <div>
-              <h2 id="v3-challenge-heading">{{ t('admin.v3.shield.challengeTitle') }}</h2>
-              <p>{{ t('admin.v3.shield.challengeDesc') }}</p>
-            </div>
-          </header>
+        <FsusSettingsSection
+          :title="t('admin.v3.shield.challengeTitle')"
+          :description="t('admin.v3.shield.challengeDesc')"
+          v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes"
+        >
           <form class="v3-form" @submit.prevent="issueChallenge">
             <div class="v3-field-grid">
               <div class="v3-field">
                 <label for="v3-chal-provider">{{ t('admin.v3.shield.provider') }}</label>
-                <select id="v3-chal-provider" v-model="selectedProvider" class="v3-select">
-                  <option v-for="p in challengeProviders" :key="p" :value="p">{{ p }}</option>
-                </select>
+                <FsusSelect
+                  :model-value="selectedProvider"
+                  :options="providerOptions"
+                  v-bind="({ id: 'v3-chal-provider', 'aria-label': t('admin.v3.shield.provider') }) as HTMLAttributes"
+                  @update:model-value="v => { if (challengeProviders.includes(v as V3ChallengeProvider)) selectedProvider = v as V3ChallengeProvider }"
+                />
               </div>
               <div class="v3-field">
                 <label for="v3-chal-scope">{{ t('admin.v3.shield.scope') }}</label>
@@ -770,17 +785,18 @@ onMounted(() => { void loadTab(String(activeTab.value)) })
             </div>
 
             <div v-else-if="currentChallenge.provider === 'perception_micro_interaction_v2'" class="v3-form">
-              <label for="v3-chal-slider">
-                Target offset: {{ currentChallenge.targetOffsetPx }}px (±{{ currentChallenge.tolerancePx ?? 12 }}px) · Current: {{ sliderOffset }}px
-              </label>
-              <input
-                id="v3-chal-slider"
-                v-model.number="sliderOffset"
-                type="range"
-                min="0"
-                :max="currentChallenge.trackWidth ?? 280"
-                class="v3-range"
-              >
+              <div class="v3-field v3-slider-field">
+                <span class="v3-slider-label">
+                  Target offset: {{ currentChallenge.targetOffsetPx }}px (±{{ currentChallenge.tolerancePx ?? 12 }}px) · Current: {{ sliderOffset }}px
+                </span>
+                <FsusSlider
+                  :model-value="sliderOffset"
+                  :min="0"
+                  :max="currentChallenge.trackWidth ?? 280"
+                  :aria-label="'Target offset'"
+                  @update:model-value="v => sliderOffset = typeof v === 'number' ? v : 0"
+                />
+              </div>
               <FsusInlineActions v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes">
                 <FsusButton native-type="button" variant="primary" :loading="actionBusy" @click="verifyActiveChallenge">
                   {{ t('admin.v3.shield.verifyChallenge') }}
@@ -827,12 +843,12 @@ onMounted(() => { void loadTab(String(activeTab.value)) })
       </FsusTabPane>
 
       <FsusTabPane name="audit" :label="t('admin.v3.shield.auditTab')">
-        <FsusSettingsSection v-bind="({ 'data-fsus-density': 'compact', 'aria-labelledby': 'v3-audit-heading' }) as HTMLAttributes">
-          <header class="v3-section-header">
-            <div>
-              <h2 id="v3-audit-heading">{{ t('admin.v3.shield.auditTitle') }}</h2>
-              <p>{{ t('admin.v3.shield.auditDesc') }}</p>
-            </div>
+        <FsusSettingsSection
+          :title="t('admin.v3.shield.auditTitle')"
+          :description="t('admin.v3.shield.auditDesc')"
+          v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes"
+        >
+          <template #actions>
             <FsusInlineActions v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes">
               <FsusButton native-type="button" variant="ghost" :loading="actionBusy" @click="refreshAudit">{{ t('admin.v3.refresh') }}</FsusButton>
               <FsusButton native-type="button" :disabled="actionBusy || !auditSummary?.latestSeq" @click="verifyAuditChain">
@@ -842,7 +858,7 @@ onMounted(() => { void loadTab(String(activeTab.value)) })
                 {{ t('admin.v3.shield.createCheckpoint') }}
               </FsusButton>
             </FsusInlineActions>
-          </header>
+          </template>
 
           <FsusKeyValueGrid v-if="auditSummary" v-bind="({ 'data-fsus-density': 'compact' }) as HTMLAttributes">
             <FsusKeyValueItem label="Total Entries" :value="String(auditSummary.totalEntries)" />
@@ -861,11 +877,12 @@ onMounted(() => { void loadTab(String(activeTab.value)) })
 
           <div class="v3-field v3-narrow">
             <label for="v3-audit-stream">{{ t('admin.v3.shield.streamFilter') }}</label>
-            <select id="v3-audit-stream" v-model="auditStream" class="v3-select" @change="refreshAudit">
-              <option value="">all</option>
-              <option value="admin">admin</option>
-              <option value="security">security</option>
-            </select>
+            <FsusSelect
+              :model-value="auditStream"
+              :options="auditStreamOptions"
+              v-bind="({ id: 'v3-audit-stream', 'aria-label': t('admin.v3.shield.streamFilter') }) as HTMLAttributes"
+              @update:model-value="onAuditStreamChange"
+            />
           </div>
 
           <FsusResourceList v-if="auditEntries.length">
@@ -891,34 +908,14 @@ onMounted(() => { void loadTab(String(activeTab.value)) })
   </div>
 </template>
 
-<style scoped>
-.v3-shield-workspace, .v3-stack, .v3-form { display: grid; gap: var(--fsus-space-4); min-width: 0; }
-.v3-tabs { min-width: 0; }
-.v3-section-header { display: flex; flex-wrap: wrap; align-items: flex-start; justify-content: space-between; gap: var(--fsus-space-3); }
-.v3-section-header h2, .v3-subheading { margin: 0; font-size: var(--fsus-typography-heading-sm-size); }
-.v3-section-header p, .v3-hint { margin: var(--fsus-space-1) 0 0; color: var(--fsus-color-text-quiet); font-size: var(--fsus-typography-caption-md-size); }
-.v3-mini-heading { margin: 0 0 var(--fsus-space-2); font-size: var(--fsus-typography-body-md-size); font-weight: 600; }
-.v3-switch-grid { display: grid; gap: var(--fsus-space-3); grid-template-columns: repeat(auto-fit, minmax(min(100%, 15rem), 1fr)); }
-.v3-switch-row { display: flex; align-items: center; justify-content: space-between; gap: var(--fsus-space-2); font-size: var(--fsus-typography-body-md-size); }
-.v3-field-grid { display: grid; gap: var(--fsus-space-3); grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr)); }
-.v3-two-col { display: grid; gap: var(--fsus-space-4); grid-template-columns: repeat(auto-fit, minmax(min(100%, 18rem), 1fr)); }
-.v3-field { display: grid; gap: var(--fsus-space-1); min-width: 0; }
-.v3-field label { font-size: var(--fsus-typography-caption-md-size); font-weight: 500; color: var(--fsus-color-text-primary); }
-.v3-narrow { max-width: 16rem; }
-.v3-select {
-  min-block-size: 2.25rem;
-  padding: 0.375rem 0.625rem;
-  border: 1px solid var(--fsus-border);
-  border-radius: var(--fsus-radius-control);
-  background: var(--fsus-color-surface-base);
-  color: var(--fsus-color-text-primary);
-  font: inherit;
-}
-.v3-row { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: var(--fsus-space-2); width: 100%; }
-.v3-row-main { display: grid; gap: var(--fsus-space-1); min-width: 0; }
-.v3-meta { display: flex; flex-wrap: wrap; align-items: center; gap: var(--fsus-space-2); color: var(--fsus-color-text-quiet); font-size: var(--fsus-typography-caption-md-size); }
-.v3-meta code { word-break: break-all; }
-.v3-challenge-box { display: grid; gap: var(--fsus-space-4); padding-block-start: var(--fsus-space-4); border-block-start: 1px solid var(--fsus-border); }
-.v3-challenge-img { display: block; max-width: 100%; height: auto; border: 1px solid var(--fsus-border); border-radius: var(--fsus-radius-control); cursor: crosshair; }
-.v3-range { width: min(100%, 20rem); accent-color: var(--fsus-scholarly-blue); }
+<style scoped lang="scss">
+@use '../admin-surface' as surface;
+
+.v3-shield-workspace { display: grid; gap: var(--fsus-space-4); min-inline-size: 0; }
+@include surface.v3-workspace-primitives;
+.v3-narrow { max-inline-size: 16rem; }
+.v3-slider-field { max-inline-size: 20rem; }
+.v3-slider-label { @include surface.field-label; }
+.v3-challenge-box { display: grid; gap: var(--fsus-space-4); padding-block-start: var(--fsus-space-4); border-block-start: 1px solid var(--fsus-color-border-lighter); }
+.v3-challenge-img { display: block; max-inline-size: 100%; block-size: auto; border: 1px solid var(--fsus-color-border-lighter); border-radius: var(--fsus-radius-control); cursor: crosshair; }
 </style>
