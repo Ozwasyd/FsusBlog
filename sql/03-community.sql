@@ -202,7 +202,7 @@ CREATE TABLE public.admin_comment_claim (
     expires_at timestamptz NOT NULL,
     state smallint NOT NULL CHECK (state BETWEEN 1 AND 3),
     PRIMARY KEY (article_id, comment_id),
-    FOREIGN KEY (article_id, comment_id) REFERENCES public.comment_submit_command (article_id, comment_id)
+    FOREIGN KEY (article_id, comment_id) REFERENCES public.comment (article_id, id)
 );
 
 CREATE TABLE public.admin_comment_moderation (
@@ -215,7 +215,7 @@ CREATE TABLE public.admin_comment_moderation (
     reason text NOT NULL CHECK (octet_length(reason) BETWEEN 1 AND 1024),
     happened_at timestamptz NOT NULL,
     comment_version bigint NOT NULL CHECK (comment_version > 0),
-    FOREIGN KEY (article_id, comment_id) REFERENCES public.comment_submit_command (article_id, comment_id)
+    FOREIGN KEY (article_id, comment_id) REFERENCES public.comment (article_id, id)
 );
 CREATE INDEX comment_appeal_adverse ON public.admin_comment_moderation (article_id, comment_id, id);
 
