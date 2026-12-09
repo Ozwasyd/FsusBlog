@@ -97,7 +97,6 @@ const policies = ['about', 'privacy', 'guidelines', 'copyright'] as const
               <a class="public-comment-sign-in-link" href="/login" v-bind="{ 'data-reader-text': 'comment.signInAction' }">{{ text('comment.signInAction') }}</a>
             </p>
             <button type="button" class="comment-action public-comment-btn" hidden v-bind="{ 'data-comment-write': '', 'data-reader-text': 'comment.leave' }">{{ text('comment.leave') }}</button>
-            <button type="button" class="comment-action public-comment-btn" hidden v-bind="{ 'data-comment-anonymous': '', 'data-reader-text': 'comment.anon.open' }">{{ text('comment.anon.open') }}</button>
             <p class="comment-editor-loading" role="status" aria-atomic="true" v-bind="{ 'data-comment-editor-loading': '' }"></p>
             <p class="comment-status" role="alert" hidden v-bind="{ 'data-comment-editor-error': '' }"></p>
             <button type="button" class="comment-action" hidden v-bind="{ 'data-comment-editor-retry': '', 'data-reader-text': 'comment.retry' }">{{ text('comment.retry') }}</button>

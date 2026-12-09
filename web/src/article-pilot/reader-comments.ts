@@ -52,7 +52,6 @@ export function startReaderComments({ coordinate, section, locale, session, init
   const paging = required<HTMLButtonElement>('[data-comment-paging]')
   const all = required<HTMLAnchorElement>('[data-comment-all]')
   const write = required<HTMLButtonElement>('[data-comment-write]')
-  const anonymous = required<HTMLButtonElement>('[data-comment-anonymous]')
   const signIn = required<HTMLElement>('[data-comment-sign-in]')
   const host = required<HTMLElement>('[data-comment-editor]')
   const loadingStatus = required<HTMLElement>('[data-comment-editor-loading]')
@@ -68,6 +67,7 @@ export function startReaderComments({ coordinate, section, locale, session, init
   let writeEnabled = false
   let editorSpeculationAllowed = false
   let mounted: MountedEditor | undefined
+  let composerShown = false
   let opening = false
   let editorAssets: { script: string; ready: boolean; promote: () => void; cancel: () => void } | undefined
   let hoverTimer: ReturnType<typeof setTimeout> | undefined
@@ -81,10 +81,11 @@ export function startReaderComments({ coordinate, section, locale, session, init
   })
 
   const policy = v3ModerationApi.publicCommentPolicy(id, signal).catch(() => null).then(value => {
-    if (signal.aborted || !deferredScript) return
+    if (signal.aborted || !deferredScript) return false
     editorSpeculationAllowed = Boolean(value?.globalEnabled && value.articleMode !== 'readonly' && value.articleMode !== 'disabled')
-    anonymous.hidden = !(crypto.subtle && value?.globalEnabled && value.allowAnonymous && value.articleAllowAnonymous !== false &&
-      value.articleMode !== 'closed' && value.articleMode !== 'disabled')
+    return Boolean(typeof WebAssembly !== 'undefined' && typeof crypto !== 'undefined'
+      && value?.globalEnabled && value.allowAnonymous && value.articleAllowAnonymous !== false
+      && value.articleMode !== 'closed' && value.articleMode !== 'disabled' && value.articleMode !== 'readonly')
   })
 
   function resourceLink(href: string, rel: 'stylesheet' | 'preload' | 'modulepreload') {
@@ -222,6 +223,10 @@ export function startReaderComments({ coordinate, section, locale, session, init
       active.throwIfAborted()
       mounted.setWriteEnabled(writeEnabled)
       mounted.open(intent, keepFocus())
+      if (intent.kind === 'write' || intent.kind === 'reply') {
+        composerShown = true
+        write.hidden = true
+      }
       pendingIntent = undefined
     } catch (error) {
       if (signal.aborted) return
@@ -255,13 +260,14 @@ export function startReaderComments({ coordinate, section, locale, session, init
   let loadGeneration = 0
 
   async function showWriteActions(initial: boolean, generation: number) {
-    const [current, canWrite] = await Promise.all([session, eligible])
+    const [current, canWrite, anonAllowed] = await Promise.all([session, eligible, policy])
     if (signal.aborted || generation !== loadGeneration) return
-    write.hidden = !(writeEnabled && canWrite && deferredScript)
+    const signedIn = Boolean(current && current.expiresAt > Date.now())
+    write.hidden = composerShown || !(deferredScript && signedIn && ((writeEnabled && canWrite) || anonAllowed))
     signIn.hidden = true
-    if (!current && writeEnabled) {
+    if (!signedIn && (writeEnabled || anonAllowed)) {
       const passkey = await passkeyAvailable(signal, initial ? initialGuestPasskey() : undefined).catch(() => false)
-      if (!signal.aborted && generation === loadGeneration && writeEnabled) signIn.hidden = !passkey
+      if (!signal.aborted && generation === loadGeneration && (writeEnabled || anonAllowed)) signIn.hidden = !passkey
     }
   }
 
@@ -381,8 +387,8 @@ export function startReaderComments({ coordinate, section, locale, session, init
         actions.append(button(key, () => void activate({ kind, node })))
         actions.hidden = false
       }
-      if (threadOpen && node.depth < 32) void eligible.then(value => {
-        if (value?.canReply) add('comment.reply', 'reply')
+      if (threadOpen && node.depth < 32) void Promise.all([eligible, session, policy]).then(([value, current, anonAllowed]) => {
+        if (value?.canReply || (anonAllowed && current && current.expiresAt > Date.now())) add('comment.reply', 'reply')
       })
       pendingActions.push({ node, add })
     }
@@ -510,7 +516,6 @@ export function startReaderComments({ coordinate, section, locale, session, init
     cancelHover()
     void activate({ kind: 'write' })
   }, { signal })
-  anonymous.addEventListener('click', () => void activate({ kind: 'anonymous' }), { signal })
   retryEditor.addEventListener('click', () => { if (pendingIntent) void activate(pendingIntent) }, { signal })
   paging.addEventListener('click', () => void load(Boolean(next)), { signal })
   window.addEventListener('hashchange', () => {

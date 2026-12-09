@@ -2,8 +2,7 @@ import type { CommentNode } from '../../contracts/comment-read'
 import type { ArticleCoordinate } from '../visible-article-read'
 
 export type EditorIntent =
-  | { kind: 'write' }
-  | { kind: 'anonymous' }
+  | { kind: 'write'; mode?: 'public' | 'anonymous' }
   | { kind: 'reply' | 'edit' | 'delete' | 'report'; node: CommentNode }
 
 export type EditorOptions = ArticleCoordinate & {

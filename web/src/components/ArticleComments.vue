@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { t, type MessageKey } from '../siteLocale'
-import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, onMounted, provide, ref, shallowRef, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onBeforeUnmount, provide, ref, shallowRef, watch } from 'vue'
 import { RouterLink, useRoute } from 'vue-router'
 import { FsusAlert, FsusButton, FsusDialog, FsusFormItem, FsusInput } from '@ozwasyd/fsusui'
 import { commentAuthorEditDetail, deleteOwnComment, editOwnComment } from '../../contracts/comment-author'
@@ -8,9 +8,8 @@ import { comments, type CommentContext, type CommentNode, type CommentRoot } fro
 import { ApiError } from '../../contracts/client'
 import CommentBranch from './CommentBranch.vue'
 import type { EditorIntent } from '../article-pilot/comment-editor-contract'
-import PublicCommentComposer from './PublicCommentComposer.vue'
+import PublicCommentComposer, { type CommentIdentityMode } from './PublicCommentComposer.vue'
 const CommentReportDialog = defineAsyncComponent(() => import('./CommentReportDialog.vue'))
-const V3AnonymousCommentPanel = defineAsyncComponent(() => import('./V3AnonymousCommentPanel.vue'))
 import { currentSession, identityEpoch } from '../session'
 import { canOpenCommentEditor, commentAuthorDelete, commentAuthorEdit, commentReply, commentReport, useCommentAuthorEligibility,
   useCommentReportingAvailability } from './commentAuthorActions'
@@ -38,9 +37,7 @@ const replyAvailable = ref(false)
 const replyTarget = shallowRef<{ id: string; name: string }>()
 const reportTarget = ref<string>()
 const composerOpen = ref(!props.island)
-const anonymousOpen = ref(!props.island && typeof IntersectionObserver === 'undefined')
-const commentsSection = ref<HTMLElement>()
-let anonymousObserver: IntersectionObserver | undefined
+const composerMode = ref<CommentIdentityMode>('public')
 const removeTarget = ref<string>()
 const removalPending = ref(false)
 let removal: AbortController | undefined
@@ -103,21 +100,7 @@ async function refreshAfterMutation(id: string, message: MessageKey) {
     commentTitle.value?.focus()
 }
 
-onMounted(() => {
-  if (props.island || anonymousOpen.value || typeof IntersectionObserver === 'undefined' || !commentsSection.value) return
-  anonymousObserver = new IntersectionObserver(entries => {
-    if (entries.some(entry => entry.isIntersecting)) {
-      anonymousOpen.value = true
-      anonymousObserver?.disconnect()
-      anonymousObserver = undefined
-    }
-  }, { rootMargin: '300px 0px' })
-  anonymousObserver.observe(commentsSection.value)
-})
-
 onBeforeUnmount(() => {
-  anonymousObserver?.disconnect()
-  anonymousObserver = undefined
   request?.abort()
   closeEditor()
   removal?.abort()
@@ -270,10 +253,8 @@ function open(intent: EditorIntent) {
   switch (intent.kind) {
     case 'write':
       replyTarget.value = undefined
+      composerMode.value = intent.mode ?? 'public'
       composerOpen.value = true
-      break
-    case 'anonymous':
-      anonymousOpen.value = true
       break
     case 'reply':
       replyTarget.value = { id: intent.node.id, name: intent.node.author.displayName }
@@ -297,7 +278,7 @@ defineExpose({ open, clearReply })
 </script>
 
 <template>
-  <section ref="commentsSection" :class="island ? undefined : 'article-comments'" aria-labelledby="article-comments-title">
+  <section :class="island ? undefined : 'article-comments'" aria-labelledby="article-comments-title">
     <template v-if="!island">
     <h2 id="article-comments-title" ref="commentTitle" class="article-comments-heading" tabindex="-1">{{ t('comment.heading') }}</h2>
     <p v-if="mutationNotice" class="comment-status" role="status">{{ t(mutationNotice) }}</p>
@@ -354,10 +335,8 @@ defineExpose({ open, clearReply })
     <CommentReportDialog v-if="reportTarget" :article-id="articleId" :comment-id="reportTarget" @close="reportTarget = undefined" />
     <div v-if="publication" ref="composer" class="comment-composer-slot" tabindex="-1">
       <PublicCommentComposer v-if="composerOpen" :article-id="articleId" :publication="publication"
-        :write-enabled="island ? islandWriteEnabled : writeEnabled" :reply="replyTarget"
+        :write-enabled="island ? islandWriteEnabled : writeEnabled" :reply="replyTarget" :initial-mode="composerMode"
         @availability="value => replyAvailable = value" @cancel="replyTarget = undefined" @published="onDirectPublished" />
-      <V3AnonymousCommentPanel v-if="anonymousOpen" :article-id="articleId" :initially-expanded="island"
-        @published="island ? emit('changed', 'comment.published') : restart++" />
     </div>
   </section>
 </template>

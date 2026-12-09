@@ -50,7 +50,7 @@ export async function mount(host: HTMLElement, options: EditorOptions): Promise<
     open(intent, focus) {
       focusObserver?.disconnect()
       controls.value?.open(intent)
-      if (!focus || !['write', 'reply', 'anonymous'].includes(intent.kind)) return
+      if (!focus || !['write', 'reply'].includes(intent.kind)) return
       host.focus({ preventScroll: true })
       const focusControl = () => {
         const field = host.querySelector<HTMLElement>('textarea:not(:disabled), .public-comment-sign-in-link')
