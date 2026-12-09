@@ -275,7 +275,6 @@ const nativeInputAttrs = {
               <FsusTag size="sm" :tone="item.enabled ? 'success' : 'danger'">{{ t(item.enabled ? 'admin.readers.filterEnabled' : 'admin.readers.filterDisabled') }}</FsusTag>
               <span v-if="item.accountId> 0" class="readers-mono">#{{ item.accountId }}</span>
               <span v-if="item.displayName && item.displayName !== item.name" class="readers-mono">{{ item.name }}</span>
-              <span>{{ t('admin.readers.generation', { generation: item.generation.toString() }) }}</span>
             </div>
             <p class="readers-meta-line">{{ securitySummary(item) }}</p>
             <p v-if="item.registeredAtUnixMs> 0n || item.lastUsedAtUnixMs> 0n" class="readers-meta-line">
