@@ -6,12 +6,19 @@ from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import os
+import struct
 from threading import Barrier
 import time
 import unittest
 
 from tests.e2e.base import isolated_stack, shared_stack
-from tests.support.aeds_client import decode_aeds, encode_aeds
+from tests.support.aeds_client import (
+    aeds_text,
+    decode_aeds,
+    decode_mfa_challenge_result_proof,
+    decode_passkey_login_begin,
+    encode_aeds,
+)
 
 
 class V1ModerationAndZkCommentsE2ETest(unittest.TestCase):
@@ -40,7 +47,7 @@ class V1ModerationAndZkCommentsE2ETest(unittest.TestCase):
 
     def test_02_pq_anonymous_credential_mix_pool_and_governance(self) -> None:
         s = shared_stack()
-        _, _, auth = s.ensure_admin()
+        admin_key, _, auth = s.ensure_admin()
         _, _, reader_mut = s.ensure_reader()
         art_id, _ = s.ensure_articles()
 
@@ -135,7 +142,62 @@ class V1ModerationAndZkCommentsE2ETest(unittest.TestCase):
         )
         st, _, _, raw = s.req("POST", "/api/binary/comment/anonymous", anon_sub, s.base_mut)
         self.assertEqual(st, 200, raw)
-        self.assertGreater(json.loads(decode_aeds(raw)[1])["commentId"], 0)
+        anon_res = json.loads(decode_aeds(raw)[1])
+        anon_cid = int(anon_res["commentId"])
+        self.assertGreater(anon_cid, 0)
+        self.assertEqual(anon_res["moderationStatus"], 0)
+        self.assertEqual(
+            s.sql(f"SELECT count(*) FROM public.comment_submit_command WHERE article_id = {art_id} AND comment_id = {anon_cid}"),
+            "0",
+        )
+
+        # Admin moderation lifecycle on anonymous comment (must not require comment_submit_command)
+        st, _, _, raw = s.req(
+            "POST", "/api/v2/admin/identity/comments/claim.aeds",
+            encode_aeds(32867, struct.pack("<iq", art_id, anon_cid)), auth,
+        )
+        self.assertEqual(st, 200, raw)
+        self.assertEqual(decode_aeds(raw)[0], 32868)
+        cl_pay = decode_aeds(raw)[1]
+        _, _, cver = struct.unpack_from("<iqq", cl_pay, 0)
+        tok_len = struct.unpack_from("<I", cl_pay, 20)[0]
+        claim_tok = cl_pay[24 : 24 + tok_len].decode("utf-8")
+        cl_gen, cl_ver = struct.unpack_from("<qq", cl_pay, 24 + tok_len)
+
+        mod_intent = encode_aeds(32866, struct.pack("<iqii", art_id, anon_cid, 0, 1) + aeds_text("Approved anonymous comment"))
+        st, _, _, raw = s.req("POST", "/api/v2/admin/identity/comments/step-up/begin.aeds", mod_intent, auth)
+        self.assertEqual(st, 200, raw)
+        su_s, _, su_c = decode_passkey_login_begin(raw)
+        st, _, _, raw = s.req(
+            "POST", "/api/v2/admin/identity/step-up/passkey/complete.aeds",
+            admin_key.make_assertion(su_s, su_c, discoverable=False), auth,
+        )
+        self.assertEqual(st, 200, raw)
+        mod_mfa = decode_mfa_challenge_result_proof(raw)
+
+        mod_dec = encode_aeds(
+            32869,
+            struct.pack("<iqii", art_id, anon_cid, 0, 1)
+            + aeds_text("Approved anonymous comment")
+            + struct.pack("<q", cver)
+            + aeds_text(claim_tok)
+            + struct.pack("<qq", cl_gen, cl_ver),
+        )
+        st, _, _, raw = s.req(
+            "POST", "/api/v2/admin/identity/comments/decision.aeds",
+            mod_dec, {**auth, "X-Fsus-Mfa-Proof": mod_mfa},
+        )
+        self.assertEqual(st, 200, raw)
+        self.assertEqual(
+            s.sql(f"SELECT moderation_status FROM public.comment WHERE article_id = {art_id} AND id = {anon_cid}"),
+            "1",
+        )
+        self.assertEqual(
+            s.sql(f"SELECT count(*) FROM public.admin_comment_moderation WHERE article_id = {art_id} AND comment_id = {anon_cid}"),
+            "1",
+        )
+        st, _, _, raw = s.req("GET", f"/api/binary/comment/{art_id}/context/{anon_cid}")
+        self.assertEqual((st, decode_aeds(raw)[0]), (200, 210))
 
         # Admin anonymous governance + full revocation snapshot (96-hex SHA-384 credentialHash)
         st, _, _, raw = s.req("GET", "/api/binary/admin/anonymous-governance/status", headers=auth)
