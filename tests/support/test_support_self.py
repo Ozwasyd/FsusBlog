@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import pathlib
+import re
 import struct
 import tempfile
 import unittest
@@ -115,6 +116,36 @@ class SupportInfrastructureTest(unittest.TestCase):
             root = ET.parse(xml_path).getroot()
             self.assertEqual(root.attrib["tests"], "2")
             self.assertEqual(root.attrib["skipped"], "1")
+
+    def test_v3_frontend_routes_exist_in_backend(self) -> None:
+        repo = pathlib.Path(__file__).resolve().parents[2]
+        backend_paths: set[str] = set()
+        for src_dir in (repo / "src" / "server_domains", repo / "src" / "http_public"):
+            for cpp in src_dir.rglob("*.cpp"):
+                txt = cpp.read_text(encoding="utf-8", errors="ignore")
+                for m in re.finditer(r'"(/api/[^"]+)"', txt):
+                    backend_paths.add(re.sub(r"\{[^}]+\}", "{}", m.group(1)))
+
+        mismatches: list[str] = []
+        for contract in sorted((repo / "web" / "contracts").glob("v3-*.ts")):
+            txt = contract.read_text(encoding="utf-8")
+            for m in re.finditer(r"(?:'(/api/[^']+)'|`(/api/[^`]+)`)", txt):
+                raw = m.group(1) or m.group(2)
+                if "${enable ? 'enable' : 'disable'}" in raw:
+                    expanded = [
+                        raw.replace("${enable ? 'enable' : 'disable'}", "enable"),
+                        raw.replace("${enable ? 'enable' : 'disable'}", "disable"),
+                    ]
+                else:
+                    expanded = [raw]
+                for item in expanded:
+                    no_q = item.split("?", 1)[0]
+                    if no_q.endswith("${query}"):
+                        no_q = no_q[: -len("${query}")]
+                    v = re.sub(r"\$\{[^}]+\}", "{}", no_q)
+                    if v not in backend_paths:
+                        mismatches.append(f"{contract.name}: {raw} -> {v}")
+        self.assertEqual(mismatches, [], f"V3 frontend contract routes missing from C++ backend: {mismatches}")
 
 
 if __name__ == "__main__":
