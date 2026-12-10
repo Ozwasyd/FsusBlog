@@ -2322,11 +2322,18 @@ void PgConnection::close() noexcept {
 }
 
 void PgConnection::execute_batch_sql(std::string_view multi_sql) {
+    execute_simple_query(multi_sql, {});
+}
+
+void PgConnection::execute_simple_query(std::string_view sql, std::string_view expected_tag) {
     if (!impl_ || !impl_->sock.valid()) throw PgError("PostgreSQL connection is closed.");
     if (impl_->inflight_active) throw PgError("PostgreSQL connection has an active stepped query.");
-    impl_->write_simple_query(multi_sql);
+    impl_->write_simple_query(sql);
 
     std::optional<PgError> pending_err;
+    bool matched_tag = false;
+    bool rolled_back = false;
+    bool ready_idle = false;
     while (true) {
         auto m = impl_->read_message_view();
         if (m.type == 'A') {
@@ -2335,10 +2342,25 @@ void PgConnection::execute_batch_sql(std::string_view multi_sql) {
             pending_err.emplace(Impl::decode_error_response(m.body));
         } else if (m.type == 'Z') {
             if (!m.body.empty()) impl_->tx_status = static_cast<char>(m.body[0]);
+            ready_idle = m.body.size() == 1 && impl_->tx_status == 'I';
             break;
+        } else if (!expected_tag.empty() && m.type == 'C') {
+            const auto tag = !m.body.empty() && m.body.back() == 0
+                ? std::string_view(reinterpret_cast<const char*>(m.body.data()), m.body.size() - 1)
+                : std::string_view{};
+            matched_tag = tag == expected_tag;
+            rolled_back = tag == "ROLLBACK";
         }
     }
+    if (!expected_tag.empty() && !ready_idle) {
+        impl_->healthy = false;
+        throw PgError("PostgreSQL did not return to idle after COMMIT.");
+    }
     if (pending_err) throw *pending_err;
+    if (rolled_back) throw PgCommitRolledBackError();
+    if (!expected_tag.empty() && !matched_tag) {
+        throw PgError("PostgreSQL did not confirm COMMIT.");
+    }
 }
 
 void PgConnection::start_query(std::string_view sql, std::span<const PgParam> params,
@@ -3150,7 +3172,7 @@ PgTransaction::~PgTransaction() {
 void PgTransaction::commit() {
     if (!active_) return;
     active_ = false;
-    conn_.execute_batch_sql("COMMIT");
+    conn_.execute_simple_query("COMMIT", "COMMIT");
 }
 
 bool PgTransaction::has_row_callbacks(std::span<const PgPipelineItem> items) noexcept {

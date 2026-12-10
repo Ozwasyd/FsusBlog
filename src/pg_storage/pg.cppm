@@ -44,6 +44,11 @@ public:
     [[nodiscard]] bool is_serialization_failure() const noexcept { return sqlstate == "40001" || sqlstate == "40P01"; }
 };
 
+class PgCommitRolledBackError final : public PgError {
+public:
+    PgCommitRolledBackError() : PgError("PostgreSQL rolled back the transaction instead of committing.") {}
+};
+
 namespace wire_detail {
 
 // Transport-independent framing. A returned view is valid until the next
@@ -880,6 +885,7 @@ public:
 private:
     friend class PgTransaction;
     friend class InstanceLease;
+    void execute_simple_query(std::string_view sql, std::string_view expected_tag);
     void execute_pipeline_impl(std::span<const PgPipelineItem> items, std::int64_t* out_affected, bool append_commit);
 
     struct Impl;

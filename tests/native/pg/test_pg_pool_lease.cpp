@@ -550,6 +550,38 @@ void test_pg_phase52_1rtt_protected_tx_and_hot_batch() {
     }
 }
 
+void test_pg_commit_confirmation() {
+    pg::PgConnection db{fsus::test::require_pg_config()};
+    db.execute_batch_sql("CREATE TEMP TABLE commit_confirmation (value int CHECK (value > 0))");
+    {
+        pg::PgTransaction tx(db);
+        db.execute("INSERT INTO commit_confirmation VALUES (1)");
+        bool rejected = false;
+        try {
+            db.execute("INSERT INTO commit_confirmation VALUES (0)");
+        } catch (const pg::PgError& error) {
+            rejected = error.sqlstate == "23514";
+        }
+        require(rejected, "The test transaction reached the aborted state");
+        bool rolled_back = false;
+        try {
+            tx.commit();
+        } catch (const pg::PgCommitRolledBackError&) {
+            rolled_back = true;
+        }
+        require(rolled_back && db.is_healthy() && !db.in_transaction(),
+                "COMMIT reports the server's ROLLBACK tag and leaves an idle connection");
+    }
+    {
+        pg::PgTransaction tx(db);
+        db.execute("INSERT INTO commit_confirmation VALUES (2)");
+        tx.commit();
+    }
+    const auto result = db.query("SELECT value FROM commit_confirmation ORDER BY value");
+    require(result.rows.size() == 1 && result[0][0].as_i32() == 2, "Only the confirmed transaction persisted");
+}
+
+const fsus::test::Registrar reg_commit_confirmation{"pg", "commit_confirmation", fsus::test::Tier::Fast, test_pg_commit_confirmation};
 const fsus::test::Registrar reg_pool_wait{"pg", "pool_wait_worker_contention", fsus::test::Tier::Full, test_pg_pool_wait_worker_contention};
 const fsus::test::Registrar reg_pool_async{"pg", "pool_async_wait_and_cancel", fsus::test::Tier::Full, test_pg_pool_async_wait_and_cancel};
 const fsus::test::Registrar reg_snap_lease{"pg", "snapshot_lease_release", fsus::test::Tier::Full, test_pg_snapshot_lease_release};

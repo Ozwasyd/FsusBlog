@@ -145,6 +145,7 @@ struct FilterEngineState {
     std::mutex writer_mu; // ONLY acquired by rare admin filter/policy updates, NEVER on read path!
     std::shared_ptr<const CompiledFilterSnapshot> canonical_snap;
     WaitFreeStripedRcu<CompiledFilterSnapshot> rcu_;
+    std::atomic<bool> commit_unconfirmed{false};
 
     FilterEngineState() {
         auto data = std::make_shared<CompiledFilterData>();
@@ -161,14 +162,25 @@ struct FilterEngineState {
     }
 
     // Strictly wait-free O(1) read (zero mutexes, zero CAS retries)
-    [[nodiscard]] std::shared_ptr<const CompiledFilterSnapshot> snapshot() const noexcept {
+    [[nodiscard]] std::shared_ptr<const CompiledFilterSnapshot> snapshot() const {
+        if (commit_unconfirmed.load(std::memory_order_acquire)) [[unlikely]] throw PublicUnavailableError();
         return rcu_.load();
     }
 
-    std::shared_ptr<const CompiledFilterSnapshot> reload_from_db(pg::PgConnection& db) {
-        auto prev = snapshot();
+    [[nodiscard]] const CompiledFilterSnapshot& current_under_lock() const {
+        if (commit_unconfirmed.load(std::memory_order_relaxed)) [[unlikely]] throw PublicUnavailableError();
+        return *canonical_snap;
+    }
+
+    void publish_under_lock(const std::shared_ptr<const CompiledFilterSnapshot>& next) noexcept {
+        canonical_snap = next;
+        rcu_.store(next);
+    }
+
+    [[nodiscard]] std::shared_ptr<const CompiledFilterSnapshot> compile_under_lock(pg::PgConnection& db) {
+        const auto& prev = current_under_lock();
         auto next_data = std::make_shared<CompiledFilterData>();
-        next_data->token_weights = prev->data->token_weights;
+        next_data->token_weights = prev.data->token_weights;
 
         const auto& norm = tc_sc_normalizer();
         auto drows = db.query(
@@ -223,15 +235,46 @@ struct FilterEngineState {
         }
         next_data->compile_spam_token_ac();
 
-        auto next = std::make_shared<CompiledFilterSnapshot>();
+        auto next = std::make_shared<CompiledFilterSnapshot>(prev);
         next->data = std::move(next_data);
+        ++next->generation;
+        return next;
+    }
+
+    template <typename Mutate>
+    std::shared_ptr<const CompiledFilterSnapshot> update_committed(
+        pg::InstanceLease& lease, pg::PgConnection& db, Mutate&& mutate) {
+        // Callers acquire a pool connection before taking this lock, as do flag writers.
         std::lock_guard lk(writer_mu);
-        next->generation = canonical_snap->generation + 1;
-        next->global_comments_enabled = canonical_snap->global_comments_enabled;
-        next->global_anonymous_enabled = canonical_snap->global_anonymous_enabled;
-        next->global_pre_moderation = canonical_snap->global_pre_moderation;
-        canonical_snap = next;
-        rcu_.store(next);
+        (void)current_under_lock();
+        std::shared_ptr<const CompiledFilterSnapshot> next;
+        lease.run_protected_tx_on(db, [&](pg::PgConnection& conn, pg::PgTransaction& tx) {
+            mutate(conn);
+            next = compile_under_lock(conn);
+            lease.require_current();
+            const auto fail_closed = [&] noexcept {
+                // Do not wait for RCU slots or connection shutdown before rejecting new reads.
+                commit_unconfirmed.store(true, std::memory_order_release);
+                conn.close();
+            };
+            try {
+                tx.commit();
+            } catch (const pg::PgCommitRolledBackError&) {
+                throw;
+            } catch (const pg::PgError& error) {
+                // A server integrity or serialization rejection followed by idle confirms rollback.
+                if (!conn.is_healthy() || conn.in_transaction() ||
+                    !(error.sqlstate.starts_with("23") || error.is_serialization_failure())) {
+                    fail_closed();
+                }
+                throw;
+            } catch (...) {
+                fail_closed();
+                throw;
+            }
+            // Publish before the wrapper's final lease check can report lost ownership.
+            publish_under_lock(next);
+        });
         return next;
     }
 };
@@ -302,7 +345,9 @@ FilterEngineState& filter_engine() {
 void prewarm_moderation_filter(pg::PgConnection& db) {
     // Server startup calls this after schema admission and before binding the listener.
     // A failed dictionary/model load must prevent requests from using the empty seed snapshot.
-    (void)filter_engine().reload_from_db(db);
+    auto& engine = filter_engine();
+    std::lock_guard lk(engine.writer_mu);
+    engine.publish_under_lock(engine.compile_under_lock(db));
 }
 
 ContentScreeningDecision screen_comment_content(
@@ -510,13 +555,12 @@ void map_v1_moderation_filter_endpoints(http::Router& router, ServerRuntimeConte
         (void)runtime.require_admin(conn.get(), req, false);
         auto& eng = filter_engine();
         std::lock_guard lk(eng.writer_mu);
-        auto next = std::make_shared<CompiledFilterSnapshot>(*eng.canonical_snap);
+        auto next = std::make_shared<CompiledFilterSnapshot>(eng.current_under_lock());
         next->generation += 1;
         if (auto* v = doc.find("globalCommentsEnabled")) next->global_comments_enabled = v->as_bool(true);
         if (auto* v = doc.find("globalAnonymousEnabled")) next->global_anonymous_enabled = v->as_bool(true);
         if (auto* v = doc.find("globalPreModeration")) next->global_pre_moderation = v->as_bool(true);
-        eng.canonical_snap = next;
-        eng.rcu_.store(next);
+        eng.publish_under_lock(next);
         return aeds_json_resp(json::obj("updated", true, "generation", next->generation));
     }, {RatePolicy::Command, true});
 
@@ -568,8 +612,7 @@ void map_v1_moderation_filter_endpoints(http::Router& router, ServerRuntimeConte
         auto doc = decode_aeds_json_body(req, 2 * 1024 * 1024);
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         (void)runtime.require_admin(conn.get(), req, false);
-        std::shared_ptr<const CompiledFilterSnapshot> compiled;
-        runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
+        auto compiled = filter_engine().update_committed(runtime.lease, conn.get(), [&](pg::PgConnection& db) {
             // Optional inline dictionary upsert before hot-reloading FlatAcAutomaton
             if (doc.find("id") && doc.find("content")) {
                 std::string id = std::string(doc.find("id")->as_str());
@@ -595,7 +638,6 @@ void map_v1_moderation_filter_endpoints(http::Router& router, ServerRuntimeConte
                     "VALUES ($1, $2, $3, $4, $5, $6)",
                     id, next_ver, content, wcnt, sha, note);
             }
-            compiled = filter_engine().reload_from_db(db);
         });
         return aeds_json_resp(json::obj(
             "reloaded", true,
@@ -608,12 +650,11 @@ void map_v1_moderation_filter_endpoints(http::Router& router, ServerRuntimeConte
         std::string did = std::string(req.route_param("dictionaryId").value_or(""));
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         (void)runtime.require_admin(conn.get(), req, false);
-        runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
+        filter_engine().update_committed(runtime.lease, conn.get(), [&](pg::PgConnection& db) {
             if (db.execute_args("UPDATE public.v1_filter_dictionary SET enabled = $1, updated_at = pg_catalog.clock_timestamp() WHERE id = $2",
                 enable, did) == 0) {
                 throw BusinessError(Rejection::NotFound, "Dictionary not found.");
             }
-            (void)filter_engine().reload_from_db(db);
         });
         return aeds_json_resp(json::obj("id", did, "enabled", enable));
     };
@@ -626,13 +667,12 @@ void map_v1_moderation_filter_endpoints(http::Router& router, ServerRuntimeConte
         std::int32_t ver = doc.i32_or("version", 0);
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         (void)runtime.require_admin(conn.get(), req, false);
-        runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
+        filter_engine().update_committed(runtime.lease, conn.get(), [&](pg::PgConnection& db) {
             std::array<pg::PgParam, 2> vp = {pg::PgParam::text(did), pg::PgParam::i32(ver)};
             if (!db.scalar("SELECT 1 FROM public.v1_filter_dictionary_version WHERE dict_id = $1 AND version = $2", vp)) {
                 throw BusinessError(Rejection::NotFound, "Target dictionary version not found.");
             }
             db.execute("UPDATE public.v1_filter_dictionary SET current_version = $2, updated_at = pg_catalog.clock_timestamp() WHERE id = $1", vp);
-            (void)filter_engine().reload_from_db(db);
         });
         return aeds_json_resp(json::obj("id", did, "rolledBackTo", static_cast<std::int64_t>(ver)));
     }, {RatePolicy::Command, true});
@@ -653,8 +693,7 @@ void map_v1_moderation_filter_endpoints(http::Router& router, ServerRuntimeConte
         auto doc = decode_aeds_json_body(req);
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         (void)runtime.require_admin(conn.get(), req, false);
-        std::shared_ptr<const CompiledFilterSnapshot> compiled;
-        runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
+        auto compiled = filter_engine().update_committed(runtime.lease, conn.get(), [&](pg::PgConnection& db) {
             if (doc.find("id") && doc.find("weights")) {
                 std::string mid = std::string(doc.find("id")->as_str());
                 std::int32_t ver = doc.i32_or("version", 1);
@@ -675,7 +714,6 @@ void map_v1_moderation_filter_endpoints(http::Router& router, ServerRuntimeConte
                     "weights_json = EXCLUDED.weights_json, signature_hex = EXCLUDED.signature_hex, active = true",
                     mid, ver, std::to_string(thr), wjson, sig);
             }
-            compiled = filter_engine().reload_from_db(db);
         });
         return aeds_json_resp(json::obj("reloaded", true, "modelId", compiled->data->model_id, "threshold", compiled->data->threshold));
     }, {RatePolicy::Command, true});
@@ -685,14 +723,13 @@ void map_v1_moderation_filter_endpoints(http::Router& router, ServerRuntimeConte
         std::string mid = std::string(doc.str_or("id"));
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         (void)runtime.require_admin(conn.get(), req, false);
-        runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
+        filter_engine().update_committed(runtime.lease, conn.get(), [&](pg::PgConnection& db) {
             std::array<pg::PgParam, 1> p = {pg::PgParam::text(mid)};
             if (!db.scalar("SELECT 1 FROM public.v1_antispam_model WHERE id = $1", p)) {
                 throw BusinessError(Rejection::NotFound, "Anti-spam model not found.");
             }
             db.execute("UPDATE public.v1_antispam_model SET active = false");
             db.execute("UPDATE public.v1_antispam_model SET active = true WHERE id = $1", p);
-            (void)filter_engine().reload_from_db(db);
         });
         return aeds_json_resp(json::obj("rolledBackTo", mid));
     }, {RatePolicy::Command, true});
@@ -812,11 +849,10 @@ void map_v1_moderation_filter_endpoints(http::Router& router, ServerRuntimeConte
         (void)runtime.require_admin(conn.get(), req, false);
         auto& eng = filter_engine();
         std::lock_guard lk(eng.writer_mu);
-        auto next = std::make_shared<CompiledFilterSnapshot>(*eng.canonical_snap);
+        auto next = std::make_shared<CompiledFilterSnapshot>(eng.current_under_lock());
         if (auto* v = doc.find("enabled")) next->global_anonymous_enabled = v->as_bool(true);
         if (auto* v = doc.find("requirePreModeration")) next->global_pre_moderation = v->as_bool(true);
-        eng.canonical_snap = next;
-        eng.rcu_.store(next);
+        eng.publish_under_lock(next);
         return aeds_json_resp(json::obj(
             "enabled", next->global_anonymous_enabled,
             "requirePreModeration", next->global_pre_moderation));
