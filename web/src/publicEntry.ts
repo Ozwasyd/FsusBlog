@@ -3,19 +3,24 @@ import { fetchPublicArticleMedia, type PublicArticleImage } from '../contracts/p
 import type { TaxonomyKind, TaxonomyMetadata } from '../contracts/taxonomy-client'
 import { isSitePageSlug, preloadSitePage } from './sitePageEntry'
 
+type PublicRoute = { name: unknown; params: Record<string, unknown>; query: Record<string, unknown> }
 type ListingScope = 'home' | 'archive'
 type ListingResult = Awaited<ReturnType<typeof api.publicList>>
 type PreloadedListing<T> = { value: Promise<T | undefined>; lifetime?: AbortController }
 type InitialListing = PreloadedListing<ListingResult> & { scope: ListingScope; page: number }
-type InitialArticle = {
-  value: Awaited<ReturnType<typeof api.publicArticle>>
-  images?: readonly PublicArticleImage[]
-  serverReading?: {
-    body: HTMLElement
-    focused?: HTMLElement
-    selected?: [Node, number, Node, number]
-    scrolled?: { element: HTMLElement; top: number }
-  }
+type ArticleDetail = Awaited<ReturnType<typeof api.publicArticle>>
+type ServerReading = {
+  body: HTMLElement
+  focused?: HTMLElement
+  selected?: [Node, number, Node, number]
+  scrolled?: { element: HTMLElement; top: number }
+}
+type ArticlePrefetch = {
+  route: PublicRoute
+  lifetime: AbortController
+  value: Promise<{ detail: ArticleDetail; images?: Promise<readonly PublicArticleImage[]> }>
+  resolved?: ArticleDetail
+  serverReading?: ServerReading
 }
 type InitialTaxonomy = PreloadedListing<{ metadata: TaxonomyMetadata; result: ListingResult }> & {
   kind: TaxonomyKind
@@ -24,7 +29,7 @@ type InitialTaxonomy = PreloadedListing<{ metadata: TaxonomyMetadata; result: Li
 }
 
 let listing: InitialListing | undefined
-let article: InitialArticle | undefined
+let pendingArticle: ArticlePrefetch | undefined
 let taxonomy: InitialTaxonomy | undefined
 let initialListingLifetime: AbortController | undefined
 
@@ -52,13 +57,57 @@ function consumeListing<T>({ value, lifetime }: PreloadedListing<T>, signal: Abo
   return value.finally(() => signal.removeEventListener('abort', abort))
 }
 
+export function cancelPublicArticlePrefetch(route?: PublicRoute) {
+  if (!pendingArticle || (route && pendingArticle.route !== route)) return
+  pendingArticle.lifetime.abort()
+  pendingArticle = undefined
+}
+
+export function rebindPublicArticlePrefetch(from: PublicRoute, to: PublicRoute) {
+  if (pendingArticle?.route === from) pendingArticle.route = to
+}
+
+export async function loadArticleMedia(detail: ArticleDetail, signal: AbortSignal) {
+  const bounded = AbortSignal.any([signal, AbortSignal.timeout(5_000)])
+  return fetchPublicArticleMedia(detail.id, detail.publication, bounded)
+}
+
+function prefetchArticle(route: PublicRoute, budget: AbortSignal) {
+  if (budget.aborted) return
+  cancelPublicArticlePrefetch()
+  const id = Number(route.params.id)
+  const lifetime = new AbortController()
+  const value = api.publicArticle(id, lifetime.signal).then(detail => {
+    const images = detail.id === id && detail.hasPublishedMedia && !lifetime.signal.aborted
+      ? loadArticleMedia(detail, lifetime.signal)
+      : undefined
+    // Media may fail before the route activates. The view handles its error on takeover.
+    void images?.catch(() => {})
+    return { detail, images }
+  })
+  const prefetch: ArticlePrefetch = { route, lifetime, value }
+  pendingArticle = prefetch
+
+  // The transition deadline releases the router. The view can still claim the request.
+  return new Promise<void>(resolve => {
+    const finish = () => {
+      budget.removeEventListener('abort', finish)
+      resolve()
+    }
+    budget.addEventListener('abort', finish, { once: true })
+    void value.then(({ detail }) => {
+      prefetch.resolved = detail
+      finish()
+    }, finish)
+  })
+}
+
 async function fetchPublicRoute(
-  route: { name: unknown; params: Record<string, unknown>; query: Record<string, unknown> },
+  route: PublicRoute,
   signal: AbortSignal,
   lifetime?: AbortController,
 ) {
   listing = undefined
-  article = undefined
   taxonomy = undefined
   try {
     if ((route.name === 'home' || route.name === 'archive') && pageNumber(route.query.page) === 1 && !route.query.cursor) {
@@ -67,15 +116,7 @@ async function fetchPublicRoute(
       listing = { scope: route.name, page: 1, value, lifetime }
       await value
     } else if (route.name === 'article') {
-      const id = Number(route.params.id)
-      const value = await api.publicArticle(id, signal)
-      if (signal.aborted || value.id !== id) return
-      const next: InitialArticle = { value }
-      if (value.hasPublishedMedia) {
-        const images = await fetchPublicArticleMedia(id, value.publication, signal)
-        if (!signal.aborted) next.images = images
-      }
-      if (!signal.aborted) article = next
+      await prefetchArticle(route, signal)
     } else if ((route.name === 'category' || route.name === 'tag') && pageNumber(route.query.page) === 1 && !route.query.cursor) {
       const id = Number(route.params.id)
       const kind = route.name
@@ -95,7 +136,7 @@ async function fetchPublicRoute(
   }
 }
 
-export async function preloadPublicEntry(route: { name: unknown; params: Record<string, unknown>; query: Record<string, unknown> }) {
+export async function preloadPublicEntry(route: PublicRoute) {
   cancelInitialPublicListing()
   const isListing = route.name === 'home' || route.name === 'archive' || route.name === 'category' || route.name === 'tag'
   if (isListing) {
@@ -118,10 +159,7 @@ export async function preloadPublicEntry(route: { name: unknown; params: Record<
   await fetchPublicRoute(route, AbortSignal.timeout(2_500))
 }
 
-export async function preloadPublicRoute(
-  route: { name: unknown; params: Record<string, unknown>; query: Record<string, unknown> },
-  signal: AbortSignal,
-) {
+export async function preloadPublicRoute(route: PublicRoute, signal: AbortSignal) {
   await fetchPublicRoute(route, signal)
 }
 
@@ -134,10 +172,11 @@ export function visibleReadingBlock(body: HTMLElement): HTMLElement | undefined 
   return block && body.contains(block) ? block : body
 }
 
-export function captureInitialArticleBody(id: unknown) {
-  const initial = article
-  if (!initial || initial.value.id !== Number(id)) return
-  const { value } = initial
+export function captureInitialArticleBody(route: PublicRoute) {
+  const prefetch = pendingArticle
+  if (!prefetch || prefetch.route !== route) return
+  const value = prefetch.resolved
+  if (!value || value.id !== Number(route.params.id)) return
   const body = document.querySelector<HTMLElement>('#app > .public-initial > main > article > [data-fsus-article-read-body]')
   if (body?.dataset.fsusArticleVersion !== `${value.id}:${value.publication}:${value.revision}`) return
 
@@ -145,7 +184,7 @@ export function captureInitialArticleBody(id: unknown) {
   const active = document.activeElement
   const focused = active instanceof HTMLElement && (body.contains(active) || active === body.closest('main'))
     ? active : undefined
-  const retained: NonNullable<InitialArticle['serverReading']> = { body, focused }
+  const retained: ServerReading = { body, focused }
   const selection = document.getSelection()
   if (selection && !selection.isCollapsed && selection.anchorNode && selection.focusNode &&
       body.contains(selection.anchorNode) && body.contains(selection.focusNode)) {
@@ -156,13 +195,18 @@ export function captureInitialArticleBody(id: unknown) {
     const element = visibleReadingBlock(body) ?? body
     retained.scrolled = { element, top: element.getBoundingClientRect().top }
   }
-  initial.serverReading = retained
+  prefetch.serverReading = retained
 }
 
-export function readInitialArticle(id: number) {
-  const value = article
-  article = undefined
-  return value?.value.id === id ? value : undefined
+export function readInitialArticle(route: PublicRoute, signal: AbortSignal) {
+  if (!pendingArticle || pendingArticle.route !== route) return
+  const { value, lifetime, serverReading } = pendingArticle
+  pendingArticle = undefined
+  // The watcher cancels both detail and media when the view stops using this article.
+  const abort = () => lifetime.abort(signal.reason)
+  if (signal.aborted) abort()
+  else signal.addEventListener('abort', abort, { once: true })
+  return { value, serverReading }
 }
 
 export function readInitialListing(page: number, scope: ListingScope, signal: AbortSignal) {

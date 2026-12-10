@@ -9,7 +9,7 @@ import './blog.css'
 import './reading-typography.css'
 import App from './App.vue'
 import { adminUserRouteTabMap, adminWorkspacePages } from './adminWorkspaceRoutes'
-import { cancelInitialPublicListing, captureInitialArticleBody, preloadPublicEntry } from './publicEntry'
+import { cancelInitialPublicListing, cancelPublicArticlePrefetch, captureInitialArticleBody, preloadPublicEntry, rebindPublicArticlePrefetch } from './publicEntry'
 import { installRouteTransitions } from './routeTransition'
 import { currentAuthorSession } from './session'
 import { siteTitle } from './siteBrand'
@@ -68,6 +68,7 @@ const router = createRouter({
 })
 let initialPublicEntry: Promise<void> | undefined
 router.beforeEach(async (to, from) => {
+  if (to.name !== 'article' || to.path !== from.path) cancelPublicArticlePrefetch()
   // Start article and listing reads while their lazy route components load.
   if (from === START_LOCATION) initialPublicEntry = preloadPublicEntry(to)
   const adminAccountTab = typeof to.name === 'string' ? adminUserRouteTabMap[to.name] : undefined
@@ -79,7 +80,9 @@ router.beforeEach(async (to, from) => {
     await preloadWorkspaceLocale()
 })
 router.onError(cancelInitialPublicListing)
-router.afterEach((to, from) => {
+router.afterEach((to, from, failure) => {
+  // A fragment or query change can arrive while the initial server article is still readable.
+  if (!failure && to.name === 'article' && to.path === from.path) rebindPublicArticlePrefetch(from, to)
   // Canonical metadata belongs to the verified HTML response for its original route.
   if (from.name && to.path !== from.path) document.head.querySelector('link[rel="canonical"]')?.remove()
   const subscription = to.name === 'subscribe'
@@ -148,7 +151,7 @@ await router.isReady()
 captureInitialSitePage(router.currentRoute.value.name)
 if (router.currentRoute.value.name === 'article') {
   await initialPublicEntry
-  captureInitialArticleBody(router.currentRoute.value.params.id)
+  captureInitialArticleBody(router.currentRoute.value)
 }
 app.mount('#app')
 // Defer buffered Web Vitals RUM and cookieless SPA pageview beacon post-mount so telemetry stays out of the critical landing waterfall.

@@ -5,14 +5,17 @@ from __future__ import annotations
 import argparse
 import os
 import pathlib
+import struct
 import subprocess
 import sys
+import uuid
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent.parent
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
 from tests.e2e.base import isolated_stack
+from tests.support.aeds_client import aeds_text, decode_aeds, encode_aeds
 from tests.support.binaries import ensure_binaries
 
 
@@ -49,6 +52,13 @@ def main() -> int:
             f"Reading record {number}. " + (paragraph * 3).rstrip() for number in range(1, 513)
         ) + "\n\n## Closing references\n\nThe final published paragraph links to [the public archive](/archive)."
         art_id, long_id = s.ensure_articles()
+        # Attach and publish real gallery media for the reader's coordinated manifest.
+        s.ensure_media_attached()
+        _, _, auth = s.ensure_admin()
+        publish = (struct.pack("<iq", art_id, s.art_rev) + uuid.uuid4().bytes
+                   + aeds_text(s.art_title) + aeds_text(s.art_body))
+        status, _, _, response = s.req("POST", "/api/v2/authoring/publish.aeds", encode_aeds(32771, publish), auth)
+        assert status == 200 and decode_aeds(response)[0] == 32770
         env = os.environ.copy()
         env["FSUSBLOG_E2E_ORIGIN"] = s.origin
         env["FSUSBLOG_E2E_ARTICLE_ID"] = str(art_id)

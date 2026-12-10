@@ -170,10 +170,29 @@ test.describe('FsusBlogV3 Web Smoke Suite', () => {
   })
 
   test('a long published article keeps its final rich paragraph and link reachable from the home list', async ({ page }) => {
+    const detailPath = `**/api/binary/article/${LONG_ARTICLE_ID}.aeds`
+    let releaseDetail!: () => void
+    const heldDetail = new Promise<void>(resolve => { releaseDetail = resolve })
+    let detailRequests = 0
+    await page.route(detailPath, async route => {
+      detailRequests++
+      await heldDetail
+      await route.continue()
+    })
     await page.goto('/')
-    await page.locator(`#app[data-v-app] .article-list a[href="/article/${LONG_ARTICLE_ID}"]`).click()
+    try {
+      await Promise.all([
+        page.waitForRequest(detailPath),
+        page.locator(`#app[data-v-app] .article-list a[href="/article/${LONG_ARTICLE_ID}"]`).click(),
+      ])
+      await expect(page).toHaveURL(new RegExp(`/article/${LONG_ARTICLE_ID}$`))
+      await expect(page.locator('#page-content .reading-column [role="status"]')).toBeVisible()
+    } finally {
+      releaseDetail()
+    }
     const body = page.locator('[data-fsus-article-read-body] [data-markdown-renderer][aria-busy="false"]')
     await expect(body.getByText(/^Reading record 1\. /).first()).toBeVisible()
+    expect(detailRequests).toBe(1)
     await body.evaluate(element => {
       const bottom = element.getBoundingClientRect().bottom
       window.scrollBy({ top: bottom - window.innerHeight * 0.8, behavior: 'instant' })
@@ -186,6 +205,107 @@ test.describe('FsusBlogV3 Web Smoke Suite', () => {
     await link.focus()
     await expect(link).toBeFocused()
     await expect(link).toBeInViewport()
+  })
+
+  test('article shows its body while the gallery is pending and retries only on request', async ({ page }) => {
+    const detailPath = `**/api/binary/article/${ARTICLE_ID}.aeds`
+    const mediaPath = `**/api/v2/public/articles/${ARTICLE_ID}/*/media.aeds`
+    let releaseMedia!: () => void
+    const heldMedia = new Promise<void>(resolve => { releaseMedia = resolve })
+    let detailRequests = 0
+    let mediaRequests = 0
+    await page.route(detailPath, async route => {
+      detailRequests++
+      await route.continue()
+    })
+    await page.route(mediaPath, async route => {
+      mediaRequests++
+      if (mediaRequests === 1) {
+        await heldMedia
+        await route.fulfill({ status: 503 })
+      } else {
+        await route.continue()
+      }
+    })
+    await page.goto('/')
+    const body = page.locator('[data-fsus-article-read-body]')
+    try {
+      await Promise.all([
+        page.waitForRequest(mediaPath),
+        page.locator(`#app[data-v-app] .article-list a[href="/article/${ARTICLE_ID}"]`).click(),
+      ])
+      await expect(body.getByRole('heading', { name: '架构下探', exact: true })).toBeVisible()
+      await expect(page.locator('.article-image-error')).toHaveCount(0)
+      expect(detailRequests).toBe(1)
+      expect(mediaRequests).toBe(1)
+    } finally {
+      releaseMedia()
+    }
+    const retry = page.locator('.article-image-error button')
+    await expect(retry).toBeVisible()
+    await expect(body.getByRole('heading', { name: '架构下探', exact: true })).toBeVisible()
+    expect(detailRequests).toBe(1)
+
+    await retry.click()
+    const image = page.locator('[data-fsus-public-article-media] img')
+    await expect(image).toBeVisible()
+    await image.scrollIntoViewIfNeeded()
+    await expect(image).toHaveJSProperty('naturalWidth', 2)
+    await expect(retry).toHaveCount(0)
+    expect(detailRequests).toBe(2)
+    expect(mediaRequests).toBe(2)
+  })
+
+  test('article shows the first detail error and a same-article retry can report not found', async ({ page }) => {
+    let detailRequests = 0
+    await page.route(`**/api/binary/article/${ARTICLE_ID}.aeds`, async route => {
+      detailRequests++
+      await route.fulfill({ status: detailRequests === 1 ? 503 : 404 })
+    })
+    await page.goto('/')
+    await page.locator(`#app[data-v-app] .article-list a[href="/article/${ARTICLE_ID}"]`).click()
+    const retry = page.locator('#page-content .reading-column button')
+    await expect(retry).toBeVisible()
+    expect(detailRequests).toBe(1)
+    await retry.click()
+    await expect(page.locator('#page-content .reading-column a[href="/"]')).toBeVisible()
+    expect(detailRequests).toBe(2)
+  })
+
+  test('leaving an article cancels its pending gallery after the router hands it off', async ({ page }) => {
+    const mediaPath = `**/api/v2/public/articles/${ARTICLE_ID}/*/media.aeds`
+    await page.addInitScript(articleId => {
+      const fetch = window.fetch.bind(window)
+      window.fetch = (input, init) => {
+        const signal = init?.signal
+        if (signal && typeof input === 'string' &&
+            input.startsWith(`/api/v2/public/articles/${articleId}/`) && input.endsWith('/media.aeds')) {
+          signal.addEventListener('abort', () => {
+            document.documentElement.dataset.mediaAbortReason = signal.reason.name
+          }, { once: true })
+        }
+        return fetch(input, init)
+      }
+    }, ARTICLE_ID)
+    let releaseMedia!: () => void
+    const heldMedia = new Promise<void>(resolve => { releaseMedia = resolve })
+    await page.route(mediaPath, async route => {
+      await heldMedia
+      await route.continue()
+    })
+    await page.goto('/')
+    try {
+      await Promise.all([
+        page.waitForRequest(mediaPath),
+        page.locator(`#app[data-v-app] .article-list a[href="/article/${ARTICLE_ID}"]`).click(),
+      ])
+      await expect(page.locator('article[data-fsus-surface="reading"]')).toBeVisible()
+      await page.locator('.public-initial-brand').click()
+      await expect(page.locator('#app[data-v-app] .article-list')).toBeVisible()
+      await expect(page.locator('html')).toHaveAttribute('data-media-abort-reason', 'AbortError')
+    } finally {
+      releaseMedia()
+    }
   })
 
   test('article keeps verified server text until the safe fallback is ready when Markdown Wasm is unavailable', async ({ page }) => {
