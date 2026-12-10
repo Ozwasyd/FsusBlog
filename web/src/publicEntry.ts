@@ -72,8 +72,8 @@ export async function loadArticleMedia(detail: ArticleDetail, signal: AbortSigna
   return fetchPublicArticleMedia(detail.id, detail.publication, bounded)
 }
 
-function prefetchArticle(route: PublicRoute, budget: AbortSignal) {
-  if (budget.aborted) return
+export function startPublicArticlePrefetch(route: PublicRoute) {
+  if (pendingArticle?.route === route) return
   cancelPublicArticlePrefetch()
   const id = Number(route.params.id)
   const lifetime = new AbortController()
@@ -87,7 +87,13 @@ function prefetchArticle(route: PublicRoute, budget: AbortSignal) {
   })
   const prefetch: ArticlePrefetch = { route, lifetime, value }
   pendingArticle = prefetch
+  // A failed detail can arrive while the route component is still loading.
+  void value.then(({ detail }) => { prefetch.resolved = detail }, () => {})
+}
 
+function waitForArticlePrefetch(route: PublicRoute, budget: AbortSignal) {
+  if (budget.aborted || pendingArticle?.route !== route) return
+  const { value } = pendingArticle
   // The transition deadline releases the router. The view can still claim the request.
   return new Promise<void>(resolve => {
     const finish = () => {
@@ -95,10 +101,7 @@ function prefetchArticle(route: PublicRoute, budget: AbortSignal) {
       resolve()
     }
     budget.addEventListener('abort', finish, { once: true })
-    void value.then(({ detail }) => {
-      prefetch.resolved = detail
-      finish()
-    }, finish)
+    void value.then(finish, finish)
   })
 }
 
@@ -116,7 +119,7 @@ async function fetchPublicRoute(
       listing = { scope: route.name, page: 1, value, lifetime }
       await value
     } else if (route.name === 'article') {
-      await prefetchArticle(route, signal)
+      await waitForArticlePrefetch(route, signal)
     } else if ((route.name === 'category' || route.name === 'tag') && pageNumber(route.query.page) === 1 && !route.query.cursor) {
       const id = Number(route.params.id)
       const kind = route.name
@@ -156,6 +159,7 @@ export async function preloadPublicEntry(route: PublicRoute) {
         void import('@ozwasyd/fsusui/wasm').then(({ initMarkdownRuntime }) => initMarkdownRuntime()).catch(() => {})
     }))
   }
+  startPublicArticlePrefetch(route)
   await fetchPublicRoute(route, AbortSignal.timeout(2_500))
 }
 

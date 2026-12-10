@@ -9,7 +9,10 @@ import './blog.css'
 import './reading-typography.css'
 import App from './App.vue'
 import { adminUserRouteTabMap, adminWorkspacePages } from './adminWorkspaceRoutes'
-import { cancelInitialPublicListing, cancelPublicArticlePrefetch, captureInitialArticleBody, preloadPublicEntry, rebindPublicArticlePrefetch } from './publicEntry'
+import {
+  cancelInitialPublicListing, cancelPublicArticlePrefetch, captureInitialArticleBody, preloadPublicEntry,
+  rebindPublicArticlePrefetch, startPublicArticlePrefetch,
+} from './publicEntry'
 import { installRouteTransitions } from './routeTransition'
 import { currentAuthorSession } from './session'
 import { siteTitle } from './siteBrand'
@@ -68,8 +71,11 @@ const router = createRouter({
 })
 let initialPublicEntry: Promise<void> | undefined
 router.beforeEach(async (to, from) => {
-  if (to.name !== 'article' || to.path !== from.path) cancelPublicArticlePrefetch()
-  // Start article and listing reads while their lazy route components load.
+  if (from !== START_LOCATION && to.name === 'article' && to.path !== from.path) {
+    startPublicArticlePrefetch(to)
+  } else if (to.name !== 'article' || to.path !== from.path) {
+    cancelPublicArticlePrefetch()
+  }
   if (from === START_LOCATION) initialPublicEntry = preloadPublicEntry(to)
   const adminAccountTab = typeof to.name === 'string' ? adminUserRouteTabMap[to.name] : undefined
   if (adminAccountTab && currentAuthorSession.value) {
