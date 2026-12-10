@@ -64,9 +64,8 @@ def save_cover(stack, article: int, seed: int) -> str:
 
 def published_cover(stack, article: int, check_digest: bool) -> str:
     coordinate = stack.sql(f"""
-        SELECT pcm.publication_id || '/' || encode(pcm.content_hash, 'hex')
+        SELECT cover.publication_id || '/' || encode(cover.content_hash, 'hex')
         FROM public.article_publication_cover cover
-        JOIN public.article_publication_media pcm USING (article_id, publication_id, asset_id)
         JOIN public.article_publication live USING (article_id, publication_id)
         WHERE cover.article_id = {article}
     """)
@@ -77,7 +76,7 @@ def published_cover(stack, article: int, check_digest: bool) -> str:
         "cover", status, headers.get("content-type"), len(published), published[:12],
     )
     if check_digest:
-        assert hashlib.sha256(published).hexdigest() == coordinate.split("/")[1]
+        assert hashlib.sha384(published).hexdigest() == coordinate.split("/")[1]
     return url
 
 

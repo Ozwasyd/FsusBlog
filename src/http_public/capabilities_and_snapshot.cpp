@@ -2126,12 +2126,10 @@ Publications::SnapshotBuildInput Publications::load_snapshot_inputs(pg::PgConnec
                     "ORDER BY a.created_at DESC, a.id DESC",
                     m ? "" : "       ar.title, ar.body, COALESCE(ar.author_summary, ''), ",
                     v ? "COALESCE(art.views, 0)::int4" : "0::int4",
-                    c ? "apm.content_hash" : "NULL::bytea",
+                    c ? "apc.content_hash" : "NULL::bytea",
                     m ? "" : "JOIN public.article_revision ar ON ar.article_id = ap.article_id AND ar.revision = ap.revision",
                     v ? "LEFT JOIN public.article_read_total art ON art.article_id = a.id" : "",
-                    c ? "LEFT JOIN public.article_publication_cover apc ON apc.article_id = ap.article_id AND apc.publication_id = ap.publication_id "
-                        "LEFT JOIN public.article_publication_media apm ON apm.article_id = apc.article_id AND apm.publication_id = apc.publication_id AND apm.asset_id = apc.asset_id"
-                      : "");
+                    c ? "LEFT JOIN public.article_publication_cover apc ON apc.article_id = ap.article_id AND apc.publication_id = ap.publication_id" : "");
             }
             return arr;
         }();

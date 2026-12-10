@@ -498,7 +498,7 @@ void materialize_publication_media(
         "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) ON CONFLICT DO NOTHING";
     std::deque<std::vector<pg::PgParam>> param_arena;
     std::vector<pg::PgPipelineItem> pipe;
-    pipe.reserve(mrows.rows.size());
+    pipe.reserve(mrows.rows.size() + 1);
     std::int32_t ord = 1;
     for (const auto& r : mrows.rows) {
         Uuid aid = r[0].as_uuid();
@@ -528,17 +528,17 @@ void materialize_publication_media(
             pipe.push_back({kInsertPubMediaSql, p, {}, true});
         }
     }
-    if (!pipe.empty()) {
-        db.execute_pipeline_discard(pipe);
-    }
-
-    auto cov = db.scalar("SELECT asset_id FROM public.article_revision_cover WHERE article_id = $1 AND revision = $2", rp);
-    if (cov && !cov->is_null) {
-        db.execute_args("INSERT INTO public.article_publication_cover (article_id, publication_id, asset_id) "
-            "SELECT $1, $2, $3 FROM public.article_publication_media "
-            "WHERE article_id = $1 AND publication_id = $2 AND asset_id = $3 ON CONFLICT DO NOTHING",
-            article_id, publication_id, cov->as_uuid());
-    }
+    // A retry can find the matching ledger row even when this call adds no media rows.
+    const std::array cover_params{pg::PgParam::i32(article_id), pg::PgParam::i64(publication_id), pg::PgParam::i64(revision)};
+    pipe.push_back({
+        "INSERT INTO public.article_publication_cover (article_id, publication_id, content_hash) "
+        "SELECT pm.article_id, pm.publication_id, pm.content_hash "
+        "FROM public.article_revision_cover rc JOIN public.article_publication_media pm "
+        "ON pm.article_id = rc.article_id AND pm.asset_id = rc.asset_id "
+        "WHERE rc.article_id = $1 AND pm.publication_id = $2 AND rc.revision = $3 ON CONFLICT DO NOTHING",
+        cover_params, {}, true,
+    });
+    db.execute_pipeline_discard(pipe);
 }
 
 void run_media_orphan_gc_tick(ServerRuntimeContext& runtime) {
