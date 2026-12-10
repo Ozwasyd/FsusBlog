@@ -6033,27 +6033,12 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 }
                 if (h3_ctx->completed_file_reads.has_ready()) {
                     did_work = true;
-                    std::array<H3PeerState*, Impl::H2FileReadCap> ready_peers{};
-                    std::size_t ready_cnt = 0;
+                    // The active response sweep can send these windows after UDP receive this turn.
                     h3_ctx->completed_file_reads.try_drain([&](CompletedH3FileRead& item) {
-                        auto* found = by_cid.find(item.cid);
-                        if (!found) return;
-                        H3PeerState* peer = *found;
-                        if (peer->conn.complete_file_read(item.stream_id, item.read)) {
-                            bool seen = false;
-                            for (std::size_t k = 0; k < ready_cnt; ++k) {
-                                if (ready_peers[k] == peer) { seen = true; break; }
-                            }
-                            if (!seen && ready_cnt < ready_peers.size()) ready_peers[ready_cnt++] = peer;
+                        if (auto* found = by_cid.find(item.cid)) {
+                            (void)(*found)->conn.complete_file_read(item.stream_id, item.read);
                         }
                     });
-                    for (std::size_t k = 0; k < ready_cnt; ++k) {
-                        H3PeerState* peer = ready_peers[k];
-                        flush_peer(*peer, now_ns);
-                        if (peer->conn.is_closed()) erase_peer(peer);
-                        else schedule_peer_timer(peer);
-                    }
-                    flush_tx_batch();
                 }
 
                 // 2. Receive incoming UDP datagrams in batches (recvmmsg on Linux, nonblocking batch on macOS)

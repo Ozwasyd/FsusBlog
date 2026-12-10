@@ -1220,6 +1220,35 @@ void test_http3_qpack_and_connection() {
               "Cancelling the response releases its window and discards a late file completion");
         pending_read.reset();
 
+        const auto s_ready_cancel = cli.send_request("GET", "localhost", "/asset-window").value();
+        expected_file_stream = s_ready_cancel;
+        for (int turn = 0; turn < 16 && !pending_read; ++turn) pump(1, 5'000'000LL, read_file);
+        check(pending_read && read_requests == 3, "H3 response has another asynchronous file window");
+        const auto buffered_before = srv.quic().stream_send_buffered(s_ready_cancel);
+        check(srv.complete_file_read(s_ready_cancel, pending_read) && srv.has_responding_streams() &&
+              srv.quic().stream_send_buffered(s_ready_cancel) == buffered_before,
+              "H3 marks the file window ready without adding DATA to the stream");
+
+        // Process the peer's cancellation before the next server transmit pass.
+        cli.quic().stop_sending(s_ready_cancel, h3_error::RequestCancelled);
+        for (int turn = 0; turn < 16 && !pending_read->cancel.stop_requested(); ++turn) {
+            cli.poll_transmit(now, [&](auto dg) {
+                check(srv.on_datagram(dg, now, dispatch, {}, read_file), "H3 server receives client cancellation");
+                return true;
+            }, 64);
+            now += 5'000'000LL;
+        }
+        check(pending_read->cancel.stop_requested() && !srv.has_responding_streams() &&
+              !srv.complete_file_read(s_ready_cancel, pending_read),
+              "Cancelling a ready file releases the response slot and rejects a stale completion");
+        pending_read.reset();
+
+        pump(16);
+        const auto* r_ready_cancel = cli.response(s_ready_cancel);
+        check(r_ready_cancel && r_ready_cancel->reset && r_ready_cancel->body.empty() &&
+              r_ready_cancel->reset_error_code == h3_error::RequestCancelled,
+              "H3 cancels the ready file before sending any DATA");
+
         const auto s_neighbor = cli.send_request("GET", "localhost", "/hello").value();
         pump(16);
         const auto* r_neighbor = cli.response(s_neighbor);
