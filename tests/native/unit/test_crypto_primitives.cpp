@@ -1,5 +1,6 @@
 import std;
 import fsus.types;
+import fsus.resources;
 import fsus.sys;
 import fsus.crypto;
 import fsus.v1_crypto;
@@ -475,8 +476,9 @@ void test_low_level_primitives_and_crypto() {
           "IpCidrTable positive matches");
     check(!cidr.contains_ip("11.0.0.1") && !cidr.contains_ip("192.168.3.1"), "IpCidrTable negative matches");
 
-    // FlatAcAutomaton single-pass DFA scan
+    // FlatAcAutomaton hybrid compact scan + full curated default dictionary memory/correctness check
     FlatAcAutomaton ac;
+    check(!ac.contains_any("anything"), "Empty FlatAcAutomaton matches nothing");
     std::array<std::string_view, 3> pats = {"script", "onerror", "javascript:"};
     ac.build(pats, true);
     check(ac.contains_any("<img ONERROR=alert(1)>"), "FlatAcAutomaton case-insensitive hit");
@@ -490,6 +492,44 @@ void test_low_level_primitives_and_crypto() {
     });
     // "JavaScript:" matches both suffix "script" (via dict_link) and "javascript:", plus "<SCRIPT>" and "onError" = 4 hits, all 3 pattern IDs
     check(hits == 4 && seen_mask == 0b111u, "FlatAcAutomaton scan finds all 4 overlapping matches across all 3 patterns");
+
+    // Full built-in default dictionaries: compact hybrid automaton stays < 4 MiB for 7,000+ UTF-8 terms
+    {
+        auto split_lines = [](std::string_view raw) {
+            std::vector<std::string_view> out;
+            std::size_t pos = 0;
+            while (pos < raw.size()) {
+                auto nl = raw.find('\n', pos);
+                auto line = (nl == std::string_view::npos) ? raw.substr(pos) : raw.substr(pos, nl - pos);
+                while (!line.empty() && (line.front() == ' ' || line.front() == '\t' || line.front() == '\r')) line.remove_prefix(1);
+                while (!line.empty() && (line.back() == ' ' || line.back() == '\t' || line.back() == '\r')) line.remove_suffix(1);
+                if (!line.empty() && !line.starts_with('#')) out.push_back(line);
+                if (nl == std::string_view::npos) break;
+                pos = nl + 1;
+            }
+            return out;
+        };
+        const auto sens_terms = split_lines(resources::default_sensitive_words_txt());
+        const auto ad_terms = split_lines(resources::default_ad_words_txt());
+        check(sens_terms.size() >= 7000, "Built-in sensitive dictionary contains 7000+ curated terms");
+        check(ad_terms.size() >= 50, "Built-in ad dictionary contains 50+ curated terms");
+
+        FlatAcAutomaton sens_ac, ad_ac;
+        sens_ac.build(sens_terms, true);
+        ad_ac.build(ad_terms, true);
+        check(sens_ac.approx_memory_bytes() < 4u * 1024u * 1024u,
+              "Hybrid FlatAcAutomaton keeps 7k+ UTF-8 dictionary under 4 MiB");
+        check(sens_ac.contains_any("警惕出售雷管等违禁品"), "Default sensitive dictionary matches relocated contraband term");
+        check(ad_ac.contains_any("欢迎私聊赚钱和代开发票"), "Default ad dictionary matches spam/solicitation term");
+        check(!sens_ac.contains_any("请问在 c++23 中 gcd 和 lcm 头文件在哪里？"),
+              "Default sensitive dictionary avoids false positive on tech/gcd terms");
+        check(!sens_ac.contains_any("我在北京和武汉都用过这个工具，非常安全可靠。"),
+              "Default sensitive dictionary avoids false positive on everyday Chinese text");
+        check(!ad_ac.contains_any("前端 js 和 typescript 配合代理服务器效果很好，下载速度很快。"),
+              "Default ad dictionary avoids false positive on tech/JS text");
+        check(!ad_ac.contains_any("a thoughtful reply about compilers and databases."),
+              "Default ad dictionary avoids false positive on normal English text");
+    }
 
     // AEDS CRC-16/MODBUS 0..512 byte exhaustive alignment parity against bitwise reference
     {

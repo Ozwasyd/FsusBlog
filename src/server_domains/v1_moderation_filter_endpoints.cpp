@@ -97,8 +97,7 @@ const TcScNormalizer& tc_sc_normalizer() {
 // =============================================================================
 // Compiled In-Memory Content Filter + Signed Token-Weight Anti-Spam Engine
 // =============================================================================
-struct CompiledFilterSnapshot {
-    std::int64_t generation = 1;
+struct CompiledFilterData {
     std::vector<std::string> sensitive_words;
     std::vector<std::string> ad_words;
     std::unordered_set<std::string> allow_words;
@@ -129,6 +128,12 @@ struct CompiledFilterSnapshot {
         }
         spam_token_ac.build(toks, false); // norm is already normalized/lowercased!
     }
+};
+
+struct CompiledFilterSnapshot {
+    std::int64_t generation = 1;
+    // Shared immutable compiled automata & model so toggling global runtime switches is O(1) zero-copy.
+    std::shared_ptr<const CompiledFilterData> data;
 
     // Global runtime override
     bool global_comments_enabled = true;
@@ -137,19 +142,22 @@ struct CompiledFilterSnapshot {
 };
 
 struct FilterEngineState {
+    std::mutex init_mu;   // Serializes cold-start DB bootstrap so concurrent requests compile once.
     std::mutex writer_mu; // ONLY acquired by rare admin filter/policy updates, NEVER on read path!
     std::shared_ptr<const CompiledFilterSnapshot> canonical_snap;
     WaitFreeStripedRcu<CompiledFilterSnapshot> rcu_;
     std::atomic<bool> loaded_from_db{false};
 
     FilterEngineState() {
-        auto init = std::make_shared<CompiledFilterSnapshot>();
-        init->token_weights = {
+        auto data = std::make_shared<CompiledFilterData>();
+        data->token_weights = {
             {"casino", 2.4}, {"crypto", 1.8}, {"viagra", 3.0}, {"free-money", 2.8},
             {"telegram", 1.2}, {"whatsapp", 1.2}, {"加微", 2.5}, {"代开发票", 3.2},
             {"博彩", 3.0}, {"兼职刷单", 3.2}, {"点击链接", 2.0}, {"vx", 1.5},
         };
-        init->compile_spam_token_ac();
+        data->compile_spam_token_ac();
+        auto init = std::make_shared<CompiledFilterSnapshot>();
+        init->data = std::move(data);
         canonical_snap = init;
         rcu_.store(std::move(init));
     }
@@ -159,14 +167,21 @@ struct FilterEngineState {
         return rcu_.load();
     }
 
+    [[nodiscard]] std::shared_ptr<const CompiledFilterSnapshot> ensure_loaded(pg::PgConnection& db) {
+        if (loaded_from_db.load(std::memory_order_acquire)) return snapshot();
+        std::lock_guard lk(init_mu);
+        if (loaded_from_db.load(std::memory_order_acquire)) return snapshot();
+        try {
+            return reload_from_db(db);
+        } catch (...) {
+            return snapshot();
+        }
+    }
+
     std::shared_ptr<const CompiledFilterSnapshot> reload_from_db(pg::PgConnection& db) {
         auto prev = snapshot();
-        auto next = std::make_shared<CompiledFilterSnapshot>();
-        next->generation = prev->generation + 1;
-        next->global_comments_enabled = prev->global_comments_enabled;
-        next->global_anonymous_enabled = prev->global_anonymous_enabled;
-        next->global_pre_moderation = prev->global_pre_moderation;
-        next->token_weights = prev->token_weights;
+        auto next_data = std::make_shared<CompiledFilterData>();
+        next_data->token_weights = prev->data->token_weights;
 
         const auto& norm = tc_sc_normalizer();
         auto drows = db.query(
@@ -185,9 +200,9 @@ struct FilterEngineState {
                 if (!line.empty() && !line.starts_with('#')) {
                     std::string nw = norm.normalize(line);
                     if (!nw.empty()) {
-                        if (kind == "sensitive") next->sensitive_words.push_back(std::move(nw));
-                        else if (kind == "ad") next->ad_words.push_back(std::move(nw));
-                        else if (kind == "allow") next->allow_words.insert(std::move(nw));
+                        if (kind == "sensitive") next_data->sensitive_words.push_back(std::move(nw));
+                        else if (kind == "ad") next_data->ad_words.push_back(std::move(nw));
+                        else if (kind == "allow") next_data->allow_words.insert(std::move(nw));
                     }
                 }
                 if (nl == std::string_view::npos) break;
@@ -195,32 +210,34 @@ struct FilterEngineState {
             }
         }
         std::vector<std::string_view> sens_views, ad_views;
-        sens_views.reserve(next->sensitive_words.size());
-        for (const auto& w : next->sensitive_words) sens_views.push_back(w);
-        ad_views.reserve(next->ad_words.size());
-        for (const auto& w : next->ad_words) ad_views.push_back(w);
-        next->sensitive_ac.build(sens_views, true);
-        next->ad_ac.build(ad_views, true);
+        sens_views.reserve(next_data->sensitive_words.size());
+        for (const auto& w : next_data->sensitive_words) sens_views.push_back(w);
+        ad_views.reserve(next_data->ad_words.size());
+        for (const auto& w : next_data->ad_words) ad_views.push_back(w);
+        next_data->sensitive_ac.build(sens_views, true);
+        next_data->ad_ac.build(ad_views, true);
 
         auto mrows = db.query(
             "SELECT id, version, threshold, weights_json FROM public.v1_antispam_model WHERE active ORDER BY version DESC LIMIT 1");
         if (!mrows.empty()) {
-            next->model_id = mrows[0][0].as_str();
-            next->model_version = mrows[0][1].as_i32();
-            next->threshold = mrows[0][2].as_f64(0.75);
+            next_data->model_id = mrows[0][0].as_str();
+            next_data->model_version = mrows[0][1].as_i32();
+            next_data->threshold = mrows[0][2].as_f64(0.75);
             if (auto wdoc = json::parse(mrows[0][3].as_str()); wdoc && wdoc->is_object()) {
-                if (auto* b = wdoc->find("bias")) next->bias = b->as_f64(-2.2);
-                if (auto* uw = wdoc->find("urlWeight")) next->url_weight = uw->as_f64(1.4);
+                if (auto* b = wdoc->find("bias")) next_data->bias = b->as_f64(-2.2);
+                if (auto* uw = wdoc->find("urlWeight")) next_data->url_weight = uw->as_f64(1.4);
                 if (auto* tw = wdoc->find("tokens"); tw && tw->is_object()) {
-                    next->token_weights.clear();
+                    next_data->token_weights.clear();
                     for (const auto& [tk, tv] : tw->as_object()) {
-                        next->token_weights[norm.normalize(tk)] = tv.as_f64(0.0);
+                        next_data->token_weights[norm.normalize(tk)] = tv.as_f64(0.0);
                     }
                 }
             }
         }
-        next->compile_spam_token_ac();
+        next_data->compile_spam_token_ac();
 
+        auto next = std::make_shared<CompiledFilterSnapshot>();
+        next->data = std::move(next_data);
         std::lock_guard lk(writer_mu);
         next->generation = canonical_snap->generation + 1;
         next->global_comments_enabled = canonical_snap->global_comments_enabled;
@@ -238,7 +255,7 @@ FilterEngineState& filter_engine() {
     return eng;
 }
 
-[[nodiscard]] double score_antispam(const CompiledFilterSnapshot& snap, std::string_view raw, std::string_view norm) {
+[[nodiscard]] double score_antispam(const CompiledFilterData& snap, std::string_view raw, std::string_view norm) {
     double z = snap.bias;
     // URL density signal
     std::size_t urls = 0;
@@ -303,11 +320,8 @@ ContentScreeningDecision screen_comment_content(
     std::string_view region_code,
     std::string_view body,
     bool is_anonymous) {
-    auto& eng = filter_engine();
-    auto snap = eng.snapshot();
-    if (!eng.loaded_from_db.load(std::memory_order_acquire)) {
-        try { snap = eng.reload_from_db(db); } catch (...) {}
-    }
+    auto snap = filter_engine().ensure_loaded(db);
+    const auto& data = *snap->data;
 
     ContentScreeningDecision dec{};
     dec.requires_moderation = snap->global_pre_moderation;
@@ -406,29 +420,29 @@ ContentScreeningDecision screen_comment_content(
 
     std::string norm = tc_sc_normalizer().normalize(body);
 
-    // DFA Aho-Corasick multi-pattern scan (zero heap allocations during scan!)
-    snap->sensitive_ac.scan(norm, [&](const FlatAcAutomaton::Match& m) {
-        if (m.pattern_id < snap->sensitive_words.size()) {
-            const auto& w = snap->sensitive_words[m.pattern_id];
-            if (!snap->allow_words.contains(w)) dec.matched_sensitive.push_back(w);
+    // Compact hybrid Aho-Corasick multi-pattern scan (zero heap allocations during scan!)
+    data.sensitive_ac.scan(norm, [&](const FlatAcAutomaton::Match& m) {
+        if (m.pattern_id < data.sensitive_words.size()) {
+            const auto& w = data.sensitive_words[m.pattern_id];
+            if (!data.allow_words.contains(w)) dec.matched_sensitive.push_back(w);
         }
         return dec.matched_sensitive.size() < 8;
     });
-    snap->ad_ac.scan(norm, [&](const FlatAcAutomaton::Match& m) {
-        if (m.pattern_id < snap->ad_words.size()) {
-            const auto& w = snap->ad_words[m.pattern_id];
-            if (!snap->allow_words.contains(w)) dec.matched_ad.push_back(w);
+    data.ad_ac.scan(norm, [&](const FlatAcAutomaton::Match& m) {
+        if (m.pattern_id < data.ad_words.size()) {
+            const auto& w = data.ad_words[m.pattern_id];
+            if (!data.allow_words.contains(w)) dec.matched_ad.push_back(w);
         }
         return dec.matched_ad.size() < 8;
     });
 
-    dec.spam_score = score_antispam(*snap, body, norm);
+    dec.spam_score = score_antispam(data, body, norm);
     if (!dec.matched_sensitive.empty() && auto_block_kw) {
         dec.blocked = true;
         dec.reason = "Comment rejected by sensitive content filter.";
         return dec;
     }
-    if (!dec.matched_ad.empty() || dec.spam_score >= snap->threshold) {
+    if (!dec.matched_ad.empty() || dec.spam_score >= data.threshold) {
         dec.requires_moderation = true;
         if (dec.spam_score >= 0.96) {
             dec.blocked = true;
@@ -473,27 +487,29 @@ void map_v1_moderation_filter_endpoints(http::Router& router, ServerRuntimeConte
         auto pending = db.scalar("SELECT COUNT(*) FROM public.comment WHERE moderation_status = 0 AND NOT deleted")->as_i64(0);
         auto dicts = db.scalar("SELECT COUNT(*) FROM public.v1_filter_dictionary WHERE enabled")->as_i64(0);
         auto regions = db.scalar("SELECT COUNT(*) FROM public.v1_region_legal_policy")->as_i64(0);
-        auto snap = filter_engine().snapshot();
+        auto snap = filter_engine().ensure_loaded(db);
+        const auto& data = *snap->data;
         return json::obj(
             "pendingComments", pending,
             "enabledDictionaries", dicts,
-            "sensitiveWordCount", snap->sensitive_words.size(),
-            "adWordCount", snap->ad_words.size(),
+            "sensitiveWordCount", data.sensitive_words.size(),
+            "adWordCount", data.ad_words.size(),
             "regionPolicyCount", regions,
-            "modelId", snap->model_id,
-            "modelThreshold", snap->threshold,
+            "modelId", data.model_id,
+            "modelThreshold", data.threshold,
             "generation", snap->generation);
     });
 
-    add_admin_route(router, runtime, Method::Get, "/api/binary/author/moderation/runtime/status", [](pg::PgConnection&, const AuthenticatedActor&, const http::Request&) {
-        auto snap = filter_engine().snapshot();
+    add_admin_route(router, runtime, Method::Get, "/api/binary/author/moderation/runtime/status", [](pg::PgConnection& db, const AuthenticatedActor&, const http::Request&) {
+        auto snap = filter_engine().ensure_loaded(db);
+        const auto& data = *snap->data;
         return json::obj(
             "globalCommentsEnabled", snap->global_comments_enabled,
             "globalAnonymousEnabled", snap->global_anonymous_enabled,
             "globalPreModeration", snap->global_pre_moderation,
             "filterGeneration", snap->generation,
-            "sensitiveTerms", snap->sensitive_words.size(),
-            "adTerms", snap->ad_words.size());
+            "sensitiveTerms", data.sensitive_words.size(),
+            "adTerms", data.ad_words.size());
     });
 
     router.add(Method::Post, "/api/binary/author/moderation/runtime/global-state", [&runtime](const http::Request& req) {
@@ -592,8 +608,8 @@ void map_v1_moderation_filter_endpoints(http::Router& router, ServerRuntimeConte
         return aeds_json_resp(json::obj(
             "reloaded", true,
             "generation", compiled->generation,
-            "sensitiveTerms", compiled->sensitive_words.size(),
-            "adTerms", compiled->ad_words.size()));
+            "sensitiveTerms", compiled->data->sensitive_words.size(),
+            "adTerms", compiled->data->ad_words.size()));
     }, {RatePolicy::Command, true});
 
     auto toggle_dict = [&runtime](const http::Request& req, bool enable) {
@@ -630,14 +646,15 @@ void map_v1_moderation_filter_endpoints(http::Router& router, ServerRuntimeConte
     }, {RatePolicy::Command, true});
 
     // 4. Signed Token-Weight Anti-Spam Model (Status, Reload/Install, Rollback, Runtime Score, Replay Preview)
-    add_admin_route(router, runtime, Method::Get, "/api/binary/author/moderation/model/status", [](pg::PgConnection&, const AuthenticatedActor&, const http::Request&) {
-        auto snap = filter_engine().snapshot();
+    add_admin_route(router, runtime, Method::Get, "/api/binary/author/moderation/model/status", [](pg::PgConnection& db, const AuthenticatedActor&, const http::Request&) {
+        auto snap = filter_engine().ensure_loaded(db);
+        const auto& data = *snap->data;
         return json::obj(
-            "modelId", snap->model_id,
-            "version", static_cast<std::int64_t>(snap->model_version),
-            "threshold", snap->threshold,
-            "bias", snap->bias,
-            "tokenCount", snap->token_weights.size());
+            "modelId", data.model_id,
+            "version", static_cast<std::int64_t>(data.model_version),
+            "threshold", data.threshold,
+            "bias", data.bias,
+            "tokenCount", data.token_weights.size());
     });
 
     router.add(Method::Post, "/api/binary/author/moderation/model/reload", [&runtime](const http::Request& req) {
@@ -668,7 +685,7 @@ void map_v1_moderation_filter_endpoints(http::Router& router, ServerRuntimeConte
             }
             compiled = filter_engine().reload_from_db(db);
         });
-        return aeds_json_resp(json::obj("reloaded", true, "modelId", compiled->model_id, "threshold", compiled->threshold));
+        return aeds_json_resp(json::obj("reloaded", true, "modelId", compiled->data->model_id, "threshold", compiled->data->threshold));
     }, {RatePolicy::Command, true});
 
     router.add(Method::Post, "/api/binary/author/moderation/model/rollback", [&runtime](const http::Request& req) {

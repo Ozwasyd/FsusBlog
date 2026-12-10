@@ -256,6 +256,83 @@ class V1ModerationAndZkCommentsE2ETest(unittest.TestCase):
             self.assertEqual(status, 200)
             self.assertEqual(json.loads(decode_aeds(body)[1])["issuerPublicKeyHash"], expected_hash)
 
+    def test_04_builtin_default_dictionaries_seeded_and_active(self) -> None:
+        with isolated_stack(prefix="fsusv3_e2e_defdict_") as s:
+            _, _, auth = s.ensure_admin()
+
+            # Cold-start overview must lazily compile seeded dictionaries and report non-zero counts immediately.
+            st, _, _, raw = s.req("GET", "/api/binary/author/moderation/overview", headers=auth)
+            self.assertEqual(st, 200, raw)
+            ov = json.loads(decode_aeds(raw)[1])
+            self.assertEqual(ov["enabledDictionaries"], 2)
+            self.assertGreaterEqual(ov["sensitiveWordCount"], 7000)
+            self.assertGreaterEqual(ov["adWordCount"], 50)
+
+            st, _, _, raw = s.req("GET", "/api/binary/author/moderation/dictionaries", headers=auth)
+            self.assertEqual(st, 200, raw)
+            dicts = {d["id"]: d for d in json.loads(decode_aeds(raw)[1])["dictionaries"]}
+            self.assertIn("default-sensitive", dicts)
+            self.assertIn("default-ad", dicts)
+            self.assertTrue(dicts["default-sensitive"]["enabled"])
+            self.assertTrue(dicts["default-ad"]["enabled"])
+            self.assertEqual(dicts["default-sensitive"]["kind"], "sensitive")
+            self.assertEqual(dicts["default-ad"]["kind"], "ad")
+            self.assertGreaterEqual(dicts["default-sensitive"]["wordCount"], 7000)
+            self.assertGreaterEqual(dicts["default-ad"]["wordCount"], 50)
+
+            # Sensitive hit (including TC->SC folding) -> hard blocked.
+            st, _, _, raw = s.req(
+                "POST", "/api/binary/author/moderation/replay/preview",
+                encode_aeds(240, json.dumps({"text": "違規測試：出售雷管配方", "regionCode": "CN"}).encode()),
+                auth,
+            )
+            self.assertEqual(st, 200, raw)
+            sens_res = json.loads(decode_aeds(raw)[1])
+            self.assertTrue(sens_res["blocked"])
+            self.assertGreaterEqual(len(sens_res["matchedSensitive"]), 1)
+
+            # Ad hit -> flagged for pre-moderation, not hard-blocked by keyword filter.
+            st, _, _, raw = s.req(
+                "POST", "/api/binary/author/moderation/replay/preview",
+                encode_aeds(240, json.dumps({"text": "欢迎联系我私聊赚钱，日入过千", "regionCode": "GLOBAL"}).encode()),
+                auth,
+            )
+            self.assertEqual(st, 200, raw)
+            ad_res = json.loads(decode_aeds(raw)[1])
+            self.assertFalse(ad_res["blocked"])
+            self.assertTrue(ad_res["requiresModeration"])
+            self.assertGreaterEqual(len(ad_res["matchedAd"]), 1)
+
+            # Benign technical Chinese/English comment -> clean pass.
+            st, _, _, raw = s.req(
+                "POST", "/api/binary/author/moderation/replay/preview",
+                encode_aeds(240, json.dumps({"text": "我在北京写 C++23 gcd 与前端 JS 代理代码，非常安全可靠。", "regionCode": "GLOBAL"}).encode()),
+                auth,
+            )
+            self.assertEqual(st, 200, raw)
+            clean_res = json.loads(decode_aeds(raw)[1])
+            self.assertFalse(clean_res["blocked"])
+            self.assertEqual(clean_res["matchedSensitive"], [])
+            self.assertEqual(clean_res["matchedAd"], [])
+
+            # Toggling global runtime switches must share compiled automata without losing dictionary terms.
+            st, _, _, raw = s.req(
+                "POST", "/api/binary/author/moderation/runtime/global-state",
+                encode_aeds(240, json.dumps({
+                    "globalCommentsEnabled": True,
+                    "globalAnonymousEnabled": True,
+                    "globalPreModeration": False,
+                }).encode()),
+                auth,
+            )
+            self.assertEqual(st, 200, raw)
+            st, _, _, raw = s.req("GET", "/api/binary/author/moderation/runtime/status", headers=auth)
+            self.assertEqual(st, 200, raw)
+            rt = json.loads(decode_aeds(raw)[1])
+            self.assertFalse(rt["globalPreModeration"])
+            self.assertEqual(rt["sensitiveTerms"], ov["sensitiveWordCount"])
+            self.assertEqual(rt["adTerms"], ov["adWordCount"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -62,11 +62,11 @@ Two Python 3 zero-dependency generators produce checked-in C++23 modules (automa
    - Emits `src/wire/wire_generated.cppm` (`export module fsus.wire.generated`) containing compile-time `KnownFrameBits`, `FrameHeader`, descriptor-driven `FieldDesc` record codecs, and semantic validator declarations.
    - Never hand-edit `src/wire/wire_generated.cppm`.
 2. **Embedded Resource Generator (`python3 tools/embed_resources.py`)**:
-   - Embeds **14** repository files as `alignas(64)` static byte arrays into `src/base/resources.cppm` and `src/base/resources.cpp` (`export module fsus.resources`):
+   - Embeds **16** repository files as `alignas(64)` static byte arrays into `src/base/resources.cppm` and `src/base/resources.cpp` (`export module fsus.resources`):
      - `sql/01-core.sql` (`sql_01_core`), `sql/02-authoring.sql` (`sql_02_authoring`), `sql/03-community.sql` (`sql_03_community`), `sql/04-operations.sql` (`sql_04_operations`), `sql/05-v1-fusion.sql` (`sql_05_v1_fusion`), `sql/optional/private-media-import-origin.sql` (`sql_opt_private_media_import_origin`)
      - `contracts/comment_v5.circuit.json` (`zk_comment_v5_circuit_json`), `contracts/site-locales.json` (`site_locales_json`), `contracts/public-navigation.json` (`public_navigation_json`), `contracts/search-lexicon.json` (`search_lexicon_json`), `contracts/search-sc-tc-map.json` (`search_sc_tc_map_json`)
-     - `data/CaseFolding.txt` (`unicode17_case_folding_txt`), `data/pdf-render.py` (`pdf_render_py`), `data/linux-pdf-fonts.conf` (`linux_pdf_fonts_conf`)
-   - Always rerun `python3 tools/embed_resources.py` after modifying any of those 14 files.
+     - `data/CaseFolding.txt` (`unicode17_case_folding_txt`), `data/pdf-render.py` (`pdf_render_py`), `data/linux-pdf-fonts.conf` (`linux_pdf_fonts_conf`), `data/default-sensitive-words.txt` (`default_sensitive_words_txt`), `data/default-ad-words.txt` (`default_ad_words_txt`)
+   - Always rerun `python3 tools/embed_resources.py` after modifying any of those 16 files.
 
 3. **Freestanding Browser PQC Wasm Generator (`python3 tools/build_wasm.py`)**:
    - Compiles freestanding zero-libc `wasm/pq_wasm.cpp` (`--target=wasm32 -O3 -flto -nostdlib -fuse-ld=wasm-ld`) into `web/contracts/pq-crypto.generated.ts`, embedding FIPS 202 (Keccak/SHAKE), FIPS 204 ML-DSA-65 (keygen/sign/verify + RFC 9881 SPKI parser), and FIPS 180-4 SHA-384 + batched SHA-384 PoW solver.
