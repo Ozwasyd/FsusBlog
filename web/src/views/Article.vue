@@ -2,19 +2,20 @@
 import { t } from '../siteLocale'
 import { siteTitle } from '../siteBrand'
 import { computed, nextTick, ref, shallowRef, watch } from 'vue'
-import { RouterLink, useRoute } from 'vue-router'
+import { RouterLink, useRoute, useRouter } from 'vue-router'
 import { FsusAlert, FsusButton } from '@ozwasyd/fsusui'
 import '@ozwasyd/fsusui/styles/markdown.css'
 import { FsusMarkdownRenderer } from '@ozwasyd/fsusui/markdown'
 import { api, ApiError, ProtocolError } from '../../contracts/client'
-import { fetchPublicArticleMedia, managedArticleCoverDigest, type PublicArticleImage } from '../../contracts/published-media'
+import { managedArticleCoverDigest, type PublicArticleImage } from '../../contracts/published-media'
 import { useArticleReadProof } from '../article-read-proof'
-import { readInitialArticle, visibleReadingBlock } from '../publicEntry'
+import { loadArticleMedia, readInitialArticle, visibleReadingBlock } from '../publicEntry'
 import ArticleComments from '../components/ArticleComments.vue'
 import ArticleMarkdownScope from '../components/ArticleMarkdownScope.vue'
 import ArticleNeighbors from '../components/ArticleNeighbors.vue'
 
 const route = useRoute()
+const router = useRouter()
 const article = shallowRef<Awaited<ReturnType<typeof api.publicArticle>>>()
 const readBody = ref<HTMLElement | null>(null)
 const serverBodyHost = ref<HTMLElement | null>(null)
@@ -161,13 +162,15 @@ watch([() => route.params.id, retry], async ([id], _, cleanup) => {
   error.value = ''
   const articleId = Number(id)
   const current = () => !request.signal.aborted && route.params.id === id
-  const initial = readInitialArticle(articleId)
+  const initial = readInitialArticle(router.currentRoute.value, request.signal)
   let value: Awaited<ReturnType<typeof api.publicArticle>>
+  let prefetchedMedia: Promise<readonly PublicArticleImage[]> | undefined
   try {
-    value = initial?.value ?? await api.publicArticle(articleId, request.signal)
+    const prefetched = initial && await initial.value
+    value = prefetched?.detail ?? await api.publicArticle(articleId, request.signal)
     if (!current()) return
     if (value.id !== articleId) throw new ProtocolError('Unexpected article coordinates.')
-    images.value = initial?.images
+    prefetchedMedia = prefetched?.images
     if (nativeMarkdown) serverReading.value = initial?.serverReading
     article.value = value
     document.title = `${value.title} · ${siteTitle.value}`
@@ -178,10 +181,9 @@ watch([() => route.params.id, retry], async ([id], _, cleanup) => {
     if (current()) busy.value = false
   }
 
-  if (!value.hasPublishedMedia || images.value !== undefined) return
+  if (!value.hasPublishedMedia) return
   try {
-    const signal = AbortSignal.any([request.signal, AbortSignal.timeout(5_000)])
-    const loaded = await fetchPublicArticleMedia(articleId, value.publication, signal)
+    const loaded = await (prefetchedMedia ?? loadArticleMedia(value, request.signal))
     if (current()) images.value = loaded
   } catch {
     if (current()) imageLoadFailed.value = true

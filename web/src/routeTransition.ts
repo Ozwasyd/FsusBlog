@@ -1,7 +1,7 @@
 import { nextTick } from 'vue'
 import type { RouteLocationNormalized, Router } from 'vue-router'
 import { resolveMotionPreference } from '@ozwasyd/fsusui/motion'
-import { preloadPublicRoute } from './publicEntry'
+import { cancelPublicArticlePrefetch, preloadPublicRoute } from './publicEntry'
 import { runSiteViewTransition } from './viewTransition'
 
 const prefetchBudgetMs = 220
@@ -114,11 +114,13 @@ export function installRouteTransitions(router: Router): void {
     pendingFallbackFade = true
   })
 
-  router.afterEach(() => {
+  router.afterEach((to, _from, failure) => {
+    if (failure) cancelPublicArticlePrefetch(to)
     flushPendingUpdate()
   })
 
-  router.onError(() => {
+  router.onError((_error, to) => {
+    cancelPublicArticlePrefetch(to)
     prefetchAbort?.abort()
     prefetchAbort = undefined
     pendingFallbackFade = false
