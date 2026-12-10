@@ -213,7 +213,7 @@ public:
 
     explicit ColdArticleCache(std::size_t max_bytes = 96 * 1024 * 1024);
 
-    // Strictly non-blocking O(1) probe for the network reactor thread (uses try_to_lock: NEVER waits or renders!)
+    // The reactor takes a wait-free RCU guard and scans one shard's read-only index without waiting or rendering.
     [[nodiscard]] std::shared_ptr<const PublishedArticleArtifact> try_get_nonblocking(
         std::int32_t article_id, ArticleArtifactFormat format) noexcept;
 
@@ -230,8 +230,9 @@ public:
 private:
     friend class Publications;
 
-    void reuse_html_from(const ColdArticleCache& previous,
-                         FunctionRef<bool(std::int32_t, const PublishedArticleArtifact&)> reusable);
+    void reuse_artifacts_from(
+        const ColdArticleCache& previous,
+        FunctionRef<bool(std::int32_t, ArticleArtifactFormat, const PublishedArticleArtifact&)> reusable);
     [[nodiscard]] static std::size_t artifact_bytes(const PublishedArticleArtifact& artifact) noexcept;
 
     struct LruItem {

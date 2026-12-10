@@ -1377,9 +1377,9 @@ std::size_t ColdArticleCache::artifact_bytes(const PublishedArticleArtifact& art
            artifact.page_html.size() + artifact.page_html_gzip.size() + 128;
 }
 
-void ColdArticleCache::reuse_html_from(
+void ColdArticleCache::reuse_artifacts_from(
     const ColdArticleCache& previous,
-    FunctionRef<bool(std::int32_t, const PublishedArticleArtifact&)> reusable) {
+    FunctionRef<bool(std::int32_t, ArticleArtifactFormat, const PublishedArticleArtifact&)> reusable) {
     // Only the snapshot builder can touch the new shards until publication.
     for (std::size_t i = 0; i < NumShards; ++i) {
         // Own only this immutable index while building, without pinning an old RCU slot.
@@ -1392,12 +1392,14 @@ void ColdArticleCache::reuse_html_from(
             std::shared_ptr<ShardIndex> read_index;
             std::size_t bytes = 0;
             for (const auto& entry : *previous_index) {
-                if ((entry.key & 1u) != static_cast<std::uint8_t>(ArticleArtifactFormat::Html) ||
-                    !entry.art || entry.art->sfc_requested || entry.art->page_html.empty()) continue;
+                const auto format = static_cast<ArticleArtifactFormat>(entry.key & 1u);
+                if (!entry.art || entry.art->sfc_requested) continue;
+                const auto& body = format == ArticleArtifactFormat::Aeds ? entry.art->detail_aeds : entry.art->page_html;
+                if (body.empty()) continue;
                 const std::size_t entry_bytes = artifact_bytes(*entry.art);
                 if (entry_bytes > max_bytes_per_shard_ - bytes) continue;
                 const auto id = std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(entry.key >> 1));
-                if (!reusable(id, *entry.art)) continue;
+                if (!reusable(id, format, *entry.art)) continue;
 
                 lru.push_back({entry.key, entry_bytes, entry.art});
                 index.emplace(entry.key, std::prev(lru.end()));
@@ -2741,21 +2743,26 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
     if (extra_sfc) {
         snap->prewarmed_articles.emplace(source.articles[*extra_sfc].id, prepare_article(*extra_sfc));
     }
-    if (can_reuse_same_base && prev_snap->cold_article_cache) {
-        snap->cold_article_cache->reuse_html_from(*prev_snap->cold_article_cache,
-            [&](std::int32_t id, const PublishedArticleArtifact& artifact) {
+    if (prev_snap && prev_snap->cold_article_cache && snap->prewarmed_articles.size() < source.articles.size()) {
+        snap->cold_article_cache->reuse_artifacts_from(*prev_snap->cold_article_cache,
+            [&](std::int32_t id, ArticleArtifactFormat format, const PublishedArticleArtifact& artifact) {
+                if (format == ArticleArtifactFormat::Html && !can_reuse_same_base) return false;
                 const auto slot = snap->article_index_by_id.find(id);
                 if (slot == snap->article_index_by_id.end() || snap->prewarmed_articles.contains(id)) return false;
                 const auto previous_slot = reused_prev_slot[slot->second];
                 if (previous_slot == std::numeric_limits<std::uint32_t>::max()) return false;
                 // The manifest already proved the article ID, revision, publication ID, and shared text.
-                // Ordinary cold HTML additionally renders the publication time and any prepared body.
                 const auto& article = snap->articles[slot->second];
                 const auto& previous = prev_snap->articles[previous_slot];
                 const bool has_cover = snap->articles_with_published_media.contains(id) || !article.cover_url.empty();
+                if (artifact.has_cover != has_cover) return false;
+                // The binary detail includes live article metadata independently of the page shell.
+                if (format == ArticleArtifactFormat::Aeds) {
+                    return article.scheduled_at_ms == previous.scheduled_at_ms &&
+                           article_artifact_meta_equal(article, previous);
+                }
                 return article.published_at_ms == previous.published_at_ms &&
-                       article.body_html == previous.body_html && article.cover_url == previous.cover_url &&
-                       artifact.has_cover == has_cover;
+                       article.body_html == previous.body_html && article.cover_url == previous.cover_url;
             });
     }
 
