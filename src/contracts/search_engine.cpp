@@ -2258,7 +2258,9 @@ std::optional<std::vector<std::uint8_t>> create_fspk_delta_patch(
     std::span<const std::uint8_t> target_bytes,
     std::size_t max_patch_bytes) {
     if (previous_bytes.empty() || target_bytes.empty()) return std::nullopt;
-    const auto [prefix, suffix] = common_prefix_suffix_swar(previous_bytes, target_bytes);
+    const auto [prefix, suffix] = previous_bytes.data() == target_bytes.data()
+        ? std::pair{std::min(previous_bytes.size(), target_bytes.size()), std::size_t{0}}
+        : common_prefix_suffix_swar(previous_bytes, target_bytes);
 
     const std::size_t mid_len = target_bytes.size() - prefix - suffix;
     const std::size_t patch_len = 24 + mid_len;
