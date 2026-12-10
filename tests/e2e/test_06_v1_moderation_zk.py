@@ -260,17 +260,13 @@ class V1ModerationAndZkCommentsE2ETest(unittest.TestCase):
         with isolated_stack(prefix="fsusv3_e2e_defdict_") as s:
             _, _, auth = s.ensure_admin()
 
-            # Cold-start overview must lazily compile seeded dictionaries and report non-zero counts immediately.
-            st, _, _, raw = s.req("GET", "/api/binary/author/moderation/overview", headers=auth)
-            self.assertEqual(st, 200, raw)
-            ov = json.loads(decode_aeds(raw)[1])
-            self.assertEqual(ov["enabledDictionaries"], 2)
-            self.assertGreaterEqual(ov["sensitiveWordCount"], 7000)
-            self.assertGreaterEqual(ov["adWordCount"], 50)
-
+            # The dictionary listing reads the snapshot directly, before any route can load it.
+            # Seeded rules must already be compiled when the listener becomes ready.
             st, _, _, raw = s.req("GET", "/api/binary/author/moderation/dictionaries", headers=auth)
             self.assertEqual(st, 200, raw)
-            dicts = {d["id"]: d for d in json.loads(decode_aeds(raw)[1])["dictionaries"]}
+            listing = json.loads(decode_aeds(raw)[1])
+            self.assertGreater(listing["generation"], 0)
+            dicts = {d["id"]: d for d in listing["dictionaries"]}
             self.assertIn("default-sensitive", dicts)
             self.assertIn("default-ad", dicts)
             self.assertTrue(dicts["default-sensitive"]["enabled"])
@@ -279,6 +275,14 @@ class V1ModerationAndZkCommentsE2ETest(unittest.TestCase):
             self.assertEqual(dicts["default-ad"]["kind"], "ad")
             self.assertGreaterEqual(dicts["default-sensitive"]["wordCount"], 7000)
             self.assertGreaterEqual(dicts["default-ad"]["wordCount"], 50)
+
+            st, _, _, raw = s.req("GET", "/api/binary/author/moderation/overview", headers=auth)
+            self.assertEqual(st, 200, raw)
+            ov = json.loads(decode_aeds(raw)[1])
+            self.assertEqual(ov["generation"], listing["generation"])
+            self.assertEqual(ov["enabledDictionaries"], 2)
+            self.assertGreaterEqual(ov["sensitiveWordCount"], 7000)
+            self.assertGreaterEqual(ov["adWordCount"], 50)
 
             # Sensitive hit (including TC->SC folding) -> hard blocked.
             st, _, _, raw = s.req(
