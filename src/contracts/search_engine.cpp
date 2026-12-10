@@ -2167,7 +2167,7 @@ struct WideSpoolFile {
 struct SharedPageRecord {
     std::shared_ptr<const PageCacheKey> key;
     std::shared_ptr<const std::vector<std::uint8_t>> ram_bytes; // empty when spooled to disk
-    std::shared_ptr<const std::vector<std::uint8_t>> gzip_bytes; // precompressed level-1 gzip for zero-CPU reactor send
+    std::shared_ptr<const std::vector<std::uint8_t>> gzip_bytes; // precompressed level-1 gzip for the local corpus
     std::shared_ptr<const WideSpoolFile> spool;
     std::uint64_t spool_offset = 0;
     std::size_t byte_length = 0;
@@ -2764,18 +2764,17 @@ void PublicSearchEngine::build_incremental(
             pages_to_prepare.push_back(i);
         }
 
+        // Encode and hash raw pages before deciding whether the local corpus fits.
         sys::run_heavy_cpu_batch(pages_to_prepare.size(), analysis_workers, [&](std::size_t job) {
             const auto i = pages_to_prepare[job];
             auto& rec = built_pages[i];
-            if (!rec.ram_bytes) {
-                auto raw = std::make_shared<std::vector<std::uint8_t>>(encode_fspk_v4_shard(slices[i]));
-                rec.byte_length = raw->size();
-                rec.sha256 = crypto::Sha256::hash(*raw);
-                rec.sha256_hex = to_lower_hex(rec.sha256);
-                rec.quoted_etag = std::format("\"{}\"", rec.sha256_hex);
-                rec.ram_bytes = std::move(raw);
-            }
-            if (may_build_local) precompress_local(rec);
+            if (rec.ram_bytes) return;
+            auto raw = std::make_shared<std::vector<std::uint8_t>>(encode_fspk_v4_shard(slices[i]));
+            rec.byte_length = raw->size();
+            rec.sha256 = crypto::Sha256::hash(*raw);
+            rec.sha256_hex = to_lower_hex(rec.sha256);
+            rec.quoted_etag = std::format("\"{}\"", rec.sha256_hex);
+            rec.ram_bytes = std::move(raw);
         });
 
         page_metas.reserve(built_pages.size());
@@ -2800,18 +2799,20 @@ void PublicSearchEngine::build_incremental(
             logical_bytes <= wire::limits::SearchWideCorpusTotalBytes;
         const bool spool_wide = keep_wide && logical_bytes > wide_ram_cap_bytes;
 
-        // A matched disk page needs RAM only when the current build will serve
-        // it there. Restoring local pages also restores their gzip variants.
+        // Only admitted local pages need gzip. A matched disk page is added
+        // to this pass only when the current build needs its resident bytes.
         if (keep_local || (keep_wide && !spool_wide)) {
-            std::vector<std::size_t> pages_to_restore;
+            if (!keep_local) pages_to_prepare.clear();
             for (std::size_t i = 0; i < built_pages.size(); ++i) {
-                if (!built_pages[i].ram_bytes) pages_to_restore.push_back(i);
+                if (!built_pages[i].ram_bytes) pages_to_prepare.push_back(i);
             }
-            sys::run_heavy_cpu_batch(pages_to_restore.size(), analysis_workers, [&](std::size_t job) {
-                auto& page = built_pages[pages_to_restore[job]];
-                auto raw = std::make_shared<std::vector<std::uint8_t>>(page.byte_length);
-                if (!read_spooled_page(page, *raw)) throw std::runtime_error("Short read restoring a wide search shard");
-                page.ram_bytes = std::move(raw);
+            sys::run_heavy_cpu_batch(pages_to_prepare.size(), analysis_workers, [&](std::size_t job) {
+                auto& page = built_pages[pages_to_prepare[job]];
+                if (!page.ram_bytes) {
+                    auto raw = std::make_shared<std::vector<std::uint8_t>>(page.byte_length);
+                    if (!read_spooled_page(page, *raw)) throw std::runtime_error("Short read restoring a wide search shard");
+                    page.ram_bytes = std::move(raw);
+                }
                 if (keep_local && !page.gzip_bytes) precompress_local(page);
             });
         }
@@ -2965,6 +2966,7 @@ void PublicSearchEngine::build_incremental(
             for (auto& page : built_pages) {
                 if (spool_wide) page.ram_bytes.reset();
                 else page.spool.reset();
+                page.gzip_bytes.reset();
             }
             next->wide_pages = std::move(built_pages);
         }
