@@ -55,6 +55,7 @@
   - Up to `kMaxQuicConnections = 4096` concurrent QUIC connections.
   - The reactor applies completed file reads before UDP receive. The receive path or the active response sweep can send the ready file data in the same turn when pacing and flow control allow it.
   - Batched datagram ingress (`sys::udp_recv_batch`, `recvmmsg` on Linux, nonblocking loop on macOS) reading batches of `64 × 2048 B` datagrams (up to 4 batch rounds per reactor turn).
+  - On macOS, a peer with an active response can yield after one full send batch during receive processing. The response sweep resumes the peer. After a short read, the reactor can take one extra receive round within the existing four-round cap.
   - Linux egress can send consecutive equal-size datagrams to one endpoint as a segmented `sendmmsg` entry. It preserves original packet boundaries and reports the accepted original prefix, with ordinary sends available for unaccepted datagrams when a group is rejected.
   - Lock-free `LockFreeMpscQueue<CompletedH3Resp>` for worker-lane completions.
 - **Full Pipeline & Security Parity**:

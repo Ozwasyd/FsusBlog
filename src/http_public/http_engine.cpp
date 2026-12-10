@@ -5583,6 +5583,12 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
             constexpr std::size_t kMaxQuicConnections = 4096;
             constexpr std::size_t kLocalCidLen = 8;
             constexpr std::size_t kBatch = 64;
+            constexpr unsigned kRxBatchRounds = 4;
+#if defined(__APPLE__)
+            constexpr bool kYieldDirtyBurstToReceive = true;
+#else
+            constexpr bool kYieldDirtyBurstToReceive = false;
+#endif
 
             static constexpr std::size_t kNoIdx = std::numeric_limits<std::size_t>::max();
             struct H3PeerState {
@@ -5795,7 +5801,8 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 };
             };
 
-            auto flush_peer = [&](H3PeerState& peer, std::int64_t now_ns, bool immediate_send = false) {
+            auto flush_peer = [&](H3PeerState& peer, std::int64_t now_ns, bool immediate_send = false,
+                                  bool* receive_again = nullptr) {
                 const auto read_file = make_file_reader(peer);
                 for (unsigned burst = 0; burst < 4; ++burst) {
                     bool hit_backpressure = false;
@@ -5817,6 +5824,13 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     };
                     const std::size_t n = peer.conn.poll_transmit_direct(now_ns, alloc_slot, commit_slot, kBatch, read_file);
                     if (hit_backpressure || (n < kBatch && !peer.conn.wants_file_window_poll())) break;
+                    if (burst == 0 && receive_again && n == kBatch &&
+                        !peer.conn.is_closed() && !peer.conn.quic().is_draining() &&
+                        peer.conn.has_responding_streams()) {
+                        // The active response sweep will resume this peer after receive.
+                        *receive_again = true;
+                        break;
+                    }
                 }
                 if (immediate_send) flush_tx_batch();
                 if (const auto done = peer.conn.take_streams_completed_delta(); done > 0) {
@@ -6043,7 +6057,8 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
 
                 // 2. Receive incoming UDP datagrams in batches (recvmmsg on Linux, nonblocking batch on macOS)
                 bool did_rx = false;
-                for (unsigned batch_round = 0; batch_round < 4; ++batch_round) {
+                bool retried_short_receive = false;
+                for (unsigned batch_round = 0; batch_round < kRxBatchRounds; ++batch_round) {
                     bool would_block = false;
                     const std::size_t cnt = sys::udp_recv_batch(impl_->udp_fd, rx_ptrs, 2048, rx_meta, would_block);
                     if (cnt == 0) break;
@@ -6140,14 +6155,21 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         }
                     }
                     // Cross-peer TX batch coalescing across all dirty peers!
+                    bool receive_again = false;
+                    const bool can_receive_again = kYieldDirtyBurstToReceive && !would_block &&
+                        batch_round + 1 < kRxBatchRounds && (cnt == kBatch || !retried_short_receive);
                     for (std::size_t di = 0; di < dirty_cnt; ++di) {
                         H3PeerState* p = dirty_peers[di];
-                        flush_peer(*p, now_ns);
+                        flush_peer(*p, now_ns, false, can_receive_again ? &receive_again : nullptr);
                         if (p->conn.is_closed()) erase_peer(p);
                         else schedule_peer_timer(p);
                     }
                     flush_tx_batch();
-                    if (would_block || cnt < kBatch) break;
+                    if (would_block) break;
+                    if (cnt < kBatch) {
+                        if (!receive_again) break;
+                        retried_short_receive = true;
+                    }
                 }
 
                 // 3. Drive O(log P) intrusive indexed min-heap timers, active responding peers, and 100ms pressure feedback
