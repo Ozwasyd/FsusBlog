@@ -48,10 +48,18 @@ public:
         ProbeTraceId trace_id{};
     };
 
-    RespInfo get(std::string_view path, bool accept_gzip = true, bool capture_stage = false) {
-        std::string req = std::format(
+    [[nodiscard]] static std::string format_get_request(
+        std::uint16_t port, std::string_view path, bool accept_gzip) {
+        return std::format(
             "GET {} HTTP/1.1\r\nHost: 127.0.0.1:{}\r\nConnection: keep-alive\r\n{}\r\n",
-            path, port_, accept_gzip ? "Accept-Encoding: gzip\r\n" : "");
+            path, port, accept_gzip ? "Accept-Encoding: gzip\r\n" : "");
+    }
+
+    RespInfo get(std::string_view path, bool accept_gzip = true, bool capture_stage = false) {
+        return exchange(format_get_request(port_, path, accept_gzip), capture_stage);
+    }
+
+    RespInfo exchange(std::string_view req, bool capture_stage) {
         const std::int64_t t0 = monotonic_ns();
         sock_.write_all(as_bytes(req));
 
@@ -389,11 +397,18 @@ private:
 };
 
 struct ProbeTiming {
+    struct WaitSample {
+        std::int64_t deadline_ns = 0;
+        std::int64_t entered_ns = 0;
+        std::int64_t returned_ns = 0;
+    };
+
     std::chrono::nanoseconds span;
     std::int64_t origin_ns = 0;
     std::vector<std::int64_t> issued_ns;
     std::vector<std::int64_t> last_issued_ns;
     std::vector<unsigned> reanchors;
+    std::vector<WaitSample> initial_waits;
 
     [[nodiscard]] std::int64_t offset_ns(std::size_t slot) const noexcept {
         return span.count() * static_cast<std::int64_t>(slot) / static_cast<std::int64_t>(issued_ns.size() - 1);
@@ -420,11 +435,14 @@ LatencySummary run_keepalive_probes(std::uint16_t port, std::string_view path, i
         for (auto& samples : initial.per_client_stages) samples.reserve(static_cast<std::size_t>(reqs_per_client));
     }
     const bool scheduled = timing && timing->span.count() > 0;
+    const std::string scheduled_request = scheduled
+        ? KeepAliveBenchClient::format_get_request(port, path, true) : std::string{};
     if (timing) {
         require(total_attempted > 1, "Probe timing spans at least two request issues");
         timing->issued_ns.assign(total_attempted, 0);
         timing->last_issued_ns.assign(static_cast<std::size_t>(num_clients), 0);
         timing->reanchors.assign(static_cast<std::size_t>(num_clients), 0);
+        if (scheduled) timing->initial_waits.resize(total_attempted);
     }
     const std::int64_t t0 = monotonic_ns();
     {
@@ -463,8 +481,18 @@ LatencySummary run_keepalive_probes(std::uint16_t port, std::string_view path, i
                         if (!cli) cli = std::make_unique<KeepAliveBenchClient>(port);
                         const auto slot = static_cast<std::size_t>(i * num_clients + c);
                         const auto planned_issue_ns = scheduled ? issue_origin + timing->offset_ns(slot) : 0;
-                        if (scheduled) std::this_thread::sleep_until(ProbeWindow::time_point(planned_issue_ns));
-                        auto r = cli->get(path, true, capture_stage);
+                        if (scheduled) {
+                            // Each client writes a contiguous, private slice of the initial wait samples.
+                            auto* wait = i < reqs_per_client
+                                ? &timing->initial_waits[client * static_cast<std::size_t>(reqs_per_client) +
+                                                         static_cast<std::size_t>(i)]
+                                : nullptr;
+                            const auto entered = wait ? monotonic_ns() : 0;
+                            std::this_thread::sleep_until(ProbeWindow::time_point(planned_issue_ns));
+                            if (wait) *wait = {planned_issue_ns, entered, monotonic_ns()};
+                        }
+                        auto r = scheduled ? cli->exchange(scheduled_request, capture_stage)
+                                           : cli->get(path, true, capture_stage);
                         if (scheduled && r.issued_ns - planned_issue_ns > tolerated_lag_ns) {
                             // Retain ordinary timer jitter while discarding backlog beyond three turns on this client.
                             issue_origin += r.issued_ns - planned_issue_ns - tolerated_lag_ns;
@@ -1114,7 +1142,7 @@ void test_adversarial_tail_latency_and_reactor_isolation() {
             socket.write_all(as_bytes(partial));
         }
         const auto traces = std::span(paced_traces).subspan(first_trace, paced_clients);
-        ProbeTiming timing{.span = span, .issued_ns = {}, .last_issued_ns = {}, .reanchors = {}};
+        ProbeTiming timing{.span = span, .issued_ns = {}, .last_issued_ns = {}, .reanchors = {}, .initial_waits = {}};
         LatencySummary full_window;
         std::int64_t paced_window_start = 0;
         bool paced_window_covered = false;
@@ -1227,16 +1255,43 @@ void test_adversarial_tail_latency_and_reactor_isolation() {
                 const auto issues_before_completion = completed_in_probe > 0 ?
                     std::ranges::lower_bound(actual, first_completion) - actual.begin() : 0;
                 timing_receipt = std::format(
-                    ", planned_span={:.1f}ms, issue_span={:.1f}ms, planned_gap={:.1f}us, initial_max_issue_gap={:.1f}us, "
-                    "initial_max_nominal_lag={:.1f}us, schedule_reanchors={}, initial_issues_in_nominal_span={}, "
+                    ", planned_span={:.1f}ms, issue_span={:.1f}ms, last_full_window_issue_offset={:.1f}ms, "
+                    "planned_gap={:.1f}us, initial_max_issue_gap={:.1f}us, initial_max_nominal_lag={:.1f}us, "
+                    "schedule_reanchors={}, initial_issues_in_nominal_span={}, "
                     "initial_issues_before_first_paced_completion={}",
                     static_cast<double>(timing.span.count()) / 1e6,
-                    static_cast<double>(last_issue - actual.front()) / 1e6,
+                    static_cast<double>(actual.back() - actual.front()) / 1e6,
+                    static_cast<double>(last_issue - timing.origin_ns) / 1e6,
                     static_cast<double>(timing.offset_ns(1)) / 1000.0,
                     static_cast<double>(max_issue_gap) / 1000.0, static_cast<double>(max_issue_lag) / 1000.0,
                     std::accumulate(timing.reanchors.begin(), timing.reanchors.end(), 0u),
                     issued_in_nominal_span, issues_before_completion);
             }
+
+            std::vector<std::int64_t> late_entries;
+            std::vector<std::int64_t> wake_overshoots;
+            for (const auto& wait : timing.initial_waits) {
+                if (wait.entered_ns == 0) continue;
+                if (wait.entered_ns > wait.deadline_ns) {
+                    late_entries.push_back(wait.entered_ns - wait.deadline_ns);
+                } else {
+                    wake_overshoots.push_back(std::max<std::int64_t>(0, wait.returned_ns - wait.deadline_ns));
+                }
+            }
+            const auto p99_and_max_us = [](std::vector<std::int64_t>& samples) -> std::pair<double, double> {
+                if (samples.empty()) return {0.0, 0.0};
+                std::ranges::sort(samples);
+                const auto rank = 99 * (samples.size() - 1) / 100;
+                return {static_cast<double>(samples[rank]) / 1000.0, static_cast<double>(samples.back()) / 1000.0};
+            };
+            const auto [entry_p99, entry_max] = p99_and_max_us(late_entries);
+            const auto [wake_p99, wake_max] = p99_and_max_us(wake_overshoots);
+            timing_receipt += std::format(
+                ", initial_wait_samples={}/{}, initial_wait_late_entries={}, entry_lateness_p99={:.1f}us "
+                "entry_lateness_max={:.1f}us, initial_wait_on_time_entries={}, wake_overshoot_p99={:.1f}us "
+                "wake_overshoot_max={:.1f}us",
+                late_entries.size() + wake_overshoots.size(), timing.initial_waits.size(),
+                late_entries.size(), entry_p99, entry_max, wake_overshoots.size(), wake_p99, wake_max);
         }
         print_summary(label, hot, std::format(" [evicted={}, partial_eofs={}, exact_files={}, "
                       "initial_issues_during_pacing={}, paced_completed_in_probe={}{}]",
