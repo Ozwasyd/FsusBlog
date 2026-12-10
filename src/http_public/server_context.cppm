@@ -228,6 +228,12 @@ public:
         const std::function<Artifact()>& render_fn, WaitRegistration* deferred = nullptr);
 
 private:
+    friend class Publications;
+
+    void reuse_html_from(const ColdArticleCache& previous,
+                         FunctionRef<bool(std::int32_t, const PublishedArticleArtifact&)> reusable);
+    [[nodiscard]] static std::size_t artifact_bytes(const PublishedArticleArtifact& artifact) noexcept;
+
     struct LruItem {
         std::uint64_t key = 0;
         std::size_t bytes = 0;

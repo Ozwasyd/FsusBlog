@@ -92,6 +92,26 @@ void check_indexed_article_lists(server::ServerRuntimeContext& runtime) {
             "Large indexed page defers encoding even without gzip negotiation");
 }
 
+void republish_snapshot_fixture_article(pg::PgConnection& db, std::int32_t id) {
+    const std::array key{pg::PgParam::i32(id)};
+    pg::PgTransaction tx(db);
+    (void)db.execute(
+        "INSERT INTO public.article_revision (article_id, revision, title, body, happened_at, author_summary) "
+        "SELECT ar.article_id, ar.revision+1, ar.title, 'Baseline edit. ' || ar.body, now(), ar.author_summary "
+        "FROM public.article_publication ap JOIN public.article_revision ar "
+        "ON (ar.article_id, ar.revision) = (ap.article_id, ap.revision) WHERE ap.article_id=$1", key);
+    (void)db.execute(
+        "UPDATE public.article_publication SET revision=revision+1, publication_no=publication_no+1, "
+        "publication_id=(SELECT MAX(publication_id)+1 FROM public.article_publication), published_at=now() "
+        "WHERE article_id=$1", key);
+    (void)db.execute(
+        "UPDATE public.article a SET revision=ap.revision, published_revision=ap.revision, "
+        "publication_count=ap.publication_no, body=ar.body, updated_at=now() "
+        "FROM public.article_publication ap JOIN public.article_revision ar "
+        "ON (ar.article_id, ar.revision) = (ap.article_id, ap.revision) WHERE a.id=ap.article_id AND a.id=$1", key);
+    tx.commit();
+}
+
 void run_snapshot_incremental_read_suite(int num_articles, bool long_bodies, bool mixed_summaries) {
     using Class = pg::DbClass;
     const auto cfg = fsus::test::require_pg_config();
@@ -193,24 +213,7 @@ void run_snapshot_incremental_read_suite(int num_articles, bool long_bodies, boo
 
     for (int i = 0; i < 3; ++i) {
         rebuild(false);
-        {
-            pg::PgTransaction tx(db);
-            (void)db.execute(
-                "INSERT INTO public.article_revision (article_id, revision, title, body, happened_at, author_summary) "
-                "SELECT ar.article_id, ar.revision+1, ar.title, 'Baseline edit. ' || ar.body, now(), ar.author_summary "
-                "FROM public.article_publication ap JOIN public.article_revision ar "
-                "ON (ar.article_id, ar.revision) = (ap.article_id, ap.revision) WHERE ap.article_id=$1", key);
-            (void)db.execute(
-                "UPDATE public.article_publication SET revision=revision+1, publication_no=publication_no+1, "
-                "publication_id=(SELECT MAX(publication_id)+1 FROM public.article_publication), published_at=now() "
-                "WHERE article_id=$1", key);
-            (void)db.execute(
-                "UPDATE public.article a SET revision=ap.revision, published_revision=ap.revision, "
-                "publication_count=ap.publication_no, body=ar.body, updated_at=now() "
-                "FROM public.article_publication ap JOIN public.article_revision ar "
-                "ON (ar.article_id, ar.revision) = (ap.article_id, ap.revision) WHERE a.id=ap.article_id AND a.id=$1", key);
-            tx.commit();
-        }
+        republish_snapshot_fixture_article(db, id);
         rebuild(true);
     }
 
@@ -842,6 +845,105 @@ void test_pg_cold_artifact_format_parity() {
     lease.stop();
 }
 
+void test_pg_cold_html_reuse() {
+    using Class = pg::DbClass;
+    using Format = server::ArticleArtifactFormat;
+    constexpr std::int32_t covered_id = 1, edited_id = 2, retracted_id = 3, retained_id = 4;
+    const auto cfg = fsus::test::require_pg_config();
+    pg::PgConnection db(cfg);
+    fsus::test::SeedOptions opts{};
+    opts.num_articles = static_cast<int>(server::PublicSnapshot::kArticlePrewarmLimit) + 8;
+    (void)fsus::test::seed_dataset(db, opts);
+
+    pg::InstanceLease lease(cfg);
+    require(lease.start().ok, "InstanceLease::start schema verification");
+    auto caps = fsus::test::make_test_capabilities(fsus::test::pg_conn_string());
+    pg::PgPool pool(cfg, 1);
+    pool.prewarm(1);
+    server::Publications pubs(caps, lease);
+    const auto initial = pubs.rebuild_from_db(pool, Class::PublicRead);
+    server::InboxStreamHub inbox;
+    server::ServerRuntimeContext runtime{
+        .capabilities = caps, .lease = lease, .pool = pool, .publications = pubs, .inbox_hub = inbox
+    };
+    http::Router router;
+    server::map_public_and_media_endpoints(router, runtime);
+    http::RequestPipelineConfig config;
+    config.lease_is_current = [&] { return lease.is_current(); };
+    http::HttpServer server(router, config);
+    const auto read_html = [&](std::int32_t id) {
+        http::Request request;
+        request.on_reactor_thread = true;
+        require(http::assign_request_target(std::format("/article/{}", id), request), "Valid article request target");
+        return server.dispatch_through_pipeline(request);
+    };
+    for (auto id : {covered_id, edited_id, retracted_id, retained_id}) {
+        require(!initial->prewarmed_articles.contains(id) && initial->resolve_article_artifact(id, Format::Html),
+                "Warm each fixture article through the ordinary cold HTML path");
+    }
+    const auto retained = initial->try_resolve_article_artifact_nonblocking(retained_id, Format::Html);
+    const auto initial_edited = initial->try_resolve_article_artifact_nonblocking(edited_id, Format::Html);
+    const auto initial_aeds = initial->resolve_article_artifact(retained_id, Format::Aeds);
+    require(retained && initial_edited && initial_aeds, "The old cold artifacts are ready to compare");
+
+    republish_snapshot_fixture_article(db, initial->articles.front().id);
+    (void)db.execute_args("UPDATE public.article_read_total SET views=views+1 WHERE article_id=$1", retained_id);
+    const auto after_publish = pubs.rebuild_from_db(pool, Class::PublicRead);
+    require(after_publish->generation != initial->generation &&
+            after_publish->try_resolve_article_artifact_nonblocking(retained_id, Format::Html) == retained &&
+            !after_publish->try_resolve_article_artifact_nonblocking(retained_id, Format::Aeds),
+            "An unrelated publication carries ordinary cold HTML through a view count change and leaves AEDS cold");
+    const auto inline_html = read_html(retained_id);
+    require(inline_html.status == 200 && inline_html.worker_lane == http::WorkerLane::None &&
+            std::ranges::equal(fsus::test::resp_body_span(inline_html), retained->page_html),
+            "The first HTML request after publication returns the shared page directly on the reactor");
+    const auto fresh_aeds = after_publish->resolve_article_artifact(retained_id, Format::Aeds);
+    require(fresh_aeds && fresh_aeds->detail_aeds != initial_aeds->detail_aeds,
+            "The binary detail renders with the new view count");
+    {
+        server::Publications reference(caps, lease);
+        const auto rebuilt = reference.rebuild_from_db(pool, Class::PublicRead);
+        const auto expected = rebuilt->resolve_article_artifact(retained_id, Format::Html);
+        require(expected && retained->page_html == expected->page_html &&
+                retained->page_html_gzip == expected->page_html_gzip,
+                "Reused raw and gzip HTML match an independent render from the current database state");
+    }
+
+    republish_snapshot_fixture_article(db, edited_id);
+    (void)db.execute_args("DELETE FROM public.article_publication WHERE article_id=$1", retracted_id);
+    fsus::test::seed_public_media_projection(db);
+    (void)db.execute_args(
+        "INSERT INTO public.article_publication_cover (article_id, publication_id, asset_id) "
+        "SELECT article_id, publication_id, asset_id FROM public.article_publication_media "
+        "WHERE article_id=$1 AND ordinal=1", covered_id);
+    const auto changed = pubs.rebuild_from_db(pool, Class::PublicRead);
+    require(!changed->try_resolve_article_artifact_nonblocking(edited_id, Format::Html) &&
+            !changed->try_resolve_article_artifact_nonblocking(covered_id, Format::Html) &&
+            !changed->resolve_article_artifact(retracted_id, Format::Html) &&
+            changed->try_resolve_article_artifact_nonblocking(retained_id, Format::Html) == retained,
+            "An edit, a new cover, and a retraction prevent reuse of the affected HTML");
+    require(read_html(edited_id).worker_lane == http::WorkerLane::ColdArticle &&
+            read_html(covered_id).worker_lane == http::WorkerLane::ColdArticle && read_html(retracted_id).status == 404,
+            "The reactor defers changed pages and rejects the retracted article");
+    const auto covered = changed->resolve_article_artifact(covered_id, Format::Html);
+    require(covered && covered->has_cover,
+            "Fresh ordinary HTML carries the current media marker");
+    const auto edited = changed->resolve_article_artifact(edited_id, Format::Html);
+    require(edited && edited->page_html != initial_edited->page_html,
+            "The edited article has a freshly rendered page");
+
+    (void)db.execute_args("UPDATE public.site_config_override SET revision=1, seo_json=$1, compliance_json='{}' "
+                          "WHERE singleton",
+                          R"({"author":"Cold HTML fixture author"})");
+    const auto changed_shell = pubs.rebuild_from_db(pool, Class::PublicRead);
+    require(!changed_shell->try_resolve_article_artifact_nonblocking(retained_id, Format::Html),
+            "A shell SEO change invalidates otherwise reusable ordinary HTML");
+    const auto updated_shell = changed_shell->resolve_article_artifact(retained_id, Format::Html);
+    require(updated_shell && updated_shell->page_html != retained->page_html,
+            "Fresh ordinary HTML carries the current shell SEO");
+    lease.stop();
+}
+
 void test_pg_prewarm_parallel_parity() {
     const auto cfg = fsus::test::require_pg_config();
     pg::PgConnection db(cfg);
@@ -1105,6 +1207,7 @@ const fsus::test::Registrar reg_pub_media{"pg", "public_media_projection", fsus:
 const fsus::test::Registrar reg_comment_roots_timeout{"pg", "comment_roots_pipeline_timeout", fsus::test::Tier::Full, test_pg_comment_roots_pipeline_timeout};
 const fsus::test::Registrar reg_hot_ref{"pg", "hot_articles_refresh_parity", fsus::test::Tier::Fast, test_pg_hot_articles_refresh_parity};
 const fsus::test::Registrar reg_cold_fmt{"pg", "cold_artifact_format_parity", fsus::test::Tier::Fast, test_pg_cold_artifact_format_parity};
+const fsus::test::Registrar reg_cold_reuse{"pg", "cold_html_reuse", fsus::test::Tier::Fast, test_pg_cold_html_reuse};
 const fsus::test::Registrar reg_snap_inc{"pg", "snapshot_incremental_read_and_taxonomy", fsus::test::Tier::Fast, test_pg_snapshot_incremental_read_and_taxonomy};
 const fsus::test::Registrar reg_prewarm{"pg", "prewarm_parallel_parity", fsus::test::Tier::Full, test_pg_prewarm_parallel_parity};
 const fsus::test::Registrar reg_sitemap{"pg", "sitemap_page_boundary", fsus::test::Tier::Full, test_pg_sitemap_page_boundary};

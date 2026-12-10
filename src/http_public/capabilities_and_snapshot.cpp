@@ -1372,6 +1372,51 @@ SiteCapabilities SiteCapabilities::from_environment() {
 ColdArticleCache::ColdArticleCache(std::size_t max_bytes)
     : max_bytes_per_shard_(std::max<std::size_t>(64 * 1024, max_bytes / NumShards)) {}
 
+std::size_t ColdArticleCache::artifact_bytes(const PublishedArticleArtifact& artifact) noexcept {
+    return artifact.detail_aeds.size() + artifact.detail_aeds_gzip.size() +
+           artifact.page_html.size() + artifact.page_html_gzip.size() + 128;
+}
+
+void ColdArticleCache::reuse_html_from(
+    const ColdArticleCache& previous,
+    FunctionRef<bool(std::int32_t, const PublishedArticleArtifact&)> reusable) {
+    // Only the snapshot builder can touch the new shards until publication.
+    for (std::size_t i = 0; i < NumShards; ++i) {
+        // Own only this immutable index while building, without pinning an old RCU slot.
+        const auto previous_index = previous.shards_[i].read_index.load();
+        if (!previous_index) continue;
+        Shard& shard = shards_[i];
+        try {
+            std::list<LruItem> lru;
+            decltype(shard.index) index;
+            std::shared_ptr<ShardIndex> read_index;
+            std::size_t bytes = 0;
+            for (const auto& entry : *previous_index) {
+                if ((entry.key & 1u) != static_cast<std::uint8_t>(ArticleArtifactFormat::Html) ||
+                    !entry.art || entry.art->sfc_requested || entry.art->page_html.empty()) continue;
+                const std::size_t entry_bytes = artifact_bytes(*entry.art);
+                if (entry_bytes > max_bytes_per_shard_ - bytes) continue;
+                const auto id = std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(entry.key >> 1));
+                if (!reusable(id, *entry.art)) continue;
+
+                lru.push_back({entry.key, entry_bytes, entry.art});
+                index.emplace(entry.key, std::prev(lru.end()));
+                if (!read_index) read_index = std::make_shared<ShardIndex>();
+                read_index->push_back(entry);
+                bytes += entry_bytes;
+            }
+            if (read_index) {
+                shard.lru.swap(lru);
+                shard.index.swap(index);
+                shard.current_bytes = bytes;
+                shard.read_index.store(std::move(read_index));
+            }
+        } catch (const std::bad_alloc&) {
+            // The unpublished shard remains empty if optional cache seeding cannot allocate.
+        }
+    }
+}
+
 std::shared_ptr<const PublishedArticleArtifact> ColdArticleCache::try_get_nonblocking(
     std::int32_t article_id, ArticleArtifactFormat format) noexcept {
     const auto key = (static_cast<std::uint64_t>(static_cast<std::uint32_t>(article_id)) << 1) |
@@ -1456,8 +1501,7 @@ std::shared_ptr<const PublishedArticleArtifact> ColdArticleCache::get_or_render(
     {
         std::lock_guard lk(sh.mu);
         if (produced) {
-            const std::size_t item_bytes = produced->detail_aeds.size() + produced->detail_aeds_gzip.size() +
-                                           produced->page_html.size() + produced->page_html_gzip.size() + 128;
+            const std::size_t item_bytes = artifact_bytes(*produced);
             if (item_bytes <= max_bytes_per_shard_) {
                 try {
                     // Allocate both nodes before evicting anything or changing byte accounting.
@@ -2696,6 +2740,23 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
     }
     if (extra_sfc) {
         snap->prewarmed_articles.emplace(source.articles[*extra_sfc].id, prepare_article(*extra_sfc));
+    }
+    if (can_reuse_same_base && prev_snap->cold_article_cache) {
+        snap->cold_article_cache->reuse_html_from(*prev_snap->cold_article_cache,
+            [&](std::int32_t id, const PublishedArticleArtifact& artifact) {
+                const auto slot = snap->article_index_by_id.find(id);
+                if (slot == snap->article_index_by_id.end() || snap->prewarmed_articles.contains(id)) return false;
+                const auto previous_slot = reused_prev_slot[slot->second];
+                if (previous_slot == std::numeric_limits<std::uint32_t>::max()) return false;
+                // The manifest already proved the article ID, revision, publication ID, and shared text.
+                // Ordinary cold HTML additionally renders the publication time and any prepared body.
+                const auto& article = snap->articles[slot->second];
+                const auto& previous = prev_snap->articles[previous_slot];
+                const bool has_cover = snap->articles_with_published_media.contains(id) || !article.cover_url.empty();
+                return article.published_at_ms == previous.published_at_ms &&
+                       article.body_html == previous.body_html && article.cover_url == previous.cover_url &&
+                       artifact.has_cover == has_cover;
+            });
     }
 
     // Pre-sort popular article index order using packed (views, id) sort keys,
