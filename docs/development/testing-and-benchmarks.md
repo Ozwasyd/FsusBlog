@@ -59,9 +59,9 @@ The snapshot-swap scenario starts after the first successful hot reply and keeps
 
 ## 3. Native PostgreSQL 18 Integration Suite (`build/bin/fsusblog-test-pg`)
 
-Built from `tests/native/pg/` (`pg_test_common.cppm` exporting `fsus.test.pg` plus 4 domain `.cpp` files) and orchestrated by `tools/test.py pg-int` against an isolated `TempPgCluster` (`--uds` switches from loopback TCP to Unix domain sockets). Registers **21** real-database tests:
+Built from `tests/native/pg/` (`pg_test_common.cppm` exporting `fsus.test.pg` plus 4 domain `.cpp` files) and orchestrated by `tools/test.py pg-int` against an isolated `TempPgCluster` (`--uds` switches from loopback TCP to Unix domain sockets). Registers **24** real-database tests:
 
-- **`fast` tier (8 cases)**: `pg.vanilla_gucs_and_extensions`, `pg.int4_array_pipeline`, `pg.public_media_projection`, `pg.hot_articles_refresh_parity`, `pg.cold_artifact_format_parity`, `pg.audit_log_advisory_order_and_rollback`, `pg.snapshot_incremental_read_and_taxonomy`, `pg.tls13_scram_plus` (native PostgreSQL 18 `SSLRequest` PQ-TLS 1.3 + `sslmode=verify-full` + `SCRAM-SHA-256-PLUS` RFC 5929 channel binding).
+- **`fast` tier (11 cases)**: Includes `pg.commit_confirmation` (an aborted transaction returns a rollback tag and the connection can commit a later transaction), `pg.vanilla_gucs_and_extensions`, `pg.int4_array_pipeline`, `pg.public_media_projection`, `pg.hot_articles_refresh_parity`, `pg.cold_artifact_format_parity`, `pg.audit_log_advisory_order_and_rollback`, `pg.snapshot_incremental_read_and_taxonomy`, and `pg.tls13_scram_plus` (native PostgreSQL 18 `SSLRequest` PQ-TLS 1.3 + `sslmode=verify-full` + `SCRAM-SHA-256-PLUS` RFC 5929 channel binding).
 - **`full` tier (12 cases)**: `pg.pipeline_duplex`, `pg.stepped_query`, `pg.query_scheduler`, `pg.phase7_prepared_async_and_pool_recovery`, `pg.phase13_lockfree_pool_l0_cache_and_pipeline_commit`, `pg.snapshot_lease_release`, `pg.background_refresh_coalesce`, `pg.pool_async_wait_and_cancel`, `pg.pool_wait_worker_contention`, `pg.prewarm_parallel_parity`, `pg.sitemap_page_boundary`, `pg.comment_roots_pipeline_timeout`.
 - **`soak` tier (1 case)**: `pg.snapshot_read_10k_soak` (10,000-article incremental body loading ~20 MiB corpus + rights-only & category-rename parity).
 

@@ -337,6 +337,70 @@ class V1ModerationAndZkCommentsE2ETest(unittest.TestCase):
             self.assertEqual(rt["sensitiveTerms"], ov["sensitiveWordCount"])
             self.assertEqual(rt["adTerms"], ov["adWordCount"])
 
+    def test_05_moderation_requires_a_confirmed_dictionary_commit(self) -> None:
+        with isolated_stack(prefix="fsusv3_e2e_filter_commit_") as s:
+            _, _, auth = s.ensure_admin()
+            s.admin_sql(
+                "CREATE TABLE public.test_allowed_dictionary (id text PRIMARY KEY); "
+                "INSERT INTO public.test_allowed_dictionary VALUES ('test-approved'); "
+                "ALTER TABLE public.v1_filter_dictionary_version "
+                "ADD CONSTRAINT test_dictionary_commit_guard FOREIGN KEY (dict_id) "
+                "REFERENCES public.test_allowed_dictionary (id) DEFERRABLE INITIALLY DEFERRED NOT VALID"
+            )
+            root = "/api/binary/author/moderation"
+
+            def reload_dictionary(dictionary_id: str, term: str) -> tuple[int, bytes]:
+                body = encode_aeds(240, json.dumps({"id": dictionary_id, "content": term}).encode())
+                status, _, _, response = s.req("POST", f"{root}/dictionaries/reload", body, auth)
+                return status, response
+
+            status, added = reload_dictionary("test-approved", "approvedfixtureterm")
+            self.assertEqual(status, 200, added)
+            committed = json.loads(decode_aeds(added)[1])
+
+            status, rejected = reload_dictionary("test-rejected", "rejectedfixtureterm")
+            self.assertEqual(status, 500, rejected)
+            self.assertEqual(s.sql(
+                "SELECT count(*) FROM public.v1_filter_dictionary WHERE id = 'test-rejected'"
+            ), "0")
+
+            status, _, _, raw = s.req("GET", f"{root}/runtime/status", headers=auth)
+            self.assertEqual(status, 200, raw)
+            current = json.loads(decode_aeds(raw)[1])
+            self.assertEqual(current["filterGeneration"], committed["generation"])
+            self.assertEqual(current["sensitiveTerms"], committed["sensitiveTerms"])
+
+            status, _, _, raw = s.req("POST", f"{root}/replay/preview", encode_aeds(240, json.dumps({
+                "text": "approvedfixtureterm rejectedfixtureterm",
+            }).encode()), auth)
+            self.assertEqual(status, 200, raw)
+            self.assertEqual(json.loads(decode_aeds(raw)[1])["matchedSensitive"], ["approvedfixtureterm"])
+
+            s.admin_sql(
+                "INSERT INTO public.test_allowed_dictionary VALUES ('test-unconfirmed'); "
+                "CREATE FUNCTION public.test_report_unknown_completion() RETURNS trigger LANGUAGE plpgsql AS $$ "
+                "BEGIN RAISE SQLSTATE '40003' USING MESSAGE = 'Fixture completion status unknown'; END; $$; "
+                "CREATE CONSTRAINT TRIGGER test_unconfirmed_dictionary_commit "
+                "AFTER INSERT ON public.v1_filter_dictionary_version DEFERRABLE INITIALLY DEFERRED "
+                "FOR EACH ROW WHEN (NEW.dict_id = 'test-unconfirmed') "
+                "EXECUTE FUNCTION public.test_report_unknown_completion()"
+            )
+            status, unconfirmed = reload_dictionary("test-unconfirmed", "unknownfixtureterm")
+            self.assertEqual(status, 500, unconfirmed)
+            status, _, _, raw = s.req("GET", f"{root}/runtime/status", headers=auth)
+            self.assertEqual(status, 503, raw)
+            status, _, _, raw = s.req("POST", f"{root}/replay/preview", encode_aeds(240, b'{"text":"fixture"}'), auth)
+            self.assertEqual(status, 503, raw)
+
+            s.admin_sql(
+                "DROP TRIGGER test_unconfirmed_dictionary_commit ON public.v1_filter_dictionary_version; "
+                "DROP FUNCTION public.test_report_unknown_completion()"
+            )
+            s.restart_server()
+            status, _, _, raw = s.req("GET", f"{root}/runtime/status", headers=auth)
+            self.assertEqual(status, 200, raw)
+            self.assertEqual(json.loads(decode_aeds(raw)[1])["sensitiveTerms"], committed["sensitiveTerms"])
+
 
 if __name__ == "__main__":
     unittest.main()
