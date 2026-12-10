@@ -849,10 +849,12 @@ void test_pg_cold_html_reuse() {
     using Class = pg::DbClass;
     using Format = server::ArticleArtifactFormat;
     constexpr std::int32_t covered_id = 1, edited_id = 2, retracted_id = 3, retained_id = 4;
+    constexpr std::int32_t unchanged_id = 5, rights_id = 6, tagged_id = 7;
     const auto cfg = fsus::test::require_pg_config();
     pg::PgConnection db(cfg);
     fsus::test::SeedOptions opts{};
     opts.num_articles = static_cast<int>(server::PublicSnapshot::kArticlePrewarmLimit) + 8;
+    opts.long_bodies = true;
     (void)fsus::test::seed_dataset(db, opts);
 
     pg::InstanceLease lease(cfg);
@@ -871,20 +873,30 @@ void test_pg_cold_html_reuse() {
     http::RequestPipelineConfig config;
     config.lease_is_current = [&] { return lease.is_current(); };
     http::HttpServer server(router, config);
-    const auto read_html = [&](std::int32_t id) {
+    const auto read_on_reactor = [&](std::string_view path) {
         http::Request request;
         request.on_reactor_thread = true;
-        require(http::assign_request_target(std::format("/article/{}", id), request), "Valid article request target");
+        require(http::assign_request_target(path, request), "Valid article request target");
         return server.dispatch_through_pipeline(request);
+    };
+    const auto read_html = [&](std::int32_t id) { return read_on_reactor(std::format("/article/{}", id)); };
+    const auto read_aeds = [&](std::int32_t id) {
+        return read_on_reactor(std::format("/api/binary/article/{}.aeds", id));
     };
     for (auto id : {covered_id, edited_id, retracted_id, retained_id}) {
         require(!initial->prewarmed_articles.contains(id) && initial->resolve_article_artifact(id, Format::Html),
                 "Warm each fixture article through the ordinary cold HTML path");
     }
+    for (auto id : {covered_id, edited_id, retracted_id, retained_id, unchanged_id, rights_id, tagged_id}) {
+        require(!initial->prewarmed_articles.contains(id) && initial->resolve_article_artifact(id, Format::Aeds),
+                "Warm each fixture article through the ordinary cold AEDS path");
+    }
     const auto retained = initial->try_resolve_article_artifact_nonblocking(retained_id, Format::Html);
     const auto initial_edited = initial->try_resolve_article_artifact_nonblocking(edited_id, Format::Html);
-    const auto initial_aeds = initial->resolve_article_artifact(retained_id, Format::Aeds);
-    require(retained && initial_edited && initial_aeds, "The old cold artifacts are ready to compare");
+    const auto initial_aeds = initial->try_resolve_article_artifact_nonblocking(retained_id, Format::Aeds);
+    const auto unchanged_aeds = initial->try_resolve_article_artifact_nonblocking(unchanged_id, Format::Aeds);
+    require(retained && initial_edited && initial_aeds && unchanged_aeds && !unchanged_aeds->detail_aeds_gzip.empty(),
+            "The old raw and gzip cold artifacts are ready to compare");
 
     republish_snapshot_fixture_article(db, initial->articles.front().id);
     (void)db.execute_args("UPDATE public.article_read_total SET views=views+1 WHERE article_id=$1", retained_id);
@@ -897,6 +909,14 @@ void test_pg_cold_html_reuse() {
     require(inline_html.status == 200 && inline_html.worker_lane == http::WorkerLane::None &&
             std::ranges::equal(fsus::test::resp_body_span(inline_html), retained->page_html),
             "The first HTML request after publication returns the shared page directly on the reactor");
+    const auto inline_aeds = read_aeds(unchanged_id);
+    require(inline_aeds.status == 200 && inline_aeds.worker_lane == http::WorkerLane::None &&
+            inline_aeds.header(wire::headers::SearchIndexGeneration).value_or("") == after_publish->generation_header &&
+            std::ranges::equal(fsus::test::resp_body_span(inline_aeds), unchanged_aeds->detail_aeds) &&
+            after_publish->try_resolve_article_artifact_nonblocking(unchanged_id, Format::Aeds) == unchanged_aeds,
+            "Unchanged cold AEDS is inline with the new snapshot generation header");
+    require(read_aeds(retained_id).worker_lane == http::WorkerLane::ColdArticle,
+            "A view count change keeps the binary detail on the cold path");
     const auto fresh_aeds = after_publish->resolve_article_artifact(retained_id, Format::Aeds);
     require(fresh_aeds && fresh_aeds->detail_aeds != initial_aeds->detail_aeds,
             "The binary detail renders with the new view count");
@@ -907,21 +927,30 @@ void test_pg_cold_html_reuse() {
         require(expected && retained->page_html == expected->page_html &&
                 retained->page_html_gzip == expected->page_html_gzip,
                 "Reused raw and gzip HTML match an independent render from the current database state");
+        const auto stable_reference = rebuilt->resolve_article_artifact(unchanged_id, Format::Aeds);
+        const auto updated_reference = rebuilt->resolve_article_artifact(retained_id, Format::Aeds);
+        require(stable_reference && updated_reference &&
+                unchanged_aeds->detail_aeds == stable_reference->detail_aeds &&
+                unchanged_aeds->detail_aeds_gzip == stable_reference->detail_aeds_gzip &&
+                fresh_aeds->detail_aeds == updated_reference->detail_aeds &&
+                fresh_aeds->detail_aeds_gzip == updated_reference->detail_aeds_gzip,
+                "Reused and view-updated raw and gzip AEDS match independent current renders");
     }
 
     republish_snapshot_fixture_article(db, edited_id);
     (void)db.execute_args("DELETE FROM public.article_publication WHERE article_id=$1", retracted_id);
     fsus::test::seed_public_media_projection(db);
-    (void)db.execute_args(
-        "INSERT INTO public.article_publication_cover (article_id, publication_id, asset_id) "
-        "SELECT article_id, publication_id, asset_id FROM public.article_publication_media "
-        "WHERE article_id=$1 AND ordinal=1", covered_id);
+    const auto& tagged = initial->articles.at(initial->article_index_by_id.at(tagged_id));
+    require(!tagged.tags.empty(), "The tag-only fixture has a published tag to rename");
+    (void)db.execute_args("UPDATE public.tag SET name='Cold snapshot fixture tag' WHERE id=$1", tagged.tags.back().id);
+    (void)db.execute_args("UPDATE public.article_revision_rights SET max_excerpt_chars=17 WHERE article_id=$1 AND revision=1",
+                          rights_id);
     const auto changed = pubs.rebuild_from_db(pool, Class::PublicRead);
     require(!changed->try_resolve_article_artifact_nonblocking(edited_id, Format::Html) &&
             !changed->try_resolve_article_artifact_nonblocking(covered_id, Format::Html) &&
             !changed->resolve_article_artifact(retracted_id, Format::Html) &&
             changed->try_resolve_article_artifact_nonblocking(retained_id, Format::Html) == retained,
-            "An edit, a new cover, and a retraction prevent reuse of the affected HTML");
+            "An edit, new published media, and a retraction prevent reuse of the affected HTML");
     require(read_html(edited_id).worker_lane == http::WorkerLane::ColdArticle &&
             read_html(covered_id).worker_lane == http::WorkerLane::ColdArticle && read_html(retracted_id).status == 404,
             "The reactor defers changed pages and rejects the retracted article");
@@ -931,7 +960,29 @@ void test_pg_cold_html_reuse() {
     const auto edited = changed->resolve_article_artifact(edited_id, Format::Html);
     require(edited && edited->page_html != initial_edited->page_html,
             "The edited article has a freshly rendered page");
+    require(read_aeds(retracted_id).status == 404, "The retracted article also disappears from the AEDS route");
+    for (auto id : {edited_id, rights_id, tagged_id}) {
+        require(read_aeds(id).worker_lane == http::WorkerLane::ColdArticle,
+                "Edits, rights changes, and renamed tags invalidate the affected cold AEDS");
+        const auto current = changed->resolve_article_artifact(id, Format::Aeds);
+        const auto old = initial->try_resolve_article_artifact_nonblocking(id, Format::Aeds);
+        const auto& row = changed->articles.at(changed->article_index_by_id.at(id));
+        require(current && old && current->detail_aeds != old->detail_aeds &&
+                current->detail_aeds == contracts::encode_article_detail_frame(changed->generation, row),
+                "Regenerated affected AEDS matches the current record");
+    }
+    require(read_aeds(covered_id).worker_lane == http::WorkerLane::ColdArticle,
+            "Adding gallery media invalidates a cached media response marker");
+    const auto with_gallery = changed->resolve_article_artifact(covered_id, Format::Aeds);
+    const auto before_media = initial->try_resolve_article_artifact_nonblocking(covered_id, Format::Aeds);
+    require(with_gallery && before_media && with_gallery->detail_aeds == before_media->detail_aeds &&
+            read_aeds(covered_id).header(wire::headers::PublicArticleMediaPresent).value_or("") == "1",
+            "The new media marker is returned even when the detail payload itself remains identical");
 
+    (void)db.execute_args(
+        "INSERT INTO public.article_publication_cover (article_id, publication_id, asset_id) "
+        "SELECT article_id, publication_id, asset_id FROM public.article_publication_media "
+        "WHERE article_id=$1 AND ordinal=1", covered_id);
     (void)db.execute_args("UPDATE public.site_config_override SET revision=1, seo_json=$1, compliance_json='{}' "
                           "WHERE singleton",
                           R"({"author":"Cold HTML fixture author"})");
@@ -941,6 +992,15 @@ void test_pg_cold_html_reuse() {
     const auto updated_shell = changed_shell->resolve_article_artifact(retained_id, Format::Html);
     require(updated_shell && updated_shell->page_html != retained->page_html,
             "Fresh ordinary HTML carries the current shell SEO");
+    const auto shell_aeds = read_aeds(unchanged_id);
+    require(changed_shell->try_resolve_article_artifact_nonblocking(unchanged_id, Format::Aeds) == unchanged_aeds &&
+            shell_aeds.header(wire::headers::SearchIndexGeneration).value_or("") == changed_shell->generation_header,
+            "A shell change carries unchanged AEDS with the latest generation header");
+    require(read_aeds(covered_id).worker_lane == http::WorkerLane::ColdArticle,
+            "Changing the cover URL invalidates AEDS even when published media was already present");
+    const auto with_cover = changed_shell->resolve_article_artifact(covered_id, Format::Aeds);
+    require(with_cover && with_cover->detail_aeds != with_gallery->detail_aeds,
+            "Regenerated detail carries the new cover URL");
     lease.stop();
 }
 
