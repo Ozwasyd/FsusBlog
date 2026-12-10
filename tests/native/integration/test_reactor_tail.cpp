@@ -808,8 +808,43 @@ void probe_distinct_cold_render_isolation() {
     }
 }
 
-std::shared_ptr<server::PublicSnapshot> build_cold_snapshot(std::int64_t gen, std::size_t prewarm_cnt, std::size_t total_cnt) {
-    auto snap = std::make_shared<server::PublicSnapshot>();
+struct SnapshotDestructionTrace {
+    std::atomic<std::int64_t> begin_ns{0};
+    std::int64_t end_ns = 0;
+    std::atomic<bool> done{false};
+};
+
+struct TracedSnapshot {
+    explicit TracedSnapshot(SnapshotDestructionTrace& trace) : end{trace} {}
+
+    ~TracedSnapshot() {
+        end.trace.begin_ns.store(monotonic_ns(), std::memory_order_release);
+    }
+
+    struct End {
+        SnapshotDestructionTrace& trace;
+
+        ~End() {
+            trace.end_ns = monotonic_ns();
+            trace.done.store(true, std::memory_order_release);
+        }
+    };
+
+    // Members are destroyed in reverse order. Record the end after the snapshot's payload is released.
+    End end;
+    server::PublicSnapshot snapshot;
+};
+
+std::shared_ptr<server::PublicSnapshot> build_cold_snapshot(
+    std::int64_t gen, std::size_t prewarm_cnt, std::size_t total_cnt, SnapshotDestructionTrace* destruction = nullptr) {
+    std::shared_ptr<server::PublicSnapshot> snap;
+    if (destruction) {
+        auto owner = std::make_shared<TracedSnapshot>(*destruction);
+        auto* snapshot = &owner->snapshot;
+        snap = std::shared_ptr<server::PublicSnapshot>(std::move(owner), snapshot);
+    } else {
+        snap = std::make_shared<server::PublicSnapshot>();
+    }
     snap->generation = gen;
     snap->generation_header = std::to_string(gen);
     snap->seo.title = "FsusBlog V3 Limit Bench";
@@ -863,9 +898,74 @@ std::shared_ptr<server::PublicSnapshot> build_cold_snapshot(std::int64_t gen, st
     return snap;
 }
 
-void test_adversarial_tail_latency_and_reactor_isolation() {
-    auto build_snapshot = build_cold_snapshot;
+struct SnapshotStoreSample {
+    std::int64_t begin_ns = 0;
+    std::int64_t end_ns = 0;
+};
 
+void report_snapshot_swap_timeline(std::int64_t origin_ns, std::span<const SnapshotStoreSample> stores,
+                                   std::chrono::nanoseconds nominal_gap, const SnapshotDestructionTrace& destruction,
+                                   const LatencySummary& initial, LatencySummary& full) {
+    if (stores.empty()) return;
+
+    const auto us = [](std::int64_t ns) { return static_cast<double>(ns) / 1000.0; };
+    const auto offset = [&](std::int64_t ns) {
+        return ns == 0 ? std::string("unobserved") : std::format("{:.1f}us", us(ns - origin_ns));
+    };
+    const bool destroyed = destruction.done.load(std::memory_order_acquire);
+    const auto destroy_begin = destruction.begin_ns.load(std::memory_order_acquire);
+    const auto destroy_end = destroyed ? destruction.end_ns : 0;
+    auto min_gap = stores.size() > 1 ? stores[1].begin_ns - stores[0].end_ns : 0;
+    auto max_gap = min_gap;
+    std::string intervals;
+    for (std::size_t i = 0; i < stores.size(); ++i) {
+        if (i != 0) {
+            const auto gap = stores[i].begin_ns - stores[i - 1].end_ns;
+            min_gap = std::min(min_gap, gap);
+            max_gap = std::max(max_gap, gap);
+            intervals += ' ';
+        }
+        std::format_to(std::back_inserter(intervals), "{}..{}", offset(stores[i].begin_ns), offset(stores[i].end_ns));
+    }
+    std::cout << std::format(
+        "  [swap-timeline] [C] nominal inter-store wait={:.1f}us actual min/max={:.1f}/{:.1f}us ({} waits) "
+        "| store offsets from window start: {} | gen1 destruction: {}..{}\n",
+        us(nominal_gap.count()), us(min_gap), us(max_gap), stores.size() - 1, intervals,
+        offset(destroy_begin), offset(destroy_end));
+
+    const auto report = [&](std::string_view label, std::span<const ClientStageSample> samples) {
+        struct Counts {
+            std::size_t slow = 0;
+            std::size_t total = 0;
+        };
+        std::array<Counts, 3> by_issue{};
+        Counts during_destruction;
+        for (const auto& sample : samples) {
+            const bool slow = sample.completed_ns - sample.issued_ns >= 2'500'000;
+            const auto group = sample.issued_ns < stores.front().begin_ns ? 0u :
+                (sample.issued_ns < stores.back().end_ns ? 1u : 2u);
+            ++by_issue[group].total;
+            by_issue[group].slow += slow;
+            if (destroy_begin != 0 && sample.completed_ns > destroy_begin &&
+                (destroy_end == 0 || sample.issued_ns < destroy_end)) {
+                ++during_destruction.total;
+                during_destruction.slow += slow;
+            }
+        }
+        std::cout << std::format(
+            "  [swap-timeline] [C] {} slow (RTT>=2.5ms)/OK | issue before first={}/{} in={}/{} after last={}/{} "
+            "| gen1 destruction overlap={}/{}\n",
+            label, by_issue[0].slow, by_issue[0].total, by_issue[1].slow, by_issue[1].total,
+            by_issue[2].slow, by_issue[2].total, during_destruction.slow, during_destruction.total);
+    };
+    report("initial per-client quota (4 x 500 attempts)", initial.stage_samples);
+    report("full window", full.stage_samples);
+    std::ranges::sort(full.stage_samples, {}, &ClientStageSample::issued_ns);
+    const auto first_successful = std::span{full.stage_samples}.first(std::min(initial.attempted, full.stage_samples.size()));
+    report("earliest successful issues (up to 2,000)", first_successful);
+}
+
+void test_adversarial_tail_latency_and_reactor_isolation() {
     server::SiteCapabilities caps{};
     caps.public_origin = "http://127.0.0.1:5080";
     caps.public_scheme = "http";
@@ -874,8 +974,9 @@ void test_adversarial_tail_latency_and_reactor_isolation() {
     pg::PgConnectionConfig dummy_pg;
     pg::InstanceLease lease(dummy_pg);
     pg::PgPool pool(dummy_pg, 2);
+    SnapshotDestructionTrace original_snapshot_destruction;
     server::Publications pubs(caps, lease);
-    pubs.store_snapshot(build_snapshot(1, 100, 1300));
+    pubs.store_snapshot(build_cold_snapshot(1, 100, 1300, &original_snapshot_destruction));
 
     server::InboxStreamHub hub;
     server::ServerRuntimeContext rt{
@@ -1316,10 +1417,13 @@ void test_adversarial_tail_latency_and_reactor_isolation() {
     run_connection_workload("[D] Scheduled, 32 Partial + 16 Paced", paced_clients, std::chrono::milliseconds(170));
 
     // Scenario C: Adversarial High-Frequency Live Snapshot Swaps (20 full swaps while probing 1 reactor!)
+    constexpr std::int64_t snapshot_swaps = 20;
+    constexpr auto swap_wait = std::chrono::milliseconds(2);
     std::vector<std::shared_ptr<server::PublicSnapshot>> prebuilt_snaps;
-    for (std::int64_t g = 2; g <= 21; ++g) prebuilt_snaps.push_back(build_snapshot(g, 100, 1300));
+    for (std::int64_t g = 2; g <= snapshot_swaps + 1; ++g) prebuilt_snaps.push_back(build_cold_snapshot(g, 100, 1300));
     stage.active.store(true, std::memory_order_release);
     ProbeWindow swaps(srv, 4, 1);
+    std::array<SnapshotStoreSample, snapshot_swaps> store_samples{};
     std::size_t swap_count = 0;
     std::exception_ptr swap_error;
     std::jthread swapper([&]() {
@@ -1328,11 +1432,14 @@ void test_adversarial_tail_latency_and_reactor_isolation() {
         try {
             for (auto& ns : prebuilt_snaps) {
                 if (swaps.stopped()) return;
+                auto& store = store_samples[swap_count];
+                store.begin_ns = monotonic_ns();
                 pubs.store_snapshot(std::move(ns));
+                store.end_ns = monotonic_ns();
                 if (++swap_count == prebuilt_snaps.size()) {
-                    swaps.driver_covered(monotonic_ns());
+                    swaps.driver_covered(store.end_ns);
                 } else {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+                    std::this_thread::sleep_for(swap_wait);
                 }
             }
         } catch (...) {
@@ -1356,6 +1463,8 @@ void test_adversarial_tail_latency_and_reactor_isolation() {
     stage.report("[C] First 2,000 Snapshot Probes", s_swap);
     if (full_swap.attempted > s_swap.attempted) print_summary("[C] Full Snapshot Swap Window", full_swap);
     stage.report("[C] Full Snapshot Swap Window", full_swap);
+    report_snapshot_swap_timeline(swaps.start_ns(), std::span{store_samples}.first(swap_count), swap_wait,
+                                  original_snapshot_destruction, s_swap, full_swap);
     check(swap_count == prebuilt_snaps.size() && swaps.covered(),
           "Scenario C: the hot requests bracketed all 20 swaps before the probe deadline");
     const auto swap_window_passes = [](const LatencySummary& summary) {
