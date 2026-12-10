@@ -6,6 +6,7 @@ import { FrameType, WireLayouts } from '../../web/contracts/wire.generated.ts'
 const ARTICLE_ID = process.env.FSUSBLOG_E2E_ARTICLE_ID || '1'
 const LONG_ARTICLE_ID = process.env.FSUSBLOG_E2E_LONG_ARTICLE_ID || '2'
 const ARTICLE_TITLE = process.env.FSUSBLOG_E2E_ARTICLE_TITLE || 'FsusBlogV3'
+const articleViewChunk = /\/assets\/Article-[^/]+\.js$/
 
 interface PageDiagnostics {
   pageErrors: string[]
@@ -179,25 +180,35 @@ test.describe('FsusBlogV3 Web Smoke Suite', () => {
     assertCleanDiagnostics(diag)
   })
 
-  test('a long published article keeps its final rich paragraph and link reachable from the home list', async ({ page }) => {
+  test('a long article starts while its route loads and keeps its final link reachable from the home list', async ({ page }) => {
     const detailPath = `**/api/binary/article/${LONG_ARTICLE_ID}.aeds`
     let releaseDetail!: () => void
+    let releaseChunk!: () => void
     const heldDetail = new Promise<void>(resolve => { releaseDetail = resolve })
+    const heldChunk = new Promise<void>(resolve => { releaseChunk = resolve })
     let detailRequests = 0
     await page.route(detailPath, async route => {
       detailRequests++
       await heldDetail
       await route.continue()
     })
+    await page.route(articleViewChunk, async route => {
+      await heldChunk
+      await route.continue()
+    })
     await page.goto('/')
     try {
       await Promise.all([
         page.waitForRequest(detailPath),
+        page.waitForRequest(articleViewChunk),
         page.locator(`#app[data-v-app] .article-list a[href="/article/${LONG_ARTICLE_ID}"]`).click(),
       ])
+      await expect(page).toHaveURL(/\/$/)
+      releaseChunk()
       await expect(page).toHaveURL(new RegExp(`/article/${LONG_ARTICLE_ID}$`))
       await expect(page.locator('#page-content .reading-column [role="status"]')).toBeVisible()
     } finally {
+      releaseChunk()
       releaseDetail()
     }
     const body = page.locator('[data-fsus-article-read-body] [data-markdown-renderer][aria-busy="false"]')
@@ -215,6 +226,45 @@ test.describe('FsusBlogV3 Web Smoke Suite', () => {
     await link.focus()
     await expect(link).toBeFocused()
     await expect(link).toBeInViewport()
+  })
+
+  test('a different navigation cancels an article request while its route code is held', async ({ page }) => {
+    const detailPath = `/api/binary/article/${LONG_ARTICLE_ID}.aeds`
+    await page.addInitScript(path => {
+      const fetch = window.fetch.bind(window)
+      window.fetch = (input, init) => {
+        const signal = init?.signal
+        if (input === path && signal) {
+          signal.addEventListener('abort', () => {
+            document.documentElement.dataset.articlePrefetchAbort = signal.reason.name
+          }, { once: true })
+        }
+        return fetch(input, init)
+      }
+    }, detailPath)
+    let release!: () => void
+    const held = new Promise<void>(resolve => { release = resolve })
+    const detail = `**${detailPath}`
+    for (const target of [articleViewChunk, detail]) {
+      await page.route(target, async route => {
+        await held
+        await route.continue()
+      })
+    }
+    await page.goto('/')
+    try {
+      await Promise.all([
+        page.waitForRequest(detail),
+        page.waitForRequest(articleViewChunk),
+        page.locator(`#app[data-v-app] .article-list a[href="/article/${LONG_ARTICLE_ID}"]`).click(),
+      ])
+      await page.locator('.site-policy-links a[href="/about"]').click()
+      await expect(page).toHaveURL(/\/about$/)
+      await expect(page.locator('html')).toHaveAttribute('data-article-prefetch-abort', 'AbortError')
+      await expect(page.locator('[data-fsus-article-read-body]')).toHaveCount(0)
+    } finally {
+      release()
+    }
   })
 
   test('article shows its body while the gallery is pending and retries only on request', async ({ page }) => {
