@@ -24,6 +24,7 @@ What this verifies:
 - Production Rollup bundle output into `web/dist/` with manual chunks (`authoring-model`, `diagram-primitives`) and zero private `@fsusui/*` leaks.
 - Real Chromium rendering via `tests/web/run_web_e2e.py` + `tests/web/playwright.config.ts` + `tests/web/smoke.spec.ts` against an isolated PostgreSQL 18 + `fsusblog-server` serving `web/dist` across all four viewport/theme quadrants (`desktop-light`, `desktop-dark`, `mobile-light`, `mobile-dark`).
   The article checks cover a single pending ArticleDetail request across router-to-view takeover, a readable body while the gallery waits or fails, gallery cancellation on navigation, explicit retry, and not-found handling.
+  The public index checks cover snapshot-provided branding and compliance in both document languages, including zero startup SEO or compliance requests, fallback for missing or invalid metadata, and live refresh on restoration.
 
 ## 2. Live Integration Against `fsusblog-server`
 

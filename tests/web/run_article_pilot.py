@@ -30,6 +30,7 @@ SFC_ID_ENV = "FSUSBLOG_PUBLIC_ARTICLE_SFC_ID"
 EDITOR_PREWARM_ENV = "FSUSBLOG_PUBLIC_ARTICLE_EDITOR_PREWARM"
 SFC_MARKER = b"data-fsus-article-pilot"
 ARTICLE_CHROME_META = re.compile(rb'<meta name="fsus-article-chrome" content="([^"<>]*)">')
+INDEX_CHROME_META = re.compile(rb'<meta name="fsus-public-chrome" content="([^"<>]*)">')
 PREVIOUS_ARTICLE_BODY = "An earlier article for chronological navigation."
 
 
@@ -133,6 +134,17 @@ def seed_reader_chrome(stack: E2EStack, article: int) -> dict:
         assert len(matches) == 1
         assert json.loads(unescape(matches[0].decode())) == expected
 
+    def verify_index_payload(brand: list[str], seo: dict, legal: dict | None) -> None:
+        for path, locale in (("/", "zh-CN"), ("/archive", "en")):
+            status, _, _, html = stack.req("GET", path, headers={"Cookie": f"fsus_locale={locale}"})
+            head = html.split(b"</head>", 1)[0]
+            assert status == 200 and f'<html lang="{locale}">'.encode() in head
+            matches = INDEX_CHROME_META.findall(head)
+            assert len(matches) == 1
+            assert json.loads(unescape(matches[0].decode())) == [
+                [*brand, seo["title"], seo["author"]], legal,
+            ]
+
     verify_payload(baseline, [["", "", ""], None])
 
     def refresh(seo: dict, compliance: dict) -> bytes:
@@ -159,8 +171,9 @@ def seed_reader_chrome(stack: E2EStack, article: int) -> dict:
     restored_brand = ["/assets/favicon/favicon-48x48.png", "/assets/favicon/favicon-dark-48x48.png",
                       "/assets/favicon/favicon-64x64.png"]
     brand_fields = ("siteLogoUrl", "siteLogoDarkUrl", "siteWordmarkUrl")
-    initial_seo = dict(zip(brand_fields, initial_brand))
-    restored_seo = dict(zip(brand_fields, restored_brand), author='Restored < & "author" 新署名')
+    title = 'Pilot < & "site" 站点'
+    initial_seo = dict(zip(brand_fields, initial_brand), title=title, author='Initial < & "author" 署名')
+    restored_seo = dict(zip(brand_fields, restored_brand), title=title, author='Restored < & "author" 新署名')
     initial_legal = {
         "regionMode": "mainland-cn",
         "copyrightStartYear": 2019,
@@ -178,7 +191,7 @@ def seed_reader_chrome(stack: E2EStack, article: int) -> dict:
     restored_legal = {
         **initial_legal,
         "copyrightStartYear": 2021,
-        "copyrightOwner": 'Restored < & "owner" 新版权',
+        "copyrightOwner": "",
         "copyrightText": 'Restored < & "rights" 新声明',
         "contentLicenseName": "Restored license",
         "contentLicenseUrl": "https://example.test/restored-license",
@@ -186,20 +199,30 @@ def seed_reader_chrome(stack: E2EStack, article: int) -> dict:
         "contactEmail": "restored@example.test",
     }
 
+    badge = "/assets/favicon/favicon.svg"
+
     def enabled(legal: dict) -> dict:
-        return dict(legal, enabled=True, policeBadgeIconUrl="/assets/favicon/favicon.svg")
+        return dict(legal, enabled=True, policeBadgeIconUrl=badge)
+
+    def index_legal(legal: dict) -> dict:
+        return dict(legal, policeBadgeIconUrl=badge)
 
     # Each change leaves the article and its neighbors unchanged. A stale artifact cannot pass.
     verify_payload(refresh(initial_seo, {}), [initial_brand, None])
+    verify_index_payload(initial_brand, initial_seo, None)
     verify_payload(refresh(initial_seo, enabled(initial_legal)), [initial_brand, initial_legal])
+    verify_index_payload(initial_brand, initial_seo, index_legal(initial_legal))
     no_year = dict(initial_legal, copyrightStartYear=0)
     verify_payload(refresh(initial_seo, enabled(no_year)), [initial_brand, dict(no_year, copyrightStartYear=None)])
     oversize = dict(initial_legal, copyrightText="<" * 1200)
     without_chrome = refresh(initial_seo, enabled(oversize))
     assert b'name="fsus-article-chrome"' not in without_chrome
+    status, _, _, index = stack.req("GET", "/")
+    assert status == 200 and b'name="fsus-public-chrome"' not in index
 
     restored = refresh(restored_seo, enabled(restored_legal))
     verify_payload(restored, [restored_brand, restored_legal])
+    verify_index_payload(restored_brand, restored_seo, index_legal(restored_legal))
     assert b'<meta name="author" content="Restored &lt; &amp; &quot;author&quot; ' in restored
 
     def response_frame(path: str, frame: int) -> str:
@@ -212,11 +235,17 @@ def seed_reader_chrome(stack: E2EStack, article: int) -> dict:
         "restoreCompliance": response_frame("/api/binary/system/compliance", 26),
     }
     verify_payload(refresh(initial_seo, enabled(initial_legal)), [initial_brand, initial_legal])
+    verify_index_payload(initial_brand, initial_seo, index_legal(initial_legal))
 
-    def browser_brand(brand: list[str], legal: dict) -> dict:
+    for path in ("/login", "/register", "/recover", "/user/comments", "/admin/site", "/about"):
+        status, _, _, document = stack.req("GET", path)
+        assert status == 200 and INDEX_CHROME_META.search(document) is None, (path, status)
+
+    def browser_brand(brand: list[str], seo: dict, legal: dict) -> dict:
         return dict(
             light=brand[0], dark=brand[1], wordmark=brand[2],
-            owner=legal["copyrightOwner"], rights=legal["copyrightText"], year=legal["copyrightStartYear"],
+            title=seo["title"], badge=badge,
+            owner=legal["copyrightOwner"] or seo["author"], rights=legal["copyrightText"], year=legal["copyrightStartYear"],
             links=[
                 [legal["contentLicenseName"], legal["contentLicenseUrl"]],
                 [legal["icpRecordNumber"], legal["icpRecordUrl"]],
@@ -226,8 +255,8 @@ def seed_reader_chrome(stack: E2EStack, article: int) -> dict:
             ],
         )
 
-    return dict(initial=browser_brand(initial_brand, initial_legal),
-                restored=browser_brand(restored_brand, restored_legal), **restoration)
+    return dict(initial=browser_brand(initial_brand, initial_seo, initial_legal),
+                restored=browser_brand(restored_brand, restored_seo, restored_legal), **restoration)
 
 
 def verify_neighbor_snapshot(stack: E2EStack, route: str, html: bytes, previous: tuple[int, str], other: int) -> None:

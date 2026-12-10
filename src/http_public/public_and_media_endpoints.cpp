@@ -1667,27 +1667,24 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
         if (!loc) loc = req.cookie("fsus-locale");
         return loc && (*loc == "en" || *loc == "en-US");
     };
-    auto serve_shell = [&runtime, is_en_locale](const http::Request& req) {
+    auto serve_shell = [&runtime, is_en_locale](const http::Request& req, bool public_index, bool no_store) {
         auto guard = runtime.publications.current_guard();
         if (!guard) [[unlikely]] return make_unavailable_text_error();
         const PublicSnapshot* snap = guard.get();
         if (!runtime.publications.is_current_raw(snap)) [[unlikely]] return make_unavailable_text_error();
         const bool en = is_en_locale(req) && !snap->preencoded_index_shell_en_html.empty();
-        auto r = en
-            ? make_html_borrowed_gz(req, guard, snap->preencoded_index_shell_en_html, snap->preencoded_index_shell_en_gzip)
-            : make_html_borrowed_gz(req, guard, snap->preencoded_index_shell_html, snap->preencoded_index_shell_gzip);
-        r.set_no_store();
+        const auto& index = en ? snap->preencoded_public_index_en : snap->preencoded_public_index;
+        const bool bootstrapped = public_index && !index.raw.empty();
+        const auto& raw = bootstrapped ? index.raw
+            : en ? snap->preencoded_index_shell_en_html : snap->preencoded_index_shell_html;
+        const auto& gzip = bootstrapped ? index.gzip
+            : en ? snap->preencoded_index_shell_en_gzip : snap->preencoded_index_shell_gzip;
+        auto r = make_html_borrowed_gz(req, guard, raw, gzip);
+        if (no_store) r.set_no_store();
         return r;
     };
-    router.add(Method::Get, "/", [&runtime, is_en_locale](const http::Request& req) {
-        auto guard = runtime.publications.current_guard();
-        if (!guard) [[unlikely]] return make_unavailable_text_error();
-        const PublicSnapshot* snap = guard.get();
-        if (!runtime.publications.is_current_raw(snap)) [[unlikely]] return make_unavailable_text_error();
-        const bool en = is_en_locale(req) && !snap->preencoded_index_shell_en_html.empty();
-        return en
-            ? make_html_borrowed_gz(req, guard, snap->preencoded_index_shell_en_html, snap->preencoded_index_shell_en_gzip)
-            : make_html_borrowed_gz(req, guard, snap->preencoded_index_shell_html, snap->preencoded_index_shell_gzip);
+    router.add(Method::Get, "/", [serve_shell](const http::Request& req) {
+        return serve_shell(req, true, false);
     }, kFastOpenNoexcept);
     for (std::string_view slug : {"about", "privacy", "guidelines", "copyright"}) {
         std::string route = "/" + std::string(slug);
@@ -1711,11 +1708,16 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
             return r;
         }, kFastOpenNoexcept);
     }
+    for (std::string_view p : {"/archive", "/search", "/category/{id:int}", "/tag/{id:int}"}) {
+        router.add(Method::Get, p, [serve_shell](const http::Request& req) {
+            return serve_shell(req, true, true);
+        }, kFastOpenNoexcept);
+    }
     for (std::string_view p : {
-             "/archive", "/search", "/login", "/register", "/recover",
-             "/user/identity/mfa", "/user/messagebox",
-             "/category/{id:int}", "/tag/{id:int}", "/tag/{name}"}) {
-        router.add(Method::Get, p, serve_shell, kFastOpenNoexcept);
+             "/login", "/register", "/recover", "/user/identity/mfa", "/user/messagebox", "/tag/{name}"}) {
+        router.add(Method::Get, p, [serve_shell](const http::Request& req) {
+            return serve_shell(req, false, true);
+        }, kFastOpenNoexcept);
     }
     if (runtime.capabilities.subscription_hmac_key.has_value()) {
         router.add(Method::Get, "/subscribe", [&runtime, is_en_locale](const http::Request& req) {

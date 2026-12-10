@@ -1,8 +1,9 @@
 import { fetchPublicArticleMedia, managedArticleCoverDigest } from '../../contracts/published-media'
 import { publicRelatedReading, type RelatedItem } from '../../contracts/related-reading'
-import { getSiteCompliance, getSiteSeo, type SiteCompliance, type SiteSeo } from '../../contracts/site-config'
+import { getSiteCompliance, getSiteSeo, type SiteSeo } from '../../contracts/site-config'
 import { WireLimits } from '../../contracts/wire.generated'
 import { safeBrandAssetUrl } from '../brandAssetUrl'
+import { readPublicChrome, type PublicChromeLegal } from '../publicChrome'
 import { refreshSiteAuthority } from '../site-refresh-coordination'
 import { observeVisibleArticleRead, type ArticleCoordinate } from '../visible-article-read'
 import { readingText, type PublicMessage, type ReadingLocale } from './locale'
@@ -47,41 +48,13 @@ function initialNeighbors(article: HTMLElement, articleId: number): Neighbors | 
   return { previous, next }
 }
 
-const legalTextFields = [
-  'copyrightOwner', 'copyrightText', 'contentLicenseName', 'contentLicenseUrl', 'icpRecordNumber',
-  'icpRecordUrl', 'policeRecordNumber', 'policeRecordUrl', 'operatorName', 'contactEmail',
-] as const
-type ReaderLegal = Pick<SiteCompliance, 'regionMode' | 'copyrightStartYear' | typeof legalTextFields[number]>
 type ReaderBrand = Pick<SiteSeo, 'author' | 'siteLogoUrl' | 'siteLogoDarkUrl' | 'siteWordmarkUrl'>
 
-function isChromeText(value: unknown): value is string {
-  return typeof value === 'string' && !/[\u0000\uD800-\uDFFF]/u.test(value)
-}
-
-function isReaderLegal(value: unknown): value is ReaderLegal {
-  if (!value || typeof value !== 'object' || Array.isArray(value)) return false
-  const fields = value as Record<string, unknown>
-  const year = fields.copyrightStartYear
-  return (fields.regionMode === 'global' || fields.regionMode === 'mainland-cn') &&
-    (year === null || (typeof year === 'number' && Number.isInteger(year) && year >= 1 && year <= 9999)) &&
-    legalTextFields.every(field => isChromeText(fields[field]))
-}
-
-function initialReaderChrome(author: string): { brand: ReaderBrand, legal?: ReaderLegal } | undefined {
-  const payload = meta('fsus-article-chrome')
-  if (!payload || payload.length > 4096) return
-  let value: unknown
-  try {
-    value = JSON.parse(payload)
-  } catch {
-    return
-  }
-  if (!Array.isArray(value) || value.length !== 2) return
-  const [urls, legal] = value
-  if (!Array.isArray(urls) || urls.length !== 3 || !urls.every(isChromeText) ||
-      (legal !== null && !isReaderLegal(legal))) return
-  const [siteLogoUrl, siteLogoDarkUrl, siteWordmarkUrl] = urls
-  return { brand: { author, siteLogoUrl, siteLogoDarkUrl, siteWordmarkUrl }, legal: legal ?? undefined }
+function initialReaderChrome(author: string): { brand: ReaderBrand, legal?: PublicChromeLegal } | undefined {
+  const value = readPublicChrome(meta('fsus-article-chrome'))
+  if (!value || value.brand.length !== 3) return
+  const [siteLogoUrl, siteLogoDarkUrl, siteWordmarkUrl] = value.brand
+  return { brand: { author, siteLogoUrl, siteLogoDarkUrl, siteWordmarkUrl }, legal: value.legal ?? undefined }
 }
 
 function setupReader(root: HTMLElement, coordinate: ArticleCoordinate, signal: AbortSignal, useInitialDocument: boolean) {
@@ -185,7 +158,7 @@ function setupReader(root: HTMLElement, coordinate: ArticleCoordinate, signal: A
   }
 
   const year = new Date().getFullYear()
-  function setLegal(value?: ReaderLegal) {
+  function setLegal(value?: PublicChromeLegal) {
     const start = value?.copyrightStartYear
     copyright.textContent = ['©', start && start < year ? `${start}–${year}` : year,
       value?.copyrightOwner || brand?.author || siteAuthor, value?.copyrightText || text('nav.rightsReserved')].filter(Boolean).join(' ')
