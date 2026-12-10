@@ -40,6 +40,49 @@ constexpr std::int64_t kBootstrapAdvisoryLock = 4815262471654073021LL;
     return pg::PgConnection(cfg);
 }
 
+[[nodiscard]] std::int32_t count_dictionary_terms(std::string_view content) noexcept {
+    std::int32_t count = 0;
+    std::size_t pos = 0;
+    while (pos < content.size()) {
+        auto nl = content.find('\n', pos);
+        std::string_view line = (nl == std::string_view::npos) ? content.substr(pos) : content.substr(pos, nl - pos);
+        while (!line.empty() && (line.front() == ' ' || line.front() == '\t' || line.front() == '\r')) line.remove_prefix(1);
+        while (!line.empty() && (line.back() == ' ' || line.back() == '\t' || line.back() == '\r')) line.remove_suffix(1);
+        if (!line.empty() && !line.starts_with('#')) ++count;
+        if (nl == std::string_view::npos) break;
+        pos = nl + 1;
+    }
+    return count;
+}
+
+void seed_default_filter_dictionaries(pg::PgConnection& db) {
+    struct DefaultDict {
+        std::string_view id;
+        std::string_view kind;
+        std::string_view name;
+        std::string_view content;
+        std::string_view note;
+    };
+    const std::array<DefaultDict, 2> defaults{{
+        {"default-sensitive", "sensitive", "Default Sensitive Words", resources::default_sensitive_words_txt(), "Built-in default sensitive word dictionary"},
+        {"default-ad", "ad", "Default Advertising Words", resources::default_ad_words_txt(), "Built-in default advertising word dictionary"},
+    }};
+    for (const auto& d : defaults) {
+        const std::int32_t wcnt = count_dictionary_terms(d.content);
+        const std::string sha = to_lower_hex(crypto::Sha384::hash(d.content));
+        db.execute_args(
+            "INSERT INTO public.v1_filter_dictionary (id, kind, name, enabled, current_version, updated_at) "
+            "VALUES ($1, $2, $3, true, 1, pg_catalog.clock_timestamp()) "
+            "ON CONFLICT (id) DO NOTHING",
+            d.id, d.kind, d.name);
+        db.execute_args(
+            "INSERT INTO public.v1_filter_dictionary_version (dict_id, version, content_text, word_count, sha384_hex, note) "
+            "VALUES ($1, 1, $2, $3, $4, $5) "
+            "ON CONFLICT (dict_id, version) DO NOTHING",
+            d.id, d.content, wcnt, sha, d.note);
+    }
+}
+
 [[nodiscard]] bool is_valid_admin_handle(std::string_view h) noexcept {
     if (h.empty() || h.size() > 64) return false;
     if (!(h[0] >= 'a' && h[0] <= 'z')) return false;
@@ -202,6 +245,7 @@ int cmd_apply(std::span<const std::string_view> rest) {
     db.execute_batch_sql(resources::sql_04_operations());
     db.execute_batch_sql(resources::sql_05_v1_fusion());
     db.execute("INSERT INTO public.v2_schema (singleton, version) VALUES (true, 1)");
+    seed_default_filter_dictionaries(db);
     tx.commit();
 
     auto report = pg::verify_current_schema(db, {true, true, true});

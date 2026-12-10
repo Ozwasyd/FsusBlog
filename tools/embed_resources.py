@@ -21,6 +21,8 @@ ASSETS = [
     ('unicode17_case_folding_txt', 'data/CaseFolding.txt'),
     ('pdf_render_py', 'data/pdf-render.py'),
     ('linux_pdf_fonts_conf', 'data/linux-pdf-fonts.conf'),
+    ('default_sensitive_words_txt', 'data/default-sensitive-words.txt'),
+    ('default_ad_words_txt', 'data/default-ad-words.txt'),
 ]
 
 

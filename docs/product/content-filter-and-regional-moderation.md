@@ -8,7 +8,7 @@
 
 Provides real-time, lock-free automated comment screening and multi-region legal moderation policies applied synchronously during non-admin V2 and ZK anonymous comment submissions (`screen_comment_content()`):
 
-- Lock-free compiled **Aho-Corasick DFA** keyword filtering (`sensitive`, `ad`, `allow`, `custom` dictionaries) with zero-width obfuscator stripping and TC->SC normalization.
+- Lock-free compiled **hybrid Aho-Corasick** keyword filtering (`sensitive`, `ad`, `allow`, `custom` dictionaries) with zero-width obfuscator stripping, TC->SC normalization, and curated built-in default dictionaries (`default-sensitive`, `default-ad`) seeded automatically by `fsusblog-cli apply`.
 - **HMAC-signed logistic anti-spam scoring model** with hot reload and rollback.
 - **Regional legal policies** (`open`, `moderated`, `readonly`, `disabled`), policy groups/templates, global/regional runtime kill-switches, per-article overrides (`max_depth` `1..64`), and per-thread lock/slow-mode controls.
 
@@ -23,8 +23,9 @@ Provides real-time, lock-free automated comment screening and multi-region legal
 ### 3.1 Lock-Free Normalization & DFA Aho-Corasick Engine
 
 - **`TcScNormalizer`**: 65,536-entry BMP table folds ASCII uppercase to lowercase, maps Traditional Chinese to Simplified Chinese (`contracts/search-sc-tc-map.json`), and strips zero-width obfuscation characters (`U+200B`, `U+200C`, `U+200D`, `U+FEFF`).
-- **`FlatAcAutomaton`**: Compiles dictionary entries into a DFA-completed 256-entry transition table per node, eliminating failure-link loops and heap allocations during scan. Collects up to `8` `sensitive` hits and `8` `ad` hits while skipping `allow` dictionary overrides.
-- **Wait-Free Snapshot Swap**: Published via `WaitFreeStripedRcu<CompiledFilterSnapshot>`, allowing wait-free O(1) reads across all concurrent worker threads during hot dictionary reloads and rollbacks.
+- **`FlatAcAutomaton`**: Compiles dictionary entries into a compact hybrid flat-array Aho-Corasick automaton (complete 256-entry DFA jump tables on root and high-fanout nodes with `>= 8` edges, packed contiguous byte edges on low-fanout nodes), keeping 7,000+ UTF-8 terms under `~2 MiB` with zero heap allocations during scan. Collects up to `8` `sensitive` hits and `8` `ad` hits while skipping `allow` dictionary overrides.
+- **Built-In Seeded Default Dictionaries**: `fsusblog-cli apply` seeds curated `default-sensitive` (`data/default-sensitive-words.txt`, `kind = 'sensitive'`) and `default-ad` (`data/default-ad-words.txt`, `kind = 'ad'`) rows into `v1_filter_dictionary` / `v1_filter_dictionary_version` (`enabled = true`, version `1`). Administrators can disable, replace, or roll them back at runtime via the moderation dictionary endpoints.
+- **Wait-Free Snapshot Swap & Zero-Copy Toggle**: Published via `WaitFreeStripedRcu<CompiledFilterSnapshot>` with immutable compiled automata and anti-spam model shared through `std::shared_ptr<const CompiledFilterData>`, allowing wait-free O(1) reads across worker threads and O(1) zero-copy global runtime switch updates. Cold-start admin overview/status reads and comment screening lazily load persisted dictionaries once on demand.
 
 ### 3.2 Signed Logistic Anti-Spam Model
 

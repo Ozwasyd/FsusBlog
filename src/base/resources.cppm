@@ -18,4 +18,6 @@ export namespace fsus::resources {
 [[nodiscard]] std::string_view unicode17_case_folding_txt() noexcept;
 [[nodiscard]] std::string_view pdf_render_py() noexcept;
 [[nodiscard]] std::string_view linux_pdf_fonts_conf() noexcept;
+[[nodiscard]] std::string_view default_sensitive_words_txt() noexcept;
+[[nodiscard]] std::string_view default_ad_words_txt() noexcept;
 } // namespace fsus::resources

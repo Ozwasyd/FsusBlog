@@ -2152,7 +2152,9 @@ public:
     }
 };
 
-// Compact flat-array Aho-Corasick multi-pattern matcher (zero heap allocations during scan)
+// Compact flat-array hybrid Aho-Corasick multi-pattern matcher (zero heap allocations during scan).
+// Root and high-fanout nodes (>= kDenseThreshold edges) use complete 256-entry DFA jump tables;
+// low-fanout nodes store packed contiguous byte edges (~40x lower RAM than full per-node DFA).
 class FlatAcAutomaton {
 public:
     struct Match {
@@ -2163,14 +2165,27 @@ public:
 
     void clear() {
         nodes_.clear();
+        dense_tables_.clear();
+        edge_chars_.clear();
+        edge_targets_.clear();
         pattern_lens_.clear();
     }
 
     void build(std::span<const std::string_view> patterns, bool ascii_case_insensitive = true) {
-        nodes_.clear();
-        pattern_lens_.clear();
+        clear();
         case_insensitive_ = ascii_case_insensitive;
-        nodes_.emplace_back(); // root = 0
+        if (patterns.empty()) return;
+
+        pattern_lens_.reserve(patterns.size());
+
+        // Phase 1: Compact flat linked-list trie construction (zero per-node heap allocations).
+        std::array<std::int32_t, 256> root_child{};
+        root_child.fill(-1);
+        std::vector<std::int32_t> first_child(1, -1);
+        std::vector<std::int32_t> next_sibling(1, -1);
+        std::vector<std::uint8_t> edge_byte(1, 0);
+        std::vector<std::int32_t> out_pattern(1, -1);
+        std::vector<std::uint16_t> degree(1, 0);
 
         for (std::size_t pid = 0; pid < patterns.size(); ++pid) {
             std::string_view pat = patterns[pid];
@@ -2178,44 +2193,117 @@ public:
             if (pat.empty()) continue;
             std::uint32_t cur = 0;
             for (char raw_ch : pat) {
-                std::uint8_t c = norm_byte(static_cast<std::uint8_t>(raw_ch));
-                std::int32_t nxt = nodes_[cur].next[c];
+                const std::uint8_t c = norm_byte(static_cast<std::uint8_t>(raw_ch));
+                std::int32_t nxt = -1;
+                if (cur == 0) {
+                    nxt = root_child[c];
+                } else {
+                    for (std::int32_t ch = first_child[cur]; ch >= 0; ch = next_sibling[static_cast<std::size_t>(ch)]) {
+                        if (edge_byte[static_cast<std::size_t>(ch)] == c) {
+                            nxt = ch;
+                            break;
+                        }
+                    }
+                }
                 if (nxt < 0) {
-                    nxt = static_cast<std::int32_t>(nodes_.size());
-                    nodes_[cur].next[c] = nxt;
-                    nodes_.emplace_back();
+                    nxt = static_cast<std::int32_t>(first_child.size());
+                    first_child.push_back(-1);
+                    next_sibling.push_back(first_child[cur]);
+                    edge_byte.push_back(c);
+                    out_pattern.push_back(-1);
+                    degree.push_back(0);
+                    first_child[cur] = nxt;
+                    ++degree[cur];
+                    if (cur == 0) root_child[c] = nxt;
                 }
                 cur = static_cast<std::uint32_t>(nxt);
             }
-            if (nodes_[cur].out_pattern < 0) {
-                nodes_[cur].out_pattern = static_cast<std::int32_t>(pid);
+            if (out_pattern[cur] < 0) {
+                out_pattern[cur] = static_cast<std::int32_t>(pid);
             }
         }
 
-        // BFS failure & DFA transition completion (direct table jump, zero failure loop during scan!)
-        std::vector<std::uint32_t> q;
-        q.reserve(nodes_.size());
+        // Phase 2: Pack static flat arrays (root + high-fanout dense tables, low-fanout packed edges).
+        const std::size_t num_nodes = first_child.size();
+        nodes_.resize(num_nodes);
+
+        std::size_t dense_count = 1; // root always gets dense_tables_[0]
+        std::size_t sparse_edge_count = 0;
+        for (std::size_t u = 1; u < num_nodes; ++u) {
+            if (degree[u] >= kDenseThreshold) ++dense_count;
+            else sparse_edge_count += degree[u];
+        }
+        dense_tables_.reserve(dense_count);
+        edge_chars_.reserve(sparse_edge_count);
+        edge_targets_.reserve(sparse_edge_count);
+
+        // Root (node 0): complete table with missing bytes mapped to 0.
+        nodes_[0].dense_idx = 0;
+        nodes_[0].out_pattern = -1;
+        nodes_[0].dict_link = -1;
+        nodes_[0].fail = 0;
+        auto& root_tbl = dense_tables_.emplace_back();
+        root_tbl.fill(0);
         for (int c = 0; c < 256; ++c) {
-            if (nodes_[0].next[c] >= 0) {
-                std::uint32_t child = static_cast<std::uint32_t>(nodes_[0].next[c]);
+            if (root_child[static_cast<std::size_t>(c)] >= 0) {
+                root_tbl[static_cast<std::size_t>(c)] = static_cast<std::uint32_t>(root_child[static_cast<std::size_t>(c)]);
+            }
+        }
+
+        for (std::size_t u = 1; u < num_nodes; ++u) {
+            nodes_[u].out_pattern = out_pattern[u];
+            if (degree[u] >= kDenseThreshold) {
+                const std::int32_t didx = static_cast<std::int32_t>(dense_tables_.size());
+                nodes_[u].dense_idx = didx;
+                auto& tbl = dense_tables_.emplace_back();
+                tbl.fill(kMissing);
+                for (std::int32_t ch = first_child[u]; ch >= 0; ch = next_sibling[static_cast<std::size_t>(ch)]) {
+                    tbl[edge_byte[static_cast<std::size_t>(ch)]] = static_cast<std::uint32_t>(ch);
+                }
+            } else {
+                nodes_[u].dense_idx = -1;
+                nodes_[u].edge_offset = static_cast<std::uint32_t>(edge_chars_.size());
+                nodes_[u].edge_count = degree[u];
+                for (std::int32_t ch = first_child[u]; ch >= 0; ch = next_sibling[static_cast<std::size_t>(ch)]) {
+                    edge_chars_.push_back(edge_byte[static_cast<std::size_t>(ch)]);
+                    edge_targets_.push_back(static_cast<std::uint32_t>(ch));
+                }
+            }
+        }
+
+        // Phase 3: BFS failure links, dictionary links, and dense-node DFA transition completion.
+        std::vector<std::uint32_t> q;
+        q.reserve(num_nodes);
+        for (int c = 0; c < 256; ++c) {
+            const std::uint32_t child = dense_tables_[0][static_cast<std::size_t>(c)];
+            if (child != 0) {
                 nodes_[child].fail = 0;
                 q.push_back(child);
-            } else {
-                nodes_[0].next[c] = 0;
             }
         }
         std::size_t qh = 0;
         while (qh < q.size()) {
-            std::uint32_t u = q[qh++];
-            std::uint32_t f = nodes_[u].fail;
+            const std::uint32_t u = q[qh++];
+            const std::uint32_t f = nodes_[u].fail;
             nodes_[u].dict_link = (nodes_[f].out_pattern >= 0) ? static_cast<std::int32_t>(f) : nodes_[f].dict_link;
-            for (int c = 0; c < 256; ++c) {
-                std::int32_t v = nodes_[u].next[c];
-                if (v >= 0) {
-                    nodes_[static_cast<std::size_t>(v)].fail = static_cast<std::uint32_t>(nodes_[f].next[c]);
-                    q.push_back(static_cast<std::uint32_t>(v));
-                } else {
-                    nodes_[u].next[c] = nodes_[f].next[c];
+            if (nodes_[u].dense_idx >= 0) {
+                auto& tbl = dense_tables_[static_cast<std::size_t>(nodes_[u].dense_idx)];
+                for (int c = 0; c < 256; ++c) {
+                    const std::uint32_t v = tbl[static_cast<std::size_t>(c)];
+                    if (v != kMissing) {
+                        nodes_[v].fail = step(f, static_cast<std::uint8_t>(c));
+                        q.push_back(v);
+                    } else {
+                        tbl[static_cast<std::size_t>(c)] = step(f, static_cast<std::uint8_t>(c));
+                    }
+                }
+            } else {
+                const std::uint32_t begin = nodes_[u].edge_offset;
+                const std::uint32_t end = begin + nodes_[u].edge_count;
+                for (std::uint32_t i = begin; i < end; ++i) {
+                    const std::uint32_t v = edge_targets_[i];
+                    nodes_[v].fail = step(f, edge_chars_[i]);
+                    q.push_back(v);
                 }
             }
         }
@@ -2225,7 +2313,7 @@ public:
         if (nodes_.empty()) return false;
         std::uint32_t state = 0;
         for (char raw_ch : text) {
-            state = static_cast<std::uint32_t>(nodes_[state].next[norm_byte(static_cast<std::uint8_t>(raw_ch))]);
+            state = step(state, norm_byte(static_cast<std::uint8_t>(raw_ch)));
             if (nodes_[state].out_pattern >= 0 || nodes_[state].dict_link >= 0) return true;
         }
         return false;
@@ -2236,24 +2324,52 @@ public:
         if (nodes_.empty()) return;
         std::uint32_t state = 0;
         for (std::size_t i = 0; i < text.size(); ++i) {
-            state = static_cast<std::uint32_t>(nodes_[state].next[norm_byte(static_cast<std::uint8_t>(text[i]))]);
+            state = step(state, norm_byte(static_cast<std::uint8_t>(text[i])));
             for (std::int32_t cur = (nodes_[state].out_pattern >= 0) ? static_cast<std::int32_t>(state) : nodes_[state].dict_link;
                  cur >= 0;
                  cur = nodes_[static_cast<std::size_t>(cur)].dict_link) {
-                std::uint32_t pid = static_cast<std::uint32_t>(nodes_[static_cast<std::size_t>(cur)].out_pattern);
+                const std::uint32_t pid = static_cast<std::uint32_t>(nodes_[static_cast<std::size_t>(cur)].out_pattern);
                 if (!cb(Match{pid, static_cast<std::uint32_t>(i + 1), pattern_lens_[pid]})) return;
             }
         }
     }
 
+    [[nodiscard]] std::size_t approx_memory_bytes() const noexcept {
+        return nodes_.size() * sizeof(Node)
+             + dense_tables_.size() * sizeof(DenseTable)
+             + edge_chars_.size() * sizeof(std::uint8_t)
+             + edge_targets_.size() * sizeof(std::uint32_t)
+             + pattern_lens_.size() * sizeof(std::uint32_t);
+    }
+
 private:
+    static constexpr std::uint16_t kDenseThreshold = 8;
+    static constexpr std::uint32_t kMissing = std::numeric_limits<std::uint32_t>::max();
+    using DenseTable = std::array<std::uint32_t, 256>;
+
     struct Node {
-        std::array<std::int32_t, 256> next;
+        std::uint32_t edge_offset = 0;
         std::uint32_t fail = 0;
         std::int32_t out_pattern = -1;
         std::int32_t dict_link = -1;
-        Node() noexcept { next.fill(-1); }
+        std::int32_t dense_idx = -1;
+        std::uint16_t edge_count = 0;
     };
+
+    [[nodiscard]] std::uint32_t step(std::uint32_t state, std::uint8_t c) const noexcept {
+        for (;;) {
+            const Node& nd = nodes_[state];
+            if (nd.dense_idx >= 0) {
+                return dense_tables_[static_cast<std::size_t>(nd.dense_idx)][c];
+            }
+            const std::uint32_t begin = nd.edge_offset;
+            const std::uint32_t end = begin + nd.edge_count;
+            for (std::uint32_t i = begin; i < end; ++i) {
+                if (edge_chars_[i] == c) return edge_targets_[i];
+            }
+            state = nd.fail;
+        }
+    }
 
     [[nodiscard]] std::uint8_t norm_byte(std::uint8_t b) const noexcept {
         if (case_insensitive_ && b >= 'A' && b <= 'Z') return static_cast<std::uint8_t>(b - 'A' + 'a');
@@ -2261,6 +2377,9 @@ private:
     }
 
     std::vector<Node> nodes_;
+    std::vector<DenseTable> dense_tables_;
+    std::vector<std::uint8_t> edge_chars_;
+    std::vector<std::uint32_t> edge_targets_;
     std::vector<std::uint32_t> pattern_lens_;
     bool case_insensitive_ = true;
 };
