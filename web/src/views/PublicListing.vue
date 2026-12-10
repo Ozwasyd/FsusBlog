@@ -16,6 +16,7 @@ import { pageNumber, readInitialListing, readInitialTaxonomy } from '../publicEn
 import type { createLocalSearch } from '../localSearch'
 import { useMediaQuery } from '../delayedBusy'
 import { loadPublicHotArticles } from '../publicHotArticles'
+import { readPublicSearchMode, runBoundedServerSearch } from '../serverSearch'
 import { siteTitle } from '../siteBrand'
 import { WireLimits } from '../../contracts/wire.generated.ts'
 
@@ -207,9 +208,11 @@ watch([isSearch, isHome, taxonomy, taxonomyId, page, cursor, query, searchSort, 
   try {
     const currentCursor = ordinal > 1 ? token : undefined
     if (search) {
-      const localSearch = await ensureLocalSearch()
+      const localSearch = readPublicSearchMode() === 'server' ? undefined : await ensureLocalSearch()
       if (request.signal.aborted) return
-      const res = await localSearch.search(text, request.signal, ordinal, pageSize, sort, currentCursor)
+      const res = await (localSearch
+        ? localSearch.search(text, request.signal, ordinal, pageSize, sort, currentCursor)
+        : runBoundedServerSearch(text, request.signal, ordinal, pageSize, sort, currentCursor))
       if (!request.signal.aborted) {
         if (res.restartedFromGenerationChange) previousByCursor.clear()
         articles.value = [...res.items]

@@ -25,6 +25,7 @@ What this verifies:
 - Real Chromium rendering via `tests/web/run_web_e2e.py` + `tests/web/playwright.config.ts` + `tests/web/smoke.spec.ts` against an isolated PostgreSQL 18 + `fsusblog-server` serving `web/dist` across all four viewport/theme quadrants (`desktop-light`, `desktop-dark`, `mobile-light`, `mobile-dark`).
   The article checks cover a single pending ArticleDetail request across router-to-view takeover, a readable body while the gallery waits or fails, gallery cancellation on navigation, explicit retry, and not-found handling.
   The public index checks cover snapshot-provided branding and compliance in both document languages, including zero startup SEO or compliance requests, fallback for missing or invalid metadata, and live refresh on restoration.
+  The public search checks cover direct AEDS dispatch in server mode without loading the local-search module, result highlights, and a single restart when the publication generation changes.
 
 ## 2. Live Integration Against `fsusblog-server`
 
