@@ -1912,7 +1912,8 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
                                       WHERE br.article_id = c.article_id AND br.comment_id = c.id)
                     ORDER BY c.id DESC LIMIT 21
                 )
-                SELECT root_id, id, parent_id, reply_to_id, depth, deleted, body, author_mode,
+                SELECT root_id, id, parent_id, reply_to_id, depth, deleted,
+                       CASE WHEN deleted THEN ''::text ELSE body END, author_mode,
                        display_name, display_language, COALESCE(scope_label, ''), created_at, edited_at IS NOT NULL,
                        COALESCE(author_badge, '')
                 FROM (
@@ -1921,13 +1922,20 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
                     SELECT r.id, c.*
                     FROM (SELECT id FROM root_page ORDER BY id DESC LIMIT 20) r
                     CROSS JOIN LATERAL (
-                        SELECT c.id, c.parent_id, c.reply_to_id, c.depth, c.deleted, c.body, c.author_mode,
-                               c.display_name, c.display_language, c.scope_label, c.created_at, c.edited_at, c.author_badge
-                        FROM public.comment c
-                        WHERE c.article_id = $1 AND c.parent_id = r.id AND c.moderation_status = 1
-                          AND NOT EXISTS (SELECT 1 FROM public.comment_blocked_region br
-                                          WHERE br.article_id = c.article_id AND br.comment_id = c.id)
-                        ORDER BY c.id ASC LIMIT 4
+                        SELECT child.id, child.parent_id, child.reply_to_id, child.depth, child.deleted,
+                               CASE WHEN row_number() OVER (ORDER BY child.id ASC) > 3
+                                    THEN ''::text ELSE child.body END AS body,
+                               child.author_mode, child.display_name, child.display_language, child.scope_label,
+                               child.created_at, child.edited_at, child.author_badge
+                        FROM (
+                            SELECT c.id, c.parent_id, c.reply_to_id, c.depth, c.deleted, c.body, c.author_mode,
+                                   c.display_name, c.display_language, c.scope_label, c.created_at, c.edited_at, c.author_badge
+                            FROM public.comment c
+                            WHERE c.article_id = $1 AND c.parent_id = r.id AND c.moderation_status = 1
+                              AND NOT EXISTS (SELECT 1 FROM public.comment_blocked_region br
+                                              WHERE br.article_id = c.article_id AND br.comment_id = c.id)
+                            ORDER BY c.id ASC LIMIT 4
+                        ) child
                     ) c
                 ) nodes
                 ORDER BY root_id DESC, parent_id NULLS FIRST, id ASC

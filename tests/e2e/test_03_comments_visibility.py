@@ -105,6 +105,8 @@ class CommentsAndModerationE2ETest(unittest.TestCase):
             self.assertEqual((st, ctype), (200, 209))
             self.assertEqual(struct.unpack_from("<qqqii", body), (parent, 101, 0, count, 0))
             self.assertNotIn(b"Blocked reply", body)
+            if parent == 101:
+                self.assertIn(b"Reply 4", body)
 
         st, _, _, _ = s.req("GET", f"/api/binary/comment/{art_id}/children/999999")
         self.assertEqual(st, 404)
