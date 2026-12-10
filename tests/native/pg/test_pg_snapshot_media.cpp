@@ -1167,16 +1167,17 @@ void test_pg_sitemap_page_boundary() {
     config.lease_is_current = [&] { return lease.is_current(); };
     http::HttpServer server(router, config);
     const auto check_route = [&](const auto& snapshot, std::string_view target,
-                                 std::span<const std::uint8_t> expected, bool gzip) {
+                                 std::span<const std::uint8_t> expected, bool gzip, bool english = false) {
         http::Request request;
-        require(http::assign_request_target(target, request), "Valid sitemap request target");
+        require(http::assign_request_target(target, request), "Valid snapshot projection request target");
         if (gzip) request.headers.emplace_back("Accept-Encoding", "gzip");
+        if (english) http::parse_cookies("fsus_locale=en", request.cookies);
         const auto response = server.dispatch_through_pipeline(request);
         const auto body = fsus::test::resp_body_span(response);
         require(response.status == 200 && response.lifetime_guard.get() == snapshot.get() &&
                 body.data() == expected.data() && body.size() == expected.size() &&
                 (fsus::test::resp_header(response, "Content-Encoding") == "gzip") == gzip,
-                "Sitemap response borrows exact raw or gzip bytes through its snapshot guard");
+                "Response borrows exact raw or gzip bytes through its snapshot guard");
     };
 
     const auto xml = [](const server::PrecompressedBlob& blob) {
@@ -1236,6 +1237,10 @@ void test_pg_sitemap_page_boundary() {
             xml(latest_day->sitemap->root) == expected_xml("1970-01-02", "1970-01-02"),
             "The latest publication date also drives the root, archive and taxonomy dates");
     check_route(latest_day, "/sitemap.xml", latest_day->sitemap->root.raw, false);
+    require(latest_day->site_pages && latest_day->site_pages == no_lastmod->site_pages,
+            "Article-only refreshes share the site-page projection");
+    check_route(latest_day, "/about", latest_day->site_pages->html_by_slug.at("about").raw, false);
+    check_route(latest_day, "/about", latest_day->site_pages->en_html_by_slug.at("about").raw, false, true);
 
     {
         const auto site_pages = std::filesystem::temp_directory_path() /
@@ -1258,16 +1263,37 @@ void test_pg_sitemap_page_boundary() {
         const auto absent_privacy = file_publications.rebuild_from_db(pool, pg::DbClass::PublicRead);
         const auto reused = file_publications.rebuild_from_db(pool, pg::DbClass::PublicRead);
         require(!xml(absent_privacy->sitemap->root).contains("/privacy</loc>") &&
-                xml(absent_privacy->sitemap->root).contains("/about</loc>") && reused->sitemap == absent_privacy->sitemap,
+                xml(absent_privacy->sitemap->root).contains("/about</loc>") && reused->sitemap == absent_privacy->sitemap &&
+                reused->site_pages == absent_privacy->site_pages &&
+                reused->site_pages->configured_by_slug.at("privacy") &&
+                !reused->site_pages->aeds_by_slug.contains(std::string_view("privacy")),
                 "Sitemap omits a local page with no frame and reuses the unchanged projection");
         require(std::filesystem::remove(site_pages / "privacy.md"), "Remove invalid privacy page fixture");
         write_invalid("about.md");
         const auto absent_about = file_publications.rebuild_from_db(pool, pg::DbClass::PublicRead);
         require(!xml(absent_about->sitemap->root).contains("/about</loc>") &&
                 xml(absent_about->sitemap->root).contains("/privacy</loc>") && absent_about->sitemap != reused->sitemap &&
+                absent_about->site_pages != reused->site_pages &&
                 count(xml(absent_about->sitemap->root), "<url>") == count(xml(reused->sitemap->root), "<url>"),
                 "Same-size changes to the fixed sitemap URLs replace the projection");
     }
+
+    (void)db.execute("UPDATE public.site_page_content SET revision=1, "
+                     "markdown=repeat('Published site-page content. ', 80) WHERE slug='about'");
+    const auto configured_about = pubs.rebuild_from_db(pool, pg::DbClass::PublicRead);
+    const auto& about_frame = configured_about->site_pages->aeds_by_slug.at("about");
+    require(configured_about->site_pages != latest_day->site_pages && !about_frame.gzip.empty(),
+            "A configured site page creates a new immutable raw and gzip projection");
+    check_route(configured_about, "/api/binary/system/page/about", about_frame.gzip, true);
+
+    (void)db.execute("UPDATE public.site_page_content SET markdown=markdown || 'Updated text.' WHERE slug='about'");
+    const auto edited_about = pubs.rebuild_from_db(pool, pg::DbClass::PublicRead);
+    (void)db.execute("UPDATE public.site_page_content SET revision=0, markdown=NULL WHERE slug='about'");
+    const auto& edited_frame = edited_about->site_pages->aeds_by_slug.at("about");
+    require(edited_about->generation == configured_about->generation &&
+            edited_about->site_pages != configured_about->site_pages && edited_frame.raw != about_frame.raw,
+            "A site-page body change invalidates the projection at the same revision");
+    check_route(edited_about, "/api/binary/system/page/about", edited_frame.raw, false);
 
     // Six site routes, one article and one category precede all tags.
     constexpr std::string_view late = "1970-01-02 23:59:59.999+00";
