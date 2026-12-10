@@ -470,7 +470,7 @@ void test_wand_lsm_fspt_and_disk_spooled_wide_search() {
         std::vector<contracts::PublishedArticleRecord> corpus(docs.begin(), docs.end());
         contracts::PublicSearchEngine previous;
         previous.build_incremental(1, corpus, nullptr, true, false, 1, 1);
-        auto check_etag = [&](std::int64_t gen) {
+        auto check_etag = [&](std::int64_t gen, bool expect_shared_first_page_patch = false) {
             contracts::PublicSearchEngine warm, cold;
             warm.build_incremental(gen, corpus, &previous, true, false, 1, 1);
             cold.build_incremental(gen, corpus, nullptr, true, false, 1, 1);
@@ -485,13 +485,28 @@ void test_wand_lsm_fspt_and_disk_spooled_wide_search() {
             check(warm.local_fspk_page_count() == cold.local_fspk_page_count() &&
                   warm.local_fspk_etag() == expected && cold.local_fspk_etag() == expected,
                   "Whole-corpus ETag is SHA-256 of the ordered raw page bytes");
+            if (expect_shared_first_page_patch) {
+                const auto old_first = previous.local_fspk_page(0);
+                const auto first = warm.local_fspk_page(0);
+                const auto patch = warm.local_fspk_delta_for(previous.local_fspk_etag());
+                require(!first.empty() && first.data() == old_first.data() && patch.has_value(),
+                        "A continuation edit carries the first-page buffer and emits a legacy patch");
+                std::array<std::uint8_t, 24> identity{'F', 'S', 'P', 'T'};
+                const auto length = static_cast<std::uint32_t>(first.size());
+                write_u32_le(identity.data() + 4, wire::layouts::SearchArtifactVersion);
+                write_u32_le(identity.data() + 8, length);
+                write_u32_le(identity.data() + 12, length);
+                check(std::ranges::equal(*patch, identity), "The shared first page emits the exact identity patch");
+                const auto replayed = contracts::apply_fspk_delta_patch(old_first, *patch);
+                check(replayed && std::ranges::equal(*replayed, first), "The identity patch replays the shared first page");
+            }
             previous = std::move(warm);
         };
         check_etag(2);
         ++corpus.back().revision;
         check_etag(3);
         ++corpus.front().revision;
-        check_etag(4);
+        check_etag(4, true);
         corpus.resize(1200);
         check_etag(5);
         corpus.clear();
