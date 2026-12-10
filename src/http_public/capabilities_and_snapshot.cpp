@@ -2766,36 +2766,78 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
             });
     }
 
-    // Pre-sort popular article index order using packed (views, id) sort keys,
-    // or reuse prev_snap->popular_article_order in O(N) when article (id, views) sequence is unchanged!
+    // Popular listings and the initial hot projection use the same descending (views, id) order.
     {
+        const auto rank_key = [](const contracts::PublishedArticleRecord& article) noexcept {
+            return (static_cast<std::uint64_t>(static_cast<std::uint32_t>(article.views) ^ 0x80000000u) << 32) |
+                   (static_cast<std::uint32_t>(article.id) ^ 0x80000000u);
+        };
+        const auto higher_rank = [](const auto& a, const auto& b) noexcept { return a.first > b.first; };
         const std::size_t n = snap->articles.size();
-        bool same_popular_inputs = prev_snap && prev_snap->articles.size() == n &&
-            prev_snap->popular_article_order.size() == n;
-        if (same_popular_inputs) {
-            for (std::size_t i = 0; i < n; ++i) {
-                if (snap->articles[i].id != prev_snap->articles[i].id ||
-                    snap->articles[i].views != prev_snap->articles[i].views) {
-                    same_popular_inputs = false;
+        // Small lists favor the packed full sort. Limit partial work before a dense fallback.
+        constexpr std::size_t kMaxSparseRanks = 128;
+        const std::size_t sparse_limit = n >= 1'024 ? std::min(n / 32, kMaxSparseRanks) : 0;
+        const std::uint32_t slot_shift = sparse_limit > 0 && prev_snap &&
+            prev_snap->articles.size() == n - 1 ? 1u : 0u;
+        struct Rank {
+            std::uint64_t key;
+            std::uint32_t slot;
+        };
+        // Only the written prefix participates in the merge. A dense fallback
+        // needs no separate scratch allocation.
+        std::array<Rank, kMaxSparseRanks> sparse_ranks;
+        std::size_t sparse_count = 0;
+        bool can_reuse_order = prev_snap && prev_snap->articles.size() == n - slot_shift &&
+            prev_snap->popular_article_order.size() == prev_snap->articles.size();
+        if (can_reuse_order) {
+            // A new publication can prepend one article to the chronological order.
+            // Compare every remaining ID before translating prior slots by one.
+            if (slot_shift != 0) {
+                sparse_ranks[sparse_count++] = {rank_key(snap->articles.front()), 0u};
+            }
+            for (std::size_t i = slot_shift; i < n; ++i) {
+                const auto& current = snap->articles[i];
+                const auto& previous = prev_snap->articles[i - slot_shift];
+                if (current.id != previous.id) {
+                    can_reuse_order = false;
                     break;
                 }
+                if (current.views == previous.views) continue;
+                if (sparse_count == sparse_limit) {
+                    can_reuse_order = false;
+                    break;
+                }
+                sparse_ranks[sparse_count++] = {rank_key(current), static_cast<std::uint32_t>(i)};
             }
         }
-        if (same_popular_inputs) [[likely]] {
+        if (can_reuse_order && sparse_count == 0) [[likely]] {
             snap->popular_article_order = prev_snap->popular_article_order;
+        } else if (can_reuse_order) {
+            // The previous order still sorts every unchanged key.
+            auto ranks = std::span(sparse_ranks).first(sparse_count);
+            std::ranges::sort(ranks, std::greater{}, &Rank::key);
+            snap->popular_article_order.resize(n);
+            auto out = snap->popular_article_order.begin();
+            auto changed = ranks.begin();
+            for (const auto old_slot : prev_snap->popular_article_order) {
+                const auto slot = old_slot + slot_shift;
+                const auto& current = snap->articles[slot];
+                if (current.views != prev_snap->articles[old_slot].views) continue;
+                const auto key = rank_key(current);
+                while (changed != ranks.end() && changed->key > key) {
+                    *out++ = changed->slot;
+                    ++changed;
+                }
+                *out++ = slot;
+            }
+            for (; changed != ranks.end(); ++changed) *out++ = changed->slot;
         } else {
             std::vector<std::pair<std::uint64_t, std::uint32_t>> sort_keys;
             sort_keys.reserve(n);
             for (std::size_t i = 0; i < n; ++i) {
-                const auto& a = snap->articles[i];
-                const std::uint64_t key =
-                    (static_cast<std::uint64_t>(static_cast<std::uint32_t>(a.views) ^ 0x80000000u) << 32) |
-                    (static_cast<std::uint32_t>(a.id) ^ 0x80000000u);
-                sort_keys.emplace_back(key, static_cast<std::uint32_t>(i));
+                sort_keys.emplace_back(rank_key(snap->articles[i]), static_cast<std::uint32_t>(i));
             }
-            std::sort(sort_keys.begin(), sort_keys.end(), [](const auto& x, const auto& y) noexcept {
-                return x.first > y.first;
-            });
+            std::sort(sort_keys.begin(), sort_keys.end(), higher_rank);
             snap->popular_article_order.resize(n);
             for (std::size_t i = 0; i < n; ++i) snap->popular_article_order[i] = sort_keys[i].second;
         }
