@@ -2985,7 +2985,7 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
 
     static constexpr std::array<std::string_view, 4> kKnownSlugs = {"about", "privacy", "guidelines", "copyright"};
     static constexpr std::string_view kUnconfiguredSitePageMd = "\xe9\xa1\xb5\xe9\x9d\xa2\xe5\x86\x85\xe5\xae\xb9\xe6\xad\xa3\xe5\x9c\xa8\xe5\x87\x86\xe5\xa4\x87\xe4\xb8\xad\xef\xbc\x8c\xe8\xaf\xb7\xe7\xa8\x8d\xe5\x90\x8e\xe5\x86\x8d\xe8\xaf\x95\xe3\x80\x82";
-    {
+    const auto site_pages_input_sha = [&] {
         crypto::Sha384 sp_hash;
         auto feed_u64 = [&](std::uint64_t v) { std::uint8_t b[8]; write_u64_le(b, v); sp_hash.update(b); };
         for (auto slug : kKnownSlugs) {
@@ -3010,17 +3010,16 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
                 feed_u64(0);
             }
         }
-        snap->site_pages_input_sha = sp_hash.finalize();
-    }
+        return sp_hash.finalize();
+    }();
 
-    if (can_reuse_same_base &&
-        !prev_snap->preencoded_site_pages_blobs.empty() &&
-        prev_snap->site_pages_input_sha == snap->site_pages_input_sha) [[likely]] {
-        snap->preencoded_site_pages_blobs = prev_snap->preencoded_site_pages_blobs;
-        snap->preencoded_site_pages_html = prev_snap->preencoded_site_pages_html;
-        snap->preencoded_site_pages_en_html = prev_snap->preencoded_site_pages_en_html;
-        snap->site_page_configured = prev_snap->site_page_configured;
+    const auto* prev_site_pages = prev_snap ? prev_snap->site_pages.get() : nullptr;
+    if (can_reuse_same_base && prev_site_pages && !prev_site_pages->aeds_by_slug.empty() &&
+        prev_site_pages->input_sha == site_pages_input_sha) [[likely]] {
+        snap->site_pages = prev_snap->site_pages;
     } else {
+        auto pages = std::make_shared<SitePagesProjection>();
+        pages->input_sha = site_pages_input_sha;
         auto site_page_title = [](std::string_view slug, bool english) -> std::string_view {
             if (slug == "about") return english ? "About" : "\xe5\x85\xb3\xe4\xba\x8e";
             if (slug == "privacy") return english ? "Privacy" : "\xe9\x9a\x90\xe7\xa7\x81";
@@ -3039,7 +3038,7 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
                 md_content = it->second.second;
                 configured = true;
                 auto raw = contracts::encode_page_content_frame(slug, it->second.first, 0, md_content);
-                snap->preencoded_site_pages_blobs[s_slug] = make_precompressed(std::move(raw));
+                pages->aeds_by_slug[s_slug] = make_precompressed(std::move(raw));
             } else if (site_pages_dir_fd) {
                 if (auto f = site_pages_dir_fd->try_open_readonly_no_follow(s_slug + ".md")) {
                     try {
@@ -3047,16 +3046,16 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
                         md_content.assign(reinterpret_cast<const char*>(bytes.data()), bytes.size());
                         configured = true;
                         auto raw = contracts::encode_page_content_frame(slug, 1, 0, md_content);
-                        snap->preencoded_site_pages_blobs[s_slug] = make_precompressed(std::move(raw));
+                        pages->aeds_by_slug[s_slug] = make_precompressed(std::move(raw));
                     } catch (...) {}
                 }
             }
             if (!configured) {
                 md_content = std::string(kUnconfiguredSitePageMd);
                 auto raw = contracts::encode_page_content_frame(slug, 0, 0, md_content);
-                snap->preencoded_site_pages_blobs[s_slug] = make_precompressed(std::move(raw));
+                pages->aeds_by_slug[s_slug] = make_precompressed(std::move(raw));
             }
-            snap->site_page_configured[s_slug] = configured;
+            pages->configured_by_slug[s_slug] = configured;
             const std::string rendered_md = markdown::render_safe_html(md_content);
             const std::string_view state_str = configured ? "published" : "unconfigured";
             const std::string pub_path = "/" + s_slug;
@@ -3072,9 +3071,10 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
                     snap->web_template_html, snap->appearance_active, snap->seo, base, content, t, {},
                     english ? "en" : "zh-CN", false, !configured, pub_path)));
             };
-            snap->preencoded_site_pages_html[s_slug] = build_site_page_html(false);
-            snap->preencoded_site_pages_en_html[s_slug] = build_site_page_html(true);
+            pages->html_by_slug[s_slug] = build_site_page_html(false);
+            pages->en_html_by_slug[s_slug] = build_site_page_html(true);
         }
+        snap->site_pages = std::move(pages);
     }
 
     const std::size_t feed_limit = std::min<std::size_t>(50, snap->articles.size());
@@ -3234,7 +3234,7 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
         constexpr std::size_t kPageSize = 45'000;
         static_assert(2 + kKnownSlugs.size() <= kPageSize);
         constexpr std::string_view ns = "http://www.sitemaps.org/schemas/sitemap/0.9";
-        const auto& static_pages = snap->preencoded_site_pages_blobs;
+        const auto& static_pages = snap->site_pages->aeds_by_slug;
         const bool all_static_pages = static_pages.size() == kKnownSlugs.size();
         const std::size_t articles_begin = 2 + static_pages.size();
         const std::size_t categories_begin = articles_begin + snap->articles.size();
@@ -3251,7 +3251,9 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
         // An invalid local page can lack a frame. Compare membership only when
         // the fixed set is incomplete, without depending on map iteration order.
         const auto same_static_pages = [&] {
-            const auto& previous = prev_snap->preencoded_site_pages_blobs;
+            if (snap->site_pages.get() == prev_site_pages) return true;
+            if (!prev_site_pages) return static_pages.empty();
+            const auto& previous = prev_site_pages->aeds_by_slug;
             return static_pages.size() == previous.size() &&
                 (all_static_pages || std::ranges::all_of(static_pages, [&](const auto& entry) {
                     return previous.contains(entry.first);
