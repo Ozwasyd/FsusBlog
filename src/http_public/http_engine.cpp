@@ -6082,11 +6082,15 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
 
                         if (auto* found = by_cid.find(hdr.dcid)) {
                             H3PeerState* peer = *found;
+                            const bool address_changed = peer->peer_ep != from_ep;
+                            // The handshake's amplification budget and validation belong to the initial endpoint.
+                            if (address_changed && !peer->conn.is_established()) continue;
+
                             const auto dispatch = make_dispatch(*peer, now_ns);
                             const auto on_reset = make_on_reset(*peer);
                             const auto read_file = make_file_reader(*peer);
                             if (peer->conn.on_datagram_inplace(dg, now_ns, dispatch, on_reset, read_file)) {
-                                if (!(peer->peer_ep == from_ep)) {
+                                if (address_changed) {
                                     peer->peer_ep = from_ep;
                                     peer->remote_ip = from_ep.to_ip_string();
                                     peer->is_loopback = from_ep.is_loopback;

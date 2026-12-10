@@ -34,6 +34,7 @@
   - Live `srtt` / `min_rtt` / `rttvar` estimator, packet-threshold and time-threshold loss detection, and PTO probe recovery.
   - NewReno congestion control (initial `cwnd = 14,720` bytes) with token-bucket pacing (`1.25 * cwnd / srtt`).
   - Strict **3x anti-amplification** ceiling prior to client address validation.
+  - The UDP reactor pins an incomplete handshake to its initial source endpoint. A new authenticated Handshake packet validates the endpoint after successful transport processing.
   - Adaptive BDP receive-window auto-tuning: under `ServerPressureLevel::Normal`, doubles stream receive window from `256 KiB` up to `4 MiB` and connection window from `1 MiB` up to `8 MiB` when `>= 50%` of the window arrives within `max(2 * srtt, 10 ms)` (cooldown `max(srtt, 2 ms)`).
 
 ### 1.3 QPACK & HTTP/3 Framing (`fsus.http3.*`)
