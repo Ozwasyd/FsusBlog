@@ -692,33 +692,34 @@ class MediaExportsAndGovernanceE2ETest(unittest.TestCase):
         self.assertEqual(st, 204)
 
         # 4. Seed verified traffic & article read depth rows directly for deterministic window & drill-down assertions
+        utc_day = "(CURRENT_TIMESTAMP AT TIME ZONE 'UTC')::date"
         s.sql(f"""
             INSERT INTO public.site_traffic_daily_summary (day, is_bot, views, uv_hll)
-            VALUES (CURRENT_DATE, false, 42, decode(repeat('01', 4096), 'hex')),
-                   (CURRENT_DATE, true, 9, decode(repeat('01', 4096), 'hex'))
+            VALUES ({utc_day}, false, 42, decode(repeat('01', 4096), 'hex')),
+                   ({utc_day}, true, 9, decode(repeat('01', 4096), 'hex'))
             ON CONFLICT (day, is_bot) DO UPDATE SET views = GREATEST(public.site_traffic_daily_summary.views, EXCLUDED.views);
             INSERT INTO public.site_traffic_hourly (hour_utc, is_bot, views, uv_hll)
             VALUES (date_trunc('hour', clock_timestamp(), 'UTC'), false, 15, decode(repeat('01', 4096), 'hex'))
             ON CONFLICT (hour_utc, is_bot) DO UPDATE SET views = GREATEST(public.site_traffic_hourly.views, EXCLUDED.views);
             INSERT INTO public.site_traffic_path_daily (day, path, is_bot, views)
-            VALUES (CURRENT_DATE, '/article/{s.art_id}', false, 27)
+            VALUES ({utc_day}, '/article/{s.art_id}', false, 27)
             ON CONFLICT (day, path, is_bot) DO UPDATE SET views = GREATEST(public.site_traffic_path_daily.views, EXCLUDED.views);
             INSERT INTO public.site_traffic_referrer_daily (day, channel, domain, views)
-            VALUES (CURRENT_DATE, 1, 'google.com', 12), (CURRENT_DATE, 3, 'rss', 5)
+            VALUES ({utc_day}, 1, 'google.com', 12), ({utc_day}, 3, 'rss', 5)
             ON CONFLICT (day, channel, domain) DO UPDATE SET views = GREATEST(public.site_traffic_referrer_daily.views, EXCLUDED.views);
             INSERT INTO public.site_traffic_client_daily (day, device, browser, is_bot, views)
-            VALUES (CURRENT_DATE, 0, 1, false, 20), (CURRENT_DATE, 3, 5, true, 9)
+            VALUES ({utc_day}, 0, 1, false, 20), ({utc_day}, 3, 5, true, 9)
             ON CONFLICT (day, device, browser, is_bot) DO UPDATE SET views = GREATEST(public.site_traffic_client_daily.views, EXCLUDED.views);
             INSERT INTO public.article_read_hour (article_id, hour_utc, count)
             VALUES ({s.art_id}, date_trunc('hour', clock_timestamp(), 'UTC'), 8)
             ON CONFLICT (article_id, hour_utc) DO UPDATE SET count = GREATEST(public.article_read_hour.count, EXCLUDED.count);
             INSERT INTO public.article_read_dwell (article_id, day_utc, bucket, count)
-            VALUES ({s.art_id}, CURRENT_DATE, 2, 6), ({s.art_id}, CURRENT_DATE, 3, 2)
+            VALUES ({s.art_id}, {utc_day}, 2, 6), ({s.art_id}, {utc_day}, 3, 2)
             ON CONFLICT (article_id, day_utc, bucket) DO UPDATE SET count = GREATEST(public.article_read_dwell.count, EXCLUDED.count);
             INSERT INTO public.site_traffic_article_region_daily (day, article_id, region, is_bot, views)
-            VALUES (CURRENT_DATE, {s.art_id}, 'CN-SH', false, 14),
-                   (CURRENT_DATE, {s.art_id}, 'SG', false, 1),
-                   (CURRENT_DATE, {s.art_id}, 'US', true, 5)
+            VALUES ({utc_day}, {s.art_id}, 'CN-SH', false, 14),
+                   ({utc_day}, {s.art_id}, 'SG', false, 1),
+                   ({utc_day}, {s.art_id}, 'US', true, 5)
             ON CONFLICT (day, article_id, region, is_bot) DO UPDATE SET views = GREATEST(public.site_traffic_article_region_daily.views, EXCLUDED.views);
         """)
 
