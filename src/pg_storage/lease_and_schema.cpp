@@ -58,6 +58,7 @@ SchemaVerificationReport verify_current_schema(PgConnection& conn, SchemaAdmissi
     present_tables.reserve(160);
     std::string bad_rel;
     bool has_summary_col = false;
+    bool has_cover_digest_col = false;
     bool webp_chk = false;
 
     // Pack all 7 read-only schema catalog probes into 1 single PostgreSQL v3 Pipeline RTT!
@@ -108,9 +109,16 @@ SchemaVerificationReport verify_current_schema(PgConnection& conn, SchemaAdmissi
             "  JOIN pg_catalog.pg_class c ON c.oid = a.attrelid "
             "  JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace "
             "  WHERE n.nspname = 'public' AND c.relname = 'article_revision' "
-            "    AND a.attname = 'author_summary' AND NOT a.attisdropped)",
+            "    AND a.attname = 'author_summary' AND NOT a.attisdropped), "
+            "EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a "
+            "  WHERE a.attrelid = pg_catalog.to_regclass('public.article_publication_cover') "
+            "    AND a.attname = 'content_hash' AND a.atttypid = 'pg_catalog.bytea'::regtype "
+            "    AND a.attnotnull AND NOT a.attisdropped)",
             {},
-            [&](const PgRowView& rv) { if (rv.size() > 0) has_summary_col = rv.as_bool(0); },
+            [&](const PgRowView& rv) {
+                has_summary_col = rv.as_bool(0);
+                has_cover_digest_col = rv.as_bool(1);
+            },
             false,
         },
         {
@@ -173,6 +181,10 @@ SchemaVerificationReport verify_current_schema(PgConnection& conn, SchemaAdmissi
     }
     if (admission.article_summary && !has_summary_col) {
         rep.errors.emplace_back("The article author summary column is missing.");
+        return rep;
+    }
+    if (!has_cover_digest_col) {
+        rep.errors.emplace_back("The publication cover requires a non-null bytea content_hash column.");
         return rep;
     }
 

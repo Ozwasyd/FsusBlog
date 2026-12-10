@@ -29,6 +29,7 @@ Every startup of `fsusblog-server` (and `fsusblog-cli verify`) executes `pg::ver
 5. `public.v2_schema` must contain exactly one row with `singleton = true, version = 1`.
 6. `public.article_revision.author_summary` column must exist.
 7. `public.private_media` CHECK constraint matching `%<=3%` is inspected to report live WebP capability (`X-Fsus-Private-Media-WebP: 1`).
+8. `public.article_publication_cover.content_hash` must be a non-null `bytea` column. Rebuild a pre-release database that uses a UUID cover column with the matching CLI and authoritative schema.
 
 ## 3. Complete Table Catalog by SQL File & Functional Domain
 
@@ -50,6 +51,7 @@ Every startup of `fsusblog-server` (and `fsusblog-cli verify`) executes `pg::ver
 - **Author Full-Text Search Index (5)**: `author_text_document`, `author_text_posting`, `author_text_property_document`, `author_text_property_posting`, `author_text_rebuild_job`
 - **Canvas Graph, Link Plans & Undo/Redo History (7)**: `authoring_canvas`, `canvas_node`, `canvas_edge`, `canvas_document_event`, `canvas_link_plan`, `canvas_history_patch`, `canvas_history_transition`
 - **Private Media, Resumable Uploads, Published Media & Document Exports (8)**: `private_media`, `article_revision_media`, `article_revision_cover`, `private_media_upload`, `private_media_upload_part`, `article_publication_media`, `article_publication_cover`, `author_document_export`
+- `article_publication_cover` stores the 48-byte SHA-384 digest. Its foreign key binds the digest to a gallery row with the same article and publication IDs.
 
 ### 3.3 `sql/03-community.sql` (39 Tables)
 

@@ -728,15 +728,46 @@ void test_pg_public_media_projection() {
     pg::InstanceLease lease(cfg);
     require(lease.start().ok, "InstanceLease::start schema verification");
     auto caps = fsus::test::make_test_capabilities(fsus::test::pg_conn_string());
+    const auto scratch = std::filesystem::canonical(std::filesystem::temp_directory_path()) /
+        std::format("fsus-cover-retry-{}-{}", sys::current_pid(), monotonic_ns());
+    struct RemoveScratch {
+        const std::filesystem::path& path;
+        ~RemoveScratch() { std::error_code error; std::filesystem::remove_all(path, error); }
+    } remove_scratch{scratch};
+    caps.public_media_root = (scratch / "public").string();
+    caps.private_media_root = (scratch / "private").string();
+    std::filesystem::create_directories(caps.public_media_root);
+
     pg::PgPool pool(cfg, 1);
     pool.prewarm(1);
     server::Publications pubs(caps, lease);
-    (void)pubs.rebuild_from_db(pool, pg::DbClass::PublicRead);
 
     server::InboxStreamHub inbox;
     server::ServerRuntimeContext runtime{
         .capabilities = caps, .lease = lease, .pool = pool, .publications = pubs, .inbox_hub = inbox
     };
+    (void)db.execute(
+        "INSERT INTO public.article_revision_cover (article_id, revision, asset_id) "
+        "SELECT article_id, revision, asset_id FROM public.article_publication_media WHERE article_id=1 AND ordinal=1");
+    const auto media = db.query(
+        "SELECT publication_id, revision, encode(content_hash, 'hex') "
+        "FROM public.article_publication_media WHERE article_id=1 AND ordinal=1");
+    require(media.row_count() == 1, "Cover retry fixture starts with a matching ledger row");
+    const auto& selected = media[0];
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        lease.run_protected_on(db, [&](pg::PgConnection& conn) {
+            server::materialize_publication_media(runtime, conn, 1, selected[0].as_i64(), selected[1].as_i64());
+        });
+    }
+    const auto cover = db.scalar("SELECT encode(content_hash, 'hex') FROM public.article_publication_cover WHERE article_id=1");
+    require(cover && cover->as_str_view() == selected[2].as_str_view() &&
+            std::filesystem::is_empty(caps.public_media_root),
+            "A repeated cover selection keeps the same digest when no media file can be added");
+    const auto snapshot = pubs.rebuild_from_db(pool, pg::DbClass::PublicRead);
+    require(snapshot->articles.at(snapshot->article_index_by_id.at(1)).cover_url ==
+            std::format("/public-media/1/{}/{}", selected[0].as_i64(), selected[2].as_str_view()),
+            "The cover digest resolves through its exact published coordinate");
+
     http::Router router;
     server::map_media_and_export_endpoints(router, runtime);
     http::RequestPipelineConfig config;
@@ -1050,8 +1081,8 @@ void test_pg_cold_html_reuse() {
             "The new media marker is returned even when the detail payload itself remains identical");
 
     (void)db.execute_args(
-        "INSERT INTO public.article_publication_cover (article_id, publication_id, asset_id) "
-        "SELECT article_id, publication_id, asset_id FROM public.article_publication_media "
+        "INSERT INTO public.article_publication_cover (article_id, publication_id, content_hash) "
+        "SELECT article_id, publication_id, content_hash FROM public.article_publication_media "
         "WHERE article_id=$1 AND ordinal=1", covered_id);
     (void)db.execute_args("UPDATE public.site_config_override SET revision=1, seo_json=$1, compliance_json='{}' "
                           "WHERE singleton",

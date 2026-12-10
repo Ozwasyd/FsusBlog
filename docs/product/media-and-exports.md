@@ -41,6 +41,7 @@ Covers end-to-end image asset ingestion, resumable uploads, draft preview ticket
 
 - **Draft Attachment & Covers**: `GET /api/v2/authoring/draft/{id:int}/media.aeds` issues **90-second** 91-char HMAC-SHA256 preview tickets (headers `X-Fsus-Article-Cover`, `X-Fsus-Article-Publish-Images: 1`, `X-Fsus-Article-Publish-Cover: 1`). Mutations: `POST /api/v2/authoring/draft/{media,cover,publish-images}.aeds` (max `32` assets). Preview bytes served at `GET|HEAD /api/v2/media/draft-preview` (Bearer 91-char ticket or `?id=`).
 - **Public Published Media**:
+  - Publication writes the ready gallery entries and then selects their matching draft cover in the same ordered PostgreSQL pipeline. The cover row stores the selected publication media's SHA-384 digest for direct snapshot reads.
   - `GET /api/v2/public/articles/{id:int}/{publication:long}/media.aeds` reads ordered manifest directly from `PublicSnapshot` (zero DB queries).
   - `GET|HEAD /public-media/{id:int}/{publication:long}/{digest}` streams from `FSUSBLOG_PUBLIC_MEDIA_ROOT` via `sendfile` (`pread_exact` on HTTP/2 & HTTP/3) with `Cache-Control: public, max-age=31536000, immutable`, ETag/`304`, **1 MiB** unpaced burst followed by **8 MiB/s** pacing in `64 KiB` chunks, and inter-chunk revocation checks (`lease.is_current() && publications.is_current_raw(expected_snap)`). Offline verification/recovery: `fsusblog-cli article-public-media <verify|rebuild>`.
 

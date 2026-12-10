@@ -505,10 +505,10 @@ CREATE TABLE public.article_publication_media (
 CREATE TABLE public.article_publication_cover (
     article_id integer NOT NULL,
     publication_id bigint NOT NULL,
-    asset_id uuid NOT NULL,
+    content_hash bytea NOT NULL CHECK (octet_length(content_hash) = 48),
     PRIMARY KEY (article_id, publication_id),
-    FOREIGN KEY (article_id, publication_id, asset_id)
-        REFERENCES public.article_publication_media (article_id, publication_id, asset_id)
+    FOREIGN KEY (article_id, publication_id, content_hash)
+        REFERENCES public.article_publication_media (article_id, publication_id, content_hash)
 );
 
 CREATE TABLE public.author_document_export (
