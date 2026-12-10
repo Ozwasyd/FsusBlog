@@ -16,7 +16,8 @@ using fsus::test::require;
 
 namespace {
 
-void check_indexed_article_lists(server::ServerRuntimeContext& runtime) {
+std::string check_indexed_article_lists(server::ServerRuntimeContext& runtime,
+                                        std::string_view stale_category_cursor = {}) {
     const auto snapshot = runtime.publications.current();
     http::Router router;
     server::map_public_and_media_endpoints(router, runtime);
@@ -48,6 +49,7 @@ void check_indexed_article_lists(server::ServerRuntimeContext& runtime) {
         return cursor;
     };
 
+    std::string category_popular_cursor;
     for (const auto scope : {std::string_view("category"), std::string_view("tag")}) {
         Rows rows;
         for (const auto& article : snapshot->articles) {
@@ -83,13 +85,36 @@ void check_indexed_article_lists(server::ServerRuntimeContext& runtime) {
         std::ranges::sort(rows, [](const auto* a, const auto* b) {
             return std::tie(a->views, a->id) > std::tie(b->views, b->id);
         });
-        require(dispatch(first + "?sort=popular").worker_lane == http::WorkerLane::General,
+        const auto popular = first + "?sort=popular";
+        require(dispatch(popular).worker_lane == http::WorkerLane::General,
                 "Popularity-filtered taxonomy uses a worker");
-        check_page(dispatch(first + "?sort=popular", false), rows, 0);
+        const auto popular_cursor = check_page(dispatch(popular, false), rows, 0);
+        check_page(dispatch(popular + "&cursor=" + popular_cursor, false), rows, 2);
+        if (scope == "category") {
+            category_popular_cursor = popular_cursor;
+            if (!stale_category_cursor.empty()) {
+                auto stale = popular + "&cursor=";
+                stale.append(stale_category_cursor);
+                require(dispatch(stale, false).status == 409, "A publication invalidates the previous popular cursor");
+            }
+        }
     }
     check_page(dispatch("/api/binary/article/list/tag/999999/1/2.aeds"), {}, 0);
     require(dispatch("/api/binary/article/list/archive/1/100.aeds").worker_lane == http::WorkerLane::General,
             "Large indexed page defers encoding even without gzip negotiation");
+    return category_popular_cursor;
+}
+
+void check_popular_order(pg::PgConnection& db, const server::PublicSnapshot& snapshot) {
+    const auto ranked = db.query(
+        "SELECT a.id, COALESCE(t.views,0) FROM public.article_publication ap "
+        "JOIN public.article a ON a.id=ap.article_id "
+        "LEFT JOIN public.article_read_total t ON t.article_id=a.id "
+        "WHERE NOT a.deleted ORDER BY COALESCE(t.views,0) DESC, a.id DESC");
+    require(std::ranges::equal(snapshot.popular_article_order, ranked.rows, [&](auto slot, const auto& row) {
+        const auto& article = snapshot.articles.at(slot);
+        return article.id == row[0].as_i32() && article.views == row[1].as_i32();
+    }), "Every popularity slot matches the current PostgreSQL order and view count");
 }
 
 void republish_snapshot_fixture_article(pg::PgConnection& db, std::int32_t id) {
@@ -153,7 +178,29 @@ void run_snapshot_incremental_read_suite(int num_articles, bool long_bodies, boo
     server::ServerRuntimeContext runtime{
         .capabilities = caps, .lease = lease, .pool = pool, .publications = pubs, .inbox_hub = inbox
     };
-    check_indexed_article_lists(runtime);
+    const auto original_popular_cursor = check_indexed_article_lists(runtime);
+
+    {
+        const auto demoted = initial->articles[initial->popular_article_order.front()].id;
+        const auto promoted = initial->articles[initial->popular_article_order.back()].id;
+        const auto tied_views = initial->articles[initial->popular_article_order[1]].views;
+        (void)db.execute_args("DELETE FROM public.article_read_total WHERE article_id=$1", demoted);
+        (void)db.execute_args("UPDATE public.article_read_total SET views=$2 WHERE article_id=$1", promoted, tied_views);
+        const auto view_drift = pubs.rebuild_from_db(pool, Class::PublicRead);
+        require(view_drift->generation == initial->generation && view_drift->body_rows_read == 0 &&
+                view_drift->popular_article_order != initial->popular_article_order,
+                "View drift moves both rankings without advancing the publication generation");
+        check_popular_order(db, *view_drift);
+        require(check_indexed_article_lists(runtime) == original_popular_cursor,
+                "View drift preserves the existing popular cursor and resolves it in the refreshed order");
+
+        (void)db.execute("UPDATE public.article_read_total SET views=10000+article_id "
+                         "WHERE article_id IN (SELECT id FROM public.article ORDER BY id LIMIT 160)");
+        const auto dense_drift = pubs.rebuild_from_db(pool, Class::PublicRead);
+        require(dense_drift->popular_article_order != view_drift->popular_article_order,
+                "Broad drift forces a different popularity order");
+        check_popular_order(db, *dense_drift);
+    }
 
     const auto id = initial->articles.front().id;
     const auto retained_id = initial->articles[1].id;
@@ -240,6 +287,7 @@ void run_snapshot_incremental_read_suite(int num_articles, bool long_bodies, boo
     (void)db.execute_args("UPDATE public.article SET deleted=true WHERE id=$1", remove_id);
 
     const auto changed_scope = pubs.rebuild_from_db(pool, Class::PublicRead);
+    check_popular_order(db, *changed_scope);
     const auto& kept = changed_scope->articles[changed_scope->article_index_by_id.at(keep_id)];
     const auto& updated_rights = changed_scope->articles[changed_scope->article_index_by_id.at(rights_id)].rights;
     require(updated_rights && updated_rights->max_excerpt_chars == 17 && !updated_rights->allow_code_copy &&
@@ -535,6 +583,7 @@ void run_snapshot_incremental_read_suite(int num_articles, bool long_bodies, boo
             ") INSERT INTO public.article_revision_tag (article_id, revision, tag_id)"
             " SELECT article_id, revision, id FROM published CROSS JOIN tags", boundary_params);
         const auto with_boundary_edges = pubs.rebuild_from_db(pool, Class::PublicRead);
+        check_popular_order(db, *with_boundary_edges);
         const auto& boundary_tags = with_boundary_edges->articles.at(
             with_boundary_edges->article_index_by_id.at(largest_article)).tags;
         require(std::ranges::equal(boundary_tags, expected_tags, {}, &contracts::ArticleTag::id),
@@ -581,6 +630,27 @@ void run_snapshot_incremental_read_suite(int num_articles, bool long_bodies, boo
         const auto reused_pid = conn->scalar("SELECT pg_backend_pid()");
         require(reused_pid && reused_pid->as_i32() == backend_pid,
                 "The same pooled connection is usable after the canceled transaction");
+    } else {
+        const auto before = pubs.current();
+        (void)db.execute_args("UPDATE public.article_read_total SET views=views+1 WHERE article_id=$1",
+                              before->articles.back().id);
+        (void)db.execute_args(
+            "WITH a AS ("
+            " INSERT INTO public.article (owner_id, revision, title, body, published_revision, publication_count, deleted, created_at)"
+            " SELECT owner_id, 1, 'New ranking fixture', 'Newly visible article', 1, 1, false, created_at + interval '1 second'"
+            " FROM public.article WHERE id=$1 RETURNING id, title, body, created_at"
+            "), r AS ("
+            " INSERT INTO public.article_revision (article_id, revision, title, body, happened_at)"
+            " SELECT id, 1, title, body, created_at FROM a RETURNING article_id, revision, happened_at"
+            ") INSERT INTO public.article_publication (article_id, publication_id, revision, published_at)"
+            " SELECT article_id, (SELECT MAX(publication_id)+1 FROM public.article_publication), revision, happened_at FROM r",
+            before->articles.front().id);
+        const auto inserted = pubs.rebuild_from_db(pool, Class::PublicRead);
+        require(inserted->generation != before->generation && inserted->articles.size() == before->articles.size() + 1 &&
+                inserted->articles.front().views == 0 && inserted->articles.front().title() == "New ranking fixture",
+                "One new unread article prepends to the chronological order");
+        check_popular_order(db, *inserted);
+        check_indexed_article_lists(runtime, original_popular_cursor);
     }
     lease.stop();
 }
