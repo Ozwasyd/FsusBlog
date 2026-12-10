@@ -521,9 +521,16 @@ void map_v1_moderation_filter_endpoints(http::Router& router, ServerRuntimeConte
 
     // 2. Moderation Overview & Runtime Status
     add_admin_route(router, runtime, Method::Get, "/api/binary/author/moderation/overview", [](pg::PgConnection& db, const AuthenticatedActor&, const http::Request&) {
-        auto pending = db.scalar("SELECT COUNT(*) FROM public.comment WHERE moderation_status = 0 AND NOT deleted")->as_i64(0);
-        auto dicts = db.scalar("SELECT COUNT(*) FROM public.v1_filter_dictionary WHERE enabled")->as_i64(0);
-        auto regions = db.scalar("SELECT COUNT(*) FROM public.v1_region_legal_policy")->as_i64(0);
+        std::int64_t pending = 0, dicts = 0, regions = 0;
+        (void)db.query_each(
+            "SELECT (SELECT COUNT(*) FROM public.comment WHERE moderation_status = 0 AND NOT deleted), "
+            "       (SELECT COUNT(*) FROM public.v1_filter_dictionary WHERE enabled), "
+            "       (SELECT COUNT(*) FROM public.v1_region_legal_policy)",
+            {}, [&](const pg::PgRowView& rv) {
+                pending = rv.as_i64(0);
+                dicts = rv.as_i64(1);
+                regions = rv.as_i64(2);
+            });
         auto snap = filter_engine().snapshot();
         const auto& data = *snap->data;
         return json::obj(
