@@ -60,7 +60,9 @@ Inside `load_snapshot_inputs()` (`src/http_public/capabilities_and_snapshot.cpp`
 
 ## 4. Multi-Tier Caching & Deduplication
 
-The snapshot owns one raw representation and, when compression is beneficial, one gzip representation of each feed, sitemap and public site-page frame. Sitemap assembly writes site routes, articles and taxonomy URLs directly into pages of up to 45,000 entries, preserving the snapshot order of articles and taxonomy entries. Fixed pages with a content frame appear in the declared order of about, privacy, guidelines, and copyright across snapshot rebuilds. A single page is served at `/sitemap.xml`. Larger sets expose a sitemap index and numbered pages. Generations share the immutable sitemap bytes when the origin, ordered URLs, and rendered UTC dates match. In a numbered sitemap, matching route group sizes also let generations share individual unchanged pages when another page changes.
+The snapshot owns one raw representation and, when compression is beneficial, one gzip representation of each feed, sitemap and public site-page frame. Generations share the immutable site-page projection when the page inputs and shell match. The projection includes AEDS, both HTML locales, and configured state, and requests borrow its bytes through the current snapshot.
+
+Sitemap assembly writes site routes, articles and taxonomy URLs directly into pages of up to 45,000 entries, preserving the snapshot order of articles and taxonomy entries. Fixed pages with a content frame appear in the declared order of about, privacy, guidelines, and copyright across snapshot rebuilds. A single page is served at `/sitemap.xml`. Larger sets expose a sitemap index and numbered pages. Generations share the immutable sitemap bytes when the origin, ordered URLs, and rendered UTC dates match. In a numbered sitemap, matching route group sizes also let generations share individual unchanged pages when another page changes.
 
 | Cache Layer | Structure & Budget | Concurrency & Behavior |
 | --- | --- | --- |

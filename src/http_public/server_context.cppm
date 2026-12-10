@@ -391,6 +391,16 @@ struct TransparentStrHashCtx {
     }
 };
 
+struct SitePagesProjection {
+    using BlobMap = std::unordered_map<std::string, PrecompressedBlob, TransparentStrHashCtx, std::equal_to<>>;
+
+    BlobMap aeds_by_slug;
+    BlobMap html_by_slug;
+    BlobMap en_html_by_slug;
+    std::unordered_map<std::string, bool, TransparentStrHashCtx, std::equal_to<>> configured_by_slug;
+    std::array<std::uint8_t, 48> input_sha{};
+};
+
 struct PublicSnapshot {
     static constexpr std::size_t kArticlePrewarmLimit = 1200;
     static constexpr std::size_t kRelatedCandidateWindow = 121;
@@ -473,11 +483,7 @@ struct PublicSnapshot {
     PrecompressedBlob preencoded_public_index_en;
     std::vector<std::uint8_t> preencoded_admin_shell_html;
     std::vector<std::uint8_t> preencoded_admin_shell_gzip;
-    std::unordered_map<std::string, PrecompressedBlob, TransparentStrHashCtx, std::equal_to<>> preencoded_site_pages_blobs;
-    std::unordered_map<std::string, PrecompressedBlob, TransparentStrHashCtx, std::equal_to<>> preencoded_site_pages_html;
-    std::unordered_map<std::string, PrecompressedBlob, TransparentStrHashCtx, std::equal_to<>> preencoded_site_pages_en_html;
-    std::unordered_map<std::string, bool, TransparentStrHashCtx, std::equal_to<>> site_page_configured;
-    std::array<std::uint8_t, 48> site_pages_input_sha{};
+    std::shared_ptr<const SitePagesProjection> site_pages;
 
     contracts::PublicSearchEngine search_engine;
 

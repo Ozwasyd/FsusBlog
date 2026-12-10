@@ -65,6 +65,12 @@ template <typename Guard>
         : http::Response::html_shared_gz(guard.to_shared(), raw, gz, status);
 }
 
+[[nodiscard]] const PrecompressedBlob* find_site_page_blob(
+    const SitePagesProjection::BlobMap& blobs, std::string_view slug) noexcept {
+    const auto it = blobs.find(slug);
+    return it == blobs.end() ? nullptr : &it->second;
+}
+
 template<class MakeResponse>
 http::Response defer_article_response(ColdArticleCache::WaitRegistration wait,
                                       const std::shared_ptr<const PublicSnapshot>& snapshot,
@@ -957,12 +963,13 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
         auto guard = runtime.publications.current_guard();
         if (!guard) [[unlikely]] return make_unavailable_error(req);
         const PublicSnapshot* snap = guard.get();
-        const auto it = snap->preencoded_site_pages_blobs.find(*slug);
+        const auto* pages = snap->site_pages.get();
+        const auto* blob = pages ? find_site_page_blob(pages->aeds_by_slug, *slug) : nullptr;
         if (!runtime.publications.is_current_raw(snap)) [[unlikely]] return make_unavailable_error(req);
-        if (it == snap->preencoded_site_pages_blobs.end()) {
+        if (!blob) {
             return http::Response::aeds_error(404, "Page not found.", {}, req.trace_id);
         }
-        return make_aeds_borrowed_gz(req, guard, it->second.raw, it->second.gzip);
+        return make_aeds_borrowed_gz(req, guard, blob->raw, blob->gzip);
     }, kFastQueryNoexcept);
 
     // 5. Public Search (Block-Max WAND + Bounded LRU/SingleFlight + Lazy Snippets + FSPT Delta + Spooled Wide)
@@ -1694,15 +1701,19 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
             const PublicSnapshot* snap = guard.get();
             if (!runtime.publications.is_current_raw(snap)) [[unlikely]] return make_unavailable_text_error();
             const bool en = is_en_locale(req);
-            const auto& tbl = en ? snap->preencoded_site_pages_en_html : snap->preencoded_site_pages_html;
-            auto it = tbl.find(s_slug);
-            http::Response r = (it != tbl.end() && !it->second.raw.empty())
-                ? make_html_borrowed_gz(req, guard, it->second.raw, it->second.gzip)
+            const auto* pages = snap->site_pages.get();
+            const auto* blob = pages ? find_site_page_blob(en ? pages->en_html_by_slug : pages->html_by_slug, s_slug) : nullptr;
+            http::Response r = (blob && !blob->raw.empty())
+                ? make_html_borrowed_gz(req, guard, blob->raw, blob->gzip)
                 : make_html_borrowed_gz(req, guard, snap->preencoded_index_shell_html, snap->preencoded_index_shell_gzip);
             r.set_no_store();
             r.set_header("Content-Language", "zh-CN");
-            auto cfg_it = snap->site_page_configured.find(s_slug);
-            if (cfg_it == snap->site_page_configured.end() || !cfg_it->second) {
+            bool configured = false;
+            if (pages) {
+                const auto cfg_it = pages->configured_by_slug.find(s_slug);
+                configured = cfg_it != pages->configured_by_slug.end() && cfg_it->second;
+            }
+            if (!configured) {
                 r.set_header("X-Robots-Tag", "noindex, follow");
             }
             return r;
