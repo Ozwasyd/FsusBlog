@@ -142,11 +142,9 @@ struct CompiledFilterSnapshot {
 };
 
 struct FilterEngineState {
-    std::mutex init_mu;   // Serializes cold-start DB bootstrap so concurrent requests compile once.
     std::mutex writer_mu; // ONLY acquired by rare admin filter/policy updates, NEVER on read path!
     std::shared_ptr<const CompiledFilterSnapshot> canonical_snap;
     WaitFreeStripedRcu<CompiledFilterSnapshot> rcu_;
-    std::atomic<bool> loaded_from_db{false};
 
     FilterEngineState() {
         auto data = std::make_shared<CompiledFilterData>();
@@ -165,17 +163,6 @@ struct FilterEngineState {
     // Strictly wait-free O(1) read (zero mutexes, zero CAS retries)
     [[nodiscard]] std::shared_ptr<const CompiledFilterSnapshot> snapshot() const noexcept {
         return rcu_.load();
-    }
-
-    [[nodiscard]] std::shared_ptr<const CompiledFilterSnapshot> ensure_loaded(pg::PgConnection& db) {
-        if (loaded_from_db.load(std::memory_order_acquire)) return snapshot();
-        std::lock_guard lk(init_mu);
-        if (loaded_from_db.load(std::memory_order_acquire)) return snapshot();
-        try {
-            return reload_from_db(db);
-        } catch (...) {
-            return snapshot();
-        }
     }
 
     std::shared_ptr<const CompiledFilterSnapshot> reload_from_db(pg::PgConnection& db) {
@@ -245,7 +232,6 @@ struct FilterEngineState {
         next->global_pre_moderation = canonical_snap->global_pre_moderation;
         canonical_snap = next;
         rcu_.store(next);
-        loaded_from_db.store(true, std::memory_order_release);
         return next;
     }
 };
@@ -313,6 +299,12 @@ FilterEngineState& filter_engine() {
 
 } // namespace
 
+void prewarm_moderation_filter(pg::PgConnection& db) {
+    // Server startup calls this after schema admission and before binding the listener.
+    // A failed dictionary/model load must prevent requests from using the empty seed snapshot.
+    (void)filter_engine().reload_from_db(db);
+}
+
 ContentScreeningDecision screen_comment_content(
     ServerRuntimeContext&,
     pg::PgConnection& db,
@@ -320,7 +312,7 @@ ContentScreeningDecision screen_comment_content(
     std::string_view region_code,
     std::string_view body,
     bool is_anonymous) {
-    auto snap = filter_engine().ensure_loaded(db);
+    auto snap = filter_engine().snapshot();
     const auto& data = *snap->data;
 
     ContentScreeningDecision dec{};
@@ -487,7 +479,7 @@ void map_v1_moderation_filter_endpoints(http::Router& router, ServerRuntimeConte
         auto pending = db.scalar("SELECT COUNT(*) FROM public.comment WHERE moderation_status = 0 AND NOT deleted")->as_i64(0);
         auto dicts = db.scalar("SELECT COUNT(*) FROM public.v1_filter_dictionary WHERE enabled")->as_i64(0);
         auto regions = db.scalar("SELECT COUNT(*) FROM public.v1_region_legal_policy")->as_i64(0);
-        auto snap = filter_engine().ensure_loaded(db);
+        auto snap = filter_engine().snapshot();
         const auto& data = *snap->data;
         return json::obj(
             "pendingComments", pending,
@@ -500,8 +492,8 @@ void map_v1_moderation_filter_endpoints(http::Router& router, ServerRuntimeConte
             "generation", snap->generation);
     });
 
-    add_admin_route(router, runtime, Method::Get, "/api/binary/author/moderation/runtime/status", [](pg::PgConnection& db, const AuthenticatedActor&, const http::Request&) {
-        auto snap = filter_engine().ensure_loaded(db);
+    add_admin_route(router, runtime, Method::Get, "/api/binary/author/moderation/runtime/status", [](pg::PgConnection&, const AuthenticatedActor&, const http::Request&) {
+        auto snap = filter_engine().snapshot();
         const auto& data = *snap->data;
         return json::obj(
             "globalCommentsEnabled", snap->global_comments_enabled,
@@ -646,8 +638,8 @@ void map_v1_moderation_filter_endpoints(http::Router& router, ServerRuntimeConte
     }, {RatePolicy::Command, true});
 
     // 4. Signed Token-Weight Anti-Spam Model (Status, Reload/Install, Rollback, Runtime Score, Replay Preview)
-    add_admin_route(router, runtime, Method::Get, "/api/binary/author/moderation/model/status", [](pg::PgConnection& db, const AuthenticatedActor&, const http::Request&) {
-        auto snap = filter_engine().ensure_loaded(db);
+    add_admin_route(router, runtime, Method::Get, "/api/binary/author/moderation/model/status", [](pg::PgConnection&, const AuthenticatedActor&, const http::Request&) {
+        auto snap = filter_engine().snapshot();
         const auto& data = *snap->data;
         return json::obj(
             "modelId", data.model_id,

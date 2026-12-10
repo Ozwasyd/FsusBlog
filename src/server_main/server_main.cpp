@@ -163,6 +163,13 @@ int main(int argc, char** argv) {
         publications.set_cursor_key(runtime.cursor_key);
         (void)publications.rebuild_from_db(pool, pg::DbClass::Background);
 
+        // Compile persisted moderation rules before accepting comment or admin requests.
+        // Startup fails closed if PostgreSQL cannot supply the active policy.
+        {
+            auto conn = pool.acquire(pg::DbClass::Background);
+            server::prewarm_moderation_filter(conn.get());
+        }
+
         http::Router router;
         server::map_public_and_media_endpoints(router, runtime);
         server::map_identity_authoring_community_admin_endpoints(router, runtime);

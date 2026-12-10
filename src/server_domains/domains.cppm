@@ -24,6 +24,7 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
 void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeContext& runtime);
 void map_v1_zk_comments_endpoints(http::Router& router, ServerRuntimeContext& runtime);
 void map_v1_moderation_filter_endpoints(http::Router& router, ServerRuntimeContext& runtime);
+void prewarm_moderation_filter(pg::PgConnection& db);
 void map_v1_waf_challenge_audit_endpoints(http::Router& router, ServerRuntimeContext& runtime);
 void map_v1_cluster_ops_telemetry_endpoints(http::Router& router, ServerRuntimeContext& runtime);
 void map_v1_plugins_themes_vault_ssr_endpoints(http::Router& router, ServerRuntimeContext& runtime);
