@@ -214,7 +214,7 @@ async function verifyCompetingAuthorityLock(page) {
   }
 }
 
-async function verifySiteChrome(page, expected, scheme = 'light') {
+async function verifySiteChrome(page, expected, scheme = 'light', index = false) {
   const brand = page.locator('.public-initial-brand')
   const logo = brand.locator('.site-brand-logo')
   const wordmark = brand.locator('.site-brand-wordmark')
@@ -223,13 +223,20 @@ async function verifySiteChrome(page, expected, scheme = 'light') {
   await expect(logo).toHaveAttribute('referrerpolicy', 'no-referrer')
   await expect(wordmark).toHaveAttribute('referrerpolicy', 'no-referrer')
   const year = await page.evaluate(() => new Date().getFullYear())
-  await expect(page.locator('[data-reader-copyright]')).toHaveText(`© ${expected.year}–${year} ${expected.owner} ${expected.rights}`)
-  const compliance = page.locator('[data-reader-compliance]')
+  const copyright = page.locator(index ? '.site-footer-copyright' : '[data-reader-copyright]')
+  await expect(copyright).toHaveText(`© ${expected.year}–${year} ${expected.owner} ${expected.rights}`)
+  const compliance = page.locator(index ? '.site-compliance-links' : '[data-reader-compliance]')
   await expect(compliance).toBeVisible()
   const legal = compliance.locator(':scope > *')
   await expect(legal).toHaveText(expected.links.map(([text]) => text))
   assert.deepEqual(await legal.evaluateAll(items => items.map(item => item.getAttribute('href'))),
     expected.links.map(([, href]) => href))
+  if (index) {
+    await expect(brand).toHaveAccessibleName(expected.title)
+    const badge = compliance.locator('.site-police-badge')
+    await expect(badge).toHaveAttribute('src', expected.badge)
+    await expect.poll(() => badge.evaluate(image => image.naturalWidth)).toBeGreaterThan(0)
+  }
 }
 
 async function verifyInitialSiteChrome(page, trace) {
@@ -285,21 +292,25 @@ async function verifyRestoredReader(page, trace) {
   verifyCompactNeighborRequest(trace)
 }
 
+async function replaceChromeMeta(page, address, meta, replacement) {
+  await page.route(address, async route => {
+    const response = await route.fetch()
+    const html = await response.text()
+    assert.match(html, meta)
+    const headers = response.headers()
+    delete headers['content-encoding']
+    delete headers['content-length']
+    delete headers.etag
+    await route.fulfill({ response, headers, body: html.replace(meta, replacement) })
+  }, { times: 1 })
+}
+
 async function verifyChromeFallbacks(page, trace) {
   const meta = /<meta\b[^>]*\bname="fsus-article-chrome"[^>]*>/
   for (const [mode, replacement] of [['missing', ''], ['invalid', '<meta name="fsus-article-chrome" content="[]">']]) {
     await page.goto('about:blank')
     trace.urls.length = 0
-    await page.route(url, async route => {
-      const response = await route.fetch()
-      const html = await response.text()
-      assert.match(html, meta)
-      const headers = response.headers()
-      delete headers['content-encoding']
-      delete headers['content-length']
-      delete headers.etag
-      await route.fulfill({ response, headers, body: html.replace(meta, replacement) })
-    }, { times: 1 })
+    await replaceChromeMeta(page, url, meta, replacement)
     await initial(page)
     await page.waitForFunction(() => performance.getEntriesByName('fsus-article-reading-ready').length)
     await verifySiteChrome(page, job.chrome.initial)
@@ -531,6 +542,7 @@ async function verifyFallback() {
     const trace = observe(page)
     await initial(page)
     await expect(page.locator('[data-fsus-article-pilot]')).toHaveCount(0)
+    await expect(page.locator('head meta[name="fsus-public-chrome"]')).toHaveCount(0)
     assert.ok(articleDetailRequests(trace) > 0, 'original reader did not fetch ArticleDetail')
     await verifyNeighbors(page)
     verifyCompactNeighborRequest(trace)
@@ -542,6 +554,94 @@ async function verifyFallback() {
   } finally {
     await reader.close()
   }
+}
+
+async function verifyIndexChrome() {
+  const home = job.origin + '/'
+  const marker = /<meta\b[^>]*\bname="fsus-public-chrome"[^>]*>/
+  const routes = ['/', '/archive', '/search', job.metadata.links[0][0], job.metadata.links[1][0]]
+  for (const [layout, viewport, scheme, mobile] of quadrants) {
+    const index = await context(viewport, scheme, mobile)
+    try {
+      const locale = layout === 'mobile-dark' ? 'en' : 'zh-CN'
+      await index.addCookies([{ name: 'fsus_locale', value: locale, url: job.origin }])
+      const page = await index.newPage()
+      const trace = observe(page)
+      for (const path of layout === 'desktop-light' ? routes : ['/']) {
+        trace.urls.length = 0
+        assert.equal((await page.goto(job.origin + path)).status(), 200)
+        await expect(page.locator('html')).toHaveAttribute('lang', locale)
+        await expect(page.locator('#app[data-v-app]')).toBeVisible()
+        await expect(page.locator('head meta[name="fsus-public-chrome"]')).toHaveCount(1)
+        await verifySiteChrome(page, job.chrome.initial, scheme, true)
+        assert.deepEqual(chromeRequests(trace), [], 'public index fetched SEO or compliance after a valid bootstrap')
+        if (path === '/') {
+          assert.ok(await page.evaluate(() => document.documentElement.scrollWidth - innerWidth <= 1))
+          await page.screenshot({ path: join(job.output, 'index-chrome-' + layout + '.png'), fullPage: true })
+        }
+      }
+      if (layout === 'desktop-light') {
+        for (const replacement of ['', '<meta name="fsus-public-chrome" content="[]">']) {
+          trace.urls.length = 0
+          await replaceChromeMeta(page, home, marker, replacement)
+          assert.equal((await page.goto(home)).status(), 200)
+          await verifySiteChrome(page, job.chrome.initial, scheme, true)
+          assert.deepEqual(chromeRequests(trace), [...chromePaths].sort())
+        }
+        await page.goto(home)
+        await verifySiteChrome(page, job.chrome.initial, scheme, true)
+        trace.urls.length = 0
+        const frameByPath = new Map([[chromePaths[0], job.chrome.restoreSeo], [chromePaths[1], job.chrome.restoreCompliance]])
+        let failedCompliance = false
+        await page.route(address => frameByPath.has(address.pathname), route => {
+          const path = new URL(route.request().url()).pathname
+          if (path === chromePaths[1] && !failedCompliance) {
+            failedCompliance = true
+            return route.fulfill({ status: 503 })
+          }
+          return route.fulfill({
+            status: 200,
+            contentType: 'application/octet-stream',
+            body: Buffer.from(frameByPath.get(path), 'base64'),
+          })
+        })
+        const failure = page.waitForResponse(response =>
+          new URL(response.url()).pathname === chromePaths[1] && response.status() === 503)
+        const cacheModes = await page.evaluate(async paths => {
+          const fetch = window.fetch
+          const observed = []
+          window.fetch = (input, init) => {
+            const address = input instanceof Request ? input.url : input
+            const path = new URL(address, location.href).pathname
+            if (paths.includes(path)) observed.push([path, init?.cache ?? null])
+            return fetch.call(window, input, init)
+          }
+          try {
+            window.dispatchEvent(new PageTransitionEvent('pageshow', { persisted: true }))
+            await Promise.resolve()
+            return observed
+          } finally {
+            window.fetch = fetch
+          }
+        }, chromePaths)
+        await failure
+        assert.deepEqual(cacheModes.sort(), [...chromePaths].sort().map(path => [path, 'no-store']))
+        await expect(page.locator('.site-brand-logo')).toHaveAttribute('src', job.chrome.restored.light)
+        await expect(page.locator('.site-footer-copyright')).toContainText(job.chrome.initial.owner)
+        assert.deepEqual(chromeRequests(trace), [...chromePaths].sort())
+
+        trace.urls.length = 0
+        await page.locator('.public-header-nav a[href="/archive"]').click()
+        await expect(page).toHaveURL(job.origin + '/archive')
+        await verifySiteChrome(page, job.chrome.restored, scheme, true)
+        assert.deepEqual(chromeRequests(trace), [...chromePaths].sort())
+      }
+      assert.deepEqual(trace.errors, [])
+    } finally {
+      await index.close()
+    }
+  }
+  console.log('Public index metadata skipped both AEDS reads in four layouts and refreshed on missing, invalid or restored state')
 }
 
 async function verifySpeculation() {
@@ -599,6 +699,7 @@ try {
     await verifySpeculation()
   } else if (!pilot) {
     await verifyFallback()
+    await verifyIndexChrome()
     console.log('Original Vue reader still loads ArticleDetail')
   } else {
     await verify()

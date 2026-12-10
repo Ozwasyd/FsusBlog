@@ -455,7 +455,7 @@ void replace_first_substr(std::string& doc, std::string_view needle, std::string
 constexpr std::size_t kArticleSfcPrewarmLimit = 32;
 constexpr std::size_t kArticleSfcMarkdownLimit = 64 * 1024;
 constexpr std::size_t kArticleSfcHtmlLimit = 256 * 1024;
-constexpr std::size_t kArticleSfcChromeMetaLimit = 4096;
+constexpr std::size_t kPublicChromeMetaLimit = 4096;
 constexpr std::size_t kArticleSfcEnhancementLimit = 256 * 1024;
 constexpr std::size_t kArticleSfcStyleRawBudget = 256 * 1024;
 constexpr std::size_t kArticleSfcFontRawBudget = 96 * 1024;
@@ -677,15 +677,19 @@ using ArticleSfcNeighbors = std::array<std::optional<ArticleSfcNeighbor>, 2>;
     return xml_escape(json::stringify(json::Value(std::move(pairs))));
 }
 
-[[nodiscard]] std::string article_sfc_chrome_meta(
-    const contracts::PublicSeoSettings& seo, const contracts::PublicComplianceSettings& compliance) {
-    const json::Array brand{
-        seo.site_logo_url, seo.site_logo_dark_url, seo.site_wordmark_url};
+[[nodiscard]] std::string public_chrome_meta(
+    const contracts::PublicSeoSettings& seo, const contracts::PublicComplianceSettings& compliance,
+    bool index_shell = false) {
+    json::Array brand{seo.site_logo_url, seo.site_logo_dark_url, seo.site_wordmark_url};
+    if (index_shell) {
+        brand.emplace_back(seo.title);
+        brand.emplace_back(seo.author);
+    }
     json::Value legal(nullptr);
     if (compliance.enabled) {
         const auto year = compliance.copyright_start_year
             ? json::Value(static_cast<std::int64_t>(compliance.copyright_start_year)) : json::Value(nullptr);
-        legal = json::Object{
+        json::Object fields{
             {"regionMode", compliance.region_mode},
             {"copyrightStartYear", year},
             {"copyrightOwner", compliance.copyright_owner},
@@ -699,10 +703,13 @@ using ArticleSfcNeighbors = std::array<std::optional<ArticleSfcNeighbor>, 2>;
             {"operatorName", compliance.operator_name},
             {"contactEmail", compliance.contact_email},
         };
+        if (index_shell) fields.emplace_back("policeBadgeIconUrl", compliance.police_badge_icon_url);
+        legal = std::move(fields);
     }
-    auto value = json::stringify(json::Array{brand, std::move(legal)});
-    auto markup = std::format("<meta name=\"fsus-article-chrome\" content=\"{}\">", xml_escape(value));
-    if (markup.size() > kArticleSfcChromeMetaLimit) return {};
+    auto value = json::stringify(json::Array{std::move(brand), std::move(legal)});
+    const auto name = index_shell ? "fsus-public-chrome" : "fsus-article-chrome";
+    auto markup = std::format("<meta name=\"{}\" content=\"{}\">", name, xml_escape(value));
+    if (markup.size() > kPublicChromeMetaLimit) return {};
     return markup;
 }
 
@@ -755,7 +762,8 @@ using ArticleSfcNeighbors = std::array<std::optional<ArticleSfcNeighbor>, 2>;
     bool is_admin,
     bool no_index,
     std::string_view public_path,
-    std::string_view cover_preload = {}) {
+    std::string_view cover_preload = {},
+    std::string_view public_chrome = {}) {
     static constexpr std::string_view kDefaultFaviconLinks =
         "<link rel=\"icon\" type=\"image/svg+xml\" href=\"/assets/favicon/favicon.svg\">"
         "<link rel=\"icon\" type=\"image/png\" sizes=\"96x96\" href=\"/assets/favicon/favicon-96x96.png\" media=\"(prefers-color-scheme: light)\">"
@@ -830,6 +838,7 @@ using ArticleSfcNeighbors = std::array<std::optional<ArticleSfcNeighbor>, 2>;
             append_xml_escaped(out, cover_preload);
             out.append("\" media=\"(min-width: 40rem)\" fetchpriority=\"high\" data-fsus-article-cover-url>");
         }
+        out.append(public_chrome);
     };
 
     static constexpr std::string_view kLangMark = "<html lang=\"en\">";
@@ -2627,7 +2636,7 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
     snap->base_url = base;
     snap->web_template_html = load_web_template_html_cached();
     snap->article_sfc = article_sfc_;
-    if (snap->article_sfc) snap->article_sfc_chrome_meta = article_sfc_chrome_meta(snap->seo, snap->compliance);
+    if (snap->article_sfc) snap->article_sfc_chrome_meta = public_chrome_meta(snap->seo, snap->compliance);
     snap->appearance_active = caps_.appearance_activation;
 
     // Cgroup-adaptive ColdArticleCache byte cap (min 8 MiB, max 96 MiB, <= 12.5% container RAM)
@@ -3387,13 +3396,13 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
         snap->preencoded_manifest_json = to_bytes(json::stringify(json::Value(std::move(mf))));
     }
 
+    snap->index_shell_chrome_meta = same_seo && same_compliance ? prev_snap->index_shell_chrome_meta
+        : public_chrome_meta(snap->seo, snap->compliance, true);
     if (can_reuse_same_base && !prev_snap->preencoded_index_shell_html.empty()) [[likely]] {
         snap->preencoded_index_shell_html = prev_snap->preencoded_index_shell_html;
         snap->preencoded_index_shell_gzip = prev_snap->preencoded_index_shell_gzip;
         snap->preencoded_index_shell_en_html = prev_snap->preencoded_index_shell_en_html;
         snap->preencoded_index_shell_en_gzip = prev_snap->preencoded_index_shell_en_gzip;
-        snap->preencoded_admin_shell_html = prev_snap->preencoded_admin_shell_html;
-        snap->preencoded_admin_shell_gzip = prev_snap->preencoded_admin_shell_gzip;
     } else {
         auto zh_shell = make_precompressed(to_bytes(render_v2_shell_html(
             snap->web_template_html, snap->appearance_active, snap->seo, base, {}, {}, {},
@@ -3406,7 +3415,27 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
             "en", false, false, "/")));
         snap->preencoded_index_shell_en_html = std::move(en_shell.raw);
         snap->preencoded_index_shell_en_gzip = std::move(en_shell.gzip);
+    }
 
+    if (!snap->index_shell_chrome_meta.empty()) {
+        if (can_reuse_same_base && prev_snap->index_shell_chrome_meta == snap->index_shell_chrome_meta) {
+            snap->preencoded_public_index = prev_snap->preencoded_public_index;
+            snap->preencoded_public_index_en = prev_snap->preencoded_public_index_en;
+        } else {
+            auto render_index = [&](std::string_view locale) {
+                return make_precompressed(to_bytes(render_v2_shell_html(
+                    snap->web_template_html, snap->appearance_active, snap->seo, base, {}, {}, {},
+                    locale, false, false, "/", {}, snap->index_shell_chrome_meta)));
+            };
+            snap->preencoded_public_index = render_index("zh-CN");
+            snap->preencoded_public_index_en = render_index("en");
+        }
+    }
+
+    if (can_reuse_same_base && !prev_snap->preencoded_admin_shell_html.empty()) [[likely]] {
+        snap->preencoded_admin_shell_html = prev_snap->preencoded_admin_shell_html;
+        snap->preencoded_admin_shell_gzip = prev_snap->preencoded_admin_shell_gzip;
+    } else {
         auto adm_shell = make_precompressed(to_bytes(render_v2_shell_html(
             snap->web_template_html, false, snap->seo, base, {}, {}, {},
             {}, true, true, {})));

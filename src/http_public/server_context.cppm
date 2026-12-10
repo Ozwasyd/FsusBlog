@@ -463,11 +463,14 @@ struct PublicSnapshot {
     std::string web_template_html;
     std::shared_ptr<const PublicArticleSfc> article_sfc;
     std::string article_sfc_chrome_meta;
+    std::string index_shell_chrome_meta;
     bool appearance_active = false;
     std::vector<std::uint8_t> preencoded_index_shell_html;
     std::vector<std::uint8_t> preencoded_index_shell_gzip;
     std::vector<std::uint8_t> preencoded_index_shell_en_html;
     std::vector<std::uint8_t> preencoded_index_shell_en_gzip;
+    PrecompressedBlob preencoded_public_index;
+    PrecompressedBlob preencoded_public_index_en;
     std::vector<std::uint8_t> preencoded_admin_shell_html;
     std::vector<std::uint8_t> preencoded_admin_shell_gzip;
     std::unordered_map<std::string, PrecompressedBlob, TransparentStrHashCtx, std::equal_to<>> preencoded_site_pages_blobs;

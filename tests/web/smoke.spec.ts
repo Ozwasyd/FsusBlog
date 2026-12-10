@@ -79,11 +79,19 @@ async function assertNoHorizontalOverflow(page: Page): Promise<void> {
 test.describe('FsusBlogV3 Web Smoke Suite', () => {
   test('home page hydrates with published article, clean assets, theme, and no horizontal overflow', async ({ page }, testInfo) => {
     const diag = attachDiagnostics(page)
+    const chromeRequests: string[] = []
+    page.on('request', request => {
+      const path = new URL(request.url()).pathname
+      if (path === '/api/binary/system/seo' || path === '/api/binary/system/compliance') chromeRequests.push(path)
+    })
     const resp = await page.goto('/', { waitUntil: 'networkidle' })
     expect(resp?.status()).toBe(200)
 
     await expect(page.locator('#app')).toBeVisible()
     await expect(page.getByText(ARTICLE_TITLE).first()).toBeVisible()
+    await expect(page.locator('head meta[name="fsus-public-chrome"]')).toHaveCount(1)
+    await expect(page.locator('.site-compliance-links')).toHaveCount(0)
+    expect(chromeRequests).toEqual([])
 
     // Verify theme scheme matches project configuration
     const prefersDark = testInfo.project.name.endsWith('-dark')

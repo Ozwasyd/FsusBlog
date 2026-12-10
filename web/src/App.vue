@@ -14,9 +14,10 @@ import { currentAuthorSession, currentSession, refreshSession, signOut } from '.
 import { observeSiteRefresh, siteRenewalDelay } from './site-refresh-coordination'
 import { isSitePageSlug, sitePages } from './sitePageEntry'
 import { consumeFallbackRouteFade, findActiveRouteSurface, focusRouteContent } from './routeTransition'
-import { applySiteBrand, safeBrandAssetUrl, siteBrand, siteConfigEpoch, siteTitle } from './siteBrand'
+import { applySiteBrand, bumpSiteConfigEpoch, safeBrandAssetUrl, siteBrand, siteConfigEpoch, siteTitle } from './siteBrand'
+import { readIndexChrome, type IndexChromeLegal } from './publicChrome'
 import navigation from '../../contracts/public-navigation.json' with { type: 'json' }
-import { getSiteCompliance, getSiteSeo, type SiteCompliance } from '../contracts/site-config.ts'
+import { getSiteCompliance, getSiteSeo } from '../contracts/site-config.ts'
 
 const route = useRoute()
 const router = useRouter()
@@ -167,9 +168,15 @@ watch(() => route.path, (_, previous, cleanup) => {
 }, { flush: 'post' })
 
 const lifetime = new AbortController()
-const compliance = ref<SiteCompliance>()
-const loadedSiteEpoch = ref(-1)
-const siteAuthor = ref(document.head.querySelector<HTMLMetaElement>('meta[name="author"]')?.content || undefined)
+const initialIndex = route.name === 'home' || route.name === 'archive' || route.name === 'search' ||
+  route.name === 'category' || route.name === 'tag'
+const indexChrome = initialIndex ? readIndexChrome(document.head) : undefined
+const refreshChromeOnRestore = indexChrome !== undefined
+const compliance = ref<IndexChromeLegal | null | undefined>(indexChrome?.legal)
+const loadedSiteEpoch = ref(indexChrome ? siteConfigEpoch.value : -1)
+const siteAuthor = ref(indexChrome?.brand.author ??
+  (document.head.querySelector<HTMLMetaElement>('meta[name="author"]')?.content || undefined))
+if (indexChrome) applySiteBrand(indexChrome.brand)
 const failedBrandUrls = ref<Record<string, boolean>>({})
 const liveBrandUrl = (candidate: string) => candidate && !failedBrandUrls.value[candidate] ? candidate : ''
 const activeBrandLogoUrl = computed(() => liveBrandUrl(
@@ -183,7 +190,7 @@ function markBrandUrlFailed(url: string) {
   if (!url || failedBrandUrls.value[url]) return
   failedBrandUrls.value = { ...failedBrandUrls.value, [url]: true }
 }
-const legal = computed(() => compliance.value?.enabled ? compliance.value : undefined)
+const legal = computed(() => compliance.value ?? undefined)
 const year = new Date().getFullYear()
 const copyright = computed(() => {
   const value = legal.value
@@ -203,8 +210,9 @@ const sync = () => {
   void refreshSession(lifetime.signal).catch(() => {})
 }
 const whenVisible = () => { if (document.visibilityState === 'visible') sync() }
-const onPageShow = () => {
+const onPageShow = (event: PageTransitionEvent) => {
   reconcileTheme()
+  if (event.persisted && refreshChromeOnRestore) bumpSiteConfigEpoch()
   sync()
 }
 const onVisibilityChange = () => {
@@ -236,22 +244,23 @@ watch([adminArea, adminAuthoringArea], ([admin, authoring], [prevAdmin, prevAuth
 })
 watch([() => route.name, siteConfigEpoch], ([name, epoch], _, cleanup) => {
   if (!name || accountArea.value || siteAuthPage.value || adminArea.value || adminAuthoringArea.value) return
-  if (loadedSiteEpoch.value === epoch && compliance.value && siteAuthor.value !== undefined) return
+  if (loadedSiteEpoch.value === epoch && compliance.value !== undefined && siteAuthor.value !== undefined) return
+  const cache = loadedSiteEpoch.value >= 0 && loadedSiteEpoch.value !== epoch ? 'no-store' : undefined
   const request = new AbortController()
   cleanup(() => request.abort())
   void Promise.all([
-    getSiteSeo(request.signal).then(value => {
+    getSiteSeo(request.signal, cache).then(value => {
       if (request.signal.aborted) return
       siteAuthor.value = value.author
       failedBrandUrls.value = {}
       applySiteBrand(value)
-    }).catch(() => {}),
-    getSiteCompliance(request.signal).then(value => {
-      if (!request.signal.aborted) compliance.value = value
-    }).catch(() => {}),
+    }),
+    getSiteCompliance(request.signal, cache).then(value => {
+      if (!request.signal.aborted) compliance.value = value.enabled ? value : null
+    }),
   ]).then(() => {
     if (!request.signal.aborted) loadedSiteEpoch.value = epoch
-  })
+  }).catch(() => {})
 }, { immediate: true })
 onMounted(() => {
   stopThemeMode = subscribeThemeMode(detail => {
