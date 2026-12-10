@@ -327,12 +327,12 @@ export const v3ZkCommentsApi = {
 
   // Admin governance
   governanceStatus: (signal?: AbortSignal) =>
-    v3Request<V3AnonGovernanceStatus>('GET', '/api/binary/admin/anonymous-credential/status', undefined, { signal }),
+    v3Request<V3AnonGovernanceStatus>('GET', '/api/binary/admin/anonymous-governance/status', undefined, { signal }),
 
   listNullifiers: (signal?: AbortSignal) =>
     v3Request<{ nullifiers: readonly V3AnonNullifierRecord[] }>(
       'GET',
-      '/api/binary/admin/anonymous-credential/nullifiers',
+      '/api/binary/admin/anonymous-governance/nullifiers',
       undefined,
       { signal },
     ),
@@ -340,7 +340,7 @@ export const v3ZkCommentsApi = {
   blockNullifier: (nullifierHash: string, epoch: number, reason: string, signal?: AbortSignal) =>
     v3Request<{ blocked: boolean; nullifierHash: string }>(
       'POST',
-      '/api/binary/admin/anonymous-credential/nullifiers/block',
+      '/api/binary/admin/anonymous-governance/nullifiers/block',
       { nullifierHash, epoch, reason },
       { signal },
     ),
@@ -348,7 +348,7 @@ export const v3ZkCommentsApi = {
   revokeCredential: (credentialHash: string, epoch: number, signal?: AbortSignal) =>
     v3Request<{ revoked: boolean; revocationVersion: number; revocationRoot: string }>(
       'POST',
-      '/api/binary/admin/anonymous-credential/revocations',
+      '/api/binary/admin/anonymous-governance/credentials/revoke',
       { credentialHash, epoch },
       { signal },
     ),
