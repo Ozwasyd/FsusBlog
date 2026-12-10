@@ -281,6 +281,10 @@ class V1ModerationAndZkCommentsE2ETest(unittest.TestCase):
             ov = json.loads(decode_aeds(raw)[1])
             self.assertEqual(ov["generation"], listing["generation"])
             self.assertEqual(ov["enabledDictionaries"], 2)
+            self.assertEqual(ov["pendingComments"], int(s.sql(
+                "SELECT COUNT(*) FROM public.comment WHERE moderation_status = 0 AND NOT deleted")))
+            self.assertEqual(ov["regionPolicyCount"], int(s.sql(
+                "SELECT COUNT(*) FROM public.v1_region_legal_policy")))
             self.assertGreaterEqual(ov["sensitiveWordCount"], 7000)
             self.assertGreaterEqual(ov["adWordCount"], 50)
 
