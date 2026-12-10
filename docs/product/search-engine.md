@@ -46,7 +46,7 @@ Covers both **zero-database-query public search** (built inside `PublicSnapshot`
 - **FSPT v4 Delta Patches** (emitted only when patch `<= 50%` of target):
   - **Page-0 Delta (V3)**: 24 B `FSPT` v4 header (`<= 512 KiB`), triggered by client `X-Fsus-Search-Corpus-Delta-From` -> response `X-Fsus-Search-Corpus-Delta: fspt-v4`.
   - **Continuation Page Patch (V2, `page >= 2`)**: 108 B `FSPT` v4 header (`<= 64 KiB` patch on `<= 512 KiB` page), negotiated via `Accept: application/vnd.fsus.search-patch` + `baseGeneration` + `If-None-Match` (`X-Fsus-Search-Corpus-Target-Digest`).
-- **Wide Corpus (`GET|HEAD /api/v2/public/search-corpus/wide/v1/manifest.aeds` & `pages/{page}`)**: Caps `512` pages / `256 MiB`. Shares RAM buffers with local corpus up to `32 MiB`; above `32 MiB`, spools to an unlinked `0600` temp file (reusing the prior spool FD when manifest SHA-256 matches) and serves pages locklessly via `pread_exact`.
+- **Wide Corpus (`GET|HEAD /api/v2/public/search-corpus/wide/v1/manifest.aeds` & `pages/{page}`)**: Caps `512` pages / `256 MiB`. Shares RAM buffers with the local corpus up to `32 MiB`. Above that size, unchanged shards can reuse immutable regions of an unlinked `0600` base file, with remaining shards packed into one delta file. The builder consolidates when fewer than half of the logical bytes can stay in the base or when retained files would exceed `256 MiB` or the logical size plus `32 MiB`. The manifest keeps contiguous logical offsets. The server reads each shard's physical slice with positional `pread_exact`.
 - The browser can retain a complete IndexedDB window after verifying each page digest. Its shared buffer counts once toward the `32 MiB` per-search cache. When only part of a window fits, each retained page has its own buffer.
 - Short ASCII prefix scoring reads titles, summaries and the referenced taxonomy names from admitted FSPK pages. A metadata scan computes a dictionary entry's counts once per page. For wide queries with one short prefix, the second pass reuses the first pass's weights when the verified pages and the weights fit within 32 MiB. Result hydration decodes article cards for the selected rows.
 
@@ -59,7 +59,7 @@ Covers both **zero-database-query public search** (built inside `PublicSnapshot`
 
 - Public search indexes exclusively published, non-deleted articles from `PublicSnapshot`—never private drafts, deleted articles, or author-only properties.
 - Search cursors are HMAC-SHA256-authenticated against `(generation, offset, SHA256(sort|query))`; stale or tampered cursors fail closed cleanly so clients restart from page 1.
-- Wide-corpus spool files are created unlinked with mode `0600` inside `TMPDIR` and are reclaimed automatically by the OS upon snapshot retirement or process exit.
+- Wide-corpus spool files are created unlinked with mode `0600` inside `TMPDIR`. File regions remain immutable and readable until their last owning snapshot is retired. The OS reclaims the files when the last descriptor closes.
 
 ## 5. Verification Entry Points
 

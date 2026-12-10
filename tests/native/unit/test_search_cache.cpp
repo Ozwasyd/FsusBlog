@@ -985,6 +985,103 @@ void test_search_disk_spool_over_cap() {
         check(from_disk && std::ranges::equal(smaller.local_fspk_page(j), *from_disk),
               "Restored local pages agree byte-for-byte with wide pages");
     }
+
+    const auto check_fresh_wide = [](const auto& incremental, const auto& fresh) {
+        check(incremental.wide_shard_page_count() == fresh.wide_shard_page_count() &&
+              incremental.wide_manifest_digest() == fresh.wide_manifest_digest() &&
+              std::ranges::equal(incremental.wide_manifest_frame(), fresh.wide_manifest_frame()) &&
+              std::ranges::equal(incremental.wide_manifest_frame_gzip(), fresh.wide_manifest_frame_gzip()),
+              "Spool updates match a fresh wide manifest and its logical offsets");
+        for (std::size_t j = 0; j < fresh.wide_shard_page_count(); ++j) {
+            const auto raw = fresh.read_wide_shard_page_bytes(j);
+            check(raw && incremental.read_wide_shard_page_bytes(j) == raw &&
+                  incremental.wide_shard_page_sha256(j) == fresh.wide_shard_page_sha256(j),
+                  "Spool updates match fresh shard bytes and digests");
+        }
+    };
+
+    constexpr std::size_t docs_per_page = wire::limits::SearchIndexPageSize;
+    const auto base_pages = unchanged.wide_shard_page_count();
+    require(base_pages == corpus.size() / docs_per_page && base_pages > 2,
+            "Spool edit fixture has full shards and multiple unchanged pages");
+    const auto base_slice = unchanged.wide_shard_spool_slice(0);
+    const auto original_first = unchanged.read_wide_shard_page_bytes(0);
+    const auto original_second = unchanged.read_wide_shard_page_bytes(1);
+    require(base_slice && original_first && original_second, "Read the unchanged spool before editing");
+    const auto check_base_slices = [&](const auto& index, std::size_t first_retained) {
+        check(index.local_fspk_page_count() == 0 && index.wide_shard_page_count() == base_pages,
+              "Sparse edits keep the over-capacity corpus spooled");
+        for (std::size_t j = first_retained; j < base_pages; ++j) {
+            const auto old_slice = unchanged.wide_shard_spool_slice(j);
+            const auto slice = index.wide_shard_spool_slice(j);
+            check(old_slice && slice && slice->fd == old_slice->fd &&
+                  slice->offset == old_slice->offset && slice->length == old_slice->length,
+                  "Unchanged wide pages retain their original file slices");
+        }
+    };
+
+    smaller = contracts::PublicSearchEngine{};
+    ++corpus.front().revision;
+    contracts::PublicSearchEngine first_edit;
+    first_edit.build_incremental(24, corpus, &unchanged, true, true, wide_cap, 4);
+    const auto first_delta = first_edit.wide_shard_spool_slice(0);
+    const auto edited_first = first_edit.read_wide_shard_page_bytes(0);
+    require(first_delta && first_delta->fd != base_slice->fd && edited_first && edited_first != original_first,
+            "First edited page uses a new file with different bytes");
+    check_base_slices(first_edit, 1);
+
+    ++corpus[docs_per_page].revision;
+    contracts::PublicSearchEngine second_edit;
+    second_edit.build_incremental(25, corpus, &first_edit, true, true, wide_cap, 4);
+    const auto final_first = second_edit.wide_shard_spool_slice(0);
+    const auto final_second = second_edit.wide_shard_spool_slice(1);
+    const auto edited_second = second_edit.read_wide_shard_page_bytes(1);
+    check(final_first && final_second && final_first->fd == final_second->fd &&
+          final_second->fd != base_slice->fd && final_second->fd != first_delta->fd &&
+          edited_second && edited_second != original_second,
+          "Two edited pages share one new delta beside the original base file");
+    check_base_slices(second_edit, 2);
+    check(unchanged.read_wide_shard_page_bytes(0) == original_first &&
+          unchanged.read_wide_shard_page_bytes(1) == original_second &&
+          first_edit.read_wide_shard_page_bytes(0) == edited_first &&
+          first_edit.read_wide_shard_page_bytes(1) == original_second,
+          "Held predecessors keep both original and first-edited shard bytes");
+
+    unchanged = contracts::PublicSearchEngine{};
+    first_edit = contracts::PublicSearchEngine{};
+    {
+        contracts::PublicSearchEngine fresh;
+        fresh.build_incremental(25, corpus, nullptr, true, true, wide_cap, 4);
+        check_fresh_wide(second_edit, fresh);
+    }
+    second_edit = contracts::PublicSearchEngine{};
+
+    // Keep a small spool while testing the threshold that consolidates its files.
+    constexpr std::size_t small_spool_budget = 1;
+    auto small = std::span(corpus).first(3 * docs_per_page);
+    contracts::PublicSearchEngine small_base, small_delta, consolidated, fresh_small;
+    small_base.build_incremental(26, small, nullptr, false, true, small_spool_budget, 4);
+    require(small_base.wide_shard_page_count() == 3, "Consolidation fixture has three disk-backed shards");
+    const auto retained = small_base.wide_shard_spool_slice(2);
+    ++small.front().revision;
+    small_delta.build_incremental(27, small, &small_base, false, true, small_spool_budget, 4);
+    const auto small_changed = small_delta.wide_shard_spool_slice(0);
+    const auto small_retained = small_delta.wide_shard_spool_slice(2);
+    require(retained && small_changed && small_retained &&
+            small_changed->fd != retained->fd && small_retained->fd == retained->fd,
+            "A single edit retains the base for two of three shards");
+
+    ++small[docs_per_page].revision;
+    consolidated.build_incremental(28, small, &small_delta, false, true, small_spool_budget, 4);
+    const auto compact = consolidated.wide_shard_spool_slice(0);
+    require(compact && compact->fd != retained->fd && compact->fd != small_changed->fd,
+            "The second edit consolidates the spool into one new file");
+    for (std::size_t j = 1; j < 3; ++j) {
+        const auto slice = consolidated.wide_shard_spool_slice(j);
+        check(slice && slice->fd == compact->fd, "All consolidated shards use the same file");
+    }
+    fresh_small.build_incremental(28, small, nullptr, false, true, small_spool_budget, 4);
+    check_fresh_wide(consolidated, fresh_small);
 }
 
 void test_phase32_cow_overlay_mutex_cache_md() {
