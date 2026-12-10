@@ -20,25 +20,134 @@ constexpr std::uint64_t hash_region_sv(std::string_view sv) noexcept {
     return h ^ (h >> 33);
 }
 
-[[nodiscard]] char ascii_lower(char c) noexcept {
+[[nodiscard]] constexpr char ascii_lower(char c) noexcept {
     return (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
 }
 
-[[nodiscard]] bool contains_ci(std::string_view haystack, std::string_view needle) noexcept {
-    if (needle.empty() || needle.size() > haystack.size()) return false;
-    const std::size_t limit = haystack.size() - needle.size();
-    for (std::size_t i = 0; i <= limit; ++i) {
-        bool ok = true;
-        for (std::size_t j = 0; j < needle.size(); ++j) {
-            if (ascii_lower(haystack[i + j]) != ascii_lower(needle[j])) {
-                ok = false;
-                break;
+enum UserAgentMatch : std::uint16_t {
+    UaFeed = 1u << 0,
+    UaBot = 1u << 1,
+    UaAndroid = 1u << 2,
+    UaMobile = 1u << 3,
+    UaTablet = 1u << 4,
+    UaHandheld = 1u << 5,
+    UaDesktop = 1u << 6,
+    UaEdge = 1u << 7,
+    UaFirefox = 1u << 8,
+    UaChrome = 1u << 9,
+    UaSafari = 1u << 10,
+};
+
+struct UserAgentRuleGroup {
+    UserAgentMatch match;
+    std::initializer_list<std::string_view> patterns;
+};
+
+constexpr UserAgentRuleGroup kUserAgentGroups[] = {
+    {UaFeed, {
+        "feedly", "inoreader", "netnewswire", "freshrss", "miniflux", "reeder",
+        "newsblur", "tiny tiny rss", "ttrss", "folo", "follow/", "feedbin",
+        "bazqux", "the old reader", "feedfetcher", "rss",
+    }},
+    {UaBot, {
+        "bot", "spider", "crawler", "slurp", "curl/", "wget/",
+        "python-requests", "python-urllib", "httpx", "go-http-client", "axios/",
+        "node-fetch", "undici", "scrapy", "headlesschrome", "playwright",
+        "puppeteer", "lighthouse", "facebookexternalhit", "twitterbot",
+        "linkedinbot", "discordbot", "telegrambot", "whatsapp", "slackbot",
+        "applebot", "gptbot", "claudebot", "anthropic-ai", "bytespider",
+        "uptime", "pingdom",
+    }},
+    {UaAndroid, {"android"}},
+    {UaMobile, {"mobile", "mobi"}},
+    {UaTablet, {"ipad", "tablet"}},
+    {UaHandheld, {"iphone", "ipod", "windows phone"}},
+    {UaDesktop, {"windows", "macintosh", "mac os x", "linux", "x11", "cros"}},
+    {UaEdge, {"edg/", "edga/", "edgios/", "edge/"}},
+    {UaFirefox, {"firefox/", "fxios/"}},
+    {UaChrome, {"chrome/", "crios/", "chromium/"}},
+    {UaSafari, {"safari/"}},
+};
+
+constexpr auto kUserAgentAlphabet = []() consteval {
+    struct Alphabet {
+        std::array<std::uint8_t, 256> column{};
+        std::size_t size = 1; // Bytes outside the effective alphabet return to the root.
+    } alphabet;
+    for (const auto& [match, patterns] : kUserAgentGroups) {
+        for (const auto pattern : patterns) {
+            for (char raw : pattern) {
+                const auto c = static_cast<unsigned char>(ascii_lower(raw));
+                if (alphabet.column[c] != 0) continue;
+                alphabet.column[c] = static_cast<std::uint8_t>(alphabet.size++);
+                if (c >= 'a' && c <= 'z') alphabet.column[c - 'a' + 'A'] = alphabet.column[c];
             }
         }
-        if (ok) return true;
     }
-    return false;
+    return alphabet;
+}();
+
+struct UserAgentState {
+    std::array<std::uint16_t, kUserAgentAlphabet.size> next{};
+    std::uint16_t matches = 0;
+};
+
+consteval auto make_user_agent_dfa() {
+    constexpr auto trie = []() consteval {
+        constexpr std::size_t max_states = []() consteval {
+            std::size_t count = 1;
+            for (const auto& [match, patterns] : kUserAgentGroups) {
+                for (const auto pattern : patterns) count += pattern.size();
+            }
+            return count;
+        }();
+        static_assert(max_states <= std::numeric_limits<std::uint16_t>::max());
+        struct Trie {
+            std::array<UserAgentState, max_states> states{};
+            std::uint16_t size = 1; // State zero is the root.
+        } result;
+        for (const auto& [match, patterns] : kUserAgentGroups) {
+            for (const auto pattern : patterns) {
+                std::uint16_t index = 0;
+                for (unsigned char c : pattern) {
+                    auto& next = result.states[index].next[kUserAgentAlphabet.column[c]];
+                    if (next == 0) next = result.size++;
+                    index = next;
+                }
+                result.states[index].matches |= match;
+            }
+        }
+        return result;
+    }();
+
+    std::array<UserAgentState, trie.size> states{};
+    std::copy_n(trie.states.begin(), states.size(), states.begin());
+    std::array<std::uint16_t, trie.size> fallback{};
+    std::array<std::uint16_t, trie.size> queue{};
+    std::size_t end = 0;
+    for (const auto child : states[0].next) {
+        if (child != 0) queue[end++] = child;
+    }
+    // Complete fallback edges breadth-first and inherit the suffix's matches.
+    for (std::size_t pos = 0; pos < end; ++pos) {
+        const auto index = queue[pos];
+        auto& state = states[index];
+        const auto& suffix = states[fallback[index]];
+        state.matches |= suffix.matches;
+        for (std::size_t column = 0; column < state.next.size(); ++column) {
+            auto& next = state.next[column];
+            if (next != 0) {
+                fallback[next] = suffix.next[column];
+                queue[end++] = next;
+            } else {
+                next = suffix.next[column];
+            }
+        }
+    }
+    return states;
 }
+
+constexpr auto kUserAgentDfa = make_user_agent_dfa();
 
 [[nodiscard]] bool is_valid_region_code(std::string_view code) noexcept {
     if (code == "unknown") return true;
@@ -271,59 +380,38 @@ TrafficClientInfo classify_user_agent(std::string_view ua) noexcept {
         return TrafficClientInfo{TrafficDevice::Other, TrafficBrowser::Bot, true};
     }
 
-    // 1. Feed readers (classified separately from general crawlers)
-    static constexpr std::array<std::string_view, 16> kFeedNeedles = {
-        "feedly", "inoreader", "netnewswire", "freshrss", "miniflux", "reeder",
-        "newsblur", "tiny tiny rss", "ttrss", "folo", "follow/", "feedbin",
-        "bazqux", "the old reader", "feedfetcher", "rss",
-    };
-    for (std::string_view n : kFeedNeedles) {
-        if (contains_ci(ua, n)) {
-            return TrafficClientInfo{TrafficDevice::Other, TrafficBrowser::FeedReader, true};
-        }
+    std::uint16_t index = 0;
+    std::uint16_t matches = 0;
+    for (unsigned char c : ua) {
+        index = kUserAgentDfa[index].next[kUserAgentAlphabet.column[c]];
+        matches |= kUserAgentDfa[index].matches;
     }
 
-    // 2. Search/AI crawlers, link previewers, monitors, and CLI HTTP clients
-    static constexpr std::array<std::string_view, 32> kBotNeedles = {
-        "bot", "spider", "crawler", "slurp", "curl/", "wget/",
-        "python-requests", "python-urllib", "httpx", "go-http-client", "axios/",
-        "node-fetch", "undici", "scrapy", "headlesschrome", "playwright",
-        "puppeteer", "lighthouse", "facebookexternalhit", "twitterbot",
-        "linkedinbot", "discordbot", "telegrambot", "whatsapp", "slackbot",
-        "applebot", "gptbot", "claudebot", "anthropic-ai", "bytespider",
-        "uptime", "pingdom",
-    };
-    for (std::string_view n : kBotNeedles) {
-        if (contains_ci(ua, n)) {
-            return TrafficClientInfo{TrafficDevice::Other, TrafficBrowser::Bot, true};
-        }
+    if ((matches & UaFeed) != 0) {
+        return TrafficClientInfo{TrafficDevice::Other, TrafficBrowser::FeedReader, true};
+    }
+    if ((matches & UaBot) != 0) {
+        return TrafficClientInfo{TrafficDevice::Other, TrafficBrowser::Bot, true};
     }
 
-    // 3. Human device classification
+    const bool mobile = (matches & UaMobile) != 0;
     TrafficDevice dev = TrafficDevice::Other;
-    const bool has_android = contains_ci(ua, "android");
-    const bool has_mobile = contains_ci(ua, "mobile") || contains_ci(ua, "mobi");
-    if (contains_ci(ua, "ipad") || contains_ci(ua, "tablet") || (has_android && !has_mobile)) {
+    if ((matches & UaTablet) != 0 || ((matches & UaAndroid) != 0 && !mobile)) {
         dev = TrafficDevice::Tablet;
-    } else if (has_mobile || contains_ci(ua, "iphone") || contains_ci(ua, "ipod") ||
-               contains_ci(ua, "windows phone")) {
+    } else if (mobile || (matches & UaHandheld) != 0) {
         dev = TrafficDevice::Mobile;
-    } else if (contains_ci(ua, "windows") || contains_ci(ua, "macintosh") ||
-               contains_ci(ua, "mac os x") || contains_ci(ua, "linux") ||
-               contains_ci(ua, "x11") || contains_ci(ua, "cros")) {
+    } else if ((matches & UaDesktop) != 0) {
         dev = TrafficDevice::Desktop;
     }
 
-    // 4. Human browser family classification
     TrafficBrowser br = TrafficBrowser::Other;
-    if (contains_ci(ua, "edg/") || contains_ci(ua, "edga/") || contains_ci(ua, "edgios/") ||
-        contains_ci(ua, "edge/")) {
+    if ((matches & UaEdge) != 0) {
         br = TrafficBrowser::Edge;
-    } else if (contains_ci(ua, "firefox/") || contains_ci(ua, "fxios/")) {
+    } else if ((matches & UaFirefox) != 0) {
         br = TrafficBrowser::Firefox;
-    } else if (contains_ci(ua, "chrome/") || contains_ci(ua, "crios/") || contains_ci(ua, "chromium/")) {
+    } else if ((matches & UaChrome) != 0) {
         br = TrafficBrowser::Chrome;
-    } else if (contains_ci(ua, "safari/")) {
+    } else if ((matches & UaSafari) != 0) {
         br = TrafficBrowser::Safari;
     }
 
