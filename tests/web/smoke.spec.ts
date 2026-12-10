@@ -1,5 +1,7 @@
 import { setTimeout as delay } from 'node:timers/promises'
 import { expect, test, type Page } from '@playwright/test'
+import { encodeFrame } from '../../web/contracts/aeds.ts'
+import { FrameType, WireLayouts } from '../../web/contracts/wire.generated.ts'
 
 const ARTICLE_ID = process.env.FSUSBLOG_E2E_ARTICLE_ID || '1'
 const LONG_ARTICLE_ID = process.env.FSUSBLOG_E2E_LONG_ARTICLE_ID || '2'
@@ -368,6 +370,89 @@ test.describe('FsusBlogV3 Web Smoke Suite', () => {
       await assertNoHorizontalOverflow(page)
     }
     assertCleanDiagnostics(diag)
+  })
+
+  test('default public search submits from home without loading the local search module', async ({ page }) => {
+    const diag = attachDiagnostics(page)
+    const requests: string[] = []
+    const localSearch = /\/assets\/(?:localSearch|search\.worker)-[^/]+\.js$/
+    await page.route(localSearch, route => route.abort())
+    page.on('request', request => requests.push(new URL(request.url()).pathname))
+    await page.goto('/')
+
+    await page.locator('#app[data-v-app] button[aria-controls="public-header-search"]').click()
+    const field = page.locator('#public-header-search input[name="q"]')
+    await expect(field).toBeFocused()
+    await field.fill('WAND')
+    await field.press('Enter')
+
+    await expect(page).toHaveURL(/\/search\?q=WAND$/)
+    await expect(page.locator(`.article-list a[href="/article/${LONG_ARTICLE_ID}"]`)).toBeVisible()
+    await expect(page.locator('.article-list mark').first()).toBeVisible()
+    expect(requests.filter(path => path === '/api/v2/public/search.aeds')).toHaveLength(1)
+    expect(requests.filter(path => localSearch.test(path))).toEqual([])
+    await assertNoHorizontalOverflow(page)
+    assertCleanDiagnostics(diag)
+  })
+
+  test('default public search retries a changed generation once and returns to page one', async ({ page }) => {
+    const payload = new Uint8Array(WireLayouts.ErrorBytes)
+    payload[0] = 1
+    payload[1] = 1
+    new DataView(payload.buffer).setInt32(WireLayouts.ErrorStatusOffset, 409, true)
+    payload.set(new TextEncoder().encode('search_generation_changed'), WireLayouts.ErrorDetailsOffset)
+    const conflict = Buffer.from(encodeFrame(FrameType.ApiError, payload))
+    const cursors: (string | null)[] = []
+    await page.route(/\/api\/v2\/public\/search\.aeds\?/, async route => {
+      cursors.push(new URL(route.request().url()).searchParams.get('cursor'))
+      if (cursors.length === 1) {
+        await route.fulfill({ status: 409, contentType: 'application/octet-stream', body: conflict })
+      } else {
+        await route.continue()
+      }
+    })
+
+    await page.goto('/search?q=WAND&page=2&cursor=previous-generation')
+    await expect(page).toHaveURL(/\/search\?q=WAND$/)
+    await expect(page.locator(`.article-list a[href="/article/${LONG_ARTICLE_ID}"]`)).toBeVisible()
+    await expect(page.getByText('已发布文章已更新，已从第 1 页显示最新搜索结果。', { exact: true })).toBeVisible()
+    expect(cursors).toEqual(['previous-generation', null])
+  })
+
+  test('changing a default public query cancels the obsolete AEDS request', async ({ page }) => {
+    const obsolete = '/api/v2/public/search.aeds?q=FsusBlogV3&size=10'
+    await page.addInitScript(path => {
+      const fetch = window.fetch.bind(window)
+      window.fetch = (input, init) => {
+        const signal = init?.signal
+        if (signal && typeof input === 'string' && input === path) {
+          signal.addEventListener('abort', () => {
+            document.documentElement.dataset.searchAbortReason = signal.reason.name
+          }, { once: true })
+        }
+        return fetch(input, init)
+      }
+    }, obsolete)
+    let release!: () => void
+    const held = new Promise<void>(resolve => { release = resolve })
+    await page.route(address => address.pathname + address.search === obsolete, async route => {
+      await held
+      await route.continue()
+    })
+    try {
+      await Promise.all([
+        page.waitForRequest(request => request.url().endsWith(obsolete)),
+        page.goto('/search?q=FsusBlogV3'),
+      ])
+      const field = page.locator('form.search-form input[name="q"]')
+      await field.fill('WAND')
+      await field.press('Enter')
+      await expect(page).toHaveURL(/\/search\?q=WAND$/)
+      await expect(page.locator(`.article-list a[href="/article/${LONG_ARTICLE_ID}"]`)).toBeVisible()
+      await expect(page.locator('html')).toHaveAttribute('data-search-abort-reason', 'AbortError')
+    } finally {
+      release()
+    }
   })
 
   test('V3 admin SPA shells (/admin/analytics, /admin/shield, /admin/ops) mount cleanly with noindex and zero page crashes', async ({ page }) => {

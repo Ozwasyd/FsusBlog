@@ -1,28 +1,17 @@
 import { ApiError, ProtocolError } from '../contracts/aeds.ts'
-import { api, type PublicSearchResultItem, type PublicSearchV2Page } from '../contracts/client.ts'
+import type { PublicSearchResultItem } from '../contracts/client.ts'
 import {
   decodeLocalSearchResult, verifySearchGeneration, type PublicSearchSort,
 } from '../contracts/local-search-wire.ts'
 import { WireLimits } from '../contracts/wire.generated.ts'
 import { discardCompactSearchCorpus } from './compactSearchStorage.ts'
 import type { SearchCommand, SearchReply, SearchWorkerMessage, WorkerSearchMode } from './search.worker.ts'
+import { publicSearchTimeoutMs, readPublicSearchMode, runServerSearch, type PublicSearchDisplayResult } from './serverSearch.ts'
 import { verifyWideSearchGeneration, wideSearchAttemptMs } from './wideSearchWire.ts'
 
-export type PublicSearchMode = 'auto' | 'local' | 'server'
-export type PublicSearchDisplayResult = PublicSearchV2Page & Readonly<{
-  usesCursors: boolean
-  restartedFromGenerationChange?: boolean
-}>
 export type LocalSearchOptions = Readonly<{
   requestTimeoutMs?: number
 }>
-
-const defaultRequestTimeoutMs = 15_000
-
-export function readPublicSearchMode(): PublicSearchMode {
-  const value = document.head.querySelector<HTMLMetaElement>('meta[name="fsus-public-search-mode"]')?.content
-  return value === 'auto' || value === 'local' ? value : 'server'
-}
 
 function adaptLocalPage(
   items: readonly import('../contracts/public-articles.ts').ArticleCard[],
@@ -55,12 +44,8 @@ function adaptLocalPage(
   }
 }
 
-function isServerGenerationChange(error: unknown): error is ApiError {
-  return error instanceof ApiError && error.status === 409 && error.details === 'search_generation_changed'
-}
-
 export function createLocalSearch(options?: LocalSearchOptions) {
-  const requestTimeoutMs = options?.requestTimeoutMs ?? defaultRequestTimeoutMs
+  const requestTimeoutMs = options?.requestTimeoutMs ?? publicSearchTimeoutMs
   let worker: Worker | undefined
   let active: AbortController | undefined
   let sequence = 0
@@ -87,34 +72,6 @@ export function createLocalSearch(options?: LocalSearchOptions) {
     instance.addEventListener('error', fail)
     instance.addEventListener('messageerror', fail)
     return instance
-  }
-
-  async function runServerSearch(
-    query: string,
-    signal: AbortSignal,
-    page: number,
-    size: number,
-    sort: PublicSearchSort,
-    cursor?: string,
-  ): Promise<PublicSearchDisplayResult> {
-    if (page > 1 && !cursor) {
-      throw new ApiError('Invalid or expired search cursor.', 400, 'search_cursor_invalid')
-    }
-    try {
-      const result = await api.searchV2(query, signal, { sort, size, cursor })
-      signal.throwIfAborted()
-      return { ...result, usesCursors: true }
-    } catch (error) {
-      signal.throwIfAborted()
-      if (isServerGenerationChange(error)) {
-        // Safe single automatic recovery on identified generation change:
-        // discard obsolete cursor/page state and restart coherently from page 1 within the original deadline.
-        const restarted = await api.searchV2(query, signal, { sort, size, cursor: undefined })
-        signal.throwIfAborted()
-        return { ...restarted, usesCursors: true, restartedFromGenerationChange: true }
-      }
-      throw error
-    }
   }
 
   async function executeWorkerSearch(

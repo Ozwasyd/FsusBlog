@@ -44,7 +44,10 @@ def main() -> int:
 
     with isolated_stack(
         prefix="fsusv3_web_e2e_",
-        extra_env={"FSUSBLOG_WEB_DIST_DIR": str(dist_dir.resolve())},
+        extra_env={
+            "FSUSBLOG_WEB_DIST_DIR": str(dist_dir.resolve()),
+            "FSUSBLOG_PUBLIC_SEARCH_MODE": "server",
+        },
     ) as s:
         # Use the regular authenticated authoring path for the long reading fixture.
         paragraph = "The archive preserves the published text and its references for the next reader. "
