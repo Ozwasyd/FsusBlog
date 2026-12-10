@@ -2159,16 +2159,69 @@ struct PageCacheKey {
     bool operator==(const PageCacheKey&) const noexcept = default;
 };
 
+struct WideSpoolFile {
+    sys::FileFd fd;
+    std::uint64_t length = 0;
+};
+
 struct SharedPageRecord {
     std::shared_ptr<const PageCacheKey> key;
     std::shared_ptr<const std::vector<std::uint8_t>> ram_bytes; // empty when spooled to disk
     std::shared_ptr<const std::vector<std::uint8_t>> gzip_bytes; // precompressed level-1 gzip for the local corpus
+    std::shared_ptr<const WideSpoolFile> spool;
     std::uint64_t spool_offset = 0;
     std::size_t byte_length = 0;
     std::array<std::uint8_t, 32> sha256{};
     std::string sha256_hex;
     std::string quoted_etag;
 };
+
+[[nodiscard]] bool read_spooled_page(const SharedPageRecord& page, std::span<std::uint8_t> output,
+                                     std::size_t offset = 0) {
+    return page.spool && page.spool->fd.pread_exact(output, page.spool_offset + offset) == output.size();
+}
+
+[[nodiscard]] std::shared_ptr<const WideSpoolFile> write_wide_spool(
+    std::span<SharedPageRecord> pages, const std::shared_ptr<const WideSpoolFile>& previous_base,
+    std::uint64_t logical_bytes) {
+    std::uint64_t reused_base_bytes = 0;
+    if (previous_base) {
+        for (const auto& page : pages) {
+            if (page.spool == previous_base) reused_base_bytes += page.byte_length;
+        }
+    }
+    constexpr std::uint64_t retained_slack = 32 * 1024 * 1024;
+    const auto physical_limit = std::min<std::uint64_t>(wire::limits::SearchWideCorpusTotalBytes,
+                                                        logical_bytes + retained_slack);
+    const bool keep_base = previous_base && reused_base_bytes * 2 >= logical_bytes &&
+        previous_base->length + (logical_bytes - reused_base_bytes) <= physical_limit;
+    if (keep_base && reused_base_bytes == logical_bytes) return previous_base;
+
+    // Pack fresh pages and live slices of the old delta into one new file. A
+    // consolidation also copies the still-live base slices, without reencoding.
+    auto output = std::make_shared<WideSpoolFile>();
+    output->fd = sys::FileFd::create_unlinked_temp();
+    constexpr std::size_t copy_chunk = 256 * 1024;
+    std::unique_ptr<std::uint8_t[]> buffer;
+    for (auto& page : pages) {
+        if (keep_base && page.spool == previous_base) continue;
+        if (page.ram_bytes) {
+            output->fd.pwrite_all(*page.ram_bytes, output->length);
+        } else {
+            if (!buffer) buffer = std::make_unique_for_overwrite<std::uint8_t[]>(copy_chunk);
+            for (std::size_t off = 0; off < page.byte_length;) {
+                auto chunk = std::span(buffer.get(), std::min(copy_chunk, page.byte_length - off));
+                if (!read_spooled_page(page, chunk, off)) throw std::runtime_error("Short read copying a wide search shard");
+                output->fd.pwrite_all(chunk, output->length + off);
+                off += chunk.size();
+            }
+        }
+        page.spool = output;
+        page.spool_offset = output->length;
+        output->length += page.byte_length;
+    }
+    return keep_base ? previous_base : std::shared_ptr<const WideSpoolFile>(std::move(output));
+}
 
 inline std::pair<std::size_t, std::size_t> common_prefix_suffix_swar(
     std::span<const std::uint8_t> prev,
@@ -2280,9 +2333,10 @@ struct PublicSearchEngine::Impl {
     };
     std::vector<std::optional<V2PagePatchEntry>> v2_page_patches;
 
-    // Wide FSPK v4 Corpus (either shared RAM buffers OR unlinked 0600 disk-spool file when > 32 MiB!)
+    // Wide FSPK v4 Corpus (shared RAM or an immutable base and optional delta).
     std::vector<SharedPageRecord> wide_pages;
-    std::shared_ptr<const sys::FileFd> wide_spool_fd;
+    std::shared_ptr<const WideSpoolFile> wide_base_spool;
+    std::uint64_t wide_logical_bytes = 0;
     std::vector<std::uint8_t> wide_manifest_aeds;
     std::vector<std::uint8_t> wide_manifest_gzip;
     std::string wide_manifest_digest_hex;
@@ -2571,8 +2625,8 @@ void PublicSearchEngine::build_incremental(
         reused_cnt == articles.size() && reused_cnt == prev_impl->live_doc_count &&
         !duplicate_previous_ids && prev_impl->generation == generation &&
         (!build_local_corpus || !prev_impl->local_pages.empty()) &&
-        (!build_wide_corpus || (!prev_impl->wide_pages.empty() && !prev_impl->wide_spool_fd &&
-                                (prev_impl->wide_pages.back().spool_offset + prev_impl->wide_pages.back().byte_length) <= wide_ram_cap_bytes));
+        (!build_wide_corpus || (!prev_impl->wide_pages.empty() && !prev_impl->wide_base_spool &&
+                                prev_impl->wide_logical_bytes <= wide_ram_cap_bytes));
     if (exact_corpus_reuse) {
         if (build_local_corpus) {
             next->local_prefix_sha = prev_impl->local_prefix_sha;
@@ -2585,6 +2639,7 @@ void PublicSearchEngine::build_incremental(
             next->wide_manifest_gzip = prev_impl->wide_manifest_gzip;
             next->wide_manifest_digest_hex = prev_impl->wide_manifest_digest_hex;
             next->wide_pages = prev_impl->wide_pages;
+            next->wide_logical_bytes = prev_impl->wide_logical_bytes;
         }
         reused_pages = build_wide_corpus ? next->wide_pages.size() : next->local_pages.size();
     } else if (need_corpus) {
@@ -2593,13 +2648,25 @@ void PublicSearchEngine::build_incremental(
             return x->article.id < y->article.id;
         });
 
-        // Index previous RAM pages by first doc ID for O(1) cross-generation reuse check
-        std::unordered_map<std::int32_t, const SharedPageRecord*> prev_pages_by_first_id;
+        struct PreviousPage {
+            const SharedPageRecord* resident = nullptr;
+            const SharedPageRecord* disk = nullptr;
+        };
+        std::unordered_map<std::int32_t, PreviousPage> prev_pages_by_first_id;
         if (prev_impl) {
-            const auto& prev_src = !prev_impl->local_pages.empty() ? prev_impl->local_pages : prev_impl->wide_pages;
-            for (const auto& pp : prev_src) {
-                if (pp.ram_bytes && pp.key && !pp.key->docs.empty()) {
-                    prev_pages_by_first_id.emplace(pp.key->docs.front().first, &pp);
+            if (!prev_impl->local_pages.empty() || !prev_impl->wide_base_spool) {
+                const auto& resident = prev_impl->local_pages.empty() ? prev_impl->wide_pages : prev_impl->local_pages;
+                for (const auto& page : resident) {
+                    if (page.ram_bytes && page.key && !page.key->docs.empty()) {
+                        prev_pages_by_first_id.try_emplace(page.key->docs.front().first, PreviousPage{&page});
+                    }
+                }
+            }
+            if (prev_impl->wide_base_spool) {
+                for (const auto& page : prev_impl->wide_pages) {
+                    if (!page.spool || !page.key || page.key->docs.empty()) continue;
+                    auto& previous = prev_pages_by_first_id[page.key->docs.front().first];
+                    if (!previous.disk) previous.disk = &page;
                 }
             }
         }
@@ -2645,6 +2712,13 @@ void PublicSearchEngine::build_incremental(
         auto gzip_eligible = [](std::size_t size) noexcept {
             return size >= 1024 && size <= 4 * 1024 * 1024;
         };
+        const auto precompress_local = [&](SharedPageRecord& page) {
+            if (!gzip_eligible(page.byte_length)) return;
+            auto gz = zip::gzip_compress(*page.ram_bytes, 1);
+            if (gz.size() + 64 < page.byte_length) {
+                page.gzip_bytes = std::make_shared<std::vector<std::uint8_t>>(std::move(gz));
+            }
+        };
         auto slice_matches_key = [](DocSlice slice, const PageCacheKey& k) noexcept {
             if (k.docs.size() != slice.size()) return false;
             for (std::size_t idx = 0; idx < slice.size(); ++idx) {
@@ -2658,49 +2732,36 @@ void PublicSearchEngine::build_incremental(
         std::vector<std::size_t> pages_to_prepare;
         for (std::size_t i = 0; i < slices.size(); ++i) {
             auto& rec = built_pages[i];
-            if (!slices[i].empty()) {
-                if (auto pit = prev_pages_by_first_id.find(slices[i].front()->article.id);
-                    pit != prev_pages_by_first_id.end() && pit->second->key &&
-                    slice_matches_key(slices[i], *pit->second->key)) {
-                    rec.key = pit->second->key;
-                    rec.ram_bytes = pit->second->ram_bytes;
-                    if (may_build_local) rec.gzip_bytes = pit->second->gzip_bytes;
-                    rec.byte_length = pit->second->byte_length;
-                    rec.sha256 = pit->second->sha256;
-                    rec.sha256_hex = pit->second->sha256_hex;
-                    rec.quoted_etag = pit->second->quoted_etag;
-                    ++reused_pages;
-                    // Resident wide pages may never have needed compression.
-                    if (may_build_local && !previous_had_local && !rec.gzip_bytes && gzip_eligible(rec.byte_length)) {
-                        pages_to_prepare.push_back(i);
+            const auto slice = slices[i];
+            if (!slice.empty()) {
+                if (auto it = prev_pages_by_first_id.find(slice.front()->article.id);
+                    it != prev_pages_by_first_id.end()) {
+                    const auto matched = [&](const SharedPageRecord* page) {
+                        return page && slice_matches_key(slice, *page->key) ? page : nullptr;
+                    };
+                    const auto* resident = matched(it->second.resident);
+                    const auto* disk = matched(it->second.disk);
+                    if (resident || disk) {
+                        rec = *(resident ? resident : disk);
+                        if (disk) {
+                            rec.spool = disk->spool;
+                            rec.spool_offset = disk->spool_offset;
+                        }
+                        if (!may_build_local) rec.gzip_bytes.reset();
+                        if (resident && may_build_local && !previous_had_local &&
+                            !rec.gzip_bytes && gzip_eligible(rec.byte_length)) {
+                            pages_to_prepare.push_back(i);
+                        }
+                        ++reused_pages;
+                        continue;
                     }
-                    continue;
                 }
             }
             auto new_key = std::make_shared<PageCacheKey>();
-            new_key->docs.reserve(slices[i].size());
-            for (const auto* d : slices[i]) new_key->docs.emplace_back(d->article.id, d->fingerprint);
+            new_key->docs.reserve(slice.size());
+            for (const auto* d : slice) new_key->docs.emplace_back(d->article.id, d->fingerprint);
             rec.key = std::move(new_key);
             pages_to_prepare.push_back(i);
-        }
-
-        // Only reuse disk pages when neither corpus needs resident bytes.
-        if (build_wide_corpus && prev_impl && prev_impl->wide_spool_fd &&
-            !built_pages.empty() && prev_impl->wide_pages.size() == built_pages.size()) {
-            const auto& last = prev_impl->wide_pages.back();
-            const auto size = last.spool_offset + last.byte_length;
-            const bool local_would_fit = may_build_local &&
-                size <= wire::limits::SearchCorpusTotalBytes;
-            auto keys_equal = [](const SharedPageRecord& x, const SharedPageRecord& y) noexcept {
-                if (x.key == y.key) return true;
-                return x.key && y.key && *x.key == *y.key;
-            };
-            if (!local_would_fit && size > wide_ram_cap_bytes &&
-                std::ranges::equal(built_pages, prev_impl->wide_pages, keys_equal)) {
-                built_pages = prev_impl->wide_pages;
-                reused_pages = built_pages.size();
-                pages_to_prepare.clear();
-            }
         }
 
         // Encode and hash raw pages before deciding whether the local corpus fits.
@@ -2719,7 +2780,7 @@ void PublicSearchEngine::build_incremental(
         page_metas.reserve(built_pages.size());
         for (std::size_t i = 0; i < built_pages.size(); ++i) {
             const auto slice = slices[i];
-            auto& rec = built_pages[i];
+            const auto& rec = built_pages[i];
             page_metas.push_back(PageMeta{
                 static_cast<std::int32_t>(i + 1),
                 static_cast<std::int32_t>(slice.size()),
@@ -2729,21 +2790,35 @@ void PublicSearchEngine::build_incremental(
                 static_cast<std::int32_t>(rec.byte_length),
                 rec.sha256,
             });
-            rec.spool_offset = static_cast<std::uint64_t>(running_offset);
             running_offset += static_cast<std::int64_t>(rec.byte_length);
         }
 
-        // Local FSPK corpus (shares std::shared_ptr buffers with wide — ZERO deep copy!)
-        if (may_build_local &&
-            static_cast<std::uint64_t>(running_offset) <= wire::limits::SearchCorpusTotalBytes) {
+        const auto logical_bytes = static_cast<std::uint64_t>(running_offset);
+        const bool keep_local = may_build_local && logical_bytes <= wire::limits::SearchCorpusTotalBytes;
+        const bool keep_wide = build_wide_corpus && built_pages.size() <= wire::limits::SearchWideCorpusMaxPages &&
+            logical_bytes <= wire::limits::SearchWideCorpusTotalBytes;
+        const bool spool_wide = keep_wide && logical_bytes > wide_ram_cap_bytes;
+
+        // Only admitted local pages need gzip. A matched disk page is added
+        // to this pass only when the current build needs its resident bytes.
+        if (keep_local || (keep_wide && !spool_wide)) {
+            if (!keep_local) pages_to_prepare.clear();
+            for (std::size_t i = 0; i < built_pages.size(); ++i) {
+                if (!built_pages[i].ram_bytes) pages_to_prepare.push_back(i);
+            }
             sys::run_heavy_cpu_batch(pages_to_prepare.size(), analysis_workers, [&](std::size_t job) {
-                auto& rec = built_pages[pages_to_prepare[job]];
-                if (!gzip_eligible(rec.byte_length)) return;
-                auto gz = zip::gzip_compress(*rec.ram_bytes, 1);
-                if (gz.size() + 64 < rec.byte_length) {
-                    rec.gzip_bytes = std::make_shared<std::vector<std::uint8_t>>(std::move(gz));
+                auto& page = built_pages[pages_to_prepare[job]];
+                if (!page.ram_bytes) {
+                    auto raw = std::make_shared<std::vector<std::uint8_t>>(page.byte_length);
+                    if (!read_spooled_page(page, *raw)) throw std::runtime_error("Short read restoring a wide search shard");
+                    page.ram_bytes = std::move(raw);
                 }
+                if (keep_local && !page.gzip_bytes) precompress_local(page);
             });
+        }
+
+        // Local FSPK corpus (shares std::shared_ptr buffers with wide — ZERO deep copy!)
+        if (keep_local) {
             auto& prefix = next->local_prefix_sha;
             prefix.reserve(built_pages.size());
             std::size_t reused_prefix = 0;
@@ -2770,6 +2845,7 @@ void PublicSearchEngine::build_incremental(
                 next->local_etag = std::format("\"{}\"", to_lower_hex(all_sha.finalize()));
             }
             next->local_pages = built_pages; // copies only shared_ptr handles!
+            for (auto& page : next->local_pages) page.spool.reset();
 
             // Compute FSPT v4 binary delta patch against previous generation's local page 0 (V3 header)
             if (prev_impl && !prev_impl->local_pages.empty() && !next->local_pages.empty() &&
@@ -2823,10 +2899,7 @@ void PublicSearchEngine::build_incremental(
             }
         }
 
-        // Wide FSPK corpus: keep shared RAM buffers under wide_ram_cap_bytes (32 MiB),
-        // or spool out of RAM into an unlinked 0600 temp file (`OpenUnlinked`) when exceeding budget!
-        if (build_wide_corpus && built_pages.size() <= wire::limits::SearchWideCorpusMaxPages &&
-            static_cast<std::uint64_t>(running_offset) <= wire::limits::SearchWideCorpusTotalBytes) {
+        if (keep_wide) {
             using namespace wire;
             const std::size_t payload_sz =
                 layouts::SearchWideManifestHeaderSize + page_metas.size() * layouts::SearchWideManifestPageRecordSize;
@@ -2871,28 +2944,29 @@ void PublicSearchEngine::build_incremental(
             }
             next->wide_manifest_aeds = std::move(mframe);
             next->wide_manifest_digest_hex = to_lower_hex(mdigest);
+            next->wide_logical_bytes = logical_bytes;
 
-            const bool spool = static_cast<std::size_t>(running_offset) > wide_ram_cap_bytes && running_offset > 0;
-            if (spool) {
-                // The digest binds the ordered page lengths, offsets and SHA-256
-                // values, not the versioned manifest's generation field.
-                if (prev_impl && prev_impl->wide_spool_fd &&
+            if (spool_wide) {
+                // Equal manifest digests bind the entire logical layout and
+                // page contents even when the generation or page keys differ.
+                if (prev_impl && prev_impl->wide_base_spool &&
+                    prev_impl->wide_pages.size() == built_pages.size() &&
                     prev_impl->wide_manifest_digest_hex == next->wide_manifest_digest_hex) {
-                    next->wide_spool_fd = prev_impl->wide_spool_fd;
-                } else {
-                    auto fd = sys::FileFd::create_unlinked_temp();
-                    for (const auto& pg : built_pages) {
-                        if (pg.ram_bytes && !pg.ram_bytes->empty()) {
-                            fd.pwrite_all(*pg.ram_bytes, pg.spool_offset);
-                        }
+                    next->wide_base_spool = prev_impl->wide_base_spool;
+                    for (std::size_t i = 0; i < built_pages.size(); ++i) {
+                        built_pages[i].spool = prev_impl->wide_pages[i].spool;
+                        built_pages[i].spool_offset = prev_impl->wide_pages[i].spool_offset;
                     }
-                    next->wide_spool_fd = std::make_shared<const sys::FileFd>(std::move(fd));
+                } else {
+                    next->wide_base_spool = write_wide_spool(
+                        built_pages, prev_impl ? prev_impl->wide_base_spool : nullptr, logical_bytes);
                 }
                 next->stats.wide_spooled_to_disk = true;
             }
-            for (auto& pg : built_pages) {
-                if (spool) pg.ram_bytes.reset();
-                pg.gzip_bytes.reset();
+            for (auto& page : built_pages) {
+                if (spool_wide) page.ram_bytes.reset();
+                else page.spool.reset();
+                page.gzip_bytes.reset();
             }
             next->wide_pages = std::move(built_pages);
         }
@@ -4155,21 +4229,19 @@ std::optional<std::span<const std::uint8_t>> PublicSearchEngine::wide_shard_page
 }
 
 std::optional<WideSpoolSlice> PublicSearchEngine::wide_shard_spool_slice(std::size_t page_index) const noexcept {
-    if (!impl_ || page_index >= impl_->wide_pages.size() || !impl_->wide_spool_fd) return std::nullopt;
+    if (!impl_ || page_index >= impl_->wide_pages.size()) return std::nullopt;
     const auto& pg = impl_->wide_pages[page_index];
-    if (pg.ram_bytes) return std::nullopt;
-    return WideSpoolSlice{impl_->wide_spool_fd->native(), pg.spool_offset, pg.byte_length};
+    if (!pg.spool) return std::nullopt;
+    return WideSpoolSlice{pg.spool->fd.native(), pg.spool_offset, pg.byte_length};
 }
 
 std::optional<std::vector<std::uint8_t>> PublicSearchEngine::read_wide_shard_page_bytes(std::size_t page_index) const {
     if (!impl_ || page_index >= impl_->wide_pages.size()) return std::nullopt;
     const auto& pg = impl_->wide_pages[page_index];
     if (pg.ram_bytes) return *pg.ram_bytes;
-    if (!impl_->wide_spool_fd) return std::nullopt;
+    if (!pg.spool) return std::nullopt;
     std::vector<std::uint8_t> buf(pg.byte_length);
-    if (pg.byte_length > 0 && impl_->wide_spool_fd->pread_exact(buf, pg.spool_offset) != pg.byte_length) {
-        return std::nullopt;
-    }
+    if (!read_spooled_page(pg, buf)) return std::nullopt;
     return buf;
 }
 
