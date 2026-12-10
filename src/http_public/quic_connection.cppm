@@ -224,6 +224,10 @@ private:
                 head = 0;
             }
             const std::size_t off = buf.size();
+            if (data.size() >= 64 * 1024 && data.size() <= buf.capacity() - off) {
+                buf.insert(buf.end(), data.data(), data.data() + data.size());
+                return;
+            }
             buf.resize(off + data.size());
             std::memcpy(buf.data() + off, data.data(), data.size());
         }
