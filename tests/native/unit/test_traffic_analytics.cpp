@@ -128,6 +128,112 @@ void test_path_referrer_ua_classifiers() {
     check(u_feed.is_bot && u_feed.browser == server::TrafficBrowser::FeedReader, "NetNewsWire classified as feed reader");
 }
 
+void test_user_agent_matches_independent_reference() {
+    using server::TrafficBrowser;
+    using server::TrafficClientInfo;
+    using server::TrafficDevice;
+    static constexpr std::string_view feed[] = {
+        "feedly", "inoreader", "netnewswire", "freshrss", "miniflux", "reeder",
+        "newsblur", "tiny tiny rss", "ttrss", "folo", "follow/", "feedbin",
+        "bazqux", "the old reader", "feedfetcher", "rss",
+    };
+    static constexpr std::string_view bot[] = {
+        "bot", "spider", "crawler", "slurp", "curl/", "wget/",
+        "python-requests", "python-urllib", "httpx", "go-http-client", "axios/",
+        "node-fetch", "undici", "scrapy", "headlesschrome", "playwright",
+        "puppeteer", "lighthouse", "facebookexternalhit", "twitterbot",
+        "linkedinbot", "discordbot", "telegrambot", "whatsapp", "slackbot",
+        "applebot", "gptbot", "claudebot", "anthropic-ai", "bytespider",
+        "uptime", "pingdom",
+    };
+    static constexpr std::string_view human[] = {
+        "android", "mobile", "mobi", "ipad", "tablet", "iphone", "ipod", "windows phone",
+        "windows", "macintosh", "mac os x", "linux", "x11", "cros",
+        "edg/", "edga/", "edgios/", "edge/", "firefox/", "fxios/", "chrome/", "crios/",
+        "chromium/", "safari/",
+    };
+    const auto reference = [](std::string_view ua) -> TrafficClientInfo {
+        std::string lower(ua);
+        for (char& c : lower) {
+            if (c >= 'A' && c <= 'Z') c += 'a' - 'A';
+        }
+        auto has_any = [&lower](std::span<const std::string_view> needles) {
+            return std::ranges::any_of(needles, [&lower](std::string_view needle) {
+                return lower.contains(needle);
+            });
+        };
+        auto contains_any = [&](std::initializer_list<std::string_view> needles) {
+            return has_any(needles);
+        };
+
+        if (lower.empty()) return {TrafficDevice::Other, TrafficBrowser::Bot, true};
+        if (has_any(feed)) return {TrafficDevice::Other, TrafficBrowser::FeedReader, true};
+        if (has_any(bot)) return {TrafficDevice::Other, TrafficBrowser::Bot, true};
+        const bool mobile = contains_any({"mobile", "mobi"});
+        TrafficDevice device = TrafficDevice::Other;
+        if (contains_any({"ipad", "tablet"}) || (lower.contains("android") && !mobile)) {
+            device = TrafficDevice::Tablet;
+        } else if (mobile || contains_any({"iphone", "ipod", "windows phone"})) {
+            device = TrafficDevice::Mobile;
+        } else if (contains_any({"windows", "macintosh", "mac os x", "linux", "x11", "cros"})) {
+            device = TrafficDevice::Desktop;
+        }
+        TrafficBrowser browser = TrafficBrowser::Other;
+        if (contains_any({"edg/", "edga/", "edgios/", "edge/"})) {
+            browser = TrafficBrowser::Edge;
+        } else if (contains_any({"firefox/", "fxios/"})) {
+            browser = TrafficBrowser::Firefox;
+        } else if (contains_any({"chrome/", "crios/", "chromium/"})) {
+            browser = TrafficBrowser::Chrome;
+        } else if (lower.contains("safari/")) {
+            browser = TrafficBrowser::Safari;
+        }
+        return {device, browser, false};
+    };
+    auto require_match = [&](std::string_view ua) {
+        const auto expected = reference(ua);
+        const auto actual = server::classify_user_agent(ua);
+        if (actual.device != expected.device || actual.browser != expected.browser ||
+            actual.is_bot != expected.is_bot) {
+            require(false, std::format("Unexpected traffic classification for User-Agent '{}'", ua));
+        }
+    };
+
+    for (std::string_view ua : {
+        "", "Mozilla/5.0 (Android; iPhone) Chrome/131.0 Safari/537.36",
+        "Mozilla/5.0 (Android; Tablet; Mobile) Firefox/126.0",
+        "Mozilla/5.0 (X11; CrOS) Chrome/131.0 Safari/537.36 Edg/131.0",
+        "Mozilla/5.0 (Macintosh) HeadlessChrome/131.0 Safari/537.36",
+        "Mozilla/5.0 (Linux) DiscordBot/1.0 Feedly/1.0",
+        "ExampleClient/1.0 (compatible; x11) Firefox/126.0 Chrome/131.0",
+    }) {
+        require_match(ua);
+    }
+
+    std::vector<std::string_view> products;
+    for (const std::span<const std::string_view> group :
+         {std::span<const std::string_view>(feed), std::span<const std::string_view>(bot),
+          std::span<const std::string_view>(human)}) {
+        products.insert(products.end(), group.begin(), group.end());
+    }
+    for (auto product : products) require_match(product);
+
+    std::minstd_rand rng(5461);
+    for (int run = 0; run < 1024; ++run) {
+        std::string ua = "ExampleClient/1.0 (compatible";
+        const auto count = rng() % 12;
+        for (std::minstd_rand::result_type i = 0; i < count; ++i) {
+            ua += "; ";
+            for (char c : products[rng() % products.size()]) {
+                if (c >= 'a' && c <= 'z' && (rng() & 1) != 0) c -= 'a' - 'A';
+                ua += c;
+            }
+        }
+        ua += ")";
+        require_match(ua);
+    }
+}
+
 void test_aggregator_and_admin_exclusion_tracker() {
     server::SiteTrafficAggregator agg;
     const std::size_t sh_idx = agg.register_region("CN-SH");
@@ -206,6 +312,7 @@ void test_aggregator_and_admin_exclusion_tracker() {
 const fsus::test::Registrar reg_hll{"traffic", "hll4096_accuracy_and_merge", fsus::test::Tier::Fast, test_hll4096_accuracy_and_merge};
 const fsus::test::Registrar reg_v6{"traffic", "ipv6_cidr_and_region_matcher", fsus::test::Tier::Fast, test_ipv6_cidr_and_region_matcher};
 const fsus::test::Registrar reg_cls{"traffic", "path_referrer_ua_classifiers", fsus::test::Tier::Fast, test_path_referrer_ua_classifiers};
+const fsus::test::Registrar reg_ua{"traffic", "user_agent_matches_reference", fsus::test::Tier::Fast, test_user_agent_matches_independent_reference};
 const fsus::test::Registrar reg_agg{"traffic", "aggregator_and_admin_exclusion", fsus::test::Tier::Fast, test_aggregator_and_admin_exclusion_tracker};
 
 } // namespace
