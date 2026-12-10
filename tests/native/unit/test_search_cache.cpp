@@ -980,10 +980,18 @@ void test_search_disk_spool_over_cap() {
     check(smaller.local_fspk_page_count() > 0 && smaller.wide_shard_spool_slice(0) &&
           smaller.wide_manifest_digest() != unchanged.wide_manifest_digest(),
           "Deleting enough docs restores local artifacts without dropping wide disk backing");
-    for (std::size_t j = 0; j < smaller.local_fspk_page_count(); ++j) {
+    const auto local_page_count = smaller.local_fspk_page_count();
+    for (std::size_t j = 0; j < local_page_count; ++j) {
+        const auto raw = smaller.local_fspk_page(j);
         auto from_disk = smaller.read_wide_shard_page_bytes(j);
-        check(from_disk && std::ranges::equal(smaller.local_fspk_page(j), *from_disk),
+        check(from_disk && std::ranges::equal(raw, *from_disk),
               "Restored local pages agree byte-for-byte with wide pages");
+        if (j == 0 || j + 1 == local_page_count) {
+            const auto gzip = smaller.local_fspk_page_gzip(j);
+            const auto decoded = zip::gzip_decompress(gzip, raw.size());
+            check(!gzip.empty() && decoded && std::ranges::equal(raw, *decoded),
+                  "Restored local gzip agrees byte-for-byte with its raw page");
+        }
     }
 }
 

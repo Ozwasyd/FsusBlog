@@ -2162,7 +2162,7 @@ struct PageCacheKey {
 struct SharedPageRecord {
     std::shared_ptr<const PageCacheKey> key;
     std::shared_ptr<const std::vector<std::uint8_t>> ram_bytes; // empty when spooled to disk
-    std::shared_ptr<const std::vector<std::uint8_t>> gzip_bytes; // precompressed level-1 gzip for zero-CPU reactor send
+    std::shared_ptr<const std::vector<std::uint8_t>> gzip_bytes; // precompressed level-1 gzip for the local corpus
     std::uint64_t spool_offset = 0;
     std::size_t byte_length = 0;
     std::array<std::uint8_t, 32> sha256{};
@@ -2703,26 +2703,17 @@ void PublicSearchEngine::build_incremental(
             }
         }
 
-        // Wide shard responses do not use precompressed pages. Only a local corpus
-        // needs page gzip; offsets and digests keep the same order either way.
-        // Use heavy-work batching (min 2 items) because each FSPK page does full shard encoding + SHA-256 + gzip!
+        // Encode and hash raw pages before deciding whether the local corpus fits.
         sys::run_heavy_cpu_batch(pages_to_prepare.size(), analysis_workers, [&](std::size_t job) {
             const auto i = pages_to_prepare[job];
             auto& rec = built_pages[i];
-            if (!rec.ram_bytes) {
-                auto raw = std::make_shared<std::vector<std::uint8_t>>(encode_fspk_v4_shard(slices[i]));
-                rec.byte_length = raw->size();
-                rec.sha256 = crypto::Sha256::hash(*raw);
-                rec.sha256_hex = to_lower_hex(rec.sha256);
-                rec.quoted_etag = std::format("\"{}\"", rec.sha256_hex);
-                rec.ram_bytes = std::move(raw);
-            }
-            if (may_build_local && gzip_eligible(rec.byte_length)) {
-                auto gz = zip::gzip_compress(*rec.ram_bytes, 1);
-                if (gz.size() + 64 < rec.byte_length) {
-                    rec.gzip_bytes = std::make_shared<std::vector<std::uint8_t>>(std::move(gz));
-                }
-            }
+            if (rec.ram_bytes) return;
+            auto raw = std::make_shared<std::vector<std::uint8_t>>(encode_fspk_v4_shard(slices[i]));
+            rec.byte_length = raw->size();
+            rec.sha256 = crypto::Sha256::hash(*raw);
+            rec.sha256_hex = to_lower_hex(rec.sha256);
+            rec.quoted_etag = std::format("\"{}\"", rec.sha256_hex);
+            rec.ram_bytes = std::move(raw);
         });
 
         page_metas.reserve(built_pages.size());
@@ -2745,6 +2736,14 @@ void PublicSearchEngine::build_incremental(
         // Local FSPK corpus (shares std::shared_ptr buffers with wide — ZERO deep copy!)
         if (may_build_local &&
             static_cast<std::uint64_t>(running_offset) <= wire::limits::SearchCorpusTotalBytes) {
+            sys::run_heavy_cpu_batch(pages_to_prepare.size(), analysis_workers, [&](std::size_t job) {
+                auto& rec = built_pages[pages_to_prepare[job]];
+                if (!gzip_eligible(rec.byte_length)) return;
+                auto gz = zip::gzip_compress(*rec.ram_bytes, 1);
+                if (gz.size() + 64 < rec.byte_length) {
+                    rec.gzip_bytes = std::make_shared<std::vector<std::uint8_t>>(std::move(gz));
+                }
+            });
             auto& prefix = next->local_prefix_sha;
             prefix.reserve(built_pages.size());
             std::size_t reused_prefix = 0;
@@ -2873,7 +2872,8 @@ void PublicSearchEngine::build_incremental(
             next->wide_manifest_aeds = std::move(mframe);
             next->wide_manifest_digest_hex = to_lower_hex(mdigest);
 
-            if (static_cast<std::size_t>(running_offset) > wide_ram_cap_bytes && running_offset > 0) {
+            const bool spool = static_cast<std::size_t>(running_offset) > wide_ram_cap_bytes && running_offset > 0;
+            if (spool) {
                 // The digest binds the ordered page lengths, offsets and SHA-256
                 // values, not the versioned manifest's generation field.
                 if (prev_impl && prev_impl->wide_spool_fd &&
@@ -2888,8 +2888,11 @@ void PublicSearchEngine::build_incremental(
                     }
                     next->wide_spool_fd = std::make_shared<const sys::FileFd>(std::move(fd));
                 }
-                for (auto& pg : built_pages) pg.ram_bytes.reset();
                 next->stats.wide_spooled_to_disk = true;
+            }
+            for (auto& pg : built_pages) {
+                if (spool) pg.ram_bytes.reset();
+                pg.gzip_bytes.reset();
             }
             next->wide_pages = std::move(built_pages);
         }
