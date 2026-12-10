@@ -1,12 +1,12 @@
 import { ApiError } from '../../contracts/aeds.ts'
 import { readAdminCommentQueue, type AdminCommentCursor, type AdminCommentQueue } from '../../contracts/admin-identity.ts'
 import {
-  claimComment, decideComment, releaseCommentClaim, renewCommentClaim, validModerationReason,
+  claimComment, decideComment, releaseCommentClaim, validModerationReason,
   type AdminModerationClaim, type AdminModerationDecision,
 } from '../../contracts/admin-moderation.ts'
 import {
   claimModerationBatch, proveAndDecideModerationBatch, readModerationBatchConflicts,
-  type AdminModerationBatchDecision, type AdminModerationBatchReceipt,
+  type AdminModerationBatchDecision,
 } from '../../contracts/admin-moderation-batch.ts'
 import { proveAdminModerationDecision } from '../../contracts/admin-step-up.ts'
 import {
@@ -16,8 +16,8 @@ import {
 import { WireLimits } from '../../contracts/wire.generated.ts'
 import type { MessageKey } from '../siteLocale.ts'
 import {
-  AdminOperationChannel, AdminSessionScope, MAX_TIMEOUT_MS, systemAdminClock,
-  type AdminClock, type AdminOperationContext, type TimerHandle,
+  AdminOperationChannel, AdminSessionScope,
+  type AdminOperationContext,
 } from './adminOperationCoordinator.ts'
 
 export type ModerationConflictMessage = Readonly<{ key: MessageKey; conflicts: readonly AdminCommentCursor[] }>
@@ -25,50 +25,59 @@ export type ModerationDisplayMessage =
   | MessageKey | Readonly<{ key: MessageKey; params: Readonly<Record<string, string | number>> }> | ModerationConflictMessage
 
 export const defaultAdminModerationTransport = {
-  readAdminCommentQueue, claimComment, renewCommentClaim, releaseCommentClaim, proveAdminModerationDecision,
+  readAdminCommentQueue, claimComment, releaseCommentClaim, proveAdminModerationDecision,
   decideComment, claimModerationBatch, proveAndDecideModerationBatch, readModerationTimeline, readCommentRevisions,
 }
 export type AdminModerationTransport = typeof defaultAdminModerationTransport
 export interface AdminModerationHooks {
   onSessionLost?: (error: ApiError) => void
-  onBatchClaimed?: (isActive: () => boolean) => void | Promise<void>
 }
 export interface AdminModerationControllerOptions {
-  transport?: AdminModerationTransport; clock?: AdminClock; hooks?: AdminModerationHooks
+  transport?: AdminModerationTransport; hooks?: AdminModerationHooks
 }
 export type AdminModerationState = Readonly<{
-  queue: AdminCommentQueue | null; claim: AdminModerationClaim | null; batchClaims: readonly AdminModerationClaim[] | null
-  selected: ReadonlySet<string>; reason: string; batchReason: string; busy: boolean
-  failure: ModerationDisplayMessage | ''; notice: ModerationDisplayMessage | ''
-  historyArticle: string; historyComment: string; historyDialogOpen: boolean; historyLoading: boolean
-  historyError: MessageKey | ''; history: ModerationTimeline | null; revisions: CommentRevisionPage | null
+  queue: AdminCommentQueue | null
+  selected: ReadonlySet<string>
+  activeKey: string | null
+  activeDecision: 1 | 2 | null
+  busy: boolean
+  failure: ModerationDisplayMessage | ''
+  notice: ModerationDisplayMessage | ''
+  historyArticle: string
+  historyComment: string
+  historyDialogOpen: boolean
+  historyLoading: boolean
+  historyError: MessageKey | ''
+  history: ModerationTimeline | null
+  revisions: CommentRevisionPage | null
 }>
 
 export function moderationCoordinate(row: AdminCommentCursor): string { return `${row.articleId}/${row.commentId}` }
 function repeatableConflict(error: unknown): boolean { return error instanceof ApiError && (error.status === 404 || error.status === 409) }
+function isPasskeyAbort(error: unknown): boolean {
+  return error instanceof DOMException && (error.name === 'AbortError' || error.name === 'NotAllowedError')
+}
 function batchConflict(error: unknown, targets: readonly AdminCommentCursor[]): ModerationConflictMessage | null {
   const conflicts = readModerationBatchConflicts(error, targets)
   return conflicts ? { key: 'admin.moderation.m63', conflicts } : null
 }
 
-/**
- * Explicit state & lease controller for AdminModerationControls.
- * Owns single/batch moderation claims, batch selection, expiry timers,
- * conflict resolution, history loading, cancellation, and idempotent disposal.
- */
-type ClaimExpiry = { generation: number; timer?: TimerHandle }
 type ModerationData = Omit<AdminModerationState, 'busy' | 'historyLoading'>
 type WritableModerationData = { -readonly [K in keyof ModerationData]: ModerationData[K] }
 
 const emptyModerationData = (): WritableModerationData => ({
-  queue: null, claim: null, batchClaims: null, selected: new Set(), reason: '', batchReason: '',
+  queue: null, selected: new Set(), activeKey: null, activeDecision: null,
   failure: '', notice: '', historyArticle: '', historyComment: '', historyDialogOpen: false,
   historyError: '', history: null, revisions: null,
 })
 
+/**
+ * Streamlined state controller for AdminModerationControls.
+ * Automates short-lived claim locks around Passkey Step-Up and decision submission,
+ * automatically releasing locks on cancellation/failure and updating the queue in place.
+ */
 export class AdminModerationController {
   private readonly transport: AdminModerationTransport
-  private readonly clock: AdminClock
   private readonly hooks: AdminModerationHooks
   private readonly scope: AdminSessionScope
   private readonly mainChannel: AdminOperationChannel
@@ -77,13 +86,10 @@ export class AdminModerationController {
 
   private s: WritableModerationData = emptyModerationData()
   private cursor: AdminCommentCursor | null = null
-  private readonly claimExpiry: ClaimExpiry = { generation: 0 }
-  private readonly batchTimerSlot: ClaimExpiry = { generation: 0 }
   private _snapshot: AdminModerationState
 
   constructor(options: AdminModerationControllerOptions = {}) {
     this.transport = options.transport ?? defaultAdminModerationTransport
-    this.clock = options.clock ?? systemAdminClock
     this.hooks = options.hooks ?? {}
     this.scope = new AdminSessionScope({
       onReset: () => {
@@ -98,20 +104,18 @@ export class AdminModerationController {
 
   get state(): AdminModerationState { return this._snapshot }
   get disposed(): boolean { return this.scope.disposed }
-  get trimmedReason(): string { return this.s.reason.trim() }
-  get reasonValid(): boolean { return validModerationReason(this.trimmedReason) }
-  get trimmedBatchReason(): string { return this.s.batchReason.trim() }
-  get batchReasonValid(): boolean { return validModerationReason(this.trimmedBatchReason) }
-  get batchExpiry(): number | null {
-    return this.s.batchClaims?.length ? Math.min(...this.s.batchClaims.map(row => Number(row.expiresAt))) : null
-  }
   get selectedTargets() {
     return this.s.queue?.comments.filter(row => this.s.selected.has(moderationCoordinate(row))) ?? []
   }
-  get visibleComments() { return this.s.batchClaims ? this.selectedTargets : this.s.queue?.comments ?? [] }
-  get batchAvailable(): boolean {
-    return this.s.queue?.batchEnabled === true &&
-      this.s.queue.comments.length >= WireLimits.AdminModerationBatchMinimum && !this.s.claim
+  get selectableLimit(): number {
+    return Math.min(this.s.queue?.comments.length ?? 0, WireLimits.AdminModerationBatchCount)
+  }
+  get allSelectableSelected(): boolean {
+    const limit = this.selectableLimit
+    return limit > 0 && this.s.selected.size >= limit
+  }
+  get batchSelectionEnabled(): boolean {
+    return this.s.queue?.batchEnabled === true && this.s.queue.comments.length > 0
   }
   get canReadHistory(): boolean {
     return !this.historyChannel.pending && validModerationCoordinates(this.s.historyArticle, this.s.historyComment)
@@ -122,9 +126,6 @@ export class AdminModerationController {
     this.listeners.add(listener)
     return () => this.listeners.delete(listener)
   }
-  isClaimed(row: AdminCommentCursor): boolean {
-    return this.s.claim?.articleId === row.articleId && this.s.claim.commentId === row.commentId
-  }
 
   bindSession(signal: AbortSignal, options: Readonly<{ autoLoad?: boolean }> = {}): void {
     const { active } = this.scope.bindSession(signal)
@@ -134,11 +135,6 @@ export class AdminModerationController {
   cancel(): void { this.scope.cancelOperations() }
   dispose(): void { this.scope.dispose() }
 
-  private setField<K extends 'reason' | 'batchReason' | 'historyDialogOpen'>(key: K, value: WritableModerationData[K]): void {
-    if (this.s[key] === value) return
-    this.s[key] = value
-    this.emitChange()
-  }
   private setHistoryKey(key: 'historyArticle' | 'historyComment', value: string): void {
     if (this.s[key] === value) return
     this.s[key] = value
@@ -147,24 +143,160 @@ export class AdminModerationController {
     this.emitChange()
   }
 
-  setReason(value: string): void { this.setField('reason', value) }
-  setBatchReason(value: string): void { this.setField('batchReason', value) }
   setHistoryArticle(value: string): void { this.setHistoryKey('historyArticle', value) }
   setHistoryComment(value: string): void { this.setHistoryKey('historyComment', value) }
-  setHistoryDialogOpen(open: boolean): void { this.setField('historyDialogOpen', open) }
+  setHistoryDialogOpen(open: boolean): void {
+    if (this.s.historyDialogOpen === open) return
+    this.s.historyDialogOpen = open
+    this.emitChange()
+  }
 
   load(after: AdminCommentCursor | null = null): Promise<boolean> | undefined {
-    if (this.s.claim || this.s.batchClaims) return undefined
     return this.runMain(async ctx => {
-      this.clearBatchInternal()
-      this.s.queue = null
-      this.emitChange()
+      this.s.selected = new Set()
+      if (!this.s.queue || after !== null) {
+        this.s.queue = null
+        this.emitChange()
+      }
       const response = await this.transport.readAdminCommentQueue(after, ctx.signal)
       if (!ctx.isCurrent()) return
       this.cursor = after
       this.s.queue = response
       this.emitChange()
     }, () => 'admin.moderation.m12')
+  }
+
+  select(row: AdminCommentCursor, checked: boolean): void {
+    if (!this.batchSelectionEnabled || this.mainChannel.pending || !this.scope.active) return
+    const key = moderationCoordinate(row)
+    const next = new Set(this.s.selected)
+    if (!checked) next.delete(key)
+    else if (next.size < WireLimits.AdminModerationBatchCount) next.add(key)
+    this.s.selected = next
+    this.emitChange()
+  }
+
+  toggleSelectAll(): void {
+    if (!this.batchSelectionEnabled || this.mainChannel.pending || !this.scope.active || !this.s.queue) return
+    if (this.allSelectableSelected) {
+      this.s.selected = new Set()
+    } else {
+      const next = new Set<string>()
+      for (const row of this.s.queue.comments.slice(0, WireLimits.AdminModerationBatchCount)) {
+        next.add(moderationCoordinate(row))
+      }
+      this.s.selected = next
+    }
+    this.emitChange()
+  }
+
+  clearSelection(): void {
+    if (this.s.selected.size === 0 || this.mainChannel.pending) return
+    this.s.selected = new Set()
+    this.emitChange()
+  }
+
+  reviewOne(target: AdminCommentCursor, decision: 1 | 2, rawReason: string, activeKeyOverride?: string): Promise<boolean> | undefined {
+    const reason = rawReason.trim()
+    if (!validModerationReason(reason) || this.mainChannel.pending) return undefined
+    const key = activeKeyOverride ?? moderationCoordinate(target)
+    return this.runMain(async ctx => {
+      this.s.activeKey = key
+      this.s.activeDecision = decision
+      this.emitChange()
+
+      let receipt: AdminModerationClaim | null = null
+      let decided = false
+      try {
+        receipt = await this.transport.claimComment(target, ctx.signal)
+        if (!ctx.isCurrent()) return
+        const { expiresAt: _, ...rest } = receipt
+        const command: AdminModerationDecision = { ...rest, expectedStatus: 0, decision, reason }
+        const proof = await this.transport.proveAdminModerationDecision(command, ctx.signal)
+        if (!ctx.isCurrent()) return
+        await this.transport.decideComment(command, proof, ctx.signal)
+        decided = true
+        if (!ctx.isCurrent()) return
+        this.removeItemsInPlace([target])
+        await this.refreshQueueQuietly(ctx, decision === 1 ? 'admin.moderation.m23' : 'admin.moderation.m24')
+      } catch (error) {
+        if (receipt && !decided) {
+          await this.releaseSingleClaimQuietly(receipt, ctx)
+        }
+        if (repeatableConflict(error) && ctx.isCurrent()) {
+          await this.refreshQueueQuietly(ctx)
+        }
+        throw error
+      } finally {
+        this.s.activeKey = null
+        this.s.activeDecision = null
+        this.emitChange()
+      }
+    }, error => {
+      if (isPasskeyAbort(error)) return 'admin.passkeyCanceled'
+      if (repeatableConflict(error)) return 'admin.moderation.m17'
+      return this.s.notice ? 'admin.moderation.m25' : 'admin.moderation.m26'
+    })
+  }
+
+  reviewSelected(decision: 1 | 2, rawReason: string): Promise<boolean> | undefined {
+    const targets = this.selectedTargets
+    const reason = rawReason.trim()
+    if (targets.length === 0 || !validModerationReason(reason) || this.mainChannel.pending) return undefined
+    if (targets.length === 1) {
+      return this.reviewOne(targets[0]!, decision, reason, 'batch')
+    }
+
+    return this.runMain(async ctx => {
+      this.s.activeKey = 'batch'
+      this.s.activeDecision = decision
+      this.emitChange()
+
+      let receipts: readonly AdminModerationClaim[] | null = null
+      let decided = false
+      try {
+        receipts = await this.transport.claimModerationBatch(targets, ctx.signal)
+        if (!ctx.isCurrent()) return
+        const rows = receipts.map(({ expiresAt: _, ...receipt }) => ({ ...receipt, expectedStatus: 0 as const }))
+        const command: AdminModerationBatchDecision = { decision, reason, rows }
+        const result = await this.transport.proveAndDecideModerationBatch(command, ctx.signal)
+        decided = true
+        if (!ctx.isCurrent()) return
+        this.removeItemsInPlace(targets)
+        await this.refreshQueueQuietly(ctx, {
+          key: decision === 1 ? 'admin.moderation.m65' : 'admin.moderation.m66',
+          params: { count: result.count },
+        })
+      } catch (error) {
+        let allReleased = true
+        if (receipts && !decided) {
+          allReleased = await this.releaseBatchClaims(receipts, ctx)
+        }
+        if (ctx.isCurrent()) {
+          const conflict = batchConflict(error, targets)
+          if (conflict) {
+            await this.refreshQueueQuietly(ctx)
+            this.s.failure = allReleased ? conflict : { ...conflict, key: 'admin.moderation.m64' }
+            this.emitChange()
+            return
+          }
+          if (repeatableConflict(error)) {
+            await this.refreshQueueQuietly(ctx)
+          }
+        }
+        throw error
+      } finally {
+        this.s.activeKey = null
+        this.s.activeDecision = null
+        this.emitChange()
+      }
+    }, error => {
+      if (isPasskeyAbort(error)) return 'admin.passkeyCanceled'
+      const conflict = batchConflict(error, targets)
+      if (conflict) return conflict
+      if (repeatableConflict(error)) return 'admin.moderation.m17'
+      return this.s.notice ? 'admin.moderation.m25' : 'admin.moderation.m31'
+    })
   }
 
   async openCommentHistory(row: AdminCommentCursor): Promise<void> {
@@ -237,130 +369,73 @@ export class AdminModerationController {
     })
   }
 
-  claimForReview(target: AdminCommentCursor): Promise<boolean> | undefined {
-    if (this.s.claim || this.s.batchClaims || this.s.selected.size > 0) return undefined
-    return this.runMain(async ctx => {
-      const receipt = await this.transport.claimComment(target, ctx.signal)
-      if (!ctx.isCurrent()) return
-      this.setClaimInternal(receipt)
-      this.emitChange()
-    }, error => repeatableConflict(error) ? 'admin.moderation.m17' : 'admin.moderation.m18')
-  }
-
-  renew(): Promise<boolean> | undefined {
-    const receipt = this.s.claim
-    if (!receipt) return undefined
-    const preservedReason = this.s.reason
-    return this.runMain(async ctx => {
-      const renewed = await this.transport.renewCommentClaim(receipt, ctx.signal)
-      if (!ctx.isCurrent()) return
-      this.s.failure = ''
-      this.setClaimInternal(renewed, { preserveReason: true })
-      if (this.s.claim === renewed) this.s.reason = preservedReason
-      this.emitChange()
-    }, error => this.claimFailure(error, 'admin.moderation.m19'))
-  }
-
-  release(): Promise<boolean> | undefined {
-    const receipt = this.s.claim
-    if (!receipt) return undefined
-    return this.runMain(async ctx => {
-      await this.transport.releaseCommentClaim(receipt, ctx.signal)
-      if (!ctx.isCurrent()) return
-      this.s.failure = ''
-      this.setClaimInternal(null)
-      this.s.notice = 'admin.moderation.m20'
-      this.emitChange()
-    }, error => this.claimFailure(error, 'admin.moderation.m21'))
-  }
-
-  decide(decision: 1 | 2): Promise<boolean> | undefined {
-    const receipt = this.s.claim
-    if (!receipt || !this.reasonValid) return undefined
-    const { expiresAt: _, ...rest } = receipt
-    const command: AdminModerationDecision = { ...rest, expectedStatus: 0, decision, reason: this.trimmedReason }
-    return this.runMain(async ctx => {
-      const proof = await this.transport.proveAdminModerationDecision(command, ctx.signal)
-      if (!ctx.isCurrent() || this.s.claim !== receipt) return
-      await this.transport.decideComment(command, proof, ctx.signal)
-      if (!ctx.isCurrent()) return
-      this.setClaimInternal(null)
-      await this.reloadQueueAfterDecision(ctx, decision === 1 ? 'admin.moderation.m23' : 'admin.moderation.m24')
-    }, error => this.claimFailure(error, this.s.notice ? 'admin.moderation.m25' : 'admin.moderation.m26'))
-  }
-
-  select(row: AdminCommentCursor, checked: boolean): void {
-    if (!this.batchAvailable || this.s.batchClaims || this.mainChannel.pending || !this.scope.active) return
-    const key = moderationCoordinate(row), next = new Set(this.s.selected)
-    if (!checked) next.delete(key)
-    else if (next.size < WireLimits.AdminModerationBatchCount) next.add(key)
-    this.s.selected = next
+  private removeItemsInPlace(targets: readonly AdminCommentCursor[]): void {
+    const removed = new Set(targets.map(moderationCoordinate))
+    if (this.s.queue) {
+      this.s.queue = {
+        ...this.s.queue,
+        comments: this.s.queue.comments.filter(row => !removed.has(moderationCoordinate(row))),
+      }
+    }
+    const nextSelected = new Set(this.s.selected)
+    for (const key of removed) nextSelected.delete(key)
+    this.s.selected = nextSelected
     this.emitChange()
   }
 
-  startBatch(): Promise<boolean> | undefined {
-    const targets = this.selectedTargets
-    if (!this.batchAvailable || this.s.batchClaims || targets.length < WireLimits.AdminModerationBatchMinimum) return undefined
-    return this.runMain(async ctx => {
-      const receipts = await this.transport.claimModerationBatch(targets, ctx.signal)
+  private async refreshQueueQuietly(ctx: AdminOperationContext, notice?: ModerationDisplayMessage): Promise<void> {
+    if (notice) {
+      this.s.notice = notice
+      this.emitChange()
+    }
+    try {
+      const updated = await this.transport.readAdminCommentQueue(this.cursor, ctx.signal)
       if (!ctx.isCurrent()) return
-      this.s.batchClaims = receipts
-      this.scheduleBatchExpiry(receipts)
-      this.emitChange()
-      if (this.s.batchClaims === receipts && this.hooks.onBatchClaimed) {
-        await this.hooks.onBatchClaimed(() => ctx.isCurrent() && this.s.batchClaims === receipts)
+      // If a later cursor page became empty after approving its last item, fall back to page 1.
+      if (updated.comments.length === 0 && this.cursor !== null) {
+        const firstPage = await this.transport.readAdminCommentQueue(null, ctx.signal)
+        if (!ctx.isCurrent()) return
+        this.cursor = null
+        this.s.queue = firstPage
+      } else {
+        this.s.queue = updated
       }
-    }, error => batchConflict(error, targets) ?? 'admin.moderation.m28')
-  }
-
-  cancelBatch(): Promise<boolean> | undefined {
-    const receipts = this.s.batchClaims
-    if (!receipts) return undefined
-    return this.runMain(async ctx => {
-      this.clearBatchInternal()
-      this.emitChange()
-      const released = await this.releaseBatchClaims(receipts, ctx)
-      if (!ctx.isCurrent()) return
-      if (released) this.s.notice = 'admin.moderation.m29'
-      else this.s.failure = 'admin.moderation.m30'
-      this.emitChange()
-    }, () => 'admin.moderation.m30')
-  }
-
-  decideBatch(decision: 1 | 2): Promise<boolean> | undefined {
-    const receipts = this.s.batchClaims
-    if (!receipts || !this.batchReasonValid) return undefined
-    const rows = receipts.map(({ expiresAt: _, ...receipt }) => ({ ...receipt, expectedStatus: 0 as const }))
-    const command: AdminModerationBatchDecision = { decision, reason: this.trimmedBatchReason, rows }
-    return this.runMain(async ctx => {
-      try {
-        const receipt = await this.transport.proveAndDecideModerationBatch(command, ctx.signal)
-        if (!ctx.isCurrent()) return
-        this.clearBatchInternal()
-        this.s.failure = ''
-        await this.reloadQueueAfterDecision(ctx, { key: decision === 1 ? 'admin.moderation.m65' : 'admin.moderation.m66', params: { count: receipt.count } })
-      } catch (error) {
-        if (!ctx.isCurrent()) return
-        const conflict = batchConflict(error, rows)
-        if (!conflict) throw error
-        this.clearBatchInternal()
-        this.emitChange()
-        const released = await this.releaseBatchClaims(receipts, ctx)
-        if (!ctx.isCurrent()) return
-        this.s.failure = released ? conflict : { ...conflict, key: 'admin.moderation.m64' }
-        this.emitChange()
+      const present = new Set(this.s.queue.comments.map(moderationCoordinate))
+      const kept = new Set<string>()
+      for (const key of this.s.selected) {
+        if (present.has(key)) kept.add(key)
       }
-    }, () => this.s.notice ? 'admin.moderation.m25' : 'admin.moderation.m31')
+      this.s.selected = kept
+      this.emitChange()
+    } catch (error) {
+      if (error instanceof ApiError && (error.status === 401 || error.status === 403)) throw error
+      if (notice) throw error
+    }
   }
 
-  private async reloadQueueAfterDecision(ctx: AdminOperationContext, notice: ModerationDisplayMessage): Promise<void> {
-    this.s.queue = null
-    this.s.notice = notice
-    this.emitChange()
-    const updated = await this.transport.readAdminCommentQueue(this.cursor, ctx.signal)
+  private async releaseSingleClaimQuietly(receipt: AdminModerationClaim, ctx: AdminOperationContext): Promise<void> {
     if (!ctx.isCurrent()) return
-    this.s.queue = updated
-    this.emitChange()
+    try {
+      await this.transport.releaseCommentClaim(receipt, ctx.signal)
+    } catch (error) {
+      if (error instanceof ApiError && (error.status === 401 || error.status === 403)) throw error
+    }
+  }
+
+  private async releaseBatchClaims(receipts: readonly AdminModerationClaim[], ctx: AdminOperationContext): Promise<boolean> {
+    if (!ctx.isCurrent()) return false
+    const outcomes = await Promise.allSettled(
+      receipts.map(receipt => this.transport.releaseCommentClaim(receipt, ctx.signal)),
+    )
+    if (!ctx.isCurrent()) return false
+    let released = true
+    for (const outcome of outcomes) {
+      if (outcome.status === 'fulfilled') continue
+      const error = outcome.reason
+      if (error instanceof ApiError && (error.status === 401 || error.status === 403)) throw error
+      if (!repeatableConflict(error)) released = false
+    }
+    return released
   }
 
   private runMain(
@@ -389,81 +464,6 @@ export class AdminModerationController {
     })
   }
 
-  private claimFailure(error: unknown, fallback: ModerationDisplayMessage): ModerationDisplayMessage {
-    if (!repeatableConflict(error)) return fallback
-    this.setClaimInternal(null)
-    return 'admin.moderation.m22'
-  }
-
-  private async releaseBatchClaims(receipts: readonly AdminModerationClaim[], ctx: AdminOperationContext): Promise<boolean> {
-    if (!ctx.isCurrent()) return false
-    const outcomes = await Promise.allSettled(
-      receipts.map(receipt => this.transport.releaseCommentClaim(receipt, ctx.signal)),
-    )
-    if (!ctx.isCurrent()) return false
-    let released = true
-    for (const outcome of outcomes) {
-      if (outcome.status === 'fulfilled') continue
-      const error = outcome.reason
-      if (error instanceof ApiError && (error.status === 401 || error.status === 403)) throw error
-      if (!repeatableConflict(error)) released = false
-    }
-    return released
-  }
-
-  private clearExpiry(slot: ClaimExpiry): void {
-    slot.generation++
-    if (slot.timer !== undefined) {
-      this.clock.clearTimeout(slot.timer)
-      slot.timer = undefined
-    }
-  }
-
-  private scheduleExpiry(slot: ClaimExpiry, until: number, current: () => boolean, expired: () => void): void {
-    const expectedEpoch = this.scope.sessionEpoch
-    const generation = slot.generation
-    const expire = () => {
-      if (generation !== slot.generation || !this.scope.isSessionCurrent(expectedEpoch) || !current()) return
-      const remaining = until - this.clock.now()
-      if (remaining > 0) {
-        slot.timer = this.clock.setTimeout(() => {
-          slot.timer = undefined
-          expire()
-        }, Math.min(remaining, MAX_TIMEOUT_MS))
-      } else expired()
-    }
-    expire()
-  }
-
-  private setClaimInternal(next: AdminModerationClaim | null, options: Readonly<{ preserveReason?: boolean }> = {}): void {
-    this.clearExpiry(this.claimExpiry)
-    if (!options.preserveReason && (!next || !this.isClaimed(next))) this.s.reason = ''
-    this.s.claim = next
-    if (!next) return
-    this.scheduleExpiry(this.claimExpiry, Number(next.expiresAt), () => this.s.claim === next, () => {
-      this.setClaimInternal(null)
-      this.s.failure = 'admin.moderation.m10'
-      this.emitChange()
-    })
-  }
-
-  private scheduleBatchExpiry(receipts: readonly AdminModerationClaim[]): void {
-    this.clearExpiry(this.batchTimerSlot)
-    if (receipts.length === 0) return
-    this.scheduleExpiry(this.batchTimerSlot, Math.min(...receipts.map(row => Number(row.expiresAt))), () => this.s.batchClaims === receipts, () => {
-      this.clearBatchInternal()
-      this.s.failure = 'admin.moderation.m27'
-      this.emitChange()
-    })
-  }
-
-  private clearBatchInternal(): void {
-    this.clearExpiry(this.batchTimerSlot)
-    this.s.batchClaims = null
-    this.s.selected = new Set()
-    this.s.batchReason = ''
-  }
-
   private clearHistoryInternal(): void {
     this.s.history = null
     this.s.revisions = null
@@ -471,8 +471,6 @@ export class AdminModerationController {
   }
 
   private clearReviewInternal(): void {
-    this.clearExpiry(this.claimExpiry)
-    this.clearExpiry(this.batchTimerSlot)
     this.cursor = null
     this.s = emptyModerationData()
   }
