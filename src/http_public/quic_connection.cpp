@@ -339,9 +339,6 @@ bool QuicConnection::on_datagram_inplace(std::span<std::uint8_t> work, std::int6
         } else if (hdr.type == PacketType::Handshake) {
             if (hdr.version != QuicVersion1) continue;
             space = SpaceHandshake;
-            if (cfg_.role == QuicRole::Server) {
-                peer_address_validated_ = true; // Authenticated Handshake from client validates peer address
-            }
         } else {
             space = SpaceApp;
         }
@@ -412,6 +409,8 @@ bool QuicConnection::on_datagram_inplace(std::span<std::uint8_t> work, std::int6
         }
 
         if (cfg_.role == QuicRole::Server && space == SpaceHandshake) {
+            // Validate the address after authenticating and processing a new Handshake packet.
+            peer_address_validated_ = true;
             // RFC 9001 §§4.9.1–4.9.2: retire each space at its receive-side transition.
             discard_space(SpaceInitial);
             if (handshake_confirmed_) {
@@ -663,7 +662,6 @@ bool QuicConnection::on_crypto_frame(PnSpace space, std::uint64_t offset, std::s
         if (tout.handshake_complete) {
             state_ = QuicState::Established;
             handshake_confirmed_ = true;
-            peer_address_validated_ = true;
             send_handshake_done_ = true;
             send_new_cid_ = true;
         }

@@ -219,6 +219,27 @@ void test_http3_integrated_pipeline() {
               "Live UDP HTTP/3 echoes 256 KiB binary POST bit-exact");
         check(cli.response(s_425)->status == 425,
               "RFC 8470 Early-Data: 1 on POST returns 425 Too Early over live HTTP/3");
+
+        const auto original_port = sys::socket_local_port(cfd);
+        const auto original_connections = server.stats().h3_connections_total;
+        FdGuard rebound{sys::create_nonblocking_udp_client(false)};
+        check(rebound.fd >= 0, "Create a second UDP socket for the established HTTP/3 connection");
+        cfd = rebound.fd;
+        const auto s_rebound = cli.send_request("GET", auth, "/hello?who=rebound").value();
+        for (int tries = 0; tries < 80; ++tries) {
+            const auto* reply = cli.response(s_rebound);
+            if (reply && reply->complete) break;
+            pump_udp(10);
+        }
+        const auto rebound_port = sys::socket_local_port(cfd);
+        check(original_port != 0 && rebound_port != 0 && rebound_port != original_port,
+              "The HTTP/3 client uses a distinct UDP source port");
+        const auto* r_rebound = cli.response(s_rebound);
+        check(r_rebound && r_rebound->complete && r_rebound->status == 200 &&
+              std::string_view(reinterpret_cast<const char*>(r_rebound->body.data()), r_rebound->body.size()) ==
+                  "h3-ok:rebound:https" &&
+              server.stats().h3_connections_total == original_connections,
+              "Authenticated HTTP/3 traffic reaches the new port over the same QUIC connection");
     }
 
     const auto st = server.stats();
