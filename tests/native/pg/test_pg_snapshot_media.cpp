@@ -964,9 +964,9 @@ void test_pg_cold_artifact_format_parity() {
     require(frame.size() >= 256 * 1024 && cold_large && cold_large->detail_aeds == frame,
             "Large ArticleDetail has the same raw frame on prewarm and cold paths");
     const auto level1 = zip::gzip_compress(frame, 1);
-    const auto level3 = zip::gzip_compress(frame, 3);
-    require(level3.size() < level1.size(), "The large fixture exercises the smaller prewarm gzip representation");
-    require(warm_large->detail_aeds_gzip == level3 && cold_large->detail_aeds_gzip == level1,
+    const auto adaptive = zip::gzip_compress_adaptive(frame);
+    require(adaptive.size() < level1.size(), "The large fixture exercises the smaller prewarm gzip representation");
+    require(warm_large->detail_aeds_gzip == adaptive && cold_large->detail_aeds_gzip == level1,
             "Only prewarm uses the smaller representation, and cold encoding remains level 1");
     const auto decoded = zip::gzip_decompress(warm_large->detail_aeds_gzip, frame.size());
     require(decoded && *decoded == frame, "Prewarm gzip decodes to the exact raw ArticleDetail");

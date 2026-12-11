@@ -19,6 +19,8 @@ export namespace fsus::zip {
     std::size_t max_output_bytes = 64 * 1024 * 1024);
 
 [[nodiscard]] std::vector<std::uint8_t> gzip_compress(std::span<const std::uint8_t> input, int level = 6);
+// Uses the same LZ77 search and chooses the cheaper Huffman encoding for each bounded block.
+[[nodiscard]] std::vector<std::uint8_t> gzip_compress_adaptive(std::span<const std::uint8_t> input, int level = 1);
 [[nodiscard]] std::optional<std::vector<std::uint8_t>> gzip_decompress(
     std::span<const std::uint8_t> compressed,
     std::size_t max_output_bytes = 64 * 1024 * 1024);

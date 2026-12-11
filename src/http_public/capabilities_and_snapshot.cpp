@@ -262,13 +262,12 @@ constexpr std::size_t kLargeArticleDetailGzipBytes = 256 * 1024;
 }
 
 [[nodiscard]] std::vector<std::uint8_t> precompress_warm_article_detail_gzip(std::span<const std::uint8_t> raw) {
-    auto baseline = maybe_precompress_gzip(raw);
-    if (raw.size() < kLargeArticleDetailGzipBytes || raw.size() > kMaximumPrecompressedBytes) return baseline;
-
-    // A deeper search can enlarge individual frames. Prefer level 1 on equal sizes.
-    auto alternative = maybe_precompress_gzip(raw, 3);
-    if (!alternative.empty() && (baseline.empty() || alternative.size() < baseline.size())) return alternative;
-    return baseline;
+    if (raw.size() < kLargeArticleDetailGzipBytes || raw.size() > kMaximumPrecompressedBytes) {
+        return maybe_precompress_gzip(raw);
+    }
+    auto gzip = zip::gzip_compress_adaptive(raw);
+    if (gzip.size() + 64 < raw.size()) return gzip;
+    return {};
 }
 
 [[nodiscard]] PrecompressedBlob make_precompressed(std::vector<std::uint8_t> raw, int level = 1) {

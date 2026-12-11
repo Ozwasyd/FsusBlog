@@ -264,6 +264,61 @@ void test_fixed_huffman_packing_parity() {
     }
 }
 
+void test_adaptive_huffman_roundtrip() {
+    const auto roundtrip = [](std::span<const std::uint8_t> input) {
+        auto gzip = zip::gzip_compress_adaptive(input);
+        require(gzip.size() >= 19, "Adaptive compression emits a gzip member");
+        const auto decoded = zip::gzip_decompress(gzip, input.size());
+        require(decoded && std::ranges::equal(*decoded, input), "Adaptive gzip preserves every input byte");
+        return gzip;
+    };
+    (void)roundtrip({});
+    const auto tiny = as_bytes("x");
+    check(roundtrip(tiny) == zip::gzip_compress(tiny, 1),
+          "A small fixed block retains the ordinary gzip bytes");
+
+    // Each triple is unique, so this skewed alphabet exercises dynamic coding with no matches.
+    std::vector<std::uint8_t> literals;
+    for (unsigned i = 0; i < 256; ++i) {
+        literals.push_back(0);
+        literals.push_back(static_cast<std::uint8_t>(1 + (i >> 4)));
+        literals.push_back(static_cast<std::uint8_t>(17 + (i & 15)));
+    }
+    const auto literal_gzip = roundtrip(literals);
+    check((literal_gzip[10] & 7u) == 5u, "A literal-only payload uses a final dynamic block");
+
+    // The cyclic motif also has unique triples. Full-length matches use only distance 258.
+    std::vector<std::uint8_t> motif(literals.begin(), literals.begin() + 258);
+    motif.back() = 48;
+    std::vector<std::uint8_t> repeated;
+    for (int i = 0; i < 1100; ++i) {
+        repeated.insert(repeated.end(), motif.begin(), motif.end());
+    }
+    const auto repeated_gzip = roundtrip(repeated);
+    check((repeated_gzip[10] & 7u) == 5u, "A single match distance works in a final dynamic block");
+    check(!zip::gzip_decompress(repeated_gzip, repeated.size() - 1),
+          "Adaptive gzip respects the output limit inside a match");
+
+    auto bad_crc = repeated_gzip;
+    bad_crc[bad_crc.size() - 8] ^= 1u;
+    check(!zip::gzip_decompress(bad_crc, repeated.size()), "Adaptive gzip rejects a corrupt CRC");
+    auto bad_size = repeated_gzip;
+    bad_size.back() ^= 1u;
+    check(!zip::gzip_decompress(bad_size, repeated.size()), "Adaptive gzip rejects a corrupt ISIZE");
+
+    std::mt19937 random(0x18f92531u);
+    std::vector<std::uint8_t> mixed(256 * 1024);
+    for (auto& byte : mixed) byte = static_cast<std::uint8_t>(random());
+    const auto paragraph = as_bytes("中文正文。 The archive preserves every revision. Le dépôt garde les versions.\n\n");
+    for (int i = 0; i < 1000; ++i) {
+        mixed.insert(mixed.end(), paragraph.begin(), paragraph.end());
+    }
+    const auto mixed_gzip = roundtrip(mixed);
+    check((mixed_gzip[10] & 1u) == 0u, "An adaptive member can continue across block boundaries");
+    check(zip::gzip_compress_adaptive(literals) == literal_gzip,
+          "Adaptive compression does not carry the match history between members");
+}
+
 void test_v1_biguint_division() {
     using v1_crypto::BigUint;
     constexpr std::array cases{
@@ -2070,6 +2125,7 @@ void test_phase50_crypto_vm_zip_image() {
 
 const fsus::test::Registrar reg_zip_img_js{"engines", "zip_image_js", fsus::test::Tier::Fast, test_zip_and_image_and_js};
 const fsus::test::Registrar reg_huffman{"engines", "fixed_huffman_parity", fsus::test::Tier::Fast, test_fixed_huffman_packing_parity};
+const fsus::test::Registrar reg_adaptive_huffman{"engines", "adaptive_huffman_roundtrip", fsus::test::Tier::Fast, test_adaptive_huffman_roundtrip};
 const fsus::test::Registrar reg_v1_biguint{"engines", "v1_biguint_division", fsus::test::Tier::Fast, test_v1_biguint_division};
 const fsus::test::Registrar reg_v1_stack{"engines", "v1_crypto_redis_js_lua", fsus::test::Tier::Fast, test_v1_crypto_redis_js_lua};
 const fsus::test::Registrar reg_redis_pool{"engines", "redis_lockfree_pool_and_pipeline", fsus::test::Tier::Fast, test_redis_lockfree_pool_and_pipeline};
