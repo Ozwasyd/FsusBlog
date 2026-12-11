@@ -561,20 +561,25 @@ constexpr auto TraceIdHexCodes = [] {
     return packed;
 }();
 
-constexpr auto TraceIdNamePrefix = [] {
-    constexpr auto length = huffman_size(TraceIdHeaderName);
-    static_assert(length < TraceIdHeaderName.size() && length < 127);
+template <const std::string_view& Name>
+consteval auto make_literal_name_prefix() {
+    constexpr auto length = huffman_size(Name);
+    static_assert(Name.size() >= 6 && length < Name.size() && length < 127);
     std::array<std::uint8_t, 2 + length> prefix{};
     prefix[0] = 0; // Literal field without indexing and with a literal name.
     prefix[1] = static_cast<std::uint8_t>(0x80u | length);
     HuffmanWriter writer{prefix.data() + 2};
-    for (unsigned char c : TraceIdHeaderName) {
+    for (unsigned char c : Name) {
         const auto [code, width] = HuffmanCodes[c];
         writer.append(code, width);
     }
     writer.finish();
     return prefix;
-}();
+}
+
+constexpr auto TraceIdNamePrefix = make_literal_name_prefix<TraceIdHeaderName>();
+constexpr std::string_view SearchIndexGenerationHeaderName = "x-fsus-search-index-generation";
+constexpr auto SearchIndexGenerationNamePrefix = make_literal_name_prefix<SearchIndexGenerationHeaderName>();
 
 void emit_value(std::vector<std::uint8_t>& out, std::string_view value, bool allow_huffman = true) {
     if (allow_huffman && value.size() >= 6) {
@@ -844,6 +849,18 @@ bool ResponseEncoder::append_trace_id(std::string_view trace_id) {
     field[prefix_size] = static_cast<std::uint8_t>(0x80u | length);
     out_.insert(out_.end(), field.data(), cursor);
     remaining_ -= cost;
+    ++fields_;
+    return true;
+}
+
+bool ResponseEncoder::append_search_index_generation(std::string_view value) {
+    constexpr std::size_t name_cost = 32 + SearchIndexGenerationHeaderName.size();
+    if (!started_ || fields_ >= MaxFields || remaining_ < name_cost ||
+        value.size() > remaining_ - name_cost || !valid_response_value(value)) return false;
+
+    out_.insert(out_.end(), SearchIndexGenerationNamePrefix.begin(), SearchIndexGenerationNamePrefix.end());
+    emit_value(out_, value);
+    remaining_ -= name_cost + value.size();
     ++fields_;
     return true;
 }

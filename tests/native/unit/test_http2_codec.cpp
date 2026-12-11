@@ -308,6 +308,51 @@ void test_http2_request_and_response_fields() {
               "A rejected canonical trace ID leaves room for a shorter generic trace ID");
     }
 
+    {
+        constexpr std::string_view name = "x-fsus-search-index-generation";
+        constexpr std::string_view generation = "1770000000123456";
+        std::vector<std::uint8_t> expected;
+        ResponseEncoder generic(expected);
+        const auto begin = [&] {
+            require(encoder.begin(200) && generic.begin(200), "Begin search generation encoder comparison");
+        };
+        const auto identical = [&] {
+            return block == expected && encoder.header_list_bytes() == generic.header_list_bytes();
+        };
+        const auto append_generation = [&](std::string_view value) {
+            return encoder.append_search_index_generation(value) && generic.append_known_lower(name, value) && identical();
+        };
+        const auto reject_generation = [&](std::string_view value) {
+            return !encoder.append_search_index_generation(value) && !generic.append_known_lower(name, value) && identical();
+        };
+        const std::string long_generation(128, '!'); // Raw HPACK value length needs a continuation byte.
+        for (const auto value : std::array<std::string_view, 5>{generation, "7", "", "refresh\t\xc2\xa0", long_generation}) {
+            begin();
+            check(append_generation(value) && decoder.decode(block, decoded) == DecodeStatus::Ok && decoded.size() == 2 &&
+                  decoded[1].name == name && decoded[1].value == value,
+                  "Search generation encoder matches generic HPACK bytes and round-trips the value");
+        }
+
+        begin();
+        for (std::size_t used = 1; used + 1 < MaxFields; ++used) {
+            require(encoder.append_known_lower("x-fill", "") && generic.append_known_lower("x-fill", ""),
+                    "Leave one HPACK field for search generation");
+        }
+        check(reject_generation(" leading") && reject_generation("generation\x7f") &&
+              append_generation(generation) && reject_generation("7"),
+              "Invalid search generation values preserve the final field available to a legal value");
+
+        begin();
+        constexpr std::string_view filler_name = "x-fill";
+        constexpr std::size_t final_cost = 32 + name.size() + 1;
+        const auto filler_length = MaxHeaderListBytes - encoder.header_list_bytes() - 32 - filler_name.size() - final_cost;
+        const std::string padding(filler_length, 'x');
+        require(encoder.append_known_lower(filler_name, padding) && generic.append_known_lower(filler_name, padding),
+                "Leave exactly one digit's header-list budget for search generation");
+        check(reject_generation(generation) && append_generation("7") && encoder.header_list_bytes() == MaxHeaderListBytes,
+              "A longer search generation rejected by the byte cap leaves an exact-fit value writable");
+    }
+
     http::Request req;
     std::optional<std::size_t> length;
     auto ordinary = [] {
@@ -468,13 +513,16 @@ void test_http2_protocol_hardening() {
         Connection conn;
         out.clear();
         const auto get_hdr = from_hex("828684410f7777772e6578616d706c652e636f6d").value();
-        const Connection::Dispatch disp = [](std::uint32_t id, http::Request& r) {
+        constexpr std::string_view generation_name = "x-fsus-search-index-generation";
+        constexpr std::string_view generation_value = "1770000000123456";
+        const Connection::Dispatch disp = [generation_value](std::uint32_t id, http::Request& r) {
             r.trace_id = "0123456789abcdef0123456789abcdef";
             r.is_https = true;
             auto resp = http::Response::text("ok");
             resp.use_static_security_headers = true;
             resp.set_header("Referrer-Policy", "no-referrer");
             resp.set_header("Connection", "keep-alive"); // Hop-by-hop stripped cleanly.
+            resp.set_header("X-Fsus-Search-Index-Generation", generation_value);
             if (id == 3) resp.set_header("X-Fsus-Trace-Id", "explicit-trace");
             return resp;
         };
@@ -495,6 +543,9 @@ void test_http2_protocol_hardening() {
               find_hdr("strict-transport-security") == http::kStaticHstsHeader &&
               !find_hdr("connection").has_value(),
               "HTTP/2 static security headers honor overrides, trace-id, HSTS, and strip hop-by-hop headers");
+        check(find_hdr(generation_name) == generation_value && std::ranges::count_if(rfields, [&](const auto& h) {
+            return h.name == generation_name;
+        }) == 1, "HTTP/2 emits exactly one inline search generation header");
         require(conn.accept({get_hdr, 3, 1, 5}, sink, disp) && out.back().type == 1 && out.back().id == 3 &&
                 rdec.decode(out.back().payload, rfields) == hpack::DecodeStatus::Ok,
                 "Decode a response with an explicit trace ID on the same connection");
