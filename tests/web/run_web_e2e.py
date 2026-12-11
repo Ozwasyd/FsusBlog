@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import pathlib
 import struct
@@ -24,6 +25,7 @@ def main() -> int:
     ap.add_argument("--no-build", action="store_true", help="Do not rebuild native binaries or Vite bundle")
     ap.add_argument("--junit", type=str, default=None, help="Optional JUnit XML output path")
     ap.add_argument("--project", action="append", default=[], help="Optional Playwright project filter(s)")
+    ap.add_argument("--grep", help="Run tests matching this Playwright name expression")
     args = ap.parse_args()
 
     web_dir = REPO_ROOT / "web"
@@ -44,6 +46,7 @@ def main() -> int:
 
     with isolated_stack(
         prefix="fsusv3_web_e2e_",
+        hostname="localhost",
         extra_env={
             "FSUSBLOG_WEB_DIST_DIR": str(dist_dir.resolve()),
             "FSUSBLOG_PUBLIC_SEARCH_MODE": "server",
@@ -67,16 +70,23 @@ def main() -> int:
         env["FSUSBLOG_E2E_ARTICLE_ID"] = str(art_id)
         env["FSUSBLOG_E2E_LONG_ARTICLE_ID"] = str(long_id)
         env["FSUSBLOG_E2E_ARTICLE_TITLE"] = s.art_title
+        # Each project and CI retry gets an unused one-time ticket for a separate principal.
+        projects = ("desktop-light", "desktop-dark", "mobile-light", "mobile-dark")
+        env["FSUSBLOG_E2E_ADMIN_TICKETS"] = json.dumps({
+            project: [s.cli_json("admin-identity", "bootstrap", f"browser-{index}-{attempt}")["ticket"]
+                      for attempt in range(2)]
+            for index, project in enumerate(projects)
+        })
         node_modules = str((web_dir / "node_modules").resolve())
         env["NODE_PATH"] = f"{node_modules}:{env['NODE_PATH']}" if env.get("NODE_PATH") else node_modules
         if args.junit:
             env["FSUSBLOG_WEB_JUNIT"] = str(pathlib.Path(args.junit).resolve())
 
         cmd = ["pnpm", "run", "test:e2e"]
-        if args.project:
-            cmd.append("--")
-            for proj in args.project:
-                cmd.extend(["--project", proj])
+        for proj in args.project:
+            cmd.extend(["--project", proj])
+        if args.grep:
+            cmd.extend(["--grep", args.grep])
         res = subprocess.run(cmd, cwd=str(web_dir), env=env)
         return res.returncode
 
