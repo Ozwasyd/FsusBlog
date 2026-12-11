@@ -362,14 +362,29 @@ struct EmbeddedExportImage {
             pol.allow_write_paths = {scratch};
             pol.work_dir = scratch;
 
-            std::vector<std::string> args = {
-                script, font_path, runtime.capabilities.pdf_tool_sha256, scratch
-            };
             std::vector<std::pair<std::string, std::string>> env = {
                 {"PYTHONNOUSERSITE", "1"}, {"PYTHONDONTWRITEBYTECODE", "1"}, {"LC_ALL", "C.UTF-8"},
             };
+#if defined(__linux__)
+            const auto font_config = (server_work_dir / "data/linux-pdf-fonts.conf").string();
+            if (!sys::stat_path(font_config).exists) {
+                std::filesystem::remove(scratch, ec);
+                return build_fallback_pdf_export(title, body_md);
+            }
+            pol.linux_read_only_mounts = {
+                {font_config, "/render/fonts.conf"},
+                {font_path, "/render/fonts/NotoSansCJKsc-Regular.otf"},
+            };
+            const std::vector<std::string> args = {script};
+            env.emplace_back("FONTCONFIG_FILE", "/render/fonts.conf");
+            env.emplace_back("XDG_CACHE_HOME", scratch);
+            env.emplace_back("FSUSBLOG_PDF_TOOL_SHA256", runtime.capabilities.pdf_tool_sha256);
+#else
+            const std::vector<std::string> args = {script, font_path, runtime.capabilities.pdf_tool_sha256, scratch};
+#endif
             auto res = sys::run_sandboxed_subprocess(
                 py_exe, args, env, html_bytes, 10000, pol, 4 * 1024 * 1024 + 64);
+            std::filesystem::remove_all(scratch, ec);
             static constexpr std::string_view kHdr = "FSUS-PDF-1\n";
             if (!res.timed_out && res.exit_code == 0 && res.stdout_bytes.size() > kHdr.size() &&
                 std::memcmp(res.stdout_bytes.data(), kHdr.data(), kHdr.size()) == 0) {

@@ -36,7 +36,7 @@ Covers V1-Fusion operational telemetry, multi-slot deployment fencing, Redis L2 
 - Pure-C++23 RESP2/RESP3 client (`HELLO 3` with RESP2 `AUTH` + `SELECT` fallback, pooled connections, auto-reconnect, dedicated `std::jthread` Pub/Sub listener).
 - `TieredL2Cache` pairs an in-process 4,096-entry `ShardedLruCache` L1 with Redis L2 (`fsus:v3:` prefix, 60 s L1 repopulation on L2 hit).
 - **Admin Cache Routes**: `GET /api/binary/author/cache/diagnostics`, `POST /api/binary/author/cache/actions` (`warm`/`refresh`, `clear`/`invalidate-all`, `evict`).
-- **Known Channel Divergence**: Currently `ClusterTelemetryState` subscribes to and broadcasts `"*"` cache clears on Pub/Sub channel `"fsus:v3:invalidate"`, whereas `TieredL2Cache::invalidate()` publishes single-key invalidations on `"fsus:v3:cache:inv"`. Tracked in [Release Readiness Matrix](../releases/readiness.md).
+- **Redis Pub/Sub**: `ClusterTelemetryState` subscribes to `fsus:v3:invalidate`. The payload is `*` for a local cache clear or the cache key for a single-entry invalidation. Verify propagation between nodes on the target Redis deployment.
 
 ### 3.3 RUM Web Vitals, OTLP Metrics, Stats & Integrity Self-Healing
 
