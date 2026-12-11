@@ -130,7 +130,7 @@ public:
             write_u64_le(ptr_, bit_buf_);
             ptr_ += 8;
             if (ptr_ >= end_) [[unlikely]] flush_chunk();
-            // Only the new token can cross the word boundary (count <= 31 => 33 <= old_count <= 63).
+            // Each token is narrower than 64 bits, so old_count is nonzero when it crosses a word.
             bit_buf_ = bits >> (64 - old_count);
             bit_cnt_ -= 64;
         }
@@ -617,6 +617,7 @@ consteval std::array<std::uint32_t, 259> build_packed_lengths() noexcept {
 }
 inline constexpr auto PackedLength = build_packed_lengths();
 
+inline constexpr auto LenCodeLut = build_len_code_lut();
 inline constexpr auto DistCodeLut = build_dist_code_lut();
 
 #if defined(__aarch64__) || defined(_M_ARM64) || defined(__x86_64__) || defined(_M_X64)
@@ -1048,6 +1049,210 @@ std::uint32_t adler32(std::span<const std::uint8_t> data) noexcept {
 
 namespace {
 
+struct DeflateWorkspace {
+    // Two 128 KiB tables hold 32-bit sliding-epoch positions.
+    // Advancing base by a 32 KiB-aligned stride + 32 KiB makes all previous-call entries fail dist < 32768 automatically.
+    std::array<std::uint32_t, 1u << 15> slots{};
+    std::array<std::uint32_t, 32768> prev{};
+    std::uint32_t base = 32768u;
+};
+
+DeflateWorkspace& deflate_workspace() noexcept {
+    thread_local DeflateWorkspace workspace;
+    return workspace;
+}
+
+template<bool FastLevel, class EmitLiteral, class EmitMatch>
+[[gnu::always_inline]] inline void emit_lz77_tokens(std::span<const std::uint8_t> input,
+                                                   int max_chain_param,
+                                                   int lazy_skip_param,
+                                                   EmitLiteral emit_literal,
+                                                   EmitMatch emit_match) {
+    const std::size_t n = input.size();
+    const std::uint8_t* const raw = input.data();
+
+    constexpr std::size_t HashBits = 15;
+    constexpr std::size_t WinMask = 32767u;
+    auto& tls = deflate_workspace();
+    const std::size_t stride = ((n + 32767uz) & ~32767uz) + 32768uz;
+    if (stride > 0x70000000uz || tls.base > 0xF0000000u - static_cast<std::uint32_t>(stride)) [[unlikely]] {
+        tls.slots.fill(0u);
+        tls.prev.fill(0u);
+        tls.base = 32768u;
+    }
+    const std::uint32_t base = tls.base;
+    tls.base = base + static_cast<std::uint32_t>(stride);
+    std::uint32_t* const slots = tls.slots.data();
+    std::uint32_t* const prev = tls.prev.data();
+
+    auto hash3_fast = [](const std::uint8_t* p) noexcept -> std::size_t {
+        const std::uint32_t v = read_u32_be(p) >> 8;
+        return static_cast<std::size_t>((v * 2654435761u) >> (32 - HashBits));
+    };
+
+    auto hash3_safe = [raw, n](std::size_t p) noexcept -> std::size_t {
+        const std::uint32_t v = (p + 4 <= n)
+            ? (read_u32_be(raw + p) >> 8)
+            : ((static_cast<std::uint32_t>(raw[p]) << 16) |
+               (static_cast<std::uint32_t>(raw[p + 1]) << 8) | raw[p + 2]);
+        return static_cast<std::size_t>((v * 2654435761u) >> (32 - HashBits));
+    };
+
+    const int max_chain = FastLevel ? 4 : max_chain_param;
+    const int lazy_skip_insert = FastLevel ? 16 : lazy_skip_param;
+    std::size_t pos = 0;
+
+    // Branch-reduced hot loop: pos + 8 <= n guarantees 4-byte hash read and 8-byte SWAR match reads are in bounds.
+    const std::size_t fast_limit = (n >= 8) ? (n - 8) : 0;
+    while (pos <= fast_limit && n >= 8) {
+        const std::uint8_t* const ppos = raw + pos;
+        const std::size_t h = hash3_fast(ppos);
+        const std::uint32_t pos_abs = base + static_cast<std::uint32_t>(pos);
+        std::uint32_t cur = slots[h];
+        prev[pos & WinMask] = cur;
+        slots[h] = pos_abs;
+
+        int best_len = 0;
+        int best_dist = 0;
+        if ((pos_abs - cur) - 1u < 32767u) {
+            int chain = 0;
+            const int max_len = static_cast<int>(std::min<std::size_t>(258, n - pos));
+            const std::uint64_t pos_w0 = read_u64_le(ppos);
+            while (chain < max_chain) {
+                const std::uint32_t dist = pos_abs - cur;
+                if (dist - 1u >= 32767u) break;
+                const std::uint8_t* const pcur = ppos - dist;
+                if (best_len == 0 || pcur[best_len] == ppos[best_len]) {
+                    const std::uint64_t diff0 = read_u64_le(pcur) ^ pos_w0;
+                    if ((diff0 & 0x00FFFFFFULL) == 0) {
+                        int l;
+                        if (diff0 != 0) {
+                            l = std::countr_zero(diff0) >> 3;
+                        } else {
+                            l = 8;
+                            while (l + 16 <= max_len) {
+                                const std::uint64_t d1 = read_u64_le(pcur + l) ^ read_u64_le(ppos + l);
+                                if (d1 != 0) {
+                                    l += std::countr_zero(d1) >> 3;
+                                    goto match_len_done;
+                                }
+                                const std::uint64_t d2 = read_u64_le(pcur + l + 8) ^ read_u64_le(ppos + l + 8);
+                                if (d2 != 0) {
+                                    l += 8 + (std::countr_zero(d2) >> 3);
+                                    goto match_len_done;
+                                }
+                                l += 16;
+                            }
+                            while (l + 8 <= max_len) {
+                                const std::uint64_t diff = read_u64_le(pcur + l) ^ read_u64_le(ppos + l);
+                                if (diff != 0) {
+                                    l += std::countr_zero(diff) >> 3;
+                                    goto match_len_done;
+                                }
+                                l += 8;
+                            }
+                            while (l < max_len && pcur[l] == ppos[l]) ++l;
+                        }
+                    match_len_done:
+                        if (l > best_len) {
+                            best_len = l;
+                            best_dist = static_cast<int>(dist);
+                            if (l == max_len || (FastLevel && l >= 32)) break;
+                        }
+                    }
+                }
+                const std::uint32_t next_cur = prev[cur & WinMask];
+                if (next_cur >= cur) break;
+                cur = next_cur;
+                ++chain;
+            }
+        }
+
+        if (best_len >= 3) {
+            emit_match(best_len, best_dist);
+            if (best_len <= lazy_skip_insert) {
+                if (pos + static_cast<std::size_t>(best_len) + 4 <= n) [[likely]] {
+                    for (int k = 1; k < best_len; ++k) {
+                        const std::size_t pk = pos + static_cast<std::size_t>(k);
+                        const std::size_t hk = hash3_fast(raw + pk);
+                        prev[pk & WinMask] = slots[hk];
+                        slots[hk] = base + static_cast<std::uint32_t>(pk);
+                    }
+                } else {
+                    for (int k = 1; k < best_len; ++k) {
+                        const std::size_t pk = pos + static_cast<std::size_t>(k);
+                        if (pk + 3 <= n) {
+                            const std::size_t hk = hash3_safe(pk);
+                            prev[pk & WinMask] = slots[hk];
+                            slots[hk] = base + static_cast<std::uint32_t>(pk);
+                        }
+                    }
+                }
+            }
+            pos += static_cast<std::size_t>(best_len);
+        } else {
+            emit_literal(raw[pos]);
+            ++pos;
+        }
+    }
+
+    // Tail loop (remaining < 8 bytes)
+    while (pos < n) {
+        int best_len = 0;
+        int best_dist = 0;
+        if (pos + 3 <= n) {
+            const std::size_t h = hash3_safe(pos);
+            const std::uint32_t pos_abs = base + static_cast<std::uint32_t>(pos);
+            std::uint32_t cur = slots[h];
+            prev[pos & WinMask] = cur;
+            slots[h] = pos_abs;
+
+            if ((pos_abs - cur) - 1u < 32767u) {
+                int chain = 0;
+                const int max_len = static_cast<int>(n - pos);
+                const std::uint8_t* const ppos = raw + pos;
+                const std::uint16_t head2 = read_u16_le(ppos);
+                const std::uint8_t b2 = ppos[2];
+                while (chain < max_chain) {
+                    const std::uint32_t dist = pos_abs - cur;
+                    if (dist - 1u >= 32767u) break;
+                    const std::uint8_t* const pcur = ppos - dist;
+                    if (pcur[best_len] == ppos[best_len] && read_u16_le(pcur) == head2 && pcur[2] == b2) {
+                        int l = 3;
+                        while (l < max_len && pcur[l] == ppos[l]) ++l;
+                        if (l > best_len) {
+                            best_len = l;
+                            best_dist = static_cast<int>(dist);
+                            if (l == max_len) break;
+                        }
+                    }
+                    const std::uint32_t next_cur = prev[cur & WinMask];
+                    if (next_cur >= cur) break;
+                    cur = next_cur;
+                    ++chain;
+                }
+            }
+        }
+        if (best_len >= 3) {
+            emit_match(best_len, best_dist);
+            if (best_len <= lazy_skip_insert) {
+                for (int k = 1; k < best_len; ++k) {
+                    const std::size_t pk = pos + static_cast<std::size_t>(k);
+                    if (pk + 3 <= n) {
+                        const std::size_t hk = hash3_safe(pk);
+                        prev[pk & WinMask] = slots[hk];
+                        slots[hk] = base + static_cast<std::uint32_t>(pk);
+                    }
+                }
+            }
+            pos += static_cast<std::size_t>(best_len);
+        } else {
+            emit_literal(raw[pos]);
+            ++pos;
+        }
+    }
+}
+
 [[gnu::always_inline]] inline void deflate_raw_bw(BitWriter& bw, std::span<const std::uint8_t> input, int level) {
     if (level <= 0 || input.empty()) {
         std::vector<std::uint8_t>& out = bw.buffer();
@@ -1074,31 +1279,6 @@ namespace {
     // Fast LZ77 + RFC 1951 Fixed Huffman block
     bw.write_bits(1u, 1); // BFINAL = 1
     bw.write_bits(1u, 2); // BTYPE = 01 (Fixed Huffman)
-
-    const std::size_t n = input.size();
-    const std::uint8_t* const raw = input.data();
-
-    constexpr std::size_t HashBits = 15;
-    constexpr std::size_t HashSize = 1u << HashBits;
-    constexpr std::size_t WinMask = 32767u;
-    struct DeflateTls {
-        // 32-bit sliding-epoch positions (128 KiB total -> fits L1D, halves cache footprint vs 64-bit tagged slots).
-        // Advancing base by a 32 KiB-aligned stride + 32 KiB makes all previous-call entries fail dist < 32768 automatically.
-        std::array<std::uint32_t, HashSize> slots{};
-        std::array<std::uint32_t, 32768> prev{};
-        std::uint32_t base = 32768u;
-    };
-    thread_local DeflateTls tls;
-    const std::size_t stride = ((n + 32767uz) & ~32767uz) + 32768uz;
-    if (stride > 0x70000000uz || tls.base > 0xF0000000u - static_cast<std::uint32_t>(stride)) [[unlikely]] {
-        tls.slots.fill(0u);
-        tls.prev.fill(0u);
-        tls.base = 32768u;
-    }
-    const std::uint32_t base = tls.base;
-    tls.base = base + static_cast<std::uint32_t>(stride);
-    std::uint32_t* const slots = tls.slots.data();
-    std::uint32_t* const prev = tls.prev.data();
 
     // Register-resident BitWriter hot state (eliminates C++ pointer-aliasing reloads on every symbol).
     std::uint8_t* out_ptr = nullptr;
@@ -1165,179 +1345,10 @@ namespace {
 #endif
     };
 
-    auto hash3_fast = [](const std::uint8_t* p) noexcept -> std::size_t {
-        const std::uint32_t v = read_u32_be(p) >> 8;
-        return static_cast<std::size_t>((v * 2654435761u) >> (32 - HashBits));
-    };
-
-    auto hash3_safe = [raw, n](std::size_t p) noexcept -> std::size_t {
-        const std::uint32_t v = (p + 4 <= n)
-            ? (read_u32_be(raw + p) >> 8)
-            : ((static_cast<std::uint32_t>(raw[p]) << 16) |
-               (static_cast<std::uint32_t>(raw[p + 1]) << 8) | raw[p + 2]);
-        return static_cast<std::size_t>((v * 2654435761u) >> (32 - HashBits));
-    };
-
-    auto run_lz77 = [&]<bool FastLevel>(int max_chain_param, int lazy_skip_param) {
-        const int max_chain = FastLevel ? 4 : max_chain_param;
-        const int lazy_skip_insert = FastLevel ? 16 : lazy_skip_param;
-        std::size_t pos = 0;
-
-        // Branch-reduced hot loop: pos + 8 <= n guarantees 4-byte hash read and 8-byte SWAR match reads are in bounds.
-        const std::size_t fast_limit = (n >= 8) ? (n - 8) : 0;
-        while (pos <= fast_limit && n >= 8) {
-            const std::uint8_t* const ppos = raw + pos;
-            const std::size_t h = hash3_fast(ppos);
-            const std::uint32_t pos_abs = base + static_cast<std::uint32_t>(pos);
-            std::uint32_t cur = slots[h];
-            prev[pos & WinMask] = cur;
-            slots[h] = pos_abs;
-
-            int best_len = 0;
-            int best_dist = 0;
-            if ((pos_abs - cur) - 1u < 32767u) {
-                int chain = 0;
-                const int max_len = static_cast<int>(std::min<std::size_t>(258, n - pos));
-                const std::uint64_t pos_w0 = read_u64_le(ppos);
-                while (chain < max_chain) {
-                    const std::uint32_t dist = pos_abs - cur;
-                    if (dist - 1u >= 32767u) break;
-                    const std::uint8_t* const pcur = ppos - dist;
-                    if (best_len == 0 || pcur[best_len] == ppos[best_len]) {
-                        const std::uint64_t diff0 = read_u64_le(pcur) ^ pos_w0;
-                        if ((diff0 & 0x00FFFFFFULL) == 0) {
-                            int l;
-                            if (diff0 != 0) {
-                                l = std::countr_zero(diff0) >> 3;
-                            } else {
-                                l = 8;
-                                while (l + 16 <= max_len) {
-                                    const std::uint64_t d1 = read_u64_le(pcur + l) ^ read_u64_le(ppos + l);
-                                    if (d1 != 0) {
-                                        l += std::countr_zero(d1) >> 3;
-                                        goto match_len_done;
-                                    }
-                                    const std::uint64_t d2 = read_u64_le(pcur + l + 8) ^ read_u64_le(ppos + l + 8);
-                                    if (d2 != 0) {
-                                        l += 8 + (std::countr_zero(d2) >> 3);
-                                        goto match_len_done;
-                                    }
-                                    l += 16;
-                                }
-                                while (l + 8 <= max_len) {
-                                    const std::uint64_t diff = read_u64_le(pcur + l) ^ read_u64_le(ppos + l);
-                                    if (diff != 0) {
-                                        l += std::countr_zero(diff) >> 3;
-                                        goto match_len_done;
-                                    }
-                                    l += 8;
-                                }
-                                while (l < max_len && pcur[l] == ppos[l]) ++l;
-                            }
-                        match_len_done:
-                            if (l > best_len) {
-                                best_len = l;
-                                best_dist = static_cast<int>(dist);
-                                if (l == max_len || (FastLevel && l >= 32)) break;
-                            }
-                        }
-                    }
-                    const std::uint32_t next_cur = prev[cur & WinMask];
-                    if (next_cur >= cur) break;
-                    cur = next_cur;
-                    ++chain;
-                }
-            }
-
-            if (best_len >= 3) {
-                emit_match_reg(best_len, best_dist);
-                if (best_len <= lazy_skip_insert) {
-                    if (pos + static_cast<std::size_t>(best_len) + 4 <= n) [[likely]] {
-                        for (int k = 1; k < best_len; ++k) {
-                            const std::size_t pk = pos + static_cast<std::size_t>(k);
-                            const std::size_t hk = hash3_fast(raw + pk);
-                            prev[pk & WinMask] = slots[hk];
-                            slots[hk] = base + static_cast<std::uint32_t>(pk);
-                        }
-                    } else {
-                        for (int k = 1; k < best_len; ++k) {
-                            const std::size_t pk = pos + static_cast<std::size_t>(k);
-                            if (pk + 3 <= n) {
-                                const std::size_t hk = hash3_safe(pk);
-                                prev[pk & WinMask] = slots[hk];
-                                slots[hk] = base + static_cast<std::uint32_t>(pk);
-                            }
-                        }
-                    }
-                }
-                pos += static_cast<std::size_t>(best_len);
-            } else {
-                emit_lit_reg(raw[pos]);
-                ++pos;
-            }
-        }
-
-        // Tail loop (remaining < 8 bytes)
-        while (pos < n) {
-            int best_len = 0;
-            int best_dist = 0;
-            if (pos + 3 <= n) {
-                const std::size_t h = hash3_safe(pos);
-                const std::uint32_t pos_abs = base + static_cast<std::uint32_t>(pos);
-                std::uint32_t cur = slots[h];
-                prev[pos & WinMask] = cur;
-                slots[h] = pos_abs;
-
-                if ((pos_abs - cur) - 1u < 32767u) {
-                    int chain = 0;
-                    const int max_len = static_cast<int>(n - pos);
-                    const std::uint8_t* const ppos = raw + pos;
-                    const std::uint16_t head2 = read_u16_le(ppos);
-                    const std::uint8_t b2 = ppos[2];
-                    while (chain < max_chain) {
-                        const std::uint32_t dist = pos_abs - cur;
-                        if (dist - 1u >= 32767u) break;
-                        const std::uint8_t* const pcur = ppos - dist;
-                        if (pcur[best_len] == ppos[best_len] && read_u16_le(pcur) == head2 && pcur[2] == b2) {
-                            int l = 3;
-                            while (l < max_len && pcur[l] == ppos[l]) ++l;
-                            if (l > best_len) {
-                                best_len = l;
-                                best_dist = static_cast<int>(dist);
-                                if (l == max_len) break;
-                            }
-                        }
-                        const std::uint32_t next_cur = prev[cur & WinMask];
-                        if (next_cur >= cur) break;
-                        cur = next_cur;
-                        ++chain;
-                    }
-                }
-            }
-            if (best_len >= 3) {
-                emit_match_reg(best_len, best_dist);
-                if (best_len <= lazy_skip_insert) {
-                    for (int k = 1; k < best_len; ++k) {
-                        const std::size_t pk = pos + static_cast<std::size_t>(k);
-                        if (pk + 3 <= n) {
-                            const std::size_t hk = hash3_safe(pk);
-                            prev[pk & WinMask] = slots[hk];
-                            slots[hk] = base + static_cast<std::uint32_t>(pk);
-                        }
-                    }
-                }
-                pos += static_cast<std::size_t>(best_len);
-            } else {
-                emit_lit_reg(raw[pos]);
-                ++pos;
-            }
-        }
-    };
-
     if (level <= 1) {
-        run_lz77.template operator()<true>(4, 16);
+        emit_lz77_tokens<true>(input, 4, 16, emit_lit_reg, emit_match_reg);
     } else {
-        run_lz77.template operator()<false>((level >= 6) ? 64 : 16, 258);
+        emit_lz77_tokens<false>(input, level >= 6 ? 64 : 16, 258, emit_lit_reg, emit_match_reg);
     }
 
     emit_lit_reg(256); // End-of-block
@@ -1349,6 +1360,197 @@ void deflate_raw_into(std::vector<std::uint8_t>& out, std::span<const std::uint8
     BitWriter bw(out);
     deflate_raw_bw(bw, input, level);
     bw.finish();
+}
+
+template<std::size_t N>
+struct HuffmanCodes {
+    std::array<std::uint8_t, N> lengths{};
+    std::array<std::uint16_t, N> codes;
+    std::size_t alphabet_size = 1;
+};
+
+constexpr std::uint16_t reverse_code(unsigned code, int length) noexcept {
+    return static_cast<std::uint16_t>(__builtin_bitreverse16(static_cast<std::uint16_t>(code)) >> (16 - length));
+}
+
+template<std::size_t N>
+void build_huffman_codes(const std::array<unsigned, N>& frequencies, HuffmanCodes<N>& tree) {
+    constexpr int max_bits = HuffTree::MaxBits;
+    std::array<std::uint16_t, N> symbols;
+    std::size_t leaves = 0;
+    for (std::size_t sym = 0; sym < N; ++sym) {
+        if (frequencies[sym] == 0) continue;
+        symbols[leaves++] = static_cast<std::uint16_t>(sym);
+        tree.alphabet_size = sym + 1;
+    }
+    if (leaves <= 1) {
+        // DEFLATE permits one one-bit distance code, including an unused dummy for all-literal blocks.
+        const auto sym = leaves == 0 ? 0 : symbols[0];
+        tree.lengths[sym] = 1;
+        tree.codes[sym] = 0;
+        return;
+    }
+
+    auto used = std::span(symbols).first(leaves);
+    std::ranges::sort(used, [&](std::uint16_t a, std::uint16_t b) {
+        if (frequencies[a] != frequencies[b]) return frequencies[a] < frequencies[b];
+        return a < b;
+    });
+    // The sorted leaf queue and the monotonically increasing parent queue build the tree in linear time.
+    std::array<unsigned, 2 * N - 1> weights;
+    std::array<std::uint16_t, 2 * N - 1> parents;
+    for (std::size_t i = 0; i < leaves; ++i) weights[i] = frequencies[symbols[i]];
+    std::size_t leaf = 0;
+    std::size_t branch = leaves;
+    std::size_t end = leaves;
+    auto take = [&] {
+        if (leaf < leaves && (branch == end || weights[leaf] <= weights[branch])) return leaf++;
+        return branch++;
+    };
+    while (end < 2 * leaves - 1) {
+        const auto a = take();
+        const auto b = take();
+        parents[a] = parents[b] = static_cast<std::uint16_t>(end);
+        weights[end++] = weights[a] + weights[b];
+    }
+
+    std::array<std::uint16_t, 2 * N - 1> depths;
+    std::array<int, N> counts{};
+    depths[end - 1] = 0;
+    int deepest = 0;
+    for (std::size_t i = end - 1; i-- > 0;) {
+        const int depth = depths[parents[i]] + 1;
+        depths[i] = static_cast<std::uint16_t>(depth);
+        if (i >= leaves) continue;
+        ++counts[depth];
+        deepest = std::max(deepest, depth);
+    }
+    // Replace two deepest siblings with their parent, and split a shorter leaf to preserve the Kraft sum.
+    for (int depth = deepest; depth > max_bits; --depth) {
+        while (counts[depth] != 0) {
+            int split = depth - 2;
+            while (counts[split] == 0) --split;
+            counts[depth] -= 2;
+            ++counts[depth - 1];
+            --counts[split];
+            counts[split + 1] += 2;
+        }
+    }
+
+    std::size_t index = 0;
+    for (int bits = max_bits; bits > 0; --bits) {
+        for (int count = counts[bits]; count > 0; --count) {
+            tree.lengths[symbols[index++]] = static_cast<std::uint8_t>(bits);
+        }
+    }
+    std::array<unsigned, max_bits + 1> next{};
+    for (int bits = 1; bits <= max_bits; ++bits) next[bits] = (next[bits - 1] + counts[bits - 1]) << 1;
+    // Canonical codes of equal width are ordered by symbol.
+    for (std::size_t sym = 0; sym < tree.alphabet_size; ++sym) {
+        const int bits = tree.lengths[sym];
+        if (bits != 0) tree.codes[sym] = reverse_code(next[bits]++, bits);
+    }
+}
+
+// Literal or match in four bytes: literal/length symbol (9), length extra (5),
+// distance symbol (5), distance extra (13). Length and distance extras never change on replay.
+constexpr unsigned kTokenSymbolMask = 0x1ffu;
+constexpr std::size_t kEntropyBlockTokens = 32 * 1024;
+
+[[nodiscard]] std::uint32_t pack_match(int length, int distance) noexcept {
+    const unsigned len = LenCodeLut[static_cast<std::size_t>(length)];
+    const auto index = static_cast<std::size_t>(distance - 1);
+    const auto dist = DistCodeLut[index < 256 ? index : 256 + (index >> 7)];
+    return (257u + len) | (static_cast<unsigned>(length - LenBase[len]) << 9) |
+           (static_cast<unsigned>(dist) << 14) | (static_cast<unsigned>(distance - DistBase[dist]) << 19);
+}
+
+void write_entropy_block(BitWriter& writer, std::span<const std::uint32_t> tokens, bool final) {
+    std::array<unsigned, 286> literal_counts{};
+    std::array<unsigned, 30> distance_counts{};
+    for (const auto token : tokens) {
+        ++literal_counts[token & kTokenSymbolMask];
+        if (token > 255) ++distance_counts[(token >> 14) & 31u];
+    }
+    literal_counts[256] = 1;
+    HuffmanCodes<286> literal;
+    HuffmanCodes<30> distance;
+    build_huffman_codes(literal_counts, literal);
+    build_huffman_codes(distance_counts, distance);
+
+    // BFINAL and BTYPE are shared. The extra-bit payloads also cancel between the two choices.
+    unsigned fixed_bits = 0;
+    unsigned dynamic_bits = 5 + 5 + 4 + 19 * 3 + static_cast<unsigned>(4 * (literal.alphabet_size + distance.alphabet_size));
+    for (std::size_t sym = 0; sym < literal.alphabet_size; ++sym) {
+        fixed_bits += literal_counts[sym] * FixedLitLens[sym];
+        dynamic_bits += literal_counts[sym] * literal.lengths[sym];
+    }
+    for (std::size_t sym = 0; sym < distance.alphabet_size; ++sym) {
+        fixed_bits += distance_counts[sym] * 5;
+        dynamic_bits += distance_counts[sym] * distance.lengths[sym];
+    }
+    const bool dynamic = dynamic_bits < fixed_bits;
+    writer.write_bits(static_cast<unsigned>(final) | (dynamic ? 4u : 2u), 3);
+
+    const auto* literal_codes = FixedLitCodes.data();
+    const auto* literal_lengths = FixedLitLens.data();
+    if (dynamic) {
+        writer.write_bits(literal.alphabet_size - 257, 5);
+        writer.write_bits(distance.alphabet_size - 1, 5);
+        writer.write_bits(15, 4); // HCLEN = 19.
+        // A complete four-bit code for lengths 0 through 15, with no repeat symbols (16 through 18).
+        writer.write_bits(0, 9);
+        for (int i = 0; i < 16; ++i) writer.write_bits(4, 3);
+        for (auto len : std::span(literal.lengths).first(literal.alphabet_size)) writer.write_bits(reverse_code(len, 4), 4);
+        for (auto len : std::span(distance.lengths).first(distance.alphabet_size)) writer.write_bits(reverse_code(len, 4), 4);
+        literal_codes = literal.codes.data();
+        literal_lengths = literal.lengths.data();
+    }
+
+    for (auto token : tokens) {
+        const auto sym = token & kTokenSymbolMask;
+        const auto width = literal_lengths[sym];
+        if (sym < 256) {
+            writer.write_bits(literal_codes[sym], width);
+            continue;
+        }
+        const auto dist = (token >> 14) & 31u;
+        const auto length_bits = width + LenExtra[sym - 257];
+        const auto distance_width = dynamic ? distance.lengths[dist] : 5;
+        const auto distance_bits = distance_width + DistExtra[dist];
+        const auto length_word = literal_codes[sym] | (((token >> 9) & 31u) << width);
+        const auto distance_word = (dynamic ? distance.codes[dist] : FixedDistRev5[dist]) |
+                                   ((token >> 19) << distance_width);
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(__x86_64__) || defined(_M_X64)
+        writer.write_bits(length_word | (static_cast<std::uint64_t>(distance_word) << length_bits),
+                          length_bits + distance_bits);
+#else
+        writer.write_bits(length_word, length_bits);
+        writer.write_bits(distance_word, distance_bits);
+#endif
+    }
+    writer.write_bits(literal_codes[256], literal_lengths[256]);
+}
+
+void deflate_adaptive_bw(BitWriter& writer, std::span<const std::uint8_t> input, int level) {
+    const auto capacity = std::min(kEntropyBlockTokens, input.size());
+    const auto tokens = std::make_unique_for_overwrite<std::uint32_t[]>(capacity);
+    std::size_t size = 0;
+    auto emit = [&](std::uint32_t token) {
+        if (size == capacity) [[unlikely]] {
+            write_entropy_block(writer, {tokens.get(), size}, false);
+            size = 0;
+        }
+        tokens[size++] = token;
+    };
+    auto emit_match = [&](int length, int distance) { emit(pack_match(length, distance)); };
+    if (level <= 1) {
+        emit_lz77_tokens<true>(input, 4, 16, emit, emit_match);
+    } else {
+        emit_lz77_tokens<false>(input, level >= 6 ? 64 : 16, 258, emit, emit_match);
+    }
+    write_entropy_block(writer, {tokens.get(), size}, true);
+    writer.align_to_byte_buffered();
 }
 
 // Reusable per-thread dynamic-Huffman workspace so fixed-Huffman inflate (BTYPE=1)
@@ -1840,20 +2042,35 @@ std::optional<std::vector<std::uint8_t>> zlib_decompress(
     return std::vector<std::uint8_t>(out.data, out.data + out.len);
 }
 
-std::vector<std::uint8_t> gzip_compress(std::span<const std::uint8_t> input, int level) {
+namespace {
+
+template<bool Adaptive>
+std::vector<std::uint8_t> write_gzip(std::span<const std::uint8_t> input, int level) {
     // Stage gzip header + DEFLATE stream + CRC32/ISIZE trailer inside BitWriter's 4 KiB stack chunk
     // so payloads whose compressed output fits <= 4 KiB perform ONE exact-sized vector allocation!
     std::vector<std::uint8_t> out;
     BitWriter bw(out);
     static constexpr std::uint8_t hdr[10] = {0x1F, 0x8B, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0x03};
     bw.write_aligned_bytes(hdr, 10);
-    deflate_raw_bw(bw, input, level);
+    if constexpr (Adaptive) deflate_adaptive_bw(bw, input, level);
+    else deflate_raw_bw(bw, input, level);
     std::uint8_t trl[8];
     write_u32_le(trl, crc32(input));
     write_u32_le(trl + 4, static_cast<std::uint32_t>(input.size()));
     bw.write_aligned_bytes(trl, 8);
     bw.finish();
     return out;
+}
+
+} // namespace
+
+std::vector<std::uint8_t> gzip_compress(std::span<const std::uint8_t> input, int level) {
+    return write_gzip<false>(input, level);
+}
+
+std::vector<std::uint8_t> gzip_compress_adaptive(std::span<const std::uint8_t> input, int level) {
+    if (level <= 0 || input.empty()) return gzip_compress(input, level);
+    return write_gzip<true>(input, level);
 }
 
 std::optional<std::vector<std::uint8_t>> gzip_decompress(
