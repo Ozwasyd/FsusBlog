@@ -48,6 +48,7 @@ alignas(16) constexpr std::uint8_t kB64UrlTbl[64] = {
     'w','x','y','z','0','1','2','3','4','5','6','7','8','9','-','_',
 };
 
+#if defined(__aarch64__) || defined(__ARM_NEON)
 consteval std::array<std::uint8_t, 64> make_b64_lo64_lut(bool url_safe) noexcept {
     std::array<std::uint8_t, 64> t{};
     // Covers ASCII [0x2B .. 0x6A]; stores (value + 1), 0 == invalid.
@@ -76,6 +77,7 @@ alignas(16) constexpr std::uint8_t kHexDecDigit16[16] = {
 alignas(16) constexpr std::uint8_t kHexDecAlpha16[16] = {
     11, 12, 13, 14, 15, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
 };
+#endif
 
 } // namespace
 
