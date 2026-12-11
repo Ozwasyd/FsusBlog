@@ -12,6 +12,8 @@ All notable changes to FsusBlogV3 are documented in this file.
 
 The first stable FsusBlogV3 release brings the V2 publishing platform and V1-Fusion extensions together in a native PostgreSQL 18 deployment. See the [deployment guide](deploy/README.md) for setup and the [migration guide](docs/migration.md) for importing historical V1 data.
 
+The Ubuntu 24.04 archives use the distribution's C++ runtime packages `libc++1-19`, `libc++abi1-19`, and `libunwind-19`.
+
 ### Architecture & Native C++23 Runtime
 
 - Built FsusBlogV3 with zero third-party C++ dependencies using C++23 Named Modules (`import std;`), Clang and `libc++`. The build produces `fsusblog-server`, `fsusblog-cli`, and `fsusblog-plugin-worker`.
