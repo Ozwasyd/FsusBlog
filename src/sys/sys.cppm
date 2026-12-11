@@ -427,6 +427,7 @@ struct SandboxPolicy {
     std::vector<std::string> allow_read_paths{};
     std::vector<std::string> allow_write_paths{};
     std::string work_dir{};
+    std::vector<std::pair<std::string, std::string>> linux_read_only_mounts{};
 };
 
 [[nodiscard]] SubprocessResult run_sandboxed_subprocess(

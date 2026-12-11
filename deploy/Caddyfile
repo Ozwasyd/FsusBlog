@@ -15,7 +15,7 @@ blog.example.com {
 
     # WebSocket upgrades stay on HTTP/1.1; regular HTTP traffic may optionally use h2c prior knowledge
     # to the same 127.0.0.1:5080 backend (`transport http { versions h2c 2 }`).
-    @ws_inbox path /api/v2/inbox/stream
+    @ws_inbox path_regexp inbox_wake ^/api/v2/(notifications/inbox|admin/identity/inbox(/[^/]+)?)/wake$
     reverse_proxy @ws_inbox 127.0.0.1:5080 {
         header_up X-Forwarded-Proto {scheme}
         header_up X-Forwarded-Host {host}

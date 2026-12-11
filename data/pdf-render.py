@@ -44,12 +44,12 @@ class InputRejected(Exception):
     pass
 
 
-def require_denied(attempt):
+def require_denied(attempt, denied_errors=(errno.EACCES, errno.EPERM)):
     try:
         with attempt():
             pass
     except OSError as error:
-        if error.errno in (errno.EACCES, errno.EPERM):
+        if error.errno in denied_errors:
             return
         raise
     raise RuntimeError('sandbox probe was allowed')
@@ -61,6 +61,33 @@ def connect_loopback():
         stream.connect(('127.0.0.1', 9))
 
 
+def restrict_linux_syscalls():
+    import ctypes
+
+    seccomp = ctypes.CDLL('libseccomp.so.2')
+    seccomp.seccomp_init.argtypes = [ctypes.c_uint32]
+    seccomp.seccomp_init.restype = ctypes.c_void_p
+    seccomp.seccomp_syscall_resolve_name.argtypes = [ctypes.c_char_p]
+    seccomp.seccomp_rule_add.argtypes = [ctypes.c_void_p, ctypes.c_uint32, ctypes.c_int, ctypes.c_uint]
+    seccomp.seccomp_load.argtypes = [ctypes.c_void_p]
+    seccomp.seccomp_release.argtypes = [ctypes.c_void_p]
+    seccomp.seccomp_release.restype = None
+    allow = 0x7FFF0000  # SCMP_ACT_ALLOW
+    deny = 0x00050000 | errno.EPERM  # SCMP_ACT_ERRNO(EPERM)
+    context = seccomp.seccomp_init(allow)
+    if not context:
+        raise RuntimeError('seccomp initialization failed')
+    try:
+        for name in (b'socket', b'socketpair', b'connect', b'execve', b'execveat', b'io_uring_setup'):
+            syscall = seccomp.seccomp_syscall_resolve_name(name)
+            if syscall < 0 or seccomp.seccomp_rule_add(context, deny, syscall, 0) != 0:
+                raise RuntimeError('seccomp rule installation failed')
+        if seccomp.seccomp_load(context) != 0:
+            raise RuntimeError('seccomp activation failed')
+    finally:
+        seccomp.seccomp_release(context)
+
+
 def admit_linux():
     require_denied(lambda: socket.socket(socket.AF_UNIX, socket.SOCK_STREAM))
     try:
@@ -70,20 +97,27 @@ def admit_linux():
         pass
     else:
         raise RuntimeError('host files were visible')
-    require_denied(lambda: open('/render/fonts.conf', 'r+b'))
+    require_denied(lambda: open('/render/fonts.conf', 'r+b'), (errno.EROFS,))
     require_denied(lambda: os.execve('/fsus-unavailable', ['/fsus-unavailable'], {}))
     if os.environ.get('FONTCONFIG_FILE') != '/render/fonts.conf':
         raise RuntimeError('font configuration was not fixed')
-    return Path('/render/fonts/NotoSansCJKsc-Regular.otf')
+    font = Path('/render/fonts/NotoSansCJKsc-Regular.otf')
+    read_verified_font(font, os.environ['FSUSBLOG_PDF_TOOL_SHA256'])
+    return font
 
 
-def load_font(font_source, expected_font_digest, scratch):
-    font_dir = scratch / 'fonts'
-    font_dir.mkdir()
+def read_verified_font(font_source, expected_font_digest):
     with open(font_source, 'rb') as stream:
         data = stream.read(MAX_FONT + 1)
     if len(data) > MAX_FONT or hashlib.sha256(data).hexdigest() != expected_font_digest:
         raise RuntimeError('font verification failed')
+    return data
+
+
+def load_font(font_source, expected_font_digest, scratch):
+    data = read_verified_font(font_source, expected_font_digest)
+    font_dir = scratch / 'fonts'
+    font_dir.mkdir()
     font = font_dir / 'NotoSansCJKsc-Regular.otf'
     font.write_bytes(data)
 
@@ -189,10 +223,12 @@ def render(payload, font):
 def main():
     resource.setrlimit(resource.RLIMIT_CPU, (8, 8))
     resource.setrlimit(resource.RLIMIT_FSIZE, (32 * 1024 * 1024,) * 2)
-    require_denied(connect_loopback)
     if sys.platform == 'linux' and len(sys.argv) == 1:
+        restrict_linux_syscalls()
+        require_denied(connect_loopback)
         font = admit_linux()
     elif sys.platform == 'darwin' and len(sys.argv) == 4:
+        require_denied(connect_loopback)
         require_denied(lambda: open('/private/etc/hosts', 'rb'))
         font = load_font(sys.argv[1], sys.argv[2], Path(sys.argv[3]))
     else:

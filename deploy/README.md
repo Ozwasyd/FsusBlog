@@ -20,7 +20,7 @@ FsusBlogV3 ships as three zero-dependency native C++23 binaries compiled into `b
 | [`docker-compose.zero-downtime.yml`](docker-compose.zero-downtime.yml) | Blue/Green dual-slot stack (`fsusblog-blue` on `127.0.0.1:5081`, standby `fsusblog-green` on `127.0.0.1:5082`) with PostgreSQL 18 and optional Redis 7 L2 cache |
 | [`fsusblog-daily-checkpoint.service`](fsusblog-daily-checkpoint.service) / [`.timer`](fsusblog-daily-checkpoint.timer) | Hardened `systemd` oneshot unit (`NoNewPrivileges`, `ProtectSystem=strict`, `MemoryMax=256M`, empty `CapabilityBoundingSet`) and daily `00:15 UTC` timer running `fsusblog-cli publication-transparency checkpoint-daily-auto` |
 
-> **WebSocket route note**: The actual WebSocket wake endpoints served by `fsusblog-server` are `/api/v2/notifications/inbox/wake`, `/api/v2/admin/identity/inbox/wake`, and `/api/v2/admin/identity/inbox/{id}/wake` (negotiating subprotocol `fsus-inbox-wake.v2`). When adapting `Caddyfile` or `nginx.conf.example` for production, ensure HTTP/1.1 WebSocket upgrade forwarding matches `/api/v2/notifications/inbox/wake` and `/api/v2/admin/identity/inbox/*` rather than only the legacy `/api/v2/inbox/stream` placeholder path.
+> **WebSocket routes**: The proxy templates forward `/api/v2/notifications/inbox/wake`, `/api/v2/admin/identity/inbox/wake`, and `/api/v2/admin/identity/inbox/{id}/wake` as HTTP/1.1 upgrades with subprotocol `fsus-inbox-wake.v2`.
 
 ## 2. Quick Production Bootstrap
 
@@ -88,5 +88,6 @@ Every runtime environment variable is documented in [Configuration Reference](..
 ## 5. Operations Scripts (`tools/`)
 
 - [`tools/ops-backup.sh`](../tools/ops-backup.sh) `<OUT_DIR>`: Captures deterministic `fsusblog-cli backup measure` manifest JSON, custom-format `pg_dump`, and `SHA256SUMS` inside a `0700` directory.
-- [`tools/ops-zero-downtime-switch.sh`](../tools/ops-zero-downtime-switch.sh) `<CANDIDATE_URL> <ACTIVE_ADMIN_URL> <RELEASE_ID>`: Polls candidate readiness (`/ready` / `/health` — note: `fsusblog-server` exposes `/healthz`, `/readyz`, `/health/ready`, and `/api/ops/health/ready-detail`), then prints the reverse-proxy switch and `/api/ops/deployment/{activate,drain}` sequence.
+- [`tools/ops-zero-downtime-switch.sh`](../tools/ops-zero-downtime-switch.sh) `<CANDIDATE_URL> <ACTIVE_ADMIN_URL> <RELEASE_ID>`: Polls `/readyz`, checks `/healthz`, then prints the reverse-proxy switch and `/api/ops/deployment/{activate,drain}` sequence.
+  A candidate sharing the active slot's PostgreSQL database can pass `/readyz` once it acquires the exclusive publication lease and loads a current snapshot. Follow the [publication lease cutover procedure](../docs/publication-lease.md#5-interaction-with-bluegreen-deployments--read-endpoints) before polling that candidate.
 - [`tools/ops-verify-release.sh`](../tools/ops-verify-release.sh): Executes clean ThinLTO build + 42 native self-tests + isolated PostgreSQL 18 full V1+V2+V3 E2E verification.

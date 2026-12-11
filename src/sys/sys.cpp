@@ -2556,6 +2556,11 @@ SubprocessResult run_sandboxed_subprocess(
         launch_args.push_back("--unshare-net");
         launch_args.push_back("--die-with-parent");
         launch_args.push_back("--new-session");
+        if (!policy.linux_read_only_mounts.empty()) {
+            launch_args.push_back("--unshare-pid");
+            launch_args.push_back("--cap-drop");
+            launch_args.push_back("ALL");
+        }
         launch_args.push_back("--ro-bind");
         launch_args.push_back("/usr");
         launch_args.push_back("/usr");
@@ -2584,6 +2589,15 @@ SubprocessResult run_sandboxed_subprocess(
                 launch_args.push_back(w);
                 launch_args.push_back(w);
             }
+        }
+        for (const auto& [source, target] : policy.linux_read_only_mounts) {
+            launch_args.push_back("--ro-bind");
+            launch_args.push_back(source);
+            launch_args.push_back(target);
+        }
+        if (!policy.linux_read_only_mounts.empty() && !policy.work_dir.empty()) {
+            launch_args.push_back("--chdir");
+            launch_args.push_back(policy.work_dir);
         }
         launch_args.push_back("--");
         launch_args.push_back(std::string(executable));

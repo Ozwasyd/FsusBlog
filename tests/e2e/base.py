@@ -137,8 +137,18 @@ class E2EStack:
             renderer.write_text(
                 r"""
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include <unistd.h>
-int main(void) {
+int main(int argc, char **argv) {
+#if defined(__linux__)
+    const char *font_config = getenv("FONTCONFIG_FILE");
+    if (argc != 2 || !font_config || strcmp(font_config, "/render/fonts.conf") != 0) return 4;
+    if (!getenv("FSUSBLOG_PDF_TOOL_SHA256")) return 4;
+#else
+    if (argc != 5 || !argv[4][0]) return 4;
+#endif
+    if (!strstr(argv[1], "/data/pdf-render.py")) return 4;
     char b[4096];
     while (read(STDIN_FILENO, b, sizeof b) > 0) {}
     FILE *mark = fopen("entered", "w");
