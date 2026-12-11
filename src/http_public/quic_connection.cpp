@@ -909,7 +909,9 @@ bool QuicConnection::on_stream_frame(const ParsedFrame& f, std::int64_t now_ns) 
         }
     }
 
-    const bool newly_fin = st->rx_fin_offset.has_value() && st->rx_next_off >= *st->rx_fin_offset;
+    // Notify the consumer once when the final offset first becomes contiguous.
+    const bool newly_fin = !st->rx_fin_seen && st->rx_fin_offset.has_value() &&
+                           st->rx_next_off >= *st->rx_fin_offset;
     if (newly_fin) st->rx_fin_seen = true;
     if (!st->rx_ready.empty() || newly_fin) {
         mark_stream_event(f.stream_id, !st->rx_ready.empty(), newly_fin);

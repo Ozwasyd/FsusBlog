@@ -25,6 +25,7 @@
 - **Packet & Wire Codec (RFC 9000 / RFC 9001)**:
   - Long Header (`Initial`, `Handshake`, `Version Negotiation`) and 1-RTT Short Header packet protection, packet number reconstruction, coalesced datagrams, and 1-RTT Key Phase rotation.
   - Local Connection ID length `kLocalCidLen = 8` bytes; `max_datagram_size = 1200` bytes.
+  - A stream emits one receive FIN notification when bytes through its final offset become contiguous. The read API reports end of stream after the receive buffer drains.
 - **Native PQ-TLS 1.3 over QUIC CRYPTO Frames (RFC 8446 / RFC 9001)**:
   - Cipher suites: `TLS_AES_256_GCM_SHA384` (preferred) and `TLS_AES_128_GCM_SHA256`.
   - Groups: `X25519MLKEM768` (`0x11EC`, preferred), pure `ML-KEM-768` (`0x0201`), plus classical `X25519` / `secp256r1` (rejected when `FSUSBLOG_TLS_PQ_ONLY=1`), with full **`HelloRetryRequest` (HRR)** support.
