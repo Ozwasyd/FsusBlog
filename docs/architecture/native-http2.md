@@ -37,7 +37,7 @@ Every accepted TCP connection enters `ConnProtocol::Probing` on its owning `kque
 
 `fsus.http2.frames`, `fsus.http2.hpack`, `fsus.http2.ingress`, `fsus.http2.connection`, and `fsus.http2.output` implement RFC 9113 and RFC 7541 directly on the main reactor loops:
 
-- **Full Execution-Lane Parity**: HTTP/2 shares the exact inline fast-path reactor dispatch (for `GET`/`HEAD` routes with `nonblocking_fast_path == true`), `general_work`, `cold_work` (including SingleFlight `deferred_registration` followers), `bulk_export_work` (shared `256 MiB` `BulkSendBudget` and `RST_STREAM` cancellation), and `deferred_work` (`PgPool::acquire_idle_async` + `PgQueryScheduler`).
+- **Full Execution-Lane Parity**: HTTP/2 shares the exact inline fast-path reactor dispatch (for `GET`/`HEAD` routes with `nonblocking_fast_path == true`), `general_work`, `cold_work` (including SingleFlight `deferred_registration` followers), `bulk_export_work` (shared `256 MiB` `BulkSendBudget` and `RST_STREAM` cancellation), and `deferred_work` (`PgPool::acquire_idle_async` + `PgQueryScheduler`). Frame assembly uses the response already owned by synchronous dispatch or completion.
 - **Stream & Flow-Control Model**:
   - Up to `FSUSBLOG_H2_MAX_STREAMS` concurrent streams per connection (default `64`, allowed `4..64`), stored in a contiguous compact stream-ID table with SIMD 4-way lookup.
   - Default receive windows: `256 KiB` per stream (`LocalStreamRecvWindow`) and `1 MiB` per connection (`LocalConnRecvWindow`), with half-window batched `WINDOW_UPDATE`s and strict `FLOW_CONTROL_ERROR` enforcement.

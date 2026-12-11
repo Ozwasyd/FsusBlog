@@ -256,7 +256,7 @@ private:
     [[nodiscard]] bool connection_error(SinkRef sink, std::uint32_t code);
     [[nodiscard]] bool stream_error(SinkRef sink, std::uint32_t id, std::uint32_t code);
     [[nodiscard]] bool finish(std::size_t slot, SinkRef sink, DispatchRef dispatch);
-    [[nodiscard]] bool respond(std::size_t slot, http::Response response, SinkRef sink, ResponseMeta meta);
+    [[nodiscard]] bool respond(std::size_t slot, http::Response&& response, SinkRef sink, ResponseMeta meta);
     [[nodiscard]] bool emit_header_block(std::uint32_t id, bool end_stream, SinkRef sink,
                                          const hpack::StaticCspSlot& proposed_csp);
     [[nodiscard]] bool emit_413_and_reject(std::uint32_t id, bool end_stream, SinkRef sink);
