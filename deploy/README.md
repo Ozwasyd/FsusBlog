@@ -22,6 +22,12 @@ FsusBlogV3 ships as three zero-dependency native C++23 binaries compiled into `b
 
 > **WebSocket routes**: The proxy templates forward `/api/v2/notifications/inbox/wake`, `/api/v2/admin/identity/inbox/wake`, and `/api/v2/admin/identity/inbox/{id}/wake` as HTTP/1.1 upgrades with subprotocol `fsus-inbox-wake.v2`.
 
+### Install a release bundle
+
+Choose the archive for the host OS and architecture. Verify its companion `.sha384` file with `shasum -a 384 -c` before extraction. `RELEASE.json` carries the source commit and the SHA-384 of each installed file. The archive includes the three executables in `bin/`, the built frontend in `web/dist/`, and PDF renderer support files in `data/`.
+
+Run from the extracted directory with `FSUSBLOG_WEB_DIST_DIR` set to its `web/dist`. In the examples below, use `./bin/` for an extracted release or `./build/bin/` for a source build. Set `FSUSBLOG_CLI_BIN` to the absolute `bin/fsusblog-cli` path when using the bundled backup script. Linux archives target the Ubuntu 24.04 glibc and libc++ runtime. PostgreSQL 18 runs separately.
+
 ## 2. Quick Production Bootstrap
 
 ```sh

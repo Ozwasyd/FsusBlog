@@ -2,7 +2,7 @@
 
 > **Role**: Development and CI operations guide
 > **Audience**: Contributors and maintainers
-> **Authority**: Defined in `.github/workflows/ci.yml`, `.github/workflows/nightly.yml`, and `tools/ops-verify-release.sh`.
+> **Authority**: Defined in `.github/workflows/ci.yml`, `.github/workflows/nightly.yml`, `.github/workflows/release-candidate.yml`, and `tools/ops-verify-release.sh`.
 
 FsusBlogV3 enforces continuous integration via GitHub Actions on every push to `main`, every Pull Request targeting `main`, and manual `workflow_dispatch` triggers (with per-ref concurrency cancellation), complemented by a scheduled Nightly full-regression workflow.
 
@@ -48,7 +48,19 @@ python3 tools/test.py native --filter 'http2.*'
 python3 tools/test.py e2e --filter test_06_v1_moderation_zk
 ```
 
-## 4. Common CI Failure Triage
+## 4. Frozen-Commit Release Candidates
+
+Dispatch `release-candidate.yml` with the intended stable tag and the full SHA already on the selected ref. The job rejects a SHA that differs from the dispatch commit. Packaging changes exercise the workflow on pull requests with test bundles labeled `v0.0.0`.
+
+```sh
+gh workflow run release-candidate.yml --ref main -f version=v1.0.0 -f revision="$RELEASE_REVISION"
+```
+
+The workflow uses native Linux x86_64, Linux ARM64, and macOS ARM64 runners. Each runs the full clean verification, native and PostgreSQL soak tiers, benchmarks, and the production frontend build. The Linux x86_64 job also runs the four-quadrant Playwright smoke suite and public article pilot. Use the [Release Readiness Matrix](../releases/readiness.md) for the remaining interactive and target-infrastructure checks.
+
+Each job packages its verified binaries and frontend output using `tools/release_bundle.py`, rebuilds the archive from the same inputs and compares bytes, checks the SHA-384 sidecar, and uploads the archive and checksum. Publish the downloaded archives from the successful workflow after verifying their embedded `RELEASE.json` revision against the release tag; keep the corresponding test receipts. The job uploads candidates and has read-only repository permissions.
+
+## 5. Common CI Failure Triage
 
 - **Clang / `libc++` module errors**: Verify `CLANGXX` and `STD_CPPM` match the exact same LLVM major version (`19` or `20`). On Linux Clang 19, `tools/build.py` automatically appends `-fexperimental-library` for `std::jthread`.
 - **`fsus.resources` or `fsus.wire.generated` mismatch**: After editing `sql/`, `contracts/`, or `data/`, regenerate with `python3 tools/generate_wire.py` and `python3 tools/embed_resources.py` before committing. Both are verified fail-closed in `tools/test.py static`.

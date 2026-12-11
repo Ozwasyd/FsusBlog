@@ -250,6 +250,7 @@ void slh_tl(const std::uint8_t pk_seed[kN], const Adrs& adrs, std::span<const st
     sp.squeeze(std::span<std::uint8_t>(out, kN));
 }
 
+#if defined(__aarch64__)
 // 2-way batched T_len for two 1224-byte WOTS+ public keys (56 + 1224 = 1280 B = 9*136 + 56 B).
 // Halves Keccak permutations across all 3,584 XMSS leaves on ARM64 FEAT_SHA3!
 void slh_tl_wots_x2(
@@ -257,7 +258,6 @@ void slh_tl_wots_x2(
     const Adrs& adrs0, const Adrs& adrs1,
     const std::uint8_t ml0[kLen * kN], const std::uint8_t ml1[kLen * kN],
     std::uint8_t out0[kN], std::uint8_t out1[kN]) noexcept {
-#if defined(__aarch64__)
 #if !defined(__ARM_FEATURE_SHA3)
     if (slh_arm64_has_sha3())
 #endif
@@ -265,10 +265,10 @@ void slh_tl_wots_x2(
         fsus_slh_tl_wots_x2_arm64(pk_seed, adrs0.data(), adrs1.data(), ml0, ml1, out0, out1);
         return;
     }
-#endif
     slh_tl(pk_seed, adrs0, std::span<const std::uint8_t>(ml0, kLen * kN), out0);
     slh_tl(pk_seed, adrs1, std::span<const std::uint8_t>(ml1, kLen * kN), out1);
 }
+#endif
 
 // Zero-copy 4-way batched F / PRF / H using Shake4x native layout!
 inline void slh_f_x4(
