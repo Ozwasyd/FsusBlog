@@ -203,23 +203,37 @@ void test_wait_free_striped_rcu() {
         check(pin_destroyed.load() == 100, "RcuBorrowPin: all 100 generations reclaimed cleanly");
     }
 
-    // Multi-threaded RcuBorrowPin stress: 6 readers detach/release/upgrade concurrently across 1000 live swaps
+    // Six readers detach, release, and upgrade pins over 1000 published generations.
     {
+        constexpr int kReaders = 6;
+        constexpr std::int64_t kGenerations = 1000;
         std::atomic<std::int64_t> mt_destroyed{0};
         WaitFreeStripedRcu<TrackedGen> mt_rcu;
         mt_rcu.store(std::make_shared<TrackedGen>(1, &mt_destroyed, nullptr));
-        std::atomic<bool> stop_mt{false};
+        std::latch first_pins{kReaders};
+        std::latch checked_pins{kReaders};
+        std::mutex publication_mutex;
+        std::condition_variable_any publication_ready;
+        bool first_replacement_published = false;
         std::atomic<std::uint64_t> pin_ops{0};
         std::vector<std::jthread> readers;
-        for (int t = 0; t < 6; ++t) {
-            readers.emplace_back([&, t]() {
+        readers.reserve(kReaders);
+        for (int t = 0; t < kReaders; ++t) {
+            readers.emplace_back([&, t](std::stop_token stop) {
                 std::uint64_t iter = 0;
-                while (!stop_mt.load(std::memory_order_acquire)) {
+                while (!stop.stop_requested()) {
                     auto g = mt_rcu.read_guard();
                     const TrackedGen* p = g.get();
                     if (p) {
                         RcuBorrowPin pin = g.detach_pin();
                         const std::int64_t gen_before = p->gen;
+                        if (iter == 0) {
+                            if (gen_before != 1) std::abort();
+                            first_pins.count_down();
+                            // Keep the detached pin across publication, even when this reader starts late.
+                            std::unique_lock lock(publication_mutex);
+                            if (!publication_ready.wait(lock, stop, [&] { return first_replacement_published; })) return;
+                        }
                         if (((iter + static_cast<std::uint64_t>(t)) & 3u) == 0u) {
                             auto owned = pin.upgrade_and_release();
                             if (!owned || static_cast<const TrackedGen*>(owned.get())->gen != gen_before) {
@@ -230,20 +244,35 @@ void test_wait_free_striped_rcu() {
                             pin.release();
                         }
                         pin_ops.fetch_add(1, std::memory_order_relaxed);
+                        if (iter == 0) checked_pins.count_down();
+                    } else if (iter == 0) {
+                        std::abort();
                     }
                     ++iter;
                 }
             });
         }
-        for (std::int64_t gen = 2; gen <= 1000; ++gen) {
+        first_pins.wait();
+        mt_rcu.store(std::make_shared<TrackedGen>(2, &mt_destroyed, nullptr));
+        {
+            std::lock_guard lock(publication_mutex);
+            first_replacement_published = true;
+        }
+        publication_ready.notify_all();
+        checked_pins.wait();
+        for (std::int64_t gen = 3; gen <= kGenerations; ++gen) {
             mt_rcu.store(std::make_shared<TrackedGen>(gen, &mt_destroyed, nullptr));
         }
-        stop_mt.store(true, std::memory_order_release);
+        for (auto& reader : readers) reader.request_stop();
         readers.clear();
         mt_rcu.try_reclaim_retired([](std::shared_ptr<const TrackedGen>) noexcept {});
         mt_rcu.reset_all([](std::shared_ptr<const TrackedGen>) noexcept {});
-        check(mt_destroyed.load() == 1000 && pin_ops.load() > 0,
-              "RcuBorrowPin multi-threaded stress: all 1000 generations reclaimed with zero UAF/leaks");
+        const auto reclaimed_count = mt_destroyed.load();
+        check(reclaimed_count == kGenerations,
+              std::format("RcuBorrowPin stress reclaimed {} of {} generations", reclaimed_count, kGenerations));
+        const auto operation_count = pin_ops.load();
+        check(operation_count >= kReaders,
+              std::format("RcuBorrowPin stress completed {} pin operations for {} readers", operation_count, kReaders));
     }
 
     std::cout << std::format(
