@@ -75,6 +75,7 @@ public:
     [[nodiscard]] bool append_static_name(std::uint8_t static_idx, std::string_view value, bool never_index = false);
     [[nodiscard]] bool append_content_type(std::string_view type);
     [[nodiscard]] bool append_content_length(std::size_t size);
+    [[nodiscard]] bool append_trace_id(std::string_view trace_id);
     [[nodiscard]] bool append_known_lower(std::string_view lower_name, std::string_view value, bool never_index = false);
     // Appends the five invariant FsusBlog security headers from one pre-encoded HPACK block.
     [[nodiscard]] bool append_static_security_headers(bool index_default_csp = true);

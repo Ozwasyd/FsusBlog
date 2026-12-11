@@ -222,6 +222,92 @@ void test_http2_request_and_response_fields() {
     check(!encoder.append("x-value", long_value) && block.size() == accepted_size,
           "HPACK rejects DEL in a complete validation block");
 
+    {
+        constexpr std::string_view trace_name = "x-fsus-trace-id";
+        constexpr std::string_view trace_id = "0123456789abcdef0123456789abcdef";
+        constexpr std::string_view digits = "0123456789abcdef";
+        std::vector<std::uint8_t> expected;
+        ResponseEncoder generic(expected);
+        const auto begin = [&] {
+            require(encoder.begin(200) && generic.begin(200), "Begin trace ID encoder comparison");
+        };
+        const auto identical = [&] {
+            return block == expected && encoder.header_list_bytes() == generic.header_list_bytes();
+        };
+        const auto append_trace = [&](std::string_view value) {
+            return encoder.append_trace_id(value) && generic.append_known_lower(trace_name, value) && identical();
+        };
+        const auto reject_trace = [&](std::string_view value) {
+            return !encoder.append_trace_id(value) && !generic.append_known_lower(trace_name, value) && identical();
+        };
+
+        std::array<char, 32> canonical{};
+        for (std::size_t first = 0; first < 256; ++first) {
+            for (std::size_t pair = 0; pair < canonical.size() / 2; ++pair) {
+                const auto byte = (first + pair) % 256;
+                canonical[2 * pair] = digits[byte / 16];
+                canonical[2 * pair + 1] = digits[byte % 16];
+            }
+            begin();
+            const std::string_view value(canonical.data(), canonical.size());
+            require(append_trace(value) && decoder.decode(block, decoded) == DecodeStatus::Ok && decoded.size() == 2 &&
+                    decoded[1].name == trace_name && decoded[1].value == value,
+                    "Each lowercase hex pair is wire-identical and round-trips at every trace ID offset");
+        }
+
+        constexpr std::array<std::pair<char, std::size_t>, 2> length_extremes{{{'0', 20}, {'f', 24}}};
+        for (const auto [digit, encoded_bytes] : length_extremes) {
+            canonical.fill(digit);
+            const std::string_view value(canonical.data(), canonical.size());
+            begin();
+            require(append_trace(value) && block.size() > encoded_bytes &&
+                    block[block.size() - encoded_bytes - 1] == (0x80u | encoded_bytes) &&
+                    decoder.decode(block, decoded) == DecodeStatus::Ok && decoded.size() == 2 &&
+                    decoded[1].name == trace_name && decoded[1].value == value,
+                    "The shortest and longest hex traces preserve the exact HPACK value length and bytes");
+        }
+
+        constexpr std::array<std::string_view, 7> fallback{
+            "", trace_id.substr(1), "0123456789abcdef0123456789abcdef0",
+            "0123456789ABCDEF0123456789ABCDEF", "0123456789abcdef0123456789abcdez", "trace\tvalue", "\xc2\xa0"
+        };
+        for (const auto value : fallback) {
+            begin();
+            check(append_trace(value), "Noncanonical valid trace IDs preserve generic HPACK bytes");
+        }
+
+        begin();
+        for (std::size_t used = 1; used + 1 < MaxFields; ++used) {
+            require(encoder.append_known_lower("x-fill", "") && generic.append_known_lower("x-fill", ""),
+                    "Fill all but one response header field");
+        }
+        constexpr std::array<std::string_view, 4> invalid{
+            " leading", "trailing\t", "0123456789abcdef0123456789abcde\x7f",
+            std::string_view{"0123456789abcdef0123456789abcde\0", 32}
+        };
+        for (const auto value : invalid) {
+            check(reject_trace(value), "Invalid trace values leave bytes and header-list size unchanged");
+        }
+        check(append_trace(trace_id) && reject_trace(trace_id),
+              "Rejected trace values preserve the last field, which a valid trace ID consumes");
+
+        constexpr std::size_t trace_cost = 32 + trace_name.size() + trace_id.size();
+        const auto fill_budget = [&](std::size_t spare) {
+            begin();
+            constexpr std::string_view filler_name = "x-fill";
+            const std::size_t filler_cost = 32 + filler_name.size();
+            const std::string filler(MaxHeaderListBytes - encoder.header_list_bytes() - filler_cost - spare, 'x');
+            require(encoder.append_known_lower(filler_name, filler) && generic.append_known_lower(filler_name, filler),
+                    "Leave the selected header-list budget");
+        };
+        fill_budget(trace_cost);
+        check(append_trace(trace_id) && encoder.header_list_bytes() == MaxHeaderListBytes,
+              "Canonical trace ID fits at its exact header-list cost");
+        fill_budget(trace_cost - 1);
+        check(reject_trace(trace_id) && append_trace(trace_id.substr(1)) && encoder.header_list_bytes() == MaxHeaderListBytes,
+              "A rejected canonical trace ID leaves room for a shorter generic trace ID");
+    }
+
     http::Request req;
     std::optional<std::size_t> length;
     auto ordinary = [] {
@@ -382,13 +468,14 @@ void test_http2_protocol_hardening() {
         Connection conn;
         out.clear();
         const auto get_hdr = from_hex("828684410f7777772e6578616d706c652e636f6d").value();
-        const Connection::Dispatch disp = [](std::uint32_t, http::Request& r) {
+        const Connection::Dispatch disp = [](std::uint32_t id, http::Request& r) {
             r.trace_id = "0123456789abcdef0123456789abcdef";
             r.is_https = true;
             auto resp = http::Response::text("ok");
             resp.use_static_security_headers = true;
             resp.set_header("Referrer-Policy", "no-referrer");
             resp.set_header("Connection", "keep-alive"); // Hop-by-hop stripped cleanly.
+            if (id == 3) resp.set_header("X-Fsus-Trace-Id", "explicit-trace");
             return resp;
         };
         check(conn.begin(sink) && conn.accept({{}, 0, 4, 0}, sink, disp) &&
@@ -408,6 +495,12 @@ void test_http2_protocol_hardening() {
               find_hdr("strict-transport-security") == http::kStaticHstsHeader &&
               !find_hdr("connection").has_value(),
               "HTTP/2 static security headers honor overrides, trace-id, HSTS, and strip hop-by-hop headers");
+        require(conn.accept({get_hdr, 3, 1, 5}, sink, disp) && out.back().type == 1 && out.back().id == 3 &&
+                rdec.decode(out.back().payload, rfields) == hpack::DecodeStatus::Ok,
+                "Decode a response with an explicit trace ID on the same connection");
+        check(find_hdr("x-fsus-trace-id") == "explicit-trace" && std::ranges::count_if(rfields, [](const auto& h) {
+            return h.name == "x-fsus-trace-id";
+        }) == 1, "An explicit response trace ID suppresses the generated header");
     }
 
     // A connection indexes only its fixed CSP, in emitted header-block order.
@@ -1596,7 +1689,7 @@ void test_http2_phase12_slab_shared_pin_and_fast_headers() {
               fe.append_static_name(31, "application/octet-stream") &&
               fe.append_static_name(28, "1024") &&
               fe.append_static_name(24, "public, max-age=60") &&
-              fe.append_known_lower("x-fsus-trace-id", "0123456789abcdef0123456789abcdef") &&
+              fe.append_trace_id("0123456789abcdef0123456789abcdef") &&
               fe.append_static_security_headers() &&
               fe.append_static_hsts(),
               "Fast HPACK encode succeeds");
