@@ -29,6 +29,7 @@ struct ClientStageSample {
     ProbeTraceId trace_id{};
     std::int64_t issued_ns = 0;
     std::int64_t completed_ns = 0;
+    std::size_t generation = 0;
 };
 
 class KeepAliveBenchClient {
@@ -46,6 +47,7 @@ public:
         std::int64_t issued_ns = 0;
         std::int64_t completed_ns = 0;
         ProbeTraceId trace_id{};
+        std::size_t generation = 0;
     };
 
     [[nodiscard]] static std::string format_get_request(
@@ -55,11 +57,13 @@ public:
             path, port, accept_gzip ? "Accept-Encoding: gzip\r\n" : "");
     }
 
-    RespInfo get(std::string_view path, bool accept_gzip = true, bool capture_stage = false) {
-        return exchange(format_get_request(port_, path, accept_gzip), capture_stage);
+    RespInfo get(std::string_view path, bool accept_gzip = true, bool capture_stage = false,
+                 std::span<const server::PrecompressedBlob> snapshot_bodies = {}) {
+        return exchange(format_get_request(port_, path, accept_gzip), capture_stage, snapshot_bodies);
     }
 
-    RespInfo exchange(std::string_view req, bool capture_stage) {
+    RespInfo exchange(std::string_view req, bool capture_stage,
+                      std::span<const server::PrecompressedBlob> snapshot_bodies = {}) {
         const std::int64_t t0 = monotonic_ns();
         sock_.write_all(as_bytes(req));
 
@@ -83,6 +87,8 @@ public:
         std::size_t cl = 0;
         bool is_gz = false;
         ProbeTraceId trace_id{};
+        const bool check_snapshot = !snapshot_bodies.empty() && status == 200;
+        std::size_t generation = 0;
         std::size_t pos = line_end + 2;
         while (pos < hdrs.size()) {
             auto nl = hdrs.find("\r\n", pos);
@@ -97,6 +103,13 @@ public:
                     is_gz = true;
                 } else if (capture_stage && v.size() == trace_id.size() && ascii_iequals(k, "X-Fsus-Trace-Id")) {
                     std::memcpy(trace_id.data(), v.data(), trace_id.size());
+                } else if (check_snapshot && ascii_iequals(k, wire::headers::SearchIndexGeneration)) {
+                    if (v.empty() || generation != 0) throw std::runtime_error("Invalid snapshot generation header");
+                    auto [end, ec] = std::from_chars(v.data(), v.data() + v.size(), generation);
+                    if (ec != std::errc{} || end != v.data() + v.size() || generation == 0 ||
+                        generation > snapshot_bodies.size()) {
+                        throw std::runtime_error("Invalid snapshot generation header");
+                    }
                 }
             }
             if (nl == std::string_view::npos) break;
@@ -107,13 +120,22 @@ public:
         while (rx_.size() - rx_off_ < total_need) {
             refill();
         }
+        const auto body_received_ns = check_snapshot ? monotonic_ns() : 0;
+        if (check_snapshot) {
+            if (generation == 0) throw std::runtime_error("Missing snapshot generation header");
+            const auto& expected = snapshot_bodies[generation - 1];
+            const auto body = std::span(rx_).subspan(rx_off_ + hdr_end + 4, cl);
+            if (!std::ranges::equal(body, is_gz ? expected.gzip : expected.raw)) {
+                throw std::runtime_error("Snapshot response body does not match its generation");
+            }
+        }
         rx_off_ += total_need;
         if (rx_off_ == rx_.size()) {
             rx_.clear();
             rx_off_ = 0;
         }
-        const std::int64_t t1 = monotonic_ns();
-        return RespInfo{status, cl, is_gz, static_cast<double>(t1 - t0) / 1000.0, t0, t1, trace_id};
+        const std::int64_t t1 = check_snapshot ? body_received_ns : monotonic_ns();
+        return RespInfo{status, cl, is_gz, static_cast<double>(t1 - t0) / 1000.0, t0, t1, trace_id, generation};
     }
 
 private:
@@ -360,6 +382,7 @@ public:
 
     [[nodiscard]] bool stopped() const noexcept { return stopped_.load(std::memory_order_acquire); }
     [[nodiscard]] std::int64_t start_ns() const noexcept { return start_ns_; }
+    [[nodiscard]] std::int64_t deadline_ns() const noexcept { return deadline_ns_; }
     [[nodiscard]] std::uint64_t probe_window_deferrals() const noexcept { return deferred_at_end_ - deferred_at_start_; }
     static std::chrono::steady_clock::time_point time_point(std::int64_t ns) noexcept {
         return std::chrono::steady_clock::time_point{} + std::chrono::nanoseconds(ns);
@@ -396,6 +419,120 @@ private:
     std::vector<WindowProbeReceipt> hot_receipts_;
 };
 
+class SnapshotSwapProbe {
+public:
+    static constexpr int clients = 4;
+    static constexpr int store_count = 20;
+    static constexpr int attempts_per_store = 25;
+    static constexpr int attempts_per_client = store_count * attempts_per_store;
+    using Bodies = std::array<server::PrecompressedBlob, store_count + 1>;
+
+    SnapshotSwapProbe(ProbeWindow& window, const Bodies& bodies) : window_(window), bodies_(bodies) {}
+
+    [[nodiscard]] bool preflight(KeepAliveBenchClient& client, std::string_view path) {
+        const auto reply = client.get(path, true, false, bodies_);
+        if (reply.status != 200 || reply.generation != 1 || reply.completed_ns > window_.deadline_ns()) {
+            throw std::runtime_error("Snapshot probe preflight did not read generation 1 before the deadline");
+        }
+        {
+            std::lock_guard lock(mu_);
+            ++primed_;
+        }
+        changed_.notify_all();
+        return wait_for([&] { return measurement_start_ns_ != 0; });
+    }
+
+    [[nodiscard]] bool before_store(std::size_t index, std::int64_t earliest_ns) {
+        if (!wait_for([&] { return primed_ == clients && witnessed_ == index; })) return false;
+        if (earliest_ns <= monotonic_ns()) return true;
+        std::unique_lock lock(mu_);
+        changed_.wait_until(lock, ProbeWindow::time_point(std::min(earliest_ns, window_.deadline_ns())),
+                            [&] { return cancelled_; });
+        return !cancelled_ && !window_.stopped() && monotonic_ns() < window_.deadline_ns();
+    }
+
+    void start_measurement() {
+        {
+            std::lock_guard lock(mu_);
+            measurement_start_ns_ = monotonic_ns();
+        }
+        changed_.notify_all();
+    }
+
+    void store_returned() {
+        {
+            std::lock_guard lock(mu_);
+            ++stored_;
+        }
+        changed_.notify_all();
+    }
+
+    [[nodiscard]] bool before_attempt(int client, int attempt) {
+        if (monotonic_ns() >= window_.deadline_ns()) return false;
+        // If the writer is preempted when the window opens, a peer contributes at most one early request.
+        if (client != 0) return attempt != 1 || wait_for([&] { return stored_ != 0; });
+        if (attempt >= attempts_per_client || attempt % attempts_per_store != 0) return true;
+        return wait_for([&] { return stored_ > static_cast<std::size_t>(attempt / attempts_per_store); });
+    }
+
+    void observe(int client, int attempt, const KeepAliveBenchClient::RespInfo& reply) {
+        if (reply.completed_ns > window_.deadline_ns()) throw std::runtime_error("Snapshot probe timed out");
+        // Only this client waits between later generations.
+        if (client != 0 || attempt >= attempts_per_client) return;
+        const auto slot = static_cast<std::size_t>(attempt / attempts_per_store);
+        if (reply.status == 200) {
+            if (reply.generation != slot + 2) throw std::runtime_error("Snapshot witness read the wrong generation");
+            ++replies_[slot];
+        }
+        if ((attempt + 1) % attempts_per_store != 0) return;
+        if (replies_[slot] == 0) throw std::runtime_error("Snapshot witness did not read the installed generation");
+        {
+            std::lock_guard lock(mu_);
+            ++witnessed_;
+        }
+        changed_.notify_all();
+    }
+
+    void cancel(std::exception_ptr error = {}) {
+        {
+            std::lock_guard lock(mu_);
+            cancelled_ = true;
+            if (!error_) error_ = std::move(error);
+        }
+        window_.cancel_start();
+        changed_.notify_all();
+    }
+
+    [[nodiscard]] const Bodies& bodies() const noexcept { return bodies_; }
+
+    // Read these after the swapper and probe clients have joined.
+    [[nodiscard]] bool covered() const noexcept { return !cancelled_ && witnessed_ == store_count; }
+    [[nodiscard]] const auto& replies() const noexcept { return replies_; }
+    [[nodiscard]] const std::exception_ptr& error() const noexcept { return error_; }
+    [[nodiscard]] std::int64_t measurement_start_ns() const noexcept { return measurement_start_ns_; }
+
+private:
+    template <typename Predicate>
+    [[nodiscard]] bool wait_for(Predicate ready) {
+        std::unique_lock lock(mu_);
+        return changed_.wait_until(lock, ProbeWindow::time_point(window_.deadline_ns()),
+                                   [&] { return cancelled_ || ready(); }) &&
+            !cancelled_ && !window_.stopped() && monotonic_ns() < window_.deadline_ns();
+    }
+
+    ProbeWindow& window_;
+    const Bodies& bodies_;
+    std::mutex mu_;
+    std::condition_variable changed_;
+    int primed_ = 0;
+    std::size_t stored_ = 0;
+    std::size_t witnessed_ = 0;
+    std::int64_t measurement_start_ns_ = 0;
+    bool cancelled_ = false;
+    std::array<std::size_t, store_count> replies_{};
+    std::exception_ptr error_;
+};
+
 struct ProbeTiming {
     struct WaitSample {
         std::int64_t deadline_ns = 0;
@@ -418,7 +555,7 @@ struct ProbeTiming {
 LatencySummary run_keepalive_probes(std::uint16_t port, std::string_view path, int num_clients, int reqs_per_client,
                                     ProbeWindow* window = nullptr, ProbeTiming* timing = nullptr,
                                     LatencySummary* full_window_summary = nullptr, bool capture_stage = false,
-                                    FirstPacedGate* first_paced_gate = nullptr) {
+                                    FirstPacedGate* first_paced_gate = nullptr, SnapshotSwapProbe* swap_probe = nullptr) {
     struct Measurements {
         explicit Measurements(int clients)
             : per_client_ok_lats(static_cast<std::size_t>(clients)),
@@ -435,6 +572,8 @@ LatencySummary run_keepalive_probes(std::uint16_t port, std::string_view path, i
         for (auto& samples : initial.per_client_stages) samples.reserve(static_cast<std::size_t>(reqs_per_client));
     }
     const bool scheduled = timing && timing->span.count() > 0;
+    const std::span<const server::PrecompressedBlob> snapshot_bodies = swap_probe
+        ? std::span<const server::PrecompressedBlob>(swap_probe->bodies()) : std::span<const server::PrecompressedBlob>{};
     const std::string scheduled_request = scheduled
         ? KeepAliveBenchClient::format_get_request(port, path, true) : std::string{};
     if (timing) {
@@ -462,6 +601,7 @@ LatencySummary run_keepalive_probes(std::uint16_t port, std::string_view path, i
                 int first_request = 0;
                 WindowProbeReceipt receipt;
                 std::int64_t last_issued_ns = 0;
+                std::size_t actual_initial_attempts = 0;
                 if (window) {
                     try { cli = std::make_unique<KeepAliveBenchClient>(port); }
                     catch (const std::exception& e) { record_exception(initial, e.what()); first_request = 1; }
@@ -469,14 +609,30 @@ LatencySummary run_keepalive_probes(std::uint16_t port, std::string_view path, i
                     window->wait_for_start();
                     if (window->stopped()) return;
                 }
+                if (swap_probe) {
+                    try {
+                        if (!cli || !swap_probe->preflight(*cli, path)) {
+                            swap_probe->cancel();
+                            return;
+                        }
+                    } catch (...) {
+                        swap_probe->cancel(std::current_exception());
+                        return;
+                    }
+                }
                 auto issue_origin = window ? window->start_ns() : t0;
                 constexpr std::int64_t tolerated_intervals = 3;
                 const auto tolerated_lag_ns = scheduled ? tolerated_intervals *
                     timing->offset_ns(static_cast<std::size_t>(num_clients)) : 0;
                 for (int i = first_request; !window || !window->stopped(); ++i) {
                     if (i >= reqs_per_client && (!window || !window->needs_more_probes(receipt))) break;
+                    if (swap_probe && !swap_probe->before_attempt(c, i)) {
+                        swap_probe->cancel();
+                        break;
+                    }
                     auto& measurements = i < reqs_per_client ? initial : continued;
                     if (i >= reqs_per_client) continued.attempted.fetch_add(1, std::memory_order_relaxed);
+                    else if (swap_probe) ++actual_initial_attempts;
                     try {
                         if (!cli) cli = std::make_unique<KeepAliveBenchClient>(port);
                         const auto slot = static_cast<std::size_t>(i * num_clients + c);
@@ -492,12 +648,13 @@ LatencySummary run_keepalive_probes(std::uint16_t port, std::string_view path, i
                             if (wait) *wait = {planned_issue_ns, entered, monotonic_ns()};
                         }
                         auto r = scheduled ? cli->exchange(scheduled_request, capture_stage)
-                                           : cli->get(path, true, capture_stage);
+                                           : cli->get(path, true, capture_stage, snapshot_bodies);
                         if (scheduled && r.issued_ns - planned_issue_ns > tolerated_lag_ns) {
                             // Retain ordinary timer jitter while discarding backlog beyond three turns on this client.
                             issue_origin += r.issued_ns - planned_issue_ns - tolerated_lag_ns;
                             ++timing->reanchors[client];
                         }
+                        if (swap_probe) swap_probe->observe(c, i, r);
                         if (r.status == 200) {
                             if (window) window->note_success(r, receipt);
                             if (timing) {
@@ -507,7 +664,7 @@ LatencySummary run_keepalive_probes(std::uint16_t port, std::string_view path, i
                             measurements.per_client_ok_lats[client].push_back(r.latency_us);
                             if (capture_stage) {
                                 measurements.per_client_stages[client].push_back(
-                                    {r.trace_id, r.issued_ns, r.completed_ns});
+                                    {r.trace_id, r.issued_ns, r.completed_ns, r.generation});
                             }
                             measurements.ok200.fetch_add(1, std::memory_order_relaxed);
                         } else if (r.status == 503) {
@@ -517,14 +674,17 @@ LatencySummary run_keepalive_probes(std::uint16_t port, std::string_view path, i
                         } else {
                             measurements.other_http.fetch_add(1, std::memory_order_relaxed);
                             cli.reset();
+                            if (swap_probe) swap_probe->cancel();
                         }
                     } catch (const std::exception& e) {
                         // Never silently swallow socket timeouts or connection errors!
                         record_exception(measurements, e.what());
                         cli.reset();
+                        if (swap_probe) swap_probe->cancel(std::current_exception());
                     } catch (...) {
                         measurements.transport_err.fetch_add(1, std::memory_order_relaxed);
                         cli.reset();
+                        if (swap_probe) swap_probe->cancel(std::current_exception());
                     }
                     if (i == first_request && first_paced_gate && !first_paced_gate->wait_for_pacing()) {
                         if (window) window->cancel_start();
@@ -532,13 +692,15 @@ LatencySummary run_keepalive_probes(std::uint16_t port, std::string_view path, i
                     }
                     if (window && i + 1 == reqs_per_client) initial_finished[client] = monotonic_ns();
                 }
+                if (swap_probe) initial.attempted.fetch_add(actual_initial_attempts, std::memory_order_relaxed);
                 if (timing) timing->last_issued_ns[client] = last_issued_ns;
                 if (window) window->hot_client_done(client, receipt);
             };
             try {
                 threads.emplace_back(probe);
             } catch (...) {
-                if (window) window->cancel_start();
+                if (swap_probe) swap_probe->cancel(std::current_exception());
+                else if (window) window->cancel_start();
                 if (first_paced_gate) first_paced_gate->cancel();
                 throw;
             }
@@ -573,7 +735,7 @@ LatencySummary run_keepalive_probes(std::uint16_t port, std::string_view path, i
             return ok_all[idx];
         };
         return LatencySummary{
-            .attempted = total_attempted + count(&Measurements::attempted),
+            .attempted = (swap_probe ? 0 : total_attempted) + count(&Measurements::attempted),
             .ok_200 = ok_all.size(),
             .transient_503 = count(&Measurements::t503),
             .other_http_errors = count(&Measurements::other_http),
@@ -903,8 +1065,9 @@ struct SnapshotStoreSample {
     std::int64_t end_ns = 0;
 };
 
-void report_snapshot_swap_timeline(std::int64_t origin_ns, std::span<const SnapshotStoreSample> stores,
-                                   std::chrono::nanoseconds nominal_gap, const SnapshotDestructionTrace& destruction,
+void report_snapshot_swap_timeline(std::int64_t origin_ns, std::int64_t measurement_start_ns,
+                                   std::span<const SnapshotStoreSample> stores, std::span<const std::size_t> witness_replies,
+                                   std::chrono::nanoseconds min_store_gap, const SnapshotDestructionTrace& destruction,
                                    const LatencySummary& initial, LatencySummary& full) {
     if (stores.empty()) return;
 
@@ -918,20 +1081,29 @@ void report_snapshot_swap_timeline(std::int64_t origin_ns, std::span<const Snaps
     auto min_gap = stores.size() > 1 ? stores[1].begin_ns - stores[0].end_ns : 0;
     auto max_gap = min_gap;
     std::string intervals;
+    std::string overlaps;
     for (std::size_t i = 0; i < stores.size(); ++i) {
         if (i != 0) {
             const auto gap = stores[i].begin_ns - stores[i - 1].end_ns;
             min_gap = std::min(min_gap, gap);
             max_gap = std::max(max_gap, gap);
             intervals += ' ';
+            overlaps += ' ';
         }
         std::format_to(std::back_inserter(intervals), "{}..{}", offset(stores[i].begin_ns), offset(stores[i].end_ns));
+        const auto in_flight = [&](const ClientStageSample& sample) {
+            return sample.issued_ns < stores[i].end_ns && sample.completed_ns > stores[i].begin_ns;
+        };
+        std::format_to(std::back_inserter(overlaps), "g{}={}/{}/{}", i + 2,
+                       std::ranges::count_if(initial.stage_samples, in_flight),
+                       std::ranges::count_if(full.stage_samples, in_flight), witness_replies[i]);
     }
     std::cout << std::format(
-        "  [swap-timeline] [C] nominal inter-store wait={:.1f}us actual min/max={:.1f}/{:.1f}us ({} waits) "
-        "| store offsets from window start: {} | gen1 destruction: {}..{}\n",
-        us(nominal_gap.count()), us(min_gap), us(max_gap), stores.size() - 1, intervals,
-        offset(destroy_begin), offset(destroy_end));
+        "  [swap-timeline] [C] minimum wait={:.1f}us actual gaps min/max={:.1f}/{:.1f}us ({} gaps) "
+        "| measurement start={} | store offsets from window start: {} | gen1 destruction: {}..{}\n",
+        us(min_store_gap.count()), us(min_gap), us(max_gap), stores.size() - 1, offset(measurement_start_ns),
+        intervals, offset(destroy_begin), offset(destroy_end));
+    std::cout << std::format("  [swap-timeline] [C] per-store overlapping initial/full OK and witness replies: {}\n", overlaps);
 
     const auto report = [&](std::string_view label, std::span<const ClientStageSample> samples) {
         struct Counts {
@@ -965,6 +1137,20 @@ void report_snapshot_swap_timeline(std::int64_t origin_ns, std::span<const Snaps
     report("earliest successful issues (up to 2,000)", first_successful);
 }
 
+bool responses_match_swap_timeline(std::int64_t measurement_start_ns, std::span<const SnapshotStoreSample> stores,
+                                   std::span<const ClientStageSample> responses) {
+    if (measurement_start_ns == 0 || stores.empty() || responses.empty()) return false;
+    return std::ranges::all_of(responses, [&](const ClientStageSample& sample) {
+        if (sample.issued_ns < measurement_start_ns) return false;
+        // Equal clock readings can straddle a store boundary.
+        const auto first_later_store = std::ranges::lower_bound(stores, sample.issued_ns, {}, &SnapshotStoreSample::end_ns);
+        const auto first_unstarted_store = std::ranges::upper_bound(stores, sample.completed_ns, {}, &SnapshotStoreSample::begin_ns);
+        const auto earliest = static_cast<std::size_t>(first_later_store - stores.begin()) + 1;
+        const auto latest = static_cast<std::size_t>(first_unstarted_store - stores.begin()) + 1;
+        return earliest <= sample.generation && sample.generation <= latest;
+    });
+}
+
 void test_adversarial_tail_latency_and_reactor_isolation() {
     server::SiteCapabilities caps{};
     caps.public_origin = "http://127.0.0.1:5080";
@@ -976,7 +1162,14 @@ void test_adversarial_tail_latency_and_reactor_isolation() {
     pg::PgPool pool(dummy_pg, 2);
     SnapshotDestructionTrace original_snapshot_destruction;
     server::Publications pubs(caps, lease);
-    pubs.store_snapshot(build_cold_snapshot(1, 100, 1300, &original_snapshot_destruction));
+    SnapshotSwapProbe::Bodies snapshot_bodies;
+    const auto record_snapshot_body = [&](const server::PublicSnapshot& snapshot) {
+        const auto& article = *snapshot.prewarmed_articles.at(1);
+        snapshot_bodies[static_cast<std::size_t>(snapshot.generation) - 1] = {article.detail_aeds, article.detail_aeds_gzip};
+    };
+    auto original = build_cold_snapshot(1, 100, 1300, &original_snapshot_destruction);
+    record_snapshot_body(*original);
+    pubs.store_snapshot(std::move(original));
 
     server::InboxStreamHub hub;
     server::ServerRuntimeContext rt{
@@ -1417,56 +1610,67 @@ void test_adversarial_tail_latency_and_reactor_isolation() {
     run_connection_workload("[D] Scheduled, 32 Partial + 16 Paced", paced_clients, std::chrono::milliseconds(170));
 
     // Scenario C: Adversarial High-Frequency Live Snapshot Swaps (20 full swaps while probing 1 reactor!)
-    constexpr std::int64_t snapshot_swaps = 20;
-    constexpr auto swap_wait = std::chrono::milliseconds(2);
+    constexpr auto snapshot_swaps = SnapshotSwapProbe::store_count;
+    constexpr auto min_store_gap = std::chrono::nanoseconds(std::chrono::milliseconds(2));
     std::vector<std::shared_ptr<server::PublicSnapshot>> prebuilt_snaps;
-    for (std::int64_t g = 2; g <= snapshot_swaps + 1; ++g) prebuilt_snaps.push_back(build_cold_snapshot(g, 100, 1300));
+    for (std::int64_t g = 2; g <= snapshot_swaps + 1; ++g) {
+        prebuilt_snaps.push_back(build_cold_snapshot(g, 100, 1300));
+        record_snapshot_body(*prebuilt_snaps.back());
+    }
     stage.active.store(true, std::memory_order_release);
-    ProbeWindow swaps(srv, 4, 1);
+    ProbeWindow swaps(srv, SnapshotSwapProbe::clients, 1);
+    SnapshotSwapProbe swap_probe(swaps, snapshot_bodies);
     std::array<SnapshotStoreSample, snapshot_swaps> store_samples{};
     std::size_t swap_count = 0;
-    std::exception_ptr swap_error;
     std::jthread swapper([&]() {
-        swaps.wait_for_start();
-        if (swaps.wait_for_first_reply() == 0) return;
         try {
+            swaps.wait_for_start();
             for (auto& ns : prebuilt_snaps) {
-                if (swaps.stopped()) return;
+                const auto earliest_ns = swap_count == 0 ? 0 : store_samples[swap_count - 1].end_ns + min_store_gap.count();
+                if (!swap_probe.before_store(swap_count, earliest_ns)) {
+                    swap_probe.cancel();
+                    return;
+                }
+                if (swap_count == 0) swap_probe.start_measurement();
                 auto& store = store_samples[swap_count];
                 store.begin_ns = monotonic_ns();
                 pubs.store_snapshot(std::move(ns));
                 store.end_ns = monotonic_ns();
+                swap_probe.store_returned();
                 if (++swap_count == prebuilt_snaps.size()) {
                     swaps.driver_covered(store.end_ns);
-                } else {
-                    std::this_thread::sleep_for(swap_wait);
                 }
             }
         } catch (...) {
-            swap_error = std::current_exception();
-            swaps.cancel_start();
+            swap_probe.cancel(std::current_exception());
         }
     });
     LatencySummary full_swap;
     const auto s_swap = [&] {
         try {
-            return run_keepalive_probes(port, "/api/binary/article/1.aeds", 4, 500, &swaps, nullptr, &full_swap, true);
+            return run_keepalive_probes(port, "/api/binary/article/1.aeds", SnapshotSwapProbe::clients,
+                                       SnapshotSwapProbe::attempts_per_client, &swaps, nullptr, &full_swap, true,
+                                       nullptr, &swap_probe);
         } catch (...) {
-            swaps.cancel_start();
+            swap_probe.cancel();
             throw;
         }
     }();
     swapper.join();
     stage.active.store(false, std::memory_order_release);
-    if (swap_error) std::rethrow_exception(swap_error);
     print_summary("[C] Under 20 Live Snapshot Swaps (1 IO)", s_swap, std::format(" [swaps={}]", swap_count));
     stage.report("[C] First 2,000 Snapshot Probes", s_swap);
     if (full_swap.attempted > s_swap.attempted) print_summary("[C] Full Snapshot Swap Window", full_swap);
     stage.report("[C] Full Snapshot Swap Window", full_swap);
-    report_snapshot_swap_timeline(swaps.start_ns(), std::span{store_samples}.first(swap_count), swap_wait,
+    const auto stores = std::span{store_samples}.first(swap_count);
+    const auto measurement_start_ns = swap_probe.measurement_start_ns();
+    report_snapshot_swap_timeline(swaps.start_ns(), measurement_start_ns, stores, swap_probe.replies(), min_store_gap,
                                   original_snapshot_destruction, s_swap, full_swap);
-    check(swap_count == prebuilt_snaps.size() && swaps.covered(),
-          "Scenario C: the hot requests bracketed all 20 swaps before the probe deadline");
+    if (swap_probe.error()) std::rethrow_exception(swap_probe.error());
+    check(swap_count == prebuilt_snaps.size() && swap_probe.covered() && swaps.covered(),
+          "Scenario C: initial probes read all 20 installed generations and the full window covered the last swap");
+    check(responses_match_swap_timeline(measurement_start_ns, stores, full_swap.stage_samples),
+          "Scenario C: successful measured replies matched generations available during their requests");
     const auto swap_window_passes = [](const LatencySummary& summary) {
         return summary.total_failures() == summary.transient_503 &&
             summary.ok_200 + summary.transient_503 == summary.attempted &&
