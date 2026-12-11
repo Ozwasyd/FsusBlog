@@ -4,14 +4,14 @@
 > **Audience**: Frontend engineers and full-stack contributors
 > **Authority**: Implemented in `web/package.json`, `web/vite.config.ts`, `web/src/main.ts`, `web/src/adminWorkspaceRoutes.ts`, and `web/contracts/`.
 
-The FsusBlogV3 web client lives under `web/` as a Vue 3.5 / TypeScript application (`web/src/`) paired with shared binary/AEDS TypeScript contracts (`web/contracts/`, importing cross-stack JSON schemas directly from root `contracts/`). It consumes the published `@ozwasyd/fsusui@2.0.1-preview.2` npm package via public ESM entry points only, including its bundled native WebAssembly assets.
+The FsusBlogV3 web client lives under `web/` as a Vue 3.5 / TypeScript application (`web/src/`) paired with shared binary/AEDS TypeScript contracts (`web/contracts/`, importing cross-stack JSON schemas directly from root `contracts/`). It consumes the published `@ozwasyd/fsusui@2.0.1` npm package via public ESM entry points only, including its bundled native WebAssembly assets.
 
-## 1. Stack & `@ozwasyd/fsusui@2.0.1-preview.2` Consumption
+## 1. Stack & `@ozwasyd/fsusui@2.0.1` Consumption
 
 Defined in [`web/package.json`](../web/package.json):
 
 - **Core Runtime**: `vue@3.5.32`, `vue-router@4.6.4`, `vite@7.3.1`, `typescript@6.0.2`, `vue-tsc@3.2.6`, `sass@1.99.0`, package manager `pnpm@10.33.0`.
-- **UI & Rich Rendering**: `@ozwasyd/fsusui@2.0.1-preview.2`, `@fontsource/google-sans@5.2.1`, and optional Markdown peer renderers `katex@0.17.0`, `mermaid@11.17.2`, and `shiki@4.6.0`.
+- **UI & Rich Rendering**: `@ozwasyd/fsusui@2.0.1`, `@fontsource/google-sans@5.2.1`, and optional Markdown peer renderers `katex@0.17.0`, `mermaid@11.17.2`, and `shiki@4.6.0`.
 - **Public Entry Points Only**: Imports strictly from documented package subpaths:
   - `@ozwasyd/fsusui`
   - `@ozwasyd/fsusui/styles/fsus.css`, `@ozwasyd/fsusui/styles/markdown.css`

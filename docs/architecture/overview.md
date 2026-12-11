@@ -4,7 +4,7 @@
 > **Audience**: Maintainers, contributors, and deployment engineers
 > **Authority**: Authoritative entry points are `src/server_main/server_main.cpp`, `src/http_public/`, `src/pg_storage/`, `src/server_domains/`, and `src/cli_worker/`.
 
-FsusBlogV3 is a deployment-oriented, modular-monolith content platform written in **pure C++23 Named Modules** (`import std;`) with zero external C/C++ runtime library dependencies, backed by **PostgreSQL 18**, an optional **Redis 7** L2 cache/invalidation bus, and a **Vue 3.5 / TypeScript** SPA (`web/`) consuming `@ozwasyd/fsusui@2.0.1-preview.2`.
+FsusBlogV3 is a deployment-oriented, modular-monolith content platform written in **pure C++23 Named Modules** (`import std;`) with zero external C/C++ runtime library dependencies, backed by **PostgreSQL 18**, an optional **Redis 7** L2 cache/invalidation bus, and a **Vue 3.5 / TypeScript** SPA (`web/`) consuming `@ozwasyd/fsusui@2.0.1`.
 
 ## 1. Design Philosophy & V1+V2 Fusion
 

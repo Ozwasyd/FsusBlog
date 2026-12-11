@@ -8,6 +8,8 @@ All notable changes to FsusBlogV3 are documented in this file.
 
 ## [Unreleased]
 
+- Updated the web frontend to the stable `@ozwasyd/fsusui@2.0.1` release.
+
 ## [1.0.0]
 
 The first stable FsusBlogV3 release brings the V2 publishing platform and V1-Fusion extensions together in a native PostgreSQL 18 deployment. See the [deployment guide](deploy/README.md) for setup and the [migration guide](docs/migration.md) for importing historical V1 data.

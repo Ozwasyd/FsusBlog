@@ -498,7 +498,7 @@ SQL
         '介绍 FsusBlogV3 纯 C++23 模块化原生架构、后量子签名、Vite HMR 联动 FsusUI 与 AEDS 帧调试方式。' \
         Engineering "'cpp23', 'postgresql', 'aeds', 'pqc'" <<'ARTICLE'
          'FsusBlogV3 本地开发与 AEDS 二进制协议导览',
-         E'## 欢迎使用 FsusBlogV3\n\n这是一篇用于本地热重载与全栈演示的示例文章。\n\n- 后端运行在零外部依赖的 **C++23 Named Modules**（`fsusblog-server`）+ **PostgreSQL 18** 原生线协议引擎之上\n- 内置 **NIST FIPS 203/204/205** 后量子密码学（ML-KEM-768、ML-DSA-65、SLH-DSA-192s）与全链路 PQ-TLS / HTTP/2 / HTTP/3\n- 前端通过 Vite HMR 消费 `@ozwasyd/fsusui@2.0.1-preview.2` 组件、原生 Markdown Wasm 与独立 `wasm32` PQC 核\n- 全部运行时业务接口统一采用 `AEDS v2` 二进制帧\n\n```ts\n// 在浏览器控制台开启 AEDS 二进制帧调试日志\nwindow.__fsusDebug?.aeds(true)\n```\n',
+         E'## 欢迎使用 FsusBlogV3\n\n这是一篇用于本地热重载与全栈演示的示例文章。\n\n- 后端运行在零外部依赖的 **C++23 Named Modules**（`fsusblog-server`）+ **PostgreSQL 18** 原生线协议引擎之上\n- 内置 **NIST FIPS 203/204/205** 后量子密码学（ML-KEM-768、ML-DSA-65、SLH-DSA-192s）与全链路 PQ-TLS / HTTP/2 / HTTP/3\n- 前端通过 Vite HMR 消费 `@ozwasyd/fsusui@2.0.1` 组件、原生 Markdown Wasm 与独立 `wasm32` PQC 核\n- 全部运行时业务接口统一采用 `AEDS v2` 二进制帧\n\n```ts\n// 在浏览器控制台开启 AEDS 二进制帧调试日志\nwindow.__fsusDebug?.aeds(true)\n```\n',
 ARTICLE
       write_demo_article 2 '1 day' \
         'Notes on reading typography, FsusUI token discipline, and live local iteration.' \
