@@ -1098,6 +1098,34 @@ struct SchemaVerificationReport {
 
 [[nodiscard]] SchemaVerificationReport verify_current_schema(PgConnection& conn, SchemaAdmission admission = {});
 
+namespace lease_detail {
+
+inline constexpr std::int64_t kStopped = -1;
+inline constexpr std::int64_t kDead = -2;
+
+[[nodiscard]] inline bool replace_observed_deadline(
+    std::atomic<std::int64_t>& deadline, std::int64_t& observed, std::int64_t next) noexcept {
+    return observed > 0 && deadline.compare_exchange_strong(observed, next, std::memory_order_acq_rel);
+}
+
+template<class ReadClock>
+[[nodiscard]] inline bool check_current(std::atomic<std::int64_t>& deadline,
+                                        std::int64_t& observed, ReadClock read_clock) noexcept {
+    while (observed > 0) {
+        if (read_clock() < observed) return true;
+        if (replace_observed_deadline(deadline, observed, kDead)) return false;
+        // A concurrent renewal may already be expired by the time this reader sees it.
+    }
+    return false;
+}
+
+inline void mark_dead(std::atomic<std::int64_t>& deadline) noexcept {
+    auto observed = deadline.load(std::memory_order_acquire);
+    while (observed > 0 && !replace_observed_deadline(deadline, observed, kDead)) {}
+}
+
+} // namespace lease_detail
+
 class InstanceLease {
 public:
     explicit InstanceLease(const PgConnectionConfig& base_cfg);
@@ -1109,11 +1137,8 @@ public:
     void stop() noexcept;
 
     [[nodiscard]] bool is_current() const noexcept {
-        std::int64_t deadline = valid_until_ns_.load(std::memory_order_acquire);
-        if (deadline <= 0) return false;
-        if (monotonic_ns() < deadline) return true;
-        valid_until_ns_.compare_exchange_strong(deadline, -2, std::memory_order_acq_rel);
-        return false;
+        auto observed = valid_until_ns_.load(std::memory_order_acquire);
+        return lease_detail::check_current(valid_until_ns_, observed, [] { return monotonic_ns(); });
     }
 
     [[nodiscard]] const std::atomic<std::int64_t>* valid_until_ns_ptr() const noexcept {
@@ -1201,7 +1226,7 @@ private:
     std::int64_t owner_backend_start_us_ = 0;
     std::int64_t owner_epoch_ = 0;
     SchemaVerificationReport report_{};
-    mutable std::atomic<std::int64_t> valid_until_ns_{-1};
+    mutable std::atomic<std::int64_t> valid_until_ns_{lease_detail::kStopped};
     std::atomic<bool> stop_requested_{false};
     std::jthread monitor_thread_;
 };

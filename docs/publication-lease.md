@@ -44,8 +44,9 @@ sequenceDiagram
 
 ## 3. Monotonic Heartbeat and Fail-Closed Expiry
 
-- **`monitor_thread_`**: Probes `verify_ownership_on(*owner_)` every `kHeartbeatIntervalMs = 250 ms`. On success, extends `valid_until_ns_ = probe_start_ns + 1 s` (using the timestamp captured **before** the query so network stalls shrink rather than stretch the safety margin).
-- **Latched Death (`-2`)**: On any probe error, lost ownership, or monotonic expiry (`monotonic_ns() >= deadline`), `valid_until_ns_` is CAS-latched to `-2` (permanently dead for the process lifetime).
+- **`monitor_thread_`** checks the monotonic deadline every 250 ms before probing PostgreSQL ownership. An expired deadline is latched without starting a probe. A successful probe uses one compare-and-exchange to replace the observed positive deadline with the probe start time plus 1 second. A probe that takes at least 1 second latches expiry.
+- **Latched death (`-2`)** follows a failed ownership probe or an observed expiry. A hard ownership failure can latch any current positive deadline. Expiry can latch only the deadline it observed and honors a concurrent renewal that is still current.
+- **Stopped (`-1`)** is set before joining the monitor and releasing its PostgreSQL owner connection. Neither an in-flight renewal nor a hard ownership failure can change a negative state. A fresh start acquires and verifies ownership before publishing a positive deadline.
 - **Zero-Syscall Read Checks**: `is_current()` performs an atomic load against `monotonic_ns()`, enabling lock-free lease validation on every hot read, paced `sendfile` chunk (`sendfile_still_valid`), `/health/ready`, and `/readyz`.
 
 ## 4. 1-RTT Protected Transaction Fencing (`run_protected`)
@@ -57,7 +58,7 @@ Every authoritative state mutation executes through `lease.run_protected(...)` o
    - `BEGIN ISOLATION LEVEL <level>`
    - `SELECT pg_catalog.pg_advisory_xact_lock_shared(HandoffClass, HandoffObject)`
    - `SELECT EXISTS(...)` verifying `public.instance_lease_state` (`epoch = owner_epoch_`, `owner_pid = owner_pid_`) joined with O(1) `pg_catalog.pg_stat_get_activity(owner_pid_)` (`backend_start = owner_backend_start_us_`), eliminating `pg_locks` 16-partition `LockMgrLock` contention on every transaction while `monitor_thread_` validates the full `pg_locks` ownership lock every 250 ms.
-3. If `!is_current()` or ownership returned `false`, rolls back immediately, latches `valid_until_ns_ = -2`, and throws HTTP `503`.
+3. If the deadline is no longer current or ownership verification fails, rolls back immediately and throws HTTP `503`. A failed ownership check latches any still-positive deadline.
 4. Executes caller transaction body `fn(db)`.
 5. Re-checks `require_current()` immediately before `COMMIT` and again after `COMMIT`.
 
