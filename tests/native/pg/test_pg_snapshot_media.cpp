@@ -7,6 +7,7 @@ import fsus.pg;
 import fsus.http;
 import fsus.server.context;
 import fsus.server.domains;
+import fsus.zip;
 import fsus.test;
 import fsus.test.http;
 import fsus.test.pg;
@@ -909,6 +910,16 @@ void test_pg_cold_artifact_format_parity() {
     fsus::test::SeedOptions opts{};
     opts.num_articles = 20;
     (void)fsus::test::seed_dataset(db, opts);
+    (void)db.execute(
+        "WITH extended AS ("
+        "  UPDATE public.article_revision SET body = ("
+        "    SELECT string_agg(format('Publication record %s reviews archive %s and chapter %s. "
+        "      The published edition remains available alongside its supporting references.', n, n % 97, n % 61), "
+        "      chr(10) || chr(10) ORDER BY n) FROM generate_series(1, 2600) AS series(n)"
+        "  ) WHERE revision = 1 AND article_id = ("
+        "    SELECT id FROM public.article ORDER BY created_at, id LIMIT 1"
+        "  ) RETURNING article_id, body"
+        ") UPDATE public.article a SET body = ex.body FROM extended ex WHERE a.id = ex.article_id");
 
     pg::InstanceLease lease(cfg);
     require(lease.start().ok, "InstanceLease::start schema verification");
@@ -943,6 +954,22 @@ void test_pg_cold_artifact_format_parity() {
             html->detail_aeds.empty() && html->detail_aeds_gzip.empty() &&
             cold.try_resolve_article_artifact_nonblocking(src.id, Format::Aeds) == aeds,
             "Cold HTML matches prewarm bytes without doing AEDS work or displacing the cached AEDS");
+
+    const auto& large = snap1->articles.back();
+    const auto warm_large = snap1->prewarmed_articles.at(large.id);
+    cold.article_index_by_id.emplace(large.id, cold.articles.size());
+    cold.articles.push_back(large);
+    const auto cold_large = cold.resolve_article_artifact(large.id, Format::Aeds);
+    const auto& frame = warm_large->detail_aeds;
+    require(frame.size() >= 256 * 1024 && cold_large && cold_large->detail_aeds == frame,
+            "Large ArticleDetail has the same raw frame on prewarm and cold paths");
+    const auto level1 = zip::gzip_compress(frame, 1);
+    const auto level3 = zip::gzip_compress(frame, 3);
+    require(level3.size() < level1.size(), "The large fixture exercises the smaller prewarm gzip representation");
+    require(warm_large->detail_aeds_gzip == level3 && cold_large->detail_aeds_gzip == level1,
+            "Only prewarm uses the smaller representation, and cold encoding remains level 1");
+    const auto decoded = zip::gzip_decompress(warm_large->detail_aeds_gzip, frame.size());
+    require(decoded && *decoded == frame, "Prewarm gzip decodes to the exact raw ArticleDetail");
     lease.stop();
 }
 
