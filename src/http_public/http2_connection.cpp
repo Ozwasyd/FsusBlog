@@ -661,10 +661,15 @@ bool Connection::respond(std::size_t slot, http::Response response, SinkRef sink
 
     // Emit inline zero-alloc fast headers first (guaranteed non-hop-by-hop, non-security, pre-lowercased).
     for (const auto& fh : response.fast_headers()) {
-        const std::uint8_t sidx = hpack_static_idx_for_fast_header(fh.id);
-        const bool ok = sidx != 0
-            ? encoder.append_static_name(sidx, fh.value())
-            : encoder.append_known_lower(http::Response::fast_header_lower_name(fh.id), fh.value());
+        const auto static_idx = hpack_static_idx_for_fast_header(fh.id);
+        bool ok;
+        if (static_idx != 0) {
+            ok = encoder.append_static_name(static_idx, fh.value());
+        } else if (fh.id == http::Response::FastHeaderId::SearchIndexGeneration) {
+            ok = encoder.append_search_index_generation(fh.value());
+        } else {
+            ok = encoder.append_known_lower(http::Response::fast_header_lower_name(fh.id), fh.value());
+        }
         if (!ok) {
             close_resp_fd();
             return stream_error(sink, id, Internal);
