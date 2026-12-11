@@ -8,7 +8,9 @@ All notable changes to FsusBlogV3 are documented in this file.
 
 ## [Unreleased]
 
-- Updated the web frontend to the stable `@ozwasyd/fsusui@2.0.1` release.
+## [1.0.1]
+
+- Bundled the production web frontend built with the stable `@ozwasyd/fsusui@2.0.1` release, including its native Markdown WebAssembly assets.
 
 ## [1.0.0]
 
