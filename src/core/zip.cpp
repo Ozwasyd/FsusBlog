@@ -115,6 +115,10 @@ public:
     inline void write_aligned_bytes(const std::uint8_t* src, std::size_t n) {
         if (static_cast<std::size_t>((chunk_ + sizeof(chunk_)) - ptr_) < n) [[unlikely]] {
             flush_chunk();
+            if (n > sizeof(chunk_)) {
+                out_.insert(out_.end(), src, src + n);
+                return;
+            }
         }
         std::memcpy(ptr_, src, n);
         ptr_ += n;
@@ -2044,20 +2048,30 @@ std::optional<std::vector<std::uint8_t>> zlib_decompress(
 
 namespace {
 
-template<bool Adaptive>
-std::vector<std::uint8_t> write_gzip(std::span<const std::uint8_t> input, int level) {
+template<bool Adaptive, bool StoredPrefix = false>
+std::vector<std::uint8_t> write_gzip(std::span<const std::uint8_t> input, int level, std::size_t prefix_size = 0) {
     // Stage gzip header + DEFLATE stream + CRC32/ISIZE trailer inside BitWriter's 4 KiB stack chunk
     // so payloads whose compressed output fits <= 4 KiB perform ONE exact-sized vector allocation!
     std::vector<std::uint8_t> out;
     BitWriter bw(out);
     static constexpr std::uint8_t hdr[10] = {0x1F, 0x8B, 0x08, 0x00, 0, 0, 0, 0, 0x00, 0x03};
-    bw.write_aligned_bytes(hdr, 10);
-    if constexpr (Adaptive) deflate_adaptive_bw(bw, input, level);
-    else deflate_raw_bw(bw, input, level);
-    std::uint8_t trl[8];
+    bw.write_aligned_bytes(hdr, sizeof(hdr));
+    auto body = input;
+    if constexpr (StoredPrefix) {
+        // BFINAL and BTYPE are zero. The rest of the first byte pads to the stored block's LEN.
+        std::uint8_t stored[GzipStoredPrefixOffset - sizeof(hdr)]{};
+        write_u16_le(stored + 1, static_cast<std::uint16_t>(prefix_size));
+        write_u16_le(stored + 3, static_cast<std::uint16_t>(~prefix_size));
+        bw.write_aligned_bytes(stored, sizeof(stored));
+        bw.write_aligned_bytes(input.data(), prefix_size);
+        body = input.subspan(prefix_size);
+    }
+    if constexpr (Adaptive) deflate_adaptive_bw(bw, body, level);
+    else deflate_raw_bw(bw, body, level);
+    std::uint8_t trl[GzipTrailerSize];
     write_u32_le(trl, crc32(input));
     write_u32_le(trl + 4, static_cast<std::uint32_t>(input.size()));
-    bw.write_aligned_bytes(trl, 8);
+    bw.write_aligned_bytes(trl, sizeof(trl));
     bw.finish();
     return out;
 }
@@ -2071,6 +2085,14 @@ std::vector<std::uint8_t> gzip_compress(std::span<const std::uint8_t> input, int
 std::vector<std::uint8_t> gzip_compress_adaptive(std::span<const std::uint8_t> input, int level) {
     if (level <= 0 || input.empty()) return gzip_compress(input, level);
     return write_gzip<true>(input, level);
+}
+
+std::vector<std::uint8_t> gzip_compress_adaptive_with_stored_prefix(
+    std::span<const std::uint8_t> input, std::size_t prefix_size) {
+    if (prefix_size == 0 || prefix_size >= input.size() || prefix_size > std::numeric_limits<std::uint16_t>::max()) {
+        return {};
+    }
+    return write_gzip<true, true>(input, 1, prefix_size);
 }
 
 std::optional<std::vector<std::uint8_t>> gzip_decompress(

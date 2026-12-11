@@ -253,6 +253,10 @@ private:
 constexpr std::size_t kMinimumPrecompressedBytes = 1024;
 constexpr std::size_t kMaximumPrecompressedBytes = 4 * 1024 * 1024;
 constexpr std::size_t kLargeArticleDetailGzipBytes = 256 * 1024;
+constexpr std::size_t kArticleDetailViewsOffset = wire::Aeds::HeaderSize +
+    wire::layouts::ArticleDetailHeaderSize + wire::layouts::ArticleViewsOffset;
+constexpr std::size_t kArticleDetailViewsPrefixBytes = kArticleDetailViewsOffset + sizeof(std::int32_t);
+static_assert(kArticleDetailViewsPrefixBytes < kLargeArticleDetailGzipBytes);
 
 [[nodiscard]] std::vector<std::uint8_t> maybe_precompress_gzip(std::span<const std::uint8_t> raw, int level = 1) {
     if (raw.size() < kMinimumPrecompressedBytes || raw.size() > kMaximumPrecompressedBytes) return {};
@@ -292,6 +296,7 @@ constexpr std::size_t kLargeArticleDetailGzipBytes = 256 * 1024;
     feed_i32(a.publication_no);
     feed_i32(a.views);
     feed_i64(a.created_at_ms);
+    feed_i64(a.scheduled_at_ms);
     feed_i64(a.published_at_ms);
     feed_i64(a.updated_at_ms);
     feed_i32(a.category_id);
@@ -370,12 +375,12 @@ constexpr std::size_t kLargeArticleDetailGzipBytes = 256 * 1024;
            a.contact_email == b.contact_email;
 }
 
-[[nodiscard]] bool article_artifact_meta_equal(
+[[nodiscard]] bool article_artifact_meta_equal_except_views(
     const contracts::PublishedArticleRecord& a,
     const contracts::PublishedArticleRecord& b) noexcept {
     if (a.id != b.id || a.revision != b.revision || a.revision_no != b.revision_no ||
         a.published_generation != b.published_generation || a.publication_no != b.publication_no ||
-        a.views != b.views || a.created_at_ms != b.created_at_ms ||
+        a.created_at_ms != b.created_at_ms || a.scheduled_at_ms != b.scheduled_at_ms ||
         a.published_at_ms != b.published_at_ms || a.updated_at_ms != b.updated_at_ms ||
         a.category_id != b.category_id || a.category_name != b.category_name ||
         a.cover_url != b.cover_url || a.tags.size() != b.tags.size() ||
@@ -399,6 +404,51 @@ constexpr std::size_t kLargeArticleDetailGzipBytes = 256 * 1024;
         }
     }
     return true;
+}
+
+[[nodiscard]] bool article_artifact_meta_equal(
+    const contracts::PublishedArticleRecord& a,
+    const contracts::PublishedArticleRecord& b) noexcept {
+    return a.views == b.views && article_artifact_meta_equal_except_views(a, b);
+}
+
+[[nodiscard]] std::shared_ptr<const PublishedArticleArtifact> refresh_article_artifact_views(
+    const PublishedArticleArtifact& old,
+    const contracts::PublishedArticleRecord& article,
+    std::string_view site_title,
+    std::string_view base_url) {
+    auto updated = std::make_shared<PublishedArticleArtifact>();
+    updated->fingerprint = compute_article_artifact_metadata_fingerprint(article, site_title, base_url);
+    updated->has_cover = old.has_cover;
+    updated->sfc_requested = old.sfc_requested;
+    updated->detail_aeds = old.detail_aeds;
+    updated->page_html = old.page_html;
+    updated->page_html_gzip = old.page_html_gzip;
+    auto& raw = updated->detail_aeds;
+    auto& gzip = updated->detail_aeds_gzip;
+    write_i32_le(raw.data() + kArticleDetailViewsOffset, article.views);
+    wire::Aeds::seal_in_place(raw, wire::FrameType::ArticleDetail);
+
+    constexpr std::size_t suffix_offset = zip::GzipStoredPrefixOffset + kArticleDetailViewsPrefixBytes;
+    if (old.detail_gzip_has_views_prefix && old.detail_aeds_gzip.size() > suffix_offset + zip::GzipTrailerSize) {
+        gzip = old.detail_aeds_gzip;
+        // The stored block contains the views field and the AEDS checksum. The gzip ISIZE is unchanged.
+        std::memcpy(gzip.data() + zip::GzipStoredPrefixOffset, raw.data(), kArticleDetailViewsPrefixBytes);
+        write_u32_le(gzip.data() + gzip.size() - zip::GzipTrailerSize, zip::crc32(raw));
+        updated->detail_gzip_has_views_prefix = true;
+        return updated;
+    }
+    if (!old.detail_gzip_has_views_prefix && !old.detail_gzip_views_prefix_rejected) {
+        auto split = zip::gzip_compress_adaptive_with_stored_prefix(raw, kArticleDetailViewsPrefixBytes);
+        if (!split.empty() && split.size() + 64 < raw.size()) {
+            gzip = std::move(split);
+            updated->detail_gzip_has_views_prefix = true;
+            return updated;
+        }
+    }
+    updated->detail_gzip_views_prefix_rejected = true;
+    gzip = precompress_warm_article_detail_gzip(raw);
+    return updated;
 }
 
 void replace_first_substr(std::string& doc, std::string_view needle, std::string_view replacement) {
@@ -2691,15 +2741,22 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
         const auto same_neighbors = [&](std::size_t previous_index) {
             return !include_neighbors || neighbors == article_sfc_neighbors(prev_snap->articles, previous_index);
         };
-        // Zero-SHA-256 fast reuse when revision content was already reused verbatim from prev_snap
+        // A shared revision owner proves that the title, summary, and body match.
         if (can_reuse_same_base && reuse_chrome) [[likely]] {
             const std::uint32_t prev_slot = reused_prev_slot[i];
             if (prev_slot != std::numeric_limits<std::uint32_t>::max()) [[likely]] {
+                const auto& previous = prev_snap->articles[prev_slot];
                 if (auto pit = prev_snap->prewarmed_articles.find(a.id);
                     pit != prev_snap->prewarmed_articles.end() && pit->second &&
                     pit->second->has_cover == has_cov && pit->second->sfc_requested == use_sfc &&
-                    article_artifact_meta_equal(a, prev_snap->articles[prev_slot]) && same_neighbors(prev_slot)) [[likely]] {
-                    return pit->second;
+                    article_artifact_meta_equal_except_views(a, previous) && same_neighbors(prev_slot)) [[likely]] {
+                    if (a.views == previous.views) return pit->second;
+                    const auto& artifact = *pit->second;
+                    if (artifact.detail_aeds.size() >= kLargeArticleDetailGzipBytes &&
+                        artifact.detail_aeds.size() <= kMaximumPrecompressedBytes &&
+                        !artifact.detail_aeds_gzip.empty() && a.body_html == previous.body_html) {
+                        return refresh_article_artifact_views(artifact, a, source.seo.title, base);
+                    }
                 }
             }
         }
@@ -2778,8 +2835,7 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
                 if (artifact.has_cover != has_cover) return false;
                 // The binary detail includes live article metadata independently of the page shell.
                 if (format == ArticleArtifactFormat::Aeds) {
-                    return article.scheduled_at_ms == previous.scheduled_at_ms &&
-                           article_artifact_meta_equal(article, previous);
+                    return article_artifact_meta_equal(article, previous);
                 }
                 return article.published_at_ms == previous.published_at_ms &&
                        article.body_html == previous.body_html && article.cover_url == previous.cover_url;

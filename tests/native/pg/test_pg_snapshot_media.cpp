@@ -966,10 +966,95 @@ void test_pg_cold_artifact_format_parity() {
     const auto level1 = zip::gzip_compress(frame, 1);
     const auto adaptive = zip::gzip_compress_adaptive(frame);
     require(adaptive.size() < level1.size(), "The large fixture exercises the smaller prewarm gzip representation");
-    require(warm_large->detail_aeds_gzip == adaptive && cold_large->detail_aeds_gzip == level1,
-            "Only prewarm uses the smaller representation, and cold encoding remains level 1");
+    require(warm_large->detail_aeds_gzip == adaptive && cold_large->detail_aeds_gzip == level1 &&
+            !warm_large->detail_gzip_has_views_prefix && !cold_large->detail_gzip_has_views_prefix,
+            "Initial prewarm uses whole-frame adaptive gzip, and cold encoding remains level 1");
     const auto decoded = zip::gzip_decompress(warm_large->detail_aeds_gzip, frame.size());
     require(decoded && *decoded == frame, "Prewarm gzip decodes to the exact raw ArticleDetail");
+
+    constexpr std::size_t views_offset = wire::Aeds::HeaderSize + wire::layouts::ArticleDetailHeaderSize +
+                                         wire::layouts::ArticleViewsOffset;
+    constexpr std::size_t prefix_size = views_offset + sizeof(std::int32_t);
+    constexpr std::size_t gzip_header_size = 10;
+    constexpr std::size_t stored_data_offset = gzip_header_size + 5;
+    constexpr std::size_t gzip_suffix_offset = stored_data_offset + prefix_size;
+    constexpr std::size_t gzip_trailer_size = 8;
+    const auto set_views = [&](std::int32_t views) {
+        (void)db.execute_args("UPDATE public.article_read_total SET views=$2 WHERE article_id=$1", large.id, views);
+    };
+    const auto check_view_member = [&](const server::PublicSnapshot& snapshot, std::int32_t views) {
+        const auto& row = snapshot.articles.at(snapshot.article_index_by_id.at(large.id));
+        const auto artifact = snapshot.prewarmed_articles.at(large.id);
+        const auto raw = std::span(artifact->detail_aeds);
+        const auto gzip = std::span(artifact->detail_aeds_gzip);
+        require(row.views == views && snapshot.generation == snap1->generation &&
+                artifact->detail_aeds == contracts::encode_article_detail_frame(snapshot.generation, row) &&
+                read_i32_le(raw.data() + views_offset) == views &&
+                std::ranges::equal(raw.subspan(prefix_size), std::span(frame).subspan(prefix_size)),
+                "A view-only refresh changes the framed view count and preserves the raw suffix");
+        require(artifact->detail_gzip_has_views_prefix && gzip.size() > gzip_suffix_offset + gzip_trailer_size &&
+                (gzip[gzip_header_size] & 7u) == 0 &&
+                read_u16_le(gzip.data() + gzip_header_size + 1) == prefix_size &&
+                read_u16_le(gzip.data() + gzip_header_size + 3) == (0xffffu ^ prefix_size) &&
+                std::ranges::equal(gzip.subspan(stored_data_offset, prefix_size), raw.first(prefix_size)),
+                "A view-only refresh stores the exact framed prefix in a nonfinal DEFLATE block");
+        require(read_u32_le(gzip.data() + gzip.size() - 8) == zip::crc32(raw) &&
+                read_u32_le(gzip.data() + gzip.size() - 4) == raw.size(),
+                "The gzip trailer contains the CRC32 and ISIZE of the exact frame");
+        const auto inflated = zip::gzip_decompress(gzip, raw.size());
+        require(inflated && std::ranges::equal(*inflated, raw), "The prefixed gzip decodes to the exact frame");
+        require(artifact->page_html == warm_large->page_html && artifact->page_html_gzip == warm_large->page_html_gzip,
+                "Changing views preserves the raw and compressed prewarmed HTML");
+        return artifact;
+    };
+
+    set_views(large.views + 1);
+    const auto first_snapshot = pubs.rebuild_from_db(snapshot_pool, pg::DbClass::PublicRead);
+    const auto first = check_view_member(*first_snapshot, large.views + 1);
+    require(first != warm_large, "The first prefixed gzip uses a new immutable artifact");
+    const auto first_raw = first->detail_aeds;
+    const auto first_gzip = first->detail_aeds_gzip;
+
+    set_views(large.views + 257);
+    const auto second_snapshot = pubs.rebuild_from_db(snapshot_pool, pg::DbClass::PublicRead);
+    const auto second = check_view_member(*second_snapshot, large.views + 257);
+    const auto first_suffix = std::span(first_gzip).subspan(gzip_suffix_offset,
+        first_gzip.size() - gzip_suffix_offset - gzip_trailer_size);
+    const auto second_gzip = std::span(second->detail_aeds_gzip);
+    require(second != first && second_gzip.size() == first_gzip.size() &&
+            std::ranges::equal(second_gzip.subspan(gzip_suffix_offset, first_suffix.size()), first_suffix) &&
+            std::ranges::equal(second_gzip.last(4), std::span(first_gzip).last(4)),
+            "The next view change keeps the compressed suffix and ISIZE byte for byte");
+
+    const auto unchanged = pubs.rebuild_from_db(snapshot_pool, pg::DbClass::PublicRead);
+    require(unchanged->prewarmed_articles.at(large.id) == second,
+            "An unchanged rebuild reuses the prefixed artifact owner");
+
+    server::PublicSnapshot current_cold;
+    current_cold.generation = second_snapshot->generation;
+    current_cold.article_index_by_id.emplace(large.id, 0);
+    current_cold.articles.push_back(second_snapshot->articles.at(second_snapshot->article_index_by_id.at(large.id)));
+    const auto cold_after_views = current_cold.resolve_article_artifact(large.id, Format::Aeds);
+    require(cold_after_views && !cold_after_views->detail_gzip_has_views_prefix &&
+            cold_after_views->detail_aeds == second->detail_aeds &&
+            cold_after_views->detail_aeds_gzip == zip::gzip_compress(second->detail_aeds, 1),
+            "A cold request after both view changes still uses the ordinary level-1 gzip member");
+
+    set_views(large.views + 258);
+    republish_snapshot_fixture_article(db, large.id);
+    const auto republished = pubs.rebuild_from_db(snapshot_pool, pg::DbClass::PublicRead);
+    const auto& new_row = republished->articles.at(republished->article_index_by_id.at(large.id));
+    const auto fresh = republished->prewarmed_articles.at(large.id);
+    require(republished->generation != unchanged->generation && new_row.revision != large.revision &&
+            new_row.published_generation != large.published_generation && new_row.views == large.views + 258 &&
+            fresh != second && !fresh->detail_gzip_has_views_prefix &&
+            fresh->detail_aeds == contracts::encode_article_detail_frame(republished->generation, new_row) &&
+            fresh->detail_aeds_gzip == zip::gzip_compress_adaptive(fresh->detail_aeds) &&
+            fresh->page_html != second->page_html,
+            "Republishing with a view change invalidates the prior coordinates and rebuilds ordinary artifacts");
+    require(first->detail_aeds == first_raw && first->detail_aeds_gzip == first_gzip &&
+            warm_large->detail_aeds == cold_large->detail_aeds && warm_large->detail_aeds_gzip == adaptive,
+            "Snapshots still holding the old artifacts observe their original immutable bytes");
     lease.stop();
 }
 

@@ -77,6 +77,8 @@ Sitemap assembly writes site routes, articles and taxonomy URLs directly into pa
 
 When a snapshot prewarms an ArticleDetail AEDS frame from 256 KiB through 4 MiB, it performs one level-1 LZ77 search. The encoder selects the lower bit cost of fixed and dynamic Huffman coding for each block, including the dynamic header, and buffers at most 128 KiB of tokens per active encode. The LZ77 window continues across blocks. An admitted gzip member is stored alongside the raw frame and reused with the artifact. Cold article rendering uses the ordinary level-1 encoder and decodes to the same AEDS frame as prewarmed responses.
 
+When only the view count changes on a large prewarmed ArticleDetail with admitted gzip, matching revision text, metadata, and shell inputs allow the refresh to copy the existing HTML and patch the AEDS frame. The first such refresh can place the view count and AEDS checksum in an initial stored DEFLATE block. Later refreshes copy the gzip member, update the stored prefix and trailer checksum, and reuse the encoded suffix. A prefix that fails gzip admission leaves the whole-frame encoder selected for subsequent view changes to the same article artifact. Changed publication, revision, or rendering inputs build a fresh artifact under the usual snapshot publication fence.
+
 The [public article SFC renderer](vue-sfc-artifacts.md#public-article-route) uses at most 32 of the existing Tier-1 slots by default and adds no cold rendering work. An explicit article ID can replace that selection with a single slot beyond the Tier-1 limit. Reuse checks include the article's SFC selection so a newly published or withdrawn article can move unchanged articles into or out of the default window.
 
 ## 5. Lock-Free Rate Limiting & Admission Control

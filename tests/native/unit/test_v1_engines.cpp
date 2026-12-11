@@ -306,6 +306,36 @@ void test_adaptive_huffman_roundtrip() {
     bad_size.back() ^= 1u;
     check(!zip::gzip_decompress(bad_size, repeated.size()), "Adaptive gzip rejects a corrupt ISIZE");
 
+    const auto input = std::span(repeated);
+    const auto crc = zip::crc32(input);
+    constexpr std::size_t gzip_header_size = 10, stored_data_offset = 15, trailer_size = 8;
+    for (const std::size_t prefix : {1uz, 68uz, 4096uz, 4097uz, 65535uz}) {
+        const auto encoded = zip::gzip_compress_adaptive_with_stored_prefix(input, prefix);
+        const auto gzip = std::span(encoded);
+        const auto suffix_offset = stored_data_offset + prefix;
+        require(gzip.size() > suffix_offset + trailer_size, "The stored block is followed by a compressed suffix and trailer");
+        check((gzip[gzip_header_size] & 7u) == 0 &&
+              read_u16_le(gzip.data() + gzip_header_size + 1) == prefix &&
+              read_u16_le(gzip.data() + gzip_header_size + 3) == (0xffffu ^ prefix) &&
+              std::ranges::equal(gzip.subspan(stored_data_offset, prefix), input.first(prefix)),
+              "The first DEFLATE block stores precisely the requested prefix");
+
+        const auto standalone = zip::gzip_compress_adaptive(input.subspan(prefix));
+        check(std::ranges::equal(gzip.subspan(suffix_offset, gzip.size() - suffix_offset - trailer_size),
+                                std::span(standalone).subspan(gzip_header_size,
+                                    standalone.size() - gzip_header_size - trailer_size)),
+              "The compressed suffix is independent of the first block");
+        const auto trailer = gzip.last(trailer_size);
+        const auto restored = zip::gzip_decompress(gzip, input.size());
+        check(restored && *restored == repeated && read_u32_le(trailer.data()) == crc &&
+              read_u32_le(trailer.data() + sizeof(crc)) == input.size(),
+              "The stored prefix preserves the full payload, CRC32 and ISIZE");
+    }
+    for (const auto invalid : {0uz, input.size(), 65536uz}) {
+        check(zip::gzip_compress_adaptive_with_stored_prefix(input, invalid).empty(),
+              "The stored prefix requires a positive, bounded size and a nonempty suffix");
+    }
+
     std::mt19937 random(0x18f92531u);
     std::vector<std::uint8_t> mixed(256 * 1024);
     for (auto& byte : mixed) byte = static_cast<std::uint8_t>(random());
