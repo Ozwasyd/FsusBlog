@@ -1,0 +1,140 @@
+name: FsusBlogV3 Release Candidate
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/release-candidate.yml
+      - tools/release_bundle.py
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: Full SHA of the frozen commit on the selected ref
+        required: true
+        type: string
+      version:
+        description: Intended release tag
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  verify-and-package:
+    name: Release candidate (${{ matrix.platform }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: linux-x86_64
+            runner: ubuntu-24.04
+          - platform: linux-arm64
+            runner: ubuntu-24.04-arm
+          - platform: macos-arm64
+            runner: macos-15
+    env:
+      RELEASE_REVISION: ${{ inputs.revision || github.sha }}
+      RELEASE_VERSION: ${{ inputs.version || 'v0.0.0' }}
+    steps:
+      - name: Check frozen revision
+        shell: bash
+        run: |
+          test "$GITHUB_SHA" = "$RELEASE_REVISION"
+          [[ "$RELEASE_VERSION" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+
+      - name: Install Linux toolchain and PostgreSQL 18
+        if: runner.os == 'Linux'
+        shell: bash
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends curl ca-certificates gnupg lsb-release
+          sudo install -d /usr/share/postgresql-common/pgdg
+          sudo curl -fsSL -o /usr/share/postgresql-common/pgdg/apt.postgresql.org.asc https://www.postgresql.org/media/keys/ACCC4CF8.asc
+          echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt $(lsb_release -cs)-pgdg main" | sudo tee /etc/apt/sources.list.d/pgdg.list
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang-19 lld-19 libc++-19-dev libc++abi-19-dev postgresql-18
+          {
+            echo 'CLANGXX=/usr/bin/clang++-19'
+            echo 'STD_CPPM=/usr/lib/llvm-19/share/libc++/v1/std.cppm'
+            echo 'PG_BIN=/usr/lib/postgresql/18/bin'
+          } >> "$GITHUB_ENV"
+
+      - name: Install macOS toolchain and PostgreSQL 18
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          brew install llvm postgresql@18
+          {
+            echo "CLANGXX=$(brew --prefix llvm)/bin/clang++"
+            echo "STD_CPPM=$(brew --prefix llvm)/share/libc++/v1/std.cppm"
+            echo "PG_BIN=$(brew --prefix postgresql@18)/bin"
+          } >> "$GITHUB_ENV"
+
+      - name: Full clean release gate, soak and benchmarks
+        shell: bash
+        run: |
+          set -o pipefail
+          ./tools/ops-verify-release.sh --junit build/test-results 2>&1 | tee "$RUNNER_TEMP/release-build.log"
+          if grep -E '(^|: )warning:' "$RUNNER_TEMP/release-build.log"; then
+            exit 1
+          fi
+          python3 tools/test.py native --tier soak --no-build --junit build/soak-results
+          python3 tools/test.py pg-int --tier soak --no-build --junit build/soak-results
+          python3 tools/test.py bench --suite micro,pg-explain,http-protocols,mixed-arrivals --no-build
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.33.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://npm.pkg.github.com
+          scope: '@ozwasyd'
+      - name: Install locked frontend dependencies
+        working-directory: web
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: pnpm install --frozen-lockfile
+      - name: Run browser smoke and article pilot
+        if: matrix.platform == 'linux-x86_64'
+        run: |
+          pnpm --dir web exec playwright install --with-deps chromium
+          python3 tools/test.py web --no-build --junit build/test-results
+      - name: Build and check frontend assets
+        if: matrix.platform != 'linux-x86_64'
+        run: python3 tools/test.py web --skip-playwright
+
+      - name: Reproduce and verify SHA-384 release archive
+        shell: bash
+        env:
+          RELEASE_PLATFORM: ${{ matrix.platform }}
+        run: |
+          first=build/release
+          second="$RUNNER_TEMP/release-repeat"
+          bundle="fsusblog-$RELEASE_VERSION-$RELEASE_PLATFORM.tar.gz"
+          python3 tools/release_bundle.py --version "$RELEASE_VERSION" --revision "$RELEASE_REVISION" --output-dir "$first"
+          python3 tools/release_bundle.py --version "$RELEASE_VERSION" --revision "$RELEASE_REVISION" --output-dir "$second"
+          cmp "$first/$bundle" "$second/$bundle"
+          (cd "$first" && shasum -a 384 -c "$bundle.sha384")
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fsusblog-candidate-${{ matrix.platform }}
+          path: build/release/*
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: release-receipts-${{ matrix.platform }}
+          path: |
+            ${{ runner.temp }}/release-build.log
+            build/test-results/*.xml
+            build/soak-results/*.xml
