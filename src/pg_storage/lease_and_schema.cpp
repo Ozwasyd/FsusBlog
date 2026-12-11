@@ -279,7 +279,7 @@ SchemaVerificationReport InstanceLease::start(SchemaAdmission admission) {
 
 void InstanceLease::stop() noexcept {
     stop_requested_.store(true, std::memory_order_release);
-    valid_until_ns_.store(-1, std::memory_order_release);
+    valid_until_ns_.store(lease_detail::kStopped, std::memory_order_release);
     if (monitor_thread_.joinable()) {
         monitor_thread_.join();
     }
@@ -359,11 +359,11 @@ void InstanceLease::begin_and_enter_protected_tx(PgConnection& db, IsolationLeve
         }
         throw;
     }
-    if (!is_current() || !owned) {
+    if (!owned || !is_current()) {
+        if (!owned) lease_detail::mark_dead(valid_until_ns_);
         if (db.in_transaction()) {
             try { db.execute_batch_sql("ROLLBACK"); } catch (...) { db.close(); }
         }
-        valid_until_ns_.store(-2, std::memory_order_release);
         throw PublicUnavailableError();
     }
 }
@@ -453,13 +453,12 @@ std::vector<std::int64_t> InstanceLease::run_protected_pipeline_on(
             all_affected = db.execute_pipeline(heap_pipe);
         }
     } catch (const PgError& e) {
+        const bool guard_rejected = !owned && e.sqlstate == "22012";
+        if (guard_rejected) lease_detail::mark_dead(valid_until_ns_);
         if (db.in_transaction()) {
             try { db.execute_batch_sql("ROLLBACK"); } catch (...) { db.close(); }
         }
-        if (!owned && e.sqlstate == "22012") {
-            valid_until_ns_.store(-2, std::memory_order_release);
-            throw PublicUnavailableError();
-        }
+        if (guard_rejected) throw PublicUnavailableError();
         throw;
     } catch (...) {
         if (db.in_transaction()) {
@@ -468,8 +467,8 @@ std::vector<std::int64_t> InstanceLease::run_protected_pipeline_on(
         throw;
     }
 
-    if (!is_current() || !owned) {
-        valid_until_ns_.store(-2, std::memory_order_release);
+    if (!owned || !is_current()) {
+        if (!owned) lease_detail::mark_dead(valid_until_ns_);
         throw PublicUnavailableError();
     }
     std::vector<std::int64_t> out(n_user, 0);
@@ -516,13 +515,12 @@ std::int64_t InstanceLease::run_protected_returning_i64_on(
     try {
         db.execute_pipeline_discard(pipe);
     } catch (const PgError& e) {
+        const bool guard_rejected = !owned && e.sqlstate == "22012";
+        if (guard_rejected) lease_detail::mark_dead(valid_until_ns_);
         if (db.in_transaction()) {
             try { db.execute_batch_sql("ROLLBACK"); } catch (...) { db.close(); }
         }
-        if (!owned && e.sqlstate == "22012") {
-            valid_until_ns_.store(-2, std::memory_order_release);
-            throw PublicUnavailableError();
-        }
+        if (guard_rejected) throw PublicUnavailableError();
         throw;
     } catch (...) {
         if (db.in_transaction()) {
@@ -531,8 +529,8 @@ std::int64_t InstanceLease::run_protected_returning_i64_on(
         throw;
     }
 
-    if (!is_current() || !owned) {
-        valid_until_ns_.store(-2, std::memory_order_release);
+    if (!owned || !is_current()) {
+        if (!owned) lease_detail::mark_dead(valid_until_ns_);
         throw PublicUnavailableError();
     }
     return result;
@@ -542,21 +540,25 @@ void InstanceLease::heartbeat_loop() {
     while (!stop_requested_.load(std::memory_order_acquire)) {
         std::this_thread::sleep_for(std::chrono::milliseconds(kHeartbeatIntervalMs));
         if (stop_requested_.load(std::memory_order_acquire)) break;
+        auto deadline = valid_until_ns_.load(std::memory_order_acquire);
+        if (deadline <= 0) break;
+        const auto started_ns = monotonic_ns();
+        if (!lease_detail::check_current(valid_until_ns_, deadline, [started_ns] { return started_ns; })) break;
         try {
-            std::int64_t started_ns = monotonic_ns();
-            if (owner_ && owner_->is_healthy() && verify_ownership_on(*owner_)) {
-                std::int64_t prev = valid_until_ns_.load(std::memory_order_acquire);
-                if (prev > 0) {
-                    valid_until_ns_.store(started_ns + kLeaseDurationNs, std::memory_order_release);
-                }
-            } else {
-                valid_until_ns_.store(-2, std::memory_order_release);
+            if (!owner_ || !owner_->is_healthy() || !verify_ownership_on(*owner_)) {
+                lease_detail::mark_dead(valid_until_ns_);
                 break;
             }
         } catch (...) {
-            valid_until_ns_.store(-2, std::memory_order_release);
+            lease_detail::mark_dead(valid_until_ns_);
             break;
         }
+        const auto renewed_deadline = started_ns + kLeaseDurationNs;
+        if (monotonic_ns() >= renewed_deadline) {
+            lease_detail::mark_dead(valid_until_ns_);
+            break;
+        }
+        if (!lease_detail::replace_observed_deadline(valid_until_ns_, deadline, renewed_deadline)) break;
     }
 }
 

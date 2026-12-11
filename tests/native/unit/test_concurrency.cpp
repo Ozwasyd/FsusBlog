@@ -12,6 +12,73 @@ using fsus::test::require;
 
 namespace {
 
+void test_instance_lease_deadline_latch() {
+    using pg::lease_detail::check_current;
+    using pg::lease_detail::kDead;
+    using pg::lease_detail::kStopped;
+    using pg::lease_detail::mark_dead;
+    using pg::lease_detail::replace_observed_deadline;
+    constexpr std::int64_t first = 100;
+    constexpr std::int64_t renewed = 200;
+
+    for (const auto terminal : {kDead, kStopped}) {
+        std::atomic<std::int64_t> deadline{first};
+        std::latch observed{1};
+        std::latch resume{1};
+        bool extended = false;
+        std::jthread heartbeat([&] {
+            auto before_probe = deadline.load(std::memory_order_acquire);
+            observed.count_down();
+            resume.wait();
+            extended = replace_observed_deadline(deadline, before_probe, renewed);
+        });
+        observed.wait();
+        if (terminal == kDead) {
+            mark_dead(deadline);
+        } else {
+            deadline.store(kStopped, std::memory_order_release);
+        }
+        resume.count_down();
+        heartbeat.join();
+        check(!extended && deadline.load(std::memory_order_acquire) == terminal,
+              "A completed heartbeat cannot revive a dead or stopped lease");
+        mark_dead(deadline);
+        check(deadline.load(std::memory_order_acquire) == terminal,
+              "Repeating hard failure preserves the existing negative lease state");
+    }
+
+    std::atomic<std::int64_t> deadline{first};
+    std::latch observed{1};
+    std::latch resume{1};
+    bool still_current = false;
+    std::jthread expiry([&] {
+        auto before_renewal = deadline.load(std::memory_order_acquire);
+        observed.count_down();
+        resume.wait();
+        still_current = check_current(deadline, before_renewal, [] { return first; });
+    });
+    observed.wait();
+    auto before_probe = deadline.load(std::memory_order_acquire);
+    const bool extended = replace_observed_deadline(deadline, before_probe, renewed);
+    resume.count_down();
+    expiry.join();
+    check(extended && still_current && deadline.load(std::memory_order_acquire) == renewed,
+          "An expiry check using the old deadline does not invalidate a successful renewal");
+
+    auto stale = first;
+    int clock_reads = 0;
+    const auto sample_clock = [&]() { return clock_reads++ == 0 ? first : renewed; };
+    check(!check_current(deadline, stale, sample_clock) && clock_reads == 2 &&
+          deadline.load(std::memory_order_acquire) == kDead,
+          "An expiry check samples the clock again before latching an already expired renewal");
+
+    std::atomic<std::int64_t> expired{first};
+    auto before_expired_probe = first;
+    check(!check_current(expired, before_expired_probe, [] { return first; }) &&
+          expired.load(std::memory_order_acquire) == kDead,
+          "An expired deadline is latched before a heartbeat probe");
+}
+
 void test_publication_reaper_lifetimes() {
     server::SiteCapabilities caps{};
     pg::InstanceLease lease(pg::PgConnectionConfig{});
@@ -576,6 +643,8 @@ void test_lock_free_primitives_and_hot_paths() {
     std::cout << "  [PASS] Lock-Free Primitives & Hot Paths (MPSC 400K FIFO, Compact RCU, Striped Traffic, Wait-Free List Cache, Atomic GCRA, PersistentCpuBatchPool, FlatIntMap)\n";
 }
 
+const fsus::test::Registrar reg_lease_latch{"concurrency", "instance_lease_deadline_latch",
+                                         fsus::test::Tier::Fast, test_instance_lease_deadline_latch};
 const fsus::test::Registrar reg_reaper{"concurrency", "publication_reaper_lifetimes", fsus::test::Tier::Fast, test_publication_reaper_lifetimes};
 const fsus::test::Registrar reg_rcu{"concurrency", "wait_free_striped_rcu", fsus::test::Tier::Fast, test_wait_free_striped_rcu};
 const fsus::test::Registrar reg_lockfree{"concurrency", "lock_free_primitives", fsus::test::Tier::Fast, test_lock_free_primitives_and_hot_paths};
