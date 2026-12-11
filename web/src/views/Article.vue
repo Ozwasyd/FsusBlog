@@ -1,3 +1,38 @@
+<script lang="ts">
+import { resolveMarkdownAsset } from '@ozwasyd/fsusui/wasm'
+
+const markdownSimd128Probe = new Uint8Array([
+  0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 123, 3, 2, 1, 0,
+  10, 10, 1, 8, 0, 65, 0, 253, 15, 253, 98, 11,
+])
+let markdownWasmPreloadStarted = false
+
+function preloadArticleMarkdownWasm() {
+  if (markdownWasmPreloadStarted || typeof globalThis.WebAssembly?.validate !== 'function') return
+  // WebKit can fetch the full Wasm file again when the runtime consumes it.
+  if (navigator.vendor === 'Apple Computer, Inc.') return
+  const link = document.createElement('link')
+  if (!link.relList?.supports?.('preload')) return
+  try {
+    const kind = WebAssembly.validate(markdownSimd128Probe) ? 'simd' : 'basic'
+    const asset = new URL(resolveMarkdownAsset(kind).wasmUrl, location.href)
+    if (asset.origin !== location.origin || (asset.protocol !== 'http:' && asset.protocol !== 'https:') ||
+        asset.username || asset.password) return
+    markdownWasmPreloadStarted = true
+    if (performance.getEntriesByName(asset.href, 'resource').length) return
+
+    link.rel = 'preload'
+    link.as = 'fetch'
+    link.type = 'application/wasm'
+    link.crossOrigin = 'anonymous'
+    link.href = asset.href
+    document.head.append(link)
+  } catch {
+    // FsusUI still loads the runtime when rendering begins.
+  }
+}
+</script>
+
 <script setup lang="ts">
 import { t } from '../siteLocale'
 import { siteTitle } from '../siteBrand'
@@ -171,7 +206,10 @@ watch([() => route.params.id, retry], async ([id], _, cleanup) => {
     if (!current()) return
     if (value.id !== articleId) throw new ProtocolError('Unexpected article coordinates.')
     prefetchedMedia = prefetched?.images
-    if (nativeMarkdown) serverReading.value = initial?.serverReading
+    if (nativeMarkdown) {
+      serverReading.value = initial?.serverReading
+      if (!serverReading.value) preloadArticleMarkdownWasm()
+    }
     article.value = value
     document.title = `${value.title} · ${siteTitle.value}`
   } catch (cause) {

@@ -19,6 +19,7 @@ Defined in [`web/package.json`](../web/package.json):
   - `@ozwasyd/fsusui/locale` (`en`, `zhCN`)
   - `@ozwasyd/fsusui/icons`
   - `@ozwasyd/fsusui/markdown` (`FsusMarkdownRenderer`, `FsusMarkdownEditor`, `createMarkdownOutlineModel`, `createMarkdownSourceCoordinateMap`, `renderMarkdownResultWithRuntime`)
+  - `@ozwasyd/fsusui/wasm` (`initMarkdownRuntime`, `resolveMarkdownAsset`)
   - `@ozwasyd/fsusui/render-pipeline` (`provideFsusRenderPipelineContext`). Public articles select the synchronous strategy within the Markdown reader so that find, fragment links, assistive technology, and printing can reach the complete document.
   - Never import private internals (`@fsusui/*`) or forge `--el-*` legacy tokens.
 
@@ -35,6 +36,8 @@ At Vite startup and build time, `vite.config.ts` resolves `@ozwasyd/fsusui/packa
 7. `markdown-heavy-feature-frame.mjs`
 
 If any asset is missing, Vite throws immediately and aborts the build. `optimizeDeps.exclude` keeps `@ozwasyd/fsusui`, `@ozwasyd/fsusui/markdown`, and `@ozwasyd/fsusui/wasm` out of esbuild pre-bundling, sets `import.meta.env.FSUS_MARKDOWN_NATIVE = true`, and defines two explicit Rollup manual chunks (`authoring-model` and `diagram-primitives`) to isolate authoring state and diagram dependencies cleanly.
+
+Once the Vue article view accepts its ArticleDetail and has no retained server-rendered body, supported browsers can preload the same-origin Markdown Wasm asset before the renderer asks for it. The view uses the public FsusUI asset resolver and a WebAssembly SIMD feature check, and only adds the hint once per page. WebKit uses the normal loader because the preload and the renderer fetch can each transfer the full Wasm file. FsusUI owns runtime initialization and the safe rendering fallback.
 
 ## 2. Vite Dev Server Integration (`vite.config.ts`)
 

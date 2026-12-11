@@ -7,6 +7,7 @@ const ARTICLE_ID = process.env.FSUSBLOG_E2E_ARTICLE_ID || '1'
 const LONG_ARTICLE_ID = process.env.FSUSBLOG_E2E_LONG_ARTICLE_ID || '2'
 const ARTICLE_TITLE = process.env.FSUSBLOG_E2E_ARTICLE_TITLE || 'FsusBlogV3'
 const articleViewChunk = /\/assets\/Article-[^/]+\.js$/
+const articleWasmPreload = 'head link[rel="preload"][as="fetch"][type="application/wasm"]'
 
 interface PageDiagnostics {
   pageErrors: string[]
@@ -180,7 +181,7 @@ test.describe('FsusBlogV3 Web Smoke Suite', () => {
     assertCleanDiagnostics(diag)
   })
 
-  test('a long article starts while its route loads and keeps its final link reachable from the home list', async ({ page }) => {
+  test('a long article starts while its route loads and keeps its final link reachable from the home list', async ({ page, browserName }) => {
     const detailPath = `**/api/binary/article/${LONG_ARTICLE_ID}.aeds`
     let releaseDetail!: () => void
     let releaseChunk!: () => void
@@ -207,12 +208,21 @@ test.describe('FsusBlogV3 Web Smoke Suite', () => {
       releaseChunk()
       await expect(page).toHaveURL(new RegExp(`/article/${LONG_ARTICLE_ID}$`))
       await expect(page.locator('#page-content .reading-column [role="status"]')).toBeVisible()
+      await expect(page.locator(articleWasmPreload)).toHaveCount(0)
     } finally {
       releaseChunk()
       releaseDetail()
     }
     const body = page.locator('[data-fsus-article-read-body] [data-markdown-renderer][aria-busy="false"]')
     await expect(body.getByText(/^Reading record 1\. /).first()).toBeVisible()
+    const preload = page.locator(articleWasmPreload)
+    await expect(preload).toHaveCount(browserName === 'webkit' ? 0 : 1)
+    if (browserName !== 'webkit') {
+      await expect(preload).toHaveAttribute('crossorigin', 'anonymous')
+      await expect(preload).toHaveAttribute('href', /\/assets\/markdown_(?:basic|simd)-[^/]+\.wasm$/)
+      const preloadOrigin = await preload.evaluate(link => new URL((link as HTMLLinkElement).href).origin)
+      expect(preloadOrigin).toBe(new URL(page.url()).origin)
+    }
     expect(detailRequests).toBe(1)
     await body.evaluate(element => {
       const bottom = element.getBoundingClientRect().bottom
@@ -262,6 +272,7 @@ test.describe('FsusBlogV3 Web Smoke Suite', () => {
       await expect(page).toHaveURL(/\/about$/)
       await expect(page.locator('html')).toHaveAttribute('data-article-prefetch-abort', 'AbortError')
       await expect(page.locator('[data-fsus-article-read-body]')).toHaveCount(0)
+      await expect(page.locator(articleWasmPreload)).toHaveCount(0)
     } finally {
       release()
     }
@@ -393,6 +404,7 @@ test.describe('FsusBlogV3 Web Smoke Suite', () => {
       await initial.evaluate(element => window.getSelection()?.selectAllChildren(element))
       releaseEntry()
       await expect(retained.getByRole('heading', { name: heading, exact: true })).toBeVisible()
+      await expect(page.locator(articleWasmPreload)).toHaveCount(0)
       await expect(body.getByRole('heading', { name: heading, exact: true })).toHaveCount(1)
       // A slow module must leave the first paint readable through the entire wait.
       await page.waitForTimeout(2_700)
