@@ -97,3 +97,17 @@ Every runtime environment variable is documented in [Configuration Reference](..
 - [`tools/ops-zero-downtime-switch.sh`](../tools/ops-zero-downtime-switch.sh) `<CANDIDATE_URL> <ACTIVE_ADMIN_URL> <RELEASE_ID>`: Polls `/readyz`, checks `/healthz`, then prints the reverse-proxy switch and `/api/ops/deployment/{activate,drain}` sequence.
   A candidate sharing the active slot's PostgreSQL database can pass `/readyz` once it acquires the exclusive publication lease and loads a current snapshot. Follow the [publication lease cutover procedure](../docs/publication-lease.md#5-interaction-with-bluegreen-deployments--read-endpoints) before polling that candidate.
 - [`tools/ops-verify-release.sh`](../tools/ops-verify-release.sh): Executes clean ThinLTO build + 42 native self-tests + isolated PostgreSQL 18 full V1+V2+V3 E2E verification.
+
+### External timestamp receipts
+
+Install [`ops-anchor-checkpoint.py`](../tools/ops-anchor-checkpoint.py) under `/usr/local/libexec/fsusblog/` on the offline checkpoint host. Install the [RFC 3161 systemd drop-in](fsusblog-daily-checkpoint.service.d/20-rfc3161.conf) under `/etc/systemd/system/fsusblog-daily-checkpoint.service.d/` and set the independently obtained trust chain in `/etc/fsusblog/checkpoint-tsa.env`.
+
+```ini
+FSUSBLOG_CHECKPOINT_TSA_URL=https://tsa.example.net/tsr
+FSUSBLOG_CHECKPOINT_TSA_CA_FILE=/etc/fsusblog/tsa-root.pem
+FSUSBLOG_CHECKPOINT_TSA_CHAIN_FILE=/etc/fsusblog/tsa-chain.pem
+```
+
+The chain file is optional if the authority bundles the necessary certificates in its response. The daily service sends a timestamp request containing the SHA-384 imprint of the checkpoint and a nonce. It verifies the response against the configured trust chain and saves the exact checkpoint bytes and receipt using digest-specific names. Keep the receipt, checkpoint snapshot, and trust chain in the backup archive. Use `openssl ts -verify -data <snapshot.json> -in <receipt.tsr> -CAfile <tsa-root.pem>` for independent verification, adding `-untrusted <tsa-chain.pem>` when needed.
+
+Use `python3 tools/ops-anchor-checkpoint.py <daily-YYYY-MM-DD.json>` for an explicit checkpoint. With no argument, the timer uses the current UTC day and the checkpoint archive configured for `fsusblog-cli`. The archive directory must be writable by the checkpoint service. The application continues to serve the daily JSON through its integrity endpoint.

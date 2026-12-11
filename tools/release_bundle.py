@@ -38,6 +38,7 @@ def payload(root: pathlib.Path) -> dict[str, tuple[bytes, int]]:
         "LICENSE", "CHANGELOG.md", "data/pdf-render.py", "data/linux-pdf-fonts.conf",
         "deploy/README.md", "deploy/Caddyfile", "deploy/Caddyfile.admin", "deploy/nginx.conf.example",
         "deploy/fsusblog-daily-checkpoint.service", "deploy/fsusblog-daily-checkpoint.timer",
+        "deploy/fsusblog-daily-checkpoint.service.d/20-rfc3161.conf", "tools/ops-anchor-checkpoint.py",
     ):
         add(name, name)
     tracked_docs = subprocess.check_output(["git", "ls-files", "-z", "docs"], cwd=root).split(b"\0")

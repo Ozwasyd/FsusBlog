@@ -66,6 +66,7 @@ Provides cryptographic provenance and independent public verifiability for every
 - `fsusblog-cli publication-canonical verify [PUBLICATION_ID]`: Recomputes every canonical SHA-384 and Merkle root against `article_publication_canonical`.
 - `fsusblog-cli publication-transparency verify`: Walks the full `article_publication_transparency` chain verifying contiguous `seq`, `prev_sha384`, `entry_sha384`, and `publication_transparency_head`.
 - `fsusblog-cli publication-transparency checkpoint-daily-auto`: Automated by [`deploy/fsusblog-daily-checkpoint.service`](../../deploy/fsusblog-daily-checkpoint.service) and [`.timer`](../../deploy/fsusblog-daily-checkpoint.timer) (`00:15 UTC` daily, skips cleanly with exit `0` if zero entries exist).
+- An independent RFC 3161 authority can timestamp the SHA-384 imprint of the signed daily checkpoint using the [offline deployment workflow](../../deploy/README.md#external-timestamp-receipts). The operator archives the exact checkpoint bytes with their verified receipt and trust chain.
 - `fsusblog-cli article-responsibility record <ARTICLE_ID> <REVISION> <PARTY> <BASIS> <REFERENCE>`: Records offline editorial responsibility disclosures.
 
 ## 4. Security & Privacy Boundaries
