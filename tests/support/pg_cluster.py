@@ -66,6 +66,7 @@ class TempPgCluster:
         max_connections: int = 64,
         enable_ssl: bool = False,
         pg_bin: pathlib.Path | None = None,
+        listen_tcp: bool = True,
     ) -> None:
         if auth_mode not in ("scram", "trust"):
             raise ValueError(f"Unsupported auth_mode: {auth_mode}")
@@ -78,6 +79,7 @@ class TempPgCluster:
         self.max_connections = max_connections
         self.enable_ssl = enable_ssl
         self.pg_bin = pg_bin or find_pg_bin()
+        self.listen_tcp = listen_tcp
 
         self.tmp_root: pathlib.Path | None = None
         self.pg_data: pathlib.Path | None = None
@@ -90,7 +92,11 @@ class TempPgCluster:
         self.env["LC_ALL"] = "C"
 
     def __enter__(self) -> TempPgCluster:
-        self.start()
+        try:
+            self.start()
+        except BaseException:
+            self.stop()
+            raise
         return self
 
     def __exit__(self, exc_type, exc, tb) -> None:
@@ -121,7 +127,7 @@ class TempPgCluster:
         conf_lines = [
             "",
             "# FsusBlogV3 isolated test cluster (vanilla PG 18, zero extensions)",
-            "listen_addresses = '127.0.0.1'",
+            f"listen_addresses = '{'127.0.0.1' if self.listen_tcp else ''}'",
             f"port = {self.port}",
             f"unix_socket_directories = '{self.tmp_root}'",
             f"max_connections = {self.max_connections}",

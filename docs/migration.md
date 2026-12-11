@@ -119,7 +119,24 @@ All imported articles are owned by the earliest enabled administrator in `public
 - **Non-idempotent for articles & comments**: Re-running without `--dry-run` duplicates `article` and `comment` rows (only `category` and `tag` upsert by `name`).
 - **Source format limits**: SQLite reader operates on the main DB file only (checkpoint any `-wal` file before migrating; `WITHOUT ROWID` tables are unsupported); MySQL client uses plaintext TCP and `mysql_native_password` only (no TLS or `caching_sha2_password`); field truncation uses byte lengths (`std::string::substr`).
 
-## 4. Related References
+## 4. V2.1.0 Upgrade Rehearsal
+
+Use [`tools/ops-rehearse-v2-upgrade.py`](../tools/ops-rehearse-v2-upgrade.py) to verify the V2.1.0 content and identity conversion against a trusted PostgreSQL custom-format backup. Supply the backup SHA-256 from a separately retained checksum. The repository must have the V3 production binaries and built `web/dist`, and `PG_BIN` may point to the local PostgreSQL 18 tools.
+
+```sh
+python3 tools/ops-rehearse-v2-upgrade.py /path/to/v2.dump --sha256 "$V2_DUMP_SHA256"
+```
+
+The command restores the dump to a disposable PostgreSQL 18 cluster that listens only on a private Unix socket. It initializes a separate V3 database with `plan` and `apply`, loads the supported rows under active foreign keys, and verifies transformed row contents. It runs the V3 schema and canonical checks, serves the migrated articles on loopback with a DML-only role, and restores the original dump again to verify the V2 rollback data. It reports only counts and digests and removes the temporary databases and server data on exit.
+
+Pass `--candidate /path/to/new/private-directory` to retain `v3-candidate.dump`, `SHA256SUMS`, and the rehearsal report after verification. The HTTP smoke runs against a clone, so requests made during the smoke are absent from the candidate dump. Keep the original V2 archive with the candidate for rollback and historical verification.
+
+- Article, revision, publication and account identifiers are retained, as are Passkey public credentials. Access and refresh sessions, login tickets, pending challenges and consumed PoW receipts expire at the upgrade boundary.
+- Supported V2 command IDs retain their history and receive domain-separated closed-command fingerprints. Replays cannot match V3 request fingerprints. Empty property snapshots are checked against their original SHA-256 and converted to SHA-384 from the same payload.
+- The original backup retains V2 canonical digests and audit records whose hash widths changed. V3 does not issue retroactive native proof receipts. The report distinguishes the publications used in the new Merkle calculation from actual V3 canonical rows verified.
+- A populated table without a supported conversion stops the rehearsal. Examples include managed media, signed publication receipts, nonempty property snapshots, TOTP factors, recovery keys, and authoring data requiring a separate conversion. The rehearsal does not perform a live Passkey ceremony or change a production upstream. Before production cutover, verify WebAuthn and Step-Up at the canonical origin and exercise the proxy rollback before allowing user writes.
+
+## 5. Related References
 
 - Complete CLI command catalog: [CLI Reference](reference/cli.md)
 - Complete 195-table schema catalog: [Schema Reference](reference/schema.md)
