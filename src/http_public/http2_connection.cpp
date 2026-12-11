@@ -726,7 +726,7 @@ bool Connection::respond(std::size_t slot, http::Response response, SinkRef sink
     }
 
     if (response.use_static_security_headers) {
-        if (!has_trace && !meta.trace_id.empty() && !encoder.append_known_lower("x-fsus-trace-id", meta.trace_id)) {
+        if (!has_trace && !meta.trace_id.empty() && !encoder.append_trace_id(meta.trace_id)) {
             close_resp_fd();
             return stream_error(sink, id, Internal);
         }

@@ -515,6 +515,67 @@ void emit_int(std::vector<std::uint8_t>& out, unsigned prefix, unsigned flags, s
     out.push_back(static_cast<std::uint8_t>(n));
 }
 
+struct HuffmanWriter {
+    std::uint8_t* out;
+    std::uint64_t acc = 0;
+    unsigned pending_bits = 0;
+
+    constexpr void append(std::uint32_t code, unsigned width) noexcept {
+        acc = (acc << width) | code;
+        pending_bits += width;
+        while (pending_bits >= 8u) {
+            pending_bits -= 8u;
+            *out++ = static_cast<std::uint8_t>(acc >> pending_bits);
+        }
+    }
+
+    constexpr std::uint8_t* finish() noexcept {
+        if (pending_bits != 0) {
+            const unsigned pad = 8u - pending_bits;
+            *out++ = static_cast<std::uint8_t>((acc << pad) | ((1u << pad) - 1u));
+        }
+        return out;
+    }
+};
+
+constexpr std::size_t huffman_size(std::string_view input) noexcept {
+    std::size_t bits = 0;
+    for (unsigned char c : input) bits += HuffmanCodes[c].width;
+    return (bits + 7u) >> 3;
+}
+
+constexpr std::string_view TraceIdHeaderName = "x-fsus-trace-id";
+constexpr std::size_t TraceIdHexLength = 32;
+constexpr std::string_view TraceIdHexDigits = "0123456789abcdef";
+static_assert(std::ranges::all_of(TraceIdHexDigits, [](unsigned char c) {
+    return HuffmanCodes[c].width > 0 && HuffmanCodes[c].width <= 6;
+}));
+
+constexpr auto TraceIdHexCodes = [] {
+    // Width zero marks characters outside the generated trace ID alphabet.
+    std::array<std::uint16_t, 256> packed{};
+    for (unsigned char c : TraceIdHexDigits) {
+        const auto [code, width] = HuffmanCodes[c];
+        packed[c] = static_cast<std::uint16_t>((code << 3u) | width);
+    }
+    return packed;
+}();
+
+constexpr auto TraceIdNamePrefix = [] {
+    constexpr auto length = huffman_size(TraceIdHeaderName);
+    static_assert(length < TraceIdHeaderName.size() && length < 127);
+    std::array<std::uint8_t, 2 + length> prefix{};
+    prefix[0] = 0; // Literal field without indexing and with a literal name.
+    prefix[1] = static_cast<std::uint8_t>(0x80u | length);
+    HuffmanWriter writer{prefix.data() + 2};
+    for (unsigned char c : TraceIdHeaderName) {
+        const auto [code, width] = HuffmanCodes[c];
+        writer.append(code, width);
+    }
+    writer.finish();
+    return prefix;
+}();
+
 void emit_value(std::vector<std::uint8_t>& out, std::string_view value, bool allow_huffman = true) {
     if (allow_huffman && value.size() >= 6) {
         const std::size_t hlen = huffman_encoded_len(value);
@@ -568,27 +629,16 @@ void emit_lower_name(std::vector<std::uint8_t>& out, std::string_view name, bool
 } // namespace
 
 std::size_t huffman_encoded_len(std::string_view input) noexcept {
-    std::size_t bits = 0;
-    for (unsigned char c : input) bits += HuffmanCodes[c].width;
-    return (bits + 7u) >> 3;
+    return huffman_size(input);
 }
 
 void huffman_encode_into(std::string_view input, std::uint8_t* dst) noexcept {
-    std::uint64_t acc = 0;
-    unsigned nbits = 0;
+    HuffmanWriter writer{dst};
     for (unsigned char c : input) {
         const auto [code, width] = HuffmanCodes[c];
-        acc = (acc << width) | code;
-        nbits += width;
-        while (nbits >= 8u) {
-            nbits -= 8u;
-            *dst++ = static_cast<std::uint8_t>(acc >> nbits);
-        }
+        writer.append(code, width);
     }
-    if (nbits > 0u) {
-        const unsigned pad = 8u - nbits;
-        *dst++ = static_cast<std::uint8_t>((acc << pad) | ((1u << pad) - 1u));
-    }
+    writer.finish();
 }
 
 void StaticCspSlot::note_peer_table_size(std::uint32_t minimum, std::uint32_t final) noexcept {
@@ -738,6 +788,61 @@ bool ResponseEncoder::append_content_length(std::size_t size) {
     w[1] = 0x0du;
     w[2] = static_cast<std::uint8_t>(dlen);
     std::memcpy(w + 3, digits, dlen);
+    remaining_ -= cost;
+    ++fields_;
+    return true;
+}
+
+bool ResponseEncoder::append_trace_id(std::string_view trace_id) {
+    if (trace_id.size() != TraceIdHexLength) [[unlikely]] {
+        return append_known_lower(TraceIdHeaderName, trace_id);
+    }
+    constexpr std::size_t cost = 32 + TraceIdHeaderName.size() + TraceIdHexLength;
+    if (!started_ || fields_ >= MaxFields || remaining_ < cost) return false;
+
+    constexpr std::size_t group_size = 8;
+    constexpr unsigned valid_width_flag = 4;
+    static_assert(TraceIdHexLength % group_size == 0);
+    static_assert(std::ranges::all_of(TraceIdHexDigits, [](unsigned char c) {
+        return (TraceIdHexCodes[c] & valid_width_flag) != 0;
+    }));
+    // Each store can write ahead into the next group's space or the spare word.
+    constexpr auto prefix_size = TraceIdNamePrefix.size();
+    std::array<std::uint8_t, prefix_size + 1 + TraceIdHexLength * 6 / 8 + sizeof(std::uint64_t)> field;
+    auto* payload = field.data() + prefix_size + 1;
+    auto* cursor = payload;
+    std::uint64_t acc = 0;
+    unsigned pending_bits = 0;
+    for (std::size_t group = 0; group < TraceIdHexLength; group += group_size) {
+        unsigned valid = valid_width_flag;
+        for (std::size_t i = 0; i < group_size; ++i) {
+            const auto packed = TraceIdHexCodes[static_cast<unsigned char>(trace_id[group + i])];
+            const unsigned width = packed & 7u;
+            valid &= packed;
+            acc = (acc << width) | (packed >> 3u);
+            pending_bits += width;
+        }
+        if (valid == 0) [[unlikely]] return append_known_lower(TraceIdHeaderName, trace_id);
+
+        // The low bits hold at most seven carried bits followed by at most 48 fresh bits.
+        auto word = acc << (64u - pending_bits);
+        if constexpr (std::endian::native == std::endian::little) {
+            word = std::byteswap(word);
+        } else if constexpr (std::endian::native != std::endian::big) {
+            return append_known_lower(TraceIdHeaderName, trace_id);
+        }
+        std::memcpy(cursor, &word, sizeof(word));
+        cursor += pending_bits / 8u;
+        pending_bits %= 8u;
+    }
+    if (pending_bits != 0) {
+        const unsigned pad = 8u - pending_bits;
+        *cursor++ = static_cast<std::uint8_t>((acc << pad) | ((1u << pad) - 1u));
+    }
+    const auto length = static_cast<std::size_t>(cursor - payload);
+    std::memcpy(field.data(), TraceIdNamePrefix.data(), prefix_size);
+    field[prefix_size] = static_cast<std::uint8_t>(0x80u | length);
+    out_.insert(out_.end(), field.data(), cursor);
     remaining_ -= cost;
     ++fields_;
     return true;
