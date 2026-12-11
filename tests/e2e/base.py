@@ -56,6 +56,7 @@ class E2EStack:
         extra_env: dict[str, str] | None = None,
         pause_pdf: bool = False,
         enable_vault: bool = False,
+        hostname: str = "127.0.0.1",
     ) -> None:
         self.pg = TempPgCluster(prefix=prefix, db_name="fsusblog_v3", auth_mode="scram")
         self.pg.start()
@@ -95,7 +96,8 @@ class E2EStack:
 
         self.http_port = free_tcp_port()
         self.h2_port = self.http_port
-        self.origin = f"http://127.0.0.1:{self.http_port}"
+        self.hostname = hostname
+        self.origin = f"http://{hostname}:{self.http_port}"
         self.env.pop("FSUSBLOG_H2_LOOPBACK_PORT", None)
         self.env.pop("FSUSBLOG_H2_SHARED_LOOPBACK", None)
         self.env["FSUSBLOG_PUBLIC_ORIGIN"] = self.origin
@@ -111,7 +113,7 @@ class E2EStack:
         self.env["FSUSBLOG_SITE_TRAFFIC_REGIONS"] = str(self.traffic_regions_path)
         self.env["FSUSBLOG_SITE_PERSISTENT_REFRESH"] = "1"
         self.env["FSUSBLOG_READER_REGISTRATION"] = "1"
-        self.env["FSUSBLOG_PASSKEY_RP_ID"] = "127.0.0.1"
+        self.env["FSUSBLOG_PASSKEY_RP_ID"] = hostname
         self.env["FSUSBLOG_SITE_PAGES"] = "1"
         self.env["FSUSBLOG_SIGNING_KEY_ID"] = "key-v1"
         self.env["FSUSBLOG_SIGNING_KEY_PATH"] = str(self.signing_key_path)
@@ -248,13 +250,15 @@ int main(int argc, char **argv) {
         *,
         timeout: float = 10.0,
     ) -> tuple[int, dict[str, str], list[str], bytes]:
+        if self.hostname != "127.0.0.1":
+            headers = {"Host": f"{self.hostname}:{self.http_port}", **(headers or {})}
         return http_req(self.http_port, method, path, body=body, headers=headers, timeout=timeout)
 
     def ensure_admin(self) -> tuple[SoftPasskey, dict[str, str], dict[str, str]]:
         if self.admin_key is not None and self.auth_hdrs:
             return self.admin_key, self.admin_jar, self.auth_hdrs
         jar: dict[str, str] = {}
-        key = SoftPasskey("127.0.0.1", self.origin)
+        key = SoftPasskey(self.hostname, self.origin)
         st, _, sc, raw = self.req(
             "POST", "/api/v2/identity/passkey/register/begin.aeds",
             encode_aeds(32768, aeds_text(self.boot_out["ticket"])), self.base_mut,
@@ -262,7 +266,7 @@ int main(int argc, char **argv) {
         assert st == 200, f"PasskeyProvisionBegin failed: {st}"
         parse_cookie_jar(jar, sc)
         state_tok, rp_id, admin_uh, chall = decode_passkey_register_begin(raw)
-        assert rp_id == "127.0.0.1"
+        assert rp_id == self.hostname
         reg_frame = key.make_registration(state_tok, chall, admin_uh)
         st, _, sc, raw = self.req(
             "POST", "/api/v2/identity/passkey/register/complete.aeds",
@@ -274,7 +278,7 @@ int main(int argc, char **argv) {
         st, _, _, raw = self.req("POST", "/api/binary/auth/passkey/login/begin", b"", self.base_mut)
         assert st == 200
         l_state, l_rp, l_chall = decode_passkey_login_begin(raw)
-        assert l_rp == "127.0.0.1"
+        assert l_rp == self.hostname
         assert_frame = key.make_assertion(l_state, l_chall, discoverable=True)
         st, _, sc, raw = self.req("POST", "/api/binary/auth/passkey/login/complete", assert_frame, self.base_mut)
         assert st == 200 and decode_aeds(raw)[0] == 18, f"PasskeyLoginComplete failed: {st}"
@@ -299,7 +303,7 @@ int main(int argc, char **argv) {
         if self.reader_key is not None and self.reader_mut:
             return self.reader_key, self.reader_jar, self.reader_mut
         jar: dict[str, str] = {}
-        key = SoftPasskey("127.0.0.1", self.origin)
+        key = SoftPasskey(self.hostname, self.origin)
         empty_ok = encode_aeds(240, struct.pack("<I", 1))
         st, _, sc, raw = self.req(
             "POST", "/api/v2/identity/reader-registration/pow.aeds", empty_ok,
@@ -478,8 +482,9 @@ def isolated_stack(
     extra_env: dict[str, str] | None = None,
     pause_pdf: bool = False,
     enable_vault: bool = False,
+    hostname: str = "127.0.0.1",
 ) -> Iterator[E2EStack]:
-    stack = E2EStack(prefix=prefix, extra_env=extra_env, pause_pdf=pause_pdf, enable_vault=enable_vault)
+    stack = E2EStack(prefix=prefix, extra_env=extra_env, pause_pdf=pause_pdf, enable_vault=enable_vault, hostname=hostname)
     try:
         yield stack
     finally:

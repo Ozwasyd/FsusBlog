@@ -55,7 +55,7 @@ Verify:
 ## 4. CI & Nightly Coverage
 
 - **PR & `main` CI (`.github/workflows/ci.yml`)**: The `web` job enforces `pnpm install --frozen-lockfile`, `vue-tsc --noEmit`, and `vite build` on every PR and push to `main`.
-- **Nightly CI (`.github/workflows/nightly.yml`)**: The `web-playwright` job compiles `fsusblog-server`, installs Chromium, and executes the full 4-quadrant Playwright smoke suite against an isolated PostgreSQL 18 cluster. Extending Playwright coverage to authenticated Passkey/authoring/ZK interactive journeys remains a release-exit gate tracked in [Release Readiness Matrix](releases/readiness.md).
+- **Nightly CI (`.github/workflows/nightly.yml`)**: The `web-playwright` job compiles `fsusblog-server`, installs Chromium, and executes the 4-quadrant Playwright suite against an isolated PostgreSQL 18 cluster. The release journeys register and use real browser Passkeys with a Chromium virtual authenticator, save and reload a draft, create a Canvas, check the authenticated Inbox WebSocket upgrade, and refresh Shield and Ops data. A separate reader journey registers, signs in, and submits a PQ anonymous comment, checking that the submission carries neither a cookie nor an authorization header. Follow the [Release Readiness Matrix](releases/readiness.md) for the frozen-commit acceptance gate.
 
 ## 5. Public Article SFC Pilot
 
