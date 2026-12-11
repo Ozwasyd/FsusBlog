@@ -612,7 +612,7 @@ bool Connection::complete(std::uint32_t id, http::Response response, SinkRef sin
     return respond(slot, std::move(response), sink, meta);
 }
 
-bool Connection::respond(std::size_t slot, http::Response response, SinkRef sink, ResponseMeta meta) {
+bool Connection::respond(std::size_t slot, http::Response&& response, SinkRef sink, ResponseMeta meta) {
     auto close_resp_fd = [&response]() noexcept {
         if (response.sendfile_fd >= 0) {
             sys::close_fd(response.sendfile_fd);
