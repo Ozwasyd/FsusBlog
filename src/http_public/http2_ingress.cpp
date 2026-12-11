@@ -37,12 +37,16 @@ IngressEvent Ingress::settings(const FrameView& frame) noexcept {
     }
     if (frame.payload.size() % 6 != 0) return fail(IngressEvent::FrameSizeError);
     auto candidate = settings_;
+    auto minimum_header_table_size = std::numeric_limits<std::uint32_t>::max();
     for (std::size_t offset = 0; offset < frame.payload.size(); offset += 6) {
         const auto* p = frame.payload.data() + offset;
         const auto id = (static_cast<unsigned>(p[0]) << 8) | p[1];
         const auto value = settings_value(p + 2);
         switch (id) {
-            case 1: candidate.header_table_size = value; break;
+            case 1:
+                minimum_header_table_size = std::min(minimum_header_table_size, value);
+                candidate.header_table_size = value;
+                break;
             case 2:
                 if (value > 1) return fail(IngressEvent::ProtocolError);
                 candidate.enable_push = value != 0;
@@ -63,6 +67,7 @@ IngressEvent Ingress::settings(const FrameView& frame) noexcept {
         }
     }
     settings_ = candidate;
+    minimum_header_table_size_ = std::min(minimum_header_table_size, candidate.header_table_size);
     return IngressEvent::PeerSettings;
 }
 

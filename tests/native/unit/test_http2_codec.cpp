@@ -410,6 +410,169 @@ void test_http2_protocol_hardening() {
               "HTTP/2 static security headers honor overrides, trace-id, HSTS, and strip hop-by-hop headers");
     }
 
+    // A connection indexes only its fixed CSP, in emitted header-block order.
+    {
+        Connection conn;
+        hpack::Decoder decoder;
+        std::vector<hpack::Header> fields;
+        const auto request = from_hex("82868441096c6f63616c686f7374").value();
+        const Connection::Dispatch deferred = [](std::uint32_t, http::Request&) -> std::optional<http::Response> {
+            return std::nullopt;
+        };
+        const auto settings = [&](std::span<const std::uint8_t> payload) {
+            require(conn.accept({payload, 0, 4, 0}, sink, deferred), "Apply peer SETTINGS to the CSP fixture");
+            check(out.back().type == 4 && out.back().flags == 1, "Peer SETTINGS are acknowledged");
+        };
+        const auto open = [&](std::uint32_t id) {
+            require(conn.accept({request, id, 1, 5}, sink, deferred), "Open a pending CSP fixture request");
+        };
+        const auto complete = [&](std::uint32_t id, std::string_view override_csp = {}) {
+            auto response = http::Response::text("");
+            response.use_static_security_headers = true;
+            if (!override_csp.empty()) response.set_header("Content-Security-Policy", override_csp);
+            require(conn.complete(id, std::move(response), sink), "Complete a CSP fixture request");
+        };
+        const auto headers = [&](std::uint32_t id, std::string_view status, std::string_view csp) {
+            require(out.back().type == 1 && out.back().id == id && (out.back().flags & 4) != 0,
+                    "Capture one complete HEADERS block for the selected stream");
+            auto block = out.back().payload;
+            require(decoder.decode(block, fields) == hpack::DecodeStatus::Ok,
+                    "Decode response blocks on one peer in emitted order");
+            const auto matches = [&](std::string_view name, std::string_view value) {
+                return std::ranges::count_if(fields, [name](const auto& h) { return h.name == name; }) == 1 &&
+                    std::ranges::any_of(fields, [name, value](const auto& h) { return h.name == name && h.value == value; });
+            };
+            check(matches(":status", status) && matches("content-security-policy", csp),
+                  "The intended status and one exact CSP survive HPACK");
+            return block;
+        };
+        const auto has_prefix = [](std::span<const std::uint8_t> block, std::span<const std::uint8_t> prefix) {
+            return block.size() >= prefix.size() && std::ranges::equal(block.first(prefix.size()), prefix);
+        };
+        constexpr auto default_csp = http::kStaticCspHeader;
+        constexpr std::string_view custom_csp = "default-src 'none'";
+        constexpr std::array<std::uint8_t, 3> capacity_294{0x3f, 0x87, 0x02};
+        constexpr std::array<std::uint8_t, 4> clear_then_refill{0x20, 0x3f, 0x87, 0x02};
+        constexpr std::array<std::uint8_t, 6> no_table{0, 1, 0, 0, 0, 0};
+        constexpr std::array<std::uint8_t, 6> full_table{0, 1, 0, 0, 0x10, 0};
+        constexpr std::array<std::uint8_t, 18> clear_refill_small_headers{
+            0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 0x10, 0, 0, 6, 0, 0, 0, 128
+        };
+        constexpr std::array<std::uint8_t, 6> full_headers{0, 6, 0, 0, 0x80, 0};
+
+        out.clear();
+        require(conn.begin(sink), "Begin fixed CSP indexing fixture");
+        settings({});
+        open(1);
+        open(3);
+        complete(3);
+        const auto cold = headers(3, "200", default_csp);
+        check(has_prefix(cold, capacity_294), "First HEADERS selects the 294-byte CSP table");
+        complete(1);
+        const auto warm = headers(1, "200", default_csp);
+
+        std::vector<std::uint8_t> literal;
+        hpack::ResponseEncoder stateless(literal);
+        require(stateless.begin(200) && stateless.append_known_lower("content-security-policy", default_csp),
+                "Build the ordinary literal CSP for the wire-size comparison");
+        const auto literal_csp = std::span(literal).subspan(1);
+        require(cold.size() >= capacity_294.size() + literal_csp.size(), "Cold header includes a full CSP literal");
+        const auto cold_fields = std::span(cold).subspan(capacity_294.size());
+        const auto cold_csp = cold_fields.last(literal_csp.size());
+        check(cold_csp.front() == 0x40 && std::ranges::equal(cold_csp.subspan(1), literal_csp.subspan(1)),
+              "The first default CSP is inserted with its ordinary literal bytes");
+        const auto warm_prefix = cold_fields.first(cold_fields.size() - cold_csp.size());
+        require(warm.size() == warm_prefix.size() + 1, "A warm repeat saves exactly the CSP literal minus one byte");
+        check(std::ranges::equal(std::span(warm).first(warm_prefix.size()), warm_prefix) && warm.back() == 0xbe,
+              "A warm repeat changes only the fixed CSP to dynamic index 62");
+
+        open(5);
+        complete(5, custom_csp);
+        const auto custom = headers(5, "200", custom_csp);
+        hpack::Decoder fresh;
+        check(fresh.decode(custom, fields) == hpack::DecodeStatus::Ok &&
+              fresh.decode(std::array<std::uint8_t, 1>{0xbe}, fields) == hpack::DecodeStatus::CompressionError,
+              "A custom CSP is a literal without dynamic insertion");
+        open(7);
+        complete(7);
+        check(headers(7, "200", default_csp) == warm, "A custom CSP leaves the fixed entry available");
+
+        settings(no_table);
+        open(9);
+        complete(9);
+        const auto disabled = headers(9, "200", default_csp);
+        check(disabled.size() > literal_csp.size() && disabled.front() == 0x20 &&
+              std::ranges::equal(std::span(disabled).last(literal_csp.size()), literal_csp),
+              "A zero peer table limit evicts the CSP and uses a literal");
+        settings(full_table);
+        open(11);
+        complete(11);
+        check(headers(11, "200", default_csp) == cold, "Refilling after zero inserts the fixed CSP again");
+
+        settings(clear_refill_small_headers);
+        open(13);
+        const auto before_rejection = out.size();
+        complete(13);
+        check(out.size() == before_rejection + 1 && out.back().type == 3 && out.back().id == 13,
+              "A rejected header list emits only RST_STREAM");
+        settings(full_headers);
+
+        // POST with a Content-Length above the request-body limit.
+        const auto oversized = from_hex("83868441096c6f63616c686f73740f0d083235313635383235").value();
+        require(conn.accept({oversized, 15, 1, 5}, sink, deferred), "Accept a request that emits 413 HEADERS");
+        const auto rejected = headers(15, "413", default_csp);
+        check(has_prefix(rejected, clear_then_refill),
+              "The next successful HEADERS carries the pending minimum then final table size");
+        open(17);
+        complete(17);
+        check(std::ranges::equal(headers(17, "200", default_csp), cold_fields),
+              "The 413 sends a literal without priming the fixed CSP entry");
+        open(19);
+        complete(19);
+        check(headers(19, "200", default_csp) == warm, "The next default CSP can be indexed on the same connection");
+
+        open(21);
+        open(23);
+        auto fragmented = http::Response::text("");
+        fragmented.use_static_security_headers = true;
+        // A never-indexed cookie stays literal and forces one CONTINUATION.
+        fragmented.set_header("Set-Cookie", "fixture=" + std::string(DefaultMaxFramePayload, 'x'));
+        unsigned rejected_continuations = 0;
+        const Connection::Sink reject_continuation = [&](auto hdr, auto payload, const Connection::Owner& owner) {
+            if (hdr[3] != 9) return sink(hdr, payload, owner);
+            ++rejected_continuations;
+            return false;
+        };
+        const auto before_fragment = out.size();
+        require(!conn.complete(21, std::move(fragmented), reject_continuation), "Reject the response CONTINUATION");
+        require(rejected_continuations == 1 && out.size() == before_fragment + 1 &&
+                out.back().type == 1 && out.back().id == 21 && (out.back().flags & 4) == 0,
+                "Only the first HEADERS fragment was accepted by the sink");
+        complete(23);
+        check(conn.is_stopped() && !conn.accept({request, 25, 1, 5}, sink, deferred) &&
+              !conn.pump(sink) && !conn.goaway(sink) && out.size() == before_fragment + 1,
+              "A rejected CONTINUATION prevents further frames on the stopped connection");
+
+        conn.reset_for_reuse({});
+        out.clear();
+        require(conn.begin(sink), "Begin a new connection with the recycled wrapper");
+        settings({});
+        const auto synchronous = [](std::uint32_t, http::Request&) -> std::optional<http::Response> {
+            auto response = http::Response::text("");
+            response.use_static_security_headers = true;
+            return response;
+        };
+        require(conn.accept({request, 1, 1, 5}, sink, synchronous),
+                "Emit a synchronous response on the recycled connection");
+        hpack::Decoder recycled_peer;
+        check(out.back().type == 1 && out.back().id == 1 && (out.back().flags & 4) != 0 &&
+              out.back().payload == cold &&
+              recycled_peer.decode(out.back().payload, fields) == hpack::DecodeStatus::Ok &&
+              std::ranges::any_of(fields, [](const auto& h) {
+                  return h.name == "content-security-policy" && h.value == http::kStaticCspHeader;
+              }), "The recycled connection selects 294 bytes and inserts the CSP for a fresh decoder");
+    }
+
     // 2. Batched receive WINDOW_UPDATE (no per-frame amplification) + FLOW_CONTROL_ERROR enforcement
     {
         Connection conn;

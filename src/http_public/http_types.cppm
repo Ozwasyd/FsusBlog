@@ -12,10 +12,7 @@ inline constexpr std::size_t kMaxHttpHeaderBytes = 32 * 1024;
 inline constexpr std::size_t kMaxHttpBodyBytes = 24 * 1024 * 1024;
 inline constexpr std::size_t BulkExportSendBudgetBytes = 256 * 1024 * 1024;
 
-inline constexpr std::string_view kStaticCspHeader =
-    "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; "
-    "img-src 'self' data: blob: https:; worker-src 'self' blob:; connect-src 'self' ws: wss:; "
-    "object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
+inline constexpr std::string_view kStaticCspHeader = http2::hpack::StaticCspValue;
 inline constexpr std::string_view kStaticHstsHeader = "max-age=31536000; includeSubDomains";
 
 enum class Method : std::uint8_t {
