@@ -86,9 +86,9 @@ Two Python 3 zero-dependency generators produce checked-in C++23 modules (automa
 - Base flags: `-std=c++23 -O3 -fomit-frame-pointer` and warnings `-Wall -Wextra -Wpedantic -Wno-unused-parameter`.
 - Linux adds `-stdlib=libc++ -pthread` (plus `-fexperimental-library` on Clang < 20 for `std::jthread`) and links with `lld` (`-fuse-ld=ld.lld-20|ld.lld-19|lld`) when ThinLTO is enabled.
 - Target ISA flags:
-  - Default ARM64: `-march=armv8-a+crc+crypto` (enables hardware AES, PMULL, SHA-256, CRC-32, NEON).
-  - Default x86_64: `-msse4.2 -maes -mpclmul` (plus `-fno-plt` on Linux).
-  - `--native`: uses `-mcpu=native` (ARM64) or `-march=native` (x86_64).
+  - Host-specific builds use `-mcpu=native` (ARM64) or `-march=native` (x86_64) by default.
+  - Portable ARM64 builds use `-march=armv8-a+crc+crypto` (hardware AES, PMULL, SHA-256, CRC-32, NEON).
+  - Portable x86_64 builds use `-march=x86-64 -msse4.2 -maes -mpclmul` (plus `-fno-plt` on Linux).
 - ThinLTO (`-flto=thin`) is enabled by default for cross-module inlining across C++23 named modules. Flag-signature drift is tracked in `build/flags.stamp` and automatically clears stale `.pcm`/`.o` artifacts when flags change.
 
 ### CLI Options for `tools/build.py`
@@ -99,6 +99,7 @@ Two Python 3 zero-dependency generators produce checked-in C++23 modules (automa
 | `--pcm-only` | Precompiles `std.pcm` and all 38 `fsus.*.pcm` interfaces without linking |
 | `--no-lto` | Disables `-flto=thin` for faster incremental local iteration |
 | `--native` | Enables host-specific `-mcpu=native` / `-march=native` codegen |
+| `--portable` | Selects the architecture baseline used by release archives |
 | `--pgo-gen` | Compiles and links with `-fprofile-instr-generate` |
 | `--pgo-use <PROFDATA>` | Compiles and links with `-fprofile-instr-use=<PROFDATA>` |
 | `--targets <LIST>` | Comma-separated target groups to compile/link: `prod`, `native-tests`, `pg-tests`, `bench`, `all` (default `prod`) |

@@ -43,6 +43,7 @@ def build_targets(
     *,
     clean: bool = False,
     no_lto: bool = False,
+    portable: bool = False,
     jobs: int | None = None,
 ) -> None:
     cmd = [sys.executable, str(REPO_ROOT / "tools" / "build.py")]
@@ -50,6 +51,8 @@ def build_targets(
         cmd.append("--clean")
     if no_lto:
         cmd.append("--no-lto")
+    if portable:
+        cmd.append("--portable")
     if jobs is not None:
         cmd.extend(["-j", str(jobs)])
     if targets:

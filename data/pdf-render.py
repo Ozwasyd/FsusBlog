@@ -97,9 +97,12 @@ def admit_linux():
         pass
     else:
         raise RuntimeError('host files were visible')
-    require_denied(lambda: open('/render/fonts.conf', 'r+b'), (errno.EROFS,))
+    font_config = '/render/fonts.conf'
+    if not os.statvfs(font_config).f_flag & os.ST_RDONLY:
+        raise RuntimeError('font configuration is not mounted read-only')
+    require_denied(lambda: open(font_config, 'r+b'), (errno.EACCES, errno.EROFS))
     require_denied(lambda: os.execve('/fsus-unavailable', ['/fsus-unavailable'], {}))
-    if os.environ.get('FONTCONFIG_FILE') != '/render/fonts.conf':
+    if os.environ.get('FONTCONFIG_FILE') != font_config:
         raise RuntimeError('font configuration was not fixed')
     font = Path('/render/fonts/NotoSansCJKsc-Regular.otf')
     read_verified_font(font, os.environ['FSUSBLOG_PDF_TOOL_SHA256'])

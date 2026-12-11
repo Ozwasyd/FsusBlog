@@ -1538,6 +1538,25 @@ struct HttpServer::Impl {
         return resp;
     }
 
+    std::optional<Response> admit_loopback_proxy(Request& req) {
+        if (!req.peer_is_loopback) {
+            return make_pipeline_error(req, 403, "A local reverse proxy is required.");
+        }
+        auto xff = req.header("X-Forwarded-For");
+        auto xfp = req.header("X-Forwarded-Proto");
+        if (req.header_count("X-Forwarded-For") != 1 || req.header_count("X-Forwarded-Proto") != 1 ||
+            !xff || !xfp || !is_valid_forwarded_ip(*xff) || (*xfp != "https" && *xfp != "http")) {
+            return make_pipeline_error(req, 400, "Invalid forwarding headers.");
+        }
+        req.remote_ip = std::string(*xff);
+        req.scheme = std::string(*xfp);
+        req.is_https = (*xfp == "https");
+        if (!req.is_https) {
+            return make_pipeline_error(req, 403, "Secure transport is required.");
+        }
+        return std::nullopt;
+    }
+
     Response dispatch_internal(
         Request& req,
         const Router::MatchResult* prematched,
@@ -1552,22 +1571,8 @@ struct HttpServer::Impl {
 
             if (cfg.trust_loopback_proxy) [[unlikely]] {
                 conn_lease = nullptr;
-                if (!req.peer_is_loopback) {
-                    return make_pipeline_error(req, 403, "A local reverse proxy is required.");
-                }
-                if (req.header_count("X-Forwarded-For") != 1 || req.header_count("X-Forwarded-Proto") != 1) {
-                    return make_pipeline_error(req, 400, "Invalid forwarding headers.");
-                }
-                auto xff = req.header("X-Forwarded-For");
-                auto xfp = req.header("X-Forwarded-Proto");
-                if (!xff || !xfp || !is_valid_forwarded_ip(*xff) || (*xfp != "https" && *xfp != "http")) {
-                    return make_pipeline_error(req, 400, "Invalid forwarding headers.");
-                }
-                req.remote_ip = std::string(*xff);
-                req.scheme = std::string(*xfp);
-                req.is_https = (*xfp == "https");
-                if (!req.is_https) {
-                    return make_pipeline_error(req, 403, "Secure transport is required.");
+                if (auto error = admit_loopback_proxy(req)) {
+                    return std::move(*error);
                 }
             }
 
@@ -4648,28 +4653,31 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 auto upg = req.header("Upgrade");
                 if (req.method == Method::Get && upg && ascii_iequals(*upg, "websocket")) [[unlikely]] {
                     fill_trace_id_in_place(req.trace_id);
+                    auto reject_upgrade = [&](Response response) {
+                        cs.keep_alive = false;
+                        cs.active_resp = std::move(response);
+                        serialize_http_headers_into(req, cs.active_resp, false, cs.resp_header_bytes);
+                        cs.has_active_resp = true;
+                        stop_loop = true;
+                        return try_flush_http(cs, now_ns);
+                    };
+                    if (impl_->cfg.trust_loopback_proxy) {
+                        if (auto error = impl_->admit_loopback_proxy(req)) {
+                            return reject_upgrade(std::move(*error));
+                        }
+                    }
                     bool admin_only = false;
                     const auto* wsh = impl_->router.match_websocket(req.path, admin_only);
                     auto ws_key = req.header("Sec-WebSocket-Key");
                     auto ws_ver = req.header("Sec-WebSocket-Version");
                     if (!wsh || !ws_key || !ws_ver || *ws_ver != "13" ||
                         !impl_->verify_same_origin_mutation(req, admin_only)) {
-                        cs.keep_alive = false;
-                        cs.active_resp = impl_->make_pipeline_error(req, wsh ? 403 : 404, "WebSocket upgrade rejected.");
-                        serialize_http_headers_into(req, cs.active_resp, false, cs.resp_header_bytes);
-                        cs.has_active_resp = true;
-                        stop_loop = true;
-                        return try_flush_http(cs, now_ns);
+                        return reject_upgrade(impl_->make_pipeline_error(req, wsh ? 403 : 404, "WebSocket upgrade rejected."));
                     }
                     Response reject_resp;
                     if (wsh->authorize && !wsh->authorize(req, reject_resp)) {
-                        cs.keep_alive = false;
                         impl_->apply_security_headers(req, reject_resp);
-                        cs.active_resp = std::move(reject_resp);
-                        serialize_http_headers_into(req, cs.active_resp, false, cs.resp_header_bytes);
-                        cs.has_active_resp = true;
-                        stop_loop = true;
-                        return try_flush_http(cs, now_ns);
+                        return reject_upgrade(std::move(reject_resp));
                     }
 
                     std::string accept_in = std::string(*ws_key) + "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";

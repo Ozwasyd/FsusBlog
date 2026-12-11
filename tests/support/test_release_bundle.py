@@ -5,10 +5,27 @@ import tarfile
 import tempfile
 import unittest
 
-from tools.release_bundle import write_bundle
+from tools.release_bundle import require_portable_build, write_bundle
 
 
 class ReleaseBundleTest(unittest.TestCase):
+    def test_release_requires_portable_thinlto_binaries(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = pathlib.Path(scratch)
+            stamp = root / "build/flags.stamp"
+            stamp.parent.mkdir()
+            for platform, flags in (
+                ("linux-x86_64", "-march=x86-64 -msse4.2 -maes -mpclmul"),
+                ("linux-arm64", "-march=armv8-a+crc+crypto"),
+                ("macos-arm64", "-march=armv8-a+crc+crypto"),
+            ):
+                stamp.write_text(f"-O3 -std=c++23 {flags} -flto=thin")
+                require_portable_build(root, platform)
+                for invalid in (f"{flags} -march=native -flto=thin", f"{flags} -mcpu=apple-m1 -flto=thin", flags):
+                    stamp.write_text(f"-O3 -std=c++23 {invalid}")
+                    with self.assertRaisesRegex(ValueError, "portable ThinLTO"):
+                        require_portable_build(root, platform)
+
     def test_bundle_is_reproducible_and_manifest_covers_payload(self):
         files = {"web/dist/index.html": (b"<title>FsusBlog</title>", 0o644),
                  "bin/fsusblog-server": (b"binary fixture", 0o755)}

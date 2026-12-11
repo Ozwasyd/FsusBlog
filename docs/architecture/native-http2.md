@@ -31,6 +31,7 @@ Every accepted TCP connection enters `ConnProtocol::Probing` on its owning `kque
   - On request completion, buffers exceeding `64 KiB` (`in_buf`) or `8 KiB` (`resp_header_bytes`) are reclaimed so persistent keep-alive connections do not retain multi-MiB buffers.
 - **RFC 6455 WebSockets (`SocketWsConn`)**:
   - Requires `Sec-WebSocket-Version: 13`, optionally negotiates subprotocol `fsus-inbox-wake.v2`.
+  - With `FSUSBLOG_TRUST_LOOPBACK_PROXY=1`, validates the loopback peer and forwarding headers before applying the same-origin check to the HTTPS upgrade.
   - Per-connection outbound queue limits: `kMaxPendingFrames = 64` and `kMaxPendingBytes = 512 KiB`; max inbound frame payload `64 KiB`.
 
 ## 3. Native HTTP/2 (`h2c`) Architecture
