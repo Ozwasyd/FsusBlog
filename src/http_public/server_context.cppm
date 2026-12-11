@@ -150,6 +150,8 @@ struct PublishedArticleArtifact {
     std::array<std::uint8_t, 48> fingerprint{};
     bool has_cover = false;
     bool sfc_requested = false;
+    bool detail_gzip_has_views_prefix = false;
+    bool detail_gzip_views_prefix_rejected = false;
     std::vector<std::uint8_t> detail_aeds;
     std::vector<std::uint8_t> detail_aeds_gzip;
     std::vector<std::uint8_t> page_html;

@@ -21,6 +21,14 @@ export namespace fsus::zip {
 [[nodiscard]] std::vector<std::uint8_t> gzip_compress(std::span<const std::uint8_t> input, int level = 6);
 // Uses the same LZ77 search and chooses the cheaper Huffman encoding for each bounded block.
 [[nodiscard]] std::vector<std::uint8_t> gzip_compress_adaptive(std::span<const std::uint8_t> input, int level = 1);
+
+inline constexpr std::size_t GzipStoredPrefixOffset = 10 + 5;
+inline constexpr std::size_t GzipTrailerSize = 2 * sizeof(std::uint32_t);
+// Emits one gzip member with a stored first block and an independent level-1 suffix.
+// Returns empty when prefix_size is zero, reaches the end of input, or exceeds the stored block limit.
+[[nodiscard]] std::vector<std::uint8_t> gzip_compress_adaptive_with_stored_prefix(
+    std::span<const std::uint8_t> input, std::size_t prefix_size);
+
 [[nodiscard]] std::optional<std::vector<std::uint8_t>> gzip_decompress(
     std::span<const std::uint8_t> compressed,
     std::size_t max_output_bytes = 64 * 1024 * 1024);
