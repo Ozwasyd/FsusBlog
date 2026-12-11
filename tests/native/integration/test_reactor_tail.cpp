@@ -25,11 +25,17 @@ namespace {
 
 using ProbeTraceId = std::array<char, 32>;
 
+struct ClientIoStamps {
+    std::int64_t send_return_ns = 0;
+    std::int64_t last_recv_return_ns = 0;
+};
+
 struct ClientStageSample {
     ProbeTraceId trace_id{};
     std::int64_t issued_ns = 0;
     std::int64_t completed_ns = 0;
     std::size_t generation = 0;
+    ClientIoStamps io;
 };
 
 class KeepAliveBenchClient {
@@ -48,6 +54,7 @@ public:
         std::int64_t completed_ns = 0;
         ProbeTraceId trace_id{};
         std::size_t generation = 0;
+        ClientIoStamps io;
     };
 
     [[nodiscard]] static std::string format_get_request(
@@ -66,13 +73,15 @@ public:
                       std::span<const server::PrecompressedBlob> snapshot_bodies = {}) {
         const std::int64_t t0 = monotonic_ns();
         sock_.write_all(as_bytes(req));
+        ClientIoStamps io;
+        if (capture_stage) io.send_return_ns = monotonic_ns();
 
         std::size_t hdr_end = std::string::npos;
         while (true) {
             std::string_view cur(reinterpret_cast<const char*>(rx_.data() + rx_off_), rx_.size() - rx_off_);
             hdr_end = cur.find("\r\n\r\n");
             if (hdr_end != std::string_view::npos) break;
-            refill();
+            io.last_recv_return_ns = refill(capture_stage);
         }
 
         std::string_view hdrs(reinterpret_cast<const char*>(rx_.data() + rx_off_), hdr_end);
@@ -118,7 +127,7 @@ public:
 
         const std::size_t total_need = hdr_end + 4 + cl;
         while (rx_.size() - rx_off_ < total_need) {
-            refill();
+            io.last_recv_return_ns = refill(capture_stage);
         }
         const auto body_received_ns = check_snapshot ? monotonic_ns() : 0;
         if (check_snapshot) {
@@ -135,11 +144,11 @@ public:
             rx_off_ = 0;
         }
         const std::int64_t t1 = check_snapshot ? body_received_ns : monotonic_ns();
-        return RespInfo{status, cl, is_gz, static_cast<double>(t1 - t0) / 1000.0, t0, t1, trace_id, generation};
+        return RespInfo{status, cl, is_gz, static_cast<double>(t1 - t0) / 1000.0, t0, t1, trace_id, generation, io};
     }
 
 private:
-    void refill() {
+    std::int64_t refill(bool capture_stage) {
         if (rx_off_ > 0 && rx_off_ > rx_.size() / 2) {
             rx_.erase(rx_.begin(), rx_.begin() + static_cast<std::ptrdiff_t>(rx_off_));
             rx_off_ = 0;
@@ -147,8 +156,10 @@ private:
         // recv initializes the prefix copied into rx_ below.
         std::array<std::uint8_t, 16384> tmp;
         std::size_t n = sock_.read_some(tmp);
+        const auto recv_return_ns = capture_stage ? monotonic_ns() : 0;
         if (n == 0) throw std::runtime_error("KeepAliveBenchClient EOF");
         rx_.insert(rx_.end(), tmp.data(), tmp.data() + n);
+        return recv_return_ns;
     }
 
     std::uint16_t port_;
@@ -221,6 +232,10 @@ struct StageTrace {
 
     void report(std::string_view label, const LatencySummary& summary) const {
         struct Pair { std::int64_t before_ns = 0, ready_ns = 0; };
+        struct SlowSample {
+            const ClientStageSample* client;
+            const Pair* server;
+        };
         std::unordered_map<std::string_view, Pair> by_trace;
         const auto published_before = before_count.load(std::memory_order_acquire);
         const auto published_ready = ready_count.load(std::memory_order_acquire);
@@ -238,8 +253,12 @@ struct StageTrace {
 
         std::array<std::vector<double>, 3> phase_us;
         for (auto& phase : phase_us) phase.reserve(summary.stage_samples.size());
+        std::array<std::vector<double>, 4> io_us;
+        for (auto& phase : io_us) phase.reserve(summary.stage_samples.size());
         std::size_t unmatched = 0, wall_over_gate = 0;
         std::array<std::size_t, 3> largest_over_gate{};
+        // Stored after the probes stop. The output cap keeps failures legible.
+        std::vector<SlowSample> slow;
         for (const auto& sample : summary.stage_samples) {
             const auto it = by_trace.find(std::string_view(sample.trace_id.data(), sample.trace_id.size()));
             if (it == by_trace.end() || sample.trace_id[0] == '\0' ||
@@ -255,10 +274,19 @@ struct StageTrace {
                 static_cast<double>(sample.completed_ns - it->second.ready_ns) / 1000.0,
             };
             for (std::size_t i = 0; i < phases.size(); ++i) phase_us[i].push_back(phases[i]);
+            const auto& [send_return_ns, last_recv_return_ns] = sample.io;
+            const bool has_io = send_return_ns != 0 && last_recv_return_ns != 0;
+            if (has_io) {
+                io_us[0].push_back(static_cast<double>(send_return_ns - sample.issued_ns) / 1000.0);
+                io_us[1].push_back(static_cast<double>(it->second.before_ns - send_return_ns) / 1000.0);
+                io_us[2].push_back(static_cast<double>(last_recv_return_ns - it->second.ready_ns) / 1000.0);
+                io_us[3].push_back(static_cast<double>(sample.completed_ns - last_recv_return_ns) / 1000.0);
+            }
             if (sample.completed_ns - sample.issued_ns >= 2'500'000) {
                 ++wall_over_gate;
                 const auto largest = static_cast<std::size_t>(std::ranges::max_element(phases) - phases.begin());
                 ++largest_over_gate[largest];
+                if (has_io) slow.push_back({&sample, &it->second});
             }
         }
         const auto p99 = [](std::vector<double>& values) {
@@ -274,6 +302,33 @@ struct StageTrace {
             published_before > before.size() || published_ready > ready.size(),
             p99(phase_us[0]), p99(phase_us[1]), p99(phase_us[2]), wall_over_gate,
             largest_over_gate[0], largest_over_gate[1], largest_over_gate[2]);
+        std::cout << std::format(
+            "  [stage-io] {}: matched_client_io={}/{} | P99 issue-to-send-return={:.1f}us "
+            "send-return-to-pre-route={:.1f}us ready-to-last-recv-return={:.1f}us last-recv-return-to-complete={:.1f}us\n",
+            label, io_us[0].size(), phase_us[0].size(), p99(io_us[0]), p99(io_us[1]), p99(io_us[2]), p99(io_us[3]));
+        if (wall_over_gate == 0) return;
+
+        constexpr std::size_t max_slow_rows = 32;
+        const auto rows = std::min(max_slow_rows, slow.size());
+        const auto rtt_ns = [](const SlowSample& row) { return row.client->completed_ns - row.client->issued_ns; };
+        std::ranges::partial_sort(slow, slow.begin() + static_cast<std::ptrdiff_t>(rows), std::ranges::greater{}, rtt_ns);
+        std::cout << std::format(
+            "  [stage-io] {}: shown={} matched_client_io={}/{} slow replies\n",
+            label, rows, slow.size(), wall_over_gate);
+        for (const auto& row : std::span{slow}.first(rows)) {
+            const auto& client = *row.client;
+            const auto& server = *row.server;
+            const auto& [send_return_ns, last_recv_return_ns] = client.io;
+            std::cout << std::format(
+                "  [stage-io] {}: trace={} rtt_ns={} issue_ns={} send_return_ns={} pre_route_ns={} ready_ns={} "
+                "last_recv_return_ns={} complete_ns={} | issue_to_send_return_ns={} send_return_to_pre_route_ns={} "
+                "pre_route_to_ready_ns={} ready_to_last_recv_return_ns={} last_recv_return_to_complete_ns={}\n",
+                label, std::string_view(client.trace_id.data(), client.trace_id.size()), rtt_ns(row),
+                client.issued_ns, send_return_ns, server.before_ns, server.ready_ns, last_recv_return_ns,
+                client.completed_ns, send_return_ns - client.issued_ns, server.before_ns - send_return_ns,
+                server.ready_ns - server.before_ns, last_recv_return_ns - server.ready_ns,
+                client.completed_ns - last_recv_return_ns);
+        }
     }
 };
 
@@ -665,7 +720,7 @@ LatencySummary run_keepalive_probes(std::uint16_t port, std::string_view path, i
                             measurements.per_client_ok_lats[client].push_back(r.latency_us);
                             if (capture_stage) {
                                 measurements.per_client_stages[client].push_back(
-                                    {r.trace_id, r.issued_ns, r.completed_ns, r.generation});
+                                    {r.trace_id, r.issued_ns, r.completed_ns, r.generation, r.io});
                             }
                         } else if (r.status == 503) {
                             // Never mix 503 fast-fails into 200 OK latency samples!
