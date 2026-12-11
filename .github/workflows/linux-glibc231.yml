@@ -1,0 +1,103 @@
+name: FsusBlogV3 glibc 2.31 Candidate
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/linux-glibc231.yml
+  workflow_dispatch:
+    inputs:
+      revision:
+        description: Full source commit SHA (defaults to the selected ref)
+        type: string
+
+permissions:
+  contents: read
+  packages: read
+
+jobs:
+  verify-and-package:
+    name: Debian 11 x86_64 compatibility
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    env:
+      SOURCE_REVISION: ${{ inputs.revision || github.sha }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SOURCE_REVISION }}
+          persist-credentials: false
+
+      - name: Build and verify on glibc 2.31
+        shell: bash
+        run: |
+          test "$(git rev-parse HEAD)" = "$SOURCE_REVISION"
+          docker run --rm -i --platform linux/amd64 \
+            --mount "type=bind,source=$PWD,target=/work" --workdir /work \
+            debian:11-slim bash -seuo pipefail <<'DEBIAN'
+          export DEBIAN_FRONTEND=noninteractive
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates curl
+
+          install -d /usr/share/keyrings /etc/postgresql-common
+          curl --fail --silent --show-error --location https://apt.llvm.org/llvm-snapshot.gpg.key \
+            -o /usr/share/keyrings/llvm.asc
+          curl --fail --silent --show-error --location https://www.postgresql.org/media/keys/ACCC4CF8.asc \
+            -o /usr/share/keyrings/pgdg.asc
+          echo 'deb [signed-by=/usr/share/keyrings/llvm.asc] https://apt.llvm.org/bullseye/ llvm-toolchain-bullseye-19 main' \
+            > /etc/apt/sources.list.d/llvm.list
+          echo 'deb [signed-by=/usr/share/keyrings/pgdg.asc] https://apt-archive.postgresql.org/pub/repos/apt bullseye-pgdg main' \
+            > /etc/apt/sources.list.d/pgdg.list
+          echo 'create_main_cluster = false' > /etc/postgresql-common/createcluster.conf
+          apt-get update
+          apt-get install -y --no-install-recommends \
+            binutils clang-19 lld-19 libc++-19-dev libc++abi-19-dev openssl postgresql-18 python3
+
+          useradd --uid "$(stat -c %u /work)" --create-home builder
+          runuser -u builder -- env CLANGXX=/usr/bin/clang++-19 \
+            STD_CPPM=/usr/lib/llvm-19/share/libc++/v1/std.cppm \
+            PG_BIN=/usr/lib/postgresql/18/bin bash -seuo pipefail <<'VERIFY'
+          test "$(getconf GNU_LIBC_VERSION)" = 'glibc 2.31'
+          python3 tools/build.py --portable --targets prod,native-tests,pg-tests
+          mkdir -p build/compatibility
+          for binary in fsusblog-server fsusblog-cli fsusblog-plugin-worker; do
+            echo "$binary" | tee -a build/compatibility/glibc.txt
+            ldd -v "build/bin/$binary" | tee -a build/compatibility/glibc.txt
+            readelf --version-info "build/bin/$binary" \
+              | awk '/Name: GLIBC_[0-9]/ {print $3}' | sort -Vu \
+              | tee -a build/compatibility/glibc.txt
+          done
+          if grep -q 'not found' build/compatibility/glibc.txt; then
+            echo 'Unresolved ELF dependency on Debian 11' >&2
+            exit 1
+          fi
+          python3 tools/test.py native --tier full --no-build --junit build/compatibility
+          python3 tools/test.py pg-int --tier fast --no-build --junit build/compatibility
+          python3 tools/test.py e2e --tier fast --no-build --filter test_02_public_content --junit build/compatibility
+          VERIFY
+          DEBIAN
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10.33.0
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://npm.pkg.github.com
+          scope: '@ozwasyd'
+      - name: Build the locked frontend
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          pnpm --dir web install --frozen-lockfile
+          python3 tools/test.py web --skip-playwright
+
+      - name: Package compatibility candidate
+        run: |
+          python3 tools/release_bundle.py --version v0.0.0 --revision "$SOURCE_REVISION" --output-dir build/compatibility
+          (cd build/compatibility && sha384sum -c fsusblog-v0.0.0-linux-x86_64.tar.gz.sha384)
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fsusblog-candidate-linux-x86_64-glibc231
+          path: build/compatibility/*
+          if-no-files-found: error

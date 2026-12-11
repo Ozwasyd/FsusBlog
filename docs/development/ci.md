@@ -60,6 +60,10 @@ The workflow uses Linux x86_64, Linux ARM64, and macOS ARM64 runners. Each build
 
 Each job packages its verified binaries and frontend output using `tools/release_bundle.py`, which requires a portable ThinLTO build. The job rebuilds the archive from the same inputs and compares bytes, checks the SHA-384 sidecar, and uploads the archive and checksum. Publish the downloaded archives from the successful workflow after verifying their embedded `RELEASE.json` revision against the release tag. Keep the corresponding test receipts. The job uploads candidates and has read-only repository permissions.
 
+### Debian 11 Compatibility Candidate
+
+Dispatch `linux-glibc231.yml` with the source commit SHA to build a Linux x86_64 candidate with Clang and libc++ 19 in Debian 11 (glibc 2.31). The job checks ELF dependencies and runs native tests, PostgreSQL 18 integration tests, and the public-content HTTP suite in the container. It then packages the binaries with the locked production frontend. The `fsusblog-candidate-linux-x86_64-glibc231` artifact contains the `v0.0.0` test archive, SHA-384 sidecar, and test receipts. Install the Bullseye LLVM runtime packages `libc++1-19`, `libc++abi1-19`, and `libunwind-19` to run the candidate on Debian 11.
+
 ## 5. Common CI Failure Triage
 
 - **Clang / `libc++` module errors**: Verify `CLANGXX` and `STD_CPPM` match the exact same LLVM major version (`19` or `20`). On Linux Clang 19, `tools/build.py` automatically appends `-fexperimental-library` for `std::jthread`.
