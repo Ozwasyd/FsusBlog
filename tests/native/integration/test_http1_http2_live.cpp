@@ -72,6 +72,49 @@ void test_http1_fragmented_body_pipeline() {
     server.stop();
 }
 
+void test_websocket_trusted_loopback_proxy() {
+    http::Router router;
+    http::WebSocketHandler handler{};
+    handler.authorize = [](const http::Request& req, http::Response& rejection) {
+        check(req.is_https && req.scheme == "https" && req.remote_ip == "192.0.2.1",
+              "The WebSocket authorizer receives the admitted HTTPS peer");
+        if (req.cookie("session") == "test") return true;
+        rejection = http::Response::text("Authentication required", 401);
+        return false;
+    };
+    router.add_websocket("/wake", std::move(handler), true);
+    http::RequestPipelineConfig cfg;
+    cfg.trust_loopback_proxy = true;
+    cfg.public_origin_authority = "blog.example.com";
+    cfg.public_origin_scheme = "https";
+    http::HttpServer server(router, std::move(cfg));
+    server.bind_and_start("127.0.0.1", 0, 1);
+
+    auto upgrade = [&](std::string_view origin, std::string_view headers) {
+        auto socket = sys::BlockingSocket::connect_tcp("127.0.0.1", server.bound_port(), 3000);
+        socket.write_all(as_bytes(std::format(
+            "GET /wake HTTP/1.1\r\nHost: blog.example.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
+            "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+            "Sec-WebSocket-Protocol: fsus-inbox-wake.v2\r\nOrigin: {}\r\n{}\r\n", origin, headers)));
+        return read_loopback_response(socket, "GET");
+    };
+    constexpr std::string_view origin = "https://blog.example.com";
+    constexpr std::string_view forwarded = "X-Forwarded-For: 192.0.2.1\r\nX-Forwarded-Proto: https\r\n";
+    std::string authenticated(forwarded);
+    authenticated += "Cookie: session=test\r\n";
+    auto accepted = upgrade(origin, authenticated);
+    check(accepted.status == 101 && accepted.header("Sec-WebSocket-Protocol") == "fsus-inbox-wake.v2",
+          "Authenticated HTTPS browser upgrades work through the loopback proxy");
+    check(upgrade(origin, forwarded).status == 401, "Forwarded HTTPS still requires WebSocket authorization");
+    check(upgrade("https://other.example.com", authenticated).status == 403, "Cross-origin upgrades are rejected");
+    check(upgrade(origin, "Cookie: session=test\r\n").status == 400, "Missing forwarding headers are rejected");
+    check(upgrade(origin, authenticated + "X-Forwarded-Proto: https\r\n").status == 400,
+          "Duplicate forwarding headers are rejected");
+    check(upgrade(origin, "X-Forwarded-For: 192.0.2.1\r\nX-Forwarded-Proto: http\r\n").status == 403,
+          "Forwarded plaintext upgrades are rejected");
+    server.stop();
+}
+
 void test_http2_integrated_pipeline() {
     using namespace http2;
     http::Router router;
@@ -1295,6 +1338,7 @@ void test_phase43_static_dist_cache_and_fallback() {
 // Opt-in topology probe, not an absolute latency gate or a production load test.
 
 const fsus::test::Registrar reg_h1_frag{"http1", "fragmented_body_pipeline", fsus::test::Tier::Fast, test_http1_fragmented_body_pipeline};
+const fsus::test::Registrar reg_ws_proxy{"http1", "websocket_trusted_loopback_proxy", fsus::test::Tier::Fast, test_websocket_trusted_loopback_proxy};
 const fsus::test::Registrar reg_h2_live{"http2", "integrated_pipeline", fsus::test::Tier::Fast, test_http2_integrated_pipeline};
 const fsus::test::Registrar reg_h1_live{"http1", "pipeline_router_gzip_reactor", fsus::test::Tier::Fast, test_http_pipeline_router_gzip_and_live_reactor};
 const fsus::test::Registrar reg_h1_w4{"http1", "wave4_smuggling_and_boundaries", fsus::test::Tier::Fast, test_http1_wave4_smuggling_boundaries_and_inline_flush};
