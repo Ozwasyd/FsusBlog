@@ -251,12 +251,24 @@ private:
     char text_[11] = "0000-00-00";
 };
 constexpr std::size_t kMinimumPrecompressedBytes = 1024;
+constexpr std::size_t kMaximumPrecompressedBytes = 4 * 1024 * 1024;
+constexpr std::size_t kLargeArticleDetailGzipBytes = 256 * 1024;
 
 [[nodiscard]] std::vector<std::uint8_t> maybe_precompress_gzip(std::span<const std::uint8_t> raw, int level = 1) {
-    if (raw.size() < kMinimumPrecompressedBytes || raw.size() > 4 * 1024 * 1024) return {};
+    if (raw.size() < kMinimumPrecompressedBytes || raw.size() > kMaximumPrecompressedBytes) return {};
     auto gz = zip::gzip_compress(raw, level);
     if (gz.size() + 64 < raw.size()) return gz;
     return {};
+}
+
+[[nodiscard]] std::vector<std::uint8_t> precompress_warm_article_detail_gzip(std::span<const std::uint8_t> raw) {
+    auto baseline = maybe_precompress_gzip(raw);
+    if (raw.size() < kLargeArticleDetailGzipBytes || raw.size() > kMaximumPrecompressedBytes) return baseline;
+
+    // A deeper search can enlarge individual frames. Prefer level 1 on equal sizes.
+    auto alternative = maybe_precompress_gzip(raw, 3);
+    if (!alternative.empty() && (baseline.empty() || alternative.size() < baseline.size())) return alternative;
+    return baseline;
 }
 
 [[nodiscard]] PrecompressedBlob make_precompressed(std::vector<std::uint8_t> raw, int level = 1) {
@@ -947,7 +959,9 @@ using ArticleSfcNeighbors = std::array<std::optional<ArticleSfcNeighbor>, 2>;
     art->sfc_requested = sfc != nullptr;
     if (!format || *format == ArticleArtifactFormat::Aeds) {
         art->detail_aeds = contracts::encode_article_detail_frame(generation, a);
-        art->detail_aeds_gzip = maybe_precompress_gzip(art->detail_aeds);
+        // Snapshot prewarming can spend more CPU to reduce transfer bytes on subsequent requests.
+        art->detail_aeds_gzip = format ? maybe_precompress_gzip(art->detail_aeds)
+                                      : precompress_warm_article_detail_gzip(art->detail_aeds);
     }
 
     if (!format || *format == ArticleArtifactFormat::Html) {
