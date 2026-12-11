@@ -203,7 +203,7 @@ def main() -> int:
     elif mach in ('arm64', 'aarch64'):
         arch_flags = ['-march=armv8-a+crc+crypto']
     elif mach in ('x86_64', 'amd64'):
-        arch_flags = ['-msse4.2', '-maes', '-mpclmul']
+        arch_flags = ['-march=x86-64', '-msse4.2', '-maes', '-mpclmul']
         if sys.platform.startswith('linux'):
             arch_flags.append('-fno-plt')
     else:

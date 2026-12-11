@@ -287,7 +287,7 @@ def cmd_aggregate(args: argparse.Namespace, *, mode: str) -> int:
         targets = ["prod", "native-tests", "pg-tests"]
         if mode in ("full", "ci"):
             targets.append("bench")
-        build_targets(targets, clean=args.clean, no_lto=no_lto, jobs=args.jobs)
+        build_targets(targets, clean=args.clean, no_lto=no_lto, portable=args.portable, jobs=args.jobs)
 
     # Reuse built binaries across all subsequent steps
     run_args = argparse.Namespace(**vars(args))
@@ -384,6 +384,7 @@ def build_parser() -> argparse.ArgumentParser:
         p_agg = sub.add_parser(mode, help=help_txt)
         add_common_build_flags(p_agg)
         add_common_filter_flags(p_agg)
+        p_agg.add_argument("--portable", action="store_true", help="Build with the portable CPU instruction set baseline")
         p_agg.add_argument("--tcp", action="store_true")
         p_agg.add_argument("--with-web", action="store_true")
 

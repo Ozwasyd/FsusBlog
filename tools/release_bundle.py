@@ -21,6 +21,16 @@ BINARIES = ("fsusblog-server", "fsusblog-cli", "fsusblog-plugin-worker")
 PLATFORMS = {("Linux", "x86_64"): "linux-x86_64", ("Linux", "aarch64"): "linux-arm64",
              ("Darwin", "arm64"): "macos-arm64"}
 
+def require_portable_build(root: pathlib.Path, target: str) -> None:
+    flags = (root / "build/flags.stamp").read_text(encoding="utf-8").split()
+    machine_flags = {flag for flag in flags if flag.startswith("-m")}
+    if target == "linux-x86_64":
+        baseline = machine_flags == {"-march=x86-64", "-msse4.2", "-maes", "-mpclmul"}
+    else:
+        baseline = machine_flags == {"-march=armv8-a+crc+crypto"}
+    if not baseline or "-flto=thin" not in flags:
+        raise ValueError("release packages require a portable ThinLTO build from tools/ops-verify-release.sh")
+
 
 def payload(root: pathlib.Path) -> dict[str, tuple[bytes, int]]:
     files: dict[str, tuple[bytes, int]] = {}
@@ -106,6 +116,7 @@ def main() -> int:
     if revision != args.revision or subprocess.check_output(["git", "status", "--porcelain"], cwd=root):
         parser.error("the checkout must be clean and at the requested revision")
     try:
+        require_portable_build(root, target)
         print(write_bundle(args.output_dir, args.version, target, revision, int(timestamp), payload(root)))
     except (OSError, ValueError) as error:
         print(f"Release packaging failed: {error}", file=sys.stderr)
