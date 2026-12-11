@@ -13,6 +13,9 @@ namespace {
 
 struct FieldView { std::string_view name, value; };
 struct HuffmanCode { std::uint32_t bits; std::uint8_t width; };
+constexpr std::string_view StaticCspName = "content-security-policy";
+constexpr std::uint16_t StaticCspEntryBytes = 32 + StaticCspName.size() + StaticCspValue.size();
+static_assert(StaticCspEntryBytes <= DynamicCapacity);
 
 // Data tables: RFC 7541, appendices A and B. Index zero is invalid.
 constexpr std::array<FieldView, 62> StaticTable{{
@@ -588,6 +591,11 @@ void huffman_encode_into(std::string_view input, std::uint8_t* dst) noexcept {
     }
 }
 
+void StaticCspSlot::note_peer_table_size(std::uint32_t minimum, std::uint32_t final) noexcept {
+    fits_ = final >= StaticCspEntryBytes;
+    saw_unfit_ |= minimum < StaticCspEntryBytes || !fits_;
+}
+
 bool ResponseEncoder::begin(int status) {
     out_.clear();
     if (out_.capacity() < 512) out_.reserve(512);
@@ -595,6 +603,20 @@ bool ResponseEncoder::begin(int status) {
     if (!started_) return false;
     fields_ = 1;
     remaining_ = MaxHeaderListBytes - 42; // 32 + ":status" + three digits.
+    if (csp_) {
+        const std::uint16_t capacity = csp_->fits_ ? StaticCspEntryBytes : 0;
+        // RFC 7541 §4.2: send the minimum before the final size if the slot had to be evicted.
+        if (csp_->saw_unfit_) {
+            if (csp_->wire_capacity_ != 0 || capacity != 0) emit_int(out_, 5, 0x20u, 0);
+            csp_->wire_capacity_ = 0;
+            csp_->present_ = false;
+            csp_->saw_unfit_ = false;
+        }
+        if (csp_->wire_capacity_ != capacity) {
+            emit_int(out_, 5, 0x20u, capacity);
+            csp_->wire_capacity_ = capacity;
+        }
+    }
     switch (status) {
         case 200: out_.push_back(0x88); return true;
         case 204: out_.push_back(0x89); return true;
@@ -733,65 +755,61 @@ bool ResponseEncoder::append_known_lower(std::string_view lower_name, std::strin
     return true;
 }
 
-bool ResponseEncoder::append_static_security_headers() {
-    struct StaticSecBlock {
-        std::vector<std::uint8_t> bytes;
+bool ResponseEncoder::append_security_block(bool with_hsts, bool index_default_csp) {
+    struct Block {
+        std::vector<std::uint8_t> literal;
+        std::vector<std::uint8_t> insert;
+        std::vector<std::uint8_t> indexed;
         std::size_t list_bytes = 0;
-        std::size_t field_count = 5;
-        StaticSecBlock() {
-            std::vector<std::uint8_t> tmp;
-            ResponseEncoder enc(tmp);
-            (void)enc.begin(200);
-            const std::size_t wire_start = tmp.size();
-            const std::size_t list_start = enc.header_list_bytes();
-            (void)enc.append("x-content-type-options", "nosniff");
-            (void)enc.append("x-frame-options", "DENY");
-            (void)enc.append("referrer-policy", "same-origin");
-            (void)enc.append("permissions-policy", "camera=(), microphone=(), geolocation=()");
-            (void)enc.append(
-                "content-security-policy",
-                "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; "
-                "img-src 'self' data: blob: https:; worker-src 'self' blob:; connect-src 'self' ws: wss:; "
-                "object-src 'none'; base-uri 'none'; frame-ancestors 'none'");
-            bytes.assign(tmp.begin() + static_cast<std::ptrdiff_t>(wire_start), tmp.end());
-            list_bytes = enc.header_list_bytes() - list_start;
-        }
     };
-    static const StaticSecBlock block;
-    if (!started_ || fields_ + block.field_count > MaxFields || remaining_ < block.list_bytes) {
-        return false;
-    }
-    out_.insert(out_.end(), block.bytes.begin(), block.bytes.end());
+    static const auto blocks = [] {
+        std::vector<std::uint8_t> tmp;
+        ResponseEncoder enc(tmp);
+        (void)enc.begin(200);
+        const auto wire_start = static_cast<std::ptrdiff_t>(tmp.size());
+        const std::size_t list_start = enc.header_list_bytes();
+        (void)enc.append("x-content-type-options", "nosniff");
+        (void)enc.append("x-frame-options", "DENY");
+        (void)enc.append("referrer-policy", "same-origin");
+        (void)enc.append("permissions-policy", "camera=(), microphone=(), geolocation=()");
+        const auto csp_start = static_cast<std::ptrdiff_t>(tmp.size()) - wire_start;
+        (void)enc.append(StaticCspName, StaticCspValue);
+        const auto csp_end = static_cast<std::ptrdiff_t>(tmp.size()) - wire_start;
+
+        const auto make_block = [&] {
+            Block block;
+            block.literal.assign(tmp.begin() + wire_start, tmp.end());
+            block.insert = block.literal;
+            block.insert[csp_start] = 0x40u; // Literal with incremental indexing and a literal name.
+            block.indexed = block.literal;
+            block.indexed[csp_start] = static_cast<std::uint8_t>(0x80u | StaticTable.size());
+            block.indexed.erase(block.indexed.begin() + csp_start + 1, block.indexed.begin() + csp_end);
+            block.list_bytes = enc.header_list_bytes() - list_start;
+            return block;
+        };
+        auto plain = make_block();
+        (void)enc.append_static_hsts();
+        return std::array{std::move(plain), make_block()};
+    }();
+    const auto& block = blocks[with_hsts];
+    const std::size_t field_count = with_hsts ? 6 : 5;
+    if (!started_ || fields_ + field_count > MaxFields || remaining_ < block.list_bytes) return false;
+
+    const bool use_slot = index_default_csp && csp_ && csp_->wire_capacity_ != 0;
+    const auto& bytes = use_slot ? (csp_->present_ ? block.indexed : block.insert) : block.literal;
+    out_.insert(out_.end(), bytes.begin(), bytes.end());
+    if (use_slot) csp_->present_ = true;
     remaining_ -= block.list_bytes;
-    fields_ += block.field_count;
+    fields_ += field_count;
     return true;
 }
 
+bool ResponseEncoder::append_static_security_headers(bool index_default_csp) {
+    return append_security_block(false, index_default_csp);
+}
+
 bool ResponseEncoder::append_static_security_headers_with_hsts() {
-    struct StaticSecHstsBlock {
-        std::vector<std::uint8_t> bytes;
-        std::size_t list_bytes = 0;
-        std::size_t field_count = 6;
-        StaticSecHstsBlock() {
-            std::vector<std::uint8_t> tmp;
-            ResponseEncoder enc(tmp);
-            (void)enc.begin(200);
-            const std::size_t wire_start = tmp.size();
-            const std::size_t list_start = enc.header_list_bytes();
-            (void)enc.append_static_security_headers();
-            (void)enc.append_static_hsts();
-            bytes.assign(tmp.begin() + static_cast<std::ptrdiff_t>(wire_start), tmp.end());
-            list_bytes = enc.header_list_bytes() - list_start;
-        }
-    };
-    static const StaticSecHstsBlock block;
-    if (!started_ || fields_ + block.field_count > MaxFields || remaining_ < block.list_bytes) {
-        return false;
-    }
-    out_.insert(out_.end(), block.bytes.begin(), block.bytes.end());
-    remaining_ -= block.list_bytes;
-    fields_ += block.field_count;
-    return true;
+    return append_security_block(true, true);
 }
 
 bool ResponseEncoder::append_static_hsts() {

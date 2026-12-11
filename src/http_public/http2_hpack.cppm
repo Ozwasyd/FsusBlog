@@ -8,6 +8,10 @@ inline constexpr std::size_t DynamicCapacity = 4096;
 inline constexpr std::size_t MaxBlockBytes = 32 * 1024;
 inline constexpr std::size_t MaxHeaderListBytes = 32 * 1024;
 inline constexpr std::size_t MaxFields = 96;
+inline constexpr std::string_view StaticCspValue =
+    "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; "
+    "img-src 'self' data: blob: https:; worker-src 'self' blob:; connect-src 'self' ws: wss:; "
+    "object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 
 struct Header {
     std::string name;
@@ -45,11 +49,26 @@ private:
     void insert(const Header& header);
 };
 
-// Stateless response encoder: static indices and literals without indexing.
+// One outbound slot for the invariant CSP of a single connection.
+class StaticCspSlot {
+public:
+    void note_peer_table_size(std::uint32_t minimum, std::uint32_t final) noexcept;
+
+private:
+    friend class ResponseEncoder;
+    std::uint16_t wire_capacity_ = DynamicCapacity;
+    bool fits_ = true;
+    bool saw_unfit_ = false;
+    bool present_ = false;
+};
+
+// Encodes static indices and literals, with optional indexing of the default CSP.
 // The caller supplies the reusable output buffer and performs HTTP semantics.
+// The caller commits its provisional slot only after admitting the entire field block.
 class ResponseEncoder {
 public:
-    explicit ResponseEncoder(std::vector<std::uint8_t>& output) noexcept : out_(output) {}
+    explicit ResponseEncoder(std::vector<std::uint8_t>& output, StaticCspSlot* csp = nullptr) noexcept
+        : out_(output), csp_(csp) {}
     [[nodiscard]] bool begin(int status);
     [[nodiscard]] bool append(std::string_view name, std::string_view value, bool never_index = false);
     // Fast emitters for pre-validated server-managed lowercase response headers (still enforce value & list-size limits).
@@ -57,8 +76,8 @@ public:
     [[nodiscard]] bool append_content_type(std::string_view type);
     [[nodiscard]] bool append_content_length(std::size_t size);
     [[nodiscard]] bool append_known_lower(std::string_view lower_name, std::string_view value, bool never_index = false);
-    // Appends the five invariant FsusBlog security headers from one pre-encoded stateless HPACK block.
-    [[nodiscard]] bool append_static_security_headers();
+    // Appends the five invariant FsusBlog security headers from one pre-encoded HPACK block.
+    [[nodiscard]] bool append_static_security_headers(bool index_default_csp = true);
     // Appends the five invariant FsusBlog security headers + HSTS in one single pre-encoded HPACK copy.
     [[nodiscard]] bool append_static_security_headers_with_hsts();
     // Appends Strict-Transport-Security from one pre-encoded stateless HPACK entry.
@@ -66,7 +85,10 @@ public:
     [[nodiscard]] std::size_t header_list_bytes() const noexcept { return MaxHeaderListBytes - remaining_; }
 
 private:
+    [[nodiscard]] bool append_security_block(bool with_hsts, bool index_default_csp);
+
     std::vector<std::uint8_t>& out_;
+    StaticCspSlot* csp_;
     std::size_t remaining_ = 0;
     std::size_t fields_ = 0;
     bool started_ = false;

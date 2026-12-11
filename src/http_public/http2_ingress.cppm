@@ -37,12 +37,14 @@ public:
     [[nodiscard]] IngressEvent accept(const FrameView& frame, HeaderBlockView& header);
 
     [[nodiscard]] const PeerSettings& peer_settings() const noexcept { return settings_; }
+    [[nodiscard]] std::uint32_t minimum_header_table_size() const noexcept { return minimum_header_table_size_; }
     [[nodiscard]] bool has_pending_headers() const noexcept { return pending_id_ != 0; }
 
     void reset() noexcept {
         if (fragments_.capacity() > 64 * 1024) std::vector<std::uint8_t>{}.swap(fragments_);
         else fragments_.clear();
         settings_ = PeerSettings{};
+        minimum_header_table_size_ = settings_.header_table_size;
         pending_id_ = 0;
         fragment_count_ = 0;
         pending_end_stream_ = false;
@@ -53,6 +55,7 @@ public:
 private:
     std::vector<std::uint8_t> fragments_;
     PeerSettings settings_;
+    std::uint32_t minimum_header_table_size_ = settings_.header_table_size;
     std::uint32_t pending_id_ = 0;
     std::size_t fragment_count_ = 0;
     bool pending_end_stream_ = false;

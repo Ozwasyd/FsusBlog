@@ -191,6 +191,7 @@ private:
     std::vector<Stream> streams_;
     Ingress ingress_;
     hpack::Decoder decoder_;
+    hpack::StaticCspSlot outbound_csp_;
     std::vector<hpack::Header> headers_;
     std::vector<std::uint8_t> encoded_;
     std::deque<PendingLocalSettings> pending_local_settings_;
@@ -256,7 +257,8 @@ private:
     [[nodiscard]] bool stream_error(SinkRef sink, std::uint32_t id, std::uint32_t code);
     [[nodiscard]] bool finish(std::size_t slot, SinkRef sink, DispatchRef dispatch);
     [[nodiscard]] bool respond(std::size_t slot, http::Response response, SinkRef sink, ResponseMeta meta);
-    [[nodiscard]] bool emit_header_block(std::uint32_t id, bool end_stream, SinkRef sink);
+    [[nodiscard]] bool emit_header_block(std::uint32_t id, bool end_stream, SinkRef sink,
+                                         const hpack::StaticCspSlot& proposed_csp);
     [[nodiscard]] bool emit_413_and_reject(std::uint32_t id, bool end_stream, SinkRef sink);
 };
 

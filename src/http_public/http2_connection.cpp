@@ -151,6 +151,7 @@ void Connection::reset_for_reuse(Config cfg) noexcept {
     }
     ingress_.reset();
     decoder_.reset();
+    outbound_csp_ = {};
     headers_.clear();
     if (encoded_.capacity() > 64 * 1024) std::vector<std::uint8_t>{}.swap(encoded_);
     else encoded_.clear();
@@ -552,7 +553,8 @@ bool Connection::stream_error(SinkRef sink, std::uint32_t id, std::uint32_t code
     return emit(sink, Reset, 0, id, be32(code));
 }
 
-bool Connection::emit_header_block(std::uint32_t id, bool end_stream, SinkRef sink) {
+bool Connection::emit_header_block(std::uint32_t id, bool end_stream, SinkRef sink,
+                                   const hpack::StaticCspSlot& proposed_csp) {
     const auto cap = ingress_.peer_settings().max_frame_payload;
     std::size_t pos = 0;
     while (pos < encoded_.size()) {
@@ -561,23 +563,27 @@ bool Connection::emit_header_block(std::uint32_t id, bool end_stream, SinkRef si
         const std::uint8_t flags = (last ? EndHeaders : 0) | (pos == 0 && end_stream ? End : 0);
         if (!emit(sink, pos == 0 ? Headers : Continuation, flags, id,
                   std::span(encoded_).subspan(pos, length))) {
+            // A partially queued header block cannot be followed by new frames.
+            stopped_ = true;
             return false;
         }
         pos += length;
     }
+    outbound_csp_ = proposed_csp;
     return true;
 }
 
 bool Connection::emit_413_and_reject(std::uint32_t id, bool end_stream, SinkRef sink) {
-    hpack::ResponseEncoder encoder(encoded_);
+    auto proposed_csp = outbound_csp_;
+    hpack::ResponseEncoder encoder(encoded_, &proposed_csp);
     if (!encoder.begin(413) ||
         !encoder.append("content-length", "0") ||
         !encoder.append("cache-control", "no-store") ||
-        !encoder.append_static_security_headers() ||
+        !encoder.append_static_security_headers(false) ||
         encoder.header_list_bytes() > ingress_.peer_settings().max_header_list_size) {
         return stream_error(sink, id, Calm);
     }
-    if (!emit_header_block(id, true, sink)) return false;
+    if (!emit_header_block(id, true, sink, proposed_csp)) return false;
     if (!end_stream && !emit(sink, Reset, 0, id, be32(NoError))) return false;
     return true;
 }
@@ -636,7 +642,8 @@ bool Connection::respond(std::size_t slot, http::Response response, SinkRef sink
         }
     }
 
-    hpack::ResponseEncoder encoder(encoded_);
+    auto proposed_csp = outbound_csp_;
+    hpack::ResponseEncoder encoder(encoded_, &proposed_csp);
     if (!encoder.begin(response.status)) {
         close_resp_fd();
         return stream_error(sink, id, Internal);
@@ -752,7 +759,7 @@ bool Connection::respond(std::size_t slot, http::Response response, SinkRef sink
         return stream_error(sink, id, Internal);
     }
 
-    if (!emit_header_block(id, end, sink)) {
+    if (!emit_header_block(id, end, sink, proposed_csp)) {
         close_resp_fd();
         return false;
     }
@@ -891,7 +898,13 @@ bool Connection::accept(const FrameView& frame, SinkRef sink, DispatchRef dispat
                 refresh_send_ready(i);
             }
             initial_credit_ = next;
-            return emit(sink, Settings, End, 0);
+            if (!emit(sink, Settings, End, 0)) {
+                stopped_ = true;
+                return false;
+            }
+            outbound_csp_.note_peer_table_size(ingress_.minimum_header_table_size(),
+                                               ingress_.peer_settings().header_table_size);
+            return true;
         }
         case IngressEvent::HeaderBlock: {
             if ((header.stream_id & 1u) == 0) return connection_error(sink, Protocol);
