@@ -144,7 +144,8 @@ private:
             rx_.erase(rx_.begin(), rx_.begin() + static_cast<std::ptrdiff_t>(rx_off_));
             rx_off_ = 0;
         }
-        std::array<std::uint8_t, 16384> tmp{};
+        // recv initializes the prefix copied into rx_ below.
+        std::array<std::uint8_t, 16384> tmp;
         std::size_t n = sock_.read_some(tmp);
         if (n == 0) throw std::runtime_error("KeepAliveBenchClient EOF");
         rx_.insert(rx_.end(), tmp.data(), tmp.data() + n);
@@ -562,7 +563,7 @@ LatencySummary run_keepalive_probes(std::uint16_t port, std::string_view path, i
               per_client_stages(static_cast<std::size_t>(clients)) {}
         std::vector<std::vector<double>> per_client_ok_lats;
         std::vector<std::vector<ClientStageSample>> per_client_stages;
-        std::atomic<std::size_t> attempted{0}, ok200{0}, t503{0}, other_http{0}, timeouts{0}, transport_err{0};
+        std::atomic<std::size_t> attempted{0}, t503{0}, other_http{0}, timeouts{0}, transport_err{0};
     };
     Measurements initial(num_clients), continued(window ? num_clients : 0);
     std::vector<std::int64_t> initial_finished(window ? static_cast<std::size_t>(num_clients) : 0);
@@ -666,7 +667,6 @@ LatencySummary run_keepalive_probes(std::uint16_t port, std::string_view path, i
                                 measurements.per_client_stages[client].push_back(
                                     {r.trace_id, r.issued_ns, r.completed_ns, r.generation});
                             }
-                            measurements.ok200.fetch_add(1, std::memory_order_relaxed);
                         } else if (r.status == 503) {
                             // Never mix 503 fast-fails into 200 OK latency samples!
                             measurements.t503.fetch_add(1, std::memory_order_relaxed);
@@ -714,8 +714,13 @@ LatencySummary run_keepalive_probes(std::uint16_t port, std::string_view path, i
             return (initial.*field).load(std::memory_order_relaxed) +
                 (extra ? (extra->*field).load(std::memory_order_relaxed) : 0);
         };
+        const auto latency_count = [](const Measurements& measurements) {
+            std::size_t size = 0;
+            for (const auto& latencies : measurements.per_client_ok_lats) size += latencies.size();
+            return size;
+        };
         std::vector<double> ok_all;
-        ok_all.reserve(count(&Measurements::ok200));
+        ok_all.reserve(latency_count(initial) + (extra ? latency_count(*extra) : 0));
         for (const auto& v : initial.per_client_ok_lats) ok_all.insert(ok_all.end(), v.begin(), v.end());
         if (extra) {
             for (const auto& v : extra->per_client_ok_lats) ok_all.insert(ok_all.end(), v.begin(), v.end());
