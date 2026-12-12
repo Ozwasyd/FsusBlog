@@ -3292,7 +3292,11 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 return more_ws || (cs.tls_tx_sent < cs.tls_tx_buf.size());
             };
 
-            auto flush_h2_output = [&](ConnState& cs, std::int64_t now_ns) -> http2::WriteResult {
+            // Bound synchronous encryption per drive. Level-triggered writable
+            // readiness will resume large bodies after other sockets get a turn.
+            constexpr unsigned TlsBurstsPerTurn = 4;
+            auto flush_h2_output = [&](ConnState& cs, std::int64_t now_ns,
+                                       unsigned* bursts_left = nullptr) -> http2::WriteResult {
                 auto& h2 = *cs.h2;
                 if (!cs.tls) {
                     http2::WriteResult last = http2::WriteResult::Empty;
@@ -3315,6 +3319,10 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 };
                 auto last = http2::WriteResult::Empty;
                 for (unsigned i = 0; i < 32 && !h2.output.empty(); ++i) {
+                    if (bursts_left) {
+                        if (!*bursts_left) return http2::WriteResult::Blocked;
+                        --*bursts_left;
+                    }
                     last = h2.output.flush_tls(TcpTls::kBurstPlaintext, seal);
                     if (last != http2::WriteResult::Progress) break;
                     if (cs.tls_tx_sent < cs.tls_tx_buf.size()) return http2::WriteResult::Blocked;
@@ -3350,7 +3358,12 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         cs.tls_file = std::make_unique<TlsFileTransfer>(std::move(cs.active_resp.sendfile_fd));
                     }
                     const auto length = cs.tls_file ? r.sendfile_length : body_span.size();
+                    unsigned bursts = 0;
                     while (cs.hdr_sent < cs.resp_header_bytes.size() || cs.body_sent < length) {
+                        if (bursts++ == TlsBurstsPerTurn) {
+                            set_interest(cs, false, true);
+                            return true;
+                        }
                         const auto hdr = std::min(cs.resp_header_bytes.size() - cs.hdr_sent, TcpTls::kBurstPlaintext);
                         auto take = std::min(length - cs.body_sent, TcpTls::kBurstPlaintext - hdr);
                         bool paced = false;
@@ -3426,6 +3439,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 // Step 1a: Coalesce HTTP/1.1 headers + initial sendfile burst in 1 syscall (macOS sf_hdtr / Linux MSG_MORE).
                 while (r.sendfile_fd.valid() && cs.hdr_sent < cs.resp_header_bytes.size() &&
                        cs.body_sent == 0 && r.sendfile_length > 0) {
+                    if (r.sendfile_still_valid && !r.sendfile_still_valid()) return false;
                     const std::size_t hdr_rem = cs.resp_header_bytes.size() - cs.hdr_sent;
                     std::size_t to_send = r.sendfile_length;
                     if (r.sendfile_burst_bytes > 0) {
@@ -3503,15 +3517,11 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 while (r.sendfile_fd.valid() && cs.body_sent < r.sendfile_length) {
                     const bool paced = (r.sendfile_burst_bytes > 0 && r.sendfile_pace_bytes_per_sec > 0 &&
                                         cs.body_sent >= r.sendfile_burst_bytes);
-                    if (paced) {
-                        if (cs.sendfile_next_ns > now_ns) {
-                            set_interest(cs, false, false);
-                            return true;
-                        }
-                        if (r.sendfile_still_valid && !r.sendfile_still_valid()) {
-                            return false;
-                        }
+                    if (paced && cs.sendfile_next_ns > now_ns) {
+                        set_interest(cs, false, false);
+                        return true;
                     }
+                    if (r.sendfile_still_valid && !r.sendfile_still_valid()) return false;
                     std::size_t to_send = r.sendfile_length - cs.body_sent;
                     if (paced) {
                         to_send = std::min<std::size_t>(to_send, 65536);
@@ -3868,8 +3878,9 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     return offload_h2_stream(cs, stream_id, request, std::move(matched), now_ns, false, WorkerLane::General);
                 };
 
+                unsigned bursts_left = TlsBurstsPerTurn;
                 auto flush_output = [&]() -> http2::WriteResult {
-                    return flush_h2_output(cs, now_ns);
+                    return flush_h2_output(cs, now_ns, &bursts_left);
                 };
 
                 // 1. Drain pending socket output if already writable

@@ -93,6 +93,76 @@ void test_http1_tls_file_pipeline() {
     server.stop();
 }
 
+void test_http1_tls_backpressure() {
+    using namespace std::chrono_literals;
+    const std::array<std::string_view, 1> names{"localhost"};
+    auto id = std::make_shared<crypto::TlsIdentity>(
+        tls::generate_self_signed_mldsa65_identity("localhost", names, {}));
+    auto payload = std::make_shared<std::vector<std::uint8_t>>(8 * 1024 * 1024 + 173);
+    for (std::size_t i = 0; i < payload->size(); ++i) (*payload)[i] = static_cast<std::uint8_t>(i * 23 + i / 347);
+    std::binary_semaphore requested(0);
+    http::Router router;
+    router.add(http::Method::Get, "/large", [&](const http::Request&) {
+        requested.release();
+        return http::Response::aeds_shared(payload, *payload);
+    }, {.nonblocking_fast_path = true});
+    router.add(http::Method::Get, "/ping", [](const http::Request&) {
+        return http::Response::text("small");
+    }, {.nonblocking_fast_path = true});
+    http::RequestPipelineConfig cfg;
+    cfg.enable_tcp_tls = true;
+    cfg.tls_pq_only = true;
+    cfg.tls_identity = id;
+    http::HttpServer server(router, std::move(cfg));
+    server.bind_and_start("127.0.0.1", 0, 1);
+
+    test::LoopbackTlsClient stalled(server.bound_port(), id->cert_chain_der.front(), "http/1.1");
+    test::LoopbackTlsClient peer(server.bound_port(), id->cert_chain_der.front(), "http/1.1");
+    const auto ping = as_bytes("GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    stalled.send(as_bytes(
+        "GET /large HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        "GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"));
+    require(requested.try_acquire_for(2s), "Start the large response before probing the same reactor");
+    peer.send(ping);
+    while (peer.receive_some()) require(peer.plain.size() < 8192, "Bound peer response size");
+    const std::string_view small(reinterpret_cast<const char*>(peer.plain.data()), peer.plain.size());
+    require(small.starts_with("HTTP/1.1 200 ") && small.ends_with("\r\n\r\nsmall"),
+            "A peer finishes while the large TLS client is not reading");
+
+    while (stalled.receive_some()) require(stalled.plain.size() < payload->size() + 8192, "Bound the large response");
+    const std::string_view wire(reinterpret_cast<const char*>(stalled.plain.data()), stalled.plain.size());
+    const auto sep = wire.find("\r\n\r\n");
+    require(wire.starts_with("HTTP/1.1 200 ") && sep != wire.npos && wire.size() >= sep + 4 + payload->size(),
+            "Large TLS response includes all records");
+    require(std::ranges::equal(as_bytes(wire.substr(sep + 4, payload->size())), *payload),
+            "Resuming a blocked ciphertext tail neither drops nor repeats bytes");
+    const auto next = wire.substr(sep + 4 + payload->size());
+    require(next.starts_with("HTTP/1.1 200 ") && next.ends_with("\r\n\r\nsmall"),
+            "A buffered pipeline request follows the final large response record");
+    server.stop();
+}
+
+void test_http1_sendfile_revocation() {
+    std::atomic<unsigned> checks{0};
+    http::Router router;
+    router.add(http::Method::Get, "/revoked", [&](const http::Request&) {
+        http::Response r;
+        r.sendfile_fd = sys::FileFd::create_unlinked_temp();
+        r.sendfile_fd.write_all(as_bytes("revoked"));
+        r.sendfile_length = 7;
+        r.sendfile_still_valid = [&] { ++checks; return false; };
+        return r;
+    });
+    http::HttpServer server(router, {});
+    server.bind_and_start("127.0.0.1", 0, 1);
+    auto sock = sys::BlockingSocket::connect_tcp("127.0.0.1", server.bound_port(), 3000);
+    sock.write_all(as_bytes("GET /revoked HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"));
+    std::array<std::uint8_t, 512> out{};
+    require(sock.read_some(out) == 0 && checks.load() == 1,
+            "Revoked cleartext media releases neither headers nor a first sendfile burst");
+    server.stop();
+}
+
 void test_http1_deferred_lifecycle() {
     using namespace std::chrono_literals;
     using Reply = http::Response::DeferredReply;
@@ -1486,6 +1556,8 @@ void test_phase43_static_dist_cache_and_fallback() {
 
 // Opt-in topology probe, not an absolute latency gate or a production load test.
 
+const fsus::test::Registrar reg_h1_backpressure{"http1", "tls_backpressure", fsus::test::Tier::Fast, test_http1_tls_backpressure};
+const fsus::test::Registrar reg_h1_revoked{"http1", "sendfile_revocation", fsus::test::Tier::Fast, test_http1_sendfile_revocation};
 const fsus::test::Registrar reg_h1_deferred{"http1", "deferred_lifecycle", fsus::test::Tier::Fast, test_http1_deferred_lifecycle};
 const fsus::test::Registrar reg_h1_tls_file{"http1", "tls_file_pipeline", fsus::test::Tier::Fast, test_http1_tls_file_pipeline};
 const fsus::test::Registrar reg_h1_frag{"http1", "fragmented_body_pipeline", fsus::test::Tier::Fast, test_http1_fragmented_body_pipeline};
