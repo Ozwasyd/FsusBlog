@@ -466,14 +466,15 @@ void run_handoff_benchmarks() {
 
 // Exercise both endpoints of a persistent encrypted stream without socket or scheduler noise.
 // One-byte sends stress sparse ACK history. Full packets stress the bulk data and credit paths.
-void run_quic_benchmarks() {
+void run_quic_benchmarks(bool reorder = false) {
     using namespace quic;
     const auto identity = std::make_shared<crypto::TlsIdentity>(
         crypto::generate_self_signed_p256_identity("localhost"));
     const auto client_id = ConnectionId::from_span(as_bytes("client01")).value();
     const auto initial = ConnectionId::from_span(as_bytes("initial1")).value();
     const auto server_id = ConnectionId::from_span(as_bytes("server01")).value();
-    for (const std::size_t bytes : {1, 1200}) {
+    for (const std::size_t bytes : {1, 1200, 16 * 1200}) {
+        if ((bytes > 1200) != reorder) continue;
         std::int64_t now = 1'000'000'000;
         QuicConnectionConfig cfg{};
         cfg.role = QuicRole::Client;
@@ -481,16 +482,28 @@ void run_quic_benchmarks() {
         cfg.role = QuicRole::Server;
         cfg.tls_identity = identity;
         QuicConnection server(cfg, server_id, initial, client_id, now);
-        std::array<std::uint8_t, MaxUdpDatagramBytes> packet;
+        std::array<std::array<std::uint8_t, MaxUdpDatagramBytes>, 16> packets;
+        std::array<std::size_t, 16> lengths;
+        std::size_t reversed = 0;
         const auto deliver = [&](QuicConnection& src, QuicConnection& dst) {
-            const auto slot = [&]() noexcept { return std::span<std::uint8_t>(packet); };
-            const auto send = [&](std::size_t len) {
-                if (!dst.on_datagram_inplace(std::span(packet).first(len), now)) {
+            std::size_t count = 0;
+            const auto slot = [&]() noexcept { return std::span<std::uint8_t>(packets[count]); };
+            const auto receive = [&](std::size_t index, std::size_t len) {
+                if (!dst.on_datagram_inplace(std::span(packets[index]).first(len), now))
                     throw std::runtime_error("QUIC benchmark peer rejected a packet");
-                }
                 return true;
             };
-            src.poll_transmit_direct(now, slot, send);
+            const auto send = [&](std::size_t len) {
+                if (!reorder || &src != &client || !client.is_established()) return receive(0, len);
+                lengths[count++] = len;
+                return true;
+            };
+            src.poll_transmit_direct(now, slot, send, packets.size());
+            if (count > 1) ++reversed;
+            while (count) {
+                --count;
+                receive(count, lengths[count]);
+            }
         };
         const auto exchange = [&]() {
             client.on_timeout(now);
@@ -506,7 +519,7 @@ void run_quic_benchmarks() {
         }
         if (!client.is_established() || !server.is_established()) throw std::runtime_error("QUIC handshake");
         const auto stream = client.open_local_bidi_stream().value();
-        const std::size_t rounds = bytes == 1 ? 65536 : 16384;
+        const std::size_t rounds = reorder ? 2048 : (bytes == 1 ? 65536 : 16384);
         std::vector<std::uint8_t> input(rounds * bytes);
         for (std::size_t i = 0; i < input.size(); ++i) input[i] = static_cast<std::uint8_t>(i * 13 + i / 277);
         std::vector<std::uint8_t> output;
@@ -518,13 +531,15 @@ void run_quic_benchmarks() {
             if (client.write_stream(stream, std::span(input).subspan(i * bytes, bytes), i + 1 == rounds) != bytes) {
                 throw std::runtime_error("QUIC stream stalled");
             }
-            exchange();
-            if (server.read_stream(stream, output, bytes, fin) != bytes || fin != (i + 1 == rounds)) {
-                throw std::runtime_error("QUIC stream truncated");
+            const auto end = (i + 1) * bytes;
+            for (unsigned turn = 0; output.size() < end && turn < (reorder ? 256u : 1u); ++turn) {
+                exchange();
+                (void)server.read_stream(stream, output, end - output.size(), fin);
             }
+            if (output.size() != end || fin != (i + 1 == rounds)) throw std::runtime_error("QUIC stream truncated");
         }
         const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count();
-        if (output != input) throw std::runtime_error("QUIC stream corrupted");
+        if (output != input || (reorder && reversed < rounds)) throw std::runtime_error("QUIC stream corruption or missing reorder");
         const auto after = server.stats();
         std::cout << std::format("  QUIC {} B n={} {:.0f} writes/s {:.2f} MiB/s rx={} tx={}\n",
             bytes, rounds, rounds / elapsed, input.size() / (1048576.0 * elapsed),
@@ -1288,6 +1303,10 @@ int main(int argc, char** argv) {
     for (int i = 1; i < argc; ++i) {
         if (std::string_view(argv[i]) == "--http3") {
             run_http3_benchmarks();
+            return 0;
+        }
+        if (std::string_view(argv[i]) == "--quic-reorder") {
+            run_quic_benchmarks(true);
             return 0;
         }
         if (std::string_view(argv[i]) == "--quic") {

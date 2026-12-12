@@ -28,7 +28,7 @@ python3 tools/test.py full --clean --junit build/test-results
 python3 tools/test.py web
 
 # Standalone performance benchmarks
-python3 tools/test.py bench --suite micro,transport,http1,h2-upload,http3,aead,handoff,tls-fairness,quic,pg-explain,http-protocols,mixed-arrivals
+python3 tools/test.py bench --suite micro,transport,http1,h2-upload,http3,aead,handoff,tls-fairness,quic,quic-reorder,pg-explain,http-protocols,mixed-arrivals
 ```
 
 ### Common Runner Flags
@@ -112,6 +112,7 @@ Benchmarks are strictly separated from pass/fail correctness suites and invoked 
 - **QUIC stream** (suite `quic`): Two in-memory endpoints complete a TLS handshake before timing 65,536 one-byte writes and 16,384 1,200-byte writes. Each write runs both directions of packet protection, ACK processing, flow control and delivery with a simulated 200 μs RTT. The benchmark verifies every byte and FIN. It excludes UDP socket and operating system scheduling costs.
 - **TLS fairness** (suite `tls-fairness`): One reactor serves two persistent TLS 1.3 HTTP/1.1 clients. First measure 32 consecutive downloads of 4 MiB each with an idle second client. Repeat the transfer while the second client continuously probes a 1,536-byte response. Report the probe rate because faster service changes the load in this closed loop. The two clients validate every body. Report bulk MiB/s and overlapping probe p50 and p99 together, because a long uninterrupted send can delay other connections.
 - **Worker handoff** (suite `handoff`): Two TCP reactors, four general workers and either one or eight persistent cleartext HTTP/1.1 clients. Each client makes 128 warmup and 4,096 timed sequential requests. The benchmark checks each response ID and the server's total worker dispatch count. The reported throughput, p50 and p99 include both ends of the loopback connection.
+- **Reordered QUIC streams** (suite `quic-reorder`) use a single encrypted stream with 2,048 writes of 19,200 bytes. The receiver processes each flight of up to 16 client datagrams in reverse order and verifies the full stream and FIN. Check packet counts alongside throughput.
 - **HTTP/3 exchanges** (suite `http3`) use one persistent encrypted QUIC connection over an in-memory link. Each GET, 256 KiB POST and 2 MiB POST receives a 1,536-byte response. Both ends validate every payload. Wall time includes both endpoints and excludes the handshake, sockets and storage. Simulated time drives QUIC deadlines only. Packet counts provide a check on the work done.
 - **HTTP/2 uploads** (suite `h2-upload`) measure 64 successive 2 MiB POSTs in 1 KiB and 16 KiB DATA frames on one connection after four warmups. The timed path includes header decoding, flow control, dispatch, byte validation and response framing. It excludes sockets, encryption and worker scheduling.
 - **HTTP/1.1 batches and uploads** (suite `http1`) use one persistent connection to one reactor for each of cleartext and TLS. A batch holds either one or 16 ordered 1,536-byte GET responses with browser-style request headers, or one 64 KiB or 2 MiB POST checked by a worker. The benchmark validates every payload, HTTP status and length. Throughput counts individual requests. Both latency percentiles cover complete batches, including the client, after warmup.
