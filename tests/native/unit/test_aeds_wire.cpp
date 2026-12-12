@@ -145,6 +145,11 @@ void test_aeds_crc16_fold_boundaries() {
         random = random * 1664525u + 1013904223u;
         byte = static_cast<std::uint8_t>(random >> 24);
     }
+    // End at the allocation boundary as well, so ASan sees any tail overread.
+    for (std::size_t len = 16; len <= 544; ++len) {
+        const auto last = std::span<const std::uint8_t>(input).last(len);
+        check(wire::Aeds::crc16(last) == reference(last), "AEDS CRC16 ends at the input boundary");
+    }
     for (std::size_t offset = 0; offset < 64; ++offset) {
         auto tail = std::span<const std::uint8_t>(input).subspan(offset);
         for (std::size_t len = 0; len <= 544; ++len) {
