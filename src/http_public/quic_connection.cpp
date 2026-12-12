@@ -2,6 +2,7 @@ module fsus.quic.connection;
 
 import std;
 import fsus.types;
+import fsus.secure_mem;
 import fsus.crypto;
 import fsus.drbg;
 import fsus.http.types;
@@ -12,6 +13,11 @@ import fsus.quic.tls;
 namespace fsus::quic {
 
 namespace {
+
+// A reactor may reuse one cleared allocation for a complete inline response
+// (64 KiB DATA plus room for framing and headers). Never pin a response owner.
+constexpr std::size_t kMaxSpareSendBytes = 96 * 1024;
+thread_local std::vector<std::uint8_t> spare_send_buffer;
 
 constexpr std::uint64_t kPacketThreshold = 3;
 // RFC 9001 §6.6, for both AES-128-GCM and AES-256-GCM.
@@ -811,7 +817,16 @@ void QuicConnection::record_stream_tx_ack(StreamState& st, std::uint64_t offset,
             st.tx_acked_gaps.erase(st.tx_acked_gaps.begin(), st.tx_acked_gaps.begin() + static_cast<std::ptrdiff_t>(consumed));
         }
         const std::uint64_t advance = st.tx_ack_base_off - old_base;
-        if (advance > 0) {
+        auto& bytes = st.tx_buf.buf;
+        // Retain only a fully acknowledged stream starting at offset zero.
+        // In particular, never recycle a compacted window or a reset suffix.
+        if (advance == st.tx_buf.size() && bytes.size() > RetainedSendBytes &&
+            bytes.capacity() <= kMaxSpareSendBytes && bytes.size() == st.tx_ack_base_off &&
+            st.tx_fin_sent && !st.tx_reset_queued && !st.tx_reset_sent && cfg_.role == QuicRole::Server) {
+            sec::secure_zero(bytes);
+            st.tx_buf.clear();
+            spare_send_buffer = std::move(bytes);
+        } else {
             st.tx_buf.discard_prefix(static_cast<std::size_t>(advance));
         }
         return;
@@ -2093,6 +2108,12 @@ QuicConnection::InlineH3WriteResult QuicConnection::write_h3_response_inline(
     if (!include_data) {
         data_prefix = {};
         data_body = {};
+    }
+    const auto required = headers + data_prefix.size() + data_body.size();
+    if (include_data && required > RetainedSendBytes && st->tx_buf.empty() &&
+        st->tx_buf.buf.capacity() < required && spare_send_buffer.capacity() >= required &&
+        spare_send_buffer.capacity() <= required * 2) {
+        st->tx_buf.buf = std::move(spare_send_buffer);
     }
     st->tx_buf.append_parts(hdr_prefix, hdr_block, data_prefix, data_body);
     st->tx_fin_queued = end_with_headers || include_data;

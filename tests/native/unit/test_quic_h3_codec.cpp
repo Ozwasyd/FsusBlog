@@ -818,6 +818,24 @@ void test_stream_writes() {
             "High water includes the old queue and both header parts");
     deliver(pending, "xH123Dabc");
 
+    // Vary the size and overwrite the source immediately. A reused buffer
+    // must not borrow the old owner or expose any bytes from the previous send.
+    for (std::size_t n : {48uz * 1024, 40uz * 1024, 64uz * 1024, 33uz * 1024}) {
+        const auto next = open();
+        const auto tag = static_cast<std::uint8_t>(n >> 10);
+        std::vector<std::uint8_t> payload(n, tag);
+        require(srv.write_h3_response_inline(next, prefix, block, false, data, payload, 5) == Result::Complete,
+                "Queue a complete inline response above the slot retention limit");
+        std::ranges::fill(payload, 0);
+        pump(128);
+        std::vector<std::uint8_t> received;
+        bool fin = false;
+        require(cli.read_stream(next, received, n + 64, fin) == n + 5 && fin &&
+                std::ranges::equal(std::span(received).first(5), as_bytes("H123D")) &&
+                std::ranges::all_of(std::span(received).subspan(5), [tag](auto byte) { return byte == tag; }),
+                "An inline send owns exactly its original bytes through acknowledgement");
+    }
+
     const auto full = open();
     constexpr auto limit = QuicConnection::MaxStreamSendBuffer;
     std::vector<std::uint8_t> fill(limit - 6, 0x53);
