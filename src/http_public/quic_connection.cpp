@@ -217,8 +217,7 @@ std::int64_t QuicConnection::effective_idle_timeout_ns() const noexcept {
         }
     }
     // RFC 9000 §10.1: Idle timeout is at least 3x current PTO.
-    const std::int64_t pto = smoothed_rtt_ns_ + std::max<std::int64_t>(4 * rttvar_ns_, kGranularityNs) + kMaxAckDelayNs;
-    return std::max(base_ns, 3 * pto);
+    return std::max(base_ns, 3 * base_pto_ns(SpaceApp));
 }
 
 void QuicConnection::apply_pressure(http::ServerPressureLevel level) noexcept {
@@ -296,6 +295,7 @@ void QuicConnection::discard_space(PnSpace space) noexcept {
         }
     }
     sp.sent_packets = {};
+    probe_packets_[space] = 0;
     sp.ack_eliciting_in_flight = 0;
     sp.last_ack_eliciting_sent_ns = 0;
     sp.tx_crypto_retransmit.clear();
@@ -427,7 +427,6 @@ bool QuicConnection::on_datagram_inplace(std::span<std::uint8_t> work, std::int6
         accepted_datagram_ = true;
         ++stat_packets_in_;
         last_activity_ns_ = now_ns;
-        pto_count_ = 0;
 
         if (cfg_.role == QuicRole::Server && space == SpaceHandshake) {
             // Validate the address after authenticating and processing a new Handshake packet.
@@ -444,7 +443,7 @@ bool QuicConnection::on_datagram_inplace(std::span<std::uint8_t> work, std::int6
 
     if (accepted_datagram_) {
         if (!peer_address_validated_) pre_val_bytes_rx_ += work.size();
-        arm_loss_and_pto_timers(now_ns);
+        arm_loss_and_pto_timers();
     }
     return state_ != QuicState::Closed;
 }
@@ -1044,6 +1043,10 @@ void QuicConnection::on_ack_frame(PnSpace space, const ParsedFrame& f, std::int6
         }
     }
 
+    if (newly_acked_ack_eliciting) {
+        pto_count_ = 0;
+        probe_packets_[space] = 0;
+    }
     if (newly_acked_largest && newly_acked_ack_eliciting && now_ns >= largest_sent_ns) {
         update_rtt(now_ns - largest_sent_ns, (space == SpaceApp) ? f.ack_delay : 0);
     }
@@ -1058,8 +1061,8 @@ void QuicConnection::on_ack_frame(PnSpace space, const ParsedFrame& f, std::int6
         cwnd_ = std::min<std::size_t>(cwnd_, 16 * 1024 * 1024); // Cap at 16 MiB
     }
 
+    // The enclosing datagram arms recovery once after processing all ACKs.
     detect_lost_packets(space, now_ns);
-    arm_loss_and_pto_timers(now_ns);
 }
 
 void QuicConnection::update_rtt(std::int64_t latest_rtt, std::uint64_t ack_delay_raw) noexcept {
@@ -1163,34 +1166,33 @@ void QuicConnection::on_congestion_event(std::int64_t sent_time_ns) noexcept {
     cwnd_ = ssthresh_;
 }
 
-void QuicConnection::arm_loss_and_pto_timers(std::int64_t now_ns) noexcept {
-    pto_deadline_ns_ = 0;
-    std::int64_t earliest_loss = 0;
-    for (std::size_t s = 0; s < NumSpaces; ++s) {
-        if (!spaces_[s].discarded && spaces_[s].loss_time_ns > 0) {
-            if (earliest_loss == 0 || spaces_[s].loss_time_ns < earliest_loss) earliest_loss = spaces_[s].loss_time_ns;
-        }
-    }
-    if (earliest_loss > 0) {
-        pto_deadline_ns_ = earliest_loss;
-        return;
-    }
+std::int64_t QuicConnection::base_pto_ns(PnSpace space) const noexcept {
+    const auto delay = (space == SpaceApp && handshake_confirmed_)
+        ? (peer_tp_ready_ ? static_cast<std::int64_t>(peer_tp_.max_ack_delay_ms) * 1'000'000LL : kMaxAckDelayNs)
+        : 0;
+    return smoothed_rtt_ns_ + std::max<std::int64_t>(4 * rttvar_ns_, kGranularityNs) + delay;
+}
 
-    // RFC 9002 §6.2.1 O(1) PTO arming via tracked per-space ack_eliciting_in_flight counters
-    std::int64_t latest_sent = 0;
-    bool any_ack_eliciting = false;
+void QuicConnection::arm_loss_and_pto_timers() noexcept {
+    // RFC 9002 §6.2.1. Anchor PTO at the last ack-eliciting send in its
+    // own space. Incoming data and outgoing ACKs must not postpone it.
+    std::int64_t loss = 0;
+    std::int64_t probe = 0;
     for (std::size_t s = 0; s < NumSpaces; ++s) {
-        if (!spaces_[s].discarded && spaces_[s].ack_eliciting_in_flight > 0) {
-            any_ack_eliciting = true;
-            if (spaces_[s].last_ack_eliciting_sent_ns > latest_sent) {
-                latest_sent = spaces_[s].last_ack_eliciting_sent_ns;
-            }
+        const auto& sp = spaces_[s];
+        if (sp.discarded) continue;
+        if (sp.loss_time_ns && (!loss || sp.loss_time_ns < loss)) loss = sp.loss_time_ns;
+        if (!sp.ack_eliciting_in_flight || probe_packets_[s]) continue;
+        if (s == SpaceApp && !handshake_confirmed_) continue;
+        const auto space = static_cast<PnSpace>(s);
+        const auto delay = base_pto_ns(space) << std::min<std::uint32_t>(pto_count_, 6);
+        const auto due = sp.last_ack_eliciting_sent_ns + delay;
+        if (!probe || due < probe) {
+            probe = due;
+            pto_space_ = space;
         }
     }
-    if (!any_ack_eliciting) return;
-    const std::int64_t pto = (smoothed_rtt_ns_ + std::max<std::int64_t>(4 * rttvar_ns_, kGranularityNs) +
-                              (handshake_confirmed_ ? kMaxAckDelayNs : 0)) << std::min<std::uint32_t>(pto_count_, 6);
-    pto_deadline_ns_ = std::max(now_ns, latest_sent) + pto;
+    pto_deadline_ns_ = loss ? loss : probe;
 }
 
 std::int64_t QuicConnection::next_deadline_ns() const noexcept {
@@ -1220,6 +1222,7 @@ void QuicConnection::on_timeout(std::int64_t now_ns) {
         return;
     }
 
+    bool loss_due = false;
     for (std::size_t s = 0; s < NumSpaces; ++s) {
         auto& sp = spaces_[s];
         if (sp.discarded) continue;
@@ -1229,28 +1232,22 @@ void QuicConnection::on_timeout(std::int64_t now_ns) {
         }
         if (sp.loss_time_ns > 0 && now_ns >= sp.loss_time_ns) {
             detect_lost_packets(static_cast<PnSpace>(s), now_ns);
+            loss_due = true;
         }
     }
 
-    if (pto_deadline_ns_ > 0 && now_ns >= pto_deadline_ns_) {
-        ++pto_count_;
-        // Schedule PTO probe on highest active space with unacked data (or Handshake/Initial if incomplete)
-        bool scheduled = false;
-        for (int s = 0; s < static_cast<int>(NumSpaces); ++s) {
-            auto& sp = spaces_[static_cast<std::size_t>(s)];
-            if (sp.discarded || !sp.tx_keys.ready) continue;
-            if (const SentPacket* front = sp.sent_packets.front_live()) {
-                probe_packets_[static_cast<std::size_t>(s)] = 1;
-                // Also re-queue earliest unacked CRYPTO/STREAM bytes for faster recovery
-                on_packet_lost(static_cast<PnSpace>(s), *front);
-                scheduled = true;
-                break;
-            }
+    if (loss_due) {
+        // A time-threshold loss is separate from PTO. Retransmit the lost
+        // ranges without also probing an unrelated packet or backing off.
+        arm_loss_and_pto_timers();
+    } else if (pto_deadline_ns_ > 0 && now_ns >= pto_deadline_ns_) {
+        const auto space = pto_space_;
+        if (const auto* pkt = spaces_[space].sent_packets.first_ack_eliciting()) {
+            ++pto_count_;
+            probe_packets_[space] = 1;
+            on_packet_lost(space, *pkt);
         }
-        if (!scheduled && state_ == QuicState::Established) {
-            probe_packets_[SpaceApp] = 1;
-        }
-        arm_loss_and_pto_timers(now_ns);
+        arm_loss_and_pto_timers();
     }
 }
 
@@ -1390,7 +1387,7 @@ std::size_t QuicConnection::build_path_probe(std::span<std::uint8_t> dst, std::i
     packet.ack_eliciting = true;
     const auto sent = seal_packet(SpaceApp, dst.first(size), pn_len, payload, std::move(packet));
     stat_bytes_out_ += sent;
-    if (sent) arm_loss_and_pto_timers(now_ns);
+    if (sent) arm_loss_and_pto_timers();
     return sent;
 }
 
@@ -1801,6 +1798,7 @@ std::size_t QuicConnection::poll_transmit_direct(
     }
 
     std::size_t sent_dgrams = 0;
+    bool rearm = false;
 
     while (sent_dgrams < max_datagrams) {
         // Check congestion window & pacing for App-space bulk traffic (never block Handshake/ACK/CLOSE!)
@@ -1809,7 +1807,7 @@ std::size_t QuicConnection::poll_transmit_direct(
             (!spaces_[SpaceInitial].discarded && (spaces_[SpaceInitial].ack_needed || spaces_[SpaceInitial].tx_crypto_next < spaces_[SpaceInitial].tx_crypto.size() || !spaces_[SpaceInitial].tx_crypto_retransmit.empty() || probe_packets_[SpaceInitial] > 0)) ||
             (!spaces_[SpaceHandshake].discarded && (spaces_[SpaceHandshake].ack_needed || spaces_[SpaceHandshake].tx_crypto_next < spaces_[SpaceHandshake].tx_crypto.size() || !spaces_[SpaceHandshake].tx_crypto_retransmit.empty() || probe_packets_[SpaceHandshake] > 0));
         const bool app_control_pending = !spaces_[SpaceApp].discarded &&
-            (spaces_[SpaceApp].ack_needed || send_handshake_done_ || send_new_cid_ || pending_path_response_ ||
+            (spaces_[SpaceApp].ack_needed || probe_packets_[SpaceApp] || send_handshake_done_ || send_new_cid_ || pending_path_response_ ||
              conn_max_data_dirty_ || max_streams_bidi_dirty_ || max_streams_uni_dirty_);
 
         if (!has_handshake_work && !app_control_pending && bytes_in_flight_ >= cwnd_) {
@@ -1862,6 +1860,7 @@ std::size_t QuicConnection::poll_transmit_direct(
         }
 
         if (dgram_len == 0) break;
+        rearm |= any_ack_eliciting;
 
         if (!commit_slot(dgram_len)) break;
 
@@ -1885,9 +1884,7 @@ std::size_t QuicConnection::poll_transmit_direct(
         }
     }
 
-    if (sent_dgrams > 0) {
-        arm_loss_and_pto_timers(now_ns);
-    }
+    if (rearm) arm_loss_and_pto_timers();
     return sent_dgrams;
 }
 

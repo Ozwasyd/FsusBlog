@@ -823,6 +823,27 @@ void test_quic_connection_and_recovery() {
               srv.stats().recovery_packets == 0 && srv.stats().recovery_slots == pending.recovery_slots,
               "Sparse ACK ranges retire the suffix and recover the missing prefix without growing storage");
 
+        // Forward traffic that does not ACK the lost server packet must not move its PTO.
+        pump_pair(12, 5'000'000LL);
+        const auto probe_id = srv.open_local_uni_stream().value();
+        check(srv.write_stream(probe_id, as_bytes("retry"), true) == 5 &&
+              srv.poll_transmit(now, [](auto) { return true; }, 1) == 1,
+              "Drop the last server STREAM packet");
+        const auto deadline = srv.next_deadline_ns();
+        const auto noise = cli.open_local_uni_stream().value();
+        for (int i = 0; i < 4; ++i) {
+            check(cli.write_stream(noise, as_bytes("a"), i == 3) == 1, "Queue unrelated peer bytes");
+            pump_pair(1, 500'000LL);
+        }
+        check(deadline > now && srv.next_deadline_ns() == deadline,
+              "Incoming data and outgoing pure ACKs do not extend the original PTO");
+        now = deadline;
+        srv.on_timeout(now);
+        pump_pair(1, 500'000LL);
+        std::vector<std::uint8_t> retry;
+        check(cli.read_stream(probe_id, retry, 32, fin) == 5 && fin &&
+              std::ranges::equal(retry, as_bytes("retry")), "The due PTO sends the missing terminal bytes");
+
         // Graceful CONNECTION_CLOSE transitions peer to Draining
         cli.close(true, 0x0100, "graceful");
         pump_pair(2, 5'000'000LL);

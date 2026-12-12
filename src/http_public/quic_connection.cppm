@@ -313,8 +313,12 @@ private:
             return slots[(head + index) & (slots.size() - 1)];
         }
 
-        [[nodiscard]] const SentPacket* front_live() const noexcept {
-            return empty() ? nullptr : &slots[head];
+        [[nodiscard]] const SentPacket* first_ack_eliciting() noexcept {
+            for (std::size_t i = 0; i < span; ++i) {
+                const auto& pkt = at(i);
+                if (pkt.bytes && pkt.ack_eliciting) return &pkt;
+            }
+            return nullptr;
         }
 
         void make_room() {
@@ -620,6 +624,7 @@ private:
     bool has_rtt_sample_ = false;
     std::uint32_t pto_count_ = 0;
     std::int64_t pto_deadline_ns_ = 0;
+    PnSpace pto_space_ = SpaceInitial;
     std::array<std::uint8_t, NumSpaces> probe_packets_{};
 
     std::size_t max_datagram_size_ = 1200;
@@ -657,7 +662,8 @@ private:
     void detect_lost_packets(PnSpace space, std::int64_t now_ns);
     void on_packet_lost(PnSpace space, const SentPacket& pkt);
     void on_congestion_event(std::int64_t sent_time_ns) noexcept;
-    void arm_loss_and_pto_timers(std::int64_t now_ns) noexcept;
+    [[nodiscard]] std::int64_t base_pto_ns(PnSpace space) const noexcept;
+    void arm_loss_and_pto_timers() noexcept;
     void maybe_grow_bdp_windows(std::int64_t now_ns) noexcept;
     void maybe_replenish_peer_streams() noexcept;
     void discard_space(PnSpace space) noexcept;

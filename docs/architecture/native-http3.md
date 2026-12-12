@@ -33,7 +33,7 @@
   - Enforces strict `h3` ALPN negotiation and QUIC Transport Parameters extension (`0x0039`).
   - The server retires the Handshake packet number space when TLS confirms the handshake. Subsequent recovery uses the application space, including retransmission of `HANDSHAKE_DONE`.
 - **Loss Recovery, Congestion Control & Pacing (RFC 9002)**:
-  - Live `srtt` / `min_rtt` / `rttvar` estimator, packet-threshold and time-threshold loss detection, and PTO probe recovery.
+  - Live `srtt` / `min_rtt` / `rttvar` estimator, packet-threshold and time-threshold loss detection, and PTO probe recovery. Each packet space anchors PTO to its last ack-eliciting send. Unrelated peer traffic and pure ACKs cannot postpone recovery.
   - Recovery stores in-flight packets in send order with a limit of 16,384 live packets per number space. Pure ACKs retain only the last send time and packet number for mixed RTT samples. A gap in packet numbers costs no additional slots. Retiring a handshake space releases its recovery storage.
   - NewReno congestion control (initial `cwnd = 14,720` bytes) with token-bucket pacing (`1.25 * cwnd / srtt`).
   - Strict **3x anti-amplification** ceiling prior to client address validation.
