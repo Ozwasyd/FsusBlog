@@ -97,10 +97,12 @@ public:
         if (!slot) return false;
         slot->task.emplace(std::forward<F>(fn));
         slot->seq.store(pos + 1, std::memory_order_release);
-        // A waiter samples this generation before checking the queue again.
-        // Advancing it even when workers look busy closes the check-to-sleep race.
-        generation_.fetch_add(1, std::memory_order_release);
-        generation_.notify_one();
+        // A follower can publish and spend its wake while this slot still
+        // blocks dequeue. Acquire those publications before sampling the tail.
+        // A follower ordered after us will advance the generation itself.
+        generation_.fetch_add(1, std::memory_order_acq_rel);
+        if (enqueue_.load(std::memory_order_relaxed) == pos + 1) generation_.notify_one();
+        else generation_.notify_all();
         return true;
     }
 
