@@ -956,6 +956,8 @@ bool ServerConnection::finish_datagram(std::int64_t now_ns,
                                        DispatchRef dispatch,
                                        OnStreamResetRef on_reset,
                                        FileReaderRef read_file) {
+    // A CONNECTION_CLOSE can follow STREAM frames in the same packet.
+    if (!quic_.is_established()) return !quic_.is_closed();
     ensure_local_uni_streams();
 
     quic_.drain_stream_events_into(events_scratch_);
@@ -1009,14 +1011,16 @@ bool ServerConnection::on_datagram_inplace(std::span<std::uint8_t> datagram,
 }
 
 bool ServerConnection::complete(std::uint64_t stream_id, http::Response response, ResponseMeta meta) {
+    if (!quic_.is_established()) return true;
     const std::size_t idx = find_req_slot(stream_id);
-    if (idx == kNoReqSlot || req_slots_[idx].phase != ReqPhase::Dispatched || quic_.is_closed()) {
+    if (idx == kNoReqSlot || req_slots_[idx].phase != ReqPhase::Dispatched) {
         return true;
     }
     return respond_on_stream(req_slots_[idx], std::move(response), meta);
 }
 
 bool ServerConnection::complete_file_read(std::uint64_t stream_id, const std::shared_ptr<FileRead>& read) noexcept {
+    if (!quic_.is_established()) return false;
     const std::size_t idx = find_req_slot(stream_id);
     if (idx == kNoReqSlot || !req_slots_[idx].file || req_slots_[idx].file->read != read) return false;
     req_slots_[idx].file->read_ready = true;

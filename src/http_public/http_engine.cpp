@@ -5400,7 +5400,9 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
 
                 // One bounded deferred datagram per connection. Loss is recovered by
                 // the client's normal retransmission with a fresh packet number.
-                if (packet->non_probing) {
+                // Retries on this candidate reuse the token and the original deadline.
+                // Otherwise a busy path with RTT > 25 ms can invalidate every response.
+                if (packet->non_probing && !same) {
                     if (!pending) pending = std::make_unique<PendingPath>();
                     pending->endpoint = from;
                     pending->number = packet->number;

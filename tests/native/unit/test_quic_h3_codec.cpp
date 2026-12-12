@@ -1025,6 +1025,95 @@ void test_quic_connection_and_recovery() {
         check(saw_reset, "RESET_STREAM propagates exact application error code to peer");
     }
 
+    // 3. Drop just the credit updates, with no further application reads to
+    // replenish them. The sender must resume on the first PTO probe or loss.
+    {
+        std::int64_t now = 2'250'000'000LL;
+        const auto client_id = ConnectionId::from_span(as_bytes("flowcli1")).value();
+        const auto initial = ConnectionId::from_span(as_bytes("flowdcid")).value();
+        const auto server_id = ConnectionId::from_span(as_bytes("flowsrv1")).value();
+        QuicConnectionConfig cfg{};
+        cfg.role = QuicRole::Client;
+        cfg.adaptive_transport = false;
+        cfg.max_concurrent_uni_streams = cfg.max_concurrent_bidi_streams = 4;
+        QuicConnection cli(cfg, client_id, initial, now);
+        cfg.role = QuicRole::Server;
+        cfg.tls_identity = id;
+        QuicConnection srv(cfg, server_id, initial, client_id, now);
+        const auto to_server = [&](auto dg) { return srv.on_datagram(dg, now); };
+        const auto to_client = [&](auto dg) { return cli.on_datagram(dg, now); };
+        const auto pump = [&](int rounds) {
+            for (int i = 0; i < rounds; ++i) {
+                cli.on_timeout(now);
+                cli.poll_transmit(now, to_server, 128);
+                now += 1'000'000;
+                srv.on_timeout(now);
+                srv.poll_transmit(now, to_client, 128);
+                now += 1'000'000;
+            }
+        };
+        const auto drop_grant = [&] {
+            require(srv.stats().recovery_packets == 0 &&
+                    srv.poll_transmit(now, [](auto) { return true; }, 1) == 1 &&
+                    srv.stats().recovery_packets == 1, "Drop exactly one outstanding credit packet");
+        };
+        pump(64);
+        require(cli.is_established() && srv.is_established(), "Credit recovery handshake");
+
+        constexpr std::size_t window = QuicConnection::InitialStreamRecvWindow;
+        static_assert(4 * window == QuicConnection::InitialConnRecvWindow);
+        std::array<std::uint64_t, 4> streams{};
+        std::vector<std::uint8_t> payload(window + 1, 0x35);
+        payload.back() = 0x73;
+        for (auto& sid : streams) {
+            sid = cli.open_local_uni_stream().value();
+            require(cli.write_stream(sid, payload, true) == payload.size(), "Queue one byte past the stream window");
+        }
+        pump(256);
+        bool fin = false;
+        std::vector<std::uint8_t> out;
+        for (const auto sid : streams) {
+            out.clear();
+            require(cli.stream_send_buffered(sid) == 1 &&
+                    srv.read_stream(sid, out, window, fin) == window && !fin,
+                    "Exhaust both connection and stream credit before reading");
+        }
+        drop_grant();
+        now = srv.next_deadline_ns();
+        srv.on_timeout(now);
+        require(srv.poll_transmit(now, to_client, 1) == 1, "Deliver the first PTO probe");
+        now += 1'000'000;
+        cli.poll_transmit(now, to_server);
+        for (const auto sid : streams) {
+            require(srv.stream_readable_bytes(sid) == 1,
+                    "First PTO restores MAX_DATA and every MAX_STREAM_DATA limit");
+        }
+
+        // Keep the final bytes unread until a bidirectional stream is also
+        // complete, then batch both MAX_STREAMS updates in one lost packet.
+        const auto bidi = cli.open_local_bidi_stream().value();
+        for (int i = 1; i < 4; ++i) require(cli.open_local_bidi_stream().has_value(), "Use all bidi credit");
+        require(cli.write_stream(bidi, as_bytes("x"), true) == 1, "Queue bidi FIN");
+        pump(64);
+        require(srv.write_stream(bidi, as_bytes("y"), true) == 1, "Queue peer FIN");
+        pump(64);
+        for (const auto sid : streams) {
+            out.clear();
+            require(srv.read_stream(sid, out, 1, fin) == 1 && fin && out.front() == payload.back(),
+                    "Recovered credit delivers the final byte and FIN");
+        }
+        require(srv.read_stream(bidi, out, 1, fin) == 1 && fin, "Retire a bidirectional stream");
+        require(!cli.open_local_uni_stream() && !cli.open_local_bidi_stream(), "Both stream limits are exhausted");
+        const auto lost = srv.stats().packets_lost;
+        drop_grant();
+        const auto probe = srv.open_local_uni_stream().value();
+        require(srv.write_stream(probe, std::span(payload).first(8192), true) == 8192,
+                "Send later packets to trigger packet-threshold loss");
+        pump(64);
+        check(srv.stats().packets_lost > lost && cli.open_local_uni_stream() && cli.open_local_bidi_stream(),
+              "Loss recovery restores both MAX_STREAMS limits at minimum concurrency");
+    }
+
     std::cout << "  [PASS] QUIC v1 Connection & RFC 9002 Recovery (1-RTT Handshake, HRR+AES-256, 512KB Flow-Control+BDP, 14% Loss+Reordering Retransmit, RESET_STREAM, Close)\n";
 }
 
@@ -1147,6 +1236,82 @@ void test_http3_qpack_and_connection() {
         const std::vector<std::uint8_t> bad_postbase{0x00, 0x00, 0x10};
         check(qpack::decode_field_section(bad_postbase, decoded) == qpack::DecodeStatus::DecompressionFailed,
               "QPACK rejects post-base references when dynamic table capacity is 0");
+    }
+
+    // Separate the client's final Handshake flight from the first 1-RTT
+    // request to exercise reordering before Finished and after CONNECTION_CLOSE.
+    // The server has discarded its Handshake keys in both close cases.
+    for (const bool deliver_handshake_done : {false, true}) {
+        std::int64_t now = 2'500'000'000LL;
+        const auto client_id = ConnectionId::from_span(as_bytes("h3cli002")).value();
+        const auto initial = ConnectionId::from_span(as_bytes("h3dcid02")).value();
+        const auto server_id = ConnectionId::from_span(as_bytes("h3srv002")).value();
+        QuicConnectionConfig cfg{};
+        cfg.role = QuicRole::Client;
+        ClientConnection cli(cfg, client_id, initial, now);
+        cfg.role = QuicRole::Server;
+        cfg.tls_identity = std::make_shared<crypto::TlsIdentity>(crypto::generate_self_signed_p256_identity("localhost"));
+        ServerConnection srv(cfg, server_id, initial, client_id, now);
+        std::size_t dispatched = 0;
+        const auto dispatch = [&](std::uint64_t, http::Request&) -> std::optional<http::Response> {
+            ++dispatched;
+            return std::nullopt;
+        };
+        const auto to_server = [&](auto dg) { return srv.on_datagram(dg, now, dispatch); };
+        for (int i = 0; i < 8 && !cli.is_established(); ++i) {
+            cli.poll_transmit(now, to_server);
+            now += 1'000'000;
+            srv.poll_transmit(now, [&](auto dg) { return cli.on_datagram(dg, now); });
+            now += 1'000'000;
+        }
+        require(cli.is_established() && !srv.is_established(), "Hold Client Finished before HTTP/3 admission");
+        require(cli.send_request("GET", "localhost", "/first").has_value(), "Queue first 1-RTT request");
+        std::vector<std::vector<std::uint8_t>> handshake, requests;
+        cli.poll_transmit(now, [&](auto dg) {
+            while (!dg.empty()) {
+                ParsedPacketHeader hdr{};
+                require(parse_packet_header(dg, server_id.len, hdr) && hdr.payload_end && hdr.payload_end <= dg.size(),
+                        "Split coalesced Handshake and 1-RTT packets at the packet boundary");
+                auto& flight = hdr.type == PacketType::OneRtt ? requests : handshake;
+                const auto packet = dg.first(hdr.payload_end);
+                flight.emplace_back(packet.begin(), packet.end());
+                dg = dg.subspan(hdr.payload_end);
+            }
+            return true;
+        });
+        require(!handshake.empty() && !requests.empty(), "Capture both encryption levels");
+        for (auto& packet : requests) {
+            check(srv.on_datagram_inplace(packet, now, dispatch) && !srv.quic().accepted_datagram() &&
+                  !srv.quic().allocated_stream_slots() && dispatched == 0,
+                  "A 1-RTT packet before Finished cannot allocate streams or dispatch");
+        }
+        for (const auto& packet : handshake) require(to_server(packet), "Deliver Client Finished");
+        require(srv.is_established() && dispatched == 0, "Finish the handshake without consuming the held request");
+        for (const auto& packet : requests) require(to_server(packet), "Deliver the held request after Finished");
+        check(dispatched == 1, "The first admitted request is dispatched exactly once");
+
+        if (deliver_handshake_done) {
+            now += 1'000'000;
+            require(srv.poll_transmit(now, [&](auto dg) { return cli.on_datagram(dg, now); }) &&
+                    cli.quic().accepted_datagram() && cli.is_established(),
+                    "Deliver HANDSHAKE_DONE before the delayed request");
+            now += 1'000'000;
+        }
+        require(cli.send_request("GET", "localhost", "/late").has_value(), "Queue a delayed request");
+        std::vector<std::uint8_t> late;
+        require(cli.poll_transmit(now, [&](auto dg) {
+            late.assign(dg.begin(), dg.end());
+            return true;
+        }, 1) == 1, "Hold an authenticated request until after the close");
+        cli.quic().close(true, h3_error::NoError);
+        require(cli.poll_transmit(now, to_server) && srv.is_draining(),
+                deliver_handshake_done ? "Peer accepts CONNECTION_CLOSE after HANDSHAKE_DONE"
+                                       : "Peer accepts CONNECTION_CLOSE before HANDSHAKE_DONE");
+        const auto received = srv.quic().stats().packets_in;
+        check(to_server(late) && !srv.quic().accepted_datagram() &&
+              srv.on_datagram_inplace(late, now, dispatch) && !srv.quic().accepted_datagram() &&
+              srv.quic().stats().packets_in == received && dispatched == 1,
+              "Neither HTTP/3 input path can dispatch a late request while draining");
     }
 
     // 2. Full End-to-End RFC 9114 HTTP/3 Connection over Native QUIC v1

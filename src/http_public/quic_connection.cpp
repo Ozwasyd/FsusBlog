@@ -237,19 +237,17 @@ void QuicConnection::apply_pressure(http::ServerPressureLevel level) noexcept {
 
 void QuicConnection::set_transport_error(std::uint64_t code, std::uint64_t frame_type, std::string_view reason) {
     if (state_ == QuicState::Closed || state_ == QuicState::Draining) return;
-    close_pending_ = true;
-    close_is_app_ = false;
-    close_error_code_ = code;
+    close(false, code, reason);
     close_frame_type_ = frame_type;
-    close_reason_.assign(reason);
-    state_ = QuicState::Draining;
-    const std::int64_t pto = smoothed_rtt_ns_ + std::max<std::int64_t>(4 * rttvar_ns_, kGranularityNs);
-    drain_until_ns_ = last_activity_ns_ + std::max<std::int64_t>(3 * pto, 50'000'000LL);
 }
 
 void QuicConnection::close(bool is_application, std::uint64_t error_code, std::string_view reason) {
-    if (state_ == QuicState::Closed) return;
-    close_pending_ = true;
+    if (is_closed() || is_draining()) return;
+    // RFC 9000 §10.2.3: the peer can have retired Handshake keys while
+    // its HANDSHAKE_DONE is still in transit. Cover both encryption levels.
+    for (std::size_t s = handshake_confirmed_ ? SpaceApp : SpaceInitial; s < NumSpaces; ++s) {
+        if (!spaces_[s].discarded && spaces_[s].tx_keys.ready) close_spaces_ |= 1u << s;
+    }
     close_is_app_ = is_application;
     close_error_code_ = error_code;
     close_frame_type_ = 0;
@@ -315,7 +313,7 @@ void QuicConnection::discard_space(PnSpace space) noexcept {
 }
 
 bool QuicConnection::on_datagram(std::span<const std::uint8_t> datagram, std::int64_t now_ns) {
-    if (state_ == QuicState::Closed || datagram.empty()) {
+    if (is_closed() || is_draining() || datagram.empty()) {
         accepted_datagram_ = false;
         return state_ != QuicState::Closed;
     }
@@ -336,7 +334,7 @@ bool QuicConnection::on_datagram(std::span<const std::uint8_t> datagram, std::in
 
 bool QuicConnection::on_datagram_inplace(std::span<std::uint8_t> work, std::int64_t now_ns) {
     accepted_datagram_ = false;
-    if (state_ == QuicState::Closed || work.empty()) return state_ != QuicState::Closed;
+    if (is_closed() || is_draining() || work.empty()) return !is_closed();
 
     expire_previous_keys(now_ns);
     stat_bytes_in_ += work.size();
@@ -365,8 +363,10 @@ bool QuicConnection::on_datagram_inplace(std::span<std::uint8_t> work, std::int6
             if (hdr.version != QuicVersion1) continue;
             space = SpaceHandshake;
         } else {
-            // A client-chosen Initial CID is never a routing credential for 1-RTT.
-            if (!accepts_app_cid(hdr.dcid)) continue;
+            // RFC 9001 §5.7: the server derives 1-RTT keys before verifying
+            // Client Finished. A reordered packet must wait for retransmission.
+            // Check per packet so a coalesced Finished can establish the connection.
+            if (!is_established() || !accepts_app_cid(hdr.dcid)) continue;
             space = SpaceApp;
         }
 
@@ -447,6 +447,7 @@ bool QuicConnection::on_datagram_inplace(std::span<std::uint8_t> work, std::int6
         accepted_datagram_ = true;
         ++stat_packets_in_;
         last_activity_ns_ = now_ns;
+        if (is_draining()) return true; // CONNECTION_CLOSE ends the whole datagram.
 
         if (cfg_.role == QuicRole::Server && space == SpaceHandshake) {
             // Validate the address after authenticating and processing a new Handshake packet.
@@ -652,7 +653,7 @@ bool QuicConnection::process_decrypted_payload(
             case FrameKind::ConnectionCloseTransport:
             case FrameKind::ConnectionCloseApp:
                 state_ = QuicState::Draining;
-                close_pending_ = false;
+                close_spaces_ = 0;
                 drain_until_ns_ = now_ns + std::max<std::int64_t>(3 * smoothed_rtt_ns_, 50'000'000LL);
                 return true;
         }
@@ -1038,7 +1039,7 @@ void QuicConnection::on_ack_frame(PnSpace space, const ParsedFrame& f, std::int6
         newly_acked_bytes += pkt.bytes;
         bytes_in_flight_ -= pkt.bytes;
         if (space == SpaceApp) {
-            pkt.stream_chunks.for_each([&](const SentStreamChunk& sc) {
+            pkt.for_each_tx_chunk([&](const SentStreamChunk& sc) {
                 if (auto* st = find_stream(sc.stream_id)) {
                     if (st->in_flight_chunks > 0) --st->in_flight_chunks;
                     if (sc.length > 0) record_stream_tx_ack(*st, sc.offset, sc.length);
@@ -1141,7 +1142,7 @@ void QuicConnection::detect_lost_packets(PnSpace space, std::int64_t now_ns) {
         latest_lost_sent_ns = std::max(latest_lost_sent_ns, pkt.sent_ns);
         ++stat_packets_lost_;
         if (space == SpaceApp) {
-            pkt.stream_chunks.for_each([&](const SentStreamChunk& sc) {
+            pkt.for_each_tx_chunk([&](const SentStreamChunk& sc) {
                 if (auto* st = find_stream(sc.stream_id)) {
                     if (st->in_flight_chunks > 0) --st->in_flight_chunks;
                 }
@@ -1172,9 +1173,19 @@ void QuicConnection::on_packet_lost(PnSpace space, const SentPacket& pkt) {
     });
     if (pkt.has_handshake_done) send_handshake_done_ = true;
     if (pkt.has_new_cid && !spare_cid_retired_) send_new_cid_ = true;
+    // RFC 9000 §13.3: repeat current limits on loss or a PTO probe. The
+    // receive window may have advanced since the original frame was sent.
+    if (pkt.has_max_data) conn_max_data_dirty_ = true;
+    if (pkt.has_max_streams_bidi) max_streams_bidi_dirty_ = true;
+    if (pkt.has_max_streams_uni) max_streams_uni_dirty_ = true;
     pkt.stream_chunks.for_each([&](const SentStreamChunk& sc) {
         if (auto* st = find_stream(sc.stream_id)) {
-            if (!st->tx_reset_sent) {
+            if (sc.credit_only) {
+                if (!st->rx_reset && !st->rx_fin_offset && st->rx_max_data == sc.offset) {
+                    st->rx_max_data_dirty = true;
+                    mark_stream_tx_ready(*st);
+                }
+            } else if (!st->tx_reset_sent) {
                 if (sc.length > 0 && sc.offset + sc.length > st->tx_ack_base_off) {
                     st->tx_retransmit.push_back(ByteRange{sc.offset, sc.length});
                     mark_stream_tx_ready(*st);
@@ -1239,7 +1250,7 @@ bool QuicConnection::prepare_tx_keys(PnSpace space, std::int64_t now_ns) {
     if (seals == kSealsPerKey - 1) {
         // Reserve the last invocation for an authenticated close.
         set_transport_error(transport_error::AeadLimitReached, 0, "packet protection limit");
-        return close_pending_;
+        return close_spaces_ != 0;
     }
     return true;
 }
@@ -1385,8 +1396,11 @@ void QuicConnection::maybe_replenish_peer_streams() noexcept {
         max_peer_bidi_streams_ = target_bidi;
         max_streams_bidi_dirty_ = true;
     }
-    const std::uint64_t target_uni = completed_peer_uni_streams_ + std::clamp<std::uint64_t>(cfg_.max_concurrent_uni_streams, 4, 64);
-    if (target_uni > max_peer_uni_streams_ + 4) {
+    const auto uni_headroom = std::clamp<std::uint64_t>(cfg_.max_concurrent_uni_streams, 4, 64);
+    const std::uint64_t target_uni = completed_peer_uni_streams_ + uni_headroom;
+    // A five-stream batch alone is unreachable with the minimum limit of four.
+    const auto uni_batch = std::clamp<std::uint64_t>(uni_headroom / 4, 1, 5);
+    if (target_uni > max_peer_uni_streams_ && target_uni - max_peer_uni_streams_ >= uni_batch) {
         max_peer_uni_streams_ = target_uni;
         max_streams_uni_dirty_ = true;
     }
@@ -1503,17 +1517,26 @@ std::size_t QuicConnection::build_space_packet(
     rec.pn = pn;
     rec.sent_ns = now_ns;
 
-    // 1. CONNECTION_CLOSE takes priority when draining
-    if (close_pending_) {
-        const bool can_app_close = (space == SpaceApp);
-        const std::size_t n = write_connection_close_frame(
-            rem_span(), close_is_app_ && can_app_close,
-            (close_is_app_ && !can_app_close) ? transport_error::ApplicationError : close_error_code_,
-            close_frame_type_, close_reason_);
-        if (n > 0) {
-            flen += n;
-            close_pending_ = false;
+    if (is_draining()) [[unlikely]] {
+        const auto bit = 1u << space;
+        if (!(close_spaces_ & bit)) return 0;
+        const bool redact = close_is_app_ && space != SpaceApp;
+        const auto code = redact ? transport_error::ApplicationError : close_error_code_;
+        const auto reason = redact ? std::string_view{} : std::string_view(close_reason_);
+        const bool app = close_is_app_ && !redact;
+        flen = write_connection_close_frame(rem_span(), app, code, close_frame_type_, reason);
+        if (!flen && !reason.empty()) {
+            flen = write_connection_close_frame(rem_span(), app, code, close_frame_type_, {});
         }
+        if (!flen) return 0;
+        if (min_packet_bytes > approx_hdr + AeadTagSize + flen) {
+            const auto target = std::min(max_payload, min_packet_bytes - approx_hdr - AeadTagSize);
+            std::memset(frame_buf.data() + flen, 0, target - flen);
+            flen = target;
+        }
+        const auto n = seal_packet(space, dst, pn_len, std::span(frame_buf).first(flen), std::move(rec));
+        if (n) close_spaces_ &= ~bit;
+        return n;
     }
 
     // 2. Pending ACK frame
@@ -1592,6 +1615,7 @@ std::size_t QuicConnection::build_space_packet(
             if (const std::size_t n = write_max_data_frame(rem_span(), conn_rx_max_data_); n > 0) {
                 flen += n;
                 conn_max_data_dirty_ = false;
+                rec.has_max_data = true;
                 rec.ack_eliciting = true;
             }
         }
@@ -1599,6 +1623,7 @@ std::size_t QuicConnection::build_space_packet(
             if (const std::size_t n = write_max_streams_frame(rem_span(), true, max_peer_bidi_streams_); n > 0) {
                 flen += n;
                 max_streams_bidi_dirty_ = false;
+                rec.has_max_streams_bidi = true;
                 rec.ack_eliciting = true;
             }
         }
@@ -1606,6 +1631,7 @@ std::size_t QuicConnection::build_space_packet(
             if (const std::size_t n = write_max_streams_frame(rem_span(), false, max_peer_uni_streams_); n > 0) {
                 flen += n;
                 max_streams_uni_dirty_ = false;
+                rec.has_max_streams_uni = true;
                 rec.ack_eliciting = true;
             }
         }
@@ -1621,9 +1647,12 @@ std::size_t QuicConnection::build_space_packet(
             const std::uint64_t sid = st.id;
 
             if (st.rx_max_data_dirty) {
-                if (const std::size_t n = write_max_stream_data_frame(rem_span(), sid, st.rx_max_data); n > 0) {
+                if (st.rx_reset || st.rx_fin_offset) {
+                    st.rx_max_data_dirty = false;
+                } else if (const std::size_t n = write_max_stream_data_frame(rem_span(), sid, st.rx_max_data); n > 0) {
                     flen += n;
                     st.rx_max_data_dirty = false;
+                    rec.stream_chunks.push_back(SentStreamChunk{.stream_id = sid, .offset = st.rx_max_data, .credit_only = true});
                     rec.ack_eliciting = true;
                 }
             }
@@ -1809,7 +1838,7 @@ std::size_t QuicConnection::seal_packet(PnSpace space, std::span<std::uint8_t> d
     }
     if (header_len == 0 || header_len + flen + AeadTagSize > dst.size()) {
         if (space == SpaceApp) {
-            rec.stream_chunks.for_each([&](const SentStreamChunk& sc) {
+            rec.for_each_tx_chunk([&](const SentStreamChunk& sc) {
                 if (auto* st = find_stream(sc.stream_id)) {
                     if (st->in_flight_chunks > 0) --st->in_flight_chunks;
                 }
@@ -1823,7 +1852,7 @@ std::size_t QuicConnection::seal_packet(PnSpace space, std::span<std::uint8_t> d
             sp.tx_keys, dst.first(total_len), header_len, pn_offset, pn_len, pn,
             payload)) {
         if (space == SpaceApp) {
-            rec.stream_chunks.for_each([&](const SentStreamChunk& sc) {
+            rec.for_each_tx_chunk([&](const SentStreamChunk& sc) {
                 if (auto* st = find_stream(sc.stream_id)) {
                     if (st->in_flight_chunks > 0) --st->in_flight_chunks;
                 }
@@ -1862,7 +1891,7 @@ std::size_t QuicConnection::poll_transmit_direct(
     DirectSlotCommitRef commit_slot,
     std::size_t max_datagrams) {
     if (state_ == QuicState::Closed || max_datagrams == 0) return 0;
-    if (state_ == QuicState::Draining && !close_pending_) return 0;
+    if (state_ == QuicState::Draining && !close_spaces_) return 0;
 
     // Refill GSO-aligned token-bucket pacing burst budget proportional to elapsed time & live pacing rate (1.25 * cwnd / srtt)
     if (state_ == QuicState::Established && now_ns >= next_pace_ns_) {
@@ -1884,7 +1913,7 @@ std::size_t QuicConnection::poll_transmit_direct(
     while (sent_dgrams < max_datagrams) {
         // Check congestion window & pacing for App-space bulk traffic (never block Handshake/ACK/CLOSE!)
         const bool has_handshake_work =
-            close_pending_ ||
+            close_spaces_ ||
             (!spaces_[SpaceInitial].discarded && (spaces_[SpaceInitial].ack_needed || spaces_[SpaceInitial].tx_crypto_next < spaces_[SpaceInitial].tx_crypto.size() || !spaces_[SpaceInitial].tx_crypto_retransmit.empty() || probe_packets_[SpaceInitial] > 0)) ||
             (!spaces_[SpaceHandshake].discarded && (spaces_[SpaceHandshake].ack_needed || spaces_[SpaceHandshake].tx_crypto_next < spaces_[SpaceHandshake].tx_crypto.size() || !spaces_[SpaceHandshake].tx_crypto_retransmit.empty() || probe_packets_[SpaceHandshake] > 0));
         const bool app_control_pending = !spaces_[SpaceApp].discarded &&
@@ -2116,7 +2145,7 @@ std::size_t QuicConnection::read_stream(std::uint64_t stream_id, std::vector<std
         conn_rx_consumed_ += take;
 
         // Batched half-window MAX_STREAM_DATA / MAX_DATA replenishment
-        if (!st.rx_fin_seen && !st.rx_reset) {
+        if (!st.rx_fin_offset && !st.rx_reset) {
             const std::uint64_t remaining_win = (st.rx_max_data > st.rx_consumed) ? (st.rx_max_data - st.rx_consumed) : 0;
             if (remaining_win <= target_stream_recv_window_ / 2) {
                 const std::uint64_t next_max = st.rx_consumed + target_stream_recv_window_;

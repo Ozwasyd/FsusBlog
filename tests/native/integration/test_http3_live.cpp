@@ -253,8 +253,29 @@ void test_http3_integrated_pipeline() {
         }
         check(probe_size > 0 && static_cast<std::size_t>(probe_size) <= 3 * introduced_bytes &&
               rebound_calls.load() == 0, "No application dispatch or excess amplification on a candidate path");
-        const auto probe = std::span(rx).first(static_cast<std::size_t>(probe_size));
+        const std::vector<std::uint8_t> probe(rx.begin(), rx.begin() + probe_size);
         const auto inspected = cli.quic().inspect_path(probe, nullptr);
+        // Hold the first challenge longer than the probe throttle while another
+        // packet arrives from this socket. The original response must still work.
+        std::this_thread::sleep_for(std::chrono::milliseconds(35));
+        check(cli.send_request("HEAD", auth, "/hello?who=retry").has_value(), "Queue another candidate-path packet");
+        std::ptrdiff_t retry_size = 0;
+        for (int tries = 0; tries < 200 && retry_size <= 0; ++tries) {
+            const auto at = monotonic_ns();
+            cli.on_timeout(at);
+            cli.poll_transmit(at, [&](auto dg) {
+                bool wb = false;
+                return sys::udp_sendto_nonblocking(cfd, dg, srv_ep, wb) > 0;
+            }, 8);
+            bool wb = false;
+            sys::UdpEndpoint from{};
+            retry_size = sys::udp_recvfrom_nonblocking(cfd, rx, from, wb);
+            if (retry_size <= 0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        require(retry_size > 0, "Receive a second control-only path probe");
+        const auto retry = cli.quic().inspect_path(std::span(rx).first(static_cast<std::size_t>(retry_size)), nullptr);
+        check(inspected && retry && inspected->challenge && inspected->challenge == retry->challenge &&
+              !retry->non_probing && rebound_calls.load() == 0, "Candidate traffic preserves the outstanding challenge");
         check(inspected && inspected->challenge && !inspected->non_probing &&
               cli.on_datagram(probe, monotonic_ns()), "Only PATH_CHALLENGE and padding reach a pending path");
         check(!cli.quic().inspect_path(probe, nullptr) &&

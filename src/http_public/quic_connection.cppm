@@ -212,6 +212,9 @@ private:
         std::uint64_t offset = 0;
         std::size_t length = 0;
         bool fin = false;
+        // MAX_STREAM_DATA stores the advertised limit in offset. It neither
+        // pins the stream slot nor participates in STREAM byte accounting.
+        bool credit_only = false;
     };
 
     template <typename T, std::size_t InlineCap>
@@ -298,8 +301,18 @@ private:
         bool ack_eliciting = false;
         bool has_handshake_done = false;
         bool has_new_cid = false;
+        bool has_max_data = false;
+        bool has_max_streams_bidi = false;
+        bool has_max_streams_uni = false;
         SmallList<ByteRange, 2> crypto_ranges;
         SmallList<SentStreamChunk, 2> stream_chunks;
+
+        template <typename Fn>
+        void for_each_tx_chunk(Fn&& fn) const {
+            stream_chunks.for_each([&](const SentStreamChunk& sc) {
+                if (!sc.credit_only) fn(sc);
+            });
+        }
     };
 
     // Index by insertion order, not packet number. A run of ACK-only packets
@@ -650,7 +663,7 @@ private:
 
     // Pending PATH_RESPONSE & CONNECTION_CLOSE
     std::optional<std::array<std::uint8_t, 8>> pending_path_response_;
-    bool close_pending_ = false;
+    std::uint8_t close_spaces_ = 0;
     bool close_is_app_ = false;
     std::uint64_t close_error_code_ = 0;
     std::uint64_t close_frame_type_ = 0;
