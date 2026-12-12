@@ -3649,24 +3649,13 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     if (pre < 0) return http2::WriteResult::Failed;
                     if (pre == 0) return http2::WriteResult::Blocked;
                 }
-                auto writer = [&](std::span<const sys::IoSpan> spans, bool& wb) -> std::ptrdiff_t {
-                    wb = false;
-                    std::array<std::span<const std::uint8_t>, TcpTls::kBurstMaxParts> parts;
-                    std::size_t count = 0;
-                    std::size_t accepted = 0;
-                    for (const auto& sp : spans) {
-                        if (!sp.size) continue;
-                        const auto take = std::min(sp.size, TcpTls::kBurstPlaintext - accepted);
-                        parts[count++] = {sp.data, take};
-                        accepted += take;
-                        if (accepted == TcpTls::kBurstPlaintext || count == parts.size()) break;
-                    }
-                    if (send_tls_burst(cs, std::span(parts).first(count), now_ns) < 0) return -1;
-                    return static_cast<std::ptrdiff_t>(accepted);
+                static_assert(http2::OutputQueue::TlsSpanCap <= TcpTls::kBurstMaxParts);
+                auto seal = [&](std::span<const http2::OutputQueue::Plaintext> parts) {
+                    return send_tls_burst(cs, parts, now_ns) >= 0;
                 };
                 auto last = http2::WriteResult::Empty;
                 for (unsigned i = 0; i < 32 && !h2.output.empty(); ++i) {
-                    last = h2.output.flush_wide(http2::OutputQueue::WriteRef(writer));
+                    last = h2.output.flush_tls(TcpTls::kBurstPlaintext, seal);
                     if (last != http2::WriteResult::Progress) break;
                     if (cs.tls_tx_sent < cs.tls_tx_buf.size()) return http2::WriteResult::Blocked;
                 }

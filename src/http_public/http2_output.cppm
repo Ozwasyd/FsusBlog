@@ -15,6 +15,9 @@ class OutputQueue {
 public:
     using Write = std::function<std::ptrdiff_t(std::span<const sys::IoSpan>, bool&)>;
     using WriteRef = FunctionRef<std::ptrdiff_t(std::span<const sys::IoSpan>, bool&)>;
+    using Plaintext = std::span<const std::uint8_t>;
+    using SealRef = FunctionRef<bool(std::span<const Plaintext>)>;
+    static constexpr std::size_t TlsSpanCap = 64;
     static constexpr std::size_t FrameCap = 128;
     static constexpr std::size_t WireCap = 512 * 1024;
     static constexpr std::size_t OwnerCap = 2 * Connection::BufferedBodyCap;
@@ -32,7 +35,9 @@ public:
     [[nodiscard]] bool push(std::span<const std::uint8_t> header,
                             std::span<const std::uint8_t> payload, const Connection::Owner& owner);
     [[nodiscard]] WriteResult flush(WriteRef writer);
-    [[nodiscard]] WriteResult flush_wide(WriteRef writer);
+    // The sealer either accepts the entire offered prefix (including any buffered
+    // ciphertext) or fails. No plaintext can be retried with the same record keys.
+    [[nodiscard]] WriteResult flush_tls(std::size_t byte_cap, SealRef seal);
     [[nodiscard]] WriteResult flush_fd(int fd) noexcept;
     [[nodiscard]] bool empty() const noexcept { return count_ == 0; }
     void reset_for_reuse() noexcept;
@@ -47,17 +52,30 @@ private:
     static constexpr std::size_t InlineRingCap = 32;
     static constexpr std::size_t CopySlabCap = 131072; // Power-of-two circular byte slab for contiguous HEADERS+DATA coalescing
     static constexpr std::size_t CopySlabMaxEntry = 16384;
-    struct Frame {
-        // Keep a small control payload adjacent to its header for writev (uninitialized until written).
-        std::array<std::uint8_t, FrameHeaderSize + InlinePayload> prefix;
-        std::uint8_t prefix_size = FrameHeaderSize;
-        std::uint32_t slab_consume = 0;
-        std::unique_ptr<std::uint8_t[]> copied;
-        Connection::Owner pin; // Direct zero-map pin when owner has zero owned-body charge (shared snapshots / file chunks)
-        std::span<const std::uint8_t> data;
+    // Wrapping a slab entry wastes fewer than one entry's worth of tail bytes.
+    static_assert(2 * (CopySlabMaxEntry + FrameHeaderSize) <= std::numeric_limits<std::uint16_t>::max());
+    static_assert(WireCap <= std::numeric_limits<std::uint32_t>::max());
+    struct alignas(64) Frame {
+        Plaintext data;
+        std::shared_ptr<const void> pin; // Uncharged response or overflow copy
         Charge* charge = nullptr;
-        std::size_t sent = 0;
+        std::uint32_t sent = 0;
+        std::uint16_t slab_consume = 0;
+        std::uint8_t prefix_size = FrameHeaderSize;
+        std::array<std::uint8_t, FrameHeaderSize + InlinePayload> prefix;
+
+        void release() noexcept {
+            data = {};
+            pin.reset();
+            charge = nullptr;
+            sent = 0;
+            slab_consume = 0;
+            prefix_size = FrameHeaderSize;
+        }
     };
+    static_assert(sizeof(Frame) == 64);
+    template <std::size_t MaxSpans, typename Part, typename Writer>
+    [[nodiscard]] WriteResult flush_impl(std::size_t byte_cap, Writer&& writer);
     void grow_ring();
     [[nodiscard]] Frame* ring_data() noexcept { return heap_ring_ ? heap_ring_.get() : inline_ring_.data(); }
     [[nodiscard]] const Frame* ring_data() const noexcept { return heap_ring_ ? heap_ring_.get() : inline_ring_.data(); }

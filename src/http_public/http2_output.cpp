@@ -30,14 +30,7 @@ void OutputQueue::reset_for_reuse() noexcept {
     Frame* ring = ring_data();
     const std::size_t mask = cap_ - 1;
     for (std::size_t i = 0; i < count_; ++i) {
-        auto& f = ring[(head_ + i) & mask];
-        f.copied.reset();
-        f.pin.reset();
-        f.data = {};
-        f.charge = nullptr;
-        f.slab_consume = 0;
-        f.sent = 0;
-        f.prefix_size = FrameHeaderSize;
+        ring[(head_ + i) & mask].release();
     }
     owners_.clear();
     slab_head_ = 0;
@@ -66,16 +59,14 @@ bool OutputQueue::push(std::span<const std::uint8_t> header,
                        std::span<const std::uint8_t> payload, const Connection::Owner& owner) {
     if (header.size() != FrameHeaderSize || count_ == FrameCap ||
         WireCap - wire_ < header.size() || payload.size() > WireCap - wire_ - header.size()) return false;
-    // Grow ring before touching owners_ so the final ring insertion is strictly noexcept (zero try/catch!).
+    // Reserve before charging an owner. A free slot holds no references.
     if (count_ == cap_) [[unlikely]] {
         grow_ring();
     }
-    Frame frame;
     Frame* ring = ring_data();
     const std::size_t mask = cap_ - 1;
+    auto& frame = ring[(head_ + count_) & mask];
     if (owner) {
-        std::memcpy(frame.prefix.data(), header.data(), FrameHeaderSize);
-        frame.data = payload;
         // Shared immutable snapshot buffers & file chunks have zero owned-body heap charge:
         // pin directly on the Frame and bypass owners_ hash-map lookup/allocation/erase completely!
         const auto charge = owner->shared_body.empty() ? owner->owned_body.capacity() : 0;
@@ -100,6 +91,8 @@ bool OutputQueue::push(std::span<const std::uint8_t> header,
                 }
             }
         }
+        std::memcpy(frame.prefix.data(), header.data(), FrameHeaderSize);
+        frame.data = payload;
     } else if (!payload.empty()) {
         if (payload.size() <= InlinePayload) {
             std::memcpy(frame.prefix.data(), header.data(), FrameHeaderSize);
@@ -129,7 +122,7 @@ bool OutputQueue::push(std::span<const std::uint8_t> header,
                             slab_tail_ = (slab_tail_ + total) & (CopySlabCap - 1);
                             slab_used_ += total;
                             frame.prefix_size = 0;
-                            frame.slab_consume = static_cast<std::uint32_t>(total);
+                            frame.slab_consume = static_cast<std::uint16_t>(total);
                             frame.data = {dst, total};
                             placed_in_slab = true;
                         } else if (total <= slab_head_) {
@@ -140,7 +133,7 @@ bool OutputQueue::push(std::span<const std::uint8_t> header,
                             slab_tail_ = total;
                             slab_used_ += tail_room + total;
                             frame.prefix_size = 0;
-                            frame.slab_consume = static_cast<std::uint32_t>(tail_room + total);
+                            frame.slab_consume = static_cast<std::uint16_t>(tail_room + total);
                             frame.data = {dst, total};
                             placed_in_slab = true;
                         }
@@ -151,124 +144,126 @@ bool OutputQueue::push(std::span<const std::uint8_t> header,
                         slab_tail_ += total;
                         slab_used_ += total;
                         frame.prefix_size = 0;
-                        frame.slab_consume = static_cast<std::uint32_t>(total);
+                        frame.slab_consume = static_cast<std::uint16_t>(total);
                         frame.data = {dst, total};
                         placed_in_slab = true;
                     }
                 }
             }
             if (!placed_in_slab) [[unlikely]] {
-                std::memcpy(frame.prefix.data(), header.data(), FrameHeaderSize);
-                frame.copied = std::make_unique_for_overwrite<std::uint8_t[]>(plen);
-                std::memcpy(frame.copied.get(), payload.data(), plen);
-                frame.data = {frame.copied.get(), plen};
+                auto copy = std::make_shared_for_overwrite<std::uint8_t[]>(total);
+                std::memcpy(copy.get(), header.data(), FrameHeaderSize);
+                std::memcpy(copy.get() + FrameHeaderSize, payload.data(), plen);
+                frame.data = {copy.get(), total};
+                frame.pin = std::move(copy);
+                frame.prefix_size = 0;
             }
         }
     } else {
         std::memcpy(frame.prefix.data(), header.data(), FrameHeaderSize);
     }
-    auto& slot = ring[(head_ + count_) & mask];
-    slot = std::move(frame);
     ++count_;
-    if (auto* charge = slot.charge) {
+    if (auto* charge = frame.charge) {
         if (charge->frames++ == 0) owned_ += charge->bytes;
     }
     wire_ += header.size() + payload.size();
     return true;
 }
 
-namespace {
-
-template <std::size_t MaxSpans, typename WriteFn>
-WriteResult flush_impl(
-    auto* ring, std::size_t cap, std::size_t& head, std::size_t& count,
-    std::size_t& wire, std::size_t& owned, auto& owners,
-    std::size_t& slab_head, std::size_t& slab_tail, std::size_t& slab_used,
-    std::size_t slab_cap, WriteFn&& write_fn) {
-    if (count == 0) return WriteResult::Empty;
-    // Frames remain ordered on the wire even when one write ends halfway through a later frame.
-    std::array<sys::IoSpan, MaxSpans> spans;
+template <std::size_t MaxSpans, typename Part, typename Writer>
+WriteResult OutputQueue::flush_impl(std::size_t byte_cap, Writer&& writer) {
+    if (count_ == 0) return WriteResult::Empty;
+    if (byte_cap == 0) return WriteResult::Blocked;
+    // Gather directly in the consumer's representation. A byte limit may split
+    // the header or the body. Only spans from the same slab may be coalesced.
+    auto* ring = ring_data();
+    const auto mask = cap_ - 1;
+    std::array<Part, MaxSpans> spans;
     std::size_t offered = 0;
     std::size_t span_count = 0;
-    const std::size_t mask = cap - 1;
-    for (std::size_t i = 0; i < count; ++i) {
-        const auto& frame = ring[(head + i) & mask];
+    const std::uint8_t* slab_start = nullptr;
+    const std::uint8_t* slab_end = nullptr;
+    for (std::size_t i = 0; i < count_ && offered < byte_cap; ++i) {
+        const auto& frame = ring[(head_ + i) & mask];
         const auto prefix_skip = std::min<std::size_t>(frame.sent, frame.prefix_size);
-        const auto prefix = std::span(frame.prefix).first(frame.prefix_size).subspan(prefix_skip);
-        const auto rest = frame.data.subspan(frame.sent - prefix_skip);
-        const bool rest_coalesces =
-            !rest.empty() && prefix.empty() && span_count > 0 &&
-            spans[span_count - 1].data + spans[span_count - 1].size == rest.data();
-        const auto needed = static_cast<std::size_t>(!prefix.empty()) +
-                            static_cast<std::size_t>(!rest.empty() && !rest_coalesces);
-        if (needed > spans.size() - span_count) break;
-        if (!prefix.empty()) spans[span_count++] = {prefix.data(), prefix.size()};
-        if (rest_coalesces) {
-            spans[span_count - 1].size += rest.size();
-        } else if (!rest.empty()) {
-            spans[span_count++] = {rest.data(), rest.size()};
+        const auto prefix_len = std::min(frame.prefix_size - prefix_skip, byte_cap - offered);
+        if (prefix_len) {
+            if (span_count == MaxSpans) break;
+            spans[span_count++] = {frame.prefix.data() + prefix_skip, prefix_len};
+            offered += prefix_len;
         }
-        offered += prefix.size() + rest.size();
+        const auto rest = frame.data.subspan(frame.sent - prefix_skip);
+        const auto take = std::min(rest.size(), byte_cap - offered);
+        if (take) {
+            if (frame.slab_consume && rest.data() == slab_end) {
+                slab_end += take;
+                spans[span_count - 1] = {slab_start, static_cast<std::size_t>(slab_end - slab_start)};
+            } else {
+                if (span_count == MaxSpans) break;
+                spans[span_count++] = {rest.data(), take};
+                slab_start = rest.data();
+                slab_end = frame.slab_consume ? slab_start + take : nullptr;
+            }
+            offered += take;
+        } else {
+            slab_end = nullptr;
+        }
     }
-    bool blocked = false;
-    const auto n = write_fn(std::span<const sys::IoSpan>(spans.data(), span_count), blocked);
-    if (n <= 0) return blocked ? WriteResult::Blocked : WriteResult::Failed;
-    auto written = static_cast<std::size_t>(n);
-    if (written > offered) return WriteResult::Failed;
+
+    auto written = offered;
+    const std::span<const Part> parts(spans.data(), span_count);
+    if constexpr (std::is_same_v<Part, Plaintext>) {
+        if (!writer(parts)) return WriteResult::Failed;
+    } else {
+        bool blocked = false;
+        const auto n = writer(parts, blocked);
+        if (n <= 0) return blocked ? WriteResult::Blocked : WriteResult::Failed;
+        written = static_cast<std::size_t>(n);
+        if (written > offered) return WriteResult::Failed;
+    }
     while (written != 0) {
-        auto& frame = ring[head];
+        auto& frame = ring[head_];
         const auto size = frame.prefix_size + frame.data.size();
         const auto advance = std::min(written, size - frame.sent);
-        frame.sent += advance;
+        frame.sent += static_cast<std::uint32_t>(advance);
         written -= advance;
         if (frame.sent != size) break;
 
         // Charge complete queued frames until their buffers are released.
-        wire -= size;
+        wire_ -= size;
         if (auto* charge = frame.charge; charge && --charge->frames == 0) {
-            owned -= charge->bytes;
-            owners.erase(charge->owner.get());
+            owned_ -= charge->bytes;
+            owners_.erase(charge->owner.get());
         }
         if (frame.slab_consume != 0) {
-            slab_head = (slab_head + frame.slab_consume) & (slab_cap - 1);
-            slab_used -= frame.slab_consume;
-            frame.slab_consume = 0;
-            if (slab_used == 0) {
-                slab_head = 0;
-                slab_tail = 0;
+            slab_head_ = (slab_head_ + frame.slab_consume) & (CopySlabCap - 1);
+            slab_used_ -= frame.slab_consume;
+            if (slab_used_ == 0) {
+                slab_head_ = 0;
+                slab_tail_ = 0;
             }
         }
-        frame.copied.reset();
-        frame.pin.reset();
-        frame.data = {};
-        frame.charge = nullptr;
-        frame.sent = 0;
-        frame.prefix_size = FrameHeaderSize;
-        head = (head + 1) & mask;
-        --count;
+        frame.release();
+        head_ = (head_ + 1) & mask;
+        --count_;
     }
-    if (count == 0) head = 0;
+    if (count_ == 0) head_ = 0;
     return WriteResult::Progress;
 }
 
-} // namespace
-
 WriteResult OutputQueue::flush(WriteRef writer) {
-    return flush_impl<16>(ring_data(), cap_, head_, count_, wire_, owned_, owners_,
-                          slab_head_, slab_tail_, slab_used_, CopySlabCap, writer);
+    return flush_impl<16, sys::IoSpan>(WireCap, writer);
 }
 
-WriteResult OutputQueue::flush_wide(WriteRef writer) {
-    return flush_impl<64>(ring_data(), cap_, head_, count_, wire_, owned_, owners_,
-                          slab_head_, slab_tail_, slab_used_, CopySlabCap, writer);
+WriteResult OutputQueue::flush_tls(std::size_t byte_cap, SealRef seal) {
+    return flush_impl<TlsSpanCap, Plaintext>(byte_cap, seal);
 }
 
 WriteResult OutputQueue::flush_fd(int fd) noexcept {
-    return flush_impl<64>(ring_data(), cap_, head_, count_, wire_, owned_, owners_,
-                          slab_head_, slab_tail_, slab_used_, CopySlabCap,
-                          [fd](std::span<const sys::IoSpan> spans, bool& blocked) noexcept {
-                              return sys::writev_nonblocking(fd, spans, blocked);
-                          });
+    return flush_impl<64, sys::IoSpan>(WireCap,
+        [fd](std::span<const sys::IoSpan> parts, bool& blocked) noexcept {
+            return sys::writev_nonblocking(fd, parts, blocked);
+        });
 }
 
 } // namespace fsus::http2
