@@ -1,6 +1,6 @@
 import { ProtocolError } from '../contracts/aeds.ts'
 import {
-  accumulateGlobalCorpusStats, allocateSinglePrefixWeights, pageFrequencyBytes, summarizeAdmittedPage,
+  accumulateGlobalCorpusStats, allocatePrefixWeights, pageFrequencyBytes, summarizeAdmittedPage,
   type GlobalCorpusStats, type PageFrequencies,
 } from '../contracts/local-search.ts'
 import type { SearchQueryPlan } from '../contracts/search-query-plan.ts'
@@ -49,7 +49,7 @@ function sampleFrequencies(cache: FrequencyCache, pages: readonly Uint8Array[]) 
 }
 
 export type ScanPages = (
-  visit: (bytes: Uint8Array<ArrayBuffer>, page: WideSearchPage) => void,
+  visit: (bytes: Uint8Array<ArrayBuffer>, page: WideSearchPage, window: CorpusWindow) => void,
   wanted?: ReadonlyMap<number, unknown> | ReadonlySet<number>,
 ) => Promise<void>
 
@@ -70,7 +70,7 @@ export function createWideSearchReader(
   ) {
     if (weights[page.number - 1]) throw new ProtocolError('Duplicate wide search weight page')
     const available = maxVerifiedPageCacheBytes - cache.bytes - scratchBytes
-    const view = allocateSinglePrefixWeights(plan, page.documentCount, available)
+    const view = allocatePrefixWeights(plan, page.documentCount, available)
     const matches = accumulateGlobalCorpusStats(bytes, plan, stats, view)
     // Large corpora score only candidate pages. Leave room for later matches.
     if (view && (matches || !cache.frequencies)) {
@@ -155,7 +155,7 @@ export function createWideSearchReader(
         check(signal)
         const bytes = missing[offset] === part ? loaded[offset++] : cache.pages.get(part.number)
         if (!bytes) throw new ProtocolError('Missing wide search page')
-        visit(bytes, part)
+        visit(bytes, part, window)
       }
       if (!missing.length || cache.bytes >= maxVerifiedPageCacheBytes) continue
       check(signal)

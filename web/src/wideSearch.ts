@@ -2,7 +2,7 @@ import { ApiError, ProtocolError } from '../contracts/aeds.ts'
 import {
   accumulatePageFrequencies, createGlobalCorpusStats,
   decodeCorpusDocuments, encodeLocalSearchResult, finalizeGlobalCorpusStats, planLocalSearchQuery, scoreAdmittedCorpusPageGlobal,
-  selectGlobalTieredHits, validateCorpusPage, type GlobalCorpusStats, type PageFrequencies, type PublicSearchSort,
+  selectGlobalTieredHits, validateCorpusPage, type GlobalCorpusStats, type PublicSearchSort,
 } from '../contracts/local-search.ts'
 import type { SearchQueryPlan } from '../contracts/search-query-plan.ts'
 import type { ArticleCard } from '../contracts/public-articles.ts'
@@ -22,6 +22,10 @@ import {
 type Result = { frame: Uint8Array<ArrayBuffer>; identity: WideSearchIdentity | null }
 type CachedCorpus = WideSearchStorageOwner & { manifest: WideSearchManifest }
 type AdmissionStats = { stats: GlobalCorpusStats; candidates: Set<number> }
+type ScoringResults = {
+  cards: Map<number, ArticleCard>
+  tail: Map<number, Uint8Array<ArrayBuffer>>
+}
 type CachedRanking = {
   corpus: CachedCorpus
   normalizedQuery: string
@@ -70,8 +74,10 @@ async function rankPages(
   sort: PublicSearchSort,
   manifest: WideSearchManifest,
   reader: ReturnType<typeof createWideSearchReader>,
+  cache: VerifiedPageCache,
+  start: number,
+  size: number,
   admission?: AdmissionStats,
-  frequencies?: ReadonlyMap<number, PageFrequencies>,
 ) {
   const { scan, collectPageStats, weightsFor } = reader
   // Pass 1: exact corpus-wide statistics across all pages so ranking is invariant to partitioning
@@ -80,6 +86,7 @@ async function rankPages(
   const candidates = admission?.candidates ??
     (manifest.byteCount > maxVerifiedPageCacheBytes ? new Set<number>() : undefined)
   if (!admission) {
+    const frequencies = cache.frequencies?.pages
     let pending: Set<number> | undefined
     if (frequencies?.size && candidates) {
       pending = new Set()
@@ -96,12 +103,46 @@ async function rankPages(
   }
   finalizeGlobalCorpusStats(stats)
 
+  // A scan processes windows in manifest order. Locate its last storage
+  // read so the verified bytes can serve the result before another read.
+  let remaining = 0
+  let lastMiss = 0
+  if (candidates && start < manifest.documentCount) {
+    for (const number of candidates) {
+      if (cache.pages.has(number)) continue
+      remaining++
+      lastMiss = Math.max(lastMiss, number)
+    }
+  }
+  const reuse: ScoringResults | undefined = remaining ? { cards: new Map(), tail: new Map() } : undefined
+
   // Pass 2: concept-aware scoring using global statistics
   const hits: { position: number; id: number; publishedAt: number; score: number; tier: 0 | 1 }[] = []
-  await scan((bytes, page) => {
-    for (const hit of scoreAdmittedCorpusPageGlobal(bytes, plan, stats, weightsFor(page))) {
+  await scan((bytes, page, window) => {
+    const scored = scoreAdmittedCorpusPageGlobal(bytes, plan, stats, weightsFor(page))
+    const base = (page.number - 1) * rowsPerSlot
+    if (reuse && !cache.pages.has(page.number)) {
+      remaining--
+      if (!scored.length) return
+      if (lastMiss <= window.parts[window.parts.length - 1].number) {
+        reuse.tail.set(page.number, bytes)
+      } else {
+        // For earlier windows, estimate overlap using this page's hit count.
+        // A miss costs a read or decode. Only the final ranking chooses rows.
+        const { cards } = reuse
+        const count = scored.length
+        const offset = remaining * count
+        if (count <= size - cards.size &&
+            offset < start + size && offset + count > start) {
+          const rows = scored.map(hit => hit.row)
+          const decoded = decodeCorpusDocuments(bytes, rows)
+          for (let i = 0; i < rows.length; i++) cards.set(base + rows[i], decoded[i])
+        }
+      }
+    }
+    for (const hit of scored) {
       hits.push({
-        position: (page.number - 1) * rowsPerSlot + hit.row,
+        position: base + hit.row,
         id: hit.id,
         publishedAt: hit.publishedAt,
         score: hit.score,
@@ -112,29 +153,48 @@ async function rankPages(
   const ordered = selectGlobalTieredHits(hits, plan, sort)
   const positions = new Uint32Array(ordered.length)
   for (let i = 0; i < ordered.length; i++) positions[i] = ordered[i].position
-  return positions
+  return { positions, reuse }
 }
 
-async function readResults(positions: Uint32Array, page: number, size: number, scan: ScanPages) {
+async function readResults(
+  positions: Uint32Array, page: number, size: number, scan: ScanPages, reuse?: ScoringResults,
+) {
   const start = (page - 1) * size
   const selected = positions.subarray(start, start + size)
   const items = new Array<ArticleCard>(selected.length)
-  if (!selected.length) return encodeLocalSearchResult(items, positions.length)
+  if (!selected.length && !reuse) return encodeLocalSearchResult(items, positions.length)
   const needed = new Map<number, { row: number; result: number }[]>()
+  let hydrated = 0
   for (const [result, position] of selected.entries()) {
+    const card = reuse?.cards.get(position)
+    if (card) {
+      items[result] = card
+      hydrated++
+      continue
+    }
     const number = Math.floor(position / rowsPerSlot) + 1
     const selection = needed.get(number) ?? []
     selection.push({ row: position % rowsPerSlot, result })
     needed.set(number, selection)
   }
-  // Read in storage order, then restore the ranking order in the result frame.
-  let hydrated = 0
-  await scan((bytes, part) => {
-    const selection = needed.get(part.number)!
+  function hydrate(bytes: Uint8Array, number: number) {
+    const selection = needed.get(number)!
     const decoded = decodeCorpusDocuments(bytes, selection.map(entry => entry.row))
     for (let i = 0; i < selection.length; i++) items[selection[i].result] = decoded[i]
     hydrated += decoded.length
-  }, needed)
+  }
+  // Only the requested rows survive. Release the scoring window before
+  // starting another read, even when most of the predictions missed.
+  if (reuse) {
+    reuse.cards.clear()
+    for (const [number, bytes] of reuse.tail) {
+      if (!needed.has(number)) continue
+      hydrate(bytes, number)
+      needed.delete(number)
+    }
+    reuse.tail.clear()
+  }
+  if (needed.size) await scan((bytes, part) => hydrate(bytes, part.number), needed)
   if (hydrated !== selected.length) throw new ProtocolError('Missing wide search result page')
   return encodeLocalSearchResult(items, positions.length)
 }
@@ -297,15 +357,19 @@ export function createWideSearch() {
         check(scoring)
         if (statsFailure) throw statsFailure.cause
         const cached = ranking
-        const current = cached && sameOwner(cached.corpus, corpus) && sameIdentity(cached.corpus.manifest, manifest) &&
-          cached.sort === sort && cached.normalizedQuery === plan.normalizedText
-          ? cached
-          : {
-              corpus, normalizedQuery: plan.normalizedText, sort,
-              positions: await rankPages(plan, sort, manifest, reader, admission, cache.frequencies?.pages),
-            }
+        let current: CachedRanking
+        let reuse: ScoringResults | undefined
+        if (cached && sameOwner(cached.corpus, corpus) && sameIdentity(cached.corpus.manifest, manifest) &&
+            cached.sort === sort && cached.normalizedQuery === plan.normalizedText) {
+          current = cached
+        } else {
+          const ranked = await rankPages(plan, sort, manifest, reader, cache, (page - 1) * size, size, admission)
+          current = { corpus, normalizedQuery: plan.normalizedText, sort, positions: ranked.positions }
+          reuse = ranked.reuse
+        }
+        check(scoring)
         ranking = current
-        const frame = await readResults(current.positions, page, size, reader.scan)
+        const frame = await readResults(current.positions, page, size, reader.scan, reuse)
         check(scoring)
         if (sealed && (cache.pages.size || cache.frequencies?.pages.size)) retainedVerified = { corpus, cache }
         const { generation, digest, pageCount } = manifest
