@@ -470,12 +470,16 @@ private:
         std::size_t rr_pos = std::numeric_limits<std::size_t>::max();
         std::size_t tx_ready_pos = std::numeric_limits<std::size_t>::max();
 
-        void reset_for_reuse() noexcept {
-            id = 0;
+        void discard_rx_storage() noexcept {
             if (rx_ranges.capacity() > 128) std::vector<RxRange>{}.swap(rx_ranges);
             rx_ranges.clear();
             if (rx_store.buf.capacity() > 32 * 1024) std::vector<std::uint8_t>{}.swap(rx_store.buf);
             rx_store.clear();
+        }
+
+        void reset_for_reuse() noexcept {
+            id = 0;
+            discard_rx_storage();
             rx_next_off = 0;
             rx_highest_off = 0;
             rx_consumed = 0;
@@ -718,6 +722,8 @@ private:
     [[nodiscard]] const StreamState* find_stream(std::uint64_t stream_id) const noexcept;
     [[nodiscard]] StreamState& open_stream_slot(std::uint64_t stream_id);
     [[nodiscard]] StreamState* get_or_open_peer_stream(std::uint64_t stream_id);
+    [[nodiscard]] bool account_receive_extent(StreamState& st, std::uint64_t end, std::uint64_t frame_type);
+    void consume_connection_credit(std::uint64_t bytes) noexcept;
     [[nodiscard]] bool insert_stream_fragment(StreamState& st, std::uint64_t off, std::span<const std::uint8_t> data);
     void mark_stream_tx_ready(StreamState& st) noexcept;
     void unmark_stream_tx_ready(StreamState& st) noexcept;

@@ -576,7 +576,7 @@ bool QuicConnection::process_decrypted_payload(
                     break;
                 }
                 auto* st = get_or_open_peer_stream(f.stream_id);
-                if (!st) {
+                if (!st || (is_local_stream(f.stream_id) && !is_bidi_stream(f.stream_id))) {
                     set_transport_error(transport_error::StreamStateError, 0x04, "invalid reset stream");
                     return false;
                 }
@@ -588,9 +588,16 @@ bool QuicConnection::process_decrypted_payload(
                     set_transport_error(transport_error::FinalSizeError, 0x04, "reset final size below received");
                     return false;
                 }
+                if (st->rx_reset) break;
+                // RFC 9000 §4.5 includes missing bytes up to the final size.
+                // Retire unread bytes exactly once, including gaps in the stream.
+                if (!account_receive_extent(*st, f.value2, 0x04)) return false;
+                consume_connection_credit(f.value2 - st->rx_consumed);
+                st->rx_consumed = st->rx_next_off = f.value2;
                 st->rx_fin_offset = f.value2;
+                st->rx_fin_seen = false;
                 st->rx_reset = true;
-                st->rx_ranges.clear();
+                st->discard_rx_storage();
                 mark_stream_event(f.stream_id, false, false, true, false, f.value);
                 close_stream_state_if_done(f.stream_id);
                 break;
@@ -906,6 +913,31 @@ QuicConnection::StreamState* QuicConnection::get_or_open_peer_stream(std::uint64
     return &st;
 }
 
+bool QuicConnection::account_receive_extent(StreamState& st, std::uint64_t end, std::uint64_t frame_type) {
+    if (end > st.rx_max_data) {
+        set_transport_error(transport_error::FlowControlError, frame_type, "stream flow control exceeded");
+        return false;
+    }
+    if (end > st.rx_highest_off) {
+        const auto delta = end - st.rx_highest_off;
+        if (delta > conn_rx_max_data_ - conn_rx_highest_) {
+            set_transport_error(transport_error::FlowControlError, frame_type, "conn flow control exceeded");
+            return false;
+        }
+        conn_rx_highest_ += delta;
+        st.rx_highest_off = end;
+    }
+    return true;
+}
+
+void QuicConnection::consume_connection_credit(std::uint64_t bytes) noexcept {
+    conn_rx_consumed_ += bytes;
+    if (conn_rx_max_data_ - conn_rx_consumed_ <= target_conn_recv_window_ / 2) {
+        conn_rx_max_data_ = conn_rx_consumed_ + target_conn_recv_window_;
+        conn_max_data_dirty_ = true;
+    }
+}
+
 bool QuicConnection::insert_stream_fragment(StreamState& st, std::uint64_t off, std::span<const std::uint8_t> data) {
     const auto end = off + data.size();
     auto& ranges = st.rx_ranges;
@@ -966,8 +998,6 @@ bool QuicConnection::on_stream_frame(const ParsedFrame& f, std::int64_t now_ns) 
         set_transport_error(transport_error::StreamStateError, 0x08, "data on send-only uni stream");
         return false;
     }
-    if (st->rx_reset) return true;
-
     const std::uint64_t end_off = f.offset + f.data.size();
     if (st->rx_fin_offset) {
         if (end_off > *st->rx_fin_offset || (f.fin && end_off != *st->rx_fin_offset)) {
@@ -983,20 +1013,8 @@ bool QuicConnection::on_stream_frame(const ParsedFrame& f, std::int64_t now_ns) 
         st->rx_fin_offset = end_off;
     }
 
-    // Strict per-stream & connection receive flow-control checks (RFC 9000 §4.1)
-    if (end_off > st->rx_max_data) {
-        set_transport_error(transport_error::FlowControlError, 0x08, "stream flow control exceeded");
-        return false;
-    }
-    if (end_off > st->rx_highest_off) {
-        const std::uint64_t delta = end_off - st->rx_highest_off;
-        if (conn_rx_highest_ + delta > conn_rx_max_data_) {
-            set_transport_error(transport_error::FlowControlError, 0x08, "conn flow control exceeded");
-            return false;
-        }
-        conn_rx_highest_ += delta;
-        st->rx_highest_off = end_off;
-    }
+    if (st->rx_reset) return true;
+    if (!account_receive_extent(*st, end_off, 0x08)) return false;
 
     if (!f.data.empty() && end_off > st->rx_next_off) {
         const auto off = std::max(f.offset, st->rx_next_off);
@@ -2164,7 +2182,7 @@ std::size_t QuicConnection::read_stream(std::uint64_t stream_id, std::vector<std
             st.rx_store.read_into(out, take);
         }
         st.rx_consumed += take;
-        conn_rx_consumed_ += take;
+        consume_connection_credit(take);
 
         // Batched half-window MAX_STREAM_DATA / MAX_DATA replenishment
         if (!st.rx_fin_offset && !st.rx_reset) {
@@ -2178,14 +2196,6 @@ std::size_t QuicConnection::read_stream(std::uint64_t stream_id, std::vector<std
                     st.rx_max_data_dirty = true;
                     mark_stream_tx_ready(st);
                 }
-            }
-        }
-        const std::uint64_t conn_rem = (conn_rx_max_data_ > conn_rx_consumed_) ? (conn_rx_max_data_ - conn_rx_consumed_) : 0;
-        if (conn_rem <= target_conn_recv_window_ / 2) {
-            const std::uint64_t next_conn = conn_rx_consumed_ + target_conn_recv_window_;
-            if (next_conn > conn_rx_max_data_) {
-                conn_rx_max_data_ = next_conn;
-                conn_max_data_dirty_ = true;
             }
         }
     }
@@ -2277,7 +2287,11 @@ void QuicConnection::mark_stream_event(std::uint64_t id, bool readable, bool fin
     }
     if (readable) target->readable = true;
     if (fin) target->fin = true;
-    if (reset) { target->reset_by_peer = true; target->peer_error_code = err; }
+    if (reset) {
+        target->readable = target->fin = false;
+        target->reset_by_peer = true;
+        target->peer_error_code = err;
+    }
     if (stop_sending) { target->stop_sending_by_peer = true; target->peer_error_code = err; }
 }
 

@@ -1094,6 +1094,31 @@ void test_quic_connection_and_recovery() {
             }
             require(fin && out == payload, "A fresh stream advances beyond the advertised initial window");
         };
+        // Unread bytes from cancelled uploads consume connection credit up to
+        // the final size, even when the application never reads the suffix.
+        srv.apply_pressure(http::ServerPressureLevel::High);
+        const auto upload = std::span(payload).first(192 * 1024);
+        for (int i = 0; i < 8; ++i) {
+            const auto cancelled = cli.open_local_uni_stream().value();
+            require(cli.write_stream(cancelled, upload) == upload.size(), "Queue cancellable upload");
+            for (int n = 0; n < 128 && srv.stream_readable_bytes(cancelled) < upload.size(); ++n) pump();
+            require(srv.stream_readable_bytes(cancelled) == upload.size(),
+                    "Cancelled streams release connection credit for the next upload");
+            if (i % 2) {
+                std::vector<std::uint8_t> prefix;
+                bool fin = false;
+                require(srv.read_stream(cancelled, prefix, 73, fin) == 73 && !fin,
+                        "Consume a prefix before cancelling an upload");
+            }
+            cli.reset_stream(cancelled, 0x010C);
+            pump();
+            const auto events = srv.take_stream_events();
+            require(events.size() == 1 && events.front().stream_id == cancelled &&
+                    events.front().reset_by_peer && events.front().peer_error_code == 0x010C &&
+                    !events.front().readable && !events.front().fin && srv.stream_readable_bytes(cancelled) == 0,
+                    "Discard unread bytes and any pending read event on reset");
+        }
+        srv.apply_pressure(http::ServerPressureLevel::Normal);
         const auto warm = cli.open_local_bidi_stream().value();
         transfer(cli, srv, warm);
         transfer(srv, cli, warm);
