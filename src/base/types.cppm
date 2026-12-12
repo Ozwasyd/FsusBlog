@@ -2384,19 +2384,23 @@ namespace wire {
 
 class Writer {
     struct AedsFrameTag {};
+    static constexpr std::size_t FrameHeadroom = 16;
 
     explicit Writer(AedsFrameTag, std::size_t reserve_payload) {
-        const std::size_t total = 16 + reserve_payload;
-        if (total > InlineCap) {
+        if (reserve_payload > InlineCap) {
+            if (reserve_payload > heap_buf_.max_size() - FrameHeadroom) [[unlikely]] {
+                throw ProtocolError("AEDS payload reservation too large");
+            }
+            const std::size_t total = FrameHeadroom + reserve_payload;
             heap_buf_.resize(total);
             base_ = heap_buf_.data();
             end_ = base_ + total;
         } else {
             base_ = inline_buf_;
-            end_ = inline_buf_ + InlineCap;
+            end_ = inline_buf_ + sizeof(inline_buf_);
         }
-        ptr_ = base_ + 16;
-        header_reserved_ = 16;
+        ptr_ = base_ + FrameHeadroom;
+        header_reserved_ = FrameHeadroom;
     }
 
 public:
@@ -2424,13 +2428,10 @@ public:
         } else {
             if (pos > 0) std::memcpy(inline_buf_, other.inline_buf_, pos);
             base_ = inline_buf_;
-            end_ = inline_buf_ + InlineCap;
+            end_ = inline_buf_ + InlineCap + header_reserved_;
         }
         ptr_ = base_ + pos;
-        other.base_ = other.inline_buf_;
-        other.ptr_ = other.inline_buf_;
-        other.end_ = other.inline_buf_ + InlineCap;
-        other.header_reserved_ = 0;
+        other.reset();
     }
 
     Writer& operator=(Writer&& other) noexcept {
@@ -2445,22 +2446,18 @@ public:
         } else {
             if (pos > 0) std::memcpy(inline_buf_, other.inline_buf_, pos);
             base_ = inline_buf_;
-            end_ = inline_buf_ + InlineCap;
+            end_ = inline_buf_ + InlineCap + header_reserved_;
         }
         ptr_ = base_ + pos;
-        other.base_ = other.inline_buf_;
-        other.ptr_ = other.inline_buf_;
-        other.end_ = other.inline_buf_ + InlineCap;
-        other.header_reserved_ = 0;
+        other.reset();
         return *this;
     }
 
     Writer(const Writer&) = delete;
     Writer& operator=(const Writer&) = delete;
 
-    // Hybrid 512B L1-stack + heap AEDS framer with direct pointer cursor (zero using_heap_ branch per field):
-    // Small/medium AEDS frames (<=512B) write & seal completely in uninitialized L1 stack memory
-    // via C++17 guaranteed copy elision, then allocate the exact final vector ONCE.
+    // Keep the full inline payload budget even with the AEDS header reserved.
+    // The sealed frame either transfers its allocation or copies the used inline bytes once.
     [[nodiscard]] static Writer for_aeds_frame(std::size_t reserve_payload = 256) {
         return Writer(AedsFrameTag{}, reserve_payload);
     }
@@ -2514,14 +2511,7 @@ public:
     inline Writer& text(std::string_view v, std::uint32_t limit) {
         if (v.size() > limit) [[unlikely]] throw ProtocolError("AEDS text exceeds its byte limit");
         if (!is_valid_utf8(v)) [[unlikely]] throw ProtocolError("Invalid AEDS UTF-8");
-        const std::size_t sz = v.size();
-        ensure(4 + sz);
-        write_i32_le(ptr_, static_cast<std::int32_t>(sz));
-        if (sz > 0) {
-            std::memcpy(ptr_ + 4, v.data(), sz);
-        }
-        ptr_ += 4 + sz;
-        return *this;
+        return bytes(as_bytes(v));
     }
 
     Writer& i32s(std::span<const std::int32_t> values, std::uint32_t limit) {
@@ -2558,12 +2548,7 @@ public:
     }
 
     Writer& fixed_bytes(std::span<const std::uint8_t> data) {
-        if (!data.empty()) {
-            ensure(data.size());
-            std::memcpy(ptr_, data.data(), data.size());
-            ptr_ += data.size();
-        }
-        return *this;
+        return append_bytes(data, false);
     }
 
     Writer& pad_zeros(std::size_t n) {
@@ -2576,13 +2561,10 @@ public:
     }
 
     Writer& bytes(std::span<const std::uint8_t> data) {
-        ensure(4 + data.size());
-        write_i32_le(ptr_, static_cast<std::int32_t>(data.size()));
-        if (!data.empty()) {
-            std::memcpy(ptr_ + 4, data.data(), data.size());
+        if (data.size() > std::numeric_limits<std::int32_t>::max()) [[unlikely]] {
+            throw ProtocolError("AEDS byte string exceeds the signed length range");
         }
-        ptr_ += 4 + data.size();
-        return *this;
+        return append_bytes(data, true);
     }
 
     [[nodiscard]] std::span<const std::uint8_t> written() const noexcept {
@@ -2592,13 +2574,17 @@ public:
         return std::span<std::uint8_t>(base_, static_cast<std::size_t>(ptr_ - base_));
     }
     [[nodiscard]] std::size_t reserved_header() const noexcept { return header_reserved_; }
-    [[nodiscard]] std::vector<std::uint8_t> take_buffer() {
-        const std::size_t n = static_cast<std::size_t>(ptr_ - base_);
-        const bool was_heap = using_heap();
+    void reset() noexcept {
         base_ = inline_buf_;
         ptr_ = inline_buf_;
         end_ = inline_buf_ + InlineCap;
         header_reserved_ = 0;
+    }
+
+    [[nodiscard]] std::vector<std::uint8_t> take_buffer() {
+        const std::size_t n = static_cast<std::size_t>(ptr_ - base_);
+        const bool was_heap = using_heap();
+        reset();
         if (was_heap) {
             heap_buf_.resize(n);
             return std::move(heap_buf_);
@@ -2611,23 +2597,61 @@ public:
         const std::uint8_t* src = base_;
         out.resize(n);
         if (n > 0) std::memcpy(out.data(), src, n);
-        base_ = inline_buf_;
-        ptr_ = inline_buf_;
-        end_ = inline_buf_ + InlineCap;
-        header_reserved_ = 0;
+        reset();
     }
 
 private:
+    Writer& append_bytes(std::span<const std::uint8_t> data, bool sized) {
+        const std::size_t prefix = sized ? 4 : 0;
+        const auto n = prefix + data.size();
+        if (n > static_cast<std::size_t>(end_ - ptr_)) [[unlikely]] {
+            // A field may itself be a view of the current writer. Preserve
+            // the old heap allocation until that view has been consumed.
+            if (data.size() >= 4096 || (using_heap() && !data.empty())) {
+                grow_with_bytes(data, prefix);
+                return *this;
+            }
+            grow(n);
+        }
+        if (sized) write_i32_le(ptr_, static_cast<std::int32_t>(data.size()));
+        if (!data.empty()) std::memcpy(ptr_ + prefix, data.data(), data.size());
+        ptr_ += n;
+        return *this;
+    }
+
+    std::size_t growth_capacity(std::size_t pos, std::size_t extra) const {
+        if (extra > heap_buf_.max_size() - pos) [[unlikely]] throw ProtocolError("AEDS writer size overflow");
+        return std::max(pos + extra, static_cast<std::size_t>(end_ - base_) * 2);
+    }
+
+    // Append into the final storage when a field triggers growth.
+    // Keep the source alive until both ranges have been copied. Leave the
+    // reserved header for sealing and initialize spare space for later writes.
+    [[gnu::noinline]] void grow_with_bytes(std::span<const std::uint8_t> data, std::size_t prefix) {
+        const auto pos = static_cast<std::size_t>(ptr_ - base_);
+        const auto cap = growth_capacity(pos, prefix + data.size());
+        std::vector<std::uint8_t> next;
+        next.reserve(cap);
+        next.resize(header_reserved_);
+        next.append_range(std::span(base_ + header_reserved_, pos - header_reserved_));
+        if (prefix) {
+            next.resize(pos + prefix);
+            write_i32_le(next.data() + pos, static_cast<std::int32_t>(data.size()));
+        }
+        next.append_range(data);
+        next.resize(cap);
+        heap_buf_ = std::move(next);
+        base_ = heap_buf_.data();
+        ptr_ = base_ + pos + prefix + data.size();
+        end_ = base_ + cap;
+    }
+
     [[gnu::noinline]] void grow(std::size_t extra) {
         const std::size_t pos = static_cast<std::size_t>(ptr_ - base_);
-        const std::size_t need = pos + extra;
-        if (!using_heap()) {
-            const std::size_t cap = std::max<std::size_t>(need, InlineCap * 2);
-            heap_buf_.resize(cap);
-            if (pos > 0) std::memcpy(heap_buf_.data(), inline_buf_, pos);
-        } else {
-            heap_buf_.resize(std::max(need, heap_buf_.size() * 2));
-        }
+        const auto cap = growth_capacity(pos, extra);
+        const bool was_inline = !using_heap();
+        heap_buf_.resize(cap);
+        if (was_inline && pos > 0) std::memcpy(heap_buf_.data(), inline_buf_, pos);
         base_ = heap_buf_.data();
         ptr_ = base_ + pos;
         end_ = base_ + heap_buf_.size();
@@ -2638,7 +2662,7 @@ private:
     std::uint8_t* end_;
     std::size_t header_reserved_ = 0;
     std::vector<std::uint8_t> heap_buf_;
-    alignas(16) std::uint8_t inline_buf_[InlineCap];
+    alignas(16) std::uint8_t inline_buf_[InlineCap + FrameHeadroom];
 };
 
 class Reader {
