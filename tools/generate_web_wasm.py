@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Deterministic, zero-dependency WebAssembly SIMD128 generator for FsusBlogV3 frontend hot paths.
 
-Emits web/contracts/aeds-crc.generated.ts with a one-page incremental AEDS checksum kernel.
+Emits web/contracts/aeds-crc.generated.ts with a one-page incremental SIMD128 AEDS checksum kernel.
 Emits web/contracts/wasm-accel.generated.ts containing an embedded, verified Wasm module with:
   - crc16_modbus(ptr, len) -> i32           (Slice-by-8 table in linear memory)
   - fnv1a_64(ptr, len) -> i64               (Native 64-bit FNV-1a without JS BigInt allocs)
@@ -43,7 +43,7 @@ import sys
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 OUT_FILE = REPO_ROOT / "web" / "contracts" / "wasm-accel.generated.ts"
 CRC_FILE = OUT_FILE.with_name("aeds-crc.generated.ts")
-AEDS_SLICES = 32
+AEDS_SLICES = 16
 
 # WebAssembly value types
 I32 = 0x7F
@@ -368,6 +368,113 @@ def build_sha256_k_bytes() -> bytes:
     return struct.pack("<" + "I" * len(SHA256_K), *SHA256_K)
 
 
+def crc_fold_tables(width: int) -> list[bytes]:
+    """Generate two sets of four nibble maps for a 32-byte CRC-16 fold."""
+    def advance(crc: int, count: int) -> int:
+        for _ in range(count * 8):
+            crc = (crc >> 1) ^ (0xA001 if crc & 1 else 0)
+        return crc
+
+    # T advances the reflected MODBUS remainder by a zero byte. Two bytes a
+    # and b, 16 positions apart, contribute T^16(a) XOR b before their common
+    # suffix. The upper octet determines a uniquely, so the pair can encode any
+    # remainder. Advance this contribution by one whole block, then invert it
+    # to obtain bytes to XOR into the same positions of the next block.
+    basis = [advance(i, 16) for i in range(256)]
+    inverse = {v >> 8: i for i, v in enumerate(basis)}
+    assert len(inverse) == 256
+
+    def fold(pair: int) -> int:
+        c = advance(basis[pair & 255] ^ (pair >> 8), width)
+        a = inverse[c >> 8]
+        b = c ^ basis[a]
+        return a | (b << 8)
+
+    # The map is linear over GF(2). Four 16-entry maps per output byte
+    # suffice, and i8x16.swizzle can evaluate 16 lanes in parallel.
+    return [bytes((fold(i << shift) >> out) & 255 for i in range(16))
+            for out in (0, 8) for shift in (0, 4, 8, 12)]
+
+
+def emit_crc_fold(f: WasmFunc, ptr: int, length: int, end_ptr: int, crc: int, width: int) -> None:
+    """Fold consecutive full blocks into the last one in the private scratch page."""
+    assert width % 32 == 0
+    state = [f.alloc_local(V128) for _ in range(width // 16)]
+    nibbles = [f.alloc_local(V128) for _ in range(4)]
+    maps = crc_fold_tables(width)
+    # A 128-byte stride has two all-zero maps and two identical maps.
+    constants = {table: f.alloc_local(V128) for table in dict.fromkeys(maps) if any(table)}
+    last = f.alloc_local(I32)
+
+    f.get(length)
+    f.i32_const(2 * width)
+    f.i32_ge_u()
+    f.if_()
+    f.get(end_ptr)
+    f.i32_const(2 * width)
+    f.i32_sub()
+    f.set(last)
+    for table, local in constants.items():
+        f.simd_op(0x0C)
+        f.raw(table)
+        f.set(local)
+
+    # The seed enters once as a little-endian XOR with the first two bytes.
+    for i, local in enumerate(state):
+        f.get(ptr)
+        f.v128_load(i * 16, align=0)
+        if i == 0:
+            f.v128_const_i32x4(0, 0, 0, 0)
+            f.get(crc)
+            f.i32x4_replace_lane(0)
+            f.v128_xor()
+        f.set(local)
+    f.i32_const(0)
+    f.set(crc)
+    f.loop()
+    f.get(ptr)
+    f.i32_const(width)
+    f.i32_add()
+    f.set(ptr)
+    for start in range(0, len(state), 2):
+        for i in range(4):
+            f.get(state[start + i // 2])
+            if i & 1:
+                f.i32_const(4)
+                f.i32x4_shr_u()
+            f.v128_const_i32x4(0x0F0F0F0F, 0x0F0F0F0F, 0x0F0F0F0F, 0x0F0F0F0F)
+            f.v128_and()
+            f.set(nibbles[i])
+        for i in range(2):
+            f.get(ptr)
+            f.v128_load((start + i) * 16, align=0)
+            for j in range(4):
+                table = maps[i * 4 + j]
+                if not any(table):
+                    continue
+                f.get(constants[table])
+                f.get(nibbles[j])
+                f.simd_op(0x0E)  # i8x16.swizzle
+                f.v128_xor()
+            f.set(state[start + i])
+    f.get(ptr)
+    f.get(last)
+    f.i32_le_u()
+    f.br_if(0)
+    f.end()
+    # Only the standalone AEDS instance owns mutable, wiped scratch. Leave
+    # the partial suffix in place for the ordinary slice loop below.
+    for i, local in enumerate(state):
+        f.get(ptr)
+        f.get(local)
+        f.v128_store(i * 16, align=0)
+    f.get(end_ptr)
+    f.get(ptr)
+    f.i32_sub()
+    f.set(length)
+    f.end()
+
+
 def build_fn_crc16_modbus(slices: int = 8, *, incremental: bool = False) -> WasmFunc:
     """CRC(ptr, length[, prior CRC]). Table slice j advances by j additional bytes."""
     assert slices >= 4 and slices % 4 == 0
@@ -385,6 +492,8 @@ def build_fn_crc16_modbus(slices: int = 8, *, incremental: bool = False) -> Wasm
     f.get(length)
     f.i32_add()
     f.set(end_ptr)
+    if incremental:
+        emit_crc_fold(f, ptr, length, end_ptr, crc, 128)
 
     f.get(length)
     f.i32_const(slices)
@@ -2950,7 +3059,7 @@ def assemble_wasm_module() -> bytes:
 
 def assemble_aeds_crc() -> bytes:
     # One fixed 64 KiB page. TypeScript fills the table on first use so the
-    # public entry point does not ship another 16 KiB of lookup constants.
+    # public entry point does not ship another 8 KiB of lookup constants.
     fn = build_fn_crc16_modbus(AEDS_SLICES, incremental=True)
     return encode_module([("update", fn)], bytes([1, 1, 1]), [])
 
@@ -2999,7 +3108,7 @@ def render_ts(wasm: bytes, *, crc_only: bool = False) -> str:
     if crc_only:
         return (
             "// Generated by tools/generate_web_wasm.py. DO NOT EDIT.\n"
-            f"// AEDS CRC-16/MODBUS: {len(wasm)} bytes, sha256={digest}\n"
+            f"// AEDS CRC-16/MODBUS SIMD128: {len(wasm)} bytes, sha256={digest}\n"
             f"export const AEDS_CRC_SLICES = {AEDS_SLICES};\n"
             "export const AEDS_CRC_BASE64 =\n"
             f"  {joined};\n"

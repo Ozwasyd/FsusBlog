@@ -43,7 +43,8 @@ for (const length of [1536, 16384, 65536, 262144, 1048576, 4194304]) {
     if (size === 4096 && length < size) continue
     const chunks = []
     if (size) {
-      for (let i = 0; i < encoded.length; i += size) chunks.push(encoded.subarray(i, i + size))
+      // Real stream chunks can have independent backing. Prepare them outside the timed loop.
+      for (let i = 0; i < encoded.length; i += size) chunks.push(encoded.slice(i, i + size))
     }
     const source = {
       start(controller) {
@@ -51,7 +52,7 @@ for (const length of [1536, 16384, 65536, 262144, 1048576, 4194304]) {
         controller.close()
       },
     }
-    const iterations = Math.max(3, Math.min(4096, Math.round(12 * 1024 * 1024 / length)))
+    const iterations = Math.max(8, Math.min(4096, Math.round(12 * 1024 * 1024 / length)))
     const samples = codecs.map(() => [])
     for (let round = 0; round < 11; round++) {
       for (let step = 0; step < codecs.length; step++) {
