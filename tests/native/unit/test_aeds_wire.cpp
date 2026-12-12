@@ -139,19 +139,19 @@ void test_aeds_crc16_fold_boundaries() {
         }
         return crc;
     };
-    std::vector<std::uint8_t> input(65536 + 16);
+    std::vector<std::uint8_t> input(65536 + 64);
     std::uint32_t random = 0x7654321u;
     for (auto& byte : input) {
         random = random * 1664525u + 1013904223u;
         byte = static_cast<std::uint8_t>(random >> 24);
     }
-    for (std::size_t offset = 0; offset < 16; ++offset) {
+    for (std::size_t offset = 0; offset < 64; ++offset) {
         auto tail = std::span<const std::uint8_t>(input).subspan(offset);
-        for (std::size_t len = 0; len <= 260; ++len) {
+        for (std::size_t len = 0; len <= 544; ++len) {
             check(wire::Aeds::crc16(tail.first(len)) == reference(tail.first(len)),
                   "AEDS CRC16 matches bitwise reference at vector and lane boundaries");
         }
-        for (const std::size_t len : {511, 512, 513, 4093, 4096, 4099, 65536}) {
+        for (const std::size_t len : {767, 768, 769, 1023, 1024, 1025, 4093, 4096, 4099, 65536}) {
             check(wire::Aeds::crc16(tail.first(len)) == reference(tail.first(len)),
                   "AEDS CRC16 matches bitwise reference on large unaligned frames");
         }
