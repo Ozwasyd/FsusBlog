@@ -129,11 +129,21 @@ private:
     std::vector<std::jthread> threads_;
     alignas(kCacheLine) std::atomic<std::size_t> enqueue_{0};
     alignas(kCacheLine) std::atomic<std::size_t> dequeue_{0};
+    // These flags change only during lifecycle transitions. A worker reads
+    // drain_ for every task, even when it never needs to sample generation_.
     alignas(kCacheLine) std::atomic<bool> closed_{true};
-    std::array<Gate, Stripes> gates_{};
-    alignas(kCacheLine) std::atomic<std::uint32_t> generation_{0};
     std::atomic<bool> drain_{true};
     std::atomic<bool> settled_{true};
+    std::array<Gate, Stripes> gates_{};
+
+    // Match libc++'s native wait word to avoid the shared contention table.
+    // Correctness uses only atomic wait/notify, including on other libraries.
+#if defined(__APPLE__)
+    using Generation = std::int64_t;
+#else
+    using Generation = std::int32_t;
+#endif
+    alignas(kCacheLine) std::atomic<Generation> generation_{0};
 };
 
 // Only bulk export needs to reclaim cancelled entries while the queue is full.
