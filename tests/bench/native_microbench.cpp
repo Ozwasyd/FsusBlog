@@ -17,6 +17,7 @@ import fsus.http;
 import fsus.sys;
 import fsus.tls;
 import fsus.http2.frames;
+import fsus.http2.connection;
 import fsus.http2.hpack;
 import fsus.quic.wire;
 import fsus.quic.connection;
@@ -247,6 +248,60 @@ void run_http1_benchmarks() {
                 samples[batches / 2] / 1e3, samples[batches * 99 / 100] / 1e3);
         }
         server.stop();
+    }
+}
+
+// Isolate DATA framing, body growth and flow control from sockets and TLS.
+void run_h2_upload_benchmarks() {
+    constexpr std::size_t bytes = 2 * 1024 * 1024;
+    std::vector<std::uint8_t> body(bytes);
+    for (std::size_t i = 0; i < bytes; ++i) body[i] = static_cast<std::uint8_t>(i * 31 + i / 1231);
+    // Static POST, http, /, then literal :authority and content-length.
+    std::vector<std::uint8_t> headers{0x83, 0x86, 0x84, 1, 1, 'x', 15, 13};
+    const auto length = std::to_string(bytes);
+    headers.push_back(static_cast<std::uint8_t>(length.size()));
+    headers.insert(headers.end(), length.begin(), length.end());
+    for (const std::size_t chunk : {1024, 16384}) {
+        http2::Connection conn;
+        std::uint32_t stream = 1;
+        unsigned dispatched = 0, replies = 0;
+        const auto sink = [&](auto header, auto, const http2::Connection::Owner&) {
+            if (header[3] == 1 && (header[4] & 1)) ++replies;
+            return header[3] != 3 && header[3] != 7;
+        };
+        const auto dispatch = [&](std::uint32_t id, http::Request& req) -> std::optional<http::Response> {
+            if (id != stream || req.method != http::Method::Post || !std::ranges::equal(req.body, body))
+                throw std::runtime_error("Invalid HTTP/2 upload");
+            ++dispatched;
+            return http::Response::text("", 204);
+        };
+        if (!conn.begin(sink) || !conn.accept({{}, 0, 4, 0}, sink, dispatch))
+            throw std::runtime_error("Bad upload settings");
+        auto upload = [&] {
+            if (!conn.accept({headers, stream, 1, 4}, sink, dispatch))
+                throw std::runtime_error("Bad upload headers");
+            for (std::size_t pos = 0; pos < bytes; pos += chunk) {
+                const auto flags = static_cast<std::uint8_t>(pos + chunk == bytes);
+                if (!conn.accept({std::span(body).subspan(pos, chunk), stream, 0, flags}, sink, dispatch))
+                    throw std::runtime_error("Bad upload DATA");
+            }
+            if (dispatched != stream / 2 + 1 || replies != dispatched)
+                throw std::runtime_error("Incomplete HTTP/2 upload");
+            stream += 2;
+        };
+        for (int i = 0; i < 4; ++i) upload();
+        std::array<std::int64_t, 64> samples;
+        const auto start = monotonic_ns();
+        for (auto& sample : samples) {
+            const auto issue = monotonic_ns();
+            upload();
+            sample = monotonic_ns() - issue;
+        }
+        const auto elapsed = monotonic_ns() - start;
+        std::ranges::sort(samples);
+        std::cout << std::format("H2 upload={} chunk={} n={} {:.1f} MiB/s p50={:.2f} us p95={:.2f} us\n",
+            bytes, chunk, samples.size(), 1e9 * bytes * samples.size() / (elapsed * 1048576.0),
+            samples[samples.size() / 2] / 1e3, samples[samples.size() * 95 / 100] / 1e3);
     }
 }
 
@@ -1136,6 +1191,10 @@ int main(int argc, char** argv) {
         }
         if (std::string_view(argv[i]) == "--aead") {
             run_aead_benchmarks();
+            return 0;
+        }
+        if (std::string_view(argv[i]) == "--h2-upload") {
+            run_h2_upload_benchmarks();
             return 0;
         }
         if (std::string_view(argv[i]) == "--http1") {
