@@ -86,6 +86,45 @@ private:
     std::atomic<std::size_t> used_{0};
 };
 
+// Keep the producer's allocation. Byte encoders build vectors, while rendered
+// text and the HTTP/1 input buffer are strings. Compute views on demand so a
+// move of an inline string never leaves a pointer into its previous owner.
+class OwnedBody {
+    using Bytes = std::vector<std::uint8_t>;
+    std::variant<Bytes, std::string> storage_;
+
+public:
+    OwnedBody() noexcept = default;
+    OwnedBody(Bytes data) noexcept : storage_(std::move(data)) {}
+    void adopt(std::string&& data) noexcept { storage_.emplace<std::string>(std::move(data)); }
+    template<class It>
+    void assign(It first, It last) {
+        if (auto* v = std::get_if<Bytes>(&storage_)) v->assign(first, last);
+        else storage_ = Bytes(first, last);
+    }
+    void clear() noexcept {
+        if (auto* v = std::get_if<Bytes>(&storage_)) v->clear();
+        else storage_.emplace<Bytes>();
+    }
+    [[nodiscard]] std::size_t capacity() const noexcept {
+        if (auto* v = std::get_if<Bytes>(&storage_)) return v->capacity();
+        return std::get<std::string>(storage_).capacity() + 1; // Include the terminator in byte budgets.
+    }
+    [[nodiscard]] std::span<const std::uint8_t> bytes() const noexcept {
+        if (auto* v = std::get_if<Bytes>(&storage_)) return *v;
+        return as_bytes(std::get<std::string>(storage_));
+    }
+    [[nodiscard]] const std::uint8_t* data() const noexcept { return bytes().data(); }
+    [[nodiscard]] std::size_t size() const noexcept { return bytes().size(); }
+    [[nodiscard]] bool empty() const noexcept { return bytes().empty(); }
+    [[nodiscard]] auto begin() const noexcept { return bytes().begin(); }
+    [[nodiscard]] auto end() const noexcept { return bytes().end(); }
+    [[nodiscard]] std::uint8_t operator[](std::size_t i) const noexcept { return bytes()[i]; }
+    [[nodiscard]] bool operator==(const OwnedBody& other) const noexcept {
+        return std::ranges::equal(bytes(), other.bytes());
+    }
+};
+
 class Request {
 public:
     Method method = Method::Get;
@@ -215,12 +254,14 @@ public:
     int status = 200;
 
 private:
-    enum class ContentTypeKind : std::uint8_t { Aeds, Html, JavaScript, Css, Custom };
+    enum class ContentTypeKind : std::uint8_t { Aeds, Html, JavaScript, Css, Plain, Json, Custom };
     static constexpr std::array<std::string_view, static_cast<std::size_t>(ContentTypeKind::Custom)> kFixedContentTypes = {
         wire::Aeds::ContentType,
         "text/html; charset=utf-8",
         "text/javascript; charset=utf-8",
         "text/css; charset=utf-8",
+        "text/plain; charset=utf-8",
+        "application/json; charset=utf-8",
     };
 
     ContentTypeKind content_type_kind_ = ContentTypeKind::Aeds;
@@ -342,7 +383,7 @@ public:
     RcuBorrowPin rcu_pin;
     std::span<const std::uint8_t> shared_body{};
     std::span<const std::uint8_t> precompressed_gzip_body{};
-    std::vector<std::uint8_t> owned_body;
+    OwnedBody owned_body;
     bool allow_dynamic_gzip = false;
     WorkerLane worker_lane = WorkerLane::None;
     bool use_static_security_headers = false;

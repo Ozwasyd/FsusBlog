@@ -830,8 +830,7 @@ Response Response::text(std::string body_text, int status_code, std::string_view
     Response r;
     r.status = status_code;
     r.set_content_type(media_type);
-    r.owned_body.assign(reinterpret_cast<const std::uint8_t*>(body_text.data()),
-                        reinterpret_cast<const std::uint8_t*>(body_text.data()) + body_text.size());
+    r.owned_body.adopt(std::move(body_text));
     return r;
 }
 

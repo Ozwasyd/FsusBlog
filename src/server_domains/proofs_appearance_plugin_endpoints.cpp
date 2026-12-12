@@ -20,7 +20,7 @@ namespace fsus::server {
 namespace {
 
 [[nodiscard]] http::Response json_ok(const json::Value& v, std::string_view cache_control = "public, max-age=60") {
-    auto resp = http::Response::bytes_owned(to_bytes(json::stringify(v)), "application/json; charset=utf-8", 200);
+    auto resp = http::Response::text(json::stringify(v), 200, "application/json; charset=utf-8");
     resp.set_header("Cache-Control", cache_control);
     return resp;
 }

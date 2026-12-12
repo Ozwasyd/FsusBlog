@@ -73,8 +73,8 @@ struct PqAnonIssuerRecord {
     std::string pub_hash_hex;
     std::unique_ptr<pqc::MlDsa65SigningContext> sign_ctx;
     std::unique_ptr<pqc::MlDsa65VerifyContext> verify_ctx;
-    std::vector<std::uint8_t> public_frame;
-    std::vector<std::uint8_t> circuit_frame;
+    http::OwnedBody public_frame;
+    http::OwnedBody circuit_frame;
 };
 
 void prepare_pq_issuer_frame(

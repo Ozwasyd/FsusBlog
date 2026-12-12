@@ -353,6 +353,29 @@ void test_http2_request_and_response_fields() {
               "A longer search generation rejected by the byte cap leaves an exact-fit value writable");
     }
 
+    {
+        for (std::size_t n : {0, 1, 22, 23, 24, 4096, 65537}) {
+            std::string source(n, '\0');
+            for (std::size_t i = 0; i < n; ++i) source[i] = static_cast<char>(i * 149);
+            const auto expected = source;
+            const auto allocation = reinterpret_cast<const std::uint8_t*>(source.data());
+            auto original = http::Response::text(std::move(source));
+            auto copy = original;
+            http::Response moved = std::move(original);
+            original = http::Response::aeds_owned({1, 2});
+            require(std::ranges::equal(moved.owned_body, as_bytes(expected)) &&
+                    moved.owned_body == copy.owned_body && moved.content_type() == "text/plain; charset=utf-8",
+                    "Moved string-backed responses own every byte including embedded NULs");
+            if (n >= 4096) {
+                require(moved.owned_body.data() == allocation && moved.owned_body.capacity() >= n &&
+                        copy.owned_body.data() != allocation, "A long response moves its allocation, copies stay independent");
+            }
+            moved.owned_body.clear();
+            check(moved.owned_body.empty() && std::ranges::equal(copy.owned_body, as_bytes(expected)),
+                  "Clearing moved storage cannot invalidate an explicit copy");
+        }
+    }
+
     http::Request req;
     std::optional<std::size_t> length;
     auto ordinary = [] {

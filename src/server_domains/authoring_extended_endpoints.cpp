@@ -1328,8 +1328,8 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
             jedges.emplace_back(std::move(o));
         }
         manifest.emplace_back("edges", std::move(jedges));
-        std::string mf_str = json::stringify(json::Value(std::move(manifest)));
-        auto resp = http::Response::bytes_owned(to_bytes(mf_str), "application/vnd.fsus.canvas+json", 200);
+        auto resp = http::Response::text(json::stringify(json::Value(std::move(manifest))), 200,
+                                         "application/vnd.fsus.canvas+json");
         resp.set_no_store();
         resp.set_header("Content-Disposition", "attachment; filename=\"canvas.fsuscanvas\"");
         resp.set_header("X-Content-Type-Options", "nosniff");
