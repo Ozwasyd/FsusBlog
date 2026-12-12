@@ -168,7 +168,7 @@ inline __m128i fold_crc16(__m128i state, __m128i input) noexcept {
 using CrcBlock = __m512i;
 
 template<std::size_t Shift>
-inline __m512i fold_crc16_wide(__m512i state, __m512i input) noexcept {
+inline __m512i fold_crc16(__m512i state, __m512i input) noexcept {
     const auto coeff = _mm512_broadcast_i32x4(crc16_coeff<Shift>());
     const auto low = _mm512_clmulepi64_epi128(state, coeff, 0x00);
     const auto high = _mm512_clmulepi64_epi128(state, coeff, 0x11);
@@ -192,7 +192,7 @@ inline __m128i collapse_crc16(__m512i state) noexcept {
 using CrcBlock = __m256i;
 
 template<std::size_t Shift>
-inline __m256i fold_crc16_wide(__m256i state, __m256i input) noexcept {
+inline __m256i fold_crc16(__m256i state, __m256i input) noexcept {
     const auto coeff = _mm256_broadcastsi128_si256(crc16_coeff<Shift>());
     const auto low = _mm256_clmulepi64_epi128(state, coeff, 0x00);
     const auto high = _mm256_clmulepi64_epi128(state, coeff, 0x11);
@@ -205,51 +205,48 @@ inline __m128i collapse_crc16(__m256i state) noexcept {
 
 #else
 using CrcBlock = __m128i;
-
-template<std::size_t Shift>
-inline __m128i fold_crc16_wide(__m128i state, __m128i input) noexcept {
-    return fold_crc16<Shift>(state, input);
-}
+#endif
 
 inline __m128i collapse_crc16(__m128i state) noexcept {
     return state;
 }
-#endif
 
-inline CrcBlock load_crc16_wide(const std::uint8_t* ptr) noexcept {
-    CrcBlock block;
+template<typename Block>
+inline Block load_crc16_wide(const std::uint8_t* ptr) noexcept {
+    Block block;
     std::memcpy(&block, ptr, sizeof(block));
     return block;
 }
 
+template<typename Block>
 inline __m128i fold_crc16_blocks(const std::uint8_t*& ptr, std::size_t& len) noexcept {
-    constexpr std::size_t bytes = sizeof(CrcBlock);
+    constexpr std::size_t bytes = sizeof(Block);
     constexpr std::size_t bits = bytes * 8;
     static_assert(bytes <= 64);
     // The caller has at least one whole vector. Interleave four independent
     // chains when possible and align their remainders once at the end.
-    auto a = load_crc16_wide(ptr) ^ CrcBlock{header::CrcInitial};
+    auto a = load_crc16_wide<Block>(ptr) ^ Block{header::CrcInitial};
     if (len >= 4 * bytes) {
-        auto b = load_crc16_wide(ptr + bytes);
-        auto c = load_crc16_wide(ptr + 2 * bytes);
-        auto d = load_crc16_wide(ptr + 3 * bytes);
+        auto b = load_crc16_wide<Block>(ptr + bytes);
+        auto c = load_crc16_wide<Block>(ptr + 2 * bytes);
+        auto d = load_crc16_wide<Block>(ptr + 3 * bytes);
         ptr += 4 * bytes;
         len -= 4 * bytes;
         while (len >= 4 * bytes) {
-            a = fold_crc16_wide<4 * bits>(a, load_crc16_wide(ptr));
-            b = fold_crc16_wide<4 * bits>(b, load_crc16_wide(ptr + bytes));
-            c = fold_crc16_wide<4 * bits>(c, load_crc16_wide(ptr + 2 * bytes));
-            d = fold_crc16_wide<4 * bits>(d, load_crc16_wide(ptr + 3 * bytes));
+            a = fold_crc16<4 * bits>(a, load_crc16_wide<Block>(ptr));
+            b = fold_crc16<4 * bits>(b, load_crc16_wide<Block>(ptr + bytes));
+            c = fold_crc16<4 * bits>(c, load_crc16_wide<Block>(ptr + 2 * bytes));
+            d = fold_crc16<4 * bits>(d, load_crc16_wide<Block>(ptr + 3 * bytes));
             ptr += 4 * bytes;
             len -= 4 * bytes;
         }
-        a = fold_crc16_wide<3 * bits>(a, d) ^ fold_crc16_wide<2 * bits>(b, {}) ^ fold_crc16_wide<bits>(c, {});
+        a = fold_crc16<3 * bits>(a, d) ^ fold_crc16<2 * bits>(b, {}) ^ fold_crc16<bits>(c, {});
     } else {
         ptr += bytes;
         len -= bytes;
     }
     while (len >= bytes) {
-        a = fold_crc16_wide<bits>(a, load_crc16_wide(ptr));
+        a = fold_crc16<bits>(a, load_crc16_wide<Block>(ptr));
         ptr += bytes;
         len -= bytes;
     }
@@ -298,7 +295,10 @@ std::uint16_t crc16_fold_x86_64(std::span<const std::uint8_t> payload) noexcept 
     }
     __m128i state;
     if (len >= 64) {
-        state = fold_crc16_blocks(ptr, len);
+        // A newly encoded frame can span several narrow stores. Prefer
+        // 128-bit loads for short inputs to reduce store forwarding stalls.
+        if (len < 192) state = fold_crc16_blocks<__m128i>(ptr, len);
+        else state = fold_crc16_blocks<CrcBlock>(ptr, len);
     } else {
         state = _mm_xor_si128(load_crc16_block(ptr), _mm_cvtsi32_si128(header::CrcInitial));
         ptr += 16;
