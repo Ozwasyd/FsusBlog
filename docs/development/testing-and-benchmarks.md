@@ -28,7 +28,7 @@ python3 tools/test.py full --clean --junit build/test-results
 python3 tools/test.py web
 
 # Standalone performance benchmarks
-python3 tools/test.py bench --suite micro,transport,aead,pg-explain,http-protocols,mixed-arrivals
+python3 tools/test.py bench --suite micro,transport,aead,handoff,pg-explain,http-protocols,mixed-arrivals
 ```
 
 ### Common Runner Flags
@@ -107,6 +107,7 @@ Benchmarks are strictly separated from pass/fail correctness suites and invoked 
 - **`micro`** (`tests/bench/native_microbench.cpp` -> `build/bin/fsusblog-bench-native`): Native PQC (ML-KEM-768 keygen/encaps/decaps, ML-DSA-65 pre-expanded HFT sign/verify, SLH-DSA-192s, AES-256-GCM-SIV, SHA-384, Keccak-f[1600]) and classical crypto, AEDS framing and CRC-16 (64 bytes to 1 MiB), plain and mixed Markdown search-text extraction, and search microbenchmarks (pass `--search-compare` for 1-vs-4 worker search build comparison).
 - **Web frame decoding**: Run `node tests/bench/bench_aeds.mjs` on Node 24 or newer. Add `--baseline` followed by the path to a trusted checkout to alternate the two implementations on identical input. Each row gives payload bytes, stream chunk bytes (zero for a contiguous view), then median microseconds per frame after two warmup rounds. This isolates validation, stream handling and checksum work from browser rendering and network latency.
 - **AEAD** (suite `aead`): AES-256-GCM record sealing and disjoint authenticated opening from 64 bytes through 1 MiB. Reuses one expanded key, increments the nonce for each seal, checks every open and verifies the final plaintext. Reports MiB/s without handshake or socket time. Compare a range of lengths on the same pinned core to detect short-record regressions.
+- **Worker handoff** (suite `handoff`): Two TCP reactors, four general workers and either one or eight persistent cleartext HTTP/1.1 clients. Each client makes 128 warmup and 4,096 timed sequential requests. The benchmark checks each response ID and the server's total worker dispatch count. The reported throughput, p50 and p99 include both ends of the loopback connection.
 - **`transport`** (`tests/bench/native_microbench.cpp`): One persistent loopback connection per protocol with native TLS 1.3, hybrid key exchange, verified ML-DSA-65 identity and ALPN. The client checks each 1,536-byte and 49,152-byte synthetic response over HTTP/1.1 and HTTP/2. Each case warms up for 128 requests and reports throughput plus p50 and p99 round trips for 4,096 serial requests. The timed interval includes client crypto and validation. It excludes handshakes and database access. Use the same build flags and alternate baseline and candidate runs on the same host. On Linux, count socket calls separately with `strace -f -c -e trace=recvfrom,sendto,writev build/bin/fsusblog-bench-native --transport`. The counts include both ends. Discard timings from traced runs.
 - **`pg-explain`** (`tests/bench/pg_explain_bench.cpp` + `tests/bench/run_pg_bench.py`): Vanilla PostgreSQL 18 `EXPLAIN (ANALYZE, BUFFERS)` query-plan & wire-engine latency proof (pass `--tcp` to benchmark loopback TCP instead of UDS).
 - **`http-protocols`** (`tests/bench/bench_http_protocols.py` via `tests/bench/run_http_bench.py`): Paired HTTP/1.1 vs. HTTP/2 (`h2c`) (and optional `--h3` when invoked directly) byte-equality and throughput comparison at `q=1` and `q=8`.

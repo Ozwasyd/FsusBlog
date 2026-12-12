@@ -140,6 +140,81 @@ void run_transport_benchmarks() {
     server.stop();
 }
 
+// One in-flight HTTP/1.1 request per socket. Each request crosses the reactor,
+// general worker pool and reactor completion queue with a distinct sequence ID.
+void run_handoff_benchmarks() {
+    http::Router router;
+    router.add(http::Method::Get, "/handoff/{id:int}", [](const http::Request& request) {
+        if (request.on_reactor_thread) throw std::runtime_error("Expected worker handoff");
+        return http::Response::text(std::to_string(request.route_i32("id").value_or(-1)));
+    }, {.rate_policy = http::RatePolicy::Query, .nonblocking_fast_path = false});
+    http::RequestPipelineConfig cfg;
+    cfg.work_threads = 4;
+    cfg.query_rate_per_sec = 1'000'000;
+    http::HttpServer server(router, std::move(cfg));
+    server.bind_and_start("127.0.0.1", 0, 2);
+
+    constexpr std::size_t warm = 128, count = 4096;
+    for (const std::size_t concurrency : {1, 8}) {
+        const auto before = server.stats().worker_pool_total;
+        std::vector<std::int64_t> samples(count * concurrency);
+        std::vector<std::exception_ptr> errors(concurrency);
+        std::vector<std::jthread> clients;
+        std::latch ready(concurrency), go(1);
+        for (std::size_t i = 0; i < concurrency; ++i) {
+            clients.emplace_back([&, i] {
+                bool ready_sent = false;
+                try {
+                    auto socket = sys::BlockingSocket::connect_tcp("127.0.0.1", server.bound_port(), 5000);
+                    auto exchange = [&](std::size_t number) {
+                        const auto expected = std::to_string(100000 + i * (count + warm) + number);
+                        const auto request = std::format("GET /handoff/{} HTTP/1.1\r\nHost: localhost\r\n\r\n", expected);
+                        std::array<std::uint8_t, 4096> response;
+                        socket.write_all(as_bytes(request));
+                        std::size_t used = 0;
+                        while (used < response.size()) {
+                            const auto got = socket.read_some(std::span(response).subspan(used));
+                            if (!got) break;
+                            used += got;
+                            std::string_view wire(reinterpret_cast<const char*>(response.data()), used);
+                            const auto sep = wire.find("\r\n\r\n");
+                            if (sep == wire.npos || used < sep + 4 + expected.size()) continue;
+                            if (wire.starts_with("HTTP/1.1 200 ") && wire.substr(sep + 4) == expected) return;
+                            break;
+                        }
+                        throw std::runtime_error("Incorrect worker response");
+                    };
+                    for (std::size_t n = 0; n < warm; ++n) exchange(n);
+                    ready_sent = true;
+                    ready.count_down();
+                    go.wait();
+                    for (std::size_t n = 0; n < count; ++n) {
+                        const auto start = monotonic_ns();
+                        exchange(n + warm);
+                        samples[i * count + n] = monotonic_ns() - start;
+                    }
+                } catch (...) {
+                    errors[i] = std::current_exception();
+                    if (!ready_sent) ready.count_down();
+                }
+            });
+        }
+        ready.wait();
+        const auto start = monotonic_ns();
+        go.count_down();
+        clients.clear();
+        const auto elapsed = monotonic_ns() - start;
+        for (const auto& error : errors) if (error) std::rethrow_exception(error);
+        if (server.stats().worker_pool_total - before != (warm + count) * concurrency)
+            throw std::runtime_error("Missing worker handoff");
+        std::ranges::sort(samples);
+        std::cout << std::format("HTTP/1.1 workers=4 clients={} n={} {:.0f} req/s p50={:.2f} us p99={:.2f} us\n",
+            concurrency, samples.size(), 1e9 * samples.size() / elapsed,
+            samples[samples.size() / 2] / 1e3, samples[samples.size() * 99 / 100] / 1e3);
+    }
+    server.stop();
+}
+
 // Keep context setup outside the measurement, as on a persistent TLS/QUIC connection.
 void run_aead_benchmarks() {
     using Byte = std::uint8_t;
@@ -786,6 +861,10 @@ void run_search_worker_compare() {
 int main(int argc, char** argv) {
     bool compare_search = false;
     for (int i = 1; i < argc; ++i) {
+        if (std::string_view(argv[i]) == "--handoff") {
+            run_handoff_benchmarks();
+            return 0;
+        }
         if (std::string_view(argv[i]) == "--aead") {
             run_aead_benchmarks();
             return 0;

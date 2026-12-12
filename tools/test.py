@@ -159,7 +159,7 @@ def cmd_bench(args: argparse.Namespace) -> int:
     no_lto = _effective_no_lto(args, default_fast_link=False)
 
     for suite in suites:
-        if suite in ("micro", "transport", "aead"):
+        if suite in ("micro", "transport", "aead", "handoff"):
             ensure_binaries(
                 ["fsusblog-bench-native"],
                 targets=["bench"],
@@ -170,7 +170,7 @@ def cmd_bench(args: argparse.Namespace) -> int:
                 source_roots=[REPO_ROOT / "src", REPO_ROOT / "tests" / "bench"],
             )
             cmd = [str(bin_path("fsusblog-bench-native"))]
-            if suite in ("transport", "aead"):
+            if suite in ("transport", "aead", "handoff"):
                 cmd.append(f"--{suite}")
             elif getattr(args, "search_compare", False):
                 cmd.append("--search-compare")
@@ -215,7 +215,7 @@ def cmd_bench(args: argparse.Namespace) -> int:
                 return rc
         else:
             sys.stderr.write(
-                f"Unknown benchmark suite: {suite!r} (supported: micro, transport, aead, pg-explain, http-protocols, mixed-arrivals)\n"
+                f"Unknown benchmark suite: {suite!r} (supported: micro, transport, aead, handoff, pg-explain, http-protocols, mixed-arrivals)\n"
             )
             return 2
     return 0
@@ -270,7 +270,7 @@ def cmd_list(args: argparse.Namespace) -> int:
         print("\nPG 18 E2E modules:")
         for p in sorted((REPO_ROOT / "tests" / "e2e").glob("test_*.py")):
             print(f"  {p.relative_to(REPO_ROOT)}")
-    print("\nBenchmark suites: micro, transport, aead, pg-explain, http-protocols, mixed-arrivals")
+    print("\nBenchmark suites: micro, transport, aead, handoff, pg-explain, http-protocols, mixed-arrivals")
     return 0
 
 
@@ -368,7 +368,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench.add_argument(
         "--suite",
         default="micro,pg-explain",
-        help="Comma-separated suites: micro,transport,aead,pg-explain,http-protocols,mixed-arrivals",
+        help="Comma-separated suites: micro,transport,aead,handoff,pg-explain,http-protocols,mixed-arrivals",
     )
     p_bench.add_argument("--tcp", action="store_true", help="Use loopback TCP for PG benchmarks")
     p_bench.add_argument("--search-compare", action="store_true", help="Include 1-vs-4 worker search build comparison in micro bench")
