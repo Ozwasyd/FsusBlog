@@ -1329,8 +1329,8 @@ void ClientConnection::process_events() {
     for (const auto& ev : events_scratch_) {
         if ((ev.stream_id & 0x02u) != 0) {
             auto& u = peer_uni_[ev.stream_id];
-            bool fin = ev.fin;
-            (void)quic_.read_stream(ev.stream_id, u.rx_buf, 65536, fin);
+            bool fin = false;
+            (void)quic_.read_stream(ev.stream_id, u.rx_buf, quic::QuicConnection::MaxStreamRecvWindow, fin);
             if (u.kind == 0 && u.rx_off < u.rx_buf.size()) {
                 std::uint64_t stype = 0;
                 const std::size_t n = decode_varint(std::span(u.rx_buf).subspan(u.rx_off), stype);
@@ -1369,7 +1369,11 @@ void ClientConnection::process_events() {
                     }
                 }
                 compact_rx_buf(u.rx_buf, u.rx_off);
+            } else if (u.kind != 0) {
+                u.rx_buf.clear();
+                u.rx_off = 0;
             }
+            if (fin || ev.reset_by_peer) peer_uni_.erase(ev.stream_id);
             continue;
         }
 
@@ -1381,14 +1385,10 @@ void ClientConnection::process_events() {
             cs.view.reset_error_code = ev.peer_error_code;
             continue;
         }
-        bool fin = ev.fin;
-        for (int r = 0; r < 8; ++r) {
-            const std::size_t before = cs.rx_buf.size();
-            bool f = false;
-            (void)quic_.read_stream(ev.stream_id, cs.rx_buf, 65536, f);
-            if (f) fin = true;
-            if (cs.rx_buf.size() == before) break;
-        }
+        // A single recovered event can deliver the entire outstanding
+        // receive window. Do not publish FIN after just a partial drain.
+        bool fin = false;
+        (void)quic_.read_stream(ev.stream_id, cs.rx_buf, quic::QuicConnection::MaxStreamRecvWindow, fin);
         while (cs.rx_off < cs.rx_buf.size()) {
             if (cs.frame_phase == 0) {
                 const auto rem = std::span(cs.rx_buf).subspan(cs.rx_off);
@@ -1442,7 +1442,14 @@ void ClientConnection::process_events() {
             }
         }
         compact_rx_buf(cs.rx_buf, cs.rx_off);
-        if (fin) cs.view.complete = true;
+        if (fin || ev.fin) {
+            if (cs.frame_phase == 0 && cs.rx_off == cs.rx_buf.size() && cs.view.headers_received) {
+                cs.view.complete = true;
+            } else {
+                cs.view.reset = true;
+                cs.view.reset_error_code = h3_error::FrameError;
+            }
+        }
     }
 }
 

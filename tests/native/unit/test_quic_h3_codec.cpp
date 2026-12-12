@@ -1407,6 +1407,75 @@ void test_http3_critical_streams() {
     }
 }
 
+void test_http3_recovered_response() {
+    using namespace http3;
+    using namespace quic;
+    std::int64_t now = 1'000'000'000;
+    const auto client_id = ConnectionId::from_span(as_bytes("return01")).value();
+    const auto initial = ConnectionId::from_span(as_bytes("return02")).value();
+    const auto server_id = ConnectionId::from_span(as_bytes("return03")).value();
+    QuicConnectionConfig cfg{};
+    cfg.role = QuicRole::Client;
+    ClientConnection cli(cfg, client_id, initial, now);
+    cfg.role = QuicRole::Server;
+    cfg.tls_identity = std::make_shared<crypto::TlsIdentity>(crypto::generate_self_signed_p256_identity("localhost"));
+    QuicConnection srv(cfg, server_id, initial, client_id, now);
+    const auto pump = [&](int turns) {
+        for (int i = 0; i < turns; ++i) {
+            cli.on_timeout(now);
+            srv.on_timeout(now);
+            cli.poll_transmit(now, [&](auto dg) { return srv.on_datagram(dg, now); }, 64);
+            now += 500'000;
+            srv.poll_transmit(now, [&](auto dg) { return cli.on_datagram(dg, now); }, 64);
+            now += 500'000;
+        }
+    };
+    pump(16);
+    const auto sid = cli.send_request("GET", "localhost", "/download").value();
+    pump(8);
+    std::vector<std::uint8_t> request, block, wire;
+    bool fin = false;
+    require(srv.read_stream(sid, request, 4096, fin) && fin, "Complete the download request");
+
+    constexpr std::size_t warm = 4 * 1024 * 1024;
+    std::vector<std::uint8_t> payload(warm + 768 * 1024);
+    for (std::size_t i = 0; i < payload.size(); ++i) payload[i] = static_cast<std::uint8_t>(i ^ (i >> 11));
+    qpack::ResponseEncoder enc(block);
+    require(enc.begin(200) && enc.append_content_length(payload.size()), "Encode download headers");
+    append_varint(wire, frame_type::Headers);
+    append_varint(wire, block.size());
+    wire.insert(wire.end(), block.begin(), block.end());
+    append_varint(wire, frame_type::Data);
+    append_varint(wire, payload.size());
+    require(srv.write_stream_pair(sid, wire, std::span(payload).first(warm), false) == wire.size() + warm,
+            "Queue the download prefix");
+    pump(192);
+    const auto* view = cli.response(sid);
+    require(view && view->status == 200 && !view->complete && view->body.size() == warm,
+            "Partial HTTP/3 response remains incomplete");
+
+    const auto tail = std::span(payload).subspan(warm);
+    require(srv.write_stream(sid, tail, true) == tail.size(), "Queue the response tail");
+    bool lost = false;
+    const auto sent = srv.poll_transmit(now, [&](auto dg) {
+        if (!std::exchange(lost, true)) return true;
+        return cli.on_datagram(dg, now);
+    }, 1024);
+    require(sent > 512 && srv.stream_send_buffered(sid) == 0 && !view->complete && view->body.size() == warm,
+            "A gap withholds the entire last flight");
+    pump(128);
+    require(view->complete && view->body == payload &&
+            cli.quic().stream_readable_bytes(sid) == 0, "Complete only after consuming all bytes up to FIN");
+
+    const auto other = cli.send_request("GET", "localhost", "/short").value();
+    pump(8);
+    require(srv.write_stream(other, wire, true) == wire.size(), "End the stream at the DATA frame header");
+    pump(8);
+    const auto* truncated = cli.response(other);
+    require(truncated && !truncated->complete && truncated->reset &&
+            truncated->reset_error_code == h3_error::FrameError, "FIN does not complete a truncated frame");
+}
+
 void test_http3_fragmented_upload() {
     using namespace http3;
     using namespace quic;
@@ -2855,6 +2924,7 @@ const fsus::test::Registrar reg_quic_key_soak{"quic", "key_update_soak", fsus::t
 const fsus::test::Registrar reg_quic_conn{"quic", "connection_and_recovery", fsus::test::Tier::Fast, test_quic_connection_and_recovery};
 const fsus::test::Registrar reg_quic_p43{"quic", "phase43_large_stream_and_scalability", fsus::test::Tier::Fast, test_phase43_quic_large_stream_and_scalability};
 const fsus::test::Registrar reg_h3_critical{"http3", "critical_streams", fsus::test::Tier::Fast, test_http3_critical_streams};
+const fsus::test::Registrar reg_h3_download{"http3", "recovered_response", fsus::test::Tier::Fast, test_http3_recovered_response};
 const fsus::test::Registrar reg_h3_upload{"http3", "fragmented_upload", fsus::test::Tier::Fast, test_http3_fragmented_upload};
 const fsus::test::Registrar reg_h3_qpack{"http3", "qpack_and_connection", fsus::test::Tier::Fast, test_http3_qpack_and_connection};
 const fsus::test::Registrar reg_p6_io{"http3", "phase6_platform_io_and_headers", fsus::test::Tier::Fast, test_phase6_platform_io_and_request_headers};
