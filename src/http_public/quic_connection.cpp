@@ -192,6 +192,8 @@ QuicConnectionStats QuicConnection::stats() const noexcept {
         .min_rtt_ns = min_rtt_ns_,
         .cwnd_bytes = cwnd_,
         .bytes_in_flight = bytes_in_flight_,
+        .recovery_packets = spaces_[SpaceApp].sent_packets.live_count,
+        .recovery_slots = spaces_[SpaceApp].sent_packets.slots.size(),
     };
 }
 
@@ -284,17 +286,16 @@ void QuicConnection::apply_peer_transport_params(const TransportParameters& tp) 
 void QuicConnection::discard_space(PnSpace space) noexcept {
     auto& sp = spaces_[space];
     if (sp.discarded) return;
-    sp.sent_packets.for_each_live([&](const SentPacket& pkt) {
-        if (pkt.in_flight) {
-            bytes_in_flight_ = (bytes_in_flight_ > pkt.bytes) ? (bytes_in_flight_ - pkt.bytes) : 0;
-        }
+    sp.sent_packets.retire_range(0, sp.next_tx_pn, [&](const SentPacket& pkt) {
+        bytes_in_flight_ -= pkt.bytes;
+        return true;
     });
     if (space == SpaceApp) {
         for (std::size_t i = 0; i < stream_slot_ids_.size(); ++i) {
             if (stream_slot_ids_[i] != kEmptyStreamSlot) stream_slots_[i].in_flight_chunks = 0;
         }
     }
-    sp.sent_packets.clear();
+    sp.sent_packets = {};
     sp.ack_eliciting_in_flight = 0;
     sp.last_ack_eliciting_sent_ns = 0;
     sp.tx_crypto_retransmit.clear();
@@ -975,9 +976,9 @@ bool QuicConnection::on_stream_frame(const ParsedFrame& f, std::int64_t now_ns) 
 void QuicConnection::on_ack_frame(PnSpace space, const ParsedFrame& f, std::int64_t now_ns) {
     auto& sp = spaces_[space];
     if (sp.discarded) return;
-    if (!sp.largest_acked || f.largest_acked > *sp.largest_acked) {
-        sp.largest_acked = f.largest_acked;
-    }
+    const bool advances = !sp.largest_acked || f.largest_acked > *sp.largest_acked;
+    if (advances) sp.largest_acked = f.largest_acked;
+    if (sp.sent_packets.empty()) return;
 
     std::size_t newly_acked_bytes = 0;
     bool newly_acked_largest = false;
@@ -1006,10 +1007,8 @@ void QuicConnection::on_ack_frame(PnSpace space, const ParsedFrame& f, std::int6
             newly_acked_ack_eliciting = true;
             if (sp.ack_eliciting_in_flight > 0) --sp.ack_eliciting_in_flight;
         }
-        if (pkt.in_flight) {
-            newly_acked_bytes += pkt.bytes;
-            bytes_in_flight_ = (bytes_in_flight_ > pkt.bytes) ? (bytes_in_flight_ - pkt.bytes) : 0;
-        }
+        newly_acked_bytes += pkt.bytes;
+        bytes_in_flight_ -= pkt.bytes;
         if (space == SpaceApp) {
             pkt.stream_chunks.for_each([&](const SentStreamChunk& sc) {
                 if (auto* st = find_stream(sc.stream_id)) {
@@ -1021,24 +1020,19 @@ void QuicConnection::on_ack_frame(PnSpace space, const ParsedFrame& f, std::int6
         }
     };
 
-    // O(newly_acked) direct PN-indexed ACK range walk on SentPacketRing!
-    // Walk ranges in ascending PN order (f.ack_ranges is descending) so stream tx_ack_base_off advances in-order!
-    if (!sp.sent_packets.empty()) {
-        const std::uint64_t min_live = sp.sent_packets.head_pn;
-        const std::uint64_t max_live = sp.sent_packets.tail_pn - 1;
-        for (std::size_t ri = f.ack_range_count; ri-- > 0;) {
-            const AckRange& r = f.ack_ranges[ri];
-            if (r.largest < min_live) continue;
-            if (r.smallest > max_live) continue;
-            const std::uint64_t lo = std::max(r.smallest, min_live);
-            const std::uint64_t hi = std::min(r.largest, max_live);
-            for (std::uint64_t pn = lo; pn <= hi; ++pn) {
-                if (SentPacket* pkt = sp.sent_packets.find_live(pn)) {
-                    process_acked(*pkt);
-                    sp.sent_packets.erase_pn(pn);
-                }
-            }
-        }
+    // Process ACK ranges in ascending order to trim stream prefixes in order.
+    for (std::size_t ri = f.ack_range_count; ri-- > 0 && !sp.sent_packets.empty();) {
+        const auto& range = f.ack_ranges[ri];
+        sp.sent_packets.retire_range(range.smallest, range.largest, [&](const SentPacket& pkt) {
+            process_acked(pkt);
+            return true;
+        });
+    }
+    // An ACK-only largest packet can provide the RTT sample for a mixed ACK.
+    // Skip the sample when its timestamp is no longer available.
+    if (advances && !newly_acked_largest && f.largest_acked == sp.last_ack_only_pn && sp.last_ack_only_sent_ns) {
+        largest_sent_ns = sp.last_ack_only_sent_ns;
+        newly_acked_largest = true;
     }
 
     if (space == SpaceApp) {
@@ -1110,11 +1104,9 @@ void QuicConnection::detect_lost_packets(PnSpace space, std::int64_t now_ns) {
         if (pkt.ack_eliciting && sp.ack_eliciting_in_flight > 0) {
             --sp.ack_eliciting_in_flight;
         }
-        if (pkt.in_flight) {
-            bytes_in_flight_ = (bytes_in_flight_ > pkt.bytes) ? (bytes_in_flight_ - pkt.bytes) : 0;
-            any_in_flight_lost = true;
-            latest_lost_sent_ns = std::max(latest_lost_sent_ns, pkt.sent_ns);
-        }
+        bytes_in_flight_ -= pkt.bytes;
+        any_in_flight_lost = true;
+        latest_lost_sent_ns = std::max(latest_lost_sent_ns, pkt.sent_ns);
         ++stat_packets_lost_;
         if (space == SpaceApp) {
             pkt.stream_chunks.for_each([&](const SentStreamChunk& sc) {
@@ -1126,22 +1118,15 @@ void QuicConnection::detect_lost_packets(PnSpace space, std::int64_t now_ns) {
         on_packet_lost(space, pkt);
     };
 
-    if (!sp.sent_packets.empty() && sp.sent_packets.head_pn <= largest_acked) {
-        const std::uint64_t end_pn = std::min(sp.sent_packets.tail_pn, largest_acked + 1);
-        for (std::uint64_t pn = sp.sent_packets.head_pn; pn < end_pn; ++pn) {
-            SentPacket* pkt = sp.sent_packets.find_live(pn);
-            if (!pkt) continue;
-            const bool lost_by_pn = (largest_acked >= pkt->pn + kPacketThreshold);
-            const bool lost_by_time = (pkt->sent_ns <= lost_send_time);
-            if (lost_by_pn || lost_by_time) {
-                handle_lost(*pkt);
-                sp.sent_packets.erase_pn(pn);
-            } else {
-                const std::int64_t due = pkt->sent_ns + loss_delay;
-                if (sp.loss_time_ns == 0 || due < sp.loss_time_ns) sp.loss_time_ns = due;
-            }
+    sp.sent_packets.retire_range(0, largest_acked, [&](const SentPacket& pkt) {
+        if (largest_acked >= pkt.pn + kPacketThreshold || pkt.sent_ns <= lost_send_time) {
+            handle_lost(pkt);
+            return true;
         }
-    }
+        const std::int64_t due = pkt.sent_ns + loss_delay;
+        if (sp.loss_time_ns == 0 || due < sp.loss_time_ns) sp.loss_time_ns = due;
+        return false;
+    });
 
     if (any_in_flight_lost) {
         on_congestion_event(latest_lost_sent_ns);
@@ -1731,6 +1716,11 @@ std::size_t QuicConnection::seal_packet(PnSpace space, std::span<std::uint8_t> d
     auto& sp = spaces_[space];
     const auto pn = rec.pn;
     const auto flen = payload.size();
+    const bool in_flight = rec.ack_eliciting || space == SpaceInitial;
+    if (in_flight && sp.sent_packets.full()) [[unlikely]] {
+        set_transport_error(transport_error::InternalError, 0, "recovery capacity exhausted");
+        return 0;
+    }
     std::size_t pn_offset = 0;
     std::size_t header_len = 0;
     if (space == SpaceApp) {
@@ -1766,9 +1756,13 @@ std::size_t QuicConnection::seal_packet(PnSpace space, std::span<std::uint8_t> d
 
     ++sp.next_tx_pn;
     ++stat_packets_out_;
+    if (!in_flight) {
+        sp.last_ack_only_pn = pn;
+        sp.last_ack_only_sent_ns = rec.sent_ns;
+        return total_len;
+    }
     rec.bytes = total_len;
-    rec.in_flight = rec.ack_eliciting || (space == SpaceInitial);
-    if (rec.in_flight) bytes_in_flight_ += total_len;
+    bytes_in_flight_ += total_len;
     if (rec.ack_eliciting) {
         ++sp.ack_eliciting_in_flight;
         sp.last_ack_eliciting_sent_ns = rec.sent_ns;

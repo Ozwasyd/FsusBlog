@@ -797,6 +797,32 @@ void test_quic_connection_and_recovery() {
               std::ranges::equal(full, std::span(payload).first(full.size())),
               "Thirty-two packet-sized writes use thirty-two authenticated packets");
 
+        // Leave one STREAM packet outstanding across a wide interval of ACK-only PNs.
+        pump_pair(12, 5'000'000LL);
+        const auto early = srv.open_local_uni_stream().value();
+        check(srv.write_stream(early, as_bytes("lost-")) == 5 &&
+              srv.poll_transmit(now, [](auto) { return true; }, 1) == 1,
+              "Drop an ack-eliciting packet before one-way traffic");
+        const auto pending = srv.stats();
+        const auto single_id = cli.open_local_uni_stream().value();
+        for (std::size_t i = 0; i < 4096; ++i) {
+            check(cli.write_stream(single_id, std::span(payload).subspan(i, 1), i == 4095) == 1,
+                  "Queue a single STREAM byte");
+            pump_pair(1, 1'000LL);
+        }
+        const auto remaining = srv.stats();
+        check(remaining.packets_out >= pending.packets_out + 2048 && pending.recovery_packets == 1 &&
+              remaining.recovery_packets == 1 && remaining.bytes_in_flight == pending.bytes_in_flight &&
+              remaining.recovery_slots == pending.recovery_slots,
+              "ACK-only sends neither occupy recovery slots nor advance the congestion window");
+        check(srv.write_stream(early, as_bytes("suffix"), true) == 6, "Queue data after sparse packet numbers");
+        pump_pair(24, 5'000'000LL);
+        std::vector<std::uint8_t> recovered;
+        check(cli.read_stream(early, recovered, 32, fin) == 11 && fin &&
+              std::ranges::equal(recovered, as_bytes("lost-suffix")) &&
+              srv.stats().recovery_packets == 0 && srv.stats().recovery_slots == pending.recovery_slots,
+              "Sparse ACK ranges retire the suffix and recover the missing prefix without growing storage");
+
         // Graceful CONNECTION_CLOSE transitions peer to Draining
         cli.close(true, 0x0100, "graceful");
         pump_pair(2, 5'000'000LL);
