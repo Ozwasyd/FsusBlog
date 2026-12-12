@@ -431,7 +431,7 @@ void write_document_export_task(
     bool reserved,
     Uuid asset_id,
     const std::vector<std::int32_t>& received_parts) {
-    wire::Writer w;
+    auto w = wire::Writer::for_aeds_frame();
     const bool has_asset = reserved && !asset_id.is_empty();
     w.uuid(upload_id).i32(length).i32(part_size).i64(expires_ms)
      .boolean(reserved).boolean(has_asset);
@@ -442,7 +442,7 @@ void write_document_export_task(
         w.i32(static_cast<std::int32_t>(received_parts.size()));
         for (std::int32_t pt : received_parts) w.i32(pt);
     }
-    return wire::Aeds::encode(wire::FrameType::PrivateMediaUploadState, w.written());
+    return wire::Aeds::seal_writer(std::move(w), wire::FrameType::PrivateMediaUploadState);
 }
 
 [[nodiscard]] std::string make_article_media_ticket(
@@ -898,18 +898,18 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
             auto encode_single_item = [](const Uuid& id, std::int16_t format_i16, std::int32_t len,
                                          std::int32_t w_px, std::int32_t h_px, std::int64_t created_ms,
                                          std::string_view item_name) {
-                wire::Writer w;
+                auto w = wire::Writer::for_aeds_frame();
                 w.i32(static_cast<std::int32_t>(wire::layouts::PrivateMediaVersion)).boolean(false).i32(1);
                 w.uuid(id).i32(format_i16).i32(len).i32(w_px).i32(h_px)
                  .i64(created_ms * 10000LL + 621355968000000000LL).text(item_name, 255);
-                auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::PrivateMediaItems, w.written()));
+                auto resp = http::Response::aeds_owned(wire::Aeds::seal_writer(std::move(w), wire::FrameType::PrivateMediaItems));
                 resp.set_no_store();
                 return resp;
             };
             auto fetch_existing_resp = [&](const Uuid& id) {
                 auto mrows = conn->get().query_args(
                     "SELECT id, format, length, width, height, created_at, name FROM public.private_media WHERE id = $1", id);
-                wire::Writer w;
+                auto w = wire::Writer::for_aeds_frame();
                 w.i32(static_cast<std::int32_t>(wire::layouts::PrivateMediaVersion)).boolean(false)
                  .i32(static_cast<std::int32_t>(mrows.row_count()));
                 for (const auto& r : mrows.rows) {
@@ -917,7 +917,7 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
                      .i32(r[3].as_i32()).i32(r[4].as_i32())
                      .i64(r[5].as_unix_ms() * 10000LL + 621355968000000000LL).text(r[6].as_str(), 255);
                 }
-                auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::PrivateMediaItems, w.written()));
+                auto resp = http::Response::aeds_owned(wire::Aeds::seal_writer(std::move(w), wire::FrameType::PrivateMediaItems));
                 resp.set_no_store();
                 return resp;
             };
@@ -1069,14 +1069,14 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
             id, rev);
         const std::int64_t exp_sec = unix_ms_now() / 1000LL + 90;
         std::string cover_hdr = "none";
-        wire::Writer w;
+        auto w = wire::Writer::for_aeds_frame();
         w.i32(id).i64(rev).i32(static_cast<std::int32_t>(rows.row_count()));
         for (const auto& r : rows.rows) {
             Uuid aid = r[0].as_uuid();
             if (r[1].as_bool()) cover_hdr = aid.to_string();
             w.uuid(aid).text(make_article_media_ticket(runtime.cursor_key, admin.token_digest, id, rev, aid, exp_sec), 91);
         }
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::ArticleMedia, w.written()));
+        auto resp = http::Response::aeds_owned(wire::Aeds::seal_writer(std::move(w), wire::FrameType::ArticleMedia));
         resp.set_no_store();
         resp.set_header(wire::headers::ArticleCover, cover_hdr);
         resp.set_header(wire::headers::ArticlePublishImagesEnabled, "1");
@@ -1314,9 +1314,9 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
         if (auto frame = snap->public_article_media_frames.find(art_id); frame != snap->public_article_media_frames.end()) {
             resp = http::Response::aeds_shared(snap, frame->second);
         } else {
-            wire::Writer w;
+            auto w = wire::Writer::for_aeds_frame();
             w.i32(art_id).i64(pub_id).i32(0);
-            resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::PublicArticleMedia, w.written()));
+            resp = http::Response::aeds_owned(wire::Aeds::seal_writer(std::move(w), wire::FrameType::PublicArticleMedia));
         }
         resp.set_no_store();
         return resp;
@@ -1341,7 +1341,7 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
 
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto admin = runtime.require_admin(conn.get(), req, false);
-        wire::Writer out_w;
+        auto out_w = wire::Writer::for_aeds_frame();
 
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
             auto ex = db.query_args("SELECT article_id, expected_revision, source_revision, format, state, failure, provider, "
@@ -1394,7 +1394,7 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
                 sdig);
             write_document_export_task(out_w, task_id, art_id, expected_rev, source_rev, fmt, 1, 0, static_cast<std::uint8_t>(provider), now_ms, 0, 0, exp_ms, sdig, {}, 0);
         });
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::DocumentExportTask, out_w.written()));
+        auto resp = http::Response::aeds_owned(wire::Aeds::seal_writer(std::move(out_w), wire::FrameType::DocumentExportTask));
         resp.set_no_store();
         return resp;
     }, {RatePolicy::Command, true});
@@ -1407,7 +1407,7 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
         r.finish();
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto admin = runtime.require_admin(conn.get(), req, false);
-        wire::Writer out_w;
+        auto out_w = wire::Writer::for_aeds_frame();
 
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
             auto rows = db.query_args("UPDATE public.author_document_export "
@@ -1428,7 +1428,7 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
                 row[11].as_bytes(), row[12].is_null ? std::vector<std::uint8_t>{} : row[12].as_bytes(),
                 row[13].as_i32());
         });
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::DocumentExportTask, out_w.written()));
+        auto resp = http::Response::aeds_owned(wire::Aeds::seal_writer(std::move(out_w), wire::FrameType::DocumentExportTask));
         resp.set_no_store();
         return resp;
     }, {RatePolicy::Command, true});
@@ -1528,7 +1528,7 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
             "WHERE owner_id = $1 AND article_id = $2 AND expires_at > pg_catalog.clock_timestamp() "
             "ORDER BY created_at DESC LIMIT 4",
             admin.uuid, art_id);
-        wire::Writer w;
+        auto w = wire::Writer::for_aeds_frame();
         w.u8(static_cast<std::uint8_t>(rows.row_count()));
         for (const auto& row : rows.rows) {
             write_document_export_task(
@@ -1540,7 +1540,7 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
                 row[11].as_bytes(), row[12].is_null ? std::vector<std::uint8_t>{} : row[12].as_bytes(),
                 row[13].as_i32());
         }
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::DocumentExportTaskList, w.written()));
+        auto resp = http::Response::aeds_owned(wire::Aeds::seal_writer(std::move(w), wire::FrameType::DocumentExportTaskList));
         resp.set_no_store();
         return resp;
     }, {RatePolicy::Query, true});

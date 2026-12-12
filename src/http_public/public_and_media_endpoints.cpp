@@ -486,8 +486,7 @@ struct PrivateMediaRows {
         w.i32(static_cast<std::int32_t>(wire::layouts::PrivateMediaVersion));
         w.boolean(!single_only && has_more);
         w.i32(count);
-        w.fixed_bytes(items.written());
-        return wire::Aeds::encode(wire::FrameType::PrivateMediaItems, w.written());
+        return wire::Aeds::encode(wire::FrameType::PrivateMediaItems, w.written(), items.written());
     }
 };
 

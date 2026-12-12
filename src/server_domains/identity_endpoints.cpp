@@ -209,7 +209,7 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
             actor.uuid, actor.generation, actor.token_digest);
         const bool has_more = rows.row_count() > max_rows;
         const std::size_t count = std::min(rows.row_count(), max_rows);
-        wire::Writer w;
+        auto w = wire::Writer::for_aeds_frame();
         w.boolean(has_more);
         w.i32(static_cast<std::int32_t>(count));
         for (std::size_t i = 0; i < count; ++i) {
@@ -225,7 +225,7 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
             w.i32(method);
             w.boolean(mfa);
         }
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::SiteSessionList, w.written()));
+        auto resp = http::Response::aeds_owned(wire::Aeds::seal_writer(std::move(w), wire::FrameType::SiteSessionList));
         resp.set_no_store();
         return resp;
     });
@@ -1311,13 +1311,13 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
             auto release_conn = std::move(conn);
         }
         (void)runtime.publications.refresh_coalesced(runtime.pool);
-        wire::Writer w;
+        auto w = wire::Writer::for_aeds_frame();
         w.i32(cat_id);
         w.i64(tax_rev);
         w.text(name, wire::limits::TaxonomyNameBytes);
         w.text(desc, wire::limits::TaxonomyDescriptionBytes);
         w.boolean(true);
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::AdminCategoryMetadata, w.written()));
+        auto resp = http::Response::aeds_owned(wire::Aeds::seal_writer(std::move(w), wire::FrameType::AdminCategoryMetadata));
         resp.set_no_store();
         resp.set_header(wire::headers::AdminPermissionSession, admin.permission_session);
         return resp;
@@ -1358,13 +1358,13 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
             auto release_conn = std::move(conn);
         }
         (void)runtime.publications.refresh_coalesced(runtime.pool);
-        wire::Writer w;
+        auto w = wire::Writer::for_aeds_frame();
         w.i32(tag_id);
         w.i64(tax_rev);
         w.text(name, wire::limits::TaxonomyNameBytes);
         w.text(desc, wire::limits::TaxonomyDescriptionBytes);
         w.boolean(true);
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::AdminTagMetadata, w.written()));
+        auto resp = http::Response::aeds_owned(wire::Aeds::seal_writer(std::move(w), wire::FrameType::AdminTagMetadata));
         resp.set_no_store();
         resp.set_header(wire::headers::AdminPermissionSession, admin.permission_session);
         return resp;

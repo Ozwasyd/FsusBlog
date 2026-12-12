@@ -922,7 +922,7 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto admin = runtime.require_admin(conn.get(), req, false);
 
-        wire::Writer out_w;
+        auto out_w = wire::Writer::for_aeds_frame();
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
             auto ex = db.query_args("SELECT fingerprint, revision, title, viewport_x, viewport_y, viewport_zoom, deleted, node_count, edge_count, touched_at "
                 "FROM public.canvas_document_event WHERE canvas_id = $1 AND command_id = $2",
@@ -1106,7 +1106,7 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
             write_canvas_receipt(out_w, canvas_id, next_rev, title, vx, vy, vz, deleted, ncnt, ecnt, touched_ms);
         });
 
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::CanvasGraphReceipt, out_w.written()));
+        auto resp = http::Response::aeds_owned(wire::Aeds::seal_writer(std::move(out_w), wire::FrameType::CanvasGraphReceipt));
         resp.set_no_store();
         return resp;
     }, {RatePolicy::Command, true});
@@ -1118,14 +1118,14 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
             "FROM public.authoring_canvas c WHERE c.owner_id = $1 AND NOT c.deleted "
             "ORDER BY c.touched_at DESC, c.id DESC LIMIT 50",
             admin.uuid);
-        wire::Writer w;
+        auto w = wire::Writer::for_aeds_frame();
         w.i32(static_cast<std::int32_t>(rows.row_count()));
         for (const auto& r : rows.rows) {
             write_canvas_receipt(w, r[0].as_uuid(), r[1].as_i64(), r[2].as_str(),
                 r[3].as_i32(), r[4].as_i32(), r[5].as_i32(), r[6].as_bool(),
                 r[8].as_i32(), r[9].as_i32(), r[7].as_unix_ms());
         }
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::CanvasGraphList, w.written()));
+        auto resp = http::Response::aeds_owned(wire::Aeds::seal_writer(std::move(w), wire::FrameType::CanvasGraphList));
         resp.set_no_store();
         return resp;
     });
@@ -1169,7 +1169,7 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
         const std::size_t consumed = uoff + page_nodes.size() + page_edges.size();
         const std::int32_t next_offset = (consumed < total) ? static_cast<std::int32_t>(consumed) : -1;
 
-        wire::Writer w;
+        auto w = wire::Writer::for_aeds_frame();
         write_canvas_receipt(w, *cid, cur_rev, crow[0][1].as_str(),
             crow[0][2].as_i32(), crow[0][3].as_i32(), crow[0][4].as_i32(), false,
             static_cast<std::int32_t>(nodes.size()), static_cast<std::int32_t>(edges.size()),
@@ -1179,7 +1179,7 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
         for (const auto& n : page_nodes) write_canvas_node(w, n);
         w.i32(static_cast<std::int32_t>(page_edges.size()));
         for (const auto& e : page_edges) write_canvas_edge(w, e);
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::CanvasGraphPage, w.written()));
+        auto resp = http::Response::aeds_owned(wire::Aeds::seal_writer(std::move(w), wire::FrameType::CanvasGraphPage));
         resp.set_no_store();
         return resp;
     }, {RatePolicy::Query, true});
@@ -1196,9 +1196,9 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
         std::array<pg::PgParam, 1> cp = {pg::PgParam::uuid(*cid)};
         auto u_c = conn.get().scalar("SELECT edit_revision FROM public.canvas_history_patch WHERE canvas_id = $1 AND NOT undone ORDER BY edit_revision DESC LIMIT 1", cp);
         auto r_c = conn.get().scalar("SELECT edit_revision FROM public.canvas_history_patch WHERE canvas_id = $1 AND undone ORDER BY moved_at_revision DESC LIMIT 1", cp);
-        wire::Writer w;
+        auto w = wire::Writer::for_aeds_frame();
         w.i64(rev_c->as_i64()).i64(u_c ? u_c->as_i64() : 0).i64(r_c ? r_c->as_i64() : 0);
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::CanvasGraphHistory, w.written()));
+        auto resp = http::Response::aeds_owned(wire::Aeds::seal_writer(std::move(w), wire::FrameType::CanvasGraphHistory));
         resp.set_no_store();
         return resp;
     }, {RatePolicy::Query, true});
@@ -1220,7 +1220,7 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
         std::int64_t crev = rows[0][0].as_i64();
         if (req_rev > 0 && req_rev != crev) throw BusinessError(Rejection::Conflict, "Canvas revision changed.");
 
-        wire::Writer w;
+        auto w = wire::Writer::for_aeds_frame();
         w.uuid(*cid).uuid(*nid).i64(crev);
         const bool has_art = !rows[0][4].is_null && !rows[0][5].is_null;
         if (!has_art) {
@@ -1240,7 +1240,7 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
                     // state = 4 (stale-revision)
                     w.i32(4).i32(0).i64(0).boolean(false).text("", wire::limits::TitleBytes)
                      .text("", wire::limits::CanvasReferenceExcerptBytes).i32(-1);
-                    auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::CanvasReferenceResolution, w.written()));
+                    auto resp = http::Response::aeds_owned(wire::Aeds::seal_writer(std::move(w), wire::FrameType::CanvasReferenceResolution));
                     resp.set_no_store();
                     return resp;
                 }
@@ -1261,7 +1261,7 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
              .text(excerpt, wire::limits::CanvasReferenceExcerptBytes)
              .i32(src_off);
         }
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::CanvasReferenceResolution, w.written()));
+        auto resp = http::Response::aeds_owned(wire::Aeds::seal_writer(std::move(w), wire::FrameType::CanvasReferenceResolution));
         resp.set_no_store();
         return resp;
     }, {RatePolicy::Query, true});
@@ -1365,14 +1365,14 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
         if (auto* je = doc->find("edges"); je && je->is_array()) {
             edge_count = static_cast<std::int32_t>(je->as_array().size());
         }
-        wire::Writer w;
+        auto w = wire::Writer::for_aeds_frame();
         w.text(dig, 96).i64(srev).text(title, wire::limits::TitleBytes)
          .i32(node_count).i32(edge_count)
          .i32(static_cast<std::int32_t>(refs.size()));
         for (const auto& rf : refs) {
             w.i32(rf.slot).i32(rf.kind).boolean(rf.pinned).text(rf.anchor, wire::limits::CanvasGraphAnchorBytes);
         }
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::CanvasBundlePlan, w.written()));
+        auto resp = http::Response::aeds_owned(wire::Aeds::seal_writer(std::move(w), wire::FrameType::CanvasBundlePlan));
         resp.set_no_store();
         return resp;
     }, RatePolicy::Command);
@@ -1454,7 +1454,7 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
 
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto admin = runtime.require_admin(conn.get(), req, false);
-        wire::Writer out_w;
+        auto out_w = wire::Writer::for_aeds_frame();
 
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
             db.execute_args("INSERT INTO public.authoring_canvas "
@@ -1484,7 +1484,7 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
                 canvas_id, admin.uuid, command_id, bundle_dig, title, vx, vy, vz, ncnt, ecnt);
             write_canvas_receipt(out_w, canvas_id, 1, title, vx, vy, vz, false, ncnt, ecnt, ts ? ts->as_unix_ms() : unix_ms_now());
         });
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::CanvasGraphReceipt, out_w.written()));
+        auto resp = http::Response::aeds_owned(wire::Aeds::seal_writer(std::move(out_w), wire::FrameType::CanvasGraphReceipt));
         resp.set_no_store();
         return resp;
     }, {RatePolicy::Command, true});
@@ -1849,7 +1849,7 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
             }
             if (!found_hit) throw BusinessError(Rejection::NotFound, "Property text hit not found.");
             auto sh = parse_prop_shape(r_shape, r_mkey);
-            wire::Writer w;
+            auto w = wire::Writer::for_aeds_frame();
             w.i32(art_id).i64(art_rev).i64(srev).i64(cur_vrev).text("", wire::limits::PropertyKeyBytes).i32(1);
             w.uuid(r_id).i64(r_rev)
              .text(r_mkey, wire::limits::PropertyKeyBytes)
@@ -1858,7 +1858,7 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
              .i32(static_cast<std::int32_t>(sh.options.size()));
             for (const auto& [oid, olbl] : sh.options) w.uuid(oid).text(olbl, wire::limits::PropertyLabelBytes);
             write_tagged_prop_val_from_json(w, sh.kind_tag, r_val);
-            auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::PropertyEditor, w.written()));
+            auto resp = http::Response::aeds_owned(wire::Aeds::seal_writer(std::move(w), wire::FrameType::PropertyEditor));
             resp.set_no_store();
             return resp;
         }
@@ -1905,7 +1905,7 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
         const std::size_t cnt = std::min<std::size_t>(wire::limits::PropertyPageSize, rows.size());
         const std::string next_key = (has_more && cnt > 0) ? rows[cnt - 1].mkey : "";
 
-        wire::Writer w;
+        auto w = wire::Writer::for_aeds_frame();
         w.i32(cmd.article_id).i64(art_rev).i64(srev).i64(vrev)
          .text(next_key, wire::limits::PropertyKeyBytes)
          .i32(static_cast<std::int32_t>(cnt));
@@ -1932,8 +1932,8 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
                 if (txt) w.text(*txt, wire::limits::PropertyValueBytes);
             }
         }
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode(
-            editor_mode ? wire::FrameType::PropertyEditor : wire::FrameType::PropertyWorkspace, w.written()));
+        auto resp = http::Response::aeds_owned(wire::Aeds::seal_writer(
+            std::move(w), editor_mode ? wire::FrameType::PropertyEditor : wire::FrameType::PropertyWorkspace));
         resp.set_no_store();
         return resp;
     };
@@ -2103,7 +2103,7 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
         const bool has_more = rows.row_count() > wire::limits::PropertyPageSize;
         const std::size_t cnt = std::min<std::size_t>(wire::limits::PropertyPageSize, rows.row_count());
         const std::string next_key = (has_more && cnt > 0) ? rows[cnt - 1][1].as_str() : "";
-        wire::Writer w;
+        auto w = wire::Writer::for_aeds_frame();
         w.i64(srev).text(next_key, wire::limits::PropertyKeyBytes).i32(static_cast<std::int32_t>(cnt));
         for (std::size_t i = 0; i < cnt; ++i) {
             const auto& r = rows[i];
@@ -2119,8 +2119,8 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
                  .boolean(sh.sortable && !sh.deprecated && sh.kind_tag != 6 && sh.kind_tag != 7);
             }
         }
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode(
-            projection ? wire::FrameType::PropertyProjectionCatalog : wire::FrameType::PropertyFilterCatalog, w.written()));
+        auto resp = http::Response::aeds_owned(wire::Aeds::seal_writer(
+            std::move(w), projection ? wire::FrameType::PropertyProjectionCatalog : wire::FrameType::PropertyFilterCatalog));
         resp.set_no_store();
         return resp;
     });
@@ -2206,12 +2206,12 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
         bool has_more = rows.row_count() > wire::limits::PropertyPageSize;
         std::size_t cnt = std::min<std::size_t>(wire::limits::PropertyPageSize, rows.row_count());
         std::string next_cur = (has_more && cnt > 0) ? encode_prop_cursor48(rows[cnt - 1][0].as_i32()) : "";
-        wire::Writer w;
+        auto w = wire::Writer::for_aeds_frame();
         w.text(next_cur, wire::limits::PropertyQueryCursorChars).i32(static_cast<std::int32_t>(cnt));
         for (std::size_t i = 0; i < cnt; ++i) {
             w.i32(rows[i][0].as_i32()).i64(rows[i][1].as_i64()).text(rows[i][2].as_str(), wire::limits::TitleBytes);
         }
-        return wire::Aeds::encode(wire::FrameType::PropertyArticlePage, w.written());
+        return wire::Aeds::seal_writer(std::move(w), wire::FrameType::PropertyArticlePage);
     };
 
     router.add(Method::Post, wire::routes::PropertyArticleQuery, [&runtime, read_tagged_prop_val, execute_property_query_sql](const http::Request& req) {
@@ -2286,12 +2286,12 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
         const bool has_more = rows.row_count() > wire::limits::SavedViewPageSize;
         const std::size_t cnt = std::min<std::size_t>(wire::limits::SavedViewPageSize, rows.row_count());
         const Uuid next_id = (has_more && cnt > 0) ? rows[cnt - 1][0].as_uuid() : Uuid{};
-        wire::Writer w;
+        auto w = wire::Writer::for_aeds_frame();
         w.i64(col_rev).uuid(next_id).i32(static_cast<std::int32_t>(cnt));
         for (std::size_t i = 0; i < cnt; ++i) {
             w.uuid(rows[i][0].as_uuid()).i64(rows[i][1].as_i64()).text(rows[i][2].as_str(), wire::limits::SavedViewNameBytes);
         }
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::SavedViewCatalog, w.written()));
+        auto resp = http::Response::aeds_owned(wire::Aeds::seal_writer(std::move(w), wire::FrameType::SavedViewCatalog));
         resp.set_no_store();
         return resp;
     });
@@ -2312,7 +2312,7 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
         auto fp = crypto::Sha384::hash(raw);
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto admin = runtime.require_admin(conn.get(), req, false);
-        wire::Writer out_w;
+        auto out_w = wire::Writer::for_aeds_frame();
 
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
             Uuid site_id = get_recovery_site_id(db, runtime.instance_id);
@@ -2375,7 +2375,7 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
                 site_id, admin.uuid, req_id, vid, next_vrev, col_rev, action, fp);
             out_w.uuid(vid).i64(next_vrev).i64(col_rev).boolean(retired);
         });
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::SavedViewReceipt, out_w.written()));
+        auto resp = http::Response::aeds_owned(wire::Aeds::seal_writer(std::move(out_w), wire::FrameType::SavedViewReceipt));
         resp.set_no_store();
         return resp;
     }, {RatePolicy::Command, true});
@@ -2440,7 +2440,7 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
         const std::size_t cnt = std::min<std::size_t>(wire::limits::SavedViewPageSize, pin_rows.row_count());
         const std::int32_t next_off = has_more ? (offset + static_cast<std::int32_t>(cnt)) : 0;
 
-        wire::Writer w;
+        auto w = wire::Writer::for_aeds_frame();
         w.i64(col_rev);
         w.boolean(!def_row.empty());
         if (!def_row.empty()) {
@@ -2454,7 +2454,7 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
         for (std::size_t i = 0; i < cnt; ++i) {
             w.uuid(pin_rows[i][0].as_uuid()).i64(pin_rows[i][1].as_i64()).text(pin_rows[i][2].as_str(), wire::limits::SavedViewNameBytes);
         }
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::SavedViewPlacement, w.written()));
+        auto resp = http::Response::aeds_owned(wire::Aeds::seal_writer(std::move(w), wire::FrameType::SavedViewPlacement));
         resp.set_no_store();
         return resp;
     });
@@ -2474,7 +2474,7 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
         auto fp = crypto::Sha384::hash(raw);
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto admin = runtime.require_admin(conn.get(), req, false);
-        wire::Writer out_w;
+        auto out_w = wire::Writer::for_aeds_frame();
 
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
             Uuid site_id = get_recovery_site_id(db, runtime.instance_id);
@@ -2533,7 +2533,7 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
                 fp);
             out_w.uuid(vid).i64(vrev).i64(crev).boolean(false);
         });
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::SavedViewReceipt, out_w.written()));
+        auto resp = http::Response::aeds_owned(wire::Aeds::seal_writer(std::move(out_w), wire::FrameType::SavedViewReceipt));
         resp.set_no_store();
         return resp;
     }, {RatePolicy::Command, true});
@@ -2717,14 +2717,14 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
             next_cur = base64url_encode(raw); // 48B -> exact 64 base64url chars
         }
 
-        wire::Writer w;
+        auto w = wire::Writer::for_aeds_frame();
         w.i32(1).i64(col_rev).text(next_cur, wire::limits::AuthorRecentOpenCursorChars);
         w.i32(static_cast<std::int32_t>(cnt));
         for (std::size_t i = 0; i < cnt; ++i) {
             w.i32(rows[i][0].as_i32()).i64(rows[i][1].as_i64()).i64(rows[i][2].as_i64())
              .i64(rows[i][3].as_unix_ms()).text(rows[i][4].as_str(), wire::limits::TitleBytes);
         }
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::AuthorRecentOpenPage, w.written()));
+        auto resp = http::Response::aeds_owned(wire::Aeds::seal_writer(std::move(w), wire::FrameType::AuthorRecentOpenPage));
         resp.set_no_store();
         return resp;
     });
@@ -3150,7 +3150,7 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
              .i32(m.src_bstart).i32(m.src_bend).fixed_bytes(m.src_digest);
         };
 
-        wire::Writer w;
+        auto w = wire::Writer::for_aeds_frame();
         if (resp_ft == wire::FrameType::AuthorTextSearchPage) {
             w.boolean(true).boolean(has_more).i32(static_cast<std::int32_t>(page_rows.size()));
             for (const auto& m : page_rows) write_row(w, m);
@@ -3196,7 +3196,7 @@ void map_authoring_extended_endpoints(http::Router& router, ServerRuntimeContext
                 if (prop_facet_id.has_value()) write_prop_facet();
             }
         }
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode(resp_ft, w.written()));
+        auto resp = http::Response::aeds_owned(wire::Aeds::seal_writer(std::move(w), resp_ft));
         resp.set_no_store();
         return resp;
     }, {RatePolicy::Query, true});

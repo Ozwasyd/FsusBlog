@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto'
 import { test } from '@playwright/test'
 import { decodeApiError, decodeFrame, encodeFrame, ProtocolError, readFrame } from '../../web/contracts/aeds'
 import { crc16, prepareAedsCrc } from '../../web/contracts/aeds-crc'
+import { AEDS_CRC_SLICES } from '../../web/contracts/aeds-crc.generated'
 import { v3Request } from '../../web/contracts/v3-transport'
 import { PodWriter } from '../../web/contracts/binary'
 import {
@@ -11,8 +12,7 @@ import {
 import { FrameType, WireHeader, WireHeaders, WireLayouts, WireLimits, WireRoutes } from '../../web/contracts/wire.generated'
 import { fetchWideSearchManifest } from '../../web/src/wideSearchWire'
 
-function referenceCrc16(payload: Uint8Array): number {
-  let crc = 0xffff
+function referenceCrc16(payload: Uint8Array, crc = 0xffff): number {
   for (const byte of payload) {
     crc ^= byte
     for (let bit = 0; bit < 8; bit++) crc = (crc >>> 1) ^ ((crc & 1) ? 0xa001 : 0)
@@ -46,9 +46,20 @@ test('AEDS frame CRC covers unaligned slices and every trailing byte', () => {
 
 test('AEDS CRC matches independent MODBUS for unaligned views, scratch boundaries and incremental updates', async () => {
   assert.equal(await prepareAedsCrc(), true)
-  const storage = new Uint8Array(3 * 49152 + 11)
+  const scratch = 65536 - AEDS_CRC_SLICES * 512
+  const storage = new Uint8Array(3 * scratch + 68)
   for (let i = 0; i < storage.length; i++) storage[i] = (i * 41 + (i >>> 7)) & 255
-  for (const n of [8191, 8192, 8193, 8223, 8224, 49151, 49152, 49153, 98304, 147459]) {
+  const original = storage.slice()
+  for (let n = 255; n <= 512; n++) {
+    const offset = n % 64
+    const input = storage.subarray(offset, offset + n)
+    const seed = (n * 197) & 0xffff
+    assert.equal(crc16(input, seed), referenceCrc16(input, seed))
+  }
+  for (const n of [
+    8191, 8192, 8193, 8223, 8224, 49151, 49152, 49153, 98304, 147459,
+    scratch - 1, scratch, scratch + 1, 2 * scratch, 3 * scratch + 1,
+  ]) {
     const input = storage.subarray(3, 3 + n)
     const expected = referenceCrc16(input)
     assert.equal(crc16(input), expected)
@@ -56,6 +67,7 @@ test('AEDS CRC matches independent MODBUS for unaligned views, scratch boundarie
     for (let i = 0; i < n; i += 16381) state = crc16(input.subarray(i, i + 16381), state)
     assert.equal(state, expected)
   }
+  assert.deepEqual(storage, original)
 })
 
 function streamOf(...chunks: Uint8Array<ArrayBuffer>[]) {

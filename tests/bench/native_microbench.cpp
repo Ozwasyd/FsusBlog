@@ -29,6 +29,78 @@ using namespace fsus;
 
 namespace {
 
+// Vary the start within a cache line and verify unaligned tails separately
+// from timing. Keep enough calls together to amortize the clock read.
+void run_crc16_benchmarks() {
+    std::vector<std::uint8_t> input(4 * 1024 * 1024 + 64);
+    for (std::size_t i = 0; i < input.size(); ++i) input[i] = static_cast<std::uint8_t>(i * 37 + (i >> 8));
+    const std::span<const std::uint8_t> bytes(input);
+    for (const std::size_t size : {16, 31, 63, 64, 79, 128, 255, 256, 471, 512, 1536, 4096, 65536, 1048576, 4194304}) {
+        const auto sample = bytes.subspan(3, size);
+        if (wire::Aeds::crc16(sample) != wire::detail::crc16_scalar(sample, wire::header::CrcInitial)) {
+            throw std::runtime_error("CRC-16 measurement failed scalar cross-check");
+        }
+        const auto count = 64 * 1024 * 1024 / size;
+        std::uint32_t sum = 0;
+        const auto start = monotonic_ns();
+        for (std::size_t i = 0; i < count; ++i) {
+            sum += wire::Aeds::crc16(bytes.subspan(i & 63, size));
+        }
+        const auto ns = static_cast<double>(monotonic_ns() - start) / count;
+        std::cout << std::format("CRC16 bytes={} n={} {:.2f} ns/op {:.1f} MiB/s sum={}\n",
+            size, count, ns, 1e9 * size / (ns * 1048576.0), sum);
+    }
+}
+
+// Encode and validate a whole frame. The payload is opaque to this layer.
+// Compare one contiguous source, two sources, and equivalent field writers.
+void run_aeds_benchmarks() {
+    constexpr auto type = wire::FrameType::ArticleDetail;
+    std::vector<std::uint8_t> source(wire::limits::MaxPayloadBytes + 64);
+    for (std::size_t i = 0; i < source.size(); ++i) source[i] = static_cast<std::uint8_t>(i * 41 + (i >> 7));
+    const std::span<const std::uint8_t> bytes(source);
+    for (const std::size_t size : {64, 496, 512, 1536, 16384, 65536, 1048576, 4194304}) {
+        const auto count = std::clamp<std::size_t>((32 * 1024 * 1024) / size, 128, 32768);
+        auto measure = [&](std::string_view mode, auto encode) {
+            const auto expected = wire::Aeds::encode(type, bytes.first(size));
+            if (encode(bytes.first(size)) != expected) throw std::runtime_error("AEDS framing bytes differ");
+            std::vector<std::uint64_t> times(count);
+            std::uint32_t sum = 0;
+            const auto start = monotonic_ns();
+            for (std::size_t i = 0; i < count; ++i) {
+                const auto payload = bytes.subspan(i & 63, size);
+                const auto before = monotonic_ns();
+                {
+                    auto frame = encode(payload);
+                    const auto decoded = wire::Aeds::decode(frame, type);
+                    if (decoded.size() != size || decoded.back() != payload.back()) {
+                        throw std::runtime_error("AEDS round-trip mismatch");
+                    }
+                    sum += (frame[wire::header::CrcOffset] | (frame[wire::header::CrcOffset + 1] << 8));
+                }
+                times[i] = monotonic_ns() - before;
+            }
+            const auto elapsed = monotonic_ns() - start;
+            std::ranges::sort(times);
+            std::cout << std::format("AEDS {} bytes={} n={} {:.0f} frames/s p50={} p95={} p99={} ns sum={}\n",
+                mode, size, count, 1e9 * count / elapsed, times[count / 2], times[count * 95 / 100],
+                times[count * 99 / 100], sum);
+        };
+        measure("one", [=](auto data) { return wire::Aeds::encode(type, data); });
+        measure("split", [=](auto data) { return wire::Aeds::encode(type, data.first(16), data.subspan(16)); });
+        measure("copy", [=](auto data) {
+            wire::Writer w;
+            w.fixed_bytes(data.first(16)).fixed_bytes(data.subspan(16));
+            return wire::Aeds::encode(type, w.written());
+        });
+        measure("seal", [=](auto data) {
+            auto w = wire::Writer::for_aeds_frame();
+            w.fixed_bytes(data.first(16)).fixed_bytes(data.subspan(16));
+            return wire::Aeds::seal_writer(std::move(w), type);
+        });
+    }
+}
+
 // No DNS, process startup, certificate generation, or handshakes in the timed region.
 // Measure a single outstanding request, including client crypto and response validation.
 void run_transport_benchmarks() {
@@ -1460,6 +1532,14 @@ void run_search_worker_compare() {
 int main(int argc, char** argv) {
     bool compare_search = false;
     for (int i = 1; i < argc; ++i) {
+        if (std::string_view(argv[i]) == "--aeds") {
+            run_aeds_benchmarks();
+            return 0;
+        }
+        if (std::string_view(argv[i]) == "--crc16") {
+            run_crc16_benchmarks();
+            return 0;
+        }
         if (std::string_view(argv[i]) == "--h3-udp") {
             run_http3_udp_benchmarks();
             return 0;

@@ -115,7 +115,73 @@ void test_aeds_and_wire() {
         rr.finish();
     }
 
-    // Flip 1 bit -> CRC16 Slice-by-8 must reject
+    // Check both sides of the inline payload boundary, including moved writers.
+    std::vector<std::uint8_t> storage(wire::limits::MaxPayloadBytes + 1);
+    for (std::size_t i = 0; i < storage.size(); ++i) storage[i] = static_cast<std::uint8_t>(i * 73 + (i >> 8));
+    const std::span<const std::uint8_t> source(storage);
+    const auto type = wire::FrameType::ArticleDetail;
+    for (const std::size_t n : {0, 1, 16, 496, 497, 511, 512, 513, 1024, 1025, 65536, 4194304}) {
+        const auto data = source.first(n);
+        const auto expected = wire::Aeds::encode(type, data);
+        check(std::ranges::equal(wire::Aeds::decode(expected, type), data), "AEDS contiguous frame parity");
+        for (const auto split : {std::size_t{0}, n / 2, n}) {
+            check(wire::Aeds::encode(type, data.first(split), data.subspan(split)) == expected,
+                  "AEDS two-span frame parity");
+        }
+
+        auto first = wire::Writer::for_aeds_frame();
+        first.fixed_bytes(data.first(n / 2));
+        auto second = std::move(first);
+        second.fixed_bytes(data.subspan(n / 2));
+        wire::Writer final_writer(2048);
+        final_writer = std::move(second);
+        const bool heap = final_writer.using_heap();
+        check(heap == (n > wire::Writer::InlineCap), "Reserved frame header preserves inline payload space");
+        const auto* allocation = final_writer.raw_data();
+        auto sealed = wire::Aeds::seal_writer(std::move(final_writer), type);
+        check(sealed == expected && (!heap || sealed.data() == allocation), "AEDS transfers heap storage in place");
+        check(final_writer.written().empty() && final_writer.reserved_header() == 0, "Sealed writer can be reused");
+    }
+    // Grow from inline into a length-prefixed field, spill again from
+    // heap, then append a fixed field and a scalar.
+    for (const std::size_t n : {4095, 4096, 4097, 65536}) {
+        auto fields = wire::Writer::for_aeds_frame();
+        const std::string body(n, 'z');
+        fields.i32(17).text(body, 65536).bytes(source.first(n)).fixed_bytes(source.first(n)).i64(42);
+        auto sealed = wire::Aeds::seal_writer(std::move(fields), type);
+        wire::Reader reader(wire::Aeds::decode(sealed, type));
+        check(reader.i32() == 17 && reader.text(65536) == body, "Large AEDS text retained across growth");
+        check(reader.i32() == static_cast<std::int32_t>(n) && std::ranges::equal(reader.fixed_bytes(n), source.first(n)),
+              "Large AEDS byte string and length retained");
+        check(std::ranges::equal(reader.fixed_bytes(n), source.first(n)) && reader.i64() == 42,
+              "AEDS fixed field and trailing scalar retained");
+        reader.finish();
+    }
+    {
+        auto self = wire::Writer::for_aeds_frame(600);
+        self.fixed_bytes(source.first(600));
+        self.bytes(self.written().first(73));
+        auto sealed = wire::Aeds::seal_writer(std::move(self), type);
+        wire::Reader r(wire::Aeds::decode(sealed, type));
+        check(std::ranges::equal(r.fixed_bytes(600), source.first(600)) && r.i32() == 73 &&
+              std::ranges::equal(r.fixed_bytes(73), source.first(73)), "Writer can grow while appending its own view");
+        r.finish();
+    }
+    auto rejects = [](auto fn) {
+        try {
+            fn();
+        } catch (const ProtocolError&) {
+            return true;
+        }
+        return false;
+    };
+    check(rejects([&] { (void)wire::Aeds::encode(type, source); }), "AEDS oversized source rejected");
+    check(rejects([&] { (void)wire::Aeds::encode(type, source.first(1), source.subspan(1)); }),
+          "AEDS oversized combined source rejected");
+    check(rejects([] { (void)wire::Writer::for_aeds_frame(std::numeric_limits<std::size_t>::max()); }),
+          "AEDS header reservation cannot wrap");
+
+    // Flip one bit. All checksum paths must reject corruption.
     frame.back() ^= 0x01;
     bool caught = false;
     try {
@@ -123,8 +189,8 @@ void test_aeds_and_wire() {
     } catch (const ProtocolError&) {
         caught = true;
     }
-    check(caught, "CRC16 Slice-by-8 corruption detection");
-    std::cout << "  [PASS] AEDS v2 In-Place Framing, Zero-Copy Ptr Encoders, Slice-by-8 CRC16 & Record Codec\n";
+    check(caught, "CRC16 corruption detection");
+    std::cout << "  [PASS] AEDS v2 In-Place Framing, Zero-Copy Ptr Encoders, CRC16 & Record Codec\n";
 }
 
 void test_aeds_crc16_fold_boundaries() {
@@ -139,19 +205,24 @@ void test_aeds_crc16_fold_boundaries() {
         }
         return crc;
     };
-    std::vector<std::uint8_t> input(65536 + 16);
+    std::vector<std::uint8_t> input(65536 + 64);
     std::uint32_t random = 0x7654321u;
     for (auto& byte : input) {
         random = random * 1664525u + 1013904223u;
         byte = static_cast<std::uint8_t>(random >> 24);
     }
-    for (std::size_t offset = 0; offset < 16; ++offset) {
+    // End at the allocation boundary as well, so ASan sees any tail overread.
+    for (std::size_t len = 16; len <= 544; ++len) {
+        const auto last = std::span<const std::uint8_t>(input).last(len);
+        check(wire::Aeds::crc16(last) == reference(last), "AEDS CRC16 ends at the input boundary");
+    }
+    for (std::size_t offset = 0; offset < 64; ++offset) {
         auto tail = std::span<const std::uint8_t>(input).subspan(offset);
-        for (std::size_t len = 0; len <= 260; ++len) {
+        for (std::size_t len = 0; len <= 544; ++len) {
             check(wire::Aeds::crc16(tail.first(len)) == reference(tail.first(len)),
                   "AEDS CRC16 matches bitwise reference at vector and lane boundaries");
         }
-        for (const std::size_t len : {511, 512, 513, 4093, 4096, 4099, 65536}) {
+        for (const std::size_t len : {767, 768, 769, 1023, 1024, 1025, 4093, 4096, 4099, 65536}) {
             check(wire::Aeds::crc16(tail.first(len)) == reference(tail.first(len)),
                   "AEDS CRC16 matches bitwise reference on large unaligned frames");
         }

@@ -3,7 +3,7 @@ module;
 #if defined(__aarch64__) && defined(__ARM_FEATURE_CRYPTO) && defined(__AARCH64EL__) && defined(__clang__)
 #include <arm_neon.h>
 #elif defined(__x86_64__) && defined(__PCLMUL__) && defined(__clang__)
-#include <wmmintrin.h>
+#include <immintrin.h>
 #endif
 
 module fsus.aeds;
@@ -147,19 +147,130 @@ inline __m128i load_crc16_block(const std::uint8_t* ptr) noexcept {
 }
 
 template<std::size_t Shift>
-inline __m128i fold_crc16(__m128i state, __m128i input) noexcept {
+inline __m128i crc16_coeff() noexcept {
     // The accumulator stays in wire order. Each normal coefficient is x times
     // the remainder of x^(shift-1). That factor cancels the one-bit offset
     // between a reversed 128-bit product and the product of reversed 64-bit lanes.
-    const auto coeff = _mm_set_epi64x(
+    return _mm_set_epi64x(
         static_cast<std::int64_t>(__builtin_bitreverse64(crc16_pow(Shift - 1))),
         static_cast<std::int64_t>(__builtin_bitreverse64(crc16_pow(Shift + 63))));
+}
+
+template<std::size_t Shift>
+inline __m128i fold_crc16(__m128i state, __m128i input) noexcept {
+    const auto coeff = crc16_coeff<Shift>();
     const auto low = _mm_clmulepi64_si128(state, coeff, 0x00);
     const auto high = _mm_clmulepi64_si128(state, coeff, 0x11);
     return _mm_xor_si128(input, _mm_xor_si128(low, high));
 }
 
-// 3-PCLMULQDQ 128-bit -> 16-bit Barrett final reduction (zero memory spill, zero table lookups!).
+#if defined(__AVX2__) && defined(__VPCLMULQDQ__) && defined(__AVX512F__)
+using CrcBlock = __m512i;
+
+template<std::size_t Shift>
+inline __m512i fold_crc16(__m512i state, __m512i input) noexcept {
+    const auto coeff = _mm512_broadcast_i32x4(crc16_coeff<Shift>());
+    const auto low = _mm512_clmulepi64_epi128(state, coeff, 0x00);
+    const auto high = _mm512_clmulepi64_epi128(state, coeff, 0x11);
+    return _mm512_ternarylogic_epi64(input, low, high, 0x96); // Three-way XOR.
+}
+
+// The four 128-bit lanes represent consecutive 16-byte chunks. Advance
+// them by 48, 32, 16 and 0 bytes respectively, then XOR the remainders.
+inline __m128i collapse_crc16(__m512i state) noexcept {
+    auto coeff = _mm512_zextsi128_si512(crc16_coeff<384>());
+    coeff = _mm512_inserti32x4(coeff, crc16_coeff<256>(), 1);
+    coeff = _mm512_inserti32x4(coeff, crc16_coeff<128>(), 2);
+    const auto low = _mm512_clmulepi64_epi128(state, coeff, 0x00);
+    const auto high = _mm512_clmulepi64_epi128(state, coeff, 0x11);
+    const auto merged = _mm512_mask_mov_epi64(_mm512_xor_si512(low, high), 0xC0, state);
+    const auto half = _mm256_xor_si256(_mm512_castsi512_si256(merged), _mm512_extracti64x4_epi64(merged, 1));
+    return _mm_xor_si128(_mm256_castsi256_si128(half), _mm256_extracti128_si256(half, 1));
+}
+
+#elif defined(__AVX2__) && defined(__VPCLMULQDQ__)
+using CrcBlock = __m256i;
+
+template<std::size_t Shift>
+inline __m256i fold_crc16(__m256i state, __m256i input) noexcept {
+    const auto coeff = _mm256_broadcastsi128_si256(crc16_coeff<Shift>());
+    const auto low = _mm256_clmulepi64_epi128(state, coeff, 0x00);
+    const auto high = _mm256_clmulepi64_epi128(state, coeff, 0x11);
+    return _mm256_xor_si256(input, _mm256_xor_si256(low, high));
+}
+
+inline __m128i collapse_crc16(__m256i state) noexcept {
+    return fold_crc16<128>(_mm256_castsi256_si128(state), _mm256_extracti128_si256(state, 1));
+}
+
+#else
+using CrcBlock = __m128i;
+#endif
+
+inline __m128i collapse_crc16(__m128i state) noexcept {
+    return state;
+}
+
+template<typename Block>
+inline Block load_crc16_wide(const std::uint8_t* ptr) noexcept {
+    Block block;
+    std::memcpy(&block, ptr, sizeof(block));
+    return block;
+}
+
+template<typename Block>
+inline __m128i fold_crc16_blocks(const std::uint8_t*& ptr, std::size_t& len) noexcept {
+    constexpr std::size_t bytes = sizeof(Block);
+    constexpr std::size_t bits = bytes * 8;
+    static_assert(bytes <= 64);
+    // The caller has at least one whole vector. Interleave four independent
+    // chains when possible and align their remainders once at the end.
+    auto a = load_crc16_wide<Block>(ptr) ^ Block{header::CrcInitial};
+    if (len >= 4 * bytes) {
+        auto b = load_crc16_wide<Block>(ptr + bytes);
+        auto c = load_crc16_wide<Block>(ptr + 2 * bytes);
+        auto d = load_crc16_wide<Block>(ptr + 3 * bytes);
+        ptr += 4 * bytes;
+        len -= 4 * bytes;
+        while (len >= 4 * bytes) {
+            a = fold_crc16<4 * bits>(a, load_crc16_wide<Block>(ptr));
+            b = fold_crc16<4 * bits>(b, load_crc16_wide<Block>(ptr + bytes));
+            c = fold_crc16<4 * bits>(c, load_crc16_wide<Block>(ptr + 2 * bytes));
+            d = fold_crc16<4 * bits>(d, load_crc16_wide<Block>(ptr + 3 * bytes));
+            ptr += 4 * bytes;
+            len -= 4 * bytes;
+        }
+        a = fold_crc16<3 * bits>(a, d) ^ fold_crc16<2 * bits>(b, {}) ^ fold_crc16<bits>(c, {});
+    } else {
+        ptr += bytes;
+        len -= bytes;
+    }
+    while (len >= bytes) {
+        a = fold_crc16<bits>(a, load_crc16_wide<Block>(ptr));
+        ptr += bytes;
+        len -= bytes;
+    }
+    return collapse_crc16(a);
+}
+
+#if defined(__SSSE3__)
+// Append 1..15 bytes without reading outside the span. The overlapping
+// load ends exactly at the payload end. Replace its old prefix with the
+// unshifted remainder and fold the displaced bytes into that final block.
+inline __m128i fold_crc16_tail(__m128i state, const std::uint8_t* end, std::size_t len) noexcept {
+    alignas(16) static constexpr std::uint8_t shuffle[] = {
+        128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128,
+        0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15,
+        128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128, 128
+    };
+    const auto left = load_crc16_block(shuffle + len);
+    const auto right = load_crc16_block(shuffle + 16 + len);
+    const auto suffix = _mm_and_si128(load_crc16_block(end - 16), _mm_cmpgt_epi8(_mm_setzero_si128(), right));
+    return fold_crc16<128>(_mm_shuffle_epi8(state, left), _mm_or_si128(_mm_shuffle_epi8(state, right), suffix));
+}
+#endif
+
+// Three carry-less products reduce the final 128 bits to 16 bits.
 inline std::uint16_t reduce_crc16_x86_64(__m128i state) noexcept {
     const auto k80 = _mm_cvtsi64_si128(static_cast<long long>(kCrc16K80));
     const auto folded = _mm_clmulepi64_si128(state, k80, 0x00);
@@ -178,52 +289,16 @@ inline std::uint16_t reduce_crc16_x86_64(__m128i state) noexcept {
 std::uint16_t crc16_fold_x86_64(std::span<const std::uint8_t> payload) noexcept {
     const auto* ptr = payload.data();
     auto len = payload.size();
+    if (len == 16) {
+        const auto seed = _mm_cvtsi32_si128(header::CrcInitial);
+        return reduce_crc16_x86_64(_mm_xor_si128(load_crc16_block(ptr), seed));
+    }
     __m128i state;
     if (len >= 64) {
-        auto s0 = _mm_xor_si128(load_crc16_block(ptr), _mm_cvtsi32_si128(header::CrcInitial));
-        auto s1 = load_crc16_block(ptr + 16);
-        auto s2 = load_crc16_block(ptr + 32);
-        auto s3 = load_crc16_block(ptr + 48);
-        ptr += 64;
-        len -= 64;
-
-        if (len >= 128) {
-            auto s4 = load_crc16_block(ptr);
-            auto s5 = load_crc16_block(ptr + 16);
-            auto s6 = load_crc16_block(ptr + 32);
-            auto s7 = load_crc16_block(ptr + 48);
-            ptr += 64;
-            len -= 64;
-            while (len >= 128) {
-                s0 = fold_crc16<1024>(s0, load_crc16_block(ptr));
-                s1 = fold_crc16<1024>(s1, load_crc16_block(ptr + 16));
-                s2 = fold_crc16<1024>(s2, load_crc16_block(ptr + 32));
-                s3 = fold_crc16<1024>(s3, load_crc16_block(ptr + 48));
-                s4 = fold_crc16<1024>(s4, load_crc16_block(ptr + 64));
-                s5 = fold_crc16<1024>(s5, load_crc16_block(ptr + 80));
-                s6 = fold_crc16<1024>(s6, load_crc16_block(ptr + 96));
-                s7 = fold_crc16<1024>(s7, load_crc16_block(ptr + 112));
-                ptr += 128;
-                len -= 128;
-            }
-            s0 = fold_crc16<512>(s0, s4);
-            s1 = fold_crc16<512>(s1, s5);
-            s2 = fold_crc16<512>(s2, s6);
-            s3 = fold_crc16<512>(s3, s7);
-        }
-
-        while (len >= 64) {
-            s0 = fold_crc16<512>(s0, load_crc16_block(ptr));
-            s1 = fold_crc16<512>(s1, load_crc16_block(ptr + 16));
-            s2 = fold_crc16<512>(s2, load_crc16_block(ptr + 32));
-            s3 = fold_crc16<512>(s3, load_crc16_block(ptr + 48));
-            ptr += 64;
-            len -= 64;
-        }
-
-        const auto zero = _mm_setzero_si128();
-        state = _mm_xor_si128(fold_crc16<384>(s0, s3),
-                              _mm_xor_si128(fold_crc16<256>(s1, zero), fold_crc16<128>(s2, zero)));
+        // A newly encoded frame can span several narrow stores. Prefer
+        // 128-bit loads for short inputs to reduce store forwarding stalls.
+        if (len < 192) state = fold_crc16_blocks<__m128i>(ptr, len);
+        else state = fold_crc16_blocks<CrcBlock>(ptr, len);
     } else {
         state = _mm_xor_si128(load_crc16_block(ptr), _mm_cvtsi32_si128(header::CrcInitial));
         ptr += 16;
@@ -235,8 +310,13 @@ std::uint16_t crc16_fold_x86_64(std::span<const std::uint8_t> payload) noexcept 
         ptr += 16;
         len -= 16;
     }
+#if defined(__SSSE3__)
+    if (len) state = fold_crc16_tail(state, ptr + len, len);
+    return reduce_crc16_x86_64(state);
+#else
     const std::uint16_t crc = reduce_crc16_x86_64(state);
     return len == 0 ? crc : crc16_scalar({ptr, len}, crc);
+#endif
 }
 #endif
 

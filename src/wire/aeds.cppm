@@ -111,7 +111,7 @@ public:
     }
 
     [[nodiscard]] static std::vector<std::uint8_t> seal_writer(Writer&& w, FrameType type) {
-        if (w.reserved_header() == HeaderSize) [[likely]] {
+        if (w.using_heap() && w.reserved_header() == HeaderSize) {
             auto span = w.full_frame_span();
             const std::size_t payload_len = span.size() - HeaderSize;
             if (!known(type) || payload_len > limits::MaxPayloadBytes) [[unlikely]] {
@@ -120,18 +120,21 @@ public:
             write_header(span.data(), type, std::span<const std::uint8_t>(span.data() + HeaderSize, payload_len));
             return w.take_buffer();
         }
-        return encode(type, w.written());
+        // An inline writer still needs an owned destination. Stamp its header
+        // in the destination so only the payload needs to be copied.
+        auto frame = encode(type, w.written());
+        w.reset();
+        return frame;
     }
 
     [[nodiscard]] static std::vector<std::uint8_t> encode(FrameType type, std::span<const std::uint8_t> payload) {
         if (!known(type) || payload.size() > limits::MaxPayloadBytes) {
             throw ProtocolError("Unsupported AEDS type or payload size");
         }
+        if (payload.size() > Writer::InlineCap) return encode_large(type, payload, {});
         std::vector<std::uint8_t> frame(HeaderSize + payload.size());
         write_header(frame.data(), type, payload);
-        if (!payload.empty()) {
-            std::memcpy(frame.data() + HeaderSize, payload.data(), payload.size());
-        }
+        if (!payload.empty()) std::memcpy(frame.data() + HeaderSize, payload.data(), payload.size());
         return frame;
     }
 
@@ -139,10 +142,12 @@ public:
         if (!known(type) || prefix.size() > limits::MaxPayloadBytes || tail.size() > limits::MaxPayloadBytes - prefix.size()) {
             throw ProtocolError("Unsupported AEDS type or payload size");
         }
-        std::vector<std::uint8_t> frame(HeaderSize + prefix.size() + tail.size());
+        const auto size = prefix.size() + tail.size();
+        if (size > Writer::InlineCap) return encode_large(type, prefix, tail);
+        std::vector<std::uint8_t> frame(HeaderSize + size);
         if (!prefix.empty()) std::memcpy(frame.data() + HeaderSize, prefix.data(), prefix.size());
         if (!tail.empty()) std::memcpy(frame.data() + HeaderSize + prefix.size(), tail.data(), tail.size());
-        write_header(frame.data(), type, std::span<const std::uint8_t>(frame.data() + HeaderSize, prefix.size() + tail.size()));
+        write_header(frame.data(), type, std::span<const std::uint8_t>(frame.data() + HeaderSize, size));
         return frame;
     }
 
@@ -256,6 +261,19 @@ public:
     }
 
 private:
+    // The caller has checked the type and combined size. Reserve once and
+    // append without zeroing the entire payload before overwriting it.
+    [[gnu::noinline]] static std::vector<std::uint8_t> encode_large(
+        FrameType type, std::span<const std::uint8_t> prefix, std::span<const std::uint8_t> tail) {
+        std::vector<std::uint8_t> frame;
+        frame.reserve(HeaderSize + prefix.size() + tail.size());
+        frame.resize(HeaderSize);
+        if (!prefix.empty()) frame.append_range(prefix);
+        if (!tail.empty()) frame.append_range(tail);
+        write_header(frame.data(), type, std::span(frame).subspan(HeaderSize));
+        return frame;
+    }
+
     static void write_fixed_utf8(std::string_view src, std::span<std::uint8_t> dst) noexcept {
         if (src.empty() || dst.empty()) return;
         const std::size_t nul = src.find('\0');
