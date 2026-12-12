@@ -464,6 +464,53 @@ void run_handoff_benchmarks() {
     server.stop();
 }
 
+// Many small writes share one ACK and one event drain. Include both ends
+// of the stream lookup and completion paths in each measured batch.
+void run_quic_multiplex(quic::QuicConnection& client, quic::QuicConnection& server, auto&& exchange) {
+    constexpr std::size_t streams = 64, bytes = 16, rounds = 4096;
+    std::array<std::uint64_t, streams> ids;
+    std::array<std::vector<std::uint8_t>, streams> out;
+    std::vector<std::uint8_t> input(streams * bytes * rounds);
+    for (std::size_t i = 0; i < input.size(); ++i) input[i] = static_cast<std::uint8_t>(i / 137 + i * 13);
+    for (std::size_t i = 0; i < streams; ++i) {
+        ids[i] = client.open_local_bidi_stream().value();
+        out[i].reserve(rounds * bytes);
+    }
+    std::vector<quic::QuicStreamEvent> events;
+    std::vector<double> samples(rounds);
+    const auto before = server.stats();
+    const auto begin = std::chrono::steady_clock::now();
+    for (std::size_t n = 0; n < rounds; ++n) {
+        const auto start = std::chrono::steady_clock::now();
+        for (std::size_t i = 0; i < streams; ++i) {
+            const auto data = std::span(input).subspan((i * rounds + n) * bytes, bytes);
+            if (client.write_stream(ids[i], data, n + 1 == rounds) != bytes)
+                throw std::runtime_error("QUIC multiplex write stalled");
+        }
+        exchange();
+        server.drain_stream_events_into(events);
+        if (events.size() != streams) throw std::runtime_error("QUIC missing stream events");
+        for (const auto& event : events) {
+            const auto i = event.stream_id >> 2;
+            bool fin = false;
+            if (i >= streams || event.stream_id != ids[i] || !event.readable ||
+                server.read_stream(ids[i], out[i], bytes, fin) != bytes || fin != (n + 1 == rounds) || event.fin != fin)
+                throw std::runtime_error("QUIC multiplex delivery failed");
+        }
+        samples[n] = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
+    }
+    const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count();
+    const auto after = server.stats();
+    for (std::size_t i = 0; i < streams; ++i) {
+        if (!std::ranges::equal(out[i], std::span(input).subspan(i * rounds * bytes, rounds * bytes)))
+            throw std::runtime_error("QUIC multiplex stream corruption");
+    }
+    std::ranges::sort(samples);
+    std::cout << std::format("  QUIC mux streams={} bytes={} batches={} {:.0f} writes/s batch p50={:.2f} us p99={:.2f} us rx={} tx={}\n",
+        streams, bytes, rounds, streams * rounds / elapsed, samples[rounds / 2], samples[rounds * 99 / 100],
+        after.packets_in - before.packets_in, after.packets_out - before.packets_out);
+}
+
 // Exercise both endpoints of a persistent encrypted stream without socket or scheduler noise.
 // One-byte sends stress sparse ACK history. Full packets stress the bulk data and credit paths.
 void run_quic_benchmarks(bool reorder = false) {
@@ -473,7 +520,7 @@ void run_quic_benchmarks(bool reorder = false) {
     const auto client_id = ConnectionId::from_span(as_bytes("client01")).value();
     const auto initial = ConnectionId::from_span(as_bytes("initial1")).value();
     const auto server_id = ConnectionId::from_span(as_bytes("server01")).value();
-    for (const std::size_t bytes : {1, 1200, 16 * 1200}) {
+    for (const std::size_t bytes : {1, 1200, 16 * 1200, 0}) {
         if ((bytes > 1200) != reorder) continue;
         std::int64_t now = 1'000'000'000;
         QuicConnectionConfig cfg{};
@@ -518,6 +565,10 @@ void run_quic_benchmarks(bool reorder = false) {
             now += 5'000'000;
         }
         if (!client.is_established() || !server.is_established()) throw std::runtime_error("QUIC handshake");
+        if (bytes == 0) {
+            run_quic_multiplex(client, server, exchange);
+            continue;
+        }
         const auto stream = client.open_local_bidi_stream().value();
         const std::size_t rounds = reorder ? 2048 : (bytes == 1 ? 65536 : 16384);
         std::vector<std::uint8_t> input(rounds * bytes);
