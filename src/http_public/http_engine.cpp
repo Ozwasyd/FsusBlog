@@ -3227,13 +3227,13 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
             // Only call after draining older ciphertext. A partial send consumes the entire
             // plaintext batch exactly once, including when the first send would block.
             auto send_tls_burst = [&](ConnState& cs, std::span<const std::span<const std::uint8_t>> parts,
-                                      std::int64_t now_ns) -> int {
+                                      std::int64_t now_ns, bool more = false) -> int {
                 const auto size = cs.tls->encrypt_app_data_burst(parts, {tls_scratch.get(), TcpTls::kBurstWireBytes});
                 if (!size) [[unlikely]] return -1;
                 auto wire = std::span<const std::uint8_t>(tls_scratch.get(), size);
                 while (!wire.empty()) {
                     bool blocked = false;
-                    const auto n = sys::send_nonblocking(cs.fd, wire, blocked);
+                    const auto n = sys::send_nonblocking(cs.fd, wire, blocked, more);
                     if (n <= 0) [[unlikely]] {
                         if (!blocked) return -1;
                         cs.tls_tx_buf.assign(wire.begin(), wire.end());
@@ -3249,6 +3249,8 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
             auto pump_tls_rx = [&](ConnState& cs, std::int64_t now_ns) -> int {
                 if (!cs.tls) return 0;
                 const bool was_complete = cs.tls->is_complete();
+                // Control responses must also stay bounded if a peer stops reading.
+                if (was_complete && cs.tls_tx_buf.size() - cs.tls_tx_sent > 2 * TcpTls::kBurstWireBytes) return -1;
                 bool wb = false;
                 const auto limit = cs.pending_message_size > TcpTls::kMaxRecordPlaintext
                     ? TcpTls::kBurstWireBytes : TcpTls::kMaxRecordPlaintext + TcpTls::kRecordOverhead;
@@ -3260,13 +3262,18 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     return cs.tls->is_complete() ? 1 : -1;
                 }
                 conns.touch_activity(cs, now_ns);
+                const bool tx_idle = cs.tls_tx_sent == cs.tls_tx_buf.size();
                 if (!cs.tls->feed_encrypted(std::span<const std::uint8_t>(tls_scratch.get(), static_cast<std::size_t>(n)),
                                             cs.in_buf, cs.tls_tx_buf)) {
                     (void)flush_tls_tx(cs, now_ns);
                     return -1;
                 }
                 if (cs.tls->peer_closed()) cs.tls_peer_eof = true;
-                if (cs.tls_tx_sent < cs.tls_tx_buf.size() && flush_tls_tx(cs, now_ns) < 0) return -1;
+                if (tx_idle && cs.tls_tx_sent < cs.tls_tx_buf.size()) {
+                    const int fl = flush_tls_tx(cs, now_ns);
+                    if (fl < 0) return -1;
+                    if (fl == 0) set_interest(cs, cs.want_read, true);
+                }
                 if (!was_complete && cs.tls->is_complete()) {
                     if (cs.in_buf.size() == cs.in_consumed) conns.set_header_timer(cs, 0);
                     if (cs.tls->negotiated_alpn() == "http/1.1" && cs.protocol == ConnProtocol::Probing) {
@@ -3278,6 +3285,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
 
             auto pump_tls_rx_h2 = [&](ConnState& cs, std::int64_t now_ns) -> int {
                 if (!cs.tls || !cs.h2) return 0;
+                if (cs.tls_tx_buf.size() - cs.tls_tx_sent > 2 * TcpTls::kBurstWireBytes) return -1;
                 auto& h2 = *cs.h2;
                 const auto buffered_now = h2.input_end - h2.consumed;
                 if (buffered_now == 0) {
@@ -3304,23 +3312,20 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     return -1;
                 }
                 if (cs.tls->peer_closed()) cs.tls_peer_eof = true;
-                if (cs.tls_tx_sent < cs.tls_tx_buf.size() && flush_tls_tx(cs, now_ns) < 0) return -1;
+                // The H2 drive below flushes new TLS control records in wire order.
                 return 1;
             };
 
             auto flush_ws_conn = [&](ConnState& cs, std::int64_t now_ns) -> bool {
                 if (!cs.ws_conn) return false;
                 if (!cs.tls) return cs.ws_conn->flush_pending();
-                if (flush_tls_tx(cs, now_ns) < 0) {
+                const int pre = flush_tls_tx(cs, now_ns);
+                if (pre < 0) {
                     cs.ws_conn->mark_closed();
                     return false;
                 }
-                bool more_ws = false;
-                if (cs.tls_tx_buf.size() - cs.tls_tx_sent < 65536) {
-                    more_ws = cs.ws_conn->drain_into_tls(*cs.tls, cs.tls_tx_buf, 65536);
-                } else {
-                    more_ws = true;
-                }
+                if (pre == 0) return true;
+                const bool more_ws = cs.ws_conn->drain_into_tls(*cs.tls, cs.tls_tx_buf, 65536);
                 const int fl = flush_tls_tx(cs, now_ns);
                 if (fl < 0) {
                     cs.ws_conn->mark_closed();
@@ -3436,7 +3441,10 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
 
                         const auto header = as_bytes(std::string_view(cs.resp_header_bytes).substr(cs.hdr_sent, hdr));
                         const std::array parts{header, body};
-                        const int fl = send_tls_burst(cs, parts, now_ns);
+                        // Only hint when the next seal is synchronous. Never cork across
+                        // a file read, pacing wait, reactor yield or saved short-write suffix.
+                        const bool more = !cs.tls_file && bursts < TlsBurstsPerTurn && cs.body_sent + take < length;
+                        const int fl = send_tls_burst(cs, parts, now_ns, more);
                         if (fl < 0) return false;
                         cs.hdr_sent += hdr;
                         cs.body_sent += take;
@@ -3810,7 +3818,8 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 // Lazy EPOLLIN disarm: keep want_read armed for non-pipelined H1 requests (saving 2 epoll_ctl/kevent
                 // syscalls per WorkPool request!). Only disarm if ev_readable actually fires during in_flight_async.
                 if (cs.want_write) {
-                    set_interest(cs, true, false);
+                    // An offloaded request may have arrived with a TLS control record.
+                    set_interest(cs, true, cs.tls && cs.tls_tx_sent < cs.tls_tx_buf.size());
                 }
                 req.on_reactor_thread = false;
                 if (cs.bulk_export_in_flight) {
@@ -3921,8 +3930,11 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 };
 
                 // 1. Drain pending socket output if already writable
-                if (writable && (!h2.output.empty() || (cs.tls && cs.tls_tx_sent < cs.tls_tx_buf.size()))) {
-                    if (flush_output() == http2::WriteResult::Failed) return false;
+                bool write_blocked = cs.tls && cs.tls_tx_sent < cs.tls_tx_buf.size();
+                if (writable && (!h2.output.empty() || write_blocked)) {
+                    const auto wr = flush_output();
+                    if (wr == http2::WriteResult::Failed) return false;
+                    write_blocked = wr == http2::WriteResult::Blocked;
                 }
 
                 // 2. Receive incoming bytes directly into bounded per-connection buffer (adaptive recv quantum)
@@ -4003,9 +4015,8 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 // 3. Bounded interleaved completion -> parse -> pump -> immediate flush loop.
                 //    Immediate writev eliminates extra kevent/epoll round-trips on nonblocking sockets,
                 //    while the round bound prevents any single large loopback transfer from starving peers.
-                bool write_blocked = false;
                 bool more_buffered_work = false;
-                for (unsigned round = 0; round < 16 && !write_blocked; ++round) {
+                for (unsigned round = 0; round < 16; ++round) {
                     bool progressed = false;
 
                     // 3a. Apply ready async worker completions
@@ -4067,6 +4078,10 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         tls_drained = drain_tls_into_h2();
                     }
 
+                    // Accept control frames (especially RST_STREAM) even when
+                    // the earlier send stalled. Defer further DATA and writes.
+                    if (write_blocked) break;
+
                     // 3c. Pump flow-controlled DATA frames (memory & file-backed) with adaptive frame sizing
                     while (!h2.closing) {
                         const auto frame_cap = h2.connection.recommended_data_frame_cap();
@@ -4079,7 +4094,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     }
 
                     // 3d. Immediate nonblocking gather write
-                    if (!h2.output.empty()) {
+                    if (!h2.output.empty() || (cs.tls && cs.tls_tx_sent < cs.tls_tx_buf.size())) {
                         const auto wr = flush_output();
                         if (wr == http2::WriteResult::Failed) return false;
                         if (wr == http2::WriteResult::Blocked) write_blocked = true;
@@ -4116,7 +4131,8 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 const bool tx_pending = !h2.output.empty() || (cs.tls && cs.tls_tx_sent < cs.tls_tx_buf.size());
                 if (h2.closing && !tx_pending) return false;
 
-                const bool want_r = !h2.closing && !h2.read_eof && h2.output.can_accept();
+                const bool want_r = !h2.closing && !h2.read_eof && h2.output.can_accept() &&
+                    (!cs.tls || (cs.in_buf.empty() && h2.input_end - h2.consumed < H2ConnState::InputCap));
                 const bool want_w = tx_pending || (!h2.closing && more_buffered_work);
                 set_interest(cs, want_r, want_w);
                 return true;
@@ -4458,18 +4474,20 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         if (cs->is_websocket) continue;
                         if (cs->protocol == ConnProtocol::Http2 && cs->h2) {
                             auto& h2 = *cs->h2;
-                            if ((!h2.output.empty() || h2.connection.has_stalled_response(now_ns)) &&
+                            const bool tx_pending = !h2.output.empty() || cs->tls_tx_sent < cs->tls_tx_buf.size();
+                            if ((tx_pending || h2.connection.has_stalled_response(now_ns)) &&
                                 idle_for >= write_stall_ns) {
                                 evict_fds.push_back(cs->fd);
                             } else if (h2.connection.has_receiving_stream() && idle_for >= write_stall_ns) {
                                 evict_fds.push_back(cs->fd);
-                            } else if (!h2.connection.active() && h2.output.empty() && h2.pending_completions.empty() &&
+                            } else if (!h2.connection.active() && !tx_pending && h2.pending_completions.empty() &&
                                        idle_for >= effective_idle_ka_ns) {
                                 graceful_h2_fds.push_back(cs->fd);
                             }
                             continue;
                         }
-                        if (cs->has_active_resp && cs->sendfile_next_ns == 0 && idle_for >= write_stall_ns) {
+                        if ((cs->has_active_resp || cs->tls_tx_sent < cs->tls_tx_buf.size()) &&
+                            cs->sendfile_next_ns == 0 && idle_for >= write_stall_ns) {
                             evict_fds.push_back(cs->fd);
                         } else if (!cs->has_active_resp && !cs->in_flight_async && cs->header_start_ns == 0 &&
                                    idle_for >= effective_idle_ka_ns) {
@@ -4574,11 +4592,16 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     bool ev_readable = evs[ei].readable;
                     bool ev_writable = evs[ei].writable;
                     if (cs.tls) {
-                        if (ev_writable && cs.tls_tx_sent < cs.tls_tx_buf.size()) {
-                            if (flush_tls_tx(cs, now_ns) < 0) {
+                        // Active protocol writers own their pending suffix. Only handshake
+                        // and idle control traffic need a separate writable callback.
+                        if (ev_writable && cs.tls_tx_sent < cs.tls_tx_buf.size() && !cs.has_active_resp &&
+                            !cs.is_websocket && !(cs.protocol == ConnProtocol::Http2 && cs.h2)) {
+                            const int fl = flush_tls_tx(cs, now_ns);
+                            if (fl < 0) {
                                 close_conn(cfd);
                                 continue;
                             }
+                            if (fl == 1) set_interest(cs, cs.want_read, false);
                         }
                         if (!cs.tls->is_complete()) {
                             if (ev_readable) {

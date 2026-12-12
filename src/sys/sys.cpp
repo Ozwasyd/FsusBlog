@@ -1746,13 +1746,18 @@ std::ptrdiff_t recv_nonblocking(int fd, std::span<std::uint8_t> buf, bool& would
     }
 }
 
-std::ptrdiff_t send_nonblocking(int fd, std::span<const std::uint8_t> buf, bool& would_block) noexcept {
+std::ptrdiff_t send_nonblocking(int fd, std::span<const std::uint8_t> buf, bool& would_block,
+                                               bool more) noexcept {
     would_block = false;
     if (buf.empty()) return 0;
+    int flags = 0;
 #if defined(MSG_NOSIGNAL)
-    constexpr int flags = MSG_NOSIGNAL;
+    flags |= MSG_NOSIGNAL;
+#endif
+#if defined(__linux__) && defined(MSG_MORE)
+    if (more) flags |= MSG_MORE;
 #else
-    constexpr int flags = 0;
+    (void)more;
 #endif
     while (true) {
         ssize_t n = ::send(fd, buf.data(), buf.size(), flags);

@@ -336,7 +336,8 @@ private:
 [[nodiscard]] std::uint16_t socket_local_port(int fd);
 [[nodiscard]] std::optional<AcceptedClient> accept_nonblocking(int listener_fd);
 [[nodiscard]] std::ptrdiff_t recv_nonblocking(int fd, std::span<std::uint8_t> buf, bool& would_block) noexcept;
-[[nodiscard]] std::ptrdiff_t send_nonblocking(int fd, std::span<const std::uint8_t> buf, bool& would_block) noexcept;
+[[nodiscard]] std::ptrdiff_t send_nonblocking(int fd, std::span<const std::uint8_t> buf, bool& would_block,
+                                               bool more = false) noexcept;
 [[nodiscard]] std::ptrdiff_t writev_nonblocking(int fd, std::span<const IoSpan> spans, bool& would_block) noexcept;
 [[nodiscard]] std::ptrdiff_t sendfile_nonblocking(int sock_fd, int file_fd, std::uint64_t offset, std::size_t count, bool& would_block) noexcept;
 // Coalesces HTTP headers + sendfile body in one syscall on macOS (sf_hdtr) or MSG_MORE + sendfile on Linux.
