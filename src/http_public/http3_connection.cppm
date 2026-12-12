@@ -154,7 +154,7 @@ public:
     [[nodiscard]] std::uint64_t take_bdp_window_grows() noexcept { return quic_.take_bdp_window_grows(); }
 
 private:
-    enum class PeerUniKind : std::uint8_t { Unknown = 0, Control, QpackEncoder, QpackDecoder, Ignored };
+    enum class PeerUniKind : std::uint8_t { Unknown = 0, Control, QpackEncoder, QpackDecoder };
     enum class FramePhase : std::uint8_t { Header = 0, Payload, SkipUnknown };
     enum class ReqPhase : std::uint8_t { ExpectHeaders = 0, ExpectDataOrTrailers, ExpectFin, Dispatched, Responding };
 

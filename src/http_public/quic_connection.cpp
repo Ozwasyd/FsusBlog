@@ -592,8 +592,8 @@ bool QuicConnection::process_decrypted_payload(
                 // RFC 9000 §4.5 includes missing bytes up to the final size.
                 // Retire unread bytes exactly once, including gaps in the stream.
                 if (!account_receive_extent(*st, f.value2, 0x04)) return false;
-                consume_connection_credit(f.value2 - st->rx_consumed);
-                st->rx_consumed = st->rx_next_off = f.value2;
+                retire_unread(*st);
+                st->stop_sending_queued = false;
                 st->rx_fin_offset = f.value2;
                 st->rx_fin_seen = false;
                 st->rx_reset = true;
@@ -935,6 +935,11 @@ void QuicConnection::consume_connection_credit(std::uint64_t bytes) noexcept {
     }
 }
 
+void QuicConnection::retire_unread(StreamState& st) noexcept {
+    consume_connection_credit(st.rx_highest_off - st.rx_consumed);
+    st.rx_consumed = st.rx_next_off = st.rx_highest_off;
+}
+
 bool QuicConnection::insert_stream_fragment(StreamState& st, std::uint64_t off, std::span<const std::uint8_t> data) {
     const auto end = off + data.size();
     auto& ranges = st.rx_ranges;
@@ -1012,6 +1017,16 @@ bool QuicConnection::on_stream_frame(const ParsedFrame& f, std::int64_t now_ns) 
 
     if (st->rx_reset) return true;
     if (!account_receive_extent(*st, end_off, 0x08)) return false;
+    if (st->rx_stopped) {
+        // In-flight data still counts toward flow control. Never expose it
+        // to a new reader after the application has rejected this stream.
+        retire_unread(*st);
+        if (st->rx_fin_offset) {
+            st->stop_sending_queued = false;
+            close_stream_state_if_done(f.stream_id);
+        }
+        return true;
+    }
 
     if (!f.data.empty() && end_off > st->rx_next_off) {
         const auto off = std::max(f.offset, st->rx_next_off);
@@ -1202,12 +1217,12 @@ void QuicConnection::on_packet_lost(PnSpace space, const SentPacket& pkt) {
     pkt.stream_chunks.for_each([&](const SentStreamChunk& sc) {
         if (auto* st = find_stream(sc)) {
             if (sc.kind == StreamFrame::Credit) {
-                if (!st->rx_reset && !st->rx_fin_offset && st->rx_max_data == sc.offset) {
+                if (!st->rx_reset && !st->rx_stopped && !st->rx_fin_offset && st->rx_max_data == sc.offset) {
                     st->rx_max_data_dirty = true;
                     mark_stream_tx_ready(*st);
                 }
             } else if (sc.kind == StreamFrame::Stop) {
-                if (!st->rx_reset && !st->rx_fin_seen && st->stop_sending_error == sc.offset) {
+                if (!st->rx_reset && !st->rx_fin_offset && st->stop_sending_error == sc.offset) {
                     st->stop_sending_queued = true;
                     mark_stream_tx_ready(*st);
                 }
@@ -2223,6 +2238,20 @@ void QuicConnection::reset_stream(std::uint64_t stream_id, std::uint64_t app_err
 
 void QuicConnection::stop_sending(std::uint64_t stream_id, std::uint64_t app_error_code) {
     if (auto* st = find_stream(stream_id)) {
+        if (st->rx_stopped || st->rx_reset || (is_local_stream(stream_id) && !is_bidi_stream(stream_id))) return;
+        st->rx_stopped = true;
+        st->rx_max_data_dirty = false;
+        retire_unread(*st);
+        st->discard_rx_storage();
+        if (st->event_pos < pending_events_.size() && pending_events_[st->event_pos].stream_id == stream_id) {
+            auto& event = pending_events_[st->event_pos];
+            event.readable = event.fin = false;
+            prune_read_events_ = true;
+        }
+        if (st->rx_fin_offset) {
+            close_stream_state_if_done(stream_id);
+            return;
+        }
         st->stop_sending_queued = true;
         st->stop_sending_error = app_error_code;
         mark_stream_tx_ready(*st);
@@ -2234,7 +2263,7 @@ void QuicConnection::close_stream_state_if_done(std::uint64_t stream_id) {
     if (idx == kNoStreamSlot) return;
     auto& st = stream_slots_[idx];
     const bool rx_done = !is_bidi_stream(stream_id) && is_local_stream(stream_id)
-        ? true : ((st.rx_fin_seen && st.readable() == 0) || st.rx_reset);
+        ? true : ((st.rx_fin_seen && st.readable() == 0) || st.rx_reset || (st.rx_stopped && st.rx_fin_offset));
     const bool tx_done = !is_bidi_stream(stream_id) && !is_local_stream(stream_id)
         ? true : (st.tx_terminal_acked && (st.tx_reset_sent || st.tx_buf.empty()));
     if (!rx_done || !tx_done) return;
@@ -2291,6 +2320,12 @@ void QuicConnection::mark_stream_event(StreamState& st, bool readable, bool fin,
 void QuicConnection::drain_stream_events_into(std::vector<QuicStreamEvent>& out) {
     out.clear();
     out.swap(pending_events_);
+    if (prune_read_events_) [[unlikely]] {
+        std::erase_if(out, [](const auto& ev) {
+            return !ev.readable && !ev.fin && !ev.reset_by_peer && !ev.stop_sending_by_peer;
+        });
+        prune_read_events_ = false;
+    }
 }
 
 std::vector<QuicStreamEvent> QuicConnection::take_stream_events() {

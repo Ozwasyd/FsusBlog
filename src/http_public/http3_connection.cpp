@@ -404,9 +404,9 @@ bool ServerConnection::process_peer_uni_stream(std::uint64_t sid, bool fin, bool
                 us.kind = PeerUniKind::QpackDecoder;
             } else {
                 // Unknown / GREASE uni stream (RFC 9114 §6.2): ignore and abort reading cleanly!
-                us.kind = PeerUniKind::Ignored;
-                us.rx_buf.clear();
-                us.rx_off = 0;
+                // QUIC suppresses further read events for a stopped receiver,
+                // including when the peer's FIN is already in flight.
+                peer_uni_streams_.erase(sid);
                 quic_.stop_sending(sid, h3_error::NoError);
                 return true;
             }
@@ -433,11 +433,6 @@ bool ServerConnection::process_peer_uni_stream(std::uint64_t sid, bool fin, bool
                 close_h3_error(h3_error::ClosedCriticalStream, "peer closed QPACK decoder stream");
                 return false;
             }
-            return true;
-        case PeerUniKind::Ignored:
-            us.rx_buf.clear();
-            us.rx_off = 0;
-            if (stream_fin) peer_uni_streams_.erase(sid);
             return true;
         case PeerUniKind::Unknown:
             return true;

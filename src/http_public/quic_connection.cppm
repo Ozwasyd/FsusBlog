@@ -456,6 +456,7 @@ private:
         std::optional<std::uint64_t> rx_fin_offset;
         bool rx_fin_seen = false;
         bool rx_reset = false;
+        bool rx_stopped = false;
         bool rx_max_data_dirty = false;
         bool stop_sending_queued = false;
         std::uint64_t stop_sending_error = 0;
@@ -501,6 +502,7 @@ private:
             rx_fin_offset.reset();
             rx_fin_seen = false;
             rx_reset = false;
+            rx_stopped = false;
             rx_max_data_dirty = false;
             stop_sending_queued = false;
             stop_sending_error = 0;
@@ -631,6 +633,7 @@ private:
     std::vector<std::size_t> tx_ready_slots_;
     std::size_t stream_rr_cursor_ = 0;
     std::vector<QuicStreamEvent> pending_events_;
+    bool prune_read_events_ = false;
 
     // Connection-level flow control & stream limits
     std::uint64_t conn_rx_highest_ = 0;
@@ -746,6 +749,7 @@ private:
     [[nodiscard]] StreamState* get_or_open_peer_stream(std::uint64_t stream_id);
     [[nodiscard]] bool account_receive_extent(StreamState& st, std::uint64_t end, std::uint64_t frame_type);
     void consume_connection_credit(std::uint64_t bytes) noexcept;
+    void retire_unread(StreamState& st) noexcept;
     [[nodiscard]] bool insert_stream_fragment(StreamState& st, std::uint64_t off, std::span<const std::uint8_t> data);
     void mark_stream_tx_ready(StreamState& st) noexcept;
     void unmark_stream_tx_ready(StreamState& st) noexcept;

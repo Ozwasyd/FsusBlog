@@ -1118,6 +1118,18 @@ void test_quic_connection_and_recovery() {
                     !events.front().readable && !events.front().fin && srv.stream_readable_bytes(cancelled) == 0,
                     "Discard unread bytes and any pending read event on reset");
         }
+        // Data may already be in flight when a local reader stops. It must
+        // not create a new readable event after the application has detached.
+        const auto detached = cli.open_local_uni_stream().value();
+        require(cli.write_stream(detached, as_bytes("first")) == 5, "Queue an unread prefix");
+        pump();
+        srv.stop_sending(detached, 0x010C);
+        require(srv.stream_readable_bytes(detached) == 0, "A stopped reader releases its buffered prefix");
+        require(cli.write_stream(detached, as_bytes("late"), true) == 4, "Complete before the stop reaches the peer");
+        pump();
+        require(srv.take_stream_events().empty() && srv.stream_readable_bytes(detached) == 0,
+                "In-flight bytes cannot reopen a stopped reader");
+
         // Lose each direction of stream cancellation in isolation. The peer
         // must receive the original error code on the very first PTO probe.
         const auto stopping = cli.open_local_uni_stream().value();
