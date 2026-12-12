@@ -1062,9 +1062,9 @@ template <typename T>
 class LockFreeMpscQueue {
     struct Node {
         std::atomic<Node*> next{nullptr};
-        alignas(T) unsigned char storage[sizeof(T)]{};
         std::uint8_t origin_shard = 0;
         bool has_value = false;
+        alignas(T) unsigned char storage[sizeof(T)]; // Only read during T's lifetime.
 
         Node() noexcept = default;
         template <typename... Args>
@@ -1115,18 +1115,13 @@ class LockFreeMpscQueue {
             const std::size_t seq = slot.seq.load(std::memory_order_acquire);
             if (seq == pos + 1 &&
                 sh.take_pos.compare_exchange_strong(pos, pos + 1, std::memory_order_relaxed)) [[likely]] {
-                Node* n = slot.ptr;
+                std::unique_ptr<Node> n(slot.ptr);
                 slot.seq.store(pos + ShardCap, std::memory_order_release);
                 n->next.store(nullptr, std::memory_order_relaxed);
                 n->origin_shard = static_cast<std::uint8_t>(shard_idx);
-                try {
-                    std::construct_at(reinterpret_cast<T*>(n->storage), std::forward<Args>(args)...);
-                } catch (...) {
-                    delete n;
-                    throw;
-                }
+                std::construct_at(reinterpret_cast<T*>(n->storage), std::forward<Args>(args)...);
                 n->has_value = true;
-                return n;
+                return n.release();
             }
         }
         Node* n = new Node(std::in_place, std::forward<Args>(args)...);
@@ -1134,7 +1129,7 @@ class LockFreeMpscQueue {
         return n;
     }
 
-    // Consumer-only return directly to the producing thread's shard (100% steady-state recycling, zero heap churn!).
+    // The single consumer returns each spare node to its producer shard.
     void recycle_node(Node* n) noexcept {
         if (free_pools_) [[likely]] {
             PoolShard& sh = free_pools_[n->origin_shard & (PoolShards - 1)];
@@ -1150,10 +1145,44 @@ class LockFreeMpscQueue {
         delete n;
     }
 
+    // A nested drain can advance the tail again, but must not recycle a
+    // live callback's node. Its guard recycles it on return or unwind.
+    template <bool WaitForLinks, typename Fn>
+    std::size_t consume(Fn& fn) {
+        struct ItemGuard {
+            LockFreeMpscQueue& queue;
+            Node* node;
+            ~ItemGuard() noexcept {
+                std::destroy_at(node->ptr());
+                node->has_value = false;
+                if (node != queue.tail_) queue.recycle_node(node);
+            }
+        };
+        std::size_t count = 0;
+        for (;;) {
+            Node* previous = tail_;
+            Node* next = previous->next.load(std::memory_order_acquire);
+            if (!next) {
+                if constexpr (WaitForLinks) {
+                    if (previous != head_.load(std::memory_order_acquire)) {
+                        std::this_thread::yield();
+                        continue;
+                    }
+                }
+                return count;
+            }
+            tail_ = next;
+            if (!previous->has_value) recycle_node(previous);
+            ItemGuard guard{*this, next};
+            fn(*next->ptr());
+            ++count;
+        }
+    }
+
 public:
     LockFreeMpscQueue() {
         free_pools_ = std::make_unique<PoolShard[]>(PoolShards);
-        Node* stub = new Node();
+        Node* stub = new Node;
         head_.store(stub, std::memory_order_relaxed);
         tail_ = stub;
     }
@@ -1198,49 +1227,16 @@ public:
         return tail_->next.load(std::memory_order_acquire) != nullptr;
     }
 
-    // Strictly non-blocking / wait-free single-consumer drain:
-    // Pops all published FIFO nodes and returns immediately without spinning or yielding if a
-    // lower-priority producer was preempted between head_.exchange() and prev->next.store().
+    // Never spin if a producer was preempted between exchange and link.
     template <typename Fn>
     std::size_t try_drain(Fn&& fn) {
-        std::size_t count = 0;
-        while (true) {
-            Node* t = tail_;
-            Node* next = t->next.load(std::memory_order_acquire);
-            if (!next) break;
-            tail_ = next;
-            recycle_node(t);
-            T item(std::move(*next->ptr()));
-            std::destroy_at(next->ptr());
-            next->has_value = false;
-            ++count;
-            fn(item);
-        }
-        return count;
+        return consume<false>(fn);
     }
 
-    // Complete single-consumer FIFO drain (for shutdown/teardown when waiting for in-flight link completion).
+    // During shutdown wait for any in-flight link to finish.
     template <typename Fn>
     std::size_t drain(Fn&& fn) {
-        std::size_t count = 0;
-        while (true) {
-            Node* t = tail_;
-            Node* next = t->next.load(std::memory_order_acquire);
-            if (!next) {
-                if (t == head_.load(std::memory_order_acquire)) break;
-                // Producer finished head_.exchange(n) and is executing prev->next.store(n).
-                std::this_thread::yield();
-                continue;
-            }
-            tail_ = next;
-            recycle_node(t);
-            T item(std::move(*next->ptr()));
-            std::destroy_at(next->ptr());
-            next->has_value = false;
-            ++count;
-            fn(item);
-        }
-        return count;
+        return consume<true>(fn);
     }
 
 private:

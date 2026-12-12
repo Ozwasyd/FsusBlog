@@ -470,6 +470,49 @@ void test_wait_free_striped_rcu() {
         active_reads.load());
 }
 
+void test_mpsc_in_place_lifetimes() {
+    struct Message {
+        int id;
+        int& live;
+        Message(int id, int& live) : id(id), live(live) {
+            if (id < 0) throw std::invalid_argument("recycled node");
+            ++live;
+        }
+        Message(Message&&) = delete;
+        Message(const Message&) = delete;
+        ~Message() { --live; }
+    };
+    int live = 0;
+    LockFreeMpscQueue<Message> q;
+    q.emplace(1, live);
+    q.emplace(2, live);
+    bool unwound = false;
+    try {
+        q.try_drain([&](Message& outer) {
+            check(outer.id == 1 && live == 2, "First payload stays in its node");
+            check(q.drain([&](Message& next) {
+                check(next.id == 2 && live == 2, "Nested drain keeps the caller's reference valid");
+            }) == 1, "Nested drain sees the next message");
+            q.emplace(3, live);
+            q.emplace(4, live);
+            check(outer.id == 1 && live == 3, "Recycling cannot reuse a callback's live storage");
+            throw std::runtime_error("consumer unwind");
+        });
+    } catch (const std::runtime_error& e) {
+        unwound = std::string_view(e.what()) == "consumer unwind";
+    }
+    check(unwound && live == 2, "Unwind destroys only the current payload");
+    int expected = 3;
+    check(q.try_drain([&](Message& m) { check(m.id == expected++, "Order survives callback unwind"); }) == 2 &&
+          live == 0 && q.empty_approx(), "Queue drains without copying or moving messages");
+    bool rejected = false;
+    try { q.emplace(-1, live); } catch (const std::invalid_argument&) { rejected = true; }
+    check(rejected && !q.has_ready() && live == 0, "An unsuccessful construction publishes no node");
+    q.emplace(5, live);
+    check(q.drain([](Message& m) { check(m.id == 5, "Queue is reusable after construction failure"); }) == 1 &&
+          live == 0, "The final in-place payload is destroyed exactly once");
+}
+
 void test_lock_free_primitives_and_hot_paths() {
     // 1. LockFreeMpscQueue: 8 producers x 50,000 items = 400,000 concurrent FIFO handoffs + move-only destruction
     {
@@ -766,6 +809,7 @@ void test_lock_free_primitives_and_hot_paths() {
     std::cout << "  [PASS] Lock-Free Primitives & Hot Paths (MPSC 400K FIFO, Compact RCU, Striped Traffic, Wait-Free List Cache, Atomic GCRA, PersistentCpuBatchPool, FlatIntMap)\n";
 }
 
+const fsus::test::Registrar reg_mpsc_in_place{"concurrency", "mpsc_in_place_lifetimes", fsus::test::Tier::Fast, test_mpsc_in_place_lifetimes};
 const fsus::test::Registrar reg_http_queue{"concurrency", "http_worker_queue", fsus::test::Tier::Fast, test_http_worker_queue};
 const fsus::test::Registrar reg_http_races{"concurrency", "http_worker_races", fsus::test::Tier::Fast, test_http_worker_races};
 const fsus::test::Registrar reg_lease_latch{"concurrency", "instance_lease_deadline_latch",
