@@ -130,11 +130,10 @@ private:
         void reset_for_reuse() noexcept {
             request.reset_non_headers_for_reuse();
             if (request.headers.size() > 32) request.headers.resize(16);
-            if (request.body.capacity() > 64 * 1024) std::vector<std::uint8_t>{}.swap(request.body);
             length.reset();
             response.reset();
             shared_body = {};
-            if (inline_owned_body.capacity() > 8192) std::vector<std::uint8_t>{}.swap(inline_owned_body);
+            if (inline_owned_body.capacity() > 8192) inline_owned_body = {};
             else inline_owned_body.clear();
             owned_cost = 0;
             file.reset();
@@ -163,7 +162,7 @@ private:
         std::optional<std::size_t> length;
         Owner response;
         std::span<const std::uint8_t> shared_body{};
-        std::vector<std::uint8_t> inline_owned_body;
+        http::OwnedBody inline_owned_body;
         std::size_t owned_cost = 0;
         std::unique_ptr<FileStream> file;
         std::int64_t send_credit = 65'535;

@@ -826,7 +826,7 @@ bool Connection::respond(std::size_t slot, http::Response&& response, SinkRef si
             stream.shared_body = response.shared_body;
             stream.response = make_zero_alloc_pin(std::move(response.lifetime_guard));
         } else if (response.owned_body.size() <= InlineCopyDataLimit) {
-            // Small owned body: move vector onto Stream and let OutputQueue::copy_slab_ copy on emit (0 make_shared<Response>, 0 owners_ map!).
+            // Small owned body: move storage onto Stream and let OutputQueue::copy_slab_ copy on emit (0 make_shared<Response>, 0 owners_ map!).
             stream.inline_owned_body = std::move(response.owned_body);
         } else {
             response.materialize_lifetime_guard();
@@ -1032,22 +1032,13 @@ bool Connection::accept(const FrameView& frame, SinkRef sink, DispatchRef dispat
     }
     if (payload.size() > MaxRequestBodyCap - buffered_) return stream_error(sink, id, Calm);
     if (!payload.empty()) {
-        if (stream.length && *stream.length <= MaxRequestBodyCap) {
-            // Progressive bounded pre-reservation: blocks spoofed huge Content-Length memory
-            // bombs while cutting allocations for real uploads and preventing overshoot.
-            const std::size_t after = stream.received + payload.size();
-            const std::size_t conn_headroom = stream.received + (MaxRequestBodyCap - buffered_);
-            const std::size_t progressive = std::max<std::size_t>(64 * 1024, after * 4);
-            const std::size_t target_cap = std::min({*stream.length, progressive, conn_headroom});
-            if (stream.request.body.capacity() < target_cap) {
-                stream.request.body.reserve(target_cap);
-            }
-        }
-        stream.request.body.insert(stream.request.body.end(), payload.begin(), payload.end());
+        const std::size_t after = stream.received + payload.size();
+        if (stream.length && after > *stream.length) return stream_error(sink, id, Protocol);
+        const auto headroom = stream.received + (MaxRequestBodyCap - buffered_);
+        stream.request.body.append_data(payload, std::min(headroom, stream.length.value_or(MaxRequestBodyCap)));
         buffered_ += payload.size();
         stream.received += payload.size();
     }
-    if (stream.length && stream.request.body.size() > *stream.length) return stream_error(sink, id, Protocol);
     if (frame.flags & End) return finish(slot, sink, dispatch);
 
     if (stream.recv_window <= target_stream_window_ / 2 && stream.recv_consumed > 0) {

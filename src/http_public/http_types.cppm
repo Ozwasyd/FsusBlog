@@ -13,6 +13,13 @@ inline constexpr std::size_t kMaxHttpHeaderBytes = 32 * 1024;
 inline constexpr std::size_t kMaxHttpBodyBytes = 24 * 1024 * 1024;
 inline constexpr std::size_t BulkExportSendBudgetBytes = 256 * 1024 * 1024;
 
+// Called only after the protocol has checked needed <= limit <= kMaxHttpBodyBytes.
+// Grow at power-of-two boundaries, independent of fragmentation. A declaration
+// can cap a reservation, but cannot request the whole body before data arrives.
+[[nodiscard]] constexpr std::size_t body_reserve_target(std::size_t needed, std::size_t limit) noexcept {
+    return std::min(limit, std::bit_ceil(std::max<std::size_t>(needed, 16 * 1024)));
+}
+
 inline constexpr std::string_view kStaticCspHeader = http2::hpack::StaticCspValue;
 inline constexpr std::string_view kStaticHstsHeader = "max-age=31536000; includeSubDomains";
 
@@ -79,6 +86,59 @@ private:
     std::atomic<std::size_t> used_{0};
 };
 
+// Keep the producer's allocation. Byte encoders build vectors, while rendered
+// text and the HTTP/1 input buffer are strings. Compute views on demand so a
+// move of an inline string never leaves a pointer into its previous owner.
+class OwnedBody {
+    using Bytes = std::vector<std::uint8_t>;
+    std::variant<Bytes, std::string> storage_;
+    static void grow_data(Bytes& data, std::size_t need, std::size_t target);
+    void recycle_large() noexcept;
+
+public:
+    OwnedBody() noexcept = default;
+    OwnedBody(Bytes data) noexcept : storage_(std::move(data)) {}
+    void adopt(std::string&& data) noexcept { storage_.emplace<std::string>(std::move(data)); }
+    template<class It>
+    void assign(It first, It last) {
+        if (auto* v = std::get_if<Bytes>(&storage_)) v->assign(first, last);
+        else storage_ = Bytes(first, last);
+    }
+    // Framed transports only append to a fresh or cleared binary body.
+    void append_data(std::span<const std::uint8_t> part, std::size_t limit) {
+        auto& v = std::get<Bytes>(storage_);
+        const auto need = v.size() + part.size();
+        if (need > v.capacity()) grow_data(v, need, body_reserve_target(need, limit));
+        v.insert(v.end(), part.begin(), part.end());
+    }
+    static void grow_input(std::string& input, std::size_t need, std::size_t target);
+    void recycle_request() noexcept {
+        if (capacity() > 64 * 1024) recycle_large();
+        else clear();
+    }
+    void clear() noexcept {
+        if (auto* v = std::get_if<Bytes>(&storage_)) v->clear();
+        else storage_.emplace<Bytes>();
+    }
+    [[nodiscard]] std::size_t capacity() const noexcept {
+        if (auto* v = std::get_if<Bytes>(&storage_)) return v->capacity();
+        return std::get<std::string>(storage_).capacity() + 1; // Include the terminator in byte budgets.
+    }
+    [[nodiscard]] std::span<const std::uint8_t> bytes() const noexcept {
+        if (auto* v = std::get_if<Bytes>(&storage_)) return *v;
+        return as_bytes(std::get<std::string>(storage_));
+    }
+    [[nodiscard]] const std::uint8_t* data() const noexcept { return bytes().data(); }
+    [[nodiscard]] std::size_t size() const noexcept { return bytes().size(); }
+    [[nodiscard]] bool empty() const noexcept { return bytes().empty(); }
+    [[nodiscard]] auto begin() const noexcept { return bytes().begin(); }
+    [[nodiscard]] auto end() const noexcept { return bytes().end(); }
+    [[nodiscard]] std::uint8_t operator[](std::size_t i) const noexcept { return bytes()[i]; }
+    [[nodiscard]] bool operator==(const OwnedBody& other) const noexcept {
+        return std::ranges::equal(bytes(), other.bytes());
+    }
+};
+
 class Request {
 public:
     Method method = Method::Get;
@@ -101,29 +161,42 @@ public:
     std::vector<std::pair<std::string, std::string>> query_params;
     std::vector<std::pair<std::string, std::string>> cookies;
     std::vector<std::pair<std::string, std::string>> route_params;
-    std::vector<std::uint8_t> body;
+    OwnedBody body;
 
-    // O(1) indexed lookup slots for the 18 hottest HTTP headers (falls back to linear scan if unindexed)
+    // All three transports cap field counts at 96. Two bytes per slot
+    // retain both first-value semantics and exact multiplicity.
     static constexpr std::size_t kFastHdrSlots = 18;
-    std::array<std::int16_t, kFastHdrSlots> fast_hdr_idx_{
-        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+    struct HeaderSlot {
+        std::uint8_t first = 0;
+        std::uint8_t count = 0;
+    };
+    std::array<HeaderSlot, kFastHdrSlots> fast_headers_{};
     bool fast_hdr_indexed_ = false;
     mutable std::int8_t accepts_gzip_cached_ = -1; // -1 = unknown, 0 = no, 1 = yes
 
     void index_header_slot(std::string_view name, std::size_t idx) noexcept;
     void set_fast_header_slot(std::size_t slot, std::size_t idx) noexcept {
-        if (slot < kFastHdrSlots && idx < 32767 && fast_hdr_idx_[slot] < 0) {
-            fast_hdr_idx_[slot] = static_cast<std::int16_t>(idx);
+        if (idx >= 255) { fast_hdr_indexed_ = false; return; }
+        if (slot >= kFastHdrSlots) return;
+        auto& entry = fast_headers_[slot];
+        if (entry.count++ == 0) {
+            entry.first = static_cast<std::uint8_t>(idx);
+            if (slot == 11) accepts_gzip_cached_ = -1;
         }
     }
     void set_accepts_gzip_cached(bool v) noexcept { accepts_gzip_cached_ = v ? 1 : 0; }
     void add_header(std::string&& name, std::string&& value);
     void add_header_sv(std::string_view name, std::string_view value);
-    void mark_headers_indexed() noexcept { fast_hdr_indexed_ = true; }
+    void mark_headers_indexed() noexcept { fast_hdr_indexed_ = headers.size() <= 255; }
 
     [[nodiscard]] std::optional<std::string_view> header(std::string_view name) const noexcept;
     [[nodiscard]] bool accepts_gzip() const noexcept;
-    [[nodiscard]] std::size_t header_count(std::string_view name) const noexcept;
+    struct HeaderMatch {
+        std::string_view first;
+        std::size_t count = 0;
+    };
+    [[nodiscard]] HeaderMatch match_header(std::string_view name) const noexcept;
+    [[nodiscard]] std::size_t header_count(std::string_view name) const noexcept { return match_header(name).count; }
     [[nodiscard]] std::optional<std::string_view> cookie(std::string_view name) const noexcept;
     [[nodiscard]] std::optional<std::string_view> route_param(std::string_view name) const noexcept;
     [[nodiscard]] std::optional<std::int32_t> route_i32(std::string_view name) const;
@@ -156,8 +229,8 @@ public:
         query_params.clear();
         cookies.clear();
         if (!preserve_route_params) route_params.clear();
-        body.clear();
-        fast_hdr_idx_.fill(-1);
+        body.recycle_request();
+        fast_headers_.fill({});
         fast_hdr_indexed_ = false;
         accepts_gzip_cached_ = -1;
     }
@@ -208,12 +281,14 @@ public:
     int status = 200;
 
 private:
-    enum class ContentTypeKind : std::uint8_t { Aeds, Html, JavaScript, Css, Custom };
+    enum class ContentTypeKind : std::uint8_t { Aeds, Html, JavaScript, Css, Plain, Json, Custom };
     static constexpr std::array<std::string_view, static_cast<std::size_t>(ContentTypeKind::Custom)> kFixedContentTypes = {
         wire::Aeds::ContentType,
         "text/html; charset=utf-8",
         "text/javascript; charset=utf-8",
         "text/css; charset=utf-8",
+        "text/plain; charset=utf-8",
+        "application/json; charset=utf-8",
     };
 
     ContentTypeKind content_type_kind_ = ContentTypeKind::Aeds;
@@ -335,7 +410,7 @@ public:
     RcuBorrowPin rcu_pin;
     std::span<const std::uint8_t> shared_body{};
     std::span<const std::uint8_t> precompressed_gzip_body{};
-    std::vector<std::uint8_t> owned_body;
+    OwnedBody owned_body;
     bool allow_dynamic_gzip = false;
     WorkerLane worker_lane = WorkerLane::None;
     bool use_static_security_headers = false;
@@ -396,7 +471,7 @@ public:
     static Response html_shared_pinned(RcuBorrowPin pin, std::span<const std::uint8_t> html_utf8, int status_code = 200);
     static Response html_shared_gz(std::shared_ptr<const void> guard, std::span<const std::uint8_t> html_utf8, std::span<const std::uint8_t> gzip_html, int status_code = 200);
     static Response html_shared_gz_pinned(RcuBorrowPin pin, std::span<const std::uint8_t> html_utf8, std::span<const std::uint8_t> gzip_html, int status_code = 200);
-    static Response bytes_owned(std::vector<std::uint8_t> data, std::string_view media_type, int status_code = 200);
+    static Response bytes_owned(OwnedBody data, std::string_view media_type, int status_code = 200);
 };
 
 class WebSocketConnection {

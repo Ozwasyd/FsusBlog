@@ -164,6 +164,11 @@ public:
     [[nodiscard]] bool stream_can_send_more(std::uint64_t stream_id) const noexcept;
     [[nodiscard]] std::size_t allocated_stream_slots() const noexcept { return stream_slots_.size(); }
     [[nodiscard]] std::size_t read_stream(std::uint64_t stream_id, std::vector<std::uint8_t>& out, std::size_t max_bytes, bool& out_fin);
+    // Borrow the contiguous prefix until the next mutation of this connection.
+    // fin means that the prefix ends at the final offset, not that it was read.
+    struct StreamView { std::span<const std::uint8_t> bytes; bool fin; };
+    [[nodiscard]] StreamView peek_stream(std::uint64_t stream_id) const noexcept;
+    [[nodiscard]] bool consume_stream(std::uint64_t stream_id, std::size_t bytes);
     [[nodiscard]] std::size_t stream_readable_bytes(std::uint64_t stream_id) const noexcept;
     [[nodiscard]] bool stream_is_fin(std::uint64_t stream_id) const noexcept;
     void reset_stream(std::uint64_t stream_id, std::uint64_t app_error_code);
@@ -207,14 +212,17 @@ private:
         std::size_t length = 0;
     };
 
+    enum class StreamFrame : std::uint8_t { Data, Credit, Stop, Reset };
+
     struct SentStreamChunk {
         std::uint64_t stream_id = 0;
         std::uint64_t offset = 0;
-        std::size_t length = 0;
+        std::uint32_t slot = 0;
+        std::uint16_t length = 0;
         bool fin = false;
-        // MAX_STREAM_DATA stores the advertised limit in offset. It neither
-        // pins the stream slot nor participates in STREAM byte accounting.
-        bool credit_only = false;
+        // Credit and Stop carry a limit or error code in offset. They do
+        // not pin the stream slot or participate in STREAM byte accounting.
+        StreamFrame kind = StreamFrame::Data;
     };
 
     template <typename T, std::size_t InlineCap>
@@ -310,7 +318,7 @@ private:
         template <typename Fn>
         void for_each_tx_chunk(Fn&& fn) const {
             stream_chunks.for_each([&](const SentStreamChunk& sc) {
-                if (!sc.credit_only) fn(sc);
+                if (sc.kind == StreamFrame::Data || sc.kind == StreamFrame::Reset) fn(sc);
             });
         }
     };
@@ -350,6 +358,15 @@ private:
             slots = std::move(next);
             head = 0;
             span = live_count;
+        }
+
+        void reuse_stream_storage(SentPacket& pkt) {
+            // at(span) is the next insertion slot. Its previous packet has
+            // retired, even if other packet numbers are still outstanding.
+            if (span == slots.size()) return;
+            auto& spare = at(span).stream_chunks.overflow;
+            spare.clear();
+            pkt.stream_chunks.overflow.swap(spare);
         }
 
         void push_back(SentPacket&& pkt) {
@@ -430,9 +447,13 @@ private:
 
     struct StreamState {
         std::uint64_t id = 0;
+        std::size_t event_pos = 0;
         // Receive side
-        std::map<std::uint64_t, std::vector<std::uint8_t>> rx_reasm;
-        ByteQueue rx_ready;
+        // rx_store starts at rx_consumed. Only the prefix ending at rx_next_off
+        // may be read. Sorted, disjoint [start,end) ranges cover data above gaps.
+        struct RxRange { std::uint64_t start, end; };
+        std::vector<RxRange> rx_ranges;
+        ByteQueue rx_store;
         std::uint64_t rx_next_off = 0;
         std::uint64_t rx_highest_off = 0;
         std::uint64_t rx_consumed = 0;
@@ -440,9 +461,14 @@ private:
         std::optional<std::uint64_t> rx_fin_offset;
         bool rx_fin_seen = false;
         bool rx_reset = false;
+        bool rx_stopped = false;
         bool rx_max_data_dirty = false;
         bool stop_sending_queued = false;
         std::uint64_t stop_sending_error = 0;
+
+        [[nodiscard]] std::size_t readable() const noexcept {
+            return static_cast<std::size_t>(rx_next_off - rx_consumed);
+        }
 
         // Send side
         ByteQueue tx_buf; // Holds unacknowledged bytes from tx_ack_base_off onward
@@ -456,6 +482,7 @@ private:
         bool tx_fin_retransmit = false;
         bool tx_reset_queued = false;
         bool tx_reset_sent = false;
+        bool tx_terminal_acked = false;
         std::uint64_t tx_reset_error = 0;
         std::uint32_t in_flight_chunks = 0;
         bool peer_stopped_sending = false;
@@ -463,11 +490,16 @@ private:
         std::size_t rr_pos = std::numeric_limits<std::size_t>::max();
         std::size_t tx_ready_pos = std::numeric_limits<std::size_t>::max();
 
+        void discard_rx_storage() noexcept {
+            if (rx_ranges.capacity() > 128) std::vector<RxRange>{}.swap(rx_ranges);
+            rx_ranges.clear();
+            if (rx_store.buf.capacity() > 32 * 1024) std::vector<std::uint8_t>{}.swap(rx_store.buf);
+            rx_store.clear();
+        }
+
         void reset_for_reuse() noexcept {
             id = 0;
-            rx_reasm.clear();
-            if (rx_ready.buf.capacity() > 32 * 1024) std::vector<std::uint8_t>{}.swap(rx_ready.buf);
-            rx_ready.clear();
+            discard_rx_storage();
             rx_next_off = 0;
             rx_highest_off = 0;
             rx_consumed = 0;
@@ -475,6 +507,7 @@ private:
             rx_fin_offset.reset();
             rx_fin_seen = false;
             rx_reset = false;
+            rx_stopped = false;
             rx_max_data_dirty = false;
             stop_sending_queued = false;
             stop_sending_error = 0;
@@ -490,6 +523,7 @@ private:
             tx_fin_retransmit = false;
             tx_reset_queued = false;
             tx_reset_sent = false;
+            tx_terminal_acked = false;
             tx_reset_error = 0;
             in_flight_chunks = 0;
             peer_stopped_sending = false;
@@ -604,6 +638,7 @@ private:
     std::vector<std::size_t> tx_ready_slots_;
     std::size_t stream_rr_cursor_ = 0;
     std::vector<QuicStreamEvent> pending_events_;
+    bool prune_read_events_ = false;
 
     // Connection-level flow control & stream limits
     std::uint64_t conn_rx_highest_ = 0;
@@ -708,8 +743,20 @@ private:
     [[nodiscard]] std::size_t find_stream_slot(std::uint64_t stream_id) const noexcept;
     [[nodiscard]] StreamState* find_stream(std::uint64_t stream_id) noexcept;
     [[nodiscard]] const StreamState* find_stream(std::uint64_t stream_id) const noexcept;
+    [[nodiscard]] StreamState* find_stream(const SentStreamChunk& chunk) noexcept {
+        // ACKs normally point to pinned slots. Credit and STOP_SENDING
+        // references may outlive a stream, so always verify the full ID.
+        if (chunk.slot < stream_slot_ids_.size() && stream_slot_ids_[chunk.slot] == chunk.stream_id)
+            return &stream_slots_[chunk.slot];
+        return find_stream(chunk.stream_id);
+    }
     [[nodiscard]] StreamState& open_stream_slot(std::uint64_t stream_id);
     [[nodiscard]] StreamState* get_or_open_peer_stream(std::uint64_t stream_id);
+    [[nodiscard]] bool account_receive_extent(StreamState& st, std::uint64_t end, std::uint64_t frame_type);
+    void consume_connection_credit(std::uint64_t bytes) noexcept;
+    void retire_unread(StreamState& st) noexcept;
+    bool finish_stream_read(StreamState& st, std::size_t bytes);
+    [[nodiscard]] bool insert_stream_fragment(StreamState& st, std::uint64_t off, std::span<const std::uint8_t> data);
     void mark_stream_tx_ready(StreamState& st) noexcept;
     void unmark_stream_tx_ready(StreamState& st) noexcept;
     void record_stream_tx_ack(StreamState& st, std::uint64_t offset, std::size_t length) noexcept;
@@ -721,7 +768,7 @@ private:
     [[nodiscard]] bool is_bidi_stream(std::uint64_t stream_id) const noexcept { return (stream_id & 2ULL) == 0; }
     [[nodiscard]] std::int64_t effective_idle_timeout_ns() const noexcept;
     [[nodiscard]] bool can_send_more_bytes(std::size_t bytes) const noexcept;
-    void mark_stream_event(std::uint64_t id, bool readable, bool fin, bool reset = false, bool stop_sending = false, std::uint64_t err = 0);
+    void mark_stream_event(StreamState& st, bool readable, bool fin, bool reset = false, bool stop_sending = false, std::uint64_t err = 0);
     void set_transport_error(std::uint64_t code, std::uint64_t frame_type = 0, std::string_view reason = {});
 };
 

@@ -9,6 +9,7 @@ module fsus.http.types;
 import std;
 import fsus.types;
 import fsus.sys;
+import fsus.secure_mem;
 import fsus.aeds;
 import fsus.http2.hpack;
 
@@ -297,13 +298,52 @@ namespace {
 
 } // namespace
 
-void Request::index_header_slot(std::string_view name, std::size_t idx) noexcept {
-    if (idx >= 32767) return;
-    const int slot = classify_fast_header(name);
-    if (slot >= 0 && fast_hdr_idx_[static_cast<std::size_t>(slot)] < 0) {
-        fast_hdr_idx_[static_cast<std::size_t>(slot)] = static_cast<std::int16_t>(idx);
-        if (slot == 11) accepts_gzip_cached_ = -1;
+namespace {
+
+// At most one large allocation per receiving thread, never per connection or
+// stream. It may replace a reservation only at the same geometric boundary.
+thread_local std::variant<std::vector<std::uint8_t>, std::string> spare_upload;
+
+template<class Storage>
+void grow_upload(Storage& current, std::size_t need, std::size_t target) {
+    if (target > 64 * 1024) {
+        auto* spare = std::get_if<Storage>(&spare_upload);
+        // String capacities include implementation-specific allocation rounding.
+        // Framed uploads must stay within the exact connection budget.
+        constexpr std::size_t rounding = std::is_same_v<Storage, std::string> ? 63 : 0;
+        if (spare && spare->capacity() >= need && spare->capacity() <= target + rounding) {
+            spare->assign(current.begin(), current.end());
+            current = std::move(*spare);
+            return;
+        }
     }
+    current.reserve(target);
+}
+
+} // namespace
+
+void OwnedBody::grow_data(Bytes& data, std::size_t need, std::size_t target) {
+    grow_upload(data, need, target);
+}
+
+void OwnedBody::grow_input(std::string& input, std::size_t need, std::size_t target) {
+    grow_upload(input, need, target);
+}
+
+void OwnedBody::recycle_large() noexcept {
+    if (size() >= 128 * 1024 && capacity() <= 2 * 1024 * 1024 + 64) {
+        std::visit([](auto& data) {
+            sec::secure_zero(data.data(), data.size());
+            data.clear();
+        }, storage_);
+        spare_upload = std::move(storage_);
+    }
+    storage_.emplace<Bytes>();
+}
+
+void Request::index_header_slot(std::string_view name, std::size_t idx) noexcept {
+    const int slot = classify_fast_header(name);
+    if (slot >= 0) set_fast_header_slot(static_cast<std::size_t>(slot), idx);
 }
 
 void Request::add_header(std::string&& name, std::string&& value) {
@@ -322,10 +362,8 @@ std::optional<std::string_view> Request::header(std::string_view name) const noe
     if (fast_hdr_indexed_) [[likely]] {
         const int slot = classify_fast_header(name);
         if (slot >= 0) {
-            const std::int16_t idx = fast_hdr_idx_[static_cast<std::size_t>(slot)];
-            if (idx >= 0 && static_cast<std::size_t>(idx) < headers.size()) {
-                return headers[static_cast<std::size_t>(idx)].value;
-            }
+            const auto entry = fast_headers_[static_cast<std::size_t>(slot)];
+            if (entry.count && entry.first < headers.size()) return headers[entry.first].value;
             return std::nullopt;
         }
     }
@@ -341,12 +379,12 @@ bool Request::accepts_gzip() const noexcept {
     }
     std::string_view sv;
     if (fast_hdr_indexed_) [[likely]] {
-        const std::int16_t idx = fast_hdr_idx_[11];
-        if (idx < 0 || static_cast<std::size_t>(idx) >= headers.size()) {
+        const auto entry = fast_headers_[11];
+        if (!entry.count || entry.first >= headers.size()) {
             accepts_gzip_cached_ = 0;
             return false;
         }
-        sv = headers[static_cast<std::size_t>(idx)].value;
+        sv = headers[entry.first].value;
     } else {
         auto ae = header("Accept-Encoding");
         if (!ae) {
@@ -389,12 +427,19 @@ bool Request::accepts_gzip() const noexcept {
     return false;
 }
 
-std::size_t Request::header_count(std::string_view name) const noexcept {
-    std::size_t n = 0;
-    for (const auto& h : headers) {
-        if (ascii_iequals(h.name, name)) ++n;
+Request::HeaderMatch Request::match_header(std::string_view name) const noexcept {
+    if (fast_hdr_indexed_) [[likely]] {
+        if (const int slot = classify_fast_header(name); slot >= 0) {
+            const auto entry = fast_headers_[static_cast<std::size_t>(slot)];
+            if (entry.count && entry.first < headers.size()) return {headers[entry.first].value, entry.count};
+            return {};
+        }
     }
-    return n;
+    HeaderMatch match;
+    for (const auto& h : headers) {
+        if (ascii_iequals(h.name, name) && match.count++ == 0) match.first = h.value;
+    }
+    return match;
 }
 
 std::optional<std::string_view> Request::cookie(std::string_view name) const noexcept {
@@ -830,8 +875,7 @@ Response Response::text(std::string body_text, int status_code, std::string_view
     Response r;
     r.status = status_code;
     r.set_content_type(media_type);
-    r.owned_body.assign(reinterpret_cast<const std::uint8_t*>(body_text.data()),
-                        reinterpret_cast<const std::uint8_t*>(body_text.data()) + body_text.size());
+    r.owned_body.adopt(std::move(body_text));
     return r;
 }
 
@@ -881,7 +925,7 @@ Response Response::html_shared_gz_pinned(
     return r;
 }
 
-Response Response::bytes_owned(std::vector<std::uint8_t> data, std::string_view media_type, int status_code) {
+Response Response::bytes_owned(OwnedBody data, std::string_view media_type, int status_code) {
     Response r;
     r.status = status_code;
     r.set_content_type(media_type);

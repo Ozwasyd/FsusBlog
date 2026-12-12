@@ -353,6 +353,29 @@ void test_http2_request_and_response_fields() {
               "A longer search generation rejected by the byte cap leaves an exact-fit value writable");
     }
 
+    {
+        for (std::size_t n : {0, 1, 22, 23, 24, 4096, 65537}) {
+            std::string source(n, '\0');
+            for (std::size_t i = 0; i < n; ++i) source[i] = static_cast<char>(i * 149);
+            const auto expected = source;
+            const auto allocation = reinterpret_cast<const std::uint8_t*>(source.data());
+            auto original = http::Response::text(std::move(source));
+            auto copy = original;
+            http::Response moved = std::move(original);
+            original = http::Response::aeds_owned({1, 2});
+            require(std::ranges::equal(moved.owned_body, as_bytes(expected)) &&
+                    moved.owned_body == copy.owned_body && moved.content_type() == "text/plain; charset=utf-8",
+                    "Moved string-backed responses own every byte including embedded NULs");
+            if (n >= 4096) {
+                require(moved.owned_body.data() == allocation && moved.owned_body.capacity() >= n &&
+                        copy.owned_body.data() != allocation, "A long response moves its allocation, copies stay independent");
+            }
+            moved.owned_body.clear();
+            check(moved.owned_body.empty() && std::ranges::equal(copy.owned_body, as_bytes(expected)),
+                  "Clearing moved storage cannot invalidate an explicit copy");
+        }
+    }
+
     http::Request req;
     std::optional<std::size_t> length;
     auto ordinary = [] {
@@ -375,6 +398,19 @@ void test_http2_request_and_response_fields() {
     auto response = srv.dispatch_through_pipeline(req);
     check(response.status == 200 && std::ranges::equal(response.owned_body, as_bytes("yes")),
           "HTTP/2 HEAD reaches the existing GET fallback route");
+
+    for (const bool secure : {false, true}) {
+        fields = ordinary();
+        fields[1].value = secure ? "https" : "http";
+        fields.push_back({"origin", "https://localhost"});
+        fields.push_back({"origin", "https://localhost"});
+        fields.push_back({"sec-fetch-site", "same-origin"});
+        const auto status = secure ? http::prepare_h3_request(fields, true, req, length)
+                                   : http::prepare_h2c_request(fields, true, req, length);
+        check(status == Status::Ok && req.header_count("Origin") == 2 && req.header_count("Cookie") == 1 &&
+              req.header_count("Sec-Fetch-Site") == 1,
+              "Multiplexed requests preserve duplicate origin fields and count coalesced cookies once");
+    }
 
     fields = ordinary();
     fields[0].value = "POST";
@@ -723,7 +759,7 @@ void test_http2_protocol_hardening() {
         out.clear();
         std::vector<std::uint8_t> received_body;
         const Connection::Dispatch disp = [&](std::uint32_t, http::Request& r) {
-            received_body = r.body;
+            received_body.assign(r.body.begin(), r.body.end());
             return http::Response::text("ok");
         };
         check(conn.begin(sink) && conn.accept({{}, 0, 4, 0}, sink, disp), "Begin receive flow-control fixture");
@@ -777,6 +813,62 @@ void test_http2_protocol_hardening() {
         std::array<std::uint8_t, 4> bad_prio{};
         check(!fc.accept({bad_prio, 1, 2, 0}, sink, disp) && out.back().type == 7 && last_error_code() == 6,
               "Malformed PRIORITY frame triggers connection FRAME_SIZE_ERROR");
+    }
+
+    {
+        constexpr std::size_t large = 256 * 1024;
+        http::OwnedBody binary(std::vector<std::uint8_t>(large, 0x51));
+        const auto allocation = binary.data();
+        binary.recycle_request();
+        const std::vector<std::uint8_t> replacement(large, 0x27);
+        binary.append_data(std::span(replacement).first(1), large);
+        require(binary.capacity() <= 16384 && binary.data() != allocation,
+                "An early byte does not capture a large spare allocation");
+        binary.append_data(std::span(replacement).subspan(1), large);
+        check(binary.data() == allocation && std::ranges::equal(binary, replacement),
+              "Framed upload takes the cleared spare only when its reservation reaches the same size");
+        std::string text(large, 'Z');
+        const auto* original = text.data();
+        http::OwnedBody owned;
+        owned.adopt(std::move(text));
+        owned.recycle_request();
+        std::string prefix("prefix");
+        http::OwnedBody::grow_input(prefix, large, large);
+        check(prefix.data() == original && prefix == "prefix",
+              "Reused HTTP/1 storage publishes only the current upload prefix");
+
+        constexpr auto cap = http::kMaxHttpBodyBytes;
+        std::size_t previous = 0;
+        unsigned changes = 0;
+        for (std::size_t n = 1; n < cap; n += 257) {
+            const auto target = http::body_reserve_target(n, cap);
+            require(target >= n && target <= std::min(cap, std::max<std::size_t>(16384, 2 * n)),
+                    "Body reservations track received bytes within a factor of two after the initial window");
+            if (target != previous) ++changes;
+            previous = target;
+        }
+        check(changes <= 12 && http::body_reserve_target(262145, cap) == 524288 &&
+              http::body_reserve_target(20000, 21345) == 21345,
+              "Body growth is logarithmic and respects declared and connection limits");
+
+        Connection conn;
+        out.clear();
+        unsigned calls = 0;
+        const auto dispatch = [&](std::uint32_t, http::Request& r) -> std::optional<http::Response> {
+            ++calls;
+            require(r.body.size() == 3 && r.body[0] == 1 && r.body[1] == 2 && r.body[2] == 3,
+                    "A recycled stream has only its own body");
+            return http::Response::text("", 204);
+        };
+        const auto post = from_hex("8386844101780f0d0133").value();
+        const std::array<std::uint8_t, 3> data{1,2,3};
+        require(conn.begin(sink) && conn.accept({{}, 0, 4, 0}, sink, dispatch) &&
+                conn.accept({post, 1, 1, 4}, sink, dispatch) &&
+                conn.accept({data, 1, 0, 0}, sink, dispatch), "Fill declared request length");
+        check(conn.accept({data, 1, 0, 1}, sink, dispatch) && out.back().type == 3 && last_error_code() == 1 &&
+              calls == 0 && conn.accept({post, 3, 1, 4}, sink, dispatch) &&
+              conn.accept({data, 3, 0, 1}, sink, dispatch) && calls == 1,
+              "Reject excess DATA before appending and restore stream accounting");
     }
 
     // 3. Oversized Content-Length -> HTTP 413 + RST_STREAM(NO_ERROR)

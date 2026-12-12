@@ -2119,63 +2119,101 @@ std::ptrdiff_t udp_sendto_nonblocking(
     }
 }
 
+struct detail::UdpReceiveState {
+    static constexpr std::size_t MaxBatch = 64;
+    std::size_t count;
+    iovec iovs[MaxBatch];
+#if defined(__linux__) && defined(MSG_WAITFORONE)
+    mmsghdr msgs[MaxBatch];
+    sockaddr_storage addrs[MaxBatch];
+#endif
+
+    UdpReceiveState(std::span<std::uint8_t* const> bufs, std::size_t capacity) noexcept
+        : count(capacity ? std::min(bufs.size(), MaxBatch) : 0) {
+        for (std::size_t i = 0; i < count; ++i) {
+            iovs[i] = {bufs[i], capacity};
+#if defined(__linux__) && defined(MSG_WAITFORONE)
+            auto& header = msgs[i].msg_hdr;
+            header.msg_name = &addrs[i];
+            header.msg_namelen = sizeof(sockaddr_storage);
+            header.msg_iov = &iovs[i];
+            header.msg_iovlen = 1;
+            header.msg_control = nullptr;
+            header.msg_controllen = 0;
+            header.msg_flags = 0;
+            msgs[i].msg_len = 0;
+#endif
+        }
+    }
+
+    std::size_t receive(int fd, std::span<UdpPacketMeta> meta, bool& would_block) noexcept {
+        would_block = false;
+        const auto limit = std::min(count, meta.size());
+        if (!limit) return 0;
+#if defined(__linux__) && defined(MSG_WAITFORONE)
+        int rc;
+        do {
+            rc = ::recvmmsg(fd, msgs, static_cast<unsigned int>(limit), MSG_DONTWAIT, nullptr);
+        } while (rc < 0 && errno == EINTR);
+        if (rc < 0) {
+            would_block = errno == EAGAIN || errno == EWOULDBLOCK;
+            return 0;
+        }
+        for (std::size_t i = 0; i < static_cast<std::size_t>(rc); ++i) {
+            auto& header = msgs[i].msg_hdr;
+            sockaddr_to_udp_endpoint(addrs[i], meta[i].peer);
+            meta[i].truncated = (header.msg_flags & MSG_TRUNC) != 0;
+            meta[i].size = meta[i].truncated ? 0 : msgs[i].msg_len;
+            // The kernel writes the actual source address length. Restore
+            // full capacity even when the previous datagram was IPv4.
+            header.msg_namelen = sizeof(sockaddr_storage);
+            header.msg_flags = 0;
+        }
+        return static_cast<std::size_t>(rc);
+#else
+        std::size_t received = 0;
+        for (; received < limit; ++received) {
+            sockaddr_storage addr;
+            msghdr msg{};
+            msg.msg_name = &addr;
+            msg.msg_namelen = sizeof(addr);
+            msg.msg_iov = &iovs[received];
+            msg.msg_iovlen = 1;
+            ssize_t size;
+            do {
+                size = ::recvmsg(fd, &msg, MSG_DONTWAIT);
+            } while (size < 0 && errno == EINTR);
+            if (size < 0) {
+                would_block = !received && (errno == EAGAIN || errno == EWOULDBLOCK);
+                break;
+            }
+            auto& packet = meta[received];
+            sockaddr_to_udp_endpoint(addr, packet.peer);
+            packet.truncated = (msg.msg_flags & MSG_TRUNC) != 0;
+            packet.size = packet.truncated ? 0 : static_cast<std::size_t>(size);
+        }
+        return received;
+#endif
+    }
+};
+
+UdpReceiveBatch::UdpReceiveBatch(std::span<std::uint8_t* const> bufs, std::size_t buf_cap)
+    : state_(std::make_unique<detail::UdpReceiveState>(bufs, buf_cap)) {}
+
+UdpReceiveBatch::~UdpReceiveBatch() = default;
+
+std::size_t UdpReceiveBatch::receive(int fd, std::span<UdpPacketMeta> meta, bool& would_block) noexcept {
+    return state_->receive(fd, meta, would_block);
+}
+
 std::size_t udp_recv_batch(
     int fd,
     std::span<std::uint8_t*> bufs,
     std::size_t buf_cap,
     std::span<UdpPacketMeta> out_meta,
     bool& would_block) noexcept {
-    would_block = false;
-    const std::size_t max_n = std::min({bufs.size(), out_meta.size(), std::size_t{64}});
-    if (max_n == 0 || buf_cap == 0) return 0;
-#if defined(__linux__) && defined(MSG_WAITFORONE)
-    // Avoid ~13 KiB stack zero-initialization; populate only [0, max_n) descriptors directly.
-    struct mmsghdr msgs[64];
-    struct iovec iovs[64];
-    struct sockaddr_storage addrs[64];
-    for (std::size_t i = 0; i < max_n; ++i) {
-        iovs[i].iov_base = bufs[i];
-        iovs[i].iov_len = buf_cap;
-        msgs[i].msg_hdr.msg_name = &addrs[i];
-        msgs[i].msg_hdr.msg_namelen = sizeof(struct sockaddr_storage);
-        msgs[i].msg_hdr.msg_iov = &iovs[i];
-        msgs[i].msg_hdr.msg_iovlen = 1;
-        msgs[i].msg_hdr.msg_control = nullptr;
-        msgs[i].msg_hdr.msg_controllen = 0;
-        msgs[i].msg_hdr.msg_flags = 0;
-        msgs[i].msg_len = 0;
-    }
-    int rc = 0;
-    while (true) {
-        rc = ::recvmmsg(fd, msgs, static_cast<unsigned int>(max_n), MSG_DONTWAIT, nullptr);
-        if (rc >= 0) break;
-        if (errno == EINTR) continue;
-        if (errno == EAGAIN || errno == EWOULDBLOCK) {
-            would_block = true;
-            return 0;
-        }
-        return 0;
-    }
-    for (int i = 0; i < rc; ++i) {
-        sockaddr_to_udp_endpoint(addrs[static_cast<std::size_t>(i)], out_meta[static_cast<std::size_t>(i)].peer);
-        out_meta[static_cast<std::size_t>(i)].size = static_cast<std::size_t>(msgs[static_cast<std::size_t>(i)].msg_len);
-    }
-    return static_cast<std::size_t>(rc);
-#else
-    std::size_t count = 0;
-    for (std::size_t i = 0; i < max_n; ++i) {
-        bool wb = false;
-        const auto n = udp_recvfrom_nonblocking(fd, std::span<std::uint8_t>(bufs[i], buf_cap), out_meta[i].peer, wb);
-        if (n < 0) break;
-        if (wb) {
-            would_block = (count == 0);
-            break;
-        }
-        out_meta[i].size = static_cast<std::size_t>(n);
-        ++count;
-    }
-    return count;
-#endif
+    return detail::UdpReceiveState(bufs.first(std::min(bufs.size(), out_meta.size())), buf_cap)
+        .receive(fd, out_meta, would_block);
 }
 
 std::size_t udp_send_batch(

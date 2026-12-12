@@ -29,6 +29,84 @@ using fsus::test::http_loopback_request;
 
 namespace {
 
+void test_http1_pipeline_boundaries() {
+    const std::array<std::string_view, 1> names{"localhost"};
+    auto id = std::make_shared<crypto::TlsIdentity>(
+        tls::generate_self_signed_mldsa65_identity("localhost", names, {}));
+    auto body = [](int i) {
+        return std::to_string(i) + std::string(i == 79 ? 4096 : 3072, static_cast<char>(i % 251));
+    };
+    http::Router router;
+    const auto reply = [&](const http::Request& req) {
+        const auto i = req.route_i32("id").value_or(-1);
+        if (i == 65 && req.on_reactor_thread) return http::Response::defer_to_work_pool();
+        return http::Response::text(body(i));
+    };
+    router.add(http::Method::Get, "/p/{id:int}", reply,
+               {.rate_policy = http::RatePolicy::None, .nonblocking_fast_path = true});
+    router.add(http::Method::Get, "/w/{id:int}", reply, {.rate_policy = http::RatePolicy::None});
+    for (const bool encrypted : {false, true}) {
+        http::RequestPipelineConfig cfg;
+        cfg.enable_tcp_tls = encrypted;
+        cfg.tls_identity = id;
+        cfg.tls_pq_only = true;
+        cfg.work_threads = 2;
+        http::HttpServer server(router, std::move(cfg));
+        server.bind_and_start("127.0.0.1", 0, 1);
+        auto exchange = [&](std::string_view request) {
+            std::string result;
+            if (encrypted) {
+                test::LoopbackTlsClient client(server.bound_port(), id->cert_chain_der.front(), "http/1.1");
+                client.send(as_bytes(request));
+                while (client.receive_some()) require(client.plain.size() < 8 * 1024 * 1024, "Bound TLS pipeline");
+                result.assign(client.plain.begin(), client.plain.end());
+            } else {
+                auto client = sys::BlockingSocket::connect_tcp("127.0.0.1", server.bound_port(), 5000);
+                client.write_all(as_bytes(request));
+                std::array<std::uint8_t, 65536> buffer;
+                while (const auto n = client.read_some(buffer)) {
+                    result.append(reinterpret_cast<const char*>(buffer.data()), n);
+                    require(result.size() < 8 * 1024 * 1024, "Bound cleartext pipeline");
+                }
+            }
+            return result;
+        };
+        // Responses exceed typical send queues. Exercise partial batches, the
+        // per-turn limit, HEAD, worker and deferred barriers and a large reply.
+        constexpr int count = 1537;
+        std::string requests;
+        for (int i = 0; i < count; ++i) {
+            requests += std::format("{} /{}/{} HTTP/1.1\r\nHost: x\r\n{}\r\n",
+                i == 18 ? "HEAD" : "GET", i == 89 ? "w" : "p", i, i == count - 1 ? "Connection: close\r\n" : "");
+        }
+        const auto result = exchange(requests);
+        std::string_view remaining(result);
+        auto consume = [&](int i) {
+            const auto split = remaining.find("\r\n\r\n");
+            const auto expected = body(i);
+            require(remaining.starts_with("HTTP/1.1 200 ") && split != remaining.npos &&
+                    remaining.substr(0, split + 2).contains(std::format("\r\nContent-Length: {}\r\n", expected.size())) &&
+                    remaining.substr(0, split).contains("Content-Security-Policy: "),
+                    "Each pipelined reply retains its status, framing and security headers");
+            remaining.remove_prefix(split + 4);
+            if (i == 18) return;
+            require(remaining.starts_with(expected), "Pipeline preserves binary data and order across backpressure");
+            remaining.remove_prefix(expected.size());
+        };
+        for (int i = 0; i < count; ++i) consume(i);
+        require(remaining.empty(), "Closing pipeline has no duplicate suffix");
+
+        const auto malformed = exchange("GET /p/3 HTTP/1.1\r\nHost: x\r\n\r\n"
+                                        "GET /p/4 HTTP/1.1\r\nHost: x\r\nHost: y\r\n\r\n"
+                                        "GET /p/5 HTTP/1.1\r\nHost: x\r\n\r\n");
+        remaining = malformed;
+        consume(3);
+        require(remaining.starts_with("HTTP/1.1 400 ") && !remaining.contains("HTTP/1.1 200 "),
+                "A framing rejection follows accepted responses and stops dispatch");
+        server.stop();
+    }
+}
+
 void test_http1_tls_file_pipeline() {
     const std::array<std::string_view, 1> names{"localhost"};
     auto id = std::make_shared<crypto::TlsIdentity>(
@@ -315,6 +393,47 @@ void test_http1_fragmented_body_pipeline() {
               "HTTP/1.1 target fast path retains decoded UTF-8, dotted paths and queries");
     }
     server.stop();
+
+    const std::array<std::string_view, 1> names{"localhost"};
+    auto id = std::make_shared<crypto::TlsIdentity>(
+        tls::generate_self_signed_mldsa65_identity("localhost", names, {}));
+    http::RequestPipelineConfig cfg;
+    cfg.enable_tcp_tls = true;
+    cfg.tls_pq_only = true;
+    cfg.tls_identity = id;
+    cfg.work_threads = 2;
+    http::HttpServer secure(router, std::move(cfg));
+    secure.bind_and_start("127.0.0.1", 0, 1);
+    auto exchange = [&](std::size_t n, std::string_view extra, std::string_view status) {
+        test::LoopbackTlsClient client(secure.bound_port(), id->cert_chain_der.front(), "http/1.1");
+        const auto header = std::format("POST /frag?a=A+B HTTP/1.1\r\nHost: localhost\r\nCookie: session=test\r\n"
+                                        "{}Content-Length: {}\r\n\r\n", extra, n);
+        std::string body(n, '\0');
+        for (std::size_t i = 0; i < n; ++i) body[i] = static_cast<char>(i * 53 + i / 586);
+        // Put the final body byte and a following request in one TLS record.
+        client.send(as_bytes(header));
+        client.send(as_bytes(std::string_view(body).substr(0, n - 1)));
+        client.send(as_bytes(body.substr(n - 1) + "GET /after HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"));
+        while (client.receive_some()) require(client.plain.size() < n + 8192, "Bound upload echo");
+        const std::string_view result(reinterpret_cast<const char*>(client.plain.data()), client.plain.size());
+        const auto sep = result.find("\r\n\r\n");
+        require(result.starts_with(status) && sep != result.npos, "Fragmented mutations retain admission checks");
+        if (status == "HTTP/1.1 200 ") {
+            const auto content = result.substr(sep + 4);
+            require(content.starts_with(body) && content.substr(n).starts_with("HTTP/1.1 200 "),
+                    "Transferred upload excludes all pipeline bytes and retains the last body byte");
+        }
+        require(result.ends_with("\r\n\r\nnext"), "The next request survives a fragmented TLS upload");
+    };
+    for (const auto n : {16383, 16384, 16385, 65535, 65536, 65537, 2 * 1024 * 1024})
+        exchange(n, "Origin: https://localhost\r\n", "HTTP/1.1 200 ");
+    exchange(65537, "Early-Data: 1\r\n", "HTTP/1.1 425 ");
+    exchange(65537, "Origin: https://other.example\r\n", "HTTP/1.1 403 ");
+    exchange(65537, "Early-Data: unknown\r\n", "HTTP/1.1 425 ");
+    exchange(65537, "Early-Data: 0\r\nearly-data: 1\r\n", "HTTP/1.1 425 ");
+    exchange(65537, "Origin: https://localhost\r\norigin: https://localhost\r\n", "HTTP/1.1 403 ");
+    exchange(65537, "Sec-Fetch-Site: same-origin\r\nsec-fetch-site: cross-site\r\n", "HTTP/1.1 403 ");
+    secure.stop();
 }
 
 void test_websocket_trusted_loopback_proxy() {
@@ -1632,6 +1751,7 @@ void test_phase43_static_dist_cache_and_fallback() {
 
 // Opt-in topology probe, not an absolute latency gate or a production load test.
 
+const fsus::test::Registrar reg_h1_pipeline{"http1", "pipeline_boundaries", fsus::test::Tier::Fast, test_http1_pipeline_boundaries};
 const fsus::test::Registrar reg_h1_backpressure{"http1", "tls_backpressure", fsus::test::Tier::Fast, test_http1_tls_backpressure};
 const fsus::test::Registrar reg_h1_revoked{"http1", "sendfile_revocation", fsus::test::Tier::Fast, test_http1_sendfile_revocation};
 const fsus::test::Registrar reg_h1_deferred{"http1", "deferred_lifecycle", fsus::test::Tier::Fast, test_http1_deferred_lifecycle};

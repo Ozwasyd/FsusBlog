@@ -234,6 +234,27 @@ void test_quic_tls_crypto_and_udp_primitives() {
               meta[0].peer.is_loopback && meta[0].peer.port != 0,
               "UDP batch recv receives both datagrams bit-exact with loopback peer address");
 
+        sys::UdpReceiveBatch receiver(ptrs, batch_bufs[0].size());
+        const auto port_from = meta[0].peer.port;
+        const auto receive_one = [&] {
+            for (int retry = 0; retry < 20; ++retry) {
+                if (receiver.receive(srv_fd, std::span(meta).first(1), wb) == 1) return true;
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            return false;
+        };
+        std::array<std::uint8_t, 65> large{};
+        require(sys::udp_sendto_nonblocking(cli_fd, large, *dst, wb) == 65 &&
+                sys::udp_sendto_nonblocking(cli_fd, msg2, *dst, wb) == static_cast<std::ptrdiff_t>(msg2.size()),
+                "Send an oversized datagram before a valid one");
+        check(receive_one() && !wb && meta[0].truncated && meta[0].size == 0,
+              "A truncated UDP datagram never exposes a parseable prefix");
+        check(receive_one() && !wb && !meta[0].truncated && meta[0].size == msg2.size() &&
+              meta[0].peer.is_loopback && meta[0].peer.port == port_from &&
+              std::ranges::equal(std::span(batch_bufs[0]).first(meta[0].size), msg2),
+              "Reusing the slot restores the address, length and flags");
+        check(receiver.receive(srv_fd, meta, wb) == 0 && wb, "An empty prepared batch reports would-block");
+
         sys::close_fd(cli_fd);
         sys::close_fd(srv_fd);
     }
@@ -306,11 +327,11 @@ void test_quic_wire_and_packet_crypto() {
         ParsedFrame f{};
         check(parse_frame(std::span(buf).first(len), pos, f) && f.kind == FrameKind::Ping, "Parse PING");
         check(parse_frame(std::span(buf).first(len), pos, f) && f.kind == FrameKind::Ack &&
-              f.largest_acked == 105 && f.ack_delay == 42 && f.ack_range_count == 3 &&
-              f.ack_ranges[0].smallest == 100 && f.ack_ranges[1].largest == 95 && f.ack_ranges[1].smallest == 90 &&
-              f.ack_ranges[2].largest == 12 && f.ack_ranges[2].smallest == 10, "Parse multi-range ACK");
+              f.largest_acked == 105 && f.ack_delay == 42 && f.ack_ranges().size() == 3 &&
+              f.ack_ranges()[0].smallest == 100 && f.ack_ranges()[1].largest == 95 && f.ack_ranges()[1].smallest == 90 &&
+              f.ack_ranges()[2].largest == 12 && f.ack_ranges()[2].smallest == 10, "Parse multi-range ACK");
         check(parse_frame(std::span(buf).first(len), pos, f) && f.kind == FrameKind::Crypto &&
-              f.offset == 16 && std::ranges::equal(f.data, as_bytes("client-hello-frag")), "Parse CRYPTO");
+              f.ack_ranges().empty() && f.offset == 16 && std::ranges::equal(f.data, as_bytes("client-hello-frag")), "Parse CRYPTO");
         check(parse_frame(std::span(buf).first(len), pos, f) && f.kind == FrameKind::Stream &&
               f.stream_id == 4 && f.offset == 128 && f.fin && std::ranges::equal(f.data, as_bytes("http3-body")), "Parse STREAM");
         check(parse_frame(std::span(buf).first(len), pos, f) && f.kind == FrameKind::MaxData && f.value == 4 * 1024 * 1024, "Parse MAX_DATA");
@@ -325,6 +346,14 @@ void test_quic_wire_and_packet_crypto() {
         check(parse_frame(std::span(buf).first(len), pos, f) && f.kind == FrameKind::ConnectionCloseTransport &&
               f.value == transport_error::ProtocolViolation && f.value2 == 0x06 && std::ranges::equal(f.data, as_bytes("bad")), "Parse CONNECTION_CLOSE");
         check(parse_frame(std::span(buf).first(len), pos, f) && f.kind == FrameKind::Padding && pos == len, "Parse coalesced PADDING");
+
+        constexpr std::array<std::uint8_t, 10> partial_ack{0x02, 5, 0, 0, 0, 0x03, 7, 0, 0, 0};
+        std::size_t ack_pos = 0;
+        require(parse_frame(partial_ack, ack_pos, f) && f.ack_ranges().size() == 1 &&
+                f.ack_ranges().front().largest == 5 && f.data.empty() && !f.fin,
+                "A reused frame publishes only the new ACK ranges");
+        check(!parse_frame(partial_ack, ack_pos, f) && f.ack_ranges().empty(),
+              "A truncated ECN counter cannot expose a partial or previous ACK");
 
         // Reject unknown frame type
         constexpr std::array<std::uint8_t, 2> bad_frame{0x3F, 0x00};
@@ -847,6 +876,43 @@ void test_quic_connection_and_recovery() {
               std::ranges::equal(full, std::span(payload).first(full.size())),
               "Thirty-two packet-sized writes use thirty-two authenticated packets");
 
+        // Fill several holes on both sides of a queue compaction. Deliver
+        // the FIN packet first, and keep two different gaps in the suffix.
+        pump_pair(12, 5'000'000LL);
+        const auto gaps_id = cli.open_local_uni_stream().value();
+        std::array<std::vector<std::uint8_t>, 16> packets;
+        for (std::size_t i = 0; i < packets.size(); ++i) {
+            const auto part = std::span(payload).subspan(i * 1024, 1024);
+            require(cli.write_stream(gaps_id, part, i + 1 == packets.size()) == part.size() &&
+                    cli.poll_transmit(now, [&](auto dg) {
+                        packets[i].assign(dg.begin(), dg.end());
+                        return true;
+                    }, 1) == 1, "Prepare one packet per reassembly segment");
+        }
+        const auto deliver_segment = [&](std::size_t index) {
+            require(srv.on_datagram(packets[index], now), "Accept reordered STREAM segment");
+        };
+        for (auto i : {15, 13, 11, 10, 7, 5, 3, 1, 6, 4, 2, 8}) deliver_segment(i);
+        std::vector<std::uint8_t> reconstructed;
+        check(srv.stream_readable_bytes(gaps_id) == 0 && !srv.stream_is_fin(gaps_id) &&
+              srv.read_stream(gaps_id, reconstructed, 65536, fin) == 0 && !fin,
+              "A missing prefix hides all subsequent bytes and FIN");
+        deliver_segment(0);
+        const auto view = srv.peek_stream(gaps_id);
+        check(!view.fin && std::ranges::equal(view.bytes, std::span(payload).first(9 * 1024)) &&
+              !srv.consume_stream(gaps_id, 9 * 1024 + 1), "Borrowed reads cannot cross a hole");
+        check(srv.stream_readable_bytes(gaps_id) == 9 * 1024 &&
+              srv.read_stream(gaps_id, reconstructed, 8500, fin) == 8500 && !fin,
+              "A partial read compacts the queue without exposing gaps");
+        deliver_segment(12);
+        deliver_segment(9);
+        check(srv.read_stream(gaps_id, reconstructed, 65536, fin) == 14 * 1024 - 8500 && !fin,
+              "Bridging multiple runs exposes only the contiguous prefix");
+        deliver_segment(14);
+        check(srv.read_stream(gaps_id, reconstructed, 65536, fin) == 2048 && fin &&
+              std::ranges::equal(reconstructed, std::span(payload).first(16 * 1024)),
+              "Filling the last gap preserves all payload bytes and the original FIN");
+
         // Leave one STREAM packet outstanding across a wide interval of ACK-only PNs.
         pump_pair(12, 5'000'000LL);
         const auto early = srv.open_local_uni_stream().value();
@@ -1025,6 +1091,126 @@ void test_quic_connection_and_recovery() {
         check(saw_reset, "RESET_STREAM propagates exact application error code to peer");
     }
 
+    // Warming a connection changes future credit updates, never the initial
+    // receive permission of a new stream in either direction.
+    {
+        std::int64_t now = 2'000'000'000LL;
+        const auto client_id = ConnectionId::from_span(as_bytes("warmcli1")).value();
+        const auto initial = ConnectionId::from_span(as_bytes("warmdcid")).value();
+        const auto server_id = ConnectionId::from_span(as_bytes("warmsrv1")).value();
+        QuicConnectionConfig cfg{};
+        cfg.role = QuicRole::Client;
+        QuicConnection cli(cfg, client_id, initial, now);
+        cfg.role = QuicRole::Server;
+        cfg.tls_identity = id;
+        QuicConnection srv(cfg, server_id, initial, client_id, now);
+        const auto pump = [&] {
+            cli.on_timeout(now);
+            srv.on_timeout(now);
+            cli.poll_transmit(now, [&](auto dg) { return srv.on_datagram(dg, now); }, 64);
+            now += 500'000;
+            srv.poll_transmit(now, [&](auto dg) { return cli.on_datagram(dg, now); }, 64);
+            now += 500'000;
+        };
+        for (int n = 0; n < 32; ++n) pump();
+        require(cli.is_established() && srv.is_established(), "Warm link handshake");
+        std::vector<std::uint8_t> payload(2 * 1024 * 1024);
+        for (std::size_t i = 0; i < payload.size(); ++i) payload[i] = static_cast<std::uint8_t>(i / 2017 + i * 47);
+        const auto transfer = [&](QuicConnection& from, QuicConnection& to, std::uint64_t sid) {
+            require(from.write_stream(sid, payload, true) == payload.size(), "Queue warm-link transfer");
+            std::vector<std::uint8_t> out;
+            bool fin = false;
+            for (int n = 0; n < 512 && !fin; ++n) {
+                pump();
+                (void)to.read_stream(sid, out, 128 * 1024, fin);
+            }
+            require(fin && out == payload, "A fresh stream advances beyond the advertised initial window");
+        };
+        // Unread bytes from cancelled uploads consume connection credit up to
+        // the final size, even when the application never reads the suffix.
+        srv.apply_pressure(http::ServerPressureLevel::High);
+        const auto upload = std::span(payload).first(192 * 1024);
+        for (int i = 0; i < 8; ++i) {
+            const auto cancelled = cli.open_local_uni_stream().value();
+            require(cli.write_stream(cancelled, upload) == upload.size(), "Queue cancellable upload");
+            for (int n = 0; n < 128 && srv.stream_readable_bytes(cancelled) < upload.size(); ++n) pump();
+            require(srv.stream_readable_bytes(cancelled) == upload.size(),
+                    "Cancelled streams release connection credit for the next upload");
+            if (i % 2) {
+                std::vector<std::uint8_t> prefix;
+                bool fin = false;
+                require(srv.read_stream(cancelled, prefix, 73, fin) == 73 && !fin,
+                        "Consume a prefix before cancelling an upload");
+            }
+            cli.reset_stream(cancelled, 0x010C);
+            pump();
+            const auto events = srv.take_stream_events();
+            require(events.size() == 1 && events.front().stream_id == cancelled &&
+                    events.front().reset_by_peer && events.front().peer_error_code == 0x010C &&
+                    !events.front().readable && !events.front().fin && srv.stream_readable_bytes(cancelled) == 0,
+                    "Discard unread bytes and any pending read event on reset");
+        }
+        // Data may already be in flight when a local reader stops. It must
+        // not create a new readable event after the application has detached.
+        const auto detached = cli.open_local_uni_stream().value();
+        require(cli.write_stream(detached, as_bytes("first")) == 5, "Queue an unread prefix");
+        pump();
+        srv.stop_sending(detached, 0x010C);
+        require(srv.stream_readable_bytes(detached) == 0, "A stopped reader releases its buffered prefix");
+        require(cli.write_stream(detached, as_bytes("late"), true) == 4, "Complete before the stop reaches the peer");
+        pump();
+        require(srv.take_stream_events().empty() && srv.stream_readable_bytes(detached) == 0,
+                "In-flight bytes cannot reopen a stopped reader");
+
+        // Lose each direction of stream cancellation in isolation. The peer
+        // must receive the original error code on the very first PTO probe.
+        const auto stopping = cli.open_local_uni_stream().value();
+        require(cli.write_stream(stopping, as_bytes("unfinished")) == 10, "Start a cancellable stream");
+        for (int n = 0; n < 64; ++n) pump();
+        (void)srv.take_stream_events();
+        (void)cli.take_stream_events();
+        const auto probe = [&](QuicConnection& sender, QuicConnection& receiver) {
+            std::vector<std::uint8_t> delayed;
+            require(sender.stats().recovery_packets == 0 &&
+                    sender.poll_transmit(now, [&](auto dg) {
+                        delayed.assign(dg.begin(), dg.end());
+                        return true;
+                    }, 1) == 1 && sender.stats().recovery_packets == 1, "Withhold the control frame");
+            now = sender.next_deadline_ns();
+            sender.on_timeout(now);
+            require(sender.poll_transmit(now, [&](auto dg) { return receiver.on_datagram(dg, now); }, 1) == 1,
+                    "Deliver one cancellation probe");
+            return delayed;
+        };
+        srv.stop_sending(stopping, 0x010C);
+        const auto late_stop = probe(srv, cli);
+        const auto stops = cli.take_stream_events();
+        require(stops.size() == 1 && stops[0].stream_id == stopping && stops[0].stop_sending_by_peer &&
+                stops[0].peer_error_code == 0x010C, "First PTO restores STOP_SENDING");
+        const auto late_reset = probe(cli, srv);
+        const auto resets = srv.take_stream_events();
+        require(resets.size() == 1 && resets[0].stream_id == stopping && resets[0].reset_by_peer &&
+                resets[0].peer_error_code == 0x010C, "First PTO restores RESET_STREAM");
+        require(cli.on_datagram(late_stop, now) && srv.on_datagram(late_reset, now) &&
+                cli.take_stream_events().empty() && srv.take_stream_events().empty(),
+                "Reordered originals do not notify the application twice");
+        for (int n = 0; n < 64; ++n) pump();
+        require(cli.stats().recovery_packets == 0 && srv.stats().recovery_packets == 0,
+                "Cancellation probes and their delayed originals retire");
+        srv.apply_pressure(http::ServerPressureLevel::Normal);
+        const auto warm = cli.open_local_bidi_stream().value();
+        transfer(cli, srv, warm);
+        transfer(srv, cli, warm);
+        constexpr auto window = QuicConnection::InitialStreamRecvWindow;
+        require(srv.target_stream_recv_window() >= 4 * window && cli.target_stream_recv_window() >= 4 * window,
+                "Both adaptive targets exceed twice the initial grant");
+        payload.resize(window + 1);
+        const auto next = cli.open_local_bidi_stream().value();
+        transfer(cli, srv, next);
+        transfer(srv, cli, next);
+        transfer(cli, srv, cli.open_local_uni_stream().value());
+    }
+
     // 3. Drop just the credit updates, with no further application reads to
     // replenish them. The sender must resume on the first PTO probe or loss.
     {
@@ -1115,6 +1301,314 @@ void test_quic_connection_and_recovery() {
     }
 
     std::cout << "  [PASS] QUIC v1 Connection & RFC 9002 Recovery (1-RTT Handshake, HRR+AES-256, 512KB Flow-Control+BDP, 14% Loss+Reordering Retransmit, RESET_STREAM, Close)\n";
+}
+
+void test_http3_critical_streams() {
+    using namespace http3;
+    using namespace quic;
+    const auto identity = std::make_shared<crypto::TlsIdentity>(crypto::generate_self_signed_p256_identity("localhost"));
+    const auto client_id = ConnectionId::from_span(as_bytes("control1")).value();
+    const auto initial = ConnectionId::from_span(as_bytes("control2")).value();
+    const auto server_id = ConnectionId::from_span(as_bytes("control3")).value();
+    enum class Case { Gap, DuplicateSmall, DuplicateLarge, Capacity, Stop };
+    for (auto scenario : {Case::Gap, Case::DuplicateSmall, Case::DuplicateLarge, Case::Capacity, Case::Stop}) {
+        std::int64_t now = 1'000'000'000;
+        QuicConnectionConfig cfg{};
+        cfg.role = QuicRole::Client;
+        QuicConnection cli(cfg, client_id, initial, now);
+        cfg.role = QuicRole::Server;
+        cfg.tls_identity = identity;
+        ServerConnection srv(cfg, server_id, initial, client_id, now);
+        const auto dispatch = [](std::uint64_t, http::Request&) -> std::optional<http::Response> {
+            require(false, "Control bytes never dispatch a request");
+            return std::nullopt;
+        };
+        const auto receive = [&](auto dg) {
+            if (!srv.is_draining()) (void)srv.on_datagram(dg, now, dispatch);
+            return true;
+        };
+        const auto pump = [&](int turns) {
+            for (int i = 0; i < turns && !srv.is_draining(); ++i) {
+                cli.on_timeout(now);
+                srv.on_timeout(now);
+                cli.poll_transmit(now, receive, 128);
+                now += 500'000;
+                srv.poll_transmit(now, [&](auto dg) { return cli.on_datagram(dg, now); }, 128);
+                now += 500'000;
+            }
+        };
+        pump(16);
+        require(cli.is_established() && srv.is_established(), "Control stream handshake");
+        if (scenario == Case::Stop) {
+            require(cli.stream_readable_bytes(3) > 0, "Server opened its control stream");
+            cli.stop_sending(3, h3_error::RequestCancelled);
+            pump(4);
+            check(srv.is_draining(), "STOP_SENDING on a critical stream closes HTTP/3");
+            continue;
+        }
+
+        const auto sid = cli.open_local_uni_stream().value();
+        const auto send = [&](std::span<const std::uint8_t> bytes) {
+            require(cli.write_stream(sid, bytes) == bytes.size(), "Queue control bytes");
+            pump(32);
+        };
+        if (scenario == Case::Capacity) {
+            send(std::array<std::uint8_t, 3>{0x02, 0x20, 0x20});
+            require(srv.is_established(), "Set Capacity(0) may be repeated");
+            send(std::array<std::uint8_t, 1>{0x3f});
+            check(srv.is_draining(), "The prefix already exceeds a zero QPACK capacity");
+            continue;
+        }
+
+        // Split a non-minimal stream type across two packets.
+        send(std::array<std::uint8_t, 1>{0x40});
+        std::vector<std::uint8_t> fields{1, 0, 63, 0};
+        for (unsigned n = 0; n < 4096; ++n) {
+            append_varint(fields, 64 + (n * 37) % 4096);
+            append_varint(fields, 0);
+        }
+        if (scenario != Case::Gap) {
+            append_varint(fields, scenario == Case::DuplicateSmall ? 63 : 2047);
+            append_varint(fields, 1);
+        }
+        std::vector<std::uint8_t> wire{0, 4};
+        append_varint(wire, fields.size());
+        wire.insert(wire.end(), fields.begin(), fields.end());
+        send(wire);
+        if (scenario != Case::Gap) {
+            check(srv.is_draining(), "Reject repeated identifiers in both SETTINGS ranges");
+            continue;
+        }
+        require(srv.is_established(), "Unique SETTINGS and split type accepted");
+
+        // A coalesced read event can expose more than 64 KiB when a gap closes.
+        // Hold back one packet without giving the sender any ACKs for the flight.
+        constexpr std::size_t warm = 1024 * 1024, tail = 96 * 1024;
+        wire.assign(1, 0x21);
+        append_varint(wire, warm + tail);
+        wire.resize(wire.size() + warm);
+        send(wire);
+        require(cli.stream_send_buffered(sid) == 0 && srv.is_established(), "Warm the control stream");
+        wire.assign(tail, 0);
+        require(cli.write_stream(sid, wire) == tail, "Queue the unknown frame tail");
+        std::vector<std::uint8_t> first;
+        cli.poll_transmit(now, [&](auto dg) {
+            if (first.empty()) first.assign(dg.begin(), dg.end());
+            else receive(dg);
+            return true;
+        }, 128);
+        require(!first.empty() && cli.stream_send_buffered(sid) == 0 && srv.quic().stream_readable_bytes(sid) == 0,
+                "The first packet withholds the contiguous suffix");
+        receive(std::span(first));
+        check(srv.is_established() && srv.quic().stream_readable_bytes(sid) == 0,
+              "Drain the entire recovered control event without a future read");
+        send(std::array<std::uint8_t, 2>{4, 0});
+        check(srv.is_draining(), "Second SETTINGS after a skipped extension closes HTTP/3");
+    }
+}
+
+void test_http3_recovered_response() {
+    using namespace http3;
+    using namespace quic;
+    std::int64_t now = 1'000'000'000;
+    const auto client_id = ConnectionId::from_span(as_bytes("return01")).value();
+    const auto initial = ConnectionId::from_span(as_bytes("return02")).value();
+    const auto server_id = ConnectionId::from_span(as_bytes("return03")).value();
+    QuicConnectionConfig cfg{};
+    cfg.role = QuicRole::Client;
+    ClientConnection cli(cfg, client_id, initial, now);
+    cfg.role = QuicRole::Server;
+    cfg.tls_identity = std::make_shared<crypto::TlsIdentity>(crypto::generate_self_signed_p256_identity("localhost"));
+    QuicConnection srv(cfg, server_id, initial, client_id, now);
+    const auto pump = [&](int turns) {
+        for (int i = 0; i < turns; ++i) {
+            cli.on_timeout(now);
+            srv.on_timeout(now);
+            cli.poll_transmit(now, [&](auto dg) { return srv.on_datagram(dg, now); }, 64);
+            now += 500'000;
+            srv.poll_transmit(now, [&](auto dg) { return cli.on_datagram(dg, now); }, 64);
+            now += 500'000;
+        }
+    };
+    pump(16);
+    const auto sid = cli.send_request("GET", "localhost", "/download").value();
+    pump(8);
+    std::vector<std::uint8_t> request, block, wire;
+    bool fin = false;
+    require(srv.read_stream(sid, request, 4096, fin) && fin, "Complete the download request");
+
+    constexpr std::size_t warm = 4 * 1024 * 1024;
+    std::vector<std::uint8_t> payload(warm + 768 * 1024);
+    for (std::size_t i = 0; i < payload.size(); ++i) payload[i] = static_cast<std::uint8_t>(i ^ (i >> 11));
+    qpack::ResponseEncoder enc(block);
+    require(enc.begin(200) && enc.append_content_length(payload.size()), "Encode download headers");
+    append_varint(wire, frame_type::Headers);
+    append_varint(wire, block.size());
+    wire.insert(wire.end(), block.begin(), block.end());
+    append_varint(wire, frame_type::Data);
+    append_varint(wire, payload.size());
+    require(srv.write_stream_pair(sid, wire, std::span(payload).first(warm), false) == wire.size() + warm,
+            "Queue the download prefix");
+    pump(192);
+    const auto* view = cli.response(sid);
+    require(view && view->status == 200 && !view->complete && view->body.size() == warm,
+            "Partial HTTP/3 response remains incomplete");
+
+    const auto tail = std::span(payload).subspan(warm);
+    require(srv.write_stream(sid, tail, true) == tail.size(), "Queue the response tail");
+    bool lost = false;
+    const auto sent = srv.poll_transmit(now, [&](auto dg) {
+        if (!std::exchange(lost, true)) return true;
+        return cli.on_datagram(dg, now);
+    }, 1024);
+    require(sent > 512 && srv.stream_send_buffered(sid) == 0 && !view->complete && view->body.size() == warm,
+            "A gap withholds the entire last flight");
+    pump(128);
+    require(view->complete && view->body == payload &&
+            cli.quic().stream_readable_bytes(sid) == 0, "Complete only after consuming all bytes up to FIN");
+
+    const auto other = cli.send_request("GET", "localhost", "/short").value();
+    pump(8);
+    require(srv.write_stream(other, wire, true) == wire.size(), "End the stream at the DATA frame header");
+    pump(8);
+    const auto* truncated = cli.response(other);
+    require(truncated && !truncated->complete && truncated->reset &&
+            truncated->reset_error_code == h3_error::FrameError, "FIN does not complete a truncated frame");
+}
+
+void test_http3_fragmented_upload() {
+    using namespace http3;
+    using namespace quic;
+    std::int64_t now = 1'000'000'000;
+    const auto client_id = ConnectionId::from_span(as_bytes("upload01")).value();
+    const auto initial = ConnectionId::from_span(as_bytes("upload02")).value();
+    const auto server_id = ConnectionId::from_span(as_bytes("upload03")).value();
+    QuicConnectionConfig cfg{};
+    cfg.role = QuicRole::Client;
+    ClientConnection cli(cfg, client_id, initial, now);
+    cfg.role = QuicRole::Server;
+    cfg.tls_identity = std::make_shared<crypto::TlsIdentity>(crypto::generate_self_signed_p256_identity("localhost"));
+    ServerConnection srv(cfg, server_id, initial, client_id, now);
+
+    constexpr std::size_t warm = 4 * 1024 * 1024;
+    std::vector<std::uint8_t> payload(warm + 768 * 1024);
+    for (std::size_t i = 0; i < payload.size(); ++i) payload[i] = static_cast<std::uint8_t>(i / 271 + 57 * i);
+    int dispatched = 0;
+    std::vector<std::pair<std::uint64_t, http::OwnedBody>> workers;
+    const auto dispatch = [&](std::uint64_t sid, http::Request& req) -> std::optional<http::Response> {
+        if (req.path == "/hold") {
+            workers.emplace_back(sid, std::move(req.body));
+            return std::nullopt;
+        }
+        ++dispatched;
+        require(req.method == http::Method::Post && req.path == "/split" && std::ranges::equal(req.body, payload),
+                "Dispatch one complete body after filling the QUIC gap");
+        http::Response response;
+        response.status = 204;
+        return response;
+    };
+    std::optional<std::uint64_t> cancelled;
+    const auto on_reset = [&](std::uint64_t sid) {
+        require(!cancelled && !workers.empty() && workers.back().first == sid, "Cancel the corresponding upload worker");
+        workers.pop_back();
+        cancelled = sid;
+    };
+    const auto receive = [&](auto dg) {
+        require(srv.on_datagram(dg, now, dispatch, on_reset) && !srv.is_draining(),
+                "HTTP/3 does not truncate a newly contiguous request at the old drain boundary");
+        return true;
+    };
+    const auto pump = [&](int turns) {
+        for (int n = 0; n < turns; ++n) {
+            cli.on_timeout(now);
+            srv.on_timeout(now);
+            cli.poll_transmit(now, receive, 64);
+            now += 500'000;
+            srv.poll_transmit(now, [&](auto dg) { return cli.on_datagram(dg, now); }, 64);
+            now += 500'000;
+        }
+    };
+    pump(16);
+    require(cli.is_established() && srv.is_established(), "Upload handshake");
+
+    const auto sid = cli.quic().open_local_bidi_stream().value();
+    std::vector<std::uint8_t> block, wire;
+    qpack::RequestEncoder enc(block);
+    require(enc.begin("POST", "https", "localhost", "/split") &&
+            enc.append("content-length", std::to_string(payload.size())), "Encode upload headers");
+    append_varint(wire, 0x7E);
+    append_varint(wire, 0);
+    append_varint(wire, frame_type::Headers);
+    append_varint(wire, block.size());
+    wire.insert(wire.end(), block.begin(), block.end());
+    append_varint(wire, frame_type::Data);
+    append_varint(wire, payload.size());
+    for (const auto byte : wire) {
+        require(cli.quic().write_stream(sid, std::span(&byte, 1)) == 1, "Split a frame header at every byte");
+        pump(1);
+    }
+    require(cli.quic().write_stream(sid, std::span(payload).first(warm)) == warm, "Queue the in-order upload prefix");
+    pump(192);
+    require(!dispatched && cli.quic().stream_send_buffered(sid) == 0 &&
+            srv.quic().target_stream_recv_window() > 1024 * 1024, "Warm the receive window on this stream");
+
+    // A single missing packet can hold back much more than 8 x 64 KiB.
+    // Deliver the FIN above that gap, then let ACK-based recovery fill it.
+    const auto suffix = std::span(payload).subspan(warm);
+    require(cli.quic().write_stream(sid, suffix, true) == suffix.size(), "Queue the final upload flight");
+    bool lost = false;
+    const auto count = cli.poll_transmit(now, [&](auto dg) {
+        if (!std::exchange(lost, true)) return true;
+        return receive(dg);
+    }, 1024);
+    require(count > 512 && cli.quic().stream_send_buffered(sid) == 0 && !dispatched &&
+            srv.quic().stream_readable_bytes(sid) == 0, "A gap withholds the entire last flight and FIN");
+    pump(128);
+    require(dispatched == 1 && !srv.is_draining() && srv.active_stream_count() == 0,
+            "A recovered upload reaches the application once and retires");
+
+    // Model the worker taking ownership. Moving a request out of the parser
+    // must not free the connection budget before completion or cancellation.
+    static_assert(http::kMaxHttpBodyBytes == 6 * warm);
+    const auto post = [&](std::size_t bytes) {
+        const auto length = std::to_string(bytes);
+        const std::array<std::pair<std::string_view, std::string_view>, 1> headers{{{"content-length", length}}};
+        const auto id = cli.send_request("POST", "localhost", "/hold", headers, std::span(payload).first(bytes)).value();
+        pump(128);
+        return id;
+    };
+    for (int i = 0; i < 6; ++i) {
+        const auto id = post(warm);
+        require(workers.size() == static_cast<std::size_t>(i + 1) && workers.back().first == id &&
+                std::ranges::equal(workers.back().second, std::span(payload).first(warm)),
+                "Dispatch up to the exact aggregate upload limit");
+    }
+    const auto overflow = post(1);
+    const auto* rejected = cli.response(overflow);
+    require(workers.size() == 6 && srv.active_stream_count() == 6 && rejected && rejected->reset &&
+            rejected->reset_error_code == h3_error::ExcessiveLoad && !srv.is_draining(),
+            "Reject only the over-budget upload stream");
+    const auto finish_worker = [&] {
+        const auto id = workers.back().first;
+        workers.pop_back();
+        http::Response response;
+        response.status = 204;
+        require(srv.complete(id, std::move(response)), "Complete an upload worker");
+        pump(4);
+    };
+    finish_worker();
+    const auto retry = post(warm);
+    require(workers.size() == 6 && workers.back().first == retry, "Worker completion returns its exact upload budget");
+    cli.quic().stop_sending(retry, h3_error::RequestCancelled);
+    pump(8);
+    require(cancelled == retry && workers.size() == 5 && srv.active_stream_count() == 5,
+            "A peer cancelling the response releases a deferred request");
+    const auto next = post(warm);
+    require(workers.size() == 6 && workers.back().first == next &&
+            srv.complete(retry, http::Response{}) && srv.active_stream_count() == 6,
+            "A late worker completion cannot consume the replacement stream's budget");
+    while (!workers.empty()) finish_worker();
+    require(srv.active_stream_count() == 0 && !srv.is_draining(), "All upload slots retire");
 }
 
 void test_http3_qpack_and_connection() {
@@ -1793,9 +2287,23 @@ void test_phase6_platform_io_and_request_headers() {
           !req.header("Range").has_value(),
           "Indexed Request::header handles hits, misses, case-insensitivity, and first-wins");
 
+    check(req.header_count("X-fsus-client-mutation-id") == 2 &&
+          req.header_count("User-AGENT") == 1 && !req.header_count("Origin") &&
+          req.match_header("x-custom-header").first == "custom-val",
+          "Indexed and unindexed names retain exact multiplicity");
+    req.add_header_sv("Origin", "https://first.example");
+    req.add_header_sv("oRIgin", "https://second.example");
+    check(req.match_header("origin").first == "https://first.example" && req.header_count("Origin") == 2,
+          "Appending fields after indexing preserves first value and count");
+    req.reset_for_reuse();
+    for (unsigned i = 0; i < 256; ++i) req.add_header_sv("Origin", "https://one.example");
+    req.add_header_sv("Sec-Fetch-Site", "same-origin");
+    req.mark_headers_indexed();
+    check(req.header_count("Origin") == 256 && req.header("sec-fetch-site") == "same-origin",
+          "Synthetic oversized header lists fall back to exact scans");
     req.reset_for_reuse();
     req.headers.emplace_back("User-Agent", "ManualUnindexed");
-    check(req.header("user-agent") == "ManualUnindexed",
+    check(req.header("user-agent") == "ManualUnindexed" && req.header_count("Origin") == 0,
           "Request::header falls back seamlessly when headers are populated manually without indexing");
 
     // 2. UDP batch TX (sendmmsg on Linux / loop on macOS) + batch RX > 32 datagrams (48-packet batch)
@@ -2415,6 +2923,9 @@ const fsus::test::Registrar reg_quic_tls{"quic", "tls13_handshake", fsus::test::
 const fsus::test::Registrar reg_quic_key_soak{"quic", "key_update_soak", fsus::test::Tier::Soak, test_quic_key_update_soak};
 const fsus::test::Registrar reg_quic_conn{"quic", "connection_and_recovery", fsus::test::Tier::Fast, test_quic_connection_and_recovery};
 const fsus::test::Registrar reg_quic_p43{"quic", "phase43_large_stream_and_scalability", fsus::test::Tier::Fast, test_phase43_quic_large_stream_and_scalability};
+const fsus::test::Registrar reg_h3_critical{"http3", "critical_streams", fsus::test::Tier::Fast, test_http3_critical_streams};
+const fsus::test::Registrar reg_h3_download{"http3", "recovered_response", fsus::test::Tier::Fast, test_http3_recovered_response};
+const fsus::test::Registrar reg_h3_upload{"http3", "fragmented_upload", fsus::test::Tier::Fast, test_http3_fragmented_upload};
 const fsus::test::Registrar reg_h3_qpack{"http3", "qpack_and_connection", fsus::test::Tier::Fast, test_http3_qpack_and_connection};
 const fsus::test::Registrar reg_p6_io{"http3", "phase6_platform_io_and_headers", fsus::test::Tier::Fast, test_phase6_platform_io_and_request_headers};
 const fsus::test::Registrar reg_p47_net{"http3", "phase47_huffman_hpack_qpack_and_tls_cert", fsus::test::Tier::Fast, test_phase47_huffman_hpack_qpack_and_tls_cert};

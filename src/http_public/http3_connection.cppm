@@ -83,6 +83,7 @@ public:
     using FileReaderRef = FunctionRef<std::shared_ptr<FileRead>(
         std::uint64_t, const std::shared_ptr<const sys::FileFd>&, std::uint64_t, std::size_t)>;
 
+    static constexpr std::size_t MaxBufferedRequestBytes = http::kMaxHttpBodyBytes;
     static constexpr std::size_t MaxBufferedResponseBytes = 8 * 1024 * 1024;
     static constexpr std::size_t StreamSendHighWater = 256 * 1024;
     static constexpr std::size_t OutboundDataFrameChunk = 64 * 1024;
@@ -154,7 +155,7 @@ public:
     [[nodiscard]] std::uint64_t take_bdp_window_grows() noexcept { return quic_.take_bdp_window_grows(); }
 
 private:
-    enum class PeerUniKind : std::uint8_t { Unknown = 0, Control, QpackEncoder, QpackDecoder, Ignored };
+    enum class PeerUniKind : std::uint8_t { Unknown = 0, Control, QpackEncoder, QpackDecoder };
     enum class FramePhase : std::uint8_t { Header = 0, Payload, SkipUnknown };
     enum class ReqPhase : std::uint8_t { ExpectHeaders = 0, ExpectDataOrTrailers, ExpectFin, Dispatched, Responding };
 
@@ -190,11 +191,10 @@ private:
         FramePhase frame_phase = FramePhase::Header;
         std::uint64_t frame_type = 0;
         std::uint64_t frame_remaining = 0;
-        std::vector<std::uint8_t> rx_buf;
-        std::size_t rx_off = 0;
-        bool rx_fin = false;
+        std::vector<std::uint8_t> partial_headers;
 
         http::Request request;
+        std::size_t request_cost = 0;
         std::optional<std::size_t> declared_length;
         http::Method method = http::Method::Get;
 
@@ -214,13 +214,11 @@ private:
             frame_phase = FramePhase::Header;
             frame_type = 0;
             frame_remaining = 0;
-            rx_buf.clear();
-            if (rx_buf.capacity() > 64 * 1024) std::vector<std::uint8_t>{}.swap(rx_buf);
-            rx_off = 0;
-            rx_fin = false;
+            partial_headers.clear();
+            if (partial_headers.capacity() > 4096) std::vector<std::uint8_t>{}.swap(partial_headers);
             request.reset_non_headers_for_reuse();
+            request_cost = 0;
             if (request.headers.size() > 32) request.headers.resize(16);
-            if (request.body.capacity() > 64 * 1024) std::vector<std::uint8_t>{}.swap(request.body);
             declared_length.reset();
             method = http::Method::Get;
             response = http::Response{};
@@ -264,6 +262,7 @@ private:
     std::vector<quic::QuicStreamEvent> events_scratch_;
     std::vector<std::size_t> respond_rr_order_;
     std::size_t respond_rr_cursor_ = 0;
+    std::size_t buffered_request_bytes_ = 0;
     std::size_t owned_response_bytes_ = 0;
     std::uint64_t streams_completed_delta_ = 0;
     static constexpr std::size_t FileReadAheadBurst = 1024 * 1024;
@@ -279,15 +278,14 @@ private:
     [[nodiscard]] RequestStream& open_req_slot(std::uint64_t sid);
     void ensure_local_uni_streams();
     void close_h3_error(std::uint64_t error_code, std::string_view reason);
-    bool process_peer_uni_stream(std::uint64_t sid, bool fin, bool reset);
+    bool process_peer_uni_stream(const quic::QuicStreamEvent& event);
     bool process_control_stream(UniStreamState& us, bool fin);
-    bool process_qpack_encoder_stream(UniStreamState& us);
-    bool process_peer_bidi_stream(std::uint64_t sid, bool fin, bool reset,
-                                  DispatchRef dispatch, OnStreamResetRef on_reset);
+    bool process_peer_bidi_stream(std::uint64_t sid, DispatchRef dispatch);
     bool finish_datagram(std::int64_t now_ns, DispatchRef dispatch,
                          OnStreamResetRef on_reset, FileReaderRef read_file);
-    bool emit_413_and_reject(std::uint64_t sid, bool rx_fin);
+    bool emit_413_and_reject(std::uint64_t sid);
     bool respond_on_stream(RequestStream& st, http::Response response, ResponseMeta meta);
+    bool append_request_data(RequestStream& st, std::span<const std::uint8_t> part);
     void release_request_stream(std::uint64_t sid);
 };
 

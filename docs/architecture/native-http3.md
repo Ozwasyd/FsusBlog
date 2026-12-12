@@ -30,6 +30,10 @@
   - Long Header (`Initial`, `Handshake`, `Version Negotiation`) and 1-RTT Short Header packet protection, packet number reconstruction, coalesced datagrams, and 1-RTT Key Phase rotation.
   - Local Connection ID length `kLocalCidLen = 8` bytes; `max_datagram_size = 1200` bytes.
   - The UDP reactor reserves one additional random server CID in its routing table after handshake confirmation, before advertising sequence 1 in NEW_CONNECTION_ID. A retransmission uses the same CID and stateless reset token. Both IDs refer to one connection and its stream, rate and recovery state. Retired IDs cannot carry 1-RTT traffic. The reactor removes the aliases on teardown.
+  - Each new stream starts with the receive credit advertised in the handshake, even after the bandwidth-delay product increases. Only an explicit `MAX_STREAM_DATA` frame grants a larger limit.
+  - Out-of-order STREAM fragments go directly into a single receive buffer at their stream offsets. Only the contiguous prefix is visible to a reader. The advertised stream and connection windows bound the outstanding extent, including gaps. Each stream tracks at most 4,096 disjoint intervals beyond the prefix. Exhausting that metadata budget closes the connection with `INTERNAL_ERROR`.
+  - Stopping a reader discards any unread data and pending read notification. In-flight bytes are still validated and charged to flow control but no longer trigger application reads. HTTP/3 immediately releases the decoder state of an ignored unidirectional stream.
+  - A reset charges the final stream size against both receive limits, discards buffered data, and releases connection credit for the unread suffix exactly once. This includes any gaps before the final offset.
   - A stream emits one receive FIN notification when bytes through its final offset become contiguous. The read API reports end of stream after the receive buffer drains.
 - **Native PQ-TLS 1.3 over QUIC CRYPTO Frames (RFC 8446 / RFC 9001)**:
   - Cipher suites: `TLS_AES_256_GCM_SHA384` (preferred) and `TLS_AES_128_GCM_SHA256`.
@@ -38,7 +42,9 @@
   - The server accepts 1-RTT application traffic only after verifying Client Finished and retires the Handshake packet number space on confirmation. A close before confirmation uses available encryption levels, with application details restricted to 1-RTT. Draining stops request delivery. Subsequent recovery uses the application space, including retransmission of `HANDSHAKE_DONE`.
 - **Loss Recovery, Congestion Control & Pacing (RFC 9002)**:
   - Live `srtt` / `min_rtt` / `rttvar` estimator, packet-threshold and time-threshold loss detection, and PTO probe recovery. Each packet space anchors PTO to its last ack-eliciting send. Unrelated peer traffic and pure ACKs cannot postpone recovery.
+  - Each stream caches its event index for the current drain. Every use verifies the full stream ID. Recovery records also carry a slot hint checked against that ID. Only the last outstanding data or reset reference needs to check for stream retirement. Multiplexed packets can reuse the next retired ring slot's overflow storage.
   - Recovery stores in-flight packets in send order with a limit of 16,384 live packets per number space. Pure ACKs retain only the last send time and packet number for mixed RTT samples. A gap in packet numbers costs no additional slots. Retiring a handshake space releases its recovery storage.
+  - Loss and PTO recovery repeat outstanding STOP_SENDING and RESET_STREAM frames with the original application error code. Acknowledging a FIN or reset retires the terminal send once the corresponding bytes and outstanding packet references are accounted for.
   - Loss and PTO recovery re-advertise current connection and stream limits. Obsolete stream credits and completed receivers are skipped. Small unidirectional stream budgets replenish before the peer exhausts its initial allowance.
   - NewReno congestion control (initial `cwnd = 14,720` bytes) with token-bucket pacing (`1.25 * cwnd / srtt`).
   - Strict **3x anti-amplification** ceiling prior to client address validation.
@@ -53,9 +59,12 @@
   - Bounds: `MaxBlockBytes = 32 KiB`, `MaxHeaderListBytes = 32 KiB`, `MaxFields = 96`.
   - Pre-encoded static FsusBlog security header block matching HTTP/1.1 and HTTP/2 parity.
 - **HTTP/3 Connection Layer (RFC 9114)**:
-  - Unidirectional Control, QPACK Encoder, and QPACK Decoder streams; tolerates RFC 9114 GREASE frames and unidirectional stream types.
+  - Control and QPACK streams drain all contiguous data after gap recovery. A split stream type stays in QUIC. Unknown unidirectional types stop reading, and unknown control frames are skipped incrementally. Closing or stopping a critical stream terminates HTTP/3.
+  - SETTINGS payloads are limited to 16 KiB. A mask detects duplicate IDs below 64, and a sorted list detects duplicate extension IDs. The zero-capacity encoder stream accepts only Set Dynamic Table Capacity(0) without buffering instructions.
+  - Request bodies grow at power-of-two boundaries from an initial window of at most 16 KiB. Declared length limits allocation without preallocating the rest of a large upload.
+  - Each HTTP/3 connection budgets 24 MiB for active request body capacity across all streams. An upload exceeding the remaining budget receives H3_EXCESSIVE_LOAD on its stream. An individual request larger than 24 MiB still gets HTTP 413. Moving a body to a worker keeps the charge until response or cancellation. Peer cancellation detaches the worker or file read and releases the request slot. The body budget excludes QUIC receive buffers, allocator overhead and idle pooled storage.
   - Concurrent bidirectional stream multiplexing (capped by `FSUSBLOG_H2_MAX_STREAMS`, default `64`), trailing `HEADERS`, early HTTP `413` body-cap rejection (`24 MiB`), burst+paced revocable `sendfile_fd` streaming (`OutboundDataFrameChunk = 64 KiB`, `StreamSendHighWater = 256 KiB`, `MaxStreamSendBuffer = 8 MiB`, `MaxBufferedResponseBytes = 8 MiB`), async `WorkPool` offload with `RESET_STREAM` cancellation, and graceful `GOAWAY`.
-  - A complete small request can take ownership of the QUIC receive buffer when it drains the whole buffer at FIN, the buffer capacity is at most `MaxUdpDatagramBytes`, and the HTTP/3 parser has no allocation yet. The drain ends when QUIC reports FIN or returns a short read.
+  - HTTP/3 request parsing borrows the contiguous QUIC receive prefix through its actual final offset, including data released by gap recovery. Complete QPACK blocks decode in place. A split field section retains at most 32 KiB of payload between datagrams. DATA is copied directly into the owned request body. QUIC advances by the parsed byte count before dispatch, keeping an incomplete frame type or length for the next datagram.
   - Async file reads can group up to 256 KiB within the first MiB of an unpaced send, bounded by available send space and the 64 KiB file I/O slots shared with HTTP/1.1 over TLS and HTTP/2. DATA frames retain the 64 KiB limit and each frame checks revocation and pacing. A peer cancelling the response cancels its pending file read and releases the window.
 
 ## 2. Dedicated UDP Reactor & Security Parity
@@ -63,7 +72,8 @@
 - Runs on a dedicated nonblocking UDP reactor thread inside `HttpServer`:
   - Up to `kMaxQuicConnections = 4096` concurrent QUIC connections.
   - The reactor applies completed file reads before UDP receive. The receive path or the active response sweep can send the ready file data in the same turn when pacing and flow control allow it.
-  - Batched datagram ingress (`sys::udp_recv_batch`, `recvmmsg` on Linux, nonblocking loop on macOS) reading batches of `64 × 2048 B` datagrams (up to 4 batch rounds per reactor turn).
+  - CID routing uses a per-reactor random hash seed and a fixed-width lookup for eight-byte server IDs. A table hit still requires full connection ID equality. Header protection, authenticated packet processing and endpoint validation run on the connection.
+  - The reactor owns a prepared `sys::UdpReceiveBatch` for 64 fixed 2,048-byte buffers. Linux reuses the iovec and recvmmsg descriptors, restoring the address capacity of completed slots. macOS uses nonblocking recvmsg. Both discard truncated datagrams before routing. A reactor turn can read up to four batches.
   - On macOS, a peer with an active response can yield after one full send batch during receive processing. The response sweep resumes the peer. After a short read, the reactor can take one extra receive round within the existing four-round cap.
   - Linux egress can send consecutive equal-size datagrams to one endpoint as a segmented `sendmmsg` entry. It preserves original packet boundaries and reports the accepted original prefix, with ordinary sends available for unaccepted datagrams when a group is rejected.
   - A final STREAM frame can consume the entire remaining payload without an explicit LEN field (RFC 9000 §19.8). This avoids splitting off one or two bytes into a separate protected datagram. Later frames cannot follow that stream in the same packet.
@@ -72,7 +82,7 @@
 - **Full Pipeline & Security Parity**:
   - Shares the identical `Router`, inline `PublicSnapshot` fast path (`GET`/`HEAD` with empty body), `general_work` / `cold_work` / `bulk_export_work` pools, GCRA per-IP rate limiters, `ImmediateConcurrencyLimiter`, pre-route V1 WAF shield, and canonical origin checks.
   - Enforces `:scheme == "https"` and marks `req.is_https = true` (`prepare_h3_request`).
-  - Uniformly enforces **RFC 8470**: `Early-Data: 1` on `POST`/`PUT`/`DELETE` fails closed with `425 Too Early`.
+  - Uniformly enforces **RFC 8470**: any `Early-Data` field on `POST`/`PUT`/`DELETE` fails closed with `425 Too Early`.
   - Receives `ServerPressureLevel` feedback every `100 ms`: under `High` pressure, clamps BDP receive windows back to `256 KiB` / `1 MiB`, throttles bidirectional stream replenishment headroom (`Normal: base`, `Elevated: max(8, base/2)`, `High: max(4, base/4)`), and tightens idle timeout while honoring the RFC 9000 `>= 3 * PTO` floor.
   - When active and `FSUSBLOG_ALT_SVC=1` (default), advertises `Alt-Svc: h3=":<local_h3_port>"; ma=86400` on HTTP/1.1, HTTP/2, and HTTP/3 responses.
 

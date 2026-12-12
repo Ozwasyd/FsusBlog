@@ -17,7 +17,9 @@ import fsus.http;
 import fsus.sys;
 import fsus.tls;
 import fsus.http2.frames;
+import fsus.http2.connection;
 import fsus.http2.hpack;
+import fsus.http3.connection;
 import fsus.quic.wire;
 import fsus.quic.connection;
 import fsus.markdown;
@@ -140,6 +142,168 @@ void run_transport_benchmarks() {
         }
     }
     server.stop();
+}
+
+// Measure complete batches. Check the body of every response, including its
+// position in the batch. Never infer response boundaries from TCP/TLS reads.
+void run_http1_benchmarks() {
+    constexpr std::size_t page = 1536, max_depth = 16, max_upload = 2 * 1024 * 1024;
+    const std::array<std::string_view, 1> names{"localhost"};
+    auto identity = std::make_shared<crypto::TlsIdentity>(
+        tls::generate_self_signed_mldsa65_identity("localhost", names, {}));
+    auto data = std::make_shared<std::vector<std::uint8_t>>(max_upload);
+    for (std::size_t i = 0; i < data->size(); ++i) (*data)[i] = static_cast<std::uint8_t>(i * 59 + i / 431);
+    http::Router router;
+    router.add(http::Method::Get, "/page/{id:int}", [data](const http::Request& req) {
+        const auto id = static_cast<std::size_t>(req.route_i32("id").value_or(-1));
+        if (id >= max_depth || !req.on_reactor_thread) return http::Response::text("Invalid page", 400);
+        return http::Response::aeds_shared(data, std::span(*data).subspan(id * page, page));
+    }, {.rate_policy = http::RatePolicy::Query, .nonblocking_fast_path = true});
+    router.add(http::Method::Post, "/upload/{bytes:int}", [data](const http::Request& req) {
+        const auto size = static_cast<std::size_t>(req.route_i32("bytes").value_or(-1));
+        if (size > data->size() || req.on_reactor_thread ||
+            !std::ranges::equal(req.body, std::span(*data).first(size))) return http::Response::text("Bad upload", 400);
+        return http::Response::text("ok");
+    }, {.rate_policy = http::RatePolicy::Query});
+
+    for (const bool encrypted : {false, true}) {
+        http::RequestPipelineConfig cfg;
+        cfg.enable_tcp_tls = encrypted;
+        cfg.tls_pq_only = true;
+        cfg.tls_identity = identity;
+        cfg.work_threads = 2;
+        cfg.query_rate_per_sec = 2'000'000;
+        http::HttpServer server(router, std::move(cfg));
+        server.bind_and_start("127.0.0.1", 0, 1);
+        std::optional<test::LoopbackTlsClient> tls_client;
+        std::optional<sys::BlockingSocket> tcp;
+        if (encrypted) tls_client.emplace(server.bound_port(), identity->cert_chain_der.front(), "http/1.1");
+        else tcp.emplace(sys::BlockingSocket::connect_tcp("127.0.0.1", server.bound_port(), 5000));
+        std::array<std::uint8_t, 64 * 1024> buffer;
+        std::vector<std::uint8_t> received;
+        auto& plain = encrypted ? tls_client->plain : received;
+        plain.reserve(buffer.size());
+        struct Case { std::size_t depth, upload, batches; };
+        for (const auto [depth, upload, batches] :
+             {Case{1, 0, 4096}, Case{max_depth, 0, 2048}, Case{1, 65536, 1024}, Case{1, max_upload, 128}}) {
+            std::string wire;
+            if (upload) {
+                wire = std::format("POST /upload/{} HTTP/1.1\r\nHost: localhost\r\nOrigin: {}://localhost\r\n"
+                                   "Content-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n",
+                                   upload, encrypted ? "https" : "http", upload);
+                wire.append(reinterpret_cast<const char*>(data->data()), upload);
+            } else {
+                for (std::size_t i = 0; i < depth; ++i)
+                    wire += std::format("GET /page/{} HTTP/1.1\r\nHost: localhost\r\n"
+                        "User-Agent: FsusBlog loopback benchmark\r\nAccept: application/octet-stream\r\n"
+                        "Accept-Encoding: gzip, deflate, br\r\nAccept-Language: en-US,en;q=0.9\r\n"
+                        "Sec-Fetch-Site: same-origin\r\nConnection: keep-alive\r\n\r\n", i);
+            }
+            const auto length = std::format("\r\nContent-Length: {}\r\n", upload ? 2 : page);
+            auto exchange = [&] {
+                plain.clear();
+                if (encrypted) tls_client->send(as_bytes(wire));
+                else tcp->write_all(as_bytes(wire));
+                std::size_t pos = 0;
+                for (std::size_t i = 0; i < depth; ++i) {
+                    const auto expected = upload ? as_bytes("ok") : std::span<const std::uint8_t>(*data).subspan(i * page, page);
+                    for (;;) {
+                        if (pos < plain.size()) {
+                            const std::string_view response(reinterpret_cast<const char*>(plain.data() + pos), plain.size() - pos);
+                            const auto end = response.find("\r\n\r\n");
+                            if (end != response.npos) {
+                                if (!response.starts_with("HTTP/1.1 200 ") || !response.substr(0, end + 2).contains(length))
+                                    throw std::runtime_error("Bad HTTP/1.1 status or length");
+                                if (response.size() >= end + 4 + expected.size()) {
+                                    pos += end + 4;
+                                    if (!std::ranges::equal(std::span(plain).subspan(pos, expected.size()), expected))
+                                        throw std::runtime_error("Bad HTTP/1.1 response order or body");
+                                    pos += expected.size();
+                                    break;
+                                }
+                            }
+                        }
+                        if (plain.size() >= buffer.size()) throw std::runtime_error("Oversize HTTP/1.1 batch");
+                        if (encrypted) tls_client->receive();
+                        else {
+                            const auto n = tcp->read_some(buffer);
+                            if (!n) throw std::runtime_error("Short HTTP/1.1 batch");
+                            plain.insert(plain.end(), buffer.begin(), buffer.begin() + n);
+                        }
+                    }
+                }
+                if (pos != plain.size()) throw std::runtime_error("Unexpected HTTP/1.1 batch suffix");
+            };
+            for (std::size_t i = 0; i < batches / 16; ++i) exchange();
+            std::vector<std::int64_t> samples(batches);
+            const auto start = monotonic_ns();
+            for (auto& sample : samples) {
+                const auto issue = monotonic_ns();
+                exchange();
+                sample = monotonic_ns() - issue;
+            }
+            const auto elapsed = monotonic_ns() - start;
+            std::ranges::sort(samples);
+            std::cout << std::format("H1 {} depth={} upload={} batches={} {:.0f} req/s batch p50={:.2f} us p99={:.2f} us\n",
+                encrypted ? "tls" : "tcp", depth, upload, batches, 1e9 * batches * depth / elapsed,
+                samples[batches / 2] / 1e3, samples[batches * 99 / 100] / 1e3);
+        }
+        server.stop();
+    }
+}
+
+// Isolate DATA framing, body growth and flow control from sockets and TLS.
+void run_h2_upload_benchmarks() {
+    constexpr std::size_t bytes = 2 * 1024 * 1024;
+    std::vector<std::uint8_t> body(bytes);
+    for (std::size_t i = 0; i < bytes; ++i) body[i] = static_cast<std::uint8_t>(i * 31 + i / 1231);
+    // Static POST, http, /, then literal :authority and content-length.
+    std::vector<std::uint8_t> headers{0x83, 0x86, 0x84, 1, 1, 'x', 15, 13};
+    const auto length = std::to_string(bytes);
+    headers.push_back(static_cast<std::uint8_t>(length.size()));
+    headers.insert(headers.end(), length.begin(), length.end());
+    for (const std::size_t chunk : {1024, 16384}) {
+        http2::Connection conn;
+        std::uint32_t stream = 1;
+        unsigned dispatched = 0, replies = 0;
+        const auto sink = [&](auto header, auto, const http2::Connection::Owner&) {
+            if (header[3] == 1 && (header[4] & 1)) ++replies;
+            return header[3] != 3 && header[3] != 7;
+        };
+        const auto dispatch = [&](std::uint32_t id, http::Request& req) -> std::optional<http::Response> {
+            if (id != stream || req.method != http::Method::Post || !std::ranges::equal(req.body, body))
+                throw std::runtime_error("Invalid HTTP/2 upload");
+            ++dispatched;
+            return http::Response::text("", 204);
+        };
+        if (!conn.begin(sink) || !conn.accept({{}, 0, 4, 0}, sink, dispatch))
+            throw std::runtime_error("Bad upload settings");
+        auto upload = [&] {
+            if (!conn.accept({headers, stream, 1, 4}, sink, dispatch))
+                throw std::runtime_error("Bad upload headers");
+            for (std::size_t pos = 0; pos < bytes; pos += chunk) {
+                const auto flags = static_cast<std::uint8_t>(pos + chunk == bytes);
+                if (!conn.accept({std::span(body).subspan(pos, chunk), stream, 0, flags}, sink, dispatch))
+                    throw std::runtime_error("Bad upload DATA");
+            }
+            if (dispatched != stream / 2 + 1 || replies != dispatched)
+                throw std::runtime_error("Incomplete HTTP/2 upload");
+            stream += 2;
+        };
+        for (int i = 0; i < 4; ++i) upload();
+        std::array<std::int64_t, 64> samples;
+        const auto start = monotonic_ns();
+        for (auto& sample : samples) {
+            const auto issue = monotonic_ns();
+            upload();
+            sample = monotonic_ns() - issue;
+        }
+        const auto elapsed = monotonic_ns() - start;
+        std::ranges::sort(samples);
+        std::cout << std::format("H2 upload={} chunk={} n={} {:.1f} MiB/s p50={:.2f} us p95={:.2f} us\n",
+            bytes, chunk, samples.size(), 1e9 * bytes * samples.size() / (elapsed * 1048576.0),
+            samples[samples.size() / 2] / 1e3, samples[samples.size() * 95 / 100] / 1e3);
+    }
 }
 
 // Keep a latency-sensitive TLS client on the reactor that is also serving
@@ -300,16 +464,64 @@ void run_handoff_benchmarks() {
     server.stop();
 }
 
+// Many small writes share one ACK and one event drain. Include both ends
+// of the stream lookup and completion paths in each measured batch.
+void run_quic_multiplex(quic::QuicConnection& client, quic::QuicConnection& server, auto&& exchange) {
+    constexpr std::size_t streams = 64, bytes = 16, rounds = 4096;
+    std::array<std::uint64_t, streams> ids;
+    std::array<std::vector<std::uint8_t>, streams> out;
+    std::vector<std::uint8_t> input(streams * bytes * rounds);
+    for (std::size_t i = 0; i < input.size(); ++i) input[i] = static_cast<std::uint8_t>(i / 137 + i * 13);
+    for (std::size_t i = 0; i < streams; ++i) {
+        ids[i] = client.open_local_bidi_stream().value();
+        out[i].reserve(rounds * bytes);
+    }
+    std::vector<quic::QuicStreamEvent> events;
+    std::vector<double> samples(rounds);
+    const auto before = server.stats();
+    const auto begin = std::chrono::steady_clock::now();
+    for (std::size_t n = 0; n < rounds; ++n) {
+        const auto start = std::chrono::steady_clock::now();
+        for (std::size_t i = 0; i < streams; ++i) {
+            const auto data = std::span(input).subspan((i * rounds + n) * bytes, bytes);
+            if (client.write_stream(ids[i], data, n + 1 == rounds) != bytes)
+                throw std::runtime_error("QUIC multiplex write stalled");
+        }
+        exchange();
+        server.drain_stream_events_into(events);
+        if (events.size() != streams) throw std::runtime_error("QUIC missing stream events");
+        for (const auto& event : events) {
+            const auto i = event.stream_id >> 2;
+            bool fin = false;
+            if (i >= streams || event.stream_id != ids[i] || !event.readable ||
+                server.read_stream(ids[i], out[i], bytes, fin) != bytes || fin != (n + 1 == rounds) || event.fin != fin)
+                throw std::runtime_error("QUIC multiplex delivery failed");
+        }
+        samples[n] = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - start).count();
+    }
+    const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count();
+    const auto after = server.stats();
+    for (std::size_t i = 0; i < streams; ++i) {
+        if (!std::ranges::equal(out[i], std::span(input).subspan(i * rounds * bytes, rounds * bytes)))
+            throw std::runtime_error("QUIC multiplex stream corruption");
+    }
+    std::ranges::sort(samples);
+    std::cout << std::format("  QUIC mux streams={} bytes={} batches={} {:.0f} writes/s batch p50={:.2f} us p99={:.2f} us rx={} tx={}\n",
+        streams, bytes, rounds, streams * rounds / elapsed, samples[rounds / 2], samples[rounds * 99 / 100],
+        after.packets_in - before.packets_in, after.packets_out - before.packets_out);
+}
+
 // Exercise both endpoints of a persistent encrypted stream without socket or scheduler noise.
 // One-byte sends stress sparse ACK history. Full packets stress the bulk data and credit paths.
-void run_quic_benchmarks() {
+void run_quic_benchmarks(bool reorder = false) {
     using namespace quic;
     const auto identity = std::make_shared<crypto::TlsIdentity>(
         crypto::generate_self_signed_p256_identity("localhost"));
     const auto client_id = ConnectionId::from_span(as_bytes("client01")).value();
     const auto initial = ConnectionId::from_span(as_bytes("initial1")).value();
     const auto server_id = ConnectionId::from_span(as_bytes("server01")).value();
-    for (const std::size_t bytes : {1, 1200}) {
+    for (const std::size_t bytes : {1, 1200, 16 * 1200, 0}) {
+        if ((bytes > 1200) != reorder) continue;
         std::int64_t now = 1'000'000'000;
         QuicConnectionConfig cfg{};
         cfg.role = QuicRole::Client;
@@ -317,16 +529,28 @@ void run_quic_benchmarks() {
         cfg.role = QuicRole::Server;
         cfg.tls_identity = identity;
         QuicConnection server(cfg, server_id, initial, client_id, now);
-        std::array<std::uint8_t, MaxUdpDatagramBytes> packet;
+        std::array<std::array<std::uint8_t, MaxUdpDatagramBytes>, 16> packets;
+        std::array<std::size_t, 16> lengths;
+        std::size_t reversed = 0;
         const auto deliver = [&](QuicConnection& src, QuicConnection& dst) {
-            const auto slot = [&]() noexcept { return std::span<std::uint8_t>(packet); };
-            const auto send = [&](std::size_t len) {
-                if (!dst.on_datagram_inplace(std::span(packet).first(len), now)) {
+            std::size_t count = 0;
+            const auto slot = [&]() noexcept { return std::span<std::uint8_t>(packets[count]); };
+            const auto receive = [&](std::size_t index, std::size_t len) {
+                if (!dst.on_datagram_inplace(std::span(packets[index]).first(len), now))
                     throw std::runtime_error("QUIC benchmark peer rejected a packet");
-                }
                 return true;
             };
-            src.poll_transmit_direct(now, slot, send);
+            const auto send = [&](std::size_t len) {
+                if (!reorder || &src != &client || !client.is_established()) return receive(0, len);
+                lengths[count++] = len;
+                return true;
+            };
+            src.poll_transmit_direct(now, slot, send, packets.size());
+            if (count > 1) ++reversed;
+            while (count) {
+                --count;
+                receive(count, lengths[count]);
+            }
         };
         const auto exchange = [&]() {
             client.on_timeout(now);
@@ -341,8 +565,12 @@ void run_quic_benchmarks() {
             now += 5'000'000;
         }
         if (!client.is_established() || !server.is_established()) throw std::runtime_error("QUIC handshake");
+        if (bytes == 0) {
+            run_quic_multiplex(client, server, exchange);
+            continue;
+        }
         const auto stream = client.open_local_bidi_stream().value();
-        const std::size_t rounds = bytes == 1 ? 65536 : 16384;
+        const std::size_t rounds = reorder ? 2048 : (bytes == 1 ? 65536 : 16384);
         std::vector<std::uint8_t> input(rounds * bytes);
         for (std::size_t i = 0; i < input.size(); ++i) input[i] = static_cast<std::uint8_t>(i * 13 + i / 277);
         std::vector<std::uint8_t> output;
@@ -354,16 +582,218 @@ void run_quic_benchmarks() {
             if (client.write_stream(stream, std::span(input).subspan(i * bytes, bytes), i + 1 == rounds) != bytes) {
                 throw std::runtime_error("QUIC stream stalled");
             }
-            exchange();
-            if (server.read_stream(stream, output, bytes, fin) != bytes || fin != (i + 1 == rounds)) {
-                throw std::runtime_error("QUIC stream truncated");
+            const auto end = (i + 1) * bytes;
+            for (unsigned turn = 0; output.size() < end && turn < (reorder ? 256u : 1u); ++turn) {
+                exchange();
+                (void)server.read_stream(stream, output, end - output.size(), fin);
             }
+            if (output.size() != end || fin != (i + 1 == rounds)) throw std::runtime_error("QUIC stream truncated");
         }
         const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count();
-        if (output != input) throw std::runtime_error("QUIC stream corrupted");
+        if (output != input || (reorder && reversed < rounds)) throw std::runtime_error("QUIC stream corruption or missing reorder");
         const auto after = server.stats();
         std::cout << std::format("  QUIC {} B n={} {:.0f} writes/s {:.2f} MiB/s rx={} tx={}\n",
             bytes, rounds, rounds / elapsed, input.size() / (1048576.0 * elapsed),
+            after.packets_in - before.packets_in, after.packets_out - before.packets_out);
+    }
+}
+
+// Authenticated HTTP/3 over an in-memory link. Wall time measures CPU work
+// at both endpoints. The synthetic clock supplies transport deadlines only.
+// Real UDP loopback through the production HTTP/3 reactor. The client waits
+// for socket readiness or recovery deadlines instead of spinning between sends.
+void run_http3_udp_benchmarks() {
+    using namespace quic;
+    constexpr std::size_t depth_limit = 16, bulk = 48 * 1024;
+    auto content = std::make_shared<std::vector<std::uint8_t>>(bulk + depth_limit);
+    for (std::size_t i = 0; i < content->size(); ++i) (*content)[i] = static_cast<std::uint8_t>(i * 13 + i / 191);
+    http::Router router;
+    router.add(http::Method::Get, "/udp/{offset:int}", [content](const http::Request& req) {
+        const auto index = req.route_i32("offset").value_or(-1);
+        if (index < 0 || index > static_cast<int>(depth_limit)) return http::Response::text("Bad index", 400);
+        const auto size = index == static_cast<int>(depth_limit) ? bulk : 1536;
+        return http::Response::aeds_shared(content, std::span(*content).subspan(index, size));
+    }, {.rate_policy = http::RatePolicy::Query, .nonblocking_fast_path = true});
+    http::RequestPipelineConfig cfg{};
+    cfg.enable_http3 = true;
+    cfg.tls_identity = std::make_shared<crypto::TlsIdentity>(crypto::generate_self_signed_p256_identity("localhost"));
+    cfg.query_rate_per_sec = 1'000'000;
+    http::HttpServer server(router, std::move(cfg));
+    server.bind_and_start("127.0.0.1", 0, 2);
+    if (!server.bound_http3_port()) throw std::runtime_error("HTTP/3 UDP listener");
+    const auto endpoint = sys::udp_endpoint_from_ip("127.0.0.1", server.bound_http3_port()).value();
+    const auto fd = sys::create_nonblocking_udp_client(false);
+    if (fd < 0) throw std::runtime_error("HTTP/3 UDP socket");
+    struct Close { int fd; ~Close() { sys::close_fd(fd); } } close{fd};
+    sys::EventPoller poller;
+    poller.add_or_modify(fd, 1, true, false);
+    std::array<sys::EventPoller::Event, 4> ready;
+    std::array<std::array<std::uint8_t, 2048>, 64> packets;
+    std::array<std::uint8_t*, 64> buffers;
+    for (std::size_t i = 0; i < buffers.size(); ++i) buffers[i] = packets[i].data();
+    std::array<sys::UdpPacketMeta, 64> meta;
+    QuicConnectionConfig ccfg{};
+    ccfg.role = QuicRole::Client;
+    http3::ClientConnection client(ccfg, ConnectionId::from_span(as_bytes("udpcli01")).value(),
+                                   ConnectionId::from_span(as_bytes("udpinit1")).value(), monotonic_ns());
+    const auto send = [&](auto data) {
+        bool blocked = false;
+        if (sys::udp_sendto_nonblocking(fd, data, endpoint, blocked) != static_cast<std::ptrdiff_t>(data.size()))
+            throw std::runtime_error("HTTP/3 UDP send");
+        return true;
+    };
+    const auto drive = [&](auto done) {
+        const auto deadline = monotonic_ns() + 5'000'000'000LL;
+        for (;;) {
+            const auto now = monotonic_ns();
+            if (now >= deadline || client.is_closed() || client.is_draining())
+                throw std::runtime_error("HTTP/3 UDP deadline or close");
+            client.on_timeout(now);
+            client.poll_transmit(now, send, 64);
+            if (done()) return;
+            bool blocked = false;
+            const auto count = sys::udp_recv_batch(fd, buffers, packets.front().size(), meta, blocked);
+            if (!count) {
+                if (!blocked) throw std::runtime_error("HTTP/3 UDP receive");
+                const auto wait = std::clamp<std::int64_t>(client.next_deadline_ns() - now, 10'000, 10'000'000);
+                (void)poller.wait_ns(ready, wait);
+                continue;
+            }
+            for (std::size_t i = 0; i < count; ++i) {
+                if (meta[i].peer != endpoint || !client.on_datagram(std::span(packets[i]).first(meta[i].size), now))
+                    throw std::runtime_error("HTTP/3 UDP datagram");
+            }
+        }
+    };
+    drive([&] { return client.is_established() && client.peer_settings_received(); });
+    struct Case { std::size_t depth, bytes, rounds; };
+    for (const auto [depth, bytes, rounds] : {Case{1, 1536, 2048}, Case{16, 1536, 512}, Case{1, bulk, 512}}) {
+        std::array<std::string, depth_limit> paths;
+        std::array<std::uint64_t, depth_limit> ids;
+        const auto first = bytes == bulk ? depth_limit : 0;
+        for (std::size_t i = 0; i < depth; ++i) paths[i] = std::format("/udp/{}", first + i);
+        const auto batch = [&] {
+            for (std::size_t i = 0; i < depth; ++i)
+                ids[i] = client.send_request("GET", "localhost", paths[i]).value();
+            drive([&] {
+                for (std::size_t i = 0; i < depth; ++i) {
+                    const auto* r = client.response(ids[i]);
+                    if (!r || r->reset) throw std::runtime_error("HTTP/3 UDP stream reset");
+                    if (!r->complete) return false;
+                }
+                return true;
+            });
+            for (std::size_t i = 0; i < depth; ++i) {
+                const auto* r = client.response(ids[i]);
+                if (r->status != 200 || !std::ranges::equal(r->body, std::span(*content).subspan(first + i, bytes)))
+                    throw std::runtime_error("Incorrect HTTP/3 UDP response");
+            }
+        };
+        for (int n = 0; n < 32; ++n) batch();
+        std::vector<std::int64_t> samples(rounds);
+        const auto before = client.quic().stats();
+        const auto start = monotonic_ns();
+        for (auto& sample : samples) {
+            const auto issue = monotonic_ns();
+            batch();
+            sample = monotonic_ns() - issue;
+        }
+        const auto elapsed = monotonic_ns() - start;
+        const auto after = client.quic().stats();
+        std::ranges::sort(samples);
+        std::cout << std::format("H3 UDP depth={} bytes={} batches={} {:.1f} req/s batch p50={:.2f} us p99={:.2f} us rx={} tx={}\n",
+            depth, bytes, rounds, 1e9 * rounds * depth / elapsed, samples[rounds / 2] / 1e3, samples[rounds * 99 / 100] / 1e3,
+            after.packets_in - before.packets_in, after.packets_out - before.packets_out);
+    }
+    server.stop();
+}
+
+void run_http3_benchmarks() {
+    using namespace quic;
+    std::int64_t now = 1'000'000'000;
+    const auto client_id = ConnectionId::from_span(as_bytes("client01")).value();
+    const auto initial = ConnectionId::from_span(as_bytes("initial1")).value();
+    const auto server_id = ConnectionId::from_span(as_bytes("server01")).value();
+    QuicConnectionConfig cfg{};
+    cfg.role = QuicRole::Client;
+    cfg.alpn = "h3";
+    http3::ClientConnection client(cfg, client_id, initial, now);
+    cfg.role = QuicRole::Server;
+    cfg.tls_identity = std::make_shared<crypto::TlsIdentity>(crypto::generate_self_signed_p256_identity("localhost"));
+    http3::ServerConnection server(cfg, server_id, initial, client_id, now);
+    auto content = std::make_shared<std::vector<std::uint8_t>>(2 * 1024 * 1024);
+    for (std::size_t i = 0; i < content->size(); ++i) (*content)[i] = static_cast<std::uint8_t>(i * 53 + i / 197);
+    const auto page = std::span<const std::uint8_t>(*content).first(1536);
+    std::span<const std::uint8_t> upload;
+    unsigned dispatched = 0;
+    const auto dispatch = [&](std::uint64_t, http::Request& req) -> std::optional<http::Response> {
+        if (req.method != (upload.empty() ? http::Method::Get : http::Method::Post) ||
+            req.path != "/bench" || !std::ranges::equal(req.body, upload))
+            throw std::runtime_error("Incorrect HTTP/3 request");
+        ++dispatched;
+        return http::Response::aeds_shared(content, page);
+    };
+    std::array<std::uint8_t, MaxUdpDatagramBytes> packet;
+    const auto slot = [&]() noexcept { return std::span(packet); };
+    const auto exchange = [&] {
+        client.on_timeout(now);
+        server.on_timeout(now);
+        client.quic().poll_transmit_direct(now, slot, [&](std::size_t n) {
+            if (!server.on_datagram_inplace(std::span(packet).first(n), now, dispatch))
+                throw std::runtime_error("HTTP/3 server receive");
+            return true;
+        }, 64);
+        now += 100'000;
+        server.poll_transmit_direct(now, slot, [&](std::size_t n) {
+            if (!client.on_datagram(std::span(packet).first(n), now))
+                throw std::runtime_error("HTTP/3 client receive");
+            return true;
+        }, 64);
+        now += 100'000;
+    };
+    for (int i = 0; i < 16; ++i) { exchange(); now += 5'000'000; }
+    if (!client.is_established() || !server.is_established() || !client.peer_settings_received())
+        throw std::runtime_error("HTTP/3 handshake");
+    struct Case { std::size_t size, requests; };
+    for (const auto [size, requests] : {Case{0, 2048}, Case{256 * 1024, 128}, Case{2 * 1024 * 1024, 32}}) {
+        upload = std::span(*content).first(size);
+        const auto declared = std::to_string(size);
+        const std::array<std::pair<std::string_view, std::string_view>, 1> headers{{{"content-length", declared}}};
+        const auto request = [&] {
+            const auto previous = dispatched;
+            const auto id = client.send_request(size ? "POST" : "GET", "localhost", "/bench", headers, upload);
+            if (!id) throw std::runtime_error("HTTP/3 request rejected");
+            for (unsigned round = 0; round < 4096; ++round) {
+                exchange();
+                const auto* r = client.response(*id);
+                if (r && r->reset) throw std::runtime_error(std::format("HTTP/3 reset {}", r->reset_error_code));
+                if (!r || !r->complete) continue;
+                if (dispatched != previous + 1 || r->reset || r->status != 200 || !std::ranges::equal(r->body, page))
+                    throw std::runtime_error("Incorrect HTTP/3 response");
+                return;
+            }
+            throw std::runtime_error(std::format("HTTP/3 stalled: upload={} id={} dispatched={} active={} queued={} pending={} "
+                "server-tx={} client-tx={} loss={}+{} inflight={}+{} window={} updates={}",
+                size, *id, dispatched, server.active_stream_count(), client.quic().stream_send_buffered(*id),
+                server.quic().stream_readable_bytes(*id), server.quic().stats().packets_out, client.quic().stats().packets_out,
+                server.quic().stats().packets_lost, client.quic().stats().packets_lost,
+                server.quic().stats().bytes_in_flight, client.quic().stats().bytes_in_flight,
+                client.quic().stats().cwnd_bytes, server.quic().stats().bdp_window_grows));
+        };
+        for (std::size_t i = 0; i < requests / 8; ++i) request();
+        std::vector<std::int64_t> samples(requests);
+        const auto before = server.quic().stats();
+        const auto start = monotonic_ns();
+        for (auto& sample : samples) {
+            const auto issue = monotonic_ns();
+            request();
+            sample = monotonic_ns() - issue;
+        }
+        const auto elapsed = monotonic_ns() - start;
+        const auto after = server.quic().stats();
+        std::ranges::sort(samples);
+        std::cout << std::format("H3 upload={} n={} {:.1f} req/s p50={:.2f} us p95={:.2f} us rx={} tx={}\n",
+            size, requests, 1e9 * requests / elapsed, samples[requests / 2] / 1e3, samples[requests * 95 / 100] / 1e3,
             after.packets_in - before.packets_in, after.packets_out - before.packets_out);
     }
 }
@@ -856,6 +1286,22 @@ void run_microbenchmarks() {
     double route_ns = static_cast<double>(monotonic_ns() - t0) / 200000.0;
     std::cout << std::format("  Radix Router Param Match    : {:8.1f} ns/op\n", route_ns);
 
+    // Indexed field multiplicity is part of proxy and mutation admission.
+    http::Request headers;
+    for (int i = 0; i < 20; ++i) headers.add_header(std::format("X-Field-{}", i), "value");
+    headers.add_header_sv("x-forwarded-for", "192.0.2.58");
+    headers.add_header_sv("x-forwarded-proto", "https");
+    headers.add_header_sv("origin", "https://example.test");
+    headers.mark_headers_indexed();
+    t0 = monotonic_ns();
+    for (int i = 0; i < 200000; ++i) {
+        const auto n = headers.header_count("X-Forwarded-For") + headers.header_count("X-Forwarded-Proto") +
+                       headers.header_count("Origin") + headers.header_count("Sec-Fetch-Site");
+        sink = static_cast<std::uint8_t>(sink ^ n);
+    }
+    const auto counts_ns = static_cast<double>(monotonic_ns() - t0) / 200000.0;
+    std::cout << std::format("  Admission header counts (4) : {:8.1f} ns/op\n", counts_ns);
+
     // 6. Block-Max WAND search latency & LSM incremental 1-doc rebuild on 1,500 docs
     std::vector<contracts::PublishedArticleRecord> docs(1500);
     for (std::size_t i = 0; i < docs.size(); ++i) {
@@ -1014,6 +1460,18 @@ void run_search_worker_compare() {
 int main(int argc, char** argv) {
     bool compare_search = false;
     for (int i = 1; i < argc; ++i) {
+        if (std::string_view(argv[i]) == "--h3-udp") {
+            run_http3_udp_benchmarks();
+            return 0;
+        }
+        if (std::string_view(argv[i]) == "--http3") {
+            run_http3_benchmarks();
+            return 0;
+        }
+        if (std::string_view(argv[i]) == "--quic-reorder") {
+            run_quic_benchmarks(true);
+            return 0;
+        }
         if (std::string_view(argv[i]) == "--quic") {
             run_quic_benchmarks();
             return 0;
@@ -1028,6 +1486,14 @@ int main(int argc, char** argv) {
         }
         if (std::string_view(argv[i]) == "--aead") {
             run_aead_benchmarks();
+            return 0;
+        }
+        if (std::string_view(argv[i]) == "--h2-upload") {
+            run_h2_upload_benchmarks();
+            return 0;
+        }
+        if (std::string_view(argv[i]) == "--http1") {
+            run_http1_benchmarks();
             return 0;
         }
         if (std::string_view(argv[i]) == "--transport") {
