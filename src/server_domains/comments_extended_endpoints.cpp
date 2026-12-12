@@ -486,7 +486,7 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
 
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
         auto actor = runtime.require_reader(conn.get(), req);
-        wire::Writer w;
+        auto w = wire::Writer::for_aeds_frame();
         auto rows = conn.get().query_args("SELECT c.id "
             "FROM public.comment c "
             "JOIN public.comment_account_owner o ON o.article_id = c.article_id AND o.comment_id = c.id "
@@ -496,7 +496,7 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
         for (const auto& row : rows.rows) {
             w.i64(row[0].as_i64());
         }
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::CommentAuthorEligibility, w.written()));
+        auto resp = http::Response::aeds_owned(wire::Aeds::seal_writer(std::move(w), wire::FrameType::CommentAuthorEligibility));
         resp.set_no_store();
         resp.set_header(wire::headers::CommentAuthorEditEnabled, "1");
         return resp;
@@ -810,7 +810,7 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
         auto rows = db.query(sql, params);
         const bool more = rows.row_count() > 24;
         const std::size_t cnt = std::min<std::size_t>(24, rows.row_count());
-        wire::Writer w;
+        auto w = wire::Writer::for_aeds_frame();
         w.boolean(more).i32(static_cast<std::int32_t>(cnt));
         for (std::size_t i = 0; i < cnt; ++i) {
             const auto& r = rows[i];
@@ -842,7 +842,7 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
             w.i32(art).i64(cid).text(body, 4096)
              .i32(st).i32(appeal_code).text(dec_reason, 4000).boolean(editable);
         }
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::CommentAuthorAppeals, w.written()));
+        auto resp = http::Response::aeds_owned(wire::Aeds::seal_writer(std::move(w), wire::FrameType::CommentAuthorAppeals));
         resp.set_no_store();
         resp.set_header(wire::headers::CommentAuthorEditEnabled, "1");
         return resp;
@@ -933,7 +933,7 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto admin = runtime.require_admin(conn.get(), req, false);
         const std::int64_t exp_ms = unix_ms_now() + 2 * 60 * 1000LL;
-        wire::Writer w;
+        auto w = wire::Writer::for_aeds_frame();
         w.i32(cnt);
 
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
@@ -1046,7 +1046,7 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
                  .i64(returned_vers[i].first).i64(returned_vers[i].second).i64(exp_ms);
             }
         });
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::AdminModerationBatchClaims, w.written()));
+        auto resp = http::Response::aeds_owned(wire::Aeds::seal_writer(std::move(w), wire::FrameType::AdminModerationBatchClaims));
         resp.set_no_store();
         return resp;
     }, {RatePolicy::Command, true});
@@ -1183,9 +1183,9 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
         for (const auto& rec : pending_ws_recipients) {
             runtime.inbox_hub.notify_reader(rec, wire::Aeds::empty_success_frame_view());
         }
-        wire::Writer w;
+        auto w = wire::Writer::for_aeds_frame();
         w.i64(batch_id).i32(cnt);
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::AdminModerationBatchReceipt, w.written()));
+        auto resp = http::Response::aeds_owned(wire::Aeds::seal_writer(std::move(w), wire::FrameType::AdminModerationBatchReceipt));
         resp.set_no_store();
         resp.set_header(wire::headers::AdminPermissionSession, admin.permission_session);
         return resp;
@@ -1218,14 +1218,14 @@ void map_comments_extended_endpoints(http::Router& router, ServerRuntimeContext&
         auto rows = db.query(sql, params);
         const bool more = rows.row_count() > 24;
         const std::size_t cnt = std::min<std::size_t>(24, rows.row_count());
-        wire::Writer w;
+        auto w = wire::Writer::for_aeds_frame();
         w.boolean(more).i32(static_cast<std::int32_t>(cnt));
         for (std::size_t i = 0; i < cnt; ++i) {
             const auto& r = rows[i];
             w.i64(r[0].as_i64()).i32(r[1].as_i32()).i64(r[2].as_i64())
              .text(r[3].as_str(), 4096).text(r[4].as_str(), 4000);
         }
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::AdminCommentAppeals, w.written()));
+        auto resp = http::Response::aeds_owned(wire::Aeds::seal_writer(std::move(w), wire::FrameType::AdminCommentAppeals));
         resp.set_no_store();
         resp.set_header(wire::headers::AdminPermissionSession, admin.permission_session);
         return resp;

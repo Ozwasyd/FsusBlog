@@ -767,7 +767,7 @@ void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeC
     add_admin_cached_route(router, runtime, Method::Get, wire::routes::AdminAppearanceCatalog, [&runtime](const AuthenticatedActor& admin, const http::Request&) {
         auto pkgs_ptr = scan_appearance_catalog_cached(runtime, true);
         const auto& pkgs = *pkgs_ptr;
-        wire::Writer w;
+        auto w = wire::Writer::for_aeds_frame();
         w.i32(static_cast<std::int32_t>(pkgs.size()));
         for (const auto& p : pkgs) {
             w.text(p.id, wire::limits::AdminAppearanceIdBytes)
@@ -775,7 +775,7 @@ void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeC
              .text(p.digest, wire::limits::AdminAppearanceDigestBytes)
              .boolean(p.is_font);
         }
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::AdminAppearanceCatalog, w.written()));
+        auto resp = http::Response::aeds_owned(wire::Aeds::seal_writer(std::move(w), wire::FrameType::AdminAppearanceCatalog));
         resp.set_no_store();
         resp.set_header(wire::headers::AdminPermissionSession, admin.permission_session);
         return resp;
@@ -798,7 +798,7 @@ void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeC
         bool has_more = rows.row_count() > page_limit;
         std::size_t cnt = std::min<std::size_t>(page_limit, rows.row_count());
         std::int64_t next_before = (has_more && cnt > 0) ? rows[cnt - 1][0].as_i64() : 0;
-        wire::Writer w;
+        auto w = wire::Writer::for_aeds_frame();
         w.i64(next_before).i32(static_cast<std::int32_t>(cnt));
         for (std::size_t i = 0; i < cnt; ++i) {
             const auto& r = rows[i];
@@ -806,7 +806,7 @@ void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeC
              .boolean(r[3].as_bool()).text(r[4].as_str(), 64).text(r[5].as_str(), 64)
              .text(r[6].as_str(), 96).text(r[7].as_str(), 96);
         }
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::AdminAppearanceHistory, w.written()));
+        auto resp = http::Response::aeds_owned(wire::Aeds::seal_writer(std::move(w), wire::FrameType::AdminAppearanceHistory));
         resp.set_no_store();
         resp.set_header(wire::headers::AdminPermissionSession, admin.permission_session);
         return resp;

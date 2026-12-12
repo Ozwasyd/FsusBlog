@@ -2648,13 +2648,13 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
             if (auto media = input.media_by_article.find(rec.id); media != input.media_by_article.end()) {
                 auto& rows = media->second;
                 std::ranges::sort(rows, {}, &SnapshotBuildInput::RawMediaRow::ordinal);
-                wire::Writer w;
+                auto w = wire::Writer::for_aeds_frame();
                 w.i32(rec.id).i64(rec.published_generation).i32(static_cast<std::int32_t>(rows.size()));
                 for (const auto& row : rows) {
                     w.fixed_bytes(row.digest).i32(row.format).i32(row.length).i32(row.width).i32(row.height);
                 }
                 snap->public_article_media_frames.emplace(rec.id,
-                    wire::Aeds::encode(wire::FrameType::PublicArticleMedia, w.written()));
+                    wire::Aeds::seal_writer(std::move(w), wire::FrameType::PublicArticleMedia));
             }
         }
         input.media_by_article.clear();

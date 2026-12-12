@@ -305,7 +305,7 @@ http::Response handle_author_article_page_query(
             });
     }
 
-    wire::Writer w;
+    auto w = wire::Writer::for_aeds_frame();
     w.i32(std::max(total, static_cast<std::int32_t>(cnt)));
     w.i32(next_id);
     w.i32(static_cast<std::int32_t>(cnt));
@@ -335,7 +335,7 @@ http::Response handle_author_article_page_query(
             w.i32(0);
         }
     }
-    auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::AuthorArticlePage, w.written()));
+    auto resp = http::Response::aeds_owned(wire::Aeds::seal_writer(std::move(w), wire::FrameType::AuthorArticlePage));
     resp.set_no_store();
     resp.set_header(wire::headers::AdminPermissionSession, admin.permission_session);
     return resp;
@@ -924,13 +924,13 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
             bool has_more = rows.row_count() > wire::limits::AdminArticleArchivePageSize;
             std::size_t cnt = std::min<std::size_t>(wire::limits::AdminArticleArchivePageSize, rows.row_count());
             std::int32_t next_id = (has_more && cnt > 0) ? rows[cnt - 1][0].as_i32() : 0;
-            wire::Writer w;
+            auto w = wire::Writer::for_aeds_frame();
             w.i32(next_id).i32(static_cast<std::int32_t>(cnt));
             for (std::size_t i = 0; i < cnt; ++i) {
                 w.i32(rows[i][0].as_i32()).i64(rows[i][1].as_i64()).i64(rows[i][2].as_i64())
                  .i32(rows[i][3].as_i32()).i64(rows[i][4].as_unix_ms()).text(rows[i][5].as_str(), wire::limits::TitleBytes);
             }
-            return wire::Aeds::encode(wire::FrameType::AdminArticleArchivePage, w.written());
+            return wire::Aeds::seal_writer(std::move(w), wire::FrameType::AdminArticleArchivePage);
         }, RatePolicy::Query, false, true);
 
     add_admin_route(router, runtime, Method::Get, wire::routes::AdminArticleArchivePreview,
@@ -1035,9 +1035,9 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
                         "SELECT COUNT(DISTINCT article_id)::int FROM public.article_revision_category WHERE category_id = $1", dp)->as_i32(0);
                     retained_only = std::max(0, total_refs - active_refs);
                 }
-                wire::Writer dw;
+                auto dw = wire::Writer::for_aeds_frame();
                 dw.i32(*dep_id).i32(active_refs).i32(retained_only).i32(aliases);
-                auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::AdminTaxonomyDependencies, dw.written()));
+                auto resp = http::Response::aeds_owned(wire::Aeds::seal_writer(std::move(dw), wire::FrameType::AdminTaxonomyDependencies));
                 resp.set_no_store();
                 resp.set_header(wire::headers::AdminPermissionSession, admin.permission_session);
                 return resp;
@@ -1082,7 +1082,7 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
             bool has_more = rows.row_count() > wire::limits::AdminTaxonomyPageSize;
             std::size_t cnt = std::min<std::size_t>(wire::limits::AdminTaxonomyPageSize, rows.row_count());
             std::int32_t next_id = (has_more && cnt > 0) ? rows[cnt - 1][0].as_i32() : 0;
-            wire::Writer w;
+            auto w = wire::Writer::for_aeds_frame();
             w.i32(next_id).i32(static_cast<std::int32_t>(cnt));
             for (std::size_t i = 0; i < cnt; ++i) {
                 std::int32_t pub = rows[i][2].as_i32();
@@ -1095,7 +1095,7 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
                  .text(rows[i][1].as_str(), wire::limits::TaxonomyNameBytes)
                  .i32(pub).i32(drf).i32(sch).i32(ret).i32(del).i32(retained);
             }
-            auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::AdminTaxonomyPage, w.written()));
+            auto resp = http::Response::aeds_owned(wire::Aeds::seal_writer(std::move(w), wire::FrameType::AdminTaxonomyPage));
             resp.set_no_store();
             resp.set_header(wire::headers::AdminPermissionSession, admin.permission_session);
             return resp;
@@ -1136,11 +1136,11 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
             auto cur = conn.get().query_args("SELECT name, COALESCE(description, '') FROM " + tbl + " WHERE id = $1", id);
             if (cur.empty()) throw BusinessError(Rejection::NotFound, "Taxonomy entry not found.");
             std::int64_t rev = conn.get().scalar("SELECT revision FROM public.taxonomy_epoch WHERE singleton")->as_i64(0);
-            wire::Writer w;
+            auto w = wire::Writer::for_aeds_frame();
             w.i32(id).i64(rev).text(cur[0][0].as_str(), wire::limits::TaxonomyNameBytes)
              .text(cur[0][1].as_str(), wire::limits::TaxonomyDescriptionBytes).boolean(false);
-            auto resp = http::Response::aeds_owned(wire::Aeds::encode(
-                is_tag ? wire::FrameType::AdminTagMetadata : wire::FrameType::AdminCategoryMetadata, w.written()));
+            auto resp = http::Response::aeds_owned(wire::Aeds::seal_writer(
+                std::move(w), is_tag ? wire::FrameType::AdminTagMetadata : wire::FrameType::AdminCategoryMetadata));
             resp.set_no_store();
             resp.set_header(wire::headers::AdminPermissionSession, admin.permission_session);
             return resp;
@@ -1196,11 +1196,11 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
                 { auto rel = std::move(conn); }
                 (void)runtime.publications.refresh_coalesced(runtime.pool);
             }
-            wire::Writer w;
+            auto w = wire::Writer::for_aeds_frame();
             w.i32(id).i64(new_rev).text(name, wire::limits::TaxonomyNameBytes)
              .text(desc, wire::limits::TaxonomyDescriptionBytes).boolean(changed);
-            auto resp = http::Response::aeds_owned(wire::Aeds::encode(
-                is_tag ? wire::FrameType::AdminTagMetadata : wire::FrameType::AdminCategoryMetadata, w.written()));
+            auto resp = http::Response::aeds_owned(wire::Aeds::seal_writer(
+                std::move(w), is_tag ? wire::FrameType::AdminTagMetadata : wire::FrameType::AdminCategoryMetadata));
             resp.set_no_store();
             resp.set_header(wire::headers::AdminPermissionSession, admin.permission_session);
             return resp;
@@ -1359,15 +1359,15 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
                 : encode_admin_inbox_cursor64(runtime.cursor_key, last[0].as_i64());
         }
 
-        wire::Writer w;
+        auto w = wire::Writer::for_aeds_frame();
         w.text(next_cur, 100).i32(static_cast<std::int32_t>(cnt));
         for (std::size_t i = 0; i < cnt; ++i) {
             const auto& r = rows[i];
             write_admin_inbox_row(w, r[0].as_i64(), r[1].as_uuid(), r[2].as_str(), r[3].as_i16(),
                 r[4].as_bool(), r[5].as_unix_ms(), r[6].as_i32(), shared);
         }
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode(
-            shared ? wire::FrameType::AdminInboxSharedPage : wire::FrameType::AdminInboxPage, w.written()));
+        auto resp = http::Response::aeds_owned(wire::Aeds::seal_writer(
+            std::move(w), shared ? wire::FrameType::AdminInboxSharedPage : wire::FrameType::AdminInboxPage));
         resp.set_no_store();
         resp.set_header(wire::headers::AdminPermissionSession, admin.permission_session);
         resp.set_header(wire::headers::AdminInboxNoticeEnabled, "1");
@@ -1426,7 +1426,7 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
             : "";
 
         std::int64_t last_non_internal_id = 0;
-        wire::Writer w;
+        auto w = wire::Writer::for_aeds_frame();
         write_admin_inbox_row(w, r[0].as_i64(), r[1].as_uuid(), r[2].as_str(), r[3].as_i16(),
             r[4].as_bool(), r[5].as_unix_ms(), r[6].as_i32(), shared);
         w.text(prev_cur, 100).i32(static_cast<std::int32_t>(idxs.size()));
@@ -1438,8 +1438,8 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
             w.i64(mid).i32(mr[1].as_i16()).boolean(is_int)
              .i64(mr[3].as_unix_ms()).text(mr[4].as_str(), 16000);
         }
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode(
-            shared ? wire::FrameType::AdminInboxSharedThread : wire::FrameType::AdminInboxThread, w.written()));
+        auto resp = http::Response::aeds_owned(wire::Aeds::seal_writer(
+            std::move(w), shared ? wire::FrameType::AdminInboxSharedThread : wire::FrameType::AdminInboxThread));
         resp.set_no_store();
         resp.set_header(wire::headers::AdminPermissionSession, admin.permission_session);
         resp.set_header(wire::headers::AdminInboxReplyEnabled, "1");
@@ -1631,7 +1631,7 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
         const std::int32_t retention_days = std::clamp(runtime.capabilities.site_traffic_retention_days, 30, 3650);
         const std::int32_t hourly_retention_days = std::clamp(runtime.capabilities.site_traffic_hourly_retention_days, 2, 90);
 
-        wire::Writer w;
+        auto w = wire::Writer::for_aeds_frame();
         w.boolean(enabled)
          .boolean(enabled && regions_cfg)
          .i32(window_kind)
@@ -2059,7 +2059,7 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
             for (std::int64_t d : dwell) w.i64(d);
         }
 
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::AdminSiteTraffic, w.written()));
+        auto resp = http::Response::aeds_owned(wire::Aeds::seal_writer(std::move(w), wire::FrameType::AdminSiteTraffic));
         resp.set_no_store();
         resp.set_header(wire::headers::AdminPermissionSession, admin.permission_session);
         return resp;
@@ -2204,7 +2204,7 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
             }
         }
 
-        wire::Writer w;
+        auto w = wire::Writer::for_aeds_frame();
         w.i32(art_id)
          .text(title, 256)
          .i32(window_kind)
@@ -2223,7 +2223,7 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
             w.text(reg, 7).i64(cnt);
         }
 
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::AdminSiteTrafficArticleDetail, w.written()));
+        auto resp = http::Response::aeds_owned(wire::Aeds::seal_writer(std::move(w), wire::FrameType::AdminSiteTrafficArticleDetail));
         resp.set_no_store();
         resp.set_header(wire::headers::AdminPermissionSession, admin.permission_session);
         return resp;

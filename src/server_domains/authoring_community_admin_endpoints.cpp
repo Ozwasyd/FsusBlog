@@ -1265,11 +1265,11 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         auto rows = conn.get().query_args("SELECT COALESCE(author_summary, '') FROM public.article_revision WHERE article_id = $1 AND revision = $2",
             id, target_rev);
         if (rows.empty()) throw BusinessError(Rejection::NotFound, "Revision not found.");
-        wire::Writer w;
+        auto w = wire::Writer::for_aeds_frame();
         w.i32(id);
         w.i64(target_rev);
         w.text(rows[0][0].as_str(), wire::limits::ArticleSummaryReadBytes);
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::ArticleSummary, w.written()));
+        auto resp = http::Response::aeds_owned(wire::Aeds::seal_writer(std::move(w), wire::FrameType::ArticleSummary));
         resp.set_no_store();
         return resp;
     }, {RatePolicy::Query});
@@ -1423,7 +1423,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
             std::memcpy(raw.data() + 8, mac.data(), 32);
             next_cursor = base64url_encode(raw); // 40B -> exact 54 base64url chars
         }
-        wire::Writer w;
+        auto w = wire::Writer::for_aeds_frame();
         w.i32(id);
         w.i64(base_rev);
         w.i64(std::min(pub_rev, base_rev));
@@ -1444,7 +1444,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
             w.i64(srev);
             w.text(reason, wire::limits::RollbackReasonBytes);
         }
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::RevisionHistory, w.written()));
+        auto resp = http::Response::aeds_owned(wire::Aeds::seal_writer(std::move(w), wire::FrameType::RevisionHistory));
         resp.set_no_store();
         return resp;
     }, {RatePolicy::Query});
@@ -1500,7 +1500,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
             if (!rows[0][1].as_bool()) throw BusinessError(Rejection::NotFound, "Source revision not found.");
             if (rows.row_count() != 2) throw std::logic_error("Invalid revision metadata comparison rows.");
 
-            wire::Writer w;
+            auto w = wire::Writer::for_aeds_frame();
             w.i32(id).i64(cur_rev).i64(*src_rev);
             for (const auto& row : rows.rows) {
                 w.text(row[2].as_str_view(), wire::limits::ArticleSummaryReadBytes);
@@ -1518,7 +1518,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
                 }
             }
 
-            auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::RevisionMetadataComparison, w.written()));
+            auto resp = http::Response::aeds_owned(wire::Aeds::seal_writer(std::move(w), wire::FrameType::RevisionMetadataComparison));
             resp.set_no_store();
             resp.set_header(wire::headers::ArticleCover, rows[0][5].is_null ? "none" : rows[0][5].as_str_view());
             resp.set_header(wire::headers::SourceArticleCover, rows[1][5].is_null ? "none" : rows[1][5].as_str_view());
@@ -1611,7 +1611,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
                     }
                 }
             }
-            wire::Writer w;
+            auto w = wire::Writer::for_aeds_frame();
             w.i32(id).i64(cur_rev).i64(*src_rev).boolean(ok_chain);
             if (!ok_chain) {
                 w.text("", wire::limits::BodyBytes).text("", wire::limits::BodyBytes).i32(0);
@@ -1630,16 +1630,15 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
                     }
                 }
             }
-            auto resp = http::Response::aeds_owned(wire::Aeds::encode(
-                is_edit_chain ? wire::FrameType::DraftRevisionBodyEditChain : wire::FrameType::DraftRevisionBodyInsertionChain,
-                w.written()));
+            auto resp = http::Response::aeds_owned(wire::Aeds::seal_writer(
+                std::move(w), is_edit_chain ? wire::FrameType::DraftRevisionBodyEditChain : wire::FrameType::DraftRevisionBodyInsertionChain));
             resp.set_no_store();
             return resp;
         }
         if (map_q == "properties") {
-            wire::Writer w;
+            auto w = wire::Writer::for_aeds_frame();
             w.i32(id).i64(*src_rev).i64(0).i64(0).text("", wire::limits::PropertyKeyBytes).i32(0);
-            auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::PropertyEditor, w.written()));
+            auto resp = http::Response::aeds_owned(wire::Aeds::seal_writer(std::move(w), wire::FrameType::PropertyEditor));
             resp.set_no_store();
             return resp;
         }
@@ -2725,7 +2724,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         }
         const bool has_more = rows.row_count() > 24;
         const std::size_t cnt = std::min<std::size_t>(24, rows.row_count());
-        wire::Writer w;
+        auto w = wire::Writer::for_aeds_frame();
         w.boolean(has_more);
         w.i32(static_cast<std::int32_t>(cnt));
         for (std::size_t i = 0; i < cnt; ++i) {
@@ -2736,7 +2735,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
             w.text(r[3].as_str(), wire::limits::PublicCommentHandleBytes);
             w.text(r[4].as_str(), wire::limits::AdminCommentQueueBodyBytes);
         }
-        auto resp = http::Response::aeds_owned(wire::Aeds::encode(wire::FrameType::AdminCommentQueue, w.written()));
+        auto resp = http::Response::aeds_owned(wire::Aeds::seal_writer(std::move(w), wire::FrameType::AdminCommentQueue));
         resp.set_no_store();
         resp.set_header(wire::headers::AdminPermissionSession, admin.permission_session);
         if (runtime.capabilities.admin_comment_batch) {
