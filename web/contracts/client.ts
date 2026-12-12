@@ -1,7 +1,6 @@
-import { ApiError, decodeApiError, decodeFrame, decodeSuccess, encodeFrame, encodePod, ProtocolError } from './aeds.ts';
+import { ApiError, decodeApiError, readFrame, decodeSuccess, encodeFrame, encodePod, ProtocolError } from './aeds.ts';
 import { decodeInboxReplay, validReplayCursor } from './inbox-replay.ts';
 import { decodeInboxList, decodeInboxThread, type InboxFilter } from './inbox.ts';
-import { collectBounded } from './bounded-stream.ts';
 import { decodeArticle, decodeArticleList, decodeSearch } from './public-articles.ts';
 import { decodePublicSearchV2 } from './public-search-v2.ts';
 import {
@@ -9,7 +8,6 @@ import {
   type Draft,
   FrameType,
   type Session as WireSession,
-  WireHeader,
   WireHeaders,
   WireLimits,
   WireRoutes,
@@ -84,7 +82,8 @@ export async function request<T>(
     throw new ProtocolError('Expected an AEDS response');
   }
 
-  const frame = decodeFrame(await readResponse(response));
+  if (!response.body) throw new ProtocolError('Missing AEDS response body');
+  const frame = await readFrame(response.body, expected);
   if (frame.type === FrameType.ApiError) {
     const error = decodeApiError(frame.payload, response.status);
     onAedsError?.(error, response.headers);
@@ -92,13 +91,6 @@ export async function request<T>(
   }
   if (!response.ok || frame.type !== expected) throw new ProtocolError('Unexpected AEDS response');
   return decode(frame.payload, response.headers);
-}
-
-async function readResponse(response: Response): Promise<Uint8Array> {
-  if (!response.body) throw new ProtocolError('Missing AEDS response body');
-
-  return collectBounded(response.body, WireHeader.HeaderSize + WireLimits.MaxPayloadBytes,
-    'AEDS response exceeds its byte limit', { allowLargerBacking: true });
 }
 
 function commandFrame(command: ArticleCommand): Uint8Array<ArrayBuffer> {

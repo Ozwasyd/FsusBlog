@@ -1,42 +1,10 @@
+import { crc16, prepareAedsCrc, CrcWarmupBytes } from './aeds-crc.ts';
 import { decodeFixedText, PodWriter, ProtocolError } from './binary.ts';
 import { FrameType, WireHeader, WireLayouts, WireLimits } from './wire.generated.ts';
 
 export { ProtocolError } from './binary.ts';
 
 const knownTypes: ReadonlySet<number> = new Set(Object.values(FrameType));
-const crcTable = (() => {
-  const table = new Uint16Array(8 * 256);
-  for (let byte = 0; byte < 256; byte++) {
-    let crc = byte;
-    for (let bit = 0; bit < 8; bit++) {
-      crc = (crc >>> 1) ^ ((crc & 1) === 0 ? 0 : WireHeader.CrcPolynomial);
-    }
-    table[byte] = crc;
-  }
-  // Each successive slice advances the previous remainder by one zero byte.
-  for (let i = 256; i < table.length; i++) {
-    const previous = table[i - 256];
-    table[i] = (previous >>> 8) ^ table[previous & 255];
-  }
-  return table;
-})();
-
-function crc16(payload: Uint8Array): number {
-  let crc: number = WireHeader.CrcInitial;
-  let i = 0;
-  for (; i + 8 <= payload.length; i += 8) {
-    crc = crcTable[7 * 256 + ((crc ^ payload[i]) & 255)]
-      ^ crcTable[6 * 256 + ((crc >>> 8) ^ payload[i + 1])]
-      ^ crcTable[5 * 256 + payload[i + 2]]
-      ^ crcTable[4 * 256 + payload[i + 3]]
-      ^ crcTable[3 * 256 + payload[i + 4]]
-      ^ crcTable[2 * 256 + payload[i + 5]]
-      ^ crcTable[256 + payload[i + 6]]
-      ^ crcTable[payload[i + 7]];
-  }
-  for (; i < payload.length; i++) crc = (crc >>> 8) ^ crcTable[(crc ^ payload[i]) & 255];
-  return crc;
-}
 
 function isKnownType(value: number): value is FrameType {
   return knownTypes.has(value);
@@ -84,13 +52,15 @@ export function encodePod(type: FrameType, write: (writer: PodWriter) => void): 
   return frame;
 }
 
-export function decodeFrame(
-  frame: Uint8Array,
-  expected?: FrameType,
-): { type: FrameType; payload: Uint8Array } {
-  const len = frame.length;
+interface FrameHeader {
+  type: FrameType;
+  length: number;
+  checksum: number;
+}
+
+function parseHeader(frame: Uint8Array, expected?: FrameType): FrameHeader {
   if (
-    len < WireHeader.HeaderSize || len > WireHeader.HeaderSize + WireLimits.MaxPayloadBytes ||
+    frame.length < WireHeader.HeaderSize || frame.length > WireHeader.HeaderSize + WireLimits.MaxPayloadBytes ||
     (((frame[0] | (frame[1] << 8) | (frame[2] << 16) | (frame[3] << 24)) >>> 0) !== WireHeader.Magic) ||
     frame[WireHeader.VersionOffset] !== WireHeader.Version ||
     frame[WireHeader.LengthOffset] !== WireHeader.HeaderSize ||
@@ -98,16 +68,105 @@ export function decodeFrame(
   ) throw new ProtocolError('Invalid AEDS header');
 
   const type = frame[WireHeader.TypeOffset] | (frame[WireHeader.TypeOffset + 1] << 8);
+  const p = WireHeader.PayloadLengthOffset;
+  const length = (frame[p] | (frame[p + 1] << 8) | (frame[p + 2] << 16) | (frame[p + 3] << 24)) >>> 0;
+  const checksum = frame[WireHeader.CrcOffset] | (frame[WireHeader.CrcOffset + 1] << 8);
+  if (!isKnownType(type) || (expected !== undefined && expected !== type) || length > WireLimits.MaxPayloadBytes) {
+    throw new ProtocolError('Invalid AEDS type, length, or checksum');
+  }
+  return { type, length, checksum };
+}
+
+export function decodeFrame(
+  frame: Uint8Array,
+  expected?: FrameType,
+): { type: FrameType; payload: Uint8Array } {
+  const { type, length, checksum } = parseHeader(frame, expected);
   const payload = frame.subarray(WireHeader.HeaderSize);
-  const pOff = WireHeader.PayloadLengthOffset;
-  const declaredLen = (frame[pOff] | (frame[pOff + 1] << 8) | (frame[pOff + 2] << 16) | (frame[pOff + 3] << 24)) >>> 0;
-  const declaredCrc = frame[WireHeader.CrcOffset] | (frame[WireHeader.CrcOffset + 1] << 8);
-  if (
-    !isKnownType(type) || (expected !== undefined && expected !== type) ||
-    declaredLen !== payload.length ||
-    declaredCrc !== crc16(payload)
-  ) throw new ProtocolError('Invalid AEDS type, length, or checksum');
+  if (length !== payload.length || checksum !== crc16(payload)) {
+    throw new ProtocolError('Invalid AEDS type, length, or checksum');
+  }
   return { type, payload };
+}
+
+// Validate the envelope as soon as its 16 bytes arrive. Keep one contiguous
+// payload, never an unbounded list of stream chunks. EOF is mandatory even
+// when the declared length and CRC already match.
+export async function readFrame(
+  body: ReadableStream<Uint8Array<ArrayBuffer>>,
+  expected?: FrameType,
+): Promise<{ type: FrameType; payload: Uint8Array }> {
+  const reader = body.getReader();
+  let prefix: Uint8Array | undefined;
+  let prefixBytes = 0;
+  let header: FrameHeader | undefined;
+  let payload: Uint8Array | undefined;
+  let received = 0;
+  let checked = 0;
+  let crc: number = WireHeader.CrcInitial;
+  let ended = false;
+  try {
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) {
+        ended = true;
+        break;
+      }
+      if (!value.length) continue;
+      let chunk = value;
+      if (!header) {
+        if (!prefix && chunk.length >= WireHeader.HeaderSize) {
+          header = parseHeader(chunk);
+          chunk = chunk.subarray(WireHeader.HeaderSize);
+        } else {
+          prefix ??= new Uint8Array(WireHeader.HeaderSize);
+          const n = Math.min(prefix.length - prefixBytes, chunk.length);
+          prefix.set(chunk.subarray(0, n), prefixBytes);
+          prefixBytes += n;
+          if (prefixBytes !== prefix.length) continue;
+          header = parseHeader(prefix);
+          chunk = chunk.subarray(n);
+        }
+        if (expected !== undefined && header.type !== expected && header.type !== FrameType.ApiError) {
+          throw new ProtocolError('Unexpected AEDS response frame');
+        }
+        if (header.length >= CrcWarmupBytes) void prepareAedsCrc();
+      }
+      if (chunk.length > header.length - received) throw new ProtocolError('AEDS response exceeds its byte limit');
+      if (!chunk.length) continue;
+      if (!received && chunk.length === header.length) {
+        payload = chunk;
+        received = chunk.length;
+        continue;
+      }
+
+      const end = received + chunk.length;
+      if (!payload || end > payload.length) {
+        // Do not reserve 4 MiB just because a peer sent a large length field.
+        // Round to receive windows. The first chunk usually includes a 16-byte
+        // header, which otherwise leaves the last few bytes needing another copy.
+        const capacity = Math.min(header.length, Math.ceil(end / 16384) * 65536);
+        const next = new Uint8Array(capacity);
+        if (payload) next.set(payload.subarray(0, received));
+        payload = next;
+      }
+      payload.set(chunk, received);
+      received = end;
+      if (received - checked >= 32 * 1024) {
+        crc = crc16(payload.subarray(checked, received), crc);
+        checked = received;
+      }
+    }
+    if (!header || received !== header.length) throw new ProtocolError('Truncated AEDS response');
+    payload ??= new Uint8Array(0);
+    if (crc16(checked ? payload.subarray(checked) : payload, crc) !== header.checksum) {
+      throw new ProtocolError('Invalid AEDS type, length, or checksum');
+    }
+    return { type: header.type, payload };
+  } finally {
+    if (!ended) void reader.cancel().catch(() => {});
+    reader.releaseLock();
+  }
 }
 
 export class ApiError extends Error {

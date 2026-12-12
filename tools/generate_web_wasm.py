@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Deterministic, zero-dependency WebAssembly SIMD128 generator for FsusBlogV3 frontend hot paths.
 
+Emits web/contracts/aeds-crc.generated.ts with a one-page incremental AEDS checksum kernel.
 Emits web/contracts/wasm-accel.generated.ts containing an embedded, verified Wasm module with:
   - crc16_modbus(ptr, len) -> i32           (Slice-by-8 table in linear memory)
   - fnv1a_64(ptr, len) -> i64               (Native 64-bit FNV-1a without JS BigInt allocs)
@@ -41,6 +42,8 @@ import sys
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 OUT_FILE = REPO_ROOT / "web" / "contracts" / "wasm-accel.generated.ts"
+CRC_FILE = OUT_FILE.with_name("aeds-crc.generated.ts")
+AEDS_SLICES = 32
 
 # WebAssembly value types
 I32 = 0x7F
@@ -365,51 +368,41 @@ def build_sha256_k_bytes() -> bytes:
     return struct.pack("<" + "I" * len(SHA256_K), *SHA256_K)
 
 
-def build_fn_crc16_modbus() -> WasmFunc:
-    # fn(ptr: i32, len: i32) -> i32
-    f = WasmFunc([I32, I32], [I32])
+def build_fn_crc16_modbus(slices: int = 8, *, incremental: bool = False) -> WasmFunc:
+    """CRC(ptr, length[, prior CRC]). Table slice j advances by j additional bytes."""
+    assert slices >= 4 and slices % 4 == 0
+    f = WasmFunc([I32] * (3 if incremental else 2), [I32])
     ptr, length = 0, 1
-    crc = f.alloc_local(I32)
+    crc = 2 if incremental else f.alloc_local(I32)
     end_ptr = f.alloc_local(I32)
-    end8 = f.alloc_local(I32)
-    w0 = f.alloc_local(I32)
-    w1 = f.alloc_local(I32)
+    last_full = f.alloc_local(I32)
+    words = [f.alloc_local(I32) for _ in range(slices // 4)]
 
-    f.i32_const(0xFFFF)
-    f.set(crc)
+    if not incremental:
+        f.i32_const(0xFFFF)
+        f.set(crc)
     f.get(ptr)
     f.get(length)
     f.i32_add()
     f.set(end_ptr)
 
-    # Slice-by-8 loop while ptr + 8 <= end_ptr (using unsigned check: len >= 8)
     f.get(length)
-    f.i32_const(8)
+    f.i32_const(slices)
     f.i32_ge_u()
     f.if_()
     f.get(end_ptr)
-    f.i32_const(8)
+    f.i32_const(slices)
     f.i32_sub()
-    f.set(end8)
+    f.set(last_full)
     f.loop()
-    # w0 = load32_le(ptr) ^ crc
-    f.get(ptr)
-    f.i32_load(0, align=0)
-    f.get(crc)
-    f.i32_xor()
-    f.set(w0)
-    # w1 = load32_le(ptr + 4)
-    f.get(ptr)
-    f.i32_load(4, align=0)
-    f.set(w1)
+    for i, word in enumerate(words):
+        f.get(ptr)
+        f.i32_load(i * 4, align=0)
+        if i == 0:
+            f.get(crc)
+            f.i32_xor()
+        f.set(word)
 
-    # crc = T7[w0 & 0xFF] ^ T6[(w0>>8)&0xFF] ^ T5[(w0>>16)&0xFF] ^ T4[w0>>24]
-    #     ^ T3[w1 & 0xFF] ^ T2[(w1>>8)&0xFF] ^ T1[(w1>>16)&0xFF] ^ T0[w1>>24]
-    # Byte index * 2 for u16 table offset:
-    #   b0 -> (w & 0xFF) << 1
-    #   b1 -> (w >>> 7) & 0x1FE
-    #   b2 -> (w >>> 15) & 0x1FE
-    #   b3 -> (w >>> 23) & 0x1FE
     def load_slice(word_loc: int, byte_pos: int, slice_idx: int) -> None:
         f.get(word_loc)
         if byte_pos == 0:
@@ -424,21 +417,23 @@ def build_fn_crc16_modbus() -> WasmFunc:
             f.i32_and()
         f.i32_load16_u(CRC_TABLE_ADDR + slice_idx * 512, align=1)
 
-    load_slice(w0, 0, 7)
-    load_slice(w0, 1, 6); f.i32_xor()
-    load_slice(w0, 2, 5); f.i32_xor()
-    load_slice(w0, 3, 4); f.i32_xor()
-    load_slice(w1, 0, 3); f.i32_xor()
-    load_slice(w1, 1, 2); f.i32_xor()
-    load_slice(w1, 2, 1); f.i32_xor()
-    load_slice(w1, 3, 0); f.i32_xor()
-    f.set(crc)
+    # A balanced XOR tree allows independent table reads to execute in parallel.
+    def reduce_slices(lo: int, hi: int) -> None:
+        if hi - lo == 1:
+            load_slice(words[lo // 4], lo % 4, slices - 1 - lo)
+            return
+        mid = (lo + hi) // 2
+        reduce_slices(lo, mid)
+        reduce_slices(mid, hi)
+        f.i32_xor()
 
+    reduce_slices(0, slices)
+    f.set(crc)
     f.get(ptr)
-    f.i32_const(8)
+    f.i32_const(slices)
     f.i32_add()
     f.tee(ptr)
-    f.get(end8)
+    f.get(last_full)
     f.i32_le_u()
     f.br_if(0)
     f.end()  # loop
@@ -2942,6 +2937,26 @@ def assemble_wasm_module() -> bytes:
         (None, build_fn_sha256_precompute_intra()),
     ]
 
+    crc_bytes = build_crc16_table_bytes()
+    sha256_k_bytes = build_sha256_k_bytes()
+    data_entries = [
+        bytes([0x00, 0x41]) + sleb(CRC_TABLE_ADDR, 32) + bytes([0x0B]) + uleb(len(crc_bytes)) + crc_bytes,
+        bytes([0x00, 0x41]) + sleb(SHA256_K_ADDR, 32) + bytes([0x0B]) + uleb(len(sha256_k_bytes)) + sha256_k_bytes,
+        bytes([0x00, 0x41]) + sleb(FSPK_TF_ADDR, 32) + bytes([0x0B]) + uleb(len(FSPK_TF_TABLE)) + FSPK_TF_TABLE,
+    ]
+
+    return encode_module(funcs, bytes([0, 2]), data_entries)
+
+
+def assemble_aeds_crc() -> bytes:
+    # One fixed 64 KiB page. TypeScript fills the table on first use so the
+    # public entry point does not ship another 16 KiB of lookup constants.
+    fn = build_fn_crc16_modbus(AEDS_SLICES, incremental=True)
+    return encode_module([("update", fn)], bytes([1, 1, 1]), [])
+
+
+def encode_module(funcs: list[tuple[str | None, WasmFunc]], memory_limits: bytes,
+                  data_entries: list[bytes]) -> bytes:
     # Deduplicate function signatures
     types: list[tuple[tuple[int, ...], tuple[int, ...]]] = []
     fn_type_indices: list[int] = []
@@ -2956,8 +2971,7 @@ def assemble_wasm_module() -> bytes:
         for params, results in types
     ]
     func_entries = [uleb(ti) for ti in fn_type_indices]
-    # Memory: min 2 pages (128 KiB), unbounded max (growable dynamically)
-    mem_entries = [bytes([0x00]) + uleb(2)]
+    mem_entries = [memory_limits]
 
     export_entries = [encode_str("memory") + bytes([0x02]) + uleb(0)]
     for idx, (name, _) in enumerate(funcs):
@@ -2966,29 +2980,30 @@ def assemble_wasm_module() -> bytes:
 
     code_entries = [fn.encode_body() for _, fn in funcs]
 
-    crc_bytes = build_crc16_table_bytes()
-    sha256_k_bytes = build_sha256_k_bytes()
-    data_entries = [
-        bytes([0x00, 0x41]) + sleb(CRC_TABLE_ADDR, 32) + bytes([0x0B]) + uleb(len(crc_bytes)) + crc_bytes,
-        bytes([0x00, 0x41]) + sleb(SHA256_K_ADDR, 32) + bytes([0x0B]) + uleb(len(sha256_k_bytes)) + sha256_k_bytes,
-        bytes([0x00, 0x41]) + sleb(FSPK_TF_ADDR, 32) + bytes([0x0B]) + uleb(len(FSPK_TF_TABLE)) + FSPK_TF_TABLE,
-    ]
-
     wasm = bytearray(b"\x00asm\x01\x00\x00\x00")
     wasm.extend(section(1, vec(type_entries)))
     wasm.extend(section(3, vec(func_entries)))
     wasm.extend(section(5, vec(mem_entries)))
     wasm.extend(section(7, vec(export_entries)))
     wasm.extend(section(10, vec(code_entries)))
-    wasm.extend(section(11, vec(data_entries)))
+    if data_entries:
+        wasm.extend(section(11, vec(data_entries)))
     return bytes(wasm)
 
 
-def render_ts(wasm: bytes) -> str:
+def render_ts(wasm: bytes, *, crc_only: bool = False) -> str:
     b64 = base64.b64encode(wasm).decode("ascii")
     digest = hashlib.sha256(wasm).hexdigest()
     chunks = [b64[i:i + 96] for i in range(0, len(b64), 96)]
     joined = " +\n  ".join(f"'{c}'" for c in chunks)
+    if crc_only:
+        return (
+            "// Generated by tools/generate_web_wasm.py. DO NOT EDIT.\n"
+            f"// AEDS CRC-16/MODBUS: {len(wasm)} bytes, sha256={digest}\n"
+            f"export const AEDS_CRC_SLICES = {AEDS_SLICES};\n"
+            "export const AEDS_CRC_BASE64 =\n"
+            f"  {joined};\n"
+        )
     return (
         "// Generated by tools/generate_web_wasm.py. DO NOT EDIT.\n"
         f"// WebAssembly SIMD128 module: {len(wasm)} bytes, sha256={digest}\n"
@@ -3009,21 +3024,16 @@ def main() -> int:
     ap.add_argument("--check", action="store_true", help="Verify generated output matches current file")
     args = ap.parse_args()
 
-    wasm = assemble_wasm_module()
-    rendered = render_ts(wasm)
-    if args.check:
-        if not OUT_FILE.exists():
-            sys.stderr.write(f"Missing generated file: {OUT_FILE} (run `python3 tools/generate_web_wasm.py`)\n")
-            return 1
-        actual = OUT_FILE.read_text(encoding="utf-8")
-        if actual != rendered:
-            sys.stderr.write(f"Out-of-date generated file: {OUT_FILE} (run `python3 tools/generate_web_wasm.py`)\n")
-            return 1
-        print(f"Web Wasm check passed: {OUT_FILE.relative_to(REPO_ROOT)} ({len(wasm)} bytes) is up to date.")
-        return 0
-
-    OUT_FILE.write_text(rendered, encoding="utf-8")
-    print(f"Generated {OUT_FILE.relative_to(REPO_ROOT)} ({len(wasm)} bytes).")
+    for path, wasm in [(OUT_FILE, assemble_wasm_module()), (CRC_FILE, assemble_aeds_crc())]:
+        rendered = render_ts(wasm, crc_only=path == CRC_FILE)
+        if args.check:
+            if not path.is_file() or path.read_text(encoding="utf-8") != rendered:
+                sys.stderr.write(f"Regenerate {path} with python3 tools/generate_web_wasm.py\n")
+                return 1
+            print(f"Web Wasm check passed: {path.relative_to(REPO_ROOT)} ({len(wasm)} bytes) is up to date.")
+        else:
+            path.write_text(rendered, encoding="utf-8")
+            print(f"Generated {path.relative_to(REPO_ROOT)} ({len(wasm)} bytes).")
     return 0
 
 
