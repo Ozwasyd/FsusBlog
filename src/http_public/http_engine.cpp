@@ -2092,40 +2092,30 @@ ParseStep try_parse_http_view(ConnState& cs, const char* base, std::size_t avail
     return ParseStep::Ready;
 }
 
-ParseStep try_parse_http_request(ConnState& cs, Request& out_req) {
-    const std::size_t avail = cs.in_buf.size() - cs.in_consumed;
-    std::size_t consumed = 0;
-    const auto step = try_parse_http_view(cs, cs.in_buf.data() + cs.in_consumed, avail, consumed, out_req);
-    if (step == ParseStep::Incomplete) {
-        if (cs.pending_message_size != 0) {
-            if (cs.in_consumed > 0) {
-                std::memmove(cs.in_buf.data(), cs.in_buf.data() + cs.in_consumed, avail);
-                cs.in_buf.resize(avail);
-                cs.in_consumed = 0;
-            }
-            // Progressive bounded pre-reservation: blocks spoofed large Content-Length memory bombs
-            // while avoiding repeated geometric reallocs on genuine large uploads.
-            const std::size_t body_have = avail > cs.pending_header_end + 4 ? avail - (cs.pending_header_end + 4) : 0;
-            const std::size_t progressive = cs.pending_header_end + 4 + std::max<std::size_t>(64 * 1024, body_have * 4);
-            const std::size_t target_cap = std::min(cs.pending_message_size, progressive);
-            if (cs.in_buf.capacity() < target_cap) {
-                cs.in_buf.reserve(target_cap);
-            }
-        }
-        return ParseStep::Incomplete;
-    }
-    if (step == ParseStep::Ready) {
-        cs.in_consumed += consumed;
-        if (cs.in_consumed == cs.in_buf.size()) {
-            if (cs.in_buf.capacity() > 64 * 1024) {
-                std::string{}.swap(cs.in_buf);
-            } else {
-                cs.in_buf.clear();
-            }
+// Both borrowed recv storage and connection-owned plaintext use the same
+// parser. Only an unconsumed suffix can outlive the current dispatch turn.
+void retain_http_input(ConnState& cs, std::string_view tail, bool borrowed) {
+    if (tail.empty()) {
+        if (!borrowed) {
+            if (cs.in_buf.capacity() > 64 * 1024) std::string{}.swap(cs.in_buf);
+            else cs.in_buf.clear();
             cs.in_consumed = 0;
         }
+        return;
     }
-    return step;
+    if (!borrowed) {
+        cs.in_consumed = cs.in_buf.size() - tail.size();
+        if (!cs.pending_message_size) return;
+        if (cs.in_consumed) cs.in_buf.erase(0, cs.in_consumed);
+    }
+    cs.in_consumed = 0;
+    if (cs.pending_message_size) {
+        // Grow with actual body progress, never an untrusted length alone.
+        const auto head = cs.pending_header_end + 4;
+        const auto target = head + std::max<std::size_t>(64 * 1024, (tail.size() - head) * 4);
+        cs.in_buf.reserve(std::min(cs.pending_message_size, target));
+    }
+    if (borrowed) cs.in_buf.assign(tail);
 }
 
 inline constexpr std::string_view kStaticSecBlockH1 =
@@ -4248,11 +4238,12 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 return offload_to_work_pool(cs, req, std::move(matched), now_ns, false, WorkerLane::General);
             };
 
-            auto process_http_requests = [&](ConnState& cs, std::int64_t now_ns) -> bool {
-                while (!cs.has_active_resp && !cs.in_flight_async && !cs.is_websocket &&
-                       (cs.in_buf.size() > cs.in_consumed)) {
+            auto process_http_requests = [&](ConnState& cs, std::int64_t now_ns, std::string_view borrowed = {}) -> bool {
+                auto input = borrowed.empty() ? std::string_view(cs.in_buf).substr(cs.in_consumed) : borrowed;
+                while (!input.empty() && !cs.has_active_resp && !cs.in_flight_async && !cs.is_websocket) {
                     Request& req = reusable_req;
-                    auto step = try_parse_http_request(cs, req);
+                    std::size_t consumed = 0;
+                    const auto step = try_parse_http_view(cs, input.data(), input.size(), consumed, req);
                     if (step == ParseStep::Incomplete) {
                         conns.set_header_timer(cs, now_ns);
                         break;
@@ -4261,17 +4252,18 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     if (step == ParseStep::BadRequest || step == ParseStep::PayloadTooLarge) {
                         cs.keep_alive = false;
                         fill_trace_id_in_place(req.trace_id);
-                        int st = (step == ParseStep::PayloadTooLarge) ? 413 : 400;
+                        const int st = (step == ParseStep::PayloadTooLarge) ? 413 : 400;
                         cs.active_resp = Response::text(st == 413 ? "Payload too large." : "Bad HTTP request.", st);
                         serialize_http_headers_into(req, cs.active_resp, false, cs.resp_header_bytes);
                         cs.has_active_resp = true;
-                        if (!try_flush_http(cs, now_ns)) return false;
-                        break;
+                        return try_flush_http(cs, now_ns);
                     }
+                    input.remove_prefix(consumed);
                     bool stop_loop = false;
                     if (!dispatch_parsed_http1(cs, req, now_ns, stop_loop)) return false;
                     if (stop_loop) break;
                 }
+                retain_http_input(cs, input, !borrowed.empty());
                 return true;
             };
 
@@ -4817,7 +4809,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             }
                             conns.touch_activity(cs, now_ns);
                             const char* ptr = reinterpret_cast<const char*>(rbuf.data());
-                            std::size_t rem = static_cast<std::size_t>(nr);
+                            const std::size_t rem = static_cast<std::size_t>(nr);
 
                             if (cs.protocol == ConnProtocol::Probing) {
                                 const auto detected = http2::probe_preface(std::span<const std::uint8_t>(rbuf.data(), rem));
@@ -4864,52 +4856,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                                 cs.protocol = ConnProtocol::Http1;
                             }
 
-                            bool closed = false;
-                            while (rem > 0 && !cs.has_active_resp && !cs.in_flight_async && !cs.is_websocket) {
-                                std::size_t consumed = 0;
-                                auto step = try_parse_http_view(cs, ptr, rem, consumed, reusable_req);
-                                if (step == ParseStep::Incomplete) {
-                                    if (cs.pending_message_size != 0) {
-                                        const std::size_t body_have = rem > cs.pending_header_end + 4 ? rem - (cs.pending_header_end + 4) : 0;
-                                        const std::size_t progressive = cs.pending_header_end + 4 + std::max<std::size_t>(64 * 1024, body_have * 4);
-                                        const std::size_t target_cap = std::min(cs.pending_message_size, progressive);
-                                        if (cs.in_buf.capacity() < target_cap) cs.in_buf.reserve(target_cap);
-                                    }
-                                    cs.in_buf.assign(ptr, rem);
-                                    cs.in_consumed = 0;
-                                    rem = 0;
-                                    conns.set_header_timer(cs, now_ns);
-                                    break;
-                                }
-                                conns.set_header_timer(cs, 0);
-                                if (step == ParseStep::BadRequest || step == ParseStep::PayloadTooLarge) {
-                                    cs.keep_alive = false;
-                                    fill_trace_id_in_place(reusable_req.trace_id);
-                                    int st = (step == ParseStep::PayloadTooLarge) ? 413 : 400;
-                                    cs.active_resp = Response::text(st == 413 ? "Payload too large." : "Bad HTTP request.", st);
-                                    serialize_http_headers_into(reusable_req, cs.active_resp, false, cs.resp_header_bytes);
-                                    cs.has_active_resp = true;
-                                    rem = 0;
-                                    if (!try_flush_http(cs, now_ns)) closed = true;
-                                    break;
-                                }
-                                ptr += consumed;
-                                rem -= consumed;
-                                bool stop_loop = false;
-                                if (!dispatch_parsed_http1(cs, reusable_req, now_ns, stop_loop)) {
-                                    closed = true;
-                                    break;
-                                }
-                                if (stop_loop) break;
-                            }
-                            if (closed) {
-                                close_conn(cfd);
-                                continue;
-                            }
-                            if (rem > 0) {
-                                cs.in_buf.assign(ptr, rem);
-                                cs.in_consumed = 0;
-                            }
+                            if (!process_http_requests(cs, now_ns, {ptr, rem})) close_conn(cfd);
                             continue;
                         }
 
