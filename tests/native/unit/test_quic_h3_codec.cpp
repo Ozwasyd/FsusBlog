@@ -1025,6 +1025,54 @@ void test_quic_connection_and_recovery() {
         check(saw_reset, "RESET_STREAM propagates exact application error code to peer");
     }
 
+    // Warming a connection changes future credit updates, never the initial
+    // receive permission of a new stream in either direction.
+    {
+        std::int64_t now = 2'000'000'000LL;
+        const auto client_id = ConnectionId::from_span(as_bytes("warmcli1")).value();
+        const auto initial = ConnectionId::from_span(as_bytes("warmdcid")).value();
+        const auto server_id = ConnectionId::from_span(as_bytes("warmsrv1")).value();
+        QuicConnectionConfig cfg{};
+        cfg.role = QuicRole::Client;
+        QuicConnection cli(cfg, client_id, initial, now);
+        cfg.role = QuicRole::Server;
+        cfg.tls_identity = id;
+        QuicConnection srv(cfg, server_id, initial, client_id, now);
+        const auto pump = [&] {
+            cli.on_timeout(now);
+            srv.on_timeout(now);
+            cli.poll_transmit(now, [&](auto dg) { return srv.on_datagram(dg, now); }, 64);
+            now += 500'000;
+            srv.poll_transmit(now, [&](auto dg) { return cli.on_datagram(dg, now); }, 64);
+            now += 500'000;
+        };
+        for (int n = 0; n < 32; ++n) pump();
+        require(cli.is_established() && srv.is_established(), "Warm link handshake");
+        std::vector<std::uint8_t> payload(2 * 1024 * 1024);
+        for (std::size_t i = 0; i < payload.size(); ++i) payload[i] = static_cast<std::uint8_t>(i / 2017 + i * 47);
+        const auto transfer = [&](QuicConnection& from, QuicConnection& to, std::uint64_t sid) {
+            require(from.write_stream(sid, payload, true) == payload.size(), "Queue warm-link transfer");
+            std::vector<std::uint8_t> out;
+            bool fin = false;
+            for (int n = 0; n < 512 && !fin; ++n) {
+                pump();
+                (void)to.read_stream(sid, out, 128 * 1024, fin);
+            }
+            require(fin && out == payload, "A fresh stream advances beyond the advertised initial window");
+        };
+        const auto warm = cli.open_local_bidi_stream().value();
+        transfer(cli, srv, warm);
+        transfer(srv, cli, warm);
+        constexpr auto window = QuicConnection::InitialStreamRecvWindow;
+        require(srv.target_stream_recv_window() >= 4 * window && cli.target_stream_recv_window() >= 4 * window,
+                "Both adaptive targets exceed twice the initial grant");
+        payload.resize(window + 1);
+        const auto next = cli.open_local_bidi_stream().value();
+        transfer(cli, srv, next);
+        transfer(srv, cli, next);
+        transfer(cli, srv, cli.open_local_uni_stream().value());
+    }
+
     // 3. Drop just the credit updates, with no further application reads to
     // replenish them. The sender must resume on the first PTO probe or loss.
     {

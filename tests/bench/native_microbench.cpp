@@ -19,6 +19,7 @@ import fsus.tls;
 import fsus.http2.frames;
 import fsus.http2.connection;
 import fsus.http2.hpack;
+import fsus.http3.connection;
 import fsus.quic.wire;
 import fsus.quic.connection;
 import fsus.markdown;
@@ -527,6 +528,98 @@ void run_quic_benchmarks() {
         const auto after = server.stats();
         std::cout << std::format("  QUIC {} B n={} {:.0f} writes/s {:.2f} MiB/s rx={} tx={}\n",
             bytes, rounds, rounds / elapsed, input.size() / (1048576.0 * elapsed),
+            after.packets_in - before.packets_in, after.packets_out - before.packets_out);
+    }
+}
+
+// Authenticated HTTP/3 over an in-memory link. Wall time measures CPU work
+// at both endpoints. The synthetic clock supplies transport deadlines only.
+void run_http3_benchmarks() {
+    using namespace quic;
+    std::int64_t now = 1'000'000'000;
+    const auto client_id = ConnectionId::from_span(as_bytes("client01")).value();
+    const auto initial = ConnectionId::from_span(as_bytes("initial1")).value();
+    const auto server_id = ConnectionId::from_span(as_bytes("server01")).value();
+    QuicConnectionConfig cfg{};
+    cfg.role = QuicRole::Client;
+    cfg.alpn = "h3";
+    http3::ClientConnection client(cfg, client_id, initial, now);
+    cfg.role = QuicRole::Server;
+    cfg.tls_identity = std::make_shared<crypto::TlsIdentity>(crypto::generate_self_signed_p256_identity("localhost"));
+    http3::ServerConnection server(cfg, server_id, initial, client_id, now);
+    auto content = std::make_shared<std::vector<std::uint8_t>>(2 * 1024 * 1024);
+    for (std::size_t i = 0; i < content->size(); ++i) (*content)[i] = static_cast<std::uint8_t>(i * 53 + i / 197);
+    const auto page = std::span<const std::uint8_t>(*content).first(1536);
+    std::span<const std::uint8_t> upload;
+    unsigned dispatched = 0;
+    const auto dispatch = [&](std::uint64_t, http::Request& req) -> std::optional<http::Response> {
+        if (req.method != (upload.empty() ? http::Method::Get : http::Method::Post) ||
+            req.path != "/bench" || !std::ranges::equal(req.body, upload))
+            throw std::runtime_error("Incorrect HTTP/3 request");
+        ++dispatched;
+        return http::Response::aeds_shared(content, page);
+    };
+    std::array<std::uint8_t, MaxUdpDatagramBytes> packet;
+    const auto slot = [&]() noexcept { return std::span(packet); };
+    const auto exchange = [&] {
+        client.on_timeout(now);
+        server.on_timeout(now);
+        client.quic().poll_transmit_direct(now, slot, [&](std::size_t n) {
+            if (!server.on_datagram_inplace(std::span(packet).first(n), now, dispatch))
+                throw std::runtime_error("HTTP/3 server receive");
+            return true;
+        }, 64);
+        now += 100'000;
+        server.poll_transmit_direct(now, slot, [&](std::size_t n) {
+            if (!client.on_datagram(std::span(packet).first(n), now))
+                throw std::runtime_error("HTTP/3 client receive");
+            return true;
+        }, 64);
+        now += 100'000;
+    };
+    for (int i = 0; i < 16; ++i) { exchange(); now += 5'000'000; }
+    if (!client.is_established() || !server.is_established() || !client.peer_settings_received())
+        throw std::runtime_error("HTTP/3 handshake");
+    struct Case { std::size_t size, requests; };
+    for (const auto [size, requests] : {Case{0, 2048}, Case{256 * 1024, 128}, Case{2 * 1024 * 1024, 32}}) {
+        upload = std::span(*content).first(size);
+        const auto declared = std::to_string(size);
+        const std::array<std::pair<std::string_view, std::string_view>, 1> headers{{{"content-length", declared}}};
+        const auto request = [&] {
+            const auto previous = dispatched;
+            const auto id = client.send_request(size ? "POST" : "GET", "localhost", "/bench", headers, upload);
+            if (!id) throw std::runtime_error("HTTP/3 request rejected");
+            for (unsigned round = 0; round < 4096; ++round) {
+                exchange();
+                const auto* r = client.response(*id);
+                if (r && r->reset) throw std::runtime_error(std::format("HTTP/3 reset {}", r->reset_error_code));
+                if (!r || !r->complete) continue;
+                if (dispatched != previous + 1 || r->reset || r->status != 200 || !std::ranges::equal(r->body, page))
+                    throw std::runtime_error("Incorrect HTTP/3 response");
+                return;
+            }
+            throw std::runtime_error(std::format("HTTP/3 stalled: upload={} id={} dispatched={} active={} queued={} pending={} "
+                "server-tx={} client-tx={} loss={}+{} inflight={}+{} window={} updates={}",
+                size, *id, dispatched, server.active_stream_count(), client.quic().stream_send_buffered(*id),
+                server.quic().stream_readable_bytes(*id), server.quic().stats().packets_out, client.quic().stats().packets_out,
+                server.quic().stats().packets_lost, client.quic().stats().packets_lost,
+                server.quic().stats().bytes_in_flight, client.quic().stats().bytes_in_flight,
+                client.quic().stats().cwnd_bytes, server.quic().stats().bdp_window_grows));
+        };
+        for (std::size_t i = 0; i < requests / 8; ++i) request();
+        std::vector<std::int64_t> samples(requests);
+        const auto before = server.quic().stats();
+        const auto start = monotonic_ns();
+        for (auto& sample : samples) {
+            const auto issue = monotonic_ns();
+            request();
+            sample = monotonic_ns() - issue;
+        }
+        const auto elapsed = monotonic_ns() - start;
+        const auto after = server.quic().stats();
+        std::ranges::sort(samples);
+        std::cout << std::format("H3 upload={} n={} {:.1f} req/s p50={:.2f} us p95={:.2f} us rx={} tx={}\n",
+            size, requests, 1e9 * requests / elapsed, samples[requests / 2] / 1e3, samples[requests * 95 / 100] / 1e3,
             after.packets_in - before.packets_in, after.packets_out - before.packets_out);
     }
 }
@@ -1193,6 +1286,10 @@ void run_search_worker_compare() {
 int main(int argc, char** argv) {
     bool compare_search = false;
     for (int i = 1; i < argc; ++i) {
+        if (std::string_view(argv[i]) == "--http3") {
+            run_http3_benchmarks();
+            return 0;
+        }
         if (std::string_view(argv[i]) == "--quic") {
             run_quic_benchmarks();
             return 0;

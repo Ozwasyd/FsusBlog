@@ -896,7 +896,10 @@ QuicConnection::StreamState* QuicConnection::get_or_open_peer_stream(std::uint64
     }
 
     auto& st = open_stream_slot(stream_id);
-    st.rx_max_data = target_stream_recv_window_;
+    // New streams start with the advertised transport parameter. The
+    // adaptive target becomes usable only through MAX_STREAM_DATA.
+    st.rx_max_data = bidi ? local_tp_.initial_max_stream_data_bidi_remote
+                          : local_tp_.initial_max_stream_data_uni;
     if (bidi && peer_tp_ready_) {
         st.tx_max_data = peer_tp_.initial_max_stream_data_bidi_local;
     }
@@ -2004,7 +2007,7 @@ std::optional<std::uint64_t> QuicConnection::open_local_bidi_stream() {
     const std::uint64_t id = next_local_bidi_id_;
     next_local_bidi_id_ += 4;
     auto& st = open_stream_slot(id);
-    st.rx_max_data = target_stream_recv_window_;
+    st.rx_max_data = local_tp_.initial_max_stream_data_bidi_local;
     st.tx_max_data = peer_tp_ready_ ? peer_tp_.initial_max_stream_data_bidi_remote : InitialStreamRecvWindow;
     return id;
 }
@@ -2147,7 +2150,9 @@ std::size_t QuicConnection::read_stream(std::uint64_t stream_id, std::vector<std
         // Batched half-window MAX_STREAM_DATA / MAX_DATA replenishment
         if (!st.rx_fin_offset && !st.rx_reset) {
             const std::uint64_t remaining_win = (st.rx_max_data > st.rx_consumed) ? (st.rx_max_data - st.rx_consumed) : 0;
-            if (remaining_win <= target_stream_recv_window_ / 2) {
+            // A new stream has only its initial grant, even on a warm link.
+            // Avoid sending a credit frame for the first byte of every tiny stream.
+            if (remaining_win <= std::min(st.rx_max_data, target_stream_recv_window_) / 2) {
                 const std::uint64_t next_max = st.rx_consumed + target_stream_recv_window_;
                 if (next_max > st.rx_max_data) {
                     st.rx_max_data = next_max;
