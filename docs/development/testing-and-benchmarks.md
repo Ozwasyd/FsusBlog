@@ -43,7 +43,7 @@ python3 tools/test.py bench --suite micro,transport,http1,aead,handoff,tls-fairn
 
 ## 2. Native C++23 Unit & Loopback Suite (`build/bin/fsusblog-test-native`)
 
-Built from domain-scoped files under `tests/native/harness/` (`fsus.test`, `fsus.test.http`), `tests/native/unit/` (12 files), and `tests/native/integration/` (3 files). Registers **110** cases (`104 fast`, `3 full`, `3 soak`) with zero external C/C++ dependencies:
+Built from domain-scoped files under `tests/native/harness/` (`fsus.test`, `fsus.test.http`), `tests/native/unit/` (12 files), and `tests/native/integration/` (3 files). Registers **111** cases (`105 fast`, `3 full`, `3 soak`) with zero external C/C++ dependencies:
 
 - **AEDS, Wire & Checksums (`test_aeds_wire.cpp`)**: `aeds.wire_records`, `aeds.crc16_fold_boundaries`.
 - **Post-Quantum Cryptography, Constant-Time `dudect`, PKCS#11 HSM & PQ-TLS 1.3 (`test_pqc.cpp`)**: `pqc.post_and_acvp_kats` (FIPS 202/203/204/205 & RFC 8452 KATs), `pqc.mlkem768_mldsa65_slhdsa_lifecycle`, `pqc.secure_mem_drbg_envelope_v3`, `pqc.dudect_constant_time` (Welch's $t$-test side-channel verification), `pqc.pkcs11_hsm_and_keystore` (`dlopen` mock PKCS#11 v3.2 token + `MasterKeyring`), `pqc.tls13_tcp_and_x509` (hybrid `X25519MLKEM768`, pure `ML-KEM-768`, RFC 9881 ML-DSA-65 X.509 v3, RFC 5929 channel binding), `pqc.webauthn_cose_mldsa65` (COSE `-49`).
