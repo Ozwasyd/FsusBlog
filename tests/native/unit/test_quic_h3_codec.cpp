@@ -2045,10 +2045,9 @@ void test_phase51_quic_psk_resumption_qpack_and_direct_tx() {
         require(saw_js && saw_etag, "QPACK preserves exact text/javascript; charset=utf-8 and 98B ETag");
     }
 
-    // 4. EventPoller Dekker wait-elision + DirWatcher synchronous rename detection
+    // 4. Queue-aware EventPoller wakeup + DirWatcher synchronous rename detection
     {
-        sys::EventPoller ep;
-        ep.enable_wait_elision();
+        sys::EventPoller ep(sys::EventPoller::WakeMode::RecheckQueues);
         // Wake while NOT in wait_ns: elided cleanly with zero block
         ep.wake();
         ep.enter_wait_check();
@@ -2063,7 +2062,7 @@ void test_phase51_quic_psk_resumption_qpack_and_direct_tx() {
         ep.enter_wait_check();
         (void)ep.wait_ns(evs, 2'000'000'000LL);
         const auto dt_ms = (monotonic_ns() - t0) / 1'000'000LL;
-        require(dt_ms < 1000, "EventPoller Dekker wait-elision wakes sleeping reactor promptly");
+        require(dt_ms < 1000, "Queue publication wakes a sleeping reactor promptly");
     }
     {
         const auto wdir = std::filesystem::temp_directory_path() / std::format("fsus-dw-{}", monotonic_ns());

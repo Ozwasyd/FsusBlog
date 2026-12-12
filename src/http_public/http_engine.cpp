@@ -2798,7 +2798,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
     static constexpr std::uint64_t kListenerEventTag = std::numeric_limits<std::uint64_t>::max() - 1ULL;
 
     struct alignas(kCacheLine) WorkerCtx {
-        sys::EventPoller poller;
+        sys::EventPoller poller{sys::EventPoller::WakeMode::RecheckQueues};
         int own_listener_fd = -1; // Per-reactor direct accept FD (io_threads==1 or Linux SO_REUSEPORT)
         LockFreeMpscQueue<sys::AcceptedClient> incoming_clients;
         LockFreeMpscQueue<CompletedResp> completed;
@@ -4237,7 +4237,6 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 set_interest(cs, true, false);
             };
 
-            wctx.poller.enable_wait_elision();
             if (wctx.own_listener_fd >= 0) {
                 wctx.poller.add_or_modify(wctx.own_listener_fd, kListenerEventTag, true, false);
             }
@@ -4490,7 +4489,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     poll_wait_ns = std::clamp<std::int64_t>(rem_ns, 50'000LL, poll_wait_ns);
                 }
 
-                // Dekker wait-elision check: avoids kernel wake syscalls while reactor is awake!
+                // Queue-aware wakeup check: avoids kernel wake syscalls while reactor is awake!
                 wctx.poller.enter_wait_check();
                 if (impl_->internal_stop.load(std::memory_order_acquire) ||
                     wctx.incoming_clients.has_ready() ||
@@ -5017,7 +5016,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
             std::shared_ptr<http3::ServerConnection::FileRead> read;
         };
         struct alignas(kCacheLine) H3ReactorCtx {
-            sys::EventPoller poller;
+            sys::EventPoller poller{sys::EventPoller::WakeMode::RecheckQueues};
             LockFreeMpscQueue<CompletedH3Resp> completed;
             LockFreeMpscQueue<CompletedH3FileRead> completed_file_reads;
         };
@@ -5104,7 +5103,6 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
             timer_heap.reserve(64);
             due_peers.reserve(64);
 
-            h3_ctx->poller.enable_wait_elision();
             h3_ctx->poller.add_or_modify(impl_->udp_fd, 1, true, false);
             std::array<sys::EventPoller::Event, 8> evs{};
 

@@ -282,7 +282,8 @@ public:
         bool hangup_or_error = false;
     };
 
-    EventPoller();
+    enum class WakeMode { Always, RecheckQueues };
+    explicit EventPoller(WakeMode mode = WakeMode::Always);
     ~EventPoller();
     EventPoller(const EventPoller&) = delete;
     EventPoller& operator=(const EventPoller&) = delete;
@@ -295,12 +296,11 @@ public:
     // On macOS kqueue, ::close(fd) automatically deletes all attached kevents in-kernel;
     // forget_closed_fd strips pending changelist entries and clears tracked state with zero syscalls.
     void forget_closed_fd(int fd) noexcept;
-    // Dekker wait-elision protocol for reactor loops:
-    // Reactor calls enable_wait_elision() once; before sleeping, calls enter_wait_check(), re-checks queues,
-    // and either calls wait_ns() (which clears in_wait_ on return) or cancel_wait().
-    void enable_wait_elision() noexcept { use_wait_elision_ = true; }
-    void enter_wait_check() noexcept { in_wait_.store(true, std::memory_order_seq_cst); }
-    void cancel_wait() noexcept { in_wait_.store(false, std::memory_order_relaxed); }
+    // In RecheckQueues mode arm before the last readiness check. A producer
+    // either published before this exchange (acquire) or consumes the arm
+    // and signals the kernel. Only the owning reactor arms and cancels.
+    void enter_wait_check() noexcept { armed_.exchange(true, std::memory_order_acquire); }
+    void cancel_wait() noexcept { armed_.exchange(false, std::memory_order_acquire); }
     void wake() noexcept;
     [[nodiscard]] std::size_t wait(std::span<Event> out_events, int timeout_ms);
     [[nodiscard]] std::size_t wait_ns(std::span<Event> out_events, std::int64_t timeout_ns);
@@ -324,9 +324,8 @@ private:
     int poll_fd_ = -1;
     int wake_read_fd_ = -1;
     int wake_write_fd_ = -1;
-    bool use_wait_elision_ = false;
-    alignas(kCacheLine) std::atomic<bool> wake_signaled_{false};
-    alignas(kCacheLine) std::atomic<bool> in_wait_{false};
+    const WakeMode mode_;
+    alignas(kCacheLine) std::atomic<bool> armed_;
     std::vector<std::uint8_t> scratch_events_;
     std::vector<std::uint8_t> pending_changes_;
     std::vector<int> pending_linux_dirty_;

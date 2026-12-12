@@ -13,6 +13,54 @@ using fsus::test::require;
 
 namespace {
 
+void test_event_poller_wake() {
+    using namespace std::chrono_literals;
+    using Poller = sys::EventPoller;
+    std::array<Poller::Event, 4> events{};
+    {
+        Poller always;
+        for (int i = 0; i < 4; ++i) {
+            always.wake();
+            always.wake();
+            const auto start = std::chrono::steady_clock::now();
+            (void)always.wait(events, 2000);
+            check(std::chrono::steady_clock::now() - start < 1s, "Coalesced unconditional wake rearms after drain");
+        }
+    }
+
+    constexpr unsigned count = 2048;
+    Poller checked(Poller::WakeMode::RecheckQueues);
+    LockFreeMpscQueue<unsigned> queue;
+    std::binary_semaphore issue(0);
+    std::jthread producer([&] {
+        for (unsigned i = 0; i < count; ++i) {
+            if (!issue.try_acquire_for(3s)) return;
+            queue.emplace(i);
+            checked.wake();
+        }
+    });
+    const auto deadline = std::chrono::steady_clock::now() + 10s;
+    for (unsigned i = 0; i < count; ++i) {
+        // Race publication against both sides of the arm and final check.
+        if (i % 2 == 0) issue.release();
+        checked.enter_wait_check();
+        if (i % 2 != 0) issue.release();
+        for (;;) {
+            if (queue.has_ready()) {
+                checked.cancel_wait();
+                break;
+            }
+            const auto start = std::chrono::steady_clock::now();
+            (void)checked.wait(events, 2000);
+            const auto now = std::chrono::steady_clock::now();
+            check(now - start < 1s && now < deadline, "A producer cannot miss the queue-to-sleep transition");
+            checked.enter_wait_check();
+        }
+        check(queue.try_drain([&](unsigned value) { check(value == i, "Queue wake order"); }) == 1,
+              "A single publication wakes the owner exactly once");
+    }
+}
+
 void test_http_worker_queue() {
     using namespace std::chrono_literals;
     using http::work::Pool;
@@ -809,6 +857,7 @@ void test_lock_free_primitives_and_hot_paths() {
     std::cout << "  [PASS] Lock-Free Primitives & Hot Paths (MPSC 400K FIFO, Compact RCU, Striped Traffic, Wait-Free List Cache, Atomic GCRA, PersistentCpuBatchPool, FlatIntMap)\n";
 }
 
+const fsus::test::Registrar reg_poller_wake{"concurrency", "event_poller_wake", fsus::test::Tier::Fast, test_event_poller_wake};
 const fsus::test::Registrar reg_mpsc_in_place{"concurrency", "mpsc_in_place_lifetimes", fsus::test::Tier::Fast, test_mpsc_in_place_lifetimes};
 const fsus::test::Registrar reg_http_queue{"concurrency", "http_worker_queue", fsus::test::Tier::Fast, test_http_worker_queue};
 const fsus::test::Registrar reg_http_races{"concurrency", "http_worker_races", fsus::test::Tier::Fast, test_http_worker_races};
