@@ -604,12 +604,9 @@ bool QuicConnection::process_decrypted_payload(
             }
             case FrameKind::StopSending: {
                 if (auto* st = find_stream(f.stream_id)) {
+                    if (st->peer_stopped_sending) break;
                     st->peer_stopped_sending = true;
-                    if (!st->tx_reset_sent && !st->tx_fin_sent) {
-                        st->tx_reset_queued = true;
-                        st->tx_reset_error = f.value;
-                        mark_stream_tx_ready(*st);
-                    }
+                    reset_stream(f.stream_id, f.value);
                     mark_stream_event(f.stream_id, false, false, false, true, f.value);
                 }
                 break;
@@ -1083,6 +1080,10 @@ void QuicConnection::on_ack_frame(PnSpace space, const ParsedFrame& f, std::int6
                 if (auto* st = find_stream(sc.stream_id)) {
                     if (st->in_flight_chunks > 0) --st->in_flight_chunks;
                     if (sc.length > 0) record_stream_tx_ack(*st, sc.offset, sc.length);
+                    if (sc.fin || sc.kind == StreamFrame::Reset) {
+                        st->tx_terminal_acked = true;
+                        st->tx_fin_retransmit = st->tx_reset_queued = false;
+                    }
                 }
                 record_acked_sid(sc.stream_id);
             });
@@ -1220,21 +1221,33 @@ void QuicConnection::on_packet_lost(PnSpace space, const SentPacket& pkt) {
     if (pkt.has_max_streams_uni) max_streams_uni_dirty_ = true;
     pkt.stream_chunks.for_each([&](const SentStreamChunk& sc) {
         if (auto* st = find_stream(sc.stream_id)) {
-            if (sc.credit_only) {
+            if (sc.kind == StreamFrame::Credit) {
                 if (!st->rx_reset && !st->rx_fin_offset && st->rx_max_data == sc.offset) {
                     st->rx_max_data_dirty = true;
                     mark_stream_tx_ready(*st);
                 }
-            } else if (!st->tx_reset_sent) {
+            } else if (sc.kind == StreamFrame::Stop) {
+                if (!st->rx_reset && !st->rx_fin_seen && st->stop_sending_error == sc.offset) {
+                    st->stop_sending_queued = true;
+                    mark_stream_tx_ready(*st);
+                }
+            } else if (sc.kind == StreamFrame::Reset) {
+                if (!st->tx_terminal_acked) {
+                    st->tx_reset_queued = true;
+                    mark_stream_tx_ready(*st);
+                }
+            } else if (!st->tx_reset_sent && !st->tx_reset_queued) {
                 if (sc.length > 0 && sc.offset + sc.length > st->tx_ack_base_off) {
                     st->tx_retransmit.push_back(ByteRange{sc.offset, sc.length});
                     mark_stream_tx_ready(*st);
                 }
-                if (sc.fin) {
+                if (sc.fin && !st->tx_terminal_acked) {
                     st->tx_fin_retransmit = true;
                     mark_stream_tx_ready(*st);
                 }
             }
+            // The last reference may be a lost duplicate of an ACKed probe.
+            if (st->tx_terminal_acked && st->in_flight_chunks == 0) close_stream_state_if_done(sc.stream_id);
         }
     });
 }
@@ -1692,7 +1705,7 @@ std::size_t QuicConnection::build_space_packet(
                 } else if (const std::size_t n = write_max_stream_data_frame(rem_span(), sid, st.rx_max_data); n > 0) {
                     flen += n;
                     st.rx_max_data_dirty = false;
-                    rec.stream_chunks.push_back(SentStreamChunk{.stream_id = sid, .offset = st.rx_max_data, .credit_only = true});
+                    rec.stream_chunks.push_back(SentStreamChunk{.stream_id = sid, .offset = st.rx_max_data, .kind = StreamFrame::Credit});
                     rec.ack_eliciting = true;
                 }
             }
@@ -1700,15 +1713,16 @@ std::size_t QuicConnection::build_space_packet(
                 if (const std::size_t n = write_stop_sending_frame(rem_span(), sid, st.stop_sending_error); n > 0) {
                     flen += n;
                     st.stop_sending_queued = false;
+                    rec.stream_chunks.push_back(SentStreamChunk{.stream_id = sid, .offset = st.stop_sending_error, .kind = StreamFrame::Stop});
                     rec.ack_eliciting = true;
                 }
             }
-            if (st.tx_reset_queued && !st.tx_reset_sent) {
+            if (st.tx_reset_queued) {
                 if (const std::size_t n = write_reset_stream_frame(rem_span(), sid, st.tx_reset_error, st.tx_next_off); n > 0) {
                     flen += n;
                     st.tx_reset_queued = false;
                     st.tx_reset_sent = true;
-                    rec.stream_chunks.push_back(SentStreamChunk{sid, st.tx_next_off, 0, true});
+                    rec.stream_chunks.push_back(SentStreamChunk{.stream_id = sid, .offset = st.tx_next_off, .kind = StreamFrame::Reset});
                     ++st.in_flight_chunks;
                     rec.ack_eliciting = true;
                 }
@@ -1796,7 +1810,7 @@ std::size_t QuicConnection::build_space_packet(
             const bool more_fin = !st.tx_reset_sent && (st.tx_next_off == rem_end) &&
                 ((st.tx_fin_queued && !st.tx_fin_sent) || st.tx_fin_retransmit);
             const bool still_ready = st.rx_max_data_dirty || st.stop_sending_queued ||
-                (st.tx_reset_queued && !st.tx_reset_sent) ||
+                st.tx_reset_queued ||
                 (!st.tx_reset_sent && !st.tx_retransmit.empty()) || more_fresh || more_fin;
             if (!still_ready) {
                 unmark_stream_tx_ready(st);
@@ -2162,7 +2176,8 @@ std::size_t QuicConnection::stream_send_room(std::uint64_t stream_id) const noex
 bool QuicConnection::stream_can_send_more(std::uint64_t stream_id) const noexcept {
     const auto* st = find_stream(stream_id);
     if (!st) return false;
-    return st->tx_buf.size() < MaxStreamSendBuffer && !st->tx_fin_queued && !st->peer_stopped_sending;
+    return st->tx_buf.size() < MaxStreamSendBuffer && !st->tx_fin_queued &&
+           !st->tx_reset_queued && !st->tx_reset_sent && !st->peer_stopped_sending;
 }
 
 std::size_t QuicConnection::read_stream(std::uint64_t stream_id, std::vector<std::uint8_t>& out, std::size_t max_bytes, bool& out_fin) {
@@ -2240,7 +2255,7 @@ void QuicConnection::close_stream_state_if_done(std::uint64_t stream_id) {
     const bool rx_done = !is_bidi_stream(stream_id) && is_local_stream(stream_id)
         ? true : ((st.rx_fin_seen && st.readable() == 0) || st.rx_reset);
     const bool tx_done = !is_bidi_stream(stream_id) && !is_local_stream(stream_id)
-        ? true : ((st.tx_fin_sent && st.tx_retransmit.empty()) || st.tx_reset_sent);
+        ? true : (st.tx_terminal_acked && (st.tx_reset_sent || st.tx_buf.empty()));
     if (!rx_done || !tx_done) return;
 
     // O(1) check: ensure no in-flight packets still carry unacked chunks of this stream.

@@ -1118,6 +1118,41 @@ void test_quic_connection_and_recovery() {
                     !events.front().readable && !events.front().fin && srv.stream_readable_bytes(cancelled) == 0,
                     "Discard unread bytes and any pending read event on reset");
         }
+        // Lose each direction of stream cancellation in isolation. The peer
+        // must receive the original error code on the very first PTO probe.
+        const auto stopping = cli.open_local_uni_stream().value();
+        require(cli.write_stream(stopping, as_bytes("unfinished")) == 10, "Start a cancellable stream");
+        for (int n = 0; n < 64; ++n) pump();
+        (void)srv.take_stream_events();
+        (void)cli.take_stream_events();
+        const auto probe = [&](QuicConnection& sender, QuicConnection& receiver) {
+            std::vector<std::uint8_t> delayed;
+            require(sender.stats().recovery_packets == 0 &&
+                    sender.poll_transmit(now, [&](auto dg) {
+                        delayed.assign(dg.begin(), dg.end());
+                        return true;
+                    }, 1) == 1 && sender.stats().recovery_packets == 1, "Withhold the control frame");
+            now = sender.next_deadline_ns();
+            sender.on_timeout(now);
+            require(sender.poll_transmit(now, [&](auto dg) { return receiver.on_datagram(dg, now); }, 1) == 1,
+                    "Deliver one cancellation probe");
+            return delayed;
+        };
+        srv.stop_sending(stopping, 0x010C);
+        const auto late_stop = probe(srv, cli);
+        const auto stops = cli.take_stream_events();
+        require(stops.size() == 1 && stops[0].stream_id == stopping && stops[0].stop_sending_by_peer &&
+                stops[0].peer_error_code == 0x010C, "First PTO restores STOP_SENDING");
+        const auto late_reset = probe(cli, srv);
+        const auto resets = srv.take_stream_events();
+        require(resets.size() == 1 && resets[0].stream_id == stopping && resets[0].reset_by_peer &&
+                resets[0].peer_error_code == 0x010C, "First PTO restores RESET_STREAM");
+        require(cli.on_datagram(late_stop, now) && srv.on_datagram(late_reset, now) &&
+                cli.take_stream_events().empty() && srv.take_stream_events().empty(),
+                "Reordered originals do not notify the application twice");
+        for (int n = 0; n < 64; ++n) pump();
+        require(cli.stats().recovery_packets == 0 && srv.stats().recovery_packets == 0,
+                "Cancellation probes and their delayed originals retire");
         srv.apply_pressure(http::ServerPressureLevel::Normal);
         const auto warm = cli.open_local_bidi_stream().value();
         transfer(cli, srv, warm);

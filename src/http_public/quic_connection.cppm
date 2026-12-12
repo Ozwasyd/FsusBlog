@@ -207,14 +207,16 @@ private:
         std::size_t length = 0;
     };
 
+    enum class StreamFrame : std::uint8_t { Data, Credit, Stop, Reset };
+
     struct SentStreamChunk {
         std::uint64_t stream_id = 0;
         std::uint64_t offset = 0;
         std::size_t length = 0;
         bool fin = false;
-        // MAX_STREAM_DATA stores the advertised limit in offset. It neither
-        // pins the stream slot nor participates in STREAM byte accounting.
-        bool credit_only = false;
+        // Credit and Stop carry a limit or error code in offset. They do
+        // not pin the stream slot or participate in STREAM byte accounting.
+        StreamFrame kind = StreamFrame::Data;
     };
 
     template <typename T, std::size_t InlineCap>
@@ -310,7 +312,7 @@ private:
         template <typename Fn>
         void for_each_tx_chunk(Fn&& fn) const {
             stream_chunks.for_each([&](const SentStreamChunk& sc) {
-                if (!sc.credit_only) fn(sc);
+                if (sc.kind == StreamFrame::Data || sc.kind == StreamFrame::Reset) fn(sc);
             });
         }
     };
@@ -463,6 +465,7 @@ private:
         bool tx_fin_retransmit = false;
         bool tx_reset_queued = false;
         bool tx_reset_sent = false;
+        bool tx_terminal_acked = false;
         std::uint64_t tx_reset_error = 0;
         std::uint32_t in_flight_chunks = 0;
         bool peer_stopped_sending = false;
@@ -502,6 +505,7 @@ private:
             tx_fin_retransmit = false;
             tx_reset_queued = false;
             tx_reset_sent = false;
+            tx_terminal_acked = false;
             tx_reset_error = 0;
             in_flight_chunks = 0;
             peer_stopped_sending = false;
