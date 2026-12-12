@@ -267,9 +267,9 @@ void QuicConnection::apply_peer_transport_params(const TransportParameters& tp) 
         max_datagram_size_ = std::clamp<std::size_t>(
             static_cast<std::size_t>(tp.max_udp_payload_size), 1200, DefaultMaxUdpPayload);
     }
-    for (std::size_t i = 0; i < stream_slot_ids_.size(); ++i) {
-        const std::uint64_t sid = stream_slot_ids_[i];
-        if (sid == kEmptyStreamSlot) continue;
+    for (std::size_t i = 0; i < stream_slots_.size(); ++i) {
+        const std::uint64_t sid = stream_slots_.id(i);
+        if (sid == StreamSlots<StreamState>::empty) continue;
         auto& st = stream_slots_[i];
         if (st.tx_max_data == 0) {
             if (is_bidi_stream(sid)) {
@@ -294,8 +294,8 @@ void QuicConnection::discard_space(PnSpace space) noexcept {
         return true;
     });
     if (space == SpaceApp) {
-        for (std::size_t i = 0; i < stream_slot_ids_.size(); ++i) {
-            if (stream_slot_ids_[i] != kEmptyStreamSlot) stream_slots_[i].in_flight_chunks = 0;
+        for (std::size_t i = 0; i < stream_slots_.size(); ++i) {
+            if (stream_slots_.id(i) != StreamSlots<StreamState>::empty) stream_slots_[i].in_flight_chunks = 0;
         }
     }
     sp.sent_packets = {};
@@ -838,16 +838,7 @@ void QuicConnection::record_stream_tx_ack(StreamState& st, std::uint64_t offset,
 }
 
 std::size_t QuicConnection::find_stream_slot(std::uint64_t stream_id) const noexcept {
-    if (!stream_slot_map_.empty()) {
-        auto it = stream_slot_map_.find(stream_id);
-        return (it != stream_slot_map_.end()) ? it->second : kNoStreamSlot;
-    }
-    const std::size_t n = stream_slot_ids_.size();
-    const std::uint64_t* ids = stream_slot_ids_.data();
-    for (std::size_t i = 0; i < n; ++i) {
-        if (ids[i] == stream_id) return i;
-    }
-    return kNoStreamSlot;
+    return stream_slots_.find(stream_id);
 }
 
 QuicConnection::StreamState* QuicConnection::find_stream(std::uint64_t stream_id) noexcept {
@@ -861,29 +852,9 @@ const QuicConnection::StreamState* QuicConnection::find_stream(std::uint64_t str
 }
 
 QuicConnection::StreamState& QuicConnection::open_stream_slot(std::uint64_t stream_id) {
-    std::size_t idx = 0;
-    if (!free_stream_slots_.empty()) {
-        idx = free_stream_slots_.back();
-        free_stream_slots_.pop_back();
-    } else {
-        idx = stream_slots_.size();
-        stream_slots_.emplace_back();
-        stream_slot_ids_.push_back(kEmptyStreamSlot);
-    }
-    stream_slot_ids_[idx] = stream_id;
-    if (!stream_slot_map_.empty()) {
-        stream_slot_map_.emplace(stream_id, idx);
-    } else if (stream_slot_ids_.size() > 16) {
-        stream_slot_map_.reserve(stream_slot_ids_.size() * 2);
-        for (std::size_t i = 0; i < stream_slot_ids_.size(); ++i) {
-            if (stream_slot_ids_[i] != kEmptyStreamSlot) stream_slot_map_.emplace(stream_slot_ids_[i], i);
-        }
-    }
-    auto& st = stream_slots_[idx];
-    st.id = stream_id;
-    st.slot_idx = idx;
+    auto& st = stream_slots_.open(stream_id);
     st.rr_pos = stream_rr_slots_.size();
-    stream_rr_slots_.push_back(idx);
+    stream_rr_slots_.push_back(st.slot_idx);
     return st;
 }
 
@@ -2313,10 +2284,7 @@ void QuicConnection::close_stream_state_if_done(std::uint64_t stream_id) {
         stream_rr_slots_.pop_back();
         if (last_slot != idx) stream_slots_[last_slot].rr_pos = rpos;
     }
-    st.reset_for_reuse();
-    stream_slot_ids_[idx] = kEmptyStreamSlot;
-    if (!stream_slot_map_.empty()) stream_slot_map_.erase(stream_id);
-    free_stream_slots_.push_back(idx);
+    stream_slots_.release(idx);
     if (!tx_ready_slots_.empty()) stream_rr_cursor_ %= tx_ready_slots_.size();
     else stream_rr_cursor_ = 0;
 }

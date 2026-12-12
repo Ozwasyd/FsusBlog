@@ -11,6 +11,92 @@ import fsus.quic.tls;
 
 export namespace fsus::quic {
 
+// Both QUIC and HTTP/3 retain stable stream objects. Scan just their IDs for
+// small connections. Above that threshold keep bucket heads and links in one
+// array indexed by bucket and slot respectively. No per-stream hash nodes.
+template<class State>
+class StreamSlots {
+public:
+    static constexpr auto empty = std::numeric_limits<std::uint64_t>::max();
+    static constexpr auto missing = std::numeric_limits<std::size_t>::max();
+
+    [[nodiscard]] std::size_t size() const noexcept { return ids_.size(); }
+    [[nodiscard]] std::size_t active() const noexcept { return size() - free_.size(); }
+    [[nodiscard]] std::uint64_t id(std::size_t i) const noexcept { return ids_[i]; }
+    [[nodiscard]] State& operator[](std::size_t i) noexcept { return slots_[i]; }
+    [[nodiscard]] const State& operator[](std::size_t i) const noexcept { return slots_[i]; }
+
+    [[nodiscard]] std::size_t find(std::uint64_t id) const noexcept {
+        if (id == empty) return missing;
+        if (links_.empty()) {
+            for (std::size_t i = 0; i < ids_.size(); ++i) {
+                if (ids_[i] == id) return i;
+            }
+        } else {
+            for (auto i = links_[bucket(id)].head; i != missing; i = links_[i].next) {
+                if (ids_[i] == id) return i;
+            }
+        }
+        return missing;
+    }
+
+    // The caller has already checked uniqueness and the stream limit.
+    [[nodiscard]] State& open(std::uint64_t id) {
+        std::size_t i;
+        if (free_.empty()) {
+            i = ids_.size();
+            if (i >= 16 && i >= links_.size()) {
+                links_.assign(std::bit_ceil(i + 1), Link{});
+                // Every existing slot is live when the free list is empty.
+                for (std::size_t j = 0; j < i; ++j) link(j);
+            }
+            if (i == slots_.size()) slots_.emplace_back();
+            ids_.push_back(id);
+        } else {
+            i = free_.back();
+            free_.pop_back();
+            ids_[i] = id;
+        }
+        if (!links_.empty()) link(i);
+        auto& slot = slots_[i];
+        slot.id = id;
+        slot.slot_idx = i;
+        return slot;
+    }
+
+    void release(std::size_t i) {
+        if (i >= ids_.size() || ids_[i] == empty) return;
+        free_.push_back(i);
+        if (!links_.empty()) {
+            auto* cursor = &links_[bucket(ids_[i])].head;
+            while (*cursor != missing && *cursor != i) cursor = &links_[*cursor].next;
+            if (*cursor == i) *cursor = links_[i].next;
+        }
+        ids_[i] = empty;
+        slots_[i].reset_for_reuse();
+    }
+
+private:
+    struct Link {
+        std::size_t head = missing;
+        std::size_t next = missing;
+    };
+    [[nodiscard]] std::size_t bucket(std::uint64_t id) const noexcept {
+        // Consecutive IDs of one QUIC stream type differ by four.
+        const auto seq = id >> 2;
+        return ((seq ^ (seq >> 16)) + (id & 3) * 0x9e3779b9u) & (links_.size() - 1);
+    }
+    void link(std::size_t i) noexcept {
+        auto& head = links_[bucket(ids_[i])].head;
+        links_[i].next = std::exchange(head, i);
+    }
+
+    std::deque<State> slots_;
+    std::vector<std::uint64_t> ids_;
+    std::vector<std::size_t> free_;
+    std::vector<Link> links_;
+};
+
 enum class QuicRole : std::uint8_t { Server = 0, Client = 1 };
 
 enum class QuicState : std::uint8_t {
@@ -532,7 +618,6 @@ private:
         }
     };
 
-    static constexpr std::uint64_t kEmptyStreamSlot = std::numeric_limits<std::uint64_t>::max();
     static constexpr std::size_t kNoStreamSlot = std::numeric_limits<std::size_t>::max();
 
     // O(1) zero-allocation sliding-window closed peer stream tracker (RFC 9000 §3.2):
@@ -629,11 +714,7 @@ private:
     PacketKeys prev_rx_app_keys_{};
 
     std::array<SpaceState, NumSpaces> spaces_{};
-    // Flat zero-node-alloc pooled QUIC stream table (contiguous ID scan <=16 + hash index >16, O(1) active-ready queue).
-    std::vector<std::uint64_t> stream_slot_ids_;
-    std::unordered_map<std::uint64_t, std::size_t> stream_slot_map_;
-    std::deque<StreamState> stream_slots_;
-    std::vector<std::size_t> free_stream_slots_;
+    StreamSlots<StreamState> stream_slots_;
     std::vector<std::size_t> stream_rr_slots_;
     std::vector<std::size_t> tx_ready_slots_;
     std::size_t stream_rr_cursor_ = 0;
@@ -746,7 +827,7 @@ private:
     [[nodiscard]] StreamState* find_stream(const SentStreamChunk& chunk) noexcept {
         // ACKs normally point to pinned slots. Credit and STOP_SENDING
         // references may outlive a stream, so always verify the full ID.
-        if (chunk.slot < stream_slot_ids_.size() && stream_slot_ids_[chunk.slot] == chunk.stream_id)
+        if (chunk.slot < stream_slots_.size() && stream_slots_.id(chunk.slot) == chunk.stream_id)
             return &stream_slots_[chunk.slot];
         return find_stream(chunk.stream_id);
     }

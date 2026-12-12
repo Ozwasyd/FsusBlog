@@ -702,6 +702,63 @@ void test_quic_key_update_soak() {
           "Automatic 1-RTT rotation at the actual AES-GCM threshold bounds recovery storage");
 }
 
+void test_stream_slots() {
+    struct Slot {
+        std::uint64_t id = 0;
+        std::size_t slot_idx = 0;
+        bool dirty = false;
+        void reset_for_reuse() noexcept { dirty = false; }
+    };
+    using Slots = quic::StreamSlots<Slot>;
+    Slots slots;
+    constexpr std::size_t count = 65;
+    constexpr auto last = (std::uint64_t{1} << 62) - 1;
+    std::array<Slot*, count> addresses{};
+    std::array<std::uint64_t, count> ids;
+    ids.fill(Slots::empty);
+    const auto verify = [&] {
+        std::size_t active = 0;
+        for (std::size_t i = 0; i < slots.size(); ++i) {
+            require(slots.id(i) == ids[i] && &slots[i] == addresses[i], "Growing the index preserves slot identity");
+            if (ids[i] == Slots::empty) continue;
+            ++active;
+            require(slots.find(ids[i]) == i && slots[i].id == ids[i] && slots[i].dirty,
+                    "Lookup preserves the full stream ID across collisions and reuse");
+        }
+        require(slots.active() == active && slots.find(Slots::empty) == Slots::missing,
+                "Free slots never match a lookup or count as active");
+    };
+    // Force one long chain across the promotion and two table growths.
+    for (std::size_t i = 0; i < count; ++i) {
+        const auto id = last - 2048 * i;
+        auto& slot = slots.open(id);
+        require(slot.slot_idx == i, "New stream slots are dense");
+        slot.dirty = true;
+        addresses[i] = &slot;
+        ids[i] = id;
+        verify();
+    }
+    for (std::size_t round = 0; round < 12; ++round) {
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto idx = (i * 17 + round) % count;
+            const auto old = std::exchange(ids[idx], Slots::empty);
+            slots.release(idx);
+            slots.release(idx); // A redundant release must not duplicate a free slot.
+            require(slots.find(old) == Slots::missing, "Removed IDs cannot alias recycled streams");
+            verify();
+        }
+        for (std::size_t i = 0; i < count; ++i) {
+            const auto id = ((round * count + i) << 2) | (i % 4);
+            auto& slot = slots.open(id);
+            require(slot.slot_idx < count && !slot.dirty, "Recycled slots start clean without growing the pool");
+            ids[slot.slot_idx] = id;
+            slot.dirty = true;
+            verify();
+        }
+    }
+}
+
+
 void test_quic_connection_and_recovery() {
     using namespace quic;
     auto id = std::make_shared<crypto::TlsIdentity>(crypto::generate_self_signed_p256_identity("localhost"));
@@ -2558,7 +2615,7 @@ void test_phase43_quic_large_stream_and_scalability() {
         }
         require(cli.is_established() && srv.is_established(), "Phase 43 loss/scale handshake established");
 
-        // Open 250 idle streams (>16 threshold -> activates stream_slot_map_) and 2 active streams (total 252 <= 256 max)!
+        // Exercise the promoted stream index with 250 idle streams and two active streams.
         for (int i = 0; i < 250; ++i) {
             require(cli.open_local_bidi_stream().has_value(), "Open idle stream in 256-stream pool");
         }
@@ -2921,6 +2978,7 @@ const fsus::test::Registrar reg_quic_crypto{"quic", "tls_crypto_udp_primitives",
 const fsus::test::Registrar reg_quic_wire{"quic", "wire_and_packet_crypto", fsus::test::Tier::Fast, test_quic_wire_and_packet_crypto};
 const fsus::test::Registrar reg_quic_tls{"quic", "tls13_handshake", fsus::test::Tier::Fast, test_quic_tls13_handshake};
 const fsus::test::Registrar reg_quic_key_soak{"quic", "key_update_soak", fsus::test::Tier::Soak, test_quic_key_update_soak};
+const fsus::test::Registrar reg_quic_slots{"quic", "stream_slots", fsus::test::Tier::Fast, test_stream_slots};
 const fsus::test::Registrar reg_quic_conn{"quic", "connection_and_recovery", fsus::test::Tier::Fast, test_quic_connection_and_recovery};
 const fsus::test::Registrar reg_quic_p43{"quic", "phase43_large_stream_and_scalability", fsus::test::Tier::Fast, test_phase43_quic_large_stream_and_scalability};
 const fsus::test::Registrar reg_h3_critical{"http3", "critical_streams", fsus::test::Tier::Fast, test_http3_critical_streams};
