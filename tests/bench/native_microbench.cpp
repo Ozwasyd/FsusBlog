@@ -14,6 +14,7 @@ import fsus.redis;
 import fsus.aeds;
 import fsus.contracts;
 import fsus.http;
+import fsus.http.work;
 import fsus.sys;
 import fsus.tls;
 import fsus.http2.frames;
@@ -463,6 +464,83 @@ void run_tls_fairness_benchmarks() {
 
 // One in-flight HTTP/1.1 request per socket. Each request crosses the reactor,
 // general worker pool and reactor completion queue with a distinct sequence ID.
+// Time from the first enqueue attempt to callback entry, independently of
+// transport. Each producer waits for its own batch and records backpressure.
+void run_worker_queue_benchmarks() {
+    struct Scenario { std::size_t producers, batch, rounds; };
+    struct alignas(kCacheLine) Producer {
+        std::atomic<std::size_t> pending{0};
+        std::binary_semaphore done{0};
+        std::size_t retries = 0;
+    };
+    for (const auto [producers, batch, rounds] : {Scenario{1, 1, 8192}, Scenario{1, 16, 2048}, Scenario{4, 32, 1024}}) {
+        const auto count = producers * batch * rounds;
+        std::vector<std::atomic<std::int64_t>> delays(count);
+        std::vector<Producer> state(producers);
+        std::atomic<bool> failed{false};
+        http::work::Pool pool(256);
+        pool.start(4);
+        std::latch ready(producers), go(1);
+        std::vector<std::jthread> threads;
+        for (std::size_t p = 0; p < producers; ++p) {
+            threads.emplace_back([&, p] {
+                auto& owner = state[p];
+                ready.count_down();
+                go.wait();
+                for (std::size_t r = 0; r < rounds; ++r) {
+                    owner.pending.store(batch, std::memory_order_relaxed);
+                    for (std::size_t i = 0; i < batch; ++i) {
+                        const auto idx = (p * rounds + r) * batch + i;
+                        const auto submitted = monotonic_ns();
+                        auto work = [&, submitted, idx] {
+                            const auto ns = monotonic_ns() - submitted;
+                            if (delays[idx].exchange(ns + 1, std::memory_order_relaxed) != 0) {
+                                failed.store(true);
+                                return;
+                            }
+                            if (owner.pending.fetch_sub(1, std::memory_order_relaxed) == 1) owner.done.release();
+                        };
+                        while (!pool.enqueue_inline(work)) {
+                            if (monotonic_ns() - submitted > 5'000'000'000LL) {
+                                failed.store(true);
+                                return;
+                            }
+                            ++owner.retries;
+                            std::this_thread::yield();
+                        }
+                    }
+                    if (!owner.done.try_acquire_for(std::chrono::seconds(5))) {
+                        failed.store(true);
+                        return;
+                    }
+                }
+            });
+        }
+        ready.wait();
+        const auto start = monotonic_ns();
+        go.count_down();
+        threads.clear();
+        const auto elapsed = monotonic_ns() - start;
+        pool.close(true);
+        pool.join();
+        if (failed.load() || pool.approx_depth()) throw std::runtime_error("Worker queue delivery failed");
+        std::vector<std::int64_t> samples;
+        samples.reserve(count);
+        for (const auto& delay : delays) {
+            const auto ns = delay.load(std::memory_order_relaxed) - 1;
+            if (ns < 0) throw std::runtime_error("Missing worker queue sample");
+            samples.push_back(ns);
+        }
+        std::size_t retries = 0;
+        for (const auto& owner : state) retries += owner.retries;
+        std::ranges::sort(samples);
+        std::cout << std::format("Queue workers=4 producers={} batch={} n={} {:.0f} tasks/s p50={} p95={} p99={} ns retries={}\n",
+            producers, batch, count, count * 1e9 / elapsed, samples[count / 2], samples[count * 95 / 100],
+            samples[count * 99 / 100], retries);
+    }
+}
+
+template<bool Idle>
 void run_handoff_benchmarks() {
     http::Router router;
     router.add(http::Method::Get, "/handoff/{id:int}", [](const http::Request& request) {
@@ -470,13 +548,14 @@ void run_handoff_benchmarks() {
         return http::Response::text(std::to_string(request.route_i32("id").value_or(-1)));
     }, {.rate_policy = http::RatePolicy::Query, .nonblocking_fast_path = false});
     http::RequestPipelineConfig cfg;
-    cfg.work_threads = 4;
+    if constexpr (!Idle) cfg.work_threads = 4;
     cfg.query_rate_per_sec = 1'000'000;
     http::HttpServer server(router, std::move(cfg));
     server.bind_and_start("127.0.0.1", 0, 2);
 
-    constexpr std::size_t warm = 128, count = 4096;
+    constexpr std::size_t warm = 128, count = Idle ? 1024 : 4096;
     for (const std::size_t concurrency : {1, 8}) {
+        if (Idle && concurrency != 1) break;
         const auto before = server.stats().worker_pool_total;
         std::vector<std::int64_t> samples(count * concurrency);
         std::vector<std::exception_ptr> errors(concurrency);
@@ -510,6 +589,9 @@ void run_handoff_benchmarks() {
                     ready.count_down();
                     go.wait();
                     for (std::size_t n = 0; n < count; ++n) {
+                        // Let the general lane park between requests. Keep this
+                        // delay out of the round trip, but include it in wall time.
+                        if constexpr (Idle) std::this_thread::sleep_for(std::chrono::microseconds(500));
                         const auto start = monotonic_ns();
                         exchange(n + warm);
                         samples[i * count + n] = monotonic_ns() - start;
@@ -529,8 +611,8 @@ void run_handoff_benchmarks() {
         if (server.stats().worker_pool_total - before != (warm + count) * concurrency)
             throw std::runtime_error("Missing worker handoff");
         std::ranges::sort(samples);
-        std::cout << std::format("HTTP/1.1 workers=4 clients={} n={} {:.0f} req/s p50={:.2f} us p99={:.2f} us\n",
-            concurrency, samples.size(), 1e9 * samples.size() / elapsed,
+        std::cout << std::format("HTTP/1.1 workers={} clients={} n={} {:.0f} req/s p50={:.2f} us p99={:.2f} us\n",
+            Idle ? "auto" : "4", concurrency, samples.size(), 1e9 * samples.size() / elapsed,
             samples[samples.size() / 2] / 1e3, samples[samples.size() * 99 / 100] / 1e3);
     }
     server.stop();
@@ -1560,8 +1642,16 @@ int main(int argc, char** argv) {
             run_tls_fairness_benchmarks();
             return 0;
         }
+        if (std::string_view(argv[i]) == "--worker-queue") {
+            run_worker_queue_benchmarks();
+            return 0;
+        }
         if (std::string_view(argv[i]) == "--handoff") {
-            run_handoff_benchmarks();
+            run_handoff_benchmarks<false>();
+            return 0;
+        }
+        if (std::string_view(argv[i]) == "--handoff-idle") {
+            run_handoff_benchmarks<true>();
             return 0;
         }
         if (std::string_view(argv[i]) == "--aead") {

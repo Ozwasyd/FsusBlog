@@ -67,6 +67,55 @@ void test_http_worker_queue() {
     static_assert(noexcept(std::declval<Pool&>().enqueue_inline([] {})));
     std::binary_semaphore running(0), resume(0), completed(0);
     std::vector<int> results;
+    // A producer can be descheduled between reserving a slot and publishing
+    // its task. A later publication can wake a consumer too early, while
+    // that slot still blocks the dequeue cursor.
+    {
+        std::binary_semaphore reserved(0), publish(0), executing(0), finish(0);
+        std::counting_semaphore<2> followers(0), resume_followers(0);
+        struct PausedTask {
+            std::binary_semaphore &reserved, &publish, &executing, &finish;
+            bool first = true;
+            PausedTask(std::binary_semaphore& a, std::binary_semaphore& b,
+                       std::binary_semaphore& c, std::binary_semaphore& d) noexcept
+                : reserved(a), publish(b), executing(c), finish(d) {}
+            PausedTask(PausedTask&& src) noexcept
+                : reserved(src.reserved), publish(src.publish), executing(src.executing), finish(src.finish), first(false) {
+                if (src.first) {
+                    reserved.release();
+                    publish.acquire();
+                }
+            }
+            void operator()() noexcept {
+                executing.release();
+                finish.acquire();
+            }
+        };
+        Pool blocked(3);
+        blocked.start(3);
+        bool accepted = false;
+        std::jthread producer([&] {
+            accepted = blocked.enqueue_inline(PausedTask(reserved, publish, executing, finish));
+        });
+        const bool paused = reserved.try_acquire_for(2s);
+        auto follow = [&] {
+            followers.release();
+            resume_followers.acquire();
+        };
+        const bool queued = paused && blocked.enqueue_inline(follow) && blocked.enqueue_inline(follow);
+        const bool early = followers.try_acquire_for(40ms);
+        publish.release();
+        producer.join();
+        const bool started = executing.try_acquire_for(2s);
+        const bool concurrent = !early && followers.try_acquire_for(1s) && followers.try_acquire_for(1s);
+        resume_followers.release(2);
+        finish.release();
+        blocked.close(true);
+        blocked.join();
+        check(paused && queued && accepted && started && concurrent,
+              "Closing a publication gap wakes both followers before the first task unblocks");
+    }
+
     Pool pool(3);
     auto block = [&] {
         running.release();

@@ -97,10 +97,12 @@ public:
         if (!slot) return false;
         slot->task.emplace(std::forward<F>(fn));
         slot->seq.store(pos + 1, std::memory_order_release);
-        // A waiter samples this generation before checking the queue again.
-        // Advancing it even when workers look busy closes the check-to-sleep race.
-        generation_.fetch_add(1, std::memory_order_release);
-        generation_.notify_one();
+        // A follower can publish and spend its wake while this slot still
+        // blocks dequeue. Acquire those publications before sampling the tail.
+        // A follower ordered after us will advance the generation itself.
+        generation_.fetch_add(1, std::memory_order_acq_rel);
+        if (enqueue_.load(std::memory_order_relaxed) == pos + 1) generation_.notify_one();
+        else generation_.notify_all();
         return true;
     }
 
@@ -127,11 +129,21 @@ private:
     std::vector<std::jthread> threads_;
     alignas(kCacheLine) std::atomic<std::size_t> enqueue_{0};
     alignas(kCacheLine) std::atomic<std::size_t> dequeue_{0};
+    // These flags change only during lifecycle transitions. A worker reads
+    // drain_ for every task, even when it never needs to sample generation_.
     alignas(kCacheLine) std::atomic<bool> closed_{true};
-    std::array<Gate, Stripes> gates_{};
-    alignas(kCacheLine) std::atomic<std::uint32_t> generation_{0};
     std::atomic<bool> drain_{true};
     std::atomic<bool> settled_{true};
+    std::array<Gate, Stripes> gates_{};
+
+    // Match libc++'s native wait word to avoid the shared contention table.
+    // Correctness uses only atomic wait/notify, including on other libraries.
+#if defined(__APPLE__)
+    using Generation = std::int64_t;
+#else
+    using Generation = std::int32_t;
+#endif
+    alignas(kCacheLine) std::atomic<Generation> generation_{0};
 };
 
 // Only bulk export needs to reclaim cancelled entries while the queue is full.
