@@ -1303,6 +1303,110 @@ void test_quic_connection_and_recovery() {
     std::cout << "  [PASS] QUIC v1 Connection & RFC 9002 Recovery (1-RTT Handshake, HRR+AES-256, 512KB Flow-Control+BDP, 14% Loss+Reordering Retransmit, RESET_STREAM, Close)\n";
 }
 
+void test_http3_critical_streams() {
+    using namespace http3;
+    using namespace quic;
+    const auto identity = std::make_shared<crypto::TlsIdentity>(crypto::generate_self_signed_p256_identity("localhost"));
+    const auto client_id = ConnectionId::from_span(as_bytes("control1")).value();
+    const auto initial = ConnectionId::from_span(as_bytes("control2")).value();
+    const auto server_id = ConnectionId::from_span(as_bytes("control3")).value();
+    enum class Case { Gap, DuplicateSmall, DuplicateLarge, Capacity, Stop };
+    for (auto scenario : {Case::Gap, Case::DuplicateSmall, Case::DuplicateLarge, Case::Capacity, Case::Stop}) {
+        std::int64_t now = 1'000'000'000;
+        QuicConnectionConfig cfg{};
+        cfg.role = QuicRole::Client;
+        QuicConnection cli(cfg, client_id, initial, now);
+        cfg.role = QuicRole::Server;
+        cfg.tls_identity = identity;
+        ServerConnection srv(cfg, server_id, initial, client_id, now);
+        const auto dispatch = [](std::uint64_t, http::Request&) -> std::optional<http::Response> {
+            require(false, "Control bytes never dispatch a request");
+            return std::nullopt;
+        };
+        const auto receive = [&](auto dg) {
+            if (!srv.is_draining()) (void)srv.on_datagram(dg, now, dispatch);
+            return true;
+        };
+        const auto pump = [&](int turns) {
+            for (int i = 0; i < turns && !srv.is_draining(); ++i) {
+                cli.on_timeout(now);
+                srv.on_timeout(now);
+                cli.poll_transmit(now, receive, 128);
+                now += 500'000;
+                srv.poll_transmit(now, [&](auto dg) { return cli.on_datagram(dg, now); }, 128);
+                now += 500'000;
+            }
+        };
+        pump(16);
+        require(cli.is_established() && srv.is_established(), "Control stream handshake");
+        if (scenario == Case::Stop) {
+            require(cli.stream_readable_bytes(3) > 0, "Server opened its control stream");
+            cli.stop_sending(3, h3_error::RequestCancelled);
+            pump(4);
+            check(srv.is_draining(), "STOP_SENDING on a critical stream closes HTTP/3");
+            continue;
+        }
+
+        const auto sid = cli.open_local_uni_stream().value();
+        const auto send = [&](std::span<const std::uint8_t> bytes) {
+            require(cli.write_stream(sid, bytes) == bytes.size(), "Queue control bytes");
+            pump(32);
+        };
+        if (scenario == Case::Capacity) {
+            send(std::array<std::uint8_t, 3>{0x02, 0x20, 0x20});
+            require(srv.is_established(), "Set Capacity(0) may be repeated");
+            send(std::array<std::uint8_t, 1>{0x3f});
+            check(srv.is_draining(), "The prefix already exceeds a zero QPACK capacity");
+            continue;
+        }
+
+        // Split a non-minimal stream type across two packets.
+        send(std::array<std::uint8_t, 1>{0x40});
+        std::vector<std::uint8_t> fields{1, 0, 63, 0};
+        for (unsigned n = 0; n < 4096; ++n) {
+            append_varint(fields, 64 + (n * 37) % 4096);
+            append_varint(fields, 0);
+        }
+        if (scenario != Case::Gap) {
+            append_varint(fields, scenario == Case::DuplicateSmall ? 63 : 2047);
+            append_varint(fields, 1);
+        }
+        std::vector<std::uint8_t> wire{0, 4};
+        append_varint(wire, fields.size());
+        wire.insert(wire.end(), fields.begin(), fields.end());
+        send(wire);
+        if (scenario != Case::Gap) {
+            check(srv.is_draining(), "Reject repeated identifiers in both SETTINGS ranges");
+            continue;
+        }
+        require(srv.is_established(), "Unique SETTINGS and split type accepted");
+
+        // A coalesced read event can expose more than 64 KiB when a gap closes.
+        // Hold back one packet without giving the sender any ACKs for the flight.
+        constexpr std::size_t warm = 1024 * 1024, tail = 96 * 1024;
+        wire.assign(1, 0x21);
+        append_varint(wire, warm + tail);
+        wire.resize(wire.size() + warm);
+        send(wire);
+        require(cli.stream_send_buffered(sid) == 0 && srv.is_established(), "Warm the control stream");
+        wire.assign(tail, 0);
+        require(cli.write_stream(sid, wire) == tail, "Queue the unknown frame tail");
+        std::vector<std::uint8_t> first;
+        cli.poll_transmit(now, [&](auto dg) {
+            if (first.empty()) first.assign(dg.begin(), dg.end());
+            else receive(dg);
+            return true;
+        }, 128);
+        require(!first.empty() && cli.stream_send_buffered(sid) == 0 && srv.quic().stream_readable_bytes(sid) == 0,
+                "The first packet withholds the contiguous suffix");
+        receive(std::span(first));
+        check(srv.is_established() && srv.quic().stream_readable_bytes(sid) == 0,
+              "Drain the entire recovered control event without a future read");
+        send(std::array<std::uint8_t, 2>{4, 0});
+        check(srv.is_draining(), "Second SETTINGS after a skipped extension closes HTTP/3");
+    }
+}
+
 void test_http3_fragmented_upload() {
     using namespace http3;
     using namespace quic;
@@ -2750,6 +2854,7 @@ const fsus::test::Registrar reg_quic_tls{"quic", "tls13_handshake", fsus::test::
 const fsus::test::Registrar reg_quic_key_soak{"quic", "key_update_soak", fsus::test::Tier::Soak, test_quic_key_update_soak};
 const fsus::test::Registrar reg_quic_conn{"quic", "connection_and_recovery", fsus::test::Tier::Fast, test_quic_connection_and_recovery};
 const fsus::test::Registrar reg_quic_p43{"quic", "phase43_large_stream_and_scalability", fsus::test::Tier::Fast, test_phase43_quic_large_stream_and_scalability};
+const fsus::test::Registrar reg_h3_critical{"http3", "critical_streams", fsus::test::Tier::Fast, test_http3_critical_streams};
 const fsus::test::Registrar reg_h3_upload{"http3", "fragmented_upload", fsus::test::Tier::Fast, test_http3_fragmented_upload};
 const fsus::test::Registrar reg_h3_qpack{"http3", "qpack_and_connection", fsus::test::Tier::Fast, test_http3_qpack_and_connection};
 const fsus::test::Registrar reg_p6_io{"http3", "phase6_platform_io_and_headers", fsus::test::Tier::Fast, test_phase6_platform_io_and_request_headers};

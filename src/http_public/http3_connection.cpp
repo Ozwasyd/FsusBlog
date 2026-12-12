@@ -265,7 +265,10 @@ bool ServerConnection::process_control_stream(UniStreamState& us, bool fin) {
         if (us.frame_type == frame_type::Settings) {
             us.settings_received = true;
             std::size_t pos = 0;
-            std::vector<std::uint64_t> seen_ids;
+            // The standard settings fit in one mask. Sort extension IDs
+            // once so a large SETTINGS frame needs no quadratic scans.
+            std::uint64_t seen_ids = 0;
+            std::vector<std::uint64_t> extensions;
             while (pos < payload.size()) {
                 std::uint64_t id = 0, val = 0;
                 const std::size_t n1 = decode_varint(payload.subspan(pos), id);
@@ -284,13 +287,25 @@ bool ServerConnection::process_control_stream(UniStreamState& us, bool fin) {
                     close_h3_error(h3_error::SettingsError, "reserved H2 setting ID in H3");
                     return false;
                 }
-                if (std::find(seen_ids.begin(), seen_ids.end(), id) != seen_ids.end()) {
-                    close_h3_error(h3_error::SettingsError, "duplicate SETTINGS identifier");
-                    return false;
+                if (id < 64) {
+                    const auto bit = std::uint64_t{1} << id;
+                    if (seen_ids & bit) {
+                        close_h3_error(h3_error::SettingsError, "duplicate SETTINGS identifier");
+                        return false;
+                    }
+                    seen_ids |= bit;
+                } else {
+                    extensions.push_back(id);
                 }
-                seen_ids.push_back(id);
                 if (id == setting_id::MaxFieldSectionSize) {
                     peer_max_field_section_size_ = val;
+                }
+            }
+            if (extensions.size() > 1) {
+                std::ranges::sort(extensions);
+                if (std::ranges::adjacent_find(extensions) != extensions.end()) {
+                    close_h3_error(h3_error::SettingsError, "duplicate SETTINGS identifier");
+                    return false;
                 }
             }
         } else if (us.frame_type == frame_type::Goaway) {
@@ -322,44 +337,20 @@ bool ServerConnection::process_control_stream(UniStreamState& us, bool fin) {
     return true;
 }
 
-bool ServerConnection::process_qpack_encoder_stream(UniStreamState& us) {
-    // Dynamic table capacity is 0: accept Set Dynamic Table Capacity(0) (`0x20`), reject non-zero capacity or inserts.
-    while (us.rx_off < us.rx_buf.size()) {
-        const std::uint8_t first = us.rx_buf[us.rx_off];
-        if ((first & 0xE0u) == 0x20u) {
-            // Set Dynamic Table Capacity: 001 | Capacity(5+)
-            std::uint32_t cap = first & 0x1Fu;
-            std::size_t pos = us.rx_off + 1;
-            if (cap == 0x1Fu) {
-                bool done = false;
-                for (unsigned shift = 0; shift <= 28 && pos < us.rx_buf.size(); shift += 7) {
-                    const std::uint8_t b = us.rx_buf[pos++];
-                    cap += static_cast<std::uint32_t>(b & 0x7Fu) << shift;
-                    if ((b & 0x80u) == 0) { done = true; break; }
-                }
-                if (!done) break;
-            }
-            us.rx_off = pos;
-            if (cap != 0) {
-                close_h3_error(h3_error::QpackEncoderStreamError, "dynamic table capacity > 0");
-                return false;
-            }
-        } else {
-            close_h3_error(h3_error::QpackEncoderStreamError, "unexpected QPACK encoder instruction with cap 0");
+bool ServerConnection::process_peer_uni_stream(const quic::QuicStreamEvent& event) {
+    const auto sid = event.stream_id;
+    if (sid & 1u) {
+        if (event.stop_sending_by_peer &&
+            (local_control_id_ == sid || local_qpack_enc_id_ == sid || local_qpack_dec_id_ == sid)) {
+            close_h3_error(h3_error::ClosedCriticalStream, "peer stopped critical uni stream");
             return false;
         }
+        return true;
     }
-    compact_rx_buf(us.rx_buf, us.rx_off);
-    return true;
-}
 
-bool ServerConnection::process_peer_uni_stream(std::uint64_t sid, bool fin, bool reset) {
     auto& us = peer_uni_streams_[sid];
-    bool stream_fin = fin;
-    (void)quic_.read_stream(sid, us.rx_buf, 65536, stream_fin);
-
-    if (reset) {
-        if (us.kind == PeerUniKind::Control || us.kind == PeerUniKind::QpackEncoder || us.kind == PeerUniKind::QpackDecoder) {
+    if (event.reset_by_peer) {
+        if (us.kind != PeerUniKind::Unknown) {
             close_h3_error(h3_error::ClosedCriticalStream, "peer reset critical uni stream");
             return false;
         }
@@ -367,77 +358,72 @@ bool ServerConnection::process_peer_uni_stream(std::uint64_t sid, bool fin, bool
         return true;
     }
 
+    // A gap can expose the whole receive window in one event. Leave a split
+    // stream type in QUIC until complete, then consume the whole readable span.
+    const auto [input, fin] = quic_.peek_stream(sid);
+    auto bytes = input;
     if (us.kind == PeerUniKind::Unknown) {
-        if (us.rx_off < us.rx_buf.size()) {
-            std::uint64_t stype = 0;
-            const std::size_t n = decode_varint(std::span(us.rx_buf).subspan(us.rx_off), stype);
-            if (n == 0) {
-                if (stream_fin) {
-                    peer_uni_streams_.erase(sid);
-                }
-                return true;
-            }
-            us.rx_off += n;
-            if (stype == uni_stream_type::Control) {
-                if (peer_control_seen_) {
+        std::uint64_t type = 0;
+        const auto n = decode_varint(bytes, type);
+        if (!n) {
+            if (!fin) return true;
+            peer_uni_streams_.erase(sid);
+            return quic_.consume_stream(sid, input.size());
+        }
+        bytes = bytes.subspan(n);
+        switch (type) {
+            case uni_stream_type::Control:
+                if (std::exchange(peer_control_seen_, true)) {
                     close_h3_error(h3_error::StreamCreationError, "duplicate control stream");
                     return false;
                 }
-                peer_control_seen_ = true;
                 us.kind = PeerUniKind::Control;
-            } else if (stype == uni_stream_type::Push) {
-                close_h3_error(h3_error::StreamCreationError, "client cannot open push stream");
-                return false;
-            } else if (stype == uni_stream_type::QpackEncoder) {
-                if (peer_qpack_enc_seen_) {
+                break;
+            case uni_stream_type::QpackEncoder:
+                if (std::exchange(peer_qpack_enc_seen_, true)) {
                     close_h3_error(h3_error::StreamCreationError, "duplicate QPACK encoder stream");
                     return false;
                 }
-                peer_qpack_enc_seen_ = true;
                 us.kind = PeerUniKind::QpackEncoder;
-            } else if (stype == uni_stream_type::QpackDecoder) {
-                if (peer_qpack_dec_seen_) {
+                break;
+            case uni_stream_type::QpackDecoder:
+                if (std::exchange(peer_qpack_dec_seen_, true)) {
                     close_h3_error(h3_error::StreamCreationError, "duplicate QPACK decoder stream");
                     return false;
                 }
-                peer_qpack_dec_seen_ = true;
                 us.kind = PeerUniKind::QpackDecoder;
-            } else {
-                // Unknown / GREASE uni stream (RFC 9114 §6.2): ignore and abort reading cleanly!
-                // QUIC suppresses further read events for a stopped receiver,
-                // including when the peer's FIN is already in flight.
+                break;
+            case uni_stream_type::Push:
+                close_h3_error(h3_error::StreamCreationError, "client cannot open push stream");
+                return false;
+            default:
+                // Unknown / GREASE types (RFC 9114 §6.2) have no decoder state.
                 peer_uni_streams_.erase(sid);
                 quic_.stop_sending(sid, h3_error::NoError);
                 return true;
-            }
-        } else {
-            if (stream_fin) peer_uni_streams_.erase(sid);
-            return true;
         }
     }
-
-    switch (us.kind) {
-        case PeerUniKind::Control:
-            return process_control_stream(us, stream_fin);
-        case PeerUniKind::QpackEncoder:
-            if (!process_qpack_encoder_stream(us)) return false;
-            if (stream_fin) {
-                close_h3_error(h3_error::ClosedCriticalStream, "peer closed QPACK encoder stream");
-                return false;
-            }
-            return true;
-        case PeerUniKind::QpackDecoder:
-            us.rx_buf.clear();
-            us.rx_off = 0;
-            if (stream_fin) {
-                close_h3_error(h3_error::ClosedCriticalStream, "peer closed QPACK decoder stream");
-                return false;
-            }
-            return true;
-        case PeerUniKind::Unknown:
-            return true;
+    if (us.kind == PeerUniKind::Control) {
+        do {
+            const auto part = bytes.first(std::min(bytes.size(), MaxControlFrameBytes));
+            us.rx_buf.insert(us.rx_buf.end(), part.begin(), part.end());
+            bytes = bytes.subspan(part.size());
+            if (!process_control_stream(us, fin && bytes.empty())) return false;
+        } while (!bytes.empty());
+    } else {
+        // With zero table capacity the only possible encoder instruction is
+        // Set Dynamic Table Capacity(0). Every extended prefix is already > 0.
+        if (us.kind == PeerUniKind::QpackEncoder &&
+            std::ranges::any_of(bytes, [](auto byte) { return byte != 0x20; })) {
+            close_h3_error(h3_error::QpackEncoderStreamError, "unexpected QPACK encoder instruction with cap 0");
+            return false;
+        }
+        if (fin) {
+            close_h3_error(h3_error::ClosedCriticalStream, "peer closed QPACK stream");
+            return false;
+        }
     }
-    return true;
+    return quic_.consume_stream(sid, input.size());
 }
 
 bool ServerConnection::append_request_data(RequestStream& st, std::span<const std::uint8_t> part) {
@@ -947,7 +933,7 @@ bool ServerConnection::finish_datagram(std::int64_t now_ns,
     // Process peer unidirectional control/QPACK streams FIRST so SETTINGS is applied before bidi requests!
     for (const auto& ev : events_scratch_) {
         if ((ev.stream_id & 0x02u) != 0) {
-            if (!process_peer_uni_stream(ev.stream_id, ev.fin, ev.reset_by_peer)) {
+            if (!process_peer_uni_stream(ev)) {
                 return false;
             }
         }

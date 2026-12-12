@@ -278,9 +278,8 @@ private:
     [[nodiscard]] RequestStream& open_req_slot(std::uint64_t sid);
     void ensure_local_uni_streams();
     void close_h3_error(std::uint64_t error_code, std::string_view reason);
-    bool process_peer_uni_stream(std::uint64_t sid, bool fin, bool reset);
+    bool process_peer_uni_stream(const quic::QuicStreamEvent& event);
     bool process_control_stream(UniStreamState& us, bool fin);
-    bool process_qpack_encoder_stream(UniStreamState& us);
     bool process_peer_bidi_stream(std::uint64_t sid, DispatchRef dispatch);
     bool finish_datagram(std::int64_t now_ns, DispatchRef dispatch,
                          OnStreamResetRef on_reset, FileReaderRef read_file);

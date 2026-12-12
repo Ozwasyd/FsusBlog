@@ -59,7 +59,8 @@
   - Bounds: `MaxBlockBytes = 32 KiB`, `MaxHeaderListBytes = 32 KiB`, `MaxFields = 96`.
   - Pre-encoded static FsusBlog security header block matching HTTP/1.1 and HTTP/2 parity.
 - **HTTP/3 Connection Layer (RFC 9114)**:
-  - Unidirectional Control, QPACK Encoder, and QPACK Decoder streams; tolerates RFC 9114 GREASE frames and unidirectional stream types.
+  - Control and QPACK streams drain all contiguous data after gap recovery. A split stream type stays in QUIC. Unknown unidirectional types stop reading, and unknown control frames are skipped incrementally. Closing or stopping a critical stream terminates HTTP/3.
+  - SETTINGS payloads are limited to 16 KiB. A mask detects duplicate IDs below 64, and a sorted list detects duplicate extension IDs. The zero-capacity encoder stream accepts only Set Dynamic Table Capacity(0) without buffering instructions.
   - Request bodies grow at power-of-two boundaries from an initial window of at most 16 KiB. Declared length limits allocation without preallocating the rest of a large upload.
   - Each HTTP/3 connection budgets 24 MiB for active request body capacity across all streams. An upload exceeding the remaining budget receives H3_EXCESSIVE_LOAD on its stream. An individual request larger than 24 MiB still gets HTTP 413. Moving a body to a worker keeps the charge until response or cancellation. Peer cancellation detaches the worker or file read and releases the request slot. The body budget excludes QUIC receive buffers, allocator overhead and idle pooled storage.
   - Concurrent bidirectional stream multiplexing (capped by `FSUSBLOG_H2_MAX_STREAMS`, default `64`), trailing `HEADERS`, early HTTP `413` body-cap rejection (`24 MiB`), burst+paced revocable `sendfile_fd` streaming (`OutboundDataFrameChunk = 64 KiB`, `StreamSendHighWater = 256 KiB`, `MaxStreamSendBuffer = 8 MiB`, `MaxBufferedResponseBytes = 8 MiB`), async `WorkPool` offload with `RESET_STREAM` cancellation, and graceful `GOAWAY`.
