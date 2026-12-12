@@ -186,6 +186,9 @@ void run_tls_fairness_benchmarks() {
     const auto transfer = [&] { exchange(bulk, "GET /bulk HTTP/1.1\r\nHost: localhost\r\n\r\n", body->size()); };
     const auto ping = [&] { exchange(probe, "GET /probe HTTP/1.1\r\nHost: localhost\r\n\r\n", probe_size); };
     transfer();
+    const auto solo_begin = monotonic_ns();
+    for (std::size_t i = 0; i < downloads; ++i) transfer();
+    const auto solo_elapsed = monotonic_ns() - solo_begin;
     for (int i = 0; i < 64; ++i) ping();
     std::vector<std::int64_t> samples;
     samples.reserve(16384);
@@ -214,6 +217,8 @@ void run_tls_fairness_benchmarks() {
     if (error) std::rethrow_exception(error);
     if (samples.empty()) throw std::runtime_error("No overlapping TLS probes");
     std::ranges::sort(samples);
+    std::cout << std::format("TLS solo {:.1f} MiB/s, mixed probe rate {:.0f} req/s\n",
+        1e9 * (bulk_mib * downloads) / solo_elapsed, 1e9 * samples.size() / elapsed);
     std::cout << std::format("TLS mixed {}x{} MiB {:.1f} MiB/s probes={} p50={:.2f} us p99={:.2f} us\n",
         downloads, bulk_mib, 1e9 * (bulk_mib * downloads) / elapsed, samples.size(),
         samples[samples.size() / 2] / 1e3, samples[samples.size() * 99 / 100] / 1e3);
