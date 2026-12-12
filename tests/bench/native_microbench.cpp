@@ -151,7 +151,8 @@ void run_aead_benchmarks() {
     ctx.init_aes256(key);
     std::uint64_t sequence = 0;
     volatile Byte sink = 0;
-    for (std::size_t size : {64, 256, 512, 1024, 1200, 1536, 4096, 16384, 65536, 1048576}) {
+    for (std::size_t size : {64, 256, 512, 528, 640, 752, 768, 1008, 1024, 1200, 1232, 1520, 1536,
+                             4096, 16383, 16384, 65536, 1048576}) {
         std::vector<Byte> src(size), cipher(size), plain(size);
         for (std::size_t i = 0; i < size; ++i) src[i] = static_cast<Byte>(i * 29u + i / 257u + 19);
         const auto count = std::clamp<std::size_t>((32 * 1024 * 1024) / size, 128, 131072);
