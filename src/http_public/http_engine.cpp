@@ -5483,7 +5483,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
             ShardedServerStats::DedicatedScope h3_stat_scope(
                 &impl_->server_stats, ShardedServerStats::kMaxDedicated - 1);
             constexpr std::size_t kMaxQuicConnections = 4096;
-            constexpr std::size_t kLocalCidLen = 8;
+            constexpr auto kLocalCidLen = quic::ServerConnectionIdLen;
             constexpr std::size_t kBatch = 64;
             constexpr unsigned kRxBatchRounds = 4;
 #if defined(__APPLE__)
@@ -5525,6 +5525,16 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
             };
 
             FlatCidMap<H3PeerState*> by_cid{128};
+            const auto register_spare_cid = [&](H3PeerState& peer) {
+                quic::ConnectionId spare{};
+                spare.len = kLocalCidLen;
+                for (int tries = 0; tries < 8; ++tries) {
+                    drbg::fill_random(std::span(spare.bytes).first(kLocalCidLen));
+                    if (!by_cid.emplace(spare, &peer)) continue;
+                    if (!peer.conn.quic().offer_registered_cid(spare)) by_cid.erase(spare);
+                    break;
+                }
+            };
             std::vector<std::unique_ptr<H3PeerState>> peers;
             std::vector<H3PeerState*> responding_peers;
             std::vector<H3PeerState*> timer_heap;
@@ -5891,6 +5901,8 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 sync_responding_membership(*peer);
                 peer->in_flight_cancels.cancel_all();
                 by_cid.erase(peer->local_scid);
+                const auto& spare = peer->conn.quic().spare_cid();
+                if (!spare.empty()) by_cid.erase(spare);
                 if (auto* found = by_cid.find(peer->orig_dcid); found && *found == peer) {
                     by_cid.erase(peer->orig_dcid);
                 }
@@ -5973,12 +5985,14 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             H3PeerState* peer = *found;
                             const bool address_changed = peer->peer_ep != from_ep;
                             // The handshake's amplification budget and validation belong to the initial endpoint.
-                            if (address_changed && !peer->conn.is_established()) continue;
+                            const bool was_established = peer->conn.is_established();
+                            if (address_changed && !was_established) continue;
 
                             const auto dispatch = make_dispatch(*peer, now_ns);
                             const auto on_reset = make_on_reset(*peer);
                             const auto read_file = make_file_reader(*peer);
                             if (peer->conn.on_datagram_inplace(dg, now_ns, dispatch, on_reset, read_file)) {
+                                if (!was_established && peer->conn.is_established()) register_spare_cid(*peer);
                                 if (address_changed) {
                                     peer->peer_ep = from_ep;
                                     peer->remote_ip = from_ep.to_ip_string();

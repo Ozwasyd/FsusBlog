@@ -687,6 +687,23 @@ void test_quic_connection_and_recovery() {
         check(srv.stats().smoothed_rtt_ns > 0 && cli.stats().smoothed_rtt_ns > 0,
               "RFC 9002 RTT estimator measures live RTT during handshake");
 
+        const auto spare = ConnectionId::from_span(as_bytes("srv00002")).value();
+        check(!srv.offer_registered_cid(srv_cid) && !srv.offer_registered_cid(init_dcid) &&
+              !srv.offer_registered_cid({}) && !cli.offer_registered_cid(spare) &&
+              srv.offer_registered_cid(spare) && !srv.offer_registered_cid(spare),
+              "One registered, distinct server ID can be offered after confirmation");
+        std::vector<std::uint8_t> delayed_offer;
+        check(srv.poll_transmit(now, [&](auto dg) {
+            delayed_offer.assign(dg.begin(), dg.end());
+            return true;
+        }, 1) == 1, "Hold the first connection ID announcement in flight");
+        check(!cli.rotate_peer_cid(), "The client cannot use an unreceived ID");
+        pump_pair(60, 5'000'000LL);
+        check(cli.rotate_peer_cid() && cli.peer_cid() == spare && !cli.rotate_peer_cid(),
+              "Loss recovery resends the registered server ID");
+        check(cli.on_datagram(delayed_offer, now) && cli.is_established() && cli.peer_cid() == spare,
+              "The reordered original announcement keeps the same ID and reset token");
+
         // Open client bidirectional stream 0, upload 512 KiB (>2x initial 256 KiB stream window), echo back 512 KiB!
         auto sid_opt = cli.open_local_bidi_stream();
         check(sid_opt.has_value() && *sid_opt == 0, "Client opens bidirectional stream 0");

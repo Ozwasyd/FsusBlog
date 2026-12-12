@@ -174,6 +174,11 @@ void test_http3_integrated_pipeline() {
         check(cli.is_established() && cli.peer_settings_received(),
               "Live UDP loopback HTTP/3 client completes QUIC v1 + TLS 1.3 handshake with HttpServer");
 
+        const auto initial_server_id = cli.quic().peer_cid();
+        const auto initial_connections = server.stats().h3_connections_total;
+        for (int tries = 0; tries < 40 && !cli.quic().rotate_peer_cid(); ++tries) pump_udp(10);
+        check(cli.quic().peer_cid() != initial_server_id && !cli.quic().rotate_peer_cid(),
+              "The client can switch once to the registered NEW_CONNECTION_ID");
         const std::string auth = std::format("127.0.0.1:{}", h3_port);
         const auto s_fast = cli.send_request("GET", auth, "/hello?who=udp").value();
         const auto s_work = cli.send_request("GET", auth, "/worker").value();
@@ -201,6 +206,7 @@ void test_http3_integrated_pipeline() {
             return true;
         };
         for (int tries = 0; tries < 150 && !all_done(); ++tries) pump_udp(10);
+        check(server.stats().h3_connections_total == initial_connections, "CID rotation stays on one admitted connection");
         check(all_done(), "Live UDP HTTP/3 pipeline completes fast-path, worker, HEAD, sendfile, 256KB POST, 8-mux and 425 Early-Data");
 
         const auto* r_fast = cli.response(s_fast);

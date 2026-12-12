@@ -141,6 +141,23 @@ void QuicConnection::init_common(std::int64_t now_ns) {
     local_tp_.active_connection_id_limit = 4;
 }
 
+bool QuicConnection::offer_registered_cid(const ConnectionId& cid) {
+    if (cfg_.role != QuicRole::Server || !is_established() || !spare_scid_.empty() ||
+        cid.empty() || cid.len != local_scid_.len || cid == local_scid_ || cid == original_dcid_ ||
+        !peer_tp_ready_ || peer_tp_.active_connection_id_limit < 2) return false;
+    drbg::fill_random(spare_reset_token_);
+    spare_scid_ = cid;
+    send_new_cid_ = true;
+    return true;
+}
+
+bool QuicConnection::rotate_peer_cid() noexcept {
+    if (!is_established() || spare_peer_cid_.empty() || peer_cid_rotated_) return false;
+    peer_cid_ = spare_peer_cid_;
+    peer_cid_rotated_ = true;
+    return true;
+}
+
 const std::string& QuicConnection::peer_sni() const noexcept {
     static const std::string empty;
     return tls_server_ ? tls_server_->client_sni() : empty;
@@ -340,6 +357,12 @@ bool QuicConnection::on_datagram_inplace(std::span<std::uint8_t> work, std::int6
             if (hdr.version != QuicVersion1) continue;
             space = SpaceHandshake;
         } else {
+            // A client-chosen Initial CID is never a routing credential for 1-RTT.
+            if (hdr.dcid == local_scid_) {
+                if (initial_cid_retired_) continue;
+            } else if (!spare_cid_issued_ || spare_cid_retired_ || hdr.dcid != spare_scid_) {
+                continue;
+            }
             space = SpaceApp;
         }
 
@@ -404,7 +427,7 @@ bool QuicConnection::on_datagram_inplace(std::span<std::uint8_t> work, std::int6
         if (duplicate) continue;
 
         bool ack_eliciting = false;
-        if (!process_decrypted_payload(space, pt_dst.first(payload_len), now_ns, ack_eliciting)) {
+        if (!process_decrypted_payload(space, hdr.dcid, pt_dst.first(payload_len), now_ns, ack_eliciting)) {
             return false;
         }
 
@@ -446,7 +469,8 @@ void QuicConnection::record_rx_pn(PnSpace space, std::uint64_t pn, bool ack_elic
 }
 
 bool QuicConnection::process_decrypted_payload(
-    PnSpace space, std::span<const std::uint8_t> payload, std::int64_t now_ns, bool& out_ack_eliciting) {
+    PnSpace space, const ConnectionId& dcid, std::span<const std::uint8_t> payload,
+    std::int64_t now_ns, bool& out_ack_eliciting) {
     out_ack_eliciting = false;
     if (payload.empty()) {
         set_transport_error(transport_error::ProtocolViolation, 0, "empty packet payload");
@@ -560,9 +584,32 @@ bool QuicConnection::process_decrypted_payload(
             case FrameKind::PathChallenge:
                 pending_path_response_ = f.path_data;
                 break;
-            case FrameKind::PathResponse:
             case FrameKind::NewConnectionId:
+                if (cfg_.role == QuicRole::Client && f.value == 1) {
+                    if (!spare_peer_cid_.empty() &&
+                        (spare_peer_cid_ != f.new_cid || spare_reset_token_ != f.reset_token)) {
+                        set_transport_error(transport_error::ProtocolViolation, 0x18, "inconsistent connection ID");
+                        return false;
+                    }
+                    spare_peer_cid_ = f.new_cid;
+                    spare_reset_token_ = f.reset_token;
+                    if (f.value2 == 1) (void)rotate_peer_cid();
+                }
+                break;
             case FrameKind::RetireConnectionId:
+                if (f.value > 1 || (f.value == 1 && !spare_cid_issued_) ||
+                    (f.value == 0 ? local_scid_ : spare_scid_) == dcid) {
+                    set_transport_error(transport_error::ProtocolViolation, 0x19, "invalid connection ID retirement");
+                    return false;
+                }
+                if (f.value == 0) {
+                    initial_cid_retired_ = true;
+                } else {
+                    spare_cid_retired_ = true;
+                    send_new_cid_ = false;
+                }
+                break;
+            case FrameKind::PathResponse:
             case FrameKind::NewToken:
             case FrameKind::DataBlocked:
             case FrameKind::StreamDataBlocked:
@@ -663,7 +710,6 @@ bool QuicConnection::on_crypto_frame(PnSpace space, std::uint64_t offset, std::s
             state_ = QuicState::Established;
             handshake_confirmed_ = true;
             send_handshake_done_ = true;
-            send_new_cid_ = true;
         }
     } else {
         TlsClientOutput cout{};
@@ -1103,6 +1149,7 @@ void QuicConnection::on_packet_lost(PnSpace space, const SentPacket& pkt) {
         sp.tx_crypto_retransmit.push_back(cr);
     });
     if (pkt.has_handshake_done) send_handshake_done_ = true;
+    if (pkt.has_new_cid && !spare_cid_retired_) send_new_cid_ = true;
     pkt.stream_chunks.for_each([&](const SentStreamChunk& sc) {
         if (auto* st = find_stream(sc.stream_id)) {
             if (!st->tx_reset_sent) {
@@ -1380,14 +1427,11 @@ std::size_t QuicConnection::build_space_packet(
             }
         }
         if (send_new_cid_) {
-            ConnectionId spare{};
-            spare.len = ServerConnectionIdLen;
-            drbg::fill_random(std::span<std::uint8_t>(spare.bytes.data(), spare.len));
-            std::array<std::uint8_t, 16> rtok{};
-            drbg::fill_random(rtok);
-            if (const std::size_t n = write_new_connection_id_frame(rem_span(), 1, 0, spare, rtok); n > 0) {
+            if (const auto n = write_new_connection_id_frame(rem_span(), 1, 0, spare_scid_, spare_reset_token_); n > 0) {
                 flen += n;
                 send_new_cid_ = false;
+                spare_cid_issued_ = true;
+                rec.has_new_cid = true;
                 rec.ack_eliciting = true;
             }
         }
@@ -1676,7 +1720,8 @@ std::size_t QuicConnection::poll_transmit_direct(
             (!spaces_[SpaceInitial].discarded && (spaces_[SpaceInitial].ack_needed || spaces_[SpaceInitial].tx_crypto_next < spaces_[SpaceInitial].tx_crypto.size() || !spaces_[SpaceInitial].tx_crypto_retransmit.empty() || probe_packets_[SpaceInitial] > 0)) ||
             (!spaces_[SpaceHandshake].discarded && (spaces_[SpaceHandshake].ack_needed || spaces_[SpaceHandshake].tx_crypto_next < spaces_[SpaceHandshake].tx_crypto.size() || !spaces_[SpaceHandshake].tx_crypto_retransmit.empty() || probe_packets_[SpaceHandshake] > 0));
         const bool app_control_pending = !spaces_[SpaceApp].discarded &&
-            (spaces_[SpaceApp].ack_needed || conn_max_data_dirty_ || max_streams_bidi_dirty_ || max_streams_uni_dirty_);
+            (spaces_[SpaceApp].ack_needed || send_handshake_done_ || send_new_cid_ || pending_path_response_ ||
+             conn_max_data_dirty_ || max_streams_bidi_dirty_ || max_streams_uni_dirty_);
 
         if (!has_handshake_work && !app_control_pending && bytes_in_flight_ >= cwnd_) {
             break;

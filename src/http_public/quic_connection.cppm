@@ -157,6 +157,10 @@ public:
     [[nodiscard]] bool is_closed() const noexcept { return state_ == QuicState::Closed; }
     [[nodiscard]] bool is_draining() const noexcept { return state_ == QuicState::Draining; }
     [[nodiscard]] const ConnectionId& local_cid() const noexcept { return local_scid_; }
+    // The owning UDP router reserves this ID before it can go on the wire.
+    [[nodiscard]] bool offer_registered_cid(const ConnectionId& cid);
+    [[nodiscard]] const ConnectionId& spare_cid() const noexcept { return spare_scid_; }
+    [[nodiscard]] bool rotate_peer_cid() noexcept;
     [[nodiscard]] const ConnectionId& peer_cid() const noexcept { return peer_cid_; }
     [[nodiscard]] const ConnectionId& original_dcid() const noexcept { return original_dcid_; }
     [[nodiscard]] const std::string& peer_sni() const noexcept;
@@ -267,6 +271,7 @@ private:
         bool ack_eliciting = false;
         bool in_flight = false;
         bool has_handshake_done = false;
+        bool has_new_cid = false;
         SmallList<ByteRange, 2> crypto_ranges;
         SmallList<SentStreamChunk, 2> stream_chunks;
     };
@@ -535,6 +540,9 @@ private:
     ConnectionId local_scid_{};
     ConnectionId peer_cid_{};
     ConnectionId original_dcid_{};
+    ConnectionId spare_scid_{};
+    ConnectionId spare_peer_cid_{};
+    std::array<std::uint8_t, 16> spare_reset_token_{};
     std::array<std::uint8_t, 16> stateless_reset_token_{};
 
     std::unique_ptr<Tls13QuicServer> tls_server_;
@@ -545,6 +553,10 @@ private:
     bool handshake_confirmed_ = false;
     bool send_handshake_done_ = false;
     bool send_new_cid_ = false;
+    bool spare_cid_issued_ = false;
+    bool spare_cid_retired_ = false;
+    bool initial_cid_retired_ = false;
+    bool peer_cid_rotated_ = false;
     bool peer_address_validated_ = false;
     bool tx_key_phase_ = false;
     bool rx_key_phase_ = false;
@@ -636,7 +648,7 @@ private:
     void init_common(std::int64_t now_ns);
     void apply_peer_transport_params(const TransportParameters& tp);
     void record_rx_pn(PnSpace space, std::uint64_t pn, bool ack_eliciting, std::int64_t now_ns);
-    [[nodiscard]] bool process_decrypted_payload(PnSpace space, std::span<const std::uint8_t> payload, std::int64_t now_ns, bool& out_ack_eliciting);
+    [[nodiscard]] bool process_decrypted_payload(PnSpace space, const ConnectionId& dcid, std::span<const std::uint8_t> payload, std::int64_t now_ns, bool& out_ack_eliciting);
     [[nodiscard]] bool on_crypto_frame(PnSpace space, std::uint64_t offset, std::span<const std::uint8_t> data, std::int64_t now_ns);
     [[nodiscard]] bool on_stream_frame(const ParsedFrame& f, std::int64_t now_ns);
     void on_ack_frame(PnSpace space, const ParsedFrame& f, std::int64_t now_ns);
