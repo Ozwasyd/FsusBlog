@@ -332,6 +332,8 @@ private:
         }
     };
 
+    static constexpr std::size_t RetainedSendBytes = 32 * 1024;
+
     struct ByteQueue {
         std::vector<std::uint8_t> buf;
         std::size_t head = 0;
@@ -340,17 +342,18 @@ private:
         [[nodiscard]] bool empty() const noexcept { return head == buf.size(); }
         void clear() noexcept { buf.clear(); head = 0; }
 
-        void append(std::span<const std::uint8_t> data) {
-            if (data.empty()) return;
-            if (head > 0 && head == buf.size()) {
-                buf.clear();
-                head = 0;
-            } else if (head >= 8192 && head * 2 >= buf.size()) {
-                const std::size_t rem = buf.size() - head;
+        void compact_if_needed() noexcept {
+            if (head >= 8192 && head * 2 >= buf.size()) {
+                const auto rem = size();
                 std::memmove(buf.data(), buf.data() + head, rem);
                 buf.resize(rem);
                 head = 0;
             }
+        }
+
+        void append(std::span<const std::uint8_t> data) {
+            if (data.empty()) return;
+            compact_if_needed();
             const std::size_t off = buf.size();
             if (data.size() >= 64 * 1024 && data.size() <= buf.capacity() - off) {
                 buf.insert(buf.end(), data.data(), data.data() + data.size());
@@ -360,19 +363,36 @@ private:
             std::memcpy(buf.data() + off, data.data(), data.size());
         }
 
+        // Each part has already been bounded against the remaining send
+        // budget. Reserve once and construct bytes directly from each span.
+        void append_parts(std::span<const std::uint8_t> a, std::span<const std::uint8_t> b,
+                          std::span<const std::uint8_t> c = {}, std::span<const std::uint8_t> d = {}) {
+            compact_if_needed();
+            const auto total = a.size() + b.size() + c.size() + d.size();
+            if (total > buf.capacity() - buf.size()) {
+                auto growth = buf.capacity() * 2;
+                if (buf.empty()) growth = std::min(growth, RetainedSendBytes);
+                buf.reserve(std::max(growth, buf.size() + total));
+            }
+            const auto add = [this](std::span<const std::uint8_t> part) {
+                if (!part.empty()) buf.insert(buf.end(), part.data(), part.data() + part.size());
+            };
+            add(a);
+            add(b);
+            add(c);
+            add(d);
+        }
+
+        // ACKs only advance the offset. A finished stream never needs to
+        // move its unacknowledged suffix just to discard it on the next ACK.
+        void discard_prefix(std::size_t n) noexcept {
+            if (n >= size()) clear();
+            else head += n;
+        }
+
         void consume_prefix(std::size_t n) noexcept {
-            if (n >= buf.size() - head) {
-                buf.clear();
-                head = 0;
-                return;
-            }
-            head += n;
-            if (head >= 8192 && head * 2 >= buf.size()) {
-                const std::size_t rem = buf.size() - head;
-                std::memmove(buf.data(), buf.data() + head, rem);
-                buf.resize(rem);
-                head = 0;
-            }
+            discard_prefix(n);
+            compact_if_needed();
         }
 
         [[nodiscard]] std::span<const std::uint8_t> slice(std::size_t off, std::size_t len) const noexcept {
@@ -576,6 +596,22 @@ private:
         std::size_t rr_pos = std::numeric_limits<std::size_t>::max();
         std::size_t tx_ready_pos = std::numeric_limits<std::size_t>::max();
 
+        [[nodiscard]] bool accepts_writes() const noexcept {
+            return !tx_fin_queued && !tx_reset_queued && !tx_reset_sent && !peer_stopped_sending;
+        }
+
+        [[nodiscard]] std::size_t send_room() const noexcept {
+            return tx_buf.size() < MaxStreamSendBuffer ? MaxStreamSendBuffer - tx_buf.size() : 0;
+        }
+
+        void trim_sent_prefix() noexcept {
+            if (in_flight_chunks == 0 && tx_retransmit.empty() && tx_next_off > tx_ack_base_off) {
+                tx_buf.discard_prefix(static_cast<std::size_t>(tx_next_off - tx_ack_base_off));
+                tx_ack_base_off = tx_next_off;
+                tx_acked_gaps.clear();
+            }
+        }
+
         void discard_rx_storage() noexcept {
             if (rx_ranges.capacity() > 128) std::vector<RxRange>{}.swap(rx_ranges);
             rx_ranges.clear();
@@ -597,7 +633,7 @@ private:
             rx_max_data_dirty = false;
             stop_sending_queued = false;
             stop_sending_error = 0;
-            if (tx_buf.buf.capacity() > 32 * 1024) std::vector<std::uint8_t>{}.swap(tx_buf.buf);
+            if (tx_buf.buf.capacity() > RetainedSendBytes) std::vector<std::uint8_t>{}.swap(tx_buf.buf);
             tx_buf.clear();
             tx_ack_base_off = 0;
             tx_next_off = 0;

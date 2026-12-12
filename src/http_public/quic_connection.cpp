@@ -812,7 +812,7 @@ void QuicConnection::record_stream_tx_ack(StreamState& st, std::uint64_t offset,
         }
         const std::uint64_t advance = st.tx_ack_base_off - old_base;
         if (advance > 0) {
-            st.tx_buf.consume_prefix(static_cast<std::size_t>(std::min<std::uint64_t>(advance, st.tx_buf.size())));
+            st.tx_buf.discard_prefix(static_cast<std::size_t>(advance));
         }
         return;
     }
@@ -2051,28 +2051,17 @@ std::size_t QuicConnection::write_stream_pair(
     std::span<const std::uint8_t> head,
     std::span<const std::uint8_t> body,
     bool fin) {
-    auto* st_ptr = find_stream(stream_id);
-    if (!st_ptr) return 0;
-    auto& st = *st_ptr;
-    if (st.tx_fin_queued || st.tx_reset_queued || st.tx_reset_sent || st.peer_stopped_sending) return 0;
-
-    // Acknowledged prefix is already trimmed incrementally in on_ack_frame (O(1) with zero sent_packets scan!).
-    if (st.in_flight_chunks == 0 && st.tx_retransmit.empty() && st.tx_next_off > st.tx_ack_base_off) {
-        const auto drop = static_cast<std::size_t>(st.tx_next_off - st.tx_ack_base_off);
-        st.tx_buf.consume_prefix(std::min(drop, st.tx_buf.size()));
-        st.tx_ack_base_off = st.tx_next_off;
-        st.tx_acked_gaps.clear();
-    }
-
-    const std::size_t total = head.size() + body.size();
-    const std::size_t room = (st.tx_buf.size() < MaxStreamSendBuffer) ? (MaxStreamSendBuffer - st.tx_buf.size()) : 0;
-    const std::size_t take = std::min(total, room);
-    const std::size_t take_head = std::min(head.size(), take);
-    const std::size_t take_body = take - take_head;
-    if (take_head > 0) st.tx_buf.append(head.first(take_head));
-    if (take_body > 0) st.tx_buf.append(body.first(take_body));
-    if (fin && take == total) st.tx_fin_queued = true;
-    if (take > 0 || (fin && take == total)) mark_stream_tx_ready(st);
+    auto* st = find_stream(stream_id);
+    if (!st || !st->accepts_writes()) return 0;
+    st->trim_sent_prefix();
+    const auto room = st->send_room();
+    const auto take_head = std::min(head.size(), room);
+    const auto take_body = std::min(body.size(), room - take_head);
+    const auto take = take_head + take_body;
+    if (take_body) st->tx_buf.append_parts(head.first(take_head), body.first(take_body));
+    else if (take_head) st->tx_buf.append(head.first(take_head));
+    if (fin && take_head == head.size() && take_body == body.size()) st->tx_fin_queued = true;
+    if (take || st->tx_fin_queued) mark_stream_tx_ready(*st);
     return take;
 }
 
@@ -2084,48 +2073,31 @@ QuicConnection::InlineH3WriteResult QuicConnection::write_h3_response_inline(
     std::span<const std::uint8_t> data_prefix,
     std::span<const std::uint8_t> data_body,
     std::size_t send_high_water) {
-    auto* st_ptr = find_stream(stream_id);
-    if (!st_ptr) return InlineH3WriteResult::Failed;
-    auto& st = *st_ptr;
-    if (st.tx_fin_queued || st.tx_reset_queued || st.tx_reset_sent || st.peer_stopped_sending) {
+    auto* st = find_stream(stream_id);
+    if (!st || !st->accepts_writes()) return InlineH3WriteResult::Failed;
+    st->trim_sent_prefix();
+    const auto room = st->send_room();
+    if (hdr_prefix.size() > room || hdr_block.size() > room - hdr_prefix.size()) {
         return InlineH3WriteResult::Failed;
     }
 
-    if (st.in_flight_chunks == 0 && st.tx_retransmit.empty() && st.tx_next_off > st.tx_ack_base_off) {
-        const auto drop = static_cast<std::size_t>(st.tx_next_off - st.tx_ack_base_off);
-        st.tx_buf.consume_prefix(std::min(drop, st.tx_buf.size()));
-        st.tx_ack_base_off = st.tx_next_off;
-        st.tx_acked_gaps.clear();
+    // Apply the high-water check to the queue as it will be after HEADERS.
+    // DATA is either queued in full with FIN or left to the stream writer.
+    const auto headers = hdr_prefix.size() + hdr_block.size();
+    const auto end = st->tx_ack_base_off + st->tx_buf.size() + headers;
+    const auto buffered = end > st->tx_next_off ? end - st->tx_next_off : 0;
+    const auto remaining = room - headers;
+    const bool include_data = !end_with_headers && (!data_prefix.empty() || !data_body.empty()) &&
+        buffered < send_high_water && data_prefix.size() <= remaining &&
+        data_body.size() <= remaining - data_prefix.size();
+    if (!include_data) {
+        data_prefix = {};
+        data_body = {};
     }
-
-    const std::size_t hdr_total = hdr_prefix.size() + hdr_block.size();
-    const std::size_t room = (st.tx_buf.size() < MaxStreamSendBuffer) ? (MaxStreamSendBuffer - st.tx_buf.size()) : 0;
-    if (room < hdr_total) return InlineH3WriteResult::Failed;
-
-    if (!hdr_prefix.empty()) st.tx_buf.append(hdr_prefix);
-    if (!hdr_block.empty()) st.tx_buf.append(hdr_block);
-    if (end_with_headers) {
-        st.tx_fin_queued = true;
-        mark_stream_tx_ready(st);
-        return InlineH3WriteResult::Complete;
-    }
-
-    const std::size_t data_total = data_prefix.size() + data_body.size();
-    if (data_total > 0) {
-        const std::uint64_t end = st.tx_ack_base_off + st.tx_buf.size();
-        const std::size_t buffered = (end > st.tx_next_off) ? static_cast<std::size_t>(end - st.tx_next_off) : 0;
-        const std::size_t rem_room = (st.tx_buf.size() < MaxStreamSendBuffer) ? (MaxStreamSendBuffer - st.tx_buf.size()) : 0;
-        if (buffered < send_high_water && rem_room >= data_total) [[likely]] {
-            if (!data_prefix.empty()) st.tx_buf.append(data_prefix);
-            if (!data_body.empty()) st.tx_buf.append(data_body);
-            st.tx_fin_queued = true;
-            mark_stream_tx_ready(st);
-            return InlineH3WriteResult::Complete;
-        }
-    }
-
-    mark_stream_tx_ready(st);
-    return InlineH3WriteResult::HeadersOnly;
+    st->tx_buf.append_parts(hdr_prefix, hdr_block, data_prefix, data_body);
+    st->tx_fin_queued = end_with_headers || include_data;
+    mark_stream_tx_ready(*st);
+    return st->tx_fin_queued ? InlineH3WriteResult::Complete : InlineH3WriteResult::HeadersOnly;
 }
 
 std::size_t QuicConnection::stream_send_buffered(std::uint64_t stream_id) const noexcept {
@@ -2137,15 +2109,11 @@ std::size_t QuicConnection::stream_send_buffered(std::uint64_t stream_id) const 
 
 std::size_t QuicConnection::stream_send_room(std::uint64_t stream_id) const noexcept {
     const auto* st = find_stream(stream_id);
-    if (!st || st->tx_fin_queued || st->tx_reset_queued || st->tx_reset_sent || st->peer_stopped_sending) return 0;
-    return (st->tx_buf.size() < MaxStreamSendBuffer) ? (MaxStreamSendBuffer - st->tx_buf.size()) : 0;
+    return st && st->accepts_writes() ? st->send_room() : 0;
 }
 
 bool QuicConnection::stream_can_send_more(std::uint64_t stream_id) const noexcept {
-    const auto* st = find_stream(stream_id);
-    if (!st) return false;
-    return st->tx_buf.size() < MaxStreamSendBuffer && !st->tx_fin_queued &&
-           !st->tx_reset_queued && !st->tx_reset_sent && !st->peer_stopped_sending;
+    return stream_send_room(stream_id) != 0;
 }
 
 std::size_t QuicConnection::read_stream(std::uint64_t stream_id, std::vector<std::uint8_t>& out, std::size_t max_bytes, bool& out_fin) {
