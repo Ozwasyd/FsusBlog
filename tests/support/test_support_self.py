@@ -6,8 +6,10 @@ import re
 import struct
 import tempfile
 import unittest
+from unittest.mock import patch
 import xml.etree.ElementTree as ET
 
+from tools.build import compiler_signature
 from tests.support.aeds_client import (
     aeds_text,
     crc16_aeds,
@@ -48,6 +50,17 @@ class SupportInfrastructureTest(unittest.TestCase):
         for bad in ("", "1abc", "a; DROP TABLE x;", "UpperCase", "has-dash"):
             with self.assertRaises(ValueError):
                 _validate_ident(bad, "database")
+
+    @patch("tools.build.subprocess.run")
+    def test_native_build_signature_tracks_resolved_cpu(self, run) -> None:
+        flags = ["-O3", "-march=native"]
+        run.return_value.stderr = b'clang -target-cpu x86-64 -target-feature +aes'
+        first = compiler_signature("clang++", flags, "std.cppm", "lib")
+        self.assertEqual(first, compiler_signature("clang++", flags, "std.cppm", "lib"))
+        self.assertIn("-march=native", run.call_args.args[0])
+        self.assertIn("-###", run.call_args.args[0])
+        run.return_value.stderr = b'clang -target-cpu x86-64 -target-feature -aes'
+        self.assertNotEqual(first, compiler_signature("clang++", flags, "std.cppm", "lib"))
 
     def test_find_stale_binaries_reports_missing_binary(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

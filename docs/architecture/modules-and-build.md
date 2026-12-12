@@ -89,7 +89,7 @@ Two Python 3 zero-dependency generators produce checked-in C++23 modules (automa
   - Host-specific builds use `-mcpu=native` (ARM64) or `-march=native` (x86_64) by default.
   - Portable ARM64 builds use `-march=armv8-a+crc+crypto` (hardware AES, PMULL, SHA-256, CRC-32, NEON).
   - Portable x86_64 builds use `-march=x86-64 -msse4.2 -maes -mpclmul` (plus `-fno-plt` on Linux).
-- ThinLTO (`-flto=thin`) is enabled by default for cross-module inlining across C++23 named modules. Flag-signature drift is tracked in `build/flags.stamp` and automatically clears stale `.pcm`/`.o` artifacts when flags change.
+- ThinLTO (`-flto=thin`) is enabled by default for cross-module inlining across C++23 named modules. The build records the flags, toolchain paths and a digest of Clang’s resolved target in `build/flags.stamp`. Moving a native build cache between CPUs with different instruction sets invalidates stale modules, objects and binaries even when the literal flag stays `-march=native` or `-mcpu=native`.
 
 ### CLI Options for `tools/build.py`
 
