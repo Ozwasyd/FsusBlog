@@ -746,7 +746,7 @@ void test_http2_protocol_hardening() {
         out.clear();
         std::vector<std::uint8_t> received_body;
         const Connection::Dispatch disp = [&](std::uint32_t, http::Request& r) {
-            received_body = r.body;
+            received_body.assign(r.body.begin(), r.body.end());
             return http::Response::text("ok");
         };
         check(conn.begin(sink) && conn.accept({{}, 0, 4, 0}, sink, disp), "Begin receive flow-control fixture");

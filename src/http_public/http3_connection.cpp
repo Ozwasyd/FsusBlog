@@ -699,7 +699,6 @@ bool ServerConnection::respond_on_stream(RequestStream& st, http::Response respo
 
     // Release oversized request buffers while preserving warm small capacities for recycling.
     st.request.reset_non_headers_for_reuse();
-    if (st.request.body.capacity() > 64 * 1024) std::vector<std::uint8_t>{}.swap(st.request.body);
     st.rx_buf.clear();
     if (st.rx_buf.capacity() > 64 * 1024) std::vector<std::uint8_t>{}.swap(st.rx_buf);
     st.phase = ReqPhase::Responding;
@@ -854,13 +853,8 @@ bool ServerConnection::process_peer_bidi_stream(std::uint64_t sid, bool fin, boo
                 if (st.request.body.size() + take > http::kMaxHttpBodyBytes) {
                     return emit_413_and_reject(sid, st.rx_fin);
                 }
-                const auto need = st.request.body.size() + take;
-                if (need > st.request.body.capacity()) {
-                    st.request.body.reserve(http::body_reserve_target(need, st.declared_length.value_or(http::kMaxHttpBodyBytes)));
-                }
-                st.request.body.insert(st.request.body.end(),
-                                       st.rx_buf.begin() + static_cast<std::ptrdiff_t>(st.rx_off),
-                                       st.rx_buf.begin() + static_cast<std::ptrdiff_t>(st.rx_off + take));
+                st.request.body.append_data(std::span(st.rx_buf).subspan(st.rx_off, take),
+                                            st.declared_length.value_or(http::kMaxHttpBodyBytes));
                 st.rx_off += take;
                 st.frame_remaining -= take;
             }

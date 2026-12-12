@@ -102,6 +102,13 @@ public:
         if (auto* v = std::get_if<Bytes>(&storage_)) v->assign(first, last);
         else storage_ = Bytes(first, last);
     }
+    // Framed transports only append to a fresh or cleared binary body.
+    void append_data(std::span<const std::uint8_t> part, std::size_t limit) {
+        auto& v = std::get<Bytes>(storage_);
+        const auto need = v.size() + part.size();
+        if (need > v.capacity()) v.reserve(body_reserve_target(need, limit));
+        v.insert(v.end(), part.begin(), part.end());
+    }
     void clear() noexcept {
         if (auto* v = std::get_if<Bytes>(&storage_)) v->clear();
         else storage_.emplace<Bytes>();
@@ -147,7 +154,7 @@ public:
     std::vector<std::pair<std::string, std::string>> query_params;
     std::vector<std::pair<std::string, std::string>> cookies;
     std::vector<std::pair<std::string, std::string>> route_params;
-    std::vector<std::uint8_t> body;
+    OwnedBody body;
 
     // O(1) indexed lookup slots for the 18 hottest HTTP headers (falls back to linear scan if unindexed)
     static constexpr std::size_t kFastHdrSlots = 18;
@@ -202,7 +209,8 @@ public:
         query_params.clear();
         cookies.clear();
         if (!preserve_route_params) route_params.clear();
-        body.clear();
+        if (body.capacity() > 64 * 1024) body = {};
+        else body.clear();
         fast_hdr_idx_.fill(-1);
         fast_hdr_indexed_ = false;
         accepts_gzip_cached_ = -1;
@@ -444,7 +452,7 @@ public:
     static Response html_shared_pinned(RcuBorrowPin pin, std::span<const std::uint8_t> html_utf8, int status_code = 200);
     static Response html_shared_gz(std::shared_ptr<const void> guard, std::span<const std::uint8_t> html_utf8, std::span<const std::uint8_t> gzip_html, int status_code = 200);
     static Response html_shared_gz_pinned(RcuBorrowPin pin, std::span<const std::uint8_t> html_utf8, std::span<const std::uint8_t> gzip_html, int status_code = 200);
-    static Response bytes_owned(std::vector<std::uint8_t> data, std::string_view media_type, int status_code = 200);
+    static Response bytes_owned(OwnedBody data, std::string_view media_type, int status_code = 200);
 };
 
 class WebSocketConnection {

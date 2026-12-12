@@ -1034,12 +1034,8 @@ bool Connection::accept(const FrameView& frame, SinkRef sink, DispatchRef dispat
     if (!payload.empty()) {
         const std::size_t after = stream.received + payload.size();
         if (stream.length && after > *stream.length) return stream_error(sink, id, Protocol);
-        if (after > stream.request.body.capacity()) {
-            const auto headroom = stream.received + (MaxRequestBodyCap - buffered_);
-            const auto limit = std::min(headroom, stream.length.value_or(MaxRequestBodyCap));
-            stream.request.body.reserve(http::body_reserve_target(after, limit));
-        }
-        stream.request.body.insert(stream.request.body.end(), payload.begin(), payload.end());
+        const auto headroom = stream.received + (MaxRequestBodyCap - buffered_);
+        stream.request.body.append_data(payload, std::min(headroom, stream.length.value_or(MaxRequestBodyCap)));
         buffered_ += payload.size();
         stream.received += payload.size();
     }

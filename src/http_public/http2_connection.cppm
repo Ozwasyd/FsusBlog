@@ -130,7 +130,6 @@ private:
         void reset_for_reuse() noexcept {
             request.reset_non_headers_for_reuse();
             if (request.headers.size() > 32) request.headers.resize(16);
-            if (request.body.capacity() > 64 * 1024) std::vector<std::uint8_t>{}.swap(request.body);
             length.reset();
             response.reset();
             shared_body = {};

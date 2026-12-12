@@ -880,7 +880,7 @@ Response Response::html_shared_gz_pinned(
     return r;
 }
 
-Response Response::bytes_owned(std::vector<std::uint8_t> data, std::string_view media_type, int status_code) {
+Response Response::bytes_owned(OwnedBody data, std::string_view media_type, int status_code) {
     Response r;
     r.status = status_code;
     r.set_content_type(media_type);

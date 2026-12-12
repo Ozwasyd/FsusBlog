@@ -220,7 +220,6 @@ private:
             rx_fin = false;
             request.reset_non_headers_for_reuse();
             if (request.headers.size() > 32) request.headers.resize(16);
-            if (request.body.capacity() > 64 * 1024) std::vector<std::uint8_t>{}.swap(request.body);
             declared_length.reset();
             method = http::Method::Get;
             response = http::Response{};

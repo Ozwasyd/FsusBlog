@@ -1704,8 +1704,8 @@ struct ConnState {
     std::string in_buf;
     std::size_t in_consumed = 0;
     std::size_t header_scan_from = 0;
-    std::size_t pending_header_end = 0;
-    std::size_t pending_message_size = 0;
+    std::shared_ptr<Request> pending_request;
+    std::size_t pending_body_size = 0;
 
     // Scatter-gather zero-copy HTTP/1.1 response state + progressive paced sendfile state
     std::string resp_header_bytes;
@@ -1762,8 +1762,8 @@ struct ConnState {
         else in_buf.clear();
         in_consumed = 0;
         header_scan_from = 0;
-        pending_header_end = 0;
-        pending_message_size = 0;
+        pending_request.reset();
+        pending_body_size = 0;
         if (resp_header_bytes.capacity() > 8192) std::string{}.swap(resp_header_bytes);
         else resp_header_bytes.clear();
         active_resp = Response{};
@@ -1795,7 +1795,7 @@ std::ptrdiff_t recv_http_input(int fd, std::string& input, std::size_t max_bytes
     return received;
 }
 
-enum class ParseStep { Incomplete, Ready, BadRequest, PayloadTooLarge };
+enum class ParseStep { Incomplete, AwaitBody, Ready, BadRequest, PayloadTooLarge };
 
 consteval std::array<bool, 256> build_h1_token_lut() noexcept {
     std::array<bool, 256> t{};
@@ -1867,11 +1867,8 @@ alignas(64) constexpr auto kH1ValueLut = build_h1_value_lut();
 // (either stack rbuf on the L1-hot zero-copy fast path, or cs.in_buf for fragmented/large inputs).
 ParseStep try_parse_http_view(ConnState& cs, const char* base, std::size_t avail,
                               std::size_t& out_consumed, Request& out_req) {
-    if (avail == 0 || avail < cs.pending_message_size) return ParseStep::Incomplete;
-
     const std::string_view sv(base, avail);
-    const auto hdr_end = cs.pending_message_size != 0
-        ? cs.pending_header_end : find_crlfcrlf(sv, cs.header_scan_from);
+    const auto hdr_end = find_crlfcrlf(sv, cs.header_scan_from);
     if (hdr_end == std::string_view::npos) {
         // Only the last three bytes can start a delimiter crossing recv calls.
         cs.header_scan_from = avail > 3 ? avail - 3 : 0;
@@ -2075,20 +2072,16 @@ ParseStep try_parse_http_view(ConnState& cs, const char* base, std::size_t avail
 
     if (is_http11 && out_req.host.empty()) [[unlikely]] return ParseStep::BadRequest;
 
+    cs.header_scan_from = 0;
     const std::size_t total_needed = hdr_end + 4 + content_len;
     if (avail < total_needed) {
-        cs.pending_header_end = hdr_end;
-        cs.pending_message_size = total_needed;
-        return ParseStep::Incomplete;
+        out_consumed = hdr_end + 4;
+        cs.pending_body_size = content_len;
+        return ParseStep::AwaitBody;
     }
-
-    cs.pending_message_size = 0;
-    cs.header_scan_from = 0;
     if (content_len > 0) {
         const auto* bstart = reinterpret_cast<const std::uint8_t*>(base + hdr_end + 4);
         out_req.body.assign(bstart, bstart + content_len);
-    } else if (out_req.body.capacity() > 64 * 1024) {
-        std::vector<std::uint8_t>{}.swap(out_req.body);
     }
     out_consumed = total_needed;
     return ParseStep::Ready;
@@ -2097,10 +2090,9 @@ ParseStep try_parse_http_view(ConnState& cs, const char* base, std::size_t avail
 // Only the next receive window can grow the allocation. In particular, a
 // series of short reads must not reserve and recopy a growing prefix each time.
 void reserve_http_input(ConnState& cs, std::size_t used, std::size_t extra) {
-    const auto head = cs.pending_header_end + 4;
-    const auto limit = cs.pending_message_size - head;
-    const auto need = std::min(limit, std::max<std::size_t>(65536, used - head + extra));
-    if (head + need > cs.in_buf.capacity()) cs.in_buf.reserve(head + body_reserve_target(need, limit));
+    const auto limit = cs.pending_body_size;
+    const auto need = std::min(limit, std::max<std::size_t>(65536, used + extra));
+    if (need > cs.in_buf.capacity()) cs.in_buf.reserve(body_reserve_target(need, limit));
 }
 
 // Both borrowed recv storage and connection-owned plaintext use the same
@@ -2116,11 +2108,11 @@ void retain_http_input(ConnState& cs, std::string_view tail, bool borrowed) {
     }
     if (!borrowed) {
         cs.in_consumed = cs.in_buf.size() - tail.size();
-        if (!cs.pending_message_size) return;
+        if (!cs.pending_body_size) return;
         if (cs.in_consumed) cs.in_buf.erase(0, cs.in_consumed);
     }
     cs.in_consumed = 0;
-    if (cs.pending_message_size) reserve_http_input(cs, tail.size(), 1);
+    if (cs.pending_body_size) reserve_http_input(cs, tail.size(), 1);
     if (borrowed) cs.in_buf.assign(tail);
 }
 
@@ -3128,7 +3120,6 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     return;
                 }
                 ptr->reset_for_reuse();
-                if (ptr->body.capacity() > 65536) std::vector<std::uint8_t>{}.swap(ptr->body);
                 if (ptr->headers.capacity() > 64) std::vector<HeaderPair>{}.swap(ptr->headers);
                 req_free_pool.push_back(std::move(ptr));
             };
@@ -3252,7 +3243,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 // Control responses must also stay bounded if a peer stops reading.
                 if (was_complete && cs.wire_tx.size() - cs.wire_sent > 2 * TcpTls::kBurstWireBytes) return -1;
                 bool wb = false;
-                const auto limit = cs.pending_message_size > TcpTls::kMaxRecordPlaintext
+                const auto limit = cs.pending_body_size > TcpTls::kMaxRecordPlaintext
                     ? TcpTls::kBurstWireBytes : TcpTls::kMaxRecordPlaintext + TcpTls::kRecordOverhead;
                 const auto n = sys::recv_nonblocking(cs.fd, {tls_scratch.get(), limit}, wb);
                 if (n < 0) return wb ? 0 : -1;
@@ -3827,7 +3818,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     req.bulk_export_stop = cancel;
                     if (req.method != Method::Head) req.bulk_export_send_used = &impl_->bulk_send_budget->outstanding;
                 }
-                auto req_ptr = acquire_work_req(req);
+                auto req_ptr = cs.pending_request ? std::move(cs.pending_request) : acquire_work_req(req);
                 bool queued = enqueue_worker_execution(
                     lane, cs.fd, cs.conn_id, 0, cs.keep_alive, already_admitted,
                     req_ptr, std::move(matched), cancel);
@@ -4304,12 +4295,38 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 unsigned dispatched = 0;
                 auto input = borrowed.empty() ? std::string_view(cs.in_buf).substr(cs.in_consumed) : borrowed;
                 while (!input.empty() && !cs.has_active_resp && !cs.in_flight_async && !cs.is_websocket) {
-                    Request& req = reusable_req;
+                    Request& req = cs.pending_request ? *cs.pending_request : reusable_req;
                     std::size_t consumed = 0;
-                    const auto step = try_parse_http_view(cs, input.data(), input.size(), consumed, req);
-                    if (step == ParseStep::Incomplete) {
-                        conns.set_header_timer(cs, now_ns);
-                        break;
+                    ParseStep step = ParseStep::Ready;
+                    if (cs.pending_request) {
+                        // The header was parsed and consumed exactly once. Input starts
+                        // at body byte zero, including after TLS record fragmentation.
+                        const auto size = cs.pending_body_size;
+                        if (input.size() < size) break;
+                        if (size >= 16384) {
+                            // Keep just the pipelined suffix on this connection. Move
+                            // the upload into the request before crossing threads.
+                            std::string suffix(input.substr(size));
+                            cs.in_buf.resize(size);
+                            req.body.adopt(std::move(cs.in_buf));
+                            cs.in_buf = std::move(suffix);
+                            input = cs.in_buf;
+                        } else {
+                            const auto part = as_bytes(input.substr(0, size));
+                            req.body.assign(part.begin(), part.end());
+                            consumed = size;
+                        }
+                        cs.pending_body_size = 0;
+                    } else {
+                        step = try_parse_http_view(cs, input.data(), input.size(), consumed, req);
+                        if (step == ParseStep::Incomplete || step == ParseStep::AwaitBody) {
+                            if (step == ParseStep::AwaitBody) {
+                                cs.pending_request = acquire_work_req(req);
+                                input.remove_prefix(consumed);
+                            }
+                            conns.set_header_timer(cs, now_ns);
+                            break;
+                        }
                     }
                     conns.set_header_timer(cs, 0);
                     if (step == ParseStep::BadRequest || step == ParseStep::PayloadTooLarge) {
@@ -4325,6 +4342,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     input.remove_prefix(consumed);
                     bool stop_loop = false;
                     if (!dispatch_parsed_http1(cs, req, now_ns, stop_loop, batch, !input.empty())) return false;
+                    if (cs.pending_request) recycle_work_req(cs.pending_request);
                     if (stop_loop) break;
                     if (++dispatched == 64 && !input.empty()) {
                         // Yield even if the socket accepted every byte. The
@@ -4865,7 +4883,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         }
                     } else if (ev_readable && !cs.has_active_resp && !cs.in_flight_async) {
                         const std::size_t buffered = cs.in_buf.size() - cs.in_consumed;
-                        if (buffered == 0 && cs.pending_message_size == 0) [[likely]] {
+                        if (buffered == 0 && cs.pending_body_size == 0) [[likely]] {
                             // L1-hot stack direct-receive shortest path:
                             // recv() directly into stack rbuf, probe/parse in-place, dispatch & send in 1 turn
                             // with ZERO cs.in_buf heap allocation/copy on complete keep-alive HTTP/1.1 requests!
@@ -4932,14 +4950,14 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             continue;
                         }
 
-                        if (cs.pending_message_size > buffered + rbuf.size()) {
+                        if (cs.pending_body_size > buffered + rbuf.size()) {
                             // Large HTTP/1.1 body in flight: read directly into cs.in_buf in adaptive
                             // 64 KiB chunks (up to 256 KiB per event turn) to skip rbuf copies and cut syscalls.
                             bool closed_peer = false;
                             for (unsigned chunk_iter = 0; chunk_iter < 4; ++chunk_iter) {
                                 const std::size_t cur_buffered = cs.in_buf.size() - cs.in_consumed;
-                                if (cs.pending_message_size <= cur_buffered) break;
-                                const std::size_t rem = cs.pending_message_size - cur_buffered;
+                                if (cs.pending_body_size <= cur_buffered) break;
+                                const std::size_t rem = cs.pending_body_size - cur_buffered;
                                 const std::size_t want = std::min<std::size_t>(rem, 65536);
                                 reserve_http_input(cs, cur_buffered, want);
                                 bool wb = false;
@@ -4960,7 +4978,8 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                                 cs.in_buf.clear();
                                 cs.in_consumed = 0;
                             }
-                            const std::size_t want = cs.in_buf.empty() ? 4096 : 16384;
+                            const std::size_t want = cs.pending_body_size > buffered
+                                ? cs.pending_body_size - buffered : (cs.in_buf.empty() ? 4096 : 16384);
                             bool wb = false;
                             const auto nr = recv_http_input(cfd, cs.in_buf, want, wb);
                             if (nr > 0) {
@@ -5212,7 +5231,6 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     return;
                 }
                 ptr->reset_for_reuse();
-                if (ptr->body.capacity() > 65536) std::vector<std::uint8_t>{}.swap(ptr->body);
                 if (ptr->headers.capacity() > 64) std::vector<HeaderPair>{}.swap(ptr->headers);
                 h3_req_free_pool.push_back(std::move(ptr));
             };

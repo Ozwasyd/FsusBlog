@@ -393,6 +393,43 @@ void test_http1_fragmented_body_pipeline() {
               "HTTP/1.1 target fast path retains decoded UTF-8, dotted paths and queries");
     }
     server.stop();
+
+    const std::array<std::string_view, 1> names{"localhost"};
+    auto id = std::make_shared<crypto::TlsIdentity>(
+        tls::generate_self_signed_mldsa65_identity("localhost", names, {}));
+    http::RequestPipelineConfig cfg;
+    cfg.enable_tcp_tls = true;
+    cfg.tls_pq_only = true;
+    cfg.tls_identity = id;
+    cfg.work_threads = 2;
+    http::HttpServer secure(router, std::move(cfg));
+    secure.bind_and_start("127.0.0.1", 0, 1);
+    auto exchange = [&](std::size_t n, std::string_view extra, std::string_view status) {
+        test::LoopbackTlsClient client(secure.bound_port(), id->cert_chain_der.front(), "http/1.1");
+        const auto header = std::format("POST /frag?a=A+B HTTP/1.1\r\nHost: localhost\r\nCookie: session=test\r\n"
+                                        "{}Content-Length: {}\r\n\r\n", extra, n);
+        std::string body(n, '\0');
+        for (std::size_t i = 0; i < n; ++i) body[i] = static_cast<char>(i * 53 + i / 586);
+        // Put the final body byte and a following request in one TLS record.
+        client.send(as_bytes(header));
+        client.send(as_bytes(std::string_view(body).substr(0, n - 1)));
+        client.send(as_bytes(body.substr(n - 1) + "GET /after HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"));
+        while (client.receive_some()) require(client.plain.size() < n + 8192, "Bound upload echo");
+        const std::string_view result(reinterpret_cast<const char*>(client.plain.data()), client.plain.size());
+        const auto sep = result.find("\r\n\r\n");
+        require(result.starts_with(status) && sep != result.npos, "Fragmented mutations retain admission checks");
+        if (status == "HTTP/1.1 200 ") {
+            const auto content = result.substr(sep + 4);
+            require(content.starts_with(body) && content.substr(n).starts_with("HTTP/1.1 200 "),
+                    "Transferred upload excludes all pipeline bytes and retains the last body byte");
+        }
+        require(result.ends_with("\r\n\r\nnext"), "The next request survives a fragmented TLS upload");
+    };
+    for (const auto n : {16383, 16384, 16385, 65535, 65536, 65537, 2 * 1024 * 1024})
+        exchange(n, "Origin: https://localhost\r\n", "HTTP/1.1 200 ");
+    exchange(65537, "Early-Data: 1\r\n", "HTTP/1.1 425 ");
+    exchange(65537, "Origin: https://other.example\r\n", "HTTP/1.1 403 ");
+    secure.stop();
 }
 
 void test_websocket_trusted_loopback_proxy() {

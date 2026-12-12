@@ -835,7 +835,7 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
                 }
                 db.execute_args("INSERT INTO public.private_media_upload_part (upload_id, part, digest, bytes) VALUES ($1, $2, $3, $4) "
                     "ON CONFLICT (upload_id, part) DO UPDATE SET digest = EXCLUDED.digest, bytes = EXCLUDED.bytes",
-                    *uid, *part_no, part_dig, req.body);
+                    *uid, *part_no, part_dig, req.body.bytes());
                 auto pr = db.query_args("SELECT part FROM public.private_media_upload_part WHERE upload_id = $1 ORDER BY part ASC",
                     *uid);
                 for (const auto& r : pr.rows) parts.push_back(r[0].as_i32());
