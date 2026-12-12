@@ -499,8 +499,8 @@ bool QuicConnection::process_decrypted_payload(
         return false;
     }
     std::size_t pos = 0;
+    ParsedFrame f;
     while (pos < payload.size()) {
-        ParsedFrame f{};
         if (!parse_frame(payload, pos, f)) {
             set_transport_error(transport_error::FrameEncodingError, 0, "malformed frame");
             return false;
@@ -1095,8 +1095,9 @@ void QuicConnection::on_ack_frame(PnSpace space, const ParsedFrame& f, std::int6
     };
 
     // Process ACK ranges in ascending order to trim stream prefixes in order.
-    for (std::size_t ri = f.ack_range_count; ri-- > 0 && !sp.sent_packets.empty();) {
-        const auto& range = f.ack_ranges[ri];
+    const auto ranges = f.ack_ranges();
+    for (std::size_t ri = ranges.size(); ri-- > 0 && !sp.sent_packets.empty();) {
+        const auto& range = ranges[ri];
         sp.sent_packets.retire_range(range.smallest, range.largest, [&](const SentPacket& pkt) {
             process_acked(pkt);
             return true;
@@ -1488,8 +1489,8 @@ std::optional<QuicConnection::PathPacket> QuicConnection::inspect_path(
     }
     PathPacket result{};
     result.number = header.packet_number;
+    ParsedFrame f;
     for (std::size_t pos = 0; pos < count;) {
-        ParsedFrame f{};
         if (!parse_frame(std::span(plaintext).first(count), pos, f)) return std::nullopt;
         switch (f.kind) {
             case FrameKind::PathResponse:

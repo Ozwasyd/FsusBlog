@@ -244,7 +244,8 @@ std::vector<std::uint8_t> encode_version_negotiation(
 }
 
 bool parse_frame(std::span<const std::uint8_t> payload, std::size_t& pos, ParsedFrame& out) noexcept {
-    out = ParsedFrame{};
+    static_cast<FrameFields&>(out) = {};
+    out.count_ = 0;
     if (pos >= payload.size()) return false;
     std::uint64_t ftype = 0;
     if (!read_varint(payload, pos, ftype)) return false;
@@ -271,8 +272,8 @@ bool parse_frame(std::span<const std::uint8_t> payload, std::size_t& pos, Parsed
         out.largest_acked = largest;
         out.ack_delay = delay;
         std::uint64_t cur_smallest = largest - first_range;
-        out.ack_ranges[0] = AckRange{cur_smallest, largest};
-        out.ack_range_count = 1;
+        out.ranges_[0] = AckRange{cur_smallest, largest};
+        std::size_t count = 1;
         for (std::uint64_t i = 0; i < range_count; ++i) {
             std::uint64_t gap = 0, ack_len = 0;
             if (!read_varint(payload, pos, gap) || !read_varint(payload, pos, ack_len)) return false;
@@ -280,8 +281,8 @@ bool parse_frame(std::span<const std::uint8_t> payload, std::size_t& pos, Parsed
             const std::uint64_t next_largest = cur_smallest - gap - 2;
             if (ack_len > next_largest) return false;
             cur_smallest = next_largest - ack_len;
-            if (out.ack_range_count < out.ack_ranges.size()) {
-                out.ack_ranges[out.ack_range_count++] = AckRange{cur_smallest, next_largest};
+            if (count < out.ranges_.size()) {
+                out.ranges_[count++] = AckRange{cur_smallest, next_largest};
             }
         }
         if (out.has_ecn) {
@@ -290,6 +291,7 @@ bool parse_frame(std::span<const std::uint8_t> payload, std::size_t& pos, Parsed
                 return false;
             }
         }
+        out.count_ = count;
         return true;
     }
     if (ftype == 0x04) {

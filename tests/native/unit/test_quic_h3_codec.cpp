@@ -306,11 +306,11 @@ void test_quic_wire_and_packet_crypto() {
         ParsedFrame f{};
         check(parse_frame(std::span(buf).first(len), pos, f) && f.kind == FrameKind::Ping, "Parse PING");
         check(parse_frame(std::span(buf).first(len), pos, f) && f.kind == FrameKind::Ack &&
-              f.largest_acked == 105 && f.ack_delay == 42 && f.ack_range_count == 3 &&
-              f.ack_ranges[0].smallest == 100 && f.ack_ranges[1].largest == 95 && f.ack_ranges[1].smallest == 90 &&
-              f.ack_ranges[2].largest == 12 && f.ack_ranges[2].smallest == 10, "Parse multi-range ACK");
+              f.largest_acked == 105 && f.ack_delay == 42 && f.ack_ranges().size() == 3 &&
+              f.ack_ranges()[0].smallest == 100 && f.ack_ranges()[1].largest == 95 && f.ack_ranges()[1].smallest == 90 &&
+              f.ack_ranges()[2].largest == 12 && f.ack_ranges()[2].smallest == 10, "Parse multi-range ACK");
         check(parse_frame(std::span(buf).first(len), pos, f) && f.kind == FrameKind::Crypto &&
-              f.offset == 16 && std::ranges::equal(f.data, as_bytes("client-hello-frag")), "Parse CRYPTO");
+              f.ack_ranges().empty() && f.offset == 16 && std::ranges::equal(f.data, as_bytes("client-hello-frag")), "Parse CRYPTO");
         check(parse_frame(std::span(buf).first(len), pos, f) && f.kind == FrameKind::Stream &&
               f.stream_id == 4 && f.offset == 128 && f.fin && std::ranges::equal(f.data, as_bytes("http3-body")), "Parse STREAM");
         check(parse_frame(std::span(buf).first(len), pos, f) && f.kind == FrameKind::MaxData && f.value == 4 * 1024 * 1024, "Parse MAX_DATA");
@@ -325,6 +325,14 @@ void test_quic_wire_and_packet_crypto() {
         check(parse_frame(std::span(buf).first(len), pos, f) && f.kind == FrameKind::ConnectionCloseTransport &&
               f.value == transport_error::ProtocolViolation && f.value2 == 0x06 && std::ranges::equal(f.data, as_bytes("bad")), "Parse CONNECTION_CLOSE");
         check(parse_frame(std::span(buf).first(len), pos, f) && f.kind == FrameKind::Padding && pos == len, "Parse coalesced PADDING");
+
+        constexpr std::array<std::uint8_t, 10> partial_ack{0x02, 5, 0, 0, 0, 0x03, 7, 0, 0, 0};
+        std::size_t ack_pos = 0;
+        require(parse_frame(partial_ack, ack_pos, f) && f.ack_ranges().size() == 1 &&
+                f.ack_ranges().front().largest == 5 && f.data.empty() && !f.fin,
+                "A reused frame publishes only the new ACK ranges");
+        check(!parse_frame(partial_ack, ack_pos, f) && f.ack_ranges().empty(),
+              "A truncated ECN counter cannot expose a partial or previous ACK");
 
         // Reject unknown frame type
         constexpr std::array<std::uint8_t, 2> bad_frame{0x3F, 0x00};

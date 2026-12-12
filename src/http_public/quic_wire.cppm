@@ -164,11 +164,11 @@ enum class FrameKind : std::uint8_t {
 };
 
 struct AckRange {
-    std::uint64_t smallest = 0;
-    std::uint64_t largest = 0;
+    std::uint64_t smallest;
+    std::uint64_t largest;
 };
 
-struct ParsedFrame {
+struct FrameFields {
     FrameKind kind = FrameKind::Padding;
     std::uint64_t stream_id = 0;
     std::uint64_t offset = 0;
@@ -182,8 +182,19 @@ struct ParsedFrame {
     ConnectionId new_cid{};
     std::uint64_t largest_acked = 0;
     std::uint64_t ack_delay = 0;
-    std::array<AckRange, 32> ack_ranges{};
-    std::size_t ack_range_count = 0;
+};
+
+struct ParsedFrame : FrameFields {
+    [[nodiscard]] std::span<const AckRange> ack_ranges() const noexcept {
+        return std::span(ranges_).first(count_);
+    }
+
+private:
+    friend bool parse_frame(std::span<const std::uint8_t>, std::size_t&, ParsedFrame&) noexcept;
+    // Only publish the initialized prefix, after the whole ACK (including
+    // ECN counters) validates. Other frames never need to touch this array.
+    std::size_t count_ = 0;
+    std::array<AckRange, 32> ranges_;
 };
 
 [[nodiscard]] bool parse_frame(std::span<const std::uint8_t> payload, std::size_t& pos, ParsedFrame& out) noexcept;
