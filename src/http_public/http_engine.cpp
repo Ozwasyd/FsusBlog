@@ -3330,6 +3330,9 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
             // Bound synchronous encryption per drive. Level-triggered writable
             // readiness will resume large bodies after other sockets get a turn.
             constexpr unsigned TlsBurstsPerTurn = 4;
+            // Recheck the poller sooner when only a bulk writer was ready.
+            // In a mixed batch reads run first, so allow the full write turn.
+            unsigned http1_burst_limit = TlsBurstsPerTurn - 1;
             auto flush_h2_output = [&](ConnState& cs, std::int64_t now_ns,
                                        unsigned* bursts_left = nullptr) -> http2::WriteResult {
                 auto& h2 = *cs.h2;
@@ -3396,7 +3399,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     const auto length = cs.tls_file ? r.sendfile_length : body_span.size();
                     unsigned bursts = 0;
                     while (cs.hdr_sent < cs.resp_header_bytes.size() || cs.body_sent < length) {
-                        if (bursts++ == TlsBurstsPerTurn) {
+                        if (bursts++ == http1_burst_limit) {
                             set_interest(cs, false, true);
                             return true;
                         }
@@ -3437,7 +3440,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         const std::array parts{header, body};
                         // Only hint when the next seal is synchronous. Never cork across
                         // a file read, pacing wait, reactor yield or saved short-write suffix.
-                        const bool more = !cs.tls_file && bursts < TlsBurstsPerTurn && cs.body_sent + take < length;
+                        const bool more = !cs.tls_file && bursts < http1_burst_limit && cs.body_sent + take < length;
                         const int fl = send_tls_burst(cs, parts, now_ns, more);
                         if (fl < 0) return false;
                         cs.hdr_sent += hdr;
@@ -4655,13 +4658,15 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 now_ns = monotonic_ns();
                 if (nev == 0) continue;
 
+                if (tls_scratch && nev > 1) {
+                    // Every event still runs once, including write-only continuations.
+                    std::partition(evs.begin(), evs.begin() + nev, [](const auto& ev) { return ev.readable; });
+                    http1_burst_limit = TlsBurstsPerTurn;
+                }
+                bool accept_ready = false;
                 for (std::size_t ei = 0; ei < nev; ++ei) {
                     if (evs[ei].user_data == kListenerEventTag && wctx.own_listener_fd >= 0) {
-                        for (std::size_t i = 0; i < kMaxAcceptBatch; ++i) {
-                            auto client = sys::accept_nonblocking(wctx.own_listener_fd);
-                            if (!client) break;
-                            adopt_client(std::move(*client), now_ns);
-                        }
+                        accept_ready = true;
                         continue;
                     }
                     int cfd = evs[ei].fd;
@@ -5045,6 +5050,16 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             close_conn(cfd);
                             continue;
                         }
+                    }
+                }
+                http1_burst_limit = TlsBurstsPerTurn - 1;
+                // kqueue may have separate read/write events for one descriptor.
+                // Process both before accept can recycle a socket number.
+                if (accept_ready) {
+                    for (std::size_t i = 0; i < kMaxAcceptBatch; ++i) {
+                        auto client = sys::accept_nonblocking(wctx.own_listener_fd);
+                        if (!client) break;
+                        adopt_client(std::move(*client), now_ns);
                     }
                 }
             }
