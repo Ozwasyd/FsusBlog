@@ -17,6 +17,52 @@ using fsus::test::require;
 
 namespace {
 
+// Independent AESGCM reference (Python cryptography). Each digest covers the
+// ordered concatenation of every ciphertext and its full 16-byte tag.
+void test_aes_gcm_boundaries() {
+    using Byte = std::uint8_t;
+    std::array<Byte, 32> key{};
+    std::array<Byte, 48> aad{};
+    std::iota(key.begin(), key.end(), Byte{0});
+    std::iota(aad.begin(), aad.end(), Byte{0});
+    for (const bool aes256 : {false, true}) {
+        crypto::AesGcmContext ctx;
+        if (aes256) ctx.init_aes256(key);
+        else ctx.init_aes128(std::span(key).first<16>());
+        std::vector<Byte> transcript;
+        for (std::size_t n : {1, 15, 16, 17, 63, 64, 65, 127, 128, 129, 255, 256, 257, 511,
+                              512, 513, 767, 768, 769, 1023, 1024, 1025, 1199, 1200, 1232, 1452, 1536,
+                              2047, 2048, 2049, 4095, 4096, 4097, 16383, 16384, 16385, 65535, 65536, 65537}) {
+            std::array<Byte, 12> nonce{};
+            for (unsigned i = 0; i < 4; ++i) nonce[11 - i] = static_cast<Byte>(n >> (8 * i));
+            const auto auth = std::span(aad).first(n % 49);
+            std::vector<Byte> src(n + 5), encrypted(n + 11, 0xa5), out(n, 0xff);
+            auto pt = std::span(src).subspan(3, n);
+            auto ct = std::span(encrypted).subspan(7, n);
+            for (std::size_t i = 0; i < n; ++i) pt[i] = static_cast<Byte>(i * 13 + i / 23 * 7 + n);
+            std::array<Byte, 16> tag{};
+            ctx.seal(nonce, auth, pt, ct.data(), tag);
+            transcript.insert(transcript.end(), ct.begin(), ct.end());
+            transcript.insert(transcript.end(), tag.begin(), tag.end());
+            check(encrypted[6] == 0xa5 && encrypted[7 + n] == 0xa5, "Unaligned GCM output bounds");
+            check(ctx.open(nonce, auth, ct, tag, out.data()) && std::ranges::equal(pt, out), "GCM disjoint open");
+            const auto saved = encrypted;
+            tag[0] ^= 1;
+            check(!ctx.open(nonce, auth, ct, tag, out.data()) &&
+                  std::ranges::all_of(out, [](Byte v) { return v == 0; }), "GCM failure wipes disjoint output");
+            check(!ctx.open(nonce, auth, ct, tag, ct.data()) && encrypted == saved, "In-place GCM authenticates first");
+            tag[0] ^= 1;
+            check(ctx.open(nonce, auth, ct, tag, ct.data()) && std::ranges::equal(pt, ct), "GCM in-place open");
+            std::array<Byte, 16> again{};
+            ctx.seal(nonce, auth, ct, ct.data(), again);
+            check(again == tag && encrypted == saved, "In-place GCM seal preserves all boundaries");
+        }
+        check(to_lower_hex(crypto::Sha256::hash(transcript)) == (aes256
+            ? "53c5051766993997fcbc978432657b8f2d9d8cc5dd1499e3a369df84602c82ec"
+            : "9fad1cc810850b5eada1b416e5d22c0643f78711eb1b9b6c81b8d6db32c78496"), "GCM ciphertext and authentication tags match the independent reference");
+    }
+}
+
 // Welch's t-test (dudect methodology with randomized interleaving & 95th-pct outlier crop)
 [[nodiscard]] double dudect_welch_t(
     const std::vector<double>& a_raw,
@@ -1232,6 +1278,7 @@ void test_phase43_tls13_psk_resumption() {
               << full_flight_bytes << "B vs resumed=" << resumed_flight_bytes << "B)\n";
 }
 
+const fsus::test::Registrar reg_aes_gcm{"crypto", "aes_gcm_boundaries", fsus::test::Tier::Fast, test_aes_gcm_boundaries};
 const fsus::test::Registrar reg_pqc_post{"pqc", "post_and_acvp_kats", fsus::test::Tier::Fast, test_pqc_post_and_acvp_kats};
 const fsus::test::Registrar reg_pqc_life{"pqc", "mlkem768_mldsa65_slhdsa_lifecycle", fsus::test::Tier::Fast, test_pqc_mlkem768_and_mldsa65_lifecycle};
 const fsus::test::Registrar reg_pqc_sec{"pqc", "secure_mem_drbg_envelope_v3", fsus::test::Tier::Fast, test_pqc_secure_mem_drbg_and_envelope_v3};

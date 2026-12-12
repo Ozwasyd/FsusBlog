@@ -140,6 +140,43 @@ void run_transport_benchmarks() {
     server.stop();
 }
 
+// Keep context setup outside the measurement, as on a persistent TLS/QUIC connection.
+void run_aead_benchmarks() {
+    using Byte = std::uint8_t;
+    std::array<Byte, 32> key{};
+    std::array<Byte, 12> nonce{};
+    std::array<Byte, 16> tag{};
+    const std::array<Byte, 5> aad{23, 3, 3, 0x40, 17};
+    crypto::AesGcmContext ctx;
+    ctx.init_aes256(key);
+    std::uint64_t sequence = 0;
+    volatile Byte sink = 0;
+    for (std::size_t size : {64, 256, 512, 1024, 1200, 1536, 4096, 16384, 65536, 1048576}) {
+        std::vector<Byte> src(size), cipher(size), plain(size);
+        for (std::size_t i = 0; i < size; ++i) src[i] = static_cast<Byte>(i * 29u + i / 257u + 19);
+        const auto count = std::clamp<std::size_t>((32 * 1024 * 1024) / size, 128, 131072);
+        auto seal = [&] {
+            ++sequence;
+            std::memcpy(nonce.data() + 4, &sequence, sizeof(sequence));
+            ctx.seal(nonce, aad, src, cipher.data(), tag);
+            sink = static_cast<Byte>(sink ^ cipher.front() ^ tag.back());
+        };
+        for (int round = 0; round < 16; ++round) seal();
+        const auto start = monotonic_ns();
+        for (std::size_t i = 0; i < count; ++i) seal();
+        const auto middle = monotonic_ns();
+        for (std::size_t i = 0; i < count; ++i) {
+            if (!ctx.open(nonce, aad, cipher, tag, plain.data())) throw std::runtime_error("Invalid GCM tag");
+            sink = static_cast<Byte>(sink ^ plain.back());
+        }
+        const auto end = monotonic_ns();
+        if (plain != src) throw std::runtime_error("Invalid GCM plaintext");
+        const auto mib_ns = static_cast<double>(size) * count * 1e9 / (1024 * 1024);
+        std::cout << std::format("AES-256-GCM {} B n={} seal={:.1f} open={:.1f} MiB/s\n",
+                                 size, count, mib_ns / (middle - start), mib_ns / (end - middle));
+    }
+}
+
 void run_markdown_microbenchmarks() {
     std::string prose;
     std::string mixed;
@@ -748,6 +785,10 @@ void run_search_worker_compare() {
 int main(int argc, char** argv) {
     bool compare_search = false;
     for (int i = 1; i < argc; ++i) {
+        if (std::string_view(argv[i]) == "--aead") {
+            run_aead_benchmarks();
+            return 0;
+        }
         if (std::string_view(argv[i]) == "--transport") {
             run_transport_benchmarks();
             return 0;
