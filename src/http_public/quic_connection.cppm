@@ -212,7 +212,8 @@ private:
     struct SentStreamChunk {
         std::uint64_t stream_id = 0;
         std::uint64_t offset = 0;
-        std::size_t length = 0;
+        std::uint32_t slot = 0;
+        std::uint16_t length = 0;
         bool fin = false;
         // Credit and Stop carry a limit or error code in offset. They do
         // not pin the stream slot or participate in STREAM byte accounting.
@@ -354,6 +355,15 @@ private:
             span = live_count;
         }
 
+        void reuse_stream_storage(SentPacket& pkt) {
+            // at(span) is the next insertion slot. Its previous packet has
+            // retired, even if other packet numbers are still outstanding.
+            if (span == slots.size()) return;
+            auto& spare = at(span).stream_chunks.overflow;
+            spare.clear();
+            pkt.stream_chunks.overflow.swap(spare);
+        }
+
         void push_back(SentPacket&& pkt) {
             if (span == slots.size()) make_room();
             at(span++) = std::move(pkt);
@@ -432,6 +442,7 @@ private:
 
     struct StreamState {
         std::uint64_t id = 0;
+        std::size_t event_pos = 0;
         // Receive side
         // rx_store starts at rx_consumed. Only the prefix ending at rx_next_off
         // may be read. Sorted, disjoint [start,end) ranges cover data above gaps.
@@ -724,6 +735,13 @@ private:
     [[nodiscard]] std::size_t find_stream_slot(std::uint64_t stream_id) const noexcept;
     [[nodiscard]] StreamState* find_stream(std::uint64_t stream_id) noexcept;
     [[nodiscard]] const StreamState* find_stream(std::uint64_t stream_id) const noexcept;
+    [[nodiscard]] StreamState* find_stream(const SentStreamChunk& chunk) noexcept {
+        // ACKs normally point to pinned slots. Credit and STOP_SENDING
+        // references may outlive a stream, so always verify the full ID.
+        if (chunk.slot < stream_slot_ids_.size() && stream_slot_ids_[chunk.slot] == chunk.stream_id)
+            return &stream_slots_[chunk.slot];
+        return find_stream(chunk.stream_id);
+    }
     [[nodiscard]] StreamState& open_stream_slot(std::uint64_t stream_id);
     [[nodiscard]] StreamState* get_or_open_peer_stream(std::uint64_t stream_id);
     [[nodiscard]] bool account_receive_extent(StreamState& st, std::uint64_t end, std::uint64_t frame_type);
@@ -740,7 +758,7 @@ private:
     [[nodiscard]] bool is_bidi_stream(std::uint64_t stream_id) const noexcept { return (stream_id & 2ULL) == 0; }
     [[nodiscard]] std::int64_t effective_idle_timeout_ns() const noexcept;
     [[nodiscard]] bool can_send_more_bytes(std::size_t bytes) const noexcept;
-    void mark_stream_event(std::uint64_t id, bool readable, bool fin, bool reset = false, bool stop_sending = false, std::uint64_t err = 0);
+    void mark_stream_event(StreamState& st, bool readable, bool fin, bool reset = false, bool stop_sending = false, std::uint64_t err = 0);
     void set_transport_error(std::uint64_t code, std::uint64_t frame_type = 0, std::string_view reason = {});
 };
 
