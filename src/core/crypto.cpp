@@ -389,6 +389,7 @@ void Sha256::reset() noexcept {
 }
 
 void Sha256::update(std::span<const std::uint8_t> data) noexcept {
+    if (data.empty()) return;
     total_bytes_ += data.size();
     std::size_t off = 0;
     if (buf_len_ > 0) {
@@ -445,6 +446,7 @@ void Sha512::reset() noexcept {
 }
 
 void Sha512::update(std::span<const std::uint8_t> data) noexcept {
+    if (data.empty()) return;
     std::uint64_t old = total_lo_;
     total_lo_ += data.size();
     if (total_lo_ < old) ++total_hi_;
@@ -505,6 +507,7 @@ void Sha384::reset() noexcept {
 }
 
 void Sha384::update(std::span<const std::uint8_t> data) noexcept {
+    if (data.empty()) return;
     std::uint64_t old = total_lo_;
     total_lo_ += data.size();
     if (total_lo_ < old) ++total_hi_;
