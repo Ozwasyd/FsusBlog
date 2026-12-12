@@ -606,27 +606,19 @@ bool Connection::finish(std::size_t slot, SinkRef sink, DispatchRef dispatch) {
 bool Connection::complete(std::uint32_t id, http::Response response, SinkRef sink, ResponseMeta meta) {
     const auto slot = find_slot(id);
     if (slot >= StreamCap || !streams_[slot].dispatched || streams_[slot].replied || stopped_) {
-        if (response.sendfile_fd >= 0) sys::close_fd(response.sendfile_fd);
         return true;
     }
     return respond(slot, std::move(response), sink, meta);
 }
 
 bool Connection::respond(std::size_t slot, http::Response&& response, SinkRef sink, ResponseMeta meta) {
-    auto close_resp_fd = [&response]() noexcept {
-        if (response.sendfile_fd >= 0) {
-            sys::close_fd(response.sendfile_fd);
-            response.sendfile_fd = -1;
-        }
-    };
     const auto id = stream_ids_[slot];
     if (response.worker_lane != http::WorkerLane::None || response.is_deferred() || response.status < 200) {
-        close_resp_fd();
         return stream_error(sink, id, Internal);
     }
 
     auto& stream = streams_[slot];
-    const bool is_file = response.sendfile_fd >= 0;
+    const bool is_file = response.sendfile_fd.valid();
     const std::size_t size = is_file ? response.sendfile_length : body(response).size();
     const bool no_content = response.status == 204 || response.status == 304;
     const bool end = no_content || stream.method == http::Method::Head || size == 0;
@@ -637,7 +629,6 @@ bool Connection::respond(std::size_t slot, http::Response&& response, SinkRef si
         const bool exceeds_multi = owned_response_bytes_ != 0 &&
             (owned_response_bytes_ >= BufferedBodyCap || owned_cost > BufferedBodyCap - owned_response_bytes_);
         if (exceeds_single || exceeds_multi) {
-            close_resp_fd();
             return stream_error(sink, id, Calm);
         }
     }
@@ -645,16 +636,13 @@ bool Connection::respond(std::size_t slot, http::Response&& response, SinkRef si
     auto proposed_csp = outbound_csp_;
     hpack::ResponseEncoder encoder(encoded_, &proposed_csp);
     if (!encoder.begin(response.status)) {
-        close_resp_fd();
         return stream_error(sink, id, Internal);
     }
     if (!no_content) {
         if (const auto type = response.content_type(); !type.empty() && !encoder.append_content_type(type)) {
-            close_resp_fd();
             return stream_error(sink, id, Internal);
         }
         if (!encoder.append_content_length(size)) {
-            close_resp_fd();
             return stream_error(sink, id, Internal);
         }
     }
@@ -671,13 +659,11 @@ bool Connection::respond(std::size_t slot, http::Response&& response, SinkRef si
             ok = encoder.append_known_lower(http::Response::fast_header_lower_name(fh.id), fh.value());
         }
         if (!ok) {
-            close_resp_fd();
             return stream_error(sink, id, Internal);
         }
     }
     if (const auto etag = response.fast_etag(); !etag.empty()) {
         if (!encoder.append_static_name(34, etag)) {
-            close_resp_fd();
             return stream_error(sink, id, Internal);
         }
     }
@@ -716,7 +702,6 @@ bool Connection::respond(std::size_t slot, http::Response&& response, SinkRef si
                 }
             }
             if (!encoder.append(h.name, h.value)) {
-                close_resp_fd();
                 return stream_error(sink, id, Internal);
             }
         }
@@ -725,14 +710,12 @@ bool Connection::respond(std::size_t slot, http::Response&& response, SinkRef si
     const std::string_view eff_alt_svc = !meta.alt_svc.empty() ? meta.alt_svc : std::string_view(alt_svc_header_);
     if (!has_alt_svc && !eff_alt_svc.empty()) {
         if (!encoder.append_known_lower("alt-svc", eff_alt_svc)) {
-            close_resp_fd();
             return stream_error(sink, id, Internal);
         }
     }
 
     if (response.use_static_security_headers) {
         if (!has_trace && !meta.trace_id.empty() && !encoder.append_trace_id(meta.trace_id)) {
-            close_resp_fd();
             return stream_error(sink, id, Internal);
         }
         if (!ov_nosniff && !ov_xfo && !ov_ref && !ov_perm && !ov_csp) [[likely]] {
@@ -740,7 +723,6 @@ bool Connection::respond(std::size_t slot, http::Response&& response, SinkRef si
                 ? encoder.append_static_security_headers_with_hsts()
                 : encoder.append_static_security_headers();
             if (!sec_ok) {
-                close_resp_fd();
                 return stream_error(sink, id, Internal);
             }
         } else {
@@ -749,37 +731,31 @@ bool Connection::respond(std::size_t slot, http::Response&& response, SinkRef si
                 (!ov_ref && !encoder.append_known_lower("referrer-policy", "same-origin")) ||
                 (!ov_perm && !encoder.append_known_lower("permissions-policy", "camera=(), microphone=(), geolocation=()")) ||
                 (!ov_csp && !encoder.append_known_lower("content-security-policy", http::kStaticCspHeader))) {
-                close_resp_fd();
                 return stream_error(sink, id, Internal);
             }
             if (meta.is_https && !ov_hsts && !encoder.append_static_hsts()) {
-                close_resp_fd();
                 return stream_error(sink, id, Internal);
             }
         }
     }
 
     if (encoder.header_list_bytes() > ingress_.peer_settings().max_header_list_size) {
-        close_resp_fd();
         return stream_error(sink, id, Internal);
     }
 
     if (!emit_header_block(id, end, sink, proposed_csp)) {
-        close_resp_fd();
         return false;
     }
 
     if (end) {
-        close_resp_fd();
         note_stream_completed();
         release(slot);
     } else if (is_file) {
         buffered_ -= stream.received;
         stream.received = 0;
         stream.request.reset_non_headers_for_reuse();
-        auto fd = sys::FileFd(std::exchange(response.sendfile_fd, -1));
         stream.file = std::make_unique<FileStream>();
-        stream.file->fd = std::make_shared<sys::FileFd>(std::move(fd));
+        stream.file->fd = std::make_shared<sys::FileFd>(std::move(response.sendfile_fd));
         stream.file->offset = response.sendfile_offset;
         stream.file->length = response.sendfile_length;
         stream.file->burst_bytes = response.sendfile_burst_bytes;

@@ -2,6 +2,7 @@ export module fsus.http.types;
 
 import std;
 import fsus.types;
+import fsus.sys;
 import fsus.crypto;
 import fsus.aeds;
 import fsus.http2.hpack;
@@ -362,7 +363,9 @@ public:
     std::shared_ptr<const DeferredWorkRegistration> deferred_work;
     [[nodiscard]] bool is_deferred() const noexcept { return deferred_registration || deferred_work; }
 
-    int sendfile_fd = -1;
+    // A queued response owns its descriptor. Moving transfers ownership and
+    // copying duplicates a live descriptor without reopening a pathname.
+    sys::FileFd sendfile_fd;
     std::uint64_t sendfile_offset = 0;
     std::size_t sendfile_length = 0;
     std::size_t sendfile_burst_bytes = 0;

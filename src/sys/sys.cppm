@@ -84,11 +84,18 @@ class FileFd {
 public:
     FileFd() noexcept = default;
     explicit FileFd(int fd) noexcept : fd_(fd) {}
-    ~FileFd();
+    ~FileFd() { if (valid()) close(); }
     FileFd(const FileFd&) = delete;
     FileFd& operator=(const FileFd&) = delete;
     FileFd(FileFd&& other) noexcept : fd_(std::exchange(other.fd_, -1)) {}
-    FileFd& operator=(FileFd&& other) noexcept;
+    FileFd& operator=(FileFd&& other) noexcept {
+        if (this != &other) {
+            if (valid()) close();
+            fd_ = other.release();
+        }
+        return *this;
+    }
+    [[nodiscard]] FileFd duplicate() const;
 
     [[nodiscard]] int native() const noexcept { return fd_; }
     [[nodiscard]] bool valid() const noexcept { return fd_ >= 0; }

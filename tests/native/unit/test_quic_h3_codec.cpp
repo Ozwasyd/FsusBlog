@@ -1060,12 +1060,12 @@ void test_http3_qpack_and_connection() {
             if (req.path == "/asset" || req.path == "/asset-revoke" || req.path == "/asset-window") {
                 const bool revocable = (req.path == "/asset-revoke");
                 auto dir = sys::DirFd::open_dir(tmp_dir.string());
-                int fd = dir.open_readonly_no_follow("asset.bin").release();
-                check(fd >= 0, "Open temporary H3 sendfile asset");
+                auto fd = dir.open_readonly_no_follow("asset.bin");
+                check(fd.valid(), "Open temporary H3 sendfile asset");
                 http::Response r;
                 r.status = 200;
                 r.set_content_type("application/octet-stream");
-                r.sendfile_fd = fd;
+                r.sendfile_fd = std::move(fd);
                 r.sendfile_offset = 0;
                 r.sendfile_length = file_bytes.size();
                 if (req.path != "/asset-window") {

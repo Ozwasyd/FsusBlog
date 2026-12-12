@@ -349,14 +349,14 @@ void run_cpu_batch_pooled(
 }
 } // namespace detail
 
-FileFd::~FileFd() { close(); }
-
-FileFd& FileFd::operator=(FileFd&& other) noexcept {
-    if (this != &other) {
-        close();
-        fd_ = std::exchange(other.fd_, -1);
-    }
-    return *this;
+FileFd FileFd::duplicate() const {
+    if (!valid()) return {};
+    int fd;
+    do {
+        fd = ::fcntl(fd_, F_DUPFD_CLOEXEC, 0);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0) throw std::runtime_error("Cannot duplicate file descriptor");
+    return FileFd(fd);
 }
 
 void FileFd::close() noexcept {

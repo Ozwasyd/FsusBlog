@@ -82,11 +82,11 @@ void test_http3_integrated_pipeline() {
 
     router.add(http::Method::Get, "/asset", [&tmp_dir, &asset_bytes](const http::Request&) {
         auto dir = sys::DirFd::open_dir(tmp_dir.string());
-        int fd = dir.open_readonly_no_follow("asset.bin").release();
+        auto fd = dir.open_readonly_no_follow("asset.bin");
         http::Response r;
         r.status = 200;
         r.set_content_type("application/octet-stream");
-        r.sendfile_fd = fd;
+        r.sendfile_fd = std::move(fd);
         r.sendfile_offset = 0;
         r.sendfile_length = asset_bytes.size();
         r.sendfile_burst_bytes = 32 * 1024;
@@ -361,11 +361,11 @@ void test_http3_curl_interop() {
     });
     router.add(http::Method::Get, "/asset", [&tmp_dir, &asset_bytes](const http::Request&) {
         auto dir = sys::DirFd::open_dir(tmp_dir.string());
-        int fd = dir.open_readonly_no_follow("asset.bin").release();
+        auto fd = dir.open_readonly_no_follow("asset.bin");
         http::Response r;
         r.status = 200;
         r.set_content_type("application/octet-stream");
-        r.sendfile_fd = fd;
+        r.sendfile_fd = std::move(fd);
         r.sendfile_offset = 0;
         r.sendfile_length = asset_bytes.size();
         r.sendfile_burst_bytes = 32 * 1024;
@@ -545,11 +545,11 @@ void test_tcp_tls13_h2_h1_curl_interop() {
     });
     router.add(http::Method::Get, "/asset", [&tmp_dir, &asset_bytes](const http::Request&) {
         auto dir = sys::DirFd::open_dir(tmp_dir.string());
-        int fd = dir.open_readonly_no_follow("asset.bin").release();
+        auto fd = dir.open_readonly_no_follow("asset.bin");
         http::Response r;
         r.status = 200;
         r.set_content_type("application/octet-stream");
-        r.sendfile_fd = fd;
+        r.sendfile_fd = std::move(fd);
         r.sendfile_offset = 0;
         r.sendfile_length = asset_bytes.size();
         return r;

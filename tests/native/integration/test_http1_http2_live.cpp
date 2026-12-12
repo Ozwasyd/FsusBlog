@@ -54,7 +54,7 @@ void test_http1_tls_file_pipeline() {
         } else if (req.route_param("mode") == "overflow") {
             r.sendfile_offset = std::numeric_limits<std::uint64_t>::max();
         }
-        r.sendfile_fd = fd.release();
+        r.sendfile_fd = std::move(fd);
         return r;
     });
     router.add(http::Method::Get, "/next", [](const http::Request&) {
@@ -209,7 +209,7 @@ void test_http2_integrated_pipeline() {
         http::Response r;
         r.status = 200;
         r.set_content_type("application/octet-stream");
-        r.sendfile_fd = f.release();
+        r.sendfile_fd = std::move(f);
         r.sendfile_offset = 0;
         r.sendfile_length = sf_payload.size();
         r.sendfile_burst_bytes = 64 * 1024;
@@ -631,7 +631,11 @@ void check_web_dist_replacements() {
     http::Request request;
     request.path = "/assets/main.js";
     auto previous = server.dispatch_through_pipeline(request);
-    sys::FileFd previous_fd(std::exchange(previous.sendfile_fd, -1));
+    auto copied = previous;
+    require(copied.sendfile_fd.valid() && copied.sendfile_fd.native() != previous.sendfile_fd.native(),
+            "Copying a file response independently owns the same opened file");
+    auto previous_fd = std::move(previous.sendfile_fd);
+    require(!previous.sendfile_fd.valid(), "A moved response never closes the transferred file");
     require(previous.status == 200 && previous_fd.valid(), "Static response owns its open file");
     write(root / "assets/staged.js", "replacement script");
     fs::rename(root / "assets/staged.js", root / "assets/main.js");
@@ -639,6 +643,9 @@ void check_web_dist_replacements() {
     require(previous.sendfile_length == previous_fd.fstat_info().size &&
             std::ranges::equal(previous_fd.read_all(), as_bytes("first script")),
             "Pending response retains its selected version and matching length after a file rename");
+    previous_fd.close();
+    require(std::ranges::equal(copied.sendfile_fd.read_all(), as_bytes("first script")),
+            "A response copy survives both pathname replacement and original descriptor release");
 
     fs::rename(root, tmp / "retired");
     fs::create_directories(root / "assets");
@@ -1066,7 +1073,7 @@ void test_http_pipeline_router_gzip_and_live_reactor() {
         http::Response r;
         r.status = 200;
         r.set_content_type("application/octet-stream");
-        r.sendfile_fd = f.release();
+        r.sendfile_fd = std::move(f);
         r.sendfile_offset = 0;
         r.sendfile_length = sf_payload.size();
         r.sendfile_burst_bytes = 64 * 1024;

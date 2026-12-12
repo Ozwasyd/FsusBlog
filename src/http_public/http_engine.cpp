@@ -1021,7 +1021,7 @@ struct HttpServer::Impl {
 
     // Returns true if dynamic gzip exceeded reactor CPU budget and requires WorkPool offload
     bool maybe_apply_gzip(const Request& req, Response& resp) {
-        if (resp.status != 200 || req.method == Method::Head || resp.sendfile_fd >= 0) return false;
+        if (resp.status != 200 || req.method == Method::Head || resp.sendfile_fd.valid()) return false;
         if (!resp.allow_dynamic_gzip && resp.precompressed_gzip_body.empty()) return false;
         if (resp.has_fast_content_encoding()) return false;
         if (!resp.headers.empty()) {
@@ -1111,10 +1111,7 @@ struct HttpServer::Impl {
 
         // Cooperative Reactor Offload: return sentinel immediately without finalizing headers or gzip!
         if (resp.worker_lane != WorkerLane::None || resp.is_deferred()) {
-            if (resp.sendfile_fd >= 0) {
-                sys::close_fd(resp.sendfile_fd);
-                resp.sendfile_fd = -1;
-            }
+            if (resp.sendfile_fd.valid()) resp.sendfile_fd.close();
             return resp;
         }
 
@@ -1124,18 +1121,10 @@ struct HttpServer::Impl {
         if (resp.status < 500 && cfg.lease_is_current &&
             !(req.on_reactor_thread && meta.nonblocking_fast_path) &&
             !cfg.lease_is_current()) {
-            if (resp.sendfile_fd >= 0) {
-                sys::close_fd(resp.sendfile_fd);
-                resp.sendfile_fd = -1;
-            }
             return make_pipeline_error(req, 503, "This operation is temporarily unavailable.", "lease_unavailable");
         }
 
         if (maybe_apply_gzip(req, resp)) {
-            if (resp.sendfile_fd >= 0) {
-                sys::close_fd(resp.sendfile_fd);
-                resp.sendfile_fd = -1;
-            }
             return Response::defer_to_work_pool();
         }
         if (materialize_static_headers) {
@@ -1521,18 +1510,12 @@ struct H2ConnState {
     explicit H2ConnState(http2::ConnectionConfig cfg = {}) : connection(cfg) {}
     ~H2ConnState() {
         in_flight_cancels.cancel_all();
-        for (auto& item : pending_completions) {
-            if (item.response.sendfile_fd >= 0) sys::close_fd(item.response.sendfile_fd);
-        }
     }
     H2ConnState(const H2ConnState&) = delete;
     H2ConnState& operator=(const H2ConnState&) = delete;
 
     void reset_for_reuse(http2::ConnectionConfig cfg) noexcept {
         in_flight_cancels.cancel_all();
-        for (auto& item : pending_completions) {
-            if (item.response.sendfile_fd >= 0) sys::close_fd(item.response.sendfile_fd);
-        }
         pending_completions.clear();
         input_end = 0;
         consumed = 0;
@@ -2076,7 +2059,7 @@ inline constexpr std::string_view kStaticSecBlockH1 =
     };
 
     std::size_t content_len = 0;
-    if (resp.sendfile_fd >= 0) content_len = resp.sendfile_length;
+    if (resp.sendfile_fd.valid()) content_len = resp.sendfile_length;
     else if (!resp.shared_body.empty()) content_len = resp.shared_body.size();
     else content_len = resp.owned_body.size();
 
@@ -2164,7 +2147,7 @@ void serialize_http_headers_into(const Request& req, const Response& resp, bool 
     static constexpr std::string_view kStaticSecBlock = kStaticSecBlockH1;
 
     std::size_t content_len = 0;
-    if (resp.sendfile_fd >= 0) content_len = resp.sendfile_length;
+    if (resp.sendfile_fd.valid()) content_len = resp.sendfile_length;
     else if (!resp.shared_body.empty()) content_len = resp.shared_body.size();
     else content_len = resp.owned_body.size();
 
@@ -2288,10 +2271,7 @@ void serialize_http_headers_into(const Request& req, const Response& resp, bool 
 }
 
 void strip_head_body(Response& resp) noexcept {
-    if (resp.sendfile_fd >= 0) {
-        sys::close_fd(resp.sendfile_fd);
-        resp.sendfile_fd = -1;
-    }
+    if (resp.sendfile_fd.valid()) resp.sendfile_fd.close();
     resp.shared_body = {};
     resp.precompressed_gzip_body = {};
     resp.rcu_pin.release();
@@ -2628,7 +2608,7 @@ HttpServer::HttpServer(Router& router, RequestPipelineConfig pipeline_cfg)
                 r.set_content_type(guess_static_mime(rel_path));
                 if (cc) r.set_header("Cache-Control", *cc);
                 r.sendfile_length = opened->size;
-                r.sendfile_fd = opened->file.release();
+                r.sendfile_fd = std::move(opened->file);
                 return r;
             };
             if (ascii_iequals(req.path, "/favicon.ico")) {
@@ -3067,10 +3047,6 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
             auto close_conn = [&](int cfd) {
                 if (ConnState* cs = conns.find(cfd)) {
                     if (cs->deferred_stop) cs->deferred_stop->request_stop();
-                    if (cs->active_resp.sendfile_fd >= 0) {
-                        sys::close_fd(cs->active_resp.sendfile_fd);
-                        cs->active_resp.sendfile_fd = -1;
-                    }
                     if (cs->is_websocket && cs->ws_conn) {
                         cs->ws_conn->mark_closed();
                         if (cs->ws_handler && cs->ws_handler->on_close) {
@@ -3273,11 +3249,10 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     if (pre < 0) return false;
                     if (pre == 0) { set_interest(cs, false, true); return true; }
 
-                    if (r.sendfile_fd >= 0) {
+                    if (r.sendfile_fd.valid()) {
                         // Transfer descriptor ownership once. A worker may still be in pread
                         // when the reactor cancels this transfer or reuses its socket number.
-                        sys::FileFd file(std::exchange(cs.active_resp.sendfile_fd, -1));
-                        cs.tls_file = std::make_unique<TlsFileTransfer>(std::move(file));
+                        cs.tls_file = std::make_unique<TlsFileTransfer>(std::move(cs.active_resp.sendfile_fd));
                     }
                     const auto length = cs.tls_file ? r.sendfile_length : body_span.size();
                     while (cs.hdr_sent < cs.resp_header_bytes.size() || cs.body_sent < length) {
@@ -3354,7 +3329,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 }
 
                 // Step 1a: Coalesce HTTP/1.1 headers + initial sendfile burst in 1 syscall (macOS sf_hdtr / Linux MSG_MORE).
-                while (r.sendfile_fd >= 0 && cs.hdr_sent < cs.resp_header_bytes.size() &&
+                while (r.sendfile_fd.valid() && cs.hdr_sent < cs.resp_header_bytes.size() &&
                        cs.body_sent == 0 && r.sendfile_length > 0) {
                     const std::size_t hdr_rem = cs.resp_header_bytes.size() - cs.hdr_sent;
                     std::size_t to_send = r.sendfile_length;
@@ -3367,7 +3342,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         std::span<const std::uint8_t>(
                             reinterpret_cast<const std::uint8_t*>(cs.resp_header_bytes.data()) + cs.hdr_sent,
                             hdr_rem),
-                        r.sendfile_fd,
+                        r.sendfile_fd.native(),
                         r.sendfile_offset,
                         to_send,
                         wb);
@@ -3394,7 +3369,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
 
                 // Step 1b: Scatter-gather writev(header + memory body) in a single syscall
                 while (cs.hdr_sent < cs.resp_header_bytes.size() ||
-                       (r.sendfile_fd < 0 && cs.body_sent < body_span.size())) {
+                       (!r.sendfile_fd.valid() && cs.body_sent < body_span.size())) {
                     std::array<sys::IoSpan, 2> iov{};
                     std::size_t iov_cnt = 0;
                     if (cs.hdr_sent < cs.resp_header_bytes.size()) {
@@ -3403,7 +3378,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             cs.resp_header_bytes.size() - cs.hdr_sent
                         };
                     }
-                    if (r.sendfile_fd < 0 && cs.body_sent < body_span.size()) {
+                    if (!r.sendfile_fd.valid() && cs.body_sent < body_span.size()) {
                         iov[iov_cnt++] = sys::IoSpan{
                             body_span.data() + cs.body_sent,
                             body_span.size() - cs.body_sent
@@ -3430,7 +3405,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 }
 
                 // Step 2: Zero-copy sendfile (with optional progressive burst+paced streaming & revocation checks)
-                while (r.sendfile_fd >= 0 && cs.body_sent < r.sendfile_length) {
+                while (r.sendfile_fd.valid() && cs.body_sent < r.sendfile_length) {
                     const bool paced = (r.sendfile_burst_bytes > 0 && r.sendfile_pace_bytes_per_sec > 0 &&
                                         cs.body_sent >= r.sendfile_burst_bytes);
                     if (paced) {
@@ -3450,7 +3425,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     }
                     bool wb = false;
                     auto sent = sys::sendfile_nonblocking(
-                        cs.fd, r.sendfile_fd, r.sendfile_offset + cs.body_sent, to_send, wb);
+                        cs.fd, r.sendfile_fd.native(), r.sendfile_offset + cs.body_sent, to_send, wb);
                     if (sent > 0) {
                         conns.touch_activity(cs, now_ns);
                         cs.body_sent += static_cast<std::size_t>(sent);
@@ -3475,10 +3450,6 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     }
                 }
 
-                if (cs.active_resp.sendfile_fd >= 0) {
-                    sys::close_fd(cs.active_resp.sendfile_fd);
-                    cs.active_resp.sendfile_fd = -1;
-                }
                 cs.has_active_resp = false;
                 cs.active_resp = Response{};
                 if (cs.resp_header_bytes.capacity() > 8192) {
@@ -3501,7 +3472,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
             // - Keeps resp.rcu_pin on stack (0 shared_ptr refcount atomics across cores, 0 cs.active_resp move).
             // - Only spills remaining bytes + promotes rcu_pin -> lifetime_guard on EAGAIN or sendfile.
             auto try_flush_inline_http = [&](ConnState& cs, const Request& req, Response& resp, std::int64_t now_ns) -> bool {
-                if (resp.sendfile_fd >= 0) [[unlikely]] {
+                if (resp.sendfile_fd.valid()) [[unlikely]] {
                     serialize_http_headers_into(req, resp, cs.keep_alive, cs.resp_header_bytes, impl_->alt_svc_header);
                     if (req.method == Method::Head) strip_head_body(resp);
                     resp.materialize_lifetime_guard();
@@ -3683,7 +3654,6 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     if (cancel.stop_requested()) return;
                     auto send = [worker_ctxs, wi, cfd, cid, h2_stream_id, ka, req_ptr, cancel](Response resp) {
                         if (cancel.stop_requested()) {
-                            if (resp.sendfile_fd >= 0) sys::close_fd(resp.sendfile_fd);
                             return;
                         }
                         resp.materialize_lifetime_guard();
@@ -3697,7 +3667,6 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     Response resp = impl_->dispatch_internal(*req_ptr, &matched, false, already_admitted, &permit);
                     if (!resp.is_deferred()) {
                         if (cancel.stop_requested()) {
-                            if (resp.sendfile_fd >= 0) sys::close_fd(resp.sendfile_fd);
                             return;
                         }
                         if (lane == WorkerLane::BulkExport && req_ptr->method != Method::Head &&
@@ -3754,7 +3723,6 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         const auto meta = matched.meta;
                         (*resp.deferred_registration)([this, req_ptr, meta, send, held, cancel](Response out, std::exception_ptr error) {
                             if (cancel.stop_requested()) {
-                                if (out.sendfile_fd >= 0) sys::close_fd(out.sendfile_fd);
                                 return;
                             }
                             send(impl_->invoke_and_finish(*req_ptr, meta, false, [&] {
@@ -4022,7 +3990,6 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             h2.in_flight_cancels.cancel_and_erase(frame.stream_id);
                             for (auto pit = h2.pending_completions.begin(); pit != h2.pending_completions.end();) {
                                 if (pit->stream_id == frame.stream_id) {
-                                    if (pit->response.sendfile_fd >= 0) sys::close_fd(pit->response.sendfile_fd);
                                     pit = h2.pending_completions.erase(pit);
                                 } else {
                                     ++pit;
@@ -4276,13 +4243,11 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     wctx.completed.try_drain([&](CompletedResp& item) {
                         ConnState* cs = conns.find(item.fd);
                         if (!cs || cs->conn_id != item.conn_id) {
-                            if (item.resp.sendfile_fd >= 0) sys::close_fd(item.resp.sendfile_fd);
                             recycle_work_req(item.req_ptr);
                             return;
                         }
                         if (item.h2_stream_id != 0) {
                             if (cs->protocol != ConnProtocol::Http2 || !cs->h2 || cs->h2->closing) {
-                                if (item.resp.sendfile_fd >= 0) sys::close_fd(item.resp.sendfile_fd);
                                 recycle_work_req(item.req_ptr);
                                 return;
                             }
@@ -4981,9 +4946,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
             wctx.incoming_clients.drain([](sys::AcceptedClient& ac) {
                 if (ac.fd >= 0) sys::close_fd(ac.fd);
             });
-            wctx.completed.drain([](CompletedResp& item) {
-                if (item.resp.sendfile_fd >= 0) sys::close_fd(item.resp.sendfile_fd);
-            });
+            wctx.completed.drain([](CompletedResp&) {});
             wctx.completed_file_reads.drain([](CompletedTcpFileRead&) {});
             wctx.ws_flush_wakes.drain([](std::pair<int, std::uint64_t>&) {});
         });
@@ -5342,7 +5305,6 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     if (cancel.stop_requested()) return;
                     auto send = [h3_ctx, cid, stream_id, req_ptr, cancel](Response resp) {
                         if (cancel.stop_requested()) {
-                            if (resp.sendfile_fd >= 0) sys::close_fd(resp.sendfile_fd);
                             return;
                         }
                         resp.materialize_lifetime_guard();
@@ -5355,7 +5317,6 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     Response resp = impl_->dispatch_internal(*req_ptr, &matched, false, already_admitted, &permit);
                     if (!resp.is_deferred()) {
                         if (cancel.stop_requested()) {
-                            if (resp.sendfile_fd >= 0) sys::close_fd(resp.sendfile_fd);
                             return;
                         }
                         if (lane == WorkerLane::BulkExport && req_ptr->method != Method::Head &&
@@ -5411,7 +5372,6 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         const auto meta = matched.meta;
                         (*resp.deferred_registration)([this, req_ptr, meta, send, held, cancel](Response out, std::exception_ptr error) {
                             if (cancel.stop_requested()) {
-                                if (out.sendfile_fd >= 0) sys::close_fd(out.sendfile_fd);
                                 return;
                             }
                             send(impl_->invoke_and_finish(*req_ptr, meta, false, [&] {
@@ -5553,7 +5513,6 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     h3_ctx->completed.try_drain([&](CompletedH3Resp& item) {
                         auto* found = by_cid.find(item.cid);
                         if (!found) {
-                            if (item.resp.sendfile_fd >= 0) sys::close_fd(item.resp.sendfile_fd);
                             recycle_h3_req(item.req_ptr);
                             return;
                         }
@@ -5776,9 +5735,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
             timer_heap.clear();
             responding_peers.clear();
             by_cid.clear();
-            h3_ctx->completed.drain([](CompletedH3Resp& item) {
-                if (item.resp.sendfile_fd >= 0) sys::close_fd(item.resp.sendfile_fd);
-            });
+            h3_ctx->completed.drain([](CompletedH3Resp&) {});
             h3_ctx->completed_file_reads.drain([](CompletedH3FileRead&) {});
         });
     }

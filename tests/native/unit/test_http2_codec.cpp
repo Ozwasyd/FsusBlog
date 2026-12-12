@@ -948,7 +948,7 @@ void test_http2_file_prefetch() {
         http::Response r;
         r.status = id == 3 ? 206 : 200;
         r.set_content_type("application/octet-stream");
-        r.sendfile_fd = f.release();
+        r.sendfile_fd = std::move(f);
         r.sendfile_offset = offset;
         r.sendfile_length = contents.size();
         if (id == 3 || public_file) {
@@ -1450,6 +1450,15 @@ void test_http2_late_completion() {
           connection.complete(3,http::Response::text("fresh"),sink) && frames == before + 1 &&
           connection.pump(sink) == 5 && frames == before + 2,
           "Late HTTP/2 completion cannot emit data on a cancelled stream");
+    http::Response stale_file;
+    stale_file.sendfile_fd = sys::FileFd::create_unlinked_temp();
+    const auto stale_fd = stale_file.sendfile_fd.native();
+    stale_file.sendfile_fd.write_all(as_bytes("late"));
+    stale_file.sendfile_length = 4;
+    check(connection.complete(1, std::move(stale_file), sink), "Discard a late file response");
+    std::array<std::uint8_t, 4> discarded{};
+    check(!stale_file.sendfile_fd.valid() && sys::pread_fd(stale_fd, discarded, 0) < 0,
+          "A cancelled stream releases its discarded response descriptor");
 }
 
 void test_http2_short_write_queue() {

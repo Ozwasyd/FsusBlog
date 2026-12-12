@@ -137,16 +137,7 @@ ServerConnection::ServerConnection(const quic::QuicConnectionConfig& cfg,
                                    std::int64_t now_ns)
     : quic_(cfg, local_scid, original_dcid, peer_scid, now_ns) {}
 
-ServerConnection::~ServerConnection() {
-    for (std::size_t i = 0; i < req_slot_ids_.size(); ++i) {
-        if (req_slot_ids_[i] == kEmptyReqSlot) continue;
-        auto& st = req_slots_[i];
-        if (st.response.sendfile_fd >= 0) {
-            sys::close_fd(st.response.sendfile_fd);
-            st.response.sendfile_fd = -1;
-        }
-    }
-}
+ServerConnection::~ServerConnection() = default;
 
 std::size_t ServerConnection::find_req_slot(std::uint64_t sid) const noexcept {
     if (!req_slot_map_.empty()) {
@@ -475,10 +466,6 @@ void ServerConnection::release_request_stream(std::uint64_t sid) {
         owned_response_bytes_ = (owned_response_bytes_ > st.owned_cost)
             ? (owned_response_bytes_ - st.owned_cost) : 0;
     }
-    if (st.response.sendfile_fd >= 0) {
-        sys::close_fd(st.response.sendfile_fd);
-        st.response.sendfile_fd = -1;
-    }
     if (st.counted_paced_file && paced_file_streams_ > 0) {
         --paced_file_streams_;
     }
@@ -522,21 +509,14 @@ bool ServerConnection::emit_413_and_reject(std::uint64_t sid, bool rx_fin) {
 }
 
 bool ServerConnection::respond_on_stream(RequestStream& st, http::Response response, ResponseMeta meta) {
-    auto close_resp_fd = [&response]() noexcept {
-        if (response.sendfile_fd >= 0) {
-            sys::close_fd(response.sendfile_fd);
-            response.sendfile_fd = -1;
-        }
-    };
     const std::uint64_t sid = st.id;
     if (response.worker_lane != http::WorkerLane::None || response.is_deferred() || response.status < 200) {
-        close_resp_fd();
         quic_.reset_stream(sid, h3_error::InternalError);
         release_request_stream(sid);
         return true;
     }
 
-    const bool is_file = response.sendfile_fd >= 0;
+    const bool is_file = response.sendfile_fd.valid();
     const std::size_t size = is_file ? response.sendfile_length : response_mem_body(response).size();
     const bool no_content = response.status == 204 || response.status == 304;
     const bool end_with_headers = no_content || st.method == http::Method::Head || size == 0;
@@ -548,7 +528,6 @@ bool ServerConnection::respond_on_stream(RequestStream& st, http::Response respo
             (owned_response_bytes_ >= MaxBufferedResponseBytes ||
              owned_cost > MaxBufferedResponseBytes - owned_response_bytes_);
         if (exceeds_single || exceeds_multi) {
-            close_resp_fd();
             quic_.reset_stream(sid, h3_error::ExcessiveLoad);
             release_request_stream(sid);
             return true;
@@ -557,20 +536,17 @@ bool ServerConnection::respond_on_stream(RequestStream& st, http::Response respo
 
     qpack::ResponseEncoder enc(encoded_headers_);
     if (!enc.begin(response.status)) {
-        close_resp_fd();
         quic_.reset_stream(sid, h3_error::InternalError);
         release_request_stream(sid);
         return true;
     }
     if (!no_content) {
         if (const auto type = response.content_type(); !type.empty() && !enc.append_content_type(type)) {
-            close_resp_fd();
             quic_.reset_stream(sid, h3_error::InternalError);
             release_request_stream(sid);
             return true;
         }
         if (!enc.append_content_length(size)) {
-            close_resp_fd();
             quic_.reset_stream(sid, h3_error::InternalError);
             release_request_stream(sid);
             return true;
@@ -590,7 +566,6 @@ bool ServerConnection::respond_on_stream(RequestStream& st, http::Response respo
     for (const auto& fh : response.fast_headers()) {
         if (!enc.append_fast_header(qpack_static_idx_for_fast_header(fh.id),
                                     http::Response::fast_header_lower_name(fh.id), fh.value())) {
-            close_resp_fd();
             quic_.reset_stream(sid, h3_error::InternalError);
             release_request_stream(sid);
             return true;
@@ -598,7 +573,6 @@ bool ServerConnection::respond_on_stream(RequestStream& st, http::Response respo
     }
     if (const auto etag = response.fast_etag(); !etag.empty()) {
         if (!enc.append_fast_header(7, "etag", etag)) {
-            close_resp_fd();
             quic_.reset_stream(sid, h3_error::InternalError);
             release_request_stream(sid);
             return true;
@@ -639,7 +613,6 @@ bool ServerConnection::respond_on_stream(RequestStream& st, http::Response respo
                 }
             }
             if (!enc.append(h.name, h.value)) {
-                close_resp_fd();
                 quic_.reset_stream(sid, h3_error::InternalError);
                 release_request_stream(sid);
                 return true;
@@ -650,7 +623,6 @@ bool ServerConnection::respond_on_stream(RequestStream& st, http::Response respo
     const std::string_view eff_alt_svc = !meta.alt_svc.empty() ? meta.alt_svc : std::string_view(alt_svc_header_);
     if (!has_alt_svc && !eff_alt_svc.empty()) {
         if (!enc.append_known_lower("alt-svc", eff_alt_svc)) {
-            close_resp_fd();
             quic_.reset_stream(sid, h3_error::InternalError);
             release_request_stream(sid);
             return true;
@@ -659,14 +631,12 @@ bool ServerConnection::respond_on_stream(RequestStream& st, http::Response respo
 
     if (response.use_static_security_headers) {
         if (!has_trace && !meta.trace_id.empty() && !enc.append_known_lower("x-fsus-trace-id", meta.trace_id)) {
-            close_resp_fd();
             quic_.reset_stream(sid, h3_error::InternalError);
             release_request_stream(sid);
             return true;
         }
         if (!ov_nosniff && !ov_xfo && !ov_ref && !ov_perm && !ov_csp && !ov_hsts) [[likely]] {
             if (!enc.append_static_security_headers_with_hsts()) {
-                close_resp_fd();
                 quic_.reset_stream(sid, h3_error::InternalError);
                 release_request_stream(sid);
                 return true;
@@ -674,7 +644,6 @@ bool ServerConnection::respond_on_stream(RequestStream& st, http::Response respo
         } else {
             if (!ov_nosniff && !ov_xfo && !ov_ref && !ov_perm && !ov_csp) {
                 if (!enc.append_static_security_headers()) {
-                    close_resp_fd();
                     quic_.reset_stream(sid, h3_error::InternalError);
                     release_request_stream(sid);
                     return true;
@@ -685,14 +654,12 @@ bool ServerConnection::respond_on_stream(RequestStream& st, http::Response respo
                     (!ov_ref && !enc.append_known_lower("referrer-policy", "same-origin")) ||
                     (!ov_perm && !enc.append_known_lower("permissions-policy", "camera=(), microphone=(), geolocation=()")) ||
                     (!ov_csp && !enc.append_known_lower("content-security-policy", http::kStaticCspHeader))) {
-                    close_resp_fd();
                     quic_.reset_stream(sid, h3_error::InternalError);
                     release_request_stream(sid);
                     return true;
                 }
             }
             if (!ov_hsts && !enc.append_known_lower("strict-transport-security", http::kStaticHstsHeader)) {
-                close_resp_fd();
                 quic_.reset_stream(sid, h3_error::InternalError);
                 release_request_stream(sid);
                 return true;
@@ -701,7 +668,6 @@ bool ServerConnection::respond_on_stream(RequestStream& st, http::Response respo
     }
 
     if (enc.header_list_bytes() > peer_max_field_section_size_) {
-        close_resp_fd();
         quic_.reset_stream(sid, h3_error::InternalError);
         release_request_stream(sid);
         return true;
@@ -734,13 +700,11 @@ bool ServerConnection::respond_on_stream(RequestStream& st, http::Response respo
         data_body,
         StreamSendHighWater);
     if (wr == quic::QuicConnection::InlineH3WriteResult::Failed) {
-        close_resp_fd();
         quic_.reset_stream(sid, h3_error::InternalError);
         release_request_stream(sid);
         return true;
     }
     if (wr == quic::QuicConnection::InlineH3WriteResult::Complete) {
-        if (end_with_headers) close_resp_fd();
         ++streams_completed_delta_;
         release_request_stream(sid);
         return true;
@@ -755,9 +719,8 @@ bool ServerConnection::respond_on_stream(RequestStream& st, http::Response respo
     st.body_sent = 0;
 
     if (is_file) {
-        auto fd = sys::FileFd(std::exchange(response.sendfile_fd, -1));
         st.file = std::make_unique<FileStream>();
-        st.file->fd = std::make_shared<sys::FileFd>(std::move(fd));
+        st.file->fd = std::make_shared<sys::FileFd>(std::move(response.sendfile_fd));
         st.file->offset = response.sendfile_offset;
         st.file->length = response.sendfile_length;
         st.file->burst_bytes = response.sendfile_burst_bytes;
@@ -1048,7 +1011,6 @@ bool ServerConnection::on_datagram_inplace(std::span<std::uint8_t> datagram,
 bool ServerConnection::complete(std::uint64_t stream_id, http::Response response, ResponseMeta meta) {
     const std::size_t idx = find_req_slot(stream_id);
     if (idx == kNoReqSlot || req_slots_[idx].phase != ReqPhase::Dispatched || quic_.is_closed()) {
-        if (response.sendfile_fd >= 0) sys::close_fd(response.sendfile_fd);
         return true;
     }
     return respond_on_stream(req_slots_[idx], std::move(response), meta);
