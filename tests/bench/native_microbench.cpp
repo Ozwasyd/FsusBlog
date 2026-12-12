@@ -18,6 +18,8 @@ import fsus.sys;
 import fsus.tls;
 import fsus.http2.frames;
 import fsus.http2.hpack;
+import fsus.quic.wire;
+import fsus.quic.connection;
 import fsus.markdown;
 import fsus.test.http;
 
@@ -291,6 +293,74 @@ void run_handoff_benchmarks() {
             samples[samples.size() / 2] / 1e3, samples[samples.size() * 99 / 100] / 1e3);
     }
     server.stop();
+}
+
+// Exercise both endpoints of a persistent encrypted stream without socket or scheduler noise.
+// One-byte sends stress sparse ACK history. Full packets stress the bulk data and credit paths.
+void run_quic_benchmarks() {
+    using namespace quic;
+    const auto identity = std::make_shared<crypto::TlsIdentity>(
+        crypto::generate_self_signed_p256_identity("localhost"));
+    const auto client_id = ConnectionId::from_span(as_bytes("client01")).value();
+    const auto initial = ConnectionId::from_span(as_bytes("initial1")).value();
+    const auto server_id = ConnectionId::from_span(as_bytes("server01")).value();
+    for (const std::size_t bytes : {1, 1200}) {
+        std::int64_t now = 1'000'000'000;
+        QuicConnectionConfig cfg{};
+        cfg.role = QuicRole::Client;
+        QuicConnection client(cfg, client_id, initial, now);
+        cfg.role = QuicRole::Server;
+        cfg.tls_identity = identity;
+        QuicConnection server(cfg, server_id, initial, client_id, now);
+        std::array<std::uint8_t, MaxUdpDatagramBytes> packet;
+        const auto deliver = [&](QuicConnection& src, QuicConnection& dst) {
+            const auto slot = [&]() noexcept { return std::span<std::uint8_t>(packet); };
+            const auto send = [&](std::size_t len) {
+                if (!dst.on_datagram_inplace(std::span(packet).first(len), now)) {
+                    throw std::runtime_error("QUIC benchmark peer rejected a packet");
+                }
+                return true;
+            };
+            src.poll_transmit_direct(now, slot, send);
+        };
+        const auto exchange = [&]() {
+            client.on_timeout(now);
+            server.on_timeout(now);
+            deliver(client, server);
+            now += 100'000;
+            deliver(server, client);
+            now += 100'000;
+        };
+        for (int i = 0; i < 16; ++i) {
+            exchange();
+            now += 5'000'000;
+        }
+        if (!client.is_established() || !server.is_established()) throw std::runtime_error("QUIC handshake");
+        const auto stream = client.open_local_bidi_stream().value();
+        const std::size_t rounds = bytes == 1 ? 65536 : 16384;
+        std::vector<std::uint8_t> input(rounds * bytes);
+        for (std::size_t i = 0; i < input.size(); ++i) input[i] = static_cast<std::uint8_t>(i * 13 + i / 277);
+        std::vector<std::uint8_t> output;
+        output.reserve(input.size());
+        bool fin = false;
+        const auto before = server.stats();
+        const auto begin = std::chrono::steady_clock::now();
+        for (std::size_t i = 0; i < rounds; ++i) {
+            if (client.write_stream(stream, std::span(input).subspan(i * bytes, bytes), i + 1 == rounds) != bytes) {
+                throw std::runtime_error("QUIC stream stalled");
+            }
+            exchange();
+            if (server.read_stream(stream, output, bytes, fin) != bytes || fin != (i + 1 == rounds)) {
+                throw std::runtime_error("QUIC stream truncated");
+            }
+        }
+        const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count();
+        if (output != input) throw std::runtime_error("QUIC stream corrupted");
+        const auto after = server.stats();
+        std::cout << std::format("  QUIC {} B n={} {:.0f} writes/s {:.2f} MiB/s rx={} tx={}\n",
+            bytes, rounds, rounds / elapsed, input.size() / (1048576.0 * elapsed),
+            after.packets_in - before.packets_in, after.packets_out - before.packets_out);
+    }
 }
 
 // Keep context setup outside the measurement, as on a persistent TLS/QUIC connection.
@@ -939,6 +1009,10 @@ void run_search_worker_compare() {
 int main(int argc, char** argv) {
     bool compare_search = false;
     for (int i = 1; i < argc; ++i) {
+        if (std::string_view(argv[i]) == "--quic") {
+            run_quic_benchmarks();
+            return 0;
+        }
         if (std::string_view(argv[i]) == "--tls-fairness") {
             run_tls_fairness_benchmarks();
             return 0;
