@@ -649,6 +649,44 @@ void test_pqc_tls13_tcp_and_x509() {
                     (large_a + large_b + large_c + large_d),
                 "Client decrypted multi-record coalesced encrypt_app_data_iov bit-exact");
 
+        // A rejected burst must leave both the destination and the record sequence untouched.
+        using Server = tls::Tls13TcpServer;
+        std::vector<std::uint8_t> input(Server::kBurstPlaintext + 1);
+        for (std::size_t i = 0; i < input.size(); ++i) input[i] = static_cast<std::uint8_t>(i * 37 + i / 511);
+        std::vector<std::uint8_t> output(Server::kBurstWireBytes + 1, 0xa5);
+        std::array<std::span<const std::uint8_t>, Server::kBurstMaxParts + 1> pieces{};
+        pieces.front() = input;
+        require(!srv.encrypt_app_data_burst(std::span(pieces).first(1), output), "Reject an oversized TLS batch");
+        pieces.front() = std::span(input).first(1);
+        require(!srv.encrypt_app_data_burst(pieces, output), "Reject too many TLS spans");
+        require(!srv.encrypt_app_data_burst({}, output), "Reject an empty TLS batch");
+        for (const std::size_t length : {1u, 16383u, 16384u, 16385u, 32768u, 49153u, 65536u}) {
+            auto remaining = std::span<const std::uint8_t>(input).first(length);
+            auto batch = std::span(pieces).first(Server::kBurstMaxParts);
+            for (std::size_t i = 0; i < batch.size(); ++i) {
+                const auto n = i + 1 == batch.size() ? remaining.size()
+                    : std::min<std::size_t>(remaining.size(), i % 5 ? 281 * (i % 9) : 0);
+                batch[i] = remaining.first(n);
+                remaining = remaining.subspan(n);
+            }
+            const auto expected = length + 22 * ((length + 16383) / 16384);
+            std::ranges::fill(output, 0xa5);
+            require(!srv.encrypt_app_data_burst(batch, std::span(output).first(expected - 1)) &&
+                    std::ranges::all_of(output, [](auto b) { return b == 0xa5; }),
+                    "Short TLS output buffer rejected before sealing");
+            require(srv.encrypt_app_data_burst(batch, std::span(output).first(expected)) == expected &&
+                    output[expected] == 0xa5, "Exact-fit TLS burst with empty and unaligned spans");
+            cli_plain.clear();
+            auto wire = std::span<const std::uint8_t>(output).first(expected);
+            while (!wire.empty()) {
+                const auto n = std::min<std::size_t>(wire.size(), 4093);
+                require(cli.feed_encrypted(wire.first(n), cli_plain, cli_ack), "Authenticate split TLS burst");
+                wire = wire.subspan(n);
+            }
+            require(std::ranges::equal(cli_plain, std::span(input).first(length)),
+                    "TLS burst preserves all plaintext and sequence numbers");
+        }
+
         // Tamper rejection: flipping 1 bit in ciphertext must fail closed and leave out_app_plain untouched!
         c2s.clear();
         cli.encrypt_app_data(as_bytes("SECRET_PAYLOAD"), c2s);

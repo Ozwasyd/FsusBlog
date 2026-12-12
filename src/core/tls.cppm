@@ -268,6 +268,10 @@ struct TlsTcpServerConfig {
 class Tls13TcpServer {
 public:
     static constexpr std::size_t kMaxRecordPlaintext = 16384;
+    static constexpr std::size_t kRecordOverhead = 5 + 1 + 16; // header, inner type, AES-GCM tag
+    static constexpr std::size_t kBurstMaxParts = 64;
+    static constexpr std::size_t kBurstPlaintext = 4 * kMaxRecordPlaintext;
+    static constexpr std::size_t kBurstWireBytes = 4 * (kMaxRecordPlaintext + kRecordOverhead);
 
     explicit Tls13TcpServer(TlsTcpServerConfig cfg);
     ~Tls13TcpServer() noexcept;
@@ -304,6 +308,11 @@ public:
         std::span<const std::span<const std::uint8_t>> parts,
         std::uint8_t* dst,
         std::size_t dst_cap) noexcept;
+
+    // Seal up to four contiguous records without allocating. The destination must not overlap
+    // the input. Rejection returns zero before writing or consuming any record sequence number.
+    [[nodiscard]] std::size_t encrypt_app_data_burst(
+        std::span<const std::span<const std::uint8_t>> parts, std::span<std::uint8_t> dst) noexcept;
 
     // Appends an encrypted close_notify alert record.
     void append_close_notify(std::vector<std::uint8_t>& out_wire_tx);

@@ -313,22 +313,33 @@ inline std::array<std::uint8_t, 12> make_record_nonce(const std::array<std::uint
     return nonce;
 }
 
+// The caller owns the output storage. Fragmentation and nonce advancement are identical
+// for the vector-backed handshake/client path and the bounded reactor scratch buffer.
 template <typename RecordKeysT>
-void seal_tls_records_iov(
-    RecordKeysT& keys,
-    std::uint8_t inner_type,
-    std::span<const std::span<const std::uint8_t>> parts,
-    std::vector<std::uint8_t>& out_tx,
-    std::size_t max_plain) {
-    std::size_t total_plain = 0;
-    for (const auto& sp : parts) total_plain += sp.size();
-    const std::size_t num_recs = total_plain == 0 ? 1u : (total_plain + max_plain - 1u) / max_plain;
-    const std::size_t reserve_target = out_tx.size() + total_plain + num_recs * 22u;
-    if (out_tx.capacity() < reserve_target) out_tx.reserve(reserve_target);
+void seal_tls_record(RecordKeysT& keys, std::uint8_t inner_type,
+                     std::span<const std::span<const std::uint8_t>> parts,
+                     std::size_t plaintext, std::uint8_t* dst) noexcept {
+    const auto ct_len = plaintext + 1u + 16u;
+    const std::array<std::uint8_t, 5> hdr = {
+        kRecApplicationData, 0x03u, 0x03u,
+        static_cast<std::uint8_t>(ct_len >> 8),
+        static_cast<std::uint8_t>(ct_len & 0xFFu),
+    };
+    std::memcpy(dst, hdr.data(), hdr.size());
+    std::array<std::uint8_t, 16> tag{};
+    const auto nonce = make_record_nonce(keys.iv, keys.seq++);
+    keys.aead.seal_with_trailer(nonce, hdr, parts, inner_type, dst + hdr.size(), tag);
+    std::memcpy(dst + hdr.size() + plaintext + 1u, tag.data(), tag.size());
+}
 
+template <typename RecordKeysT, typename Allocate>
+void seal_fragmented_records(
+    RecordKeysT& keys, std::uint8_t inner_type,
+    std::span<const std::span<const std::uint8_t>> parts, std::size_t max_plain,
+    Allocate&& allocate) {
     std::size_t pi = 0;
     std::size_t poff = 0;
-    std::array<std::span<const std::uint8_t>, 64> rec_parts{};
+    std::array<std::span<const std::uint8_t>, Tls13TcpServer::kBurstMaxParts> rec_parts{};
     bool emitted_any = false;
 
     while (pi < parts.size() || !emitted_any) {
@@ -356,23 +367,31 @@ void seal_tls_records_iov(
         }
         emitted_any = true;
 
-        const std::size_t inner_len = rec_len + 1u;
-        const std::size_t ct_len = inner_len + 16u;
-        const std::array<std::uint8_t, 5> hdr = {
-            kRecApplicationData, 0x03u, 0x03u,
-            static_cast<std::uint8_t>(ct_len >> 8),
-            static_cast<std::uint8_t>(ct_len & 0xFFu),
-        };
-        const std::size_t out_off = out_tx.size();
-        out_tx.resize(out_off + 5u + ct_len);
-        std::memcpy(out_tx.data() + out_off, hdr.data(), 5u);
-        std::array<std::uint8_t, 16> tag{};
-        const auto nonce = make_record_nonce(keys.iv, keys.seq++);
-        keys.aead.seal_with_trailer(
-            nonce, hdr, std::span<const std::span<const std::uint8_t>>(rec_parts.data(), rec_cnt),
-            inner_type, out_tx.data() + out_off + 5u, tag);
-        std::memcpy(out_tx.data() + out_off + 5u + inner_len, tag.data(), 16u);
+        auto* dst = allocate(rec_len + Tls13TcpServer::kRecordOverhead);
+        seal_tls_record(keys, inner_type, std::span(rec_parts).first(rec_cnt), rec_len, dst);
     }
+}
+
+template <typename RecordKeysT>
+void seal_tls_records_iov(
+    RecordKeysT& keys, std::uint8_t inner_type,
+    std::span<const std::span<const std::uint8_t>> parts,
+    std::vector<std::uint8_t>& out_tx, std::size_t max_plain) {
+    std::size_t total_plain = 0;
+    for (const auto& sp : parts) total_plain += sp.size();
+    const std::size_t num_recs = total_plain == 0 ? 1u : (total_plain + max_plain - 1u) / max_plain;
+    const auto reserve_target = out_tx.size() + total_plain + num_recs * Tls13TcpServer::kRecordOverhead;
+    if (out_tx.capacity() < reserve_target) out_tx.reserve(reserve_target);
+    auto append = [&](std::size_t bytes) {
+        const auto off = out_tx.size();
+        out_tx.resize(off + bytes);
+        return out_tx.data() + off;
+    };
+    if (num_recs == 1 && parts.size() <= Tls13TcpServer::kBurstMaxParts) {
+        seal_tls_record(keys, inner_type, parts, total_plain, append(total_plain + Tls13TcpServer::kRecordOverhead));
+        return;
+    }
+    seal_fragmented_records(keys, inner_type, parts, max_plain, append);
 }
 
 } // namespace
@@ -569,25 +588,37 @@ std::size_t Tls13TcpServer::encrypt_app_data_into(
     std::span<const std::span<const std::uint8_t>> parts,
     std::uint8_t* dst,
     std::size_t dst_cap) noexcept {
-    if (state_ != State::Complete || !tx_app_keys_.active) return 0;
+    if (state_ != State::Complete || !tx_app_keys_.active || !dst) return 0;
     std::size_t total_plain = 0;
-    for (const auto& sp : parts) total_plain += sp.size();
-    if (total_plain == 0 || total_plain > kMaxRecordPlaintext) return 0;
-    const std::size_t inner_len = total_plain + 1u;
-    const std::size_t ct_len = inner_len + 16u;
-    const std::size_t rec_len = 5u + ct_len;
-    if (rec_len > dst_cap) return 0;
-    const std::array<std::uint8_t, 5> hdr = {
-        kRecApplicationData, 0x03u, 0x03u,
-        static_cast<std::uint8_t>(ct_len >> 8),
-        static_cast<std::uint8_t>(ct_len & 0xFFu),
-    };
-    std::memcpy(dst, hdr.data(), 5u);
-    std::array<std::uint8_t, 16> tag{};
-    const auto nonce = make_record_nonce(tx_app_keys_.iv, tx_app_keys_.seq++);
-    tx_app_keys_.aead.seal_with_trailer(nonce, hdr, parts, kRecApplicationData, dst + 5u, tag);
-    std::memcpy(dst + 5u + inner_len, tag.data(), 16u);
-    return rec_len;
+    for (const auto& sp : parts) {
+        if (sp.size() > kMaxRecordPlaintext - total_plain) return 0;
+        total_plain += sp.size();
+    }
+    if (!total_plain || total_plain + kRecordOverhead > dst_cap) return 0;
+    seal_tls_record(tx_app_keys_, kRecApplicationData, parts, total_plain, dst);
+    return total_plain + kRecordOverhead;
+}
+
+std::size_t Tls13TcpServer::encrypt_app_data_burst(
+    std::span<const std::span<const std::uint8_t>> parts, std::span<std::uint8_t> dst) noexcept {
+    if (state_ != State::Complete || !tx_app_keys_.active || parts.size() > kBurstMaxParts) return 0;
+    std::size_t total_plain = 0;
+    for (const auto& part : parts) {
+        if (part.size() > kBurstPlaintext - total_plain) return 0;
+        total_plain += part.size();
+    }
+    // The part count bound guarantees no record has to split for lack of span slots.
+    const auto records = (total_plain + kMaxRecordPlaintext - 1) / kMaxRecordPlaintext;
+    const auto wire_size = total_plain + records * kRecordOverhead;
+    if (!total_plain || wire_size > dst.size()) return 0;
+    if (records == 1) [[likely]] {
+        seal_tls_record(tx_app_keys_, kRecApplicationData, parts, total_plain, dst.data());
+    } else {
+        auto* cursor = dst.data();
+        seal_fragmented_records(tx_app_keys_, kRecApplicationData, parts, kMaxRecordPlaintext,
+            [&](std::size_t bytes) noexcept { return std::exchange(cursor, cursor + bytes); });
+    }
+    return wire_size;
 }
 
 void Tls13TcpServer::append_close_notify(std::vector<std::uint8_t>& out_wire_tx) {

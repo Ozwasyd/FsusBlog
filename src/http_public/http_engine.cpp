@@ -3402,10 +3402,11 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 req_free_pool.push_back(std::move(ptr));
             };
 
-            // Persistent reactor-local 4x16 KiB TLS burst encryption buffer (zero per-call heap alloc, L1/L2 warm).
-            constexpr std::size_t kTlsBurstMaxRecs = 4;
-            constexpr std::size_t kTlsBurstRecStride = 16448;
-            auto tls_burst_buf = std::make_unique_for_overwrite<std::uint8_t[]>(kTlsBurstMaxRecs * kTlsBurstRecStride);
+            // Feed and seal are synchronous, so RX and TX can share one reactor-local buffer.
+            // No pointer into this scratch survives a call or crosses a connection boundary.
+            using TcpTls = tls::Tls13TcpServer;
+            auto tls_scratch = impl_->cfg.enable_tcp_tls
+                ? std::make_unique_for_overwrite<std::uint8_t[]>(TcpTls::kBurstWireBytes) : nullptr;
             std::vector<int> evict_fds;
             std::vector<int> graceful_h2_fds;
             evict_fds.reserve(32);
@@ -3492,11 +3493,35 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 return 1;
             };
 
+            // Only call after draining older ciphertext. A partial send consumes the entire
+            // plaintext batch exactly once, including when the first send would block.
+            auto send_tls_burst = [&](ConnState& cs, std::span<const std::span<const std::uint8_t>> parts,
+                                      std::int64_t now_ns) -> int {
+                const auto size = cs.tls->encrypt_app_data_burst(parts, {tls_scratch.get(), TcpTls::kBurstWireBytes});
+                if (!size) [[unlikely]] return -1;
+                auto wire = std::span<const std::uint8_t>(tls_scratch.get(), size);
+                while (!wire.empty()) {
+                    bool blocked = false;
+                    const auto n = sys::send_nonblocking(cs.fd, wire, blocked);
+                    if (n <= 0) [[unlikely]] {
+                        if (!blocked) return -1;
+                        cs.tls_tx_buf.assign(wire.begin(), wire.end());
+                        cs.tls_tx_sent = 0;
+                        return 0;
+                    }
+                    conns.touch_activity(cs, now_ns);
+                    wire = wire.subspan(static_cast<std::size_t>(n));
+                }
+                return 1;
+            };
+
             auto pump_tls_rx = [&](ConnState& cs, std::int64_t now_ns) -> int {
                 if (!cs.tls) return 0;
                 const bool was_complete = cs.tls->is_complete();
                 bool wb = false;
-                const auto n = sys::recv_nonblocking(cs.fd, rbuf, wb);
+                const auto limit = cs.pending_message_size > TcpTls::kMaxRecordPlaintext
+                    ? TcpTls::kBurstWireBytes : TcpTls::kMaxRecordPlaintext + TcpTls::kRecordOverhead;
+                const auto n = sys::recv_nonblocking(cs.fd, {tls_scratch.get(), limit}, wb);
                 if (n < 0) return wb ? 0 : -1;
                 if (n == 0) {
                     if (wb) return 0;
@@ -3504,13 +3529,13 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     return cs.tls->is_complete() ? 1 : -1;
                 }
                 conns.touch_activity(cs, now_ns);
-                if (!cs.tls->feed_encrypted(std::span<const std::uint8_t>(rbuf.data(), static_cast<std::size_t>(n)),
+                if (!cs.tls->feed_encrypted(std::span<const std::uint8_t>(tls_scratch.get(), static_cast<std::size_t>(n)),
                                             cs.in_buf, cs.tls_tx_buf)) {
                     (void)flush_tls_tx(cs, now_ns);
                     return -1;
                 }
                 if (cs.tls->peer_closed()) cs.tls_peer_eof = true;
-                if (flush_tls_tx(cs, now_ns) < 0) return -1;
+                if (cs.tls_tx_sent < cs.tls_tx_buf.size() && flush_tls_tx(cs, now_ns) < 0) return -1;
                 if (!was_complete && cs.tls->is_complete()) {
                     if (cs.in_buf.size() == cs.in_consumed) conns.set_header_timer(cs, 0);
                     if (cs.tls->negotiated_alpn() == "http/1.1" && cs.protocol == ConnProtocol::Probing) {
@@ -3532,7 +3557,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     h2.consumed = 0;
                 }
                 bool wb = false;
-                const auto n = sys::recv_nonblocking(cs.fd, rbuf, wb);
+                const auto n = sys::recv_nonblocking(cs.fd, {tls_scratch.get(), TcpTls::kBurstWireBytes}, wb);
                 if (n < 0) return wb ? 0 : -1;
                 if (n == 0) {
                     if (wb) return 0;
@@ -3541,14 +3566,14 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 }
                 conns.touch_activity(cs, now_ns);
                 if (!cs.tls->feed_encrypted_into(
-                        std::span<const std::uint8_t>(rbuf.data(), static_cast<std::size_t>(n)),
+                        std::span<const std::uint8_t>(tls_scratch.get(), static_cast<std::size_t>(n)),
                         h2.input.data(), h2.input_end, H2ConnState::InputCap,
                         cs.in_buf, cs.tls_tx_buf)) {
                     (void)flush_tls_tx(cs, now_ns);
                     return -1;
                 }
                 if (cs.tls->peer_closed()) cs.tls_peer_eof = true;
-                if (flush_tls_tx(cs, now_ns) < 0) return -1;
+                if (cs.tls_tx_sent < cs.tls_tx_buf.size() && flush_tls_tx(cs, now_ns) < 0) return -1;
                 return 1;
             };
 
@@ -3585,138 +3610,31 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     }
                     return last;
                 }
-                const int pre = flush_tls_tx(cs, now_ns);
-                if (pre < 0) return http2::WriteResult::Failed;
-                if (pre == 0) return http2::WriteResult::Blocked;
-                http2::WriteResult last = http2::WriteResult::Empty;
+                if (cs.tls_tx_sent < cs.tls_tx_buf.size()) {
+                    const int pre = flush_tls_tx(cs, now_ns);
+                    if (pre < 0) return http2::WriteResult::Failed;
+                    if (pre == 0) return http2::WriteResult::Blocked;
+                }
                 auto writer = [&](std::span<const sys::IoSpan> spans, bool& wb) -> std::ptrdiff_t {
                     wb = false;
-                    if (cs.tls_tx_buf.size() - cs.tls_tx_sent >= 65536) {
-                        const int fl = flush_tls_tx(cs, now_ns);
-                        if (fl < 0) return -1;
-                        if (fl == 0) { wb = true; return -1; }
-                    }
-                    // Coalesce multiple HTTP/2 frame spans (HEADERS hdr + HPACK + DATA hdr + body)
-                    // into minimal <=16 KiB PQ-TLS 1.3 records with zero intermediate heap allocations!
-                    std::array<std::span<const std::uint8_t>, 64> iov_parts{};
-                    std::size_t iov_cnt = 0;
+                    std::array<std::span<const std::uint8_t>, TcpTls::kBurstMaxParts> parts;
+                    std::size_t count = 0;
                     std::size_t accepted = 0;
-                    const std::size_t cur_pending = cs.tls_tx_buf.size() - cs.tls_tx_sent;
-                    const std::size_t budget = (cur_pending < 65536) ? (65536 - cur_pending) : 0;
                     for (const auto& sp : spans) {
-                        if (sp.size == 0) continue;
-                        if (iov_cnt >= iov_parts.size()) break;
-                        const std::size_t take = (accepted == 0) ? sp.size : std::min(sp.size, budget - accepted);
-                        if (take == 0) break;
-                        iov_parts[iov_cnt++] = std::span<const std::uint8_t>(sp.data, take);
+                        if (!sp.size) continue;
+                        const auto take = std::min(sp.size, TcpTls::kBurstPlaintext - accepted);
+                        parts[count++] = {sp.data, take};
                         accepted += take;
-                        if (accepted >= budget) break;
+                        if (accepted == TcpTls::kBurstPlaintext || count == parts.size()) break;
                     }
-                    if (iov_cnt == 0) return 0;
-                    // Zero-allocation multi-record PQ-TLS 1.3 encrypt (up to 4 x 16 KiB = 64 KiB) + single writev!
-                    if (cs.tls_tx_buf.empty() && accepted <= kTlsBurstMaxRecs * 16384) [[likely]] {
-                        std::array<sys::IoSpan, kTlsBurstMaxRecs> tx_iov{};
-                        std::size_t rec_cnt = 0;
-                        std::size_t p_idx = 0;
-                        std::size_t p_off = 0;
-                        bool encrypt_ok = true;
-                        while (p_idx < iov_cnt && rec_cnt < kTlsBurstMaxRecs) {
-                            std::array<std::span<const std::uint8_t>, 64> rec_parts{};
-                            std::size_t rp_cnt = 0;
-                            std::size_t rem_rec = 16384;
-                            while (p_idx < iov_cnt && rem_rec > 0 && rp_cnt < rec_parts.size()) {
-                                const auto& cur = iov_parts[p_idx];
-                                const std::size_t avail = cur.size() - p_off;
-                                const std::size_t chunk = std::min(avail, rem_rec);
-                                rec_parts[rp_cnt++] = cur.subspan(p_off, chunk);
-                                p_off += chunk;
-                                rem_rec -= chunk;
-                                if (p_off == cur.size()) {
-                                    ++p_idx;
-                                    p_off = 0;
-                                }
-                            }
-                            std::uint8_t* dst_rec = tls_burst_buf.get() + rec_cnt * kTlsBurstRecStride;
-                            const std::size_t rec_len = cs.tls->encrypt_app_data_into(
-                                std::span<const std::span<const std::uint8_t>>(rec_parts.data(), rp_cnt),
-                                dst_rec, kTlsBurstRecStride);
-                            if (rec_len == 0) [[unlikely]] { encrypt_ok = false; break; }
-                            tx_iov[rec_cnt++] = sys::IoSpan{dst_rec, rec_len};
-                        }
-                        if (encrypt_ok && p_idx == iov_cnt && rec_cnt > 0) [[likely]] {
-                            std::size_t cur_iov = 0;
-                            std::size_t cur_off = 0;
-                            while (cur_iov < rec_cnt) {
-                                bool swb = false;
-                                std::ptrdiff_t written = 0;
-                                if (rec_cnt - cur_iov == 1) {
-                                    written = sys::send_nonblocking(
-                                        cs.fd,
-                                        std::span<const std::uint8_t>(tx_iov[cur_iov].data + cur_off,
-                                                                      tx_iov[cur_iov].size - cur_off),
-                                        swb);
-                                } else {
-                                    std::array<sys::IoSpan, kTlsBurstMaxRecs> rem_iov{};
-                                    std::size_t rcnt = 0;
-                                    rem_iov[rcnt++] = sys::IoSpan{
-                                        tx_iov[cur_iov].data + cur_off, tx_iov[cur_iov].size - cur_off};
-                                    for (std::size_t k = cur_iov + 1; k < rec_cnt; ++k) rem_iov[rcnt++] = tx_iov[k];
-                                    written = sys::writev_nonblocking(
-                                        cs.fd, std::span<const sys::IoSpan>(rem_iov.data(), rcnt), swb);
-                                }
-                                if (written > 0) [[likely]] {
-                                    conns.touch_activity(cs, now_ns);
-                                    std::size_t adv = static_cast<std::size_t>(written);
-                                    while (cur_iov < rec_cnt && adv > 0) {
-                                        const std::size_t rem_span = tx_iov[cur_iov].size - cur_off;
-                                        if (adv < rem_span) {
-                                            cur_off += adv;
-                                            adv = 0;
-                                        } else {
-                                            adv -= rem_span;
-                                            ++cur_iov;
-                                            cur_off = 0;
-                                        }
-                                    }
-                                } else if (swb) {
-                                    std::size_t tail_bytes = 0;
-                                    for (std::size_t k = cur_iov; k < rec_cnt; ++k) {
-                                        tail_bytes += tx_iov[k].size - (k == cur_iov ? cur_off : 0);
-                                    }
-                                    cs.tls_tx_buf.reserve(tail_bytes);
-                                    for (std::size_t k = cur_iov; k < rec_cnt; ++k) {
-                                        const std::size_t off = (k == cur_iov) ? cur_off : 0;
-                                        cs.tls_tx_buf.insert(cs.tls_tx_buf.end(),
-                                                             tx_iov[k].data + off,
-                                                             tx_iov[k].data + tx_iov[k].size);
-                                    }
-                                    cs.tls_tx_sent = 0;
-                                    break;
-                                } else {
-                                    return -1;
-                                }
-                            }
-                            return static_cast<std::ptrdiff_t>(accepted);
-                        }
-                    }
-                    cs.tls->encrypt_app_data_iov(
-                        std::span<const std::span<const std::uint8_t>>(iov_parts.data(), iov_cnt),
-                        cs.tls_tx_buf);
-                    const int fl = flush_tls_tx(cs, now_ns);
-                    if (fl < 0) return -1;
+                    if (send_tls_burst(cs, std::span(parts).first(count), now_ns) < 0) return -1;
                     return static_cast<std::ptrdiff_t>(accepted);
                 };
+                auto last = http2::WriteResult::Empty;
                 for (unsigned i = 0; i < 32 && !h2.output.empty(); ++i) {
                     last = h2.output.flush_wide(http2::OutputQueue::WriteRef(writer));
-                    if (last == http2::WriteResult::Failed) return last;
-                    if (last == http2::WriteResult::Progress) conns.touch_activity(cs, now_ns);
-                    else break;
-                    if (cs.tls_tx_sent < cs.tls_tx_buf.size()) break;
-                }
-                if (cs.tls_tx_sent < cs.tls_tx_buf.size()) {
-                    const int post = flush_tls_tx(cs, now_ns);
-                    if (post < 0) return http2::WriteResult::Failed;
-                    if (post == 0) return http2::WriteResult::Blocked;
+                    if (last != http2::WriteResult::Progress) break;
+                    if (cs.tls_tx_sent < cs.tls_tx_buf.size()) return http2::WriteResult::Blocked;
                 }
                 return last;
             };
@@ -3736,7 +3654,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                            (r.sendfile_fd < 0 && cs.body_sent < body_span.size())) {
                         std::array<std::span<const std::uint8_t>, 2> parts{};
                         std::size_t pcnt = 0;
-                        std::size_t rem_budget = 65536;
+                        std::size_t rem_budget = TcpTls::kBurstPlaintext;
                         if (cs.hdr_sent < cs.resp_header_bytes.size()) {
                             const std::size_t take = std::min<std::size_t>(
                                 cs.resp_header_bytes.size() - cs.hdr_sent, rem_budget);
@@ -3751,12 +3669,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             parts[pcnt++] = body_span.subspan(cs.body_sent, take);
                             cs.body_sent += take;
                         }
-                        if (pcnt > 0) {
-                            cs.tls->encrypt_app_data_iov(
-                                std::span<const std::span<const std::uint8_t>>(parts.data(), pcnt),
-                                cs.tls_tx_buf);
-                        }
-                        const int fl = flush_tls_tx(cs, now_ns);
+                        const int fl = send_tls_burst(cs, std::span(parts).first(pcnt), now_ns);
                         if (fl < 0) return false;
                         if (fl == 0) { set_interest(cs, false, true); return true; }
                     }
@@ -3999,61 +3912,12 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     };
                     const std::size_t pcnt = body_span.empty() ? 1u : 2u;
 
-                    // Zero-allocation stack PQ-TLS 1.3 shortest path (coalesces header + body <=16 KiB into 1 single record + 1 send()!).
-                    if (cs.tls_tx_buf.empty() && total_plain <= 16384) [[likely]] {
-                        alignas(64) std::uint8_t tls_rec[16448];
-                        const std::size_t rec_len = cs.tls->encrypt_app_data_into(
-                            std::span<const std::span<const std::uint8_t>>(parts.data(), pcnt),
-                            tls_rec, sizeof(tls_rec));
-                        if (rec_len > 0) [[likely]] {
-                            if (used_heap_hdr) {
-                                if (cs.resp_header_bytes.capacity() > 8192) std::string{}.swap(cs.resp_header_bytes);
-                                else cs.resp_header_bytes.clear();
-                            }
-                            std::size_t sent_total = 0;
-                            while (sent_total < rec_len) {
-                                bool wb = false;
-                                const auto written = sys::send_nonblocking(
-                                    cs.fd,
-                                    std::span<const std::uint8_t>(tls_rec + sent_total, rec_len - sent_total),
-                                    wb);
-                                if (written > 0) [[likely]] {
-                                    conns.touch_activity(cs, now_ns);
-                                    sent_total += static_cast<std::size_t>(written);
-                                } else if (wb) {
-                                    cs.tls_tx_buf.assign(tls_rec + sent_total, tls_rec + rec_len);
-                                    cs.tls_tx_sent = 0;
-                                    cs.resp_header_bytes.clear();
-                                    cs.hdr_sent = 0;
-                                    cs.body_sent = 0;
-                                    cs.active_resp = Response{};
-                                    cs.has_active_resp = true;
-                                    set_interest(cs, false, true);
-                                    return true;
-                                } else {
-                                    return false;
-                                }
-                            }
-                            if (!cs.keep_alive) {
-                                cs.tls->append_close_notify(cs.tls_tx_buf);
-                                (void)flush_tls_tx(cs, now_ns);
-                                return false;
-                            }
-                            set_interest(cs, true, false);
-                            return true;
-                        }
-                    }
-
-                    // Coalesced <=64 KiB PQ-TLS 1.3 fast path (0 resp_header_bytes copy, 0 rcu_pin upgrade!).
-                    if (total_plain <= 65536 && (cs.tls_tx_buf.size() - cs.tls_tx_sent) <= 16384) {
-                        cs.tls->encrypt_app_data_iov(
-                            std::span<const std::span<const std::uint8_t>>(parts.data(), pcnt),
-                            cs.tls_tx_buf);
+                    if (total_plain <= TcpTls::kBurstPlaintext && cs.tls_tx_buf.empty()) [[likely]] {
+                        const int fl = send_tls_burst(cs, std::span(parts).first(pcnt), now_ns);
                         if (used_heap_hdr) {
                             if (cs.resp_header_bytes.capacity() > 8192) std::string{}.swap(cs.resp_header_bytes);
                             else cs.resp_header_bytes.clear();
                         }
-                        const int fl = flush_tls_tx(cs, now_ns);
                         if (fl < 0) return false;
                         if (fl == 0) {
                             cs.resp_header_bytes.clear();
@@ -4073,7 +3937,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         return true;
                     }
 
-                    // >64 KiB response over TLS: stream progressively via try_flush_http.
+                    // Preserve ordering behind pending ciphertext and stream large responses progressively.
                     if (!used_heap_hdr) cs.resp_header_bytes.assign(hdr_ptr, hdr_len);
                     resp.materialize_lifetime_guard();
                     cs.active_resp = std::move(resp);
@@ -4475,13 +4339,12 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 };
                 if (cs.tls) {
                     drain_tls_into_h2();
-                    for (unsigned rpass = 0; rpass < 4 && readable && !h2.closing && !h2.read_eof &&
-                                             !cs.tls_peer_eof && h2.output.can_accept() &&
-                                             (cs.in_buf.size() - cs.in_consumed) < H2ConnState::InputCap &&
-                                             (h2.input_end - h2.consumed) < H2ConnState::InputCap; ++rpass) {
-                        const int rc = pump_tls_rx_h2(cs, now_ns);
-                        if (rc < 0) return false;
-                        if (rc == 0) break;
+                    // Level-triggered readiness will re-arm a busy socket. Read at most one
+                    // four-record burst per turn, without probing EAGAIN after a short read.
+                    if (readable && !h2.closing && !h2.read_eof && !cs.tls_peer_eof &&
+                        h2.output.can_accept() && cs.in_buf.empty() &&
+                        h2.input_end - h2.consumed < H2ConnState::InputCap) {
+                        if (pump_tls_rx_h2(cs, now_ns) < 0) return false;
                     }
                     drain_tls_into_h2();
                 } else {

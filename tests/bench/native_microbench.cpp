@@ -14,12 +14,131 @@ import fsus.redis;
 import fsus.aeds;
 import fsus.contracts;
 import fsus.http;
+import fsus.sys;
+import fsus.tls;
+import fsus.http2.frames;
+import fsus.http2.hpack;
 import fsus.markdown;
 import fsus.test.http;
 
 using namespace fsus;
 
 namespace {
+
+// No DNS, process startup, certificate generation, or handshakes in the timed region.
+// Measure a single outstanding request, including client crypto and response validation.
+void run_transport_benchmarks() {
+    const std::array<std::string_view, 1> names{"localhost"};
+    auto identity = std::make_shared<crypto::TlsIdentity>(
+        tls::generate_self_signed_mldsa65_identity("localhost", names, {}));
+    http::Router router;
+    const auto body = std::make_shared<std::vector<std::uint8_t>>(48 * 1024);
+    for (std::size_t i = 0; i < body->size(); ++i) (*body)[i] = static_cast<std::uint8_t>(i * 59 + i / 431);
+    router.add(http::Method::Get, "/blob/{size:int}", [body](const http::Request& request) {
+        const auto size = request.route_i32("size").value_or(0);
+        if (size != 1536 && size != 48 * 1024) return http::Response::text("Bad size", 400);
+        return http::Response::aeds_shared(body, std::span(*body).first(size));
+    }, {.rate_policy = http::RatePolicy::Query, .nonblocking_fast_path = true});
+    http::RequestPipelineConfig cfg;
+    cfg.enable_http2 = true;
+    cfg.enable_tcp_tls = true;
+    cfg.tls_pq_only = true;
+    cfg.tls_identity = identity;
+    cfg.query_rate_per_sec = 1'000'000;
+    http::HttpServer server(router, std::move(cfg));
+    server.bind_and_start("127.0.0.1", 0, 1);
+    for (const bool h2 : {false, true}) {
+        const std::string protocol = h2 ? "h2" : "http/1.1";
+        test::LoopbackTlsClient client(server.bound_port(), identity->cert_chain_der.front(), protocol);
+        http2::hpack::Decoder decoder;
+        std::vector<http2::hpack::Header> headers;
+        std::uint32_t stream = 1;
+        if (h2) {
+            std::vector<std::uint8_t> preface(http2::ClientPreface.begin(), http2::ClientPreface.end());
+            // Empty SETTINGS and enough connection credit for both runs. Each stream uses < 65535 bytes.
+            preface.insert(preface.end(), {0,0,0,4,0,0,0,0,0, 0,0,4,8,0,0,0,0,0, 0x20,0,0,0});
+            client.send(preface);
+        }
+        for (const std::size_t bytes : {1536, 48 * 1024}) {
+            const auto path = std::format("/blob/{}", bytes);
+            const auto expected = std::span<const std::uint8_t>(*body).first(bytes);
+            const auto get = std::format("GET {} HTTP/1.1\r\nHost: localhost\r\n\r\n", path);
+            std::vector<std::uint8_t> req(get.begin(), get.end());
+            if (h2) {
+                req.resize(http2::FrameHeaderSize);
+                // Indexed GET and https, literal :authority and :path with static names.
+                req.insert(req.end(), {0x82, 0x87, 1, 9, 'l','o','c','a','l','h','o','s','t', 4,
+                                       static_cast<std::uint8_t>(path.size())});
+                req.insert(req.end(), path.begin(), path.end());
+            }
+            const auto get_one = [&] {
+                client.plain.clear();
+                if (h2 && !http2::write_frame_header(std::span(req).first<9>(), req.size() - 9, 1, 5, stream))
+                    throw std::runtime_error("Invalid benchmark stream");
+                client.send(req);
+                if (!h2) {
+                    for (;;) {
+                        client.receive();
+                        const std::string_view response(reinterpret_cast<const char*>(client.plain.data()), client.plain.size());
+                        const auto sep = response.find("\r\n\r\n");
+                        if (sep == response.npos || response.size() < sep + 4 + bytes) continue;
+                        if (!response.starts_with("HTTP/1.1 200 ") || !std::ranges::equal(
+                            std::span(client.plain).subspan(sep + 4), expected)) throw std::runtime_error("Bad HTTP/1.1 response");
+                        return;
+                    }
+                }
+                bool ok = false;
+                std::size_t cursor = 0, received = 0;
+                for (;;) {
+                    http2::FrameView frame;
+                    const auto state = http2::read_frame(std::span(client.plain).subspan(cursor),
+                                                         http2::DefaultMaxFramePayload, frame);
+                    if (state == http2::FrameState::Incomplete) {
+                        client.receive();
+                        continue;
+                    }
+                    if (state != http2::FrameState::Ready) throw std::runtime_error("Bad HTTP/2 frame");
+                    cursor += frame.wire_size();
+                    if (frame.type == 4) {
+                        if (!(frame.flags & 1)) client.send(std::array<std::uint8_t, 9>{0,0,0,4,1,0,0,0,0});
+                        continue;
+                    }
+                    if (frame.type == 8) continue;
+                    if (frame.stream_id != stream) throw std::runtime_error("Wrong HTTP/2 stream");
+                    if (frame.type == 1) {
+                        ok = decoder.decode(frame.payload, headers) == http2::hpack::DecodeStatus::Ok &&
+                             !headers.empty() && headers[0].name == ":status" && headers[0].value == "200";
+                        if (!ok || (frame.flags & 1)) throw std::runtime_error("Bad HTTP/2 status");
+                        continue;
+                    }
+                    if (!ok || frame.type != 0 || frame.payload.size() > bytes - received ||
+                        !std::ranges::equal(frame.payload, expected.subspan(received, frame.payload.size())))
+                        throw std::runtime_error("Bad HTTP/2 DATA");
+                    received += frame.payload.size();
+                    if (frame.flags & 1) {
+                        if (received != bytes || cursor != client.plain.size()) throw std::runtime_error("Bad HTTP/2 length");
+                        stream += 2;
+                        return;
+                    }
+                }
+            };
+            for (int i = 0; i < 128; ++i) get_one();
+            std::vector<std::int64_t> samples(4096);
+            const auto start = monotonic_ns();
+            for (auto& sample : samples) {
+                const auto issue = monotonic_ns();
+                get_one();
+                sample = monotonic_ns() - issue;
+            }
+            const auto elapsed = monotonic_ns() - start;
+            std::ranges::sort(samples);
+            std::cout << std::format("TLS {} {} B n={} {:.0f} req/s p50={:.2f} us p99={:.2f} us\n",
+                protocol, bytes, samples.size(), 1e9 * samples.size() / elapsed,
+                samples[samples.size() / 2] / 1e3, samples[samples.size() * 99 / 100] / 1e3);
+        }
+    }
+    server.stop();
+}
 
 void run_markdown_microbenchmarks() {
     std::string prose;
@@ -629,6 +748,10 @@ void run_search_worker_compare() {
 int main(int argc, char** argv) {
     bool compare_search = false;
     for (int i = 1; i < argc; ++i) {
+        if (std::string_view(argv[i]) == "--transport") {
+            run_transport_benchmarks();
+            return 0;
+        }
         if (std::string_view(argv[i]) == "--search-compare") compare_search = true;
     }
     run_microbenchmarks();
