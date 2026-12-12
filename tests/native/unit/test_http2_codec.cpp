@@ -1128,6 +1128,17 @@ void test_http2_file_prefetch() {
     check(pump() == 0 && out.size() == 1 && out.back().type == 3 && out.back().id == 15 &&
           out.back().payload == std::vector<std::uint8_t>{0, 0, 0, 8} && !conn.active(),
           "Revocation discards the rest of a large buffered burst window");
+
+    valid = true;
+    check(conn.accept({get_req, 17, 1, 5}, sink, disp) && pump() == 0 && pending &&
+          pending->result->length > frame_bytes, "Prepare a multi-frame read before a concurrent file truncation");
+    auto short_read = pending->result;
+    finish_read();
+    --short_read->received;
+    out.clear();
+    check(pump() == 0 && out.size() == 1 && out.back().type == 3 && out.back().id == 17 &&
+          out.back().payload == std::vector<std::uint8_t>{0, 0, 0, 2} && !conn.active(),
+          "A short read resets the stream without releasing a partial DATA window");
 }
 
 void test_http2_adaptive_transport() {

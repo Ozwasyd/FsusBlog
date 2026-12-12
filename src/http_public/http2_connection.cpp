@@ -1146,7 +1146,7 @@ std::optional<std::size_t> Connection::pump(SinkRef sink, std::int64_t now_ns, s
                 continue;
             }
             const auto limit = file.read ? std::min({available, cap, file.read->length - file.read_sent}) : 0;
-            if (limit == 0 || limit > file.read->received - file.read_sent) {
+            if (limit == 0 || file.read->received != file.read->length) {
                 if (!stream_error(sink, stream_ids_[slot], Internal)) {
                     cursor_ = static_cast<unsigned>((slot + 1) % StreamCap);
                     if constexpr (local_credit) send_credit_ = credit;

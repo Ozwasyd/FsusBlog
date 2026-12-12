@@ -77,12 +77,7 @@ public:
     using DispatchRef = FunctionRef<std::optional<http::Response>(std::uint64_t, http::Request&)>;
     using OnStreamReset = std::function<void(std::uint64_t)>;
     using OnStreamResetRef = FunctionRef<void(std::uint64_t)>;
-    struct FileRead {
-        std::stop_source cancel;
-        std::unique_ptr<std::uint8_t[]> bytes;
-        std::size_t length = 0;
-        std::size_t received = 0;
-    };
+    using FileRead = http::FileRead;
     using FileReader = std::function<std::shared_ptr<FileRead>(
         std::uint64_t, const std::shared_ptr<const sys::FileFd>&, std::uint64_t, std::size_t)>;
     using FileReaderRef = FunctionRef<std::shared_ptr<FileRead>(

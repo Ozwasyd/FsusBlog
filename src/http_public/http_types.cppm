@@ -179,6 +179,15 @@ enum class H2RequestStatus : std::uint8_t { Ok, Malformed, Unsupported, BodyTooL
 
 enum class WorkerLane : std::uint8_t { None, General, ColdArticle, BulkExport };
 
+// One bounded pread window. Only the owning reactor may consume bytes, after
+// the worker publishes completion. A cancelled read can finish without a socket.
+struct FileRead {
+    std::stop_source cancel;
+    std::unique_ptr<std::uint8_t[]> bytes;
+    std::size_t length = 0;
+    std::size_t received = 0;
+};
+
 class Response {
 public:
     Response() noexcept = default;

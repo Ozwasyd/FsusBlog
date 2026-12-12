@@ -127,13 +127,18 @@ public:
     }
 
     void receive() {
+        require(receive_some(), "TLS client expected more wire bytes");
+    }
+
+    bool receive_some() {
         const auto count = socket_.read_some(rx_);
-        require(count > 0, "TLS client expected more wire bytes");
+        if (count == 0) return false;
         tx_.clear();
         if (!client_.feed_encrypted(std::span(rx_).first(count), plain, tx_)) {
             throw std::runtime_error("TLS loopback receive failed: " + client_.error());
         }
         if (!tx_.empty()) socket_.write_all(tx_);
+        return true;
     }
 
     std::vector<std::uint8_t> plain;

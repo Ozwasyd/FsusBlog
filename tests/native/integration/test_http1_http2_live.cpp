@@ -1,6 +1,7 @@
 import std;
 import fsus.types;
 import fsus.sys;
+import fsus.tls;
 import fsus.crypto;
 import fsus.zip;
 import fsus.markdown;
@@ -27,6 +28,70 @@ using fsus::test::read_loopback_response;
 using fsus::test::http_loopback_request;
 
 namespace {
+
+void test_http1_tls_file_pipeline() {
+    const std::array<std::string_view, 1> names{"localhost"};
+    auto id = std::make_shared<crypto::TlsIdentity>(
+        tls::generate_self_signed_mldsa65_identity("localhost", names, {}));
+    std::string payload(192 * 1024 + 53, '\0');
+    for (std::size_t i = 0; i < payload.size(); ++i) payload[i] = static_cast<char>(i * 13 + i / 439);
+    std::atomic<unsigned> permits{0};
+    http::Router router;
+    router.add(http::Method::Get, "/file/{mode}", [&](const http::Request& req) {
+        auto fd = sys::FileFd::create_unlinked_temp();
+        fd.write_all(as_bytes("skip"));
+        fd.write_all(as_bytes(payload));
+        http::Response r;
+        r.sendfile_offset = 4;
+        r.sendfile_length = payload.size();
+        r.sendfile_burst_bytes = 80 * 1024 + 23;
+        r.sendfile_pace_bytes_per_sec = 8 * 1024 * 1024;
+        if (req.route_param("mode") == "revoke") {
+            // The first read is authorized, then the snapshot is revoked before encryption.
+            r.sendfile_still_valid = [&] { return permits.fetch_add(1) == 0; };
+        } else if (req.route_param("mode") == "short") {
+            r.sendfile_offset = payload.size();
+        } else if (req.route_param("mode") == "overflow") {
+            r.sendfile_offset = std::numeric_limits<std::uint64_t>::max();
+        }
+        r.sendfile_fd = fd.release();
+        return r;
+    });
+    router.add(http::Method::Get, "/next", [](const http::Request&) {
+        return http::Response::text("after-file");
+    }, {.nonblocking_fast_path = true});
+    http::RequestPipelineConfig cfg;
+    cfg.enable_http2 = false;
+    cfg.enable_http3 = false;
+    cfg.enable_tcp_tls = true;
+    cfg.tls_pq_only = true;
+    cfg.tls_identity = id;
+    http::HttpServer server(router, std::move(cfg));
+    server.bind_and_start("127.0.0.1", 0, 1);
+
+    const auto exchange = [&](std::string_view target) {
+        test::LoopbackTlsClient client(server.bound_port(), id->cert_chain_der.front(), "http/1.1");
+        client.send(as_bytes(std::format(
+            "GET /file/{} HTTP/1.1\r\nHost: localhost\r\n\r\n"
+            "GET /next HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", target)));
+        while (client.receive_some()) {
+            require(client.plain.size() <= payload.size() + 8192, "Bounded TLS file response");
+        }
+        return std::string(client.plain.begin(), client.plain.end());
+    };
+    require(exchange("revoke").empty() && permits == 2, "Revoked pending TLS read releases no file or later reply");
+    require(exchange("short").empty(), "Short TLS pread fails closed before response headers");
+    require(exchange("overflow").empty(), "Overflowing file range fails closed without retrying as queue pressure");
+    const auto reply = exchange("ok");
+    const auto sep = reply.find("\r\n\r\n");
+    require(sep != reply.npos && reply.starts_with("HTTP/1.1 200 ") &&
+            reply.substr(0, sep).contains(std::format("Content-Length: {}", payload.size())),
+            "TLS file response retains declared size");
+    const auto body = std::string_view(reply).substr(sep + 4);
+    require(body.starts_with(payload) && body.substr(payload.size()).starts_with("HTTP/1.1 200 ") &&
+            body.ends_with("\r\n\r\nafter-file"), "Paced TLS file preserves offset, bytes and pipelined request order");
+    server.stop();
+}
 
 void test_http1_fragmented_body_pipeline() {
     http::Router router;
@@ -1337,6 +1402,7 @@ void test_phase43_static_dist_cache_and_fallback() {
 
 // Opt-in topology probe, not an absolute latency gate or a production load test.
 
+const fsus::test::Registrar reg_h1_tls_file{"http1", "tls_file_pipeline", fsus::test::Tier::Fast, test_http1_tls_file_pipeline};
 const fsus::test::Registrar reg_h1_frag{"http1", "fragmented_body_pipeline", fsus::test::Tier::Fast, test_http1_fragmented_body_pipeline};
 const fsus::test::Registrar reg_ws_proxy{"http1", "websocket_trusted_loopback_proxy", fsus::test::Tier::Fast, test_websocket_trusted_loopback_proxy};
 const fsus::test::Registrar reg_h2_live{"http2", "integrated_pipeline", fsus::test::Tier::Fast, test_http2_integrated_pipeline};
