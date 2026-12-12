@@ -54,6 +54,7 @@
   - Pre-encoded static FsusBlog security header block matching HTTP/1.1 and HTTP/2 parity.
 - **HTTP/3 Connection Layer (RFC 9114)**:
   - Unidirectional Control, QPACK Encoder, and QPACK Decoder streams; tolerates RFC 9114 GREASE frames and unidirectional stream types.
+  - Request bodies grow at power-of-two boundaries from an initial window of at most 16 KiB. Declared length limits allocation without preallocating the rest of a large upload.
   - Concurrent bidirectional stream multiplexing (capped by `FSUSBLOG_H2_MAX_STREAMS`, default `64`), trailing `HEADERS`, early HTTP `413` body-cap rejection (`24 MiB`), burst+paced revocable `sendfile_fd` streaming (`OutboundDataFrameChunk = 64 KiB`, `StreamSendHighWater = 256 KiB`, `MaxStreamSendBuffer = 8 MiB`, `MaxBufferedResponseBytes = 8 MiB`), async `WorkPool` offload with `RESET_STREAM` cancellation, and graceful `GOAWAY`.
   - A complete small request can take ownership of the QUIC receive buffer when it drains the whole buffer at FIN, the buffer capacity is at most `MaxUdpDatagramBytes`, and the HTTP/3 parser has no allocation yet. The drain ends when QUIC reports FIN or returns a short read.
   - Async file reads can group up to 256 KiB within the first MiB of an unpaced send, bounded by available send space and the 64 KiB file I/O slots shared with HTTP/1.1 over TLS and HTTP/2. DATA frames retain the 64 KiB limit and each frame checks revocation and pacing. A peer cancelling the response cancels its pending file read and releases the window.

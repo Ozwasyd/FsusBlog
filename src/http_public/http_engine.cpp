@@ -2094,6 +2094,15 @@ ParseStep try_parse_http_view(ConnState& cs, const char* base, std::size_t avail
     return ParseStep::Ready;
 }
 
+// Only the next receive window can grow the allocation. In particular, a
+// series of short reads must not reserve and recopy a growing prefix each time.
+void reserve_http_input(ConnState& cs, std::size_t used, std::size_t extra) {
+    const auto head = cs.pending_header_end + 4;
+    const auto limit = cs.pending_message_size - head;
+    const auto need = std::min(limit, std::max<std::size_t>(65536, used - head + extra));
+    if (head + need > cs.in_buf.capacity()) cs.in_buf.reserve(head + body_reserve_target(need, limit));
+}
+
 // Both borrowed recv storage and connection-owned plaintext use the same
 // parser. Only an unconsumed suffix can outlive the current dispatch turn.
 void retain_http_input(ConnState& cs, std::string_view tail, bool borrowed) {
@@ -2111,12 +2120,7 @@ void retain_http_input(ConnState& cs, std::string_view tail, bool borrowed) {
         if (cs.in_consumed) cs.in_buf.erase(0, cs.in_consumed);
     }
     cs.in_consumed = 0;
-    if (cs.pending_message_size) {
-        // Grow with actual body progress, never an untrusted length alone.
-        const auto head = cs.pending_header_end + 4;
-        const auto target = head + std::max<std::size_t>(64 * 1024, (tail.size() - head) * 4);
-        cs.in_buf.reserve(std::min(cs.pending_message_size, target));
-    }
+    if (cs.pending_message_size) reserve_http_input(cs, tail.size(), 1);
     if (borrowed) cs.in_buf.assign(tail);
 }
 
@@ -4937,12 +4941,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                                 if (cs.pending_message_size <= cur_buffered) break;
                                 const std::size_t rem = cs.pending_message_size - cur_buffered;
                                 const std::size_t want = std::min<std::size_t>(rem, 65536);
-                                const std::size_t progressive_cap = cs.in_consumed + std::min<std::size_t>(
-                                    cs.pending_message_size,
-                                    cur_buffered + std::max<std::size_t>(want, cur_buffered * 3));
-                                if (cs.in_buf.capacity() < progressive_cap) {
-                                    cs.in_buf.reserve(progressive_cap);
-                                }
+                                reserve_http_input(cs, cur_buffered, want);
                                 bool wb = false;
                                 const auto nr = recv_http_input(cfd, cs.in_buf, want, wb);
                                 if (nr <= 0) {

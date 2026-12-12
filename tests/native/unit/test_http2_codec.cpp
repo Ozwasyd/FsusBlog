@@ -779,6 +779,41 @@ void test_http2_protocol_hardening() {
               "Malformed PRIORITY frame triggers connection FRAME_SIZE_ERROR");
     }
 
+    {
+        constexpr auto cap = http::kMaxHttpBodyBytes;
+        std::size_t previous = 0;
+        unsigned changes = 0;
+        for (std::size_t n = 1; n < cap; n += 257) {
+            const auto target = http::body_reserve_target(n, cap);
+            require(target >= n && target <= std::min(cap, std::max<std::size_t>(16384, 2 * n)),
+                    "Body reservations track received bytes within a factor of two after the initial window");
+            if (target != previous) ++changes;
+            previous = target;
+        }
+        check(changes <= 12 && http::body_reserve_target(262145, cap) == 524288 &&
+              http::body_reserve_target(20000, 21345) == 21345,
+              "Body growth is logarithmic and respects declared and connection limits");
+
+        Connection conn;
+        out.clear();
+        unsigned calls = 0;
+        const auto dispatch = [&](std::uint32_t, http::Request& r) -> std::optional<http::Response> {
+            ++calls;
+            require(r.body.size() == 3 && r.body[0] == 1 && r.body[1] == 2 && r.body[2] == 3,
+                    "A recycled stream has only its own body");
+            return http::Response::text("", 204);
+        };
+        const auto post = from_hex("8386844101780f0d0133").value();
+        const std::array<std::uint8_t, 3> data{1,2,3};
+        require(conn.begin(sink) && conn.accept({{}, 0, 4, 0}, sink, dispatch) &&
+                conn.accept({post, 1, 1, 4}, sink, dispatch) &&
+                conn.accept({data, 1, 0, 0}, sink, dispatch), "Fill declared request length");
+        check(conn.accept({data, 1, 0, 1}, sink, dispatch) && out.back().type == 3 && last_error_code() == 1 &&
+              calls == 0 && conn.accept({post, 3, 1, 4}, sink, dispatch) &&
+              conn.accept({data, 3, 0, 1}, sink, dispatch) && calls == 1,
+              "Reject excess DATA before appending and restore stream accounting");
+    }
+
     // 3. Oversized Content-Length -> HTTP 413 + RST_STREAM(NO_ERROR)
     {
         Connection conn;

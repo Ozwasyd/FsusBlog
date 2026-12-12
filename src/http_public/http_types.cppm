@@ -13,6 +13,13 @@ inline constexpr std::size_t kMaxHttpHeaderBytes = 32 * 1024;
 inline constexpr std::size_t kMaxHttpBodyBytes = 24 * 1024 * 1024;
 inline constexpr std::size_t BulkExportSendBudgetBytes = 256 * 1024 * 1024;
 
+// Called only after the protocol has checked needed <= limit <= kMaxHttpBodyBytes.
+// Grow at power-of-two boundaries, independent of fragmentation. A declaration
+// can cap a reservation, but cannot request the whole body before data arrives.
+[[nodiscard]] constexpr std::size_t body_reserve_target(std::size_t needed, std::size_t limit) noexcept {
+    return std::min(limit, std::bit_ceil(std::max<std::size_t>(needed, 16 * 1024)));
+}
+
 inline constexpr std::string_view kStaticCspHeader = http2::hpack::StaticCspValue;
 inline constexpr std::string_view kStaticHstsHeader = "max-age=31536000; includeSubDomains";
 

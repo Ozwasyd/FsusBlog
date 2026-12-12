@@ -111,19 +111,6 @@ std::size_t owned_response_cost(const http::Response& response) noexcept {
     return response.shared_body.empty() ? response.owned_body.capacity() : 0;
 }
 
-void reserve_progressive_body(std::vector<std::uint8_t>& body, std::optional<std::size_t> declared, std::size_t needed) {
-    if (needed <= body.capacity()) return;
-    std::size_t target = needed;
-    if (declared && *declared >= needed && *declared <= http::kMaxHttpBodyBytes) {
-        target = std::min<std::size_t>(*declared, std::max<std::size_t>(needed, 256 * 1024));
-        if (needed > 256 * 1024) target = *declared;
-    } else {
-        std::size_t grown = std::max<std::size_t>(body.capacity() * 2, 16 * 1024);
-        target = std::min<std::size_t>(http::kMaxHttpBodyBytes, std::max(needed, grown));
-    }
-    body.reserve(target);
-}
-
 } // namespace
 
 // =============================================================================
@@ -867,7 +854,10 @@ bool ServerConnection::process_peer_bidi_stream(std::uint64_t sid, bool fin, boo
                 if (st.request.body.size() + take > http::kMaxHttpBodyBytes) {
                     return emit_413_and_reject(sid, st.rx_fin);
                 }
-                reserve_progressive_body(st.request.body, st.declared_length, st.request.body.size() + take);
+                const auto need = st.request.body.size() + take;
+                if (need > st.request.body.capacity()) {
+                    st.request.body.reserve(http::body_reserve_target(need, st.declared_length.value_or(http::kMaxHttpBodyBytes)));
+                }
                 st.request.body.insert(st.request.body.end(),
                                        st.rx_buf.begin() + static_cast<std::ptrdiff_t>(st.rx_off),
                                        st.rx_buf.begin() + static_cast<std::ptrdiff_t>(st.rx_off + take));

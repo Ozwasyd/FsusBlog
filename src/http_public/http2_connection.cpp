@@ -1032,22 +1032,17 @@ bool Connection::accept(const FrameView& frame, SinkRef sink, DispatchRef dispat
     }
     if (payload.size() > MaxRequestBodyCap - buffered_) return stream_error(sink, id, Calm);
     if (!payload.empty()) {
-        if (stream.length && *stream.length <= MaxRequestBodyCap) {
-            // Progressive bounded pre-reservation: blocks spoofed huge Content-Length memory
-            // bombs while cutting allocations for real uploads and preventing overshoot.
-            const std::size_t after = stream.received + payload.size();
-            const std::size_t conn_headroom = stream.received + (MaxRequestBodyCap - buffered_);
-            const std::size_t progressive = std::max<std::size_t>(64 * 1024, after * 4);
-            const std::size_t target_cap = std::min({*stream.length, progressive, conn_headroom});
-            if (stream.request.body.capacity() < target_cap) {
-                stream.request.body.reserve(target_cap);
-            }
+        const std::size_t after = stream.received + payload.size();
+        if (stream.length && after > *stream.length) return stream_error(sink, id, Protocol);
+        if (after > stream.request.body.capacity()) {
+            const auto headroom = stream.received + (MaxRequestBodyCap - buffered_);
+            const auto limit = std::min(headroom, stream.length.value_or(MaxRequestBodyCap));
+            stream.request.body.reserve(http::body_reserve_target(after, limit));
         }
         stream.request.body.insert(stream.request.body.end(), payload.begin(), payload.end());
         buffered_ += payload.size();
         stream.received += payload.size();
     }
-    if (stream.length && stream.request.body.size() > *stream.length) return stream_error(sink, id, Protocol);
     if (frame.flags & End) return finish(slot, sink, dispatch);
 
     if (stream.recv_window <= target_stream_window_ / 2 && stream.recv_consumed > 0) {
