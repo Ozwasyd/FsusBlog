@@ -142,6 +142,114 @@ void run_transport_benchmarks() {
     server.stop();
 }
 
+// Measure complete batches. Check the body of every response, including its
+// position in the batch. Never infer response boundaries from TCP/TLS reads.
+void run_http1_benchmarks() {
+    constexpr std::size_t page = 1536, max_depth = 16, max_upload = 2 * 1024 * 1024;
+    const std::array<std::string_view, 1> names{"localhost"};
+    auto identity = std::make_shared<crypto::TlsIdentity>(
+        tls::generate_self_signed_mldsa65_identity("localhost", names, {}));
+    auto data = std::make_shared<std::vector<std::uint8_t>>(max_upload);
+    for (std::size_t i = 0; i < data->size(); ++i) (*data)[i] = static_cast<std::uint8_t>(i * 59 + i / 431);
+    http::Router router;
+    router.add(http::Method::Get, "/page/{id:int}", [data](const http::Request& req) {
+        const auto id = static_cast<std::size_t>(req.route_i32("id").value_or(-1));
+        if (id >= max_depth || !req.on_reactor_thread) return http::Response::text("Invalid page", 400);
+        return http::Response::aeds_shared(data, std::span(*data).subspan(id * page, page));
+    }, {.rate_policy = http::RatePolicy::Query, .nonblocking_fast_path = true});
+    router.add(http::Method::Post, "/upload/{bytes:int}", [data](const http::Request& req) {
+        const auto size = static_cast<std::size_t>(req.route_i32("bytes").value_or(-1));
+        if (size > data->size() || req.on_reactor_thread ||
+            !std::ranges::equal(req.body, std::span(*data).first(size))) return http::Response::text("Bad upload", 400);
+        return http::Response::text("ok");
+    }, {.rate_policy = http::RatePolicy::Query});
+
+    for (const bool encrypted : {false, true}) {
+        http::RequestPipelineConfig cfg;
+        cfg.enable_tcp_tls = encrypted;
+        cfg.tls_pq_only = true;
+        cfg.tls_identity = identity;
+        cfg.work_threads = 2;
+        cfg.query_rate_per_sec = 2'000'000;
+        http::HttpServer server(router, std::move(cfg));
+        server.bind_and_start("127.0.0.1", 0, 1);
+        std::optional<test::LoopbackTlsClient> tls_client;
+        std::optional<sys::BlockingSocket> tcp;
+        if (encrypted) tls_client.emplace(server.bound_port(), identity->cert_chain_der.front(), "http/1.1");
+        else tcp.emplace(sys::BlockingSocket::connect_tcp("127.0.0.1", server.bound_port(), 5000));
+        std::array<std::uint8_t, 64 * 1024> buffer;
+        std::vector<std::uint8_t> received;
+        auto& plain = encrypted ? tls_client->plain : received;
+        plain.reserve(buffer.size());
+        struct Case { std::size_t depth, upload, batches; };
+        for (const auto [depth, upload, batches] :
+             {Case{1, 0, 4096}, Case{max_depth, 0, 2048}, Case{1, 65536, 1024}, Case{1, max_upload, 128}}) {
+            std::string wire;
+            if (upload) {
+                wire = std::format("POST /upload/{} HTTP/1.1\r\nHost: localhost\r\nOrigin: {}://localhost\r\n"
+                                   "Content-Type: application/octet-stream\r\nContent-Length: {}\r\n\r\n",
+                                   upload, encrypted ? "https" : "http", upload);
+                wire.append(reinterpret_cast<const char*>(data->data()), upload);
+            } else {
+                for (std::size_t i = 0; i < depth; ++i)
+                    wire += std::format("GET /page/{} HTTP/1.1\r\nHost: localhost\r\n"
+                        "User-Agent: FsusBlog loopback benchmark\r\nAccept: application/octet-stream\r\n"
+                        "Accept-Encoding: gzip, deflate, br\r\nAccept-Language: en-US,en;q=0.9\r\n"
+                        "Sec-Fetch-Site: same-origin\r\nConnection: keep-alive\r\n\r\n", i);
+            }
+            const auto length = std::format("\r\nContent-Length: {}\r\n", upload ? 2 : page);
+            auto exchange = [&] {
+                plain.clear();
+                if (encrypted) tls_client->send(as_bytes(wire));
+                else tcp->write_all(as_bytes(wire));
+                std::size_t pos = 0;
+                for (std::size_t i = 0; i < depth; ++i) {
+                    const auto expected = upload ? as_bytes("ok") : std::span<const std::uint8_t>(*data).subspan(i * page, page);
+                    for (;;) {
+                        if (pos < plain.size()) {
+                            const std::string_view response(reinterpret_cast<const char*>(plain.data() + pos), plain.size() - pos);
+                            const auto end = response.find("\r\n\r\n");
+                            if (end != response.npos) {
+                                if (!response.starts_with("HTTP/1.1 200 ") || !response.substr(0, end + 2).contains(length))
+                                    throw std::runtime_error("Bad HTTP/1.1 status or length");
+                                if (response.size() >= end + 4 + expected.size()) {
+                                    pos += end + 4;
+                                    if (!std::ranges::equal(std::span(plain).subspan(pos, expected.size()), expected))
+                                        throw std::runtime_error("Bad HTTP/1.1 response order or body");
+                                    pos += expected.size();
+                                    break;
+                                }
+                            }
+                        }
+                        if (plain.size() >= buffer.size()) throw std::runtime_error("Oversize HTTP/1.1 batch");
+                        if (encrypted) tls_client->receive();
+                        else {
+                            const auto n = tcp->read_some(buffer);
+                            if (!n) throw std::runtime_error("Short HTTP/1.1 batch");
+                            plain.insert(plain.end(), buffer.begin(), buffer.begin() + n);
+                        }
+                    }
+                }
+                if (pos != plain.size()) throw std::runtime_error("Unexpected HTTP/1.1 batch suffix");
+            };
+            for (std::size_t i = 0; i < batches / 16; ++i) exchange();
+            std::vector<std::int64_t> samples(batches);
+            const auto start = monotonic_ns();
+            for (auto& sample : samples) {
+                const auto issue = monotonic_ns();
+                exchange();
+                sample = monotonic_ns() - issue;
+            }
+            const auto elapsed = monotonic_ns() - start;
+            std::ranges::sort(samples);
+            std::cout << std::format("H1 {} depth={} upload={} batches={} {:.0f} req/s batch p50={:.2f} us p99={:.2f} us\n",
+                encrypted ? "tls" : "tcp", depth, upload, batches, 1e9 * batches * depth / elapsed,
+                samples[batches / 2] / 1e3, samples[batches * 99 / 100] / 1e3);
+        }
+        server.stop();
+    }
+}
+
 // Keep a latency-sensitive TLS client on the reactor that is also serving
 // full-speed multi-megabyte downloads. Validate every byte on both sockets.
 void run_tls_fairness_benchmarks() {
@@ -1028,6 +1136,10 @@ int main(int argc, char** argv) {
         }
         if (std::string_view(argv[i]) == "--aead") {
             run_aead_benchmarks();
+            return 0;
+        }
+        if (std::string_view(argv[i]) == "--http1") {
+            run_http1_benchmarks();
             return 0;
         }
         if (std::string_view(argv[i]) == "--transport") {
