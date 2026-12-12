@@ -3,6 +3,7 @@ import fsus.types;
 import fsus.sys;
 import fsus.pg;
 import fsus.http;
+import fsus.http.work;
 import fsus.server.context;
 import fsus.test;
 
@@ -11,6 +12,128 @@ using fsus::test::check;
 using fsus::test::require;
 
 namespace {
+
+void test_http_worker_queue() {
+    using namespace std::chrono_literals;
+    using http::work::Pool;
+    static_assert(noexcept(std::declval<Pool&>().enqueue_inline([] {})));
+    std::binary_semaphore running(0), resume(0), completed(0);
+    std::vector<int> results;
+    Pool pool(3);
+    auto block = [&] {
+        running.release();
+        (void)resume.try_acquire_for(5s);
+    };
+    check(!pool.enqueue_inline([] {}), "Reject work before startup");
+    pool.start(1);
+    check(pool.enqueue_inline(block) && running.try_acquire_for(2s), "Worker takes first item");
+    for (int i = 0; i < 3; ++i) {
+        check(pool.enqueue_inline([&, value = std::make_unique<int>(i)] { results.push_back(*value); }),
+              "Queue move-only tasks while the worker is busy");
+    }
+    bool rejected = !pool.enqueue_inline([] {});
+    const auto depth = pool.approx_depth();
+    resume.release();
+    pool.close(true);
+    pool.join();
+    check(rejected && depth == 3 && results == std::vector<int>{0, 1, 2} && pool.approx_depth() == 0,
+          "Non-power-of-two capacity, FIFO order and graceful drain");
+    check(!pool.enqueue_inline([] {}), "Closed worker queue rejects new work");
+
+    pool.start(1);
+    check(pool.enqueue_inline([] { throw std::runtime_error("worker callback"); }), "Queue throwing callback");
+    for (unsigned i = 0; i < 128; ++i) {
+        check(pool.enqueue_inline([&] { completed.release(); }) && completed.try_acquire_for(2s),
+              "One publication wakes a waiting worker after restart and callback failure");
+    }
+    check(pool.enqueue_inline(block) && running.try_acquire_for(2s), "Occupy restarted worker");
+    auto pin = std::make_shared<int>(42);
+    std::weak_ptr<int> life = pin;
+    check(pool.enqueue_inline([&, held = std::move(pin)] { results.push_back(*held); }),
+          "Enqueue work for cancellation");
+    pool.close(false);
+    resume.release();
+    pool.join();
+    check(life.expired() && results.size() == 3, "Dropping queued work releases captures without running it");
+
+    http::work::BulkPool bulk;
+    std::array<std::stop_source, 7> stops;
+    bulk.start(1);
+    check(bulk.enqueue_inline(block, {}) && running.try_acquire_for(2s), "Occupy bulk worker");
+    results.clear();
+    for (int i = 0; i < 6; ++i)
+        check(bulk.enqueue_inline([&, i] { results.push_back(i); }, stops[i].get_token()), "Fill export queue");
+    check(!bulk.enqueue_inline([] {}, {}), "Bulk queue rejects excess work");
+    stops[1].request_stop();
+    stops[4].request_stop();
+    check(!bulk.enqueue_inline([] {}, stops[1].get_token()), "Reject already cancelled export");
+    check(bulk.enqueue_inline([&] { results.push_back(6); }, stops[6].get_token()) &&
+          bulk.enqueue_inline([&] { completed.release(); }, {}), "Reclaim two cancelled entries");
+    stops[3].request_stop();
+    resume.release();
+    check(completed.try_acquire_for(2s), "Finish accepted exports");
+    bulk.close();
+    bulk.join();
+    check(results == std::vector<int>{0, 2, 5, 6}, "Compact the wrapped export ring in order and skip late cancellations");
+}
+
+void test_http_worker_races() {
+    using namespace std::chrono_literals;
+    constexpr std::size_t producers = 8, each = 4096;
+    std::vector<std::atomic<unsigned>> seen(producers * each);
+    std::atomic<bool> timeout{false};
+    http::work::Pool pool(31);
+    pool.start(4);
+    {
+        std::vector<std::jthread> senders;
+        const auto deadline = std::chrono::steady_clock::now() + 10s;
+        for (std::size_t p = 0; p < producers; ++p) {
+            senders.emplace_back([&, p, deadline] {
+                for (std::size_t i = 0; i < each; ++i) {
+                    while (!pool.enqueue_inline([&, id = p * each + i] {
+                        seen[id].fetch_add(1, std::memory_order_relaxed);
+                    })) {
+                        if (std::chrono::steady_clock::now() > deadline) {
+                            timeout.store(true);
+                            return;
+                        }
+                        std::this_thread::yield();
+                    }
+                }
+            });
+        }
+    }
+    pool.close(true);
+    pool.join();
+    check(!timeout.load() && std::ranges::all_of(seen, [](const auto& n) { return n.load() == 1; }),
+          "Every accepted task runs exactly once across wraparound and multiple producers and consumers");
+
+    for (unsigned round = 0; round < 8; ++round) {
+        std::atomic<unsigned> accepted{0}, finished{0};
+        std::latch ready(producers), start(1);
+        std::vector<std::jthread> senders;
+        pool.start(2);
+        for (std::size_t i = 0; i < producers; ++i) {
+            senders.emplace_back([&] {
+                auto send = [&] {
+                    if (pool.enqueue_inline([&] { finished.fetch_add(1); })) accepted.fetch_add(1);
+                };
+                send();
+                ready.count_down();
+                start.wait();
+                for (int n = 0; n < 512; ++n) send();
+            });
+        }
+        ready.wait();
+        start.count_down();
+        std::this_thread::yield();
+        pool.close(true);
+        senders.clear();
+        pool.join();
+        check(accepted.load() >= producers && accepted.load() == finished.load(),
+              "Close fences every producer before the last worker exits");
+    }
+}
 
 void test_instance_lease_deadline_latch() {
     using pg::lease_detail::check_current;
@@ -643,6 +766,8 @@ void test_lock_free_primitives_and_hot_paths() {
     std::cout << "  [PASS] Lock-Free Primitives & Hot Paths (MPSC 400K FIFO, Compact RCU, Striped Traffic, Wait-Free List Cache, Atomic GCRA, PersistentCpuBatchPool, FlatIntMap)\n";
 }
 
+const fsus::test::Registrar reg_http_queue{"concurrency", "http_worker_queue", fsus::test::Tier::Fast, test_http_worker_queue};
+const fsus::test::Registrar reg_http_races{"concurrency", "http_worker_races", fsus::test::Tier::Fast, test_http_worker_races};
 const fsus::test::Registrar reg_lease_latch{"concurrency", "instance_lease_deadline_latch",
                                          fsus::test::Tier::Fast, test_instance_lease_deadline_latch};
 const fsus::test::Registrar reg_reaper{"concurrency", "publication_reaper_lifetimes", fsus::test::Tier::Fast, test_publication_reaper_lifetimes};

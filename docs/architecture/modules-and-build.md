@@ -4,9 +4,9 @@
 > **Audience**: Contributors, maintainers, and release engineers
 > **Authority**: Authoritative build graph and code generators live in `tools/build.py`, `tools/generate_wire.py`, `tools/embed_resources.py`, and `src/**/*.cppm`.
 
-FsusBlogV3 is structured as **38 C++23 Named Modules** (`export module fsus.*`) importing `std` (`libc++` `std.cppm`) plus 11 hand-written ARM64/x86_64 `.S` assembly kernels (`src/core/asm/`) with zero third-party C/C++ compile/link-time libraries. The build script parses module declarations directly, validates acyclicity, precompiles `.cppm` interfaces in topological order, compiles `.cpp` partitions and `.S` kernels in parallel, and links three production binaries plus four test/benchmark binaries with ThinLTO.
+FsusBlogV3 is structured as **39 C++23 Named Modules** (`export module fsus.*`) importing `std` (`libc++` `std.cppm`) plus 11 hand-written ARM64/x86_64 `.S` assembly kernels (`src/core/asm/`) with zero third-party C/C++ compile/link-time libraries. The build script parses module declarations directly, validates acyclicity, precompiles `.cppm` interfaces in topological order, compiles `.cpp` partitions and `.S` kernels in parallel, and links three production binaries plus four test/benchmark binaries with ThinLTO.
 
-## 1. Complete C++23 Named Module DAG (38 Modules)
+## 1. Complete C++23 Named Module DAG (39 Modules)
 
 Every `export module fsus.*` file under `src/` and its exact direct module imports (excluding `std`):
 
@@ -43,6 +43,7 @@ Every `export module fsus.*` file under `src/` and its exact direct module impor
 | `fsus.quic.tls` | `src/http_public/quic_tls.cppm` | `fsus.types`, `fsus.crypto`, `fsus.pqc`, `fsus.quic.wire`, `fsus.quic.crypto` | Native RFC 8446 / RFC 9001 PQ-TLS 1.3 handshake over QUIC CRYPTO frames (`h3` ALPN, `X25519MLKEM768` / `ML-KEM-768`, HRR, ML-DSA-65 / P-256 / Ed25519) |
 | `fsus.contracts` | `src/contracts/contracts.cppm` | `fsus.types`, `fsus.aeds` | Custom POD AEDS codecs (`wire_custom.cpp`), canonical hashing, Merkle roots, and LSM BM25+WAND / FSPK v4 / FSPT v4 `PublicSearchEngine` |
 | `fsus.http.types` | `src/http_public/http_types.cppm` | `fsus.types`, `fsus.crypto`, `fsus.aeds`, `fsus.http2.hpack` | `Request`, `Response`, `Router`, `RatePolicy`, `ShardedGcraLimiter`, `ImmediateConcurrencyLimiter`, `ServerPressureLevel` |
+| `fsus.http.work` | `src/http_public/http_work.cppm` | `fsus.types` | Bounded MPMC dispatch for general, cold and file workers, and a separate cancellation-aware bulk queue |
 | `fsus.http` | `src/http_public/http.cppm` | `fsus.http.types` | `HttpServer`, `RequestPipelineConfig`, multi-reactor TCP/UDP server lifecycle |
 | `fsus.http2.connection` | `src/http_public/http2_connection.cppm` | `fsus.http.types`, `fsus.http2.frames`, `fsus.http2.hpack`, `fsus.http2.ingress`, `fsus.sys` | HTTP/2 stream table (64 streams), flow control, BDP PING RTT probing, pressure-driven `SETTINGS` fencing, DoS guards |
 | `fsus.http2.output` | `src/http_public/http2_output.cppm` | `fsus.http.types`, `fsus.http2.connection`, `fsus.http2.frames`, `fsus.sys` | Bounded HTTP/2 `OutputQueue` (128 frames / 512 KiB wire / 16 MiB owners), inline control frames, `writev` gather batching |
@@ -96,7 +97,7 @@ Two Python 3 zero-dependency generators produce checked-in C++23 modules (automa
 | Flag | Effect |
 | --- | --- |
 | `--clean` | Deletes `build/` before building |
-| `--pcm-only` | Precompiles `std.pcm` and all 38 `fsus.*.pcm` interfaces without linking |
+| `--pcm-only` | Precompiles `std.pcm` and all 39 `fsus.*.pcm` interfaces without linking |
 | `--no-lto` | Disables `-flto=thin` for faster incremental local iteration |
 | `--native` | Enables host-specific `-mcpu=native` / `-march=native` codegen |
 | `--portable` | Selects the architecture baseline used by release archives |

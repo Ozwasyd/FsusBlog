@@ -182,7 +182,14 @@ enum class WorkerLane : std::uint8_t { None, General, ColdArticle, BulkExport };
 // One bounded pread window. Only the owning reactor may consume bytes, after
 // the worker publishes completion. A cancelled read can finish without a socket.
 struct FileRead {
-    std::stop_source cancel;
+    // The reactor only signals cancellation. No callbacks or separate stop state
+    // are needed since the worker already pins the read until completion.
+    struct Cancellation {
+        void request_stop() noexcept { stopped.store(true, std::memory_order_relaxed); }
+        [[nodiscard]] bool stop_requested() const noexcept { return stopped.load(std::memory_order_relaxed); }
+    private:
+        std::atomic<bool> stopped{false};
+    } cancel;
     std::unique_ptr<std::uint8_t[]> bytes;
     std::size_t length = 0;
     std::size_t received = 0;

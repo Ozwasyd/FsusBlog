@@ -16,6 +16,7 @@ import fsus.zip;
 import fsus.aeds;
 import fsus.pg;
 import fsus.http.types;
+import fsus.http.work;
 import fsus.http2.hpack;
 import fsus.http2.frames;
 import fsus.http2.connection;
@@ -27,14 +28,6 @@ import fsus.http3.connection;
 namespace fsus::http {
 
 namespace {
-
-inline void cpu_pause_hint() noexcept {
-#if defined(__aarch64__)
-    asm volatile("isb" ::: "memory");
-#elif defined(__x86_64__) || defined(_M_X64)
-    asm volatile("pause" ::: "memory");
-#endif
-}
 
 template <class Key>
 class FlatCancelMap {
@@ -715,419 +708,6 @@ struct HttpServer::Impl {
         return true;
     }
 
-    struct WorkPool {
-        // Move-only inline-buffered task callable: eliminates per-enqueue heap allocations
-        // for all server worker closures (which exceed std::function's 24-byte SBO), with
-        // automatic heap fallback if a future callable exceeds 256 bytes.
-        template <std::size_t InlineCap = 256>
-        class InlineTaskFn {
-        public:
-            InlineTaskFn() noexcept = default;
-            InlineTaskFn(std::nullptr_t) noexcept {}
-            InlineTaskFn(const InlineTaskFn&) = delete;
-            InlineTaskFn& operator=(const InlineTaskFn&) = delete;
-
-            InlineTaskFn(InlineTaskFn&& other) noexcept {
-                if (other.ops_ != nullptr) {
-                    other.ops_->move_to(&other.storage_, &storage_);
-                    ops_ = other.ops_;
-                    other.ops_ = nullptr;
-                }
-            }
-
-            InlineTaskFn& operator=(InlineTaskFn&& other) noexcept {
-                if (this != &other) {
-                    reset();
-                    if (other.ops_ != nullptr) {
-                        other.ops_->move_to(&other.storage_, &storage_);
-                        ops_ = other.ops_;
-                        other.ops_ = nullptr;
-                    }
-                }
-                return *this;
-            }
-
-            template <class F>
-            static constexpr bool fits_inline() noexcept {
-                using Fn = std::remove_cvref_t<F>;
-                return sizeof(Fn) <= InlineCap &&
-                       alignof(Fn) <= alignof(std::max_align_t) &&
-                       std::is_nothrow_move_constructible_v<Fn>;
-            }
-
-            template <class F>
-                requires (!std::same_as<std::remove_cvref_t<F>, InlineTaskFn> &&
-                          std::invocable<std::remove_cvref_t<F>&>)
-            InlineTaskFn(F&& fn) {
-                using Fn = std::remove_cvref_t<F>;
-                if constexpr (fits_inline<Fn>()) {
-                    std::construct_at(reinterpret_cast<Fn*>(&storage_), std::forward<F>(fn));
-                    ops_ = &kInlineOps<Fn>;
-                } else {
-                    auto* heap = new Fn(std::forward<F>(fn));
-                    std::construct_at(reinterpret_cast<Fn**>(&storage_), heap);
-                    ops_ = &kHeapOps<Fn>;
-                }
-            }
-
-            ~InlineTaskFn() noexcept { reset(); }
-
-            void reset() noexcept {
-                if (ops_ != nullptr) {
-                    ops_->destroy(&storage_);
-                    ops_ = nullptr;
-                }
-            }
-
-            explicit operator bool() const noexcept { return ops_ != nullptr; }
-
-            void operator()() { ops_->invoke(&storage_); }
-
-        private:
-            struct Ops {
-                void (*invoke)(void*);
-                void (*move_to)(void* src, void* dst) noexcept;
-                void (*destroy)(void*) noexcept;
-            };
-
-            template <class Fn>
-            static constexpr Ops kInlineOps{
-                [](void* p) { (*std::launder(static_cast<Fn*>(p)))(); },
-                [](void* src, void* dst) noexcept {
-                    auto* s = std::launder(static_cast<Fn*>(src));
-                    std::construct_at(static_cast<Fn*>(dst), std::move(*s));
-                    std::destroy_at(s);
-                },
-                [](void* p) noexcept { std::destroy_at(std::launder(static_cast<Fn*>(p))); },
-            };
-
-            template <class Fn>
-            static constexpr Ops kHeapOps{
-                [](void* p) { (**std::launder(static_cast<Fn**>(p)))(); },
-                [](void* src, void* dst) noexcept {
-                    auto* s = std::launder(static_cast<Fn**>(src));
-                    std::construct_at(static_cast<Fn**>(dst), *s);
-                    *s = nullptr;
-                },
-                [](void* p) noexcept {
-                    auto* s = std::launder(static_cast<Fn**>(p));
-                    delete *s;
-                    std::destroy_at(s);
-                },
-            };
-
-            alignas(std::max_align_t) std::byte storage_[InlineCap];
-            const Ops* ops_ = nullptr;
-        };
-
-        explicit WorkPool(std::size_t capacity, bool prune_cancelled = false)
-            : capacity(std::max<std::size_t>(1, capacity)),
-              ring_cap(std::max<std::size_t>(2, std::bit_ceil(this->capacity))),
-              ring_mask(ring_cap - 1),
-              prune_cancelled(prune_cancelled) {
-            if (prune_cancelled) {
-                prune_ring.resize(ring_cap);
-            } else {
-                mpmc_ring = std::make_unique<MpmcSlot[]>(ring_cap);
-                for (std::size_t i = 0; i < ring_cap; ++i) {
-                    mpmc_ring[i].seq.store(i, std::memory_order_relaxed);
-                }
-            }
-        }
-
-        struct Task {
-            InlineTaskFn<256> run;
-            std::stop_token cancel;
-        };
-
-        struct alignas(kCacheLine) MpmcSlot {
-            std::atomic<std::size_t> seq{0};
-            Task task;
-        };
-
-        struct alignas(kCacheLine) GateStripe {
-            std::atomic<std::uint64_t> active{0};
-        };
-        static constexpr std::size_t kGateStripes = 64;
-
-        [[nodiscard]] static std::size_t gate_stripe_index() noexcept {
-            static std::atomic<std::size_t> next_stripe{0};
-            thread_local const std::size_t idx =
-                next_stripe.fetch_add(1, std::memory_order_relaxed) & (kGateStripes - 1);
-            return idx;
-        }
-
-        template <class F>
-        bool enqueue_inline(F&& task, std::stop_token cancel = {}) {
-            static_assert(InlineTaskFn<256>::fits_inline<F>(),
-                          "Hot WorkPool task must fit in 256B inline buffer with nothrow move");
-            return enqueue(std::forward<F>(task), std::move(cancel));
-        }
-
-        template <class F>
-        bool enqueue(F&& task, std::stop_token cancel = {}) {
-            if (cancel.stop_requested()) return false;
-            InlineTaskFn<256> fn(std::forward<F>(task));
-            if (prune_cancelled) [[unlikely]] {
-                bool should_notify = false;
-                {
-                    std::lock_guard lock(mu);
-                    if (closed || cancel.stop_requested()) return false;
-                    if (count >= capacity) {
-                        std::size_t write = 0;
-                        for (std::size_t i = 0; i < count; ++i) {
-                            const std::size_t src = (head + i) & ring_mask;
-                            if (prune_ring[src].cancel.stop_requested()) {
-                                prune_ring[src] = Task{};
-                            } else {
-                                const std::size_t dst = (head + write) & ring_mask;
-                                if (dst != src) {
-                                    prune_ring[dst] = std::move(prune_ring[src]);
-                                    prune_ring[src] = Task{};
-                                }
-                                ++write;
-                            }
-                        }
-                        count = write;
-                        if (count == 0) head = 0;
-                    }
-                    if (count >= capacity) return false;
-                    prune_ring[(head + count) & ring_mask] = Task{std::move(fn), std::move(cancel)};
-                    ++count;
-                    queued_approx.store(count, std::memory_order_relaxed);
-                    should_notify = (waiting_threads > 0);
-                }
-                if (should_notify) cv.notify_one();
-                return true;
-            }
-
-            // Lock-free Vyukov bounded MPMC ring enqueue with 64-stripe Dekker gate (zero shared gate CAS!).
-            if (gate_closed.load(std::memory_order_relaxed)) [[unlikely]] return false;
-            auto& gstripe = gate_stripes[gate_stripe_index()].active;
-            gstripe.fetch_add(1, std::memory_order_seq_cst);
-            if (gate_closed.load(std::memory_order_seq_cst)) [[unlikely]] {
-                gstripe.fetch_sub(1, std::memory_order_release);
-                return false;
-            }
-            struct GateGuard {
-                std::atomic<std::uint64_t>& g;
-                ~GateGuard() noexcept { g.fetch_sub(1, std::memory_order_release); }
-            } gg{gstripe};
-
-            if (cancel.stop_requested()) return false;
-            std::size_t pos = enqueue_pos.load(std::memory_order_relaxed);
-            for (;;) {
-                MpmcSlot& sl = mpmc_ring[pos & ring_mask];
-                const std::size_t seq = sl.seq.load(std::memory_order_acquire);
-                const std::ptrdiff_t diff = static_cast<std::ptrdiff_t>(seq) - static_cast<std::ptrdiff_t>(pos);
-                if (diff == 0) {
-                    if (capacity < ring_cap) {
-                        const std::size_t deq = dequeue_pos.load(std::memory_order_relaxed);
-                        if (static_cast<std::ptrdiff_t>(pos - deq) >= static_cast<std::ptrdiff_t>(capacity)) {
-                            return false;
-                        }
-                    }
-                    if (enqueue_pos.compare_exchange_weak(pos, pos + 1, std::memory_order_relaxed)) {
-                        sl.task = Task{std::move(fn), std::move(cancel)};
-                        sl.seq.store(pos + 1, std::memory_order_release);
-                        // seq_cst load pairs with worker's seq_cst increment of waiting_workers (zero lost wakeups).
-                        if (waiting_workers.load(std::memory_order_seq_cst) > 0) {
-                            wake_seq.fetch_add(1, std::memory_order_seq_cst);
-                            wake_seq.notify_one();
-                        }
-                        return true;
-                    }
-                } else if (diff < 0) {
-                    return false;
-                } else {
-                    pos = enqueue_pos.load(std::memory_order_relaxed);
-                }
-            }
-        }
-
-        bool try_dequeue_mpmc(Task& out) noexcept {
-            std::size_t pos = dequeue_pos.load(std::memory_order_relaxed);
-            for (;;) {
-                MpmcSlot& sl = mpmc_ring[pos & ring_mask];
-                const std::size_t seq = sl.seq.load(std::memory_order_acquire);
-                const std::ptrdiff_t diff = static_cast<std::ptrdiff_t>(seq) - static_cast<std::ptrdiff_t>(pos + 1);
-                if (diff == 0) {
-                    if (dequeue_pos.compare_exchange_weak(pos, pos + 1, std::memory_order_relaxed)) {
-                        out = std::move(sl.task);
-                        sl.task = Task{};
-                        sl.seq.store(pos + ring_cap, std::memory_order_release);
-                        return true;
-                    }
-                } else if (diff < 0) {
-                    return false;
-                } else {
-                    pos = dequeue_pos.load(std::memory_order_relaxed);
-                }
-            }
-        }
-
-        void start(std::size_t n) {
-            if (prune_cancelled) {
-                {
-                    std::lock_guard lock(mu);
-                    closed = false;
-                }
-                threads.reserve(n);
-                for (std::size_t i = 0; i < n; ++i) {
-                    threads.emplace_back([this] {
-                        sys::set_thread_worker_priority();
-                        while (true) {
-                            Task task;
-                            {
-                                std::unique_lock lock(mu);
-                                while (!closed && count == 0) {
-                                    ++waiting_threads;
-                                    cv.wait(lock);
-                                    --waiting_threads;
-                                }
-                                if (count == 0) break;
-                                task = std::move(prune_ring[head]);
-                                prune_ring[head] = Task{};
-                                head = (head + 1) & ring_mask;
-                                --count;
-                                if (count == 0) head = 0;
-                                queued_approx.store(count, std::memory_order_relaxed);
-                            }
-                            if (!task.cancel.stop_requested()) try { task.run(); } catch (...) {}
-                        }
-                    });
-                }
-                return;
-            }
-
-            enqueue_pos.store(0, std::memory_order_relaxed);
-            dequeue_pos.store(0, std::memory_order_relaxed);
-            queued_approx.store(0, std::memory_order_relaxed);
-            waiting_workers.store(0, std::memory_order_relaxed);
-            for (std::size_t i = 0; i < ring_cap; ++i) {
-                mpmc_ring[i].task = Task{};
-                mpmc_ring[i].seq.store(i, std::memory_order_relaxed);
-            }
-            drain_flag.store(true, std::memory_order_relaxed);
-            closed_settled.store(false, std::memory_order_relaxed);
-            for (auto& gs : gate_stripes) gs.active.store(0, std::memory_order_relaxed);
-            gate_closed.store(false, std::memory_order_release);
-
-            threads.reserve(n);
-            for (std::size_t i = 0; i < n; ++i) {
-                threads.emplace_back([this] {
-                    sys::set_thread_worker_priority();
-                    while (true) {
-                        Task task;
-                        bool got = try_dequeue_mpmc(task);
-                        if (!got) {
-                            for (unsigned spin = 0; spin < 48; ++spin) {
-                                cpu_pause_hint();
-                                if (try_dequeue_mpmc(task)) {
-                                    got = true;
-                                    break;
-                                }
-                            }
-                        }
-                        if (got) {
-                            if (!task.cancel.stop_requested()) try { task.run(); } catch (...) {}
-                            continue;
-                        }
-
-                        waiting_workers.fetch_add(1, std::memory_order_seq_cst);
-                        const std::uint32_t observed = wake_seq.load(std::memory_order_seq_cst);
-                        if (try_dequeue_mpmc(task)) {
-                            waiting_workers.fetch_sub(1, std::memory_order_relaxed);
-                            if (!task.cancel.stop_requested()) try { task.run(); } catch (...) {}
-                            continue;
-                        }
-                        if (closed_settled.load(std::memory_order_seq_cst)) {
-                            if (!drain_flag.load(std::memory_order_acquire) || !try_dequeue_mpmc(task)) {
-                                waiting_workers.fetch_sub(1, std::memory_order_relaxed);
-                                break;
-                            }
-                            waiting_workers.fetch_sub(1, std::memory_order_relaxed);
-                            if (!task.cancel.stop_requested()) try { task.run(); } catch (...) {}
-                            continue;
-                        }
-                        wake_seq.wait(observed, std::memory_order_acquire);
-                        waiting_workers.fetch_sub(1, std::memory_order_relaxed);
-                    }
-                });
-            }
-        }
-
-        void close(bool drain) noexcept {
-            if (prune_cancelled) {
-                {
-                    std::lock_guard lock(mu);
-                    closed = true;
-                    if (!drain) {
-                        for (std::size_t i = 0; i < count; ++i) {
-                            prune_ring[(head + i) & ring_mask] = Task{};
-                        }
-                        head = 0;
-                        count = 0;
-                        queued_approx.store(0, std::memory_order_relaxed);
-                    }
-                }
-                cv.notify_all();
-                return;
-            }
-
-            drain_flag.store(drain, std::memory_order_release);
-            gate_closed.store(true, std::memory_order_seq_cst);
-            for (auto& gs : gate_stripes) {
-                while (gs.active.load(std::memory_order_acquire) != 0) {
-                    std::this_thread::yield();
-                }
-            }
-            if (!drain) {
-                Task discard;
-                while (try_dequeue_mpmc(discard)) {}
-            }
-            closed_settled.store(true, std::memory_order_seq_cst);
-            wake_seq.fetch_add(1, std::memory_order_seq_cst);
-            wake_seq.notify_all();
-        }
-
-        void join() noexcept { threads.clear(); }
-
-        [[nodiscard]] std::size_t approx_depth() const noexcept {
-            if (prune_cancelled) return queued_approx.load(std::memory_order_relaxed);
-            const std::size_t enq = enqueue_pos.load(std::memory_order_relaxed);
-            const std::size_t deq = dequeue_pos.load(std::memory_order_relaxed);
-            const std::ptrdiff_t diff = static_cast<std::ptrdiff_t>(enq - deq);
-            return diff > 0 ? static_cast<std::size_t>(diff) : 0;
-        }
-
-        const std::size_t capacity;
-        const std::size_t ring_cap;
-        const std::size_t ring_mask;
-        const bool prune_cancelled;
-        alignas(kCacheLine) std::atomic<std::size_t> enqueue_pos{0};
-        alignas(kCacheLine) std::atomic<std::size_t> dequeue_pos{0};
-        alignas(kCacheLine) std::atomic<std::size_t> queued_approx{0};
-        alignas(kCacheLine) std::atomic<bool> gate_closed{true};
-        std::array<GateStripe, kGateStripes> gate_stripes{};
-        alignas(kCacheLine) std::atomic<std::uint32_t> waiting_workers{0};
-        alignas(kCacheLine) std::atomic<std::uint32_t> wake_seq{0};
-        std::atomic<bool> drain_flag{true};
-        std::atomic<bool> closed_settled{true};
-        std::unique_ptr<MpmcSlot[]> mpmc_ring;
-
-        // Pruning fallback state (used solely by low-concurrency bulk_export_work)
-        alignas(kCacheLine) std::mutex mu;
-        std::condition_variable cv;
-        std::vector<Task> prune_ring;
-        std::size_t head = 0;
-        std::size_t count = 0;
-        std::size_t waiting_threads = 0;
-        bool closed = true;
-
-        std::vector<std::jthread> threads;
-    };
-
     struct ResumeGate {
         static constexpr std::uint64_t kClosedBit = 1ULL << 63;
         alignas(kCacheLine) std::atomic<std::uint64_t> state{0};
@@ -1167,9 +747,19 @@ struct HttpServer::Impl {
     ResumeGate resume_gate;
 
     // CPU-heavy cold renders never park threads that are needed by DB/disk work.
-    WorkPool general_work{4096};
-    WorkPool cold_work;
-    WorkPool bulk_export_work{6, true};
+    work::Pool general_work{4096};
+    work::Pool cold_work;
+    work::BulkPool bulk_export_work;
+
+    template<class F>
+    bool post_task(WorkerLane lane, const std::stop_token& cancel, F&& task) {
+        if (lane == WorkerLane::BulkExport) {
+            return bulk_export_work.enqueue_inline(std::forward<F>(task), cancel);
+        }
+        auto& pool = lane == WorkerLane::ColdArticle ? cold_work : general_work;
+        return pool.enqueue_inline(std::forward<F>(task));
+    }
+
     static constexpr std::ptrdiff_t FileReadCap = 128;
     using FileSlots = std::counting_semaphore<FileReadCap>;
     struct ChargedFileRead : FileRead {
@@ -1197,7 +787,7 @@ struct HttpServer::Impl {
         std::ptrdiff_t charged_slots = 0;
     };
     FileSlots file_slots{FileReadCap};
-    WorkPool file_work{FileReadCap};
+    work::Pool file_work{FileReadCap};
 
     template<class Publish>
     std::shared_ptr<FileRead> submit_file_read(
@@ -1206,23 +796,22 @@ struct HttpServer::Impl {
         if (!length) return {};
         auto read = std::make_shared<ChargedFileRead>(file_slots);
         if (!read->admit(length)) return {};
-        auto cancel = read->cancel.get_token();
-        if (!file_work.enqueue_inline([read, file, offset, cancel, publish = std::move(publish)] {
-                if (cancel.stop_requested()) return;
+        if (!file_work.enqueue_inline([read, file, offset, publish = std::move(publish)] {
+                if (read->cancel.stop_requested()) return;
                 constexpr auto max_offset = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
                 if (file && offset <= max_offset && read->length - 1 <= max_offset - offset) {
                     read->bytes.reset(new (std::nothrow) std::uint8_t[read->length]);
                 }
                 // Every protocol rejects a short window before exposing any of its bytes.
                 while (read->bytes && read->received < read->length) {
-                    if (cancel.stop_requested()) return;
+                    if (read->cancel.stop_requested()) return;
                     auto dst = std::span(read->bytes.get(), read->length).subspan(read->received);
                     const auto got = sys::pread_fd(file->native(), dst, offset + read->received);
                     if (got <= 0) break;
                     read->received += static_cast<std::size_t>(got);
                 }
-                if (!cancel.stop_requested()) publish(read);
-            }, cancel)) return {};
+                if (!read->cancel.stop_requested()) publish(read);
+            })) return {};
         return read;
     }
 
@@ -1264,7 +853,7 @@ struct HttpServer::Impl {
         resume_gate.close_and_drain();
         general_work.close(true);
         cold_work.close(false); // Queued reads have no effects; the reactor is closing their sockets.
-        bulk_export_work.close(false);
+        bulk_export_work.close();
         file_work.close(false);
         general_work.join();
         cold_work.join();
@@ -4088,10 +3677,8 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
             auto enqueue_worker_execution = [&](
                 WorkerLane lane, int cfd, std::uint64_t cid, std::uint32_t h2_stream_id, bool ka,
                 bool already_admitted, std::shared_ptr<Request> req_ptr, Router::MatchResult matched,
-                std::stop_token cancel, bool prune_on_cancel) -> bool {
-                auto& pool = lane == WorkerLane::ColdArticle ? impl_->cold_work
-                    : lane == WorkerLane::BulkExport ? impl_->bulk_export_work : impl_->general_work;
-                return pool.enqueue_inline([this, worker_ctxs, wi, cfd, cid, h2_stream_id, ka, already_admitted,
+                std::stop_token cancel) -> bool {
+                return impl_->post_task(lane, cancel, [this, worker_ctxs, wi, cfd, cid, h2_stream_id, ka, already_admitted,
                                      req_ptr, matched = std::move(matched), cancel, lane]() {
                     if (cancel.stop_requested()) return;
                     auto send = [worker_ctxs, wi, cfd, cid, h2_stream_id, ka, req_ptr, cancel](Response resp) {
@@ -4133,30 +3720,26 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             auto post = [impl, held, cancel](std::function<void()> work) -> bool {
                                 auto rg = impl->resume_gate.try_enter();
                                 if (!rg || cancel.stop_requested()) return false;
-                                try {
-                                    return impl->general_work.enqueue_inline([impl, held, cancel, work = std::move(work)] {
-                                        if (!cancel.stop_requested() &&
-                                            !impl->internal_stop.load(std::memory_order_acquire)) work();
-                                    });
-                                } catch (...) { return false; }
+                                return impl->general_work.enqueue_inline([impl, held, cancel, work = std::move(work)] {
+                                    if (!cancel.stop_requested() &&
+                                        !impl->internal_stop.load(std::memory_order_acquire)) work();
+                                });
                             };
                             (*resp.deferred_work)(*req_ptr, cancel,
                                 [impl, req_ptr, meta, send, held, cancel](Response::DeferredWork work) {
                                     auto rg = impl->resume_gate.try_enter();
                                     if (!rg || cancel.stop_requested()) return;
-                                    try {
-                                        if (impl->general_work.enqueue_inline([impl, req_ptr, meta, send, held, cancel,
-                                                                        work = std::move(work)] {
-                                            if (cancel.stop_requested() ||
-                                                impl->internal_stop.load(std::memory_order_acquire)) return;
-                                            auto out = impl->invoke_and_finish(*req_ptr, meta, false, [&] {
-                                                if (impl->cfg.lease_is_current && !impl->cfg.lease_is_current())
-                                                    throw PublicUnavailableError();
-                                                return work();
-                                            });
-                                            send(std::move(out));
-                                        })) return;
-                                    } catch (...) {}
+                                    if (impl->general_work.enqueue_inline([impl, req_ptr, meta, send, held, cancel,
+                                                                    work = std::move(work)] {
+                                        if (cancel.stop_requested() ||
+                                            impl->internal_stop.load(std::memory_order_acquire)) return;
+                                        auto out = impl->invoke_and_finish(*req_ptr, meta, false, [&] {
+                                            if (impl->cfg.lease_is_current && !impl->cfg.lease_is_current())
+                                                throw PublicUnavailableError();
+                                            return work();
+                                        });
+                                        send(std::move(out));
+                                    })) return;
                                     send(impl->make_pipeline_error(*req_ptr, 503, "Server execution queue saturated."));
                                 }, std::move(post));
                         } catch (...) {
@@ -4182,7 +3765,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     } catch (...) {
                         send(impl_->make_pipeline_error(*req_ptr, 500, "Internal server error."));
                     }
-                }, prune_on_cancel ? cancel : std::stop_token{});
+                });
             };
 
             auto offload_to_work_pool = [&](ConnState& cs, Request& req, Router::MatchResult matched, std::int64_t now_ns, bool already_admitted, WorkerLane lane) -> bool {
@@ -4208,7 +3791,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 auto req_ptr = acquire_work_req(req);
                 bool queued = enqueue_worker_execution(
                     lane, cs.fd, cs.conn_id, 0, cs.keep_alive, already_admitted,
-                    req_ptr, std::move(matched), cancel, cs.bulk_export_in_flight);
+                    req_ptr, std::move(matched), cancel);
                 if (!queued) {
                     cs.deferred_stop.reset();
                     cs.in_flight_async = false;
@@ -4250,7 +3833,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 auto req_ptr = acquire_work_req(req);
                 if (enqueue_worker_execution(
                         lane, cs.fd, cs.conn_id, stream_id, true, already_admitted,
-                        req_ptr, std::move(matched), cancel, lane == WorkerLane::BulkExport)) {
+                        req_ptr, std::move(matched), cancel)) {
                     return std::nullopt;
                 }
                 h2.in_flight_cancels.erase(stream_id);
@@ -5754,10 +5337,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     req_ptr->bulk_export_send_used = &impl_->bulk_send_budget->outstanding;
                 }
 
-                auto& pool = lane == WorkerLane::ColdArticle ? impl_->cold_work
-                    : lane == WorkerLane::BulkExport ? impl_->bulk_export_work : impl_->general_work;
-
-                const bool ok = pool.enqueue_inline([this, h3_ctx, cid, stream_id, already_admitted, req_ptr,
+                const bool ok = impl_->post_task(lane, cancel, [this, h3_ctx, cid, stream_id, already_admitted, req_ptr,
                                               matched = std::move(matched), cancel, lane]() {
                     if (cancel.stop_requested()) return;
                     auto send = [h3_ctx, cid, stream_id, req_ptr, cancel](Response resp) {
@@ -5798,30 +5378,26 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             auto post = [impl, held, cancel](std::function<void()> work) -> bool {
                                 auto rg = impl->resume_gate.try_enter();
                                 if (!rg || cancel.stop_requested()) return false;
-                                try {
-                                    return impl->general_work.enqueue_inline([impl, held, cancel, work = std::move(work)] {
-                                        if (!cancel.stop_requested() &&
-                                            !impl->internal_stop.load(std::memory_order_acquire)) work();
-                                    });
-                                } catch (...) { return false; }
+                                return impl->general_work.enqueue_inline([impl, held, cancel, work = std::move(work)] {
+                                    if (!cancel.stop_requested() &&
+                                        !impl->internal_stop.load(std::memory_order_acquire)) work();
+                                });
                             };
                             (*resp.deferred_work)(*req_ptr, cancel,
                                 [impl, req_ptr, meta, send, held, cancel](Response::DeferredWork work) {
                                     auto rg = impl->resume_gate.try_enter();
                                     if (!rg || cancel.stop_requested()) return;
-                                    try {
-                                        if (impl->general_work.enqueue_inline([impl, req_ptr, meta, send, held, cancel,
-                                                                        work = std::move(work)] {
-                                            if (cancel.stop_requested() ||
-                                                impl->internal_stop.load(std::memory_order_acquire)) return;
-                                            auto out = impl->invoke_and_finish(*req_ptr, meta, false, [&] {
-                                                if (impl->cfg.lease_is_current && !impl->cfg.lease_is_current())
-                                                    throw PublicUnavailableError();
-                                                return work();
-                                            });
-                                            send(std::move(out));
-                                        })) return;
-                                    } catch (...) {}
+                                    if (impl->general_work.enqueue_inline([impl, req_ptr, meta, send, held, cancel,
+                                                                    work = std::move(work)] {
+                                        if (cancel.stop_requested() ||
+                                            impl->internal_stop.load(std::memory_order_acquire)) return;
+                                        auto out = impl->invoke_and_finish(*req_ptr, meta, false, [&] {
+                                            if (impl->cfg.lease_is_current && !impl->cfg.lease_is_current())
+                                                throw PublicUnavailableError();
+                                            return work();
+                                        });
+                                        send(std::move(out));
+                                    })) return;
                                     send(impl->make_pipeline_error(*req_ptr, 503, "Server execution queue saturated."));
                                 }, std::move(post));
                         } catch (...) {
@@ -5846,7 +5422,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     } catch (...) {
                         send(impl_->make_pipeline_error(*req_ptr, 500, "Internal server error."));
                     }
-                }, is_bulk ? cancel : std::stop_token{});
+                });
 
                 if (!ok) {
                     peer.in_flight_cancels.erase(stream_id);

@@ -11,7 +11,7 @@ FsusBlogV3 achieves zero-database-hit public hot reads and strict tail-latency i
 ### 1.1 I/O Reactors (`src/http_public/http_engine.cpp`)
 
 - **TCP Reactors** (`FSUSBLOG_IO_THREADS`, default `clamp(cores, 2, 8)`):
-  - Each reactor owns a `sys::EventPoller` (`kqueue` with batched change registration on macOS; `epoll_create1` on Linux), a flat direct-indexed `FlatConnTable` (vector up to `fd < 65536` + overflow map + dense `active_fds`), two wait-free Vyukov `LockFreeMpscQueue`s (`incoming_clients` and `completed`, avoiding mutex priority inversion on live reactors), and a `paced_heap` min-heap for paced `sendfile` timers.
+  - Each reactor owns a `sys::EventPoller` (`kqueue` with batched change registration on macOS; `epoll_create1` on Linux), a flat direct-indexed `FlatConnTable` (vector up to `fd < 65536` + overflow map + dense `active_fds`), Vyukov `LockFreeMpscQueue`s for `incoming_clients`, `completed` and `completed_file_reads`, and a `paced_heap` min-heap for paced `sendfile` timers.
   - On Linux with `io_threads > 1`, each reactor binds its own `SO_REUSEPORT` listener; on macOS with `io_threads > 1`, an acceptor thread round-robins sockets into `incoming_clients`; with `io_threads == 1`, reactor 0 accepts directly.
 - **UDP HTTP/3 Reactor**: 1 dedicated thread with `LockFreeMpscQueue<CompletedH3Resp>` handling up to `4096` QUIC connections.
 - **File workers**: Four dedicated workers serve HTTP/1.1 over TLS, HTTP/2 and HTTP/3 through the same bounded read queue. A shared semaphore limits outstanding and buffered payloads to 128 slots of 64 KiB. The worker holds the descriptor through the read, including cancellation. Only the owning reactor consumes the result, after checking the connection and read identity. TCP completions use stream ID zero for HTTP/1.1 and a nonzero stream ID for HTTP/2.
@@ -26,6 +26,8 @@ FsusBlogV3 achieves zero-database-hit public hot reads and strict tail-latency i
 | `bulk_export_work` (`WorkerLane::BulkExport`) | Fixed `3` | `6` (`prune_cancelled = true`) | Drop (`close(false)`) | Bulk ZIP exports (`/api/binary/author/content/export`), guarded by shared `BulkSendBudget` (`256 MiB`) |
 | `deferred_work` (parked) | `0` workers while waiting | `PgPool` async cap `256` | Cancel on disconnect/stop | Parks HTTP/1.1 & HTTP/2 private media list requests on `PgPool::acquire_idle_async` + `PgQueryScheduler`, holding only `HeldAdmission` permit |
 | `deferred_registration` (parked) | `0` workers while waiting | Bounded by `query_permits` | Cancel on disconnect/stop | Parks cold-article SingleFlight followers on `InFlight::waiters`; leader resumes followers via reactor connection/stream fence |
+
+The `fsus.http.work` module keeps the six-entry bulk queue separate so only exports take a mutex to compact cancelled entries. General, cold and file queues use bounded MPMC rings. Each 256-byte slot includes a sequence number and space for a 224-byte callable. Construction and movement must be nonthrowing. Producers construct directly in reserved slots, then publish the slot and advance a wake generation. Workers sample the generation before a final queue check and wait only while it remains unchanged. Shutdown closes the producer gate, waits for admitted publications and then drains or discards queued work. Handler exceptions remain contained at the worker boundary.
 
 ## 2. Wait-Free Striped RCU & Off-Reactor Reclamation
 
