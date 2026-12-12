@@ -540,6 +540,7 @@ void run_worker_queue_benchmarks() {
     }
 }
 
+template<bool Idle>
 void run_handoff_benchmarks() {
     http::Router router;
     router.add(http::Method::Get, "/handoff/{id:int}", [](const http::Request& request) {
@@ -547,13 +548,14 @@ void run_handoff_benchmarks() {
         return http::Response::text(std::to_string(request.route_i32("id").value_or(-1)));
     }, {.rate_policy = http::RatePolicy::Query, .nonblocking_fast_path = false});
     http::RequestPipelineConfig cfg;
-    cfg.work_threads = 4;
+    if constexpr (!Idle) cfg.work_threads = 4;
     cfg.query_rate_per_sec = 1'000'000;
     http::HttpServer server(router, std::move(cfg));
     server.bind_and_start("127.0.0.1", 0, 2);
 
-    constexpr std::size_t warm = 128, count = 4096;
+    constexpr std::size_t warm = 128, count = Idle ? 1024 : 4096;
     for (const std::size_t concurrency : {1, 8}) {
+        if (Idle && concurrency != 1) break;
         const auto before = server.stats().worker_pool_total;
         std::vector<std::int64_t> samples(count * concurrency);
         std::vector<std::exception_ptr> errors(concurrency);
@@ -587,6 +589,9 @@ void run_handoff_benchmarks() {
                     ready.count_down();
                     go.wait();
                     for (std::size_t n = 0; n < count; ++n) {
+                        // Let the general lane park between requests. Keep this
+                        // delay out of the round trip, but include it in wall time.
+                        if constexpr (Idle) std::this_thread::sleep_for(std::chrono::microseconds(500));
                         const auto start = monotonic_ns();
                         exchange(n + warm);
                         samples[i * count + n] = monotonic_ns() - start;
@@ -606,8 +611,8 @@ void run_handoff_benchmarks() {
         if (server.stats().worker_pool_total - before != (warm + count) * concurrency)
             throw std::runtime_error("Missing worker handoff");
         std::ranges::sort(samples);
-        std::cout << std::format("HTTP/1.1 workers=4 clients={} n={} {:.0f} req/s p50={:.2f} us p99={:.2f} us\n",
-            concurrency, samples.size(), 1e9 * samples.size() / elapsed,
+        std::cout << std::format("HTTP/1.1 workers={} clients={} n={} {:.0f} req/s p50={:.2f} us p99={:.2f} us\n",
+            Idle ? "auto" : "4", concurrency, samples.size(), 1e9 * samples.size() / elapsed,
             samples[samples.size() / 2] / 1e3, samples[samples.size() * 99 / 100] / 1e3);
     }
     server.stop();
@@ -1642,7 +1647,11 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (std::string_view(argv[i]) == "--handoff") {
-            run_handoff_benchmarks();
+            run_handoff_benchmarks<false>();
+            return 0;
+        }
+        if (std::string_view(argv[i]) == "--handoff-idle") {
+            run_handoff_benchmarks<true>();
             return 0;
         }
         if (std::string_view(argv[i]) == "--aead") {
