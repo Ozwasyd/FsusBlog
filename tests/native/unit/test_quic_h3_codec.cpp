@@ -847,6 +847,40 @@ void test_quic_connection_and_recovery() {
               std::ranges::equal(full, std::span(payload).first(full.size())),
               "Thirty-two packet-sized writes use thirty-two authenticated packets");
 
+        // Fill several holes on both sides of a queue compaction. Deliver
+        // the FIN packet first, and keep two different gaps in the suffix.
+        pump_pair(12, 5'000'000LL);
+        const auto gaps_id = cli.open_local_uni_stream().value();
+        std::array<std::vector<std::uint8_t>, 16> packets;
+        for (std::size_t i = 0; i < packets.size(); ++i) {
+            const auto part = std::span(payload).subspan(i * 1024, 1024);
+            require(cli.write_stream(gaps_id, part, i + 1 == packets.size()) == part.size() &&
+                    cli.poll_transmit(now, [&](auto dg) {
+                        packets[i].assign(dg.begin(), dg.end());
+                        return true;
+                    }, 1) == 1, "Prepare one packet per reassembly segment");
+        }
+        const auto deliver_segment = [&](std::size_t index) {
+            require(srv.on_datagram(packets[index], now), "Accept reordered STREAM segment");
+        };
+        for (auto i : {15, 13, 11, 10, 7, 5, 3, 1, 6, 4, 2, 8}) deliver_segment(i);
+        std::vector<std::uint8_t> reconstructed;
+        check(srv.stream_readable_bytes(gaps_id) == 0 && !srv.stream_is_fin(gaps_id) &&
+              srv.read_stream(gaps_id, reconstructed, 65536, fin) == 0 && !fin,
+              "A missing prefix hides all subsequent bytes and FIN");
+        deliver_segment(0);
+        check(srv.stream_readable_bytes(gaps_id) == 9 * 1024 &&
+              srv.read_stream(gaps_id, reconstructed, 8500, fin) == 8500 && !fin,
+              "A partial read compacts the queue without exposing gaps");
+        deliver_segment(12);
+        deliver_segment(9);
+        check(srv.read_stream(gaps_id, reconstructed, 65536, fin) == 14 * 1024 - 8500 && !fin,
+              "Bridging multiple runs exposes only the contiguous prefix");
+        deliver_segment(14);
+        check(srv.read_stream(gaps_id, reconstructed, 65536, fin) == 2048 && fin &&
+              std::ranges::equal(reconstructed, std::span(payload).first(16 * 1024)),
+              "Filling the last gap preserves all payload bytes and the original FIN");
+
         // Leave one STREAM packet outstanding across a wide interval of ACK-only PNs.
         pump_pair(12, 5'000'000LL);
         const auto early = srv.open_local_uni_stream().value();

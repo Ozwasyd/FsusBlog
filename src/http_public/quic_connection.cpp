@@ -22,7 +22,7 @@ constexpr std::size_t kMaxRxRanges = 32;
 constexpr std::int64_t kGranularityNs = 1'000'000LL; // 1 ms
 constexpr std::int64_t kMaxAckDelayNs = 25'000'000LL; // 25 ms
 constexpr std::size_t kMaxCryptoReasmBytes = 64 * 1024;
-constexpr std::size_t kMaxStreamReasmBytes = 24 * 1024 * 1024;
+constexpr std::size_t kMaxStreamRxRanges = 4096;
 
 inline EncryptionLevel space_to_level(std::size_t space) noexcept {
     if (space == 0) return EncryptionLevel::Initial;
@@ -590,7 +590,7 @@ bool QuicConnection::process_decrypted_payload(
                 }
                 st->rx_fin_offset = f.value2;
                 st->rx_reset = true;
-                st->rx_reasm.clear();
+                st->rx_ranges.clear();
                 mark_stream_event(f.stream_id, false, false, true, false, f.value);
                 close_stream_state_if_done(f.stream_id);
                 break;
@@ -906,6 +906,49 @@ QuicConnection::StreamState* QuicConnection::get_or_open_peer_stream(std::uint64
     return &st;
 }
 
+bool QuicConnection::insert_stream_fragment(StreamState& st, std::uint64_t off, std::span<const std::uint8_t> data) {
+    const auto end = off + data.size();
+    auto& ranges = st.rx_ranges;
+    auto& store = st.rx_store;
+    // Lower bound includes an adjacent predecessor. An arriving fragment can
+    // bridge multiple holes or be wholly covered by a previous transmission.
+    auto first = std::lower_bound(ranges.begin(), ranges.end(), off,
+        [](const auto& range, std::uint64_t pos) { return range.end < pos; });
+    auto last = first;
+    while (last != ranges.end() && last->start <= end) {
+        const auto lo = std::max(off, last->start);
+        const auto hi = std::min(end, last->end);
+        if (lo < hi && std::memcmp(store.buf.data() + store.head + (lo - st.rx_consumed),
+                                  data.data() + (lo - off), hi - lo) != 0) {
+            set_transport_error(transport_error::ProtocolViolation, 0x08, "inconsistent stream data");
+            return false;
+        }
+        if (lo == off && hi == end) return true;
+        ++last;
+    }
+    if (first == last && off != st.rx_next_off && ranges.size() >= kMaxStreamRxRanges) {
+        set_transport_error(transport_error::InternalError, 0x08, "stream reassembly capacity exhausted");
+        return false;
+    }
+
+    // Flow control bounds even a sparse write by the outstanding receive
+    // window. Store it in its final position; closing a gap moves no payload.
+    const auto extent = static_cast<std::size_t>(end - st.rx_consumed);
+    if (extent > store.size()) store.buf.resize(store.head + extent);
+    std::memcpy(store.buf.data() + store.head + (off - st.rx_consumed), data.data(), data.size());
+    const auto merged_end = first == last ? end : std::max(end, (last - 1)->end);
+    if (off == st.rx_next_off) {
+        st.rx_next_off = merged_end;
+        ranges.erase(first, last);
+    } else if (first == last) {
+        ranges.insert(first, StreamState::RxRange{off, end});
+    } else {
+        *first = {std::min(off, first->start), merged_end};
+        ranges.erase(first + 1, last);
+    }
+    return true;
+}
+
 bool QuicConnection::on_stream_frame(const ParsedFrame& f, std::int64_t now_ns) {
     if ((!is_local_stream(f.stream_id) && is_peer_stream_closed(f.stream_id)) ||
         (is_local_stream(f.stream_id) && is_bidi_stream(f.stream_id) &&
@@ -955,38 +998,14 @@ bool QuicConnection::on_stream_frame(const ParsedFrame& f, std::int64_t now_ns) 
         st->rx_highest_off = end_off;
     }
 
-    auto chunk = f.data;
-    std::uint64_t off = f.offset;
-    if (off + chunk.size() > st->rx_next_off) {
-        if (off < st->rx_next_off) {
-            const auto skip = static_cast<std::size_t>(st->rx_next_off - off);
-            chunk = chunk.subspan(skip);
-            off = st->rx_next_off;
-        }
-        if (off == st->rx_next_off) {
-            if (!chunk.empty()) {
-                st->rx_ready.append(chunk);
-                st->rx_next_off += chunk.size();
-            }
-            while (!st->rx_reasm.empty()) {
-                auto it = st->rx_reasm.begin();
-                if (it->first > st->rx_next_off) break;
-                const std::uint64_t seg_end = it->first + it->second.size();
-                if (seg_end > st->rx_next_off) {
-                    const auto skip = static_cast<std::size_t>(st->rx_next_off - it->first);
-                    st->rx_ready.append(std::span<const std::uint8_t>(it->second).subspan(skip));
-                    st->rx_next_off = seg_end;
-                }
-                st->rx_reasm.erase(it);
-            }
-        } else if (!chunk.empty()) {
-            // Bounded out-of-order reassembly
-            if (st->rx_ready.size() + chunk.size() > kMaxStreamReasmBytes) {
-                set_transport_error(transport_error::FlowControlError, 0x08, "stream reasm cap exceeded");
-                return false;
-            }
-            auto& slot = st->rx_reasm[off];
-            if (chunk.size() > slot.size()) slot.assign(chunk.begin(), chunk.end());
+    if (!f.data.empty() && end_off > st->rx_next_off) {
+        const auto off = std::max(f.offset, st->rx_next_off);
+        const auto chunk = f.data.subspan(static_cast<std::size_t>(off - f.offset));
+        if (off == st->rx_next_off && st->rx_ranges.empty()) {
+            st->rx_store.append(chunk);
+            st->rx_next_off = end_off;
+        } else if (!insert_stream_fragment(*st, off, chunk)) {
+            return false;
         }
     }
 
@@ -994,8 +1013,8 @@ bool QuicConnection::on_stream_frame(const ParsedFrame& f, std::int64_t now_ns) 
     const bool newly_fin = !st->rx_fin_seen && st->rx_fin_offset.has_value() &&
                            st->rx_next_off >= *st->rx_fin_offset;
     if (newly_fin) st->rx_fin_seen = true;
-    if (!st->rx_ready.empty() || newly_fin) {
-        mark_stream_event(f.stream_id, !st->rx_ready.empty(), newly_fin);
+    if (st->readable() != 0 || newly_fin) {
+        mark_stream_event(f.stream_id, st->readable() != 0, newly_fin);
     }
 
     maybe_grow_bdp_windows(now_ns);
@@ -2133,16 +2152,16 @@ std::size_t QuicConnection::read_stream(std::uint64_t stream_id, std::vector<std
     auto* st_ptr = find_stream(stream_id);
     if (!st_ptr) return 0;
     auto& st = *st_ptr;
-    const std::size_t take = std::min(max_bytes, st.rx_ready.size());
+    const std::size_t take = std::min(max_bytes, st.readable());
     if (take > 0) {
         // A small final read can hand off the allocation without growing either buffer,
         // including into recycled RequestStream buffers that already have bounded capacity.
-        if (st.rx_fin_seen && st.rx_ready.head == 0 && take == st.rx_ready.buf.size() &&
-            st.rx_ready.buf.capacity() <= MaxUdpDatagramBytes &&
+        if (st.rx_fin_seen && st.rx_store.head == 0 && take == st.rx_store.buf.size() &&
+            st.rx_store.buf.capacity() <= MaxUdpDatagramBytes &&
             out.empty() && out.capacity() <= MaxUdpDatagramBytes) {
-            out.swap(st.rx_ready.buf);
+            out.swap(st.rx_store.buf);
         } else {
-            st.rx_ready.read_into(out, take);
+            st.rx_store.read_into(out, take);
         }
         st.rx_consumed += take;
         conn_rx_consumed_ += take;
@@ -2170,19 +2189,19 @@ std::size_t QuicConnection::read_stream(std::uint64_t stream_id, std::vector<std
             }
         }
     }
-    out_fin = st.rx_fin_seen && st.rx_ready.empty();
+    out_fin = st.rx_fin_seen && st.readable() == 0;
     if (out_fin) close_stream_state_if_done(stream_id);
     return take;
 }
 
 std::size_t QuicConnection::stream_readable_bytes(std::uint64_t stream_id) const noexcept {
     const auto* st = find_stream(stream_id);
-    return st ? st->rx_ready.size() : 0;
+    return st ? st->readable() : 0;
 }
 
 bool QuicConnection::stream_is_fin(std::uint64_t stream_id) const noexcept {
     const auto* st = find_stream(stream_id);
-    return st && st->rx_fin_seen && st->rx_ready.empty();
+    return st && st->rx_fin_seen && st->readable() == 0;
 }
 
 void QuicConnection::reset_stream(std::uint64_t stream_id, std::uint64_t app_error_code) {
@@ -2209,7 +2228,7 @@ void QuicConnection::close_stream_state_if_done(std::uint64_t stream_id) {
     if (idx == kNoStreamSlot) return;
     auto& st = stream_slots_[idx];
     const bool rx_done = !is_bidi_stream(stream_id) && is_local_stream(stream_id)
-        ? true : ((st.rx_fin_seen && st.rx_ready.empty()) || st.rx_reset);
+        ? true : ((st.rx_fin_seen && st.readable() == 0) || st.rx_reset);
     const bool tx_done = !is_bidi_stream(stream_id) && !is_local_stream(stream_id)
         ? true : ((st.tx_fin_sent && st.tx_retransmit.empty()) || st.tx_reset_sent);
     if (!rx_done || !tx_done) return;

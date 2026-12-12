@@ -431,8 +431,11 @@ private:
     struct StreamState {
         std::uint64_t id = 0;
         // Receive side
-        std::map<std::uint64_t, std::vector<std::uint8_t>> rx_reasm;
-        ByteQueue rx_ready;
+        // rx_store starts at rx_consumed. Only the prefix ending at rx_next_off
+        // may be read. Sorted, disjoint [start,end) ranges cover data above gaps.
+        struct RxRange { std::uint64_t start, end; };
+        std::vector<RxRange> rx_ranges;
+        ByteQueue rx_store;
         std::uint64_t rx_next_off = 0;
         std::uint64_t rx_highest_off = 0;
         std::uint64_t rx_consumed = 0;
@@ -443,6 +446,10 @@ private:
         bool rx_max_data_dirty = false;
         bool stop_sending_queued = false;
         std::uint64_t stop_sending_error = 0;
+
+        [[nodiscard]] std::size_t readable() const noexcept {
+            return static_cast<std::size_t>(rx_next_off - rx_consumed);
+        }
 
         // Send side
         ByteQueue tx_buf; // Holds unacknowledged bytes from tx_ack_base_off onward
@@ -465,9 +472,10 @@ private:
 
         void reset_for_reuse() noexcept {
             id = 0;
-            rx_reasm.clear();
-            if (rx_ready.buf.capacity() > 32 * 1024) std::vector<std::uint8_t>{}.swap(rx_ready.buf);
-            rx_ready.clear();
+            if (rx_ranges.capacity() > 128) std::vector<RxRange>{}.swap(rx_ranges);
+            rx_ranges.clear();
+            if (rx_store.buf.capacity() > 32 * 1024) std::vector<std::uint8_t>{}.swap(rx_store.buf);
+            rx_store.clear();
             rx_next_off = 0;
             rx_highest_off = 0;
             rx_consumed = 0;
@@ -710,6 +718,7 @@ private:
     [[nodiscard]] const StreamState* find_stream(std::uint64_t stream_id) const noexcept;
     [[nodiscard]] StreamState& open_stream_slot(std::uint64_t stream_id);
     [[nodiscard]] StreamState* get_or_open_peer_stream(std::uint64_t stream_id);
+    [[nodiscard]] bool insert_stream_fragment(StreamState& st, std::uint64_t off, std::span<const std::uint8_t> data);
     void mark_stream_tx_ready(StreamState& st) noexcept;
     void unmark_stream_tx_ready(StreamState& st) noexcept;
     void record_stream_tx_ack(StreamState& st, std::uint64_t offset, std::size_t length) noexcept;

@@ -31,6 +31,7 @@
   - Local Connection ID length `kLocalCidLen = 8` bytes; `max_datagram_size = 1200` bytes.
   - The UDP reactor reserves one additional random server CID in its routing table after handshake confirmation, before advertising sequence 1 in NEW_CONNECTION_ID. A retransmission uses the same CID and stateless reset token. Both IDs refer to one connection and its stream, rate and recovery state. Retired IDs cannot carry 1-RTT traffic. The reactor removes the aliases on teardown.
   - Each new stream starts with the receive credit advertised in the handshake, even after the bandwidth-delay product increases. Only an explicit `MAX_STREAM_DATA` frame grants a larger limit.
+  - Out-of-order STREAM fragments go directly into a single receive buffer at their stream offsets. Only the contiguous prefix is visible to a reader. The advertised stream and connection windows bound the outstanding extent, including gaps. Each stream tracks at most 4,096 disjoint intervals beyond the prefix. Exhausting that metadata budget closes the connection with `INTERNAL_ERROR`.
   - A stream emits one receive FIN notification when bytes through its final offset become contiguous. The read API reports end of stream after the receive buffer drains.
 - **Native PQ-TLS 1.3 over QUIC CRYPTO Frames (RFC 8446 / RFC 9001)**:
   - Cipher suites: `TLS_AES_256_GCM_SHA384` (preferred) and `TLS_AES_128_GCM_SHA256`.
