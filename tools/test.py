@@ -154,23 +154,48 @@ def cmd_e2e(args: argparse.Namespace, *, tier_override: str | None = None, defau
     return _run(cmd, env=env, label=f"PG 18 E2E suite (tier={tier})")
 
 
+NATIVE_BENCHMARKS = ("micro", "transport", "aead", "handoff", "tls-fairness")
+HTTP_BENCHMARKS = ("http-protocols", "mixed-arrivals")
+BENCHMARK_SUITES = (*NATIVE_BENCHMARKS, "pg-explain", *HTTP_BENCHMARKS)
+
+
 def cmd_bench(args: argparse.Namespace) -> int:
     suites = [s.strip() for s in args.suite.split(",") if s.strip()]
-    no_lto = _effective_no_lto(args, default_fast_link=False)
+    for suite in suites:
+        if suite not in BENCHMARK_SUITES:
+            sys.stderr.write(f"Unknown benchmark suite: {suite!r} (supported: {', '.join(BENCHMARK_SUITES)})\n")
+            return 2
+    if not suites:
+        sys.stderr.write("Select at least one benchmark suite.\n")
+        return 2
+
+    # Build once, including for --clean runs comparing multiple native suites.
+    native = any(s in NATIVE_BENCHMARKS for s in suites)
+    pg = "pg-explain" in suites
+    http = any(s in HTTP_BENCHMARKS for s in suites)
+    binaries, targets, sources = [], [], [REPO_ROOT / "src"]
+    if pg or http:
+        targets.append("prod")
+        binaries.append("fsusblog-cli")
+    if http:
+        binaries.extend(["fsusblog-server", "fsusblog-plugin-worker"])
+    if native or pg:
+        targets.append("bench")
+        sources.extend([REPO_ROOT / "tests" / "bench", REPO_ROOT / "tests" / "native" / "harness"])
+    if native:
+        binaries.append("fsusblog-bench-native")
+    if pg:
+        binaries.append("fsusblog-bench-pg")
+        sources.append(REPO_ROOT / "tests" / "native" / "pg")
+    ensure_binaries(
+        binaries, targets=targets, no_build=args.no_build, clean=args.clean,
+        no_lto=_effective_no_lto(args, default_fast_link=False), jobs=args.jobs, source_roots=sources,
+    )
 
     for suite in suites:
-        if suite in ("micro", "transport", "aead", "handoff"):
-            ensure_binaries(
-                ["fsusblog-bench-native"],
-                targets=["bench"],
-                no_build=args.no_build,
-                clean=args.clean,
-                no_lto=no_lto,
-                jobs=args.jobs,
-                source_roots=[REPO_ROOT / "src", REPO_ROOT / "tests" / "bench"],
-            )
+        if suite in NATIVE_BENCHMARKS:
             cmd = [str(bin_path("fsusblog-bench-native"))]
-            if suite in ("transport", "aead", "handoff"):
+            if suite != "micro":
                 cmd.append(f"--{suite}")
             elif getattr(args, "search_compare", False):
                 cmd.append("--search-compare")
@@ -178,31 +203,13 @@ def cmd_bench(args: argparse.Namespace) -> int:
             if rc != 0:
                 return rc
         elif suite == "pg-explain":
-            ensure_binaries(
-                ["fsusblog-cli", "fsusblog-bench-pg"],
-                targets=["prod", "bench"],
-                no_build=args.no_build,
-                clean=args.clean,
-                no_lto=no_lto,
-                jobs=args.jobs,
-                source_roots=[REPO_ROOT / "src", REPO_ROOT / "tests" / "bench", REPO_ROOT / "tests" / "native" / "pg"],
-            )
             cmd = [sys.executable, str(REPO_ROOT / "tests" / "bench" / "run_pg_bench.py"), "--no-build"]
             if args.tcp:
                 cmd.append("--tcp")
             rc = _run(cmd, label="PostgreSQL 18 EXPLAIN & wire benchmark")
             if rc != 0:
                 return rc
-        elif suite in ("http-protocols", "mixed-arrivals"):
-            ensure_binaries(
-                ["fsusblog-server", "fsusblog-cli", "fsusblog-plugin-worker"],
-                targets=["prod"],
-                no_build=args.no_build,
-                clean=args.clean,
-                no_lto=no_lto,
-                jobs=args.jobs,
-                source_roots=[REPO_ROOT / "src"],
-            )
+        else:
             cmd = [
                 sys.executable,
                 str(REPO_ROOT / "tests" / "bench" / "run_http_bench.py"),
@@ -213,11 +220,6 @@ def cmd_bench(args: argparse.Namespace) -> int:
             rc = _run(cmd, label=label)
             if rc != 0:
                 return rc
-        else:
-            sys.stderr.write(
-                f"Unknown benchmark suite: {suite!r} (supported: micro, transport, aead, handoff, pg-explain, http-protocols, mixed-arrivals)\n"
-            )
-            return 2
     return 0
 
 
@@ -270,7 +272,7 @@ def cmd_list(args: argparse.Namespace) -> int:
         print("\nPG 18 E2E modules:")
         for p in sorted((REPO_ROOT / "tests" / "e2e").glob("test_*.py")):
             print(f"  {p.relative_to(REPO_ROOT)}")
-    print("\nBenchmark suites: micro, transport, aead, handoff, pg-explain, http-protocols, mixed-arrivals")
+    print("\nBenchmark suites: " + ", ".join(BENCHMARK_SUITES))
     return 0
 
 
@@ -368,7 +370,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_bench.add_argument(
         "--suite",
         default="micro,pg-explain",
-        help="Comma-separated suites: micro,transport,aead,handoff,pg-explain,http-protocols,mixed-arrivals",
+        help="Comma-separated suites: " + ",".join(BENCHMARK_SUITES),
     )
     p_bench.add_argument("--tcp", action="store_true", help="Use loopback TCP for PG benchmarks")
     p_bench.add_argument("--search-compare", action="store_true", help="Include 1-vs-4 worker search build comparison in micro bench")

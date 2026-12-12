@@ -140,6 +140,84 @@ void run_transport_benchmarks() {
     server.stop();
 }
 
+// Keep a latency-sensitive TLS client on the reactor that is also serving
+// full-speed multi-megabyte downloads. Validate every byte on both sockets.
+void run_tls_fairness_benchmarks() {
+    constexpr std::size_t bulk_mib = 4, downloads = 32, probe_size = 1536;
+    const std::array<std::string_view, 1> names{"localhost"};
+    auto identity = std::make_shared<crypto::TlsIdentity>(
+        tls::generate_self_signed_mldsa65_identity("localhost", names, {}));
+    const auto body = std::make_shared<std::vector<std::uint8_t>>(bulk_mib * 1024 * 1024);
+    for (std::size_t i = 0; i < body->size(); ++i) (*body)[i] = static_cast<std::uint8_t>(i * 59 + i / 431);
+    http::Router router;
+    router.add(http::Method::Get, "/bulk", [body](const http::Request&) {
+        return http::Response::aeds_shared(body, *body);
+    }, {.nonblocking_fast_path = true});
+    router.add(http::Method::Get, "/probe", [body](const http::Request&) {
+        return http::Response::aeds_shared(body, std::span(*body).first(probe_size));
+    }, {.nonblocking_fast_path = true});
+    http::RequestPipelineConfig cfg;
+    cfg.enable_tcp_tls = true;
+    cfg.tls_pq_only = true;
+    cfg.tls_identity = identity;
+    http::HttpServer server(router, std::move(cfg));
+    server.bind_and_start("127.0.0.1", 0, 1);
+    test::LoopbackTlsClient bulk(server.bound_port(), identity->cert_chain_der.front(), "http/1.1");
+    test::LoopbackTlsClient probe(server.bound_port(), identity->cert_chain_der.front(), "http/1.1");
+    bulk.plain.reserve(body->size() + 8192);
+    probe.plain.reserve(probe_size + 8192);
+    auto exchange = [&](test::LoopbackTlsClient& client, std::string_view request, std::size_t size) {
+        client.plain.clear();
+        client.send(as_bytes(request));
+        do {
+            client.receive();
+            if (client.plain.size() < size) continue;
+            const std::string_view wire(reinterpret_cast<const char*>(client.plain.data()), client.plain.size());
+            const auto sep = wire.find("\r\n\r\n");
+            if (sep == wire.npos || wire.size() < sep + 4 + size) continue;
+            if (wire.starts_with("HTTP/1.1 200 ") &&
+                std::ranges::equal(as_bytes(wire.substr(sep + 4)), std::span(*body).first(size))) return;
+            break;
+        } while (client.plain.size() < size + 8192);
+        throw std::runtime_error("Incorrect TLS fairness response");
+    };
+    const auto transfer = [&] { exchange(bulk, "GET /bulk HTTP/1.1\r\nHost: localhost\r\n\r\n", body->size()); };
+    const auto ping = [&] { exchange(probe, "GET /probe HTTP/1.1\r\nHost: localhost\r\n\r\n", probe_size); };
+    transfer();
+    for (int i = 0; i < 64; ++i) ping();
+    std::vector<std::int64_t> samples;
+    samples.reserve(16384);
+    std::atomic<bool> done{false};
+    std::int64_t elapsed = 0;
+    std::exception_ptr error;
+    std::latch start(2);
+    std::jthread download([&] {
+        start.arrive_and_wait();
+        const auto begin = monotonic_ns();
+        try {
+            for (std::size_t i = 0; i < downloads; ++i) transfer();
+        } catch (...) {
+            error = std::current_exception();
+        }
+        elapsed = monotonic_ns() - begin;
+        done.store(true, std::memory_order_release);
+    });
+    start.arrive_and_wait();
+    while (!done.load(std::memory_order_acquire)) {
+        const auto begin = monotonic_ns();
+        ping();
+        samples.push_back(monotonic_ns() - begin);
+    }
+    download.join();
+    if (error) std::rethrow_exception(error);
+    if (samples.empty()) throw std::runtime_error("No overlapping TLS probes");
+    std::ranges::sort(samples);
+    std::cout << std::format("TLS mixed {}x{} MiB {:.1f} MiB/s probes={} p50={:.2f} us p99={:.2f} us\n",
+        downloads, bulk_mib, 1e9 * (bulk_mib * downloads) / elapsed, samples.size(),
+        samples[samples.size() / 2] / 1e3, samples[samples.size() * 99 / 100] / 1e3);
+    server.stop();
+}
+
 // One in-flight HTTP/1.1 request per socket. Each request crosses the reactor,
 // general worker pool and reactor completion queue with a distinct sequence ID.
 void run_handoff_benchmarks() {
@@ -861,6 +939,10 @@ void run_search_worker_compare() {
 int main(int argc, char** argv) {
     bool compare_search = false;
     for (int i = 1; i < argc; ++i) {
+        if (std::string_view(argv[i]) == "--tls-fairness") {
+            run_tls_fairness_benchmarks();
+            return 0;
+        }
         if (std::string_view(argv[i]) == "--handoff") {
             run_handoff_benchmarks();
             return 0;

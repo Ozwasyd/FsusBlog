@@ -1,6 +1,7 @@
 """Unit tests for shared tests/support infrastructure (no PG or network required)."""
 from __future__ import annotations
 
+import argparse
 import pathlib
 import re
 import struct
@@ -50,6 +51,24 @@ class SupportInfrastructureTest(unittest.TestCase):
         for bad in ("", "1abc", "a; DROP TABLE x;", "UpperCase", "has-dash"):
             with self.assertRaises(ValueError):
                 _validate_ident(bad, "database")
+
+    @patch("tools.test._run", return_value=0)
+    @patch("tools.test.ensure_binaries")
+    def test_benchmark_suites_share_clean_build(self, ensure, run) -> None:
+        from tools.test import BENCHMARK_SUITES, cmd_bench
+        args = argparse.Namespace(suite=",".join(BENCHMARK_SUITES), no_build=False, clean=True, jobs=2, tcp=False)
+        self.assertEqual(cmd_bench(args), 0)
+        ensure.assert_called_once()
+        self.assertTrue(ensure.call_args.kwargs["clean"])
+        self.assertFalse(ensure.call_args.kwargs["no_lto"])
+        self.assertEqual(set(ensure.call_args.kwargs["targets"]), {"prod", "bench"})
+        self.assertEqual(set(ensure.call_args.args[0]), {
+            "fsusblog-bench-native", "fsusblog-bench-pg", "fsusblog-cli",
+            "fsusblog-server", "fsusblog-plugin-worker",
+        })
+        self.assertEqual(run.call_count, len(BENCHMARK_SUITES))
+        for suite in ("transport", "aead", "handoff", "tls-fairness"):
+            self.assertEqual(sum(f"--{suite}" in call.args[0] for call in run.call_args_list), 1)
 
     @patch("tools.build.subprocess.run")
     def test_native_build_signature_tracks_resolved_cpu(self, run) -> None:
