@@ -156,27 +156,40 @@ public:
     std::vector<std::pair<std::string, std::string>> route_params;
     OwnedBody body;
 
-    // O(1) indexed lookup slots for the 18 hottest HTTP headers (falls back to linear scan if unindexed)
+    // All three transports cap field counts at 96. Two bytes per slot
+    // retain both first-value semantics and exact multiplicity.
     static constexpr std::size_t kFastHdrSlots = 18;
-    std::array<std::int16_t, kFastHdrSlots> fast_hdr_idx_{
-        -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1, -1};
+    struct HeaderSlot {
+        std::uint8_t first = 0;
+        std::uint8_t count = 0;
+    };
+    std::array<HeaderSlot, kFastHdrSlots> fast_headers_{};
     bool fast_hdr_indexed_ = false;
     mutable std::int8_t accepts_gzip_cached_ = -1; // -1 = unknown, 0 = no, 1 = yes
 
     void index_header_slot(std::string_view name, std::size_t idx) noexcept;
     void set_fast_header_slot(std::size_t slot, std::size_t idx) noexcept {
-        if (slot < kFastHdrSlots && idx < 32767 && fast_hdr_idx_[slot] < 0) {
-            fast_hdr_idx_[slot] = static_cast<std::int16_t>(idx);
+        if (idx >= 255) { fast_hdr_indexed_ = false; return; }
+        if (slot >= kFastHdrSlots) return;
+        auto& entry = fast_headers_[slot];
+        if (entry.count++ == 0) {
+            entry.first = static_cast<std::uint8_t>(idx);
+            if (slot == 11) accepts_gzip_cached_ = -1;
         }
     }
     void set_accepts_gzip_cached(bool v) noexcept { accepts_gzip_cached_ = v ? 1 : 0; }
     void add_header(std::string&& name, std::string&& value);
     void add_header_sv(std::string_view name, std::string_view value);
-    void mark_headers_indexed() noexcept { fast_hdr_indexed_ = true; }
+    void mark_headers_indexed() noexcept { fast_hdr_indexed_ = headers.size() <= 255; }
 
     [[nodiscard]] std::optional<std::string_view> header(std::string_view name) const noexcept;
     [[nodiscard]] bool accepts_gzip() const noexcept;
-    [[nodiscard]] std::size_t header_count(std::string_view name) const noexcept;
+    struct HeaderMatch {
+        std::string_view first;
+        std::size_t count = 0;
+    };
+    [[nodiscard]] HeaderMatch match_header(std::string_view name) const noexcept;
+    [[nodiscard]] std::size_t header_count(std::string_view name) const noexcept { return match_header(name).count; }
     [[nodiscard]] std::optional<std::string_view> cookie(std::string_view name) const noexcept;
     [[nodiscard]] std::optional<std::string_view> route_param(std::string_view name) const noexcept;
     [[nodiscard]] std::optional<std::int32_t> route_i32(std::string_view name) const;
@@ -211,7 +224,7 @@ public:
         if (!preserve_route_params) route_params.clear();
         if (body.capacity() > 64 * 1024) body = {};
         else body.clear();
-        fast_hdr_idx_.fill(-1);
+        fast_headers_.fill({});
         fast_hdr_indexed_ = false;
         accepts_gzip_cached_ = -1;
     }

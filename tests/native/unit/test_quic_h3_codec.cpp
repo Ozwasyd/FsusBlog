@@ -1793,9 +1793,23 @@ void test_phase6_platform_io_and_request_headers() {
           !req.header("Range").has_value(),
           "Indexed Request::header handles hits, misses, case-insensitivity, and first-wins");
 
+    check(req.header_count("X-fsus-client-mutation-id") == 2 &&
+          req.header_count("User-AGENT") == 1 && !req.header_count("Origin") &&
+          req.match_header("x-custom-header").first == "custom-val",
+          "Indexed and unindexed names retain exact multiplicity");
+    req.add_header_sv("Origin", "https://first.example");
+    req.add_header_sv("oRIgin", "https://second.example");
+    check(req.match_header("origin").first == "https://first.example" && req.header_count("Origin") == 2,
+          "Appending fields after indexing preserves first value and count");
+    req.reset_for_reuse();
+    for (unsigned i = 0; i < 256; ++i) req.add_header_sv("Origin", "https://one.example");
+    req.add_header_sv("Sec-Fetch-Site", "same-origin");
+    req.mark_headers_indexed();
+    check(req.header_count("Origin") == 256 && req.header("sec-fetch-site") == "same-origin",
+          "Synthetic oversized header lists fall back to exact scans");
     req.reset_for_reuse();
     req.headers.emplace_back("User-Agent", "ManualUnindexed");
-    check(req.header("user-agent") == "ManualUnindexed",
+    check(req.header("user-agent") == "ManualUnindexed" && req.header_count("Origin") == 0,
           "Request::header falls back seamlessly when headers are populated manually without indexing");
 
     // 2. UDP batch TX (sendmmsg on Linux / loop on macOS) + batch RX > 32 datagrams (48-packet batch)

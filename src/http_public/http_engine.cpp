@@ -1003,18 +1003,14 @@ struct HttpServer::Impl : std::enable_shared_from_this<Impl> {
 
     bool verify_same_origin_mutation(const Request& req, bool admin_only_route) const noexcept {
         if (!req.is_https && !req.peer_is_loopback) return false;
-        if (auto sfs = req.header("Sec-Fetch-Site")) {
-            if (!ascii_iequals(*sfs, "same-origin")) return false;
-        }
-        const std::size_t orig_count = req.header_count("Origin");
-        if (orig_count > 1) return false;
-        if (orig_count == 1) {
-            auto origin = req.header("Origin");
-            if (!origin || *origin == "null") return false;
-            if (!origin_matches(*origin, req.scheme, req.host)) return false;
-            if (admin_only_route && cfg.public_origin_authority.has_value() && cfg.public_origin_scheme.has_value()) {
-                if (!origin_matches(*origin, *cfg.public_origin_scheme, *cfg.public_origin_authority)) return false;
-            }
+        const auto site = req.match_header("Sec-Fetch-Site");
+        if (site.count > 1 || (site.count && !ascii_iequals(site.first, "same-origin"))) return false;
+        const auto origin = req.match_header("Origin");
+        if (origin.count > 1) return false;
+        if (origin.count == 1) {
+            if (origin.first == "null" || !origin_matches(origin.first, req.scheme, req.host)) return false;
+            if (admin_only_route && cfg.public_origin_authority && cfg.public_origin_scheme &&
+                !origin_matches(origin.first, *cfg.public_origin_scheme, *cfg.public_origin_authority)) return false;
         }
         return true;
     }
@@ -1144,15 +1140,15 @@ struct HttpServer::Impl : std::enable_shared_from_this<Impl> {
         if (!req.peer_is_loopback) {
             return make_pipeline_error(req, 403, "A local reverse proxy is required.");
         }
-        auto xff = req.header("X-Forwarded-For");
-        auto xfp = req.header("X-Forwarded-Proto");
-        if (req.header_count("X-Forwarded-For") != 1 || req.header_count("X-Forwarded-Proto") != 1 ||
-            !xff || !xfp || !is_valid_forwarded_ip(*xff) || (*xfp != "https" && *xfp != "http")) {
+        const auto xff = req.match_header("X-Forwarded-For");
+        const auto xfp = req.match_header("X-Forwarded-Proto");
+        if (xff.count != 1 || xfp.count != 1 || !is_valid_forwarded_ip(xff.first) ||
+            (xfp.first != "https" && xfp.first != "http")) {
             return make_pipeline_error(req, 400, "Invalid forwarding headers.");
         }
-        req.remote_ip = std::string(*xff);
-        req.scheme = std::string(*xfp);
-        req.is_https = (*xfp == "https");
+        req.remote_ip.assign(xff.first);
+        req.scheme.assign(xfp.first);
+        req.is_https = xfp.first == "https";
         if (!req.is_https) {
             return make_pipeline_error(req, 403, "Secure transport is required.");
         }
@@ -1254,7 +1250,8 @@ struct HttpServer::Impl : std::enable_shared_from_this<Impl> {
 
             const bool is_mutation = (req.method == Method::Post || req.method == Method::Put || req.method == Method::Delete);
             if (is_mutation) {
-                if (auto ed = req.header("Early-Data"); ed && *ed == "1") {
+                // Treat an ambiguous or invalid Early-Data signal conservatively.
+                if (req.header("Early-Data")) {
                     return make_pipeline_error(
                         req, 425, "Replay-sensitive mutation rejected in 0-RTT early data.", "early_data_rejected");
                 }

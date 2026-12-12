@@ -1019,6 +1019,22 @@ void run_microbenchmarks() {
     double route_ns = static_cast<double>(monotonic_ns() - t0) / 200000.0;
     std::cout << std::format("  Radix Router Param Match    : {:8.1f} ns/op\n", route_ns);
 
+    // Indexed field multiplicity is part of proxy and mutation admission.
+    http::Request headers;
+    for (int i = 0; i < 20; ++i) headers.add_header(std::format("X-Field-{}", i), "value");
+    headers.add_header_sv("x-forwarded-for", "192.0.2.58");
+    headers.add_header_sv("x-forwarded-proto", "https");
+    headers.add_header_sv("origin", "https://example.test");
+    headers.mark_headers_indexed();
+    t0 = monotonic_ns();
+    for (int i = 0; i < 200000; ++i) {
+        const auto n = headers.header_count("X-Forwarded-For") + headers.header_count("X-Forwarded-Proto") +
+                       headers.header_count("Origin") + headers.header_count("Sec-Fetch-Site");
+        sink = static_cast<std::uint8_t>(sink ^ n);
+    }
+    const auto counts_ns = static_cast<double>(monotonic_ns() - t0) / 200000.0;
+    std::cout << std::format("  Admission header counts (4) : {:8.1f} ns/op\n", counts_ns);
+
     // 6. Block-Max WAND search latency & LSM incremental 1-doc rebuild on 1,500 docs
     std::vector<contracts::PublishedArticleRecord> docs(1500);
     for (std::size_t i = 0; i < docs.size(); ++i) {

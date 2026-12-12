@@ -66,7 +66,7 @@ The same buffer accepts up to 64 plaintext spans and 64 KiB from HTTP/1.1 or HTT
   - Supports RFC 9113 request trailers and validates `PRIORITY` frames (discarding deprecated metadata).
   - Rapid-reset (CVE-2023-44487) cutoff at `MaxRapidResetScore = 128` and control-frame flood cutoff at `MaxControlFloodScore = 256` emit `GOAWAY(ENHANCE_YOUR_CALM)` and close.
   - Enforces Slowloris/stalled-window eviction, header-read (`10 s`), idle keep-alive (`30 s`), and write-stall (`30 s`) timeouts, and emits graceful `GOAWAY(NO_ERROR)` on idle close and `HttpServer::stop()`.
-  - Uniformly enforces RFC 8470 (`Early-Data: 1` on `POST`/`PUT`/`DELETE` -> `425 Too Early`).
+  - Uniformly enforces RFC 8470 (any `Early-Data` field on `POST`/`PUT`/`DELETE` -> `425 Too Early`).
 
 ## 4. Closed-Loop Adaptive Transport (`FSUSBLOG_ADAPTIVE_TRANSPORT=1`)
 

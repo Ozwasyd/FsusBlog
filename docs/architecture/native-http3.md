@@ -73,7 +73,7 @@
 - **Full Pipeline & Security Parity**:
   - Shares the identical `Router`, inline `PublicSnapshot` fast path (`GET`/`HEAD` with empty body), `general_work` / `cold_work` / `bulk_export_work` pools, GCRA per-IP rate limiters, `ImmediateConcurrencyLimiter`, pre-route V1 WAF shield, and canonical origin checks.
   - Enforces `:scheme == "https"` and marks `req.is_https = true` (`prepare_h3_request`).
-  - Uniformly enforces **RFC 8470**: `Early-Data: 1` on `POST`/`PUT`/`DELETE` fails closed with `425 Too Early`.
+  - Uniformly enforces **RFC 8470**: any `Early-Data` field on `POST`/`PUT`/`DELETE` fails closed with `425 Too Early`.
   - Receives `ServerPressureLevel` feedback every `100 ms`: under `High` pressure, clamps BDP receive windows back to `256 KiB` / `1 MiB`, throttles bidirectional stream replenishment headroom (`Normal: base`, `Elevated: max(8, base/2)`, `High: max(4, base/4)`), and tightens idle timeout while honoring the RFC 9000 `>= 3 * PTO` floor.
   - When active and `FSUSBLOG_ALT_SVC=1` (default), advertises `Alt-Svc: h3=":<local_h3_port>"; ma=86400` on HTTP/1.1, HTTP/2, and HTTP/3 responses.
 

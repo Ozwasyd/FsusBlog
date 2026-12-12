@@ -298,12 +298,8 @@ namespace {
 } // namespace
 
 void Request::index_header_slot(std::string_view name, std::size_t idx) noexcept {
-    if (idx >= 32767) return;
     const int slot = classify_fast_header(name);
-    if (slot >= 0 && fast_hdr_idx_[static_cast<std::size_t>(slot)] < 0) {
-        fast_hdr_idx_[static_cast<std::size_t>(slot)] = static_cast<std::int16_t>(idx);
-        if (slot == 11) accepts_gzip_cached_ = -1;
-    }
+    if (slot >= 0) set_fast_header_slot(static_cast<std::size_t>(slot), idx);
 }
 
 void Request::add_header(std::string&& name, std::string&& value) {
@@ -322,10 +318,8 @@ std::optional<std::string_view> Request::header(std::string_view name) const noe
     if (fast_hdr_indexed_) [[likely]] {
         const int slot = classify_fast_header(name);
         if (slot >= 0) {
-            const std::int16_t idx = fast_hdr_idx_[static_cast<std::size_t>(slot)];
-            if (idx >= 0 && static_cast<std::size_t>(idx) < headers.size()) {
-                return headers[static_cast<std::size_t>(idx)].value;
-            }
+            const auto entry = fast_headers_[static_cast<std::size_t>(slot)];
+            if (entry.count && entry.first < headers.size()) return headers[entry.first].value;
             return std::nullopt;
         }
     }
@@ -341,12 +335,12 @@ bool Request::accepts_gzip() const noexcept {
     }
     std::string_view sv;
     if (fast_hdr_indexed_) [[likely]] {
-        const std::int16_t idx = fast_hdr_idx_[11];
-        if (idx < 0 || static_cast<std::size_t>(idx) >= headers.size()) {
+        const auto entry = fast_headers_[11];
+        if (!entry.count || entry.first >= headers.size()) {
             accepts_gzip_cached_ = 0;
             return false;
         }
-        sv = headers[static_cast<std::size_t>(idx)].value;
+        sv = headers[entry.first].value;
     } else {
         auto ae = header("Accept-Encoding");
         if (!ae) {
@@ -389,12 +383,19 @@ bool Request::accepts_gzip() const noexcept {
     return false;
 }
 
-std::size_t Request::header_count(std::string_view name) const noexcept {
-    std::size_t n = 0;
-    for (const auto& h : headers) {
-        if (ascii_iequals(h.name, name)) ++n;
+Request::HeaderMatch Request::match_header(std::string_view name) const noexcept {
+    if (fast_hdr_indexed_) [[likely]] {
+        if (const int slot = classify_fast_header(name); slot >= 0) {
+            const auto entry = fast_headers_[static_cast<std::size_t>(slot)];
+            if (entry.count && entry.first < headers.size()) return {headers[entry.first].value, entry.count};
+            return {};
+        }
     }
-    return n;
+    HeaderMatch match;
+    for (const auto& h : headers) {
+        if (ascii_iequals(h.name, name) && match.count++ == 0) match.first = h.value;
+    }
+    return match;
 }
 
 std::optional<std::string_view> Request::cookie(std::string_view name) const noexcept {

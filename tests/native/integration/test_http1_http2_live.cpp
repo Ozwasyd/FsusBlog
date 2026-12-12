@@ -429,6 +429,10 @@ void test_http1_fragmented_body_pipeline() {
         exchange(n, "Origin: https://localhost\r\n", "HTTP/1.1 200 ");
     exchange(65537, "Early-Data: 1\r\n", "HTTP/1.1 425 ");
     exchange(65537, "Origin: https://other.example\r\n", "HTTP/1.1 403 ");
+    exchange(65537, "Early-Data: unknown\r\n", "HTTP/1.1 425 ");
+    exchange(65537, "Early-Data: 0\r\nearly-data: 1\r\n", "HTTP/1.1 425 ");
+    exchange(65537, "Origin: https://localhost\r\norigin: https://localhost\r\n", "HTTP/1.1 403 ");
+    exchange(65537, "Sec-Fetch-Site: same-origin\r\nsec-fetch-site: cross-site\r\n", "HTTP/1.1 403 ");
     secure.stop();
 }
 

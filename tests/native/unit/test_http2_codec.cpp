@@ -399,6 +399,19 @@ void test_http2_request_and_response_fields() {
     check(response.status == 200 && std::ranges::equal(response.owned_body, as_bytes("yes")),
           "HTTP/2 HEAD reaches the existing GET fallback route");
 
+    for (const bool secure : {false, true}) {
+        fields = ordinary();
+        fields[1].value = secure ? "https" : "http";
+        fields.push_back({"origin", "https://localhost"});
+        fields.push_back({"origin", "https://localhost"});
+        fields.push_back({"sec-fetch-site", "same-origin"});
+        const auto status = secure ? http::prepare_h3_request(fields, true, req, length)
+                                   : http::prepare_h2c_request(fields, true, req, length);
+        check(status == Status::Ok && req.header_count("Origin") == 2 && req.header_count("Cookie") == 1 &&
+              req.header_count("Sec-Fetch-Site") == 1,
+              "Multiplexed requests preserve duplicate origin fields and count coalesced cookies once");
+    }
+
     fields = ordinary();
     fields[0].value = "POST";
     fields.back().value = "12";
