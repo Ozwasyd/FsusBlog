@@ -340,8 +340,7 @@ void test_wait_free_striped_rcu() {
     const std::weak_ptr<const TrackedGen> first_owner = first;
     rcu.store(std::move(first));
 
-    // Thread 1 simulates a preempted/paused reader holding a ReadGuard on gen 1 for 25ms
-    // while 500 rapid generations are published and 4 active readers execute wait-free reads!
+    // Hold generation 1 until the writer and all four readers have made progress.
     std::atomic<bool> guard_pinned{false};
     std::atomic<bool> release_guard{false};
     std::atomic<bool> paused_saw_live{false};
@@ -360,28 +359,46 @@ void test_wait_free_striped_rcu() {
     }
 
     std::atomic<bool> stop_readers{false};
-    std::atomic<std::uint64_t> active_reads{0};
+    std::array<std::uint64_t, 4> reads{};
     std::atomic<bool> invalid_gen{false};
+    std::latch started(4), sampled(4);
     std::vector<std::jthread> readers;
-    for (int t = 0; t < 4; ++t) {
-        readers.emplace_back([&]() {
+    for (std::size_t t = 0; t < reads.size(); ++t) {
+        readers.emplace_back([&, t]() {
             std::int64_t last_seen = 0;
+            std::uint64_t pairs = 0;
+            bool reported = false;
             while (!stop_readers.load(std::memory_order_acquire)) {
                 auto sp = rcu.load();
                 auto rg = rcu.read_guard();
-                if (!sp || !rg || sp->gen < 1 || sp->gen > 501 || rg->gen < 1 || rg->gen > 501 || sp->gen < last_seen) {
+                if (!sp || !rg || sp->gen < 1 || sp->gen > 501 || rg->gen < sp->gen || rg->gen > 501 || sp->gen < last_seen) {
                     invalid_gen.store(true, std::memory_order_release);
                     break;
                 }
-                last_seen = sp->gen;
-                active_reads.fetch_add(2, std::memory_order_relaxed);
+                last_seen = rg->gen;
+                if (++pairs == 1) started.count_down();
+                if (!reported && pairs >= 128 && last_seen >= 251) {
+                    sampled.count_down();
+                    reported = true;
+                }
             }
+            reads[t] = pairs * 2;
         });
     }
 
-    // Publish 500 rapid generations while paused_reader holds gen 1!
+    // Thread construction does not guarantee scheduling. Checkpoint all readers
+    // before the first publication and halfway through, without serializing loads.
+    auto await_readers = [&](std::latch& checkpoint) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!checkpoint.try_wait() && !invalid_gen.load(std::memory_order_acquire) &&
+               std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+        return checkpoint.try_wait();
+    };
+    const bool all_started = await_readers(started);
+    bool all_sampled = false;
     for (std::int64_t g = 2; g <= 501; ++g) {
         rcu.store(std::make_shared<TrackedGen>(g, &destroyed, nullptr));
+        if (g == 251) all_sampled = await_readers(sampled);
     }
     check(gen1_alive.load(std::memory_order_acquire),
           "WaitFreeStripedRcu: gen 1 MUST NOT be destroyed while paused ReadGuard is active");
@@ -393,8 +410,10 @@ void test_wait_free_striped_rcu() {
 
     stop_readers.store(true, std::memory_order_release);
     readers.clear();
-    check(!invalid_gen.load(std::memory_order_acquire) && active_reads.load() > 1000,
-          "WaitFreeStripedRcu: 4 concurrent readers saw monotonic valid generations without blocking");
+    check(!invalid_gen.load(std::memory_order_acquire),
+          "WaitFreeStripedRcu: consecutive loads and guards see monotonic valid generations");
+    check(all_started && all_sampled && std::ranges::all_of(reads, [](auto n) { return n >= 256; }),
+          "WaitFreeStripedRcu: all four readers saw the intermediate publication and made at least 256 reads each");
 
     rcu.try_reclaim_retired([](std::shared_ptr<const TrackedGen>) noexcept {});
     rcu.reset_all([](std::shared_ptr<const TrackedGen>) noexcept {});
@@ -515,7 +534,7 @@ void test_wait_free_striped_rcu() {
 
     std::cout << std::format(
         "  [PASS] Strictly Wait-Free Striped RCU (paused-reader safety across 500 swaps, {} concurrent reads, 501/501 reclaimed, RcuBorrowPin verified)\n",
-        active_reads.load());
+        std::accumulate(reads.begin(), reads.end(), std::uint64_t{0}));
 }
 
 void test_mpsc_in_place_lifetimes() {
