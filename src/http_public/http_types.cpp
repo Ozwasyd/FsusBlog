@@ -8,6 +8,7 @@ module fsus.http.types;
 
 import std;
 import fsus.types;
+import fsus.sys;
 import fsus.aeds;
 import fsus.http2.hpack;
 
@@ -656,7 +657,7 @@ Response::Response(Response&& other) noexcept
       use_static_security_headers(other.use_static_security_headers),
       deferred_registration(std::move(other.deferred_registration)),
       deferred_work(std::move(other.deferred_work)),
-      sendfile_fd(other.sendfile_fd),
+      sendfile_fd(std::move(other.sendfile_fd)),
       sendfile_offset(other.sendfile_offset),
       sendfile_length(other.sendfile_length),
       sendfile_burst_bytes(other.sendfile_burst_bytes),
@@ -709,7 +710,7 @@ Response& Response::operator=(Response&& other) noexcept {
         use_static_security_headers = other.use_static_security_headers;
         deferred_registration = std::move(other.deferred_registration);
         deferred_work = std::move(other.deferred_work);
-        sendfile_fd = other.sendfile_fd;
+        sendfile_fd = std::move(other.sendfile_fd);
         sendfile_offset = other.sendfile_offset;
         sendfile_length = other.sendfile_length;
         sendfile_burst_bytes = other.sendfile_burst_bytes;
@@ -736,7 +737,7 @@ Response::Response(const Response& other)
       use_static_security_headers(other.use_static_security_headers),
       deferred_registration(other.deferred_registration),
       deferred_work(other.deferred_work),
-      sendfile_fd(other.sendfile_fd),
+      sendfile_fd(other.sendfile_fd.valid() ? other.sendfile_fd.duplicate() : sys::FileFd{}),
       sendfile_offset(other.sendfile_offset),
       sendfile_length(other.sendfile_length),
       sendfile_burst_bytes(other.sendfile_burst_bytes),

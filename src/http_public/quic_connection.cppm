@@ -55,6 +55,10 @@ struct QuicConnectionStats {
     std::int64_t min_rtt_ns = 0;
     std::size_t cwnd_bytes = 0;
     std::size_t bytes_in_flight = 0;
+    std::size_t recovery_packets = 0;
+    std::size_t recovery_slots = 0;
+    std::uint64_t key_updates = 0;
+    std::uint64_t failed_auth = 0;
 };
 
 // Complete RFC 9000 / 9001 / 9002 QUIC v1 Connection State Machine with:
@@ -95,6 +99,26 @@ public:
     // Zero-copy variant: unprotects headers in place on the caller's mutable RX buffer.
     [[nodiscard]] bool on_datagram_inplace(std::span<std::uint8_t> datagram, std::int64_t now_ns);
 
+    // A live connection can ignore an unauthenticated or duplicate datagram.
+    [[nodiscard]] bool accepted_datagram() const noexcept { return accepted_datagram_; }
+
+    using PathToken = std::array<std::uint8_t, 8>;
+    struct PathPacket {
+        std::uint64_t number = 0;
+        bool non_probing = false;
+        bool confirmed = false;
+        std::optional<PathToken> challenge;
+    };
+    // Only failed-authentication accounting can change while inspecting a new endpoint.
+    [[nodiscard]] std::optional<PathPacket> inspect_path(
+        std::span<const std::uint8_t> datagram, const PathToken* expected);
+    [[nodiscard]] std::size_t build_path_probe(std::span<std::uint8_t> dst, std::int64_t now_ns,
+        const PathToken* challenge, const PathToken* response, std::size_t received);
+    [[nodiscard]] bool newer_path_packet(std::uint64_t pn) const noexcept {
+        const auto& largest = spaces_[SpaceApp].largest_rx_pn;
+        return !largest || pn > *largest;
+    }
+
     // Generate & emit ready QUIC datagrams (coalescing Initial/Handshake/1-RTT when appropriate)
     // subject to anti-amplification, congestion window, and pacing. Returns number of datagrams emitted.
     std::size_t poll_transmit(std::int64_t now_ns, DatagramSinkRef sink, std::size_t max_datagrams = 16);
@@ -104,6 +128,9 @@ public:
         DirectSlotAcquireRef acquire_slot,
         DirectSlotCommitRef commit_slot,
         std::size_t max_datagrams = 16);
+
+    // Start a confirmed 1-RTT key phase without resetting the packet number space.
+    [[nodiscard]] bool initiate_key_update(std::int64_t now_ns) noexcept;
 
     // Advance loss detection, PTO, ACK delay, and idle timeouts.
     void on_timeout(std::int64_t now_ns);
@@ -157,6 +184,10 @@ public:
     [[nodiscard]] bool is_closed() const noexcept { return state_ == QuicState::Closed; }
     [[nodiscard]] bool is_draining() const noexcept { return state_ == QuicState::Draining; }
     [[nodiscard]] const ConnectionId& local_cid() const noexcept { return local_scid_; }
+    // The owning UDP router reserves this ID before it can go on the wire.
+    [[nodiscard]] bool offer_registered_cid(const ConnectionId& cid);
+    [[nodiscard]] const ConnectionId& spare_cid() const noexcept { return spare_scid_; }
+    [[nodiscard]] bool rotate_peer_cid() noexcept;
     [[nodiscard]] const ConnectionId& peer_cid() const noexcept { return peer_cid_; }
     [[nodiscard]] const ConnectionId& original_dcid() const noexcept { return original_dcid_; }
     [[nodiscard]] const std::string& peer_sni() const noexcept;
@@ -181,6 +212,9 @@ private:
         std::uint64_t offset = 0;
         std::size_t length = 0;
         bool fin = false;
+        // MAX_STREAM_DATA stores the advertised limit in offset. It neither
+        // pins the stream slot nor participates in STREAM byte accounting.
+        bool credit_only = false;
     };
 
     template <typename T, std::size_t InlineCap>
@@ -265,110 +299,100 @@ private:
         std::int64_t sent_ns = 0;
         std::size_t bytes = 0;
         bool ack_eliciting = false;
-        bool in_flight = false;
         bool has_handshake_done = false;
+        bool has_new_cid = false;
+        bool has_max_data = false;
+        bool has_max_streams_bidi = false;
+        bool has_max_streams_uni = false;
         SmallList<ByteRange, 2> crypto_ranges;
         SmallList<SentStreamChunk, 2> stream_chunks;
+
+        template <typename Fn>
+        void for_each_tx_chunk(Fn&& fn) const {
+            stream_chunks.for_each([&](const SentStreamChunk& sc) {
+                if (!sc.credit_only) fn(sc);
+            });
+        }
     };
 
-    // O(1) PN-indexed circular ring buffer for unacknowledged SentPackets (RFC 9002).
-    // Supports direct PN lookup, O(1) erase/pop_front, and strictly O(newly_acked) ACK range walks.
+    // Index by insertion order, not packet number. A run of ACK-only packets
+    // creates no holes and needs no retransmission or congestion-control state.
     struct SentPacketRing {
+        static constexpr std::size_t MaxLive = 16 * 1024;
         std::vector<SentPacket> slots;
-        std::vector<std::uint8_t> live;
-        std::uint64_t head_pn = 0;
-        std::uint64_t tail_pn = 0; // exclusive upper bound
+        std::size_t head = 0;
+        std::size_t span = 0;
         std::size_t live_count = 0;
 
         [[nodiscard]] bool empty() const noexcept { return live_count == 0; }
-        [[nodiscard]] std::size_t size() const noexcept { return live_count; }
+        [[nodiscard]] bool full() const noexcept { return live_count == MaxLive; }
 
-        void clear() noexcept {
-            std::ranges::fill(live, std::uint8_t{0});
-            head_pn = 0;
-            tail_pn = 0;
-            live_count = 0;
+        [[nodiscard]] SentPacket& at(std::size_t index) noexcept {
+            return slots[(head + index) & (slots.size() - 1)];
         }
 
-        void grow_to(std::size_t need) {
-            std::size_t cap = slots.empty() ? 64 : slots.size();
-            while (cap < need) cap <<= 1;
-            std::vector<SentPacket> ns(cap);
-            std::vector<std::uint8_t> nl(cap, 0);
-            const std::size_t old_mask = slots.empty() ? 0 : (slots.size() - 1);
-            const std::size_t new_mask = cap - 1;
-            for (std::uint64_t pn = head_pn; pn < tail_pn; ++pn) {
-                const std::size_t oi = static_cast<std::size_t>(pn) & old_mask;
-                if (live[oi]) {
-                    const std::size_t ni = static_cast<std::size_t>(pn) & new_mask;
-                    ns[ni] = std::move(slots[oi]);
-                    nl[ni] = 1;
+        [[nodiscard]] const SentPacket* first_ack_eliciting() noexcept {
+            for (std::size_t i = 0; i < span; ++i) {
+                const auto& pkt = at(i);
+                if (pkt.bytes && pkt.ack_eliciting) return &pkt;
+            }
+            return nullptr;
+        }
+
+        void make_room() {
+            const auto cap = std::max<std::size_t>(8, std::bit_ceil(2 * live_count));
+            std::vector<SentPacket> next(cap);
+            std::size_t n = 0;
+            for (std::size_t i = 0; i < span; ++i) {
+                auto& pkt = at(i);
+                if (pkt.bytes) next[n++] = std::move(pkt);
+            }
+            slots = std::move(next);
+            head = 0;
+            span = live_count;
+        }
+
+        void push_back(SentPacket&& pkt) {
+            if (span == slots.size()) make_room();
+            at(span++) = std::move(pkt);
+            ++live_count;
+        }
+
+        // Packet numbers remain sorted even in retired slots. Contiguous ranges
+        // use a direct index. Search gaps without iterating over absent numbers.
+        template <typename Retire>
+        void retire_range(std::uint64_t lo, std::uint64_t hi, Retire&& retire) {
+            if (!span || at(0).pn > hi || at(span - 1).pn < lo) return;
+            std::size_t i = 0;
+            if (lo > at(0).pn) {
+                const auto distance = lo - at(0).pn;
+                if (distance < span && at(distance).pn == lo) {
+                    i = distance;
+                } else {
+                    auto end = std::min<std::size_t>(span, distance);
+                    while (i < end) {
+                        const auto mid = (i + end) / 2;
+                        if (at(mid).pn < lo) i = mid + 1;
+                        else end = mid;
+                    }
                 }
             }
-            slots = std::move(ns);
-            live = std::move(nl);
-        }
-
-        void push_back(SentPacket pkt) {
-            const std::uint64_t pn = pkt.pn;
-            if (live_count == 0) {
-                if (slots.empty()) grow_to(64);
-                head_pn = pn;
-                tail_pn = pn + 1;
+            for (; i < span; ++i) {
+                auto& pkt = at(i);
+                if (pkt.pn > hi) break;
+                if (pkt.bytes && retire(pkt)) {
+                    pkt.bytes = 0;
+                    --live_count;
+                }
+            }
+            if (empty()) {
+                span = 0;
+                head = 0;
             } else {
-                const std::uint64_t span = (pn >= head_pn) ? (pn - head_pn + 1) : 1;
-                if (span > slots.size()) grow_to(static_cast<std::size_t>(span));
-                if (pn + 1 > tail_pn) tail_pn = pn + 1;
-            }
-            const std::size_t idx = static_cast<std::size_t>(pn) & (slots.size() - 1);
-            slots[idx] = std::move(pkt);
-            if (!live[idx]) {
-                live[idx] = 1;
-                ++live_count;
-            }
-        }
-
-        [[nodiscard]] SentPacket* find_live(std::uint64_t pn) noexcept {
-            if (live_count == 0 || pn < head_pn || pn >= tail_pn) return nullptr;
-            const std::size_t idx = static_cast<std::size_t>(pn) & (slots.size() - 1);
-            return live[idx] ? &slots[idx] : nullptr;
-        }
-
-        [[nodiscard]] const SentPacket* front_live() const noexcept {
-            if (live_count == 0) return nullptr;
-            const std::size_t idx = static_cast<std::size_t>(head_pn) & (slots.size() - 1);
-            return live[idx] ? &slots[idx] : nullptr;
-        }
-
-        void advance_head() noexcept {
-            if (live_count == 0) {
-                head_pn = tail_pn;
-                return;
-            }
-            const std::size_t mask = slots.size() - 1;
-            while (head_pn < tail_pn && !live[static_cast<std::size_t>(head_pn) & mask]) {
-                ++head_pn;
-            }
-        }
-
-        void erase_pn(std::uint64_t pn) noexcept {
-            if (live_count == 0 || pn < head_pn || pn >= tail_pn) return;
-            const std::size_t idx = static_cast<std::size_t>(pn) & (slots.size() - 1);
-            if (!live[idx]) return;
-            live[idx] = 0;
-            slots[idx].crypto_ranges.overflow.clear();
-            slots[idx].stream_chunks.overflow.clear();
-            --live_count;
-            if (pn == head_pn) advance_head();
-        }
-
-        template <typename Fn>
-        void for_each_live(Fn&& fn) const {
-            if (live_count == 0) return;
-            const std::size_t mask = slots.size() - 1;
-            for (std::uint64_t pn = head_pn; pn < tail_pn; ++pn) {
-                const std::size_t idx = static_cast<std::size_t>(pn) & mask;
-                if (live[idx]) fn(slots[idx]);
+                while (!slots[head].bytes) {
+                    head = (head + 1) & (slots.size() - 1);
+                    --span;
+                }
             }
         }
     };
@@ -379,11 +403,14 @@ private:
         std::int64_t largest_rx_time_ns = 0;
         std::optional<std::uint64_t> largest_acked;
         std::vector<AckRange> rx_ranges; // Descending by largest PN
+        std::uint64_t rx_floor = 0; // Never accept numbers forgotten by the bounded ACK set.
         bool ack_needed = false;
         std::uint32_t ack_eliciting_rx = 0;
         std::int64_t ack_deadline_ns = 0;
 
         SentPacketRing sent_packets;
+        std::uint64_t last_ack_only_pn = 0;
+        std::int64_t last_ack_only_sent_ns = 0;
         std::size_t ack_eliciting_in_flight = 0;
         std::int64_t last_ack_eliciting_sent_ns = 0;
         std::int64_t loss_time_ns = 0;
@@ -535,6 +562,9 @@ private:
     ConnectionId local_scid_{};
     ConnectionId peer_cid_{};
     ConnectionId original_dcid_{};
+    ConnectionId spare_scid_{};
+    ConnectionId spare_peer_cid_{};
+    std::array<std::uint8_t, 16> spare_reset_token_{};
     std::array<std::uint8_t, 16> stateless_reset_token_{};
 
     std::unique_ptr<Tls13QuicServer> tls_server_;
@@ -545,9 +575,22 @@ private:
     bool handshake_confirmed_ = false;
     bool send_handshake_done_ = false;
     bool send_new_cid_ = false;
+    bool spare_cid_issued_ = false;
+    bool spare_cid_retired_ = false;
+    bool initial_cid_retired_ = false;
+    bool peer_cid_rotated_ = false;
     bool peer_address_validated_ = false;
+    bool accepted_datagram_ = false;
     bool tx_key_phase_ = false;
     bool rx_key_phase_ = false;
+    bool key_probe_pending_ = false;
+    std::uint64_t tx_key_first_pn_ = 0;
+    std::uint64_t rx_key_min_pn_ = 0;
+    std::uint64_t rx_key_floor_ = 0;
+    std::int64_t tx_update_after_ns_ = 0;
+    std::int64_t prev_rx_until_ns_ = 0;
+    std::uint64_t key_updates_ = 0;
+    std::uint64_t failed_auth_ = 0;
     PacketKeys next_rx_app_keys_{};
     PacketKeys prev_rx_app_keys_{};
 
@@ -607,6 +650,7 @@ private:
     bool has_rtt_sample_ = false;
     std::uint32_t pto_count_ = 0;
     std::int64_t pto_deadline_ns_ = 0;
+    PnSpace pto_space_ = SpaceInitial;
     std::array<std::uint8_t, NumSpaces> probe_packets_{};
 
     std::size_t max_datagram_size_ = 1200;
@@ -619,7 +663,7 @@ private:
 
     // Pending PATH_RESPONSE & CONNECTION_CLOSE
     std::optional<std::array<std::uint8_t, 8>> pending_path_response_;
-    bool close_pending_ = false;
+    std::uint8_t close_spaces_ = 0;
     bool close_is_app_ = false;
     std::uint64_t close_error_code_ = 0;
     std::uint64_t close_frame_type_ = 0;
@@ -636,7 +680,7 @@ private:
     void init_common(std::int64_t now_ns);
     void apply_peer_transport_params(const TransportParameters& tp);
     void record_rx_pn(PnSpace space, std::uint64_t pn, bool ack_eliciting, std::int64_t now_ns);
-    [[nodiscard]] bool process_decrypted_payload(PnSpace space, std::span<const std::uint8_t> payload, std::int64_t now_ns, bool& out_ack_eliciting);
+    [[nodiscard]] bool process_decrypted_payload(PnSpace space, const ConnectionId& dcid, std::span<const std::uint8_t> payload, std::int64_t now_ns, bool& out_ack_eliciting);
     [[nodiscard]] bool on_crypto_frame(PnSpace space, std::uint64_t offset, std::span<const std::uint8_t> data, std::int64_t now_ns);
     [[nodiscard]] bool on_stream_frame(const ParsedFrame& f, std::int64_t now_ns);
     void on_ack_frame(PnSpace space, const ParsedFrame& f, std::int64_t now_ns);
@@ -644,10 +688,21 @@ private:
     void detect_lost_packets(PnSpace space, std::int64_t now_ns);
     void on_packet_lost(PnSpace space, const SentPacket& pkt);
     void on_congestion_event(std::int64_t sent_time_ns) noexcept;
-    void arm_loss_and_pto_timers(std::int64_t now_ns) noexcept;
+    void rotate_tx_keys() noexcept;
+    void expire_previous_keys(std::int64_t now_ns) noexcept;
+    void account_auth_failure() noexcept;
+    [[nodiscard]] bool prepare_tx_keys(PnSpace space, std::int64_t now_ns);
+    [[nodiscard]] std::int64_t base_pto_ns(PnSpace space) const noexcept;
+    void arm_loss_and_pto_timers() noexcept;
     void maybe_grow_bdp_windows(std::int64_t now_ns) noexcept;
     void maybe_replenish_peer_streams() noexcept;
     void discard_space(PnSpace space) noexcept;
+    [[nodiscard]] bool accepts_app_cid(const ConnectionId& id) const noexcept {
+        if (id == local_scid_) return !initial_cid_retired_;
+        return spare_cid_issued_ && !spare_cid_retired_ && id == spare_scid_;
+    }
+    [[nodiscard]] std::size_t seal_packet(PnSpace space, std::span<std::uint8_t> dst, std::size_t pn_len,
+                                          std::span<const std::uint8_t> payload, SentPacket&& rec);
     [[nodiscard]] std::size_t build_space_packet(PnSpace space, std::span<std::uint8_t> dst, std::size_t max_bytes,
                                                  std::int64_t now_ns, std::size_t min_packet_bytes, bool& out_ack_eliciting);
     [[nodiscard]] std::size_t find_stream_slot(std::uint64_t stream_id) const noexcept;

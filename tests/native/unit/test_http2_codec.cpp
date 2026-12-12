@@ -948,7 +948,7 @@ void test_http2_file_prefetch() {
         http::Response r;
         r.status = id == 3 ? 206 : 200;
         r.set_content_type("application/octet-stream");
-        r.sendfile_fd = f.release();
+        r.sendfile_fd = std::move(f);
         r.sendfile_offset = offset;
         r.sendfile_length = contents.size();
         if (id == 3 || public_file) {
@@ -1128,6 +1128,17 @@ void test_http2_file_prefetch() {
     check(pump() == 0 && out.size() == 1 && out.back().type == 3 && out.back().id == 15 &&
           out.back().payload == std::vector<std::uint8_t>{0, 0, 0, 8} && !conn.active(),
           "Revocation discards the rest of a large buffered burst window");
+
+    valid = true;
+    check(conn.accept({get_req, 17, 1, 5}, sink, disp) && pump() == 0 && pending &&
+          pending->result->length > frame_bytes, "Prepare a multi-frame read before a concurrent file truncation");
+    auto short_read = pending->result;
+    finish_read();
+    --short_read->received;
+    out.clear();
+    check(pump() == 0 && out.size() == 1 && out.back().type == 3 && out.back().id == 17 &&
+          out.back().payload == std::vector<std::uint8_t>{0, 0, 0, 2} && !conn.active(),
+          "A short read resets the stream without releasing a partial DATA window");
 }
 
 void test_http2_adaptive_transport() {
@@ -1439,6 +1450,15 @@ void test_http2_late_completion() {
           connection.complete(3,http::Response::text("fresh"),sink) && frames == before + 1 &&
           connection.pump(sink) == 5 && frames == before + 2,
           "Late HTTP/2 completion cannot emit data on a cancelled stream");
+    http::Response stale_file;
+    stale_file.sendfile_fd = sys::FileFd::create_unlinked_temp();
+    const auto stale_fd = stale_file.sendfile_fd.native();
+    stale_file.sendfile_fd.write_all(as_bytes("late"));
+    stale_file.sendfile_length = 4;
+    check(connection.complete(1, std::move(stale_file), sink), "Discard a late file response");
+    std::array<std::uint8_t, 4> discarded{};
+    check(!stale_file.sendfile_fd.valid() && sys::pread_fd(stale_fd, discarded, 0) < 0,
+          "A cancelled stream releases its discarded response descriptor");
 }
 
 void test_http2_short_write_queue() {
@@ -1550,6 +1570,56 @@ void test_http2_output_gather_batch() {
     check(queue.empty() && calls == 4 && actual == expected, "32 frames use four gather writes in order");
 }
 
+void test_http2_tls_gather_budget() {
+    using namespace http2;
+    OutputQueue queue;
+    auto owner = std::make_shared<http::Response>(http::Response::text(std::string(257, 'a')));
+    std::weak_ptr<const http::Response> life = owner;
+    std::array<std::uint8_t, FrameHeaderSize> header{};
+    std::vector<std::uint8_t> expected, actual;
+    for (unsigned i = 0; i < 90; ++i) {
+        const auto bytes = std::span(owner->owned_body).first(i + 1);
+        check(write_frame_header(header, i + 1, 0, i == 89 ? 1 : 0, 1) &&
+              queue.push(header, bytes, owner), "Stage borrowed DATA for TLS");
+        expected.insert(expected.end(), header.begin(), header.end());
+        expected.insert(expected.end(), bytes.begin(), bytes.end());
+    }
+    owner.reset();
+    unsigned calls = 0;
+    std::size_t limit = 0;
+    bool full_batch = false;
+    auto seal = [&](std::span<const OutputQueue::Plaintext> parts) {
+        ++calls;
+        check(!parts.empty() && parts.size() <= OutputQueue::TlsSpanCap, "Respect TLS gather capacity");
+        full_batch |= parts.size() == OutputQueue::TlsSpanCap;
+        const auto begin = actual.size();
+        for (auto part : parts) actual.insert(actual.end(), part.begin(), part.end());
+        check(begin < actual.size() && actual.size() - begin <= limit, "Respect TLS plaintext budget");
+        return true;
+    };
+    check(queue.flush_tls(0, seal) == WriteResult::Blocked && calls == 0, "Zero budget never seals a record");
+    check(queue.flush_tls(1, [](auto) { return false; }) == WriteResult::Failed && !life.expired(),
+          "A rejected seal leaves the DATA owner with the queue");
+    constexpr std::array<std::size_t, 6> limits{1, 8, 6, 65536, 333, 2};
+    while (!queue.empty() && calls < 24) {
+        limit = limits[calls % limits.size()];
+        check(queue.flush_tls(limit, seal) == WriteResult::Progress, "Drain across headers and partial payloads");
+        check(life.expired() == queue.empty(), "Pin borrowed data until the final seal");
+    }
+    check(queue.empty() && actual == expected && full_batch, "TLS byte and span limits preserve the wire image");
+
+    owner = std::make_shared<http::Response>(http::Response::text("cancel"));
+    life = owner;
+    check(write_frame_header(header, 6, 0, 1, 3) && queue.push(header, owner->owned_body, owner),
+          "Stage a response before cancelling its connection");
+    owner.reset();
+    limit = 11;
+    check(queue.flush_tls(limit, seal) == WriteResult::Progress && !life.expired(), "A partial frame remains charged");
+    queue.reset_for_reuse();
+    check(life.expired() && queue.empty() && queue.flush_tls(limit, seal) == WriteResult::Empty,
+          "Reusing the connection drops pending references");
+}
+
 void test_http2_interleaved_output_owners() {
     using namespace http2;
     OutputQueue queue;
@@ -1611,7 +1681,7 @@ void test_http2_output_ring_wraparound() {
         }
         return total;
     };
-    // Fill 12 inline frames, flush 10 (head wraps), then push 120 more -> grows 16 -> 32 -> 64 -> 128!
+    // Partially drain the inline ring before forcing two growth steps.
     for (std::uint32_t i = 0; i < 12; ++i) check(push_ctrl(i), "Push initial 12 frames into inline ring");
     const OutputQueue::Write take_ten = [&](auto spans, bool&) -> std::ptrdiff_t {
         std::ptrdiff_t budget = 10 * static_cast<std::ptrdiff_t>(FrameHeaderSize + 4);
@@ -1638,7 +1708,7 @@ void test_http2_output_ring_wraparound() {
 void test_http2_phase12_slab_shared_pin_and_fast_headers() {
     using namespace http2;
 
-    // 1. OutputQueue circular header copy slab wraparound + overflow fallback (>4096B)
+    // 1. OutputQueue circular header copy slab wraparound and overflow fallback
     {
         OutputQueue queue;
         std::vector<std::uint8_t> expected;
@@ -1659,12 +1729,21 @@ void test_http2_phase12_slab_shared_pin_and_fast_headers() {
             expected.insert(expected.end(), hdr.begin(), hdr.end());
             expected.insert(expected.end(), pay.begin(), pay.end());
         };
-        // Push 5 x 3000B (15000B inside 16384B slab), flush partially, then push 3 x 3000B (wraps to offset 0!)
-        for (std::uint32_t i = 0; i < 5; ++i) push_hdr(2 * i + 1, 3000, static_cast<std::uint8_t>(0x10 + i));
-        check(queue.flush(collect) == WriteResult::Progress, "Flush first slab batch");
-        for (std::uint32_t i = 5; i < 12; ++i) push_hdr(2 * i + 1, 3000, static_cast<std::uint8_t>(0x20 + i));
-        // Push an oversized 5000B frame (exceeds 4096B slab max entry -> heap fallback)
-        push_hdr(99, 5000, 0xAB);
+        // Leave 16,321 B free at the tail of the 128 KiB slab. Free two whole
+        // entries and one byte. The next entry wraps, charging the tail padding.
+        constexpr std::size_t payload = 16384;
+        for (std::uint32_t i = 0; i < 7; ++i) push_hdr(2 * i + 1, payload, static_cast<std::uint8_t>(i + 1));
+        const auto cut = 2 * (payload + FrameHeaderSize) + 1;
+        const auto seal = [&](std::span<const OutputQueue::Plaintext> parts) {
+            check(parts.size() == 1 && parts.front().size() == cut, "Bound the contiguous TLS slab prefix");
+            actual.insert(actual.end(), parts.front().begin(), parts.front().end());
+            return true;
+        };
+        check(queue.flush_tls(cut, seal) == WriteResult::Progress, "Partially seal the first slab batch");
+        push_hdr(15, payload, 0x71);
+        push_hdr(17, payload, 0x72);
+        push_hdr(19, payload, 0x73); // No slab space
+        push_hdr(21, payload + 1, 0x74); // Larger than the slab entry cap
         while (!queue.empty()) check(queue.flush(collect) == WriteResult::Progress, "Drain slab + fallback frames");
         check(actual == expected, "Circular copy slab preserves exact bytes across wraparound and heap fallback");
     }
@@ -2197,6 +2276,7 @@ const fsus::test::Registrar reg_h2_adaptive{"http2", "adaptive_transport", fsus:
 const fsus::test::Registrar reg_h2_late{"http2", "late_completion", fsus::test::Tier::Fast, test_http2_late_completion};
 const fsus::test::Registrar reg_h2_short_write{"http2", "short_write_queue", fsus::test::Tier::Fast, test_http2_short_write_queue};
 const fsus::test::Registrar reg_h2_inline_ctrl{"http2", "inline_control_frames", fsus::test::Tier::Fast, test_http2_inline_control_frames};
+const fsus::test::Registrar reg_h2_tls_gather{"http2", "tls_gather_budget", fsus::test::Tier::Fast, test_http2_tls_gather_budget};
 const fsus::test::Registrar reg_h2_gather{"http2", "output_gather_batch", fsus::test::Tier::Fast, test_http2_output_gather_batch};
 const fsus::test::Registrar reg_h2_interleaved{"http2", "interleaved_output_owners", fsus::test::Tier::Fast, test_http2_interleaved_output_owners};
 const fsus::test::Registrar reg_h2_ring{"http2", "output_ring_wraparound", fsus::test::Tier::Fast, test_http2_output_ring_wraparound};

@@ -14,12 +14,397 @@ import fsus.redis;
 import fsus.aeds;
 import fsus.contracts;
 import fsus.http;
+import fsus.sys;
+import fsus.tls;
+import fsus.http2.frames;
+import fsus.http2.hpack;
+import fsus.quic.wire;
+import fsus.quic.connection;
 import fsus.markdown;
 import fsus.test.http;
 
 using namespace fsus;
 
 namespace {
+
+// No DNS, process startup, certificate generation, or handshakes in the timed region.
+// Measure a single outstanding request, including client crypto and response validation.
+void run_transport_benchmarks() {
+    const std::array<std::string_view, 1> names{"localhost"};
+    auto identity = std::make_shared<crypto::TlsIdentity>(
+        tls::generate_self_signed_mldsa65_identity("localhost", names, {}));
+    http::Router router;
+    const auto body = std::make_shared<std::vector<std::uint8_t>>(48 * 1024);
+    for (std::size_t i = 0; i < body->size(); ++i) (*body)[i] = static_cast<std::uint8_t>(i * 59 + i / 431);
+    router.add(http::Method::Get, "/blob/{size:int}", [body](const http::Request& request) {
+        const auto size = request.route_i32("size").value_or(0);
+        if (size != 1536 && size != 48 * 1024) return http::Response::text("Bad size", 400);
+        return http::Response::aeds_shared(body, std::span(*body).first(size));
+    }, {.rate_policy = http::RatePolicy::Query, .nonblocking_fast_path = true});
+    http::RequestPipelineConfig cfg;
+    cfg.enable_http2 = true;
+    cfg.enable_tcp_tls = true;
+    cfg.tls_pq_only = true;
+    cfg.tls_identity = identity;
+    cfg.query_rate_per_sec = 1'000'000;
+    http::HttpServer server(router, std::move(cfg));
+    server.bind_and_start("127.0.0.1", 0, 1);
+    for (const bool h2 : {false, true}) {
+        const std::string protocol = h2 ? "h2" : "http/1.1";
+        test::LoopbackTlsClient client(server.bound_port(), identity->cert_chain_der.front(), protocol);
+        http2::hpack::Decoder decoder;
+        std::vector<http2::hpack::Header> headers;
+        std::uint32_t stream = 1;
+        if (h2) {
+            std::vector<std::uint8_t> preface(http2::ClientPreface.begin(), http2::ClientPreface.end());
+            // Empty SETTINGS and enough connection credit for both runs. Each stream uses < 65535 bytes.
+            preface.insert(preface.end(), {0,0,0,4,0,0,0,0,0, 0,0,4,8,0,0,0,0,0, 0x20,0,0,0});
+            client.send(preface);
+        }
+        for (const std::size_t bytes : {1536, 48 * 1024}) {
+            const auto path = std::format("/blob/{}", bytes);
+            const auto expected = std::span<const std::uint8_t>(*body).first(bytes);
+            const auto get = std::format("GET {} HTTP/1.1\r\nHost: localhost\r\n\r\n", path);
+            std::vector<std::uint8_t> req(get.begin(), get.end());
+            if (h2) {
+                req.resize(http2::FrameHeaderSize);
+                // Indexed GET and https, literal :authority and :path with static names.
+                req.insert(req.end(), {0x82, 0x87, 1, 9, 'l','o','c','a','l','h','o','s','t', 4,
+                                       static_cast<std::uint8_t>(path.size())});
+                req.insert(req.end(), path.begin(), path.end());
+            }
+            const auto get_one = [&] {
+                client.plain.clear();
+                if (h2 && !http2::write_frame_header(std::span(req).first<9>(), req.size() - 9, 1, 5, stream))
+                    throw std::runtime_error("Invalid benchmark stream");
+                client.send(req);
+                if (!h2) {
+                    for (;;) {
+                        client.receive();
+                        const std::string_view response(reinterpret_cast<const char*>(client.plain.data()), client.plain.size());
+                        const auto sep = response.find("\r\n\r\n");
+                        if (sep == response.npos || response.size() < sep + 4 + bytes) continue;
+                        if (!response.starts_with("HTTP/1.1 200 ") || !std::ranges::equal(
+                            std::span(client.plain).subspan(sep + 4), expected)) throw std::runtime_error("Bad HTTP/1.1 response");
+                        return;
+                    }
+                }
+                bool ok = false;
+                std::size_t cursor = 0, received = 0;
+                for (;;) {
+                    http2::FrameView frame;
+                    const auto state = http2::read_frame(std::span(client.plain).subspan(cursor),
+                                                         http2::DefaultMaxFramePayload, frame);
+                    if (state == http2::FrameState::Incomplete) {
+                        client.receive();
+                        continue;
+                    }
+                    if (state != http2::FrameState::Ready) throw std::runtime_error("Bad HTTP/2 frame");
+                    cursor += frame.wire_size();
+                    if (frame.type == 4) {
+                        if (!(frame.flags & 1)) client.send(std::array<std::uint8_t, 9>{0,0,0,4,1,0,0,0,0});
+                        continue;
+                    }
+                    if (frame.type == 8) continue;
+                    if (frame.stream_id != stream) throw std::runtime_error("Wrong HTTP/2 stream");
+                    if (frame.type == 1) {
+                        ok = decoder.decode(frame.payload, headers) == http2::hpack::DecodeStatus::Ok &&
+                             !headers.empty() && headers[0].name == ":status" && headers[0].value == "200";
+                        if (!ok || (frame.flags & 1)) throw std::runtime_error("Bad HTTP/2 status");
+                        continue;
+                    }
+                    if (!ok || frame.type != 0 || frame.payload.size() > bytes - received ||
+                        !std::ranges::equal(frame.payload, expected.subspan(received, frame.payload.size())))
+                        throw std::runtime_error("Bad HTTP/2 DATA");
+                    received += frame.payload.size();
+                    if (frame.flags & 1) {
+                        if (received != bytes || cursor != client.plain.size()) throw std::runtime_error("Bad HTTP/2 length");
+                        stream += 2;
+                        return;
+                    }
+                }
+            };
+            for (int i = 0; i < 128; ++i) get_one();
+            std::vector<std::int64_t> samples(4096);
+            const auto start = monotonic_ns();
+            for (auto& sample : samples) {
+                const auto issue = monotonic_ns();
+                get_one();
+                sample = monotonic_ns() - issue;
+            }
+            const auto elapsed = monotonic_ns() - start;
+            std::ranges::sort(samples);
+            std::cout << std::format("TLS {} {} B n={} {:.0f} req/s p50={:.2f} us p99={:.2f} us\n",
+                protocol, bytes, samples.size(), 1e9 * samples.size() / elapsed,
+                samples[samples.size() / 2] / 1e3, samples[samples.size() * 99 / 100] / 1e3);
+        }
+    }
+    server.stop();
+}
+
+// Keep a latency-sensitive TLS client on the reactor that is also serving
+// full-speed multi-megabyte downloads. Validate every byte on both sockets.
+void run_tls_fairness_benchmarks() {
+    constexpr std::size_t bulk_mib = 4, downloads = 32, probe_size = 1536;
+    const std::array<std::string_view, 1> names{"localhost"};
+    auto identity = std::make_shared<crypto::TlsIdentity>(
+        tls::generate_self_signed_mldsa65_identity("localhost", names, {}));
+    const auto body = std::make_shared<std::vector<std::uint8_t>>(bulk_mib * 1024 * 1024);
+    for (std::size_t i = 0; i < body->size(); ++i) (*body)[i] = static_cast<std::uint8_t>(i * 59 + i / 431);
+    http::Router router;
+    router.add(http::Method::Get, "/bulk", [body](const http::Request&) {
+        return http::Response::aeds_shared(body, *body);
+    }, {.nonblocking_fast_path = true});
+    router.add(http::Method::Get, "/probe", [body](const http::Request&) {
+        return http::Response::aeds_shared(body, std::span(*body).first(probe_size));
+    }, {.nonblocking_fast_path = true});
+    http::RequestPipelineConfig cfg;
+    cfg.enable_tcp_tls = true;
+    cfg.tls_pq_only = true;
+    cfg.tls_identity = identity;
+    http::HttpServer server(router, std::move(cfg));
+    server.bind_and_start("127.0.0.1", 0, 1);
+    test::LoopbackTlsClient bulk(server.bound_port(), identity->cert_chain_der.front(), "http/1.1");
+    test::LoopbackTlsClient probe(server.bound_port(), identity->cert_chain_der.front(), "http/1.1");
+    bulk.plain.reserve(body->size() + 8192);
+    probe.plain.reserve(probe_size + 8192);
+    auto exchange = [&](test::LoopbackTlsClient& client, std::string_view request, std::size_t size) {
+        client.plain.clear();
+        client.send(as_bytes(request));
+        do {
+            client.receive();
+            if (client.plain.size() < size) continue;
+            const std::string_view wire(reinterpret_cast<const char*>(client.plain.data()), client.plain.size());
+            const auto sep = wire.find("\r\n\r\n");
+            if (sep == wire.npos || wire.size() < sep + 4 + size) continue;
+            if (wire.starts_with("HTTP/1.1 200 ") &&
+                std::ranges::equal(as_bytes(wire.substr(sep + 4)), std::span(*body).first(size))) return;
+            break;
+        } while (client.plain.size() < size + 8192);
+        throw std::runtime_error("Incorrect TLS fairness response");
+    };
+    const auto transfer = [&] { exchange(bulk, "GET /bulk HTTP/1.1\r\nHost: localhost\r\n\r\n", body->size()); };
+    const auto ping = [&] { exchange(probe, "GET /probe HTTP/1.1\r\nHost: localhost\r\n\r\n", probe_size); };
+    transfer();
+    const auto solo_begin = monotonic_ns();
+    for (std::size_t i = 0; i < downloads; ++i) transfer();
+    const auto solo_elapsed = monotonic_ns() - solo_begin;
+    for (int i = 0; i < 64; ++i) ping();
+    std::vector<std::int64_t> samples;
+    samples.reserve(16384);
+    std::atomic<bool> done{false};
+    std::int64_t elapsed = 0;
+    std::exception_ptr error;
+    std::latch start(2);
+    std::jthread download([&] {
+        start.arrive_and_wait();
+        const auto begin = monotonic_ns();
+        try {
+            for (std::size_t i = 0; i < downloads; ++i) transfer();
+        } catch (...) {
+            error = std::current_exception();
+        }
+        elapsed = monotonic_ns() - begin;
+        done.store(true, std::memory_order_release);
+    });
+    start.arrive_and_wait();
+    while (!done.load(std::memory_order_acquire)) {
+        const auto begin = monotonic_ns();
+        ping();
+        samples.push_back(monotonic_ns() - begin);
+    }
+    download.join();
+    if (error) std::rethrow_exception(error);
+    if (samples.empty()) throw std::runtime_error("No overlapping TLS probes");
+    std::ranges::sort(samples);
+    std::cout << std::format("TLS solo {:.1f} MiB/s, mixed probe rate {:.0f} req/s\n",
+        1e9 * (bulk_mib * downloads) / solo_elapsed, 1e9 * samples.size() / elapsed);
+    std::cout << std::format("TLS mixed {}x{} MiB {:.1f} MiB/s probes={} p50={:.2f} us p99={:.2f} us\n",
+        downloads, bulk_mib, 1e9 * (bulk_mib * downloads) / elapsed, samples.size(),
+        samples[samples.size() / 2] / 1e3, samples[samples.size() * 99 / 100] / 1e3);
+    server.stop();
+}
+
+// One in-flight HTTP/1.1 request per socket. Each request crosses the reactor,
+// general worker pool and reactor completion queue with a distinct sequence ID.
+void run_handoff_benchmarks() {
+    http::Router router;
+    router.add(http::Method::Get, "/handoff/{id:int}", [](const http::Request& request) {
+        if (request.on_reactor_thread) throw std::runtime_error("Expected worker handoff");
+        return http::Response::text(std::to_string(request.route_i32("id").value_or(-1)));
+    }, {.rate_policy = http::RatePolicy::Query, .nonblocking_fast_path = false});
+    http::RequestPipelineConfig cfg;
+    cfg.work_threads = 4;
+    cfg.query_rate_per_sec = 1'000'000;
+    http::HttpServer server(router, std::move(cfg));
+    server.bind_and_start("127.0.0.1", 0, 2);
+
+    constexpr std::size_t warm = 128, count = 4096;
+    for (const std::size_t concurrency : {1, 8}) {
+        const auto before = server.stats().worker_pool_total;
+        std::vector<std::int64_t> samples(count * concurrency);
+        std::vector<std::exception_ptr> errors(concurrency);
+        std::vector<std::jthread> clients;
+        std::latch ready(concurrency), go(1);
+        for (std::size_t i = 0; i < concurrency; ++i) {
+            clients.emplace_back([&, i] {
+                bool ready_sent = false;
+                try {
+                    auto socket = sys::BlockingSocket::connect_tcp("127.0.0.1", server.bound_port(), 5000);
+                    auto exchange = [&](std::size_t number) {
+                        const auto expected = std::to_string(100000 + i * (count + warm) + number);
+                        const auto request = std::format("GET /handoff/{} HTTP/1.1\r\nHost: localhost\r\n\r\n", expected);
+                        std::array<std::uint8_t, 4096> response;
+                        socket.write_all(as_bytes(request));
+                        std::size_t used = 0;
+                        while (used < response.size()) {
+                            const auto got = socket.read_some(std::span(response).subspan(used));
+                            if (!got) break;
+                            used += got;
+                            std::string_view wire(reinterpret_cast<const char*>(response.data()), used);
+                            const auto sep = wire.find("\r\n\r\n");
+                            if (sep == wire.npos || used < sep + 4 + expected.size()) continue;
+                            if (wire.starts_with("HTTP/1.1 200 ") && wire.substr(sep + 4) == expected) return;
+                            break;
+                        }
+                        throw std::runtime_error("Incorrect worker response");
+                    };
+                    for (std::size_t n = 0; n < warm; ++n) exchange(n);
+                    ready_sent = true;
+                    ready.count_down();
+                    go.wait();
+                    for (std::size_t n = 0; n < count; ++n) {
+                        const auto start = monotonic_ns();
+                        exchange(n + warm);
+                        samples[i * count + n] = monotonic_ns() - start;
+                    }
+                } catch (...) {
+                    errors[i] = std::current_exception();
+                    if (!ready_sent) ready.count_down();
+                }
+            });
+        }
+        ready.wait();
+        const auto start = monotonic_ns();
+        go.count_down();
+        clients.clear();
+        const auto elapsed = monotonic_ns() - start;
+        for (const auto& error : errors) if (error) std::rethrow_exception(error);
+        if (server.stats().worker_pool_total - before != (warm + count) * concurrency)
+            throw std::runtime_error("Missing worker handoff");
+        std::ranges::sort(samples);
+        std::cout << std::format("HTTP/1.1 workers=4 clients={} n={} {:.0f} req/s p50={:.2f} us p99={:.2f} us\n",
+            concurrency, samples.size(), 1e9 * samples.size() / elapsed,
+            samples[samples.size() / 2] / 1e3, samples[samples.size() * 99 / 100] / 1e3);
+    }
+    server.stop();
+}
+
+// Exercise both endpoints of a persistent encrypted stream without socket or scheduler noise.
+// One-byte sends stress sparse ACK history. Full packets stress the bulk data and credit paths.
+void run_quic_benchmarks() {
+    using namespace quic;
+    const auto identity = std::make_shared<crypto::TlsIdentity>(
+        crypto::generate_self_signed_p256_identity("localhost"));
+    const auto client_id = ConnectionId::from_span(as_bytes("client01")).value();
+    const auto initial = ConnectionId::from_span(as_bytes("initial1")).value();
+    const auto server_id = ConnectionId::from_span(as_bytes("server01")).value();
+    for (const std::size_t bytes : {1, 1200}) {
+        std::int64_t now = 1'000'000'000;
+        QuicConnectionConfig cfg{};
+        cfg.role = QuicRole::Client;
+        QuicConnection client(cfg, client_id, initial, now);
+        cfg.role = QuicRole::Server;
+        cfg.tls_identity = identity;
+        QuicConnection server(cfg, server_id, initial, client_id, now);
+        std::array<std::uint8_t, MaxUdpDatagramBytes> packet;
+        const auto deliver = [&](QuicConnection& src, QuicConnection& dst) {
+            const auto slot = [&]() noexcept { return std::span<std::uint8_t>(packet); };
+            const auto send = [&](std::size_t len) {
+                if (!dst.on_datagram_inplace(std::span(packet).first(len), now)) {
+                    throw std::runtime_error("QUIC benchmark peer rejected a packet");
+                }
+                return true;
+            };
+            src.poll_transmit_direct(now, slot, send);
+        };
+        const auto exchange = [&]() {
+            client.on_timeout(now);
+            server.on_timeout(now);
+            deliver(client, server);
+            now += 100'000;
+            deliver(server, client);
+            now += 100'000;
+        };
+        for (int i = 0; i < 16; ++i) {
+            exchange();
+            now += 5'000'000;
+        }
+        if (!client.is_established() || !server.is_established()) throw std::runtime_error("QUIC handshake");
+        const auto stream = client.open_local_bidi_stream().value();
+        const std::size_t rounds = bytes == 1 ? 65536 : 16384;
+        std::vector<std::uint8_t> input(rounds * bytes);
+        for (std::size_t i = 0; i < input.size(); ++i) input[i] = static_cast<std::uint8_t>(i * 13 + i / 277);
+        std::vector<std::uint8_t> output;
+        output.reserve(input.size());
+        bool fin = false;
+        const auto before = server.stats();
+        const auto begin = std::chrono::steady_clock::now();
+        for (std::size_t i = 0; i < rounds; ++i) {
+            if (client.write_stream(stream, std::span(input).subspan(i * bytes, bytes), i + 1 == rounds) != bytes) {
+                throw std::runtime_error("QUIC stream stalled");
+            }
+            exchange();
+            if (server.read_stream(stream, output, bytes, fin) != bytes || fin != (i + 1 == rounds)) {
+                throw std::runtime_error("QUIC stream truncated");
+            }
+        }
+        const auto elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count();
+        if (output != input) throw std::runtime_error("QUIC stream corrupted");
+        const auto after = server.stats();
+        std::cout << std::format("  QUIC {} B n={} {:.0f} writes/s {:.2f} MiB/s rx={} tx={}\n",
+            bytes, rounds, rounds / elapsed, input.size() / (1048576.0 * elapsed),
+            after.packets_in - before.packets_in, after.packets_out - before.packets_out);
+    }
+}
+
+// Keep context setup outside the measurement, as on a persistent TLS/QUIC connection.
+void run_aead_benchmarks() {
+    using Byte = std::uint8_t;
+    std::array<Byte, 32> key{};
+    std::array<Byte, 12> nonce{};
+    std::array<Byte, 16> tag{};
+    const std::array<Byte, 5> aad{23, 3, 3, 0x40, 17};
+    crypto::AesGcmContext ctx;
+    ctx.init_aes256(key);
+    std::uint64_t sequence = 0;
+    volatile Byte sink = 0;
+    for (std::size_t size : {64, 256, 512, 528, 640, 752, 768, 1008, 1024, 1200, 1232, 1520, 1536,
+                             4096, 16383, 16384, 65536, 1048576}) {
+        std::vector<Byte> src(size), cipher(size), plain(size);
+        for (std::size_t i = 0; i < size; ++i) src[i] = static_cast<Byte>(i * 29u + i / 257u + 19);
+        const auto count = std::clamp<std::size_t>((32 * 1024 * 1024) / size, 128, 131072);
+        auto seal = [&] {
+            ++sequence;
+            std::memcpy(nonce.data() + 4, &sequence, sizeof(sequence));
+            ctx.seal(nonce, aad, src, cipher.data(), tag);
+            sink = static_cast<Byte>(sink ^ cipher.front() ^ tag.back());
+        };
+        for (int round = 0; round < 16; ++round) seal();
+        const auto start = monotonic_ns();
+        for (std::size_t i = 0; i < count; ++i) seal();
+        const auto middle = monotonic_ns();
+        for (std::size_t i = 0; i < count; ++i) {
+            if (!ctx.open(nonce, aad, cipher, tag, plain.data())) throw std::runtime_error("Invalid GCM tag");
+            sink = static_cast<Byte>(sink ^ plain.back());
+        }
+        const auto end = monotonic_ns();
+        if (plain != src) throw std::runtime_error("Invalid GCM plaintext");
+        const auto mib_ns = static_cast<double>(size) * count * 1e9 / (1024 * 1024);
+        std::cout << std::format("AES-256-GCM {} B n={} seal={:.1f} open={:.1f} MiB/s\n",
+                                 size, count, mib_ns / (middle - start), mib_ns / (end - middle));
+    }
+}
 
 void run_markdown_microbenchmarks() {
     std::string prose;
@@ -629,6 +1014,26 @@ void run_search_worker_compare() {
 int main(int argc, char** argv) {
     bool compare_search = false;
     for (int i = 1; i < argc; ++i) {
+        if (std::string_view(argv[i]) == "--quic") {
+            run_quic_benchmarks();
+            return 0;
+        }
+        if (std::string_view(argv[i]) == "--tls-fairness") {
+            run_tls_fairness_benchmarks();
+            return 0;
+        }
+        if (std::string_view(argv[i]) == "--handoff") {
+            run_handoff_benchmarks();
+            return 0;
+        }
+        if (std::string_view(argv[i]) == "--aead") {
+            run_aead_benchmarks();
+            return 0;
+        }
+        if (std::string_view(argv[i]) == "--transport") {
+            run_transport_benchmarks();
+            return 0;
+        }
         if (std::string_view(argv[i]) == "--search-compare") compare_search = true;
     }
     run_microbenchmarks();

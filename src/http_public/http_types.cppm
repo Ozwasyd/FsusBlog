@@ -2,6 +2,7 @@ export module fsus.http.types;
 
 import std;
 import fsus.types;
+import fsus.sys;
 import fsus.crypto;
 import fsus.aeds;
 import fsus.http2.hpack;
@@ -179,6 +180,22 @@ enum class H2RequestStatus : std::uint8_t { Ok, Malformed, Unsupported, BodyTooL
 
 enum class WorkerLane : std::uint8_t { None, General, ColdArticle, BulkExport };
 
+// One bounded pread window. Only the owning reactor may consume bytes, after
+// the worker publishes completion. A cancelled read can finish without a socket.
+struct FileRead {
+    // The reactor only signals cancellation. No callbacks or separate stop state
+    // are needed since the worker already pins the read until completion.
+    struct Cancellation {
+        void request_stop() noexcept { stopped.store(true, std::memory_order_relaxed); }
+        [[nodiscard]] bool stop_requested() const noexcept { return stopped.load(std::memory_order_relaxed); }
+    private:
+        std::atomic<bool> stopped{false};
+    } cancel;
+    std::unique_ptr<std::uint8_t[]> bytes;
+    std::size_t length = 0;
+    std::size_t received = 0;
+};
+
 class Response {
 public:
     Response() noexcept = default;
@@ -346,7 +363,9 @@ public:
     std::shared_ptr<const DeferredWorkRegistration> deferred_work;
     [[nodiscard]] bool is_deferred() const noexcept { return deferred_registration || deferred_work; }
 
-    int sendfile_fd = -1;
+    // A queued response owns its descriptor. Moving transfers ownership and
+    // copying duplicates a live descriptor without reopening a pathname.
+    sys::FileFd sendfile_fd;
     std::uint64_t sendfile_offset = 0;
     std::size_t sendfile_length = 0;
     std::size_t sendfile_burst_bytes = 0;

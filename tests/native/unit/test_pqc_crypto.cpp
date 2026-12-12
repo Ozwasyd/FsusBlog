@@ -17,6 +17,52 @@ using fsus::test::require;
 
 namespace {
 
+// Independent AESGCM reference (Python cryptography). Each digest covers the
+// ordered concatenation of every ciphertext and its full 16-byte tag.
+void test_aes_gcm_boundaries() {
+    using Byte = std::uint8_t;
+    std::array<Byte, 32> key{};
+    std::array<Byte, 48> aad{};
+    std::iota(key.begin(), key.end(), Byte{0});
+    std::iota(aad.begin(), aad.end(), Byte{0});
+    for (const bool aes256 : {false, true}) {
+        crypto::AesGcmContext ctx;
+        if (aes256) ctx.init_aes256(key);
+        else ctx.init_aes128(std::span(key).first<16>());
+        std::vector<Byte> transcript;
+        for (std::size_t n : {1, 15, 16, 17, 63, 64, 65, 127, 128, 129, 255, 256, 257, 511,
+                              512, 513, 767, 768, 769, 1023, 1024, 1025, 1199, 1200, 1232, 1452, 1536,
+                              2047, 2048, 2049, 4095, 4096, 4097, 16383, 16384, 16385, 65535, 65536, 65537}) {
+            std::array<Byte, 12> nonce{};
+            for (unsigned i = 0; i < 4; ++i) nonce[11 - i] = static_cast<Byte>(n >> (8 * i));
+            const auto auth = std::span(aad).first(n % 49);
+            std::vector<Byte> src(n + 5), encrypted(n + 11, 0xa5), out(n, 0xff);
+            auto pt = std::span(src).subspan(3, n);
+            auto ct = std::span(encrypted).subspan(7, n);
+            for (std::size_t i = 0; i < n; ++i) pt[i] = static_cast<Byte>(i * 13 + i / 23 * 7 + n);
+            std::array<Byte, 16> tag{};
+            ctx.seal(nonce, auth, pt, ct.data(), tag);
+            transcript.insert(transcript.end(), ct.begin(), ct.end());
+            transcript.insert(transcript.end(), tag.begin(), tag.end());
+            check(encrypted[6] == 0xa5 && encrypted[7 + n] == 0xa5, "Unaligned GCM output bounds");
+            check(ctx.open(nonce, auth, ct, tag, out.data()) && std::ranges::equal(pt, out), "GCM disjoint open");
+            const auto saved = encrypted;
+            tag[0] ^= 1;
+            check(!ctx.open(nonce, auth, ct, tag, out.data()) &&
+                  std::ranges::all_of(out, [](Byte v) { return v == 0; }), "GCM failure wipes disjoint output");
+            check(!ctx.open(nonce, auth, ct, tag, ct.data()) && encrypted == saved, "In-place GCM authenticates first");
+            tag[0] ^= 1;
+            check(ctx.open(nonce, auth, ct, tag, ct.data()) && std::ranges::equal(pt, ct), "GCM in-place open");
+            std::array<Byte, 16> again{};
+            ctx.seal(nonce, auth, ct, ct.data(), again);
+            check(again == tag && encrypted == saved, "In-place GCM seal preserves all boundaries");
+        }
+        check(to_lower_hex(crypto::Sha256::hash(transcript)) == (aes256
+            ? "53c5051766993997fcbc978432657b8f2d9d8cc5dd1499e3a369df84602c82ec"
+            : "9fad1cc810850b5eada1b416e5d22c0643f78711eb1b9b6c81b8d6db32c78496"), "GCM ciphertext and authentication tags match the independent reference");
+    }
+}
+
 // Welch's t-test (dudect methodology with randomized interleaving & 95th-pct outlier crop)
 [[nodiscard]] double dudect_welch_t(
     const std::vector<double>& a_raw,
@@ -546,7 +592,9 @@ void test_pqc_tls13_tcp_and_x509() {
           "RFC 5929 tls-server-end-point digest matches SHA-256 for ML-DSA-65 cert");
 
     // 2. Full PQ-TLS 1.3 TCP handshake (X25519MLKEM768 + TLS_AES_256_GCM_SHA384 + ML-DSA-65 + ALPN h2 + verify_full)
-    auto run_tcp_tls = [&](bool pq_only, std::string_view sni, bool trust_root, bool expect_ok) {
+    enum class FinalRecord { BadTag, Close, PlainClose, LateCcs };
+    auto run_tcp_tls = [&](bool pq_only, std::string_view sni, bool trust_root, bool expect_ok,
+                           FinalRecord last = FinalRecord::BadTag) {
         tls::TlsTcpServerConfig scfg{};
         scfg.identity = mldsa_id;
         scfg.supported_alpns = {"h2", "http/1.1"};
@@ -649,6 +697,90 @@ void test_pqc_tls13_tcp_and_x509() {
                     (large_a + large_b + large_c + large_d),
                 "Client decrypted multi-record coalesced encrypt_app_data_iov bit-exact");
 
+        // A rejected burst must leave both the destination and the record sequence untouched.
+        using Server = tls::Tls13TcpServer;
+        std::vector<std::uint8_t> input(Server::kBurstPlaintext + 1);
+        for (std::size_t i = 0; i < input.size(); ++i) input[i] = static_cast<std::uint8_t>(i * 37 + i / 511);
+        std::vector<std::uint8_t> output(Server::kBurstWireBytes + 1, 0xa5);
+        std::array<std::span<const std::uint8_t>, Server::kBurstMaxParts + 1> pieces{};
+        pieces.front() = input;
+        require(!srv.encrypt_app_data_burst(std::span(pieces).first(1), output), "Reject an oversized TLS batch");
+        pieces.front() = std::span(input).first(1);
+        require(!srv.encrypt_app_data_burst(pieces, output), "Reject too many TLS spans");
+        require(!srv.encrypt_app_data_burst({}, output), "Reject an empty TLS batch");
+        for (const std::size_t length : {1u, 16383u, 16384u, 16385u, 32768u, 49153u, 65536u}) {
+            auto remaining = std::span<const std::uint8_t>(input).first(length);
+            auto batch = std::span(pieces).first(Server::kBurstMaxParts);
+            for (std::size_t i = 0; i < batch.size(); ++i) {
+                const auto n = i + 1 == batch.size() ? remaining.size()
+                    : std::min<std::size_t>(remaining.size(), i % 5 ? 281 * (i % 9) : 0);
+                batch[i] = remaining.first(n);
+                remaining = remaining.subspan(n);
+            }
+            const auto expected = length + 22 * ((length + 16383) / 16384);
+            std::ranges::fill(output, 0xa5);
+            require(!srv.encrypt_app_data_burst(batch, std::span(output).first(expected - 1)) &&
+                    std::ranges::all_of(output, [](auto b) { return b == 0xa5; }),
+                    "Short TLS output buffer rejected before sealing");
+            require(srv.encrypt_app_data_burst(batch, std::span(output).first(expected)) == expected &&
+                    output[expected] == 0xa5, "Exact-fit TLS burst with empty and unaligned spans");
+            cli_plain.clear();
+            auto wire = std::span<const std::uint8_t>(output).first(expected);
+            while (!wire.empty()) {
+                const auto n = std::min<std::size_t>(wire.size(), 4093);
+                require(cli.feed_encrypted(wire.first(n), cli_plain, cli_ack), "Authenticate split TLS burst");
+                wire = wire.subspan(n);
+            }
+            require(std::ranges::equal(cli_plain, std::span(input).first(length)),
+                    "TLS burst preserves all plaintext and sequence numbers");
+        }
+
+        // The first record crosses a read boundary. The same read then carries
+        // additional full records and may straddle the binary output capacity.
+        if (last == FinalRecord::BadTag) {
+            for (std::size_t cap : {0, 1, 15, 16383, 16384, 16385, 16401, 32768, 40000, 40001}) {
+                std::vector<std::uint8_t> binary(cap + 2, 0xa5);
+                std::string overflow;
+                std::size_t end = 1;
+                c2s.clear();
+                cli.encrypt_app_data(as_bytes(big_req), c2s);
+                auto wire = std::span<const std::uint8_t>(c2s);
+                auto feed = [&](std::size_t n) {
+                    const bool ok = srv.feed_encrypted_into(wire.first(n), binary.data(), end, cap + 1, overflow, srv_ack);
+                    wire = wire.subspan(n);
+                    return ok;
+                };
+                for (int i = 0; i < 5; ++i) require(feed(1), "Feed partial TLS header byte");
+                require(feed(0) && feed(16384) && end == 1 && overflow.empty(),
+                        "A partial authenticated record publishes no bytes");
+                require(feed(wire.size()) && end == 1 + std::min(cap, big_req.size()) &&
+                        binary.front() == 0xa5 && binary.back() == 0xa5 &&
+                        std::ranges::equal(std::span(binary).subspan(1, end - 1), as_bytes(big_req).first(end - 1)) &&
+                        overflow == std::string_view(big_req).substr(end - 1),
+                        "TLS binary output, retained prefix and overflow match the exact input");
+            }
+        }
+        if (last == FinalRecord::Close) {
+            c2s.clear();
+            s2c.clear();
+            cli.append_close_notify(c2s);
+            srv.append_close_notify(s2c);
+            require(cli.feed_encrypted(s2c, cli_plain, cli_ack) && cli.peer_closed() &&
+                    srv.feed_encrypted(c2s, srv_plain, srv_ack) && srv.peer_closed(),
+                    "Only authenticated close_notify completes TLS shutdown");
+            return;
+        }
+        if (last == FinalRecord::PlainClose || last == FinalRecord::LateCcs) {
+            const std::array<std::uint8_t, 7> alert{21, 3, 3, 0, 2, 1, 0};
+            const std::array<std::uint8_t, 6> ccs{20, 3, 3, 0, 1, 1};
+            const auto wire = last == FinalRecord::PlainClose
+                ? std::span<const std::uint8_t>(alert) : std::span<const std::uint8_t>(ccs);
+            require(!cli.feed_encrypted(wire, cli_plain, cli_ack) && cli.is_failed() && !cli.peer_closed() &&
+                    !srv.feed_encrypted(wire, srv_plain, srv_ack) && srv.is_failed() && !srv.peer_closed(),
+                    "Reject unprotected alerts and late compatibility CCS after the handshake");
+            return;
+        }
+
         // Tamper rejection: flipping 1 bit in ciphertext must fail closed and leave out_app_plain untouched!
         c2s.clear();
         cli.encrypt_app_data(as_bytes("SECRET_PAYLOAD"), c2s);
@@ -693,6 +825,20 @@ void test_pqc_tls13_tcp_and_x509() {
         }
     }
 
+    {
+        tls::Tls13TcpServer srv({});
+        tls::Tls13TcpClient cli({});
+        const std::array<std::uint8_t, 5> header{23, 3, 3, 0x40, 0x12}; // AES-GCM inner limit + 1
+        std::vector<std::uint8_t> tx, client_text;
+        std::string server_text;
+        require(srv.feed_encrypted(std::span(header).first(4), server_text, tx) &&
+                !srv.feed_encrypted(std::span(header).last(1), server_text, tx) &&
+                tx.size() == 7 && tx.back() == 22 && !cli.feed_encrypted(header, client_text, tx),
+                "Both endpoints reject oversized TLSInnerPlaintext at header completion");
+    }
+    for (auto last : {FinalRecord::Close, FinalRecord::PlainClose, FinalRecord::LateCcs}) {
+        run_tcp_tls(true, "127.0.0.1", true, true, last);
+    }
     run_tcp_tls(true, "127.0.0.1", true, true);
     run_tcp_tls(false, "blog.example.internal", true, true);
     run_tcp_tls(true, "wrong-host.example.com", true, false); // Hostname mismatch -> fail closed!
@@ -1060,6 +1206,71 @@ void test_phase38_slh_kem_dsa_parity() {
     std::cout << "  [PASS] Phase 38 SLH-DSA Unified LPT/Layer6-Cache, ML-KEM 2-Way Decaps & ML-DSA Speculative ExpandMask\n";
 }
 
+// Cross the actual traffic-key limit in both directions. Exercise the fixed
+// output API at the boundary where a burst needs an additional control record.
+void test_tls13_key_update_soak() {
+    using Server = tls::Tls13TcpServer;
+    tls::TlsTcpServerConfig scfg{};
+    scfg.identity = std::make_shared<crypto::TlsIdentity>(tls::generate_self_signed_mldsa65_identity("localhost"));
+    scfg.supported_alpns = {"h2"};
+    tls::TlsTcpClientConfig ccfg{};
+    ccfg.sni = "localhost";
+    ccfg.alpns = {"h2"};
+    ccfg.verify_peer = true;
+    ccfg.verify_hostname = true;
+    ccfg.trust_roots_der = {scfg.identity->cert_chain_der.front()};
+    Server server(scfg);
+    tls::Tls13TcpClient client(ccfg);
+    std::vector<std::uint8_t> c2s, s2c, client_text;
+    std::string server_text;
+    client.start(c2s);
+    for (int i = 0; i < 8 && !server.is_complete(); ++i) {
+        require(server.feed_encrypted(c2s, server_text, s2c), "TLS rotation server handshake");
+        c2s.clear();
+        require(client.feed_encrypted(s2c, client_text, c2s), "TLS rotation client handshake");
+        s2c.clear();
+    }
+    require(client.is_complete() && server.is_complete() && client.take_received_ticket().has_value(),
+            "One NewSessionTicket uses the first server application nonce");
+
+    constexpr std::size_t limit = 1u << 23;
+    std::array<std::uint8_t, 1> byte{};
+    const std::array parts{std::span<const std::uint8_t>(byte)};
+    std::array<std::uint8_t, 1 + Server::kRecordOverhead> wire;
+    for (std::size_t i = 0; i < limit - 2; ++i) {
+        byte[0] = static_cast<std::uint8_t>(i * 17);
+        client_text.clear();
+        if (server.encrypt_app_data_into(parts, wire.data(), wire.size()) != wire.size() ||
+            !client.feed_encrypted(wire, client_text, c2s) || client_text.size() != 1 || client_text[0] != byte[0]) {
+            require(false, "TCP TLS record lost before automatic rotation");
+        }
+    }
+    std::vector<std::uint8_t> payload(Server::kMaxRecordPlaintext + 1, 0x3a);
+    const std::array batch{std::span<const std::uint8_t>(payload)};
+    s2c.assign(payload.size() + 2 * Server::kRecordOverhead + Server::kKeyUpdateWireBytes, 0xaa);
+    require(server.encrypt_app_data_burst(batch, std::span(s2c).first(s2c.size() - 1)) == 0 &&
+            std::ranges::all_of(s2c, [](auto v) { return v == 0xaa; }),
+            "Short TLS burst cannot consume a traffic key or write a partial KeyUpdate");
+    client_text.clear();
+    require(server.encrypt_app_data_burst(batch, s2c) == s2c.size() &&
+            client.feed_encrypted(std::span(s2c).first(11), client_text, c2s) && client_text.empty() &&
+            client.feed_encrypted(std::span(s2c).subspan(11), client_text, c2s) && client_text == payload,
+            "Split KeyUpdate precedes the full two-record burst");
+    s2c.clear();
+    for (std::size_t i = 0; i <= limit; ++i) {
+        c2s.clear();
+        server_text.clear();
+        byte[0] = static_cast<std::uint8_t>(i * 31);
+        client.encrypt_app_data(byte, c2s);
+        const auto expected = wire.size() + (i == limit ? Server::kKeyUpdateWireBytes : 0);
+        if (c2s.size() != expected || !server.feed_encrypted(c2s, server_text, s2c) ||
+            server_text.size() != 1 || static_cast<std::uint8_t>(server_text[0]) != byte[0]) {
+            require(false, "Vector-backed TLS key rotation changed application data");
+        }
+    }
+    require(s2c.empty(), "An unrequested update does not create a reply loop");
+}
+
 void test_phase43_tls13_psk_resumption() {
     auto mldsa_id = std::make_shared<crypto::TlsIdentity>(
         tls::generate_self_signed_mldsa65_identity("resume.fsus.test"));
@@ -1194,11 +1405,13 @@ void test_phase43_tls13_psk_resumption() {
               << full_flight_bytes << "B vs resumed=" << resumed_flight_bytes << "B)\n";
 }
 
+const fsus::test::Registrar reg_aes_gcm{"crypto", "aes_gcm_boundaries", fsus::test::Tier::Fast, test_aes_gcm_boundaries};
 const fsus::test::Registrar reg_pqc_post{"pqc", "post_and_acvp_kats", fsus::test::Tier::Fast, test_pqc_post_and_acvp_kats};
 const fsus::test::Registrar reg_pqc_life{"pqc", "mlkem768_mldsa65_slhdsa_lifecycle", fsus::test::Tier::Fast, test_pqc_mlkem768_and_mldsa65_lifecycle};
 const fsus::test::Registrar reg_pqc_sec{"pqc", "secure_mem_drbg_envelope_v3", fsus::test::Tier::Fast, test_pqc_secure_mem_drbg_and_envelope_v3};
 const fsus::test::Registrar reg_pqc_ct{"pqc", "dudect_constant_time", fsus::test::Tier::Fast, test_pqc_dudect_constant_time};
 const fsus::test::Registrar reg_pqc_hsm{"pqc", "pkcs11_hsm_and_keystore", fsus::test::Tier::Fast, test_pqc_pkcs11_hsm_and_keystore};
+const fsus::test::Registrar reg_tls_key_soak{"pqc", "tls13_key_update_soak", fsus::test::Tier::Soak, test_tls13_key_update_soak};
 const fsus::test::Registrar reg_pqc_tls{"pqc", "tls13_tcp_and_x509", fsus::test::Tier::Fast, test_pqc_tls13_tcp_and_x509};
 const fsus::test::Registrar reg_pqc_webauthn{"pqc", "webauthn_cose_mldsa65", fsus::test::Tier::Fast, test_pqc_webauthn_cose_mldsa65};
 const fsus::test::Registrar reg_pqc_p30{"pqc", "phase30_flat_lru_and_key_zeroization", fsus::test::Tier::Fast, test_phase30_flat_lru_and_key_zeroization};

@@ -1,10 +1,9 @@
-import { ApiError, decodeApiError, decodeFrame, encodeFrame, ProtocolError } from './aeds.ts';
-import { collectBounded } from './bounded-stream.ts';
-import { FrameType, WireHeader, WireLimits } from './wire.generated.ts';
+import { ApiError, decodeApiError, readFrame, encodeFrame, ProtocolError } from './aeds.ts';
+import { FrameType } from './wire.generated.ts';
 
 const AEDS_CONTENT_TYPE = 'application/octet-stream';
 const utf8Encoder = new TextEncoder();
-const utf8Decoder = new TextDecoder();
+const utf8Decoder = new TextDecoder('utf-8', { fatal: true, ignoreBOM: true });
 
 export type V3RequestOptions = Readonly<{
   signal?: AbortSignal;
@@ -48,13 +47,7 @@ export async function v3Request<T>(
     throw new ProtocolError('Expected an AEDS binary response');
   }
   if (!response.body) throw new ProtocolError('Missing AEDS response body');
-  const raw = await collectBounded(
-    response.body,
-    WireHeader.HeaderSize + WireLimits.MaxPayloadBytes,
-    'AEDS response exceeds its byte limit',
-    { allowLargerBacking: true },
-  );
-  const frame = decodeFrame(raw);
+  const frame = await readFrame(response.body, FrameType.EmptySuccess);
   if (frame.type === FrameType.ApiError) throw decodeApiError(frame.payload, response.status);
   if (!response.ok || frame.type !== FrameType.EmptySuccess) {
     throw new ProtocolError('Unexpected AEDS response frame');
@@ -78,13 +71,7 @@ export async function v3DownloadBlob(
   if (!response.ok) {
     const ct = response.headers.get('Content-Type')?.split(';')[0].trim() ?? '';
     if (ct === AEDS_CONTENT_TYPE && response.body) {
-      const raw = await collectBounded(
-        response.body,
-        WireHeader.HeaderSize + WireLimits.MaxPayloadBytes,
-        'AEDS response exceeds its byte limit',
-        { allowLargerBacking: true },
-      );
-      const frame = decodeFrame(raw);
+      const frame = await readFrame(response.body, FrameType.ApiError);
       if (frame.type === FrameType.ApiError) throw decodeApiError(frame.payload, response.status);
     }
     throw new ApiError(response.statusText || 'Download failed', response.status);
@@ -119,13 +106,7 @@ export async function v3UploadRaw<T>(
     if (!response.ok) throw new ApiError(response.statusText || 'Upload failed', response.status);
     throw new ProtocolError('Expected an AEDS binary response');
   }
-  const raw = await collectBounded(
-    response.body,
-    WireHeader.HeaderSize + WireLimits.MaxPayloadBytes,
-    'AEDS response exceeds its byte limit',
-    { allowLargerBacking: true },
-  );
-  const frame = decodeFrame(raw);
+  const frame = await readFrame(response.body, FrameType.EmptySuccess);
   if (frame.type === FrameType.ApiError) throw decodeApiError(frame.payload, response.status);
   if (!response.ok || frame.type !== FrameType.EmptySuccess) {
     throw new ProtocolError('Unexpected AEDS response frame');

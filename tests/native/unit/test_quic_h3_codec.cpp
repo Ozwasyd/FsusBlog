@@ -626,6 +626,53 @@ void test_quic_tls13_handshake() {
     std::cout << "  [PASS] Native TLS 1.3 QUIC Handshake (X25519/P-256, AES-128/256-GCM, ECDSA/Ed25519, HelloRetryRequest, 1-RTT Key Parity, Fail-Closed Alerts)\n";
 }
 
+// Use the real production threshold and authenticated packets, without
+// lowering limits or injecting synthetic sequence numbers into the transport.
+void test_quic_key_update_soak() {
+    using namespace quic;
+    std::int64_t now = 1'000'000'000LL;
+    const auto local = ConnectionId::from_span(as_bytes("client01")).value();
+    const auto initial = ConnectionId::from_span(as_bytes("initial1")).value();
+    const auto remote = ConnectionId::from_span(as_bytes("server01")).value();
+    QuicConnectionConfig cfg{};
+    cfg.role = QuicRole::Client;
+    cfg.client_preferred_cipher = CipherSuite::Aes128GcmSha256;
+    QuicConnection cli(cfg, local, initial, now);
+    cfg.role = QuicRole::Server;
+    cfg.tls_identity = std::make_shared<crypto::TlsIdentity>(crypto::generate_self_signed_p256_identity("localhost"));
+    QuicConnection srv(cfg, remote, initial, local, now);
+    const auto exchange = [&]() {
+        cli.on_timeout(now);
+        srv.on_timeout(now);
+        cli.poll_transmit(now, [&](auto dg) { return srv.on_datagram(dg, now); });
+        now += 50'000;
+        srv.poll_transmit(now, [&](auto dg) { return cli.on_datagram(dg, now); });
+        now += 50'000;
+    };
+    for (int i = 0; i < 20; ++i) {
+        exchange();
+        now += 5'000'000;
+    }
+    check(cli.is_established() && srv.is_established(), "Key limit soak handshake");
+    const auto sid = cli.open_local_uni_stream().value();
+    constexpr std::size_t rounds = (1ULL << 22) + 128;
+    std::vector<std::uint8_t> output;
+    output.reserve(rounds);
+    bool fin = false;
+    for (std::size_t i = 0; i < rounds; ++i) {
+        const std::array byte{static_cast<std::uint8_t>(i * 13 + i / 271)};
+        check(cli.write_stream(sid, byte, i + 1 == rounds) == 1, "Key limit soak write");
+        exchange();
+        check(srv.read_stream(sid, output, 1, fin) == 1 && output.back() == byte.front() &&
+              fin == (i + 1 == rounds), "Key limit soak delivers every byte and FIN");
+        if (i == (1ULL << 21)) check(cli.stats().key_updates == 0, "Early rotation is unnecessary");
+    }
+    const auto cs = cli.stats(), ss = srv.stats();
+    check(ss.packets_in >= rounds && ss.key_updates == 1 && cs.key_updates == 1 &&
+          !cs.failed_auth && !ss.failed_auth && ss.recovery_slots <= 16 && cs.recovery_slots <= 16,
+          "Automatic 1-RTT rotation at the actual AES-GCM threshold bounds recovery storage");
+}
+
 void test_quic_connection_and_recovery() {
     using namespace quic;
     auto id = std::make_shared<crypto::TlsIdentity>(crypto::generate_self_signed_p256_identity("localhost"));
@@ -680,12 +727,38 @@ void test_quic_connection_and_recovery() {
             }
         };
 
+        check(!cli.initiate_key_update(now) && !srv.initiate_key_update(now),
+              "An unconfirmed handshake cannot initiate a key update");
+
         // Complete 1-RTT QUIC v1 + TLS 1.3 handshake (with 10ms simulated RTT)
         pump_pair(4, 5'000'000LL);
         check(cli.is_established() && srv.is_established(),
               "QUIC v1 client and server establish 1-RTT connection seamlessly");
         check(srv.stats().smoothed_rtt_ns > 0 && cli.stats().smoothed_rtt_ns > 0,
               "RFC 9002 RTT estimator measures live RTT during handshake");
+
+        const auto spare = ConnectionId::from_span(as_bytes("srv00002")).value();
+        check(!srv.offer_registered_cid(srv_cid) && !srv.offer_registered_cid(init_dcid) &&
+              !srv.offer_registered_cid({}) && !cli.offer_registered_cid(spare) &&
+              srv.offer_registered_cid(spare) && !srv.offer_registered_cid(spare),
+              "One registered, distinct server ID can be offered after confirmation");
+        std::vector<std::uint8_t> delayed_offer;
+        check(srv.poll_transmit(now, [&](auto dg) {
+            delayed_offer.assign(dg.begin(), dg.end());
+            return true;
+        }, 1) == 1, "Hold the first connection ID announcement in flight");
+        check(!cli.rotate_peer_cid(), "The client cannot use an unreceived ID");
+        auto corrupt = delayed_offer;
+        corrupt.back() ^= 1;
+        const auto before = cli.stats().packets_in;
+        check(!cli.inspect_path(corrupt, nullptr) && cli.on_datagram(corrupt, now) &&
+              !cli.accepted_datagram() && cli.stats().packets_in == before,
+              "Authentication failure cannot admit a path or count as forward progress");
+        pump_pair(60, 5'000'000LL);
+        check(cli.rotate_peer_cid() && cli.peer_cid() == spare && !cli.rotate_peer_cid(),
+              "Loss recovery resends the registered server ID");
+        check(cli.on_datagram(delayed_offer, now) && cli.is_established() && cli.peer_cid() == spare,
+              "The reordered original announcement keeps the same ID and reset token");
 
         // Open client bidirectional stream 0, upload 512 KiB (>2x initial 256 KiB stream window), echo back 512 KiB!
         auto sid_opt = cli.open_local_bidi_stream();
@@ -755,6 +828,111 @@ void test_quic_connection_and_recovery() {
         check(srv.read_stream(split_id, split, 65536, fin) == short_message.size() - 5 && fin &&
               std::ranges::equal(split, short_message),
               "Final read appends the suffix after bytes already in the caller's buffer");
+
+        // A four-byte offset leaves exactly 1,200 bytes without a STREAM length.
+        // Sending the final two bytes in another packet doubles the packet rate.
+        pump_pair(12, 5'000'000LL);
+        const auto full_id = cli.open_local_uni_stream().value();
+        std::vector<std::uint8_t> full;
+        const auto start_packets = srv.stats().packets_in;
+        for (std::size_t i = 0; i < 32; ++i) {
+            const auto n = i == 30 ? 1199u : 1200u;
+            const auto part = std::span(payload).subspan(full.size(), n);
+            check(cli.write_stream(full_id, part, i == 31) == n, "Queue a packet-sized STREAM");
+            pump_pair(1, 500'000LL);
+            check(srv.read_stream(full_id, full, 1200, fin) == n && fin == (i == 31),
+                  "Terminal STREAM without LEN preserves its exact boundary and FIN");
+        }
+        check(srv.stats().packets_in == start_packets + 32 &&
+              std::ranges::equal(full, std::span(payload).first(full.size())),
+              "Thirty-two packet-sized writes use thirty-two authenticated packets");
+
+        // Leave one STREAM packet outstanding across a wide interval of ACK-only PNs.
+        pump_pair(12, 5'000'000LL);
+        const auto early = srv.open_local_uni_stream().value();
+        check(srv.write_stream(early, as_bytes("lost-")) == 5 &&
+              srv.poll_transmit(now, [](auto) { return true; }, 1) == 1,
+              "Drop an ack-eliciting packet before one-way traffic");
+        const auto pending = srv.stats();
+        const auto single_id = cli.open_local_uni_stream().value();
+        for (std::size_t i = 0; i < 4096; ++i) {
+            check(cli.write_stream(single_id, std::span(payload).subspan(i, 1), i == 4095) == 1,
+                  "Queue a single STREAM byte");
+            pump_pair(1, 1'000LL);
+        }
+        const auto remaining = srv.stats();
+        check(remaining.packets_out >= pending.packets_out + 2048 && pending.recovery_packets == 1 &&
+              remaining.recovery_packets == 1 && remaining.bytes_in_flight == pending.bytes_in_flight &&
+              remaining.recovery_slots == pending.recovery_slots,
+              "ACK-only sends neither occupy recovery slots nor advance the congestion window");
+        check(srv.write_stream(early, as_bytes("suffix"), true) == 6, "Queue data after sparse packet numbers");
+        pump_pair(24, 5'000'000LL);
+        std::vector<std::uint8_t> recovered;
+        check(cli.read_stream(early, recovered, 32, fin) == 11 && fin &&
+              std::ranges::equal(recovered, as_bytes("lost-suffix")) &&
+              srv.stats().recovery_packets == 0 && srv.stats().recovery_slots == pending.recovery_slots,
+              "Sparse ACK ranges retire the suffix and recover the missing prefix without growing storage");
+
+        // Forward traffic that does not ACK the lost server packet must not move its PTO.
+        pump_pair(12, 5'000'000LL);
+        const auto probe_id = srv.open_local_uni_stream().value();
+        check(srv.write_stream(probe_id, as_bytes("retry"), true) == 5 &&
+              srv.poll_transmit(now, [](auto) { return true; }, 1) == 1,
+              "Drop the last server STREAM packet");
+        const auto deadline = srv.next_deadline_ns();
+        const auto noise = cli.open_local_uni_stream().value();
+        for (int i = 0; i < 4; ++i) {
+            check(cli.write_stream(noise, as_bytes("a"), i == 3) == 1, "Queue unrelated peer bytes");
+            pump_pair(1, 500'000LL);
+        }
+        check(deadline > now && srv.next_deadline_ns() == deadline,
+              "Incoming data and outgoing pure ACKs do not extend the original PTO");
+        now = deadline;
+        srv.on_timeout(now);
+        pump_pair(1, 500'000LL);
+        std::vector<std::uint8_t> retry;
+        check(cli.read_stream(probe_id, retry, 32, fin) == 5 && fin &&
+              std::ranges::equal(retry, as_bytes("retry")), "The due PTO sends the missing terminal bytes");
+
+        pump_pair(12, 5'000'000LL);
+        const auto phase_packet = [&]() {
+            const QuicConnection::PathToken token{1, 3, 5, 7, 9, 11, 13, 15};
+            std::vector<std::uint8_t> out(MinInitialDatagramBytes);
+            out.resize(cli.build_path_probe(out, now, nullptr, &token, 100));
+            check(!out.empty(), "Construct a delayed authenticated packet");
+            return out;
+        };
+        const auto delayed = phase_packet();
+        const auto expired = phase_packet();
+        check(cli.initiate_key_update(now) && !cli.initiate_key_update(now),
+              "Start a single key update pending confirmation");
+        const auto updated = phase_packet();
+        const auto failed_before = srv.stats().failed_auth;
+        auto invalid = updated;
+        invalid[0] ^= 0x08; // Reserved short-header bit; HP sample remains unchanged.
+        check(srv.on_datagram(invalid, now) && !srv.accepted_datagram() &&
+              srv.stats().failed_auth == failed_before && srv.stats().key_updates == 0,
+              "A rejected header cannot trigger a phase update");
+        invalid = updated;
+        invalid.back() ^= 1; // A tag byte outside the HP sample.
+        check(srv.on_datagram(invalid, now) && !srv.accepted_datagram() &&
+              srv.stats().failed_auth == failed_before + 1 && srv.stats().key_updates == 0,
+              "A failed open counts against the connection budget without advancing the phase");
+        check(!srv.inspect_path(invalid, nullptr) && srv.stats().failed_auth == failed_before + 2 &&
+              srv.inspect_path(updated, nullptr).has_value() && srv.stats().key_updates == 0,
+              "Path inspection accounts for failures without promoting keys");
+        check(srv.on_datagram(updated, now) && srv.accepted_datagram() && srv.stats().key_updates == 1 &&
+              srv.on_datagram(delayed, now) && srv.accepted_datagram() && srv.stats().key_updates == 1,
+              "Authenticate the new phase and tolerate reordering without rolling keys back");
+        pump_pair(1, 1'000'000LL);
+        check(!cli.initiate_key_update(now), "Do not initiate another update within the reordering window");
+        pump_pair(100, 5'000'000LL);
+        check(srv.on_datagram(expired, now) && !srv.accepted_datagram() && srv.stats().key_updates == 1,
+              "A packet authenticated only by the expired phase is discarded");
+        check(cli.initiate_key_update(now), "Rotate again after ACK and three PTOs");
+        pump_pair(12, 5'000'000LL);
+        check(srv.stats().key_updates == 2 && cli.stats().key_updates == 2 &&
+              cli.is_established() && srv.is_established(), "Key phase wrap preserves the connection");
 
         // Graceful CONNECTION_CLOSE transitions peer to Draining
         cli.close(true, 0x0100, "graceful");
@@ -845,6 +1023,95 @@ void test_quic_connection_and_recovery() {
             }
         }
         check(saw_reset, "RESET_STREAM propagates exact application error code to peer");
+    }
+
+    // 3. Drop just the credit updates, with no further application reads to
+    // replenish them. The sender must resume on the first PTO probe or loss.
+    {
+        std::int64_t now = 2'250'000'000LL;
+        const auto client_id = ConnectionId::from_span(as_bytes("flowcli1")).value();
+        const auto initial = ConnectionId::from_span(as_bytes("flowdcid")).value();
+        const auto server_id = ConnectionId::from_span(as_bytes("flowsrv1")).value();
+        QuicConnectionConfig cfg{};
+        cfg.role = QuicRole::Client;
+        cfg.adaptive_transport = false;
+        cfg.max_concurrent_uni_streams = cfg.max_concurrent_bidi_streams = 4;
+        QuicConnection cli(cfg, client_id, initial, now);
+        cfg.role = QuicRole::Server;
+        cfg.tls_identity = id;
+        QuicConnection srv(cfg, server_id, initial, client_id, now);
+        const auto to_server = [&](auto dg) { return srv.on_datagram(dg, now); };
+        const auto to_client = [&](auto dg) { return cli.on_datagram(dg, now); };
+        const auto pump = [&](int rounds) {
+            for (int i = 0; i < rounds; ++i) {
+                cli.on_timeout(now);
+                cli.poll_transmit(now, to_server, 128);
+                now += 1'000'000;
+                srv.on_timeout(now);
+                srv.poll_transmit(now, to_client, 128);
+                now += 1'000'000;
+            }
+        };
+        const auto drop_grant = [&] {
+            require(srv.stats().recovery_packets == 0 &&
+                    srv.poll_transmit(now, [](auto) { return true; }, 1) == 1 &&
+                    srv.stats().recovery_packets == 1, "Drop exactly one outstanding credit packet");
+        };
+        pump(64);
+        require(cli.is_established() && srv.is_established(), "Credit recovery handshake");
+
+        constexpr std::size_t window = QuicConnection::InitialStreamRecvWindow;
+        static_assert(4 * window == QuicConnection::InitialConnRecvWindow);
+        std::array<std::uint64_t, 4> streams{};
+        std::vector<std::uint8_t> payload(window + 1, 0x35);
+        payload.back() = 0x73;
+        for (auto& sid : streams) {
+            sid = cli.open_local_uni_stream().value();
+            require(cli.write_stream(sid, payload, true) == payload.size(), "Queue one byte past the stream window");
+        }
+        pump(256);
+        bool fin = false;
+        std::vector<std::uint8_t> out;
+        for (const auto sid : streams) {
+            out.clear();
+            require(cli.stream_send_buffered(sid) == 1 &&
+                    srv.read_stream(sid, out, window, fin) == window && !fin,
+                    "Exhaust both connection and stream credit before reading");
+        }
+        drop_grant();
+        now = srv.next_deadline_ns();
+        srv.on_timeout(now);
+        require(srv.poll_transmit(now, to_client, 1) == 1, "Deliver the first PTO probe");
+        now += 1'000'000;
+        cli.poll_transmit(now, to_server);
+        for (const auto sid : streams) {
+            require(srv.stream_readable_bytes(sid) == 1,
+                    "First PTO restores MAX_DATA and every MAX_STREAM_DATA limit");
+        }
+
+        // Keep the final bytes unread until a bidirectional stream is also
+        // complete, then batch both MAX_STREAMS updates in one lost packet.
+        const auto bidi = cli.open_local_bidi_stream().value();
+        for (int i = 1; i < 4; ++i) require(cli.open_local_bidi_stream().has_value(), "Use all bidi credit");
+        require(cli.write_stream(bidi, as_bytes("x"), true) == 1, "Queue bidi FIN");
+        pump(64);
+        require(srv.write_stream(bidi, as_bytes("y"), true) == 1, "Queue peer FIN");
+        pump(64);
+        for (const auto sid : streams) {
+            out.clear();
+            require(srv.read_stream(sid, out, 1, fin) == 1 && fin && out.front() == payload.back(),
+                    "Recovered credit delivers the final byte and FIN");
+        }
+        require(srv.read_stream(bidi, out, 1, fin) == 1 && fin, "Retire a bidirectional stream");
+        require(!cli.open_local_uni_stream() && !cli.open_local_bidi_stream(), "Both stream limits are exhausted");
+        const auto lost = srv.stats().packets_lost;
+        drop_grant();
+        const auto probe = srv.open_local_uni_stream().value();
+        require(srv.write_stream(probe, std::span(payload).first(8192), true) == 8192,
+                "Send later packets to trigger packet-threshold loss");
+        pump(64);
+        check(srv.stats().packets_lost > lost && cli.open_local_uni_stream() && cli.open_local_bidi_stream(),
+              "Loss recovery restores both MAX_STREAMS limits at minimum concurrency");
     }
 
     std::cout << "  [PASS] QUIC v1 Connection & RFC 9002 Recovery (1-RTT Handshake, HRR+AES-256, 512KB Flow-Control+BDP, 14% Loss+Reordering Retransmit, RESET_STREAM, Close)\n";
@@ -971,6 +1238,82 @@ void test_http3_qpack_and_connection() {
               "QPACK rejects post-base references when dynamic table capacity is 0");
     }
 
+    // Separate the client's final Handshake flight from the first 1-RTT
+    // request to exercise reordering before Finished and after CONNECTION_CLOSE.
+    // The server has discarded its Handshake keys in both close cases.
+    for (const bool deliver_handshake_done : {false, true}) {
+        std::int64_t now = 2'500'000'000LL;
+        const auto client_id = ConnectionId::from_span(as_bytes("h3cli002")).value();
+        const auto initial = ConnectionId::from_span(as_bytes("h3dcid02")).value();
+        const auto server_id = ConnectionId::from_span(as_bytes("h3srv002")).value();
+        QuicConnectionConfig cfg{};
+        cfg.role = QuicRole::Client;
+        ClientConnection cli(cfg, client_id, initial, now);
+        cfg.role = QuicRole::Server;
+        cfg.tls_identity = std::make_shared<crypto::TlsIdentity>(crypto::generate_self_signed_p256_identity("localhost"));
+        ServerConnection srv(cfg, server_id, initial, client_id, now);
+        std::size_t dispatched = 0;
+        const auto dispatch = [&](std::uint64_t, http::Request&) -> std::optional<http::Response> {
+            ++dispatched;
+            return std::nullopt;
+        };
+        const auto to_server = [&](auto dg) { return srv.on_datagram(dg, now, dispatch); };
+        for (int i = 0; i < 8 && !cli.is_established(); ++i) {
+            cli.poll_transmit(now, to_server);
+            now += 1'000'000;
+            srv.poll_transmit(now, [&](auto dg) { return cli.on_datagram(dg, now); });
+            now += 1'000'000;
+        }
+        require(cli.is_established() && !srv.is_established(), "Hold Client Finished before HTTP/3 admission");
+        require(cli.send_request("GET", "localhost", "/first").has_value(), "Queue first 1-RTT request");
+        std::vector<std::vector<std::uint8_t>> handshake, requests;
+        cli.poll_transmit(now, [&](auto dg) {
+            while (!dg.empty()) {
+                ParsedPacketHeader hdr{};
+                require(parse_packet_header(dg, server_id.len, hdr) && hdr.payload_end && hdr.payload_end <= dg.size(),
+                        "Split coalesced Handshake and 1-RTT packets at the packet boundary");
+                auto& flight = hdr.type == PacketType::OneRtt ? requests : handshake;
+                const auto packet = dg.first(hdr.payload_end);
+                flight.emplace_back(packet.begin(), packet.end());
+                dg = dg.subspan(hdr.payload_end);
+            }
+            return true;
+        });
+        require(!handshake.empty() && !requests.empty(), "Capture both encryption levels");
+        for (auto& packet : requests) {
+            check(srv.on_datagram_inplace(packet, now, dispatch) && !srv.quic().accepted_datagram() &&
+                  !srv.quic().allocated_stream_slots() && dispatched == 0,
+                  "A 1-RTT packet before Finished cannot allocate streams or dispatch");
+        }
+        for (const auto& packet : handshake) require(to_server(packet), "Deliver Client Finished");
+        require(srv.is_established() && dispatched == 0, "Finish the handshake without consuming the held request");
+        for (const auto& packet : requests) require(to_server(packet), "Deliver the held request after Finished");
+        check(dispatched == 1, "The first admitted request is dispatched exactly once");
+
+        if (deliver_handshake_done) {
+            now += 1'000'000;
+            require(srv.poll_transmit(now, [&](auto dg) { return cli.on_datagram(dg, now); }) &&
+                    cli.quic().accepted_datagram() && cli.is_established(),
+                    "Deliver HANDSHAKE_DONE before the delayed request");
+            now += 1'000'000;
+        }
+        require(cli.send_request("GET", "localhost", "/late").has_value(), "Queue a delayed request");
+        std::vector<std::uint8_t> late;
+        require(cli.poll_transmit(now, [&](auto dg) {
+            late.assign(dg.begin(), dg.end());
+            return true;
+        }, 1) == 1, "Hold an authenticated request until after the close");
+        cli.quic().close(true, h3_error::NoError);
+        require(cli.poll_transmit(now, to_server) && srv.is_draining(),
+                deliver_handshake_done ? "Peer accepts CONNECTION_CLOSE after HANDSHAKE_DONE"
+                                       : "Peer accepts CONNECTION_CLOSE before HANDSHAKE_DONE");
+        const auto received = srv.quic().stats().packets_in;
+        check(to_server(late) && !srv.quic().accepted_datagram() &&
+              srv.on_datagram_inplace(late, now, dispatch) && !srv.quic().accepted_datagram() &&
+              srv.quic().stats().packets_in == received && dispatched == 1,
+              "Neither HTTP/3 input path can dispatch a late request while draining");
+    }
+
     // 2. Full End-to-End RFC 9114 HTTP/3 Connection over Native QUIC v1
     {
         auto id = std::make_shared<crypto::TlsIdentity>(crypto::generate_self_signed_p256_identity("localhost"));
@@ -1037,12 +1380,12 @@ void test_http3_qpack_and_connection() {
             if (req.path == "/asset" || req.path == "/asset-revoke" || req.path == "/asset-window") {
                 const bool revocable = (req.path == "/asset-revoke");
                 auto dir = sys::DirFd::open_dir(tmp_dir.string());
-                int fd = dir.open_readonly_no_follow("asset.bin").release();
-                check(fd >= 0, "Open temporary H3 sendfile asset");
+                auto fd = dir.open_readonly_no_follow("asset.bin");
+                check(fd.valid(), "Open temporary H3 sendfile asset");
                 http::Response r;
                 r.status = 200;
                 r.set_content_type("application/octet-stream");
-                r.sendfile_fd = fd;
+                r.sendfile_fd = std::move(fd);
                 r.sendfile_offset = 0;
                 r.sendfile_length = file_bytes.size();
                 if (req.path != "/asset-window") {
@@ -2022,10 +2365,9 @@ void test_phase51_quic_psk_resumption_qpack_and_direct_tx() {
         require(saw_js && saw_etag, "QPACK preserves exact text/javascript; charset=utf-8 and 98B ETag");
     }
 
-    // 4. EventPoller Dekker wait-elision + DirWatcher synchronous rename detection
+    // 4. Queue-aware EventPoller wakeup + DirWatcher synchronous rename detection
     {
-        sys::EventPoller ep;
-        ep.enable_wait_elision();
+        sys::EventPoller ep(sys::EventPoller::WakeMode::RecheckQueues);
         // Wake while NOT in wait_ns: elided cleanly with zero block
         ep.wake();
         ep.enter_wait_check();
@@ -2040,7 +2382,7 @@ void test_phase51_quic_psk_resumption_qpack_and_direct_tx() {
         ep.enter_wait_check();
         (void)ep.wait_ns(evs, 2'000'000'000LL);
         const auto dt_ms = (monotonic_ns() - t0) / 1'000'000LL;
-        require(dt_ms < 1000, "EventPoller Dekker wait-elision wakes sleeping reactor promptly");
+        require(dt_ms < 1000, "Queue publication wakes a sleeping reactor promptly");
     }
     {
         const auto wdir = std::filesystem::temp_directory_path() / std::format("fsus-dw-{}", monotonic_ns());
@@ -2070,6 +2412,7 @@ void test_phase51_quic_psk_resumption_qpack_and_direct_tx() {
 const fsus::test::Registrar reg_quic_crypto{"quic", "tls_crypto_udp_primitives", fsus::test::Tier::Fast, test_quic_tls_crypto_and_udp_primitives};
 const fsus::test::Registrar reg_quic_wire{"quic", "wire_and_packet_crypto", fsus::test::Tier::Fast, test_quic_wire_and_packet_crypto};
 const fsus::test::Registrar reg_quic_tls{"quic", "tls13_handshake", fsus::test::Tier::Fast, test_quic_tls13_handshake};
+const fsus::test::Registrar reg_quic_key_soak{"quic", "key_update_soak", fsus::test::Tier::Soak, test_quic_key_update_soak};
 const fsus::test::Registrar reg_quic_conn{"quic", "connection_and_recovery", fsus::test::Tier::Fast, test_quic_connection_and_recovery};
 const fsus::test::Registrar reg_quic_p43{"quic", "phase43_large_stream_and_scalability", fsus::test::Tier::Fast, test_phase43_quic_large_stream_and_scalability};
 const fsus::test::Registrar reg_h3_qpack{"http3", "qpack_and_connection", fsus::test::Tier::Fast, test_http3_qpack_and_connection};

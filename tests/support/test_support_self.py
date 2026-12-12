@@ -1,13 +1,16 @@
 """Unit tests for shared tests/support infrastructure (no PG or network required)."""
 from __future__ import annotations
 
+import argparse
 import pathlib
 import re
 import struct
 import tempfile
 import unittest
+from unittest.mock import patch
 import xml.etree.ElementTree as ET
 
+from tools.build import compiler_signature
 from tests.support.aeds_client import (
     aeds_text,
     crc16_aeds,
@@ -48,6 +51,35 @@ class SupportInfrastructureTest(unittest.TestCase):
         for bad in ("", "1abc", "a; DROP TABLE x;", "UpperCase", "has-dash"):
             with self.assertRaises(ValueError):
                 _validate_ident(bad, "database")
+
+    @patch("tools.test._run", return_value=0)
+    @patch("tools.test.ensure_binaries")
+    def test_benchmark_suites_share_clean_build(self, ensure, run) -> None:
+        from tools.test import BENCHMARK_SUITES, cmd_bench
+        args = argparse.Namespace(suite=",".join(BENCHMARK_SUITES), no_build=False, clean=True, jobs=2, tcp=False)
+        self.assertEqual(cmd_bench(args), 0)
+        ensure.assert_called_once()
+        self.assertTrue(ensure.call_args.kwargs["clean"])
+        self.assertFalse(ensure.call_args.kwargs["no_lto"])
+        self.assertEqual(set(ensure.call_args.kwargs["targets"]), {"prod", "bench"})
+        self.assertEqual(set(ensure.call_args.args[0]), {
+            "fsusblog-bench-native", "fsusblog-bench-pg", "fsusblog-cli",
+            "fsusblog-server", "fsusblog-plugin-worker",
+        })
+        self.assertEqual(run.call_count, len(BENCHMARK_SUITES))
+        for suite in ("transport", "aead", "handoff", "tls-fairness", "quic"):
+            self.assertEqual(sum(f"--{suite}" in call.args[0] for call in run.call_args_list), 1)
+
+    @patch("tools.build.subprocess.run")
+    def test_native_build_signature_tracks_resolved_cpu(self, run) -> None:
+        flags = ["-O3", "-march=native"]
+        run.return_value.stderr = b'clang -target-cpu x86-64 -target-feature +aes'
+        first = compiler_signature("clang++", flags, "std.cppm", "lib")
+        self.assertEqual(first, compiler_signature("clang++", flags, "std.cppm", "lib"))
+        self.assertIn("-march=native", run.call_args.args[0])
+        self.assertIn("-###", run.call_args.args[0])
+        run.return_value.stderr = b'clang -target-cpu x86-64 -target-feature -aes'
+        self.assertNotEqual(first, compiler_signature("clang++", flags, "std.cppm", "lib"))
 
     def test_find_stale_binaries_reports_missing_binary(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:

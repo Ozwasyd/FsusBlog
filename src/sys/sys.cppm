@@ -84,11 +84,18 @@ class FileFd {
 public:
     FileFd() noexcept = default;
     explicit FileFd(int fd) noexcept : fd_(fd) {}
-    ~FileFd();
+    ~FileFd() { if (valid()) close(); }
     FileFd(const FileFd&) = delete;
     FileFd& operator=(const FileFd&) = delete;
     FileFd(FileFd&& other) noexcept : fd_(std::exchange(other.fd_, -1)) {}
-    FileFd& operator=(FileFd&& other) noexcept;
+    FileFd& operator=(FileFd&& other) noexcept {
+        if (this != &other) {
+            if (valid()) close();
+            fd_ = other.release();
+        }
+        return *this;
+    }
+    [[nodiscard]] FileFd duplicate() const;
 
     [[nodiscard]] int native() const noexcept { return fd_; }
     [[nodiscard]] bool valid() const noexcept { return fd_ >= 0; }
@@ -275,7 +282,8 @@ public:
         bool hangup_or_error = false;
     };
 
-    EventPoller();
+    enum class WakeMode { Always, RecheckQueues };
+    explicit EventPoller(WakeMode mode = WakeMode::Always);
     ~EventPoller();
     EventPoller(const EventPoller&) = delete;
     EventPoller& operator=(const EventPoller&) = delete;
@@ -288,12 +296,11 @@ public:
     // On macOS kqueue, ::close(fd) automatically deletes all attached kevents in-kernel;
     // forget_closed_fd strips pending changelist entries and clears tracked state with zero syscalls.
     void forget_closed_fd(int fd) noexcept;
-    // Dekker wait-elision protocol for reactor loops:
-    // Reactor calls enable_wait_elision() once; before sleeping, calls enter_wait_check(), re-checks queues,
-    // and either calls wait_ns() (which clears in_wait_ on return) or cancel_wait().
-    void enable_wait_elision() noexcept { use_wait_elision_ = true; }
-    void enter_wait_check() noexcept { in_wait_.store(true, std::memory_order_seq_cst); }
-    void cancel_wait() noexcept { in_wait_.store(false, std::memory_order_relaxed); }
+    // In RecheckQueues mode arm before the last readiness check. A producer
+    // either published before this exchange (acquire) or consumes the arm
+    // and signals the kernel. Only the owning reactor arms and cancels.
+    void enter_wait_check() noexcept { armed_.exchange(true, std::memory_order_acquire); }
+    void cancel_wait() noexcept { armed_.exchange(false, std::memory_order_acquire); }
     void wake() noexcept;
     [[nodiscard]] std::size_t wait(std::span<Event> out_events, int timeout_ms);
     [[nodiscard]] std::size_t wait_ns(std::span<Event> out_events, std::int64_t timeout_ns);
@@ -317,9 +324,8 @@ private:
     int poll_fd_ = -1;
     int wake_read_fd_ = -1;
     int wake_write_fd_ = -1;
-    bool use_wait_elision_ = false;
-    alignas(kCacheLine) std::atomic<bool> wake_signaled_{false};
-    alignas(kCacheLine) std::atomic<bool> in_wait_{false};
+    const WakeMode mode_;
+    alignas(kCacheLine) std::atomic<bool> armed_;
     std::vector<std::uint8_t> scratch_events_;
     std::vector<std::uint8_t> pending_changes_;
     std::vector<int> pending_linux_dirty_;
@@ -330,7 +336,8 @@ private:
 [[nodiscard]] std::uint16_t socket_local_port(int fd);
 [[nodiscard]] std::optional<AcceptedClient> accept_nonblocking(int listener_fd);
 [[nodiscard]] std::ptrdiff_t recv_nonblocking(int fd, std::span<std::uint8_t> buf, bool& would_block) noexcept;
-[[nodiscard]] std::ptrdiff_t send_nonblocking(int fd, std::span<const std::uint8_t> buf, bool& would_block) noexcept;
+[[nodiscard]] std::ptrdiff_t send_nonblocking(int fd, std::span<const std::uint8_t> buf, bool& would_block,
+                                               bool more = false) noexcept;
 [[nodiscard]] std::ptrdiff_t writev_nonblocking(int fd, std::span<const IoSpan> spans, bool& would_block) noexcept;
 [[nodiscard]] std::ptrdiff_t sendfile_nonblocking(int sock_fd, int file_fd, std::uint64_t offset, std::size_t count, bool& would_block) noexcept;
 // Coalesces HTTP headers + sendfile body in one syscall on macOS (sf_hdtr) or MSG_MORE + sendfile on Linux.

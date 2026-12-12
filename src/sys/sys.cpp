@@ -349,14 +349,14 @@ void run_cpu_batch_pooled(
 }
 } // namespace detail
 
-FileFd::~FileFd() { close(); }
-
-FileFd& FileFd::operator=(FileFd&& other) noexcept {
-    if (this != &other) {
-        close();
-        fd_ = std::exchange(other.fd_, -1);
-    }
-    return *this;
+FileFd FileFd::duplicate() const {
+    if (!valid()) return {};
+    int fd;
+    do {
+        fd = ::fcntl(fd_, F_DUPFD_CLOEXEC, 0);
+    } while (fd < 0 && errno == EINTR);
+    if (fd < 0) throw std::runtime_error("Cannot duplicate file descriptor");
+    return FileFd(fd);
 }
 
 void FileFd::close() noexcept {
@@ -1258,7 +1258,7 @@ bool BlockingSocket::poll_readable(int timeout_ms) const {
     return r > 0 && (pfd.revents & (POLLIN | POLLHUP | POLLERR)) != 0;
 }
 
-EventPoller::EventPoller() {
+EventPoller::EventPoller(WakeMode mode) : mode_(mode), armed_(mode == WakeMode::Always) {
 #if defined(__APPLE__)
     wake_read_fd_ = -1;
     wake_write_fd_ = -1;
@@ -1290,7 +1290,11 @@ EventPoller::EventPoller() {
     struct epoll_event ev{};
     ev.events = EPOLLIN;
     ev.data.u64 = std::numeric_limits<std::uint64_t>::max();
-    ::epoll_ctl(poll_fd_, EPOLL_CTL_ADD, wake_read_fd_, &ev);
+    if (::epoll_ctl(poll_fd_, EPOLL_CTL_ADD, wake_read_fd_, &ev) != 0) {
+        ::close(wake_read_fd_);
+        ::close(poll_fd_);
+        throw std::runtime_error("epoll wake registration failed");
+    }
 #endif
 }
 
@@ -1497,24 +1501,20 @@ void EventPoller::forget_closed_fd(int fd) noexcept {
 }
 
 void EventPoller::wake() noexcept {
-    // Full fence ensures producer's queued item is globally visible before in_wait_ / wake_signaled_ check
-    std::atomic_thread_fence(std::memory_order_seq_cst);
-    if (use_wait_elision_ && !in_wait_.load(std::memory_order_seq_cst)) {
-        return;
-    }
-    if (!wake_signaled_.exchange(true, std::memory_order_seq_cst)) {
+    // All operations on armed_ are RMWs. The next acquire exchange sees
+    // the release sequence of every producer, even when wakes coalesce.
+    if (!armed_.exchange(false, std::memory_order_release)) return;
 #if defined(__APPLE__)
-        struct kevent kev{};
-        EV_SET(&kev, static_cast<std::uintptr_t>(1), EVFILT_USER, 0, NOTE_TRIGGER, 0, nullptr);
-        while (::kevent(poll_fd_, &kev, 1, nullptr, 0, nullptr) < 0 && errno == EINTR) {}
+    struct kevent kev{};
+    EV_SET(&kev, static_cast<std::uintptr_t>(1), EVFILT_USER, 0, NOTE_TRIGGER, 0, nullptr);
+    while (::kevent(poll_fd_, &kev, 1, nullptr, 0, nullptr) < 0 && errno == EINTR) {}
 #elif defined(__linux__)
-        const std::uint64_t token = 1;
-        while (::write(wake_read_fd_, &token, sizeof(token)) < 0 && errno == EINTR) {}
+    const std::uint64_t token = 1;
+    while (::write(wake_read_fd_, &token, sizeof(token)) < 0 && errno == EINTR) {}
 #else
-        const std::uint8_t token = 1;
-        while (::write(wake_write_fd_, &token, sizeof(token)) < 0 && errno == EINTR) {}
+    const std::uint8_t token = 1;
+    while (::write(wake_write_fd_, &token, sizeof(token)) < 0 && errno == EINTR) {}
 #endif
-    }
 }
 
 std::size_t EventPoller::wait(std::span<Event> out_events, int timeout_ms) {
@@ -1540,15 +1540,14 @@ std::size_t EventPoller::wait_ns(std::span<Event> out_events, std::int64_t timeo
         : reinterpret_cast<const struct kevent*>(pending_changes_.data());
     const int ch_cnt = static_cast<int>(pending_changes_.size() / sizeof(struct kevent));
     int n = ::kevent(poll_fd_, ch_ptr, ch_cnt, kevs, static_cast<int>(out_events.size()), tsp);
-    in_wait_.store(false, std::memory_order_relaxed);
+    if (mode_ == WakeMode::RecheckQueues) cancel_wait();
     pending_changes_.clear();
     if (n <= 0) return 0;
     std::size_t count = 0;
     for (int i = 0; i < n; ++i) {
         if (kevs[i].filter == EVFILT_USER) {
-            // EV_CLEAR already cleared kernel edge trigger atomically inside kevent();
-            // seq_cst store orders this clear before subsequent lock-free queue drains!
-            wake_signaled_.store(false, std::memory_order_seq_cst);
+            // EV_CLEAR has already consumed the kernel trigger.
+            if (mode_ == WakeMode::Always) enter_wait_check();
             continue;
         }
         if ((kevs[i].flags & EV_ERROR) != 0 && kevs[i].data != 0) {
@@ -1617,15 +1616,15 @@ std::size_t EventPoller::wait_ns(std::span<Event> out_events, std::int64_t timeo
             : static_cast<int>(std::min<std::int64_t>((timeout_ns + 999'999LL) / 1'000'000LL, 2'000'000'000LL));
         n = ::epoll_wait(poll_fd_, evs, static_cast<int>(out_events.size()), timeout_ms);
     }
-    in_wait_.store(false, std::memory_order_relaxed);
+    if (mode_ == WakeMode::RecheckQueues) cancel_wait();
     if (n <= 0) return 0;
     std::size_t count = 0;
     for (int i = 0; i < n; ++i) {
         if (evs[i].data.u64 == std::numeric_limits<std::uint64_t>::max()) {
-            // CRITICAL: Drain eventfd FIRST (one read drains the full 64-bit counter), THEN clear wake_signaled_!
+            // Drain the entire counter before rearming unconditional wakes.
             std::uint64_t drain = 0;
             while (::read(wake_read_fd_, &drain, sizeof(drain)) < 0 && errno == EINTR) {}
-            wake_signaled_.store(false, std::memory_order_seq_cst);
+            if (mode_ == WakeMode::Always) enter_wait_check();
             continue;
         }
         Event ev{};
@@ -1747,13 +1746,18 @@ std::ptrdiff_t recv_nonblocking(int fd, std::span<std::uint8_t> buf, bool& would
     }
 }
 
-std::ptrdiff_t send_nonblocking(int fd, std::span<const std::uint8_t> buf, bool& would_block) noexcept {
+std::ptrdiff_t send_nonblocking(int fd, std::span<const std::uint8_t> buf, bool& would_block,
+                                               bool more) noexcept {
     would_block = false;
     if (buf.empty()) return 0;
+    int flags = 0;
 #if defined(MSG_NOSIGNAL)
-    constexpr int flags = MSG_NOSIGNAL;
+    flags |= MSG_NOSIGNAL;
+#endif
+#if defined(__linux__) && defined(MSG_MORE)
+    if (more) flags |= MSG_MORE;
 #else
-    constexpr int flags = 0;
+    (void)more;
 #endif
     while (true) {
         ssize_t n = ::send(fd, buf.data(), buf.size(), flags);

@@ -1,6 +1,7 @@
 import std;
 import fsus.types;
 import fsus.sys;
+import fsus.tls;
 import fsus.crypto;
 import fsus.zip;
 import fsus.markdown;
@@ -27,6 +28,250 @@ using fsus::test::read_loopback_response;
 using fsus::test::http_loopback_request;
 
 namespace {
+
+void test_http1_tls_file_pipeline() {
+    const std::array<std::string_view, 1> names{"localhost"};
+    auto id = std::make_shared<crypto::TlsIdentity>(
+        tls::generate_self_signed_mldsa65_identity("localhost", names, {}));
+    std::string payload(192 * 1024 + 53, '\0');
+    for (std::size_t i = 0; i < payload.size(); ++i) payload[i] = static_cast<char>(i * 13 + i / 439);
+    std::atomic<unsigned> permits{0};
+    http::Router router;
+    router.add(http::Method::Get, "/file/{mode}", [&](const http::Request& req) {
+        auto fd = sys::FileFd::create_unlinked_temp();
+        fd.write_all(as_bytes("skip"));
+        fd.write_all(as_bytes(payload));
+        http::Response r;
+        r.sendfile_offset = 4;
+        r.sendfile_length = payload.size();
+        r.sendfile_burst_bytes = 80 * 1024 + 23;
+        r.sendfile_pace_bytes_per_sec = 8 * 1024 * 1024;
+        if (req.route_param("mode") == "revoke") {
+            // The first read is authorized, then the snapshot is revoked before encryption.
+            r.sendfile_still_valid = [&] { return permits.fetch_add(1) == 0; };
+        } else if (req.route_param("mode") == "short") {
+            r.sendfile_offset = payload.size();
+        } else if (req.route_param("mode") == "overflow") {
+            r.sendfile_offset = std::numeric_limits<std::uint64_t>::max();
+        }
+        r.sendfile_fd = std::move(fd);
+        return r;
+    });
+    router.add(http::Method::Get, "/next", [](const http::Request&) {
+        return http::Response::text("after-file");
+    }, {.nonblocking_fast_path = true});
+    http::RequestPipelineConfig cfg;
+    cfg.enable_http2 = false;
+    cfg.enable_http3 = false;
+    cfg.enable_tcp_tls = true;
+    cfg.tls_pq_only = true;
+    cfg.tls_identity = id;
+    http::HttpServer server(router, std::move(cfg));
+    server.bind_and_start("127.0.0.1", 0, 1);
+
+    const auto exchange = [&](std::string_view target) {
+        test::LoopbackTlsClient client(server.bound_port(), id->cert_chain_der.front(), "http/1.1");
+        client.send(as_bytes(std::format(
+            "GET /file/{} HTTP/1.1\r\nHost: localhost\r\n\r\n"
+            "GET /next HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n", target)));
+        while (client.receive_some()) {
+            require(client.plain.size() <= payload.size() + 8192, "Bounded TLS file response");
+        }
+        return std::string(client.plain.begin(), client.plain.end());
+    };
+    require(exchange("revoke").empty() && permits == 2, "Revoked pending TLS read releases no file or later reply");
+    require(exchange("short").empty(), "Short TLS pread fails closed before response headers");
+    require(exchange("overflow").empty(), "Overflowing file range fails closed without retrying as queue pressure");
+    const auto reply = exchange("ok");
+    const auto sep = reply.find("\r\n\r\n");
+    require(sep != reply.npos && reply.starts_with("HTTP/1.1 200 ") &&
+            reply.substr(0, sep).contains(std::format("Content-Length: {}", payload.size())),
+            "TLS file response retains declared size");
+    const auto body = std::string_view(reply).substr(sep + 4);
+    require(body.starts_with(payload) && body.substr(payload.size()).starts_with("HTTP/1.1 200 ") &&
+            body.ends_with("\r\n\r\nafter-file"), "Paced TLS file preserves offset, bytes and pipelined request order");
+    server.stop();
+}
+
+void test_http1_tls_backpressure() {
+    using namespace std::chrono_literals;
+    const std::array<std::string_view, 1> names{"localhost"};
+    auto id = std::make_shared<crypto::TlsIdentity>(
+        tls::generate_self_signed_mldsa65_identity("localhost", names, {}));
+    auto payload = std::make_shared<std::vector<std::uint8_t>>(8 * 1024 * 1024 + 173);
+    for (std::size_t i = 0; i < payload->size(); ++i) (*payload)[i] = static_cast<std::uint8_t>(i * 23 + i / 347);
+    std::binary_semaphore requested(0);
+    http::Router router;
+    router.add(http::Method::Get, "/large", [&](const http::Request&) {
+        requested.release();
+        return http::Response::aeds_shared(payload, *payload);
+    }, {.nonblocking_fast_path = true});
+    router.add(http::Method::Get, "/ping", [](const http::Request&) {
+        return http::Response::text("small");
+    }, {.nonblocking_fast_path = true});
+    http::RequestPipelineConfig cfg;
+    cfg.enable_tcp_tls = true;
+    cfg.tls_pq_only = true;
+    cfg.tls_identity = id;
+    http::HttpServer server(router, std::move(cfg));
+    server.bind_and_start("127.0.0.1", 0, 1);
+
+    test::LoopbackTlsClient stalled(server.bound_port(), id->cert_chain_der.front(), "http/1.1");
+    test::LoopbackTlsClient peer(server.bound_port(), id->cert_chain_der.front(), "http/1.1");
+    const auto ping = as_bytes("GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n");
+    stalled.send(as_bytes(
+        "GET /large HTTP/1.1\r\nHost: localhost\r\n\r\n"
+        "GET /ping HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"));
+    require(requested.try_acquire_for(2s), "Start the large response before probing the same reactor");
+    peer.send(ping);
+    while (peer.receive_some()) require(peer.plain.size() < 8192, "Bound peer response size");
+    const std::string_view small(reinterpret_cast<const char*>(peer.plain.data()), peer.plain.size());
+    require(small.starts_with("HTTP/1.1 200 ") && small.ends_with("\r\n\r\nsmall"),
+            "A peer finishes while the large TLS client is not reading");
+
+    while (stalled.receive_some()) require(stalled.plain.size() < payload->size() + 8192, "Bound the large response");
+    const std::string_view wire(reinterpret_cast<const char*>(stalled.plain.data()), stalled.plain.size());
+    const auto sep = wire.find("\r\n\r\n");
+    require(wire.starts_with("HTTP/1.1 200 ") && sep != wire.npos && wire.size() >= sep + 4 + payload->size(),
+            "Large TLS response includes all records");
+    require(std::ranges::equal(as_bytes(wire.substr(sep + 4, payload->size())), *payload),
+            "Resuming a blocked ciphertext tail neither drops nor repeats bytes");
+    const auto next = wire.substr(sep + 4 + payload->size());
+    require(next.starts_with("HTTP/1.1 200 ") && next.ends_with("\r\n\r\nsmall"),
+            "A buffered pipeline request follows the final large response record");
+    server.stop();
+}
+
+void test_http1_sendfile_revocation() {
+    std::atomic<unsigned> checks{0};
+    http::Router router;
+    router.add(http::Method::Get, "/revoked", [&](const http::Request&) {
+        http::Response r;
+        r.sendfile_fd = sys::FileFd::create_unlinked_temp();
+        r.sendfile_fd.write_all(as_bytes("revoked"));
+        r.sendfile_length = 7;
+        r.sendfile_still_valid = [&] { ++checks; return false; };
+        return r;
+    });
+    http::HttpServer server(router, {});
+    server.bind_and_start("127.0.0.1", 0, 1);
+    auto sock = sys::BlockingSocket::connect_tcp("127.0.0.1", server.bound_port(), 3000);
+    sock.write_all(as_bytes("GET /revoked HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"));
+    std::array<std::uint8_t, 512> out{};
+    require(sock.read_some(out) == 0 && checks.load() == 1,
+            "Revoked cleartext media releases neither headers nor a first sendfile burst");
+    server.stop();
+}
+
+void test_http1_deferred_lifecycle() {
+    using namespace std::chrono_literals;
+    using Reply = http::Response::DeferredReply;
+    using Resume = http::Response::DeferredResume;
+    using Post = http::Response::DeferredPost;
+    std::promise<Reply> retained_reply;
+    std::promise<std::pair<Resume, Post>> retained_work;
+    auto retained_ready = retained_work.get_future();
+    std::promise<Reply> parked_reply;
+    auto reply_ready = parked_reply.get_future();
+    std::promise<std::pair<Resume, Post>> parked_work;
+    auto work_ready = parked_work.get_future();
+    std::atomic<unsigned> resumed{0}, leases{0};
+    http::Router router;
+    router.add(http::Method::Get, "/twice", [&](const auto&) {
+        http::Response pending;
+        pending.deferred_registration = std::make_shared<http::Response::DeferredRegistration>([&](Reply reply) {
+            retained_reply.set_value(reply);
+            reply(http::Response::text("first"), {});
+            reply(http::Response::text("duplicate"), {});
+            throw std::runtime_error("registration failed after synchronous completion");
+        });
+        return pending;
+    }, {http::RatePolicy::Query});
+    router.add(http::Method::Get, "/retained", [&](const auto&) {
+        http::Response pending;
+        pending.deferred_work = std::make_shared<http::Response::DeferredWorkRegistration>(
+            [&](const auto&, std::stop_token, Resume resume, Post post) {
+                retained_work.set_value({std::move(resume), std::move(post)});
+            });
+        return pending;
+    }, {http::RatePolicy::Query});
+    router.add(http::Method::Get, "/parked", [&](const auto&) {
+        http::Response pending;
+        pending.deferred_registration = std::make_shared<http::Response::DeferredRegistration>(
+            [&](Reply reply) { parked_reply.set_value(std::move(reply)); });
+        return pending;
+    });
+    router.add(http::Method::Get, "/work", [&](const auto&) {
+        http::Response pending;
+        pending.deferred_work = std::make_shared<http::Response::DeferredWorkRegistration>(
+            [&](const auto&, std::stop_token, Resume resume, Post post) {
+                parked_work.set_value({std::move(resume), std::move(post)});
+            });
+        return pending;
+    });
+    router.add(http::Method::Get, "/ok", [](const auto&) { return http::Response::text("fresh"); },
+               {http::RatePolicy::Query});
+    http::RequestPipelineConfig cfg;
+    cfg.work_threads = 2;
+    cfg.query_permits = 1;
+    cfg.lease_is_current = [&] { ++leases; return true; };
+    auto server = std::make_unique<http::HttpServer>(router, std::move(cfg));
+    server->bind_and_start("127.0.0.1", 0, 1);
+    auto request = [&](std::string_view path) {
+        auto socket = sys::BlockingSocket::connect_tcp("127.0.0.1", server->bound_port(), 3000);
+        socket.write_all(as_bytes(std::format("GET /{} HTTP/1.1\r\nHost: localhost\r\n\r\n", path)));
+        return socket;
+    };
+    auto twice = request("twice");
+    twice.write_all(as_bytes("GET /ok HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"));
+    const auto first = read_loopback_response(twice, "GET");
+    const auto second = read_loopback_response(twice, "GET");
+    require(first.status == 200 && std::ranges::equal(first.body, as_bytes("first")) &&
+            second.status == 200 && std::ranges::equal(second.body, as_bytes("fresh")),
+            "A retained reply, duplicate call and exception leave the next pipelined query admissible");
+
+    auto retained = request("retained");
+    require(retained_ready.wait_for(3s) == std::future_status::ready, "Park a query with a single permit");
+    auto [finish, submit] = retained_ready.get();
+    auto duplicate = retained_reply.get_future().get();
+    duplicate(http::Response::text("expired"), {});
+    const auto port = server->bound_port();
+    require(http_loopback_request(port, "GET", "/ok").status == 503,
+            "A stale reply cannot release the parked query's permit");
+    finish([srv = server.get()] {
+        http::Request probe;
+        probe.method = http::Method::Get;
+        probe.path = "/ok";
+        probe.remote_ip = "127.0.0.1";
+        return http::Response::text("done", srv->dispatch_through_pipeline(probe).status == 503 ? 200 : 500);
+    });
+    require(read_loopback_response(retained, "GET").status == 200 &&
+            !submit([] {}) && http_loopback_request(port, "GET", "/ok").status == 200,
+            "Resumed work holds its permit until completion, independent of retained callbacks");
+
+    auto awaiting_reply = request("parked");
+    auto awaiting_work = request("work");
+    require(reply_ready.wait_for(3s) == std::future_status::ready &&
+            work_ready.wait_for(3s) == std::future_status::ready, "Park both forms of deferred completion");
+    auto reply = reply_ready.get();
+    auto [resume, post] = work_ready.get();
+    server->stop();
+    server->bind_and_start("127.0.0.1", 0, 1);
+    auto late = [&] {
+        require(!post([&] { ++resumed; }), "A prior listener cannot post to a replacement pool");
+        resume([&] { ++resumed; return http::Response::text("expired"); });
+        const auto before = leases.load();
+        reply(http::Response::text("expired"), {});
+        require(leases.load() == before, "An expired callback never enters the application pipeline");
+    };
+    late();
+    const auto fresh = http_loopback_request(server->bound_port(), "GET", "/ok");
+    require(fresh.status == 200 && std::ranges::equal(fresh.body, as_bytes("fresh")),
+            "New listener accepts its own worker completions");
+    server.reset();
+    late();
+    require(resumed == 0, "Late callbacks stay inert after restart and server destruction");
+}
 
 void test_http1_fragmented_body_pipeline() {
     http::Router router;
@@ -73,8 +318,15 @@ void test_http1_fragmented_body_pipeline() {
 }
 
 void test_websocket_trusted_loopback_proxy() {
+    using namespace std::chrono_literals;
+    using Connection = std::shared_ptr<http::WebSocketConnection>;
+    std::array<std::promise<Connection>, 2> opened;
+    std::size_t next = 0;
     http::Router router;
     http::WebSocketHandler handler{};
+    handler.on_open = [&](Connection conn, const http::Request&) {
+        opened.at(next++).set_value(std::move(conn));
+    };
     handler.authorize = [](const http::Request& req, http::Response& rejection) {
         check(req.is_https && req.scheme == "https" && req.remote_ip == "192.0.2.1",
               "The WebSocket authorizer receives the admitted HTTPS peer");
@@ -90,21 +342,41 @@ void test_websocket_trusted_loopback_proxy() {
     http::HttpServer server(router, std::move(cfg));
     server.bind_and_start("127.0.0.1", 0, 1);
 
-    auto upgrade = [&](std::string_view origin, std::string_view headers) {
+    auto connect = [&](std::string_view origin, std::string_view headers) {
         auto socket = sys::BlockingSocket::connect_tcp("127.0.0.1", server.bound_port(), 3000);
         socket.write_all(as_bytes(std::format(
             "GET /wake HTTP/1.1\r\nHost: blog.example.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
             "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
             "Sec-WebSocket-Protocol: fsus-inbox-wake.v2\r\nOrigin: {}\r\n{}\r\n", origin, headers)));
+        return socket;
+    };
+    auto upgrade = [&](std::string_view origin, std::string_view headers) {
+        auto socket = connect(origin, headers);
         return read_loopback_response(socket, "GET");
     };
     constexpr std::string_view origin = "https://blog.example.com";
     constexpr std::string_view forwarded = "X-Forwarded-For: 192.0.2.1\r\nX-Forwarded-Proto: https\r\n";
     std::string authenticated(forwarded);
     authenticated += "Cookie: session=test\r\n";
-    auto accepted = upgrade(origin, authenticated);
+    auto live = connect(origin, authenticated);
+    auto accepted = read_loopback_response(live, "GET");
     check(accepted.status == 101 && accepted.header("Sec-WebSocket-Protocol") == "fsus-inbox-wake.v2",
           "Authenticated HTTPS browser upgrades work through the loopback proxy");
+    auto ready = opened[0].get_future();
+    require(ready.wait_for(3s) == std::future_status::ready, "Retain an upgraded socket on a publisher thread");
+    auto retained = ready.get();
+    for (std::uint8_t i = 0; i < 32; ++i) {
+        require(retained->send_binary(std::array{i}), "Publish a burst of WebSocket frames");
+    }
+    for (std::uint8_t i = 0; i < 32; ++i) {
+        std::array<std::uint8_t, 3> frame{};
+        live.read_exact(frame);
+        require(frame[0] == 0x82 && frame[1] == 1 && frame[2] == i, "Coalesced wakes preserve WebSocket order");
+    }
+    const std::vector<std::uint8_t> oversized(512 * 1024, 0x42);
+    std::array<std::uint8_t, 1> extra{};
+    require(!retained->send_binary(oversized) && live.read_some(extra) == 0,
+            "An oversized frame wakes the reactor to close an otherwise idle socket");
     check(upgrade(origin, forwarded).status == 401, "Forwarded HTTPS still requires WebSocket authorization");
     check(upgrade("https://other.example.com", authenticated).status == 403, "Cross-origin upgrades are rejected");
     check(upgrade(origin, "Cookie: session=test\r\n").status == 400, "Missing forwarding headers are rejected");
@@ -112,7 +384,23 @@ void test_websocket_trusted_loopback_proxy() {
           "Duplicate forwarding headers are rejected");
     check(upgrade(origin, "X-Forwarded-For: 192.0.2.1\r\nX-Forwarded-Proto: http\r\n").status == 403,
           "Forwarded plaintext upgrades are rejected");
+
+    auto closing = connect(origin, authenticated);
+    require(read_loopback_response(closing, "GET").status == 101, "Upgrade a second socket for shutdown");
+    auto connected = opened[1].get_future();
+    require(connected.wait_for(3s) == std::future_status::ready, "Publisher acquired the shutdown socket");
+    auto publisher = connected.get();
+    std::latch start(2);
+    std::jthread sender([&] {
+        start.arrive_and_wait();
+        for (int i = 0; i < 32 && publisher->send_text("pending"); ++i) {}
+        publisher->close();
+    });
+    start.arrive_and_wait();
     server.stop();
+    sender.join();
+    require(!publisher->is_open() && !publisher->send_text("late") && !retained->send_text("late"),
+            "Retained WebSockets detach cleanly from a stopped reactor");
 }
 
 void test_http2_integrated_pipeline() {
@@ -144,7 +432,7 @@ void test_http2_integrated_pipeline() {
         http::Response r;
         r.status = 200;
         r.set_content_type("application/octet-stream");
-        r.sendfile_fd = f.release();
+        r.sendfile_fd = std::move(f);
         r.sendfile_offset = 0;
         r.sendfile_length = sf_payload.size();
         r.sendfile_burst_bytes = 64 * 1024;
@@ -566,7 +854,11 @@ void check_web_dist_replacements() {
     http::Request request;
     request.path = "/assets/main.js";
     auto previous = server.dispatch_through_pipeline(request);
-    sys::FileFd previous_fd(std::exchange(previous.sendfile_fd, -1));
+    auto copied = previous;
+    require(copied.sendfile_fd.valid() && copied.sendfile_fd.native() != previous.sendfile_fd.native(),
+            "Copying a file response independently owns the same opened file");
+    auto previous_fd = std::move(previous.sendfile_fd);
+    require(!previous.sendfile_fd.valid(), "A moved response never closes the transferred file");
     require(previous.status == 200 && previous_fd.valid(), "Static response owns its open file");
     write(root / "assets/staged.js", "replacement script");
     fs::rename(root / "assets/staged.js", root / "assets/main.js");
@@ -574,6 +866,9 @@ void check_web_dist_replacements() {
     require(previous.sendfile_length == previous_fd.fstat_info().size &&
             std::ranges::equal(previous_fd.read_all(), as_bytes("first script")),
             "Pending response retains its selected version and matching length after a file rename");
+    previous_fd.close();
+    require(std::ranges::equal(copied.sendfile_fd.read_all(), as_bytes("first script")),
+            "A response copy survives both pathname replacement and original descriptor release");
 
     fs::rename(root, tmp / "retired");
     fs::create_directories(root / "assets");
@@ -1001,7 +1296,7 @@ void test_http_pipeline_router_gzip_and_live_reactor() {
         http::Response r;
         r.status = 200;
         r.set_content_type("application/octet-stream");
-        r.sendfile_fd = f.release();
+        r.sendfile_fd = std::move(f);
         r.sendfile_offset = 0;
         r.sendfile_length = sf_payload.size();
         r.sendfile_burst_bytes = 64 * 1024;
@@ -1337,6 +1632,10 @@ void test_phase43_static_dist_cache_and_fallback() {
 
 // Opt-in topology probe, not an absolute latency gate or a production load test.
 
+const fsus::test::Registrar reg_h1_backpressure{"http1", "tls_backpressure", fsus::test::Tier::Fast, test_http1_tls_backpressure};
+const fsus::test::Registrar reg_h1_revoked{"http1", "sendfile_revocation", fsus::test::Tier::Fast, test_http1_sendfile_revocation};
+const fsus::test::Registrar reg_h1_deferred{"http1", "deferred_lifecycle", fsus::test::Tier::Fast, test_http1_deferred_lifecycle};
+const fsus::test::Registrar reg_h1_tls_file{"http1", "tls_file_pipeline", fsus::test::Tier::Fast, test_http1_tls_file_pipeline};
 const fsus::test::Registrar reg_h1_frag{"http1", "fragmented_body_pipeline", fsus::test::Tier::Fast, test_http1_fragmented_body_pipeline};
 const fsus::test::Registrar reg_ws_proxy{"http1", "websocket_trusted_loopback_proxy", fsus::test::Tier::Fast, test_websocket_trusted_loopback_proxy};
 const fsus::test::Registrar reg_h2_live{"http2", "integrated_pipeline", fsus::test::Tier::Fast, test_http2_integrated_pipeline};

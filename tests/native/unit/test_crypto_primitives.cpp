@@ -91,6 +91,20 @@ void test_low_level_primitives_and_crypto() {
     st_sha.update(std::span<const std::uint8_t>(big.data() + 4233, big.size() - 4233));
     check(st_sha.finalize() == crypto::Sha256::hash(big), "SHA-256 hardware streaming parity");
 
+    const auto check_empty_update = []<class Hash>() {
+        Hash state;
+        const std::span<const std::uint8_t> empty;
+        state.update(empty);
+        state.update(as_bytes("a"));
+        state.update(empty);
+        state.update(as_bytes("bc"));
+        state.update(empty);
+        check(state.finalize() == Hash::hash(as_bytes("abc")), "An empty SHA fragment preserves buffered bytes");
+    };
+    check_empty_update.operator()<crypto::Sha256>();
+    check_empty_update.operator()<crypto::Sha384>();
+    check_empty_update.operator()<crypto::Sha512>();
+
     // Zero-alloc PBKDF2-HMAC-SHA256 RFC 6070 vector (c=4096)
     auto pbk = crypto::pbkdf2_hmac_sha256(as_bytes("password"), as_bytes("salt"), 4096);
     check(to_lower_hex(pbk) == "c5e478d59288c841aa530db6845c4c8d962893a001ce4e11a4963873aa98134a",

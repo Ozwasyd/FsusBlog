@@ -3,6 +3,7 @@ import fsus.types;
 import fsus.sys;
 import fsus.pg;
 import fsus.http;
+import fsus.http.work;
 import fsus.server.context;
 import fsus.test;
 
@@ -11,6 +12,176 @@ using fsus::test::check;
 using fsus::test::require;
 
 namespace {
+
+void test_event_poller_wake() {
+    using namespace std::chrono_literals;
+    using Poller = sys::EventPoller;
+    std::array<Poller::Event, 4> events{};
+    {
+        Poller always;
+        for (int i = 0; i < 4; ++i) {
+            always.wake();
+            always.wake();
+            const auto start = std::chrono::steady_clock::now();
+            (void)always.wait(events, 2000);
+            check(std::chrono::steady_clock::now() - start < 1s, "Coalesced unconditional wake rearms after drain");
+        }
+    }
+
+    constexpr unsigned count = 2048;
+    Poller checked(Poller::WakeMode::RecheckQueues);
+    LockFreeMpscQueue<unsigned> queue;
+    std::binary_semaphore issue(0);
+    std::jthread producer([&] {
+        for (unsigned i = 0; i < count; ++i) {
+            if (!issue.try_acquire_for(3s)) return;
+            queue.emplace(i);
+            checked.wake();
+        }
+    });
+    const auto deadline = std::chrono::steady_clock::now() + 10s;
+    for (unsigned i = 0; i < count; ++i) {
+        // Race publication against both sides of the arm and final check.
+        if (i % 2 == 0) issue.release();
+        checked.enter_wait_check();
+        if (i % 2 != 0) issue.release();
+        for (;;) {
+            if (queue.has_ready()) {
+                checked.cancel_wait();
+                break;
+            }
+            const auto start = std::chrono::steady_clock::now();
+            (void)checked.wait(events, 2000);
+            const auto now = std::chrono::steady_clock::now();
+            check(now - start < 1s && now < deadline, "A producer cannot miss the queue-to-sleep transition");
+            checked.enter_wait_check();
+        }
+        check(queue.try_drain([&](unsigned value) { check(value == i, "Queue wake order"); }) == 1,
+              "A single publication wakes the owner exactly once");
+    }
+}
+
+void test_http_worker_queue() {
+    using namespace std::chrono_literals;
+    using http::work::Pool;
+    static_assert(noexcept(std::declval<Pool&>().enqueue_inline([] {})));
+    std::binary_semaphore running(0), resume(0), completed(0);
+    std::vector<int> results;
+    Pool pool(3);
+    auto block = [&] {
+        running.release();
+        (void)resume.try_acquire_for(5s);
+    };
+    check(!pool.enqueue_inline([] {}), "Reject work before startup");
+    pool.start(1);
+    check(pool.enqueue_inline(block) && running.try_acquire_for(2s), "Worker takes first item");
+    for (int i = 0; i < 3; ++i) {
+        check(pool.enqueue_inline([&, value = std::make_unique<int>(i)] { results.push_back(*value); }),
+              "Queue move-only tasks while the worker is busy");
+    }
+    bool rejected = !pool.enqueue_inline([] {});
+    const auto depth = pool.approx_depth();
+    resume.release();
+    pool.close(true);
+    pool.join();
+    check(rejected && depth == 3 && results == std::vector<int>{0, 1, 2} && pool.approx_depth() == 0,
+          "Non-power-of-two capacity, FIFO order and graceful drain");
+    check(!pool.enqueue_inline([] {}), "Closed worker queue rejects new work");
+
+    pool.start(1);
+    check(pool.enqueue_inline([] { throw std::runtime_error("worker callback"); }), "Queue throwing callback");
+    for (unsigned i = 0; i < 128; ++i) {
+        check(pool.enqueue_inline([&] { completed.release(); }) && completed.try_acquire_for(2s),
+              "One publication wakes a waiting worker after restart and callback failure");
+    }
+    check(pool.enqueue_inline(block) && running.try_acquire_for(2s), "Occupy restarted worker");
+    auto pin = std::make_shared<int>(42);
+    std::weak_ptr<int> life = pin;
+    check(pool.enqueue_inline([&, held = std::move(pin)] { results.push_back(*held); }),
+          "Enqueue work for cancellation");
+    pool.close(false);
+    resume.release();
+    pool.join();
+    check(life.expired() && results.size() == 3, "Dropping queued work releases captures without running it");
+
+    http::work::BulkPool bulk;
+    std::array<std::stop_source, 7> stops;
+    bulk.start(1);
+    check(bulk.enqueue_inline(block, {}) && running.try_acquire_for(2s), "Occupy bulk worker");
+    results.clear();
+    for (int i = 0; i < 6; ++i)
+        check(bulk.enqueue_inline([&, i] { results.push_back(i); }, stops[i].get_token()), "Fill export queue");
+    check(!bulk.enqueue_inline([] {}, {}), "Bulk queue rejects excess work");
+    stops[1].request_stop();
+    stops[4].request_stop();
+    check(!bulk.enqueue_inline([] {}, stops[1].get_token()), "Reject already cancelled export");
+    check(bulk.enqueue_inline([&] { results.push_back(6); }, stops[6].get_token()) &&
+          bulk.enqueue_inline([&] { completed.release(); }, {}), "Reclaim two cancelled entries");
+    stops[3].request_stop();
+    resume.release();
+    check(completed.try_acquire_for(2s), "Finish accepted exports");
+    bulk.close();
+    bulk.join();
+    check(results == std::vector<int>{0, 2, 5, 6}, "Compact the wrapped export ring in order and skip late cancellations");
+}
+
+void test_http_worker_races() {
+    using namespace std::chrono_literals;
+    constexpr std::size_t producers = 8, each = 4096;
+    std::vector<std::atomic<unsigned>> seen(producers * each);
+    std::atomic<bool> timeout{false};
+    http::work::Pool pool(31);
+    pool.start(4);
+    {
+        std::vector<std::jthread> senders;
+        const auto deadline = std::chrono::steady_clock::now() + 10s;
+        for (std::size_t p = 0; p < producers; ++p) {
+            senders.emplace_back([&, p, deadline] {
+                for (std::size_t i = 0; i < each; ++i) {
+                    while (!pool.enqueue_inline([&, id = p * each + i] {
+                        seen[id].fetch_add(1, std::memory_order_relaxed);
+                    })) {
+                        if (std::chrono::steady_clock::now() > deadline) {
+                            timeout.store(true);
+                            return;
+                        }
+                        std::this_thread::yield();
+                    }
+                }
+            });
+        }
+    }
+    pool.close(true);
+    pool.join();
+    check(!timeout.load() && std::ranges::all_of(seen, [](const auto& n) { return n.load() == 1; }),
+          "Every accepted task runs exactly once across wraparound and multiple producers and consumers");
+
+    for (unsigned round = 0; round < 8; ++round) {
+        std::atomic<unsigned> accepted{0}, finished{0};
+        std::latch ready(producers), start(1);
+        std::vector<std::jthread> senders;
+        pool.start(2);
+        for (std::size_t i = 0; i < producers; ++i) {
+            senders.emplace_back([&] {
+                auto send = [&] {
+                    if (pool.enqueue_inline([&] { finished.fetch_add(1); })) accepted.fetch_add(1);
+                };
+                send();
+                ready.count_down();
+                start.wait();
+                for (int n = 0; n < 512; ++n) send();
+            });
+        }
+        ready.wait();
+        start.count_down();
+        std::this_thread::yield();
+        pool.close(true);
+        senders.clear();
+        pool.join();
+        check(accepted.load() >= producers && accepted.load() == finished.load(),
+              "Close fences every producer before the last worker exits");
+    }
+}
 
 void test_instance_lease_deadline_latch() {
     using pg::lease_detail::check_current;
@@ -169,8 +340,7 @@ void test_wait_free_striped_rcu() {
     const std::weak_ptr<const TrackedGen> first_owner = first;
     rcu.store(std::move(first));
 
-    // Thread 1 simulates a preempted/paused reader holding a ReadGuard on gen 1 for 25ms
-    // while 500 rapid generations are published and 4 active readers execute wait-free reads!
+    // Hold generation 1 until the writer and all four readers have made progress.
     std::atomic<bool> guard_pinned{false};
     std::atomic<bool> release_guard{false};
     std::atomic<bool> paused_saw_live{false};
@@ -189,28 +359,46 @@ void test_wait_free_striped_rcu() {
     }
 
     std::atomic<bool> stop_readers{false};
-    std::atomic<std::uint64_t> active_reads{0};
+    std::array<std::uint64_t, 4> reads{};
     std::atomic<bool> invalid_gen{false};
+    std::latch started(4), sampled(4);
     std::vector<std::jthread> readers;
-    for (int t = 0; t < 4; ++t) {
-        readers.emplace_back([&]() {
+    for (std::size_t t = 0; t < reads.size(); ++t) {
+        readers.emplace_back([&, t]() {
             std::int64_t last_seen = 0;
+            std::uint64_t pairs = 0;
+            bool reported = false;
             while (!stop_readers.load(std::memory_order_acquire)) {
                 auto sp = rcu.load();
                 auto rg = rcu.read_guard();
-                if (!sp || !rg || sp->gen < 1 || sp->gen > 501 || rg->gen < 1 || rg->gen > 501 || sp->gen < last_seen) {
+                if (!sp || !rg || sp->gen < 1 || sp->gen > 501 || rg->gen < sp->gen || rg->gen > 501 || sp->gen < last_seen) {
                     invalid_gen.store(true, std::memory_order_release);
                     break;
                 }
-                last_seen = sp->gen;
-                active_reads.fetch_add(2, std::memory_order_relaxed);
+                last_seen = rg->gen;
+                if (++pairs == 1) started.count_down();
+                if (!reported && pairs >= 128 && last_seen >= 251) {
+                    sampled.count_down();
+                    reported = true;
+                }
             }
+            reads[t] = pairs * 2;
         });
     }
 
-    // Publish 500 rapid generations while paused_reader holds gen 1!
+    // Thread construction does not guarantee scheduling. Checkpoint all readers
+    // before the first publication and halfway through, without serializing loads.
+    auto await_readers = [&](std::latch& checkpoint) {
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (!checkpoint.try_wait() && !invalid_gen.load(std::memory_order_acquire) &&
+               std::chrono::steady_clock::now() < deadline) std::this_thread::yield();
+        return checkpoint.try_wait();
+    };
+    const bool all_started = await_readers(started);
+    bool all_sampled = false;
     for (std::int64_t g = 2; g <= 501; ++g) {
         rcu.store(std::make_shared<TrackedGen>(g, &destroyed, nullptr));
+        if (g == 251) all_sampled = await_readers(sampled);
     }
     check(gen1_alive.load(std::memory_order_acquire),
           "WaitFreeStripedRcu: gen 1 MUST NOT be destroyed while paused ReadGuard is active");
@@ -222,8 +410,10 @@ void test_wait_free_striped_rcu() {
 
     stop_readers.store(true, std::memory_order_release);
     readers.clear();
-    check(!invalid_gen.load(std::memory_order_acquire) && active_reads.load() > 1000,
-          "WaitFreeStripedRcu: 4 concurrent readers saw monotonic valid generations without blocking");
+    check(!invalid_gen.load(std::memory_order_acquire),
+          "WaitFreeStripedRcu: consecutive loads and guards see monotonic valid generations");
+    check(all_started && all_sampled && std::ranges::all_of(reads, [](auto n) { return n >= 256; }),
+          "WaitFreeStripedRcu: all four readers saw the intermediate publication and made at least 256 reads each");
 
     rcu.try_reclaim_retired([](std::shared_ptr<const TrackedGen>) noexcept {});
     rcu.reset_all([](std::shared_ptr<const TrackedGen>) noexcept {});
@@ -344,7 +534,50 @@ void test_wait_free_striped_rcu() {
 
     std::cout << std::format(
         "  [PASS] Strictly Wait-Free Striped RCU (paused-reader safety across 500 swaps, {} concurrent reads, 501/501 reclaimed, RcuBorrowPin verified)\n",
-        active_reads.load());
+        std::accumulate(reads.begin(), reads.end(), std::uint64_t{0}));
+}
+
+void test_mpsc_in_place_lifetimes() {
+    struct Message {
+        int id;
+        int& live;
+        Message(int id, int& live) : id(id), live(live) {
+            if (id < 0) throw std::invalid_argument("recycled node");
+            ++live;
+        }
+        Message(Message&&) = delete;
+        Message(const Message&) = delete;
+        ~Message() { --live; }
+    };
+    int live = 0;
+    LockFreeMpscQueue<Message> q;
+    q.emplace(1, live);
+    q.emplace(2, live);
+    bool unwound = false;
+    try {
+        q.try_drain([&](Message& outer) {
+            check(outer.id == 1 && live == 2, "First payload stays in its node");
+            check(q.drain([&](Message& next) {
+                check(next.id == 2 && live == 2, "Nested drain keeps the caller's reference valid");
+            }) == 1, "Nested drain sees the next message");
+            q.emplace(3, live);
+            q.emplace(4, live);
+            check(outer.id == 1 && live == 3, "Recycling cannot reuse a callback's live storage");
+            throw std::runtime_error("consumer unwind");
+        });
+    } catch (const std::runtime_error& e) {
+        unwound = std::string_view(e.what()) == "consumer unwind";
+    }
+    check(unwound && live == 2, "Unwind destroys only the current payload");
+    int expected = 3;
+    check(q.try_drain([&](Message& m) { check(m.id == expected++, "Order survives callback unwind"); }) == 2 &&
+          live == 0 && q.empty_approx(), "Queue drains without copying or moving messages");
+    bool rejected = false;
+    try { q.emplace(-1, live); } catch (const std::invalid_argument&) { rejected = true; }
+    check(rejected && !q.has_ready() && live == 0, "An unsuccessful construction publishes no node");
+    q.emplace(5, live);
+    check(q.drain([](Message& m) { check(m.id == 5, "Queue is reusable after construction failure"); }) == 1 &&
+          live == 0, "The final in-place payload is destroyed exactly once");
 }
 
 void test_lock_free_primitives_and_hot_paths() {
@@ -643,6 +876,10 @@ void test_lock_free_primitives_and_hot_paths() {
     std::cout << "  [PASS] Lock-Free Primitives & Hot Paths (MPSC 400K FIFO, Compact RCU, Striped Traffic, Wait-Free List Cache, Atomic GCRA, PersistentCpuBatchPool, FlatIntMap)\n";
 }
 
+const fsus::test::Registrar reg_poller_wake{"concurrency", "event_poller_wake", fsus::test::Tier::Fast, test_event_poller_wake};
+const fsus::test::Registrar reg_mpsc_in_place{"concurrency", "mpsc_in_place_lifetimes", fsus::test::Tier::Fast, test_mpsc_in_place_lifetimes};
+const fsus::test::Registrar reg_http_queue{"concurrency", "http_worker_queue", fsus::test::Tier::Fast, test_http_worker_queue};
+const fsus::test::Registrar reg_http_races{"concurrency", "http_worker_races", fsus::test::Tier::Fast, test_http_worker_races};
 const fsus::test::Registrar reg_lease_latch{"concurrency", "instance_lease_deadline_latch",
                                          fsus::test::Tier::Fast, test_instance_lease_deadline_latch};
 const fsus::test::Registrar reg_reaper{"concurrency", "publication_reaper_lifetimes", fsus::test::Tier::Fast, test_publication_reaper_lifetimes};

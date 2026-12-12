@@ -57,9 +57,11 @@ void test_http3_integrated_pipeline() {
         return s;
     }();
 
+    std::atomic<unsigned> rebound_calls{0};
     http::Router router;
-    router.add(http::Method::Get, "/hello", [](const http::Request& req) {
+    router.add(http::Method::Get, "/hello", [&](const http::Request& req) {
         const auto who = req.query_bounded("who", 32).value_or("world");
+        if (who == "rebound") ++rebound_calls;
         auto r = http::Response::text(std::format("h3-ok:{}:{}", who, req.is_https ? "https" : "http"), 200);
         return r;
     }, http::RouteMetadata{.nonblocking_fast_path = true});
@@ -80,11 +82,11 @@ void test_http3_integrated_pipeline() {
 
     router.add(http::Method::Get, "/asset", [&tmp_dir, &asset_bytes](const http::Request&) {
         auto dir = sys::DirFd::open_dir(tmp_dir.string());
-        int fd = dir.open_readonly_no_follow("asset.bin").release();
+        auto fd = dir.open_readonly_no_follow("asset.bin");
         http::Response r;
         r.status = 200;
         r.set_content_type("application/octet-stream");
-        r.sendfile_fd = fd;
+        r.sendfile_fd = std::move(fd);
         r.sendfile_offset = 0;
         r.sendfile_length = asset_bytes.size();
         r.sendfile_burst_bytes = 32 * 1024;
@@ -174,6 +176,11 @@ void test_http3_integrated_pipeline() {
         check(cli.is_established() && cli.peer_settings_received(),
               "Live UDP loopback HTTP/3 client completes QUIC v1 + TLS 1.3 handshake with HttpServer");
 
+        const auto initial_server_id = cli.quic().peer_cid();
+        const auto initial_connections = server.stats().h3_connections_total;
+        for (int tries = 0; tries < 40 && !cli.quic().rotate_peer_cid(); ++tries) pump_udp(10);
+        check(cli.quic().peer_cid() != initial_server_id && !cli.quic().rotate_peer_cid(),
+              "The client can switch once to the registered NEW_CONNECTION_ID");
         const std::string auth = std::format("127.0.0.1:{}", h3_port);
         const auto s_fast = cli.send_request("GET", auth, "/hello?who=udp").value();
         const auto s_work = cli.send_request("GET", auth, "/worker").value();
@@ -201,6 +208,7 @@ void test_http3_integrated_pipeline() {
             return true;
         };
         for (int tries = 0; tries < 150 && !all_done(); ++tries) pump_udp(10);
+        check(server.stats().h3_connections_total == initial_connections, "CID rotation stays on one admitted connection");
         check(all_done(), "Live UDP HTTP/3 pipeline completes fast-path, worker, HEAD, sendfile, 256KB POST, 8-mux and 425 Early-Data");
 
         const auto* r_fast = cli.response(s_fast);
@@ -226,6 +234,53 @@ void test_http3_integrated_pipeline() {
         check(rebound.fd >= 0, "Create a second UDP socket for the established HTTP/3 connection");
         cfd = rebound.fd;
         const auto s_rebound = cli.send_request("GET", auth, "/hello?who=rebound").value();
+        // Hold the challenge response and check that the request cannot run yet.
+        std::size_t introduced_bytes = 0;
+        std::ptrdiff_t probe_size = 0;
+        for (int tries = 0; tries < 200 && probe_size <= 0; ++tries) {
+            const auto at = monotonic_ns();
+            cli.on_timeout(at);
+            cli.poll_transmit(at, [&](auto dg) {
+                bool wb = false;
+                if (sys::udp_sendto_nonblocking(cfd, dg, srv_ep, wb) <= 0) return false;
+                introduced_bytes += dg.size();
+                return true;
+            }, 8);
+            bool wb = false;
+            sys::UdpEndpoint from{};
+            probe_size = sys::udp_recvfrom_nonblocking(cfd, rx, from, wb);
+            if (probe_size <= 0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        check(probe_size > 0 && static_cast<std::size_t>(probe_size) <= 3 * introduced_bytes &&
+              rebound_calls.load() == 0, "No application dispatch or excess amplification on a candidate path");
+        const std::vector<std::uint8_t> probe(rx.begin(), rx.begin() + probe_size);
+        const auto inspected = cli.quic().inspect_path(probe, nullptr);
+        // Hold the first challenge longer than the probe throttle while another
+        // packet arrives from this socket. The original response must still work.
+        std::this_thread::sleep_for(std::chrono::milliseconds(35));
+        check(cli.send_request("HEAD", auth, "/hello?who=retry").has_value(), "Queue another candidate-path packet");
+        std::ptrdiff_t retry_size = 0;
+        for (int tries = 0; tries < 200 && retry_size <= 0; ++tries) {
+            const auto at = monotonic_ns();
+            cli.on_timeout(at);
+            cli.poll_transmit(at, [&](auto dg) {
+                bool wb = false;
+                return sys::udp_sendto_nonblocking(cfd, dg, srv_ep, wb) > 0;
+            }, 8);
+            bool wb = false;
+            sys::UdpEndpoint from{};
+            retry_size = sys::udp_recvfrom_nonblocking(cfd, rx, from, wb);
+            if (retry_size <= 0) std::this_thread::sleep_for(std::chrono::milliseconds(1));
+        }
+        require(retry_size > 0, "Receive a second control-only path probe");
+        const auto retry = cli.quic().inspect_path(std::span(rx).first(static_cast<std::size_t>(retry_size)), nullptr);
+        check(inspected && retry && inspected->challenge && inspected->challenge == retry->challenge &&
+              !retry->non_probing && rebound_calls.load() == 0, "Candidate traffic preserves the outstanding challenge");
+        check(inspected && inspected->challenge && !inspected->non_probing &&
+              cli.on_datagram(probe, monotonic_ns()), "Only PATH_CHALLENGE and padding reach a pending path");
+        check(!cli.quic().inspect_path(probe, nullptr) &&
+              cli.on_datagram(probe, monotonic_ns()) && !cli.quic().accepted_datagram(),
+              "A duplicate probe is ignored without refreshing connection progress");
         for (int tries = 0; tries < 80; ++tries) {
             const auto* reply = cli.response(s_rebound);
             if (reply && reply->complete) break;
@@ -238,7 +293,7 @@ void test_http3_integrated_pipeline() {
         check(r_rebound && r_rebound->complete && r_rebound->status == 200 &&
               std::string_view(reinterpret_cast<const char*>(r_rebound->body.data()), r_rebound->body.size()) ==
                   "h3-ok:rebound:https" &&
-              server.stats().h3_connections_total == original_connections,
+              server.stats().h3_connections_total == original_connections && rebound_calls.load() == 1,
               "Authenticated HTTP/3 traffic reaches the new port over the same QUIC connection");
     }
 
@@ -327,11 +382,11 @@ void test_http3_curl_interop() {
     });
     router.add(http::Method::Get, "/asset", [&tmp_dir, &asset_bytes](const http::Request&) {
         auto dir = sys::DirFd::open_dir(tmp_dir.string());
-        int fd = dir.open_readonly_no_follow("asset.bin").release();
+        auto fd = dir.open_readonly_no_follow("asset.bin");
         http::Response r;
         r.status = 200;
         r.set_content_type("application/octet-stream");
-        r.sendfile_fd = fd;
+        r.sendfile_fd = std::move(fd);
         r.sendfile_offset = 0;
         r.sendfile_length = asset_bytes.size();
         r.sendfile_burst_bytes = 32 * 1024;
@@ -511,11 +566,11 @@ void test_tcp_tls13_h2_h1_curl_interop() {
     });
     router.add(http::Method::Get, "/asset", [&tmp_dir, &asset_bytes](const http::Request&) {
         auto dir = sys::DirFd::open_dir(tmp_dir.string());
-        int fd = dir.open_readonly_no_follow("asset.bin").release();
+        auto fd = dir.open_readonly_no_follow("asset.bin");
         http::Response r;
         r.status = 200;
         r.set_content_type("application/octet-stream");
-        r.sendfile_fd = fd;
+        r.sendfile_fd = std::move(fd);
         r.sendfile_offset = 0;
         r.sendfile_length = asset_bytes.size();
         return r;

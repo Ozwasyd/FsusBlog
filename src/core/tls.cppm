@@ -268,6 +268,11 @@ struct TlsTcpServerConfig {
 class Tls13TcpServer {
 public:
     static constexpr std::size_t kMaxRecordPlaintext = 16384;
+    static constexpr std::size_t kRecordOverhead = 5 + 1 + 16; // header, inner type, AES-GCM tag
+    static constexpr std::size_t kBurstMaxParts = 64;
+    static constexpr std::size_t kBurstPlaintext = 4 * kMaxRecordPlaintext;
+    static constexpr std::size_t kKeyUpdateWireBytes = 5 + kRecordOverhead;
+    static constexpr std::size_t kBurstWireBytes = 4 * (kMaxRecordPlaintext + kRecordOverhead) + kKeyUpdateWireBytes;
 
     explicit Tls13TcpServer(TlsTcpServerConfig cfg);
     ~Tls13TcpServer() noexcept;
@@ -299,11 +304,17 @@ public:
     void encrypt_app_data(std::span<const std::uint8_t> plain, std::vector<std::uint8_t>& out_wire_tx);
     // Zero-copy coalesced scatter-gather encryption packing multiple spans into minimal <=16 KiB TLS 1.3 records.
     void encrypt_app_data_iov(std::span<const std::span<const std::uint8_t>> parts, std::vector<std::uint8_t>& out_wire_tx);
-    // Zero-allocation single-record encryption directly into caller stack buffer (returns wire bytes written, or 0 if too large/unready).
+    // Seal one application record plus an optional leading KeyUpdate. A short
+    // destination returns zero without writing bytes or changing keys.
     [[nodiscard]] std::size_t encrypt_app_data_into(
         std::span<const std::span<const std::uint8_t>> parts,
         std::uint8_t* dst,
         std::size_t dst_cap) noexcept;
+
+    // Seal up to four application records plus an optional KeyUpdate. The destination must not overlap
+    // the input. Rejection returns zero before writing or consuming any record sequence number.
+    [[nodiscard]] std::size_t encrypt_app_data_burst(
+        std::span<const std::span<const std::uint8_t>> parts, std::span<std::uint8_t> dst) noexcept;
 
     // Appends an encrypted close_notify alert record.
     void append_close_notify(std::vector<std::uint8_t>& out_wire_tx);
@@ -354,7 +365,6 @@ private:
     bool resumed_psk_ = false;
 
     std::vector<std::uint8_t> wire_rx_buf_;
-    std::size_t wire_rx_head_ = 0;
     std::vector<std::uint8_t> hs_rx_buf_;
     std::size_t hs_rx_head_ = 0;
     TlsTranscriptHash transcript_{};
@@ -371,8 +381,6 @@ private:
     bool fail_with_alert(std::uint8_t alert_desc, std::string_view reason, std::vector<std::uint8_t>& out_tx);
     void write_plaintext_record(std::uint8_t content_type, std::span<const std::uint8_t> payload, std::vector<std::uint8_t>& out_tx);
     void write_encrypted_record(RecordKeys& keys, std::uint8_t inner_type, std::span<const std::uint8_t> payload, std::vector<std::uint8_t>& out_tx);
-    [[nodiscard]] bool decrypt_record(RecordKeys& keys, std::span<const std::uint8_t, 5> hdr, std::span<const std::uint8_t> body,
-                                      std::uint8_t& out_inner_type, std::vector<std::uint8_t>& out_plain);
     [[nodiscard]] bool process_handshake_bytes(std::span<const std::uint8_t> data, bool encrypted, std::vector<std::uint8_t>& out_tx);
     [[nodiscard]] bool handle_client_hello(std::span<const std::uint8_t> full_msg, std::span<const std::uint8_t> body, std::vector<std::uint8_t>& out_tx);
     [[nodiscard]] bool handle_client_finished(std::span<const std::uint8_t> full_msg, std::span<const std::uint8_t> body, std::vector<std::uint8_t>& out_tx);
@@ -473,7 +481,6 @@ private:
     bool has_p256_kp_ = false;
 
     std::vector<std::uint8_t> wire_rx_buf_;
-    std::size_t wire_rx_head_ = 0;
     std::vector<std::uint8_t> hs_rx_buf_;
     std::size_t hs_rx_head_ = 0;
     TlsTranscriptHash transcript_{};
@@ -496,8 +503,6 @@ private:
     std::vector<std::uint8_t> build_client_hello(std::uint16_t hrr_group);
     void write_plaintext_record(std::uint8_t content_type, std::span<const std::uint8_t> payload, std::vector<std::uint8_t>& out_tx);
     void write_encrypted_record(RecordKeys& keys, std::uint8_t inner_type, std::span<const std::uint8_t> payload, std::vector<std::uint8_t>& out_tx);
-    [[nodiscard]] bool decrypt_record(RecordKeys& keys, std::span<const std::uint8_t, 5> hdr, std::span<const std::uint8_t> body,
-                                      std::uint8_t& out_inner_type, std::vector<std::uint8_t>& out_plain);
     [[nodiscard]] bool process_handshake_bytes(std::span<const std::uint8_t> data, bool encrypted, std::vector<std::uint8_t>& out_tx);
     [[nodiscard]] bool handle_server_hello(std::span<const std::uint8_t> full_msg, std::span<const std::uint8_t> body, std::vector<std::uint8_t>& out_tx);
 

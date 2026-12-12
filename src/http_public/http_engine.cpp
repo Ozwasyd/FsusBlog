@@ -16,6 +16,7 @@ import fsus.zip;
 import fsus.aeds;
 import fsus.pg;
 import fsus.http.types;
+import fsus.http.work;
 import fsus.http2.hpack;
 import fsus.http2.frames;
 import fsus.http2.connection;
@@ -27,14 +28,6 @@ import fsus.http3.connection;
 namespace fsus::http {
 
 namespace {
-
-inline void cpu_pause_hint() noexcept {
-#if defined(__aarch64__)
-    asm volatile("isb" ::: "memory");
-#elif defined(__x86_64__) || defined(_M_X64)
-    asm volatile("pause" ::: "memory");
-#endif
-}
 
 template <class Key>
 class FlatCancelMap {
@@ -658,7 +651,7 @@ private:
 
 } // namespace
 
-struct HttpServer::Impl {
+struct HttpServer::Impl : std::enable_shared_from_this<Impl> {
     Router& router;
     RequestPipelineConfig cfg;
     ImmediateConcurrencyLimiter query_limiter;
@@ -715,419 +708,6 @@ struct HttpServer::Impl {
         return true;
     }
 
-    struct WorkPool {
-        // Move-only inline-buffered task callable: eliminates per-enqueue heap allocations
-        // for all server worker closures (which exceed std::function's 24-byte SBO), with
-        // automatic heap fallback if a future callable exceeds 256 bytes.
-        template <std::size_t InlineCap = 256>
-        class InlineTaskFn {
-        public:
-            InlineTaskFn() noexcept = default;
-            InlineTaskFn(std::nullptr_t) noexcept {}
-            InlineTaskFn(const InlineTaskFn&) = delete;
-            InlineTaskFn& operator=(const InlineTaskFn&) = delete;
-
-            InlineTaskFn(InlineTaskFn&& other) noexcept {
-                if (other.ops_ != nullptr) {
-                    other.ops_->move_to(&other.storage_, &storage_);
-                    ops_ = other.ops_;
-                    other.ops_ = nullptr;
-                }
-            }
-
-            InlineTaskFn& operator=(InlineTaskFn&& other) noexcept {
-                if (this != &other) {
-                    reset();
-                    if (other.ops_ != nullptr) {
-                        other.ops_->move_to(&other.storage_, &storage_);
-                        ops_ = other.ops_;
-                        other.ops_ = nullptr;
-                    }
-                }
-                return *this;
-            }
-
-            template <class F>
-            static constexpr bool fits_inline() noexcept {
-                using Fn = std::remove_cvref_t<F>;
-                return sizeof(Fn) <= InlineCap &&
-                       alignof(Fn) <= alignof(std::max_align_t) &&
-                       std::is_nothrow_move_constructible_v<Fn>;
-            }
-
-            template <class F>
-                requires (!std::same_as<std::remove_cvref_t<F>, InlineTaskFn> &&
-                          std::invocable<std::remove_cvref_t<F>&>)
-            InlineTaskFn(F&& fn) {
-                using Fn = std::remove_cvref_t<F>;
-                if constexpr (fits_inline<Fn>()) {
-                    std::construct_at(reinterpret_cast<Fn*>(&storage_), std::forward<F>(fn));
-                    ops_ = &kInlineOps<Fn>;
-                } else {
-                    auto* heap = new Fn(std::forward<F>(fn));
-                    std::construct_at(reinterpret_cast<Fn**>(&storage_), heap);
-                    ops_ = &kHeapOps<Fn>;
-                }
-            }
-
-            ~InlineTaskFn() noexcept { reset(); }
-
-            void reset() noexcept {
-                if (ops_ != nullptr) {
-                    ops_->destroy(&storage_);
-                    ops_ = nullptr;
-                }
-            }
-
-            explicit operator bool() const noexcept { return ops_ != nullptr; }
-
-            void operator()() { ops_->invoke(&storage_); }
-
-        private:
-            struct Ops {
-                void (*invoke)(void*);
-                void (*move_to)(void* src, void* dst) noexcept;
-                void (*destroy)(void*) noexcept;
-            };
-
-            template <class Fn>
-            static constexpr Ops kInlineOps{
-                [](void* p) { (*std::launder(static_cast<Fn*>(p)))(); },
-                [](void* src, void* dst) noexcept {
-                    auto* s = std::launder(static_cast<Fn*>(src));
-                    std::construct_at(static_cast<Fn*>(dst), std::move(*s));
-                    std::destroy_at(s);
-                },
-                [](void* p) noexcept { std::destroy_at(std::launder(static_cast<Fn*>(p))); },
-            };
-
-            template <class Fn>
-            static constexpr Ops kHeapOps{
-                [](void* p) { (**std::launder(static_cast<Fn**>(p)))(); },
-                [](void* src, void* dst) noexcept {
-                    auto* s = std::launder(static_cast<Fn**>(src));
-                    std::construct_at(static_cast<Fn**>(dst), *s);
-                    *s = nullptr;
-                },
-                [](void* p) noexcept {
-                    auto* s = std::launder(static_cast<Fn**>(p));
-                    delete *s;
-                    std::destroy_at(s);
-                },
-            };
-
-            alignas(std::max_align_t) std::byte storage_[InlineCap];
-            const Ops* ops_ = nullptr;
-        };
-
-        explicit WorkPool(std::size_t capacity, bool prune_cancelled = false)
-            : capacity(std::max<std::size_t>(1, capacity)),
-              ring_cap(std::max<std::size_t>(2, std::bit_ceil(this->capacity))),
-              ring_mask(ring_cap - 1),
-              prune_cancelled(prune_cancelled) {
-            if (prune_cancelled) {
-                prune_ring.resize(ring_cap);
-            } else {
-                mpmc_ring = std::make_unique<MpmcSlot[]>(ring_cap);
-                for (std::size_t i = 0; i < ring_cap; ++i) {
-                    mpmc_ring[i].seq.store(i, std::memory_order_relaxed);
-                }
-            }
-        }
-
-        struct Task {
-            InlineTaskFn<256> run;
-            std::stop_token cancel;
-        };
-
-        struct alignas(kCacheLine) MpmcSlot {
-            std::atomic<std::size_t> seq{0};
-            Task task;
-        };
-
-        struct alignas(kCacheLine) GateStripe {
-            std::atomic<std::uint64_t> active{0};
-        };
-        static constexpr std::size_t kGateStripes = 64;
-
-        [[nodiscard]] static std::size_t gate_stripe_index() noexcept {
-            static std::atomic<std::size_t> next_stripe{0};
-            thread_local const std::size_t idx =
-                next_stripe.fetch_add(1, std::memory_order_relaxed) & (kGateStripes - 1);
-            return idx;
-        }
-
-        template <class F>
-        bool enqueue_inline(F&& task, std::stop_token cancel = {}) {
-            static_assert(InlineTaskFn<256>::fits_inline<F>(),
-                          "Hot WorkPool task must fit in 256B inline buffer with nothrow move");
-            return enqueue(std::forward<F>(task), std::move(cancel));
-        }
-
-        template <class F>
-        bool enqueue(F&& task, std::stop_token cancel = {}) {
-            if (cancel.stop_requested()) return false;
-            InlineTaskFn<256> fn(std::forward<F>(task));
-            if (prune_cancelled) [[unlikely]] {
-                bool should_notify = false;
-                {
-                    std::lock_guard lock(mu);
-                    if (closed || cancel.stop_requested()) return false;
-                    if (count >= capacity) {
-                        std::size_t write = 0;
-                        for (std::size_t i = 0; i < count; ++i) {
-                            const std::size_t src = (head + i) & ring_mask;
-                            if (prune_ring[src].cancel.stop_requested()) {
-                                prune_ring[src] = Task{};
-                            } else {
-                                const std::size_t dst = (head + write) & ring_mask;
-                                if (dst != src) {
-                                    prune_ring[dst] = std::move(prune_ring[src]);
-                                    prune_ring[src] = Task{};
-                                }
-                                ++write;
-                            }
-                        }
-                        count = write;
-                        if (count == 0) head = 0;
-                    }
-                    if (count >= capacity) return false;
-                    prune_ring[(head + count) & ring_mask] = Task{std::move(fn), std::move(cancel)};
-                    ++count;
-                    queued_approx.store(count, std::memory_order_relaxed);
-                    should_notify = (waiting_threads > 0);
-                }
-                if (should_notify) cv.notify_one();
-                return true;
-            }
-
-            // Lock-free Vyukov bounded MPMC ring enqueue with 64-stripe Dekker gate (zero shared gate CAS!).
-            if (gate_closed.load(std::memory_order_relaxed)) [[unlikely]] return false;
-            auto& gstripe = gate_stripes[gate_stripe_index()].active;
-            gstripe.fetch_add(1, std::memory_order_seq_cst);
-            if (gate_closed.load(std::memory_order_seq_cst)) [[unlikely]] {
-                gstripe.fetch_sub(1, std::memory_order_release);
-                return false;
-            }
-            struct GateGuard {
-                std::atomic<std::uint64_t>& g;
-                ~GateGuard() noexcept { g.fetch_sub(1, std::memory_order_release); }
-            } gg{gstripe};
-
-            if (cancel.stop_requested()) return false;
-            std::size_t pos = enqueue_pos.load(std::memory_order_relaxed);
-            for (;;) {
-                MpmcSlot& sl = mpmc_ring[pos & ring_mask];
-                const std::size_t seq = sl.seq.load(std::memory_order_acquire);
-                const std::ptrdiff_t diff = static_cast<std::ptrdiff_t>(seq) - static_cast<std::ptrdiff_t>(pos);
-                if (diff == 0) {
-                    if (capacity < ring_cap) {
-                        const std::size_t deq = dequeue_pos.load(std::memory_order_relaxed);
-                        if (static_cast<std::ptrdiff_t>(pos - deq) >= static_cast<std::ptrdiff_t>(capacity)) {
-                            return false;
-                        }
-                    }
-                    if (enqueue_pos.compare_exchange_weak(pos, pos + 1, std::memory_order_relaxed)) {
-                        sl.task = Task{std::move(fn), std::move(cancel)};
-                        sl.seq.store(pos + 1, std::memory_order_release);
-                        // seq_cst load pairs with worker's seq_cst increment of waiting_workers (zero lost wakeups).
-                        if (waiting_workers.load(std::memory_order_seq_cst) > 0) {
-                            wake_seq.fetch_add(1, std::memory_order_seq_cst);
-                            wake_seq.notify_one();
-                        }
-                        return true;
-                    }
-                } else if (diff < 0) {
-                    return false;
-                } else {
-                    pos = enqueue_pos.load(std::memory_order_relaxed);
-                }
-            }
-        }
-
-        bool try_dequeue_mpmc(Task& out) noexcept {
-            std::size_t pos = dequeue_pos.load(std::memory_order_relaxed);
-            for (;;) {
-                MpmcSlot& sl = mpmc_ring[pos & ring_mask];
-                const std::size_t seq = sl.seq.load(std::memory_order_acquire);
-                const std::ptrdiff_t diff = static_cast<std::ptrdiff_t>(seq) - static_cast<std::ptrdiff_t>(pos + 1);
-                if (diff == 0) {
-                    if (dequeue_pos.compare_exchange_weak(pos, pos + 1, std::memory_order_relaxed)) {
-                        out = std::move(sl.task);
-                        sl.task = Task{};
-                        sl.seq.store(pos + ring_cap, std::memory_order_release);
-                        return true;
-                    }
-                } else if (diff < 0) {
-                    return false;
-                } else {
-                    pos = dequeue_pos.load(std::memory_order_relaxed);
-                }
-            }
-        }
-
-        void start(std::size_t n) {
-            if (prune_cancelled) {
-                {
-                    std::lock_guard lock(mu);
-                    closed = false;
-                }
-                threads.reserve(n);
-                for (std::size_t i = 0; i < n; ++i) {
-                    threads.emplace_back([this] {
-                        sys::set_thread_worker_priority();
-                        while (true) {
-                            Task task;
-                            {
-                                std::unique_lock lock(mu);
-                                while (!closed && count == 0) {
-                                    ++waiting_threads;
-                                    cv.wait(lock);
-                                    --waiting_threads;
-                                }
-                                if (count == 0) break;
-                                task = std::move(prune_ring[head]);
-                                prune_ring[head] = Task{};
-                                head = (head + 1) & ring_mask;
-                                --count;
-                                if (count == 0) head = 0;
-                                queued_approx.store(count, std::memory_order_relaxed);
-                            }
-                            if (!task.cancel.stop_requested()) try { task.run(); } catch (...) {}
-                        }
-                    });
-                }
-                return;
-            }
-
-            enqueue_pos.store(0, std::memory_order_relaxed);
-            dequeue_pos.store(0, std::memory_order_relaxed);
-            queued_approx.store(0, std::memory_order_relaxed);
-            waiting_workers.store(0, std::memory_order_relaxed);
-            for (std::size_t i = 0; i < ring_cap; ++i) {
-                mpmc_ring[i].task = Task{};
-                mpmc_ring[i].seq.store(i, std::memory_order_relaxed);
-            }
-            drain_flag.store(true, std::memory_order_relaxed);
-            closed_settled.store(false, std::memory_order_relaxed);
-            for (auto& gs : gate_stripes) gs.active.store(0, std::memory_order_relaxed);
-            gate_closed.store(false, std::memory_order_release);
-
-            threads.reserve(n);
-            for (std::size_t i = 0; i < n; ++i) {
-                threads.emplace_back([this] {
-                    sys::set_thread_worker_priority();
-                    while (true) {
-                        Task task;
-                        bool got = try_dequeue_mpmc(task);
-                        if (!got) {
-                            for (unsigned spin = 0; spin < 48; ++spin) {
-                                cpu_pause_hint();
-                                if (try_dequeue_mpmc(task)) {
-                                    got = true;
-                                    break;
-                                }
-                            }
-                        }
-                        if (got) {
-                            if (!task.cancel.stop_requested()) try { task.run(); } catch (...) {}
-                            continue;
-                        }
-
-                        waiting_workers.fetch_add(1, std::memory_order_seq_cst);
-                        const std::uint32_t observed = wake_seq.load(std::memory_order_seq_cst);
-                        if (try_dequeue_mpmc(task)) {
-                            waiting_workers.fetch_sub(1, std::memory_order_relaxed);
-                            if (!task.cancel.stop_requested()) try { task.run(); } catch (...) {}
-                            continue;
-                        }
-                        if (closed_settled.load(std::memory_order_seq_cst)) {
-                            if (!drain_flag.load(std::memory_order_acquire) || !try_dequeue_mpmc(task)) {
-                                waiting_workers.fetch_sub(1, std::memory_order_relaxed);
-                                break;
-                            }
-                            waiting_workers.fetch_sub(1, std::memory_order_relaxed);
-                            if (!task.cancel.stop_requested()) try { task.run(); } catch (...) {}
-                            continue;
-                        }
-                        wake_seq.wait(observed, std::memory_order_acquire);
-                        waiting_workers.fetch_sub(1, std::memory_order_relaxed);
-                    }
-                });
-            }
-        }
-
-        void close(bool drain) noexcept {
-            if (prune_cancelled) {
-                {
-                    std::lock_guard lock(mu);
-                    closed = true;
-                    if (!drain) {
-                        for (std::size_t i = 0; i < count; ++i) {
-                            prune_ring[(head + i) & ring_mask] = Task{};
-                        }
-                        head = 0;
-                        count = 0;
-                        queued_approx.store(0, std::memory_order_relaxed);
-                    }
-                }
-                cv.notify_all();
-                return;
-            }
-
-            drain_flag.store(drain, std::memory_order_release);
-            gate_closed.store(true, std::memory_order_seq_cst);
-            for (auto& gs : gate_stripes) {
-                while (gs.active.load(std::memory_order_acquire) != 0) {
-                    std::this_thread::yield();
-                }
-            }
-            if (!drain) {
-                Task discard;
-                while (try_dequeue_mpmc(discard)) {}
-            }
-            closed_settled.store(true, std::memory_order_seq_cst);
-            wake_seq.fetch_add(1, std::memory_order_seq_cst);
-            wake_seq.notify_all();
-        }
-
-        void join() noexcept { threads.clear(); }
-
-        [[nodiscard]] std::size_t approx_depth() const noexcept {
-            if (prune_cancelled) return queued_approx.load(std::memory_order_relaxed);
-            const std::size_t enq = enqueue_pos.load(std::memory_order_relaxed);
-            const std::size_t deq = dequeue_pos.load(std::memory_order_relaxed);
-            const std::ptrdiff_t diff = static_cast<std::ptrdiff_t>(enq - deq);
-            return diff > 0 ? static_cast<std::size_t>(diff) : 0;
-        }
-
-        const std::size_t capacity;
-        const std::size_t ring_cap;
-        const std::size_t ring_mask;
-        const bool prune_cancelled;
-        alignas(kCacheLine) std::atomic<std::size_t> enqueue_pos{0};
-        alignas(kCacheLine) std::atomic<std::size_t> dequeue_pos{0};
-        alignas(kCacheLine) std::atomic<std::size_t> queued_approx{0};
-        alignas(kCacheLine) std::atomic<bool> gate_closed{true};
-        std::array<GateStripe, kGateStripes> gate_stripes{};
-        alignas(kCacheLine) std::atomic<std::uint32_t> waiting_workers{0};
-        alignas(kCacheLine) std::atomic<std::uint32_t> wake_seq{0};
-        std::atomic<bool> drain_flag{true};
-        std::atomic<bool> closed_settled{true};
-        std::unique_ptr<MpmcSlot[]> mpmc_ring;
-
-        // Pruning fallback state (used solely by low-concurrency bulk_export_work)
-        alignas(kCacheLine) std::mutex mu;
-        std::condition_variable cv;
-        std::vector<Task> prune_ring;
-        std::size_t head = 0;
-        std::size_t count = 0;
-        std::size_t waiting_threads = 0;
-        bool closed = true;
-
-        std::vector<std::jthread> threads;
-    };
-
     struct ResumeGate {
         static constexpr std::uint64_t kClosedBit = 1ULL << 63;
         alignas(kCacheLine) std::atomic<std::uint64_t> state{0};
@@ -1144,8 +724,6 @@ struct HttpServer::Impl {
             Guard(Guard&& o) noexcept : st(std::exchange(o.st, nullptr)) {}
             explicit operator bool() const noexcept { return st != nullptr; }
         };
-
-        void open() noexcept { state.store(0, std::memory_order_release); }
 
         [[nodiscard]] Guard try_enter() noexcept {
             std::uint64_t cur = state.load(std::memory_order_relaxed);
@@ -1164,17 +742,28 @@ struct HttpServer::Impl {
             }
         }
     };
-    ResumeGate resume_gate;
+    // Never reopen a previous listener's continuation gate. Parked callbacks
+    // may outlive stop() and even a later bind_and_start() on the same server.
+    std::shared_ptr<ResumeGate> resume_gate;
 
     // CPU-heavy cold renders never park threads that are needed by DB/disk work.
-    WorkPool general_work{4096};
-    WorkPool cold_work;
-    WorkPool bulk_export_work{6, true};
-    static constexpr std::ptrdiff_t H2FileReadCap = 128;
-    using H2FileSlots = std::counting_semaphore<H2FileReadCap>;
-    template<class Read>
-    struct ChargedFileRead : Read {
-        explicit ChargedFileRead(H2FileSlots& slots) : slots(slots) {}
+    work::Pool general_work{4096};
+    work::Pool cold_work;
+    work::BulkPool bulk_export_work;
+
+    template<class F>
+    bool post_task(WorkerLane lane, const std::stop_token& cancel, F&& task) {
+        if (lane == WorkerLane::BulkExport) {
+            return bulk_export_work.enqueue_inline(std::forward<F>(task), cancel);
+        }
+        auto& pool = lane == WorkerLane::ColdArticle ? cold_work : general_work;
+        return pool.enqueue_inline(std::forward<F>(task));
+    }
+
+    static constexpr std::ptrdiff_t FileReadCap = 128;
+    using FileSlots = std::counting_semaphore<FileReadCap>;
+    struct ChargedFileRead : FileRead {
+        explicit ChargedFileRead(FileSlots& slots) : slots(slots) {}
         ~ChargedFileRead() {
             if (charged_slots > 0) {
                 this->bytes.reset();
@@ -1194,13 +783,37 @@ struct HttpServer::Impl {
         }
 
     private:
-        H2FileSlots& slots;
+        FileSlots& slots;
         std::ptrdiff_t charged_slots = 0;
     };
-    using H2FileRead = ChargedFileRead<http2::Connection::FileRead>;
-    using H3FileRead = ChargedFileRead<http3::ServerConnection::FileRead>;
-    H2FileSlots h2_file_slots{H2FileReadCap};
-    WorkPool h2_file_work{H2FileReadCap};
+    FileSlots file_slots{FileReadCap};
+    work::Pool file_work{FileReadCap};
+
+    template<class Publish>
+    std::shared_ptr<FileRead> submit_file_read(
+        const std::shared_ptr<const sys::FileFd>& file, std::uint64_t offset,
+        std::size_t length, Publish publish) {
+        if (!length) return {};
+        auto read = std::make_shared<ChargedFileRead>(file_slots);
+        if (!read->admit(length)) return {};
+        if (!file_work.enqueue_inline([read, file, offset, publish = std::move(publish)] {
+                if (read->cancel.stop_requested()) return;
+                constexpr auto max_offset = static_cast<std::uint64_t>(std::numeric_limits<std::int64_t>::max());
+                if (file && offset <= max_offset && read->length - 1 <= max_offset - offset) {
+                    read->bytes.reset(new (std::nothrow) std::uint8_t[read->length]);
+                }
+                // Every protocol rejects a short window before exposing any of its bytes.
+                while (read->bytes && read->received < read->length) {
+                    if (read->cancel.stop_requested()) return;
+                    auto dst = std::span(read->bytes.get(), read->length).subspan(read->received);
+                    const auto got = sys::pread_fd(file->native(), dst, offset + read->received);
+                    if (got <= 0) break;
+                    read->received += static_cast<std::size_t>(got);
+                }
+                if (!read->cancel.stop_requested()) publish(read);
+            })) return {};
+        return read;
+    }
 
     Impl(Router& r, RequestPipelineConfig pcfg)
         : router(r),
@@ -1211,7 +824,7 @@ struct HttpServer::Impl {
           cold_work(static_cast<std::size_t>(std::clamp(cfg.query_permits, 1, 4096))) {}
 
     void start_work_pool() {
-        resume_gate.open();
+        resume_gate = std::make_shared<ResumeGate>();
         std::size_t n = cfg.work_threads;
         if (n == 0) {
             unsigned hw = std::thread::hardware_concurrency();
@@ -1220,7 +833,7 @@ struct HttpServer::Impl {
         general_work.start(n);
         cold_work.start(4);
         bulk_export_work.start(3);
-        if (cfg.enable_http2 || cfg.enable_http3) h2_file_work.start(4);
+        if (cfg.enable_tcp_tls || cfg.enable_http2 || cfg.enable_http3) file_work.start(4);
     }
 
     void wake_all_reactors() noexcept {
@@ -1237,15 +850,15 @@ struct HttpServer::Impl {
     void stop_work_pool() noexcept {
         internal_stop.store(true, std::memory_order_release);
         wake_all_reactors();
-        resume_gate.close_and_drain();
+        if (resume_gate) resume_gate->close_and_drain();
         general_work.close(true);
         cold_work.close(false); // Queued reads have no effects; the reactor is closing their sockets.
-        bulk_export_work.close(false);
-        h2_file_work.close(false);
+        bulk_export_work.close();
+        file_work.close(false);
         general_work.join();
         cold_work.join();
         bulk_export_work.join();
-        h2_file_work.join();
+        file_work.join();
     }
 
     bool check_ip_rate(std::string_view ip, std::size_t policy_slot, int limit_per_sec,
@@ -1408,7 +1021,7 @@ struct HttpServer::Impl {
 
     // Returns true if dynamic gzip exceeded reactor CPU budget and requires WorkPool offload
     bool maybe_apply_gzip(const Request& req, Response& resp) {
-        if (resp.status != 200 || req.method == Method::Head || resp.sendfile_fd >= 0) return false;
+        if (resp.status != 200 || req.method == Method::Head || resp.sendfile_fd.valid()) return false;
         if (!resp.allow_dynamic_gzip && resp.precompressed_gzip_body.empty()) return false;
         if (resp.has_fast_content_encoding()) return false;
         if (!resp.headers.empty()) {
@@ -1498,10 +1111,7 @@ struct HttpServer::Impl {
 
         // Cooperative Reactor Offload: return sentinel immediately without finalizing headers or gzip!
         if (resp.worker_lane != WorkerLane::None || resp.is_deferred()) {
-            if (resp.sendfile_fd >= 0) {
-                sys::close_fd(resp.sendfile_fd);
-                resp.sendfile_fd = -1;
-            }
+            if (resp.sendfile_fd.valid()) resp.sendfile_fd.close();
             return resp;
         }
 
@@ -1511,18 +1121,10 @@ struct HttpServer::Impl {
         if (resp.status < 500 && cfg.lease_is_current &&
             !(req.on_reactor_thread && meta.nonblocking_fast_path) &&
             !cfg.lease_is_current()) {
-            if (resp.sendfile_fd >= 0) {
-                sys::close_fd(resp.sendfile_fd);
-                resp.sendfile_fd = -1;
-            }
             return make_pipeline_error(req, 503, "This operation is temporarily unavailable.", "lease_unavailable");
         }
 
         if (maybe_apply_gzip(req, resp)) {
-            if (resp.sendfile_fd >= 0) {
-                sys::close_fd(resp.sendfile_fd);
-                resp.sendfile_fd = -1;
-            }
             return Response::defer_to_work_pool();
         }
         if (materialize_static_headers) {
@@ -1707,6 +1309,117 @@ struct HttpServer::Impl {
         return resp;
     }
 
+    // Only parked requests need a shared continuation. Keep the permit's
+    // owner alive until after the permit and the request have been destroyed.
+    template<class Publish>
+    struct HeldAdmission {
+        std::shared_ptr<Impl> owner;
+        std::shared_ptr<ResumeGate> gate;
+        std::optional<ImmediateConcurrencyLimiter::Permit> permit;
+        std::shared_ptr<Request> request;
+        std::stop_token cancel;
+        RouteMetadata meta;
+        Publish publish;
+        std::atomic_flag claimed{};
+
+        bool stopped() const noexcept {
+            return cancel.stop_requested() || owner->internal_stop.load(std::memory_order_acquire);
+        }
+        bool claim() noexcept {
+            return !stopped() && !claimed.test_and_set(std::memory_order_acq_rel);
+        }
+        // Only the winner calls complete. A retained copy of reply, resume or
+        // post must not keep a finished request charged to the limiter.
+        template<class Build>
+        void complete(Build&& build) {
+            auto admission = std::move(permit);
+            if (stopped()) return;
+            auto out = build();
+            if (stopped()) return;
+            out.materialize_lifetime_guard();
+            admission.reset(); // A pipelined request may run as soon as we publish.
+            publish(request, std::move(out));
+        }
+    };
+
+    // TCP and QUIC share admission, cancellation, lease checks and completion
+    // policy. Only the destination of the completion depends on the protocol.
+    // The server holds each reactor context through gate closure and worker join.
+    template<class Publish>
+    bool enqueue_request(WorkerLane lane, const std::shared_ptr<Request>& request,
+                         Router::MatchResult matched, bool already_admitted,
+                         const std::stop_token& cancel, Publish publish) {
+        return post_task(lane, cancel,
+            [this, lane, req = request, matched, already_admitted, cancel, publish]() mutable {
+                if (cancel.stop_requested()) return;
+                std::optional<ImmediateConcurrencyLimiter::Permit> permit;
+                req->allow_deferred_response = true;
+                auto resp = dispatch_internal(*req, &matched, false, already_admitted, &permit);
+                if (cancel.stop_requested() || internal_stop.load(std::memory_order_acquire)) return;
+                if (!resp.is_deferred()) [[likely]] {
+                    if (lane == WorkerLane::BulkExport && req->method != Method::Head && !hold_bulk_send_budget(resp))
+                        resp = make_pipeline_error(*req, 503, "Bulk export sending capacity busy.");
+                    resp.materialize_lifetime_guard();
+                    publish(std::move(req), std::move(resp));
+                    return;
+                }
+
+                std::shared_ptr<HeldAdmission<Publish>> held;
+                try {
+                    held = std::make_shared<HeldAdmission<Publish>>(
+                        shared_from_this(), resume_gate, std::move(permit), req, cancel, matched.meta, publish);
+                    if (resp.deferred_work) {
+                        auto post = [held](std::function<void()> work) {
+                            auto guard = held->gate->try_enter();
+                            if (!guard || held->stopped() || held->claimed.test(std::memory_order_acquire)) return false;
+                            return held->owner->general_work.enqueue_inline([held, work = std::move(work)] {
+                                if (!held->stopped() && !held->claimed.test(std::memory_order_acquire)) work();
+                            });
+                        };
+                        auto resume = [held](Response::DeferredWork work) {
+                            auto guard = held->gate->try_enter();
+                            if (!guard || !held->claim()) return;
+                            if (held->owner->general_work.enqueue_inline([held, work = std::move(work)] {
+                                held->complete([&] {
+                                    auto& impl = *held->owner;
+                                    return impl.invoke_and_finish(*held->request, held->meta, false, [&] {
+                                        if (impl.cfg.lease_is_current && !impl.cfg.lease_is_current())
+                                            throw PublicUnavailableError();
+                                        return work();
+                                    });
+                                });
+                            })) return;
+                            held->complete([&] {
+                                return held->owner->make_pipeline_error(
+                                    *held->request, 503, "Server execution queue saturated.");
+                            });
+                        };
+                        (*resp.deferred_work)(*req, cancel, std::move(resume), std::move(post));
+                    } else {
+                        (*resp.deferred_registration)([held](Response out, std::exception_ptr error) {
+                            auto guard = held->gate->try_enter();
+                            if (!guard || !held->claim()) return;
+                            held->complete([&] {
+                                return held->owner->invoke_and_finish(*held->request, held->meta, false, [&] {
+                                    if (error) std::rethrow_exception(error);
+                                    return std::move(out);
+                                });
+                            });
+                        });
+                    }
+                } catch (...) {
+                    // A registration may have already replied synchronously before throwing.
+                    auto error = [&] { return make_pipeline_error(*req, 500, "Internal server error."); };
+                    if (held) {
+                        if (held->claim()) held->complete(error);
+                    } else {
+                        auto out = error();
+                        publish(std::move(req), std::move(out));
+                    }
+                }
+            });
+    }
+
     Response dispatch(Request& req) {
         auto resp = dispatch_internal(req, nullptr, true);
         resp.materialize_lifetime_guard();
@@ -1724,7 +1437,7 @@ public:
 
     SocketWsConn(int fd, std::uint64_t conn_id, sys::EventPoller& poller,
                  LockFreeMpscQueue<std::pair<int, std::uint64_t>>& wake_queue)
-        : fd_(fd), conn_id_(conn_id), poller_(poller), wake_queue_(wake_queue) {}
+        : fd_(fd), conn_id_(conn_id), poller_(&poller), wake_queue_(&wake_queue) {}
 
     bool send_binary(std::span<const std::uint8_t> payload) override {
         return send_preframed(WebSocketConnection::encode_binary_frame(payload));
@@ -1776,10 +1489,19 @@ public:
     }
 
     bool is_open() const noexcept override { return open_.load(std::memory_order_acquire); }
-    void mark_closed() noexcept { open_.store(false, std::memory_order_release); }
+    void mark_closed() noexcept {
+        // Application threads can retain this socket after the reactor exits.
+        // Detach under the same lock that protects publication and the wake.
+        std::lock_guard lk(mu_);
+        open_.store(false, std::memory_order_release);
+        poller_ = nullptr;
+        wake_queue_ = nullptr;
+    }
 
     bool flush_pending() {
-        while (true) {
+        // Producers may refill while writev runs outside the lock. Bound a
+        // turn even when the socket remains writable and the queue never empties.
+        for (unsigned pass = 0; pass < 4; ++pass) {
             std::array<PendingChunk, 16> batch{};
             std::array<sys::IoSpan, 16> spans{};
             std::size_t cnt = 0;
@@ -1823,6 +1545,7 @@ public:
                 return false;
             }
         }
+        return true;
     }
 
     bool drain_into_tls(tls::Tls13TcpServer& tls_srv, std::vector<std::uint8_t>& out_tx, std::size_t max_bytes = 65536) {
@@ -1855,7 +1578,7 @@ public:
 
     bool enqueue_raw(std::span<const std::uint8_t> raw) {
         auto buf = std::make_shared<std::vector<std::uint8_t>>(raw.begin(), raw.end());
-        return enqueue_shared(std::move(buf), true);
+        return enqueue_shared(std::move(buf), false);
     }
 
 private:
@@ -1865,28 +1588,30 @@ private:
     };
 
     bool enqueue_shared(std::shared_ptr<const std::vector<std::uint8_t>> buf, bool allow_when_closing) {
-        if (!allow_when_closing && !is_open()) return false;
-        bool ok = false;
-        {
-            std::lock_guard lk(mu_);
-            if (!allow_when_closing &&
-                (queue_.size() >= kMaxPendingFrames || pending_bytes_ + buf->size() > kMaxPendingBytes)) {
-                open_.store(false, std::memory_order_release);
-            } else {
-                pending_bytes_ += buf->size();
-                queue_.push_back(PendingChunk{std::move(buf), 0});
-                wake_queue_.push({fd_, conn_id_});
-                ok = true;
-            }
+        std::lock_guard lk(mu_);
+        if (!poller_ || (!allow_when_closing && !is_open())) return false;
+        const bool notify = queue_.empty();
+        const bool overflow = !allow_when_closing &&
+            (queue_.size() >= kMaxPendingFrames || buf->size() > kMaxPendingBytes - pending_bytes_);
+        if (overflow) {
+            open_.store(false, std::memory_order_release);
+        } else {
+            queue_.push_back(PendingChunk{std::move(buf), 0});
+            pending_bytes_ += queue_.back().buf->size();
         }
-        poller_.wake();
-        return ok;
+        // A nonempty queue is already scheduled or waiting for writability.
+        // An oversized first frame still needs a wake to close the socket.
+        if (notify) {
+            wake_queue_->emplace(fd_, conn_id_);
+            poller_->wake();
+        }
+        return !overflow;
     }
 
     int fd_;
     std::uint64_t conn_id_;
-    sys::EventPoller& poller_;
-    LockFreeMpscQueue<std::pair<int, std::uint64_t>>& wake_queue_;
+    sys::EventPoller* poller_;
+    LockFreeMpscQueue<std::pair<int, std::uint64_t>>* wake_queue_;
     std::atomic<bool> open_{true};
     std::mutex mu_;
     std::deque<PendingChunk> queue_;
@@ -1908,18 +1633,12 @@ struct H2ConnState {
     explicit H2ConnState(http2::ConnectionConfig cfg = {}) : connection(cfg) {}
     ~H2ConnState() {
         in_flight_cancels.cancel_all();
-        for (auto& item : pending_completions) {
-            if (item.response.sendfile_fd >= 0) sys::close_fd(item.response.sendfile_fd);
-        }
     }
     H2ConnState(const H2ConnState&) = delete;
     H2ConnState& operator=(const H2ConnState&) = delete;
 
     void reset_for_reuse(http2::ConnectionConfig cfg) noexcept {
         in_flight_cancels.cancel_all();
-        for (auto& item : pending_completions) {
-            if (item.response.sendfile_fd >= 0) sys::close_fd(item.response.sendfile_fd);
-        }
         pending_completions.clear();
         input_end = 0;
         consumed = 0;
@@ -1943,6 +1662,14 @@ struct H2ConnState {
     bool file_read_ready_for_drive = false;
     bool read_eof = false;
     bool closing = false;
+};
+
+struct TlsFileTransfer {
+    explicit TlsFileTransfer(sys::FileFd file) : fd(std::make_shared<sys::FileFd>(std::move(file))) {}
+    ~TlsFileTransfer() { if (read) read->cancel.request_stop(); }
+    std::shared_ptr<const sys::FileFd> fd;
+    std::shared_ptr<FileRead> read;
+    bool ready = false;
 };
 
 struct ConnState {
@@ -1999,6 +1726,7 @@ struct ConnState {
     std::unique_ptr<tls::Tls13TcpServer> tls;
     std::vector<std::uint8_t> tls_tx_buf;
     std::size_t tls_tx_sent = 0;
+    std::unique_ptr<TlsFileTransfer> tls_file;
     bool tls_peer_eof = false;
 
     void reset_for_reuse() noexcept {
@@ -2045,6 +1773,7 @@ struct ConnState {
         ws_handler = nullptr;
         h2.reset();
         tls.reset();
+        tls_file.reset();
         if (tls_tx_buf.capacity() > 65536) std::vector<std::uint8_t>{}.swap(tls_tx_buf);
         else tls_tx_buf.clear();
         tls_tx_sent = 0;
@@ -2453,7 +2182,7 @@ inline constexpr std::string_view kStaticSecBlockH1 =
     };
 
     std::size_t content_len = 0;
-    if (resp.sendfile_fd >= 0) content_len = resp.sendfile_length;
+    if (resp.sendfile_fd.valid()) content_len = resp.sendfile_length;
     else if (!resp.shared_body.empty()) content_len = resp.shared_body.size();
     else content_len = resp.owned_body.size();
 
@@ -2541,7 +2270,7 @@ void serialize_http_headers_into(const Request& req, const Response& resp, bool 
     static constexpr std::string_view kStaticSecBlock = kStaticSecBlockH1;
 
     std::size_t content_len = 0;
-    if (resp.sendfile_fd >= 0) content_len = resp.sendfile_length;
+    if (resp.sendfile_fd.valid()) content_len = resp.sendfile_length;
     else if (!resp.shared_body.empty()) content_len = resp.shared_body.size();
     else content_len = resp.owned_body.size();
 
@@ -2665,10 +2394,7 @@ void serialize_http_headers_into(const Request& req, const Response& resp, bool 
 }
 
 void strip_head_body(Response& resp) noexcept {
-    if (resp.sendfile_fd >= 0) {
-        sys::close_fd(resp.sendfile_fd);
-        resp.sendfile_fd = -1;
-    }
+    if (resp.sendfile_fd.valid()) resp.sendfile_fd.close();
     resp.shared_body = {};
     resp.precompressed_gzip_body = {};
     resp.rcu_pin.release();
@@ -3005,7 +2731,7 @@ HttpServer::HttpServer(Router& router, RequestPipelineConfig pipeline_cfg)
                 r.set_content_type(guess_static_mime(rel_path));
                 if (cc) r.set_header("Cache-Control", *cc);
                 r.sendfile_length = opened->size;
-                r.sendfile_fd = opened->file.release();
+                r.sendfile_fd = std::move(opened->file);
                 return r;
             };
             if (ascii_iequals(req.path, "/favicon.ico")) {
@@ -3090,22 +2816,31 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
         Response resp;
     };
 
-    struct CompletedH2FileRead {
+    struct CompletedTcpFileRead {
         int fd;
         std::uint64_t conn_id;
-        std::uint32_t stream_id;
-        std::shared_ptr<http2::Connection::FileRead> read;
+        std::uint32_t stream_id; // HTTP/1.1 uses zero, HTTP/2 stream IDs are nonzero.
+        std::shared_ptr<FileRead> read;
     };
 
     static constexpr std::uint64_t kListenerEventTag = std::numeric_limits<std::uint64_t>::max() - 1ULL;
+    static constexpr std::size_t kMaxAcceptBatch = 64;
 
     struct alignas(kCacheLine) WorkerCtx {
-        sys::EventPoller poller;
+        sys::EventPoller poller{sys::EventPoller::WakeMode::RecheckQueues};
         int own_listener_fd = -1; // Per-reactor direct accept FD (io_threads==1 or Linux SO_REUSEPORT)
         LockFreeMpscQueue<sys::AcceptedClient> incoming_clients;
         LockFreeMpscQueue<CompletedResp> completed;
-        LockFreeMpscQueue<CompletedH2FileRead> completed_h2_file_reads;
+        LockFreeMpscQueue<CompletedTcpFileRead> completed_file_reads;
         LockFreeMpscQueue<std::pair<int, std::uint64_t>> ws_flush_wakes;
+
+        ~WorkerCtx() {
+            // The fallback acceptor also owns this context. Its last batch
+            // can arrive after the reactor has stopped consuming handoffs.
+            incoming_clients.drain([](sys::AcceptedClient& ac) {
+                if (ac.fd >= 0) sys::close_fd(ac.fd);
+            });
+        }
     };
     auto worker_ctxs = std::make_shared<std::vector<std::unique_ptr<WorkerCtx>>>();
     for (std::size_t i = 0; i < io_threads; ++i) {
@@ -3402,10 +3137,11 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 req_free_pool.push_back(std::move(ptr));
             };
 
-            // Persistent reactor-local 4x16 KiB TLS burst encryption buffer (zero per-call heap alloc, L1/L2 warm).
-            constexpr std::size_t kTlsBurstMaxRecs = 4;
-            constexpr std::size_t kTlsBurstRecStride = 16448;
-            auto tls_burst_buf = std::make_unique_for_overwrite<std::uint8_t[]>(kTlsBurstMaxRecs * kTlsBurstRecStride);
+            // Feed and seal are synchronous, so RX and TX can share one reactor-local buffer.
+            // No pointer into this scratch survives a call or crosses a connection boundary.
+            using TcpTls = tls::Tls13TcpServer;
+            auto tls_scratch = impl_->cfg.enable_tcp_tls
+                ? std::make_unique_for_overwrite<std::uint8_t[]>(TcpTls::kBurstWireBytes) : nullptr;
             std::vector<int> evict_fds;
             std::vector<int> graceful_h2_fds;
             evict_fds.reserve(32);
@@ -3443,10 +3179,6 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
             auto close_conn = [&](int cfd) {
                 if (ConnState* cs = conns.find(cfd)) {
                     if (cs->deferred_stop) cs->deferred_stop->request_stop();
-                    if (cs->active_resp.sendfile_fd >= 0) {
-                        sys::close_fd(cs->active_resp.sendfile_fd);
-                        cs->active_resp.sendfile_fd = -1;
-                    }
                     if (cs->is_websocket && cs->ws_conn) {
                         cs->ws_conn->mark_closed();
                         if (cs->ws_handler && cs->ws_handler->on_close) {
@@ -3492,11 +3224,37 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 return 1;
             };
 
+            // Only call after draining older ciphertext. A partial send consumes the entire
+            // plaintext batch exactly once, including when the first send would block.
+            auto send_tls_burst = [&](ConnState& cs, std::span<const std::span<const std::uint8_t>> parts,
+                                      std::int64_t now_ns, bool more = false) -> int {
+                const auto size = cs.tls->encrypt_app_data_burst(parts, {tls_scratch.get(), TcpTls::kBurstWireBytes});
+                if (!size) [[unlikely]] return -1;
+                auto wire = std::span<const std::uint8_t>(tls_scratch.get(), size);
+                while (!wire.empty()) {
+                    bool blocked = false;
+                    const auto n = sys::send_nonblocking(cs.fd, wire, blocked, more);
+                    if (n <= 0) [[unlikely]] {
+                        if (!blocked) return -1;
+                        cs.tls_tx_buf.assign(wire.begin(), wire.end());
+                        cs.tls_tx_sent = 0;
+                        return 0;
+                    }
+                    conns.touch_activity(cs, now_ns);
+                    wire = wire.subspan(static_cast<std::size_t>(n));
+                }
+                return 1;
+            };
+
             auto pump_tls_rx = [&](ConnState& cs, std::int64_t now_ns) -> int {
                 if (!cs.tls) return 0;
                 const bool was_complete = cs.tls->is_complete();
+                // Control responses must also stay bounded if a peer stops reading.
+                if (was_complete && cs.tls_tx_buf.size() - cs.tls_tx_sent > 2 * TcpTls::kBurstWireBytes) return -1;
                 bool wb = false;
-                const auto n = sys::recv_nonblocking(cs.fd, rbuf, wb);
+                const auto limit = cs.pending_message_size > TcpTls::kMaxRecordPlaintext
+                    ? TcpTls::kBurstWireBytes : TcpTls::kMaxRecordPlaintext + TcpTls::kRecordOverhead;
+                const auto n = sys::recv_nonblocking(cs.fd, {tls_scratch.get(), limit}, wb);
                 if (n < 0) return wb ? 0 : -1;
                 if (n == 0) {
                     if (wb) return 0;
@@ -3504,13 +3262,18 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     return cs.tls->is_complete() ? 1 : -1;
                 }
                 conns.touch_activity(cs, now_ns);
-                if (!cs.tls->feed_encrypted(std::span<const std::uint8_t>(rbuf.data(), static_cast<std::size_t>(n)),
+                const bool tx_idle = cs.tls_tx_sent == cs.tls_tx_buf.size();
+                if (!cs.tls->feed_encrypted(std::span<const std::uint8_t>(tls_scratch.get(), static_cast<std::size_t>(n)),
                                             cs.in_buf, cs.tls_tx_buf)) {
                     (void)flush_tls_tx(cs, now_ns);
                     return -1;
                 }
                 if (cs.tls->peer_closed()) cs.tls_peer_eof = true;
-                if (flush_tls_tx(cs, now_ns) < 0) return -1;
+                if (tx_idle && cs.tls_tx_sent < cs.tls_tx_buf.size()) {
+                    const int fl = flush_tls_tx(cs, now_ns);
+                    if (fl < 0) return -1;
+                    if (fl == 0) set_interest(cs, cs.want_read, true);
+                }
                 if (!was_complete && cs.tls->is_complete()) {
                     if (cs.in_buf.size() == cs.in_consumed) conns.set_header_timer(cs, 0);
                     if (cs.tls->negotiated_alpn() == "http/1.1" && cs.protocol == ConnProtocol::Probing) {
@@ -3522,6 +3285,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
 
             auto pump_tls_rx_h2 = [&](ConnState& cs, std::int64_t now_ns) -> int {
                 if (!cs.tls || !cs.h2) return 0;
+                if (cs.tls_tx_buf.size() - cs.tls_tx_sent > 2 * TcpTls::kBurstWireBytes) return -1;
                 auto& h2 = *cs.h2;
                 const auto buffered_now = h2.input_end - h2.consumed;
                 if (buffered_now == 0) {
@@ -3532,7 +3296,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     h2.consumed = 0;
                 }
                 bool wb = false;
-                const auto n = sys::recv_nonblocking(cs.fd, rbuf, wb);
+                const auto n = sys::recv_nonblocking(cs.fd, {tls_scratch.get(), TcpTls::kBurstWireBytes}, wb);
                 if (n < 0) return wb ? 0 : -1;
                 if (n == 0) {
                     if (wb) return 0;
@@ -3541,30 +3305,27 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 }
                 conns.touch_activity(cs, now_ns);
                 if (!cs.tls->feed_encrypted_into(
-                        std::span<const std::uint8_t>(rbuf.data(), static_cast<std::size_t>(n)),
+                        std::span<const std::uint8_t>(tls_scratch.get(), static_cast<std::size_t>(n)),
                         h2.input.data(), h2.input_end, H2ConnState::InputCap,
                         cs.in_buf, cs.tls_tx_buf)) {
                     (void)flush_tls_tx(cs, now_ns);
                     return -1;
                 }
                 if (cs.tls->peer_closed()) cs.tls_peer_eof = true;
-                if (flush_tls_tx(cs, now_ns) < 0) return -1;
+                // The H2 drive below flushes new TLS control records in wire order.
                 return 1;
             };
 
             auto flush_ws_conn = [&](ConnState& cs, std::int64_t now_ns) -> bool {
                 if (!cs.ws_conn) return false;
                 if (!cs.tls) return cs.ws_conn->flush_pending();
-                if (flush_tls_tx(cs, now_ns) < 0) {
+                const int pre = flush_tls_tx(cs, now_ns);
+                if (pre < 0) {
                     cs.ws_conn->mark_closed();
                     return false;
                 }
-                bool more_ws = false;
-                if (cs.tls_tx_buf.size() - cs.tls_tx_sent < 65536) {
-                    more_ws = cs.ws_conn->drain_into_tls(*cs.tls, cs.tls_tx_buf, 65536);
-                } else {
-                    more_ws = true;
-                }
+                if (pre == 0) return true;
+                const bool more_ws = cs.ws_conn->drain_into_tls(*cs.tls, cs.tls_tx_buf, 65536);
                 const int fl = flush_tls_tx(cs, now_ns);
                 if (fl < 0) {
                     cs.ws_conn->mark_closed();
@@ -3573,7 +3334,11 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 return more_ws || (cs.tls_tx_sent < cs.tls_tx_buf.size());
             };
 
-            auto flush_h2_output = [&](ConnState& cs, std::int64_t now_ns) -> http2::WriteResult {
+            // Bound synchronous encryption per drive. Level-triggered writable
+            // readiness will resume large bodies after other sockets get a turn.
+            constexpr unsigned TlsBurstsPerTurn = 4;
+            auto flush_h2_output = [&](ConnState& cs, std::int64_t now_ns,
+                                       unsigned* bursts_left = nullptr) -> http2::WriteResult {
                 auto& h2 = *cs.h2;
                 if (!cs.tls) {
                     http2::WriteResult last = http2::WriteResult::Empty;
@@ -3585,140 +3350,37 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     }
                     return last;
                 }
-                const int pre = flush_tls_tx(cs, now_ns);
-                if (pre < 0) return http2::WriteResult::Failed;
-                if (pre == 0) return http2::WriteResult::Blocked;
-                http2::WriteResult last = http2::WriteResult::Empty;
-                auto writer = [&](std::span<const sys::IoSpan> spans, bool& wb) -> std::ptrdiff_t {
-                    wb = false;
-                    if (cs.tls_tx_buf.size() - cs.tls_tx_sent >= 65536) {
-                        const int fl = flush_tls_tx(cs, now_ns);
-                        if (fl < 0) return -1;
-                        if (fl == 0) { wb = true; return -1; }
-                    }
-                    // Coalesce multiple HTTP/2 frame spans (HEADERS hdr + HPACK + DATA hdr + body)
-                    // into minimal <=16 KiB PQ-TLS 1.3 records with zero intermediate heap allocations!
-                    std::array<std::span<const std::uint8_t>, 64> iov_parts{};
-                    std::size_t iov_cnt = 0;
-                    std::size_t accepted = 0;
-                    const std::size_t cur_pending = cs.tls_tx_buf.size() - cs.tls_tx_sent;
-                    const std::size_t budget = (cur_pending < 65536) ? (65536 - cur_pending) : 0;
-                    for (const auto& sp : spans) {
-                        if (sp.size == 0) continue;
-                        if (iov_cnt >= iov_parts.size()) break;
-                        const std::size_t take = (accepted == 0) ? sp.size : std::min(sp.size, budget - accepted);
-                        if (take == 0) break;
-                        iov_parts[iov_cnt++] = std::span<const std::uint8_t>(sp.data, take);
-                        accepted += take;
-                        if (accepted >= budget) break;
-                    }
-                    if (iov_cnt == 0) return 0;
-                    // Zero-allocation multi-record PQ-TLS 1.3 encrypt (up to 4 x 16 KiB = 64 KiB) + single writev!
-                    if (cs.tls_tx_buf.empty() && accepted <= kTlsBurstMaxRecs * 16384) [[likely]] {
-                        std::array<sys::IoSpan, kTlsBurstMaxRecs> tx_iov{};
-                        std::size_t rec_cnt = 0;
-                        std::size_t p_idx = 0;
-                        std::size_t p_off = 0;
-                        bool encrypt_ok = true;
-                        while (p_idx < iov_cnt && rec_cnt < kTlsBurstMaxRecs) {
-                            std::array<std::span<const std::uint8_t>, 64> rec_parts{};
-                            std::size_t rp_cnt = 0;
-                            std::size_t rem_rec = 16384;
-                            while (p_idx < iov_cnt && rem_rec > 0 && rp_cnt < rec_parts.size()) {
-                                const auto& cur = iov_parts[p_idx];
-                                const std::size_t avail = cur.size() - p_off;
-                                const std::size_t chunk = std::min(avail, rem_rec);
-                                rec_parts[rp_cnt++] = cur.subspan(p_off, chunk);
-                                p_off += chunk;
-                                rem_rec -= chunk;
-                                if (p_off == cur.size()) {
-                                    ++p_idx;
-                                    p_off = 0;
-                                }
-                            }
-                            std::uint8_t* dst_rec = tls_burst_buf.get() + rec_cnt * kTlsBurstRecStride;
-                            const std::size_t rec_len = cs.tls->encrypt_app_data_into(
-                                std::span<const std::span<const std::uint8_t>>(rec_parts.data(), rp_cnt),
-                                dst_rec, kTlsBurstRecStride);
-                            if (rec_len == 0) [[unlikely]] { encrypt_ok = false; break; }
-                            tx_iov[rec_cnt++] = sys::IoSpan{dst_rec, rec_len};
-                        }
-                        if (encrypt_ok && p_idx == iov_cnt && rec_cnt > 0) [[likely]] {
-                            std::size_t cur_iov = 0;
-                            std::size_t cur_off = 0;
-                            while (cur_iov < rec_cnt) {
-                                bool swb = false;
-                                std::ptrdiff_t written = 0;
-                                if (rec_cnt - cur_iov == 1) {
-                                    written = sys::send_nonblocking(
-                                        cs.fd,
-                                        std::span<const std::uint8_t>(tx_iov[cur_iov].data + cur_off,
-                                                                      tx_iov[cur_iov].size - cur_off),
-                                        swb);
-                                } else {
-                                    std::array<sys::IoSpan, kTlsBurstMaxRecs> rem_iov{};
-                                    std::size_t rcnt = 0;
-                                    rem_iov[rcnt++] = sys::IoSpan{
-                                        tx_iov[cur_iov].data + cur_off, tx_iov[cur_iov].size - cur_off};
-                                    for (std::size_t k = cur_iov + 1; k < rec_cnt; ++k) rem_iov[rcnt++] = tx_iov[k];
-                                    written = sys::writev_nonblocking(
-                                        cs.fd, std::span<const sys::IoSpan>(rem_iov.data(), rcnt), swb);
-                                }
-                                if (written > 0) [[likely]] {
-                                    conns.touch_activity(cs, now_ns);
-                                    std::size_t adv = static_cast<std::size_t>(written);
-                                    while (cur_iov < rec_cnt && adv > 0) {
-                                        const std::size_t rem_span = tx_iov[cur_iov].size - cur_off;
-                                        if (adv < rem_span) {
-                                            cur_off += adv;
-                                            adv = 0;
-                                        } else {
-                                            adv -= rem_span;
-                                            ++cur_iov;
-                                            cur_off = 0;
-                                        }
-                                    }
-                                } else if (swb) {
-                                    std::size_t tail_bytes = 0;
-                                    for (std::size_t k = cur_iov; k < rec_cnt; ++k) {
-                                        tail_bytes += tx_iov[k].size - (k == cur_iov ? cur_off : 0);
-                                    }
-                                    cs.tls_tx_buf.reserve(tail_bytes);
-                                    for (std::size_t k = cur_iov; k < rec_cnt; ++k) {
-                                        const std::size_t off = (k == cur_iov) ? cur_off : 0;
-                                        cs.tls_tx_buf.insert(cs.tls_tx_buf.end(),
-                                                             tx_iov[k].data + off,
-                                                             tx_iov[k].data + tx_iov[k].size);
-                                    }
-                                    cs.tls_tx_sent = 0;
-                                    break;
-                                } else {
-                                    return -1;
-                                }
-                            }
-                            return static_cast<std::ptrdiff_t>(accepted);
-                        }
-                    }
-                    cs.tls->encrypt_app_data_iov(
-                        std::span<const std::span<const std::uint8_t>>(iov_parts.data(), iov_cnt),
-                        cs.tls_tx_buf);
-                    const int fl = flush_tls_tx(cs, now_ns);
-                    if (fl < 0) return -1;
-                    return static_cast<std::ptrdiff_t>(accepted);
-                };
-                for (unsigned i = 0; i < 32 && !h2.output.empty(); ++i) {
-                    last = h2.output.flush_wide(http2::OutputQueue::WriteRef(writer));
-                    if (last == http2::WriteResult::Failed) return last;
-                    if (last == http2::WriteResult::Progress) conns.touch_activity(cs, now_ns);
-                    else break;
-                    if (cs.tls_tx_sent < cs.tls_tx_buf.size()) break;
-                }
                 if (cs.tls_tx_sent < cs.tls_tx_buf.size()) {
-                    const int post = flush_tls_tx(cs, now_ns);
-                    if (post < 0) return http2::WriteResult::Failed;
-                    if (post == 0) return http2::WriteResult::Blocked;
+                    const int pre = flush_tls_tx(cs, now_ns);
+                    if (pre < 0) return http2::WriteResult::Failed;
+                    if (pre == 0) return http2::WriteResult::Blocked;
+                }
+                static_assert(http2::OutputQueue::TlsSpanCap <= TcpTls::kBurstMaxParts);
+                auto seal = [&](std::span<const http2::OutputQueue::Plaintext> parts) {
+                    return send_tls_burst(cs, parts, now_ns) >= 0;
+                };
+                auto last = http2::WriteResult::Empty;
+                for (unsigned i = 0; i < 32 && !h2.output.empty(); ++i) {
+                    if (bursts_left) {
+                        if (!*bursts_left) return http2::WriteResult::Blocked;
+                        --*bursts_left;
+                    }
+                    last = h2.output.flush_tls(TcpTls::kBurstPlaintext, seal);
+                    if (last != http2::WriteResult::Progress) break;
+                    if (cs.tls_tx_sent < cs.tls_tx_buf.size()) return http2::WriteResult::Blocked;
                 }
                 return last;
+            };
+
+            auto submit_tcp_file_read = [&](const ConnState& cs, std::uint32_t stream_id,
+                                            const std::shared_ptr<const sys::FileFd>& file,
+                                            std::uint64_t offset, std::size_t length) {
+                return impl_->submit_file_read(file, offset, length,
+                    [worker_ctxs, wi, fd = cs.fd, conn_id = cs.conn_id, stream_id](std::shared_ptr<FileRead> read) {
+                        auto& dst = *(*worker_ctxs)[wi];
+                        dst.completed_file_reads.push({fd, conn_id, stream_id, std::move(read)});
+                        dst.poller.wake();
+                    });
             };
 
             auto try_flush_http = [&](ConnState& cs, std::int64_t now_ns) -> bool {
@@ -3732,75 +3394,76 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     if (pre < 0) return false;
                     if (pre == 0) { set_interest(cs, false, true); return true; }
 
-                    while (cs.hdr_sent < cs.resp_header_bytes.size() ||
-                           (r.sendfile_fd < 0 && cs.body_sent < body_span.size())) {
-                        std::array<std::span<const std::uint8_t>, 2> parts{};
-                        std::size_t pcnt = 0;
-                        std::size_t rem_budget = 65536;
-                        if (cs.hdr_sent < cs.resp_header_bytes.size()) {
-                            const std::size_t take = std::min<std::size_t>(
-                                cs.resp_header_bytes.size() - cs.hdr_sent, rem_budget);
-                            parts[pcnt++] = std::span<const std::uint8_t>(
-                                reinterpret_cast<const std::uint8_t*>(cs.resp_header_bytes.data()) + cs.hdr_sent, take);
-                            cs.hdr_sent += take;
-                            rem_budget -= take;
-                        }
-                        if (r.sendfile_fd < 0 && cs.body_sent < body_span.size() && rem_budget > 0) {
-                            const std::size_t take = std::min<std::size_t>(
-                                body_span.size() - cs.body_sent, rem_budget);
-                            parts[pcnt++] = body_span.subspan(cs.body_sent, take);
-                            cs.body_sent += take;
-                        }
-                        if (pcnt > 0) {
-                            cs.tls->encrypt_app_data_iov(
-                                std::span<const std::span<const std::uint8_t>>(parts.data(), pcnt),
-                                cs.tls_tx_buf);
-                        }
-                        const int fl = flush_tls_tx(cs, now_ns);
-                        if (fl < 0) return false;
-                        if (fl == 0) { set_interest(cs, false, true); return true; }
+                    if (r.sendfile_fd.valid()) {
+                        // Transfer descriptor ownership once. A worker may still be in pread
+                        // when the reactor cancels this transfer or reuses its socket number.
+                        cs.tls_file = std::make_unique<TlsFileTransfer>(std::move(cs.active_resp.sendfile_fd));
                     }
-
-                    while (r.sendfile_fd >= 0 && cs.body_sent < r.sendfile_length) {
-                        const bool paced = (r.sendfile_burst_bytes > 0 && r.sendfile_pace_bytes_per_sec > 0 &&
-                                            cs.body_sent >= r.sendfile_burst_bytes);
-                        if (paced) {
-                            if (cs.sendfile_next_ns > now_ns) {
+                    const auto length = cs.tls_file ? r.sendfile_length : body_span.size();
+                    unsigned bursts = 0;
+                    while (cs.hdr_sent < cs.resp_header_bytes.size() || cs.body_sent < length) {
+                        if (bursts++ == TlsBurstsPerTurn) {
+                            set_interest(cs, false, true);
+                            return true;
+                        }
+                        const auto hdr = std::min(cs.resp_header_bytes.size() - cs.hdr_sent, TcpTls::kBurstPlaintext);
+                        auto take = std::min(length - cs.body_sent, TcpTls::kBurstPlaintext - hdr);
+                        bool paced = false;
+                        std::span<const std::uint8_t> body;
+                        if (cs.tls_file && take) {
+                            auto& file = *cs.tls_file;
+                            if (cs.sendfile_next_ns > now_ns || (file.read && !file.ready)) {
                                 set_interest(cs, false, false);
                                 return true;
                             }
+                            // Revalidate after asynchronous I/O as well as before each read.
                             if (r.sendfile_still_valid && !r.sendfile_still_valid()) return false;
+                            if (cs.body_sent < r.sendfile_burst_bytes) {
+                                take = std::min(take, r.sendfile_burst_bytes - cs.body_sent);
+                            } else if (r.sendfile_burst_bytes && r.sendfile_pace_bytes_per_sec) {
+                                paced = true;
+                                take = std::min(take, TcpTls::kMaxRecordPlaintext);
+                            }
+                            if (!file.read) {
+                                file.read = submit_tcp_file_read(cs, 0, file.fd, r.sendfile_offset + cs.body_sent, take);
+                                if (!file.read) {
+                                    cs.sendfile_next_ns = now_ns + 5'000'000LL;
+                                    paced_heap.push({cs.sendfile_next_ns, cs.fd, cs.conn_id});
+                                }
+                                set_interest(cs, false, false);
+                                return true;
+                            }
+                            if (file.read->length != take || file.read->received != take) return false;
+                            body = {file.read->bytes.get(), take};
+                        } else if (take) {
+                            body = body_span.subspan(cs.body_sent, take);
                         }
-                        std::size_t to_send = std::min<std::size_t>(r.sendfile_length - cs.body_sent, 16384);
-                        if (r.sendfile_burst_bytes > 0 && cs.body_sent < r.sendfile_burst_bytes) {
-                            to_send = std::min<std::size_t>(to_send, r.sendfile_burst_bytes - cs.body_sent);
-                        }
-                        const auto got = sys::pread_fd(r.sendfile_fd, std::span(rbuf).first(to_send), r.sendfile_offset + cs.body_sent);
-                        if (got <= 0) return false;
-                        cs.tls->encrypt_app_data(std::span<const std::uint8_t>(rbuf.data(), static_cast<std::size_t>(got)), cs.tls_tx_buf);
-                        cs.body_sent += static_cast<std::size_t>(got);
-                        const int fl = flush_tls_tx(cs, now_ns);
+
+                        const auto header = as_bytes(std::string_view(cs.resp_header_bytes).substr(cs.hdr_sent, hdr));
+                        const std::array parts{header, body};
+                        // Only hint when the next seal is synchronous. Never cork across
+                        // a file read, pacing wait, reactor yield or saved short-write suffix.
+                        const bool more = !cs.tls_file && bursts < TlsBurstsPerTurn && cs.body_sent + take < length;
+                        const int fl = send_tls_burst(cs, parts, now_ns, more);
                         if (fl < 0) return false;
-                        if (paced && cs.body_sent < r.sendfile_length) {
-                            std::int64_t delay_ns =
-                                (static_cast<std::int64_t>(got) * 1'000'000'000LL) /
-                                static_cast<std::int64_t>(r.sendfile_pace_bytes_per_sec);
+                        cs.hdr_sent += hdr;
+                        cs.body_sent += take;
+                        if (cs.tls_file) {
+                            cs.tls_file->read.reset();
+                            cs.tls_file->ready = false;
+                        }
+                        if (paced && cs.body_sent < length) {
+                            const auto delay_ns = (static_cast<std::int64_t>(take) * 1'000'000'000LL) /
+                                                  static_cast<std::int64_t>(r.sendfile_pace_bytes_per_sec);
                             cs.sendfile_next_ns = now_ns + std::max<std::int64_t>(delay_ns, 1'000'000LL);
-                            paced_heap.push(PacedEntry{cs.sendfile_next_ns, cs.fd, cs.conn_id});
+                            paced_heap.push({cs.sendfile_next_ns, cs.fd, cs.conn_id});
                             set_interest(cs, false, fl == 0);
                             return true;
                         }
                         if (fl == 0) { set_interest(cs, false, true); return true; }
                     }
 
-                    const int fin_fl = flush_tls_tx(cs, now_ns);
-                    if (fin_fl < 0) return false;
-                    if (fin_fl == 0) { set_interest(cs, false, true); return true; }
-
-                    if (cs.active_resp.sendfile_fd >= 0) {
-                        sys::close_fd(cs.active_resp.sendfile_fd);
-                        cs.active_resp.sendfile_fd = -1;
-                    }
+                    cs.tls_file.reset();
                     cs.has_active_resp = false;
                     cs.active_resp = Response{};
                     if (cs.resp_header_bytes.capacity() > 8192) std::string{}.swap(cs.resp_header_bytes);
@@ -3819,8 +3482,9 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 }
 
                 // Step 1a: Coalesce HTTP/1.1 headers + initial sendfile burst in 1 syscall (macOS sf_hdtr / Linux MSG_MORE).
-                while (r.sendfile_fd >= 0 && cs.hdr_sent < cs.resp_header_bytes.size() &&
+                while (r.sendfile_fd.valid() && cs.hdr_sent < cs.resp_header_bytes.size() &&
                        cs.body_sent == 0 && r.sendfile_length > 0) {
+                    if (r.sendfile_still_valid && !r.sendfile_still_valid()) return false;
                     const std::size_t hdr_rem = cs.resp_header_bytes.size() - cs.hdr_sent;
                     std::size_t to_send = r.sendfile_length;
                     if (r.sendfile_burst_bytes > 0) {
@@ -3832,7 +3496,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         std::span<const std::uint8_t>(
                             reinterpret_cast<const std::uint8_t*>(cs.resp_header_bytes.data()) + cs.hdr_sent,
                             hdr_rem),
-                        r.sendfile_fd,
+                        r.sendfile_fd.native(),
                         r.sendfile_offset,
                         to_send,
                         wb);
@@ -3859,7 +3523,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
 
                 // Step 1b: Scatter-gather writev(header + memory body) in a single syscall
                 while (cs.hdr_sent < cs.resp_header_bytes.size() ||
-                       (r.sendfile_fd < 0 && cs.body_sent < body_span.size())) {
+                       (!r.sendfile_fd.valid() && cs.body_sent < body_span.size())) {
                     std::array<sys::IoSpan, 2> iov{};
                     std::size_t iov_cnt = 0;
                     if (cs.hdr_sent < cs.resp_header_bytes.size()) {
@@ -3868,7 +3532,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             cs.resp_header_bytes.size() - cs.hdr_sent
                         };
                     }
-                    if (r.sendfile_fd < 0 && cs.body_sent < body_span.size()) {
+                    if (!r.sendfile_fd.valid() && cs.body_sent < body_span.size()) {
                         iov[iov_cnt++] = sys::IoSpan{
                             body_span.data() + cs.body_sent,
                             body_span.size() - cs.body_sent
@@ -3895,18 +3559,14 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 }
 
                 // Step 2: Zero-copy sendfile (with optional progressive burst+paced streaming & revocation checks)
-                while (r.sendfile_fd >= 0 && cs.body_sent < r.sendfile_length) {
+                while (r.sendfile_fd.valid() && cs.body_sent < r.sendfile_length) {
                     const bool paced = (r.sendfile_burst_bytes > 0 && r.sendfile_pace_bytes_per_sec > 0 &&
                                         cs.body_sent >= r.sendfile_burst_bytes);
-                    if (paced) {
-                        if (cs.sendfile_next_ns > now_ns) {
-                            set_interest(cs, false, false);
-                            return true;
-                        }
-                        if (r.sendfile_still_valid && !r.sendfile_still_valid()) {
-                            return false;
-                        }
+                    if (paced && cs.sendfile_next_ns > now_ns) {
+                        set_interest(cs, false, false);
+                        return true;
                     }
+                    if (r.sendfile_still_valid && !r.sendfile_still_valid()) return false;
                     std::size_t to_send = r.sendfile_length - cs.body_sent;
                     if (paced) {
                         to_send = std::min<std::size_t>(to_send, 65536);
@@ -3915,7 +3575,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     }
                     bool wb = false;
                     auto sent = sys::sendfile_nonblocking(
-                        cs.fd, r.sendfile_fd, r.sendfile_offset + cs.body_sent, to_send, wb);
+                        cs.fd, r.sendfile_fd.native(), r.sendfile_offset + cs.body_sent, to_send, wb);
                     if (sent > 0) {
                         conns.touch_activity(cs, now_ns);
                         cs.body_sent += static_cast<std::size_t>(sent);
@@ -3940,10 +3600,6 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     }
                 }
 
-                if (cs.active_resp.sendfile_fd >= 0) {
-                    sys::close_fd(cs.active_resp.sendfile_fd);
-                    cs.active_resp.sendfile_fd = -1;
-                }
                 cs.has_active_resp = false;
                 cs.active_resp = Response{};
                 if (cs.resp_header_bytes.capacity() > 8192) {
@@ -3966,7 +3622,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
             // - Keeps resp.rcu_pin on stack (0 shared_ptr refcount atomics across cores, 0 cs.active_resp move).
             // - Only spills remaining bytes + promotes rcu_pin -> lifetime_guard on EAGAIN or sendfile.
             auto try_flush_inline_http = [&](ConnState& cs, const Request& req, Response& resp, std::int64_t now_ns) -> bool {
-                if (resp.sendfile_fd >= 0) [[unlikely]] {
+                if (resp.sendfile_fd.valid()) [[unlikely]] {
                     serialize_http_headers_into(req, resp, cs.keep_alive, cs.resp_header_bytes, impl_->alt_svc_header);
                     if (req.method == Method::Head) strip_head_body(resp);
                     resp.materialize_lifetime_guard();
@@ -3999,61 +3655,12 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     };
                     const std::size_t pcnt = body_span.empty() ? 1u : 2u;
 
-                    // Zero-allocation stack PQ-TLS 1.3 shortest path (coalesces header + body <=16 KiB into 1 single record + 1 send()!).
-                    if (cs.tls_tx_buf.empty() && total_plain <= 16384) [[likely]] {
-                        alignas(64) std::uint8_t tls_rec[16448];
-                        const std::size_t rec_len = cs.tls->encrypt_app_data_into(
-                            std::span<const std::span<const std::uint8_t>>(parts.data(), pcnt),
-                            tls_rec, sizeof(tls_rec));
-                        if (rec_len > 0) [[likely]] {
-                            if (used_heap_hdr) {
-                                if (cs.resp_header_bytes.capacity() > 8192) std::string{}.swap(cs.resp_header_bytes);
-                                else cs.resp_header_bytes.clear();
-                            }
-                            std::size_t sent_total = 0;
-                            while (sent_total < rec_len) {
-                                bool wb = false;
-                                const auto written = sys::send_nonblocking(
-                                    cs.fd,
-                                    std::span<const std::uint8_t>(tls_rec + sent_total, rec_len - sent_total),
-                                    wb);
-                                if (written > 0) [[likely]] {
-                                    conns.touch_activity(cs, now_ns);
-                                    sent_total += static_cast<std::size_t>(written);
-                                } else if (wb) {
-                                    cs.tls_tx_buf.assign(tls_rec + sent_total, tls_rec + rec_len);
-                                    cs.tls_tx_sent = 0;
-                                    cs.resp_header_bytes.clear();
-                                    cs.hdr_sent = 0;
-                                    cs.body_sent = 0;
-                                    cs.active_resp = Response{};
-                                    cs.has_active_resp = true;
-                                    set_interest(cs, false, true);
-                                    return true;
-                                } else {
-                                    return false;
-                                }
-                            }
-                            if (!cs.keep_alive) {
-                                cs.tls->append_close_notify(cs.tls_tx_buf);
-                                (void)flush_tls_tx(cs, now_ns);
-                                return false;
-                            }
-                            set_interest(cs, true, false);
-                            return true;
-                        }
-                    }
-
-                    // Coalesced <=64 KiB PQ-TLS 1.3 fast path (0 resp_header_bytes copy, 0 rcu_pin upgrade!).
-                    if (total_plain <= 65536 && (cs.tls_tx_buf.size() - cs.tls_tx_sent) <= 16384) {
-                        cs.tls->encrypt_app_data_iov(
-                            std::span<const std::span<const std::uint8_t>>(parts.data(), pcnt),
-                            cs.tls_tx_buf);
+                    if (total_plain <= TcpTls::kBurstPlaintext && cs.tls_tx_buf.empty()) [[likely]] {
+                        const int fl = send_tls_burst(cs, std::span(parts).first(pcnt), now_ns);
                         if (used_heap_hdr) {
                             if (cs.resp_header_bytes.capacity() > 8192) std::string{}.swap(cs.resp_header_bytes);
                             else cs.resp_header_bytes.clear();
                         }
-                        const int fl = flush_tls_tx(cs, now_ns);
                         if (fl < 0) return false;
                         if (fl == 0) {
                             cs.resp_header_bytes.clear();
@@ -4073,7 +3680,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         return true;
                     }
 
-                    // >64 KiB response over TLS: stream progressively via try_flush_http.
+                    // Preserve ordering behind pending ciphertext and stream large responses progressively.
                     if (!used_heap_hdr) cs.resp_header_bytes.assign(hdr_ptr, hdr_len);
                     resp.materialize_lifetime_guard();
                     cs.active_resp = std::move(resp);
@@ -4187,105 +3794,15 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 return true;
             };
 
-            // Shared async WorkPool execution engine (handles direct responses, deferred_work, and deferred_registration)
             auto enqueue_worker_execution = [&](
                 WorkerLane lane, int cfd, std::uint64_t cid, std::uint32_t h2_stream_id, bool ka,
-                bool already_admitted, std::shared_ptr<Request> req_ptr, Router::MatchResult matched,
-                std::stop_token cancel, bool prune_on_cancel) -> bool {
-                auto& pool = lane == WorkerLane::ColdArticle ? impl_->cold_work
-                    : lane == WorkerLane::BulkExport ? impl_->bulk_export_work : impl_->general_work;
-                return pool.enqueue_inline([this, worker_ctxs, wi, cfd, cid, h2_stream_id, ka, already_admitted,
-                                     req_ptr, matched = std::move(matched), cancel, lane]() {
-                    if (cancel.stop_requested()) return;
-                    auto send = [worker_ctxs, wi, cfd, cid, h2_stream_id, ka, req_ptr, cancel](Response resp) {
-                        if (cancel.stop_requested()) {
-                            if (resp.sendfile_fd >= 0) sys::close_fd(resp.sendfile_fd);
-                            return;
-                        }
-                        resp.materialize_lifetime_guard();
-                        auto& dst_ctx = *(*worker_ctxs)[wi];
-                        dst_ctx.completed.emplace(cfd, cid, h2_stream_id, ka, req_ptr, std::move(resp));
-                        dst_ctx.poller.wake();
-                    };
-
-                    std::optional<ImmediateConcurrencyLimiter::Permit> permit;
-                    req_ptr->allow_deferred_response = true;
-                    Response resp = impl_->dispatch_internal(*req_ptr, &matched, false, already_admitted, &permit);
-                    if (!resp.is_deferred()) {
-                        if (cancel.stop_requested()) {
-                            if (resp.sendfile_fd >= 0) sys::close_fd(resp.sendfile_fd);
-                            return;
-                        }
-                        if (lane == WorkerLane::BulkExport && req_ptr->method != Method::Head &&
-                            !impl_->hold_bulk_send_budget(resp)) {
-                            resp = impl_->make_pipeline_error(*req_ptr, 503, "Bulk export sending capacity busy.");
-                        }
-                        send(std::move(resp));
-                        return;
-                    }
-
-                    if (resp.deferred_work) {
-                        try {
-                            struct HeldAdmission {
-                                std::shared_ptr<Impl> impl;
-                                std::optional<ImmediateConcurrencyLimiter::Permit> permit;
-                            };
-                            auto held = std::make_shared<HeldAdmission>(impl_, std::move(permit));
-                            auto* impl = held->impl.get();
-                            const auto meta = matched.meta;
-                            auto post = [impl, held, cancel](std::function<void()> work) -> bool {
-                                auto rg = impl->resume_gate.try_enter();
-                                if (!rg || cancel.stop_requested()) return false;
-                                try {
-                                    return impl->general_work.enqueue_inline([impl, held, cancel, work = std::move(work)] {
-                                        if (!cancel.stop_requested() &&
-                                            !impl->internal_stop.load(std::memory_order_acquire)) work();
-                                    });
-                                } catch (...) { return false; }
-                            };
-                            (*resp.deferred_work)(*req_ptr, cancel,
-                                [impl, req_ptr, meta, send, held, cancel](Response::DeferredWork work) {
-                                    auto rg = impl->resume_gate.try_enter();
-                                    if (!rg || cancel.stop_requested()) return;
-                                    try {
-                                        if (impl->general_work.enqueue_inline([impl, req_ptr, meta, send, held, cancel,
-                                                                        work = std::move(work)] {
-                                            if (cancel.stop_requested() ||
-                                                impl->internal_stop.load(std::memory_order_acquire)) return;
-                                            auto out = impl->invoke_and_finish(*req_ptr, meta, false, [&] {
-                                                if (impl->cfg.lease_is_current && !impl->cfg.lease_is_current())
-                                                    throw PublicUnavailableError();
-                                                return work();
-                                            });
-                                            send(std::move(out));
-                                        })) return;
-                                    } catch (...) {}
-                                    send(impl->make_pipeline_error(*req_ptr, 503, "Server execution queue saturated."));
-                                }, std::move(post));
-                        } catch (...) {
-                            send(impl_->make_pipeline_error(*req_ptr, 500, "Internal server error."));
-                        }
-                        return;
-                    }
-
-                    // Deferred SingleFlight registration (cold article cache followers).
-                    try {
-                        auto held = std::make_shared<decltype(permit)>(std::move(permit));
-                        const auto meta = matched.meta;
-                        (*resp.deferred_registration)([this, req_ptr, meta, send, held, cancel](Response out, std::exception_ptr error) {
-                            if (cancel.stop_requested()) {
-                                if (out.sendfile_fd >= 0) sys::close_fd(out.sendfile_fd);
-                                return;
-                            }
-                            send(impl_->invoke_and_finish(*req_ptr, meta, false, [&] {
-                                if (error) std::rethrow_exception(error);
-                                return std::move(out);
-                            }));
-                        });
-                    } catch (...) {
-                        send(impl_->make_pipeline_error(*req_ptr, 500, "Internal server error."));
-                    }
-                }, prune_on_cancel ? cancel : std::stop_token{});
+                bool already_admitted, const std::shared_ptr<Request>& req_ptr, Router::MatchResult matched,
+                const std::stop_token& cancel) {
+                return impl_->enqueue_request(lane, req_ptr, matched, already_admitted, cancel,
+                    [&wctx, cfd, cid, h2_stream_id, ka](std::shared_ptr<Request> request, Response&& out) {
+                        wctx.completed.emplace(cfd, cid, h2_stream_id, ka, std::move(request), std::move(out));
+                        wctx.poller.wake();
+                    });
             };
 
             auto offload_to_work_pool = [&](ConnState& cs, Request& req, Router::MatchResult matched, std::int64_t now_ns, bool already_admitted, WorkerLane lane) -> bool {
@@ -4301,7 +3818,8 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 // Lazy EPOLLIN disarm: keep want_read armed for non-pipelined H1 requests (saving 2 epoll_ctl/kevent
                 // syscalls per WorkPool request!). Only disarm if ev_readable actually fires during in_flight_async.
                 if (cs.want_write) {
-                    set_interest(cs, true, false);
+                    // An offloaded request may have arrived with a TLS control record.
+                    set_interest(cs, true, cs.tls && cs.tls_tx_sent < cs.tls_tx_buf.size());
                 }
                 req.on_reactor_thread = false;
                 if (cs.bulk_export_in_flight) {
@@ -4311,7 +3829,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 auto req_ptr = acquire_work_req(req);
                 bool queued = enqueue_worker_execution(
                     lane, cs.fd, cs.conn_id, 0, cs.keep_alive, already_admitted,
-                    req_ptr, std::move(matched), cancel, cs.bulk_export_in_flight);
+                    req_ptr, std::move(matched), cancel);
                 if (!queued) {
                     cs.deferred_stop.reset();
                     cs.in_flight_async = false;
@@ -4353,7 +3871,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 auto req_ptr = acquire_work_req(req);
                 if (enqueue_worker_execution(
                         lane, cs.fd, cs.conn_id, stream_id, true, already_admitted,
-                        req_ptr, std::move(matched), cancel, lane == WorkerLane::BulkExport)) {
+                        req_ptr, std::move(matched), cancel)) {
                     return std::nullopt;
                 }
                 h2.in_flight_cancels.erase(stream_id);
@@ -4364,41 +3882,16 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 return err;
             };
 
-            auto submit_h2_file_read = [&](const ConnState& cs, std::uint32_t stream_id,
-                                           const std::shared_ptr<const sys::FileFd>& file,
-                                           std::uint64_t offset, std::size_t length)
-                -> std::shared_ptr<http2::Connection::FileRead> {
-                auto read = std::make_shared<Impl::H2FileRead>(impl_->h2_file_slots);
-                if (!read->admit(length)) return {};
-                length = read->length;
-                auto cancel = read->cancel.get_token();
-                if (!impl_->h2_file_work.enqueue_inline(
-                        [worker_ctxs, wi, fd = cs.fd, conn_id = cs.conn_id, stream_id, read, file, offset, length, cancel] {
-                            try {
-                                read->bytes = std::make_unique_for_overwrite<std::uint8_t[]>(length);
-                                if (cancel.stop_requested()) return;
-                                read->received = file->pread_exact({read->bytes.get(), length}, offset);
-                            } catch (...) {
-                                read->received = 0;
-                            }
-                            if (cancel.stop_requested()) return;
-                            auto& dst = *(*worker_ctxs)[wi];
-                            dst.completed_h2_file_reads.push({fd, conn_id, stream_id, read});
-                            dst.poller.wake();
-                        }, cancel)) return {};
-                return read;
-                };
-
             auto drive_h2 = [&](ConnState& cs, bool readable, bool writable, std::int64_t now_ns) -> bool {
                 auto& h2 = *cs.h2;
                 const int fd = cs.fd;
                 const auto sink = [&](auto header, auto payload, const http2::Connection::Owner& owner) {
                     return h2.output.push(header, payload, owner);
                 };
-                const auto read_file = [&cs, &submit_h2_file_read](
+                const auto read_file = [&cs, &submit_tcp_file_read](
                     std::uint32_t stream_id, const std::shared_ptr<const sys::FileFd>& file,
                     std::uint64_t offset, std::size_t length) {
-                    return submit_h2_file_read(cs, stream_id, file, offset, length);
+                    return submit_tcp_file_read(cs, stream_id, file, offset, length);
                 };
                 const auto dispatch = [&](std::uint32_t stream_id, Request& request) -> std::optional<Response> {
                     impl_->server_stats.add(ServerStat::H2Streams);
@@ -4431,13 +3924,17 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     return offload_h2_stream(cs, stream_id, request, std::move(matched), now_ns, false, WorkerLane::General);
                 };
 
+                unsigned bursts_left = TlsBurstsPerTurn;
                 auto flush_output = [&]() -> http2::WriteResult {
-                    return flush_h2_output(cs, now_ns);
+                    return flush_h2_output(cs, now_ns, &bursts_left);
                 };
 
                 // 1. Drain pending socket output if already writable
-                if (writable && (!h2.output.empty() || (cs.tls && cs.tls_tx_sent < cs.tls_tx_buf.size()))) {
-                    if (flush_output() == http2::WriteResult::Failed) return false;
+                bool write_blocked = cs.tls && cs.tls_tx_sent < cs.tls_tx_buf.size();
+                if (writable && (!h2.output.empty() || write_blocked)) {
+                    const auto wr = flush_output();
+                    if (wr == http2::WriteResult::Failed) return false;
+                    write_blocked = wr == http2::WriteResult::Blocked;
                 }
 
                 // 2. Receive incoming bytes directly into bounded per-connection buffer (adaptive recv quantum)
@@ -4475,13 +3972,12 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 };
                 if (cs.tls) {
                     drain_tls_into_h2();
-                    for (unsigned rpass = 0; rpass < 4 && readable && !h2.closing && !h2.read_eof &&
-                                             !cs.tls_peer_eof && h2.output.can_accept() &&
-                                             (cs.in_buf.size() - cs.in_consumed) < H2ConnState::InputCap &&
-                                             (h2.input_end - h2.consumed) < H2ConnState::InputCap; ++rpass) {
-                        const int rc = pump_tls_rx_h2(cs, now_ns);
-                        if (rc < 0) return false;
-                        if (rc == 0) break;
+                    // Level-triggered readiness will re-arm a busy socket. Read at most one
+                    // four-record burst per turn, without probing EAGAIN after a short read.
+                    if (readable && !h2.closing && !h2.read_eof && !cs.tls_peer_eof &&
+                        h2.output.can_accept() && cs.in_buf.empty() &&
+                        h2.input_end - h2.consumed < H2ConnState::InputCap) {
+                        if (pump_tls_rx_h2(cs, now_ns) < 0) return false;
                     }
                     drain_tls_into_h2();
                 } else {
@@ -4519,9 +4015,8 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 // 3. Bounded interleaved completion -> parse -> pump -> immediate flush loop.
                 //    Immediate writev eliminates extra kevent/epoll round-trips on nonblocking sockets,
                 //    while the round bound prevents any single large loopback transfer from starving peers.
-                bool write_blocked = false;
                 bool more_buffered_work = false;
-                for (unsigned round = 0; round < 16 && !write_blocked; ++round) {
+                for (unsigned round = 0; round < 16; ++round) {
                     bool progressed = false;
 
                     // 3a. Apply ready async worker completions
@@ -4568,7 +4063,6 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             h2.in_flight_cancels.cancel_and_erase(frame.stream_id);
                             for (auto pit = h2.pending_completions.begin(); pit != h2.pending_completions.end();) {
                                 if (pit->stream_id == frame.stream_id) {
-                                    if (pit->response.sendfile_fd >= 0) sys::close_fd(pit->response.sendfile_fd);
                                     pit = h2.pending_completions.erase(pit);
                                 } else {
                                     ++pit;
@@ -4584,6 +4078,10 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         tls_drained = drain_tls_into_h2();
                     }
 
+                    // Accept control frames (especially RST_STREAM) even when
+                    // the earlier send stalled. Defer further DATA and writes.
+                    if (write_blocked) break;
+
                     // 3c. Pump flow-controlled DATA frames (memory & file-backed) with adaptive frame sizing
                     while (!h2.closing) {
                         const auto frame_cap = h2.connection.recommended_data_frame_cap();
@@ -4596,7 +4094,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     }
 
                     // 3d. Immediate nonblocking gather write
-                    if (!h2.output.empty()) {
+                    if (!h2.output.empty() || (cs.tls && cs.tls_tx_sent < cs.tls_tx_buf.size())) {
                         const auto wr = flush_output();
                         if (wr == http2::WriteResult::Failed) return false;
                         if (wr == http2::WriteResult::Blocked) write_blocked = true;
@@ -4633,7 +4131,8 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 const bool tx_pending = !h2.output.empty() || (cs.tls && cs.tls_tx_sent < cs.tls_tx_buf.size());
                 if (h2.closing && !tx_pending) return false;
 
-                const bool want_r = !h2.closing && !h2.read_eof && h2.output.can_accept();
+                const bool want_r = !h2.closing && !h2.read_eof && h2.output.can_accept() &&
+                    (!cs.tls || (cs.in_buf.empty() && h2.input_end - h2.consumed < H2ConnState::InputCap));
                 const bool want_w = tx_pending || (!h2.closing && more_buffered_work);
                 set_interest(cs, want_r, want_w);
                 return true;
@@ -4802,7 +4301,6 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 set_interest(cs, true, false);
             };
 
-            wctx.poller.enable_wait_elision();
             if (wctx.own_listener_fd >= 0) {
                 wctx.poller.add_or_modify(wctx.own_listener_fd, kListenerEventTag, true, false);
             }
@@ -4822,13 +4320,11 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     wctx.completed.try_drain([&](CompletedResp& item) {
                         ConnState* cs = conns.find(item.fd);
                         if (!cs || cs->conn_id != item.conn_id) {
-                            if (item.resp.sendfile_fd >= 0) sys::close_fd(item.resp.sendfile_fd);
                             recycle_work_req(item.req_ptr);
                             return;
                         }
                         if (item.h2_stream_id != 0) {
                             if (cs->protocol != ConnProtocol::Http2 || !cs->h2 || cs->h2->closing) {
-                                if (item.resp.sendfile_fd >= 0) sys::close_fd(item.resp.sendfile_fd);
                                 recycle_work_req(item.req_ptr);
                                 return;
                             }
@@ -4883,13 +4379,21 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     });
                 }
 
-                if (wctx.completed_h2_file_reads.has_ready()) {
-                    // Apply a batch before driving any connection, so pumping cannot extend this drain.
-                    std::array<ConnState*, Impl::H2FileReadCap> ready;
+                if (wctx.completed_file_reads.has_ready()) {
+                    // Each ready connection holds at least one charged slot through this drain.
+                    std::array<ConnState*, Impl::FileReadCap> ready;
                     std::size_t count = 0;
-                    wctx.completed_h2_file_reads.try_drain([&](CompletedH2FileRead& item) {
+                    wctx.completed_file_reads.try_drain([&](CompletedTcpFileRead& item) {
                         ConnState* cs = conns.find(item.fd);
-                        if (!cs || cs->conn_id != item.conn_id || !cs->h2 || cs->h2->closing) return;
+                        if (!cs || cs->conn_id != item.conn_id) return;
+                        if (item.stream_id == 0) {
+                            if (cs->tls_file && cs->tls_file->read == item.read && !cs->tls_file->ready) {
+                                cs->tls_file->ready = true;
+                                ready[count++] = cs;
+                            }
+                            return;
+                        }
+                        if (!cs->h2 || cs->h2->closing) return;
                         auto& h2 = *cs->h2;
                         if (h2.connection.complete_file_read(item.stream_id, item.read) && !h2.file_read_ready_for_drive) {
                             h2.file_read_ready_for_drive = true;
@@ -4897,10 +4401,14 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         }
                     });
                     for (auto* cs : std::span(ready).first(count)) {
-                        cs->h2->file_read_ready_for_drive = false;
                         const auto fd = cs->fd;
                         try {
-                            if (!drive_h2(*cs, false, false, now_ns)) close_conn(fd);
+                            if (cs->h2) {
+                                cs->h2->file_read_ready_for_drive = false;
+                                if (!drive_h2(*cs, false, false, now_ns)) close_conn(fd);
+                            } else if (!try_flush_http(*cs, now_ns) || !process_http_requests(*cs, now_ns)) {
+                                close_conn(fd);
+                            }
                         } catch (...) {
                             close_conn(fd);
                         }
@@ -4927,7 +4435,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         continue;
                     }
                     cs->sendfile_next_ns = 0;
-                    if (!try_flush_http(*cs, now_ns)) {
+                    if (!try_flush_http(*cs, now_ns) || !process_http_requests(*cs, now_ns)) {
                         close_conn(pe.fd);
                     }
                 }
@@ -4966,18 +4474,20 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         if (cs->is_websocket) continue;
                         if (cs->protocol == ConnProtocol::Http2 && cs->h2) {
                             auto& h2 = *cs->h2;
-                            if ((!h2.output.empty() || h2.connection.has_stalled_response(now_ns)) &&
+                            const bool tx_pending = !h2.output.empty() || cs->tls_tx_sent < cs->tls_tx_buf.size();
+                            if ((tx_pending || h2.connection.has_stalled_response(now_ns)) &&
                                 idle_for >= write_stall_ns) {
                                 evict_fds.push_back(cs->fd);
                             } else if (h2.connection.has_receiving_stream() && idle_for >= write_stall_ns) {
                                 evict_fds.push_back(cs->fd);
-                            } else if (!h2.connection.active() && h2.output.empty() && h2.pending_completions.empty() &&
+                            } else if (!h2.connection.active() && !tx_pending && h2.pending_completions.empty() &&
                                        idle_for >= effective_idle_ka_ns) {
                                 graceful_h2_fds.push_back(cs->fd);
                             }
                             continue;
                         }
-                        if (cs->has_active_resp && cs->sendfile_next_ns == 0 && idle_for >= write_stall_ns) {
+                        if ((cs->has_active_resp || cs->tls_tx_sent < cs->tls_tx_buf.size()) &&
+                            cs->sendfile_next_ns == 0 && idle_for >= write_stall_ns) {
                             evict_fds.push_back(cs->fd);
                         } else if (!cs->has_active_resp && !cs->in_flight_async && cs->header_start_ns == 0 &&
                                    idle_for >= effective_idle_ka_ns) {
@@ -5045,13 +4555,13 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     poll_wait_ns = std::clamp<std::int64_t>(rem_ns, 50'000LL, poll_wait_ns);
                 }
 
-                // Dekker wait-elision check: avoids kernel wake syscalls while reactor is awake!
+                // Queue-aware wakeup check: avoids kernel wake syscalls while reactor is awake!
                 wctx.poller.enter_wait_check();
                 if (impl_->internal_stop.load(std::memory_order_acquire) ||
                     wctx.incoming_clients.has_ready() ||
                     wctx.completed.has_ready() ||
                     wctx.ws_flush_wakes.has_ready() ||
-                    wctx.completed_h2_file_reads.has_ready()) {
+                    wctx.completed_file_reads.has_ready()) {
                     wctx.poller.cancel_wait();
                     now_ns = monotonic_ns();
                     continue;
@@ -5062,7 +4572,9 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
 
                 for (std::size_t ei = 0; ei < nev; ++ei) {
                     if (evs[ei].user_data == kListenerEventTag && wctx.own_listener_fd >= 0) {
-                        while (auto client = sys::accept_nonblocking(wctx.own_listener_fd)) {
+                        for (std::size_t i = 0; i < kMaxAcceptBatch; ++i) {
+                            auto client = sys::accept_nonblocking(wctx.own_listener_fd);
+                            if (!client) break;
                             adopt_client(std::move(*client), now_ns);
                         }
                         continue;
@@ -5080,11 +4592,16 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     bool ev_readable = evs[ei].readable;
                     bool ev_writable = evs[ei].writable;
                     if (cs.tls) {
-                        if (ev_writable && cs.tls_tx_sent < cs.tls_tx_buf.size()) {
-                            if (flush_tls_tx(cs, now_ns) < 0) {
+                        // Active protocol writers own their pending suffix. Only handshake
+                        // and idle control traffic need a separate writable callback.
+                        if (ev_writable && cs.tls_tx_sent < cs.tls_tx_buf.size() && !cs.has_active_resp &&
+                            !cs.is_websocket && !(cs.protocol == ConnProtocol::Http2 && cs.h2)) {
+                            const int fl = flush_tls_tx(cs, now_ns);
+                            if (fl < 0) {
                                 close_conn(cfd);
                                 continue;
                             }
+                            if (fl == 1) set_interest(cs, cs.want_read, false);
                         }
                         if (!cs.tls->is_complete()) {
                             if (ev_readable) {
@@ -5512,13 +5029,8 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
             if (wctx.own_listener_fd >= 0) {
                 wctx.poller.remove(wctx.own_listener_fd);
             }
-            wctx.incoming_clients.drain([](sys::AcceptedClient& ac) {
-                if (ac.fd >= 0) sys::close_fd(ac.fd);
-            });
-            wctx.completed.drain([](CompletedResp& item) {
-                if (item.resp.sendfile_fd >= 0) sys::close_fd(item.resp.sendfile_fd);
-            });
-            wctx.completed_h2_file_reads.drain([](CompletedH2FileRead&) {});
+            wctx.completed.drain([](CompletedResp&) {});
+            wctx.completed_file_reads.drain([](CompletedTcpFileRead&) {});
             wctx.ws_flush_wakes.drain([](std::pair<int, std::uint64_t>&) {});
         });
     }
@@ -5540,7 +5052,9 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 std::size_t n = accept_poller->wait(evs, 200);
                 if (n == 0) continue;
                 std::uint64_t wake_mask = 0;
-                while (auto client = sys::accept_nonblocking(impl_->listener_fd)) {
+                for (std::size_t i = 0; i < kMaxAcceptBatch; ++i) {
+                    auto client = sys::accept_nonblocking(impl_->listener_fd);
+                    if (!client) break;
                     const std::size_t idx = rr % io_threads;
                     ++rr;
                     auto& target = *(*worker_ctxs)[idx];
@@ -5574,7 +5088,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
             std::shared_ptr<http3::ServerConnection::FileRead> read;
         };
         struct alignas(kCacheLine) H3ReactorCtx {
-            sys::EventPoller poller;
+            sys::EventPoller poller{sys::EventPoller::WakeMode::RecheckQueues};
             LockFreeMpscQueue<CompletedH3Resp> completed;
             LockFreeMpscQueue<CompletedH3FileRead> completed_file_reads;
         };
@@ -5589,7 +5103,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
             ShardedServerStats::DedicatedScope h3_stat_scope(
                 &impl_->server_stats, ShardedServerStats::kMaxDedicated - 1);
             constexpr std::size_t kMaxQuicConnections = 4096;
-            constexpr std::size_t kLocalCidLen = 8;
+            constexpr auto kLocalCidLen = quic::ServerConnectionIdLen;
             constexpr std::size_t kBatch = 64;
             constexpr unsigned kRxBatchRounds = 4;
 #if defined(__APPLE__)
@@ -5599,10 +5113,21 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
 #endif
 
             static constexpr std::size_t kNoIdx = std::numeric_limits<std::size_t>::max();
+            struct PendingPath {
+                sys::UdpEndpoint endpoint{};
+                quic::QuicConnection::PathToken challenge{};
+                std::int64_t expires_ns = 0;
+                std::uint64_t number = 0;
+                std::vector<std::uint8_t> first_packet;
+            };
             struct H3PeerState {
                 quic::ConnectionId local_scid{};
                 quic::ConnectionId orig_dcid{};
                 sys::UdpEndpoint peer_ep{};
+                std::unique_ptr<PendingPath> path;
+                std::optional<std::uint64_t> last_probe_pn;
+                std::int64_t next_probe_ns = 0;
+                bool rx_dirty = false;
                 std::string remote_ip;
                 bool is_loopback = false;
                 ConnGcraLease gcra_lease{};
@@ -5631,6 +5156,16 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
             };
 
             FlatCidMap<H3PeerState*> by_cid{128};
+            const auto register_spare_cid = [&](H3PeerState& peer) {
+                quic::ConnectionId spare{};
+                spare.len = kLocalCidLen;
+                for (int tries = 0; tries < 8; ++tries) {
+                    drbg::fill_random(std::span(spare.bytes).first(kLocalCidLen));
+                    if (!by_cid.emplace(spare, &peer)) continue;
+                    if (!peer.conn.quic().offer_registered_cid(spare)) by_cid.erase(spare);
+                    break;
+                }
+            };
             std::vector<std::unique_ptr<H3PeerState>> peers;
             std::vector<H3PeerState*> responding_peers;
             std::vector<H3PeerState*> timer_heap;
@@ -5640,7 +5175,6 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
             timer_heap.reserve(64);
             due_peers.reserve(64);
 
-            h3_ctx->poller.enable_wait_elision();
             h3_ctx->poller.add_or_modify(impl_->udp_fd, 1, true, false);
             std::array<sys::EventPoller::Event, 8> evs{};
 
@@ -5788,24 +5322,11 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     const std::shared_ptr<const sys::FileFd>& file,
                     std::uint64_t offset,
                     std::size_t length) -> std::shared_ptr<http3::ServerConnection::FileRead> {
-                    auto read = std::make_shared<Impl::H3FileRead>(impl_->h2_file_slots);
-                    if (!read->admit(length)) return {};
-                    length = read->length;
-                    auto cancel = read->cancel.get_token();
-                    if (!impl_->h2_file_work.enqueue_inline(
-                            [h3_ctx, cid, stream_id, read, file, offset, length, cancel] {
-                                try {
-                                    read->bytes = std::make_unique_for_overwrite<std::uint8_t[]>(length);
-                                    if (cancel.stop_requested()) return;
-                                    read->received = file->pread_exact({read->bytes.get(), length}, offset);
-                                } catch (...) {
-                                    read->received = 0;
-                                }
-                                if (cancel.stop_requested()) return;
-                                h3_ctx->completed_file_reads.push({cid, stream_id, read});
-                                h3_ctx->poller.wake();
-                            }, cancel)) return {};
-                    return read;
+                    return impl_->submit_file_read(file, offset, length,
+                        [h3_ctx, cid, stream_id](std::shared_ptr<FileRead> read) {
+                            h3_ctx->completed_file_reads.push({cid, stream_id, std::move(read)});
+                            h3_ctx->poller.wake();
+                        });
                 };
             };
 
@@ -5863,99 +5384,11 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     req_ptr->bulk_export_send_used = &impl_->bulk_send_budget->outstanding;
                 }
 
-                auto& pool = lane == WorkerLane::ColdArticle ? impl_->cold_work
-                    : lane == WorkerLane::BulkExport ? impl_->bulk_export_work : impl_->general_work;
-
-                const bool ok = pool.enqueue_inline([this, h3_ctx, cid, stream_id, already_admitted, req_ptr,
-                                              matched = std::move(matched), cancel, lane]() {
-                    if (cancel.stop_requested()) return;
-                    auto send = [h3_ctx, cid, stream_id, req_ptr, cancel](Response resp) {
-                        if (cancel.stop_requested()) {
-                            if (resp.sendfile_fd >= 0) sys::close_fd(resp.sendfile_fd);
-                            return;
-                        }
-                        resp.materialize_lifetime_guard();
-                        h3_ctx->completed.emplace(cid, stream_id, req_ptr, std::move(resp));
-                        h3_ctx->poller.wake();
-                    };
-
-                    std::optional<ImmediateConcurrencyLimiter::Permit> permit;
-                    req_ptr->allow_deferred_response = true;
-                    Response resp = impl_->dispatch_internal(*req_ptr, &matched, false, already_admitted, &permit);
-                    if (!resp.is_deferred()) {
-                        if (cancel.stop_requested()) {
-                            if (resp.sendfile_fd >= 0) sys::close_fd(resp.sendfile_fd);
-                            return;
-                        }
-                        if (lane == WorkerLane::BulkExport && req_ptr->method != Method::Head &&
-                            !impl_->hold_bulk_send_budget(resp)) {
-                            resp = impl_->make_pipeline_error(*req_ptr, 503, "Bulk export sending capacity busy.");
-                        }
-                        send(std::move(resp));
-                        return;
-                    }
-
-                    if (resp.deferred_work) {
-                        try {
-                            struct HeldAdmission {
-                                std::shared_ptr<Impl> impl;
-                                std::optional<ImmediateConcurrencyLimiter::Permit> permit;
-                            };
-                            auto held = std::make_shared<HeldAdmission>(impl_, std::move(permit));
-                            auto* impl = held->impl.get();
-                            const auto meta = matched.meta;
-                            auto post = [impl, held, cancel](std::function<void()> work) -> bool {
-                                auto rg = impl->resume_gate.try_enter();
-                                if (!rg || cancel.stop_requested()) return false;
-                                try {
-                                    return impl->general_work.enqueue_inline([impl, held, cancel, work = std::move(work)] {
-                                        if (!cancel.stop_requested() &&
-                                            !impl->internal_stop.load(std::memory_order_acquire)) work();
-                                    });
-                                } catch (...) { return false; }
-                            };
-                            (*resp.deferred_work)(*req_ptr, cancel,
-                                [impl, req_ptr, meta, send, held, cancel](Response::DeferredWork work) {
-                                    auto rg = impl->resume_gate.try_enter();
-                                    if (!rg || cancel.stop_requested()) return;
-                                    try {
-                                        if (impl->general_work.enqueue_inline([impl, req_ptr, meta, send, held, cancel,
-                                                                        work = std::move(work)] {
-                                            if (cancel.stop_requested() ||
-                                                impl->internal_stop.load(std::memory_order_acquire)) return;
-                                            auto out = impl->invoke_and_finish(*req_ptr, meta, false, [&] {
-                                                if (impl->cfg.lease_is_current && !impl->cfg.lease_is_current())
-                                                    throw PublicUnavailableError();
-                                                return work();
-                                            });
-                                            send(std::move(out));
-                                        })) return;
-                                    } catch (...) {}
-                                    send(impl->make_pipeline_error(*req_ptr, 503, "Server execution queue saturated."));
-                                }, std::move(post));
-                        } catch (...) {
-                            send(impl_->make_pipeline_error(*req_ptr, 500, "Internal server error."));
-                        }
-                        return;
-                    }
-
-                    try {
-                        auto held = std::make_shared<decltype(permit)>(std::move(permit));
-                        const auto meta = matched.meta;
-                        (*resp.deferred_registration)([this, req_ptr, meta, send, held, cancel](Response out, std::exception_ptr error) {
-                            if (cancel.stop_requested()) {
-                                if (out.sendfile_fd >= 0) sys::close_fd(out.sendfile_fd);
-                                return;
-                            }
-                            send(impl_->invoke_and_finish(*req_ptr, meta, false, [&] {
-                                if (error) std::rethrow_exception(error);
-                                return std::move(out);
-                            }));
-                        });
-                    } catch (...) {
-                        send(impl_->make_pipeline_error(*req_ptr, 500, "Internal server error."));
-                    }
-                }, is_bulk ? cancel : std::stop_token{});
+                const bool ok = impl_->enqueue_request(lane, req_ptr, matched, already_admitted, cancel,
+                    [ctx = h3_ctx.get(), cid, stream_id](std::shared_ptr<Request> request, Response&& out) {
+                        ctx->completed.emplace(cid, stream_id, std::move(request), std::move(out));
+                        ctx->poller.wake();
+                    });
 
                 if (!ok) {
                     peer.in_flight_cancels.erase(stream_id);
@@ -6003,6 +5436,55 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 };
             };
 
+            // Validate a changed source without moving the established path's response
+            // traffic or exposing the previous address's policy context to a new request.
+            auto validate_path = [&](H3PeerState& peer, const sys::UdpEndpoint& from,
+                                     std::span<const std::uint8_t> dg, std::int64_t now_ns) {
+                auto& conn = peer.conn.quic();
+                auto& pending = peer.path;
+                if (pending && (now_ns >= pending->expires_ns || !conn.newer_path_packet(pending->number))) {
+                    pending.reset();
+                }
+                const bool same = pending && pending->endpoint == from;
+                const auto packet = conn.inspect_path(dg, same ? &pending->challenge : nullptr);
+                if (!packet) return false;
+                if (same && packet->confirmed && packet->number > pending->number) {
+                    peer.peer_ep = from;
+                    peer.remote_ip = from.to_ip_string();
+                    peer.is_loopback = from.is_loopback;
+                    peer.gcra_lease = ConnGcraLease{};
+                    peer.gcra_lease.ip_hash = static_cast<std::uint64_t>(TransparentStrHash{}(peer.remote_ip));
+                    return true;
+                }
+                if (now_ns < peer.next_probe_ns || (peer.last_probe_pn && packet->number <= *peer.last_probe_pn) ||
+                    (!packet->non_probing && !packet->challenge)) return false;
+
+                // One bounded deferred datagram per connection. Loss is recovered by
+                // the client's normal retransmission with a fresh packet number.
+                // Retries on this candidate reuse the token and the original deadline.
+                // Otherwise a busy path with RTT > 25 ms can invalidate every response.
+                if (packet->non_probing && !same) {
+                    if (!pending) pending = std::make_unique<PendingPath>();
+                    pending->endpoint = from;
+                    pending->number = packet->number;
+                    pending->expires_ns = now_ns + 3'000'000'000LL;
+                    pending->first_packet.assign(dg.begin(), dg.end());
+                    drbg::fill_random(pending->challenge);
+                }
+                if (tx_queued >= kBatch) flush_tx_batch();
+                const auto n = conn.build_path_probe(tx_storage[tx_queued], now_ns,
+                    packet->non_probing ? &pending->challenge : nullptr,
+                    packet->challenge ? &*packet->challenge : nullptr, dg.size());
+                if (n) {
+                    peer.last_probe_pn = packet->number;
+                    peer.next_probe_ns = now_ns + 25'000'000LL;
+                    tx_batch[tx_queued] = sys::UdpTxDatagram{tx_storage[tx_queued].data(), n, from};
+                    ++tx_queued;
+                    schedule_peer_timer(&peer);
+                }
+                return false;
+            };
+
             auto erase_peer = [&](H3PeerState* peer) {
                 if (!peer || !peer->alive) return;
                 peer->alive = false;
@@ -6010,6 +5492,8 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 sync_responding_membership(*peer);
                 peer->in_flight_cancels.cancel_all();
                 by_cid.erase(peer->local_scid);
+                const auto& spare = peer->conn.quic().spare_cid();
+                if (!spare.empty()) by_cid.erase(spare);
                 if (auto* found = by_cid.find(peer->orig_dcid); found && *found == peer) {
                     by_cid.erase(peer->orig_dcid);
                 }
@@ -6037,7 +5521,6 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     h3_ctx->completed.try_drain([&](CompletedH3Resp& item) {
                         auto* found = by_cid.find(item.cid);
                         if (!found) {
-                            if (item.resp.sendfile_fd >= 0) sys::close_fd(item.resp.sendfile_fd);
                             recycle_h3_req(item.req_ptr);
                             return;
                         }
@@ -6075,10 +5558,10 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     std::array<H3PeerState*, kBatch> dirty_peers{};
                     std::size_t dirty_cnt = 0;
                     auto mark_dirty = [&](H3PeerState* p) noexcept {
-                        for (std::size_t di = 0; di < dirty_cnt; ++di) {
-                            if (dirty_peers[di] == p) return;
-                        }
-                        if (dirty_cnt < kBatch) dirty_peers[dirty_cnt++] = p;
+                        // Each datagram can touch at most one connection in this batch.
+                        if (p->rx_dirty) return;
+                        p->rx_dirty = true;
+                        dirty_peers[dirty_cnt++] = p;
                     };
                     for (std::size_t i = 0; i < cnt; ++i) {
                         const auto dg = std::span<std::uint8_t>(rx_ptrs[i], rx_meta[i].size);
@@ -6092,19 +5575,22 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             H3PeerState* peer = *found;
                             const bool address_changed = peer->peer_ep != from_ep;
                             // The handshake's amplification budget and validation belong to the initial endpoint.
-                            if (address_changed && !peer->conn.is_established()) continue;
+                            const bool was_established = peer->conn.is_established();
+                            if (address_changed &&
+                                (!was_established || !validate_path(*peer, from_ep, dg, now_ns))) continue;
 
                             const auto dispatch = make_dispatch(*peer, now_ns);
                             const auto on_reset = make_on_reset(*peer);
                             const auto read_file = make_file_reader(*peer);
-                            if (peer->conn.on_datagram_inplace(dg, now_ns, dispatch, on_reset, read_file)) {
-                                if (address_changed) {
-                                    peer->peer_ep = from_ep;
-                                    peer->remote_ip = from_ep.to_ip_string();
-                                    peer->is_loopback = from_ep.is_loopback;
-                                    peer->gcra_lease = ConnGcraLease{};
-                                    peer->gcra_lease.ip_hash = static_cast<std::uint64_t>(TransparentStrHash{}(peer->remote_ip));
-                                }
+                            if (address_changed) [[unlikely]] {
+                                auto pending = std::move(peer->path);
+                                mark_dirty(peer);
+                                if (!peer->conn.on_datagram_inplace(
+                                        pending->first_packet, now_ns, dispatch, on_reset, read_file)) continue;
+                            }
+                            const bool ok = peer->conn.on_datagram_inplace(dg, now_ns, dispatch, on_reset, read_file);
+                            if (!ok || peer->conn.quic().accepted_datagram()) {
+                                if (!was_established && peer->conn.is_established()) register_spare_cid(*peer);
                                 mark_dirty(peer);
                             }
                             continue;
@@ -6121,7 +5607,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             continue;
                         }
 
-                        if (hdr.type == quic::PacketType::Initial &&
+                        if (hdr.type == quic::PacketType::Initial && hdr.dcid.len >= 8 &&
                             dg.size() >= quic::MinInitialDatagramBytes &&
                             peers.size() < kMaxQuicConnections) {
                             quic::ConnectionId lscid{};
@@ -6150,7 +5636,8 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             const auto dispatch = make_dispatch(*peer, now_ns);
                             const auto on_reset = make_on_reset(*peer);
                             const auto read_file = make_file_reader(*peer);
-                            if (peer->conn.on_datagram_inplace(dg, now_ns, dispatch, on_reset, read_file)) {
+                            if (peer->conn.on_datagram_inplace(dg, now_ns, dispatch, on_reset, read_file) &&
+                                peer->conn.quic().accepted_datagram()) {
                                 by_cid.emplace(lscid, peer);
                                 if (!(hdr.dcid == lscid) && !by_cid.contains(hdr.dcid)) {
                                     by_cid.emplace(hdr.dcid, peer);
@@ -6168,6 +5655,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         batch_round + 1 < kRxBatchRounds && (cnt == kBatch || !retried_short_receive);
                     for (std::size_t di = 0; di < dirty_cnt; ++di) {
                         H3PeerState* p = dirty_peers[di];
+                        p->rx_dirty = false;
                         flush_peer(*p, now_ns, false, can_receive_again ? &receive_again : nullptr);
                         if (p->conn.is_closed()) erase_peer(p);
                         else schedule_peer_timer(p);
@@ -6255,9 +5743,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
             timer_heap.clear();
             responding_peers.clear();
             by_cid.clear();
-            h3_ctx->completed.drain([](CompletedH3Resp& item) {
-                if (item.resp.sendfile_fd >= 0) sys::close_fd(item.resp.sendfile_fd);
-            });
+            h3_ctx->completed.drain([](CompletedH3Resp&) {});
             h3_ctx->completed_file_reads.drain([](CompletedH3FileRead&) {});
         });
     }

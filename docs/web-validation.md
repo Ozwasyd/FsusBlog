@@ -21,6 +21,7 @@ python3 tools/test.py web --skip-playwright
 What this verifies:
 - Strict TypeScript + Vue SFC checking via `vue-tsc --noEmit` (`typescript@6.0.2`).
 - Fail-closed presence of all 7 bundled `@ozwasyd/fsusui@2.0.1` native Wasm assets inside `vite.config.ts`.
+- The AEDS contract tests exercise frame boundaries, every header split, unaligned and incremental CRC updates, the 4 MiB payload limit, early stream cancellation, trailing and truncated data, and invalid UTF-8 inside V3 frames.
 - Production Rollup bundle output into `web/dist/` with manual chunks (`authoring-model`, `diagram-primitives`) and zero private `@fsusui/*` leaks.
 - Real Chromium rendering via `tests/web/run_web_e2e.py` + `tests/web/playwright.config.ts` + `tests/web/smoke.spec.ts` against an isolated PostgreSQL 18 + `fsusblog-server` serving `web/dist` across all four viewport/theme quadrants (`desktop-light`, `desktop-dark`, `mobile-light`, `mobile-dark`).
   The article checks cover a single ArticleDetail request started during lazy route loading and transferred to the view, cancellation when another route supersedes it, a readable body while the gallery waits or fails, gallery cancellation on navigation, explicit retry, and not-found handling.

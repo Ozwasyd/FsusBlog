@@ -1917,7 +1917,7 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
                                          owner = std::weak_ptr(snap_owner)]() noexcept {
                 return runtime.lease.is_current() && runtime.publications.is_current_media_owner(address, owner);
             };
-            resp.sendfile_fd = f->release();
+            resp.sendfile_fd = std::move(*f);
         }
         return resp;
     }, kFastMedia);
@@ -2157,7 +2157,7 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
             resp.set_header("Pragma", "no-cache");
             resp.set_header("Referrer-Policy", "no-referrer");
             if (req.method != Method::Head) {
-                resp.sendfile_fd = f->release();
+                resp.sendfile_fd = std::move(*f);
                 resp.sendfile_offset = 0;
                 resp.sendfile_length = len;
             }

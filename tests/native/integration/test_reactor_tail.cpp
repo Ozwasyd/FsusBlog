@@ -1289,7 +1289,7 @@ void test_adversarial_tail_latency_and_reactor_isolation() {
         r.lifetime_guard = std::shared_ptr<PacedFileTrace>(&trace, [](PacedFileTrace* done) noexcept {
             done->released_ns.store(monotonic_ns(), std::memory_order_release);
         });
-        r.sendfile_fd = f.release();
+        r.sendfile_fd = std::move(f);
         return r;
     }, {http::RatePolicy::None, false, false, false});
 

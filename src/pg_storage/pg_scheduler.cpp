@@ -34,7 +34,7 @@ struct PgQueryScheduler::Impl {
     };
 
     const std::size_t capacity;
-    sys::EventPoller poller;
+    sys::EventPoller poller{sys::EventPoller::WakeMode::RecheckQueues};
     // Top bit = closed flag; low 63 bits = exact count of reserved + active jobs (zero mutexes!).
     alignas(kCacheLine) std::atomic<std::uint64_t> state_{0};
     alignas(kCacheLine) std::array<std::atomic<std::uint64_t>, 2> free_mask_{};
@@ -57,7 +57,6 @@ struct PgQueryScheduler::Impl {
         free_mask_[1].store(m1, std::memory_order_relaxed);
         ready_mask_[0].store(0, std::memory_order_relaxed);
         ready_mask_[1].store(0, std::memory_order_relaxed);
-        poller.enable_wait_elision();
         worker = std::jthread([this](std::stop_token stop) { run(stop); });
     }
 

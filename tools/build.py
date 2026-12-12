@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+import hashlib
 import os
 import pathlib
 import platform
@@ -11,6 +12,18 @@ import re
 import shutil
 import subprocess
 import sys
+
+
+def compiler_signature(clang: str, flags: list[str], std_cppm: str, libcxx_dir: str) -> str:
+    """Key PCMs and native objects on Clang's effective target, including virtualized CPU features."""
+    # -### prints the resolved cc1 invocation (compiler version, triple, CPU, enabled and
+    # disabled features) without compiling. A fixed input and no output keep the key stable.
+    probe = subprocess.run(
+        [clang, *flags, '-###', '-fsyntax-only', '-x', 'c++', '/dev/null'],
+        capture_output=True, check=True,
+    )
+    digest = hashlib.sha256(probe.stderr).hexdigest()
+    return '\n'.join((' '.join(flags), clang, std_cppm, libcxx_dir, digest))
 
 
 def find_clang_and_std():
@@ -237,7 +250,7 @@ def main() -> int:
 
     # Detect flag changes so switching between LTO/no-LTO/PGO rebuilds cleanly without stale PCM/obj ABI mismatch
     flags_stamp = build_dir / 'flags.stamp'
-    flags_sig = ' '.join(cxxflags)
+    flags_sig = compiler_signature(clang, cxxflags, std_cppm, libcxx_dir)
     if flags_stamp.exists() and flags_stamp.read_text(encoding='utf-8') != flags_sig:
         for d in (pcm_dir, obj_dir, test_pcm_dir, test_obj_dir, bin_dir):
             shutil.rmtree(d, ignore_errors=True)

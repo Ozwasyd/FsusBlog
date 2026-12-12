@@ -21,21 +21,29 @@
 
 - **Native TCP PQ-TLS 1.3 Record Engine (`fsus.tls`)**:
   - Full client and server TLS 1.3 state machine over TCP records (`0x17` encrypted records, `0x16` handshake, `0x15` alert, `0x14` middlebox CCS compat) shared by `fsusblog-server` TCP HTTPS (`ALPN h2` / `http/1.1`, `WSS`) and `fsus.pg` PostgreSQL `SSLRequest` (`sslmode=verify-full`, hostname/SAN check, CA chain validation, RFC 5929 channel binding for `SCRAM-SHA-256-PLUS`).
+  - Client, HTTP/1.1 and HTTP/2 reads share a record parser. It copies only a split record, authenticates complete records from the input buffer and enforces the 16,385-byte TLSInnerPlaintext limit including padding. Key transitions must end on a record boundary. Once protection is active, only an authenticated alert can signal a clean shutdown.
+  - TCP endpoints send an authenticated KeyUpdate before exceeding 2^23 application records on a traffic key. A bounded burst reserves the entire update before writing anything. The receive side enforces the RFC 8446 §5.5 AES-GCM budget of 2^24.5 records per traffic key.
   - Automatic first-byte protocol sniffing on the TCP listener seamlessly handles plaintext (`h1`/`h2c` on loopback) or native TLS 1.3 (`ClientHello` byte `0x16`) when TLS certs are configured.
 - **Packet & Wire Codec (RFC 9000 / RFC 9001)**:
+  - Each AES-GCM packet key has a hard limit of 2^23 seals. At 2^22 the confirmed connection attempts a 1-RTT key update, retaining packet numbers and header protection. Subsequent local rotations wait for an ACK in the new phase and three PTOs. If rotation is unavailable the final invocation is reserved for connection closure.
+  - QUIC precomputes the next receive key. Only an authenticated newer packet can advance the phase. The previous receive key is limited to reordered packet numbers and erased after three PTOs at the latest. The failed authentication budget is 2^52 for the connection across all keys, including changed-path authentication.
   - Long Header (`Initial`, `Handshake`, `Version Negotiation`) and 1-RTT Short Header packet protection, packet number reconstruction, coalesced datagrams, and 1-RTT Key Phase rotation.
   - Local Connection ID length `kLocalCidLen = 8` bytes; `max_datagram_size = 1200` bytes.
+  - The UDP reactor reserves one additional random server CID in its routing table after handshake confirmation, before advertising sequence 1 in NEW_CONNECTION_ID. A retransmission uses the same CID and stateless reset token. Both IDs refer to one connection and its stream, rate and recovery state. Retired IDs cannot carry 1-RTT traffic. The reactor removes the aliases on teardown.
   - A stream emits one receive FIN notification when bytes through its final offset become contiguous. The read API reports end of stream after the receive buffer drains.
 - **Native PQ-TLS 1.3 over QUIC CRYPTO Frames (RFC 8446 / RFC 9001)**:
   - Cipher suites: `TLS_AES_256_GCM_SHA384` (preferred) and `TLS_AES_128_GCM_SHA256`.
   - Groups: `X25519MLKEM768` (`0x11EC`, preferred), pure `ML-KEM-768` (`0x0201`), plus classical `X25519` / `secp256r1` (rejected when `FSUSBLOG_TLS_PQ_ONLY=1`), with full **`HelloRetryRequest` (HRR)** support.
   - Enforces strict `h3` ALPN negotiation and QUIC Transport Parameters extension (`0x0039`).
-  - The server retires the Handshake packet number space when TLS confirms the handshake. Subsequent recovery uses the application space, including retransmission of `HANDSHAKE_DONE`.
+  - The server accepts 1-RTT application traffic only after verifying Client Finished and retires the Handshake packet number space on confirmation. A close before confirmation uses available encryption levels, with application details restricted to 1-RTT. Draining stops request delivery. Subsequent recovery uses the application space, including retransmission of `HANDSHAKE_DONE`.
 - **Loss Recovery, Congestion Control & Pacing (RFC 9002)**:
-  - Live `srtt` / `min_rtt` / `rttvar` estimator, packet-threshold and time-threshold loss detection, and PTO probe recovery.
+  - Live `srtt` / `min_rtt` / `rttvar` estimator, packet-threshold and time-threshold loss detection, and PTO probe recovery. Each packet space anchors PTO to its last ack-eliciting send. Unrelated peer traffic and pure ACKs cannot postpone recovery.
+  - Recovery stores in-flight packets in send order with a limit of 16,384 live packets per number space. Pure ACKs retain only the last send time and packet number for mixed RTT samples. A gap in packet numbers costs no additional slots. Retiring a handshake space releases its recovery storage.
+  - Loss and PTO recovery re-advertise current connection and stream limits. Obsolete stream credits and completed receivers are skipped. Small unidirectional stream budgets replenish before the peer exhausts its initial allowance.
   - NewReno congestion control (initial `cwnd = 14,720` bytes) with token-bucket pacing (`1.25 * cwnd / srtt`).
   - Strict **3x anti-amplification** ceiling prior to client address validation.
   - The UDP reactor pins an incomplete handshake to its initial source endpoint. A new authenticated Handshake packet validates the endpoint after successful transport processing.
+  - An established connection keeps its validated address during rebinding. Only a fresh, authenticated, non-probing 1-RTT packet can start a change. The reactor defers at most one datagram per peer and sends a control-only probe subject to the new endpoint's own 3x limit. Probes to the same candidate reuse the original token until its three-second deadline. A matching PATH_RESPONSE from that endpoint must arrive before either request dispatch or a remote IP and rate-limit context change. Ordinary traffic on the validated endpoint requires no probe.
   - Adaptive BDP receive-window auto-tuning: under `ServerPressureLevel::Normal`, doubles stream receive window from `256 KiB` up to `4 MiB` and connection window from `1 MiB` up to `8 MiB` when `>= 50%` of the window arrives within `max(2 * srtt, 10 ms)` (cooldown `max(srtt, 2 ms)`).
 
 ### 1.3 QPACK & HTTP/3 Framing (`fsus.http3.*`)
@@ -48,7 +56,7 @@
   - Unidirectional Control, QPACK Encoder, and QPACK Decoder streams; tolerates RFC 9114 GREASE frames and unidirectional stream types.
   - Concurrent bidirectional stream multiplexing (capped by `FSUSBLOG_H2_MAX_STREAMS`, default `64`), trailing `HEADERS`, early HTTP `413` body-cap rejection (`24 MiB`), burst+paced revocable `sendfile_fd` streaming (`OutboundDataFrameChunk = 64 KiB`, `StreamSendHighWater = 256 KiB`, `MaxStreamSendBuffer = 8 MiB`, `MaxBufferedResponseBytes = 8 MiB`), async `WorkPool` offload with `RESET_STREAM` cancellation, and graceful `GOAWAY`.
   - A complete small request can take ownership of the QUIC receive buffer when it drains the whole buffer at FIN, the buffer capacity is at most `MaxUdpDatagramBytes`, and the HTTP/3 parser has no allocation yet. The drain ends when QUIC reports FIN or returns a short read.
-  - Async file reads can group up to 256 KiB within the first MiB of an unpaced send, bounded by available send space and shared 64 KiB file I/O slots. DATA frames retain the 64 KiB limit and each frame checks revocation and pacing. A peer cancelling the response cancels its pending file read and releases the window.
+  - Async file reads can group up to 256 KiB within the first MiB of an unpaced send, bounded by available send space and the 64 KiB file I/O slots shared with HTTP/1.1 over TLS and HTTP/2. DATA frames retain the 64 KiB limit and each frame checks revocation and pacing. A peer cancelling the response cancels its pending file read and releases the window.
 
 ## 2. Dedicated UDP Reactor & Security Parity
 
@@ -58,6 +66,7 @@
   - Batched datagram ingress (`sys::udp_recv_batch`, `recvmmsg` on Linux, nonblocking loop on macOS) reading batches of `64 × 2048 B` datagrams (up to 4 batch rounds per reactor turn).
   - On macOS, a peer with an active response can yield after one full send batch during receive processing. The response sweep resumes the peer. After a short read, the reactor can take one extra receive round within the existing four-round cap.
   - Linux egress can send consecutive equal-size datagrams to one endpoint as a segmented `sendmmsg` entry. It preserves original packet boundaries and reports the accepted original prefix, with ordinary sends available for unaccepted datagrams when a group is rejected.
+  - A final STREAM frame can consume the entire remaining payload without an explicit LEN field (RFC 9000 §19.8). This avoids splitting off one or two bytes into a separate protected datagram. Later frames cannot follow that stream in the same packet.
   - QUIC stream queues append payloads of at least 64 KiB directly into spare capacity. Small appends and appends that grow storage use the usual resize and copy path.
   - Lock-free `LockFreeMpscQueue<CompletedH3Resp>` for worker-lane completions.
 - **Full Pipeline & Security Parity**:

@@ -389,6 +389,7 @@ void Sha256::reset() noexcept {
 }
 
 void Sha256::update(std::span<const std::uint8_t> data) noexcept {
+    if (data.empty()) return;
     total_bytes_ += data.size();
     std::size_t off = 0;
     if (buf_len_ > 0) {
@@ -445,6 +446,7 @@ void Sha512::reset() noexcept {
 }
 
 void Sha512::update(std::span<const std::uint8_t> data) noexcept {
+    if (data.empty()) return;
     std::uint64_t old = total_lo_;
     total_lo_ += data.size();
     if (total_lo_ < old) ++total_hi_;
@@ -505,6 +507,7 @@ void Sha384::reset() noexcept {
 }
 
 void Sha384::update(std::span<const std::uint8_t> data) noexcept {
+    if (data.empty()) return;
     std::uint64_t old = total_lo_;
     total_lo_ += data.size();
     if (total_lo_ < old) ++total_hi_;
@@ -2219,6 +2222,133 @@ struct AesGcmX86View {
         return y;
     }
 
+#if defined(__clang__) || defined(__GNUC__)
+    static inline bool vaes_available() noexcept {
+#if defined(__AVX2__) && defined(__VAES__) && defined(__VPCLMULQDQ__)
+        return true;
+#else
+        static const bool enabled = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("vaes") &&
+                                    __builtin_cpu_supports("vpclmulqdq");
+        return enabled;
+#endif
+    }
+
+    static inline bool wide_vaes_available() noexcept {
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512DQ__)
+        return true;
+#else
+        static const bool enabled = __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
+                                    __builtin_cpu_supports("avx512dq");
+        return enabled;
+#endif
+    }
+
+    // Four independent GF(2^128) accumulators avoid a horizontal reduction in
+    // every iteration. Lane j hashes blocks j, j+4, j+8, ... at stride H^4.
+    // Only the final fold weights the lanes by H^4, H^3, H^2, H respectively.
+    __attribute__((target("avx512f,avx512bw,avx512dq,vaes,vpclmulqdq")))
+    static inline __m128i xor_lanes(__m512i v) noexcept {
+        const auto halves = _mm256_xor_si256(_mm512_castsi512_si256(v), _mm512_extracti64x4_epi64(v, 1));
+        return _mm_xor_si128(_mm256_castsi256_si128(halves), _mm256_extracti128_si256(halves, 1));
+    }
+
+    __attribute__((target("avx512f,avx512bw,avx512dq,vaes,vpclmulqdq")))
+    static inline __m512i cross512(__m512i v) noexcept {
+        return _mm512_xor_si512(v, _mm512_shuffle_epi32(v, static_cast<_MM_PERM_ENUM>(0x4e)));
+    }
+
+    __attribute__((target("avx512f,avx512bw,avx512dq,vaes,vpclmulqdq")))
+    static inline __m512i reduce512(__m512i lo, __m512i hi, __m512i mid) noexcept {
+        const auto poly = _mm512_broadcast_i32x4(_mm_set_epi64x(static_cast<long long>(0xC200000000000000ULL), 1));
+        mid = _mm512_ternarylogic_epi32(mid, lo, hi, 0x96);
+        lo = _mm512_xor_si512(lo, _mm512_bslli_epi128(mid, 8));
+        hi = _mm512_xor_si512(hi, _mm512_bsrli_epi128(mid, 8));
+        const auto m = _mm512_xor_si512(_mm512_shuffle_epi32(lo, static_cast<_MM_PERM_ENUM>(0x4e)),
+                                        _mm512_clmulepi64_epi128(lo, poly, 0x10));
+        return _mm512_ternarylogic_epi32(hi, _mm512_clmulepi64_epi128(m, poly, 0x10),
+                                         _mm512_shuffle_epi32(m, static_cast<_MM_PERM_ENUM>(0x4e)), 0x96);
+    }
+
+    template <GcmMode Mode, int Rounds>
+    __attribute__((target("avx512f,avx512bw,avx512dq,vaes,vpclmulqdq")))
+    __m128i gctr_16way_vaes_stitched(
+        const std::uint8_t j0_bytes[16], std::span<const std::uint8_t> src,
+        std::uint8_t* dst, __m128i y) const noexcept {
+        const auto swap_ctr = _mm_set_epi8(12, 13, 14, 15, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0);
+        const auto swap = _mm512_broadcast_i32x4(swap_ctr);
+        const auto little = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(j0_bytes)), swap_ctr);
+        auto base = _mm512_add_epi32(_mm512_broadcast_i32x4(little),
+            _mm512_set_epi32(4,0,0,0, 3,0,0,0, 2,0,0,0, 1,0,0,0));
+        const auto step = _mm512_broadcast_i32x4(_mm_set_epi32(4, 0, 0, 0));
+
+        [[maybe_unused]] __m512i weights[4], cross[4];
+        [[maybe_unused]] auto first = _mm512_zextsi128_si512(y);
+        [[maybe_unused]] auto acc = _mm512_setzero_si512();
+        if constexpr (Mode != GcmMode::CtrOnly) {
+            // Derive the two extra powers per invocation, keeping the shared
+            // key schedule compact on all architectures and short messages.
+            weights[0] = _mm512_broadcast_i32x4(gmul_1(hp[7], hp[7], hp[15]));
+            weights[1] = _mm512_broadcast_i32x4(gmul_1(hp[3], hp[7], hp[15]));
+            weights[2] = _mm512_broadcast_i32x4(hp[7]);
+            weights[3] = _mm512_broadcast_i32x4(hp[3]);
+            for (int i = 0; i < 4; ++i) cross[i] = cross512(weights[i]);
+        }
+
+        const auto* keys = rk;
+        std::size_t off = 0;
+        for (; src.size() - off >= 256; off += 256) {
+            __m512i block[4];
+            const auto initial = _mm512_broadcast_i32x4(keys[0]);
+            for (int i = 0; i < 4; ++i) {
+                block[i] = _mm512_xor_si512(_mm512_shuffle_epi8(base, swap), initial);
+                base = _mm512_add_epi32(base, step);
+            }
+            #pragma clang loop unroll(full)
+            for (int round = 1; round < Rounds; ++round) {
+                const auto key = _mm512_broadcast_i32x4(keys[round]);
+                for (auto& b : block) b = _mm512_aesenc_epi128(b, key);
+            }
+            const auto last = _mm512_broadcast_i32x4(keys[Rounds]);
+            for (int i = 0; i < 4; ++i) {
+                const auto in = _mm512_loadu_si512(src.data() + off + 64 * i);
+                const auto out = _mm512_xor_si512(in, _mm512_aesenclast_epi128(block[i], last));
+                _mm512_storeu_si512(dst + off + 64 * i, out);
+                if constexpr (Mode != GcmMode::CtrOnly) {
+                    const auto ct = Mode == GcmMode::OpenHashSrc ? in : out;
+                    block[i] = _mm512_shuffle_epi8(ct, _mm512_broadcast_i32x4(bswap16_mask()));
+                }
+            }
+            if constexpr (Mode != GcmMode::CtrOnly) {
+                // S' = S*H^16 + A*H^12 + B*H^8 + C*H^4 + D, lane by lane.
+                const __m512i terms[]{acc, _mm512_xor_si512(block[0], first), block[1], block[2]};
+                first = _mm512_setzero_si512();
+                auto lo = _mm512_setzero_si512();
+                auto hi = _mm512_setzero_si512();
+                auto mid = _mm512_setzero_si512();
+                #pragma clang loop unroll(full)
+                for (int i = 0; i < 4; ++i) {
+                    lo = _mm512_xor_si512(lo, _mm512_clmulepi64_epi128(terms[i], weights[i], 0x00));
+                    hi = _mm512_xor_si512(hi, _mm512_clmulepi64_epi128(terms[i], weights[i], 0x11));
+                    mid = _mm512_xor_si512(mid, _mm512_clmulepi64_epi128(cross512(terms[i]), cross[i], 0x00));
+                }
+                acc = _mm512_xor_si512(reduce512(lo, hi, mid), block[3]);
+            }
+        }
+        if constexpr (Mode != GcmMode::CtrOnly) {
+            const auto h = _mm512_loadu_si512(hp);
+            const auto powers = _mm512_shuffle_i64x2(h, h, 0x1b);
+            y = reduce_256(xor_lanes(_mm512_clmulepi64_epi128(acc, powers, 0x00)),
+                           xor_lanes(_mm512_clmulepi64_epi128(acc, powers, 0x11)),
+                           xor_lanes(_mm512_clmulepi64_epi128(cross512(acc), cross512(powers), 0x00)));
+        }
+        if (off == src.size()) return y;
+        alignas(16) std::uint8_t next[16];
+        const auto ctr = _mm_sub_epi32(_mm512_castsi512_si128(base), _mm_set_epi32(1, 0, 0, 0));
+        _mm_store_si128(reinterpret_cast<__m128i*>(next), _mm_shuffle_epi8(ctr, swap_ctr));
+        return gctr_8way_vaes_stitched<Mode, Rounds>(next, src.subspan(off), dst + off, y);
+    }
+#endif
+
     template <GcmMode Mode, int Rounds>
     inline __m128i gctr_stitched(
         const std::uint8_t j0_bytes[16],
@@ -2226,10 +2356,11 @@ struct AesGcmX86View {
         std::uint8_t* dst,
         __m128i y) const noexcept {
 #if defined(__clang__) || defined(__GNUC__)
-        if (src.size() >= 128) {
-            static const bool has_vaes =
-                __builtin_cpu_supports("avx2") && __builtin_cpu_supports("vaes") && __builtin_cpu_supports("vpclmulqdq");
-            if (has_vaes) return gctr_8way_vaes_stitched<Mode, Rounds>(j0_bytes, src, dst, y);
+        if (src.size() >= 128 && vaes_available()) {
+            if (src.size() >= 512 && wide_vaes_available()) {
+                return gctr_16way_vaes_stitched<Mode, Rounds>(j0_bytes, src, dst, y);
+            }
+            return gctr_8way_vaes_stitched<Mode, Rounds>(j0_bytes, src, dst, y);
         }
 #endif
         return gctr_4way_sse_stitched<Mode, Rounds>(j0_bytes, src, dst, y);

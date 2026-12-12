@@ -4,9 +4,9 @@
 > **Audience**: Contributors, maintainers, and release engineers
 > **Authority**: Authoritative build graph and code generators live in `tools/build.py`, `tools/generate_wire.py`, `tools/embed_resources.py`, and `src/**/*.cppm`.
 
-FsusBlogV3 is structured as **38 C++23 Named Modules** (`export module fsus.*`) importing `std` (`libc++` `std.cppm`) plus 11 hand-written ARM64/x86_64 `.S` assembly kernels (`src/core/asm/`) with zero third-party C/C++ compile/link-time libraries. The build script parses module declarations directly, validates acyclicity, precompiles `.cppm` interfaces in topological order, compiles `.cpp` partitions and `.S` kernels in parallel, and links three production binaries plus four test/benchmark binaries with ThinLTO.
+FsusBlogV3 is structured as **39 C++23 Named Modules** (`export module fsus.*`) importing `std` (`libc++` `std.cppm`) plus 11 hand-written ARM64/x86_64 `.S` assembly kernels (`src/core/asm/`) with zero third-party C/C++ compile/link-time libraries. The build script parses module declarations directly, validates acyclicity, precompiles `.cppm` interfaces in topological order, compiles `.cpp` partitions and `.S` kernels in parallel, and links three production binaries plus four test/benchmark binaries with ThinLTO.
 
-## 1. Complete C++23 Named Module DAG (38 Modules)
+## 1. Complete C++23 Named Module DAG (39 Modules)
 
 Every `export module fsus.*` file under `src/` and its exact direct module imports (excluding `std`):
 
@@ -42,7 +42,8 @@ Every `export module fsus.*` file under `src/` and its exact direct module impor
 | `fsus.quic.crypto` | `src/http_public/quic_crypto.cppm` | `fsus.types`, `fsus.crypto`, `fsus.quic.wire` | RFC 9001 QUIC Initial/Handshake/1-RTT packet & AES-ECB header protection, Key Phase rotation |
 | `fsus.quic.tls` | `src/http_public/quic_tls.cppm` | `fsus.types`, `fsus.crypto`, `fsus.pqc`, `fsus.quic.wire`, `fsus.quic.crypto` | Native RFC 8446 / RFC 9001 PQ-TLS 1.3 handshake over QUIC CRYPTO frames (`h3` ALPN, `X25519MLKEM768` / `ML-KEM-768`, HRR, ML-DSA-65 / P-256 / Ed25519) |
 | `fsus.contracts` | `src/contracts/contracts.cppm` | `fsus.types`, `fsus.aeds` | Custom POD AEDS codecs (`wire_custom.cpp`), canonical hashing, Merkle roots, and LSM BM25+WAND / FSPK v4 / FSPT v4 `PublicSearchEngine` |
-| `fsus.http.types` | `src/http_public/http_types.cppm` | `fsus.types`, `fsus.crypto`, `fsus.aeds`, `fsus.http2.hpack` | `Request`, `Response`, `Router`, `RatePolicy`, `ShardedGcraLimiter`, `ImmediateConcurrencyLimiter`, `ServerPressureLevel` |
+| `fsus.http.types` | `src/http_public/http_types.cppm` | `fsus.types`, `fsus.sys`, `fsus.crypto`, `fsus.aeds`, `fsus.http2.hpack` | `Request`, `Response`, `Router`, `RatePolicy`, `ShardedGcraLimiter`, `ImmediateConcurrencyLimiter`, `ServerPressureLevel` |
+| `fsus.http.work` | `src/http_public/http_work.cppm` | `fsus.types` | Bounded MPMC dispatch for general, cold and file workers, and a separate cancellation-aware bulk queue |
 | `fsus.http` | `src/http_public/http.cppm` | `fsus.http.types` | `HttpServer`, `RequestPipelineConfig`, multi-reactor TCP/UDP server lifecycle |
 | `fsus.http2.connection` | `src/http_public/http2_connection.cppm` | `fsus.http.types`, `fsus.http2.frames`, `fsus.http2.hpack`, `fsus.http2.ingress`, `fsus.sys` | HTTP/2 stream table (64 streams), flow control, BDP PING RTT probing, pressure-driven `SETTINGS` fencing, DoS guards |
 | `fsus.http2.output` | `src/http_public/http2_output.cppm` | `fsus.http.types`, `fsus.http2.connection`, `fsus.http2.frames`, `fsus.sys` | Bounded HTTP/2 `OutputQueue` (128 frames / 512 KiB wire / 16 MiB owners), inline control frames, `writev` gather batching |
@@ -89,14 +90,14 @@ Two Python 3 zero-dependency generators produce checked-in C++23 modules (automa
   - Host-specific builds use `-mcpu=native` (ARM64) or `-march=native` (x86_64) by default.
   - Portable ARM64 builds use `-march=armv8-a+crc+crypto` (hardware AES, PMULL, SHA-256, CRC-32, NEON).
   - Portable x86_64 builds use `-march=x86-64 -msse4.2 -maes -mpclmul` (plus `-fno-plt` on Linux).
-- ThinLTO (`-flto=thin`) is enabled by default for cross-module inlining across C++23 named modules. Flag-signature drift is tracked in `build/flags.stamp` and automatically clears stale `.pcm`/`.o` artifacts when flags change.
+- ThinLTO (`-flto=thin`) is enabled by default for cross-module inlining across C++23 named modules. The build records the flags, toolchain paths and a digest of Clang’s resolved target in `build/flags.stamp`. Moving a native build cache between CPUs with different instruction sets invalidates stale modules, objects and binaries even when the literal flag stays `-march=native` or `-mcpu=native`.
 
 ### CLI Options for `tools/build.py`
 
 | Flag | Effect |
 | --- | --- |
 | `--clean` | Deletes `build/` before building |
-| `--pcm-only` | Precompiles `std.pcm` and all 38 `fsus.*.pcm` interfaces without linking |
+| `--pcm-only` | Precompiles `std.pcm` and all 39 `fsus.*.pcm` interfaces without linking |
 | `--no-lto` | Disables `-flto=thin` for faster incremental local iteration |
 | `--native` | Enables host-specific `-mcpu=native` / `-march=native` codegen |
 | `--portable` | Selects the architecture baseline used by release archives |
@@ -123,6 +124,7 @@ Test and benchmark PCMs/objects compile under isolated `build/pcm_test/` and `bu
 ## 4. Zero-Dependency Core Engine Highlights
 
 - **Post-Quantum & Classical Cryptography (`fsus.secure_mem`, `fsus.drbg`, `fsus.crypto`, `fsus.pqc`, `fsus.pkcs11`, `fsus.keystore`, `fsus.tls`, `fsus.v1_crypto`)**: Hand-written ARM64 NEON/FEAT_SHA3/FEAT_SHA512 and x86_64 AVX2 assembly kernels (`src/core/asm/{arm64,x86_64}/*.S`) powering FIPS 202 Keccak-f[1600]/SHAKE, FIPS 203 ML-KEM-768, FIPS 204 ML-DSA-65 (with pre-expanded HFT NTT contexts), FIPS 205 SLH-DSA-SHAKE-192s, RFC 8452 AES-256-GCM-SIV (`EnvelopeV3`), hardware SHA-384/SHA-512 & SHA-256, hardware AES-128/256-GCM, SP 800-90A `AES-256-CTR_DRBG`, full-chain PQ-TLS 1.3 (`X25519MLKEM768` / `ML-KEM-768`), PKCS#11 v3.2 `dlopen` HSM, RFC 9106 Argon2id, and FIPS 140-3 startup POST/KAT self-tests.
+- **Record encryption**: On x86-64, AES-GCM uses AES-NI and PCLMULQDQ for short inputs. AVX2 with VAES and VPCLMULQDQ handles eight blocks together starting at 128 bytes. When AVX-512F, BW and DQ are also available, inputs of at least 512 bytes use 16 parallel counters and four GHASH accumulators. The lanes fold once per span. Short tails return to the narrower paths. A portable build checks optional CPU features at runtime. The expanded key size stays fixed and in-place opening authenticates before overwriting ciphertext. ARM64 retains its AES and PMULL kernels.
 - **Compression & Checksums (`fsus.zip`, `fsus.aeds`)**: 4-way CRC-16/MODBUS folding on ARM64 PMULL and x86_64 PCLMULQDQ, with slice-by-8 for short payloads or targets without carry-less multiplication. CRC-32 uses ARM64 `__crc32d` + PMULL or x86_64 `pclmulqdq`. The module pair also implements NEON/SSSE3 Adler-32, thread-local hash-chain DEFLATE/INFLATE/Gzip/Zlib, and a deterministic ZIP reader/writer.
 - **Sandboxed Interpreters (`fsus.js`, `fsus.lua`)**: Pure-std AST interpreters with strict statement/instruction, memory (8 MiB), recursion, and timeout limits and zero access to host I/O, network, clocks, or RNG.
 - **Media & Text (`fsus.image`, `fsus.markdown`, `fsus.json`)**: Pure-std PNG/JPEG/static-VP8L-WebP decoding & metadata-stripped re-encoding, SIMD-accelerated safe Markdown rendering and text extraction, strict RFC 8259 JSON parser.

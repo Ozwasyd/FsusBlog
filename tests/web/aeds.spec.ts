@@ -1,12 +1,14 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { test } from '@playwright/test'
-import { decodeFrame, encodeFrame, ProtocolError } from '../../web/contracts/aeds'
+import { decodeApiError, decodeFrame, encodeFrame, ProtocolError, readFrame } from '../../web/contracts/aeds'
+import { crc16, prepareAedsCrc } from '../../web/contracts/aeds-crc'
+import { v3Request } from '../../web/contracts/v3-transport'
 import { PodWriter } from '../../web/contracts/binary'
 import {
   buildSiteTrafficCsv, decodeAdminSiteTraffic, decodeAdminSiteTrafficArticleDetail,
 } from '../../web/contracts/admin-site-traffic'
-import { FrameType, WireHeader, WireHeaders, WireLayouts, WireRoutes } from '../../web/contracts/wire.generated'
+import { FrameType, WireHeader, WireHeaders, WireLayouts, WireLimits, WireRoutes } from '../../web/contracts/wire.generated'
 import { fetchWideSearchManifest } from '../../web/src/wideSearchWire'
 
 function referenceCrc16(payload: Uint8Array): number {
@@ -39,6 +41,143 @@ test('AEDS frame CRC covers unaligned slices and every trailing byte', () => {
         assert.throws(() => decodeFrame(view, FrameType.ArticleDetail), ProtocolError)
       }
     }
+  }
+})
+
+test('AEDS CRC matches independent MODBUS for unaligned views, scratch boundaries and incremental updates', async () => {
+  assert.equal(await prepareAedsCrc(), true)
+  const storage = new Uint8Array(3 * 49152 + 11)
+  for (let i = 0; i < storage.length; i++) storage[i] = (i * 41 + (i >>> 7)) & 255
+  for (const n of [8191, 8192, 8193, 8223, 8224, 49151, 49152, 49153, 98304, 147459]) {
+    const input = storage.subarray(3, 3 + n)
+    const expected = referenceCrc16(input)
+    assert.equal(crc16(input), expected)
+    let state = 0xffff
+    for (let i = 0; i < n; i += 16381) state = crc16(input.subarray(i, i + 16381), state)
+    assert.equal(state, expected)
+  }
+})
+
+function streamOf(...chunks: Uint8Array<ArrayBuffer>[]) {
+  let i = 0
+  return new ReadableStream<Uint8Array<ArrayBuffer>>({
+    pull(controller) {
+      if (i < chunks.length) controller.enqueue(chunks[i++])
+      else controller.close()
+    },
+  })
+}
+
+test('AEDS reader keeps a single view and validates all header splits, empty chunks and EOF', async () => {
+  const data = Uint8Array.from({ length: 251 }, (_, i) => i)
+  const frame = encodeFrame(FrameType.ArticleDetail, data)
+  const view = new Uint8Array(frame.length + 7)
+  view.set(frame, 3)
+  const single = await readFrame(streamOf(view.subarray(3, 3 + frame.length)))
+  assert.equal(single.payload.buffer, view.buffer)
+  assert.equal(single.payload.byteOffset, 3 + WireHeader.HeaderSize)
+  for (let split = 0; split <= WireHeader.HeaderSize + 1; split++) {
+    const body = streamOf(frame.subarray(0, split), new Uint8Array(), frame.subarray(split, 25), frame.subarray(25))
+    const parsed = await readFrame(body)
+    assert.equal(parsed.type, FrameType.ArticleDetail)
+    assert.deepEqual(parsed.payload, data)
+    assert.equal(body.locked, false)
+  }
+  const bytes = Array.from(frame, (_, i) => frame.subarray(i, i + 1))
+  assert.deepEqual((await readFrame(streamOf(...bytes))).payload, data)
+  const empty = encodeFrame(FrameType.EmptySuccess, new Uint8Array())
+  assert.equal((await readFrame(streamOf(empty))).payload.length, 0)
+  for (const input of [streamOf(), streamOf(frame.subarray(0, 15)), streamOf(frame.subarray(0, -1)),
+    streamOf(frame, new Uint8Array([0])), streamOf(frame, frame)]) {
+    await assert.rejects(readFrame(input), ProtocolError)
+    assert.equal(input.locked, false)
+  }
+  frame[frame.length - 1] ^= 1
+  await assert.rejects(readFrame(streamOf(frame.subarray(0, 33), frame.subarray(33))), ProtocolError)
+})
+
+async function expectEarlyRejection(...chunks: Uint8Array<ArrayBuffer>[]) {
+  let canceled = false
+  let calls = 0
+  const stream = new ReadableStream<Uint8Array<ArrayBuffer>>({
+    pull(controller) {
+      if (calls < chunks.length) controller.enqueue(chunks[calls++])
+      else controller.error(new Error('Unexpected read after invalid frame'))
+    },
+    cancel() { canceled = true; throw new Error('Transport already closed') },
+  }, { highWaterMark: 0 })
+  await assert.rejects(readFrame(stream), ProtocolError)
+  assert.equal(calls, chunks.length)
+  assert.equal(canceled, true)
+  assert.equal(stream.locked, false)
+}
+
+test('AEDS rejects an invalid prefix without waiting for the body or losing the validation error', async () => {
+  for (const offset of [0, WireHeader.VersionOffset, WireHeader.LengthOffset, WireHeader.FlagsOffset,
+    WireHeader.TypeOffset, WireHeader.PayloadLengthOffset]) {
+    const first = encodeFrame(FrameType.ArticleDetail, new Uint8Array())
+    const view = new DataView(first.buffer)
+    if (offset === WireHeader.PayloadLengthOffset) view.setUint32(offset, WireLimits.MaxPayloadBytes + 1, true)
+    else if (offset === WireHeader.TypeOffset) view.setUint16(offset, 65535, true)
+    else first[offset] ^= 1
+    await expectEarlyRejection(first)
+  }
+  for (const size of [WireLayouts.ErrorBytes - 1, WireLayouts.ErrorBytes + 1, WireLimits.MaxPayloadBytes]) {
+    const first = encodeFrame(FrameType.ApiError, new Uint8Array())
+    new DataView(first.buffer).setUint32(WireHeader.PayloadLengthOffset, size, true)
+    await expectEarlyRejection(first.subarray(0, 7), first.subarray(7))
+  }
+})
+
+test('AEDS cancels a complete bad checksum before reading EOF', async () => {
+  for (const size of [0, 23, 65536, 65539]) {
+    const bytes = encodeFrame(FrameType.ArticleDetail, new Uint8Array(size))
+    bytes[WireHeader.CrcOffset] ^= 1
+    await expectEarlyRejection(bytes)
+    if (size >= 65536) {
+      const split = WireHeader.HeaderSize + 32768
+      await expectEarlyRejection(bytes.subarray(0, split), bytes.subarray(split))
+    }
+  }
+})
+
+test('AEDS reader accepts exactly 4 MiB and checks every partial checksum window', async () => {
+  const data = new Uint8Array(WireLimits.MaxPayloadBytes)
+  for (let i = 0; i < data.length; i++) data[i] = (i * 37 + (i >>> 8)) & 255
+  const bytes = encodeFrame(FrameType.ArticleDetail, data)
+  const pieces = [bytes.subarray(0, 7), bytes.subarray(7, 17)]
+  for (let i = 17; i < bytes.length; i += 31997) pieces.push(bytes.subarray(i, i + 31997))
+  const result = await readFrame(streamOf(...pieces))
+  assert.deepEqual(result.payload, data)
+  assert.equal(result.payload.byteLength, data.length)
+  bytes[65530] ^= 1
+  await assert.rejects(readFrame(streamOf(...pieces)), ProtocolError)
+})
+
+test('AEDS enforces the expected response type at the header and allows framed API errors', async () => {
+  const mismatch = encodeFrame(FrameType.ArticleList, new Uint8Array(8))
+  const payload = new Uint8Array(WireLayouts.ErrorBytes)
+  payload.set([2, 4])
+  new DataView(payload.buffer).setUint32(WireLayouts.ErrorStatusOffset, 404, true)
+  const error = encodeFrame(FrameType.ApiError, payload)
+  await assert.rejects(readFrame(streamOf(mismatch), FrameType.ArticleDetail), ProtocolError)
+  const parsed = await readFrame(streamOf(error), FrameType.ArticleDetail)
+  assert.equal(parsed.type, FrameType.ApiError)
+  assert.equal(decodeApiError(parsed.payload, 404).status, 404)
+})
+
+test('V3 transport requires well-formed UTF-8 inside a verified frame', async () => {
+  const saved = globalThis.fetch
+  try {
+    let response = encodeFrame(FrameType.EmptySuccess, new TextEncoder().encode('{"value":"网页"}'))
+    globalThis.fetch = async () => new Response(streamOf(response.subarray(0, 5), response.subarray(5)), {
+      headers: { 'Content-Type': 'application/octet-stream' },
+    })
+    assert.deepEqual(await v3Request('GET', '/test'), { value: '网页' })
+    response = encodeFrame(FrameType.EmptySuccess, Uint8Array.of(34, 0xff, 34))
+    await assert.rejects(v3Request('GET', '/test'), TypeError)
+  } finally {
+    globalThis.fetch = saved
   }
 })
 

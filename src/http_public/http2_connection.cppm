@@ -37,12 +37,7 @@ public:
     // case the caller may move request storage and later call complete(id).
     using Dispatch = std::function<std::optional<http::Response>(std::uint32_t, http::Request&)>;
     using DispatchRef = FunctionRef<std::optional<http::Response>(std::uint32_t, http::Request&)>;
-    struct FileRead {
-        std::stop_source cancel;
-        std::unique_ptr<std::uint8_t[]> bytes;
-        std::size_t length = 0;
-        std::size_t received = 0;
-    };
+    using FileRead = http::FileRead;
     // Admission may shorten a read window. An empty handle defers the read.
     using FileReader = std::function<std::shared_ptr<FileRead>(
         std::uint32_t, const std::shared_ptr<const sys::FileFd>&, std::uint64_t, std::size_t)>;
