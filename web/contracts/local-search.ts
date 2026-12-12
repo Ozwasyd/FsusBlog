@@ -1424,14 +1424,14 @@ const prefixMetaMask = (1 << prefixMetaBits) - 1;
 const prefixOverflow = 0xffff;
 const prefixWeight = (title: number, meta: number) => title * (4.5 * 0.5) + meta * (2.2 * 0.25);
 
-export function allocateSinglePrefixWeights(
+export function allocatePrefixWeights(
   plan: SearchQueryPlan,
   documentCount: number,
   remainingBytes: number,
 ): Uint16Array<ArrayBuffer> | undefined {
-  if (documentCount === 0 || documentCount * Uint16Array.BYTES_PER_ELEMENT > remainingBytes ||
-    collectPlanHashes(plan).shortPrefixes.length !== 1) return undefined;
-  return new Uint16Array(documentCount);
+  const entries = documentCount * collectPlanHashes(plan).shortPrefixes.length;
+  if (!entries || entries * Uint16Array.BYTES_PER_ELEMENT > remainingBytes) return undefined;
+  return new Uint16Array(entries);
 }
 
 // Corpus admission has already validated the full document. Prefix scoring only needs its metadata text.
