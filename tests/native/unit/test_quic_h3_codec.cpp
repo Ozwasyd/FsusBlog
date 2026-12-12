@@ -234,6 +234,27 @@ void test_quic_tls_crypto_and_udp_primitives() {
               meta[0].peer.is_loopback && meta[0].peer.port != 0,
               "UDP batch recv receives both datagrams bit-exact with loopback peer address");
 
+        sys::UdpReceiveBatch receiver(ptrs, batch_bufs[0].size());
+        const auto port_from = meta[0].peer.port;
+        const auto receive_one = [&] {
+            for (int retry = 0; retry < 20; ++retry) {
+                if (receiver.receive(srv_fd, std::span(meta).first(1), wb) == 1) return true;
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            return false;
+        };
+        std::array<std::uint8_t, 65> large{};
+        require(sys::udp_sendto_nonblocking(cli_fd, large, *dst, wb) == 65 &&
+                sys::udp_sendto_nonblocking(cli_fd, msg2, *dst, wb) == static_cast<std::ptrdiff_t>(msg2.size()),
+                "Send an oversized datagram before a valid one");
+        check(receive_one() && !wb && meta[0].truncated && meta[0].size == 0,
+              "A truncated UDP datagram never exposes a parseable prefix");
+        check(receive_one() && !wb && !meta[0].truncated && meta[0].size == msg2.size() &&
+              meta[0].peer.is_loopback && meta[0].peer.port == port_from &&
+              std::ranges::equal(std::span(batch_bufs[0]).first(meta[0].size), msg2),
+              "Reusing the slot restores the address, length and flags");
+        check(receiver.receive(srv_fd, meta, wb) == 0 && wb, "An empty prepared batch reports would-block");
+
         sys::close_fd(cli_fd);
         sys::close_fd(srv_fd);
     }

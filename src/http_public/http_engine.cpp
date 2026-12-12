@@ -5242,6 +5242,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
             std::array<std::uint8_t*, kBatch> rx_ptrs{};
             for (std::size_t i = 0; i < kBatch; ++i) rx_ptrs[i] = rx_storage[i].data();
             std::array<sys::UdpPacketMeta, kBatch> rx_meta{};
+            sys::UdpReceiveBatch receiver(rx_ptrs, rx_storage.front().size());
 
             std::vector<std::array<std::uint8_t, quic::MaxUdpDatagramBytes>> tx_storage(kBatch);
             std::array<sys::UdpTxDatagram, kBatch> tx_batch{};
@@ -5545,6 +5546,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
 
             std::int64_t last_pressure_push_ns = monotonic_ns();
             ServerPressureLevel last_h3_pressure = ServerPressureLevel::Normal;
+            bool udp_ready = true;
 
             while (!impl_->internal_stop.load(std::memory_order_acquire)) {
                 std::int64_t now_ns = monotonic_ns();
@@ -5584,9 +5586,9 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 // 2. Receive incoming UDP datagrams in batches (recvmmsg on Linux, nonblocking batch on macOS)
                 bool did_rx = false;
                 bool retried_short_receive = false;
-                for (unsigned batch_round = 0; batch_round < kRxBatchRounds; ++batch_round) {
+                for (unsigned batch_round = 0; udp_ready && batch_round < kRxBatchRounds; ++batch_round) {
                     bool would_block = false;
-                    const std::size_t cnt = sys::udp_recv_batch(impl_->udp_fd, rx_ptrs, 2048, rx_meta, would_block);
+                    const std::size_t cnt = receiver.receive(impl_->udp_fd, rx_meta, would_block);
                     if (cnt == 0) break;
                     if (batch_round > 0 || did_work) now_ns = monotonic_ns();
                     did_rx = true;
@@ -5599,6 +5601,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         dirty_peers[dirty_cnt++] = p;
                     };
                     for (std::size_t i = 0; i < cnt; ++i) {
+                        if (rx_meta[i].truncated) continue;
                         const auto dg = std::span<std::uint8_t>(rx_ptrs[i], rx_meta[i].size);
                         const auto& from_ep = rx_meta[i].peer;
                         impl_->server_stats.add(ServerStat::H3PacketsIn);
@@ -5761,9 +5764,13 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     h3_ctx->completed.has_ready() ||
                     h3_ctx->completed_file_reads.has_ready()) {
                     h3_ctx->poller.cancel_wait();
+                    udp_ready = true; // Check the socket even under continuous worker completions.
                     continue;
                 }
-                (void)h3_ctx->poller.wait_ns(evs, poll_wait_ns);
+                // Idle timers and worker wakes need no speculative receive syscall.
+                // The poller consumes wake notifications internally. The UDP
+                // socket is its only registered IO source.
+                udp_ready = h3_ctx->poller.wait_ns(evs, poll_wait_ns) != 0;
             }
 
             // Graceful HTTP/3 shutdown: send GOAWAY + CONNECTION_CLOSE(H3_NO_ERROR) and best-effort flush

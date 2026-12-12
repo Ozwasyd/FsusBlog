@@ -365,7 +365,22 @@ struct UdpEndpoint {
 
 struct UdpPacketMeta {
     UdpEndpoint peer{};
+    bool truncated = false; // A truncated packet always reports size zero.
     std::size_t size = 0;
+};
+
+namespace detail { struct UdpReceiveState; }
+
+// Single-reader batch. The caller's packet buffers must stay in place until
+// destruction. Only completed entries in the returned prefix are readable.
+class UdpReceiveBatch {
+public:
+    UdpReceiveBatch(std::span<std::uint8_t* const> bufs, std::size_t buf_cap);
+    ~UdpReceiveBatch();
+    [[nodiscard]] std::size_t receive(int fd, std::span<UdpPacketMeta> meta, bool& would_block) noexcept;
+
+private:
+    std::unique_ptr<detail::UdpReceiveState> state_;
 };
 
 [[nodiscard]] int create_nonblocking_udp_listener(std::string_view bind_host, std::uint16_t port, bool reuse_port = true);
