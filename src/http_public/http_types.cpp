@@ -308,7 +308,10 @@ template<class Storage>
 void grow_upload(Storage& current, std::size_t need, std::size_t target) {
     if (target > 64 * 1024) {
         auto* spare = std::get_if<Storage>(&spare_upload);
-        if (spare && spare->capacity() >= need && spare->capacity() <= target + 63) {
+        // String capacities include implementation-specific allocation rounding.
+        // Framed uploads must stay within the exact connection budget.
+        constexpr std::size_t rounding = std::is_same_v<Storage, std::string> ? 63 : 0;
+        if (spare && spare->capacity() >= need && spare->capacity() <= target + rounding) {
             spare->assign(current.begin(), current.end());
             current = std::move(*spare);
             return;

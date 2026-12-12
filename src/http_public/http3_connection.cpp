@@ -440,10 +440,30 @@ bool ServerConnection::process_peer_uni_stream(std::uint64_t sid, bool fin, bool
     return true;
 }
 
+bool ServerConnection::append_request_data(RequestStream& st, std::span<const std::uint8_t> part) {
+    auto& body = st.request.body;
+    if (body.size() + part.size() <= st.request_cost) {
+        body.append_data(part, st.request_cost);
+        return true;
+    }
+
+    // Charge reserved capacity until completion, even if a worker takes the
+    // entire body. A Content-Length declaration alone never reserves credit.
+    const auto headroom = MaxBufferedRequestBytes - buffered_request_bytes_ + st.request_cost;
+    if (body.size() + part.size() > headroom) return false;
+    if (!st.request_cost && body.capacity() > headroom) body = http::OwnedBody{};
+    body.append_data(part, std::min(st.declared_length.value_or(MaxBufferedRequestBytes), headroom));
+    if (body.capacity() > headroom) return false;
+    buffered_request_bytes_ += body.capacity() - st.request_cost;
+    st.request_cost = body.capacity();
+    return true;
+}
+
 void ServerConnection::release_request_stream(std::uint64_t sid) {
     const std::size_t idx = find_req_slot(sid);
     if (idx == kNoReqSlot) return;
     auto& st = req_slots_[idx];
+    buffered_request_bytes_ -= st.request_cost;
     if (st.owned_cost > 0) {
         owned_response_bytes_ = (owned_response_bytes_ > st.owned_cost)
             ? (owned_response_bytes_ - st.owned_cost) : 0;
@@ -693,6 +713,7 @@ bool ServerConnection::respond_on_stream(RequestStream& st, http::Response respo
     }
 
     // Release oversized request buffers while preserving warm small capacities for recycling.
+    buffered_request_bytes_ -= std::exchange(st.request_cost, 0);
     st.request.reset_non_headers_for_reuse();
     st.phase = ReqPhase::Responding;
     st.body_sent = 0;
@@ -725,17 +746,7 @@ bool ServerConnection::respond_on_stream(RequestStream& st, http::Response respo
     return true;
 }
 
-bool ServerConnection::process_peer_bidi_stream(std::uint64_t sid, bool reset,
-                                                DispatchRef dispatch, OnStreamResetRef on_reset) {
-    if (reset) {
-        if (on_reset) on_reset(sid);
-        // RFC 9114 §4.1: abort send side on peer-cancelled request so QUIC closes & recycles the stream slot
-        // and replenishes MAX_STREAMS (no-op if server already sent FIN or RESET_STREAM).
-        quic_.reset_stream(sid, h3_error::RequestCancelled);
-        release_request_stream(sid);
-        return true;
-    }
-
+bool ServerConnection::process_peer_bidi_stream(std::uint64_t sid, DispatchRef dispatch) {
     std::size_t slot_idx = find_req_slot(sid);
     RequestStream* st_ptr = nullptr;
     if (slot_idx == kNoReqSlot) {
@@ -828,11 +839,12 @@ bool ServerConnection::process_peer_bidi_stream(std::uint64_t sid, bool reset,
             const std::size_t avail = input.size() - off;
             const auto take = static_cast<std::size_t>(std::min<std::uint64_t>(avail, st.frame_remaining));
             if (take > 0) {
-                if (st.request.body.size() + take > http::kMaxHttpBodyBytes) {
-                    return emit_413_and_reject(sid);
+                if (!append_request_data(st, input.subspan(off, take))) {
+                    quic_.reset_stream(sid, h3_error::ExcessiveLoad);
+                    quic_.stop_sending(sid, h3_error::ExcessiveLoad);
+                    release_request_stream(sid);
+                    return true;
                 }
-                st.request.body.append_data(input.subspan(off, take),
-                                            st.declared_length.value_or(http::kMaxHttpBodyBytes));
                 off += take;
                 st.frame_remaining -= take;
             }
@@ -944,16 +956,18 @@ bool ServerConnection::finish_datagram(std::int64_t now_ns,
         if ((ev.stream_id & 0x02u) == 0) {
             // Only client-initiated bidi streams (bit 0 == 0) are valid HTTP/3 requests
             if ((ev.stream_id & 0x01u) != 0) continue;
-            if (ev.stop_sending_by_peer && !ev.reset_by_peer) {
-                const std::size_t idx = find_req_slot(ev.stream_id);
-                if (idx != kNoReqSlot && req_slots_[idx].file) {
+            if (ev.reset_by_peer || ev.stop_sending_by_peer) {
+                // Cancel both halves. A STOP_SENDING can arrive after the
+                // request FIN while a worker or response still owns resources.
+                if (ev.reset_by_peer) quic_.reset_stream(ev.stream_id, h3_error::RequestCancelled);
+                else quic_.stop_sending(ev.stream_id, h3_error::RequestCancelled);
+                if (find_req_slot(ev.stream_id) != kNoReqSlot) {
                     if (on_reset) on_reset(ev.stream_id);
                     release_request_stream(ev.stream_id);
-                    continue;
                 }
+                continue;
             }
-            if (!ev.readable && !ev.fin && !ev.reset_by_peer) continue;
-            if (!process_peer_bidi_stream(ev.stream_id, ev.reset_by_peer, dispatch, on_reset)) {
+            if (!process_peer_bidi_stream(ev.stream_id, dispatch)) {
                 return false;
             }
         }

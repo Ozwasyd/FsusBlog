@@ -1292,7 +1292,12 @@ void test_http3_fragmented_upload() {
     std::vector<std::uint8_t> payload(warm + 768 * 1024);
     for (std::size_t i = 0; i < payload.size(); ++i) payload[i] = static_cast<std::uint8_t>(i / 271 + 57 * i);
     int dispatched = 0;
-    const auto dispatch = [&](std::uint64_t, http::Request& req) -> std::optional<http::Response> {
+    std::vector<std::pair<std::uint64_t, http::OwnedBody>> workers;
+    const auto dispatch = [&](std::uint64_t sid, http::Request& req) -> std::optional<http::Response> {
+        if (req.path == "/hold") {
+            workers.emplace_back(sid, std::move(req.body));
+            return std::nullopt;
+        }
         ++dispatched;
         require(req.method == http::Method::Post && req.path == "/split" && std::ranges::equal(req.body, payload),
                 "Dispatch one complete body after filling the QUIC gap");
@@ -1300,8 +1305,14 @@ void test_http3_fragmented_upload() {
         response.status = 204;
         return response;
     };
+    std::optional<std::uint64_t> cancelled;
+    const auto on_reset = [&](std::uint64_t sid) {
+        require(!cancelled && !workers.empty() && workers.back().first == sid, "Cancel the corresponding upload worker");
+        workers.pop_back();
+        cancelled = sid;
+    };
     const auto receive = [&](auto dg) {
-        require(srv.on_datagram(dg, now, dispatch) && !srv.is_draining(),
+        require(srv.on_datagram(dg, now, dispatch, on_reset) && !srv.is_draining(),
                 "HTTP/3 does not truncate a newly contiguous request at the old drain boundary");
         return true;
     };
@@ -1353,6 +1364,49 @@ void test_http3_fragmented_upload() {
     pump(128);
     require(dispatched == 1 && !srv.is_draining() && srv.active_stream_count() == 0,
             "A recovered upload reaches the application once and retires");
+
+    // Model the worker taking ownership. Moving a request out of the parser
+    // must not free the connection budget before completion or cancellation.
+    static_assert(http::kMaxHttpBodyBytes == 6 * warm);
+    const auto post = [&](std::size_t bytes) {
+        const auto length = std::to_string(bytes);
+        const std::array<std::pair<std::string_view, std::string_view>, 1> headers{{{"content-length", length}}};
+        const auto id = cli.send_request("POST", "localhost", "/hold", headers, std::span(payload).first(bytes)).value();
+        pump(128);
+        return id;
+    };
+    for (int i = 0; i < 6; ++i) {
+        const auto id = post(warm);
+        require(workers.size() == static_cast<std::size_t>(i + 1) && workers.back().first == id &&
+                std::ranges::equal(workers.back().second, std::span(payload).first(warm)),
+                "Dispatch up to the exact aggregate upload limit");
+    }
+    const auto overflow = post(1);
+    const auto* rejected = cli.response(overflow);
+    require(workers.size() == 6 && srv.active_stream_count() == 6 && rejected && rejected->reset &&
+            rejected->reset_error_code == h3_error::ExcessiveLoad && !srv.is_draining(),
+            "Reject only the over-budget upload stream");
+    const auto finish_worker = [&] {
+        const auto id = workers.back().first;
+        workers.pop_back();
+        http::Response response;
+        response.status = 204;
+        require(srv.complete(id, std::move(response)), "Complete an upload worker");
+        pump(4);
+    };
+    finish_worker();
+    const auto retry = post(warm);
+    require(workers.size() == 6 && workers.back().first == retry, "Worker completion returns its exact upload budget");
+    cli.quic().stop_sending(retry, h3_error::RequestCancelled);
+    pump(8);
+    require(cancelled == retry && workers.size() == 5 && srv.active_stream_count() == 5,
+            "A peer cancelling the response releases a deferred request");
+    const auto next = post(warm);
+    require(workers.size() == 6 && workers.back().first == next &&
+            srv.complete(retry, http::Response{}) && srv.active_stream_count() == 6,
+            "A late worker completion cannot consume the replacement stream's budget");
+    while (!workers.empty()) finish_worker();
+    require(srv.active_stream_count() == 0 && !srv.is_draining(), "All upload slots retire");
 }
 
 void test_http3_qpack_and_connection() {
