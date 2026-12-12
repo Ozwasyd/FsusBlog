@@ -130,38 +130,40 @@ export async function readFrame(
         if (expected !== undefined && header.type !== expected && header.type !== FrameType.ApiError) {
           throw new ProtocolError('Unexpected AEDS response frame');
         }
+        if (header.type === FrameType.ApiError && header.length !== WireLayouts.ErrorBytes) {
+          throw new ProtocolError('Invalid AEDS error record');
+        }
         if (header.length >= CrcWarmupBytes) void prepareAedsCrc();
       }
       if (chunk.length > header.length - received) throw new ProtocolError('AEDS response exceeds its byte limit');
-      if (!chunk.length) continue;
+      const end = received + chunk.length;
       if (!received && chunk.length === header.length) {
         payload = chunk;
-        received = chunk.length;
-        continue;
+      } else {
+        if (!chunk.length) continue;
+        if (!payload || end > payload.length) {
+          // Do not reserve 4 MiB just because a peer sent a large length field.
+          // Round to receive windows. The first chunk usually includes a 16-byte
+          // header, which otherwise leaves the last few bytes needing another copy.
+          const capacity = Math.min(header.length, Math.ceil(end / 16384) * 65536);
+          const next = new Uint8Array(capacity);
+          if (payload) next.set(payload.subarray(0, received));
+          payload = next;
+        }
+        payload.set(chunk, received);
       }
-
-      const end = received + chunk.length;
-      if (!payload || end > payload.length) {
-        // Do not reserve 4 MiB just because a peer sent a large length field.
-        // Round to receive windows. The first chunk usually includes a 16-byte
-        // header, which otherwise leaves the last few bytes needing another copy.
-        const capacity = Math.min(header.length, Math.ceil(end / 16384) * 65536);
-        const next = new Uint8Array(capacity);
-        if (payload) next.set(payload.subarray(0, received));
-        payload = next;
-      }
-      payload.set(chunk, received);
       received = end;
-      if (received - checked >= 32 * 1024) {
+      // A checksum failure is conclusive even if the peer leaves the stream open.
+      if (received === header.length) {
+        if (crc16(checked ? payload.subarray(checked) : payload, crc) !== header.checksum) {
+          throw new ProtocolError('Invalid AEDS type, length, or checksum');
+        }
+      } else if (received - checked >= 32 * 1024) {
         crc = crc16(payload.subarray(checked, received), crc);
         checked = received;
       }
     }
-    if (!header || received !== header.length) throw new ProtocolError('Truncated AEDS response');
-    payload ??= new Uint8Array(0);
-    if (crc16(checked ? payload.subarray(checked) : payload, crc) !== header.checksum) {
-      throw new ProtocolError('Invalid AEDS type, length, or checksum');
-    }
+    if (!header || !payload || received !== header.length) throw new ProtocolError('Truncated AEDS response');
     return { type: header.type, payload };
   } finally {
     if (!ended) void reader.cancel().catch(() => {});

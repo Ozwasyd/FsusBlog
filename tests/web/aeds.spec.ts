@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict'
 import { createHash } from 'node:crypto'
 import { test } from '@playwright/test'
-import { decodeFrame, encodeFrame, ProtocolError, readFrame } from '../../web/contracts/aeds'
+import { decodeApiError, decodeFrame, encodeFrame, ProtocolError, readFrame } from '../../web/contracts/aeds'
 import { crc16, prepareAedsCrc } from '../../web/contracts/aeds-crc'
 import { v3Request } from '../../web/contracts/v3-transport'
 import { PodWriter } from '../../web/contracts/binary'
@@ -96,6 +96,22 @@ test('AEDS reader keeps a single view and validates all header splits, empty chu
   await assert.rejects(readFrame(streamOf(frame.subarray(0, 33), frame.subarray(33))), ProtocolError)
 })
 
+async function expectEarlyRejection(...chunks: Uint8Array<ArrayBuffer>[]) {
+  let canceled = false
+  let calls = 0
+  const stream = new ReadableStream<Uint8Array<ArrayBuffer>>({
+    pull(controller) {
+      if (calls < chunks.length) controller.enqueue(chunks[calls++])
+      else controller.error(new Error('Unexpected read after invalid frame'))
+    },
+    cancel() { canceled = true; throw new Error('Transport already closed') },
+  }, { highWaterMark: 0 })
+  await assert.rejects(readFrame(stream), ProtocolError)
+  assert.equal(calls, chunks.length)
+  assert.equal(canceled, true)
+  assert.equal(stream.locked, false)
+}
+
 test('AEDS rejects an invalid prefix without waiting for the body or losing the validation error', async () => {
   for (const offset of [0, WireHeader.VersionOffset, WireHeader.LengthOffset, WireHeader.FlagsOffset,
     WireHeader.TypeOffset, WireHeader.PayloadLengthOffset]) {
@@ -104,19 +120,24 @@ test('AEDS rejects an invalid prefix without waiting for the body or losing the 
     if (offset === WireHeader.PayloadLengthOffset) view.setUint32(offset, WireLimits.MaxPayloadBytes + 1, true)
     else if (offset === WireHeader.TypeOffset) view.setUint16(offset, 65535, true)
     else first[offset] ^= 1
-    let canceled = false
-    let calls = 0
-    const stream = new ReadableStream<Uint8Array<ArrayBuffer>>({
-      pull(controller) {
-        if (++calls === 1) controller.enqueue(first)
-        else controller.error(new Error('Unexpected second read'))
-      },
-      cancel() { canceled = true; throw new Error('Transport already closed') },
-    }, { highWaterMark: 0 })
-    await assert.rejects(readFrame(stream), ProtocolError)
-    assert.equal(calls, 1)
-    assert.equal(canceled, true)
-    assert.equal(stream.locked, false)
+    await expectEarlyRejection(first)
+  }
+  for (const size of [WireLayouts.ErrorBytes - 1, WireLayouts.ErrorBytes + 1, WireLimits.MaxPayloadBytes]) {
+    const first = encodeFrame(FrameType.ApiError, new Uint8Array())
+    new DataView(first.buffer).setUint32(WireHeader.PayloadLengthOffset, size, true)
+    await expectEarlyRejection(first.subarray(0, 7), first.subarray(7))
+  }
+})
+
+test('AEDS cancels a complete bad checksum before reading EOF', async () => {
+  for (const size of [0, 23, 65536, 65539]) {
+    const bytes = encodeFrame(FrameType.ArticleDetail, new Uint8Array(size))
+    bytes[WireHeader.CrcOffset] ^= 1
+    await expectEarlyRejection(bytes)
+    if (size >= 65536) {
+      const split = WireHeader.HeaderSize + 32768
+      await expectEarlyRejection(bytes.subarray(0, split), bytes.subarray(split))
+    }
   }
 })
 
@@ -135,9 +156,14 @@ test('AEDS reader accepts exactly 4 MiB and checks every partial checksum window
 
 test('AEDS enforces the expected response type at the header and allows framed API errors', async () => {
   const mismatch = encodeFrame(FrameType.ArticleList, new Uint8Array(8))
-  const error = encodeFrame(FrameType.ApiError, new Uint8Array(8))
+  const payload = new Uint8Array(WireLayouts.ErrorBytes)
+  payload.set([2, 4])
+  new DataView(payload.buffer).setUint32(WireLayouts.ErrorStatusOffset, 404, true)
+  const error = encodeFrame(FrameType.ApiError, payload)
   await assert.rejects(readFrame(streamOf(mismatch), FrameType.ArticleDetail), ProtocolError)
-  assert.equal((await readFrame(streamOf(error), FrameType.ArticleDetail)).type, FrameType.ApiError)
+  const parsed = await readFrame(streamOf(error), FrameType.ArticleDetail)
+  assert.equal(parsed.type, FrameType.ApiError)
+  assert.equal(decodeApiError(parsed.payload, 404).status, 404)
 })
 
 test('V3 transport requires well-formed UTF-8 inside a verified frame', async () => {
