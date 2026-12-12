@@ -779,6 +779,24 @@ void test_quic_connection_and_recovery() {
               std::ranges::equal(split, short_message),
               "Final read appends the suffix after bytes already in the caller's buffer");
 
+        // A four-byte offset leaves exactly 1,200 bytes without a STREAM length.
+        // Sending the final two bytes in another packet doubles the packet rate.
+        pump_pair(12, 5'000'000LL);
+        const auto full_id = cli.open_local_uni_stream().value();
+        std::vector<std::uint8_t> full;
+        const auto start_packets = srv.stats().packets_in;
+        for (std::size_t i = 0; i < 32; ++i) {
+            const auto n = i == 30 ? 1199u : 1200u;
+            const auto part = std::span(payload).subspan(full.size(), n);
+            check(cli.write_stream(full_id, part, i == 31) == n, "Queue a packet-sized STREAM");
+            pump_pair(1, 500'000LL);
+            check(srv.read_stream(full_id, full, 1200, fin) == n && fin == (i == 31),
+                  "Terminal STREAM without LEN preserves its exact boundary and FIN");
+        }
+        check(srv.stats().packets_in == start_packets + 32 &&
+              std::ranges::equal(full, std::span(payload).first(full.size())),
+              "Thirty-two packet-sized writes use thirty-two authenticated packets");
+
         // Graceful CONNECTION_CLOSE transitions peer to Draining
         cli.close(true, 0x0100, "graceful");
         pump_pair(2, 5'000'000LL);

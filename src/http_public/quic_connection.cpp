@@ -1423,11 +1423,21 @@ std::size_t QuicConnection::build_space_packet(
         ? (1 + peer_cid_.len + pn_len)
         : (1 + 4 + 1 + peer_cid_.len + 1 + local_scid_.len + (space == SpaceInitial ? 1 : 0) + 2 + pn_len);
     if (approx_hdr + AeadTagSize + 4 > max_bytes || max_bytes > dst.size()) return 0;
-    const std::size_t max_payload = max_bytes - approx_hdr - AeadTagSize;
+    std::size_t max_payload = max_bytes - approx_hdr - AeadTagSize;
 
     std::array<std::uint8_t, MaxUdpDatagramBytes> frame_buf;
     std::size_t flen = 0;
     auto rem_span = [&]() { return std::span(frame_buf).subspan(flen, max_payload - flen); };
+
+    // RFC 9000 §19.8: when LEN would spill data into a second packet, the
+    // remainder belongs to this STREAM. Seal that boundary against later frames.
+    const auto append_stream = [&](std::uint64_t sid, std::uint64_t offset,
+                                   std::span<const std::uint8_t> data, bool fin, std::size_t room) {
+        const bool include_length = room - data.size() >= 2;
+        const auto n = write_stream_frame(rem_span(), sid, offset, data, fin, include_length);
+        if (n && !include_length) max_payload = flen + n;
+        return n;
+    };
 
     SentPacket rec{};
     rec.pn = pn;
@@ -1595,11 +1605,12 @@ std::size_t QuicConnection::build_space_packet(
                     const std::size_t buf_off = static_cast<std::size_t>(sr.offset - st.tx_ack_base_off);
                     if (buf_off >= st.tx_buf.size()) { st.tx_retransmit.pop_front(); continue; }
                     const std::size_t max_len = std::min(sr.length, st.tx_buf.size() - buf_off);
-                    const std::size_t hdr_cost = 1 + varint_encoded_len(sid) + varint_encoded_len(sr.offset) + 2;
+                    const std::size_t hdr_cost = 1 + varint_encoded_len(sid) + (sr.offset ? varint_encoded_len(sr.offset) : 0);
                     if (max_payload - flen <= hdr_cost) break;
-                    const std::size_t take = std::min<std::size_t>(max_len, (max_payload - flen) - hdr_cost);
+                    const std::size_t room = max_payload - flen - hdr_cost;
+                    const std::size_t take = std::min(max_len, room);
                     const bool send_fin = st.tx_fin_retransmit && (sr.offset + take == st.tx_ack_base_off + st.tx_buf.size());
-                    const std::size_t n = write_stream_frame(rem_span(), sid, sr.offset, st.tx_buf.slice(buf_off, take), send_fin, true);
+                    const std::size_t n = append_stream(sid, sr.offset, st.tx_buf.slice(buf_off, take), send_fin, room);
                     if (n == 0) break;
                     flen += n;
                     rec.stream_chunks.push_back(SentStreamChunk{sid, sr.offset, take, send_fin});
@@ -1618,7 +1629,7 @@ std::size_t QuicConnection::build_space_packet(
                     const std::uint64_t stream_credit = (st.tx_max_data > st.tx_next_off) ? (st.tx_max_data - st.tx_next_off) : 0;
                     const std::uint64_t conn_credit = (conn_tx_max_data_ > conn_tx_sent_) ? (conn_tx_max_data_ - conn_tx_sent_) : 0;
                     const std::uint64_t credit = std::min(stream_credit, conn_credit);
-                    const std::size_t hdr_cost = 1 + varint_encoded_len(sid) + (st.tx_next_off > 0 ? varint_encoded_len(st.tx_next_off) : 0) + 2;
+                    const std::size_t hdr_cost = 1 + varint_encoded_len(sid) + (st.tx_next_off > 0 ? varint_encoded_len(st.tx_next_off) : 0);
                     if (max_payload - flen > hdr_cost || (need_fin_only && max_payload - flen >= hdr_cost)) {
                         const std::size_t room = (max_payload - flen) - hdr_cost;
                         const std::size_t avail_data = static_cast<std::size_t>(total_queued_end - st.tx_next_off);
@@ -1627,10 +1638,10 @@ std::size_t QuicConnection::build_space_packet(
                         const bool send_fin = reaches_end && ((st.tx_fin_queued && !st.tx_fin_sent) || st.tx_fin_retransmit);
                         if (take > 0 || send_fin) {
                             const std::size_t buf_off = static_cast<std::size_t>(st.tx_next_off - st.tx_ack_base_off);
-                            const std::size_t n = write_stream_frame(
-                                rem_span(), sid, st.tx_next_off,
+                            const std::size_t n = append_stream(
+                                sid, st.tx_next_off,
                                 take > 0 ? st.tx_buf.slice(buf_off, take) : std::span<const std::uint8_t>{},
-                                send_fin, true);
+                                send_fin, room);
                             if (n > 0) {
                                 flen += n;
                                 rec.stream_chunks.push_back(SentStreamChunk{sid, st.tx_next_off, take, send_fin});

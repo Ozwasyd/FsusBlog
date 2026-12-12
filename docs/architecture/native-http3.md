@@ -60,6 +60,7 @@
   - Batched datagram ingress (`sys::udp_recv_batch`, `recvmmsg` on Linux, nonblocking loop on macOS) reading batches of `64 × 2048 B` datagrams (up to 4 batch rounds per reactor turn).
   - On macOS, a peer with an active response can yield after one full send batch during receive processing. The response sweep resumes the peer. After a short read, the reactor can take one extra receive round within the existing four-round cap.
   - Linux egress can send consecutive equal-size datagrams to one endpoint as a segmented `sendmmsg` entry. It preserves original packet boundaries and reports the accepted original prefix, with ordinary sends available for unaccepted datagrams when a group is rejected.
+  - A final STREAM frame can consume the entire remaining payload without an explicit LEN field (RFC 9000 §19.8). This avoids splitting off one or two bytes into a separate protected datagram. Later frames cannot follow that stream in the same packet.
   - QUIC stream queues append payloads of at least 64 KiB directly into spare capacity. Small appends and appends that grow storage use the usual resize and copy path.
   - Lock-free `LockFreeMpscQueue<CompletedH3Resp>` for worker-lane completions.
 - **Full Pipeline & Security Parity**:
