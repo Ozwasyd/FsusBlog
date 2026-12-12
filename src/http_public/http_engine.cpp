@@ -651,7 +651,7 @@ private:
 
 } // namespace
 
-struct HttpServer::Impl {
+struct HttpServer::Impl : std::enable_shared_from_this<Impl> {
     Router& router;
     RequestPipelineConfig cfg;
     ImmediateConcurrencyLimiter query_limiter;
@@ -725,8 +725,6 @@ struct HttpServer::Impl {
             explicit operator bool() const noexcept { return st != nullptr; }
         };
 
-        void open() noexcept { state.store(0, std::memory_order_release); }
-
         [[nodiscard]] Guard try_enter() noexcept {
             std::uint64_t cur = state.load(std::memory_order_relaxed);
             for (;;) {
@@ -744,7 +742,9 @@ struct HttpServer::Impl {
             }
         }
     };
-    ResumeGate resume_gate;
+    // Never reopen a previous listener's continuation gate. Parked callbacks
+    // may outlive stop() and even a later bind_and_start() on the same server.
+    std::shared_ptr<ResumeGate> resume_gate;
 
     // CPU-heavy cold renders never park threads that are needed by DB/disk work.
     work::Pool general_work{4096};
@@ -824,7 +824,7 @@ struct HttpServer::Impl {
           cold_work(static_cast<std::size_t>(std::clamp(cfg.query_permits, 1, 4096))) {}
 
     void start_work_pool() {
-        resume_gate.open();
+        resume_gate = std::make_shared<ResumeGate>();
         std::size_t n = cfg.work_threads;
         if (n == 0) {
             unsigned hw = std::thread::hardware_concurrency();
@@ -850,7 +850,7 @@ struct HttpServer::Impl {
     void stop_work_pool() noexcept {
         internal_stop.store(true, std::memory_order_release);
         wake_all_reactors();
-        resume_gate.close_and_drain();
+        if (resume_gate) resume_gate->close_and_drain();
         general_work.close(true);
         cold_work.close(false); // Queued reads have no effects; the reactor is closing their sockets.
         bulk_export_work.close();
@@ -1307,6 +1307,101 @@ struct HttpServer::Impl {
             waiting_permit->emplace(std::move(*permit));
         }
         return resp;
+    }
+
+    // Only parked requests need a shared continuation. Keep the permit's
+    // owner alive until after the permit and the request have been destroyed.
+    template<class Publish>
+    struct HeldAdmission {
+        std::shared_ptr<Impl> owner;
+        std::shared_ptr<ResumeGate> gate;
+        std::optional<ImmediateConcurrencyLimiter::Permit> permit;
+        std::shared_ptr<Request> request;
+        std::stop_token cancel;
+        RouteMetadata meta;
+        Publish publish;
+        std::atomic_flag claimed{};
+
+        bool stopped() const noexcept {
+            return cancel.stop_requested() || owner->internal_stop.load(std::memory_order_acquire);
+        }
+        bool claim() noexcept {
+            return !stopped() && !claimed.test_and_set(std::memory_order_acq_rel);
+        }
+        void send(Response&& out) {
+            if (stopped()) return;
+            out.materialize_lifetime_guard();
+            publish(request, std::move(out));
+        }
+    };
+
+    // TCP and QUIC share admission, cancellation, lease checks and completion
+    // policy. Only the destination of the completion depends on the protocol.
+    // The server holds each reactor context through gate closure and worker join.
+    template<class Publish>
+    bool enqueue_request(WorkerLane lane, const std::shared_ptr<Request>& request,
+                         Router::MatchResult matched, bool already_admitted,
+                         const std::stop_token& cancel, Publish publish) {
+        return post_task(lane, cancel,
+            [this, lane, req = request, matched, already_admitted, cancel, publish]() mutable {
+                if (cancel.stop_requested()) return;
+                std::optional<ImmediateConcurrencyLimiter::Permit> permit;
+                req->allow_deferred_response = true;
+                auto resp = dispatch_internal(*req, &matched, false, already_admitted, &permit);
+                if (cancel.stop_requested() || internal_stop.load(std::memory_order_acquire)) return;
+                if (!resp.is_deferred()) [[likely]] {
+                    if (lane == WorkerLane::BulkExport && req->method != Method::Head && !hold_bulk_send_budget(resp))
+                        resp = make_pipeline_error(*req, 503, "Bulk export sending capacity busy.");
+                    resp.materialize_lifetime_guard();
+                    publish(std::move(req), std::move(resp));
+                    return;
+                }
+
+                std::shared_ptr<HeldAdmission<Publish>> held;
+                try {
+                    held = std::make_shared<HeldAdmission<Publish>>(
+                        shared_from_this(), resume_gate, std::move(permit), req, cancel, matched.meta, publish);
+                    if (resp.deferred_work) {
+                        auto post = [held](std::function<void()> work) {
+                            auto guard = held->gate->try_enter();
+                            if (!guard || held->stopped() || held->claimed.test(std::memory_order_acquire)) return false;
+                            return held->owner->general_work.enqueue_inline([held, work = std::move(work)] {
+                                if (!held->stopped() && !held->claimed.test(std::memory_order_acquire)) work();
+                            });
+                        };
+                        auto resume = [held](Response::DeferredWork work) {
+                            auto guard = held->gate->try_enter();
+                            if (!guard || !held->claim()) return;
+                            if (held->owner->general_work.enqueue_inline([held, work = std::move(work)] {
+                                if (held->stopped()) return;
+                                auto& impl = *held->owner;
+                                held->send(impl.invoke_and_finish(*held->request, held->meta, false, [&] {
+                                    if (impl.cfg.lease_is_current && !impl.cfg.lease_is_current())
+                                        throw PublicUnavailableError();
+                                    return work();
+                                }));
+                            })) return;
+                            held->send(held->owner->make_pipeline_error(
+                                *held->request, 503, "Server execution queue saturated."));
+                        };
+                        (*resp.deferred_work)(*req, cancel, std::move(resume), std::move(post));
+                    } else {
+                        (*resp.deferred_registration)([held](Response out, std::exception_ptr error) {
+                            auto guard = held->gate->try_enter();
+                            if (!guard || !held->claim()) return;
+                            held->send(held->owner->invoke_and_finish(*held->request, held->meta, false, [&] {
+                                if (error) std::rethrow_exception(error);
+                                return std::move(out);
+                            }));
+                        });
+                    }
+                } catch (...) {
+                    // A registration may have already replied synchronously before throwing.
+                    if (held && !held->claim()) return;
+                    auto error = make_pipeline_error(*req, 500, "Internal server error.");
+                    publish(std::move(req), std::move(error));
+                }
+            });
     }
 
     Response dispatch(Request& req) {
@@ -3644,96 +3739,15 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 return true;
             };
 
-            // Shared async WorkPool execution engine (handles direct responses, deferred_work, and deferred_registration)
             auto enqueue_worker_execution = [&](
                 WorkerLane lane, int cfd, std::uint64_t cid, std::uint32_t h2_stream_id, bool ka,
-                bool already_admitted, std::shared_ptr<Request> req_ptr, Router::MatchResult matched,
-                std::stop_token cancel) -> bool {
-                return impl_->post_task(lane, cancel, [this, worker_ctxs, wi, cfd, cid, h2_stream_id, ka, already_admitted,
-                                     req_ptr, matched = std::move(matched), cancel, lane]() {
-                    if (cancel.stop_requested()) return;
-                    auto send = [worker_ctxs, wi, cfd, cid, h2_stream_id, ka, req_ptr, cancel](Response resp) {
-                        if (cancel.stop_requested()) {
-                            return;
-                        }
-                        resp.materialize_lifetime_guard();
-                        auto& dst_ctx = *(*worker_ctxs)[wi];
-                        dst_ctx.completed.emplace(cfd, cid, h2_stream_id, ka, req_ptr, std::move(resp));
-                        dst_ctx.poller.wake();
-                    };
-
-                    std::optional<ImmediateConcurrencyLimiter::Permit> permit;
-                    req_ptr->allow_deferred_response = true;
-                    Response resp = impl_->dispatch_internal(*req_ptr, &matched, false, already_admitted, &permit);
-                    if (!resp.is_deferred()) {
-                        if (cancel.stop_requested()) {
-                            return;
-                        }
-                        if (lane == WorkerLane::BulkExport && req_ptr->method != Method::Head &&
-                            !impl_->hold_bulk_send_budget(resp)) {
-                            resp = impl_->make_pipeline_error(*req_ptr, 503, "Bulk export sending capacity busy.");
-                        }
-                        send(std::move(resp));
-                        return;
-                    }
-
-                    if (resp.deferred_work) {
-                        try {
-                            struct HeldAdmission {
-                                std::shared_ptr<Impl> impl;
-                                std::optional<ImmediateConcurrencyLimiter::Permit> permit;
-                            };
-                            auto held = std::make_shared<HeldAdmission>(impl_, std::move(permit));
-                            auto* impl = held->impl.get();
-                            const auto meta = matched.meta;
-                            auto post = [impl, held, cancel](std::function<void()> work) -> bool {
-                                auto rg = impl->resume_gate.try_enter();
-                                if (!rg || cancel.stop_requested()) return false;
-                                return impl->general_work.enqueue_inline([impl, held, cancel, work = std::move(work)] {
-                                    if (!cancel.stop_requested() &&
-                                        !impl->internal_stop.load(std::memory_order_acquire)) work();
-                                });
-                            };
-                            (*resp.deferred_work)(*req_ptr, cancel,
-                                [impl, req_ptr, meta, send, held, cancel](Response::DeferredWork work) {
-                                    auto rg = impl->resume_gate.try_enter();
-                                    if (!rg || cancel.stop_requested()) return;
-                                    if (impl->general_work.enqueue_inline([impl, req_ptr, meta, send, held, cancel,
-                                                                    work = std::move(work)] {
-                                        if (cancel.stop_requested() ||
-                                            impl->internal_stop.load(std::memory_order_acquire)) return;
-                                        auto out = impl->invoke_and_finish(*req_ptr, meta, false, [&] {
-                                            if (impl->cfg.lease_is_current && !impl->cfg.lease_is_current())
-                                                throw PublicUnavailableError();
-                                            return work();
-                                        });
-                                        send(std::move(out));
-                                    })) return;
-                                    send(impl->make_pipeline_error(*req_ptr, 503, "Server execution queue saturated."));
-                                }, std::move(post));
-                        } catch (...) {
-                            send(impl_->make_pipeline_error(*req_ptr, 500, "Internal server error."));
-                        }
-                        return;
-                    }
-
-                    // Deferred SingleFlight registration (cold article cache followers).
-                    try {
-                        auto held = std::make_shared<decltype(permit)>(std::move(permit));
-                        const auto meta = matched.meta;
-                        (*resp.deferred_registration)([this, req_ptr, meta, send, held, cancel](Response out, std::exception_ptr error) {
-                            if (cancel.stop_requested()) {
-                                return;
-                            }
-                            send(impl_->invoke_and_finish(*req_ptr, meta, false, [&] {
-                                if (error) std::rethrow_exception(error);
-                                return std::move(out);
-                            }));
-                        });
-                    } catch (...) {
-                        send(impl_->make_pipeline_error(*req_ptr, 500, "Internal server error."));
-                    }
-                });
+                bool already_admitted, const std::shared_ptr<Request>& req_ptr, Router::MatchResult matched,
+                const std::stop_token& cancel) {
+                return impl_->enqueue_request(lane, req_ptr, matched, already_admitted, cancel,
+                    [&wctx, cfd, cid, h2_stream_id, ka](std::shared_ptr<Request> request, Response&& out) {
+                        wctx.completed.emplace(cfd, cid, h2_stream_id, ka, std::move(request), std::move(out));
+                        wctx.poller.wake();
+                    });
             };
 
             auto offload_to_work_pool = [&](ConnState& cs, Request& req, Router::MatchResult matched, std::int64_t now_ns, bool already_admitted, WorkerLane lane) -> bool {
@@ -5300,89 +5314,11 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     req_ptr->bulk_export_send_used = &impl_->bulk_send_budget->outstanding;
                 }
 
-                const bool ok = impl_->post_task(lane, cancel, [this, h3_ctx, cid, stream_id, already_admitted, req_ptr,
-                                              matched = std::move(matched), cancel, lane]() {
-                    if (cancel.stop_requested()) return;
-                    auto send = [h3_ctx, cid, stream_id, req_ptr, cancel](Response resp) {
-                        if (cancel.stop_requested()) {
-                            return;
-                        }
-                        resp.materialize_lifetime_guard();
-                        h3_ctx->completed.emplace(cid, stream_id, req_ptr, std::move(resp));
-                        h3_ctx->poller.wake();
-                    };
-
-                    std::optional<ImmediateConcurrencyLimiter::Permit> permit;
-                    req_ptr->allow_deferred_response = true;
-                    Response resp = impl_->dispatch_internal(*req_ptr, &matched, false, already_admitted, &permit);
-                    if (!resp.is_deferred()) {
-                        if (cancel.stop_requested()) {
-                            return;
-                        }
-                        if (lane == WorkerLane::BulkExport && req_ptr->method != Method::Head &&
-                            !impl_->hold_bulk_send_budget(resp)) {
-                            resp = impl_->make_pipeline_error(*req_ptr, 503, "Bulk export sending capacity busy.");
-                        }
-                        send(std::move(resp));
-                        return;
-                    }
-
-                    if (resp.deferred_work) {
-                        try {
-                            struct HeldAdmission {
-                                std::shared_ptr<Impl> impl;
-                                std::optional<ImmediateConcurrencyLimiter::Permit> permit;
-                            };
-                            auto held = std::make_shared<HeldAdmission>(impl_, std::move(permit));
-                            auto* impl = held->impl.get();
-                            const auto meta = matched.meta;
-                            auto post = [impl, held, cancel](std::function<void()> work) -> bool {
-                                auto rg = impl->resume_gate.try_enter();
-                                if (!rg || cancel.stop_requested()) return false;
-                                return impl->general_work.enqueue_inline([impl, held, cancel, work = std::move(work)] {
-                                    if (!cancel.stop_requested() &&
-                                        !impl->internal_stop.load(std::memory_order_acquire)) work();
-                                });
-                            };
-                            (*resp.deferred_work)(*req_ptr, cancel,
-                                [impl, req_ptr, meta, send, held, cancel](Response::DeferredWork work) {
-                                    auto rg = impl->resume_gate.try_enter();
-                                    if (!rg || cancel.stop_requested()) return;
-                                    if (impl->general_work.enqueue_inline([impl, req_ptr, meta, send, held, cancel,
-                                                                    work = std::move(work)] {
-                                        if (cancel.stop_requested() ||
-                                            impl->internal_stop.load(std::memory_order_acquire)) return;
-                                        auto out = impl->invoke_and_finish(*req_ptr, meta, false, [&] {
-                                            if (impl->cfg.lease_is_current && !impl->cfg.lease_is_current())
-                                                throw PublicUnavailableError();
-                                            return work();
-                                        });
-                                        send(std::move(out));
-                                    })) return;
-                                    send(impl->make_pipeline_error(*req_ptr, 503, "Server execution queue saturated."));
-                                }, std::move(post));
-                        } catch (...) {
-                            send(impl_->make_pipeline_error(*req_ptr, 500, "Internal server error."));
-                        }
-                        return;
-                    }
-
-                    try {
-                        auto held = std::make_shared<decltype(permit)>(std::move(permit));
-                        const auto meta = matched.meta;
-                        (*resp.deferred_registration)([this, req_ptr, meta, send, held, cancel](Response out, std::exception_ptr error) {
-                            if (cancel.stop_requested()) {
-                                return;
-                            }
-                            send(impl_->invoke_and_finish(*req_ptr, meta, false, [&] {
-                                if (error) std::rethrow_exception(error);
-                                return std::move(out);
-                            }));
-                        });
-                    } catch (...) {
-                        send(impl_->make_pipeline_error(*req_ptr, 500, "Internal server error."));
-                    }
-                });
+                const bool ok = impl_->enqueue_request(lane, req_ptr, matched, already_admitted, cancel,
+                    [ctx = h3_ctx.get(), cid, stream_id](std::shared_ptr<Request> request, Response&& out) {
+                        ctx->completed.emplace(cid, stream_id, std::move(request), std::move(out));
+                        ctx->poller.wake();
+                    });
 
                 if (!ok) {
                     peer.in_flight_cancels.erase(stream_id);

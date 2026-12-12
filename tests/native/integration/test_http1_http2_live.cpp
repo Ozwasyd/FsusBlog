@@ -93,6 +93,83 @@ void test_http1_tls_file_pipeline() {
     server.stop();
 }
 
+void test_http1_deferred_lifecycle() {
+    using namespace std::chrono_literals;
+    using Reply = http::Response::DeferredReply;
+    using Resume = http::Response::DeferredResume;
+    using Post = http::Response::DeferredPost;
+    std::promise<Reply> parked_reply;
+    auto reply_ready = parked_reply.get_future();
+    std::promise<std::pair<Resume, Post>> parked_work;
+    auto work_ready = parked_work.get_future();
+    std::atomic<unsigned> resumed{0}, leases{0};
+    http::Router router;
+    router.add(http::Method::Get, "/twice", [](const auto&) {
+        http::Response pending;
+        pending.deferred_registration = std::make_shared<http::Response::DeferredRegistration>([](Reply reply) {
+            reply(http::Response::text("first"), {});
+            reply(http::Response::text("duplicate"), {});
+            throw std::runtime_error("registration failed after synchronous completion");
+        });
+        return pending;
+    });
+    router.add(http::Method::Get, "/parked", [&](const auto&) {
+        http::Response pending;
+        pending.deferred_registration = std::make_shared<http::Response::DeferredRegistration>(
+            [&](Reply reply) { parked_reply.set_value(std::move(reply)); });
+        return pending;
+    });
+    router.add(http::Method::Get, "/work", [&](const auto&) {
+        http::Response pending;
+        pending.deferred_work = std::make_shared<http::Response::DeferredWorkRegistration>(
+            [&](const auto&, std::stop_token, Resume resume, Post post) {
+                parked_work.set_value({std::move(resume), std::move(post)});
+            });
+        return pending;
+    });
+    router.add(http::Method::Get, "/ok", [](const auto&) { return http::Response::text("fresh"); });
+    http::RequestPipelineConfig cfg;
+    cfg.work_threads = 2;
+    cfg.lease_is_current = [&] { ++leases; return true; };
+    auto server = std::make_unique<http::HttpServer>(router, std::move(cfg));
+    server->bind_and_start("127.0.0.1", 0, 1);
+    auto request = [&](std::string_view path) {
+        auto socket = sys::BlockingSocket::connect_tcp("127.0.0.1", server->bound_port(), 3000);
+        socket.write_all(as_bytes(std::format("GET /{} HTTP/1.1\r\nHost: localhost\r\n\r\n", path)));
+        return socket;
+    };
+    auto twice = request("twice");
+    twice.write_all(as_bytes("GET /ok HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"));
+    const auto first = read_loopback_response(twice, "GET");
+    const auto second = read_loopback_response(twice, "GET");
+    require(first.status == 200 && std::ranges::equal(first.body, as_bytes("first")) &&
+            second.status == 200 && std::ranges::equal(second.body, as_bytes("fresh")),
+            "A second callback and a subsequent exception cannot replace the next pipeline reply");
+
+    auto awaiting_reply = request("parked");
+    auto awaiting_work = request("work");
+    require(reply_ready.wait_for(3s) == std::future_status::ready &&
+            work_ready.wait_for(3s) == std::future_status::ready, "Park both forms of deferred completion");
+    auto reply = reply_ready.get();
+    auto [resume, post] = work_ready.get();
+    server->stop();
+    server->bind_and_start("127.0.0.1", 0, 1);
+    auto late = [&] {
+        require(!post([&] { ++resumed; }), "A prior listener cannot post to a replacement pool");
+        resume([&] { ++resumed; return http::Response::text("expired"); });
+        const auto before = leases.load();
+        reply(http::Response::text("expired"), {});
+        require(leases.load() == before, "An expired callback never enters the application pipeline");
+    };
+    late();
+    const auto fresh = http_loopback_request(server->bound_port(), "GET", "/ok");
+    require(fresh.status == 200 && std::ranges::equal(fresh.body, as_bytes("fresh")),
+            "New listener accepts its own worker completions");
+    server.reset();
+    late();
+    require(resumed == 0, "Late callbacks stay inert after restart and server destruction");
+}
+
 void test_http1_fragmented_body_pipeline() {
     http::Router router;
     router.add(http::Method::Post, "/frag", [](const http::Request& req) {
@@ -1409,6 +1486,7 @@ void test_phase43_static_dist_cache_and_fallback() {
 
 // Opt-in topology probe, not an absolute latency gate or a production load test.
 
+const fsus::test::Registrar reg_h1_deferred{"http1", "deferred_lifecycle", fsus::test::Tier::Fast, test_http1_deferred_lifecycle};
 const fsus::test::Registrar reg_h1_tls_file{"http1", "tls_file_pipeline", fsus::test::Tier::Fast, test_http1_tls_file_pipeline};
 const fsus::test::Registrar reg_h1_frag{"http1", "fragmented_body_pipeline", fsus::test::Tier::Fast, test_http1_fragmented_body_pipeline};
 const fsus::test::Registrar reg_ws_proxy{"http1", "websocket_trusted_loopback_proxy", fsus::test::Tier::Fast, test_websocket_trusted_loopback_proxy};

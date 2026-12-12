@@ -30,6 +30,8 @@ FsusBlogV3 achieves zero-database-hit public hot reads and strict tail-latency i
 
 The `fsus.http.work` module keeps the six-entry bulk queue separate so only exports take a mutex to compact cancelled entries. General, cold and file queues use bounded MPMC rings. Each 256-byte slot includes a sequence number and space for a 224-byte callable. Construction and movement must be nonthrowing. Producers construct directly in reserved slots, then publish the slot and advance a wake generation. Workers sample the generation before a final queue check and wait only while it remains unchanged. Shutdown closes the producer gate, waits for admitted publications and then drains or discards queued work. Handler exceptions remain contained at the worker boundary.
 
+All HTTP versions use the same worker dispatch and lease checks. Immediate replies transfer the request directly to the owning reactor. A parked request keeps its admission permit and a reference to the running server. Its completion can be claimed once. Stopping the listener permanently closes that run's callback gate before joining workers or destroying reactor queues. A new listener receives a fresh gate, so a late reply cannot post work to the new pool.
+
 ## 2. Wait-Free Striped RCU & Off-Reactor Reclamation
 
 Defined in `src/base/types.cppm` (`WaitFreeStripedRcu<T, NumStripes, NumSlots>`):
