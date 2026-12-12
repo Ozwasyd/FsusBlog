@@ -1206,6 +1206,71 @@ void test_phase38_slh_kem_dsa_parity() {
     std::cout << "  [PASS] Phase 38 SLH-DSA Unified LPT/Layer6-Cache, ML-KEM 2-Way Decaps & ML-DSA Speculative ExpandMask\n";
 }
 
+// Cross the actual traffic-key limit in both directions. Exercise the fixed
+// output API at the boundary where a burst needs an additional control record.
+void test_tls13_key_update_soak() {
+    using Server = tls::Tls13TcpServer;
+    tls::TlsTcpServerConfig scfg{};
+    scfg.identity = std::make_shared<crypto::TlsIdentity>(tls::generate_self_signed_mldsa65_identity("localhost"));
+    scfg.supported_alpns = {"h2"};
+    tls::TlsTcpClientConfig ccfg{};
+    ccfg.sni = "localhost";
+    ccfg.alpns = {"h2"};
+    ccfg.verify_peer = true;
+    ccfg.verify_hostname = true;
+    ccfg.trust_roots_der = {scfg.identity->cert_chain_der.front()};
+    Server server(scfg);
+    tls::Tls13TcpClient client(ccfg);
+    std::vector<std::uint8_t> c2s, s2c, client_text;
+    std::string server_text;
+    client.start(c2s);
+    for (int i = 0; i < 8 && !server.is_complete(); ++i) {
+        require(server.feed_encrypted(c2s, server_text, s2c), "TLS rotation server handshake");
+        c2s.clear();
+        require(client.feed_encrypted(s2c, client_text, c2s), "TLS rotation client handshake");
+        s2c.clear();
+    }
+    require(client.is_complete() && server.is_complete() && client.take_received_ticket().has_value(),
+            "One NewSessionTicket uses the first server application nonce");
+
+    constexpr std::size_t limit = 1u << 23;
+    std::array<std::uint8_t, 1> byte{};
+    const std::array parts{std::span<const std::uint8_t>(byte)};
+    std::array<std::uint8_t, 1 + Server::kRecordOverhead> wire;
+    for (std::size_t i = 0; i < limit - 2; ++i) {
+        byte[0] = static_cast<std::uint8_t>(i * 17);
+        client_text.clear();
+        if (server.encrypt_app_data_into(parts, wire.data(), wire.size()) != wire.size() ||
+            !client.feed_encrypted(wire, client_text, c2s) || client_text.size() != 1 || client_text[0] != byte[0]) {
+            require(false, "TCP TLS record lost before automatic rotation");
+        }
+    }
+    std::vector<std::uint8_t> payload(Server::kMaxRecordPlaintext + 1, 0x3a);
+    const std::array batch{std::span<const std::uint8_t>(payload)};
+    s2c.assign(payload.size() + 2 * Server::kRecordOverhead + Server::kKeyUpdateWireBytes, 0xaa);
+    require(server.encrypt_app_data_burst(batch, std::span(s2c).first(s2c.size() - 1)) == 0 &&
+            std::ranges::all_of(s2c, [](auto v) { return v == 0xaa; }),
+            "Short TLS burst cannot consume a traffic key or write a partial KeyUpdate");
+    client_text.clear();
+    require(server.encrypt_app_data_burst(batch, s2c) == s2c.size() &&
+            client.feed_encrypted(std::span(s2c).first(11), client_text, c2s) && client_text.empty() &&
+            client.feed_encrypted(std::span(s2c).subspan(11), client_text, c2s) && client_text == payload,
+            "Split KeyUpdate precedes the full two-record burst");
+    s2c.clear();
+    for (std::size_t i = 0; i <= limit; ++i) {
+        c2s.clear();
+        server_text.clear();
+        byte[0] = static_cast<std::uint8_t>(i * 31);
+        client.encrypt_app_data(byte, c2s);
+        const auto expected = wire.size() + (i == limit ? Server::kKeyUpdateWireBytes : 0);
+        if (c2s.size() != expected || !server.feed_encrypted(c2s, server_text, s2c) ||
+            server_text.size() != 1 || static_cast<std::uint8_t>(server_text[0]) != byte[0]) {
+            require(false, "Vector-backed TLS key rotation changed application data");
+        }
+    }
+    require(s2c.empty(), "An unrequested update does not create a reply loop");
+}
+
 void test_phase43_tls13_psk_resumption() {
     auto mldsa_id = std::make_shared<crypto::TlsIdentity>(
         tls::generate_self_signed_mldsa65_identity("resume.fsus.test"));
@@ -1346,6 +1411,7 @@ const fsus::test::Registrar reg_pqc_life{"pqc", "mlkem768_mldsa65_slhdsa_lifecyc
 const fsus::test::Registrar reg_pqc_sec{"pqc", "secure_mem_drbg_envelope_v3", fsus::test::Tier::Fast, test_pqc_secure_mem_drbg_and_envelope_v3};
 const fsus::test::Registrar reg_pqc_ct{"pqc", "dudect_constant_time", fsus::test::Tier::Fast, test_pqc_dudect_constant_time};
 const fsus::test::Registrar reg_pqc_hsm{"pqc", "pkcs11_hsm_and_keystore", fsus::test::Tier::Fast, test_pqc_pkcs11_hsm_and_keystore};
+const fsus::test::Registrar reg_tls_key_soak{"pqc", "tls13_key_update_soak", fsus::test::Tier::Soak, test_tls13_key_update_soak};
 const fsus::test::Registrar reg_pqc_tls{"pqc", "tls13_tcp_and_x509", fsus::test::Tier::Fast, test_pqc_tls13_tcp_and_x509};
 const fsus::test::Registrar reg_pqc_webauthn{"pqc", "webauthn_cose_mldsa65", fsus::test::Tier::Fast, test_pqc_webauthn_cose_mldsa65};
 const fsus::test::Registrar reg_pqc_p30{"pqc", "phase30_flat_lru_and_key_zeroization", fsus::test::Tier::Fast, test_phase30_flat_lru_and_key_zeroization};

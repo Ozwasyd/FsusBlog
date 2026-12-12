@@ -271,7 +271,8 @@ public:
     static constexpr std::size_t kRecordOverhead = 5 + 1 + 16; // header, inner type, AES-GCM tag
     static constexpr std::size_t kBurstMaxParts = 64;
     static constexpr std::size_t kBurstPlaintext = 4 * kMaxRecordPlaintext;
-    static constexpr std::size_t kBurstWireBytes = 4 * (kMaxRecordPlaintext + kRecordOverhead);
+    static constexpr std::size_t kKeyUpdateWireBytes = 5 + kRecordOverhead;
+    static constexpr std::size_t kBurstWireBytes = 4 * (kMaxRecordPlaintext + kRecordOverhead) + kKeyUpdateWireBytes;
 
     explicit Tls13TcpServer(TlsTcpServerConfig cfg);
     ~Tls13TcpServer() noexcept;
@@ -303,13 +304,14 @@ public:
     void encrypt_app_data(std::span<const std::uint8_t> plain, std::vector<std::uint8_t>& out_wire_tx);
     // Zero-copy coalesced scatter-gather encryption packing multiple spans into minimal <=16 KiB TLS 1.3 records.
     void encrypt_app_data_iov(std::span<const std::span<const std::uint8_t>> parts, std::vector<std::uint8_t>& out_wire_tx);
-    // Zero-allocation single-record encryption directly into caller stack buffer (returns wire bytes written, or 0 if too large/unready).
+    // Seal one application record plus an optional leading KeyUpdate. A short
+    // destination returns zero without writing bytes or changing keys.
     [[nodiscard]] std::size_t encrypt_app_data_into(
         std::span<const std::span<const std::uint8_t>> parts,
         std::uint8_t* dst,
         std::size_t dst_cap) noexcept;
 
-    // Seal up to four contiguous records without allocating. The destination must not overlap
+    // Seal up to four application records plus an optional KeyUpdate. The destination must not overlap
     // the input. Rejection returns zero before writing or consuming any record sequence number.
     [[nodiscard]] std::size_t encrypt_app_data_burst(
         std::span<const std::span<const std::uint8_t>> parts, std::span<std::uint8_t> dst) noexcept;

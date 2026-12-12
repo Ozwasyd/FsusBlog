@@ -25,6 +25,11 @@ constexpr std::uint8_t kHsCertificateVerify   = 15;
 constexpr std::uint8_t kHsFinished            = 20;
 constexpr std::uint8_t kHsKeyUpdate           = 24;
 
+// RFC 8446 §5.5 permits 2^24.5 full AES-GCM records. Leave ample margin
+// on local sends and accept interoperable peers up to the specified limit.
+constexpr std::uint64_t kRotateAfterRecords = 1ULL << 23;
+constexpr std::uint64_t kMaxReceivedRecords = 23'726'566;
+
 constexpr std::uint16_t kExtServerName         = 0x0000u;
 constexpr std::uint16_t kExtSupportedGroups    = 0x000Au;
 constexpr std::uint16_t kExtSigAlgs            = 0x000Du;
@@ -375,6 +380,7 @@ template <typename Keys>
 OpenedRecord open_tls_record(Keys& keys, std::span<const std::uint8_t> record,
                              std::uint8_t* dst, bool fragmented_handshake) noexcept {
     const auto n = record.size() - 5 - 16;
+    if (keys.seq >= kMaxReceivedRecords) [[unlikely]] return {0, 0, kAlertUnexpectedMessage};
     const auto nonce = make_record_nonce(keys.iv, keys.seq++);
     if (!keys.aead.open(nonce, record.first<5>(), record.subspan(5, n), record.last<16>(), dst)) [[unlikely]] {
         sec::secure_zero(dst, n);
@@ -406,6 +412,23 @@ void seal_tls_record(RecordKeysT& keys, std::uint8_t inner_type,
     const auto nonce = make_record_nonce(keys.iv, keys.seq++);
     keys.aead.seal_with_trailer(nonce, hdr, parts, inner_type, dst + hdr.size(), tag);
     std::memcpy(dst + hdr.size() + plaintext + 1u, tag.data(), tag.size());
+}
+
+// KeyUpdate is the final record under the current write key. Its receiver
+// switches to sequence zero before reading any subsequent application bytes.
+template <typename Keys>
+void seal_key_update(Keys& keys, std::uint8_t* dst) noexcept {
+    constexpr std::array<std::uint8_t, 5> message{kHsKeyUpdate, 0, 0, 1, 0};
+    const std::array parts{std::span<const std::uint8_t>(message)};
+    seal_tls_record(keys, kRecHandshake, parts, message.size(), dst);
+    keys.rotate(keys.hash_len == 48 ? kCipherAes256GcmSha384 : kCipherAes128GcmSha256);
+}
+
+template <typename Keys>
+void append_key_update(Keys& keys, std::vector<std::uint8_t>& out) {
+    const auto offset = out.size();
+    out.resize(offset + Tls13TcpServer::kKeyUpdateWireBytes);
+    seal_key_update(keys, out.data() + offset);
 }
 
 template <typename RecordKeysT, typename Allocate>
@@ -459,6 +482,9 @@ void seal_tls_records_iov(
     const auto reserve_target = out_tx.size() + total_plain + num_recs * Tls13TcpServer::kRecordOverhead;
     if (out_tx.capacity() < reserve_target) out_tx.reserve(reserve_target);
     auto append = [&](std::size_t bytes) {
+        if (inner_type == kRecApplicationData && keys.seq >= kRotateAfterRecords) [[unlikely]] {
+            append_key_update(keys, out_tx);
+        }
         const auto off = out_tx.size();
         out_tx.resize(off + bytes);
         return out_tx.data() + off;
@@ -646,9 +672,11 @@ std::size_t Tls13TcpServer::encrypt_app_data_into(
         if (sp.size() > kMaxRecordPlaintext - total_plain) return 0;
         total_plain += sp.size();
     }
-    if (!total_plain || total_plain + kRecordOverhead > dst_cap) return 0;
-    seal_tls_record(tx_app_keys_, kRecApplicationData, parts, total_plain, dst);
-    return total_plain + kRecordOverhead;
+    const auto prefix = tx_app_keys_.seq >= kRotateAfterRecords ? kKeyUpdateWireBytes : 0;
+    if (!total_plain || prefix + total_plain + kRecordOverhead > dst_cap) return 0;
+    if (prefix) [[unlikely]] seal_key_update(tx_app_keys_, dst);
+    seal_tls_record(tx_app_keys_, kRecApplicationData, parts, total_plain, dst + prefix);
+    return prefix + total_plain + kRecordOverhead;
 }
 
 std::size_t Tls13TcpServer::encrypt_app_data_burst(
@@ -661,8 +689,13 @@ std::size_t Tls13TcpServer::encrypt_app_data_burst(
     }
     // The part count bound guarantees no record has to split for lack of span slots.
     const auto records = (total_plain + kMaxRecordPlaintext - 1) / kMaxRecordPlaintext;
-    const auto wire_size = total_plain + records * kRecordOverhead;
+    const auto prefix = tx_app_keys_.seq + records > kRotateAfterRecords ? kKeyUpdateWireBytes : 0;
+    const auto wire_size = prefix + total_plain + records * kRecordOverhead;
     if (!total_plain || wire_size > dst.size()) return 0;
+    if (prefix) [[unlikely]] {
+        seal_key_update(tx_app_keys_, dst.data());
+        dst = dst.subspan(prefix);
+    }
     if (records == 1) [[likely]] {
         seal_tls_record(tx_app_keys_, kRecApplicationData, parts, total_plain, dst.data());
     } else {
@@ -824,12 +857,7 @@ bool Tls13TcpServer::process_handshake_bytes(std::span<const std::uint8_t> data,
                     return fail_with_alert(kAlertIllegalParameter, "Invalid TLS KeyUpdate", out_tx);
                 }
                 rx_app_keys_.rotate(cipher_);
-                if (body[0] == 1) {
-                    const std::array<std::uint8_t, 1> ku_resp = {0u};
-                    auto ku_msg = wrap_hs_msg(kHsKeyUpdate, ku_resp);
-                    write_encrypted_record(tx_app_keys_, kRecHandshake, ku_msg, out_tx);
-                    tx_app_keys_.rotate(cipher_);
-                }
+                if (body[0] == 1) append_key_update(tx_app_keys_, out_tx);
             } else {
                 return fail_with_alert(kAlertUnexpectedMessage, "Unexpected post-handshake message", out_tx);
             }
@@ -1948,12 +1976,7 @@ bool Tls13TcpClient::process_handshake_bytes(std::span<const std::uint8_t> data,
             if (mtype == kHsKeyUpdate && encrypted) {
                 if (body.size() != 1 || body[0] > 1) return fail("Invalid TLS KeyUpdate");
                 rx_app_keys_.rotate(cipher_);
-                if (body[0] == 1) {
-                    const std::array<std::uint8_t, 1> ku = {0u};
-                    auto msg = wrap_hs_msg(kHsKeyUpdate, ku);
-                    write_encrypted_record(tx_app_keys_, kRecHandshake, msg, out_tx);
-                    tx_app_keys_.rotate(cipher_);
-                }
+                if (body[0] == 1) append_key_update(tx_app_keys_, out_tx);
                 continue;
             }
             return fail("Unexpected TLS post-handshake message");
