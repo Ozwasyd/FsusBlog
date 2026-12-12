@@ -71,6 +71,7 @@
 - Runs on a dedicated nonblocking UDP reactor thread inside `HttpServer`:
   - Up to `kMaxQuicConnections = 4096` concurrent QUIC connections.
   - The reactor applies completed file reads before UDP receive. The receive path or the active response sweep can send the ready file data in the same turn when pacing and flow control allow it.
+  - CID routing uses a per-reactor random hash seed and a fixed-width lookup for eight-byte server IDs. A table hit still requires full connection ID equality. Header protection, authenticated packet processing and endpoint validation run on the connection.
   - Batched datagram ingress (`sys::udp_recv_batch`, `recvmmsg` on Linux, nonblocking loop on macOS) reading batches of `64 × 2048 B` datagrams (up to 4 batch rounds per reactor turn).
   - On macOS, a peer with an active response can yield after one full send batch during receive processing. The response sweep resumes the peer. After a short read, the reactor can take one extra receive round within the existing four-round cap.
   - Linux egress can send consecutive equal-size datagrams to one endpoint as a segmented `sendmmsg` entry. It preserves original packet boundaries and reports the accepted original prefix, with ordinary sends available for unaccepted datagrams when a group is rejected.

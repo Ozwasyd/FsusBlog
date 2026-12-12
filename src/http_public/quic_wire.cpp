@@ -91,75 +91,54 @@ std::uint64_t decode_packet_number(std::uint64_t largest_pn, std::uint32_t trunc
     return candidate_pn;
 }
 
-bool parse_packet_header(
-    std::span<const std::uint8_t> datagram,
-    std::size_t expected_short_dcid_len,
-    ParsedPacketHeader& out) noexcept {
-    out = ParsedPacketHeader{};
-    if (datagram.empty()) return false;
+bool detail::parse_long_header(std::span<const std::uint8_t> datagram, ParsedPacketHeader& out) noexcept {
+    if (datagram.size() < 7) return false;
     const std::uint8_t first = datagram[0];
+    // Long Header (RFC 9000 §17.2)
+    out.version = read_u32_be(datagram.data() + 1);
+    std::size_t pos = 5;
+    const std::uint8_t dcid_len = datagram[pos++];
+    if (dcid_len > MaxConnectionIdLen || pos + dcid_len + 1 > datagram.size()) return false;
+    out.dcid.len = dcid_len;
+    if (dcid_len > 0) std::memcpy(out.dcid.bytes.data(), datagram.data() + pos, dcid_len);
+    pos += dcid_len;
+    const std::uint8_t scid_len = datagram[pos++];
+    if (scid_len > MaxConnectionIdLen || pos + scid_len > datagram.size()) return false;
+    out.scid.len = scid_len;
+    if (scid_len > 0) std::memcpy(out.scid.bytes.data(), datagram.data() + pos, scid_len);
+    pos += scid_len;
 
-    if ((first & 0x80u) != 0) {
-        // Long Header (RFC 9000 §17.2)
-        if (datagram.size() < 7) return false;
-        out.version = read_u32_be(datagram.data() + 1);
-        std::size_t pos = 5;
-        const std::uint8_t dcid_len = datagram[pos++];
-        if (dcid_len > MaxConnectionIdLen || pos + dcid_len + 1 > datagram.size()) return false;
-        out.dcid.len = dcid_len;
-        if (dcid_len > 0) std::memcpy(out.dcid.bytes.data(), datagram.data() + pos, dcid_len);
-        pos += dcid_len;
-        const std::uint8_t scid_len = datagram[pos++];
-        if (scid_len > MaxConnectionIdLen || pos + scid_len > datagram.size()) return false;
-        out.scid.len = scid_len;
-        if (scid_len > 0) std::memcpy(out.scid.bytes.data(), datagram.data() + pos, scid_len);
-        pos += scid_len;
-
-        if (out.version == 0) {
-            out.type = PacketType::VersionNegotiation;
-            out.pn_offset = pos;
-            out.payload_end = datagram.size();
-            return true;
-        }
-        // RFC 9000 §17.2: Fixed bit (0x40) MUST be 1 for QUIC v1 long headers.
-        if ((first & 0x40u) == 0) return false;
-
-        const std::uint8_t ltype = (first >> 4) & 0x03u;
-        if (ltype == 0) out.type = PacketType::Initial;
-        else if (ltype == 1) out.type = PacketType::ZeroRtt;
-        else if (ltype == 2) out.type = PacketType::Handshake;
-        else out.type = PacketType::Retry;
-
-        if (out.type == PacketType::Retry) {
-            out.pn_offset = pos;
-            out.payload_end = datagram.size();
-            return true;
-        }
-        if (out.type == PacketType::Initial) {
-            std::uint64_t token_len = 0;
-            if (!read_varint(datagram, pos, token_len) || token_len > datagram.size() - pos) return false;
-            out.token = datagram.subspan(pos, static_cast<std::size_t>(token_len));
-            pos += static_cast<std::size_t>(token_len);
-        }
-        std::uint64_t length = 0;
-        if (!read_varint(datagram, pos, length)) return false;
-        if (length > datagram.size() - pos) return false;
+    if (out.version == 0) {
+        out.type = PacketType::VersionNegotiation;
         out.pn_offset = pos;
-        out.payload_end = pos + static_cast<std::size_t>(length);
+        out.payload_end = datagram.size();
         return true;
     }
-
-    // Short Header 1-RTT (RFC 9000 §17.3)
+    // RFC 9000 §17.2: Fixed bit (0x40) MUST be 1 for QUIC v1 long headers.
     if ((first & 0x40u) == 0) return false;
-    if (expected_short_dcid_len > MaxConnectionIdLen || 1 + expected_short_dcid_len > datagram.size()) return false;
-    out.type = PacketType::OneRtt;
-    out.version = QuicVersion1;
-    out.dcid.len = static_cast<std::uint8_t>(expected_short_dcid_len);
-    if (expected_short_dcid_len > 0) {
-        std::memcpy(out.dcid.bytes.data(), datagram.data() + 1, expected_short_dcid_len);
+
+    const std::uint8_t ltype = (first >> 4) & 0x03u;
+    if (ltype == 0) out.type = PacketType::Initial;
+    else if (ltype == 1) out.type = PacketType::ZeroRtt;
+    else if (ltype == 2) out.type = PacketType::Handshake;
+    else out.type = PacketType::Retry;
+
+    if (out.type == PacketType::Retry) {
+        out.pn_offset = pos;
+        out.payload_end = datagram.size();
+        return true;
     }
-    out.pn_offset = 1 + expected_short_dcid_len;
-    out.payload_end = datagram.size();
+    if (out.type == PacketType::Initial) {
+        std::uint64_t token_len = 0;
+        if (!read_varint(datagram, pos, token_len) || token_len > datagram.size() - pos) return false;
+        out.token = datagram.subspan(pos, static_cast<std::size_t>(token_len));
+        pos += static_cast<std::size_t>(token_len);
+    }
+    std::uint64_t length = 0;
+    if (!read_varint(datagram, pos, length)) return false;
+    if (length > datagram.size() - pos) return false;
+    out.pn_offset = pos;
+    out.payload_end = pos + static_cast<std::size_t>(length);
     return true;
 }
 

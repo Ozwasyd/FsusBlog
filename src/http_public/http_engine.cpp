@@ -83,6 +83,9 @@ template <class Value>
 class FlatCidMap {
 public:
     explicit FlatCidMap(std::size_t initial_cap = 128) {
+        std::array<std::uint8_t, 8> seed;
+        drbg::fill_random(seed);
+        hash_cid.seed = std::bit_cast<std::uint64_t>(seed);
         rehash(std::max<std::size_t>(16, std::bit_ceil(initial_cap)));
     }
 
@@ -161,13 +164,11 @@ public:
 private:
     struct Slot {
         quic::ConnectionId key{};
-        Value val{};
         bool occupied = false;
+        Value val{};
     };
 
-    static std::size_t hash_cid(const quic::ConnectionId& cid) noexcept {
-        return quic::ConnectionIdHash{}(cid);
-    }
+    quic::ConnectionIdHash hash_cid;
 
     void rehash(std::size_t new_cap) {
         std::vector<Slot> next(new_cap);

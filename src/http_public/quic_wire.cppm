@@ -50,10 +50,23 @@ struct ConnectionId {
     [[nodiscard]] std::span<const std::uint8_t> span() const noexcept { return {bytes.data(), len}; }
     [[nodiscard]] bool empty() const noexcept { return len == 0; }
     [[nodiscard]] bool operator==(const ConnectionId& o) const noexcept {
-        return len == o.len && (len == 0 || std::memcmp(bytes.data(), o.bytes.data(), len) == 0);
+        if (len != o.len) return false;
+        if (len == ServerConnectionIdLen)
+            return std::memcmp(bytes.data(), o.bytes.data(), ServerConnectionIdLen) == 0;
+        return len == 0 || std::memcmp(bytes.data(), o.bytes.data(), len) == 0;
     }
-    [[nodiscard]] std::uint64_t hash64() const noexcept {
-        std::uint64_t h = 0x517CC1B727220A95ULL ^ (std::uint64_t{len} * 0x9E3779B97F4A7C15ULL);
+    [[nodiscard]] std::uint64_t hash64(std::uint64_t seed = 0) const noexcept {
+        if (len == ServerConnectionIdLen) {
+            // A fixed-size load and SplitMix64 finalizer for the hot path.
+            static_assert(ServerConnectionIdLen == sizeof(std::uint64_t));
+            std::uint64_t x;
+            std::memcpy(&x, bytes.data(), sizeof(x));
+            x = (x ^ seed) + 0x9E3779B97F4A7C15ULL;
+            x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
+            x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
+            return x ^ (x >> 31);
+        }
+        std::uint64_t h = seed ^ 0x517CC1B727220A95ULL ^ (std::uint64_t{len} * 0x9E3779B97F4A7C15ULL);
         for (std::size_t i = 0; i < len; ++i) {
             h = (h ^ bytes[i]) * 0x9E3779B97F4A7C15ULL;
             h ^= h >> 29;
@@ -63,8 +76,9 @@ struct ConnectionId {
 };
 
 struct ConnectionIdHash {
+    std::uint64_t seed = 0;
     [[nodiscard]] std::size_t operator()(const ConnectionId& cid) const noexcept {
-        return static_cast<std::size_t>(cid.hash64());
+        return static_cast<std::size_t>(cid.hash64(seed));
     }
 };
 
@@ -104,10 +118,31 @@ struct ParsedPacketHeader {
     std::size_t payload_end = 0; // Exact end offset of this packet inside the UDP datagram
 };
 
-[[nodiscard]] bool parse_packet_header(
+namespace detail {
+[[nodiscard]] bool parse_long_header(std::span<const std::uint8_t> datagram, ParsedPacketHeader& out) noexcept;
+}
+
+// The UDP router knows the server CID length at compile time. Keep the
+// short-header decoder shared with the connection and path validators.
+[[nodiscard]] inline bool parse_packet_header(
     std::span<const std::uint8_t> datagram,
     std::size_t expected_short_dcid_len,
-    ParsedPacketHeader& out) noexcept;
+    ParsedPacketHeader& out) noexcept {
+    out = {};
+    if (datagram.empty()) return false;
+    if ((datagram[0] & 0x80u) != 0) return detail::parse_long_header(datagram, out);
+    if (!(datagram[0] & 0x40u) || expected_short_dcid_len > MaxConnectionIdLen ||
+        1 + expected_short_dcid_len > datagram.size()) return false;
+    out.version = QuicVersion1;
+    out.dcid.len = static_cast<std::uint8_t>(expected_short_dcid_len);
+    if (expected_short_dcid_len == ServerConnectionIdLen)
+        std::memcpy(out.dcid.bytes.data(), datagram.data() + 1, ServerConnectionIdLen);
+    else if (expected_short_dcid_len)
+        std::memcpy(out.dcid.bytes.data(), datagram.data() + 1, expected_short_dcid_len);
+    out.pn_offset = 1 + expected_short_dcid_len;
+    out.payload_end = datagram.size();
+    return true;
+}
 
 // Writes unprotected Long Header (Initial / Handshake) with exact Length field (= pn_len + plaintext_len + 16).
 // Returns total header length (pn_offset + pn_len), or 0 on overflow.
