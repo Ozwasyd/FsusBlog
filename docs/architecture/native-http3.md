@@ -21,6 +21,7 @@
 
 - **Native TCP PQ-TLS 1.3 Record Engine (`fsus.tls`)**:
   - Full client and server TLS 1.3 state machine over TCP records (`0x17` encrypted records, `0x16` handshake, `0x15` alert, `0x14` middlebox CCS compat) shared by `fsusblog-server` TCP HTTPS (`ALPN h2` / `http/1.1`, `WSS`) and `fsus.pg` PostgreSQL `SSLRequest` (`sslmode=verify-full`, hostname/SAN check, CA chain validation, RFC 5929 channel binding for `SCRAM-SHA-256-PLUS`).
+  - Client, HTTP/1.1 and HTTP/2 reads share a record parser. It copies only a split record, authenticates complete records from the input buffer and enforces the 16,385-byte TLSInnerPlaintext limit including padding. Key transitions must end on a record boundary. Once protection is active, only an authenticated alert can signal a clean shutdown.
   - Automatic first-byte protocol sniffing on the TCP listener seamlessly handles plaintext (`h1`/`h2c` on loopback) or native TLS 1.3 (`ClientHello` byte `0x16`) when TLS certs are configured.
 - **Packet & Wire Codec (RFC 9000 / RFC 9001)**:
   - Each AES-GCM packet key has a hard limit of 2^23 seals. At 2^22 the confirmed connection attempts a 1-RTT key update, retaining packet numbers and header protection. Subsequent local rotations wait for an ACK in the new phase and three PTOs. If rotation is unavailable the final invocation is reserved for connection closure.

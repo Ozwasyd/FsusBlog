@@ -363,7 +363,6 @@ private:
     bool resumed_psk_ = false;
 
     std::vector<std::uint8_t> wire_rx_buf_;
-    std::size_t wire_rx_head_ = 0;
     std::vector<std::uint8_t> hs_rx_buf_;
     std::size_t hs_rx_head_ = 0;
     TlsTranscriptHash transcript_{};
@@ -380,8 +379,6 @@ private:
     bool fail_with_alert(std::uint8_t alert_desc, std::string_view reason, std::vector<std::uint8_t>& out_tx);
     void write_plaintext_record(std::uint8_t content_type, std::span<const std::uint8_t> payload, std::vector<std::uint8_t>& out_tx);
     void write_encrypted_record(RecordKeys& keys, std::uint8_t inner_type, std::span<const std::uint8_t> payload, std::vector<std::uint8_t>& out_tx);
-    [[nodiscard]] bool decrypt_record(RecordKeys& keys, std::span<const std::uint8_t, 5> hdr, std::span<const std::uint8_t> body,
-                                      std::uint8_t& out_inner_type, std::vector<std::uint8_t>& out_plain);
     [[nodiscard]] bool process_handshake_bytes(std::span<const std::uint8_t> data, bool encrypted, std::vector<std::uint8_t>& out_tx);
     [[nodiscard]] bool handle_client_hello(std::span<const std::uint8_t> full_msg, std::span<const std::uint8_t> body, std::vector<std::uint8_t>& out_tx);
     [[nodiscard]] bool handle_client_finished(std::span<const std::uint8_t> full_msg, std::span<const std::uint8_t> body, std::vector<std::uint8_t>& out_tx);
@@ -482,7 +479,6 @@ private:
     bool has_p256_kp_ = false;
 
     std::vector<std::uint8_t> wire_rx_buf_;
-    std::size_t wire_rx_head_ = 0;
     std::vector<std::uint8_t> hs_rx_buf_;
     std::size_t hs_rx_head_ = 0;
     TlsTranscriptHash transcript_{};
@@ -505,8 +501,6 @@ private:
     std::vector<std::uint8_t> build_client_hello(std::uint16_t hrr_group);
     void write_plaintext_record(std::uint8_t content_type, std::span<const std::uint8_t> payload, std::vector<std::uint8_t>& out_tx);
     void write_encrypted_record(RecordKeys& keys, std::uint8_t inner_type, std::span<const std::uint8_t> payload, std::vector<std::uint8_t>& out_tx);
-    [[nodiscard]] bool decrypt_record(RecordKeys& keys, std::span<const std::uint8_t, 5> hdr, std::span<const std::uint8_t> body,
-                                      std::uint8_t& out_inner_type, std::vector<std::uint8_t>& out_plain);
     [[nodiscard]] bool process_handshake_bytes(std::span<const std::uint8_t> data, bool encrypted, std::vector<std::uint8_t>& out_tx);
     [[nodiscard]] bool handle_server_hello(std::span<const std::uint8_t> full_msg, std::span<const std::uint8_t> body, std::vector<std::uint8_t>& out_tx);
 

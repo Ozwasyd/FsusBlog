@@ -592,7 +592,9 @@ void test_pqc_tls13_tcp_and_x509() {
           "RFC 5929 tls-server-end-point digest matches SHA-256 for ML-DSA-65 cert");
 
     // 2. Full PQ-TLS 1.3 TCP handshake (X25519MLKEM768 + TLS_AES_256_GCM_SHA384 + ML-DSA-65 + ALPN h2 + verify_full)
-    auto run_tcp_tls = [&](bool pq_only, std::string_view sni, bool trust_root, bool expect_ok) {
+    enum class FinalRecord { BadTag, Close, PlainClose, LateCcs };
+    auto run_tcp_tls = [&](bool pq_only, std::string_view sni, bool trust_root, bool expect_ok,
+                           FinalRecord last = FinalRecord::BadTag) {
         tls::TlsTcpServerConfig scfg{};
         scfg.identity = mldsa_id;
         scfg.supported_alpns = {"h2", "http/1.1"};
@@ -733,6 +735,52 @@ void test_pqc_tls13_tcp_and_x509() {
                     "TLS burst preserves all plaintext and sequence numbers");
         }
 
+        // The first record crosses a read boundary. The same read then carries
+        // additional full records and may straddle the binary output capacity.
+        if (last == FinalRecord::BadTag) {
+            for (std::size_t cap : {0, 1, 15, 16383, 16384, 16385, 16401, 32768, 40000, 40001}) {
+                std::vector<std::uint8_t> binary(cap + 2, 0xa5);
+                std::string overflow;
+                std::size_t end = 1;
+                c2s.clear();
+                cli.encrypt_app_data(as_bytes(big_req), c2s);
+                auto wire = std::span<const std::uint8_t>(c2s);
+                auto feed = [&](std::size_t n) {
+                    const bool ok = srv.feed_encrypted_into(wire.first(n), binary.data(), end, cap + 1, overflow, srv_ack);
+                    wire = wire.subspan(n);
+                    return ok;
+                };
+                for (int i = 0; i < 5; ++i) require(feed(1), "Feed partial TLS header byte");
+                require(feed(0) && feed(16384) && end == 1 && overflow.empty(),
+                        "A partial authenticated record publishes no bytes");
+                require(feed(wire.size()) && end == 1 + std::min(cap, big_req.size()) &&
+                        binary.front() == 0xa5 && binary.back() == 0xa5 &&
+                        std::ranges::equal(std::span(binary).subspan(1, end - 1), as_bytes(big_req).first(end - 1)) &&
+                        overflow == std::string_view(big_req).substr(end - 1),
+                        "TLS binary output, retained prefix and overflow match the exact input");
+            }
+        }
+        if (last == FinalRecord::Close) {
+            c2s.clear();
+            s2c.clear();
+            cli.append_close_notify(c2s);
+            srv.append_close_notify(s2c);
+            require(cli.feed_encrypted(s2c, cli_plain, cli_ack) && cli.peer_closed() &&
+                    srv.feed_encrypted(c2s, srv_plain, srv_ack) && srv.peer_closed(),
+                    "Only authenticated close_notify completes TLS shutdown");
+            return;
+        }
+        if (last == FinalRecord::PlainClose || last == FinalRecord::LateCcs) {
+            const std::array<std::uint8_t, 7> alert{21, 3, 3, 0, 2, 1, 0};
+            const std::array<std::uint8_t, 6> ccs{20, 3, 3, 0, 1, 1};
+            const auto wire = last == FinalRecord::PlainClose
+                ? std::span<const std::uint8_t>(alert) : std::span<const std::uint8_t>(ccs);
+            require(!cli.feed_encrypted(wire, cli_plain, cli_ack) && cli.is_failed() && !cli.peer_closed() &&
+                    !srv.feed_encrypted(wire, srv_plain, srv_ack) && srv.is_failed() && !srv.peer_closed(),
+                    "Reject unprotected alerts and late compatibility CCS after the handshake");
+            return;
+        }
+
         // Tamper rejection: flipping 1 bit in ciphertext must fail closed and leave out_app_plain untouched!
         c2s.clear();
         cli.encrypt_app_data(as_bytes("SECRET_PAYLOAD"), c2s);
@@ -777,6 +825,20 @@ void test_pqc_tls13_tcp_and_x509() {
         }
     }
 
+    {
+        tls::Tls13TcpServer srv({});
+        tls::Tls13TcpClient cli({});
+        const std::array<std::uint8_t, 5> header{23, 3, 3, 0x40, 0x12}; // AES-GCM inner limit + 1
+        std::vector<std::uint8_t> tx, client_text;
+        std::string server_text;
+        require(srv.feed_encrypted(std::span(header).first(4), server_text, tx) &&
+                !srv.feed_encrypted(std::span(header).last(1), server_text, tx) &&
+                tx.size() == 7 && tx.back() == 22 && !cli.feed_encrypted(header, client_text, tx),
+                "Both endpoints reject oversized TLSInnerPlaintext at header completion");
+    }
+    for (auto last : {FinalRecord::Close, FinalRecord::PlainClose, FinalRecord::LateCcs}) {
+        run_tcp_tls(true, "127.0.0.1", true, true, last);
+    }
     run_tcp_tls(true, "127.0.0.1", true, true);
     run_tcp_tls(false, "blog.example.internal", true, true);
     run_tcp_tls(true, "wrong-host.example.com", true, false); // Hostname mismatch -> fail closed!
