@@ -95,6 +95,26 @@ public:
     // Zero-copy variant: unprotects headers in place on the caller's mutable RX buffer.
     [[nodiscard]] bool on_datagram_inplace(std::span<std::uint8_t> datagram, std::int64_t now_ns);
 
+    // A live connection can ignore an unauthenticated or duplicate datagram.
+    [[nodiscard]] bool accepted_datagram() const noexcept { return accepted_datagram_; }
+
+    using PathToken = std::array<std::uint8_t, 8>;
+    struct PathPacket {
+        std::uint64_t number = 0;
+        bool non_probing = false;
+        bool confirmed = false;
+        std::optional<PathToken> challenge;
+    };
+    // Inspect a new endpoint without mutating key, recovery, stream or dispatch state.
+    [[nodiscard]] std::optional<PathPacket> inspect_path(
+        std::span<const std::uint8_t> datagram, const PathToken* expected) const;
+    [[nodiscard]] std::size_t build_path_probe(std::span<std::uint8_t> dst, std::int64_t now_ns,
+        const PathToken* challenge, const PathToken* response, std::size_t received);
+    [[nodiscard]] bool newer_path_packet(std::uint64_t pn) const noexcept {
+        const auto& largest = spaces_[SpaceApp].largest_rx_pn;
+        return !largest || pn > *largest;
+    }
+
     // Generate & emit ready QUIC datagrams (coalescing Initial/Handshake/1-RTT when appropriate)
     // subject to anti-amplification, congestion window, and pacing. Returns number of datagrams emitted.
     std::size_t poll_transmit(std::int64_t now_ns, DatagramSinkRef sink, std::size_t max_datagrams = 16);
@@ -384,6 +404,7 @@ private:
         std::int64_t largest_rx_time_ns = 0;
         std::optional<std::uint64_t> largest_acked;
         std::vector<AckRange> rx_ranges; // Descending by largest PN
+        std::uint64_t rx_floor = 0; // Never accept numbers forgotten by the bounded ACK set.
         bool ack_needed = false;
         std::uint32_t ack_eliciting_rx = 0;
         std::int64_t ack_deadline_ns = 0;
@@ -558,6 +579,7 @@ private:
     bool initial_cid_retired_ = false;
     bool peer_cid_rotated_ = false;
     bool peer_address_validated_ = false;
+    bool accepted_datagram_ = false;
     bool tx_key_phase_ = false;
     bool rx_key_phase_ = false;
     PacketKeys next_rx_app_keys_{};
@@ -660,6 +682,12 @@ private:
     void maybe_grow_bdp_windows(std::int64_t now_ns) noexcept;
     void maybe_replenish_peer_streams() noexcept;
     void discard_space(PnSpace space) noexcept;
+    [[nodiscard]] bool accepts_app_cid(const ConnectionId& id) const noexcept {
+        if (id == local_scid_) return !initial_cid_retired_;
+        return spare_cid_issued_ && !spare_cid_retired_ && id == spare_scid_;
+    }
+    [[nodiscard]] std::size_t seal_packet(PnSpace space, std::span<std::uint8_t> dst, std::size_t pn_len,
+                                          std::span<const std::uint8_t> payload, SentPacket&& rec);
     [[nodiscard]] std::size_t build_space_packet(PnSpace space, std::span<std::uint8_t> dst, std::size_t max_bytes,
                                                  std::int64_t now_ns, std::size_t min_packet_bytes, bool& out_ack_eliciting);
     [[nodiscard]] std::size_t find_stream_slot(std::uint64_t stream_id) const noexcept;

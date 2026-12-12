@@ -37,6 +37,7 @@
   - NewReno congestion control (initial `cwnd = 14,720` bytes) with token-bucket pacing (`1.25 * cwnd / srtt`).
   - Strict **3x anti-amplification** ceiling prior to client address validation.
   - The UDP reactor pins an incomplete handshake to its initial source endpoint. A new authenticated Handshake packet validates the endpoint after successful transport processing.
+  - An established connection keeps its validated address during rebinding. Only a fresh, authenticated, non-probing 1-RTT packet can start a change. The reactor defers at most one datagram per peer and sends a control-only probe subject to the new endpoint's own 3x limit. The pending token expires after three seconds. A matching PATH_RESPONSE from that endpoint must arrive before either request dispatch or a remote IP and rate-limit context change. Ordinary traffic on the validated endpoint requires no probe.
   - Adaptive BDP receive-window auto-tuning: under `ServerPressureLevel::Normal`, doubles stream receive window from `256 KiB` up to `4 MiB` and connection window from `1 MiB` up to `8 MiB` when `>= 50%` of the window arrives within `max(2 * srtt, 10 ms)` (cooldown `max(srtt, 2 ms)`).
 
 ### 1.3 QPACK & HTTP/3 Framing (`fsus.http3.*`)

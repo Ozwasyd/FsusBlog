@@ -5493,10 +5493,21 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
 #endif
 
             static constexpr std::size_t kNoIdx = std::numeric_limits<std::size_t>::max();
+            struct PendingPath {
+                sys::UdpEndpoint endpoint{};
+                quic::QuicConnection::PathToken challenge{};
+                std::int64_t expires_ns = 0;
+                std::uint64_t number = 0;
+                std::vector<std::uint8_t> first_packet;
+            };
             struct H3PeerState {
                 quic::ConnectionId local_scid{};
                 quic::ConnectionId orig_dcid{};
                 sys::UdpEndpoint peer_ep{};
+                std::unique_ptr<PendingPath> path;
+                std::optional<std::uint64_t> last_probe_pn;
+                std::int64_t next_probe_ns = 0;
+                bool rx_dirty = false;
                 std::string remote_ip;
                 bool is_loopback = false;
                 ConnGcraLease gcra_lease{};
@@ -5894,6 +5905,53 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 };
             };
 
+            // Validate a changed source without moving the established path's response
+            // traffic or exposing the previous address's policy context to a new request.
+            auto validate_path = [&](H3PeerState& peer, const sys::UdpEndpoint& from,
+                                     std::span<const std::uint8_t> dg, std::int64_t now_ns) {
+                auto& conn = peer.conn.quic();
+                auto& pending = peer.path;
+                if (pending && (now_ns >= pending->expires_ns || !conn.newer_path_packet(pending->number))) {
+                    pending.reset();
+                }
+                const bool same = pending && pending->endpoint == from;
+                const auto packet = conn.inspect_path(dg, same ? &pending->challenge : nullptr);
+                if (!packet) return false;
+                if (same && packet->confirmed && packet->number > pending->number) {
+                    peer.peer_ep = from;
+                    peer.remote_ip = from.to_ip_string();
+                    peer.is_loopback = from.is_loopback;
+                    peer.gcra_lease = ConnGcraLease{};
+                    peer.gcra_lease.ip_hash = static_cast<std::uint64_t>(TransparentStrHash{}(peer.remote_ip));
+                    return true;
+                }
+                if (now_ns < peer.next_probe_ns || (peer.last_probe_pn && packet->number <= *peer.last_probe_pn) ||
+                    (!packet->non_probing && !packet->challenge)) return false;
+
+                // One bounded deferred datagram per connection. Loss is recovered by
+                // the client's normal retransmission with a fresh packet number.
+                if (packet->non_probing) {
+                    if (!pending) pending = std::make_unique<PendingPath>();
+                    pending->endpoint = from;
+                    pending->number = packet->number;
+                    pending->expires_ns = now_ns + 3'000'000'000LL;
+                    pending->first_packet.assign(dg.begin(), dg.end());
+                    drbg::fill_random(pending->challenge);
+                }
+                if (tx_queued >= kBatch) flush_tx_batch();
+                const auto n = conn.build_path_probe(tx_storage[tx_queued], now_ns,
+                    packet->non_probing ? &pending->challenge : nullptr,
+                    packet->challenge ? &*packet->challenge : nullptr, dg.size());
+                if (n) {
+                    peer.last_probe_pn = packet->number;
+                    peer.next_probe_ns = now_ns + 25'000'000LL;
+                    tx_batch[tx_queued] = sys::UdpTxDatagram{tx_storage[tx_queued].data(), n, from};
+                    ++tx_queued;
+                    schedule_peer_timer(&peer);
+                }
+                return false;
+            };
+
             auto erase_peer = [&](H3PeerState* peer) {
                 if (!peer || !peer->alive) return;
                 peer->alive = false;
@@ -5968,10 +6026,10 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     std::array<H3PeerState*, kBatch> dirty_peers{};
                     std::size_t dirty_cnt = 0;
                     auto mark_dirty = [&](H3PeerState* p) noexcept {
-                        for (std::size_t di = 0; di < dirty_cnt; ++di) {
-                            if (dirty_peers[di] == p) return;
-                        }
-                        if (dirty_cnt < kBatch) dirty_peers[dirty_cnt++] = p;
+                        // Each datagram can touch at most one connection in this batch.
+                        if (p->rx_dirty) return;
+                        p->rx_dirty = true;
+                        dirty_peers[dirty_cnt++] = p;
                     };
                     for (std::size_t i = 0; i < cnt; ++i) {
                         const auto dg = std::span<std::uint8_t>(rx_ptrs[i], rx_meta[i].size);
@@ -5986,20 +6044,21 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             const bool address_changed = peer->peer_ep != from_ep;
                             // The handshake's amplification budget and validation belong to the initial endpoint.
                             const bool was_established = peer->conn.is_established();
-                            if (address_changed && !was_established) continue;
+                            if (address_changed &&
+                                (!was_established || !validate_path(*peer, from_ep, dg, now_ns))) continue;
 
                             const auto dispatch = make_dispatch(*peer, now_ns);
                             const auto on_reset = make_on_reset(*peer);
                             const auto read_file = make_file_reader(*peer);
-                            if (peer->conn.on_datagram_inplace(dg, now_ns, dispatch, on_reset, read_file)) {
+                            if (address_changed) [[unlikely]] {
+                                auto pending = std::move(peer->path);
+                                mark_dirty(peer);
+                                if (!peer->conn.on_datagram_inplace(
+                                        pending->first_packet, now_ns, dispatch, on_reset, read_file)) continue;
+                            }
+                            const bool ok = peer->conn.on_datagram_inplace(dg, now_ns, dispatch, on_reset, read_file);
+                            if (!ok || peer->conn.quic().accepted_datagram()) {
                                 if (!was_established && peer->conn.is_established()) register_spare_cid(*peer);
-                                if (address_changed) {
-                                    peer->peer_ep = from_ep;
-                                    peer->remote_ip = from_ep.to_ip_string();
-                                    peer->is_loopback = from_ep.is_loopback;
-                                    peer->gcra_lease = ConnGcraLease{};
-                                    peer->gcra_lease.ip_hash = static_cast<std::uint64_t>(TransparentStrHash{}(peer->remote_ip));
-                                }
                                 mark_dirty(peer);
                             }
                             continue;
@@ -6016,7 +6075,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             continue;
                         }
 
-                        if (hdr.type == quic::PacketType::Initial &&
+                        if (hdr.type == quic::PacketType::Initial && hdr.dcid.len >= 8 &&
                             dg.size() >= quic::MinInitialDatagramBytes &&
                             peers.size() < kMaxQuicConnections) {
                             quic::ConnectionId lscid{};
@@ -6045,7 +6104,8 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             const auto dispatch = make_dispatch(*peer, now_ns);
                             const auto on_reset = make_on_reset(*peer);
                             const auto read_file = make_file_reader(*peer);
-                            if (peer->conn.on_datagram_inplace(dg, now_ns, dispatch, on_reset, read_file)) {
+                            if (peer->conn.on_datagram_inplace(dg, now_ns, dispatch, on_reset, read_file) &&
+                                peer->conn.quic().accepted_datagram()) {
                                 by_cid.emplace(lscid, peer);
                                 if (!(hdr.dcid == lscid) && !by_cid.contains(hdr.dcid)) {
                                     by_cid.emplace(hdr.dcid, peer);
@@ -6063,6 +6123,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         batch_round + 1 < kRxBatchRounds && (cnt == kBatch || !retried_short_receive);
                     for (std::size_t di = 0; di < dirty_cnt; ++di) {
                         H3PeerState* p = dirty_peers[di];
+                        p->rx_dirty = false;
                         flush_peer(*p, now_ns, false, can_receive_again ? &receive_again : nullptr);
                         if (p->conn.is_closed()) erase_peer(p);
                         else schedule_peer_timer(p);

@@ -1031,6 +1031,7 @@ bool ServerConnection::on_datagram(std::span<const std::uint8_t> datagram,
                                    OnStreamResetRef on_reset,
                                    FileReaderRef read_file) {
     if (!quic_.on_datagram(datagram, now_ns)) return false;
+    if (!quic_.accepted_datagram()) return true;
     return finish_datagram(now_ns, dispatch, on_reset, read_file);
 }
 
@@ -1040,6 +1041,7 @@ bool ServerConnection::on_datagram_inplace(std::span<std::uint8_t> datagram,
                                            OnStreamResetRef on_reset,
                                            FileReaderRef read_file) {
     if (!quic_.on_datagram_inplace(datagram, now_ns)) return false;
+    if (!quic_.accepted_datagram()) return true;
     return finish_datagram(now_ns, dispatch, on_reset, read_file);
 }
 

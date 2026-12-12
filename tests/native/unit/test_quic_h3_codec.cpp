@@ -698,6 +698,12 @@ void test_quic_connection_and_recovery() {
             return true;
         }, 1) == 1, "Hold the first connection ID announcement in flight");
         check(!cli.rotate_peer_cid(), "The client cannot use an unreceived ID");
+        auto corrupt = delayed_offer;
+        corrupt.back() ^= 1;
+        const auto before = cli.stats().packets_in;
+        check(!cli.inspect_path(corrupt, nullptr) && cli.on_datagram(corrupt, now) &&
+              !cli.accepted_datagram() && cli.stats().packets_in == before,
+              "Authentication failure cannot admit a path or count as forward progress");
         pump_pair(60, 5'000'000LL);
         check(cli.rotate_peer_cid() && cli.peer_cid() == spare && !cli.rotate_peer_cid(),
               "Loss recovery resends the registered server ID");

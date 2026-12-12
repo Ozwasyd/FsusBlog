@@ -14,6 +14,7 @@ namespace fsus::quic {
 namespace {
 
 constexpr std::uint64_t kPacketThreshold = 3;
+constexpr std::size_t kMaxRxRanges = 32;
 constexpr std::int64_t kGranularityNs = 1'000'000LL; // 1 ms
 constexpr std::int64_t kMaxAckDelayNs = 25'000'000LL; // 25 ms
 constexpr std::size_t kMaxCryptoReasmBytes = 64 * 1024;
@@ -47,11 +48,11 @@ inline void merge_rx_range(std::vector<AckRange>& ranges, std::uint64_t pn) {
         }
         if (pn > ranges[i].largest) {
             ranges.insert(ranges.begin() + static_cast<std::ptrdiff_t>(i), AckRange{pn, pn});
-            if (ranges.size() > 32) ranges.pop_back();
+            if (ranges.size() > kMaxRxRanges) ranges.pop_back();
             return;
         }
     }
-    if (ranges.size() < 32) ranges.push_back(AckRange{pn, pn});
+    if (ranges.size() < kMaxRxRanges) ranges.push_back(AckRange{pn, pn});
 }
 
 } // namespace
@@ -307,7 +308,10 @@ void QuicConnection::discard_space(PnSpace space) noexcept {
 }
 
 bool QuicConnection::on_datagram(std::span<const std::uint8_t> datagram, std::int64_t now_ns) {
-    if (state_ == QuicState::Closed || datagram.empty()) return state_ != QuicState::Closed;
+    if (state_ == QuicState::Closed || datagram.empty()) {
+        accepted_datagram_ = false;
+        return state_ != QuicState::Closed;
+    }
 
     // Uninitialized stack scratch avoids 2 KiB zero-fill on every datagram for non-mutable callers.
     std::array<std::uint8_t, 2048> local_copy;
@@ -324,16 +328,15 @@ bool QuicConnection::on_datagram(std::span<const std::uint8_t> datagram, std::in
 }
 
 bool QuicConnection::on_datagram_inplace(std::span<std::uint8_t> work, std::int64_t now_ns) {
+    accepted_datagram_ = false;
     if (state_ == QuicState::Closed || work.empty()) return state_ != QuicState::Closed;
 
     stat_bytes_in_ += work.size();
-    if (!peer_address_validated_) pre_val_bytes_rx_ += work.size();
 
     std::array<std::uint8_t, 2048> pt_stack;
     std::vector<std::uint8_t> pt_heap;
 
     std::size_t off = 0;
-    bool any_valid_packet = false;
     while (off < work.size()) {
         auto slice = work.subspan(off);
         ParsedPacketHeader hdr{};
@@ -350,19 +353,12 @@ bool QuicConnection::on_datagram_inplace(std::span<std::uint8_t> work, std::int6
         if (hdr.type == PacketType::Initial) {
             if (hdr.version != QuicVersion1) continue;
             space = SpaceInitial;
-            if (cfg_.role == QuicRole::Client && peer_cid_ == original_dcid_ && !hdr.scid.empty()) {
-                peer_cid_ = hdr.scid; // Adopt server's chosen SCID from first Server Initial!
-            }
         } else if (hdr.type == PacketType::Handshake) {
             if (hdr.version != QuicVersion1) continue;
             space = SpaceHandshake;
         } else {
             // A client-chosen Initial CID is never a routing credential for 1-RTT.
-            if (hdr.dcid == local_scid_) {
-                if (initial_cid_retired_) continue;
-            } else if (!spare_cid_issued_ || spare_cid_retired_ || hdr.dcid != spare_scid_) {
-                continue;
-            }
+            if (!accepts_app_cid(hdr.dcid)) continue;
             space = SpaceApp;
         }
 
@@ -373,6 +369,14 @@ bool QuicConnection::on_datagram_inplace(std::span<std::uint8_t> work, std::int6
         UnprotectedHeaderInfo uinfo{};
         if (!remove_header_protection(sp.rx_keys, pkt, hdr.pn_offset, largest_seen, uinfo)) {
             continue;
+        }
+
+        // Never process an already accepted packet number twice. A duplicate cannot
+        // advance address validation, reset PTO or extend the idle deadline.
+        if (sp.largest_rx_pn && uinfo.packet_number <= *sp.largest_rx_pn) [[unlikely]] {
+            if (uinfo.packet_number < sp.rx_floor || std::ranges::any_of(sp.rx_ranges, [&](const AckRange& r) {
+                    return uinfo.packet_number >= r.smallest && uinfo.packet_number <= r.largest;
+                })) continue;
         }
 
         std::span<std::uint8_t> pt_dst;
@@ -410,26 +414,19 @@ bool QuicConnection::on_datagram_inplace(std::span<std::uint8_t> work, std::int6
         }
 
         if (!decrypted) continue;
-
-        any_valid_packet = true;
-        ++stat_packets_in_;
-        last_activity_ns_ = now_ns;
-        pto_count_ = 0;
-
-        // RFC 9000 §13.1: Drop duplicate packet numbers cleanly after decrypt
-        bool duplicate = false;
-        for (const auto& r : sp.rx_ranges) {
-            if (uinfo.packet_number >= r.smallest && uinfo.packet_number <= r.largest) {
-                duplicate = true;
-                break;
-            }
+        if (space == SpaceInitial && cfg_.role == QuicRole::Client && peer_cid_ == original_dcid_ && !hdr.scid.empty()) {
+            peer_cid_ = hdr.scid;
         }
-        if (duplicate) continue;
 
         bool ack_eliciting = false;
         if (!process_decrypted_payload(space, hdr.dcid, pt_dst.first(payload_len), now_ns, ack_eliciting)) {
             return false;
         }
+
+        accepted_datagram_ = true;
+        ++stat_packets_in_;
+        last_activity_ns_ = now_ns;
+        pto_count_ = 0;
 
         if (cfg_.role == QuicRole::Server && space == SpaceHandshake) {
             // Validate the address after authenticating and processing a new Handshake packet.
@@ -444,7 +441,8 @@ bool QuicConnection::on_datagram_inplace(std::span<std::uint8_t> work, std::int6
         record_rx_pn(space, uinfo.packet_number, ack_eliciting, now_ns);
     }
 
-    if (any_valid_packet) {
+    if (accepted_datagram_) {
+        if (!peer_address_validated_) pre_val_bytes_rx_ += work.size();
         arm_loss_and_pto_timers(now_ns);
     }
     return state_ != QuicState::Closed;
@@ -457,6 +455,9 @@ void QuicConnection::record_rx_pn(PnSpace space, std::uint64_t pn, bool ack_elic
         sp.largest_rx_time_ns = now_ns;
     }
     merge_rx_range(sp.rx_ranges, pn);
+    if (sp.rx_ranges.size() == kMaxRxRanges) {
+        sp.rx_floor = std::max(sp.rx_floor, sp.rx_ranges.back().smallest);
+    }
     if (ack_eliciting) {
         ++sp.ack_eliciting_rx;
         if (space != SpaceApp || sp.ack_eliciting_rx >= 2 || sp.rx_ranges.size() > 1) {
@@ -504,6 +505,10 @@ bool QuicConnection::process_decrypted_payload(
             case FrameKind::Ping:
                 break;
             case FrameKind::Ack:
+                if (f.largest_acked >= spaces_[space].next_tx_pn) {
+                    set_transport_error(transport_error::ProtocolViolation, 0x02, "ACK of unsent packet");
+                    return false;
+                }
                 on_ack_frame(space, f, now_ns);
                 break;
             case FrameKind::Crypto:
@@ -1333,6 +1338,77 @@ bool QuicConnection::can_send_more_bytes(std::size_t bytes) const noexcept {
     return true;
 }
 
+std::optional<QuicConnection::PathPacket> QuicConnection::inspect_path(
+    std::span<const std::uint8_t> datagram, const PathToken* expected) const {
+    if (!is_established() || datagram.empty() || datagram.size() > local_tp_.max_udp_payload_size ||
+        datagram.size() > MaxUdpDatagramBytes) return std::nullopt;
+    ParsedPacketHeader hdr{};
+    if (!parse_packet_header(datagram, local_scid_.len, hdr) ||
+        hdr.type != PacketType::OneRtt || !accepts_app_cid(hdr.dcid)) return std::nullopt;
+
+    // Only changed endpoints take this copy and the additional authentication pass.
+    std::array<std::uint8_t, MaxUdpDatagramBytes> copy;
+    std::memcpy(copy.data(), datagram.data(), datagram.size());
+    auto wire = std::span(copy).first(datagram.size());
+    const auto& sp = spaces_[SpaceApp];
+    UnprotectedHeaderInfo header{};
+    if (!remove_header_protection(sp.rx_keys, wire, hdr.pn_offset, sp.largest_rx_pn.value_or(0), header) ||
+        !newer_path_packet(header.packet_number)) return std::nullopt;
+
+    std::array<std::uint8_t, MaxUdpDatagramBytes> plaintext;
+    std::size_t count = 0;
+    if (header.key_phase == rx_key_phase_) {
+        if (!decrypt_packet_payload_to(sp.rx_keys, wire, header, plaintext, count)) return std::nullopt;
+    } else {
+        auto next = derive_next_key_phase(sp.rx_keys);
+        const bool ok = decrypt_packet_payload_to(next, wire, header, plaintext, count);
+        next.wipe();
+        if (!ok) return std::nullopt;
+    }
+    PathPacket result{};
+    result.number = header.packet_number;
+    for (std::size_t pos = 0; pos < count;) {
+        ParsedFrame f{};
+        if (!parse_frame(std::span(plaintext).first(count), pos, f)) return std::nullopt;
+        switch (f.kind) {
+            case FrameKind::PathResponse:
+                if (expected && *expected == f.path_data) result.confirmed = true;
+                break;
+            case FrameKind::PathChallenge: result.challenge = f.path_data; break;
+            case FrameKind::Padding:
+            case FrameKind::NewConnectionId: break;
+            default: result.non_probing = true; break;
+        }
+    }
+    return result;
+}
+
+std::size_t QuicConnection::build_path_probe(std::span<std::uint8_t> dst, std::int64_t now_ns,
+                                            const PathToken* challenge, const PathToken* response,
+                                            std::size_t received) {
+    if (!is_established() || (!challenge && !response) || !received || received > MaxUdpDatagramBytes) return 0;
+    auto& sp = spaces_[SpaceApp];
+    const auto pn_len = packet_number_length(sp.next_tx_pn, sp.largest_acked);
+    const auto overhead = 1 + peer_cid_.len + pn_len + AeadTagSize;
+    // A probe cannot borrow the validated path's amplification credit or include STREAM data.
+    const auto size = std::min({dst.size(), MinInitialDatagramBytes, 3 * received});
+    if (size < overhead + (challenge && response ? 18 : 9)) return 0;
+    std::array<std::uint8_t, MinInitialDatagramBytes> frames;
+    auto payload = std::span(frames).first(size - overhead);
+    std::size_t n = 0;
+    if (challenge) n += write_path_challenge_frame(payload, *challenge);
+    if (response) n += write_path_response_frame(payload.subspan(n), *response);
+    std::memset(payload.data() + n, 0, payload.size() - n);
+    SentPacket packet{};
+    packet.pn = sp.next_tx_pn;
+    packet.sent_ns = now_ns;
+    packet.ack_eliciting = true;
+    const auto sent = seal_packet(SpaceApp, dst.first(size), pn_len, payload, std::move(packet));
+    stat_bytes_out_ += sent;
+    if (sent) arm_loss_and_pto_timers(now_ns);
+    return sent;
+}
+
 std::size_t QuicConnection::build_space_packet(
     PnSpace space, std::span<std::uint8_t> dst, std::size_t max_bytes,
     std::int64_t now_ns, std::size_t min_packet_bytes, bool& out_ack_eliciting) {
@@ -1635,6 +1711,15 @@ std::size_t QuicConnection::build_space_packet(
         }
     }
 
+    out_ack_eliciting = rec.ack_eliciting;
+    return seal_packet(space, dst, pn_len, std::span(frame_buf).first(flen), std::move(rec));
+}
+
+std::size_t QuicConnection::seal_packet(PnSpace space, std::span<std::uint8_t> dst, std::size_t pn_len,
+                                        std::span<const std::uint8_t> payload, SentPacket&& rec) {
+    auto& sp = spaces_[space];
+    const auto pn = rec.pn;
+    const auto flen = payload.size();
     std::size_t pn_offset = 0;
     std::size_t header_len = 0;
     if (space == SpaceApp) {
@@ -1657,7 +1742,7 @@ std::size_t QuicConnection::build_space_packet(
     const std::size_t total_len = header_len + flen + AeadTagSize;
     if (!protect_packet_from(
             sp.tx_keys, dst.first(total_len), header_len, pn_offset, pn_len, pn,
-            std::span<const std::uint8_t>(frame_buf.data(), flen))) {
+            payload)) {
         if (space == SpaceApp) {
             rec.stream_chunks.for_each([&](const SentStreamChunk& sc) {
                 if (auto* st = find_stream(sc.stream_id)) {
@@ -1670,7 +1755,6 @@ std::size_t QuicConnection::build_space_packet(
 
     ++sp.next_tx_pn;
     ++stat_packets_out_;
-    out_ack_eliciting = rec.ack_eliciting;
     rec.bytes = total_len;
     rec.in_flight = rec.ack_eliciting || (space == SpaceInitial);
     if (rec.in_flight) bytes_in_flight_ += total_len;
