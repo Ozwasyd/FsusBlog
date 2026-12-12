@@ -467,7 +467,7 @@ void ServerConnection::release_request_stream(std::uint64_t sid) {
     free_req_slots_.push_back(idx);
 }
 
-bool ServerConnection::emit_413_and_reject(std::uint64_t sid, bool rx_fin) {
+bool ServerConnection::emit_413_and_reject(std::uint64_t sid) {
     qpack::ResponseEncoder enc(encoded_headers_);
     if (!enc.begin(413) ||
         !enc.append_content_length(0) ||
@@ -475,7 +475,7 @@ bool ServerConnection::emit_413_and_reject(std::uint64_t sid, bool rx_fin) {
         !enc.append_static_security_headers_with_hsts() ||
         enc.header_list_bytes() > peer_max_field_section_size_) {
         quic_.reset_stream(sid, h3_error::ExcessiveLoad);
-        if (!rx_fin) quic_.stop_sending(sid, h3_error::NoError);
+        quic_.stop_sending(sid, h3_error::NoError);
         release_request_stream(sid);
         return true;
     }
@@ -484,7 +484,7 @@ bool ServerConnection::emit_413_and_reject(std::uint64_t sid, bool rx_fin) {
     const std::size_t llen = quic::write_varint(fh_buf.data() + tlen, fh_buf.size() - tlen, encoded_headers_.size());
     (void)quic_.write_stream_pair(
         sid, std::span<const std::uint8_t>(fh_buf.data(), tlen + llen), encoded_headers_, true);
-    if (!rx_fin) quic_.stop_sending(sid, h3_error::NoError);
+    quic_.stop_sending(sid, h3_error::NoError);
     ++streams_completed_delta_;
     release_request_stream(sid);
     return true;
@@ -694,8 +694,6 @@ bool ServerConnection::respond_on_stream(RequestStream& st, http::Response respo
 
     // Release oversized request buffers while preserving warm small capacities for recycling.
     st.request.reset_non_headers_for_reuse();
-    st.rx_buf.clear();
-    if (st.rx_buf.capacity() > 64 * 1024) std::vector<std::uint8_t>{}.swap(st.rx_buf);
     st.phase = ReqPhase::Responding;
     st.body_sent = 0;
 
@@ -727,7 +725,7 @@ bool ServerConnection::respond_on_stream(RequestStream& st, http::Response respo
     return true;
 }
 
-bool ServerConnection::process_peer_bidi_stream(std::uint64_t sid, bool fin, bool reset,
+bool ServerConnection::process_peer_bidi_stream(std::uint64_t sid, bool reset,
                                                 DispatchRef dispatch, OnStreamResetRef on_reset) {
     if (reset) {
         if (on_reset) on_reset(sid);
@@ -757,36 +755,21 @@ bool ServerConnection::process_peer_bidi_stream(std::uint64_t sid, bool fin, boo
     }
 
     auto& st = *st_ptr;
-    if (st.phase == ReqPhase::Dispatched || st.phase == ReqPhase::Responding) {
-        // Already dispatched; discard any redundant empty FIN notification cleanly
-        std::vector<std::uint8_t> discard;
-        bool f = fin;
-        (void)quic_.read_stream(sid, discard, 4096, f);
-        return true;
-    }
+    if (st.phase == ReqPhase::Dispatched || st.phase == ReqPhase::Responding) return true;
 
-    // Bound each drain turn while letting large POSTs consume several chunks.
-    constexpr std::size_t drain_chunk = 64 * 1024;
-    for (int rounds = 0; rounds < 8; ++rounds) {
-        bool read_fin = false;
-        const auto received = quic_.read_stream(sid, st.rx_buf, drain_chunk, read_fin);
-        if (read_fin) {
-            st.rx_fin = true;
-            break;
-        }
-        if (received < drain_chunk) break;
-    }
-    if (fin) st.rx_fin = true;
-
-    while (st.rx_off < st.rx_buf.size()) {
+    // The QUIC receive window bounds this prefix. A recovered gap can make
+    // many packets readable at once, including a previously received FIN.
+    const auto [input, fin] = quic_.peek_stream(sid);
+    std::size_t off = 0;
+    while (off < input.size()) {
         if (st.frame_phase == FramePhase::Header) {
-            const auto rem = std::span(st.rx_buf).subspan(st.rx_off);
+            const auto rem = input.subspan(off);
             std::uint64_t ftype = 0, flen = 0;
             const std::size_t n1 = decode_varint(rem, ftype);
             if (n1 == 0) break;
             const std::size_t n2 = decode_varint(rem.subspan(n1), flen);
             if (n2 == 0) break;
-            st.rx_off += n1 + n2;
+            off += n1 + n2;
             st.frame_type = ftype;
             st.frame_remaining = flen;
 
@@ -803,7 +786,7 @@ bool ServerConnection::process_peer_bidi_stream(std::uint64_t sid, bool fin, boo
                 }
                 if (flen > MaxRequestHeaderBlockBytes) {
                     quic_.reset_stream(sid, h3_error::ExcessiveLoad);
-                    if (!st.rx_fin) quic_.stop_sending(sid, h3_error::NoError);
+                    quic_.stop_sending(sid, h3_error::NoError);
                     release_request_stream(sid);
                     return true;
                 }
@@ -816,12 +799,12 @@ bool ServerConnection::process_peer_bidi_stream(std::uint64_t sid, bool fin, boo
                 // Check total size early before buffering
                 if (flen > http::kMaxHttpBodyBytes ||
                     st.request.body.size() > http::kMaxHttpBodyBytes - static_cast<std::size_t>(flen)) {
-                    return emit_413_and_reject(sid, st.rx_fin);
+                    return emit_413_and_reject(sid);
                 }
                 if (st.declared_length &&
                     (flen > *st.declared_length || st.request.body.size() > *st.declared_length - static_cast<std::size_t>(flen))) {
                     quic_.reset_stream(sid, h3_error::MessageError);
-                    if (!st.rx_fin) quic_.stop_sending(sid, h3_error::MessageError);
+                    quic_.stop_sending(sid, h3_error::MessageError);
                     release_request_stream(sid);
                     return true;
                 }
@@ -833,59 +816,65 @@ bool ServerConnection::process_peer_bidi_stream(std::uint64_t sid, bool fin, boo
         }
 
         if (st.frame_phase == FramePhase::SkipUnknown) {
-            const std::size_t avail = st.rx_buf.size() - st.rx_off;
+            const std::size_t avail = input.size() - off;
             const auto take = static_cast<std::size_t>(std::min<std::uint64_t>(avail, st.frame_remaining));
-            st.rx_off += take;
+            off += take;
             st.frame_remaining -= take;
             if (st.frame_remaining == 0) st.frame_phase = FramePhase::Header;
             continue;
         }
 
         if (st.frame_type == frame_type::Data) {
-            const std::size_t avail = st.rx_buf.size() - st.rx_off;
+            const std::size_t avail = input.size() - off;
             const auto take = static_cast<std::size_t>(std::min<std::uint64_t>(avail, st.frame_remaining));
             if (take > 0) {
                 if (st.request.body.size() + take > http::kMaxHttpBodyBytes) {
-                    return emit_413_and_reject(sid, st.rx_fin);
+                    return emit_413_and_reject(sid);
                 }
-                st.request.body.append_data(std::span(st.rx_buf).subspan(st.rx_off, take),
+                st.request.body.append_data(input.subspan(off, take),
                                             st.declared_length.value_or(http::kMaxHttpBodyBytes));
-                st.rx_off += take;
+                off += take;
                 st.frame_remaining -= take;
             }
             if (st.frame_remaining == 0) st.frame_phase = FramePhase::Header;
             continue;
         }
 
-        // frame_type::Headers payload
-        if (st.rx_buf.size() - st.rx_off < st.frame_remaining) break;
-        const auto block = std::span(st.rx_buf).subspan(st.rx_off, static_cast<std::size_t>(st.frame_remaining));
-        st.rx_off += static_cast<std::size_t>(st.frame_remaining);
-        st.frame_remaining = 0;
+        // Decode complete field sections in place. Only a split QPACK block
+        // needs storage across packets. Return credit for each received part.
+        const auto take = std::min(input.size() - off, static_cast<std::size_t>(st.frame_remaining));
+        auto block = input.subspan(off, take);
+        off += take;
+        st.frame_remaining -= take;
+        if (st.frame_remaining || !st.partial_headers.empty()) {
+            st.partial_headers.insert(st.partial_headers.end(), block.begin(), block.end());
+            if (st.frame_remaining) break;
+            block = st.partial_headers;
+        }
         st.frame_phase = FramePhase::Header;
-
         const auto qst = qpack::decode_field_section(block, decoded_headers_, qpack::MaxHeaderListBytes);
+        st.partial_headers.clear();
         if (qst == qpack::DecodeStatus::DecompressionFailed) {
             close_h3_error(h3_error::QpackDecompressionFailed, "QPACK decompression failed");
             return false;
         }
         if (qst == qpack::DecodeStatus::LimitExceeded) {
             quic_.reset_stream(sid, h3_error::ExcessiveLoad);
-            if (!st.rx_fin) quic_.stop_sending(sid, h3_error::NoError);
+            quic_.stop_sending(sid, h3_error::NoError);
             release_request_stream(sid);
             return true;
         }
 
         if (st.phase == ReqPhase::ExpectHeaders) {
-            const bool header_ends_stream = st.rx_fin && (st.rx_off == st.rx_buf.size());
+            const bool header_ends_stream = fin && (off == input.size());
             const auto pst = http::prepare_h3_request(decoded_headers_, header_ends_stream,
                                                       st.request, st.declared_length);
             if (pst == http::H2RequestStatus::BodyTooLarge) {
-                return emit_413_and_reject(sid, st.rx_fin);
+                return emit_413_and_reject(sid);
             }
             if (pst != http::H2RequestStatus::Ok) {
                 quic_.reset_stream(sid, h3_error::MessageError);
-                if (!st.rx_fin) quic_.stop_sending(sid, h3_error::MessageError);
+                quic_.stop_sending(sid, h3_error::MessageError);
                 release_request_stream(sid);
                 return true;
             }
@@ -895,7 +884,7 @@ bool ServerConnection::process_peer_bidi_stream(std::uint64_t sid, bool fin, boo
             // Trailing HEADERS frame
             if (!is_valid_trailer_block(decoded_headers_)) {
                 quic_.reset_stream(sid, h3_error::MessageError);
-                if (!st.rx_fin) quic_.stop_sending(sid, h3_error::MessageError);
+                quic_.stop_sending(sid, h3_error::MessageError);
                 release_request_stream(sid);
                 return true;
             }
@@ -903,14 +892,17 @@ bool ServerConnection::process_peer_bidi_stream(std::uint64_t sid, bool fin, boo
         }
     }
 
-    compact_rx_buf(st.rx_buf, st.rx_off);
-
-    if (st.rx_fin) {
-        // Verify no partial / truncated HTTP/3 frame left over at FIN (RFC 9114 §7.1)
-        if (st.frame_phase != FramePhase::Header || st.rx_off < st.rx_buf.size()) {
-            close_h3_error(h3_error::FrameError, "truncated H3 frame at stream FIN");
-            return false;
-        }
+    if (fin && (st.frame_phase != FramePhase::Header || off != input.size())) {
+        close_h3_error(h3_error::FrameError, "truncated H3 frame at stream FIN");
+        return false;
+    }
+    // Keep only an incomplete frame type/length in QUIC. No borrowed bytes
+    // can cross the application dispatch or a subsequent connection mutation.
+    if (!quic_.consume_stream(sid, off)) {
+        close_h3_error(h3_error::InternalError, "invalid request stream consumption");
+        return false;
+    }
+    if (fin) {
         if (st.phase == ReqPhase::ExpectHeaders) {
             quic_.reset_stream(sid, h3_error::RequestIncomplete);
             release_request_stream(sid);
@@ -960,7 +952,8 @@ bool ServerConnection::finish_datagram(std::int64_t now_ns,
                     continue;
                 }
             }
-            if (!process_peer_bidi_stream(ev.stream_id, ev.fin, ev.reset_by_peer, dispatch, on_reset)) {
+            if (!ev.readable && !ev.fin && !ev.reset_by_peer) continue;
+            if (!process_peer_bidi_stream(ev.stream_id, ev.reset_by_peer, dispatch, on_reset)) {
                 return false;
             }
         }

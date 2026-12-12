@@ -164,6 +164,11 @@ public:
     [[nodiscard]] bool stream_can_send_more(std::uint64_t stream_id) const noexcept;
     [[nodiscard]] std::size_t allocated_stream_slots() const noexcept { return stream_slots_.size(); }
     [[nodiscard]] std::size_t read_stream(std::uint64_t stream_id, std::vector<std::uint8_t>& out, std::size_t max_bytes, bool& out_fin);
+    // Borrow the contiguous prefix until the next mutation of this connection.
+    // fin means that the prefix ends at the final offset, not that it was read.
+    struct StreamView { std::span<const std::uint8_t> bytes; bool fin; };
+    [[nodiscard]] StreamView peek_stream(std::uint64_t stream_id) const noexcept;
+    [[nodiscard]] bool consume_stream(std::uint64_t stream_id, std::size_t bytes);
     [[nodiscard]] std::size_t stream_readable_bytes(std::uint64_t stream_id) const noexcept;
     [[nodiscard]] bool stream_is_fin(std::uint64_t stream_id) const noexcept;
     void reset_stream(std::uint64_t stream_id, std::uint64_t app_error_code);
@@ -750,6 +755,7 @@ private:
     [[nodiscard]] bool account_receive_extent(StreamState& st, std::uint64_t end, std::uint64_t frame_type);
     void consume_connection_credit(std::uint64_t bytes) noexcept;
     void retire_unread(StreamState& st) noexcept;
+    bool finish_stream_read(StreamState& st, std::size_t bytes);
     [[nodiscard]] bool insert_stream_fragment(StreamState& st, std::uint64_t off, std::span<const std::uint8_t> data);
     void mark_stream_tx_ready(StreamState& st) noexcept;
     void unmark_stream_tx_ready(StreamState& st) noexcept;

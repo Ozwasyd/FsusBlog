@@ -190,9 +190,7 @@ private:
         FramePhase frame_phase = FramePhase::Header;
         std::uint64_t frame_type = 0;
         std::uint64_t frame_remaining = 0;
-        std::vector<std::uint8_t> rx_buf;
-        std::size_t rx_off = 0;
-        bool rx_fin = false;
+        std::vector<std::uint8_t> partial_headers;
 
         http::Request request;
         std::optional<std::size_t> declared_length;
@@ -214,10 +212,8 @@ private:
             frame_phase = FramePhase::Header;
             frame_type = 0;
             frame_remaining = 0;
-            rx_buf.clear();
-            if (rx_buf.capacity() > 64 * 1024) std::vector<std::uint8_t>{}.swap(rx_buf);
-            rx_off = 0;
-            rx_fin = false;
+            partial_headers.clear();
+            if (partial_headers.capacity() > 4096) std::vector<std::uint8_t>{}.swap(partial_headers);
             request.reset_non_headers_for_reuse();
             if (request.headers.size() > 32) request.headers.resize(16);
             declared_length.reset();
@@ -281,11 +277,11 @@ private:
     bool process_peer_uni_stream(std::uint64_t sid, bool fin, bool reset);
     bool process_control_stream(UniStreamState& us, bool fin);
     bool process_qpack_encoder_stream(UniStreamState& us);
-    bool process_peer_bidi_stream(std::uint64_t sid, bool fin, bool reset,
+    bool process_peer_bidi_stream(std::uint64_t sid, bool reset,
                                   DispatchRef dispatch, OnStreamResetRef on_reset);
     bool finish_datagram(std::int64_t now_ns, DispatchRef dispatch,
                          OnStreamResetRef on_reset, FileReaderRef read_file);
-    bool emit_413_and_reject(std::uint64_t sid, bool rx_fin);
+    bool emit_413_and_reject(std::uint64_t sid);
     bool respond_on_stream(RequestStream& st, http::Response response, ResponseMeta meta);
     void release_request_stream(std::uint64_t sid);
 };

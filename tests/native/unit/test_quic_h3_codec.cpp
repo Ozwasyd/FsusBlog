@@ -869,6 +869,9 @@ void test_quic_connection_and_recovery() {
               srv.read_stream(gaps_id, reconstructed, 65536, fin) == 0 && !fin,
               "A missing prefix hides all subsequent bytes and FIN");
         deliver_segment(0);
+        const auto view = srv.peek_stream(gaps_id);
+        check(!view.fin && std::ranges::equal(view.bytes, std::span(payload).first(9 * 1024)) &&
+              !srv.consume_stream(gaps_id, 9 * 1024 + 1), "Borrowed reads cannot cross a hole");
         check(srv.stream_readable_bytes(gaps_id) == 9 * 1024 &&
               srv.read_stream(gaps_id, reconstructed, 8500, fin) == 8500 && !fin,
               "A partial read compacts the queue without exposing gaps");
@@ -1269,6 +1272,87 @@ void test_quic_connection_and_recovery() {
     }
 
     std::cout << "  [PASS] QUIC v1 Connection & RFC 9002 Recovery (1-RTT Handshake, HRR+AES-256, 512KB Flow-Control+BDP, 14% Loss+Reordering Retransmit, RESET_STREAM, Close)\n";
+}
+
+void test_http3_fragmented_upload() {
+    using namespace http3;
+    using namespace quic;
+    std::int64_t now = 1'000'000'000;
+    const auto client_id = ConnectionId::from_span(as_bytes("upload01")).value();
+    const auto initial = ConnectionId::from_span(as_bytes("upload02")).value();
+    const auto server_id = ConnectionId::from_span(as_bytes("upload03")).value();
+    QuicConnectionConfig cfg{};
+    cfg.role = QuicRole::Client;
+    ClientConnection cli(cfg, client_id, initial, now);
+    cfg.role = QuicRole::Server;
+    cfg.tls_identity = std::make_shared<crypto::TlsIdentity>(crypto::generate_self_signed_p256_identity("localhost"));
+    ServerConnection srv(cfg, server_id, initial, client_id, now);
+
+    constexpr std::size_t warm = 4 * 1024 * 1024;
+    std::vector<std::uint8_t> payload(warm + 768 * 1024);
+    for (std::size_t i = 0; i < payload.size(); ++i) payload[i] = static_cast<std::uint8_t>(i / 271 + 57 * i);
+    int dispatched = 0;
+    const auto dispatch = [&](std::uint64_t, http::Request& req) -> std::optional<http::Response> {
+        ++dispatched;
+        require(req.method == http::Method::Post && req.path == "/split" && std::ranges::equal(req.body, payload),
+                "Dispatch one complete body after filling the QUIC gap");
+        http::Response response;
+        response.status = 204;
+        return response;
+    };
+    const auto receive = [&](auto dg) {
+        require(srv.on_datagram(dg, now, dispatch) && !srv.is_draining(),
+                "HTTP/3 does not truncate a newly contiguous request at the old drain boundary");
+        return true;
+    };
+    const auto pump = [&](int turns) {
+        for (int n = 0; n < turns; ++n) {
+            cli.on_timeout(now);
+            srv.on_timeout(now);
+            cli.poll_transmit(now, receive, 64);
+            now += 500'000;
+            srv.poll_transmit(now, [&](auto dg) { return cli.on_datagram(dg, now); }, 64);
+            now += 500'000;
+        }
+    };
+    pump(16);
+    require(cli.is_established() && srv.is_established(), "Upload handshake");
+
+    const auto sid = cli.quic().open_local_bidi_stream().value();
+    std::vector<std::uint8_t> block, wire;
+    qpack::RequestEncoder enc(block);
+    require(enc.begin("POST", "https", "localhost", "/split") &&
+            enc.append("content-length", std::to_string(payload.size())), "Encode upload headers");
+    append_varint(wire, 0x7E);
+    append_varint(wire, 0);
+    append_varint(wire, frame_type::Headers);
+    append_varint(wire, block.size());
+    wire.insert(wire.end(), block.begin(), block.end());
+    append_varint(wire, frame_type::Data);
+    append_varint(wire, payload.size());
+    for (const auto byte : wire) {
+        require(cli.quic().write_stream(sid, std::span(&byte, 1)) == 1, "Split a frame header at every byte");
+        pump(1);
+    }
+    require(cli.quic().write_stream(sid, std::span(payload).first(warm)) == warm, "Queue the in-order upload prefix");
+    pump(192);
+    require(!dispatched && cli.quic().stream_send_buffered(sid) == 0 &&
+            srv.quic().target_stream_recv_window() > 1024 * 1024, "Warm the receive window on this stream");
+
+    // A single missing packet can hold back much more than 8 x 64 KiB.
+    // Deliver the FIN above that gap, then let ACK-based recovery fill it.
+    const auto suffix = std::span(payload).subspan(warm);
+    require(cli.quic().write_stream(sid, suffix, true) == suffix.size(), "Queue the final upload flight");
+    bool lost = false;
+    const auto count = cli.poll_transmit(now, [&](auto dg) {
+        if (!std::exchange(lost, true)) return true;
+        return receive(dg);
+    }, 1024);
+    require(count > 512 && cli.quic().stream_send_buffered(sid) == 0 && !dispatched &&
+            srv.quic().stream_readable_bytes(sid) == 0, "A gap withholds the entire last flight and FIN");
+    pump(128);
+    require(dispatched == 1 && !srv.is_draining() && srv.active_stream_count() == 0,
+            "A recovered upload reaches the application once and retires");
 }
 
 void test_http3_qpack_and_connection() {
@@ -2583,6 +2667,7 @@ const fsus::test::Registrar reg_quic_tls{"quic", "tls13_handshake", fsus::test::
 const fsus::test::Registrar reg_quic_key_soak{"quic", "key_update_soak", fsus::test::Tier::Soak, test_quic_key_update_soak};
 const fsus::test::Registrar reg_quic_conn{"quic", "connection_and_recovery", fsus::test::Tier::Fast, test_quic_connection_and_recovery};
 const fsus::test::Registrar reg_quic_p43{"quic", "phase43_large_stream_and_scalability", fsus::test::Tier::Fast, test_phase43_quic_large_stream_and_scalability};
+const fsus::test::Registrar reg_h3_upload{"http3", "fragmented_upload", fsus::test::Tier::Fast, test_http3_fragmented_upload};
 const fsus::test::Registrar reg_h3_qpack{"http3", "qpack_and_connection", fsus::test::Tier::Fast, test_http3_qpack_and_connection};
 const fsus::test::Registrar reg_p6_io{"http3", "phase6_platform_io_and_headers", fsus::test::Tier::Fast, test_phase6_platform_io_and_request_headers};
 const fsus::test::Registrar reg_p47_net{"http3", "phase47_huffman_hpack_qpack_and_tls_cert", fsus::test::Tier::Fast, test_phase47_huffman_hpack_qpack_and_tls_cert};

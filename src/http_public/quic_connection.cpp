@@ -2192,6 +2192,28 @@ std::size_t QuicConnection::read_stream(std::uint64_t stream_id, std::vector<std
         } else {
             st.rx_store.read_into(out, take);
         }
+    }
+    out_fin = finish_stream_read(st, take);
+    return take;
+}
+
+QuicConnection::StreamView QuicConnection::peek_stream(std::uint64_t stream_id) const noexcept {
+    const auto* st = find_stream(stream_id);
+    if (!st || st->rx_stopped || st->rx_reset) return {};
+    if (!st->readable()) return {{}, st->rx_fin_seen};
+    return {st->rx_store.slice(0, st->readable()), st->rx_fin_seen};
+}
+
+bool QuicConnection::consume_stream(std::uint64_t stream_id, std::size_t bytes) {
+    auto* st = find_stream(stream_id);
+    if (!st || st->rx_stopped || st->rx_reset || bytes > st->readable()) return false;
+    if (bytes) st->rx_store.consume_prefix(bytes);
+    finish_stream_read(*st, bytes);
+    return true;
+}
+
+bool QuicConnection::finish_stream_read(StreamState& st, std::size_t take) {
+    if (take) {
         st.rx_consumed += take;
         consume_connection_credit(take);
 
@@ -2210,9 +2232,9 @@ std::size_t QuicConnection::read_stream(std::uint64_t stream_id, std::vector<std
             }
         }
     }
-    out_fin = st.rx_fin_seen && st.readable() == 0;
-    if (out_fin) close_stream_state_if_done(stream_id);
-    return take;
+    const bool fin = st.rx_fin_seen && st.readable() == 0;
+    if (fin) close_stream_state_if_done(st.id);
+    return fin;
 }
 
 std::size_t QuicConnection::stream_readable_bytes(std::uint64_t stream_id) const noexcept {
