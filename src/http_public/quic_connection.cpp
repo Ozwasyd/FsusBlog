@@ -14,6 +14,10 @@ namespace fsus::quic {
 namespace {
 
 constexpr std::uint64_t kPacketThreshold = 3;
+// RFC 9001 §6.6, for both AES-128-GCM and AES-256-GCM.
+constexpr std::uint64_t kSealsPerKey = 1ULL << 23;
+constexpr std::uint64_t kFailedOpensPerConnection = 1ULL << 52;
+constexpr auto kAwaitKeyAck = std::numeric_limits<std::int64_t>::max();
 constexpr std::size_t kMaxRxRanges = 32;
 constexpr std::int64_t kGranularityNs = 1'000'000LL; // 1 ms
 constexpr std::int64_t kMaxAckDelayNs = 25'000'000LL; // 25 ms
@@ -194,6 +198,8 @@ QuicConnectionStats QuicConnection::stats() const noexcept {
         .bytes_in_flight = bytes_in_flight_,
         .recovery_packets = spaces_[SpaceApp].sent_packets.live_count,
         .recovery_slots = spaces_[SpaceApp].sent_packets.slots.size(),
+        .key_updates = key_updates_,
+        .failed_auth = failed_auth_,
     };
 }
 
@@ -332,6 +338,7 @@ bool QuicConnection::on_datagram_inplace(std::span<std::uint8_t> work, std::int6
     accepted_datagram_ = false;
     if (state_ == QuicState::Closed || work.empty()) return state_ != QuicState::Closed;
 
+    expire_previous_keys(now_ns);
     stat_bytes_in_ += work.size();
 
     std::array<std::uint8_t, 2048> pt_stack;
@@ -389,32 +396,45 @@ bool QuicConnection::on_datagram_inplace(std::span<std::uint8_t> work, std::int6
         }
 
         std::size_t payload_len = 0;
-        bool decrypted = false;
-        if (space == SpaceApp && uinfo.key_phase != rx_key_phase_) [[unlikely]] {
-            // Peer initiated 1-RTT Key Phase rotation (RFC 9001 §6.2)
-            if (prev_rx_app_keys_.ready && sp.largest_rx_pn && uinfo.packet_number < *sp.largest_rx_pn) {
-                decrypted = decrypt_packet_payload_to(prev_rx_app_keys_, pkt, uinfo, pt_dst, payload_len);
-            }
-            if (!decrypted) {
-                if (!next_rx_app_keys_.ready) next_rx_app_keys_ = derive_next_key_phase(sp.rx_keys);
-                if (decrypt_packet_payload_to(next_rx_app_keys_, pkt, uinfo, pt_dst, payload_len)) {
-                    decrypted = true;
-                    prev_rx_app_keys_ = sp.rx_keys;
-                    sp.rx_keys = next_rx_app_keys_;
-                    next_rx_app_keys_ = PacketKeys{};
-                    rx_key_phase_ = uinfo.key_phase;
-                    // Rotate TX key phase to match peer update
-                    if (tx_key_phase_ != rx_key_phase_) {
-                        sp.tx_keys = derive_next_key_phase(sp.tx_keys);
-                        tx_key_phase_ = rx_key_phase_;
-                    }
-                }
-            }
-        } else {
-            decrypted = decrypt_packet_payload_to(sp.rx_keys, pkt, uinfo, pt_dst, payload_len);
+        // RFC 9001 §§6.2–6.5. Select one precomputed key and attempt one open.
+        // Never derive a phase from the unauthenticated header bit on demand.
+        const bool changed_phase = space == SpaceApp && uinfo.key_phase != rx_key_phase_;
+        const bool previous = changed_phase && prev_rx_app_keys_.ready &&
+            sp.largest_rx_pn && uinfo.packet_number < *sp.largest_rx_pn;
+        const auto& keys = !changed_phase ? sp.rx_keys : (previous ? prev_rx_app_keys_ : next_rx_app_keys_);
+        if (!decrypt_packet_payload_to(keys, pkt, uinfo, pt_dst, payload_len)) [[unlikely]] {
+            account_auth_failure();
+            if (is_closed()) return false;
+            continue;
         }
-
-        if (!decrypted) continue;
+        if (changed_phase) [[unlikely]] {
+            if (previous) {
+                if (uinfo.packet_number >= rx_key_min_pn_) {
+                    set_transport_error(transport_error::KeyUpdateError, 0, "old phase above new packet");
+                    return false;
+                }
+                rx_key_floor_ = std::max(rx_key_floor_, uinfo.packet_number + 1);
+            } else {
+                if (!newer_path_packet(uinfo.packet_number)) {
+                    set_transport_error(transport_error::KeyUpdateError, 0, "nonmonotonic key update");
+                    return false;
+                }
+                rx_key_floor_ = sp.largest_rx_pn ? *sp.largest_rx_pn + 1 : 0;
+                rx_key_min_pn_ = uinfo.packet_number;
+                prev_rx_app_keys_ = std::move(sp.rx_keys);
+                prev_rx_until_ns_ = now_ns + 3 * base_pto_ns(SpaceApp);
+                sp.rx_keys = std::move(next_rx_app_keys_);
+                next_rx_app_keys_ = derive_next_key_phase(sp.rx_keys);
+                rx_key_phase_ = uinfo.key_phase;
+                if (tx_key_phase_ != rx_key_phase_) rotate_tx_keys();
+            }
+        } else if (space == SpaceApp && uinfo.packet_number < rx_key_min_pn_) [[unlikely]] {
+            if (uinfo.packet_number < rx_key_floor_) {
+                set_transport_error(transport_error::KeyUpdateError, 0, "overlapping key phases");
+                return false;
+            }
+            rx_key_min_pn_ = uinfo.packet_number;
+        }
         if (space == SpaceInitial && cfg_.role == QuicRole::Client && peer_cid_ == original_dcid_ && !hdr.scid.empty()) {
             peer_cid_ = hdr.scid;
         }
@@ -705,7 +725,10 @@ bool QuicConnection::on_crypto_frame(PnSpace space, std::uint64_t offset, std::s
             auto& dst = spaces_[SpaceHandshake].tx_crypto;
             dst.insert(dst.end(), tout.handshake_crypto.begin(), tout.handshake_crypto.end());
         }
-        if (tout.client_app_keys) spaces_[SpaceApp].rx_keys = *tout.client_app_keys;
+        if (tout.client_app_keys) {
+            spaces_[SpaceApp].rx_keys = *tout.client_app_keys;
+            next_rx_app_keys_ = derive_next_key_phase(*tout.client_app_keys);
+        }
         if (tout.server_app_keys) spaces_[SpaceApp].tx_keys = *tout.server_app_keys;
         if (!tout.app_crypto.empty()) {
             auto& dst = spaces_[SpaceApp].tx_crypto;
@@ -733,7 +756,10 @@ bool QuicConnection::on_crypto_frame(PnSpace space, std::uint64_t offset, std::s
             dst.insert(dst.end(), cout.handshake_crypto.begin(), cout.handshake_crypto.end());
         }
         if (cout.client_app_keys) spaces_[SpaceApp].tx_keys = *cout.client_app_keys;
-        if (cout.server_app_keys) spaces_[SpaceApp].rx_keys = *cout.server_app_keys;
+        if (cout.server_app_keys) {
+            spaces_[SpaceApp].rx_keys = *cout.server_app_keys;
+            next_rx_app_keys_ = derive_next_key_phase(*cout.server_app_keys);
+        }
         if (cout.handshake_complete) {
             apply_peer_transport_params(tls_client_->peer_transport_params());
             state_ = QuicState::Established;
@@ -977,6 +1003,9 @@ void QuicConnection::on_ack_frame(PnSpace space, const ParsedFrame& f, std::int6
     if (sp.discarded) return;
     const bool advances = !sp.largest_acked || f.largest_acked > *sp.largest_acked;
     if (advances) sp.largest_acked = f.largest_acked;
+    if (space == SpaceApp && tx_update_after_ns_ == kAwaitKeyAck && f.largest_acked >= tx_key_first_pn_) {
+        tx_update_after_ns_ = now_ns + 3 * base_pto_ns(SpaceApp);
+    }
     if (sp.sent_packets.empty()) return;
 
     std::size_t newly_acked_bytes = 0;
@@ -1166,6 +1195,55 @@ void QuicConnection::on_congestion_event(std::int64_t sent_time_ns) noexcept {
     cwnd_ = ssthresh_;
 }
 
+void QuicConnection::rotate_tx_keys() noexcept {
+    auto& sp = spaces_[SpaceApp];
+    sp.tx_keys = derive_next_key_phase(sp.tx_keys);
+    tx_key_phase_ = !tx_key_phase_;
+    tx_key_first_pn_ = sp.next_tx_pn;
+    tx_update_after_ns_ = kAwaitKeyAck;
+    ++key_updates_;
+}
+
+bool QuicConnection::initiate_key_update(std::int64_t now_ns) noexcept {
+    if (!is_established() || !handshake_confirmed_ || !spaces_[SpaceApp].tx_keys.ready ||
+        tx_key_phase_ != rx_key_phase_ || tx_update_after_ns_ == kAwaitKeyAck ||
+        now_ns < tx_update_after_ns_) return false;
+    rotate_tx_keys();
+    key_probe_pending_ = true; // Even a receive-only endpoint needs an ACK in the new phase.
+    return true;
+}
+
+void QuicConnection::expire_previous_keys(std::int64_t now_ns) noexcept {
+    if (prev_rx_until_ns_ && now_ns >= prev_rx_until_ns_) {
+        prev_rx_app_keys_.wipe();
+        prev_rx_until_ns_ = 0;
+    }
+}
+
+void QuicConnection::account_auth_failure() noexcept {
+    if (++failed_auth_ >= kFailedOpensPerConnection) {
+        close_error_code_ = transport_error::AeadLimitReached;
+        state_ = QuicState::Closed;
+    }
+}
+
+bool QuicConnection::prepare_tx_keys(PnSpace space, std::int64_t now_ns) {
+    const auto pn = spaces_[space].next_tx_pn;
+    const auto seals = pn - (space == SpaceApp ? tx_key_first_pn_ : 0);
+    if (seals < kSealsPerKey / 2 && pn < MaxVarInt) [[likely]] return true;
+    if (pn >= MaxVarInt || seals >= kSealsPerKey) {
+        state_ = QuicState::Closed;
+        return false;
+    }
+    if (space == SpaceApp && initiate_key_update(now_ns)) return true;
+    if (seals == kSealsPerKey - 1) {
+        // Reserve the last invocation for an authenticated close.
+        set_transport_error(transport_error::AeadLimitReached, 0, "packet protection limit");
+        return close_pending_;
+    }
+    return true;
+}
+
 std::int64_t QuicConnection::base_pto_ns(PnSpace space) const noexcept {
     const auto delay = (space == SpaceApp && handshake_confirmed_)
         ? (peer_tp_ready_ ? static_cast<std::int64_t>(peer_tp_.max_ack_delay_ms) * 1'000'000LL : kMaxAckDelayNs)
@@ -1199,6 +1277,7 @@ std::int64_t QuicConnection::next_deadline_ns() const noexcept {
     if (state_ == QuicState::Closed) return 0;
     if (state_ == QuicState::Draining) return drain_until_ns_;
     std::int64_t earliest = last_activity_ns_ + effective_idle_timeout_ns();
+    if (prev_rx_until_ns_ && prev_rx_until_ns_ < earliest) earliest = prev_rx_until_ns_;
     if (pto_deadline_ns_ > 0 && pto_deadline_ns_ < earliest) earliest = pto_deadline_ns_;
     if (next_pace_ns_ > 0 && pace_burst_budget_ < max_datagram_size_ && next_pace_ns_ < earliest) {
         earliest = next_pace_ns_;
@@ -1212,6 +1291,7 @@ std::int64_t QuicConnection::next_deadline_ns() const noexcept {
 }
 
 void QuicConnection::on_timeout(std::int64_t now_ns) {
+    expire_previous_keys(now_ns);
     if (state_ == QuicState::Closed) return;
     if (state_ == QuicState::Draining) {
         if (now_ns >= drain_until_ns_) state_ = QuicState::Closed;
@@ -1321,7 +1401,7 @@ bool QuicConnection::can_send_more_bytes(std::size_t bytes) const noexcept {
 }
 
 std::optional<QuicConnection::PathPacket> QuicConnection::inspect_path(
-    std::span<const std::uint8_t> datagram, const PathToken* expected) const {
+    std::span<const std::uint8_t> datagram, const PathToken* expected) {
     if (!is_established() || datagram.empty() || datagram.size() > local_tp_.max_udp_payload_size ||
         datagram.size() > MaxUdpDatagramBytes) return std::nullopt;
     ParsedPacketHeader hdr{};
@@ -1339,13 +1419,10 @@ std::optional<QuicConnection::PathPacket> QuicConnection::inspect_path(
 
     std::array<std::uint8_t, MaxUdpDatagramBytes> plaintext;
     std::size_t count = 0;
-    if (header.key_phase == rx_key_phase_) {
-        if (!decrypt_packet_payload_to(sp.rx_keys, wire, header, plaintext, count)) return std::nullopt;
-    } else {
-        auto next = derive_next_key_phase(sp.rx_keys);
-        const bool ok = decrypt_packet_payload_to(next, wire, header, plaintext, count);
-        next.wipe();
-        if (!ok) return std::nullopt;
+    const auto& keys = header.key_phase == rx_key_phase_ ? sp.rx_keys : next_rx_app_keys_;
+    if (!decrypt_packet_payload_to(keys, wire, header, plaintext, count)) {
+        account_auth_failure();
+        return std::nullopt;
     }
     PathPacket result{};
     result.number = header.packet_number;
@@ -1370,6 +1447,7 @@ std::size_t QuicConnection::build_path_probe(std::span<std::uint8_t> dst, std::i
                                             std::size_t received) {
     if (!is_established() || (!challenge && !response) || !received || received > MaxUdpDatagramBytes) return 0;
     auto& sp = spaces_[SpaceApp];
+    if (!prepare_tx_keys(SpaceApp, now_ns) || !is_established()) return 0;
     const auto pn_len = packet_number_length(sp.next_tx_pn, sp.largest_acked);
     const auto overhead = 1 + peer_cid_.len + pn_len + AeadTagSize;
     // A probe cannot borrow the validated path's amplification credit or include STREAM data.
@@ -1396,7 +1474,7 @@ std::size_t QuicConnection::build_space_packet(
     std::int64_t now_ns, std::size_t min_packet_bytes, bool& out_ack_eliciting) {
     out_ack_eliciting = false;
     auto& sp = spaces_[space];
-    if (sp.discarded || !sp.tx_keys.ready) return 0;
+    if (sp.discarded || !sp.tx_keys.ready || !prepare_tx_keys(space, now_ns)) return 0;
 
     // Reserve worst-case header size first, build frames in scratch, then write exact header + seal!
     const std::uint64_t pn = sp.next_tx_pn;
@@ -1678,13 +1756,16 @@ std::size_t QuicConnection::build_space_packet(
         }
     }
 
-    // 6. PTO probe PING if nothing else filled this probe
-    if (probe_packets_[space] > 0) {
+    // 6. A key update or a PTO requires an ack-eliciting packet.
+    if (probe_packets_[space] > 0 || (space == SpaceApp && key_probe_pending_)) {
         if (!rec.ack_eliciting && flen < max_payload) {
             flen += write_ping_frame(rem_span());
             rec.ack_eliciting = true;
         }
-        --probe_packets_[space];
+        if (rec.ack_eliciting) {
+            if (probe_packets_[space]) --probe_packets_[space];
+            if (space == SpaceApp) key_probe_pending_ = false;
+        }
     }
 
     if (flen == 0) return 0;
@@ -1807,7 +1888,7 @@ std::size_t QuicConnection::poll_transmit_direct(
             (!spaces_[SpaceInitial].discarded && (spaces_[SpaceInitial].ack_needed || spaces_[SpaceInitial].tx_crypto_next < spaces_[SpaceInitial].tx_crypto.size() || !spaces_[SpaceInitial].tx_crypto_retransmit.empty() || probe_packets_[SpaceInitial] > 0)) ||
             (!spaces_[SpaceHandshake].discarded && (spaces_[SpaceHandshake].ack_needed || spaces_[SpaceHandshake].tx_crypto_next < spaces_[SpaceHandshake].tx_crypto.size() || !spaces_[SpaceHandshake].tx_crypto_retransmit.empty() || probe_packets_[SpaceHandshake] > 0));
         const bool app_control_pending = !spaces_[SpaceApp].discarded &&
-            (spaces_[SpaceApp].ack_needed || probe_packets_[SpaceApp] || send_handshake_done_ || send_new_cid_ || pending_path_response_ ||
+            (spaces_[SpaceApp].ack_needed || probe_packets_[SpaceApp] || key_probe_pending_ || send_handshake_done_ || send_new_cid_ || pending_path_response_ ||
              conn_max_data_dirty_ || max_streams_bidi_dirty_ || max_streams_uni_dirty_);
 
         if (!has_handshake_work && !app_control_pending && bytes_in_flight_ >= cwnd_) {

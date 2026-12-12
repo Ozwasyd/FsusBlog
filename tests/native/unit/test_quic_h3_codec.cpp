@@ -626,6 +626,53 @@ void test_quic_tls13_handshake() {
     std::cout << "  [PASS] Native TLS 1.3 QUIC Handshake (X25519/P-256, AES-128/256-GCM, ECDSA/Ed25519, HelloRetryRequest, 1-RTT Key Parity, Fail-Closed Alerts)\n";
 }
 
+// Use the real production threshold and authenticated packets, without
+// lowering limits or injecting synthetic sequence numbers into the transport.
+void test_quic_key_update_soak() {
+    using namespace quic;
+    std::int64_t now = 1'000'000'000LL;
+    const auto local = ConnectionId::from_span(as_bytes("client01")).value();
+    const auto initial = ConnectionId::from_span(as_bytes("initial1")).value();
+    const auto remote = ConnectionId::from_span(as_bytes("server01")).value();
+    QuicConnectionConfig cfg{};
+    cfg.role = QuicRole::Client;
+    cfg.client_preferred_cipher = CipherSuite::Aes128GcmSha256;
+    QuicConnection cli(cfg, local, initial, now);
+    cfg.role = QuicRole::Server;
+    cfg.tls_identity = std::make_shared<crypto::TlsIdentity>(crypto::generate_self_signed_p256_identity("localhost"));
+    QuicConnection srv(cfg, remote, initial, local, now);
+    const auto exchange = [&]() {
+        cli.on_timeout(now);
+        srv.on_timeout(now);
+        cli.poll_transmit(now, [&](auto dg) { return srv.on_datagram(dg, now); });
+        now += 50'000;
+        srv.poll_transmit(now, [&](auto dg) { return cli.on_datagram(dg, now); });
+        now += 50'000;
+    };
+    for (int i = 0; i < 20; ++i) {
+        exchange();
+        now += 5'000'000;
+    }
+    check(cli.is_established() && srv.is_established(), "Key limit soak handshake");
+    const auto sid = cli.open_local_uni_stream().value();
+    constexpr std::size_t rounds = (1ULL << 22) + 128;
+    std::vector<std::uint8_t> output;
+    output.reserve(rounds);
+    bool fin = false;
+    for (std::size_t i = 0; i < rounds; ++i) {
+        const std::array byte{static_cast<std::uint8_t>(i * 13 + i / 271)};
+        check(cli.write_stream(sid, byte, i + 1 == rounds) == 1, "Key limit soak write");
+        exchange();
+        check(srv.read_stream(sid, output, 1, fin) == 1 && output.back() == byte.front() &&
+              fin == (i + 1 == rounds), "Key limit soak delivers every byte and FIN");
+        if (i == (1ULL << 21)) check(cli.stats().key_updates == 0, "Early rotation is unnecessary");
+    }
+    const auto cs = cli.stats(), ss = srv.stats();
+    check(ss.packets_in >= rounds && ss.key_updates == 1 && cs.key_updates == 1 &&
+          !cs.failed_auth && !ss.failed_auth && ss.recovery_slots <= 16 && cs.recovery_slots <= 16,
+          "Automatic 1-RTT rotation at the actual AES-GCM threshold bounds recovery storage");
+}
+
 void test_quic_connection_and_recovery() {
     using namespace quic;
     auto id = std::make_shared<crypto::TlsIdentity>(crypto::generate_self_signed_p256_identity("localhost"));
@@ -679,6 +726,9 @@ void test_quic_connection_and_recovery() {
                 srv.on_timeout(now);
             }
         };
+
+        check(!cli.initiate_key_update(now) && !srv.initiate_key_update(now),
+              "An unconfirmed handshake cannot initiate a key update");
 
         // Complete 1-RTT QUIC v1 + TLS 1.3 handshake (with 10ms simulated RTT)
         pump_pair(4, 5'000'000LL);
@@ -843,6 +893,46 @@ void test_quic_connection_and_recovery() {
         std::vector<std::uint8_t> retry;
         check(cli.read_stream(probe_id, retry, 32, fin) == 5 && fin &&
               std::ranges::equal(retry, as_bytes("retry")), "The due PTO sends the missing terminal bytes");
+
+        pump_pair(12, 5'000'000LL);
+        const auto phase_packet = [&]() {
+            const QuicConnection::PathToken token{1, 3, 5, 7, 9, 11, 13, 15};
+            std::vector<std::uint8_t> out(MinInitialDatagramBytes);
+            out.resize(cli.build_path_probe(out, now, nullptr, &token, 100));
+            check(!out.empty(), "Construct a delayed authenticated packet");
+            return out;
+        };
+        const auto delayed = phase_packet();
+        const auto expired = phase_packet();
+        check(cli.initiate_key_update(now) && !cli.initiate_key_update(now),
+              "Start a single key update pending confirmation");
+        const auto updated = phase_packet();
+        const auto failed_before = srv.stats().failed_auth;
+        auto invalid = updated;
+        invalid[0] ^= 0x08; // Reserved short-header bit; HP sample remains unchanged.
+        check(srv.on_datagram(invalid, now) && !srv.accepted_datagram() &&
+              srv.stats().failed_auth == failed_before && srv.stats().key_updates == 0,
+              "A rejected header cannot trigger a phase update");
+        invalid = updated;
+        invalid.back() ^= 1; // A tag byte outside the HP sample.
+        check(srv.on_datagram(invalid, now) && !srv.accepted_datagram() &&
+              srv.stats().failed_auth == failed_before + 1 && srv.stats().key_updates == 0,
+              "A failed open counts against the connection budget without advancing the phase");
+        check(!srv.inspect_path(invalid, nullptr) && srv.stats().failed_auth == failed_before + 2 &&
+              srv.inspect_path(updated, nullptr).has_value() && srv.stats().key_updates == 0,
+              "Path inspection accounts for failures without promoting keys");
+        check(srv.on_datagram(updated, now) && srv.accepted_datagram() && srv.stats().key_updates == 1 &&
+              srv.on_datagram(delayed, now) && srv.accepted_datagram() && srv.stats().key_updates == 1,
+              "Authenticate the new phase and tolerate reordering without rolling keys back");
+        pump_pair(1, 1'000'000LL);
+        check(!cli.initiate_key_update(now), "Do not initiate another update within the reordering window");
+        pump_pair(100, 5'000'000LL);
+        check(srv.on_datagram(expired, now) && !srv.accepted_datagram() && srv.stats().key_updates == 1,
+              "A packet authenticated only by the expired phase is discarded");
+        check(cli.initiate_key_update(now), "Rotate again after ACK and three PTOs");
+        pump_pair(12, 5'000'000LL);
+        check(srv.stats().key_updates == 2 && cli.stats().key_updates == 2 &&
+              cli.is_established() && srv.is_established(), "Key phase wrap preserves the connection");
 
         // Graceful CONNECTION_CLOSE transitions peer to Draining
         cli.close(true, 0x0100, "graceful");
@@ -2157,6 +2247,7 @@ void test_phase51_quic_psk_resumption_qpack_and_direct_tx() {
 const fsus::test::Registrar reg_quic_crypto{"quic", "tls_crypto_udp_primitives", fsus::test::Tier::Fast, test_quic_tls_crypto_and_udp_primitives};
 const fsus::test::Registrar reg_quic_wire{"quic", "wire_and_packet_crypto", fsus::test::Tier::Fast, test_quic_wire_and_packet_crypto};
 const fsus::test::Registrar reg_quic_tls{"quic", "tls13_handshake", fsus::test::Tier::Fast, test_quic_tls13_handshake};
+const fsus::test::Registrar reg_quic_key_soak{"quic", "key_update_soak", fsus::test::Tier::Soak, test_quic_key_update_soak};
 const fsus::test::Registrar reg_quic_conn{"quic", "connection_and_recovery", fsus::test::Tier::Fast, test_quic_connection_and_recovery};
 const fsus::test::Registrar reg_quic_p43{"quic", "phase43_large_stream_and_scalability", fsus::test::Tier::Fast, test_phase43_quic_large_stream_and_scalability};
 const fsus::test::Registrar reg_h3_qpack{"http3", "qpack_and_connection", fsus::test::Tier::Fast, test_http3_qpack_and_connection};

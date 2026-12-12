@@ -57,6 +57,8 @@ struct QuicConnectionStats {
     std::size_t bytes_in_flight = 0;
     std::size_t recovery_packets = 0;
     std::size_t recovery_slots = 0;
+    std::uint64_t key_updates = 0;
+    std::uint64_t failed_auth = 0;
 };
 
 // Complete RFC 9000 / 9001 / 9002 QUIC v1 Connection State Machine with:
@@ -107,9 +109,9 @@ public:
         bool confirmed = false;
         std::optional<PathToken> challenge;
     };
-    // Inspect a new endpoint without mutating key, recovery, stream or dispatch state.
+    // Only failed-authentication accounting can change while inspecting a new endpoint.
     [[nodiscard]] std::optional<PathPacket> inspect_path(
-        std::span<const std::uint8_t> datagram, const PathToken* expected) const;
+        std::span<const std::uint8_t> datagram, const PathToken* expected);
     [[nodiscard]] std::size_t build_path_probe(std::span<std::uint8_t> dst, std::int64_t now_ns,
         const PathToken* challenge, const PathToken* response, std::size_t received);
     [[nodiscard]] bool newer_path_packet(std::uint64_t pn) const noexcept {
@@ -126,6 +128,9 @@ public:
         DirectSlotAcquireRef acquire_slot,
         DirectSlotCommitRef commit_slot,
         std::size_t max_datagrams = 16);
+
+    // Start a confirmed 1-RTT key phase without resetting the packet number space.
+    [[nodiscard]] bool initiate_key_update(std::int64_t now_ns) noexcept;
 
     // Advance loss detection, PTO, ACK delay, and idle timeouts.
     void on_timeout(std::int64_t now_ns);
@@ -565,6 +570,14 @@ private:
     bool accepted_datagram_ = false;
     bool tx_key_phase_ = false;
     bool rx_key_phase_ = false;
+    bool key_probe_pending_ = false;
+    std::uint64_t tx_key_first_pn_ = 0;
+    std::uint64_t rx_key_min_pn_ = 0;
+    std::uint64_t rx_key_floor_ = 0;
+    std::int64_t tx_update_after_ns_ = 0;
+    std::int64_t prev_rx_until_ns_ = 0;
+    std::uint64_t key_updates_ = 0;
+    std::uint64_t failed_auth_ = 0;
     PacketKeys next_rx_app_keys_{};
     PacketKeys prev_rx_app_keys_{};
 
@@ -662,6 +675,10 @@ private:
     void detect_lost_packets(PnSpace space, std::int64_t now_ns);
     void on_packet_lost(PnSpace space, const SentPacket& pkt);
     void on_congestion_event(std::int64_t sent_time_ns) noexcept;
+    void rotate_tx_keys() noexcept;
+    void expire_previous_keys(std::int64_t now_ns) noexcept;
+    void account_auth_failure() noexcept;
+    [[nodiscard]] bool prepare_tx_keys(PnSpace space, std::int64_t now_ns);
     [[nodiscard]] std::int64_t base_pto_ns(PnSpace space) const noexcept;
     void arm_loss_and_pto_timers() noexcept;
     void maybe_grow_bdp_windows(std::int64_t now_ns) noexcept;
