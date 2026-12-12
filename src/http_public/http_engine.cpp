@@ -1328,9 +1328,16 @@ struct HttpServer::Impl : std::enable_shared_from_this<Impl> {
         bool claim() noexcept {
             return !stopped() && !claimed.test_and_set(std::memory_order_acq_rel);
         }
-        void send(Response&& out) {
+        // Only the winner calls complete. A retained copy of reply, resume or
+        // post must not keep a finished request charged to the limiter.
+        template<class Build>
+        void complete(Build&& build) {
+            auto admission = std::move(permit);
+            if (stopped()) return;
+            auto out = build();
             if (stopped()) return;
             out.materialize_lifetime_guard();
+            admission.reset(); // A pipelined request may run as soon as we publish.
             publish(request, std::move(out));
         }
     };
@@ -1373,33 +1380,42 @@ struct HttpServer::Impl : std::enable_shared_from_this<Impl> {
                             auto guard = held->gate->try_enter();
                             if (!guard || !held->claim()) return;
                             if (held->owner->general_work.enqueue_inline([held, work = std::move(work)] {
-                                if (held->stopped()) return;
-                                auto& impl = *held->owner;
-                                held->send(impl.invoke_and_finish(*held->request, held->meta, false, [&] {
-                                    if (impl.cfg.lease_is_current && !impl.cfg.lease_is_current())
-                                        throw PublicUnavailableError();
-                                    return work();
-                                }));
+                                held->complete([&] {
+                                    auto& impl = *held->owner;
+                                    return impl.invoke_and_finish(*held->request, held->meta, false, [&] {
+                                        if (impl.cfg.lease_is_current && !impl.cfg.lease_is_current())
+                                            throw PublicUnavailableError();
+                                        return work();
+                                    });
+                                });
                             })) return;
-                            held->send(held->owner->make_pipeline_error(
-                                *held->request, 503, "Server execution queue saturated."));
+                            held->complete([&] {
+                                return held->owner->make_pipeline_error(
+                                    *held->request, 503, "Server execution queue saturated.");
+                            });
                         };
                         (*resp.deferred_work)(*req, cancel, std::move(resume), std::move(post));
                     } else {
                         (*resp.deferred_registration)([held](Response out, std::exception_ptr error) {
                             auto guard = held->gate->try_enter();
                             if (!guard || !held->claim()) return;
-                            held->send(held->owner->invoke_and_finish(*held->request, held->meta, false, [&] {
-                                if (error) std::rethrow_exception(error);
-                                return std::move(out);
-                            }));
+                            held->complete([&] {
+                                return held->owner->invoke_and_finish(*held->request, held->meta, false, [&] {
+                                    if (error) std::rethrow_exception(error);
+                                    return std::move(out);
+                                });
+                            });
                         });
                     }
                 } catch (...) {
                     // A registration may have already replied synchronously before throwing.
-                    if (held && !held->claim()) return;
-                    auto error = make_pipeline_error(*req, 500, "Internal server error.");
-                    publish(std::move(req), std::move(error));
+                    auto error = [&] { return make_pipeline_error(*req, 500, "Internal server error."); };
+                    if (held) {
+                        if (held->claim()) held->complete(error);
+                    } else {
+                        auto out = error();
+                        publish(std::move(req), std::move(out));
+                    }
                 }
             });
     }
@@ -1421,7 +1437,7 @@ public:
 
     SocketWsConn(int fd, std::uint64_t conn_id, sys::EventPoller& poller,
                  LockFreeMpscQueue<std::pair<int, std::uint64_t>>& wake_queue)
-        : fd_(fd), conn_id_(conn_id), poller_(poller), wake_queue_(wake_queue) {}
+        : fd_(fd), conn_id_(conn_id), poller_(&poller), wake_queue_(&wake_queue) {}
 
     bool send_binary(std::span<const std::uint8_t> payload) override {
         return send_preframed(WebSocketConnection::encode_binary_frame(payload));
@@ -1473,10 +1489,19 @@ public:
     }
 
     bool is_open() const noexcept override { return open_.load(std::memory_order_acquire); }
-    void mark_closed() noexcept { open_.store(false, std::memory_order_release); }
+    void mark_closed() noexcept {
+        // Application threads can retain this socket after the reactor exits.
+        // Detach under the same lock that protects publication and the wake.
+        std::lock_guard lk(mu_);
+        open_.store(false, std::memory_order_release);
+        poller_ = nullptr;
+        wake_queue_ = nullptr;
+    }
 
     bool flush_pending() {
-        while (true) {
+        // Producers may refill while writev runs outside the lock. Bound a
+        // turn even when the socket remains writable and the queue never empties.
+        for (unsigned pass = 0; pass < 4; ++pass) {
             std::array<PendingChunk, 16> batch{};
             std::array<sys::IoSpan, 16> spans{};
             std::size_t cnt = 0;
@@ -1520,6 +1545,7 @@ public:
                 return false;
             }
         }
+        return true;
     }
 
     bool drain_into_tls(tls::Tls13TcpServer& tls_srv, std::vector<std::uint8_t>& out_tx, std::size_t max_bytes = 65536) {
@@ -1552,7 +1578,7 @@ public:
 
     bool enqueue_raw(std::span<const std::uint8_t> raw) {
         auto buf = std::make_shared<std::vector<std::uint8_t>>(raw.begin(), raw.end());
-        return enqueue_shared(std::move(buf), true);
+        return enqueue_shared(std::move(buf), false);
     }
 
 private:
@@ -1562,28 +1588,30 @@ private:
     };
 
     bool enqueue_shared(std::shared_ptr<const std::vector<std::uint8_t>> buf, bool allow_when_closing) {
-        if (!allow_when_closing && !is_open()) return false;
-        bool ok = false;
-        {
-            std::lock_guard lk(mu_);
-            if (!allow_when_closing &&
-                (queue_.size() >= kMaxPendingFrames || pending_bytes_ + buf->size() > kMaxPendingBytes)) {
-                open_.store(false, std::memory_order_release);
-            } else {
-                pending_bytes_ += buf->size();
-                queue_.push_back(PendingChunk{std::move(buf), 0});
-                wake_queue_.push({fd_, conn_id_});
-                ok = true;
-            }
+        std::lock_guard lk(mu_);
+        if (!poller_ || (!allow_when_closing && !is_open())) return false;
+        const bool notify = queue_.empty();
+        const bool overflow = !allow_when_closing &&
+            (queue_.size() >= kMaxPendingFrames || buf->size() > kMaxPendingBytes - pending_bytes_);
+        if (overflow) {
+            open_.store(false, std::memory_order_release);
+        } else {
+            queue_.push_back(PendingChunk{std::move(buf), 0});
+            pending_bytes_ += queue_.back().buf->size();
         }
-        poller_.wake();
-        return ok;
+        // A nonempty queue is already scheduled or waiting for writability.
+        // An oversized first frame still needs a wake to close the socket.
+        if (notify) {
+            wake_queue_->emplace(fd_, conn_id_);
+            poller_->wake();
+        }
+        return !overflow;
     }
 
     int fd_;
     std::uint64_t conn_id_;
-    sys::EventPoller& poller_;
-    LockFreeMpscQueue<std::pair<int, std::uint64_t>>& wake_queue_;
+    sys::EventPoller* poller_;
+    LockFreeMpscQueue<std::pair<int, std::uint64_t>>* wake_queue_;
     std::atomic<bool> open_{true};
     std::mutex mu_;
     std::deque<PendingChunk> queue_;
@@ -2796,6 +2824,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
     };
 
     static constexpr std::uint64_t kListenerEventTag = std::numeric_limits<std::uint64_t>::max() - 1ULL;
+    static constexpr std::size_t kMaxAcceptBatch = 64;
 
     struct alignas(kCacheLine) WorkerCtx {
         sys::EventPoller poller{sys::EventPoller::WakeMode::RecheckQueues};
@@ -2804,6 +2833,14 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
         LockFreeMpscQueue<CompletedResp> completed;
         LockFreeMpscQueue<CompletedTcpFileRead> completed_file_reads;
         LockFreeMpscQueue<std::pair<int, std::uint64_t>> ws_flush_wakes;
+
+        ~WorkerCtx() {
+            // The fallback acceptor also owns this context. Its last batch
+            // can arrive after the reactor has stopped consuming handoffs.
+            incoming_clients.drain([](sys::AcceptedClient& ac) {
+                if (ac.fd >= 0) sys::close_fd(ac.fd);
+            });
+        }
     };
     auto worker_ctxs = std::make_shared<std::vector<std::unique_ptr<WorkerCtx>>>();
     for (std::size_t i = 0; i < io_threads; ++i) {
@@ -4517,7 +4554,9 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
 
                 for (std::size_t ei = 0; ei < nev; ++ei) {
                     if (evs[ei].user_data == kListenerEventTag && wctx.own_listener_fd >= 0) {
-                        while (auto client = sys::accept_nonblocking(wctx.own_listener_fd)) {
+                        for (std::size_t i = 0; i < kMaxAcceptBatch; ++i) {
+                            auto client = sys::accept_nonblocking(wctx.own_listener_fd);
+                            if (!client) break;
                             adopt_client(std::move(*client), now_ns);
                         }
                         continue;
@@ -4967,9 +5006,6 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
             if (wctx.own_listener_fd >= 0) {
                 wctx.poller.remove(wctx.own_listener_fd);
             }
-            wctx.incoming_clients.drain([](sys::AcceptedClient& ac) {
-                if (ac.fd >= 0) sys::close_fd(ac.fd);
-            });
             wctx.completed.drain([](CompletedResp&) {});
             wctx.completed_file_reads.drain([](CompletedTcpFileRead&) {});
             wctx.ws_flush_wakes.drain([](std::pair<int, std::uint64_t>&) {});
@@ -4993,7 +5029,9 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 std::size_t n = accept_poller->wait(evs, 200);
                 if (n == 0) continue;
                 std::uint64_t wake_mask = 0;
-                while (auto client = sys::accept_nonblocking(impl_->listener_fd)) {
+                for (std::size_t i = 0; i < kMaxAcceptBatch; ++i) {
+                    auto client = sys::accept_nonblocking(impl_->listener_fd);
+                    if (!client) break;
                     const std::size_t idx = rr % io_threads;
                     ++rr;
                     auto& target = *(*worker_ctxs)[idx];

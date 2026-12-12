@@ -168,21 +168,33 @@ void test_http1_deferred_lifecycle() {
     using Reply = http::Response::DeferredReply;
     using Resume = http::Response::DeferredResume;
     using Post = http::Response::DeferredPost;
+    std::promise<Reply> retained_reply;
+    std::promise<std::pair<Resume, Post>> retained_work;
+    auto retained_ready = retained_work.get_future();
     std::promise<Reply> parked_reply;
     auto reply_ready = parked_reply.get_future();
     std::promise<std::pair<Resume, Post>> parked_work;
     auto work_ready = parked_work.get_future();
     std::atomic<unsigned> resumed{0}, leases{0};
     http::Router router;
-    router.add(http::Method::Get, "/twice", [](const auto&) {
+    router.add(http::Method::Get, "/twice", [&](const auto&) {
         http::Response pending;
-        pending.deferred_registration = std::make_shared<http::Response::DeferredRegistration>([](Reply reply) {
+        pending.deferred_registration = std::make_shared<http::Response::DeferredRegistration>([&](Reply reply) {
+            retained_reply.set_value(reply);
             reply(http::Response::text("first"), {});
             reply(http::Response::text("duplicate"), {});
             throw std::runtime_error("registration failed after synchronous completion");
         });
         return pending;
-    });
+    }, {http::RatePolicy::Query});
+    router.add(http::Method::Get, "/retained", [&](const auto&) {
+        http::Response pending;
+        pending.deferred_work = std::make_shared<http::Response::DeferredWorkRegistration>(
+            [&](const auto&, std::stop_token, Resume resume, Post post) {
+                retained_work.set_value({std::move(resume), std::move(post)});
+            });
+        return pending;
+    }, {http::RatePolicy::Query});
     router.add(http::Method::Get, "/parked", [&](const auto&) {
         http::Response pending;
         pending.deferred_registration = std::make_shared<http::Response::DeferredRegistration>(
@@ -197,9 +209,11 @@ void test_http1_deferred_lifecycle() {
             });
         return pending;
     });
-    router.add(http::Method::Get, "/ok", [](const auto&) { return http::Response::text("fresh"); });
+    router.add(http::Method::Get, "/ok", [](const auto&) { return http::Response::text("fresh"); },
+               {http::RatePolicy::Query});
     http::RequestPipelineConfig cfg;
     cfg.work_threads = 2;
+    cfg.query_permits = 1;
     cfg.lease_is_current = [&] { ++leases; return true; };
     auto server = std::make_unique<http::HttpServer>(router, std::move(cfg));
     server->bind_and_start("127.0.0.1", 0, 1);
@@ -214,7 +228,26 @@ void test_http1_deferred_lifecycle() {
     const auto second = read_loopback_response(twice, "GET");
     require(first.status == 200 && std::ranges::equal(first.body, as_bytes("first")) &&
             second.status == 200 && std::ranges::equal(second.body, as_bytes("fresh")),
-            "A second callback and a subsequent exception cannot replace the next pipeline reply");
+            "A retained reply, duplicate call and exception leave the next pipelined query admissible");
+
+    auto retained = request("retained");
+    require(retained_ready.wait_for(3s) == std::future_status::ready, "Park a query with a single permit");
+    auto [finish, submit] = retained_ready.get();
+    auto duplicate = retained_reply.get_future().get();
+    duplicate(http::Response::text("expired"), {});
+    const auto port = server->bound_port();
+    require(http_loopback_request(port, "GET", "/ok").status == 503,
+            "A stale reply cannot release the parked query's permit");
+    finish([srv = server.get()] {
+        http::Request probe;
+        probe.method = http::Method::Get;
+        probe.path = "/ok";
+        probe.remote_ip = "127.0.0.1";
+        return http::Response::text("done", srv->dispatch_through_pipeline(probe).status == 503 ? 200 : 500);
+    });
+    require(read_loopback_response(retained, "GET").status == 200 &&
+            !submit([] {}) && http_loopback_request(port, "GET", "/ok").status == 200,
+            "Resumed work holds its permit until completion, independent of retained callbacks");
 
     auto awaiting_reply = request("parked");
     auto awaiting_work = request("work");
@@ -285,8 +318,15 @@ void test_http1_fragmented_body_pipeline() {
 }
 
 void test_websocket_trusted_loopback_proxy() {
+    using namespace std::chrono_literals;
+    using Connection = std::shared_ptr<http::WebSocketConnection>;
+    std::array<std::promise<Connection>, 2> opened;
+    std::size_t next = 0;
     http::Router router;
     http::WebSocketHandler handler{};
+    handler.on_open = [&](Connection conn, const http::Request&) {
+        opened.at(next++).set_value(std::move(conn));
+    };
     handler.authorize = [](const http::Request& req, http::Response& rejection) {
         check(req.is_https && req.scheme == "https" && req.remote_ip == "192.0.2.1",
               "The WebSocket authorizer receives the admitted HTTPS peer");
@@ -302,21 +342,41 @@ void test_websocket_trusted_loopback_proxy() {
     http::HttpServer server(router, std::move(cfg));
     server.bind_and_start("127.0.0.1", 0, 1);
 
-    auto upgrade = [&](std::string_view origin, std::string_view headers) {
+    auto connect = [&](std::string_view origin, std::string_view headers) {
         auto socket = sys::BlockingSocket::connect_tcp("127.0.0.1", server.bound_port(), 3000);
         socket.write_all(as_bytes(std::format(
             "GET /wake HTTP/1.1\r\nHost: blog.example.com\r\nConnection: Upgrade\r\nUpgrade: websocket\r\n"
             "Sec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
             "Sec-WebSocket-Protocol: fsus-inbox-wake.v2\r\nOrigin: {}\r\n{}\r\n", origin, headers)));
+        return socket;
+    };
+    auto upgrade = [&](std::string_view origin, std::string_view headers) {
+        auto socket = connect(origin, headers);
         return read_loopback_response(socket, "GET");
     };
     constexpr std::string_view origin = "https://blog.example.com";
     constexpr std::string_view forwarded = "X-Forwarded-For: 192.0.2.1\r\nX-Forwarded-Proto: https\r\n";
     std::string authenticated(forwarded);
     authenticated += "Cookie: session=test\r\n";
-    auto accepted = upgrade(origin, authenticated);
+    auto live = connect(origin, authenticated);
+    auto accepted = read_loopback_response(live, "GET");
     check(accepted.status == 101 && accepted.header("Sec-WebSocket-Protocol") == "fsus-inbox-wake.v2",
           "Authenticated HTTPS browser upgrades work through the loopback proxy");
+    auto ready = opened[0].get_future();
+    require(ready.wait_for(3s) == std::future_status::ready, "Retain an upgraded socket on a publisher thread");
+    auto retained = ready.get();
+    for (std::uint8_t i = 0; i < 32; ++i) {
+        require(retained->send_binary(std::array{i}), "Publish a burst of WebSocket frames");
+    }
+    for (std::uint8_t i = 0; i < 32; ++i) {
+        std::array<std::uint8_t, 3> frame{};
+        live.read_exact(frame);
+        require(frame[0] == 0x82 && frame[1] == 1 && frame[2] == i, "Coalesced wakes preserve WebSocket order");
+    }
+    const std::vector<std::uint8_t> oversized(512 * 1024, 0x42);
+    std::array<std::uint8_t, 1> extra{};
+    require(!retained->send_binary(oversized) && live.read_some(extra) == 0,
+            "An oversized frame wakes the reactor to close an otherwise idle socket");
     check(upgrade(origin, forwarded).status == 401, "Forwarded HTTPS still requires WebSocket authorization");
     check(upgrade("https://other.example.com", authenticated).status == 403, "Cross-origin upgrades are rejected");
     check(upgrade(origin, "Cookie: session=test\r\n").status == 400, "Missing forwarding headers are rejected");
@@ -324,7 +384,23 @@ void test_websocket_trusted_loopback_proxy() {
           "Duplicate forwarding headers are rejected");
     check(upgrade(origin, "X-Forwarded-For: 192.0.2.1\r\nX-Forwarded-Proto: http\r\n").status == 403,
           "Forwarded plaintext upgrades are rejected");
+
+    auto closing = connect(origin, authenticated);
+    require(read_loopback_response(closing, "GET").status == 101, "Upgrade a second socket for shutdown");
+    auto connected = opened[1].get_future();
+    require(connected.wait_for(3s) == std::future_status::ready, "Publisher acquired the shutdown socket");
+    auto publisher = connected.get();
+    std::latch start(2);
+    std::jthread sender([&] {
+        start.arrive_and_wait();
+        for (int i = 0; i < 32 && publisher->send_text("pending"); ++i) {}
+        publisher->close();
+    });
+    start.arrive_and_wait();
     server.stop();
+    sender.join();
+    require(!publisher->is_open() && !publisher->send_text("late") && !retained->send_text("late"),
+            "Retained WebSockets detach cleanly from a stopped reactor");
 }
 
 void test_http2_integrated_pipeline() {
