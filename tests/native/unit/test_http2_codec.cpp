@@ -816,6 +816,27 @@ void test_http2_protocol_hardening() {
     }
 
     {
+        constexpr std::size_t large = 256 * 1024;
+        http::OwnedBody binary(std::vector<std::uint8_t>(large, 0x51));
+        const auto allocation = binary.data();
+        binary.recycle_request();
+        const std::vector<std::uint8_t> replacement(large, 0x27);
+        binary.append_data(std::span(replacement).first(1), large);
+        require(binary.capacity() <= 16384 && binary.data() != allocation,
+                "An early byte does not capture a large spare allocation");
+        binary.append_data(std::span(replacement).subspan(1), large);
+        check(binary.data() == allocation && std::ranges::equal(binary, replacement),
+              "Framed upload takes the cleared spare only when its reservation reaches the same size");
+        std::string text(large, 'Z');
+        const auto* original = text.data();
+        http::OwnedBody owned;
+        owned.adopt(std::move(text));
+        owned.recycle_request();
+        std::string prefix("prefix");
+        http::OwnedBody::grow_input(prefix, large, large);
+        check(prefix.data() == original && prefix == "prefix",
+              "Reused HTTP/1 storage publishes only the current upload prefix");
+
         constexpr auto cap = http::kMaxHttpBodyBytes;
         std::size_t previous = 0;
         unsigned changes = 0;

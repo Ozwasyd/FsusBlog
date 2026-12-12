@@ -92,6 +92,8 @@ private:
 class OwnedBody {
     using Bytes = std::vector<std::uint8_t>;
     std::variant<Bytes, std::string> storage_;
+    static void grow_data(Bytes& data, std::size_t need, std::size_t target);
+    void recycle_large() noexcept;
 
 public:
     OwnedBody() noexcept = default;
@@ -106,8 +108,13 @@ public:
     void append_data(std::span<const std::uint8_t> part, std::size_t limit) {
         auto& v = std::get<Bytes>(storage_);
         const auto need = v.size() + part.size();
-        if (need > v.capacity()) v.reserve(body_reserve_target(need, limit));
+        if (need > v.capacity()) grow_data(v, need, body_reserve_target(need, limit));
         v.insert(v.end(), part.begin(), part.end());
+    }
+    static void grow_input(std::string& input, std::size_t need, std::size_t target);
+    void recycle_request() noexcept {
+        if (capacity() > 64 * 1024) recycle_large();
+        else clear();
     }
     void clear() noexcept {
         if (auto* v = std::get_if<Bytes>(&storage_)) v->clear();
@@ -222,8 +229,7 @@ public:
         query_params.clear();
         cookies.clear();
         if (!preserve_route_params) route_params.clear();
-        if (body.capacity() > 64 * 1024) body = {};
-        else body.clear();
+        body.recycle_request();
         fast_headers_.fill({});
         fast_hdr_indexed_ = false;
         accepts_gzip_cached_ = -1;

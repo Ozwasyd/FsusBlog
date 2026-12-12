@@ -10,6 +10,7 @@ import std;
 import fsus.types;
 import fsus.sys;
 import fsus.crypto;
+import fsus.secure_mem;
 import fsus.drbg;
 import fsus.tls;
 import fsus.zip;
@@ -2089,7 +2090,7 @@ ParseStep try_parse_http_view(ConnState& cs, const char* base, std::size_t avail
 void reserve_http_input(ConnState& cs, std::size_t used, std::size_t extra) {
     const auto limit = cs.pending_body_size;
     const auto need = std::min(limit, std::max<std::size_t>(65536, used + extra));
-    if (need > cs.in_buf.capacity()) cs.in_buf.reserve(body_reserve_target(need, limit));
+    if (need > cs.in_buf.capacity()) OwnedBody::grow_input(cs.in_buf, need, body_reserve_target(need, limit));
 }
 
 // Both borrowed recv storage and connection-owned plaintext use the same
@@ -3250,6 +3251,9 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     return cs.tls->is_complete() ? 1 : -1;
                 }
                 conns.touch_activity(cs, now_ns);
+                if (cs.pending_body_size > cs.in_buf.capacity()) {
+                    reserve_http_input(cs, cs.in_buf.size(), TcpTls::kBurstPlaintext);
+                }
                 const bool tx_idle = !cs.wire_pending();
                 if (!cs.tls->feed_encrypted(std::span<const std::uint8_t>(tls_scratch.get(), static_cast<std::size_t>(n)),
                                             cs.in_buf, cs.wire_tx)) {
@@ -4304,6 +4308,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             // Keep just the pipelined suffix on this connection. Move
                             // the upload into the request before crossing threads.
                             std::string suffix(input.substr(size));
+                            if (!suffix.empty()) sec::secure_zero(cs.in_buf.data() + size, suffix.size());
                             cs.in_buf.resize(size);
                             req.body.adopt(std::move(cs.in_buf));
                             cs.in_buf = std::move(suffix);

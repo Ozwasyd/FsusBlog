@@ -9,6 +9,7 @@ module fsus.http.types;
 import std;
 import fsus.types;
 import fsus.sys;
+import fsus.secure_mem;
 import fsus.aeds;
 import fsus.http2.hpack;
 
@@ -296,6 +297,46 @@ namespace {
 }
 
 } // namespace
+
+namespace {
+
+// At most one large allocation per receiving thread, never per connection or
+// stream. It may replace a reservation only at the same geometric boundary.
+thread_local std::variant<std::vector<std::uint8_t>, std::string> spare_upload;
+
+template<class Storage>
+void grow_upload(Storage& current, std::size_t need, std::size_t target) {
+    if (target > 64 * 1024) {
+        auto* spare = std::get_if<Storage>(&spare_upload);
+        if (spare && spare->capacity() >= need && spare->capacity() <= target + 63) {
+            spare->assign(current.begin(), current.end());
+            current = std::move(*spare);
+            return;
+        }
+    }
+    current.reserve(target);
+}
+
+} // namespace
+
+void OwnedBody::grow_data(Bytes& data, std::size_t need, std::size_t target) {
+    grow_upload(data, need, target);
+}
+
+void OwnedBody::grow_input(std::string& input, std::size_t need, std::size_t target) {
+    grow_upload(input, need, target);
+}
+
+void OwnedBody::recycle_large() noexcept {
+    if (size() >= 128 * 1024 && capacity() <= 2 * 1024 * 1024 + 64) {
+        std::visit([](auto& data) {
+            sec::secure_zero(data.data(), data.size());
+            data.clear();
+        }, storage_);
+        spare_upload = std::move(storage_);
+    }
+    storage_.emplace<Bytes>();
+}
 
 void Request::index_header_slot(std::string_view name, std::size_t idx) noexcept {
     const int slot = classify_fast_header(name);
