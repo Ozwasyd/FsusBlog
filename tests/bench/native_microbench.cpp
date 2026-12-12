@@ -600,6 +600,114 @@ void run_quic_benchmarks(bool reorder = false) {
 
 // Authenticated HTTP/3 over an in-memory link. Wall time measures CPU work
 // at both endpoints. The synthetic clock supplies transport deadlines only.
+// Real UDP loopback through the production HTTP/3 reactor. The client waits
+// for socket readiness or recovery deadlines instead of spinning between sends.
+void run_http3_udp_benchmarks() {
+    using namespace quic;
+    constexpr std::size_t depth_limit = 16, bulk = 48 * 1024;
+    auto content = std::make_shared<std::vector<std::uint8_t>>(bulk + depth_limit);
+    for (std::size_t i = 0; i < content->size(); ++i) (*content)[i] = static_cast<std::uint8_t>(i * 13 + i / 191);
+    http::Router router;
+    router.add(http::Method::Get, "/udp/{offset:int}", [content](const http::Request& req) {
+        const auto index = req.route_i32("offset").value_or(-1);
+        if (index < 0 || index > static_cast<int>(depth_limit)) return http::Response::text("Bad index", 400);
+        const auto size = index == static_cast<int>(depth_limit) ? bulk : 1536;
+        return http::Response::aeds_shared(content, std::span(*content).subspan(index, size));
+    }, {.rate_policy = http::RatePolicy::Query, .nonblocking_fast_path = true});
+    http::RequestPipelineConfig cfg{};
+    cfg.enable_http3 = true;
+    cfg.tls_identity = std::make_shared<crypto::TlsIdentity>(crypto::generate_self_signed_p256_identity("localhost"));
+    cfg.query_rate_per_sec = 1'000'000;
+    http::HttpServer server(router, std::move(cfg));
+    server.bind_and_start("127.0.0.1", 0, 2);
+    if (!server.bound_http3_port()) throw std::runtime_error("HTTP/3 UDP listener");
+    const auto endpoint = sys::udp_endpoint_from_ip("127.0.0.1", server.bound_http3_port()).value();
+    const auto fd = sys::create_nonblocking_udp_client(false);
+    if (fd < 0) throw std::runtime_error("HTTP/3 UDP socket");
+    struct Close { int fd; ~Close() { sys::close_fd(fd); } } close{fd};
+    sys::EventPoller poller;
+    poller.add_or_modify(fd, 1, true, false);
+    std::array<sys::EventPoller::Event, 4> ready;
+    std::array<std::array<std::uint8_t, 2048>, 64> packets;
+    std::array<std::uint8_t*, 64> buffers;
+    for (std::size_t i = 0; i < buffers.size(); ++i) buffers[i] = packets[i].data();
+    std::array<sys::UdpPacketMeta, 64> meta;
+    QuicConnectionConfig ccfg{};
+    ccfg.role = QuicRole::Client;
+    http3::ClientConnection client(ccfg, ConnectionId::from_span(as_bytes("udpcli01")).value(),
+                                   ConnectionId::from_span(as_bytes("udpinit1")).value(), monotonic_ns());
+    const auto send = [&](auto data) {
+        bool blocked = false;
+        if (sys::udp_sendto_nonblocking(fd, data, endpoint, blocked) != static_cast<std::ptrdiff_t>(data.size()))
+            throw std::runtime_error("HTTP/3 UDP send");
+        return true;
+    };
+    const auto drive = [&](auto done) {
+        const auto deadline = monotonic_ns() + 5'000'000'000LL;
+        for (;;) {
+            const auto now = monotonic_ns();
+            if (now >= deadline || client.is_closed() || client.is_draining())
+                throw std::runtime_error("HTTP/3 UDP deadline or close");
+            client.on_timeout(now);
+            client.poll_transmit(now, send, 64);
+            if (done()) return;
+            bool blocked = false;
+            const auto count = sys::udp_recv_batch(fd, buffers, packets.front().size(), meta, blocked);
+            if (!count) {
+                if (!blocked) throw std::runtime_error("HTTP/3 UDP receive");
+                const auto wait = std::clamp<std::int64_t>(client.next_deadline_ns() - now, 10'000, 10'000'000);
+                (void)poller.wait_ns(ready, wait);
+                continue;
+            }
+            for (std::size_t i = 0; i < count; ++i) {
+                if (meta[i].peer != endpoint || !client.on_datagram(std::span(packets[i]).first(meta[i].size), now))
+                    throw std::runtime_error("HTTP/3 UDP datagram");
+            }
+        }
+    };
+    drive([&] { return client.is_established() && client.peer_settings_received(); });
+    struct Case { std::size_t depth, bytes, rounds; };
+    for (const auto [depth, bytes, rounds] : {Case{1, 1536, 2048}, Case{16, 1536, 512}, Case{1, bulk, 512}}) {
+        std::array<std::string, depth_limit> paths;
+        std::array<std::uint64_t, depth_limit> ids;
+        const auto first = bytes == bulk ? depth_limit : 0;
+        for (std::size_t i = 0; i < depth; ++i) paths[i] = std::format("/udp/{}", first + i);
+        const auto batch = [&] {
+            for (std::size_t i = 0; i < depth; ++i)
+                ids[i] = client.send_request("GET", "localhost", paths[i]).value();
+            drive([&] {
+                for (std::size_t i = 0; i < depth; ++i) {
+                    const auto* r = client.response(ids[i]);
+                    if (!r || r->reset) throw std::runtime_error("HTTP/3 UDP stream reset");
+                    if (!r->complete) return false;
+                }
+                return true;
+            });
+            for (std::size_t i = 0; i < depth; ++i) {
+                const auto* r = client.response(ids[i]);
+                if (r->status != 200 || !std::ranges::equal(r->body, std::span(*content).subspan(first + i, bytes)))
+                    throw std::runtime_error("Incorrect HTTP/3 UDP response");
+            }
+        };
+        for (int n = 0; n < 32; ++n) batch();
+        std::vector<std::int64_t> samples(rounds);
+        const auto before = client.quic().stats();
+        const auto start = monotonic_ns();
+        for (auto& sample : samples) {
+            const auto issue = monotonic_ns();
+            batch();
+            sample = monotonic_ns() - issue;
+        }
+        const auto elapsed = monotonic_ns() - start;
+        const auto after = client.quic().stats();
+        std::ranges::sort(samples);
+        std::cout << std::format("H3 UDP depth={} bytes={} batches={} {:.1f} req/s batch p50={:.2f} us p99={:.2f} us rx={} tx={}\n",
+            depth, bytes, rounds, 1e9 * rounds * depth / elapsed, samples[rounds / 2] / 1e3, samples[rounds * 99 / 100] / 1e3,
+            after.packets_in - before.packets_in, after.packets_out - before.packets_out);
+    }
+    server.stop();
+}
+
 void run_http3_benchmarks() {
     using namespace quic;
     std::int64_t now = 1'000'000'000;
@@ -1352,6 +1460,10 @@ void run_search_worker_compare() {
 int main(int argc, char** argv) {
     bool compare_search = false;
     for (int i = 1; i < argc; ++i) {
+        if (std::string_view(argv[i]) == "--h3-udp") {
+            run_http3_udp_benchmarks();
+            return 0;
+        }
         if (std::string_view(argv[i]) == "--http3") {
             run_http3_benchmarks();
             return 0;
