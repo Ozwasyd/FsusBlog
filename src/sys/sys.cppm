@@ -212,6 +212,8 @@ public:
     [[nodiscard]] StatInfo stat_no_follow(std::string_view rel_name) const;
     void atomic_write_file(std::string_view rel_name, std::span<const std::uint8_t> content) const;
     void rename_within(std::string_view from_rel, std::string_view to_rel) const;
+    [[nodiscard]] bool install_staged_immutable(
+        const DirFd& src_dir, std::string_view src_rel, std::string_view dst_rel) const;
     bool unlink_file(std::string_view rel_name) const;
     void fsync_dir() const;
     [[nodiscard]] std::vector<std::string> list_entries() const;

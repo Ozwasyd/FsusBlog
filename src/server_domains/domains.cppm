@@ -377,14 +377,91 @@ struct ContentScreeningDecision {
 void run_author_text_rebuild_tick(ServerRuntimeContext& runtime);
 void run_document_export_worker_tick(ServerRuntimeContext& runtime, std::stop_token stop);
 void run_media_orphan_gc_tick(ServerRuntimeContext& runtime);
+void run_scheduled_publish_tick(ServerRuntimeContext& runtime);
 void run_v1_cluster_and_telemetry_tick(ServerRuntimeContext& runtime);
 void run_v1_vault_sync_tick(ServerRuntimeContext& runtime);
+
+struct PublicationMediaManifestEntry {
+    Uuid asset_id{};
+    std::array<std::uint8_t, 48> content_hash{};
+    std::int32_t expected_length = 0;
+};
+
+// RAII batch of immutable blobs prepared inside `public_media_root/.staging/` outside any DB connection/tx.
+// Cleans up un-installed `.staging/` temp files on scope exit; never unlinks finalized content-addressed blobs.
+class StagedPublicationMedia {
+public:
+    struct Entry {
+        Uuid asset_id{};
+        std::array<std::uint8_t, 48> content_hash{};
+        std::string hex;
+        std::int32_t expected_length = 0;
+        std::string staged_name;
+        bool installed = false;
+    };
+
+    StagedPublicationMedia() = default;
+    StagedPublicationMedia(const StagedPublicationMedia&) = delete;
+    StagedPublicationMedia& operator=(const StagedPublicationMedia&) = delete;
+    StagedPublicationMedia(StagedPublicationMedia&& other) noexcept
+        : public_media_root(std::move(other.public_media_root)), entries_(std::move(other.entries_)) {
+        other.entries_.clear();
+    }
+    StagedPublicationMedia& operator=(StagedPublicationMedia&& other) noexcept {
+        if (this != &other) {
+            cleanup_remaining();
+            public_media_root = std::move(other.public_media_root);
+            entries_ = std::move(other.entries_);
+            other.entries_.clear();
+        }
+        return *this;
+    }
+    ~StagedPublicationMedia() { cleanup_remaining(); }
+
+    [[nodiscard]] bool empty() const noexcept { return entries_.empty(); }
+    [[nodiscard]] std::size_t size() const noexcept { return entries_.size(); }
+    void cleanup_remaining() noexcept;
+
+    std::string public_media_root;
+    std::vector<Entry> entries_;
+};
+
+[[nodiscard]] std::vector<PublicationMediaManifestEntry> find_missing_publication_media(
+    const ServerRuntimeContext& runtime,
+    std::span<const PublicationMediaManifestEntry> manifest);
+
+[[nodiscard]] StagedPublicationMedia stage_publication_media_files(
+    const ServerRuntimeContext& runtime,
+    std::span<const PublicationMediaManifestEntry> missing);
+
+[[nodiscard]] StagedPublicationMedia prepare_article_revision_media_outside_tx(
+    ServerRuntimeContext& runtime,
+    std::optional<pg::PgPool::Lease>& conn,
+    pg::DbClass db_class,
+    std::int32_t article_id,
+    std::int64_t revision,
+    std::optional<Uuid> required_owner = std::nullopt,
+    bool require_not_deleted = false,
+    std::span<const Uuid> extra_assets = {});
+
+[[nodiscard]] bool all_publication_media_ready_or_staged(
+    const ServerRuntimeContext& runtime,
+    pg::PgConnection& db,
+    std::int32_t article_id,
+    std::int64_t revision,
+    const StagedPublicationMedia* staged);
+
+std::size_t recover_abandoned_publication_media_staging(
+    const ServerRuntimeContext& runtime,
+    bool startup_sweep = false);
+
 void materialize_publication_media(
     ServerRuntimeContext& runtime,
     pg::PgConnection& db,
     std::int32_t article_id,
     std::int64_t publication_id,
-    std::int64_t revision);
+    std::int64_t revision,
+    StagedPublicationMedia* staged = nullptr);
 // Scoped to a single scheduled-publication database transaction.
 struct ScheduledTransparencyHead {
     struct Receipt {
