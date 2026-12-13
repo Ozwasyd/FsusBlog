@@ -128,19 +128,19 @@ CREATE TABLE public.article_read_total (
 CREATE INDEX article_read_total_rank ON public.article_read_total (views DESC, article_id DESC);
 
 CREATE TABLE public.site_traffic_daily (
-    day date NOT NULL CHECK (isfinite(day)),
+    day_utc date NOT NULL CHECK (isfinite(day_utc)),
     region text NOT NULL CHECK (region ~ '^([A-Z]{2}(-[A-Z0-9]{1,3})?|unknown)$'),
     is_bot boolean NOT NULL DEFAULT false,
     views bigint NOT NULL CHECK (views > 0),
-    PRIMARY KEY (day, region, is_bot)
+    PRIMARY KEY (day_utc, region, is_bot)
 ) WITH (fillfactor = 80);
 
 CREATE TABLE public.site_traffic_daily_summary (
-    day date NOT NULL CHECK (isfinite(day)),
+    day_utc date NOT NULL CHECK (isfinite(day_utc)),
     is_bot boolean NOT NULL,
     views bigint NOT NULL CHECK (views >= 0),
     uv_hll bytea NOT NULL CHECK (octet_length(uv_hll) = 4096),
-    PRIMARY KEY (day, is_bot)
+    PRIMARY KEY (day_utc, is_bot)
 ) WITH (fillfactor = 80);
 
 CREATE TABLE public.site_traffic_hourly (
@@ -152,36 +152,36 @@ CREATE TABLE public.site_traffic_hourly (
 ) WITH (fillfactor = 80);
 
 CREATE TABLE public.site_traffic_path_daily (
-    day date NOT NULL CHECK (isfinite(day)),
+    day_utc date NOT NULL CHECK (isfinite(day_utc)),
     path text NOT NULL CHECK (octet_length(path) BETWEEN 1 AND 128),
     is_bot boolean NOT NULL,
     views bigint NOT NULL CHECK (views > 0),
-    PRIMARY KEY (day, path, is_bot)
+    PRIMARY KEY (day_utc, path, is_bot)
 ) WITH (fillfactor = 80);
 
 CREATE TABLE public.site_traffic_referrer_daily (
-    day date NOT NULL CHECK (isfinite(day)),
+    day_utc date NOT NULL CHECK (isfinite(day_utc)),
     channel smallint NOT NULL CHECK (channel BETWEEN 0 AND 3),
     domain text NOT NULL CHECK (octet_length(domain) BETWEEN 1 AND 128),
     views bigint NOT NULL CHECK (views > 0),
-    PRIMARY KEY (day, channel, domain)
+    PRIMARY KEY (day_utc, channel, domain)
 ) WITH (fillfactor = 80);
 
 CREATE TABLE public.site_traffic_client_daily (
-    day date NOT NULL CHECK (isfinite(day)),
+    day_utc date NOT NULL CHECK (isfinite(day_utc)),
     device smallint NOT NULL CHECK (device BETWEEN 0 AND 3),
     browser smallint NOT NULL CHECK (browser BETWEEN 0 AND 6),
     is_bot boolean NOT NULL,
     views bigint NOT NULL CHECK (views > 0),
-    PRIMARY KEY (day, device, browser, is_bot)
+    PRIMARY KEY (day_utc, device, browser, is_bot)
 ) WITH (fillfactor = 80);
 
 CREATE TABLE public.site_traffic_article_region_daily (
-    day date NOT NULL CHECK (isfinite(day)),
+    day_utc date NOT NULL CHECK (isfinite(day_utc)),
     article_id integer NOT NULL REFERENCES public.article (id) ON DELETE CASCADE CHECK (article_id > 0),
     region text NOT NULL CHECK (region ~ '^([A-Z]{2}(-[A-Z0-9]{1,3})?|unknown)$'),
     is_bot boolean NOT NULL DEFAULT false,
     views bigint NOT NULL CHECK (views > 0),
-    PRIMARY KEY (day, article_id, region, is_bot)
+    PRIMARY KEY (day_utc, article_id, region, is_bot)
 ) WITH (fillfactor = 80);
-CREATE INDEX site_traffic_article_region_daily_article ON public.site_traffic_article_region_daily (article_id, day DESC);
+CREATE INDEX site_traffic_article_region_daily_article ON public.site_traffic_article_region_daily (article_id, day_utc DESC);

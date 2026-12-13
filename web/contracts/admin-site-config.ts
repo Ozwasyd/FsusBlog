@@ -86,7 +86,10 @@ export function validSiteEmail(value: string): SiteConfigFieldError | null {
   return emailPattern.test(trimmed) ? null : 'invalidEmail';
 }
 
-export function validCopyrightStartYear(year: number | null, currentYear = new Date().getUTCFullYear()): SiteConfigFieldError | null {
+export function validCopyrightStartYear(
+  year: number | null,
+  currentYear = Math.max(new Date().getFullYear(), new Date().getUTCFullYear()),
+): SiteConfigFieldError | null {
   if (year === null || year === 0) return null;
   if (!Number.isInteger(year) || year < 1990 || year > currentYear) return 'invalidYear';
   return null;

@@ -226,6 +226,23 @@ void test_pg_wire_sbo_binary_arrays_and_rowview() {
           uu == u && uts == 1'730'000'000'500LL && usv == "hello-pg18-sbo",
           "PgRowView zero-copy unpack<> binary + text field decoding");
 
+    // 3b. Verify binary timestamptz floor division for pre-2000 negative microseconds (UTC epoch 2000-01-01T00:00:00Z)
+    constexpr std::int64_t kPgEpochUnixMs = 946'684'800'000LL;
+    auto check_pg_ts_us = [&](std::int64_t pg_us, std::int64_t expected_unix_ms, std::string_view label) {
+        std::array<std::uint8_t, 8> raw{};
+        write_i64_be(raw.data(), pg_us);
+        pg::PgRowView::CellSlice sl{raw.data(), raw.size(), pg::oid::Timestamptz, false, true};
+        pg::PgRowView ts_rv(&sl, 1);
+        check(ts_rv.as_unix_ms(0) == expected_unix_ms, label);
+    };
+    check_pg_ts_us(0, kPgEpochUnixMs, "PG epoch 0us maps to 2000-01-01T00:00:00.000Z");
+    check_pg_ts_us(999, kPgEpochUnixMs, "+999us floors to +0ms");
+    check_pg_ts_us(1000, kPgEpochUnixMs + 1, "+1000us maps to +1ms");
+    check_pg_ts_us(-1, kPgEpochUnixMs - 1, "-1us floors to -1ms (1999-12-31T23:59:59.999Z)");
+    check_pg_ts_us(-999, kPgEpochUnixMs - 1, "-999us floors to -1ms");
+    check_pg_ts_us(-1000, kPgEpochUnixMs - 1, "-1000us maps to -1ms");
+    check_pg_ts_us(-1001, kPgEpochUnixMs - 2, "-1001us floors to -2ms");
+
     // 4. Verify C++23 generic helpers: parse_int, SignedCursor, json::obj/assign_if
     check(parse_int<std::int32_t>("42", true) == 42 && !parse_int<std::int32_t>("042", true).has_value() &&
           !parse_int<std::int32_t>("+1", true).has_value() && parse_int<std::int64_t>("-99", true) == -99,

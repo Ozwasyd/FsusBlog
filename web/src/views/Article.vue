@@ -44,6 +44,7 @@ import { FsusMarkdownRenderer } from '@ozwasyd/fsusui/markdown'
 import { api, ApiError, ProtocolError } from '../../contracts/client'
 import { managedArticleCoverDigest, type PublicArticleImage } from '../../contracts/published-media'
 import { useArticleReadProof } from '../article-read-proof'
+import { formatLocalIsoDate, toUtcIsoString } from '../dateFormatCache'
 import { loadArticleMedia, readInitialArticle, visibleReadingBlock } from '../publicEntry'
 import ArticleComments from '../components/ArticleComments.vue'
 import ArticleMarkdownScope from '../components/ArticleMarkdownScope.vue'
@@ -69,7 +70,8 @@ const galleryImages = computed(() => images.value?.filter(image => image.url !==
 const busy = ref(true)
 const retry = ref(0)
 const nativeMarkdown = import.meta.env.FSUS_MARKDOWN_NATIVE
-const date = (value: number) => new Date(value).toISOString().slice(0, 10)
+const date = (value: number) => formatLocalIsoDate(value)
+const dateIso = (value: number) => toUtcIsoString(value)
 
 function matchingLinks(root: HTMLElement | null, source: HTMLAnchorElement): HTMLAnchorElement[] {
   return [...(root?.querySelectorAll<HTMLAnchorElement>('a[href]') ?? [])]
@@ -244,7 +246,7 @@ watch([() => route.params.id, retry], async ([id], _, cleanup) => {
     <header class="editorial-rule">
       <h1>{{ article.title }}</h1>
       <div class="article-taxonomy metadata">
-        <span v-if="article.publishedAt">{{ t('reading.published') }} <time :datetime="date(article.publishedAt)">{{ date(article.publishedAt) }}</time></span>
+        <span v-if="article.publishedAt">{{ t('reading.published') }} <time :datetime="dateIso(article.publishedAt)">{{ date(article.publishedAt) }}</time></span>
         <RouterLink v-if="article.category.id > 0" :to="{ name: 'category', params: { id: article.category.id } }">{{ article.category.name }}</RouterLink>
         <RouterLink v-for="tag in article.tags" :key="tag.id" :to="{ name: 'tag', params: { id: tag.id } }">#{{ tag.name }}</RouterLink>
       </div>

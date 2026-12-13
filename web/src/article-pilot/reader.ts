@@ -3,6 +3,7 @@ import { publicRelatedReading, type RelatedItem } from '../../contracts/related-
 import { getSiteCompliance, getSiteSeo, type SiteSeo } from '../../contracts/site-config'
 import { WireLimits } from '../../contracts/wire.generated'
 import { safeBrandAssetUrl } from '../brandAssetUrl'
+import { formatLocalIsoDate, toUtcIsoString } from '../dateFormatCache'
 import { readPublicChrome, type PublicChromeLegal } from '../publicChrome'
 import { refreshSiteAuthority } from '../site-refresh-coordination'
 import { observeVisibleArticleRead, type ArticleCoordinate } from '../visible-article-read'
@@ -223,7 +224,14 @@ function setupReader(root: HTMLElement, coordinate: ArticleCoordinate, signal: A
   })
 
   const date = root.querySelector<HTMLTimeElement>('[data-article-taxonomy] time')!
-  date.dateTime = date.textContent?.trim() ?? ''
+  const publishedAtRaw = root.querySelector('[data-fsus-article-published-at]')?.textContent?.trim() ?? ''
+  const publishedAtParsed = publishedAtRaw ? new Date(publishedAtRaw) : null
+  if (publishedAtParsed && Number.isFinite(publishedAtParsed.valueOf())) {
+    date.dateTime = toUtcIsoString(publishedAtParsed)
+    date.textContent = formatLocalIsoDate(publishedAtParsed)
+  } else {
+    date.dateTime = date.textContent?.trim() ?? ''
+  }
   const coverHref = document.head.querySelector('link[data-fsus-article-cover-url]')?.getAttribute('href') ?? ''
   const coverUrl = managedArticleCoverDigest({ id, publication, coverImageUrl: coverHref }) ? coverHref : ''
   if (coverUrl) {

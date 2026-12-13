@@ -13,6 +13,7 @@ import {
 } from '../../contracts/local-search-wire.ts'
 import type { TaxonomyKind, TaxonomyMetadata } from '../../contracts/taxonomy-client'
 import { pageNumber, readInitialListing, readInitialTaxonomy } from '../publicEntry'
+import { formatLocalIsoDate, toUtcIsoString } from '../dateFormatCache'
 import type { createLocalSearch } from '../localSearch'
 import { useMediaQuery } from '../delayedBusy'
 import { loadPublicHotArticles } from '../publicHotArticles'
@@ -303,7 +304,8 @@ watch([hotRoute, reload], async ([entry], _, cleanup) => {
   }
 }, { immediate: true, flush: 'sync' })
 
-const date = (value: number) => new Date(value).toISOString().slice(0, 10)
+const date = (value: number) => formatLocalIsoDate(value)
+const dateIso = (value: number) => toUtcIsoString(value)
 </script>
 
 <template>
@@ -396,7 +398,7 @@ const date = (value: number) => new Date(value).toISOString().slice(0, 10)
             </RouterLink>
           </h2>
           <div class="article-taxonomy metadata">
-            <time v-if="item.publishedAt" :datetime="date(item.publishedAt)">{{ date(item.publishedAt) }}</time>
+            <time v-if="item.publishedAt" :datetime="dateIso(item.publishedAt)">{{ date(item.publishedAt) }}</time>
             <RouterLink v-if="item.category.id > 0" :to="{ name: 'category', params: { id: item.category.id } }">{{ item.category.name }}</RouterLink>
             <RouterLink v-for="tag in item.tags" :key="tag.id" :to="{ name: 'tag', params: { id: tag.id } }">#{{ tag.name }}</RouterLink>
             <span v-if="isSearchHit(item) && item.matchTier === 'relaxed'">{{ t('reading.searchPartialMatch') }}</span>

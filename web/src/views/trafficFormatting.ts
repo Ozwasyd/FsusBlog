@@ -98,9 +98,4 @@ export function formatPeriodDelta(current: number, previous: number): DeltaBadge
   }
 }
 
-export function formatSeriesLabel(label: string, compact = false): string {
-  if (label.endsWith('Z') && label.includes('T')) {
-    return compact ? label.slice(11, 16) : `${label.slice(5, 10)} ${label.slice(11, 16)} UTC`
-  }
-  return compact ? label.slice(5) : label
-}
+export { formatSeriesLabel } from '../dateFormatCache'

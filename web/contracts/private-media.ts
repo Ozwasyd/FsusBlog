@@ -4,8 +4,8 @@ import { validSiteSessionId } from './client.ts';
 import { post, postEmpty, sessionGet } from './internal/http.ts';
 import { FrameType, WireHeaders, WireLayouts, WireLimits, WireRoutes } from './wire.generated.ts';
 
-const calendarFloor = 621355968000000000n;
-const calendarCeiling = 3155378975999999999n;
+const minUnixMs = 0;
+const maxUnixMs = 253_402_300_799_999; // 9999-12-31T23:59:59.999Z
 const formats = new Map<string, PrivateMediaItem['format']>([['image/png', 1], ['image/jpeg', 2], ['image/webp', 3]]);
 
 export interface PrivateMediaItem {
@@ -15,7 +15,7 @@ export interface PrivateMediaItem {
   readonly length: number;
   readonly width: number;
   readonly height: number;
-  readonly ticks: bigint;
+  readonly createdAtMs: number;
 }
 
 export interface MediaPage {
@@ -42,19 +42,19 @@ export function decodeMediaItems(payload: Uint8Array): MediaPage {
     const items: PrivateMediaItem[] = [], ids = new Set<string>();
     for (let index = 0; index < count; index++) {
       const id = reader.uuid(), format = reader.i32(), length = reader.i32(), width = reader.i32();
-      const height = reader.i32(), ticks = reader.i64(), name = reader.text(255);
+      const height = reader.i32(), createdAtMs = Number(reader.i64()), name = reader.text(255);
       if (!isNonZeroUuid(id) || ids.has(id) || (format !== 1 && format !== 2 && format !== 3) || length < 1 || length > WireLimits.PrivateMediaBytes ||
           width < 1 || width > 8192 || height < 1 || height > 8192 || width * height > 16 * 1024 * 1024 ||
-          ticks < calendarFloor || ticks > calendarCeiling || !name || /[\u0000-\u001f\u007f/\\]/.test(name)) throw invalid();
+          !Number.isSafeInteger(createdAtMs) || createdAtMs < minUnixMs || createdAtMs > maxUnixMs || !name || /[\u0000-\u001f\u007f/\\]/.test(name)) throw invalid();
       ids.add(id);
-      items.push({ id, format, length, width, height, ticks, name });
+      items.push({ id, format, length, width, height, createdAtMs, name });
     }
     return { items, hasMore };
   });
 }
 
 export function listMedia(before?: PrivateMediaItem, signal?: AbortSignal, current?: string): Promise<MediaPage & { resumable: boolean; webp: boolean }> {
-  const query = before ? `?${new URLSearchParams({ before: String(before.ticks), beforeId: before.id })}` : '';
+  const query = before ? `?${new URLSearchParams({ before: String(before.createdAtMs), beforeId: before.id })}` : '';
   return sessionGet(WireRoutes.PrivateMediaList + query, FrameType.PrivateMediaItems, (payload, headers) => {
     const flag = headers.get(WireHeaders.PrivateMediaResumable);
     const webp = headers.get(WireHeaders.PrivateMediaWebp);
@@ -151,8 +151,8 @@ export function privateMediaHref(id: string): string {
   return itemPath(WireRoutes.PrivateMediaRead, id);
 }
 
-export function mediaDate(ticks: bigint): Date {
-  return new Date(Number((ticks - calendarFloor) / 10000n));
+export function mediaDate(createdAtMs: number): Date {
+  return new Date(createdAtMs);
 }
 
 function itemPath(route: string, id: string): string {

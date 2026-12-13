@@ -65,7 +65,7 @@ Every startup of `fsusblog-server` (and `fsusblog-cli verify`) executes `pg::ver
 - **Signed Appearance Activation (3)**: `appearance_activation`, `appearance_activation_audit`, `admin_appearance_step_up`
 - **Site Page Online Editor (3)**: `site_page_content`, `site_page_publish_audit`, `admin_site_page_step_up`
 - **Runtime Site Configuration Overrides (3)**: `site_config_override`, `site_config_audit`, `admin_site_config_step_up`
-- **Verified Article Reads & Multi-Dimensional Site Traffic Analytics (11)**: `article_read_hour`, `article_read_dwell`, `article_read_epoch`, `article_read_total`, `site_traffic_daily`, `site_traffic_daily_summary`, `site_traffic_hourly`, `site_traffic_path_daily`, `site_traffic_referrer_daily`, `site_traffic_client_daily`, `site_traffic_article_region_daily`
+- **Verified Article Reads & Multi-Dimensional Site Traffic Analytics (11)**: `article_read_hour`, `article_read_dwell`, `article_read_epoch`, `article_read_total`, `site_traffic_daily`, `site_traffic_daily_summary`, `site_traffic_hourly`, `site_traffic_path_daily`, `site_traffic_referrer_daily`, `site_traffic_client_daily`, `site_traffic_article_region_daily` (all timestamp columns across `sql/01..05*.sql` are `timestamptz` stored in UTC; hourly and daily traffic/read buckets use explicit `hour_utc` and `day_utc` columns queried via explicit `AT TIME ZONE 'UTC'`).
 
 ### 3.5 `sql/05-v1-fusion.sql` (35 Tables — Strictly Additive)
 

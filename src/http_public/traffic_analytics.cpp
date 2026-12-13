@@ -1122,9 +1122,9 @@ void SiteTrafficAggregator::flush_drained_to_db(
     const std::vector<std::string>& regions,
     const std::vector<std::int64_t>& counts) {
     if (days.empty()) return;
-    db.execute_args("INSERT INTO public.site_traffic_daily (day, region, is_bot, views) "
+    db.execute_args("INSERT INTO public.site_traffic_daily (day_utc, region, is_bot, views) "
         "SELECT d, r, false, v FROM unnest($1::date[], $2::text[], $3::bigint[]) AS t(d, r, v) "
-        "ON CONFLICT (day, region, is_bot) DO UPDATE SET views = public.site_traffic_daily.views + EXCLUDED.views",
+        "ON CONFLICT (day_utc, region, is_bot) DO UPDATE SET views = public.site_traffic_daily.views + EXCLUDED.views",
         pg::PgDateArray{days}, regions, counts);
 }
 
@@ -1135,11 +1135,11 @@ void SiteTrafficAggregator::flush_drained_batch_to_db(pg::PgConnection& db, cons
     for (const auto& row : batch.daily_summaries) {
         std::span<const std::uint8_t> init_hll(row.hll.regs.data(), row.hll.regs.size());
         db.execute_args(
-            "INSERT INTO public.site_traffic_daily_summary (day, is_bot, views, uv_hll) "
-            "VALUES ($1::date, $2, 0, $3) ON CONFLICT (day, is_bot) DO NOTHING",
+            "INSERT INTO public.site_traffic_daily_summary (day_utc, is_bot, views, uv_hll) "
+            "VALUES ($1::date, $2, 0, $3) ON CONFLICT (day_utc, is_bot) DO NOTHING",
             row.bucket, row.is_bot, init_hll);
         auto existing = db.query_args(
-            "SELECT uv_hll FROM public.site_traffic_daily_summary WHERE day = $1::date AND is_bot = $2 FOR UPDATE",
+            "SELECT uv_hll FROM public.site_traffic_daily_summary WHERE day_utc = $1::date AND is_bot = $2 FOR UPDATE",
             row.bucket, row.is_bot);
         HyperLogLog4096 merged = row.hll;
         if (!existing.empty() && !existing[0][0].is_null) {
@@ -1148,7 +1148,7 @@ void SiteTrafficAggregator::flush_drained_batch_to_db(pg::PgConnection& db, cons
         std::span<const std::uint8_t> merged_bytes(merged.regs.data(), merged.regs.size());
         db.execute_args(
             "UPDATE public.site_traffic_daily_summary SET views = views + $3, uv_hll = $4 "
-            "WHERE day = $1::date AND is_bot = $2",
+            "WHERE day_utc = $1::date AND is_bot = $2",
             row.bucket, row.is_bot, row.views, merged_bytes);
     }
 
@@ -1189,9 +1189,9 @@ void SiteTrafficAggregator::flush_drained_batch_to_db(pg::PgConnection& db, cons
             views.push_back(r.views);
         }
         db.execute_args(
-            "INSERT INTO public.site_traffic_daily (day, region, is_bot, views) "
+            "INSERT INTO public.site_traffic_daily (day_utc, region, is_bot, views) "
             "SELECT d, r, (b <> 0), v FROM unnest($1::date[], $2::text[], $3::int4[], $4::bigint[]) AS t(d, r, b, v) "
-            "ON CONFLICT (day, region, is_bot) DO UPDATE SET views = public.site_traffic_daily.views + EXCLUDED.views",
+            "ON CONFLICT (day_utc, region, is_bot) DO UPDATE SET views = public.site_traffic_daily.views + EXCLUDED.views",
             pg::PgDateArray{days}, regions, bots, views);
     }
 
@@ -1211,9 +1211,9 @@ void SiteTrafficAggregator::flush_drained_batch_to_db(pg::PgConnection& db, cons
             views.push_back(p.views);
         }
         db.execute_args(
-            "INSERT INTO public.site_traffic_path_daily (day, path, is_bot, views) "
+            "INSERT INTO public.site_traffic_path_daily (day_utc, path, is_bot, views) "
             "SELECT d, p, (b <> 0), v FROM unnest($1::date[], $2::text[], $3::int4[], $4::bigint[]) AS t(d, p, b, v) "
-            "ON CONFLICT (day, path, is_bot) DO UPDATE SET views = public.site_traffic_path_daily.views + EXCLUDED.views",
+            "ON CONFLICT (day_utc, path, is_bot) DO UPDATE SET views = public.site_traffic_path_daily.views + EXCLUDED.views",
             pg::PgDateArray{days}, paths, bots, views);
     }
 
@@ -1233,9 +1233,9 @@ void SiteTrafficAggregator::flush_drained_batch_to_db(pg::PgConnection& db, cons
             views.push_back(rf.views);
         }
         db.execute_args(
-            "INSERT INTO public.site_traffic_referrer_daily (day, channel, domain, views) "
+            "INSERT INTO public.site_traffic_referrer_daily (day_utc, channel, domain, views) "
             "SELECT d, c::smallint, dm, v FROM unnest($1::date[], $2::int4[], $3::text[], $4::bigint[]) AS t(d, c, dm, v) "
-            "ON CONFLICT (day, channel, domain) DO UPDATE SET views = public.site_traffic_referrer_daily.views + EXCLUDED.views",
+            "ON CONFLICT (day_utc, channel, domain) DO UPDATE SET views = public.site_traffic_referrer_daily.views + EXCLUDED.views",
             pg::PgDateArray{days}, channels, domains, views);
     }
 
@@ -1257,10 +1257,10 @@ void SiteTrafficAggregator::flush_drained_batch_to_db(pg::PgConnection& db, cons
             views.push_back(c.views);
         }
         db.execute_args(
-            "INSERT INTO public.site_traffic_client_daily (day, device, browser, is_bot, views) "
+            "INSERT INTO public.site_traffic_client_daily (day_utc, device, browser, is_bot, views) "
             "SELECT d, dv::smallint, br::smallint, (b <> 0), v "
             "FROM unnest($1::date[], $2::int4[], $3::int4[], $4::int4[], $5::bigint[]) AS t(d, dv, br, b, v) "
-            "ON CONFLICT (day, device, browser, is_bot) DO UPDATE SET views = public.site_traffic_client_daily.views + EXCLUDED.views",
+            "ON CONFLICT (day_utc, device, browser, is_bot) DO UPDATE SET views = public.site_traffic_client_daily.views + EXCLUDED.views",
             pg::PgDateArray{days}, devices, browsers, bots, views);
     }
 
@@ -1282,11 +1282,11 @@ void SiteTrafficAggregator::flush_drained_batch_to_db(pg::PgConnection& db, cons
             views.push_back(ar.views);
         }
         db.execute_args(
-            "INSERT INTO public.site_traffic_article_region_daily (day, article_id, region, is_bot, views) "
+            "INSERT INTO public.site_traffic_article_region_daily (day_utc, article_id, region, is_bot, views) "
             "SELECT t.d, t.aid, t.r, (t.b <> 0), t.v "
             "FROM unnest($1::date[], $2::int4[], $3::text[], $4::int4[], $5::bigint[]) AS t(d, aid, r, b, v) "
             "JOIN public.article a ON a.id = t.aid "
-            "ON CONFLICT (day, article_id, region, is_bot) DO UPDATE "
+            "ON CONFLICT (day_utc, article_id, region, is_bot) DO UPDATE "
             "SET views = public.site_traffic_article_region_daily.views + EXCLUDED.views",
             pg::PgDateArray{days}, article_ids, regions, bots, views);
     }

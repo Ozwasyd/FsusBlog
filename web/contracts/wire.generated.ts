@@ -510,7 +510,7 @@ export const WireLayouts = {
   PowChallengeTimestampOffset: 68,
   PowChallengeSignatureOffset: 76,
   PowProofHeaderBytes: 17,
-  PrivateMediaVersion: 1,
+  PrivateMediaVersion: 2,
   ErrorBytes: 584,
   ErrorStatusOffset: 4,
   ErrorMessageOffset: 8,

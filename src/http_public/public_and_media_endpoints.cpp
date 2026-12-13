@@ -441,22 +441,21 @@ struct PrivateMediaQuery {
 };
 
 PrivateMediaQuery private_media_query(Uuid owner, std::optional<Uuid> single_id,
-                                     std::optional<std::int64_t> before_ticks, std::optional<Uuid> before_id) {
+                                     std::optional<std::int64_t> before_ms, std::optional<Uuid> before_id) {
     if (single_id) {
         return {"SELECT id, name, format, length, width, height, created_at "
                 "FROM public.private_media WHERE owner_id = $1 AND id = $2 AND phase = 1",
                 {pg::PgParam::uuid(owner), pg::PgParam::uuid(*single_id), {}, {}}, 2};
     }
-    if (before_ticks && before_id) {
-        const auto before_ms = (*before_ticks - 621355968000000000LL) / 10000LL;
+    if (before_ms && before_id) {
         // Exact sargable equivalent of (FLOOR(EXTRACT(EPOCH FROM created_at)*1000)::bigint, id) < (before_ms, before_id),
         // enabling direct B-tree index range scan on private_media_owner_listing(owner_id, created_at DESC, id DESC)!
         return {"SELECT id, name, format, length, width, height, created_at "
                 "FROM public.private_media WHERE owner_id = $1 AND phase = 1 "
                 "  AND created_at < $3 AND (created_at < $2 OR id < $4) "
                 "ORDER BY created_at DESC, id DESC LIMIT 51",
-                {pg::PgParam::uuid(owner), pg::PgParam::timestamptz_ms(before_ms),
-                 pg::PgParam::timestamptz_ms(before_ms + 1), pg::PgParam::uuid(*before_id)}, 4};
+                {pg::PgParam::uuid(owner), pg::PgParam::timestamptz_ms(*before_ms),
+                 pg::PgParam::timestamptz_ms(*before_ms + 1), pg::PgParam::uuid(*before_id)}, 4};
     }
     return {"SELECT id, name, format, length, width, height, created_at "
             "FROM public.private_media WHERE owner_id = $1 AND phase = 1 "
@@ -476,7 +475,7 @@ struct PrivateMediaRows {
         items.i32(row.as_i32(3));
         items.i32(row.as_i32(4));
         items.i32(row.as_i32(5));
-        items.i64(row.as_unix_ms(6) * 10000LL + 621355968000000000LL);
+        items.i64(row.as_unix_ms(6));
         items.text(row.as_str_view(1), 255);
         ++count;
     }
@@ -493,9 +492,9 @@ struct PrivateMediaRows {
 [[nodiscard]] std::vector<std::uint8_t> build_private_media_items_frame(
     pg::PgConnection& db, Uuid owner_id, bool single_only = false,
     std::optional<Uuid> single_id = std::nullopt,
-    std::optional<std::int64_t> before_ticks = std::nullopt,
+    std::optional<std::int64_t> before_ms = std::nullopt,
     std::optional<Uuid> before_id = std::nullopt) {
-    const auto query = private_media_query(owner_id, single_only ? single_id : std::nullopt, before_ticks, before_id);
+    const auto query = private_media_query(owner_id, single_only ? single_id : std::nullopt, before_ms, before_id);
     PrivateMediaRows rows;
     (void)db.query_each(query.sql, std::span(query.params).first(query.count),
                        [&](const pg::PgRowView& row) { rows.append(row); });
@@ -1924,15 +1923,16 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
     router.add(Method::Get, wire::routes::PrivateMediaList, [&runtime](const http::Request& req) {
         auto before_q = req.query_bounded("before", 24);
         auto before_id_q = req.query_bounded("beforeId", 64);
-        std::optional<std::int64_t> before_ticks;
+        std::optional<std::int64_t> before_ms;
         std::optional<Uuid> before_id;
         if (before_q.has_value() || before_id_q.has_value()) {
             if (!before_q || !before_id_q) {
                 throw BusinessError(Rejection::Invalid, "Invalid private media cursor.");
             }
-            before_ticks = parse_int<std::int64_t>(*before_q, true);
+            before_ms = parse_int<std::int64_t>(*before_q, true);
             before_id = Uuid::parse(*before_id_q);
-            if (!before_ticks || *before_ticks < 621355968000000000LL || !before_id || before_id->is_empty()) {
+            constexpr std::int64_t kMaxCalendarUnixMs = 253'402'300'799'999LL; // 9999-12-31T23:59:59.999Z
+            if (!before_ms || *before_ms < 0 || *before_ms > kMaxCalendarUnixMs || !before_id || before_id->is_empty()) {
                 throw BusinessError(Rejection::Invalid, "Invalid private media cursor.");
             }
         }
@@ -1952,16 +1952,16 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
         if (!req.allow_deferred_response || !runtime.query_scheduler) {
             auto conn = runtime.pool.acquire(cls);
             const auto actor = runtime.require_admin(conn.get(), req, false);
-            return finish(build_private_media_items_frame(conn.get(), actor.uuid, false, std::nullopt, before_ticks, before_id));
+            return finish(build_private_media_items_frame(conn.get(), actor.uuid, false, std::nullopt, before_ms, before_id));
         }
 
-        auto start = [&runtime, before_ticks, before_id, finish](pg::PgPool::Lease lease,
+        auto start = [&runtime, before_ms, before_id, finish](pg::PgPool::Lease lease,
                 const http::Request& current, std::stop_token cancel, const http::Response::DeferredResume& resume) {
             try {
                 if (cancel.stop_requested()) return;
                 if (!runtime.lease.is_current()) throw PublicUnavailableError();
                 const auto actor = runtime.require_admin(lease.get(), current, false);
-                const auto query = private_media_query(actor.uuid, std::nullopt, before_ticks, before_id);
+                const auto query = private_media_query(actor.uuid, std::nullopt, before_ms, before_id);
                 const auto deadline = std::chrono::steady_clock::now() +
                     std::chrono::milliseconds(std::max(1, runtime.pool.config().command_timeout_ms));
                 auto rows = std::make_shared<PrivateMediaRows>();

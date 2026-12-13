@@ -763,7 +763,11 @@ struct CellRef {
                 return kPgEpochUnixMs + static_cast<std::int64_t>(read_i32_be(bytes.data())) * 86'400'000LL;
             }
             if (bytes.size() == 8) {
-                return kPgEpochUnixMs + (read_i64_be(bytes.data()) / 1000LL);
+                const std::int64_t pg_us = read_i64_be(bytes.data());
+                const std::int64_t ms_delta = (pg_us >= 0 || (pg_us % 1000LL) == 0)
+                    ? (pg_us / 1000LL)
+                    : (pg_us / 1000LL - 1LL);
+                return kPgEpochUnixMs + ms_delta;
             }
         }
         return parse_pg_timestamp_text_ms(str_view());

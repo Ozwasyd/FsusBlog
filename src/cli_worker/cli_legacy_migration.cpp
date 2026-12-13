@@ -36,12 +36,16 @@ struct LegacyArticle {
     std::string summary;
     std::int64_t old_category_id = 0;
     bool published = true;
+    std::optional<std::int64_t> created_at_ms;
+    std::optional<std::int64_t> updated_at_ms;
+    std::optional<std::int64_t> published_at_ms;
 };
 struct LegacyComment {
     std::int64_t old_article_id = 0;
     std::string display_name;
     std::string body;
     bool approved = true;
+    std::optional<std::int64_t> created_at_ms;
 };
 
 struct LegacyDataset {
@@ -50,6 +54,154 @@ struct LegacyDataset {
     std::vector<LegacyArticle> articles;
     std::vector<LegacyComment> comments;
 };
+
+[[nodiscard]] std::int32_t parse_tz_offset_arg(std::string_view raw) {
+    while (!raw.empty() && raw.front() == ' ') raw.remove_prefix(1);
+    while (!raw.empty() && raw.back() == ' ') raw.remove_suffix(1);
+    if (raw == "Z" || raw == "z" || raw == "UTC" || raw == "utc" || raw == "+00:00" || raw == "-00:00" || raw == "+0000" || raw == "0") {
+        return 0;
+    }
+    if (raw.size() < 3 || (raw[0] != '+' && raw[0] != '-')) {
+        throw std::runtime_error("Invalid --source-tz-offset; expected UTC, Z, or ±HH:MM (e.g. +08:00).");
+    }
+    const int sign = (raw[0] == '-') ? -1 : 1;
+    std::string_view rest = raw.substr(1);
+    int hh = -1, mm = 0;
+    if (rest.size() == 2) {
+        auto [p, ec] = std::from_chars(rest.data(), rest.data() + 2, hh);
+        if (ec != std::errc{} || p != rest.data() + 2) hh = -1;
+    } else if (rest.size() == 4) {
+        auto [p1, ec1] = std::from_chars(rest.data(), rest.data() + 2, hh);
+        auto [p2, ec2] = std::from_chars(rest.data() + 2, rest.data() + 4, mm);
+        if (ec1 != std::errc{} || p1 != rest.data() + 2 || ec2 != std::errc{} || p2 != rest.data() + 4) hh = -1;
+    } else if (rest.size() == 5 && rest[2] == ':') {
+        auto [p1, ec1] = std::from_chars(rest.data(), rest.data() + 2, hh);
+        auto [p2, ec2] = std::from_chars(rest.data() + 3, rest.data() + 5, mm);
+        if (ec1 != std::errc{} || p1 != rest.data() + 2 || ec2 != std::errc{} || p2 != rest.data() + 5) hh = -1;
+    }
+    const std::int32_t total = sign * (hh * 3600 + mm * 60);
+    if (hh < 0 || hh > 14 || mm < 0 || mm > 59 || std::abs(total) > 14 * 3600) {
+        throw std::runtime_error("Invalid --source-tz-offset; offset must be within -14:00..+14:00.");
+    }
+    return total;
+}
+
+[[nodiscard]] std::optional<std::int64_t> parse_legacy_numeric_utc_ms(std::int64_t val) noexcept {
+    constexpr std::int64_t kDotNetEpochTicks = 621'355'968'000'000'000LL;
+    constexpr std::int64_t kDotNetMaxTicks = 3'155'378'975'999'999'999LL;
+    constexpr std::int64_t kMaxCalendarUnixMs = 253'402'300'799'999LL;
+    if (val >= kDotNetEpochTicks && val <= kDotNetMaxTicks) {
+        return (val - kDotNetEpochTicks) / 10'000LL;
+    }
+    if (val >= 100'000'000'000LL && val <= kMaxCalendarUnixMs) {
+        return val;
+    }
+    if (val >= 100'000'000LL && val < 100'000'000'000LL) {
+        return val * 1000LL;
+    }
+    return std::nullopt;
+}
+
+[[nodiscard]] std::optional<std::int64_t> parse_legacy_timestamp_utc_ms(
+    std::string_view raw, std::int32_t default_tz_offset_sec) noexcept {
+    while (!raw.empty() && (raw.front() == ' ' || raw.front() == '\t')) raw.remove_prefix(1);
+    while (!raw.empty() && (raw.back() == ' ' || raw.back() == '\t' || raw.back() == '\r' || raw.back() == '\n')) raw.remove_suffix(1);
+    if (raw.empty()) return std::nullopt;
+
+    // Pure integer string: Unix seconds, Unix ms, or legacy .NET ticks
+    {
+        std::int64_t num = 0;
+        auto [ptr, ec] = std::from_chars(raw.data(), raw.data() + raw.size(), num);
+        if (ec == std::errc{} && ptr == raw.data() + raw.size()) {
+            return parse_legacy_numeric_utc_ms(num);
+        }
+    }
+
+    auto parse_u = [](std::string_view part) -> int {
+        if (part.empty()) return -1;
+        for (char c : part) if (c < '0' || c > '9') return -1;
+        int v = 0;
+        auto [p, ec] = std::from_chars(part.data(), part.data() + part.size(), v);
+        return (ec == std::errc{} && p == part.data() + part.size()) ? v : -1;
+    };
+
+    if (raw.size() < 10 || raw[4] != '-' || raw[7] != '-') return std::nullopt;
+    const int year = parse_u(raw.substr(0, 4));
+    const int month = parse_u(raw.substr(5, 2));
+    const int day = parse_u(raw.substr(8, 2));
+    if (year < 1970 || year > 9999 || month < 1 || month > 12 || day < 1 || day > 31) return std::nullopt;
+    const std::chrono::year_month_day ymd{
+        std::chrono::year{year}, std::chrono::month{static_cast<unsigned>(month)}, std::chrono::day{static_cast<unsigned>(day)}};
+    if (!ymd.ok()) return std::nullopt;
+
+    int hour = 0, minute = 0, second = 0, millis = 0;
+    std::int32_t tz_offset_sec = default_tz_offset_sec;
+
+    if (raw.size() > 10) {
+        if (raw[10] != 'T' && raw[10] != 't' && raw[10] != ' ') return std::nullopt;
+        if (raw.size() < 16 || raw[13] != ':') return std::nullopt;
+        hour = parse_u(raw.substr(11, 2));
+        minute = parse_u(raw.substr(14, 2));
+        std::size_t pos = 16;
+        if (pos < raw.size() && raw[pos] == ':') {
+            if (pos + 3 > raw.size()) return std::nullopt;
+            second = parse_u(raw.substr(pos + 1, 2));
+            pos += 3;
+        }
+        if (hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59) return std::nullopt;
+
+        if (pos < raw.size() && raw[pos] == '.') {
+            ++pos;
+            int digits = 0;
+            int frac = 0;
+            while (pos < raw.size() && raw[pos] >= '0' && raw[pos] <= '9') {
+                if (digits < 3) {
+                    frac = frac * 10 + (raw[pos] - '0');
+                    ++digits;
+                }
+                ++pos;
+            }
+            if (digits == 0) return std::nullopt;
+            while (digits < 3) { frac *= 10; ++digits; }
+            millis = frac;
+        }
+
+        if (pos < raw.size()) {
+            const char c = raw[pos];
+            if (c == 'Z' || c == 'z') {
+                tz_offset_sec = 0;
+                ++pos;
+            } else if (c == '+' || c == '-') {
+                const int sign = (c == '-') ? -1 : 1;
+                ++pos;
+                if (pos + 2 > raw.size()) return std::nullopt;
+                const int tz_h = parse_u(raw.substr(pos, 2));
+                pos += 2;
+                int tz_m = 0, tz_s = 0;
+                if (pos < raw.size() && raw[pos] == ':') ++pos;
+                if (pos + 2 <= raw.size() && raw[pos] >= '0' && raw[pos] <= '9') {
+                    tz_m = parse_u(raw.substr(pos, 2));
+                    pos += 2;
+                }
+                if (pos < raw.size() && raw[pos] == ':') ++pos;
+                if (pos + 2 <= raw.size() && raw[pos] >= '0' && raw[pos] <= '9') {
+                    tz_s = parse_u(raw.substr(pos, 2));
+                    pos += 2;
+                }
+                if (tz_h < 0 || tz_h > 14 || tz_m < 0 || tz_m > 59 || tz_s < 0 || tz_s > 59) return std::nullopt;
+                tz_offset_sec = sign * (tz_h * 3600 + tz_m * 60 + tz_s);
+            } else {
+                return std::nullopt;
+            }
+            if (pos != raw.size()) return std::nullopt;
+        }
+    }
+
+    const auto days = std::chrono::sys_days{ymd}.time_since_epoch().count();
+    const std::int64_t total_sec = static_cast<std::int64_t>(days) * 86400LL +
+                                   hour * 3600LL + minute * 60LL + second - tz_offset_sec;
+    return total_sec * 1000LL + millis;
+}
 
 // =============================================================================
 // 1. Pure-Std SQLite3 Binary B-Tree File Reader (Zero libsqlite3!)
@@ -317,7 +469,7 @@ private:
     std::uint32_t usable_size_ = 4096;
 };
 
-[[nodiscard]] LegacyDataset read_legacy_sqlite(std::string_view path) {
+[[nodiscard]] LegacyDataset read_legacy_sqlite(std::string_view path, std::int32_t default_tz_offset_sec) {
     std::ifstream ifs(std::string(path), std::ios::binary | std::ios::ate);
     if (!ifs) throw std::runtime_error(std::format("Cannot open SQLite file: {}", path));
     const std::streampos end_pos = ifs.tellg();
@@ -382,6 +534,16 @@ private:
             int i_sum = col_idx(tm, {"summary", "excerpt", "author_summary"});
             int i_cat = col_idx(tm, {"categoryid", "category_id"});
             int i_pub = col_idx(tm, {"ispublished", "published", "status"});
+            int i_created = col_idx(tm, {"createdat", "created_at", "created_utc", "createdatutc"});
+            int i_updated = col_idx(tm, {"updatedat", "updated_at", "modifiedat", "updated_utc", "updatedatutc"});
+            int i_pub_at = col_idx(tm, {"publishedat", "published_at", "published_utc", "publishedatutc"});
+            auto parse_sqlite_ts = [&](const std::vector<SqliteVal>& vals, int idx) -> std::optional<std::int64_t> {
+                if (idx < 0 || static_cast<std::size_t>(idx) >= vals.size()) return std::nullopt;
+                const auto& v = vals[static_cast<std::size_t>(idx)];
+                if (v.kind == SqliteVal::Kind::Int) return parse_legacy_numeric_utc_ms(v.i);
+                if (v.kind == SqliteVal::Kind::Text) return parse_legacy_timestamp_utc_ms(v.s, default_tz_offset_sec);
+                return std::nullopt;
+            };
             for (const auto& [rid, vals] : reader.scan_table_btree(tm.root_page)) {
                 LegacyArticle a;
                 a.old_id = (i_id >= 0 && static_cast<std::size_t>(i_id) < vals.size() && vals[i_id].kind != SqliteVal::Kind::Null) ? vals[i_id].as_i64(rid) : rid;
@@ -390,6 +552,9 @@ private:
                 a.summary = (i_sum >= 0 && static_cast<std::size_t>(i_sum) < vals.size()) ? vals[i_sum].as_str() : "";
                 a.old_category_id = (i_cat >= 0 && static_cast<std::size_t>(i_cat) < vals.size()) ? vals[i_cat].as_i64(0) : 0;
                 a.published = (i_pub >= 0 && static_cast<std::size_t>(i_pub) < vals.size()) ? vals[i_pub].as_bool(true) : true;
+                a.created_at_ms = parse_sqlite_ts(vals, i_created);
+                a.updated_at_ms = parse_sqlite_ts(vals, i_updated);
+                a.published_at_ms = parse_sqlite_ts(vals, i_pub_at);
                 if (!a.title.empty()) ds.articles.push_back(std::move(a));
             }
         } else if (tlow == "comments" || tlow == "comment") {
@@ -397,6 +562,7 @@ private:
             int i_name = col_idx(tm, {"authorname", "display_name", "author", "nickname"});
             int i_body = col_idx(tm, {"content", "body"});
             int i_app = col_idx(tm, {"isapproved", "approved", "status"});
+            int i_created = col_idx(tm, {"createdat", "created_at", "created_utc", "createdatutc"});
             for (const auto& [rid, vals] : reader.scan_table_btree(tm.root_page)) {
                 (void)rid;
                 LegacyComment c;
@@ -404,6 +570,11 @@ private:
                 c.display_name = (i_name >= 0 && static_cast<std::size_t>(i_name) < vals.size()) ? vals[i_name].as_str() : "Reader";
                 c.body = (i_body >= 0 && static_cast<std::size_t>(i_body) < vals.size()) ? vals[i_body].as_str() : "";
                 c.approved = (i_app >= 0 && static_cast<std::size_t>(i_app) < vals.size()) ? vals[i_app].as_bool(true) : true;
+                if (i_created >= 0 && static_cast<std::size_t>(i_created) < vals.size()) {
+                    const auto& v = vals[static_cast<std::size_t>(i_created)];
+                    if (v.kind == SqliteVal::Kind::Int) c.created_at_ms = parse_legacy_numeric_utc_ms(v.i);
+                    else if (v.kind == SqliteVal::Kind::Text) c.created_at_ms = parse_legacy_timestamp_utc_ms(v.s, default_tz_offset_sec);
+                }
                 if (c.old_article_id > 0 && !c.body.empty()) ds.comments.push_back(std::move(c));
             }
         }
@@ -549,7 +720,7 @@ private:
     std::vector<std::uint8_t> pkt_buf_;
 };
 
-[[nodiscard]] LegacyDataset read_legacy_mysql(std::string_view url) {
+[[nodiscard]] LegacyDataset read_legacy_mysql(std::string_view url, std::int32_t default_tz_offset_sec) {
     // Format: mysql://user:pass@host:port/database
     std::string_view rest = url;
     if (rest.starts_with("mysql://")) rest.remove_prefix(8);
@@ -582,11 +753,55 @@ private:
     for (const auto& r : cli.query_text("SELECT Id, Name, COALESCE(Description, '') FROM Tags")) {
         if (r.size() >= 3) ds.tags.push_back({std::stoll(r[0]), r[1], r[2]});
     }
-    for (const auto& r : cli.query_text("SELECT Id, Title, Content, COALESCE(Summary, ''), COALESCE(CategoryId, 0) FROM Articles")) {
-        if (r.size() >= 5) ds.articles.push_back({std::stoll(r[0]), r[1], r[2], r[3], std::stoll(r[4]), true});
+    auto find_mysql_col = [&](std::string_view table, std::initializer_list<std::string_view> names) -> std::string {
+        std::unordered_map<std::string, std::string> cols;
+        try {
+            for (const auto& r : cli.query_text(std::format("SHOW COLUMNS FROM {}", table))) {
+                if (!r.empty() && !r[0].empty()) cols.emplace(to_lower_ascii(r[0]), r[0]);
+            }
+        } catch (...) {}
+        for (auto n : names) {
+            if (auto it = cols.find(std::string(n)); it != cols.end()) return it->second;
+        }
+        return {};
+    };
+    const std::string art_created = find_mysql_col("Articles", {"createdat", "created_at", "created_utc", "createdatutc"});
+    const std::string art_updated = find_mysql_col("Articles", {"updatedat", "updated_at", "modifiedat", "updated_utc", "updatedatutc"});
+    const std::string art_published = find_mysql_col("Articles", {"publishedat", "published_at", "published_utc", "publishedatutc"});
+    const std::string art_sql = std::format(
+        "SELECT Id, Title, Content, COALESCE(Summary, ''), COALESCE(CategoryId, 0), {}, {}, {} FROM Articles",
+        art_created.empty() ? "''" : std::format("COALESCE(CAST(`{}` AS CHAR), '')", art_created),
+        art_updated.empty() ? "''" : std::format("COALESCE(CAST(`{}` AS CHAR), '')", art_updated),
+        art_published.empty() ? "''" : std::format("COALESCE(CAST(`{}` AS CHAR), '')", art_published));
+    for (const auto& r : cli.query_text(art_sql)) {
+        if (r.size() >= 8) {
+            ds.articles.push_back(LegacyArticle{
+                .old_id = std::stoll(r[0]),
+                .title = r[1],
+                .body = r[2],
+                .summary = r[3],
+                .old_category_id = std::stoll(r[4]),
+                .published = true,
+                .created_at_ms = parse_legacy_timestamp_utc_ms(r[5], default_tz_offset_sec),
+                .updated_at_ms = parse_legacy_timestamp_utc_ms(r[6], default_tz_offset_sec),
+                .published_at_ms = parse_legacy_timestamp_utc_ms(r[7], default_tz_offset_sec),
+            });
+        }
     }
-    for (const auto& r : cli.query_text("SELECT ArticleId, COALESCE(AuthorName, 'Reader'), Content FROM Comments")) {
-        if (r.size() >= 3) ds.comments.push_back({std::stoll(r[0]), r[1], r[2], true});
+    const std::string cmt_created = find_mysql_col("Comments", {"createdat", "created_at", "created_utc", "createdatutc"});
+    const std::string cmt_sql = std::format(
+        "SELECT ArticleId, COALESCE(AuthorName, 'Reader'), Content, {} FROM Comments",
+        cmt_created.empty() ? "''" : std::format("COALESCE(CAST(`{}` AS CHAR), '')", cmt_created));
+    for (const auto& r : cli.query_text(cmt_sql)) {
+        if (r.size() >= 4) {
+            ds.comments.push_back(LegacyComment{
+                .old_article_id = std::stoll(r[0]),
+                .display_name = r[1],
+                .body = r[2],
+                .approved = true,
+                .created_at_ms = parse_legacy_timestamp_utc_ms(r[3], default_tz_offset_sec),
+            });
+        }
     }
     return ds;
 }
@@ -606,8 +821,22 @@ private:
         }
     } catch (...) {}
     try {
-        for (const auto& r : src.query("SELECT id, title, body, published_revision IS NOT NULL FROM public.article WHERE NOT deleted").rows) {
-            ds.articles.push_back({r[0].as_i64(), r[1].as_str(), r[2].as_str(), "", 0, r[3].as_bool()});
+        for (const auto& r : src.query(
+                 "SELECT a.id, a.title, a.body, a.published_revision IS NOT NULL, a.created_at, a.updated_at, ap.published_at "
+                 "FROM public.article a "
+                 "LEFT JOIN public.article_publication ap ON ap.article_id = a.id "
+                 "WHERE NOT a.deleted").rows) {
+            ds.articles.push_back(LegacyArticle{
+                .old_id = r[0].as_i64(),
+                .title = r[1].as_str(),
+                .body = r[2].as_str(),
+                .summary = "",
+                .old_category_id = 0,
+                .published = r[3].as_bool(),
+                .created_at_ms = r[4].is_null ? std::nullopt : std::optional{r[4].as_unix_ms()},
+                .updated_at_ms = r[5].is_null ? std::nullopt : std::optional{r[5].as_unix_ms()},
+                .published_at_ms = r[6].is_null ? std::nullopt : std::optional{r[6].as_unix_ms()},
+            });
         }
     } catch (...) {}
     return ds;
@@ -617,18 +846,27 @@ private:
 
 int cmd_migrate_legacy_ext(std::span<const std::string_view> rest) {
     if (rest.size() < 2) {
-        throw std::runtime_error("Usage: fsusblog-cli migrate-legacy <sqlite|mysql|pg> <SOURCE> [--dry-run]");
+        throw std::runtime_error("Usage: fsusblog-cli migrate-legacy <sqlite|mysql|pg> <SOURCE> [--dry-run] [--source-tz-offset=±HH:MM]");
     }
     std::string_view kind = rest[0];
     std::string_view source = rest[1];
     bool dry_run = false;
+    std::int32_t source_tz_offset_sec = 0;
     for (std::size_t i = 2; i < rest.size(); ++i) {
-        if (rest[i] == "--dry-run") dry_run = true;
+        if (rest[i] == "--dry-run") {
+            dry_run = true;
+        } else if (rest[i].starts_with("--source-tz-offset=")) {
+            source_tz_offset_sec = parse_tz_offset_arg(rest[i].substr(19));
+        } else if (rest[i] == "--source-tz-offset" && i + 1 < rest.size()) {
+            source_tz_offset_sec = parse_tz_offset_arg(rest[++i]);
+        } else {
+            throw std::runtime_error(std::format("Unknown migrate-legacy option: {}", rest[i]));
+        }
     }
 
     LegacyDataset ds;
-    if (kind == "sqlite") ds = read_legacy_sqlite(source);
-    else if (kind == "mysql") ds = read_legacy_mysql(source);
+    if (kind == "sqlite") ds = read_legacy_sqlite(source, source_tz_offset_sec);
+    else if (kind == "mysql") ds = read_legacy_mysql(source, source_tz_offset_sec);
     else if (kind == "pg") ds = read_legacy_pg(source);
     else throw std::runtime_error("Unsupported source kind; expected sqlite, mysql, or pg.");
 
@@ -733,7 +971,13 @@ int cmd_migrate_legacy_ext(std::span<const std::string_view> rest) {
             b_pub_revs.reserve(cnt);
             b_pub_cnts.reserve(cnt);
             std::vector<std::int32_t> b_cat_ids;
+            std::vector<std::int64_t> b_created_ms;
+            std::vector<std::int64_t> b_updated_ms;
+            std::vector<std::int64_t> b_published_ms;
             b_cat_ids.reserve(cnt);
+            b_created_ms.reserve(cnt);
+            b_updated_ms.reserve(cnt);
+            b_published_ms.reserve(cnt);
             for (std::size_t i = 0; i < cnt; ++i) {
                 const auto& a = ds.articles[off + i];
                 b_old_ids.push_back(a.old_id);
@@ -744,28 +988,37 @@ int cmd_migrate_legacy_ext(std::span<const std::string_view> rest) {
                 b_pub_cnts.push_back(a.published ? 1 : 0);
                 auto cit = cat_map.find(a.old_category_id);
                 b_cat_ids.push_back(cit != cat_map.end() ? cit->second : 0);
+                const std::int64_t created_ms = a.created_at_ms.value_or(a.published_at_ms.value_or(now_ms));
+                const std::int64_t updated_ms = a.updated_at_ms.value_or(a.published_at_ms.value_or(created_ms));
+                const std::int64_t published_ms = a.published_at_ms.value_or(created_ms);
+                b_created_ms.push_back(created_ms);
+                b_updated_ms.push_back(updated_ms);
+                b_published_ms.push_back(published_ms);
             }
             // Single 1-RTT multi-CTE batch inserts article + article_revision + category + publication + history + comment_public_write
-            // (halves article body wire traffic and batch RTTs while preserving 753ab1d publication history!).
+            // using exact UTC timestamps (integer millisecond arithmetic relative to UTC epoch).
             auto arows = db.query_args(
                 "WITH src AS ("
                 "  SELECT nextval(pg_get_serial_sequence('public.article', 'id'))::int4 AS id,"
-                "         u.ord, u.title, u.body, u.sum, u.pub_rev, u.pub_cnt, u.cat_id "
-                "  FROM unnest($2::text[], $3::text[], $4::text[], $5::int8[], $6::int4[], $7::int4[]) "
-                "       WITH ORDINALITY AS u(title, body, sum, pub_rev, pub_cnt, cat_id, ord)"
+                "         u.ord, u.title, u.body, u.sum, u.pub_rev, u.pub_cnt, u.cat_id,"
+                "         (TIMESTAMPTZ '1970-01-01 00:00:00+00' + (u.created_ms * INTERVAL '1 millisecond')) AS created_at,"
+                "         (TIMESTAMPTZ '1970-01-01 00:00:00+00' + (u.updated_ms * INTERVAL '1 millisecond')) AS updated_at,"
+                "         (TIMESTAMPTZ '1970-01-01 00:00:00+00' + (u.published_ms * INTERVAL '1 millisecond')) AS published_at "
+                "  FROM unnest($2::text[], $3::text[], $4::text[], $5::int8[], $6::int4[], $7::int4[], $8::int8[], $9::int8[], $10::int8[]) "
+                "       WITH ORDINALITY AS u(title, body, sum, pub_rev, pub_cnt, cat_id, created_ms, updated_ms, published_ms, ord)"
                 "), ins_art AS ("
-                "  INSERT INTO public.article (id, owner_id, revision, title, body, published_revision, publication_count, deleted) "
+                "  INSERT INTO public.article (id, owner_id, revision, title, body, published_revision, publication_count, deleted, created_at, updated_at) "
                 "  OVERRIDING SYSTEM VALUE "
-                "  SELECT id, $1, 1, title, body, NULLIF(pub_rev, 0), pub_cnt, false FROM src RETURNING id"
+                "  SELECT id, $1, 1, title, body, NULLIF(pub_rev, 0), pub_cnt, false, created_at, updated_at FROM src RETURNING id"
                 "), ins_rev AS ("
                 "  INSERT INTO public.article_revision (article_id, revision, title, body, happened_at, author_summary) "
-                "  SELECT id, 1, title, body, $8, NULLIF(sum, '') FROM src"
+                "  SELECT id, 1, title, body, updated_at, NULLIF(sum, '') FROM src"
                 "), ins_cat AS ("
                 "  INSERT INTO public.article_revision_category (article_id, revision, category_id) "
                 "  SELECT id, 1, cat_id FROM src WHERE cat_id > 0 ON CONFLICT DO NOTHING"
                 "), ins_pub AS ("
                 "  INSERT INTO public.article_publication (article_id, revision, publication_no, published_at) "
-                "  SELECT id, 1, 1, $8 FROM src WHERE pub_rev > 0 "
+                "  SELECT id, 1, 1, published_at FROM src WHERE pub_rev > 0 "
                 "  RETURNING article_id, revision, publication_no, publication_id, published_at"
                 "), ins_hist AS ("
                 "  INSERT INTO public.article_publication_history "
@@ -777,7 +1030,7 @@ int cmd_migrate_legacy_ext(std::span<const std::string_view> rest) {
                 "  SELECT id FROM src WHERE pub_rev > 0 ON CONFLICT DO NOTHING"
                 ") "
                 "SELECT src.ord, src.id FROM src JOIN ins_art ON ins_art.id = src.id ORDER BY src.ord ASC",
-                owner_id, b_titles, b_bodies, b_sums, b_pub_revs, b_pub_cnts, b_cat_ids, pg::PgTimestamptz{now_ms});
+                owner_id, b_titles, b_bodies, b_sums, b_pub_revs, b_pub_cnts, b_cat_ids, b_created_ms, b_updated_ms, b_published_ms);
 
             for (const auto& r : arows.rows) {
                 const auto idx = static_cast<std::size_t>(r[0].as_i64() - 1);
@@ -794,27 +1047,31 @@ int cmd_migrate_legacy_ext(std::span<const std::string_view> rest) {
         std::vector<std::int32_t> c_mstats;
         std::vector<std::string> c_bodies;
         std::vector<std::string> c_dns;
+        std::vector<std::int64_t> c_created_ms;
         c_aids.reserve(kCommentBatch);
         c_mstats.reserve(kCommentBatch);
         c_bodies.reserve(kCommentBatch);
         c_dns.reserve(kCommentBatch);
+        c_created_ms.reserve(kCommentBatch);
         auto flush_comments = [&]() {
             if (c_aids.empty()) return;
             db.execute_args(
                 "INSERT INTO public.comment (article_id, id, parent_id, root_id, parent_depth, reply_to_id, depth, "
                 "moderation_status, deleted, body, author_mode, display_name, display_language, created_at) "
-                "SELECT t.aid, t.cid, NULL, t.cid, NULL, NULL, 0, t.mstat, false, t.body, 4, t.dn, 'zh-CN', $5 "
+                "SELECT t.aid, t.cid, NULL, t.cid, NULL, NULL, 0, t.mstat, false, t.body, 4, t.dn, 'zh-CN', "
+                "       (TIMESTAMPTZ '1970-01-01 00:00:00+00' + (t.created_ms * INTERVAL '1 millisecond')) "
                 "FROM ("
                 "  SELECT aid, nextval(pg_get_serial_sequence('public.comment', 'id')) AS cid, "
-                "         mstat::smallint AS mstat, body, dn "
-                "  FROM unnest($1::int4[], $2::int4[], $3::text[], $4::text[]) AS u(aid, mstat, body, dn)"
+                "         mstat::smallint AS mstat, body, dn, created_ms "
+                "  FROM unnest($1::int4[], $2::int4[], $3::text[], $4::text[], $5::int8[]) AS u(aid, mstat, body, dn, created_ms)"
                 ") t",
-                c_aids, c_mstats, c_bodies, c_dns, pg::PgTimestamptz{now_ms});
+                c_aids, c_mstats, c_bodies, c_dns, c_created_ms);
             imp_comms += static_cast<std::int64_t>(c_aids.size());
             c_aids.clear();
             c_mstats.clear();
             c_bodies.clear();
             c_dns.clear();
+            c_created_ms.clear();
         };
         for (const auto& cm : ds.comments) {
             auto it = art_map.find(cm.old_article_id);
@@ -823,6 +1080,7 @@ int cmd_migrate_legacy_ext(std::span<const std::string_view> rest) {
             c_mstats.push_back(cm.approved ? 1 : 0);
             c_bodies.push_back(cm.body.substr(0, 12000));
             c_dns.push_back(cm.display_name.empty() ? "LegacyReader" : cm.display_name.substr(0, 128));
+            c_created_ms.push_back(cm.created_at_ms.value_or(now_ms));
             if (c_aids.size() >= kCommentBatch) flush_comments();
         }
         flush_comments();
@@ -832,6 +1090,7 @@ int cmd_migrate_legacy_ext(std::span<const std::string_view> rest) {
     std::cout << json::stringify(json::obj(
         "sourceKind", std::string(kind),
         "dryRun", dry_run,
+        "sourceTzOffsetSec", source_tz_offset_sec,
         "discoveredCategories", ds.categories.size(),
         "discoveredTags", ds.tags.size(),
         "discoveredArticles", ds.articles.size(),

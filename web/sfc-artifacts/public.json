@@ -12,7 +12,8 @@
         "editor-prewarm": "text",
         "taxonomy": "trusted-html",
         "published-media": "text",
-        "article-neighbors": "text"
+        "article-neighbors": "text",
+        "published-at": "text"
       },
       "enhancement": "src/article-pilot/reader.ts",
       "deferred": "src/article-pilot/editor.ts"
