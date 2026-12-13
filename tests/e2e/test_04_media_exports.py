@@ -10,6 +10,7 @@ import time
 import unittest
 import uuid
 import zipfile
+import zlib
 from concurrent.futures import ThreadPoolExecutor
 from threading import Barrier
 
@@ -99,6 +100,114 @@ class MediaExportsAndGovernanceE2ETest(unittest.TestCase):
             retry_status, _, _, retry = s.req("POST", f"{prefix}/finalize.aeds", b"", auth)
             self.assertEqual((retry_status, retry), first)
             self.assertEqual(s.sql("SELECT count(*) FROM public.private_media"), "1")
+            private_files = [p for p in (s.data_dir / "private-media").iterdir() if p.is_file()]
+            self.assertEqual(len(private_files), 1)
+
+    def test_resumable_finalize_short_tail_and_error_paths_preserve_connection_sync(self) -> None:
+        with isolated_stack(extra_env={"FSUSBLOG_DB_POOL_SIZE": "1"}) as s:
+            _, _, auth = s.ensure_admin()
+
+            # Build a valid multi-part PNG with 2 full 64 KiB parts + a short trailing part (~10 KiB)
+            def make_uncompressed_png(width: int, height: int, seed: int) -> bytes:
+                def chunk(tag: bytes, data: bytes) -> bytes:
+                    return (
+                        struct.pack(">I", len(data))
+                        + tag
+                        + data
+                        + struct.pack(">I", zlib.crc32(tag + data) & 0xFFFFFFFF)
+                    )
+
+                ihdr = struct.pack(">IIBBBBB", width, height, 8, 6, 0, 0, 0)
+                row = b"\x00" + bytes(((i * 29 + seed * 11) & 0xFF) for i in range(width * 4))
+                idat = zlib.compress(row * height, level=0)
+                return b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", ihdr) + chunk(b"IDAT", idat) + chunk(b"IEND", b"")
+
+            def begin_upload(name: str, total_len: int, digest_hex: str, part_size: int = 65536) -> uuid.UUID:
+                st, _, _, raw = s.req(
+                    "POST",
+                    f"/api/v2/media/resumable/begin.aeds?name={name}&type=image%2Fpng&length={total_len}&partSize={part_size}",
+                    b"",
+                    {
+                        **auth,
+                        "X-Fsus-Private-Media-SHA256": digest_hex,
+                        "X-Fsus-Client-Mutation-Id": str(uuid.uuid4()),
+                    },
+                )
+                self.assertEqual(st, 200)
+                return uuid.UUID(bytes=decode_aeds(raw)[1][:16])
+
+            def put_part(uid: uuid.UUID, part_no: int, offset: int, data: bytes) -> None:
+                st, _, _, _ = s.req(
+                    "PUT",
+                    f"/api/v2/media/resumable/{uid}/parts/{part_no}.aeds?offset={offset}",
+                    data,
+                    {**auth, "X-Fsus-Private-Media-SHA256": hashlib.sha384(data).hexdigest()},
+                )
+                self.assertEqual(st, 200)
+
+            part_size = 65536
+            png = make_uncompressed_png(192, 184, 1)  # ~141 KiB = 2 x 65536 + short final part
+            self.assertGreater(len(png), 2 * part_size)
+            self.assertNotEqual(len(png) % part_size, 0)
+            full_dig = hashlib.sha384(png).hexdigest()
+
+            # 1. Missing upload ID -> 404
+            self.assertEqual(s.req("POST", f"/api/v2/media/resumable/{uuid.uuid4()}/finalize.aeds", b"", auth)[0], 404)
+
+            # 1b. Upload owned by another principal -> 404 NotFound (authorization enforced before assembly)
+            s.cli_json("admin-identity", "bootstrap", "other-owner")
+            other_owner = s.sql("SELECT id FROM public.blog_user WHERE name = 'other-owner'")
+            other_uid = uuid.uuid4()
+            s.sql(
+                f"INSERT INTO public.private_media_upload (id, owner_id, command_id, name, format, length, part_size, digest, expires_at) "
+                f"VALUES ('{other_uid}', '{other_owner}', '{uuid.uuid4()}', 'foreign.png', 1, {len(png)}, {part_size}, "
+                f"decode('{full_dig}', 'hex'), clock_timestamp() + interval '1 hour')"
+            )
+            s.sql(
+                f"INSERT INTO public.private_media_upload_part (upload_id, part, digest, bytes) "
+                f"VALUES ('{other_uid}', 0, decode('{hashlib.sha384(png[:128]).hexdigest()}', 'hex'), "
+                f"decode('{png[:128].hex()}', 'hex'))"
+            )
+            self.assertEqual(s.req("POST", f"/api/v2/media/resumable/{other_uid}/finalize.aeds", b"", auth)[0], 404)
+
+            # 2. Gap (parts 0 and 2 uploaded, part 1 omitted) -> 409 Conflict
+            gap_uid = begin_upload("gap.png", len(png), full_dig, part_size)
+            put_part(gap_uid, 0, 0, png[:part_size])
+            put_part(gap_uid, 2, 2 * part_size, png[2 * part_size:])
+            self.assertEqual(s.req("POST", f"/api/v2/media/resumable/{gap_uid}/finalize.aeds", b"", auth)[0], 409)
+
+            # 3. Overrun (part bytes exceed declared manifest length) -> 400 Invalid
+            over_uid = begin_upload("over.png", 100, full_dig, part_size)
+            put_part(over_uid, 0, 0, png[:128])
+            put_part(over_uid, 1, part_size, png[128:256])
+            self.assertEqual(s.req("POST", f"/api/v2/media/resumable/{over_uid}/finalize.aeds", b"", auth)[0], 400)
+
+            # 4. Underrun (missing trailing part) -> 400 Invalid
+            under_uid = begin_upload("under.png", len(png), full_dig, part_size)
+            put_part(under_uid, 0, 0, png[:part_size])
+            self.assertEqual(s.req("POST", f"/api/v2/media/resumable/{under_uid}/finalize.aeds", b"", auth)[0], 400)
+
+            # 5. Incorrect SHA-384 digest -> 400 Invalid
+            wrong_dig = hashlib.sha384(b"wrong-digest-bytes").hexdigest()
+            bad_dig_uid = begin_upload("baddig.png", len(png), wrong_dig, part_size)
+            for idx, off in enumerate(range(0, len(png), part_size)):
+                put_part(bad_dig_uid, idx, off, png[off:off + part_size])
+            self.assertEqual(s.req("POST", f"/api/v2/media/resumable/{bad_dig_uid}/finalize.aeds", b"", auth)[0], 400)
+
+            # 6. Valid multi-part upload with short final part succeeds on the SAME 1-slot PG pool
+            #    proving connection synchronization survived every earlier pipeline error!
+            ok_uid = begin_upload("short_tail.png", len(png), full_dig, part_size)
+            for idx, off in enumerate(range(0, len(png), part_size)):
+                put_part(ok_uid, idx, off, png[off:off + part_size])
+            st, _, _, ok_raw = s.req("POST", f"/api/v2/media/resumable/{ok_uid}/finalize.aeds", b"", auth)
+            self.assertEqual(st, 200)
+            self.assertEqual(decode_aeds(ok_raw)[0], 32795)
+            # Idempotent retry of completed upload returns identical payload
+            st_re, _, _, re_raw = s.req("POST", f"/api/v2/media/resumable/{ok_uid}/finalize.aeds", b"", auth)
+            self.assertEqual((st_re, re_raw), (200, ok_raw))
+            self.assertEqual(s.sql("SELECT count(*) FROM public.private_media"), "1")
+            private_files = [p for p in (s.data_dir / "private-media").iterdir() if p.is_file()]
+            self.assertEqual(len(private_files), 1)
 
     def test_02_canvas_workspace_and_async_document_exports_with_recovery(self) -> None:
         s = shared_stack()
