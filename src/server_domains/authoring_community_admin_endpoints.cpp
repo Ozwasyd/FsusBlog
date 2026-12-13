@@ -653,12 +653,14 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
             ? crypto::Sha384::hash(std::format("publish-saved|{}|{}", cmd.id, cmd.expected_revision))
             : article_command_fingerprint("publish|", cmd);
 
-        auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
-        auto admin = runtime.require_admin(conn.get(), req, false);
+        auto conn = std::optional{runtime.pool.acquire(pg::DbClass::Mutation)};
+        auto admin = runtime.require_admin(conn->get(), req, false);
+        auto staged = prepare_article_revision_media_outside_tx(
+            runtime, conn, pg::DbClass::Mutation, cmd.id, cmd.expected_revision, admin.uuid, true);
         wire::Draft result{};
         bool mutated = false;
 
-        runtime.lease.run_protected_tx_on(conn.get(), [&](pg::PgConnection& db, pg::PgTransaction& tx) {
+        runtime.lease.run_protected_tx_on(conn->get(), [&](pg::PgConnection& db, pg::PgTransaction& tx) {
             using P = pg::PgParam;
             constexpr std::string_view cmd_sql =
                 "SELECT fingerprint, article_id, revision, title, body, published "
@@ -913,9 +915,9 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
             }};
             db.execute_pipeline_discard(batch_b);
 
-            // Materialize attached draft images & cover into content-addressed public media (0 extra RTTs for text-only posts!)
+            // Materialize attached draft images & cover from pre-staged files (0 extra RTTs for text-only posts!)
             if (has_attached_media) {
-                materialize_publication_media(runtime, db, cmd.id, pub_id, next_rev);
+                materialize_publication_media(runtime, db, cmd.id, pub_id, next_rev, &staged);
             }
 
             // Emit Native Publication Proofs v2 (canonical hash + ECDSA P-256 signature + transparency log head)
@@ -930,9 +932,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         });
 
         if (mutated) {
-            {
-                auto release_conn = std::move(conn);
-            }
+            conn.reset();
             (void)runtime.publications.refresh_coalesced(runtime.pool);
         }
         return aeds_no_store(result);
@@ -2981,6 +2981,148 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
 }
 
 // =============================================================================
+// Scheduled Publishing Tick (Stage Missing Media Outside Protected Transaction)
+// =============================================================================
+void run_scheduled_publish_tick(ServerRuntimeContext& runtime) {
+    if (!runtime.lease.is_current()) return;
+    bool published_any = false;
+    {
+        auto conn = std::optional{runtime.pool.acquire(pg::DbClass::Background)};
+        auto has_work = conn->get().scalar(
+            "SELECT EXISTS (SELECT 1 FROM public.article_schedule WHERE due_at <= pg_catalog.clock_timestamp()) "
+            "    OR EXISTS (SELECT 1 FROM public.scoped_pow_consumed WHERE expires_at < pg_catalog.clock_timestamp())");
+        if (has_work && has_work->as_bool()) {
+            StagedPublicationMedia staged;
+            {
+                std::vector<PublicationMediaManifestEntry> sched_manifest;
+                auto mrows = conn->get().query(
+                    "WITH due AS ("
+                    "  SELECT s.article_id, s.revision "
+                    "  FROM public.article_schedule s "
+                    "  JOIN public.article a ON a.id = s.article_id "
+                    "  WHERE s.due_at <= pg_catalog.clock_timestamp() AND NOT a.deleted AND a.revision = s.revision "
+                    "  ORDER BY s.due_at ASC, s.article_id ASC LIMIT 5"
+                    ") "
+                    "SELECT m.id, m.content_hash, m.length "
+                    "FROM due d "
+                    "JOIN public.article_revision_media arm ON arm.article_id = d.article_id AND arm.revision = d.revision "
+                    "JOIN public.private_media m ON m.id = arm.asset_id "
+                    "WHERE m.phase = 1 "
+                    "ORDER BY d.article_id ASC, arm.asset_id ASC LIMIT 160");
+                sched_manifest.reserve(mrows.rows.size());
+                for (const auto& r : mrows.rows) {
+                    auto h = r[1].as_bytes();
+                    if (h.size() != 48) continue;
+                    PublicationMediaManifestEntry e{};
+                    e.asset_id = r[0].as_uuid();
+                    std::memcpy(e.content_hash.data(), h.data(), 48);
+                    e.expected_length = r[2].as_i32();
+                    sched_manifest.push_back(e);
+                }
+                const auto missing = find_missing_publication_media(runtime, sched_manifest);
+                if (!missing.empty()) {
+                    // Release pooled connection before bulk staging copy so unrelated DB work progresses.
+                    conn.reset();
+                    staged = stage_publication_media_files(runtime, missing);
+                    if (runtime.test_media_after_stage_before_commit_hook) {
+                        runtime.test_media_after_stage_before_commit_hook(0, 0);
+                    }
+                    if (!runtime.lease.is_current()) return;
+                    conn.emplace(runtime.pool.acquire(pg::DbClass::Background));
+                }
+            }
+
+            runtime.lease.run_protected_on(conn->get(), [&](pg::PgConnection& db) {
+                auto due_rows = db.query(
+                    "SELECT s.article_id, s.revision, s.actor_id, s.command_id, a.publication_count "
+                    "FROM public.article_schedule s "
+                    "JOIN public.article a ON a.id = s.article_id "
+                    "WHERE s.due_at <= pg_catalog.clock_timestamp() AND NOT a.deleted AND a.revision = s.revision "
+                    "ORDER BY s.due_at ASC, s.article_id ASC "
+                    "FOR UPDATE SKIP LOCKED LIMIT 5");
+                ScheduledTransparencyHead scheduled_head;
+                bool defer_proofs = false;
+                if (due_rows.rows.size() > 1 && runtime.capabilities.native_v2_signing_enabled) {
+                    const auto exists = db.scalar("SELECT EXISTS (SELECT 1 FROM public.publication_transparency_head WHERE singleton)");
+                    defer_proofs = exists && exists->as_bool();
+                }
+                for (const auto& r : due_rows.rows) {
+                    std::int32_t aid = r[0].as_i32();
+                    std::int64_t rev = r[1].as_i64();
+                    Uuid actor_id = r[2].as_uuid();
+                    Uuid cmd_id = r[3].as_uuid();
+                    std::int32_t next_pub_no = r[4].as_i32() + 1;
+
+                    // Defer any newly-due article whose missing blobs were not yet staged so bulk copies never enter the tx.
+                    if (!all_publication_media_ready_or_staged(runtime, db, aid, rev, &staged)) {
+                        continue;
+                    }
+
+                    std::array<pg::PgParam, 1> dp = {pg::PgParam::i32(aid)};
+                    auto prev_pub = db.scalar("SELECT publication_id FROM public.article_publication WHERE article_id = $1", dp);
+                    const std::int64_t pub_ts_ms = unix_ms_now();
+
+                    db.execute_args("UPDATE public.article SET published_revision = $1, publication_count = $2, "
+                        "updated_at = pg_catalog.clock_timestamp() WHERE id = $3",
+                        rev, next_pub_no, aid);
+                    auto pub_id_c = db.scalar_args("INSERT INTO public.article_publication (article_id, revision, publication_no, published_at) "
+                        "VALUES ($3, $1, $2, $4) "
+                        "ON CONFLICT (article_id) DO UPDATE SET "
+                        "publication_id = nextval(pg_get_serial_sequence('public.article_publication', 'publication_id')), "
+                        "revision = EXCLUDED.revision, publication_no = EXCLUDED.publication_no, "
+                        "published_at = EXCLUDED.published_at RETURNING publication_id",
+                        rev, next_pub_no, aid, pg::PgTimestamptz{pub_ts_ms});
+                    std::int64_t pub_id = pub_id_c ? pub_id_c->as_i64() : 1;
+
+                    auto ev_no = db.scalar("SELECT COALESCE(MAX(event_no), 0) + 1 FROM public.article_publication_history WHERE article_id = $1", dp)->as_i32(1);
+                    std::string hist_kind = prev_pub ? "replace" : "publish";
+                    db.execute_args("INSERT INTO public.article_publication_history "
+                        "(article_id, event_no, revision, publication_no, publication_id, supersedes_id, kind, reason, happened_at, actor_id, command_id) "
+                        "VALUES ($1, $2, $3, $4, $5, $6, $7, 'scheduled-publish', $8, $9, $10) ON CONFLICT DO NOTHING",
+                        aid,
+                        ev_no,
+                        rev,
+                        next_pub_no,
+                        pub_id,
+                        prev_pub ? pg::PgParam::i64(prev_pub->as_i64()) : pg::PgParam::null(pg::oid::Int8),
+                        hist_kind,
+                        pg::PgTimestamptz{pub_ts_ms},
+                        actor_id,
+                        cmd_id);
+                    if (runtime.capabilities.native_v2_signing_enabled) {
+                        db.execute_args("INSERT INTO public.article_revision_rights "
+                            "(article_id, revision, enabled, license_type, copyright_holder, copyright_year, rights_statement, "
+                            " attribution_template, copy_policy, max_excerpt_chars, allow_code_copy, show_public_badge, proof_binding_enabled) "
+                            "VALUES ($1, $2, true, 'AllRightsReserved', '', EXTRACT(YEAR FROM clock_timestamp())::int, '', '', 'excerpt', 300, true, true, true) "
+                            "ON CONFLICT (article_id, revision) DO NOTHING",
+                            aid, rev);
+                    }
+                    auto rgt_id_c = db.scalar_args("INSERT INTO public.article_publication_rights (article_id, publication_id, revision) "
+                        "SELECT $1, $2, $3 FROM public.article_revision_rights WHERE article_id = $1 AND revision = $3 "
+                        "ON CONFLICT DO NOTHING RETURNING id",
+                        aid, pub_id, rev);
+                    std::int64_t rights_snapshot_id = rgt_id_c ? rgt_id_c->as_i64() : 0;
+                    db.execute("INSERT INTO public.comment_public_write (article_id) VALUES ($1) ON CONFLICT DO NOTHING", dp);
+                    materialize_publication_media(runtime, db, aid, pub_id, rev, &staged);
+                    auto ob_id_c = db.scalar_args("INSERT INTO public.blog_outbox (article_id, revision, kind, processed_at) VALUES ($1, $2, 'publish', pg_catalog.clock_timestamp()) RETURNING id",
+                        aid, rev);
+                    std::int64_t outbox_id = ob_id_c ? ob_id_c->as_i64() : 0;
+                    record_publication_proof_v2(
+                        runtime, db, aid, pub_id, rev, next_pub_no, pub_ts_ms,
+                        hist_kind, rights_snapshot_id, outbox_id,
+                        defer_proofs ? &scheduled_head : nullptr);
+                    db.execute("DELETE FROM public.article_schedule WHERE article_id = $1", dp);
+                    published_any = true;
+                }
+                scheduled_head.finish(db);
+                db.execute("DELETE FROM public.scoped_pow_consumed WHERE expires_at < pg_catalog.clock_timestamp()");
+            });
+        }
+    }
+    if (published_any) runtime.publications.request_background_refresh();
+}
+
+// =============================================================================
 // BackgroundWorkers: Scheduled Publishing, Async Document Exports, Author Text
 // Rebuild, Media Orphan GC, 10s SiteTraffic Flush, 30s HotArticles Refresh,
 // 29-day Traffic Prune & Dedicated PG LISTEN fsus_v2_inbox Dispatcher
@@ -3008,95 +3150,7 @@ struct BackgroundWorkers::Impl {
 
             // 1. Every 2s: Scheduled publishing & stale PoW cleanup (skip protected write tx on idle ticks!)
             try {
-                bool published_any = false;
-                {
-                    auto conn = runtime.pool.acquire(pg::DbClass::Background);
-                    auto has_work = conn.get().scalar(
-                        "SELECT EXISTS (SELECT 1 FROM public.article_schedule WHERE due_at <= pg_catalog.clock_timestamp()) "
-                        "    OR EXISTS (SELECT 1 FROM public.scoped_pow_consumed WHERE expires_at < pg_catalog.clock_timestamp())");
-                    if (has_work && has_work->as_bool()) {
-                        runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-                        auto due_rows = db.query(
-                            "SELECT s.article_id, s.revision, s.actor_id, s.command_id, a.publication_count "
-                            "FROM public.article_schedule s "
-                            "JOIN public.article a ON a.id = s.article_id "
-                            "WHERE s.due_at <= pg_catalog.clock_timestamp() AND NOT a.deleted AND a.revision = s.revision "
-                            "FOR UPDATE SKIP LOCKED LIMIT 5");
-                        ScheduledTransparencyHead scheduled_head;
-                        bool defer_proofs = false;
-                        if (due_rows.rows.size() > 1 && runtime.capabilities.native_v2_signing_enabled) {
-                            const auto exists = db.scalar("SELECT EXISTS (SELECT 1 FROM public.publication_transparency_head WHERE singleton)");
-                            defer_proofs = exists && exists->as_bool();
-                        }
-                        for (const auto& r : due_rows.rows) {
-                            std::int32_t aid = r[0].as_i32();
-                            std::int64_t rev = r[1].as_i64();
-                            Uuid actor_id = r[2].as_uuid();
-                            Uuid cmd_id = r[3].as_uuid();
-                            std::int32_t next_pub_no = r[4].as_i32() + 1;
-
-                            std::array<pg::PgParam, 1> dp = {pg::PgParam::i32(aid)};
-                            auto prev_pub = db.scalar("SELECT publication_id FROM public.article_publication WHERE article_id = $1", dp);
-                            const std::int64_t pub_ts_ms = unix_ms_now();
-
-                            db.execute_args("UPDATE public.article SET published_revision = $1, publication_count = $2, "
-                                "updated_at = pg_catalog.clock_timestamp() WHERE id = $3",
-                                rev, next_pub_no, aid);
-                            auto pub_id_c = db.scalar_args("INSERT INTO public.article_publication (article_id, revision, publication_no, published_at) "
-                                "VALUES ($3, $1, $2, $4) "
-                                "ON CONFLICT (article_id) DO UPDATE SET "
-                                "publication_id = nextval(pg_get_serial_sequence('public.article_publication', 'publication_id')), "
-                                "revision = EXCLUDED.revision, publication_no = EXCLUDED.publication_no, "
-                                "published_at = EXCLUDED.published_at RETURNING publication_id",
-                                rev, next_pub_no, aid, pg::PgTimestamptz{pub_ts_ms});
-                            std::int64_t pub_id = pub_id_c ? pub_id_c->as_i64() : 1;
-
-                            auto ev_no = db.scalar("SELECT COALESCE(MAX(event_no), 0) + 1 FROM public.article_publication_history WHERE article_id = $1", dp)->as_i32(1);
-                            std::string hist_kind = prev_pub ? "replace" : "publish";
-                            db.execute_args("INSERT INTO public.article_publication_history "
-                                "(article_id, event_no, revision, publication_no, publication_id, supersedes_id, kind, reason, happened_at, actor_id, command_id) "
-                                "VALUES ($1, $2, $3, $4, $5, $6, $7, 'scheduled-publish', $8, $9, $10) ON CONFLICT DO NOTHING",
-                                aid,
-                                ev_no,
-                                rev,
-                                next_pub_no,
-                                pub_id,
-                                prev_pub ? pg::PgParam::i64(prev_pub->as_i64()) : pg::PgParam::null(pg::oid::Int8),
-                                hist_kind,
-                                pg::PgTimestamptz{pub_ts_ms},
-                                actor_id,
-                                cmd_id);
-                            if (runtime.capabilities.native_v2_signing_enabled) {
-                                db.execute_args("INSERT INTO public.article_revision_rights "
-                                    "(article_id, revision, enabled, license_type, copyright_holder, copyright_year, rights_statement, "
-                                    " attribution_template, copy_policy, max_excerpt_chars, allow_code_copy, show_public_badge, proof_binding_enabled) "
-                                    "VALUES ($1, $2, true, 'AllRightsReserved', '', EXTRACT(YEAR FROM clock_timestamp())::int, '', '', 'excerpt', 300, true, true, true) "
-                                    "ON CONFLICT (article_id, revision) DO NOTHING",
-                                    aid, rev);
-                            }
-                            auto rgt_id_c = db.scalar_args("INSERT INTO public.article_publication_rights (article_id, publication_id, revision) "
-                                "SELECT $1, $2, $3 FROM public.article_revision_rights WHERE article_id = $1 AND revision = $3 "
-                                "ON CONFLICT DO NOTHING RETURNING id",
-                                aid, pub_id, rev);
-                            std::int64_t rights_snapshot_id = rgt_id_c ? rgt_id_c->as_i64() : 0;
-                            db.execute("INSERT INTO public.comment_public_write (article_id) VALUES ($1) ON CONFLICT DO NOTHING", dp);
-                            materialize_publication_media(runtime, db, aid, pub_id, rev);
-                            auto ob_id_c = db.scalar_args("INSERT INTO public.blog_outbox (article_id, revision, kind, processed_at) VALUES ($1, $2, 'publish', pg_catalog.clock_timestamp()) RETURNING id",
-                                aid, rev);
-                            std::int64_t outbox_id = ob_id_c ? ob_id_c->as_i64() : 0;
-                            record_publication_proof_v2(
-                                runtime, db, aid, pub_id, rev, next_pub_no, pub_ts_ms,
-                                hist_kind, rights_snapshot_id, outbox_id,
-                                defer_proofs ? &scheduled_head : nullptr);
-                            db.execute("DELETE FROM public.article_schedule WHERE article_id = $1", dp);
-                            published_any = true;
-                        }
-                        scheduled_head.finish(db);
-                        db.execute("DELETE FROM public.scoped_pow_consumed WHERE expires_at < pg_catalog.clock_timestamp()");
-                    });
-                    }
-                }
-                if (published_any) runtime.publications.request_background_refresh();
+                run_scheduled_publish_tick(runtime);
             } catch (...) {}
 
             // 1b. Every 4s (2 ticks): AuthorTextRebuildWorker (dirty drafts + property text jobs)

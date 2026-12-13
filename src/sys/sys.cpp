@@ -934,6 +934,29 @@ void DirFd::rename_within(std::string_view from_rel, std::string_view to_rel) co
     }
 }
 
+bool DirFd::install_staged_immutable(
+    const DirFd& src_dir, std::string_view src_rel, std::string_view dst_rel) const {
+    validate_rel_name(src_rel);
+    validate_rel_name(dst_rel);
+    std::string s(src_rel), d(dst_rel);
+    if (::linkat(src_dir.fd_, s.c_str(), fd_, d.c_str(), 0) == 0) {
+        (void)src_dir.unlink_file(src_rel);
+        return true;
+    }
+    const int err = errno;
+    if (err == EEXIST) {
+        // Content-addressed target already exists (e.g. racing publisher); preserve target and clean staged file.
+        (void)src_dir.unlink_file(src_rel);
+        return false;
+    }
+    if (err == EPERM || err == EOPNOTSUPP || err == ENOTSUP) {
+        if (::renameat(src_dir.fd_, s.c_str(), fd_, d.c_str()) == 0) {
+            return true;
+        }
+    }
+    throw std::runtime_error(std::format("install_staged_immutable failed (errno={})", err));
+}
+
 bool DirFd::unlink_file(std::string_view rel_name) const {
     validate_rel_name(rel_name);
     std::string name(rel_name);

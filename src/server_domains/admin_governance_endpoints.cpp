@@ -417,12 +417,14 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
             throw BusinessError(Rejection::Invalid, "Invalid administrator article rollback intent.");
         }
         auto fp = crypto::Sha384::hash(wire::Aeds::encode_record(cmd));
-        auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
-        auto admin = runtime.require_admin(conn.get(), req, true);
+        auto conn = std::optional{runtime.pool.acquire(pg::DbClass::Mutation)};
+        auto admin = runtime.require_admin(conn->get(), req, true);
+        auto staged = prepare_article_revision_media_outside_tx(
+            runtime, conn, pg::DbClass::Mutation, cmd.article_id, cmd.source_revision, std::nullopt, true);
         wire::AdminArticleRollbackReceipt receipt{};
         bool need_proof = false;
 
-        runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
+        runtime.lease.run_protected_on(conn->get(), [&](pg::PgConnection& db) {
             auto ex = db.query_args("SELECT fingerprint, article_id, revision, source_revision, previous_publication_id, publication_id, "
                 "       publication_no, published_at, rights_snapshot_id, responsibility_snapshot_id "
                 "FROM public.admin_article_rollback WHERE principal_id = $1 AND command_id = $2",
@@ -510,7 +512,7 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
                 pg::PgTimestamptz{pub_ms},
                 admin.uuid,
                 cmd.idempotency_key);
-            materialize_publication_media(runtime, db, cmd.article_id, new_pub_id, next_rev);
+            materialize_publication_media(runtime, db, cmd.article_id, new_pub_id, next_rev, &staged);
 
             db.execute_args("INSERT INTO public.blog_outbox (article_id, revision, kind, processed_at) VALUES ($1, $2, 'publish', pg_catalog.clock_timestamp())",
                 cmd.article_id, next_rev);
@@ -520,7 +522,7 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
             };
         });
         if (need_proof) return http::Response::aeds_error(428, "MFA_PROOF_REQUIRED", {}, req.trace_id);
-        { auto rel = std::move(conn); }
+        conn.reset();
         (void)runtime.publications.refresh_coalesced(runtime.pool);
         return aeds_no_store(receipt, admin.permission_session);
     }, {RatePolicy::Command, true});
@@ -643,9 +645,23 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
             return wire::AdminArticleTrashPublicationPreview{art_id, cur_rev, src_rev, src_pub, std::move(title)};
         }, RatePolicy::Query, false, true);
 
-    add_admin_step_up_execute<AdminStepUpAction::RestoreDeletedPublication, wire::AdminArticleTrashPublicationIntent, 4096, true>(
-        router, runtime, wire::routes::AdminArticleTrashPublicationExecute,
-        [&runtime](pg::PgConnection& db, const AuthenticatedActor& admin, const wire::AdminArticleTrashPublicationIntent& cmd, const std::array<std::uint8_t, 48>& fp) {
+    router.add(Method::Post, wire::routes::AdminArticleTrashPublicationExecute, [&runtime](const http::Request& req) -> http::Response {
+        runtime.precheck_admin_request(req);
+        auto cmd = wire::Aeds::decode_record<wire::AdminArticleTrashPublicationIntent>(req.require_aeds_body(4096), 4096);
+        auto fp = crypto::Sha384::hash(wire::Aeds::encode_record(cmd));
+        auto conn = std::optional{runtime.pool.acquire(pg::DbClass::Mutation)};
+        auto admin = runtime.require_admin(conn->get(), req, true);
+        std::string perm_copy = admin.permission_session;
+        auto staged = prepare_article_revision_media_outside_tx(
+            runtime, conn, pg::DbClass::Mutation, cmd.article_id, cmd.source_revision, std::nullopt, false);
+        bool need_proof = false;
+        std::optional<wire::AdminArticleTrashPublicationReceipt> out;
+        runtime.lease.run_protected_on(conn->get(), [&](pg::PgConnection& db) {
+            if (!runtime.consume_admin_step_up_proof(db, admin, AdminStepUpAction::RestoreDeletedPublication,
+                                                     req.header(wire::headers::MfaProof), fp)) {
+                need_proof = true;
+                return;
+            }
             auto arows = db.query_args("SELECT revision, publication_count FROM public.article WHERE id = $1 AND deleted AND purged_at IS NULL FOR UPDATE", cmd.article_id);
             if (arows.empty() || arows[0][0].as_i64() != cmd.expected_revision) throw BusinessError(Rejection::Conflict, "Article revision changed.");
             auto srows = db.query_args("SELECT title, body FROM public.article_revision WHERE article_id = $1 AND revision = $2", cmd.article_id, cmd.source_revision);
@@ -678,11 +694,16 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
                 next_rev, cmd.source_publication_id, cmd.source_publication_id, new_pub_id, next_pub_no,
                 pg::PgTimestamptz{unix_ms_now()}, rights_id, resp_id, cmd.reason);
             append_admin_restored_publication_history(db, admin, cmd.article_id, new_pub_id, cmd.idempotency_key, cmd.reason);
-            materialize_publication_media(runtime, db, cmd.article_id, new_pub_id, next_rev);
-            return wire::AdminArticleTrashPublicationReceipt{
+            materialize_publication_media(runtime, db, cmd.article_id, new_pub_id, next_rev, &staged);
+            out.emplace(wire::AdminArticleTrashPublicationReceipt{
                 cmd.article_id, next_rev, cmd.source_revision, cmd.source_publication_id, new_pub_id
-            };
+            });
         });
+        if (need_proof) return http::Response::aeds_error(428, "MFA_PROOF_REQUIRED", {}, req.trace_id);
+        conn.reset();
+        (void)runtime.publications.refresh_coalesced(runtime.pool);
+        return aeds_no_store(*out, perm_copy);
+    }, {RatePolicy::Command, true});
 
     // =========================================================================
     // 4b. Admin Article Trash Permanent Deletion (5 routes: Availability, Preview, Begin, Complete, Execute)
@@ -946,11 +967,30 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
             return wire::AdminArticleArchivePreview{art_id, rev, pub_id, std::move(title), std::move(body)};
         }, RatePolicy::Query, false, true);
 
-    add_admin_step_up_execute<AdminStepUpAction::ArticleArchive, wire::AdminArticleArchiveIntent,
-                              wire::limits::MaxAdminArticleArchiveFrameBytes, true>(
-        router, runtime, wire::routes::AdminArticleArchiveExecute,
-        [&runtime](pg::PgConnection& db, const AuthenticatedActor& admin, const wire::AdminArticleArchiveIntent& cmd, const std::array<std::uint8_t, 48>& fp) {
-            if (cmd.target_status != 2 && cmd.target_status != 3) throw BusinessError(Rejection::Invalid, "Invalid archive destination.");
+    router.add(Method::Post, wire::routes::AdminArticleArchiveExecute, [&runtime](const http::Request& req) -> http::Response {
+        runtime.precheck_admin_request(req);
+        auto cmd = wire::Aeds::decode_record<wire::AdminArticleArchiveIntent>(
+            req.require_aeds_body(wire::limits::MaxAdminArticleArchiveFrameBytes),
+            wire::limits::MaxAdminArticleArchiveFrameBytes);
+        if (cmd.target_status != 2 && cmd.target_status != 3) throw BusinessError(Rejection::Invalid, "Invalid archive destination.");
+        auto fp = crypto::Sha384::hash(wire::Aeds::encode_record(cmd));
+        auto conn = std::optional{runtime.pool.acquire(pg::DbClass::Mutation)};
+        auto admin = runtime.require_admin(conn->get(), req, true);
+        std::string perm_copy = admin.permission_session;
+        StagedPublicationMedia staged;
+        if (cmd.target_status == 2) {
+            const std::int64_t media_src_rev = cmd.source_revision > 0 ? cmd.source_revision : cmd.expected_revision;
+            staged = prepare_article_revision_media_outside_tx(
+                runtime, conn, pg::DbClass::Mutation, cmd.article_id, media_src_rev, std::nullopt, true);
+        }
+        bool need_proof = false;
+        std::optional<wire::AdminArticleArchiveReceipt> out;
+        runtime.lease.run_protected_on(conn->get(), [&](pg::PgConnection& db) {
+            if (!runtime.consume_admin_step_up_proof(db, admin, AdminStepUpAction::ArticleArchive,
+                                                     req.header(wire::headers::MfaProof), fp)) {
+                need_proof = true;
+                return;
+            }
             auto arows = db.query_args("SELECT revision, publication_count, title, body FROM public.article WHERE id = $1 AND NOT deleted FOR UPDATE", cmd.article_id);
             if (arows.empty() || arows[0][0].as_i64() != cmd.expected_revision) throw BusinessError(Rejection::Conflict, "Article revision changed.");
             auto [cur_rev, pub_cnt, title, body] = arows[0].unpack<std::int64_t, std::int32_t, std::string, std::string>();
@@ -994,13 +1034,18 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
                 rights_id, resp_id, cmd.reason, cmd.target_status, to_published);
             if (to_published) {
                 append_admin_restored_publication_history(db, admin, cmd.article_id, new_rel_id, cmd.idempotency_key, cmd.reason);
-                materialize_publication_media(runtime, db, cmd.article_id, new_rel_id, next_rev);
+                materialize_publication_media(runtime, db, cmd.article_id, new_rel_id, next_rev, &staged);
             }
-            return wire::AdminArticleArchiveReceipt{
+            out.emplace(wire::AdminArticleArchiveReceipt{
                 cmd.article_id, next_rev, cmd.source_revision, cmd.expected_release_id, new_rel_id,
                 next_pub_no, now_ms, rights_id, resp_id, cmd.target_status
-            };
+            });
         });
+        if (need_proof) return http::Response::aeds_error(428, "MFA_PROOF_REQUIRED", {}, req.trace_id);
+        conn.reset();
+        (void)runtime.publications.refresh_coalesced(runtime.pool);
+        return aeds_no_store(*out, perm_copy);
+    }, {RatePolicy::Command, true});
 
     // =========================================================================
     // 6. Admin Taxonomy CRUD (12 routes)

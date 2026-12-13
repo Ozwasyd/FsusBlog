@@ -1030,6 +1030,9 @@ struct ServerRuntimeContext {
     mutable std::shared_ptr<SiteTrafficAggregator> traffic_agg = std::make_shared<SiteTrafficAggregator>();
     mutable std::shared_ptr<TrafficRegionMatcher> traffic_regions = std::make_shared<TrafficRegionMatcher>();
     mutable std::shared_ptr<AdminSessionDigestTracker> admin_session_digests = std::make_shared<AdminSessionDigestTracker>();
+    // Optional deterministic test hooks for staging-outside-transaction verification (unset in production).
+    std::function<void(const Uuid& asset_id, std::string_view content_hash_hex)> test_media_stage_copy_hook = {};
+    std::function<void(std::int32_t article_id, std::int64_t revision)> test_media_after_stage_before_commit_hook = {};
 
     [[nodiscard]] bool is_active_admin_request(const http::Request& req) const noexcept;
     void refresh_active_admin_sessions(pg::PgConnection& db) const;

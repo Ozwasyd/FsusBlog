@@ -1,6 +1,7 @@
 import std;
 import fsus.types;
 import fsus.sys;
+import fsus.crypto;
 import fsus.aeds;
 import fsus.contracts;
 import fsus.pg;
@@ -1498,11 +1499,576 @@ void test_pg_sitemap_page_boundary() {
     lease.stop();
 }
 
+void test_pg_publish_media_staging_outside_tx() {
+    const auto cfg = fsus::test::require_pg_config();
+    pg::PgConnection db(cfg);
+    fsus::test::SeedOptions opts{};
+    opts.num_admins = 1;
+    opts.num_users = 0;
+    opts.num_cats = 1;
+    opts.num_tags = 3;
+    opts.num_articles = 1;
+    const auto seeded = fsus::test::seed_dataset(db, opts);
+    require(!seeded.admin_ids.empty(), "Seeded admin exists for staging test");
+    (void)db.execute(
+        "SELECT setval(pg_get_serial_sequence('public.article', 'id'), "
+        "       COALESCE((SELECT MAX(id) FROM public.article), 1))");
+    (void)db.execute(
+        "SELECT setval(pg_get_serial_sequence('public.article_publication', 'publication_id'), "
+        "       COALESCE((SELECT MAX(publication_id) FROM public.article_publication), 1))");
+    const Uuid admin_id = seeded.admin_ids.front();
+
+    const std::string session_token = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const auto session_digest = crypto::hash_session_token_384(session_token);
+    require(session_digest.has_value(), "Test session token hashes cleanly");
+    (void)db.execute_args(
+        "INSERT INTO public.user_session (digest, user_id, generation, expires_at) "
+        "VALUES ($1, $2, 1, pg_catalog.clock_timestamp() + INTERVAL '1 hour')",
+        *session_digest, admin_id);
+
+    const auto scratch = std::filesystem::canonical(std::filesystem::temp_directory_path()) /
+        std::format("fsus-stage-media-{}-{}", sys::current_pid(), monotonic_ns());
+    struct RemoveScratch {
+        const std::filesystem::path& path;
+        ~RemoveScratch() { std::error_code ec; std::filesystem::remove_all(path, ec); }
+    } remove_scratch{scratch};
+    const auto pub_dir = scratch / "public";
+    const auto priv_dir = scratch / "private";
+    std::filesystem::create_directories(pub_dir);
+    std::filesystem::create_directories(priv_dir);
+    std::filesystem::permissions(priv_dir, std::filesystem::perms::owner_all);
+
+    pg::InstanceLease lease(cfg);
+    require(lease.start().ok, "InstanceLease::start schema verification");
+    auto caps = fsus::test::make_test_capabilities(fsus::test::pg_conn_string());
+    caps.admin_enabled = true;
+    caps.public_media_root = pub_dir.string();
+    caps.private_media_root = priv_dir.string();
+
+    pg::PgPool pool(cfg, 1);
+    pool.prewarm(1);
+    server::Publications pubs(caps, lease);
+    server::InboxStreamHub inbox;
+    server::ServerRuntimeContext runtime{
+        .capabilities = caps, .lease = lease, .pool = pool, .publications = pubs, .inbox_hub = inbox
+    };
+    (void)pubs.rebuild_from_db(pool, pg::DbClass::PublicRead);
+
+    http::Router router;
+    server::map_identity_authoring_community_admin_endpoints(router, runtime);
+    http::RequestPipelineConfig http_cfg;
+    http_cfg.admin_enabled = true;
+    http_cfg.public_origin_authority = caps.public_authority;
+    http_cfg.public_origin_scheme = caps.public_scheme;
+    http_cfg.lease_is_current = [&] { return lease.is_current(); };
+    http::HttpServer server_app(router, http_cfg);
+
+    auto make_blob = [](std::size_t size, std::uint8_t seed) {
+        std::vector<std::uint8_t> data(size);
+        std::uint64_t state = 0x9e3779b97f4a7c15ULL ^ seed;
+        for (std::size_t i = 0; i < size; ++i) {
+            state ^= state >> 12;
+            state ^= state << 25;
+            state ^= state >> 27;
+            data[i] = static_cast<std::uint8_t>((state * 2685821657736338717ULL) >> 56);
+        }
+        return data;
+    };
+
+    struct AssetFixture {
+        Uuid asset_id{};
+        std::array<std::uint8_t, 48> hash{};
+        std::string hex;
+        std::vector<std::uint8_t> bytes;
+    };
+
+    auto create_draft = [&](std::string_view title, std::string_view body) -> std::int32_t {
+        pg::PgTransaction tx(db);
+        const auto id_cell = db.scalar_args(
+            "INSERT INTO public.article (owner_id, revision, title, body, published_revision, publication_count, deleted) "
+            "VALUES ($1, 1, $2, $3, NULL, 0, false) RETURNING id",
+            admin_id, title, body);
+        require(id_cell.has_value(), "Inserted test draft article");
+        const std::int32_t art_id = id_cell->as_i32();
+        (void)db.execute_args(
+            "INSERT INTO public.article_revision (article_id, revision, title, body, happened_at) "
+            "VALUES ($1, 1, $2, $3, pg_catalog.clock_timestamp())",
+            art_id, title, body);
+        tx.commit();
+        return art_id;
+    };
+
+    auto attach_asset = [&](std::int32_t art_id, std::int64_t rev, const std::vector<std::uint8_t>& bytes,
+                            bool set_cover, std::string_view name = "fixture.png", bool write_disk = true) -> AssetFixture {
+        AssetFixture f{};
+        f.asset_id = crypto::make_uuid_v4();
+        f.bytes = bytes;
+        f.hash = crypto::Sha384::hash(bytes);
+        f.hex = to_lower_hex(f.hash);
+        const auto req_hash = crypto::Sha384::hash(f.asset_id.to_string());
+        (void)db.execute_args(
+            "INSERT INTO public.private_media "
+            "(id, owner_id, command_id, request_hash, content_hash, name, format, length, width, height, phase) "
+            "VALUES ($1, $2, $3, $4, $5, $6, 1, $7, 800, 800, 1)",
+            f.asset_id, admin_id, crypto::make_uuid_v4(), req_hash, f.hash, name,
+            static_cast<std::int32_t>(bytes.size()));
+        (void)db.execute_args(
+            "INSERT INTO public.article_revision_media (article_id, revision, asset_id) VALUES ($1, $2, $3)",
+            art_id, rev, f.asset_id);
+        if (set_cover) {
+            (void)db.execute_args(
+                "INSERT INTO public.article_revision_cover (article_id, revision, asset_id) VALUES ($1, $2, $3) "
+                "ON CONFLICT (article_id, revision) DO UPDATE SET asset_id = EXCLUDED.asset_id",
+                art_id, rev, f.asset_id);
+        }
+        if (write_disk) {
+            auto root = sys::DirFd::open_dir(caps.private_media_root, true, true);
+            root.atomic_write_file(f.asset_id.to_string(), bytes);
+        }
+        return f;
+    };
+
+    auto dispatch_publish = [&](http::HttpServer& srv, std::int32_t art_id, std::int64_t expected_rev,
+                                std::string_view title, std::string_view body) {
+        wire::ArticleCommand cmd{
+            .id = art_id,
+            .expected_revision = expected_rev,
+            .idempotency_key = crypto::make_uuid_v4(),
+            .title = std::string(title),
+            .body = std::string(body),
+        };
+        http::Request req;
+        req.method = http::Method::Post;
+        req.peer_is_loopback = true;
+        req.scheme = caps.public_scheme.value_or("http");
+        req.host = caps.public_authority.value_or("127.0.0.1:5080");
+        require(http::assign_request_target(wire::routes::Publish, req), "Valid publish route target");
+        req.headers.emplace_back("Host", req.host);
+        req.headers.emplace_back("Origin", caps.public_origin.value_or("http://127.0.0.1:5080"));
+        req.headers.emplace_back("Content-Type", "application/octet-stream");
+        req.headers.emplace_back("X-Fsus-Request", "1");
+        http::parse_cookies(std::format("{}={}", caps.session_cookie_name(), session_token), req.cookies);
+        req.body = wire::Aeds::encode_record(cmd);
+        return srv.dispatch_through_pipeline(req);
+    };
+
+    auto staging_file_count = [&]() -> std::size_t {
+        const auto sdir = pub_dir / ".staging";
+        if (!std::filesystem::exists(sdir)) return 0;
+        std::size_t n = 0;
+        for (const auto& _ : std::filesystem::directory_iterator(sdir)) {
+            (void)_;
+            ++n;
+        }
+        return n;
+    };
+
+    auto read_file_bytes = [](const std::filesystem::path& p) {
+        auto fd = sys::DirFd::open_dir(p.parent_path().string(), false, false)
+            .open_readonly_no_follow(p.filename().string());
+        return fd.read_all(32 * 1024 * 1024);
+    };
+
+    // -------------------------------------------------------------------------
+    // 1. Manual publish: pause during staging copy on a 1-slot pool and prove
+    //    unrelated DB work acquires the sole slot without waiting.
+    // -------------------------------------------------------------------------
+    {
+        const std::int32_t art1 = create_draft("Stage Manual 1", "Body 1");
+        const auto a1 = attach_asset(art1, 1, make_blob(1536 * 1024, 11), true, "manual-1.png");
+
+        std::mutex mu;
+        std::condition_variable cv;
+        bool hook_entered = false;
+        bool release_hook = false;
+        runtime.test_media_stage_copy_hook = [&](const Uuid& aid, std::string_view hex) {
+            require(aid == a1.asset_id && hex == a1.hex, "Staging hook observes the expected manual asset");
+            std::unique_lock lk(mu);
+            hook_entered = true;
+            cv.notify_all();
+            cv.wait(lk, [&] { return release_hook; });
+        };
+
+        http::Response pub_resp;
+        std::thread worker([&] {
+            pub_resp = dispatch_publish(server_app, art1, 1, "Stage Manual 1 Published", "Published body 1");
+        });
+        struct JoinGuard {
+            std::mutex& mu;
+            std::condition_variable& cv;
+            bool& release;
+            std::thread& t;
+            ~JoinGuard() {
+                {
+                    std::lock_guard lk(mu);
+                    release = true;
+                }
+                cv.notify_all();
+                if (t.joinable()) t.join();
+            }
+        } guard{mu, cv, release_hook, worker};
+        {
+            std::unique_lock lk(mu);
+            const bool entered = cv.wait_for(lk, std::chrono::seconds(5), [&] { return hook_entered; });
+            if (!entered) {
+                lk.unlock();
+                if (worker.joinable()) worker.join();
+                require(false, std::format("Manual publish did not enter staging hook (status={})", pub_resp.status));
+            }
+        }
+        // Sole pool slot must be completely free while bulk copy is paused!
+        {
+            auto probe = pool.acquire(pg::DbClass::PublicRead, std::chrono::milliseconds(1500));
+            const auto cnt = probe->scalar("SELECT count(*) FROM public.article");
+            require(cnt && cnt->as_i64() >= 2, "Unrelated DB query succeeds on 1-slot pool during manual media copy");
+        }
+        require(!std::filesystem::exists(pub_dir / a1.hex), "Uncommitted media must not be visible under public_media_root during staging");
+        require(staging_file_count() == 1, "Staging directory holds the in-flight temporary file");
+        {
+            std::lock_guard lk(mu);
+            release_hook = true;
+        }
+        cv.notify_all();
+        worker.join();
+        runtime.test_media_stage_copy_hook = {};
+
+        require(pub_resp.status == 200,
+                std::format("Manual publish succeeds after releasing staging copy hook (got status={})", pub_resp.status));
+        require(std::filesystem::exists(pub_dir / a1.hex) && read_file_bytes(pub_dir / a1.hex) == a1.bytes,
+                "Installed public media matches original bytes bit-for-bit");
+        require(staging_file_count() == 0, "Staging directory is clean after manual publish commit");
+        const auto mrow = db.query_args(
+            "SELECT pm.ordinal, encode(pm.content_hash, 'hex'), pm.length, encode(pc.content_hash, 'hex') "
+            "FROM public.article_publication_media pm "
+            "LEFT JOIN public.article_publication_cover pc ON pc.article_id = pm.article_id AND pc.publication_id = pm.publication_id "
+            "WHERE pm.article_id = $1", art1);
+        require(mrow.row_count() == 1 && mrow[0][0].as_i32() == 1 &&
+                mrow[0][1].as_str_view() == a1.hex && mrow[0][2].as_i32() == static_cast<std::int32_t>(a1.bytes.size()) &&
+                mrow[0][3].as_str_view() == a1.hex,
+                "Manual publish recorded exact media ledger and cover rows");
+        const auto snap = pubs.rebuild_from_db(pool, pg::DbClass::PublicRead);
+        require(snap->article_index_by_id.contains(art1) &&
+                snap->articles.at(snap->article_index_by_id.at(art1)).cover_url.ends_with(a1.hex),
+                "PublicSnapshot exposes the committed publication cover URL");
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. Scheduled publish: pause during staging copy on a 1-slot pool and prove
+    //    unrelated DB work acquires the sole slot without waiting.
+    // -------------------------------------------------------------------------
+    {
+        const std::int32_t art2 = create_draft("Stage Scheduled 2", "Scheduled body 2");
+        const auto a2 = attach_asset(art2, 1, make_blob(1536 * 1024, 22), true, "sched-2.png");
+        const Uuid sched_cmd = crypto::make_uuid_v4();
+        const auto sched_fp = crypto::Sha384::hash(sched_cmd.to_string());
+        (void)db.execute_args(
+            "INSERT INTO public.article_command (actor_id, command_id, fingerprint, article_id, revision, title, body, published) "
+            "VALUES ($1, $2, $3, $4, 1, 'Stage Scheduled 2', 'Scheduled body 2', false)",
+            admin_id, sched_cmd, sched_fp, art2);
+        (void)db.execute_args(
+            "INSERT INTO public.article_schedule_receipt (actor_id, command_id, due_at, published_revision) "
+            "VALUES ($1, $2, pg_catalog.clock_timestamp() - INTERVAL '1 second', 0)",
+            admin_id, sched_cmd);
+        (void)db.execute_args(
+            "INSERT INTO public.article_schedule (article_id, revision, actor_id, generation, command_id, due_at) "
+            "VALUES ($1, 1, $2, 1, $3, pg_catalog.clock_timestamp() - INTERVAL '1 second')",
+            art2, admin_id, sched_cmd);
+
+        std::mutex mu;
+        std::condition_variable cv;
+        bool hook_entered = false;
+        bool release_hook = false;
+        runtime.test_media_stage_copy_hook = [&](const Uuid& aid, std::string_view hex) {
+            require(aid == a2.asset_id && hex == a2.hex, "Scheduled staging hook observes expected asset");
+            std::unique_lock lk(mu);
+            hook_entered = true;
+            cv.notify_all();
+            cv.wait(lk, [&] { return release_hook; });
+        };
+
+        std::thread sched_worker([&] { server::run_scheduled_publish_tick(runtime); });
+        struct JoinGuard {
+            std::mutex& mu;
+            std::condition_variable& cv;
+            bool& release;
+            std::thread& t;
+            ~JoinGuard() {
+                {
+                    std::lock_guard lk(mu);
+                    release = true;
+                }
+                cv.notify_all();
+                if (t.joinable()) t.join();
+            }
+        } guard{mu, cv, release_hook, sched_worker};
+        {
+            std::unique_lock lk(mu);
+            require(cv.wait_for(lk, std::chrono::seconds(5), [&] { return hook_entered; }),
+                    "Scheduled publish entered media staging copy hook");
+        }
+        {
+            auto probe = pool.acquire(pg::DbClass::PublicRead, std::chrono::milliseconds(1500));
+            const auto cnt = probe->scalar("SELECT count(*) FROM public.article_schedule");
+            require(cnt && cnt->as_i64() == 1, "Unrelated DB query succeeds on 1-slot pool during scheduled media copy");
+        }
+        require(!std::filesystem::exists(pub_dir / a2.hex), "Scheduled media is not installed before commit");
+        {
+            std::lock_guard lk(mu);
+            release_hook = true;
+        }
+        cv.notify_all();
+        sched_worker.join();
+        runtime.test_media_stage_copy_hook = {};
+
+        const auto rem = db.scalar_args("SELECT count(*) FROM public.article_schedule WHERE article_id = $1", art2);
+        const auto mrow = db.query_args(
+            "SELECT encode(pm.content_hash, 'hex'), encode(pc.content_hash, 'hex') "
+            "FROM public.article_publication_media pm "
+            "JOIN public.article_publication_cover pc ON pc.article_id = pm.article_id AND pc.publication_id = pm.publication_id "
+            "WHERE pm.article_id = $1", art2);
+        require(rem && rem->as_i64() == 0 && mrow.row_count() == 1 &&
+                mrow[0][0].as_str_view() == a2.hex && mrow[0][1].as_str_view() == a2.hex &&
+                std::filesystem::exists(pub_dir / a2.hex) && read_file_bytes(pub_dir / a2.hex) == a2.bytes &&
+                staging_file_count() == 0,
+                "Scheduled publish committed exact media, cover, bytes, and cleaned staging");
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. Revision change between staging and commit -> 409, no exposure, clean staging
+    // -------------------------------------------------------------------------
+    {
+        const std::int32_t art3 = create_draft("Stage Rev Drift 3", "Body 3");
+        const auto a3 = attach_asset(art3, 1, make_blob(512 * 1024, 33), true, "rev-drift.png");
+        runtime.test_media_after_stage_before_commit_hook = [&](std::int32_t aid, std::int64_t rev) {
+            require(aid == art3 && rev == 1, "After-stage hook sees target draft");
+            (void)db.execute_args(
+                "INSERT INTO public.article_revision (article_id, revision, title, body, happened_at) "
+                "VALUES ($1, 2, 'Concurrent Edit', 'Concurrent Body', pg_catalog.clock_timestamp())", art3);
+            (void)db.execute_args("UPDATE public.article SET revision = 2 WHERE id = $1", art3);
+        };
+        const auto resp = dispatch_publish(server_app, art3, 1, "Stale Publish", "Stale Body");
+        runtime.test_media_after_stage_before_commit_hook = {};
+        const auto pub_cnt = db.scalar_args("SELECT count(*) FROM public.article_publication WHERE article_id = $1", art3);
+        require(resp.status == 409 && pub_cnt && pub_cnt->as_i64() == 0 &&
+                !std::filesystem::exists(pub_dir / a3.hex) && staging_file_count() == 0,
+                "Revision drift between staging and commit rejects with 409, installs nothing, and cleans staging");
+    }
+
+    // -------------------------------------------------------------------------
+    // 4. Asset removal between staging and commit -> never installed or linked
+    // -------------------------------------------------------------------------
+    {
+        const std::int32_t art4 = create_draft("Stage Asset Remove 4", "Body 4");
+        const auto a4 = attach_asset(art4, 1, make_blob(512 * 1024, 44), true, "removed.png");
+        runtime.test_media_after_stage_before_commit_hook = [&](std::int32_t, std::int64_t) {
+            (void)db.execute_args("UPDATE public.private_media SET phase = 2 WHERE id = $1", a4.asset_id);
+        };
+        const auto resp = dispatch_publish(server_app, art4, 1, "Publish Without Removed Asset", "Body 4");
+        runtime.test_media_after_stage_before_commit_hook = {};
+        const auto mcnt = db.scalar_args("SELECT count(*) FROM public.article_publication_media WHERE article_id = $1", art4);
+        const auto ccnt = db.scalar_args("SELECT count(*) FROM public.article_publication_cover WHERE article_id = $1", art4);
+        require(resp.status == 200 && mcnt && mcnt->as_i64() == 0 && ccnt && ccnt->as_i64() == 0 &&
+                !std::filesystem::exists(pub_dir / a4.hex) && staging_file_count() == 0,
+                "Asset deleted between staging and commit is never installed or referenced, and staging is cleaned");
+    }
+
+    // -------------------------------------------------------------------------
+    // 5. Lease loss between staging and commit -> 503 fail-closed, clean staging
+    // -------------------------------------------------------------------------
+    {
+        const std::int32_t art5 = create_draft("Stage Lease Loss 5", "Body 5");
+        const auto a5 = attach_asset(art5, 1, make_blob(512 * 1024, 55), true, "lease-loss.png");
+        runtime.test_media_after_stage_before_commit_hook = [&](std::int32_t, std::int64_t) {
+            lease.stop();
+        };
+        const auto resp = dispatch_publish(server_app, art5, 1, "Lease Lost Publish", "Body 5");
+        runtime.test_media_after_stage_before_commit_hook = {};
+        const auto pub_cnt = db.scalar_args("SELECT count(*) FROM public.article_publication WHERE article_id = $1", art5);
+        require(resp.status == 503 && pub_cnt && pub_cnt->as_i64() == 0 &&
+                !std::filesystem::exists(pub_dir / a5.hex) && staging_file_count() == 0,
+                "Lease loss between staging and commit fails closed with 503 and leaves no staged files");
+        require(lease.start().ok, "Re-acquire lease after lease-loss subtest");
+    }
+
+    // -------------------------------------------------------------------------
+    // 6. Disk failure (corrupt/truncated private file) during staging
+    // -------------------------------------------------------------------------
+    {
+        const std::int32_t art6 = create_draft("Stage Disk Fail 6", "Body 6");
+        const auto good_bytes = make_blob(256 * 1024, 66);
+        const auto a6 = attach_asset(art6, 1, good_bytes, true, "corrupt.png", false);
+        // Write a same-length corrupted file on disk (SHA-384 mismatch) to trigger staging verification failure.
+        auto bad_bytes = good_bytes;
+        bad_bytes[100] ^= 0xFFu;
+        sys::DirFd::open_dir(caps.private_media_root, true, true).atomic_write_file(a6.asset_id.to_string(), bad_bytes);
+        const auto resp = dispatch_publish(server_app, art6, 1, "Disk Fail Publish", "Body 6");
+        const auto pub_cnt = db.scalar_args("SELECT count(*) FROM public.article_publication WHERE article_id = $1", art6);
+        const auto mcnt = db.scalar_args("SELECT count(*) FROM public.article_publication_media WHERE article_id = $1", art6);
+        require(resp.status == 500 && pub_cnt && pub_cnt->as_i64() == 0 && mcnt && mcnt->as_i64() == 0 &&
+                !std::filesystem::exists(pub_dir / a6.hex) && staging_file_count() == 0,
+                "Corrupt private file fails cleanly during staging before commit with zero partial files left");
+    }
+
+    // -------------------------------------------------------------------------
+    // 7. DB rollback after installation (explicit non-undo protocol) + restart recovery
+    // -------------------------------------------------------------------------
+    {
+        const std::int32_t art7 = create_draft("Stage Rollback 7", "Body 7");
+        const auto a7 = attach_asset(art7, 1, make_blob(256 * 1024, 77), true, "rollback.png");
+        const std::array<server::PublicationMediaManifestEntry, 1> man{{
+            server::PublicationMediaManifestEntry{a7.asset_id, a7.hash, static_cast<std::int32_t>(a7.bytes.size())}
+        }};
+        auto staged7 = server::stage_publication_media_files(runtime, man);
+        bool rolled_back = false;
+        try {
+            lease.run_protected_on(db, [&](pg::PgConnection& tx_db) {
+                const auto pid = tx_db.scalar_args(
+                    "INSERT INTO public.article_publication (article_id, revision, publication_no, published_at) "
+                    "VALUES ($1, 1, 1, pg_catalog.clock_timestamp()) RETURNING publication_id", art7)->as_i64();
+                server::materialize_publication_media(runtime, tx_db, art7, pid, 1, &staged7);
+                throw std::runtime_error("forced rollback after install");
+            });
+        } catch (const std::runtime_error&) {
+            rolled_back = true;
+        }
+        const auto mcnt = db.scalar_args("SELECT count(*) FROM public.article_publication_media WHERE article_id = $1", art7);
+        const auto snap = pubs.rebuild_from_db(pool, pg::DbClass::PublicRead);
+        require(rolled_back && mcnt && mcnt->as_i64() == 0 &&
+                std::filesystem::exists(pub_dir / a7.hex) && read_file_bytes(pub_dir / a7.hex) == a7.bytes &&
+                !snap->article_index_by_id.contains(art7) && staging_file_count() == 0,
+                "DB rollback preserves content-addressed finalized blob while exposing zero unpublished snapshot refs");
+
+        // Plant an abandoned staging file from a crashed foreign instance and verify startup recovery sweeps only .staging/
+        auto sdir = sys::DirFd::open_dir((pub_dir / ".staging").string(), true, false);
+        sdir.atomic_write_file("stage-00000000000000000000000000000000-deadbeefcafebabe-0123456789abcdef.tmp",
+                               as_bytes(std::string_view("abandoned partial bytes")));
+        require(staging_file_count() == 1, "Abandoned staging file exists before startup recovery");
+        const std::size_t swept = server::recover_abandoned_publication_media_staging(runtime, true);
+        require(swept == 1 && staging_file_count() == 0 &&
+                std::filesystem::exists(pub_dir / a7.hex) && read_file_bytes(pub_dir / a7.hex) == a7.bytes,
+                "Startup recovery removes abandoned staging files without touching finalized public blobs");
+    }
+
+    // -------------------------------------------------------------------------
+    // 8. Two concurrent publishers racing on the exact same content_hash
+    // -------------------------------------------------------------------------
+    {
+        const std::int32_t artA = create_draft("Race Publisher A", "Body A");
+        const std::int32_t artB = create_draft("Race Publisher B", "Body B");
+        const auto shared_bytes = make_blob(1024 * 1024, 88);
+        const auto assetA = attach_asset(artA, 1, shared_bytes, true, "shared-a.png");
+        const auto assetB = attach_asset(artB, 1, shared_bytes, true, "shared-b.png");
+        require(assetA.hex == assetB.hex && !std::filesystem::exists(pub_dir / assetA.hex),
+                "Both racing drafts share an identical missing content hash");
+
+        pg::PgPool race_pool(cfg, 2);
+        race_pool.prewarm(2);
+        server::ServerRuntimeContext race_runtime{
+            .capabilities = caps, .lease = lease, .pool = race_pool, .publications = pubs, .inbox_hub = inbox
+        };
+        http::Router race_router;
+        server::map_identity_authoring_community_admin_endpoints(race_router, race_runtime);
+        http::HttpServer race_server(race_router, http_cfg);
+
+        std::mutex mu;
+        std::condition_variable cv;
+        int arrived = 0;
+        race_runtime.test_media_stage_copy_hook = [&](const Uuid&, std::string_view hex) {
+            require(hex == assetA.hex, "Both racing publishers stage the shared digest");
+            std::unique_lock lk(mu);
+            ++arrived;
+            cv.notify_all();
+            cv.wait(lk, [&] { return arrived >= 2; });
+        };
+
+        http::Response respA, respB;
+        std::thread tA([&] { respA = dispatch_publish(race_server, artA, 1, "Race A Published", "Body A"); });
+        std::thread tB([&] { respB = dispatch_publish(race_server, artB, 1, "Race B Published", "Body B"); });
+        tA.join();
+        tB.join();
+        race_runtime.test_media_stage_copy_hook = {};
+
+        const auto cntA = db.scalar_args("SELECT count(*) FROM public.article_publication_media WHERE article_id = $1", artA);
+        const auto cntB = db.scalar_args("SELECT count(*) FROM public.article_publication_media WHERE article_id = $1", artB);
+        require(respA.status == 200 && respB.status == 200 &&
+                cntA && cntA->as_i64() == 1 && cntB && cntB->as_i64() == 1 &&
+                std::filesystem::exists(pub_dir / assetA.hex) &&
+                read_file_bytes(pub_dir / assetA.hex) == shared_bytes &&
+                staging_file_count() == 0,
+                "Concurrent publishers racing on identical content_hash both succeed cleanly with verified blob");
+    }
+
+    // -------------------------------------------------------------------------
+    // 9. Separated connection occupancy vs total publish latency telemetry
+    //    (text-only, first publish with 2x2.5 MiB new blobs, republish existing)
+    // -------------------------------------------------------------------------
+    {
+        auto measure_mode = [&](std::string_view label, int mode) {
+            pg::PgPool mpool(cfg, 2);
+            mpool.prewarm(2);
+            server::ServerRuntimeContext mruntime{
+                .capabilities = caps, .lease = lease, .pool = mpool, .publications = pubs, .inbox_hub = inbox
+            };
+            http::Router mrouter;
+            server::map_identity_authoring_community_admin_endpoints(mrouter, mruntime);
+            http::HttpServer msrv(mrouter, http_cfg);
+
+            std::vector<double> wall_us;
+            constexpr int kIters = 5;
+            wall_us.reserve(kIters);
+            std::int32_t repub_art = 0;
+            std::int64_t repub_rev = 1;
+            if (mode == 2) {
+                repub_art = create_draft("Repub Bench", "Initial body");
+                (void)attach_asset(repub_art, 1, make_blob(2500 * 1024, 191), true, "repub-1.png");
+                (void)attach_asset(repub_art, 1, make_blob(2500 * 1024, 192), false, "repub-2.png");
+                require(dispatch_publish(msrv, repub_art, 1, "Repub Warm", "Warm").status == 200, "Warmup republish");
+                repub_rev = 2;
+            }
+            for (int i = 0; i < kIters; ++i) {
+                std::int32_t art = repub_art;
+                std::int64_t rev = repub_rev;
+                if (mode == 0) {
+                    art = create_draft("Text Bench", "Body text only");
+                    rev = 1;
+                } else if (mode == 1) {
+                    art = create_draft("Media Bench", "Body with 2x2.5MiB new images");
+                    rev = 1;
+                    (void)attach_asset(art, 1, make_blob(2500 * 1024, static_cast<std::uint8_t>(100 + i * 2)), true, "new-a.png");
+                    (void)attach_asset(art, 1, make_blob(2500 * 1024, static_cast<std::uint8_t>(101 + i * 2)), false, "new-b.png");
+                }
+                const auto t0 = std::chrono::steady_clock::now();
+                const auto r = dispatch_publish(msrv, art, rev, std::format("Title {}", i), std::format("Body {}", i));
+                const auto dt_us = std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
+                require(r.status == 200, "Measured publish succeeds");
+                wall_us.push_back(dt_us);
+                if (mode == 2) ++repub_rev;
+            }
+            const auto stats = fsus::test::summarize_latencies(wall_us, 1.0, kIters);
+            const auto lease_p99_us = mpool.p99_lease_us(pg::DbClass::Mutation);
+            const auto wait_p99_us = mpool.p99_slot_wait_us(pg::DbClass::Mutation);
+            require(lease_p99_us > 0 && wait_p99_us == 0, "Measured publish records clean Mutation lease with zero slot wait");
+            if (sys::getenv_opt("FSUS_PRINT_STAGING_METRICS").has_value()) {
+                std::println("[staging-metrics] {:22s} wall_p50={:.2f}ms wall_p99={:.2f}ms conn_lease_p99={:.2f}ms slot_wait_p99={:.2f}ms",
+                             label, stats.p50_us / 1000.0, stats.p99_us / 1000.0,
+                             static_cast<double>(lease_p99_us) / 1000.0,
+                             static_cast<double>(wait_p99_us) / 1000.0);
+            }
+        };
+        measure_mode("text-only", 0);
+        measure_mode("first-publish-2x2.5MiB", 1);
+        measure_mode("republish-existing", 2);
+    }
+
+    lease.stop();
+}
+
 void test_pg_snapshot_read_10k_soak() {
     run_snapshot_incremental_read_suite(10'000, true, true);
 }
 
 const fsus::test::Registrar reg_pub_media{"pg", "public_media_projection", fsus::test::Tier::Fast, test_pg_public_media_projection};
+const fsus::test::Registrar reg_pub_stage{"pg", "publish_media_staging_outside_tx", fsus::test::Tier::Fast, test_pg_publish_media_staging_outside_tx};
 const fsus::test::Registrar reg_comment_roots_timeout{"pg", "comment_roots_pipeline_timeout", fsus::test::Tier::Full, test_pg_comment_roots_pipeline_timeout};
 const fsus::test::Registrar reg_hot_ref{"pg", "hot_articles_refresh_parity", fsus::test::Tier::Fast, test_pg_hot_articles_refresh_parity};
 const fsus::test::Registrar reg_cold_fmt{"pg", "cold_artifact_format_parity", fsus::test::Tier::Fast, test_pg_cold_artifact_format_parity};

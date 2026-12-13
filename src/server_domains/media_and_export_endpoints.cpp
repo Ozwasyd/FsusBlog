@@ -22,20 +22,37 @@ namespace {
     return to_lower_hex(u.bytes);
 }
 
-// Reads private media file supporting both V2 naming ({uuid_no_hyphens}.media) and V3 canonical ({uuid_hyphenated})
-[[nodiscard]] std::optional<std::vector<std::uint8_t>> read_private_media_bytes(
-    const ServerRuntimeContext& runtime, const Uuid& asset_id, std::size_t max_bytes = image::MaxImageBytes) {
+// Opens private media file supporting both V2 naming ({uuid_no_hyphens}.media) and V3 canonical ({uuid_hyphenated})
+[[nodiscard]] std::optional<sys::FileFd> open_private_media_readonly(
+    const ServerRuntimeContext& runtime, const Uuid& asset_id, std::size_t* out_size = nullptr) {
     auto root = sys::DirFd::try_open_dir(runtime.capabilities.private_media_root, false);
     if (!root) return std::nullopt;
     std::string n1 = uuid_no_hyphens(asset_id) + ".media";
-    if (auto f = root->try_open_readonly_no_follow(n1)) {
-        try { return f->read_all(max_bytes); } catch (...) { return std::nullopt; }
+    if (auto f = root->try_open_readonly_no_follow(n1, out_size)) {
+        return f;
     }
     std::string n2 = asset_id.to_string();
-    if (auto f = root->try_open_readonly_no_follow(n2)) {
-        try { return f->read_all(max_bytes); } catch (...) { return std::nullopt; }
+    if (auto f = root->try_open_readonly_no_follow(n2, out_size)) {
+        return f;
     }
     return std::nullopt;
+}
+
+[[nodiscard]] bool private_media_exists_on_disk(const ServerRuntimeContext& runtime, const Uuid& asset_id) {
+    auto root = sys::DirFd::try_open_dir(runtime.capabilities.private_media_root, false);
+    if (!root) return false;
+    const auto st1 = root->stat_no_follow(uuid_no_hyphens(asset_id) + ".media");
+    if (st1.exists && st1.is_regular && !st1.is_symlink) return true;
+    const auto st2 = root->stat_no_follow(asset_id.to_string());
+    return st2.exists && st2.is_regular && !st2.is_symlink;
+}
+
+// Reads private media file supporting both V2 naming ({uuid_no_hyphens}.media) and V3 canonical ({uuid_hyphenated})
+[[nodiscard]] std::optional<std::vector<std::uint8_t>> read_private_media_bytes(
+    const ServerRuntimeContext& runtime, const Uuid& asset_id, std::size_t max_bytes = image::MaxImageBytes) {
+    auto f = open_private_media_readonly(runtime, asset_id);
+    if (!f) return std::nullopt;
+    try { return f->read_all(max_bytes); } catch (...) { return std::nullopt; }
 }
 
 void write_private_media_bytes(const ServerRuntimeContext& runtime, const Uuid& asset_id, std::span<const std::uint8_t> bytes) {
@@ -489,14 +506,326 @@ void write_document_export_task(
 } // namespace
 
 // =============================================================================
-// Public Media Materialization on Publish + Orphan GC + Async DocumentExportWorker
+// Public Media Staging (Outside Protected Tx) + Materialization + Orphan GC + Async DocumentExportWorker
 // =============================================================================
+namespace {
+
+constexpr std::string_view kPublicMediaStagingDir = ".staging";
+constexpr std::string_view kStagingFilePrefix = "stage-";
+constexpr std::size_t kStagingCopyChunkBytes = 64 * 1024;
+constexpr std::int64_t kStagingGcAgeSeconds = 300; // 5 minutes for same-instance stray temp files
+
+[[nodiscard]] std::string instance_staging_tag(const ServerRuntimeContext& runtime) {
+    return uuid_no_hyphens(runtime.instance_id);
+}
+
+} // namespace
+
+void StagedPublicationMedia::cleanup_remaining() noexcept {
+    if (entries_.empty() || public_media_root.empty()) {
+        entries_.clear();
+        return;
+    }
+    try {
+        if (auto pub_root = sys::DirFd::try_open_dir(public_media_root, false)) {
+            auto st = pub_root->stat_no_follow(kPublicMediaStagingDir);
+            if (st.exists && st.is_directory && !st.is_symlink) {
+                auto staging_dir = pub_root->open_subdir_no_follow(kPublicMediaStagingDir, false);
+                for (const auto& entry : entries_) {
+                    if (!entry.installed && !entry.staged_name.empty()) {
+                        try { (void)staging_dir.unlink_file(entry.staged_name); } catch (...) {}
+                    }
+                }
+            }
+        }
+    } catch (...) {}
+    entries_.clear();
+}
+
+std::vector<PublicationMediaManifestEntry> find_missing_publication_media(
+    const ServerRuntimeContext& runtime,
+    std::span<const PublicationMediaManifestEntry> manifest) {
+    std::vector<PublicationMediaManifestEntry> missing;
+    if (manifest.empty() || runtime.capabilities.public_media_root.empty()) return missing;
+
+    auto pub_root = sys::DirFd::try_open_dir(runtime.capabilities.public_media_root, false);
+    std::unordered_set<std::string> seen_hex;
+    seen_hex.reserve(manifest.size());
+    for (const auto& item : manifest) {
+        if (item.expected_length <= 0 ||
+            static_cast<std::size_t>(item.expected_length) > image::MaxImageBytes) {
+            continue;
+        }
+        std::string hex = to_lower_hex(item.content_hash);
+        if (!seen_hex.insert(hex).second) continue;
+        if (pub_root) {
+            const auto st = pub_root->stat_no_follow(hex);
+            if (st.exists && st.is_regular && !st.is_symlink &&
+                st.size == static_cast<std::size_t>(item.expected_length)) {
+                continue;
+            }
+        }
+        missing.push_back(item);
+    }
+    return missing;
+}
+
+StagedPublicationMedia stage_publication_media_files(
+    const ServerRuntimeContext& runtime,
+    std::span<const PublicationMediaManifestEntry> missing) {
+    StagedPublicationMedia staged;
+    if (missing.empty() || runtime.capabilities.public_media_root.empty()) return staged;
+
+    staged.public_media_root = runtime.capabilities.public_media_root;
+    auto pub_root = sys::DirFd::open_dir(runtime.capabilities.public_media_root, true, false);
+    auto staging_dir = pub_root.open_subdir_no_follow(kPublicMediaStagingDir, true);
+
+    const std::string inst_tag = instance_staging_tag(runtime);
+    std::vector<std::uint8_t> chunk_buf(kStagingCopyChunkBytes);
+    std::unordered_set<std::string> staged_hex;
+    staged_hex.reserve(missing.size());
+
+    for (const auto& item : missing) {
+        if (item.expected_length <= 0 ||
+            static_cast<std::size_t>(item.expected_length) > image::MaxImageBytes) {
+            continue;
+        }
+        std::string hex = to_lower_hex(item.content_hash);
+        if (!staged_hex.insert(hex).second) continue;
+
+        // Re-check whether a concurrent publisher already installed this immutable blob.
+        const auto existing_st = pub_root.stat_no_follow(hex);
+        if (existing_st.exists && existing_st.is_regular && !existing_st.is_symlink &&
+            existing_st.size == static_cast<std::size_t>(item.expected_length)) {
+            continue;
+        }
+
+        std::size_t src_size = 0;
+        auto src = open_private_media_readonly(runtime, item.asset_id, &src_size);
+        if (!src) continue;
+        if (src_size != static_cast<std::size_t>(item.expected_length)) {
+            throw std::runtime_error("Private media file length mismatch during publication staging.");
+        }
+
+        std::array<std::uint8_t, 8> rnd{};
+        crypto::fill_random(rnd);
+        std::string tmp_name = std::format(
+            "{}{}-{}-{}.tmp", kStagingFilePrefix, inst_tag, to_lower_hex(rnd), std::string_view(hex).substr(0, 16));
+
+        bool created_file = false;
+        try {
+            {
+                auto dst = staging_dir.create_exclusive_0600(tmp_name);
+                created_file = true;
+                crypto::Sha384 hasher;
+                std::size_t copied = 0;
+                bool hook_fired = false;
+                while (copied < src_size) {
+                    const std::size_t want = std::min(chunk_buf.size(), src_size - copied);
+                    const std::size_t got = src->pread_exact(std::span<std::uint8_t>(chunk_buf.data(), want), copied);
+                    if (got == 0) break;
+                    hasher.update(std::span<const std::uint8_t>(chunk_buf.data(), got));
+                    dst.write_all(std::span<const std::uint8_t>(chunk_buf.data(), got));
+                    copied += got;
+                    if (!hook_fired && runtime.test_media_stage_copy_hook) {
+                        hook_fired = true;
+                        runtime.test_media_stage_copy_hook(item.asset_id, hex);
+                    }
+                }
+                if (copied != src_size) {
+                    throw std::runtime_error("Truncated private media read during publication staging.");
+                }
+                const auto actual_hash = hasher.finalize();
+                if (!crypto::fixed_time_equals(actual_hash, item.content_hash)) {
+                    throw std::runtime_error("Private media SHA-384 mismatch during publication staging.");
+                }
+                dst.fsync_data();
+            }
+            staged.entries_.push_back(StagedPublicationMedia::Entry{
+                .asset_id = item.asset_id,
+                .content_hash = item.content_hash,
+                .hex = std::move(hex),
+                .expected_length = item.expected_length,
+                .staged_name = std::move(tmp_name),
+                .installed = false,
+            });
+        } catch (...) {
+            if (created_file) {
+                try { (void)staging_dir.unlink_file(tmp_name); } catch (...) {}
+            }
+            throw;
+        }
+    }
+    return staged;
+}
+
+StagedPublicationMedia prepare_article_revision_media_outside_tx(
+    ServerRuntimeContext& runtime,
+    std::optional<pg::PgPool::Lease>& conn,
+    pg::DbClass db_class,
+    std::int32_t article_id,
+    std::int64_t revision,
+    std::optional<Uuid> required_owner,
+    bool require_not_deleted,
+    std::span<const Uuid> extra_assets) {
+    if (!conn || article_id <= 0 || revision <= 0 || runtime.capabilities.public_media_root.empty()) {
+        return {};
+    }
+
+    std::vector<PublicationMediaManifestEntry> manifest;
+    auto append_rows = [&manifest](const pg::PgResult& rows) {
+        manifest.reserve(manifest.size() + rows.rows.size());
+        for (const auto& r : rows.rows) {
+            auto h = r[1].as_bytes();
+            if (h.size() != 48) continue;
+            PublicationMediaManifestEntry e{};
+            e.asset_id = r[0].as_uuid();
+            std::memcpy(e.content_hash.data(), h.data(), 48);
+            e.expected_length = r[2].as_i32();
+            manifest.push_back(e);
+        }
+    };
+
+    if (required_owner.has_value()) {
+        const std::string_view sql = require_not_deleted
+            ? "SELECT m.id, m.content_hash, m.length "
+              "FROM public.article a "
+              "JOIN public.article_revision_media arm ON arm.article_id = a.id AND arm.revision = $3 "
+              "JOIN public.private_media m ON m.id = arm.asset_id "
+              "WHERE a.id = $1 AND a.owner_id = $2 AND a.revision = $3 AND NOT a.deleted AND m.phase = 1 "
+              "ORDER BY arm.asset_id ASC LIMIT 32"
+            : "SELECT m.id, m.content_hash, m.length "
+              "FROM public.article a "
+              "JOIN public.article_revision_media arm ON arm.article_id = a.id AND arm.revision = $3 "
+              "JOIN public.private_media m ON m.id = arm.asset_id "
+              "WHERE a.id = $1 AND a.owner_id = $2 AND m.phase = 1 "
+              "ORDER BY arm.asset_id ASC LIMIT 32";
+        append_rows(conn->get().query_args(sql, article_id, *required_owner, revision));
+    } else {
+        const std::string_view sql = require_not_deleted
+            ? "SELECT m.id, m.content_hash, m.length "
+              "FROM public.article a "
+              "JOIN public.article_revision_media arm ON arm.article_id = a.id AND arm.revision = $2 "
+              "JOIN public.private_media m ON m.id = arm.asset_id "
+              "WHERE a.id = $1 AND NOT a.deleted AND m.phase = 1 "
+              "ORDER BY arm.asset_id ASC LIMIT 32"
+            : "SELECT m.id, m.content_hash, m.length "
+              "FROM public.article a "
+              "JOIN public.article_revision_media arm ON arm.article_id = a.id AND arm.revision = $2 "
+              "JOIN public.private_media m ON m.id = arm.asset_id "
+              "WHERE a.id = $1 AND m.phase = 1 "
+              "ORDER BY arm.asset_id ASC LIMIT 32";
+        append_rows(conn->get().query_args(sql, article_id, revision));
+    }
+
+    if (!extra_assets.empty() && required_owner.has_value()) {
+        std::vector<Uuid> extras(extra_assets.begin(), extra_assets.end());
+        append_rows(conn->get().query_args(
+            "SELECT id, content_hash, length FROM public.private_media "
+            "WHERE id = ANY($1::uuid[]) AND owner_id = $2 AND phase = 1 "
+            "ORDER BY id ASC LIMIT 32",
+            extras, *required_owner));
+    }
+
+    const auto missing = find_missing_publication_media(runtime, manifest);
+    if (missing.empty()) {
+        // Text-only or all public blobs already materialized: keep existing connection without drop/reacquire.
+        return {};
+    }
+
+    // Release the pooled DB connection completely before performing bounded bulk file I/O.
+    conn.reset();
+    auto staged = stage_publication_media_files(runtime, missing);
+    if (runtime.test_media_after_stage_before_commit_hook) {
+        runtime.test_media_after_stage_before_commit_hook(article_id, revision);
+    }
+    if (!runtime.lease.is_current()) {
+        throw PublicUnavailableError();
+    }
+    conn.emplace(runtime.pool.acquire(db_class));
+    return staged;
+}
+
+bool all_publication_media_ready_or_staged(
+    const ServerRuntimeContext& runtime,
+    pg::PgConnection& db,
+    std::int32_t article_id,
+    std::int64_t revision,
+    const StagedPublicationMedia* staged) {
+    std::array<pg::PgParam, 2> rp = {pg::PgParam::i32(article_id), pg::PgParam::i64(revision)};
+    auto mrows = db.query(
+        "SELECT m.id, m.content_hash, m.length "
+        "FROM public.article_revision_media arm "
+        "JOIN public.private_media m ON m.id = arm.asset_id "
+        "WHERE arm.article_id = $1 AND arm.revision = $2 AND m.phase = 1 "
+        "ORDER BY arm.asset_id ASC LIMIT 32", rp);
+    if (mrows.empty()) return true;
+
+    auto pub_root = sys::DirFd::try_open_dir(runtime.capabilities.public_media_root, false);
+    for (const auto& r : mrows.rows) {
+        const Uuid aid = r[0].as_uuid();
+        const auto hash_bytes = r[1].as_bytes();
+        const std::int32_t expected_len = r[2].as_i32();
+        if (hash_bytes.size() != 48 || expected_len <= 0) continue;
+        const std::string hex = to_lower_hex(hash_bytes);
+        if (pub_root) {
+            const auto st = pub_root->stat_no_follow(hex);
+            if (st.exists && st.is_regular && !st.is_symlink &&
+                st.size == static_cast<std::size_t>(expected_len)) {
+                continue;
+            }
+        }
+        bool found_staged = false;
+        if (staged) {
+            for (const auto& entry : staged->entries_) {
+                if (entry.hex == hex && entry.expected_length == expected_len && !entry.staged_name.empty()) {
+                    found_staged = true;
+                    break;
+                }
+            }
+        }
+        if (found_staged) continue;
+        if (private_media_exists_on_disk(runtime, aid)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+std::size_t recover_abandoned_publication_media_staging(
+    const ServerRuntimeContext& runtime,
+    bool startup_sweep) {
+    if (runtime.capabilities.public_media_root.empty()) return 0;
+    std::size_t removed = 0;
+    try {
+        auto pub_root = sys::DirFd::try_open_dir(runtime.capabilities.public_media_root, false);
+        if (!pub_root) return 0;
+        const auto st_dir = pub_root->stat_no_follow(kPublicMediaStagingDir);
+        if (!st_dir.exists || !st_dir.is_directory || st_dir.is_symlink) return 0;
+        auto staging_dir = pub_root->open_subdir_no_follow(kPublicMediaStagingDir, false);
+        const std::string my_prefix = std::string(kStagingFilePrefix) + instance_staging_tag(runtime) + "-";
+        const std::int64_t cutoff_ms = unix_ms_now() - kStagingGcAgeSeconds * 1000LL;
+        for (const auto& name : staging_dir.list_entries()) {
+            if (!name.starts_with(kStagingFilePrefix) || !name.ends_with(".tmp")) continue;
+            const auto st = staging_dir.stat_no_follow(name);
+            if (!st.exists || st.is_symlink || !st.is_regular) continue;
+            const bool foreign_instance = !name.starts_with(my_prefix);
+            const bool expired = (st.mtime_unix_ms > 0 && st.mtime_unix_ms < cutoff_ms);
+            if (startup_sweep || foreign_instance || expired) {
+                if (staging_dir.unlink_file(name)) ++removed;
+            }
+        }
+    } catch (...) {}
+    return removed;
+}
+
 void materialize_publication_media(
     ServerRuntimeContext& runtime,
     pg::PgConnection& db,
     std::int32_t article_id,
     std::int64_t publication_id,
-    std::int64_t revision) {
+    std::int64_t revision,
+    StagedPublicationMedia* staged) {
     std::array<pg::PgParam, 2> rp = {pg::PgParam::i32(article_id), pg::PgParam::i64(revision)};
     auto mrows = db.query(
         "SELECT m.id, m.content_hash, m.format, m.length, m.width, m.height "
@@ -507,6 +836,8 @@ void materialize_publication_media(
     if (mrows.empty()) return;
 
     auto pub_root = sys::DirFd::open_dir(runtime.capabilities.public_media_root, true, false);
+    std::optional<sys::DirFd> staging_dir;
+    bool installed_any = false;
     constexpr std::string_view kInsertPubMediaSql =
         "INSERT INTO public.article_publication_media "
         "(article_id, publication_id, revision, ordinal, asset_id, content_hash, format, length, width, height) "
@@ -516,15 +847,54 @@ void materialize_publication_media(
     pipe.reserve(mrows.rows.size() + 1);
     std::int32_t ord = 1;
     for (const auto& r : mrows.rows) {
-        Uuid aid = r[0].as_uuid();
-        auto hash_bytes = r[1].as_bytes();
-        std::string hex = to_lower_hex(hash_bytes);
-        // Check content-addressed public media file first to avoid re-reading multi-MB private blobs on republish!
-        bool ready = pub_root.stat_no_follow(hex).exists;
+        const Uuid aid = r[0].as_uuid();
+        const auto hash_bytes = r[1].as_bytes();
+        const std::int32_t expected_len = r[3].as_i32();
+        if (hash_bytes.size() != 48 || expected_len <= 0) continue;
+        const std::string hex = to_lower_hex(hash_bytes);
+        // Check content-addressed public media file first (O(1) fstatat, 0 disk copies on republish!).
+        const auto pub_st = pub_root.stat_no_follow(hex);
+        bool ready = pub_st.exists && pub_st.is_regular && !pub_st.is_symlink &&
+                     pub_st.size == static_cast<std::size_t>(expected_len);
         if (!ready) {
-            if (auto raw = read_private_media_bytes(runtime, aid)) {
-                pub_root.atomic_write_file(hex, *raw);
-                ready = true;
+            if (staged != nullptr) {
+                StagedPublicationMedia::Entry* matched = nullptr;
+                for (auto& entry : staged->entries_) {
+                    if (entry.hex == hex && entry.expected_length == expected_len && !entry.staged_name.empty()) {
+                        matched = &entry;
+                        break;
+                    }
+                }
+                if (matched != nullptr) {
+                    if (!staging_dir) {
+                        staging_dir.emplace(pub_root.open_subdir_no_follow(kPublicMediaStagingDir, false));
+                    }
+                    if (!matched->installed) {
+                        const auto st_tmp = staging_dir->stat_no_follow(matched->staged_name);
+                        if (!st_tmp.exists || !st_tmp.is_regular || st_tmp.is_symlink ||
+                            st_tmp.size != static_cast<std::size_t>(expected_len)) {
+                            throw std::runtime_error("Staged publication media file missing or size mismatch before install.");
+                        }
+                        if (pub_root.install_staged_immutable(*staging_dir, matched->staged_name, hex)) {
+                            installed_any = true;
+                        }
+                        matched->installed = true;
+                    }
+                    const auto verify_st = pub_root.stat_no_follow(hex);
+                    if (!verify_st.exists || !verify_st.is_regular || verify_st.is_symlink ||
+                        verify_st.size != static_cast<std::size_t>(expected_len)) {
+                        throw std::runtime_error("Installed public media file failed post-install verification.");
+                    }
+                    ready = true;
+                } else if (private_media_exists_on_disk(runtime, aid)) {
+                    throw BusinessError(Rejection::Conflict, "Article media changed during publication staging.");
+                }
+            } else if (auto raw = read_private_media_bytes(runtime, aid)) {
+                if (raw->size() == static_cast<std::size_t>(expected_len) &&
+                    crypto::fixed_time_equals(crypto::Sha384::hash(*raw), hash_bytes)) {
+                    pub_root.atomic_write_file(hex, *raw);
+                    ready = true;
+                }
             }
         }
         if (ready) {
@@ -536,12 +906,16 @@ void materialize_publication_media(
                 pg::PgParam::uuid(aid),
                 pg::PgParam::bytea(hash_bytes),
                 pg::PgParam::i16(static_cast<std::int16_t>(r[2].as_i16())),
-                pg::PgParam::i32(r[3].as_i32()),
+                pg::PgParam::i32(expected_len),
                 pg::PgParam::i32(r[4].as_i32()),
                 pg::PgParam::i32(r[5].as_i32()),
             });
             pipe.push_back({kInsertPubMediaSql, p, {}, true});
         }
+    }
+    // Persist public_media_root directory metadata once before writing publication media ledger rows.
+    if (installed_any) {
+        pub_root.fsync_dir();
     }
     // A retry can find the matching ledger row even when this call adds no media rows.
     const std::array cover_params{pg::PgParam::i32(article_id), pg::PgParam::i64(publication_id), pg::PgParam::i64(revision)};
@@ -557,6 +931,7 @@ void materialize_publication_media(
 }
 
 void run_media_orphan_gc_tick(ServerRuntimeContext& runtime) {
+    (void)recover_abandoned_publication_media_staging(runtime, false);
     try {
         auto conn = runtime.pool.acquire(pg::DbClass::Background);
         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
@@ -1197,11 +1572,13 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
         r.finish();
 
         auto fp = crypto::Sha384::hash(raw);
-        auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
-        auto admin = runtime.require_admin(conn.get(), req, false);
+        auto conn = std::optional{runtime.pool.acquire(pg::DbClass::Mutation)};
+        auto admin = runtime.require_admin(conn->get(), req, false);
+        auto staged = prepare_article_revision_media_outside_tx(
+            runtime, conn, pg::DbClass::Mutation, article_id, expected_rev, admin.uuid, true, assets);
         wire::Draft draft{};
 
-        runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
+        runtime.lease.run_protected_on(conn->get(), [&](pg::PgConnection& db) {
             auto ex = db.query_args("SELECT fingerprint, article_id, revision, title, body, published "
                 "FROM public.article_command WHERE actor_id = $1 AND command_id = $2",
                 admin.uuid, req_id);
@@ -1265,10 +1642,10 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
                 "SELECT $1, $2, $3 FROM public.article_revision_rights WHERE article_id = $1 AND revision = $3 "
                 "ON CONFLICT DO NOTHING",
                 article_id, pub_id, next_rev);
-            materialize_publication_media(runtime, db, article_id, pub_id, next_rev);
+            materialize_publication_media(runtime, db, article_id, pub_id, next_rev, &staged);
             draft = wire::Draft{article_id, next_rev, arows[0][1].as_str(), arows[0][2].as_str(), true};
         });
-        { auto release = std::move(conn); }
+        conn.reset();
         (void)runtime.publications.refresh_coalesced(runtime.pool);
         return aeds_no_store(draft);
     }, {RatePolicy::Command, true});

@@ -64,6 +64,8 @@ Every authoritative state mutation executes through `lease.run_protected(...)` o
 
 A signed publication from a saved revision holds a share lock on the source revision until commit. The proof query returns the new revision's summary and taxonomy only when its title and body match the source byte for byte. The signer uses the validated source text with that metadata for the canonical digest. A failed comparison aborts the transaction.
 
+Missing immutable public media blobs are streamed, SHA-384 verified, and `fsync`'d into `FSUSBLOG_PUBLIC_MEDIA_ROOT/.staging/` outside both `PgPool` and `run_protected`. Inside the protected transaction, `materialize_publication_media()` performs only O(1) `stat_no_follow` checks, atomic `linkat` (or `renameat` fallback) from `.staging/`, and at most one `fsync_dir()` before inserting `article_publication_media` and `article_publication_cover`; database rollback intentionally leaves finalized content-addressed `<hex96>` files intact so concurrent publishers and uncertain commits never lose referenced bytes.
+
 ## 5. Interaction with Blue/Green Deployments & Read Endpoints
 
 - **Readiness Probes**: `/health/ready` (`204`/`503`) and `/readyz` (`200`/`503`) reflect `lease.is_current() && publications.current() != nullptr`. `/healthz` (`200 "ok"`) reports process liveness only.
