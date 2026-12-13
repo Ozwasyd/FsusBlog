@@ -369,19 +369,24 @@ void record_publication_proof_v2(
     constexpr std::string_view revision_sql =
         "SELECT r.title, r.body, COALESCE(r.author_summary, ''), COALESCE(c.category_id, 0), "
         "ARRAY(SELECT t.tag_id FROM public.article_revision_tag t "
-        "WHERE t.article_id = r.article_id AND t.revision = r.revision ORDER BY t.tag_id) "
+        "WHERE t.article_id = r.article_id AND t.revision = r.revision ORDER BY t.tag_id), "
+        "b.baked_sha384 "
         "FROM public.article_revision r LEFT JOIN public.article_revision_category c "
         "ON c.article_id = r.article_id AND c.revision = r.revision "
+        "LEFT JOIN public.article_revision_backdrop b "
+        "ON b.article_id = r.article_id AND b.revision = r.revision "
         "WHERE r.article_id = $1 AND r.revision = $2";
     // A deterministic C collation compares the stored text byte for byte even
     // when the surrounding database uses a nondeterministic collation.
     constexpr std::string_view saved_revision_sql =
         "SELECT COALESCE(r.author_summary, ''), COALESCE(c.category_id, 0), "
         "       ARRAY(SELECT t.tag_id FROM public.article_revision_tag t "
-        "       WHERE t.article_id = r.article_id AND t.revision = r.revision ORDER BY t.tag_id) "
+        "       WHERE t.article_id = r.article_id AND t.revision = r.revision ORDER BY t.tag_id), "
+        "       b.baked_sha384 "
         "FROM public.article_revision r "
         "JOIN public.article_revision src ON src.article_id = r.article_id AND src.revision = $3 "
         "LEFT JOIN public.article_revision_category c ON c.article_id = r.article_id AND c.revision = r.revision "
+        "LEFT JOIN public.article_revision_backdrop b ON b.article_id = r.article_id AND b.revision = r.revision "
         "WHERE r.article_id = $1 AND r.revision = $2 "
         "AND r.title COLLATE pg_catalog.\"C\" = src.title AND r.body COLLATE pg_catalog.\"C\" = src.body";
     // Direct publish inserted title/body into (article_id, revision) in this same locked tx:
@@ -389,9 +394,11 @@ void record_publication_proof_v2(
     constexpr std::string_view metadata_only_sql =
         "SELECT COALESCE(r.author_summary, ''), COALESCE(c.category_id, 0), "
         "       ARRAY(SELECT t.tag_id FROM public.article_revision_tag t "
-        "       WHERE t.article_id = r.article_id AND t.revision = r.revision ORDER BY t.tag_id) "
+        "       WHERE t.article_id = r.article_id AND t.revision = r.revision ORDER BY t.tag_id), "
+        "       b.baked_sha384 "
         "FROM public.article_revision r "
         "LEFT JOIN public.article_revision_category c ON c.article_id = r.article_id AND c.revision = r.revision "
+        "LEFT JOIN public.article_revision_backdrop b ON b.article_id = r.article_id AND b.revision = r.revision "
         "WHERE r.article_id = $1 AND r.revision = $2";
 
     using P = pg::PgParam;
@@ -406,6 +413,7 @@ void record_publication_proof_v2(
     };
     const auto revision_params = std::span{rp}.first(verify_prev ? 3 : 2);
     std::array<std::uint8_t, 48> content_sha{};
+    std::optional<std::array<std::uint8_t, 48>> backdrop_sha;
     bool found = false;
     std::int64_t next_seq = 1;
     std::array<std::uint8_t, 48> prev_sha{};
@@ -414,9 +422,28 @@ void record_publication_proof_v2(
         const std::size_t metadata = locked_source ? 0 : 2;
         const auto title = locked_source ? locked_source->title : row.as_str_view(0);
         const auto body = locked_source ? locked_source->body : row.as_str_view(1);
-        content_sha = contracts::compute_article_canonical_sha384(
+        std::span<const std::uint8_t> bd_span{};
+        if (row.size() > metadata + 3 && !row.is_null(metadata + 3)) {
+            std::array<std::uint8_t, 48> bd{};
+            if (row.is_binary(metadata + 3)) {
+                auto bv = row.as_bytes_view(metadata + 3);
+                if (bv.size() == 48) {
+                    std::memcpy(bd.data(), bv.data(), 48);
+                    backdrop_sha = bd;
+                    bd_span = *backdrop_sha;
+                }
+            } else {
+                auto bv = row.as_bytes(metadata + 3);
+                if (bv.size() == 48) {
+                    std::memcpy(bd.data(), bv.data(), 48);
+                    backdrop_sha = bd;
+                    bd_span = *backdrop_sha;
+                }
+            }
+        }
+        content_sha = contracts::compute_article_canonical_sha384_v4(
             article_id, revision, published_at_ms, title, body,
-            row.as_str_view(metadata), row.as_i32(metadata + 1), row.as_i32_array(metadata + 2));
+            row.as_str_view(metadata), row.as_i32(metadata + 1), row.as_i32_array(metadata + 2), bd_span);
         found = true;
     };
 
@@ -434,24 +461,26 @@ void record_publication_proof_v2(
         return;
     }
     auto policy_sha = crypto::Sha384::hash(std::format("rights:{}:{}", rights_snapshot_id, publication_id));
+    const std::string backdrop_hex = backdrop_sha ? to_lower_hex(*backdrop_sha) : std::string{};
 
     std::string receipt_payload = std::format(
-        "fsusblog:publication-proof:v3|{}|{}|{}|{}|{}|{}|{}",
+        "fsusblog:publication-proof:v4|{}|{}|{}|{}|{}|{}|{}|{}",
         origin, article_id, publication_id, revision, publication_no,
-        to_lower_hex(content_sha), to_lower_hex(policy_sha));
-    auto sig = signer->sign_ml_dsa_65(as_bytes(receipt_payload), as_bytes("fsusblog:publication-proof:v3"), false);
+        to_lower_hex(content_sha), to_lower_hex(policy_sha), backdrop_hex);
+    auto sig = signer->sign_ml_dsa_65(as_bytes(receipt_payload), as_bytes("fsusblog:publication-proof:v4"), false);
     auto receipt_sha = crypto::Sha384::hash(receipt_payload);
 
     constexpr std::string_view kInsertCanonical =
         "INSERT INTO public.article_publication_canonical "
-        "(publication_id, article_id, revision, publication_no, published_at, transition, rights_snapshot_id, outbox_id, outbox_kind, canonical_version, content_sha384, policy_sha384) "
-        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'publish', $9, $10, $11) ON CONFLICT DO NOTHING";
+        "(publication_id, article_id, revision, publication_no, published_at, transition, rights_snapshot_id, outbox_id, outbox_kind, canonical_version, content_sha384, policy_sha384, backdrop_sha384) "
+        "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'publish', $9, $10, $11, $12) ON CONFLICT DO NOTHING";
 
     if (deferred_head) {
         db.execute_args(kInsertCanonical,
             publication_id, article_id, revision, publication_no,
             pg::PgTimestamptz{published_at_ms}, transition, rights_snapshot_id, outbox_id,
-            3, content_sha, policy_sha);
+            4, content_sha, policy_sha,
+            backdrop_sha ? P::bytea_view(*backdrop_sha) : P::null(pg::oid::Bytea));
         deferred_head->receipts.push_back(ScheduledTransparencyHead::Receipt{
             publication_id, published_at_ms, spki_sha, receipt_sha, sig, std::move(origin), std::move(key_id),
         });
@@ -479,10 +508,11 @@ void record_publication_proof_v2(
     auto head_sig = signer->sign_ml_dsa_65(as_bytes(head_msg), as_bytes("fsusblog:transparency-head:v3"), false);
 
     // A single ordered pipeline sync: canonical -> proof -> digest entry -> singleton head (+ optional fused COMMIT!).
-    const std::array<P, 11> canonical_p = {
+    const std::array<P, 12> canonical_p = {
         P::i64(publication_id), P::i32(article_id), P::i64(revision), P::i32(publication_no),
         P::timestamptz_ms(published_at_ms), P::text_view(transition), P::i64(rights_snapshot_id),
-        P::i64(outbox_id), P::i32(3), P::bytea_view(content_sha), P::bytea_view(policy_sha),
+        P::i64(outbox_id), P::i32(4), P::bytea_view(content_sha), P::bytea_view(policy_sha),
+        backdrop_sha ? P::bytea_view(*backdrop_sha) : P::null(pg::oid::Bytea),
     };
     const std::array proof = {
         P::i64(publication_id), P::text_view(origin), P::text_view(key_id), P::bytea_view(spki_sha),
@@ -572,7 +602,7 @@ void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeC
         auto rows = conn.get().query_args("SELECT r.id, r.revision, rr.enabled, rr.license_type, rr.copyright_holder, rr.copyright_year, "
             "       rr.rights_statement, rr.attribution_template, rr.copy_policy, rr.max_excerpt_chars, "
             "       rr.allow_code_copy, rr.show_public_badge, rr.proof_binding_enabled, "
-            "       c.content_sha384, c.policy_sha384, pf.signature "
+            "       c.content_sha384, c.policy_sha384, pf.signature, c.canonical_version, c.backdrop_sha384 "
             "FROM public.article_publication_rights r "
             "JOIN public.article_revision_rights rr ON rr.article_id = r.article_id AND rr.revision = r.revision "
             "LEFT JOIN public.article_publication_canonical c ON c.publication_id = r.publication_id "
@@ -600,6 +630,8 @@ void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeC
         if (!r[13].is_null) o.emplace_back("contentSha384", to_lower_hex(r[13].as_bytes()));
         if (!r[14].is_null) o.emplace_back("policySha384", to_lower_hex(r[14].as_bytes()));
         if (!r[15].is_null) o.emplace_back("signatureHex", to_lower_hex(r[15].as_bytes()));
+        if (!r[16].is_null) o.emplace_back("canonicalVersion", static_cast<std::int64_t>(r[16].as_i32()));
+        if (!r[17].is_null) o.emplace_back("backdropSha384", to_lower_hex(r[17].as_bytes()));
         return json_ok(json::Value(std::move(o)), "public, max-age=300");
     }, {RatePolicy::Query});
 
@@ -610,7 +642,7 @@ void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeC
         auto conn = runtime.pool.acquire(pg::DbClass::PublicRead);
         auto rows = conn.get().query_args("SELECT c.revision, c.publication_no, c.published_at, c.content_sha384, "
             "       c.policy_sha384, pf.key_id, pf.signature, "
-            "       t.seq, t.prev_sha384, t.entry_sha384 "
+            "       t.seq, t.prev_sha384, t.entry_sha384, c.canonical_version, c.backdrop_sha384 "
             "FROM public.article_publication_canonical c "
             "JOIN public.article_publication_proof pf ON pf.publication_id = c.publication_id "
             "LEFT JOIN public.article_publication_transparency t ON t.publication_id = c.publication_id "
@@ -624,8 +656,10 @@ void map_proofs_appearance_plugin_endpoints(http::Router& router, ServerRuntimeC
         o.emplace_back("revision", r[0].as_i64());
         o.emplace_back("publicationNo", static_cast<std::int64_t>(r[1].as_i32()));
         o.emplace_back("publishedAtUtc", format_iso8601_utc(r[2].as_unix_ms()));
+        o.emplace_back("canonicalVersion", static_cast<std::int64_t>(r[10].as_i32()));
         o.emplace_back("contentSha384", to_lower_hex(r[3].as_bytes()));
         o.emplace_back("policySha384", to_lower_hex(r[4].as_bytes()));
+        if (!r[11].is_null) o.emplace_back("backdropSha384", to_lower_hex(r[11].as_bytes()));
         o.emplace_back("keyId", r[5].as_str());
         o.emplace_back("signatureHex", to_lower_hex(r[6].as_bytes()));
         if (!r[7].is_null) {

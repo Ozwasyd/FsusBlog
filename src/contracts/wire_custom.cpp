@@ -26,6 +26,15 @@ inline void write_slice(std::uint8_t* slot, std::uint8_t* blob_base, std::string
     }
 }
 
+inline void write_bytes_slice(std::uint8_t* slot, std::uint8_t* blob_base, std::span<const std::uint8_t> data, std::int32_t& offset) {
+    write_i32_le(slot, offset);
+    write_i32_le(slot + 4, static_cast<std::int32_t>(data.size()));
+    if (!data.empty()) {
+        std::memcpy(blob_base + offset, data.data(), data.size());
+        offset += static_cast<std::int32_t>(data.size());
+    }
+}
+
 inline void write_coordinates(std::uint8_t* dst, const PublishedArticleRecord& a) noexcept {
     write_i64_le(dst + 0, a.revision);
     write_i32_le(dst + 8, a.revision_no > 0 ? a.revision_no : static_cast<std::int32_t>(a.revision));
@@ -187,9 +196,12 @@ std::vector<std::uint8_t> encode_article_detail_frame(
     check_proto(body.size() <= limits::BodyBytes && is_valid_utf8(body),
                 "Public article body exceeds its byte limit");
     check_utf8_no_nul(a.cover_url, 512, "Invalid article cover path");
+    if (!a.backdrop_pack.empty()) {
+        (void)validate_backdrop_pack(a.backdrop_pack);
+    }
 
     const std::size_t record_off = layouts::ArticleDetailHeaderSize;
-    const std::size_t tag_off = record_off + layouts::ArticleDetailV5RecordSize;
+    const std::size_t tag_off = record_off + layouts::ArticleDetailV6RecordSize;
     const std::size_t rights_off = tag_off + a.tags.size() * layouts::ArticleTagRecordSize;
     const std::size_t blob_off = rights_off + layouts::ArticleRightsRecordSize;
 
@@ -204,17 +216,17 @@ std::vector<std::uint8_t> encode_article_detail_frame(
     for (const auto& t : a.tags) tax_blob_len += t.name.size();
 
     const std::size_t blob_len = title.size() + body.size() + summary.size() +
-                                 a.cover_url.size() + tax_blob_len + rights_blob_len;
+                                 a.cover_url.size() + tax_blob_len + a.backdrop_pack.size() + rights_blob_len;
     const std::size_t total_payload = blob_off + blob_len;
     check_proto(total_payload <= limits::MaxPayloadBytes, "Public article detail payload exceeds byte limit");
 
     // Single-buffer in-place AEDS framing
     std::vector<std::uint8_t> frame(Aeds::HeaderSize + total_payload, 0);
     std::uint8_t* pay = frame.data() + Aeds::HeaderSize;
-    write_u32_le(pay + 0, layouts::ArticleDetailV5Magic);
-    write_u32_le(pay + 4, layouts::ArticleDetailV5Version);
+    write_u32_le(pay + 0, layouts::ArticleDetailV6Magic);
+    write_u32_le(pay + 4, layouts::ArticleDetailV6Version);
     write_i32_le(pay + 12, static_cast<std::int32_t>(record_off));
-    write_i32_le(pay + 16, static_cast<std::int32_t>(layouts::ArticleDetailV5RecordSize));
+    write_i32_le(pay + 16, static_cast<std::int32_t>(layouts::ArticleDetailV6RecordSize));
     write_i32_le(pay + 20, static_cast<std::int32_t>(tag_off));
     write_i32_le(pay + 24, static_cast<std::int32_t>(a.tags.size()));
     write_i32_le(pay + 28, static_cast<std::int32_t>(rights_off));
@@ -242,6 +254,7 @@ std::vector<std::uint8_t> encode_article_detail_frame(
     write_slice(rec + layouts::ArticleDetailCoverOffset, blob_base, a.cover_url, offset);
     write_slice(rec + layouts::ArticleDetailCategoryOffset, blob_base,
                 a.category_id > 0 ? std::string_view(a.category_name) : std::string_view{}, offset);
+    write_bytes_slice(rec + layouts::ArticleDetailBackdropOffset, blob_base, a.backdrop_pack, offset);
 
     for (std::size_t i = 0; i < a.tags.size(); ++i) {
         std::uint8_t* trec = pay + tag_off + i * layouts::ArticleTagRecordSize;
@@ -1418,6 +1431,308 @@ std::array<std::uint8_t, 48> compute_article_canonical_sha384(
     update_len_str(summary);
     update_len_str(body_markdown);
     return sha.finalize();
+}
+
+std::array<std::uint8_t, 48> compute_article_canonical_sha384_v4(
+    std::int32_t article_id,
+    std::int64_t revision,
+    std::int64_t published_at_ms,
+    std::string_view title,
+    std::string_view summary,
+    std::string_view body_markdown,
+    std::int32_t category_id,
+    std::span<const std::int32_t> sorted_tag_ids,
+    std::span<const std::uint8_t> backdrop_sha384) {
+    check_proto(backdrop_sha384.empty() || backdrop_sha384.size() == 48,
+                "Canonical v4 backdrop digest must be empty or 48 bytes");
+    crypto::Sha384 sha;
+    static constexpr std::string_view kDomain = "fsusblog-article-canonical-v5-sha384";
+    sha.update(kDomain);
+
+    std::uint8_t nums[28];
+    write_i32_le(nums + 0, article_id);
+    write_i64_le(nums + 4, revision);
+    write_i64_le(nums + 12, published_at_ms);
+    write_i32_le(nums + 20, category_id);
+    write_i32_le(nums + 24, static_cast<std::int32_t>(sorted_tag_ids.size()));
+    sha.update(nums);
+
+    for (std::int32_t tid : sorted_tag_ids) {
+        std::uint8_t tb[4];
+        write_i32_le(tb, tid);
+        sha.update(tb);
+    }
+
+    auto update_len_str = [&](std::string_view s) {
+        std::uint8_t lb[4];
+        write_u32_le(lb, static_cast<std::uint32_t>(s.size()));
+        sha.update(lb);
+        sha.update(s);
+    };
+    update_len_str(title);
+    update_len_str(summary);
+    update_len_str(body_markdown);
+
+    std::uint8_t blen[4];
+    write_u32_le(blen, static_cast<std::uint32_t>(backdrop_sha384.size()));
+    sha.update(blen);
+    if (!backdrop_sha384.empty()) {
+        sha.update(backdrop_sha384);
+    }
+    return sha.finalize();
+}
+
+namespace {
+
+inline void append_tenths(std::string& out, std::int32_t tenths) {
+    if (tenths < 0) {
+        out.push_back('-');
+        tenths = -tenths;
+    }
+    const std::int32_t whole = tenths / 10;
+    const std::int32_t frac = tenths % 10;
+    char buf[16];
+    auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), whole);
+    (void)ec;
+    out.append(buf, static_cast<std::size_t>(ptr - buf));
+    if (frac != 0) {
+        out.push_back('.');
+        out.push_back(static_cast<char>('0' + frac));
+    }
+}
+
+inline void append_permille(std::string& out, std::uint32_t permille) {
+    if (permille >= 1000u) {
+        out.push_back('1');
+        return;
+    }
+    if (permille == 0u) {
+        out.push_back('0');
+        return;
+    }
+    out.append("0.", 2);
+    char d[3] = {
+        static_cast<char>('0' + (permille / 100u)),
+        static_cast<char>('0' + ((permille / 10u) % 10u)),
+        static_cast<char>('0' + (permille % 10u)),
+    };
+    std::size_t len = 3;
+    while (len > 1 && d[len - 1] == '0') --len;
+    out.append(d, len);
+}
+
+inline std::int32_t decode_qx_tenths(std::uint16_t qx) noexcept {
+    return static_cast<std::int32_t>((static_cast<std::uint64_t>(qx) * 19200ull + 32767ull) / 65535ull) - 1600;
+}
+
+inline std::int32_t decode_qy_tenths(std::uint16_t qy) noexcept {
+    return static_cast<std::int32_t>((static_cast<std::uint64_t>(qy) * 12000ull + 32767ull) / 65535ull) - 1000;
+}
+
+inline std::uint32_t byte_to_permille(std::uint8_t v) noexcept {
+    return (static_cast<std::uint32_t>(v) * 1000u + 127u) / 255u;
+}
+
+inline void append_u16_dec(std::string& out, std::uint16_t v) {
+    char buf[8];
+    auto [ptr, ec] = std::to_chars(buf, buf + sizeof(buf), v);
+    (void)ec;
+    out.append(buf, static_cast<std::size_t>(ptr - buf));
+}
+
+} // namespace
+
+BackdropPackMeta validate_backdrop_pack(std::span<const std::uint8_t> pack) {
+    using namespace wire;
+    check_proto(pack.size() >= layouts::ArticleBackdropPackHeaderSize &&
+                pack.size() <= limits::ArticleBackdropPackBytes,
+                "Backdrop pack size out of range");
+    const std::uint8_t* p = pack.data();
+    const std::uint32_t magic = read_u32_le(p + 0);
+    const std::uint8_t version = p[4];
+    const std::uint8_t tone = p[5];
+    const std::uint8_t intensity = p[6];
+    const std::uint8_t flags = p[7];
+    const std::uint16_t mobile_vx = read_u16_le(p + 8);
+    const std::uint16_t mobile_vy = read_u16_le(p + 10);
+    const std::uint16_t mobile_vw = read_u16_le(p + 12);
+    const std::uint16_t mobile_vh = read_u16_le(p + 14);
+    const std::uint16_t path_count = read_u16_le(p + 16);
+
+    check_proto(magic == layouts::ArticleBackdropPackMagic, "Invalid backdrop pack magic");
+    check_proto(version == layouts::ArticleBackdropPackVersion, "Unsupported backdrop pack version");
+    check_proto(tone <= 1u, "Invalid backdrop tone");
+    check_proto(intensity >= 77u, "Backdrop intensity out of range");
+    check_proto(flags == 0u, "Unsupported backdrop pack flags");
+    check_proto(mobile_vw >= 80u && mobile_vw <= 1600u && mobile_vx <= 1600u - mobile_vw,
+                "Invalid backdrop mobileViewBox horizontal bounds");
+    check_proto(mobile_vh >= 80u && mobile_vh <= 1000u && mobile_vy <= 1000u - mobile_vh,
+                "Invalid backdrop mobileViewBox vertical bounds");
+    check_proto(path_count >= 1u && path_count <= 128u, "Backdrop path count out of range");
+
+    std::size_t pos = layouts::ArticleBackdropPackHeaderSize;
+    std::uint32_t total_subpaths = 0;
+    std::uint32_t total_cubics = 0;
+    for (std::uint16_t pi = 0; pi < path_count; ++pi) {
+        check_proto(pos + 2 <= pack.size(), "Truncated backdrop path header");
+        const std::uint8_t opacity_weight = p[pos];
+        const std::uint8_t subpath_count = p[pos + 1];
+        pos += 2;
+        check_proto(opacity_weight >= 1u, "Backdrop path opacity weight must be positive");
+        check_proto(subpath_count >= 1u && subpath_count <= 64u, "Backdrop subpath count out of range");
+        total_subpaths += subpath_count;
+        check_proto(total_subpaths <= 256u, "Backdrop total subpath count exceeds limit");
+        for (std::uint8_t si = 0; si < subpath_count; ++si) {
+            check_proto(pos + 6 <= pack.size(), "Truncated backdrop subpath header");
+            const std::uint16_t cubic_count = read_u16_le(p + pos);
+            pos += 6; // cubic_count(2) + startX(2) + startY(2)
+            check_proto(cubic_count >= 1u && cubic_count <= 256u, "Backdrop cubic count out of range");
+            total_cubics += cubic_count;
+            check_proto(total_cubics <= 420u, "Backdrop total cubic count exceeds limit");
+            const std::size_t cubic_bytes = static_cast<std::size_t>(cubic_count) * 12u;
+            check_proto(cubic_bytes <= pack.size() - pos, "Truncated backdrop cubic coordinates");
+            pos += cubic_bytes;
+        }
+    }
+    check_proto(pos == pack.size(), "Trailing bytes in backdrop pack");
+
+    BackdropPackMeta meta{};
+    meta.version = version;
+    meta.tone = tone;
+    meta.intensity = intensity;
+    meta.mobile_vx = mobile_vx;
+    meta.mobile_vy = mobile_vy;
+    meta.mobile_vw = mobile_vw;
+    meta.mobile_vh = mobile_vh;
+    meta.path_count = path_count;
+    meta.subpath_count = total_subpaths;
+    meta.cubic_count = total_cubics;
+    return meta;
+}
+
+std::string render_backdrop_svg_html(std::span<const std::uint8_t> pack, bool has_cover) {
+    const auto meta = validate_backdrop_pack(pack);
+    const std::uint8_t* p = pack.data();
+    std::string out;
+    out.reserve(256 + static_cast<std::size_t>(meta.cubic_count) * 32u);
+
+    out.append("<div class=\"article-backdrop\" data-fsus-article-backdrop data-backdrop-tone=\"");
+    out.append(meta.tone == 1u ? "academic-blue" : "neutral");
+    out.append("\" data-has-cover=\"");
+    out.push_back(has_cover ? '1' : '0');
+    out.append("\" style=\"--fsusblog-backdrop-intensity:");
+    append_permille(out, byte_to_permille(meta.intensity));
+    out.append("\" aria-hidden=\"true\"><svg class=\"article-backdrop__svg\" viewBox=\"0 0 1600 1000\" data-desktop-viewbox=\"0 0 1600 1000\" data-mobile-viewbox=\"");
+    append_u16_dec(out, meta.mobile_vx);
+    out.push_back(' ');
+    append_u16_dec(out, meta.mobile_vy);
+    out.push_back(' ');
+    append_u16_dec(out, meta.mobile_vw);
+    out.push_back(' ');
+    append_u16_dec(out, meta.mobile_vh);
+    out.append("\" preserveAspectRatio=\"xMidYMid slice\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"1\" focusable=\"false\">");
+
+    std::size_t pos = wire::layouts::ArticleBackdropPackHeaderSize;
+    for (std::uint16_t pi = 0; pi < meta.path_count; ++pi) {
+        const std::uint8_t opacity_weight = p[pos];
+        const std::uint8_t subpath_count = p[pos + 1];
+        pos += 2;
+        out.append("<path d=\"");
+        for (std::uint8_t si = 0; si < subpath_count; ++si) {
+            if (si > 0) out.push_back(' ');
+            const std::uint16_t cubic_count = read_u16_le(p + pos);
+            const std::uint16_t sx = read_u16_le(p + pos + 2);
+            const std::uint16_t sy = read_u16_le(p + pos + 4);
+            pos += 6;
+            out.push_back('M');
+            append_tenths(out, decode_qx_tenths(sx));
+            out.push_back(' ');
+            append_tenths(out, decode_qy_tenths(sy));
+            for (std::uint16_t ci = 0; ci < cubic_count; ++ci) {
+                const std::uint16_t c1x = read_u16_le(p + pos + 0);
+                const std::uint16_t c1y = read_u16_le(p + pos + 2);
+                const std::uint16_t c2x = read_u16_le(p + pos + 4);
+                const std::uint16_t c2y = read_u16_le(p + pos + 6);
+                const std::uint16_t ex = read_u16_le(p + pos + 8);
+                const std::uint16_t ey = read_u16_le(p + pos + 10);
+                pos += 12;
+                out.append(" C", 2);
+                append_tenths(out, decode_qx_tenths(c1x));
+                out.push_back(' ');
+                append_tenths(out, decode_qy_tenths(c1y));
+                out.push_back(' ');
+                append_tenths(out, decode_qx_tenths(c2x));
+                out.push_back(' ');
+                append_tenths(out, decode_qy_tenths(c2y));
+                out.push_back(' ');
+                append_tenths(out, decode_qx_tenths(ex));
+                out.push_back(' ');
+                append_tenths(out, decode_qy_tenths(ey));
+            }
+        }
+        out.append("\" vector-effect=\"non-scaling-stroke\" stroke-linecap=\"butt\" stroke-linejoin=\"miter\"");
+        if (opacity_weight < 255u) {
+            out.append(" stroke-opacity=\"");
+            append_permille(out, byte_to_permille(opacity_weight));
+            out.push_back('"');
+        }
+        out.append("/>");
+    }
+
+    out.append("</svg></div>");
+    return out;
+}
+
+std::vector<std::uint8_t> encode_article_backdrop_frame(const ArticleBackdropRecord& record) {
+    using namespace wire;
+    check_proto(record.article_id > 0 && record.revision > 0, "Invalid article backdrop coordinates");
+    if (record.enabled) {
+        check_proto(record.schema_version == 1, "Unsupported article backdrop schema version");
+        check_utf8_no_nul(record.source_json, limits::ArticleBackdropSourceBytes, "Invalid article backdrop source");
+        check_proto(record.source_json.size() >= 2, "Empty article backdrop source");
+        (void)validate_backdrop_pack(record.baked_pack);
+    } else {
+        check_proto(record.source_json.empty() && record.baked_pack.empty(),
+                    "Disabled article backdrop must carry empty payloads");
+    }
+    Writer w = Writer::for_aeds_frame(32 + record.source_json.size() + record.baked_pack.size());
+    w.i32(record.article_id)
+     .i64(record.revision)
+     .boolean(record.enabled)
+     .i32(record.enabled ? record.schema_version : 0)
+     .text(record.source_json, limits::ArticleBackdropSourceBytes)
+     .bytes(record.baked_pack);
+    return Aeds::seal_writer(std::move(w), FrameType::ArticleBackdrop);
+}
+
+ArticleBackdropCommandInput decode_article_backdrop_command_frame(std::span<const std::uint8_t> frame) {
+    using namespace wire;
+    check_proto(frame.size() <= limits::MaxArticleBackdropCommandFrameBytes,
+                "Article backdrop command frame exceeds size limit");
+    auto pay = Aeds::decode(frame, FrameType::ArticleBackdropCommand);
+    Reader r(pay);
+    ArticleBackdropCommandInput out{};
+    out.article_id = r.i32();
+    out.expected_revision = r.i64();
+    out.command_id = r.uuid();
+    out.enabled = r.boolean();
+    out.schema_version = r.i32();
+    out.source_json = r.text(limits::ArticleBackdropSourceBytes);
+    out.baked_pack = r.bytes(limits::ArticleBackdropPackBytes);
+    r.finish();
+
+    check_proto(out.article_id > 0 && out.expected_revision > 0 && !out.command_id.is_empty(),
+                "Invalid article backdrop command header");
+    if (out.enabled) {
+        check_proto(out.schema_version == 1, "Unsupported article backdrop schema version");
+        check_utf8_no_nul(out.source_json, limits::ArticleBackdropSourceBytes, "Invalid article backdrop source");
+        check_proto(out.source_json.size() >= 2, "Article backdrop source JSON is empty");
+        (void)validate_backdrop_pack(out.baked_pack);
+    } else {
+        check_proto(out.schema_version == 0 && out.source_json.empty() && out.baked_pack.empty(),
+                    "Clearing article backdrop requires empty payloads");
+    }
+    return out;
 }
 
 std::array<std::uint8_t, 48> compute_merkle_root_384(std::span<const std::array<std::uint8_t, 48>> leaves) {

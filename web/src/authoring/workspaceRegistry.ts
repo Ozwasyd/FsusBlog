@@ -20,7 +20,7 @@ export interface EditorTransport<Draft> {
 }
 
 type ContentCommand<Draft> = (draft: Draft, signal: AbortSignal, idempotencyKey: string, edits?: readonly BodyEdit[]) => Promise<DraftSave<Draft>>
-type WriteCommand = 'save' | 'publish' | 'publish-images' | 'retract' | 'assign-taxonomy' | 'rollback-history' | 'schedule-publication' | 'save-rights' | 'save-attachment' | 'save-summary'
+type WriteCommand = 'save' | 'publish' | 'publish-images' | 'retract' | 'assign-taxonomy' | 'rollback-history' | 'schedule-publication' | 'save-rights' | 'save-attachment' | 'save-summary' | 'save-backdrop'
 export interface EditorSessionRef { readonly articleId: number; readonly sessionId: number }
 type Risk = 'clean' | 'dirty' | 'saving' | 'conflict' | 'recovery' | 'pending' | 'blocked'
 type TabMode = 'preview' | 'pinned'

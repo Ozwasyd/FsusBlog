@@ -25,6 +25,7 @@ export type ArticleCard = Coordinates & {
 export type Article = ArticleCard & {
   body: string;
   coverImageUrl: string;
+  backdropPack: Uint8Array | null;
   rights: ArticleRights | null;
 };
 
@@ -146,10 +147,16 @@ export function decodeArticle(payload: Uint8Array): Article {
   const rightsLength = bytes.i32(32);
   const blobOffset = bytes.i32(36);
   const blobLength = bytes.i32(40);
+  const magic = bytes.i32(0);
+  const version = bytes.i32(4);
+  const isV6 = magic === layout.ArticleDetailV6Magic && version === layout.ArticleDetailV6Version &&
+    recordLength === layout.ArticleDetailV6RecordSize;
+  const isV5 = magic === layout.ArticleDetailV5Magic && version === layout.ArticleDetailV5Version &&
+    recordLength === layout.ArticleDetailV5RecordSize;
   requireWire(
-    bytes.i32(0) === layout.ArticleDetailV5Magic && bytes.i32(4) === layout.ArticleDetailV5Version &&
+    (isV6 || isV5) &&
       bytes.i32(8) === 0 && recordOffset === layout.ArticleDetailHeaderSize &&
-      recordLength === layout.ArticleDetailV5RecordSize && tagCount >= 0 &&
+      tagCount >= 0 &&
       tagOffset === recordOffset + recordLength &&
       rightsOffset === tagOffset + tagCount * layout.ArticleTagRecordSize &&
       rightsLength === layout.ArticleRightsRecordSize && blobOffset === rightsOffset + rightsLength &&
@@ -177,10 +184,20 @@ export function decodeArticle(payload: Uint8Array): Article {
     { updatedAt: record.timestamp(layout.ArticleDetailUpdatedAtOffset) || null, publishedAt, scheduledPublishAt: null },
     tags,
   );
+  let backdropPack: Uint8Array | null = null;
+  if (isV6) {
+    const bdOff = record.i32(layout.ArticleDetailBackdropOffset);
+    const bdLen = record.i32(layout.ArticleDetailBackdropOffset + 4);
+    requireWire(bdLen >= 0 && bdLen <= WireLimits.ArticleBackdropPackBytes, 'backdrop length');
+    if (bdLen > 0) {
+      backdropPack = blob.span(bdOff, bdLen).slice();
+    }
+  }
   return {
     ...result,
     body: sliceText(record, layout.ArticleDetailBodyOffset, blob, WireLimits.BodyBytes),
     coverImageUrl: sliceText(record, layout.ArticleDetailCoverOffset, blob),
+    backdropPack,
     rights: readRights(bytes.record(rightsOffset, rightsLength), blob, result),
   };
 }

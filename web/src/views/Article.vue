@@ -46,6 +46,7 @@ import { managedArticleCoverDigest, type PublicArticleImage } from '../../contra
 import { useArticleReadProof } from '../article-read-proof'
 import { formatLocalIsoDate, toUtcIsoString } from '../dateFormatCache'
 import { loadArticleMedia, readInitialArticle, visibleReadingBlock } from '../publicEntry'
+import ArticleBackdrop from '../components/ArticleBackdrop.vue'
 import ArticleComments from '../components/ArticleComments.vue'
 import ArticleMarkdownScope from '../components/ArticleMarkdownScope.vue'
 import ArticleNeighbors from '../components/ArticleNeighbors.vue'
@@ -243,14 +244,17 @@ watch([() => route.params.id, retry], async ([id], _, cleanup) => {
   </section>
   <article v-else-if="article" class="reading-column editorial-page article-body" v-bind="{ 'data-fsus-surface': 'reading' }">
     <img v-if="cover" :src="cover" :alt="t('reading.cover')" class="article-cover">
-    <header class="editorial-rule">
-      <h1>{{ article.title }}</h1>
-      <div class="article-taxonomy metadata">
-        <span v-if="article.publishedAt">{{ t('reading.published') }} <time :datetime="dateIso(article.publishedAt)">{{ date(article.publishedAt) }}</time></span>
-        <RouterLink v-if="article.category.id > 0" :to="{ name: 'category', params: { id: article.category.id } }">{{ article.category.name }}</RouterLink>
-        <RouterLink v-for="tag in article.tags" :key="tag.id" :to="{ name: 'tag', params: { id: tag.id } }">#{{ tag.name }}</RouterLink>
-      </div>
-    </header>
+    <div class="article-header-band" v-bind="{ 'data-has-cover': cover ? '1' : '0' }">
+      <ArticleBackdrop v-if="article.backdropPack" :pack="article.backdropPack" :has-cover="Boolean(cover)" />
+      <header class="editorial-rule">
+        <h1>{{ article.title }}</h1>
+        <div class="article-taxonomy metadata">
+          <span v-if="article.publishedAt">{{ t('reading.published') }} <time :datetime="dateIso(article.publishedAt)">{{ date(article.publishedAt) }}</time></span>
+          <RouterLink v-if="article.category.id > 0" :to="{ name: 'category', params: { id: article.category.id } }">{{ article.category.name }}</RouterLink>
+          <RouterLink v-for="tag in article.tags" :key="tag.id" :to="{ name: 'tag', params: { id: tag.id } }">#{{ tag.name }}</RouterLink>
+        </div>
+      </header>
+    </div>
     <FsusAlert v-if="!nativeMarkdown" :title="t('reading.formatUnavailable')" tone="info" :closable="false" :show-icon="false" />
     <div ref="readBody" class="blog-markdown blog-markdown--article" :class="{ 'article-markdown-handoff': serverReading }"
       v-bind="{ 'data-fsus-article-read-body': '' }">

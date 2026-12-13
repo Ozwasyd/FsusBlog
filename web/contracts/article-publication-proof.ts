@@ -9,7 +9,8 @@ function loadPqCrypto() {
 
 const keysPath = '/integrity/v2/keys.json'
 const algorithm = 'ML_DSA_65'
-const proofContext = new TextEncoder().encode('fsusblog:publication-proof:v3')
+const proofContextV3 = new TextEncoder().encode('fsusblog:publication-proof:v3')
+const proofContextV4 = new TextEncoder().encode('fsusblog:publication-proof:v4')
 const encoder = new TextEncoder()
 const lowerHex96 = /^[a-f0-9]{96}$/
 const keyIdPattern = /^[A-Za-z0-9_.-]{1,128}$/
@@ -105,7 +106,10 @@ function writeI64Le(buf: Uint8Array, off: number, v: bigint): void {
   buf[off + 7] = (hi >>> 24) & 0xff
 }
 
-export async function articlePublicationDigests(article: Article): Promise<{ content: string; policy: string }> {
+export async function articlePublicationDigests(
+  article: Article,
+  canonicalVersion: 3 | 4 = 4,
+): Promise<{ content: string; policy: string; backdropSha384: string }> {
   const rights = article.rights
   check(rights && typeof article.publishedAt === 'number' && Number.isSafeInteger(article.publishedAt))
   const publishedAtMs = article.publishedAt
@@ -113,11 +117,19 @@ export async function articlePublicationDigests(article: Article): Promise<{ con
   check(article.coverImageUrl === '' || validHex96(cover))
   const tagIds = [...new Set(article.tags.map(tag => tag.id))].sort((a, b) => a - b)
 
-  const domain = encoder.encode('fsusblog-article-canonical-v4-sha384')
+  const backdropBytes = canonicalVersion >= 4 && article.backdropPack && article.backdropPack.length > 0
+    ? await (await loadPqCrypto()).sha384OnceWasm(article.backdropPack)
+    : new Uint8Array(0)
+  const backdropSha384 = backdropBytes.length > 0 ? toHex(backdropBytes) : ''
+
+  const domain = encoder.encode(
+    canonicalVersion >= 4 ? 'fsusblog-article-canonical-v5-sha384' : 'fsusblog-article-canonical-v4-sha384',
+  )
   const titleB = encoder.encode(article.title)
   const bodyB = encoder.encode(article.body)
   const summaryB = encoder.encode(article.summary ?? '')
-  const totalLen = domain.length + 28 + tagIds.length * 4 + 4 + titleB.length + 4 + bodyB.length + 4 + summaryB.length
+  const backdropExtra = canonicalVersion >= 4 ? 4 + backdropBytes.length : 0
+  const totalLen = domain.length + 28 + tagIds.length * 4 + 4 + titleB.length + 4 + bodyB.length + 4 + summaryB.length + backdropExtra
   const buf = new Uint8Array(new ArrayBuffer(totalLen))
   let pos = 0
   buf.set(domain, pos); pos += domain.length
@@ -133,10 +145,16 @@ export async function articlePublicationDigests(article: Article): Promise<{ con
     writeU32Le(buf, pos, part.length); pos += 4
     buf.set(part, pos); pos += part.length
   }
+  if (canonicalVersion >= 4) {
+    writeU32Le(buf, pos, backdropBytes.length); pos += 4
+    if (backdropBytes.length > 0) {
+      buf.set(backdropBytes, pos); pos += backdropBytes.length
+    }
+  }
 
   const content = await sha384Hex(buf)
   const policy = await sha384Hex(encoder.encode(`rights:${rights.snapshotId}:${article.publication}`))
-  return { content, policy }
+  return { content, policy, backdropSha384 }
 }
 
 export const publicationProofPath = (article: Article): string =>
@@ -207,8 +225,13 @@ export async function verifyCurrentPublication(article: Article, origin: string,
     typeof proof.signatureHex === 'string',
   )
 
-  const { content, policy } = await articlePublicationDigests(article)
+  const canonicalVersion: 3 | 4 = proof.canonicalVersion === 3 ? 3 : 4
+  const { content, policy, backdropSha384 } = await articlePublicationDigests(article, canonicalVersion)
   check(content === proof.contentSha384 && policy === proof.policySha384)
+  if (canonicalVersion === 4) {
+    const proofBackdrop = typeof proof.backdropSha384 === 'string' ? proof.backdropSha384 : ''
+    check(proofBackdrop === backdropSha384)
+  }
 
   const keysManifest = jsonRecord(await readJson(keysPath, 262_144, signal))
   const key = locateKey(keysManifest, proof.keyId)
@@ -220,10 +243,12 @@ export async function verifyCurrentPublication(article: Article, origin: string,
   check(rawPk !== null)
 
   const receiptPayload = encoder.encode(
-    `fsusblog:publication-proof:v3|${origin}|${article.id}|${article.publication}|${article.revision}|${article.publicationNo}|${content}|${policy}`,
+    canonicalVersion === 4
+      ? `fsusblog:publication-proof:v4|${origin}|${article.id}|${article.publication}|${article.revision}|${article.publicationNo}|${content}|${policy}|${backdropSha384}`
+      : `fsusblog:publication-proof:v3|${origin}|${article.id}|${article.publication}|${article.revision}|${article.publicationNo}|${content}|${policy}`,
   )
   const signature = fromHex(proof.signatureHex)
-  const verified = await pq.mlDsa65Verify(rawPk, receiptPayload, signature, proofContext)
+  const verified = await pq.mlDsa65Verify(rawPk, receiptPayload, signature, canonicalVersion === 4 ? proofContextV4 : proofContextV3)
   check(verified)
 
   // Re-verify publication proof did not change mid-flight

@@ -32,6 +32,7 @@ struct PublicArticleSfc {
     std::optional<std::int32_t> article_id;
     bool editor_prewarm;
     bool has_neighbor_slot;
+    bool has_backdrop_slot;
     std::string version;
     std::string shell;
     std::string fragment;
@@ -304,6 +305,8 @@ static_assert(kArticleDetailViewsPrefixBytes < kLargeArticleDetailGzipBytes);
     feed_str(a.title());
     feed_str(a.summary());
     feed_str(a.cover_url);
+    feed_i32(static_cast<std::int32_t>(a.backdrop_pack.size()));
+    if (!a.backdrop_pack.empty()) h.update(a.backdrop_pack);
     feed_str(site_title);
     feed_str(base_url);
     feed_i32(static_cast<std::int32_t>(a.tags.size()));
@@ -383,7 +386,7 @@ static_assert(kArticleDetailViewsPrefixBytes < kLargeArticleDetailGzipBytes);
         a.created_at_ms != b.created_at_ms || a.scheduled_at_ms != b.scheduled_at_ms ||
         a.published_at_ms != b.published_at_ms || a.updated_at_ms != b.updated_at_ms ||
         a.category_id != b.category_id || a.category_name != b.category_name ||
-        a.cover_url != b.cover_url || a.tags.size() != b.tags.size() ||
+        a.cover_url != b.cover_url || a.backdrop_pack != b.backdrop_pack || a.tags.size() != b.tags.size() ||
         a.rights.has_value() != b.rights.has_value()) {
         return false;
     }
@@ -522,10 +525,11 @@ constexpr std::size_t kArticleSfcStyleRawBudget = 256 * 1024;
 constexpr std::size_t kArticleSfcFontRawBudget = 96 * 1024;
 constexpr std::size_t kLegacyArticleSfcSlotCount = 7;
 constexpr std::size_t kNeighborArticleSfcSlotCount = 8;
-constexpr std::array<std::pair<std::string_view, std::string_view>, 9> kArticleSfcSlots{{
+constexpr std::size_t kBackdropArticleSfcSlotCount = 10;
+constexpr std::array<std::pair<std::string_view, std::string_view>, 10> kArticleSfcSlots{{
     {"title", "text"}, {"date", "text"}, {"body", "trusted-html"}, {"coordinate", "text"},
     {"editor-prewarm", "text"}, {"taxonomy", "trusted-html"}, {"published-media", "text"},
-    {"article-neighbors", "text"}, {"published-at", "text"},
+    {"article-neighbors", "text"}, {"published-at", "text"}, {"backdrop", "trusted-html"},
 }};
 
 constexpr std::string_view sfc_slot_marker = "<!--fsus-slot:";
@@ -692,7 +696,8 @@ constexpr std::string_view sfc_slot_marker = "<!--fsus-slot:";
         for (auto& style : cached_styles) style.body.gzip = maybe_precompress_gzip(style.body.raw, 6);
         std::erase_if(cached_styles, [](const auto& style) { return style.body.gzip.empty(); });
         return std::make_shared<PublicArticleSfc>(PublicArticleSfc{
-            caps.public_article_sfc_id, caps.public_article_editor_prewarm, slot_count >= kNeighborArticleSfcSlotCount,
+            caps.public_article_sfc_id, caps.public_article_editor_prewarm,
+            slot_count >= kNeighborArticleSfcSlotCount, slot_count >= kBackdropArticleSfcSlotCount,
             std::string(version), std::move(shell), std::move(fragment),
             enhancement.gzip.empty() ? std::string{} : std::format("/{}", enhancement_path), std::move(enhancement),
             std::move(cached_styles), std::move(cached_fonts)});
@@ -793,11 +798,14 @@ using ArticleSfcNeighbors = std::array<std::optional<ArticleSfcNeighbor>, 2>;
             tag.id, xml_escape(tag.name));
     }
     const auto neighbors_text = sfc.has_neighbor_slot ? escaped_article_sfc_neighbors(neighbors) : std::string{};
+    const auto backdrop_html = (sfc.has_backdrop_slot && !article.backdrop_pack.empty())
+        ? contracts::render_backdrop_svg_html(article.backdrop_pack, !article.cover_url.empty())
+        : std::string{};
     const std::array<std::string_view, kArticleSfcSlots.size()> values{
         title, date, body_html, coordinate, sfc.editor_prewarm ? "1" : "0", taxonomy,
-        has_published_media ? "1" : "0", neighbors_text, published_at_escaped};
+        has_published_media ? "1" : "0", neighbors_text, published_at_escaped, backdrop_html};
     std::string result;
-    result.reserve(sfc.fragment.size() + body_html.size() + taxonomy.size() + neighbors_text.size());
+    result.reserve(sfc.fragment.size() + body_html.size() + taxonomy.size() + neighbors_text.size() + backdrop_html.size());
     std::string_view rest(sfc.fragment);
     for (auto pos = rest.find(sfc_slot_marker); pos != std::string_view::npos; pos = rest.find(sfc_slot_marker)) {
         result += rest.substr(0, pos);
@@ -1067,11 +1075,16 @@ using ArticleSfcNeighbors = std::array<std::optional<ArticleSfcNeighbor>, 2>;
             }
         }
         if (page_html.empty() || page_html.size() > kArticleSfcHtmlLimit) {
+            const auto backdrop_html = !a.backdrop_pack.empty()
+                ? contracts::render_backdrop_svg_html(a.backdrop_pack, false)
+                : std::string{};
             std::string inner_content;
-            inner_content.reserve(384 + a.title().size() + body_html.size());
+            inner_content.reserve(384 + a.title().size() + body_html.size() + backdrop_html.size());
             inner_content.append(
                 "<div class=\"public-initial\"><main id=\"page-content\" tabindex=\"-1\" data-fsus-public-content data-content-flow=\"content-driven\">"
-                "<article class=\"reading-column editorial-page article-body\" data-fsus-surface=\"reading\"><h1>");
+                "<article class=\"reading-column editorial-page article-body\" data-fsus-surface=\"reading\">");
+            inner_content.append(backdrop_html);
+            inner_content.append("<h1>");
             append_xml_escaped(inner_content, a.title());
             inner_content.append("</h1><time datetime=\"");
             inner_content.append(published_at);
@@ -1929,19 +1942,21 @@ Publications::SchemaTableFlags Publications::ensure_table_flags(pg::PgConnection
         f.article_read_total = (bits & (1u << 4)) != 0;
         f.article_publication_media = (bits & (1u << 5)) != 0;
         f.article_publication_cover = (bits & (1u << 6)) != 0;
+        f.article_publication_backdrop = (bits & (1u << 7)) != 0;
         return f;
     };
     const std::uint32_t cached = table_flags_bits_.load(std::memory_order_acquire);
     if ((cached & 1u) != 0) return unpack(cached);
 
     std::uint32_t bits = (1u << 0);
-    static const std::array<std::string, 6> kProbeNames = {
+    static const std::array<std::string, 7> kProbeNames = {
         "taxonomy_epoch",
         "site_config_override",
         "site_page_content",
         "article_read_total",
         "article_publication_media",
         "article_publication_cover",
+        "article_publication_backdrop",
     };
     (void)db.query_each_args("SELECT c.relname "
         "FROM pg_catalog.pg_class c "
@@ -1954,6 +1969,7 @@ Publications::SchemaTableFlags Publications::ensure_table_flags(pg::PgConnection
             else if (name == "article_read_total") bits |= (1u << 4);
             else if (name == "article_publication_media") bits |= (1u << 5);
             else if (name == "article_publication_cover") bits |= (1u << 6);
+            else if (name == "article_publication_backdrop") bits |= (1u << 7);
         },
         kProbeNames);
     table_flags_bits_.store(bits, std::memory_order_release);
@@ -2084,6 +2100,7 @@ struct Publications::SnapshotBuildInput {
     std::unordered_map<std::string, std::pair<std::int64_t, std::string>> db_pages;
     std::vector<std::uint64_t> tag_edges;
     FlatIntMap<std::int32_t, contracts::ArticleRightsSummary> rights_by_article;
+    FlatIntMap<std::int32_t, std::vector<std::uint8_t>> backdrops_by_article;
     std::vector<bool> article_has_category;
     std::vector<RawCatRow> raw_cats;
     std::vector<RawTagRow> raw_tags;
@@ -2410,6 +2427,27 @@ Publications::SnapshotBuildInput Publications::load_snapshot_inputs(pg::PgConnec
                 false,
             });
         }
+        if (flags.article_publication_backdrop) {
+            pipe.push_back({
+                "SELECT apb.article_id, apb.baked_pack "
+                "FROM public.article_publication_backdrop apb "
+                "JOIN public.article_publication ap ON ap.article_id = apb.article_id AND ap.publication_id = apb.publication_id "
+                "JOIN public.article a ON a.id = ap.article_id WHERE NOT a.deleted",
+                {},
+                [&backdrops = input.backdrops_by_article](const pg::PgRowView& rv) {
+                    if (rv.size() < 2 || rv.is_null(1)) return;
+                    std::vector<std::uint8_t> pack;
+                    if (rv.is_binary(1)) {
+                        auto bv = rv.as_bytes_view(1);
+                        pack.assign(bv.begin(), bv.end());
+                    } else {
+                        pack = rv.as_bytes(1);
+                    }
+                    if (!pack.empty()) backdrops[rv.as_i32(0)] = std::move(pack);
+                },
+                false,
+            });
+        }
         pipe.push_back({
             "SELECT id, name, COALESCE(description, '') FROM public.category ORDER BY id ASC",
             {},
@@ -2645,6 +2683,9 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
             }
             if (auto rit = rights_by_article.find(rec.id); rit != rights_by_article.end()) {
                 rec.rights = std::move(rit->second);
+            }
+            if (auto bit = input.backdrops_by_article.find(rec.id); bit != input.backdrops_by_article.end()) {
+                rec.backdrop_pack = std::move(bit->second);
             }
             if (!has_tag_edges) article_index.emplace(rec.id, pos_idx);
             if (auto media = input.media_by_article.find(rec.id); media != input.media_by_article.end()) {

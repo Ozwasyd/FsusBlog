@@ -629,6 +629,7 @@ private:
         bool article_read_total = false;
         bool article_publication_media = false;
         bool article_publication_cover = false;
+        bool article_publication_backdrop = false;
     };
     mutable std::atomic<std::uint32_t> table_flags_bits_{0};
     SchemaTableFlags ensure_table_flags(pg::PgConnection& db) const;

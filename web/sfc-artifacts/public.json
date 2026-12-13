@@ -13,7 +13,8 @@
         "taxonomy": "trusted-html",
         "published-media": "text",
         "article-neighbors": "text",
-        "published-at": "text"
+        "published-at": "text",
+        "backdrop": "trusted-html"
       },
       "enhancement": "src/article-pilot/reader.ts",
       "deferred": "src/article-pilot/editor.ts"

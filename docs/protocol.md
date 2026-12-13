@@ -16,7 +16,7 @@ Defined in `contracts/wire.schema.json` (`header`) and enforced statically via `
 | `4` | 1 B | `version` | `2` (`VersionOffset = 4`) |
 | `5` | 1 B | `size` | `16` (`LengthOffset = 5`) |
 | `6..7` | 2 B | `flags` | `0` (`FlagsOffset = 6`; nonzero flags fail closed) |
-| `8..9` | 2 B | `type` | `uint16_t FrameType` (`TypeOffset = 8`); checked in O(1) against compile-time 65,536-bit `KnownFrameBits` covering all **248** known IDs |
+| `8..9` | 2 B | `type` | `uint16_t FrameType` (`TypeOffset = 8`); checked in O(1) against compile-time 65,536-bit `KnownFrameBits` covering all **252** known IDs |
 | `10..13` | 4 B | `payloadLength` | `uint32_t` (`PayloadLengthOffset = 10`); max `limits::MaxPayloadBytes = 4,194,304` (4 MiB) |
 | `14..15` | 2 B | `payloadCrc` | `uint16_t` (`CrcOffset = 14`), **CRC-16/MODBUS over payload bytes only** |
 
@@ -52,7 +52,7 @@ Defined in `contracts/wire.schema.json` (`header`) and enforced statically via `
 ## 3. Schema-Driven Code Generation & Symmetric Validation
 
 `contracts/wire.schema.json` currently defines:
-- **248** `frameTypes`, **278** `routes`, **50** `headers` (`X-Fsus-*`), **231** `limits`, **175** `layouts`
+- **252** `frameTypes`, **282** `routes`, **50** `headers` (`X-Fsus-*`), **234** `limits`, **182** `layouts`
 - **5** `enums` (`AdminSignInState`, `ArticleTrashPurgeDisposition`, `PublicSearchTotalRelation`, `PublicSearchMatchTier`, `PublicSearchSnippetField`)
 - **5** `embeddedRecords`, **23** `fieldGroups`, and **90** top-level `records`
 
@@ -80,7 +80,8 @@ Both `encode_record()` and `decode_record()` invoke `validate_record(value)` and
 
 Performance-critical and fixed-layout binary frames use hand-tuned zero-allocation codecs in `fsus.contracts`:
 
-- **Public Reading**: `ArticleList` (magic `0x41535046` `"FPSA"` v2, optional HMAC cursor, text blob + 100 B records + 12 B tag refs), `ArticleDetail` (magic `0x41524435` `"5DRA"` v5, 44 B header + 116 B record + tags + 112 B rights block + blob), `ArticleHot`, `ArticleRelatedReading`.
+- **Public Reading**: `ArticleList` (magic `0x41535046` `"FPSA"` v2, optional HMAC cursor, text blob + 100 B records + 12 B tag refs; never carries backdrop packs), `ArticleDetail` (magic `0x41524436` `"6DRA"` v6, 44 B header + 124 B record + tags + 112 B rights block + blob, with optional `FBP1` v1 `backdrop_pack` slice at record offset `116` and preserved `views` offset for zero-copy precompressed gzip patching), `ArticleHot`, `ArticleRelatedReading`.
+- **Per-Article Piecewise Waveform Backdrop (`FBP1` v1)**: Authoring frames `ArticleBackdrop (33087)` and `ArticleBackdropCommand (33088)` transport revision-scoped source JSON (`<= 128 KiB`) and baked read-only binary vector packs (`<= 5,120 B`, magic `0x31504246` `"FBP1"`, v1, 18 B header with tone `0=neutral|1=academic-blue`, intensity `77..255`, `mobileViewBox` `[vx, vy, vw, vh]`, path count `1..128`, per-path opacity weight + disjoint subpaths + `Uint16` fixed-point cubic Bézier coordinates quantized over `[-160, 1760] × [-100, 1100]`). Both C++ SSR (`render_backdrop_svg_html`) and TypeScript SPA (`decodeBackdropPack`) decode using identical integer-tenths math and bind `backdrop_sha384` into `canonical_version = 4` publication proofs (`fsusblog:publication-proof:v4`).
 - **Taxonomy & Site Metadata**: `CategoryList`, `TagList`, `TaxonomyExactMetadata`, `SeoConfig` (5,000 B POD + description blob), `SiteComplianceConfig` (1,709 B POD + copyright blob), `PageContent` / `PageContentUpdateRequest` (128 B slug + markdown blob up to 600 KiB / 200,000 UTF-16 units).
 - **Auth, Passkey, MFA & PoW**: `AuthLoginFlow` (168 B POD), `PasskeyLoginBegin`/`PasskeyRegisterBegin` (43 B state token + descriptors + COSE algs), `PasskeyRegisterCompleteRequest`/`PasskeyLoginCompleteRequest` (max 32 KiB, contiguous slices, zeroed reserved bytes), `SitePasskeys*`, `Mfa*`, `PowChallenge` (204 B POD), and `decode_pow_proof_header()` (`FPOW` v1 base64 header, max 416 chars, canonical round-trip check).
 - **Comments & Inbox**: `CommentTreeRootCursor`, `CommentChildCursor`, `CommentPermalinkContext`, `CommentThreadReplyCursor` (`author_mode`: `1=LegacyPseudonymous`, `3=Public`, `4=ZkAnonymous`), `Conversation*` (optional cursor magic `0x4D534743` `"CSGM"` v1), and `InboxReplay` (v1, max 512 events).
@@ -100,5 +101,5 @@ All five V1-Fusion domain files under `src/server_domains/v1_*.cpp` and their Ty
 ## 6. Verification Entry Points
 
 - Regenerate C++23 wire module: `python3 tools/generate_wire.py`
-- Native AEDS framing, CRC-16 parity against a bitwise reference, and record validation tests: `python3 tools/test.py native --filter 'aeds.*'` (`aeds.wire_records`, `aeds.crc16_fold_boundaries`).
+- Native AEDS framing, CRC-16 parity against a bitwise reference, backdrop `FBP1`/`ARD6` codecs, and record validation tests: `python3 tools/test.py native --filter 'aeds.*'` (`aeds.wire_records`, `aeds.crc16_fold_boundaries`, `aeds.article_backdrop_codec`).
 - TypeScript contract typecheck: `pnpm --dir web typecheck`.

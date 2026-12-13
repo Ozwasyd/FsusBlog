@@ -511,6 +511,30 @@ CREATE TABLE public.article_publication_cover (
         REFERENCES public.article_publication_media (article_id, publication_id, content_hash)
 );
 
+CREATE TABLE public.article_revision_backdrop (
+    article_id integer NOT NULL,
+    revision bigint NOT NULL,
+    schema_version integer NOT NULL CHECK (schema_version = 1),
+    source_json jsonb NOT NULL CHECK (octet_length(source_json::text) BETWEEN 2 AND 131072),
+    baked_pack bytea NOT NULL CHECK (octet_length(baked_pack) BETWEEN 18 AND 5120),
+    baked_sha384 bytea NOT NULL CHECK (octet_length(baked_sha384) = 48),
+    PRIMARY KEY (article_id, revision),
+    FOREIGN KEY (article_id, revision) REFERENCES public.article_revision (article_id, revision)
+);
+
+CREATE TABLE public.article_publication_backdrop (
+    article_id integer NOT NULL,
+    publication_id bigint NOT NULL,
+    revision bigint NOT NULL,
+    baked_pack bytea NOT NULL CHECK (octet_length(baked_pack) BETWEEN 18 AND 5120),
+    baked_sha384 bytea NOT NULL CHECK (octet_length(baked_sha384) = 48),
+    PRIMARY KEY (article_id, publication_id),
+    FOREIGN KEY (article_id, publication_id, revision)
+        REFERENCES public.article_publication_history (article_id, publication_id, revision),
+    FOREIGN KEY (article_id, revision)
+        REFERENCES public.article_revision_backdrop (article_id, revision)
+);
+
 CREATE TABLE public.author_document_export (
     owner_id uuid NOT NULL REFERENCES public.blog_user (id) ON DELETE CASCADE,
     id uuid NOT NULL,

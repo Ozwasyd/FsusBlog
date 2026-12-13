@@ -33,7 +33,7 @@ function parseNeighbor(value: unknown, articleId: number): Neighbor | null | und
 }
 
 function initialNeighbors(article: HTMLElement, articleId: number): Neighbors | undefined {
-  const payload = article.querySelector(':scope > header > [data-fsus-article-neighbors-bootstrap]')?.textContent
+  const payload = article.querySelector(':scope > .article-header-band > header > [data-fsus-article-neighbors-bootstrap], :scope > header > [data-fsus-article-neighbors-bootstrap]')?.textContent
   // Two ten-digit IDs and JSON punctuation use 33 characters beyond the escaped titles.
   if (!payload || payload.length > 2 * WireLimits.TitleBytes * 6 + 33) return
   let value: unknown
@@ -234,10 +234,27 @@ function setupReader(root: HTMLElement, coordinate: ArticleCoordinate, signal: A
   }
   const coverHref = document.head.querySelector('link[data-fsus-article-cover-url]')?.getAttribute('href') ?? ''
   const coverUrl = managedArticleCoverDigest({ id, publication, coverImageUrl: coverHref }) ? coverHref : ''
+  const headerBand = root.querySelector<HTMLElement>('[data-article-header-band]')
+  if (headerBand) headerBand.dataset.hasCover = coverUrl ? '1' : '0'
   if (coverUrl) {
     const cover = root.querySelector<HTMLImageElement>('[data-article-cover]')!
     cover.src = coverUrl
     cover.hidden = false
+  }
+  const backdropHost = root.querySelector<HTMLElement>('[data-fsus-article-backdrop]')
+  if (backdropHost) {
+    backdropHost.dataset.hasCover = coverUrl ? '1' : '0'
+    const backdropSvg = backdropHost.querySelector<SVGSVGElement>('svg[data-mobile-viewbox]')
+    if (backdropSvg) {
+      const desktopVb = backdropSvg.dataset.desktopViewbox || '0 0 1600 1000'
+      const mobileVb = backdropSvg.dataset.mobileViewbox || desktopVb
+      const backdropMedia = matchMedia('(max-width: 1100px)')
+      const syncBackdropViewBox = () => {
+        backdropSvg.setAttribute('viewBox', backdropMedia.matches ? mobileVb : desktopVb)
+      }
+      syncBackdropViewBox()
+      backdropMedia.addEventListener('change', syncBackdropViewBox, { signal })
+    }
   }
   const hasPublishedMedia = root.querySelector('[data-fsus-article-has-media]')?.textContent?.trim() === '1'
   const gallery = root.querySelector<HTMLElement>('[data-article-images]')!

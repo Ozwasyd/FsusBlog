@@ -480,8 +480,8 @@ class ConcurrencyAndFaultInjectionE2ETest(unittest.TestCase):
 
             rows = s.sql(
                 "SELECT concat_ws('|', t.seq, c.article_id, t.publication_id, c.revision, c.publication_no, f.origin, "
-                "encode(c.content_sha384,'hex'), encode(c.policy_sha384,'hex'), encode(f.signature,'hex'), "
-                "encode(t.prev_sha384,'hex'), encode(t.receipt_sha384,'hex'), encode(t.entry_sha384,'hex')) "
+                "encode(c.content_sha384,'hex'), encode(c.policy_sha384,'hex'), coalesce(encode(c.backdrop_sha384,'hex'),''), "
+                "encode(f.signature,'hex'), encode(t.prev_sha384,'hex'), encode(t.receipt_sha384,'hex'), encode(t.entry_sha384,'hex')) "
                 "FROM public.article_publication_transparency t JOIN public.article_publication_proof f USING(publication_id) "
                 "JOIN public.article_publication_canonical c USING(publication_id) "
                 f"WHERE t.seq > {int(prior['seq'])} ORDER BY t.seq"
@@ -490,10 +490,10 @@ class ConcurrencyAndFaultInjectionE2ETest(unittest.TestCase):
             previous = prior["entrySha384"]
             found = set()
             for i, line in enumerate(rows, 1):
-                seq, aid, pid, rev, count, origin, content, policy, sig, prev, receipt, entry = line.split("|")
+                seq, aid, pid, rev, count, origin, content, policy, backdrop, sig, prev, receipt, entry = line.split("|")
                 self.assertEqual(int(seq), prior["seq"] + i)
                 self.assertEqual(prev, previous)
-                payload = f"fsusblog:publication-proof:v3|{origin}|{aid}|{pid}|{rev}|{count}|{content}|{policy}"
+                payload = f"fsusblog:publication-proof:v4|{origin}|{aid}|{pid}|{rev}|{count}|{content}|{policy}|{backdrop}"
                 self.assertEqual(hashlib.sha384(payload.encode()).hexdigest(), receipt)
                 self.assertEqual(len(sig), 6618)
                 self.assertEqual(hashlib.sha384(b"fsusblog:transparency-entry:v3" + bytes.fromhex(prev + receipt)).hexdigest(), entry)
