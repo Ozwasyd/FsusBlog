@@ -522,6 +522,265 @@ void append_heading_slug_direct(
     out.append(fallback_buf);
 }
 
+[[nodiscard]] bool is_md_ws(char c) noexcept {
+    return c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == '\f' || c == '\v';
+}
+
+[[nodiscard]] bool is_md_digit(char c) noexcept {
+    return c >= '0' && c <= '9';
+}
+
+[[nodiscard]] bool is_unescaped_md(std::string_view text, std::size_t pos) noexcept {
+    std::size_t bs = 0;
+    while (pos > bs && text[pos - 1 - bs] == '\\') ++bs;
+    return (bs & 1uz) == 0uz;
+}
+
+[[nodiscard]] bool contains_matched_backtick_span_md(std::string_view text, std::size_t start, std::size_t end) noexcept {
+    std::size_t pos = find_byte_simd(text.data(), start, end, '`');
+    while (pos != std::string_view::npos && pos < end) {
+        std::size_t run = 1;
+        while (pos + run < text.size() && text[pos + run] == '`') ++run;
+        if (is_unescaped_md(text, pos)) {
+            std::size_t scan = pos + run;
+            while (scan < text.size()) {
+                const std::size_t close = find_byte_simd(text.data(), scan, text.size(), '`');
+                if (close == std::string_view::npos) break;
+                std::size_t close_run = 1;
+                while (close + close_run < text.size() && text[close + close_run] == '`') ++close_run;
+                if (close_run == run) return true;
+                scan = close + close_run;
+            }
+        }
+        pos = find_byte_simd(text.data(), pos + run, end, '`');
+    }
+    return false;
+}
+
+[[nodiscard]] bool find_inline_dollar_math_md(
+    std::string_view text,
+    std::size_t index,
+    std::size_t& dlen_out,
+    std::size_t& close_out,
+    std::size_t& dol1_fail_until,
+    std::size_t& dol2_fail_until) noexcept {
+    const std::size_t n = text.size();
+    if (index >= n || text[index] != '$' || !is_unescaped_md(text, index)) return false;
+
+    if (index + 1 < n && text[index + 1] == '$') {
+        if (index + 2 >= n || index + 2 < dol2_fail_until) return false;
+        std::size_t cursor = index + 2;
+        while (cursor < n) {
+            const std::size_t close = find_double_byte_simd(text.data(), cursor, n, '$');
+            if (close == std::string_view::npos) {
+                dol2_fail_until = n;
+                return false;
+            }
+            if (!is_unescaped_md(text, close)) {
+                cursor = close + 1;
+                continue;
+            }
+            std::string_view body = text.substr(index + 2, close - (index + 2));
+            while (!body.empty() && is_md_ws(body.front())) body.remove_prefix(1);
+            while (!body.empty() && is_md_ws(body.back())) body.remove_suffix(1);
+            if (body.empty()) return false;
+            dlen_out = 2;
+            close_out = close;
+            return true;
+        }
+        dol2_fail_until = n;
+        return false;
+    }
+
+    if (index + 1 >= n || index + 1 < dol1_fail_until) return false;
+    if (is_md_ws(text[index + 1])) return false;
+
+    std::size_t cursor = index + 1;
+    while (cursor < n) {
+        const std::size_t close = find_byte_simd(text.data(), cursor, n, '$');
+        if (close == std::string_view::npos) {
+            dol1_fail_until = n;
+            return false;
+        }
+        const std::string_view span = text.substr(cursor, close - cursor);
+        if (find_byte_simd(span.data(), 0, span.size(), '\n') != std::string_view::npos ||
+            find_byte_simd(span.data(), 0, span.size(), '\r') != std::string_view::npos) {
+            return false;
+        }
+        if (find_byte_simd(span.data(), 0, span.size(), '`') != std::string_view::npos &&
+            contains_matched_backtick_span_md(text, cursor, close)) {
+            return false;
+        }
+        if (!is_unescaped_md(text, close)) {
+            cursor = close + 1;
+            continue;
+        }
+        const bool valid_close =
+            close > index + 1 &&
+            !is_md_ws(text[close - 1]) &&
+            !(close + 1 < n && is_md_digit(text[close + 1]));
+        if (!valid_close) return false;
+        dlen_out = 1;
+        close_out = close;
+        return true;
+    }
+    return false;
+}
+
+[[nodiscard]] bool has_inline_dollar_math_md(std::string_view line) noexcept {
+    std::size_t dol1_fail = 0;
+    std::size_t dol2_fail = 0;
+    std::size_t pos = 0;
+    while (pos < line.size()) {
+        const std::size_t hit = find_byte_simd(line.data(), pos, line.size(), '$');
+        if (hit == std::string_view::npos) return false;
+        std::size_t dlen = 0;
+        std::size_t close = 0;
+        if (find_inline_dollar_math_md(line, hit, dlen, close, dol1_fail, dol2_fail)) return true;
+        pos = (hit + 1 < line.size() && line[hit + 1] == '$') ? (hit + 2) : (hit + 1);
+    }
+    return false;
+}
+
+[[nodiscard]] std::size_t find_delim_skipping_code_and_math(
+    std::string_view line, std::size_t start, char ch, std::size_t count) noexcept {
+    const std::size_t n = line.size();
+    std::size_t dol1_fail = 0;
+    std::size_t dol2_fail = 0;
+    std::size_t pos = start;
+    while (pos < n) {
+        const char c = line[pos];
+        if (c == '\\' && pos + 1 < n) {
+            if (line[pos + 1] == '(' || line[pos + 1] == '[') {
+                const std::string_view needle = (line[pos + 1] == '(') ? std::string_view{"\\)"} : std::string_view{"\\]"};
+                if (const auto close = line.find(needle, pos + 2); close != std::string_view::npos) {
+                    pos = close + 2;
+                    continue;
+                }
+            }
+            pos += 2;
+            continue;
+        }
+        if (c == '`') {
+            std::size_t ticks = 1;
+            while (pos + ticks < n && line[pos + ticks] == '`') ++ticks;
+            const auto close = (ticks == 1)
+                ? find_byte_simd(line.data(), pos + 1, n, '`')
+                : line.find(line.substr(pos, ticks), pos + ticks);
+            if (close != std::string_view::npos) {
+                pos = close + ticks;
+                continue;
+            }
+            pos += ticks;
+            continue;
+        }
+        if (c == '$') {
+            std::size_t dlen = 0;
+            std::size_t close = 0;
+            if (find_inline_dollar_math_md(line, pos, dlen, close, dol1_fail, dol2_fail)) {
+                pos = close + dlen;
+                continue;
+            }
+            pos += (pos + 1 < n && line[pos + 1] == '$') ? 2uz : 1uz;
+            continue;
+        }
+        if (c == ch) {
+            if (count == 1) {
+                if (pos > start && !is_md_ws(line[pos - 1])) return pos;
+            } else if (pos + 1 < n && line[pos + 1] == ch) {
+                if (pos > start && !is_md_ws(line[pos - 1])) return pos;
+            }
+        }
+        ++pos;
+    }
+    return std::string_view::npos;
+}
+
+struct LinkLabelScanCache {
+    std::size_t next_rb = 0;
+    bool rb_valid = false;
+    std::size_t next_special = 0;
+    bool special_valid = false;
+    std::size_t scanned_special = std::string_view::npos;
+    std::size_t scanned_rb = std::string_view::npos;
+};
+
+[[nodiscard]] std::size_t find_link_label_end_md(
+    std::string_view line, std::size_t open_bracket, LinkLabelScanCache& cache) noexcept {
+    const std::size_t n = line.size();
+    std::size_t rb;
+    if (cache.rb_valid && cache.next_rb > open_bracket) {
+        rb = cache.next_rb;
+    } else {
+        rb = find_byte_simd(line.data(), open_bracket + 1, n, ']');
+        cache.next_rb = rb;
+        cache.rb_valid = (rb != std::string_view::npos);
+    }
+    if (rb == std::string_view::npos) return std::string_view::npos;
+
+    std::size_t sp;
+    if (cache.special_valid && cache.next_special > open_bracket) {
+        sp = cache.next_special;
+    } else {
+        sp = line.find_first_of("\\`$", open_bracket + 1);
+        cache.next_special = sp;
+        cache.special_valid = true;
+    }
+    if (sp == std::string_view::npos || sp >= rb) return rb;
+
+    if (cache.scanned_special == sp) return cache.scanned_rb;
+
+    std::size_t dol1_fail = 0;
+    std::size_t dol2_fail = 0;
+    std::size_t pos = sp;
+    std::size_t result = std::string_view::npos;
+    while (pos < n) {
+        const char c = line[pos];
+        if (c == '\\' && pos + 1 < n) {
+            if (line[pos + 1] == '(' || line[pos + 1] == '[') {
+                const std::string_view needle = (line[pos + 1] == '(') ? std::string_view{"\\)"} : std::string_view{"\\]"};
+                if (const auto close = line.find(needle, pos + 2); close != std::string_view::npos) {
+                    pos = close + 2;
+                    continue;
+                }
+            }
+            pos += 2;
+            continue;
+        }
+        if (c == '`') {
+            std::size_t ticks = 1;
+            while (pos + ticks < n && line[pos + ticks] == '`') ++ticks;
+            const auto close = (ticks == 1)
+                ? find_byte_simd(line.data(), pos + 1, n, '`')
+                : line.find(line.substr(pos, ticks), pos + ticks);
+            if (close != std::string_view::npos) {
+                pos = close + ticks;
+                continue;
+            }
+            pos += ticks;
+            continue;
+        }
+        if (c == '$') {
+            std::size_t dlen = 0;
+            std::size_t close = 0;
+            if (find_inline_dollar_math_md(line, pos, dlen, close, dol1_fail, dol2_fail)) {
+                pos = close + dlen;
+                continue;
+            }
+            pos += (pos + 1 < n && line[pos + 1] == '$') ? 2uz : 1uz;
+            continue;
+        }
+        if (c == ']') {
+            result = pos;
+            break;
+        }
+        ++pos;
+    }
+    cache.scanned_special = sp;
+    cache.scanned_rb = result;
+    return result;
+}
+
 void render_inlines(MdOut& out, std::string_view line, const HtmlRenderOptions& opts, bool* saw_math = nullptr, int depth = 0) {
     constexpr int kMaxInlineDepth = 32;
     if (depth >= kMaxInlineDepth) {
@@ -542,12 +801,13 @@ void render_inlines(MdOut& out, std::string_view line, const HtmlRenderOptions& 
     std::uint16_t no_close_mask = 0;
     std::uint64_t no_close_ticks_mask = 0;
     std::size_t no_close_long_tick_min = std::string_view::npos;
-    std::size_t cached_next_rb = 0;
-    bool cached_rb_valid = false;
+    std::size_t dol1_fail_until = 0;
+    std::size_t dol2_fail_until = 0;
+    std::size_t next_latex_paren = 0;
+    std::size_t next_latex_bracket = 0;
+    LinkLabelScanCache link_cache{};
     std::size_t cached_next_rp = 0;
     bool cached_rp_valid = false;
-    constexpr std::uint16_t kNoDol1   = 1u << 1;
-    constexpr std::uint16_t kNoDol2   = 1u << 2;
     constexpr std::uint16_t kNoRBrack = 1u << 3;
     constexpr std::uint16_t kNoRParen = 1u << 4;
     constexpr std::uint16_t kNoStar2  = 1u << 5;
@@ -572,7 +832,24 @@ void render_inlines(MdOut& out, std::string_view line, const HtmlRenderOptions& 
             case '\'': out.append("&#39;", 5); ++i; continue;
             case '\\':
                 if (i + 1 < n) {
-                    append_html_escaped_char(out, line[i + 1]);
+                    const char next_ch = line[i + 1];
+                    if (next_ch == '(' || next_ch == '[') {
+                        std::size_t& cursor = (next_ch == '(') ? next_latex_paren : next_latex_bracket;
+                        if (cursor < i + 2) {
+                            const std::string_view needle = (next_ch == '(') ? std::string_view{"\\)"} : std::string_view{"\\]"};
+                            cursor = line.find(needle, i + 2);
+                        }
+                        if (cursor != std::string_view::npos && cursor > i + 2) {
+                            if (saw_math) *saw_math = true;
+                            if (next_ch == '[') out.append("<span class=\"fsus-math-display\">", 32);
+                            else out.append("<span class=\"fsus-math-inline\">", 31);
+                            append_html_escaped(out, line.substr(i + 2, cursor - (i + 2)));
+                            out.append("</span>", 7);
+                            i = cursor + 2;
+                            continue;
+                        }
+                    }
+                    append_html_escaped_char(out, next_ch);
                     i += 2;
                     continue;
                 }
@@ -602,23 +879,21 @@ void render_inlines(MdOut& out, std::string_view line, const HtmlRenderOptions& 
                 continue;
             }
             case '$': {
-                const bool dbl = (i + 1 < n && line[i + 1] == '$');
-                const std::uint16_t bit = dbl ? kNoDol2 : kNoDol1;
-                if ((no_close_mask & bit) == 0) {
-                    const std::size_t dlen = dbl ? 2uz : 1uz;
-                    const auto close = dbl
-                        ? find_double_byte_simd(line.data(), i + 2, n, '$')
-                        : find_byte_simd(line.data(), i + 1, n, '$');
-                    if (close != std::string_view::npos && close > i + dlen) {
-                        if (saw_math) *saw_math = true;
-                        if (dbl) out.append("<span class=\"fsus-math-display\">", 32);
-                        else out.append("<span class=\"fsus-math-inline\">", 31);
-                        append_html_escaped(out, line.substr(i + dlen, close - (i + dlen)));
-                        out.append("</span>", 7);
-                        i = close + dlen;
-                        continue;
-                    }
-                    if (close == std::string_view::npos) no_close_mask |= bit;
+                std::size_t dlen = 0;
+                std::size_t close = 0;
+                if (find_inline_dollar_math_md(line, i, dlen, close, dol1_fail_until, dol2_fail_until)) {
+                    if (saw_math) *saw_math = true;
+                    if (dlen == 2) out.append("<span class=\"fsus-math-display\">", 32);
+                    else out.append("<span class=\"fsus-math-inline\">", 31);
+                    append_html_escaped(out, line.substr(i + dlen, close - (i + dlen)));
+                    out.append("</span>", 7);
+                    i = close + dlen;
+                    continue;
+                }
+                if (i + 1 < n && line[i + 1] == '$') {
+                    out.append("$$", 2);
+                    i += 2;
+                    continue;
                 }
                 break;
             }
@@ -627,15 +902,14 @@ void render_inlines(MdOut& out, std::string_view line, const HtmlRenderOptions& 
                 const bool is_img = (ch == '!');
                 if ((!is_img || (i + 1 < n && line[i + 1] == '[')) &&
                     (no_close_mask & (kNoRBrack | kNoRParen)) == 0) {
-                    std::size_t lb = is_img ? (i + 1) : i;
-                    std::size_t rb;
-                    if (cached_rb_valid && cached_next_rb > lb) {
-                        rb = cached_next_rb;
-                    } else {
-                        rb = find_byte_simd(line.data(), lb + 1, n, ']');
-                        cached_next_rb = rb;
-                        cached_rb_valid = (rb != std::string_view::npos);
-                    }
+                    const std::size_t lb = is_img ? (i + 1) : i;
+                    const std::size_t rb = is_img
+                        ? (link_cache.rb_valid && link_cache.next_rb > lb
+                            ? link_cache.next_rb
+                            : (link_cache.next_rb = find_byte_simd(line.data(), lb + 1, n, ']'),
+                               link_cache.rb_valid = (link_cache.next_rb != std::string_view::npos),
+                               link_cache.next_rb))
+                        : find_link_label_end_md(line, lb, link_cache);
                     if (rb == std::string_view::npos) {
                         no_close_mask |= kNoRBrack;
                     } else if (rb + 1 < n && line[rb + 1] == '(') {
@@ -678,10 +952,10 @@ void render_inlines(MdOut& out, std::string_view line, const HtmlRenderOptions& 
             }
             case '*':
             case '_': {
-                if (i + 1 < n && line[i + 1] == ch) {
+                if (i + 1 < n && line[i + 1] == ch && i + 2 < n && !is_md_ws(line[i + 2])) {
                     const std::uint16_t bit = (ch == '*') ? kNoStar2 : kNoUnder2;
                     if ((no_close_mask & bit) == 0) {
-                        const auto close = find_double_byte_simd(line.data(), i + 2, n, ch);
+                        const auto close = find_delim_skipping_code_and_math(line, i + 2, ch, 2);
                         if (close != std::string_view::npos && close > i + 2) {
                             out.append("<strong>", 8);
                             render_sub_inline(line.substr(i + 2, close - (i + 2)));
@@ -692,17 +966,19 @@ void render_inlines(MdOut& out, std::string_view line, const HtmlRenderOptions& 
                         if (close == std::string_view::npos) no_close_mask |= bit;
                     }
                 }
-                const std::uint16_t bit1 = (ch == '*') ? kNoStar1 : kNoUnder1;
-                if ((no_close_mask & bit1) == 0) {
-                    auto close = find_byte_simd(line.data(), i + 1, n, ch);
-                    if (close != std::string_view::npos && close > i + 1) {
-                        out.append("<em>", 4);
-                        render_sub_inline(line.substr(i + 1, close - (i + 1)));
-                        out.append("</em>", 5);
-                        i = close + 1;
-                        continue;
+                if (i + 1 < n && !is_md_ws(line[i + 1])) {
+                    const std::uint16_t bit1 = (ch == '*') ? kNoStar1 : kNoUnder1;
+                    if ((no_close_mask & bit1) == 0) {
+                        const auto close = find_delim_skipping_code_and_math(line, i + 1, ch, 1);
+                        if (close != std::string_view::npos && close > i + 1) {
+                            out.append("<em>", 4);
+                            render_sub_inline(line.substr(i + 1, close - (i + 1)));
+                            out.append("</em>", 5);
+                            i = close + 1;
+                            continue;
+                        }
+                        if (close == std::string_view::npos) no_close_mask |= bit1;
                     }
-                    if (close == std::string_view::npos) no_close_mask |= bit1;
                 }
                 break;
             }
@@ -748,8 +1024,47 @@ TableCells split_table_cells(std::string_view row) noexcept {
 
     TableCells cells{};
     std::size_t start = 0;
+    std::size_t dol1_fail = 0;
+    std::size_t dol2_fail = 0;
     for (std::size_t i = 0; i <= row.size(); ++i) {
-        if (i == row.size() || (row[i] == '|' && (i == 0 || row[i - 1] != '\\'))) {
+        if (i < row.size()) {
+            const char c = row[i];
+            if (c == '\\' && i + 1 < row.size()) {
+                if (row[i + 1] == '(' || row[i + 1] == '[') {
+                    const std::string_view needle = (row[i + 1] == '(') ? std::string_view{"\\)"} : std::string_view{"\\]"};
+                    if (const auto close = row.find(needle, i + 2); close != std::string_view::npos) {
+                        i = close + 1;
+                        continue;
+                    }
+                }
+                ++i;
+                continue;
+            }
+            if (c == '`') {
+                std::size_t ticks = 1;
+                while (i + ticks < row.size() && row[i + ticks] == '`') ++ticks;
+                const auto close = (ticks == 1)
+                    ? find_byte_simd(row.data(), i + 1, row.size(), '`')
+                    : row.find(row.substr(i, ticks), i + ticks);
+                if (close != std::string_view::npos) {
+                    i = close + ticks - 1;
+                    continue;
+                }
+                i += ticks - 1;
+                continue;
+            }
+            if (c == '$') {
+                std::size_t dlen = 0;
+                std::size_t close = 0;
+                if (find_inline_dollar_math_md(row, i, dlen, close, dol1_fail, dol2_fail)) {
+                    i = close + dlen - 1;
+                    continue;
+                }
+                if (i + 1 < row.size() && row[i + 1] == '$') ++i;
+                continue;
+            }
+        }
+        if (i == row.size() || row[i] == '|') {
             auto c = row.substr(start, i - start);
             while (!c.empty() && (c.front() == ' ' || c.front() == '\t')) c.remove_prefix(1);
             while (!c.empty() && (c.back() == ' ' || c.back() == '\t')) c.remove_suffix(1);
@@ -1094,44 +1409,61 @@ scan_markdown(std::string_view markdown, bool enforce_author_budget) {
             } else if (trimmed == "$$") {
                 in_math_block = true;
                 if constexpr (CollectFeatures) analysis.features.has_math = true;
-            } else if (!trimmed.empty() && trimmed.front() == '#') {
-                int lvl = 0;
-                while (static_cast<std::size_t>(lvl) < trimmed.size() && lvl < 7 && trimmed[static_cast<std::size_t>(lvl)] == '#') {
-                    ++lvl;
-                }
-                if (lvl >= 1 && lvl <= 6 && (static_cast<std::size_t>(lvl) == trimmed.size() ||
-                    trimmed[static_cast<std::size_t>(lvl)] == ' ' || trimmed[static_cast<std::size_t>(lvl)] == '\t')) {
-                    if (enforce_author_budget && ++heading_count > MaxHeadingsCount) {
-                        throw AuthorHeadingBudgetError();
+            } else {
+                bool is_atx_heading = false;
+                if (!trimmed.empty() && trimmed.front() == '#') {
+                    int lvl = 0;
+                    while (static_cast<std::size_t>(lvl) < trimmed.size() && lvl < 7 && trimmed[static_cast<std::size_t>(lvl)] == '#') {
+                        ++lvl;
                     }
-                    if constexpr (CollectFeatures) {
-                        std::string_view htext = trimmed.substr(static_cast<std::size_t>(lvl));
-                        while (!htext.empty() && (htext.front() == ' ' || htext.front() == '\t')) htext.remove_prefix(1);
-                        while (!htext.empty() && (htext.back() == ' ' || htext.back() == '\t')) htext.remove_suffix(1);
-                        while (!htext.empty() && htext.back() == '#') htext.remove_suffix(1);
-                        while (!htext.empty() && (htext.back() == ' ' || htext.back() == '\t')) htext.remove_suffix(1);
-                        const auto clean = strip_inline_markdown_to_text(htext, analysis.inline_scratch);
-                        std::string slug = make_slug(clean, analysis.slug_counts);
-                        analysis.features.headings.push_back(HeadingItem{
-                            .level = lvl,
-                            .line_number = analysis.line_no,
-                            .byte_offset = static_cast<std::uint32_t>(pos),
-                            .byte_length = static_cast<std::uint32_t>(raw_line.size()),
-                            .text = std::string(clean),
-                            .slug = std::move(slug),
-                        });
+                    if (lvl >= 1 && lvl <= 6 && (static_cast<std::size_t>(lvl) == trimmed.size() ||
+                        trimmed[static_cast<std::size_t>(lvl)] == ' ' || trimmed[static_cast<std::size_t>(lvl)] == '\t')) {
+                        is_atx_heading = true;
+                        if (enforce_author_budget && ++heading_count > MaxHeadingsCount) {
+                            throw AuthorHeadingBudgetError();
+                        }
+                        if constexpr (CollectFeatures) {
+                            std::string_view htext = trimmed.substr(static_cast<std::size_t>(lvl));
+                            while (!htext.empty() && (htext.front() == ' ' || htext.front() == '\t')) htext.remove_prefix(1);
+                            while (!htext.empty() && (htext.back() == ' ' || htext.back() == '\t')) htext.remove_suffix(1);
+                            while (!htext.empty() && htext.back() == '#') htext.remove_suffix(1);
+                            while (!htext.empty() && (htext.back() == ' ' || htext.back() == '\t')) htext.remove_suffix(1);
+                            const auto clean = strip_inline_markdown_to_text(htext, analysis.inline_scratch);
+                            std::string slug = make_slug(clean, analysis.slug_counts);
+                            analysis.features.headings.push_back(HeadingItem{
+                                .level = lvl,
+                                .line_number = analysis.line_no,
+                                .byte_offset = static_cast<std::uint32_t>(pos),
+                                .byte_length = static_cast<std::uint32_t>(raw_line.size()),
+                                .text = std::string(clean),
+                                .slug = std::move(slug),
+                            });
+                        }
                     }
                 }
-            } else if constexpr (CollectFeatures) {
-                auto& feat = analysis.features;
-                if (!feat.has_task_list &&
-                    (trimmed.starts_with("- [ ] ") || trimmed.starts_with("- [x] ") || trimmed.starts_with("- [X] ") ||
-                     trimmed.starts_with("* [ ] ") || trimmed.starts_with("* [x] "))) {
-                    feat.has_task_list = true;
+                if constexpr (CollectFeatures) {
+                    auto& feat = analysis.features;
+                    if (!is_atx_heading) {
+                        if (!feat.has_task_list &&
+                            (trimmed.starts_with("- [ ] ") || trimmed.starts_with("- [x] ") || trimmed.starts_with("- [X] ") ||
+                             trimmed.starts_with("* [ ] ") || trimmed.starts_with("* [x] "))) {
+                            feat.has_task_list = true;
+                        }
+                        if (!feat.has_table && find_byte_simd(trimmed.data(), 0, trimmed.size(), '|') != std::string_view::npos) {
+                            feat.has_table = true;
+                        }
+                    }
+                    if (!feat.has_footnote && trimmed.find("[^") != std::string_view::npos) feat.has_footnote = true;
+                    if (!feat.has_math) {
+                        if (find_byte_simd(trimmed.data(), 0, trimmed.size(), '$') != std::string_view::npos &&
+                            (trimmed.find("$$") != std::string_view::npos || has_inline_dollar_math_md(trimmed))) {
+                            feat.has_math = true;
+                        } else if (find_byte_simd(trimmed.data(), 0, trimmed.size(), '\\') != std::string_view::npos &&
+                                   (trimmed.find("\\(") != std::string_view::npos || trimmed.find("\\[") != std::string_view::npos)) {
+                            feat.has_math = true;
+                        }
+                    }
                 }
-                if (!feat.has_footnote && trimmed.find("[^") != std::string_view::npos) feat.has_footnote = true;
-                if (!feat.has_math && find_byte_simd(trimmed.data(), 0, trimmed.size(), '$') != std::string_view::npos) feat.has_math = true;
-                if (!feat.has_table && find_byte_simd(trimmed.data(), 0, trimmed.size(), '|') != std::string_view::npos) feat.has_table = true;
             }
         }
 

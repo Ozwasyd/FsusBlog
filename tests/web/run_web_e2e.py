@@ -65,10 +65,40 @@ def main() -> int:
                    + aeds_text(s.art_title) + aeds_text(s.art_body))
         status, _, _, response = s.req("POST", "/api/v2/authoring/publish.aeds", encode_aeds(32771, publish), auth)
         assert status == 200 and decode_aeds(response)[0] == 32770
+
+        def publish_extra(title: str, body: str) -> int:
+            save_pay = struct.pack("<iq", 0, 0) + uuid.uuid4().bytes + aeds_text(title) + aeds_text(body)
+            st, _, _, raw = s.req("POST", "/api/v2/authoring/save.aeds", encode_aeds(32771, save_pay), auth)
+            assert st == 200
+            extra_id, extra_rev = struct.unpack_from("<iq", decode_aeds(raw)[1], 0)
+            pub_pay = struct.pack("<iq", extra_id, extra_rev) + uuid.uuid4().bytes + aeds_text(title) + aeds_text(body)
+            st, _, _, raw = s.req("POST", "/api/v2/authoring/publish.aeds", encode_aeds(32771, pub_pay), auth)
+            assert st == 200 and decode_aeds(raw)[0] == 32770
+            return extra_id
+
+        math_id = publish_extra(
+            "Inline and nested LaTeX reading fixture",
+            "## Theorem $a^2 + b^2 = c^2$\n\n"
+            "Inline dollar $E = mc^2$ and paren \\(\\alpha + \\beta = \\gamma\\) formulas stay inline.\n\n"
+            "Nested emphasis: **$a_1 + a_2 = b_1$**, *$a * b$*, _$x_1 + x_2$_ and *\\(c * d\\)*.\n\n"
+            "Nested link: [formula $f(x) = x[0] + \\frac{1}{2}$](/archive) and [paren \\(\\sqrt{2}\\)](/archive).\n\n"
+            "Complex inline KaTeX: **$\\begin{pmatrix} 1 & 2 \\\\ 3 & 4 \\end{pmatrix}$** stays rendered.\n\n"
+            "Literal currency prices $5 and $10 stay plain text.\n",
+        )
+        math_table_id = publish_extra(
+            "Table inline LaTeX fixture",
+            "| Expression | Norm |\n"
+            "| --- | --- |\n"
+            "| \\(\\frac{1}{2}\\) | $|x|$ |\n"
+            "| **$a_1 + a_2$** | $x^2 + y^2$ |\n",
+        )
+
         env = os.environ.copy()
         env["FSUSBLOG_E2E_ORIGIN"] = s.origin
         env["FSUSBLOG_E2E_ARTICLE_ID"] = str(art_id)
         env["FSUSBLOG_E2E_LONG_ARTICLE_ID"] = str(long_id)
+        env["FSUSBLOG_E2E_MATH_ARTICLE_ID"] = str(math_id)
+        env["FSUSBLOG_E2E_MATH_TABLE_ARTICLE_ID"] = str(math_table_id)
         env["FSUSBLOG_E2E_ARTICLE_TITLE"] = s.art_title
         # Each project and CI retry gets an unused one-time ticket for a separate principal.
         projects = ("desktop-light", "desktop-dark", "mobile-light", "mobile-dark")

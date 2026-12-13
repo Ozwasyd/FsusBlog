@@ -201,6 +201,14 @@ void test_markdown_inline_run_boundaries() {
         Pair{R"(\*&)", "*&amp;"},
         Pair{"`a<&`", "<code>a&lt;&amp;</code>"},
         Pair{"$x+y$", "<span class=\"fsus-math-inline\">x+y</span>"},
+        Pair{R"(\(x+y\))", "<span class=\"fsus-math-inline\">x+y</span>"},
+        Pair{R"(\[x+y\])", "<span class=\"fsus-math-display\">x+y</span>"},
+        Pair{"*$a * b$*", "<em><span class=\"fsus-math-inline\">a * b</span></em>"},
+        Pair{R"(*\(a * b\)*)", "<em><span class=\"fsus-math-inline\">a * b</span></em>"},
+        Pair{"_$x_1 + x_2$_", "<em><span class=\"fsus-math-inline\">x_1 + x_2</span></em>"},
+        Pair{"**$a_1 + a_2$**", "<strong><span class=\"fsus-math-inline\">a_1 + a_2</span></strong>"},
+        Pair{"[公式 $a[0]$](/docs)", "<a href=\"/docs\" rel=\"noopener noreferrer\">公式 <span class=\"fsus-math-inline\">a[0]</span></a>"},
+        Pair{"Price is $5 and $10, $5+$10", "Price is $5 and $10, $5+$10"},
         Pair{"[ok](/docs)", "<a href=\"/docs\" rel=\"noopener noreferrer\">ok</a>"},
         Pair{"![图](/image)", "<img src=\"/image\" alt=\"图\" loading=\"lazy\" />"},
         Pair{"**bold** _em_ ~~old~~", "<strong>bold</strong> <em>em</em> <del>old</del>"},
@@ -218,6 +226,27 @@ void test_markdown_inline_run_boundaries() {
             check(markdown::render_safe_html(line) == expected, "Markdown plain runs stop at inline syntax and escaping");
         }
     }
+
+    // analyze_markdown detects \(...\), \[...\], and $...$ math while ignoring literal currency
+    check(markdown::analyze_markdown(R"(Inline \(x^2\) only)").has_math,
+          "analyze_markdown detects \\(...\\) math so SFC standalone pilot defers to FsusMarkdownRenderer");
+    check(markdown::analyze_markdown(R"(Display \[x^2\] only)").has_math,
+          "analyze_markdown detects \\[...\\] math so SFC standalone pilot defers to FsusMarkdownRenderer");
+    check(markdown::analyze_markdown("Inline **$x_1 + x_2$**").has_math,
+          "analyze_markdown detects nested inline $...$ math");
+    check(markdown::analyze_markdown("## Theorem $a^2 + b^2 = c^2$").has_math,
+          "analyze_markdown detects inline $...$ math inside ATX headings");
+    check(markdown::analyze_markdown(R"(## Theorem \(e^{i\pi}+1=0\))").has_math,
+          "analyze_markdown detects inline \\(...\\) math inside ATX headings");
+    check(!markdown::analyze_markdown("Price is $5 and $10, total $15.").has_math,
+          "analyze_markdown does not misclassify plain currency amounts as LaTeX math");
+    check(markdown::render_safe_html("| Expr | Abs |\n| --- | --- |\n| \\(x^2\\) | $|x|$ |\n")
+              .contains("<td><span class=\"fsus-math-inline\">x^2</span></td><td><span class=\"fsus-math-inline\">|x|</span></td>"),
+          "SSR GFM table cells preserve inline LaTeX delimiters and pipes inside math");
+    std::string adv_brackets = std::string(40000, '[') + "$a[0]$]";
+    check(markdown::render_safe_html(adv_brackets)
+              .contains("<span class=\"fsus-math-inline\">a[0]</span>]"),
+          "Unclosed brackets preceding inline math stay O(N) and preserve math rendering");
 }
 
 void test_article_prose_groups() {
