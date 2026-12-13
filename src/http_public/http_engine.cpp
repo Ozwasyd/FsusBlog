@@ -662,6 +662,18 @@ struct HttpServer::Impl : std::enable_shared_from_this<Impl> {
     ShardedGcraLimiter gcra_limiter;
 
     ShardedServerStats server_stats;
+    struct StaticCacheCounters {
+        std::atomic<std::uint64_t> reads{0};
+        std::atomic<std::uint64_t> hashes{0};
+        std::atomic<std::uint64_t> gzips{0};
+        std::atomic<std::uint64_t> map_copies{0};
+        std::atomic<std::uint64_t> rcu_publications{0};
+        std::atomic<std::uint64_t> admission_rejections{0};
+        std::atomic<std::uint64_t> coalesced_waits{0};
+        std::atomic<std::uint64_t> stale_drops{0};
+    };
+    const std::shared_ptr<StaticCacheCounters> static_cache_counters = std::make_shared<StaticCacheCounters>();
+    std::function<void()> cancel_static_cache;
     alignas(kCacheLine) std::atomic<std::uint8_t> live_pressure{0};
     alignas(kCacheLine) std::atomic<std::int64_t> last_pressure_eval_ns{0};
 
@@ -2400,7 +2412,11 @@ HttpServer::HttpServer(Router& router, RequestPipelineConfig pipeline_cfg)
     if (!impl_->cfg.web_dist_dir.empty()) {
         constexpr std::size_t kMinCachedBytes = 512;
         constexpr std::size_t kMaxFileBytes = 2 * 1024 * 1024;
-        constexpr std::size_t kMaxCacheBytes = 64 * 1024 * 1024;
+        constexpr std::size_t kMaxWaitersPerKey = 64;
+        const std::size_t max_cache_bytes = impl_->cfg.static_dist_cache_max_bytes;
+        const std::size_t max_inflight_keys = std::max<std::size_t>(1, impl_->cfg.static_dist_inflight_max_keys);
+        const std::size_t max_inflight_waiters = std::max<std::size_t>(1, impl_->cfg.static_dist_inflight_max_waiters);
+        const std::size_t max_inflight_bytes = std::max<std::size_t>(kMaxFileBytes, impl_->cfg.static_dist_inflight_max_bytes);
         struct StaticDistAsset {
             std::uint64_t dev = 0;
             std::uint64_t ino = 0;
@@ -2410,24 +2426,90 @@ HttpServer::HttpServer(Router& router, RequestPipelineConfig pipeline_cfg)
             std::string etag;
             std::vector<std::uint8_t> raw;
             std::vector<std::uint8_t> gzip;
+            bool gzip_attempted = false;
+            bool negotiates_gzip = true;
             mutable std::atomic<std::uint64_t> verified_epoch{0};
+        };
+        struct VersionedAssetKey {
+            std::string rel;
+            std::uint64_t dev = 0;
+            std::uint64_t ino = 0;
+            std::size_t size = 0;
+            std::int64_t mtime_ns = 0;
+            bool operator==(const VersionedAssetKey&) const noexcept = default;
+        };
+        struct VersionedAssetKeyHash {
+            std::size_t operator()(const VersionedAssetKey& k) const noexcept {
+                std::size_t h = TransparentStrHash{}(k.rel);
+                auto mix = [&h](std::uint64_t v) noexcept {
+                    v ^= v >> 33;
+                    v *= 0xff51afd7ed558ccdULL;
+                    v ^= v >> 33;
+                    h ^= static_cast<std::size_t>(v) + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2);
+                };
+                mix(k.dev);
+                mix(k.ino);
+                mix(static_cast<std::uint64_t>(k.size));
+                mix(static_cast<std::uint64_t>(k.mtime_ns));
+                return h;
+            }
+        };
+        struct InflightBuild {
+            std::mutex mu;
+            std::condition_variable cv;
+            bool done = false;
+            bool cancelled = false;
+            std::shared_ptr<const StaticDistAsset> result;
+            std::size_t reserved_bytes = 0;
+            std::size_t waiters = 0;
         };
         struct StaticDistCache {
             using AssetMap = std::unordered_map<std::string, std::shared_ptr<const StaticDistAsset>, TransparentStrHash, std::equal_to<>>;
 
             std::string dist_root;
+            std::size_t max_cache_bytes = 64 * 1024 * 1024;
+            std::size_t max_inflight_keys = 64;
+            std::size_t max_inflight_waiters = 256;
+            std::size_t max_inflight_bytes = 32 * 1024 * 1024;
+            std::function<void(std::string_view, std::uint64_t, std::size_t)> build_hook;
+            std::shared_ptr<Impl::StaticCacheCounters> counters;
             sys::DirWatcher dir_watcher;
             std::atomic<std::uint64_t> dirty_epoch{1};
             WaitFreeStripedRcu<AssetMap, 32, 8> map_rcu;
             std::mutex writer_mu;
             std::shared_ptr<const AssetMap> canonical_map = std::make_shared<AssetMap>();
-            StaticDistCacheBudget budget{kMaxCacheBytes};
+            StaticDistCacheBudget budget;
+
+            std::mutex inflight_mu;
+            std::unordered_map<VersionedAssetKey, std::shared_ptr<InflightBuild>, VersionedAssetKeyHash> inflight;
+            std::size_t inflight_bytes = 0;
+            std::size_t inflight_total_waiters = 0;
+            bool shutting_down = false;
+
+            explicit StaticDistCache(std::size_t cache_limit) noexcept : max_cache_bytes(cache_limit), budget(cache_limit) {}
 
             static bool is_compressible_ext(std::string_view p) noexcept {
                 return p.ends_with(".js") || p.ends_with(".mjs") || p.ends_with(".css") ||
                        p.ends_with(".html") || p.ends_with(".svg") || p.ends_with(".json") ||
                        p.ends_with(".wasm") || p.ends_with(".webmanifest") ||
                        p.ends_with(".xml") || p.ends_with(".txt") || p.ends_with(".map");
+            }
+
+            void cancel_all_inflight() noexcept {
+                std::vector<std::shared_ptr<InflightBuild>> active;
+                {
+                    std::lock_guard lk(inflight_mu);
+                    shutting_down = true;
+                    active.reserve(inflight.size());
+                    for (auto& [_, entry] : inflight) active.push_back(entry);
+                }
+                for (auto& entry : active) {
+                    {
+                        std::lock_guard elk(entry->mu);
+                        entry->cancelled = true;
+                    }
+                    entry->cv.notify_all();
+                }
             }
 
             std::string parent_dir_for(std::string_view rel) const {
@@ -2457,7 +2539,8 @@ HttpServer::HttpServer(Router& router, RequestPipelineConfig pipeline_cfg)
             }
 
             std::shared_ptr<const StaticDistAsset> build_asset(
-                std::string_view rel, sys::RegularFile& opened, std::uint64_t epoch) const {
+                std::string_view rel, sys::RegularFile& opened, std::uint64_t epoch, bool compress) const {
+                if (counters) counters->reads.fetch_add(1, std::memory_order_relaxed);
                 auto raw = opened.file.read_all(kMaxFileBytes);
                 if (raw.size() != opened.size) return nullptr;
                 auto asset = std::make_shared<StaticDistAsset>();
@@ -2466,11 +2549,17 @@ HttpServer::HttpServer(Router& router, RequestPipelineConfig pipeline_cfg)
                 asset->size = opened.size;
                 asset->mtime_ns = opened.mtime_ns;
                 asset->mime = std::string(guess_static_mime(rel));
+                if (counters) counters->hashes.fetch_add(1, std::memory_order_relaxed);
                 const auto dig = crypto::Sha256::hash(raw);
                 asset->etag = "W/\"" + to_lower_hex(std::span<const std::uint8_t>(dig.data(), 12)) + "\"";
-                auto gz = zip::gzip_compress(raw, 6);
-                if (!gz.empty() && gz.size() + 64 < raw.size()) {
-                    asset->gzip = std::move(gz);
+                asset->negotiates_gzip = true;
+                if (compress) {
+                    if (counters) counters->gzips.fetch_add(1, std::memory_order_relaxed);
+                    auto gz = zip::gzip_compress(raw, 6);
+                    if (!gz.empty() && gz.size() + 64 < raw.size()) {
+                        asset->gzip = std::move(gz);
+                    }
+                    asset->gzip_attempted = true;
                 }
                 asset->raw = std::move(raw);
                 asset->verified_epoch.store(epoch, std::memory_order_release);
@@ -2500,11 +2589,11 @@ HttpServer::HttpServer(Router& router, RequestPipelineConfig pipeline_cfg)
                         !is_compressible_ext(rel)) {
                         continue;
                     }
-                    if (budget.used() + st.size > kMaxCacheBytes) continue;
+                    if (st.size > max_cache_bytes || budget.used() > max_cache_bytes - st.size) continue;
                     try {
                         auto opened = sys::try_open_static_file(dist_root, rel);
                         if (!opened) continue;
-                        if (auto asset = build_asset(rel, *opened, init_epoch)) {
+                        if (auto asset = build_asset(rel, *opened, init_epoch, true)) {
                             const auto cost = asset->raw.size() + asset->gzip.size();
                             if (budget.try_replace(0, cost)) {
                                 staging.emplace(rel, std::move(asset));
@@ -2514,26 +2603,83 @@ HttpServer::HttpServer(Router& router, RequestPipelineConfig pipeline_cfg)
                 }
             }
 
-            void retain(std::string_view rel, const std::shared_ptr<const StaticDistAsset>& fresh, std::uint64_t epoch) {
-                std::lock_guard lock(writer_mu);
-                const bool watched = watch_dir_locked(parent_dir_for(rel));
-                fresh->verified_epoch.store(watched ? epoch : 0, std::memory_order_release);
+            void evict_locked(std::string_view rel) {
+                auto cur_it = canonical_map->find(rel);
+                if (cur_it == canonical_map->end()) return;
                 auto next_map = std::make_shared<AssetMap>(*canonical_map);
+                if (counters) counters->map_copies.fetch_add(1, std::memory_order_relaxed);
                 auto it = next_map->find(rel);
-                if (it == next_map->end()) {
-                    it = next_map->try_emplace(std::string(rel)).first;
-                }
-                const auto& previous = it->second;
-                const auto old_cost = previous ? previous->raw.size() + previous->gzip.size() : 0;
-                const auto fresh_cost = fresh->raw.size() + fresh->gzip.size();
-                if (budget.try_replace(old_cost, fresh_cost)) {
-                    it->second = fresh;
-                } else {
+                if (it != next_map->end()) {
+                    const auto old_cost = it->second ? it->second->raw.size() + it->second->gzip.size() : 0;
                     next_map->erase(it);
                     budget.release(old_cost);
+                    canonical_map = next_map;
+                    map_rcu.store(std::move(next_map));
+                    if (counters) counters->rcu_publications.fetch_add(1, std::memory_order_relaxed);
                 }
-                canonical_map = next_map;
-                map_rcu.store(std::move(next_map));
+            }
+
+            void retain(std::string_view rel, const std::shared_ptr<const StaticDistAsset>& fresh) {
+                std::lock_guard lock(writer_mu);
+                // Re-validate the current on-disk file version (no-follow) so a slow/paused builder
+                // can never overwrite a newer atomic replacement, deletion, or symlink.
+                auto current_file = sys::try_open_static_file(dist_root, rel);
+                if (!current_file) {
+                    if (counters) counters->stale_drops.fetch_add(1, std::memory_order_relaxed);
+                    evict_locked(rel);
+                    return;
+                }
+                if (current_file->dev != fresh->dev || current_file->ino != fresh->ino ||
+                    current_file->size != fresh->size || current_file->mtime_ns != fresh->mtime_ns) {
+                    if (counters) counters->stale_drops.fetch_add(1, std::memory_order_relaxed);
+                    if (auto cur_it = canonical_map->find(rel); cur_it != canonical_map->end() && cur_it->second &&
+                        (cur_it->second->dev != current_file->dev || cur_it->second->ino != current_file->ino ||
+                         cur_it->second->size != current_file->size || cur_it->second->mtime_ns != current_file->mtime_ns)) {
+                        evict_locked(rel);
+                    }
+                    return;
+                }
+
+                if (dir_watcher.valid() && dir_watcher.has_pending_nonblocking()) {
+                    dirty_epoch.fetch_add(1, std::memory_order_seq_cst);
+                    (void)dir_watcher.poll_dirty();
+                }
+                const std::uint64_t cur_epoch = dirty_epoch.load(std::memory_order_acquire);
+                const bool watched = watch_dir_locked(parent_dir_for(rel));
+                fresh->verified_epoch.store(watched ? cur_epoch : 0, std::memory_order_release);
+
+                auto cur_it = canonical_map->find(rel);
+                const bool existed = (cur_it != canonical_map->end());
+                if (existed && cur_it->second &&
+                    cur_it->second->dev == fresh->dev && cur_it->second->ino == fresh->ino &&
+                    cur_it->second->size == fresh->size && cur_it->second->mtime_ns == fresh->mtime_ns) {
+                    if (watched) cur_it->second->verified_epoch.store(cur_epoch, std::memory_order_release);
+                    return;
+                }
+
+                const auto old_cost = (existed && cur_it->second)
+                    ? (cur_it->second->raw.size() + cur_it->second->gzip.size())
+                    : 0;
+                const auto fresh_cost = fresh->raw.size() + fresh->gzip.size();
+
+                // Check admission BEFORE copying AssetMap.
+                if (budget.try_replace(old_cost, fresh_cost)) {
+                    auto next_map = std::make_shared<AssetMap>(*canonical_map);
+                    if (counters) counters->map_copies.fetch_add(1, std::memory_order_relaxed);
+                    next_map->insert_or_assign(std::string(rel), fresh);
+                    canonical_map = next_map;
+                    map_rcu.store(std::move(next_map));
+                    if (counters) counters->rcu_publications.fetch_add(1, std::memory_order_relaxed);
+                    return;
+                }
+
+                if (counters) counters->admission_rejections.fetch_add(1, std::memory_order_relaxed);
+                if (!existed) {
+                    // Rejected new key: do not copy or republish the index!
+                    return;
+                }
+                // Rejected replacement: invalidate stale entry so old bytes are never served.
+                evict_locked(rel);
             }
 
             void evict(std::string_view rel) {
@@ -2542,23 +2688,16 @@ HttpServer::HttpServer(Router& router, RequestPipelineConfig pipeline_cfg)
                     if (!g || g->find(rel) == g->end()) return;
                 }
                 std::lock_guard lock(writer_mu);
-                auto cur_it = canonical_map->find(rel);
-                if (cur_it == canonical_map->end()) return;
-                auto next_map = std::make_shared<AssetMap>(*canonical_map);
-                auto it = next_map->find(rel);
-                if (it != next_map->end()) {
-                    const auto old_cost = it->second ? it->second->raw.size() + it->second->gzip.size() : 0;
-                    next_map->erase(it);
-                    budget.release(old_cost);
-                    canonical_map = next_map;
-                    map_rcu.store(std::move(next_map));
-                }
+                evict_locked(rel);
             }
 
             std::shared_ptr<const StaticDistAsset> get_or_refresh(
-                std::string_view rel, sys::RegularFile& opened, std::uint64_t cur_epoch) {
+                std::string_view rel, sys::RegularFile& opened, std::uint64_t cur_epoch, bool want_gzip) {
+                // 1. Wait-free RCU hit check
+                bool had_stale_entry = false;
+                std::size_t existing_cost = 0;
                 if (auto g = map_rcu.read_guard(); g) {
-                    if (auto it = g->find(rel); it != g->end()) {
+                    if (auto it = g->find(rel); it != g->end() && it->second) {
                         const auto& a = it->second;
                         if (a->dev == opened.dev && a->ino == opened.ino &&
                             a->size == opened.size && a->mtime_ns == opened.mtime_ns) {
@@ -2570,17 +2709,172 @@ HttpServer::HttpServer(Router& router, RequestPipelineConfig pipeline_cfg)
                             }
                             return a;
                         }
+                        had_stale_entry = true;
+                        existing_cost = a->raw.size() + a->gzip.size();
                     }
                 }
-                auto fresh = build_asset(rel, opened, 0);
-                if (!fresh) return nullptr;
-                retain(rel, fresh, cur_epoch);
+
+                // 2. Early impossible admission check (even the raw payload alone cannot fit in the retained budget)
+                bool impossible_admission = false;
+                {
+                    const std::size_t used = budget.used();
+                    const std::size_t base = (existing_cost <= used) ? (used - existing_cost) : 0;
+                    if (opened.size > max_cache_bytes || opened.size > max_cache_bytes - base) {
+                        impossible_admission = true;
+                    }
+                }
+                if (impossible_admission && had_stale_entry) {
+                    // Re-verify under writer_mu and invalidate stale entry if replacement truly cannot fit!
+                    std::lock_guard lock(writer_mu);
+                    if (auto it = canonical_map->find(rel); it != canonical_map->end() && it->second) {
+                        const auto& cur = it->second;
+                        if (cur->dev == opened.dev && cur->ino == opened.ino &&
+                            cur->size == opened.size && cur->mtime_ns == opened.mtime_ns) {
+                            return cur;
+                        }
+                        const std::size_t old_cost = cur->raw.size() + cur->gzip.size();
+                        const std::size_t used = budget.used();
+                        const std::size_t base = (old_cost <= used) ? (used - old_cost) : 0;
+                        if (opened.size > max_cache_bytes || opened.size > max_cache_bytes - base) {
+                            if (counters) counters->admission_rejections.fetch_add(1, std::memory_order_relaxed);
+                            evict_locked(rel);
+                        } else {
+                            impossible_admission = false;
+                        }
+                    } else {
+                        const std::size_t used = budget.used();
+                        impossible_admission = (opened.size > max_cache_bytes || opened.size > max_cache_bytes - used);
+                    }
+                }
+
+                // 3. Singleflight coalescing by (path, dev, ino, size, mtime_ns) with bounded keys, waiters & bytes
+                VersionedAssetKey vkey{std::string(rel), opened.dev, opened.ino, opened.size, opened.mtime_ns};
+                std::shared_ptr<InflightBuild> entry;
+                bool is_leader = false;
+                bool bypass_coalesce = false;
+                {
+                    std::lock_guard lk(inflight_mu);
+                    if (shutting_down) return nullptr;
+                    if (auto it = inflight.find(vkey); it != inflight.end()) {
+                        if (it->second->waiters < kMaxWaitersPerKey &&
+                            inflight_total_waiters < max_inflight_waiters) {
+                            entry = it->second;
+                            ++entry->waiters;
+                            ++inflight_total_waiters;
+                            if (counters) counters->coalesced_waits.fetch_add(1, std::memory_order_relaxed);
+                        } else {
+                            bypass_coalesce = true;
+                        }
+                    } else {
+                        // Re-check wait-free RCU before starting a new build in case a leader just completed!
+                        if (auto g = map_rcu.read_guard(); g) {
+                            if (auto rit = g->find(rel); rit != g->end() && rit->second) {
+                                const auto& a = rit->second;
+                                if (a->dev == opened.dev && a->ino == opened.ino &&
+                                    a->size == opened.size && a->mtime_ns == opened.mtime_ns) {
+                                    return a;
+                                }
+                            }
+                        }
+                        const std::size_t est_bytes = impossible_admission
+                            ? opened.size
+                            : (opened.size + opened.size / 2);
+                        if (inflight.size() < max_inflight_keys &&
+                            est_bytes <= max_inflight_bytes &&
+                            inflight_bytes <= max_inflight_bytes - est_bytes) {
+                            entry = std::make_shared<InflightBuild>();
+                            entry->reserved_bytes = est_bytes;
+                            inflight.emplace(vkey, entry);
+                            inflight_bytes += est_bytes;
+                            is_leader = true;
+                        } else {
+                            bypass_coalesce = true;
+                        }
+                    }
+                }
+
+                if (bypass_coalesce) {
+                    if (impossible_admission && !had_stale_entry && counters) {
+                        counters->admission_rejections.fetch_add(1, std::memory_order_relaxed);
+                    }
+                    return nullptr;
+                }
+
+                if (!is_leader) {
+                    struct WaiterGuard {
+                        StaticDistCache& cache;
+                        std::shared_ptr<InflightBuild>& entry;
+                        ~WaiterGuard() {
+                            std::lock_guard lk(cache.inflight_mu);
+                            if (entry->waiters > 0) --entry->waiters;
+                            if (cache.inflight_total_waiters > 0) --cache.inflight_total_waiters;
+                        }
+                    } waiter_guard{*this, entry};
+
+                    std::unique_lock elk(entry->mu);
+                    entry->cv.wait_for(elk, std::chrono::seconds(10), [&] {
+                        return entry->done || entry->cancelled;
+                    });
+                    return entry->done ? entry->result : nullptr;
+                }
+
+                // Leader builds the asset once, publishes/retains if admissible, then wakes all followers.
+                struct LeaderGuard {
+                    StaticDistCache& cache;
+                    const VersionedAssetKey& key;
+                    std::shared_ptr<InflightBuild>& entry;
+                    std::shared_ptr<const StaticDistAsset> result;
+                    bool completed = false;
+                    ~LeaderGuard() {
+                        {
+                            std::lock_guard lk(cache.inflight_mu);
+                            if (auto it = cache.inflight.find(key); it != cache.inflight.end() && it->second == entry) {
+                                cache.inflight.erase(it);
+                            }
+                            cache.inflight_bytes = (cache.inflight_bytes >= entry->reserved_bytes)
+                                ? (cache.inflight_bytes - entry->reserved_bytes)
+                                : 0;
+                        }
+                        {
+                            std::lock_guard elk(entry->mu);
+                            entry->result = result;
+                            entry->done = true;
+                            if (!completed) entry->cancelled = true;
+                        }
+                        entry->cv.notify_all();
+                    }
+                } leader_guard{*this, vkey, entry, nullptr, false};
+
+                if (build_hook) build_hook(rel, opened.ino, opened.size);
+
+                // When admission is impossible for a new key, avoid compressing solely for retention on identity requests.
+                const bool should_compress = !impossible_admission || want_gzip;
+                auto fresh = build_asset(rel, opened, 0, should_compress);
+                if (!fresh) {
+                    leader_guard.completed = true;
+                    return nullptr;
+                }
+                if (!impossible_admission) {
+                    retain(rel, fresh);
+                } else if (!had_stale_entry) {
+                    if (counters) counters->admission_rejections.fetch_add(1, std::memory_order_relaxed);
+                }
+                leader_guard.result = fresh;
+                leader_guard.completed = true;
                 return fresh;
             }
         };
 
-        auto cache = std::make_shared<StaticDistCache>();
+        auto cache = std::make_shared<StaticDistCache>(max_cache_bytes);
         cache->dist_root = impl_->cfg.web_dist_dir;
+        cache->max_inflight_keys = max_inflight_keys;
+        cache->max_inflight_waiters = max_inflight_waiters;
+        cache->max_inflight_bytes = max_inflight_bytes;
+        cache->build_hook = impl_->cfg.static_dist_build_hook;
+        cache->counters = impl_->static_cache_counters;
+        impl_->cancel_static_cache = [weak_cache = std::weak_ptr<StaticDistCache>(cache)]() {
+            if (auto c = weak_cache.lock()) c->cancel_all_inflight();
+        };
         if (auto root_dir = sys::DirFd::try_open_dir(cache->dist_root, false)) {
             auto initial_map = std::make_shared<StaticDistCache::AssetMap>();
             cache->prewarm_dir(*root_dir, "", 0, *initial_map);
@@ -2691,7 +2985,7 @@ HttpServer::HttpServer(Router& router, RequestPipelineConfig pipeline_cfg)
                     !name.starts_with("assets/sfc/") &&
                     !name.starts_with("sfc/") &&
                     StaticDistCache::is_compressible_ext(name)) {
-                    if (auto asset = cache->get_or_refresh(name, *opened, cur_epoch)) {
+                    if (auto asset = cache->get_or_refresh(name, *opened, cur_epoch, req.accepts_gzip())) {
                         if (const auto inm = req.header("if-none-match"); inm && *inm == asset->etag) {
                             Response r;
                             r.status = 304;
@@ -2700,20 +2994,35 @@ HttpServer::HttpServer(Router& router, RequestPipelineConfig pipeline_cfg)
                             r.allow_dynamic_gzip = false;
                             return r;
                         }
-                        const bool want_gz = !asset->gzip.empty() && req.accepts_gzip();
+                        const bool client_accepts_gz = req.accepts_gzip();
                         Response r;
                         r.set_content_type(asset->mime);
                         r.set_header("ETag", asset->etag);
                         if (cc) r.set_header("Cache-Control", *cc);
-                        if (want_gz) {
+                        if (client_accepts_gz && !asset->gzip.empty()) {
                             r.set_header("Content-Encoding", "gzip");
                             r.set_header("Vary", "Accept-Encoding");
                             r.shared_body = asset->gzip;
+                            r.lifetime_guard = std::move(asset);
+                        } else if (client_accepts_gz && !asset->gzip_attempted) {
+                            if (cache->counters) cache->counters->gzips.fetch_add(1, std::memory_order_relaxed);
+                            auto gz = zip::gzip_compress(asset->raw, 6);
+                            if (!gz.empty() && gz.size() + 64 < asset->raw.size()) {
+                                r.set_header("Content-Encoding", "gzip");
+                                r.set_header("Vary", "Accept-Encoding");
+                                r.owned_body = std::move(gz);
+                            } else {
+                                if (asset->negotiates_gzip) r.set_header("Vary", "Accept-Encoding");
+                                r.shared_body = asset->raw;
+                                r.lifetime_guard = std::move(asset);
+                            }
                         } else {
-                            if (!asset->gzip.empty()) r.set_header("Vary", "Accept-Encoding");
+                            if (!asset->gzip.empty() || asset->negotiates_gzip) {
+                                r.set_header("Vary", "Accept-Encoding");
+                            }
                             r.shared_body = asset->raw;
+                            r.lifetime_guard = std::move(asset);
                         }
-                        r.lifetime_guard = std::move(asset);
                         r.allow_dynamic_gzip = false;
                         return r;
                     }
@@ -2765,6 +3074,14 @@ HttpServerStats HttpServer::stats() const noexcept {
         .h3_packets_in_total = impl_->server_stats.sum(ServerStat::H3PacketsIn),
         .h3_packets_out_total = impl_->server_stats.sum(ServerStat::H3PacketsOut),
         .h3_bdp_window_grows_total = impl_->server_stats.sum(ServerStat::H3BdpGrows),
+        .static_cache_reads_total = impl_->static_cache_counters->reads.load(std::memory_order_relaxed),
+        .static_cache_hashes_total = impl_->static_cache_counters->hashes.load(std::memory_order_relaxed),
+        .static_cache_gzips_total = impl_->static_cache_counters->gzips.load(std::memory_order_relaxed),
+        .static_cache_map_copies_total = impl_->static_cache_counters->map_copies.load(std::memory_order_relaxed),
+        .static_cache_rcu_publications_total = impl_->static_cache_counters->rcu_publications.load(std::memory_order_relaxed),
+        .static_cache_admission_rejections_total = impl_->static_cache_counters->admission_rejections.load(std::memory_order_relaxed),
+        .static_cache_coalesced_waits_total = impl_->static_cache_counters->coalesced_waits.load(std::memory_order_relaxed),
+        .static_cache_stale_drops_total = impl_->static_cache_counters->stale_drops.load(std::memory_order_relaxed),
         .pressure_level = impl_->current_pressure(),
     };
 }
@@ -5924,6 +6241,7 @@ void HttpServer::run_until_stopped(std::atomic<bool>& stop_flag) {
 
 void HttpServer::stop() noexcept {
     if (!impl_) return;
+    if (impl_->cancel_static_cache) impl_->cancel_static_cache();
     impl_->stop_work_pool();
     impl_->workers.clear();
     {

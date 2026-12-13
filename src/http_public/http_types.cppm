@@ -632,6 +632,14 @@ struct HttpServerStats {
     std::uint64_t h3_packets_in_total = 0;
     std::uint64_t h3_packets_out_total = 0;
     std::uint64_t h3_bdp_window_grows_total = 0;
+    std::uint64_t static_cache_reads_total = 0;
+    std::uint64_t static_cache_hashes_total = 0;
+    std::uint64_t static_cache_gzips_total = 0;
+    std::uint64_t static_cache_map_copies_total = 0;
+    std::uint64_t static_cache_rcu_publications_total = 0;
+    std::uint64_t static_cache_admission_rejections_total = 0;
+    std::uint64_t static_cache_coalesced_waits_total = 0;
+    std::uint64_t static_cache_stale_drops_total = 0;
     ServerPressureLevel pressure_level = ServerPressureLevel::Normal;
 };
 
@@ -655,6 +663,11 @@ struct RequestPipelineConfig {
     bool adaptive_transport = true;
     std::uint32_t h2_max_concurrent_streams = 64;
     std::string web_dist_dir;
+    std::size_t static_dist_cache_max_bytes = 64 * 1024 * 1024;
+    std::size_t static_dist_inflight_max_keys = 64;
+    std::size_t static_dist_inflight_max_waiters = 256;
+    std::size_t static_dist_inflight_max_bytes = 32 * 1024 * 1024;
+    std::function<void(std::string_view rel, std::uint64_t ino, std::size_t size)> static_dist_build_hook;
     int query_permits = 256;
     int command_permits = 64;
     int pdf_permits = 2;

@@ -1991,6 +1991,385 @@ void test_phase43_static_dist_cache_and_fallback() {
     std::cout << "  [PASS] Phase 43 Stat-Validated Precompressed StaticDistCache (gzip, ETag 304, O_NOFOLLOW, live atomic swap)\n";
 }
 
+void test_static_dist_coalesce_budget_and_version_safety() {
+    auto make_js_payload = [](std::size_t target_bytes, std::uint32_t seed) {
+        std::string out;
+        out.reserve(target_bytes + 128);
+        std::uint32_t i = 0;
+        while (out.size() < target_bytes) {
+            const std::uint32_t h = (i * 2654435761u) ^ (seed * 2246822519u);
+            out += std::format("export const fsus_{}_{} = '{:08x}-{:08x}';\n", seed, i, h, h ^ (i << 7));
+            ++i;
+        }
+        out.resize(target_bytes);
+        return out;
+    };
+
+    const auto tmp_dir = std::filesystem::temp_directory_path() /
+                         std::format("fsus-236-static-{}", monotonic_ns());
+    std::filesystem::create_directories(tmp_dir / "assets" / "sfc");
+    struct DirCleanup {
+        std::filesystem::path p;
+        ~DirCleanup() { std::error_code ec; std::filesystem::remove_all(p, ec); }
+    } cleanup{tmp_dir};
+
+    const std::string warm_js = make_js_payload(64 * 1024, 1);
+    const std::string sfc_js = make_js_payload(8 * 1024, 2);
+    {
+        std::ofstream(tmp_dir / "index.html", std::ios::binary) << "<!doctype html><html><body>static-236</body></html>";
+        std::ofstream(tmp_dir / "assets" / "warm.js", std::ios::binary).write(warm_js.data(), static_cast<std::streamsize>(warm_js.size()));
+        std::ofstream(tmp_dir / "assets" / "sfc" / "excluded.js", std::ios::binary).write(sfc_js.data(), static_cast<std::streamsize>(sfc_js.size()));
+    }
+
+    // --- Scenario 1 & 3 & 4: Coalesced 16-way burst, paused atomic replacement, failure recovery, SFC exclusion ---
+    {
+        std::mutex hook_mu;
+        std::condition_variable hook_cv;
+        std::string pause_rel;
+        std::uint64_t pause_ino = 0;
+        bool hook_entered = false;
+        bool hook_release = false;
+        std::atomic<bool> fail_once{false};
+
+        http::Router router;
+        http::RequestPipelineConfig cfg{};
+        cfg.web_dist_dir = tmp_dir.string();
+        cfg.enable_http2 = false;
+        cfg.enable_http3 = false;
+        cfg.query_rate_per_sec = 50000;
+        cfg.work_threads = 16;
+        cfg.static_dist_build_hook = [&](std::string_view rel, std::uint64_t ino, std::size_t) {
+            {
+                std::unique_lock lk(hook_mu);
+                if (!pause_rel.empty() && rel == pause_rel && (pause_ino == 0 || ino == pause_ino)) {
+                    hook_entered = true;
+                    hook_cv.notify_all();
+                    hook_cv.wait(lk, [&] { return hook_release; });
+                }
+            }
+            if (fail_once.exchange(false, std::memory_order_acq_rel)) {
+                throw std::runtime_error("injected static build failure");
+            }
+        };
+
+        http::HttpServer srv(router, std::move(cfg));
+        srv.bind_and_start("127.0.0.1", 0, 2);
+        const std::uint16_t port = srv.bound_port();
+
+        // Warm-hit control stays strictly inline on reactor with zero additional builds
+        const auto s0 = srv.stats();
+        const auto warm_resp = http_loopback_request(port, "GET", "/assets/warm.js", "Accept-Encoding: gzip\r\n");
+        const auto warm_etag = warm_resp.header("ETag");
+        const auto warm_304 = http_loopback_request(port, "GET", "/assets/warm.js",
+            std::format("If-None-Match: {}\r\n", warm_etag.value_or("")));
+        const auto warm_head = http_loopback_request(port, "HEAD", "/assets/warm.js", "Accept-Encoding: gzip\r\n");
+        const auto s1 = srv.stats();
+        check(warm_resp.status == 200 && warm_resp.header("Content-Encoding") == "gzip" &&
+              warm_304.status == 304 && warm_head.status == 200 && warm_head.body.empty() &&
+              s1.static_cache_reads_total == s0.static_cache_reads_total &&
+              s1.fast_path_inline_total >= s0.fast_path_inline_total + 3 &&
+              s1.worker_pool_total == s0.worker_pool_total,
+              "Warm control preserves inline RCU hits, gzip, 304 and HEAD with zero extra reads");
+
+        // SFC exclusion check
+        const auto sfc_before = srv.stats();
+        const auto sfc_resp = http_loopback_request(port, "GET", "/assets/sfc/excluded.js", "Accept-Encoding: gzip\r\n");
+        const auto sfc_after = srv.stats();
+        check(sfc_resp.status == 200 && sfc_resp.body.size() == sfc_js.size() &&
+              sfc_after.static_cache_reads_total == sfc_before.static_cache_reads_total &&
+              sfc_after.static_cache_rcu_publications_total == sfc_before.static_cache_rcu_publications_total,
+              "assets/sfc/* remains excluded from StaticDistCache");
+
+        // Scenario 1: 1 MiB JS added AFTER prewarming + 16 synchronized mixed gzip/identity requests -> 1 build!
+        const std::string burst_js = make_js_payload(1024 * 1024, 42);
+        {
+            std::ofstream(tmp_dir / "assets" / "burst.js", std::ios::binary)
+                .write(burst_js.data(), static_cast<std::streamsize>(burst_js.size()));
+        }
+        const auto burst_before = srv.stats();
+        constexpr int kBurstThreads = 16;
+        std::latch ready(kBurstThreads);
+        std::latch go(1);
+        std::array<fsus::test::RawHttpResult, kBurstThreads> burst_resps;
+        {
+            std::vector<std::jthread> clients;
+            clients.reserve(kBurstThreads);
+            for (int i = 0; i < kBurstThreads; ++i) {
+                clients.emplace_back([&, i] {
+                    ready.count_down();
+                    go.wait();
+                    const char* hdr = (i % 2 == 0) ? "Accept-Encoding: gzip\r\n" : "Accept-Encoding: identity\r\n";
+                    burst_resps[static_cast<std::size_t>(i)] = http_loopback_request(port, "GET", "/assets/burst.js", hdr);
+                });
+            }
+            ready.wait();
+            go.count_down();
+        }
+        const auto burst_after = srv.stats();
+        const auto expected_etag = burst_resps[0].header("ETag");
+        bool all_burst_ok = expected_etag.has_value() && expected_etag->starts_with("W/\"");
+        for (int i = 0; i < kBurstThreads && all_burst_ok; ++i) {
+            const auto& r = burst_resps[static_cast<std::size_t>(i)];
+            if (r.status != 200 || r.header("ETag") != expected_etag ||
+                r.header("Vary") != "Accept-Encoding" ||
+                r.header("Cache-Control") != "public, max-age=31536000, immutable") {
+                all_burst_ok = false;
+                break;
+            }
+            if (i % 2 == 0) {
+                auto dec = zip::gzip_decompress(r.body);
+                if (r.header("Content-Encoding") != "gzip" || !dec ||
+                    std::string_view(reinterpret_cast<const char*>(dec->data()), dec->size()) != burst_js) {
+                    all_burst_ok = false;
+                }
+            } else {
+                if (r.header("Content-Encoding").has_value() ||
+                    std::string_view(reinterpret_cast<const char*>(r.body.data()), r.body.size()) != burst_js) {
+                    all_burst_ok = false;
+                }
+            }
+        }
+        check(all_burst_ok, "All 16 synchronized mixed gzip/identity burst responses are bit-exact");
+        check(burst_after.static_cache_reads_total - burst_before.static_cache_reads_total == 1 &&
+              burst_after.static_cache_hashes_total - burst_before.static_cache_hashes_total == 1 &&
+              burst_after.static_cache_gzips_total - burst_before.static_cache_gzips_total == 1 &&
+              burst_after.static_cache_map_copies_total - burst_before.static_cache_map_copies_total == 1 &&
+              burst_after.static_cache_rcu_publications_total - burst_before.static_cache_rcu_publications_total == 1,
+              "Synchronized 16-request same-version burst performs exactly 1 read, 1 hash, 1 gzip, 1 map copy, 1 RCU publish");
+
+        // Scenario 3: Replace file atomically while build is paused -> old builder cannot overwrite newer version!
+        const std::string swap_v1 = make_js_payload(32 * 1024, 100);
+        const std::string swap_v2 = make_js_payload(36 * 1024, 200);
+        {
+            std::ofstream(tmp_dir / "assets" / "swap.js", std::ios::binary)
+                .write(swap_v1.data(), static_cast<std::streamsize>(swap_v1.size()));
+        }
+        auto st_v1 = sys::try_open_static_file(tmp_dir.string(), "assets/swap.js");
+        require(st_v1.has_value(), "swap.js v1 exists");
+        {
+            std::lock_guard lk(hook_mu);
+            pause_rel = "assets/swap.js";
+            pause_ino = st_v1->ino;
+            hook_entered = false;
+            hook_release = false;
+        }
+        const auto swap_before = srv.stats();
+        fsus::test::RawHttpResult v1_resp;
+        std::jthread v1_thread([&] {
+            v1_resp = http_loopback_request(port, "GET", "/assets/swap.js", "Accept-Encoding: gzip\r\n");
+        });
+        {
+            std::unique_lock lk(hook_mu);
+            require(hook_cv.wait_for(lk, std::chrono::seconds(5), [&] { return hook_entered; }),
+                    "v1 builder entered pause hook");
+        }
+        // Atomically replace with v2 while v1 build is paused
+        {
+            std::ofstream(tmp_dir / "assets" / "swap.js.tmp", std::ios::binary)
+                .write(swap_v2.data(), static_cast<std::streamsize>(swap_v2.size()));
+        }
+        std::filesystem::rename(tmp_dir / "assets" / "swap.js.tmp", tmp_dir / "assets" / "swap.js");
+        const auto v2_resp = http_loopback_request(port, "GET", "/assets/swap.js", "Accept-Encoding: gzip\r\n");
+        const auto v2_dec = zip::gzip_decompress(v2_resp.body);
+        check(v2_resp.status == 200 && v2_dec.has_value() &&
+              std::string_view(reinterpret_cast<const char*>(v2_dec->data()), v2_dec->size()) == swap_v2,
+              "Newer atomic replacement builds and serves immediately without blocking on paused older version");
+
+        // Now release paused v1 builder and verify it cannot overwrite v2 in cache!
+        {
+            std::lock_guard lk(hook_mu);
+            hook_release = true;
+            pause_rel.clear();
+        }
+        hook_cv.notify_all();
+        v1_thread.join();
+        check(v1_resp.status == 200, "Paused v1 request completes cleanly");
+
+        const auto after_v1_resp = http_loopback_request(port, "GET", "/assets/swap.js", "Accept-Encoding: gzip\r\n");
+        const auto after_v1_dec = zip::gzip_decompress(after_v1_resp.body);
+        const auto swap_after = srv.stats();
+        check(after_v1_resp.status == 200 && after_v1_resp.header("ETag") == v2_resp.header("ETag") &&
+              after_v1_dec.has_value() &&
+              std::string_view(reinterpret_cast<const char*>(after_v1_dec->data()), after_v1_dec->size()) == swap_v2 &&
+              swap_after.static_cache_stale_drops_total > swap_before.static_cache_stale_drops_total,
+              "Paused older builder drops stale retention and never overwrites newer version");
+
+        // Scenario 4: Leader build error releases waiting followers & inflight reservation cleanly and recovers on retry
+        const std::string recover_js = make_js_payload(16 * 1024, 300);
+        {
+            std::ofstream(tmp_dir / "assets" / "recover.js", std::ios::binary)
+                .write(recover_js.data(), static_cast<std::streamsize>(recover_js.size()));
+        }
+        {
+            std::lock_guard lk(hook_mu);
+            pause_rel = "assets/recover.js";
+            pause_ino = 0;
+            hook_entered = false;
+            hook_release = false;
+        }
+        fail_once.store(false, std::memory_order_release);
+        constexpr int kFailGroup = 4;
+        std::array<fsus::test::RawHttpResult, kFailGroup> fail_resps;
+        const auto fail_before = srv.stats();
+        {
+            std::vector<std::jthread> group;
+            group.reserve(kFailGroup);
+            for (int i = 0; i < kFailGroup; ++i) {
+                group.emplace_back([&, i] {
+                    fail_resps[static_cast<std::size_t>(i)] =
+                        http_loopback_request(port, "GET", "/assets/recover.js", "Accept-Encoding: gzip\r\n");
+                });
+            }
+            {
+                std::unique_lock lk(hook_mu);
+                require(hook_cv.wait_for(lk, std::chrono::seconds(5), [&] { return hook_entered; }),
+                        "recover.js leader entered hook");
+            }
+            // Wait briefly for followers to join the in-flight entry before releasing & failing the leader
+            const auto wait_deadline = std::chrono::steady_clock::now() + std::chrono::seconds(2);
+            while (srv.stats().static_cache_coalesced_waits_total == fail_before.static_cache_coalesced_waits_total &&
+                   std::chrono::steady_clock::now() < wait_deadline) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(5));
+            }
+            fail_once.store(true, std::memory_order_release);
+            {
+                std::lock_guard lk(hook_mu);
+                hook_release = true;
+                pause_rel.clear();
+            }
+            hook_cv.notify_all();
+        }
+        // Retry succeeds cleanly with zero stuck waiters or leaked inflight reservations!
+        const auto rec_r = http_loopback_request(port, "GET", "/assets/recover.js", "Accept-Encoding: gzip\r\n");
+        const auto rec_dec = zip::gzip_decompress(rec_r.body);
+        check(rec_r.status == 200 && rec_dec.has_value() &&
+              std::string_view(reinterpret_cast<const char*>(rec_dec->data()), rec_dec->size()) == recover_js,
+              "StaticDistCache releases followers on leader failure and recovers cleanly on retry");
+
+        // Deletion + re-creation recovery
+        std::filesystem::remove(tmp_dir / "assets" / "recover.js");
+        check(http_loopback_request(port, "GET", "/assets/recover.js").status == 404, "Deleted file returns 404");
+        {
+            std::ofstream(tmp_dir / "assets" / "recover.js", std::ios::binary)
+                .write(recover_js.data(), static_cast<std::streamsize>(recover_js.size()));
+        }
+        check(http_loopback_request(port, "GET", "/assets/recover.js").status == 200, "Recreated file recovers cleanly");
+
+        srv.stop();
+    }
+
+    // --- Scenario 2: Full-budget misses (no map copy/RCU publish/gzip on rejected new identity key; stale evicted on rejected replacement) ---
+    {
+        const auto full_dir = tmp_dir / "full-budget";
+        std::filesystem::create_directories(full_dir / "assets");
+        // 1100 KiB raw + ~450 KiB gzip (~1.55 MiB) fits in 2 MiB budget, leaving < 512 KiB so 1 MiB overflow.js cannot fit!
+        const std::string anchor_v1 = make_js_payload(1100 * 1024, 501);
+        const std::string overflow_js = make_js_payload(1024 * 1024, 502);
+        {
+            std::ofstream(full_dir / "index.html", std::ios::binary) << "<!doctype html><html><body>full</body></html>";
+            std::ofstream(full_dir / "assets" / "anchor.js", std::ios::binary)
+                .write(anchor_v1.data(), static_cast<std::streamsize>(anchor_v1.size()));
+        }
+
+        http::Router router;
+        http::RequestPipelineConfig cfg{};
+        cfg.web_dist_dir = full_dir.string();
+        cfg.static_dist_cache_max_bytes = 2 * 1024 * 1024;
+        cfg.enable_http2 = false;
+        cfg.enable_http3 = false;
+        cfg.query_rate_per_sec = 50000;
+        cfg.work_threads = 4;
+
+        http::HttpServer srv(router, std::move(cfg));
+        srv.bind_and_start("127.0.0.1", 0, 1);
+        const std::uint16_t port = srv.bound_port();
+
+        // Confirm anchor.js v1 is genuinely prewarmed & served inline on reactor (0 additional reads)
+        const auto anchor_pre = srv.stats();
+        const auto anchor_hit = http_loopback_request(port, "GET", "/assets/anchor.js", "Accept-Encoding: gzip\r\n");
+        const auto anchor_post = srv.stats();
+        const auto anchor_v1_etag = anchor_hit.header("ETag");
+        require(anchor_hit.status == 200 && anchor_v1_etag.has_value() &&
+                anchor_post.static_cache_reads_total == anchor_pre.static_cache_reads_total,
+                "anchor.js v1 prewarmed and served from RCU cache");
+
+        // Add overflow.js (1 MiB raw) after prewarm -> impossible to admit alongside anchor.js in 2 MiB budget
+        {
+            std::ofstream(full_dir / "assets" / "overflow.js", std::ios::binary)
+                .write(overflow_js.data(), static_cast<std::streamsize>(overflow_js.size()));
+        }
+
+        // Sequential identity misses: 0 gzips, 0 map copies, 0 RCU publications, ETag/304/HEAD/Vary preserved!
+        const auto id_before = srv.stats();
+        std::optional<std::string> overflow_etag;
+        for (int i = 0; i < 6; ++i) {
+            const auto r = http_loopback_request(port, "GET", "/assets/overflow.js", "Accept-Encoding: identity\r\n");
+            check(r.status == 200 && !r.header("Content-Encoding").has_value() &&
+                  r.header("Vary") == "Accept-Encoding" &&
+                  r.header("Cache-Control") == "public, max-age=31536000, immutable" &&
+                  r.header("ETag").has_value() &&
+                  std::string_view(reinterpret_cast<const char*>(r.body.data()), r.body.size()) == overflow_js,
+                  "Full-budget identity miss preserves raw body, ETag, Vary and Cache-Control");
+            overflow_etag = r.header("ETag");
+        }
+        const auto r304 = http_loopback_request(port, "GET", "/assets/overflow.js",
+            std::format("Accept-Encoding: identity\r\nIf-None-Match: {}\r\n", *overflow_etag));
+        const auto rhead = http_loopback_request(port, "HEAD", "/assets/overflow.js", "Accept-Encoding: identity\r\n");
+        const auto id_after = srv.stats();
+        check(r304.status == 304 && r304.body.empty() && r304.header("ETag") == overflow_etag,
+              "Full-budget identity miss preserves ETag/304");
+        check(rhead.status == 200 && rhead.body.empty() && rhead.header("ETag") == overflow_etag,
+              "Full-budget identity miss preserves HEAD");
+        check(id_after.static_cache_gzips_total == id_before.static_cache_gzips_total &&
+              id_after.static_cache_map_copies_total == id_before.static_cache_map_copies_total &&
+              id_after.static_cache_rcu_publications_total == id_before.static_cache_rcu_publications_total &&
+              id_after.static_cache_admission_rejections_total >= id_before.static_cache_admission_rejections_total + 8,
+              "Repeated full-budget identity misses do 0 gzips, 0 map copies, and 0 RCU publications");
+
+        // Negotiated gzip on full-budget miss still works cleanly without copying or republishing the index!
+        const auto gz_before = srv.stats();
+        const auto rgz = http_loopback_request(port, "GET", "/assets/overflow.js", "Accept-Encoding: gzip\r\n");
+        const auto rgz_dec = zip::gzip_decompress(rgz.body);
+        const auto gz_after = srv.stats();
+        check(rgz.status == 200 && rgz.header("Content-Encoding") == "gzip" &&
+              rgz.header("Vary") == "Accept-Encoding" && rgz.header("ETag") == overflow_etag &&
+              rgz_dec.has_value() &&
+              std::string_view(reinterpret_cast<const char*>(rgz_dec->data()), rgz_dec->size()) == overflow_js &&
+              gz_after.static_cache_map_copies_total == gz_before.static_cache_map_copies_total &&
+              gz_after.static_cache_rcu_publications_total == gz_before.static_cache_rcu_publications_total,
+              "Full-budget gzip miss preserves negotiated gzip with 0 map copies and 0 RCU publications");
+
+        // Rejected replacement of an existing cached key MUST still invalidate stale data!
+        const std::string anchor_v2 = make_js_payload(1950 * 1024, 503); // raw + gzip > 2 MiB budget!
+        {
+            std::ofstream(full_dir / "assets" / "anchor.js.tmp", std::ios::binary)
+                .write(anchor_v2.data(), static_cast<std::streamsize>(anchor_v2.size()));
+        }
+        std::filesystem::rename(full_dir / "assets" / "anchor.js.tmp", full_dir / "assets" / "anchor.js");
+
+        const auto rep_before = srv.stats();
+        const auto rep_resp = http_loopback_request(port, "GET", "/assets/anchor.js",
+            std::format("Accept-Encoding: identity\r\nIf-None-Match: {}\r\n", *anchor_v1_etag));
+        const auto rep_after = srv.stats();
+        check(rep_resp.status == 200 && rep_resp.header("ETag").has_value() &&
+              rep_resp.header("ETag") != anchor_v1_etag &&
+              std::string_view(reinterpret_cast<const char*>(rep_resp.body.data()), rep_resp.body.size()) == anchor_v2 &&
+              rep_after.static_cache_map_copies_total > rep_before.static_cache_map_copies_total &&
+              rep_after.static_cache_rcu_publications_total > rep_before.static_cache_rcu_publications_total &&
+              rep_after.static_cache_admission_rejections_total > rep_before.static_cache_admission_rejections_total,
+              "Rejected replacement invalidates stale cached entry and serves new bytes");
+
+        // Subsequent request with old ETag must NEVER hit stale v1!
+        const auto stale_probe = http_loopback_request(port, "GET", "/assets/anchor.js",
+            std::format("Accept-Encoding: identity\r\nIf-None-Match: {}\r\n", *anchor_v1_etag));
+        check(stale_probe.status == 200 && stale_probe.header("ETag") == rep_resp.header("ETag"),
+              "Stale replaced key is absent from RCU index after rejected replacement");
+
+        srv.stop();
+    }
+    std::cout << "  [PASS] StaticDistCache Singleflight Coalescing, Early Rejection & Stale-Version Safety\n";
+}
+
 // Opt-in topology probe, not an absolute latency gate or a production load test.
 
 const fsus::test::Registrar reg_h1_pipeline{"http1", "pipeline_boundaries", fsus::test::Tier::Fast, test_http1_pipeline_boundaries};
@@ -2007,5 +2386,6 @@ const fsus::test::Registrar reg_h1_live{"http1", "pipeline_router_gzip_reactor",
 const fsus::test::Registrar reg_h1_w4{"http1", "wave4_smuggling_and_boundaries", fsus::test::Tier::Fast, test_http1_wave4_smuggling_boundaries_and_inline_flush};
 const fsus::test::Registrar reg_h1_dist_budget{"http1", "static_dist_shared_budget", fsus::test::Tier::Fast, test_static_dist_shared_budget};
 const fsus::test::Registrar reg_h1_p43{"http1", "phase43_static_dist_cache_and_fallback", fsus::test::Tier::Fast, test_phase43_static_dist_cache_and_fallback};
+const fsus::test::Registrar reg_h1_dist_coalesce{"http1", "static_dist_coalesce_budget_version", fsus::test::Tier::Fast, test_static_dist_coalesce_budget_and_version_safety};
 
 } // namespace
