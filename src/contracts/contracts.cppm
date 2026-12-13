@@ -62,6 +62,7 @@ struct PublishedArticleRecord {
     std::shared_ptr<const PublishedRevisionText> revision_text;
     std::string body_html;
     std::string cover_url;
+    std::vector<std::uint8_t> backdrop_pack;
     std::vector<ArticleTag> tags;
     std::optional<ArticleRightsSummary> rights;
 
@@ -593,6 +594,46 @@ private:
     std::unique_ptr<Impl> impl_;
 };
 
+// Per-article Piecewise Waveform Backdrop binary pack (FBP1 v1) validator, SSR SVG renderer & AEDS codecs
+struct BackdropPackMeta {
+    std::uint8_t version = 1;
+    std::uint8_t tone = 0;       // 0 = neutral, 1 = academic-blue
+    std::uint8_t intensity = 255; // 77..255 (0.3..1.0 of theme ceiling)
+    std::uint16_t mobile_vx = 0;
+    std::uint16_t mobile_vy = 0;
+    std::uint16_t mobile_vw = 1600;
+    std::uint16_t mobile_vh = 1000;
+    std::uint16_t path_count = 0;
+    std::uint32_t subpath_count = 0;
+    std::uint32_t cubic_count = 0;
+};
+
+[[nodiscard]] BackdropPackMeta validate_backdrop_pack(std::span<const std::uint8_t> pack);
+
+[[nodiscard]] std::string render_backdrop_svg_html(std::span<const std::uint8_t> pack, bool has_cover = false);
+
+struct ArticleBackdropRecord {
+    std::int32_t article_id = 0;
+    std::int64_t revision = 0;
+    bool enabled = false;
+    std::int32_t schema_version = 1;
+    std::string source_json;
+    std::vector<std::uint8_t> baked_pack;
+};
+
+struct ArticleBackdropCommandInput {
+    std::int32_t article_id = 0;
+    std::int64_t expected_revision = 0;
+    Uuid command_id{};
+    bool enabled = false;
+    std::int32_t schema_version = 1;
+    std::string source_json;
+    std::vector<std::uint8_t> baked_pack;
+};
+
+[[nodiscard]] std::vector<std::uint8_t> encode_article_backdrop_frame(const ArticleBackdropRecord& record);
+[[nodiscard]] ArticleBackdropCommandInput decode_article_backdrop_command_frame(std::span<const std::uint8_t> frame);
+
 // Canonical Publication Hashing & Merkle Root
     // Public article canonical digest (48-byte SHA-384) & Merkle root (48-byte SHA-384)
 [[nodiscard]] std::array<std::uint8_t, 48> compute_article_canonical_sha384(
@@ -604,6 +645,17 @@ private:
     std::string_view body_markdown,
     std::int32_t category_id,
     std::span<const std::int32_t> sorted_tag_ids);
+
+[[nodiscard]] std::array<std::uint8_t, 48> compute_article_canonical_sha384_v4(
+    std::int32_t article_id,
+    std::int64_t revision,
+    std::int64_t published_at_ms,
+    std::string_view title,
+    std::string_view summary,
+    std::string_view body_markdown,
+    std::int32_t category_id,
+    std::span<const std::int32_t> sorted_tag_ids,
+    std::span<const std::uint8_t> backdrop_sha384);
 
 [[nodiscard]] std::array<std::uint8_t, 48> compute_merkle_root_384(std::span<const std::array<std::uint8_t, 48>> leaves);
 

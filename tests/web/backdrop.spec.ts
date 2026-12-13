@@ -1,0 +1,444 @@
+import assert from 'node:assert/strict'
+import fs from 'node:fs'
+import path from 'node:path'
+import { expect, test, type Page } from '@playwright/test'
+import {
+  decodeBackdropPack,
+  renderBackdropSvgHtml,
+} from '../../web/contracts/article-backdrop'
+import { compileExpression, ExprError, type EvalEnv } from '../../web/src/authoring/backdrop/ast'
+import { compileBackdropSource } from '../../web/src/authoring/backdrop/compiler'
+import { createCleanStarterSource, type BackdropSource } from '../../web/src/authoring/backdrop/types'
+import { BACKDROP_SAMPLE_ARTICLES } from './backdrop-samples'
+
+const REPO_ROOT = path.resolve(__dirname, '../..')
+const SCREENSHOT_DIR = path.join(REPO_ROOT, 'build', 'playwright-results', 'backdrop-visuals')
+
+interface SampleMeta {
+  readonly id: number
+  readonly title: string
+  readonly tone: 'neutral' | 'academic-blue'
+  readonly mobileViewBox: string
+  readonly byteLength: number
+}
+
+function defaultEnv(overrides: Partial<EvalEnv> = {}): EvalEnv {
+  return {
+    t: 0.5,
+    s: 0.5,
+    i: 1,
+    n: 5,
+    u: 0.25,
+    v: -0.5,
+    sx: () => 220,
+    sy: t => 40 + 920 * t,
+    tx: () => 0,
+    ty: () => 1,
+    nx: () => 1,
+    ny: () => 0,
+    ax: () => 220,
+    ay: () => 500,
+    ...overrides,
+  }
+}
+
+function buildGoldenPackMatchingCpp(): Uint8Array {
+  const bytes: number[] = []
+  const u16 = (v: number) => bytes.push(v & 0xff, (v >> 8) & 0xff)
+  const u32 = (v: number) => bytes.push(v & 0xff, (v >> 8) & 0xff, (v >> 16) & 0xff, (v >>> 24) & 0xff)
+  u32(0x31504246) // "FBP1"
+  bytes.push(1, 1, 204, 0) // v1, academic-blue, intensity=204 (0.8), flags=0
+  u16(920); u16(40); u16(620); u16(420) // mobileViewBox
+  u16(2) // pathCount = 2
+  // Path 0: opacity 255, 2 subpaths
+  bytes.push(255, 2)
+  u16(1); u16(5461); u16(5461)
+  u16(10922); u16(16384); u16(16384); u16(21845); u16(21845); u16(27306)
+  u16(1); u16(32768); u16(32768)
+  u16(40000); u16(40000); u16(50000); u16(50000); u16(60074); u16(60074)
+  // Path 1: opacity 128, 1 subpath
+  bytes.push(128, 1)
+  u16(1); u16(0); u16(0)
+  u16(16384); u16(16384); u16(49151); u16(49151); u16(65535); u16(65535)
+  return Uint8Array.from(bytes)
+}
+
+async function virtualPasskey(page: Page, baseURL: string) {
+  const context = page.context()
+  await context.addCookies([{ name: 'fsus_locale', value: 'en', url: baseURL }])
+  const authenticator = await context.newCDPSession(page)
+  await authenticator.send('WebAuthn.enable')
+  await authenticator.send('WebAuthn.addVirtualAuthenticator', {
+    options: {
+      protocol: 'ctap2',
+      transport: 'internal',
+      hasResidentKey: true,
+      hasUserVerification: true,
+      isUserVerified: true,
+      automaticPresenceSimulation: true,
+    },
+  })
+  return authenticator
+}
+
+test('AST parser enforces strict safety without eval/Function and reports exact errors', () => {
+  // Static security audit: zero eval or Function constructor anywhere in backdrop authoring/decoder modules
+  for (const rel of [
+    'web/contracts/article-backdrop.ts',
+    'web/src/authoring/backdrop/ast.ts',
+    'web/src/authoring/backdrop/compiler.ts',
+    'web/src/authoring/backdrop/backdrop.worker.ts',
+  ]) {
+    const raw = fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8')
+    const stripped = raw.replace(/\/\*[\s\S]*?\*\//g, '').replace(/\/\/.*$/gm, '')
+    const codeNoMethod = stripped.replace(/\beval\s*\(\s*(?:env|rawT|t)\s*:/g, 'methodEval(')
+    assert.equal(/(?<!\.)\beval\s*\(/.test(codeNoMethod), false, `${rel} must never call eval()`)
+    assert.equal(/\bnew\s+Function\b/.test(stripped), false, `${rel} must never use new Function`)
+  }
+
+  const expectCode = (expr: string, expected: ExprError['code']) => {
+    let caught: unknown
+    try {
+      const compiled = compileExpression(expr)
+      compiled.evaluate(defaultEnv())
+    } catch (err) {
+      caught = err
+    }
+    assert.ok(caught instanceof ExprError, `Expected ExprError(${expected}) for "${expr}", got ${String(caught)}`)
+    assert.equal(caught.code, expected, `Wrong error code for "${expr}": ${caught.code}`)
+  }
+
+  expectCode('1 + * 2', 'SYNTAX_ERROR')
+  expectCode('sin(t', 'SYNTAX_ERROR')
+  expectCode('window', 'UNKNOWN_IDENT')
+  expectCode('globalThis', 'UNKNOWN_IDENT')
+  expectCode('eval(1)', 'UNKNOWN_FUNC')
+  expectCode('sin(1, 2)', 'BAD_ARITY')
+  expectCode('clamp(1)', 'BAD_ARITY')
+  expectCode('1 / 0', 'DIV_BY_ZERO')
+  expectCode('1 / (t - t)', 'DIV_BY_ZERO')
+  expectCode('sqrt(-1)', 'NON_FINITE_VALUE')
+  expectCode('exp(1000)', 'NON_FINITE_VALUE')
+  expectCode('('.repeat(40) + '1' + ')'.repeat(40), 'EXPR_TOO_COMPLEX')
+
+  // Valid math, case-insensitive constants, ternary, and deterministic 2D noise
+  const env = defaultEnv({ t: 0.25, s: 0.5, v: 0.5 })
+  assert.ok(Math.abs(compileExpression('sin(pi / 2) + cos(tau)').evaluate(env) - 2) < 1e-9)
+  assert.equal(compileExpression('t < 0.5 ? 10 : -10').evaluate(env), 10)
+  const n1 = compileExpression('fbm2d(t * 3, v * 2, 3)').evaluate(env)
+  const n2 = compileExpression('fbm2d(t * 3, v * 2, 3)').evaluate(env)
+  assert.equal(n1, n2, 'fbm2d must be strictly deterministic')
+  assert.ok(Number.isFinite(n1) && Math.abs(n1) <= 1.5)
+})
+
+test('Piecewise compiler enforces C^-1, C^0, C^2, empty-segment, budget, and timeout contracts', () => {
+  // 1. C^-1 jump produces disjoint SVG M subpaths with zero bridge
+  const jumpSrc = BACKDROP_SAMPLE_ARTICLES[0].source
+  const jumpRes = compileBackdropSource(jumpSrc, { deadlineMs: 200 })
+  assert.equal(jumpRes.ok, true)
+  const jumpDec = decodeBackdropPack(jumpRes.bakedPack)
+  assert.ok(jumpRes.stats.byteLength <= 5120)
+  for (const p of jumpDec.paths) {
+    const mCount = (p.d.match(/M/g) ?? []).length
+    assert.ok(mCount >= 3, `Expected >=3 disjoint M subpaths per beam for C^-1 sample, got ${mCount}`)
+  }
+
+  // 2. C^0 sharp welds exact breakpoint coordinates even with large right-side constant offset
+  const sharpSrc: BackdropSource = {
+    ...createCleanStarterSource(),
+    groups: [{
+      id: 'g1',
+      label: 'Sharp Weld',
+      beamCount: 1,
+      frame: 'screen',
+      opacityExpr: '1',
+      anchors: [{ x: 200, y: 0 }, { x: 200, y: 1000 }],
+      boundaries: [{ t: 0.5, join: 'sharp', smoothDelta: 0.04 }],
+      segments: [
+        { empty: false, dx: '120 * s', dy: '0' },
+        { empty: false, dx: '500 - 120 * s', dy: '0' },
+      ],
+    }],
+  }
+  const sharpRes = compileBackdropSource(sharpSrc, { deadlineMs: 200 })
+  assert.equal(sharpRes.ok, true)
+  const sharpDec = decodeBackdropPack(sharpRes.bakedPack)
+  assert.equal(sharpDec.paths.length, 1)
+  assert.equal((sharpDec.paths[0].d.match(/M/g) ?? []).length, 1, 'C^0 sharp must stay welded in one subpath')
+  assert.ok(sharpDec.paths[0].d.includes('320 500'), `C^0 sharp must hit exact vertex (320, 500): ${sharpDec.paths[0].d}`)
+
+  // 3. C^2 smooth quintic blend compiles continuously within budget
+  const smoothRes = compileBackdropSource(BACKDROP_SAMPLE_ARTICLES[2].source, { deadlineMs: 200 })
+  assert.equal(smoothRes.ok, true)
+  assert.ok(smoothRes.stats.byteLength <= 5120)
+  const smoothDec = decodeBackdropPack(smoothRes.bakedPack)
+  assert.equal(smoothDec.tone, 'academic-blue')
+
+  // 4. Empty-only geometry fails cleanly with EMPTY_GEOMETRY
+  const emptySrc = createCleanStarterSource()
+  emptySrc.groups[0].segments[0].empty = true
+  const emptyRes = compileBackdropSource(emptySrc, { deadlineMs: 200 })
+  assert.equal(emptyRes.ok, false)
+  assert.equal(emptyRes.error.code, 'EMPTY_GEOMETRY')
+
+  // 5. Cooperative deadline / timeout circuit breaker fires cleanly
+  const timeoutRes = compileBackdropSource(BACKDROP_SAMPLE_ARTICLES[2].source, { deadlineMs: 0 })
+  assert.equal(timeoutRes.ok, false)
+  assert.equal(timeoutRes.error.code, 'TIMEOUT')
+
+  // 6. C++ <-> TS golden FBP1 byte-for-byte SVG parity + <0.5ms decode benchmark
+  const golden = buildGoldenPackMatchingCpp()
+  const decodedGolden = decodeBackdropPack(golden)
+  assert.equal(
+    decodedGolden.paths[0].d,
+    'M0 0 C160 200 320 300 480 400 M800 500 C1011.9 632.4 1304.9 815.5 1600 1000',
+  )
+  assert.equal(decodedGolden.paths[1].d, 'M-160 -100 C320 200 1280 800 1760 1100')
+  assert.equal(decodedGolden.paths[1].strokeOpacity, '0.502')
+  const html = renderBackdropSvgHtml(golden, false)
+  assert.ok(html.includes('data-backdrop-tone="academic-blue"'))
+  assert.ok(html.includes('--fsusblog-backdrop-intensity:0.8'))
+  assert.ok(html.includes('data-mobile-viewbox="920 40 620 420"'))
+
+  // Decode speed check (<0.5ms median across 200 decodes of the heaviest sample)
+  const packs = BACKDROP_SAMPLE_ARTICLES.map(sample => {
+    const r = compileBackdropSource(sample.source, { deadlineMs: 200 })
+    assert.equal(r.ok, true)
+    return r.bakedPack
+  })
+  // Warm up JIT
+  for (let i = 0; i < 30; i++) for (const p of packs) decodeBackdropPack(p)
+  const t0 = performance.now()
+  const rounds = 200
+  for (let i = 0; i < rounds; i++) {
+    for (const p of packs) decodeBackdropPack(p)
+  }
+  const avgMs = (performance.now() - t0) / (rounds * packs.length)
+  assert.ok(avgMs < 0.5, `Expected <0.5ms backdrop decode, measured ${avgMs.toFixed(4)}ms`)
+})
+
+test('3 distinct published sample articles satisfy optical guardrails, SSR/SPA parity, mobile scroll, and print rules', async ({ page }, info) => {
+  const rawSamples = process.env.FSUSBLOG_E2E_BACKDROP_SAMPLES_JSON
+  if (!rawSamples) throw new Error('Use run_web_e2e.py to provision the 3 backdrop sample articles')
+  const samples = JSON.parse(rawSamples) as Record<string, SampleMeta>
+  const isMobile = info.project.name.startsWith('mobile-')
+  const isDark = info.project.name.endsWith('-dark')
+  const maxCeiling = isDark ? 0.076 : 0.056
+
+  const crashes: Error[] = []
+  page.on('pageerror', error => crashes.push(error))
+  fs.mkdirSync(SCREENSHOT_DIR, { recursive: true })
+
+  // 1. Home and Archive pages must never render article backdrop elements
+  for (const listPath of ['/', '/archive']) {
+    await page.goto(listPath)
+    await expect(page.locator('[data-fsus-article-backdrop]')).toHaveCount(0)
+  }
+
+  // 2. Verify all 3 distinct samples on SSR direct load + SPA navigation
+  for (const slug of ['jump-fault', 'sharp-fold', 'smooth-harmonic'] as const) {
+    const sample = samples[slug]
+    assert.ok(sample && sample.id > 0, `Missing provisioned sample ${slug}`)
+
+    // Direct SSR load
+    await page.goto(`/article/${sample.id}`)
+    await expect(page.getByRole('heading', { level: 1, name: sample.title })).toBeVisible()
+    const backdrop = page.locator('[data-fsus-article-backdrop]')
+    await expect(backdrop).toHaveCount(1)
+    await expect(backdrop).toHaveAttribute('data-backdrop-tone', sample.tone)
+
+    const metrics = await page.evaluate(() => {
+      const el = document.querySelector<HTMLElement>('[data-fsus-article-backdrop]')
+      const svg = el?.querySelector<SVGSVGElement>('svg')
+      const pathEl = svg?.querySelector<SVGPathElement>('path')
+      if (!el || !svg || !pathEl) return null
+      const cs = getComputedStyle(el)
+      const pathCs = getComputedStyle(pathEl)
+      const ancestorOverflows: string[] = []
+      let cur = el.parentElement
+      while (cur && cur !== document.documentElement) {
+        const ov = getComputedStyle(cur).overflow
+        const ovy = getComputedStyle(cur).overflowY
+        if (ov === 'hidden' || ovy === 'hidden') ancestorOverflows.push(`${cur.tagName}.${cur.className}:${ov}/${ovy}`)
+        cur = cur.parentElement
+      }
+      return {
+        position: cs.position,
+        pointerEvents: cs.pointerEvents,
+        opacity: Number.parseFloat(cs.opacity),
+        height: cs.height,
+        overflow: cs.overflow,
+        maskImage: cs.maskImage || cs.webkitMaskImage,
+        viewBox: svg.getAttribute('viewBox'),
+        vectorEffect: pathEl.getAttribute('vector-effect'),
+        strokeWidth: pathCs.strokeWidth,
+        pathCount: svg.querySelectorAll('path').length,
+        overflowX: document.documentElement.scrollWidth > document.documentElement.clientWidth,
+        ancestorOverflows,
+      }
+    })
+
+    assert.ok(metrics, `Backdrop DOM missing on /article/${sample.id}`)
+    expect(metrics.pointerEvents).toBe('none')
+    expect(metrics.vectorEffect).toBe('non-scaling-stroke')
+    expect(metrics.strokeWidth).toBe('1px')
+    expect(metrics.pathCount).toBeGreaterThanOrEqual(14)
+    expect(metrics.opacity).toBeGreaterThan(0.01)
+    expect(metrics.opacity).toBeLessThanOrEqual(maxCeiling)
+    expect(metrics.overflowX).toBe(false)
+
+    if (isMobile) {
+      expect(metrics.position).toBe('absolute')
+      expect(metrics.height).toBe('320px')
+      expect(metrics.overflow).toBe('hidden')
+      expect(metrics.viewBox).toBe(sample.mobileViewBox)
+      expect(metrics.ancestorOverflows).toEqual([])
+      expect(metrics.maskImage).toContain('radial-gradient')
+
+      // Capture top viewport screenshot before scroll
+      await page.screenshot({
+        path: path.join(SCREENSHOT_DIR, `${slug}-${info.project.name}.png`),
+      })
+
+      // Scroll down into body prose and verify backdrop scrolls out cleanly while sticky header holds
+      await page.evaluate(() => window.scrollTo(0, 620))
+      await page.waitForTimeout(80)
+      const afterScroll = await page.evaluate(() => {
+        const bd = document.querySelector<HTMLElement>('[data-fsus-article-backdrop]')
+        const header = document.querySelector<HTMLElement>('header.public-initial-header, .fsus-site-header')
+        return {
+          backdropBottom: bd ? bd.getBoundingClientRect().bottom : 999,
+          headerTop: header ? header.getBoundingClientRect().top : 999,
+        }
+      })
+      expect(afterScroll.backdropBottom).toBeLessThanOrEqual(0)
+      expect(Math.abs(afterScroll.headerTop)).toBeLessThanOrEqual(2)
+      await page.evaluate(() => window.scrollTo(0, 0))
+    } else {
+      expect(metrics.position).toBe('fixed')
+      expect(metrics.viewBox).toBe('0 0 1600 1000')
+      expect(metrics.maskImage).toContain('linear-gradient')
+
+      await page.screenshot({
+        path: path.join(SCREENSHOT_DIR, `${slug}-${info.project.name}.png`),
+      })
+    }
+
+    // Print media hides backdrop cleanly
+    await page.emulateMedia({ media: 'print' })
+    const printDisplay = await backdrop.evaluate(el => getComputedStyle(el).display)
+    expect(printDisplay).toBe('none')
+    await page.emulateMedia({ media: 'screen' })
+  }
+
+  // 3. Verify client-side SPA navigation from /archive -> Sample 3 renders identical backdrop
+  const sample3 = samples['smooth-harmonic']
+  await page.goto('/archive')
+  await expect(page.locator('[data-fsus-article-backdrop]')).toHaveCount(0)
+  await page.locator(`a[href="/article/${sample3.id}"]`).first().click()
+  await expect(page).toHaveURL(new RegExp(`/article/${sample3.id}$`))
+  await expect(page.locator('[data-fsus-article-backdrop]')).toHaveCount(1)
+  await expect(page.locator('[data-fsus-article-backdrop]')).toHaveAttribute('data-backdrop-tone', 'academic-blue')
+
+  expect(crashes).toEqual([])
+})
+
+test('Darkroom CMS workbench stays distraction-free in write mode, catches formula errors in Worker, and publishes backdrop', async ({ page, baseURL }, info) => {
+  // Run full Darkroom authoring E2E on desktop-light & desktop-dark (desktop studio workbench)
+  test.skip(info.project.name.startsWith('mobile-'), 'Darkroom workbench authoring flow runs on desktop studio viewports')
+
+  const tickets = JSON.parse(process.env.FSUSBLOG_E2E_BACKDROP_ADMIN_TICKETS ?? '{}') as Record<string, string[]>
+  const ticket = tickets[info.project.name]?.[info.retry]
+  if (!ticket || !baseURL) throw new Error('Use run_web_e2e.py to provision backdrop admin tickets')
+
+  await virtualPasskey(page, baseURL)
+  const crashes: Error[] = []
+  page.on('pageerror', error => crashes.push(error))
+  fs.mkdirSync(SCREENSHOT_DIR, { recursive: true })
+
+  // Sign in via virtual Passkey
+  await page.goto('/login?redirect=%2Fadmin%2Farticles%2Fwrite')
+  await page.getByRole('button', { name: 'Set up your first Passkey' }).click()
+  await page.getByLabel('One-time setup ticket').fill(ticket)
+  await page.getByRole('button', { name: 'Create Passkey', exact: true }).click()
+  await expect(page.getByText('Passkey created. Log in with your Passkey.')).toBeVisible()
+  await page.getByRole('button', { name: 'Log in with Passkey' }).click()
+  await expect(page).toHaveURL(/\/admin\/articles\/write$/)
+
+  // 1. Writing mode stays zero-clutter: no Darkroom or backdrop canvas rendered while writing
+  await expect(page.locator('dialog.backdrop-darkroom-dialog')).toHaveCount(0)
+  await expect(page.locator('[data-fsus-article-backdrop]')).toHaveCount(0)
+
+  const title = `Darkroom E2E ${info.project.name}`
+  await page.locator('#article-title').fill(title)
+  await page.locator('#article-body').fill(
+    '## Opening Section\n\nLive prose rendered inside the 760px darkroom preview column.\n\n## Second Section\n\nPiecewise transition alignment target paragraph.',
+  )
+
+  // 2. Open Darkroom workbench from topbar
+  await page.locator('[data-testid="open-backdrop-darkroom-btn"]').click()
+  await expect(page.locator('dialog.backdrop-darkroom-dialog[open]')).toBeVisible()
+  await expect(page.locator('[data-testid="backdrop-desktop-preview"]')).toContainText(title)
+
+  // 3. Enable backdrop (starts from clean neutral baseline, no templates)
+  await page.locator('[data-testid="backdrop-toggle-enabled"]').click()
+  await expect(page.locator('[data-testid="backdrop-compile-stats"]')).toBeVisible()
+  await expect(page.locator('[data-testid="backdrop-save-btn"]')).toBeEnabled()
+
+  // 4. Verify live Worker error-handling keeps UI responsive & disables Save
+  const dxInput = page.locator('[data-testid="backdrop-dx-input"]')
+  await dxInput.fill('sin(t +')
+  await expect(page.locator('[data-testid="backdrop-compile-error"]')).toContainText('SYNTAX_ERROR')
+  await expect(page.locator('[data-testid="backdrop-save-btn"]')).toBeDisabled()
+
+  await dxInput.fill('1 / 0')
+  await expect(page.locator('[data-testid="backdrop-compile-error"]')).toContainText('DIV_BY_ZERO')
+
+  await dxInput.fill('sqrt(-1)')
+  await expect(page.locator('[data-testid="backdrop-compile-error"]')).toContainText('NON_FINITE_VALUE')
+
+  await dxInput.fill('v * 80')
+  await expect(page.locator('[data-testid="backdrop-compile-stats"]')).toBeVisible()
+
+  await page.locator('[data-testid="backdrop-segment-empty"]').check()
+  await expect(page.locator('[data-testid="backdrop-compile-error"]')).toContainText('EMPTY_GEOMETRY')
+  await page.locator('[data-testid="backdrop-segment-empty"]').uncheck()
+  await expect(page.locator('[data-testid="backdrop-compile-stats"]')).toBeVisible()
+
+  // 5. Split segment & import rich C^2 JSON source, test Light/Dark + Desktop/Mobile toggles
+  await page.locator('[data-testid="backdrop-json-toggle"]').click()
+  await page.locator('[data-testid="backdrop-json-textarea"]').fill(JSON.stringify(BACKDROP_SAMPLE_ARTICLES[2].source, null, 2))
+  await page.locator('[data-testid="backdrop-json-apply"]').click()
+  await expect(page.locator('[data-testid="backdrop-compile-stats"]')).toBeVisible()
+  await page.locator('[data-testid="backdrop-json-toggle"]').click()
+
+  // Capture desktop Darkroom screenshot
+  await page.screenshot({
+    path: path.join(SCREENSHOT_DIR, `darkroom-desktop-${info.project.name}.png`),
+  })
+
+  // Switch to Mobile preview inside Darkroom and verify cropper + phone preview render
+  await page.locator('[data-testid="backdrop-device-toggle"]').getByText('Mobile', { exact: true }).click()
+  await expect(page.locator('[data-testid="backdrop-mobile-cropper"]')).toBeVisible()
+  await expect(page.locator('[data-testid="backdrop-mobile-preview"]')).toBeVisible()
+  await page.screenshot({
+    path: path.join(SCREENSHOT_DIR, `darkroom-mobile-${info.project.name}.png`),
+  })
+
+  // 6. Save & Publish directly from Darkroom (auto-saves new draft, attaches backdrop, publishes)
+  const backdropSaveResp = page.waitForResponse(r => new URL(r.url()).pathname === '/api/v2/authoring/draft/backdrop.aeds')
+  const publishResp = page.waitForResponse(r => new URL(r.url()).pathname === '/api/v2/authoring/publish.aeds')
+  await page.locator('[data-testid="backdrop-save-publish-btn"]').click()
+  expect((await backdropSaveResp).status()).toBe(200)
+  expect((await publishResp).status()).toBe(200)
+  await expect(page.locator('dialog.backdrop-darkroom-dialog[open]')).toHaveCount(0)
+
+  // Verify the newly published article renders its Academic Blue backdrop publicly
+  const match = page.url().match(/\/admin\/articles\/edit\/(\d+)/)
+  assert.ok(match, `Expected editor URL with saved article id, got ${page.url()}`)
+  await page.goto(`/article/${match[1]}`)
+  await expect(page.locator('[data-fsus-article-backdrop]')).toHaveCount(1)
+  await expect(page.locator('[data-fsus-article-backdrop]')).toHaveAttribute('data-backdrop-tone', 'academic-blue')
+
+  expect(crashes).toEqual([])
+})

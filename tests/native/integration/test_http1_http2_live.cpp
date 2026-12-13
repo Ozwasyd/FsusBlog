@@ -1532,18 +1532,18 @@ void test_http_pipeline_router_gzip_and_live_reactor() {
         return srv.dispatch_through_pipeline(req);
     };
 
-    // 1. ARD5 ArticleDetail (raw + precompressed gzip negotiation)
+    // 1. ARD6 ArticleDetail (raw + precompressed gzip negotiation)
     auto r_det = dispatch(http::Method::Get, "/api/binary/article/1.aeds");
-    check(r_det.status == 200 && !r_det.shared_body.empty(), "ARD5 zero-copy shared_body");
+    check(r_det.status == 200 && !r_det.shared_body.empty(), "ARD6 zero-copy shared_body");
     auto det_pay = wire::Aeds::decode(r_det.shared_body, wire::FrameType::ArticleDetail);
-    check(read_u32_le(det_pay.data()) == wire::layouts::ArticleDetailV5Magic, "ARD5 magic verified");
+    check(read_u32_le(det_pay.data()) == wire::layouts::ArticleDetailV6Magic, "ARD6 magic verified");
 
     auto r_det_gz = dispatch(http::Method::Get, "/api/binary/article/1.aeds", "", {{"Accept-Encoding", "br, gzip"}});
     check(r_det_gz.status == 200 && resp_header(r_det_gz, "Content-Encoding") == "gzip",
           "Precompressed Gzip negotiation on ArticleDetail");
     auto det_ungz = zip::gzip_decompress(resp_body_span(r_det_gz));
     check(det_ungz.has_value() && crypto::fixed_time_equals(*det_ungz, r_det.shared_body),
-          "Precompressed Gzip body decompresses bit-exact to raw ARD5 frame");
+          "Precompressed Gzip body decompresses bit-exact to raw ARD6 frame");
 
     // 2. SC/TC Folding Search (reactor-thread miss defers to work pool; warm hit completes inline zero-copy!)
     auto r_v2_cold_reactor = dispatch(http::Method::Get, "/api/v2/public/search.aeds", "q=软件", {}, true);

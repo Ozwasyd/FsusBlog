@@ -513,6 +513,11 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
                 admin.uuid,
                 cmd.idempotency_key);
             materialize_publication_media(runtime, db, cmd.article_id, new_pub_id, next_rev, &staged);
+            db.execute_args(
+                "INSERT INTO public.article_publication_backdrop (article_id, publication_id, revision, baked_pack, baked_sha384) "
+                "SELECT $1, $2, $3, baked_pack, baked_sha384 FROM public.article_revision_backdrop "
+                "WHERE article_id = $1 AND revision = $3 ON CONFLICT (article_id, publication_id) DO NOTHING",
+                cmd.article_id, new_pub_id, next_rev);
 
             db.execute_args("INSERT INTO public.blog_outbox (article_id, revision, kind, processed_at) VALUES ($1, $2, 'publish', pg_catalog.clock_timestamp())",
                 cmd.article_id, next_rev);
@@ -695,6 +700,11 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
                 pg::PgTimestamptz{unix_ms_now()}, rights_id, resp_id, cmd.reason);
             append_admin_restored_publication_history(db, admin, cmd.article_id, new_pub_id, cmd.idempotency_key, cmd.reason);
             materialize_publication_media(runtime, db, cmd.article_id, new_pub_id, next_rev, &staged);
+            db.execute_args(
+                "INSERT INTO public.article_publication_backdrop (article_id, publication_id, revision, baked_pack, baked_sha384) "
+                "SELECT $1, $2, $3, baked_pack, baked_sha384 FROM public.article_revision_backdrop "
+                "WHERE article_id = $1 AND revision = $3 ON CONFLICT (article_id, publication_id) DO NOTHING",
+                cmd.article_id, new_pub_id, next_rev);
             out.emplace(wire::AdminArticleTrashPublicationReceipt{
                 cmd.article_id, next_rev, cmd.source_revision, cmd.source_publication_id, new_pub_id
             });
@@ -851,8 +861,9 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
                     "VALUES ($1, $2, $3, $4, $5, $6)";
 
                 if (preview.disposition == wire::ArticleTrashPurgeDisposition::HardDelete) {
-                    // Collapse 30 sequential DELETE/UPDATE/INSERT RTTs into ONE strict-FIFO PG v3 pipeline RTT!
-                    const std::array<pg::PgPipelineItem, 30> pipe = {{
+                    // Collapse 31 sequential DELETE/UPDATE/INSERT RTTs into ONE strict-FIFO PG v3 pipeline RTT!
+                    const std::array<pg::PgPipelineItem, 31> pipe = {{
+                        {"DELETE FROM public.article_revision_backdrop WHERE article_id = $1", aid_p, {}, true},
                         {"DELETE FROM public.article_revision_cover WHERE article_id = $1", aid_p, {}, true},
                         {"DELETE FROM public.article_revision_media WHERE article_id = $1", aid_p, {}, true},
                         {"DELETE FROM public.author_document_export WHERE article_id = $1", aid_p, {}, true},
@@ -885,7 +896,7 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
                         {kInsertPurgeSql, purge_rec_p, {}, true},
                     }};
                     auto aff = db.execute_pipeline(pipe);
-                    if (aff[28] != 1) {
+                    if (aff[29] != 1) {
                         throw BusinessError(Rejection::Conflict, "The deleted article changed before this action completed.");
                     }
                 } else {
@@ -1035,6 +1046,11 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
             if (to_published) {
                 append_admin_restored_publication_history(db, admin, cmd.article_id, new_rel_id, cmd.idempotency_key, cmd.reason);
                 materialize_publication_media(runtime, db, cmd.article_id, new_rel_id, next_rev, &staged);
+                db.execute_args(
+                    "INSERT INTO public.article_publication_backdrop (article_id, publication_id, revision, baked_pack, baked_sha384) "
+                    "SELECT $1, $2, $3, baked_pack, baked_sha384 FROM public.article_revision_backdrop "
+                    "WHERE article_id = $1 AND revision = $3 ON CONFLICT (article_id, publication_id) DO NOTHING",
+                    cmd.article_id, new_rel_id, next_rev);
             }
             out.emplace(wire::AdminArticleArchiveReceipt{
                 cmd.article_id, next_rev, cmd.source_revision, cmd.expected_release_id, new_rel_id,

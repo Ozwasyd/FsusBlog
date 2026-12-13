@@ -66,15 +66,18 @@ const policies = ['about', 'privacy', 'guidelines', 'copyright'] as const
       <div id="page-content" tabindex="-1">
         <article class="reading-column editorial-page article-body" v-bind="{ 'data-fsus-surface': 'reading' }">
           <img class="article-cover" :alt="text('reading.cover')" hidden v-bind="{ 'data-reader-label': 'reading.cover', 'data-article-cover': '' }">
-          <header class="editorial-rule">
-            <span hidden v-bind="{ 'data-fsus-article-neighbors-bootstrap': '' }"><slot name="article-neighbors" /></span>
-            <span hidden v-bind="{ 'data-fsus-article-published-at': '' }"><slot name="published-at" /></span>
-            <h1><slot name="title" /></h1>
-            <div class="article-taxonomy metadata" v-bind="{ 'data-article-taxonomy': '' }">
-              <span><span v-bind="{ 'data-reader-text': 'reading.published' } as HTMLAttributes">{{ text('reading.published') }}</span> <time><slot name="date" /></time></span>
-              <slot name="taxonomy" />
-            </div>
-          </header>
+          <div class="article-header-band" v-bind="{ 'data-article-header-band': '' }">
+            <slot name="backdrop" />
+            <header class="editorial-rule">
+              <span hidden v-bind="{ 'data-fsus-article-neighbors-bootstrap': '' }"><slot name="article-neighbors" /></span>
+              <span hidden v-bind="{ 'data-fsus-article-published-at': '' }"><slot name="published-at" /></span>
+              <h1><slot name="title" /></h1>
+              <div class="article-taxonomy metadata" v-bind="{ 'data-article-taxonomy': '' }">
+                <span><span v-bind="{ 'data-reader-text': 'reading.published' } as HTMLAttributes">{{ text('reading.published') }}</span> <time><slot name="date" /></time></span>
+                <slot name="taxonomy" />
+              </div>
+            </header>
+          </div>
           <div class="blog-markdown blog-markdown--article" v-bind="{ 'data-fsus-article-read-body': '' }"><slot name="body" /></div>
           <section :aria-label="text('reading.images')" hidden v-bind="{ 'data-reader-label': 'reading.images', 'data-article-images': '' }"></section>
           <div class="article-image-error" hidden v-bind="{ 'data-article-image-error': '' }">

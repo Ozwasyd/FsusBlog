@@ -39,8 +39,13 @@ static constexpr std::string_view CopyRevisionMediaSql =
 static constexpr std::string_view CopyRevisionCoverSql =
     "INSERT INTO public.article_revision_cover (article_id, revision, asset_id) "
     "SELECT $1, $3, asset_id FROM public.article_revision_cover WHERE article_id = $1 AND revision = $2";
+static constexpr std::string_view CopyRevisionBackdropSql =
+    "INSERT INTO public.article_revision_backdrop "
+    "(article_id, revision, schema_version, source_json, baked_pack, baked_sha384) "
+    "SELECT $1, $3, schema_version, source_json, baked_pack, baked_sha384 "
+    "FROM public.article_revision_backdrop WHERE article_id = $1 AND revision = $2";
 
-static constexpr std::array<std::string_view, 6> CopyRevisionMetadataSql = {
+static constexpr std::array<std::string_view, 7> CopyRevisionMetadataSql = {
     "UPDATE public.article_revision dst SET author_summary = src.author_summary "
     "FROM public.article_revision src "
     "WHERE src.article_id = $1 AND src.revision = $2 AND dst.article_id = $1 AND dst.revision = $3",
@@ -49,6 +54,7 @@ static constexpr std::array<std::string_view, 6> CopyRevisionMetadataSql = {
     CopyRevisionRightsSql,
     CopyRevisionMediaSql,
     CopyRevisionCoverSql,
+    CopyRevisionBackdropSql,
 };
 
 // Canonical shared domain helpers declared in domains.cppm
@@ -878,12 +884,18 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
             std::int64_t rights_snapshot_id = 0;
             std::int64_t outbox_id = 0;
             bool has_attached_media = false;
-            const std::array<pg::PgPipelineItem, 4> batch_b = {{
+            const std::array<pg::PgPipelineItem, 5> batch_b = {{
                 {
                     "INSERT INTO public.article_publication_history "
                     "(article_id, event_no, revision, publication_no, publication_id, supersedes_id, kind, reason, happened_at, actor_id, command_id) "
                     "VALUES ($1, $2, $3, $4, $5, $6, $7, 'author-publish', $8, $9, $10)",
                     hist_p, {}, true,
+                },
+                {
+                    "INSERT INTO public.article_publication_backdrop (article_id, publication_id, revision, baked_pack, baked_sha384) "
+                    "SELECT $1, $2, $3, baked_pack, baked_sha384 FROM public.article_revision_backdrop "
+                    "WHERE article_id = $1 AND revision = $3 ON CONFLICT (article_id, publication_id) DO NOTHING",
+                    pub_rights_p, {}, true,
                 },
                 {
                     "INSERT INTO public.article_publication_rights (article_id, publication_id, revision) "
@@ -965,13 +977,14 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
             };
             result.id = cmd.id;
             result.revision = next_rev;
-            const std::array<pg::PgPipelineItem, 9> pipe = {{
+            const std::array<pg::PgPipelineItem, 10> pipe = {{
                 {CopyRevisionWithSummarySql, copy_p, {}, true},
                 {CopyRevisionCategorySql, copy_p, {}, true},
                 {CopyRevisionTagsSql, copy_p, {}, true},
                 {CopyRevisionRightsSql, copy_p, {}, true},
                 {CopyRevisionMediaSql, copy_p, {}, true},
                 {CopyRevisionCoverSql, copy_p, {}, true},
+                {CopyRevisionBackdropSql, copy_p, {}, true},
                 {
                     "UPDATE public.article SET revision = $2, published_revision = NULL, "
                     "updated_at = pg_catalog.clock_timestamp() WHERE id = $1",
@@ -993,7 +1006,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
                 },
             }};
             const auto affected = db.execute_pipeline(pipe);
-            if (affected.front() != 1 || affected[6] != 1 || affected.back() != 1) {
+            if (affected.front() != 1 || affected[7] != 1 || affected.back() != 1) {
                 throw std::logic_error("Article retraction revision, projection, and command were not written.");
             }
         });
@@ -1111,10 +1124,10 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
             using P = pg::PgParam;
             const std::array copy_p = {P::i32(cmd.id), P::i64(cur_rev), P::i64(next_rev)};
             const std::array projection_p = {P::i32(cmd.id), P::i64(next_rev)};
-            std::array<pg::PgPipelineItem, 7> pipe;
+            std::array<pg::PgPipelineItem, 8> pipe;
             std::size_t pipe_size = 0;
             pipe[pipe_size++] = {CopyRevisionWithSummarySql, copy_p, {}, true};
-            for (const auto sql : {CopyRevisionRightsSql, CopyRevisionMediaSql, CopyRevisionCoverSql}) {
+            for (const auto sql : {CopyRevisionRightsSql, CopyRevisionMediaSql, CopyRevisionCoverSql, CopyRevisionBackdropSql}) {
                 pipe[pipe_size++] = {sql, copy_p, {}, true};
             }
 
@@ -1208,12 +1221,13 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
                 P::text(cmd.attribution_template), P::text(cmd.copy_policy), P::i32(cmd.max_excerpt_chars),
                 P::boolean(cmd.allow_code_copy), P::boolean(cmd.show_public_badge), P::boolean(cmd.proof_binding_enabled),
             };
-            const std::array<pg::PgPipelineItem, 7> pipe = {{
+            const std::array<pg::PgPipelineItem, 8> pipe = {{
                 {CopyRevisionWithSummarySql, copy_p, {}, true},
                 {CopyRevisionCategorySql, copy_p, {}, true},
                 {CopyRevisionTagsSql, copy_p, {}, true},
                 {CopyRevisionMediaSql, copy_p, {}, true},
                 {CopyRevisionCoverSql, copy_p, {}, true},
+                {CopyRevisionBackdropSql, copy_p, {}, true},
                 {
                     "INSERT INTO public.article_revision_rights "
                     "(article_id, revision, enabled, license_type, copyright_holder, copyright_year, rights_statement, "
@@ -1307,7 +1321,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
             const std::array projection_p = {P::i32(id), P::i64(next_rev)};
             draft.id = id;
             draft.revision = next_rev;
-            const std::array<pg::PgPipelineItem, 7> pipe = {{
+            const std::array<pg::PgPipelineItem, 8> pipe = {{
                 {
                     "INSERT INTO public.article_revision (article_id, revision, title, body, happened_at, author_summary) "
                     "SELECT id, $3, title, body, pg_catalog.clock_timestamp(), $4 "
@@ -1319,6 +1333,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
                 {CopyRevisionRightsSql, copy_p, {}, true},
                 {CopyRevisionMediaSql, copy_p, {}, true},
                 {CopyRevisionCoverSql, copy_p, {}, true},
+                {CopyRevisionBackdropSql, copy_p, {}, true},
                 {
                     "UPDATE public.article SET revision = $2, updated_at = pg_catalog.clock_timestamp() WHERE id = $1 "
                     "RETURNING title, body, (published_revision IS NOT NULL)",
@@ -1337,6 +1352,112 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
             }
         });
 
+        return aeds_no_store(draft);
+    }, {RatePolicy::Command});
+
+    router.add(Method::Get, wire::routes::DraftBackdrop, [&runtime](const http::Request& req) {
+        std::int32_t id = req.route_i32("id").value_or(0);
+        if (id <= 0) throw BusinessError(Rejection::NotFound, "Draft not found.");
+        auto rev_q = req.query_bounded("revision", 19);
+        std::optional<std::int64_t> req_rev = rev_q ? parse_int<std::int64_t>(*rev_q, true) : std::nullopt;
+        if (rev_q && (!req_rev || *req_rev <= 0)) {
+            throw BusinessError(Rejection::Invalid, "Invalid backdrop revision.");
+        }
+        auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
+        auto admin = runtime.require_admin(conn.get(), req, false);
+        auto arows = conn.get().query_args(
+            "SELECT revision FROM public.article WHERE id = $1 AND owner_id = $2", id, admin.uuid);
+        if (arows.empty()) throw BusinessError(Rejection::NotFound, "Draft not found.");
+        const std::int64_t cur_rev = arows[0][0].as_i64();
+        const std::int64_t target_rev = req_rev.value_or(cur_rev);
+        if (target_rev > cur_rev) throw BusinessError(Rejection::NotFound, "Revision not found.");
+
+        contracts::ArticleBackdropRecord rec{};
+        rec.article_id = id;
+        rec.revision = target_rev;
+        auto rows = conn.get().query_args(
+            "SELECT schema_version, source_json::text, baked_pack "
+            "FROM public.article_revision_backdrop WHERE article_id = $1 AND revision = $2",
+            id, target_rev);
+        if (!rows.empty()) {
+            rec.enabled = true;
+            rec.schema_version = rows[0][0].as_i32();
+            rec.source_json = rows[0][1].as_str();
+            rec.baked_pack = rows[0][2].as_bytes();
+        }
+        auto resp = http::Response::aeds_owned(contracts::encode_article_backdrop_frame(rec));
+        resp.set_no_store();
+        return resp;
+    }, {RatePolicy::Query});
+
+    router.add(Method::Post, wire::routes::ArticleBackdropSave, [&runtime](const http::Request& req) {
+        auto raw = req.require_aeds_body(wire::limits::MaxArticleBackdropCommandFrameBytes);
+        auto cmd = contracts::decode_article_backdrop_command_frame(raw);
+        if (cmd.enabled) {
+            auto parsed = json::parse(cmd.source_json);
+            if (!parsed || !parsed->is_object()) {
+                throw BusinessError(Rejection::Invalid, "Article backdrop source must be a JSON object.");
+            }
+        }
+        const auto fp = crypto::Sha384::hash(raw);
+        auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
+        auto admin = runtime.require_admin(conn.get(), req, false);
+        wire::Draft draft{};
+
+        runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
+            auto prev = db.query_args(
+                "SELECT fingerprint, article_id, revision, title, body, published "
+                "FROM public.article_command WHERE actor_id = $1 AND command_id = $2",
+                admin.uuid, cmd.command_id);
+            if (!prev.empty()) {
+                auto prev_fp = prev[0][0].as_bytes();
+                if (!crypto::fixed_time_equals(prev_fp, fp)) {
+                    throw BusinessError(Rejection::Conflict, "Command ID reused with different backdrop payload.");
+                }
+                draft = wire::Draft{
+                    prev[0][1].as_i32(), prev[0][2].as_i64(), prev[0][3].as_str(), prev[0][4].as_str(), prev[0][5].as_bool()
+                };
+                return;
+            }
+
+            auto arows = db.query_args(
+                "SELECT revision, title, body, (published_revision IS NOT NULL) FROM public.article "
+                "WHERE id = $1 AND owner_id = $2 AND NOT deleted FOR UPDATE",
+                cmd.article_id, admin.uuid);
+            if (arows.empty()) throw BusinessError(Rejection::NotFound, "Draft not found.");
+            const std::int64_t cur_rev = arows[0][0].as_i64();
+            if (cur_rev != cmd.expected_revision) throw BusinessError(Rejection::Conflict, "Draft revision changed.");
+            const std::int64_t next_rev = cur_rev + 1;
+            const std::string title = arows[0][1].as_str();
+            const std::string body = arows[0][2].as_str();
+            const bool published = arows[0][3].as_bool();
+
+            db.execute_args(
+                "INSERT INTO public.article_revision (article_id, revision, title, body, happened_at) "
+                "VALUES ($1, $2, $3, $4, pg_catalog.clock_timestamp())",
+                cmd.article_id, next_rev, title, body);
+            copy_revision_metadata(db, cmd.article_id, cur_rev, next_rev);
+            db.execute_args(
+                "DELETE FROM public.article_revision_backdrop WHERE article_id = $1 AND revision = $2",
+                cmd.article_id, next_rev);
+            if (cmd.enabled) {
+                const auto pack_sha = crypto::Sha384::hash(cmd.baked_pack);
+                db.execute_args(
+                    "INSERT INTO public.article_revision_backdrop "
+                    "(article_id, revision, schema_version, source_json, baked_pack, baked_sha384) "
+                    "VALUES ($1, $2, $3, $4::jsonb, $5, $6)",
+                    cmd.article_id, next_rev, cmd.schema_version, cmd.source_json, cmd.baked_pack, pack_sha);
+            }
+            db.execute_args(
+                "UPDATE public.article SET revision = $2, updated_at = pg_catalog.clock_timestamp() WHERE id = $1",
+                cmd.article_id, next_rev);
+            db.execute_args(
+                "INSERT INTO public.article_command "
+                "(actor_id, command_id, fingerprint, article_id, revision, title, body, published) "
+                "VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+                admin.uuid, cmd.command_id, fp, cmd.article_id, next_rev, title, body, published);
+            draft = wire::Draft{cmd.article_id, next_rev, title, body, published};
+        });
         return aeds_no_store(draft);
     }, {RatePolicy::Command});
 
@@ -3100,6 +3221,11 @@ void run_scheduled_publish_tick(ServerRuntimeContext& runtime) {
                     auto rgt_id_c = db.scalar_args("INSERT INTO public.article_publication_rights (article_id, publication_id, revision) "
                         "SELECT $1, $2, $3 FROM public.article_revision_rights WHERE article_id = $1 AND revision = $3 "
                         "ON CONFLICT DO NOTHING RETURNING id",
+                        aid, pub_id, rev);
+                    db.execute_args(
+                        "INSERT INTO public.article_publication_backdrop (article_id, publication_id, revision, baked_pack, baked_sha384) "
+                        "SELECT $1, $2, $3, baked_pack, baked_sha384 FROM public.article_revision_backdrop "
+                        "WHERE article_id = $1 AND revision = $3 ON CONFLICT (article_id, publication_id) DO NOTHING",
                         aid, pub_id, rev);
                     std::int64_t rights_snapshot_id = rgt_id_c ? rgt_id_c->as_i64() : 0;
                     db.execute("INSERT INTO public.comment_public_write (article_id) VALUES ($1) ON CONFLICT DO NOTHING", dp);

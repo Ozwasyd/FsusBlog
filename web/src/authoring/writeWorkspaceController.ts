@@ -12,7 +12,7 @@ import { validDraftBody, validDraftTitle, type DraftMarkdown } from './draftMark
 import type { SourceHandoffCoordinator } from './sourceHandoffCoordinator.ts'
 import {
   closeRiskMessageKey, failureMessageKeyByReason, savedMessageKeyByAction,
-  type RestoreSelection, type WriteAction, type WriteCommandAdapter,
+  type BackdropEdit, type RestoreSelection, type WriteAction, type WriteCommandAdapter,
 } from './writeCommandAdapter.ts'
 import {
   WorkspaceRegistry, type Activation, type ClosePlan, type CloseReservation, type EditorTransport,
@@ -84,7 +84,7 @@ const initialWorkspaceState = (persistentWorkspace: boolean, authorizationReady:
   persistentWorkspace, authorizationReady, layoutRestoring: false, loading: false, opening: false,
   closingTabs: false, recoveryWorking: false, composing: undefined as number | undefined,
   taxonomyDirty: false, summaryDirty: false, summarySaving: false, taxonomyStale: false, propertyPending: false,
-  revisionComparisonActive: false, taxonomyModalActive: false, coverModalActive: false,
+  revisionComparisonActive: false, taxonomyModalActive: false, coverModalActive: false, backdropModalActive: false,
   notice: '', failure: '', navigationNotice: '', groupNotice: '', openInput: '',
 })
 
@@ -122,7 +122,7 @@ export function deriveWorkspaceFlags(input: DeriveWorkspaceFlagsInput) {
   const articlePending = tab?.risk === 'saving'
   const pending = articlePending || state.propertyPending || state.summarySaving
   const canSwitch = !state.layoutRestoring && !state.propertyPending && !state.summarySaving && !metadataDirty && !state.recoveryWorking &&
-    !state.closingTabs && !state.taxonomyModalActive && !state.coverModalActive && state.composing === undefined &&
+    !state.closingTabs && !state.taxonomyModalActive && !state.coverModalActive && !state.backdropModalActive && state.composing === undefined &&
     !(articlePending && tab?.articleId === 0)
   const retry = tab?.retry
   const validTitle = validDraftTitle(original?.title ?? '')
@@ -134,11 +134,12 @@ export function deriveWorkspaceFlags(input: DeriveWorkspaceFlagsInput) {
   const cleanReady = !!credential && editable && canSwitch && !state.opening && !pending &&
     !recoveryBlocked && !hasConflict && !retry && tab?.risk === 'clean'
   const canImportDraft = !!credential && editable && !state.layoutRestoring && !state.propertyPending &&
-    !metadataDirty && !state.recoveryWorking && !state.closingTabs && !state.taxonomyModalActive && !state.coverModalActive &&
+    !metadataDirty && !state.recoveryWorking && !state.closingTabs && !state.taxonomyModalActive && !state.coverModalActive && !state.backdropModalActive &&
     !state.opening && !pending && !recoveryBlocked && !hasConflict && !retry &&
     (tab?.risk === 'clean' || tab?.risk === 'dirty')
   const canChangeCover = !!credential && editable && !cannotWrite && !retry &&
     (tab?.risk === 'clean' || tab?.risk === 'dirty')
+  const canChangeBackdrop = canChangeCover
   const canPreviewPlugin = cleanReady && original !== undefined && original.id > 0 && original.revision > 0n
   const summaryBlockReason: WriteMessageKey | undefined =
     state.summarySaving || articlePending || state.closingTabs ? 'author.articleSummary.blocked.savingDraft'
@@ -165,7 +166,7 @@ export function deriveWorkspaceFlags(input: DeriveWorkspaceFlagsInput) {
 
   return {
     metadataDirty, recoveryBlocked, articleDirty, dirty, hasConflict, articlePending, pending, canSwitch, retry,
-    validTitle, validBody, editable, cannotWrite, credential, canImportDraft, canChangeCover, canPreviewPlugin, canChangeSummary, summaryBlockReason,
+    validTitle, validBody, editable, cannotWrite, credential, canImportDraft, canChangeCover, canChangeBackdrop, canPreviewPlugin, canChangeSummary, summaryBlockReason,
     canArrangeGroups, otherGroup, activeGroupTabs, activeGroupIndex, canCloseGroupTabs, canPublish, canPublishImages, inputArticle,
   }
 }
@@ -402,6 +403,7 @@ export function createWriteWorkspaceController(ports: WriteWorkspaceControllerPo
     setRevisionComparisonActive: setField('revisionComparisonActive'),
     setTaxonomyModalActive: setField('taxonomyModalActive'),
     setCoverModalActive: setField('coverModalActive'),
+    setBackdropModalActive: setField('backdropModalActive'),
 
     syncIdentity(current: Session | null, epoch: number): void {
       const handle = current?.siteSessionId
@@ -500,10 +502,15 @@ export function createWriteWorkspaceController(ports: WriteWorkspaceControllerPo
       const intent = ++navigation
       registry.cancelOpening()
       patch({ opening: false })
+      // A successful creation already has a verified persisted revision in the same session;
+      // canonicalizing /write -> /edit/:id is not switching articles and must not be blocked by open modals.
+      if (toArticleId !== undefined && toArticleId === state.tab?.articleId) {
+        patch({ navigationNotice: '', groupNotice: '' })
+        return true
+      }
       if (!flags().canSwitch) { patch({ navigationNotice: format('author.write.applyOrCancelThePendingChangesBeforeSwitching') }); return false }
       patch({ navigationNotice: '', groupNotice: '' })
-      // A successful creation already has a verified persisted revision in the same session.
-      if (toArticleId === undefined || toArticleId === state.tab?.articleId) return true
+      if (toArticleId === undefined) return true
       const epoch = session.identityEpoch()
       patch({ opening: true })
       const explicit = explicitNavigation?.path === toPath ? explicitNavigation : undefined
@@ -836,6 +843,99 @@ export function createWriteWorkspaceController(ports: WriteWorkspaceControllerPo
       applySubmissionFailure(coverResult)
       if (createdArticleId !== undefined) await router.replaceArticle(createdArticleId, state.persistentWorkspace)
       return false
+    },
+
+    async saveBackdrop(edit: BackdropEdit, options?: Readonly<{ publish?: boolean }>): Promise<boolean> {
+      const wantPublish = Boolean(options?.publish)
+      const currentFlags = flags(), current = state.tab, document = state.original, siteSession = session.current()?.siteSessionId
+      if (!current || !document || !siteSession || !currentFlags.canChangeBackdrop) return false
+      if (wantPublish && !document.body.trim()) return false
+      if (document.id === 0 && !edit.enabled && !wantPublish) return true
+      const identity = session.identityEpoch()
+      const savedNotice = wantPublish
+        ? savedMessageKeyByAction.publish
+        : (edit.enabled ? 'author.articleBackdrop.saved' : 'author.articleBackdrop.removed')
+      patch({ failure: '', notice: '' })
+
+      let targetTab = current
+      let createdArticleId: number | undefined
+      if (current.risk === 'dirty' || document.id === 0) {
+        const saveResult = await registry.save(current)
+        if (lifetime.signal.aborted || identity !== session.identityEpoch()) return false
+        if (saveResult.kind !== 'saved') {
+          if (router.articleId() === current.articleId) applySubmissionFailure(saveResult)
+          return false
+        }
+        if (saveResult.recoverySettled === false) {
+          if (router.articleId() === current.articleId) {
+            patch({ failure: format('author.write.draftSavedRecoveryCleanupIsUnfinishedTryAgain') })
+          }
+          return false
+        }
+        if (!document.id) createdArticleId = saveResult.articleId
+        const savedTab = state.tab, savedDocument = state.original, savedFlags = flags()
+        if (!savedTab || !savedDocument || savedTab.sessionId !== current.sessionId ||
+            savedTab.articleId !== saveResult.articleId || router.articleId() !== current.articleId) {
+          if (createdArticleId !== undefined) await router.replaceArticle(createdArticleId, state.persistentWorkspace)
+          return false
+        }
+        if (savedTab.risk !== 'clean' || state.closingTabs || state.recoveryWorking ||
+            state.taxonomyDirty || state.summaryDirty || state.taxonomyStale || !savedFlags.credential) {
+          patch({ notice: format('author.write.draftSaved') })
+          if (createdArticleId !== undefined) await router.replaceArticle(createdArticleId, state.persistentWorkspace)
+          return false
+        }
+        targetTab = savedTab
+      }
+
+      if (edit.enabled || document.id > 0) {
+        const result = await registry.commit(targetTab, 'save-backdrop', commands.updateBackdrop(edit))
+        if (lifetime.signal.aborted || identity !== session.identityEpoch() || router.articleId() !== current.articleId) {
+          if (createdArticleId !== undefined && !lifetime.signal.aborted && identity === session.identityEpoch()) {
+            await router.replaceArticle(createdArticleId, state.persistentWorkspace)
+          }
+          return false
+        }
+        if (result.kind !== 'saved') {
+          applySubmissionFailure(result)
+          if (createdArticleId !== undefined) await router.replaceArticle(createdArticleId, state.persistentWorkspace)
+          return false
+        }
+        if (result.recoverySettled === false) {
+          patch({ failure: format('author.write.draftSavedRecoveryCleanupIsUnfinishedTryAgain') })
+          if (createdArticleId !== undefined) await router.replaceArticle(createdArticleId, state.persistentWorkspace)
+          return false
+        }
+      }
+
+      if (wantPublish) {
+        const publishTab = state.tab
+        if (!publishTab || publishTab.sessionId !== current.sessionId || publishTab.risk !== 'clean') {
+          if (createdArticleId !== undefined) await router.replaceArticle(createdArticleId, state.persistentWorkspace)
+          return false
+        }
+        const pubResult = await registry.commit(publishTab, 'publish', commands.articleCommand('publish'))
+        if (lifetime.signal.aborted || identity !== session.identityEpoch() || router.articleId() !== current.articleId) {
+          if (createdArticleId !== undefined && !lifetime.signal.aborted && identity === session.identityEpoch()) {
+            await router.replaceArticle(createdArticleId, state.persistentWorkspace)
+          }
+          return false
+        }
+        if (pubResult.kind !== 'saved') {
+          applySubmissionFailure(pubResult)
+          if (createdArticleId !== undefined) await router.replaceArticle(createdArticleId, state.persistentWorkspace)
+          return false
+        }
+        if (pubResult.recoverySettled === false) {
+          patch({ failure: format('author.write.draftSavedRecoveryCleanupIsUnfinishedTryAgain') })
+          if (createdArticleId !== undefined) await router.replaceArticle(createdArticleId, state.persistentWorkspace)
+          return false
+        }
+      }
+
+      patch({ notice: format(savedNotice) })
+      if (createdArticleId !== undefined) await router.replaceArticle(createdArticleId, state.persistentWorkspace)
+      return true
     },
 
     async saveSummary(edit: DraftSummaryEdit): Promise<void> {

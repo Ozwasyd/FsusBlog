@@ -6,6 +6,7 @@ import { assignTaxonomy } from '../../contracts/taxonomy-client'
 import { rollbackDraft } from '../../contracts/revision-history'
 import { setArticleSchedule } from '../../contracts/article-schedule'
 import { setDraftRights } from '../../contracts/article-rights'
+import { saveDraftBackdrop } from '../../contracts/article-backdrop-client'
 import { saveDraftSummary } from '../../contracts/article-summary-client'
 import { saveWithBodyEdits, saveWithBodyInsertion, saveWithBodyInsertions } from '../../contracts/article-body-insertion'
 import { editArticleMedia } from '../../contracts/article-media'
@@ -48,7 +49,7 @@ export function useWriteWorkspace() {
       readDraft: (articleId, signal, handle) => api.draft(articleId, signal, handle),
       articleAction: (action, input, signal, handle) => api[action](input, signal, handle),
       saveWithBodyInsertion, saveWithBodyInsertions, saveWithBodyEdits, assignTaxonomy, rollbackDraft,
-      setArticleSchedule, setDraftRights, editArticleMedia, saveDraftSummary, publishArticleImages,
+      setArticleSchedule, setDraftRights, editArticleMedia, saveDraftSummary, saveDraftBackdrop, publishArticleImages,
     },
   })
   const persistence = workspacePersistence(() => controller.registry.savedLayout, () => controller.registry.hasSecondaryGroup)

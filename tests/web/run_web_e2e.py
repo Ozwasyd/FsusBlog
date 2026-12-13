@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import json
 import os
 import pathlib
@@ -93,6 +94,47 @@ def main() -> int:
             "| **$a_1 + a_2$** | $x^2 + y^2$ |\n",
         )
 
+        # Provision 3 distinct piecewise waveform backdrop sample articles (C^-1, C^0, C^2)
+        compiled_samples = json.loads(
+            subprocess.check_output(
+                ["node", str((REPO_ROOT / "tests" / "web" / "compile-backdrop-samples.mjs").resolve())],
+                cwd=str(REPO_ROOT),
+                text=True,
+            )
+        )
+        backdrop_samples: dict[str, dict[str, object]] = {}
+        for sample in compiled_samples:
+            title = sample["title"]
+            body = sample["body"]
+            source_json = sample["sourceJson"]
+            baked_pack = base64.b64decode(sample["bakedBase64"])
+            save_pay = struct.pack("<iq", 0, 0) + uuid.uuid4().bytes + aeds_text(title) + aeds_text(body)
+            st, _, _, raw = s.req("POST", "/api/v2/authoring/save.aeds", encode_aeds(32771, save_pay), auth)
+            assert st == 200
+            sid, srev = struct.unpack_from("<iq", decode_aeds(raw)[1], 0)
+            bd_pay = (
+                struct.pack("<iq", sid, srev)
+                + uuid.uuid4().bytes
+                + struct.pack("<Bi", 1, 1)
+                + aeds_text(source_json)
+                + struct.pack("<i", len(baked_pack))
+                + baked_pack
+            )
+            st, _, _, raw = s.req("POST", "/api/v2/authoring/draft/backdrop.aeds", encode_aeds(33088, bd_pay), auth)
+            assert st == 200
+            _, srev2 = struct.unpack_from("<iq", decode_aeds(raw)[1], 0)
+            pub_pay = struct.pack("<iq", sid, srev2) + uuid.uuid4().bytes + aeds_text(title) + aeds_text(body)
+            st, _, _, raw = s.req("POST", "/api/v2/authoring/publish.aeds", encode_aeds(32771, pub_pay), auth)
+            assert st == 200 and decode_aeds(raw)[0] == 32770
+            parsed_src = json.loads(source_json)
+            backdrop_samples[sample["slug"]] = {
+                "id": sid,
+                "title": title,
+                "tone": parsed_src["tone"],
+                "mobileViewBox": " ".join(str(x) for x in parsed_src["mobileViewBox"]),
+                "byteLength": sample["byteLength"],
+            }
+
         env = os.environ.copy()
         env["FSUSBLOG_E2E_ORIGIN"] = s.origin
         env["FSUSBLOG_E2E_ARTICLE_ID"] = str(art_id)
@@ -100,10 +142,16 @@ def main() -> int:
         env["FSUSBLOG_E2E_MATH_ARTICLE_ID"] = str(math_id)
         env["FSUSBLOG_E2E_MATH_TABLE_ARTICLE_ID"] = str(math_table_id)
         env["FSUSBLOG_E2E_ARTICLE_TITLE"] = s.art_title
+        env["FSUSBLOG_E2E_BACKDROP_SAMPLES_JSON"] = json.dumps(backdrop_samples)
         # Each project and CI retry gets an unused one-time ticket for a separate principal.
         projects = ("desktop-light", "desktop-dark", "mobile-light", "mobile-dark")
         env["FSUSBLOG_E2E_ADMIN_TICKETS"] = json.dumps({
             project: [s.cli_json("admin-identity", "bootstrap", f"browser-{index}-{attempt}")["ticket"]
+                      for attempt in range(2)]
+            for index, project in enumerate(projects)
+        })
+        env["FSUSBLOG_E2E_BACKDROP_ADMIN_TICKETS"] = json.dumps({
+            project: [s.cli_json("admin-identity", "bootstrap", f"backdrop-{index}-{attempt}")["ticket"]
                       for attempt in range(2)]
             for index, project in enumerate(projects)
         })

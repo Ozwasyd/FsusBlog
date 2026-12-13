@@ -12,8 +12,10 @@ import ArticleLibraryRail from '../authoring/ArticleLibraryRail.vue'
 import ArticleQuickSwitcher from '../authoring/ArticleQuickSwitcher.vue'
 import EditorInspector from '../authoring/EditorInspector.vue'
 import ArticleCover from '../authoring/ArticleCover.vue'
+import ArticleBackdropSection from '../authoring/ArticleBackdropSection.vue'
 import ArticleSummary from '../authoring/ArticleSummary.vue'
 import MarkdownExportControl from '../authoring/MarkdownExportControl.vue'
+const ArticleBackdropDarkroom = defineAsyncComponent(() => import('../authoring/ArticleBackdropDarkroom.vue'))
 const ArticleProperties = defineAsyncComponent(() => import('./ArticleProperties.vue'))
 const AuthorPluginPreview = defineAsyncComponent(() => import('../authoring/AuthorPluginPreview.vue'))
 const RevisionHistory = defineAsyncComponent(() => import('../authoring/RevisionHistory.vue'))
@@ -37,6 +39,8 @@ const outlineLauncherSlot = ref<HTMLElement>()
 const moreTrigger = ref<ComponentPublicInstance & { ref?: HTMLButtonElement }>()
 const dialogArticleInput = ref<InstanceType<typeof FsusInput>>()
 const workspaceDialogOpen = ref(false)
+const backdropDarkroomOpen = ref(false)
+const backdropRefreshToken = ref(0)
 let workspaceDialogFocus: (() => void) | undefined
 let workspaceDialogGeneration = 0
 const explicitTabStrip = ref(false)
@@ -58,16 +62,16 @@ const {
   notice, failure, navigationNotice, groupNotice, layoutNotice, supportsSavedGroups,
   recentOpensVersion, recentOpensNotice, openInput, openAddress, inputArticle, selectedPanelTitle,
   articleDirty, summaryDirty, summarySaving, metadataDirty, dirty, hasConflict, articlePending, pending, canSwitch,
-  retry, validTitle, validBody, editable, cannotWrite, credential, publishedPath, canImportDraft, canChangeCover, canPreviewPlugin,
+  retry, validTitle, validBody, editable, cannotWrite, credential, publishedPath, canImportDraft, canChangeCover, canChangeBackdrop, canPreviewPlugin,
   canChangeSummary, summaryBlockReason, canArrangeGroups, otherGroup, activeGroupTabs, activeGroupIndex, canCloseGroupTabs,
-  canPublish, canPublishImages, revisionComparisonActive, taxonomyModalActive, coverModalActive, sourceInspectorPending,
+  canPublish, canPublishImages, revisionComparisonActive, taxonomyModalActive, coverModalActive, backdropModalActive, sourceInspectorPending,
   sourceSeek, historicalSeek, propertySeek, summarySeek, finishSourceSeek, finishHistoricalSeek,
   closeHistoricalSeek, finishPropertySeek, recheckComparison, focusSource, focusGroup, reopenRecent,
   activateQuickResult, focusQuickResult, quickResultHref, openArticle, openSavedWorkspace, navigateTo,
   paneFocused, changeComposition, canMoveBackgroundTab, moveBackgroundTab, arrangeGroups,
   setInspectorOpen, togglePin, closeGroupTabs, closeTab, edit, loadImportedDraft, restoreDraft, submit,
-  publishSelectedImages, saveCover, saveSummary, reloadDraft, setTaxonomyDirty, setSummaryDirty, markTaxonomyStale,
-  setPropertyPending, setRevisionComparisonActive, setTaxonomyModalActive, setCoverModalActive,
+  publishSelectedImages, saveCover, saveBackdrop, saveSummary, reloadDraft, setTaxonomyDirty, setSummaryDirty, markTaxonomyStale,
+  setPropertyPending, setRevisionComparisonActive, setTaxonomyModalActive, setCoverModalActive, setBackdropModalActive,
 } = useWriteWorkspace()
 
 const {
@@ -81,6 +85,25 @@ function setPaneRef(sessionId: number, instance: unknown) {
 }
 
 const activePaneRef = computed(() => tab.value ? paneRefs.get(tab.value.sessionId) : undefined)
+const activeSourceDraft = computed(() => {
+  const sessionId = tab.value?.sessionId
+  if (sessionId !== undefined) {
+    const pane = sourcePanes.value.find(item => item.tab.sessionId === sessionId)
+    if (pane) return pane.draft
+  }
+  return original.value ? { title: original.value.title, body: original.value.body } : { title: '', body: '' }
+})
+function openBackdropDarkroom() {
+  backdropDarkroomOpen.value = true
+  setBackdropModalActive(true)
+}
+function closeBackdropDarkroom() {
+  backdropDarkroomOpen.value = false
+  setBackdropModalActive(false)
+}
+function onBackdropSaved() {
+  backdropRefreshToken.value++
+}
 const canOpenOutlineFromMenu = computed(() => Boolean(editable.value && activePaneRef.value?.hasNativeMarkdown && !activePaneRef.value.outlineDisabled))
 const moreButtonElement = (): HTMLElement | null =>
   moreTrigger.value?.ref instanceof HTMLElement ? moreTrigger.value.ref : moreTrigger.value?.$el instanceof HTMLElement ? moreTrigger.value.$el : null
@@ -106,10 +129,12 @@ watch(identityEpoch, () => {
   workspaceDialogGeneration++
   workspaceDialogFocus = undefined
   workspaceDialogOpen.value = explicitTabStrip.value = localInspectorOpen.value = false
+  closeBackdropDarkroom()
 })
 watch(id, (next, previous) => {
   if (next === undefined || (previous !== undefined && previous !== 0 && next !== previous)) {
     localInspectorOpen.value = false
+    closeBackdropDarkroom()
   }
 })
 function onInspectorOpened(open: boolean) {
@@ -238,6 +263,12 @@ function onMoreCommand(command: unknown) {
           <span v-else class="studio-action-slot">
             <FsusButton native-type="button" size="sm" :disabled="cannotWrite || !articleDirty" @click="submit('save')">{{ t('author.write.saveDraft') }}</FsusButton>
           </span>
+          <span v-if="!retry && original" class="studio-action-slot">
+            <FsusButton native-type="button" size="sm" variant="ghost" :disabled="closingTabs || pending || hasConflict || recoveryBlocked"
+              v-bind="{ 'data-testid': 'open-backdrop-darkroom-btn' }" @click="openBackdropDarkroom">
+              {{ t('author.articleBackdrop.button') }}
+            </FsusButton>
+          </span>
           <span v-if="!retry" class="studio-action-slot">
             <FsusButton native-type="button" size="sm" :variant="original?.published ? 'default' : 'primary'"
               :disabled="!canPublish" @click="submit('publish')">
@@ -246,11 +277,14 @@ function onMoreCommand(command: unknown) {
           </span>
           <span v-if="original" class="studio-action-slot">
             <EditorInspector v-slot="{ ready: inspectorReady }" :pane-target="rightDock"
-              :nested-modal-active="revisionComparisonActive || taxonomyModalActive || coverModalActive"
+              :nested-modal-active="revisionComparisonActive || taxonomyModalActive || coverModalActive || backdropModalActive"
               :opened="persistentWorkspace ? !sourceInspectorPending && inspectorOpen : localInspectorOpen" @update:opened="onInspectorOpened">
             <ArticleCover :article-id="original.id" :revision="original.revision" :credential="credential"
               :can-change="canChangeCover" :valid-title="validTitle" :inspector-ready="inspectorReady"
               :save-cover="saveCover" @modal-change="setCoverModalActive" />
+            <ArticleBackdropSection :article-id="original.id" :revision="original.revision" :credential="credential"
+              :can-change="canChangeBackdrop" :inspector-ready="inspectorReady" :refresh-token="backdropRefreshToken"
+              @open-darkroom="openBackdropDarkroom" />
             <template v-if="original.id > 0">
             <ArticleTaxonomy ref="taxonomyEditor" :article-id="original.id" :revision="original.revision" :identity="identityEpoch"
               :disabled="articleDirty || summaryDirty || pending || recoveryBlocked || !!retry || hasConflict"
@@ -552,6 +586,22 @@ function onMoreCommand(command: unknown) {
         </FsusSettingsSection>
       </div>
     </FsusDialog>
+
+    <ArticleBackdropDarkroom
+      v-if="original && backdropDarkroomOpen"
+      :open="backdropDarkroomOpen"
+      :article-id="original.id"
+      :revision="original.revision"
+      :credential="credential"
+      :draft-title="activeSourceDraft.title"
+      :draft-body="activeSourceDraft.body"
+      :can-change="canChangeBackdrop"
+      :can-publish="canPublish"
+      :save-backdrop="saveBackdrop"
+      @close="closeBackdropDarkroom"
+      @saved="onBackdropSaved"
+      @published="onBackdropSaved"
+    />
   </main>
 </template>
 

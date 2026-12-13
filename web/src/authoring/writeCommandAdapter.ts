@@ -1,4 +1,5 @@
 import { ApiError } from '../../contracts/aeds.ts'
+import type { ArticleBackdropCommand } from '../../contracts/article-backdrop.ts'
 import type { ArticleBodyEditsCommand, ArticleBodyInsertionsCommand, BodyEdit } from '../../contracts/article-body-insertion.ts'
 import type { AttachmentEdit } from '../../contracts/article-media.ts'
 import type { RightsEdit } from '../../contracts/article-rights.ts'
@@ -8,7 +9,8 @@ import { normalizeDraftTitle } from './draftMarkdownImport.ts'
 import type { DraftLoad, DraftSave, WorkspaceBlock, WorkspaceTab } from './workspaceRegistry.ts'
 
 export type ArticleAction = 'save' | 'publish' | 'retract'
-export type WriteAction = ArticleAction | 'publish-images' | 'assign-taxonomy' | 'rollback-history' | 'schedule-publication' | 'save-rights' | 'save-attachment' | 'save-summary'
+export type WriteAction = ArticleAction | 'publish-images' | 'assign-taxonomy' | 'rollback-history' | 'schedule-publication' | 'save-rights' | 'save-attachment' | 'save-summary' | 'save-backdrop'
+export type BackdropEdit = Readonly<{ enabled: boolean; schemaVersion: number; sourceJson: string; bakedPack: Uint8Array }>
 export type RestoreSelection = Readonly<{ sourceRevision: bigint; reason: string }>
 export const sessionMismatchMessage = 'The current browser session changed. Reload before making changes.'
 
@@ -22,7 +24,7 @@ export const savedMessageKeyByAction = {
   save: 'author.write.draftSaved', publish: 'author.write.articlePublished', retract: 'author.write.articleWithdrawn',
   'publish-images': 'author.write.articleAndSelectedImagesPublished', 'assign-taxonomy': 'author.write.classificationSaved',
   'rollback-history': 'author.write.revisionRestoredToANewDraft', 'schedule-publication': 'author.write.publicationScheduleUpdated',
-  'save-rights': 'author.write.publicationRightsSaved', 'save-attachment': 'author.write.privateArticleMediaSaved', 'save-summary': 'author.write.summarySaved',
+  'save-rights': 'author.write.publicationRightsSaved', 'save-attachment': 'author.write.privateArticleMediaSaved', 'save-summary': 'author.write.summarySaved', 'save-backdrop': 'author.articleBackdrop.saved',
 } as const satisfies Record<WriteAction, string>
 
 export const closeRiskMessageKey = {
@@ -71,6 +73,7 @@ export interface WriteCommandTransportPort {
   setDraftRights(input: Readonly<RightsEdit & DraftCoord>, signal: AbortSignal): Promise<Readonly<{ revision: bigint }>>
   editArticleMedia(articleId: number, revision: bigint, key: string, edit: AttachmentEdit, handle: string, signal: AbortSignal): Promise<Draft>
   saveDraftSummary(input: Readonly<DraftCoord & { text: string }>, handle: string, signal: AbortSignal): Promise<Draft>
+  saveDraftBackdrop(input: ArticleBackdropCommand, handle: string, signal: AbortSignal): Promise<Draft>
   publishArticleImages(articleId: number, revision: bigint, key: string, assets: readonly string[], handle: string, signal: AbortSignal): Promise<Draft>
 }
 
@@ -151,10 +154,20 @@ export function createWriteCommandAdapter({ session, transport }: Readonly<{ ses
     if (stored.title !== draft.title || stored.body !== draft.body) throw new Error('The summary reply changed the draft source.')
     return stored
   })
+  const updateBackdrop = (edit: BackdropEdit) => withCredential((draft, signal, key, handle) =>
+    transport.saveDraftBackdrop({
+      articleId: draft.id,
+      expectedRevision: draft.revision,
+      commandId: key,
+      enabled: edit.enabled,
+      schemaVersion: edit.schemaVersion,
+      sourceJson: edit.sourceJson,
+      bakedPack: edit.bakedPack,
+    }, handle, signal))
   const publishImages = (assets: readonly string[]) =>
     withCredential((draft, signal, key, handle) => transport.publishArticleImages(draft.id, draft.revision, key, assets, handle, signal))
 
-  return { loadDraft, articleCommand, saveTaxonomy, restoreRevision, updateSchedule, updateRights, updateAttachment, updateSummary, publishImages }
+  return { loadDraft, articleCommand, saveTaxonomy, restoreRevision, updateSchedule, updateRights, updateAttachment, updateSummary, updateBackdrop, publishImages }
 }
 
 export type WriteCommandAdapter = ReturnType<typeof createWriteCommandAdapter>

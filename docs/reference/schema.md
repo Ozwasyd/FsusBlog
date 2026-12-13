@@ -4,19 +4,19 @@
 > **Audience**: DBAs, backend engineers, and maintainers
 > **Authority**: Authoritative DDL lives in `sql/01-core.sql`, `sql/02-authoring.sql`, `sql/03-community.sql`, `sql/04-operations.sql`, `sql/05-v1-fusion.sql`, and `sql/optional/private-media-import-origin.sql`, embedded into `fsus.resources` via `tools/embed_resources.py` and verified read-only by `src/pg_storage/lease_and_schema.cpp`. SQL file coverage is enforced by `python3 tools/check-docs.py`.
 
-FsusBlogV3 targets **vanilla PostgreSQL 18** with **193 core + V1-Fusion tables** applied by `fsusblog-cli apply` (`sql/01..05`) plus **2 optional tables** in `sql/optional/` (**195 tables total** across 6 SQL files). All persistent cryptographic digest columns use **48-byte SHA-384** (`bytea(48)` / 96-char lowercase hex).
+FsusBlogV3 targets **vanilla PostgreSQL 18** with **195 core + V1-Fusion tables** applied by `fsusblog-cli apply` (`sql/01..05`) plus **2 optional tables** in `sql/optional/` (**197 tables total** across 6 SQL files). All persistent cryptographic digest columns use **48-byte SHA-384** (`bytea(48)` / 96-char lowercase hex).
 
 ## 1. SQL File Inventory
 
 | SQL File | Embedded Resource | Tables | Scope |
 | --- | --- | --- | --- |
 | `sql/01-core.sql` | `sql_01_core` | `58` | Schema marker, fenced lease epoch (`instance_lease_state`), unified identity/Passkey/per-device ML-DSA-65 binding/MFA/Argon2id Recovery/Refresh/Admin Step-Up, articles, taxonomy, scheduling, rollback/trash, SHA-384 publication canonicals, ML-DSA-65 proofs & transparency log |
-| `sql/02-authoring.sql` | `sql_02_authoring` | `41` | Authoring workspace, recovery scope, recent opens, saved views, 8-type properties, author full-text search index, Canvas graph/history/links, private & public media (SHA-384), async document exports |
+| `sql/02-authoring.sql` | `sql_02_authoring` | `43` | Authoring workspace, recovery scope, recent opens, saved views, 8-type properties, author full-text search index, Canvas graph/history/links, private & public media (SHA-384), per-article piecewise waveform backdrops (`article_revision_backdrop`, `article_publication_backdrop`), async document exports |
 | `sql/03-community.sql` | `sql_03_community` | `39` | Private inbox & admin queue, comments, moderation logs/claims/batches, author edit/delete/appeals (dual-control), reports, root PoW policy & consumed proofs, site subscriptions |
 | `sql/04-operations.sql` | `sql_04_operations` | `20` | Signed appearance activation (96-hex SHA-384), site page editor, runtime site config overrides, article read-proof totals/hourly/dwell, multi-dimensional cookieless site traffic analytics (daily/hourly HLL UV, regions, per-article regions, paths, referrers, clients) |
 | `sql/05-v1-fusion.sql` | `sql_05_v1_fusion` | `35` | Strictly additive V1-Fusion extensions: PQ ML-DSA-65 + SHA-384 mix-pool anonymous comments, content filters & ML-DSA-65 signed anti-spam models, regional legal moderation, WAF & 8-provider challenges, SHA-384/HMAC-SHA384/ML-DSA-65 audit, RUM/cluster/deployment fence, JS+Lua plugins, themes/fonts/customization, templates & pins |
 | `sql/optional/private-media-import-origin.sql` | `sql_opt_private_media_import_origin` | `2` | Optional offline/CLI private media import provenance (`private_media_import`, `article_revision_media_import` + `private_media.import_origin_id`) |
-| **Total** | **6 files** | **195** | **193 applied by `fsusblog-cli apply` + 2 optional** |
+| **Total** | **6 files** | **197** | **195 applied by `fsusblog-cli apply` + 2 optional** |
 
 ## 2. Read-Only Schema Admission Invariants
 
@@ -41,17 +41,18 @@ Every startup of `fsusblog-server` (and `fsusblog-cli verify`) executes `pg::ver
 - **Admin Governance, Handle Rename & Step-Up (6)**: `admin_identity_audit`, `admin_step_up`, `admin_reader_governance_step_up`, `admin_reader_governance_audit`, `admin_handle_step_up`, `admin_handle_rename_audit`
 - **Articles, Revisions, Taxonomy & Metadata Commands (13)**: `article`, `article_revision`, `article_command`, `article_publication`, `blog_outbox`, `category`, `tag`, `tag_url_name`, `article_revision_category`, `article_revision_tag`, `taxonomy_epoch`, `admin_tag_metadata_command`, `admin_category_metadata_command`
 - **Rights, Responsibility, Rollback, Trash & Scheduling (13)**: `article_rollback`, `article_revision_rights`, `article_publication_rights`, `article_revision_responsibility`, `article_publication_responsibility`, `admin_article_rollback`, `admin_article_rollback_step_up`, `admin_article_trash_restore`, `admin_article_trash_step_up`, `admin_article_trash_purge`, `article_publication_history`, `article_schedule_receipt`, `article_schedule`
-- **Canonical Digests, Publication Proofs & Transparency Log (5)**: `article_publication_canonical`, `publication_proof_key`, `article_publication_proof`, `article_publication_transparency`, `publication_transparency_head`
+- **Canonical Digests, Publication Proofs & Transparency Log (5)**: `article_publication_canonical` (`canonical_version` `2..4`; v4 binds nullable `backdrop_sha384 bytea(48)` into `content_sha384` and the ML-DSA-65 receipt), `publication_proof_key`, `article_publication_proof`, `article_publication_transparency`, `publication_transparency_head`
 
-### 3.2 `sql/02-authoring.sql` (41 Tables)
+### 3.2 `sql/02-authoring.sql` (43 Tables)
 
 - **Workspace, Recovery & Recent Opens (6)**: `authoring_recovery_site`, `article_body_insertion`, `authoring_workspace`, `author_recent_open_collection`, `author_recent_open`, `author_recent_open_receipt`
 - **Saved Views (6)**: `author_saved_view_collection`, `author_saved_view`, `author_saved_view_command`, `author_saved_view_default`, `author_saved_view_pin`, `author_saved_view_placement_command`
 - **Properties & Revision Snapshots (9)**: `property_schema`, `property_definition`, `property_schema_command`, `property_article`, `property_value`, `property_value_command`, `article_property_snapshot`, `article_property_snapshot_field`, `article_revision_property_snapshot`
 - **Author Full-Text Search Index (5)**: `author_text_document`, `author_text_posting`, `author_text_property_document`, `author_text_property_posting`, `author_text_rebuild_job`
 - **Canvas Graph, Link Plans & Undo/Redo History (7)**: `authoring_canvas`, `canvas_node`, `canvas_edge`, `canvas_document_event`, `canvas_link_plan`, `canvas_history_patch`, `canvas_history_transition`
-- **Private Media, Resumable Uploads, Published Media & Document Exports (8)**: `private_media`, `article_revision_media`, `article_revision_cover`, `private_media_upload`, `private_media_upload_part`, `article_publication_media`, `article_publication_cover`, `author_document_export`
+- **Private Media, Resumable Uploads, Published Media, Waveform Backdrops & Document Exports (10)**: `private_media`, `article_revision_media`, `article_revision_cover`, `article_revision_backdrop`, `private_media_upload`, `private_media_upload_part`, `article_publication_media`, `article_publication_cover`, `article_publication_backdrop`, `author_document_export`
 - `article_publication_cover` stores the 48-byte SHA-384 digest. Its foreign key binds the digest to a gallery row with the same article and publication IDs.
+- `article_revision_backdrop` stores revision-scoped authoring JSON (`schema_version`, `source_json`) alongside the baked binary vector pack (`baked_pack <= 5120 B`, `baked_sha384 bytea(48)`); `article_publication_backdrop` freezes only the immutable `baked_pack` and `baked_sha384` per publication without exposing authoring source JSON to readers.
 
 ### 3.3 `sql/03-community.sql` (39 Tables)
 

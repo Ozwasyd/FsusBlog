@@ -157,7 +157,12 @@ int cmd_publication_canonical_verify_ext(std::span<const std::string_view> rest)
         std::string body;
         std::vector<std::int32_t> tag_ids;
         bool has_canonical = false;
+        std::int32_t canonical_version = 4;
         std::array<std::uint8_t, 48> expected_sha{};
+        bool has_canonical_backdrop = false;
+        std::array<std::uint8_t, 48> canonical_backdrop_sha{};
+        bool has_pub_backdrop = false;
+        std::array<std::uint8_t, 48> pub_backdrop_sha{};
     };
     constexpr std::size_t kBatchCap = 64;
     std::vector<BatchItem> batch;
@@ -174,11 +179,21 @@ int cmd_publication_canonical_verify_ext(std::span<const std::string_view> rest)
         std::vector<std::uint8_t> statuses(bn, 0);
         auto run_one = [&](std::size_t i) {
             const auto& b = batch[i];
-            auto computed = contracts::compute_article_canonical_sha384(
-                b.aid, b.rev, b.published_at_ms, b.title, b.body, b.summary, b.category_id, b.tag_ids);
+            const std::span<const std::uint8_t> bd_span =
+                b.has_pub_backdrop ? std::span<const std::uint8_t>(b.pub_backdrop_sha) : std::span<const std::uint8_t>{};
+            auto computed = (b.has_canonical && b.canonical_version < 4)
+                ? contracts::compute_article_canonical_sha384(
+                      b.aid, b.rev, b.published_at_ms, b.title, b.body, b.summary, b.category_id, b.tag_ids)
+                : contracts::compute_article_canonical_sha384_v4(
+                      b.aid, b.rev, b.published_at_ms, b.title, b.body, b.summary, b.category_id, b.tag_ids, bd_span);
             leaves[base + i] = computed;
             if (b.has_canonical) {
-                statuses[i] = (computed == b.expected_sha) ? 1 : 2;
+                bool bd_match = true;
+                if (b.canonical_version >= 4) {
+                    bd_match = (b.has_canonical_backdrop == b.has_pub_backdrop) &&
+                               (!b.has_pub_backdrop || b.canonical_backdrop_sha == b.pub_backdrop_sha);
+                }
+                statuses[i] = (bd_match && computed == b.expected_sha) ? 1 : 2;
             }
         };
         if (bn >= 8) sys::run_heavy_cpu_batch(bn, 0, run_one);
@@ -191,7 +206,7 @@ int cmd_publication_canonical_verify_ext(std::span<const std::string_view> rest)
     };
 
     auto on_row = [&](const pg::PgRowView& r) {
-        if (r.size() < 10) return;
+        if (r.size() < 13) return;
         BatchItem item;
         item.aid = r.as_i32(1);
         item.rev = r.as_i64(2);
@@ -200,17 +215,21 @@ int cmd_publication_canonical_verify_ext(std::span<const std::string_view> rest)
         item.summary = r.as_str(5);
         item.body = r.as_str(6);
         item.category_id = r.as_i32(7);
-        if (!r.is_null(8)) {
-            item.has_canonical = true;
-            if (r.is_binary(8)) {
-                auto bv = r.as_bytes_view(8);
-                if (bv.size() == 48) std::memcpy(item.expected_sha.data(), bv.data(), 48);
+        auto read_sha = [&](std::size_t col, bool& flag, std::array<std::uint8_t, 48>& dst) {
+            if (r.is_null(col)) return;
+            if (r.is_binary(col)) {
+                auto bv = r.as_bytes_view(col);
+                if (bv.size() == 48) { std::memcpy(dst.data(), bv.data(), 48); flag = true; }
             } else {
-                auto bv = r.as_bytes(8);
-                if (bv.size() == 48) std::memcpy(item.expected_sha.data(), bv.data(), 48);
+                auto bv = r.as_bytes(col);
+                if (bv.size() == 48) { std::memcpy(dst.data(), bv.data(), 48); flag = true; }
             }
-        }
+        };
+        read_sha(8, item.has_canonical, item.expected_sha);
         item.tag_ids = r.as_i32_array(9);
+        if (!r.is_null(10)) item.canonical_version = r.as_i32(10);
+        read_sha(11, item.has_canonical_backdrop, item.canonical_backdrop_sha);
+        read_sha(12, item.has_pub_backdrop, item.pub_backdrop_sha);
         batch.push_back(std::move(item));
         if (batch.size() >= kBatchCap) flush_batch();
     };
@@ -219,11 +238,13 @@ int cmd_publication_canonical_verify_ext(std::span<const std::string_view> rest)
         "SELECT ap.publication_id, ap.article_id, ap.revision, ap.published_at, ar.title, "
         "       COALESCE(ar.author_summary, ''), ar.body, COALESCE(arc.category_id, 0), "
         "       c.content_sha384, "
-        "       COALESCE(rt.tag_ids, ARRAY[]::int4[]) "
+        "       COALESCE(rt.tag_ids, ARRAY[]::int4[]), "
+        "       c.canonical_version, c.backdrop_sha384, apb.baked_sha384 "
         "FROM public.article_publication ap "
         "JOIN public.article_revision ar ON ar.article_id = ap.article_id AND ar.revision = ap.revision "
         "LEFT JOIN public.article_revision_category arc ON arc.article_id = ap.article_id AND arc.revision = ap.revision "
         "LEFT JOIN public.article_publication_canonical c ON c.publication_id = ap.publication_id "
+        "LEFT JOIN public.article_publication_backdrop apb ON apb.article_id = ap.article_id AND apb.publication_id = ap.publication_id "
         "LEFT JOIN LATERAL ("
         "  SELECT array_agg(t.tag_id ORDER BY t.tag_id ASC) AS tag_ids "
         "  FROM public.article_revision_tag t "

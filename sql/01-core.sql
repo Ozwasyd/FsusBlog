@@ -699,9 +699,10 @@ CREATE TABLE public.article_publication_canonical (
     rights_snapshot_id bigint NOT NULL UNIQUE,
     outbox_id bigint NOT NULL UNIQUE,
     outbox_kind text NOT NULL CHECK (outbox_kind = 'publish'),
-    canonical_version integer NOT NULL CONSTRAINT article_publication_canonical_canonical_version_check CHECK (canonical_version IN (2, 3)),
+    canonical_version integer NOT NULL CONSTRAINT article_publication_canonical_canonical_version_check CHECK (canonical_version IN (2, 3, 4)),
     content_sha384 bytea NOT NULL CHECK (octet_length(content_sha384) = 48),
     policy_sha384 bytea NOT NULL CHECK (octet_length(policy_sha384) = 48),
+    backdrop_sha384 bytea CONSTRAINT article_publication_canonical_backdrop_sha384_check CHECK (backdrop_sha384 IS NULL OR octet_length(backdrop_sha384) = 48),
     FOREIGN KEY (publication_id, article_id, revision, publication_no, published_at, transition)
         REFERENCES public.article_publication_history (publication_id, article_id, revision, publication_no, happened_at, kind),
     FOREIGN KEY (rights_snapshot_id, publication_id, article_id, revision)

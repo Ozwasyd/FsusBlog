@@ -1,6 +1,6 @@
 @layer fsus.tokens, fsus.base, fsus.components, fsus.overrides;
 @layer fsus.base {
-  :root { --fsusblog-reading-width: 47.5rem; --fsusblog-page-gutter: clamp(1rem, 3vw, 2rem); font-family: var(--fsus-typography-family-body); color: var(--fsus-ink); background: var(--fsus-page); }
+  :root { --fsusblog-reading-width: 47.5rem; --fsusblog-page-gutter: clamp(1rem, 3vw, 2rem); --fsusblog-header-height: 93px; font-family: var(--fsus-typography-family-body); color: var(--fsus-ink); background: var(--fsus-page); }
   *, *::before, *::after { box-sizing: border-box; }
   body { margin: 0; }
   a { color: inherit; text-underline-offset: .2em; }
@@ -66,6 +66,7 @@
 .public-initial > main[data-content-flow="content-driven"] { padding-block-end: 0; }
 
 @media (max-width: 767px) {
+  :root { --fsusblog-header-height: 85px; }
   .public-initial-bar { min-block-size: 84px; padding-inline: 16px; gap: .5rem; font-size: .875rem; }
   .public-initial-brand-nav, .public-initial-brand-nav > nav { gap: .5rem; }
   .public-initial-brand { flex: 0 1 auto; min-inline-size: 0; overflow: hidden; text-overflow: ellipsis; }
@@ -126,9 +127,99 @@
 .article-list h2 .search-highlight { font-weight: inherit; }
 .page-links { margin-block-start: 2rem; padding-block-start: 1.25rem; border-block-start: 1px solid var(--fsus-border); }
 .page-links a { text-decoration: none; }
+.blog-public-shell, .public-initial { position: relative; }
 .article-body { padding-block-start: 4rem; }
+.article-body > :not(.article-backdrop):not(.article-header-band),
+.article-header-band > :not(.article-backdrop),
+.fsus-public-shell__footer { position: relative; z-index: 1; }
+.article-header-band[data-has-cover="1"] { position: relative; }
 .article-cover { display: block; inline-size: 100%; aspect-ratio: 16 / 9; object-fit: cover; border-radius: var(--fsus-radius-panel); margin-block-end: 2.5rem; }
-.article-body > header { margin-block-end: 2rem; }
+.article-body > header,
+.article-header-band > header { margin-block-end: 2rem; }
+
+/* Per-article piecewise waveform backdrop: optical guardrails locked in CSS. */
+:root,
+[data-fsus-theme="light"] {
+  --fsusblog-backdrop-ceiling: 0.055;
+}
+html.dark,
+html[data-theme-resolved="dark"],
+[data-fsus-theme="dark"] {
+  --fsusblog-backdrop-ceiling: 0.075;
+}
+.article-backdrop {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 0;
+  color: var(--fsus-ink);
+  opacity: calc(var(--fsusblog-backdrop-ceiling) * clamp(0.3, var(--fsusblog-backdrop-intensity, 1), 1));
+  -webkit-mask-image:
+    linear-gradient(to right, #000 0, #000 calc(50% - 540px), transparent calc(50% - 380px), transparent calc(50% + 380px), #000 calc(50% + 540px), #000 100%),
+    linear-gradient(to bottom, transparent 0, transparent var(--fsusblog-header-height), #000 calc(var(--fsusblog-header-height) + 72px), #000 calc(100% - 96px), transparent 100%);
+  -webkit-mask-composite: source-in;
+  mask-image:
+    linear-gradient(to right, #000 0, #000 calc(50% - 540px), transparent calc(50% - 380px), transparent calc(50% + 380px), #000 calc(50% + 540px), #000 100%),
+    linear-gradient(to bottom, transparent 0, transparent var(--fsusblog-header-height), #000 calc(var(--fsusblog-header-height) + 72px), #000 calc(100% - 96px), transparent 100%);
+  mask-composite: intersect;
+}
+.article-backdrop[data-backdrop-tone="academic-blue"] {
+  color: var(--fsus-scholarly-blue);
+}
+.article-backdrop__svg {
+  display: block;
+  inline-size: 100%;
+  block-size: 100%;
+}
+.article-backdrop__svg path {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1;
+  vector-effect: non-scaling-stroke;
+  stroke-linecap: butt;
+  stroke-linejoin: miter;
+}
+@media (max-width: 1100px) {
+  .article-backdrop:not([data-preview-mode="desktop"]) {
+    position: absolute;
+    inset: auto 0 auto 0;
+    inset-block-start: var(--fsusblog-header-height);
+    block-size: 320px;
+    overflow: hidden;
+    -webkit-mask-image: radial-gradient(ellipse 86% 96% at 92% 18%, #000 0%, rgba(0, 0, 0, 0.72) 42%, rgba(0, 0, 0, 0.16) 72%, transparent 100%);
+    -webkit-mask-composite: source-over;
+    mask-image: radial-gradient(ellipse 86% 96% at 92% 18%, #000 0%, rgba(0, 0, 0, 0.72) 42%, rgba(0, 0, 0, 0.16) 72%, transparent 100%);
+    mask-composite: add;
+  }
+  .article-backdrop:not([data-preview-mode="desktop"])[data-has-cover="1"] {
+    inset-block-start: -1rem;
+    inset-inline: calc(-1 * var(--fsusblog-page-gutter));
+  }
+}
+.article-backdrop[data-preview-mode="desktop"] {
+  position: absolute;
+  inset: 0;
+}
+.article-backdrop[data-preview-mode="mobile"] {
+  position: absolute;
+  inset: auto 0 auto 0;
+  inset-block-start: var(--fsusblog-header-height);
+  block-size: 320px;
+  overflow: hidden;
+  -webkit-mask-image: radial-gradient(ellipse 86% 96% at 92% 18%, #000 0%, rgba(0, 0, 0, 0.72) 42%, rgba(0, 0, 0, 0.16) 72%, transparent 100%);
+  -webkit-mask-composite: source-over;
+  mask-image: radial-gradient(ellipse 86% 96% at 92% 18%, #000 0%, rgba(0, 0, 0, 0.72) 42%, rgba(0, 0, 0, 0.16) 72%, transparent 100%);
+  mask-composite: add;
+}
+.article-backdrop[data-preview-mode="mobile"][data-has-cover="1"] {
+  inset-block-start: -1rem;
+  inset-inline: calc(-1 * var(--fsusblog-page-gutter));
+}
+@media print, (forced-colors: active) {
+  .article-backdrop {
+    display: none !important;
+  }
+}
 [data-fsus-public-article-media] { display: grid; gap: 1rem; margin-block: 2rem; }
 [data-fsus-public-article-media] img { display: block; max-inline-size: 100%; block-size: auto; }
 .article-source { white-space: pre-wrap; overflow-wrap: anywhere; margin-block: 1.5rem; font: inherit; line-height: 1.8; }

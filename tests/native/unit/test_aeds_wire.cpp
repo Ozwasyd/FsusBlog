@@ -229,7 +229,199 @@ void test_aeds_crc16_fold_boundaries() {
     }
 }
 
+void test_article_backdrop_codec() {
+    auto push_u16 = [](std::vector<std::uint8_t>& out, std::uint16_t v) {
+        out.push_back(static_cast<std::uint8_t>(v & 0xFFu));
+        out.push_back(static_cast<std::uint8_t>((v >> 8) & 0xFFu));
+    };
+    auto push_u32 = [](std::vector<std::uint8_t>& out, std::uint32_t v) {
+        out.push_back(static_cast<std::uint8_t>(v & 0xFFu));
+        out.push_back(static_cast<std::uint8_t>((v >> 8) & 0xFFu));
+        out.push_back(static_cast<std::uint8_t>((v >> 16) & 0xFFu));
+        out.push_back(static_cast<std::uint8_t>((v >> 24) & 0xFFu));
+    };
+
+    // Build canonical FBP1 v1 golden pack (2 paths: path 0 has 2 disjoint subpaths for C^-1 jump, path 1 has opacity 128)
+    // Quantized coordinate math:
+    //   qx = 0     -> -160.0, qx = 5461 -> 0.0, qx = 32768 -> 800.0, qx = 65535 -> 1760.0
+    //   qy = 0     -> -100.0, qy = 5461 -> 0.0, qy = 32768 -> 500.0, qy = 65535 -> 1100.0
+    auto make_golden_pack = [&](std::uint8_t tone = 1, std::uint8_t intensity = 204) {
+        std::vector<std::uint8_t> p;
+        push_u32(p, wire::layouts::ArticleBackdropPackMagic); // "FBP1"
+        p.push_back(static_cast<std::uint8_t>(wire::layouts::ArticleBackdropPackVersion)); // v1
+        p.push_back(tone);       // 1 = academic-blue
+        p.push_back(intensity);  // 204 -> 0.8
+        p.push_back(0);          // flags = 0
+        push_u16(p, 920);        // mobileViewBox x
+        push_u16(p, 40);         // mobileViewBox y
+        push_u16(p, 620);        // mobileViewBox w
+        push_u16(p, 420);        // mobileViewBox h
+        push_u16(p, 2);          // pathCount = 2
+
+        // Path 0: opacity = 255 (1.0 -> omitted stroke-opacity), 2 subpaths (jump discontinuity)
+        p.push_back(255);
+        p.push_back(2);
+        // Subpath 0: 1 cubic
+        push_u16(p, 1);
+        push_u16(p, 5461); push_u16(p, 5461); // M 0 0
+        push_u16(p, 10922); push_u16(p, 16384); // c1
+        push_u16(p, 16384); push_u16(p, 21845); // c2
+        push_u16(p, 21845); push_u16(p, 27306); // end
+        // Subpath 1: 1 cubic (disjoint M)
+        push_u16(p, 1);
+        push_u16(p, 32768); push_u16(p, 32768); // M 800 500
+        push_u16(p, 40000); push_u16(p, 40000);
+        push_u16(p, 50000); push_u16(p, 50000);
+        push_u16(p, 60074); push_u16(p, 60074);
+
+        // Path 1: opacity = 128 (0.502), 1 subpath, 1 cubic
+        p.push_back(128);
+        p.push_back(1);
+        push_u16(p, 1);
+        push_u16(p, 0); push_u16(p, 0);
+        push_u16(p, 16384); push_u16(p, 16384);
+        push_u16(p, 49151); push_u16(p, 49151);
+        push_u16(p, 65535); push_u16(p, 65535);
+        return p;
+    };
+
+    const auto golden = make_golden_pack();
+    auto rejects_pack = [](std::span<const std::uint8_t> bytes) {
+        try {
+            (void)contracts::validate_backdrop_pack(bytes);
+            return false;
+        } catch (const ProtocolError&) {
+            return true;
+        }
+    };
+    const auto meta = contracts::validate_backdrop_pack(golden);
+    check(meta.version == 1 && meta.tone == 1 && meta.intensity == 204 &&
+          meta.mobile_vx == 920 && meta.mobile_vy == 40 && meta.mobile_vw == 620 && meta.mobile_vh == 420 &&
+          meta.path_count == 2 && meta.subpath_count == 3 && meta.cubic_count == 3,
+          "Valid golden FBP1 pack passes validation with exact metadata");
+
+    const std::string svg_no_cover = contracts::render_backdrop_svg_html(golden, false);
+    const std::string svg_cover = contracts::render_backdrop_svg_html(golden, true);
+    check(svg_no_cover.find("data-backdrop-tone=\"academic-blue\"") != std::string::npos, "SVG emits academic-blue tone");
+    check(svg_no_cover.find("data-has-cover=\"0\"") != std::string::npos, "SVG emits data-has-cover=0");
+    check(svg_cover.find("data-has-cover=\"1\"") != std::string::npos, "SVG emits data-has-cover=1");
+    check(svg_no_cover.find("--fsusblog-backdrop-intensity:0.8") != std::string::npos, "SVG emits exact intensity 0.8");
+    check(svg_no_cover.find("data-mobile-viewbox=\"920 40 620 420\"") != std::string::npos, "SVG emits mobileViewBox");
+    check(svg_no_cover.find("vector-effect=\"non-scaling-stroke\"") != std::string::npos, "SVG enforces non-scaling-stroke");
+    check(svg_no_cover.find("stroke-opacity=\"0.502\"") != std::string::npos, "SVG emits quantized stroke-opacity for path 1");
+    check(svg_no_cover.find("d=\"M0 0 C160 200 320 300 480 400 M800 500 C1011.9 632.4 1304.9 815.5 1600 1000\"") != std::string::npos,
+          "SVG emits exact integer-tenths disjoint M..C..M..C path matching TS decoder");
+    check(svg_no_cover.find("d=\"M-160 -100 C320 200 1280 800 1760 1100\"") != std::string::npos,
+          "SVG emits exact boundary quantization endpoints [-160,1760]x[-100,1100]");
+
+    // Fail-closed validation rejections
+    {
+        check(rejects_pack({}), "Reject empty pack");
+        std::vector<std::uint8_t> too_short(17, 0);
+        check(rejects_pack(too_short), "Reject <18B pack");
+        std::vector<std::uint8_t> too_big(wire::limits::ArticleBackdropPackBytes + 1, 0);
+        check(rejects_pack(too_big), "Reject >5120B pack");
+
+        auto bad_magic = golden; bad_magic[0] ^= 0xFF;
+        check(rejects_pack(bad_magic), "Reject bad magic");
+        auto bad_ver = golden; bad_ver[4] = 2;
+        check(rejects_pack(bad_ver), "Reject unsupported version");
+        auto bad_tone = golden; bad_tone[5] = 2;
+        check(rejects_pack(bad_tone), "Reject invalid tone");
+        auto bad_int = golden; bad_int[6] = 76;
+        check(rejects_pack(bad_int), "Reject intensity below 77");
+        auto bad_flags = golden; bad_flags[7] = 1;
+        check(rejects_pack(bad_flags), "Reject nonzero reserved flags");
+        auto bad_vb = golden; bad_vb[8] = 0xFF; bad_vb[9] = 0x06; // x > 1600
+        check(rejects_pack(bad_vb), "Reject out-of-bounds mobileViewBox");
+        auto bad_zero_paths = golden; bad_zero_paths[16] = 0; bad_zero_paths[17] = 0;
+        check(rejects_pack(bad_zero_paths), "Reject pathCount == 0");
+        auto truncated = golden; truncated.pop_back();
+        check(rejects_pack(truncated), "Reject truncated pack");
+        auto trailing = golden; trailing.push_back(0);
+        check(rejects_pack(trailing), "Reject trailing garbage byte");
+    }
+
+    // ARD6 ArticleDetail round-trip (with and without backdrop_pack) + Views offset invariant
+    {
+        contracts::PublishedArticleRecord rec{};
+        rec.id = 42;
+        rec.views = 12345;
+        rec.published_at_ms = 1730000000000LL;
+        rec.publication_no = 9;
+        rec.revision = 3;
+        rec.revision_text = std::make_shared<const contracts::PublishedRevisionText>(
+            contracts::PublishedRevisionText{"Backdrop Article", "Body content", "Summary"});
+        rec.backdrop_pack = golden;
+
+        auto frame = contracts::encode_article_detail_frame(1, rec);
+        auto pay = wire::Aeds::decode(frame, wire::FrameType::ArticleDetail);
+        constexpr std::size_t kHdr = wire::layouts::ArticleDetailHeaderSize;
+        check(read_u32_le(pay.data()) == wire::layouts::ArticleDetailV6Magic, "ARD6 magic");
+        check(read_u32_le(pay.data() + 4) == wire::layouts::ArticleDetailV6Version, "ARD6 version == 6");
+        check(read_u32_le(pay.data() + 16) == wire::layouts::ArticleDetailV6RecordSize, "ARD6 record size == 124");
+        check(read_i32_le(pay.data() + kHdr + wire::layouts::ArticleViewsOffset) == 12345, "ARD6 preserves views offset");
+        const auto blob_off = read_u32_le(pay.data() + 36);
+        const auto bd_off = read_u32_le(pay.data() + kHdr + wire::layouts::ArticleDetailBackdropOffset);
+        const auto bd_len = read_u32_le(pay.data() + kHdr + wire::layouts::ArticleDetailBackdropOffset + 4);
+        check(bd_len == golden.size() && blob_off + bd_off + bd_len <= pay.size(), "ARD6 backdrop slice bounds");
+        check(std::ranges::equal(std::span<const std::uint8_t>(pay.data() + blob_off + bd_off, bd_len), golden),
+              "ARD6 backdrop payload matches FBP1 bytes");
+
+        rec.backdrop_pack.clear();
+        auto frame_empty = contracts::encode_article_detail_frame(1, rec);
+        auto pay_empty = wire::Aeds::decode(frame_empty, wire::FrameType::ArticleDetail);
+        check(read_u32_le(pay_empty.data() + kHdr + wire::layouts::ArticleDetailBackdropOffset + 4) == 0,
+              "ARD6 empty backdrop encodes 0-length slice");
+    }
+
+    // ArticleBackdrop & ArticleBackdropCommand frame roundtrip
+    {
+        contracts::ArticleBackdropRecord rec{42, 3, true, 1, R"({"schema_version":1})", golden};
+        auto resp = contracts::encode_article_backdrop_frame(rec);
+        auto rpay = wire::Aeds::decode(resp, wire::FrameType::ArticleBackdrop);
+        wire::Reader rr(rpay);
+        check(rr.i32() == 42 && rr.i64() == 3 && rr.u8() == 1 && rr.i32() == 1, "ArticleBackdrop header");
+        check(rr.text(wire::limits::ArticleBackdropSourceBytes) == R"({"schema_version":1})", "ArticleBackdrop sourceJson");
+        const auto got_pack = rr.bytes(wire::limits::ArticleBackdropPackBytes);
+        check(std::ranges::equal(got_pack, golden), "ArticleBackdrop bakedPack roundtrip");
+        rr.finish();
+
+        wire::Writer cw = wire::Writer::for_aeds_frame(golden.size() + 64);
+        cw.i32(42);
+        cw.i64(3);
+        const auto cid = crypto::make_uuid_v4();
+        cw.fixed_bytes(cid.bytes);
+        cw.u8(1);
+        cw.i32(1);
+        cw.text(R"({"schema_version":1})", wire::limits::ArticleBackdropSourceBytes);
+        cw.bytes(golden);
+        auto cframe = wire::Aeds::seal_writer(std::move(cw), wire::FrameType::ArticleBackdropCommand);
+        const auto cmd = contracts::decode_article_backdrop_command_frame(cframe);
+        check(cmd.article_id == 42 && cmd.expected_revision == 3 && cmd.command_id == cid &&
+              cmd.enabled && cmd.schema_version == 1 && cmd.source_json == R"({"schema_version":1})" &&
+              cmd.baked_pack == golden, "ArticleBackdropCommand roundtrip");
+    }
+
+    // Canonical v4 SHA-384 digest binds backdrop_sha384
+    {
+        const auto bd_hash = crypto::Sha384::hash(golden);
+        const std::array<std::int32_t, 2> tags = {1, 2};
+        const auto d_none = contracts::compute_article_canonical_sha384_v4(
+            42, 3, 1730000000000LL, "Title", "Summary", "Body", 1, tags, {});
+        const auto d_with = contracts::compute_article_canonical_sha384_v4(
+            42, 3, 1730000000000LL, "Title", "Summary", "Body", 1, tags, bd_hash);
+        const auto d_with2 = contracts::compute_article_canonical_sha384_v4(
+            42, 3, 1730000000000LL, "Title", "Summary", "Body", 1, tags, bd_hash);
+        check(d_with == d_with2, "Canonical v4 digest is deterministic");
+        check(d_none != d_with, "Canonical v4 digest changes when backdrop_sha384 is bound");
+    }
+
+    std::cout << "  [PASS] Article Backdrop FBP1 Codec, Deterministic SVG Renderer, ARD6 & Canonical v4 Proof\n";
+}
+
 const fsus::test::Registrar reg_aeds_wire{"aeds", "wire_records", fsus::test::Tier::Fast, test_aeds_and_wire};
 const fsus::test::Registrar reg_aeds_crc16{"aeds", "crc16_fold_boundaries", fsus::test::Tier::Fast, test_aeds_crc16_fold_boundaries};
+const fsus::test::Registrar reg_aeds_backdrop{"aeds", "article_backdrop_codec", fsus::test::Tier::Fast, test_article_backdrop_codec};
 
 } // namespace
