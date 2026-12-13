@@ -165,6 +165,9 @@ export async function solveV3PowSha384(
            error.message === 'The security challenge timed out')) {
         throw new Error('PoW search budget exceeded');
       }
+      if (error instanceof Error && error.message === 'The security challenge queue is full') {
+        throw error;
+      }
     }
   }
 
@@ -216,6 +219,9 @@ export async function solveV3PowSha256(
           (error.message === 'The security challenge could not be solved' ||
            error.message === 'The security challenge timed out')) {
         throw new Error('PoW search budget exceeded');
+      }
+      if (error instanceof Error && error.message === 'The security challenge queue is full') {
+        throw error;
       }
       // Fall through to in-thread Wasm/WebCrypto solver if Worker construction is unavailable.
     }
