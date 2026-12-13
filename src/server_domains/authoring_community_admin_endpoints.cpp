@@ -852,7 +852,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
                     "INSERT INTO public.article_revision_rights "
                     "(article_id, revision, enabled, license_type, copyright_holder, copyright_year, rights_statement, "
                     " attribution_template, copy_policy, max_excerpt_chars, allow_code_copy, show_public_badge, proof_binding_enabled) "
-                    "VALUES ($1, $2, true, 'AllRightsReserved', '', EXTRACT(YEAR FROM clock_timestamp())::int, '', '', 'excerpt', 300, true, true, true) "
+                    "VALUES ($1, $2, true, 'AllRightsReserved', '', EXTRACT(YEAR FROM (pg_catalog.clock_timestamp() AT TIME ZONE 'UTC'))::int, '', '', 'excerpt', 300, true, true, true) "
                     "ON CONFLICT (article_id, revision) DO NOTHING",
                     rev_rights_p, {}, true,
                 });
@@ -3093,7 +3093,7 @@ void run_scheduled_publish_tick(ServerRuntimeContext& runtime) {
                         db.execute_args("INSERT INTO public.article_revision_rights "
                             "(article_id, revision, enabled, license_type, copyright_holder, copyright_year, rights_statement, "
                             " attribution_template, copy_policy, max_excerpt_chars, allow_code_copy, show_public_badge, proof_binding_enabled) "
-                            "VALUES ($1, $2, true, 'AllRightsReserved', '', EXTRACT(YEAR FROM clock_timestamp())::int, '', '', 'excerpt', 300, true, true, true) "
+                            "VALUES ($1, $2, true, 'AllRightsReserved', '', EXTRACT(YEAR FROM (pg_catalog.clock_timestamp() AT TIME ZONE 'UTC'))::int, '', '', 'excerpt', 300, true, true, true) "
                             "ON CONFLICT (article_id, revision) DO NOTHING",
                             aid, rev);
                     }
@@ -3193,12 +3193,12 @@ struct BackgroundWorkers::Impl {
                     auto conn = runtime.pool.acquire(pg::DbClass::Background);
                     auto need_prune = prune_traffic
                         ? conn.get().scalar_args(
-                            "SELECT EXISTS (SELECT 1 FROM public.site_traffic_daily WHERE day < (CURRENT_DATE - make_interval(days => $1))) "
-                            "    OR EXISTS (SELECT 1 FROM public.site_traffic_daily_summary WHERE day < (CURRENT_DATE - make_interval(days => $1))) "
-                            "    OR EXISTS (SELECT 1 FROM public.site_traffic_path_daily WHERE day < (CURRENT_DATE - make_interval(days => $1))) "
-                            "    OR EXISTS (SELECT 1 FROM public.site_traffic_referrer_daily WHERE day < (CURRENT_DATE - make_interval(days => $1))) "
-                            "    OR EXISTS (SELECT 1 FROM public.site_traffic_client_daily WHERE day < (CURRENT_DATE - make_interval(days => $1))) "
-                            "    OR EXISTS (SELECT 1 FROM public.site_traffic_article_region_daily WHERE day < (CURRENT_DATE - make_interval(days => $1))) "
+                            "SELECT EXISTS (SELECT 1 FROM public.site_traffic_daily WHERE day_utc < ((pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date - $1::int)) "
+                            "    OR EXISTS (SELECT 1 FROM public.site_traffic_daily_summary WHERE day_utc < ((pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date - $1::int)) "
+                            "    OR EXISTS (SELECT 1 FROM public.site_traffic_path_daily WHERE day_utc < ((pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date - $1::int)) "
+                            "    OR EXISTS (SELECT 1 FROM public.site_traffic_referrer_daily WHERE day_utc < ((pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date - $1::int)) "
+                            "    OR EXISTS (SELECT 1 FROM public.site_traffic_client_daily WHERE day_utc < ((pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date - $1::int)) "
+                            "    OR EXISTS (SELECT 1 FROM public.site_traffic_article_region_daily WHERE day_utc < ((pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date - $1::int)) "
                             "    OR EXISTS (SELECT 1 FROM public.site_traffic_hourly WHERE hour_utc < (pg_catalog.clock_timestamp() - make_interval(days => $2))) "
                             "    OR EXISTS (SELECT 1 FROM public.v1_rum_beacon WHERE recorded_at < (pg_catalog.clock_timestamp() - INTERVAL '30 days'))",
                             daily_keep, hourly_keep)
@@ -3207,12 +3207,12 @@ struct BackgroundWorkers::Impl {
                     if (need_prune && need_prune->as_bool()) {
                         runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
                             if (prune_traffic) {
-                                db.execute_args("DELETE FROM public.site_traffic_daily WHERE day < (CURRENT_DATE - make_interval(days => $1))", daily_keep);
-                                db.execute_args("DELETE FROM public.site_traffic_daily_summary WHERE day < (CURRENT_DATE - make_interval(days => $1))", daily_keep);
-                                db.execute_args("DELETE FROM public.site_traffic_path_daily WHERE day < (CURRENT_DATE - make_interval(days => $1))", daily_keep);
-                                db.execute_args("DELETE FROM public.site_traffic_referrer_daily WHERE day < (CURRENT_DATE - make_interval(days => $1))", daily_keep);
-                                db.execute_args("DELETE FROM public.site_traffic_client_daily WHERE day < (CURRENT_DATE - make_interval(days => $1))", daily_keep);
-                                db.execute_args("DELETE FROM public.site_traffic_article_region_daily WHERE day < (CURRENT_DATE - make_interval(days => $1))", daily_keep);
+                                db.execute_args("DELETE FROM public.site_traffic_daily WHERE day_utc < ((pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date - $1::int)", daily_keep);
+                                db.execute_args("DELETE FROM public.site_traffic_daily_summary WHERE day_utc < ((pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date - $1::int)", daily_keep);
+                                db.execute_args("DELETE FROM public.site_traffic_path_daily WHERE day_utc < ((pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date - $1::int)", daily_keep);
+                                db.execute_args("DELETE FROM public.site_traffic_referrer_daily WHERE day_utc < ((pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date - $1::int)", daily_keep);
+                                db.execute_args("DELETE FROM public.site_traffic_client_daily WHERE day_utc < ((pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date - $1::int)", daily_keep);
+                                db.execute_args("DELETE FROM public.site_traffic_article_region_daily WHERE day_utc < ((pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date - $1::int)", daily_keep);
                                 db.execute_args("DELETE FROM public.site_traffic_hourly WHERE hour_utc < (pg_catalog.clock_timestamp() - make_interval(days => $1))", hourly_keep);
                             }
                             db.execute("DELETE FROM public.v1_rum_beacon WHERE recorded_at < (pg_catalog.clock_timestamp() - INTERVAL '30 days')");

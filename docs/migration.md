@@ -85,6 +85,7 @@ Implemented in `src/cli_worker/cli_legacy_migration.cpp` with **zero external da
 ```sh
 # Always dry-run first (does not require FSUSBLOG_DB or modify target DB)
 ./build/bin/fsusblog-cli migrate-legacy sqlite /path/to/legacy-v1.db --dry-run
+./build/bin/fsusblog-cli migrate-legacy sqlite /path/to/legacy-v1.db --dry-run --source-tz-offset=+08:00
 ./build/bin/fsusblog-cli migrate-legacy mysql  "mysql://user:pass@127.0.0.1:3306/fsusblog_v1" --dry-run
 ./build/bin/fsusblog-cli migrate-legacy pg     "postgres://user:pass@127.0.0.1:5432/fsusblog_v1" --dry-run
 
@@ -92,8 +93,8 @@ Implemented in `src/cli_worker/cli_legacy_migration.cpp` with **zero external da
 export FSUSBLOG_DB="postgres://fsus_owner:PASSWORD@127.0.0.1:5432/fsusblog_v3"
 ./build/bin/fsusblog-cli admin-identity bootstrap lyuao
 
-# Execute transactional import
-./build/bin/fsusblog-cli migrate-legacy sqlite /path/to/legacy-v1.db
+# Execute transactional import (naive source timestamps default to UTC unless --source-tz-offset is set)
+./build/bin/fsusblog-cli migrate-legacy sqlite /path/to/legacy-v1.db --source-tz-offset=+08:00
 ```
 
 ### Supported Source Readers
@@ -115,7 +116,8 @@ All imported articles are owned by the earliest enabled administrator in `public
 
 ### Known Constraints & Limitations
 
-- **Not migrated**: User accounts, Passkeys, MFA secrets, article-to-tag links (`article_revision_tag`), nested comment threading (`parent_id`/`reply_to_id`), original creation/publication timestamps (all receive `unix_ms_now()`), historical revisions, binary media files, canonical/transparency proofs, and V1 plugins/settings.
+- **Historical timestamps**: When present on source `Articles` / `Comments` (`created_at`/`CreatedAt`, `updated_at`/`UpdatedAt`, `published_at`/`PublishedAt`), timestamps with explicit offsets (`Z` / `±HH:MM`) or numeric Unix/tick epochs convert directly to UTC; naive timestamp strings without an offset default to UTC (`+00:00`) unless `--source-tz-offset=±HH:MM` (within `-14:00..+14:00`) is provided. Missing or `NULL` timestamp columns fall back to `unix_ms_now()`.
+- **Not migrated**: User accounts, Passkeys, MFA secrets, article-to-tag links (`article_revision_tag`), nested comment threading (`parent_id`/`reply_to_id`), historical revisions, binary media files, canonical/transparency proofs, and V1 plugins/settings.
 - **Non-idempotent for articles & comments**: Re-running without `--dry-run` duplicates `article` and `comment` rows (only `category` and `tag` upsert by `name`).
 - **Source format limits**: SQLite reader operates on the main DB file only (checkpoint any `-wal` file before migrating; `WITHOUT ROWID` tables are unsupported); MySQL client uses plaintext TCP and `mysql_native_password` only (no TLS or `caching_sha2_password`); field truncation uses byte lengths (`std::string::substr`).
 

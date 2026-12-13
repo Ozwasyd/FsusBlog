@@ -28,7 +28,7 @@ Covers end-to-end image asset ingestion, resumable uploads, draft preview ticket
   - `2 = JPEG`: Q90 baseline JPEG (rejects non-TopLeft EXIF, forces opaque alpha).
   - `3 = Static WebP (VP8L lossless)`: rejects animated WebP (`ANIM`/`ANMF`/`VP8X` bit `0x02`) and non-TopLeft EXIF; enabled when `private_media` CHECK constraint allows `<= 3` (`X-Fsus-Private-Media-WebP: 1`; toggleable via `fsusblog-cli media-webp schema`).
 - **Core Routes**:
-  - `GET /api/v2/media/list.aeds` (50/page, `before` ticks + `beforeId`; executes via parked `deferred_work` + `PgQueryScheduler` on HTTP/1.1 & HTTP/2).
+  - `GET /api/v2/media/list.aeds` (50/page, `before` UTC Unix ms + `beforeId`; executes via parked `deferred_work` + `PgQueryScheduler` on HTTP/1.1 & HTTP/2).
   - `POST /api/v2/media/upload.aeds` (requires `Content-Length`, `X-Fsus-Client-Mutation-Id`, `?name=`).
   - `POST /api/v2/media/{id}/remove.aeds` (`409` if referenced by `article_revision_media` or `article_publication_media`; 2-phase delete `phase 1 -> 2 -> unlink -> 3` with 30 s background orphan GC).
   - `GET|HEAD /api/v2/media/raw/{id}` (HTTPS or loopback only, rejects `Range`, hides missing/unauthorized errors as `404`, streams via `sendfile`).

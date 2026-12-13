@@ -669,8 +669,8 @@ onBeforeUnmount(() => {
                   <span aria-hidden="true">·</span>
                   <span>{{ formatBytes(item.length) }}</span>
                 </p>
-                <time class="media-card-time" :datetime="mediaDate(item.ticks).toISOString()">
-                  {{ date.format(mediaDate(item.ticks)) }}
+                <time class="media-card-time" :datetime="mediaDate(item.createdAtMs).toISOString()">
+                  {{ date.format(mediaDate(item.createdAtMs)) }}
                 </time>
               </div>
               <div class="media-card-actions">
@@ -722,7 +722,7 @@ onBeforeUnmount(() => {
                   <span aria-hidden="true">·</span>
                   <span>{{ formatBytes(item.length) }}</span>
                   <span aria-hidden="true">·</span>
-                  <time :datetime="mediaDate(item.ticks).toISOString()">{{ date.format(mediaDate(item.ticks)) }}</time>
+                  <time :datetime="mediaDate(item.createdAtMs).toISOString()">{{ date.format(mediaDate(item.createdAtMs)) }}</time>
                 </p>
               </div>
               <div class="media-row-actions">
@@ -793,7 +793,7 @@ onBeforeUnmount(() => {
                   <span aria-hidden="true">·</span>
                   <span>{{ formatBytes(preview.length) }}</span>
                 </span>
-                <time class="media-preview-time" :datetime="mediaDate(preview.ticks).toISOString()">{{ date.format(mediaDate(preview.ticks)) }}</time>
+                <time class="media-preview-time" :datetime="mediaDate(preview.createdAtMs).toISOString()">{{ date.format(mediaDate(preview.createdAtMs)) }}</time>
               </div>
               <div v-if="canStepPreview" class="media-preview-nav">
                 <FsusButton variant="ghost" size="sm" @click="stepPreview(-1)">{{ t('media.prevImage') }}</FsusButton>

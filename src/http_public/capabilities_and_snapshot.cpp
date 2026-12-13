@@ -521,10 +521,11 @@ constexpr std::size_t kArticleSfcEnhancementLimit = 256 * 1024;
 constexpr std::size_t kArticleSfcStyleRawBudget = 256 * 1024;
 constexpr std::size_t kArticleSfcFontRawBudget = 96 * 1024;
 constexpr std::size_t kLegacyArticleSfcSlotCount = 7;
-constexpr std::array<std::pair<std::string_view, std::string_view>, 8> kArticleSfcSlots{{
+constexpr std::size_t kNeighborArticleSfcSlotCount = 8;
+constexpr std::array<std::pair<std::string_view, std::string_view>, 9> kArticleSfcSlots{{
     {"title", "text"}, {"date", "text"}, {"body", "trusted-html"}, {"coordinate", "text"},
     {"editor-prewarm", "text"}, {"taxonomy", "trusted-html"}, {"published-media", "text"},
-    {"article-neighbors", "text"},
+    {"article-neighbors", "text"}, {"published-at", "text"},
 }};
 
 constexpr std::string_view sfc_slot_marker = "<!--fsus-slot:";
@@ -598,7 +599,7 @@ constexpr std::string_view sfc_slot_marker = "<!--fsus-slot:";
         const auto* styles = manifest->find("styles");
         const auto enhancement_path = manifest->str_or("enhancement");
         const auto slot_count = slots && slots->is_object() ? slots->as_object().size() : 0;
-        if ((slot_count != kLegacyArticleSfcSlotCount && slot_count != kArticleSfcSlots.size()) ||
+        if (slot_count < kLegacyArticleSfcSlotCount || slot_count > kArticleSfcSlots.size() ||
             !files || !files->is_object() || !files->find(html) || files->as_object().size() > 256 ||
             !styles || !styles->is_array()) {
             throw std::runtime_error("Invalid public-article slots or files");
@@ -691,7 +692,7 @@ constexpr std::string_view sfc_slot_marker = "<!--fsus-slot:";
         for (auto& style : cached_styles) style.body.gzip = maybe_precompress_gzip(style.body.raw, 6);
         std::erase_if(cached_styles, [](const auto& style) { return style.body.gzip.empty(); });
         return std::make_shared<PublicArticleSfc>(PublicArticleSfc{
-            caps.public_article_sfc_id, caps.public_article_editor_prewarm, slot_count == kArticleSfcSlots.size(),
+            caps.public_article_sfc_id, caps.public_article_editor_prewarm, slot_count >= kNeighborArticleSfcSlotCount,
             std::string(version), std::move(shell), std::move(fragment),
             enhancement.gzip.empty() ? std::string{} : std::format("/{}", enhancement_path), std::move(enhancement),
             std::move(cached_styles), std::move(cached_fonts)});
@@ -780,6 +781,7 @@ using ArticleSfcNeighbors = std::array<std::optional<ArticleSfcNeighbor>, 2>;
     const ArticleSfcNeighbors& neighbors) {
     const auto title = xml_escape(article.title());
     const auto date = xml_escape(published_at.substr(0, 10));
+    const auto published_at_escaped = xml_escape(published_at);
     const auto coordinate = std::format("{}:{}:{}", article.id, article.published_generation, article.revision);
     std::string taxonomy;
     if (article.category_id > 0) {
@@ -793,7 +795,7 @@ using ArticleSfcNeighbors = std::array<std::optional<ArticleSfcNeighbor>, 2>;
     const auto neighbors_text = sfc.has_neighbor_slot ? escaped_article_sfc_neighbors(neighbors) : std::string{};
     const std::array<std::string_view, kArticleSfcSlots.size()> values{
         title, date, body_html, coordinate, sfc.editor_prewarm ? "1" : "0", taxonomy,
-        has_published_media ? "1" : "0", neighbors_text};
+        has_published_media ? "1" : "0", neighbors_text, published_at_escaped};
     std::string result;
     result.reserve(sfc.fragment.size() + body_html.size() + taxonomy.size() + neighbors_text.size());
     std::string_view rest(sfc.fragment);

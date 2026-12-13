@@ -96,7 +96,7 @@ onMounted(() => { void load() })
               <line x1="0" y1="90" x2="300" y2="90" class="traffic-axis" />
               <polyline :points="points" class="traffic-line" />
             </svg>
-            <p class="traffic-range"><span>{{ observation.days[0]?.date }}</span><span>{{ observation.days.at(-1)?.date }}</span></p>
+            <p v-if="observation.days.length" class="traffic-range"><span>{{ observation.days[0]?.date }} UTC</span><span>{{ observation.days.at(-1)?.date }} UTC</span></p>
           </template>
         </section>
         <section class="traffic-card" aria-labelledby="traffic-regions-heading">

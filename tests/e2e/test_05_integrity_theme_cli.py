@@ -158,31 +158,56 @@ class IntegrityThemeAndCliE2ETest(unittest.TestCase):
         sq.executescript("""
             CREATE TABLE Categories (Id INTEGER PRIMARY KEY, Name TEXT NOT NULL, Description TEXT);
             CREATE TABLE Tags (Id INTEGER PRIMARY KEY, Name TEXT NOT NULL, Description TEXT);
-            CREATE TABLE Articles (Id INTEGER PRIMARY KEY, Title TEXT NOT NULL, Content TEXT NOT NULL, Summary TEXT, CategoryId INTEGER, IsPublished INTEGER);
-            CREATE TABLE Comments (Id INTEGER PRIMARY KEY, ArticleId INTEGER NOT NULL, AuthorName TEXT, Content TEXT NOT NULL, IsApproved INTEGER);
+            CREATE TABLE Articles (Id INTEGER PRIMARY KEY, Title TEXT NOT NULL, Content TEXT NOT NULL, Summary TEXT, CategoryId INTEGER, IsPublished INTEGER, CreatedAt TEXT, UpdatedAt TEXT, PublishedAt TEXT);
+            CREATE TABLE Comments (Id INTEGER PRIMARY KEY, ArticleId INTEGER NOT NULL, AuthorName TEXT, Content TEXT NOT NULL, IsApproved INTEGER, CreatedAt TEXT);
         """)
         sq.execute("INSERT INTO Categories VALUES (1, 'Systems', 'Low-level systems'), (2, 'Crypto', 'ZK and pairings')")
         sq.execute("INSERT INTO Tags VALUES (1, 'pure-std', 'Zero deps'), (2, 'sqlite-btree', 'B-tree parser')")
-        sq.execute("INSERT INTO Articles VALUES (10, 'Legacy V1 Short', 'Hello from V1 SQLite!', 'Short summary', 1, 1)")
-        sq.execute("INSERT INTO Articles VALUES (11, 'Legacy V1 Overflow', ?, 'Long overflow summary', 2, 1)", (long_overflow_body,))
-        sq.execute("INSERT INTO Comments VALUES (1, 10, 'AliceV1', 'Great V1 post!', 1), (2, 11, 'BobV1', 'Overflow works!', 1)")
+        sq.execute(
+            "INSERT INTO Articles VALUES (10, 'Legacy V1 Short', 'Hello from V1 SQLite!', 'Short summary', 1, 1, '2024-05-01 08:30:00', '2024-05-01 09:00:00', '2024-05-01 08:45:00')"
+        )
+        sq.execute(
+            "INSERT INTO Articles VALUES (11, 'Legacy V1 Overflow', ?, 'Long overflow summary', 2, 1, '2023-11-15T22:15:30.250-05:00', NULL, '2023-11-15T22:15:30.250-05:00')",
+            (long_overflow_body,),
+        )
+        sq.execute(
+            "INSERT INTO Comments VALUES (1, 10, 'AliceV1', 'Great V1 post!', 1, '2024-05-02 10:00:00'), (2, 11, 'BobV1', 'Overflow works!', 1, NULL)"
+        )
         sq.commit()
         sq.close()
 
-        mig_dry = s.cli_json("migrate-legacy", "sqlite", str(legacy_db), "--dry-run")
+        mig_dry = s.cli_json("migrate-legacy", "sqlite", str(legacy_db), "--dry-run", "--source-tz-offset=+08:00")
         self.assertEqual(
             (mig_dry["discoveredCategories"], mig_dry["discoveredTags"], mig_dry["discoveredArticles"],
-             mig_dry["discoveredComments"], mig_dry["importedArticles"]),
-            (2, 2, 2, 2, 0),
+             mig_dry["discoveredComments"], mig_dry["importedArticles"], mig_dry["sourceTzOffsetSec"]),
+            (2, 2, 2, 2, 0, 28800),
         )
 
-        mig_run = s.cli_json("migrate-legacy", "sqlite", str(legacy_db))
+        mig_run = s.cli_json("migrate-legacy", "sqlite", str(legacy_db), "--source-tz-offset=+08:00")
         self.assertEqual(
             (mig_run["importedCategories"], mig_run["importedTags"], mig_run["importedArticles"], mig_run["importedComments"]),
             (2, 2, 2, 2),
         )
         got_ovf = int(s.sql("SELECT length(body) FROM public.article WHERE title = 'Legacy V1 Overflow'"))
         self.assertEqual(got_ovf, len(long_overflow_body))
+        # Verify naive SQLite timestamps used --source-tz-offset=+08:00 -> exact UTC instants,
+        # while explicit -05:00 offset ignored --source-tz-offset and converted directly to UTC.
+        self.assertEqual(
+            s.sql("SELECT to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') FROM public.article WHERE title = 'Legacy V1 Short'"),
+            "2024-05-01T00:30:00.000Z",
+        )
+        self.assertEqual(
+            s.sql("SELECT to_char(published_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') FROM public.article_publication p JOIN public.article a ON a.id = p.article_id WHERE a.title = 'Legacy V1 Short'"),
+            "2024-05-01T00:45:00.000Z",
+        )
+        self.assertEqual(
+            s.sql("SELECT to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') FROM public.article WHERE title = 'Legacy V1 Overflow'"),
+            "2023-11-16T03:15:30.250Z",
+        )
+        self.assertEqual(
+            s.sql("SELECT to_char(created_at AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.MS\"Z\"') FROM public.comment WHERE display_name = 'AliceV1'"),
+            "2024-05-02T02:00:00.000Z",
+        )
 
         imported = int(s.sql("SELECT id FROM public.article WHERE title = 'Legacy V1 Short'"))
         old_publication = s.sql(f"SELECT publication_id FROM public.article_publication WHERE article_id = {imported}")

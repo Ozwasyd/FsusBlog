@@ -1809,9 +1809,9 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
                 std::unordered_map<std::string, DayBucket> by_day;
                 const std::int32_t total_lookback = span_days * 2 - 1;
                 auto srows = db.query_args(
-                    "SELECT to_char(day, 'YYYY-MM-DD'), is_bot, views, uv_hll "
+                    "SELECT to_char(day_utc, 'YYYY-MM-DD'), is_bot, views, uv_hll "
                     "FROM public.site_traffic_daily_summary "
-                    "WHERE day >= (CURRENT_DATE - make_interval(days => $1))",
+                    "WHERE day_utc >= ((pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date - $1::int)",
                     total_lookback);
                 for (const auto& r : srows.rows) {
                     auto& b = by_day[r[0].as_str()];
@@ -1825,10 +1825,10 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
                 }
                 // Fallback compatibility when rows exist only in site_traffic_daily
                 auto drows = db.query_args(
-                    "SELECT to_char(day, 'YYYY-MM-DD'), is_bot, SUM(views)::bigint "
+                    "SELECT to_char(day_utc, 'YYYY-MM-DD'), is_bot, SUM(views)::bigint "
                     "FROM public.site_traffic_daily "
-                    "WHERE day >= (CURRENT_DATE - make_interval(days => $1)) "
-                    "GROUP BY day, is_bot",
+                    "WHERE day_utc >= ((pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date - $1::int) "
+                    "GROUP BY day_utc, is_bot",
                     total_lookback);
                 for (const auto& r : drows.rows) {
                     auto& b = by_day[r[0].as_str()];
@@ -1838,7 +1838,7 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
                 auto rrows = db.query_args(
                     "SELECT to_char((hour_utc AT TIME ZONE 'UTC')::date, 'YYYY-MM-DD'), SUM(count)::bigint "
                     "FROM public.article_read_hour "
-                    "WHERE hour_utc >= ((CURRENT_DATE - make_interval(days => $1))::timestamp AT TIME ZONE 'UTC') "
+                    "WHERE hour_utc >= ((((pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date - $1::int)::timestamp) AT TIME ZONE 'UTC') "
                     "GROUP BY 1",
                     total_lookback);
                 for (const auto& r : rrows.rows) {
@@ -1889,14 +1889,14 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
             // Feed views (current & previous)
             if (auto f_cur = db.scalar_args(
                     "SELECT COALESCE(SUM(views), 0)::bigint FROM public.site_traffic_referrer_daily "
-                    "WHERE channel = 3 AND day >= (CURRENT_DATE - make_interval(days => $1))",
+                    "WHERE channel = 3 AND day_utc >= ((pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date - $1::int)",
                     dim_lookback_days)) {
                 feed_views = f_cur->as_i64();
             }
             if (auto f_prev = db.scalar_args(
                     "SELECT COALESCE(SUM(views), 0)::bigint FROM public.site_traffic_referrer_daily "
-                    "WHERE channel = 3 AND day >= (CURRENT_DATE - make_interval(days => $1)) "
-                    "  AND day <= (CURRENT_DATE - make_interval(days => $2))",
+                    "WHERE channel = 3 AND day_utc >= ((pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date - $1::int) "
+                    "  AND day_utc <= ((pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date - $2::int)",
                     prev_dim_start_days, prev_dim_end_days)) {
                 prev_feed_views = f_prev->as_i64();
             }
@@ -1929,7 +1929,7 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
                 auto reg_rows = db.query_args(
                     "SELECT region, SUM(views)::bigint "
                     "FROM public.site_traffic_daily "
-                    "WHERE day >= (CURRENT_DATE - make_interval(days => $1)) "
+                    "WHERE day_utc >= ((pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date - $1::int) "
                     "  AND ($2 OR NOT is_bot) "
                     "GROUP BY region HAVING SUM(views) > 0 "
                     "ORDER BY SUM(views) DESC, region ASC LIMIT 30",
@@ -1954,7 +1954,7 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
             auto path_rows = db.query_args(
                 "SELECT path, SUM(views)::bigint "
                 "FROM public.site_traffic_path_daily "
-                "WHERE day >= (CURRENT_DATE - make_interval(days => $1)) "
+                "WHERE day_utc >= ((pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date - $1::int) "
                 "  AND ($2 OR NOT is_bot) "
                 "GROUP BY path HAVING SUM(views) > 0 "
                 "ORDER BY SUM(views) DESC, path ASC LIMIT 40",
@@ -1975,7 +1975,7 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
                     "GROUP BY article_id ORDER BY 2 DESC LIMIT 30")
                 : db.query_args(
                     "SELECT article_id, SUM(count)::bigint FROM public.article_read_hour "
-                    "WHERE hour_utc >= ((CURRENT_DATE - make_interval(days => $1))::timestamp AT TIME ZONE 'UTC') "
+                    "WHERE hour_utc >= ((((pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date - $1::int)::timestamp) AT TIME ZONE 'UTC') "
                     "GROUP BY article_id ORDER BY 2 DESC LIMIT 30",
                     dim_lookback_days);
             for (const auto& r : art_read_rows.rows) {
@@ -2042,7 +2042,7 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
             auto ch_rows = db.query_args(
                 "SELECT channel::int4, SUM(views)::bigint "
                 "FROM public.site_traffic_referrer_daily "
-                "WHERE day >= (CURRENT_DATE - make_interval(days => $1)) "
+                "WHERE day_utc >= ((pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date - $1::int) "
                 "GROUP BY channel HAVING SUM(views) > 0 ORDER BY SUM(views) DESC, channel ASC LIMIT 4",
                 dim_lookback_days);
             w.i32(static_cast<std::int32_t>(ch_rows.row_count()));
@@ -2054,7 +2054,7 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
             auto ref_rows = db.query_args(
                 "SELECT channel::int4, domain, SUM(views)::bigint "
                 "FROM public.site_traffic_referrer_daily "
-                "WHERE day >= (CURRENT_DATE - make_interval(days => $1)) "
+                "WHERE day_utc >= ((pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date - $1::int) "
                 "GROUP BY channel, domain HAVING SUM(views) > 0 "
                 "ORDER BY SUM(views) DESC, domain ASC LIMIT 30",
                 dim_lookback_days);
@@ -2067,7 +2067,7 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
             auto dev_rows = db.query_args(
                 "SELECT device::int4, SUM(views)::bigint "
                 "FROM public.site_traffic_client_daily "
-                "WHERE day >= (CURRENT_DATE - make_interval(days => $1)) "
+                "WHERE day_utc >= ((pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date - $1::int) "
                 "  AND ($2 OR NOT is_bot) "
                 "GROUP BY device HAVING SUM(views) > 0 "
                 "ORDER BY SUM(views) DESC, device ASC LIMIT 4",
@@ -2081,7 +2081,7 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
             auto br_rows = db.query_args(
                 "SELECT browser::int4, is_bot, SUM(views)::bigint "
                 "FROM public.site_traffic_client_daily "
-                "WHERE day >= (CURRENT_DATE - make_interval(days => $1)) "
+                "WHERE day_utc >= ((pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date - $1::int) "
                 "GROUP BY browser, is_bot HAVING SUM(views) > 0 "
                 "ORDER BY SUM(views) DESC, browser ASC LIMIT 14",
                 dim_lookback_days);
@@ -2094,7 +2094,7 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
             std::array<std::int64_t, 4> dwell{0, 0, 0, 0};
             auto dwell_rows = db.query_args(
                 "SELECT bucket, SUM(count)::bigint FROM public.article_read_dwell "
-                "WHERE day_utc >= (CURRENT_DATE - make_interval(days => $1)) "
+                "WHERE day_utc >= ((pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date - $1::int) "
                 "GROUP BY bucket",
                 dim_lookback_days);
             for (const auto& r : dwell_rows.rows) {
@@ -2149,11 +2149,11 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
         auto views_cell = include_bots
             ? db.scalar_args(
                   "SELECT COALESCE(SUM(views), 0)::bigint FROM public.site_traffic_path_daily "
-                  "WHERE path = $1 AND day >= (CURRENT_DATE - make_interval(days => $2))",
+                  "WHERE path = $1 AND day_utc >= ((pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date - $2::int)",
                   apath, dim_lookback_days)
             : db.scalar_args(
                   "SELECT COALESCE(SUM(views), 0)::bigint FROM public.site_traffic_path_daily "
-                  "WHERE path = $1 AND NOT is_bot AND day >= (CURRENT_DATE - make_interval(days => $2))",
+                  "WHERE path = $1 AND NOT is_bot AND day_utc >= ((pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date - $2::int)",
                   apath, dim_lookback_days);
         if (views_cell) {
             window_views = views_cell->as_i64();
@@ -2162,7 +2162,7 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
         std::array<std::int64_t, 4> dwell{0, 0, 0, 0};
         auto dwell_rows = db.query_args(
             "SELECT bucket, SUM(count)::bigint FROM public.article_read_dwell "
-            "WHERE article_id = $1 AND day_utc >= (CURRENT_DATE - make_interval(days => $2)) "
+            "WHERE article_id = $1 AND day_utc >= ((pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date - $2::int) "
             "GROUP BY bucket",
             art_id, dim_lookback_days);
         for (const auto& r : dwell_rows.rows) {
@@ -2208,7 +2208,7 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
                 "       EXTRACT(HOUR FROM (hour_utc AT TIME ZONE 'UTC'))::int4, count "
                 "FROM public.article_read_hour "
                 "WHERE article_id = $1 "
-                "  AND hour_utc >= ((CURRENT_DATE - make_interval(days => $2))::timestamp AT TIME ZONE 'UTC')",
+                "  AND hour_utc >= ((((pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date - $2::int)::timestamp) AT TIME ZONE 'UTC')",
                 art_id, dim_lookback_days);
             for (const auto& r : rows.rows) {
                 const std::int64_t cnt = r[2].as_i64();
@@ -2232,14 +2232,14 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
                 ? db.query_args(
                       "SELECT region, SUM(views)::bigint "
                       "FROM public.site_traffic_article_region_daily "
-                      "WHERE article_id = $1 AND day >= (CURRENT_DATE - make_interval(days => $2)) "
+                      "WHERE article_id = $1 AND day_utc >= ((pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date - $2::int) "
                       "GROUP BY region HAVING SUM(views) > 0 "
                       "ORDER BY SUM(views) DESC, region ASC LIMIT 64",
                       art_id, dim_lookback_days)
                 : db.query_args(
                       "SELECT region, SUM(views)::bigint "
                       "FROM public.site_traffic_article_region_daily "
-                      "WHERE article_id = $1 AND NOT is_bot AND day >= (CURRENT_DATE - make_interval(days => $2)) "
+                      "WHERE article_id = $1 AND NOT is_bot AND day_utc >= ((pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date - $2::int) "
                       "GROUP BY region HAVING SUM(views) > 0 "
                       "ORDER BY SUM(views) DESC, region ASC LIMIT 64",
                       art_id, dim_lookback_days);

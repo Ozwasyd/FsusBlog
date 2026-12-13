@@ -1288,7 +1288,7 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
                 auto w = wire::Writer::for_aeds_frame();
                 w.i32(static_cast<std::int32_t>(wire::layouts::PrivateMediaVersion)).boolean(false).i32(1);
                 w.uuid(id).i32(format_i16).i32(len).i32(w_px).i32(h_px)
-                 .i64(created_ms * 10000LL + 621355968000000000LL).text(item_name, 255);
+                 .i64(created_ms).text(item_name, 255);
                 auto resp = http::Response::aeds_owned(wire::Aeds::seal_writer(std::move(w), wire::FrameType::PrivateMediaItems));
                 resp.set_no_store();
                 return resp;
@@ -1302,7 +1302,7 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
                 for (const auto& r : mrows.rows) {
                     w.uuid(r[0].as_uuid()).i32(r[1].as_i16()).i32(r[2].as_i32())
                      .i32(r[3].as_i32()).i32(r[4].as_i32())
-                     .i64(r[5].as_unix_ms() * 10000LL + 621355968000000000LL).text(r[6].as_str(), 255);
+                     .i64(r[5].as_unix_ms()).text(r[6].as_str(), 255);
                 }
                 auto resp = http::Response::aeds_owned(wire::Aeds::seal_writer(std::move(w), wire::FrameType::PrivateMediaItems));
                 resp.set_no_store();
