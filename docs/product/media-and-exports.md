@@ -35,7 +35,7 @@ Covers end-to-end image asset ingestion, resumable uploads, draft preview ticket
 - **Resumable Uploads**:
   - `POST /api/v2/media/resumable/begin.aeds` (`X-Fsus-Client-Mutation-Id`, `X-Fsus-Private-Media-SHA256`, `partSize` `64 KiB..2 MiB` default `512 KiB`, **1-hour TTL**).
   - `GET /api/v2/media/resumable/{id}/status.aeds`, `POST|PUT .../parts/{part:int}.aeds` (`part` `0..319`, `<= 2 MiB/part`, SHA-384 verified), `POST .../{finalize,cancel}.aeds`.
-  - Finalization releases its database connection after reading the authenticated upload and its parts. It verifies, normalizes, and writes the image without a pooled connection, then reacquires one for the fenced, idempotent commit.
+  - Finalization validates the manifest length before reserving one exact-sized buffer, appends ordered part rows directly during the single PostgreSQL read pipeline (validating consecutive part numbers and remaining capacity before copying), and releases its database connection immediately afterward. It verifies final length and constant-time SHA-384, normalizes, and writes the image without a pooled connection, then reacquires one for the fenced, idempotent commit.
 
 ### 3.2 Draft Media, Preview Tickets & Immutable Public Article Media
 

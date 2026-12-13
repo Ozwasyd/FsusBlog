@@ -859,9 +859,8 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
             Uuid cmd_id{};
             std::string name;
             image::MediaFormat fmt = image::MediaFormat::Png;
-            std::size_t expected_len = 0;
             std::vector<std::uint8_t> expected_dig;
-            std::vector<std::pair<std::int32_t, std::vector<std::uint8_t>>> parts_raw;
+            image::ResumableUploadAssembler assembler{image::MaxImageBytes};
             {
                 const std::array<pg::PgParam, 2> up_params = {pg::PgParam::uuid(*uid), pg::PgParam::uuid(admin.uuid)};
                 const std::array<pg::PgParam, 1> qp = {pg::PgParam::uuid(*uid)};
@@ -875,10 +874,14 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
                             cmd_id = r.as_uuid(0);
                             name = r.as_str(1);
                             fmt = static_cast<image::MediaFormat>(r.as_i16(2));
-                            expected_len = static_cast<std::size_t>(r.as_i32(3));
+                            const std::int64_t declared_len = r.as_i32(3);
                             expected_dig = r.as_bytes(4);
                             already_complete = r.as_bool(5);
-                            if (already_complete) existing_asset_id = r.as_uuid(6);
+                            if (already_complete) {
+                                existing_asset_id = r.as_uuid(6);
+                            } else {
+                                (void)assembler.begin(declared_len);
+                            }
                         },
                         false,
                     },
@@ -886,7 +889,16 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
                         "SELECT part, bytes FROM public.private_media_upload_part WHERE upload_id = $1 ORDER BY part ASC",
                         qp,
                         [&](const pg::PgRowView& pr) {
-                            parts_raw.emplace_back(pr.as_i32(0), pr.as_bytes(1));
+                            if (!assembler.accepting()) return;
+                            const std::int32_t part_no = pr.as_i32(0);
+                            if (pr.is_null(1)) {
+                                (void)assembler.append_part(part_no, {});
+                            } else if (pr.is_binary(1)) {
+                                (void)assembler.append_part(part_no, pr.as_bytes_view(1));
+                            } else if (!assembler.append_pg_bytea_hex_part(part_no, pr.as_str_view(1)).has_value()) {
+                                const auto decoded = pr.as_bytes(1);
+                                (void)assembler.append_part(part_no, decoded);
+                            }
                         },
                         false,
                     },
@@ -930,18 +942,21 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
             // No PostgreSQL connection is needed while validating or writing the image.
             conn.reset();
             auto norm = [&] {
-                std::vector<std::uint8_t> assembled;
-                assembled.reserve(expected_len);
-                std::int32_t expected_part = 0;
-                for (const auto& [pno, pbytes] : parts_raw) {
-                    if (pno != expected_part++) throw BusinessError(Rejection::Conflict, "Missing upload part.");
-                    assembled.insert(assembled.end(), pbytes.begin(), pbytes.end());
+                if (assembler.failure() == image::UploadAssemblyFailure::InvalidManifestLength) {
+                    throw BusinessError(Rejection::Invalid, "Invalid resumable upload length.");
                 }
-                parts_raw.clear();
-                if (assembled.size() != expected_len || !crypto::fixed_time_equals(crypto::Sha384::hash(assembled), expected_dig)) {
+                if (assembler.failure() == image::UploadAssemblyFailure::MissingPart) {
+                    throw BusinessError(Rejection::Conflict, "Missing upload part.");
+                }
+                if (assembler.failure() == image::UploadAssemblyFailure::SizeOverrun ||
+                    assembler.bytes().size() != assembler.expected_length() ||
+                    expected_dig.size() != 48 ||
+                    !crypto::fixed_time_equals(crypto::Sha384::hash(assembler.bytes()), expected_dig)) {
                     throw BusinessError(Rejection::Invalid, "Reassembled upload size or SHA-384 mismatch.");
                 }
-                return image::normalize_media_image(name, fmt, assembled);
+                auto normalized = image::normalize_media_image(name, fmt, assembler.bytes());
+                assembler.reset();
+                return normalized;
             }();
             Uuid asset_id = crypto::make_uuid_v4();
             write_private_media_bytes(runtime, asset_id, norm.bytes);
