@@ -20,7 +20,7 @@ python3 tools/test.py web --skip-playwright
 
 What this verifies:
 - Strict TypeScript + Vue SFC checking via `vue-tsc --noEmit` (`typescript@6.0.2`).
-- Fail-closed presence of all 7 bundled `@ozwasyd/fsusui@2.0.1` native Wasm assets inside `vite.config.ts`.
+- Fail-closed presence of all 7 bundled `@ozwasyd/fsusui@2.0.2` native Wasm assets inside `vite.config.ts`.
 - The AEDS contract tests exercise frame boundaries, every header split, unaligned and incremental CRC updates, the 4 MiB payload limit, early stream cancellation, trailing and truncated data, and invalid UTF-8 inside V3 frames.
 - The PoW scheduler tests (`tests/web/pow.spec.ts`) verify the shared per-page active-worker budget across SHA-256 and SHA-384, separate idle retention, strict FIFO queueing and queue-overflow backpressure, single monotonic deadlines covering Wasm loading/queueing/execution without cancelling shared compilation, permit release and unhealthy worker discard across every failure path, granted-concurrency nonce partitioning, and real browser scoped PoW proof submission against `fsusblog-server`.
 - Production Rollup bundle output into `web/dist/` with manual chunks (`authoring-model`, `diagram-primitives`) and zero private `@fsusui/*` leaks.
