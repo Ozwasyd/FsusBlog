@@ -76,7 +76,7 @@ http::Response defer_article_response(ColdArticleCache::WaitRegistration wait,
                                       const std::shared_ptr<const PublicSnapshot>& snapshot,
                                       Publications& pubs, MakeResponse make) {
     http::Response pending;
-    pending.deferred_registration = std::make_shared<http::Response::DeferredRegistration>(
+    pending.ensure_cold().deferred_registration = std::make_shared<http::Response::DeferredRegistration>(
         [wait = std::move(wait), weak = std::weak_ptr(snapshot), &pubs, make](http::Response::DeferredReply reply) {
             wait([reply = std::move(reply), weak, &pubs, make](ColdArticleCache::Artifact artifact, std::exception_ptr error) {
                 http::Response out;
@@ -115,28 +115,38 @@ using SearchCursor = crypto::SignedCursor<16, std::int64_t, std::int32_t, std::a
     std::string_view query,
     std::string_view sort_mode,
     std::int32_t offset) {
-    auto qhash = crypto::Sha384::hash(std::format("{}|{}", sort_mode, query));
+    crypto::Sha384 sha;
+    sha.update(as_bytes(sort_mode));
+    const std::uint8_t sep = static_cast<std::uint8_t>('|');
+    sha.update(std::span<const std::uint8_t>(&sep, 1));
+    sha.update(as_bytes(query));
+    auto qhash = sha.finalize();
     return SearchCursor::encode(key, generation, offset, qhash);
 }
 
-[[nodiscard]] std::int32_t verify_search_cursor(
+enum class SearchCursorError : std::uint8_t { Ok, Invalid, Mismatch, Conflict, BadOffset };
+
+[[nodiscard]] SearchCursorError try_verify_search_cursor(
     const std::array<std::uint8_t, 48>& key,
     std::string_view token,
     std::int64_t expected_gen,
     std::string_view query,
-    std::string_view sort_mode) {
+    std::string_view sort_mode,
+    std::int32_t& out_offset) noexcept {
     auto fields = SearchCursor::decode(key, token);
-    if (!fields) throw BusinessError(Rejection::Invalid, "Invalid search cursor.");
+    if (!fields) return SearchCursorError::Invalid;
     auto [gen, offset, qhash] = *fields;
-    auto expected_hash = crypto::Sha384::hash(std::format("{}|{}", sort_mode, query));
-    if (!crypto::fixed_time_equals(qhash, expected_hash)) {
-        throw BusinessError(Rejection::Invalid, "Search cursor does not match query.");
-    }
-    if (gen != expected_gen) {
-        throw BusinessError(Rejection::Conflict, "The public search index changed. Reload from the first page.");
-    }
-    if (offset < 0) throw BusinessError(Rejection::Invalid, "Invalid search cursor offset.");
-    return offset;
+    crypto::Sha384 sha;
+    sha.update(as_bytes(sort_mode));
+    const std::uint8_t sep = static_cast<std::uint8_t>('|');
+    sha.update(std::span<const std::uint8_t>(&sep, 1));
+    sha.update(as_bytes(query));
+    auto expected_hash = sha.finalize();
+    if (!crypto::fixed_time_equals(qhash, expected_hash)) return SearchCursorError::Mismatch;
+    if (gen != expected_gen) return SearchCursorError::Conflict;
+    if (offset < 0) return SearchCursorError::BadOffset;
+    out_offset = offset;
+    return SearchCursorError::Ok;
 }
 
 [[nodiscard]] http::Response make_fast_aeds_error(
@@ -525,10 +535,9 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
     using http::RouteMetadata;
     static constexpr std::array<Method, 2> kReadMethods = {Method::Get, Method::Head};
     // Pure in-memory zero-DB PublicSnapshot routes run inline on the kqueue/epoll reactor (zero thread-hop)!
-    static constexpr RouteMetadata kFastQuery{RatePolicy::Query, false, false, true, false, false};
     static constexpr RouteMetadata kFastQueryNoexcept{RatePolicy::Query, false, false, true, false, true};
     static constexpr RouteMetadata kFastOpenNoexcept{RatePolicy::None, false, false, true, false, true};
-    static constexpr RouteMetadata kFastMedia{RatePolicy::PublicMedia, false, false, true, false, false};
+    static constexpr RouteMetadata kFastMediaNoexcept{RatePolicy::PublicMedia, false, false, true, false, true};
     runtime.publications.map_sfc_startup_assets(router);
 
     // 1. Public Article Lists & Detail (Tiered Prewarm + Cold LRU + SingleFlight, zero-throw reactor fast path)
@@ -712,11 +721,14 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
         }
         const std::size_t idx = idx_it->second;
         const auto& target = snap->articles[idx];
-        const auto pub_q = req.query_bounded("publication", 19);
-        if (pub_q) {
+        std::string_view pub_sv;
+        const auto pub_res = try_query_bounded_fast(req, "publication", 19, pub_sv);
+        if (auto err = query_result_to_error(req, pub_res)) return std::move(*err);
+        const bool has_pub = (pub_res == FastQueryResult::Ok);
+        if (has_pub) {
             char pub_buf[24];
             auto [ep, ec] = std::to_chars(pub_buf, pub_buf + sizeof(pub_buf), target.published_generation);
-            if (*pub_q != std::string_view(pub_buf, static_cast<std::size_t>(ep - pub_buf))) {
+            if (pub_sv != std::string_view(pub_buf, static_cast<std::size_t>(ep - pub_buf))) {
                 return http::Response::aeds_error(
                     409, "The article changed. Reload its latest publication.", "article_publication_changed", req.trace_id);
             }
@@ -736,9 +748,12 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
             return contracts::encode_related_reading_frame(snap->generation, previous, next, related);
         };
 
-        if (const auto neighbors = req.query_bounded("neighbors", 1)) {
-            if (*neighbors != "1") throw BadHttpRequestError("Invalid neighbors selector.");
-            if (!pub_q) throw BadHttpRequestError("Neighbors require a publication coordinate.");
+        std::string_view neigh_sv;
+        const auto neigh_res = try_query_bounded_fast(req, "neighbors", 1, neigh_sv);
+        if (auto err = query_result_to_error(req, neigh_res)) return std::move(*err);
+        if (neigh_res == FastQueryResult::Ok) {
+            if (neigh_sv != "1") return make_fast_aeds_error(req, 400, "Invalid neighbors selector.");
+            if (!has_pub) return make_fast_aeds_error(req, 400, "Neighbors require a publication coordinate.");
             auto resp = http::Response::aeds_owned(encode_reading({}, false));
             if (!runtime.publications.is_current_raw(snap)) [[unlikely]] return make_unavailable_error(req);
             resp.set_header(wire::headers::SearchIndexGeneration, snap->generation_header);
@@ -819,7 +834,7 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
         }
         resp.set_header(wire::headers::SearchIndexGeneration, snap->generation_header);
         return resp;
-    }, kFastQuery);
+    }, kFastQueryNoexcept);
 
     // 3. Taxonomy & Filtered Article Lists (O(1) lookup + Zero-Copy Gzip, zero-throw reactor fast path)
     router.add(Method::Get, wire::routes::CategoryList, [&runtime](const http::Request& req) {
@@ -967,82 +982,103 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
 
     // 5. Public Search (Block-Max WAND + Bounded LRU/SingleFlight + Lazy Snippets + FSPT Delta + Spooled Wide)
     router.add(Method::Get, wire::routes::PublicSearch, [&runtime](const http::Request& req) {
-        auto q_raw = req.query_bounded("q", 256);
-        if (!q_raw) return http::Response::aeds_error(400, "A search term is required.", {}, req.trace_id);
-        std::string_view keyword = *q_raw;
+        std::string_view q_sv;
+        const auto qr = try_query_bounded_fast(req, "q", 256, q_sv);
+        if (auto err = query_result_to_error(req, qr)) return std::move(*err);
+        if (qr != FastQueryResult::Ok) return http::Response::aeds_error(400, "A search term is required.", {}, req.trace_id);
+        std::string_view keyword = q_sv;
         while (!keyword.empty() && (keyword.front() == ' ' || keyword.front() == '\t')) keyword.remove_prefix(1);
         while (!keyword.empty() && (keyword.back() == ' ' || keyword.back() == '\t')) keyword.remove_suffix(1);
         if (keyword.empty() || !is_valid_utf8(keyword) || utf8_codepoints(keyword) > wire::limits::SearchQueryChars) {
             return http::Response::aeds_error(400, "A search term is required.", {}, req.trace_id);
         }
 
-        auto sort_q = req.query_bounded("sort", 20);
-        std::string_view sort_mode = sort_q.value_or("relevance");
+        std::string_view sort_sv;
+        const auto sort_r = try_query_bounded_fast(req, "sort", 20, sort_sv);
+        if (auto err = query_result_to_error(req, sort_r)) return std::move(*err);
+        std::string_view sort_mode = (sort_r == FastQueryResult::Ok) ? sort_sv : std::string_view("relevance");
         if (sort_mode != "relevance" && sort_mode != "latest") {
             return http::Response::aeds_error(400, "Invalid search sort mode.", {}, req.trace_id);
         }
 
-        auto page_q = req.query_bounded("page", 10);
-        auto size_q = req.query_bounded("size", 10);
-        const bool paginated = page_q.has_value() || size_q.has_value();
+        std::string_view page_sv, size_sv;
+        const auto pr = try_query_bounded_fast(req, "page", 10, page_sv);
+        if (auto err = query_result_to_error(req, pr)) return std::move(*err);
+        const auto sr_q = try_query_bounded_fast(req, "size", 10, size_sv);
+        if (auto err = query_result_to_error(req, sr_q)) return std::move(*err);
+        const bool paginated = (pr == FastQueryResult::Ok) || (sr_q == FastQueryResult::Ok);
         int page = 1;
         int size = paginated ? 10 : 200;
-        if (page_q) {
-            auto p = parse_int<std::int32_t>(*page_q, true);
+        if (pr == FastQueryResult::Ok) {
+            auto p = parse_int<std::int32_t>(page_sv, true);
             if (!p || *p < 1 || *p > 10000) return http::Response::aeds_error(400, "Invalid search page.", {}, req.trace_id);
             page = *p;
         }
-        if (size_q) {
-            auto s = parse_int<std::int32_t>(*size_q, true);
+        if (sr_q == FastQueryResult::Ok) {
+            auto s = parse_int<std::int32_t>(size_sv, true);
             if (!s || *s < 1 || *s > 100) return http::Response::aeds_error(400, "Invalid search page size.", {}, req.trace_id);
             size = *s;
         }
 
-        auto snap = require_snapshot(runtime.publications);
+        auto guard = runtime.publications.current_guard();
+        if (!guard) [[unlikely]] return make_unavailable_error(req);
+        const PublicSnapshot* snap = guard.get();
         const std::size_t offset = paginated ? static_cast<std::size_t>(page - 1) * static_cast<std::size_t>(size) : 0;
         const bool sort_latest = (sort_mode == "latest");
 
         auto sr = snap->search_engine.search_page(keyword, std::nullopt, std::nullopt, sort_latest, offset, static_cast<std::size_t>(size));
         auto frame = snap->search_engine.encode_legacy_fas4_frame(snap->generation, sr.page_hits, snap->articles);
-        runtime.publications.require_same(snap);
+        if (!runtime.publications.is_current_raw(snap)) [[unlikely]] return make_unavailable_error(req);
+        char tot_buf[24];
+        auto [tep, tec] = std::to_chars(tot_buf, tot_buf + sizeof(tot_buf), sr.total_matches);
         auto resp = http::Response::aeds_owned(std::move(frame));
         resp.allow_dynamic_gzip = true;
         resp.set_no_store();
         resp.set_header(wire::headers::SearchIndexGeneration, snap->generation_header);
-        resp.set_header(wire::headers::SearchTotal, std::to_string(sr.total_matches));
+        resp.set_header(wire::headers::SearchTotal, std::string_view(tot_buf, static_cast<std::size_t>(tep - tot_buf)));
         return resp;
     }, {RatePolicy::Query});
 
     router.add(Method::Get, wire::routes::PublicSearchV2, [&runtime](const http::Request& req) {
-        auto q_raw = req.query_bounded("q", 512);
-        if (!q_raw) {
-            throw BusinessError(Rejection::Invalid, "Search query is required.");
+        std::string_view q_sv;
+        const auto qr = try_query_bounded_fast(req, "q", 512, q_sv);
+        if (auto err = query_result_to_error(req, qr)) return std::move(*err);
+        if (qr != FastQueryResult::Ok) {
+            return make_fast_aeds_error(req, 400, "Search query is required.");
         }
-        std::string_view keyword = *q_raw;
+        std::string_view keyword = q_sv;
         while (!keyword.empty() && (keyword.front() == ' ' || keyword.front() == '\t')) keyword.remove_prefix(1);
         while (!keyword.empty() && (keyword.back() == ' ' || keyword.back() == '\t')) keyword.remove_suffix(1);
         if (keyword.empty() || !is_valid_utf8(keyword) || utf8_codepoints(keyword) > wire::limits::SearchQueryChars) {
-            throw BusinessError(Rejection::Invalid, "Search query is empty or exceeds the maximum length.");
+            return make_fast_aeds_error(req, 400, "Search query is empty or exceeds the maximum length.");
         }
 
-        auto sort_q = req.query_bounded("sort", 20);
-        std::string_view sort_mode = (!sort_q || sort_q->empty()) ? "relevance" : *sort_q;
+        std::string_view sort_sv;
+        const auto sort_r = try_query_bounded_fast(req, "sort", 20, sort_sv);
+        if (auto err = query_result_to_error(req, sort_r)) return std::move(*err);
+        std::string_view sort_mode = (sort_r != FastQueryResult::Ok || sort_sv.empty()) ? std::string_view("relevance") : sort_sv;
         if (sort_mode != "relevance" && sort_mode != "latest") {
-            throw BusinessError(Rejection::Invalid, "Invalid search sort mode.");
+            return make_fast_aeds_error(req, 400, "Invalid search sort mode.");
         }
 
         int size = 10;
-        if (auto sz_q = req.query_bounded("size", 10)) {
-            auto s = parse_int<std::int32_t>(*sz_q, true);
+        std::string_view sz_sv;
+        const auto sz_r = try_query_bounded_fast(req, "size", 10, sz_sv);
+        if (auto err = query_result_to_error(req, sz_r)) return std::move(*err);
+        if (sz_r == FastQueryResult::Ok) {
+            auto s = parse_int<std::int32_t>(sz_sv, true);
             if (!s || *s < 1 || *s > static_cast<std::int32_t>(wire::limits::PublicSearchMaxPageSize)) {
-                throw BusinessError(Rejection::Invalid, "Invalid search page size.");
+                return make_fast_aeds_error(req, 400, "Invalid search page size.");
             }
             size = *s;
         }
 
-        if (auto prof_q = req.query_bounded("profile", 32)) {
-            if (*prof_q != "3" && *prof_q != "bm25f-concept-v3") {
-                throw BusinessError(Rejection::Invalid, "Unsupported public search profile.");
+        std::string_view prof_sv;
+        const auto prof_r = try_query_bounded_fast(req, "profile", 32, prof_sv);
+        if (auto err = query_result_to_error(req, prof_r)) return std::move(*err);
+        if (prof_r == FastQueryResult::Ok) {
+            if (prof_sv != "3" && prof_sv != "bm25f-concept-v3") {
+                return make_fast_aeds_error(req, 400, "Unsupported public search profile.");
             }
         }
 
@@ -1050,9 +1086,25 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
         if (!guard) [[unlikely]] return make_unavailable_error(req);
         const PublicSnapshot* snap = guard.get();
         std::size_t offset = 0;
-        if (auto cur = req.read_search_cursor()) {
-            offset = static_cast<std::size_t>(
-                verify_search_cursor(runtime.cursor_key, *cur, snap->generation, keyword, sort_mode));
+        std::string_view cur_sv;
+        const auto cur_r = try_query_bounded_fast(req, "cursor", wire::limits::PublicSearchCursorMaxBytes, cur_sv);
+        if (auto err = query_result_to_error(req, cur_r)) return std::move(*err);
+        if (cur_r == FastQueryResult::Ok && !cur_sv.empty()) {
+            if (!is_base64url_sv(cur_sv)) {
+                return make_fast_aeds_error(req, 400, "Invalid search cursor.", "search_cursor_invalid");
+            }
+            std::int32_t parsed_off = 0;
+            const auto cerr = try_verify_search_cursor(runtime.cursor_key, cur_sv, snap->generation, keyword, sort_mode, parsed_off);
+            if (cerr != SearchCursorError::Ok) {
+                switch (cerr) {
+                    case SearchCursorError::Invalid: return make_fast_aeds_error(req, 400, "Invalid search cursor.");
+                    case SearchCursorError::Mismatch: return make_fast_aeds_error(req, 400, "Search cursor does not match query.");
+                    case SearchCursorError::Conflict: return make_fast_aeds_error(req, 409, "The public search index changed. Reload from the first page.");
+                    case SearchCursorError::BadOffset: return make_fast_aeds_error(req, 400, "Invalid search cursor offset.");
+                    default: break;
+                }
+            }
+            offset = static_cast<std::size_t>(parsed_off);
         }
 
         const bool sort_latest = (sort_mode == "latest");
@@ -1121,7 +1173,7 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
         resp.set_no_store();
         resp.set_header(wire::headers::SearchIndexGeneration, snap->generation_header);
         return resp;
-    }, {RatePolicy::Query, false, false, true});
+    }, kFastQueryNoexcept);
 
     router.add(Method::Get, wire::routes::PublicIndex, [&runtime](const http::Request& req) {
         auto guard = runtime.publications.current_guard();
@@ -1290,35 +1342,39 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
 
     if (runtime.capabilities.wide_search_corpus) {
         router.add_methods(kReadMethods, wire::routes::PublicSearchWideManifest, [&runtime](const http::Request& req) {
-            runtime.lease.require_current();
+            if (!runtime.lease.is_current()) [[unlikely]] return make_unavailable_error(req);
             auto guard = runtime.publications.current_guard();
             if (!guard) [[unlikely]] return make_unavailable_error(req);
             const PublicSnapshot* snap = guard.get();
             auto manifest_bytes = snap->search_engine.wide_manifest_frame();
-            if (manifest_bytes.empty()) throw PublicUnavailableError();
+            if (manifest_bytes.empty()) return make_unavailable_error(req);
 
             const bool is_head = (req.method == Method::Head);
             if (is_head) {
-                auto gen_q = req.query_bounded("generation", 19);
-                auto dig_q = req.query_bounded("digest", 64);
-                if (!gen_q || !dig_q) {
-                    throw BusinessError(Rejection::Invalid, "Provide the exact wide search corpus coordinates.");
+                std::string_view gen_sv, dig_sv;
+                const auto gr = try_query_bounded_fast(req, "generation", 19, gen_sv);
+                if (auto err = query_result_to_error(req, gr)) return std::move(*err);
+                const auto dr = try_query_bounded_fast(req, "digest", 64, dig_sv);
+                if (auto err = query_result_to_error(req, dr)) return std::move(*err);
+                if (gr != FastQueryResult::Ok || dr != FastQueryResult::Ok) {
+                    return make_fast_aeds_error(req, 400, "Provide the exact wide search corpus coordinates.");
                 }
-                auto parsed_gen = parse_int<std::int64_t>(*gen_q, true);
+                auto parsed_gen = parse_int<std::int64_t>(gen_sv, true);
                 if (!parsed_gen) {
-                    throw BusinessError(Rejection::Invalid, "Use a canonical public search generation.");
+                    return make_fast_aeds_error(req, 400, "Use a canonical public search generation.");
                 }
-                if (!is_lower_hex(*dig_q, 64)) {
-                    throw BusinessError(Rejection::Invalid, "Use the bound wide search manifest digest.");
+                if (!is_lower_hex(dig_sv, 64)) {
+                    return make_fast_aeds_error(req, 400, "Use the bound wide search manifest digest.");
                 }
-                if (*parsed_gen != snap->generation || *dig_q != snap->search_engine.wide_manifest_digest()) {
-                    throw BusinessError(Rejection::Conflict, "The wide search corpus changed.");
+                if (*parsed_gen != snap->generation || dig_sv != snap->search_engine.wide_manifest_digest()) {
+                    return make_fast_aeds_error(req, 409, "The wide search corpus changed.");
                 }
             }
 
             const std::size_t wide_pages = snap->search_engine.wide_shard_page_count();
-            runtime.lease.require_current();
-            if (!runtime.publications.is_current_raw(snap)) [[unlikely]] return make_unavailable_error(req);
+            if (!runtime.lease.is_current() || !runtime.publications.is_current_raw(snap)) [[unlikely]] {
+                return make_unavailable_error(req);
+            }
 
             char pages_buf[24];
             auto [pep, pec] = std::to_chars(pages_buf, pages_buf + sizeof(pages_buf), wide_pages);
@@ -1332,39 +1388,42 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
             resp.set_header(wire::headers::SearchCorpusDigest, snap->search_engine.wide_manifest_digest());
             resp.set_header(wire::headers::SearchIndexPages, pages_sv);
             return resp;
-        }, kFastQuery);
+        }, kFastQueryNoexcept);
 
         router.add(Method::Get, wire::routes::PublicSearchWidePage, [&runtime](const http::Request& req) {
             auto page_sv = req.route_param("page");
             auto page_num = page_sv ? parse_int<std::int32_t>(*page_sv, true) : std::nullopt;
             if (!page_num || *page_num < 1) {
-                throw BusinessError(Rejection::Invalid, "Use a canonical wide search page number.");
+                return make_fast_aeds_error(req, 400, "Use a canonical wide search page number.");
             }
-            runtime.lease.require_current();
+            if (!runtime.lease.is_current()) [[unlikely]] return make_unavailable_error(req);
             auto guard = runtime.publications.current_guard();
             if (!guard) [[unlikely]] return make_unavailable_error(req);
             const PublicSnapshot* snap = guard.get();
 
-            auto gen_q = req.query_bounded("generation", 19);
-            auto dig_q = req.query_bounded("digest", 64);
-            if (!gen_q || !dig_q) {
-                throw BusinessError(Rejection::Invalid, "Provide the exact wide search corpus coordinates.");
+            std::string_view gen_sv, dig_sv;
+            const auto gr = try_query_bounded_fast(req, "generation", 19, gen_sv);
+            if (auto err = query_result_to_error(req, gr)) return std::move(*err);
+            const auto dr = try_query_bounded_fast(req, "digest", 64, dig_sv);
+            if (auto err = query_result_to_error(req, dr)) return std::move(*err);
+            if (gr != FastQueryResult::Ok || dr != FastQueryResult::Ok) {
+                return make_fast_aeds_error(req, 400, "Provide the exact wide search corpus coordinates.");
             }
-            auto parsed_gen = parse_int<std::int64_t>(*gen_q, true);
+            auto parsed_gen = parse_int<std::int64_t>(gen_sv, true);
             if (!parsed_gen) {
-                throw BusinessError(Rejection::Invalid, "Use a canonical public search generation.");
+                return make_fast_aeds_error(req, 400, "Use a canonical public search generation.");
             }
-            if (!is_lower_hex(*dig_q, 64)) {
-                throw BusinessError(Rejection::Invalid, "Use the bound wide search manifest digest.");
+            if (!is_lower_hex(dig_sv, 64)) {
+                return make_fast_aeds_error(req, 400, "Use the bound wide search manifest digest.");
             }
-            if (*parsed_gen != snap->generation || *dig_q != snap->search_engine.wide_manifest_digest()) {
-                throw BusinessError(Rejection::Conflict, "The wide search corpus changed.");
+            if (*parsed_gen != snap->generation || dig_sv != snap->search_engine.wide_manifest_digest()) {
+                return make_fast_aeds_error(req, 409, "The wide search corpus changed.");
             }
 
             const std::size_t wide_pages = snap->search_engine.wide_shard_page_count();
             const std::size_t idx = static_cast<std::size_t>(*page_num - 1);
             if (idx >= wide_pages) {
-                throw BusinessError(Rejection::NotFound, "Wide search corpus page not found.");
+                return make_fast_aeds_error(req, 404, "Wide search corpus page not found.");
             }
             const std::string_view sha_sv = snap->search_engine.wide_shard_page_sha256(idx);
             char etag_buf[80];
@@ -1380,8 +1439,9 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
                 etag = etag_heap;
             }
 
-            runtime.lease.require_current();
-            if (!runtime.publications.is_current_raw(snap)) [[unlikely]] return make_unavailable_error(req);
+            if (!runtime.lease.is_current() || !runtime.publications.is_current_raw(snap)) [[unlikely]] {
+                return make_unavailable_error(req);
+            }
 
             char pages_buf[24];
             auto [pep, pec] = std::to_chars(pages_buf, pages_buf + sizeof(pages_buf), wide_pages);
@@ -1409,10 +1469,13 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
                 return resp;
             }
 
-            // Disk-spooled wide shard (> 32 MiB): read locklessly via positional pread from unlinked temp file!
+            // Disk-spooled wide shard (> 32 MiB): never execute blocking pread on reactor thread!
+            if (req.on_reactor_thread) {
+                return http::Response::defer_to_work_pool();
+            }
             auto bytes = snap->search_engine.read_wide_shard_page_bytes(idx);
             if (!bytes) {
-                throw BusinessError(Rejection::NotFound, "Wide search corpus page not found.");
+                return make_fast_aeds_error(req, 404, "Wide search corpus page not found.");
             }
             auto resp = http::Response::aeds_owned(std::move(*bytes));
             resp.allow_dynamic_gzip = true;
@@ -1422,7 +1485,7 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
             resp.set_header(wire::headers::SearchIndexPages, pages_sv);
             resp.set_header("ETag", etag);
             return resp;
-        }, {RatePolicy::Query});
+        }, kFastQueryNoexcept);
     }
 
     // 6. Feeds, Sitemap, Robots, Manifest, Integrity Keys & Shell Pages (Zero-Copy Precompressed Gzip, zero-throw reactor fast path!)
@@ -1901,19 +1964,20 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
         resp.set_header("Incremental", "?1");
         if (req.method != Method::Head) {
             auto snap_owner = guard.to_shared();
-            resp.sendfile_offset = 0;
-            resp.sendfile_length = expected_len;
+            auto& cold = resp.ensure_cold();
+            cold.sendfile_offset = 0;
+            cold.sendfile_length = expected_len;
             // Progressive burst (1 MiB) + paced 8 MiB/s streaming + lock-free inter-chunk revocation check
-            resp.sendfile_burst_bytes = 1024 * 1024;
-            resp.sendfile_pace_bytes_per_sec = 8 * 1024 * 1024;
-            resp.sendfile_still_valid = [&runtime, address = reinterpret_cast<std::uintptr_t>(snap),
+            cold.sendfile_burst_bytes = 1024 * 1024;
+            cold.sendfile_pace_bytes_per_sec = 8 * 1024 * 1024;
+            cold.sendfile_still_valid = [&runtime, address = reinterpret_cast<std::uintptr_t>(snap),
                                          owner = std::weak_ptr(snap_owner)]() noexcept {
                 return runtime.lease.is_current() && runtime.publications.is_current_media_owner(address, owner);
             };
-            resp.sendfile_fd = std::move(*f);
+            cold.sendfile_fd = std::move(*f);
         }
         return resp;
-    }, kFastMedia);
+    }, kFastMediaNoexcept);
 
     router.add(Method::Get, wire::routes::PrivateMediaList, [&runtime](const http::Request& req) {
         auto before_q = req.query_bounded("before", 24);
@@ -1978,7 +2042,7 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
         auto available = runtime.pool.try_acquire_available(cls);
         auto ready = available ? std::make_shared<pg::PgPool::Lease>(std::move(*available)) : nullptr;
         http::Response pending;
-        pending.deferred_work = std::make_shared<http::Response::DeferredWorkRegistration>(
+        pending.ensure_cold().deferred_work = std::make_shared<http::Response::DeferredWorkRegistration>(
             [&pool = runtime.pool, start, ready](const http::Request& current, std::stop_token cancel,
                                                http::Response::DeferredResume resume, http::Response::DeferredPost post) {
                 if (ready) {
@@ -2151,9 +2215,10 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
             resp.set_header("Pragma", "no-cache");
             resp.set_header("Referrer-Policy", "no-referrer");
             if (req.method != Method::Head) {
-                resp.sendfile_fd = std::move(*f);
-                resp.sendfile_offset = 0;
-                resp.sendfile_length = len;
+                auto& cold = resp.ensure_cold();
+                cold.sendfile_fd = std::move(*f);
+                cold.sendfile_offset = 0;
+                cold.sendfile_length = len;
             }
             return resp;
         } catch (...) {
@@ -2335,7 +2400,10 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
         if (client.is_bot) {
             return resp;
         }
-        const std::size_t region_idx = runtime.traffic_regions ? runtime.traffic_regions->lookup(req.remote_ip) : 0u;
+        const std::size_t region_idx = runtime.traffic_regions
+            ? (req.has_remote_ipv4 ? runtime.traffic_regions->lookup_v4(req.remote_ipv4)
+                                   : runtime.traffic_regions->lookup(req.remote_ip))
+            : 0u;
         TrafficObservation obs{};
         obs.region_idx = region_idx;
         obs.path = *norm_path;

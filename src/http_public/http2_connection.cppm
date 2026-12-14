@@ -201,6 +201,7 @@ private:
     bool is_tls_ = false;
     bool inline_single_frame_data_ = false;
     std::string alt_svc_header_;
+    hpack::PreencodedHeader alt_svc_wire_;
 
     // Opportunistic PING-based BDP estimator state
     bool ping_probe_in_flight_ = false;

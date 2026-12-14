@@ -386,7 +386,9 @@ auto evaluate_waf_path(const http::Request& req, std::string_view path)
 
     const bool has_ip_lists = (s->allow_cidrs.interval_count() > 0 || s->block_cidrs.interval_count() > 0 ||
                                s->challenge_cidrs.interval_count() > 0 || s->verified_crawlers.interval_count() > 0);
-    std::optional<std::uint32_t> ip4 = has_ip_lists ? IpCidrTable::parse_ipv4(req.remote_ip) : std::nullopt;
+    std::optional<std::uint32_t> ip4 = has_ip_lists
+        ? (req.has_remote_ipv4 ? std::optional<std::uint32_t>(req.remote_ipv4) : IpCidrTable::parse_ipv4(req.remote_ip))
+        : std::nullopt;
     if (ip4 && s->allow_cidrs.contains_v4(*ip4)) return {};
 
     auto make_action_resp = [&](std::string_view action, std::string_view rule_id) -> Result {
@@ -424,7 +426,7 @@ auto evaluate_waf_path(const http::Request& req, std::string_view path)
     // 2. Zero-alloc Verified Search-Engine Crawler Anti-Spoofing Check (single-pass UA scan)
     if (s->block_spoofed_crawlers && !ua.empty()) {
         if (ua_claims_search_crawler(ua)) [[unlikely]] {
-            if (!ip4) ip4 = IpCidrTable::parse_ipv4(req.remote_ip);
+            if (!ip4) ip4 = req.has_remote_ipv4 ? std::optional<std::uint32_t>(req.remote_ipv4) : IpCidrTable::parse_ipv4(req.remote_ip);
             if (ip4 && s->verified_crawlers.contains_v4(*ip4)) return {}; // verified crawler
             if (!req.peer_is_loopback || s->verified_crawlers.interval_count() > 0) {
                 if constexpr (EmitResponse) eng.crawler_spoofs_blocked.add();

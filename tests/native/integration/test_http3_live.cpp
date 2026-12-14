@@ -86,11 +86,12 @@ void test_http3_integrated_pipeline() {
         http::Response r;
         r.status = 200;
         r.set_content_type("application/octet-stream");
-        r.sendfile_fd = std::move(fd);
-        r.sendfile_offset = 0;
-        r.sendfile_length = asset_bytes.size();
-        r.sendfile_burst_bytes = 32 * 1024;
-        r.sendfile_pace_bytes_per_sec = 4 * 1024 * 1024;
+        auto& cold = r.ensure_cold();
+        cold.sendfile_fd = std::move(fd);
+        cold.sendfile_offset = 0;
+        cold.sendfile_length = asset_bytes.size();
+        cold.sendfile_burst_bytes = 32 * 1024;
+        cold.sendfile_pace_bytes_per_sec = 4 * 1024 * 1024;
         return r;
     });
 
@@ -386,11 +387,12 @@ void test_http3_curl_interop() {
         http::Response r;
         r.status = 200;
         r.set_content_type("application/octet-stream");
-        r.sendfile_fd = std::move(fd);
-        r.sendfile_offset = 0;
-        r.sendfile_length = asset_bytes.size();
-        r.sendfile_burst_bytes = 32 * 1024;
-        r.sendfile_pace_bytes_per_sec = 4 * 1024 * 1024;
+        auto& cold = r.ensure_cold();
+        cold.sendfile_fd = std::move(fd);
+        cold.sendfile_offset = 0;
+        cold.sendfile_length = asset_bytes.size();
+        cold.sendfile_burst_bytes = 32 * 1024;
+        cold.sendfile_pace_bytes_per_sec = 4 * 1024 * 1024;
         return r;
     });
 
@@ -570,9 +572,10 @@ void test_tcp_tls13_h2_h1_curl_interop() {
         http::Response r;
         r.status = 200;
         r.set_content_type("application/octet-stream");
-        r.sendfile_fd = std::move(fd);
-        r.sendfile_offset = 0;
-        r.sendfile_length = asset_bytes.size();
+        auto& cold = r.ensure_cold();
+        cold.sendfile_fd = std::move(fd);
+        cold.sendfile_offset = 0;
+        cold.sendfile_length = asset_bytes.size();
         return r;
     });
 

@@ -271,7 +271,9 @@ struct IoSpan {
 struct AcceptedClient {
     int fd = -1;
     std::string remote_ip;
+    std::uint32_t remote_ipv4 = 0;
     std::uint16_t remote_port = 0;
+    bool has_ipv4 = false;
     bool is_loopback = false;
 };
 
@@ -368,6 +370,23 @@ struct UdpEndpoint {
 
     [[nodiscard]] bool operator==(const UdpEndpoint&) const noexcept = default;
     [[nodiscard]] std::string to_ip_string() const;
+    [[nodiscard]] std::optional<std::uint32_t> ipv4_host_order() const noexcept {
+        if (!is_ipv6) {
+            return (static_cast<std::uint32_t>(addr_bytes[0]) << 24) |
+                   (static_cast<std::uint32_t>(addr_bytes[1]) << 16) |
+                   (static_cast<std::uint32_t>(addr_bytes[2]) << 8) |
+                   static_cast<std::uint32_t>(addr_bytes[3]);
+        }
+        // Check IPv4-mapped IPv6 (::ffff:a.b.c.d)
+        for (std::size_t i = 0; i < 10; ++i) {
+            if (addr_bytes[i] != 0) return std::nullopt;
+        }
+        if (addr_bytes[10] != 0xFFu || addr_bytes[11] != 0xFFu) return std::nullopt;
+        return (static_cast<std::uint32_t>(addr_bytes[12]) << 24) |
+               (static_cast<std::uint32_t>(addr_bytes[13]) << 16) |
+               (static_cast<std::uint32_t>(addr_bytes[14]) << 8) |
+               static_cast<std::uint32_t>(addr_bytes[15]);
+    }
 };
 
 struct UdpPacketMeta {

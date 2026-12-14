@@ -250,11 +250,10 @@ private:
         std::exception_ptr err;
         std::vector<Waiter> waiters;
     };
-    struct ReadEntry {
-        std::uint64_t key = 0;
-        std::shared_ptr<const PublishedArticleArtifact> art;
+    struct ShardIndex {
+        std::vector<std::uint64_t> keys;
+        std::vector<std::shared_ptr<const PublishedArticleArtifact>> arts;
     };
-    using ShardIndex = std::vector<ReadEntry>;
     struct alignas(kCacheLine) Shard {
         WaitFreeStripedRcu<ShardIndex, 8, 8> read_index;
         FastParkingMutex mu;
@@ -391,7 +390,7 @@ private:
     }
 
     std::array<std::atomic<std::size_t>, kNumSlots> observed_{};
-    WaitFreeStripedRcu<Table, 16, 16> table_rcu_{};
+    WaitFreeStripedRcu<Table, 16, 8> table_rcu_{};
     std::mutex writer_mu_{};
     std::shared_ptr<const Table> canonical_table_{};
 };
@@ -973,6 +972,7 @@ public:
     bool load_from_file(std::string_view path, SiteTrafficAggregator& agg);
     bool load_from_stream(std::istream& in, SiteTrafficAggregator& agg);
     [[nodiscard]] std::size_t lookup(std::string_view ip_text) const noexcept;
+    [[nodiscard]] std::size_t lookup_v4(std::uint32_t ip) const noexcept;
     [[nodiscard]] bool empty() const noexcept { return l1_direct_.empty() && intervals_v6_.empty(); }
 
 private:
@@ -991,7 +991,6 @@ private:
         std::uint32_t region_idx = 0;
     };
 
-    [[nodiscard]] std::size_t lookup_v4(std::uint32_t ip) const noexcept;
     [[nodiscard]] std::size_t lookup_v6(IpCidrTable::IpV6Addr ip) const noexcept;
 
     std::vector<IntervalV4> intervals_v4_;

@@ -180,7 +180,7 @@ int main(int argc, char** argv) {
                 return http::Response::aeds_error(404, "Unknown API route.", {}, req.trace_id);
             }
             return http::Response::text("Not found.", 404, "text/plain; charset=utf-8");
-        });
+        }, http::RouteMetadata{http::RatePolicy::None, false, false, true, false, true});
 
         http::RequestPipelineConfig pipe_cfg;
         pipe_cfg.lease_is_current = [&lease]() { return lease.is_current(); };
@@ -232,7 +232,10 @@ int main(int argc, char** argv) {
                     return;
                 }
                 const std::string_view ua = req.header("User-Agent").value_or("");
-                const std::size_t region_idx = rt->traffic_regions ? rt->traffic_regions->lookup(req.remote_ip) : 0u;
+                const std::size_t region_idx = rt->traffic_regions
+                    ? (req.has_remote_ipv4 ? rt->traffic_regions->lookup_v4(req.remote_ipv4)
+                                           : rt->traffic_regions->lookup(req.remote_ip))
+                    : 0u;
 
                 // 1. Feed subscriptions (/feed/rss.xml, /feed/atom.xml, /feed/feed.json, and aliases)
                 if (feed_kind) {

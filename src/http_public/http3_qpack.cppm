@@ -6,6 +6,7 @@ import fsus.http2.hpack;
 export namespace fsus::http3::qpack {
 
 using Header = http2::hpack::Header;
+using PreencodedHeader = http2::hpack::PreencodedHeader;
 
 inline constexpr std::size_t MaxBlockBytes = 32 * 1024;
 inline constexpr std::size_t MaxHeaderListBytes = 32 * 1024;
@@ -43,9 +44,15 @@ public:
     [[nodiscard]] bool append_known_lower(std::string_view lower_name, std::string_view value, bool never_index = false);
     // Direct static-index emitter for fast headers (skips static table name scan; static_idx < 0 emits literal lower name).
     [[nodiscard]] bool append_fast_header(int static_name_idx, std::string_view lower_name, std::string_view value, bool never_index = false);
-    // Zero-scan fast emitters for hot response content-type and content-length headers (static index or pre-baked wire).
+    // Zero-scan fast emitters for hot response headers (static index or pre-baked wire).
     [[nodiscard]] bool append_content_type(std::string_view type);
+    [[nodiscard]] bool append_content_type_known(http2::hpack::KnownContentType kind);
     [[nodiscard]] bool append_content_length(std::size_t size);
+    [[nodiscard]] bool append_trace_id(std::string_view trace_id);
+    [[nodiscard]] bool append_search_index_generation(std::string_view value);
+    [[nodiscard]] bool append_public_article_media(std::string_view value);
+    [[nodiscard]] bool append_preencoded(std::span<const std::uint8_t> wire, std::size_t list_bytes);
+    [[nodiscard]] static PreencodedHeader preencode_known_lower(std::string_view lower_name, std::string_view value);
     // Appends the five invariant FsusBlog security headers from one pre-encoded stateless QPACK block.
     [[nodiscard]] bool append_static_security_headers();
     // Appends the five security headers plus HSTS (always set on TLS 1.3 HTTP/3) in one pre-encoded block.

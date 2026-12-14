@@ -988,13 +988,17 @@ struct HttpServer::Impl : std::enable_shared_from_this<Impl> {
         return resp;
     }
 
-    static bool is_valid_forwarded_ip(std::string_view ip) noexcept {
+    static bool is_valid_forwarded_ip(std::string_view ip, std::optional<std::uint32_t>& out_v4) noexcept {
+        out_v4.reset();
         if (ip.empty() || ip.size() > 45) return false;
         if (ip.find('%') != std::string_view::npos || ip.find('[') != std::string_view::npos ||
             ip.find(',') != std::string_view::npos || ip.find(' ') != std::string_view::npos) {
             return false;
         }
-        if (IpCidrTable::parse_ipv4(ip).has_value()) return true;
+        if (auto v4 = IpCidrTable::parse_ipv4(ip)) {
+            out_v4 = *v4;
+            return true;
+        }
         // Strict IPv6 hex/colon syntax validation (no zone IDs, no brackets)
         bool has_colon = false;
         for (char c : ip) {
@@ -1047,7 +1051,7 @@ struct HttpServer::Impl : std::enable_shared_from_this<Impl> {
 
     // Returns true if dynamic gzip exceeded reactor CPU budget and requires WorkPool offload
     bool maybe_apply_gzip(const Request& req, Response& resp) {
-        if (resp.status != 200 || req.method == Method::Head || resp.sendfile_fd.valid()) return false;
+        if (resp.status != 200 || req.method == Method::Head || resp.has_sendfile()) return false;
         if (!resp.allow_dynamic_gzip && resp.precompressed_gzip_body.empty()) return false;
         if (resp.has_fast_content_encoding()) return false;
         if (!resp.headers.empty()) {
@@ -1137,7 +1141,7 @@ struct HttpServer::Impl : std::enable_shared_from_this<Impl> {
 
         // Cooperative Reactor Offload: return sentinel immediately without finalizing headers or gzip!
         if (resp.worker_lane != WorkerLane::None || resp.is_deferred()) {
-            if (resp.sendfile_fd.valid()) resp.sendfile_fd.close();
+            resp.close_sendfile();
             return resp;
         }
 
@@ -1172,11 +1176,14 @@ struct HttpServer::Impl : std::enable_shared_from_this<Impl> {
         }
         const auto xff = req.match_header("X-Forwarded-For");
         const auto xfp = req.match_header("X-Forwarded-Proto");
-        if (xff.count != 1 || xfp.count != 1 || !is_valid_forwarded_ip(xff.first) ||
+        std::optional<std::uint32_t> parsed_v4;
+        if (xff.count != 1 || xfp.count != 1 || !is_valid_forwarded_ip(xff.first, parsed_v4) ||
             (xfp.first != "https" && xfp.first != "http")) {
             return make_pipeline_error(req, 400, "Invalid forwarding headers.");
         }
         req.remote_ip.assign(xff.first);
+        req.has_remote_ipv4 = parsed_v4.has_value();
+        req.remote_ipv4 = parsed_v4.value_or(0);
         req.scheme.assign(xfp.first);
         req.is_https = xfp.first == "https";
         if (!req.is_https) {
@@ -1395,7 +1402,8 @@ struct HttpServer::Impl : std::enable_shared_from_this<Impl> {
                 try {
                     held = std::make_shared<HeldAdmission<Publish>>(
                         shared_from_this(), resume_gate, std::move(permit), req, cancel, matched.meta, publish);
-                    if (resp.deferred_work) {
+                    auto* cold = resp.cold();
+                    if (cold && cold->deferred_work) {
                         auto post = [held](std::function<void()> work) {
                             auto guard = held->gate->try_enter();
                             if (!guard || held->stopped() || held->claimed.test(std::memory_order_acquire)) return false;
@@ -1421,9 +1429,9 @@ struct HttpServer::Impl : std::enable_shared_from_this<Impl> {
                                     *held->request, 503, "Server execution queue saturated.");
                             });
                         };
-                        (*resp.deferred_work)(*req, cancel, std::move(resume), std::move(post));
-                    } else {
-                        (*resp.deferred_registration)([held](Response out, std::exception_ptr error) {
+                        (*cold->deferred_work)(*req, cancel, std::move(resume), std::move(post));
+                    } else if (cold && cold->deferred_registration) {
+                        (*cold->deferred_registration)([held](Response out, std::exception_ptr error) {
                             auto guard = held->gate->try_enter();
                             if (!guard || !held->claim()) return;
                             held->complete([&] {
@@ -1699,40 +1707,43 @@ struct TlsFileTransfer {
     bool ready = false;
 };
 
-struct ConnState {
+struct alignas(kCacheLine) ConnState {
+    // Hot keep-alive reactor fields packed into the leading cache lines
     int fd = -1;
+    std::uint32_t remote_ipv4 = 0;
     std::uint64_t conn_id = 0;
-    std::size_t active_idx = std::numeric_limits<std::size_t>::max();
-    std::string remote_ip;
-    bool is_loopback = false;
+    std::int64_t last_activity_ns = 0;
     ConnProtocol protocol = ConnProtocol::Http1;
     bool keep_alive = true;
-    bool is_websocket = false;
-    bool in_flight_async = false;
-    bool bulk_export_in_flight = false;
-    bool bulk_export_read_eof = false;
-    std::optional<std::stop_source> deferred_stop;
     bool want_read = false;
     bool want_write = false;
-
-    std::int64_t last_activity_ns = 0;
-    std::int64_t header_start_ns = 0;
-    ConnState* lru_prev = nullptr;
-    ConnState* lru_next = nullptr;
-    ConnState* hdr_prev = nullptr;
-    ConnState* hdr_next = nullptr;
-    ConnState* h2_prev = nullptr;
-    ConnState* h2_next = nullptr;
+    bool is_loopback = false;
+    bool has_ipv4 = false;
+    bool in_flight_async = false;
+    bool is_websocket = false;
+    bool has_active_resp = false;
     bool in_lru_list = false;
     bool in_hdr_list = false;
     bool in_h2_list = false;
+    bool bulk_export_in_flight = false;
+    bool bulk_export_read_eof = false;
+    bool tls_peer_eof = false;
+    ConnState* lru_prev = nullptr;
+    ConnState* lru_next = nullptr;
     ConnGcraLease gcra_lease{};
-
-    std::string in_buf;
     std::size_t in_consumed = 0;
     std::size_t header_scan_from = 0;
-    std::shared_ptr<Request> pending_request;
-    std::size_t pending_body_size = 0;
+    std::string in_buf;
+    std::string remote_ip;
+
+    // Ordered wire bytes, including a short write of a cleartext HTTP/1 batch.
+    std::vector<std::uint8_t> wire_tx;
+    std::size_t wire_sent = 0;
+    [[nodiscard]] bool wire_pending() const noexcept { return wire_sent < wire_tx.size(); }
+
+    // Native HTTP/2 (h2 / h2c) & TCP PQ-TLS 1.3 state
+    std::unique_ptr<H2ConnState> h2;
+    std::unique_ptr<tls::Tls13TcpServer> tls;
 
     // Scatter-gather zero-copy HTTP/1.1 response state + progressive paced sendfile state
     std::string resp_header_bytes;
@@ -1740,30 +1751,29 @@ struct ConnState {
     std::size_t hdr_sent = 0;
     std::size_t body_sent = 0;
     std::int64_t sendfile_next_ns = 0;
-    bool has_active_resp = false;
 
-    // WebSocket state
+    // Cold lifecycle, timer, async body, WS & TLS file fields
+    std::size_t active_idx = std::numeric_limits<std::size_t>::max();
+    std::int64_t header_start_ns = 0;
+    ConnState* hdr_prev = nullptr;
+    ConnState* hdr_next = nullptr;
+    ConnState* h2_prev = nullptr;
+    ConnState* h2_next = nullptr;
+    std::shared_ptr<Request> pending_request;
+    std::size_t pending_body_size = 0;
+    std::optional<std::stop_source> deferred_stop;
     std::shared_ptr<SocketWsConn> ws_conn;
     const WebSocketHandler* ws_handler = nullptr;
-
-    // Native HTTP/2 (h2 / h2c) state — allocated only once a connection selects HTTP/2.
-    std::unique_ptr<H2ConnState> h2;
-
-    // Native TCP PQ-TLS 1.3 state (active when RequestPipelineConfig::enable_tcp_tls == true)
-    std::unique_ptr<tls::Tls13TcpServer> tls;
-    // Ordered wire bytes, including a short write of a cleartext HTTP/1 batch.
-    std::vector<std::uint8_t> wire_tx;
-    std::size_t wire_sent = 0;
-    [[nodiscard]] bool wire_pending() const noexcept { return wire_sent < wire_tx.size(); }
     std::unique_ptr<TlsFileTransfer> tls_file;
-    bool tls_peer_eof = false;
 
     void reset_for_reuse() noexcept {
         fd = -1;
+        remote_ipv4 = 0;
         conn_id = 0;
         active_idx = std::numeric_limits<std::size_t>::max();
         remote_ip.clear();
         is_loopback = false;
+        has_ipv4 = false;
         protocol = ConnProtocol::Http1;
         keep_alive = true;
         is_websocket = false;
@@ -1937,6 +1947,8 @@ ParseStep try_parse_http_view(ConnState& cs, const char* base, std::size_t avail
     const std::size_t prev_hdr_cnt = out_req.headers.size();
     if (out_req.headers.capacity() < 16) out_req.headers.reserve(16);
     out_req.remote_ip.assign(cs.remote_ip);
+    out_req.remote_ipv4 = cs.remote_ipv4;
+    out_req.has_remote_ipv4 = cs.has_ipv4;
     out_req.peer_is_loopback = cs.is_loopback;
     if (fast_get) [[likely]] {
         out_req.method = Method::Get;
@@ -2201,8 +2213,29 @@ inline constexpr std::string_view kStaticSecBlockH1 =
         return put_raw(sv.data(), sv.size());
     };
 
+    static constexpr std::array<std::string_view, static_cast<std::size_t>(Response::ContentTypeKind::Custom)> kKnownCtH1Lines = {
+        "Content-Type: application/octet-stream\r\n",
+        "Content-Type: text/html; charset=utf-8\r\n",
+        "Content-Type: text/javascript; charset=utf-8\r\n",
+        "Content-Type: text/css; charset=utf-8\r\n",
+        "Content-Type: text/plain; charset=utf-8\r\n",
+        "Content-Type: application/json; charset=utf-8\r\n",
+        "Content-Type: application/manifest+json; charset=utf-8\r\n",
+        "Content-Type: application/xml; charset=utf-8\r\n",
+        "Content-Type: application/rss+xml; charset=utf-8\r\n",
+        "Content-Type: application/atom+xml; charset=utf-8\r\n",
+        "Content-Type: application/feed+json; charset=utf-8\r\n",
+        "Content-Type: application/wasm\r\n",
+        "Content-Type: image/svg+xml\r\n",
+        "Content-Type: font/woff2\r\n",
+        "Content-Type: image/webp\r\n",
+        "Content-Type: image/png\r\n",
+        "Content-Type: image/jpeg\r\n",
+        "Content-Type: image/gif\r\n",
+    };
+
     std::size_t content_len = 0;
-    if (resp.sendfile_fd.valid()) content_len = resp.sendfile_length;
+    if (resp.has_sendfile()) content_len = resp.sendfile_length();
     else if (!resp.shared_body.empty()) content_len = resp.shared_body.size();
     else content_len = resp.owned_body.size();
 
@@ -2220,7 +2253,10 @@ inline constexpr std::string_view kStaticSecBlockH1 =
     }
 
     if (resp.status != 204 && resp.status != 304) [[likely]] {
-        if (const auto type = resp.content_type(); !type.empty()) {
+        const auto ct_kind = resp.content_type_kind();
+        if (ct_kind != Response::ContentTypeKind::Custom) [[likely]] {
+            if (!put_sv(kKnownCtH1Lines[static_cast<std::size_t>(ct_kind)])) return 0;
+        } else if (const auto type = resp.content_type(); !type.empty()) {
             if (!put_raw("Content-Type: ", 14)) return 0;
             if (!put_sv(type)) return 0;
             if (!put_raw("\r\n", 2)) return 0;
@@ -2290,7 +2326,7 @@ void serialize_http_headers_into(const Request& req, const Response& resp, bool 
     static constexpr std::string_view kStaticSecBlock = kStaticSecBlockH1;
 
     std::size_t content_len = 0;
-    if (resp.sendfile_fd.valid()) content_len = resp.sendfile_length;
+    if (resp.has_sendfile()) content_len = resp.sendfile_length();
     else if (!resp.shared_body.empty()) content_len = resp.shared_body.size();
     else content_len = resp.owned_body.size();
 
@@ -2414,7 +2450,7 @@ void serialize_http_headers_into(const Request& req, const Response& resp, bool 
 }
 
 void strip_head_body(Response& resp) noexcept {
-    if (resp.sendfile_fd.valid()) resp.sendfile_fd.close();
+    resp.close_sendfile();
     resp.shared_body = {};
     resp.precompressed_gzip_body = {};
     resp.rcu_pin.release();
@@ -3054,8 +3090,9 @@ HttpServer::HttpServer(Router& router, RequestPipelineConfig pipeline_cfg)
                 Response r;
                 r.set_content_type(guess_static_mime(rel_path));
                 if (cc) r.set_header("Cache-Control", *cc);
-                r.sendfile_length = opened->size;
-                r.sendfile_fd = std::move(opened->file);
+                auto& cold = r.ensure_cold();
+                cold.sendfile_length = opened->size;
+                cold.sendfile_fd = std::move(opened->file);
                 return r;
             };
             if (ascii_iequals(req.path, "/favicon.ico")) {
@@ -3068,7 +3105,7 @@ HttpServer::HttpServer(Router& router, RequestPipelineConfig pipeline_cfg)
             const auto rel = path.empty() || path == "/" ? std::string_view("index.html") : path.substr(1);
             if (auto r = serve(rel, std::nullopt)) return std::move(*r);
             return Response::text("Not found.", 404);
-        }, RouteMetadata{RatePolicy::None, false, false, true, false, false});
+        }, RouteMetadata{RatePolicy::None, false, false, true, false, true});
     }
 }
 
@@ -3110,7 +3147,7 @@ HttpServerStats HttpServer::stats() const noexcept {
 }
 
 void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::size_t io_threads) {
-    impl_->listener_fd = sys::create_nonblocking_listener(host, port, 1024);
+    impl_->listener_fd = sys::create_nonblocking_listener(host, port, 4096);
     impl_->local_port = sys::socket_local_port(impl_->listener_fd);
     impl_->local_h3_port = 0;
     impl_->alt_svc_header.clear();
@@ -3783,12 +3820,13 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     if (pre == 0) { set_interest(cs, false, true); return true; }
                 }
                 if (cs.tls) {
-                    if (r.sendfile_fd.valid()) {
+                    auto* cold = cs.active_resp.cold();
+                    if (cold && cold->sendfile_fd.valid()) {
                         // Transfer descriptor ownership once. A worker may still be in pread
                         // when the reactor cancels this transfer or reuses its socket number.
-                        cs.tls_file = std::make_unique<TlsFileTransfer>(std::move(cs.active_resp.sendfile_fd));
+                        cs.tls_file = std::make_unique<TlsFileTransfer>(std::move(cold->sendfile_fd));
                     }
-                    const auto length = cs.tls_file ? r.sendfile_length : body_span.size();
+                    const auto length = cs.tls_file ? cold->sendfile_length : body_span.size();
                     unsigned bursts = 0;
                     while (cs.hdr_sent < cs.resp_header_bytes.size() || cs.body_sent < length) {
                         if (bursts++ == http1_burst_limit) {
@@ -3806,15 +3844,15 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                                 return true;
                             }
                             // Revalidate after asynchronous I/O as well as before each read.
-                            if (r.sendfile_still_valid && !r.sendfile_still_valid()) return false;
-                            if (cs.body_sent < r.sendfile_burst_bytes) {
-                                take = std::min(take, r.sendfile_burst_bytes - cs.body_sent);
-                            } else if (r.sendfile_burst_bytes && r.sendfile_pace_bytes_per_sec) {
+                            if (cold->sendfile_still_valid && !cold->sendfile_still_valid()) return false;
+                            if (cs.body_sent < cold->sendfile_burst_bytes) {
+                                take = std::min(take, cold->sendfile_burst_bytes - cs.body_sent);
+                            } else if (cold->sendfile_burst_bytes && cold->sendfile_pace_bytes_per_sec) {
                                 paced = true;
                                 take = std::min(take, TcpTls::kMaxRecordPlaintext);
                             }
                             if (!file.read) {
-                                file.read = submit_tcp_file_read(cs, 0, file.fd, r.sendfile_offset + cs.body_sent, take);
+                                file.read = submit_tcp_file_read(cs, 0, file.fd, cold->sendfile_offset + cs.body_sent, take);
                                 if (!file.read) {
                                     cs.sendfile_next_ns = now_ns + 5'000'000LL;
                                     paced_heap.push({cs.sendfile_next_ns, cs.fd, cs.conn_id});
@@ -3843,7 +3881,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         }
                         if (paced && cs.body_sent < length) {
                             const auto delay_ns = (static_cast<std::int64_t>(take) * 1'000'000'000LL) /
-                                                  static_cast<std::int64_t>(r.sendfile_pace_bytes_per_sec);
+                                                  static_cast<std::int64_t>(cold->sendfile_pace_bytes_per_sec);
                             cs.sendfile_next_ns = now_ns + std::max<std::int64_t>(delay_ns, 1'000'000LL);
                             paced_heap.push({cs.sendfile_next_ns, cs.fd, cs.conn_id});
                             set_interest(cs, false, fl == 0);
@@ -3871,13 +3909,15 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 }
 
                 // Step 1a: Coalesce HTTP/1.1 headers + initial sendfile burst in 1 syscall (macOS sf_hdtr / Linux MSG_MORE).
-                while (r.sendfile_fd.valid() && cs.hdr_sent < cs.resp_header_bytes.size() &&
-                       cs.body_sent == 0 && r.sendfile_length > 0) {
-                    if (r.sendfile_still_valid && !r.sendfile_still_valid()) return false;
+                const auto* sf_cold = r.cold();
+                const bool has_sf = sf_cold && sf_cold->sendfile_fd.valid();
+                while (has_sf && cs.hdr_sent < cs.resp_header_bytes.size() &&
+                       cs.body_sent == 0 && sf_cold->sendfile_length > 0) {
+                    if (sf_cold->sendfile_still_valid && !sf_cold->sendfile_still_valid()) return false;
                     const std::size_t hdr_rem = cs.resp_header_bytes.size() - cs.hdr_sent;
-                    std::size_t to_send = r.sendfile_length;
-                    if (r.sendfile_burst_bytes > 0) {
-                        to_send = std::min<std::size_t>(to_send, r.sendfile_burst_bytes);
+                    std::size_t to_send = sf_cold->sendfile_length;
+                    if (sf_cold->sendfile_burst_bytes > 0) {
+                        to_send = std::min<std::size_t>(to_send, sf_cold->sendfile_burst_bytes);
                     }
                     bool wb = false;
                     const auto sent = sys::sendfile_with_headers_nonblocking(
@@ -3885,8 +3925,8 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         std::span<const std::uint8_t>(
                             reinterpret_cast<const std::uint8_t*>(cs.resp_header_bytes.data()) + cs.hdr_sent,
                             hdr_rem),
-                        r.sendfile_fd.native(),
-                        r.sendfile_offset,
+                        sf_cold->sendfile_fd.native(),
+                        sf_cold->sendfile_offset,
                         to_send,
                         wb);
                     if (sent > 0) {
@@ -3898,7 +3938,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             cs.hdr_sent = cs.resp_header_bytes.size();
                             cs.body_sent += (nsent - hdr_rem);
                         }
-                        if (wb && (cs.hdr_sent < cs.resp_header_bytes.size() || cs.body_sent < r.sendfile_length)) {
+                        if (wb && (cs.hdr_sent < cs.resp_header_bytes.size() || cs.body_sent < sf_cold->sendfile_length)) {
                             set_interest(cs, false, true);
                             return true;
                         }
@@ -3912,7 +3952,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
 
                 // Step 1b: Scatter-gather writev(header + memory body) in a single syscall
                 while (cs.hdr_sent < cs.resp_header_bytes.size() ||
-                       (!r.sendfile_fd.valid() && cs.body_sent < body_span.size())) {
+                       (!has_sf && cs.body_sent < body_span.size())) {
                     std::array<sys::IoSpan, 2> iov{};
                     std::size_t iov_cnt = 0;
                     if (cs.hdr_sent < cs.resp_header_bytes.size()) {
@@ -3921,7 +3961,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             cs.resp_header_bytes.size() - cs.hdr_sent
                         };
                     }
-                    if (!r.sendfile_fd.valid() && cs.body_sent < body_span.size()) {
+                    if (!has_sf && cs.body_sent < body_span.size()) {
                         iov[iov_cnt++] = sys::IoSpan{
                             body_span.data() + cs.body_sent,
                             body_span.size() - cs.body_sent
@@ -3948,36 +3988,36 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 }
 
                 // Step 2: Zero-copy sendfile (with optional progressive burst+paced streaming & revocation checks)
-                while (r.sendfile_fd.valid() && cs.body_sent < r.sendfile_length) {
-                    const bool paced = (r.sendfile_burst_bytes > 0 && r.sendfile_pace_bytes_per_sec > 0 &&
-                                        cs.body_sent >= r.sendfile_burst_bytes);
+                while (has_sf && cs.body_sent < sf_cold->sendfile_length) {
+                    const bool paced = (sf_cold->sendfile_burst_bytes > 0 && sf_cold->sendfile_pace_bytes_per_sec > 0 &&
+                                        cs.body_sent >= sf_cold->sendfile_burst_bytes);
                     if (paced && cs.sendfile_next_ns > now_ns) {
                         set_interest(cs, false, false);
                         return true;
                     }
-                    if (r.sendfile_still_valid && !r.sendfile_still_valid()) return false;
-                    std::size_t to_send = r.sendfile_length - cs.body_sent;
+                    if (sf_cold->sendfile_still_valid && !sf_cold->sendfile_still_valid()) return false;
+                    std::size_t to_send = sf_cold->sendfile_length - cs.body_sent;
                     if (paced) {
                         to_send = std::min<std::size_t>(to_send, 65536);
-                    } else if (r.sendfile_burst_bytes > 0 && cs.body_sent < r.sendfile_burst_bytes) {
-                        to_send = std::min<std::size_t>(to_send, r.sendfile_burst_bytes - cs.body_sent);
+                    } else if (sf_cold->sendfile_burst_bytes > 0 && cs.body_sent < sf_cold->sendfile_burst_bytes) {
+                        to_send = std::min<std::size_t>(to_send, sf_cold->sendfile_burst_bytes - cs.body_sent);
                     }
                     bool wb = false;
                     auto sent = sys::sendfile_nonblocking(
-                        cs.fd, r.sendfile_fd.native(), r.sendfile_offset + cs.body_sent, to_send, wb);
+                        cs.fd, sf_cold->sendfile_fd.native(), sf_cold->sendfile_offset + cs.body_sent, to_send, wb);
                     if (sent > 0) {
                         conns.touch_activity(cs, now_ns);
                         cs.body_sent += static_cast<std::size_t>(sent);
-                        if (paced && cs.body_sent < r.sendfile_length) {
+                        if (paced && cs.body_sent < sf_cold->sendfile_length) {
                             std::int64_t delay_ns =
                                 (static_cast<std::int64_t>(sent) * 1'000'000'000LL) /
-                                static_cast<std::int64_t>(r.sendfile_pace_bytes_per_sec);
+                                static_cast<std::int64_t>(sf_cold->sendfile_pace_bytes_per_sec);
                             cs.sendfile_next_ns = now_ns + std::max<std::int64_t>(delay_ns, 1'000'000LL);
                             paced_heap.push(PacedEntry{cs.sendfile_next_ns, cs.fd, cs.conn_id});
                             set_interest(cs, false, false);
                             return true;
                         }
-                        if (wb && cs.body_sent < r.sendfile_length) {
+                        if (wb && cs.body_sent < sf_cold->sendfile_length) {
                             set_interest(cs, false, true);
                             return true;
                         }
@@ -4011,7 +4051,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
             // - Keeps resp.rcu_pin on stack (0 shared_ptr refcount atomics across cores, 0 cs.active_resp move).
             // - Only spills remaining bytes + promotes rcu_pin -> lifetime_guard on EAGAIN or sendfile.
             auto try_flush_inline_http = [&](ConnState& cs, const Request& req, Response& resp, std::int64_t now_ns) -> bool {
-                if (resp.sendfile_fd.valid() || cs.wire_pending()) [[unlikely]] {
+                if (resp.has_sendfile() || cs.wire_pending()) [[unlikely]] {
                     serialize_http_headers_into(req, resp, cs.keep_alive, cs.resp_header_bytes, impl_->alt_svc_header);
                     if (req.method == Method::Head) strip_head_body(resp);
                     resp.materialize_lifetime_guard();
@@ -4285,6 +4325,8 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 const auto dispatch = [&](std::uint32_t stream_id, Request& request) -> std::optional<Response> {
                     impl_->server_stats.add(ServerStat::H2Streams);
                     request.remote_ip = cs.remote_ip;
+                    request.remote_ipv4 = cs.remote_ipv4;
+                    request.has_remote_ipv4 = cs.has_ipv4;
                     request.peer_is_loopback = cs.is_loopback;
                     if (cs.tls) {
                         request.scheme = "https";
@@ -4549,7 +4591,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 return sent >= 0;
             };
             auto stage_response = [&](ConnState& cs, HttpBatch& batch, const Request& req, const Response& resp) {
-                if (!cs.keep_alive || cs.wire_pending() || resp.sendfile_fd.valid()) return false;
+                if (!cs.keep_alive || cs.wire_pending() || resp.has_sendfile()) return false;
                 const auto body = req.method == Method::Head ? std::span<const std::uint8_t>{} :
                     !resp.shared_body.empty() ? resp.shared_body : std::span<const std::uint8_t>(resp.owned_body);
                 constexpr std::size_t limit = 4096;
@@ -4764,6 +4806,8 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 cs_ptr->fd = ac.fd;
                 cs_ptr->conn_id = reactor_id_prefix | (local_conn_seq++);
                 cs_ptr->remote_ip = std::move(ac.remote_ip);
+                cs_ptr->remote_ipv4 = ac.remote_ipv4;
+                cs_ptr->has_ipv4 = ac.has_ipv4;
                 cs_ptr->is_loopback = ac.is_loopback;
                 cs_ptr->protocol = impl_->cfg.enable_http2 ? ConnProtocol::Probing : ConnProtocol::Http1;
                 bool start_tls_hdr_timer = false;
@@ -5245,23 +5289,34 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                                     }
                                     if (plen > 64 * 1024) { fatal_ws = true; break; }
                                     if (rem < hdr_sz + 4 + plen) break;
-                                    const std::uint8_t* mask_key = p + hdr_sz;
-                                    std::vector<std::uint8_t> msg_data(static_cast<std::size_t>(plen));
-                                    const std::uint8_t* enc = p + hdr_sz + 4;
-                                    for (std::size_t bi = 0; bi < msg_data.size(); ++bi) {
-                                        msg_data[bi] = enc[bi] ^ mask_key[bi & 3];
+                                    std::uint8_t* payload_ptr = reinterpret_cast<std::uint8_t*>(cs.in_buf.data()) + cs.in_consumed + hdr_sz + 4;
+                                    const std::size_t nbytes = static_cast<std::size_t>(plen);
+                                    std::uint32_t mask4 = 0;
+                                    std::memcpy(&mask4, p + hdr_sz, 4);
+                                    const std::uint64_t mask8 = static_cast<std::uint64_t>(mask4) | (static_cast<std::uint64_t>(mask4) << 32);
+                                    std::size_t bi = 0;
+                                    for (; bi + 8 <= nbytes; bi += 8) {
+                                        std::uint64_t w;
+                                        std::memcpy(&w, payload_ptr + bi, 8);
+                                        w ^= mask8;
+                                        std::memcpy(payload_ptr + bi, &w, 8);
                                     }
-                                    cs.in_consumed += hdr_sz + 4 + static_cast<std::size_t>(plen);
+                                    const std::uint8_t* mask_key = p + hdr_sz;
+                                    for (; bi < nbytes; ++bi) {
+                                        payload_ptr[bi] ^= mask_key[bi & 3];
+                                    }
+                                    const std::span<const std::uint8_t> msg_data(payload_ptr, nbytes);
+                                    cs.in_consumed += hdr_sz + 4 + nbytes;
                                     if (op == 0x8) {
                                         fatal_ws = true;
                                         break;
                                     } else if (op == 0x9) {
-                                        std::vector<std::uint8_t> pong;
-                                        pong.push_back(0x8Au);
-                                        pong.push_back(static_cast<std::uint8_t>(std::min<std::size_t>(125, msg_data.size())));
-                                        pong.insert(pong.end(), msg_data.begin(),
-                                                    msg_data.begin() + std::min<std::size_t>(125, msg_data.size()));
-                                        cs.ws_conn->enqueue_raw(pong);
+                                        const std::size_t pong_len = std::min<std::size_t>(125, msg_data.size());
+                                        std::array<std::uint8_t, 127> pong_buf;
+                                        pong_buf[0] = 0x8Au;
+                                        pong_buf[1] = static_cast<std::uint8_t>(pong_len);
+                                        if (pong_len > 0) std::memcpy(pong_buf.data() + 2, msg_data.data(), pong_len);
+                                        cs.ws_conn->enqueue_raw(std::span<const std::uint8_t>(pong_buf.data(), 2 + pong_len));
                                     } else if ((op == 0x1 || op == 0x2) && cs.ws_handler && cs.ws_handler->on_message) {
                                         try { cs.ws_handler->on_message(cs.ws_conn, msg_data, op == 0x2); } catch (...) {}
                                     }
@@ -5606,7 +5661,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 std::uint64_t number = 0;
                 std::vector<std::uint8_t> first_packet;
             };
-            struct H3PeerState {
+            struct alignas(kCacheLine) H3PeerState {
                 quic::ConnectionId local_scid{};
                 quic::ConnectionId orig_dcid{};
                 sys::UdpEndpoint peer_ep{};
@@ -5616,6 +5671,8 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 bool rx_dirty = false;
                 bool tx_interrupted = false;
                 std::string remote_ip;
+                std::uint32_t remote_ipv4 = 0;
+                bool has_ipv4 = false;
                 bool is_loopback = false;
                 ConnGcraLease gcra_lease{};
                 http3::ServerConnection conn;
@@ -5638,6 +5695,10 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                       remote_ip(ep.to_ip_string()),
                       is_loopback(ep.is_loopback),
                       conn(qcfg, lscid, odcid, pscid, now_ns) {
+                    if (auto v4 = ep.ipv4_host_order()) {
+                        remote_ipv4 = *v4;
+                        has_ipv4 = true;
+                    }
                     gcra_lease.ip_hash = static_cast<std::uint64_t>(TransparentStrHash{}(remote_ip));
                 }
             };
@@ -5907,6 +5968,8 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 return [&, peer_ptr = &peer, now_ns](std::uint64_t stream_id, Request& request) -> std::optional<Response> {
                     H3PeerState& p = *peer_ptr;
                     request.remote_ip = p.remote_ip;
+                    request.remote_ipv4 = p.remote_ipv4;
+                    request.has_remote_ipv4 = p.has_ipv4;
                     request.peer_is_loopback = p.is_loopback;
                     request.scheme = "https";
                     request.is_https = true;
@@ -5955,6 +6018,13 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 if (same && packet->confirmed && packet->number > pending->number) {
                     peer.peer_ep = from;
                     peer.remote_ip = from.to_ip_string();
+                    if (auto v4 = from.ipv4_host_order()) {
+                        peer.remote_ipv4 = *v4;
+                        peer.has_ipv4 = true;
+                    } else {
+                        peer.remote_ipv4 = 0;
+                        peer.has_ipv4 = false;
+                    }
                     peer.is_loopback = from.is_loopback;
                     peer.gcra_lease = ConnGcraLease{};
                     peer.gcra_lease.ip_hash = static_cast<std::uint64_t>(TransparentStrHash{}(peer.remote_ip));
@@ -6100,9 +6170,9 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                                 auto pending = std::move(peer->path);
                                 mark_dirty(peer);
                                 if (!peer->conn.on_datagram_inplace(
-                                        pending->first_packet, now_ns, dispatch, on_reset, read_file)) continue;
+                                        pending->first_packet, now_ns, dispatch, on_reset, read_file, false)) continue;
                             }
-                            const bool ok = peer->conn.on_datagram_inplace(dg, now_ns, dispatch, on_reset, read_file);
+                            const bool ok = peer->conn.on_datagram_inplace(dg, now_ns, dispatch, on_reset, read_file, false);
                             if (!ok || peer->conn.quic().accepted_datagram()) {
                                 if (!was_established && peer->conn.is_established()) register_spare_cid(*peer);
                                 mark_dirty(peer);
@@ -6150,7 +6220,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             const auto dispatch = make_dispatch(*peer, now_ns);
                             const auto on_reset = make_on_reset(*peer);
                             const auto read_file = make_file_reader(*peer);
-                            if (peer->conn.on_datagram_inplace(dg, now_ns, dispatch, on_reset, read_file) &&
+                            if (peer->conn.on_datagram_inplace(dg, now_ns, dispatch, on_reset, read_file, false) &&
                                 peer->conn.quic().accepted_datagram()) {
                                 by_cid.emplace(lscid, peer);
                                 if (!(hdr.dcid == lscid) && !by_cid.contains(hdr.dcid)) {
