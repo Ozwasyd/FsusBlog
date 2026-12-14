@@ -4,9 +4,9 @@
 > **Audience**: Contributors, maintainers, and release engineers
 > **Authority**: Authoritative build graph and code generators live in `tools/build.py`, `tools/generate_wire.py`, `tools/embed_resources.py`, and `src/**/*.cppm`.
 
-FsusBlogV3 is structured as **39 C++23 Named Modules** (`export module fsus.*`) importing `std` (`libc++` `std.cppm`) plus 11 hand-written ARM64/x86_64 `.S` assembly kernels (`src/core/asm/`) with zero third-party C/C++ compile/link-time libraries. The build script parses module declarations directly, validates acyclicity, precompiles `.cppm` interfaces in topological order, compiles `.cpp` partitions and `.S` kernels in parallel, and links three production binaries plus four test/benchmark binaries with ThinLTO.
+FsusBlogV3 is structured as **40 C++23 Named Modules** (`export module fsus.*`) importing `std` (`libc++` `std.cppm`) plus 11 hand-written ARM64/x86_64 `.S` assembly kernels (`src/core/asm/`) with zero third-party C/C++ compile/link-time libraries. The build script parses module declarations directly, validates acyclicity, precompiles `.cppm` interfaces in topological order, compiles `.cpp` partitions and `.S` kernels in parallel, and links three production binaries plus four test/benchmark binaries with ThinLTO.
 
-## 1. Complete C++23 Named Module DAG (39 Modules)
+## 1. Complete C++23 Named Module DAG (40 Modules)
 
 Every `export module fsus.*` file under `src/` and its exact direct module imports (excluding `std`):
 
@@ -30,6 +30,7 @@ Every `export module fsus.*` file under `src/` and its exact direct module impor
 | `fsus.image` | `src/core/image.cppm` | `fsus.types` | Zero-dep PNG, baseline JPEG (Q90), and static VP8L lossless WebP decoder/re-encoder + metadata stripping + SHA-384 content hashing + pixel/dimension/animation enforcement |
 | `fsus.js` | `src/core/js.cppm` | `fsus.types` | Pure-std deterministic ES module subset AST interpreter with statement/memory/recursion/timeout quotas (V2 pure render & V1 hooks) |
 | `fsus.json` | `src/core/json.cppm` | `fsus.types` | Strict RFC 8259 JSON parser (`max_depth=32`, duplicate-key rejection, surrogate/UTF-8 validation) and serializer |
+| `fsus.backdrop_kernel` | `src/core/backdrop_kernel.cppm` | `fsus.types`, `fsus.json` | Unified freestanding C++23 waveform backdrop kernel (`wasm/backdrop_kernel.hpp`): Sculpt Studio (6 tools + mirror + Catmull-Rom refinement), safe Formula AST + 2D gradient noise + Hermite spine, Schneider adaptive cubic Bézier fitter + iterative RDP, and deterministic `FBP1` v1 encoder shared bit-for-bit with browser `wasm32` |
 | `fsus.lua` | `src/core/lua.cppm` | `fsus.types` | Pure-std sandboxed Lua 5.4 subset AST interpreter, 29 canonical V1 hooks, 17 canonical V1 capability gates |
 | `fsus.zip` | `src/core/zip.cppm` | `fsus.types` | Hardware CRC-32 (`__crc32d` + PMULL), SIMD Adler-32, RFC 1951 DEFLATE/INFLATE, Zlib, Gzip, deterministic ZIP reader/writer (ZipSlip & bomb checks) |
 | `fsus.markdown` | `src/markdown/markdown.cppm` | `fsus.types` | Markdown authoring budget validation, ATX heading & syntax analyzer, safe HTML, search text, and UTF-8 summaries with NEON/SSSE3 inline run scanning |
@@ -69,9 +70,10 @@ Two Python 3 zero-dependency generators produce checked-in C++23 modules (automa
      - `data/CaseFolding.txt` (`unicode17_case_folding_txt`), `data/pdf-render.py` (`pdf_render_py`), `data/linux-pdf-fonts.conf` (`linux_pdf_fonts_conf`), `data/default-sensitive-words.txt` (`default_sensitive_words_txt`), `data/default-ad-words.txt` (`default_ad_words_txt`)
    - Always rerun `python3 tools/embed_resources.py` after modifying any of those 16 files.
 
-3. **Freestanding Browser PQC Wasm Generator (`python3 tools/build_wasm.py`)**:
+3. **Freestanding Browser Wasm Generator (`python3 tools/build_wasm.py`)**:
    - Compiles freestanding zero-libc `wasm/pq_wasm.cpp` (`--target=wasm32 -O3 -flto -nostdlib -fuse-ld=wasm-ld`) into `web/contracts/pq-crypto.generated.ts`, embedding FIPS 202 (Keccak/SHAKE), FIPS 204 ML-DSA-65 (keygen/sign/verify + RFC 9881 SPKI parser), and FIPS 180-4 SHA-384 + batched SHA-384 PoW solver.
-   - `python3 tools/build_wasm.py --check` verifies source & binary SHA-384 parity in `tools/test.py static`.
+   - Compiles the shared single-source freestanding backdrop kernel `wasm/backdrop_wasm.cpp` + `wasm/backdrop_kernel.hpp` into the Darkroom-only lazy-loaded `web/src/authoring/backdrop/backdrop-kernel.generated.ts` (bit-identical to native `fsus.backdrop_kernel`, adding 0 bytes to public reader bundles).
+   - `python3 tools/build_wasm.py --check` verifies source & binary SHA-384 parity for both Wasm artifacts in `tools/test.py static`.
 
 ## 3. Build System (`tools/build.py`)
 
@@ -97,7 +99,7 @@ Two Python 3 zero-dependency generators produce checked-in C++23 modules (automa
 | Flag | Effect |
 | --- | --- |
 | `--clean` | Deletes `build/` before building |
-| `--pcm-only` | Precompiles `std.pcm` and all 39 `fsus.*.pcm` interfaces without linking |
+| `--pcm-only` | Precompiles `std.pcm` and all 40 `fsus.*.pcm` interfaces without linking |
 | `--no-lto` | Disables `-flto=thin` for faster incremental local iteration |
 | `--native` | Enables host-specific `-mcpu=native` / `-march=native` codegen |
 | `--portable` | Selects the architecture baseline used by release archives |

@@ -27,6 +27,12 @@ import {
   type SculptPreviewPath,
 } from './backdrop/sculpt'
 import {
+  initBackdropWasm,
+  isBackdropWasmReady,
+  sculptCommitBaseWasm,
+  sculptPreviewDraftWasm,
+} from './backdrop/wasmKernel'
+import {
   BACKDROP_LOGICAL_HEIGHT,
   BACKDROP_LOGICAL_WIDTH,
   BACKDROP_MAX_ANCHORS,
@@ -120,6 +126,7 @@ const toolbarStatusMsg = ref('')
 // Non-reactive hot-path scratch state (avoids Vue VDOM re-renders during 120Hz hover/drag)
 let sculptHoverCoord: SculptPoint | null = null
 let sculptDragBaseBeams: SculptBeam[] | null = null
+let sculptWasmBaseActive = false
 let sculptRafId = 0
 let sculptLiveDirty = false
 
@@ -768,6 +775,13 @@ function flushSculptRafFrame() {
   if (!g) return
   const draft = buildDraftOpFromGesture(g.tool, g.rawPoints, g.altKey)
   sculptDraftOp.value = draft
+  if (sculptWasmBaseActive) {
+    const wasmPaths = sculptPreviewDraftWasm(draft)
+    if (wasmPaths) {
+      sculptLivePaths.value = wasmPaths
+      return
+    }
+  }
   const base = sculptDragBaseBeams ?? evaluateSculptBeams(ensureSculpt())
   const beams = draft ? applySculptOpToBeams(cloneSculptBeams(base), draft) : base
   sculptLivePaths.value = sculptBeamsToSvgPaths(beams)
@@ -794,7 +808,14 @@ function onSculptPointerDown(e: PointerEvent) {
   const pt = svgPointFromEvent(sculptOverlaySvgEl.value, e)
   if (!pt) return
   sculptHoverCoord = pt
-  sculptDragBaseBeams = evaluateSculptBeams(ensureSculpt())
+  const sc = ensureSculpt()
+  if (isBackdropWasmReady() && sculptCommitBaseWasm(sc, source.value.tone, source.value.intensity, source.value.tolerance, source.value.mobileViewBox)) {
+    sculptWasmBaseActive = true
+    sculptDragBaseBeams = null
+  } else {
+    sculptWasmBaseActive = false
+    sculptDragBaseBeams = evaluateSculptBeams(sc)
+  }
   sculptGesture.value = {
     tool: activeTool.value,
     rawPoints: [pt],
@@ -842,6 +863,7 @@ function onSculptPointerUp() {
   sculptGesture.value = null
   sculptDraftOp.value = null
   sculptDragBaseBeams = null
+  sculptWasmBaseActive = false
   if (finalized) {
     const sc = ensureSculpt()
     if (sc.ops.length < BACKDROP_MAX_SCULPT_OPS) {
@@ -1439,6 +1461,7 @@ function discardAndClose() {
 watch(() => props.open, async (isOpen) => {
   const el = dialogEl.value
   if (isOpen) {
+    void initBackdropWasm()
     previewTheme.value = detectCurrentDocumentTheme()
     await nextTick()
     if (el && !el.open) el.showModal()

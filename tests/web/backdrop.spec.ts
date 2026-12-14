@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import crypto from 'node:crypto'
 import fs from 'node:fs'
 import path from 'node:path'
 import { expect, test, type Page } from '@playwright/test'
@@ -23,6 +24,12 @@ import {
   normalizeBackdropSource,
   type BackdropSource,
 } from '../../web/src/authoring/backdrop/types'
+import {
+  compileBackdropWithWasm,
+  initBackdropWasm,
+  sculptCommitBaseWasm,
+  sculptPreviewDraftWasm,
+} from '../../web/src/authoring/backdrop/wasmKernel'
 import { BACKDROP_SAMPLE_ARTICLES } from './backdrop-samples'
 
 const REPO_ROOT = path.resolve(__dirname, '../..')
@@ -102,6 +109,7 @@ test('AST parser enforces strict safety without eval/Function and reports exact 
     'web/src/authoring/backdrop/ast.ts',
     'web/src/authoring/backdrop/compiler.ts',
     'web/src/authoring/backdrop/sculpt.ts',
+    'web/src/authoring/backdrop/wasmKernel.ts',
     'web/src/authoring/backdrop/backdrop.worker.ts',
   ]) {
     const raw = fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8')
@@ -338,6 +346,111 @@ test('Sculpt Studio engine enforces C^-1 slice, C^0 fold, C^2 brushes, void eras
   const autoBox = suggestSculptMobileViewBox(stressSrc.sculpt!)
   assert.equal(autoBox.length, 4)
   assert.ok(autoBox[2] === 520 && autoBox[3] === 420 && autoBox[1] >= 24 && autoBox[1] <= 556)
+})
+
+test('Unified freestanding C++23 Wasm32 backdrop kernel matches Sculpt, Formula, stress budget, and error contracts', async () => {
+  const ready = await initBackdropWasm()
+  assert.equal(ready, true, 'Freestanding backdrop-kernel.generated.ts Wasm must initialize cleanly')
+
+  // 1. All 3 published formula samples bake cleanly via C++23 Wasm32 within 5KB budget
+  for (const sample of BACKDROP_SAMPLE_ARTICLES) {
+    const res = compileBackdropWithWasm(sample.source)
+    assert.ok(res && res.ok, `Wasm32 formula compile failed for ${sample.slug}: ${res && !res.ok ? res.error.code : 'null'}`)
+    assert.ok(res.stats.byteLength <= 5120)
+    const dec = decodeBackdropPack(res.bakedPack)
+    assert.equal(dec.tone, sample.source.tone)
+    assert.ok(dec.paths.length >= 14)
+  }
+
+  // 2. C^0 sharp weld + AST safety error codes in Wasm32 kernel
+  const expectWasmErr = (dx: string, expected: string) => {
+    const src = createCleanStarterSource()
+    src.groups[0].segments[0].dx = dx
+    const r = compileBackdropWithWasm(src)
+    assert.ok(r && !r.ok && r.error.code === expected, `Expected Wasm32 ${expected} for "${dx}", got ${r && !r.ok ? r.error.code : 'ok'}`)
+  }
+  expectWasmErr('sin(t +', 'SYNTAX_ERROR')
+  expectWasmErr('window', 'UNKNOWN_IDENT')
+  expectWasmErr('eval(1)', 'UNKNOWN_FUNC')
+  expectWasmErr('sin(1, 2)', 'BAD_ARITY')
+  expectWasmErr('1 / 0', 'DIV_BY_ZERO')
+  expectWasmErr('sqrt(-1)', 'NON_FINITE_VALUE')
+  expectWasmErr('exp(1000)', 'NON_FINITE_VALUE')
+
+  // 3. Sculpt Studio incremental Wasm32 base-mesh + draft preview + 40-beam stress bake
+  const stressSrc = createCleanSculptSource('dual-arc')
+  stressSrc.sculpt!.linesPerWing = 20
+  for (let i = 0; i < 8; i++) {
+    const pts = Array.from({ length: 16 }, (_, k) => ({ x: 95 + k * 10, y: 120 + i * 95 + Math.sin(k * 0.4) * 24 }))
+    stressSrc.sculpt!.ops.push({ kind: 'push', points: pts, radius: 145, strength: 0.75, mirror: true })
+  }
+  stressSrc.sculpt!.ops.push(buildFoldOpFromDrag({ x: 50, y: 310 }, { x: 340, y: 390 }, 0.85, 140, true)!)
+  stressSrc.sculpt!.ops.push(buildSliceOpFromDrag({ x: 50, y: 630 }, { x: 340, y: 655 }, 0.85, 140, true)!)
+
+  const basePaths = sculptCommitBaseWasm(stressSrc.sculpt!)
+  assert.ok(basePaths && basePaths.length === 40, 'Wasm32 sculptCommitBaseWasm must emit 40 beams')
+  const draftPaths = sculptPreviewDraftWasm({
+    kind: 'push',
+    points: [{ x: 120, y: 260 }, { x: 220, y: 330 }],
+    radius: 140,
+    strength: 0.8,
+    mirror: true,
+  })
+  assert.ok(draftPaths && draftPaths.length === 40 && draftPaths[0].d.includes('Q'), 'Wasm32 incremental drag preview emits smooth Q curves')
+
+  const wasmBake = compileBackdropWithWasm(stressSrc)
+  assert.ok(wasmBake && wasmBake.ok, `Wasm32 40-beam stress bake failed: ${wasmBake && !wasmBake.ok ? wasmBake.error.code : 'null'}`)
+  assert.ok(wasmBake.stats.byteLength <= 5120)
+  const decoded = decodeBackdropPack(wasmBake.bakedPack)
+  assert.equal(decoded.paths.length, 40)
+
+  // 4. Bit-for-bit SHA-384 parity with Native C++23 fsus.backdrop_kernel (Sculpt + Formula)
+  const richSculpt: BackdropSource = {
+    schema_version: 1, mode: 'sculpt', tone: 'academic-blue', intensity: 0.92, tolerance: 0.65,
+    mobileViewBox: [1040, 120, 520, 420], groups: [],
+    sculpt: {
+      skeleton: 'dual-vertical', linesPerWing: 9, wingWidth: 185, wingMargin: 95,
+      spacing: 'inner-dense', fade: 'center-solid', mirrorDefault: true,
+      ops: [
+        { kind: 'push', points: [{ x: 128, y: 240 }, { x: 200, y: 280 }, { x: 272, y: 320 }], radius: 135, strength: 0.8, mirror: true },
+        { kind: 'pinch', points: [{ x: 185, y: 410 }], radius: 130, strength: 0.7, mirror: true },
+        { kind: 'fold', x1: 80, y1: 460, x2: 336, y2: 520, shiftX: 92, shiftY: 8, span: 168, reach: 162, mirror: true },
+        { kind: 'slice', x1: 80, y1: 680, x2: 352, y2: 700, shiftX: 104, shiftY: 2, gap: 20, reach: 155, mirror: true },
+        { kind: 'ripple', points: [{ x: 140, y: 760 }, { x: 240, y: 820 }], radius: 120, amplitude: 22, wavelength: 95, mirror: true },
+        { kind: 'void', points: [{ x: 185, y: 900 }], radius: 55, mirror: true },
+      ],
+    },
+  }
+  const richRes = compileBackdropWithWasm(richSculpt)
+  assert.ok(richRes && richRes.ok)
+  assert.equal(
+    crypto.createHash('sha384').update(richRes.bakedPack).digest('hex'),
+    'c806136f5bea9163daf1f190da529ec3be101e2e412ae2fe46d5f51272a53689b1766a4d9127852b6a0c63ee73d9d403',
+    'Wasm32 sculpt SHA-384 must match native C++23 bit-for-bit',
+  )
+
+  const smoothFormula: BackdropSource = {
+    schema_version: 1, tone: 'academic-blue', intensity: 0.95, tolerance: 0.55,
+    mobileViewBox: [1040, 180, 540, 430],
+    groups: [{
+      id: 'g1', label: 'Laminar', beamCount: 8, frame: 'spine',
+      opacityExpr: '0.42 + 0.58 * pow(1 - abs(v), 1.25)',
+      anchors: [{ x: 195, y: 40 }, { x: 155, y: 310 }, { x: 210, y: 610 }, { x: 175, y: 960 }],
+      boundaries: [{ t: 0.42, join: 'smooth', smoothDelta: 0.08 }, { t: 0.76, join: 'jump', smoothDelta: 0.04 }],
+      segments: [
+        { empty: false, dx: 'v * (65 + 42 * s) + 24 * sin(s * pi * 3 + v * 1.4)', dy: '0' },
+        { empty: false, dx: 'v * (107 - 30 * s) + 18 * fbm2d(t * 3, v * 1.5, 3)', dy: '0' },
+        { empty: false, dx: '-40 + v * 72', dy: '0' },
+      ],
+    }],
+  }
+  const smoothRes = compileBackdropWithWasm(smoothFormula)
+  assert.ok(smoothRes && smoothRes.ok)
+  assert.equal(
+    crypto.createHash('sha384').update(smoothRes.bakedPack).digest('hex'),
+    '6c15a1669c55d2beac4e04642be01666444fb55bf841a99b00062cb4aa6ea5829eea13b81bdbf0e353b370263bf31a66',
+    'Wasm32 formula SHA-384 must match native C++23 bit-for-bit',
+  )
 })
 
 test('3 distinct published sample articles satisfy optical guardrails, SSR/SPA parity, mobile scroll, and print rules', async ({ page }, info) => {
