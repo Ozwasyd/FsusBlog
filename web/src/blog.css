@@ -140,26 +140,44 @@
 /* Per-article piecewise waveform backdrop: optical guardrails locked in CSS. */
 :root,
 [data-fsus-theme="light"] {
-  --fsusblog-backdrop-ceiling: 0.055;
+  --fsusblog-backdrop-ceiling: 0.12;
 }
 html.dark,
 html[data-theme-resolved="dark"],
 [data-fsus-theme="dark"] {
-  --fsusblog-backdrop-ceiling: 0.075;
+  --fsusblog-backdrop-ceiling: 0.10;
 }
 .article-backdrop {
+  --fsusblog-backdrop-feather: clamp(36px, calc(22.5% - 171px), 160px);
+  --fsusblog-backdrop-mobile-scale: 1;
   position: fixed;
   inset: 0;
   pointer-events: none;
   z-index: 0;
   color: var(--fsus-ink);
-  opacity: calc(var(--fsusblog-backdrop-ceiling) * clamp(0.3, var(--fsusblog-backdrop-intensity, 1), 1));
+  opacity: calc(var(--fsusblog-backdrop-ceiling) * var(--fsusblog-backdrop-mobile-scale) * clamp(0.3, var(--fsusblog-backdrop-intensity, 1), 1));
   -webkit-mask-image:
-    linear-gradient(to right, #000 0, #000 calc(50% - 540px), transparent calc(50% - 380px), transparent calc(50% + 380px), #000 calc(50% + 540px), #000 100%),
+    linear-gradient(
+      to right,
+      #000 0,
+      #000 calc(50% - 380px - var(--fsusblog-backdrop-feather)),
+      transparent calc(50% - 380px),
+      transparent calc(50% + 380px),
+      #000 calc(50% + 380px + var(--fsusblog-backdrop-feather)),
+      #000 100%
+    ),
     linear-gradient(to bottom, transparent 0, transparent var(--fsusblog-header-height), #000 calc(var(--fsusblog-header-height) + 72px), #000 calc(100% - 96px), transparent 100%);
   -webkit-mask-composite: source-in;
   mask-image:
-    linear-gradient(to right, #000 0, #000 calc(50% - 540px), transparent calc(50% - 380px), transparent calc(50% + 380px), #000 calc(50% + 540px), #000 100%),
+    linear-gradient(
+      to right,
+      #000 0,
+      #000 calc(50% - 380px - var(--fsusblog-backdrop-feather)),
+      transparent calc(50% - 380px),
+      transparent calc(50% + 380px),
+      #000 calc(50% + 380px + var(--fsusblog-backdrop-feather)),
+      #000 100%
+    ),
     linear-gradient(to bottom, transparent 0, transparent var(--fsusblog-header-height), #000 calc(var(--fsusblog-header-height) + 72px), #000 calc(100% - 96px), transparent 100%);
   mask-composite: intersect;
 }
@@ -179,21 +197,24 @@ html[data-theme-resolved="dark"],
   stroke-linecap: butt;
   stroke-linejoin: miter;
 }
-@media (max-width: 1100px) {
+@media (max-width: 960px) {
   .article-backdrop:not([data-preview-mode="desktop"]) {
+    --fsusblog-backdrop-mobile-scale: 0.82;
     position: absolute;
-    inset: auto 0 auto 0;
+    inset: auto 0 auto auto;
     inset-block-start: var(--fsusblog-header-height);
+    inline-size: min(100%, 420px);
     block-size: 320px;
     overflow: hidden;
-    -webkit-mask-image: radial-gradient(ellipse 86% 96% at 92% 18%, #000 0%, rgba(0, 0, 0, 0.72) 42%, rgba(0, 0, 0, 0.16) 72%, transparent 100%);
+    -webkit-mask-image: radial-gradient(ellipse 88% 92% at 86% 24%, #000 0%, rgba(0, 0, 0, 0.82) 42%, rgba(0, 0, 0, 0.22) 72%, transparent 100%);
     -webkit-mask-composite: source-over;
-    mask-image: radial-gradient(ellipse 86% 96% at 92% 18%, #000 0%, rgba(0, 0, 0, 0.72) 42%, rgba(0, 0, 0, 0.16) 72%, transparent 100%);
+    mask-image: radial-gradient(ellipse 88% 92% at 86% 24%, #000 0%, rgba(0, 0, 0, 0.82) 42%, rgba(0, 0, 0, 0.22) 72%, transparent 100%);
     mask-composite: add;
   }
   .article-backdrop:not([data-preview-mode="desktop"])[data-has-cover="1"] {
     inset-block-start: -1rem;
-    inset-inline: calc(-1 * var(--fsusblog-page-gutter));
+    inset-inline: auto calc(-1 * var(--fsusblog-page-gutter));
+    inline-size: min(calc(100% + 2 * var(--fsusblog-page-gutter)), 420px);
   }
 }
 .article-backdrop[data-preview-mode="desktop"] {
@@ -201,19 +222,22 @@ html[data-theme-resolved="dark"],
   inset: 0;
 }
 .article-backdrop[data-preview-mode="mobile"] {
+  --fsusblog-backdrop-mobile-scale: 0.82;
   position: absolute;
-  inset: auto 0 auto 0;
+  inset: auto 0 auto auto;
   inset-block-start: var(--fsusblog-header-height);
+  inline-size: min(100%, 420px);
   block-size: 320px;
   overflow: hidden;
-  -webkit-mask-image: radial-gradient(ellipse 86% 96% at 92% 18%, #000 0%, rgba(0, 0, 0, 0.72) 42%, rgba(0, 0, 0, 0.16) 72%, transparent 100%);
+  -webkit-mask-image: radial-gradient(ellipse 88% 92% at 86% 24%, #000 0%, rgba(0, 0, 0, 0.82) 42%, rgba(0, 0, 0, 0.22) 72%, transparent 100%);
   -webkit-mask-composite: source-over;
-  mask-image: radial-gradient(ellipse 86% 96% at 92% 18%, #000 0%, rgba(0, 0, 0, 0.72) 42%, rgba(0, 0, 0, 0.16) 72%, transparent 100%);
+  mask-image: radial-gradient(ellipse 88% 92% at 86% 24%, #000 0%, rgba(0, 0, 0, 0.82) 42%, rgba(0, 0, 0, 0.22) 72%, transparent 100%);
   mask-composite: add;
 }
 .article-backdrop[data-preview-mode="mobile"][data-has-cover="1"] {
   inset-block-start: -1rem;
-  inset-inline: calc(-1 * var(--fsusblog-page-gutter));
+  inset-inline: auto calc(-1 * var(--fsusblog-page-gutter));
+  inline-size: min(calc(100% + 2 * var(--fsusblog-page-gutter)), 420px);
 }
 @media print, (forced-colors: active) {
   .article-backdrop {

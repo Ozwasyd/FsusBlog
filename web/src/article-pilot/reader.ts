@@ -248,7 +248,7 @@ function setupReader(root: HTMLElement, coordinate: ArticleCoordinate, signal: A
     if (backdropSvg) {
       const desktopVb = backdropSvg.dataset.desktopViewbox || '0 0 1600 1000'
       const mobileVb = backdropSvg.dataset.mobileViewbox || desktopVb
-      const backdropMedia = matchMedia('(max-width: 1100px)')
+      const backdropMedia = matchMedia('(max-width: 960px)')
       const syncBackdropViewBox = () => {
         backdropSvg.setAttribute('viewBox', backdropMedia.matches ? mobileVb : desktopVb)
       }

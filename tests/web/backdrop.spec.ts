@@ -223,7 +223,7 @@ test('3 distinct published sample articles satisfy optical guardrails, SSR/SPA p
   const samples = JSON.parse(rawSamples) as Record<string, SampleMeta>
   const isMobile = info.project.name.startsWith('mobile-')
   const isDark = info.project.name.endsWith('-dark')
-  const maxCeiling = isDark ? 0.076 : 0.056
+  const maxCeiling = isDark ? 0.101 : 0.121
 
   const crashes: Error[] = []
   page.on('pageerror', error => crashes.push(error))
@@ -266,6 +266,7 @@ test('3 distinct published sample articles satisfy optical guardrails, SSR/SPA p
         position: cs.position,
         pointerEvents: cs.pointerEvents,
         opacity: Number.parseFloat(cs.opacity),
+        width: el.getBoundingClientRect().width,
         height: cs.height,
         overflow: cs.overflow,
         maskImage: cs.maskImage || cs.webkitMaskImage,
@@ -289,6 +290,7 @@ test('3 distinct published sample articles satisfy optical guardrails, SSR/SPA p
 
     if (isMobile) {
       expect(metrics.position).toBe('absolute')
+      expect(metrics.width).toBeLessThanOrEqual(420.5)
       expect(metrics.height).toBe('320px')
       expect(metrics.overflow).toBe('hidden')
       expect(metrics.viewBox).toBe(sample.mobileViewBox)

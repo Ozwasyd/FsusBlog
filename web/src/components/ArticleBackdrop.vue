@@ -17,7 +17,7 @@ const syncViewport = () => {
 
 onMounted(() => {
   if (props.previewMode) return
-  mediaQuery = window.matchMedia('(max-width: 1100px)')
+  mediaQuery = window.matchMedia('(max-width: 960px)')
   syncViewport()
   mediaQuery.addEventListener('change', syncViewport)
 })

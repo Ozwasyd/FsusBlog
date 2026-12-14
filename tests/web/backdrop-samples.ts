@@ -17,9 +17,9 @@ When piecewise functions govern peripheral linework across the normalized vertic
 
 ### Reading Column Purity
 
-On desktop viewports wider than \`1100px\`, a two-dimensional composite CSS mask excises the central \`760px\` reading column along with \`160px\` horizontal feather bands and vertical header clearance, guaranteeing zero stroke intersections behind body prose.
+On desktop viewports wider than \`960px\`, a two-dimensional composite CSS mask excises the central \`760px\` reading column along with adaptive horizontal feather bands and vertical header clearance, guaranteeing zero stroke intersections behind body prose.
 
-On mobile and narrow viewports (\`<= 1100px\`), the same baked binary vector pack crops to a per-article \`mobileViewBox\` within a \`320px\` non-fixed hero band that naturally scrolls away as reading begins, preventing dynamic viewport-bar jitter and preserving \`position: sticky\` navigation.
+On mobile and narrow viewports (\`<= 960px\`), the same baked binary vector pack crops to a per-article \`mobileViewBox\` within a right-anchored \`<= 420px × 320px\` non-fixed hero band that matches desktop stroke density, naturally scrolls away as reading begins, prevents dynamic viewport-bar jitter, and preserves \`position: sticky\` navigation.
 
 ### Verification Notes
 
@@ -40,7 +40,7 @@ export const BACKDROP_SAMPLE_ARTICLES: readonly BackdropSampleArticle[] = [
       schema_version: 1,
       tone: 'neutral',
       intensity: 0.95,
-      mobileViewBox: [1020, 40, 560, 420],
+      mobileViewBox: [1050, 150, 520, 420],
       tolerance: 0.55,
       groups: [
         {
@@ -48,11 +48,11 @@ export const BACKDROP_SAMPLE_ARTICLES: readonly BackdropSampleArticle[] = [
           label: 'Left Shear Wing',
           beamCount: 7,
           frame: 'screen',
-          opacityExpr: '0.35 + 0.65 * (1 - abs(v))',
+          opacityExpr: '0.45 + 0.55 * (1 - abs(v))',
           anchors: [
-            { x: 200, y: 40 },
-            { x: 215, y: 500 },
-            { x: 195, y: 960 },
+            { x: 165, y: 40 },
+            { x: 180, y: 500 },
+            { x: 160, y: 960 },
           ],
           boundaries: [
             { t: 0.34, join: 'jump', smoothDelta: 0.04 },
@@ -71,14 +71,14 @@ export const BACKDROP_SAMPLE_ARTICLES: readonly BackdropSampleArticle[] = [
           label: 'Right Shear Wing',
           beamCount: 7,
           frame: 'screen',
-          opacityExpr: '0.35 + 0.65 * (1 - abs(v))',
+          opacityExpr: '0.45 + 0.55 * (1 - abs(v))',
           anchors: [
-            { x: 1390, y: 40 },
-            { x: 1370, y: 500 },
-            { x: 1405, y: 960 },
+            { x: 1435, y: 40 },
+            { x: 1415, y: 500 },
+            { x: 1445, y: 960 },
           ],
           boundaries: [
-            { t: 0.38, join: 'jump', smoothDelta: 0.04 },
+            { t: 0.36, join: 'jump', smoothDelta: 0.04 },
             { t: 0.68, join: 'jump', smoothDelta: 0.04 },
           ],
           segments: [
@@ -97,8 +97,8 @@ export const BACKDROP_SAMPLE_ARTICLES: readonly BackdropSampleArticle[] = [
     source: {
       schema_version: 1,
       tone: 'neutral',
-      intensity: 0.9,
-      mobileViewBox: [20, 60, 560, 420],
+      intensity: 0.92,
+      mobileViewBox: [1050, 125, 520, 420],
       tolerance: 0.5,
       groups: [
         {
@@ -106,11 +106,11 @@ export const BACKDROP_SAMPLE_ARTICLES: readonly BackdropSampleArticle[] = [
           label: 'Left Facet',
           beamCount: 7,
           frame: 'screen',
-          opacityExpr: '0.3 + 0.7 * (1 - abs(v) * 0.85)',
+          opacityExpr: '0.42 + 0.58 * (1 - abs(v) * 0.85)',
           anchors: [
-            { x: 210, y: 40 },
-            { x: 190, y: 500 },
-            { x: 220, y: 960 },
+            { x: 170, y: 40 },
+            { x: 150, y: 500 },
+            { x: 180, y: 960 },
           ],
           boundaries: [
             { t: 0.32, join: 'sharp', smoothDelta: 0.04 },
@@ -127,11 +127,11 @@ export const BACKDROP_SAMPLE_ARTICLES: readonly BackdropSampleArticle[] = [
           label: 'Right Facet',
           beamCount: 7,
           frame: 'screen',
-          opacityExpr: '0.3 + 0.7 * (1 - abs(v) * 0.85)',
+          opacityExpr: '0.42 + 0.58 * (1 - abs(v) * 0.85)',
           anchors: [
-            { x: 1390, y: 40 },
-            { x: 1410, y: 500 },
-            { x: 1380, y: 960 },
+            { x: 1430, y: 40 },
+            { x: 1450, y: 500 },
+            { x: 1420, y: 960 },
           ],
           boundaries: [
             { t: 0.32, join: 'sharp', smoothDelta: 0.04 },
@@ -154,7 +154,7 @@ export const BACKDROP_SAMPLE_ARTICLES: readonly BackdropSampleArticle[] = [
       schema_version: 1,
       tone: 'academic-blue',
       intensity: 1.0,
-      mobileViewBox: [960, 100, 620, 440],
+      mobileViewBox: [1040, 180, 540, 430],
       tolerance: 0.55,
       groups: [
         {
@@ -162,13 +162,13 @@ export const BACKDROP_SAMPLE_ARTICLES: readonly BackdropSampleArticle[] = [
           label: 'Left Harmonic Flow',
           beamCount: 8,
           frame: 'spine',
-          opacityExpr: '0.28 + 0.72 * pow(1 - abs(v), 1.3)',
+          opacityExpr: '0.42 + 0.58 * pow(1 - abs(v), 1.25)',
           anchors: [
-            { x: 240, y: 30 },
-            { x: 170, y: 280 },
-            { x: 250, y: 560 },
-            { x: 185, y: 820 },
-            { x: 225, y: 970 },
+            { x: 200, y: 30 },
+            { x: 130, y: 280 },
+            { x: 210, y: 560 },
+            { x: 145, y: 820 },
+            { x: 185, y: 970 },
           ],
           boundaries: [
             { t: 0.42, join: 'smooth', smoothDelta: 0.09 },
@@ -185,13 +185,13 @@ export const BACKDROP_SAMPLE_ARTICLES: readonly BackdropSampleArticle[] = [
           label: 'Right Harmonic Flow',
           beamCount: 8,
           frame: 'spine',
-          opacityExpr: '0.28 + 0.72 * pow(1 - abs(v), 1.3)',
+          opacityExpr: '0.42 + 0.58 * pow(1 - abs(v), 1.25)',
           anchors: [
-            { x: 1360, y: 30 },
-            { x: 1435, y: 290 },
-            { x: 1345, y: 560 },
-            { x: 1420, y: 815 },
-            { x: 1375, y: 970 },
+            { x: 1400, y: 30 },
+            { x: 1475, y: 290 },
+            { x: 1385, y: 560 },
+            { x: 1460, y: 815 },
+            { x: 1415, y: 970 },
           ],
           boundaries: [
             { t: 0.42, join: 'smooth', smoothDelta: 0.09 },

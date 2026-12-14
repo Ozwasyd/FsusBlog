@@ -8,7 +8,7 @@ export const BACKDROP_MAX_BEAMS_PER_GROUP = 48
 export const BACKDROP_MAX_TOTAL_BEAMS = 128
 export const BACKDROP_MAX_SEGMENTS = 16
 export const BACKDROP_MAX_ANCHORS = 32
-export const BACKDROP_DEFAULT_MOBILE_VIEWBOX: readonly [number, number, number, number] = [920, 40, 620, 420]
+export const BACKDROP_DEFAULT_MOBILE_VIEWBOX: readonly [number, number, number, number] = [1040, 120, 520, 420]
 
 export type JoinMode = 'jump' | 'sharp' | 'smooth'
 export type CoordFrame = 'screen' | 'spine'

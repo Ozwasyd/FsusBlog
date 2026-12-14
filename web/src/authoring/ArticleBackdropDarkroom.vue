@@ -184,7 +184,7 @@ const coverSrc = computed(() => {
 })
 
 const effectiveCeilingPct = computed(() => {
-  const ceiling = previewTheme.value === 'dark' ? 0.075 : 0.055
+  const ceiling = previewTheme.value === 'dark' ? 0.10 : 0.12
   return (ceiling * source.value.intensity * 100).toFixed(2)
 })
 
