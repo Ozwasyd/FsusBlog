@@ -1635,10 +1635,11 @@ void run_http3_response_room(bool file) {
     for (std::size_t i = 0; i < cap; ++i) (*body)[i] = static_cast<std::uint8_t>(i * 57 + i / 347);
     http::Response response;
     if (file) {
-        response.sendfile_fd = sys::FileFd::create_unlinked_temp();
-        response.sendfile_fd.pwrite_all(*body, file_base);
-        response.sendfile_offset = file_base;
-        response.sendfile_length = body->size();
+        auto& cold = response.ensure_cold();
+        cold.sendfile_fd = sys::FileFd::create_unlinked_temp();
+        cold.sendfile_fd.pwrite_all(*body, file_base);
+        cold.sendfile_offset = file_base;
+        cold.sendfile_length = body->size();
     } else {
         response = http::Response::aeds_shared(body, std::span(*body));
     }
@@ -2298,15 +2299,16 @@ void test_http3_qpack_and_connection() {
                 http::Response r;
                 r.status = 200;
                 r.set_content_type("application/octet-stream");
-                r.sendfile_fd = std::move(fd);
-                r.sendfile_offset = 0;
-                r.sendfile_length = file_bytes.size();
+                auto& cold = r.ensure_cold();
+                cold.sendfile_fd = std::move(fd);
+                cold.sendfile_offset = 0;
+                cold.sendfile_length = file_bytes.size();
                 if (req.path != "/asset-window") {
-                    r.sendfile_burst_bytes = 32 * 1024;
-                    r.sendfile_pace_bytes_per_sec = 512 * 1024;
+                    cold.sendfile_burst_bytes = 32 * 1024;
+                    cold.sendfile_pace_bytes_per_sec = 512 * 1024;
                 }
                 if (revocable) {
-                    r.sendfile_still_valid = [&]() { return file_valid_flag.load(std::memory_order_relaxed); };
+                    cold.sendfile_still_valid = [&]() { return file_valid_flag.load(std::memory_order_relaxed); };
                 }
                 return r;
             }
@@ -3578,6 +3580,99 @@ void test_phase51_quic_psk_resumption_qpack_and_direct_tx() {
         require(dw.has_pending_nonblocking() && dw.poll_dirty(),
                 "DirWatcher detects atomic rename immediately and non-destructively via has_pending_nonblocking()");
         require(!dw.has_pending_nonblocking(), "DirWatcher returns clean after poll_dirty()");
+    }
+
+    // 5. QPACK fast encoders bit-exact parity + Multi-tail O(1) Router parity & literal precedence
+    {
+        std::vector<std::uint8_t> generic_wire, fast_wire;
+        http3::qpack::ResponseEncoder ge(generic_wire), fe(fast_wire);
+        const auto pre_alt = http3::qpack::ResponseEncoder::preencode_known_lower("alt-svc", "h3=\":443\"; ma=86400");
+        require(ge.begin(200) &&
+                ge.append("content-type", "application/octet-stream") &&
+                ge.append("content-length", "2048") &&
+                ge.append("cache-control", "public, max-age=31536000, immutable") &&
+                ge.append("vary", "Accept-Encoding") &&
+                ge.append("x-fsus-search-index-generation", "42") &&
+                ge.append("x-fsus-public-article-media", "1") &&
+                ge.append("alt-svc", "h3=\":443\"; ma=86400") &&
+                ge.append("x-fsus-trace-id", "0123456789abcdef0123456789abcdef") &&
+                ge.append_static_security_headers_with_hsts(),
+                "Generic QPACK encode succeeds");
+        require(fe.begin(200) &&
+                fe.append_content_type_known(http2::hpack::KnownContentType::Aeds) &&
+                fe.append_content_length(2048) &&
+                fe.append_fast_header(36, "cache-control", "public, max-age=31536000, immutable") &&
+                fe.append_fast_header(59, "vary", "Accept-Encoding") &&
+                fe.append_search_index_generation("42") &&
+                fe.append_public_article_media("1") &&
+                fe.append_preencoded(pre_alt.wire, pre_alt.list_bytes) &&
+                fe.append_trace_id("0123456789abcdef0123456789abcdef") &&
+                fe.append_static_security_headers_with_hsts(),
+                "Fast QPACK encode succeeds");
+        require(generic_wire == fast_wire && ge.header_list_bytes() == fe.header_list_bytes(),
+                "QPACK fast content-type/trace-id/generation/media/alt-svc encoders are bit-exact with generic append()");
+
+        // Verify all 18 KnownContentType entries round-trip identically through QPACK & HPACK
+        for (std::size_t i = 0; i < http2::hpack::kKnownContentTypes.size(); ++i) {
+            const auto kind = static_cast<http2::hpack::KnownContentType>(i);
+            std::vector<std::uint8_t> qw, hw;
+            http3::qpack::ResponseEncoder qe(qw);
+            http2::hpack::ResponseEncoder he(hw);
+            require(qe.begin(200) && qe.append_content_type_known(kind), "QPACK KnownContentType encode");
+            require(he.begin(200) && he.append_content_type_known(kind), "HPACK KnownContentType encode");
+            std::vector<http3::qpack::Header> qd, hd;
+            http2::hpack::Decoder hdec;
+            require(http3::qpack::decode_field_section(qw, qd) == http3::qpack::DecodeStatus::Ok &&
+                    qd.size() == 2 && qd[1].name == "content-type" && qd[1].value == http2::hpack::kKnownContentTypes[i],
+                    "QPACK KnownContentType round-trips exact value");
+            require(hdec.decode(hw, hd) == http2::hpack::DecodeStatus::Ok &&
+                    hd.size() == 2 && hd[1].name == "content-type" && hd[1].value == http2::hpack::kKnownContentTypes[i],
+                    "HPACK KnownContentType round-trips exact value");
+        }
+
+        // Multi-tail O(1) Router parity & literal-before-param precedence
+        http::Router r;
+        auto mk = [](int tag) {
+            return [tag](const http::Request&) { return http::Response::text(std::to_string(tag)); };
+        };
+        const http::RouteMetadata fast_meta{http::RatePolicy::Query, false, false, true, false, true};
+        r.add(http::Method::Get, "/api/binary/article/{id}.aeds", mk(1), fast_meta);
+        r.add(http::Method::Get, "/api/binary/article/hot/{size}.aeds", mk(2), fast_meta);
+        r.add(http::Method::Get, "/api/binary/article/list/home/{page:int}/{size:int}.aeds", mk(3), fast_meta);
+        r.add(http::Method::Get, "/api/binary/article/{articleId:int}/related.aeds", mk(4), fast_meta);
+        r.add(http::Method::Get, "/api/binary/article/list/category/{id:int}/{page:int}/{size:int}.aeds", mk(5), fast_meta);
+        r.add(http::Method::Get, "/api/binary/tag/by-name.aeds", mk(6), fast_meta);
+        r.add(http::Method::Get, "/api/binary/tag/{id:int}.aeds", mk(7), fast_meta);
+
+        std::vector<std::pair<std::string, std::string>> params;
+        auto check_route = [&](std::string_view path, int expect_tag, std::size_t expect_nparams,
+                               std::string_view k0 = {}, std::string_view v0 = {},
+                               std::string_view k1 = {}, std::string_view v1 = {},
+                               std::string_view k2 = {}, std::string_view v2 = {}) {
+            auto m = r.match(http::Method::Get, path, params);
+            require(m.handler != nullptr && m.meta.nonblocking_fast_path && r.is_nonblocking_fast_path(http::Method::Get, path),
+                    "Multi-tail route matches and reports nonblocking_fast_path");
+            http::Request dummy;
+            auto resp = (*m.handler)(dummy);
+            require(std::string_view(reinterpret_cast<const char*>(resp.owned_body.data()), resp.owned_body.size()) == std::to_string(expect_tag),
+                    "Multi-tail route dispatches expected handler");
+            require(params.size() == expect_nparams, "Multi-tail route param count matches");
+            if (expect_nparams >= 1) require(params[0].first == k0 && params[0].second == v0, "Param 0 matches");
+            if (expect_nparams >= 2) require(params[1].first == k1 && params[1].second == v1, "Param 1 matches");
+            if (expect_nparams >= 3) require(params[2].first == k2 && params[2].second == v2, "Param 2 matches");
+        };
+        check_route("/api/binary/article/123.aeds", 1, 1, "id", "123");
+        check_route("/api/binary/article/hot/10.aeds", 2, 1, "size", "10");
+        check_route("/api/binary/article/list/home/2/20.aeds", 3, 2, "page", "2", "size", "20");
+        check_route("/api/binary/article/42/related.aeds", 4, 1, "articleId", "42");
+        check_route("/api/binary/article/list/category/7/3/15.aeds", 5, 3, "id", "7", "page", "3", "size", "15");
+        check_route("/api/binary/tag/by-name.aeds", 6, 0);
+        check_route("/api/binary/tag/99.aeds", 7, 1, "id", "99");
+        // Verify literal precedence over param+lit: /api/binary/article/hot/related.aeds hits /hot/{size}.aeds (tag 2), NOT /{articleId}/related.aeds!
+        check_route("/api/binary/article/hot/related.aeds", 2, 1, "size", "related");
+        // Verify wrong method produces 405 cleanly via DFS fallback
+        auto m405 = r.match(http::Method::Post, "/api/binary/article/list/home/1/10.aeds", params);
+        require(!m405.handler && m405.path_matched_other_method, "Wrong method on multi-tail route still reports 405");
     }
 
     std::cout << "  [PASS] Phase 51 QUIC Stateless PSK Resumption (full=" << full_tx

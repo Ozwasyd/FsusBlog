@@ -87,7 +87,9 @@ const http::Response& shared_pin_sentinel() noexcept {
     switch (id) {
         case Id::CacheControl: return 24;
         case Id::ContentEncoding: return 26;
+        case Id::ContentLanguage: return 27;
         case Id::ETag: return 34;
+        case Id::Location: return 46;
         case Id::RetryAfter: return 53;
         case Id::Vary: return 59;
         default: return 0;
@@ -141,6 +143,9 @@ Connection::Connection(Config cfg) noexcept
       alt_svc_header_(std::move(cfg.alt_svc_header)) {
     advertised_max_streams_ = target_streams_for(pressure_);
     acked_max_streams_ = advertised_max_streams_;
+    if (!alt_svc_header_.empty()) {
+        try { alt_svc_wire_ = hpack::ResponseEncoder::preencode_known_lower("alt-svc", alt_svc_header_); } catch (...) {}
+    }
 }
 
 void Connection::reset_for_reuse(Config cfg) noexcept {
@@ -167,7 +172,13 @@ void Connection::reset_for_reuse(Config cfg) noexcept {
     adaptive_bdp_ = cfg.adaptive_bdp;
     is_tls_ = cfg.is_tls;
     inline_single_frame_data_ = cfg.inline_single_frame_data;
-    alt_svc_header_ = std::move(cfg.alt_svc_header);
+    if (alt_svc_header_ != cfg.alt_svc_header) {
+        alt_svc_header_ = std::move(cfg.alt_svc_header);
+        alt_svc_wire_ = {};
+        if (!alt_svc_header_.empty()) {
+            try { alt_svc_wire_ = hpack::ResponseEncoder::preencode_known_lower("alt-svc", alt_svc_header_); } catch (...) {}
+        }
+    }
 
     ping_probe_in_flight_ = false;
     ping_probe_payload_.fill(0);
@@ -618,8 +629,8 @@ bool Connection::respond(std::size_t slot, http::Response&& response, SinkRef si
     }
 
     auto& stream = streams_[slot];
-    const bool is_file = response.sendfile_fd.valid();
-    const std::size_t size = is_file ? response.sendfile_length : body(response).size();
+    const bool is_file = response.has_sendfile();
+    const std::size_t size = is_file ? response.sendfile_length() : body(response).size();
     const bool no_content = response.status == 204 || response.status == 304;
     const bool end = no_content || stream.method == http::Method::Head || size == 0;
     const std::size_t owned_cost = (end || is_file) ? 0 : owned_response_cost(response);
@@ -639,7 +650,12 @@ bool Connection::respond(std::size_t slot, http::Response&& response, SinkRef si
         return stream_error(sink, id, Internal);
     }
     if (!no_content) {
-        if (const auto type = response.content_type(); !type.empty() && !encoder.append_content_type(type)) {
+        const auto ct_kind = response.content_type_kind();
+        if (ct_kind != http::Response::ContentTypeKind::Custom) [[likely]] {
+            if (!encoder.append_content_type_known(ct_kind)) {
+                return stream_error(sink, id, Internal);
+            }
+        } else if (const auto type = response.content_type(); !type.empty() && !encoder.append_content_type(type)) {
             return stream_error(sink, id, Internal);
         }
         if (!encoder.append_content_length(size)) {
@@ -655,6 +671,8 @@ bool Connection::respond(std::size_t slot, http::Response&& response, SinkRef si
             ok = encoder.append_static_name(static_idx, fh.value());
         } else if (fh.id == http::Response::FastHeaderId::SearchIndexGeneration) {
             ok = encoder.append_search_index_generation(fh.value());
+        } else if (fh.id == http::Response::FastHeaderId::PublicArticleMediaPresent) {
+            ok = encoder.append_public_article_media(fh.value());
         } else {
             ok = encoder.append_known_lower(http::Response::fast_header_lower_name(fh.id), fh.value());
         }
@@ -707,10 +725,19 @@ bool Connection::respond(std::size_t slot, http::Response&& response, SinkRef si
         }
     }
 
-    const std::string_view eff_alt_svc = !meta.alt_svc.empty() ? meta.alt_svc : std::string_view(alt_svc_header_);
-    if (!has_alt_svc && !eff_alt_svc.empty()) {
-        if (!encoder.append_known_lower("alt-svc", eff_alt_svc)) {
-            return stream_error(sink, id, Internal);
+    if (!has_alt_svc) {
+        if (!meta.alt_svc.empty()) {
+            if (!encoder.append_known_lower("alt-svc", meta.alt_svc)) {
+                return stream_error(sink, id, Internal);
+            }
+        } else if (!alt_svc_wire_.wire.empty()) {
+            if (!encoder.append_preencoded(alt_svc_wire_.wire, alt_svc_wire_.list_bytes)) {
+                return stream_error(sink, id, Internal);
+            }
+        } else if (!alt_svc_header_.empty()) {
+            if (!encoder.append_known_lower("alt-svc", alt_svc_header_)) {
+                return stream_error(sink, id, Internal);
+            }
         }
     }
 
@@ -754,13 +781,14 @@ bool Connection::respond(std::size_t slot, http::Response&& response, SinkRef si
         buffered_ -= stream.received;
         stream.received = 0;
         stream.request.reset_non_headers_for_reuse();
+        auto* cold = response.cold();
         stream.file = std::make_unique<FileStream>();
-        stream.file->fd = std::make_shared<sys::FileFd>(std::move(response.sendfile_fd));
-        stream.file->offset = response.sendfile_offset;
-        stream.file->length = response.sendfile_length;
-        stream.file->burst_bytes = response.sendfile_burst_bytes;
-        stream.file->pace_bytes_per_sec = response.sendfile_pace_bytes_per_sec;
-        stream.file->still_valid = std::move(response.sendfile_still_valid);
+        stream.file->fd = std::make_shared<sys::FileFd>(std::move(cold->sendfile_fd));
+        stream.file->offset = cold->sendfile_offset;
+        stream.file->length = cold->sendfile_length;
+        stream.file->burst_bytes = cold->sendfile_burst_bytes;
+        stream.file->pace_bytes_per_sec = cold->sendfile_pace_bytes_per_sec;
+        stream.file->still_valid = std::move(cold->sendfile_still_valid);
         stream.replied = true;
         replied_mask_ |= (ReadyMask{1} << slot);
         refresh_send_ready(slot);
@@ -916,7 +944,7 @@ bool Connection::accept(const FrameView& frame, SinkRef sink, DispatchRef dispat
             if (slot >= StreamCap) return stream_error(sink, last_stream_, Refused);
             if (slot >= streams_.size()) streams_.resize(slot + 1);
             auto& stream = streams_[slot];
-            stream.reset_for_reuse();
+            // Slot was freshly default-constructed or already reset in release()/error paths.
             const auto status = is_tls_
                 ? http::prepare_h3_request(headers_, header.end_stream, stream.request, stream.length)
                 : http::prepare_h2c_request(headers_, header.end_stream, stream.request, stream.length);

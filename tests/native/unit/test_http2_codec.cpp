@@ -1073,14 +1073,15 @@ void test_http2_file_prefetch() {
         http::Response r;
         r.status = id == 3 ? 206 : 200;
         r.set_content_type("application/octet-stream");
-        r.sendfile_fd = std::move(f);
-        r.sendfile_offset = offset;
-        r.sendfile_length = contents.size();
+        auto& cold = r.ensure_cold();
+        cold.sendfile_fd = std::move(f);
+        cold.sendfile_offset = offset;
+        cold.sendfile_length = contents.size();
         if (id == 3 || public_file) {
-            r.sendfile_burst_bytes = public_file ? public_burst : burst;
-            r.sendfile_pace_bytes_per_sec = 8 * 1024 * 1024;
+            cold.sendfile_burst_bytes = public_file ? public_burst : burst;
+            cold.sendfile_pace_bytes_per_sec = 8 * 1024 * 1024;
         }
-        if (id == 7 || id == 15) r.sendfile_still_valid = [&valid] { return valid; };
+        if (id == 7 || id == 15) cold.sendfile_still_valid = [&valid] { return valid; };
         return r;
     };
 
@@ -1576,13 +1577,14 @@ void test_http2_late_completion() {
           connection.pump(sink) == 5 && frames == before + 2,
           "Late HTTP/2 completion cannot emit data on a cancelled stream");
     http::Response stale_file;
-    stale_file.sendfile_fd = sys::FileFd::create_unlinked_temp();
-    const auto stale_fd = stale_file.sendfile_fd.native();
-    stale_file.sendfile_fd.write_all(as_bytes("late"));
-    stale_file.sendfile_length = 4;
+    auto& stale_cold = stale_file.ensure_cold();
+    stale_cold.sendfile_fd = sys::FileFd::create_unlinked_temp();
+    const auto stale_fd = stale_cold.sendfile_fd.native();
+    stale_cold.sendfile_fd.write_all(as_bytes("late"));
+    stale_cold.sendfile_length = 4;
     check(connection.complete(1, std::move(stale_file), sink), "Discard a late file response");
     std::array<std::uint8_t, 4> discarded{};
-    check(!stale_file.sendfile_fd.valid() && sys::pread_fd(stale_fd, discarded, 0) < 0,
+    check(!stale_file.has_sendfile() && sys::pread_fd(stale_fd, discarded, 0) < 0,
           "A cancelled stream releases its discarded response descriptor");
 }
 
@@ -1920,9 +1922,13 @@ void test_http2_phase12_slab_shared_pin_and_fast_headers() {
         r.set_header("ETag", oversized_etag);
         check(r.header("ETag") == oversized_etag && r.fast_etag().empty() && r.headers.size() == 1,
               "Oversized >104B ETag evicts inline buffer and spills cleanly to vector");
-        r.set_header("Cache-Control", std::string(45, 'c'));
-        check(r.header("Cache-Control") == std::string(45, 'c') && r.fast_headers().size() == 3,
-              "Overwriting inline slot with >38B value evicts inline slot cleanly");
+        r.set_header("Cache-Control", "public, max-age=60, stale-while-revalidate=300");
+        check(r.header("Cache-Control") == "public, max-age=60, stale-while-revalidate=300" && r.fast_headers().size() == 4,
+              "46B Cache-Control stale-while-revalidate stays inline with zero spill");
+        const std::string oversized_cc(http::Response::kInlineFastHeaderMaxVal + 4, 'c');
+        r.set_header("Cache-Control", oversized_cc);
+        check(r.header("Cache-Control") == oversized_cc && r.fast_headers().size() == 3,
+              "Overwriting inline slot with >kInlineFastHeaderMaxVal value evicts inline slot cleanly");
         r.remove_header("Content-Encoding");
         check(!r.has_fast_content_encoding() && !r.header("Content-Encoding").has_value(),
               "remove_header clears inline Content-Encoding slot and mask bit");

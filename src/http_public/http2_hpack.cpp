@@ -12,7 +12,6 @@ namespace fsus::http2::hpack {
 namespace {
 
 struct FieldView { std::string_view name, value; };
-struct HuffmanCode { std::uint32_t bits; std::uint8_t width; };
 constexpr std::string_view StaticCspName = "content-security-policy";
 constexpr std::uint16_t StaticCspEntryBytes = 32 + StaticCspName.size() + StaticCspValue.size();
 static_assert(StaticCspEntryBytes <= DynamicCapacity);
@@ -580,6 +579,20 @@ consteval auto make_literal_name_prefix() {
 constexpr auto TraceIdNamePrefix = make_literal_name_prefix<TraceIdHeaderName>();
 constexpr std::string_view SearchIndexGenerationHeaderName = "x-fsus-search-index-generation";
 constexpr auto SearchIndexGenerationNamePrefix = make_literal_name_prefix<SearchIndexGenerationHeaderName>();
+constexpr std::string_view PublicArticleMediaHeaderName = "x-fsus-public-article-media";
+constexpr auto PublicArticleMediaNamePrefix = make_literal_name_prefix<PublicArticleMediaHeaderName>();
+
+consteval std::array<bool, 256> build_hpack_token_lut() noexcept {
+    std::array<bool, 256> t{};
+    for (int c = 'a'; c <= 'z'; ++c) t[static_cast<std::size_t>(c)] = true;
+    for (int c = 'A'; c <= 'Z'; ++c) t[static_cast<std::size_t>(c)] = true;
+    for (int c = '0'; c <= '9'; ++c) t[static_cast<std::size_t>(c)] = true;
+    for (char c : std::string_view("!#$%&'*+-.^`_|~")) {
+        t[static_cast<unsigned char>(c)] = true;
+    }
+    return t;
+}
+alignas(64) constexpr auto kHpackTokenLut = build_hpack_token_lut();
 
 void emit_value(std::vector<std::uint8_t>& out, std::string_view value, bool allow_huffman = true) {
     if (allow_huffman && value.size() >= 6) {
@@ -646,6 +659,41 @@ void huffman_encode_into(std::string_view input, std::uint8_t* dst) noexcept {
     writer.finish();
 }
 
+bool huffman_encode_hex32(std::string_view hex32, std::uint8_t* dst, std::size_t& out_len) noexcept {
+    if (hex32.size() != TraceIdHexLength) [[unlikely]] return false;
+    constexpr std::size_t group_size = 8;
+    constexpr unsigned valid_width_flag = 4;
+    auto* cursor = dst;
+    std::uint64_t acc = 0;
+    unsigned pending_bits = 0;
+    for (std::size_t group = 0; group < TraceIdHexLength; group += group_size) {
+        unsigned valid = valid_width_flag;
+        for (std::size_t i = 0; i < group_size; ++i) {
+            const auto packed = TraceIdHexCodes[static_cast<unsigned char>(hex32[group + i])];
+            const unsigned width = packed & 7u;
+            valid &= packed;
+            acc = (acc << width) | (packed >> 3u);
+            pending_bits += width;
+        }
+        if (valid == 0) [[unlikely]] return false;
+        auto word = acc << (64u - pending_bits);
+        if constexpr (std::endian::native == std::endian::little) {
+            word = std::byteswap(word);
+        } else if constexpr (std::endian::native != std::endian::big) {
+            return false;
+        }
+        std::memcpy(cursor, &word, sizeof(word));
+        cursor += pending_bits / 8u;
+        pending_bits %= 8u;
+    }
+    if (pending_bits != 0) {
+        const unsigned pad = 8u - pending_bits;
+        *cursor++ = static_cast<std::uint8_t>((acc << pad) | ((1u << pad) - 1u));
+    }
+    out_len = static_cast<std::size_t>(cursor - dst);
+    return true;
+}
+
 void StaticCspSlot::note_peer_table_size(std::uint32_t minimum, std::uint32_t final) noexcept {
     fits_ = final >= StaticCspEntryBytes;
     saw_unfit_ |= minimum < StaticCspEntryBytes || !fits_;
@@ -695,18 +743,18 @@ bool ResponseEncoder::append(std::string_view name, std::string_view value, bool
         value.size() > remaining_ - 32 - name.size()) return false;
     if (name.front() == ':') return false;
     const auto index = find_static_name(name);
-    // A full static match already proves the name is a valid HTTP token.
+    // A full static match already proves the name is a valid HTTP token and not a hop-by-hop header (except idx 57: transfer-encoding).
     if (index == 0) {
         for (unsigned char c : name) {
-            const auto lc = lower(c);
-            if ((lc >= 'a' && lc <= 'z') || (c >= '0' && c <= '9')) continue;
-            if (std::string_view("!#$%&'*+-.^`_|~").find(static_cast<char>(c)) == std::string_view::npos) return false;
+            if (!kHpackTokenLut[c]) return false;
         }
+        if (same_lower_name(name, "connection") ||
+            same_lower_name(name, "keep-alive") || same_lower_name(name, "proxy-connection") ||
+            same_lower_name(name, "upgrade") || same_lower_name(name, "te")) return false;
+    } else if (index == 57) {
+        return false;
     }
     if (!valid_response_value(value)) return false;
-    if (index == 57 || same_lower_name(name, "connection") ||
-        same_lower_name(name, "keep-alive") || same_lower_name(name, "proxy-connection") ||
-        same_lower_name(name, "upgrade") || same_lower_name(name, "te")) return false;
     if (index == 23 || index == 32 || index == 49 || index == 55) never_index = true;
 
     // With our list budget the total encoded bytes always fit: the 32-byte
@@ -725,48 +773,107 @@ bool ResponseEncoder::append_static_name(std::uint8_t static_idx, std::string_vi
     if (!started_ || fields_ >= MaxFields || static_idx == 0 || static_idx >= StaticTable.size() ||
         static_idx == 57) return false;
     const std::size_t name_len = StaticTable[static_idx].name.size();
-    if (remaining_ < 32 || name_len > remaining_ - 32 || value.size() > remaining_ - 32 - name_len) return false;
+    const std::size_t cost = 32 + name_len + value.size();
+    if (remaining_ < cost) return false;
+
+    if (!never_index) {
+        struct PreStatic {
+            std::array<std::uint8_t, 56> wire{};
+            std::uint8_t len = 0;
+        };
+        auto build_pre = [](std::uint8_t sidx, std::string_view v) {
+            PreStatic p{};
+            std::vector<std::uint8_t> tmp;
+            emit_int(tmp, 4, 0, sidx);
+            emit_value(tmp, v, true);
+            p.len = static_cast<std::uint8_t>(tmp.size());
+            std::memcpy(p.wire.data(), tmp.data(), tmp.size());
+            return p;
+        };
+        if (static_idx == 24) {
+            // Cache-Control hot values
+            static const PreStatic kNoStore = build_pre(24, "no-store");
+            static const PreStatic kImmutable = build_pre(24, "public, max-age=31536000, immutable");
+            static const PreStatic kSwr = build_pre(24, "public, max-age=60, stale-while-revalidate=300");
+            static const PreStatic kPrivNoStore = build_pre(24, "private, no-store");
+            const PreStatic* hit = nullptr;
+            if (value == "no-store") hit = &kNoStore;
+            else if (value == "public, max-age=31536000, immutable") hit = &kImmutable;
+            else if (value == "public, max-age=60, stale-while-revalidate=300") hit = &kSwr;
+            else if (value == "private, no-store") hit = &kPrivNoStore;
+            if (hit) [[likely]] {
+                out_.insert(out_.end(), hit->wire.data(), hit->wire.data() + hit->len);
+                remaining_ -= cost;
+                ++fields_;
+                return true;
+            }
+        } else if (static_idx == 26 && value == "gzip") [[likely]] {
+            static const PreStatic kGzip = build_pre(26, "gzip");
+            out_.insert(out_.end(), kGzip.wire.data(), kGzip.wire.data() + kGzip.len);
+            remaining_ -= cost;
+            ++fields_;
+            return true;
+        } else if (static_idx == 59 && value == "Accept-Encoding") [[likely]] {
+            static const PreStatic kVaryAe = build_pre(59, "Accept-Encoding");
+            out_.insert(out_.end(), kVaryAe.wire.data(), kVaryAe.wire.data() + kVaryAe.len);
+            remaining_ -= cost;
+            ++fields_;
+            return true;
+        }
+    }
+
     if (!valid_response_value(value)) return false;
     if (static_idx == 23 || static_idx == 32 || static_idx == 49 || static_idx == 55) never_index = true;
     emit_int(out_, 4, never_index ? 0x10 : 0, static_idx);
     emit_value(out_, value, !never_index);
-    remaining_ -= 32 + name_len + value.size();
+    remaining_ -= cost;
+    ++fields_;
+    return true;
+}
+
+namespace {
+
+struct FixedCtWire {
+    std::array<std::uint8_t, 56> wire{};
+    std::uint8_t wire_len = 0;
+    std::uint8_t list_bytes = 0;
+};
+
+const auto& fixed_ct_wire_table() {
+    static const auto kTable = [] {
+        std::array<FixedCtWire, kKnownContentTypes.size()> entries{};
+        for (std::size_t i = 0; i < kKnownContentTypes.size(); ++i) {
+            std::vector<std::uint8_t> tmp;
+            emit_int(tmp, 4, 0, 31);
+            emit_value(tmp, kKnownContentTypes[i], true);
+            entries[i].wire_len = static_cast<std::uint8_t>(tmp.size());
+            std::memcpy(entries[i].wire.data(), tmp.data(), tmp.size());
+            entries[i].list_bytes = static_cast<std::uint8_t>(32 + 12 + kKnownContentTypes[i].size());
+        }
+        return entries;
+    }();
+    return kTable;
+}
+
+} // namespace
+
+bool ResponseEncoder::append_content_type_known(KnownContentType kind) {
+    const auto idx = static_cast<std::size_t>(kind);
+    if (!started_ || fields_ >= MaxFields || idx >= kKnownContentTypes.size()) return false;
+    const auto& entry = fixed_ct_wire_table()[idx];
+    if (remaining_ < entry.list_bytes) return false;
+    out_.insert(out_.end(), entry.wire.data(), entry.wire.data() + entry.wire_len);
+    remaining_ -= entry.list_bytes;
     ++fields_;
     return true;
 }
 
 bool ResponseEncoder::append_content_type(std::string_view type) {
     if (!started_ || fields_ >= MaxFields) return false;
-    struct FixedCt {
-        std::string_view value;
-        std::array<std::uint8_t, 40> wire{};
-        std::size_t wire_len = 0;
-        std::size_t list_bytes = 0;
-    };
-    static const auto kFixed = [] {
-        constexpr std::array<std::string_view, 4> kTypes = {
-            "application/octet-stream",
-            "text/html; charset=utf-8",
-            "text/javascript; charset=utf-8",
-            "text/css; charset=utf-8",
-        };
-        std::array<FixedCt, 4> entries{};
-        for (std::size_t i = 0; i < kTypes.size(); ++i) {
-            std::vector<std::uint8_t> tmp;
-            ResponseEncoder enc(tmp);
-            (void)enc.begin(200);
-            const std::size_t w0 = tmp.size();
-            const std::size_t l0 = enc.header_list_bytes();
-            (void)enc.append_static_name(31, kTypes[i]);
-            entries[i].value = kTypes[i];
-            entries[i].wire_len = tmp.size() - w0;
-            std::memcpy(entries[i].wire.data(), tmp.data() + w0, entries[i].wire_len);
-            entries[i].list_bytes = enc.header_list_bytes() - l0;
-        }
-        return entries;
-    }();
-    for (const auto& entry : kFixed) {
-        if (type == entry.value) {
+    const auto& table = fixed_ct_wire_table();
+    for (std::size_t i = 0; i < kKnownContentTypes.size(); ++i) {
+        if (type == kKnownContentTypes[i]) {
+            const auto& entry = table[i];
             if (remaining_ < entry.list_bytes) return false;
             out_.insert(out_.end(), entry.wire.data(), entry.wire.data() + entry.wire_len);
             remaining_ -= entry.list_bytes;
@@ -863,6 +970,48 @@ bool ResponseEncoder::append_search_index_generation(std::string_view value) {
     remaining_ -= name_cost + value.size();
     ++fields_;
     return true;
+}
+
+bool ResponseEncoder::append_public_article_media(std::string_view value) {
+    constexpr std::size_t name_cost = 32 + PublicArticleMediaHeaderName.size();
+    if (!started_ || fields_ >= MaxFields || remaining_ < name_cost ||
+        value.size() > remaining_ - name_cost) return false;
+    if (value == "1" || value == "0") [[likely]] {
+        out_.insert(out_.end(), PublicArticleMediaNamePrefix.begin(), PublicArticleMediaNamePrefix.end());
+        out_.push_back(1u);
+        out_.push_back(static_cast<std::uint8_t>(value[0]));
+        remaining_ -= name_cost + 1;
+        ++fields_;
+        return true;
+    }
+    if (!valid_response_value(value)) return false;
+    out_.insert(out_.end(), PublicArticleMediaNamePrefix.begin(), PublicArticleMediaNamePrefix.end());
+    emit_value(out_, value);
+    remaining_ -= name_cost + value.size();
+    ++fields_;
+    return true;
+}
+
+bool ResponseEncoder::append_preencoded(std::span<const std::uint8_t> wire, std::size_t list_bytes) {
+    if (!started_ || fields_ >= MaxFields || remaining_ < list_bytes) return false;
+    out_.insert(out_.end(), wire.begin(), wire.end());
+    remaining_ -= list_bytes;
+    ++fields_;
+    return true;
+}
+
+PreencodedHeader ResponseEncoder::preencode_known_lower(std::string_view lower_name, std::string_view value) {
+    PreencodedHeader out{};
+    if (lower_name.empty() || !valid_response_value(value)) return out;
+    out.wire.reserve(lower_name.size() + value.size() + 8);
+    ResponseEncoder enc(out.wire);
+    if (!enc.begin(200)) return {};
+    const std::size_t w0 = out.wire.size();
+    const std::size_t l0 = enc.header_list_bytes();
+    if (!enc.append_known_lower(lower_name, value)) return {};
+    out.wire.erase(out.wire.begin(), out.wire.begin() + static_cast<std::ptrdiff_t>(w0));
+    out.list_bytes = enc.header_list_bytes() - l0;
+    return out;
 }
 
 bool ResponseEncoder::append_known_lower(std::string_view lower_name, std::string_view value, bool never_index) {

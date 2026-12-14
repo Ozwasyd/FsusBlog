@@ -1803,6 +1803,8 @@ std::optional<AcceptedClient> accept_nonblocking(int listener_fd) {
         client.remote_ip = ipbuf;
         client.remote_port = ntohs(a4->sin_port);
         std::uint32_t host_ip = ntohl(a4->sin_addr.s_addr);
+        client.remote_ipv4 = host_ip;
+        client.has_ipv4 = true;
         client.is_loopback = ((host_ip & 0xFF000000u) == 0x7F000000u);
     } else if (ss.ss_family == AF_INET6) {
         const auto* a6 = reinterpret_cast<const struct sockaddr_in6*>(&ss);
@@ -1814,7 +1816,10 @@ std::optional<AcceptedClient> accept_nonblocking(int listener_fd) {
         } else if (IN6_IS_ADDR_V4MAPPED(&a6->sin6_addr)) {
             std::uint32_t v4;
             std::memcpy(&v4, &a6->sin6_addr.s6_addr[12], 4);
-            client.is_loopback = ((ntohl(v4) & 0xFF000000u) == 0x7F000000u);
+            const std::uint32_t host_ip = ntohl(v4);
+            client.remote_ipv4 = host_ip;
+            client.has_ipv4 = true;
+            client.is_loopback = ((host_ip & 0xFF000000u) == 0x7F000000u);
         }
     }
     return client;

@@ -157,6 +157,8 @@ public:
     std::string path;
     std::string raw_query;
     std::string remote_ip;
+    std::uint32_t remote_ipv4 = 0;
+    bool has_remote_ipv4 = false;
     bool peer_is_loopback = false;
     bool is_https = false;
     bool on_reactor_thread = false;
@@ -228,6 +230,8 @@ public:
         path.clear();
         raw_query.clear();
         remote_ip.clear();
+        remote_ipv4 = 0;
+        has_remote_ipv4 = false;
         peer_is_loopback = false;
         is_https = false;
         on_reactor_thread = false;
@@ -289,35 +293,46 @@ public:
 
     int status = 200;
 
+    using ContentTypeKind = http2::hpack::KnownContentType;
+
 private:
-    enum class ContentTypeKind : std::uint8_t { Aeds, Html, JavaScript, Css, Plain, Json, Custom };
-    static constexpr std::array<std::string_view, static_cast<std::size_t>(ContentTypeKind::Custom)> kFixedContentTypes = {
-        wire::Aeds::ContentType,
-        "text/html; charset=utf-8",
-        "text/javascript; charset=utf-8",
-        "text/css; charset=utf-8",
-        "text/plain; charset=utf-8",
-        "application/json; charset=utf-8",
-    };
+    static constexpr auto& kFixedContentTypes = http2::hpack::kKnownContentTypes;
 
     ContentTypeKind content_type_kind_ = ContentTypeKind::Aeds;
-    std::string custom_content_type_;
 
 public:
+    [[nodiscard]] ContentTypeKind content_type_kind() const noexcept {
+        return content_type_kind_;
+    }
+
     [[nodiscard]] std::string_view content_type() const noexcept {
-        if (content_type_kind_ == ContentTypeKind::Custom) return custom_content_type_;
+        if (content_type_kind_ == ContentTypeKind::Custom) [[unlikely]] {
+            return cold_ ? std::string_view(cold_->custom_content_type) : std::string_view{};
+        }
         return kFixedContentTypes[static_cast<std::size_t>(content_type_kind_)];
     }
 
+    void set_content_type_kind(ContentTypeKind kind) noexcept {
+        if (kind != ContentTypeKind::Custom) {
+            content_type_kind_ = kind;
+            if (cold_) [[unlikely]] cold_->custom_content_type.clear();
+        }
+    }
+
     void set_content_type(std::string_view type) {
+        if (type.empty()) {
+            content_type_kind_ = ContentTypeKind::Custom;
+            if (cold_) [[unlikely]] cold_->custom_content_type.clear();
+            return;
+        }
         const auto fixed = std::ranges::find(kFixedContentTypes, type);
         if (fixed == kFixedContentTypes.end()) {
-            // Own caller-supplied values, including an explicit empty media type.
-            custom_content_type_.assign(type);
+            ensure_cold().custom_content_type.assign(type);
+            content_type_kind_ = ContentTypeKind::Custom;
         } else {
-            custom_content_type_.clear();
+            if (cold_) [[unlikely]] cold_->custom_content_type.clear();
+            content_type_kind_ = static_cast<ContentTypeKind>(fixed - kFixedContentTypes.begin());
         }
-        content_type_kind_ = static_cast<ContentTypeKind>(fixed - kFixedContentTypes.begin());
     }
 
     enum class FastHeaderId : std::uint8_t {
@@ -331,11 +346,15 @@ public:
         SearchIndexPages = 7,
         RetryAfter = 8,
         Pragma = 9,
-        Count = 10,
+        XRobotsTag = 10,
+        Incremental = 11,
+        ContentLanguage = 12,
+        Location = 13,
+        Count = 14,
     };
 
     static constexpr std::size_t kInlineFastHeaders = 4;
-    static constexpr std::size_t kInlineFastHeaderMaxVal = 38;
+    static constexpr std::size_t kInlineFastHeaderMaxVal = 48;
     static constexpr std::size_t kInlineEtagMaxVal = 104;
 
     struct FastHeaderSlot {
@@ -357,6 +376,10 @@ public:
             case FastHeaderId::SearchIndexPages: return wire::headers::SearchIndexPages;
             case FastHeaderId::RetryAfter: return "Retry-After";
             case FastHeaderId::Pragma: return "Pragma";
+            case FastHeaderId::XRobotsTag: return "X-Robots-Tag";
+            case FastHeaderId::Incremental: return "Incremental";
+            case FastHeaderId::ContentLanguage: return "Content-Language";
+            case FastHeaderId::Location: return "Location";
             default: return {};
         }
     }
@@ -373,6 +396,10 @@ public:
             case FastHeaderId::SearchIndexPages: return "x-fsus-search-index-pages";
             case FastHeaderId::RetryAfter: return "retry-after";
             case FastHeaderId::Pragma: return "pragma";
+            case FastHeaderId::XRobotsTag: return "x-robots-tag";
+            case FastHeaderId::Incremental: return "incremental";
+            case FastHeaderId::ContentLanguage: return "content-language";
+            case FastHeaderId::Location: return "location";
             default: return {};
         }
     }
@@ -389,6 +416,10 @@ public:
             case FastHeaderId::SearchIndexPages: return "X-Fsus-Search-Index-Pages: ";
             case FastHeaderId::RetryAfter: return "Retry-After: ";
             case FastHeaderId::Pragma: return "Pragma: ";
+            case FastHeaderId::XRobotsTag: return "X-Robots-Tag: ";
+            case FastHeaderId::Incremental: return "Incremental: ";
+            case FastHeaderId::ContentLanguage: return "Content-Language: ";
+            case FastHeaderId::Location: return "Location: ";
             default: return {};
         }
     }
@@ -436,7 +467,6 @@ public:
 
     using DeferredReply = std::function<void(Response, std::exception_ptr)>;
     using DeferredRegistration = std::function<void(DeferredReply)>;
-    std::shared_ptr<const DeferredRegistration> deferred_registration;
 
     // The registration parks without a worker; resume posts the ready
     // continuation to the original server's general executor.
@@ -444,19 +474,49 @@ public:
     using DeferredResume = std::function<void(DeferredWork)>;
     using DeferredPost = std::function<bool(std::function<void()>)>;
     using DeferredWorkRegistration = std::function<void(const Request&, std::stop_token, DeferredResume, DeferredPost)>;
-    std::shared_ptr<const DeferredWorkRegistration> deferred_work;
-    [[nodiscard]] bool is_deferred() const noexcept { return deferred_registration || deferred_work; }
 
-    // A queued response owns its descriptor. Moving transfers ownership and
-    // copying duplicates a live descriptor without reopening a pathname.
-    sys::FileFd sendfile_fd;
-    std::uint64_t sendfile_offset = 0;
-    std::size_t sendfile_length = 0;
-    std::size_t sendfile_burst_bytes = 0;
-    std::size_t sendfile_pace_bytes_per_sec = 0;
-    std::function<bool()> sendfile_still_valid;
+    // Cold optional state (custom media type, async deferred continuations, kernel sendfile).
+    // Kept out-of-line behind one pointer so 99.9% of hot in-memory responses skip constructing,
+    // moving, and destroying std::string, 2x shared_ptr, FileFd, and 48B std::function.
+    struct ColdExt {
+        std::string custom_content_type;
+        std::shared_ptr<const DeferredRegistration> deferred_registration;
+        std::shared_ptr<const DeferredWorkRegistration> deferred_work;
+        // A queued response owns its descriptor. Moving transfers ownership and
+        // copying duplicates a live descriptor without reopening a pathname.
+        sys::FileFd sendfile_fd;
+        std::uint64_t sendfile_offset = 0;
+        std::size_t sendfile_length = 0;
+        std::size_t sendfile_burst_bytes = 0;
+        std::size_t sendfile_pace_bytes_per_sec = 0;
+        std::function<bool()> sendfile_still_valid;
+    };
+
+private:
+    std::unique_ptr<ColdExt> cold_;
+
+public:
+    [[nodiscard]] bool is_deferred() const noexcept {
+        return cold_ && (cold_->deferred_registration || cold_->deferred_work);
+    }
+    [[nodiscard]] bool has_sendfile() const noexcept {
+        return cold_ && cold_->sendfile_fd.valid();
+    }
+    [[nodiscard]] std::size_t sendfile_length() const noexcept {
+        return cold_ ? cold_->sendfile_length : 0;
+    }
+    [[nodiscard]] ColdExt* cold() noexcept { return cold_.get(); }
+    [[nodiscard]] const ColdExt* cold() const noexcept { return cold_.get(); }
+    [[nodiscard]] ColdExt& ensure_cold() {
+        if (!cold_) cold_ = std::make_unique<ColdExt>();
+        return *cold_;
+    }
+    void close_sendfile() noexcept {
+        if (cold_ && cold_->sendfile_fd.valid()) cold_->sendfile_fd.close();
+    }
 
     void set_header(std::string_view name, std::string_view value);
+    void set_fast_header(FastHeaderId id, std::string_view value);
     void remove_header(std::string_view name);
     void add_set_cookie(std::string_view name, std::string_view value, const CookieOptions& opts);
     void clear_cookie(std::string_view name, bool secure);

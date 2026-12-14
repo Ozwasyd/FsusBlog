@@ -103,14 +103,16 @@ public:
                                    std::int64_t now_ns,
                                    DispatchRef dispatch,
                                    OnStreamResetRef on_reset = {},
-                                   FileReaderRef read_file = {});
+                                   FileReaderRef read_file = {},
+                                   bool pump_after = true);
 
     // Zero-copy variant operating in place on the caller's mutable UDP RX buffer.
     [[nodiscard]] bool on_datagram_inplace(std::span<std::uint8_t> datagram,
                                            std::int64_t now_ns,
                                            DispatchRef dispatch,
                                            OnStreamResetRef on_reset = {},
-                                           FileReaderRef read_file = {});
+                                           FileReaderRef read_file = {},
+                                           bool pump_after = true);
 
     // Complete an asynchronously dispatched HTTP/3 request stream.
     [[nodiscard]] bool complete(std::uint64_t stream_id, http::Response response, ResponseMeta meta = {});
@@ -140,7 +142,12 @@ public:
 
     // Initiate RFC 9114 §5.2 graceful shutdown via HTTP/3 GOAWAY on the Control stream.
     void goaway();
-    void set_alt_svc(std::string alt_svc) { alt_svc_header_ = std::move(alt_svc); }
+    void set_alt_svc(std::string alt_svc) {
+        alt_svc_header_ = std::move(alt_svc);
+        alt_svc_wire_ = alt_svc_header_.empty()
+            ? qpack::PreencodedHeader{}
+            : qpack::ResponseEncoder::preencode_known_lower("alt-svc", alt_svc_header_);
+    }
     void apply_pressure(http::ServerPressureLevel level) noexcept { quic_.apply_pressure(level); }
 
     [[nodiscard]] bool is_established() const noexcept { return quic_.is_established(); }
@@ -265,6 +272,7 @@ private:
     std::vector<std::uint8_t> encoded_headers_;
     std::vector<std::uint8_t> file_scratch_;
     std::string alt_svc_header_;
+    qpack::PreencodedHeader alt_svc_wire_;
 
     [[nodiscard]] std::size_t find_req_slot(std::uint64_t sid) const noexcept;
     [[nodiscard]] RequestStream& open_req_slot(std::uint64_t sid);
@@ -274,7 +282,7 @@ private:
     bool process_control_stream(UniStreamState& us, bool fin);
     bool process_peer_bidi_stream(std::uint64_t sid, DispatchRef dispatch);
     bool finish_datagram(std::int64_t now_ns, DispatchRef dispatch,
-                         OnStreamResetRef on_reset, FileReaderRef read_file);
+                         OnStreamResetRef on_reset, FileReaderRef read_file, bool pump_after);
     bool emit_413_and_reject(std::uint64_t sid);
     bool respond_on_stream(RequestStream& st, http::Response&& response, ResponseMeta meta);
     bool append_request_data(RequestStream& st, std::span<const std::uint8_t> part);

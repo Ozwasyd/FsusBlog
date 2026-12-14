@@ -120,19 +120,20 @@ void test_http1_tls_file_pipeline() {
         fd.write_all(as_bytes("skip"));
         fd.write_all(as_bytes(payload));
         http::Response r;
-        r.sendfile_offset = 4;
-        r.sendfile_length = payload.size();
-        r.sendfile_burst_bytes = 80 * 1024 + 23;
-        r.sendfile_pace_bytes_per_sec = 8 * 1024 * 1024;
+        auto& cold = r.ensure_cold();
+        cold.sendfile_offset = 4;
+        cold.sendfile_length = payload.size();
+        cold.sendfile_burst_bytes = 80 * 1024 + 23;
+        cold.sendfile_pace_bytes_per_sec = 8 * 1024 * 1024;
         if (req.route_param("mode") == "revoke") {
             // The first read is authorized, then the snapshot is revoked before encryption.
-            r.sendfile_still_valid = [&] { return permits.fetch_add(1) == 0; };
+            cold.sendfile_still_valid = [&] { return permits.fetch_add(1) == 0; };
         } else if (req.route_param("mode") == "short") {
-            r.sendfile_offset = payload.size();
+            cold.sendfile_offset = payload.size();
         } else if (req.route_param("mode") == "overflow") {
-            r.sendfile_offset = std::numeric_limits<std::uint64_t>::max();
+            cold.sendfile_offset = std::numeric_limits<std::uint64_t>::max();
         }
-        r.sendfile_fd = std::move(fd);
+        cold.sendfile_fd = std::move(fd);
         return r;
     });
     router.add(http::Method::Get, "/next", [](const http::Request&) {
@@ -319,10 +320,11 @@ void test_http1_sendfile_revocation() {
     http::Router router;
     router.add(http::Method::Get, "/revoked", [&](const http::Request&) {
         http::Response r;
-        r.sendfile_fd = sys::FileFd::create_unlinked_temp();
-        r.sendfile_fd.write_all(as_bytes("revoked"));
-        r.sendfile_length = 7;
-        r.sendfile_still_valid = [&] { ++checks; return false; };
+        auto& cold = r.ensure_cold();
+        cold.sendfile_fd = sys::FileFd::create_unlinked_temp();
+        cold.sendfile_fd.write_all(as_bytes("revoked"));
+        cold.sendfile_length = 7;
+        cold.sendfile_still_valid = [&] { ++checks; return false; };
         return r;
     });
     http::HttpServer server(router, {});
@@ -351,7 +353,7 @@ void test_http1_deferred_lifecycle() {
     http::Router router;
     router.add(http::Method::Get, "/twice", [&](const auto&) {
         http::Response pending;
-        pending.deferred_registration = std::make_shared<http::Response::DeferredRegistration>([&](Reply reply) {
+        pending.ensure_cold().deferred_registration = std::make_shared<http::Response::DeferredRegistration>([&](Reply reply) {
             retained_reply.set_value(reply);
             reply(http::Response::text("first"), {});
             reply(http::Response::text("duplicate"), {});
@@ -361,7 +363,7 @@ void test_http1_deferred_lifecycle() {
     }, {http::RatePolicy::Query});
     router.add(http::Method::Get, "/retained", [&](const auto&) {
         http::Response pending;
-        pending.deferred_work = std::make_shared<http::Response::DeferredWorkRegistration>(
+        pending.ensure_cold().deferred_work = std::make_shared<http::Response::DeferredWorkRegistration>(
             [&](const auto&, std::stop_token, Resume resume, Post post) {
                 retained_work.set_value({std::move(resume), std::move(post)});
             });
@@ -369,13 +371,13 @@ void test_http1_deferred_lifecycle() {
     }, {http::RatePolicy::Query});
     router.add(http::Method::Get, "/parked", [&](const auto&) {
         http::Response pending;
-        pending.deferred_registration = std::make_shared<http::Response::DeferredRegistration>(
+        pending.ensure_cold().deferred_registration = std::make_shared<http::Response::DeferredRegistration>(
             [&](Reply reply) { parked_reply.set_value(std::move(reply)); });
         return pending;
     });
     router.add(http::Method::Get, "/work", [&](const auto&) {
         http::Response pending;
-        pending.deferred_work = std::make_shared<http::Response::DeferredWorkRegistration>(
+        pending.ensure_cold().deferred_work = std::make_shared<http::Response::DeferredWorkRegistration>(
             [&](const auto&, std::stop_token, Resume resume, Post post) {
                 parked_work.set_value({std::move(resume), std::move(post)});
             });
@@ -793,11 +795,12 @@ void test_http2_integrated_pipeline() {
         http::Response r;
         r.status = 200;
         r.set_content_type("application/octet-stream");
-        r.sendfile_fd = std::move(f);
-        r.sendfile_offset = 0;
-        r.sendfile_length = sf_payload.size();
-        r.sendfile_burst_bytes = 64 * 1024;
-        r.sendfile_pace_bytes_per_sec = 8 * 1024 * 1024;
+        auto& cold = r.ensure_cold();
+        cold.sendfile_fd = std::move(f);
+        cold.sendfile_offset = 0;
+        cold.sendfile_length = sf_payload.size();
+        cold.sendfile_burst_bytes = 64 * 1024;
+        cold.sendfile_pace_bytes_per_sec = 8 * 1024 * 1024;
         return r;
     }, {http::RatePolicy::None, false, false, false});
 
@@ -818,7 +821,7 @@ void test_http2_integrated_pipeline() {
     router.add(http::Method::Get, "/deferred-cancel", [&](const http::Request& req) {
         check(req.allow_deferred_response, "HTTP/2 worker dispatch enables deferred responses");
         http::Response pending;
-        pending.deferred_work = std::make_shared<http::Response::DeferredWorkRegistration>(
+        pending.ensure_cold().deferred_work = std::make_shared<http::Response::DeferredWorkRegistration>(
             [&](const http::Request&, std::stop_token cancel, http::Response::DeferredResume, http::Response::DeferredPost) {
                 deferred_entered.set_value();
                 std::jthread([cancel, &deferred_cancelled] {
@@ -1216,19 +1219,19 @@ void check_web_dist_replacements() {
     request.path = "/assets/main.js";
     auto previous = server.dispatch_through_pipeline(request);
     auto copied = previous;
-    require(copied.sendfile_fd.valid() && copied.sendfile_fd.native() != previous.sendfile_fd.native(),
+    require(copied.has_sendfile() && copied.cold()->sendfile_fd.native() != previous.cold()->sendfile_fd.native(),
             "Copying a file response independently owns the same opened file");
-    auto previous_fd = std::move(previous.sendfile_fd);
-    require(!previous.sendfile_fd.valid(), "A moved response never closes the transferred file");
+    auto previous_fd = std::move(previous.cold()->sendfile_fd);
+    require(!previous.has_sendfile(), "A moved response never closes the transferred file");
     require(previous.status == 200 && previous_fd.valid(), "Static response owns its open file");
     write(root / "assets/staged.js", "replacement script");
     fs::rename(root / "assets/staged.js", root / "assets/main.js");
     check_asset("/assets/main.js", "replacement script", "text/javascript; charset=utf-8", immutable);
-    require(previous.sendfile_length == previous_fd.fstat_info().size &&
+    require(previous.sendfile_length() == previous_fd.fstat_info().size &&
             std::ranges::equal(previous_fd.read_all(), as_bytes("first script")),
             "Pending response retains its selected version and matching length after a file rename");
     previous_fd.close();
-    require(std::ranges::equal(copied.sendfile_fd.read_all(), as_bytes("first script")),
+    require(std::ranges::equal(copied.cold()->sendfile_fd.read_all(), as_bytes("first script")),
             "A response copy survives both pathname replacement and original descriptor release");
 
     fs::rename(root, tmp / "retired");
@@ -1657,11 +1660,12 @@ void test_http_pipeline_router_gzip_and_live_reactor() {
         http::Response r;
         r.status = 200;
         r.set_content_type("application/octet-stream");
-        r.sendfile_fd = std::move(f);
-        r.sendfile_offset = 0;
-        r.sendfile_length = sf_payload.size();
-        r.sendfile_burst_bytes = 64 * 1024;
-        r.sendfile_pace_bytes_per_sec = 8 * 1024 * 1024;
+        auto& cold = r.ensure_cold();
+        cold.sendfile_fd = std::move(f);
+        cold.sendfile_offset = 0;
+        cold.sendfile_length = sf_payload.size();
+        cold.sendfile_burst_bytes = 64 * 1024;
+        cold.sendfile_pace_bytes_per_sec = 8 * 1024 * 1024;
         return r;
     }, {http::RatePolicy::None, false, false, true});
 

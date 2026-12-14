@@ -534,14 +534,22 @@ namespace {
         case 6:
             if (ascii_iequals(name, "Pragma")) return static_cast<int>(Response::FastHeaderId::Pragma);
             return -1;
+        case 8:
+            if (ascii_iequals(name, "Location")) return static_cast<int>(Response::FastHeaderId::Location);
+            return -1;
         case 11:
             if (ascii_iequals(name, "Retry-After")) return static_cast<int>(Response::FastHeaderId::RetryAfter);
+            if (ascii_iequals(name, "Incremental")) return static_cast<int>(Response::FastHeaderId::Incremental);
+            return -1;
+        case 12:
+            if (ascii_iequals(name, "X-Robots-Tag")) return static_cast<int>(Response::FastHeaderId::XRobotsTag);
             return -1;
         case 13:
             if (ascii_iequals(name, "Cache-Control")) return static_cast<int>(Response::FastHeaderId::CacheControl);
             return -1;
         case 16:
             if (ascii_iequals(name, "Content-Encoding")) return static_cast<int>(Response::FastHeaderId::ContentEncoding);
+            if (ascii_iequals(name, "Content-Language")) return static_cast<int>(Response::FastHeaderId::ContentLanguage);
             return -1;
         case 19:
             if (ascii_iequals(name, wire::headers::SearchTotal)) return static_cast<int>(Response::FastHeaderId::SearchTotal);
@@ -585,58 +593,70 @@ std::optional<std::string_view> Response::header(std::string_view name) const no
     return std::nullopt;
 }
 
-void Response::set_header(std::string_view name, std::string_view value) {
-    const int fast_id = classify_fast_response_header(name);
-    if (fast_id >= 0) {
-        const auto fid = static_cast<FastHeaderId>(fast_id);
-        if (fid == FastHeaderId::ETag) {
-            if (!value.empty() && value.size() <= kInlineEtagMaxVal) [[likely]] {
-                if (etag_inline_len_ == 0 && !headers.empty()) {
-                    std::erase_if(headers, [&](const HeaderPair& h) { return ascii_iequals(h.name, name); });
-                }
-                std::memcpy(etag_inline_, value.data(), value.size());
-                etag_inline_len_ = static_cast<std::uint8_t>(value.size());
-                return;
+void Response::set_fast_header(FastHeaderId fid, std::string_view value) {
+    if (fid == FastHeaderId::ETag) {
+        if (!value.empty() && value.size() <= kInlineEtagMaxVal) [[likely]] {
+            if (etag_inline_len_ == 0 && !headers.empty()) {
+                std::erase_if(headers, [&](const HeaderPair& h) { return ascii_iequals(h.name, "ETag"); });
             }
-            etag_inline_len_ = 0;
-        } else {
-            const std::uint16_t bit = static_cast<std::uint16_t>(1u << static_cast<unsigned>(fast_id));
-            if (value.size() <= kInlineFastHeaderMaxVal) {
-                if ((fast_header_mask_ & bit) != 0) {
-                    for (std::uint8_t i = 0; i < fast_header_count_; ++i) {
-                        if (fast_headers_[i].id == fid) {
-                            if (!value.empty()) std::memcpy(fast_headers_[i].val, value.data(), value.size());
-                            fast_headers_[i].len = static_cast<std::uint8_t>(value.size());
-                            return;
-                        }
-                    }
-                }
-                if (fast_header_count_ < kInlineFastHeaders) {
-                    if (!headers.empty()) {
-                        std::erase_if(headers, [&](const HeaderPair& h) { return ascii_iequals(h.name, name); });
-                    }
-                    auto& dst = fast_headers_[fast_header_count_++];
-                    dst.id = fid;
-                    if (!value.empty()) std::memcpy(dst.val, value.data(), value.size());
-                    dst.len = static_cast<std::uint8_t>(value.size());
-                    fast_header_mask_ |= bit;
-                    return;
-                }
-            }
-            // Value exceeds inline capacity or inline slots full: evict any inline copy before storing in vector.
+            std::memcpy(etag_inline_, value.data(), value.size());
+            etag_inline_len_ = static_cast<std::uint8_t>(value.size());
+            return;
+        }
+        etag_inline_len_ = 0;
+    } else {
+        const std::uint16_t bit = static_cast<std::uint16_t>(1u << static_cast<unsigned>(fid));
+        if (value.size() <= kInlineFastHeaderMaxVal) [[likely]] {
             if ((fast_header_mask_ & bit) != 0) {
                 for (std::uint8_t i = 0; i < fast_header_count_; ++i) {
                     if (fast_headers_[i].id == fid) {
-                        for (std::uint8_t j = i + 1; j < fast_header_count_; ++j) {
-                            fast_headers_[j - 1] = fast_headers_[j];
-                        }
-                        --fast_header_count_;
-                        fast_header_mask_ = static_cast<std::uint16_t>(fast_header_mask_ & ~bit);
-                        break;
+                        if (!value.empty()) std::memcpy(fast_headers_[i].val, value.data(), value.size());
+                        fast_headers_[i].len = static_cast<std::uint8_t>(value.size());
+                        return;
                     }
                 }
             }
+            if (fast_header_count_ < kInlineFastHeaders) [[likely]] {
+                if (!headers.empty()) {
+                    const std::string_view name = fast_header_name(fid);
+                    std::erase_if(headers, [&](const HeaderPair& h) { return ascii_iequals(h.name, name); });
+                }
+                auto& dst = fast_headers_[fast_header_count_++];
+                dst.id = fid;
+                if (!value.empty()) std::memcpy(dst.val, value.data(), value.size());
+                dst.len = static_cast<std::uint8_t>(value.size());
+                fast_header_mask_ |= bit;
+                return;
+            }
         }
+        if ((fast_header_mask_ & bit) != 0) {
+            for (std::uint8_t i = 0; i < fast_header_count_; ++i) {
+                if (fast_headers_[i].id == fid) {
+                    for (std::uint8_t j = i + 1; j < fast_header_count_; ++j) {
+                        fast_headers_[j - 1] = fast_headers_[j];
+                    }
+                    --fast_header_count_;
+                    fast_header_mask_ = static_cast<std::uint16_t>(fast_header_mask_ & ~bit);
+                    break;
+                }
+            }
+        }
+    }
+    const std::string_view name = fast_header_name(fid);
+    for (auto& h : headers) {
+        if (ascii_iequals(h.name, name)) {
+            h.value.assign(value);
+            return;
+        }
+    }
+    headers.push_back(HeaderPair{std::string(name), std::string(value)});
+}
+
+void Response::set_header(std::string_view name, std::string_view value) {
+    const int fast_id = classify_fast_response_header(name);
+    if (fast_id >= 0) {
+        set_fast_header(static_cast<FastHeaderId>(fast_id), value);
+        return;
     }
     for (auto& h : headers) {
         if (ascii_iequals(h.name, name)) {
@@ -701,7 +721,6 @@ void Response::clear_cookie(std::string_view name, bool secure) {
 Response::Response(Response&& other) noexcept
     : status(other.status),
       content_type_kind_(other.content_type_kind_),
-      custom_content_type_(std::move(other.custom_content_type_)),
       fast_header_count_(other.fast_header_count_),
       fast_header_mask_(other.fast_header_mask_),
       etag_inline_len_(other.etag_inline_len_),
@@ -714,14 +733,7 @@ Response::Response(Response&& other) noexcept
       allow_dynamic_gzip(other.allow_dynamic_gzip),
       worker_lane(other.worker_lane),
       use_static_security_headers(other.use_static_security_headers),
-      deferred_registration(std::move(other.deferred_registration)),
-      deferred_work(std::move(other.deferred_work)),
-      sendfile_fd(std::move(other.sendfile_fd)),
-      sendfile_offset(other.sendfile_offset),
-      sendfile_length(other.sendfile_length),
-      sendfile_burst_bytes(other.sendfile_burst_bytes),
-      sendfile_pace_bytes_per_sec(other.sendfile_pace_bytes_per_sec),
-      sendfile_still_valid(std::move(other.sendfile_still_valid)) {
+      cold_(std::move(other.cold_)) {
     for (std::uint8_t i = 0; i < fast_header_count_; ++i) {
         fast_headers_[i].id = other.fast_headers_[i].id;
         fast_headers_[i].len = other.fast_headers_[i].len;
@@ -741,7 +753,6 @@ Response& Response::operator=(Response&& other) noexcept {
     if (this != &other) {
         status = other.status;
         content_type_kind_ = other.content_type_kind_;
-        custom_content_type_ = std::move(other.custom_content_type_);
         fast_header_count_ = other.fast_header_count_;
         fast_header_mask_ = other.fast_header_mask_;
         etag_inline_len_ = other.etag_inline_len_;
@@ -767,14 +778,7 @@ Response& Response::operator=(Response&& other) noexcept {
         allow_dynamic_gzip = other.allow_dynamic_gzip;
         worker_lane = other.worker_lane;
         use_static_security_headers = other.use_static_security_headers;
-        deferred_registration = std::move(other.deferred_registration);
-        deferred_work = std::move(other.deferred_work);
-        sendfile_fd = std::move(other.sendfile_fd);
-        sendfile_offset = other.sendfile_offset;
-        sendfile_length = other.sendfile_length;
-        sendfile_burst_bytes = other.sendfile_burst_bytes;
-        sendfile_pace_bytes_per_sec = other.sendfile_pace_bytes_per_sec;
-        sendfile_still_valid = std::move(other.sendfile_still_valid);
+        cold_ = std::move(other.cold_);
     }
     return *this;
 }
@@ -782,7 +786,6 @@ Response& Response::operator=(Response&& other) noexcept {
 Response::Response(const Response& other)
     : status(other.status),
       content_type_kind_(other.content_type_kind_),
-      custom_content_type_(other.custom_content_type_),
       fast_header_count_(other.fast_header_count_),
       fast_header_mask_(other.fast_header_mask_),
       etag_inline_len_(other.etag_inline_len_),
@@ -793,15 +796,22 @@ Response::Response(const Response& other)
       owned_body(other.owned_body),
       allow_dynamic_gzip(other.allow_dynamic_gzip),
       worker_lane(other.worker_lane),
-      use_static_security_headers(other.use_static_security_headers),
-      deferred_registration(other.deferred_registration),
-      deferred_work(other.deferred_work),
-      sendfile_fd(other.sendfile_fd.valid() ? other.sendfile_fd.duplicate() : sys::FileFd{}),
-      sendfile_offset(other.sendfile_offset),
-      sendfile_length(other.sendfile_length),
-      sendfile_burst_bytes(other.sendfile_burst_bytes),
-      sendfile_pace_bytes_per_sec(other.sendfile_pace_bytes_per_sec),
-      sendfile_still_valid(other.sendfile_still_valid) {
+      use_static_security_headers(other.use_static_security_headers) {
+    if (other.cold_) {
+        auto c = std::make_unique<ColdExt>();
+        c->custom_content_type = other.cold_->custom_content_type;
+        c->deferred_registration = other.cold_->deferred_registration;
+        c->deferred_work = other.cold_->deferred_work;
+        if (other.cold_->sendfile_fd.valid()) {
+            c->sendfile_fd = other.cold_->sendfile_fd.duplicate();
+        }
+        c->sendfile_offset = other.cold_->sendfile_offset;
+        c->sendfile_length = other.cold_->sendfile_length;
+        c->sendfile_burst_bytes = other.cold_->sendfile_burst_bytes;
+        c->sendfile_pace_bytes_per_sec = other.cold_->sendfile_pace_bytes_per_sec;
+        c->sendfile_still_valid = other.cold_->sendfile_still_valid;
+        cold_ = std::move(c);
+    }
     for (std::uint8_t i = 0; i < fast_header_count_; ++i) {
         fast_headers_[i].id = other.fast_headers_[i].id;
         fast_headers_[i].len = other.fast_headers_[i].len;
@@ -823,7 +833,7 @@ Response& Response::operator=(const Response& other) {
 }
 
 void Response::set_no_store() {
-    set_header("Cache-Control", "no-store");
+    set_fast_header(FastHeaderId::CacheControl, "no-store");
 }
 
 Response Response::aeds_owned(std::vector<std::uint8_t> frame, int status_code) {
@@ -1347,19 +1357,76 @@ struct Router::Node {
     std::size_t exact_count = 0;
     std::uint64_t exact_len_mask = 0;
 
-    // O(1) direct jump table for canonical single-tail-param routes whose strict ancestors have no param children.
-    // Stores direct spec + leaf pointers to eliminate 2-hop pc->child->leaf pointer chasing on every request.
+    // O(1) direct jump tables for canonical 1-, 2-, and 3-segment parameterized tail routes.
+    // Descends past nodes that have both literal and param children because DFS always prefers
+    // literal children before param children at every trie level.
+    static constexpr std::size_t kMaxTailAlts = 2;
+    struct TailAlt {
+        const RouteSegSpec* spec = nullptr;
+        const EndpointLeaf* leaf = nullptr;
+    };
     struct TailSlot {
         std::size_t hash = 0;
         std::string prefix;
-        const RouteSegSpec* spec = nullptr;
-        const EndpointLeaf* leaf = nullptr;
+        std::array<TailAlt, kMaxTailAlts> alts{};
+        std::uint8_t alt_count = 0;
         bool occupied = false;
     };
     std::vector<TailSlot> tail_slots;
     std::size_t tail_mask = 0;
     std::size_t tail_count = 0;
     std::uint64_t tail_len_mask = 0;
+
+    // 2-segment param+param tail: prefix/{p0}/{p1} (e.g. /api/binary/article/list/home/{page:int}/{size:int}.aeds)
+    struct Tail2ParamSlot {
+        std::size_t hash = 0;
+        std::string prefix;
+        const RouteSegSpec* spec0 = nullptr;
+        const RouteSegSpec* spec1 = nullptr;
+        const EndpointLeaf* leaf = nullptr;
+        bool occupied = false;
+    };
+    std::vector<Tail2ParamSlot> tail2_param_slots;
+    std::size_t tail2_param_mask = 0;
+    std::size_t tail2_param_count = 0;
+    std::uint64_t tail2_param_len_mask = 0;
+
+    // 2-segment param+literal tail: prefix/{p0}/{lit} (e.g. /api/binary/article/{articleId:int}/related.aeds)
+    struct Tail2LitSlot {
+        std::size_t hash = 0;
+        std::string prefix;
+        std::string lit;
+        const TrieNode* parent_node = nullptr;
+        const RouteSegSpec* spec0 = nullptr;
+        const EndpointLeaf* leaf = nullptr;
+        bool parent_has_literals = false;
+        bool occupied = false;
+    };
+    std::vector<Tail2LitSlot> tail2_lit_slots;
+    std::size_t tail2_lit_mask = 0;
+    std::size_t tail2_lit_count = 0;
+    std::uint64_t tail2_lit_len_mask = 0;
+
+    // 3-segment param+param+param tail: prefix/{p0}/{p1}/{p2} (e.g. /api/binary/article/list/category/{id:int}/{page:int}/{size:int}.aeds)
+    struct Tail3ParamSlot {
+        std::size_t hash = 0;
+        std::string prefix;
+        const RouteSegSpec* spec0 = nullptr;
+        const RouteSegSpec* spec1 = nullptr;
+        const RouteSegSpec* spec2 = nullptr;
+        const EndpointLeaf* leaf = nullptr;
+        bool occupied = false;
+    };
+    std::vector<Tail3ParamSlot> tail3_param_slots;
+    std::size_t tail3_param_mask = 0;
+    std::size_t tail3_param_count = 0;
+    std::uint64_t tail3_param_len_mask = 0;
+
+    [[nodiscard]] static inline std::size_t hash_prefix_lit(std::string_view prefix, std::string_view lit) noexcept {
+        std::size_t h = TransparentStrHash{}(prefix);
+        const std::size_t h2 = TransparentStrHash{}(lit);
+        return h ^ (h2 + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2));
+    }
 
     [[nodiscard]] inline const TailSlot* find_tail_slot(std::string_view prefix) const noexcept {
         const std::size_t bit = prefix.size() < 63 ? prefix.size() : 63;
@@ -1377,7 +1444,56 @@ struct Router::Node {
         }
     }
 
-    void emplace_tail_prefix(std::string_view prefix, const RouteSegSpec* spec, const EndpointLeaf* leaf) {
+    [[nodiscard]] inline const Tail2ParamSlot* find_tail2_param_slot(std::string_view prefix) const noexcept {
+        const std::size_t bit = prefix.size() < 63 ? prefix.size() : 63;
+        if (((tail2_param_len_mask >> bit) & 1ULL) == 0ULL) return nullptr;
+        const std::size_t h = TransparentStrHash{}(prefix);
+        std::size_t idx = h & tail2_param_mask;
+        while (true) {
+            const auto& sl = tail2_param_slots[idx];
+            if (!sl.occupied) return nullptr;
+            if (sl.hash == h && sl.prefix.size() == prefix.size() &&
+                eq_bytes_fast(sl.prefix.data(), prefix.data(), prefix.size())) {
+                return &sl;
+            }
+            idx = (idx + 1) & tail2_param_mask;
+        }
+    }
+
+    [[nodiscard]] inline const Tail2LitSlot* find_tail2_lit_slot(std::string_view prefix, std::string_view lit) const noexcept {
+        const std::size_t bit = prefix.size() < 63 ? prefix.size() : 63;
+        if (((tail2_lit_len_mask >> bit) & 1ULL) == 0ULL) return nullptr;
+        const std::size_t h = hash_prefix_lit(prefix, lit);
+        std::size_t idx = h & tail2_lit_mask;
+        while (true) {
+            const auto& sl = tail2_lit_slots[idx];
+            if (!sl.occupied) return nullptr;
+            if (sl.hash == h && sl.prefix.size() == prefix.size() && sl.lit.size() == lit.size() &&
+                eq_bytes_fast(sl.lit.data(), lit.data(), lit.size()) &&
+                eq_bytes_fast(sl.prefix.data(), prefix.data(), prefix.size())) {
+                return &sl;
+            }
+            idx = (idx + 1) & tail2_lit_mask;
+        }
+    }
+
+    [[nodiscard]] inline const Tail3ParamSlot* find_tail3_param_slot(std::string_view prefix) const noexcept {
+        const std::size_t bit = prefix.size() < 63 ? prefix.size() : 63;
+        if (((tail3_param_len_mask >> bit) & 1ULL) == 0ULL) return nullptr;
+        const std::size_t h = TransparentStrHash{}(prefix);
+        std::size_t idx = h & tail3_param_mask;
+        while (true) {
+            const auto& sl = tail3_param_slots[idx];
+            if (!sl.occupied) return nullptr;
+            if (sl.hash == h && sl.prefix.size() == prefix.size() &&
+                eq_bytes_fast(sl.prefix.data(), prefix.data(), prefix.size())) {
+                return &sl;
+            }
+            idx = (idx + 1) & tail3_param_mask;
+        }
+    }
+
+    void emplace_tail_prefix(std::string_view prefix, const std::array<TailAlt, kMaxTailAlts>& alts, std::uint8_t alt_count) {
         if (tail_slots.empty() || (tail_count + 1) * 2 >= tail_slots.size()) {
             const std::size_t new_cap = tail_slots.empty() ? 64 : (tail_slots.size() * 2);
             std::vector<TailSlot> next(new_cap);
@@ -1395,8 +1511,8 @@ struct Router::Node {
         std::size_t idx = h & tail_mask;
         while (tail_slots[idx].occupied) {
             if (tail_slots[idx].hash == h && tail_slots[idx].prefix == prefix) {
-                tail_slots[idx].spec = spec;
-                tail_slots[idx].leaf = leaf;
+                tail_slots[idx].alts = alts;
+                tail_slots[idx].alt_count = alt_count;
                 return;
             }
             idx = (idx + 1) & tail_mask;
@@ -1404,11 +1520,126 @@ struct Router::Node {
         auto& dst = tail_slots[idx];
         dst.hash = h;
         dst.prefix.assign(prefix.data(), prefix.size());
-        dst.spec = spec;
-        dst.leaf = leaf;
+        dst.alts = alts;
+        dst.alt_count = alt_count;
         dst.occupied = true;
         ++tail_count;
         tail_len_mask |= (1ULL << (prefix.size() < 63 ? prefix.size() : 63));
+    }
+
+    void emplace_tail2_param(std::string_view prefix, const RouteSegSpec* s0, const RouteSegSpec* s1, const EndpointLeaf* leaf) {
+        if (tail2_param_slots.empty() || (tail2_param_count + 1) * 2 >= tail2_param_slots.size()) {
+            const std::size_t new_cap = tail2_param_slots.empty() ? 32 : (tail2_param_slots.size() * 2);
+            std::vector<Tail2ParamSlot> next(new_cap);
+            const std::size_t nmask = new_cap - 1;
+            for (auto& sl : tail2_param_slots) {
+                if (!sl.occupied) continue;
+                std::size_t ni = sl.hash & nmask;
+                while (next[ni].occupied) ni = (ni + 1) & nmask;
+                next[ni] = std::move(sl);
+            }
+            tail2_param_slots = std::move(next);
+            tail2_param_mask = nmask;
+        }
+        const std::size_t h = TransparentStrHash{}(prefix);
+        std::size_t idx = h & tail2_param_mask;
+        while (tail2_param_slots[idx].occupied) {
+            if (tail2_param_slots[idx].hash == h && tail2_param_slots[idx].prefix == prefix) {
+                tail2_param_slots[idx].spec0 = s0;
+                tail2_param_slots[idx].spec1 = s1;
+                tail2_param_slots[idx].leaf = leaf;
+                return;
+            }
+            idx = (idx + 1) & tail2_param_mask;
+        }
+        auto& dst = tail2_param_slots[idx];
+        dst.hash = h;
+        dst.prefix.assign(prefix.data(), prefix.size());
+        dst.spec0 = s0;
+        dst.spec1 = s1;
+        dst.leaf = leaf;
+        dst.occupied = true;
+        ++tail2_param_count;
+        tail2_param_len_mask |= (1ULL << (prefix.size() < 63 ? prefix.size() : 63));
+    }
+
+    void emplace_tail2_lit(std::string_view prefix, std::string_view lit, const TrieNode* parent_node,
+                           const RouteSegSpec* s0, const EndpointLeaf* leaf) {
+        if (tail2_lit_slots.empty() || (tail2_lit_count + 1) * 2 >= tail2_lit_slots.size()) {
+            const std::size_t new_cap = tail2_lit_slots.empty() ? 64 : (tail2_lit_slots.size() * 2);
+            std::vector<Tail2LitSlot> next(new_cap);
+            const std::size_t nmask = new_cap - 1;
+            for (auto& sl : tail2_lit_slots) {
+                if (!sl.occupied) continue;
+                std::size_t ni = sl.hash & nmask;
+                while (next[ni].occupied) ni = (ni + 1) & nmask;
+                next[ni] = std::move(sl);
+            }
+            tail2_lit_slots = std::move(next);
+            tail2_lit_mask = nmask;
+        }
+        const std::size_t h = hash_prefix_lit(prefix, lit);
+        std::size_t idx = h & tail2_lit_mask;
+        while (tail2_lit_slots[idx].occupied) {
+            if (tail2_lit_slots[idx].hash == h && tail2_lit_slots[idx].prefix == prefix && tail2_lit_slots[idx].lit == lit) {
+                tail2_lit_slots[idx].parent_node = parent_node;
+                tail2_lit_slots[idx].spec0 = s0;
+                tail2_lit_slots[idx].leaf = leaf;
+                tail2_lit_slots[idx].parent_has_literals = !parent_node->literal_children.empty();
+                return;
+            }
+            idx = (idx + 1) & tail2_lit_mask;
+        }
+        auto& dst = tail2_lit_slots[idx];
+        dst.hash = h;
+        dst.prefix.assign(prefix.data(), prefix.size());
+        dst.lit.assign(lit.data(), lit.size());
+        dst.parent_node = parent_node;
+        dst.spec0 = s0;
+        dst.leaf = leaf;
+        dst.parent_has_literals = !parent_node->literal_children.empty();
+        dst.occupied = true;
+        ++tail2_lit_count;
+        tail2_lit_len_mask |= (1ULL << (prefix.size() < 63 ? prefix.size() : 63));
+    }
+
+    void emplace_tail3_param(std::string_view prefix, const RouteSegSpec* s0, const RouteSegSpec* s1,
+                             const RouteSegSpec* s2, const EndpointLeaf* leaf) {
+        if (tail3_param_slots.empty() || (tail3_param_count + 1) * 2 >= tail3_param_slots.size()) {
+            const std::size_t new_cap = tail3_param_slots.empty() ? 32 : (tail3_param_slots.size() * 2);
+            std::vector<Tail3ParamSlot> next(new_cap);
+            const std::size_t nmask = new_cap - 1;
+            for (auto& sl : tail3_param_slots) {
+                if (!sl.occupied) continue;
+                std::size_t ni = sl.hash & nmask;
+                while (next[ni].occupied) ni = (ni + 1) & nmask;
+                next[ni] = std::move(sl);
+            }
+            tail3_param_slots = std::move(next);
+            tail3_param_mask = nmask;
+        }
+        const std::size_t h = TransparentStrHash{}(prefix);
+        std::size_t idx = h & tail3_param_mask;
+        while (tail3_param_slots[idx].occupied) {
+            if (tail3_param_slots[idx].hash == h && tail3_param_slots[idx].prefix == prefix) {
+                tail3_param_slots[idx].spec0 = s0;
+                tail3_param_slots[idx].spec1 = s1;
+                tail3_param_slots[idx].spec2 = s2;
+                tail3_param_slots[idx].leaf = leaf;
+                return;
+            }
+            idx = (idx + 1) & tail3_param_mask;
+        }
+        auto& dst = tail3_param_slots[idx];
+        dst.hash = h;
+        dst.prefix.assign(prefix.data(), prefix.size());
+        dst.spec0 = s0;
+        dst.spec1 = s1;
+        dst.spec2 = s2;
+        dst.leaf = leaf;
+        dst.occupied = true;
+        ++tail3_param_count;
+        tail3_param_len_mask |= (1ULL << (prefix.size() < 63 ? prefix.size() : 63));
     }
 
     void rebuild_tail_index() {
@@ -1416,18 +1647,75 @@ struct Router::Node {
         tail_mask = 0;
         tail_count = 0;
         tail_len_mask = 0;
+        tail2_param_slots.clear();
+        tail2_param_mask = 0;
+        tail2_param_count = 0;
+        tail2_param_len_mask = 0;
+        tail2_lit_slots.clear();
+        tail2_lit_mask = 0;
+        tail2_lit_count = 0;
+        tail2_lit_len_mask = 0;
+        tail3_param_slots.clear();
+        tail3_param_mask = 0;
+        tail3_param_count = 0;
+        tail3_param_len_mask = 0;
+
         std::string prefix;
         auto walk = [&](auto&& self, const TrieNode& node) -> void {
             if (!node.param_children.empty()) {
-                if (node.literal_children.empty() && node.param_children.size() == 1) {
-                    const auto& pc = node.param_children[0];
+                // 1. Index 1-segment tail param leaves (preserving specificity order, up to kMaxTailAlts).
+                std::array<TailAlt, kMaxTailAlts> alts{};
+                std::size_t leaf_cnt = 0;
+                for (const auto& pc : node.param_children) {
                     if (pc.child && pc.child->leaf && pc.child->leaf->any_method) {
-                        emplace_tail_prefix(prefix, &pc.spec, pc.child->leaf.get());
+                        if (leaf_cnt < kMaxTailAlts) {
+                            alts[leaf_cnt] = TailAlt{&pc.spec, pc.child->leaf.get()};
+                        }
+                        ++leaf_cnt;
                     }
                 }
-                // Stop descending once any ancestor has param_children (preserves backtracking semantics).
-                return;
+                if (leaf_cnt > 0 && leaf_cnt <= kMaxTailAlts) {
+                    emplace_tail_prefix(prefix, alts, static_cast<std::uint8_t>(leaf_cnt));
+                }
+
+                // 2. Index 2-segment param+literal tails (prefix/{p0}/{lit}) where no earlier param_child can match lit.
+                for (std::size_t pi = 0; pi < node.param_children.size(); ++pi) {
+                    const auto& pc0 = node.param_children[pi];
+                    if (!pc0.child) continue;
+                    for (const auto& lc : pc0.child->literal_children) {
+                        if (!lc.child || !lc.child->leaf || !lc.child->leaf->any_method) continue;
+                        bool shadowed = false;
+                        for (std::size_t prev = 0; prev < pi; ++prev) {
+                            const auto& ep = node.param_children[prev];
+                            if (ep.child && (!ep.child->param_children.empty() || ep.child->find_literal(lc.literal))) {
+                                shadowed = true;
+                                break;
+                            }
+                        }
+                        if (!shadowed) {
+                            emplace_tail2_lit(prefix, lc.literal, &node, &pc0.spec, lc.child->leaf.get());
+                        }
+                    }
+                }
+
+                // 3. Index 2-segment & 3-segment pure param chains when unambiguous (no literal siblings).
+                if (node.literal_children.empty() && node.param_children.size() == 1) {
+                    const auto& pc0 = node.param_children[0];
+                    if (pc0.child && pc0.child->literal_children.empty() && pc0.child->param_children.size() == 1) {
+                        const auto& pc1 = pc0.child->param_children[0];
+                        if (pc1.child && pc1.child->leaf && pc1.child->leaf->any_method) {
+                            emplace_tail2_param(prefix, &pc0.spec, &pc1.spec, pc1.child->leaf.get());
+                        }
+                        if (pc1.child && pc1.child->literal_children.empty() && pc1.child->param_children.size() == 1) {
+                            const auto& pc2 = pc1.child->param_children[0];
+                            if (pc2.child && pc2.child->leaf && pc2.child->leaf->any_method) {
+                                emplace_tail3_param(prefix, &pc0.spec, &pc1.spec, &pc2.spec, pc2.child->leaf.get());
+                            }
+                        }
+                    }
+                }
             }
+            // Always descend into literal children: DFS tries literal children before param_children at every level.
             for (const auto& lc : node.literal_children) {
                 const std::size_t saved = prefix.size();
                 prefix.push_back('/');
@@ -1588,7 +1876,7 @@ void Router::add_websocket(std::string_view exact_path, WebSocketHandler ws_hand
 void Router::add_static_get(std::string_view exact_path, RouteHandler handler) {
     // Override only the GET/HEAD lookup and preserve fallback handling of other methods.
     auto& entry = root_->emplace_exact(exact_path).methods[static_cast<std::size_t>(Method::Get)];
-    entry = Node::MethodEntry{true, std::move(handler), {RatePolicy::None, false, false, true}};
+    entry = Node::MethodEntry{true, std::move(handler), {RatePolicy::None, false, false, true, false, true}};
 }
 
 void Router::set_fallback(RouteHandler fallback_handler, RouteMetadata meta) {
@@ -1617,30 +1905,141 @@ Router::MatchResult Router::match(
         }
     }
 
-    // O(1) direct jump for canonical single-tail-param routes (e.g. /api/binary/article/{id:int}.aeds).
-    if (root_->tail_len_mask != 0 && path.size() >= 2 && path.front() == '/' && path.back() != '/') [[likely]] {
+    // O(1) direct jump for canonical 1-, 2-, and 3-segment parameterized tail routes.
+    if (path.size() >= 2 && path.front() == '/' && path.back() != '/') [[likely]] {
+        auto write_params_1 = [&](std::string_view n0, std::string_view v0) {
+            if (out_params.size() == 1) [[likely]] {
+                out_params[0].first.assign(n0);
+                out_params[0].second.assign(v0);
+            } else {
+                if (out_params.size() > 1) out_params.resize(1);
+                if (out_params.size() == 1) {
+                    out_params[0].first.assign(n0);
+                    out_params[0].second.assign(v0);
+                } else {
+                    out_params.emplace_back(std::piecewise_construct, std::forward_as_tuple(n0), std::forward_as_tuple(v0));
+                }
+            }
+        };
+        auto write_params_2 = [&](std::string_view n0, std::string_view v0, std::string_view n1, std::string_view v1) {
+            if (out_params.size() >= 2) {
+                if (out_params.size() > 2) out_params.resize(2);
+                out_params[0].first.assign(n0);
+                out_params[0].second.assign(v0);
+                out_params[1].first.assign(n1);
+                out_params[1].second.assign(v1);
+            } else {
+                if (out_params.size() == 1) {
+                    out_params[0].first.assign(n0);
+                    out_params[0].second.assign(v0);
+                } else {
+                    out_params.emplace_back(std::piecewise_construct, std::forward_as_tuple(n0), std::forward_as_tuple(v0));
+                }
+                out_params.emplace_back(std::piecewise_construct, std::forward_as_tuple(n1), std::forward_as_tuple(v1));
+            }
+        };
+        auto write_params_3 = [&](std::string_view n0, std::string_view v0, std::string_view n1, std::string_view v1,
+                                  std::string_view n2, std::string_view v2) {
+            if (out_params.size() >= 3) {
+                if (out_params.size() > 3) out_params.resize(3);
+                out_params[0].first.assign(n0);
+                out_params[0].second.assign(v0);
+                out_params[1].first.assign(n1);
+                out_params[1].second.assign(v1);
+                out_params[2].first.assign(n2);
+                out_params[2].second.assign(v2);
+            } else {
+                out_params.clear();
+                out_params.emplace_back(std::piecewise_construct, std::forward_as_tuple(n0), std::forward_as_tuple(v0));
+                out_params.emplace_back(std::piecewise_construct, std::forward_as_tuple(n1), std::forward_as_tuple(v1));
+                out_params.emplace_back(std::piecewise_construct, std::forward_as_tuple(n2), std::forward_as_tuple(v2));
+            }
+        };
+
         const char* const p0 = path.data();
-        const char* const slash = find_last_slash_fast(p0, path.size());
-        const std::string_view prefix(p0, static_cast<std::size_t>(slash - p0));
-        if (const auto* sl = root_->find_tail_slot(prefix)) [[likely]] {
-            const auto& leaf = *sl->leaf;
-            if (m_idx < 7 && leaf.methods[m_idx].present) [[likely]] {
-                const std::string_view last_seg(slash + 1, static_cast<std::size_t>((p0 + path.size()) - (slash + 1)));
-                std::string_view val_sv;
-                if (match_segment_direct(*sl->spec, last_seg, val_sv) == 1) [[likely]] {
-                    if (out_params.size() == 1) [[likely]] {
-                        out_params[0].first.assign(sl->spec->param_name);
-                        out_params[0].second.assign(val_sv);
-                    } else {
-                        if (!out_params.empty()) out_params.clear();
-                        out_params.emplace_back(
-                            std::piecewise_construct,
-                            std::forward_as_tuple(sl->spec->param_name),
-                            std::forward_as_tuple(val_sv));
+        const char* const slash1 = find_last_slash_fast(p0, path.size());
+        const std::string_view prefix1(p0, static_cast<std::size_t>(slash1 - p0));
+        const std::string_view seg_last(slash1 + 1, static_cast<std::size_t>((p0 + path.size()) - (slash1 + 1)));
+
+        // 1-segment tail: prefix1/{p0}
+        if (root_->tail_len_mask != 0) {
+            if (const auto* sl = root_->find_tail_slot(prefix1)) [[likely]] {
+                for (std::uint8_t ai = 0; ai < sl->alt_count; ++ai) {
+                    const auto& alt = sl->alts[ai];
+                    std::string_view val_sv;
+                    const int dm = match_segment_direct(*alt.spec, seg_last, val_sv);
+                    if (dm == 0) continue;
+                    if (dm == 1 && m_idx < 7 && alt.leaf->methods[m_idx].present) [[likely]] {
+                        write_params_1(alt.spec->param_name, val_sv);
+                        res.handler = &alt.leaf->methods[m_idx].handler;
+                        res.meta = alt.leaf->methods[m_idx].meta;
+                        return res;
                     }
-                    res.handler = &leaf.methods[m_idx].handler;
-                    res.meta = leaf.methods[m_idx].meta;
-                    return res;
+                    // Matched a higher-specificity pattern with non-exact method or percent-encoding: fall through to DFS.
+                    break;
+                }
+            }
+        }
+
+        // 2-segment & 3-segment tails
+        if ((root_->tail2_param_len_mask | root_->tail2_lit_len_mask | root_->tail3_param_len_mask) != 0 &&
+            slash1 > p0) {
+            const char* slash2 = slash1 - 1;
+            while (slash2 > p0 && *slash2 != '/') --slash2;
+            if (*slash2 == '/' && slash2 + 1 < slash1) [[likely]] {
+                const std::string_view prefix2(p0, static_cast<std::size_t>(slash2 - p0));
+                const std::string_view seg_prev(slash2 + 1, static_cast<std::size_t>(slash1 - (slash2 + 1)));
+
+                if (root_->tail2_param_len_mask != 0) {
+                    if (const auto* sl = root_->find_tail2_param_slot(prefix2)) {
+                        if (m_idx < 7 && sl->leaf->methods[m_idx].present) [[likely]] {
+                            std::string_view v0, v1;
+                            if (match_segment_direct(*sl->spec0, seg_prev, v0) == 1 &&
+                                match_segment_direct(*sl->spec1, seg_last, v1) == 1) [[likely]] {
+                                write_params_2(sl->spec0->param_name, v0, sl->spec1->param_name, v1);
+                                res.handler = &sl->leaf->methods[m_idx].handler;
+                                res.meta = sl->leaf->methods[m_idx].meta;
+                                return res;
+                            }
+                        }
+                    }
+                }
+
+                if (root_->tail2_lit_len_mask != 0) {
+                    if (const auto* sl = root_->find_tail2_lit_slot(prefix2, seg_last)) {
+                        if (m_idx < 7 && sl->leaf->methods[m_idx].present &&
+                            (!sl->parent_has_literals || !sl->parent_node->find_literal(seg_prev))) [[likely]] {
+                            std::string_view v0;
+                            if (match_segment_direct(*sl->spec0, seg_prev, v0) == 1) [[likely]] {
+                                write_params_1(sl->spec0->param_name, v0);
+                                res.handler = &sl->leaf->methods[m_idx].handler;
+                                res.meta = sl->leaf->methods[m_idx].meta;
+                                return res;
+                            }
+                        }
+                    }
+                }
+
+                if (root_->tail3_param_len_mask != 0 && slash2 > p0) {
+                    const char* slash3 = slash2 - 1;
+                    while (slash3 > p0 && *slash3 != '/') --slash3;
+                    if (*slash3 == '/' && slash3 + 1 < slash2) [[likely]] {
+                        const std::string_view prefix3(p0, static_cast<std::size_t>(slash3 - p0));
+                        if (const auto* sl = root_->find_tail3_param_slot(prefix3)) {
+                            if (m_idx < 7 && sl->leaf->methods[m_idx].present) [[likely]] {
+                                const std::string_view seg_first(slash3 + 1, static_cast<std::size_t>(slash2 - (slash3 + 1)));
+                                std::string_view v0, v1, v2;
+                                if (match_segment_direct(*sl->spec0, seg_first, v0) == 1 &&
+                                    match_segment_direct(*sl->spec1, seg_prev, v1) == 1 &&
+                                    match_segment_direct(*sl->spec2, seg_last, v2) == 1) [[likely]] {
+                                    write_params_3(sl->spec0->param_name, v0, sl->spec1->param_name, v1, sl->spec2->param_name, v2);
+                                    res.handler = &sl->leaf->methods[m_idx].handler;
+                                    res.meta = sl->leaf->methods[m_idx].meta;
+                                    return res;
+                                }
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -1875,19 +2274,69 @@ bool Router::is_nonblocking_fast_path(Method method, std::string_view path) cons
         return false;
     }
 
-    if (root_->tail_len_mask != 0 && path.size() >= 2 && path.front() == '/' && path.back() != '/') [[likely]] {
+    if (path.size() >= 2 && path.front() == '/' && path.back() != '/') [[likely]] {
         const char* const p0 = path.data();
-        const char* const slash = find_last_slash_fast(p0, path.size());
-        const std::string_view prefix(p0, static_cast<std::size_t>(slash - p0));
-        if (const auto* sl = root_->find_tail_slot(prefix)) {
-            const std::string_view last_seg(slash + 1, static_cast<std::size_t>((p0 + path.size()) - (slash + 1)));
-            if (match_segment_noexcept(*sl->spec, last_seg)) {
-                const auto& leaf = *sl->leaf;
-                if (m_idx < 7 && leaf.methods[m_idx].present) return leaf.methods[m_idx].meta.nonblocking_fast_path;
-                if (method == Method::Head && leaf.methods[static_cast<std::size_t>(Method::Get)].present) {
-                    return leaf.methods[static_cast<std::size_t>(Method::Get)].meta.nonblocking_fast_path;
+        const char* const slash1 = find_last_slash_fast(p0, path.size());
+        const std::string_view prefix1(p0, static_cast<std::size_t>(slash1 - p0));
+        const std::string_view seg_last(slash1 + 1, static_cast<std::size_t>((p0 + path.size()) - (slash1 + 1)));
+        auto leaf_fast_flag = [&](const Node::EndpointLeaf& leaf) noexcept -> int {
+            if (m_idx < 7 && leaf.methods[m_idx].present) return leaf.methods[m_idx].meta.nonblocking_fast_path ? 1 : 0;
+            if (method == Method::Head && leaf.methods[static_cast<std::size_t>(Method::Get)].present) {
+                return leaf.methods[static_cast<std::size_t>(Method::Get)].meta.nonblocking_fast_path ? 1 : 0;
+            }
+            return -1;
+        };
+        if (root_->tail_len_mask != 0) {
+            if (const auto* sl = root_->find_tail_slot(prefix1)) {
+                for (std::uint8_t ai = 0; ai < sl->alt_count; ++ai) {
+                    const auto& alt = sl->alts[ai];
+                    if (!match_segment_noexcept(*alt.spec, seg_last)) continue;
+                    const int f = leaf_fast_flag(*alt.leaf);
+                    if (f >= 0) return f == 1;
+                    break;
                 }
-                return false;
+            }
+        }
+        if ((root_->tail2_param_len_mask | root_->tail2_lit_len_mask | root_->tail3_param_len_mask) != 0 &&
+            slash1 > p0) {
+            const char* slash2 = slash1 - 1;
+            while (slash2 > p0 && *slash2 != '/') --slash2;
+            if (*slash2 == '/' && slash2 + 1 < slash1) {
+                const std::string_view prefix2(p0, static_cast<std::size_t>(slash2 - p0));
+                const std::string_view seg_prev(slash2 + 1, static_cast<std::size_t>(slash1 - (slash2 + 1)));
+                if (root_->tail2_param_len_mask != 0) {
+                    if (const auto* sl = root_->find_tail2_param_slot(prefix2)) {
+                        if (match_segment_noexcept(*sl->spec0, seg_prev) && match_segment_noexcept(*sl->spec1, seg_last)) {
+                            const int f = leaf_fast_flag(*sl->leaf);
+                            if (f >= 0) return f == 1;
+                        }
+                    }
+                }
+                if (root_->tail2_lit_len_mask != 0) {
+                    if (const auto* sl = root_->find_tail2_lit_slot(prefix2, seg_last)) {
+                        if ((!sl->parent_has_literals || !sl->parent_node->find_literal(seg_prev)) &&
+                            match_segment_noexcept(*sl->spec0, seg_prev)) {
+                            const int f = leaf_fast_flag(*sl->leaf);
+                            if (f >= 0) return f == 1;
+                        }
+                    }
+                }
+                if (root_->tail3_param_len_mask != 0 && slash2 > p0) {
+                    const char* slash3 = slash2 - 1;
+                    while (slash3 > p0 && *slash3 != '/') --slash3;
+                    if (*slash3 == '/' && slash3 + 1 < slash2) {
+                        const std::string_view prefix3(p0, static_cast<std::size_t>(slash3 - p0));
+                        if (const auto* sl = root_->find_tail3_param_slot(prefix3)) {
+                            const std::string_view seg_first(slash3 + 1, static_cast<std::size_t>(slash2 - (slash3 + 1)));
+                            if (match_segment_noexcept(*sl->spec0, seg_first) &&
+                                match_segment_noexcept(*sl->spec1, seg_prev) &&
+                                match_segment_noexcept(*sl->spec2, seg_last)) {
+                                const int f = leaf_fast_flag(*sl->leaf);
+                                if (f >= 0) return f == 1;
+                            }
+                        }
+                    }
+                }
             }
         }
     }

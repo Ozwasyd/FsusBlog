@@ -1478,20 +1478,23 @@ void ColdArticleCache::reuse_artifacts_from(
             decltype(shard.index) index;
             std::shared_ptr<ShardIndex> read_index;
             std::size_t bytes = 0;
-            for (const auto& entry : *previous_index) {
-                const auto format = static_cast<ArticleArtifactFormat>(entry.key & 1u);
-                if (!entry.art || entry.art->sfc_requested) continue;
-                const auto& body = format == ArticleArtifactFormat::Aeds ? entry.art->detail_aeds : entry.art->page_html;
+            for (std::size_t ei = 0; ei < previous_index->keys.size(); ++ei) {
+                const std::uint64_t entry_key = previous_index->keys[ei];
+                const auto& entry_art = previous_index->arts[ei];
+                const auto format = static_cast<ArticleArtifactFormat>(entry_key & 1u);
+                if (!entry_art || entry_art->sfc_requested) continue;
+                const auto& body = format == ArticleArtifactFormat::Aeds ? entry_art->detail_aeds : entry_art->page_html;
                 if (body.empty()) continue;
-                const std::size_t entry_bytes = artifact_bytes(*entry.art);
+                const std::size_t entry_bytes = artifact_bytes(*entry_art);
                 if (entry_bytes > max_bytes_per_shard_ - bytes) continue;
-                const auto id = std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(entry.key >> 1));
-                if (!reusable(id, format, *entry.art)) continue;
+                const auto id = std::bit_cast<std::int32_t>(static_cast<std::uint32_t>(entry_key >> 1));
+                if (!reusable(id, format, *entry_art)) continue;
 
-                lru.push_back({entry.key, entry_bytes, entry.art});
-                index.emplace(entry.key, std::prev(lru.end()));
+                lru.push_back({entry_key, entry_bytes, entry_art});
+                index.emplace(entry_key, std::prev(lru.end()));
                 if (!read_index) read_index = std::make_shared<ShardIndex>();
-                read_index->push_back(entry);
+                read_index->keys.push_back(entry_key);
+                read_index->arts.push_back(entry_art);
                 bytes += entry_bytes;
             }
             if (read_index) {
@@ -1513,8 +1516,11 @@ std::shared_ptr<const PublishedArticleArtifact> ColdArticleCache::try_get_nonblo
     const Shard& sh = shards_[static_cast<std::size_t>(static_cast<std::uint32_t>(article_id) * 2654435761u) & (NumShards - 1)];
     const auto guard = sh.read_index.read_guard();
     if (!guard) return nullptr;
-    for (const auto& e : *guard.get()) {
-        if (e.key == key) return e.art;
+    const ShardIndex& idx = *guard.get();
+    const std::uint64_t* const keys = idx.keys.data();
+    const std::size_t n = idx.keys.size();
+    for (std::size_t i = 0; i < n; ++i) {
+        if (keys[i] == key) return idx.arts[i];
     }
     return nullptr;
 }
@@ -1608,11 +1614,13 @@ std::shared_ptr<const PublishedArticleArtifact> ColdArticleCache::get_or_render(
                         evicted.splice(evicted.end(), sh.lru, std::prev(sh.lru.end()));
                     }
                     sh.current_bytes += item_bytes;
-                    // Publish wait-free RCU snapshot of shard entries in MRU order for zero-lock reactor probes.
+                    // Publish wait-free RCU SoA snapshot of shard entries in MRU order for zero-lock reactor probes.
                     auto next_idx = std::make_shared<ShardIndex>();
-                    next_idx->reserve(sh.lru.size());
+                    next_idx->keys.reserve(sh.lru.size());
+                    next_idx->arts.reserve(sh.lru.size());
                     for (const auto& item : sh.lru) {
-                        next_idx->push_back(ReadEntry{item.key, item.art});
+                        next_idx->keys.push_back(item.key);
+                        next_idx->arts.push_back(item.art);
                     }
                     sh.read_index.store(std::move(next_idx), [&](std::shared_ptr<const ShardIndex> old) noexcept {
                         try { retired_indices.push_back(std::move(old)); } catch (...) {}
@@ -1785,7 +1793,12 @@ void Publications::map_sfc_startup_assets(http::Router& router) const {
             }
             response.set_content_type("font/woff2");
             response.set_header("Cache-Control", "public, max-age=31536000, immutable");
-            lease->require_current();
+            if (!lease->is_current()) [[unlikely]] {
+                auto err = http::Response::text("This operation is temporarily unavailable.", 503);
+                err.set_no_store();
+                err.set_header("Retry-After", "1");
+                return err;
+            }
             return response;
         });
     }

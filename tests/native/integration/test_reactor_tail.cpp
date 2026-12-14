@@ -863,7 +863,7 @@ void probe_cold_flight_worker_contention() {
             }, use_deferred && req.allow_deferred_response ? &wait : nullptr);
             if (!wait) return http::Response::aeds_shared(artifact, artifact->detail_aeds);
             http::Response pending;
-            pending.deferred_registration = std::make_shared<http::Response::DeferredRegistration>(
+            pending.ensure_cold().deferred_registration = std::make_shared<http::Response::DeferredRegistration>(
                 [wait = std::move(wait)](http::Response::DeferredReply reply) {
                     wait([reply = std::move(reply)](auto art, std::exception_ptr err) {
                         auto out = art ? http::Response::aeds_shared(art, art->detail_aeds) : http::Response{};
@@ -1273,11 +1273,12 @@ void test_adversarial_tail_latency_and_reactor_isolation() {
         http::Response r;
         r.status = 200;
         r.set_content_type("application/octet-stream");
-        r.sendfile_offset = 0;
-        r.sendfile_length = paced_bytes;
-        r.sendfile_burst_bytes = 16 * 1024;
-        r.sendfile_pace_bytes_per_sec = 512 * 1024;
-        r.sendfile_still_valid = [&trace, &closed_gate, index] {
+        auto& cold = r.ensure_cold();
+        cold.sendfile_offset = 0;
+        cold.sendfile_length = paced_bytes;
+        cold.sendfile_burst_bytes = 16 * 1024;
+        cold.sendfile_pace_bytes_per_sec = 512 * 1024;
+        cold.sendfile_still_valid = [&trace, &closed_gate, index] {
             const auto now = monotonic_ns();
             if (trace.paced_attempts.fetch_add(1, std::memory_order_relaxed) == 0) {
                 trace.first_paced_attempt_ns.store(now, std::memory_order_relaxed);
@@ -1289,7 +1290,7 @@ void test_adversarial_tail_latency_and_reactor_isolation() {
         r.lifetime_guard = std::shared_ptr<PacedFileTrace>(&trace, [](PacedFileTrace* done) noexcept {
             done->released_ns.store(monotonic_ns(), std::memory_order_release);
         });
-        r.sendfile_fd = std::move(f);
+        cold.sendfile_fd = std::move(f);
         return r;
     }, {http::RatePolicy::None, false, false, false});
 

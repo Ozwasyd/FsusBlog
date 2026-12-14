@@ -468,8 +468,8 @@ bool ServerConnection::respond_on_stream(RequestStream& st, http::Response&& res
         return true;
     }
 
-    const bool is_file = response.sendfile_fd.valid();
-    const std::size_t size = is_file ? response.sendfile_length : response_mem_body(response).size();
+    const bool is_file = response.has_sendfile();
+    const std::size_t size = is_file ? response.sendfile_length() : response_mem_body(response).size();
     const bool no_content = response.status == 204 || response.status == 304;
     const bool end_with_headers = no_content || st.method == http::Method::Head || size == 0;
     const std::size_t owned_cost = (end_with_headers || is_file) ? 0 : owned_response_cost(response);
@@ -493,7 +493,14 @@ bool ServerConnection::respond_on_stream(RequestStream& st, http::Response&& res
         return true;
     }
     if (!no_content) {
-        if (const auto type = response.content_type(); !type.empty() && !enc.append_content_type(type)) {
+        const auto ct_kind = response.content_type_kind();
+        if (ct_kind != http::Response::ContentTypeKind::Custom) [[likely]] {
+            if (!enc.append_content_type_known(ct_kind)) {
+                quic_.reset_stream(sid, h3_error::InternalError);
+                release_request_stream(sid);
+                return true;
+            }
+        } else if (const auto type = response.content_type(); !type.empty() && !enc.append_content_type(type)) {
             quic_.reset_stream(sid, h3_error::InternalError);
             release_request_stream(sid);
             return true;
@@ -505,19 +512,28 @@ bool ServerConnection::respond_on_stream(RequestStream& st, http::Response&& res
         }
     }
 
-    // Emit zero-alloc inline fast headers first (direct QPACK static table index lookup; skips name scan).
+    // Emit zero-alloc inline fast headers first (direct QPACK static table index or pre-baked prefix).
     auto qpack_static_idx_for_fast_header = [](http::Response::FastHeaderId id) noexcept -> int {
         switch (id) {
             case http::Response::FastHeaderId::CacheControl: return 36;
             case http::Response::FastHeaderId::ContentEncoding: return 43;
             case http::Response::FastHeaderId::Vary: return 59;
             case http::Response::FastHeaderId::ETag: return 7;
+            case http::Response::FastHeaderId::Location: return 12;
             default: return -1;
         }
     };
     for (const auto& fh : response.fast_headers()) {
-        if (!enc.append_fast_header(qpack_static_idx_for_fast_header(fh.id),
-                                    http::Response::fast_header_lower_name(fh.id), fh.value())) {
+        bool ok;
+        if (fh.id == http::Response::FastHeaderId::SearchIndexGeneration) {
+            ok = enc.append_search_index_generation(fh.value());
+        } else if (fh.id == http::Response::FastHeaderId::PublicArticleMediaPresent) {
+            ok = enc.append_public_article_media(fh.value());
+        } else {
+            ok = enc.append_fast_header(qpack_static_idx_for_fast_header(fh.id),
+                                        http::Response::fast_header_lower_name(fh.id), fh.value());
+        }
+        if (!ok) {
             quic_.reset_stream(sid, h3_error::InternalError);
             release_request_stream(sid);
             return true;
@@ -572,9 +588,16 @@ bool ServerConnection::respond_on_stream(RequestStream& st, http::Response&& res
         }
     }
 
-    const std::string_view eff_alt_svc = !meta.alt_svc.empty() ? meta.alt_svc : std::string_view(alt_svc_header_);
-    if (!has_alt_svc && !eff_alt_svc.empty()) {
-        if (!enc.append_known_lower("alt-svc", eff_alt_svc)) {
+    if (!has_alt_svc) {
+        bool alt_ok = true;
+        if (!meta.alt_svc.empty()) {
+            alt_ok = enc.append_known_lower("alt-svc", meta.alt_svc);
+        } else if (!alt_svc_wire_.wire.empty()) {
+            alt_ok = enc.append_preencoded(alt_svc_wire_.wire, alt_svc_wire_.list_bytes);
+        } else if (!alt_svc_header_.empty()) {
+            alt_ok = enc.append_known_lower("alt-svc", alt_svc_header_);
+        }
+        if (!alt_ok) {
             quic_.reset_stream(sid, h3_error::InternalError);
             release_request_stream(sid);
             return true;
@@ -582,7 +605,7 @@ bool ServerConnection::respond_on_stream(RequestStream& st, http::Response&& res
     }
 
     if (response.use_static_security_headers) {
-        if (!has_trace && !meta.trace_id.empty() && !enc.append_known_lower("x-fsus-trace-id", meta.trace_id)) {
+        if (!has_trace && !meta.trace_id.empty() && !enc.append_trace_id(meta.trace_id)) {
             quic_.reset_stream(sid, h3_error::InternalError);
             release_request_stream(sid);
             return true;
@@ -669,13 +692,14 @@ bool ServerConnection::respond_on_stream(RequestStream& st, http::Response&& res
     st.body_sent = 0;
 
     if (is_file) {
+        auto* cold = response.cold();
         st.file = std::make_unique<FileStream>();
-        st.file->fd = std::make_shared<sys::FileFd>(std::move(response.sendfile_fd));
-        st.file->offset = response.sendfile_offset;
-        st.file->length = response.sendfile_length;
-        st.file->burst_bytes = response.sendfile_burst_bytes;
-        st.file->pace_bytes_per_sec = response.sendfile_pace_bytes_per_sec;
-        st.file->still_valid = std::move(response.sendfile_still_valid);
+        st.file->fd = std::make_shared<sys::FileFd>(std::move(cold->sendfile_fd));
+        st.file->offset = cold->sendfile_offset;
+        st.file->length = cold->sendfile_length;
+        st.file->burst_bytes = cold->sendfile_burst_bytes;
+        st.file->pace_bytes_per_sec = cold->sendfile_pace_bytes_per_sec;
+        st.file->still_valid = std::move(cold->sendfile_still_valid);
         st.file->next_pace_ns = 0;
         if (st.file->pace_bytes_per_sec > 0 && !st.counted_paced_file) {
             st.counted_paced_file = true;
@@ -888,7 +912,8 @@ bool ServerConnection::process_peer_bidi_stream(std::uint64_t sid, DispatchRef d
 bool ServerConnection::finish_datagram(std::int64_t now_ns,
                                        DispatchRef dispatch,
                                        OnStreamResetRef on_reset,
-                                       FileReaderRef read_file) {
+                                       FileReaderRef read_file,
+                                       bool pump_after) {
     // A CONNECTION_CLOSE can follow STREAM frames in the same packet.
     if (!quic_.is_established()) return !quic_.is_closed();
     ensure_local_uni_streams();
@@ -922,7 +947,7 @@ bool ServerConnection::finish_datagram(std::int64_t now_ns,
             }
         }
     }
-    (void)pump(now_ns, read_file);
+    if (pump_after) (void)pump(now_ns, read_file);
     return !quic_.is_closed();
 }
 
@@ -930,20 +955,22 @@ bool ServerConnection::on_datagram(std::span<const std::uint8_t> datagram,
                                    std::int64_t now_ns,
                                    DispatchRef dispatch,
                                    OnStreamResetRef on_reset,
-                                   FileReaderRef read_file) {
+                                   FileReaderRef read_file,
+                                   bool pump_after) {
     if (!quic_.on_datagram(datagram, now_ns)) return false;
     if (!quic_.accepted_datagram()) return true;
-    return finish_datagram(now_ns, dispatch, on_reset, read_file);
+    return finish_datagram(now_ns, dispatch, on_reset, read_file, pump_after);
 }
 
 bool ServerConnection::on_datagram_inplace(std::span<std::uint8_t> datagram,
                                            std::int64_t now_ns,
                                            DispatchRef dispatch,
                                            OnStreamResetRef on_reset,
-                                           FileReaderRef read_file) {
+                                           FileReaderRef read_file,
+                                           bool pump_after) {
     if (!quic_.on_datagram_inplace(datagram, now_ns)) return false;
     if (!quic_.accepted_datagram()) return true;
-    return finish_datagram(now_ns, dispatch, on_reset, read_file);
+    return finish_datagram(now_ns, dispatch, on_reset, read_file, pump_after);
 }
 
 bool ServerConnection::complete(std::uint64_t stream_id, http::Response response, ResponseMeta meta) {

@@ -129,7 +129,7 @@ void test_pg_pool_async_wait_and_cancel() {
     auto query = [&](Class cls) {
         return [&, cls](const http::Request&) {
             http::Response pending;
-            pending.deferred_work = std::make_shared<http::Response::DeferredWorkRegistration>(
+            pending.ensure_cold().deferred_work = std::make_shared<http::Response::DeferredWorkRegistration>(
                 [&, cls](const http::Request&, std::stop_token stop, http::Response::DeferredResume resume, http::Response::DeferredPost) {
                     auto handler = [&, resume](Status status, std::optional<Pool::Lease> lease) {
                         if (status == Status::Cancelled) return;
