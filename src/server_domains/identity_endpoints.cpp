@@ -4,6 +4,7 @@ import std;
 import fsus.types;
 import fsus.sys;
 import fsus.secure_mem;
+import fsus.drbg;
 import fsus.crypto;
 import fsus.pqc;
 import fsus.json;
@@ -201,12 +202,11 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
 
     add_reader_route(router, runtime, Method::Get, wire::routes::SiteSessions, [](pg::PgConnection& db, const AuthenticatedActor& actor, const http::Request&) {
         const std::size_t max_rows = static_cast<std::size_t>(wire::limits::SiteSessionListSize);
-        auto rows = db.query_args(std::format(
-                "SELECT encode(digest, 'hex'), expires_at, passkey_credential_id IS NOT NULL, totp_verified_at IS NOT NULL "
-                "FROM public.user_session WHERE user_id = $1 AND generation = $2 AND expires_at > pg_catalog.clock_timestamp() "
-                "ORDER BY (digest = $3) DESC, expires_at DESC, digest ASC LIMIT {}",
-                max_rows + 1),
-            actor.uuid, actor.generation, actor.token_digest);
+        auto rows = db.query_args(
+            "SELECT encode(digest, 'hex'), expires_at, passkey_credential_id IS NOT NULL, totp_verified_at IS NOT NULL "
+            "FROM public.user_session WHERE user_id = $1 AND generation = $2 AND expires_at > pg_catalog.clock_timestamp() "
+            "ORDER BY (digest = $3) DESC, expires_at DESC, digest ASC LIMIT $4",
+            actor.uuid, actor.generation, actor.token_digest, static_cast<std::int32_t>(max_rows + 1));
         const bool has_more = rows.row_count() > max_rows;
         const std::size_t count = std::min(rows.row_count(), max_rows);
         auto w = wire::Writer::for_aeds_frame();
@@ -469,8 +469,9 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
         }
 
         // Phase 3: Ultra-short CAS write tx enforcing sign_count & user generation atomicity!
+        std::optional<std::array<std::uint8_t, 48>> active_admin_sdig;
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
+        runtime.lease.run_protected_tx_on(conn.get(), [&](pg::PgConnection& db, pg::PgTransaction& tx) {
             auto ucheck = db.query_args(
                 "SELECT enabled, generation, generation_changed_at FROM public.blog_user WHERE id = $1 FOR UPDATE",
                 user_id);
@@ -478,27 +479,51 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
                 challenge_started_ms < ucheck[0][2].as_unix_ms()) {
                 throw BusinessError(Rejection::Unauthorized, "Account security state changed before sign-in completed.");
             }
+            // Pipeline optional PQ device key verification/touch + passkey sign_count CAS + MFA check into 1 RTT.
+            bool has_mfa = false;
+            std::array<pg::PgParam, 2> pq_p{};
+            std::array<pg::PgParam, 4> cred_p = {
+                pg::PgParam::i64(static_cast<std::int64_t>(verified->sign_count)),
+                pg::PgParam::boolean(verified->backup_state),
+                pg::PgParam::bytea_view(input.raw_id),
+                pg::PgParam::i64(static_cast<std::int64_t>(stored_cnt)),
+            };
+            std::array<pg::PgParam, 1> mfa_p = {pg::PgParam::uuid(user_id)};
+            std::array<pg::PgPipelineItem, 3> check_pipe{};
+            std::size_t ncheck = 0;
+            std::size_t pq_idx = 99;
             if (bound_device_pq_id) {
-                auto pq_ok = db.scalar_args(
-                    "SELECT 1 FROM public.passkey_device_pq_key WHERE user_id = $1 AND device_id = $2 AND revoked_at IS NULL",
-                    user_id, *bound_device_pq_id);
-                if (!pq_ok) {
-                    throw BusinessError(Rejection::Unauthorized, "Unrecognized or revoked post-quantum device key.");
-                }
-                db.execute_args("UPDATE public.passkey_device_pq_key SET last_used_at = pg_catalog.clock_timestamp() WHERE device_id = $1",
-                    *bound_device_pq_id);
+                pq_idx = ncheck;
+                pq_p = {pg::PgParam::uuid(user_id), pg::PgParam::uuid(*bound_device_pq_id)};
+                check_pipe[ncheck++] = {
+                    "UPDATE public.passkey_device_pq_key SET last_used_at = pg_catalog.clock_timestamp() "
+                    "WHERE user_id = $1 AND device_id = $2 AND revoked_at IS NULL",
+                    pq_p, {}, true,
+                };
             }
-            auto upd_cnt = db.execute_args(
+            const std::size_t cred_idx = ncheck;
+            check_pipe[ncheck++] = {
                 "UPDATE public.passkey_credential SET sign_count = $1, backed_up = $2, last_used_at = pg_catalog.clock_timestamp() "
                 "WHERE credential_id = $3 AND sign_count = $4",
-                static_cast<std::int64_t>(verified->sign_count), verified->backup_state,
-                input.raw_id, static_cast<std::int64_t>(stored_cnt));
-            if (upd_cnt == 0) {
+                cred_p, {}, true,
+            };
+            check_pipe[ncheck++] = {
+                "SELECT EXISTS (SELECT 1 FROM public.mfa_totp WHERE user_id = $1)",
+                mfa_p,
+                [&](const pg::PgRowView& rv) {
+                    if (!rv.is_null(0)) has_mfa = rv.as_bool(0);
+                },
+                true,
+            };
+            auto affected = db.execute_pipeline(std::span<const pg::PgPipelineItem>(check_pipe.data(), ncheck));
+            if (bound_device_pq_id && affected[pq_idx] == 0) {
+                throw BusinessError(Rejection::Unauthorized, "Unrecognized or revoked post-quantum device key.");
+            }
+            if (affected[cred_idx] == 0) {
                 throw BusinessError(Rejection::Unauthorized, "Passkey credential state changed concurrently.");
             }
 
-            auto has_mfa = db.scalar_args("SELECT EXISTS (SELECT 1 FROM public.mfa_totp WHERE user_id = $1)", user_id);
-            if (has_mfa && has_mfa->as_bool()) {
+            if (has_mfa) {
                 auto [mtok, _mdig_unused] = crypto::generate_token_43_sha384();
                 auto [btok, _bdig_unused] = crypto::generate_token_43_sha384();
                 auto mdig = crypto::Sha384::hash(mtok);
@@ -513,49 +538,97 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
                 std::string mfa_opts = bound_device_pq_id
                     ? json::stringify(json::obj("persistent", persistent, "devicePqId", bound_device_pq_id->to_string()))
                     : (persistent ? "persistent" : "");
-                db.execute_args("INSERT INTO public.mfa_flow (digest, user_id, generation, kind, scope, options, expires_at) "
-                    "VALUES ($1, $2, $3, 3, $4, $5, pg_catalog.clock_timestamp() + interval '5 minutes')",
-                    mdig, user_id, user_gen, scope, mfa_opts);
+                std::array<pg::PgParam, 5> mp = {
+                    pg::PgParam::bytea_view(mdig), pg::PgParam::uuid(user_id),
+                    pg::PgParam::i64(user_gen), pg::PgParam::bytea_view(scope),
+                    pg::PgParam::text_view(mfa_opts),
+                };
+                std::array<pg::PgPipelineItem, 1> mpipe = {{
+                    {
+                        "INSERT INTO public.mfa_flow (digest, user_id, generation, kind, scope, options, expires_at) "
+                        "VALUES ($1, $2, $3, 3, $4, $5, pg_catalog.clock_timestamp() + interval '5 minutes')",
+                        mp, {}, true,
+                    }
+                }};
+                runtime.lease.require_current();
+                tx.commit_fused_discard(mpipe);
             } else {
-                auto raw_s = crypto::random_bytes(32);
-                session_tok = to_lower_hex(raw_s);
-                auto sdig = crypto::Sha384::hash(raw_s);
+                std::array<std::uint8_t, 32> raw_s{};
+                drbg::fill_random(raw_s);
+                session_tok.resize_and_overwrite(64, [&](char* dst, std::size_t n) noexcept {
+                    to_lower_hex_into(dst, raw_s);
+                    return n;
+                });
+                const auto sdig = crypto::Sha384::hash(raw_s);
                 sec::secure_zero(raw_s);
-                auto exp_c = db.scalar("SELECT date_trunc('milliseconds', pg_catalog.clock_timestamp() + interval '8 hours')");
-                if (exp_c) expires_ms = exp_c->as_unix_ms();
-                std::optional<std::int64_t> sign_in_id;
-                if (is_admin_account) {
-                    auto si_c = db.scalar_args(
-                        "INSERT INTO public.admin_sign_in (principal_id, started_at, expires_at) "
-                        "VALUES ($1, date_trunc('milliseconds', pg_catalog.clock_timestamp()), $2) RETURNING id",
-                        user_id, pg::PgTimestamptz{expires_ms});
-                    if (si_c) sign_in_id = si_c->as_i64();
-                }
-                db.execute_args(
-                    "INSERT INTO public.user_session (digest, user_id, generation, expires_at, passkey_credential_id, device_pq_id, sign_in_id) "
-                    "VALUES ($1, $2, $3, $4, $5, $6, $7)",
-                    sdig, user_id, user_gen, pg::PgTimestamptz{expires_ms}, input.raw_id,
+
+                std::array<pg::PgParam, 5> sp = {
+                    pg::PgParam::bytea_view(sdig),
+                    pg::PgParam::uuid(user_id),
+                    pg::PgParam::i64(user_gen),
+                    pg::PgParam::bytea_view(input.raw_id),
                     bound_device_pq_id ? pg::PgParam::uuid(*bound_device_pq_id) : pg::PgParam::null(pg::oid::Uuid),
-                    sign_in_id ? pg::PgParam::i64(*sign_in_id) : pg::PgParam::null(pg::oid::Int8));
-                if (is_admin_account && runtime.admin_session_digests) {
-                    runtime.admin_session_digests->mark_active(sdig);
-                }
+                };
+                std::array<pg::PgPipelineItem, 2> final_pipe{};
+                std::size_t nfinal = 0;
+                final_pipe[nfinal++] = {
+                    is_admin_account
+                        ? "WITH ts AS ("
+                          "  SELECT date_trunc('milliseconds', pg_catalog.clock_timestamp()) AS started_at,"
+                          "         date_trunc('milliseconds', pg_catalog.clock_timestamp() + interval '8 hours') AS expires_at"
+                          "), si AS ("
+                          "  INSERT INTO public.admin_sign_in (principal_id, started_at, expires_at)"
+                          "  SELECT $2, ts.started_at, ts.expires_at FROM ts RETURNING id, expires_at"
+                          ") "
+                          "INSERT INTO public.user_session (digest, user_id, generation, expires_at, passkey_credential_id, device_pq_id, sign_in_id) "
+                          "SELECT $1, $2, $3, si.expires_at, $4, $5, si.id FROM si RETURNING expires_at"
+                        : "INSERT INTO public.user_session (digest, user_id, generation, expires_at, passkey_credential_id, device_pq_id, sign_in_id) "
+                          "VALUES ($1, $2, $3, date_trunc('milliseconds', pg_catalog.clock_timestamp() + interval '8 hours'), $4, $5, NULL) "
+                          "RETURNING expires_at",
+                    sp,
+                    [&](const pg::PgRowView& rv) {
+                        if (!rv.is_null(0)) expires_ms = rv.as_unix_ms(0);
+                    },
+                    true,
+                };
+                std::array<std::uint8_t, 48> rdig{};
+                Uuid fam_id{};
+                std::array<pg::PgParam, 3> rp{};
                 if (persistent) {
-                    auto raw_r = crypto::random_bytes(32);
-                    refresh_tok = to_lower_hex(raw_r);
-                    auto rdig = crypto::Sha384::hash(raw_r);
+                    std::array<std::uint8_t, 32> raw_r{};
+                    drbg::fill_random(raw_r);
+                    std::string rtok;
+                    rtok.resize_and_overwrite(64, [&](char* dst, std::size_t n) noexcept {
+                        to_lower_hex_into(dst, raw_r);
+                        return n;
+                    });
+                    refresh_tok = std::move(rtok);
+                    rdig = crypto::Sha384::hash(raw_r);
                     sec::secure_zero(raw_r);
-                    Uuid fam_id = crypto::make_uuid_v4();
-                    auto idle_c = db.scalar_args("INSERT INTO public.site_session_refresh "
+                    fam_id = crypto::make_uuid_v4();
+                    refresh_expires_ms = unix_ms_now() + 30LL * 24 * 3600 * 1000;
+                    rp = {pg::PgParam::uuid(fam_id), pg::PgParam::bytea_view(sdig), pg::PgParam::bytea_view(rdig)};
+                    final_pipe[nfinal++] = {
+                        "INSERT INTO public.site_session_refresh "
                         "(family_id, access_digest, refresh_digest, generation, idle_expires_at, absolute_expires_at, rotated_at) "
                         "VALUES ($1, $2, $3, 0, statement_timestamp() + interval '720 hours', "
                         "        statement_timestamp() + interval '2160 hours', statement_timestamp()) "
                         "RETURNING idle_expires_at",
-                        fam_id, sdig, rdig);
-                    refresh_expires_ms = idle_c ? idle_c->as_unix_ms() : (unix_ms_now() + 30LL * 24 * 3600 * 1000);
+                        rp,
+                        [&](const pg::PgRowView& rv) {
+                            if (!rv.is_null(0)) refresh_expires_ms = rv.as_unix_ms(0);
+                        },
+                        true,
+                    };
                 }
+                runtime.lease.require_current();
+                tx.commit_fused_discard(std::span<const pg::PgPipelineItem>(final_pipe.data(), nfinal));
+                if (is_admin_account) active_admin_sdig = sdig;
             }
         });
+        if (active_admin_sdig && runtime.admin_session_digests) {
+            runtime.admin_session_digests->mark_active(*active_admin_sdig);
+        }
 
         auto frame = (!mfa_pending_token && is_admin_account && runtime.capabilities.admin_enabled)
             ? contracts::encode_auth_authenticated_admin_frame(account_id)
@@ -857,7 +930,7 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
         std::int64_t rotated_expires_ms = actor.expires_at_ms;
         bool invalid_code = false;
 
-        runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
+        runtime.lease.run_protected_tx_on(conn.get(), [&](pg::PgConnection& db, pg::PgTransaction& tx) {
             auto rows = db.query_args("SELECT sealed_seed, algorithm FROM public.mfa_setup "
                 "WHERE user_id = $1 AND generation = $2 AND session_digest = $3 "
                 "  AND expires_at > pg_catalog.clock_timestamp() AND failed_count < 5 FOR UPDATE",
@@ -877,57 +950,110 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
                 : crypto::totp_verify(*seed, code, now_sec, 1);
             sec::secure_zero(*seed);
             if (!code_ok) {
-                db.execute_args("UPDATE public.mfa_setup SET failed_count = failed_count + 1 WHERE user_id = $1", actor.uuid);
+                std::array<pg::PgParam, 1> fp = {pg::PgParam::uuid(actor.uuid)};
+                std::array<pg::PgPipelineItem, 1> fpipe = {{
+                    {"UPDATE public.mfa_setup SET failed_count = failed_count + 1 WHERE user_id = $1", fp, {}, true}
+                }};
+                runtime.lease.require_current();
+                tx.commit_fused_discard(fpipe);
                 invalid_code = true;
                 return;
             }
 
-            db.execute_args("INSERT INTO public.mfa_totp (user_id, sealed_seed, algorithm, last_step, verified_at, retry_after, failed_count) "
+            // Generate all recovery codes & session rotation secret on the stack, then fuse all DML + COMMIT into 1 RTT.
+            constexpr std::size_t kCodeCount = static_cast<std::size_t>(wire::limits::MfaCodeCount);
+            std::array<std::array<std::uint8_t, 48>, kCodeCount> rc_digests{};
+            std::array<std::array<pg::PgParam, 2>, kCodeCount> rc_params{};
+            recovery_codes.reserve(kCodeCount);
+            for (std::size_t i = 0; i < kCodeCount; ++i) {
+                std::array<std::uint8_t, 16> rc_bytes{};
+                drbg::fill_random(rc_bytes);
+                char hex32[32];
+                to_lower_hex_into(hex32, rc_bytes);
+                std::string formatted;
+                formatted.resize_and_overwrite(39, [&](char* dst, std::size_t) noexcept {
+                    std::size_t out_i = 0;
+                    for (std::size_t g = 0; g < 8; ++g) {
+                        if (g > 0) dst[out_i++] = '-';
+                        for (std::size_t k = 0; k < 4; ++k) {
+                            char ch = hex32[g * 4 + k];
+                            dst[out_i++] = (ch >= 'a' && ch <= 'f') ? static_cast<char>(ch - 'a' + 'A') : ch;
+                        }
+                    }
+                    return out_i;
+                });
+                rc_digests[i] = crypto::Sha384::hash(rc_bytes);
+                sec::secure_zero(rc_bytes);
+                recovery_codes.push_back(std::move(formatted));
+                rc_params[i] = {pg::PgParam::uuid(actor.uuid), pg::PgParam::bytea_view(rc_digests[i])};
+            }
+
+            std::array<std::uint8_t, 32> raw_tok{};
+            drbg::fill_random(raw_tok);
+            rotated_tok.resize_and_overwrite(64, [&](char* dst, std::size_t n) noexcept {
+                to_lower_hex_into(dst, raw_tok);
+                return n;
+            });
+            const auto next_dig = crypto::Sha384::hash(raw_tok);
+            sec::secure_zero(raw_tok);
+
+            std::array<pg::PgParam, 4> totp_p = {
+                pg::PgParam::uuid(actor.uuid), pg::PgParam::bytea_view(sealed),
+                pg::PgParam::text_view(alg), pg::PgParam::i64(now_sec / 30),
+            };
+            std::array<pg::PgParam, 1> up = {pg::PgParam::uuid(actor.uuid)};
+            std::array<pg::PgParam, 2> sess_p = {
+                pg::PgParam::bytea_view(next_dig), pg::PgParam::bytea_view(actor.token_digest)
+            };
+            std::array<pg::PgParam, 2> retire_p = {
+                pg::PgParam::uuid(actor.uuid), pg::PgParam::bytea_view(next_dig)
+            };
+
+            std::vector<pg::PgPipelineItem> pipe;
+            pipe.reserve(kCodeCount + 7);
+            pipe.push_back({
+                "INSERT INTO public.mfa_totp (user_id, sealed_seed, algorithm, last_step, verified_at, retry_after, failed_count) "
                 "VALUES ($1, $2, $3, $4, pg_catalog.clock_timestamp(), pg_catalog.clock_timestamp(), 0) "
                 "ON CONFLICT (user_id) DO UPDATE SET sealed_seed = EXCLUDED.sealed_seed, algorithm = EXCLUDED.algorithm, "
                 "last_step = EXCLUDED.last_step, verified_at = pg_catalog.clock_timestamp(), failed_count = 0",
-                actor.uuid, sealed, alg, now_sec / 30);
-
-            std::array<pg::PgParam, 1> up = {pg::PgParam::uuid(actor.uuid)};
-            db.execute("DELETE FROM public.mfa_recovery_code WHERE user_id = $1", up);
-            db.execute("DELETE FROM public.mfa_setup WHERE user_id = $1", up);
-
-            for (std::uint32_t i = 0; i < wire::limits::MfaCodeCount; ++i) {
-                auto rc_bytes = crypto::random_bytes(16);
-                std::string hex32 = to_lower_hex(rc_bytes);
-                for (char& ch : hex32) if (ch >= 'a' && ch <= 'f') ch = static_cast<char>(ch - 'a' + 'A');
-                std::string formatted;
-                formatted.reserve(39);
-                for (std::size_t g = 0; g < 8; ++g) {
-                    if (g > 0) formatted.push_back('-');
-                    formatted.append(hex32, g * 4, 4);
-                }
-                auto dig = crypto::Sha384::hash(rc_bytes);
-                sec::secure_zero(rc_bytes);
-                recovery_codes.push_back(std::move(formatted));
-                db.execute_args("INSERT INTO public.mfa_recovery_code (user_id, digest) VALUES ($1, $2)", actor.uuid, dig);
+                totp_p, {}, true,
+            });
+            pipe.push_back({"DELETE FROM public.mfa_recovery_code WHERE user_id = $1", up, {}, true});
+            pipe.push_back({"DELETE FROM public.mfa_setup WHERE user_id = $1", up, {}, true});
+            for (std::size_t i = 0; i < kCodeCount; ++i) {
+                pipe.push_back({
+                    "INSERT INTO public.mfa_recovery_code (user_id, digest) VALUES ($1, $2)",
+                    rc_params[i], {}, true,
+                });
             }
-
             // Rotate session & bump user generation (preserving device_pq_id!)
-            db.execute("UPDATE public.blog_user SET generation = generation + 1, generation_changed_at = pg_catalog.clock_timestamp() WHERE id = $1", up);
-            auto raw_tok = crypto::random_bytes(32);
-            rotated_tok = to_lower_hex(raw_tok);
-            auto next_dig = crypto::Sha384::hash(raw_tok);
-            sec::secure_zero(raw_tok);
-            auto exp_c = db.scalar_args("INSERT INTO public.user_session (digest, user_id, generation, expires_at, passkey_credential_id, device_pq_id, totp_verified_at, sign_in_id) "
+            pipe.push_back({
+                "UPDATE public.blog_user SET generation = generation + 1, generation_changed_at = pg_catalog.clock_timestamp() WHERE id = $1",
+                up, {}, true,
+            });
+            pipe.push_back({
+                "INSERT INTO public.user_session (digest, user_id, generation, expires_at, passkey_credential_id, device_pq_id, totp_verified_at, sign_in_id) "
                 "SELECT $1, s.user_id, u.generation, s.expires_at, s.passkey_credential_id, s.device_pq_id, pg_catalog.clock_timestamp(), s.sign_in_id "
                 "FROM public.user_session s JOIN public.blog_user u ON u.id = s.user_id "
                 "WHERE s.digest = $2 AND s.expires_at > pg_catalog.clock_timestamp() RETURNING expires_at",
-                next_dig, actor.token_digest);
-            if (exp_c) rotated_expires_ms = exp_c->as_unix_ms();
-            db.execute_args(
+                sess_p,
+                [&](const pg::PgRowView& rv) {
+                    if (!rv.is_null(0)) rotated_expires_ms = rv.as_unix_ms(0);
+                },
+                true,
+            });
+            pipe.push_back({
                 "WITH retired AS (DELETE FROM public.user_session WHERE user_id = $1 AND digest <> $2 RETURNING user_id, sign_in_id) "
                 "UPDATE public.admin_sign_in si "
                 "SET ended_at = LEAST(si.expires_at, GREATEST(si.started_at, date_trunc('milliseconds', pg_catalog.clock_timestamp()))) "
                 "FROM retired WHERE retired.sign_in_id IS NOT NULL "
                 "  AND si.principal_id = retired.user_id AND si.id = retired.sign_in_id AND si.ended_at IS NULL",
-                actor.uuid, next_dig);
-            db.execute("DELETE FROM public.mfa_flow WHERE user_id = $1", up);
+                retire_p, {}, true,
+            });
+            pipe.push_back({"DELETE FROM public.mfa_flow WHERE user_id = $1", up, {}, true});
+
+            runtime.lease.require_current();
+            tx.commit_fused_discard(pipe);
         });
         if (invalid_code) {
             return http::Response::aeds_error(422, "Invalid authenticator verification code.", {}, req.trace_id);

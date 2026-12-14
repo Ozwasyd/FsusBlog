@@ -445,6 +445,16 @@ public:
         std::vector<std::uint8_t>& out_app_plain,
         std::vector<std::uint8_t>& out_wire_tx);
 
+    // Zero-copy direct-into-buffer decrypt: writes authenticated application plaintext directly
+    // into [dst + dst_end, dst + dst_cap) when space permits, overflowing into overflow_plain otherwise.
+    [[nodiscard]] bool feed_encrypted_into(
+        std::span<const std::uint8_t> wire_rx,
+        std::uint8_t* dst,
+        std::size_t& dst_end,
+        std::size_t dst_cap,
+        std::vector<std::uint8_t>& overflow_plain,
+        std::vector<std::uint8_t>& out_wire_tx);
+
     void encrypt_app_data(std::span<const std::uint8_t> plain, std::vector<std::uint8_t>& out_wire_tx);
     void encrypt_app_data_iov(std::span<const std::span<const std::uint8_t>> parts, std::vector<std::uint8_t>& out_wire_tx);
     void append_close_notify(std::vector<std::uint8_t>& out_wire_tx);

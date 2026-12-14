@@ -478,6 +478,82 @@ std::vector<std::int64_t> InstanceLease::run_protected_pipeline_on(
     return out;
 }
 
+void InstanceLease::run_protected_pipeline_discard_on(
+    PgConnection& db,
+    std::span<const PgPipelineItem> items,
+    IsolationLevel level) {
+    require_current();
+    if (items.empty()) return;
+
+    std::array<PgParam, 2> ho = {PgParam::i32(locks::HandoffClass), PgParam::i32(locks::HandoffObject)};
+    std::array<PgParam, 3> own_p = {
+        PgParam::i64(owner_epoch_),
+        PgParam::i32(owner_pid_),
+        PgParam::i64(owner_backend_start_us_),
+    };
+
+    const std::size_t n_user = items.size();
+    const std::size_t n_total = n_user + 4;
+    bool owned = false;
+
+    auto populate_pipe = [&](PgPipelineItem* dst) {
+        dst[0] = PgPipelineItem{begin_sql_for(level), {}, {}, true};
+        dst[1] = PgPipelineItem{kProtectedHandoffLockSql, ho, {}, true};
+        dst[2] = PgPipelineItem{
+            kProtectedLeaseGuard1RttSql,
+            own_p,
+            [&owned](const PgRowView& rv) noexcept {
+                if (rv.size() > 0 && !rv.is_null(0)) owned = true;
+            },
+            false,
+        };
+        for (std::size_t i = 0; i < n_user; ++i) {
+            const auto& src = items[i];
+            if (src.on_row) {
+                dst[3 + i] = PgPipelineItem{
+                    src.sql,
+                    src.params,
+                    [cb = &src.on_row](const PgRowView& rv) { (*cb)(rv); },
+                    src.skip_describe,
+                };
+            } else {
+                dst[3 + i] = PgPipelineItem{src.sql, src.params, {}, src.skip_describe};
+            }
+        }
+        dst[3 + n_user] = PgPipelineItem{kProtectedCommitSql, {}, {}, true};
+    };
+
+    try {
+        if (n_total <= 16) {
+            std::array<PgPipelineItem, 16> stack_pipe{};
+            populate_pipe(stack_pipe.data());
+            db.execute_pipeline_discard(std::span<const PgPipelineItem>(stack_pipe.data(), n_total));
+        } else {
+            std::vector<PgPipelineItem> heap_pipe(n_total);
+            populate_pipe(heap_pipe.data());
+            db.execute_pipeline_discard(heap_pipe);
+        }
+    } catch (const PgError& e) {
+        const bool guard_rejected = !owned && e.sqlstate == "22012";
+        if (guard_rejected) lease_detail::mark_dead(valid_until_ns_);
+        if (db.in_transaction()) {
+            try { db.execute_batch_sql("ROLLBACK"); } catch (...) { db.close(); }
+        }
+        if (guard_rejected) throw PublicUnavailableError();
+        throw;
+    } catch (...) {
+        if (db.in_transaction()) {
+            try { db.execute_batch_sql("ROLLBACK"); } catch (...) { db.close(); }
+        }
+        throw;
+    }
+
+    if (!owned || !is_current()) {
+        if (!owned) lease_detail::mark_dead(valid_until_ns_);
+        throw PublicUnavailableError();
+    }
+}
+
 std::int64_t InstanceLease::run_protected_returning_i64_on(
     PgConnection& db, std::string_view sql, std::span<const PgParam> params) {
     require_current();

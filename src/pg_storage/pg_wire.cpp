@@ -1517,7 +1517,8 @@ struct PgConnection::Impl {
         tls_rx_plain.clear();
         tls_rx_off = 0;
         std::array<std::uint8_t, 16384> raw_buf;
-        while (tls_rx_plain.empty()) {
+        std::size_t direct_written = 0;
+        while (direct_written == 0 && tls_rx_plain.empty()) {
             std::size_t n = 0;
             if (tls_tx_off < tls_tx_cipher.size()) {
                 auto rem_tx = std::span<const std::uint8_t>(tls_tx_cipher).subspan(tls_tx_off);
@@ -1532,16 +1533,31 @@ struct PgConnection::Impl {
             }
             if (n == 0) return 0;
             tls_ctrl_tx.clear();
-            if (!tls_client->feed_encrypted(std::span<const std::uint8_t>(raw_buf.data(), n), tls_rx_plain, tls_ctrl_tx)) {
+            if (!tls_client->feed_encrypted_into(
+                    std::span<const std::uint8_t>(raw_buf.data(), n),
+                    dest.data(), direct_written, dest.size(), tls_rx_plain, tls_ctrl_tx)) {
                 throw PgError(std::format("PostgreSQL TLS record error: {}", tls_client->error()));
             }
             if (!tls_ctrl_tx.empty()) {
                 tls_tx_cipher.insert(tls_tx_cipher.end(), tls_ctrl_tx.begin(), tls_ctrl_tx.end());
             }
             if (tls_client->peer_closed()) {
-                if (!tls_rx_plain.empty()) break;
+                if (direct_written > 0 || !tls_rx_plain.empty()) break;
                 return 0;
             }
+        }
+        if (direct_written > 0) [[likely]] {
+            if (!tls_rx_plain.empty() && direct_written < dest.size()) {
+                const std::size_t extra = std::min(dest.size() - direct_written, tls_rx_plain.size());
+                std::memcpy(dest.data() + direct_written, tls_rx_plain.data(), extra);
+                direct_written += extra;
+                tls_rx_off = extra;
+                if (tls_rx_off == tls_rx_plain.size()) {
+                    tls_rx_plain.clear();
+                    tls_rx_off = 0;
+                }
+            }
+            return direct_written;
         }
         const std::size_t take = std::min(dest.size(), tls_rx_plain.size());
         std::memcpy(dest.data(), tls_rx_plain.data(), take);
@@ -2423,11 +2439,29 @@ void PgConnection::start_query(std::string_view sql, std::span<const PgParam> pa
     }();
     const Impl::CachedStmt* fmt_hint = binary_results ? &binary_format : cached;
     Impl::append_parse_bind_desc_exec(packet, stmt_name_sv, sql, params, need_parse, need_describe, false, fmt_hint, /*append_sync=*/true);
-    // Immediate optimistic non-blocking flush puts query bytes on the wire before waking the scheduler thread.
-    if (!impl_->tls_active && !packet.empty()) {
-        bool blocked = false;
-        const auto sent = impl_->sock.try_write(as_bytes(packet), blocked);
-        if (sent > 0) state.written = static_cast<std::size_t>(sent);
+    // Immediate optimistic non-blocking flush puts query bytes (plaintext or TLS 1.3) on the wire
+    // before waking the scheduler thread — cuts 1 full thread-wakeup round-trip on async PG queries!
+    if (!packet.empty()) {
+        if (!impl_->tls_active) {
+            bool blocked = false;
+            const auto sent = impl_->sock.try_write(as_bytes(packet), blocked);
+            if (sent > 0) state.written = static_cast<std::size_t>(sent);
+        } else if (impl_->tls_tx_off == impl_->tls_tx_cipher.size()) {
+            impl_->tls_tx_cipher.clear();
+            impl_->tls_tx_off = 0;
+            const std::size_t take = std::min<std::size_t>(packet.size(), 64 * 1024);
+            impl_->tls_client->encrypt_app_data(as_bytes(packet).first(take), impl_->tls_tx_cipher);
+            state.written = take;
+            bool blocked = false;
+            const auto sent = impl_->sock.try_write(impl_->tls_tx_cipher, blocked);
+            if (sent > 0) {
+                impl_->tls_tx_off = static_cast<std::size_t>(sent);
+                if (impl_->tls_tx_off == impl_->tls_tx_cipher.size()) {
+                    impl_->tls_tx_cipher.clear();
+                    impl_->tls_tx_off = 0;
+                }
+            }
+        }
     }
     impl_->inflight_active = true;
 }
@@ -2464,8 +2498,9 @@ PgConnection::QueryStep PgConnection::advance_query_nothrow(std::exception_ptr& 
 
     bool finished = false;
     constexpr std::size_t io_chunk = 64 * 1024;
-    const auto now = std::chrono::steady_clock::now();
-    if (now >= state.deadline) return fail("PostgreSQL stepped query timed out.");
+    if (std::chrono::steady_clock::now() >= state.deadline) {
+        return fail("PostgreSQL stepped query timed out.");
+    }
 
     unsigned io_budget = 0;
     unsigned msg_budget = 0;
@@ -2473,7 +2508,8 @@ PgConnection::QueryStep PgConnection::advance_query_nothrow(std::exception_ptr& 
         bool in_callback = false;
         try {
             for (; io_budget < 32 && msg_budget < 256; ) {
-                if ((msg_budget > 0 && (msg_budget & 31u) == 0) && std::chrono::steady_clock::now() >= state.deadline) {
+                if ((msg_budget > 0 && (msg_budget & 31u) == 0) &&
+                    std::chrono::steady_clock::now() >= state.deadline) {
                     return fail("PostgreSQL stepped query timed out.");
                 }
                 if (!conn.sock.valid()) return fail("PostgreSQL stepped query was cancelled.");
@@ -2548,14 +2584,21 @@ PgConnection::QueryStep PgConnection::advance_query_nothrow(std::exception_ptr& 
                         }
                         if (n <= 0) return fail("PostgreSQL TLS stepped query read failed.");
                         conn.tls_ctrl_tx.clear();
-                        if (!conn.tls_client->feed_encrypted(std::span<const std::uint8_t>(raw_buf.data(), static_cast<std::size_t>(n)),
-                                                             conn.tls_rx_plain, conn.tls_ctrl_tx)) {
+                        const auto room = conn.rx.writable();
+                        std::size_t direct_written = 0;
+                        if (!conn.tls_client->feed_encrypted_into(
+                                std::span<const std::uint8_t>(raw_buf.data(), static_cast<std::size_t>(n)),
+                                room.data(), direct_written, room.size(),
+                                conn.tls_rx_plain, conn.tls_ctrl_tx)) {
                             return fail("PostgreSQL TLS stepped query decryption failed.");
+                        }
+                        if (direct_written > 0) [[likely]] {
+                            conn.rx.commit(direct_written);
                         }
                         if (!conn.tls_ctrl_tx.empty()) {
                             conn.tls_tx_cipher.insert(conn.tls_tx_cipher.end(), conn.tls_ctrl_tx.begin(), conn.tls_ctrl_tx.end());
                         }
-                        if (conn.tls_client->peer_closed() && conn.tls_rx_plain.empty()) {
+                        if (conn.tls_client->peer_closed() && direct_written == 0 && conn.tls_rx_plain.empty()) {
                             return fail("PostgreSQL TLS peer closed connection during stepped query.");
                         }
                         continue;
@@ -3348,6 +3391,10 @@ PgPool::~PgPool() {
     }
     async_cv_.notify_one();
     if (async_worker_.joinable()) async_worker_.join();
+    spawn_cv_.notify_all();
+    for (auto& w : spawn_workers_) {
+        if (w.joinable()) w.join();
+    }
     std::lock_guard lk(mu_);
     fast_idle_mask_.store(0ULL, std::memory_order_relaxed);
     for (std::size_t i = 0; i < fast_cap_; ++i) {
@@ -3416,8 +3463,11 @@ PgPool::Lease PgPool::acquire(DbClass cls) {
 PgPool::Lease PgPool::acquire(DbClass cls, std::chrono::milliseconds timeout) {
     const std::size_t ci = std::min<std::size_t>(static_cast<std::size_t>(cls), 3);
 
-    // Lock-free fast path: zero mutex when uncontended and a healthy idle slot is available
-    if (total_waiters_.load(std::memory_order_acquire) == 0 && try_reserve_class(ci)) [[likely]] {
+    // Per-DbClass lock-free fast path: stays 100% mutex-free unless global capacity is contended
+    // OR this specific class has queued waiters (bulkhead pressure in Background/Mutation never stalls PublicRead!).
+    if (capacity_waiters_.load(std::memory_order_acquire) == 0 &&
+        slot_waiters_[ci].value.load(std::memory_order_acquire) == 0 &&
+        try_reserve_class(ci)) [[likely]] {
         if (auto fast_conn = try_pop_fast_idle()) [[likely]] {
             if (fast_conn->is_healthy()) [[likely]] {
                 return Lease(*this, std::move(fast_conn), cls);
@@ -3462,15 +3512,34 @@ PgPool::Lease PgPool::acquire(DbClass cls, std::chrono::milliseconds timeout) {
         };
 
         bool counted_wait = false;
+        bool counted_cap_wait = false;
         std::int64_t queued_ns = 0;
+        auto finish_wait_counters = [&]() noexcept {
+            if (!counted_wait) return;
+            slot_waiters_[ci].value.fetch_sub(1, std::memory_order_acq_rel);
+            if (counted_cap_wait) capacity_waiters_.fetch_sub(1, std::memory_order_acq_rel);
+            total_waiters_.fetch_sub(1, std::memory_order_seq_cst);
+            --class_sync_waiters_[ci];
+            counted_wait = false;
+            counted_cap_wait = false;
+        };
         for (;;) {
             if (!slot_available()) {
                 if (!counted_wait) {
                     queued_ns = monotonic_ns();
                     ++class_sync_waiters_[ci];
+                    // Only block other classes' lock-free fast path when blocked on global pool exhaustion,
+                    // not when blocked solely on this class's own bulkhead cap.
+                    if (class_active_[ci].value.load(std::memory_order_acquire) < class_caps_[ci]) {
+                        capacity_waiters_.fetch_add(1, std::memory_order_acq_rel);
+                        counted_cap_wait = true;
+                    }
+                    slot_waiters_[ci].value.fetch_add(1, std::memory_order_acq_rel);
                     total_waiters_.fetch_add(1, std::memory_order_seq_cst);
-                    slot_waiters_[ci].value.fetch_add(1, std::memory_order_relaxed);
                     counted_wait = true;
+                } else if (!counted_cap_wait && class_active_[ci].value.load(std::memory_order_acquire) < class_caps_[ci]) {
+                    capacity_waiters_.fetch_add(1, std::memory_order_acq_rel);
+                    counted_cap_wait = true;
                 }
                 bool ready = false;
                 if (timeout.count() > 0) {
@@ -3480,9 +3549,7 @@ PgPool::Lease PgPool::acquire(DbClass cls, std::chrono::milliseconds timeout) {
                     ready = true;
                 }
                 if (!ready) {
-                    slot_waiters_[ci].value.fetch_sub(1, std::memory_order_relaxed);
-                    total_waiters_.fetch_sub(1, std::memory_order_seq_cst);
-                    --class_sync_waiters_[ci];
+                    finish_wait_counters();
                     throw PgError("PostgreSQL connection pool acquire timed out.");
                 }
             }
@@ -3494,9 +3561,7 @@ PgPool::Lease PgPool::acquire(DbClass cls, std::chrono::milliseconds timeout) {
             while (auto c = pop_any_idle()) {
                 if (c->is_healthy()) {
                     if (counted_wait) {
-                        slot_waiters_[ci].value.fetch_sub(1, std::memory_order_relaxed);
-                        total_waiters_.fetch_sub(1, std::memory_order_seq_cst);
-                        --class_sync_waiters_[ci];
+                        finish_wait_counters();
                         slot_wait_rings_[ci].record(monotonic_ns() - queued_ns);
                     }
                     conn = std::move(c);
@@ -3511,9 +3576,7 @@ PgPool::Lease PgPool::acquire(DbClass cls, std::chrono::milliseconds timeout) {
             if (active_total_ < max_size_) {
                 ++active_total_;
                 if (counted_wait) {
-                    slot_waiters_[ci].value.fetch_sub(1, std::memory_order_relaxed);
-                    total_waiters_.fetch_sub(1, std::memory_order_seq_cst);
-                    --class_sync_waiters_[ci];
+                    finish_wait_counters();
                     slot_wait_rings_[ci].record(monotonic_ns() - queued_ns);
                 }
                 break;
@@ -3542,8 +3605,10 @@ PgPool::Lease PgPool::acquire(DbClass cls, std::chrono::milliseconds timeout) {
 std::optional<PgPool::Lease> PgPool::try_acquire_available(DbClass cls) {
     const auto ci = std::min<std::size_t>(static_cast<std::size_t>(cls), 3);
 
-    // Lock-free fast path when no waiters exist and a healthy idle slot is ready
-    if (total_waiters_.load(std::memory_order_acquire) == 0 && try_reserve_class(ci)) [[likely]] {
+    // Per-DbClass lock-free fast path when no global or same-class waiters exist and an idle slot is ready
+    if (capacity_waiters_.load(std::memory_order_acquire) == 0 &&
+        slot_waiters_[ci].value.load(std::memory_order_acquire) == 0 &&
+        try_reserve_class(ci)) [[likely]] {
         if (auto fast_conn = try_pop_fast_idle()) [[likely]] {
             if (fast_conn->is_healthy()) [[likely]] {
                 return std::optional<Lease>(std::in_place, *this, std::move(fast_conn), cls);
@@ -3626,13 +3691,64 @@ bool PgPool::acquire_idle_async(DbClass cls, std::chrono::steady_clock::time_poi
         std::lock_guard lk(mu_);
         if (async_stopping_ || async_queue_.size() >= AsyncWaitCap) return false;
         if (!async_worker_.joinable()) async_worker_ = std::jthread([this] { dispatch_async_waiters(); });
-        async_queue_.push_back(std::move(job));
-        total_waiters_.fetch_add(1, std::memory_order_seq_cst);
         const auto ci = std::min<std::size_t>(static_cast<std::size_t>(cls), 3);
-        slot_waiters_[ci].value.fetch_add(1, std::memory_order_relaxed);
+        if (class_active_[ci].value.load(std::memory_order_acquire) < class_caps_[ci]) {
+            job->counted_capacity = true;
+            capacity_waiters_.fetch_add(1, std::memory_order_acq_rel);
+        }
+        slot_waiters_[ci].value.fetch_add(1, std::memory_order_acq_rel);
+        total_waiters_.fetch_add(1, std::memory_order_seq_cst);
+        async_queue_.push_back(std::move(job));
     }
     async_cv_.notify_one();
     return true;
+}
+
+void PgPool::run_async_spawner() {
+    for (;;) {
+        std::unique_ptr<AsyncWait> job;
+        {
+            std::unique_lock lk(mu_);
+            spawn_cv_.wait(lk, [this]() { return !spawn_queue_.empty() || async_stopping_; });
+            if (spawn_queue_.empty()) {
+                if (async_stopping_) return;
+                continue;
+            }
+            job = std::move(spawn_queue_.front());
+            spawn_queue_.pop_front();
+        }
+        const auto spawn_ci = std::min<std::size_t>(static_cast<std::size_t>(job->cls), 3);
+        std::optional<Lease> lease;
+        AsyncStatus status = AsyncStatus::Cancelled;
+        if (async_stopping_ || job->cancel.stop_requested()) {
+            std::lock_guard lk(mu_);
+            --active_total_;
+            class_active_[spawn_ci].value.fetch_sub(1, std::memory_order_seq_cst);
+            notify_sync_waiters_locked();
+            if (!async_queue_.empty()) async_cv_.notify_one();
+            status = AsyncStatus::Cancelled;
+        } else {
+            try {
+                auto fresh = std::make_unique<PgConnection>(cfg_);
+                slot_wait_rings_[spawn_ci].record(monotonic_ns() - job->queued_ns);
+                lease.emplace(*this, std::move(fresh), job->cls);
+                status = AsyncStatus::Granted;
+            } catch (...) {
+                std::lock_guard lk(mu_);
+                --active_total_;
+                class_active_[spawn_ci].value.fetch_sub(1, std::memory_order_seq_cst);
+                notify_sync_waiters_locked();
+                if (!async_queue_.empty()) async_cv_.notify_one();
+                status = AsyncStatus::TimedOut;
+            }
+        }
+        job->wake_on_cancel.reset();
+        if (lease && job->cancel.stop_requested()) {
+            lease.reset();
+            status = AsyncStatus::Cancelled;
+        }
+        try { job->reply(status, std::move(lease)); } catch (...) {}
+    }
 }
 
 void PgPool::dispatch_async_waiters() {
@@ -3643,7 +3759,6 @@ void PgPool::dispatch_async_waiters() {
         std::vector<std::unique_ptr<PgConnection>> dead;
         AsyncStatus status = AsyncStatus::Cancelled;
         bool need_spawn = false;
-        std::size_t spawn_ci = 0;
         {
             std::unique_lock lk(mu_);
             auto pop_any_idle = [&]() -> std::unique_ptr<PgConnection> {
@@ -3657,6 +3772,7 @@ void PgPool::dispatch_async_waiters() {
             };
             while (!job) {
                 if (async_queue_.empty() && async_stopping_) return;
+                bool spawned_any = false;
                 auto next_deadline = Clock::time_point::max();
                 const auto now = Clock::now();
                 // FIFO across eligible classes. A class at its cap cannot
@@ -3690,10 +3806,10 @@ void PgPool::dispatch_async_waiters() {
                             status = AsyncStatus::Granted;
                         } else if (active_total_ < max_size_) {
                             if (!try_reserve_class(ci)) continue;
-                            // Recover dead/unspawned pool capacity outside mu_ so waiters never starve.
+                            // Offload blocking TCP+TLS+SCRAM connection spawn to dedicated spawner workers
+                            // so async_worker_ never stalls other waiters ready for idle connections!
                             ++active_total_;
                             need_spawn = true;
-                            spawn_ci = ci;
                             status = AsyncStatus::Granted;
                         } else {
                             continue;
@@ -3701,12 +3817,28 @@ void PgPool::dispatch_async_waiters() {
                     }
                     job = std::move(*it);
                     async_queue_.erase(it);
+                    if (job->counted_capacity) capacity_waiters_.fetch_sub(1, std::memory_order_acq_rel);
+                    slot_waiters_[ci].value.fetch_sub(1, std::memory_order_acq_rel);
                     total_waiters_.fetch_sub(1, std::memory_order_seq_cst);
-                    slot_waiters_[ci].value.fetch_sub(1, std::memory_order_relaxed);
                     if (lease) slot_wait_rings_[ci].record(monotonic_ns() - job->queued_ns);
+                    if (need_spawn) {
+                        for (auto& w : spawn_workers_) {
+                            if (!w.joinable()) {
+                                w = std::jthread([this] { run_async_spawner(); });
+                                break;
+                            }
+                        }
+                        spawn_queue_.push_back(std::move(job));
+                        spawn_cv_.notify_one();
+                        need_spawn = false;
+                        // Restart scan from begin() (job is now null, iterator invalidated by erase).
+                        spawned_any = true;
+                        break;
+                    }
                     break;
                 }
                 if (!job) {
+                    if (spawned_any) continue;
                     if (!dead.empty()) {
                         lk.unlock();
                         dead.clear();
@@ -3719,29 +3851,6 @@ void PgPool::dispatch_async_waiters() {
             }
         }
         dead.clear();
-
-        if (need_spawn) {
-            if (job->cancel.stop_requested()) {
-                std::lock_guard lk(mu_);
-                --active_total_;
-                class_active_[spawn_ci].value.fetch_sub(1, std::memory_order_seq_cst);
-                notify_sync_waiters_locked();
-                status = AsyncStatus::Cancelled;
-            } else {
-                try {
-                    auto fresh = std::make_unique<PgConnection>(cfg_);
-                    slot_wait_rings_[spawn_ci].record(monotonic_ns() - job->queued_ns);
-                    lease.emplace(*this, std::move(fresh), job->cls);
-                    status = AsyncStatus::Granted;
-                } catch (...) {
-                    std::lock_guard lk(mu_);
-                    --active_total_;
-                    class_active_[spawn_ci].value.fetch_sub(1, std::memory_order_seq_cst);
-                    notify_sync_waiters_locked();
-                    status = AsyncStatus::TimedOut;
-                }
-            }
-        }
 
         // Destroying a stop callback can wait for another thread. Never do
         // that under the pool lock, and never invoke a user callback there.

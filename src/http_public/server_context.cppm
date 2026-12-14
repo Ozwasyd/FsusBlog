@@ -705,7 +705,8 @@ enum class AdminStepUpAction : std::int32_t {
 };
 
 // Sharded Bounded In-Process Auth/Session Projection with Negative Caching & Explicit Revocation
-// (fuses V1 AccountStateProjection + AdminSessionProjection directly into ServerRuntimeContext)
+// Uses 16-shard shared_mutex + flat open-addressed CLOCK table: concurrent authenticated hits
+// take shared locks with zero LRU list splicing or exclusive lock serialization.
 class SessionProjection {
 public:
     static constexpr std::size_t NumShards = 16;
@@ -716,6 +717,7 @@ public:
         std::optional<AuthenticatedActor> actor; // nullopt on negative cache hit
     };
 
+    SessionProjection();
     [[nodiscard]] LookupResult lookup(const std::array<std::uint8_t, 48>& digest) const;
     void store_positive(const std::array<std::uint8_t, 48>& digest, const AuthenticatedActor& actor, std::int64_t ttl_ms);
     void store_negative(const std::array<std::uint8_t, 48>& digest, std::int64_t ttl_ms = 2000);
@@ -724,16 +726,42 @@ public:
     void invalidate_actor(const Uuid& actor_uuid, bool is_admin = false);
 
 private:
-    struct KeyHash {
-        std::size_t operator()(const std::array<std::uint8_t, 48>& k) const noexcept {
-            return static_cast<std::size_t>(read_u64_le(k.data()) ^ read_u64_le(k.data() + 16) ^ read_u64_le(k.data() + 32));
-        }
-    };
-    struct Entry {
+    static std::size_t hash_digest(const std::array<std::uint8_t, 48>& k) noexcept {
+        return static_cast<std::size_t>(read_u64_le(k.data()) ^ read_u64_le(k.data() + 16) ^ read_u64_le(k.data() + 32));
+    }
+    struct Slot {
+        std::array<std::uint8_t, 48> key{};
         std::optional<AuthenticatedActor> actor;
         std::int64_t cache_until_ms = 0;
+        std::size_t hash = 0;
+        std::atomic<std::uint8_t> referenced{0};
+        bool occupied = false;
+
+        Slot() = default;
+        Slot(Slot&& o) noexcept
+            : key(o.key), actor(std::move(o.actor)), cache_until_ms(o.cache_until_ms),
+              hash(o.hash), referenced(o.referenced.load(std::memory_order_relaxed)), occupied(o.occupied) {}
+        Slot& operator=(Slot&& o) noexcept {
+            key = o.key;
+            actor = std::move(o.actor);
+            cache_until_ms = o.cache_until_ms;
+            hash = o.hash;
+            referenced.store(o.referenced.load(std::memory_order_relaxed), std::memory_order_relaxed);
+            occupied = o.occupied;
+            return *this;
+        }
     };
-    mutable ShardedLruCache<std::array<std::uint8_t, 48>, Entry, NumShards, KeyHash> cache_{MaxEntriesPerShard};
+    struct alignas(kCacheLine) Shard {
+        mutable std::shared_mutex mu;
+        std::vector<Slot> slots;
+        std::vector<std::uint32_t> ht; // 1-based slot index; 0 = empty
+        std::size_t count = 0;
+        std::size_t clock_hand = 0;
+    };
+    std::array<Shard, NumShards> shards_{};
+    static std::pair<std::uint32_t, std::size_t> find_slot(const Shard& sh, const std::array<std::uint8_t, 48>& key, std::size_t h) noexcept;
+    static void put_entry(Shard& sh, const std::array<std::uint8_t, 48>& key, std::size_t h,
+                          std::optional<AuthenticatedActor> actor, std::int64_t until_ms);
 };
 
 enum class TrafficChannel : std::uint8_t {
@@ -1071,9 +1099,14 @@ struct ServerRuntimeContext {
     void precheck_admin_request(const http::Request& req) const;
     [[nodiscard]] AuthenticatedActor require_reader(pg::PgConnection& db, const http::Request& req) const;
     [[nodiscard]] std::optional<AuthenticatedActor> optional_reader(pg::PgConnection& db, const http::Request& req) const;
+    [[nodiscard]] std::optional<AuthenticatedActor> optional_reader_with_digest(
+        pg::PgConnection& db, const std::array<std::uint8_t, 48>& digest, bool check_cache = true) const;
     [[nodiscard]] std::optional<AuthenticatedActor> optional_reader_pooled(
         const http::Request& req, pg::DbClass cls = pg::DbClass::AuthSession) const;
     [[nodiscard]] AuthenticatedActor require_admin(pg::PgConnection& db, const http::Request& req, bool require_permission_header = false) const;
+    [[nodiscard]] AuthenticatedActor require_admin_with_digest(
+        pg::PgConnection& db, const std::array<std::uint8_t, 48>& digest, std::string expected_perm,
+        bool require_permission_header, bool check_cache = true) const;
     [[nodiscard]] AuthenticatedActor require_admin_pooled(
         const http::Request& req, bool require_permission_header = false, pg::DbClass cls = pg::DbClass::AuthSession) const;
     [[nodiscard]] static std::string admin_permission_binding(std::span<const std::uint8_t, 48> session_digest) noexcept;
