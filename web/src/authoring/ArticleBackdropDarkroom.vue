@@ -15,24 +15,44 @@ import { siteTitle } from '../siteBrand'
 import { t } from '../siteLocale'
 import { buildGuideSpine } from './backdrop/compiler'
 import {
+  buildFoldOpFromDrag,
+  buildSliceOpFromDrag,
+  evaluateSculptBeams,
+  sculptBeamsToSvgPaths,
+  simplifyStrokePoints,
+  type SculptPreviewPath,
+} from './backdrop/sculpt'
+import {
   BACKDROP_LOGICAL_HEIGHT,
   BACKDROP_LOGICAL_WIDTH,
   BACKDROP_MAX_ANCHORS,
   BACKDROP_MAX_BEAMS_PER_GROUP,
   BACKDROP_MAX_GROUPS,
+  BACKDROP_MAX_SCULPT_OPS,
   BACKDROP_MAX_SEGMENTS,
   cloneBackdropSource,
+  cloneSculptOp,
+  createCleanSculptSource,
   createCleanStarterGroup,
   createCleanStarterSource,
   createDefaultAnchors,
+  createDefaultSculptConfig,
   normalizeBackdropSource,
   type AnchorPoint,
   type BackdropCompileError,
   type BackdropCompileStats,
+  type BackdropEditorMode,
   type BackdropSource,
   type BeamGroup,
   type CoordFrame,
   type JoinMode,
+  type SculptConfig,
+  type SculptFade,
+  type SculptOp,
+  type SculptPoint,
+  type SculptSkeleton,
+  type SculptSpacing,
+  type SculptTool,
 } from './backdrop/types'
 import { BACKDROP_WORKER_TIMEOUT_MS, BackdropCompilerClient } from './backdrop/workerClient'
 import type { BackdropEdit } from './writeCommandAdapter'
@@ -61,15 +81,36 @@ const nativeMarkdown = import.meta.env.FSUS_MARKDOWN_NATIVE
 const dialogEl = ref<HTMLDialogElement>()
 const desktopHostEl = ref<HTMLElement>()
 const overlaySvgEl = ref<SVGSVGElement>()
+const sculptOverlaySvgEl = ref<SVGSVGElement>()
+const sculptToolbarEl = ref<HTMLElement>()
 const cropSvgEl = ref<SVGSVGElement>()
 const rulerTrackEl = ref<HTMLElement>()
 
 const previewTheme = ref<'light' | 'dark'>('light')
 const previewDevice = ref<'desktop' | 'mobile'>('desktop')
 const showGuides = ref(true)
+const inkBoost = ref(true)
 const showJsonPanel = ref(false)
 const freehandMode = ref(false)
 const freehandStroke = ref<AnchorPoint[]>([])
+
+const activeTool = ref<SculptTool>('push')
+const brushRadius = ref(135)
+const brushStrength = ref(0.8)
+const pinchDirection = ref<'in' | 'out'>('in')
+const rippleAmplitude = ref(24)
+const rippleWavelength = ref(110)
+const sculptHoverPt = ref<SculptPoint | null>(null)
+const sculptGesture = ref<{
+  tool: SculptTool
+  rawPoints: SculptPoint[]
+  altKey: boolean
+} | null>(null)
+const sculptDraftOp = shallowRef<SculptOp | null>(null)
+const sculptLivePaths = shallowRef<readonly SculptPreviewPath[] | null>(null)
+const sculptUndoStack = ref<SculptOp[][]>([])
+const sculptRedoStack = ref<SculptOp[][]>([])
+const toolbarStatusMsg = ref('')
 
 const loading = ref(false)
 const saving = ref(false)
@@ -79,7 +120,7 @@ const confirmDiscard = ref(false)
 const dirty = ref(false)
 
 const enabled = ref(false)
-const source = ref<BackdropSource>(createCleanStarterSource())
+const source = ref<BackdropSource>(createCleanSculptSource())
 const activeGroupIdx = ref(0)
 const selectedSegmentIdx = ref(0)
 const selectedBoundaryIdx = ref(0)
@@ -115,6 +156,75 @@ const themeOptions = computed<FsusSegmentOption[]>(() => [
   { label: t('author.articleBackdrop.themeLight'), value: 'light' },
   { label: t('author.articleBackdrop.themeDark'), value: 'dark' },
 ])
+
+const modeOptions = computed<FsusSegmentOption[]>(() => [
+  { label: t('author.articleBackdrop.modeSculpt'), value: 'sculpt' },
+  { label: t('author.articleBackdrop.modeFormula'), value: 'formula' },
+])
+
+const pinchDirOptions = computed<FsusSegmentOption[]>(() => [
+  { label: t('author.articleBackdrop.pinchIn'), value: 'in' },
+  { label: t('author.articleBackdrop.pinchOut'), value: 'out' },
+])
+
+const editorMode = computed<BackdropEditorMode>(() =>
+  source.value.mode === 'sculpt' ? 'sculpt' : 'formula',
+)
+
+const sculptConfig = computed<SculptConfig>(() => {
+  if (!source.value.sculpt) {
+    source.value.sculpt = createDefaultSculptConfig()
+  }
+  return source.value.sculpt
+})
+
+const sculptTools = computed<ReadonlyArray<{ id: SculptTool; label: string; hint: string; key: string }>>(() => [
+  { id: 'push', label: t('author.articleBackdrop.toolPush'), hint: t('author.articleBackdrop.toolPushHint'), key: '1' },
+  { id: 'pinch', label: t('author.articleBackdrop.toolPinch'), hint: t('author.articleBackdrop.toolPinchHint'), key: '2' },
+  { id: 'fold', label: t('author.articleBackdrop.toolFold'), hint: t('author.articleBackdrop.toolFoldHint'), key: '3' },
+  { id: 'slice', label: t('author.articleBackdrop.toolSlice'), hint: t('author.articleBackdrop.toolSliceHint'), key: '4' },
+  { id: 'ripple', label: t('author.articleBackdrop.toolRipple'), hint: t('author.articleBackdrop.toolRippleHint'), key: '5' },
+  { id: 'void', label: t('author.articleBackdrop.toolVoid'), hint: t('author.articleBackdrop.toolVoidHint'), key: '6' },
+])
+
+const activeToolInfo = computed(() =>
+  sculptTools.value.find(item => item.id === activeTool.value) ?? sculptTools.value[0],
+)
+
+const skeletonOptions = computed<ReadonlyArray<{ id: SculptSkeleton; label: string }>>(() => [
+  { id: 'dual-vertical', label: t('author.articleBackdrop.skeletonDualVertical') },
+  { id: 'dual-arc', label: t('author.articleBackdrop.skeletonDualArc') },
+  { id: 'right-wing', label: t('author.articleBackdrop.skeletonRightWing') },
+  { id: 'diagonal-rain', label: t('author.articleBackdrop.skeletonDiagonalRain') },
+])
+
+const spacingOptions = computed<ReadonlyArray<{ id: SculptSpacing; label: string }>>(() => [
+  { id: 'even', label: t('author.articleBackdrop.spacingEven') },
+  { id: 'inner-dense', label: t('author.articleBackdrop.spacingInner') },
+  { id: 'outer-dense', label: t('author.articleBackdrop.spacingOuter') },
+  { id: 'center-dense', label: t('author.articleBackdrop.spacingCenter') },
+])
+
+const fadeOptions = computed<ReadonlyArray<{ id: SculptFade; label: string }>>(() => [
+  { id: 'center-solid', label: t('author.articleBackdrop.fadeCenter') },
+  { id: 'inner-fade', label: t('author.articleBackdrop.fadeInner') },
+  { id: 'outer-fade', label: t('author.articleBackdrop.fadeOuter') },
+  { id: 'uniform', label: t('author.articleBackdrop.fadeUniform') },
+])
+
+const canUndoSculpt = computed(() => sculptUndoStack.value.length > 0)
+const canRedoSculpt = computed(() => sculptRedoStack.value.length > 0)
+const sculptIsLineTool = computed(() => activeTool.value === 'fold' || activeTool.value === 'slice')
+const sculptStrokeCount = computed(() => sculptConfig.value.ops.length)
+
+const sculptActiveLinePreview = computed(() => {
+  const g = sculptGesture.value
+  if (!g || (g.tool !== 'fold' && g.tool !== 'slice') || g.rawPoints.length < 2) return null
+  const a = g.rawPoints[0]
+  const b = g.rawPoints[g.rawPoints.length - 1]
+  if (Math.hypot(b.x - a.x, b.y - a.y) < 6) return null
+  return { x1: a.x, y1: a.y, x2: b.x, y2: b.y, mirror: sculptConfig.value.mirrorDefault }
+})
 
 const deviceOptions = computed<FsusSegmentOption[]>(() => [
   { label: t('author.articleBackdrop.deviceDesktop'), value: 'desktop' },
@@ -293,6 +403,7 @@ function scheduleCompile(immediate = false) {
       compiledPack.value = result.bakedPack
       compileStats.value = result.stats
       compileError.value = null
+      sculptLivePaths.value = null
       try {
         compiledDecoded.value = decodeBackdropPack(result.bakedPack)
       } catch {
@@ -303,6 +414,7 @@ function scheduleCompile(immediate = false) {
       compiledDecoded.value = null
       compileStats.value = null
       compileError.value = result.error
+      sculptLivePaths.value = null
     }
   }
 
@@ -342,11 +454,17 @@ async function loadInitialBackdrop() {
   selectedBoundaryIdx.value = 0
   freehandMode.value = false
   freehandStroke.value = []
+  sculptGesture.value = null
+  sculptDraftOp.value = null
+  sculptLivePaths.value = null
+  sculptUndoStack.value = []
+  sculptRedoStack.value = []
+  sculptHoverPt.value = null
 
   if (props.articleId <= 0 || !props.credential) {
     enabled.value = false
     loadedCoverMediaId.value = null
-    source.value = createCleanStarterSource()
+    source.value = createCleanSculptSource()
     scheduleCompile(true)
     return
   }
@@ -378,14 +496,14 @@ async function loadInitialBackdrop() {
       }
     }
     enabled.value = false
-    source.value = createCleanStarterSource()
+    source.value = createCleanSculptSource()
     syncJsonFromSource()
     scheduleCompile(true)
   } catch (reason) {
     if (signal.aborted) return
     if (reason instanceof ApiError && reason.status === 404) {
       enabled.value = false
-      source.value = createCleanStarterSource()
+      source.value = createCleanSculptSource()
       scheduleCompile(true)
     } else {
       loadError.value = t('author.articleBackdrop.loadFailed')
@@ -399,13 +517,342 @@ function toggleEnabled() {
   if (enabled.value) {
     enabled.value = false
     freehandMode.value = false
+    sculptGesture.value = null
+    sculptDraftOp.value = null
+    sculptLivePaths.value = null
     markDirtyAndCompile(true)
   } else {
     enabled.value = true
-    if (source.value.groups.length === 0) source.value = createCleanStarterSource()
+    if (source.value.mode !== 'sculpt' && source.value.groups.length === 0) {
+      source.value = createCleanSculptSource()
+    }
     markDirtyAndCompile(true)
   }
 }
+
+function setEditorMode(val: string | number) {
+  const next: BackdropEditorMode = val === 'formula' ? 'formula' : 'sculpt'
+  if (editorMode.value === next) return
+  sculptGesture.value = null
+  sculptDraftOp.value = null
+  sculptLivePaths.value = null
+  freehandMode.value = false
+  freehandStroke.value = []
+  source.value.mode = next
+  if (next === 'sculpt' && !source.value.sculpt) {
+    source.value.sculpt = createDefaultSculptConfig()
+  }
+  if (next === 'formula' && source.value.groups.length === 0) {
+    source.value.groups = [createCleanStarterGroup(0)]
+  }
+  markDirtyAndCompile(true)
+}
+
+function selectSculptTool(tool: SculptTool) {
+  activeTool.value = tool
+  const info = sculptTools.value.find(item => item.id === tool)
+  if (info) {
+    toolbarStatusMsg.value = t('author.articleBackdrop.announcedTool', { tool: info.label })
+  }
+}
+
+function ensureSculpt(): SculptConfig {
+  if (!source.value.sculpt) source.value.sculpt = createDefaultSculptConfig()
+  return source.value.sculpt
+}
+
+function pushSculptUndoSnapshot() {
+  const ops = ensureSculpt().ops.map(cloneSculptOp)
+  const nextStack = [...sculptUndoStack.value, ops]
+  if (nextStack.length > 50) nextStack.shift()
+  sculptUndoStack.value = nextStack
+  sculptRedoStack.value = []
+}
+
+function undoSculpt() {
+  if (sculptUndoStack.value.length === 0) return
+  const sc = ensureSculpt()
+  const prev = sculptUndoStack.value[sculptUndoStack.value.length - 1]
+  sculptUndoStack.value = sculptUndoStack.value.slice(0, -1)
+  sculptRedoStack.value = [...sculptRedoStack.value, sc.ops.map(cloneSculptOp)]
+  sc.ops = prev.map(cloneSculptOp)
+  toolbarStatusMsg.value = t('author.articleBackdrop.announcedUndo')
+  markDirtyAndCompile(true)
+}
+
+function redoSculpt() {
+  if (sculptRedoStack.value.length === 0) return
+  const sc = ensureSculpt()
+  const next = sculptRedoStack.value[sculptRedoStack.value.length - 1]
+  sculptRedoStack.value = sculptRedoStack.value.slice(0, -1)
+  sculptUndoStack.value = [...sculptUndoStack.value, sc.ops.map(cloneSculptOp)]
+  sc.ops = next.map(cloneSculptOp)
+  toolbarStatusMsg.value = t('author.articleBackdrop.announcedRedo')
+  markDirtyAndCompile(true)
+}
+
+function clearSculptStrokes() {
+  const sc = ensureSculpt()
+  if (sc.ops.length === 0) return
+  pushSculptUndoSnapshot()
+  sc.ops = []
+  toolbarStatusMsg.value = t('author.articleBackdrop.announcedClear')
+  markDirtyAndCompile(true)
+}
+
+function setSculptSkeleton(skeleton: SculptSkeleton) {
+  const sc = ensureSculpt()
+  sc.skeleton = skeleton
+  if (skeleton === 'right-wing') {
+    sc.mirrorDefault = false
+  }
+  markDirtyAndCompile(true)
+}
+
+function setSculptLines(e: Event) {
+  const num = Math.round(Number((e.target as HTMLInputElement).value))
+  if (!Number.isFinite(num)) return
+  ensureSculpt().linesPerWing = clamp(num, 3, 24)
+  markDirtyAndCompile()
+}
+
+function setSculptWingWidth(e: Event) {
+  const num = Math.round(Number((e.target as HTMLInputElement).value))
+  if (!Number.isFinite(num)) return
+  ensureSculpt().wingWidth = clamp(num, 60, 320)
+  markDirtyAndCompile()
+}
+
+function setSculptSpacing(spacing: SculptSpacing) {
+  ensureSculpt().spacing = spacing
+  markDirtyAndCompile(true)
+}
+
+function setSculptFade(fade: SculptFade) {
+  ensureSculpt().fade = fade
+  markDirtyAndCompile(true)
+}
+
+function setSculptMirror(e: Event) {
+  ensureSculpt().mirrorDefault = (e.target as HTMLInputElement).checked
+  dirty.value = true
+}
+
+function setBrushRadius(e: Event) {
+  const num = Math.round(Number((e.target as HTMLInputElement).value))
+  if (Number.isFinite(num)) brushRadius.value = clamp(num, 35, 320)
+}
+
+function setBrushStrength(e: Event) {
+  const num = Number((e.target as HTMLInputElement).value)
+  if (Number.isFinite(num)) brushStrength.value = clamp(Number(num.toFixed(2)), 0.2, 1.4)
+}
+
+function setRippleAmplitude(e: Event) {
+  const num = Math.round(Number((e.target as HTMLInputElement).value))
+  if (Number.isFinite(num)) rippleAmplitude.value = clamp(num, 6, 72)
+}
+
+function setRippleWavelength(e: Event) {
+  const num = Math.round(Number((e.target as HTMLInputElement).value))
+  if (Number.isFinite(num)) rippleWavelength.value = clamp(num, 40, 240)
+}
+
+function buildDraftOpFromGesture(
+  tool: SculptTool,
+  rawPoints: readonly SculptPoint[],
+  altKey: boolean,
+): SculptOp | null {
+  if (rawPoints.length === 0) return null
+  const mirror = ensureSculpt().mirrorDefault
+  const radius = brushRadius.value
+  const strength = brushStrength.value
+
+  switch (tool) {
+    case 'push': {
+      const pts = simplifyStrokePoints(rawPoints, 12)
+      if (pts.length < 2) return null
+      return { kind: 'push', points: pts, radius, strength, mirror }
+    }
+    case 'pinch': {
+      const pts = simplifyStrokePoints(rawPoints, 14)
+      const sign = (pinchDirection.value === 'in' ? 1 : -1) * (altKey ? -1 : 1)
+      return { kind: 'pinch', points: pts, radius, strength: Number((strength * sign).toFixed(2)), mirror }
+    }
+    case 'fold':
+      if (rawPoints.length < 2) return null
+      return buildFoldOpFromDrag(rawPoints[0], rawPoints[rawPoints.length - 1], strength, radius, mirror)
+    case 'slice':
+      if (rawPoints.length < 2) return null
+      return buildSliceOpFromDrag(rawPoints[0], rawPoints[rawPoints.length - 1], strength, radius, mirror)
+    case 'ripple': {
+      const pts = simplifyStrokePoints(rawPoints, 14)
+      return {
+        kind: 'ripple',
+        points: pts,
+        radius,
+        amplitude: rippleAmplitude.value,
+        wavelength: rippleWavelength.value,
+        mirror,
+      }
+    }
+    case 'void': {
+      const pts = simplifyStrokePoints(rawPoints, 12)
+      return { kind: 'void', points: pts, radius: clamp(Math.round(radius * 0.65), 24, 220), mirror }
+    }
+  }
+}
+
+function refreshSculptLivePreview() {
+  const g = sculptGesture.value
+  if (!g) return
+  const draft = buildDraftOpFromGesture(g.tool, g.rawPoints, g.altKey)
+  sculptDraftOp.value = draft
+  const beams = evaluateSculptBeams(ensureSculpt(), draft)
+  sculptLivePaths.value = sculptBeamsToSvgPaths(beams)
+}
+
+function onSculptPointerDown(e: PointerEvent) {
+  if (!enabled.value || editorMode.value !== 'sculpt' || e.button !== 0) return
+  const pt = svgPointFromEvent(sculptOverlaySvgEl.value, e)
+  if (!pt) return
+  sculptHoverPt.value = pt
+  sculptGesture.value = {
+    tool: activeTool.value,
+    rawPoints: [pt],
+    altKey: e.altKey,
+  }
+  sculptOverlaySvgEl.value?.setPointerCapture(e.pointerId)
+  refreshSculptLivePreview()
+}
+
+function onSculptPointerMove(e: PointerEvent) {
+  const pt = svgPointFromEvent(sculptOverlaySvgEl.value, e)
+  if (!pt) return
+  sculptHoverPt.value = pt
+  const g = sculptGesture.value
+  if (!g) return
+  if (g.tool === 'fold' || g.tool === 'slice') {
+    g.rawPoints = [g.rawPoints[0], pt]
+    refreshSculptLivePreview()
+    return
+  }
+  const last = g.rawPoints[g.rawPoints.length - 1]
+  if (Math.hypot(pt.x - last.x, pt.y - last.y) >= 8) {
+    g.rawPoints = [...g.rawPoints, pt]
+    refreshSculptLivePreview()
+  }
+}
+
+function onSculptPointerUp() {
+  const g = sculptGesture.value
+  if (!g) return
+  const finalized = buildDraftOpFromGesture(g.tool, g.rawPoints, g.altKey)
+  sculptGesture.value = null
+  sculptDraftOp.value = null
+  if (finalized) {
+    const sc = ensureSculpt()
+    if (sc.ops.length < BACKDROP_MAX_SCULPT_OPS) {
+      pushSculptUndoSnapshot()
+      sc.ops = [...sc.ops, finalized]
+      markDirtyAndCompile(true)
+      return
+    }
+  }
+  sculptLivePaths.value = null
+}
+
+function onSculptPointerLeave() {
+  if (!sculptGesture.value) sculptHoverPt.value = null
+}
+
+function onSculptWheel(e: WheelEvent) {
+  if (!enabled.value || editorMode.value !== 'sculpt') return
+  e.preventDefault()
+  const delta = e.deltaY > 0 ? -12 : 12
+  brushRadius.value = clamp(brushRadius.value + delta, 35, 320)
+}
+
+function onDialogKeydown(e: KeyboardEvent) {
+  if (!props.open || !enabled.value || editorMode.value !== 'sculpt') return
+  const target = e.target as HTMLElement | null
+  if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.tagName === 'SELECT')) {
+    return
+  }
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'z') {
+    e.preventDefault()
+    if (e.shiftKey) redoSculpt()
+    else undoSculpt()
+    return
+  }
+  if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'y') {
+    e.preventDefault()
+    redoSculpt()
+    return
+  }
+  if (e.key === '[') {
+    e.preventDefault()
+    brushRadius.value = clamp(brushRadius.value - 16, 35, 320)
+    return
+  }
+  if (e.key === ']') {
+    e.preventDefault()
+    brushRadius.value = clamp(brushRadius.value + 16, 35, 320)
+    return
+  }
+  if (!e.metaKey && !e.ctrlKey && !e.altKey) {
+    const match = sculptTools.value.find(item => item.key === e.key)
+    if (match) {
+      e.preventDefault()
+      selectSculptTool(match.id)
+    }
+  }
+}
+
+// Progressive roving-tabindex fallback for vertical toolbar where native focusgroup is unsupported
+let cleanupToolbarFallback: (() => void) | null = null
+
+function bindToolbarKeyboardFallback(bar: HTMLElement | undefined) {
+  cleanupToolbarFallback?.()
+  cleanupToolbarFallback = null
+  if (!bar || typeof HTMLElement === 'undefined' || 'focusGroup' in HTMLElement.prototype) return
+
+  const getItems = () => Array.from(bar.querySelectorAll<HTMLButtonElement>('button'))
+  const initItems = getItems()
+  initItems.forEach((b, i) => { b.tabIndex = i === 0 ? 0 : -1 })
+
+  const onFocusIn = (e: FocusEvent) => {
+    const items = getItems()
+    const target = e.target as HTMLButtonElement | null
+    if (!target || !items.includes(target)) return
+    items.forEach(b => { b.tabIndex = b === target ? 0 : -1 })
+  }
+  const onKeyDown = (e: KeyboardEvent) => {
+    const items = getItems()
+    if (items.length === 0) return
+    const idx = items.indexOf(document.activeElement as HTMLButtonElement)
+    if (idx === -1) return
+    let next = -1
+    if (e.key === 'ArrowDown') next = (idx + 1) % items.length
+    else if (e.key === 'ArrowUp') next = (idx - 1 + items.length) % items.length
+    else if (e.key === 'Home') next = 0
+    else if (e.key === 'End') next = items.length - 1
+    if (next === -1) return
+    e.preventDefault()
+    items.forEach((b, i) => { b.tabIndex = i === next ? 0 : -1 })
+    items[next].focus()
+  }
+  bar.addEventListener('focusin', onFocusIn)
+  bar.addEventListener('keydown', onKeyDown)
+  cleanupToolbarFallback = () => {
+    bar.removeEventListener('focusin', onFocusIn)
+    bar.removeEventListener('keydown', onKeyDown)
+  }
+}
+
+watch(sculptToolbarEl, el => {
+  bindToolbarKeyboardFallback(el)
+})
 
 function setTone(val: string | number) {
   source.value.tone = val === 'academic-blue' ? 'academic-blue' : 'neutral'
@@ -822,6 +1269,9 @@ function applyJsonSource() {
     activeGroupIdx.value = 0
     selectedSegmentIdx.value = 0
     selectedBoundaryIdx.value = 0
+    sculptUndoStack.value = []
+    sculptRedoStack.value = []
+    sculptLivePaths.value = null
     markDirtyAndCompile(true)
   } catch {
     jsonError.value = t('author.articleBackdrop.jsonInvalid')
@@ -929,6 +1379,8 @@ watch(desktopHostEl, (el, prev) => {
 })
 
 onBeforeUnmount(() => {
+  cleanupToolbarFallback?.()
+  cleanupToolbarFallback = null
   loadAbort.abort()
   if (compileTimer !== undefined) clearTimeout(compileTimer)
   resizeObserver?.disconnect()
@@ -943,6 +1395,7 @@ onBeforeUnmount(() => {
     class="backdrop-darkroom-dialog"
     :aria-label="t('author.articleBackdrop.darkroomTitle')"
     @cancel.prevent="requestClose"
+    @keydown="onDialogKeydown"
   >
     <div class="backdrop-darkroom">
       <header class="darkroom-topbar">
@@ -965,6 +1418,13 @@ onBeforeUnmount(() => {
 
         <div class="darkroom-topbar__center">
           <FsusSegmentedControl
+            v-if="enabled"
+            :model-value="editorMode"
+            :options="modeOptions"
+            v-bind="{ 'data-testid': 'backdrop-mode-toggle' }"
+            @update:model-value="setEditorMode"
+          />
+          <FsusSegmentedControl
             :model-value="previewTheme"
             :options="themeOptions"
             v-bind="{ 'data-testid': 'backdrop-theme-toggle' }"
@@ -977,7 +1437,17 @@ onBeforeUnmount(() => {
             @update:model-value="previewDevice = $event === 'mobile' ? 'mobile' : 'desktop'"
           />
           <FsusButton
-            v-if="enabled && previewDevice === 'desktop'"
+            v-if="enabled && previewDevice === 'desktop' && editorMode === 'sculpt'"
+            size="sm"
+            :variant="inkBoost ? 'default' : 'ghost'"
+            native-type="button"
+            v-bind="{ 'aria-pressed': inkBoost, 'data-testid': 'backdrop-ink-boost' }"
+            @click="inkBoost = !inkBoost"
+          >
+            {{ t('author.articleBackdrop.inkBoost') }}
+          </FsusButton>
+          <FsusButton
+            v-if="enabled && previewDevice === 'desktop' && editorMode === 'formula'"
             size="sm"
             variant="ghost"
             native-type="button"
@@ -1048,10 +1518,104 @@ onBeforeUnmount(() => {
       <div class="darkroom-workspace">
         <!-- Main WYSIWYG Preview Stage -->
         <section ref="desktopHostEl" class="darkroom-stage" v-bind="{ 'data-device': previewDevice }">
-          <!-- Desktop Preview + Vertical Piecewise Ruler -->
+          <!-- Desktop Preview + Sculpt Vertical Toolbar OR Formula Piecewise Ruler -->
           <div v-if="previewDevice === 'desktop'" class="darkroom-desktop-row">
+            <div
+              v-if="enabled && editorMode === 'sculpt'"
+              ref="sculptToolbarEl"
+              class="darkroom-sculpt-toolbar"
+              role="toolbar"
+              aria-orientation="vertical"
+              :aria-label="t('author.articleBackdrop.toolsLabel')"
+              v-bind="{ focusgroup: 'toolbar wrap block', 'data-testid': 'backdrop-sculpt-toolbar' }"
+            >
+              <div class="darkroom-sculpt-toolbar__group" role="group" :aria-label="t('author.articleBackdrop.toolsLabel')">
+                <button
+                  v-for="tool in sculptTools"
+                  :key="tool.id"
+                  type="button"
+                  class="darkroom-tool-btn"
+                  :aria-pressed="activeTool === tool.id ? 'true' : 'false'"
+                  :title="`${tool.label} (${tool.key}) — ${tool.hint}`"
+                  :data-testid="`backdrop-tool-${tool.id}`"
+                  @click="selectSculptTool(tool.id)"
+                >
+                  <svg class="darkroom-tool-btn__icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <template v-if="tool.id === 'push'">
+                      <path d="M5 4c0 5 6 5 6 8s-6 3-6 8" />
+                      <path d="M11 4c0 5 6 5 6 8s-6 3-6 8" />
+                      <path d="M15 12h6m-2.5-2.5L21 12l-2.5 2.5" />
+                    </template>
+                    <template v-else-if="tool.id === 'pinch'">
+                      <path d="M6 4c0 5 4 6 4 8s-4 3-4 8" />
+                      <path d="M18 4c0 5-4 6-4 8s4 3 4 8" />
+                      <path d="M3 12h4m10 0h4" />
+                    </template>
+                    <template v-else-if="tool.id === 'fold'">
+                      <path d="M8 4v7l8 9" />
+                      <path d="M4 11h16" stroke-dasharray="2.5 2.5" />
+                    </template>
+                    <template v-else-if="tool.id === 'slice'">
+                      <path d="M7 4v6" />
+                      <path d="M11 4v6" />
+                      <path d="M13 14v6" />
+                      <path d="M17 14v6" />
+                      <path d="M3 12h18" stroke-dasharray="3 2.5" />
+                    </template>
+                    <template v-else-if="tool.id === 'ripple'">
+                      <path d="M7 4c3 2.5-3 5.5 0 8s3 5.5 0 8" />
+                      <path d="M13 4c3 2.5-3 5.5 0 8s3 5.5 0 8" />
+                      <path d="M19 4c3 2.5-3 5.5 0 8s3 5.5 0 8" />
+                    </template>
+                    <template v-else>
+                      <path d="M6 4v5m0 6v5" />
+                      <path d="M18 4v5m0 6v5" />
+                      <circle cx="12" cy="12" r="4.5" stroke-dasharray="2.5 2.5" />
+                    </template>
+                  </svg>
+                  <span class="darkroom-tool-btn__label">{{ tool.label }}</span>
+                </button>
+              </div>
+
+              <span role="separator" aria-orientation="horizontal" class="darkroom-sculpt-toolbar__sep" />
+
+              <div class="darkroom-sculpt-toolbar__group" role="group" :aria-label="t('author.articleBackdrop.undo')">
+                <button
+                  type="button"
+                  class="darkroom-tool-btn darkroom-tool-btn--action"
+                  :aria-disabled="!canUndoSculpt ? 'true' : undefined"
+                  :aria-label="t('author.articleBackdrop.undo')"
+                  :title="`${t('author.articleBackdrop.undo')} (Cmd/Ctrl+Z)`"
+                  data-testid="backdrop-sculpt-undo"
+                  @click="canUndoSculpt && undoSculpt()"
+                >
+                  <svg class="darkroom-tool-btn__icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M9 14L4 9l5-5" />
+                    <path d="M4 9h10.5a5.5 5.5 0 0 1 0 11H11" />
+                  </svg>
+                  <span class="darkroom-tool-btn__label">{{ t('author.articleBackdrop.undo') }}</span>
+                </button>
+                <button
+                  type="button"
+                  class="darkroom-tool-btn darkroom-tool-btn--action"
+                  :aria-disabled="!canRedoSculpt ? 'true' : undefined"
+                  :aria-label="t('author.articleBackdrop.redo')"
+                  :title="`${t('author.articleBackdrop.redo')} (Cmd/Ctrl+Shift+Z)`"
+                  data-testid="backdrop-sculpt-redo"
+                  @click="canRedoSculpt && redoSculpt()"
+                >
+                  <svg class="darkroom-tool-btn__icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M15 14l5-5-5-5" />
+                    <path d="M20 9H9.5a5.5 5.5 0 0 0 0 11H13" />
+                  </svg>
+                  <span class="darkroom-tool-btn__label">{{ t('author.articleBackdrop.redo') }}</span>
+                </button>
+              </div>
+            </div>
+            <p class="visually-hidden" role="status" aria-live="polite">{{ toolbarStatusMsg }}</p>
+
             <aside
-              v-if="enabled"
+              v-if="enabled && editorMode === 'formula'"
               class="darkroom-ruler"
               :style="{ height: `${Math.round(BACKDROP_LOGICAL_HEIGHT * desktopScale)}px` }"
               :title="t('author.articleBackdrop.rulerHint')"
@@ -1109,7 +1673,11 @@ onBeforeUnmount(() => {
             >
               <div
                 class="darkroom-desktop-canvas"
-                v-bind="{ 'data-fsus-theme': previewTheme, 'data-testid': 'backdrop-desktop-preview' }"
+                v-bind="{
+                  'data-fsus-theme': previewTheme,
+                  'data-testid': 'backdrop-desktop-preview',
+                  'data-ink-boost': editorMode === 'sculpt' && inkBoost ? '1' : '0',
+                }"
                 :style="{
                   transform: `scale(${desktopScale})`,
                   colorScheme: `only ${previewTheme}`,
@@ -1121,8 +1689,41 @@ onBeforeUnmount(() => {
                   </div>
                 </div>
 
+                <!-- 60fps live polyline layer while actively sculpting; seamlessly replaced by baked FBP1 pack on settle -->
+                <div
+                  v-if="enabled && editorMode === 'sculpt' && sculptLivePaths"
+                  class="article-backdrop"
+                  v-bind="{
+                    'data-fsus-article-backdrop': '',
+                    'data-backdrop-tone': source.tone,
+                    'data-has-cover': coverSrc ? '1' : '0',
+                    'data-preview-mode': 'desktop',
+                  }"
+                  :style="{ '--fsusblog-backdrop-intensity': source.intensity.toFixed(4) }"
+                  aria-hidden="true"
+                >
+                  <svg
+                    class="article-backdrop__svg"
+                    viewBox="0 0 1600 1000"
+                    preserveAspectRatio="xMidYMid slice"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="1"
+                    focusable="false"
+                  >
+                    <path
+                      v-for="(p, idx) in sculptLivePaths"
+                      :key="idx"
+                      :d="p.d"
+                      vector-effect="non-scaling-stroke"
+                      stroke-linecap="butt"
+                      stroke-linejoin="miter"
+                      :stroke-opacity="p.strokeOpacity"
+                    />
+                  </svg>
+                </div>
                 <ArticleBackdrop
-                  v-if="enabled && compiledPack"
+                  v-else-if="enabled && compiledPack"
                   :pack="compiledPack"
                   preview-mode="desktop"
                   :has-cover="Boolean(coverSrc)"
@@ -1145,9 +1746,70 @@ onBeforeUnmount(() => {
                   </article>
                 </div>
 
-                <!-- Interactive SVG Overlay for Spine, Anchors, Freehand & Alignment -->
+                <!-- Direct Sculpting Canvas Overlay (60fps Liquify / Fold / Slice / Ripple / Erase) -->
                 <svg
-                  v-if="enabled && (showGuides || freehandMode)"
+                  v-if="enabled && editorMode === 'sculpt'"
+                  ref="sculptOverlaySvgEl"
+                  class="darkroom-sculpt-overlay"
+                  :class="{ 'is-line-tool': sculptIsLineTool }"
+                  viewBox="0 0 1600 1000"
+                  preserveAspectRatio="none"
+                  v-bind="{ 'data-testid': 'backdrop-sculpt-canvas' }"
+                  @pointerdown="onSculptPointerDown"
+                  @pointermove="onSculptPointerMove"
+                  @pointerup="onSculptPointerUp"
+                  @pointercancel="onSculptPointerUp"
+                  @pointerleave="onSculptPointerLeave"
+                  @wheel="onSculptWheel"
+                >
+                  <!-- Subtle 760px reading-column safe rails -->
+                  <line x1="420" y1="93" x2="420" y2="1000" class="darkroom-guide-col" />
+                  <line x1="1180" y1="93" x2="1180" y2="1000" class="darkroom-guide-col" />
+
+                  <!-- Brush reticle + mirrored ghost ring -->
+                  <template v-if="sculptHoverPt && !sculptIsLineTool">
+                    <circle
+                      :cx="sculptHoverPt.x"
+                      :cy="sculptHoverPt.y"
+                      :r="activeTool === 'void' ? Math.max(24, Math.min(220, Math.round(brushRadius * 0.65))) : brushRadius"
+                      class="darkroom-sculpt-reticle"
+                      :class="{ 'is-void': activeTool === 'void' }"
+                    />
+                    <circle
+                      v-if="sculptConfig.mirrorDefault"
+                      :cx="BACKDROP_LOGICAL_WIDTH - sculptHoverPt.x"
+                      :cy="sculptHoverPt.y"
+                      :r="activeTool === 'void' ? Math.max(24, Math.min(220, Math.round(brushRadius * 0.65))) : brushRadius"
+                      class="darkroom-sculpt-reticle darkroom-sculpt-reticle--mirror"
+                    />
+                  </template>
+
+                  <!-- Active fold/slice cut guide line + mirrored twin -->
+                  <template v-if="sculptActiveLinePreview">
+                    <line
+                      :x1="sculptActiveLinePreview.x1"
+                      :y1="sculptActiveLinePreview.y1"
+                      :x2="sculptActiveLinePreview.x2"
+                      :y2="sculptActiveLinePreview.y2"
+                      class="darkroom-sculpt-cutline"
+                      :class="{ 'is-slice': activeTool === 'slice' }"
+                    />
+                    <circle :cx="sculptActiveLinePreview.x1" :cy="sculptActiveLinePreview.y1" r="5" class="darkroom-sculpt-cutdot" />
+                    <circle :cx="sculptActiveLinePreview.x2" :cy="sculptActiveLinePreview.y2" r="5" class="darkroom-sculpt-cutdot" />
+                    <line
+                      v-if="sculptActiveLinePreview.mirror"
+                      :x1="BACKDROP_LOGICAL_WIDTH - sculptActiveLinePreview.x1"
+                      :y1="sculptActiveLinePreview.y1"
+                      :x2="BACKDROP_LOGICAL_WIDTH - sculptActiveLinePreview.x2"
+                      :y2="sculptActiveLinePreview.y2"
+                      class="darkroom-sculpt-cutline darkroom-sculpt-cutline--mirror"
+                    />
+                  </template>
+                </svg>
+
+                <!-- Interactive SVG Overlay for Spine, Anchors, Freehand & Alignment (Formula mode) -->
+                <svg
+                  v-else-if="enabled && editorMode === 'formula' && (showGuides || freehandMode)"
                   ref="overlaySvgEl"
                   class="darkroom-guide-overlay"
                   :class="{ 'is-freehand': freehandMode }"
@@ -1392,6 +2054,259 @@ onBeforeUnmount(() => {
               <p v-if="jsonError" class="darkroom-field-error" role="alert">{{ jsonError }}</p>
             </section>
 
+            <!-- Visual Sculpt Studio Inspector (Zero Formulas) -->
+            <template v-if="editorMode === 'sculpt'">
+              <!-- Active Brush Controls -->
+              <section class="darkroom-panel" data-testid="backdrop-sculpt-panel">
+                <div class="darkroom-panel__head">
+                  <h4>{{ activeToolInfo.label }}</h4>
+                  <span class="darkroom-stroke-badge" data-testid="backdrop-sculpt-stroke-count">
+                    {{ t('author.articleBackdrop.strokeCount', { count: sculptStrokeCount }) }}
+                  </span>
+                </div>
+                <p class="darkroom-note">{{ activeToolInfo.hint }}</p>
+
+                <div v-if="activeTool === 'pinch'" class="darkroom-field">
+                  <FsusSegmentedControl
+                    :model-value="pinchDirection"
+                    :options="pinchDirOptions"
+                    v-bind="{ 'data-testid': 'backdrop-pinch-dir' }"
+                    @update:model-value="pinchDirection = $event === 'out' ? 'out' : 'in'"
+                  />
+                </div>
+
+                <div class="darkroom-field-row">
+                  <label class="darkroom-label" for="sculpt-brush-radius">
+                    {{ t('author.articleBackdrop.brushSize') }}
+                    <span class="darkroom-value">{{ brushRadius }} px</span>
+                  </label>
+                  <input
+                    id="sculpt-brush-radius"
+                    type="range"
+                    min="35"
+                    max="320"
+                    step="5"
+                    :value="brushRadius"
+                    @input="setBrushRadius"
+                  >
+                </div>
+
+                <div v-if="activeTool !== 'void'" class="darkroom-field-row">
+                  <label class="darkroom-label" for="sculpt-brush-strength">
+                    {{ t('author.articleBackdrop.brushStrength') }}
+                    <span class="darkroom-value">{{ Math.round(brushStrength * 100) }}%</span>
+                  </label>
+                  <input
+                    id="sculpt-brush-strength"
+                    type="range"
+                    min="0.2"
+                    max="1.4"
+                    step="0.05"
+                    :value="brushStrength"
+                    @input="setBrushStrength"
+                  >
+                </div>
+
+                <template v-if="activeTool === 'ripple'">
+                  <div class="darkroom-field-row">
+                    <label class="darkroom-label" for="sculpt-ripple-amp">
+                      {{ t('author.articleBackdrop.rippleAmplitude') }}
+                      <span class="darkroom-value">{{ rippleAmplitude }} px</span>
+                    </label>
+                    <input
+                      id="sculpt-ripple-amp"
+                      type="range"
+                      min="6"
+                      max="72"
+                      step="2"
+                      :value="rippleAmplitude"
+                      @input="setRippleAmplitude"
+                    >
+                  </div>
+                  <div class="darkroom-field-row">
+                    <label class="darkroom-label" for="sculpt-ripple-wave">
+                      {{ t('author.articleBackdrop.rippleWavelength') }}
+                      <span class="darkroom-value">{{ rippleWavelength }} px</span>
+                    </label>
+                    <input
+                      id="sculpt-ripple-wave"
+                      type="range"
+                      min="40"
+                      max="240"
+                      step="5"
+                      :value="rippleWavelength"
+                      @input="setRippleWavelength"
+                    >
+                  </div>
+                </template>
+
+                <label class="darkroom-checkbox">
+                  <input
+                    type="checkbox"
+                    :checked="sculptConfig.mirrorDefault"
+                    data-testid="backdrop-sculpt-mirror"
+                    @change="setSculptMirror"
+                  >
+                  <span>{{ t('author.articleBackdrop.mirrorSymmetry') }}</span>
+                </label>
+
+                <div class="darkroom-spine-actions">
+                  <FsusButton
+                    size="sm"
+                    variant="ghost"
+                    native-type="button"
+                    :disabled="!canUndoSculpt"
+                    @click="undoSculpt"
+                  >
+                    {{ t('author.articleBackdrop.undo') }}
+                  </FsusButton>
+                  <FsusButton
+                    size="sm"
+                    variant="ghost"
+                    native-type="button"
+                    :disabled="!canRedoSculpt"
+                    @click="redoSculpt"
+                  >
+                    {{ t('author.articleBackdrop.redo') }}
+                  </FsusButton>
+                  <FsusButton
+                    size="sm"
+                    variant="ghost"
+                    native-type="button"
+                    :disabled="sculptStrokeCount === 0"
+                    v-bind="{ 'data-testid': 'backdrop-sculpt-clear' }"
+                    @click="clearSculptStrokes"
+                  >
+                    {{ t('author.articleBackdrop.clearStrokes') }}
+                  </FsusButton>
+                </div>
+
+                <p class="darkroom-vars-hint">{{ t('author.articleBackdrop.sculptShortcuts') }}</p>
+              </section>
+
+              <!-- Base Skeleton -->
+              <section class="darkroom-panel">
+                <div class="darkroom-panel__head">
+                  <h4>{{ t('author.articleBackdrop.skeletonTitle') }}</h4>
+                </div>
+                <div class="darkroom-choice-grid" role="group" :aria-label="t('author.articleBackdrop.skeletonTitle')">
+                  <button
+                    v-for="opt in skeletonOptions"
+                    :key="opt.id"
+                    type="button"
+                    class="darkroom-choice-btn"
+                    :aria-pressed="sculptConfig.skeleton === opt.id ? 'true' : 'false'"
+                    :data-testid="`backdrop-skeleton-${opt.id}`"
+                    @click="setSculptSkeleton(opt.id)"
+                  >
+                    {{ opt.label }}
+                  </button>
+                </div>
+              </section>
+
+              <!-- Line Texture -->
+              <section class="darkroom-panel">
+                <div class="darkroom-panel__head">
+                  <h4>{{ t('author.articleBackdrop.textureTitle') }}</h4>
+                </div>
+
+                <div class="darkroom-field-row">
+                  <label class="darkroom-label" for="sculpt-lines-count">
+                    {{ t('author.articleBackdrop.linesPerWing') }}
+                    <span class="darkroom-value">{{ sculptConfig.linesPerWing }}</span>
+                  </label>
+                  <input
+                    id="sculpt-lines-count"
+                    type="range"
+                    min="3"
+                    max="24"
+                    step="1"
+                    :value="sculptConfig.linesPerWing"
+                    data-testid="backdrop-sculpt-lines"
+                    @input="setSculptLines"
+                  >
+                </div>
+
+                <div class="darkroom-field-row">
+                  <label class="darkroom-label" for="sculpt-wing-width">
+                    {{ t('author.articleBackdrop.wingWidth') }}
+                    <span class="darkroom-value">{{ sculptConfig.wingWidth }} px</span>
+                  </label>
+                  <input
+                    id="sculpt-wing-width"
+                    type="range"
+                    min="60"
+                    max="320"
+                    step="5"
+                    :value="sculptConfig.wingWidth"
+                    @input="setSculptWingWidth"
+                  >
+                </div>
+
+                <div class="darkroom-field">
+                  <span class="darkroom-label">{{ t('author.articleBackdrop.spacingLabel') }}</span>
+                  <div class="darkroom-choice-row" role="group" :aria-label="t('author.articleBackdrop.spacingLabel')">
+                    <button
+                      v-for="opt in spacingOptions"
+                      :key="opt.id"
+                      type="button"
+                      class="darkroom-choice-btn"
+                      :aria-pressed="sculptConfig.spacing === opt.id ? 'true' : 'false'"
+                      @click="setSculptSpacing(opt.id)"
+                    >
+                      {{ opt.label }}
+                    </button>
+                  </div>
+                </div>
+
+                <div class="darkroom-field">
+                  <span class="darkroom-label">{{ t('author.articleBackdrop.fadeLabel') }}</span>
+                  <div class="darkroom-choice-row" role="group" :aria-label="t('author.articleBackdrop.fadeLabel')">
+                    <button
+                      v-for="opt in fadeOptions"
+                      :key="opt.id"
+                      type="button"
+                      class="darkroom-choice-btn"
+                      :aria-pressed="sculptConfig.fade === opt.id ? 'true' : 'false'"
+                      @click="setSculptFade(opt.id)"
+                    >
+                      {{ opt.label }}
+                    </button>
+                  </div>
+                </div>
+              </section>
+
+              <!-- Tone & Intensity -->
+              <section class="darkroom-panel">
+                <div class="darkroom-field">
+                  <FsusSegmentedControl
+                    :model-value="source.tone"
+                    :options="toneOptions"
+                    v-bind="{ 'data-testid': 'backdrop-tone-toggle' }"
+                    @update:model-value="setTone"
+                  />
+                </div>
+
+                <div class="darkroom-field-row">
+                  <label class="darkroom-label" for="backdrop-intensity">
+                    {{ t('author.articleBackdrop.intensity') }}
+                    <span class="darkroom-value">{{ source.intensity.toFixed(2) }} ({{ effectiveCeilingPct }}%)</span>
+                  </label>
+                  <input
+                    id="backdrop-intensity"
+                    type="range"
+                    min="0.3"
+                    max="1"
+                    step="0.05"
+                    :value="source.intensity"
+                    @input="setIntensity"
+                  >
+                </div>
+              </section>
+            </template>
+
+            <!-- Formula Mode Inspector (Advanced Piecewise Equations) -->
+            <template v-else>
             <!-- Global Optical Settings -->
             <section class="darkroom-panel">
               <div class="darkroom-field">
@@ -1677,6 +2592,7 @@ onBeforeUnmount(() => {
                 >
               </div>
             </section>
+            </template>
           </template>
         </aside>
       </div>
@@ -1865,6 +2781,192 @@ onBeforeUnmount(() => {
   background: var(--fsus-page);
   color: var(--fsus-ink);
   overflow: hidden;
+}
+.darkroom-desktop-canvas[data-ink-boost="1"][data-fsus-theme="light"] {
+  --fsusblog-backdrop-ceiling: 0.42;
+}
+.darkroom-desktop-canvas[data-ink-boost="1"][data-fsus-theme="dark"] {
+  --fsusblog-backdrop-ceiling: 0.36;
+}
+.darkroom-sculpt-toolbar {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 6px;
+  padding: 6px;
+  border: 1px solid var(--fsus-border);
+  border-radius: var(--fsus-radius-panel);
+  background: var(--fsus-paper);
+  flex: 0 0 auto;
+  align-self: flex-start;
+  user-select: none;
+}
+.darkroom-sculpt-toolbar__group {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+.darkroom-sculpt-toolbar__sep {
+  display: block;
+  block-size: 0;
+  border-block-start: 1px solid var(--fsus-color-border-lighter);
+  margin-block: 2px;
+}
+.darkroom-tool-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  min-inline-size: 52px;
+  min-block-size: 46px;
+  padding: 5px 4px;
+  border: 1px solid transparent;
+  border-radius: var(--fsus-radius-control);
+  background: transparent;
+  color: var(--fsus-color-text-muted);
+  cursor: pointer;
+}
+@media (hover: hover) {
+  .darkroom-tool-btn:hover:not([aria-disabled="true"]) {
+    background: var(--fsus-state-hover-bg);
+    color: var(--fsus-ink);
+  }
+}
+.darkroom-tool-btn[aria-pressed="true"] {
+  border-color: var(--fsus-scholarly-blue);
+  background: var(--fsus-state-selected-bg);
+  color: var(--fsus-scholarly-blue);
+  font-weight: 600;
+}
+.darkroom-tool-btn[aria-disabled="true"] {
+  opacity: 0.38;
+  cursor: not-allowed;
+}
+.darkroom-tool-btn:focus-visible,
+.darkroom-choice-btn:focus-visible,
+.darkroom-inspector input[type="range"]:focus-visible {
+  outline: 2px solid var(--fsus-scholarly-blue);
+  outline-offset: 2px;
+}
+.darkroom-tool-btn__icon {
+  inline-size: 18px;
+  block-size: 18px;
+  flex-shrink: 0;
+}
+.darkroom-tool-btn__label {
+  font-size: 10px;
+  line-height: 1.1;
+  white-space: nowrap;
+}
+.darkroom-sculpt-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  inline-size: 100%;
+  block-size: 100%;
+  touch-action: none;
+  cursor: crosshair;
+}
+.darkroom-sculpt-overlay.is-line-tool {
+  cursor: crosshair;
+}
+.darkroom-sculpt-reticle {
+  fill: color-mix(in srgb, var(--fsus-scholarly-blue) 5%, transparent);
+  stroke: var(--fsus-scholarly-blue);
+  stroke-opacity: 0.72;
+  stroke-width: 1.8;
+  pointer-events: none;
+}
+.darkroom-sculpt-reticle.is-void {
+  stroke: var(--fsus-status-danger);
+  stroke-dasharray: 6 5;
+  fill: color-mix(in srgb, var(--fsus-status-danger) 5%, transparent);
+}
+.darkroom-sculpt-reticle--mirror {
+  fill: none;
+  stroke-opacity: 0.38;
+  stroke-dasharray: 6 6;
+}
+.darkroom-sculpt-cutline {
+  stroke: var(--fsus-scholarly-blue);
+  stroke-width: 2.2;
+  stroke-dasharray: 8 5;
+  pointer-events: none;
+}
+.darkroom-sculpt-cutline.is-slice {
+  stroke: var(--fsus-status-danger);
+}
+.darkroom-sculpt-cutline--mirror {
+  stroke-opacity: 0.45;
+  stroke-dasharray: 5 6;
+}
+.darkroom-sculpt-cutdot {
+  fill: var(--fsus-paper);
+  stroke: var(--fsus-scholarly-blue);
+  stroke-width: 2;
+  pointer-events: none;
+}
+.darkroom-stroke-badge {
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  color: var(--fsus-color-text-muted);
+}
+.darkroom-choice-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 6px;
+}
+.darkroom-choice-row {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 4px;
+}
+.darkroom-choice-btn {
+  min-block-size: 30px;
+  padding: 4px 6px;
+  border: 1px solid var(--fsus-border);
+  border-radius: var(--fsus-radius-control);
+  background: var(--fsus-page);
+  color: var(--fsus-color-text-muted);
+  font-size: 11px;
+  line-height: 1.2;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+@media (hover: hover) {
+  .darkroom-choice-btn:hover {
+    background: var(--fsus-state-hover-bg);
+    color: var(--fsus-ink);
+  }
+}
+.darkroom-choice-btn[aria-pressed="true"] {
+  border-color: var(--fsus-scholarly-blue);
+  background: var(--fsus-state-selected-bg);
+  color: var(--fsus-scholarly-blue);
+  font-weight: 600;
+}
+.darkroom-inspector input[type="range"] {
+  accent-color: var(--fsus-scholarly-blue);
+  cursor: pointer;
+}
+@media (pointer: coarse) {
+  .darkroom-tool-btn {
+    min-inline-size: 56px;
+    min-block-size: 48px;
+  }
+  .darkroom-choice-btn {
+    min-block-size: 38px;
+  }
+}
+@media (forced-colors: active) {
+  .darkroom-tool-btn[aria-pressed="true"],
+  .darkroom-choice-btn[aria-pressed="true"] {
+    border-color: Highlight;
+    color: Highlight;
+  }
 }
 .darkroom-sim-header {
   position: relative;
