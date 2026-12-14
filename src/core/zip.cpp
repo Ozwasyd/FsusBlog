@@ -1059,7 +1059,7 @@ std::uint32_t adler32(std::span<const std::uint8_t> data) noexcept {
         const __m128i zero = _mm_setzero_si128();
         const __m128i weights = _mm_setr_epi8(16, 15, 14, 13, 12, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1);
         const __m128i ones = _mm_set1_epi16(1);
-        if (rem == 16) {
+        if (data.size() == 16) {
             // One vector cannot reach the modulus, even for sixteen bytes of 0xFF.
             const auto v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p));
             const auto sad = _mm_sad_epu8(v, zero);
