@@ -362,6 +362,10 @@ def main() -> int:
         for imp in IMPORT_RE.findall(txt):
             if imp in modules:
                 dep_mtimes.append((pcm_dir / f'{imp}.pcm').stat().st_mtime)
+        for inc in re.findall(r'^\s*#include\s+"([^"]+)"', txt, re.MULTILINE):
+            inc_path = (f.parent / inc).resolve()
+            if inc_path.is_file():
+                dep_mtimes.append(inc_path.stat().st_mtime)
         if not obj_file.exists() or max(dep_mtimes) > obj_file.stat().st_mtime:
             print(f'  [CXX] src/{rel}')
             compile_jobs.append((
