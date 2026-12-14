@@ -7,6 +7,7 @@ import {
 import { ProtocolError } from '../../../contracts/binary.ts'
 import { WireLimits } from '../../../contracts/wire.generated.ts'
 import { CompiledExpr, compileExpression, ExprError, type EvalEnv } from './ast.ts'
+import { evaluateSculptBeams, type SculptVertex } from './sculpt.ts'
 import {
   BACKDROP_MAX_TOTAL_BEAMS,
   normalizeBackdropSource,
@@ -452,6 +453,149 @@ function quinticSmoothstep(r: number): number {
   return c * c * c * (c * (c * 6 - 15) + 10)
 }
 
+function splitSculptChainAtCorners(chain: readonly SculptVertex[]): Vec2[][] {
+  if (chain.length < 2) return []
+  const spans: Vec2[][] = []
+  let cur: Vec2[] = [{ x: chain[0].x, y: chain[0].y }]
+  for (let i = 1; i < chain.length; i++) {
+    const pt: Vec2 = { x: chain[i].x, y: chain[i].y }
+    cur.push(pt)
+    if (chain[i].corner && i < chain.length - 1) {
+      if (cur.length >= 2) spans.push(cur)
+      cur = [pt]
+    }
+  }
+  if (cur.length >= 2) spans.push(cur)
+  return spans
+}
+
+function compileSculptBackdrop(
+  source: BackdropSource,
+  startedAt: number,
+  checkDeadline: () => void,
+): BackdropCompileResult {
+  const sculpt = source.sculpt
+  if (!sculpt) {
+    throw new CompileAbort({
+      code: 'INVALID_SOURCE',
+      message: 'Sculpt configuration is missing.',
+    })
+  }
+
+  const beams = evaluateSculptBeams(sculpt)
+  let totalSamples = 0
+  for (const beam of beams) {
+    for (const chain of beam.chains) totalSamples += chain.length
+  }
+  if (beams.length === 0 || totalSamples < 2) {
+    throw new CompileAbort({
+      code: 'EMPTY_GEOMETRY',
+      message: 'All sculpted lines were erased; undo or adjust base lines.',
+    })
+  }
+
+  const baseTol = clamp(source.tolerance, 0.25, 4)
+  const tolerancePassList = [
+    baseTol,
+    Math.max(baseTol * 1.7, 1.2),
+    2.1,
+    3.4,
+    5.0,
+  ].filter((val, idx, arr) => idx === 0 || val > arr[idx - 1] + 0.05)
+
+  let lastBudgetError: BackdropCompileError | null = null
+
+  for (const tol of tolerancePassList) {
+    checkDeadline()
+    const paths: BackdropPackPathInput[] = []
+    let totalSubpaths = 0
+    let totalCubics = 0
+    let overBudget = false
+
+    for (const beam of beams) {
+      const subpaths: BackdropSubpath[] = []
+      for (const chain of beam.chains) {
+        if (chain.length < 2) continue
+        const spans = splitSculptChainAtCorners(chain)
+        const cubics: BackdropCubic[] = []
+        for (const span of spans) {
+          const fitted = fitSmoothChain(span, tol, checkDeadline)
+          for (const c of fitted) cubics.push(c)
+        }
+        if (cubics.length === 0) continue
+        if (cubics.length > MAX_CUBICS_PER_SUBPATH) {
+          overBudget = true
+          lastBudgetError = {
+            code: 'BUDGET_EXCEEDED',
+            message: `Subpath cubic count (${cubics.length}) exceeds ${MAX_CUBICS_PER_SUBPATH}.`,
+          }
+          break
+        }
+        totalSubpaths++
+        totalCubics += cubics.length
+        if (totalSubpaths > MAX_TOTAL_SUBPATHS || totalCubics > MAX_TOTAL_CUBICS) {
+          overBudget = true
+          lastBudgetError = {
+            code: 'BUDGET_EXCEEDED',
+            message: `Geometry exceeds vector budget (${totalCubics}/${MAX_TOTAL_CUBICS} cubics, ${totalSubpaths}/${MAX_TOTAL_SUBPATHS} subpaths).`,
+          }
+          break
+        }
+        subpaths.push({ startX: chain[0].x, startY: chain[0].y, cubics })
+      }
+      if (overBudget) break
+      if (subpaths.length > 0) {
+        const opacityWeight = Math.round(clamp(beam.opacityWeight, 0.05, 1) * 255)
+        paths.push({ opacityWeight, subpaths })
+      }
+    }
+
+    if (overBudget) continue
+    if (paths.length === 0) {
+      throw new CompileAbort({
+        code: 'EMPTY_GEOMETRY',
+        message: 'All sculpted lines were erased; undo or adjust base lines.',
+      })
+    }
+
+    try {
+      const bakedPack = encodeBackdropPack({
+        tone: source.tone,
+        intensity: Math.round(clamp(source.intensity, 0.3, 1) * 255),
+        mobileViewBox: source.mobileViewBox,
+        paths,
+      })
+      const elapsedMs = (typeof performance !== 'undefined' ? performance.now() : Date.now()) - startedAt
+      return {
+        ok: true,
+        bakedPack,
+        stats: {
+          byteLength: bakedPack.byteLength,
+          maxBytes: WireLimits.ArticleBackdropPackBytes,
+          pathCount: paths.length,
+          subpathCount: totalSubpaths,
+          cubicCount: totalCubics,
+          sampleCount: totalSamples,
+          elapsedMs,
+        },
+      }
+    } catch (err) {
+      if (err instanceof ProtocolError) {
+        lastBudgetError = { code: 'PACK_TOO_LARGE', message: err.message }
+        continue
+      }
+      throw err
+    }
+  }
+
+  throw new CompileAbort(
+    lastBudgetError ?? {
+      code: 'PACK_TOO_LARGE',
+      message: 'Sculpted geometry exceeds the 5 KB binary pack budget; reduce line count or simplify strokes.',
+    },
+  )
+}
+
 export function compileBackdropSource(
   rawSource: BackdropSource,
   options?: { deadlineMs?: number },
@@ -478,6 +622,10 @@ export function compileBackdropSource(
         code: 'INVALID_SOURCE',
         message: 'Backdrop source schema is invalid.',
       })
+    }
+
+    if (source.mode === 'sculpt' && source.sculpt) {
+      return compileSculptBackdrop(source, startedAt, checkDeadline)
     }
 
     let totalBeams = 0

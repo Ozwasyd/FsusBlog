@@ -8,7 +8,13 @@ import {
 } from '../../web/contracts/article-backdrop'
 import { compileExpression, ExprError, type EvalEnv } from '../../web/src/authoring/backdrop/ast'
 import { compileBackdropSource } from '../../web/src/authoring/backdrop/compiler'
-import { createCleanStarterSource, type BackdropSource } from '../../web/src/authoring/backdrop/types'
+import { buildFoldOpFromDrag, buildSliceOpFromDrag, evaluateSculptBeams } from '../../web/src/authoring/backdrop/sculpt'
+import {
+  createCleanSculptSource,
+  createCleanStarterSource,
+  normalizeBackdropSource,
+  type BackdropSource,
+} from '../../web/src/authoring/backdrop/types'
 import { BACKDROP_SAMPLE_ARTICLES } from './backdrop-samples'
 
 const REPO_ROOT = path.resolve(__dirname, '../..')
@@ -87,6 +93,7 @@ test('AST parser enforces strict safety without eval/Function and reports exact 
     'web/contracts/article-backdrop.ts',
     'web/src/authoring/backdrop/ast.ts',
     'web/src/authoring/backdrop/compiler.ts',
+    'web/src/authoring/backdrop/sculpt.ts',
     'web/src/authoring/backdrop/backdrop.worker.ts',
   ]) {
     const raw = fs.readFileSync(path.join(REPO_ROOT, rel), 'utf8')
@@ -215,6 +222,82 @@ test('Piecewise compiler enforces C^-1, C^0, C^2, empty-segment, budget, and tim
   }
   const avgMs = (performance.now() - t0) / (rounds * packs.length)
   assert.ok(avgMs < 0.5, `Expected <0.5ms backdrop decode, measured ${avgMs.toFixed(4)}ms`)
+})
+
+test('Sculpt Studio engine enforces C^-1 slice, C^0 fold, C^2 brushes, void erase, symmetry, and 5KB pack budget', () => {
+  // 1. Clean sculpt starter compiles cleanly across all 4 base skeletons
+  for (const skeleton of ['dual-vertical', 'dual-arc', 'right-wing', 'diagonal-rain'] as const) {
+    const src = createCleanSculptSource(skeleton)
+    const res = compileBackdropSource(src, { deadlineMs: 200 })
+    assert.equal(res.ok, true, `Skeleton ${skeleton} failed to compile`)
+    assert.ok(res.stats.byteLength <= 5120)
+    const dec = decodeBackdropPack(res.bakedPack)
+    const expectedPaths = skeleton === 'right-wing' ? 9 : 18
+    assert.equal(dec.paths.length, expectedPaths, `Unexpected path count for ${skeleton}`)
+    for (const p of dec.paths) {
+      const op = p.strokeOpacity ? Number.parseFloat(p.strokeOpacity) : 1
+      assert.ok(op >= 0.2 && op <= 1, `Expected quantized strokeOpacity in [0.2, 1], got ${p.strokeOpacity}`)
+    }
+  }
+
+  // 2. C^-1 Slice splits beams into disjoint M subpaths on both mirrored wings
+  const sliceSrc = createCleanSculptSource('dual-vertical')
+  const sliceOp = buildSliceOpFromDrag({ x: 40, y: 420 }, { x: 340, y: 460 }, 1.0, 140, true)
+  assert.ok(sliceOp)
+  sliceSrc.sculpt!.ops.push(sliceOp)
+  const sliceRes = compileBackdropSource(sliceSrc, { deadlineMs: 200 })
+  assert.equal(sliceRes.ok, true)
+  const sliceDec = decodeBackdropPack(sliceRes.bakedPack)
+  for (const p of sliceDec.paths) {
+    const mCount = (p.d.match(/M/g) ?? []).length
+    assert.equal(mCount, 2, `Mirrored C^-1 slice must split every beam into 2 disjoint M subpaths, got ${mCount}`)
+  }
+
+  // 3. C^0 Fold inserts exact corner vertices and keeps every beam welded in 1 subpath
+  const foldSrc = createCleanSculptSource('dual-vertical')
+  const foldOp = buildFoldOpFromDrag({ x: 40, y: 380 }, { x: 340, y: 480 }, 1.0, 140, true)
+  assert.ok(foldOp)
+  foldSrc.sculpt!.ops.push(foldOp)
+  const foldBeams = evaluateSculptBeams(foldSrc.sculpt!)
+  assert.ok(
+    foldBeams.every(b => b.chains.length === 1 && b.chains[0].some(v => v.corner === true)),
+    'Every mirrored beam crossed by fold crease must have an explicit C^0 corner vertex',
+  )
+  const foldRes = compileBackdropSource(foldSrc, { deadlineMs: 200 })
+  assert.equal(foldRes.ok, true)
+  const foldDec = decodeBackdropPack(foldRes.bakedPack)
+  for (const p of foldDec.paths) {
+    assert.equal((p.d.match(/M/g) ?? []).length, 1, 'C^0 fold must remain welded in 1 subpath')
+  }
+
+  // 4. Combined Push + Pinch + Ripple + Void + JSON normalize roundtrip compiles within 5KB budget
+  const richSrc = createCleanSculptSource('dual-arc')
+  richSrc.tone = 'academic-blue'
+  richSrc.sculpt!.linesPerWing = 14
+  richSrc.sculpt!.spacing = 'inner-dense'
+  richSrc.sculpt!.fade = 'inner-fade'
+  richSrc.sculpt!.ops.push(
+    { kind: 'push', points: [{ x: 140, y: 200 }, { x: 220, y: 240 }, { x: 260, y: 300 }], radius: 140, strength: 0.9, mirror: true },
+    { kind: 'pinch', points: [{ x: 185, y: 520 }], radius: 150, strength: 0.85, mirror: true },
+    { kind: 'ripple', points: [{ x: 160, y: 660 }, { x: 210, y: 760 }], radius: 130, amplitude: 28, wavelength: 95, mirror: true },
+    { kind: 'void', points: [{ x: 190, y: 860 }], radius: 70, mirror: true },
+  )
+  const roundtripped = normalizeBackdropSource(JSON.parse(JSON.stringify(richSrc)))
+  assert.ok(roundtripped && roundtripped.mode === 'sculpt' && roundtripped.sculpt?.ops.length === 4)
+  const richRes = compileBackdropSource(roundtripped, { deadlineMs: 200 })
+  assert.equal(richRes.ok, true)
+  assert.ok(richRes.stats.byteLength <= 5120, `Rich sculpt pack exceeded 5120 B: ${richRes.stats.byteLength}`)
+  const richDec = decodeBackdropPack(richRes.bakedPack)
+  assert.equal(richDec.tone, 'academic-blue')
+
+  // 5. Erasing all geometry returns EMPTY_GEOMETRY cleanly
+  const wipedSrc = createCleanSculptSource('right-wing')
+  for (let y = 0; y <= 1000; y += 160) {
+    wipedSrc.sculpt!.ops.push({ kind: 'void', points: [{ x: 1410, y }], radius: 240, mirror: false })
+  }
+  const wipedRes = compileBackdropSource(wipedSrc, { deadlineMs: 200 })
+  assert.equal(wipedRes.ok, false)
+  assert.equal(wipedRes.error.code, 'EMPTY_GEOMETRY')
 })
 
 test('3 distinct published sample articles satisfy optical guardrails, SSR/SPA parity, mobile scroll, and print rules', async ({ page }, info) => {
@@ -382,12 +465,64 @@ test('Darkroom CMS workbench stays distraction-free in write mode, catches formu
   await expect(page.locator('dialog.backdrop-darkroom-dialog[open]')).toBeVisible()
   await expect(page.locator('[data-testid="backdrop-desktop-preview"]')).toContainText(title)
 
-  // 3. Enable backdrop (starts from clean neutral baseline, no templates)
+  // 3. Enable backdrop (opens visual Sculpt Studio by default, zero formulas shown)
   await page.locator('[data-testid="backdrop-toggle-enabled"]').click()
+  await expect(page.locator('[data-testid="backdrop-sculpt-toolbar"]')).toBeVisible()
+  await expect(page.locator('[data-testid="backdrop-sculpt-panel"]')).toBeVisible()
   await expect(page.locator('[data-testid="backdrop-compile-stats"]')).toBeVisible()
   await expect(page.locator('[data-testid="backdrop-save-btn"]')).toBeEnabled()
 
-  // 4. Verify live Worker error-handling keeps UI responsive & disables Save
+  // 3b. Sculpt directly on canvas with Push, Fold (C^0), and Slice (C^-1), then verify Undo/Redo & Ink Boost
+  const sculptCanvas = page.locator('[data-testid="backdrop-sculpt-canvas"]')
+  const box = await sculptCanvas.boundingBox()
+  assert.ok(box && box.width > 100 && box.height > 100, 'Sculpt canvas bounding box missing')
+  const dragOnCanvas = async (x1Frac: number, y1Frac: number, x2Frac: number, y2Frac: number) => {
+    const sx = box.x + box.width * x1Frac
+    const sy = box.y + box.height * y1Frac
+    const ex = box.x + box.width * x2Frac
+    const ey = box.y + box.height * y2Frac
+    await page.mouse.move(sx, sy)
+    await page.mouse.down()
+    await page.mouse.move((sx + ex) / 2, (sy + ey) / 2, { steps: 4 })
+    await page.mouse.move(ex, ey, { steps: 4 })
+    await page.mouse.up()
+  }
+
+  // Push stroke on left wing (mirrored automatically to right wing)
+  await dragOnCanvas(0.08, 0.24, 0.17, 0.32)
+  await expect(page.locator('[data-testid="backdrop-sculpt-stroke-count"]')).toContainText('1')
+
+  // Fold crease (C^0)
+  await page.locator('[data-testid="backdrop-tool-fold"]').click()
+  await expect(page.locator('[data-testid="backdrop-tool-fold"]')).toHaveAttribute('aria-pressed', 'true')
+  await dragOnCanvas(0.05, 0.45, 0.21, 0.52)
+  await expect(page.locator('[data-testid="backdrop-sculpt-stroke-count"]')).toContainText('2')
+
+  // Slice fault (C^-1)
+  await page.locator('[data-testid="backdrop-tool-slice"]').click()
+  await expect(page.locator('[data-testid="backdrop-tool-slice"]')).toHaveAttribute('aria-pressed', 'true')
+  await dragOnCanvas(0.05, 0.68, 0.22, 0.70)
+  await expect(page.locator('[data-testid="backdrop-sculpt-stroke-count"]')).toContainText('3')
+  await expect(page.locator('[data-testid="backdrop-compile-stats"]')).toBeVisible()
+
+  // Undo & Redo via toolbar
+  await page.locator('[data-testid="backdrop-sculpt-undo"]').click()
+  await expect(page.locator('[data-testid="backdrop-sculpt-stroke-count"]')).toContainText('2')
+  await page.locator('[data-testid="backdrop-sculpt-redo"]').click()
+  await expect(page.locator('[data-testid="backdrop-sculpt-stroke-count"]')).toContainText('3')
+
+  // Boost Ink defaults ON in Sculpt Studio for clear canvas visibility; capture studio screenshot, then test toggle
+  await expect(page.locator('[data-testid="backdrop-desktop-preview"]')).toHaveAttribute('data-ink-boost', '1')
+  await page.screenshot({
+    path: path.join(SCREENSHOT_DIR, `darkroom-sculpt-desktop-${info.project.name}.png`),
+  })
+  await page.locator('[data-testid="backdrop-ink-boost"]').click()
+  await expect(page.locator('[data-testid="backdrop-desktop-preview"]')).toHaveAttribute('data-ink-boost', '0')
+  await page.locator('[data-testid="backdrop-ink-boost"]').click()
+  await expect(page.locator('[data-testid="backdrop-desktop-preview"]')).toHaveAttribute('data-ink-boost', '1')
+
+  // 4. Switch to Formula mode & verify live Worker error-handling keeps UI responsive & disables Save
+  await page.locator('[data-testid="backdrop-mode-toggle"]').getByText('Formula', { exact: true }).click()
   const dxInput = page.locator('[data-testid="backdrop-dx-input"]')
   await dxInput.fill('sin(t +')
   await expect(page.locator('[data-testid="backdrop-compile-error"]')).toContainText('SYNTAX_ERROR')
