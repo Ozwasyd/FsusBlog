@@ -149,6 +149,7 @@ public:
     DirWatcher& operator=(const DirWatcher&) = delete;
 
     [[nodiscard]] bool valid() const noexcept { return watch_fd_ >= 0; }
+    [[nodiscard]] int native_fd() const noexcept { return watch_fd_; }
     // Registers a directory path to watch (idempotent for already-watched directories).
     bool watch_dir(std::string_view dir_path) noexcept;
     // Non-destructive lock-free readiness check: true if any directory change event is queued (or watcher invalid).
@@ -315,8 +316,10 @@ private:
     struct TrackedFd {
         std::uint64_t user_data = 0;
         std::uint64_t desired_user_data = 0;
-        std::uint8_t mask = 0;         // kernel-installed mask (bit 0: read, bit 1: write)
-        std::uint8_t desired_mask = 0; // pending mask for Linux queue_modify coalescing
+        std::uint64_t pending_epoch = 0; // non-zero & == pending_epoch_ iff fd is in pending_changes_ (macOS)
+        std::uint8_t mask = 0;           // kernel-enabled mask (bit 0: read, bit 1: write)
+        std::uint8_t added_mask = 0;     // kernel-installed filters on macOS kqueue (lazy EVFILT_WRITE)
+        std::uint8_t desired_mask = 0;   // pending mask for Linux queue_modify coalescing
         bool registered = false;
         bool dirty = false;
     };
@@ -328,13 +331,15 @@ private:
     int wake_write_fd_ = -1;
     const WakeMode mode_;
     alignas(kCacheLine) std::atomic<bool> armed_;
+    // Isolate reactor-owned poller buffers from cross-thread worker wake() writes to armed_.
+    alignas(kCacheLine) std::uint64_t pending_epoch_ = 1;
     std::vector<std::uint8_t> scratch_events_;
     std::vector<std::uint8_t> pending_changes_;
     std::vector<int> pending_linux_dirty_;
     std::vector<std::unique_ptr<std::array<TrackedFd, kTrackedPageSize>>> tracked_pages_;
 };
 
-[[nodiscard]] int create_nonblocking_listener(std::string_view bind_host, std::uint16_t port, int backlog = 1024);
+[[nodiscard]] int create_nonblocking_listener(std::string_view bind_host, std::uint16_t port, int backlog = 4096);
 [[nodiscard]] std::uint16_t socket_local_port(int fd);
 [[nodiscard]] std::optional<AcceptedClient> accept_nonblocking(int listener_fd);
 [[nodiscard]] std::ptrdiff_t recv_nonblocking(int fd, std::span<std::uint8_t> buf, bool& would_block) noexcept;

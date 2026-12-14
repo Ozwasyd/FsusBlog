@@ -1643,24 +1643,45 @@ std::shared_ptr<const PublishedArticleArtifact> ColdArticleCache::get_or_render(
 }
 
 // =============================================================================
-// RelatedReadingLru (Bounded 256-Entry LRU Cache with Single-Owner PrecompressedBlob)
+// RelatedReadingLru (64-Shard 4-Way Wait-Free Striped RCU Cache)
 // =============================================================================
-std::shared_ptr<const PrecompressedBlob> RelatedReadingLru::get_blob(std::int32_t article_id) {
-    auto e = cache_.get(article_id);
-    return e ? std::move(*e) : nullptr;
+std::shared_ptr<const PrecompressedBlob> RelatedReadingLru::get_blob(std::int32_t article_id) const noexcept {
+    return try_get_blob_nonblocking(article_id);
 }
 
-std::shared_ptr<const PrecompressedBlob> RelatedReadingLru::try_get_blob_nonblocking(std::int32_t article_id) noexcept {
-    auto e = cache_.try_get_nonblocking(article_id);
-    return e ? std::move(*e) : nullptr;
+std::shared_ptr<const PrecompressedBlob> RelatedReadingLru::try_get_blob_nonblocking(std::int32_t article_id) const noexcept {
+    const auto& sh = shards_[shard_index(article_id)];
+    auto g = sh.rcu.read_guard();
+    if (!g) return nullptr;
+    for (const auto& e : *g.get()) {
+        if (e.article_id == article_id && e.blob) return e.blob;
+    }
+    return nullptr;
 }
 
 void RelatedReadingLru::put_blob(std::int32_t article_id, std::shared_ptr<const PrecompressedBlob> blob) {
     if (!blob) return;
-    cache_.put(article_id, std::move(blob));
+    auto& sh = shards_[shard_index(article_id)];
+    std::lock_guard lk(sh.writer_mu);
+    auto next = sh.canonical
+        ? std::make_shared<ShardTable>(*sh.canonical)
+        : std::make_shared<ShardTable>();
+    std::size_t pos = Ways - 1;
+    for (std::size_t i = 0; i < Ways; ++i) {
+        if ((*next)[i].article_id == article_id || !(*next)[i].blob) {
+            pos = i;
+            break;
+        }
+    }
+    for (std::size_t i = pos; i > 0; --i) {
+        (*next)[i] = std::move((*next)[i - 1]);
+    }
+    (*next)[0] = Entry{article_id, std::move(blob)};
+    sh.canonical = next;
+    sh.rcu.store(std::move(next));
 }
 
-std::shared_ptr<const std::vector<std::uint8_t>> RelatedReadingLru::get(std::int32_t article_id) {
+std::shared_ptr<const std::vector<std::uint8_t>> RelatedReadingLru::get(std::int32_t article_id) const noexcept {
     auto blob = get_blob(article_id);
     if (!blob) return nullptr;
     return std::shared_ptr<const std::vector<std::uint8_t>>(blob, &blob->raw);
@@ -1668,7 +1689,7 @@ std::shared_ptr<const std::vector<std::uint8_t>> RelatedReadingLru::get(std::int
 
 std::shared_ptr<const std::vector<std::uint8_t>> RelatedReadingLru::try_get_nonblocking(
     std::int32_t article_id,
-    std::shared_ptr<const std::vector<std::uint8_t>>* out_gzip) noexcept {
+    std::shared_ptr<const std::vector<std::uint8_t>>* out_gzip) const noexcept {
     auto blob = try_get_blob_nonblocking(article_id);
     if (!blob) return nullptr;
     if (out_gzip) {
@@ -1691,7 +1712,7 @@ void RelatedReadingLru::put_with_gzip(
     auto blob = std::make_shared<PrecompressedBlob>();
     blob->raw = *frame;
     if (gzip_frame) blob->gzip = *gzip_frame;
-    cache_.put(article_id, std::move(blob));
+    put_blob(article_id, std::move(blob));
 }
 
 std::shared_ptr<const PublishedArticleArtifact> PublicSnapshot::try_resolve_article_artifact_nonblocking(

@@ -68,17 +68,48 @@ void Pool::run() noexcept {
     for (;;) {
         InlineTask task;
         bool got = pop(task);
-        for (unsigned spin = 0; !got && spin < 48; ++spin) {
-            cpu_pause();
-            got = pop(task);
-        }
         if (!got) {
-            const auto observed = generation_.load(std::memory_order_acquire);
-            const bool settled = settled_.load(std::memory_order_acquire);
-            if (!pop(task)) {
-                if (settled) return;
-                generation_.wait(observed, std::memory_order_acquire);
-                continue;
+            // Register as an actively spinning worker so producers can hand off single tasks
+            // without paying a kernel futex/ulock wake on already-parked sibling workers.
+            wait_state_.fetch_add(kSpinOne, std::memory_order_relaxed);
+            for (unsigned spin = 0; spin < 256; ++spin) {
+                cpu_pause();
+                got = pop(task);
+                if (got) break;
+            }
+            if (got) {
+                const auto prev = wait_state_.fetch_sub(kSpinOne, std::memory_order_seq_cst);
+                if (static_cast<std::uint32_t>(prev) == 1 && (prev >> 32) != 0 &&
+                    enqueue_.load(std::memory_order_acquire) != dequeue_.load(std::memory_order_relaxed)) [[unlikely]] {
+                    generation_.fetch_add(1, std::memory_order_acq_rel);
+                    generation_.notify_one();
+                }
+            } else {
+                const auto observed = generation_.load(std::memory_order_acquire);
+                // Atomically transition spinning -> parked with seq_cst before final pop().
+                const auto prev = wait_state_.fetch_add(kParkOne - kSpinOne, std::memory_order_seq_cst);
+                const bool settled = settled_.load(std::memory_order_acquire);
+                if (pop(task)) {
+                    wait_state_.fetch_sub(kParkOne, std::memory_order_relaxed);
+                    if (static_cast<std::uint32_t>(prev) == 1 && (prev >> 32) != 0 &&
+                        enqueue_.load(std::memory_order_acquire) != dequeue_.load(std::memory_order_relaxed)) [[unlikely]] {
+                        generation_.fetch_add(1, std::memory_order_acq_rel);
+                        generation_.notify_one();
+                    }
+                } else {
+                    if (settled) {
+                        wait_state_.fetch_sub(kParkOne, std::memory_order_relaxed);
+                        return;
+                    }
+                    if (generation_.load(std::memory_order_acquire) == observed) {
+                        generation_.wait(observed, std::memory_order_relaxed);
+                    }
+                    // Pop immediately on wakeup before decrementing parked count to keep
+                    // wait_state_ RMW off the wakeup-to-execution critical path.
+                    got = pop(task);
+                    wait_state_.fetch_sub(kParkOne, std::memory_order_relaxed);
+                    if (!got) continue;
+                }
             }
         }
         if (drain_.load(std::memory_order_acquire)) task.run();
@@ -90,6 +121,7 @@ void Pool::start(std::size_t workers) {
     threads_.reserve(workers);
     enqueue_.store(0, std::memory_order_relaxed);
     dequeue_.store(0, std::memory_order_relaxed);
+    wait_state_.store(0, std::memory_order_relaxed);
     for (std::size_t i = 0; i < ring_cap_; ++i) slots_[i].seq.store(i, std::memory_order_relaxed);
     drain_.store(true, std::memory_order_relaxed);
     settled_.store(false, std::memory_order_relaxed);
@@ -109,8 +141,8 @@ void Pool::close(bool drain) noexcept {
         InlineTask discard;
         while (pop(discard)) discard.reset();
     }
-    settled_.store(true, std::memory_order_release);
-    generation_.fetch_add(1, std::memory_order_release);
+    settled_.store(true, std::memory_order_seq_cst);
+    generation_.fetch_add(1, std::memory_order_acq_rel);
     generation_.notify_all();
 }
 

@@ -578,7 +578,7 @@ enum class ServerStat : std::size_t {
 
 class ShardedServerStats {
 public:
-    static constexpr std::size_t kMaxDedicated = 16; // slots 0..14 TCP reactors, slot 15 H3 reactor
+    static constexpr std::size_t kMaxDedicated = 32; // slots 0..30 TCP reactors, slot 31 H3 reactor
     static constexpr std::size_t kSharedStripes = 16;
     static constexpr std::size_t kTotalStripes = kMaxDedicated + kSharedStripes;
 
@@ -651,6 +651,20 @@ private:
     std::array<Stripe, kTotalStripes> stripes_{};
 };
 
+// Tracks whether the current reactor thread has attached StaticDistCache's DirWatcher fd
+// to its EventPoller, enabling zero-syscall static asset cache freshness checks.
+thread_local int tls_attached_dir_watcher_fd = -1;
+
+struct AttachedDirWatcherScope {
+    int prev = -1;
+    explicit AttachedDirWatcherScope(int fd) noexcept : prev(tls_attached_dir_watcher_fd) {
+        tls_attached_dir_watcher_fd = fd;
+    }
+    ~AttachedDirWatcherScope() noexcept { tls_attached_dir_watcher_fd = prev; }
+    AttachedDirWatcherScope(const AttachedDirWatcherScope&) = delete;
+    AttachedDirWatcherScope& operator=(const AttachedDirWatcherScope&) = delete;
+};
+
 } // namespace
 
 struct HttpServer::Impl : std::enable_shared_from_this<Impl> {
@@ -662,7 +676,7 @@ struct HttpServer::Impl : std::enable_shared_from_this<Impl> {
     ShardedGcraLimiter gcra_limiter;
 
     ShardedServerStats server_stats;
-    struct StaticCacheCounters {
+    struct alignas(kCacheLine) StaticCacheCounters {
         std::atomic<std::uint64_t> reads{0};
         std::atomic<std::uint64_t> hashes{0};
         std::atomic<std::uint64_t> gzips{0};
@@ -674,6 +688,8 @@ struct HttpServer::Impl : std::enable_shared_from_this<Impl> {
     };
     const std::shared_ptr<StaticCacheCounters> static_cache_counters = std::make_shared<StaticCacheCounters>();
     std::function<void()> cancel_static_cache;
+    int static_dir_watcher_fd = -1;
+    std::function<void()> sync_static_dir_watcher;
     alignas(kCacheLine) std::atomic<std::uint8_t> live_pressure{0};
     alignas(kCacheLine) std::atomic<std::int64_t> last_pressure_eval_ns{0};
 
@@ -688,7 +704,7 @@ struct HttpServer::Impl : std::enable_shared_from_this<Impl> {
     std::vector<std::function<void()>> wake_reactors;
     std::vector<std::jthread> workers;
 
-    struct BulkSendBudget {
+    struct alignas(kCacheLine) BulkSendBudget {
         std::atomic<std::size_t> outstanding{0};
 
         bool try_charge(std::size_t bytes) noexcept {
@@ -2875,6 +2891,10 @@ HttpServer::HttpServer(Router& router, RequestPipelineConfig pipeline_cfg)
         impl_->cancel_static_cache = [weak_cache = std::weak_ptr<StaticDistCache>(cache)]() {
             if (auto c = weak_cache.lock()) c->cancel_all_inflight();
         };
+        impl_->static_dir_watcher_fd = cache->dir_watcher.native_fd();
+        impl_->sync_static_dir_watcher = [weak_cache = std::weak_ptr<StaticDistCache>(cache)]() noexcept {
+            if (auto c = weak_cache.lock()) c->sync_dirty_watcher();
+        };
         if (auto root_dir = sys::DirFd::try_open_dir(cache->dist_root, false)) {
             auto initial_map = std::make_shared<StaticDistCache::AssetMap>();
             cache->prewarm_dir(*root_dir, "", 0, *initial_map);
@@ -2902,10 +2922,13 @@ HttpServer::HttpServer(Router& router, RequestPipelineConfig pipeline_cfg)
 
             // Strictly wait-free reactor-inline static asset fast path:
             // Serves clean precompressed gzip/raw + ETag/304 straight from WaitFreeStripedRcu with RcuBorrowPin
-            // (0 WorkPool handoffs, 0 locks, 0 openat/fstat/close syscalls, 0 shared_ptr refcount bounces).
-            // Any DirWatcher mutation, uncached file, symlink, sendfile asset, or assets/sfc/* defers to WorkPool.
+            // (0 WorkPool handoffs, 0 locks, 0 syscalls when DirWatcher fd is attached to the reactor's EventPoller,
+            // 0 shared_ptr refcount bounces). Any DirWatcher mutation, uncached file, symlink, sendfile asset, or
+            // assets/sfc/* defers to WorkPool.
             if (req.on_reactor_thread) {
-                if (!cache->dir_watcher.valid() || cache->dir_watcher.has_pending_nonblocking()) {
+                const int watcher_fd = cache->dir_watcher.native_fd();
+                if (watcher_fd < 0 ||
+                    (tls_attached_dir_watcher_fd != watcher_fd && cache->dir_watcher.has_pending_nonblocking())) {
                     return Response::defer_to_work_pool();
                 }
                 const std::uint64_t cur_epoch = cache->dirty_epoch.load(std::memory_order_acquire);
@@ -3133,6 +3156,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
     };
 
     static constexpr std::uint64_t kListenerEventTag = std::numeric_limits<std::uint64_t>::max() - 1ULL;
+    static constexpr std::uint64_t kDirWatchEventTag = std::numeric_limits<std::uint64_t>::max() - 2ULL;
     static constexpr std::size_t kMaxAcceptBatch = 64;
 
     struct alignas(kCacheLine) WorkerCtx {
@@ -3171,7 +3195,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
         extras.reserve(io_threads - 1);
         try {
             for (std::size_t i = 1; i < io_threads; ++i) {
-                extras.push_back(sys::create_nonblocking_listener(host, impl_->local_port, 1024));
+                extras.push_back(sys::create_nonblocking_listener(host, impl_->local_port, 4096));
             }
             (*worker_ctxs)[0]->own_listener_fd = impl_->listener_fd;
             for (std::size_t i = 1; i < io_threads; ++i) {
@@ -3441,11 +3465,11 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     return;
                 }
                 ptr->reset_non_headers_for_reuse();
-                // Only one pooled request retains field storage. Both HTTP
-                // parsers rebuild the index and trim the unused slots before
-                // dispatch. Wipe live bytes even in fields we are dropping.
+                // Retain bounded field storage on up to 8 pooled requests (~8 KiB/reactor cap)
+                // to avoid repeated header string allocations on concurrent worker handoffs,
+                // while wiping all live bytes before reuse.
                 auto& fields = ptr->headers;
-                const auto keep = req_free_pool.empty() && fields.capacity() <= 64
+                const auto keep = req_free_pool.size() < 8 && fields.capacity() <= 64
                     ? std::min<std::size_t>(fields.size(), 16) : 0;
                 for (auto& [name, value] : fields) {
                     sec::secure_zero(name.data(), name.size());
@@ -4764,6 +4788,11 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
             if (wctx.own_listener_fd >= 0) {
                 wctx.poller.add_or_modify(wctx.own_listener_fd, kListenerEventTag, true, false);
             }
+            const int attached_dw_fd = impl_->static_dir_watcher_fd;
+            if (attached_dw_fd >= 0) {
+                wctx.poller.add_or_modify(attached_dw_fd, kDirWatchEventTag, true, false);
+            }
+            AttachedDirWatcherScope dw_scope(attached_dw_fd);
 
             std::int64_t now_ns = monotonic_ns();
             while (!impl_->internal_stop.load(std::memory_order_acquire)) {
@@ -5037,8 +5066,17 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     std::partition(evs.begin(), evs.begin() + nev, [](const auto& ev) { return ev.readable; });
                     http1_burst_limit = TlsBurstsPerTurn;
                 }
+                for (std::size_t ei = 0; ei < nev; ++ei) {
+                    if (evs[ei].user_data == kDirWatchEventTag) [[unlikely]] {
+                        if (impl_->sync_static_dir_watcher) impl_->sync_static_dir_watcher();
+                        break;
+                    }
+                }
                 bool accept_ready = false;
                 for (std::size_t ei = 0; ei < nev; ++ei) {
+                    if (evs[ei].user_data == kDirWatchEventTag) [[unlikely]] {
+                        continue;
+                    }
                     if (evs[ei].user_data == kListenerEventTag && wctx.own_listener_fd >= 0) {
                         accept_ready = true;
                         continue;
@@ -5625,6 +5663,11 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
             due_peers.reserve(64);
 
             h3_ctx->poller.add_or_modify(impl_->udp_fd, 1, true, false);
+            const int h3_attached_dw_fd = impl_->static_dir_watcher_fd;
+            if (h3_attached_dw_fd >= 0) {
+                h3_ctx->poller.add_or_modify(h3_attached_dw_fd, kDirWatchEventTag, true, false);
+            }
+            AttachedDirWatcherScope h3_dw_scope(h3_attached_dw_fd);
             std::array<sys::EventPoller::Event, 8> evs{};
 
             constexpr std::size_t kMaxH3ReqFreePool = 64;
@@ -5646,8 +5689,20 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     ptr.reset();
                     return;
                 }
-                ptr->reset_for_reuse();
-                if (ptr->headers.capacity() > 64) std::vector<HeaderPair>{}.swap(ptr->headers);
+                ptr->reset_non_headers_for_reuse();
+                auto& fields = ptr->headers;
+                const auto keep = h3_req_free_pool.size() < 8 && fields.capacity() <= 64
+                    ? std::min<std::size_t>(fields.size(), 16) : 0;
+                for (auto& [name, value] : fields) {
+                    sec::secure_zero(name.data(), name.size());
+                    sec::secure_zero(value.data(), value.size());
+                    if (name.capacity() > 64) std::string{}.swap(name);
+                    else name.clear();
+                    if (value.capacity() > 128) std::string{}.swap(value);
+                    else value.clear();
+                }
+                if (fields.capacity() > 64) std::vector<HeaderPair>{}.swap(fields);
+                else fields.resize(keep);
                 h3_req_free_pool.push_back(std::move(ptr));
             };
 
@@ -6199,9 +6254,18 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     poll_wait_ns = std::clamp<std::int64_t>(tx_retry_until - monotonic_ns(), 0, poll_wait_ns);
                 }
                 // Idle timers and worker wakes need no speculative receive syscall.
-                // The poller consumes wake notifications internally. The UDP
-                // socket is its only registered IO source. A write wake also checks for input.
-                udp_ready = h3_ctx->poller.wait_ns(evs, poll_wait_ns) != 0 || buffered_rx;
+                // The poller consumes wake notifications internally; DirWatcher events
+                // refresh dirty_epoch immediately without triggering a spurious UDP read.
+                const std::size_t h3_nev = h3_ctx->poller.wait_ns(evs, poll_wait_ns);
+                bool saw_udp_event = false;
+                for (std::size_t ei = 0; ei < h3_nev; ++ei) {
+                    if (evs[ei].user_data == kDirWatchEventTag) [[unlikely]] {
+                        if (impl_->sync_static_dir_watcher) impl_->sync_static_dir_watcher();
+                    } else {
+                        saw_udp_event = true;
+                    }
+                }
+                udp_ready = saw_udp_event || buffered_rx;
             }
 
             // Graceful HTTP/3 shutdown: send GOAWAY + CONNECTION_CLOSE(H3_NO_ERROR) and best-effort flush

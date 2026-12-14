@@ -108,6 +108,12 @@ void set_cloexec_nonblock(int fd, bool nonblock) {
     }
 }
 
+// Fast path for brand-new sockets (e.g. from accept() on macOS): avoids F_GETFD/F_GETFL round-trips.
+void set_new_socket_cloexec_nonblock(int fd) noexcept {
+    ::fcntl(fd, F_SETFD, FD_CLOEXEC);
+    ::fcntl(fd, F_SETFL, O_NONBLOCK);
+}
+
 void configure_socket_common(int fd) noexcept {
 #if defined(SO_NOSIGPIPE)
     int one = 1;
@@ -1357,16 +1363,29 @@ void EventPoller::add_or_modify(int fd, std::uint64_t user_data, bool want_read,
     struct kevent changes[2]{};
     int cnt = 0;
     const bool prev_reg = tr && tr->registered;
+    const std::uint8_t prev_added = prev_reg ? tr->added_mask : 0u;
+    const std::uint8_t prev_mask = prev_reg ? tr->mask : 0u;
     const bool same_udata = prev_reg && tr->user_data == user_data;
-    if (!same_udata || ((tr->mask & 1u) != 0) != want_read) {
+    const bool has_r = (prev_added & 1u) != 0;
+    const bool has_w = (prev_added & 2u) != 0;
+    const bool emit_r = want_read
+        ? (!has_r || !same_udata || (prev_mask & 1u) == 0)
+        : (has_r && (!same_udata || (prev_mask & 1u) != 0));
+    const bool emit_w = want_write
+        ? (!has_w || !same_udata || (prev_mask & 2u) == 0)
+        : (has_w && (!same_udata || (prev_mask & 2u) != 0));
+    std::uint8_t new_added = prev_added;
+    if (emit_r) {
         EV_SET(&changes[cnt++], fd, EVFILT_READ,
                want_read ? (EV_ADD | EV_ENABLE) : (EV_ADD | EV_DISABLE),
                0, 0, reinterpret_cast<void*>(user_data));
+        new_added |= 1u;
     }
-    if (!same_udata || ((tr->mask & 2u) != 0) != want_write) {
+    if (emit_w) {
         EV_SET(&changes[cnt++], fd, EVFILT_WRITE,
                want_write ? (EV_ADD | EV_ENABLE) : (EV_ADD | EV_DISABLE),
                0, 0, reinterpret_cast<void*>(user_data));
+        new_added |= 2u;
     }
     if (cnt > 0) {
         ::kevent(poll_fd_, changes, cnt, nullptr, 0, nullptr);
@@ -1389,6 +1408,9 @@ void EventPoller::add_or_modify(int fd, std::uint64_t user_data, bool want_read,
         tr->user_data = user_data;
         tr->desired_user_data = user_data;
         tr->mask = new_mask;
+#if defined(__APPLE__)
+        tr->added_mask = new_added;
+#endif
         tr->desired_mask = new_mask;
         tr->registered = true;
         tr->dirty = false;
@@ -1398,8 +1420,10 @@ void EventPoller::add_or_modify(int fd, std::uint64_t user_data, bool want_read,
 void EventPoller::remove(int fd) noexcept {
     if (fd < 0) return;
     bool was_registered = true;
+    std::uint8_t prev_added = 3u;
     if (TrackedFd* tr = tracked_slot(fd, false)) {
         was_registered = tr->registered;
+        prev_added = tr->added_mask;
         *tr = TrackedFd{};
     } else if (static_cast<std::size_t>(fd) < (kTrackedMaxPages << kTrackedPageBits)) {
         was_registered = false;
@@ -1407,10 +1431,18 @@ void EventPoller::remove(int fd) noexcept {
     if (!was_registered) return;
 #if defined(__APPLE__)
     struct kevent changes[2]{};
-    EV_SET(&changes[0], fd, EVFILT_READ, EV_DELETE, 0, 0, nullptr);
-    EV_SET(&changes[1], fd, EVFILT_WRITE, EV_DELETE, 0, 0, nullptr);
-    ::kevent(poll_fd_, changes, 2, nullptr, 0, nullptr);
+    int cnt = 0;
+    if (prev_added & 1u) {
+        EV_SET(&changes[cnt++], fd, EVFILT_READ, EV_DELETE, 0, 0, nullptr);
+    }
+    if (prev_added & 2u) {
+        EV_SET(&changes[cnt++], fd, EVFILT_WRITE, EV_DELETE, 0, 0, nullptr);
+    }
+    if (cnt > 0) {
+        ::kevent(poll_fd_, changes, cnt, nullptr, 0, nullptr);
+    }
 #elif defined(__linux__)
+    (void)prev_added;
     ::epoll_ctl(poll_fd_, EPOLL_CTL_DEL, fd, nullptr);
 #endif
 }
@@ -1425,10 +1457,19 @@ void EventPoller::queue_modify(int fd, std::uint64_t user_data, bool want_read, 
         return;
     }
     const bool prev_reg = tr && tr->registered;
+    const std::uint8_t prev_added = prev_reg ? tr->added_mask : 0u;
+    const std::uint8_t prev_mask = prev_reg ? tr->mask : 0u;
     const bool same_udata = prev_reg && tr->user_data == user_data;
-    const bool emit_r = !same_udata || (((tr->mask & 1u) != 0) != want_read);
-    const bool emit_w = !same_udata || (((tr->mask & 2u) != 0) != want_write);
+    const bool has_r = (prev_added & 1u) != 0;
+    const bool has_w = (prev_added & 2u) != 0;
+    const bool emit_r = want_read
+        ? (!has_r || !same_udata || (prev_mask & 1u) == 0)
+        : (has_r && (!same_udata || (prev_mask & 1u) != 0));
+    const bool emit_w = want_write
+        ? (!has_w || !same_udata || (prev_mask & 2u) == 0)
+        : (has_w && (!same_udata || (prev_mask & 2u) != 0));
     const std::size_t add_cnt = static_cast<std::size_t>(emit_r) + static_cast<std::size_t>(emit_w);
+    std::uint8_t new_added = prev_added;
     if (add_cnt > 0) {
         const std::size_t off = pending_changes_.size();
         pending_changes_.resize(off + add_cnt * sizeof(struct kevent));
@@ -1438,16 +1479,20 @@ void EventPoller::queue_modify(int fd, std::uint64_t user_data, bool want_read, 
             EV_SET(&ch[idx++], fd, EVFILT_READ,
                    want_read ? (EV_ADD | EV_ENABLE) : (EV_ADD | EV_DISABLE),
                    0, 0, reinterpret_cast<void*>(user_data));
+            new_added |= 1u;
         }
         if (emit_w) {
             EV_SET(&ch[idx++], fd, EVFILT_WRITE,
                    want_write ? (EV_ADD | EV_ENABLE) : (EV_ADD | EV_DISABLE),
                    0, 0, reinterpret_cast<void*>(user_data));
+            new_added |= 2u;
         }
     }
     if (tr) {
         tr->user_data = user_data;
         tr->mask = new_mask;
+        tr->added_mask = new_added;
+        if (add_cnt > 0) tr->pending_epoch = pending_epoch_;
         tr->registered = true;
     }
 #elif defined(__linux__)
@@ -1475,8 +1520,12 @@ void EventPoller::queue_modify(int fd, std::uint64_t user_data, bool want_read, 
 void EventPoller::queue_remove(int fd) noexcept {
     if (fd < 0) return;
 #if defined(__APPLE__)
-    // Strip any stale queued changelist entries for this fd without forcing a flush of other fds.
-    if (!pending_changes_.empty()) {
+    // Strip any stale queued changelist entries for this fd only if it was queued in this turn.
+    bool had_pending = true;
+    if (TrackedFd* tr = tracked_slot(fd, false)) {
+        had_pending = (tr->pending_epoch == pending_epoch_);
+    }
+    if (had_pending && !pending_changes_.empty()) {
         auto* ch = reinterpret_cast<struct kevent*>(pending_changes_.data());
         const std::size_t cnt = pending_changes_.size() / sizeof(struct kevent);
         std::size_t keep = 0;
@@ -1497,10 +1546,12 @@ void EventPoller::queue_remove(int fd) noexcept {
 void EventPoller::forget_closed_fd(int fd) noexcept {
     if (fd < 0) return;
 #if defined(__APPLE__)
+    bool had_pending = true;
     if (TrackedFd* tr = tracked_slot(fd, false)) {
+        had_pending = (tr->pending_epoch == pending_epoch_);
         *tr = TrackedFd{};
     }
-    if (!pending_changes_.empty()) {
+    if (had_pending && !pending_changes_.empty()) {
         auto* ch = reinterpret_cast<struct kevent*>(pending_changes_.data());
         const std::size_t cnt = pending_changes_.size() / sizeof(struct kevent);
         std::size_t keep = 0;
@@ -1564,7 +1615,10 @@ std::size_t EventPoller::wait_ns(std::span<Event> out_events, std::int64_t timeo
     const int ch_cnt = static_cast<int>(pending_changes_.size() / sizeof(struct kevent));
     int n = ::kevent(poll_fd_, ch_ptr, ch_cnt, kevs, static_cast<int>(out_events.size()), tsp);
     if (mode_ == WakeMode::RecheckQueues) cancel_wait();
-    pending_changes_.clear();
+    if (!pending_changes_.empty()) {
+        pending_changes_.clear();
+        ++pending_epoch_;
+    }
     if (n <= 0) return 0;
     std::size_t count = 0;
     for (int i = 0; i < n; ++i) {
@@ -1685,6 +1739,11 @@ int create_nonblocking_listener(std::string_view bind_host, std::uint16_t port, 
 #if defined(SO_REUSEPORT)
         ::setsockopt(fd, SOL_SOCKET, SO_REUSEPORT, &one, sizeof(one));
 #endif
+#if defined(__APPLE__)
+        // Inherited onto every accepted TCP socket on macOS/XNU, saving 2 setsockopt syscalls per accept().
+        ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+        ::setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+#endif
         if (rp->ai_family == AF_INET6) {
             int v6only = (h == "::" || h == "[::]") ? 0 : 1;
             ::setsockopt(fd, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, sizeof(v6only));
@@ -1722,12 +1781,18 @@ std::optional<AcceptedClient> accept_nonblocking(int listener_fd) {
     int cfd = ::accept4(listener_fd, reinterpret_cast<struct sockaddr*>(&ss), &slen,
                         SOCK_NONBLOCK | SOCK_CLOEXEC);
     if (cfd < 0) return std::nullopt;
+    configure_socket_common(cfd);
+#elif defined(__APPLE__)
+    int cfd = ::accept(listener_fd, reinterpret_cast<struct sockaddr*>(&ss), &slen);
+    if (cfd < 0) return std::nullopt;
+    set_new_socket_cloexec_nonblock(cfd);
+    // TCP_NODELAY and SO_NOSIGPIPE are inherited from the listening socket created by create_nonblocking_listener().
 #else
     int cfd = ::accept(listener_fd, reinterpret_cast<struct sockaddr*>(&ss), &slen);
     if (cfd < 0) return std::nullopt;
     set_cloexec_nonblock(cfd, true);
-#endif
     configure_socket_common(cfd);
+#endif
 
     AcceptedClient client{};
     client.fd = cfd;
