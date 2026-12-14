@@ -17,9 +17,9 @@ When piecewise functions govern peripheral linework across the normalized vertic
 
 ### Reading Column Purity
 
-On desktop viewports wider than \`1100px\`, a two-dimensional composite CSS mask excises the central \`760px\` reading column along with \`160px\` horizontal feather bands and vertical header clearance, guaranteeing zero stroke intersections behind body prose.
+On desktop viewports wider than \`960px\`, a two-dimensional composite CSS mask excises the central \`760px\` reading column along with adaptive horizontal feather bands and vertical header clearance, guaranteeing zero stroke intersections behind body prose.
 
-On mobile and narrow viewports (\`<= 1100px\`), the same baked binary vector pack crops to a per-article \`mobileViewBox\` within a \`320px\` non-fixed hero band that naturally scrolls away as reading begins, preventing dynamic viewport-bar jitter and preserving \`position: sticky\` navigation.
+On mobile and narrow viewports (\`<= 960px\`), the same baked binary vector pack crops to a per-article \`mobileViewBox\` within a right-anchored \`<= 420px × 320px\` non-fixed hero band that matches desktop stroke density, naturally scrolls away as reading begins, prevents dynamic viewport-bar jitter, and preserves \`position: sticky\` navigation.
 
 ### Verification Notes
 
@@ -40,7 +40,7 @@ export const BACKDROP_SAMPLE_ARTICLES: readonly BackdropSampleArticle[] = [
       schema_version: 1,
       tone: 'neutral',
       intensity: 0.95,
-      mobileViewBox: [1010, 140, 560, 420],
+      mobileViewBox: [1050, 150, 520, 420],
       tolerance: 0.55,
       groups: [
         {
@@ -98,7 +98,7 @@ export const BACKDROP_SAMPLE_ARTICLES: readonly BackdropSampleArticle[] = [
       schema_version: 1,
       tone: 'neutral',
       intensity: 0.92,
-      mobileViewBox: [1010, 110, 560, 420],
+      mobileViewBox: [1050, 125, 520, 420],
       tolerance: 0.5,
       groups: [
         {
@@ -154,7 +154,7 @@ export const BACKDROP_SAMPLE_ARTICLES: readonly BackdropSampleArticle[] = [
       schema_version: 1,
       tone: 'academic-blue',
       intensity: 1.0,
-      mobileViewBox: [990, 150, 580, 430],
+      mobileViewBox: [1040, 180, 540, 430],
       tolerance: 0.55,
       groups: [
         {

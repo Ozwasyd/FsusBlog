@@ -266,6 +266,7 @@ test('3 distinct published sample articles satisfy optical guardrails, SSR/SPA p
         position: cs.position,
         pointerEvents: cs.pointerEvents,
         opacity: Number.parseFloat(cs.opacity),
+        width: el.getBoundingClientRect().width,
         height: cs.height,
         overflow: cs.overflow,
         maskImage: cs.maskImage || cs.webkitMaskImage,
@@ -289,6 +290,7 @@ test('3 distinct published sample articles satisfy optical guardrails, SSR/SPA p
 
     if (isMobile) {
       expect(metrics.position).toBe('absolute')
+      expect(metrics.width).toBeLessThanOrEqual(420.5)
       expect(metrics.height).toBe('320px')
       expect(metrics.overflow).toBe('hidden')
       expect(metrics.viewBox).toBe(sample.mobileViewBox)
