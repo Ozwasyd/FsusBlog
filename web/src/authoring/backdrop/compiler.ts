@@ -469,6 +469,54 @@ function splitSculptChainAtCorners(chain: readonly SculptVertex[]): Vec2[][] {
   return spans
 }
 
+function simplifySpanRDP(pts: readonly Vec2[], epsilon: number): Vec2[] {
+  const n = pts.length
+  if (n <= 2 || epsilon <= 0) return pts as Vec2[]
+  const epsSq = epsilon * epsilon
+  const keep = new Uint8Array(n)
+  keep[0] = 1
+  keep[n - 1] = 1
+  const stack: number[] = [0, n - 1]
+
+  while (stack.length >= 2) {
+    const end = stack.pop()!
+    const start = stack.pop()!
+    if (end - start <= 1) continue
+    const ax = pts[start].x
+    const ay = pts[start].y
+    const abx = pts[end].x - ax
+    const aby = pts[end].y - ay
+    const abLenSq = abx * abx + aby * aby
+    let maxDistSq = 0
+    let splitIdx = -1
+    for (let i = start + 1; i < end; i++) {
+      const pax = pts[i].x - ax
+      const pay = pts[i].y - ay
+      let distSq: number
+      if (abLenSq <= 1e-9) {
+        distSq = pax * pax + pay * pay
+      } else {
+        const cross = pax * aby - pay * abx
+        distSq = (cross * cross) / abLenSq
+      }
+      if (distSq > maxDistSq) {
+        maxDistSq = distSq
+        splitIdx = i
+      }
+    }
+    if (splitIdx !== -1 && maxDistSq > epsSq) {
+      keep[splitIdx] = 1
+      stack.push(start, splitIdx, splitIdx, end)
+    }
+  }
+
+  const out: Vec2[] = []
+  for (let i = 0; i < n; i++) {
+    if (keep[i]) out.push(pts[i])
+  }
+  return out
+}
+
 function compileSculptBackdrop(
   source: BackdropSource,
   startedAt: number,
@@ -494,33 +542,51 @@ function compileSculptBackdrop(
     })
   }
 
+  // Pre-split chains at C^0 corners once so retries never redo topology work
+  const preSplitBeams = beams.map(beam => ({
+    opacityWeight: Math.round(clamp(beam.opacityWeight, 0.05, 1) * 255),
+    chains: beam.chains
+      .filter(chain => chain.length >= 2)
+      .map(chain => ({
+        startX: chain[0].x,
+        startY: chain[0].y,
+        spans: splitSculptChainAtCorners(chain),
+      })),
+  }))
+
   const baseTol = clamp(source.tolerance, 0.25, 4)
-  const tolerancePassList = [
-    baseTol,
-    Math.max(baseTol * 1.7, 1.2),
-    2.1,
-    3.4,
-    5.0,
-  ].filter((val, idx, arr) => idx === 0 || val > arr[idx - 1] + 0.05)
+  // Scale starting tolerance smoothly for high beam density to stay inside the 420-cubic budget on pass 1
+  const beamDensityScale = beams.length > 24 ? 1.55 : beams.length > 16 ? 1.15 : 1.0
+  const startTol = Math.min(4.0, baseTol * beamDensityScale)
+  const tolerancePasses: Array<{ tol: number; rdp: number }> = [
+    { tol: startTol, rdp: 0 },
+    { tol: Math.max(startTol * 1.75, 1.35), rdp: 0.45 },
+    { tol: 2.4, rdp: 0.9 },
+    { tol: 4.0, rdp: 1.5 },
+    { tol: 6.5, rdp: 2.3 },
+    { tol: 10.5, rdp: 3.4 },
+  ]
 
   let lastBudgetError: BackdropCompileError | null = null
 
-  for (const tol of tolerancePassList) {
+  for (let pi = 0; pi < tolerancePasses.length; pi++) {
+    const { tol, rdp } = tolerancePasses[pi]
     checkDeadline()
     const paths: BackdropPackPathInput[] = []
     let totalSubpaths = 0
     let totalCubics = 0
     let overBudget = false
 
-    for (const beam of beams) {
+    for (let bi = 0; bi < preSplitBeams.length; bi++) {
+      const beam = preSplitBeams[bi]
       const subpaths: BackdropSubpath[] = []
-      for (const chain of beam.chains) {
-        if (chain.length < 2) continue
-        const spans = splitSculptChainAtCorners(chain)
+      for (let ci = 0; ci < beam.chains.length; ci++) {
+        const chain = beam.chains[ci]
         const cubics: BackdropCubic[] = []
-        for (const span of spans) {
+        for (let si = 0; si < chain.spans.length; si++) {
+          const span = rdp > 0 ? simplifySpanRDP(chain.spans[si], rdp) : chain.spans[si]
           const fitted = fitSmoothChain(span, tol, checkDeadline)
-          for (const c of fitted) cubics.push(c)
+          for (let k = 0; k < fitted.length; k++) cubics.push(fitted[k])
         }
         if (cubics.length === 0) continue
         if (cubics.length > MAX_CUBICS_PER_SUBPATH) {
@@ -541,12 +607,11 @@ function compileSculptBackdrop(
           }
           break
         }
-        subpaths.push({ startX: chain[0].x, startY: chain[0].y, cubics })
+        subpaths.push({ startX: chain.startX, startY: chain.startY, cubics })
       }
       if (overBudget) break
       if (subpaths.length > 0) {
-        const opacityWeight = Math.round(clamp(beam.opacityWeight, 0.05, 1) * 255)
-        paths.push({ opacityWeight, subpaths })
+        paths.push({ opacityWeight: beam.opacityWeight, subpaths })
       }
     }
 

@@ -15,11 +15,15 @@ import { siteTitle } from '../siteBrand'
 import { t } from '../siteLocale'
 import { buildGuideSpine } from './backdrop/compiler'
 import {
+  applySculptOpToBeams,
   buildFoldOpFromDrag,
   buildSliceOpFromDrag,
+  cloneSculptBeams,
   evaluateSculptBeams,
   sculptBeamsToSvgPaths,
   simplifyStrokePoints,
+  suggestSculptMobileViewBox,
+  type SculptBeam,
   type SculptPreviewPath,
 } from './backdrop/sculpt'
 import {
@@ -82,6 +86,8 @@ const dialogEl = ref<HTMLDialogElement>()
 const desktopHostEl = ref<HTMLElement>()
 const overlaySvgEl = ref<SVGSVGElement>()
 const sculptOverlaySvgEl = ref<SVGSVGElement>()
+const reticleEl = ref<SVGCircleElement>()
+const reticleMirrorEl = ref<SVGCircleElement>()
 const sculptToolbarEl = ref<HTMLElement>()
 const cropSvgEl = ref<SVGSVGElement>()
 const rulerTrackEl = ref<HTMLElement>()
@@ -100,8 +106,7 @@ const brushStrength = ref(0.8)
 const pinchDirection = ref<'in' | 'out'>('in')
 const rippleAmplitude = ref(24)
 const rippleWavelength = ref(110)
-const sculptHoverPt = ref<SculptPoint | null>(null)
-const sculptGesture = ref<{
+const sculptGesture = shallowRef<{
   tool: SculptTool
   rawPoints: SculptPoint[]
   altKey: boolean
@@ -111,6 +116,12 @@ const sculptLivePaths = shallowRef<readonly SculptPreviewPath[] | null>(null)
 const sculptUndoStack = ref<SculptOp[][]>([])
 const sculptRedoStack = ref<SculptOp[][]>([])
 const toolbarStatusMsg = ref('')
+
+// Non-reactive hot-path scratch state (avoids Vue VDOM re-renders during 120Hz hover/drag)
+let sculptHoverCoord: SculptPoint | null = null
+let sculptDragBaseBeams: SculptBeam[] | null = null
+let sculptRafId = 0
+let sculptLiveDirty = false
 
 const loading = ref(false)
 const saving = ref(false)
@@ -218,12 +229,21 @@ const sculptIsLineTool = computed(() => activeTool.value === 'fold' || activeToo
 const sculptStrokeCount = computed(() => sculptConfig.value.ops.length)
 
 const sculptActiveLinePreview = computed(() => {
-  const g = sculptGesture.value
-  if (!g || (g.tool !== 'fold' && g.tool !== 'slice') || g.rawPoints.length < 2) return null
-  const a = g.rawPoints[0]
-  const b = g.rawPoints[g.rawPoints.length - 1]
-  if (Math.hypot(b.x - a.x, b.y - a.y) < 6) return null
-  return { x1: a.x, y1: a.y, x2: b.x, y2: b.y, mirror: sculptConfig.value.mirrorDefault }
+  const op = sculptDraftOp.value
+  if (!op || (op.kind !== 'fold' && op.kind !== 'slice')) return null
+  const mx = (op.x1 + op.x2) * 0.5
+  const my = (op.y1 + op.y2) * 0.5
+  return {
+    x1: op.x1,
+    y1: op.y1,
+    x2: op.x2,
+    y2: op.y2,
+    mx,
+    my,
+    ax: mx + op.shiftX * 0.7,
+    ay: my + op.shiftY * 0.7 + (op.kind === 'slice' ? op.gap : 26),
+    mirror: op.mirror,
+  }
 })
 
 const deviceOptions = computed<FsusSegmentOption[]>(() => [
@@ -459,7 +479,9 @@ async function loadInitialBackdrop() {
   sculptLivePaths.value = null
   sculptUndoStack.value = []
   sculptRedoStack.value = []
-  sculptHoverPt.value = null
+  sculptHoverCoord = null
+  sculptDragBaseBeams = null
+  syncSculptReticleDom()
 
   if (props.articleId <= 0 || !props.credential) {
     enabled.value = false
@@ -703,53 +725,123 @@ function buildDraftOpFromGesture(
   }
 }
 
-function refreshSculptLivePreview() {
+function effectiveReticleRadius(): number {
+  return activeTool.value === 'void'
+    ? clamp(Math.round(brushRadius.value * 0.65), 24, 220)
+    : brushRadius.value
+}
+
+/** Updates SVG reticle directly without Vue template re-render (zero VDOM work at 120Hz). */
+function syncSculptReticleDom() {
+  const ring = reticleEl.value
+  const mirrorRing = reticleMirrorEl.value
+  if (!ring || !mirrorRing) return
+  const pt = sculptHoverCoord
+  if (!pt || sculptIsLineTool.value || !enabled.value || editorMode.value !== 'sculpt') {
+    ring.style.display = 'none'
+    mirrorRing.style.display = 'none'
+    return
+  }
+  const r = String(effectiveReticleRadius())
+  const cx = pt.x.toFixed(1)
+  const cy = pt.y.toFixed(1)
+  ring.style.display = ''
+  ring.setAttribute('cx', cx)
+  ring.setAttribute('cy', cy)
+  ring.setAttribute('r', r)
+  if (sculptConfig.value.mirrorDefault) {
+    mirrorRing.style.display = ''
+    mirrorRing.setAttribute('cx', (BACKDROP_LOGICAL_WIDTH - pt.x).toFixed(1))
+    mirrorRing.setAttribute('cy', cy)
+    mirrorRing.setAttribute('r', r)
+  } else {
+    mirrorRing.style.display = 'none'
+  }
+}
+
+function flushSculptRafFrame() {
+  sculptRafId = 0
+  syncSculptReticleDom()
+  if (!sculptLiveDirty) return
+  sculptLiveDirty = false
   const g = sculptGesture.value
   if (!g) return
   const draft = buildDraftOpFromGesture(g.tool, g.rawPoints, g.altKey)
   sculptDraftOp.value = draft
-  const beams = evaluateSculptBeams(ensureSculpt(), draft)
+  const base = sculptDragBaseBeams ?? evaluateSculptBeams(ensureSculpt())
+  const beams = draft ? applySculptOpToBeams(cloneSculptBeams(base), draft) : base
   sculptLivePaths.value = sculptBeamsToSvgPaths(beams)
+}
+
+function scheduleSculptFrame(dirtyLive: boolean) {
+  if (dirtyLive) sculptLiveDirty = true
+  if (sculptRafId !== 0) return
+  if (typeof requestAnimationFrame === 'function') {
+    sculptRafId = requestAnimationFrame(flushSculptRafFrame)
+  } else {
+    flushSculptRafFrame()
+  }
+}
+
+function autoFrameMobileViewBox() {
+  if (!enabled.value || editorMode.value !== 'sculpt') return
+  source.value.mobileViewBox = suggestSculptMobileViewBox(ensureSculpt())
+  markDirtyAndCompile(true)
 }
 
 function onSculptPointerDown(e: PointerEvent) {
   if (!enabled.value || editorMode.value !== 'sculpt' || e.button !== 0) return
   const pt = svgPointFromEvent(sculptOverlaySvgEl.value, e)
   if (!pt) return
-  sculptHoverPt.value = pt
+  sculptHoverCoord = pt
+  sculptDragBaseBeams = evaluateSculptBeams(ensureSculpt())
   sculptGesture.value = {
     tool: activeTool.value,
     rawPoints: [pt],
     altKey: e.altKey,
   }
   sculptOverlaySvgEl.value?.setPointerCapture(e.pointerId)
-  refreshSculptLivePreview()
+  sculptLiveDirty = true
+  flushSculptRafFrame()
 }
 
 function onSculptPointerMove(e: PointerEvent) {
   const pt = svgPointFromEvent(sculptOverlaySvgEl.value, e)
   if (!pt) return
-  sculptHoverPt.value = pt
+  sculptHoverCoord = pt
   const g = sculptGesture.value
-  if (!g) return
+  if (!g) {
+    scheduleSculptFrame(false)
+    return
+  }
   if (g.tool === 'fold' || g.tool === 'slice') {
     g.rawPoints = [g.rawPoints[0], pt]
-    refreshSculptLivePreview()
+    scheduleSculptFrame(true)
     return
   }
   const last = g.rawPoints[g.rawPoints.length - 1]
-  if (Math.hypot(pt.x - last.x, pt.y - last.y) >= 8) {
-    g.rawPoints = [...g.rawPoints, pt]
-    refreshSculptLivePreview()
+  const dx = pt.x - last.x
+  const dy = pt.y - last.y
+  if (dx * dx + dy * dy >= 64) {
+    g.rawPoints.push(pt)
+    scheduleSculptFrame(true)
+  } else {
+    scheduleSculptFrame(false)
   }
 }
 
 function onSculptPointerUp() {
+  if (sculptRafId !== 0 && typeof cancelAnimationFrame === 'function') {
+    cancelAnimationFrame(sculptRafId)
+    sculptRafId = 0
+  }
+  sculptLiveDirty = false
   const g = sculptGesture.value
   if (!g) return
   const finalized = buildDraftOpFromGesture(g.tool, g.rawPoints, g.altKey)
   sculptGesture.value = null
   sculptDraftOp.value = null
+  sculptDragBaseBeams = null
   if (finalized) {
     const sc = ensureSculpt()
     if (sc.ops.length < BACKDROP_MAX_SCULPT_OPS) {
@@ -763,7 +855,10 @@ function onSculptPointerUp() {
 }
 
 function onSculptPointerLeave() {
-  if (!sculptGesture.value) sculptHoverPt.value = null
+  if (!sculptGesture.value) {
+    sculptHoverCoord = null
+    syncSculptReticleDom()
+  }
 }
 
 function onSculptWheel(e: WheelEvent) {
@@ -771,6 +866,7 @@ function onSculptWheel(e: WheelEvent) {
   e.preventDefault()
   const delta = e.deltaY > 0 ? -12 : 12
   brushRadius.value = clamp(brushRadius.value + delta, 35, 320)
+  syncSculptReticleDom()
 }
 
 function onDialogKeydown(e: KeyboardEvent) {
@@ -1378,7 +1474,16 @@ watch(desktopHostEl, (el, prev) => {
   }
 })
 
+watch([activeTool, brushRadius, () => sculptConfig.value.mirrorDefault], () => {
+  syncSculptReticleDom()
+})
+
 onBeforeUnmount(() => {
+  if (sculptRafId !== 0 && typeof cancelAnimationFrame === 'function') {
+    cancelAnimationFrame(sculptRafId)
+    sculptRafId = 0
+  }
+  sculptDragBaseBeams = null
   cleanupToolbarFallback?.()
   cleanupToolbarFallback = null
   loadAbort.abort()
@@ -1766,25 +1871,26 @@ onBeforeUnmount(() => {
                   <line x1="420" y1="93" x2="420" y2="1000" class="darkroom-guide-col" />
                   <line x1="1180" y1="93" x2="1180" y2="1000" class="darkroom-guide-col" />
 
-                  <!-- Brush reticle + mirrored ghost ring -->
-                  <template v-if="sculptHoverPt && !sculptIsLineTool">
-                    <circle
-                      :cx="sculptHoverPt.x"
-                      :cy="sculptHoverPt.y"
-                      :r="activeTool === 'void' ? Math.max(24, Math.min(220, Math.round(brushRadius * 0.65))) : brushRadius"
-                      class="darkroom-sculpt-reticle"
-                      :class="{ 'is-void': activeTool === 'void' }"
-                    />
-                    <circle
-                      v-if="sculptConfig.mirrorDefault"
-                      :cx="BACKDROP_LOGICAL_WIDTH - sculptHoverPt.x"
-                      :cy="sculptHoverPt.y"
-                      :r="activeTool === 'void' ? Math.max(24, Math.min(220, Math.round(brushRadius * 0.65))) : brushRadius"
-                      class="darkroom-sculpt-reticle darkroom-sculpt-reticle--mirror"
-                    />
-                  </template>
+                  <!-- Brush reticle + mirrored ghost ring (updated directly in rAF, zero VDOM re-renders) -->
+                  <circle
+                    ref="reticleEl"
+                    cx="0"
+                    cy="0"
+                    r="135"
+                    style="display: none"
+                    class="darkroom-sculpt-reticle"
+                    :class="{ 'is-void': activeTool === 'void' }"
+                  />
+                  <circle
+                    ref="reticleMirrorEl"
+                    cx="0"
+                    cy="0"
+                    r="135"
+                    style="display: none"
+                    class="darkroom-sculpt-reticle darkroom-sculpt-reticle--mirror"
+                  />
 
-                  <!-- Active fold/slice cut guide line + mirrored twin -->
+                  <!-- Active fold/slice cut guide line + displacement direction vector + mirrored twin -->
                   <template v-if="sculptActiveLinePreview">
                     <line
                       :x1="sculptActiveLinePreview.x1"
@@ -1794,16 +1900,33 @@ onBeforeUnmount(() => {
                       class="darkroom-sculpt-cutline"
                       :class="{ 'is-slice': activeTool === 'slice' }"
                     />
+                    <line
+                      :x1="sculptActiveLinePreview.mx"
+                      :y1="sculptActiveLinePreview.my"
+                      :x2="sculptActiveLinePreview.ax"
+                      :y2="sculptActiveLinePreview.ay"
+                      class="darkroom-sculpt-shiftvec"
+                      :class="{ 'is-slice': activeTool === 'slice' }"
+                    />
                     <circle :cx="sculptActiveLinePreview.x1" :cy="sculptActiveLinePreview.y1" r="5" class="darkroom-sculpt-cutdot" />
                     <circle :cx="sculptActiveLinePreview.x2" :cy="sculptActiveLinePreview.y2" r="5" class="darkroom-sculpt-cutdot" />
-                    <line
-                      v-if="sculptActiveLinePreview.mirror"
-                      :x1="BACKDROP_LOGICAL_WIDTH - sculptActiveLinePreview.x1"
-                      :y1="sculptActiveLinePreview.y1"
-                      :x2="BACKDROP_LOGICAL_WIDTH - sculptActiveLinePreview.x2"
-                      :y2="sculptActiveLinePreview.y2"
-                      class="darkroom-sculpt-cutline darkroom-sculpt-cutline--mirror"
-                    />
+                    <circle :cx="sculptActiveLinePreview.ax" :cy="sculptActiveLinePreview.ay" r="4" class="darkroom-sculpt-cutdot" />
+                    <template v-if="sculptActiveLinePreview.mirror">
+                      <line
+                        :x1="BACKDROP_LOGICAL_WIDTH - sculptActiveLinePreview.x1"
+                        :y1="sculptActiveLinePreview.y1"
+                        :x2="BACKDROP_LOGICAL_WIDTH - sculptActiveLinePreview.x2"
+                        :y2="sculptActiveLinePreview.y2"
+                        class="darkroom-sculpt-cutline darkroom-sculpt-cutline--mirror"
+                      />
+                      <line
+                        :x1="BACKDROP_LOGICAL_WIDTH - sculptActiveLinePreview.mx"
+                        :y1="sculptActiveLinePreview.my"
+                        :x2="BACKDROP_LOGICAL_WIDTH - sculptActiveLinePreview.ax"
+                        :y2="sculptActiveLinePreview.ay"
+                        class="darkroom-sculpt-shiftvec darkroom-sculpt-cutline--mirror"
+                      />
+                    </template>
                   </template>
                 </svg>
 
@@ -1879,9 +2002,21 @@ onBeforeUnmount(() => {
             <div v-if="enabled" class="darkroom-cropper-card">
               <div class="darkroom-cropper-head">
                 <h3>{{ t('author.articleBackdrop.mobileCropTitle') }}</h3>
-                <span class="darkroom-cropper-coords">
-                  [{{ source.mobileViewBox.join(', ') }}]
-                </span>
+                <div class="darkroom-cropper-head__right">
+                  <FsusButton
+                    v-if="editorMode === 'sculpt'"
+                    size="sm"
+                    variant="ghost"
+                    native-type="button"
+                    v-bind="{ 'data-testid': 'backdrop-mobile-auto-frame' }"
+                    @click="autoFrameMobileViewBox"
+                  >
+                    {{ t('author.articleBackdrop.mobileAutoFrame') }}
+                  </FsusButton>
+                  <span class="darkroom-cropper-coords">
+                    [{{ source.mobileViewBox.join(', ') }}]
+                  </span>
+                </div>
               </div>
               <p class="darkroom-cropper-hint">{{ t('author.articleBackdrop.mobileCropHint') }}</p>
               <div
@@ -2194,12 +2329,26 @@ onBeforeUnmount(() => {
                     v-for="opt in skeletonOptions"
                     :key="opt.id"
                     type="button"
-                    class="darkroom-choice-btn"
+                    class="darkroom-choice-btn darkroom-choice-btn--glyph"
                     :aria-pressed="sculptConfig.skeleton === opt.id ? 'true' : 'false'"
                     :data-testid="`backdrop-skeleton-${opt.id}`"
                     @click="setSculptSkeleton(opt.id)"
                   >
-                    {{ opt.label }}
+                    <svg class="darkroom-skeleton-glyph" viewBox="0 0 18 16" fill="none" stroke="currentColor" stroke-width="1.2" aria-hidden="true">
+                      <template v-if="opt.id === 'dual-vertical'">
+                        <path d="M2 2v12M4.5 2v12M13.5 2v12M16 2v12" />
+                      </template>
+                      <template v-else-if="opt.id === 'dual-arc'">
+                        <path d="M4.5 2C2 5 2 11 4.5 14M2.5 2C.8 5 .8 11 2.5 14M13.5 2c2.5 3 2.5 9 0 12M15.5 2c1.7 3 1.7 9 0 12" />
+                      </template>
+                      <template v-else-if="opt.id === 'right-wing'">
+                        <path d="M11 2v12M13.5 2v12M16 2v12" />
+                      </template>
+                      <template v-else>
+                        <path d="M1.5 14L5.5 2M4 14L8 2M10 2l4 12M12.5 2l4 12" />
+                      </template>
+                    </svg>
+                    <span>{{ opt.label }}</span>
                   </button>
                 </div>
               </section>
@@ -2788,6 +2937,10 @@ onBeforeUnmount(() => {
 .darkroom-desktop-canvas[data-ink-boost="1"][data-fsus-theme="dark"] {
   --fsusblog-backdrop-ceiling: 0.36;
 }
+.darkroom-desktop-canvas[data-ink-boost="1"] :deep(.article-backdrop__svg path),
+.darkroom-desktop-canvas[data-ink-boost="1"] .article-backdrop__svg path {
+  stroke-width: 1.55;
+}
 .darkroom-sculpt-toolbar {
   display: flex;
   flex-direction: column;
@@ -2866,6 +3019,7 @@ onBeforeUnmount(() => {
   inline-size: 100%;
   block-size: 100%;
   touch-action: none;
+  shape-rendering: geometricPrecision;
   cursor: crosshair;
 }
 .darkroom-sculpt-overlay.is-line-tool {
@@ -2901,11 +3055,35 @@ onBeforeUnmount(() => {
   stroke-opacity: 0.45;
   stroke-dasharray: 5 6;
 }
+.darkroom-sculpt-shiftvec {
+  stroke: var(--fsus-scholarly-blue);
+  stroke-width: 1.8;
+  pointer-events: none;
+}
+.darkroom-sculpt-shiftvec.is-slice {
+  stroke: var(--fsus-status-danger);
+}
 .darkroom-sculpt-cutdot {
   fill: var(--fsus-paper);
   stroke: var(--fsus-scholarly-blue);
   stroke-width: 2;
   pointer-events: none;
+}
+.darkroom-cropper-head__right {
+  display: flex;
+  align-items: center;
+  gap: var(--fsus-space-2);
+}
+.darkroom-choice-btn--glyph {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+}
+.darkroom-skeleton-glyph {
+  inline-size: 16px;
+  block-size: 14px;
+  flex-shrink: 0;
 }
 .darkroom-stroke-badge {
   font-size: 11px;
@@ -3108,6 +3286,7 @@ onBeforeUnmount(() => {
   inline-size: 100%;
   aspect-ratio: 16 / 10;
   touch-action: none;
+  shape-rendering: geometricPrecision;
 }
 .darkroom-cropper-wave {
   color: var(--fsus-ink);
