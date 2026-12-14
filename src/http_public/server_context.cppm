@@ -390,7 +390,7 @@ private:
     }
 
     std::array<std::atomic<std::size_t>, kNumSlots> observed_{};
-    WaitFreeStripedRcu<Table, 32, 16> table_rcu_{};
+    WaitFreeStripedRcu<Table, 16, 8> table_rcu_{};
     std::mutex writer_mu_{};
     std::shared_ptr<const Table> canonical_table_{};
 };
