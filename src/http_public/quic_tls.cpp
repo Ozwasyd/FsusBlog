@@ -177,6 +177,7 @@ void Tls13QuicServer::hmac_hash(std::span<const std::uint8_t> key, std::span<con
 bool Tls13QuicServer::on_crypto_data(EncryptionLevel level, std::span<const std::uint8_t> data, TlsHandshakeOutput& out) {
     if (state_ == State::Failed) return false;
     if (data.empty()) return true;
+    if (staged_ch_len_ > 0) return fail_alert(tls_alert::UnexpectedMessage);
 
     if (state_ == State::ExpectClientHello || state_ == State::ExpectClientHelloAfterHrr) {
         if (level != EncryptionLevel::Initial) return fail_alert(tls_alert::UnexpectedMessage);
@@ -198,15 +199,21 @@ bool Tls13QuicServer::on_crypto_data(EncryptionLevel level, std::span<const std:
         if (msg_len > MaxHandshakeBufferBytes) return fail_alert(tls_alert::DecodeError);
         if (recv_buf_.size() < 4 + msg_len) break;
 
-        std::vector<std::uint8_t> full(recv_buf_.begin(), recv_buf_.begin() + static_cast<std::ptrdiff_t>(4 + msg_len));
-        recv_buf_.erase(recv_buf_.begin(), recv_buf_.begin() + static_cast<std::ptrdiff_t>(4 + msg_len));
-        const auto body = std::span<const std::uint8_t>(full).subspan(4);
-
         if (state_ == State::ExpectClientHello || state_ == State::ExpectClientHelloAfterHrr) {
             if (msg_type != kHsClientHello) return fail_alert(tls_alert::UnexpectedMessage);
-            if (!recv_buf_.empty()) return fail_alert(tls_alert::UnexpectedMessage);
+            if (recv_buf_.size() != 4 + msg_len) return fail_alert(tls_alert::UnexpectedMessage);
+            if (cfg_.defer_client_hello) {
+                staged_ch_len_ = 4 + msg_len;
+                return true;
+            }
+            std::vector<std::uint8_t> full = std::move(recv_buf_);
+            recv_buf_.clear();
+            const auto body = std::span<const std::uint8_t>(full).subspan(4);
             if (!handle_client_hello(full, body, out)) return false;
         } else if (state_ == State::ExpectClientFinished) {
+            std::vector<std::uint8_t> full(recv_buf_.begin(), recv_buf_.begin() + static_cast<std::ptrdiff_t>(4 + msg_len));
+            recv_buf_.erase(recv_buf_.begin(), recv_buf_.begin() + static_cast<std::ptrdiff_t>(4 + msg_len));
+            const auto body = std::span<const std::uint8_t>(full).subspan(4);
             if (msg_type != kHsFinished) return fail_alert(tls_alert::UnexpectedMessage);
             if (!handle_client_finished(full, body, out)) return false;
         } else {
@@ -214,6 +221,18 @@ bool Tls13QuicServer::on_crypto_data(EncryptionLevel level, std::span<const std:
         }
     }
     return true;
+}
+
+bool Tls13QuicServer::complete_staged_client_hello(TlsHandshakeOutput& out) {
+    if (state_ == State::Failed) return false;
+    if (staged_ch_len_ < 4 || recv_buf_.size() != staged_ch_len_) {
+        return fail_alert(tls_alert::InternalError);
+    }
+    std::vector<std::uint8_t> full = std::move(recv_buf_);
+    recv_buf_.clear();
+    staged_ch_len_ = 0;
+    const auto body = std::span<const std::uint8_t>(full).subspan(4);
+    return handle_client_hello(full, body, out);
 }
 
 bool Tls13QuicServer::handle_client_hello(

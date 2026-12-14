@@ -323,6 +323,7 @@ class RecordInput {
     std::span<const std::uint8_t> wire_;
     std::vector<std::uint8_t>& partial_;
     bool borrowed_ = false;
+    std::size_t borrowed_len_ = 0;
 
     bool fill(std::size_t total) {
         const auto take = std::min(wire_.size(), total - partial_.size());
@@ -341,13 +342,16 @@ public:
 
     Result next(std::span<const std::uint8_t>& record) {
         if (borrowed_) {
-            partial_.clear();
+            if (borrowed_len_ >= partial_.size()) partial_.clear();
+            else partial_.erase(partial_.begin(), partial_.begin() + static_cast<std::ptrdiff_t>(borrowed_len_));
             borrowed_ = false;
+            borrowed_len_ = 0;
         }
-        if (wire_.empty()) return Result::Partial;
+        if (wire_.empty() && partial_.empty()) return Result::Partial;
         const bool direct = partial_.empty();
         if (direct && wire_.size() < 5) {
             partial_.assign(wire_.begin(), wire_.end());
+            wire_ = {};
             return Result::Partial;
         }
         if (!direct && partial_.size() < 5 && !fill(5)) return Result::Partial;
@@ -362,11 +366,25 @@ public:
             record = wire_.first(total);
             wire_ = wire_.subspan(total);
         } else {
-            if (!fill(total)) return Result::Partial;
-            record = partial_;
+            if (partial_.size() < total && !fill(total)) return Result::Partial;
+            record = std::span<const std::uint8_t>(partial_.data(), total);
             borrowed_ = true;
+            borrowed_len_ = total;
         }
         return Result::Ready;
+    }
+
+    void flush_remaining() {
+        if (borrowed_) {
+            if (borrowed_len_ >= partial_.size()) partial_.clear();
+            else partial_.erase(partial_.begin(), partial_.begin() + static_cast<std::ptrdiff_t>(borrowed_len_));
+            borrowed_ = false;
+            borrowed_len_ = 0;
+        }
+        if (!wire_.empty()) {
+            partial_.insert(partial_.end(), wire_.begin(), wire_.end());
+            wire_ = {};
+        }
     }
 };
 
@@ -562,6 +580,7 @@ void Tls13TcpServer::reset_for_reuse(TlsTcpServerConfig cfg) noexcept {
     if (hs_rx_buf_.capacity() > 16384) std::vector<std::uint8_t>{}.swap(hs_rx_buf_);
     else hs_rx_buf_.clear();
     hs_rx_head_ = 0;
+    staged_ch_len_ = 0;
     cfg_ = std::move(cfg);
     state_ = State::ExpectClientHello;
     cipher_ = kCipherAes256GcmSha384;
@@ -710,6 +729,93 @@ void Tls13TcpServer::append_close_notify(std::vector<std::uint8_t>& out_wire_tx)
     if (!tx_app_keys_.active) return;
     const std::array<std::uint8_t, 2> cn = {1u, kAlertCloseNotify};
     write_encrypted_record(tx_app_keys_, kRecAlert, cn, out_wire_tx);
+}
+
+Tls13TcpServer::ClientHelloStage Tls13TcpServer::stage_client_hello(
+    std::span<const std::uint8_t> wire_rx,
+    std::vector<std::uint8_t>& out_wire_tx) {
+    if (is_failed()) return ClientHelloStage::Error;
+    if (peer_closed_ || !awaiting_client_hello()) return ClientHelloStage::Inline;
+    if (staged_ch_len_ > 0) return ClientHelloStage::ReadyToOffload;
+    if (wire_rx.size() > 512 * 1024 - wire_rx_buf_.size()) {
+        (void)fail_with_alert(kAlertDecodeError, "TLS RX buffer overflow", out_wire_tx);
+        return ClientHelloStage::Error;
+    }
+    RecordInput input(wire_rx, wire_rx_buf_);
+    std::span<const std::uint8_t> record;
+    while (true) {
+        const auto status = input.next(record);
+        if (status == RecordInput::Result::Partial) return ClientHelloStage::NeedMore;
+        if (status == RecordInput::Result::Oversize) {
+            (void)fail_with_alert(kAlertRecordOverflow, "TLS record exceeds RFC 8446 limit", out_wire_tx);
+            return ClientHelloStage::Error;
+        }
+        const bool fragmented = hs_rx_buf_.size() != hs_rx_head_;
+        const auto body = record.subspan(5);
+        if (record[0] == kRecChangeCipherSpec && !fragmented &&
+            state_ != State::ExpectClientHello && body.size() == 1 && body[0] == 1) {
+            continue;
+        }
+        if (record[0] != kRecHandshake) {
+            (void)fail_with_alert(kAlertUnexpectedMessage, "Unexpected plaintext TLS record", out_wire_tx);
+            return ClientHelloStage::Error;
+        }
+        if (body.empty()) {
+            (void)fail_with_alert(kAlertUnexpectedMessage, "Empty TLS handshake record", out_wire_tx);
+            return ClientHelloStage::Error;
+        }
+        const std::size_t avail = hs_rx_buf_.size() - hs_rx_head_;
+        if (avail + body.size() > 64 * 1024) {
+            (void)fail_with_alert(kAlertDecodeError, "Handshake buffer overflow", out_wire_tx);
+            return ClientHelloStage::Error;
+        }
+        if (avail == 0) {
+            hs_rx_buf_.clear();
+            hs_rx_head_ = 0;
+        } else if (hs_rx_head_ >= 4096) {
+            std::memmove(hs_rx_buf_.data(), hs_rx_buf_.data() + hs_rx_head_, avail);
+            hs_rx_buf_.resize(avail);
+            hs_rx_head_ = 0;
+        }
+        hs_rx_buf_.insert(hs_rx_buf_.end(), body.begin(), body.end());
+
+        if (hs_rx_buf_.size() - hs_rx_head_ >= 4) {
+            const std::uint8_t* hp = hs_rx_buf_.data() + hs_rx_head_;
+            const std::uint8_t mtype = hp[0];
+            const std::size_t mlen = (std::size_t{hp[1]} << 16) | (std::size_t{hp[2]} << 8) | hp[3];
+            if (mlen > 64 * 1024) {
+                (void)fail_with_alert(kAlertDecodeError, "Handshake message too large", out_wire_tx);
+                return ClientHelloStage::Error;
+            }
+            if (hs_rx_buf_.size() - hs_rx_head_ >= 4 + mlen) {
+                if (mtype != kHsClientHello) {
+                    (void)fail_with_alert(kAlertUnexpectedMessage, "Expected plaintext ClientHello", out_wire_tx);
+                    return ClientHelloStage::Error;
+                }
+                if (hs_rx_head_ + 4 + mlen != hs_rx_buf_.size()) {
+                    (void)fail_with_alert(kAlertUnexpectedMessage, "TLS key transition inside a record", out_wire_tx);
+                    return ClientHelloStage::Error;
+                }
+                staged_ch_len_ = 4 + mlen;
+                input.flush_remaining();
+                return ClientHelloStage::ReadyToOffload;
+            }
+        }
+    }
+}
+
+bool Tls13TcpServer::complete_staged_client_hello(std::vector<std::uint8_t>& out_wire_tx) {
+    if (is_failed()) return false;
+    if (staged_ch_len_ < 4 || hs_rx_head_ + staged_ch_len_ > hs_rx_buf_.size()) {
+        return fail_with_alert(kAlertInternalError, "No staged ClientHello", out_wire_tx);
+    }
+    const std::span<const std::uint8_t> full(hs_rx_buf_.data() + hs_rx_head_, staged_ch_len_);
+    const std::span<const std::uint8_t> body = full.subspan(4);
+    const bool ok = handle_client_hello(full, body, out_wire_tx);
+    hs_rx_buf_.clear();
+    hs_rx_head_ = 0;
+    staged_ch_len_ = 0;
+    return ok;
 }
 
 bool Tls13TcpServer::feed_encrypted(

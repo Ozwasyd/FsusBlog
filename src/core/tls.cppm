@@ -283,6 +283,24 @@ public:
     // Securely wipes all cryptographic state and resets buffers for connection-pool reuse.
     void reset_for_reuse(TlsTcpServerConfig cfg) noexcept;
 
+    // Stage plaintext ClientHello bytes on the I/O reactor without executing expensive
+    // PQ/classical KEX or CertificateVerify signing. When ReadyToOffload is returned,
+    // move this Tls13TcpServer exclusively to a worker thread and call complete_staged_client_hello().
+    enum class ClientHelloStage : std::uint8_t {
+        Inline = 0,          // Already past ClientHello (use feed_encrypted / feed_encrypted_into)
+        NeedMore = 1,        // Partial ClientHello buffered; wait for more wire bytes
+        ReadyToOffload = 2,  // Complete ClientHello staged; call complete_staged_client_hello()
+        Error = 3,           // Fatal TLS error (alert queued into out_wire_tx)
+    };
+    [[nodiscard]] bool awaiting_client_hello() const noexcept {
+        return state_ == State::ExpectClientHello || state_ == State::ExpectClientHelloAfterHrr;
+    }
+    [[nodiscard]] bool has_buffered_wire_rx() const noexcept { return !wire_rx_buf_.empty(); }
+    [[nodiscard]] ClientHelloStage stage_client_hello(
+        std::span<const std::uint8_t> wire_rx,
+        std::vector<std::uint8_t>& out_wire_tx);
+    [[nodiscard]] bool complete_staged_client_hello(std::vector<std::uint8_t>& out_wire_tx);
+
     // Feeds encrypted TCP bytes from the wire.
     // Appends decrypted application bytes to out_app_plain (once handshake completes) and
     // appends outgoing encrypted/handshake TLS records to out_wire_tx.
@@ -371,6 +389,7 @@ private:
     std::vector<std::uint8_t> wire_rx_buf_;
     std::vector<std::uint8_t> hs_rx_buf_;
     std::size_t hs_rx_head_ = 0;
+    std::size_t staged_ch_len_ = 0;
     TlsTranscriptHash transcript_{};
     std::array<std::uint8_t, 48> client_hs_secret_{};
     std::array<std::uint8_t, 48> server_hs_secret_{};
@@ -487,6 +506,7 @@ private:
     std::vector<std::uint8_t> wire_rx_buf_;
     std::vector<std::uint8_t> hs_rx_buf_;
     std::size_t hs_rx_head_ = 0;
+    std::size_t staged_ch_len_ = 0;
     TlsTranscriptHash transcript_{};
     std::array<std::uint8_t, 48> handshake_secret_{};
     std::array<std::uint8_t, 48> client_hs_secret_{};

@@ -2,6 +2,7 @@ import std;
 import fsus.types;
 import fsus.sys;
 import fsus.crypto;
+import fsus.tls;
 import fsus.http;
 import fsus.quic.wire;
 import fsus.quic.crypto;
@@ -667,7 +668,178 @@ void test_tcp_tls13_h2_h1_curl_interop() {
     std::cout << "  [PASS] Live Full-Chain TCP PQ-TLS 1.3 (curl HTTP/2 + HTTP/1.1 + file + POST + zero-plaintext)\n";
 }
 
+void test_concurrent_pqtls_handshakes_and_h3_migration() {
+    using namespace http3;
+    using namespace quic;
+
+    constexpr std::array<std::string_view, 1> sans{"localhost"};
+    auto id = std::make_shared<crypto::TlsIdentity>(
+        tls::generate_self_signed_mldsa65_identity("localhost", sans, {}));
+
+    http::Router router;
+    router.add(http::Method::Get, "/ping", [](const http::Request& req) {
+        return http::Response::text(std::format("pq-ok:{}", req.is_https ? "https" : "http"), 200);
+    }, http::RouteMetadata{.nonblocking_fast_path = true});
+
+    http::RequestPipelineConfig cfg{};
+    cfg.enable_http2 = true;
+    cfg.enable_http3 = true;
+    cfg.enable_tcp_tls = true;
+    cfg.tls_pq_only = true;
+    cfg.tls_identity = id;
+    cfg.query_rate_per_sec = 50'000;
+
+    http::HttpServer server(router, std::move(cfg));
+    server.bind_and_start("127.0.0.1", 0, 4);
+    const std::uint16_t tcp_port = server.bound_port();
+    const std::uint16_t h3_port = server.bound_http3_port();
+    require(tcp_port > 0 && h3_port > 0, "Multi-shard PQ-TLS TCP + HTTP/3 server bound");
+
+    // 1. Concurrent burst of 8 fresh PQ-TLS 1.3 TCP clients + 8 fresh PQ-TLS 1.3 HTTP/3 UDP clients
+    // exercising tls_handshake_work offload and Linux SO_REUSEPORT multi-shard H3 reactors.
+    std::atomic<int> tcp_ok{0};
+    std::atomic<int> h3_ok{0};
+    std::vector<std::thread> threads;
+
+    for (int i = 0; i < 8; ++i) {
+        threads.emplace_back([&, i]() {
+            try {
+                auto sock = sys::BlockingSocket::connect_tcp("127.0.0.1", tcp_port, 3000);
+                tls::TlsTcpClientConfig ccfg{};
+                ccfg.sni = "localhost";
+                ccfg.alpns = {"http/1.1"};
+                ccfg.pq_only = true;
+                ccfg.verify_peer = false;
+                ccfg.verify_hostname = false;
+                tls::Tls13TcpClient cli(std::move(ccfg));
+                std::vector<std::uint8_t> tx, plain;
+                cli.start(tx);
+                sock.write_all(tx);
+                tx.clear();
+
+                std::array<std::uint8_t, 8192> buf{};
+                const auto deadline = monotonic_ns() + 5'000'000'000LL;
+                bool sent_req = false;
+                while (monotonic_ns() < deadline) {
+                    const auto n = sock.read_some(buf);
+                    if (n <= 0) break;
+                    if (!cli.feed_encrypted(std::span<const std::uint8_t>(buf.data(), static_cast<std::size_t>(n)), plain, tx)) {
+                        break;
+                    }
+                    if (!tx.empty()) {
+                        sock.write_all(tx);
+                        tx.clear();
+                    }
+                    if (cli.is_complete() && !sent_req) {
+                        const std::string req = std::format(
+                            "GET /ping HTTP/1.1\r\nHost: localhost:{}\r\nConnection: close\r\n\r\n", tcp_port);
+                        cli.encrypt_app_data(as_bytes(req), tx);
+                        sock.write_all(tx);
+                        tx.clear();
+                        sent_req = true;
+                    }
+                    const std::string_view sv(reinterpret_cast<const char*>(plain.data()), plain.size());
+                    if (sv.contains("pq-ok:https")) {
+                        if (cli.negotiated_group() == tls::kGroupX25519MlKem768) {
+                            ++tcp_ok;
+                        }
+                        break;
+                    }
+                }
+            } catch (...) {}
+            (void)i;
+        });
+    }
+
+    const auto srv_ep = sys::udp_endpoint_from_ip("127.0.0.1", h3_port).value();
+    for (int i = 0; i < 8; ++i) {
+        threads.emplace_back([&, i]() {
+            try {
+                sys::FileFd sock(sys::create_nonblocking_udp_client(false));
+                const std::string cid_str = std::format("h3pq{:04d}", i);
+                const std::string init_str = std::format("inpq{:04d}", i);
+                QuicConnectionConfig ccfg{};
+                ccfg.role = QuicRole::Client;
+                ccfg.alpn = "h3";
+                ccfg.client_sni = "localhost";
+                ccfg.client_key_share_group = tls::kGroupX25519MlKem768;
+                ccfg.tls_pq_only = true;
+                http3::ClientConnection cli(
+                    ccfg,
+                    ConnectionId::from_span(as_bytes(cid_str)).value(),
+                    ConnectionId::from_span(as_bytes(init_str)).value(),
+                    monotonic_ns());
+
+                auto drive_on = [&](int fd, auto done) -> bool {
+                    sys::EventPoller poller;
+                    poller.add_or_modify(fd, 1, true, false);
+                    std::array<sys::EventPoller::Event, 4> evs{};
+                    std::array<std::uint8_t, 2048> rx{};
+                    const auto deadline = monotonic_ns() + 5'000'000'000LL;
+                    while (monotonic_ns() < deadline) {
+                        const auto now = monotonic_ns();
+                        if (cli.is_closed() || cli.is_draining()) return false;
+                        cli.on_timeout(now);
+                        (void)cli.poll_transmit(now, [&](std::span<const std::uint8_t> d) {
+                            bool wb = false;
+                            return sys::udp_sendto_nonblocking(fd, d, srv_ep, wb) > 0;
+                        }, 32);
+                        if (done()) return true;
+                        bool any = false;
+                        for (int k = 0; k < 32; ++k) {
+                            sys::UdpEndpoint from{};
+                            bool wb = false;
+                            const auto n = sys::udp_recvfrom_nonblocking(fd, rx, from, wb);
+                            if (n <= 0) break;
+                            any = true;
+                            if (!cli.on_datagram_inplace(std::span<std::uint8_t>(rx.data(), static_cast<std::size_t>(n)), monotonic_ns())) {
+                                return false;
+                            }
+                        }
+                        if (!any) {
+                            const auto wait = std::clamp<std::int64_t>(cli.next_deadline_ns() - monotonic_ns(), 50'000, 5'000'000);
+                            (void)poller.wait_ns(evs, wait);
+                        }
+                    }
+                    return done();
+                };
+
+                if (!drive_on(sock.native(), [&] { return cli.is_established() && cli.peer_settings_received(); })) return;
+                const auto sid1 = cli.send_request("GET", "localhost", "/ping");
+                if (!sid1) return;
+                if (!drive_on(sock.native(), [&] {
+                        const auto* r = cli.response(*sid1);
+                        return r && r->complete && r->status == 200;
+                    })) return;
+
+                // Client 0..3 also perform live UDP socket migration (new ephemeral port -> crosses SO_REUSEPORT shards on Linux!)
+                if (i < 4) {
+                    sys::FileFd migrated(sys::create_nonblocking_udp_client(false));
+                    const auto sid2 = cli.send_request("GET", "localhost", "/ping");
+                    if (!sid2) return;
+                    if (!drive_on(migrated.native(), [&] {
+                            const auto* r = cli.response(*sid2);
+                            return r && r->complete && r->status == 200;
+                        })) return;
+                    const auto* r2 = cli.response(*sid2);
+                    if (!r2 || std::string_view(reinterpret_cast<const char*>(r2->body.data()), r2->body.size()) != "pq-ok:https") {
+                        return;
+                    }
+                }
+                ++h3_ok;
+            } catch (...) {}
+        });
+    }
+    for (auto& t : threads) t.join();
+
+    require(tcp_ok.load() == 8, std::format("All 8 concurrent PQ-TLS 1.3 TCP handshakes succeeded (got {})", tcp_ok.load()));
+    require(h3_ok.load() == 8, std::format("All 8 concurrent PQ-TLS 1.3 HTTP/3 handshakes + 4 live UDP migrations succeeded (got {})", h3_ok.load()));
+    server.stop();
+    std::cout << "  [PASS] Concurrent Async PQ-TLS 1.3 (8 TCP + 8 H3 + 4 Multi-Shard UDP Migrations)\n";
+}
+
 const fsus::test::Registrar reg_h3_live{"http3", "integrated_pipeline", fsus::test::Tier::Fast, test_http3_integrated_pipeline};
+const fsus::test::Registrar reg_h3_pqtls_mig{"http3", "concurrent_pqtls_handshakes_and_migration", fsus::test::Tier::Fast, test_concurrent_pqtls_handshakes_and_h3_migration};
 const fsus::test::Registrar reg_h3_curl{"http3", "curl_interop", fsus::test::Tier::Fast, test_http3_curl_interop};
 const fsus::test::Registrar reg_tcp_tls_curl{"http3", "tcp_tls13_curl_interop", fsus::test::Tier::Fast, test_tcp_tls13_h2_h1_curl_interop};
 

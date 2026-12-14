@@ -118,6 +118,7 @@ struct QuicConnectionConfig {
     std::uint64_t max_concurrent_bidi_streams = 64;
     std::uint64_t max_concurrent_uni_streams = 16;
     bool adaptive_transport = true;
+    bool async_client_hello = false; // Server only: stage complete ClientHello for off-reactor PQ-TLS worker
     std::optional<tls::Tls13SessionTicket> resumption_ticket; // Client-only optional stateless psk_dhe_ke ticket
 };
 
@@ -187,6 +188,22 @@ public:
 
     // A live connection can ignore an unauthenticated or duplicate datagram.
     [[nodiscard]] bool accepted_datagram() const noexcept { return accepted_datagram_; }
+
+    // Async PQ-TLS ClientHello offloading (when cfg.async_client_hello is true):
+    [[nodiscard]] bool has_staged_client_hello() const noexcept {
+        return tls_server_ && tls_server_->has_staged_client_hello();
+    }
+    [[nodiscard]] bool tls_handshake_in_flight() const noexcept {
+        return cfg_.role == QuicRole::Server && !tls_server_ && state_ == QuicState::Handshaking;
+    }
+    [[nodiscard]] std::unique_ptr<Tls13QuicServer> take_tls_server_for_async_handshake() noexcept {
+        return std::move(tls_server_);
+    }
+    [[nodiscard]] bool apply_async_client_hello_result(
+        std::unique_ptr<Tls13QuicServer> srv,
+        TlsHandshakeOutput& tout,
+        bool ok,
+        std::int64_t now_ns);
 
     using PathToken = std::array<std::uint8_t, 8>;
     struct PathPacket {
@@ -365,13 +382,7 @@ private:
         void append(std::span<const std::uint8_t> data) {
             if (data.empty()) return;
             compact_if_needed();
-            const std::size_t off = buf.size();
-            if (data.size() >= 64 * 1024 && data.size() <= buf.capacity() - off) {
-                buf.insert(buf.end(), data.data(), data.data() + data.size());
-                return;
-            }
-            buf.resize(off + data.size());
-            std::memcpy(buf.data() + off, data.data(), data.size());
+            buf.insert(buf.end(), data.data(), data.data() + data.size());
         }
 
         // Each part has already been bounded against the remaining send
@@ -413,9 +424,7 @@ private:
 
         void read_into(std::vector<std::uint8_t>& out, std::size_t take) {
             if (take == 0) return;
-            const std::size_t dst_off = out.size();
-            out.resize(dst_off + take);
-            std::memcpy(out.data() + dst_off, buf.data() + head, take);
+            out.insert(out.end(), buf.data() + head, buf.data() + head + take);
             consume_prefix(take);
         }
     };
@@ -822,6 +831,12 @@ private:
     std::size_t ssthresh_ = std::numeric_limits<std::size_t>::max();
     std::size_t bytes_in_flight_ = 0;
     std::int64_t congestion_recovery_start_ns_ = 0;
+    // RFC 9438 CUBIC congestion avoidance state
+    std::int64_t cubic_epoch_start_ns_ = 0;
+    std::size_t cubic_w_last_max_ = 0;
+    std::size_t cubic_origin_point_ = 0;
+    double cubic_k_sec_ = 0.0;
+    double cubic_w_est_ = 0.0;
     std::int64_t next_pace_ns_ = 0;
     std::size_t pace_burst_budget_ = 4 * 1200;
 
@@ -845,6 +860,7 @@ private:
     void apply_peer_transport_params(const TransportParameters& tp);
     void record_rx_pn(PnSpace space, std::uint64_t pn, bool ack_eliciting, std::int64_t now_ns);
     [[nodiscard]] bool process_decrypted_payload(PnSpace space, const ConnectionId& dcid, std::span<const std::uint8_t> payload, std::int64_t now_ns, bool& out_ack_eliciting);
+    [[nodiscard]] bool apply_server_tls_output(TlsHandshakeOutput& tout);
     [[nodiscard]] bool on_crypto_frame(PnSpace space, std::uint64_t offset, std::span<const std::uint8_t> data, std::int64_t now_ns);
     [[nodiscard]] bool on_stream_frame(const ParsedFrame& f, std::int64_t now_ns);
     void on_ack_frame(PnSpace space, const ParsedFrame& f, std::int64_t now_ns);

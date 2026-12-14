@@ -86,6 +86,7 @@ QuicConnection::QuicConnection(
     scfg.alpn = cfg_.alpn;
     scfg.local_transport_params = local_tp_;
     scfg.pq_only = cfg_.tls_pq_only;
+    scfg.defer_client_hello = cfg_.async_client_hello;
     tls_server_ = std::make_unique<Tls13QuicServer>(std::move(scfg));
 
     const auto ik = derive_initial_keys(original_dcid_.span());
@@ -671,6 +672,75 @@ bool QuicConnection::process_decrypted_payload(
     return true;
 }
 
+bool QuicConnection::apply_server_tls_output(TlsHandshakeOutput& tout) {
+    if (tls_server_->has_peer_transport_params() && !peer_tp_ready_) {
+        const auto& ptp = tls_server_->peer_transport_params();
+        // RFC 9000 §7.3: Verify client's initial_source_connection_id matches SCID from Initial header!
+        if (ptp.initial_source_connection_id && *ptp.initial_source_connection_id != peer_cid_) {
+            set_transport_error(transport_error::TransportParameterError, 0x06, "initial_scid mismatch");
+            return false;
+        }
+        apply_peer_transport_params(ptp);
+    }
+    if (!tout.initial_crypto.empty()) {
+        auto& dst = spaces_[SpaceInitial].tx_crypto;
+        dst.insert(dst.end(), tout.initial_crypto.begin(), tout.initial_crypto.end());
+    }
+    if (tout.client_handshake_keys) spaces_[SpaceHandshake].rx_keys = *tout.client_handshake_keys;
+    if (tout.server_handshake_keys) spaces_[SpaceHandshake].tx_keys = *tout.server_handshake_keys;
+    if (!tout.handshake_crypto.empty()) {
+        auto& dst = spaces_[SpaceHandshake].tx_crypto;
+        dst.insert(dst.end(), tout.handshake_crypto.begin(), tout.handshake_crypto.end());
+    }
+    if (tout.client_app_keys) {
+        spaces_[SpaceApp].rx_keys = *tout.client_app_keys;
+        next_rx_app_keys_ = derive_next_key_phase(*tout.client_app_keys);
+    }
+    if (tout.server_app_keys) spaces_[SpaceApp].tx_keys = *tout.server_app_keys;
+    if (!tout.app_crypto.empty()) {
+        auto& dst = spaces_[SpaceApp].tx_crypto;
+        dst.insert(dst.end(), tout.app_crypto.begin(), tout.app_crypto.end());
+    }
+    if (tout.handshake_complete) {
+        state_ = QuicState::Established;
+        handshake_confirmed_ = true;
+        send_handshake_done_ = true;
+    }
+    return true;
+}
+
+bool QuicConnection::apply_async_client_hello_result(
+    std::unique_ptr<Tls13QuicServer> srv,
+    TlsHandshakeOutput& tout,
+    bool ok,
+    std::int64_t now_ns) {
+    tls_server_ = std::move(srv);
+    if (is_closed() || is_draining()) return !is_closed();
+    last_activity_ns_ = now_ns;
+    if (!tls_server_ || !ok) {
+        const std::uint64_t code = tls_server_ ? tls_server_->quic_error_code()
+            : (transport_error::CryptoErrorBase + tls_alert::InternalError);
+        set_transport_error(code, 0x06, "tls handshake failed");
+        return false;
+    }
+    if (!apply_server_tls_output(tout)) return false;
+
+    // Drain any CRYPTO bytes that arrived while the async handshake was in flight.
+    for (std::size_t s = 0; s < NumSpaces; ++s) {
+        auto& sp = spaces_[s];
+        if (sp.discarded || sp.rx_crypto_reasm.empty()) continue;
+        auto it = sp.rx_crypto_reasm.begin();
+        if (it->first > sp.rx_crypto_next) continue;
+        std::vector<std::uint8_t> pending = std::move(it->second);
+        const std::uint64_t off = it->first;
+        sp.rx_crypto_buffered = (sp.rx_crypto_buffered >= pending.size()) ? (sp.rx_crypto_buffered - pending.size()) : 0;
+        sp.rx_crypto_reasm.erase(it);
+        if (!on_crypto_frame(static_cast<PnSpace>(s), off, pending, now_ns)) return false;
+    }
+    arm_loss_and_pto_timers();
+    return true;
+}
+
 bool QuicConnection::on_crypto_frame(PnSpace space, std::uint64_t offset, std::span<const std::uint8_t> data, std::int64_t now_ns) {
     if (data.empty()) return true;
     auto& sp = spaces_[space];
@@ -682,7 +752,8 @@ bool QuicConnection::on_crypto_frame(PnSpace space, std::uint64_t offset, std::s
         offset = sp.rx_crypto_next;
     }
 
-    if (offset > sp.rx_crypto_next) {
+    // Defer contiguous delivery while the server TLS engine is offloaded to a PQ-TLS worker thread.
+    if (offset > sp.rx_crypto_next || (cfg_.role == QuicRole::Server && !tls_server_)) {
         if (sp.rx_crypto_buffered + data.size() > kMaxCryptoReasmBytes) {
             set_transport_error(transport_error::CryptoBufferExceeded, 0x06, "crypto reasm overflow");
             return false;
@@ -717,39 +788,7 @@ bool QuicConnection::on_crypto_frame(PnSpace space, std::uint64_t offset, std::s
             set_transport_error(tls_server_->quic_error_code(), 0x06, "tls handshake failed");
             return false;
         }
-        if (tls_server_->has_peer_transport_params() && !peer_tp_ready_) {
-            const auto& ptp = tls_server_->peer_transport_params();
-            // RFC 9000 §7.3: Verify client's initial_source_connection_id matches SCID from Initial header!
-            if (ptp.initial_source_connection_id && *ptp.initial_source_connection_id != peer_cid_) {
-                set_transport_error(transport_error::TransportParameterError, 0x06, "initial_scid mismatch");
-                return false;
-            }
-            apply_peer_transport_params(ptp);
-        }
-        if (!tout.initial_crypto.empty()) {
-            auto& dst = spaces_[SpaceInitial].tx_crypto;
-            dst.insert(dst.end(), tout.initial_crypto.begin(), tout.initial_crypto.end());
-        }
-        if (tout.client_handshake_keys) spaces_[SpaceHandshake].rx_keys = *tout.client_handshake_keys;
-        if (tout.server_handshake_keys) spaces_[SpaceHandshake].tx_keys = *tout.server_handshake_keys;
-        if (!tout.handshake_crypto.empty()) {
-            auto& dst = spaces_[SpaceHandshake].tx_crypto;
-            dst.insert(dst.end(), tout.handshake_crypto.begin(), tout.handshake_crypto.end());
-        }
-        if (tout.client_app_keys) {
-            spaces_[SpaceApp].rx_keys = *tout.client_app_keys;
-            next_rx_app_keys_ = derive_next_key_phase(*tout.client_app_keys);
-        }
-        if (tout.server_app_keys) spaces_[SpaceApp].tx_keys = *tout.server_app_keys;
-        if (!tout.app_crypto.empty()) {
-            auto& dst = spaces_[SpaceApp].tx_crypto;
-            dst.insert(dst.end(), tout.app_crypto.begin(), tout.app_crypto.end());
-        }
-        if (tout.handshake_complete) {
-            state_ = QuicState::Established;
-            handshake_confirmed_ = true;
-            send_handshake_done_ = true;
-        }
+        if (!apply_server_tls_output(tout)) return false;
     } else {
         TlsClientOutput cout{};
         if (!tls_client_->on_crypto_data(space_to_level(space), contiguous, cout)) {
@@ -1105,11 +1144,37 @@ void QuicConnection::on_ack_frame(PnSpace space, const ParsedFrame& f, std::int6
     }
 
     if (newly_acked_bytes > 0) {
-        // RFC 9002 §7.3.2 Congestion window growth (NewReno Slow Start / Congestion Avoidance)
+        // RFC 9002 Slow Start + RFC 9438 CUBIC Congestion Avoidance (C=0.4, beta=0.7, TCP-friendly W_est)
         if (cwnd_ < ssthresh_) {
             cwnd_ += newly_acked_bytes;
         } else {
-            cwnd_ += std::max<std::size_t>(1, (max_datagram_size_ * newly_acked_bytes) / std::max<std::size_t>(cwnd_, 1));
+            const double mss = static_cast<double>(max_datagram_size_);
+            if (cubic_epoch_start_ns_ == 0) {
+                cubic_epoch_start_ns_ = now_ns;
+                cubic_origin_point_ = std::max(cwnd_, cubic_w_last_max_);
+                cubic_w_est_ = static_cast<double>(cwnd_);
+                if (cwnd_ < cubic_origin_point_) {
+                    const double diff_segs = static_cast<double>(cubic_origin_point_ - cwnd_) / mss;
+                    cubic_k_sec_ = std::cbrt(diff_segs / 0.4);
+                } else {
+                    cubic_k_sec_ = 0.0;
+                }
+            }
+            const double t_sec = static_cast<double>(std::max<std::int64_t>(0, now_ns - cubic_epoch_start_ns_)) * 1e-9;
+            const double rtt_sec = static_cast<double>(std::max<std::int64_t>(smoothed_rtt_ns_, 50'000LL)) * 1e-9;
+            const double dt = (t_sec + rtt_sec) - cubic_k_sec_;
+            const double w_cubic = static_cast<double>(cubic_origin_point_) + (0.4 * dt * dt * dt) * mss;
+            // RFC 9438 §4.3 TCP-friendly region guarantees cwnd growth >= NewReno on low-BDP paths
+            cubic_w_est_ += (mss * static_cast<double>(newly_acked_bytes)) / static_cast<double>(std::max<std::size_t>(cwnd_, 1));
+            const double w_target = std::clamp(std::max(w_cubic, cubic_w_est_), static_cast<double>(cwnd_), 16.0 * 1024.0 * 1024.0);
+            if (w_target > static_cast<double>(cwnd_)) {
+                const auto gain = static_cast<std::size_t>(
+                    ((w_target - static_cast<double>(cwnd_)) * static_cast<double>(newly_acked_bytes)) /
+                    static_cast<double>(std::max<std::size_t>(cwnd_, 1)));
+                cwnd_ += std::max<std::size_t>(1, gain);
+            } else {
+                cwnd_ += std::max<std::size_t>(1, (max_datagram_size_ * newly_acked_bytes) / (100 * std::max<std::size_t>(cwnd_, 1)));
+            }
         }
         cwnd_ = std::min<std::size_t>(cwnd_, 16 * 1024 * 1024); // Cap at 16 MiB
     }
@@ -1237,7 +1302,14 @@ void QuicConnection::on_packet_lost(PnSpace space, const SentPacket& pkt) {
 void QuicConnection::on_congestion_event(std::int64_t sent_time_ns) noexcept {
     if (sent_time_ns <= congestion_recovery_start_ns_) return;
     congestion_recovery_start_ns_ = last_activity_ns_;
-    ssthresh_ = std::max<std::size_t>(cwnd_ / 2, 2 * max_datagram_size_);
+    // RFC 9438 §4.6–§4.7: Fast convergence + beta_cubic = 0.7 multiplicative decrease
+    if (cwnd_ < cubic_w_last_max_) {
+        cubic_w_last_max_ = (cwnd_ * 17) / 20; // (1 + beta) / 2 = 0.85
+    } else {
+        cubic_w_last_max_ = cwnd_;
+    }
+    cubic_epoch_start_ns_ = 0;
+    ssthresh_ = std::max<std::size_t>((cwnd_ * 7) / 10, 2 * max_datagram_size_);
     cwnd_ = ssthresh_;
 }
 
@@ -1932,7 +2004,7 @@ std::size_t QuicConnection::poll_transmit_direct(
 
     // Refill GSO-aligned token-bucket pacing burst budget proportional to elapsed time & live pacing rate (1.25 * cwnd / srtt)
     if (state_ == QuicState::Established && now_ns >= next_pace_ns_) {
-        const std::int64_t srtt = std::max<std::int64_t>(smoothed_rtt_ns_, 200'000LL);
+        const std::int64_t srtt = std::max<std::int64_t>(smoothed_rtt_ns_, 50'000LL);
         const std::int64_t elapsed = (next_pace_ns_ > 0) ? std::min<std::int64_t>(now_ns - next_pace_ns_, srtt) : srtt;
         const std::size_t min_burst = std::clamp<std::size_t>(cwnd_ / 4, 16 * max_datagram_size_, 64 * max_datagram_size_);
         const std::size_t max_burst = std::max<std::size_t>(cwnd_, min_burst);
@@ -2022,11 +2094,11 @@ std::size_t QuicConnection::poll_transmit_direct(
             } else {
                 pace_burst_budget_ = 0;
                 // Schedule next wakeup for a full GSO burst quantum (16..64 datagrams, clamped to <=1ms)
-                const std::int64_t srtt = std::max<std::int64_t>(smoothed_rtt_ns_, 200'000LL);
+                const std::int64_t srtt = std::max<std::int64_t>(smoothed_rtt_ns_, 50'000LL);
                 const std::size_t burst_bytes = std::clamp<std::size_t>(cwnd_ / 4, 16 * max_datagram_size_, 64 * max_datagram_size_);
                 const std::int64_t quantum_ns = (static_cast<std::int64_t>(burst_bytes) * srtt * 4) /
                                                 static_cast<std::int64_t>(std::max<std::size_t>(cwnd_ * 5, 1));
-                next_pace_ns_ = std::max(now_ns, next_pace_ns_) + std::clamp<std::int64_t>(quantum_ns, 50'000LL, 1'000'000LL);
+                next_pace_ns_ = std::max(now_ns, next_pace_ns_) + std::clamp<std::int64_t>(quantum_ns, 10'000LL, 1'000'000LL);
             }
         }
     }
