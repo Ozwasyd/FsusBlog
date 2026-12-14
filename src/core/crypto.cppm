@@ -160,6 +160,9 @@ public:
     AesGcmContext() noexcept = default;
     void init_aes128(std::span<const std::uint8_t, 16> key) noexcept;
     void init_aes256(std::span<const std::uint8_t, 32> key) noexcept;
+    // Light GCM initialization (computes only H^1, skipping H^2..H^8 for short-lived <64B TLS handshake RX keys)
+    void init_aes128_light(std::span<const std::uint8_t, 16> key) noexcept;
+    void init_aes256_light(std::span<const std::uint8_t, 32> key) noexcept;
     // Key-schedule-only initialization (skips GHASH H^1..H^8 precomputation for ECB/CTR/DRBG/QUIC-HP/SIV)
     void init_aes128_ecb_only(std::span<const std::uint8_t, 16> key) noexcept;
     void init_aes256_ecb_only(std::span<const std::uint8_t, 32> key) noexcept;
@@ -215,6 +218,7 @@ private:
     // 8 precomputed GHASH powers H^1..H^8 (128 B) + 8 Karatsuba half-XORs H^1x..H^8x (128 B)
     alignas(16) std::array<std::uint8_t, 256> ghash_powers_{};
     std::uint8_t rounds_ = 0;
+    bool wide_ghash_ = false;
 };
 
 // AES-128-GCM & AES-256-GCM (12-byte nonce, 16-byte authentication tag) + single-block ECB helpers
@@ -342,6 +346,12 @@ struct TlsIdentity {
     std::span<const std::string_view> dns_sans = {},
     std::span<const std::array<std::uint8_t, 4>> ipv4_sans = {});
 
+[[nodiscard]] bool rsa_modpow_mont_be(
+    std::span<const std::uint8_t> sig_be,
+    std::span<const std::uint8_t> exp_be,
+    std::span<const std::uint8_t> mod_be,
+    std::span<std::uint8_t> out_be) noexcept;
+
 [[nodiscard]] bool rsa_pkcs1_sha256_verify(
     std::span<const std::uint8_t> modulus_be,
     std::span<const std::uint8_t> exponent_be,
@@ -428,18 +438,22 @@ void register_webauthn_mldsa65_verifier(WebAuthnMlDsa65VerifyHook fn) noexcept;
 [[nodiscard]] inline std::optional<std::array<std::uint8_t, 48>> hash_session_token_384(std::string_view tok) {
     if (tok.empty() || tok.size() > 256) return std::nullopt;
     if (tok.size() == 64) {
-        if (auto b = from_hex(tok, true); b && b->size() == 32) {
-            auto d = Sha384::hash(*b);
-            sec::secure_zero(*b);
+        std::array<std::uint8_t, 32> raw{};
+        if (from_hex_into(tok, raw, true)) {
+            auto d = Sha384::hash(raw);
+            sec::secure_zero(raw);
             return d;
         }
     }
     if (tok.size() == 43) {
-        if (auto b = base64url_decode(tok); b && b->size() == 32) {
-            auto d = Sha384::hash(*b);
-            sec::secure_zero(*b);
+        std::array<std::uint8_t, 33> raw{};
+        std::size_t n = 0;
+        if (base64_decode_into(tok, raw, n, true, false) && n == 32) {
+            auto d = Sha384::hash(std::span<const std::uint8_t>(raw.data(), 32));
+            sec::secure_zero(raw);
             return d;
         }
+        sec::secure_zero(raw);
     }
     return Sha384::hash(tok);
 }
@@ -468,10 +482,22 @@ void register_webauthn_mldsa65_verifier(WebAuthnMlDsa65VerifyHook fn) noexcept;
 [[nodiscard]] inline std::optional<std::array<std::uint8_t, 32>> hash_session_token(std::string_view tok) {
     if (tok.empty() || tok.size() > 256) return std::nullopt;
     if (tok.size() == 64) {
-        if (auto b = from_hex(tok, true); b && b->size() == 32) return Sha256::hash(*b);
+        std::array<std::uint8_t, 32> raw{};
+        if (from_hex_into(tok, raw, true)) {
+            auto d = Sha256::hash(raw);
+            sec::secure_zero(raw);
+            return d;
+        }
     }
     if (tok.size() == 43) {
-        if (auto b = base64url_decode(tok); b && b->size() == 32) return Sha256::hash(*b);
+        std::array<std::uint8_t, 33> raw{};
+        std::size_t n = 0;
+        if (base64_decode_into(tok, raw, n, true, false) && n == 32) {
+            auto d = Sha256::hash(std::span<const std::uint8_t>(raw.data(), 32));
+            sec::secure_zero(raw);
+            return d;
+        }
+        sec::secure_zero(raw);
     }
     return Sha256::hash(tok);
 }
@@ -508,13 +534,21 @@ struct SignedCursor {
         std::span<const std::uint8_t> key,
         std::string_view scope,
         const Fields&... vals) {
-        std::vector<std::uint8_t> buf(PayloadBytes + scope.size() + MacBytes);
-        std::size_t off = 0;
-        ((detail::CursorFieldCodec<Fields>::write(buf.data() + off, vals), off += detail::CursorFieldCodec<Fields>::Size), ...);
-        if (!scope.empty()) std::memcpy(buf.data() + off, scope.data(), scope.size());
-        auto mac = hmac_sha384(key, std::span<const std::uint8_t>(buf.data(), PayloadBytes + scope.size()));
-        std::memcpy(buf.data() + PayloadBytes + scope.size(), mac.data(), MacBytes);
-        return base64url_encode(buf);
+        const std::size_t total = PayloadBytes + scope.size() + MacBytes;
+        auto fill_and_encode = [&](std::uint8_t* data) -> std::string {
+            std::size_t off = 0;
+            ((detail::CursorFieldCodec<Fields>::write(data + off, vals), off += detail::CursorFieldCodec<Fields>::Size), ...);
+            if (!scope.empty()) std::memcpy(data + off, scope.data(), scope.size());
+            auto mac = hmac_sha384(key, std::span<const std::uint8_t>(data, PayloadBytes + scope.size()));
+            std::memcpy(data + PayloadBytes + scope.size(), mac.data(), MacBytes);
+            return base64url_encode(std::span<const std::uint8_t>(data, total));
+        };
+        if (total <= 256) [[likely]] {
+            std::array<std::uint8_t, 256> stack_buf{};
+            return fill_and_encode(stack_buf.data());
+        }
+        std::vector<std::uint8_t> buf(total);
+        return fill_and_encode(buf.data());
     }
 
     [[nodiscard]] static std::string encode(std::span<const std::uint8_t> key, const Fields&... vals) {
@@ -525,26 +559,38 @@ struct SignedCursor {
         std::span<const std::uint8_t> key,
         std::string_view token,
         std::string_view expected_scope) {
-        auto raw = base64url_decode(token);
-        if (!raw || raw->size() != PayloadBytes + expected_scope.size() + MacBytes) return std::nullopt;
-        const std::size_t signed_len = PayloadBytes + expected_scope.size();
-        auto mac = hmac_sha384(key, std::span<const std::uint8_t>(raw->data(), signed_len));
-        if (!fixed_time_equals(std::span<const std::uint8_t>(raw->data() + signed_len, MacBytes),
-                               std::span<const std::uint8_t>(mac.data(), MacBytes))) {
-            return std::nullopt;
-        }
-        if (!expected_scope.empty() &&
-            std::string_view(reinterpret_cast<const char*>(raw->data() + PayloadBytes), expected_scope.size()) != expected_scope) {
-            return std::nullopt;
-        }
-        std::size_t off = 0;
-        std::tuple<Fields...> out{};
-        auto read_one = [&]<typename F>(F& dst) {
-            dst = detail::CursorFieldCodec<F>::read(raw->data() + off);
-            off += detail::CursorFieldCodec<F>::Size;
+        const std::size_t expected_len = PayloadBytes + expected_scope.size() + MacBytes;
+        auto verify_and_unpack = [&](const std::uint8_t* data) -> std::optional<std::tuple<Fields...>> {
+            const std::size_t signed_len = PayloadBytes + expected_scope.size();
+            auto mac = hmac_sha384(key, std::span<const std::uint8_t>(data, signed_len));
+            if (!fixed_time_equals(std::span<const std::uint8_t>(data + signed_len, MacBytes),
+                                   std::span<const std::uint8_t>(mac.data(), MacBytes))) {
+                return std::nullopt;
+            }
+            if (!expected_scope.empty() &&
+                std::string_view(reinterpret_cast<const char*>(data + PayloadBytes), expected_scope.size()) != expected_scope) {
+                return std::nullopt;
+            }
+            std::size_t off = 0;
+            std::tuple<Fields...> out{};
+            auto read_one = [&]<typename F>(F& dst) {
+                dst = detail::CursorFieldCodec<F>::read(data + off);
+                off += detail::CursorFieldCodec<F>::Size;
+            };
+            std::apply([&](auto&... elem) { (read_one(elem), ...); }, out);
+            return out;
         };
-        std::apply([&](auto&... elem) { (read_one(elem), ...); }, out);
-        return out;
+        if (expected_len <= 256) [[likely]] {
+            std::array<std::uint8_t, 256> stack_buf{};
+            std::size_t decoded_len = 0;
+            if (!base64_decode_into(token, stack_buf, decoded_len, true, false) || decoded_len != expected_len) {
+                return std::nullopt;
+            }
+            return verify_and_unpack(stack_buf.data());
+        }
+        auto raw = base64url_decode(token);
+        if (!raw || raw->size() != expected_len) return std::nullopt;
+        return verify_and_unpack(raw->data());
     }
 
     [[nodiscard]] static std::optional<std::tuple<Fields...>> decode(
@@ -564,13 +610,21 @@ struct SignedCursor384 {
         std::span<const std::uint8_t> key,
         std::string_view scope,
         const Fields&... vals) {
-        std::vector<std::uint8_t> buf(PayloadBytes + scope.size() + MacBytes);
-        std::size_t off = 0;
-        ((detail::CursorFieldCodec<Fields>::write(buf.data() + off, vals), off += detail::CursorFieldCodec<Fields>::Size), ...);
-        if (!scope.empty()) std::memcpy(buf.data() + off, scope.data(), scope.size());
-        auto mac = hmac_sha384(key, std::span<const std::uint8_t>(buf.data(), PayloadBytes + scope.size()));
-        std::memcpy(buf.data() + PayloadBytes + scope.size(), mac.data(), MacBytes);
-        return base64url_encode(buf);
+        const std::size_t total = PayloadBytes + scope.size() + MacBytes;
+        auto fill_and_encode = [&](std::uint8_t* data) -> std::string {
+            std::size_t off = 0;
+            ((detail::CursorFieldCodec<Fields>::write(data + off, vals), off += detail::CursorFieldCodec<Fields>::Size), ...);
+            if (!scope.empty()) std::memcpy(data + off, scope.data(), scope.size());
+            auto mac = hmac_sha384(key, std::span<const std::uint8_t>(data, PayloadBytes + scope.size()));
+            std::memcpy(data + PayloadBytes + scope.size(), mac.data(), MacBytes);
+            return base64url_encode(std::span<const std::uint8_t>(data, total));
+        };
+        if (total <= 256) [[likely]] {
+            std::array<std::uint8_t, 256> stack_buf{};
+            return fill_and_encode(stack_buf.data());
+        }
+        std::vector<std::uint8_t> buf(total);
+        return fill_and_encode(buf.data());
     }
 
     [[nodiscard]] static std::string encode(std::span<const std::uint8_t> key, const Fields&... vals) {
@@ -581,26 +635,38 @@ struct SignedCursor384 {
         std::span<const std::uint8_t> key,
         std::string_view token,
         std::string_view expected_scope) {
-        auto raw = base64url_decode(token);
-        if (!raw || raw->size() != PayloadBytes + expected_scope.size() + MacBytes) return std::nullopt;
-        const std::size_t signed_len = PayloadBytes + expected_scope.size();
-        auto mac = hmac_sha384(key, std::span<const std::uint8_t>(raw->data(), signed_len));
-        if (!fixed_time_equals(std::span<const std::uint8_t>(raw->data() + signed_len, MacBytes),
-                               std::span<const std::uint8_t>(mac.data(), MacBytes))) {
-            return std::nullopt;
-        }
-        if (!expected_scope.empty() &&
-            std::string_view(reinterpret_cast<const char*>(raw->data() + PayloadBytes), expected_scope.size()) != expected_scope) {
-            return std::nullopt;
-        }
-        std::size_t off = 0;
-        std::tuple<Fields...> out{};
-        auto read_one = [&]<typename F>(F& dst) {
-            dst = detail::CursorFieldCodec<F>::read(raw->data() + off);
-            off += detail::CursorFieldCodec<F>::Size;
+        const std::size_t expected_len = PayloadBytes + expected_scope.size() + MacBytes;
+        auto verify_and_unpack = [&](const std::uint8_t* data) -> std::optional<std::tuple<Fields...>> {
+            const std::size_t signed_len = PayloadBytes + expected_scope.size();
+            auto mac = hmac_sha384(key, std::span<const std::uint8_t>(data, signed_len));
+            if (!fixed_time_equals(std::span<const std::uint8_t>(data + signed_len, MacBytes),
+                                   std::span<const std::uint8_t>(mac.data(), MacBytes))) {
+                return std::nullopt;
+            }
+            if (!expected_scope.empty() &&
+                std::string_view(reinterpret_cast<const char*>(data + PayloadBytes), expected_scope.size()) != expected_scope) {
+                return std::nullopt;
+            }
+            std::size_t off = 0;
+            std::tuple<Fields...> out{};
+            auto read_one = [&]<typename F>(F& dst) {
+                dst = detail::CursorFieldCodec<F>::read(data + off);
+                off += detail::CursorFieldCodec<F>::Size;
+            };
+            std::apply([&](auto&... elem) { (read_one(elem), ...); }, out);
+            return out;
         };
-        std::apply([&](auto&... elem) { (read_one(elem), ...); }, out);
-        return out;
+        if (expected_len <= 256) [[likely]] {
+            std::array<std::uint8_t, 256> stack_buf{};
+            std::size_t decoded_len = 0;
+            if (!base64_decode_into(token, stack_buf, decoded_len, true, false) || decoded_len != expected_len) {
+                return std::nullopt;
+            }
+            return verify_and_unpack(stack_buf.data());
+        }
+        auto raw = base64url_decode(token);
+        if (!raw || raw->size() != expected_len) return std::nullopt;
+        return verify_and_unpack(raw->data());
     }
 
     [[nodiscard]] static std::optional<std::tuple<Fields...>> decode(

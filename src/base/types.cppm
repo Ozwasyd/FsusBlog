@@ -103,40 +103,77 @@ struct Uuid {
         if (text.size() != 36 || text[8] != '-' || text[13] != '-' || text[18] != '-' || text[23] != '-') {
             return std::nullopt;
         }
-        auto hex_nibble = [](char c) constexpr -> int {
-            if (c >= '0' && c <= '9') return c - '0';
-            if (c >= 'a' && c <= 'f') return c - 'a' + 10;
-            if (c >= 'A' && c <= 'F') return c - 'A' + 10;
-            return -1;
-        };
+        static constexpr std::array<std::uint8_t, 256> kHexAny = []() consteval {
+            std::array<std::uint8_t, 256> t{};
+            t.fill(0xFFu);
+            for (int c = '0'; c <= '9'; ++c) t[static_cast<std::size_t>(c)] = static_cast<std::uint8_t>(c - '0');
+            for (int c = 'a'; c <= 'f'; ++c) t[static_cast<std::size_t>(c)] = static_cast<std::uint8_t>(c - 'a' + 10);
+            for (int c = 'A'; c <= 'F'; ++c) t[static_cast<std::size_t>(c)] = static_cast<std::uint8_t>(c - 'A' + 10);
+            return t;
+        }();
         Uuid out{};
         constexpr int positions[16] = {0, 2, 4, 6, 9, 11, 14, 16, 19, 21, 24, 26, 28, 30, 32, 34};
+        std::uint8_t err = 0;
         for (int i = 0; i < 16; ++i) {
-            int hi = hex_nibble(text[static_cast<std::size_t>(positions[i])]);
-            int lo = hex_nibble(text[static_cast<std::size_t>(positions[i] + 1)]);
-            if (hi < 0 || lo < 0) return std::nullopt;
+            const std::uint8_t hi = kHexAny[static_cast<std::uint8_t>(text[static_cast<std::size_t>(positions[i])])];
+            const std::uint8_t lo = kHexAny[static_cast<std::uint8_t>(text[static_cast<std::size_t>(positions[i] + 1)])];
+            err |= static_cast<std::uint8_t>(hi | lo);
             out.bytes[static_cast<std::size_t>(i)] = static_cast<std::uint8_t>((hi << 4) | lo);
         }
+        if ((err & 0xF0u) != 0) [[unlikely]] return std::nullopt;
         return out;
     }
 
     [[nodiscard]] static constexpr std::optional<Uuid> parse_exact_lower(std::string_view text) noexcept {
-        if (text.size() != 36) return std::nullopt;
-        for (char c : text) {
-            if (c >= 'A' && c <= 'F') return std::nullopt;
+        if (text.size() != 36 || text[8] != '-' || text[13] != '-' || text[18] != '-' || text[23] != '-') {
+            return std::nullopt;
         }
-        return parse(text);
+        static constexpr std::array<std::uint8_t, 256> kHexLo = []() consteval {
+            std::array<std::uint8_t, 256> t{};
+            t.fill(0xFFu);
+            for (int c = '0'; c <= '9'; ++c) t[static_cast<std::size_t>(c)] = static_cast<std::uint8_t>(c - '0');
+            for (int c = 'a'; c <= 'f'; ++c) t[static_cast<std::size_t>(c)] = static_cast<std::uint8_t>(c - 'a' + 10);
+            return t;
+        }();
+        Uuid out{};
+        constexpr int positions[16] = {0, 2, 4, 6, 9, 11, 14, 16, 19, 21, 24, 26, 28, 30, 32, 34};
+        std::uint8_t err = 0;
+        for (int i = 0; i < 16; ++i) {
+            const std::uint8_t hi = kHexLo[static_cast<std::uint8_t>(text[static_cast<std::size_t>(positions[i])])];
+            const std::uint8_t lo = kHexLo[static_cast<std::uint8_t>(text[static_cast<std::size_t>(positions[i] + 1)])];
+            err |= static_cast<std::uint8_t>(hi | lo);
+            out.bytes[static_cast<std::size_t>(i)] = static_cast<std::uint8_t>((hi << 4) | lo);
+        }
+        if ((err & 0xF0u) != 0) [[unlikely]] return std::nullopt;
+        return out;
     }
 
     [[nodiscard]] std::string to_string() const {
-        static constexpr char hex[] = "0123456789abcdef";
-        std::string s(36, '-');
-        constexpr int positions[16] = {0, 2, 4, 6, 9, 11, 14, 16, 19, 21, 24, 26, 28, 30, 32, 34};
-        for (int i = 0; i < 16; ++i) {
-            std::uint8_t b = bytes[static_cast<std::size_t>(i)];
-            s[static_cast<std::size_t>(positions[i])] = hex[b >> 4];
-            s[static_cast<std::size_t>(positions[i] + 1)] = hex[b & 0x0f];
-        }
+        static constexpr std::array<std::uint16_t, 256> kPair = []() consteval {
+            constexpr char d[] = "0123456789abcdef";
+            std::array<std::uint16_t, 256> tbl{};
+            for (std::size_t b = 0; b < 256; ++b) {
+                const auto c0 = static_cast<std::uint16_t>(static_cast<std::uint8_t>(d[b >> 4]));
+                const auto c1 = static_cast<std::uint16_t>(static_cast<std::uint8_t>(d[b & 0x0Fu]));
+                tbl[b] = (std::endian::native == std::endian::little)
+                    ? static_cast<std::uint16_t>(c0 | (c1 << 8))
+                    : static_cast<std::uint16_t>((c0 << 8) | c1);
+            }
+            return tbl;
+        }();
+        std::string s;
+        s.resize_and_overwrite(36, [this](char* dst, std::size_t) noexcept -> std::size_t {
+            constexpr int positions[16] = {0, 2, 4, 6, 9, 11, 14, 16, 19, 21, 24, 26, 28, 30, 32, 34};
+            for (int i = 0; i < 16; ++i) {
+                const std::uint16_t pair = kPair[bytes[static_cast<std::size_t>(i)]];
+                std::memcpy(dst + positions[i], &pair, 2);
+            }
+            dst[8] = '-';
+            dst[13] = '-';
+            dst[18] = '-';
+            dst[23] = '-';
+            return 36;
+        });
         return s;
     }
 };
@@ -426,8 +463,43 @@ void base64_encode_simd(char* dst, const std::uint8_t* src, std::size_t full_tri
 }
 
 [[nodiscard]] inline std::string format_iso8601_utc(std::int64_t unix_ms) {
-    auto tp = std::chrono::sys_time<std::chrono::milliseconds>{std::chrono::milliseconds{unix_ms}};
-    return std::format("{:%Y-%m-%dT%H:%M:%S}Z", tp);
+    using namespace std::chrono;
+    const sys_time<milliseconds> tp{milliseconds{unix_ms}};
+    constexpr sys_days kFirst = year{0} / January / 1;
+    constexpr sys_days kLimit = year{10000} / January / 1;
+    if (tp < kFirst || tp >= kLimit) [[unlikely]] {
+        return std::format("{:%Y-%m-%dT%H:%M:%S}Z", tp);
+    }
+    const auto day_point = floor<days>(tp);
+    const year_month_day date{day_point};
+    const hh_mm_ss clock{tp - day_point};
+    const auto y = static_cast<unsigned>(static_cast<int>(date.year()));
+    const auto ms = static_cast<unsigned>(clock.subseconds().count());
+    std::string out;
+    out.resize_and_overwrite(24, [&](char* dst, std::size_t) noexcept -> std::size_t {
+        auto put2 = [dst](int i, unsigned n) noexcept {
+            dst[i] = static_cast<char>('0' + n / 10u);
+            dst[i + 1] = static_cast<char>('0' + n % 10u);
+        };
+        put2(0, y / 100u);
+        put2(2, y % 100u);
+        dst[4] = '-';
+        put2(5, static_cast<unsigned>(date.month()));
+        dst[7] = '-';
+        put2(8, static_cast<unsigned>(date.day()));
+        dst[10] = 'T';
+        put2(11, static_cast<unsigned>(clock.hours().count()));
+        dst[13] = ':';
+        put2(14, static_cast<unsigned>(clock.minutes().count()));
+        dst[16] = ':';
+        put2(17, static_cast<unsigned>(clock.seconds().count()));
+        dst[19] = '.';
+        dst[20] = static_cast<char>('0' + ms / 100u);
+        put2(21, ms % 100u);
+        dst[23] = 'Z';
+        return 24;
+    });
+    return out;
 }
 
 // Little-endian & Big-endian unaligned load/store (generic template + named aliases)
@@ -555,8 +627,10 @@ inline void to_lower_hex_into(char* dst, std::span<const std::uint8_t> data) noe
 
 [[nodiscard]] inline std::string to_lower_hex(std::span<const std::uint8_t> data) {
     std::string out;
-    out.resize(data.size() * 2);
-    to_lower_hex_into(out.data(), data);
+    out.resize_and_overwrite(data.size() * 2, [data](char* dst, std::size_t n) noexcept -> std::size_t {
+        to_lower_hex_into(dst, data);
+        return n;
+    });
     return out;
 }
 
@@ -611,38 +685,38 @@ inline void to_lower_hex_into(char* dst, std::span<const std::uint8_t> data) noe
     const std::size_t rem = n - full * 3;
     const std::size_t out_len = full * 4 + (rem == 0 ? 0 : (pad ? 4 : (rem + 1)));
     std::string out;
-    out.resize(out_len);
-    char* dst = out.data();
-    const std::uint8_t* src = data.data();
-
+    out.resize_and_overwrite(out_len, [&](char* dst, std::size_t) noexcept -> std::size_t {
+        const std::uint8_t* src = data.data();
 #if (defined(__aarch64__) || defined(__ARM_NEON)) || ((defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__))
-    if (full >= 16) {
-        detail::base64_encode_simd(dst, src, full, url_safe);
-        src += full * 3;
-        dst += full * 4;
-    } else
+        if (full >= 8) {
+            detail::base64_encode_simd(dst, src, full, url_safe);
+            src += full * 3;
+            dst += full * 4;
+        } else
 #endif
-    for (std::size_t i = 0; i < full; ++i) {
-        std::uint32_t v = (std::uint32_t{src[0]} << 16) | (std::uint32_t{src[1]} << 8) | std::uint32_t{src[2]};
-        dst[0] = tbl[(v >> 18) & 0x3Fu];
-        dst[1] = tbl[(v >> 12) & 0x3Fu];
-        dst[2] = tbl[(v >> 6) & 0x3Fu];
-        dst[3] = tbl[v & 0x3Fu];
-        src += 3;
-        dst += 4;
-    }
-    if (rem == 1) {
-        std::uint32_t v = std::uint32_t{src[0]} << 16;
-        dst[0] = tbl[(v >> 18) & 0x3Fu];
-        dst[1] = tbl[(v >> 12) & 0x3Fu];
-        if (pad) { dst[2] = '='; dst[3] = '='; }
-    } else if (rem == 2) {
-        std::uint32_t v = (std::uint32_t{src[0]} << 16) | (std::uint32_t{src[1]} << 8);
-        dst[0] = tbl[(v >> 18) & 0x3Fu];
-        dst[1] = tbl[(v >> 12) & 0x3Fu];
-        dst[2] = tbl[(v >> 6) & 0x3Fu];
-        if (pad) dst[3] = '=';
-    }
+        for (std::size_t i = 0; i < full; ++i) {
+            std::uint32_t v = (std::uint32_t{src[0]} << 16) | (std::uint32_t{src[1]} << 8) | std::uint32_t{src[2]};
+            dst[0] = tbl[(v >> 18) & 0x3Fu];
+            dst[1] = tbl[(v >> 12) & 0x3Fu];
+            dst[2] = tbl[(v >> 6) & 0x3Fu];
+            dst[3] = tbl[v & 0x3Fu];
+            src += 3;
+            dst += 4;
+        }
+        if (rem == 1) {
+            std::uint32_t v = std::uint32_t{src[0]} << 16;
+            dst[0] = tbl[(v >> 18) & 0x3Fu];
+            dst[1] = tbl[(v >> 12) & 0x3Fu];
+            if (pad) { dst[2] = '='; dst[3] = '='; }
+        } else if (rem == 2) {
+            std::uint32_t v = (std::uint32_t{src[0]} << 16) | (std::uint32_t{src[1]} << 8);
+            dst[0] = tbl[(v >> 18) & 0x3Fu];
+            dst[1] = tbl[(v >> 12) & 0x3Fu];
+            dst[2] = tbl[(v >> 6) & 0x3Fu];
+            if (pad) dst[3] = '=';
+        }
+        return out_len;
+    });
     return out;
 }
 
@@ -650,26 +724,32 @@ inline void to_lower_hex_into(char* dst, std::span<const std::uint8_t> data) noe
     return base64_encode(data, true, false);
 }
 
-[[nodiscard]] inline std::optional<std::vector<std::uint8_t>> base64_decode(std::string_view input, bool url_safe = false, bool allow_padding = true) {
+[[nodiscard]] inline bool base64_decode_into(
+    std::string_view input,
+    std::span<std::uint8_t> dst_buf,
+    std::size_t& out_len,
+    bool url_safe = false,
+    bool allow_padding = true) noexcept {
     const auto& tbl = url_safe ? detail::B64DecodeUrl : detail::B64DecodeStd;
     std::size_t len = input.size();
     std::size_t pad = 0;
     if (allow_padding) {
         while (len > 0 && input[len - 1] == '=') { ++pad; --len; }
-        if (pad > 2 || (pad > 0 && ((len + pad) & 3uz) != 0)) return std::nullopt;
+        if (pad > 2 || (pad > 0 && ((len + pad) & 3uz) != 0)) return false;
     }
-    if ((len & 3uz) == 1) return std::nullopt;
+    if ((len & 3uz) == 1) return false;
 
     const std::size_t quads = len >> 2;
     const std::size_t rem = len & 3uz;
-    const std::size_t out_len = quads * 3 + (rem == 2 ? 1 : (rem == 3 ? 2 : 0));
-    std::vector<std::uint8_t> out(out_len);
+    const std::size_t decoded_len = quads * 3 + (rem == 2 ? 1 : (rem == 3 ? 2 : 0));
+    if (decoded_len > dst_buf.size()) return false;
+    out_len = decoded_len;
     const auto* src = reinterpret_cast<const std::uint8_t*>(input.data());
-    std::uint8_t* dst = out.data();
+    std::uint8_t* dst = dst_buf.data();
 
 #if (defined(__aarch64__) || defined(__ARM_NEON)) || ((defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__))
     if (quads >= 16) {
-        if (!detail::base64_decode_simd(dst, src, quads, url_safe)) [[unlikely]] return std::nullopt;
+        if (!detail::base64_decode_simd(dst, src, quads, url_safe)) [[unlikely]] return false;
         src += quads * 4;
         dst += quads * 3;
     } else
@@ -679,7 +759,7 @@ inline void to_lower_hex_into(char* dst, std::span<const std::uint8_t> data) noe
         std::uint8_t b = tbl[src[1]];
         std::uint8_t c = tbl[src[2]];
         std::uint8_t d = tbl[src[3]];
-        if (((a | b | c | d) & 0xC0u) != 0) [[unlikely]] return std::nullopt;
+        if (((a | b | c | d) & 0xC0u) != 0) [[unlikely]] return false;
         std::uint32_t v = (std::uint32_t{a} << 18) | (std::uint32_t{b} << 12) |
                           (std::uint32_t{c} << 6) | std::uint32_t{d};
         dst[0] = static_cast<std::uint8_t>(v >> 16);
@@ -690,16 +770,25 @@ inline void to_lower_hex_into(char* dst, std::span<const std::uint8_t> data) noe
     }
     if (rem == 2) {
         std::uint8_t a = tbl[src[0]], b = tbl[src[1]];
-        if (((a | b) & 0xC0u) != 0 || (b & 0x0Fu) != 0) return std::nullopt;
+        if (((a | b) & 0xC0u) != 0 || (b & 0x0Fu) != 0) return false;
         std::uint32_t v = (std::uint32_t{a} << 18) | (std::uint32_t{b} << 12);
         dst[0] = static_cast<std::uint8_t>(v >> 16);
     } else if (rem == 3) {
         std::uint8_t a = tbl[src[0]], b = tbl[src[1]], c = tbl[src[2]];
-        if (((a | b | c) & 0xC0u) != 0 || (c & 0x03u) != 0) return std::nullopt;
+        if (((a | b | c) & 0xC0u) != 0 || (c & 0x03u) != 0) return false;
         std::uint32_t v = (std::uint32_t{a} << 18) | (std::uint32_t{b} << 12) | (std::uint32_t{c} << 6);
         dst[0] = static_cast<std::uint8_t>(v >> 16);
         dst[1] = static_cast<std::uint8_t>(v >> 8);
     }
+    return true;
+}
+
+[[nodiscard]] inline std::optional<std::vector<std::uint8_t>> base64_decode(std::string_view input, bool url_safe = false, bool allow_padding = true) {
+    const std::size_t max_len = ((input.size() + 3uz) >> 2) * 3uz;
+    std::vector<std::uint8_t> out(max_len);
+    std::size_t decoded_len = 0;
+    if (!base64_decode_into(input, out, decoded_len, url_safe, allow_padding)) [[unlikely]] return std::nullopt;
+    out.resize(decoded_len);
     return out;
 }
 
@@ -2125,12 +2214,21 @@ public:
         if (bytes.size() != kRegisters) return 0;
         constexpr double m = static_cast<double>(kRegisters);
         constexpr double alpha_m = 0.7213 / (1.0 + 1.079 / m);
+        static constexpr std::array<double, 64> kInvPow2 = []() consteval {
+            std::array<double, 64> t{};
+            double p = 1.0;
+            for (std::size_t i = 0; i < 64; ++i) {
+                t[i] = p;
+                p *= 0.5;
+            }
+            return t;
+        }();
         double sum = 0.0;
         std::size_t zeros = 0;
         for (std::uint8_t r : bytes) {
-            if (r == 0) {
-                ++zeros;
-                sum += 1.0;
+            zeros += (r == 0);
+            if (r < 64u) [[likely]] {
+                sum += kInvPow2[r];
             } else {
                 sum += std::ldexp(1.0, -static_cast<int>(r));
             }

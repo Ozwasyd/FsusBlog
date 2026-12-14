@@ -369,7 +369,7 @@ private:
         std::size_t hash_len = 48;
         bool active = false;
 
-        void init(std::uint16_t cipher, std::span<const std::uint8_t> secret) noexcept;
+        void init(std::uint16_t cipher, std::span<const std::uint8_t> secret, bool light_ghash = false) noexcept;
         void rotate(std::uint16_t cipher) noexcept;
         void wipe() noexcept;
     };
@@ -474,7 +474,7 @@ private:
         std::size_t hash_len = 48;
         bool active = false;
 
-        void init(std::uint16_t cipher, std::span<const std::uint8_t> secret) noexcept;
+        void init(std::uint16_t cipher, std::span<const std::uint8_t> secret, bool light_ghash = false) noexcept;
         void rotate(std::uint16_t cipher) noexcept;
         void wipe() noexcept;
     };

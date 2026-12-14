@@ -78,41 +78,93 @@ constexpr std::array<std::uint64_t, 24> kKeccakRc = {
     0x8000000080008081ULL, 0x8000000000008080ULL, 0x0000000080000001ULL, 0x8000000080008008ULL,
 };
 
-constexpr std::array<int, 24> kKeccakRho = {
-    1,  3,  6,  10, 15, 21, 28, 36, 45, 55, 2,  14,
-    27, 41, 56, 8,  25, 43, 62, 18, 39, 61, 20, 44,
-};
-
-constexpr std::array<int, 24> kKeccakPi = {
-    10, 7,  11, 17, 18, 3, 5,  16, 8,  21, 24, 4,
-    15, 23, 19, 13, 12, 2, 20, 14, 22, 9,  6,  1,
-};
-
+// Fully unrolled 2-round register-resident Keccak-f[1600] (zero LUT loads, immediate rotations, BIC/ANDN chi).
 [[maybe_unused]] void keccak_f1600_scalar(std::uint64_t st[25]) noexcept {
-    std::uint64_t bc[5];
-    for (int r = 0; r < 24; ++r) {
-        for (int i = 0; i < 5; ++i) {
-            bc[i] = st[i] ^ st[i + 5] ^ st[i + 10] ^ st[i + 15] ^ st[i + 20];
-        }
-        for (int i = 0; i < 5; ++i) {
-            const std::uint64_t t = bc[(i + 4) % 5] ^ std::rotl(bc[(i + 1) % 5], 1);
-            for (int j = 0; j < 25; j += 5) st[j + i] ^= t;
-        }
-        std::uint64_t t = st[1];
-        for (int i = 0; i < 24; ++i) {
-            const int j = kKeccakPi[static_cast<std::size_t>(i)];
-            bc[0] = st[j];
-            st[j] = std::rotl(t, kKeccakRho[static_cast<std::size_t>(i)]);
-            t = bc[0];
-        }
-        for (int j = 0; j < 25; j += 5) {
-            for (int i = 0; i < 5; ++i) bc[i] = st[j + i];
-            for (int i = 0; i < 5; ++i) {
-                st[j + i] ^= (~bc[(i + 1) % 5]) & bc[(i + 2) % 5];
-            }
-        }
-        st[0] ^= kKeccakRc[static_cast<std::size_t>(r)];
+    std::uint64_t a0  = st[0],  a1  = st[1],  a2  = st[2],  a3  = st[3],  a4  = st[4];
+    std::uint64_t a5  = st[5],  a6  = st[6],  a7  = st[7],  a8  = st[8],  a9  = st[9];
+    std::uint64_t a10 = st[10], a11 = st[11], a12 = st[12], a13 = st[13], a14 = st[14];
+    std::uint64_t a15 = st[15], a16 = st[16], a17 = st[17], a18 = st[18], a19 = st[19];
+    std::uint64_t a20 = st[20], a21 = st[21], a22 = st[22], a23 = st[23], a24 = st[24];
+    std::uint64_t e0,  e1,  e2,  e3,  e4,  e5,  e6,  e7,  e8,  e9;
+    std::uint64_t e10, e11, e12, e13, e14, e15, e16, e17, e18, e19;
+    std::uint64_t e20, e21, e22, e23, e24;
+
+    #define KECCAK_ROUND(s, o, rc)                                                                           \
+        do {                                                                                                 \
+            const std::uint64_t c0_ = s##0 ^ s##5 ^ s##10 ^ s##15 ^ s##20;                                   \
+            const std::uint64_t c1_ = s##1 ^ s##6 ^ s##11 ^ s##16 ^ s##21;                                   \
+            const std::uint64_t c2_ = s##2 ^ s##7 ^ s##12 ^ s##17 ^ s##22;                                   \
+            const std::uint64_t c3_ = s##3 ^ s##8 ^ s##13 ^ s##18 ^ s##23;                                   \
+            const std::uint64_t c4_ = s##4 ^ s##9 ^ s##14 ^ s##19 ^ s##24;                                   \
+            const std::uint64_t d0_ = c4_ ^ std::rotl(c1_, 1);                                               \
+            const std::uint64_t d1_ = c0_ ^ std::rotl(c2_, 1);                                               \
+            const std::uint64_t d2_ = c1_ ^ std::rotl(c3_, 1);                                               \
+            const std::uint64_t d3_ = c2_ ^ std::rotl(c4_, 1);                                               \
+            const std::uint64_t d4_ = c3_ ^ std::rotl(c0_, 1);                                               \
+            std::uint64_t b0_, b1_, b2_, b3_, b4_;                                                           \
+            b0_ = s##0 ^ d0_;                                                                                \
+            b1_ = std::rotl(s##6  ^ d1_, 44);                                                                \
+            b2_ = std::rotl(s##12 ^ d2_, 43);                                                                \
+            b3_ = std::rotl(s##18 ^ d3_, 21);                                                                \
+            b4_ = std::rotl(s##24 ^ d4_, 14);                                                                \
+            o##0 = b0_ ^ ((~b1_) & b2_) ^ (rc);                                                              \
+            o##1 = b1_ ^ ((~b2_) & b3_);                                                                     \
+            o##2 = b2_ ^ ((~b3_) & b4_);                                                                     \
+            o##3 = b3_ ^ ((~b4_) & b0_);                                                                     \
+            o##4 = b4_ ^ ((~b0_) & b1_);                                                                     \
+            b0_ = std::rotl(s##3  ^ d3_, 28);                                                                \
+            b1_ = std::rotl(s##9  ^ d4_, 20);                                                                \
+            b2_ = std::rotl(s##10 ^ d0_, 3);                                                                 \
+            b3_ = std::rotl(s##16 ^ d1_, 45);                                                                \
+            b4_ = std::rotl(s##22 ^ d2_, 61);                                                                \
+            o##5 = b0_ ^ ((~b1_) & b2_);                                                                     \
+            o##6 = b1_ ^ ((~b2_) & b3_);                                                                     \
+            o##7 = b2_ ^ ((~b3_) & b4_);                                                                     \
+            o##8 = b3_ ^ ((~b4_) & b0_);                                                                     \
+            o##9 = b4_ ^ ((~b0_) & b1_);                                                                     \
+            b0_ = std::rotl(s##1  ^ d1_, 1);                                                                 \
+            b1_ = std::rotl(s##7  ^ d2_, 6);                                                                 \
+            b2_ = std::rotl(s##13 ^ d3_, 25);                                                                \
+            b3_ = std::rotl(s##19 ^ d4_, 8);                                                                 \
+            b4_ = std::rotl(s##20 ^ d0_, 18);                                                                \
+            o##10 = b0_ ^ ((~b1_) & b2_);                                                                    \
+            o##11 = b1_ ^ ((~b2_) & b3_);                                                                    \
+            o##12 = b2_ ^ ((~b3_) & b4_);                                                                    \
+            o##13 = b3_ ^ ((~b4_) & b0_);                                                                    \
+            o##14 = b4_ ^ ((~b0_) & b1_);                                                                    \
+            b0_ = std::rotl(s##4  ^ d4_, 27);                                                                \
+            b1_ = std::rotl(s##5  ^ d0_, 36);                                                                \
+            b2_ = std::rotl(s##11 ^ d1_, 10);                                                                \
+            b3_ = std::rotl(s##17 ^ d2_, 15);                                                                \
+            b4_ = std::rotl(s##23 ^ d3_, 56);                                                                \
+            o##15 = b0_ ^ ((~b1_) & b2_);                                                                    \
+            o##16 = b1_ ^ ((~b2_) & b3_);                                                                    \
+            o##17 = b2_ ^ ((~b3_) & b4_);                                                                    \
+            o##18 = b3_ ^ ((~b4_) & b0_);                                                                    \
+            o##19 = b4_ ^ ((~b0_) & b1_);                                                                    \
+            b0_ = std::rotl(s##2  ^ d2_, 62);                                                                \
+            b1_ = std::rotl(s##8  ^ d3_, 55);                                                                \
+            b2_ = std::rotl(s##14 ^ d4_, 39);                                                                \
+            b3_ = std::rotl(s##15 ^ d0_, 41);                                                                \
+            b4_ = std::rotl(s##21 ^ d1_, 2);                                                                 \
+            o##20 = b0_ ^ ((~b1_) & b2_);                                                                    \
+            o##21 = b1_ ^ ((~b2_) & b3_);                                                                    \
+            o##22 = b2_ ^ ((~b3_) & b4_);                                                                    \
+            o##23 = b3_ ^ ((~b4_) & b0_);                                                                    \
+            o##24 = b4_ ^ ((~b0_) & b1_);                                                                    \
+        } while (0)
+
+    for (std::size_t r = 0; r < 24; r += 2) {
+        KECCAK_ROUND(a, e, kKeccakRc[r]);
+        KECCAK_ROUND(e, a, kKeccakRc[r + 1]);
     }
+    #undef KECCAK_ROUND
+
+    st[0]  = a0;  st[1]  = a1;  st[2]  = a2;  st[3]  = a3;  st[4]  = a4;
+    st[5]  = a5;  st[6]  = a6;  st[7]  = a7;  st[8]  = a8;  st[9]  = a9;
+    st[10] = a10; st[11] = a11; st[12] = a12; st[13] = a13; st[14] = a14;
+    st[15] = a15; st[16] = a16; st[17] = a17; st[18] = a18; st[19] = a19;
+    st[20] = a20; st[21] = a21; st[22] = a22; st[23] = a23; st[24] = a24;
 }
 
 #if defined(__aarch64__) && !defined(__ARM_FEATURE_SHA3)

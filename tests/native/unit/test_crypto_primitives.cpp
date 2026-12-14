@@ -1114,10 +1114,188 @@ void test_phase37_rsa1024_asm_and_edges() {
     std::cout << "  [PASS] Phase 37 RSA-1024 CRT ARM64 ASM, Extreme Carry Moduli & CT dudect Verification\n";
 }
 
+void test_phase4_fast_paths_parity() {
+    std::vector<std::uint8_t> data(320);
+    for (std::size_t i = 0; i < data.size(); ++i) {
+        data[i] = static_cast<std::uint8_t>((i * 73u + 19u) & 0xFFu);
+    }
+
+    // 1. Single-shot SHA-256 / SHA-384 / SHA-512 vs 1-byte streaming parity across all block boundaries (0..265)
+    for (std::size_t len = 0; len <= 265; ++len) {
+        const auto sp = std::span<const std::uint8_t>(data.data(), len);
+        crypto::Sha256 s256;
+        crypto::Sha384 s384;
+        crypto::Sha512 s512;
+        for (std::size_t i = 0; i < len; ++i) {
+            const auto one = sp.subspan(i, 1);
+            s256.update(one);
+            s384.update(one);
+            s512.update(one);
+        }
+        check(crypto::Sha256::hash(sp) == s256.finalize(), "Sha256::hash parity across block boundaries");
+        check(crypto::Sha384::hash(sp) == s384.finalize(), "Sha384::hash parity across block boundaries");
+        check(crypto::Sha512::hash(sp) == s512.finalize(), "Sha512::hash parity across block boundaries");
+    }
+
+    // 2. HMAC-SHA256 / SHA384 / SHA512 & HKDF-Expand single-block fast paths vs reference streaming
+    auto ref_hmac256 = [](std::span<const std::uint8_t> key, std::span<const std::uint8_t> msg) {
+        std::array<std::uint8_t, 64> kp{};
+        if (key.size() > 64) {
+            auto h = crypto::Sha256::hash(key);
+            std::memcpy(kp.data(), h.data(), h.size());
+        } else if (!key.empty()) {
+            std::memcpy(kp.data(), key.data(), key.size());
+        }
+        std::array<std::uint8_t, 64> ip{}, op{};
+        for (std::size_t i = 0; i < 64; ++i) { ip[i] = kp[i] ^ 0x36u; op[i] = kp[i] ^ 0x5Cu; }
+        crypto::Sha256 in; in.update(ip); in.update(msg); auto ih = in.finalize();
+        crypto::Sha256 out; out.update(op); out.update(ih); return out.finalize();
+    };
+    auto ref_hmac384 = [](std::span<const std::uint8_t> key, std::span<const std::uint8_t> msg) {
+        std::array<std::uint8_t, 128> kp{};
+        if (key.size() > 128) {
+            auto h = crypto::Sha384::hash(key);
+            std::memcpy(kp.data(), h.data(), h.size());
+        } else if (!key.empty()) {
+            std::memcpy(kp.data(), key.data(), key.size());
+        }
+        std::array<std::uint8_t, 128> ip{}, op{};
+        for (std::size_t i = 0; i < 128; ++i) { ip[i] = kp[i] ^ 0x36u; op[i] = kp[i] ^ 0x5Cu; }
+        crypto::Sha384 in; in.update(ip); in.update(msg); auto ih = in.finalize();
+        crypto::Sha384 out; out.update(op); out.update(ih); return out.finalize();
+    };
+    auto ref_hmac512 = [](std::span<const std::uint8_t> key, std::span<const std::uint8_t> msg) {
+        std::array<std::uint8_t, 128> kp{};
+        if (key.size() > 128) {
+            auto h = crypto::Sha512::hash(key);
+            std::memcpy(kp.data(), h.data(), h.size());
+        } else if (!key.empty()) {
+            std::memcpy(kp.data(), key.data(), key.size());
+        }
+        std::array<std::uint8_t, 128> ip{}, op{};
+        for (std::size_t i = 0; i < 128; ++i) { ip[i] = kp[i] ^ 0x36u; op[i] = kp[i] ^ 0x5Cu; }
+        crypto::Sha512 in; in.update(ip); in.update(msg); auto ih = in.finalize();
+        crypto::Sha512 out; out.update(op); out.update(ih); return out.finalize();
+    };
+
+    for (const std::size_t klen : {0uz, 16uz, 32uz, 48uz, 64uz, 65uz, 128uz, 130uz}) {
+        const auto k = std::span<const std::uint8_t>(data.data() + 3, klen);
+        for (const std::size_t mlen : {0uz, 1uz, 54uz, 55uz, 56uz, 64uz, 110uz, 111uz, 112uz, 128uz, 239uz, 240uz, 260uz}) {
+            const auto m = std::span<const std::uint8_t>(data.data() + 11, mlen);
+            check(crypto::hmac_sha256(k, m) == ref_hmac256(k, m), "hmac_sha256 fast path parity");
+            check(crypto::hmac_sha384(k, m) == ref_hmac384(k, m), "hmac_sha384 fast path parity");
+            check(crypto::hmac_sha512(k, m) == ref_hmac512(k, m), "hmac_sha512 fast path parity");
+        }
+    }
+
+    std::array<std::uint8_t, 32> prk256{};
+    std::array<std::uint8_t, 48> prk384{};
+    std::memcpy(prk256.data(), data.data(), 32);
+    std::memcpy(prk384.data(), data.data() + 5, 48);
+    for (const std::size_t ilen : {0uz, 1uz, 32uz, 53uz, 54uz, 55uz, 109uz, 110uz, 111uz, 128uz}) {
+        const auto info = std::span<const std::uint8_t>(data.data() + 17, ilen);
+        std::vector<std::uint8_t> info1(info.begin(), info.end());
+        info1.push_back(1u);
+        const auto t1_256 = ref_hmac256(prk256, info1);
+        const auto t1_384 = ref_hmac384(prk384, info1);
+        for (const std::size_t olen : {1uz, 16uz, 32uz, 48uz}) {
+            std::vector<std::uint8_t> out256(olen), out384(olen);
+            if (olen <= 32) {
+                crypto::hkdf_expand_sha256(prk256, info, out256);
+                check(std::memcmp(out256.data(), t1_256.data(), olen) == 0, "hkdf_expand_sha256 single-block parity");
+            }
+            crypto::hkdf_expand_sha384(prk384, info, out384);
+            check(std::memcmp(out384.data(), t1_384.data(), olen) == 0, "hkdf_expand_sha384 single-block parity");
+        }
+    }
+
+    // 3. AesGcmContext::init_aes128_light & init_aes256_light exact parity vs full H^1..H^8 contexts
+    {
+        std::array<std::uint8_t, 16> k128{};
+        std::array<std::uint8_t, 32> k256{};
+        std::array<std::uint8_t, 12> nonce{};
+        std::memcpy(k128.data(), data.data(), 16);
+        std::memcpy(k256.data(), data.data() + 16, 32);
+        std::memcpy(nonce.data(), data.data() + 48, 12);
+        const auto aad = std::span<const std::uint8_t>(data.data() + 60, 29);
+
+        crypto::AesGcmContext full128, light128, full256, light256;
+        full128.init_aes128(k128);
+        light128.init_aes128_light(k128);
+        full256.init_aes256(k256);
+        light256.init_aes256_light(k256);
+
+        for (const std::size_t plen : {0uz, 1uz, 15uz, 16uz, 31uz, 63uz, 64uz, 127uz, 128uz, 144uz, 256uz, 271uz}) {
+            const auto pt = std::span<const std::uint8_t>(data.data(), plen);
+            std::vector<std::uint8_t> cf(plen), cl(plen), pf(plen), pl(plen);
+            std::array<std::uint8_t, 16> tf{}, tl{};
+
+            full128.seal(nonce, aad, pt, cf.data(), tf);
+            light128.seal(nonce, aad, pt, cl.data(), tl);
+            check(cf == cl && tf == tl, "AES-128-GCM light seal exact parity");
+            check(light128.open(nonce, aad, cl, tl, pl.data()) && std::ranges::equal(pl, pt),
+                  "AES-128-GCM light open disjoint parity");
+            check(light128.open(nonce, aad, cl, tl, cl.data()) && std::ranges::equal(cl, pt),
+                  "AES-128-GCM light open in-place parity");
+
+            full256.seal(nonce, aad, pt, cf.data(), tf);
+            light256.seal(nonce, aad, pt, cl.data(), tl);
+            check(cf == cl && tf == tl, "AES-256-GCM light seal exact parity");
+            check(light256.open(nonce, aad, cl, tl, pl.data()) && std::ranges::equal(pl, pt),
+                  "AES-256-GCM light open disjoint parity");
+            check(light256.open(nonce, aad, cl, tl, cl.data()) && std::ranges::equal(cl, pt),
+                  "AES-256-GCM light open in-place parity");
+        }
+    }
+
+    // 4. base64_decode_into + Uuid + format_iso8601_utc parity
+    {
+        std::array<std::uint8_t, 128> stack_dst{};
+        for (std::size_t n = 0; n <= 72; ++n) {
+            const auto sub = std::span<const std::uint8_t>(data.data() + 7, n);
+            const auto enc = base64url_encode(sub);
+            std::size_t out_len = 0;
+            check(base64_decode_into(enc, stack_dst, out_len, true, false) &&
+                      out_len == n && std::memcmp(stack_dst.data(), sub.data(), n) == 0,
+                  "base64_decode_into url-safe parity");
+            const auto enc_std = base64_encode(sub, false, true);
+            check(base64_decode_into(enc_std, stack_dst, out_len, false, true) &&
+                      out_len == n && std::memcmp(stack_dst.data(), sub.data(), n) == 0,
+                  "base64_decode_into standard padded parity");
+        }
+        std::size_t out_len = 999;
+        check(!base64_decode_into("AAAA", std::span<std::uint8_t>(stack_dst.data(), 2), out_len, false, true),
+              "base64_decode_into rejects undersized output buffer");
+
+        const auto u = Uuid::parse("0190c8a4-7b2e-7f12-89ab-cdef01234567");
+        check(u.has_value() && u->to_string() == "0190c8a4-7b2e-7f12-89ab-cdef01234567", "Uuid LUT roundtrip");
+        check(Uuid::parse("0190C8A4-7B2E-7F12-89AB-CDEF01234567").has_value(), "Uuid::parse accepts uppercase");
+        check(!Uuid::parse_exact_lower("0190C8A4-7B2E-7F12-89AB-CDEF01234567").has_value(),
+              "Uuid::parse_exact_lower rejects uppercase");
+        check(Uuid::parse_exact_lower("0190c8a4-7b2e-7f12-89ab-cdef01234567") == u,
+              "Uuid::parse_exact_lower matches Uuid::parse");
+
+        for (const std::int64_t ms : {
+                 0LL, 1LL, -1LL, -1000LL, -1001LL,
+                 1709251199999LL, // 2024-02-29T23:59:59.999Z (leap day)
+                 1709251200000LL, // 2024-03-01T00:00:00.000Z
+                 253402300799999LL, // 9999-12-31T23:59:59.999Z
+                 -62167219200000LL, // 0000-01-01T00:00:00.000Z
+             }) {
+            const auto tp = std::chrono::sys_time<std::chrono::milliseconds>{std::chrono::milliseconds{ms}};
+            const auto expected = std::format("{:%Y-%m-%dT%H:%M:%S}Z", tp);
+            check(format_iso8601_utc(ms) == expected, "format_iso8601_utc exact std::format parity");
+        }
+    }
+
+    std::cout << "  [PASS] Phase 4 Fast-Path Differential Parity (SHA2/HMAC/HKDF/AES-GCM-Light/Base64/UUID/ISO8601)\n";
+}
+
 const fsus::test::Registrar reg_p256_boundary{"crypto", "p256_order_minus_one", fsus::test::Tier::Fast, test_p256_order_minus_one};
 const fsus::test::Registrar reg_p256{"crypto", "p256_rfc6979_vectors", fsus::test::Tier::Fast, test_p256_rfc6979_vectors};
 const fsus::test::Registrar reg_primitives{"crypto", "low_level_primitives", fsus::test::Tier::Fast, test_low_level_primitives_and_crypto};
 const fsus::test::Registrar reg_phase33{"crypto", "phase33_ecc_rsa_safegcd_asm", fsus::test::Tier::Fast, test_phase33_ecc_rsa_safegcd_asm};
 const fsus::test::Registrar reg_phase37{"crypto", "phase37_rsa1024_asm_and_edges", fsus::test::Tier::Fast, test_phase37_rsa1024_asm_and_edges};
+const fsus::test::Registrar reg_phase4{"crypto", "phase4_fast_paths_parity", fsus::test::Tier::Fast, test_phase4_fast_paths_parity};
 
 } // namespace
