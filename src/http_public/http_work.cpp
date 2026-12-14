@@ -72,7 +72,7 @@ void Pool::run() noexcept {
             // Register as an actively spinning worker so producers can hand off single tasks
             // without paying a kernel futex/ulock wake on already-parked sibling workers.
             wait_state_.fetch_add(kSpinOne, std::memory_order_relaxed);
-            for (unsigned spin = 0; spin < 256; ++spin) {
+            for (unsigned spin = 0; spin < 64; ++spin) {
                 cpu_pause();
                 got = pop(task);
                 if (got) break;

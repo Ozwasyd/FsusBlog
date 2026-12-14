@@ -269,8 +269,9 @@ private:
 };
 
 // Bounded 256-entry 64-shard 4-way wait-free RCU cache for related reading AEDS frames.
-// Reactor probes take a wait-free RCU guard and scan 4 contiguous entries in one 128B cache line
-// (0 mutex locks, 0 CAS writes, 0 shared_ptr refcount bounces via try_get_blob_borrowed).
+// Uses a single WaitFreeStripedRcu root (minimal PublicSnapshot construction/reclamation cost)
+// whose 64x4 table is allocated lazily on first write; reactor probes scan 4 contiguous entries
+// inside one 128B cache line with 0 mutex locks and 0 CAS writes.
 class RelatedReadingLru {
 public:
     static constexpr std::size_t MaxEntries = 256;
@@ -296,16 +297,14 @@ private:
         std::int32_t article_id = 0;
         std::shared_ptr<const PrecompressedBlob> blob;
     };
-    using ShardTable = std::array<Entry, Ways>;
-    struct alignas(kCacheLine) Shard {
-        WaitFreeStripedRcu<ShardTable, 32, 8> rcu;
-        FastParkingMutex writer_mu;
-        std::shared_ptr<const ShardTable> canonical;
-    };
+    using Bucket = std::array<Entry, Ways>;
+    using Table = std::array<Bucket, NumShards>;
     static constexpr std::size_t shard_index(std::int32_t article_id) noexcept {
         return static_cast<std::size_t>(static_cast<std::uint32_t>(article_id) & (NumShards - 1u));
     }
-    mutable std::array<Shard, NumShards> shards_{};
+    mutable WaitFreeStripedRcu<Table, 16, 8> table_rcu_{};
+    mutable FastParkingMutex writer_mu_{};
+    std::shared_ptr<const Table> canonical_{};
 };
 
 // Bounded reuse with worker-only admission for filtered list pages. The snapshot instance, not

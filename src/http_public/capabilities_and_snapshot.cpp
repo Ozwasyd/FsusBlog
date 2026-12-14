@@ -1650,10 +1650,9 @@ std::shared_ptr<const PrecompressedBlob> RelatedReadingLru::get_blob(std::int32_
 }
 
 std::shared_ptr<const PrecompressedBlob> RelatedReadingLru::try_get_blob_nonblocking(std::int32_t article_id) const noexcept {
-    const auto& sh = shards_[shard_index(article_id)];
-    auto g = sh.rcu.read_guard();
+    auto g = table_rcu_.read_guard();
     if (!g) return nullptr;
-    for (const auto& e : *g.get()) {
+    for (const auto& e : (*g.get())[shard_index(article_id)]) {
         if (e.article_id == article_id && e.blob) return e.blob;
     }
     return nullptr;
@@ -1661,24 +1660,24 @@ std::shared_ptr<const PrecompressedBlob> RelatedReadingLru::try_get_blob_nonbloc
 
 void RelatedReadingLru::put_blob(std::int32_t article_id, std::shared_ptr<const PrecompressedBlob> blob) {
     if (!blob) return;
-    auto& sh = shards_[shard_index(article_id)];
-    std::lock_guard lk(sh.writer_mu);
-    auto next = sh.canonical
-        ? std::make_shared<ShardTable>(*sh.canonical)
-        : std::make_shared<ShardTable>();
+    std::lock_guard lk(writer_mu_);
+    auto next = canonical_
+        ? std::make_shared<Table>(*canonical_)
+        : std::make_shared<Table>();
+    auto& bucket = (*next)[shard_index(article_id)];
     std::size_t pos = Ways - 1;
     for (std::size_t i = 0; i < Ways; ++i) {
-        if ((*next)[i].article_id == article_id || !(*next)[i].blob) {
+        if (bucket[i].article_id == article_id || !bucket[i].blob) {
             pos = i;
             break;
         }
     }
     for (std::size_t i = pos; i > 0; --i) {
-        (*next)[i] = std::move((*next)[i - 1]);
+        bucket[i] = std::move(bucket[i - 1]);
     }
-    (*next)[0] = Entry{article_id, std::move(blob)};
-    sh.canonical = next;
-    sh.rcu.store(std::move(next));
+    bucket[0] = Entry{article_id, std::move(blob)};
+    canonical_ = next;
+    table_rcu_.store(std::move(next));
 }
 
 std::shared_ptr<const std::vector<std::uint8_t>> RelatedReadingLru::get(std::int32_t article_id) const noexcept {
