@@ -745,15 +745,10 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
             return resp;
         }
 
-        std::shared_ptr<const PrecompressedBlob> cached_blob;
-        if (req.on_reactor_thread) {
-            cached_blob = snap->related_lru.try_get_blob_nonblocking(article_id);
-            if (!cached_blob) {
-                return http::Response::defer_to_work_pool();
-            }
-        } else {
-            cached_blob = snap->related_lru.try_get_blob_nonblocking(article_id);
-            if (!cached_blob) cached_blob = snap->related_lru.get_blob(article_id);
+        // Strictly wait-free 64-shard 4-way RCU probe (zero mutex locks on reactor or worker).
+        std::shared_ptr<const PrecompressedBlob> cached_blob = snap->related_lru.try_get_blob_nonblocking(article_id);
+        if (req.on_reactor_thread && !cached_blob) {
+            return http::Response::defer_to_work_pool();
         }
         if (!cached_blob) {
             // Related reading visits only the latest positions in each taxonomy list.

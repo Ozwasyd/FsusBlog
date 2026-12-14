@@ -262,7 +262,7 @@ struct Span128 {
 
 } // namespace
 
-std::optional<std::string> normalize_public_traffic_path(std::string_view raw_path) {
+std::optional<std::string_view> normalize_public_traffic_path_into(std::string_view raw_path, char (&buf)[64]) noexcept {
     if (raw_path.empty() || raw_path.size() > 256 || raw_path[0] != '/') return std::nullopt;
     if (const auto q = raw_path.find_first_of("?#"); q != std::string_view::npos) {
         raw_path = raw_path.substr(0, q);
@@ -273,20 +273,33 @@ std::optional<std::string> normalize_public_traffic_path(std::string_view raw_pa
     if (raw_path == "/" || raw_path == "/archive" || raw_path == "/search" ||
         raw_path == "/about" || raw_path == "/privacy" ||
         raw_path == "/guidelines" || raw_path == "/copyright") {
-        return std::string(raw_path);
+        return raw_path;
     }
+    auto format_prefix_id = [&](std::string_view prefix, std::int32_t id) noexcept -> std::string_view {
+        std::memcpy(buf, prefix.data(), prefix.size());
+        auto [end, ec] = std::to_chars(buf + prefix.size(), buf + sizeof(buf), id);
+        return (ec == std::errc{}) ? std::string_view(buf, static_cast<std::size_t>(end - buf)) : std::string_view{};
+    };
     std::int32_t id = 0;
     if (raw_path.starts_with("/article/") && parse_positive_id_segment(raw_path.substr(9), id)) {
-        return std::format("/article/{}", id);
+        return format_prefix_id("/article/", id);
     }
     if (raw_path.starts_with("/articles/") && parse_positive_id_segment(raw_path.substr(10), id)) {
-        return std::format("/article/{}", id);
+        return format_prefix_id("/article/", id);
     }
     if (raw_path.starts_with("/category/") && parse_positive_id_segment(raw_path.substr(10), id)) {
-        return std::format("/category/{}", id);
+        return format_prefix_id("/category/", id);
     }
     if (raw_path.starts_with("/tag/") && parse_positive_id_segment(raw_path.substr(5), id)) {
-        return std::format("/tag/{}", id);
+        return format_prefix_id("/tag/", id);
+    }
+    return std::nullopt;
+}
+
+std::optional<std::string> normalize_public_traffic_path(std::string_view raw_path) {
+    char buf[64];
+    if (auto sv = normalize_public_traffic_path_into(raw_path, buf)) {
+        return std::string(*sv);
     }
     return std::nullopt;
 }
@@ -307,26 +320,32 @@ std::optional<std::string_view> classify_feed_path(std::string_view raw_path) no
     return std::nullopt;
 }
 
-TrafficReferrerInfo classify_referrer(std::string_view referer_hdr, std::string_view public_host) {
-    TrafficReferrerInfo direct{TrafficChannel::Direct, "direct"};
+std::string normalize_traffic_host(std::string_view raw_host) {
+    return normalize_host_for_compare(raw_host);
+}
+
+std::string_view classify_referrer_into(std::string_view referer_hdr,
+                                        std::string_view normalized_public_host,
+                                        char (&buf)[128],
+                                        TrafficChannel& out_channel) noexcept {
+    out_channel = TrafficChannel::Direct;
     while (!referer_hdr.empty() && (referer_hdr.front() == ' ' || referer_hdr.front() == '\t')) {
         referer_hdr.remove_prefix(1);
     }
-    if (referer_hdr.size() < 8) return direct;
+    if (referer_hdr.size() < 8) return "direct";
 
     std::size_t host_start = 0;
-    if (referer_hdr.size() >= 8 &&
-        ascii_lower(referer_hdr[0]) == 'h' && ascii_lower(referer_hdr[1]) == 't' &&
+    if (ascii_lower(referer_hdr[0]) == 'h' && ascii_lower(referer_hdr[1]) == 't' &&
         ascii_lower(referer_hdr[2]) == 't' && ascii_lower(referer_hdr[3]) == 'p') {
         if (referer_hdr.substr(4, 3) == "://") {
             host_start = 7;
         } else if (ascii_lower(referer_hdr[4]) == 's' && referer_hdr.substr(5, 3) == "://") {
             host_start = 8;
         } else {
-            return direct;
+            return "direct";
         }
     } else {
-        return direct;
+        return "direct";
     }
 
     std::string_view rest = referer_hdr.substr(host_start);
@@ -335,44 +354,65 @@ TrafficReferrerInfo classify_referrer(std::string_view referer_hdr, std::string_
     if (const auto at = authority.rfind('@'); at != std::string_view::npos) {
         authority = authority.substr(at + 1);
     }
-    if (authority.empty() || authority.front() == '[') return direct; // reject IPv6 literal referer
+    if (authority.empty() || authority.front() == '[') return "direct"; // reject IPv6 literal referer
     if (const auto colon = authority.find(':'); colon != std::string_view::npos) {
         authority = authority.substr(0, colon);
     }
-    if (authority.empty() || authority.size() > 128) return direct;
+    if (authority.empty() || authority.size() > 128) return "direct";
 
-    std::string host;
-    host.reserve(authority.size());
+    std::size_t len = 0;
     bool has_alpha = false;
     bool has_dot = false;
     for (char c : authority) {
         const char lc = ascii_lower(c);
-        if ((lc >= 'a' && lc <= 'z')) {
+        if (lc >= 'a' && lc <= 'z') {
             has_alpha = true;
-            host.push_back(lc);
+            buf[len++] = lc;
         } else if ((lc >= '0' && lc <= '9') || lc == '-' || lc == '.') {
             if (lc == '.') has_dot = true;
-            host.push_back(lc);
+            buf[len++] = lc;
         } else {
-            return direct;
+            return "direct";
         }
     }
-    while (!host.empty() && host.back() == '.') host.pop_back();
-    if (host.starts_with("www.") && host.size() > 4) host.erase(0, 4);
+    while (len > 0 && buf[len - 1] == '.') --len;
+    std::string_view host(buf, len);
+    if (host.starts_with("www.") && host.size() > 4) host.remove_prefix(4);
     if (host.empty() || host.front() == '.' || host.front() == '-' || host.back() == '-' ||
-        host.find("..") != std::string::npos || !has_alpha || (!has_dot && host != "localhost")) {
-        return direct;
+        host.find("..") != std::string_view::npos || !has_alpha || (!has_dot && host != "localhost")) {
+        return "direct";
     }
 
-    const std::string own_host = normalize_host_for_compare(public_host);
-    if (!own_host.empty() && host == own_host) {
-        return direct;
+    if (!normalized_public_host.empty() && host == normalized_public_host) {
+        return "direct";
     }
 
-    if (is_search_engine_domain(host)) {
-        return TrafficReferrerInfo{TrafficChannel::Search, std::move(host)};
+    out_channel = is_search_engine_domain(host) ? TrafficChannel::Search : TrafficChannel::Referral;
+    return host;
+}
+
+TrafficReferrerInfo classify_referrer(std::string_view referer_hdr, std::string_view public_host) {
+    char own_buf[128];
+    std::string_view raw = public_host;
+    while (!raw.empty() && (raw.front() == ' ' || raw.front() == '\t')) raw.remove_prefix(1);
+    while (!raw.empty() && (raw.back() == ' ' || raw.back() == '\t')) raw.remove_suffix(1);
+    if (const auto colon = raw.find(':'); colon != std::string_view::npos) raw = raw.substr(0, colon);
+    std::string_view norm_own;
+    std::string own_fallback;
+    if (raw.size() <= sizeof(own_buf)) {
+        std::size_t olen = 0;
+        for (char c : raw) own_buf[olen++] = ascii_lower(c);
+        while (olen > 0 && own_buf[olen - 1] == '.') --olen;
+        norm_own = std::string_view(own_buf, olen);
+        if (norm_own.starts_with("www.") && norm_own.size() > 4) norm_own.remove_prefix(4);
+    } else {
+        own_fallback = normalize_host_for_compare(public_host);
+        norm_own = own_fallback;
     }
-    return TrafficReferrerInfo{TrafficChannel::Referral, std::move(host)};
+    char host_buf[128];
+    TrafficChannel ch = TrafficChannel::Direct;
+    const std::string_view dom = classify_referrer_into(referer_hdr, norm_own, host_buf, ch);
+    return TrafficReferrerInfo{ch, std::string(dom)};
 }
 
 TrafficClientInfo classify_user_agent(std::string_view ua) noexcept {
@@ -805,12 +845,26 @@ void SiteTrafficAggregator::record_observation_at(const TrafficObservation& obs,
             : hash_visitor_daily(utc_day, obs.remote_ip, obs.device, obs.browser);
 
         DetailShard& shard = (*detail_shards_)[thread_stripe()];
-        std::lock_guard lk(shard.mu);
+        const std::uint8_t bank_idx = shard.active_bank.load(std::memory_order_acquire) & 1u;
+        DetailBank& bank = shard.banks[bank_idx];
+        std::lock_guard lk(bank.mu);
+
+        auto format_composite_key = [](char (&buf)[256], std::int64_t day, char mid, std::string_view tail) noexcept -> std::string_view {
+            auto [p, ec] = std::to_chars(buf, buf + 32, day);
+            if (ec != std::errc{}) return {};
+            *p++ = '\x1f';
+            *p++ = mid;
+            *p++ = '\x1f';
+            const std::size_t rem = static_cast<std::size_t>((buf + sizeof(buf)) - p);
+            const std::size_t copy_n = std::min(rem, tail.size());
+            std::memcpy(p, tail.data(), copy_n);
+            return std::string_view(buf, static_cast<std::size_t>((p - buf) + copy_n));
+        };
 
         // 1. Daily summary (PV + HLL UV)
         {
             const std::uint64_t dkey = (static_cast<std::uint64_t>(utc_day) << 1) | bot_bit;
-            auto& acc = shard.daily_summary[dkey];
+            auto& acc = bank.daily_summary[dkey];
             acc.views += 1;
             if (visitor_hash != 0ULL) acc.hll.add_hash(visitor_hash);
         }
@@ -818,7 +872,7 @@ void SiteTrafficAggregator::record_observation_at(const TrafficObservation& obs,
         // 2. Hourly summary (PV + HLL UV)
         {
             const std::uint64_t hkey = (static_cast<std::uint64_t>(utc_hour) << 1) | bot_bit;
-            auto& acc = shard.hourly_summary[hkey];
+            auto& acc = bank.hourly_summary[hkey];
             acc.views += 1;
             if (visitor_hash != 0ULL) acc.hll.add_hash(visitor_hash);
         }
@@ -827,33 +881,45 @@ void SiteTrafficAggregator::record_observation_at(const TrafficObservation& obs,
         {
             const std::uint64_t rkey = (static_cast<std::uint64_t>(utc_day) << 11) |
                                        (static_cast<std::uint64_t>(ridx) << 1) | bot_bit;
-            shard.region_counts[rkey] += 1;
+            bank.region_counts[rkey] += 1;
         }
 
-        // 4. Canonical path daily count (bounded cardinality per shard)
+        // 4. Canonical path daily count (zero-alloc stack probe; bounded cardinality per shard)
         if (!obs.path.empty() && obs.path.size() <= 128) {
-            std::string pkey = std::format("{}\x1f{}\x1f{}", utc_day, obs.is_bot ? '1' : '0', obs.path);
-            auto it = shard.path_counts.find(pkey);
-            if (it != shard.path_counts.end()) {
+            char kbuf[256];
+            const std::string_view pkey = format_composite_key(kbuf, utc_day, obs.is_bot ? '1' : '0', obs.path);
+            auto it = bank.path_counts.find(pkey);
+            if (it != bank.path_counts.end()) [[likely]] {
                 it->second += 1;
-            } else if (shard.path_counts.size() < kMaxUniquePathsPerShard) {
-                shard.path_counts.emplace(std::move(pkey), 1);
+            } else if (bank.path_counts.size() < kMaxUniquePathsPerShard) {
+                bank.path_counts.emplace(std::string(pkey), 1);
             } else {
-                shard.path_counts[std::format("{}\x1f{}\x1f/__other__", utc_day, obs.is_bot ? '1' : '0')] += 1;
+                const std::string_view other_key = format_composite_key(kbuf, utc_day, obs.is_bot ? '1' : '0', "/__other__");
+                if (auto oit = bank.path_counts.find(other_key); oit != bank.path_counts.end()) {
+                    oit->second += 1;
+                } else {
+                    bank.path_counts.emplace(std::string(other_key), 1);
+                }
             }
         }
 
-        // 5. Referrer / acquisition channel (only on initial entry & feed fetches, never on SPA internal jumps)
+        // 5. Referrer / acquisition channel (zero-alloc stack probe; only on initial entry & feed fetches)
         if (obs.record_referrer && !obs.domain.empty() && obs.domain.size() <= 128) {
-            const auto ch = static_cast<unsigned>(obs.channel);
-            std::string rfkey = std::format("{}\x1f{}\x1f{}", utc_day, ch, obs.domain);
-            auto it = shard.referrer_counts.find(rfkey);
-            if (it != shard.referrer_counts.end()) {
+            char kbuf[256];
+            const char ch_char = static_cast<char>('0' + (static_cast<unsigned>(obs.channel) & 3u));
+            const std::string_view rfkey = format_composite_key(kbuf, utc_day, ch_char, obs.domain);
+            auto it = bank.referrer_counts.find(rfkey);
+            if (it != bank.referrer_counts.end()) [[likely]] {
                 it->second += 1;
-            } else if (shard.referrer_counts.size() < kMaxUniqueDomainsPerShard) {
-                shard.referrer_counts.emplace(std::move(rfkey), 1);
+            } else if (bank.referrer_counts.size() < kMaxUniqueDomainsPerShard) {
+                bank.referrer_counts.emplace(std::string(rfkey), 1);
             } else {
-                shard.referrer_counts[std::format("{}\x1f{}\x1fother", utc_day, ch)] += 1;
+                const std::string_view other_key = format_composite_key(kbuf, utc_day, ch_char, "other");
+                if (auto oit = bank.referrer_counts.find(other_key); oit != bank.referrer_counts.end()) {
+                    oit->second += 1;
+                } else {
+                    bank.referrer_counts.emplace(std::string(other_key), 1);
+                }
             }
         }
 
@@ -863,7 +929,7 @@ void SiteTrafficAggregator::record_observation_at(const TrafficObservation& obs,
                                        (static_cast<std::uint64_t>(obs.device) << 5) |
                                        (static_cast<std::uint64_t>(obs.browser) << 1) |
                                        bot_bit;
-            shard.client_counts[ckey] += 1;
+            bank.client_counts[ckey] += 1;
         }
 
         // 7. Per-article x region daily count (canonical /article/<id> only; bounded cardinality per shard)
@@ -874,14 +940,14 @@ void SiteTrafficAggregator::record_observation_at(const TrafficObservation& obs,
                 auto [ptr, ec] = std::from_chars(rest.data(), rest.data() + rest.size(), art_id);
                 if (ec == std::errc{} && ptr == rest.data() + rest.size() && art_id > 0) {
                     const ArticleRegionKey akey{utc_day, art_id, static_cast<std::uint16_t>(ridx), obs.is_bot};
-                    auto it = shard.article_region_counts.find(akey);
-                    if (it != shard.article_region_counts.end()) {
+                    auto it = bank.article_region_counts.find(akey);
+                    if (it != bank.article_region_counts.end()) [[likely]] {
                         it->second += 1;
-                    } else if (shard.article_region_counts.size() < kMaxUniqueArticleRegionsPerShard) {
-                        shard.article_region_counts.emplace(akey, 1);
+                    } else if (bank.article_region_counts.size() < kMaxUniqueArticleRegionsPerShard) {
+                        bank.article_region_counts.emplace(akey, 1);
                     } else {
                         const ArticleRegionKey unk_key{utc_day, art_id, 0u, obs.is_bot};
-                        if (auto uit = shard.article_region_counts.find(unk_key); uit != shard.article_region_counts.end()) {
+                        if (auto uit = bank.article_region_counts.find(unk_key); uit != bank.article_region_counts.end()) {
                             uit->second += 1;
                         }
                     }
@@ -987,41 +1053,37 @@ bool SiteTrafficAggregator::drain_all_pending(DrainedTrafficBatch& out) {
         }
     }
 
-    // Drain all 16 detail shards by swapping maps under brief per-shard lock.
+    // Drain all 16 detail shards via double-buffered bank flip:
+    // flips active_bank atomically so concurrent reactors write immediately to the alternate bank,
+    // then drains & clears the inactive bank while preserving its bucket array allocations!
     for (std::size_t s = 0; s < NumStripes; ++s) {
-        std::unordered_map<std::uint64_t, SummaryAccum> ld;
-        std::unordered_map<std::uint64_t, SummaryAccum> lh;
-        std::unordered_map<std::uint64_t, std::int64_t> lr;
-        std::unordered_map<std::string, std::int64_t> lp;
-        std::unordered_map<std::string, std::int64_t> lrf;
-        std::unordered_map<std::uint64_t, std::int64_t> lc;
-        std::unordered_map<ArticleRegionKey, std::int64_t, ArticleRegionKeyHash> lar;
-        {
-            DetailShard& shard = (*detail_shards_)[s];
-            std::lock_guard lk(shard.mu);
-            ld.swap(shard.daily_summary);
-            lh.swap(shard.hourly_summary);
-            lr.swap(shard.region_counts);
-            lp.swap(shard.path_counts);
-            lrf.swap(shard.referrer_counts);
-            lc.swap(shard.client_counts);
-            lar.swap(shard.article_region_counts);
-        }
-        for (const auto& [k, v] : ld) {
+        DetailShard& shard = (*detail_shards_)[s];
+        const std::uint8_t cur_b = shard.active_bank.load(std::memory_order_relaxed) & 1u;
+        const std::uint8_t old_b = shard.active_bank.exchange(cur_b ^ 1u, std::memory_order_acq_rel) & 1u;
+        DetailBank& bank = shard.banks[old_b];
+        std::lock_guard lk(bank.mu);
+        for (const auto& [k, v] : bank.daily_summary) {
             auto& dst = merged_daily[k];
             dst.views += v.views;
             dst.hll.merge(v.hll);
         }
-        for (const auto& [k, v] : lh) {
+        for (const auto& [k, v] : bank.hourly_summary) {
             auto& dst = merged_hourly[k];
             dst.views += v.views;
             dst.hll.merge(v.hll);
         }
-        for (const auto& [k, v] : lr) merged_regions[k] += v;
-        for (const auto& [k, v] : lp) merged_paths[k] += v;
-        for (const auto& [k, v] : lrf) merged_referrers[k] += v;
-        for (const auto& [k, v] : lc) merged_clients[k] += v;
-        for (const auto& [k, v] : lar) merged_article_regions[k] += v;
+        for (const auto& [k, v] : bank.region_counts) merged_regions[k] += v;
+        for (const auto& [k, v] : bank.path_counts) merged_paths[k] += v;
+        for (const auto& [k, v] : bank.referrer_counts) merged_referrers[k] += v;
+        for (const auto& [k, v] : bank.client_counts) merged_clients[k] += v;
+        for (const auto& [k, v] : bank.article_region_counts) merged_article_regions[k] += v;
+        bank.daily_summary.clear();
+        bank.hourly_summary.clear();
+        bank.region_counts.clear();
+        bank.path_counts.clear();
+        bank.referrer_counts.clear();
+        bank.client_counts.clear();
+        bank.article_region_counts.clear();
     }
 
     if (merged_daily.empty() && merged_hourly.empty() && merged_regions.empty() &&

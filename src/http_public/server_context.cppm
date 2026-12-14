@@ -268,19 +268,24 @@ private:
     std::counting_semaphore<4> render_sem_{4};
 };
 
-// Bounded 256-entry LRU cache for related reading AEDS frames (single-owner PrecompressedBlob; zero DualGuard alloc)
+// Bounded 256-entry 64-shard 4-way wait-free RCU cache for related reading AEDS frames.
+// Uses a single WaitFreeStripedRcu root (minimal PublicSnapshot construction/reclamation cost)
+// whose 64x4 table is allocated lazily on first write; reactor probes scan 4 contiguous entries
+// inside one 128B cache line with 0 mutex locks and 0 CAS writes.
 class RelatedReadingLru {
 public:
     static constexpr std::size_t MaxEntries = 256;
+    static constexpr std::size_t NumShards = 64;
+    static constexpr std::size_t Ways = MaxEntries / NumShards;
 
-    [[nodiscard]] std::shared_ptr<const PrecompressedBlob> get_blob(std::int32_t article_id);
-    [[nodiscard]] std::shared_ptr<const PrecompressedBlob> try_get_blob_nonblocking(std::int32_t article_id) noexcept;
+    [[nodiscard]] std::shared_ptr<const PrecompressedBlob> get_blob(std::int32_t article_id) const noexcept;
+    [[nodiscard]] std::shared_ptr<const PrecompressedBlob> try_get_blob_nonblocking(std::int32_t article_id) const noexcept;
     void put_blob(std::int32_t article_id, std::shared_ptr<const PrecompressedBlob> blob);
 
-    [[nodiscard]] std::shared_ptr<const std::vector<std::uint8_t>> get(std::int32_t article_id);
+    [[nodiscard]] std::shared_ptr<const std::vector<std::uint8_t>> get(std::int32_t article_id) const noexcept;
     [[nodiscard]] std::shared_ptr<const std::vector<std::uint8_t>> try_get_nonblocking(
         std::int32_t article_id,
-        std::shared_ptr<const std::vector<std::uint8_t>>* out_gzip = nullptr) noexcept;
+        std::shared_ptr<const std::vector<std::uint8_t>>* out_gzip = nullptr) const noexcept;
     void put(std::int32_t article_id, std::shared_ptr<const std::vector<std::uint8_t>> frame);
     void put_with_gzip(
         std::int32_t article_id,
@@ -288,8 +293,18 @@ public:
         std::shared_ptr<const std::vector<std::uint8_t>> gzip_frame);
 
 private:
-    static constexpr std::size_t NumShards = 16;
-    ShardedLruCache<std::int32_t, std::shared_ptr<const PrecompressedBlob>, NumShards> cache_{MaxEntries / NumShards};
+    struct Entry {
+        std::int32_t article_id = 0;
+        std::shared_ptr<const PrecompressedBlob> blob;
+    };
+    using Bucket = std::array<Entry, Ways>;
+    using Table = std::array<Bucket, NumShards>;
+    static constexpr std::size_t shard_index(std::int32_t article_id) noexcept {
+        return static_cast<std::size_t>(static_cast<std::uint32_t>(article_id) & (NumShards - 1u));
+    }
+    mutable WaitFreeStripedRcu<Table, 16, 8> table_rcu_{};
+    mutable FastParkingMutex writer_mu_{};
+    std::shared_ptr<const Table> canonical_{};
 };
 
 // Bounded reuse with worker-only admission for filtered list pages. The snapshot instance, not
@@ -770,8 +785,14 @@ struct TrafficObservation {
 };
 
 [[nodiscard]] std::optional<std::string> normalize_public_traffic_path(std::string_view raw_path);
+[[nodiscard]] std::optional<std::string_view> normalize_public_traffic_path_into(std::string_view raw_path, char (&buf)[64]) noexcept;
 [[nodiscard]] std::optional<std::string_view> classify_feed_path(std::string_view raw_path) noexcept;
+[[nodiscard]] std::string normalize_traffic_host(std::string_view raw_host);
 [[nodiscard]] TrafficReferrerInfo classify_referrer(std::string_view referer_hdr, std::string_view public_host);
+[[nodiscard]] std::string_view classify_referrer_into(std::string_view referer_hdr,
+                                                      std::string_view normalized_public_host,
+                                                      char (&buf)[128],
+                                                      TrafficChannel& out_channel) noexcept;
 [[nodiscard]] TrafficClientInfo classify_user_agent(std::string_view ua) noexcept;
 
 struct DrainedTrafficBatch {
@@ -905,15 +926,23 @@ private:
         }
     };
 
-    struct alignas(kCacheLine) DetailShard {
-        std::mutex mu;
+    using TransparentCountMap = std::unordered_map<std::string, std::int64_t, TransparentStrHashCtx, std::equal_to<>>;
+
+    struct alignas(kCacheLine) DetailBank {
+        FastParkingMutex mu;
         std::unordered_map<std::uint64_t, SummaryAccum> daily_summary;  // key: (day << 1) | is_bot
         std::unordered_map<std::uint64_t, SummaryAccum> hourly_summary; // key: (hour << 1) | is_bot
         std::unordered_map<std::uint64_t, std::int64_t> region_counts;  // key: (day << 11) | (ridx << 1) | is_bot
-        std::unordered_map<std::string, std::int64_t> path_counts;      // key: "<day>\x1f<0|1>\x1f<path>"
-        std::unordered_map<std::string, std::int64_t> referrer_counts;  // key: "<day>\x1f<ch>\x1f<domain>"
+        TransparentCountMap path_counts;                                // key: "<day>\x1f<0|1>\x1f<path>"
+        TransparentCountMap referrer_counts;                            // key: "<day>\x1f<ch>\x1f<domain>"
         std::unordered_map<std::uint64_t, std::int64_t> client_counts;  // key: (day<<8)|(dev<<5)|(br<<1)|bot
         std::unordered_map<ArticleRegionKey, std::int64_t, ArticleRegionKeyHash> article_region_counts;
+    };
+
+    struct alignas(kCacheLine) DetailShard {
+        // Double-buffered banks eliminate reactor vs 10s flush contention and preserve map bucket capacity.
+        alignas(kCacheLine) std::atomic<std::uint8_t> active_bank{0};
+        DetailBank banks[2];
     };
 
     static std::size_t thread_stripe() noexcept {

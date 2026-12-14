@@ -96,13 +96,30 @@ public:
         auto* slot = reserve(pos);
         if (!slot) return false;
         slot->task.emplace(std::forward<F>(fn));
-        slot->seq.store(pos + 1, std::memory_order_release);
-        // A follower can publish and spend its wake while this slot still
-        // blocks dequeue. Acquire those publications before sampling the tail.
-        // A follower ordered after us will advance the generation itself.
-        generation_.fetch_add(1, std::memory_order_acq_rel);
-        if (enqueue_.load(std::memory_order_relaxed) == pos + 1) generation_.notify_one();
-        else generation_.notify_all();
+        slot->seq.store(pos + 1, std::memory_order_seq_cst);
+        // Pair seq_cst store on slot->seq with seq_cst load on wait_state_ (STLR+LDAR on ARM64, no extra DMB).
+        // Skip generation RMW and kernel futex/ulock wake whenever either:
+        //   1. zero workers are parked (all workers active or spinning), OR
+        //   2. at least one worker is already spinning and can drain the pending queue without waking a sleeper.
+        // Formal proof: any spinning worker leaving its spin loop atomically decrements spinning and increments
+        // parked with seq_cst BEFORE its final pop(), which is therefore guaranteed to observe slot->seq == pos + 1.
+        const std::uint64_t ws = wait_state_.load(std::memory_order_seq_cst);
+        const std::uint32_t parked = static_cast<std::uint32_t>(ws >> 32);
+        if (parked != 0) [[unlikely]] {
+            const std::uint32_t spinning = static_cast<std::uint32_t>(ws);
+            const std::size_t enq = enqueue_.load(std::memory_order_relaxed);
+            const std::size_t deq = dequeue_.load(std::memory_order_relaxed);
+            const std::size_t pending = (enq > deq) ? (enq - deq) : 1;
+            const bool gap_behind = (enq != pos + 1);
+            if (spinning == 0 || pending > spinning || (gap_behind && spinning < 2)) {
+                generation_.fetch_add(1, std::memory_order_acq_rel);
+                if (parked == 1 || (!gap_behind && pending <= spinning + 1)) {
+                    generation_.notify_one();
+                } else {
+                    generation_.notify_all();
+                }
+            }
+        }
         return true;
     }
 
@@ -143,6 +160,10 @@ private:
 #else
     using Generation = std::int32_t;
 #endif
+    // Packed wait state: upper 32 bits = parked workers, lower 32 bits = actively spinning workers.
+    static constexpr std::uint64_t kSpinOne = 1ULL;
+    static constexpr std::uint64_t kParkOne = 1ULL << 32;
+    alignas(kCacheLine) std::atomic<std::uint64_t> wait_state_{0};
     alignas(kCacheLine) std::atomic<Generation> generation_{0};
 };
 

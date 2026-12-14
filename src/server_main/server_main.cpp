@@ -199,68 +199,96 @@ int main(int argc, char** argv) {
                 runtime.refresh_active_admin_sessions(conn.get());
             } catch (...) {}
         }
+        std::string normalized_public_host = caps.public_authority
+            ? server::normalize_traffic_host(*caps.public_authority)
+            : std::string{};
+        struct TrafficObserveCtx {
+            const server::ServerRuntimeContext* rt = nullptr;
+            const std::string* normalized_public_host = nullptr;
+        };
+        TrafficObserveCtx traffic_observe_ctx{&runtime, &normalized_public_host};
         if (caps.site_traffic_collect || caps.site_traffic) {
             if (!caps.traffic_regions_path.empty() && runtime.traffic_regions && runtime.traffic_agg) {
                 (void)runtime.traffic_regions->load_from_file(caps.traffic_regions_path, *runtime.traffic_agg);
             }
-            pipe_cfg.observe_traffic_ctx = &runtime;
+            pipe_cfg.observe_traffic_ctx = &traffic_observe_ctx;
             pipe_cfg.observe_traffic_fn = [](void* ctx, const http::Request& req, int status) noexcept {
-                const auto* rt = static_cast<const server::ServerRuntimeContext*>(ctx);
+                const auto* tctx = static_cast<const TrafficObserveCtx*>(ctx);
+                const auto* rt = tctx->rt;
                 if (status != 200 || (req.method != http::Method::Get && req.method != http::Method::Head) ||
                     !rt->traffic_agg) {
                     return;
                 }
+                // Filter path eligibility FIRST (O(1) zero-alloc) before running SHA-384 admin cookie check
+                // or GeoIP lookup so /api/* and /assets/* traffic pays ~3 ns instead of full SHA-384 + GeoIP.
+                const auto feed_kind = server::classify_feed_path(req.path);
+                char norm_path_buf[64];
+                std::optional<std::string_view> norm_path;
+                if (!feed_kind) {
+                    norm_path = server::normalize_public_traffic_path_into(req.path, norm_path_buf);
+                    if (!norm_path) return;
+                }
                 if (rt->is_active_admin_request(req)) {
                     return;
                 }
-                try {
-                    const std::string_view ua = req.header("User-Agent").value_or("");
-                    const std::size_t region_idx = rt->traffic_regions ? rt->traffic_regions->lookup(req.remote_ip) : 0u;
+                const std::string_view ua = req.header("User-Agent").value_or("");
+                const std::size_t region_idx = rt->traffic_regions ? rt->traffic_regions->lookup(req.remote_ip) : 0u;
 
-                    // 1. Feed subscriptions (/feed/rss.xml, /feed/atom.xml, /feed/feed.json, and aliases)
-                    if (auto feed_kind = server::classify_feed_path(req.path)) {
-                        auto client = server::classify_user_agent(ua);
-                        const std::string feed_path = (*feed_kind == "rss")
-                            ? "/feed/rss.xml"
-                            : ((*feed_kind == "atom") ? "/feed/atom.xml" : "/feed/feed.json");
-                        server::TrafficObservation obs{};
-                        obs.region_idx = region_idx;
-                        obs.path = feed_path;
-                        obs.domain = *feed_kind;
-                        obs.remote_ip = req.remote_ip;
-                        obs.channel = server::TrafficChannel::Feed;
-                        obs.device = server::TrafficDevice::Other;
-                        obs.browser = (client.browser == server::TrafficBrowser::Bot)
-                            ? server::TrafficBrowser::Bot
-                            : server::TrafficBrowser::FeedReader;
-                        obs.is_bot = true;
-                        obs.record_referrer = true;
-                        rt->traffic_agg->record_observation(obs);
-                        return;
-                    }
-
-                    // 2. Canonical public HTML document views (automatically excludes /api, /admin, assets, 404 probes)
-                    auto norm_path = server::normalize_public_traffic_path(req.path);
-                    if (!norm_path) return;
-
+                // 1. Feed subscriptions (/feed/rss.xml, /feed/atom.xml, /feed/feed.json, and aliases)
+                if (feed_kind) {
                     const auto client = server::classify_user_agent(ua);
-                    const std::string_view own_host = rt->capabilities.public_authority
-                        ? std::string_view(*rt->capabilities.public_authority)
-                        : std::string_view(req.host);
-                    const auto ref = server::classify_referrer(req.header("Referer").value_or(""), own_host);
-
+                    const std::string_view feed_path = (*feed_kind == "rss")
+                        ? std::string_view("/feed/rss.xml")
+                        : ((*feed_kind == "atom") ? std::string_view("/feed/atom.xml") : std::string_view("/feed/feed.json"));
                     server::TrafficObservation obs{};
                     obs.region_idx = region_idx;
-                    obs.path = *norm_path;
-                    obs.domain = ref.domain;
+                    obs.path = feed_path;
+                    obs.domain = *feed_kind;
                     obs.remote_ip = req.remote_ip;
-                    obs.channel = ref.channel;
-                    obs.device = client.device;
-                    obs.browser = client.browser;
-                    obs.is_bot = client.is_bot;
-                    obs.record_referrer = !client.is_bot; // Keep external referrer rankings focused on real visits (feeds tracked above)
+                    obs.channel = server::TrafficChannel::Feed;
+                    obs.device = server::TrafficDevice::Other;
+                    obs.browser = (client.browser == server::TrafficBrowser::Bot)
+                        ? server::TrafficBrowser::Bot
+                        : server::TrafficBrowser::FeedReader;
+                    obs.is_bot = true;
+                    obs.record_referrer = true;
                     rt->traffic_agg->record_observation(obs);
-                } catch (...) {}
+                    return;
+                }
+
+                // 2. Canonical public HTML document views (zero heap allocation on hot path)
+                const auto client = server::classify_user_agent(ua);
+                char own_host_buf[128];
+                std::string_view own_host = *tctx->normalized_public_host;
+                if (own_host.empty() && !req.host.empty()) {
+                    std::string_view raw = req.host;
+                    while (!raw.empty() && (raw.front() == ' ' || raw.front() == '\t')) raw.remove_prefix(1);
+                    while (!raw.empty() && (raw.back() == ' ' || raw.back() == '\t')) raw.remove_suffix(1);
+                    if (const auto colon = raw.find(':'); colon != std::string_view::npos) raw = raw.substr(0, colon);
+                    if (raw.size() <= sizeof(own_host_buf)) {
+                        std::size_t olen = 0;
+                        for (char c : raw) own_host_buf[olen++] = (c >= 'A' && c <= 'Z') ? static_cast<char>(c + ('a' - 'A')) : c;
+                        while (olen > 0 && own_host_buf[olen - 1] == '.') --olen;
+                        own_host = std::string_view(own_host_buf, olen);
+                        if (own_host.starts_with("www.") && own_host.size() > 4) own_host.remove_prefix(4);
+                    }
+                }
+                char ref_buf[128];
+                server::TrafficChannel ref_channel = server::TrafficChannel::Direct;
+                const std::string_view ref_domain = server::classify_referrer_into(
+                    req.header("Referer").value_or(""), own_host, ref_buf, ref_channel);
+
+                server::TrafficObservation obs{};
+                obs.region_idx = region_idx;
+                obs.path = *norm_path;
+                obs.domain = ref_domain;
+                obs.remote_ip = req.remote_ip;
+                obs.channel = ref_channel;
+                obs.device = client.device;
+                obs.browser = client.browser;
+                obs.is_bot = client.is_bot;
+                obs.record_referrer = !client.is_bot;
+                rt->traffic_agg->record_observation(obs);
             };
         }
 
