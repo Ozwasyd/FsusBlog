@@ -159,18 +159,44 @@ constexpr std::array<std::uint8_t, 3>  kOidExtKeyUsage    = {0x55,0x1D,0x0F};   
     return {};
 }
 
-// RSA-PSS & RSA-PKCS1 verification using pure C++23 v1_crypto::BigUint::mod_pow (supports 256/384/512-bit hashes)
-void hash_select(std::uint16_t bits, std::span<const std::uint8_t> data, std::vector<std::uint8_t>& out) noexcept {
+// Stack-based hash dispatch (zero heap alloc for SHA-256 / SHA-384 / SHA-512)
+std::size_t hash_select_into(std::uint16_t bits, std::span<const std::uint8_t> data, std::uint8_t out[64]) noexcept {
     if (bits == 512) {
         auto h = crypto::Sha512::hash(data);
-        out.assign(h.begin(), h.end());
-    } else if (bits == 384) {
-        auto h = crypto::Sha384::hash(data);
-        out.assign(h.begin(), h.end());
-    } else {
-        auto h = crypto::Sha256::hash(data);
-        out.assign(h.begin(), h.end());
+        std::memcpy(out, h.data(), 64);
+        return 64;
     }
+    if (bits == 384) {
+        auto h = crypto::Sha384::hash(data);
+        std::memcpy(out, h.data(), 48);
+        return 48;
+    }
+    auto h = crypto::Sha256::hash(data);
+    std::memcpy(out, h.data(), 32);
+    return 32;
+}
+
+[[nodiscard]] bool rsa_modpow_be_fast_or_big(
+    std::span<const std::uint8_t> sig,
+    std::span<const std::uint8_t> exp_be,
+    std::span<const std::uint8_t> mod_be,
+    std::uint8_t stack_out[512],
+    std::vector<std::uint8_t>& heap_out,
+    std::span<const std::uint8_t>& out_view) noexcept {
+    if (mod_be.size() >= 256 && mod_be.size() <= 512) [[likely]] {
+        if (!crypto::rsa_modpow_mont_be(sig, exp_be, mod_be, std::span<std::uint8_t>(stack_out, mod_be.size()))) {
+            return false;
+        }
+        out_view = std::span<const std::uint8_t>(stack_out, mod_be.size());
+        return true;
+    }
+    const auto n = v1_crypto::BigUint::from_be_bytes(mod_be);
+    const auto e = v1_crypto::BigUint::from_be_bytes(exp_be);
+    const auto s = v1_crypto::BigUint::from_be_bytes(sig);
+    if (v1_crypto::BigUint::cmp(s, n) >= 0) return false;
+    heap_out = v1_crypto::BigUint::mod_pow(s, e, n).to_be_bytes(mod_be.size());
+    out_view = heap_out;
+    return true;
 }
 
 [[nodiscard]] bool rsa_pkcs1_verify_any(
@@ -184,11 +210,11 @@ void hash_select(std::uint16_t bits, std::span<const std::uint8_t> data, std::ve
     while (mod_be.size() > 1 && mod_be[0] == 0) mod_be = mod_be.subspan(1);
     while (exp_be.size() > 1 && exp_be[0] == 0) exp_be = exp_be.subspan(1);
     if (mod_be.size() < 256 || sig.size() != mod_be.size()) return false;
-    const auto n = v1_crypto::BigUint::from_be_bytes(mod_be);
-    const auto e = v1_crypto::BigUint::from_be_bytes(exp_be);
-    const auto s = v1_crypto::BigUint::from_be_bytes(sig);
-    if (v1_crypto::BigUint::cmp(s, n) >= 0) return false;
-    const auto em = v1_crypto::BigUint::mod_pow(s, e, n).to_be_bytes(mod_be.size());
+
+    std::uint8_t em_stack[512]{};
+    std::vector<std::uint8_t> em_heap;
+    std::span<const std::uint8_t> em;
+    if (!rsa_modpow_be_fast_or_big(sig, exp_be, mod_be, em_stack, em_heap, em)) return false;
 
     static constexpr std::array<std::uint8_t, 19> kPrefix384 = {
         0x30,0x41,0x30,0x0d,0x06,0x09,0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x02,0x05,0x00,0x04,0x30
@@ -196,21 +222,30 @@ void hash_select(std::uint16_t bits, std::span<const std::uint8_t> data, std::ve
     static constexpr std::array<std::uint8_t, 19> kPrefix512 = {
         0x30,0x51,0x30,0x0d,0x06,0x09,0x60,0x86,0x48,0x01,0x65,0x03,0x04,0x02,0x03,0x05,0x00,0x04,0x40
     };
-    std::vector<std::uint8_t> digest;
-    hash_select(hash_bits, msg, digest);
+    std::uint8_t digest[64]{};
+    const std::size_t d_len = hash_select_into(hash_bits, msg, digest);
     const std::span<const std::uint8_t> prefix = (hash_bits == 512)
         ? std::span<const std::uint8_t>(kPrefix512)
         : std::span<const std::uint8_t>(kPrefix384);
-    const std::size_t t_len = prefix.size() + digest.size();
+    const std::size_t t_len = prefix.size() + d_len;
     if (em.size() < t_len + 11) return false;
-    std::vector<std::uint8_t> expected(em.size(), 0xFFu);
-    expected[0] = 0x00u;
-    expected[1] = 0x01u;
+
+    std::uint8_t expected_stack[512];
+    std::vector<std::uint8_t> expected_heap;
+    std::uint8_t* exp_ptr = expected_stack;
+    if (em.size() <= sizeof(expected_stack)) [[likely]] {
+        std::memset(expected_stack, 0xFF, em.size());
+    } else {
+        expected_heap.assign(em.size(), 0xFFu);
+        exp_ptr = expected_heap.data();
+    }
+    exp_ptr[0] = 0x00u;
+    exp_ptr[1] = 0x01u;
     const std::size_t ps_end = em.size() - t_len - 1;
-    expected[ps_end] = 0x00u;
-    std::memcpy(expected.data() + ps_end + 1, prefix.data(), prefix.size());
-    std::memcpy(expected.data() + ps_end + 1 + prefix.size(), digest.data(), digest.size());
-    return sec::ct_equal(em, expected);
+    exp_ptr[ps_end] = 0x00u;
+    std::memcpy(exp_ptr + ps_end + 1, prefix.data(), prefix.size());
+    std::memcpy(exp_ptr + ps_end + 1 + prefix.size(), digest, d_len);
+    return sec::ct_equal(em, std::span<const std::uint8_t>(exp_ptr, em.size()));
 }
 
 [[nodiscard]] bool rsa_pss_verify_any(
@@ -227,11 +262,10 @@ void hash_select(std::uint16_t bits, std::span<const std::uint8_t> data, std::ve
     const std::size_t em_len = mod_be.size();
     if (em_len < h_len + s_len + 2) return false;
 
-    const auto n = v1_crypto::BigUint::from_be_bytes(mod_be);
-    const auto e = v1_crypto::BigUint::from_be_bytes(exp_be);
-    const auto s = v1_crypto::BigUint::from_be_bytes(sig);
-    if (v1_crypto::BigUint::cmp(s, n) >= 0) return false;
-    const auto em = v1_crypto::BigUint::mod_pow(s, e, n).to_be_bytes(em_len);
+    std::uint8_t em_stack[512]{};
+    std::vector<std::uint8_t> em_heap;
+    std::span<const std::uint8_t> em;
+    if (!rsa_modpow_be_fast_or_big(sig, exp_be, mod_be, em_stack, em_heap, em)) return false;
     if (em.back() != 0xBCu) return false;
 
     // Count exact modBits to compute top mask
@@ -248,37 +282,52 @@ void hash_select(std::uint16_t bits, std::span<const std::uint8_t> data, std::ve
     const std::span<const std::uint8_t> masked_db(em.data(), db_len);
     const std::span<const std::uint8_t> h_val(em.data() + db_len, h_len);
 
-    // MGF1(h_val, db_len)
-    std::vector<std::uint8_t> db(db_len);
-    std::vector<std::uint8_t> mgf_in(h_len + 4);
-    std::memcpy(mgf_in.data(), h_val.data(), h_len);
-    std::vector<std::uint8_t> blk;
+    // MGF1(h_val, db_len) on stack (<= 512 B for <= 4096-bit RSA, zero heap allocs!)
+    std::uint8_t db_stack[512]{};
+    std::vector<std::uint8_t> db_heap;
+    std::uint8_t* db_ptr = db_stack;
+    if (db_len > sizeof(db_stack)) [[unlikely]] {
+        db_heap.resize(db_len);
+        db_ptr = db_heap.data();
+    }
+    std::uint8_t mgf_in[68]{};
+    std::memcpy(mgf_in, h_val.data(), h_len);
+    std::uint8_t blk[64]{};
     std::size_t pos = 0;
     for (std::uint32_t ctr = 0; pos < db_len; ++ctr) {
-        write_u32_be(mgf_in.data() + h_len, ctr);
-        hash_select(hash_bits, mgf_in, blk);
-        const std::size_t take = std::min(blk.size(), db_len - pos);
-        for (std::size_t i = 0; i < take; ++i) db[pos + i] = masked_db[pos + i] ^ blk[i];
+        write_u32_be(mgf_in + h_len, ctr);
+        const std::size_t blk_len = hash_select_into(hash_bits, std::span<const std::uint8_t>(mgf_in, h_len + 4), blk);
+        const std::size_t take = std::min(blk_len, db_len - pos);
+        for (std::size_t i = 0; i < take; ++i) db_ptr[pos + i] = masked_db[pos + i] ^ blk[i];
         pos += take;
     }
     if (zero_top_bits > 0) {
-        db[0] &= static_cast<std::uint8_t>(0xFFu >> zero_top_bits);
+        db_ptr[0] &= static_cast<std::uint8_t>(0xFFu >> zero_top_bits);
     }
 
     // Check PS || 0x01 || salt (accept both fixed s_len == h_len and variable salt length for X.509 RSA-PSS)
     std::size_t sep = 0;
-    while (sep < db_len && db[sep] == 0x00u) ++sep;
-    if (sep >= db_len || db[sep] != 0x01u) return false;
-    const std::span<const std::uint8_t> salt(db.data() + sep + 1, db_len - sep - 1);
+    while (sep < db_len && db_ptr[sep] == 0x00u) ++sep;
+    if (sep >= db_len || db_ptr[sep] != 0x01u) return false;
+    const std::span<const std::uint8_t> salt(db_ptr + sep + 1, db_len - sep - 1);
 
-    std::vector<std::uint8_t> m_hash;
-    hash_select(hash_bits, msg, m_hash);
-    std::vector<std::uint8_t> m_prime(8 + h_len + salt.size(), 0u);
-    std::memcpy(m_prime.data() + 8, m_hash.data(), h_len);
-    if (!salt.empty()) std::memcpy(m_prime.data() + 8 + h_len, salt.data(), salt.size());
-    std::vector<std::uint8_t> h_prime;
-    hash_select(hash_bits, m_prime, h_prime);
-    return sec::ct_equal(h_prime, h_val);
+    std::uint8_t m_hash[64]{};
+    (void)hash_select_into(hash_bits, msg, m_hash);
+    const std::size_t mp_len = 8 + h_len + salt.size();
+    std::uint8_t mp_stack[600]{};
+    std::vector<std::uint8_t> mp_heap;
+    std::uint8_t* mp_ptr = mp_stack;
+    if (mp_len <= sizeof(mp_stack)) [[likely]] {
+        std::memset(mp_stack, 0, 8);
+    } else {
+        mp_heap.assign(mp_len, 0u);
+        mp_ptr = mp_heap.data();
+    }
+    std::memcpy(mp_ptr + 8, m_hash, h_len);
+    if (!salt.empty()) std::memcpy(mp_ptr + 8 + h_len, salt.data(), salt.size());
+    std::uint8_t h_prime[64]{};
+    const std::size_t hp_len = hash_select_into(hash_bits, std::span<const std::uint8_t>(mp_ptr, mp_len), h_prime);
+    return sec::ct_equal(std::span<const std::uint8_t>(h_prime, hp_len), h_val);
 }
 
 [[nodiscard]] bool verify_cert_signed_by(const ParsedX509Cert& child, const ParsedX509Cert& issuer) noexcept {

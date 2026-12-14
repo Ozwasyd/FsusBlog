@@ -294,6 +294,27 @@ void base64_encode_simd(char* dst, const std::uint8_t* src, std::size_t full_tri
         src += 48;
         dst += 64;
     }
+    if (i + 8 <= full_triplets) {
+        const uint8x8x3_t in = vld3_u8(src);
+        const uint8x8_t a = in.val[0];
+        const uint8x8_t b = in.val[1];
+        const uint8x8_t c = in.val[2];
+        const uint8x8_t m3f = vdup_n_u8(0x3Fu);
+        const uint8x8_t i0 = vshr_n_u8(a, 2);
+        const uint8x8_t i1 = vand_u8(vorr_u8(vshl_n_u8(a, 4), vshr_n_u8(b, 4)), m3f);
+        const uint8x8_t i2 = vand_u8(vorr_u8(vshl_n_u8(b, 2), vshr_n_u8(c, 6)), m3f);
+        const uint8x8_t i3 = vand_u8(c, m3f);
+        const uint8x8x4_t out = {{
+            vqtbl4_u8(lut, i0),
+            vqtbl4_u8(lut, i1),
+            vqtbl4_u8(lut, i2),
+            vqtbl4_u8(lut, i3),
+        }};
+        vst4_u8(reinterpret_cast<std::uint8_t*>(dst), out);
+        src += 24;
+        dst += 32;
+        i += 8;
+    }
     const char* ctbl = reinterpret_cast<const char*>(raw_tbl);
     for (; i < full_triplets; ++i) {
         const std::uint32_t v = (std::uint32_t{src[0]} << 16) | (std::uint32_t{src[1]} << 8) | std::uint32_t{src[2]};

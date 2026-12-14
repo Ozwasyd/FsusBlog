@@ -8,7 +8,7 @@ import fsus.quic.wire;
 
 namespace fsus::quic {
 
-void PacketKeys::init_from_secret(CipherSuite cs, std::span<const std::uint8_t> traffic_secret) noexcept {
+void PacketKeys::init_from_secret(CipherSuite cs, std::span<const std::uint8_t> traffic_secret, bool light_ghash) noexcept {
     ready = false;
     suite = cs;
     const std::size_t hlen = cipher_hash_len(cs);
@@ -24,7 +24,8 @@ void PacketKeys::init_from_secret(CipherSuite cs, std::span<const std::uint8_t> 
         crypto::hkdf_expand_label_sha256(sec, "quic key", {}, key);
         crypto::hkdf_expand_label_sha256(sec, "quic iv", {}, iv);
         crypto::hkdf_expand_label_sha256(sec, "quic hp", {}, hp_key);
-        aead.init_aes128(key);
+        if (light_ghash) aead.init_aes128_light(key);
+        else aead.init_aes128(key);
         hp.init_aes128_ecb_only(hp_key);
         sec::secure_zero(key);
         sec::secure_zero(hp_key);
@@ -35,7 +36,8 @@ void PacketKeys::init_from_secret(CipherSuite cs, std::span<const std::uint8_t> 
         crypto::hkdf_expand_label_sha384(sec, "quic key", {}, key);
         crypto::hkdf_expand_label_sha384(sec, "quic iv", {}, iv);
         crypto::hkdf_expand_label_sha384(sec, "quic hp", {}, hp_key);
-        aead.init_aes256(key);
+        if (light_ghash) aead.init_aes256_light(key);
+        else aead.init_aes256(key);
         hp.init_aes256_ecb_only(hp_key);
         sec::secure_zero(key);
         sec::secure_zero(hp_key);

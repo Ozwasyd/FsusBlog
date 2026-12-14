@@ -60,7 +60,7 @@ struct PacketKeys {
     }
     ~PacketKeys() noexcept { wipe(); }
 
-    void init_from_secret(CipherSuite cs, std::span<const std::uint8_t> traffic_secret) noexcept;
+    void init_from_secret(CipherSuite cs, std::span<const std::uint8_t> traffic_secret, bool light_ghash = false) noexcept;
     void wipe() noexcept;
     [[nodiscard]] std::array<std::uint8_t, 12> make_nonce(std::uint64_t packet_number) const noexcept;
     [[nodiscard]] std::array<std::uint8_t, 5> header_mask(std::span<const std::uint8_t, 16> sample) const noexcept;

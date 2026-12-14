@@ -899,6 +899,43 @@ std::uint32_t crc32(std::span<const std::uint8_t> data, std::uint32_t seed) noex
 #endif
 }
 
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__))
+[[gnu::noinline]] __attribute__((target("avx2")))
+static void adler32_avx2(std::uint32_t& s1, std::uint32_t& s2, const std::uint8_t*& p, std::size_t& rem) noexcept {
+    constexpr std::uint32_t Mod = 65521u;
+    const __m256i zero = _mm256_setzero_si256();
+    const __m256i weights = _mm256_setr_epi8(
+        32, 31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17,
+        16, 15, 14, 13, 12, 11, 10,  9,  8,  7,  6,  5,  4,  3,  2,  1);
+    const __m256i ones = _mm256_set1_epi16(1);
+    while (rem >= 32) {
+        // Max 1-lane wsum per block = (32+31+30+29)*255 = 31110; 1024 blocks -> 31.8M << 2^31.
+        const std::size_t blocks = std::min<std::size_t>(rem >> 5, 1024);
+        __m256i run = zero;
+        __m256i prev = zero;
+        __m256i v_wsum = zero;
+        for (std::size_t b = 0; b < blocks; ++b, p += 32) {
+            prev = _mm256_add_epi64(prev, run);
+            const __m256i v = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(p));
+            run = _mm256_add_epi64(run, _mm256_sad_epu8(v, zero));
+            v_wsum = _mm256_add_epi32(v_wsum, _mm256_madd_epi16(_mm256_maddubs_epi16(v, weights), ones));
+        }
+        const __m128i run_sum = _mm_add_epi64(_mm256_castsi256_si128(run), _mm256_extracti128_si256(run, 1));
+        const std::uint64_t s1_run = static_cast<std::uint64_t>(_mm_cvtsi128_si64(_mm_add_epi64(run_sum, _mm_srli_si128(run_sum, 8))));
+        const __m128i prev_sum = _mm_add_epi64(_mm256_castsi256_si128(prev), _mm256_extracti128_si256(prev, 1));
+        const std::uint64_t sum_prev_s1 = static_cast<std::uint64_t>(_mm_cvtsi128_si64(_mm_add_epi64(prev_sum, _mm_srli_si128(prev_sum, 8))));
+        const __m128i w128 = _mm_add_epi32(_mm256_castsi256_si128(v_wsum), _mm256_extracti128_si256(v_wsum, 1));
+        const __m128i w64 = _mm_add_epi32(w128, _mm_srli_si128(w128, 8));
+        const std::uint32_t wsum = static_cast<std::uint32_t>(_mm_cvtsi128_si32(_mm_add_epi32(w64, _mm_srli_si128(w64, 4))));
+        const std::uint64_t s2_wide = static_cast<std::uint64_t>(s2)
+            + 32ULL * (static_cast<std::uint64_t>(blocks) * s1 + sum_prev_s1) + wsum;
+        s1 = static_cast<std::uint32_t>((static_cast<std::uint64_t>(s1) + s1_run) % Mod);
+        s2 = static_cast<std::uint32_t>(s2_wide % Mod);
+        rem -= blocks << 5;
+    }
+}
+#endif
+
 std::uint32_t adler32(std::span<const std::uint8_t> data) noexcept {
     constexpr std::uint32_t Mod = 65521u;
     std::uint32_t s1 = 1, s2 = 0;
@@ -906,7 +943,50 @@ std::uint32_t adler32(std::span<const std::uint8_t> data) noexcept {
     std::size_t rem = data.size();
 
 #if defined(__aarch64__) || defined(__ARM_NEON)
-#if defined(__aarch64__)
+#if defined(__aarch64__) && defined(__ARM_FEATURE_DOTPROD)
+    if (rem >= 64) {
+        const uint8x16_t ones = vdupq_n_u8(1);
+        static constexpr std::uint8_t kW0[16] = {64, 63, 62, 61, 60, 59, 58, 57, 56, 55, 54, 53, 52, 51, 50, 49};
+        static constexpr std::uint8_t kW1[16] = {48, 47, 46, 45, 44, 43, 42, 41, 40, 39, 38, 37, 36, 35, 34, 33};
+        static constexpr std::uint8_t kW2[16] = {32, 31, 30, 29, 28, 27, 26, 25, 24, 23, 22, 21, 20, 19, 18, 17};
+        static constexpr std::uint8_t kW3[16] = {16, 15, 14, 13, 12, 11, 10,  9,  8,  7,  6,  5,  4,  3,  2,  1};
+        const uint8x16_t w0 = vld1q_u8(kW0);
+        const uint8x16_t w1 = vld1q_u8(kW1);
+        const uint8x16_t w2 = vld1q_u8(kW2);
+        const uint8x16_t w3 = vld1q_u8(kW3);
+        while (rem >= 64) {
+            // 512 * 64B = 32 KiB per reduction; max lane prev = 533M << 2^32, horizontal sum widened to u64.
+            const std::size_t blocks = std::min<std::size_t>(rem >> 6, 512);
+            uint32x4_t prev = vdupq_n_u32(0);
+            uint32x4_t run = vdupq_n_u32(0);
+            uint32x4_t wsum = vdupq_n_u32(0);
+            for (std::size_t b = 0; b < blocks; ++b, p += 64) {
+                prev = vaddq_u32(prev, run);
+                const uint8x16_t v0 = vld1q_u8(p + 0);
+                const uint8x16_t v1 = vld1q_u8(p + 16);
+                const uint8x16_t v2 = vld1q_u8(p + 32);
+                const uint8x16_t v3 = vld1q_u8(p + 48);
+                run  = vdotq_u32(run,  v0, ones);
+                wsum = vdotq_u32(wsum, v0, w0);
+                run  = vdotq_u32(run,  v1, ones);
+                wsum = vdotq_u32(wsum, v1, w1);
+                run  = vdotq_u32(run,  v2, ones);
+                wsum = vdotq_u32(wsum, v2, w2);
+                run  = vdotq_u32(run,  v3, ones);
+                wsum = vdotq_u32(wsum, v3, w3);
+            }
+            const std::uint64_t sum_prev = vaddvq_u64(vpaddlq_u32(prev));
+            const std::uint64_t sum_run  = vaddvq_u64(vpaddlq_u32(run));
+            const std::uint64_t sum_w    = vaddvq_u64(vpaddlq_u32(wsum));
+            const std::uint64_t s2_wide = static_cast<std::uint64_t>(s2)
+                + 64ULL * (static_cast<std::uint64_t>(blocks) * s1 + sum_prev)
+                + sum_w;
+            s1 = static_cast<std::uint32_t>((static_cast<std::uint64_t>(s1) + sum_run) % Mod);
+            s2 = static_cast<std::uint32_t>(s2_wide % Mod);
+            rem -= blocks << 6;
+        }
+    }
+#elif defined(__aarch64__)
     // Keep column totals and inter-block sums in vectors; only reduce after a full batch.
     if (rem >= 128) {
         const uint16x8_t w_lo{16, 15, 14, 13, 12, 11, 10, 9};
@@ -964,6 +1044,15 @@ std::uint32_t adler32(std::span<const std::uint8_t> data) noexcept {
         rem -= blocks << 4;
     }
 #elif (defined(__x86_64__) || defined(_M_X64)) && defined(__SSE2__)
+#if defined(__clang__) || defined(__GNUC__)
+    if (rem >= 64) {
+        static const bool has_avx2 = []() noexcept -> bool {
+            __builtin_cpu_init();
+            return __builtin_cpu_supports("avx2") != 0;
+        }();
+        if (has_avx2) adler32_avx2(s1, s2, p, rem);
+    }
+#endif
 #if defined(__SSSE3__)
     // PMADDUBSW's largest pair is 255 * (16 + 15), well below signed 16-bit saturation.
     if (rem >= 16) {
@@ -1054,10 +1143,11 @@ std::uint32_t adler32(std::span<const std::uint8_t> data) noexcept {
 namespace {
 
 struct DeflateWorkspace {
-    // Two 128 KiB tables hold 32-bit sliding-epoch positions.
+    // Two 128 KiB tables hold 32-bit sliding-epoch positions, plus a reusable 128 KiB adaptive token ring.
     // Advancing base by a 32 KiB-aligned stride + 32 KiB makes all previous-call entries fail dist < 32768 automatically.
     std::array<std::uint32_t, 1u << 15> slots{};
     std::array<std::uint32_t, 32768> prev{};
+    std::array<std::uint32_t, 32768> tokens{};
     std::uint32_t base = 32768u;
 };
 
@@ -1090,15 +1180,16 @@ template<bool FastLevel, class EmitLiteral, class EmitMatch>
     std::uint32_t* const prev = tls.prev.data();
 
     auto hash3_fast = [](const std::uint8_t* p) noexcept -> std::size_t {
-        const std::uint32_t v = read_u32_be(p) >> 8;
+        const std::uint32_t v = read_u32_le(p) & 0x00FFFFFFu;
         return static_cast<std::size_t>((v * 2654435761u) >> (32 - HashBits));
     };
 
     auto hash3_safe = [raw, n](std::size_t p) noexcept -> std::size_t {
         const std::uint32_t v = (p + 4 <= n)
-            ? (read_u32_be(raw + p) >> 8)
-            : ((static_cast<std::uint32_t>(raw[p]) << 16) |
-               (static_cast<std::uint32_t>(raw[p + 1]) << 8) | raw[p + 2]);
+            ? (read_u32_le(raw + p) & 0x00FFFFFFu)
+            : (static_cast<std::uint32_t>(raw[p]) |
+               (static_cast<std::uint32_t>(raw[p + 1]) << 8) |
+               (static_cast<std::uint32_t>(raw[p + 2]) << 16));
         return static_cast<std::size_t>((v * 2654435761u) >> (32 - HashBits));
     };
 
@@ -1377,9 +1468,9 @@ constexpr std::uint16_t reverse_code(unsigned code, int length) noexcept {
     return static_cast<std::uint16_t>(__builtin_bitreverse16(static_cast<std::uint16_t>(code)) >> (16 - length));
 }
 
-template<std::size_t N>
+template<std::size_t N, int MaxBits = HuffTree::MaxBits>
 void build_huffman_codes(const std::array<unsigned, N>& frequencies, HuffmanCodes<N>& tree) {
-    constexpr int max_bits = HuffTree::MaxBits;
+    constexpr int max_bits = MaxBits;
     std::array<std::uint16_t, N> symbols;
     std::size_t leaves = 0;
     for (std::size_t sym = 0; sym < N; ++sym) {
@@ -1469,6 +1560,21 @@ constexpr std::size_t kEntropyBlockTokens = 32 * 1024;
            (static_cast<unsigned>(dist) << 14) | (static_cast<unsigned>(distance - DistBase[dist]) << 19);
 }
 
+constexpr std::array<std::uint16_t, 30> FixedDistCodes = [] {
+    std::array<std::uint16_t, 30> out{};
+    for (std::size_t i = 0; i < 30; ++i) out[i] = FixedDistRev5[i];
+    return out;
+}();
+
+constexpr std::array<std::uint8_t, 30> FixedDistLens = {
+    5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5,
+    5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5, 5,
+};
+
+constexpr std::array<std::uint8_t, 19> kRfc1951ClOrder = {
+    16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15,
+};
+
 void write_entropy_block(BitWriter& writer, std::span<const std::uint32_t> tokens, bool final) {
     std::array<unsigned, 286> literal_counts{};
     std::array<unsigned, 30> distance_counts{};
@@ -1482,67 +1588,182 @@ void write_entropy_block(BitWriter& writer, std::span<const std::uint32_t> token
     build_huffman_codes(literal_counts, literal);
     build_huffman_codes(distance_counts, distance);
 
-    // BFINAL and BTYPE are shared. The extra-bit payloads also cancel between the two choices.
+    // Encode dynamic code lengths with RFC 1951 RLE (symbols 16/17/18) and compare against flat 4-bit header.
+    const std::size_t hlit = literal.alphabet_size;
+    const std::size_t hdist = distance.alphabet_size;
+    const std::size_t total_lens = hlit + hdist;
+    std::array<std::uint8_t, 286 + 30> all_lens{};
+    std::memcpy(all_lens.data(), literal.lengths.data(), hlit);
+    std::memcpy(all_lens.data() + hlit, distance.lengths.data(), hdist);
+
+    struct RleOp { std::uint8_t sym; std::uint8_t extra; std::uint8_t extra_bits; };
+    std::array<RleOp, 286 + 30> rle_ops{};
+    std::size_t rle_cnt = 0;
+    std::array<unsigned, 19> cl_counts{};
+    unsigned rle_extra_bits = 0;
+    for (std::size_t i = 0; i < total_lens; ) {
+        const std::uint8_t v = all_lens[i];
+        std::size_t run = 1;
+        while (i + run < total_lens && all_lens[i + run] == v) ++run;
+        if (v == 0) {
+            while (run >= 11) {
+                const std::size_t take = std::min<std::size_t>(run, 138);
+                rle_ops[rle_cnt++] = {18, static_cast<std::uint8_t>(take - 11), 7};
+                ++cl_counts[18];
+                rle_extra_bits += 7;
+                run -= take;
+                i += take;
+            }
+            if (run >= 3) {
+                rle_ops[rle_cnt++] = {17, static_cast<std::uint8_t>(run - 3), 3};
+                ++cl_counts[17];
+                rle_extra_bits += 3;
+                i += run;
+            } else {
+                while (run-- > 0) {
+                    rle_ops[rle_cnt++] = {0, 0, 0};
+                    ++cl_counts[0];
+                    ++i;
+                }
+            }
+        } else {
+            rle_ops[rle_cnt++] = {v, 0, 0};
+            ++cl_counts[v];
+            ++i;
+            --run;
+            while (run >= 3) {
+                const std::size_t take = std::min<std::size_t>(run, 6);
+                rle_ops[rle_cnt++] = {16, static_cast<std::uint8_t>(take - 3), 2};
+                ++cl_counts[16];
+                rle_extra_bits += 2;
+                run -= take;
+                i += take;
+            }
+            while (run-- > 0) {
+                rle_ops[rle_cnt++] = {v, 0, 0};
+                ++cl_counts[v];
+                ++i;
+            }
+        }
+    }
+    HuffmanCodes<19> cl_tree;
+    build_huffman_codes<19, 7>(cl_counts, cl_tree);
+    std::size_t hclen = 19;
+    while (hclen > 4 && cl_tree.lengths[kRfc1951ClOrder[hclen - 1]] == 0) --hclen;
+    unsigned rle_hdr_bits = 5 + 5 + 4 + static_cast<unsigned>(hclen * 3) + rle_extra_bits;
+    for (std::size_t s = 0; s < 19; ++s) rle_hdr_bits += cl_counts[s] * cl_tree.lengths[s];
+    const unsigned flat_hdr_bits = 5 + 5 + 4 + 19 * 3 + static_cast<unsigned>(4 * total_lens);
+    const bool use_rle = rle_hdr_bits < flat_hdr_bits;
+
+    // BFINAL and BTYPE are shared. The extra-bit payloads also cancel between fixed and dynamic.
     unsigned fixed_bits = 0;
-    unsigned dynamic_bits = 5 + 5 + 4 + 19 * 3 + static_cast<unsigned>(4 * (literal.alphabet_size + distance.alphabet_size));
-    for (std::size_t sym = 0; sym < literal.alphabet_size; ++sym) {
+    unsigned dynamic_bits = use_rle ? rle_hdr_bits : flat_hdr_bits;
+    for (std::size_t sym = 0; sym < hlit; ++sym) {
         fixed_bits += literal_counts[sym] * FixedLitLens[sym];
         dynamic_bits += literal_counts[sym] * literal.lengths[sym];
     }
-    for (std::size_t sym = 0; sym < distance.alphabet_size; ++sym) {
+    for (std::size_t sym = 0; sym < hdist; ++sym) {
         fixed_bits += distance_counts[sym] * 5;
         dynamic_bits += distance_counts[sym] * distance.lengths[sym];
     }
     const bool dynamic = dynamic_bits < fixed_bits;
     writer.write_bits(static_cast<unsigned>(final) | (dynamic ? 4u : 2u), 3);
 
-    const auto* literal_codes = FixedLitCodes.data();
-    const auto* literal_lengths = FixedLitLens.data();
+    const std::uint16_t* literal_codes = FixedLitCodes.data();
+    const std::uint8_t* literal_lengths = FixedLitLens.data();
+    const std::uint16_t* dist_codes = FixedDistCodes.data();
+    const std::uint8_t* dist_lengths = FixedDistLens.data();
     if (dynamic) {
-        writer.write_bits(literal.alphabet_size - 257, 5);
-        writer.write_bits(distance.alphabet_size - 1, 5);
-        writer.write_bits(15, 4); // HCLEN = 19.
-        // A complete four-bit code for lengths 0 through 15, with no repeat symbols (16 through 18).
-        writer.write_bits(0, 9);
-        for (int i = 0; i < 16; ++i) writer.write_bits(4, 3);
-        for (auto len : std::span(literal.lengths).first(literal.alphabet_size)) writer.write_bits(reverse_code(len, 4), 4);
-        for (auto len : std::span(distance.lengths).first(distance.alphabet_size)) writer.write_bits(reverse_code(len, 4), 4);
+        writer.write_bits(hlit - 257, 5);
+        writer.write_bits(hdist - 1, 5);
+        if (use_rle) {
+            writer.write_bits(hclen - 4, 4);
+            for (std::size_t i = 0; i < hclen; ++i) {
+                writer.write_bits(cl_tree.lengths[kRfc1951ClOrder[i]], 3);
+            }
+            for (std::size_t i = 0; i < rle_cnt; ++i) {
+                const auto& op = rle_ops[i];
+                writer.write_bits(cl_tree.codes[op.sym], cl_tree.lengths[op.sym]);
+                if (op.extra_bits != 0) writer.write_bits(op.extra, op.extra_bits);
+            }
+        } else {
+            writer.write_bits(15, 4); // HCLEN = 19.
+            writer.write_bits(0, 9);
+            for (int i = 0; i < 16; ++i) writer.write_bits(4, 3);
+            for (std::size_t i = 0; i < total_lens; ++i) writer.write_bits(reverse_code(all_lens[i], 4), 4);
+        }
         literal_codes = literal.codes.data();
         literal_lengths = literal.lengths.data();
+        dist_codes = distance.codes.data();
+        dist_lengths = distance.lengths.data();
     }
+
+    // Register-resident BitWriter hot loop (zero pointer-aliasing memory reloads, zero per-match dynamic branches!).
+    std::uint8_t* out_ptr = nullptr;
+    std::uint8_t* out_end = nullptr;
+    std::uint64_t bit_buf = 0;
+    int bit_cnt = 0;
+    writer.export_state(out_ptr, out_end, bit_buf, bit_cnt);
+
+    auto write_bits_reg = [&] [[gnu::always_inline]] (std::uint64_t bits, int count) {
+#if defined(__aarch64__) || defined(_M_ARM64) || defined(__x86_64__) || defined(_M_X64)
+        const int old_count = bit_cnt;
+        bit_buf |= bits << old_count;
+        bit_cnt += count;
+        if (bit_cnt >= 64) {
+            write_u64_le(out_ptr, bit_buf);
+            out_ptr += 8;
+            if (out_ptr >= out_end) [[unlikely]] out_ptr = writer.flush_reg_chunk(out_ptr);
+            bit_buf = bits >> (64 - old_count);
+            bit_cnt -= 64;
+        }
+#else
+        bit_buf |= bits << bit_cnt;
+        bit_cnt += count;
+        if (bit_cnt >= 32) {
+            write_u32_le(out_ptr, static_cast<std::uint32_t>(bit_buf));
+            out_ptr += 4;
+            if (out_ptr >= out_end) [[unlikely]] out_ptr = writer.flush_reg_chunk(out_ptr);
+            bit_buf >>= 32;
+            bit_cnt -= 32;
+        }
+#endif
+    };
 
     for (auto token : tokens) {
         const auto sym = token & kTokenSymbolMask;
-        const auto width = literal_lengths[sym];
+        const int width = literal_lengths[sym];
         if (sym < 256) {
-            writer.write_bits(literal_codes[sym], width);
+            write_bits_reg(literal_codes[sym], width);
             continue;
         }
         const auto dist = (token >> 14) & 31u;
-        const auto length_bits = width + LenExtra[sym - 257];
-        const auto distance_width = dynamic ? distance.lengths[dist] : 5;
-        const auto distance_bits = distance_width + DistExtra[dist];
-        const auto length_word = literal_codes[sym] | (((token >> 9) & 31u) << width);
-        const auto distance_word = (dynamic ? distance.codes[dist] : FixedDistRev5[dist]) |
-                                   ((token >> 19) << distance_width);
+        const int length_bits = width + LenExtra[sym - 257];
+        const int distance_width = dist_lengths[dist];
+        const int distance_bits = distance_width + DistExtra[dist];
+        const std::uint64_t length_word = static_cast<std::uint64_t>(literal_codes[sym]) |
+                                          (static_cast<std::uint64_t>((token >> 9) & 31u) << width);
+        const std::uint64_t distance_word = static_cast<std::uint64_t>(dist_codes[dist]) |
+                                            (static_cast<std::uint64_t>(token >> 19) << distance_width);
 #if defined(__aarch64__) || defined(_M_ARM64) || defined(__x86_64__) || defined(_M_X64)
-        writer.write_bits(length_word | (static_cast<std::uint64_t>(distance_word) << length_bits),
-                          length_bits + distance_bits);
+        write_bits_reg(length_word | (distance_word << length_bits), length_bits + distance_bits);
 #else
-        writer.write_bits(length_word, length_bits);
-        writer.write_bits(distance_word, distance_bits);
+        write_bits_reg(length_word, length_bits);
+        write_bits_reg(distance_word, distance_bits);
 #endif
     }
-    writer.write_bits(literal_codes[256], literal_lengths[256]);
+    write_bits_reg(literal_codes[256], literal_lengths[256]);
+    writer.import_state(out_ptr, bit_buf, bit_cnt);
 }
 
 void deflate_adaptive_bw(BitWriter& writer, std::span<const std::uint8_t> input, int level) {
-    const auto capacity = std::min(kEntropyBlockTokens, input.size());
-    const auto tokens = std::make_unique_for_overwrite<std::uint32_t[]>(capacity);
+    // Reuse thread-local 128 KiB token buffer (zero 128 KiB malloc/free per adaptive gzip call!).
+    std::uint32_t* const tokens = deflate_workspace().tokens.data();
+    const std::size_t capacity = std::min(kEntropyBlockTokens, input.size());
     std::size_t size = 0;
     auto emit = [&](std::uint32_t token) {
         if (size == capacity) [[unlikely]] {
-            write_entropy_block(writer, {tokens.get(), size}, false);
+            write_entropy_block(writer, {tokens, size}, false);
             size = 0;
         }
         tokens[size++] = token;
@@ -1553,7 +1774,7 @@ void deflate_adaptive_bw(BitWriter& writer, std::span<const std::uint8_t> input,
     } else {
         emit_lz77_tokens<false>(input, level >= 6 ? 64 : 16, 258, emit, emit_match);
     }
-    write_entropy_block(writer, {tokens.get(), size}, true);
+    write_entropy_block(writer, {tokens, size}, true);
     writer.align_to_byte_buffered();
 }
 
