@@ -43,6 +43,7 @@ struct TlsServerConfig {
     std::string alpn = "h3";
     TransportParameters local_transport_params{};
     bool pq_only = false;
+    bool defer_client_hello = false; // If true, stage complete ClientHello for off-reactor worker execution
     std::optional<tls::Tls13SessionTicket> resumption_ticket; // Optional stateless psk_dhe_ke ticket (zero 0-RTT)
 };
 
@@ -57,6 +58,12 @@ public:
     // Feed ordered bytes received from a QUIC CRYPTO stream at the given EncryptionLevel.
     // Returns false on protocol/crypto failure and sets quic_error_code().
     [[nodiscard]] bool on_crypto_data(EncryptionLevel level, std::span<const std::uint8_t> data, TlsHandshakeOutput& out);
+
+    // When cfg.defer_client_hello is true, on_crypto_data() buffers a complete ClientHello
+    // without running PQ/classical KEX or signing. Move this object to a worker thread and
+    // call complete_staged_client_hello() to generate the ServerHello/Handshake flight.
+    [[nodiscard]] bool has_staged_client_hello() const noexcept { return staged_ch_len_ > 0; }
+    [[nodiscard]] bool complete_staged_client_hello(TlsHandshakeOutput& out);
 
     [[nodiscard]] bool is_complete() const noexcept { return state_ == State::Complete; }
     [[nodiscard]] bool is_failed() const noexcept { return state_ == State::Failed; }
@@ -91,6 +98,7 @@ private:
     bool resumed_psk_ = false;
 
     std::vector<std::uint8_t> recv_buf_;
+    std::size_t staged_ch_len_ = 0;
     tls::TlsTranscriptHash transcript_{}; // Zero-alloc incremental SHA-256 / SHA-384 handshake transcript
     std::array<std::uint8_t, 48> client_hs_secret_{};
     std::array<std::uint8_t, 48> server_hs_secret_{};

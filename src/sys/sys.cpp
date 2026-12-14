@@ -2051,16 +2051,22 @@ void sockaddr_to_udp_endpoint(const struct sockaddr_storage& ss, UdpEndpoint& ou
 }
 
 socklen_t udp_endpoint_to_sockaddr(const UdpEndpoint& ep, struct sockaddr_storage& ss) noexcept {
-    if (!ep.is_ipv6) {
+    if (!ep.is_ipv6) [[likely]] {
         auto* a4 = reinterpret_cast<struct sockaddr_in*>(&ss);
-        std::memset(a4, 0, sizeof(struct sockaddr_in));
+        *a4 = sockaddr_in{};
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__)
+        a4->sin_len = static_cast<std::uint8_t>(sizeof(struct sockaddr_in));
+#endif
         a4->sin_family = AF_INET;
         a4->sin_port = htons(ep.port);
         std::memcpy(&a4->sin_addr.s_addr, ep.addr_bytes.data(), 4);
         return static_cast<socklen_t>(sizeof(struct sockaddr_in));
     }
     auto* a6 = reinterpret_cast<struct sockaddr_in6*>(&ss);
-    std::memset(a6, 0, sizeof(struct sockaddr_in6));
+    *a6 = sockaddr_in6{};
+#if defined(__APPLE__) || defined(__FreeBSD__) || defined(__NetBSD__) || defined(__OpenBSD__)
+    a6->sin6_len = static_cast<std::uint8_t>(sizeof(struct sockaddr_in6));
+#endif
     a6->sin6_family = AF_INET6;
     a6->sin6_port = htons(ep.port);
     std::memcpy(&a6->sin6_addr.s6_addr, ep.addr_bytes.data(), 16);
@@ -2391,13 +2397,14 @@ struct detail::UdpReceiveState {
         return static_cast<std::size_t>(rc);
 #else
         std::size_t received = 0;
+        sockaddr_storage addr;
+        msghdr msg{};
+        msg.msg_name = &addr;
+        msg.msg_iovlen = 1;
         for (; received < limit; ++received) {
-            sockaddr_storage addr;
-            msghdr msg{};
-            msg.msg_name = &addr;
             msg.msg_namelen = sizeof(addr);
             msg.msg_iov = &iovs[received];
-            msg.msg_iovlen = 1;
+            msg.msg_flags = 0;
             ssize_t size;
             do {
                 size = ::recvmsg(fd, &msg, MSG_DONTWAIT);
@@ -2487,15 +2494,35 @@ std::size_t udp_send_batch(
     }
 #else
     std::size_t sent_cnt = 0;
+    struct sockaddr_storage ss;
+    socklen_t slen = 0;
+    UdpEndpoint last_peer{};
+    bool has_last_peer = false;
     for (std::size_t i = 0; i < max_n; ++i) {
+        const auto& dg = datagrams[i];
+        if (!has_last_peer || !(dg.peer == last_peer)) {
+            slen = udp_endpoint_to_sockaddr(dg.peer, ss);
+            last_peer = dg.peer;
+            has_last_peer = true;
+        }
+        ssize_t n = -1;
         bool wb = false;
-        const auto n = udp_sendto_nonblocking(
-            fd, std::span<const std::uint8_t>(datagrams[i].data, datagrams[i].size), datagrams[i].peer, wb);
-        if (n < 0) break;
+        while (true) {
+            n = ::sendto(fd, dg.data, dg.size, 0,
+                         reinterpret_cast<const struct sockaddr*>(&ss), slen);
+            if (n >= 0) break;
+            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) {
+                wb = true;
+                break;
+            }
+            break;
+        }
         if (wb) {
             would_block = (sent_cnt == 0);
             break;
         }
+        if (n < 0) break;
         ++sent_cnt;
     }
     return sent_cnt;

@@ -3679,7 +3679,178 @@ void test_phase51_quic_psk_resumption_qpack_and_direct_tx() {
               << "B vs resumed=" << resumed_tx << "B), Pre-Expanded ML-DSA-65, QPACK & DirWatcher\n";
 }
 
+void test_async_pqtls_staging_and_cubic() {
+    using namespace quic;
+    constexpr std::array<std::string_view, 1> sans{"localhost"};
+    auto id = std::make_shared<crypto::TlsIdentity>(
+        tls::generate_self_signed_mldsa65_identity("localhost", sans, {}));
+
+    // 1. Tls13TcpServer: fragmented PQ-TLS 1.3 ClientHello staging + pipelined middlebox CCS + off-reactor completion
+    {
+        tls::TlsTcpClientConfig ccfg{};
+        ccfg.sni = "localhost";
+        ccfg.alpns = {"h2", "http/1.1"};
+        ccfg.pq_only = true;
+        ccfg.verify_peer = false;
+        ccfg.verify_hostname = false;
+        tls::Tls13TcpClient cli(std::move(ccfg));
+
+        tls::TlsTcpServerConfig scfg{};
+        scfg.identity = id;
+        scfg.supported_alpns = {"h2", "http/1.1"};
+        scfg.pq_only = true;
+        tls::Tls13TcpServer srv(std::move(scfg));
+
+        std::vector<std::uint8_t> c2s, s2c, cplain;
+        std::string splain;
+        cli.start(c2s);
+        // Append a middlebox ChangeCipherSpec record right after ClientHello to verify flush_remaining()
+        const std::array<std::uint8_t, 6> ccs{0x14u, 0x03u, 0x03u, 0x00u, 0x01u, 0x01u};
+        c2s.insert(c2s.end(), ccs.begin(), ccs.end());
+
+        tls::Tls13TcpServer::ClientHelloStage stage = tls::Tls13TcpServer::ClientHelloStage::NeedMore;
+        std::size_t off = 0;
+        while (off < c2s.size()) {
+            const std::size_t chunk = std::min<std::size_t>(37, c2s.size() - off);
+            stage = srv.stage_client_hello(std::span<const std::uint8_t>(c2s).subspan(off, chunk), s2c);
+            off += chunk;
+            if (stage == tls::Tls13TcpServer::ClientHelloStage::ReadyToOffload) break;
+            require(stage == tls::Tls13TcpServer::ClientHelloStage::NeedMore,
+                    "Fragmented PQ ClientHello stays NeedMore until complete");
+        }
+        require(stage == tls::Tls13TcpServer::ClientHelloStage::ReadyToOffload,
+                "Complete PQ ClientHello transitions to ReadyToOffload");
+        require(s2c.empty(), "Staging emits zero bytes prior to worker completion");
+        // Feed remaining bytes after ReadyToOffload if chunk split occurred before CCS
+        const std::vector<std::uint8_t> trailing(c2s.begin() + static_cast<std::ptrdiff_t>(off), c2s.end());
+
+        require(srv.complete_staged_client_hello(s2c) && !s2c.empty(),
+                "Off-reactor complete_staged_client_hello succeeds and emits ServerHello+EncryptedExtensions+Cert+CV+Finished");
+        if (!trailing.empty() || srv.has_buffered_wire_rx()) {
+            require(srv.feed_encrypted(trailing, splain, s2c),
+                    "Trailing/buffered middlebox CCS drains cleanly after staged ClientHello");
+        }
+        c2s.clear();
+        require(cli.feed_encrypted(s2c, cplain, c2s) && cli.is_complete(),
+                "PQ-TLS 1.3 client verifies ML-DSA-65 flight and completes handshake");
+        s2c.clear();
+        cli.encrypt_app_data(as_bytes("async-pqtls-ping"), c2s);
+        require(srv.feed_encrypted(c2s, splain, s2c) && srv.is_complete() && splain == "async-pqtls-ping",
+                "Server finishes handshake and decrypts app data after staged PQ ClientHello");
+        require(srv.negotiated_group() == tls::kGroupX25519MlKem768 && srv.negotiated_alpn() == "h2",
+                "Staged handshake negotiates X25519MLKEM768 + h2");
+
+        // Malformed plaintext record must fail closed with Error and alert
+        tls::TlsTcpServerConfig bad_cfg{};
+        bad_cfg.identity = id;
+        tls::Tls13TcpServer bad_srv(std::move(bad_cfg));
+        std::vector<std::uint8_t> alert_tx;
+        const std::array<std::uint8_t, 10> junk{0x17u, 0x03u, 0x03u, 0x00u, 0x05u, 1, 2, 3, 4, 5};
+        require(bad_srv.stage_client_hello(junk, alert_tx) == tls::Tls13TcpServer::ClientHelloStage::Error &&
+                !alert_tx.empty(),
+                "Malformed plaintext record fails closed with fatal TLS alert during staging");
+    }
+
+    // 2. QuicConnection async_client_hello=true (multi-packet PQ Initial + duplicate retransmit during in-flight + CUBIC)
+    {
+        std::int64_t now = 1'000'000'000LL;
+        const auto cli_cid = ConnectionId::from_span(as_bytes("aqcli001")).value();
+        const auto srv_cid = ConnectionId::from_span(as_bytes("aqsrv001")).value();
+        const auto init_cid = ConnectionId::from_span(as_bytes("aqinit01")).value();
+
+        QuicConnectionConfig ccfg{};
+        ccfg.role = QuicRole::Client;
+        ccfg.alpn = "h3";
+        ccfg.client_sni = "localhost";
+        ccfg.client_key_share_group = tls::kGroupX25519MlKem768;
+        ccfg.tls_pq_only = true;
+        QuicConnection cli(ccfg, cli_cid, init_cid, now);
+
+        QuicConnectionConfig scfg{};
+        scfg.role = QuicRole::Server;
+        scfg.tls_identity = id;
+        scfg.alpn = "h3";
+        scfg.tls_pq_only = true;
+        scfg.async_client_hello = true;
+        QuicConnection srv(scfg, srv_cid, init_cid, cli_cid, now);
+
+        // Client emits multi-packet PQ Initial flight
+        std::vector<std::vector<std::uint8_t>> init_dgrams;
+        (void)cli.poll_transmit(now, [&](std::span<const std::uint8_t> d) {
+            init_dgrams.emplace_back(d.begin(), d.end());
+            return true;
+        }, 16);
+        require(init_dgrams.size() >= 2, "PQ-TLS X25519MLKEM768 ClientHello spans >= 2 Initial datagrams");
+
+        for (auto& dg : init_dgrams) {
+            require(srv.on_datagram(dg, now), "Server ingests PQ Initial fragment");
+        }
+        require(srv.has_staged_client_hello(), "Server stages complete multi-packet PQ ClientHello");
+        auto tls_srv = srv.take_tls_server_for_async_handshake();
+        require(tls_srv != nullptr && srv.tls_handshake_in_flight(),
+                "Server hands off Tls13QuicServer exclusively for off-reactor execution");
+
+        // Duplicate Initial retransmit arriving while handshake is in flight must be handled safely
+        require(srv.on_datagram(init_dgrams[0], now + 100'000LL),
+                "Duplicate Initial during in-flight async handshake stays healthy");
+
+        // Complete PQ handshake off-reactor and apply result
+        TlsHandshakeOutput tout{};
+        const bool ok = tls_srv->complete_staged_client_hello(tout);
+        require(ok && !tout.initial_crypto.empty() && !tout.handshake_crypto.empty(),
+                "Off-reactor QUIC PQ ClientHello succeeds");
+        require(srv.apply_async_client_hello_result(std::move(tls_srv), tout, ok, now + 200'000LL),
+                "Applying async QUIC PQ handshake result installs keys and flight");
+
+        auto pump_both = [&](int rounds, std::int64_t step_ns) {
+            for (int r = 0; r < rounds; ++r) {
+                now += step_ns;
+                std::vector<std::vector<std::uint8_t>> s2c, c2s;
+                (void)srv.poll_transmit(now, [&](std::span<const std::uint8_t> d) { s2c.emplace_back(d.begin(), d.end()); return true; }, 32);
+                for (auto& d : s2c) require(cli.on_datagram(d, now), "cli rx");
+                (void)cli.poll_transmit(now, [&](std::span<const std::uint8_t> d) { c2s.emplace_back(d.begin(), d.end()); return true; }, 32);
+                for (auto& d : c2s) require(srv.on_datagram(d, now), "srv rx");
+            }
+        };
+        pump_both(8, 1'000'000LL);
+        require(cli.is_established() && srv.is_established(),
+                "Async PQ-TLS QUIC handshake establishes both endpoints");
+
+        // Verify RFC 9438 CUBIC beta=0.7 multiplicative decrease and recovery on loss
+        const auto sid = cli.open_local_bidi_stream().value();
+        std::vector<std::uint8_t> bulk(192 * 1024, 0x5Au);
+        require(cli.write_stream(sid, bulk, true) == bulk.size(), "Queue 192 KiB upload for CUBIC test");
+        std::size_t pre_loss_cwnd = 0;
+        bool injected_loss = false;
+        std::vector<std::uint8_t> srv_got;
+        bool srv_fin = false;
+        for (int r = 0; r < 120 && !srv_fin; ++r) {
+            now += 5'000'000LL;
+            std::vector<std::vector<std::uint8_t>> c2s, s2c;
+            (void)cli.poll_transmit(now, [&](std::span<const std::uint8_t> d) { c2s.emplace_back(d.begin(), d.end()); return true; }, 32);
+            if (!injected_loss && c2s.size() >= 6 && cli.stats().cwnd_bytes >= 32 * 1024) {
+                pre_loss_cwnd = cli.stats().cwnd_bytes;
+                injected_loss = true;
+                c2s.erase(c2s.begin()); // Drop 1 packet to trigger RFC 9002 packet-threshold loss -> CUBIC beta=0.7
+            }
+            for (auto& d : c2s) require(srv.on_datagram(d, now), "srv rx bulk");
+            (void)srv.read_stream(sid, srv_got, 65536, srv_fin);
+            (void)srv.poll_transmit(now, [&](std::span<const std::uint8_t> d) { s2c.emplace_back(d.begin(), d.end()); return true; }, 32);
+            for (auto& d : s2c) require(cli.on_datagram(d, now), "cli rx ack");
+            cli.on_timeout(now);
+            srv.on_timeout(now);
+        }
+        require(srv_fin && srv_got == bulk, "Async PQ-TLS + CUBIC QUIC upload completes bit-exact across loss");
+        require(injected_loss && cli.stats().packets_lost >= 1 &&
+                cli.stats().cwnd_bytes >= (pre_loss_cwnd * 7) / 10,
+                "RFC 9438 CUBIC retains >= 0.7x cwnd and recovers cleanly after loss");
+    }
+
+    std::cout << "  [PASS] Async PQ-TLS 1.3 (TCP & QUIC) Handshake Staging, Pipelined CCS, In-Flight Retransmit & RFC 9438 CUBIC\n";
+}
+
 const fsus::test::Registrar reg_quic_crypto{"quic", "tls_crypto_udp_primitives", fsus::test::Tier::Fast, test_quic_tls_crypto_and_udp_primitives};
+const fsus::test::Registrar reg_quic_async_pqtls{"quic", "async_pqtls_and_cubic", fsus::test::Tier::Fast, test_async_pqtls_staging_and_cubic};
 const fsus::test::Registrar reg_quic_wire{"quic", "wire_and_packet_crypto", fsus::test::Tier::Fast, test_quic_wire_and_packet_crypto};
 const fsus::test::Registrar reg_quic_tls{"quic", "tls13_handshake", fsus::test::Tier::Fast, test_quic_tls13_handshake};
 const fsus::test::Registrar reg_quic_key_soak{"quic", "key_update_soak", fsus::test::Tier::Soak, test_quic_key_update_soak};

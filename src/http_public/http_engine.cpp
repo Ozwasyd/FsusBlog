@@ -23,6 +23,7 @@ import fsus.http2.frames;
 import fsus.http2.connection;
 import fsus.http2.output;
 import fsus.quic.wire;
+import fsus.quic.tls;
 import fsus.quic.connection;
 import fsus.http3.connection;
 
@@ -697,6 +698,8 @@ struct HttpServer::Impl : std::enable_shared_from_this<Impl> {
     std::vector<int> extra_listener_fds;
     std::uint16_t local_port = 0;
     int udp_fd = -1;
+    std::vector<int> extra_udp_fds;
+    std::array<std::uint8_t, 16> h3_cid_route_key{};
     std::uint16_t local_h3_port = 0;
     std::string alt_svc_header;
     std::atomic<bool> internal_stop{false};
@@ -818,6 +821,10 @@ struct HttpServer::Impl : std::enable_shared_from_this<Impl> {
     };
     FileSlots file_slots{FileReadCap};
     work::Pool file_work{FileReadCap};
+    // Pure-CPU non-blocking pool dedicated to PQ-TLS 1.3 (TCP & QUIC) ClientHello KEX + CertVerify signing.
+    // Never executes DB/disk/app handlers so handshake floods cannot stall established reactor traffic
+    // and saturated app workers cannot deadlock new TLS connections.
+    work::Pool tls_handshake_work{4096};
 
     template<class Publish>
     std::shared_ptr<FileRead> submit_file_read(
@@ -864,6 +871,11 @@ struct HttpServer::Impl : std::enable_shared_from_this<Impl> {
         cold_work.start(4);
         bulk_export_work.start(3);
         if (cfg.enable_tcp_tls || cfg.enable_http2 || cfg.enable_http3) file_work.start(4);
+        if (cfg.enable_tcp_tls || cfg.enable_http3) {
+            unsigned hw = std::thread::hardware_concurrency();
+            const std::size_t hs_threads = std::clamp<std::size_t>(hw == 0 ? 2 : static_cast<std::size_t>(hw) / 2, 2, 4);
+            tls_handshake_work.start(hs_threads);
+        }
     }
 
     void wake_all_reactors() noexcept {
@@ -885,10 +897,12 @@ struct HttpServer::Impl : std::enable_shared_from_this<Impl> {
         cold_work.close(false); // Queued reads have no effects; the reactor is closing their sockets.
         bulk_export_work.close();
         file_work.close(false);
+        tls_handshake_work.close(false);
         general_work.join();
         cold_work.join();
         bulk_export_work.join();
         file_work.join();
+        tls_handshake_work.join();
     }
 
     bool check_ip_rate(std::string_view ip, std::size_t policy_slot, int limit_per_sec,
@@ -1728,6 +1742,7 @@ struct alignas(kCacheLine) ConnState {
     bool bulk_export_in_flight = false;
     bool bulk_export_read_eof = false;
     bool tls_peer_eof = false;
+    bool tls_handshake_in_flight = false;
     ConnState* lru_prev = nullptr;
     ConnState* lru_next = nullptr;
     ConnGcraLease gcra_lease{};
@@ -1817,6 +1832,7 @@ struct alignas(kCacheLine) ConnState {
         else wire_tx.clear();
         wire_sent = 0;
         tls_peer_eof = false;
+        tls_handshake_in_flight = false;
     }
 };
 
@@ -3151,30 +3167,50 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
     impl_->local_port = sys::socket_local_port(impl_->listener_fd);
     impl_->local_h3_port = 0;
     impl_->alt_svc_header.clear();
+    if (io_threads == 0) {
+        unsigned hw = std::thread::hardware_concurrency();
+        io_threads = std::clamp<std::size_t>(hw == 0 ? 4 : hw, 2, 8);
+    }
+
     if (impl_->cfg.enable_http3 && impl_->cfg.tls_identity) {
         const std::uint16_t req_udp_port = impl_->cfg.http3_port;
+#if defined(__linux__) && defined(SO_REUSEPORT)
+        const bool use_udp_reuseport = (io_threads > 1);
+#else
+        const bool use_udp_reuseport = false;
+#endif
         if (req_udp_port == 0) {
             try {
-                impl_->udp_fd = sys::create_nonblocking_udp_listener(host, impl_->local_port, false);
+                impl_->udp_fd = sys::create_nonblocking_udp_listener(host, impl_->local_port, use_udp_reuseport);
             } catch (...) {
                 if (port != 0) throw;
-                impl_->udp_fd = sys::create_nonblocking_udp_listener(host, 0, false);
+                impl_->udp_fd = sys::create_nonblocking_udp_listener(host, 0, use_udp_reuseport);
             }
         } else {
-            impl_->udp_fd = sys::create_nonblocking_udp_listener(host, req_udp_port, false);
+            impl_->udp_fd = sys::create_nonblocking_udp_listener(host, req_udp_port, use_udp_reuseport);
         }
         impl_->local_h3_port = sys::socket_local_port(impl_->udp_fd);
+        drbg::fill_random(impl_->h3_cid_route_key);
+#if defined(__linux__) && defined(SO_REUSEPORT)
+        if (use_udp_reuseport && impl_->local_h3_port != 0) {
+            const std::size_t target_h3 = std::clamp<std::size_t>(io_threads, 1, 4);
+            impl_->extra_udp_fds.reserve(target_h3 - 1);
+            for (std::size_t i = 1; i < target_h3; ++i) {
+                try {
+                    impl_->extra_udp_fds.push_back(
+                        sys::create_nonblocking_udp_listener(host, impl_->local_h3_port, true));
+                } catch (...) {
+                    break;
+                }
+            }
+        }
+#endif
         if (impl_->cfg.advertise_alt_svc && impl_->local_h3_port != 0) {
             impl_->alt_svc_header = std::format("h3=\":{}\"; ma=86400", impl_->local_h3_port);
         }
     }
     impl_->internal_stop.store(false, std::memory_order_release);
     impl_->start_work_pool();
-
-    if (io_threads == 0) {
-        unsigned hw = std::thread::hardware_concurrency();
-        io_threads = std::clamp<std::size_t>(hw == 0 ? 4 : hw, 2, 8);
-    }
 
     struct CompletedResp {
         int fd = -1;
@@ -3192,6 +3228,14 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
         std::shared_ptr<FileRead> read;
     };
 
+    struct CompletedTlsHandshake {
+        int fd = -1;
+        std::uint64_t conn_id = 0;
+        std::unique_ptr<tls::Tls13TcpServer> tls;
+        std::vector<std::uint8_t> wire_tx;
+        bool ok = false;
+    };
+
     static constexpr std::uint64_t kListenerEventTag = std::numeric_limits<std::uint64_t>::max() - 1ULL;
     static constexpr std::uint64_t kDirWatchEventTag = std::numeric_limits<std::uint64_t>::max() - 2ULL;
     static constexpr std::size_t kMaxAcceptBatch = 64;
@@ -3202,6 +3246,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
         LockFreeMpscQueue<sys::AcceptedClient> incoming_clients;
         LockFreeMpscQueue<CompletedResp> completed;
         LockFreeMpscQueue<CompletedTcpFileRead> completed_file_reads;
+        LockFreeMpscQueue<CompletedTlsHandshake> completed_tls_handshakes;
         LockFreeMpscQueue<std::pair<int, std::uint64_t>> ws_flush_wakes;
 
         ~WorkerCtx() {
@@ -4901,6 +4946,48 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     });
                 }
 
+                if (wctx.completed_tls_handshakes.has_ready()) {
+                    wctx.completed_tls_handshakes.try_drain([&](CompletedTlsHandshake& item) {
+                        ConnState* cs = conns.find(item.fd);
+                        if (!cs || cs->conn_id != item.conn_id || !cs->tls_handshake_in_flight) {
+                            if (item.tls && conns.tls_free_pool.size() < kMaxTlsFreePool) {
+                                item.tls->reset_for_reuse(tls::TlsTcpServerConfig{});
+                                conns.tls_free_pool.push_back(std::move(item.tls));
+                            }
+                            return;
+                        }
+                        cs->tls = std::move(item.tls);
+                        cs->tls_handshake_in_flight = false;
+                        conns.touch_activity(*cs, now_ns);
+                        if (!item.wire_tx.empty()) {
+                            if (!cs->wire_pending()) {
+                                cs->wire_tx.swap(item.wire_tx);
+                                cs->wire_sent = 0;
+                            } else {
+                                cs->wire_tx.insert(cs->wire_tx.end(), item.wire_tx.begin(), item.wire_tx.end());
+                            }
+                        }
+                        const int fl = cs->wire_pending() ? flush_wire_tx(*cs, now_ns) : 1;
+                        if (!item.ok || fl < 0) {
+                            close_conn(cs->fd);
+                            return;
+                        }
+                        if (!cs->tls->awaiting_client_hello() && cs->tls->has_buffered_wire_rx()) {
+                            if (!cs->tls->feed_encrypted({}, cs->in_buf, cs->wire_tx)) {
+                                (void)flush_wire_tx(*cs, now_ns);
+                                close_conn(cs->fd);
+                                return;
+                            }
+                            if (cs->tls->peer_closed()) cs->tls_peer_eof = true;
+                            if (cs->wire_pending() && flush_wire_tx(*cs, now_ns) < 0) {
+                                close_conn(cs->fd);
+                                return;
+                            }
+                        }
+                        set_interest(*cs, true, cs->wire_pending());
+                    });
+                }
+
                 if (wctx.ws_flush_wakes.has_ready()) {
                     wctx.ws_flush_wakes.try_drain([&](std::pair<int, std::uint64_t>& item) {
                         ConnState* cs = conns.find(item.first);
@@ -5095,6 +5182,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 if (impl_->internal_stop.load(std::memory_order_acquire) ||
                     wctx.incoming_clients.has_ready() ||
                     wctx.completed.has_ready() ||
+                    wctx.completed_tls_handshakes.has_ready() ||
                     wctx.ws_flush_wakes.has_ready() ||
                     wctx.completed_file_reads.has_ready()) {
                     wctx.poller.cancel_wait();
@@ -5148,14 +5236,73 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         }
                         if (fl == 1) set_interest(cs, cs.want_read, false);
                     }
+                    if (cs.tls_handshake_in_flight) {
+                        if (evs[ei].hangup_or_error && !ev_writable) {
+                            close_conn(cfd);
+                        } else {
+                            set_interest(cs, false, cs.wire_pending());
+                        }
+                        continue;
+                    }
                     if (cs.tls) {
                         if (!cs.tls->is_complete()) {
                             if (ev_readable) {
-                                if (pump_tls_rx(cs, now_ns) < 0) {
-                                    close_conn(cfd);
-                                    continue;
+                                if (cs.tls->awaiting_client_hello()) {
+                                    bool wb = false;
+                                    const auto n = sys::recv_nonblocking(cs.fd, {tls_scratch.get(), record_wire}, wb);
+                                    if (n < 0) {
+                                        if (!wb) {
+                                            close_conn(cfd);
+                                            continue;
+                                        }
+                                    } else if (n == 0) {
+                                        if (!wb) {
+                                            close_conn(cfd);
+                                            continue;
+                                        }
+                                    } else {
+                                        conns.touch_activity(cs, now_ns);
+                                        const auto wire = std::span<const std::uint8_t>(
+                                            tls_scratch.get(), static_cast<std::size_t>(n));
+                                        const auto stage = cs.tls->stage_client_hello(wire, cs.wire_tx);
+                                        if (stage == TcpTls::ClientHelloStage::Error) {
+                                            (void)flush_wire_tx(cs, now_ns);
+                                            close_conn(cfd);
+                                            continue;
+                                        }
+                                        if (stage == TcpTls::ClientHelloStage::ReadyToOffload) {
+                                            auto tls_obj = std::move(cs.tls);
+                                            cs.tls_handshake_in_flight = true;
+                                            set_interest(cs, false, cs.wire_pending());
+                                            WorkerCtx* wctx_raw = &wctx;
+                                            const std::uint64_t cid = cs.conn_id;
+                                            if (!impl_->tls_handshake_work.enqueue_inline(
+                                                    [wctx_raw, cfd, cid, tls_obj = std::move(tls_obj)]() mutable {
+                                                        std::vector<std::uint8_t> out_tx;
+                                                        out_tx.reserve(4096);
+                                                        const bool ok = tls_obj->complete_staged_client_hello(out_tx);
+                                                        wctx_raw->completed_tls_handshakes.emplace(
+                                                            cfd, cid, std::move(tls_obj), std::move(out_tx), ok);
+                                                        wctx_raw->poller.wake();
+                                                    })) {
+                                                close_conn(cfd);
+                                            }
+                                            continue;
+                                        }
+                                        if (stage == TcpTls::ClientHelloStage::NeedMore) {
+                                            set_interest(cs, true, cs.wire_pending());
+                                            continue;
+                                        }
+                                        // Inline fallback (should not occur while awaiting_client_hello)
+                                    }
+                                    ev_readable = false;
+                                } else {
+                                    if (pump_tls_rx(cs, now_ns) < 0) {
+                                        close_conn(cfd);
+                                        continue;
+                                    }
+                                    ev_readable = false;
                                 }
-                                ev_readable = false;
                             }
                             if (!cs.tls->is_complete()) {
                                 set_interest(cs, true, cs.wire_pending());
@@ -5572,6 +5719,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
             }
             wctx.completed.drain([](CompletedResp&) {});
             wctx.completed_file_reads.drain([](CompletedTcpFileRead&) {});
+            wctx.completed_tls_handshakes.drain([](CompletedTlsHandshake&) {});
             wctx.ws_flush_wakes.drain([](std::pair<int, std::uint64_t>&) {});
         });
     }
@@ -5615,7 +5763,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
         });
     }
 
-    // Dedicated Native QUIC v1 / TLS 1.3 / HTTP/3 UDP Reactor Thread (RFC 9000/9001/9002/9114/9204)
+    // Dedicated Native QUIC v1 / TLS 1.3 / HTTP/3 UDP Reactor Shard(s) (RFC 9000/9001/9002/9114/9204)
     if (impl_->udp_fd >= 0 && impl_->cfg.tls_identity) {
         struct CompletedH3Resp {
             quic::ConnectionId cid{};
@@ -5628,732 +5776,896 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
             std::uint64_t stream_id = 0;
             std::shared_ptr<http3::ServerConnection::FileRead> read;
         };
+        struct CompletedH3Handshake {
+            quic::ConnectionId cid{};
+            std::unique_ptr<quic::Tls13QuicServer> tls;
+            quic::TlsHandshakeOutput output{};
+            bool ok = false;
+        };
+        struct ForwardedH3Datagram {
+            sys::UdpEndpoint from{};
+            std::uint16_t len = 0;
+            std::array<std::uint8_t, 2048> data{};
+        };
         struct alignas(kCacheLine) H3ReactorCtx {
             sys::EventPoller poller{sys::EventPoller::WakeMode::RecheckQueues};
             LockFreeMpscQueue<CompletedH3Resp> completed;
             LockFreeMpscQueue<CompletedH3FileRead> completed_file_reads;
+            LockFreeMpscQueue<CompletedH3Handshake> completed_handshakes;
+            LockFreeMpscQueue<ForwardedH3Datagram> forwarded_rx;
         };
-        auto h3_ctx = std::make_shared<H3ReactorCtx>();
+
+        std::vector<int> h3_fds;
+        h3_fds.reserve(1 + impl_->extra_udp_fds.size());
+        h3_fds.push_back(impl_->udp_fd);
+        for (int efd : impl_->extra_udp_fds) {
+            if (efd >= 0) h3_fds.push_back(efd);
+        }
+        const std::size_t h3_shards = h3_fds.size();
+        auto h3_ctxs = std::make_shared<std::vector<std::shared_ptr<H3ReactorCtx>>>();
+        h3_ctxs->reserve(h3_shards);
+        for (std::size_t s = 0; s < h3_shards; ++s) {
+            h3_ctxs->push_back(std::make_shared<H3ReactorCtx>());
+        }
         {
             std::lock_guard lock(impl_->wake_mu);
-            impl_->wake_reactors.push_back([h3_ctx]() noexcept { h3_ctx->poller.wake(); });
+            for (std::size_t s = 0; s < h3_shards; ++s) {
+                auto ctx_s = (*h3_ctxs)[s];
+                impl_->wake_reactors.push_back([ctx_s]() noexcept { ctx_s->poller.wake(); });
+            }
         }
 
-        impl_->workers.emplace_back([this, h3_ctx]() {
-            sys::set_thread_io_priority();
-            ShardedServerStats::DedicatedScope h3_stat_scope(
-                &impl_->server_stats, ShardedServerStats::kMaxDedicated - 1);
-            constexpr std::size_t kMaxQuicConnections = 4096;
-            constexpr auto kLocalCidLen = quic::ServerConnectionIdLen;
-            constexpr std::size_t kBatch = 64;
-            constexpr unsigned kRxBatchRounds = 4;
+        // Keyed 1-byte CID shard mask (RFC 9000 §5.1.1): hides shard ownership from network observers
+        // while allowing any SO_REUSEPORT shard to route migrated 1-RTT packets to their owner in O(1).
+        const auto cid_route_key = impl_->h3_cid_route_key;
+        auto cid_shard_mask = [cid_route_key](const std::uint8_t* tail7) noexcept -> std::uint8_t {
+            std::uint64_t k0 = 0, k1 = 0, v = 0;
+            std::memcpy(&k0, cid_route_key.data(), 8);
+            std::memcpy(&k1, cid_route_key.data() + 8, 8);
+            std::memcpy(&v, tail7, 7);
+            std::uint64_t x = (v ^ k0) * 0x9E3779B97F4A7C15ULL;
+            x ^= (x >> 30);
+            x = (x ^ k1) * 0xBF58476D1CE4E5B9ULL;
+            x ^= (x >> 27);
+            x *= 0x94D049BB133111EBULL;
+            return static_cast<std::uint8_t>((x >> 56) ^ (x & 0xFFu));
+        };
+
+        for (std::size_t h3_idx = 0; h3_idx < h3_shards; ++h3_idx) {
+            const int shard_udp_fd = h3_fds[h3_idx];
+            auto h3_ctx = (*h3_ctxs)[h3_idx];
+            impl_->workers.emplace_back([this, h3_ctx, h3_ctxs, h3_idx, h3_shards, shard_udp_fd, cid_shard_mask]() {
+                sys::set_thread_io_priority();
+                const std::size_t stat_slot = (h3_idx < ShardedServerStats::kMaxDedicated)
+                    ? (ShardedServerStats::kMaxDedicated - 1 - h3_idx)
+                    : ShardedServerStats::kMaxDedicated;
+                ShardedServerStats::DedicatedScope h3_stat_scope(&impl_->server_stats, stat_slot);
+                constexpr std::size_t kMaxQuicConnections = 4096;
+                constexpr auto kLocalCidLen = quic::ServerConnectionIdLen;
+                constexpr std::size_t kBatch = 64;
+                constexpr unsigned kRxBatchRounds = 4;
 #if defined(__APPLE__)
-            constexpr bool kYieldDirtyBurstToReceive = true;
+                constexpr bool kYieldDirtyBurstToReceive = true;
 #else
-            constexpr bool kYieldDirtyBurstToReceive = false;
+                constexpr bool kYieldDirtyBurstToReceive = false;
 #endif
 
-            static constexpr std::size_t kNoIdx = std::numeric_limits<std::size_t>::max();
-            struct PendingPath {
-                sys::UdpEndpoint endpoint{};
-                quic::QuicConnection::PathToken challenge{};
-                std::int64_t expires_ns = 0;
-                std::uint64_t number = 0;
-                std::vector<std::uint8_t> first_packet;
-            };
-            struct alignas(kCacheLine) H3PeerState {
-                quic::ConnectionId local_scid{};
-                quic::ConnectionId orig_dcid{};
-                sys::UdpEndpoint peer_ep{};
-                std::unique_ptr<PendingPath> path;
-                std::optional<std::uint64_t> last_probe_pn;
-                std::int64_t next_probe_ns = 0;
-                bool rx_dirty = false;
-                bool tx_interrupted = false;
-                std::string remote_ip;
-                std::uint32_t remote_ipv4 = 0;
-                bool has_ipv4 = false;
-                bool is_loopback = false;
-                ConnGcraLease gcra_lease{};
-                http3::ServerConnection conn;
-                FlatCancelMap<std::uint64_t> in_flight_cancels;
-                std::size_t peers_idx = kNoIdx;
-                std::size_t responding_idx = kNoIdx;
-                std::size_t timer_idx = kNoIdx;
-                std::int64_t scheduled_deadline_ns = 0;
-                bool alive = true;
-
-                H3PeerState(const quic::QuicConnectionConfig& qcfg,
-                            quic::ConnectionId lscid,
-                            quic::ConnectionId odcid,
-                            quic::ConnectionId pscid,
-                            const sys::UdpEndpoint& ep,
-                            std::int64_t now_ns)
-                    : local_scid(lscid),
-                      orig_dcid(odcid),
-                      peer_ep(ep),
-                      remote_ip(ep.to_ip_string()),
-                      is_loopback(ep.is_loopback),
-                      conn(qcfg, lscid, odcid, pscid, now_ns) {
-                    if (auto v4 = ep.ipv4_host_order()) {
-                        remote_ipv4 = *v4;
-                        has_ipv4 = true;
+                auto mint_shard_cid = [&](quic::ConnectionId& out) noexcept {
+                    out.len = kLocalCidLen;
+                    drbg::fill_random(std::span(out.bytes).first(kLocalCidLen));
+                    if (h3_shards > 1) {
+                        const std::uint8_t mask = cid_shard_mask(out.bytes.data() + 1);
+                        const std::uint8_t plain = static_cast<std::uint8_t>(
+                            (out.bytes[0] & 0xC0u) | static_cast<std::uint8_t>(h3_idx & 0x3Fu));
+                        out.bytes[0] = static_cast<std::uint8_t>(plain ^ mask);
                     }
-                    gcra_lease.ip_hash = static_cast<std::uint64_t>(TransparentStrHash{}(remote_ip));
-                }
-            };
-
-            FlatCidMap<H3PeerState*> by_cid{128};
-            const auto register_spare_cid = [&](H3PeerState& peer) {
-                quic::ConnectionId spare{};
-                spare.len = kLocalCidLen;
-                for (int tries = 0; tries < 8; ++tries) {
-                    drbg::fill_random(std::span(spare.bytes).first(kLocalCidLen));
-                    if (!by_cid.emplace(spare, &peer)) continue;
-                    if (!peer.conn.quic().offer_registered_cid(spare)) by_cid.erase(spare);
-                    break;
-                }
-            };
-            std::vector<std::unique_ptr<H3PeerState>> peers;
-            std::vector<H3PeerState*> responding_peers;
-            std::vector<H3PeerState*> timer_heap;
-            std::vector<H3PeerState*> due_peers;
-            peers.reserve(64);
-            responding_peers.reserve(64);
-            timer_heap.reserve(64);
-            due_peers.reserve(64);
-
-            h3_ctx->poller.add_or_modify(impl_->udp_fd, 1, true, false);
-            const int h3_attached_dw_fd = impl_->static_dir_watcher_fd;
-            if (h3_attached_dw_fd >= 0) {
-                h3_ctx->poller.add_or_modify(h3_attached_dw_fd, kDirWatchEventTag, true, false);
-            }
-            AttachedDirWatcherScope h3_dw_scope(h3_attached_dw_fd);
-            std::array<sys::EventPoller::Event, 8> evs{};
-
-            constexpr std::size_t kMaxH3ReqFreePool = 64;
-            std::vector<std::shared_ptr<Request>> h3_req_free_pool;
-            h3_req_free_pool.reserve(kMaxH3ReqFreePool);
-            auto acquire_h3_req = [&](Request& src) -> std::shared_ptr<Request> {
-                if (!h3_req_free_pool.empty()) {
-                    auto ptr = std::move(h3_req_free_pool.back());
-                    h3_req_free_pool.pop_back();
-                    if (ptr && ptr.use_count() == 1) {
-                        std::swap(*ptr, src);
-                        return ptr;
-                    }
-                }
-                return std::make_shared<Request>(std::move(src));
-            };
-            auto recycle_h3_req = [&](std::shared_ptr<Request>& ptr) noexcept {
-                if (!ptr || ptr.use_count() != 1 || h3_req_free_pool.size() >= kMaxH3ReqFreePool) {
-                    ptr.reset();
-                    return;
-                }
-                ptr->reset_non_headers_for_reuse();
-                auto& fields = ptr->headers;
-                const auto keep = h3_req_free_pool.size() < 8 && fields.capacity() <= 64
-                    ? std::min<std::size_t>(fields.size(), 16) : 0;
-                for (auto& [name, value] : fields) {
-                    sec::secure_zero(name.data(), name.size());
-                    sec::secure_zero(value.data(), value.size());
-                    if (name.capacity() > 64) std::string{}.swap(name);
-                    else name.clear();
-                    if (value.capacity() > 128) std::string{}.swap(value);
-                    else value.clear();
-                }
-                if (fields.capacity() > 64) std::vector<HeaderPair>{}.swap(fields);
-                else fields.resize(keep);
-                h3_req_free_pool.push_back(std::move(ptr));
-            };
-
-            // The fixed slots are only touched when receive coalescing is unavailable.
-            auto rx_storage = std::make_unique_for_overwrite<std::array<std::uint8_t, 2048>[]>(kBatch);
-            std::array<std::uint8_t*, kBatch> rx_ptrs{};
-            for (std::size_t i = 0; i < kBatch; ++i) rx_ptrs[i] = rx_storage[i].data();
-            std::array<sys::UdpPacketMeta, kBatch> rx_meta{};
-            sys::UdpReceiveBatch receiver(rx_ptrs, rx_storage[0].size());
-            (void)receiver.enable_coalescing(impl_->udp_fd);
-
-            static_assert(kBatch == sys::UdpSendBatch::Capacity);
-            std::vector<std::uint8_t> tx_storage(kBatch * quic::MaxUdpDatagramBytes);
-            sys::UdpSendBatch sender(tx_storage);
-            constexpr std::int64_t kTxRetryNs = 1'000'000;
-            std::int64_t tx_retry_until = 0;
-            bool write_watched = false;
-
-            const auto send_pending = [&]() noexcept {
-                const auto sent = sender.send(impl_->udp_fd);
-                if (sent) impl_->server_stats.add(ServerStat::H3PacketsOut, sent);
-            };
-            const auto flush_tx_batch = [&]() noexcept {
-                if (!sender.pending() || sender.blocked()) return;
-                send_pending();
-                if (sender.blocked()) tx_retry_until = monotonic_ns() + kTxRetryNs;
-            };
-
-            auto sync_responding_membership = [&](H3PeerState& peer) noexcept {
-                const bool need = peer.alive && !peer.conn.is_closed() &&
-                    (peer.tx_interrupted || peer.conn.has_responding_streams() || peer.conn.wants_file_window_poll());
-                if (need) {
-                    if (peer.responding_idx == kNoIdx) {
-                        peer.responding_idx = responding_peers.size();
-                        responding_peers.push_back(&peer);
-                    }
-                } else if (peer.responding_idx != kNoIdx) {
-                    const std::size_t ridx = peer.responding_idx;
-                    H3PeerState* last = responding_peers.back();
-                    responding_peers[ridx] = last;
-                    responding_peers.pop_back();
-                    if (last != &peer) last->responding_idx = ridx;
-                    peer.responding_idx = kNoIdx;
-                }
-            };
-
-            auto heap_swap = [&](std::size_t a, std::size_t b) noexcept {
-                std::swap(timer_heap[a], timer_heap[b]);
-                timer_heap[a]->timer_idx = a;
-                timer_heap[b]->timer_idx = b;
-            };
-            auto heap_sift_up = [&](std::size_t i) noexcept {
-                while (i > 0) {
-                    const std::size_t p = (i - 1) >> 1;
-                    if (timer_heap[i]->scheduled_deadline_ns >= timer_heap[p]->scheduled_deadline_ns) break;
-                    heap_swap(i, p);
-                    i = p;
-                }
-            };
-            auto heap_sift_down = [&](std::size_t i) noexcept {
-                const std::size_t n = timer_heap.size();
-                for (;;) {
-                    const std::size_t l = (i << 1) + 1;
-                    if (l >= n) break;
-                    const std::size_t r = l + 1;
-                    const std::size_t best =
-                        (r < n && timer_heap[r]->scheduled_deadline_ns < timer_heap[l]->scheduled_deadline_ns) ? r : l;
-                    if (timer_heap[i]->scheduled_deadline_ns <= timer_heap[best]->scheduled_deadline_ns) break;
-                    heap_swap(i, best);
-                    i = best;
-                }
-            };
-            auto remove_peer_timer = [&](H3PeerState& peer) noexcept {
-                const std::size_t idx = peer.timer_idx;
-                if (idx == kNoIdx) return;
-                const std::size_t last = timer_heap.size() - 1;
-                if (idx != last) {
-                    H3PeerState* moved = timer_heap[last];
-                    timer_heap[idx] = moved;
-                    moved->timer_idx = idx;
-                    timer_heap.pop_back();
-                    peer.timer_idx = kNoIdx;
-                    peer.scheduled_deadline_ns = 0;
-                    if (idx > 0 && moved->scheduled_deadline_ns < timer_heap[(idx - 1) >> 1]->scheduled_deadline_ns) {
-                        heap_sift_up(idx);
-                    } else {
-                        heap_sift_down(idx);
-                    }
-                } else {
-                    timer_heap.pop_back();
-                    peer.timer_idx = kNoIdx;
-                    peer.scheduled_deadline_ns = 0;
-                }
-            };
-            auto schedule_peer_timer = [&](H3PeerState* peer) noexcept {
-                if (!peer || !peer->alive || peer->conn.is_closed()) {
-                    if (peer) remove_peer_timer(*peer);
-                    return;
-                }
-                const std::int64_t dl = peer->conn.next_deadline_ns();
-                if (dl <= 0) {
-                    remove_peer_timer(*peer);
-                    return;
-                }
-                if (peer->timer_idx == kNoIdx) {
-                    peer->scheduled_deadline_ns = dl;
-                    peer->timer_idx = timer_heap.size();
-                    timer_heap.push_back(peer);
-                    heap_sift_up(peer->timer_idx);
-                } else if (dl != peer->scheduled_deadline_ns) {
-                    const std::int64_t old_dl = peer->scheduled_deadline_ns;
-                    peer->scheduled_deadline_ns = dl;
-                    if (dl < old_dl) heap_sift_up(peer->timer_idx);
-                    else heap_sift_down(peer->timer_idx);
-                }
-            };
-
-            auto make_file_reader = [&](const H3PeerState& peer) {
-                const quic::ConnectionId cid = peer.local_scid;
-                return [this, h3_ctx, cid](
-                    std::uint64_t stream_id,
-                    const std::shared_ptr<const sys::FileFd>& file,
-                    std::uint64_t offset,
-                    std::size_t length) -> std::shared_ptr<http3::ServerConnection::FileRead> {
-                    return impl_->submit_file_read(file, offset, length,
-                        [h3_ctx, cid, stream_id](std::shared_ptr<FileRead> read) {
-                            h3_ctx->completed_file_reads.push({cid, stream_id, std::move(read)});
-                            h3_ctx->poller.wake();
-                        });
                 };
-            };
+                auto decode_cid_owner = [&](const quic::ConnectionId& cid) noexcept -> std::size_t {
+                    if (h3_shards <= 1 || cid.len != kLocalCidLen) return h3_idx;
+                    const std::uint8_t mask = cid_shard_mask(cid.bytes.data() + 1);
+                    return static_cast<std::size_t>((cid.bytes[0] ^ mask) & 0x3Fu);
+                };
 
-            auto flush_peer = [&](H3PeerState& peer, std::int64_t now_ns, bool immediate_send = false,
-                                  bool* receive_again = nullptr) {
-                if (sender.blocked()) {
-                    peer.tx_interrupted = true;
-                    sync_responding_membership(peer);
-                    return;
-                }
-                peer.tx_interrupted = false;
-                const auto read_file = make_file_reader(peer);
-                for (unsigned burst = 0; burst < 4; ++burst) {
-                    // Reserve the entire slot before advancing packet numbers or ACK state.
-                    const auto alloc_slot = [&]() noexcept -> std::span<std::uint8_t> {
-                        if (sender.full()) flush_tx_batch();
-                        const auto slot = sender.acquire();
-                        if (slot.empty()) peer.tx_interrupted = true;
-                        return slot;
-                    };
-                    const auto commit_slot = [&](std::size_t n) noexcept -> bool {
-                        return sender.commit(n, peer.peer_ep);
-                    };
-                    const std::size_t n = peer.conn.poll_transmit_direct(now_ns, alloc_slot, commit_slot, kBatch, read_file);
-                    if (peer.tx_interrupted || (n < kBatch && !peer.conn.wants_file_window_poll())) break;
-                    if (burst == 0 && receive_again && n == kBatch &&
-                        !peer.conn.is_closed() && !peer.conn.quic().is_draining() &&
-                        peer.conn.has_responding_streams()) {
-                        // The active response sweep will resume this peer after receive.
-                        *receive_again = true;
+                static constexpr std::size_t kNoIdx = std::numeric_limits<std::size_t>::max();
+                struct PendingPath {
+                    sys::UdpEndpoint endpoint{};
+                    quic::QuicConnection::PathToken challenge{};
+                    std::int64_t expires_ns = 0;
+                    std::uint64_t number = 0;
+                    std::vector<std::uint8_t> first_packet;
+                };
+                struct alignas(kCacheLine) H3PeerState {
+                    quic::ConnectionId local_scid{};
+                    quic::ConnectionId orig_dcid{};
+                    sys::UdpEndpoint peer_ep{};
+                    std::unique_ptr<PendingPath> path;
+                    std::optional<std::uint64_t> last_probe_pn;
+                    std::int64_t next_probe_ns = 0;
+                    bool rx_dirty = false;
+                    bool tx_interrupted = false;
+                    std::string remote_ip;
+                    std::uint32_t remote_ipv4 = 0;
+                    bool has_ipv4 = false;
+                    bool is_loopback = false;
+                    ConnGcraLease gcra_lease{};
+                    http3::ServerConnection conn;
+                    FlatCancelMap<std::uint64_t> in_flight_cancels;
+                    std::size_t peers_idx = kNoIdx;
+                    std::size_t responding_idx = kNoIdx;
+                    std::size_t timer_idx = kNoIdx;
+                    std::int64_t scheduled_deadline_ns = 0;
+                    bool alive = true;
+
+                    H3PeerState(const quic::QuicConnectionConfig& qcfg,
+                                quic::ConnectionId lscid,
+                                quic::ConnectionId odcid,
+                                quic::ConnectionId pscid,
+                                const sys::UdpEndpoint& ep,
+                                std::int64_t now_ns)
+                        : local_scid(lscid),
+                          orig_dcid(odcid),
+                          peer_ep(ep),
+                          remote_ip(ep.to_ip_string()),
+                          is_loopback(ep.is_loopback),
+                          conn(qcfg, lscid, odcid, pscid, now_ns) {
+                        if (auto v4 = ep.ipv4_host_order()) {
+                            remote_ipv4 = *v4;
+                            has_ipv4 = true;
+                        }
+                        gcra_lease.ip_hash = static_cast<std::uint64_t>(TransparentStrHash{}(remote_ip));
+                    }
+                };
+
+                FlatCidMap<H3PeerState*> by_cid{128};
+                const auto register_spare_cid = [&](H3PeerState& peer) {
+                    quic::ConnectionId spare{};
+                    for (int tries = 0; tries < 8; ++tries) {
+                        mint_shard_cid(spare);
+                        if (!by_cid.emplace(spare, &peer)) continue;
+                        if (!peer.conn.quic().offer_registered_cid(spare)) by_cid.erase(spare);
                         break;
                     }
-                }
-                if (immediate_send) flush_tx_batch();
-                if (const auto done = peer.conn.take_streams_completed_delta(); done > 0) {
-                    impl_->server_stats.add(ServerStat::H3Streams, done);
-                }
-                if (const auto grows = peer.conn.take_bdp_window_grows(); grows > 0) {
-                    impl_->server_stats.add(ServerStat::H3BdpGrows, grows);
-                }
-                sync_responding_membership(peer);
-            };
+                };
+                std::vector<std::unique_ptr<H3PeerState>> peers;
+                std::vector<H3PeerState*> responding_peers;
+                std::vector<H3PeerState*> timer_heap;
+                std::vector<H3PeerState*> due_peers;
+                peers.reserve(64);
+                responding_peers.reserve(64);
+                timer_heap.reserve(64);
+                due_peers.reserve(64);
 
-            auto offload_h3_stream = [&](H3PeerState& peer, std::uint64_t stream_id, Request& req,
-                                         Router::MatchResult matched, bool already_admitted, WorkerLane lane) -> std::optional<Response> {
-                impl_->server_stats.add(ServerStat::WorkerPool);
-                auto req_ptr = acquire_h3_req(req);
-                auto [src_ptr, _] = peer.in_flight_cancels.try_emplace(stream_id);
-                std::stop_token cancel = src_ptr->get_token();
-                const quic::ConnectionId cid = peer.local_scid;
-                const bool is_bulk = (lane == WorkerLane::BulkExport);
-                if (is_bulk) {
-                    req_ptr->bulk_export_stop = cancel;
-                    req_ptr->bulk_export_send_used = &impl_->bulk_send_budget->outstanding;
+                h3_ctx->poller.add_or_modify(shard_udp_fd, 1, true, false);
+                const int h3_attached_dw_fd = impl_->static_dir_watcher_fd;
+                if (h3_attached_dw_fd >= 0) {
+                    h3_ctx->poller.add_or_modify(h3_attached_dw_fd, kDirWatchEventTag, true, false);
                 }
+                AttachedDirWatcherScope h3_dw_scope(h3_attached_dw_fd);
+                std::array<sys::EventPoller::Event, 8> evs{};
 
-                const bool ok = impl_->enqueue_request(lane, req_ptr, matched, already_admitted, cancel,
-                    [ctx = h3_ctx.get(), cid, stream_id](std::shared_ptr<Request> request, Response&& out) {
-                        ctx->completed.emplace(cid, stream_id, std::move(request), std::move(out));
-                        ctx->poller.wake();
-                    });
-
-                if (!ok) {
-                    peer.in_flight_cancels.erase(stream_id);
-                    if (req_ptr->trace_id.empty()) fill_trace_id_in_place(req_ptr->trace_id);
-                    req.trace_id = req_ptr->trace_id;
-                    return impl_->make_pipeline_error(*req_ptr, 503, "Server execution queue saturated.");
-                }
-                return std::nullopt;
-            };
-
-            auto make_dispatch = [&](H3PeerState& peer, std::int64_t now_ns) {
-                return [&, peer_ptr = &peer, now_ns](std::uint64_t stream_id, Request& request) -> std::optional<Response> {
-                    H3PeerState& p = *peer_ptr;
-                    request.remote_ip = p.remote_ip;
-                    request.remote_ipv4 = p.remote_ipv4;
-                    request.has_remote_ipv4 = p.has_ipv4;
-                    request.peer_is_loopback = p.is_loopback;
-                    request.scheme = "https";
-                    request.is_https = true;
-                    auto matched = impl_->router.match(request.method, request.path, request.route_params);
-                    const bool can_try_inline =
-                        (request.method == Method::Get || request.method == Method::Head) &&
-                        request.body.empty() &&
-                        matched.handler != nullptr &&
-                        matched.meta.nonblocking_fast_path;
-                    if (can_try_inline) {
-                        request.on_reactor_thread = true;
-                        ConnGcraLease* conn_lease = impl_->cfg.trust_loopback_proxy ? nullptr : &p.gcra_lease;
-                        Response resp = impl_->dispatch_internal(request, &matched, false, false, nullptr, now_ns, conn_lease);
-                        request.on_reactor_thread = false;
-                        if (resp.worker_lane != WorkerLane::None) {
-                            impl_->server_stats.add(ServerStat::FastDeferred);
-                            return offload_h3_stream(p, stream_id, request, std::move(matched), true, resp.worker_lane);
+                constexpr std::size_t kMaxH3ReqFreePool = 64;
+                std::vector<std::shared_ptr<Request>> h3_req_free_pool;
+                h3_req_free_pool.reserve(kMaxH3ReqFreePool);
+                auto acquire_h3_req = [&](Request& src) -> std::shared_ptr<Request> {
+                    if (!h3_req_free_pool.empty()) {
+                        auto ptr = std::move(h3_req_free_pool.back());
+                        h3_req_free_pool.pop_back();
+                        if (ptr && ptr.use_count() == 1) {
+                            std::swap(*ptr, src);
+                            return ptr;
                         }
-                        impl_->server_stats.add(ServerStat::FastInline);
-                        // Keep RcuBorrowPin stack-borrowed through synchronous http3::ServerConnection::respond_on_stream();
-                        // respond_on_stream() copies <=OutboundDataFrameChunk into QUIC send buffers and only promotes on spill.
-                        return resp;
                     }
-                    return offload_h3_stream(p, stream_id, request, std::move(matched), false, WorkerLane::General);
+                    return std::make_shared<Request>(std::move(src));
                 };
-            };
-
-            auto make_on_reset = [](H3PeerState& peer) {
-                return [&peer](std::uint64_t stream_id) {
-                    peer.in_flight_cancels.cancel_and_erase(stream_id);
+                auto recycle_h3_req = [&](std::shared_ptr<Request>& ptr) noexcept {
+                    if (!ptr || ptr.use_count() != 1 || h3_req_free_pool.size() >= kMaxH3ReqFreePool) {
+                        ptr.reset();
+                        return;
+                    }
+                    ptr->reset_non_headers_for_reuse();
+                    auto& fields = ptr->headers;
+                    const auto keep = h3_req_free_pool.size() < 8 && fields.capacity() <= 64
+                        ? std::min<std::size_t>(fields.size(), 16) : 0;
+                    for (auto& [name, value] : fields) {
+                        sec::secure_zero(name.data(), name.size());
+                        sec::secure_zero(value.data(), value.size());
+                        if (name.capacity() > 64) std::string{}.swap(name);
+                        else name.clear();
+                        if (value.capacity() > 128) std::string{}.swap(value);
+                        else value.clear();
+                    }
+                    if (fields.capacity() > 64) std::vector<HeaderPair>{}.swap(fields);
+                    else fields.resize(keep);
+                    h3_req_free_pool.push_back(std::move(ptr));
                 };
-            };
 
-            // Validate a changed source without moving the established path's response
-            // traffic or exposing the previous address's policy context to a new request.
-            auto validate_path = [&](H3PeerState& peer, const sys::UdpEndpoint& from,
-                                     std::span<const std::uint8_t> dg, std::int64_t now_ns) {
-                auto& conn = peer.conn.quic();
-                auto& pending = peer.path;
-                if (pending && (now_ns >= pending->expires_ns || !conn.newer_path_packet(pending->number))) {
-                    pending.reset();
-                }
-                const bool same = pending && pending->endpoint == from;
-                const auto packet = conn.inspect_path(dg, same ? &pending->challenge : nullptr);
-                if (!packet) return false;
-                if (same && packet->confirmed && packet->number > pending->number) {
-                    peer.peer_ep = from;
-                    peer.remote_ip = from.to_ip_string();
-                    if (auto v4 = from.ipv4_host_order()) {
-                        peer.remote_ipv4 = *v4;
-                        peer.has_ipv4 = true;
+                // The fixed slots are only touched when receive coalescing is unavailable.
+                auto rx_storage = std::make_unique_for_overwrite<std::array<std::uint8_t, 2048>[]>(kBatch);
+                std::array<std::uint8_t*, kBatch> rx_ptrs{};
+                for (std::size_t i = 0; i < kBatch; ++i) rx_ptrs[i] = rx_storage[i].data();
+                std::array<sys::UdpPacketMeta, kBatch> rx_meta{};
+                sys::UdpReceiveBatch receiver(rx_ptrs, rx_storage[0].size());
+                (void)receiver.enable_coalescing(shard_udp_fd);
+
+                static_assert(kBatch == sys::UdpSendBatch::Capacity);
+                std::vector<std::uint8_t> tx_storage(kBatch * quic::MaxUdpDatagramBytes);
+                sys::UdpSendBatch sender(tx_storage);
+                constexpr std::int64_t kTxRetryNs = 1'000'000;
+                std::int64_t tx_retry_until = 0;
+                bool write_watched = false;
+
+                const auto send_pending = [&]() noexcept {
+                    const auto sent = sender.send(shard_udp_fd);
+                    if (sent) impl_->server_stats.add(ServerStat::H3PacketsOut, sent);
+                };
+                const auto flush_tx_batch = [&]() noexcept {
+                    if (!sender.pending() || sender.blocked()) return;
+                    send_pending();
+                    if (sender.blocked()) tx_retry_until = monotonic_ns() + kTxRetryNs;
+                };
+
+                auto sync_responding_membership = [&](H3PeerState& peer) noexcept {
+                    const bool need = peer.alive && !peer.conn.is_closed() &&
+                        (peer.tx_interrupted || peer.conn.has_responding_streams() || peer.conn.wants_file_window_poll());
+                    if (need) {
+                        if (peer.responding_idx == kNoIdx) {
+                            peer.responding_idx = responding_peers.size();
+                            responding_peers.push_back(&peer);
+                        }
+                    } else if (peer.responding_idx != kNoIdx) {
+                        const std::size_t ridx = peer.responding_idx;
+                        H3PeerState* last = responding_peers.back();
+                        responding_peers[ridx] = last;
+                        responding_peers.pop_back();
+                        if (last != &peer) last->responding_idx = ridx;
+                        peer.responding_idx = kNoIdx;
+                    }
+                };
+
+                auto heap_swap = [&](std::size_t a, std::size_t b) noexcept {
+                    std::swap(timer_heap[a], timer_heap[b]);
+                    timer_heap[a]->timer_idx = a;
+                    timer_heap[b]->timer_idx = b;
+                };
+                auto heap_sift_up = [&](std::size_t i) noexcept {
+                    while (i > 0) {
+                        const std::size_t p = (i - 1) >> 1;
+                        if (timer_heap[i]->scheduled_deadline_ns >= timer_heap[p]->scheduled_deadline_ns) break;
+                        heap_swap(i, p);
+                        i = p;
+                    }
+                };
+                auto heap_sift_down = [&](std::size_t i) noexcept {
+                    const std::size_t n = timer_heap.size();
+                    for (;;) {
+                        const std::size_t l = (i << 1) + 1;
+                        if (l >= n) break;
+                        const std::size_t r = l + 1;
+                        const std::size_t best =
+                            (r < n && timer_heap[r]->scheduled_deadline_ns < timer_heap[l]->scheduled_deadline_ns) ? r : l;
+                        if (timer_heap[i]->scheduled_deadline_ns <= timer_heap[best]->scheduled_deadline_ns) break;
+                        heap_swap(i, best);
+                        i = best;
+                    }
+                };
+                auto remove_peer_timer = [&](H3PeerState& peer) noexcept {
+                    const std::size_t idx = peer.timer_idx;
+                    if (idx == kNoIdx) return;
+                    const std::size_t last = timer_heap.size() - 1;
+                    if (idx != last) {
+                        H3PeerState* moved = timer_heap[last];
+                        timer_heap[idx] = moved;
+                        moved->timer_idx = idx;
+                        timer_heap.pop_back();
+                        peer.timer_idx = kNoIdx;
+                        peer.scheduled_deadline_ns = 0;
+                        if (idx > 0 && moved->scheduled_deadline_ns < timer_heap[(idx - 1) >> 1]->scheduled_deadline_ns) {
+                            heap_sift_up(idx);
+                        } else {
+                            heap_sift_down(idx);
+                        }
                     } else {
-                        peer.remote_ipv4 = 0;
-                        peer.has_ipv4 = false;
+                        timer_heap.pop_back();
+                        peer.timer_idx = kNoIdx;
+                        peer.scheduled_deadline_ns = 0;
                     }
-                    peer.is_loopback = from.is_loopback;
-                    peer.gcra_lease = ConnGcraLease{};
-                    peer.gcra_lease.ip_hash = static_cast<std::uint64_t>(TransparentStrHash{}(peer.remote_ip));
-                    return true;
-                }
-                if (now_ns < peer.next_probe_ns || (peer.last_probe_pn && packet->number <= *peer.last_probe_pn) ||
-                    (!packet->non_probing && !packet->challenge)) return false;
-
-                // One bounded deferred datagram per connection. Loss is recovered by
-                // the client's normal retransmission with a fresh packet number.
-                // Retries on this candidate reuse the token and the original deadline.
-                // Otherwise a busy path with RTT > 25 ms can invalidate every response.
-                if (packet->non_probing && !same) {
-                    if (!pending) pending = std::make_unique<PendingPath>();
-                    pending->endpoint = from;
-                    pending->number = packet->number;
-                    pending->expires_ns = now_ns + 3'000'000'000LL;
-                    pending->first_packet.assign(dg.begin(), dg.end());
-                    drbg::fill_random(pending->challenge);
-                }
-                if (sender.full()) flush_tx_batch();
-                const auto slot = sender.acquire();
-                if (slot.empty()) return false;
-                const auto n = conn.build_path_probe(slot, now_ns,
-                    packet->non_probing ? &pending->challenge : nullptr,
-                    packet->challenge ? &*packet->challenge : nullptr, dg.size());
-                if (n && sender.commit(n, from)) {
-                    peer.last_probe_pn = packet->number;
-                    peer.next_probe_ns = now_ns + 25'000'000LL;
-                    schedule_peer_timer(&peer);
-                }
-                return false;
-            };
-
-            auto erase_peer = [&](H3PeerState* peer) {
-                if (!peer || !peer->alive) return;
-                peer->alive = false;
-                remove_peer_timer(*peer);
-                sync_responding_membership(*peer);
-                peer->in_flight_cancels.cancel_all();
-                by_cid.erase(peer->local_scid);
-                const auto& spare = peer->conn.quic().spare_cid();
-                if (!spare.empty()) by_cid.erase(spare);
-                if (auto* found = by_cid.find(peer->orig_dcid); found && *found == peer) {
-                    by_cid.erase(peer->orig_dcid);
-                }
-                const std::size_t pidx = peer->peers_idx;
-                peer->peers_idx = kNoIdx;
-                if (pidx < peers.size() && peers[pidx].get() == peer) {
-                    if (pidx + 1 < peers.size()) {
-                        peers[pidx] = std::move(peers.back());
-                        peers[pidx]->peers_idx = pidx;
+                };
+                auto schedule_peer_timer = [&](H3PeerState* peer) noexcept {
+                    if (!peer || !peer->alive || peer->conn.is_closed()) {
+                        if (peer) remove_peer_timer(*peer);
+                        return;
                     }
-                    peers.pop_back();
-                }
-            };
+                    const std::int64_t dl = peer->conn.next_deadline_ns();
+                    if (dl <= 0) {
+                        remove_peer_timer(*peer);
+                        return;
+                    }
+                    if (peer->timer_idx == kNoIdx) {
+                        peer->scheduled_deadline_ns = dl;
+                        peer->timer_idx = timer_heap.size();
+                        timer_heap.push_back(peer);
+                        heap_sift_up(peer->timer_idx);
+                    } else if (dl != peer->scheduled_deadline_ns) {
+                        const std::int64_t old_dl = peer->scheduled_deadline_ns;
+                        peer->scheduled_deadline_ns = dl;
+                        if (dl < old_dl) heap_sift_up(peer->timer_idx);
+                        else heap_sift_down(peer->timer_idx);
+                    }
+                };
 
-            std::int64_t last_pressure_push_ns = monotonic_ns();
-            ServerPressureLevel last_h3_pressure = ServerPressureLevel::Normal;
-            bool udp_ready = true;
-
-            while (!impl_->internal_stop.load(std::memory_order_acquire)) {
-                std::int64_t now_ns = monotonic_ns();
-
-                // Retry only the unsent encrypted suffix, before processing any
-                // new peer state. One turn and at most 1 ms of retry eligibility.
-                // Further loss is handled by ordinary QUIC recovery.
-                if (sender.blocked()) {
-                    if (now_ns < tx_retry_until) send_pending();
-                    sender.clear();
-                }
-
-                // 1. Drain completed async WorkPool responses & async file chunk reads (wait-free MPSC!)
-                bool did_work = false;
-                if (h3_ctx->completed.has_ready()) {
-                    did_work = true;
-                    h3_ctx->completed.try_drain([&](CompletedH3Resp& item) {
-                        auto* found = by_cid.find(item.cid);
-                        if (!found) {
-                            recycle_h3_req(item.req_ptr);
-                            return;
-                        }
-                        H3PeerState* peer = *found;
-                        peer->in_flight_cancels.erase(item.stream_id);
-                        const std::string_view tr = item.req_ptr ? std::string_view(item.req_ptr->trace_id) : std::string_view{};
-                        (void)peer->conn.complete(item.stream_id, std::move(item.resp),
-                                                  http3::ResponseMeta{tr, impl_->alt_svc_header});
-                        recycle_h3_req(item.req_ptr);
-                        flush_peer(*peer, now_ns);
-                        if (peer->conn.is_closed()) erase_peer(peer);
-                        else schedule_peer_timer(peer);
-                    });
-                    flush_tx_batch();
-                }
-                if (h3_ctx->completed_file_reads.has_ready()) {
-                    did_work = true;
-                    // The active response sweep can send these windows after UDP receive this turn.
-                    h3_ctx->completed_file_reads.try_drain([&](CompletedH3FileRead& item) {
-                        if (auto* found = by_cid.find(item.cid)) {
-                            (void)(*found)->conn.complete_file_read(item.stream_id, item.read);
-                        }
-                    });
-                }
-
-                // 2. Receive incoming UDP datagrams in batches (recvmmsg on Linux, nonblocking batch on macOS)
-                bool did_rx = false;
-                bool retried_short_receive = false;
-                for (unsigned batch_round = 0; udp_ready && !sender.blocked() && batch_round < kRxBatchRounds; ++batch_round) {
-                    bool would_block = false;
-                    const std::size_t cnt = receiver.receive(impl_->udp_fd, rx_meta, would_block);
-                    if (cnt == 0) break;
-                    if (batch_round > 0 || did_work) now_ns = monotonic_ns();
-                    did_rx = true;
-                    std::array<H3PeerState*, kBatch> dirty_peers{};
-                    std::size_t dirty_cnt = 0;
-                    auto mark_dirty = [&](H3PeerState* p) noexcept {
-                        // Each datagram can touch at most one connection in this batch.
-                        if (p->rx_dirty) return;
-                        p->rx_dirty = true;
-                        dirty_peers[dirty_cnt++] = p;
+                // Zero-refcount wrapper on the per-datagram hot path: only copies h3_ctx when a file read is actually submitted.
+                auto make_file_reader = [&](const H3PeerState& peer) noexcept {
+                    const quic::ConnectionId cid = peer.local_scid;
+                    return [this, &h3_ctx, cid](
+                        std::uint64_t stream_id,
+                        const std::shared_ptr<const sys::FileFd>& file,
+                        std::uint64_t offset,
+                        std::size_t length) -> std::shared_ptr<http3::ServerConnection::FileRead> {
+                        auto ctx_ref = h3_ctx;
+                        return impl_->submit_file_read(file, offset, length,
+                            [ctx_ref = std::move(ctx_ref), cid, stream_id](std::shared_ptr<FileRead> read) {
+                                ctx_ref->completed_file_reads.push({cid, stream_id, std::move(read)});
+                                ctx_ref->poller.wake();
+                            });
                     };
-                    for (std::size_t i = 0; i < cnt; ++i) {
-                        if (rx_meta[i].truncated) continue;
-                        const auto dg = std::span<std::uint8_t>(rx_meta[i].data, rx_meta[i].size);
-                        const auto& from_ep = rx_meta[i].peer;
-                        impl_->server_stats.add(ServerStat::H3PacketsIn);
+                };
 
-                        quic::ParsedPacketHeader hdr{};
-                        if (!quic::parse_packet_header(dg, kLocalCidLen, hdr)) continue;
+                auto flush_peer = [&](H3PeerState& peer, std::int64_t now_ns, bool immediate_send = false,
+                                      bool* receive_again = nullptr) {
+                    if (sender.blocked()) {
+                        peer.tx_interrupted = true;
+                        sync_responding_membership(peer);
+                        return;
+                    }
+                    peer.tx_interrupted = false;
+                    const auto read_file = make_file_reader(peer);
+                    for (unsigned burst = 0; burst < 4; ++burst) {
+                        // Reserve the entire slot before advancing packet numbers or ACK state.
+                        const auto alloc_slot = [&]() noexcept -> std::span<std::uint8_t> {
+                            if (sender.full()) flush_tx_batch();
+                            const auto slot = sender.acquire();
+                            if (slot.empty()) peer.tx_interrupted = true;
+                            return slot;
+                        };
+                        const auto commit_slot = [&](std::size_t n) noexcept -> bool {
+                            return sender.commit(n, peer.peer_ep);
+                        };
+                        const std::size_t n = peer.conn.poll_transmit_direct(now_ns, alloc_slot, commit_slot, kBatch, read_file);
+                        if (peer.tx_interrupted || (n < kBatch && !peer.conn.wants_file_window_poll())) break;
+                        if (burst == 0 && receive_again && n == kBatch &&
+                            !peer.conn.is_closed() && !peer.conn.quic().is_draining() &&
+                            peer.conn.has_responding_streams()) {
+                            // The active response sweep will resume this peer after receive.
+                            *receive_again = true;
+                            break;
+                        }
+                    }
+                    if (immediate_send) flush_tx_batch();
+                    if (const auto done = peer.conn.take_streams_completed_delta(); done > 0) {
+                        impl_->server_stats.add(ServerStat::H3Streams, done);
+                    }
+                    if (const auto grows = peer.conn.take_bdp_window_grows(); grows > 0) {
+                        impl_->server_stats.add(ServerStat::H3BdpGrows, grows);
+                    }
+                    sync_responding_membership(peer);
+                };
 
-                        if (auto* found = by_cid.find(hdr.dcid)) {
+                auto maybe_offload_h3_handshake = [&](H3PeerState& peer) {
+                    if (!peer.conn.quic().has_staged_client_hello()) return;
+                    auto tls_srv = peer.conn.quic().take_tls_server_for_async_handshake();
+                    if (!tls_srv) return;
+                    H3ReactorCtx* ctx_raw = h3_ctx.get();
+                    const quic::ConnectionId cid = peer.local_scid;
+                    if (!impl_->tls_handshake_work.enqueue_inline(
+                            [ctx_raw, cid, tls_srv = std::move(tls_srv)]() mutable {
+                                quic::TlsHandshakeOutput tout{};
+                                const bool ok = tls_srv->complete_staged_client_hello(tout);
+                                ctx_raw->completed_handshakes.emplace(cid, std::move(tls_srv), std::move(tout), ok);
+                                ctx_raw->poller.wake();
+                            })) {
+                        peer.conn.quic().close(false, quic::transport_error::InternalError, "handshake queue saturated");
+                    }
+                };
+
+                auto offload_h3_stream = [&](H3PeerState& peer, std::uint64_t stream_id, Request& req,
+                                             Router::MatchResult matched, bool already_admitted, WorkerLane lane) -> std::optional<Response> {
+                    impl_->server_stats.add(ServerStat::WorkerPool);
+                    auto req_ptr = acquire_h3_req(req);
+                    auto [src_ptr, _] = peer.in_flight_cancels.try_emplace(stream_id);
+                    std::stop_token cancel = src_ptr->get_token();
+                    const quic::ConnectionId cid = peer.local_scid;
+                    const bool is_bulk = (lane == WorkerLane::BulkExport);
+                    if (is_bulk) {
+                        req_ptr->bulk_export_stop = cancel;
+                        req_ptr->bulk_export_send_used = &impl_->bulk_send_budget->outstanding;
+                    }
+
+                    const bool ok = impl_->enqueue_request(lane, req_ptr, matched, already_admitted, cancel,
+                        [ctx = h3_ctx.get(), cid, stream_id](std::shared_ptr<Request> request, Response&& out) {
+                            ctx->completed.emplace(cid, stream_id, std::move(request), std::move(out));
+                            ctx->poller.wake();
+                        });
+
+                    if (!ok) {
+                        peer.in_flight_cancels.erase(stream_id);
+                        if (req_ptr->trace_id.empty()) fill_trace_id_in_place(req_ptr->trace_id);
+                        req.trace_id = req_ptr->trace_id;
+                        return impl_->make_pipeline_error(*req_ptr, 503, "Server execution queue saturated.");
+                    }
+                    return std::nullopt;
+                };
+
+                auto make_dispatch = [&](H3PeerState& peer, std::int64_t now_ns) {
+                    return [&, peer_ptr = &peer, now_ns](std::uint64_t stream_id, Request& request) -> std::optional<Response> {
+                        H3PeerState& p = *peer_ptr;
+                        request.remote_ip = p.remote_ip;
+                        request.remote_ipv4 = p.remote_ipv4;
+                        request.has_remote_ipv4 = p.has_ipv4;
+                        request.peer_is_loopback = p.is_loopback;
+                        request.scheme = "https";
+                        request.is_https = true;
+                        auto matched = impl_->router.match(request.method, request.path, request.route_params);
+                        const bool can_try_inline =
+                            (request.method == Method::Get || request.method == Method::Head) &&
+                            request.body.empty() &&
+                            matched.handler != nullptr &&
+                            matched.meta.nonblocking_fast_path;
+                        if (can_try_inline) {
+                            request.on_reactor_thread = true;
+                            ConnGcraLease* conn_lease = impl_->cfg.trust_loopback_proxy ? nullptr : &p.gcra_lease;
+                            Response resp = impl_->dispatch_internal(request, &matched, false, false, nullptr, now_ns, conn_lease);
+                            request.on_reactor_thread = false;
+                            if (resp.worker_lane != WorkerLane::None) {
+                                impl_->server_stats.add(ServerStat::FastDeferred);
+                                return offload_h3_stream(p, stream_id, request, std::move(matched), true, resp.worker_lane);
+                            }
+                            impl_->server_stats.add(ServerStat::FastInline);
+                            // Keep RcuBorrowPin stack-borrowed through synchronous http3::ServerConnection::respond_on_stream();
+                            // respond_on_stream() copies <=OutboundDataFrameChunk into QUIC send buffers and only promotes on spill.
+                            return resp;
+                        }
+                        return offload_h3_stream(p, stream_id, request, std::move(matched), false, WorkerLane::General);
+                    };
+                };
+
+                auto make_on_reset = [](H3PeerState& peer) {
+                    return [&peer](std::uint64_t stream_id) {
+                        peer.in_flight_cancels.cancel_and_erase(stream_id);
+                    };
+                };
+
+                // Validate a changed source without moving the established path's response
+                // traffic or exposing the previous address's policy context to a new request.
+                auto validate_path = [&](H3PeerState& peer, const sys::UdpEndpoint& from,
+                                         std::span<const std::uint8_t> dg, std::int64_t now_ns) {
+                    auto& conn = peer.conn.quic();
+                    auto& pending = peer.path;
+                    if (pending && (now_ns >= pending->expires_ns || !conn.newer_path_packet(pending->number))) {
+                        pending.reset();
+                    }
+                    const bool same = pending && pending->endpoint == from;
+                    const auto packet = conn.inspect_path(dg, same ? &pending->challenge : nullptr);
+                    if (!packet) return false;
+                    if (same && packet->confirmed && packet->number > pending->number) {
+                        peer.peer_ep = from;
+                        peer.remote_ip = from.to_ip_string();
+                        if (auto v4 = from.ipv4_host_order()) {
+                            peer.remote_ipv4 = *v4;
+                            peer.has_ipv4 = true;
+                        } else {
+                            peer.remote_ipv4 = 0;
+                            peer.has_ipv4 = false;
+                        }
+                        peer.is_loopback = from.is_loopback;
+                        peer.gcra_lease = ConnGcraLease{};
+                        peer.gcra_lease.ip_hash = static_cast<std::uint64_t>(TransparentStrHash{}(peer.remote_ip));
+                        return true;
+                    }
+                    if (now_ns < peer.next_probe_ns || (peer.last_probe_pn && packet->number <= *peer.last_probe_pn) ||
+                        (!packet->non_probing && !packet->challenge)) return false;
+
+                    // One bounded deferred datagram per connection. Loss is recovered by
+                    // the client's normal retransmission with a fresh packet number.
+                    // Retries on this candidate reuse the token and the original deadline.
+                    // Otherwise a busy path with RTT > 25 ms can invalidate every response.
+                    if (packet->non_probing && !same) {
+                        if (!pending) pending = std::make_unique<PendingPath>();
+                        pending->endpoint = from;
+                        pending->number = packet->number;
+                        pending->expires_ns = now_ns + 3'000'000'000LL;
+                        pending->first_packet.assign(dg.begin(), dg.end());
+                        drbg::fill_random(pending->challenge);
+                    }
+                    if (sender.full()) flush_tx_batch();
+                    const auto slot = sender.acquire();
+                    if (slot.empty()) return false;
+                    const auto n = conn.build_path_probe(slot, now_ns,
+                        packet->non_probing ? &pending->challenge : nullptr,
+                        packet->challenge ? &*packet->challenge : nullptr, dg.size());
+                    if (n && sender.commit(n, from)) {
+                        peer.last_probe_pn = packet->number;
+                        peer.next_probe_ns = now_ns + 25'000'000LL;
+                        schedule_peer_timer(&peer);
+                    }
+                    return false;
+                };
+
+                auto erase_peer = [&](H3PeerState* peer) {
+                    if (!peer || !peer->alive) return;
+                    peer->alive = false;
+                    remove_peer_timer(*peer);
+                    sync_responding_membership(*peer);
+                    peer->in_flight_cancels.cancel_all();
+                    by_cid.erase(peer->local_scid);
+                    const auto& spare = peer->conn.quic().spare_cid();
+                    if (!spare.empty()) by_cid.erase(spare);
+                    if (auto* found = by_cid.find(peer->orig_dcid); found && *found == peer) {
+                        by_cid.erase(peer->orig_dcid);
+                    }
+                    const std::size_t pidx = peer->peers_idx;
+                    peer->peers_idx = kNoIdx;
+                    if (pidx < peers.size() && peers[pidx].get() == peer) {
+                        if (pidx + 1 < peers.size()) {
+                            peers[pidx] = std::move(peers.back());
+                            peers[pidx]->peers_idx = pidx;
+                        }
+                        peers.pop_back();
+                    }
+                };
+
+                std::int64_t last_pressure_push_ns = monotonic_ns();
+                ServerPressureLevel last_h3_pressure = ServerPressureLevel::Normal;
+                bool udp_ready = true;
+
+                while (!impl_->internal_stop.load(std::memory_order_acquire)) {
+                    std::int64_t now_ns = monotonic_ns();
+
+                    // Retry only the unsent encrypted suffix, before processing any
+                    // new peer state. One turn and at most 1 ms of retry eligibility.
+                    // Further loss is handled by ordinary QUIC recovery.
+                    if (sender.blocked()) {
+                        if (now_ns < tx_retry_until) send_pending();
+                        sender.clear();
+                    }
+
+                    // 1. Drain completed async PQ-TLS handshakes, WorkPool responses, file reads & cross-shard migrated packets
+                    bool did_work = false;
+                    if (h3_ctx->completed_handshakes.has_ready()) {
+                        did_work = true;
+                        h3_ctx->completed_handshakes.try_drain([&](CompletedH3Handshake& item) {
+                            auto* found = by_cid.find(item.cid);
+                            if (!found) return;
                             H3PeerState* peer = *found;
-                            const bool address_changed = peer->peer_ep != from_ep;
-                            // The handshake's amplification budget and validation belong to the initial endpoint.
+                            const bool was_established = peer->conn.is_established();
+                            (void)peer->conn.quic().apply_async_client_hello_result(
+                                std::move(item.tls), item.output, item.ok, now_ns);
+                            if (!was_established && peer->conn.is_established()) register_spare_cid(*peer);
+                            flush_peer(*peer, now_ns);
+                            if (peer->conn.is_closed()) erase_peer(peer);
+                            else schedule_peer_timer(peer);
+                        });
+                        flush_tx_batch();
+                    }
+                    if (h3_ctx->completed.has_ready()) {
+                        did_work = true;
+                        h3_ctx->completed.try_drain([&](CompletedH3Resp& item) {
+                            auto* found = by_cid.find(item.cid);
+                            if (!found) {
+                                recycle_h3_req(item.req_ptr);
+                                return;
+                            }
+                            H3PeerState* peer = *found;
+                            peer->in_flight_cancels.erase(item.stream_id);
+                            const std::string_view tr = item.req_ptr ? std::string_view(item.req_ptr->trace_id) : std::string_view{};
+                            (void)peer->conn.complete(item.stream_id, std::move(item.resp),
+                                                      http3::ResponseMeta{tr, impl_->alt_svc_header});
+                            recycle_h3_req(item.req_ptr);
+                            flush_peer(*peer, now_ns);
+                            if (peer->conn.is_closed()) erase_peer(peer);
+                            else schedule_peer_timer(peer);
+                        });
+                        flush_tx_batch();
+                    }
+                    if (h3_ctx->completed_file_reads.has_ready()) {
+                        did_work = true;
+                        // The active response sweep can send these windows after UDP receive this turn.
+                        h3_ctx->completed_file_reads.try_drain([&](CompletedH3FileRead& item) {
+                            if (auto* found = by_cid.find(item.cid)) {
+                                (void)(*found)->conn.complete_file_read(item.stream_id, item.read);
+                            }
+                        });
+                    }
+                    if (h3_ctx->forwarded_rx.has_ready()) {
+                        did_work = true;
+                        h3_ctx->forwarded_rx.try_drain([&](ForwardedH3Datagram& fwd) {
+                            const auto dg = std::span<std::uint8_t>(fwd.data.data(), fwd.len);
+                            quic::ParsedPacketHeader hdr{};
+                            if (!quic::parse_packet_header(dg, kLocalCidLen, hdr)) return;
+                            auto* found = by_cid.find(hdr.dcid);
+                            if (!found) return;
+                            H3PeerState* peer = *found;
+                            const bool address_changed = peer->peer_ep != fwd.from;
                             const bool was_established = peer->conn.is_established();
                             if (address_changed &&
-                                (!was_established || !validate_path(*peer, from_ep, dg, now_ns))) continue;
-
+                                (!was_established || !validate_path(*peer, fwd.from, dg, now_ns))) return;
                             const auto dispatch = make_dispatch(*peer, now_ns);
                             const auto on_reset = make_on_reset(*peer);
                             const auto read_file = make_file_reader(*peer);
                             if (address_changed) [[unlikely]] {
                                 auto pending = std::move(peer->path);
-                                mark_dirty(peer);
                                 if (!peer->conn.on_datagram_inplace(
-                                        pending->first_packet, now_ns, dispatch, on_reset, read_file, false)) continue;
+                                        pending->first_packet, now_ns, dispatch, on_reset, read_file, false)) {
+                                    flush_peer(*peer, now_ns);
+                                    if (peer->conn.is_closed()) erase_peer(peer);
+                                    else schedule_peer_timer(peer);
+                                    return;
+                                }
                             }
                             const bool ok = peer->conn.on_datagram_inplace(dg, now_ns, dispatch, on_reset, read_file, false);
+                            maybe_offload_h3_handshake(*peer);
                             if (!ok || peer->conn.quic().accepted_datagram()) {
                                 if (!was_established && peer->conn.is_established()) register_spare_cid(*peer);
-                                mark_dirty(peer);
+                                flush_peer(*peer, now_ns);
+                                if (peer->conn.is_closed()) erase_peer(peer);
+                                else schedule_peer_timer(peer);
                             }
-                            continue;
-                        }
+                        });
+                        flush_tx_batch();
+                    }
 
-                        // Unknown CID: check Version Negotiation or new RFC 9000 Initial
-                        if (hdr.type != quic::PacketType::OneRtt &&
-                            hdr.version != quic::QuicVersion1 && hdr.version != 0) {
-                            const auto vn = quic::encode_version_negotiation(hdr.scid, hdr.dcid);
-                            bool wb = false;
-                            if (sys::udp_sendto_nonblocking(impl_->udp_fd, vn, from_ep, wb) > 0) {
-                                impl_->server_stats.add(ServerStat::H3PacketsOut);
-                            }
-                            continue;
-                        }
+                    // 2. Receive incoming UDP datagrams in batches (recvmmsg+UDP_GRO on Linux, nonblocking batch on macOS)
+                    bool did_rx = false;
+                    bool retried_short_receive = false;
+                    for (unsigned batch_round = 0; udp_ready && !sender.blocked() && batch_round < kRxBatchRounds; ++batch_round) {
+                        bool would_block = false;
+                        const std::size_t cnt = receiver.receive(shard_udp_fd, rx_meta, would_block);
+                        if (cnt == 0) break;
+                        if (batch_round > 0 || did_work) now_ns = monotonic_ns();
+                        did_rx = true;
+                        std::array<H3PeerState*, kBatch> dirty_peers{};
+                        std::size_t dirty_cnt = 0;
+                        std::size_t batch_pkts_in = 0;
+                        auto mark_dirty = [&](H3PeerState* p) noexcept {
+                            // Each datagram can touch at most one connection in this batch.
+                            if (p->rx_dirty) return;
+                            p->rx_dirty = true;
+                            dirty_peers[dirty_cnt++] = p;
+                        };
+                        for (std::size_t i = 0; i < cnt; ++i) {
+                            if (rx_meta[i].truncated) continue;
+                            ++batch_pkts_in;
+                            const auto dg = std::span<std::uint8_t>(rx_meta[i].data, rx_meta[i].size);
+                            const auto& from_ep = rx_meta[i].peer;
 
-                        if (hdr.type == quic::PacketType::Initial && hdr.dcid.len >= 8 &&
-                            dg.size() >= quic::MinInitialDatagramBytes &&
-                            peers.size() < kMaxQuicConnections) {
-                            quic::ConnectionId lscid{};
-                            lscid.len = kLocalCidLen;
-                            for (int tries = 0; tries < 8; ++tries) {
-                                drbg::fill_random(std::span(lscid.bytes).first(kLocalCidLen));
-                                if (!by_cid.contains(lscid)) break;
-                            }
-                            if (by_cid.contains(lscid)) continue;
+                            quic::ParsedPacketHeader hdr{};
+                            if (!quic::parse_packet_header(dg, kLocalCidLen, hdr)) continue;
 
-                            quic::QuicConnectionConfig qcfg{};
-                            qcfg.role = quic::QuicRole::Server;
-                            qcfg.tls_identity = impl_->cfg.tls_identity;
-                            qcfg.alpn = "h3";
-                            qcfg.tls_pq_only = impl_->cfg.tls_pq_only;
-                            qcfg.max_idle_timeout_ms = static_cast<std::uint64_t>(
-                                std::clamp(impl_->cfg.idle_keepalive_timeout_ms, 5'000, 120'000));
-                            qcfg.max_concurrent_bidi_streams = impl_->cfg.h2_max_concurrent_streams;
-                            qcfg.adaptive_transport = impl_->cfg.adaptive_transport;
+                            if (auto* found = by_cid.find(hdr.dcid)) {
+                                H3PeerState* peer = *found;
+                                const bool address_changed = peer->peer_ep != from_ep;
+                                // The handshake's amplification budget and validation belong to the initial endpoint.
+                                const bool was_established = peer->conn.is_established();
+                                if (address_changed &&
+                                    (!was_established || !validate_path(*peer, from_ep, dg, now_ns))) continue;
 
-                            auto peer_owner = std::make_unique<H3PeerState>(qcfg, lscid, hdr.dcid, hdr.scid, from_ep, now_ns);
-                            H3PeerState* peer = peer_owner.get();
-                            peer->conn.set_alt_svc(impl_->alt_svc_header);
-                            peer->conn.apply_pressure(impl_->current_pressure());
-
-                            const auto dispatch = make_dispatch(*peer, now_ns);
-                            const auto on_reset = make_on_reset(*peer);
-                            const auto read_file = make_file_reader(*peer);
-                            if (peer->conn.on_datagram_inplace(dg, now_ns, dispatch, on_reset, read_file, false) &&
-                                peer->conn.quic().accepted_datagram()) {
-                                by_cid.emplace(lscid, peer);
-                                if (!(hdr.dcid == lscid) && !by_cid.contains(hdr.dcid)) {
-                                    by_cid.emplace(hdr.dcid, peer);
+                                const auto dispatch = make_dispatch(*peer, now_ns);
+                                const auto on_reset = make_on_reset(*peer);
+                                const auto read_file = make_file_reader(*peer);
+                                if (address_changed) [[unlikely]] {
+                                    auto pending = std::move(peer->path);
+                                    mark_dirty(peer);
+                                    if (!peer->conn.on_datagram_inplace(
+                                            pending->first_packet, now_ns, dispatch, on_reset, read_file, false)) continue;
                                 }
-                                peer->peers_idx = peers.size();
-                                peers.push_back(std::move(peer_owner));
-                                impl_->server_stats.add(ServerStat::H3Connections);
-                                mark_dirty(peer);
+                                const bool ok = peer->conn.on_datagram_inplace(dg, now_ns, dispatch, on_reset, read_file, false);
+                                maybe_offload_h3_handshake(*peer);
+                                if (!ok || peer->conn.quic().accepted_datagram()) {
+                                    if (!was_established && peer->conn.is_established()) register_spare_cid(*peer);
+                                    mark_dirty(peer);
+                                }
+                                continue;
+                            }
+
+                            // Cross-shard 1-RTT/Handshake forwarding on multi-socket SO_REUSEPORT connection migration
+                            if (h3_shards > 1 && hdr.dcid.len == kLocalCidLen &&
+                                (hdr.type == quic::PacketType::OneRtt || hdr.type == quic::PacketType::Handshake) &&
+                                dg.size() <= 2048) {
+                                const std::size_t owner = decode_cid_owner(hdr.dcid);
+                                if (owner < h3_shards && owner != h3_idx) {
+                                    ForwardedH3Datagram fwd{};
+                                    fwd.from = from_ep;
+                                    fwd.len = static_cast<std::uint16_t>(dg.size());
+                                    std::memcpy(fwd.data.data(), dg.data(), dg.size());
+                                    auto& target = *(*h3_ctxs)[owner];
+                                    target.forwarded_rx.push(std::move(fwd));
+                                    target.poller.wake();
+                                    continue;
+                                }
+                            }
+
+                            // Unknown CID: check Version Negotiation or new RFC 9000 Initial
+                            if (hdr.type != quic::PacketType::OneRtt &&
+                                hdr.version != quic::QuicVersion1 && hdr.version != 0) {
+                                const auto vn = quic::encode_version_negotiation(hdr.scid, hdr.dcid);
+                                bool wb = false;
+                                if (sys::udp_sendto_nonblocking(shard_udp_fd, vn, from_ep, wb) > 0) {
+                                    impl_->server_stats.add(ServerStat::H3PacketsOut);
+                                }
+                                continue;
+                            }
+
+                            if (hdr.type == quic::PacketType::Initial && hdr.dcid.len >= 8 &&
+                                dg.size() >= quic::MinInitialDatagramBytes &&
+                                peers.size() < kMaxQuicConnections) {
+                                quic::ConnectionId lscid{};
+                                for (int tries = 0; tries < 8; ++tries) {
+                                    mint_shard_cid(lscid);
+                                    if (!by_cid.contains(lscid)) break;
+                                }
+                                if (by_cid.contains(lscid)) continue;
+
+                                quic::QuicConnectionConfig qcfg{};
+                                qcfg.role = quic::QuicRole::Server;
+                                qcfg.tls_identity = impl_->cfg.tls_identity;
+                                qcfg.alpn = "h3";
+                                qcfg.tls_pq_only = impl_->cfg.tls_pq_only;
+                                qcfg.max_idle_timeout_ms = static_cast<std::uint64_t>(
+                                    std::clamp(impl_->cfg.idle_keepalive_timeout_ms, 5'000, 120'000));
+                                qcfg.max_concurrent_bidi_streams = impl_->cfg.h2_max_concurrent_streams;
+                                qcfg.adaptive_transport = impl_->cfg.adaptive_transport;
+                                qcfg.async_client_hello = true;
+
+                                auto peer_owner = std::make_unique<H3PeerState>(qcfg, lscid, hdr.dcid, hdr.scid, from_ep, now_ns);
+                                H3PeerState* peer = peer_owner.get();
+                                peer->conn.set_alt_svc(impl_->alt_svc_header);
+                                peer->conn.apply_pressure(impl_->current_pressure());
+
+                                const auto dispatch = make_dispatch(*peer, now_ns);
+                                const auto on_reset = make_on_reset(*peer);
+                                const auto read_file = make_file_reader(*peer);
+                                if (peer->conn.on_datagram_inplace(dg, now_ns, dispatch, on_reset, read_file, false) &&
+                                    peer->conn.quic().accepted_datagram()) {
+                                    by_cid.emplace(lscid, peer);
+                                    if (!(hdr.dcid == lscid) && !by_cid.contains(hdr.dcid)) {
+                                        by_cid.emplace(hdr.dcid, peer);
+                                    }
+                                    peer->peers_idx = peers.size();
+                                    peers.push_back(std::move(peer_owner));
+                                    impl_->server_stats.add(ServerStat::H3Connections);
+                                    maybe_offload_h3_handshake(*peer);
+                                    mark_dirty(peer);
+                                }
+                            }
+                        }
+                        if (batch_pkts_in > 0) {
+                            impl_->server_stats.add(ServerStat::H3PacketsIn, batch_pkts_in);
+                        }
+                        // Cross-peer TX batch coalescing across all dirty peers!
+                        bool receive_again = false;
+                        const bool can_receive_again = kYieldDirtyBurstToReceive && !would_block &&
+                            batch_round + 1 < kRxBatchRounds && (cnt == kBatch || !retried_short_receive);
+                        for (std::size_t di = 0; di < dirty_cnt; ++di) {
+                            H3PeerState* p = dirty_peers[di];
+                            p->rx_dirty = false;
+                            flush_peer(*p, now_ns, false, can_receive_again ? &receive_again : nullptr);
+                            if (p->conn.is_closed()) erase_peer(p);
+                            else schedule_peer_timer(p);
+                        }
+                        flush_tx_batch();
+                        if (would_block) break;
+                        if (cnt < kBatch) {
+                            if (!receive_again) break;
+                            retried_short_receive = true;
+                        }
+                    }
+
+                    // 3. Drive O(log P) intrusive indexed min-heap timers, active responding peers, and 100ms pressure feedback
+                    if (did_rx) now_ns = monotonic_ns();
+                    const bool push_pressure = (now_ns - last_pressure_push_ns) >= 100'000'000LL;
+                    if (push_pressure) {
+                        last_pressure_push_ns = now_ns;
+                        const ServerPressureLevel cur_pressure = impl_->evaluate_pressure(now_ns);
+                        if (cur_pressure != last_h3_pressure) {
+                            last_h3_pressure = cur_pressure;
+                            for (std::size_t i = 0; i < peers.size(); ++i) {
+                                peers[i]->conn.apply_pressure(cur_pressure);
                             }
                         }
                     }
-                    // Cross-peer TX batch coalescing across all dirty peers!
-                    bool receive_again = false;
-                    const bool can_receive_again = kYieldDirtyBurstToReceive && !would_block &&
-                        batch_round + 1 < kRxBatchRounds && (cnt == kBatch || !retried_short_receive);
-                    for (std::size_t di = 0; di < dirty_cnt; ++di) {
-                        H3PeerState* p = dirty_peers[di];
-                        p->rx_dirty = false;
-                        flush_peer(*p, now_ns, false, can_receive_again ? &receive_again : nullptr);
-                        if (p->conn.is_closed()) erase_peer(p);
-                        else schedule_peer_timer(p);
-                    }
-                    flush_tx_batch();
-                    if (would_block) break;
-                    if (cnt < kBatch) {
-                        if (!receive_again) break;
-                        retried_short_receive = true;
-                    }
-                }
 
-                // 3. Drive O(log P) intrusive indexed min-heap timers, active responding peers, and 100ms pressure feedback
-                if (did_rx) now_ns = monotonic_ns();
-                const bool push_pressure = (now_ns - last_pressure_push_ns) >= 100'000'000LL;
-                if (push_pressure) {
-                    last_pressure_push_ns = now_ns;
-                    const ServerPressureLevel cur_pressure = impl_->evaluate_pressure(now_ns);
-                    if (cur_pressure != last_h3_pressure) {
-                        last_h3_pressure = cur_pressure;
-                        for (std::size_t i = 0; i < peers.size(); ++i) {
-                            peers[i]->conn.apply_pressure(cur_pressure);
+                    // Include peers whose ACK or handshake output was interrupted by a full batch.
+                    if (!responding_peers.empty()) {
+                        for (std::size_t ri = responding_peers.size(); ri-- > 0;) {
+                            if (ri >= responding_peers.size()) continue;
+                            H3PeerState* peer = responding_peers[ri];
+                            flush_peer(*peer, now_ns);
+                            if (peer->conn.is_closed()) erase_peer(peer);
+                            else schedule_peer_timer(peer);
                         }
+                        flush_tx_batch();
                     }
-                }
 
-                // Include peers whose ACK or handshake output was interrupted by a full batch.
-                if (!responding_peers.empty()) {
-                    for (std::size_t ri = responding_peers.size(); ri-- > 0;) {
-                        if (ri >= responding_peers.size()) continue;
-                        H3PeerState* peer = responding_peers[ri];
-                        flush_peer(*peer, now_ns);
-                        if (peer->conn.is_closed()) erase_peer(peer);
-                        else schedule_peer_timer(peer);
+                    // Pop ONLY due timers from intrusive indexed min-heap (O(due * log P), zero weak_ptr, zero stale entries!).
+                    due_peers.clear();
+                    while (!timer_heap.empty() && timer_heap.front()->scheduled_deadline_ns <= now_ns) {
+                        H3PeerState* peer = timer_heap.front();
+                        remove_peer_timer(*peer);
+                        due_peers.push_back(peer);
                     }
-                    flush_tx_batch();
-                }
+                    if (!due_peers.empty()) {
+                        for (H3PeerState* peer : due_peers) {
+                            peer->conn.on_timeout(now_ns, make_file_reader(*peer));
+                            flush_peer(*peer, now_ns);
+                            if (peer->conn.is_closed()) {
+                                erase_peer(peer);
+                            } else {
+                                schedule_peer_timer(peer);
+                            }
+                        }
+                        flush_tx_batch();
+                    }
 
-                // Pop ONLY due timers from intrusive indexed min-heap (O(due * log P), zero weak_ptr, zero stale entries!).
-                due_peers.clear();
-                while (!timer_heap.empty() && timer_heap.front()->scheduled_deadline_ns <= now_ns) {
-                    H3PeerState* peer = timer_heap.front();
-                    remove_peer_timer(*peer);
-                    due_peers.push_back(peer);
-                }
-                if (!due_peers.empty()) {
-                    for (H3PeerState* peer : due_peers) {
-                        peer->conn.on_timeout(now_ns, make_file_reader(*peer));
-                        flush_peer(*peer, now_ns);
-                        if (peer->conn.is_closed()) {
-                            erase_peer(peer);
+                    const std::int64_t earliest_dl = timer_heap.empty() ? 0 : timer_heap.front()->scheduled_deadline_ns;
+
+                    std::int64_t poll_wait_ns = peers.empty() ? 200'000'000LL : 25'000'000LL;
+                    if (earliest_dl > 0) {
+                        const std::int64_t rem_ns = earliest_dl - now_ns;
+                        poll_wait_ns = std::clamp<std::int64_t>(rem_ns, 10'000LL, poll_wait_ns);
+                    }
+                    // A coalesced read can outlive the four-round packet budget.
+                    // The socket may already be empty even with segments waiting.
+                    const bool buffered_rx = receiver.buffered();
+                    h3_ctx->poller.enter_wait_check();
+                    if (impl_->internal_stop.load(std::memory_order_acquire) ||
+                        h3_ctx->completed_handshakes.has_ready() ||
+                        h3_ctx->completed.has_ready() || h3_ctx->completed_file_reads.has_ready() ||
+                        h3_ctx->forwarded_rx.has_ready() ||
+                        (buffered_rx && !sender.blocked())) {
+                        h3_ctx->poller.cancel_wait();
+                        udp_ready = true; // Check the socket even under continuous worker completions.
+                        continue;
+                    }
+                    if (sender.blocked() != write_watched) {
+                        write_watched = sender.blocked();
+                        h3_ctx->poller.queue_modify(shard_udp_fd, 1, true, write_watched);
+                    }
+                    if (write_watched) {
+                        poll_wait_ns = std::clamp<std::int64_t>(tx_retry_until - monotonic_ns(), 0, poll_wait_ns);
+                    }
+                    // Idle timers and worker wakes need no speculative receive syscall.
+                    // The poller consumes wake notifications internally; DirWatcher events
+                    // refresh dirty_epoch immediately without triggering a spurious UDP read.
+                    const std::size_t h3_nev = h3_ctx->poller.wait_ns(evs, poll_wait_ns);
+                    bool saw_udp_event = false;
+                    for (std::size_t ei = 0; ei < h3_nev; ++ei) {
+                        if (evs[ei].user_data == kDirWatchEventTag) [[unlikely]] {
+                            if (impl_->sync_static_dir_watcher) impl_->sync_static_dir_watcher();
                         } else {
-                            schedule_peer_timer(peer);
+                            saw_udp_event = true;
                         }
                     }
-                    flush_tx_batch();
+                    udp_ready = saw_udp_event || buffered_rx;
                 }
 
-                const std::int64_t earliest_dl = timer_heap.empty() ? 0 : timer_heap.front()->scheduled_deadline_ns;
-
-                std::int64_t poll_wait_ns = peers.empty() ? 200'000'000LL : 25'000'000LL;
-                if (earliest_dl > 0) {
-                    const std::int64_t rem_ns = earliest_dl - now_ns;
-                    poll_wait_ns = std::clamp<std::int64_t>(rem_ns, 50'000LL, poll_wait_ns);
+                // Graceful HTTP/3 shutdown: send GOAWAY + CONNECTION_CLOSE(H3_NO_ERROR) and best-effort flush
+                const std::int64_t stop_ns = monotonic_ns();
+                sender.clear();
+                while (!peers.empty()) {
+                    H3PeerState* peer = peers.back().get();
+                    peer->conn.goaway();
+                    peer->conn.quic().close(true, http3::h3_error::NoError, "shutdown");
+                    flush_peer(*peer, stop_ns, true);
+                    erase_peer(peer);
                 }
-                // A coalesced read can outlive the four-round packet budget.
-                // The socket may already be empty even with segments waiting.
-                const bool buffered_rx = receiver.buffered();
-                h3_ctx->poller.enter_wait_check();
-                if (impl_->internal_stop.load(std::memory_order_acquire) ||
-                    h3_ctx->completed.has_ready() || h3_ctx->completed_file_reads.has_ready() ||
-                    (buffered_rx && !sender.blocked())) {
-                    h3_ctx->poller.cancel_wait();
-                    udp_ready = true; // Check the socket even under continuous worker completions.
-                    continue;
-                }
-                if (sender.blocked() != write_watched) {
-                    write_watched = sender.blocked();
-                    h3_ctx->poller.queue_modify(impl_->udp_fd, 1, true, write_watched);
-                }
-                if (write_watched) {
-                    poll_wait_ns = std::clamp<std::int64_t>(tx_retry_until - monotonic_ns(), 0, poll_wait_ns);
-                }
-                // Idle timers and worker wakes need no speculative receive syscall.
-                // The poller consumes wake notifications internally; DirWatcher events
-                // refresh dirty_epoch immediately without triggering a spurious UDP read.
-                const std::size_t h3_nev = h3_ctx->poller.wait_ns(evs, poll_wait_ns);
-                bool saw_udp_event = false;
-                for (std::size_t ei = 0; ei < h3_nev; ++ei) {
-                    if (evs[ei].user_data == kDirWatchEventTag) [[unlikely]] {
-                        if (impl_->sync_static_dir_watcher) impl_->sync_static_dir_watcher();
-                    } else {
-                        saw_udp_event = true;
-                    }
-                }
-                udp_ready = saw_udp_event || buffered_rx;
-            }
-
-            // Graceful HTTP/3 shutdown: send GOAWAY + CONNECTION_CLOSE(H3_NO_ERROR) and best-effort flush
-            const std::int64_t stop_ns = monotonic_ns();
-            sender.clear();
-            while (!peers.empty()) {
-                H3PeerState* peer = peers.back().get();
-                peer->conn.goaway();
-                peer->conn.quic().close(true, http3::h3_error::NoError, "shutdown");
-                flush_peer(*peer, stop_ns, true);
-                erase_peer(peer);
-            }
-            timer_heap.clear();
-            responding_peers.clear();
-            by_cid.clear();
-            h3_ctx->completed.drain([](CompletedH3Resp&) {});
-            h3_ctx->completed_file_reads.drain([](CompletedH3FileRead&) {});
-        });
+                timer_heap.clear();
+                responding_peers.clear();
+                by_cid.clear();
+                h3_ctx->completed_handshakes.drain([](CompletedH3Handshake&) {});
+                h3_ctx->completed.drain([](CompletedH3Resp&) {});
+                h3_ctx->completed_file_reads.drain([](CompletedH3FileRead&) {});
+                h3_ctx->forwarded_rx.drain([](ForwardedH3Datagram&) {});
+            });
+        }
     }
 }
 
@@ -6390,6 +6702,10 @@ void HttpServer::stop() noexcept {
         sys::close_fd(impl_->listener_fd);
         impl_->listener_fd = -1;
     }
+    for (int fd : impl_->extra_udp_fds) {
+        if (fd >= 0) sys::close_fd(fd);
+    }
+    impl_->extra_udp_fds.clear();
     if (impl_->udp_fd >= 0) {
         sys::close_fd(impl_->udp_fd);
         impl_->udp_fd = -1;
