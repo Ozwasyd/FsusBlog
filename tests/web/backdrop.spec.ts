@@ -223,7 +223,7 @@ test('3 distinct published sample articles satisfy optical guardrails, SSR/SPA p
   const samples = JSON.parse(rawSamples) as Record<string, SampleMeta>
   const isMobile = info.project.name.startsWith('mobile-')
   const isDark = info.project.name.endsWith('-dark')
-  const maxCeiling = isDark ? 0.076 : 0.056
+  const maxCeiling = isDark ? 0.101 : 0.121
 
   const crashes: Error[] = []
   page.on('pageerror', error => crashes.push(error))

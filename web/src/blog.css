@@ -140,14 +140,15 @@
 /* Per-article piecewise waveform backdrop: optical guardrails locked in CSS. */
 :root,
 [data-fsus-theme="light"] {
-  --fsusblog-backdrop-ceiling: 0.055;
+  --fsusblog-backdrop-ceiling: 0.12;
 }
 html.dark,
 html[data-theme-resolved="dark"],
 [data-fsus-theme="dark"] {
-  --fsusblog-backdrop-ceiling: 0.075;
+  --fsusblog-backdrop-ceiling: 0.10;
 }
 .article-backdrop {
+  --fsusblog-backdrop-feather: clamp(48px, calc(22.5% - 171px), 160px);
   position: fixed;
   inset: 0;
   pointer-events: none;
@@ -155,11 +156,27 @@ html[data-theme-resolved="dark"],
   color: var(--fsus-ink);
   opacity: calc(var(--fsusblog-backdrop-ceiling) * clamp(0.3, var(--fsusblog-backdrop-intensity, 1), 1));
   -webkit-mask-image:
-    linear-gradient(to right, #000 0, #000 calc(50% - 540px), transparent calc(50% - 380px), transparent calc(50% + 380px), #000 calc(50% + 540px), #000 100%),
+    linear-gradient(
+      to right,
+      #000 0,
+      #000 calc(50% - 380px - var(--fsusblog-backdrop-feather)),
+      transparent calc(50% - 380px),
+      transparent calc(50% + 380px),
+      #000 calc(50% + 380px + var(--fsusblog-backdrop-feather)),
+      #000 100%
+    ),
     linear-gradient(to bottom, transparent 0, transparent var(--fsusblog-header-height), #000 calc(var(--fsusblog-header-height) + 72px), #000 calc(100% - 96px), transparent 100%);
   -webkit-mask-composite: source-in;
   mask-image:
-    linear-gradient(to right, #000 0, #000 calc(50% - 540px), transparent calc(50% - 380px), transparent calc(50% + 380px), #000 calc(50% + 540px), #000 100%),
+    linear-gradient(
+      to right,
+      #000 0,
+      #000 calc(50% - 380px - var(--fsusblog-backdrop-feather)),
+      transparent calc(50% - 380px),
+      transparent calc(50% + 380px),
+      #000 calc(50% + 380px + var(--fsusblog-backdrop-feather)),
+      #000 100%
+    ),
     linear-gradient(to bottom, transparent 0, transparent var(--fsusblog-header-height), #000 calc(var(--fsusblog-header-height) + 72px), #000 calc(100% - 96px), transparent 100%);
   mask-composite: intersect;
 }
@@ -186,9 +203,9 @@ html[data-theme-resolved="dark"],
     inset-block-start: var(--fsusblog-header-height);
     block-size: 320px;
     overflow: hidden;
-    -webkit-mask-image: radial-gradient(ellipse 86% 96% at 92% 18%, #000 0%, rgba(0, 0, 0, 0.72) 42%, rgba(0, 0, 0, 0.16) 72%, transparent 100%);
+    -webkit-mask-image: radial-gradient(ellipse 78% 92% at 88% 22%, #000 0%, rgba(0, 0, 0, 0.85) 38%, rgba(0, 0, 0, 0.25) 70%, transparent 100%);
     -webkit-mask-composite: source-over;
-    mask-image: radial-gradient(ellipse 86% 96% at 92% 18%, #000 0%, rgba(0, 0, 0, 0.72) 42%, rgba(0, 0, 0, 0.16) 72%, transparent 100%);
+    mask-image: radial-gradient(ellipse 78% 92% at 88% 22%, #000 0%, rgba(0, 0, 0, 0.85) 38%, rgba(0, 0, 0, 0.25) 70%, transparent 100%);
     mask-composite: add;
   }
   .article-backdrop:not([data-preview-mode="desktop"])[data-has-cover="1"] {
@@ -206,9 +223,9 @@ html[data-theme-resolved="dark"],
   inset-block-start: var(--fsusblog-header-height);
   block-size: 320px;
   overflow: hidden;
-  -webkit-mask-image: radial-gradient(ellipse 86% 96% at 92% 18%, #000 0%, rgba(0, 0, 0, 0.72) 42%, rgba(0, 0, 0, 0.16) 72%, transparent 100%);
+  -webkit-mask-image: radial-gradient(ellipse 78% 92% at 88% 22%, #000 0%, rgba(0, 0, 0, 0.85) 38%, rgba(0, 0, 0, 0.25) 70%, transparent 100%);
   -webkit-mask-composite: source-over;
-  mask-image: radial-gradient(ellipse 86% 96% at 92% 18%, #000 0%, rgba(0, 0, 0, 0.72) 42%, rgba(0, 0, 0, 0.16) 72%, transparent 100%);
+  mask-image: radial-gradient(ellipse 78% 92% at 88% 22%, #000 0%, rgba(0, 0, 0, 0.85) 38%, rgba(0, 0, 0, 0.25) 70%, transparent 100%);
   mask-composite: add;
 }
 .article-backdrop[data-preview-mode="mobile"][data-has-cover="1"] {
