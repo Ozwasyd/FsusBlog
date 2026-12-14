@@ -8,7 +8,15 @@ import {
 } from '../../web/contracts/article-backdrop'
 import { compileExpression, ExprError, type EvalEnv } from '../../web/src/authoring/backdrop/ast'
 import { compileBackdropSource } from '../../web/src/authoring/backdrop/compiler'
-import { buildFoldOpFromDrag, buildSliceOpFromDrag, evaluateSculptBeams } from '../../web/src/authoring/backdrop/sculpt'
+import {
+  applySculptOpToBeams,
+  buildFoldOpFromDrag,
+  buildSliceOpFromDrag,
+  cloneSculptBeams,
+  evaluateSculptBeams,
+  sculptBeamsToSvgPaths,
+  suggestSculptMobileViewBox,
+} from '../../web/src/authoring/backdrop/sculpt'
 import {
   createCleanSculptSource,
   createCleanStarterSource,
@@ -298,6 +306,38 @@ test('Sculpt Studio engine enforces C^-1 slice, C^0 fold, C^2 brushes, void eras
   const wipedRes = compileBackdropSource(wipedSrc, { deadlineMs: 200 })
   assert.equal(wipedRes.ok, false)
   assert.equal(wipedRes.error.code, 'EMPTY_GEOMETRY')
+
+  // 6. Heavy 40-beam × 19-op stress sculpture compiles cleanly within 5120 B via adaptive RDP + tolerance,
+  //    incremental drag evaluation stays consistent, smooth Q paths emit cleanly, and Auto Frame tracks focal Y.
+  const stressSrc = createCleanSculptSource('dual-arc')
+  stressSrc.sculpt!.linesPerWing = 20
+  for (let i = 0; i < 8; i++) {
+    const pts = Array.from({ length: 16 }, (_, k) => ({ x: 95 + k * 10, y: 120 + i * 95 + Math.sin(k * 0.4) * 24 }))
+    stressSrc.sculpt!.ops.push({ kind: 'push', points: pts, radius: 145, strength: 0.75, mirror: true })
+  }
+  for (let i = 0; i < 4; i++) {
+    stressSrc.sculpt!.ops.push({ kind: 'pinch', points: [{ x: 180, y: 200 + i * 190 }], radius: 135, strength: i % 2 ? -0.6 : 0.7, mirror: true })
+  }
+  stressSrc.sculpt!.ops.push(buildFoldOpFromDrag({ x: 50, y: 310 }, { x: 340, y: 390 }, 0.85, 140, true)!)
+  stressSrc.sculpt!.ops.push(buildSliceOpFromDrag({ x: 50, y: 630 }, { x: 340, y: 655 }, 0.85, 140, true)!)
+  for (let i = 0; i < 3; i++) {
+    stressSrc.sculpt!.ops.push({ kind: 'ripple', points: [{ x: 120, y: 420 + i * 120 }, { x: 240, y: 420 + i * 120 }], radius: 135, amplitude: 22, wavelength: 95, mirror: true })
+  }
+  for (let i = 0; i < 2; i++) {
+    stressSrc.sculpt!.ops.push({ kind: 'void', points: [{ x: 140, y: 780 + i * 70 }, { x: 240, y: 780 + i * 70 }], radius: 52, mirror: true })
+  }
+  const stressRes = compileBackdropSource(stressSrc, { deadlineMs: 200 })
+  assert.equal(stressRes.ok, true, 'Heavy 40-beam stress sculpture must stay within 5 KB FBP1 budget')
+  assert.ok(stressRes.stats.byteLength <= 5120)
+  const stressBase = evaluateSculptBeams(stressSrc.sculpt!)
+  const incPreview = sculptBeamsToSvgPaths(
+    applySculptOpToBeams(cloneSculptBeams(stressBase), { kind: 'push', points: [{ x: 140, y: 300 }, { x: 220, y: 340 }], radius: 130, strength: 0.7, mirror: true }),
+  )
+  assert.equal(incPreview.length, 40)
+  assert.ok(incPreview[0].d.includes('Q'), 'Live drag preview must emit smooth quadratic Q curves')
+  const autoBox = suggestSculptMobileViewBox(stressSrc.sculpt!)
+  assert.equal(autoBox.length, 4)
+  assert.ok(autoBox[2] === 520 && autoBox[3] === 420 && autoBox[1] >= 24 && autoBox[1] <= 556)
 })
 
 test('3 distinct published sample articles satisfy optical guardrails, SSR/SPA parity, mobile scroll, and print rules', async ({ page }, info) => {
@@ -520,6 +560,13 @@ test('Darkroom CMS workbench stays distraction-free in write mode, catches formu
   await expect(page.locator('[data-testid="backdrop-desktop-preview"]')).toHaveAttribute('data-ink-boost', '0')
   await page.locator('[data-testid="backdrop-ink-boost"]').click()
   await expect(page.locator('[data-testid="backdrop-desktop-preview"]')).toHaveAttribute('data-ink-boost', '1')
+
+  // Verify Auto Frame in Mobile preview tracks the sculpted region cleanly, then return to Desktop
+  await page.locator('[data-testid="backdrop-device-toggle"]').getByText('Mobile', { exact: true }).click()
+  await expect(page.locator('[data-testid="backdrop-mobile-auto-frame"]')).toBeVisible()
+  await page.locator('[data-testid="backdrop-mobile-auto-frame"]').click()
+  await expect(page.locator('[data-testid="backdrop-compile-stats"]')).toBeVisible()
+  await page.locator('[data-testid="backdrop-device-toggle"]').getByText('Desktop', { exact: true }).click()
 
   // 4. Switch to Formula mode & verify live Worker error-handling keeps UI responsive & disables Save
   await page.locator('[data-testid="backdrop-mode-toggle"]').getByText('Formula', { exact: true }).click()

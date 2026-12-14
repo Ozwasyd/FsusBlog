@@ -154,6 +154,7 @@ html[data-theme-resolved="dark"],
   inset: 0;
   pointer-events: none;
   z-index: 0;
+  contain: strict;
   color: var(--fsus-ink);
   opacity: calc(var(--fsusblog-backdrop-ceiling) * var(--fsusblog-backdrop-mobile-scale) * clamp(0.3, var(--fsusblog-backdrop-intensity, 1), 1));
   -webkit-mask-image:
@@ -188,6 +189,7 @@ html[data-theme-resolved="dark"],
   display: block;
   inline-size: 100%;
   block-size: 100%;
+  shape-rendering: geometricPrecision;
 }
 .article-backdrop__svg path {
   fill: none;
@@ -206,6 +208,7 @@ html[data-theme-resolved="dark"],
     inline-size: min(100%, 420px);
     block-size: 320px;
     overflow: hidden;
+    contain: layout style paint;
     -webkit-mask-image: radial-gradient(ellipse 88% 92% at 86% 24%, #000 0%, rgba(0, 0, 0, 0.82) 42%, rgba(0, 0, 0, 0.22) 72%, transparent 100%);
     -webkit-mask-composite: source-over;
     mask-image: radial-gradient(ellipse 88% 92% at 86% 24%, #000 0%, rgba(0, 0, 0, 0.82) 42%, rgba(0, 0, 0, 0.22) 72%, transparent 100%);

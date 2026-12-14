@@ -171,7 +171,7 @@ export function decodeBackdropPack(pack: Uint8Array): DecodedBackdropPack {
     subpathCount += subCount
     if (subpathCount > 256) failPack('total subpaths')
 
-    const parts: string[] = []
+    const parts: string[] = new Array(subCount)
     for (let si = 0; si < subCount; si++) {
       if (pos + 6 > pack.length) failPack('truncated subpath header')
       const cCount = readU16Le(pack, pos)
@@ -184,20 +184,21 @@ export function decodeBackdropPack(pack: Uint8Array): DecodedBackdropPack {
       const needed = cCount * 12
       if (needed > pack.length - pos) failPack('truncated cubic coords')
 
-      let seg = `M${formatTenths(decodeQxTenths(sx))} ${formatTenths(decodeQyTenths(sy))}`
+      const tokens = new Array<string>(cCount + 1)
+      tokens[0] = `M${formatTenths(decodeQxTenths(sx))} ${formatTenths(decodeQyTenths(sy))}`
       for (let ci = 0; ci < cCount; ci++) {
-        const c1x = readU16Le(pack, pos)
-        const c1y = readU16Le(pack, pos + 2)
-        const c2x = readU16Le(pack, pos + 4)
-        const c2y = readU16Le(pack, pos + 6)
-        const ex = readU16Le(pack, pos + 8)
-        const ey = readU16Le(pack, pos + 10)
+        const c1x = pack[pos] | (pack[pos + 1] << 8)
+        const c1y = pack[pos + 2] | (pack[pos + 3] << 8)
+        const c2x = pack[pos + 4] | (pack[pos + 5] << 8)
+        const c2y = pack[pos + 6] | (pack[pos + 7] << 8)
+        const ex = pack[pos + 8] | (pack[pos + 9] << 8)
+        const ey = pack[pos + 10] | (pack[pos + 11] << 8)
         pos += 12
-        seg += ` C${formatTenths(decodeQxTenths(c1x))} ${formatTenths(decodeQyTenths(c1y))} ` +
+        tokens[ci + 1] = `C${formatTenths(decodeQxTenths(c1x))} ${formatTenths(decodeQyTenths(c1y))} ` +
           `${formatTenths(decodeQxTenths(c2x))} ${formatTenths(decodeQyTenths(c2y))} ` +
           `${formatTenths(decodeQxTenths(ex))} ${formatTenths(decodeQyTenths(ey))}`
       }
-      parts.push(seg)
+      parts[si] = tokens.join(' ')
     }
 
     paths.push({
