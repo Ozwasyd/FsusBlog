@@ -1,6 +1,8 @@
 module;
 #if defined(__aarch64__) || defined(__ARM_NEON)
 #include <arm_neon.h>
+#elif defined(__SSSE3__)
+#include <tmmintrin.h>
 #elif defined(__SSE2__)
 #include <emmintrin.h>
 #endif
