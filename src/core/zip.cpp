@@ -209,7 +209,7 @@ private:
     }
 
     std::vector<std::uint8_t>& out_;
-    alignas(16) std::uint8_t chunk_[4096];
+    alignas(16) std::uint8_t chunk_[3072];
     std::uint8_t* ptr_;
     std::uint8_t* end_;
     std::uint64_t bit_buf_ = 0;
@@ -1196,6 +1196,36 @@ template<bool FastLevel, class EmitLiteral, class EmitMatch>
     auto extend_match_after_8 = [](const std::uint8_t* pcur, const std::uint8_t* ppos, int max_len) noexcept -> int {
         int l = 8;
 #if defined(__aarch64__) || defined(__ARM_NEON)
+        while (l + 64 <= max_len) {
+            const uint8x16_t d0 = veorq_u8(vld1q_u8(pcur + l),      vld1q_u8(ppos + l));
+            const uint8x16_t d1 = veorq_u8(vld1q_u8(pcur + l + 16), vld1q_u8(ppos + l + 16));
+            const uint8x16_t d2 = veorq_u8(vld1q_u8(pcur + l + 32), vld1q_u8(ppos + l + 32));
+            const uint8x16_t d3 = veorq_u8(vld1q_u8(pcur + l + 48), vld1q_u8(ppos + l + 48));
+            const uint8x16_t lo = vorrq_u8(d0, d1);
+            const uint8x16_t hi = vorrq_u8(d2, d3);
+            if (vmaxvq_u8(vorrq_u8(lo, hi)) == 0) {
+                l += 64;
+                continue;
+            }
+            if (vmaxvq_u8(lo) != 0) {
+                const std::uint64_t q0 = read_u64_le(pcur + l) ^ read_u64_le(ppos + l);
+                if (q0 != 0) return l + (std::countr_zero(q0) >> 3);
+                const std::uint64_t q1 = read_u64_le(pcur + l + 8) ^ read_u64_le(ppos + l + 8);
+                if (q1 != 0) return l + 8 + (std::countr_zero(q1) >> 3);
+                const std::uint64_t q2 = read_u64_le(pcur + l + 16) ^ read_u64_le(ppos + l + 16);
+                if (q2 != 0) return l + 16 + (std::countr_zero(q2) >> 3);
+                const std::uint64_t q3 = read_u64_le(pcur + l + 24) ^ read_u64_le(ppos + l + 24);
+                return l + 24 + (std::countr_zero(q3) >> 3);
+            }
+            const std::uint64_t q4 = read_u64_le(pcur + l + 32) ^ read_u64_le(ppos + l + 32);
+            if (q4 != 0) return l + 32 + (std::countr_zero(q4) >> 3);
+            const std::uint64_t q5 = read_u64_le(pcur + l + 40) ^ read_u64_le(ppos + l + 40);
+            if (q5 != 0) return l + 40 + (std::countr_zero(q5) >> 3);
+            const std::uint64_t q6 = read_u64_le(pcur + l + 48) ^ read_u64_le(ppos + l + 48);
+            if (q6 != 0) return l + 48 + (std::countr_zero(q6) >> 3);
+            const std::uint64_t q7 = read_u64_le(pcur + l + 56) ^ read_u64_le(ppos + l + 56);
+            return l + 56 + (std::countr_zero(q7) >> 3);
+        }
         while (l + 32 <= max_len) {
             const uint8x16_t d0 = veorq_u8(vld1q_u8(pcur + l), vld1q_u8(ppos + l));
             const uint8x16_t d1 = veorq_u8(vld1q_u8(pcur + l + 16), vld1q_u8(ppos + l + 16));
@@ -1981,11 +2011,11 @@ bool inflate_raw_into_buf(
                 }
 
                 const std::size_t safe_lim = std::min(out.cap, max_output_bytes);
-                if (br.pos() + 16 <= br.size() && out.len + 320 <= safe_lim) [[likely]] {
+                if (br.pos() + 16 <= br.size() && out.len + 328 <= safe_lim) [[likely]] {
                     const std::uint8_t* in_ptr = in_base + br.pos();
                     const std::uint8_t* const in_fast_end = in_end - 16;
                     std::uint8_t* op = out.data + out.len;
-                    std::uint8_t* const op_fast_end = out.data + safe_lim - 320;
+                    std::uint8_t* const op_fast_end = out.data + safe_lim - 328;
                     std::uint8_t* const out_base = out.data;
                     std::uint64_t bit_buf = br.raw_buf();
                     int bit_cnt = br.raw_cnt();
@@ -2091,7 +2121,13 @@ bool inflate_raw_into_buf(
                             std::uint8_t* dst = op;
                             const std::uint8_t* src = op - dist;
                             op += length;
-                            if (dist >= 32) [[likely]] {
+                            if (dist >= 64) [[likely]] {
+                                do {
+                                    std::memcpy(dst, src, 64);
+                                    dst += 64;
+                                    src += 64;
+                                } while (dst < op);
+                            } else if (dist >= 32) {
                                 do {
                                     std::memcpy(dst, src, 32);
                                     dst += 32;

@@ -39,6 +39,7 @@ struct InlineByteClass {
 };
 
 constexpr InlineByteClass TextInlineSyntax{"\\`![*_~"};
+constexpr InlineByteClass ProseStopSyntax{"\n\r\\`![*_~"};
 constexpr InlineByteClass HtmlInlineSyntax{"\\`$![*_~&<>\"'"};
 constexpr InlineByteClass HtmlEscapeSyntax{"&<>\"'"};
 #if defined(__aarch64__) || defined(__SSSE3__)
@@ -154,6 +155,13 @@ enum MdFeatureMask : std::uint8_t {
             pos += 16;
         }
     }
+    if (pos + 8 <= n) {
+        const uint8x8_t eq = vceq_u8(vld1_u8(reinterpret_cast<const std::uint8_t*>(data + pos)),
+                                     vdup_n_u8(static_cast<std::uint8_t>(target)));
+        const std::uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(eq), 0);
+        if (mask != 0) return pos + (static_cast<std::size_t>(std::countr_zero(mask)) >> 3);
+        pos += 8;
+    }
 #elif defined(__SSSE3__) || defined(__SSE2__)
     if (n - pos >= 16) {
         const __m128i vt = _mm_set1_epi8(target);
@@ -184,6 +192,49 @@ enum MdFeatureMask : std::uint8_t {
     return std::string_view::npos;
 }
 
+[[nodiscard]] inline std::size_t find_any2_simd(
+    const char* data, std::size_t pos, std::size_t n, char c0, char c1) noexcept {
+#if defined(__aarch64__) || defined(__ARM_NEON)
+    if (pos + 16 <= n) {
+        const uint8x16_t v0 = vdupq_n_u8(static_cast<std::uint8_t>(c0));
+        const uint8x16_t v1 = vdupq_n_u8(static_cast<std::uint8_t>(c1));
+        while (pos + 16 <= n) {
+            const uint8x16_t v = vld1q_u8(reinterpret_cast<const std::uint8_t*>(data + pos));
+            const uint8x16_t eq = vorrq_u8(vceqq_u8(v, v0), vceqq_u8(v, v1));
+            const std::uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)), 0);
+            if (mask != 0) return pos + (static_cast<std::size_t>(std::countr_zero(mask)) >> 2);
+            pos += 16;
+        }
+    }
+    if (pos + 8 <= n) {
+        const uint8x8_t v = vld1_u8(reinterpret_cast<const std::uint8_t*>(data + pos));
+        const uint8x8_t eq = vorr_u8(vceq_u8(v, vdup_n_u8(static_cast<std::uint8_t>(c0))),
+                                     vceq_u8(v, vdup_n_u8(static_cast<std::uint8_t>(c1))));
+        const std::uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(eq), 0);
+        if (mask != 0) return pos + (static_cast<std::size_t>(std::countr_zero(mask)) >> 3);
+        pos += 8;
+    }
+#elif defined(__SSE2__) || defined(__x86_64__) || defined(_M_X64)
+    if (pos + 16 <= n) {
+        const __m128i v0 = _mm_set1_epi8(c0);
+        const __m128i v1 = _mm_set1_epi8(c1);
+        while (pos + 16 <= n) {
+            const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data + pos));
+            const __m128i eq = _mm_or_si128(_mm_cmpeq_epi8(v, v0), _mm_cmpeq_epi8(v, v1));
+            const unsigned mask = static_cast<unsigned>(_mm_movemask_epi8(eq));
+            if (mask != 0) return pos + static_cast<std::size_t>(std::countr_zero(mask));
+            pos += 16;
+        }
+    }
+#endif
+    while (pos < n) {
+        const char ch = data[pos];
+        if (ch == c0 || ch == c1) return pos;
+        ++pos;
+    }
+    return std::string_view::npos;
+}
+
 [[nodiscard]] inline std::size_t find_any4_simd(
     const char* data, std::size_t pos, std::size_t n, char c0, char c1, char c2, char c3) noexcept {
 #if defined(__aarch64__) || defined(__ARM_NEON)
@@ -200,6 +251,17 @@ enum MdFeatureMask : std::uint8_t {
             if (mask != 0) return pos + (static_cast<std::size_t>(std::countr_zero(mask)) >> 2);
             pos += 16;
         }
+    }
+    if (pos + 8 <= n) {
+        const uint8x8_t v = vld1_u8(reinterpret_cast<const std::uint8_t*>(data + pos));
+        const uint8x8_t eq = vorr_u8(
+            vorr_u8(vceq_u8(v, vdup_n_u8(static_cast<std::uint8_t>(c0))),
+                    vceq_u8(v, vdup_n_u8(static_cast<std::uint8_t>(c1)))),
+            vorr_u8(vceq_u8(v, vdup_n_u8(static_cast<std::uint8_t>(c2))),
+                    vceq_u8(v, vdup_n_u8(static_cast<std::uint8_t>(c3)))));
+        const std::uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(eq), 0);
+        if (mask != 0) return pos + (static_cast<std::size_t>(std::countr_zero(mask)) >> 3);
+        pos += 8;
     }
 #elif defined(__SSE2__) || defined(__x86_64__) || defined(_M_X64)
     if (pos + 16 <= n) {
@@ -262,7 +324,8 @@ template <const InlineByteClass& syntax>
     if (pos == line.size() || syntax.flags[static_cast<unsigned char>(line[pos])]) return pos;
 
 #if defined(__aarch64__)
-    if (line.size() - pos >= 16) {
+    const std::size_t rem = line.size() - pos;
+    if (rem >= 8) {
         const auto low_masks = vld1q_u8(syntax.low_masks.data());
         const auto high_masks = vld1q_u8(InlineHighMasks.data());
         const auto nibble = vdupq_n_u8(15);
@@ -273,6 +336,15 @@ template <const InlineByteClass& syntax>
             const auto hit = vtstq_u8(lo, hi);
             const auto mask64 = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(hit), 4)), 0);
             if (mask64 != 0) return pos + (static_cast<std::size_t>(std::countr_zero(mask64)) >> 2);
+        }
+        if (line.size() - pos >= 8) {
+            const auto bytes8 = vld1_u8(reinterpret_cast<const std::uint8_t*>(line.data() + pos));
+            const auto lo8 = vqtbl1_u8(low_masks, vand_u8(bytes8, vdup_n_u8(15)));
+            const auto hi8 = vqtbl1_u8(high_masks, vshr_n_u8(bytes8, 4));
+            const auto hit8 = vtst_u8(lo8, hi8);
+            const auto mask64 = vget_lane_u64(vreinterpret_u64_u8(hit8), 0);
+            if (mask64 != 0) return pos + (static_cast<std::size_t>(std::countr_zero(mask64)) >> 3);
+            pos += 8;
         }
     }
 #elif defined(__SSSE3__)
@@ -293,6 +365,135 @@ template <const InlineByteClass& syntax>
 
     while (pos < line.size() && !syntax.flags[static_cast<unsigned char>(line[pos])]) ++pos;
     return pos;
+}
+
+// Single-pass fused SIMD copy-scan: speculatively stores plain bytes to dst while classifying in 1 pass.
+// Caller guarantees dst has at least (n - pos) bytes of writable space.
+template <const InlineByteClass& syntax>
+[[gnu::always_inline]] [[nodiscard]] inline std::size_t copy_plain_simd(
+    const char* __restrict__ src, std::size_t pos, std::size_t n, char*& dst) noexcept {
+    if (pos >= n || syntax.flags[static_cast<unsigned char>(src[pos])]) return pos;
+    char* __restrict__ d = dst;
+#if defined(__aarch64__)
+    if (n - pos >= 8) {
+        const uint8x16_t low_masks = vld1q_u8(syntax.low_masks.data());
+        const uint8x16_t high_masks = vld1q_u8(InlineHighMasks.data());
+        const uint8x16_t nibble = vdupq_n_u8(15);
+        for (; pos + 16 <= n; pos += 16, d += 16) {
+            const uint8x16_t bytes = vld1q_u8(reinterpret_cast<const std::uint8_t*>(src + pos));
+            vst1q_u8(reinterpret_cast<std::uint8_t*>(d), bytes);
+            const uint8x16_t lo = vqtbl1q_u8(low_masks, vandq_u8(bytes, nibble));
+            const uint8x16_t hi = vqtbl1q_u8(high_masks, vshrq_n_u8(bytes, 4));
+            const uint8x16_t hit = vtstq_u8(lo, hi);
+            const std::uint64_t mask64 = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(hit), 4)), 0);
+            if (mask64 != 0) {
+                const std::size_t adv = static_cast<std::size_t>(std::countr_zero(mask64)) >> 2;
+                dst = d + adv;
+                return pos + adv;
+            }
+        }
+        if (pos + 8 <= n) {
+            const uint8x8_t bytes8 = vld1_u8(reinterpret_cast<const std::uint8_t*>(src + pos));
+            vst1_u8(reinterpret_cast<std::uint8_t*>(d), bytes8);
+            const uint8x8_t lo8 = vqtbl1_u8(low_masks, vand_u8(bytes8, vdup_n_u8(15)));
+            const uint8x8_t hi8 = vqtbl1_u8(high_masks, vshr_n_u8(bytes8, 4));
+            const uint8x8_t hit8 = vtst_u8(lo8, hi8);
+            const std::uint64_t mask64 = vget_lane_u64(vreinterpret_u64_u8(hit8), 0);
+            if (mask64 != 0) {
+                const std::size_t adv = static_cast<std::size_t>(std::countr_zero(mask64)) >> 3;
+                dst = d + adv;
+                return pos + adv;
+            }
+            pos += 8;
+            d += 8;
+        }
+    }
+#elif defined(__SSSE3__)
+    if (n - pos >= 16) {
+        const __m128i low_masks = _mm_loadu_si128(reinterpret_cast<const __m128i*>(syntax.low_masks.data()));
+        const __m128i high_masks = _mm_loadu_si128(reinterpret_cast<const __m128i*>(InlineHighMasks.data()));
+        const __m128i nibble = _mm_set1_epi8(15);
+        for (; pos + 16 <= n; pos += 16, d += 16) {
+            const __m128i bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + pos));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(d), bytes);
+            const __m128i lo = _mm_shuffle_epi8(low_masks, _mm_and_si128(bytes, nibble));
+            const __m128i hi = _mm_shuffle_epi8(high_masks, _mm_and_si128(_mm_srli_epi16(bytes, 4), nibble));
+            const __m128i equal = _mm_cmpeq_epi8(_mm_and_si128(lo, hi), _mm_setzero_si128());
+            const unsigned matches = static_cast<unsigned>(_mm_movemask_epi8(equal)) ^ 0xffffu;
+            if (matches != 0) {
+                const std::size_t adv = static_cast<std::size_t>(std::countr_zero(matches));
+                dst = d + adv;
+                return pos + adv;
+            }
+        }
+    }
+#endif
+    while (pos < n) {
+        const char c = src[pos];
+        if (syntax.flags[static_cast<unsigned char>(c)]) { dst = d; return pos; }
+        *d++ = c;
+        ++pos;
+    }
+    dst = d;
+    return pos;
+}
+
+// Single-pass fused copy-until-byte (copies [pos, stop) into dst and returns stop, or n if not found).
+// Caller guarantees dst has at least (n - pos) bytes of writable space.
+[[gnu::always_inline]] [[nodiscard]] inline std::size_t copy_until_byte_simd(
+    const char* __restrict__ src, std::size_t pos, std::size_t n, char target, char*& dst) noexcept {
+    char* __restrict__ d = dst;
+#if defined(__aarch64__)
+    if (pos + 16 <= n) {
+        const uint8x16_t vt = vdupq_n_u8(static_cast<std::uint8_t>(target));
+        for (; pos + 16 <= n; pos += 16, d += 16) {
+            const uint8x16_t v = vld1q_u8(reinterpret_cast<const std::uint8_t*>(src + pos));
+            vst1q_u8(reinterpret_cast<std::uint8_t*>(d), v);
+            const uint8x16_t eq = vceqq_u8(v, vt);
+            const std::uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)), 0);
+            if (mask != 0) {
+                const std::size_t adv = static_cast<std::size_t>(std::countr_zero(mask)) >> 2;
+                dst = d + adv;
+                return pos + adv;
+            }
+        }
+    }
+    if (pos + 8 <= n) {
+        const uint8x8_t v = vld1_u8(reinterpret_cast<const std::uint8_t*>(src + pos));
+        vst1_u8(reinterpret_cast<std::uint8_t*>(d), v);
+        const uint8x8_t eq = vceq_u8(v, vdup_n_u8(static_cast<std::uint8_t>(target)));
+        const std::uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(eq), 0);
+        if (mask != 0) {
+            const std::size_t adv = static_cast<std::size_t>(std::countr_zero(mask)) >> 3;
+            dst = d + adv;
+            return pos + adv;
+        }
+        pos += 8;
+        d += 8;
+    }
+#elif defined(__SSE2__) || defined(__x86_64__) || defined(_M_X64)
+    if (pos + 16 <= n) {
+        const __m128i vt = _mm_set1_epi8(target);
+        for (; pos + 16 <= n; pos += 16, d += 16) {
+            const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + pos));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(d), v);
+            const unsigned mask = static_cast<unsigned>(_mm_movemask_epi8(_mm_cmpeq_epi8(v, vt)));
+            if (mask != 0) {
+                const std::size_t adv = static_cast<std::size_t>(std::countr_zero(mask));
+                dst = d + adv;
+                return pos + adv;
+            }
+        }
+    }
+#endif
+    while (pos < n) {
+        const char c = src[pos];
+        if (c == target) { dst = d; return pos; }
+        *d++ = c;
+        ++pos;
+    }
+    dst = d;
+    return n;
 }
 
 // Direct-to-std::string raw-pointer writer (zero 4 KiB stack buffer, zero double copy, zero dyld memcpy stubs on tags/slices).
@@ -354,6 +555,13 @@ public:
         return p_;
     }
 
+    [[gnu::always_inline]] inline void ensure(std::size_t n) {
+        if (static_cast<std::size_t>(end_ - p_) < n) [[unlikely]] grow(n);
+    }
+
+    [[nodiscard]] [[gnu::always_inline]] inline char* raw_ptr() const noexcept { return p_; }
+    [[nodiscard]] [[gnu::always_inline]] inline char* raw_end() const noexcept { return end_; }
+
     [[gnu::always_inline]] inline void commit(char* new_p) noexcept { p_ = new_p; }
 
     inline void pop_trailing_space(std::size_t min_size) noexcept {
@@ -402,6 +610,17 @@ private:
     char* end_ = nullptr;
 };
 
+[[gnu::always_inline]] inline void append_html_escaped_raw(char*& dst, char c) noexcept {
+    switch (c) {
+        case '&':  std::memcpy(dst, "&amp;",  5); dst += 5; break;
+        case '<':  std::memcpy(dst, "&lt;",   4); dst += 4; break;
+        case '>':  std::memcpy(dst, "&gt;",   4); dst += 4; break;
+        case '"':  std::memcpy(dst, "&quot;", 6); dst += 6; break;
+        case '\'': std::memcpy(dst, "&#39;",  5); dst += 5; break;
+        default:   *dst++ = c; break;
+    }
+}
+
 [[gnu::always_inline]] inline void append_html_escaped_char(MdOut& out, char c) {
     switch (c) {
         case '&':  out.append("&amp;"); break;
@@ -415,21 +634,23 @@ private:
 
 [[gnu::noinline]] void append_html_escaped_slow(MdOut& out, std::string_view s, std::size_t pos) {
     const std::size_t n = s.size();
-    append_html_escaped_char(out, s[pos++]);
+    const char* const src = s.data();
+    append_html_escaped_char(out, src[pos++]);
     while (pos < n) {
-        const std::size_t end = plain_inline_end<HtmlEscapeSyntax>(s, pos);
-        if (end != pos) {
-            out.append(s.data() + pos, end - pos);
-            pos = end;
-            if (pos == n) break;
-        }
-        append_html_escaped_char(out, s[pos++]);
+        char* p = out.reserve_contiguous((n - pos) + 8);
+        const std::size_t end = copy_plain_simd<HtmlEscapeSyntax>(src, pos, n, p);
+        out.commit(p);
+        pos = end;
+        if (pos == n) break;
+        append_html_escaped_char(out, src[pos++]);
     }
 }
 
 [[gnu::always_inline]] inline void append_html_escaped(MdOut& out, std::string_view s) {
-    const std::size_t end = plain_inline_end<HtmlEscapeSyntax>(s, 0);
-    if (end != 0) out.append(s.data(), end);
+    if (s.empty()) return;
+    char* p = out.reserve_contiguous(s.size() + 8);
+    const std::size_t end = copy_plain_simd<HtmlEscapeSyntax>(s.data(), 0, s.size(), p);
+    out.commit(p);
     if (end == s.size()) [[likely]] return;
     append_html_escaped_slow(out, s, end);
 }
@@ -459,25 +680,50 @@ private:
     while (!url.empty() && (url.front() == ' ' || url.front() == '\t')) url.remove_prefix(1);
     while (!url.empty() && (url.back() == ' ' || url.back() == '\t')) url.remove_suffix(1);
     if (url.empty()) return false;
-    for (unsigned char c : url) {
-        if (c < 0x20u || c == 0x7Fu) return false;
+    const char* const p = url.data();
+    const std::size_t n = url.size();
+    std::size_t i = 0;
+#if defined(__aarch64__)
+    if (n >= 16) {
+        const uint8x16_t v7f = vdupq_n_u8(0x7Fu);
+        for (; i + 16 <= n; i += 16) {
+            const uint8x16_t v = vld1q_u8(reinterpret_cast<const std::uint8_t*>(p + i));
+            if (vminvq_u8(v) < 0x20u || vmaxvq_u8(vceqq_u8(v, v7f)) != 0) [[unlikely]] return false;
+        }
+    }
+    if (i + 8 <= n) {
+        const uint8x8_t v = vld1_u8(reinterpret_cast<const std::uint8_t*>(p + i));
+        if (vminv_u8(v) < 0x20u || vmaxv_u8(vceq_u8(v, vdup_n_u8(0x7Fu))) != 0) [[unlikely]] return false;
+        i += 8;
+    }
+#endif
+    for (; i < n; ++i) {
+        const unsigned char c = static_cast<unsigned char>(p[i]);
+        if (c < 0x20u || c == 0x7Fu) [[unlikely]] return false;
     }
     if (url.front() == '/' && (url.size() == 1 || url[1] != '/')) return true;
     if (url.front() == '#') return true;
     return is_safe_url_scheme_slow(url, allow_private_attachment);
 }
 
-// Zero-node flat slug frequency table (inline linear scan for <= 16 slugs, open-addressed for large docs)
+// Zero-node flat slug frequency table (POD inline linear scan for <= 8 short slugs, open-addressed for large docs)
 class FlatSlugTable {
 public:
     [[gnu::always_inline]] inline int next_count(std::string_view base) {
         const std::uint64_t h = hash_sv(base);
         if (ht_.empty()) [[likely]] {
             for (std::size_t i = 0; i < small_n_; ++i) {
-                if (small_[i].hash == h && small_[i].key == base) return small_[i].count++;
+                const auto& s = small_[i];
+                if (s.hash == h && s.len == base.size() && std::memcmp(s.buf, base.data(), s.len) == 0) {
+                    return small_[i].count++;
+                }
             }
-            if (small_n_ < small_.size()) [[likely]] {
-                small_[small_n_++] = Entry{h, std::string(base), 1};
+            if (small_n_ < small_.size() && base.size() <= sizeof(SmallEntry::buf)) [[likely]] {
+                auto& dst = small_[small_n_++];
+                dst.hash = h;
+                dst.len = static_cast<std::uint8_t>(base.size());
+                dst.count = 1;
+                std::memcpy(dst.buf, base.data(), base.size());
                 return 0;
             }
         }
@@ -485,11 +731,24 @@ public:
     }
 
 private:
+    struct SmallEntry {
+        std::uint64_t hash;
+        int count;
+        std::uint8_t len;
+        char buf[48];
+    };
+    struct Entry {
+        std::uint64_t hash = 0;
+        std::string key;
+        int count = 0;
+    };
+
     [[gnu::noinline]] int next_count_slow(std::string_view base, std::uint64_t h) {
         if (ht_.empty()) {
-            // Promote to open-addressed table
             entries_.reserve(64);
-            for (std::size_t i = 0; i < small_n_; ++i) entries_.push_back(std::move(small_[i]));
+            for (std::size_t i = 0; i < small_n_; ++i) {
+                entries_.push_back(Entry{small_[i].hash, std::string(small_[i].buf, small_[i].len), small_[i].count});
+            }
             small_n_ = 0;
             rehash(64);
         }
@@ -505,11 +764,6 @@ private:
         ht_[slot] = static_cast<std::uint32_t>(entries_.size());
         return 0;
     }
-    struct Entry {
-        std::uint64_t hash = 0;
-        std::string key;
-        int count = 0;
-    };
 
     [[gnu::always_inline]] static inline std::uint64_t hash_sv(std::string_view s) noexcept {
         std::uint64_t h = 14695981039346656037ULL ^ s.size();
@@ -539,7 +793,7 @@ private:
         }
     }
 
-    std::array<Entry, 8> small_{};
+    std::array<SmallEntry, 8> small_;
     std::size_t small_n_ = 0;
     std::vector<Entry> entries_;
     std::vector<std::uint32_t> ht_;
@@ -1008,22 +1262,12 @@ struct LinkLabelScanCache {
 [[gnu::always_inline]] inline void render_inlines(
     MdOut& out, std::string_view line, const HtmlRenderOptions& opts,
     bool* saw_math = nullptr, int depth = 0) {
-    const std::size_t first = plain_inline_end<HtmlInlineSyntax>(line, 0);
-    if (first == line.size()) [[likely]] {
-        if (first != 0) out.append(line.data(), first);
-        return;
-    }
+    if (line.empty()) return;
+    char* p = out.reserve_contiguous(line.size() + 16);
+    const std::size_t first = copy_plain_simd<HtmlInlineSyntax>(line.data(), 0, line.size(), p);
+    out.commit(p);
+    if (first == line.size()) [[likely]] return;
     render_inlines_complex(out, line, first, opts, saw_math, depth);
-}
-
-[[gnu::always_inline]] inline void render_sub_inline(
-    MdOut& out, std::string_view sub, const HtmlRenderOptions& opts, bool* saw_math, int depth) {
-    const std::size_t pe = plain_inline_end<HtmlInlineSyntax>(sub, 0);
-    if (pe == sub.size()) [[likely]] {
-        if (pe != 0) out.append(sub.data(), pe);
-        return;
-    }
-    render_inlines_complex(out, sub, pe, opts, saw_math, depth + 1);
 }
 
 [[gnu::noinline]] void render_inlines_complex(
@@ -1031,24 +1275,132 @@ struct LinkLabelScanCache {
     const HtmlRenderOptions& opts, bool* saw_math, int depth) {
     constexpr int kMaxInlineDepth = 32;
     if (depth >= kMaxInlineDepth) [[unlikely]] {
-        if (first != 0) out.append(line.data(), first);
         append_html_escaped_slow(out, line, first);
         return;
     }
-    if (first != 0) out.append(line.data(), first);
-    std::size_t i = first;
     const std::size_t n = line.size();
-    // Avoid O(N^2) rescans on unmatched delimiters in adversarial lines
+    const char* __restrict__ const src = line.data();
+    const std::size_t rem_init = n - first;
+    // Reserve generous contiguous space once per line so hot loop stays in register-resident p/end!
+    out.ensure(std::min<std::size_t>(rem_init * 4 + 256, 8192));
+    char* p = out.raw_ptr();
+    char* end = out.raw_end();
+
+    auto ensure_cap = [&](std::size_t need) {
+        if (static_cast<std::size_t>(end - p) < need) [[unlikely]] {
+            out.commit(p);
+            out.ensure(need);
+            p = out.raw_ptr();
+            end = out.raw_end();
+        }
+    };
+    auto emit_lit = [&]<std::size_t N>(const char (&lit)[N]) {
+        constexpr std::size_t len = N - 1;
+        ensure_cap(len);
+        std::memcpy(p, lit, len);
+        p += len;
+    };
+    auto emit_esc = [&](std::string_view sv) {
+        if (sv.empty()) return;
+        ensure_cap(sv.size() + 16);
+        const std::size_t pe = copy_plain_simd<HtmlEscapeSyntax>(sv.data(), 0, sv.size(), p);
+        if (pe == sv.size()) [[likely]] return;
+        out.commit(p);
+        append_html_escaped_slow(out, sv, pe);
+        p = out.raw_ptr();
+        end = out.raw_end();
+    };
+    auto emit_sub = [&](std::string_view sub) {
+        if (sub.empty()) return;
+        ensure_cap(sub.size() + 16);
+        const std::size_t pe = copy_plain_simd<HtmlInlineSyntax>(sub.data(), 0, sub.size(), p);
+        if (pe == sub.size()) [[likely]] return;
+        out.commit(p);
+        render_inlines_complex(out, sub, pe, opts, saw_math, depth + 1);
+        p = out.raw_ptr();
+        end = out.raw_end();
+    };
+
+#if defined(__aarch64__)
+    const uint8x16_t h_low_masks = vld1q_u8(HtmlInlineSyntax.low_masks.data());
+    const uint8x16_t h_high_masks = vld1q_u8(InlineHighMasks.data());
+    const uint8x16_t h_nibble = vdupq_n_u8(15);
+    const uint8x8_t h_nibble8 = vdup_n_u8(15);
+#elif defined(__SSSE3__)
+    const __m128i h_low_masks = _mm_loadu_si128(reinterpret_cast<const __m128i*>(HtmlInlineSyntax.low_masks.data()));
+    const __m128i h_high_masks = _mm_loadu_si128(reinterpret_cast<const __m128i*>(InlineHighMasks.data()));
+    const __m128i h_nibble = _mm_set1_epi8(15);
+#endif
+
+    // Hoisted fused plain-span copy-scan using line-resident SIMD table registers
+    auto copy_plain_html = [&](std::size_t pos) -> std::size_t {
+        if (pos >= n || HtmlInlineSyntax.flags[static_cast<unsigned char>(src[pos])]) return pos;
+        ensure_cap((n - pos) + 16);
+#if defined(__aarch64__)
+        for (; pos + 16 <= n; pos += 16, p += 16) {
+            const uint8x16_t bytes = vld1q_u8(reinterpret_cast<const std::uint8_t*>(src + pos));
+            vst1q_u8(reinterpret_cast<std::uint8_t*>(p), bytes);
+            const uint8x16_t lo = vqtbl1q_u8(h_low_masks, vandq_u8(bytes, h_nibble));
+            const uint8x16_t hi = vqtbl1q_u8(h_high_masks, vshrq_n_u8(bytes, 4));
+            const uint8x16_t hit = vtstq_u8(lo, hi);
+            const std::uint64_t mask64 = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(hit), 4)), 0);
+            if (mask64 != 0) {
+                const std::size_t adv = static_cast<std::size_t>(std::countr_zero(mask64)) >> 2;
+                p += adv;
+                return pos + adv;
+            }
+        }
+        if (pos + 8 <= n) {
+            const uint8x8_t bytes8 = vld1_u8(reinterpret_cast<const std::uint8_t*>(src + pos));
+            vst1_u8(reinterpret_cast<std::uint8_t*>(p), bytes8);
+            const uint8x8_t lo8 = vqtbl1_u8(h_low_masks, vand_u8(bytes8, h_nibble8));
+            const uint8x8_t hi8 = vqtbl1_u8(h_high_masks, vshr_n_u8(bytes8, 4));
+            const uint8x8_t hit8 = vtst_u8(lo8, hi8);
+            const std::uint64_t mask64 = vget_lane_u64(vreinterpret_u64_u8(hit8), 0);
+            if (mask64 != 0) {
+                const std::size_t adv = static_cast<std::size_t>(std::countr_zero(mask64)) >> 3;
+                p += adv;
+                return pos + adv;
+            }
+            pos += 8;
+            p += 8;
+        }
+#elif defined(__SSSE3__)
+        for (; pos + 16 <= n; pos += 16, p += 16) {
+            const __m128i bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + pos));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(p), bytes);
+            const __m128i lo = _mm_shuffle_epi8(h_low_masks, _mm_and_si128(bytes, h_nibble));
+            const __m128i hi = _mm_shuffle_epi8(h_high_masks, _mm_and_si128(_mm_srli_epi16(bytes, 4), h_nibble));
+            const __m128i equal = _mm_cmpeq_epi8(_mm_and_si128(lo, hi), _mm_setzero_si128());
+            const unsigned matches = static_cast<unsigned>(_mm_movemask_epi8(equal)) ^ 0xffffu;
+            if (matches != 0) {
+                const std::size_t adv = static_cast<std::size_t>(std::countr_zero(matches));
+                p += adv;
+                return pos + adv;
+            }
+        }
+#endif
+        while (pos < n) {
+            const char c = src[pos];
+            if (HtmlInlineSyntax.flags[static_cast<unsigned char>(c)]) return pos;
+            *p++ = c;
+            ++pos;
+        }
+        return pos;
+    };
+
+    // Lazy-initialized O(N^2) guards (skip zeroing link/math caches on lines without them)
     std::uint16_t no_close_mask = 0;
-    std::uint64_t no_close_ticks_mask = 0;
-    std::size_t no_close_long_tick_min = std::string_view::npos;
-    std::size_t dol1_fail_until = 0;
-    std::size_t dol2_fail_until = 0;
-    std::size_t next_latex_paren = 0;
-    std::size_t next_latex_bracket = 0;
-    LinkLabelScanCache link_cache{};
-    std::size_t cached_next_rp = 0;
-    bool cached_rp_valid = false;
+    std::uint8_t init_flags = 0; // bit 0: ticks, bit 1: dollar, bit 2: latex, bit 3: link
+    std::uint64_t no_close_ticks_mask;
+    std::size_t no_close_long_tick_min;
+    std::size_t dol1_fail_until;
+    std::size_t dol2_fail_until;
+    std::size_t next_latex_paren;
+    std::size_t next_latex_bracket;
+    LinkLabelScanCache link_cache;
+    std::size_t cached_next_rp;
+    bool cached_rp_valid;
     constexpr std::uint16_t kNoRBrack = 1u << 3;
     constexpr std::uint16_t kNoRParen = 1u << 4;
     constexpr std::uint16_t kNoStar2  = 1u << 5;
@@ -1057,26 +1409,28 @@ struct LinkLabelScanCache {
     constexpr std::uint16_t kNoStar1  = 1u << 8;
     constexpr std::uint16_t kNoUnder1 = 1u << 9;
 
+    std::size_t i = first;
     while (i < n) {
         if (i != first) {
-            const auto plain_end = plain_inline_end<HtmlInlineSyntax>(line, i);
-            if (plain_end != i) {
-                out.append(line.data() + i, plain_end - i);
-                i = plain_end;
-                if (i == n) break;
-            }
+            i = copy_plain_html(i);
+            if (i == n) break;
         }
-        const char ch = line[i];
+        const char ch = src[i];
         switch (ch) {
-            case '&':  out.append("&amp;"); ++i; continue;
-            case '<':  out.append("&lt;"); ++i; continue;
-            case '>':  out.append("&gt;"); ++i; continue;
-            case '"':  out.append("&quot;"); ++i; continue;
-            case '\'': out.append("&#39;"); ++i; continue;
+            case '&':  emit_lit("&amp;");  ++i; continue;
+            case '<':  emit_lit("&lt;");   ++i; continue;
+            case '>':  emit_lit("&gt;");   ++i; continue;
+            case '"':  emit_lit("&quot;"); ++i; continue;
+            case '\'': emit_lit("&#39;");  ++i; continue;
             case '\\':
                 if (i + 1 < n) {
-                    const char next_ch = line[i + 1];
+                    const char next_ch = src[i + 1];
                     if (next_ch == '(' || next_ch == '[') {
+                        if ((init_flags & 4u) == 0u) {
+                            next_latex_paren = 0;
+                            next_latex_bracket = 0;
+                            init_flags |= 4u;
+                        }
                         std::size_t& cursor = (next_ch == '(') ? next_latex_paren : next_latex_bracket;
                         if (cursor < i + 2) {
                             const std::string_view needle = (next_ch == '(') ? std::string_view{"\\)"} : std::string_view{"\\]"};
@@ -1084,57 +1438,70 @@ struct LinkLabelScanCache {
                         }
                         if (cursor != std::string_view::npos && cursor > i + 2) {
                             if (saw_math) *saw_math = true;
-                            if (next_ch == '[') out.append("<span class=\"fsus-math-display\">");
-                            else out.append("<span class=\"fsus-math-inline\">");
-                            append_html_escaped(out, line.substr(i + 2, cursor - (i + 2)));
-                            out.append("</span>");
+                            if (next_ch == '[') emit_lit("<span class=\"fsus-math-display\">");
+                            else emit_lit("<span class=\"fsus-math-inline\">");
+                            emit_esc(line.substr(i + 2, cursor - (i + 2)));
+                            emit_lit("</span>");
                             i = cursor + 2;
                             continue;
                         }
                     }
-                    append_html_escaped_char(out, next_ch);
+                    ensure_cap(6);
+                    append_html_escaped_raw(p, next_ch);
                     i += 2;
                     continue;
                 }
                 break;
             case '`': {
+                if ((init_flags & 1u) == 0u) {
+                    no_close_ticks_mask = 0;
+                    no_close_long_tick_min = std::string_view::npos;
+                    init_flags |= 1u;
+                }
                 std::size_t ticks = 1;
-                while (i + ticks < n && line[i + ticks] == '`') ++ticks;
+                while (i + ticks < n && src[i + ticks] == '`') ++ticks;
                 const bool known_unclosed = (ticks < 64)
                     ? ((no_close_ticks_mask & (1ULL << ticks)) != 0)
                     : (ticks >= no_close_long_tick_min);
                 if (!known_unclosed) {
-                    auto close = (ticks == 1)
-                        ? find_byte_simd(line.data(), i + 1, n, '`')
+                    const auto close = (ticks == 1)
+                        ? find_byte_simd(src, i + 1, n, '`')
                         : line.find(line.substr(i, ticks), i + ticks);
                     if (close != std::string_view::npos) {
-                        out.append("<code>");
-                        append_html_escaped(out, line.substr(i + ticks, close - (i + ticks)));
-                        out.append("</code>");
+                        emit_lit("<code>");
+                        emit_esc(line.substr(i + ticks, close - (i + ticks)));
+                        emit_lit("</code>");
                         i = close + ticks;
                         continue;
                     }
                     if (ticks < 64) no_close_ticks_mask |= (1ULL << ticks);
                     else if (ticks < no_close_long_tick_min) no_close_long_tick_min = ticks;
                 }
-                out.append(line.data() + i, ticks);
+                ensure_cap(ticks);
+                copy_small_inline(p, src + i, ticks);
+                p += ticks;
                 i += ticks;
                 continue;
             }
             case '$': {
+                if ((init_flags & 2u) == 0u) {
+                    dol1_fail_until = 0;
+                    dol2_fail_until = 0;
+                    init_flags |= 2u;
+                }
                 std::size_t dlen = 0;
                 std::size_t close = 0;
                 if (find_inline_dollar_math_md(line, i, dlen, close, dol1_fail_until, dol2_fail_until)) {
                     if (saw_math) *saw_math = true;
-                    if (dlen == 2) out.append("<span class=\"fsus-math-display\">");
-                    else out.append("<span class=\"fsus-math-inline\">");
-                    append_html_escaped(out, line.substr(i + dlen, close - (i + dlen)));
-                    out.append("</span>");
+                    if (dlen == 2) emit_lit("<span class=\"fsus-math-display\">");
+                    else emit_lit("<span class=\"fsus-math-inline\">");
+                    emit_esc(line.substr(i + dlen, close - (i + dlen)));
+                    emit_lit("</span>");
                     i = close + dlen;
                     continue;
                 }
-                if (i + 1 < n && line[i + 1] == '$') {
-                    out.append("$$");
+                if (i + 1 < n && src[i + 1] == '$') {
+                    emit_lit("$$");
                     i += 2;
                     continue;
                 }
@@ -1143,24 +1510,30 @@ struct LinkLabelScanCache {
             case '!':
             case '[': {
                 const bool is_img = (ch == '!');
-                if ((!is_img || (i + 1 < n && line[i + 1] == '[')) &&
+                if ((!is_img || (i + 1 < n && src[i + 1] == '[')) &&
                     (no_close_mask & (kNoRBrack | kNoRParen)) == 0) {
+                    if ((init_flags & 8u) == 0u) {
+                        link_cache = LinkLabelScanCache{};
+                        cached_next_rp = 0;
+                        cached_rp_valid = false;
+                        init_flags |= 8u;
+                    }
                     const std::size_t lb = is_img ? (i + 1) : i;
                     const std::size_t rb = is_img
                         ? (link_cache.rb_valid && link_cache.next_rb > lb
                             ? link_cache.next_rb
-                            : (link_cache.next_rb = find_byte_simd(line.data(), lb + 1, n, ']'),
+                            : (link_cache.next_rb = find_byte_simd(src, lb + 1, n, ']'),
                                link_cache.rb_valid = (link_cache.next_rb != std::string_view::npos),
                                link_cache.next_rb))
                         : find_link_label_end_md(line, lb, link_cache);
                     if (rb == std::string_view::npos) {
                         no_close_mask |= kNoRBrack;
-                    } else if (rb + 1 < n && line[rb + 1] == '(') {
+                    } else if (rb + 1 < n && src[rb + 1] == '(') {
                         std::size_t rp;
                         if (cached_rp_valid && cached_next_rp >= rb + 2) {
                             rp = cached_next_rp;
                         } else {
-                            rp = find_byte_simd(line.data(), rb + 2, n, ')');
+                            rp = find_byte_simd(src, rb + 2, n, ')');
                             cached_next_rp = rp;
                             cached_rp_valid = (rp != std::string_view::npos);
                         }
@@ -1171,20 +1544,20 @@ struct LinkLabelScanCache {
                             std::string_view url = line.substr(rb + 2, rp - (rb + 2));
                             if (is_safe_url(url, opts.allow_private_attachment_urls)) {
                                 if (is_img) {
-                                    out.append("<img src=\"");
-                                    append_html_escaped(out, url);
-                                    out.append("\" alt=\"");
-                                    append_html_escaped(out, label);
-                                    out.append("\" loading=\"lazy\" />");
+                                    emit_lit("<img src=\"");
+                                    emit_esc(url);
+                                    emit_lit("\" alt=\"");
+                                    emit_esc(label);
+                                    emit_lit("\" loading=\"lazy\" />");
                                 } else {
-                                    out.append("<a href=\"");
-                                    append_html_escaped(out, url);
-                                    out.append("\" rel=\"noopener noreferrer\">");
-                                    render_sub_inline(out, label, opts, saw_math, depth);
-                                    out.append("</a>");
+                                    emit_lit("<a href=\"");
+                                    emit_esc(url);
+                                    emit_lit("\" rel=\"noopener noreferrer\">");
+                                    emit_sub(label);
+                                    emit_lit("</a>");
                                 }
                             } else {
-                                append_html_escaped(out, label);
+                                emit_esc(label);
                             }
                             i = rp + 1;
                             continue;
@@ -1195,28 +1568,28 @@ struct LinkLabelScanCache {
             }
             case '*':
             case '_': {
-                if (i + 1 < n && line[i + 1] == ch && i + 2 < n && !is_md_ws(line[i + 2])) {
+                if (i + 1 < n && src[i + 1] == ch && i + 2 < n && !is_md_ws(src[i + 2])) {
                     const std::uint16_t bit = (ch == '*') ? kNoStar2 : kNoUnder2;
                     if ((no_close_mask & bit) == 0) {
                         const auto close = find_delim_skipping_code_and_math(line, i + 2, ch, 2);
                         if (close != std::string_view::npos && close > i + 2) {
-                            out.append("<strong>");
-                            render_sub_inline(out, line.substr(i + 2, close - (i + 2)), opts, saw_math, depth);
-                            out.append("</strong>");
+                            emit_lit("<strong>");
+                            emit_sub(line.substr(i + 2, close - (i + 2)));
+                            emit_lit("</strong>");
                             i = close + 2;
                             continue;
                         }
                         if (close == std::string_view::npos) no_close_mask |= bit;
                     }
                 }
-                if (i + 1 < n && !is_md_ws(line[i + 1])) {
+                if (i + 1 < n && !is_md_ws(src[i + 1])) {
                     const std::uint16_t bit1 = (ch == '*') ? kNoStar1 : kNoUnder1;
                     if ((no_close_mask & bit1) == 0) {
                         const auto close = find_delim_skipping_code_and_math(line, i + 1, ch, 1);
                         if (close != std::string_view::npos && close > i + 1) {
-                            out.append("<em>");
-                            render_sub_inline(out, line.substr(i + 1, close - (i + 1)), opts, saw_math, depth);
-                            out.append("</em>");
+                            emit_lit("<em>");
+                            emit_sub(line.substr(i + 1, close - (i + 1)));
+                            emit_lit("</em>");
                             i = close + 1;
                             continue;
                         }
@@ -1226,13 +1599,13 @@ struct LinkLabelScanCache {
                 break;
             }
             case '~': {
-                if (i + 1 < n && line[i + 1] == '~') {
+                if (i + 1 < n && src[i + 1] == '~') {
                     if ((no_close_mask & kNoTilde2) == 0) {
-                        const auto close = find_double_byte_simd(line.data(), i + 2, n, '~');
+                        const auto close = find_double_byte_simd(src, i + 2, n, '~');
                         if (close != std::string_view::npos && close > i + 2) {
-                            out.append("<del>");
-                            render_sub_inline(out, line.substr(i + 2, close - (i + 2)), opts, saw_math, depth);
-                            out.append("</del>");
+                            emit_lit("<del>");
+                            emit_sub(line.substr(i + 2, close - (i + 2)));
+                            emit_lit("</del>");
                             i = close + 2;
                             continue;
                         }
@@ -1244,9 +1617,11 @@ struct LinkLabelScanCache {
             default:
                 break;
         }
-        out.push(ch);
+        ensure_cap(1);
+        *p++ = ch;
         ++i;
     }
+    out.commit(p);
 }
 
 struct TableCells {
@@ -1404,11 +1779,154 @@ struct LineCursor {
     }
 };
 
+// Append stripped inline markdown directly into contiguous dst buffer (caller already copied [0..first) into [dst0..dst))
+[[gnu::noinline]] char* append_stripped_inline_tail_contiguous(
+    const char* __restrict__ src, std::size_t pos, std::size_t n, char* dst0, char* dst) noexcept {
+#if defined(__aarch64__)
+    const uint8x16_t t_low_masks = vld1q_u8(TextInlineSyntax.low_masks.data());
+    const uint8x16_t t_high_masks = vld1q_u8(InlineHighMasks.data());
+    const uint8x16_t t_nibble = vdupq_n_u8(15);
+    const uint8x8_t t_nibble8 = vdup_n_u8(15);
+#elif defined(__SSSE3__)
+    const __m128i t_low_masks = _mm_loadu_si128(reinterpret_cast<const __m128i*>(TextInlineSyntax.low_masks.data()));
+    const __m128i t_high_masks = _mm_loadu_si128(reinterpret_cast<const __m128i*>(InlineHighMasks.data()));
+    const __m128i t_nibble = _mm_set1_epi8(15);
+#endif
+    auto copy_plain_text = [&](std::size_t p) noexcept -> std::size_t {
+        if (dst == dst0) {
+            while (p < n && (src[p] == ' ' || src[p] == '\t')) ++p;
+        }
+        if (p >= n || TextInlineSyntax.flags[static_cast<unsigned char>(src[p])]) return p;
+#if defined(__aarch64__)
+        for (; p + 16 <= n; p += 16, dst += 16) {
+            const uint8x16_t bytes = vld1q_u8(reinterpret_cast<const std::uint8_t*>(src + p));
+            vst1q_u8(reinterpret_cast<std::uint8_t*>(dst), bytes);
+            const uint8x16_t lo = vqtbl1q_u8(t_low_masks, vandq_u8(bytes, t_nibble));
+            const uint8x16_t hi = vqtbl1q_u8(t_high_masks, vshrq_n_u8(bytes, 4));
+            const uint8x16_t hit = vtstq_u8(lo, hi);
+            const std::uint64_t mask64 = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(hit), 4)), 0);
+            if (mask64 != 0) {
+                const std::size_t adv = static_cast<std::size_t>(std::countr_zero(mask64)) >> 2;
+                dst += adv;
+                return p + adv;
+            }
+        }
+        if (p + 8 <= n) {
+            const uint8x8_t bytes8 = vld1_u8(reinterpret_cast<const std::uint8_t*>(src + p));
+            vst1_u8(reinterpret_cast<std::uint8_t*>(dst), bytes8);
+            const uint8x8_t lo8 = vqtbl1_u8(t_low_masks, vand_u8(bytes8, t_nibble8));
+            const uint8x8_t hi8 = vqtbl1_u8(t_high_masks, vshr_n_u8(bytes8, 4));
+            const uint8x8_t hit8 = vtst_u8(lo8, hi8);
+            const std::uint64_t mask64 = vget_lane_u64(vreinterpret_u64_u8(hit8), 0);
+            if (mask64 != 0) {
+                const std::size_t adv = static_cast<std::size_t>(std::countr_zero(mask64)) >> 3;
+                dst += adv;
+                return p + adv;
+            }
+            p += 8;
+            dst += 8;
+        }
+#elif defined(__SSSE3__)
+        for (; p + 16 <= n; p += 16, dst += 16) {
+            const __m128i bytes = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + p));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst), bytes);
+            const __m128i lo = _mm_shuffle_epi8(t_low_masks, _mm_and_si128(bytes, t_nibble));
+            const __m128i hi = _mm_shuffle_epi8(t_high_masks, _mm_and_si128(_mm_srli_epi16(bytes, 4), t_nibble));
+            const __m128i equal = _mm_cmpeq_epi8(_mm_and_si128(lo, hi), _mm_setzero_si128());
+            const unsigned matches = static_cast<unsigned>(_mm_movemask_epi8(equal)) ^ 0xffffu;
+            if (matches != 0) {
+                const std::size_t adv = static_cast<std::size_t>(std::countr_zero(matches));
+                dst += adv;
+                return p + adv;
+            }
+        }
+#endif
+        while (p < n) {
+            const char c = src[p];
+            if (TextInlineSyntax.flags[static_cast<unsigned char>(c)]) return p;
+            *dst++ = c;
+            ++p;
+        }
+        return p;
+    };
+
+    while (pos < n) {
+        const char c = src[pos];
+        switch (c) {
+            case '`': {
+                ++pos;
+                if (dst == dst0) {
+                    while (pos < n && (src[pos] == ' ' || src[pos] == '\t')) ++pos;
+                }
+                const std::size_t end = copy_until_byte_simd(src, pos, n, '`', dst);
+                pos = end < n ? end + 1 : end;
+                break;
+            }
+            case '!':
+                if (pos + 1 >= n || src[pos + 1] != '[') {
+                    *dst++ = '!';
+                    ++pos;
+                    break;
+                }
+                ++pos;
+                [[fallthrough]];
+            case '[': {
+                ++pos;
+                if (dst == dst0) {
+                    while (pos < n && (src[pos] == ' ' || src[pos] == '\t')) ++pos;
+                }
+                const std::size_t end = copy_until_byte_simd(src, pos, n, ']', dst);
+                pos = end < n ? end + 1 : end;
+                if (pos < n && src[pos] == '(') {
+                    ++pos;
+                    const std::size_t hit = find_any2_simd(src, pos, n, '(', ')');
+                    if (hit == std::string_view::npos) {
+                        pos = n;
+                    } else if (src[hit] == ')') [[likely]] {
+                        pos = hit + 1;
+                    } else {
+                        int depth = 1;
+                        pos = hit;
+                        while (pos < n && depth > 0) {
+                            if (src[pos] == '(') ++depth;
+                            else if (src[pos] == ')') --depth;
+                            ++pos;
+                        }
+                    }
+                }
+                break;
+            }
+            case '*':
+            case '_':
+            case '~':
+                do { ++pos; } while (pos < n && (src[pos] == '*' || src[pos] == '_' || src[pos] == '~'));
+                break;
+            case '\\':
+                if (pos + 1 < n) {
+                    const char nc = src[pos + 1];
+                    if (dst != dst0 || (nc != ' ' && nc != '\t')) *dst++ = nc;
+                    pos += 2;
+                    break;
+                }
+                *dst++ = '\\';
+                ++pos;
+                break;
+            default:
+                *dst++ = c;
+                ++pos;
+                break;
+        }
+        pos = copy_plain_text(pos);
+    }
+    while (dst > dst0 && (dst[-1] == ' ' || dst[-1] == '\t')) --dst;
+    return dst;
+}
+
 // Append stripped inline markdown directly into MdOut (fast contiguous raw-pointer path for <= 2048 B lines!)
 [[gnu::noinline]] bool append_stripped_inline_out_complex(MdOut& dest, std::string_view line, std::size_t first) {
     const std::size_t n = line.size();
     if (n <= 2048) [[likely]] {
-        if (char* const dst0 = dest.reserve_contiguous(n)) [[likely]] {
+        if (char* const dst0 = dest.reserve_contiguous(n + 16)) [[likely]] {
             const char* const src = line.data();
             char* dst = dst0;
             if (first > 0) {
@@ -1420,90 +1938,7 @@ struct LineCursor {
                     dst += len;
                 }
             }
-            auto write_slice = [&](std::size_t from, std::size_t len) noexcept {
-                if (dst == dst0) {
-                    while (len > 0 && (src[from] == ' ' || src[from] == '\t')) { ++from; --len; }
-                    if (len == 0) return;
-                }
-                copy_small_inline(dst, src + from, len);
-                dst += len;
-            };
-            std::size_t pos = first;
-            while (pos < n) {
-                const char c = src[pos];
-                switch (c) {
-                    case '`': {
-                        ++pos;
-                        const auto end = std::min(find_byte_simd(src, pos, n, '`'), n);
-                        if (end > pos) write_slice(pos, end - pos);
-                        pos = end < n ? end + 1 : end;
-                        break;
-                    }
-                    case '!':
-                        if (pos + 1 >= n || src[pos + 1] != '[') {
-                            if (dst == dst0 && (c == ' ' || c == '\t')) { ++pos; break; }
-                            *dst++ = '!';
-                            ++pos;
-                            break;
-                        }
-                        ++pos;
-                        [[fallthrough]];
-                    case '[': {
-                        ++pos;
-                        const auto end = std::min(find_byte_simd(src, pos, n, ']'), n);
-                        if (end > pos) write_slice(pos, end - pos);
-                        pos = end < n ? end + 1 : end;
-                        if (pos < n && src[pos] == '(') {
-                            ++pos;
-                            const std::size_t rp = find_byte_simd(src, pos, n, ')');
-                            if (rp == std::string_view::npos) {
-                                pos = n;
-                            } else {
-                                const std::size_t lp = find_byte_simd(src, pos, rp, '(');
-                                if (lp == std::string_view::npos) [[likely]] {
-                                    pos = rp + 1;
-                                } else {
-                                    int depth = 1;
-                                    pos = lp;
-                                    while (pos < n && depth > 0) {
-                                        if (src[pos] == '(') ++depth;
-                                        else if (src[pos] == ')') --depth;
-                                        ++pos;
-                                    }
-                                }
-                            }
-                        }
-                        break;
-                    }
-                    case '*':
-                    case '_':
-                    case '~':
-                        do { ++pos; } while (pos < n && (src[pos] == '*' || src[pos] == '_' || src[pos] == '~'));
-                        break;
-                    case '\\':
-                        if (pos + 1 < n) {
-                            const char nc = src[pos + 1];
-                            if (dst != dst0 || (nc != ' ' && nc != '\t')) *dst++ = nc;
-                            pos += 2;
-                            break;
-                        }
-                        *dst++ = '\\';
-                        ++pos;
-                        break;
-                    default: {
-                        const std::size_t run_start = pos;
-                        pos = plain_inline_end<TextInlineSyntax>(line, pos + 1);
-                        write_slice(run_start, pos - run_start);
-                        continue;
-                    }
-                }
-                if (pos < n && !TextInlineSyntax.flags[static_cast<unsigned char>(src[pos])]) {
-                    const std::size_t run_start = pos;
-                    pos = plain_inline_end<TextInlineSyntax>(line, pos);
-                    write_slice(run_start, pos - run_start);
-                }
-            }
-            while (dst > dst0 && (dst[-1] == ' ' || dst[-1] == '\t')) --dst;
+            dst = append_stripped_inline_tail_contiguous(src, first, n, dst0, dst);
             dest.commit(dst);
             return dst > dst0;
         }
@@ -1593,6 +2028,21 @@ struct LineCursor {
 }
 
 [[gnu::always_inline]] inline bool append_stripped_inline_out(MdOut& dest, std::string_view line) {
+    while (!line.empty() && (line.front() == ' ' || line.front() == '\t')) line.remove_prefix(1);
+    if (line.empty()) return false;
+    if (line.size() <= 2048) [[likely]] {
+        char* const dst0 = dest.reserve_contiguous(line.size() + 16);
+        char* dst = dst0;
+        const std::size_t hit = copy_plain_simd<TextInlineSyntax>(line.data(), 0, line.size(), dst);
+        if (hit == line.size()) [[likely]] {
+            while (dst > dst0 && (dst[-1] == ' ' || dst[-1] == '\t')) --dst;
+            dest.commit(dst);
+            return dst > dst0;
+        }
+        dst = append_stripped_inline_tail_contiguous(line.data(), hit, line.size(), dst0, dst);
+        dest.commit(dst);
+        return dst > dst0;
+    }
     const std::size_t first = plain_inline_end<TextInlineSyntax>(line, 0);
     if (first == line.size()) [[likely]] {
         const auto t = trim_inline_text(line);
@@ -2058,7 +2508,7 @@ auto extract_text(std::string_view markdown) {
     constexpr bool spans_only = (mode == ExtractMode::Spans);
     std::conditional_t<spans_only, ExtractedSearchSpans, ExtractedSearchDocument> doc{};
     if constexpr (summary_only) doc.body_text.reserve(std::min(markdown.size(), kSummaryLookahead));
-    else doc.body_text.reserve(markdown.size() + 16);
+    else doc.body_text.reserve(markdown.size() + 32);
     const auto append = [](std::string& dest, std::string_view text) {
         if constexpr (summary_only) {
             dest.append(text.substr(0, kSummaryLookahead - dest.size()));
@@ -2084,6 +2534,39 @@ auto extract_text(std::string_view markdown) {
         while (pos < n) {
             while (pos < n && md_data[pos] == '\n') ++pos;
             if (pos >= n) break;
+            if constexpr (!summary_only) {
+                // Single-pass fused copy-scan for prose lines (no block prefix, no leading space):
+                // scans '\n', '\r', and inline syntax simultaneously while writing body_text in 1 pass!
+                const char c0 = md_data[pos];
+                if (c0 != ' ' && c0 != '\t' && c0 != '\r' && c0 != '#' && c0 != '>' &&
+                    c0 != '-' && c0 != '*' && c0 != '+' && c0 != '`' && c0 != '~') [[likely]] {
+                    char* const dst0 = body_out.reserve_contiguous((n - pos) + 16);
+                    char* dst = dst0;
+                    std::size_t hit = copy_plain_simd<ProseStopSyntax>(md_data, pos, n, dst);
+                    while (hit < n && md_data[hit] == '\r' && hit + 1 < n && md_data[hit + 1] != '\n') [[unlikely]] {
+                        *dst++ = '\r';
+                        hit = copy_plain_simd<ProseStopSyntax>(md_data, hit + 1, n, dst);
+                    }
+                    if (hit == n || md_data[hit] == '\n' || md_data[hit] == '\r') [[likely]] {
+                        while (dst > dst0 && (dst[-1] == ' ' || dst[-1] == '\t')) --dst;
+                        if (dst > dst0) *dst++ = '\n';
+                        body_out.commit(dst);
+                        if (hit == n) break;
+                        pos = (md_data[hit] == '\r' && hit + 1 < n && md_data[hit + 1] == '\n') ? (hit + 2) : (hit + 1);
+                        continue;
+                    }
+                    // Mid-line inline syntax hit: [pos, hit) is already copied into [dst0, dst)!
+                    const std::size_t nl = find_byte_simd(md_data, hit, n, '\n');
+                    const std::size_t end = (nl == std::string_view::npos) ? n : nl;
+                    const std::size_t line_end = (end > pos && md_data[end - 1] == '\r') ? (end - 1) : end;
+                    dst = append_stripped_inline_tail_contiguous(md_data + pos, hit - pos, line_end - pos, dst0, dst);
+                    if (dst > dst0) *dst++ = '\n';
+                    body_out.commit(dst);
+                    if (nl == std::string_view::npos) break;
+                    pos = nl + 1;
+                    continue;
+                }
+            }
             std::size_t nl = find_byte_simd(md_data, pos, n, '\n');
             std::size_t end = (nl == std::string_view::npos) ? n : nl;
             const std::size_t line_end = (end > pos && md_data[end - 1] == '\r') ? (end - 1) : end;
