@@ -3,9 +3,9 @@
 // Binary: web/contracts/pq-crypto.wasm
 // Producer: python3 tools/build_wasm.py
 
-export const PQ_WASM_SOURCE_SHA384 = '80ff94671b51f0324e420ff753aee21445e425e48648d5f6ec8325c6a55b386ebc2692c2b66884ebfbc1f812239d18db';
-export const PQ_WASM_BINARY_SHA384 = '6a91c08401000a99b987682306c9b6a13fd3e60283f9e8a5ce667c4428ae90d79a56e3422591ecd516dcfe87d6065e4e';
-export const PQ_WASM_BYTE_LENGTH = 82427;
+export const PQ_WASM_SOURCE_SHA384 = 'ed3065a559ee910a4342e71f4778812cbce3b19c2158a16326e6f44bc39da1cd2a229a8bc0c2b65b65b567d5f0e70456';
+export const PQ_WASM_BINARY_SHA384 = 'fb3f6be02c0ff50f96b8b8173fc5c32e3f0ba10d1c3086fd63908f506531bec12cb15d227b4c6127d702e8ec5382d285';
+export const PQ_WASM_BYTE_LENGTH = 94339;
 
 export const ML_DSA_65_SEED_BYTES = 32;
 export const ML_DSA_65_PK_BYTES = 1952;

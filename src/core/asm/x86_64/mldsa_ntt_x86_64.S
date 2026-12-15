@@ -71,6 +71,8 @@ L_avx2_dsa_pw_store:
 // -----------------------------------------------------------------------------
 // void fsus_mldsa_ntt_avx2(int32_t a[256], const int32_t* zetas)
 //   rdi = a[256], rsi = zetas[256] (FIPS 204 standard order zetas[1..255])
+//   3-pass fused AVX2 NTT: Pass 1 (len=128,64,32), Pass 2 (len=16,8), Pass 3 (len=4,2,1)
+//   -> cuts memory traffic from 6 passes to 3 passes (-50%)!
 // -----------------------------------------------------------------------------
     .p2align 4
     .globl SYM(fsus_mldsa_ntt_avx2)
@@ -78,38 +80,91 @@ SYM(fsus_mldsa_ntt_avx2):
     vpbroadcastd L_dsa_q(%rip), %ymm15
     vpbroadcastd L_dsa_qinv(%rip), %ymm14
 
-    // Layers len = 128, 64, 32, 16, 8 (vector-aligned 8-wide butterflies!)
-    // k starts at 1; len starts at 128 bytes*4 = 512 bytes down to 32 bytes
-    movl    $1, %r8d                // k = 1
-    movq    $512, %r9               // byte_len = len * 4 (512, 256, 128, 64, 32)
-L_avx2_dsa_ntt_outer:
-    xorq    %r10, %r10              // start_byte = 0
-L_avx2_dsa_ntt_blk:
-    vpbroadcastd (%rsi, %r8, 4), %ymm9
-    incq    %r8
-    movq    %r10, %rax
-    leaq    (%r10, %r9), %r11       // end_byte = start_byte + byte_len
-L_avx2_dsa_ntt_inner:
-    vmovdqu (%rdi, %rax), %ymm0
-    movq    %rax, %rcx
-    addq    %r9, %rcx
-    vmovdqu (%rdi, %rcx), %ymm1
-    AVX2_DSA_MONTMUL %ymm2, %ymm1, %ymm9
-    vpsubd  %ymm2, %ymm0, %ymm3
-    vpaddd  %ymm2, %ymm0, %ymm0
-    vmovdqu %ymm0, (%rdi, %rax)
-    vmovdqu %ymm3, (%rdi, %rcx)
+    .macro AVX2_DSA_CT_BFLY u, v
+        AVX2_DSA_MONTMUL %ymm8, \v, %ymm9
+        vpsubd  %ymm8, \u, \v
+        vpaddd  %ymm8, \u, \u
+    .endm
+
+    // Pass 1: Fused layers len = 128, 64, 32 (8 YMM vectors resident across 3 stages, 4 iters!)
+    xorq    %rax, %rax
+    .p2align 4
+L_avx2_dsa_ntt_p1:
+    vmovdqu    (%rdi, %rax), %ymm0
+    vmovdqu 128(%rdi, %rax), %ymm1
+    vmovdqu 256(%rdi, %rax), %ymm2
+    vmovdqu 384(%rdi, %rax), %ymm3
+    vmovdqu 512(%rdi, %rax), %ymm4
+    vmovdqu 640(%rdi, %rax), %ymm5
+    vmovdqu 768(%rdi, %rax), %ymm6
+    vmovdqu 896(%rdi, %rax), %ymm7
+
+    // len = 128: zetas[1]
+    vpbroadcastd 4(%rsi), %ymm9
+    AVX2_DSA_CT_BFLY %ymm0, %ymm4
+    AVX2_DSA_CT_BFLY %ymm1, %ymm5
+    AVX2_DSA_CT_BFLY %ymm2, %ymm6
+    AVX2_DSA_CT_BFLY %ymm3, %ymm7
+
+    // len = 64: zetas[2..3]
+    vpbroadcastd 8(%rsi), %ymm9
+    AVX2_DSA_CT_BFLY %ymm0, %ymm2
+    AVX2_DSA_CT_BFLY %ymm1, %ymm3
+    vpbroadcastd 12(%rsi), %ymm9
+    AVX2_DSA_CT_BFLY %ymm4, %ymm6
+    AVX2_DSA_CT_BFLY %ymm5, %ymm7
+
+    // len = 32: zetas[4..7]
+    vpbroadcastd 16(%rsi), %ymm9
+    AVX2_DSA_CT_BFLY %ymm0, %ymm1
+    vpbroadcastd 20(%rsi), %ymm9
+    AVX2_DSA_CT_BFLY %ymm2, %ymm3
+    vpbroadcastd 24(%rsi), %ymm9
+    AVX2_DSA_CT_BFLY %ymm4, %ymm5
+    vpbroadcastd 28(%rsi), %ymm9
+    AVX2_DSA_CT_BFLY %ymm6, %ymm7
+
+    vmovdqu %ymm0,    (%rdi, %rax)
+    vmovdqu %ymm1, 128(%rdi, %rax)
+    vmovdqu %ymm2, 256(%rdi, %rax)
+    vmovdqu %ymm3, 384(%rdi, %rax)
+    vmovdqu %ymm4, 512(%rdi, %rax)
+    vmovdqu %ymm5, 640(%rdi, %rax)
+    vmovdqu %ymm6, 768(%rdi, %rax)
+    vmovdqu %ymm7, 896(%rdi, %rax)
     addq    $32, %rax
-    cmpq    %r11, %rax
-    jne     L_avx2_dsa_ntt_inner
+    cmpq    $128, %rax
+    jne     L_avx2_dsa_ntt_p1
 
-    leaq    (%r10, %r9, 2), %r10
-    cmpq    $1024, %r10
-    jne     L_avx2_dsa_ntt_blk
+    // Pass 2: Fused layers len = 16, 8 (4 YMM vectors resident per 32-coeff block, 8 blocks!)
+    xorq    %r8, %r8
+    .p2align 4
+L_avx2_dsa_ntt_p2:
+    movq    %r8, %rax
+    shlq    $7, %rax                // 128 * b bytes (32 int32_t)
+    vmovdqu   (%rdi, %rax), %ymm0
+    vmovdqu 32(%rdi, %rax), %ymm1
+    vmovdqu 64(%rdi, %rax), %ymm2
+    vmovdqu 96(%rdi, %rax), %ymm3
 
-    shrq    $1, %r9
-    cmpq    $16, %r9                // stop after byte_len = 32 (len = 8)
-    jne     L_avx2_dsa_ntt_outer
+    // len = 16: zetas[8 + b]
+    vpbroadcastd 32(%rsi, %r8, 4), %ymm9
+    AVX2_DSA_CT_BFLY %ymm0, %ymm2
+    AVX2_DSA_CT_BFLY %ymm1, %ymm3
+
+    // len = 8: zetas[16 + 2*b .. +1]
+    vpbroadcastd 64(%rsi, %r8, 8), %ymm9
+    AVX2_DSA_CT_BFLY %ymm0, %ymm1
+    vpbroadcastd 68(%rsi, %r8, 8), %ymm9
+    AVX2_DSA_CT_BFLY %ymm2, %ymm3
+
+    vmovdqu %ymm0,   (%rdi, %rax)
+    vmovdqu %ymm1, 32(%rdi, %rax)
+    vmovdqu %ymm2, 64(%rdi, %rax)
+    vmovdqu %ymm3, 96(%rdi, %rax)
+    incq    %r8
+    cmpq    $8, %r8
+    jne     L_avx2_dsa_ntt_p2
 
     // Layers len = 4, 2, 1 fused IN-REGISTERS per 16-coeff block (16 blocks, 2 YMM regs each!)
     xorq    %r10, %r10              // block b = 0..15
@@ -252,55 +307,100 @@ L_avx2_dsa_intt_head:
     cmpq    $16, %r10
     jne     L_avx2_dsa_intt_head
 
-    // Layers len = 8, 16, 32, 64 (inv_zetas[224..253])
-    movl    $224, %r8d
-    movq    $32, %r9                // byte_len = 32, 64, 128, 256
-L_avx2_dsa_intt_outer:
-    xorq    %r10, %r10
-L_avx2_dsa_intt_blk:
-    vpbroadcastd (%rsi, %r8, 4), %ymm9
+    .macro AVX2_DSA_GS_BFLY u, v
+        vpsubd  \v, \u, %ymm8
+        vpaddd  \v, \u, \u
+        AVX2_DSA_MONTMUL \v, %ymm8, %ymm9
+    .endm
+
+    .macro AVX2_DSA_GS_FINAL u, v
+        vpsubd  \v, \u, %ymm10
+        vpaddd  \v, \u, \u
+        vmovdqa %ymm10, \v
+        AVX2_DSA_MONTMUL \u, \u, %ymm9
+        AVX2_DSA_MONTMUL \v, \v, %ymm8
+    .endm
+
+    // Pass 2: Fused layers len = 8, 16 (4 YMM vectors resident per 32-coeff block, 8 blocks!)
+    xorq    %r8, %r8
+    .p2align 4
+L_avx2_dsa_intt_p2:
+    movq    %r8, %rax
+    shlq    $7, %rax                // 128 * b bytes (32 int32_t)
+    vmovdqu   (%rdi, %rax), %ymm0
+    vmovdqu 32(%rdi, %rax), %ymm1
+    vmovdqu 64(%rdi, %rax), %ymm2
+    vmovdqu 96(%rdi, %rax), %ymm3
+
+    // len = 8: inv_zetas[224 + 2*b .. +1]
+    vpbroadcastd 896(%rsi, %r8, 8), %ymm9
+    AVX2_DSA_GS_BFLY %ymm0, %ymm1
+    vpbroadcastd 900(%rsi, %r8, 8), %ymm9
+    AVX2_DSA_GS_BFLY %ymm2, %ymm3
+
+    // len = 16: inv_zetas[240 + b]
+    vpbroadcastd 960(%rsi, %r8, 4), %ymm9
+    AVX2_DSA_GS_BFLY %ymm0, %ymm2
+    AVX2_DSA_GS_BFLY %ymm1, %ymm3
+
+    vmovdqu %ymm0,   (%rdi, %rax)
+    vmovdqu %ymm1, 32(%rdi, %rax)
+    vmovdqu %ymm2, 64(%rdi, %rax)
+    vmovdqu %ymm3, 96(%rdi, %rax)
     incq    %r8
-    movq    %r10, %rax
-    leaq    (%r10, %r9), %r11
-L_avx2_dsa_intt_inner:
-    vmovdqu (%rdi, %rax), %ymm0
-    movq    %rax, %rcx
-    addq    %r9, %rcx
-    vmovdqu (%rdi, %rcx), %ymm1
-    vpsubd  %ymm1, %ymm0, %ymm2
-    vpaddd  %ymm1, %ymm0, %ymm0
-    AVX2_DSA_MONTMUL %ymm3, %ymm2, %ymm9
-    vmovdqu %ymm0, (%rdi, %rax)
-    vmovdqu %ymm3, (%rdi, %rcx)
-    addq    $32, %rax
-    cmpq    %r11, %rax
-    jne     L_avx2_dsa_intt_inner
+    cmpq    $8, %r8
+    jne     L_avx2_dsa_intt_p2
 
-    leaq    (%r10, %r9, 2), %r10
-    cmpq    $1024, %r10
-    jne     L_avx2_dsa_intt_blk
+    // Pass 3: Fused layers len = 32, 64, 128 + final scale by f = inv_zetas[255] = 41978 (4 iters!)
+    xorq    %rax, %rax
+    .p2align 4
+L_avx2_dsa_intt_p3:
+    vmovdqu    (%rdi, %rax), %ymm0
+    vmovdqu 128(%rdi, %rax), %ymm1
+    vmovdqu 256(%rdi, %rax), %ymm2
+    vmovdqu 384(%rdi, %rax), %ymm3
+    vmovdqu 512(%rdi, %rax), %ymm4
+    vmovdqu 640(%rdi, %rax), %ymm5
+    vmovdqu 768(%rdi, %rax), %ymm6
+    vmovdqu 896(%rdi, %rax), %ymm7
 
-    shlq    $1, %r9
-    cmpq    $512, %r9
-    jne     L_avx2_dsa_intt_outer
+    // len = 32: inv_zetas[248..251]
+    vpbroadcastd  992(%rsi), %ymm9
+    AVX2_DSA_GS_BFLY %ymm0, %ymm1
+    vpbroadcastd  996(%rsi), %ymm9
+    AVX2_DSA_GS_BFLY %ymm2, %ymm3
+    vpbroadcastd 1000(%rsi), %ymm9
+    AVX2_DSA_GS_BFLY %ymm4, %ymm5
+    vpbroadcastd 1004(%rsi), %ymm9
+    AVX2_DSA_GS_BFLY %ymm6, %ymm7
 
-    // Layer len = 128 fused with final scale by f = inv_zetas[255] = 41978!
-    // inv_zetas[254] = mont_reduce((-zetas[1]) * f) -> saves 128 Mont muls + 1 KiB pass!
+    // len = 64: inv_zetas[252..253]
+    vpbroadcastd 1008(%rsi), %ymm9
+    AVX2_DSA_GS_BFLY %ymm0, %ymm2
+    AVX2_DSA_GS_BFLY %ymm1, %ymm3
+    vpbroadcastd 1012(%rsi), %ymm9
+    AVX2_DSA_GS_BFLY %ymm4, %ymm6
+    AVX2_DSA_GS_BFLY %ymm5, %ymm7
+
+    // len = 128 + scale by f: inv_zetas[254] = mont_reduce((-z[1])*f), inv_zetas[255] = f
     vpbroadcastd 1016(%rsi), %ymm8
     vpbroadcastd 1020(%rsi), %ymm9
-    xorq    %rax, %rax
-L_avx2_dsa_intt_l8:
-    vmovdqu (%rdi, %rax), %ymm0
-    vmovdqu 512(%rdi, %rax), %ymm1
-    vpsubd  %ymm1, %ymm0, %ymm2
-    vpaddd  %ymm1, %ymm0, %ymm0
-    AVX2_DSA_MONTMUL %ymm0, %ymm0, %ymm9
-    AVX2_DSA_MONTMUL %ymm3, %ymm2, %ymm8
-    vmovdqu %ymm0, (%rdi, %rax)
-    vmovdqu %ymm3, 512(%rdi, %rax)
+    AVX2_DSA_GS_FINAL %ymm0, %ymm4
+    AVX2_DSA_GS_FINAL %ymm1, %ymm5
+    AVX2_DSA_GS_FINAL %ymm2, %ymm6
+    AVX2_DSA_GS_FINAL %ymm3, %ymm7
+
+    vmovdqu %ymm0,    (%rdi, %rax)
+    vmovdqu %ymm1, 128(%rdi, %rax)
+    vmovdqu %ymm2, 256(%rdi, %rax)
+    vmovdqu %ymm3, 384(%rdi, %rax)
+    vmovdqu %ymm4, 512(%rdi, %rax)
+    vmovdqu %ymm5, 640(%rdi, %rax)
+    vmovdqu %ymm6, 768(%rdi, %rax)
+    vmovdqu %ymm7, 896(%rdi, %rax)
     addq    $32, %rax
-    cmpq    $512, %rax
-    jne     L_avx2_dsa_intt_l8
+    cmpq    $128, %rax
+    jne     L_avx2_dsa_intt_p3
 
     vzeroupper
     ret
@@ -414,7 +514,11 @@ L_avx2_dsa_dot5s:
     vzeroupper
     ret
 
+#if defined(__APPLE__)
+    .section __TEXT,__const
+#else
     .section .rodata
+#endif
     .p2align 4
 L_dsa_q:
     .long 8380417
