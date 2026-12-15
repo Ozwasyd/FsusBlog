@@ -45,6 +45,87 @@ constexpr InlineByteClass HtmlEscapeSyntax{"&<>\"'"};
 constexpr std::array<std::uint8_t, 16> InlineHighMasks{1, 2, 4, 8, 16, 32, 64, 128};
 #endif
 
+enum MdFeatureMask : std::uint8_t {
+    kFeatPipe      = 1u << 0,
+    kFeatLBracket  = 1u << 1,
+    kFeatDollar    = 1u << 2,
+    kFeatBackslash = 1u << 3,
+};
+
+[[nodiscard]] inline std::uint8_t scan_md_features_mask(const char* data, std::size_t n) noexcept {
+    std::uint8_t mask = 0;
+    std::size_t pos = 0;
+#if defined(__aarch64__)
+    if (n >= 16) {
+        const uint8x16_t v_pipe = vdupq_n_u8('|');
+        const uint8x16_t v_lbrk = vdupq_n_u8('[');
+        const uint8x16_t v_dlr  = vdupq_n_u8('$');
+        const uint8x16_t v_bsl  = vdupq_n_u8('\\');
+        uint8x16_t acc_pipe = vdupq_n_u8(0);
+        uint8x16_t acc_lbrk = vdupq_n_u8(0);
+        uint8x16_t acc_dlr  = vdupq_n_u8(0);
+        uint8x16_t acc_bsl  = vdupq_n_u8(0);
+        for (; pos + 16 <= n; pos += 16) {
+            const uint8x16_t v = vld1q_u8(reinterpret_cast<const std::uint8_t*>(data + pos));
+            acc_pipe = vorrq_u8(acc_pipe, vceqq_u8(v, v_pipe));
+            acc_lbrk = vorrq_u8(acc_lbrk, vceqq_u8(v, v_lbrk));
+            acc_dlr  = vorrq_u8(acc_dlr,  vceqq_u8(v, v_dlr));
+            acc_bsl  = vorrq_u8(acc_bsl,  vceqq_u8(v, v_bsl));
+        }
+        if (pos < n) {
+            const uint8x16_t v = vld1q_u8(reinterpret_cast<const std::uint8_t*>(data + n - 16));
+            acc_pipe = vorrq_u8(acc_pipe, vceqq_u8(v, v_pipe));
+            acc_lbrk = vorrq_u8(acc_lbrk, vceqq_u8(v, v_lbrk));
+            acc_dlr  = vorrq_u8(acc_dlr,  vceqq_u8(v, v_dlr));
+            acc_bsl  = vorrq_u8(acc_bsl,  vceqq_u8(v, v_bsl));
+        }
+        if (vmaxvq_u8(acc_pipe) != 0) mask |= kFeatPipe;
+        if (vmaxvq_u8(acc_lbrk) != 0) mask |= kFeatLBracket;
+        if (vmaxvq_u8(acc_dlr)  != 0) mask |= kFeatDollar;
+        if (vmaxvq_u8(acc_bsl)  != 0) mask |= kFeatBackslash;
+        return mask;
+    }
+#elif defined(__SSE2__) || defined(__x86_64__) || defined(_M_X64)
+    if (n >= 16) {
+        const __m128i v_pipe = _mm_set1_epi8('|');
+        const __m128i v_lbrk = _mm_set1_epi8('[');
+        const __m128i v_dlr  = _mm_set1_epi8('$');
+        const __m128i v_bsl  = _mm_set1_epi8('\\');
+        __m128i acc_pipe = _mm_setzero_si128();
+        __m128i acc_lbrk = _mm_setzero_si128();
+        __m128i acc_dlr  = _mm_setzero_si128();
+        __m128i acc_bsl  = _mm_setzero_si128();
+        for (; pos + 16 <= n; pos += 16) {
+            const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data + pos));
+            acc_pipe = _mm_or_si128(acc_pipe, _mm_cmpeq_epi8(v, v_pipe));
+            acc_lbrk = _mm_or_si128(acc_lbrk, _mm_cmpeq_epi8(v, v_lbrk));
+            acc_dlr  = _mm_or_si128(acc_dlr,  _mm_cmpeq_epi8(v, v_dlr));
+            acc_bsl  = _mm_or_si128(acc_bsl,  _mm_cmpeq_epi8(v, v_bsl));
+        }
+        if (pos < n) {
+            const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data + n - 16));
+            acc_pipe = _mm_or_si128(acc_pipe, _mm_cmpeq_epi8(v, v_pipe));
+            acc_lbrk = _mm_or_si128(acc_lbrk, _mm_cmpeq_epi8(v, v_lbrk));
+            acc_dlr  = _mm_or_si128(acc_dlr,  _mm_cmpeq_epi8(v, v_dlr));
+            acc_bsl  = _mm_or_si128(acc_bsl,  _mm_cmpeq_epi8(v, v_bsl));
+        }
+        if (_mm_movemask_epi8(acc_pipe) != 0) mask |= kFeatPipe;
+        if (_mm_movemask_epi8(acc_lbrk) != 0) mask |= kFeatLBracket;
+        if (_mm_movemask_epi8(acc_dlr)  != 0) mask |= kFeatDollar;
+        if (_mm_movemask_epi8(acc_bsl)  != 0) mask |= kFeatBackslash;
+        return mask;
+    }
+#endif
+    for (; pos < n; ++pos) {
+        const char ch = data[pos];
+        if (ch == '|') mask |= kFeatPipe;
+        else if (ch == '[') mask |= kFeatLBracket;
+        else if (ch == '$') mask |= kFeatDollar;
+        else if (ch == '\\') mask |= kFeatBackslash;
+    }
+    return mask;
+}
+
 [[nodiscard]] inline std::size_t find_byte_simd(
     const char* data, std::size_t pos, std::size_t n, char target) noexcept {
     if (pos >= n) return std::string_view::npos;
@@ -1443,24 +1524,29 @@ scan_markdown(std::string_view markdown, bool enforce_author_budget) {
                 }
                 if constexpr (CollectFeatures) {
                     auto& feat = analysis.features;
-                    if (!is_atx_heading) {
-                        if (!feat.has_task_list &&
-                            (trimmed.starts_with("- [ ] ") || trimmed.starts_with("- [x] ") || trimmed.starts_with("- [X] ") ||
-                             trimmed.starts_with("* [ ] ") || trimmed.starts_with("* [x] "))) {
-                            feat.has_task_list = true;
-                        }
-                        if (!feat.has_table && find_byte_simd(trimmed.data(), 0, trimmed.size(), '|') != std::string_view::npos) {
+                    if (!is_atx_heading && !feat.has_task_list &&
+                        (trimmed.starts_with("- [ ] ") || trimmed.starts_with("- [x] ") || trimmed.starts_with("- [X] ") ||
+                         trimmed.starts_with("* [ ] ") || trimmed.starts_with("* [x] "))) {
+                        feat.has_task_list = true;
+                    }
+                    const bool want_table = (!is_atx_heading && !feat.has_table);
+                    if (want_table || !feat.has_footnote || !feat.has_math) {
+                        const std::uint8_t fmask = scan_md_features_mask(trimmed.data(), trimmed.size());
+                        if (want_table && (fmask & kFeatPipe) != 0) {
                             feat.has_table = true;
                         }
-                    }
-                    if (!feat.has_footnote && trimmed.find("[^") != std::string_view::npos) feat.has_footnote = true;
-                    if (!feat.has_math) {
-                        if (find_byte_simd(trimmed.data(), 0, trimmed.size(), '$') != std::string_view::npos &&
-                            (trimmed.find("$$") != std::string_view::npos || has_inline_dollar_math_md(trimmed))) {
-                            feat.has_math = true;
-                        } else if (find_byte_simd(trimmed.data(), 0, trimmed.size(), '\\') != std::string_view::npos &&
-                                   (trimmed.find("\\(") != std::string_view::npos || trimmed.find("\\[") != std::string_view::npos)) {
-                            feat.has_math = true;
+                        if (!feat.has_footnote && (fmask & kFeatLBracket) != 0 &&
+                            trimmed.find("[^") != std::string_view::npos) {
+                            feat.has_footnote = true;
+                        }
+                        if (!feat.has_math) {
+                            if ((fmask & kFeatDollar) != 0 &&
+                                (trimmed.find("$$") != std::string_view::npos || has_inline_dollar_math_md(trimmed))) {
+                                feat.has_math = true;
+                            } else if ((fmask & kFeatBackslash) != 0 &&
+                                       (trimmed.find("\\(") != std::string_view::npos || trimmed.find("\\[") != std::string_view::npos)) {
+                                feat.has_math = true;
+                            }
                         }
                     }
                 }
@@ -1487,7 +1573,7 @@ std::string render_safe_html(std::string_view markdown, HtmlRenderOptions opts) 
     LineCursor cur(markdown);
 
     std::string html;
-    html.reserve(markdown.size() * 2 + 256);
+    html.reserve(markdown.size() + (markdown.size() >> 1) + 256);
     FlatSlugTable slug_counts;
     std::string inline_scratch;
     std::string slug_scratch;
@@ -1499,7 +1585,6 @@ std::string render_safe_html(std::string_view markdown, HtmlRenderOptions opts) 
     std::size_t blocks = 0;
     std::size_t plain_count = 0;
     std::string pending_group;
-    std::string para_buf;
     auto trim_leading_ws = [](std::string_view s) noexcept -> std::string_view {
         while (!s.empty() && (s.front() == ' ' || s.front() == '\t')) s.remove_prefix(1);
         return s;
@@ -1707,8 +1792,7 @@ std::string render_safe_html(std::string_view markdown, HtmlRenderOptions opts) 
             // Paragraph (raw HTML tags in markdown are escaped via render_inlines!)
             const bool may_group = group_prose && blocks > group_size;
             if (may_group) {
-                para_buf.clear();
-                out.retarget(para_buf);
+                out.retarget(pending_group);
             }
             out.append("<p>", 3);
             const auto text_start = may_group ? out.size() : 0uz;
@@ -1731,11 +1815,10 @@ std::string render_safe_html(std::string_view markdown, HtmlRenderOptions opts) 
                 out.flush();
                 // Any literal '<' emitted inside this paragraph came from the inline
                 // renderer. Keep links, code, emphasized text and media outside groups.
-                const bool plain = find_byte_simd(para_buf.data(), text_start, para_buf.size(), '<') == std::string_view::npos;
-                para_buf.append("</p>\n", 5);
+                const bool plain = find_byte_simd(pending_group.data(), text_start, pending_group.size(), '<') == std::string_view::npos;
+                pending_group.append("</p>\n", 5);
                 out.retarget(html);
                 if (plain) {
-                    pending_group.append(para_buf);
                     if (++plain_count == group_size) {
                         out.append("<div class=\"article-prose-group\">", 33);
                         out.append(pending_group);
@@ -1744,8 +1827,8 @@ std::string render_safe_html(std::string_view markdown, HtmlRenderOptions opts) 
                         plain_count = 0;
                     }
                 } else {
+                    // pending_group already holds prior plain paragraphs followed contiguously by this non-plain paragraph!
                     flush_pending_group();
-                    out.append(para_buf);
                 }
             } else {
                 out.append("</p>\n", 5);
@@ -1787,8 +1870,13 @@ auto extract_text(std::string_view markdown) {
     std::string inline_scratch;
     const std::size_t struct_hint = std::min<std::size_t>(std::max<std::size_t>(markdown.size() / 192, 8uz), 128uz);
 
+    struct NoopOut {
+        explicit NoopOut(std::string&) noexcept {}
+        void flush() noexcept {}
+    };
+
     {
-        MdOut body_out(doc.body_text);
+        std::conditional_t<summary_only, NoopOut, MdOut> body_out(doc.body_text);
         std::size_t pos = 0;
         const std::size_t n = markdown.size();
         const char* const md_data = markdown.data();

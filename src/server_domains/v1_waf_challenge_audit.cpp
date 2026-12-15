@@ -115,6 +115,8 @@ struct WafCompiledSnapshot {
     IpCidrTable challenge_cidrs;
     IpCidrTable verified_crawlers;
     std::vector<WafRuleCompiled> rules;
+    FlatAcAutomaton ua_rules_ac;
+    bool has_ua_ac = false;
 };
 
 struct WafEngineState {
@@ -130,8 +132,9 @@ struct WafEngineState {
     StripedCounter requests_blocked;
     StripedCounter requests_challenged;
     StripedCounter crawler_spoofs_blocked;
-    std::atomic<std::int64_t> window_start_ms{0};
-    std::atomic<std::uint64_t> window_requests{0};
+    alignas(kCacheLine) std::atomic<std::int64_t> window_start_ms{0};
+    alignas(kCacheLine) std::atomic<std::uint64_t> window_baseline{0};
+    StripedCounter window_requests;
 
     WafEngineState() {
         publish_locked(canonical_snap);
@@ -168,14 +171,18 @@ struct WafEngineState {
     int adaptive_pow_difficulty() {
         auto s = read_guard();
         if (!s) return 16;
-        std::int64_t now = unix_ms_now();
+        const std::int64_t now = unix_ms_now();
         std::int64_t ws = window_start_ms.load(std::memory_order_relaxed);
+        window_requests.add();
+        const std::uint64_t total = window_requests.sum();
         if (now - ws > 60000) {
-            window_start_ms.store(now, std::memory_order_relaxed);
-            window_requests.store(1, std::memory_order_relaxed);
-            return s->base_pow_difficulty;
+            if (window_start_ms.compare_exchange_strong(ws, now, std::memory_order_acq_rel, std::memory_order_relaxed)) {
+                window_baseline.store(total, std::memory_order_release);
+                return s->base_pow_difficulty;
+            }
         }
-        std::uint64_t reqs = window_requests.fetch_add(1, std::memory_order_relaxed);
+        const std::uint64_t base = window_baseline.load(std::memory_order_acquire);
+        const std::uint64_t reqs = (total >= base) ? (total - base) : 0;
         int extra = 0;
         if (reqs > 2000) extra = 4;
         else if (reqs > 1000) extra = 3;
@@ -233,6 +240,15 @@ struct WafEngineState {
         next->block_cidrs.finalize();
         next->challenge_cidrs.finalize();
         next->verified_crawlers.finalize();
+        std::vector<std::string_view> ua_pats;
+        ua_pats.reserve(next->rules.size());
+        for (const auto& r : next->rules) {
+            if (!r.ua_contains.empty()) ua_pats.push_back(r.ua_contains);
+        }
+        if (!ua_pats.empty()) {
+            next->ua_rules_ac.build(ua_pats, /*ascii_case_insensitive=*/true);
+            next->has_ua_ac = true;
+        }
 
         std::lock_guard lk(writer_mu);
         auto prev = canonical_snap;
@@ -344,7 +360,7 @@ bool is_v1_read_only_circuit_breaker() noexcept {
 namespace {
 
 template <bool EmitResponse, bool CountRequest = true>
-auto evaluate_waf_path(const http::Request& req, std::string_view path)
+auto evaluate_waf_path(const http::Request& req, std::string_view path, std::int8_t known_crawler = -1)
     -> std::conditional_t<EmitResponse, std::optional<http::Response>, bool> {
     using Result = std::conditional_t<EmitResponse, std::optional<http::Response>, bool>;
     auto& eng = waf_engine();
@@ -375,8 +391,12 @@ auto evaluate_waf_path(const http::Request& req, std::string_view path)
     // Zero-RCU fast path: when no IP lists or custom rules are active, only crawler anti-spoof applies.
     // Non-crawler requests bypass the WaitFreeStripedRcu guard entirely with 100% identical security semantics!
     std::string_view ua = req.header("User-Agent").value_or("");
+    auto is_crawler_ua = [&]() noexcept -> bool {
+        if (known_crawler < 0) known_crawler = (!ua.empty() && ua_claims_search_crawler(ua)) ? 1 : 0;
+        return known_crawler != 0;
+    };
     if (filter_bits == WafEngineState::kModeCrawlerSpoof) [[likely]] {
-        if (ua.empty() || !ua_claims_search_crawler(ua)) [[likely]] {
+        if (!is_crawler_ua()) [[likely]] {
             return {};
         }
     }
@@ -423,9 +443,9 @@ auto evaluate_waf_path(const http::Request& req, std::string_view path)
     if (ip4 && s->block_cidrs.contains_v4(*ip4)) return make_action_resp("block", "ip_blocklist");
     if (ip4 && s->challenge_cidrs.contains_v4(*ip4)) return make_action_resp("challenge", "ip_challengelist");
 
-    // 2. Zero-alloc Verified Search-Engine Crawler Anti-Spoofing Check (single-pass UA scan)
+    // 2. Zero-alloc Verified Search-Engine Crawler Anti-Spoofing Check (cached single-pass UA scan)
     if (s->block_spoofed_crawlers && !ua.empty()) {
-        if (ua_claims_search_crawler(ua)) [[unlikely]] {
+        if (is_crawler_ua()) [[unlikely]] {
             if (!ip4) ip4 = req.has_remote_ipv4 ? std::optional<std::uint32_t>(req.remote_ipv4) : IpCidrTable::parse_ipv4(req.remote_ip);
             if (ip4 && s->verified_crawlers.contains_v4(*ip4)) return {}; // verified crawler
             if (!req.peer_is_loopback || s->verified_crawlers.interval_count() > 0) {
@@ -435,8 +455,9 @@ auto evaluate_waf_path(const http::Request& req, std::string_view path)
         }
     }
 
-    // 3. Zero-alloc Priority-Ordered Custom WAF Rules
+    // 3. Zero-alloc Priority-Ordered Custom WAF Rules (O(|UA|) FlatAcAutomaton pre-filter!)
     if (s->rules.empty()) return {};
+    const bool any_ua_rule_match = s->has_ua_ac && !ua.empty() && s->ua_rules_ac.contains_any(ua);
     std::string_view meth_low = (req.method == http::Method::Get) ? "get"
         : (req.method == http::Method::Post) ? "post"
         : (req.method == http::Method::Put) ? "put"
@@ -444,7 +465,7 @@ auto evaluate_waf_path(const http::Request& req, std::string_view path)
     const auto first_rule = [&](std::string_view path) -> const WafRuleCompiled* {
         for (const auto& rule : s->rules) {
             if (!rule.path_prefix.empty() && !path.starts_with(rule.path_prefix)) continue;
-            if (!rule.ua_contains.empty() && !icase_contains(ua, rule.ua_contains)) continue;
+            if (!rule.ua_contains.empty() && (!any_ua_rule_match || !icase_contains(ua, rule.ua_contains))) continue;
             if (!rule.method_filter.empty() && rule.method_filter != meth_low) continue;
             return &rule;
         }
@@ -475,14 +496,16 @@ bool evaluate_v1_waf_shield_into(const http::Request& req, std::optional<http::R
     if (mode == 0) [[likely]] return false;
     if (is_waf_exempt_path(req.path)) return false;
     // Fast inline check for crawler-only mode (default production config when block_spoofed_crawlers=true):
+    std::int8_t known_crawler = -1;
     if (mode == WafEngineState::kModeCrawlerSpoof) [[likely]] {
         auto ua = req.header("User-Agent");
         if (!ua || ua->empty() || !ua_claims_search_crawler(*ua)) [[likely]] {
             return false;
         }
+        known_crawler = 1;
     }
     // Slow path (active rules/blocklists/crawler match/read-only): evaluate full policy without double-counting.
-    out_blocked = evaluate_waf_path<true, false>(req, req.path);
+    out_blocked = evaluate_waf_path<true, false>(req, req.path, known_crawler);
     return out_blocked.has_value();
 }
 
@@ -506,7 +529,7 @@ void record_v1_audit_event(
     const std::string canonical = std::format("fsus:audit:v1|{}|{}|{}|{}|{}|{}|{}|{}",
         stream, actor_id, actor_role, action, target_type, target_id, outcome, detail_json);
 
-    auto write_to = [&](pg::PgConnection& db) {
+    auto write_to = [&](pg::PgConnection& db, pg::PgTransaction* tx_to_commit) {
         // PostgreSQL holds this ordering fence until commit/rollback, including
         // when an append belongs to the caller's existing protected transaction.
         // Fuse advisory_xact_lock + head hash lookup into 1 strict-FIFO PG v3 pipeline RTT.
@@ -521,14 +544,17 @@ void record_v1_audit_event(
                 {},
                 [&prev_sha](const pg::PgRowView& rv) {
                     if (rv.size() > 0 && !rv.is_null(0)) {
-                        auto pb = rv.as_bytes(0);
-                        if (pb.size() == 48) std::memcpy(prev_sha.data(), pb.data(), 48);
+                        if (auto bv = rv.as_bytes_view(0); bv.size() == 48) {
+                            std::memcpy(prev_sha.data(), bv.data(), 48);
+                        } else if (auto pb = rv.as_bytes(0); pb.size() == 48) {
+                            std::memcpy(prev_sha.data(), pb.data(), 48);
+                        }
                     }
                 },
                 false,
             },
         }};
-        (void)db.execute_pipeline(lock_and_head);
+        db.execute_pipeline_discard(lock_and_head);
 
         crypto::Sha384 h;
         h.update(prev_sha);
@@ -537,22 +563,49 @@ void record_v1_audit_event(
         // Persistent KEK-derived 48-byte audit key -> full 48-byte HMAC-SHA384 (no truncation!)
         auto hmac = crypto::hmac_sha384(runtime.audit_hmac_key(), entry_sha);
 
-        db.execute_args("INSERT INTO public.v1_audit_log "
+        static constexpr std::string_view kInsertAuditSql =
+            "INSERT INTO public.v1_audit_log "
             "(stream, actor_id, actor_role, action, target_type, target_id, outcome, detail_json, prev_sha384, entry_sha384, hmac_sha384) "
-            "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
-            stream, actor_id, actor_role, action, target_type, target_id, outcome, detail_json, prev_sha, entry_sha, hmac);
+            "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)";
+        if (tx_to_commit) {
+            runtime.lease.require_current();
+            const std::array<pg::PgParam, 11> ins_p = {
+                pg::PgParam::text_view(stream),
+                pg::PgParam::text_view(actor_id),
+                pg::PgParam::text_view(actor_role),
+                pg::PgParam::text_view(action),
+                pg::PgParam::text_view(target_type),
+                pg::PgParam::text_view(target_id),
+                pg::PgParam::text_view(outcome),
+                pg::PgParam::text_view(detail_json),
+                pg::PgParam::bytea_view(prev_sha),
+                pg::PgParam::bytea_view(entry_sha),
+                pg::PgParam::bytea_view(hmac),
+            };
+            const std::array<pg::PgPipelineItem, 1> ins_pipe = {{
+                {kInsertAuditSql, ins_p, {}, true},
+            }};
+            tx_to_commit->commit_fused_discard(ins_pipe);
+        } else {
+            db.execute_args(kInsertAuditSql,
+                stream, actor_id, actor_role, action, target_type, target_id, outcome, detail_json, prev_sha, entry_sha, hmac);
+        }
     };
 
     try {
         if (db_opt) {
             if (db_opt->in_transaction()) {
-                write_to(*db_opt);
+                write_to(*db_opt, nullptr);
             } else {
-                runtime.lease.run_protected_on(*db_opt, write_to);
+                runtime.lease.run_protected_tx_on(*db_opt, [&](pg::PgConnection& db, pg::PgTransaction& tx) {
+                    write_to(db, &tx);
+                });
             }
         } else {
             auto conn = runtime.pool.acquire(pg::DbClass::Background);
-            runtime.lease.run_protected_on(conn.get(), write_to);
+            runtime.lease.run_protected_tx_on(conn.get(), [&](pg::PgConnection& db, pg::PgTransaction& tx) {
+                write_to(db, &tx);
+            });
         }
     } catch (...) {
         // Serialize only the file append, never database acquisition or a transaction.
@@ -802,9 +855,16 @@ void map_v1_waf_challenge_audit_endpoints(http::Router& router, ServerRuntimeCon
     auto build_sec_overview = [](pg::PgConnection& db) {
         auto& eng = waf_engine();
         auto s = eng.current();
-        auto rules_cnt = db.scalar("SELECT COUNT(*) FROM public.v1_waf_rule WHERE enabled")->as_i64(0);
-        auto ip_cnt = db.scalar("SELECT COUNT(*) FROM public.v1_waf_ip_list")->as_i64(0);
-        auto ev_cnt = db.scalar("SELECT COUNT(*) FROM public.v1_waf_risk_event")->as_i64(0);
+        std::int64_t rules_cnt = 0, ip_cnt = 0, ev_cnt = 0;
+        const std::array<pg::PgPipelineItem, 3> cnt_pipe = {{
+            {"SELECT COUNT(*) FROM public.v1_waf_rule WHERE enabled", {},
+             [&rules_cnt](const pg::PgRowView& rv) { if (rv.size() > 0 && !rv.is_null(0)) rules_cnt = rv.as_i64(0); }, false},
+            {"SELECT COUNT(*) FROM public.v1_waf_ip_list", {},
+             [&ip_cnt](const pg::PgRowView& rv) { if (rv.size() > 0 && !rv.is_null(0)) ip_cnt = rv.as_i64(0); }, false},
+            {"SELECT COUNT(*) FROM public.v1_waf_risk_event", {},
+             [&ev_cnt](const pg::PgRowView& rv) { if (rv.size() > 0 && !rv.is_null(0)) ev_cnt = rv.as_i64(0); }, false},
+        }};
+        db.execute_pipeline_discard(cnt_pipe);
         return json::obj(
             "wafEnabled", s->enabled,
             "readOnlyCircuitBreaker", is_v1_read_only_circuit_breaker(),
@@ -1062,7 +1122,7 @@ void map_v1_waf_challenge_audit_endpoints(http::Router& router, ServerRuntimeCon
     router.add(Method::Get, "/api/binary/admin/security/risk/events", list_risk_events, {RatePolicy::Query, true});
 
     add_admin_route<pg::DbClass::Mutation>(router, runtime, Method::Post, "/api/binary/admin/security/risk/{dimension}/reset", [](pg::PgConnection&, const AuthenticatedActor&, const http::Request& req) {
-        waf_engine().window_requests.store(0, std::memory_order_relaxed);
+        waf_engine().window_requests.reset();
         return json::obj("reset", true, "dimension", std::string(req.route_param("dimension").value_or("all")));
     }, RatePolicy::Command);
 
@@ -1100,14 +1160,24 @@ void map_v1_waf_challenge_audit_endpoints(http::Router& router, ServerRuntimeCon
     });
 
     add_admin_route(router, runtime, Method::Get, "/api/binary/author/audit/summary", [](pg::PgConnection& db, const AuthenticatedActor&, const http::Request&) {
-        auto total = db.scalar("SELECT COUNT(*) FROM public.v1_audit_log")->as_i64(0);
-        auto tip = db.query("SELECT seq, encode(entry_sha384, 'hex') FROM public.v1_audit_log ORDER BY seq DESC LIMIT 1");
-        auto cp = db.query("SELECT id, seq_to, encode(tip_sha384, 'hex') FROM public.v1_audit_checkpoint ORDER BY id DESC LIMIT 1");
+        std::int64_t total = 0, latest_seq = 0, latest_cp = 0;
+        std::string tip_sha;
+        const std::array<pg::PgPipelineItem, 3> sum_pipe = {{
+            {"SELECT COUNT(*) FROM public.v1_audit_log", {},
+             [&total](const pg::PgRowView& rv) { if (rv.size() > 0 && !rv.is_null(0)) total = rv.as_i64(0); }, false},
+            {"SELECT seq, encode(entry_sha384, 'hex') FROM public.v1_audit_log ORDER BY seq DESC LIMIT 1", {},
+             [&latest_seq, &tip_sha](const pg::PgRowView& rv) {
+                 if (rv.size() >= 2 && !rv.is_null(0)) { latest_seq = rv.as_i64(0); tip_sha = rv.as_str(1); }
+             }, false},
+            {"SELECT id FROM public.v1_audit_checkpoint ORDER BY id DESC LIMIT 1", {},
+             [&latest_cp](const pg::PgRowView& rv) { if (rv.size() > 0 && !rv.is_null(0)) latest_cp = rv.as_i64(0); }, false},
+        }};
+        db.execute_pipeline_discard(sum_pipe);
         return json::obj(
             "totalEntries", total,
-            "latestSeq", tip.empty() ? std::int64_t{0} : tip[0][0].as_i64(),
-            "tipSha384", tip.empty() ? "" : tip[0][1].as_str(),
-            "latestCheckpointId", cp.empty() ? std::int64_t{0} : cp[0][0].as_i64());
+            "latestSeq", latest_seq,
+            "tipSha384", std::move(tip_sha),
+            "latestCheckpointId", latest_cp);
     });
 
     router.add(Method::Get, "/api/binary/author/audit/{id:long}", [&runtime](const http::Request& req) {

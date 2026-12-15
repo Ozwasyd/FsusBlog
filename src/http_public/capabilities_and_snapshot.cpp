@@ -3708,47 +3708,199 @@ void InboxStreamHub::notify_admins(std::span<const std::uint8_t> wake_frame) {
 }
 
 // =============================================================================
-// SessionProjection (16-Shard Bounded LRU + Negative Cache + Explicit Revocation)
+// SessionProjection (16-Shard Shared-Read CLOCK Table + Negative Cache + Explicit Revocation)
 // =============================================================================
+SessionProjection::SessionProjection() = default;
+
+std::pair<std::uint32_t, std::size_t> SessionProjection::find_slot(
+    const Shard& sh, const std::array<std::uint8_t, 48>& key, std::size_t h) noexcept {
+    if (sh.ht.empty()) return {~0u, 0};
+    const std::size_t mask = sh.ht.size() - 1;
+    std::size_t b = (h >> 4) & mask;
+    while (sh.ht[b] != 0u) {
+        const std::uint32_t idx = sh.ht[b] - 1u;
+        const Slot& s = sh.slots[idx];
+        if (s.hash == h && s.key == key) return {idx, b};
+        b = (b + 1) & mask;
+    }
+    return {~0u, b};
+}
+
+void SessionProjection::put_entry(
+    Shard& sh, const std::array<std::uint8_t, 48>& key, std::size_t h,
+    std::optional<AuthenticatedActor> actor, std::int64_t until_ms) {
+    auto erase_bucket = [&](std::size_t b) noexcept {
+        const std::size_t mask = sh.ht.size() - 1;
+        std::size_t cur = b;
+        std::size_t nxt = (cur + 1) & mask;
+        while (sh.ht[nxt] != 0u) {
+            const std::size_t home = (sh.slots[sh.ht[nxt] - 1u].hash >> 4) & mask;
+            if (((cur - home) & mask) < ((nxt - home) & mask)) {
+                sh.ht[cur] = sh.ht[nxt];
+                cur = nxt;
+            }
+            nxt = (nxt + 1) & mask;
+        }
+        sh.ht[cur] = 0u;
+    };
+    if (auto [existing, _] = find_slot(sh, key, h); existing != ~0u) {
+        Slot& s = sh.slots[existing];
+        s.actor = std::move(actor);
+        s.cache_until_ms = until_ms;
+        s.referenced.store(1, std::memory_order_relaxed);
+        return;
+    }
+    if (sh.count >= MaxEntriesPerShard && !sh.slots.empty()) {
+        // CLOCK eviction: find first unreferenced occupied slot (2nd chance sweeps referenced -> 0).
+        const std::size_t n = sh.slots.size();
+        for (std::size_t probed = 0; probed < n * 2 + 1; ++probed) {
+            const std::size_t idx = sh.clock_hand % n;
+            sh.clock_hand = (idx + 1) % n;
+            Slot& s = sh.slots[idx];
+            if (!s.occupied) continue;
+            if (s.referenced.load(std::memory_order_relaxed) != 0) {
+                s.referenced.store(0, std::memory_order_relaxed);
+                continue;
+            }
+            const std::size_t mask = sh.ht.size() - 1;
+            std::size_t b = (s.hash >> 4) & mask;
+            while (sh.ht[b] != idx + 1u) b = (b + 1) & mask;
+            erase_bucket(b);
+            s.key = key;
+            s.actor = std::move(actor);
+            s.cache_until_ms = until_ms;
+            s.hash = h;
+            s.referenced.store(1, std::memory_order_relaxed);
+            std::size_t nb = (h >> 4) & mask;
+            while (sh.ht[nb] != 0u) nb = (nb + 1) & mask;
+            sh.ht[nb] = static_cast<std::uint32_t>(idx + 1u);
+            return;
+        }
+    }
+    if (sh.ht.empty() || (sh.count + 1) * 2 >= sh.ht.size()) {
+        const std::size_t new_cap = sh.ht.empty() ? 32uz : (sh.ht.size() * 2);
+        sh.ht.assign(new_cap, 0u);
+        const std::size_t mask = new_cap - 1;
+        for (std::size_t i = 0; i < sh.slots.size(); ++i) {
+            if (!sh.slots[i].occupied) continue;
+            std::size_t b = (sh.slots[i].hash >> 4) & mask;
+            while (sh.ht[b] != 0u) b = (b + 1) & mask;
+            sh.ht[b] = static_cast<std::uint32_t>(i + 1u);
+        }
+    }
+    std::uint32_t idx = ~0u;
+    for (std::size_t i = 0; i < sh.slots.size(); ++i) {
+        if (!sh.slots[i].occupied) { idx = static_cast<std::uint32_t>(i); break; }
+    }
+    if (idx == ~0u) {
+        idx = static_cast<std::uint32_t>(sh.slots.size());
+        sh.slots.emplace_back();
+    }
+    Slot& s = sh.slots[idx];
+    s.key = key;
+    s.actor = std::move(actor);
+    s.cache_until_ms = until_ms;
+    s.hash = h;
+    s.referenced.store(1, std::memory_order_relaxed);
+    s.occupied = true;
+    const std::size_t mask = sh.ht.size() - 1;
+    std::size_t b = (h >> 4) & mask;
+    while (sh.ht[b] != 0u) b = (b + 1) & mask;
+    sh.ht[b] = idx + 1u;
+    ++sh.count;
+}
+
 SessionProjection::LookupResult SessionProjection::lookup(const std::array<std::uint8_t, 48>& digest) const {
+    const std::size_t h = hash_digest(digest);
+    const Shard& sh = shards_[h & (NumShards - 1)];
     const std::int64_t now_ms = unix_ms_now();
-    auto hit = cache_.get_if(digest, [now_ms](const Entry& e) noexcept {
-        return now_ms < e.cache_until_ms && (!e.actor.has_value() || now_ms < e.actor->expires_at_ms);
-    });
-    return hit ? LookupResult{true, std::move(hit->actor)} : LookupResult{false, std::nullopt};
+    std::shared_lock lk(sh.mu);
+    const auto [idx, _] = find_slot(sh, digest, h);
+    if (idx == ~0u) return {false, std::nullopt};
+    const Slot& s = sh.slots[idx];
+    if (now_ms >= s.cache_until_ms || (s.actor.has_value() && now_ms >= s.actor->expires_at_ms)) {
+        return {false, std::nullopt};
+    }
+    // Avoid dirtying the cache line on repeated hits (only flip 0 -> 1 once per CLOCK sweep).
+    if (s.referenced.load(std::memory_order_relaxed) == 0) {
+        const_cast<Slot&>(s).referenced.store(1, std::memory_order_relaxed);
+    }
+    return {true, s.actor};
 }
 
 void SessionProjection::store_positive(const std::array<std::uint8_t, 48>& digest, const AuthenticatedActor& actor, std::int64_t ttl_ms) {
+    const std::size_t h = hash_digest(digest);
+    Shard& sh = shards_[h & (NumShards - 1)];
     const std::int64_t until = std::min(actor.expires_at_ms, unix_ms_now() + ttl_ms);
-    cache_.put(digest, Entry{actor, until});
+    std::unique_lock lk(sh.mu);
+    put_entry(sh, digest, h, actor, until);
 }
 
 void SessionProjection::store_negative(const std::array<std::uint8_t, 48>& digest, std::int64_t ttl_ms) {
-    cache_.put(digest, Entry{std::nullopt, unix_ms_now() + ttl_ms});
+    const std::size_t h = hash_digest(digest);
+    Shard& sh = shards_[h & (NumShards - 1)];
+    const std::int64_t until = unix_ms_now() + ttl_ms;
+    std::unique_lock lk(sh.mu);
+    put_entry(sh, digest, h, std::nullopt, until);
 }
 
 void SessionProjection::invalidate_digest(const std::array<std::uint8_t, 48>& digest) {
-    cache_.erase(digest);
+    const std::size_t h = hash_digest(digest);
+    Shard& sh = shards_[h & (NumShards - 1)];
+    std::unique_lock lk(sh.mu);
+    const auto [idx, bucket] = find_slot(sh, digest, h);
+    if (idx == ~0u) return;
+    const std::size_t mask = sh.ht.size() - 1;
+    std::size_t cur = bucket;
+    std::size_t nxt = (cur + 1) & mask;
+    while (sh.ht[nxt] != 0u) {
+        const std::size_t home = (sh.slots[sh.ht[nxt] - 1u].hash >> 4) & mask;
+        if (((cur - home) & mask) < ((nxt - home) & mask)) {
+            sh.ht[cur] = sh.ht[nxt];
+            cur = nxt;
+        }
+        nxt = (nxt + 1) & mask;
+    }
+    sh.ht[cur] = 0u;
+    sh.slots[idx].actor.reset();
+    sh.slots[idx].occupied = false;
+    --sh.count;
 }
 
 void SessionProjection::invalidate_actor(const Uuid& actor_uuid, bool /*is_admin*/) {
-    cache_.erase_if([&](const std::array<std::uint8_t, 48>& /*k*/, const Entry& e) noexcept {
-        return e.actor.has_value() && e.actor->uuid == actor_uuid;
-    });
+    for (auto& sh : shards_) {
+        std::unique_lock lk(sh.mu);
+        if (sh.count == 0) continue;
+        bool removed = false;
+        for (auto& s : sh.slots) {
+            if (s.occupied && s.actor.has_value() && s.actor->uuid == actor_uuid) {
+                s.actor.reset();
+                s.occupied = false;
+                --sh.count;
+                removed = true;
+            }
+        }
+        if (removed && !sh.ht.empty()) {
+            std::fill(sh.ht.begin(), sh.ht.end(), 0u);
+            const std::size_t mask = sh.ht.size() - 1;
+            for (std::size_t i = 0; i < sh.slots.size(); ++i) {
+                if (!sh.slots[i].occupied) continue;
+                std::size_t b = (sh.slots[i].hash >> 4) & mask;
+                while (sh.ht[b] != 0u) b = (b + 1) & mask;
+                sh.ht[b] = static_cast<std::uint32_t>(i + 1u);
+            }
+        }
+    }
 }
 
 // =============================================================================
 // SiteTrafficAggregator, TrafficRegionMatcher, and AdminSessionDigestTracker live in traffic_analytics.cpp.
 
-std::optional<AuthenticatedActor> ServerRuntimeContext::optional_reader(
+std::optional<AuthenticatedActor> ServerRuntimeContext::optional_reader_with_digest(
     pg::PgConnection& db,
-    const http::Request& req) const {
-    auto tok = req.cookie(capabilities.session_cookie_name());
-    auto dig_opt = tok ? crypto::hash_session_token_384(*tok) : std::nullopt;
-    if (!dig_opt) return std::nullopt;
-    const auto digest = *dig_opt;
-
-    if (session_cache) {
+    const std::array<std::uint8_t, 48>& digest,
+    bool check_cache) const {
+    if (check_cache && session_cache) {
         auto cached = session_cache->lookup(digest);
         if (cached.hit) return cached.actor;
     }
@@ -3794,6 +3946,15 @@ std::optional<AuthenticatedActor> ServerRuntimeContext::optional_reader(
     return found;
 }
 
+std::optional<AuthenticatedActor> ServerRuntimeContext::optional_reader(
+    pg::PgConnection& db,
+    const http::Request& req) const {
+    auto tok = req.cookie(capabilities.session_cookie_name());
+    auto dig_opt = tok ? crypto::hash_session_token_384(*tok) : std::nullopt;
+    if (!dig_opt) return std::nullopt;
+    return optional_reader_with_digest(db, *dig_opt, true);
+}
+
 void ServerRuntimeContext::precheck_admin_request(const http::Request& req) const {
     if (!capabilities.admin_enabled) {
         throw BusinessError(Rejection::NotFound, "Not found.");
@@ -3822,7 +3983,7 @@ std::optional<AuthenticatedActor> ServerRuntimeContext::optional_reader_pooled(
         if (cached.hit) return cached.actor;
     }
     auto conn = pool.acquire(cls);
-    return optional_reader(conn.get(), req);
+    return optional_reader_with_digest(conn.get(), *dig_opt, false);
 }
 
 AuthenticatedActor ServerRuntimeContext::require_reader(
@@ -3834,10 +3995,17 @@ AuthenticatedActor ServerRuntimeContext::require_reader(
 
 std::string ServerRuntimeContext::admin_permission_binding(std::span<const std::uint8_t, 48> session_digest) noexcept {
     static constexpr std::string_view kDomain = "FsusBlog v3 administrator permission session";
-    crypto::Sha384 sha;
-    sha.update(kDomain);
-    sha.update(session_digest);
-    return to_lower_hex(sha.finalize());
+    static_assert(kDomain.size() + 48 < 112);
+    alignas(16) std::array<std::uint8_t, kDomain.size() + 48> buf;
+    std::memcpy(buf.data(), kDomain.data(), kDomain.size());
+    std::memcpy(buf.data() + kDomain.size(), session_digest.data(), 48);
+    const auto h = crypto::Sha384::hash(buf);
+    std::string out;
+    out.resize_and_overwrite(96, [&](char* dst, std::size_t n) noexcept {
+        to_lower_hex_into(dst, h);
+        return n;
+    });
+    return out;
 }
 
 namespace {
@@ -3958,8 +4126,10 @@ std::vector<std::uint8_t> ServerRuntimeContext::begin_admin_step_up(
     allowed.reserve(crows.rows.size());
     for (const auto& r : crows.rows) allowed.push_back(r[0].as_bytes());
 
-    auto challenge = crypto::random_bytes(32);
-    auto tok_raw = crypto::random_bytes(32);
+    std::array<std::uint8_t, 32> challenge{};
+    std::array<std::uint8_t, 32> tok_raw{};
+    drbg::fill_random(challenge);
+    drbg::fill_random(tok_raw);
     std::string state_tok = base64url_encode(tok_raw);
     auto tok_dig = crypto::Sha384::hash(tok_raw);
     sec::secure_zero(tok_raw);
@@ -4032,7 +4202,8 @@ std::vector<std::uint8_t> ServerRuntimeContext::complete_admin_step_up(
     db.execute_args("UPDATE public.passkey_credential SET sign_count = $1, backed_up = $2, last_used_at = pg_catalog.clock_timestamp() WHERE credential_id = $3",
         static_cast<std::int64_t>(ver->sign_count), ver->backup_state, assertion.raw_id);
 
-    auto proof_raw = crypto::random_bytes(32);
+    std::array<std::uint8_t, 32> proof_raw{};
+    drbg::fill_random(proof_raw);
     std::string proof_tok = base64url_encode(proof_raw);
     auto proof_dig = crypto::Sha384::hash(proof_raw);
     sec::secure_zero(proof_raw);
@@ -4056,30 +4227,13 @@ bool ServerRuntimeContext::consume_admin_step_up_proof(
         proof_dig, admin.uuid, admin.token_digest, admin.generation, static_cast<std::int32_t>(action), body_digest) == 1;
 }
 
-AuthenticatedActor ServerRuntimeContext::require_admin(
+AuthenticatedActor ServerRuntimeContext::require_admin_with_digest(
     pg::PgConnection& db,
-    const http::Request& req,
-    bool require_permission_header) const {
-    if (!capabilities.admin_enabled) {
-        throw BusinessError(Rejection::NotFound, "Not found.");
-    }
-
-    auto tok = req.cookie(capabilities.session_cookie_name());
-    auto dig_opt = tok ? crypto::hash_session_token_384(*tok) : std::nullopt;
-    if (!dig_opt) {
-        throw BusinessError(Rejection::Unauthorized, "Administrator authentication required.");
-    }
-    const auto digest = *dig_opt;
-
-    std::string expected_perm;
-    if (auto perm = req.header(wire::headers::AdminPermissionSession); perm && !perm->empty()) {
-        expected_perm = admin_permission_binding(digest);
-        if (perm->size() != expected_perm.size() || !crypto::fixed_time_equals(as_bytes(*perm), as_bytes(expected_perm))) {
-            throw BusinessError(Rejection::Forbidden, "Invalid or missing administrator permission session binding.");
-        }
-    }
-
-    if (!require_permission_header && session_cache) {
+    const std::array<std::uint8_t, 48>& digest,
+    std::string expected_perm,
+    bool require_permission_header,
+    bool check_cache) const {
+    if (check_cache && !require_permission_header && session_cache) {
         auto cached = session_cache->lookup(digest);
         if (cached.hit) {
             if (!cached.actor.has_value() || !cached.actor->is_admin) {
@@ -4118,7 +4272,7 @@ AuthenticatedActor ServerRuntimeContext::require_admin(
             actor.is_admin = true;
             actor.token_digest = digest;
             actor.session_id_hex = to_lower_hex(digest);
-            actor.permission_session = expected_perm;
+            actor.permission_session = std::move(expected_perm);
             found.emplace(std::move(actor));
         },
         digest);
@@ -4128,6 +4282,31 @@ AuthenticatedActor ServerRuntimeContext::require_admin(
     if (session_cache) session_cache->store_positive(digest, *found, 5000);
     if (admin_session_digests) admin_session_digests->mark_active(digest);
     return std::move(*found);
+}
+
+AuthenticatedActor ServerRuntimeContext::require_admin(
+    pg::PgConnection& db,
+    const http::Request& req,
+    bool require_permission_header) const {
+    if (!capabilities.admin_enabled) {
+        throw BusinessError(Rejection::NotFound, "Not found.");
+    }
+
+    auto tok = req.cookie(capabilities.session_cookie_name());
+    auto dig_opt = tok ? crypto::hash_session_token_384(*tok) : std::nullopt;
+    if (!dig_opt) {
+        throw BusinessError(Rejection::Unauthorized, "Administrator authentication required.");
+    }
+    const auto digest = *dig_opt;
+
+    std::string expected_perm;
+    if (auto perm = req.header(wire::headers::AdminPermissionSession); perm && !perm->empty()) {
+        expected_perm = admin_permission_binding(digest);
+        if (perm->size() != expected_perm.size() || !crypto::fixed_time_equals(as_bytes(*perm), as_bytes(expected_perm))) {
+            throw BusinessError(Rejection::Forbidden, "Invalid or missing administrator permission session binding.");
+        }
+    }
+    return require_admin_with_digest(db, digest, std::move(expected_perm), require_permission_header, true);
 }
 
 AuthenticatedActor ServerRuntimeContext::require_admin_pooled(
@@ -4143,8 +4322,9 @@ AuthenticatedActor ServerRuntimeContext::require_admin_pooled(
         throw BusinessError(Rejection::Unauthorized, "Administrator authentication required.");
     }
     const auto digest = *dig_opt;
+    std::string expected_perm;
     if (auto perm = req.header(wire::headers::AdminPermissionSession); perm && !perm->empty()) {
-        const std::string expected_perm = admin_permission_binding(digest);
+        expected_perm = admin_permission_binding(digest);
         if (perm->size() != expected_perm.size() || !crypto::fixed_time_equals(as_bytes(*perm), as_bytes(expected_perm))) {
             throw BusinessError(Rejection::Forbidden, "Invalid or missing administrator permission session binding.");
         }
@@ -4159,7 +4339,7 @@ AuthenticatedActor ServerRuntimeContext::require_admin_pooled(
         }
     }
     auto conn = pool.acquire(cls);
-    return require_admin(conn.get(), req, require_permission_header);
+    return require_admin_with_digest(conn.get(), digest, std::move(expected_perm), require_permission_header, false);
 }
 
 http::Response ServerRuntimeContext::issue_scoped_pow(
@@ -4236,40 +4416,99 @@ void ServerRuntimeContext::verify_and_consume_scoped_pow(
         now_ms - proof.timestamp_ms > static_cast<std::int64_t>(ttl_seconds) * 1000LL) {
         throw BusinessError(Rejection::Invalid, "Proof-of-work challenge expired.");
     }
-    std::optional<std::vector<std::uint8_t>> actual_sig = base64url_decode(proof.signature);
-    if (!actual_sig || actual_sig->size() != 48) {
-        actual_sig = from_hex(proof.signature, true);
+    std::array<std::uint8_t, 48> actual_sig{};
+    std::size_t sig_len = 0;
+    bool have_sig = base64_decode_into(proof.signature, actual_sig, sig_len, true, false) && sig_len == 48;
+    if (!have_sig) {
+        if (auto hex_sig = from_hex(proof.signature, true); hex_sig && hex_sig->size() == 48) {
+            std::memcpy(actual_sig.data(), hex_sig->data(), 48);
+            have_sig = true;
+        }
     }
-    if (!actual_sig || actual_sig->size() != 48) {
+    if (!have_sig) {
         throw BusinessError(Rejection::Invalid, "Invalid proof-of-work signature.");
     }
-    std::string bound_msg = std::format("{}|{}|{}|{}|{}|{}",
-        scope_key, proof.salt, proof.difficulty, proof.timestamp_ms, ttl_seconds, proof.client_nonce);
-    auto bound_sig = crypto::hmac_sha384(pow_hmac_key, std::span<const std::uint8_t>(
-        reinterpret_cast<const std::uint8_t*>(bound_msg.data()), bound_msg.size()));
-    bool sig_ok = crypto::fixed_time_equals(*actual_sig, bound_sig);
-    if (!sig_ok) {
-        std::string unbound_msg = std::format("{}|{}|{}|{}|{}|",
-            scope_key, proof.salt, proof.difficulty, proof.timestamp_ms, ttl_seconds);
-        auto unbound_sig = crypto::hmac_sha384(pow_hmac_key, std::span<const std::uint8_t>(
-            reinterpret_cast<const std::uint8_t*>(unbound_msg.data()), unbound_msg.size()));
-        sig_ok = crypto::fixed_time_equals(*actual_sig, unbound_sig);
+
+    auto format_pow_msg = [&](char* stack_buf, std::size_t cap, std::string& heap_buf, std::string_view cnonce) -> std::string_view {
+        const std::size_t est = scope_key.size() + proof.salt.size() + cnonce.size() + 48;
+        if (est <= cap) [[likely]] {
+            char* p = stack_buf;
+            std::memcpy(p, scope_key.data(), scope_key.size()); p += scope_key.size();
+            *p++ = '|';
+            std::memcpy(p, proof.salt.data(), proof.salt.size()); p += proof.salt.size();
+            *p++ = '|';
+            p = std::to_chars(p, stack_buf + cap, proof.difficulty).ptr;
+            *p++ = '|';
+            p = std::to_chars(p, stack_buf + cap, proof.timestamp_ms).ptr;
+            *p++ = '|';
+            p = std::to_chars(p, stack_buf + cap, ttl_seconds).ptr;
+            *p++ = '|';
+            if (!cnonce.empty()) {
+                std::memcpy(p, cnonce.data(), cnonce.size());
+                p += cnonce.size();
+            }
+            return std::string_view(stack_buf, static_cast<std::size_t>(p - stack_buf));
+        }
+        heap_buf = std::format("{}|{}|{}|{}|{}|{}", scope_key, proof.salt, proof.difficulty, proof.timestamp_ms, ttl_seconds, cnonce);
+        return heap_buf;
+    };
+
+    char msg_buf[256];
+    std::string msg_heap;
+    const std::string_view bound_msg = format_pow_msg(msg_buf, sizeof(msg_buf), msg_heap, proof.client_nonce);
+    auto bound_sig = crypto::hmac_sha384(pow_hmac_key, as_bytes(bound_msg));
+    bool sig_ok = crypto::fixed_time_equals(actual_sig, bound_sig);
+    if (!sig_ok && !proof.client_nonce.empty()) {
+        const std::string_view unbound_msg = format_pow_msg(msg_buf, sizeof(msg_buf), msg_heap, {});
+        auto unbound_sig = crypto::hmac_sha384(pow_hmac_key, as_bytes(unbound_msg));
+        sig_ok = crypto::fixed_time_equals(actual_sig, unbound_sig);
     }
     if (!sig_ok) {
         throw BusinessError(Rejection::Invalid, "Invalid proof-of-work signature.");
     }
 
-    std::string work_input = proof.salt + ":" + proof.nonce;
-    if (!proof.client_nonce.empty()) work_input += ":" + proof.client_nonce;
-    auto work_hash = crypto::Sha384::hash(work_input);
-    if (!crypto::verify_leading_zero_bits_384(work_hash, static_cast<std::uint32_t>(proof.difficulty))) {
-        auto alt_hash = crypto::Sha384::hash(proof.salt + proof.nonce);
-        if (!crypto::verify_leading_zero_bits_384(alt_hash, static_cast<std::uint32_t>(proof.difficulty))) {
+    auto hash_work_input = [&](bool with_colons) -> std::array<std::uint8_t, 48> {
+        const std::size_t needed = proof.salt.size() + proof.nonce.size() +
+            (with_colons ? (1 + (proof.client_nonce.empty() ? 0 : (1 + proof.client_nonce.size()))) : 0);
+        if (needed <= sizeof(msg_buf)) [[likely]] {
+            char* p = msg_buf;
+            std::memcpy(p, proof.salt.data(), proof.salt.size()); p += proof.salt.size();
+            if (with_colons) *p++ = ':';
+            std::memcpy(p, proof.nonce.data(), proof.nonce.size()); p += proof.nonce.size();
+            if (with_colons && !proof.client_nonce.empty()) {
+                *p++ = ':';
+                std::memcpy(p, proof.client_nonce.data(), proof.client_nonce.size());
+                p += proof.client_nonce.size();
+            }
+            return crypto::Sha384::hash(std::span<const std::uint8_t>(
+                reinterpret_cast<const std::uint8_t*>(msg_buf), static_cast<std::size_t>(p - msg_buf)));
+        }
+        std::string tmp;
+        tmp.reserve(needed);
+        tmp.append(proof.salt);
+        if (with_colons) tmp.push_back(':');
+        tmp.append(proof.nonce);
+        if (with_colons && !proof.client_nonce.empty()) { tmp.push_back(':'); tmp.append(proof.client_nonce); }
+        return crypto::Sha384::hash(tmp);
+    };
+
+    if (!crypto::verify_leading_zero_bits_384(hash_work_input(true), static_cast<std::uint32_t>(proof.difficulty))) {
+        if (!crypto::verify_leading_zero_bits_384(hash_work_input(false), static_cast<std::uint32_t>(proof.difficulty))) {
             throw BusinessError(Rejection::Invalid, "Proof-of-work solution is invalid.");
         }
     }
 
-    auto replay_digest = crypto::Sha384::hash(std::format("{}|{}", scope_key, proof.salt));
+    std::array<std::uint8_t, 48> replay_digest{};
+    if (scope_key.size() + 1 + proof.salt.size() <= sizeof(msg_buf)) [[likely]] {
+        char* p = msg_buf;
+        std::memcpy(p, scope_key.data(), scope_key.size()); p += scope_key.size();
+        *p++ = '|';
+        std::memcpy(p, proof.salt.data(), proof.salt.size()); p += proof.salt.size();
+        replay_digest = crypto::Sha384::hash(std::span<const std::uint8_t>(
+            reinterpret_cast<const std::uint8_t*>(msg_buf), static_cast<std::size_t>(p - msg_buf)));
+    } else {
+        replay_digest = crypto::Sha384::hash(std::format("{}|{}", scope_key, proof.salt));
+    }
     if (db.execute_args(
             "INSERT INTO public.scoped_pow_consumed (digest, expires_at) "
             "VALUES ($1, pg_catalog.clock_timestamp() + interval '10 minutes') ON CONFLICT DO NOTHING",

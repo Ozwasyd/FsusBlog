@@ -1193,49 +1193,126 @@ void SiteTrafficAggregator::flush_drained_to_db(
 void SiteTrafficAggregator::flush_drained_batch_to_db(pg::PgConnection& db, const DrainedTrafficBatch& batch) {
     if (batch.empty()) return;
 
-    // 1. Merge daily HLL sketches + views (typically 1-4 rows per 10s flush; race-free FOR UPDATE)
-    for (const auto& row : batch.daily_summaries) {
-        std::span<const std::uint8_t> init_hll(row.hll.regs.data(), row.hll.regs.size());
-        db.execute_args(
-            "INSERT INTO public.site_traffic_daily_summary (day_utc, is_bot, views, uv_hll) "
-            "VALUES ($1::date, $2, 0, $3) ON CONFLICT (day_utc, is_bot) DO NOTHING",
-            row.bucket, row.is_bot, init_hll);
-        auto existing = db.query_args(
-            "SELECT uv_hll FROM public.site_traffic_daily_summary WHERE day_utc = $1::date AND is_bot = $2 FOR UPDATE",
-            row.bucket, row.is_bot);
-        HyperLogLog4096 merged = row.hll;
-        if (!existing.empty() && !existing[0][0].is_null) {
-            merged.merge_bytes(existing[0][0].as_bytes());
+    // Stage 1: Pipeline all daily & hourly HLL INSERT DO NOTHING + SELECT FOR UPDATE into 1 RTT.
+    const std::size_t n_daily = batch.daily_summaries.size();
+    const std::size_t n_hourly = batch.hourly_summaries.size();
+    std::vector<HyperLogLog4096> merged_daily;
+    std::vector<HyperLogLog4096> merged_hourly;
+    if (n_daily > 0 || n_hourly > 0) {
+        merged_daily.reserve(n_daily);
+        for (const auto& row : batch.daily_summaries) merged_daily.push_back(row.hll);
+        merged_hourly.reserve(n_hourly);
+        for (const auto& row : batch.hourly_summaries) merged_hourly.push_back(row.hll);
+
+        std::vector<std::array<pg::PgParam, 3>> ins_params;
+        ins_params.reserve(n_daily + n_hourly);
+        std::vector<std::array<pg::PgParam, 2>> sel_params;
+        sel_params.reserve(n_daily + n_hourly);
+        std::vector<pg::PgPipelineItem> lock_pipe;
+        lock_pipe.reserve((n_daily + n_hourly) * 2);
+
+        for (std::size_t i = 0; i < n_daily; ++i) {
+            const auto& row = batch.daily_summaries[i];
+            ins_params.push_back({
+                pg::PgParam::text_view(row.bucket),
+                pg::PgParam::boolean(row.is_bot),
+                pg::PgParam::bytea_view(std::span<const std::uint8_t>(row.hll.regs.data(), row.hll.regs.size())),
+            });
+            sel_params.push_back({
+                pg::PgParam::text_view(row.bucket),
+                pg::PgParam::boolean(row.is_bot),
+            });
+            lock_pipe.push_back({
+                "INSERT INTO public.site_traffic_daily_summary (day_utc, is_bot, views, uv_hll) "
+                "VALUES ($1::date, $2, 0, $3) ON CONFLICT (day_utc, is_bot) DO NOTHING",
+                ins_params.back(), {}, true,
+            });
+            lock_pipe.push_back({
+                "SELECT uv_hll FROM public.site_traffic_daily_summary WHERE day_utc = $1::date AND is_bot = $2 FOR UPDATE",
+                sel_params.back(),
+                [&merged_daily, i](const pg::PgRowView& rv) {
+                    if (!rv.is_null(0)) {
+                        if (auto bv = rv.as_bytes_view(0); !bv.empty()) {
+                            merged_daily[i].merge_bytes(bv);
+                        } else {
+                            merged_daily[i].merge_bytes(rv.as_bytes(0));
+                        }
+                    }
+                },
+                true,
+            });
         }
-        std::span<const std::uint8_t> merged_bytes(merged.regs.data(), merged.regs.size());
-        db.execute_args(
-            "UPDATE public.site_traffic_daily_summary SET views = views + $3, uv_hll = $4 "
-            "WHERE day_utc = $1::date AND is_bot = $2",
-            row.bucket, row.is_bot, row.views, merged_bytes);
+        for (std::size_t i = 0; i < n_hourly; ++i) {
+            const auto& row = batch.hourly_summaries[i];
+            ins_params.push_back({
+                pg::PgParam::text_view(row.bucket),
+                pg::PgParam::boolean(row.is_bot),
+                pg::PgParam::bytea_view(std::span<const std::uint8_t>(row.hll.regs.data(), row.hll.regs.size())),
+            });
+            sel_params.push_back({
+                pg::PgParam::text_view(row.bucket),
+                pg::PgParam::boolean(row.is_bot),
+            });
+            lock_pipe.push_back({
+                "INSERT INTO public.site_traffic_hourly (hour_utc, is_bot, views, uv_hll) "
+                "VALUES ($1::timestamptz, $2, 0, $3) ON CONFLICT (hour_utc, is_bot) DO NOTHING",
+                ins_params.back(), {}, true,
+            });
+            lock_pipe.push_back({
+                "SELECT uv_hll FROM public.site_traffic_hourly WHERE hour_utc = $1::timestamptz AND is_bot = $2 FOR UPDATE",
+                sel_params.back(),
+                [&merged_hourly, i](const pg::PgRowView& rv) {
+                    if (!rv.is_null(0)) {
+                        if (auto bv = rv.as_bytes_view(0); !bv.empty()) {
+                            merged_hourly[i].merge_bytes(bv);
+                        } else {
+                            merged_hourly[i].merge_bytes(rv.as_bytes(0));
+                        }
+                    }
+                },
+                true,
+            });
+        }
+        db.execute_pipeline_discard(lock_pipe);
     }
 
-    // 2. Merge hourly HLL sketches + views
-    for (const auto& row : batch.hourly_summaries) {
-        std::span<const std::uint8_t> init_hll(row.hll.regs.data(), row.hll.regs.size());
-        db.execute_args(
-            "INSERT INTO public.site_traffic_hourly (hour_utc, is_bot, views, uv_hll) "
-            "VALUES ($1::timestamptz, $2, 0, $3) ON CONFLICT (hour_utc, is_bot) DO NOTHING",
-            row.bucket, row.is_bot, init_hll);
-        auto existing = db.query_args(
-            "SELECT uv_hll FROM public.site_traffic_hourly WHERE hour_utc = $1::timestamptz AND is_bot = $2 FOR UPDATE",
-            row.bucket, row.is_bot);
-        HyperLogLog4096 merged = row.hll;
-        if (!existing.empty() && !existing[0][0].is_null) {
-            merged.merge_bytes(existing[0][0].as_bytes());
-        }
-        std::span<const std::uint8_t> merged_bytes(merged.regs.data(), merged.regs.size());
-        db.execute_args(
+    // Stage 2: Pipeline all HLL summary UPDATEs + all 5 unnest batch upserts into 1 single RTT.
+    std::vector<pg::PgPipelineItem> write_pipe;
+    write_pipe.reserve(n_daily + n_hourly + 5);
+
+    std::vector<std::array<pg::PgParam, 4>> upd_params;
+    upd_params.reserve(n_daily + n_hourly);
+    for (std::size_t i = 0; i < n_daily; ++i) {
+        const auto& row = batch.daily_summaries[i];
+        upd_params.push_back({
+            pg::PgParam::text_view(row.bucket),
+            pg::PgParam::boolean(row.is_bot),
+            pg::PgParam::i64(row.views),
+            pg::PgParam::bytea_view(std::span<const std::uint8_t>(merged_daily[i].regs.data(), merged_daily[i].regs.size())),
+        });
+        write_pipe.push_back({
+            "UPDATE public.site_traffic_daily_summary SET views = views + $3, uv_hll = $4 "
+            "WHERE day_utc = $1::date AND is_bot = $2",
+            upd_params.back(), {}, true,
+        });
+    }
+    for (std::size_t i = 0; i < n_hourly; ++i) {
+        const auto& row = batch.hourly_summaries[i];
+        upd_params.push_back({
+            pg::PgParam::text_view(row.bucket),
+            pg::PgParam::boolean(row.is_bot),
+            pg::PgParam::i64(row.views),
+            pg::PgParam::bytea_view(std::span<const std::uint8_t>(merged_hourly[i].regs.data(), merged_hourly[i].regs.size())),
+        });
+        write_pipe.push_back({
             "UPDATE public.site_traffic_hourly SET views = views + $3, uv_hll = $4 "
             "WHERE hour_utc = $1::timestamptz AND is_bot = $2",
-            row.bucket, row.is_bot, row.views, merged_bytes);
+            upd_params.back(), {}, true,
+        });
     }
 
     // 3. Batch upsert regions
+    std::array<pg::PgParam, 4> reg_params{};
     if (!batch.regions.empty()) {
         std::vector<std::string> days, regions;
         std::vector<std::int32_t> bots;
@@ -1250,14 +1327,20 @@ void SiteTrafficAggregator::flush_drained_batch_to_db(pg::PgConnection& db, cons
             bots.push_back(r.is_bot ? 1 : 0);
             views.push_back(r.views);
         }
-        db.execute_args(
+        reg_params = {
+            pg::PgParam::date_array(days), pg::PgParam::text_array(regions),
+            pg::PgParam::i32_array(bots), pg::PgParam::i64_array(views),
+        };
+        write_pipe.push_back({
             "INSERT INTO public.site_traffic_daily (day_utc, region, is_bot, views) "
             "SELECT d, r, (b <> 0), v FROM unnest($1::date[], $2::text[], $3::int4[], $4::bigint[]) AS t(d, r, b, v) "
             "ON CONFLICT (day_utc, region, is_bot) DO UPDATE SET views = public.site_traffic_daily.views + EXCLUDED.views",
-            pg::PgDateArray{days}, regions, bots, views);
+            reg_params, {}, true,
+        });
     }
 
     // 4. Batch upsert canonical paths
+    std::array<pg::PgParam, 4> path_params{};
     if (!batch.paths.empty()) {
         std::vector<std::string> days, paths;
         std::vector<std::int32_t> bots;
@@ -1272,14 +1355,20 @@ void SiteTrafficAggregator::flush_drained_batch_to_db(pg::PgConnection& db, cons
             bots.push_back(p.is_bot ? 1 : 0);
             views.push_back(p.views);
         }
-        db.execute_args(
+        path_params = {
+            pg::PgParam::date_array(days), pg::PgParam::text_array(paths),
+            pg::PgParam::i32_array(bots), pg::PgParam::i64_array(views),
+        };
+        write_pipe.push_back({
             "INSERT INTO public.site_traffic_path_daily (day_utc, path, is_bot, views) "
             "SELECT d, p, (b <> 0), v FROM unnest($1::date[], $2::text[], $3::int4[], $4::bigint[]) AS t(d, p, b, v) "
             "ON CONFLICT (day_utc, path, is_bot) DO UPDATE SET views = public.site_traffic_path_daily.views + EXCLUDED.views",
-            pg::PgDateArray{days}, paths, bots, views);
+            path_params, {}, true,
+        });
     }
 
     // 5. Batch upsert referrers
+    std::array<pg::PgParam, 4> ref_params{};
     if (!batch.referrers.empty()) {
         std::vector<std::string> days, domains;
         std::vector<std::int32_t> channels;
@@ -1294,14 +1383,20 @@ void SiteTrafficAggregator::flush_drained_batch_to_db(pg::PgConnection& db, cons
             domains.push_back(rf.domain);
             views.push_back(rf.views);
         }
-        db.execute_args(
+        ref_params = {
+            pg::PgParam::date_array(days), pg::PgParam::i32_array(channels),
+            pg::PgParam::text_array(domains), pg::PgParam::i64_array(views),
+        };
+        write_pipe.push_back({
             "INSERT INTO public.site_traffic_referrer_daily (day_utc, channel, domain, views) "
             "SELECT d, c::smallint, dm, v FROM unnest($1::date[], $2::int4[], $3::text[], $4::bigint[]) AS t(d, c, dm, v) "
             "ON CONFLICT (day_utc, channel, domain) DO UPDATE SET views = public.site_traffic_referrer_daily.views + EXCLUDED.views",
-            pg::PgDateArray{days}, channels, domains, views);
+            ref_params, {}, true,
+        });
     }
 
     // 6. Batch upsert clients
+    std::array<pg::PgParam, 5> cli_params{};
     if (!batch.clients.empty()) {
         std::vector<std::string> days;
         std::vector<std::int32_t> devices, browsers, bots;
@@ -1318,15 +1413,22 @@ void SiteTrafficAggregator::flush_drained_batch_to_db(pg::PgConnection& db, cons
             bots.push_back(c.is_bot ? 1 : 0);
             views.push_back(c.views);
         }
-        db.execute_args(
+        cli_params = {
+            pg::PgParam::date_array(days), pg::PgParam::i32_array(devices),
+            pg::PgParam::i32_array(browsers), pg::PgParam::i32_array(bots),
+            pg::PgParam::i64_array(views),
+        };
+        write_pipe.push_back({
             "INSERT INTO public.site_traffic_client_daily (day_utc, device, browser, is_bot, views) "
             "SELECT d, dv::smallint, br::smallint, (b <> 0), v "
             "FROM unnest($1::date[], $2::int4[], $3::int4[], $4::int4[], $5::bigint[]) AS t(d, dv, br, b, v) "
             "ON CONFLICT (day_utc, device, browser, is_bot) DO UPDATE SET views = public.site_traffic_client_daily.views + EXCLUDED.views",
-            pg::PgDateArray{days}, devices, browsers, bots, views);
+            cli_params, {}, true,
+        });
     }
 
     // 7. Batch upsert per-article regions (JOIN public.article prevents invalid/purged article IDs from aborting flush)
+    std::array<pg::PgParam, 5> ar_params{};
     if (!batch.article_regions.empty()) {
         std::vector<std::string> days, regions;
         std::vector<std::int32_t> article_ids, bots;
@@ -1343,14 +1445,24 @@ void SiteTrafficAggregator::flush_drained_batch_to_db(pg::PgConnection& db, cons
             bots.push_back(ar.is_bot ? 1 : 0);
             views.push_back(ar.views);
         }
-        db.execute_args(
+        ar_params = {
+            pg::PgParam::date_array(days), pg::PgParam::i32_array(article_ids),
+            pg::PgParam::text_array(regions), pg::PgParam::i32_array(bots),
+            pg::PgParam::i64_array(views),
+        };
+        write_pipe.push_back({
             "INSERT INTO public.site_traffic_article_region_daily (day_utc, article_id, region, is_bot, views) "
             "SELECT t.d, t.aid, t.r, (t.b <> 0), t.v "
             "FROM unnest($1::date[], $2::int4[], $3::text[], $4::int4[], $5::bigint[]) AS t(d, aid, r, b, v) "
             "JOIN public.article a ON a.id = t.aid "
             "ON CONFLICT (day_utc, article_id, region, is_bot) DO UPDATE "
             "SET views = public.site_traffic_article_region_daily.views + EXCLUDED.views",
-            pg::PgDateArray{days}, article_ids, regions, bots, views);
+            ar_params, {}, true,
+        });
+    }
+
+    if (!write_pipe.empty()) {
+        db.execute_pipeline_discard(write_pipe);
     }
 }
 

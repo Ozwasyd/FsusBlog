@@ -919,6 +919,9 @@ public:
     // Run application row callbacks before deciding whether to commit.
     std::vector<std::int64_t> commit_with_pipeline(std::span<const PgPipelineItem> items);
     void commit_with_pipeline_discard(std::span<const PgPipelineItem> items);
+    // Fuses items + COMMIT into 1 RTT even when non-throwing on_row callbacks capture RETURNING values.
+    // Callers MUST ensure no on_row callback can throw to abort the transaction.
+    void commit_fused_discard(std::span<const PgPipelineItem> items);
     void rollback() noexcept;
     [[nodiscard]] bool is_active() const noexcept { return active_; }
     [[nodiscard]] PgConnection& connection() noexcept { return conn_; }
@@ -927,7 +930,6 @@ private:
     friend class InstanceLease;
     static bool has_row_callbacks(std::span<const PgPipelineItem> items) noexcept;
     std::vector<std::int64_t> commit_fused(std::span<const PgPipelineItem> items);
-    void commit_fused_discard(std::span<const PgPipelineItem> items);
 
     PgConnection& conn_;
     bool active_ = true;
@@ -1013,6 +1015,7 @@ private:
     std::array<std::size_t, 4> class_caps_{};
     std::array<PaddedAtomicSize, 4> class_active_{};
     alignas(kCacheLine) std::atomic<std::size_t> total_waiters_{0};
+    alignas(kCacheLine) std::atomic<std::size_t> capacity_waiters_{0};
     alignas(kCacheLine) std::atomic<std::uint64_t> fast_idle_mask_{0};
     std::array<std::atomic<bool>, 4> has_first_lease_sample_{};
     std::array<FastSlot, kFastSlotCap> fast_slots_{};
@@ -1028,14 +1031,20 @@ private:
         std::stop_token cancel;
         AsyncReply reply;
         std::int64_t queued_ns;
+        bool counted_capacity = false;
         std::optional<std::stop_callback<AsyncCancelWaker>> wake_on_cancel;
     };
     static constexpr std::size_t AsyncWaitCap = 256;
+    static constexpr std::size_t kMaxAsyncSpawners = 2;
     std::condition_variable async_cv_;
     std::deque<std::unique_ptr<AsyncWait>> async_queue_;
     std::jthread async_worker_;
+    std::condition_variable spawn_cv_;
+    std::deque<std::unique_ptr<AsyncWait>> spawn_queue_;
+    std::array<std::jthread, kMaxAsyncSpawners> spawn_workers_;
     bool async_stopping_ = false;
     void dispatch_async_waiters();
+    void run_async_spawner();
 
     // Recent, approximate per-class telemetry, sampled separately for queue wait and lease hold.
     struct alignas(kCacheLine) LatencyRing {
@@ -1197,6 +1206,12 @@ public:
 
     // Fuses BEGIN + pg_advisory_xact_lock_shared + fail-closed SQL lease guard + items + COMMIT into 1 single PG v3 RTT!
     std::vector<std::int64_t> run_protected_pipeline_on(
+        PgConnection& db,
+        std::span<const PgPipelineItem> items,
+        IsolationLevel level = IsolationLevel::ReadCommitted);
+
+    // Zero-allocation discard variant of run_protected_pipeline_on (skips affected-row vector allocations).
+    void run_protected_pipeline_discard_on(
         PgConnection& db,
         std::span<const PgPipelineItem> items,
         IsolationLevel level = IsolationLevel::ReadCommitted);

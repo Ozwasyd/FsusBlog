@@ -22,17 +22,38 @@ namespace {
     return to_lower_hex(u.bytes);
 }
 
+[[nodiscard]] std::string_view format_media_v2_name(const Uuid& u, char (&buf)[38]) noexcept {
+    to_lower_hex_into(buf, u.bytes);
+    std::memcpy(buf + 32, ".media", 6);
+    return {buf, 38};
+}
+
+[[nodiscard]] std::string_view format_uuid_hyphenated(const Uuid& u, char (&buf)[36]) noexcept {
+    char hex[32];
+    to_lower_hex_into(hex, u.bytes);
+    std::memcpy(buf, hex, 8);
+    buf[8] = '-';
+    std::memcpy(buf + 9, hex + 8, 4);
+    buf[13] = '-';
+    std::memcpy(buf + 14, hex + 12, 4);
+    buf[18] = '-';
+    std::memcpy(buf + 19, hex + 16, 4);
+    buf[23] = '-';
+    std::memcpy(buf + 24, hex + 20, 12);
+    return {buf, 36};
+}
+
 // Opens private media file supporting both V2 naming ({uuid_no_hyphens}.media) and V3 canonical ({uuid_hyphenated})
 [[nodiscard]] std::optional<sys::FileFd> open_private_media_readonly(
     const ServerRuntimeContext& runtime, const Uuid& asset_id, std::size_t* out_size = nullptr) {
     auto root = sys::DirFd::try_open_dir(runtime.capabilities.private_media_root, false);
     if (!root) return std::nullopt;
-    std::string n1 = uuid_no_hyphens(asset_id) + ".media";
-    if (auto f = root->try_open_readonly_no_follow(n1, out_size)) {
+    char n1[38];
+    if (auto f = root->try_open_readonly_no_follow(format_media_v2_name(asset_id, n1), out_size)) {
         return f;
     }
-    std::string n2 = asset_id.to_string();
-    if (auto f = root->try_open_readonly_no_follow(n2, out_size)) {
+    char n2[36];
+    if (auto f = root->try_open_readonly_no_follow(format_uuid_hyphenated(asset_id, n2), out_size)) {
         return f;
     }
     return std::nullopt;
@@ -41,9 +62,11 @@ namespace {
 [[nodiscard]] bool private_media_exists_on_disk(const ServerRuntimeContext& runtime, const Uuid& asset_id) {
     auto root = sys::DirFd::try_open_dir(runtime.capabilities.private_media_root, false);
     if (!root) return false;
-    const auto st1 = root->stat_no_follow(uuid_no_hyphens(asset_id) + ".media");
+    char n1[38];
+    const auto st1 = root->stat_no_follow(format_media_v2_name(asset_id, n1));
     if (st1.exists && st1.is_regular && !st1.is_symlink) return true;
-    const auto st2 = root->stat_no_follow(asset_id.to_string());
+    char n2[36];
+    const auto st2 = root->stat_no_follow(format_uuid_hyphenated(asset_id, n2));
     return st2.exists && st2.is_regular && !st2.is_symlink;
 }
 
@@ -58,7 +81,8 @@ namespace {
 void write_private_media_bytes(const ServerRuntimeContext& runtime, const Uuid& asset_id, std::span<const std::uint8_t> bytes) {
     auto root = sys::DirFd::open_dir(runtime.capabilities.private_media_root, true, true);
     // Write canonical V2 name ({uuid_no_hyphens}.media) and legacy alias so both V2 CLI & V3 readers succeed
-    root.atomic_write_file(asset_id.to_string(), bytes);
+    char name_buf[36];
+    root.atomic_write_file(format_uuid_hyphenated(asset_id, name_buf), bytes);
 }
 
 // =============================================================================
@@ -933,27 +957,69 @@ void materialize_publication_media(
 void run_media_orphan_gc_tick(ServerRuntimeContext& runtime) {
     (void)recover_abandoned_publication_media_staging(runtime, false);
     try {
-        auto conn = runtime.pool.acquire(pg::DbClass::Background);
-        runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            // 1. Delete expired incomplete resumable uploads
-            db.execute(
-                "DELETE FROM public.private_media_upload_part WHERE upload_id IN "
-                "(SELECT id FROM public.private_media_upload WHERE NOT complete AND expires_at < pg_catalog.clock_timestamp())");
-            db.execute(
-                "DELETE FROM public.private_media_upload WHERE NOT complete AND expires_at < pg_catalog.clock_timestamp()");
+        // Read-only 1-RTT probe first: skip protected write tx & advisory lock entirely when idle.
+        bool has_expired_uploads = false;
+        std::vector<Uuid> phase2_ids;
+        {
+            auto probe_conn = runtime.pool.acquire(pg::DbClass::Background);
+            std::array<pg::PgPipelineItem, 2> probe{};
+            probe[0] = {
+                "SELECT EXISTS (SELECT 1 FROM public.private_media_upload "
+                "WHERE NOT complete AND expires_at < pg_catalog.clock_timestamp())",
+                {},
+                [&](const pg::PgRowView& rv) {
+                    if (!rv.is_null(0)) has_expired_uploads = rv.as_bool(0);
+                },
+                true,
+            };
+            probe[1] = {
+                "SELECT id FROM public.private_media WHERE phase = 2 LIMIT 16",
+                {},
+                [&](const pg::PgRowView& rv) {
+                    if (!rv.is_null(0)) phase2_ids.push_back(rv.as_uuid(0));
+                },
+                true,
+            };
+            probe_conn.get().execute_pipeline_discard(probe);
+        }
+        if (!has_expired_uploads && phase2_ids.empty()) return;
 
-            // 2. Finalize phase=2 deleting assets on disk -> phase=3
-            auto del_rows = db.query("SELECT id FROM public.private_media WHERE phase = 2 LIMIT 16 FOR UPDATE SKIP LOCKED");
-            if (!del_rows.empty()) {
-                auto root = sys::DirFd::open_dir(runtime.capabilities.private_media_root, false, false);
-                for (const auto& r : del_rows.rows) {
-                    Uuid aid = r[0].as_uuid();
-                    (void)root.unlink_file(aid.to_string());
-                    (void)root.unlink_file(uuid_no_hyphens(aid) + ".media");
-                    db.execute_args("UPDATE public.private_media SET phase = 3 WHERE id = $1 AND phase = 2", aid);
-                }
+        // Unlink terminal phase=2 files on disk OUTSIDE any DB transaction or lease lock.
+        if (!phase2_ids.empty()) {
+            if (!runtime.lease.is_current()) return;
+            auto root = sys::DirFd::open_dir(runtime.capabilities.private_media_root, false, false);
+            for (const Uuid& aid : phase2_ids) {
+                char n_hyp[36];
+                char n_v2[38];
+                (void)root.unlink_file(format_uuid_hyphenated(aid, n_hyp));
+                (void)root.unlink_file(format_media_v2_name(aid, n_v2));
             }
-        });
+        }
+
+        // Fuse all GC DML + COMMIT into a single protected pipeline RTT.
+        std::vector<pg::PgPipelineItem> pipe;
+        pipe.reserve(3);
+        if (has_expired_uploads) {
+            pipe.push_back({
+                "DELETE FROM public.private_media_upload_part WHERE upload_id IN "
+                "(SELECT id FROM public.private_media_upload WHERE NOT complete AND expires_at < pg_catalog.clock_timestamp())",
+                {}, {}, true,
+            });
+            pipe.push_back({
+                "DELETE FROM public.private_media_upload WHERE NOT complete AND expires_at < pg_catalog.clock_timestamp()",
+                {}, {}, true,
+            });
+        }
+        std::array<pg::PgParam, 1> phase2_param{};
+        if (!phase2_ids.empty()) {
+            phase2_param[0] = pg::PgParam::uuid_array(phase2_ids);
+            pipe.push_back({
+                "UPDATE public.private_media SET phase = 3 WHERE id = ANY($1) AND phase = 2",
+                phase2_param, {}, true,
+            });
+        }
+        auto conn = runtime.pool.acquire(pg::DbClass::Background);
+        runtime.lease.run_protected_pipeline_discard_on(conn.get(), pipe);
     } catch (...) {}
 }
 
@@ -1044,26 +1110,28 @@ void run_document_export_worker_tick(ServerRuntimeContext& runtime, std::stop_to
             auto conn = runtime.pool.acquire(pg::DbClass::Background);
             runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
                 // Cancel, expiry and superseding attempts all win over stale output.
-                constexpr std::string_view predicate =
-                    "WHERE owner_id = $1 AND id = $2 AND started_at = $3::timestamptz "
-                    "AND state = 2 AND expires_at > pg_catalog.clock_timestamp()";
                 if (!ok) {
                     std::array<pg::PgParam, 4> fp = {
-                        pg::PgParam::uuid(job->owner), pg::PgParam::uuid(job->id), pg::PgParam::text(job->started_at),
+                        pg::PgParam::uuid(job->owner), pg::PgParam::uuid(job->id), pg::PgParam::text_view(job->started_at),
                         pg::PgParam::i16(job->revision ? 2 : 1)
                     };
-                    db.execute(std::format(
+                    db.execute(
                         "UPDATE public.author_document_export SET state = 4, failure = $4, "
-                        "finished_at = GREATEST(pg_catalog.clock_timestamp(), started_at) {}", predicate), fp);
+                        "finished_at = GREATEST(pg_catalog.clock_timestamp(), started_at) "
+                        "WHERE owner_id = $1 AND id = $2 AND started_at = $3::timestamptz "
+                        "AND state = 2 AND expires_at > pg_catalog.clock_timestamp()",
+                        fp);
                 } else {
                     std::array<pg::PgParam, 5> sp = {
-                        pg::PgParam::uuid(job->owner), pg::PgParam::uuid(job->id), pg::PgParam::text(job->started_at),
-                        pg::PgParam::bytea(digest), pg::PgParam::bytea(output),
+                        pg::PgParam::uuid(job->owner), pg::PgParam::uuid(job->id), pg::PgParam::text_view(job->started_at),
+                        pg::PgParam::bytea_view(digest), pg::PgParam::bytea_view(output),
                     };
-                    db.execute(std::format(
+                    db.execute(
                         "UPDATE public.author_document_export SET state = 3, failure = 0, "
-                        "finished_at = GREATEST(pg_catalog.clock_timestamp(), started_at), output_digest = $4, output = $5 {}",
-                        predicate), sp);
+                        "finished_at = GREATEST(pg_catalog.clock_timestamp(), started_at), output_digest = $4, output = $5 "
+                        "WHERE owner_id = $1 AND id = $2 AND started_at = $3::timestamptz "
+                        "AND state = 2 AND expires_at > pg_catalog.clock_timestamp()",
+                        sp);
                 }
             });
         }
@@ -1672,8 +1740,10 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
             // Stat without reading up to 32 MiB from disk just to discard it on HEAD!
             auto root = sys::DirFd::try_open_dir(runtime.capabilities.private_media_root, false);
             if (!root) return http::Response::text("Not found.", 404);
-            const auto st1 = root->stat_no_follow(uuid_no_hyphens(*asset_id) + ".media");
-            const auto st2 = st1.exists ? st1 : root->stat_no_follow(asset_id->to_string());
+            char n1[38];
+            char n2[36];
+            const auto st1 = root->stat_no_follow(format_media_v2_name(*asset_id, n1));
+            const auto st2 = st1.exists ? st1 : root->stat_no_follow(format_uuid_hyphenated(*asset_id, n2));
             if (!st2.exists || !st2.is_regular || st2.is_symlink) return http::Response::text("Not found.", 404);
         } else {
             auto bytes = read_private_media_bytes(runtime, *asset_id);

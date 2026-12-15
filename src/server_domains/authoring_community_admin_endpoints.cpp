@@ -2522,35 +2522,47 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
 
     add_reader_route(router, runtime, Method::Get, wire::routes::InboxList, [&runtime, make_inbox_replay_cursor](pg::PgConnection& db, const AuthenticatedActor& actor, const http::Request&) {
         std::array<pg::PgParam, 1> p = {pg::PgParam::uuid(actor.uuid)};
-        auto rows = db.query(
-            "SELECT c.id, c.subject, c.status, c.is_system, c.read_through, c.last_message_at, "
-            "       m.sender, m.body, m.sent_at "
-            "FROM public.inbox_conversation c "
-            "LEFT JOIN public.inbox_message m ON m.conversation_id = c.id AND m.id = c.last_message_id AND NOT m.is_internal "
-            "WHERE c.account_id = $1 ORDER BY c.last_message_id DESC NULLS LAST, c.id DESC LIMIT 50",
-            p);
-        auto seq_cell = db.scalar("SELECT last_sequence FROM public.inbox_delivery WHERE account_id = $1", p);
-        std::int64_t latest_seq = seq_cell ? seq_cell->as_i64() : 0;
         std::vector<contracts::InboxListWireItem> items;
-        for (const auto& r : rows.rows) {
-            contracts::InboxListWireItem it;
-            it.id = r[0].as_i64();
-            it.subject = r[1].as_str();
-            it.status = r[2].as_i32();
-            it.is_system = r[3].as_bool();
-            it.can_reply = (it.status != 2);
-            it.last_message_at_ms = r[5].as_unix_ms();
-            it.updated_at_ms = it.last_message_at_ms;
-            if (!r[6].is_null) {
-                contracts::InboxPreviewWireItem prev;
-                prev.sender = r[6].as_i32();
-                prev.body = r[7].as_str();
-                prev.created_at_ms = r[8].as_unix_ms();
-                prev.name = (prev.sender == 0) ? actor.handle_or_name : "FsusBlog";
-                it.last_message = std::move(prev);
-            }
-            items.push_back(std::move(it));
-        }
+        std::int64_t latest_seq = 0;
+        std::array<pg::PgPipelineItem, 2> pipe = {{
+            {
+                "SELECT c.id, c.subject, c.status, c.is_system, c.read_through, c.last_message_at, "
+                "       m.sender, m.body, m.sent_at "
+                "FROM public.inbox_conversation c "
+                "LEFT JOIN public.inbox_message m ON m.conversation_id = c.id AND m.id = c.last_message_id AND NOT m.is_internal "
+                "WHERE c.account_id = $1 ORDER BY c.last_message_id DESC NULLS LAST, c.id DESC LIMIT 50",
+                p,
+                [&](const pg::PgRowView& rv) {
+                    contracts::InboxListWireItem it;
+                    it.id = rv.as_i64(0);
+                    it.subject = rv.as_str(1);
+                    it.status = rv.as_i32(2);
+                    it.is_system = rv.as_bool(3);
+                    it.can_reply = (it.status != 2);
+                    it.last_message_at_ms = rv.as_unix_ms(5);
+                    it.updated_at_ms = it.last_message_at_ms;
+                    if (!rv.is_null(6)) {
+                        contracts::InboxPreviewWireItem prev;
+                        prev.sender = rv.as_i32(6);
+                        prev.body = rv.as_str(7);
+                        prev.created_at_ms = rv.as_unix_ms(8);
+                        prev.name = (prev.sender == 0) ? actor.handle_or_name : "FsusBlog";
+                        it.last_message = std::move(prev);
+                    }
+                    items.push_back(std::move(it));
+                },
+                true,
+            },
+            {
+                "SELECT last_sequence FROM public.inbox_delivery WHERE account_id = $1",
+                p,
+                [&](const pg::PgRowView& rv) {
+                    if (!rv.is_null(0)) latest_seq = rv.as_i64(0);
+                },
+                true,
+            },
+        }};
+        db.execute_pipeline_discard(pipe);
         auto resp = http::Response::aeds_owned(
             contracts::encode_inbox_list_frame(items, static_cast<std::int32_t>(items.size())));
         resp.set_no_store();
@@ -2769,13 +2781,12 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
     router.add_websocket(wire::routes::InboxStream, http::WebSocketHandler{
         .authorize = [&runtime](const http::Request& req, http::Response& reject_resp) {
             try {
-                auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-                (void)runtime.require_reader(conn.get(), req);
-                return true;
-            } catch (...) {
-                reject_resp = http::Response::aeds_error(401, "Authentication required.", {}, req.trace_id);
-                return false;
-            }
+                if (runtime.optional_reader_pooled(req, pg::DbClass::AuthSession).has_value()) {
+                    return true;
+                }
+            } catch (...) {}
+            reject_resp = http::Response::aeds_error(401, "Authentication required.", {}, req.trace_id);
+            return false;
         },
         .on_open = [&runtime](std::shared_ptr<http::WebSocketConnection> ws, const http::Request& req) {
             try {
@@ -2795,8 +2806,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
     router.add_websocket(wire::routes::AdminInboxQueueWake, http::WebSocketHandler{
         .authorize = [&runtime](const http::Request& req, http::Response& reject_resp) {
             try {
-                auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-                (void)runtime.require_admin(conn.get(), req, false);
+                (void)runtime.require_admin_pooled(req, false, pg::DbClass::AuthSession);
                 return true;
             } catch (...) {
                 reject_resp = http::Response::aeds_error(401, "Administrator authentication required.", {}, req.trace_id);

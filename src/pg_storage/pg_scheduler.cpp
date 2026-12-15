@@ -29,6 +29,7 @@ struct PgQueryScheduler::Impl {
         std::uint64_t key = 0;
         std::size_t dense_pos = 0;
         int fd = -1;
+        std::int8_t armed_events = -1; // -1=unarmed, 0=read-only, 1=read+write
         bool needs_slice = true;
         bool active = false;
     };
@@ -91,6 +92,7 @@ struct PgQueryScheduler::Impl {
         sl.cancel = {};
         sl.fd = -1;
         sl.key = 0;
+        sl.armed_events = -1;
         sl.active = false;
         release_free_slot(idx);
         state_.fetch_sub(1, std::memory_order_acq_rel);
@@ -128,10 +130,15 @@ struct PgQueryScheduler::Impl {
         }
         sl.needs_slice = step == Step::Yield;
         if (!sl.needs_slice) {
-            try {
-                poller.queue_modify(sl.fd, sl.key, true, step == Step::NeedReadWrite);
-            } catch (...) {
-                retire_slot(idx, std::current_exception());
+            const bool want_write = (step == Step::NeedReadWrite);
+            const std::int8_t desired = want_write ? 1 : 0;
+            if (sl.armed_events != desired) {
+                try {
+                    poller.queue_modify(sl.fd, sl.key, true, want_write);
+                    sl.armed_events = desired;
+                } catch (...) {
+                    retire_slot(idx, std::current_exception());
+                }
             }
         }
     }
@@ -150,6 +157,7 @@ struct PgQueryScheduler::Impl {
                 Slot& sl = slots[idx];
                 sl.key = (++serial << 8) | static_cast<std::uint64_t>(idx);
                 sl.dense_pos = active_count;
+                sl.armed_events = -1;
                 sl.active = true;
                 active_slots[active_count++] = idx;
             }
@@ -165,18 +173,23 @@ struct PgQueryScheduler::Impl {
                 if (active_count > 0) {
                     auto now = Clock::now();
                     bool advanced_any = false;
-                    // Iterate backwards so swap-with-last removal in retire_slot never skips an element!
+                    int timeout_ms = -1;
+                    // Single pass computes min timeout while advancing due/yielding slots (zero 2nd scan when idle!).
                     for (std::size_t i = active_count; i > 0; --i) {
                         const std::uint8_t idx = active_slots[i - 1];
                         const Slot& sl = slots[idx];
                         if (sl.needs_slice || sl.cancel.stop_requested() || now >= sl.deadline) {
                             advance_slot(idx);
                             advanced_any = true;
+                        } else if (!advanced_any) {
+                            const auto delay = std::chrono::ceil<std::chrono::milliseconds>(sl.deadline - now).count();
+                            const int wait = static_cast<int>(std::clamp<std::int64_t>(delay, 0, 60'000));
+                            timeout_ms = timeout_ms < 0 ? wait : std::min(timeout_ms, wait);
                         }
                     }
-                    int timeout_ms = -1;
-                    if (active_count > 0) {
-                        if (advanced_any) now = Clock::now();
+                    if (advanced_any && active_count > 0) {
+                        timeout_ms = -1;
+                        now = Clock::now();
                         for (std::size_t i = 0; i < active_count; ++i) {
                             const Slot& sl = slots[active_slots[i]];
                             if (sl.needs_slice) {

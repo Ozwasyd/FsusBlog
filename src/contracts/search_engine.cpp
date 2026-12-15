@@ -421,16 +421,18 @@ private:
 };
 
 // =============================================================================
-// 65,536-entry Flat BMP Normalization Table (fuses V1 TextNormalizer single-array
-// O(1) lookup for fullwidth ASCII + Unicode 17 case folding + SC/TC CJK folding!)
+// 65,536-entry Compact 128 KiB Flat BMP Normalization Table (fuses V1
+// TextNormalizer single-array O(1) lookup for fullwidth ASCII + Unicode 17
+// case folding + SC/TC CJK folding in half the L2 footprint!).
 // =============================================================================
 struct AnalyzerTables {
-    static constexpr std::uint32_t kMultiFlag = 0x80000000u;
+    static constexpr std::uint16_t kFallbackSentinel = 0xFFFFu;
 
-    // For cp <= 0xFFFF: if (bmp_map[cp] & kMultiFlag) == 0, maps directly to single char32_t in 1 cache hit!
-    // Otherwise lower bits index into multi_folds[idx].
-    std::vector<std::uint32_t> bmp_map;
-    std::vector<std::u32string> multi_folds;
+    // For cp <= 0xFFFF: if bmp_map[cp] != kFallbackSentinel, maps directly to
+    // single BMP char32_t in 1 L1/L2 hit (128 KiB total). Multi-char folds and
+    // rare BMP->supplementary mappings fall back to bmp_fallback[cp].
+    std::vector<std::uint16_t> bmp_map;
+    std::unordered_map<std::uint16_t, std::u32string> bmp_fallback;
     std::unordered_map<char32_t, std::u32string> supp_case_fold;
     std::unordered_map<char32_t, char32_t> supp_tc_to_sc;
     alignas(64) std::array<std::uint32_t, 16> stopword_hashes{};
@@ -471,7 +473,12 @@ struct AnalyzerTables {
             if (cp >= 0xFF01 && cp <= 0xFF5E) mapped = cp - 0xFF01 + 0x0021;
             else if (cp == 0x3000) mapped = U' ';
             if (mapped >= U'A' && mapped <= U'Z') mapped = mapped - U'A' + U'a';
-            t.bmp_map[cp] = mapped;
+            if (mapped < kFallbackSentinel) {
+                t.bmp_map[cp] = static_cast<std::uint16_t>(mapped);
+            } else {
+                t.bmp_map[cp] = kFallbackSentinel;
+                t.bmp_fallback.emplace(static_cast<std::uint16_t>(cp), std::u32string(1, static_cast<char32_t>(mapped)));
+            }
         }
 
         std::unordered_map<char32_t, std::u32string> raw_case_fold;
@@ -542,10 +549,15 @@ struct AnalyzerTables {
             }
         }
 
-        // Bake TC->SC & CaseFolding into the flat 65,536-entry BMP table
+        // Bake TC->SC & CaseFolding into the compact 128 KiB BMP table
         for (const auto& [kcp, vcp] : raw_tc_to_sc) {
             if (kcp < 65536) {
-                t.bmp_map[static_cast<std::size_t>(kcp)] = static_cast<std::uint32_t>(vcp);
+                if (vcp < kFallbackSentinel) {
+                    t.bmp_map[static_cast<std::size_t>(kcp)] = static_cast<std::uint16_t>(vcp);
+                } else {
+                    t.bmp_map[static_cast<std::size_t>(kcp)] = kFallbackSentinel;
+                    t.bmp_fallback[static_cast<std::uint16_t>(kcp)] = std::u32string(1, vcp);
+                }
             } else {
                 t.supp_tc_to_sc[kcp] = vcp;
             }
@@ -558,12 +570,12 @@ struct AnalyzerTables {
                 else chained.push_back(fc);
             }
             if (src < 65536) {
-                if (chained.size() == 1) {
-                    t.bmp_map[static_cast<std::size_t>(src)] = static_cast<std::uint32_t>(chained[0]);
+                if (chained.size() == 1 && chained[0] < kFallbackSentinel) {
+                    t.bmp_map[static_cast<std::size_t>(src)] = static_cast<std::uint16_t>(chained[0]);
+                    t.bmp_fallback.erase(static_cast<std::uint16_t>(src));
                 } else {
-                    std::uint32_t idx = static_cast<std::uint32_t>(t.multi_folds.size());
-                    t.multi_folds.push_back(std::move(chained));
-                    t.bmp_map[static_cast<std::size_t>(src)] = kMultiFlag | idx;
+                    t.bmp_map[static_cast<std::size_t>(src)] = kFallbackSentinel;
+                    t.bmp_fallback[static_cast<std::uint16_t>(src)] = std::move(chained);
                 }
             } else {
                 t.supp_case_fold.emplace(src, std::move(chained));
@@ -582,13 +594,16 @@ struct AnalyzerTables {
 
     inline void fold_append(char32_t cp, std::u32string& out) const {
         if (cp < 65536) {
-            std::uint32_t entry = bmp_map[static_cast<std::size_t>(cp)];
-            if ((entry & kMultiFlag) == 0) {
+            const std::uint16_t entry = bmp_map[static_cast<std::size_t>(cp)];
+            if (entry != kFallbackSentinel) {
                 out.push_back(static_cast<char32_t>(entry));
                 return;
             }
-            const auto& multi = multi_folds[entry & ~kMultiFlag];
-            out.append(multi.data(), multi.size());
+            if (auto it = bmp_fallback.find(static_cast<std::uint16_t>(cp)); it != bmp_fallback.end()) {
+                out.append(it->second.data(), it->second.size());
+                return;
+            }
+            out.push_back(cp);
             return;
         }
         if (auto it = supp_case_fold.find(cp); it != supp_case_fold.end()) {
@@ -674,11 +689,12 @@ struct TokenSpan {
     return true;
 }
 
-consteval std::array<std::uint8_t, 128> build_ascii_word_fold_lut() noexcept {
-    std::array<std::uint8_t, 128> t{};
+consteval std::array<std::uint8_t, 256> build_ascii_word_fold_lut() noexcept {
+    std::array<std::uint8_t, 256> t{};
     for (int c = 'a'; c <= 'z'; ++c) t[static_cast<std::size_t>(c)] = static_cast<std::uint8_t>(c);
     for (int c = 'A'; c <= 'Z'; ++c) t[static_cast<std::size_t>(c)] = static_cast<std::uint8_t>(c - 'A' + 'a');
     for (int c = '0'; c <= '9'; ++c) t[static_cast<std::size_t>(c)] = static_cast<std::uint8_t>(c);
+    for (std::size_t c = 128; c < 256; ++c) t[c] = 0xFFu;
     return t;
 }
 
@@ -688,42 +704,48 @@ void tokenize_text_into(std::string_view text, bool is_query, int& io_pos, std::
     tokens.clear();
     const auto& tables = AnalyzerTables::instance();
 
-    // Pure-ASCII zero-MappedChar fast path (skips 256 KiB BMP table lookups & MappedChar vector alloc!)
-    if (is_pure_ascii_swar(text)) [[likely]] {
-        const std::size_t want = text.size() / 5 + 8;
-        if (tokens.capacity() < want) tokens.reserve(want);
-        char word_buf[128];
-        const auto* p = reinterpret_cast<const std::uint8_t*>(text.data());
-        const std::size_t n = text.size();
-        std::size_t i = 0;
-        while (i < n && tokens.size() < 32768) {
-            std::uint8_t fc = AsciiWordFoldLut[p[i]];
-            if (fc == 0) { ++i; continue; }
-            std::size_t start = i;
-            std::size_t wlen = 0;
-            while (i < n && wlen < 128) {
-                std::uint8_t lc = AsciiWordFoldLut[p[i]];
-                if (lc == 0) break;
-                word_buf[wlen++] = static_cast<char>(lc);
-                ++i;
-            }
-            if (wlen > 0) {
-                std::uint32_t h = hash_term(std::string_view(word_buf, wlen));
-                tokens.push_back(TokenSpan{
-                    h, io_pos++, 1, start, i, tables.is_stopword(h)
-                });
-            }
+    // Single-pass ASCII-first fast path: avoids redundant full-text ASCII pre-scan
+    // AND skips BMP table + TokenizeScratch completely for pure-ASCII text or leading ASCII spans!
+    const std::size_t want = text.size() / 5 + 8;
+    if (tokens.capacity() < want) tokens.reserve(want);
+    char word_buf[128];
+    const auto* p = reinterpret_cast<const std::uint8_t*>(text.data());
+    const std::size_t n = text.size();
+    std::size_t i = 0;
+    while (i < n && tokens.size() < 32768) {
+        const std::uint8_t fc = AsciiWordFoldLut[p[i]];
+        if (fc == 0) { ++i; continue; }
+        if (fc == 0xFFu) [[unlikely]] break;
+        const std::size_t start = i;
+        std::size_t wlen = 0;
+        bool hit_non_ascii = false;
+        while (i < n && wlen < 128) {
+            const std::uint8_t lc = AsciiWordFoldLut[p[i]];
+            if (lc == 0) break;
+            if (lc == 0xFFu) [[unlikely]] { hit_non_ascii = true; break; }
+            word_buf[wlen++] = static_cast<char>(lc);
+            ++i;
         }
-        return;
+        if (hit_non_ascii) [[unlikely]] {
+            i = start; // Rewind to start of mixed ASCII+UTF-8 word (e.g., "café").
+            break;
+        }
+        if (wlen > 0) {
+            const std::uint32_t h = hash_term(std::string_view(word_buf, wlen));
+            tokens.push_back(TokenSpan{
+                h, io_pos++, 1, start, i, tables.is_stopword(h)
+            });
+        }
     }
+    if (i >= n || tokens.size() >= 32768) [[likely]] return;
 
-    // Streaming non-ASCII / CJK tokenizer (thread_local scratch + single-encode stack CJK UTF-8!)
+    // Streaming non-ASCII / CJK tokenizer starting right at the first non-ASCII byte `i`
     using MappedChar = TokenizeScratch::MappedChar;
     thread_local TokenizeScratch tscratch;
     tscratch.reset();
 
-    const std::size_t want = text.size() / 4 + 8;
-    if (tokens.capacity() < want) tokens.reserve(want);
+    const std::size_t want_utf8 = text.size() / 4 + 8;
+    if (tokens.capacity() < want_utf8) tokens.reserve(want_utf8);
 
     std::string& word_scratch = tscratch.word_scratch;
     bool in_word = false;
@@ -827,15 +849,22 @@ void tokenize_text_into(std::string_view text, bool is_query, int& io_pos, std::
         }
     };
 
-    std::size_t idx = 0;
+    std::size_t idx = i;
     std::u32string& folded_buf = tscratch.folded_buf;
     while (idx < text.size() && tokens.size() < 32768) {
-        std::size_t start_b = idx;
-        char32_t raw_cp = next_utf8_cp(text, idx);
-        std::size_t end_b = idx;
+        const std::size_t start_b = idx;
+        const auto b0 = static_cast<std::uint8_t>(text[idx]);
+        if (b0 < 0x80) [[likely]] {
+            ++idx;
+            const char32_t fcp = (b0 >= 'A' && b0 <= 'Z') ? static_cast<char32_t>(b0 + 32) : static_cast<char32_t>(b0);
+            consume_cp(fcp, start_b, idx);
+            continue;
+        }
+        const char32_t raw_cp = next_utf8_cp(text, idx);
+        const std::size_t end_b = idx;
         if (raw_cp < 65536) {
-            std::uint32_t entry = tables.bmp_map[static_cast<std::size_t>(raw_cp)];
-            if ((entry & AnalyzerTables::kMultiFlag) == 0) {
+            const std::uint16_t entry = tables.bmp_map[static_cast<std::size_t>(raw_cp)];
+            if (entry != AnalyzerTables::kFallbackSentinel) [[likely]] {
                 consume_cp(static_cast<char32_t>(entry), start_b, end_b);
                 continue;
             }
@@ -959,12 +988,19 @@ void stream_utf8_tokens(std::string_view text, bool is_query, OnToken&& on_token
     std::size_t idx = 0;
     std::u32string& folded_buf = tscratch.folded_buf;
     while (idx < text.size() && !stopped) {
-        std::size_t start_b = idx;
-        char32_t raw_cp = next_utf8_cp(text, idx);
-        std::size_t end_b = idx;
+        const std::size_t start_b = idx;
+        const auto b0 = static_cast<std::uint8_t>(text[idx]);
+        if (b0 < 0x80) [[likely]] {
+            ++idx;
+            const char32_t fcp = (b0 >= 'A' && b0 <= 'Z') ? static_cast<char32_t>(b0 + 32) : static_cast<char32_t>(b0);
+            consume_cp(fcp, start_b, idx);
+            continue;
+        }
+        const char32_t raw_cp = next_utf8_cp(text, idx);
+        const std::size_t end_b = idx;
         if (raw_cp < 65536) {
-            std::uint32_t entry = tables.bmp_map[static_cast<std::size_t>(raw_cp)];
-            if ((entry & AnalyzerTables::kMultiFlag) == 0) {
+            const std::uint16_t entry = tables.bmp_map[static_cast<std::size_t>(raw_cp)];
+            if (entry != AnalyzerTables::kFallbackSentinel) [[likely]] {
                 consume_cp(static_cast<char32_t>(entry), start_b, end_b);
                 continue;
             }
@@ -2020,8 +2056,8 @@ struct AsciiQueryFilter {
 }
 
 // =============================================================================
-// 16-Shard Bounded LRU + SingleFlight Public Search Result Cache (512 entries / 8 MiB)
-// with zero-allocation transparent string_view lookup across index & pending maps.
+// 16-Shard Wait-Free RCU Read + Bounded LRU + SingleFlight Search Result Cache
+// (512 entries / 8 MiB): zero-lock wait-free hits on reactor & worker threads!
 // =============================================================================
 struct BoundedSearchFrameCache {
     using Frame = PublicSearchEngine::CachedFrame;
@@ -2032,9 +2068,21 @@ struct BoundedSearchFrameCache {
     static constexpr std::size_t MaxBytesPerShard = MaxBytes / NumShards;
 
     struct LruNode {
-        std::string key;
+        std::size_t hash = 0;
+        std::shared_ptr<const std::string> key;
         std::shared_ptr<const Frame> value;
         std::size_t retained_bytes = 0;
+    };
+
+    struct PublishedEntry {
+        std::shared_ptr<const std::string> key;
+        std::shared_ptr<const Frame> value;
+    };
+
+    struct ShardSnap {
+        alignas(64) std::array<std::size_t, MaxEntriesPerShard> hashes{};
+        std::size_t count = 0;
+        std::array<PublishedEntry, MaxEntriesPerShard> entries{};
     };
 
     struct InFlight {
@@ -2046,6 +2094,7 @@ struct BoundedSearchFrameCache {
     };
 
     struct alignas(kCacheLine) Shard {
+        WaitFreeStripedRcu<ShardSnap, 16, 8> rcu;
         FastParkingMutex mu;
         std::list<LruNode> lru;
         std::unordered_map<std::string_view, std::list<LruNode>::iterator, TransparentStringHash, std::equal_to<>> index;
@@ -2058,13 +2107,41 @@ struct BoundedSearchFrameCache {
     static void evict_oldest(Shard& sh) {
         auto& victim = sh.lru.back();
         sh.total_bytes -= victim.retained_bytes;
-        sh.index.erase(victim.key);
+        sh.index.erase(std::string_view(*victim.key));
         sh.lru.pop_back();
+    }
+
+    static void publish_snapshot_locked(Shard& sh) {
+        auto snap = std::make_shared<ShardSnap>();
+        std::size_t n = 0;
+        for (const auto& node : sh.lru) {
+            if (n >= MaxEntriesPerShard) break;
+            snap->hashes[n] = node.hash;
+            snap->entries[n] = PublishedEntry{node.key, node.value};
+            ++n;
+        }
+        snap->count = n;
+        sh.rcu.store(std::move(snap));
+    }
+
+    [[nodiscard]] static std::shared_ptr<const Frame> lookup_waitfree(
+        const Shard& sh, std::size_t h, std::string_view key) noexcept {
+        auto g = sh.rcu.read_guard();
+        const auto* snap = g.get();
+        if (!snap) return nullptr;
+        const std::size_t n = snap->count;
+        for (std::size_t i = 0; i < n; ++i) {
+            if (snap->hashes[i] == h && *snap->entries[i].key == key) [[likely]] {
+                return snap->entries[i].value;
+            }
+        }
+        return nullptr;
     }
 
     bool charge_gzip(std::string_view key, const Frame& frame, std::size_t capacity) {
         if (capacity > MaxBytesPerShard - frame.raw.capacity()) return false;
-        Shard& sh = shards_[std::hash<std::string_view>{}(key) & (NumShards - 1)];
+        const std::size_t h = std::hash<std::string_view>{}(key);
+        Shard& sh = shards_[h & (NumShards - 1)];
         std::lock_guard lk(sh.mu);
         const auto found = sh.index.find(key);
         if (found == sh.index.end() || found->second->value.get() != &frame) {
@@ -2072,24 +2149,29 @@ struct BoundedSearchFrameCache {
         }
         const auto entry = found->second;
         sh.lru.splice(sh.lru.begin(), sh.lru, entry);
-        while (sh.total_bytes + capacity > MaxBytesPerShard) evict_oldest(sh);
+        bool evicted = false;
+        while (sh.total_bytes + capacity > MaxBytesPerShard) {
+            evict_oldest(sh);
+            evicted = true;
+        }
         entry->retained_bytes += capacity;
         sh.total_bytes += capacity;
+        if (evicted) publish_snapshot_locked(sh);
         return true;
     }
 
     std::shared_ptr<const Frame> try_get_nonblocking(std::string_view key) noexcept {
-        Shard& sh = shards_[std::hash<std::string_view>{}(key) & (NumShards - 1)];
-        if (!sh.mu.try_lock()) return nullptr;
-        std::unique_lock lk(sh.mu, std::adopt_lock);
-        auto it = sh.index.find(key);
-        return it == sh.index.end() ? nullptr : it->second->value;
+        const std::size_t h = std::hash<std::string_view>{}(key);
+        return lookup_waitfree(shards_[h & (NumShards - 1)], h, key);
     }
 
-    std::shared_ptr<const Frame> get_or_compute(
-        std::string_view key,
-        const std::function<std::vector<std::uint8_t>()>& compute_fn) {
-        Shard& sh = shards_[std::hash<std::string_view>{}(key) & (NumShards - 1)];
+    template <typename ComputeFn>
+    std::shared_ptr<const Frame> get_or_compute(std::string_view key, ComputeFn&& compute_fn) {
+        const std::size_t h = std::hash<std::string_view>{}(key);
+        Shard& sh = shards_[h & (NumShards - 1)];
+        if (auto hit = lookup_waitfree(sh, h, key)) [[likely]] {
+            return hit;
+        }
         std::shared_ptr<InFlight> flight;
         bool is_leader = false;
         {
@@ -2136,8 +2218,10 @@ struct BoundedSearchFrameCache {
                         evict_oldest(sh);
                     }
                     sh.total_bytes += capacity;
-                    sh.lru.push_front(LruNode{std::string(key), produced, capacity});
-                    sh.index.emplace(std::string_view(sh.lru.front().key), sh.lru.begin());
+                    auto owned_key = std::make_shared<const std::string>(key);
+                    sh.lru.push_front(LruNode{h, owned_key, produced, capacity});
+                    sh.index.emplace(std::string_view(*owned_key), sh.lru.begin());
+                    publish_snapshot_locked(sh);
                 }
             }
         }
@@ -3238,12 +3322,15 @@ SearchPageResult PublicSearchEngine::search_page(
                         step <<= 1;
                     }
                     std::size_t lo_b = blk + 1;
-                    std::size_t hi_b = std::min(n_bs, blk + step + 1);
-                    while (lo_b < hi_b) {
-                        std::size_t mid = lo_b + ((hi_b - lo_b) >> 1);
-                        if (blk_max_docs[mid] < target) lo_b = mid + 1;
-                        else hi_b = mid;
+                    const std::size_t hi_b = std::min(n_bs, blk + step + 1);
+                    std::size_t len_b = hi_b - lo_b;
+                    while (len_b > 1) {
+                        const std::size_t half = len_b >> 1;
+                        const std::size_t mid = lo_b + half;
+                        lo_b = (blk_max_docs[mid] < target) ? mid : lo_b;
+                        len_b -= half;
                     }
+                    if (lo_b < hi_b && blk_max_docs[lo_b] < target) ++lo_b;
                     blk = lo_b;
                 }
             }
@@ -3253,14 +3340,17 @@ SearchPageResult PublicSearchEngine::search_page(
                 return;
             }
             std::size_t lo = std::max(pos + 1, blk << 6);
-            std::size_t hi = std::min(n_ps, (blk + 1) << 6);
+            const std::size_t hi = std::min(n_ps, (blk + 1) << 6);
             if (lo < hi && doc_ids[lo] < target) {
                 ++lo;
-                while (lo < hi) {
-                    std::size_t mid = lo + ((hi - lo) >> 1);
-                    if (doc_ids[mid] < target) lo = mid + 1;
-                    else hi = mid;
+                std::size_t len = hi - lo;
+                while (len > 1) {
+                    const std::size_t half = len >> 1;
+                    const std::size_t mid = lo + half;
+                    lo = (doc_ids[mid] < target) ? mid : lo;
+                    len -= half;
                 }
+                if (lo < hi && doc_ids[lo] < target) ++lo;
             }
             pos = lo;
             if (pos < n_ps) {
@@ -3378,11 +3468,16 @@ SearchPageResult PublicSearchEngine::search_page(
                     [[maybe_unused]] const float min_tf = (cut_d > 0.0) ? static_cast<float>(cut_d / idf) : 0.0f;
                     std::size_t k = s;
 #if defined(__aarch64__) || defined(__ARM_NEON)
+                    alignas(16) static constexpr std::uint32_t kLaneBits[4] = {1u, 2u, 4u, 8u};
                     const float32x4_t vmin = vdupq_n_f32(min_tf);
+                    const uint32x4_t vbits = vld1q_u32(kLaneBits);
                     for (; k + 4 <= e; k += 4) {
                         const uint32x4_t cmp = vcgeq_f32(vld1q_f32(cur.tf_norms + k), vmin);
                         if (vmaxvq_u32(cmp) == 0u) continue;
-                        for (std::size_t j = 0; j < 4; ++j) {
+                        std::uint32_t mask = vaddvq_u32(vandq_u32(cmp, vbits));
+                        while (mask != 0u) {
+                            const unsigned j = static_cast<unsigned>(std::countr_zero(mask));
+                            mask &= mask - 1u;
                             const double sc = static_cast<double>(cur.tf_norms[k + j]) * idf;
                             if (sc >= heap_ptr[0].score - 1e-9) {
                                 push_top_k(seg_docs[cur.doc_ids[k + j]], sc, tier);
@@ -3392,14 +3487,14 @@ SearchPageResult PublicSearchEngine::search_page(
 #elif defined(__x86_64__) || defined(_M_X64)
                     const __m128 vmin = _mm_set1_ps(min_tf);
                     for (; k + 4 <= e; k += 4) {
-                        int mask = _mm_movemask_ps(_mm_cmpge_ps(_mm_loadu_ps(cur.tf_norms + k), vmin));
-                        if (mask == 0) continue;
-                        for (std::size_t j = 0; j < 4; ++j) {
-                            if ((mask & (1 << j)) != 0) {
-                                const double sc = static_cast<double>(cur.tf_norms[k + j]) * idf;
-                                if (sc >= heap_ptr[0].score - 1e-9) {
-                                    push_top_k(seg_docs[cur.doc_ids[k + j]], sc, tier);
-                                }
+                        std::uint32_t mask = static_cast<std::uint32_t>(_mm_movemask_ps(_mm_cmpge_ps(_mm_loadu_ps(cur.tf_norms + k), vmin)));
+                        if (mask == 0u) continue;
+                        while (mask != 0u) {
+                            const unsigned j = static_cast<unsigned>(std::countr_zero(mask));
+                            mask &= mask - 1u;
+                            const double sc = static_cast<double>(cur.tf_norms[k + j]) * idf;
+                            if (sc >= heap_ptr[0].score - 1e-9) {
+                                push_top_k(seg_docs[cur.doc_ids[k + j]], sc, tier);
                             }
                         }
                     }
@@ -3503,16 +3598,80 @@ SearchPageResult PublicSearchEngine::search_page(
                                     checked_blk_valid = false;
                                     continue;
                                 }
-                                // Sparse SoA doc_id intersection with zero float / AnalyzedDoc loads!
+                                // Vectorized 4x4 SIMD sparse SoA doc_id intersection with zero float / AnalyzedDoc loads!
                                 std::size_t p0 = c0.pos;
                                 std::size_t p1 = c1.pos;
                                 const std::uint32_t* d0_arr = c0.doc_ids;
                                 const std::uint32_t* d1_arr = c1.doc_ids;
+                                auto trim_end = [checked_blk_until](const std::uint32_t* arr, std::size_t lo, std::size_t hi) noexcept {
+                                    if (lo < hi && arr[hi - 1] > checked_blk_until) {
+                                        std::size_t len = hi - lo;
+                                        while (len > 1) {
+                                            const std::size_t half = len >> 1;
+                                            const std::size_t mid = lo + half;
+                                            lo = (arr[mid] <= checked_blk_until) ? mid : lo;
+                                            len -= half;
+                                        }
+                                        if (lo < hi && arr[lo] <= checked_blk_until) ++lo;
+                                        return lo;
+                                    }
+                                    return hi;
+                                };
+                                const std::size_t lim0 = trim_end(d0_arr, p0, e0);
+                                const std::size_t lim1 = trim_end(d1_arr, p1, e1);
                                 std::int32_t live = 0;
-                                while (p0 < e0 && p1 < e1) {
+#if defined(__aarch64__) || defined(__ARM_NEON)
+                                alignas(16) static constexpr std::uint32_t kLaneBitsI[4] = {1u, 2u, 4u, 8u};
+                                const uint32x4_t vbits_i = vld1q_u32(kLaneBitsI);
+                                while (p0 + 4 <= lim0 && p1 + 4 <= lim1) {
+                                    const uint32x4_t a = vld1q_u32(d0_arr + p0);
+                                    const uint32x4_t b = vld1q_u32(d1_arr + p1);
+                                    uint32x4_t m = vceqq_u32(a, vdupq_laneq_u32(b, 0));
+                                    m = vorrq_u32(m, vceqq_u32(a, vdupq_laneq_u32(b, 1)));
+                                    m = vorrq_u32(m, vceqq_u32(a, vdupq_laneq_u32(b, 2)));
+                                    m = vorrq_u32(m, vceqq_u32(a, vdupq_laneq_u32(b, 3)));
+                                    if (all_alive) {
+                                        live -= vaddvq_s32(vreinterpretq_s32_u32(m));
+                                    } else if (vmaxvq_u32(m) != 0u) {
+                                        std::uint32_t mask = vaddvq_u32(vandq_u32(m, vbits_i));
+                                        while (mask != 0u) {
+                                            const unsigned j = static_cast<unsigned>(std::countr_zero(mask));
+                                            mask &= mask - 1u;
+                                            if (sref.is_alive(d0_arr[p0 + j])) ++live;
+                                        }
+                                    }
+                                    const std::uint32_t a_last = d0_arr[p0 + 3];
+                                    const std::uint32_t b_last = d1_arr[p1 + 3];
+                                    p0 += (a_last <= b_last) ? 4 : 0;
+                                    p1 += (b_last <= a_last) ? 4 : 0;
+                                }
+#elif defined(__x86_64__) || defined(_M_X64)
+                                while (p0 + 4 <= lim0 && p1 + 4 <= lim1) {
+                                    const __m128i a = _mm_loadu_si128(reinterpret_cast<const __m128i*>(d0_arr + p0));
+                                    const __m128i b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(d1_arr + p1));
+                                    __m128i m = _mm_cmpeq_epi32(a, _mm_shuffle_epi32(b, _MM_SHUFFLE(0, 0, 0, 0)));
+                                    m = _mm_or_si128(m, _mm_cmpeq_epi32(a, _mm_shuffle_epi32(b, _MM_SHUFFLE(1, 1, 1, 1))));
+                                    m = _mm_or_si128(m, _mm_cmpeq_epi32(a, _mm_shuffle_epi32(b, _MM_SHUFFLE(2, 2, 2, 2))));
+                                    m = _mm_or_si128(m, _mm_cmpeq_epi32(a, _mm_shuffle_epi32(b, _MM_SHUFFLE(3, 3, 3, 3))));
+                                    std::uint32_t mask = static_cast<std::uint32_t>(_mm_movemask_ps(_mm_castsi128_ps(m)));
+                                    if (all_alive) {
+                                        live += std::popcount(mask);
+                                    } else {
+                                        while (mask != 0u) {
+                                            const unsigned j = static_cast<unsigned>(std::countr_zero(mask));
+                                            mask &= mask - 1u;
+                                            if (sref.is_alive(d0_arr[p0 + j])) ++live;
+                                        }
+                                    }
+                                    const std::uint32_t a_last = d0_arr[p0 + 3];
+                                    const std::uint32_t b_last = d1_arr[p1 + 3];
+                                    p0 += (a_last <= b_last) ? 4 : 0;
+                                    p1 += (b_last <= a_last) ? 4 : 0;
+                                }
+#endif
+                                while (p0 < lim0 && p1 < lim1) {
                                     const std::uint32_t v0 = d0_arr[p0];
                                     const std::uint32_t v1 = d1_arr[p1];
-                                    if (v0 > checked_blk_until || v1 > checked_blk_until) break;
                                     if (v0 == v1) {
                                         if (all_alive || sref.is_alive(v0)) ++live;
                                         ++p0;
@@ -3525,10 +3684,10 @@ SearchPageResult PublicSearchEngine::search_page(
                                 }
                                 total_matched += live;
                                 primary_matched += live;
-                                c0.pos = p0;
-                                if (p0 < c0.n_ps) { c0.cur_doc = d0_arr[p0]; c0.blk = p0 >> 6; } else c0.cur_doc = kSentinelDoc;
-                                c1.pos = p1;
-                                if (p1 < c1.n_ps) { c1.cur_doc = d1_arr[p1]; c1.blk = p1 >> 6; } else c1.cur_doc = kSentinelDoc;
+                                c0.pos = lim0;
+                                if (lim0 < c0.n_ps) { c0.cur_doc = d0_arr[lim0]; c0.blk = lim0 >> 6; } else c0.cur_doc = kSentinelDoc;
+                                c1.pos = lim1;
+                                if (lim1 < c1.n_ps) { c1.cur_doc = d1_arr[lim1]; c1.blk = lim1 >> 6; } else c1.cur_doc = kSentinelDoc;
                                 checked_blk_valid = false;
                                 continue;
                             }
@@ -3643,36 +3802,51 @@ SearchPageResult PublicSearchEngine::search_page(
         }
 
         // Adaptive Fast Path 3: General Multi-Term (3+ terms) Document-at-a-Time (DAAT) Block-Max WAND
-        // Block-granularity UB caching (checks block_ub ONCE per 64-doc block boundary instead of every doc!)
+        // Sorts compact 8-byte (cur_doc, idx) OrderSlots instead of copying 88-byte SegTermCursor structs!
         const bool can_match_primary = (active_n >= required_primary);
         bool all_idf_pos = true;
         for (std::size_t ci = 0; ci < active_n; ++ci) {
             if (cursors[ci].idf <= 0.0) { all_idf_pos = false; break; }
         }
+        struct OrderSlot {
+            std::uint32_t cur_doc;
+            std::uint32_t idx;
+        };
+        OrderSlot stack_order[32];
+        std::vector<OrderSlot> overflow_order;
+        OrderSlot* order = stack_order;
+        if (active_n > 32) {
+            overflow_order.resize(active_n);
+            order = overflow_order.data();
+        }
+        for (std::size_t ci = 0; ci < active_n; ++ci) {
+            order[ci] = OrderSlot{cursors[ci].cur_doc, static_cast<std::uint32_t>(ci)};
+        }
+
         std::uint32_t checked_blk_until = 0;
         bool checked_blk_valid = false;
         double checked_blk_ub = 0.0;
 
         while (active_n > 0) {
-            // Compact any exhausted cursors in-place (zero std::erase_if!)
+            // Compact any exhausted cursors in-place on 8-byte OrderSlots
             for (std::size_t ci = active_n; ci > 0; --ci) {
-                if (cursors[ci - 1].exhausted()) [[unlikely]] {
-                    if (ci - 1 != active_n - 1) cursors[ci - 1] = cursors[active_n - 1];
+                if (order[ci - 1].cur_doc == kSentinelDoc) [[unlikely]] {
+                    if (ci - 1 != active_n - 1) order[ci - 1] = order[active_n - 1];
                     --active_n;
                     checked_blk_valid = false;
                 }
             }
             if (active_n == 0) break;
 
-            // Inline insertion sort active cursors by cached cur_doc
+            // Inline insertion sort 8-byte OrderSlots by cur_doc (zero 88-byte cursor copies or indirections!)
             for (std::size_t ci = 1; ci < active_n; ++ci) {
-                SegTermCursor key = cursors[ci];
+                const OrderSlot key = order[ci];
                 std::size_t cj = ci;
-                while (cj > 0 && cursors[cj - 1].cur_doc > key.cur_doc) {
-                    cursors[cj] = cursors[cj - 1];
+                while (cj > 0 && order[cj - 1].cur_doc > key.cur_doc) {
+                    order[cj] = order[cj - 1];
                     --cj;
                 }
-                cursors[cj] = key;
+                order[cj] = key;
             }
 
             const double thresh = current_primary_threshold();
@@ -3682,29 +3856,34 @@ SearchPageResult PublicSearchEngine::search_page(
                     pruned_any_block = true;
                     break;
                 }
-                const std::uint32_t max_doc = cursors[active_n - 1].cur_doc;
-                if (cursors[0].cur_doc < max_doc) {
+                const std::uint32_t max_doc = order[active_n - 1].cur_doc;
+                if (order[0].cur_doc < max_doc) {
                     if (all_idf_pos) {
                         double ub = 0.0;
-                        for (std::size_t ci = 0; ci < active_n; ++ci) ub += cursors[ci].max_score;
+                        for (std::size_t ci = 0; ci < active_n; ++ci) ub += cursors[order[ci].idx].max_score;
                         if (ub < thresh - 1e-9) {
                             pruned_any_block = true;
                             break;
                         }
                     }
-                    for (std::size_t ci = 0; ci < active_n; ++ci) cursors[ci].advance_to(max_doc);
+                    for (std::size_t ci = 0; ci < active_n; ++ci) {
+                        auto& c = cursors[order[ci].idx];
+                        c.advance_to(max_doc);
+                        order[ci].cur_doc = c.cur_doc;
+                    }
                     checked_blk_valid = false;
                     continue;
                 }
                 // All cursors aligned at `cand_doc` — recompute 64-doc block-max UB ONLY on block boundary transitions!
-                const std::uint32_t cand_doc = cursors[0].cur_doc;
+                const std::uint32_t cand_doc = order[0].cur_doc;
                 if (all_idf_pos) {
                     if (!checked_blk_valid || cand_doc > checked_blk_until) [[unlikely]] {
                         double block_ub = 0.0;
                         std::uint32_t min_blk_end = kSentinelDoc;
                         for (std::size_t ci = 0; ci < active_n; ++ci) {
-                            block_ub += cursors[ci].current_block_max();
-                            min_blk_end = std::min(min_blk_end, cursors[ci].current_block_end_doc());
+                            const auto& c = cursors[order[ci].idx];
+                            block_ub += c.current_block_max();
+                            min_blk_end = std::min(min_blk_end, c.current_block_end_doc());
                         }
                         checked_blk_ub = block_ub;
                         checked_blk_until = min_blk_end;
@@ -3712,9 +3891,13 @@ SearchPageResult PublicSearchEngine::search_page(
                     }
                     if (checked_blk_ub < thresh - 1e-9) {
                         pruned_any_block = true;
-                        std::uint32_t skip_to = (checked_blk_until < kSentinelDoc) ? (checked_blk_until + 1) : checked_blk_until;
-                        std::uint32_t target = std::max(cand_doc + 1, skip_to);
-                        for (std::size_t ci = 0; ci < active_n; ++ci) cursors[ci].advance_to(target);
+                        const std::uint32_t skip_to = (checked_blk_until < kSentinelDoc) ? (checked_blk_until + 1) : checked_blk_until;
+                        const std::uint32_t target = std::max(cand_doc + 1, skip_to);
+                        for (std::size_t ci = 0; ci < active_n; ++ci) {
+                            auto& c = cursors[order[ci].idx];
+                            c.advance_to(target);
+                            order[ci].cur_doc = c.cur_doc;
+                        }
                         checked_blk_valid = false;
                         continue;
                     }
@@ -3722,8 +3905,10 @@ SearchPageResult PublicSearchEngine::search_page(
                 // Evaluate candidate doc
                 double score = 0.0;
                 for (std::size_t ci = 0; ci < active_n; ++ci) {
-                    score += static_cast<double>(cursors[ci].tf_norm()) * cursors[ci].idf;
-                    cursors[ci].step_one();
+                    auto& c = cursors[order[ci].idx];
+                    score += static_cast<double>(c.tf_norm()) * c.idf;
+                    c.step_one();
+                    order[ci].cur_doc = c.cur_doc;
                 }
                 if (all_alive || sref.is_alive(cand_doc)) [[likely]] {
                     if (!has_filter) [[likely]] {
@@ -3747,14 +3932,16 @@ SearchPageResult PublicSearchEngine::search_page(
             }
 
             // Standard DAAT union pass (collects both Primary and Relaxed while heap has room or exact mode active)
-            const std::uint32_t cand_doc = cursors[0].cur_doc;
+            const std::uint32_t cand_doc = order[0].cur_doc;
             double score = 0.0;
             std::uint32_t matched_terms = 0;
             for (std::size_t ci = 0; ci < active_n; ++ci) {
-                if (cursors[ci].cur_doc == cand_doc) {
-                    score += static_cast<double>(cursors[ci].tf_norm()) * cursors[ci].idf;
+                if (order[ci].cur_doc == cand_doc) {
+                    auto& c = cursors[order[ci].idx];
+                    score += static_cast<double>(c.tf_norm()) * c.idf;
                     ++matched_terms;
-                    cursors[ci].step_one();
+                    c.step_one();
+                    order[ci].cur_doc = c.cur_doc;
                 } else {
                     break;
                 }

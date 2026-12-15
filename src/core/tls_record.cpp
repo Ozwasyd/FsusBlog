@@ -1892,8 +1892,22 @@ bool Tls13TcpClient::feed_encrypted(
     std::span<const std::uint8_t> wire_rx,
     std::vector<std::uint8_t>& out_app_plain,
     std::vector<std::uint8_t>& out_wire_tx) {
+    std::size_t unused = 0;
+    return feed_encrypted_into(wire_rx, nullptr, unused, 0, out_app_plain, out_wire_tx);
+}
+
+bool Tls13TcpClient::feed_encrypted_into(
+    std::span<const std::uint8_t> wire_rx,
+    std::uint8_t* dst,
+    std::size_t& dst_end,
+    std::size_t dst_cap,
+    std::vector<std::uint8_t>& overflow_plain,
+    std::vector<std::uint8_t>& out_wire_tx) {
     if (failed_) return false;
     if (peer_closed_) return true;
+    if (dst_end > dst_cap || (!dst && dst_cap != 0)) {
+        return fail("Invalid TLS output buffer");
+    }
     RecordInput input(wire_rx, wire_rx_buf_);
     std::span<const std::uint8_t> record;
     alignas(16) std::array<std::uint8_t, kMaxRecordPlaintext + 1> plain;
@@ -1914,16 +1928,23 @@ bool Tls13TcpClient::feed_encrypted(
         }
         auto& keys = complete_ ? rx_app_keys_ : rx_hs_keys_;
         if (!keys.active || record.size() < 22) return fail("Invalid encrypted TLS record");
-        const auto opened = open_tls_record(keys, record, plain.data(), fragmented);
+        const std::size_t pt_len = record.size() - 5 - 16;
+        const bool direct = complete_ && overflow_plain.empty() && pt_len <= dst_cap - dst_end;
+        std::uint8_t* target = direct ? (dst + dst_end) : plain.data();
+        const auto opened = open_tls_record(keys, record, target, fragmented);
         if (opened.error) return fail("Invalid TLS inner plaintext");
         if (opened.type == kRecApplicationData && complete_) [[likely]] {
-            out_app_plain.insert(out_app_plain.end(), plain.data(), plain.data() + opened.size);
+            if (direct) {
+                dst_end += opened.size;
+            } else {
+                overflow_plain.insert(overflow_plain.end(), target, target + opened.size);
+            }
             continue;
         }
         const bool handshake = opened.type == kRecHandshake;
-        const bool close = opened.type == kRecAlert && opened.size == 2 && plain[1] == kAlertCloseNotify;
-        const bool ok = handshake && process_handshake_bytes(std::span(plain).first(opened.size), true, out_wire_tx);
-        sec::secure_zero(plain.data(), record.size() - 5 - 16);
+        const bool close = opened.type == kRecAlert && opened.size == 2 && target[1] == kAlertCloseNotify;
+        const bool ok = handshake && process_handshake_bytes(std::span<const std::uint8_t>(target, opened.size), true, out_wire_tx);
+        sec::secure_zero(target, pt_len);
         if (handshake) {
             if (!ok) return false;
         } else if (close) {

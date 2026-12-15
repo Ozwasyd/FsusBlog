@@ -20,6 +20,7 @@ module;
 #include <sys/uio.h>
 #include <sys/un.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 #if defined(__APPLE__)
@@ -210,11 +211,12 @@ class PersistentCpuBatchPool {
 public:
     PersistentCpuBatchPool() noexcept = default;
     ~PersistentCpuBatchPool() noexcept {
-        {
-            std::lock_guard lk(mu_);
-            stop_ = true;
+        stop_.store(true, std::memory_order_release);
+        const std::size_t n = workers_.size();
+        for (std::size_t w = 1; w <= n; ++w) {
+            worker_slots_[w].gen.fetch_add(1, std::memory_order_release);
+            worker_slots_[w].gen.notify_one();
         }
-        cv_.notify_all();
         for (auto& t : workers_) {
             if (t.joinable()) t.join();
         }
@@ -247,31 +249,35 @@ public:
             return;
         }
 
-        {
-            std::lock_guard lk(mu_);
-            active_thunk_ = thunk;
-            active_ctx_ = ctx;
-            active_count_ = count;
-            active_helpers_ = active_helpers;
-            // Use chunk=1 for heavy/medium batches (<= 512 items, e.g. SLH-DSA 16-leaf subtrees & FORS)
-            // so slower Efficiency cores on heterogeneous CPUs never stall the tail with multi-item chunks.
-            active_chunk_ = (count <= 512)
-                ? 1
-                : std::clamp<std::size_t>(count / ((active_helpers + 1) * 16), 1, 16);
-            next_idx_.store(0, std::memory_order_relaxed);
-            remaining_helpers_.store(active_helpers, std::memory_order_relaxed);
-            errors_.fill(nullptr);
-            ++gen_;
+        active_thunk_ = thunk;
+        active_ctx_ = ctx;
+        active_count_ = count;
+        // Use chunk=1 for heavy/medium batches (<= 512 items, e.g. SLH-DSA 16-leaf subtrees & FORS)
+        // so slower Efficiency cores on heterogeneous CPUs never stall the tail with multi-item chunks.
+        active_chunk_ = (count <= 512)
+            ? 1
+            : std::clamp<std::size_t>(count / ((active_helpers + 1) * 16), 1, 16);
+        next_idx_.store(0, std::memory_order_relaxed);
+        remaining_helpers_.store(active_helpers, std::memory_order_relaxed);
+        errors_.fill(nullptr);
+
+        // Targeted per-worker atomic wakeup: wakes ONLY 1..active_helpers (zero mutex, zero notify_all thundering herd!).
+        for (std::size_t w = 1; w <= active_helpers; ++w) {
+            worker_slots_[w].gen.fetch_add(1, std::memory_order_release);
+            worker_slots_[w].gen.notify_one();
         }
-        cv_.notify_all();
 
         drain_work(0, thunk, ctx, count, active_chunk_);
 
-        {
-            std::unique_lock lk(mu_);
-            done_cv_.wait(lk, [this]() {
-                return remaining_helpers_.load(std::memory_order_acquire) == 0;
-            });
+        // Brief spin before atomic futex/ulock wait keeps sub-microsecond completion latency.
+        std::size_t rem = remaining_helpers_.load(std::memory_order_acquire);
+        for (int spin = 0; rem != 0 && spin < 64; ++spin) {
+            cpu_relax();
+            rem = remaining_helpers_.load(std::memory_order_acquire);
+        }
+        while (rem != 0) {
+            remaining_helpers_.wait(rem, std::memory_order_acquire);
+            rem = remaining_helpers_.load(std::memory_order_acquire);
         }
 
         for (std::size_t i = 0; i <= active_helpers; ++i) {
@@ -280,6 +286,18 @@ public:
     }
 
 private:
+    static inline void cpu_relax() noexcept {
+#if defined(__aarch64__)
+        asm volatile("yield" ::: "memory");
+#elif defined(__x86_64__) || defined(_M_X64)
+        asm volatile("pause" ::: "memory");
+#endif
+    }
+
+    struct alignas(kCacheLine) WorkerSlot {
+        std::atomic<std::uint64_t> gen{0};
+    };
+
     void drain_work(std::size_t wid, void (*thunk)(void*, std::size_t), void* ctx, std::size_t count, std::size_t chunk) noexcept {
         try {
             const std::size_t step = std::max<std::size_t>(1, chunk);
@@ -301,45 +319,40 @@ private:
         // not QOS_CLASS_UTILITY (which pins helper threads onto slower Efficiency cores).
         (void)::pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
 #endif
+        auto& slot_gen = worker_slots_[wid].gen;
         std::uint64_t my_gen = 0;
         for (;;) {
-            void (*thunk)(void*, std::size_t) = nullptr;
-            void* ctx = nullptr;
-            std::size_t count = 0;
-            std::size_t chunk = 4;
-            {
-                std::unique_lock lk(mu_);
-                cv_.wait(lk, [&]() { return stop_ || gen_ != my_gen; });
-                if (stop_) return;
-                my_gen = gen_;
-                if (wid > active_helpers_) continue;
-                thunk = active_thunk_;
-                ctx = active_ctx_;
-                count = active_count_;
-                chunk = active_chunk_;
+            std::uint64_t g = slot_gen.load(std::memory_order_acquire);
+            if (g == my_gen) {
+                for (int spin = 0; spin < 32; ++spin) {
+                    cpu_relax();
+                    g = slot_gen.load(std::memory_order_acquire);
+                    if (g != my_gen) break;
+                }
+                while (g == my_gen) {
+                    slot_gen.wait(my_gen, std::memory_order_acquire);
+                    g = slot_gen.load(std::memory_order_acquire);
+                }
             }
-            drain_work(wid, thunk, ctx, count, chunk);
+            if (stop_.load(std::memory_order_acquire)) return;
+            my_gen = g;
+            drain_work(wid, active_thunk_, active_ctx_, active_count_, active_chunk_);
             if (remaining_helpers_.fetch_sub(1, std::memory_order_acq_rel) == 1) {
-                std::lock_guard lk(mu_);
-                done_cv_.notify_one();
+                remaining_helpers_.notify_one();
             }
         }
     }
 
     std::mutex caller_mu_;
-    std::mutex mu_;
-    std::condition_variable cv_;
-    std::condition_variable done_cv_;
     std::vector<std::thread> workers_;
-    bool stop_ = false;
-    std::uint64_t gen_ = 0;
+    std::atomic<bool> stop_{false};
+    alignas(kCacheLine) std::array<WorkerSlot, kMaxBatchWorkers> worker_slots_{};
     void (*active_thunk_)(void*, std::size_t) = nullptr;
     void* active_ctx_ = nullptr;
     std::size_t active_count_ = 0;
-    std::size_t active_helpers_ = 0;
     std::size_t active_chunk_ = 4;
-    std::atomic<std::size_t> next_idx_{0};
-    std::atomic<std::size_t> remaining_helpers_{0};
+    alignas(kCacheLine) std::atomic<std::size_t> next_idx_{0};
+    alignas(kCacheLine) std::atomic<std::size_t> remaining_helpers_{0};
     std::array<std::exception_ptr, kMaxBatchWorkers> errors_{};
 };
 
@@ -868,8 +881,10 @@ std::optional<FileFd> DirFd::try_open_readonly_no_follow(
 
 FileFd DirFd::create_exclusive_0600(std::string_view rel_name) const {
     validate_rel_name(rel_name);
-    std::string name(rel_name);
-    int fd = ::openat(fd_, name.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
+    char name_buf[256];
+    std::memcpy(name_buf, rel_name.data(), rel_name.size());
+    name_buf[rel_name.size()] = '\0';
+    int fd = ::openat(fd_, name_buf, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0600);
     if (fd < 0) {
         if (errno == EEXIST) throw BusinessError(Rejection::Conflict, "File already exists.");
         throw std::runtime_error("openat exclusive create failed");
@@ -879,9 +894,11 @@ FileFd DirFd::create_exclusive_0600(std::string_view rel_name) const {
 
 FileFd DirFd::open_readwrite_no_follow(std::string_view rel_name, bool create_0600) const {
     validate_rel_name(rel_name);
-    std::string name(rel_name);
+    char name_buf[256];
+    std::memcpy(name_buf, rel_name.data(), rel_name.size());
+    name_buf[rel_name.size()] = '\0';
     int flags = O_RDWR | O_CLOEXEC | O_NOFOLLOW | (create_0600 ? O_CREAT : 0);
-    int fd = ::openat(fd_, name.c_str(), flags, 0600);
+    int fd = ::openat(fd_, name_buf, flags, 0600);
     if (fd < 0) {
         if (errno == ENOENT) throw BusinessError(Rejection::NotFound, "Object not found.");
         throw std::runtime_error("openat readwrite failed");
@@ -891,22 +908,26 @@ FileFd DirFd::open_readwrite_no_follow(std::string_view rel_name, bool create_06
 
 DirFd DirFd::open_subdir_no_follow(std::string_view rel_name, bool create_0700) const {
     validate_rel_name(rel_name);
-    std::string name(rel_name);
+    char name_buf[256];
+    std::memcpy(name_buf, rel_name.data(), rel_name.size());
+    name_buf[rel_name.size()] = '\0';
     if (create_0700) {
-        if (::mkdirat(fd_, name.c_str(), 0700) != 0 && errno != EEXIST) {
+        if (::mkdirat(fd_, name_buf, 0700) != 0 && errno != EEXIST) {
             throw std::runtime_error("mkdirat failed");
         }
     }
-    int sub = ::openat(fd_, name.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
+    int sub = ::openat(fd_, name_buf, O_RDONLY | O_DIRECTORY | O_CLOEXEC | O_NOFOLLOW);
     if (sub < 0) throw std::runtime_error("openat subdir failed");
     return DirFd(sub);
 }
 
 StatInfo DirFd::stat_no_follow(std::string_view rel_name) const {
     validate_rel_name(rel_name);
-    std::string name(rel_name);
+    char name_buf[256];
+    std::memcpy(name_buf, rel_name.data(), rel_name.size());
+    name_buf[rel_name.size()] = '\0';
     struct stat st{};
-    if (::fstatat(fd_, name.c_str(), &st, AT_SYMLINK_NOFOLLOW) != 0) {
+    if (::fstatat(fd_, name_buf, &st, AT_SYMLINK_NOFOLLOW) != 0) {
         return StatInfo{};
     }
     return stat_from_struct(st);
@@ -916,7 +937,14 @@ void DirFd::atomic_write_file(std::string_view rel_name, std::span<const std::ui
     validate_rel_name(rel_name);
     std::array<std::uint8_t, 8> rnd{};
     fill_entropy(rnd);
-    std::string tmp_name = std::format(".tmp.{}.{}", rel_name, to_lower_hex(rnd));
+    char hex_buf[16];
+    to_lower_hex_into(hex_buf, rnd);
+    std::string tmp_name;
+    tmp_name.reserve(6 + rel_name.size() + 16);
+    tmp_name.append(".tmp.", 5);
+    tmp_name.append(rel_name);
+    tmp_name.push_back('.');
+    tmp_name.append(hex_buf, 16);
     try {
         {
             auto f = create_exclusive_0600(tmp_name);
@@ -934,8 +962,12 @@ void DirFd::atomic_write_file(std::string_view rel_name, std::span<const std::ui
 void DirFd::rename_within(std::string_view from_rel, std::string_view to_rel) const {
     validate_rel_name(from_rel);
     validate_rel_name(to_rel);
-    std::string f(from_rel), t(to_rel);
-    if (::renameat(fd_, f.c_str(), fd_, t.c_str()) != 0) {
+    char f_buf[256], t_buf[256];
+    std::memcpy(f_buf, from_rel.data(), from_rel.size());
+    f_buf[from_rel.size()] = '\0';
+    std::memcpy(t_buf, to_rel.data(), to_rel.size());
+    t_buf[to_rel.size()] = '\0';
+    if (::renameat(fd_, f_buf, fd_, t_buf) != 0) {
         throw std::runtime_error("renameat failed");
     }
 }
@@ -944,8 +976,12 @@ bool DirFd::install_staged_immutable(
     const DirFd& src_dir, std::string_view src_rel, std::string_view dst_rel) const {
     validate_rel_name(src_rel);
     validate_rel_name(dst_rel);
-    std::string s(src_rel), d(dst_rel);
-    if (::linkat(src_dir.fd_, s.c_str(), fd_, d.c_str(), 0) == 0) {
+    char s_buf[256], d_buf[256];
+    std::memcpy(s_buf, src_rel.data(), src_rel.size());
+    s_buf[src_rel.size()] = '\0';
+    std::memcpy(d_buf, dst_rel.data(), dst_rel.size());
+    d_buf[dst_rel.size()] = '\0';
+    if (::linkat(src_dir.fd_, s_buf, fd_, d_buf, 0) == 0) {
         (void)src_dir.unlink_file(src_rel);
         return true;
     }
@@ -956,7 +992,7 @@ bool DirFd::install_staged_immutable(
         return false;
     }
     if (err == EPERM || err == EOPNOTSUPP || err == ENOTSUP) {
-        if (::renameat(src_dir.fd_, s.c_str(), fd_, d.c_str()) == 0) {
+        if (::renameat(src_dir.fd_, s_buf, fd_, d_buf) == 0) {
             return true;
         }
     }
@@ -965,8 +1001,10 @@ bool DirFd::install_staged_immutable(
 
 bool DirFd::unlink_file(std::string_view rel_name) const {
     validate_rel_name(rel_name);
-    std::string name(rel_name);
-    if (::unlinkat(fd_, name.c_str(), 0) == 0) return true;
+    char name_buf[256];
+    std::memcpy(name_buf, rel_name.data(), rel_name.size());
+    name_buf[rel_name.size()] = '\0';
+    if (::unlinkat(fd_, name_buf, 0) == 0) return true;
     if (errno == ENOENT) return false;
     throw std::runtime_error("unlinkat failed");
 }
@@ -995,9 +1033,17 @@ std::vector<std::string> DirFd::list_entries() const {
 }
 
 StatInfo stat_path(std::string_view path, bool follow_symlinks) {
-    std::string p(path);
     struct stat st{};
-    int rc = follow_symlinks ? ::stat(p.c_str(), &st) : ::lstat(p.c_str(), &st);
+    int rc = -1;
+    if (path.size() < 512) [[likely]] {
+        char p_buf[512];
+        std::memcpy(p_buf, path.data(), path.size());
+        p_buf[path.size()] = '\0';
+        rc = follow_symlinks ? ::stat(p_buf, &st) : ::lstat(p_buf, &st);
+    } else {
+        std::string p(path);
+        rc = follow_symlinks ? ::stat(p.c_str(), &st) : ::lstat(p.c_str(), &st);
+    }
     if (rc != 0) return StatInfo{};
     return stat_from_struct(st);
 }

@@ -225,6 +225,7 @@ void append_utf8_codepoint(std::string& out, std::uint32_t cp) {
 struct JsonParseArena {
     std::vector<std::uint64_t> obj_hashes;
     std::vector<std::uint32_t> dup_ht_stage;
+    std::string key_esc;
 };
 
 inline JsonParseArena& tls_parse_arena() {
@@ -534,7 +535,6 @@ private:
                 std::size_t dup_mask = 0;
                 std::uint64_t bloom = 0;
                 bool key0_hashed = false;
-                std::string key_esc;
 
                 auto cleanup_obj = [&]() noexcept {
                     if (dup_size != 0) {
@@ -555,12 +555,12 @@ private:
                     std::string_view key_sv;
                     const bool is_fast_key = try_parse_ascii_string_view(key_sv);
                     if (!is_fast_key) [[unlikely]] {
-                        key_esc.clear();
-                        if (!parse_string_into(key_esc)) {
+                        arena_.key_esc.clear();
+                        if (!parse_string_into(arena_.key_esc)) {
                             cleanup_obj();
                             return false;
                         }
-                        key_sv = key_esc;
+                        key_sv = arena_.key_esc;
                     }
                     const std::size_t cur_cnt = obj.size();
                     if (opts_.reject_duplicate_keys && cur_cnt != 0) {
@@ -626,7 +626,7 @@ private:
                             std::forward_as_tuple(key_sv.data(), key_sv.size()),
                             std::forward_as_tuple());
                     } else {
-                        obj.emplace_back(std::move(key_esc), Value{});
+                        obj.emplace_back(std::move(arena_.key_esc), Value{});
                     }
                     if (!parse_value_into(obj.back().second, depth + 1)) {
                         cleanup_obj();
@@ -864,7 +864,57 @@ public:
                 p_ += n + 2;
                 return;
             }
-        } else if (n < 64 && avail() >= n + 2) [[likely]] {
+        } else if (n >= 16 && n < 256 && avail() >= n + 2) [[likely]] {
+#if defined(__aarch64__) || defined(__ARM_NEON)
+            const uint8x16_t v_ctrl = vdupq_n_u8(0x20u);
+            const uint8x16_t v_quot = vdupq_n_u8('"');
+            const uint8x16_t v_bsl  = vdupq_n_u8('\\');
+            char* dst = p_ + 1;
+            uint8x16_t acc = vdupq_n_u8(0);
+            std::size_t off = 0;
+            for (; off + 16 <= n; off += 16) {
+                const uint8x16_t v = vld1q_u8(reinterpret_cast<const std::uint8_t*>(data + off));
+                vst1q_u8(reinterpret_cast<std::uint8_t*>(dst + off), v);
+                acc = vorrq_u8(acc, vorrq_u8(vorrq_u8(vcltq_u8(v, v_ctrl), vceqq_u8(v, v_quot)), vceqq_u8(v, v_bsl)));
+            }
+            if (off < n) {
+                const uint8x16_t v = vld1q_u8(reinterpret_cast<const std::uint8_t*>(data + n - 16));
+                vst1q_u8(reinterpret_cast<std::uint8_t*>(dst + n - 16), v);
+                acc = vorrq_u8(acc, vorrq_u8(vorrq_u8(vcltq_u8(v, v_ctrl), vceqq_u8(v, v_quot)), vceqq_u8(v, v_bsl)));
+            }
+            if (vmaxvq_u8(acc) == 0u) [[likely]] {
+                p_[0] = '"';
+                p_[n + 1] = '"';
+                p_ += n + 2;
+                return;
+            }
+#elif (defined(__x86_64__) || defined(_M_X64)) && defined(__SSE2__)
+            const __m128i v_quot = _mm_set1_epi8('"');
+            const __m128i v_bsl  = _mm_set1_epi8('\\');
+            const __m128i v_ctrl = _mm_set1_epi8(0x1F);
+            const __m128i zero = _mm_setzero_si128();
+            char* dst = p_ + 1;
+            __m128i acc = zero;
+            std::size_t off = 0;
+            for (; off + 16 <= n; off += 16) {
+                const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data + off));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + off), v);
+                const __m128i is_ctrl = _mm_cmpeq_epi8(_mm_subs_epu8(v, v_ctrl), zero);
+                acc = _mm_or_si128(acc, _mm_or_si128(_mm_or_si128(is_ctrl, _mm_cmpeq_epi8(v, v_quot)), _mm_cmpeq_epi8(v, v_bsl)));
+            }
+            if (off < n) {
+                const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data + n - 16));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + n - 16), v);
+                const __m128i is_ctrl = _mm_cmpeq_epi8(_mm_subs_epu8(v, v_ctrl), zero);
+                acc = _mm_or_si128(acc, _mm_or_si128(_mm_or_si128(is_ctrl, _mm_cmpeq_epi8(v, v_quot)), _mm_cmpeq_epi8(v, v_bsl)));
+            }
+            if (_mm_movemask_epi8(acc) == 0) [[likely]] {
+                p_[0] = '"';
+                p_[n + 1] = '"';
+                p_ += n + 2;
+                return;
+            }
+#else
             const std::size_t sp = find_json_special(data, 0, n);
             if (sp == n) [[likely]] {
                 *p_++ = '"';
@@ -873,6 +923,7 @@ public:
                 *p_++ = '"';
                 return;
             }
+#endif
         }
         push('"');
         std::size_t pos = 0;
