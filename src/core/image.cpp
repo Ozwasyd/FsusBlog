@@ -635,7 +635,7 @@ consteval std::array<std::uint8_t, 64> make_zigzag_transposed() noexcept {
 }
 inline constexpr std::array<std::uint8_t, 64> ZigZag_T = make_zigzag_transposed();
 
-struct JpegDcHuffTable {
+struct JpegHuffBase {
     static constexpr int FastBits = 9;
     static constexpr int FastSize = 1 << FastBits;
     bool present = false;
@@ -646,12 +646,25 @@ struct JpegDcHuffTable {
     std::array<std::uint8_t, 256> vals;
 };
 
-struct JpegAcHuffTable : JpegDcHuffTable {
-    static constexpr int FastAcBits = 10;
+struct JpegDcHuffTable : JpegHuffBase {
+    static constexpr int FastDcBits = 10;
+    static constexpr int FastDcSize = 1 << FastDcBits;
+    // Fused DC Huffman + extra-bits 10-bit LUT: (signed_diff << 4) | total_bits; 0 -> miss.
+    alignas(64) std::array<std::int16_t, FastDcSize> fast_dc;
+};
+
+struct JpegAcHuffTable : JpegHuffBase {
+    static constexpr int FastAcBits = 11;
     static constexpr int FastAcSize = 1 << FastAcBits;
-    // Fused AC Huffman + extra-bits 10-bit LUT: (signed_val << 16) | (run << 4) | total_bits;
+    // Fused AC Huffman + extra-bits 11-bit LUT: (signed_val << 16) | (run << 4) | total_bits;
     // val == 0 && run == 0 -> EOB; val == 0 && run == 15 -> ZRL; 0 -> miss.
     alignas(64) std::array<std::int32_t, FastAcSize> fast_ac;
+};
+
+struct JpegQtEntry {
+    std::int16_t q;
+    std::uint8_t zzt;
+    std::uint8_t hi_flags; // bit 0: zzt >= 32 (Pass 1 rows 4..7); bit 1: (zzt & 7) >= 4 (Pass 2 rows 4..7)
 };
 
 inline constexpr std::uint8_t kAnnexKBitsDcLum[16] = {0,1,5,1,1,1,1,1,1,0,0,0,0,0,0,0};
@@ -672,11 +685,26 @@ inline constexpr std::uint8_t kAnnexKValAcLum[162] = {
     0xe3,0xe4,0xe5,0xe6,0xe7,0xe8,0xe9,0xea,0xf1,0xf2,0xf3,0xf4,0xf5,0xf6,0xf7,0xf8,
     0xf9,0xfa
 };
+inline constexpr std::uint8_t kAnnexKBitsAcChr[16] = {0,2,1,2,4,4,3,4,7,5,4,4,0,1,2,0x77};
+inline constexpr std::uint8_t kAnnexKValAcChr[162] = {
+    0x00,0x01,0x02,0x03,0x11,0x04,0x05,0x21,0x31,0x06,0x12,0x41,0x51,0x07,0x61,0x71,
+    0x13,0x22,0x32,0x81,0x08,0x14,0x42,0x91,0xa1,0xb1,0xc1,0x09,0x23,0x33,0x52,0xf0,
+    0x15,0x62,0x72,0xd1,0x0a,0x16,0x24,0x34,0xe1,0x25,0xf1,0x17,0x18,0x19,0x1a,0x26,
+    0x27,0x28,0x29,0x2a,0x35,0x36,0x37,0x38,0x39,0x3a,0x43,0x44,0x45,0x46,0x47,0x48,
+    0x49,0x4a,0x53,0x54,0x55,0x56,0x57,0x58,0x59,0x5a,0x63,0x64,0x65,0x66,0x67,0x68,
+    0x69,0x6a,0x73,0x74,0x75,0x76,0x77,0x78,0x79,0x7a,0x82,0x83,0x84,0x85,0x86,0x87,
+    0x88,0x89,0x8a,0x92,0x93,0x94,0x95,0x96,0x97,0x98,0x99,0x9a,0xa2,0xa3,0xa4,0xa5,
+    0xa6,0xa7,0xa8,0xa9,0xaa,0xb2,0xb3,0xb4,0xb5,0xb6,0xb7,0xb8,0xb9,0xba,0xc2,0xc3,
+    0xc4,0xc5,0xc6,0xc7,0xc8,0xc9,0xca,0xd2,0xd3,0xd4,0xd5,0xd6,0xd7,0xd8,0xd9,0xda,
+    0xe2,0xe3,0xe4,0xe5,0xe6,0xe7,0xe8,0xe9,0xea,0xf2,0xf3,0xf4,0xf5,0xf6,0xf7,0xf8,
+    0xf9,0xfa
+};
 
 [[gnu::noinline, nodiscard]] bool build_jpeg_huff_table(
-    JpegDcHuffTable& ht, JpegAcHuffTable* ac_opt,
+    JpegHuffBase& ht, JpegDcHuffTable* dc_opt, JpegAcHuffTable* ac_opt,
     const std::uint8_t bits16[16], const std::uint8_t* vals, int total_syms) noexcept {
     ht.present = true;
+    if (dc_opt) dc_opt->fast_dc.fill(0);
     if (ac_opt) ac_opt->fast_ac.fill(0);
     if (total_syms > 0) std::memcpy(ht.vals.data(), vals, static_cast<std::size_t>(total_syms));
     int code = 0, k = 0;
@@ -688,10 +716,10 @@ inline constexpr std::uint8_t kAnnexKValAcLum[162] = {
         } else {
             ht.val_ptr[static_cast<std::size_t>(i)] = k;
             ht.min_code[static_cast<std::size_t>(i)] = code;
-            if (i <= JpegDcHuffTable::FastBits) {
-                const int shift = JpegDcHuffTable::FastBits - i;
+            if (i <= JpegHuffBase::FastBits) {
+                const int shift = JpegHuffBase::FastBits - i;
                 const int span = 1 << shift;
-                if (((code + count) << shift) > JpegDcHuffTable::FastSize) return false;
+                if (((code + count) << shift) > JpegHuffBase::FastSize) return false;
                 for (int j = 0; j < count; ++j) {
                     const int base = (code + j) << shift;
                     const std::uint8_t sym = ht.vals[static_cast<std::size_t>(k + j)];
@@ -699,6 +727,32 @@ inline constexpr std::uint8_t kAnnexKValAcLum[162] = {
                     std::fill_n(ht.fast_lut.data() + base, span, packed);
                 }
                 filled_end = (code + count) << shift;
+            }
+            if (dc_opt && i <= JpegDcHuffTable::FastDcBits) {
+                if (((code + count) << (JpegDcHuffTable::FastDcBits - i)) > JpegDcHuffTable::FastDcSize) return false;
+                for (int j = 0; j < count; ++j) {
+                    const std::uint8_t sym = ht.vals[static_cast<std::size_t>(k + j)];
+                    if (sym > 11) continue;
+                    if (sym == 0) {
+                        const int sh = JpegDcHuffTable::FastDcBits - i;
+                        const int base = (code + j) << sh;
+                        std::fill_n(dc_opt->fast_dc.data() + base, 1 << sh, static_cast<std::int16_t>(i));
+                    } else if (i + sym <= JpegDcHuffTable::FastDcBits) {
+                        const int total = i + sym;
+                        const int rem_sh = JpegDcHuffTable::FastDcBits - total;
+                        const int rem_span = 1 << rem_sh;
+                        const int half = 1 << (sym - 1);
+                        const int neg_off = ((-1) << sym) + 1;
+                        const int code_shifted = (code + j) << sym;
+                        for (int extra = 0; extra < (1 << sym); ++extra) {
+                            const int sv = (extra < half) ? (extra + neg_off) : extra;
+                            const std::int16_t packed = static_cast<std::int16_t>(
+                                (static_cast<std::uint16_t>(sv) << 4) | static_cast<std::uint16_t>(total));
+                            const int base = (code_shifted | extra) << rem_sh;
+                            std::fill_n(dc_opt->fast_dc.data() + base, rem_span, packed);
+                        }
+                    }
+                }
             }
             if (ac_opt && i <= JpegAcHuffTable::FastAcBits) {
                 if (((code + count) << (JpegAcHuffTable::FastAcBits - i)) > JpegAcHuffTable::FastAcSize) return false;
@@ -738,10 +792,26 @@ inline constexpr std::uint8_t kAnnexKValAcLum[162] = {
         }
         code <<= 1;
     }
-    if (filled_end < JpegDcHuffTable::FastSize) {
-        std::fill_n(ht.fast_lut.data() + filled_end, JpegDcHuffTable::FastSize - filled_end, std::uint16_t{0});
+    if (filled_end < JpegHuffBase::FastSize) {
+        std::fill_n(ht.fast_lut.data() + filled_end, JpegHuffBase::FastSize - filled_end, std::uint16_t{0});
     }
     return true;
+}
+
+[[gnu::always_inline]] inline void zero_coef16_32(std::int16_t coef[64]) noexcept {
+#if defined(__aarch64__) || defined(__ARM_NEON)
+    const int16x8_t z = vdupq_n_s16(0);
+    vst1q_s16(coef + 0,  z); vst1q_s16(coef + 8,  z);
+    vst1q_s16(coef + 16, z); vst1q_s16(coef + 24, z);
+#elif (defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__)
+    const __m128i z = _mm_setzero_si128();
+    _mm_store_si128(reinterpret_cast<__m128i*>(coef + 0),  z);
+    _mm_store_si128(reinterpret_cast<__m128i*>(coef + 8),  z);
+    _mm_store_si128(reinterpret_cast<__m128i*>(coef + 16), z);
+    _mm_store_si128(reinterpret_cast<__m128i*>(coef + 24), z);
+#else
+    std::memset(coef, 0, 32 * sizeof(std::int16_t));
+#endif
 }
 
 [[gnu::always_inline]] inline void zero_coef16_64(std::int16_t coef[64]) noexcept {
@@ -1081,31 +1151,143 @@ inline constexpr Q90QuantTable kQ90Chr = make_q90_table(kJpegBaseChr);
     y3 = vaddq_s16(s3_, v4); y4 = vsubq_s16(s3_, v4);
 }
 
+[[gnu::always_inline]] inline void idct_1d_4col_neon(
+    int16x4_t& y0, int16x4_t& y1, int16x4_t& y2, int16x4_t& y3,
+    int16x4_t& y4, int16x4_t& y5, int16x4_t& y6, int16x4_t& y7) noexcept {
+    const int16x4_t c1 = vdup_n_s16(kLoefflerC1);
+    const int16x4_t s1 = vdup_n_s16(kLoefflerS1);
+    const int16x4_t c3 = vdup_n_s16(kLoefflerC3);
+    const int16x4_t s3 = vdup_n_s16(kLoefflerS3);
+    const int16x4_t sq2m1 = vdup_n_s16(kLoefflerSq2M1);
+    const int16x4_t sq2c6 = vdup_n_s16(kLoefflerSq2C6);
+    const int16x4_t sq2s6m1 = vdup_n_s16(kLoefflerSq2S6M1);
+
+    const int16x4_t t0 = vadd_s16(y0, y4), t1 = vsub_s16(y0, y4);
+    const int16x4_t t3 = vadd_s16(vadd_s16(y2, vqrdmulh_s16(y2, sq2s6m1)), vqrdmulh_s16(y6, sq2c6));
+    const int16x4_t t2 = vsub_s16(vqrdmulh_s16(y2, sq2c6), vadd_s16(y6, vqrdmulh_s16(y6, sq2s6m1)));
+    const int16x4_t s0 = vadd_s16(t0, t3), s3_ = vsub_s16(t0, t3);
+    const int16x4_t s1_ = vadd_s16(t1, t2), s2 = vsub_s16(t1, t2);
+
+    const int16x4_t b7 = vadd_s16(y1, y7), b4 = vsub_s16(y1, y7);
+    const int16x4_t b5 = vadd_s16(y3, vqrdmulh_s16(y3, sq2m1));
+    const int16x4_t b6 = vadd_s16(y5, vqrdmulh_s16(y5, sq2m1));
+    const int16x4_t a7 = vadd_s16(b7, b5), a5 = vsub_s16(b7, b5);
+    const int16x4_t a4 = vadd_s16(b4, b6), a6 = vsub_s16(b4, b6);
+
+    const int16x4_t v7 = vadd_s16(vqrdmulh_s16(a7, c3), vqrdmulh_s16(a4, s3));
+    const int16x4_t v4 = vsub_s16(vqrdmulh_s16(a4, c3), vqrdmulh_s16(a7, s3));
+    const int16x4_t v6 = vadd_s16(vqrdmulh_s16(a6, c1), vqrdmulh_s16(a5, s1));
+    const int16x4_t v5 = vsub_s16(vqrdmulh_s16(a5, c1), vqrdmulh_s16(a6, s1));
+
+    y0 = vadd_s16(s0, v7);  y7 = vsub_s16(s0, v7);
+    y1 = vadd_s16(s1_, v6); y6 = vsub_s16(s1_, v6);
+    y2 = vadd_s16(s2, v5);  y5 = vsub_s16(s2, v5);
+    y3 = vadd_s16(s3_, v4); y4 = vsub_s16(s3_, v4);
+}
+
+[[gnu::always_inline]] inline void idct_1d_4col_neon_top4(
+    int16x4_t& y0, int16x4_t& y1, int16x4_t& y2, int16x4_t& y3,
+    int16x4_t& y4, int16x4_t& y5, int16x4_t& y6, int16x4_t& y7) noexcept {
+    const int16x4_t c1 = vdup_n_s16(kLoefflerC1);
+    const int16x4_t s1 = vdup_n_s16(kLoefflerS1);
+    const int16x4_t c3 = vdup_n_s16(kLoefflerC3);
+    const int16x4_t s3 = vdup_n_s16(kLoefflerS3);
+    const int16x4_t sq2m1 = vdup_n_s16(kLoefflerSq2M1);
+    const int16x4_t sq2c6 = vdup_n_s16(kLoefflerSq2C6);
+    const int16x4_t sq2s6m1 = vdup_n_s16(kLoefflerSq2S6M1);
+
+    const int16x4_t t3 = vadd_s16(y2, vqrdmulh_s16(y2, sq2s6m1));
+    const int16x4_t t2 = vqrdmulh_s16(y2, sq2c6);
+    const int16x4_t s0 = vadd_s16(y0, t3), s3_ = vsub_s16(y0, t3);
+    const int16x4_t s1_ = vadd_s16(y0, t2), s2 = vsub_s16(y0, t2);
+
+    const int16x4_t b5 = vadd_s16(y3, vqrdmulh_s16(y3, sq2m1));
+    const int16x4_t a7 = vadd_s16(y1, b5), a5 = vsub_s16(y1, b5);
+
+    const int16x4_t v7 = vadd_s16(vqrdmulh_s16(a7, c3), vqrdmulh_s16(y1, s3));
+    const int16x4_t v4 = vsub_s16(vqrdmulh_s16(y1, c3), vqrdmulh_s16(a7, s3));
+    const int16x4_t v6 = vadd_s16(vqrdmulh_s16(y1, c1), vqrdmulh_s16(a5, s1));
+    const int16x4_t v5 = vsub_s16(vqrdmulh_s16(a5, c1), vqrdmulh_s16(y1, s1));
+
+    y0 = vadd_s16(s0, v7);  y7 = vsub_s16(s0, v7);
+    y1 = vadd_s16(s1_, v6); y6 = vsub_s16(s1_, v6);
+    y2 = vadd_s16(s2, v5);  y5 = vsub_s16(s2, v5);
+    y3 = vadd_s16(s3_, v4); y4 = vsub_s16(s3_, v4);
+}
+
+[[gnu::always_inline]] inline void transpose_8x4_to_4x8_s16_neon(
+    int16x4_t d0, int16x4_t d1, int16x4_t d2, int16x4_t d3,
+    int16x4_t d4, int16x4_t d5, int16x4_t d6, int16x4_t d7,
+    int16x8_t& r0, int16x8_t& r1, int16x8_t& r2, int16x8_t& r3) noexcept {
+    const int16x4_t a0 = vtrn1_s16(d0, d1), a1 = vtrn2_s16(d0, d1);
+    const int16x4_t a2 = vtrn1_s16(d2, d3), a3 = vtrn2_s16(d2, d3);
+    const int16x4_t a4 = vtrn1_s16(d4, d5), a5 = vtrn2_s16(d4, d5);
+    const int16x4_t a6 = vtrn1_s16(d6, d7), a7 = vtrn2_s16(d6, d7);
+
+    const int16x4_t b0 = vreinterpret_s16_s32(vtrn1_s32(vreinterpret_s32_s16(a0), vreinterpret_s32_s16(a2)));
+    const int16x4_t b2 = vreinterpret_s16_s32(vtrn2_s32(vreinterpret_s32_s16(a0), vreinterpret_s32_s16(a2)));
+    const int16x4_t b1 = vreinterpret_s16_s32(vtrn1_s32(vreinterpret_s32_s16(a1), vreinterpret_s32_s16(a3)));
+    const int16x4_t b3 = vreinterpret_s16_s32(vtrn2_s32(vreinterpret_s32_s16(a1), vreinterpret_s32_s16(a3)));
+    const int16x4_t b4 = vreinterpret_s16_s32(vtrn1_s32(vreinterpret_s32_s16(a4), vreinterpret_s32_s16(a6)));
+    const int16x4_t b6 = vreinterpret_s16_s32(vtrn2_s32(vreinterpret_s32_s16(a4), vreinterpret_s32_s16(a6)));
+    const int16x4_t b5 = vreinterpret_s16_s32(vtrn1_s32(vreinterpret_s32_s16(a5), vreinterpret_s32_s16(a7)));
+    const int16x4_t b7 = vreinterpret_s16_s32(vtrn2_s32(vreinterpret_s32_s16(a5), vreinterpret_s32_s16(a7)));
+
+    r0 = vcombine_s16(b0, b4);
+    r1 = vcombine_s16(b1, b5);
+    r2 = vcombine_s16(b2, b6);
+    r3 = vcombine_s16(b3, b7);
+}
+
 // coef_t is stored TRANSPOSED (scattered via ZigZag_T): Pass 1 -> single transpose -> Pass 2 -> directly row-major!
-// Eliminates the 2nd 8x8 transpose (24 NEON ops/block) + skips rows 4..7 on sparse Pass 1!
-[[gnu::noinline]] void idct_8x8_simd_s16_rows_t(
-    const std::int16_t coef_t[64], std::uint8_t row_mask, int16x8_t out_rows[8]) noexcept {
-    int16x8_t r0 = vshlq_n_s16(vld1q_s16(coef_t + 0),  1);
-    int16x8_t r1 = vshlq_n_s16(vld1q_s16(coef_t + 8),  1);
-    int16x8_t r2 = vshlq_n_s16(vld1q_s16(coef_t + 16), 1);
-    int16x8_t r3 = vshlq_n_s16(vld1q_s16(coef_t + 24), 1);
-    int16x8_t r4, r5, r6, r7;
-    if ((row_mask & 0xF0u) == 0u) [[likely]] {
+// Sparse on BOTH Pass 1 (bit 0: rows 4..7) AND Pass 2 (bit 1: cols 4..7) + 8x4 half-transpose!
+[[gnu::always_inline]] inline void idct_8x8_simd_s16_rows_t(
+    const std::int16_t coef_t[64], std::uint8_t hi_flags, int16x8_t out_rows[8]) noexcept {
+    int16x8_t r0, r1, r2, r3, r4, r5, r6, r7;
+    if ((hi_flags & 2u) == 0u) [[likely]] {
+        // Columns 4..7 of coef_t are all zero -> 4-lane Pass 1 + 8x4 transpose + top4 Pass 2!
+        int16x4_t d0 = vshl_n_s16(vld1_s16(coef_t + 0),  1);
+        int16x4_t d1 = vshl_n_s16(vld1_s16(coef_t + 8),  1);
+        int16x4_t d2 = vshl_n_s16(vld1_s16(coef_t + 16), 1);
+        int16x4_t d3 = vshl_n_s16(vld1_s16(coef_t + 24), 1);
+        int16x4_t d4, d5, d6, d7;
+        if ((hi_flags & 1u) == 0u) [[likely]] {
+            idct_1d_4col_neon_top4(d0, d1, d2, d3, d4, d5, d6, d7);
+        } else {
+            d4 = vshl_n_s16(vld1_s16(coef_t + 32), 1);
+            d5 = vshl_n_s16(vld1_s16(coef_t + 40), 1);
+            d6 = vshl_n_s16(vld1_s16(coef_t + 48), 1);
+            d7 = vshl_n_s16(vld1_s16(coef_t + 56), 1);
+            idct_1d_4col_neon(d0, d1, d2, d3, d4, d5, d6, d7);
+        }
+        d0 = vrshr_n_s16(d0, 1); d1 = vrshr_n_s16(d1, 1);
+        d2 = vrshr_n_s16(d2, 1); d3 = vrshr_n_s16(d3, 1);
+        d4 = vrshr_n_s16(d4, 1); d5 = vrshr_n_s16(d5, 1);
+        d6 = vrshr_n_s16(d6, 1); d7 = vrshr_n_s16(d7, 1);
+        transpose_8x4_to_4x8_s16_neon(d0, d1, d2, d3, d4, d5, d6, d7, r0, r1, r2, r3);
         idct_1d_8col_neon_top4(r0, r1, r2, r3, r4, r5, r6, r7);
     } else {
-        r4 = vshlq_n_s16(vld1q_s16(coef_t + 32), 1);
-        r5 = vshlq_n_s16(vld1q_s16(coef_t + 40), 1);
-        r6 = vshlq_n_s16(vld1q_s16(coef_t + 48), 1);
-        r7 = vshlq_n_s16(vld1q_s16(coef_t + 56), 1);
+        r0 = vshlq_n_s16(vld1q_s16(coef_t + 0),  1);
+        r1 = vshlq_n_s16(vld1q_s16(coef_t + 8),  1);
+        r2 = vshlq_n_s16(vld1q_s16(coef_t + 16), 1);
+        r3 = vshlq_n_s16(vld1q_s16(coef_t + 24), 1);
+        if ((hi_flags & 1u) == 0u) [[likely]] {
+            idct_1d_8col_neon_top4(r0, r1, r2, r3, r4, r5, r6, r7);
+        } else {
+            r4 = vshlq_n_s16(vld1q_s16(coef_t + 32), 1);
+            r5 = vshlq_n_s16(vld1q_s16(coef_t + 40), 1);
+            r6 = vshlq_n_s16(vld1q_s16(coef_t + 48), 1);
+            r7 = vshlq_n_s16(vld1q_s16(coef_t + 56), 1);
+            idct_1d_8col_neon(r0, r1, r2, r3, r4, r5, r6, r7);
+        }
+        r0 = vrshrq_n_s16(r0, 1); r1 = vrshrq_n_s16(r1, 1);
+        r2 = vrshrq_n_s16(r2, 1); r3 = vrshrq_n_s16(r3, 1);
+        r4 = vrshrq_n_s16(r4, 1); r5 = vrshrq_n_s16(r5, 1);
+        r6 = vrshrq_n_s16(r6, 1); r7 = vrshrq_n_s16(r7, 1);
+        transpose_8x8_s16_neon(r0, r1, r2, r3, r4, r5, r6, r7);
+        // Pass 2 on columns produces row-major output directly (0 second transpose!)
         idct_1d_8col_neon(r0, r1, r2, r3, r4, r5, r6, r7);
     }
-    r0 = vrshrq_n_s16(r0, 1); r1 = vrshrq_n_s16(r1, 1);
-    r2 = vrshrq_n_s16(r2, 1); r3 = vrshrq_n_s16(r3, 1);
-    r4 = vrshrq_n_s16(r4, 1); r5 = vrshrq_n_s16(r5, 1);
-    r6 = vrshrq_n_s16(r6, 1); r7 = vrshrq_n_s16(r7, 1);
-    transpose_8x8_s16_neon(r0, r1, r2, r3, r4, r5, r6, r7);
-    // Pass 2 on columns produces row-major output directly (0 second transpose!)
-    idct_1d_8col_neon(r0, r1, r2, r3, r4, r5, r6, r7);
     out_rows[0] = vrshrq_n_s16(r0, 3);
     out_rows[1] = vrshrq_n_s16(r1, 3);
     out_rows[2] = vrshrq_n_s16(r2, 3);
@@ -1116,9 +1298,9 @@ inline constexpr Q90QuantTable kQ90Chr = make_q90_table(kJpegBaseChr);
     out_rows[7] = vrshrq_n_s16(r7, 3);
 }
 
-[[gnu::noinline]] void idct_8x8_simd_s16_t(const std::int16_t coef_t[64], std::uint8_t row_mask, std::uint8_t out[64]) noexcept {
+[[gnu::noinline]] void idct_8x8_simd_s16_t(const std::int16_t coef_t[64], std::uint8_t hi_flags, std::uint8_t out[64]) noexcept {
     int16x8_t rows[8];
-    idct_8x8_simd_s16_rows_t(coef_t, row_mask, rows);
+    idct_8x8_simd_s16_rows_t(coef_t, hi_flags, rows);
     const int16x8_t bias = vdupq_n_s16(128);
     vst1_u8(out + 0,  vqmovun_s16(vaddq_s16(rows[0], bias)));
     vst1_u8(out + 8,  vqmovun_s16(vaddq_s16(rows[1], bias)));
@@ -1140,7 +1322,7 @@ inline constexpr Q90QuantTable kQ90Chr = make_q90_table(kJpegBaseChr);
     const int16x8_t cb16 = vmaxq_s16(vminq_s16(cb_raw, c127), cm128);
     const int16x8_t cr16 = vmaxq_s16(vminq_s16(cr_raw, c127), cm128);
     const int16x8_t r16  = vaddq_s16(y16, vrshrq_n_s16(vmulq_n_s16(cr16, 179), 7));
-    const int16x8_t g16  = vsubq_s16(y16, vrshrq_n_s16(vaddq_s16(vmulq_n_s16(cb16, 44), vmulq_n_s16(cr16, 91)), 7));
+    const int16x8_t g16  = vsubq_s16(y16, vrshrq_n_s16(vmlaq_n_s16(vmulq_n_s16(cb16, 44), cr16, 91), 7));
     const int16x8_t b16  = vaddq_s16(y16, vrshrq_n_s16(vmulq_n_s16(cb16, 227), 7));
     uint8x8x4_t px;
     px.val[0] = vqmovun_s16(r16);
@@ -1148,6 +1330,36 @@ inline constexpr Q90QuantTable kQ90Chr = make_q90_table(kJpegBaseChr);
     px.val[2] = vqmovun_s16(b16);
     px.val[3] = vdup_n_u8(255);
     vst4_u8(rgba_out, px);
+}
+
+// 2-MCU (16-pixel) fused YCbCr(int16) -> RGBA8 store via single 64-byte vst4q_u8!
+[[gnu::always_inline]] inline void ycbcr16_to_rgba_row16_neon(
+    int16x8_t y0, int16x8_t cb0, int16x8_t cr0,
+    int16x8_t y1, int16x8_t cb1, int16x8_t cr1,
+    std::uint8_t* rgba_out) noexcept {
+    const int16x8_t c128 = vdupq_n_s16(128);
+    const int16x8_t c127 = vdupq_n_s16(127);
+    const int16x8_t cm128 = vdupq_n_s16(-128);
+    const int16x8_t ya  = vaddq_s16(vmaxq_s16(vminq_s16(y0, c127), cm128), c128);
+    const int16x8_t cba = vmaxq_s16(vminq_s16(cb0, c127), cm128);
+    const int16x8_t cra = vmaxq_s16(vminq_s16(cr0, c127), cm128);
+    const int16x8_t ra  = vaddq_s16(ya, vrshrq_n_s16(vmulq_n_s16(cra, 179), 7));
+    const int16x8_t ga  = vsubq_s16(ya, vrshrq_n_s16(vmlaq_n_s16(vmulq_n_s16(cba, 44), cra, 91), 7));
+    const int16x8_t ba  = vaddq_s16(ya, vrshrq_n_s16(vmulq_n_s16(cba, 227), 7));
+
+    const int16x8_t yb  = vaddq_s16(vmaxq_s16(vminq_s16(y1, c127), cm128), c128);
+    const int16x8_t cbb = vmaxq_s16(vminq_s16(cb1, c127), cm128);
+    const int16x8_t crb = vmaxq_s16(vminq_s16(cr1, c127), cm128);
+    const int16x8_t rb  = vaddq_s16(yb, vrshrq_n_s16(vmulq_n_s16(crb, 179), 7));
+    const int16x8_t gb  = vsubq_s16(yb, vrshrq_n_s16(vmlaq_n_s16(vmulq_n_s16(cbb, 44), crb, 91), 7));
+    const int16x8_t bb  = vaddq_s16(yb, vrshrq_n_s16(vmulq_n_s16(cbb, 227), 7));
+
+    uint8x16x4_t px;
+    px.val[0] = vqmovun_high_s16(vqmovun_s16(ra), rb);
+    px.val[1] = vqmovun_high_s16(vqmovun_s16(ga), gb);
+    px.val[2] = vqmovun_high_s16(vqmovun_s16(ba), bb);
+    px.val[3] = vdupq_n_u8(255);
+    vst4q_u8(rgba_out, px);
 }
 
 // Compile-time vqtbl4q_u8 byte permutation tables for 8x8 int16 ZigZag gather (0 memory spills!)
@@ -1215,43 +1427,7 @@ inline constexpr NeonZzTables kNeonZzTbl = make_neon_zz_tables_transposed();
     const uint8x16x4_t lo_tbl = {{vreinterpretq_u8_s16(qr0), vreinterpretq_u8_s16(qr1),
                                   vreinterpretq_u8_s16(qr2), vreinterpretq_u8_s16(qr3)}};
 
-    // Skip all 7 hi_tbl 4-reg TBL ops when high-frequency rows 4..7 are all zero!
-    int16x8_t z0, z1, z2, z3, z4, z5, z6, z7;
-    const uint16x8_t hi_or = vreinterpretq_u16_s16(vorrq_s16(vorrq_s16(qr4, qr5), vorrq_s16(qr6, qr7)));
-    if (vmaxvq_u16(hi_or) == 0u) [[likely]] {
-        z0 = vreinterpretq_s16_u8(vqtbl4q_u8(lo_tbl, vld1q_u8(kNeonZzTbl.lo[0].data())));
-        z1 = vreinterpretq_s16_u8(vqtbl4q_u8(lo_tbl, vld1q_u8(kNeonZzTbl.lo[1].data())));
-        z2 = vreinterpretq_s16_u8(vqtbl4q_u8(lo_tbl, vld1q_u8(kNeonZzTbl.lo[2].data())));
-        z3 = vreinterpretq_s16_u8(vqtbl4q_u8(lo_tbl, vld1q_u8(kNeonZzTbl.lo[3].data())));
-        z4 = vreinterpretq_s16_u8(vqtbl4q_u8(lo_tbl, vld1q_u8(kNeonZzTbl.lo[4].data())));
-        z5 = vreinterpretq_s16_u8(vqtbl4q_u8(lo_tbl, vld1q_u8(kNeonZzTbl.lo[5].data())));
-        z6 = vreinterpretq_s16_u8(vqtbl4q_u8(lo_tbl, vld1q_u8(kNeonZzTbl.lo[6].data())));
-        z7 = vdupq_n_s16(0);
-    } else {
-        const uint8x16x4_t hi_tbl = {{vreinterpretq_u8_s16(qr4), vreinterpretq_u8_s16(qr5),
-                                      vreinterpretq_u8_s16(qr6), vreinterpretq_u8_s16(qr7)}};
-        z0 = vreinterpretq_s16_u8(vqtbl4q_u8(lo_tbl, vld1q_u8(kNeonZzTbl.lo[0].data())));
-        z1 = vreinterpretq_s16_u8(vorrq_u8(vqtbl4q_u8(lo_tbl, vld1q_u8(kNeonZzTbl.lo[1].data())),
-                                           vqtbl4q_u8(hi_tbl, vld1q_u8(kNeonZzTbl.hi[1].data()))));
-        z2 = vreinterpretq_s16_u8(vorrq_u8(vqtbl4q_u8(lo_tbl, vld1q_u8(kNeonZzTbl.lo[2].data())),
-                                           vqtbl4q_u8(hi_tbl, vld1q_u8(kNeonZzTbl.hi[2].data()))));
-        z3 = vreinterpretq_s16_u8(vorrq_u8(vqtbl4q_u8(lo_tbl, vld1q_u8(kNeonZzTbl.lo[3].data())),
-                                           vqtbl4q_u8(hi_tbl, vld1q_u8(kNeonZzTbl.hi[3].data()))));
-        z4 = vreinterpretq_s16_u8(vorrq_u8(vqtbl4q_u8(lo_tbl, vld1q_u8(kNeonZzTbl.lo[4].data())),
-                                           vqtbl4q_u8(hi_tbl, vld1q_u8(kNeonZzTbl.hi[4].data()))));
-        z5 = vreinterpretq_s16_u8(vorrq_u8(vqtbl4q_u8(lo_tbl, vld1q_u8(kNeonZzTbl.lo[5].data())),
-                                           vqtbl4q_u8(hi_tbl, vld1q_u8(kNeonZzTbl.hi[5].data()))));
-        z6 = vreinterpretq_s16_u8(vorrq_u8(vqtbl4q_u8(lo_tbl, vld1q_u8(kNeonZzTbl.lo[6].data())),
-                                           vqtbl4q_u8(hi_tbl, vld1q_u8(kNeonZzTbl.hi[6].data()))));
-        z7 = vreinterpretq_s16_u8(vqtbl4q_u8(hi_tbl, vld1q_u8(kNeonZzTbl.hi[7].data())));
-    }
-
-    vst1q_s16(out_zz + 0,  z0); vst1q_s16(out_zz + 8,  z1);
-    vst1q_s16(out_zz + 16, z2); vst1q_s16(out_zz + 24, z3);
-    vst1q_s16(out_zz + 32, z4); vst1q_s16(out_zz + 40, z5);
-    vst1q_s16(out_zz + 48, z6); vst1q_s16(out_zz + 56, z7);
-
-    // 64-bit non-zero bitmask via 3-stage vpaddq_u8 (1 single NEON->GPR move!)
+    // 64-bit non-zero bitmask helper (3-stage vpaddq_u8 -> single NEON->GPR move)
     static constexpr std::uint8_t kBitWeights[16] = {
         1, 2, 4, 8, 16, 32, 64, 128, 1, 2, 4, 8, 16, 32, 64, 128
     };
@@ -1261,6 +1437,75 @@ inline constexpr NeonZzTables kNeonZzTbl = make_neon_zz_tables_transposed();
         const uint16x8_t nhi = vtstq_u16(vreinterpretq_u16_s16(hi), vreinterpretq_u16_s16(hi));
         return vandq_u8(vcombine_u8(vmovn_u16(nlo), vmovn_u16(nhi)), bw);
     };
+
+    const uint16x8_t hi_or = vreinterpretq_u16_s16(vorrq_s16(vorrq_s16(qr4, qr5), vorrq_s16(qr6, qr7)));
+    if (vmaxvq_u16(hi_or) == 0u) [[likely]] {
+        const int16x8_t r123_or = vorrq_s16(vorrq_s16(qr1, qr2), qr3);
+        const int16x8_t lo_or = vorrq_s16(qr0, r123_or);
+        if (vgetq_lane_u64(vreinterpretq_u64_s16(lo_or), 1) == 0ULL) [[likely]] {
+            // Top-left 4x4 quadrant only (row < 4 && col < 4): every ZigZag index > 24 is identically 0!
+            const std::uint64_t r0_lo = vgetq_lane_u64(vreinterpretq_u64_s16(qr0), 0);
+            const std::uint64_t r123_lo = vgetq_lane_u64(vreinterpretq_u64_s16(r123_or), 0);
+            if (((r0_lo >> 16) | r123_lo) == 0ULL) {
+                // DC-only block: 0 TBLs, 0 vector stores, 0 bitmask ops (100% bit-exact!)
+                out_zz[0] = static_cast<std::int16_t>(r0_lo);
+                return out_zz[0] != 0 ? 1ULL : 0ULL;
+            }
+            const int16x8_t z0 = vreinterpretq_s16_u8(vqtbl4q_u8(lo_tbl, vld1q_u8(kNeonZzTbl.lo[0].data())));
+            const int16x8_t z1 = vreinterpretq_s16_u8(vqtbl4q_u8(lo_tbl, vld1q_u8(kNeonZzTbl.lo[1].data())));
+            const int16x8_t z2 = vreinterpretq_s16_u8(vqtbl4q_u8(lo_tbl, vld1q_u8(kNeonZzTbl.lo[2].data())));
+            const std::int16_t zz24 = vgetq_lane_s16(qr3, 3);
+            vst1q_s16(out_zz + 0,  z0);
+            vst1q_s16(out_zz + 8,  z1);
+            vst1q_s16(out_zz + 16, z2);
+            out_zz[24] = zz24;
+            const uint8x16_t p0 = vpaddq_u8(nz16(z0, z1), nz16(z2, vdupq_n_s16(0)));
+            const uint8x16_t q0 = vpaddq_u8(p0, p0);
+            const uint8x16_t m64 = vpaddq_u8(q0, q0);
+            std::uint64_t mask = static_cast<std::uint64_t>(vgetq_lane_u32(vreinterpretq_u32_u8(m64), 0));
+            if (zz24 != 0) mask |= (1ULL << 24);
+            return mask;
+        }
+        const int16x8_t z0 = vreinterpretq_s16_u8(vqtbl4q_u8(lo_tbl, vld1q_u8(kNeonZzTbl.lo[0].data())));
+        const int16x8_t z1 = vreinterpretq_s16_u8(vqtbl4q_u8(lo_tbl, vld1q_u8(kNeonZzTbl.lo[1].data())));
+        const int16x8_t z2 = vreinterpretq_s16_u8(vqtbl4q_u8(lo_tbl, vld1q_u8(kNeonZzTbl.lo[2].data())));
+        const int16x8_t z3 = vreinterpretq_s16_u8(vqtbl4q_u8(lo_tbl, vld1q_u8(kNeonZzTbl.lo[3].data())));
+        const int16x8_t z4 = vreinterpretq_s16_u8(vqtbl4q_u8(lo_tbl, vld1q_u8(kNeonZzTbl.lo[4].data())));
+        const int16x8_t z5 = vreinterpretq_s16_u8(vqtbl4q_u8(lo_tbl, vld1q_u8(kNeonZzTbl.lo[5].data())));
+        const int16x8_t z6 = vreinterpretq_s16_u8(vqtbl4q_u8(lo_tbl, vld1q_u8(kNeonZzTbl.lo[6].data())));
+        vst1q_s16(out_zz + 0,  z0); vst1q_s16(out_zz + 8,  z1);
+        vst1q_s16(out_zz + 16, z2); vst1q_s16(out_zz + 24, z3);
+        vst1q_s16(out_zz + 32, z4); vst1q_s16(out_zz + 40, z5);
+        vst1q_s16(out_zz + 48, z6);
+        const uint8x16_t p0 = vpaddq_u8(nz16(z0, z1), nz16(z2, z3));
+        const uint8x16_t p1 = vpaddq_u8(nz16(z4, z5), nz16(z6, vdupq_n_s16(0)));
+        const uint8x16_t q0 = vpaddq_u8(p0, p1);
+        const uint8x16_t m64 = vpaddq_u8(q0, q0);
+        return vgetq_lane_u64(vreinterpretq_u64_u8(m64), 0);
+    }
+
+    const uint8x16x4_t hi_tbl = {{vreinterpretq_u8_s16(qr4), vreinterpretq_u8_s16(qr5),
+                                  vreinterpretq_u8_s16(qr6), vreinterpretq_u8_s16(qr7)}};
+    const int16x8_t z0 = vreinterpretq_s16_u8(vqtbl4q_u8(lo_tbl, vld1q_u8(kNeonZzTbl.lo[0].data())));
+    const int16x8_t z1 = vreinterpretq_s16_u8(vorrq_u8(vqtbl4q_u8(lo_tbl, vld1q_u8(kNeonZzTbl.lo[1].data())),
+                                                       vqtbl4q_u8(hi_tbl, vld1q_u8(kNeonZzTbl.hi[1].data()))));
+    const int16x8_t z2 = vreinterpretq_s16_u8(vorrq_u8(vqtbl4q_u8(lo_tbl, vld1q_u8(kNeonZzTbl.lo[2].data())),
+                                                       vqtbl4q_u8(hi_tbl, vld1q_u8(kNeonZzTbl.hi[2].data()))));
+    const int16x8_t z3 = vreinterpretq_s16_u8(vorrq_u8(vqtbl4q_u8(lo_tbl, vld1q_u8(kNeonZzTbl.lo[3].data())),
+                                                       vqtbl4q_u8(hi_tbl, vld1q_u8(kNeonZzTbl.hi[3].data()))));
+    const int16x8_t z4 = vreinterpretq_s16_u8(vorrq_u8(vqtbl4q_u8(lo_tbl, vld1q_u8(kNeonZzTbl.lo[4].data())),
+                                                       vqtbl4q_u8(hi_tbl, vld1q_u8(kNeonZzTbl.hi[4].data()))));
+    const int16x8_t z5 = vreinterpretq_s16_u8(vorrq_u8(vqtbl4q_u8(lo_tbl, vld1q_u8(kNeonZzTbl.lo[5].data())),
+                                                       vqtbl4q_u8(hi_tbl, vld1q_u8(kNeonZzTbl.hi[5].data()))));
+    const int16x8_t z6 = vreinterpretq_s16_u8(vorrq_u8(vqtbl4q_u8(lo_tbl, vld1q_u8(kNeonZzTbl.lo[6].data())),
+                                                       vqtbl4q_u8(hi_tbl, vld1q_u8(kNeonZzTbl.hi[6].data()))));
+    const int16x8_t z7 = vreinterpretq_s16_u8(vqtbl4q_u8(hi_tbl, vld1q_u8(kNeonZzTbl.hi[7].data())));
+
+    vst1q_s16(out_zz + 0,  z0); vst1q_s16(out_zz + 8,  z1);
+    vst1q_s16(out_zz + 16, z2); vst1q_s16(out_zz + 24, z3);
+    vst1q_s16(out_zz + 32, z4); vst1q_s16(out_zz + 40, z5);
+    vst1q_s16(out_zz + 48, z6); vst1q_s16(out_zz + 56, z7);
+
     const uint8x16_t p0 = vpaddq_u8(nz16(z0, z1), nz16(z2, z3));
     const uint8x16_t p1 = vpaddq_u8(nz16(z4, z5), nz16(z6, z7));
     const uint8x16_t q0 = vpaddq_u8(p0, p1);
@@ -1721,6 +1966,286 @@ struct JpegEncHuff {
     op = p;
 }
 
+#if defined(__aarch64__) || defined(__ARM_NEON)
+enum class Jpeg444Status : std::uint8_t { Ok = 0, Fallback = 1, Error = 2 };
+
+[[gnu::noinline]] JpegRefillState jpeg_refill_slow_left(
+    std::uint64_t bit_buf, int bit_cnt, const std::uint8_t* ptr, const std::uint8_t* end,
+    std::uint8_t stuff_bits, bool hit_marker) noexcept {
+    while (bit_cnt <= 56 && !hit_marker && ptr < end) {
+        const std::uint8_t b = *ptr;
+        if (b != 0xFFu) [[likely]] {
+            ++ptr;
+            bit_buf |= static_cast<std::uint64_t>(b) << (56 - bit_cnt);
+            bit_cnt += 8;
+            stuff_bits = static_cast<std::uint8_t>(stuff_bits << 1);
+        } else {
+            if (ptr + 1 >= end) {
+                hit_marker = true;
+                break;
+            }
+            if (ptr[1] == 0x00u) {
+                ptr += 2;
+                bit_buf |= std::uint64_t{0xFFu} << (56 - bit_cnt);
+                bit_cnt += 8;
+                stuff_bits = static_cast<std::uint8_t>((stuff_bits << 1) | 1u);
+            } else {
+                hit_marker = true;
+                break;
+            }
+        }
+    }
+    return JpegRefillState{bit_buf, bit_cnt, ptr, stuff_bits, hit_marker};
+}
+
+[[gnu::noinline]] int jpeg_huff_walk_left(
+    const JpegHuffBase& ht,
+    std::uint64_t& bit_buf, int& bit_cnt, const std::uint8_t*& bptr, const std::uint8_t* bend,
+    std::uint8_t& stuff_bits, bool& hit_marker) noexcept {
+    int code = 0;
+    for (int l = 1; l <= 16; ++l) {
+        if (bit_cnt == 0) {
+            const JpegRefillState st = jpeg_refill_slow_left(bit_buf, bit_cnt, bptr, bend, stuff_bits, hit_marker);
+            bit_buf = st.bit_buf; bit_cnt = st.bit_cnt; bptr = st.ptr;
+            stuff_bits = st.stuff_bits; hit_marker = st.hit_marker;
+            if (bit_cnt == 0) return -1;
+        }
+        code = (code << 1) | static_cast<int>(bit_buf >> 63);
+        bit_buf <<= 1;
+        --bit_cnt;
+        if (code <= ht.max_code[static_cast<std::size_t>(l)]) {
+            const int idx = ht.val_ptr[static_cast<std::size_t>(l)] +
+                            (code - ht.min_code[static_cast<std::size_t>(l)]);
+            return static_cast<int>(ht.vals[static_cast<std::size_t>(idx)]);
+        }
+    }
+    return -1;
+}
+
+[[gnu::noinline, nodiscard]] Jpeg444Status decode_jpeg_444_neon(
+    const std::uint8_t* bdata, const std::uint8_t* bend, std::size_t& pos,
+    int width, int height, std::uint8_t* pixels,
+    const JpegDcHuffTable* const dc_h[3],
+    const JpegAcHuffTable* const ac_h[3],
+    const JpegQtEntry* const qent[3]) noexcept {
+    // MSB-first left-aligned 64-bit bit buffer:
+    // peek(N) = bit_buf >> (64 - N) (1 shift, 0 sub, 0 mask!); consume(len) = bit_buf <<= len; bit_cnt -= len;
+    std::uint64_t bit_buf = 0;
+    int bit_cnt = 0;
+    std::uint8_t stuff_bits = 0;
+    bool hit_marker = false;
+    const std::uint8_t* bptr = bdata + pos;
+
+    auto refill = [&]() noexcept {
+        if (!hit_marker && bptr + 8 <= bend) [[likely]] {
+            const std::uint64_t w = read_u64_be(bptr);
+            if (((~w - 0x0101010101010101ULL) & w & 0x8080808080808080ULL) == 0ULL) [[likely]] {
+                const int nb = (63 - bit_cnt) >> 3;
+                const int nbits = nb << 3;
+                bit_buf |= (w & (~0ULL << (64 - nbits))) >> bit_cnt;
+                bit_cnt += nbits;
+                bptr += nb;
+                stuff_bits = static_cast<std::uint8_t>(stuff_bits << nb);
+                return;
+            }
+        }
+        const JpegRefillState st = jpeg_refill_slow_left(bit_buf, bit_cnt, bptr, bend, stuff_bits, hit_marker);
+        bit_buf = st.bit_buf;
+        bit_cnt = st.bit_cnt;
+        bptr = st.ptr;
+        stuff_bits = st.stuff_bits;
+        hit_marker = st.hit_marker;
+    };
+
+    auto extend_val = [](int v, int bits) noexcept -> int {
+        return (v < (1 << (bits - 1))) ? (v + ((-1) << bits) + 1) : v;
+    };
+
+    alignas(16) std::int16_t coef16[64];
+    zero_coef16_64(coef16);
+    int dc_pred[3] = {0, 0, 0};
+
+    const int mcus_x = (width + 7) >> 3;
+    const int mcus_y = (height + 7) >> 3;
+    const int full_mcus_x = width >> 3;
+    const std::size_t row_bytes = static_cast<std::size_t>(width) * 4;
+
+    static constexpr int kCompIdx[6] = {0, 1, 2, 0, 1, 2};
+    int16x8_t blks[6][8];
+
+    for (int my = 0; my < mcus_y; ++my) {
+        const int y_lim = std::min(8, height - my * 8);
+        std::uint8_t* const strip_base = pixels + static_cast<std::size_t>(my * 8) * row_bytes;
+        int mx = 0;
+        while (mx < mcus_x) {
+            const bool pair_mcu = (mx + 1 < full_mcus_x);
+            const int n_blks = pair_mcu ? 6 : 3;
+            // Single compact L1i-hot decode + sparse IDCT loop (0 code duplication!)
+            for (int bi = 0; bi < n_blks; ++bi) {
+                const int ci = kCompIdx[bi];
+                const JpegDcHuffTable& dch = *dc_h[ci];
+                const JpegAcHuffTable& ach = *ac_h[ci];
+                const JpegQtEntry* const qt = qent[ci];
+
+                if (bit_cnt < 24) refill();
+                if (bit_cnt >= JpegDcHuffTable::FastDcBits) [[likely]] {
+                    const std::int16_t fd = dch.fast_dc[bit_buf >> (64 - JpegDcHuffTable::FastDcBits)];
+                    if (fd != 0) [[likely]] {
+                        const int nb = fd & 15;
+                        bit_buf <<= nb;
+                        bit_cnt -= nb;
+                        dc_pred[ci] += (fd >> 4);
+                        goto dc_done;
+                    }
+                }
+                {
+                    int s_dc = -1;
+                    if (bit_cnt >= JpegHuffBase::FastBits) [[likely]] {
+                        const std::uint16_t entry = dch.fast_lut[bit_buf >> (64 - JpegHuffBase::FastBits)];
+                        if (entry != 0) [[likely]] {
+                            const int nb = static_cast<int>(entry >> 8);
+                            bit_buf <<= nb;
+                            bit_cnt -= nb;
+                            s_dc = static_cast<int>(entry & 0xFFu);
+                        }
+                    }
+                    if (s_dc < 0) [[unlikely]] {
+                        s_dc = jpeg_huff_walk_left(dch, bit_buf, bit_cnt, bptr, bend, stuff_bits, hit_marker);
+                    }
+                    if (s_dc < 0 || s_dc > 11) [[unlikely]] return Jpeg444Status::Error;
+                    if (s_dc > 0) {
+                        if (bit_cnt < s_dc) [[unlikely]] {
+                            refill();
+                            if (bit_cnt < s_dc) [[unlikely]] return Jpeg444Status::Error;
+                        }
+                        const int diff_bits = static_cast<int>(bit_buf >> (64 - s_dc));
+                        bit_buf <<= s_dc;
+                        bit_cnt -= s_dc;
+                        dc_pred[ci] += extend_val(diff_bits, s_dc);
+                    }
+                }
+            dc_done:
+                const int dc_val = dc_pred[ci] * static_cast<int>(qt[0].q);
+                std::uint64_t abs_sum = static_cast<std::uint64_t>(dc_val >= 0 ? dc_val : -dc_val);
+                bool has_ac = false;
+                std::uint8_t hi_flags = 0;
+                int k = 1;
+                const std::int32_t* const fast_ac = ach.fast_ac.data();
+                while (k < 64) {
+                    if (bit_cnt < 24) refill();
+                    if (bit_cnt >= JpegAcHuffTable::FastAcBits) [[likely]] {
+                        const std::int32_t fa = fast_ac[bit_buf >> (64 - JpegAcHuffTable::FastAcBits)];
+                        if (fa != 0) [[likely]] {
+                            const int nb = fa & 15;
+                            bit_buf <<= nb;
+                            bit_cnt -= nb;
+                            const int val = fa >> 16;
+                            if (val != 0) [[likely]] {
+                                k += (fa >> 4) & 15;
+                                if (k >= 64) [[unlikely]] return Jpeg444Status::Error;
+                                const JpegQtEntry qe = qt[k];
+                                const int ac_val = val * static_cast<int>(qe.q);
+                                has_ac = true;
+                                abs_sum += static_cast<std::uint64_t>(ac_val >= 0 ? ac_val : -ac_val);
+                                coef16[qe.zzt] = static_cast<std::int16_t>(ac_val);
+                                hi_flags |= qe.hi_flags;
+                                ++k;
+                                continue;
+                            }
+                            if ((fa & 0xF0) == 0) break; // EOB
+                            k += 16;                     // ZRL
+                            continue;
+                        }
+                    }
+                    int rs = -1;
+                    if (bit_cnt >= JpegHuffBase::FastBits) [[likely]] {
+                        const std::uint16_t entry = ach.fast_lut[bit_buf >> (64 - JpegHuffBase::FastBits)];
+                        if (entry != 0) [[likely]] {
+                            const int nb = static_cast<int>(entry >> 8);
+                            bit_buf <<= nb;
+                            bit_cnt -= nb;
+                            rs = static_cast<int>(entry & 0xFFu);
+                        }
+                    }
+                    if (rs < 0) [[unlikely]] {
+                        rs = jpeg_huff_walk_left(ach, bit_buf, bit_cnt, bptr, bend, stuff_bits, hit_marker);
+                        if (rs < 0) [[unlikely]] return Jpeg444Status::Error;
+                    }
+                    const int r = rs >> 4;
+                    const int s = rs & 0x0F;
+                    if (s == 0) {
+                        if (r == 15) { k += 16; continue; }
+                        break;
+                    }
+                    k += r;
+                    if (k >= 64) [[unlikely]] return Jpeg444Status::Error;
+                    if (bit_cnt < s) [[unlikely]] {
+                        refill();
+                        if (bit_cnt < s) [[unlikely]] return Jpeg444Status::Error;
+                    }
+                    const int ac_bits = static_cast<int>(bit_buf >> (64 - s));
+                    bit_buf <<= s;
+                    bit_cnt -= s;
+                    const JpegQtEntry qe = qt[k];
+                    const int ac_val = extend_val(ac_bits, s) * static_cast<int>(qe.q);
+                    has_ac = true;
+                    abs_sum += static_cast<std::uint64_t>(ac_val >= 0 ? ac_val : -ac_val);
+                    coef16[qe.zzt] = static_cast<std::int16_t>(ac_val);
+                    hi_flags |= qe.hi_flags;
+                    ++k;
+                }
+
+                if (abs_sum > 5000u) [[unlikely]] return Jpeg444Status::Fallback;
+                if (!has_ac) {
+                    const std::int16_t fv = static_cast<std::int16_t>(std::clamp((dc_val + 4) >> 3, -128, 127));
+                    const int16x8_t v = vdupq_n_s16(fv);
+                    blks[bi][0] = v; blks[bi][1] = v; blks[bi][2] = v; blks[bi][3] = v;
+                    blks[bi][4] = v; blks[bi][5] = v; blks[bi][6] = v; blks[bi][7] = v;
+                } else {
+                    coef16[0] = static_cast<std::int16_t>(dc_val);
+                    idct_8x8_simd_s16_rows_t(coef16, hi_flags, blks[bi]);
+                    if ((hi_flags & 1u) == 0u) [[likely]] {
+                        zero_coef16_32(coef16);
+                    } else {
+                        zero_coef16_64(coef16);
+                    }
+                }
+            }
+
+            std::uint8_t* row = strip_base + static_cast<std::size_t>(mx * 8) * 4;
+            if (pair_mcu) [[likely]] {
+                for (int py = 0; py < y_lim; ++py, row += row_bytes) {
+                    ycbcr16_to_rgba_row16_neon(
+                        blks[0][py], blks[1][py], blks[2][py],
+                        blks[3][py], blks[4][py], blks[5][py], row);
+                }
+                mx += 2;
+            } else if (mx < full_mcus_x) {
+                for (int py = 0; py < y_lim; ++py, row += row_bytes) {
+                    ycbcr16_to_rgba_row_neon(blks[0][py], blks[1][py], blks[2][py], row);
+                }
+                ++mx;
+            } else {
+                const std::size_t tail_bytes = static_cast<std::size_t>(width - mx * 8) * 4;
+                alignas(16) std::uint8_t tmp[32];
+                for (int py = 0; py < y_lim; ++py, row += row_bytes) {
+                    ycbcr16_to_rgba_row_neon(blks[0][py], blks[1][py], blks[2][py], tmp);
+                    std::memcpy(row, tmp, tail_bytes);
+                }
+                ++mx;
+            }
+        }
+    }
+
+    const int extra_bytes = bit_cnt >> 3;
+    for (int ri = 0; ri < extra_bytes; ++ri) {
+        bptr -= ((stuff_bits >> ri) & 1u) ? 2uz : 1uz;
+    }
+    pos = static_cast<std::size_t>(bptr - bdata);
+    return Jpeg444Status::Ok;
+}
+#endif
+
 } // namespace
 
 std::optional<RgbaBitmap> decode_jpeg(std::span<const std::uint8_t> bytes) {
@@ -1730,21 +2255,28 @@ std::optional<RgbaBitmap> decode_jpeg(std::span<const std::uint8_t> bytes) {
     // Precomputed static Annex K Huffman tables (0 stack init, 0 DHT rebuild on standard JPEGs!)
     static const JpegDcHuffTable kStdDcLum = []() {
         JpegDcHuffTable t{};
-        (void)build_jpeg_huff_table(t, nullptr, kAnnexKBitsDcLum, kAnnexKValDcLum, 12);
+        (void)build_jpeg_huff_table(t, &t, nullptr, kAnnexKBitsDcLum, kAnnexKValDcLum, 12);
         return t;
     }();
     static const JpegDcHuffTable kStdDcChr = []() {
         JpegDcHuffTable t{};
-        (void)build_jpeg_huff_table(t, nullptr, kAnnexKBitsDcChr, kAnnexKValDcChr, 12);
+        (void)build_jpeg_huff_table(t, &t, nullptr, kAnnexKBitsDcChr, kAnnexKValDcChr, 12);
         return t;
     }();
     static const JpegAcHuffTable kStdAcLum = []() {
         JpegAcHuffTable t{};
-        (void)build_jpeg_huff_table(t, &t, kAnnexKBitsAcLum, kAnnexKValAcLum, 162);
+        (void)build_jpeg_huff_table(t, nullptr, &t, kAnnexKBitsAcLum, kAnnexKValAcLum, 162);
+        return t;
+    }();
+    static const JpegAcHuffTable kStdAcChr = []() {
+        JpegAcHuffTable t{};
+        (void)build_jpeg_huff_table(t, nullptr, &t, kAnnexKBitsAcChr, kAnnexKValAcChr, 162);
         return t;
     }();
 
     std::array<std::array<int, 64>, 4> qtables_zz; // DQT directly in ZigZag order (zero dependent indirection!)
+    std::array<std::array<JpegQtEntry, 64>, 4> qentries;
+    std::array<bool, 4> q_all_s16{};
     std::array<bool, 4> qpresent{};
     std::array<const JpegDcHuffTable*, 4> dc_huff_ptr{nullptr, nullptr, nullptr, nullptr};
     std::array<const JpegAcHuffTable*, 4> ac_huff_ptr{nullptr, nullptr, nullptr, nullptr};
@@ -1794,11 +2326,19 @@ std::optional<RgbaBitmap> decode_jpeg(std::span<const std::uint8_t> bytes) {
                 std::size_t need = (pq == 0) ? 64 : 128;
                 if (o + need > seg.size()) return std::nullopt;
                 auto& qt = qtables_zz[static_cast<std::size_t>(tq)];
+                auto& qe = qentries[static_cast<std::size_t>(tq)];
+                bool all_s16 = true;
                 for (std::size_t i = 0; i < 64; ++i) {
                     int qv = (pq == 0) ? seg[o + i] : read_u16_be(seg.data() + o + i * 2);
                     if (qv <= 0) return std::nullopt;
                     qt[i] = qv;
+                    if (qv > 32767) all_s16 = false;
+                    const std::uint8_t zzt = ZigZag_T[i];
+                    const std::uint8_t hf = static_cast<std::uint8_t>(
+                        ((zzt >= 32u) ? 1u : 0u) | (((zzt & 7u) >= 4u) ? 2u : 0u));
+                    qe[i] = JpegQtEntry{static_cast<std::int16_t>(qv), zzt, hf};
                 }
+                q_all_s16[static_cast<std::size_t>(tq)] = all_s16;
                 qpresent[static_cast<std::size_t>(tq)] = true;
                 o += need;
             }
@@ -1829,7 +2369,7 @@ std::optional<RgbaBitmap> decode_jpeg(std::span<const std::uint8_t> bytes) {
                     } else {
                         auto& slot = custom_dc_huff[static_cast<std::size_t>(th)];
                         if (!slot) slot = std::make_unique<JpegDcHuffTable>();
-                        if (!build_jpeg_huff_table(*slot, nullptr, bits16, vals_ptr, total_syms)) return std::nullopt;
+                        if (!build_jpeg_huff_table(*slot, slot.get(), nullptr, bits16, vals_ptr, total_syms)) return std::nullopt;
                         dc_huff_ptr[static_cast<std::size_t>(th)] = slot.get();
                     }
                 } else {
@@ -1837,10 +2377,14 @@ std::optional<RgbaBitmap> decode_jpeg(std::span<const std::uint8_t> bytes) {
                         std::memcmp(bits16, kAnnexKBitsAcLum, 16) == 0 &&
                         std::memcmp(vals_ptr, kAnnexKValAcLum, 162) == 0) {
                         ac_huff_ptr[static_cast<std::size_t>(th)] = &kStdAcLum;
+                    } else if (total_syms == 162 &&
+                               std::memcmp(bits16, kAnnexKBitsAcChr, 16) == 0 &&
+                               std::memcmp(vals_ptr, kAnnexKValAcChr, 162) == 0) {
+                        ac_huff_ptr[static_cast<std::size_t>(th)] = &kStdAcChr;
                     } else {
                         auto& slot = custom_ac_huff[static_cast<std::size_t>(th)];
                         if (!slot) slot = std::make_unique<JpegAcHuffTable>();
-                        if (!build_jpeg_huff_table(*slot, slot.get(), bits16, vals_ptr, total_syms)) return std::nullopt;
+                        if (!build_jpeg_huff_table(*slot, nullptr, slot.get(), bits16, vals_ptr, total_syms)) return std::nullopt;
                         ac_huff_ptr[static_cast<std::size_t>(th)] = slot.get();
                     }
                 }
@@ -1955,6 +2499,37 @@ std::optional<RgbaBitmap> decode_jpeg(std::span<const std::uint8_t> bytes) {
                                  comps[1].h == 1 && comps[1].v == 1 &&
                                  comps[2].h == 1 && comps[2].v == 1);
 
+#if defined(__aarch64__) || defined(__ARM_NEON)
+            if (is_444 && restart_interval == 0 &&
+                q_all_s16[static_cast<std::size_t>(comps[0].qid)] &&
+                q_all_s16[static_cast<std::size_t>(comps[1].qid)] &&
+                q_all_s16[static_cast<std::size_t>(comps[2].qid)]) [[likely]] {
+                const JpegDcHuffTable* const dc_ptrs[3] = {
+                    dc_huff_ptr[static_cast<std::size_t>(comps[0].dc_id)],
+                    dc_huff_ptr[static_cast<std::size_t>(comps[1].dc_id)],
+                    dc_huff_ptr[static_cast<std::size_t>(comps[2].dc_id)],
+                };
+                const JpegAcHuffTable* const ac_ptrs[3] = {
+                    ac_huff_ptr[static_cast<std::size_t>(comps[0].ac_id)],
+                    ac_huff_ptr[static_cast<std::size_t>(comps[1].ac_id)],
+                    ac_huff_ptr[static_cast<std::size_t>(comps[2].ac_id)],
+                };
+                const JpegQtEntry* const q_ptrs[3] = {
+                    qentries[static_cast<std::size_t>(comps[0].qid)].data(),
+                    qentries[static_cast<std::size_t>(comps[1].qid)].data(),
+                    qentries[static_cast<std::size_t>(comps[2].qid)].data(),
+                };
+                const Jpeg444Status st444 = decode_jpeg_444_neon(
+                    bdata, bend, pos, width, height, bmp.pixels.data(), dc_ptrs, ac_ptrs, q_ptrs);
+                if (st444 == Jpeg444Status::Ok) [[likely]] {
+                    decoded_pixels = true;
+                    continue;
+                }
+                if (st444 == Jpeg444Status::Error) return std::nullopt;
+                // Fallback: crafted extreme DQT block exceeded int16 IDCT bound; decode via general safe path.
+            }
+#endif
+
             int mcu_counter = 0;
             for (int my = 0; my < mcus_y; ++my) {
                 for (int mx = 0; mx < mcus_x; ++mx) {
@@ -1990,51 +2565,63 @@ std::optional<RgbaBitmap> decode_jpeg(std::span<const std::uint8_t> bytes) {
                                 std::array<int, 64> coef32;
                                 bool use_safe = false;
                                 std::uint32_t abs_sum = 0;
-                                std::uint8_t row_mask = 1u;
+                                std::uint8_t hi_flags = 0u;
 
-                                // Decode DC Huffman symbol
-                                std::uint8_t s_dc = 0;
+                                // Decode DC Huffman symbol (fused 10-bit fast_dc LUT -> 9-bit fast_lut -> 16-bit walk)
                                 if (bit_cnt < 24) JPEG_REFILL();
-                                if (bit_cnt >= JpegDcHuffTable::FastBits) [[likely]] {
-                                    const std::uint16_t entry = dch.fast_lut[
-                                        (bit_buf >> (bit_cnt - JpegDcHuffTable::FastBits)) & (JpegDcHuffTable::FastSize - 1)];
-                                    if (entry != 0) [[likely]] {
-                                        bit_cnt -= static_cast<int>(entry >> 8);
-                                        s_dc = static_cast<std::uint8_t>(entry);
-                                        goto dc_sym_done;
+                                if (bit_cnt >= JpegDcHuffTable::FastDcBits) [[likely]] {
+                                    const std::int16_t fd = dch.fast_dc[
+                                        (bit_buf >> (bit_cnt - JpegDcHuffTable::FastDcBits)) & (JpegDcHuffTable::FastDcSize - 1)];
+                                    if (fd != 0) [[likely]] {
+                                        bit_cnt -= (fd & 15);
+                                        c.dc_pred += (fd >> 4);
+                                        goto dc_val_done;
                                     }
                                 }
                                 {
-                                    int code = 0;
-                                    bool ok = false;
-                                    for (int l = 1; l <= 16; ++l) {
-                                        if (bit_cnt == 0) {
+                                    std::uint8_t s_dc = 0;
+                                    if (bit_cnt >= JpegHuffBase::FastBits) [[likely]] {
+                                        const std::uint16_t entry = dch.fast_lut[
+                                            (bit_buf >> (bit_cnt - JpegHuffBase::FastBits)) & (JpegHuffBase::FastSize - 1)];
+                                        if (entry != 0) [[likely]] {
+                                            bit_cnt -= static_cast<int>(entry >> 8);
+                                            s_dc = static_cast<std::uint8_t>(entry);
+                                            goto dc_sym_done;
+                                        }
+                                    }
+                                    {
+                                        int code = 0;
+                                        bool ok = false;
+                                        for (int l = 1; l <= 16; ++l) {
+                                            if (bit_cnt == 0) {
+                                                JPEG_REFILL();
+                                                if (bit_cnt == 0) [[unlikely]] return std::nullopt;
+                                            }
+                                            --bit_cnt;
+                                            code = (code << 1) | static_cast<int>((bit_buf >> bit_cnt) & 1u);
+                                            if (code <= dch.max_code[static_cast<std::size_t>(l)]) {
+                                                const int idx = dch.val_ptr[static_cast<std::size_t>(l)] +
+                                                                (code - dch.min_code[static_cast<std::size_t>(l)]);
+                                                s_dc = dch.vals[static_cast<std::size_t>(idx)];
+                                                ok = true;
+                                                break;
+                                            }
+                                        }
+                                        if (!ok) return std::nullopt;
+                                    }
+                                dc_sym_done:
+                                    if (s_dc > 11) [[unlikely]] return std::nullopt;
+                                    if (s_dc > 0) {
+                                        if (bit_cnt < s_dc) [[unlikely]] {
                                             JPEG_REFILL();
-                                            if (bit_cnt == 0) [[unlikely]] return std::nullopt;
+                                            if (bit_cnt < s_dc) [[unlikely]] return std::nullopt;
                                         }
-                                        --bit_cnt;
-                                        code = (code << 1) | static_cast<int>((bit_buf >> bit_cnt) & 1u);
-                                        if (code <= dch.max_code[static_cast<std::size_t>(l)]) {
-                                            const int idx = dch.val_ptr[static_cast<std::size_t>(l)] +
-                                                            (code - dch.min_code[static_cast<std::size_t>(l)]);
-                                            s_dc = dch.vals[static_cast<std::size_t>(idx)];
-                                            ok = true;
-                                            break;
-                                        }
+                                        bit_cnt -= s_dc;
+                                        const int diff_bits = static_cast<int>((bit_buf >> bit_cnt) & ((1ULL << s_dc) - 1ULL));
+                                        c.dc_pred += extend_val(diff_bits, s_dc);
                                     }
-                                    if (!ok) return std::nullopt;
                                 }
-                            dc_sym_done:
-                                if (s_dc > 11) [[unlikely]] return std::nullopt;
-                                if (s_dc > 0) {
-                                    if (bit_cnt < s_dc) [[unlikely]] {
-                                        JPEG_REFILL();
-                                        if (bit_cnt < s_dc) [[unlikely]] return std::nullopt;
-                                    }
-                                    bit_cnt -= s_dc;
-                                    const int diff_bits = static_cast<int>((bit_buf >> bit_cnt) & ((1ULL << s_dc) - 1ULL));
-                                    c.dc_pred += extend_val(diff_bits, s_dc);
-                                }
+                            dc_val_done:
                                 const int dc_val = c.dc_pred * qtbl[0];
                                 abs_sum = static_cast<std::uint32_t>(dc_val >= 0 ? dc_val : -dc_val);
                                 if (abs_sum > 5000u) [[unlikely]] {
@@ -2078,7 +2665,7 @@ std::optional<RgbaBitmap> decode_jpeg(std::span<const std::uint8_t> bytes) {
                                                     break;
                                                 }
                                                 coef16[zzt] = static_cast<std::int16_t>(ac_val);
-                                                row_mask |= static_cast<std::uint8_t>(1u << (zzt >> 3));
+                                                hi_flags |= static_cast<std::uint8_t>(((zzt >= 32u) ? 1u : 0u) | (((zzt & 7u) >= 4u) ? 2u : 0u));
                                                 ++k;
                                                 continue;
                                             }
@@ -2143,7 +2730,7 @@ std::optional<RgbaBitmap> decode_jpeg(std::span<const std::uint8_t> bytes) {
                                             break;
                                         }
                                         coef16[zzt] = static_cast<std::int16_t>(ac_val);
-                                        row_mask |= static_cast<std::uint8_t>(1u << (zzt >> 3));
+                                        hi_flags |= static_cast<std::uint8_t>(((zzt >= 32u) ? 1u : 0u) | (((zzt & 7u) >= 4u) ? 2u : 0u));
                                         ++k;
                                     }
                                 }
@@ -2213,7 +2800,7 @@ std::optional<RgbaBitmap> decode_jpeg(std::span<const std::uint8_t> bytes) {
                                         continue;
                                     }
                                     if (!use_safe) [[likely]] {
-                                        idct_8x8_simd_s16_rows_t(coef16, row_mask, fused_rows[ci]);
+                                        idct_8x8_simd_s16_rows_t(coef16, hi_flags, fused_rows[ci]);
                                         continue;
                                     }
                                     // Extremely rare crafted block in 4:4:4: materialize prior fused components to u8
@@ -2233,7 +2820,7 @@ std::optional<RgbaBitmap> decode_jpeg(std::span<const std::uint8_t> bytes) {
                                     std::memset(dst_blk.data(), flat, 64);
                                 } else if (!use_safe) {
 #if defined(__aarch64__) || defined(__ARM_NEON) || ((defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__))
-                                    idct_8x8_simd_s16_t(coef16, row_mask, dst_blk.data());
+                                    idct_8x8_simd_s16_t(coef16, hi_flags, dst_blk.data());
 #else
                                     for (std::size_t j = 0; j < 64; ++j) coef32[(j & 7uz) * 8uz + (j >> 3)] = coef16[j];
                                     idct_8x8_safe(coef32, dst_blk);
@@ -2453,8 +3040,8 @@ std::vector<std::uint8_t> encode_jpeg_q90(const RgbaBitmap& bmp) {
     write_u16_be(out.data() + kJpegHeader.height_off, static_cast<std::uint16_t>(bmp.height));
     write_u16_be(out.data() + kJpegHeader.width_off, static_cast<std::uint16_t>(bmp.width));
 
-    // Raw-pointer 8 KiB chunked bitstream writer: op_limit hoisted once per 1-2 MCUs (zero per-32b check!)
-    std::uint8_t chunk[8192];
+    // Thread-local 16 KiB staging chunk: zero stack probe (___chkstk_darwin), single flush for typical images
+    alignas(64) static thread_local std::uint8_t chunk[16384];
     std::uint8_t* op = chunk;
     std::uint8_t* const op_limit = chunk + sizeof(chunk) - 2816;
     auto flush_chunk = [&]() {
@@ -2510,20 +3097,14 @@ std::vector<std::uint8_t> encode_jpeg_q90(const RgbaBitmap& bmp) {
                     const int16x8_t gb_cr1 = vreinterpretq_s16_u16(vmlal_high_u8(vmull_high_u8(px.val[1], c107q), px.val[2], c21q));
                     crr1[y] = vshrq_n_s16(vaddq_s16(vsubq_s16(r128_1, gb_cr1), s127), 8);
                 }
-                alignas(16) std::int16_t zz_y[64], zz_cb[64], zz_cr[64];
-                const std::uint64_t nz_y0  = fdct_quant_8x8_neon(yr0[0],  yr0[1],  yr0[2],  yr0[3],  yr0[4],  yr0[5],  yr0[6],  yr0[7],  kQ90Lum, zz_y);
-                const std::uint64_t nz_cb0 = fdct_quant_8x8_neon(cbr0[0], cbr0[1], cbr0[2], cbr0[3], cbr0[4], cbr0[5], cbr0[6], cbr0[7], kQ90Chr, zz_cb);
-                const std::uint64_t nz_cr0 = fdct_quant_8x8_neon(crr0[0], crr0[1], crr0[2], crr0[3], crr0[4], crr0[5], crr0[6], crr0[7], kQ90Chr, zz_cr);
-                jpeg_encode_block(bit_buf, bit_cnt, op, zz_y, nz_y0, dc_y, eh_dc_lum, eh_ac);
-                jpeg_encode_block(bit_buf, bit_cnt, op, zz_cb, nz_cb0, dc_cb, eh_dc_chr, eh_ac);
-                jpeg_encode_block(bit_buf, bit_cnt, op, zz_cr, nz_cr0, dc_cr, eh_dc_chr, eh_ac);
+                alignas(16) std::int16_t zz[64];
+                jpeg_encode_block(bit_buf, bit_cnt, op, zz, fdct_quant_8x8_neon(yr0[0],  yr0[1],  yr0[2],  yr0[3],  yr0[4],  yr0[5],  yr0[6],  yr0[7],  kQ90Lum, zz), dc_y,  eh_dc_lum, eh_ac);
+                jpeg_encode_block(bit_buf, bit_cnt, op, zz, fdct_quant_8x8_neon(cbr0[0], cbr0[1], cbr0[2], cbr0[3], cbr0[4], cbr0[5], cbr0[6], cbr0[7], kQ90Chr, zz), dc_cb, eh_dc_chr, eh_ac);
+                jpeg_encode_block(bit_buf, bit_cnt, op, zz, fdct_quant_8x8_neon(crr0[0], crr0[1], crr0[2], crr0[3], crr0[4], crr0[5], crr0[6], crr0[7], kQ90Chr, zz), dc_cr, eh_dc_chr, eh_ac);
 
-                const std::uint64_t nz_y1  = fdct_quant_8x8_neon(yr1[0],  yr1[1],  yr1[2],  yr1[3],  yr1[4],  yr1[5],  yr1[6],  yr1[7],  kQ90Lum, zz_y);
-                const std::uint64_t nz_cb1 = fdct_quant_8x8_neon(cbr1[0], cbr1[1], cbr1[2], cbr1[3], cbr1[4], cbr1[5], cbr1[6], cbr1[7], kQ90Chr, zz_cb);
-                const std::uint64_t nz_cr1 = fdct_quant_8x8_neon(crr1[0], crr1[1], crr1[2], crr1[3], crr1[4], crr1[5], crr1[6], crr1[7], kQ90Chr, zz_cr);
-                jpeg_encode_block(bit_buf, bit_cnt, op, zz_y, nz_y1, dc_y, eh_dc_lum, eh_ac);
-                jpeg_encode_block(bit_buf, bit_cnt, op, zz_cb, nz_cb1, dc_cb, eh_dc_chr, eh_ac);
-                jpeg_encode_block(bit_buf, bit_cnt, op, zz_cr, nz_cr1, dc_cr, eh_dc_chr, eh_ac);
+                jpeg_encode_block(bit_buf, bit_cnt, op, zz, fdct_quant_8x8_neon(yr1[0],  yr1[1],  yr1[2],  yr1[3],  yr1[4],  yr1[5],  yr1[6],  yr1[7],  kQ90Lum, zz), dc_y,  eh_dc_lum, eh_ac);
+                jpeg_encode_block(bit_buf, bit_cnt, op, zz, fdct_quant_8x8_neon(cbr1[0], cbr1[1], cbr1[2], cbr1[3], cbr1[4], cbr1[5], cbr1[6], cbr1[7], kQ90Chr, zz), dc_cb, eh_dc_chr, eh_ac);
+                jpeg_encode_block(bit_buf, bit_cnt, op, zz, fdct_quant_8x8_neon(crr1[0], crr1[1], crr1[2], crr1[3], crr1[4], crr1[5], crr1[6], crr1[7], kQ90Chr, zz), dc_cr, eh_dc_chr, eh_ac);
             }
         }
 #endif

@@ -5,9 +5,41 @@ import fsus.types;
 
 export namespace fsus::json {
 
+namespace detail {
+[[nodiscard]] void* slab_alloc(std::size_t bytes);
+void slab_free(void* p, std::size_t bytes) noexcept;
+} // namespace detail
+
+template <typename T>
+struct SlabAlloc {
+    using value_type = T;
+    using is_always_equal = std::true_type;
+
+    constexpr SlabAlloc() noexcept = default;
+    template <typename U>
+    constexpr SlabAlloc(const SlabAlloc<U>&) noexcept {}
+
+    [[nodiscard]] T* allocate(std::size_t n) {
+        if (n > std::numeric_limits<std::size_t>::max() / sizeof(T)) {
+            throw std::bad_array_new_length();
+        }
+        return static_cast<T*>(detail::slab_alloc(n * sizeof(T)));
+    }
+
+    void deallocate(T* p, std::size_t n) noexcept {
+        if (p) detail::slab_free(p, n * sizeof(T));
+    }
+
+    template <typename U>
+    friend constexpr bool operator==(const SlabAlloc&, const SlabAlloc<U>&) noexcept {
+        return true;
+    }
+};
+
 struct Value;
-using Array = std::vector<Value>;
-using Object = std::vector<std::pair<std::string, Value>>;
+using SlabString = std::basic_string<char, std::char_traits<char>, SlabAlloc<char>>;
+using Array = std::vector<Value, SlabAlloc<Value>>;
+using Object = std::vector<std::pair<std::string, Value>, SlabAlloc<std::pair<std::string, Value>>>;
 
 struct Value {
     enum class Kind : std::uint8_t {
@@ -25,7 +57,7 @@ struct Value {
         bool b;
         std::int64_t i;
         double d;
-        std::string s;
+        SlabString s;
         Array a;
         Object o;
 
@@ -42,7 +74,8 @@ struct Value {
     inline Value(int v) noexcept : kind_(Kind::Int) { storage_.i = static_cast<std::int64_t>(v); }
     inline Value(std::int64_t v) noexcept : kind_(Kind::Int) { storage_.i = v; }
     inline Value(double d) noexcept : kind_(Kind::Double) { storage_.d = d; }
-    inline Value(std::string s) noexcept : kind_(Kind::String) { std::construct_at(&storage_.s, std::move(s)); }
+    inline Value(const std::string& s) : kind_(Kind::String) { std::construct_at(&storage_.s, s.data(), s.size()); }
+    inline Value(SlabString s) noexcept : kind_(Kind::String) { std::construct_at(&storage_.s, std::move(s)); }
     inline Value(std::string_view sv) : kind_(Kind::String) { std::construct_at(&storage_.s, sv.data(), sv.size()); }
     inline Value(const char* s) : kind_(Kind::String) { std::construct_at(&storage_.s, s); }
     inline Value(Array a) noexcept : kind_(Kind::Array) { std::construct_at(&storage_.a, std::move(a)); }
@@ -145,12 +178,12 @@ struct Value {
     [[gnu::always_inline]] inline void init_bool(bool b) noexcept { storage_.b = b; kind_ = Kind::Bool; }
     [[gnu::always_inline]] inline void init_i64(std::int64_t v) noexcept { storage_.i = v; kind_ = Kind::Int; }
     [[gnu::always_inline]] inline void init_f64(double d) noexcept { storage_.d = d; kind_ = Kind::Double; }
-    [[gnu::always_inline]] inline std::string& init_string_empty() noexcept {
+    [[gnu::always_inline]] inline SlabString& init_string_empty() noexcept {
         std::construct_at(&storage_.s);
         kind_ = Kind::String;
         return storage_.s;
     }
-    [[gnu::always_inline]] inline std::string& init_string(const char* p, std::size_t n) {
+    [[gnu::always_inline]] inline SlabString& init_string(const char* p, std::size_t n) {
         std::construct_at(&storage_.s, p, n);
         kind_ = Kind::String;
         return storage_.s;
@@ -165,7 +198,7 @@ struct Value {
         kind_ = Kind::Object;
         return storage_.o;
     }
-    [[gnu::always_inline]] inline std::string& emplace_string() noexcept {
+    [[gnu::always_inline]] inline SlabString& emplace_string() noexcept {
         reset_to_null();
         return init_string_empty();
     }
