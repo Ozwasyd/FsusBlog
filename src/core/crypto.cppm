@@ -177,6 +177,8 @@ public:
     void encrypt_blocks_ecb(const std::uint8_t* in_blocks, std::uint8_t* out_blocks, std::size_t nblocks) const noexcept;
     // Pipelined NIST SP 800-90A CTR_DRBG big-endian 128-bit pre-increment counter block generation
     void generate_ctr_be128_blocks(std::span<std::uint8_t, 16> v_inout, std::uint8_t* out_blocks, std::size_t nblocks) const noexcept;
+    // Fused register-resident NIST SP 800-90A CTR_DRBG-AES256 generate + forward-secrecy rekey (out.size() <= 80)
+    void ctr_drbg_generate_rekey_aes256(std::span<std::uint8_t, 16> v_inout, std::span<std::uint8_t> out) noexcept;
     // Pipelined RFC 8452 AES-GCM-SIV little-endian 32-bit counter stream XOR (dst may alias src)
     void xor_ctr_le32(std::span<const std::uint8_t, 16> init_ctr, const std::uint8_t* src, std::uint8_t* dst, std::size_t len) const noexcept;
     // Single-pass stitched hardware AES-CTR (LE32) decrypt + 8-way Karatsuba POLYVAL over decrypted plaintext.
