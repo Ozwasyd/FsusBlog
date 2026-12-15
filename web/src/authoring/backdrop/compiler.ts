@@ -5,7 +5,7 @@ import {
   type BackdropSubpath,
 } from '../../../contracts/article-backdrop.ts'
 import { ProtocolError } from '../../../contracts/binary.ts'
-import { WireLimits } from '../../../contracts/wire.generated.ts'
+import { WireLimits } from '../../../contracts/wire-constants.generated.ts'
 import { CompiledExpr, compileExpression, ExprError, type EvalEnv } from './ast.ts'
 import { evaluateSculptBeams, type SculptVertex } from './sculpt.ts'
 import {

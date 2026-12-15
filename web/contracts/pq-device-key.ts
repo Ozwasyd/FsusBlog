@@ -1,6 +1,6 @@
 import { toHex } from './binary.ts';
 import { v3Request } from './v3-transport.ts';
-import { WireHeaders } from './wire.generated.ts';
+import { WireHeaders } from './wire-constants.generated.ts';
 
 const ML_DSA_65_PK_BYTES = 1952;
 const ML_DSA_65_SEED_BYTES = 32;

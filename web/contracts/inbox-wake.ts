@@ -1,5 +1,5 @@
 import { decodeFrame, decodeSuccess, ProtocolError } from './aeds.ts';
-import { FrameType, WireRoutes } from './wire.generated.ts';
+import { FrameType, WireRoutes } from './wire-constants.generated.ts';
 
 export function watchInboxWake(signal: AbortSignal, onWake: () => void, onState: (connected: boolean) => void, onRevoked: () => void,
   path: string = WireRoutes.InboxStream) {

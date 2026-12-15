@@ -8,7 +8,7 @@ import {
 } from '../../contracts/revision-history'
 import { draftSummary, type DraftSummaryEdit } from '../../contracts/article-summary-client'
 import type { ArticleTaxonomy } from '../../contracts/author-articles'
-import type { Draft, RevisionComparison } from '../../contracts/wire.generated'
+import type { Draft, RevisionComparison } from '../../contracts/wire-records-authoring.generated'
 import MarkdownExportControl from './MarkdownExportControl.vue'
 import DocumentExportTasks from './DocumentExportTasks.vue'
 import RevisionPropertyPage from './RevisionPropertyPage.vue'

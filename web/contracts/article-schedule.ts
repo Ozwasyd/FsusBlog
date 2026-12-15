@@ -1,11 +1,9 @@
 import { encodeFrame, ProtocolError } from './aeds.ts';
 import { post, request } from './internal/http.ts';
-import {
-  decodeArticleSchedule, encodeArticleScheduleCommand, FrameType, WireHeaders, WireRoutes,
-  type ArticleSchedule, type ArticleScheduleCommand,
-} from './wire.generated.ts';
+import { decodeArticleSchedule, encodeArticleScheduleCommand, type ArticleSchedule, type ArticleScheduleCommand } from './wire-records-authoring.generated.ts';
+import { FrameType, WireHeaders, WireRoutes } from './wire-constants.generated.ts';
 
-export type { ArticleSchedule } from './wire.generated.ts';
+export type { ArticleSchedule } from './wire-records-authoring.generated.ts';
 
 export function readArticleSchedule(id: number, revision: bigint, signal?: AbortSignal): Promise<ArticleSchedule> {
   const path = WireRoutes.DraftSchedule.replace('{id:int}', String(id));

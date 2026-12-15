@@ -1,6 +1,6 @@
 import { PodReader, ProtocolError } from './binary.ts';
 import { request, validSiteSessionId } from './client.ts';
-import { FrameType, WireHeaders, WireLimits, WireRoutes } from './wire.generated.ts';
+import { FrameType, WireHeaders, WireLimits, WireRoutes } from './wire-constants.generated.ts';
 
 const states = ['draft', 'scheduled', 'published', 'retracted', 'deleted'] as const;
 export type AuthorArticleState = typeof states[number];

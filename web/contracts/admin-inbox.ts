@@ -5,7 +5,7 @@ import { decodePod, PodReader, ZERO_UUID } from './binary.ts';
 import { decodeInboxReplied } from './inbox.ts';
 import { watchInboxWake } from './inbox-wake.ts';
 import { requestWithScopedPow } from './pow.ts';
-import { FrameType, WireHeaders, WireRoutes } from './wire.generated.ts';
+import { FrameType, WireHeaders, WireRoutes } from './wire-constants.generated.ts';
 
 export type AdminInboxFilter = AdminInboxLiveStatus | 'unread';
 export type AdminInboxLiveStatus = '' | 'open' | 'pending' | 'closed' | 'system';

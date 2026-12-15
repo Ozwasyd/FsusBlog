@@ -3,7 +3,7 @@ import { decodePod, PodReader, ZERO_UUID } from './binary.ts'
 import { validSiteSessionId } from './client.ts'
 import { post, request } from './internal/http.ts'
 import { decodePropertyMatches, encodePropertyQuery, type PropertyQuery } from './property-query.ts'
-import { FrameType, WireHeaders, WireLimits, WireRoutes } from './wire.generated.ts'
+import { FrameType, WireHeaders, WireLimits, WireRoutes } from './wire-constants.generated.ts'
 
 export type SavedView = Readonly<{ id: string; revision: bigint; name: string }>
 export type SavedViewCatalog = Readonly<{ revision: bigint; nextId: string; views: readonly SavedView[] }>

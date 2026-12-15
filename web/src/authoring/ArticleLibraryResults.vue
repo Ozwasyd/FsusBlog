@@ -5,7 +5,7 @@ import { FsusButton, FsusInput, FsusSelect, FsusFormItem } from '@ozwasyd/fsusui
 import { listAuthorArticles, type AuthorArticlePage, type AuthorArticleRow, type AuthorArticleState } from '../../contracts/author-articles'
 import { taxonomyList } from '../../contracts/taxonomy-client'
 import type { TaxonomyKind, TaxonomyListItem } from '../../contracts/taxonomy'
-import { WireLimits } from '../../contracts/wire.generated'
+import { WireLimits } from '../../contracts/wire-constants.generated'
 import { currentAuthorSession as currentSession, identityEpoch } from '../session'
 import { moveLibraryFocus } from './articleLibraryKeyboard'
 

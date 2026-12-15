@@ -1,6 +1,7 @@
 import { ProtocolError } from './aeds.ts';
 import { request } from './client.ts';
-import { decodePublicCommentEligibility, FrameType, WireHeaders, WireRoutes } from './wire.generated.ts';
+import { decodePublicCommentEligibility } from './wire-records-public.generated.ts';
+import { FrameType, WireHeaders, WireRoutes } from './wire-constants.generated.ts';
 
 export async function commentEligibility(articleId: number, publication: bigint, signal: AbortSignal) {
   const route = WireRoutes.PublicCommentEligibility.replace('{articleId:int}', String(articleId));

@@ -4,7 +4,7 @@ import { nextTick, onScopeDispose, ref, shallowRef, useId, watch } from 'vue'
 import { FsusButton } from '@ozwasyd/fsusui'
 import { ApiError } from '../../contracts/client'
 import { propertyApi, type PropertyWorkspace } from '../../contracts/property-values'
-import { WireLimits } from '../../contracts/wire.generated'
+import { WireLimits } from '../../contracts/wire-constants.generated'
 import { credentialEpoch, currentAuthorSession as currentSession } from '../session'
 import { showPropertyValue } from './propertyDisplay'
 

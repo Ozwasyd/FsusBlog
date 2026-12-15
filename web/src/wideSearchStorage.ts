@@ -1,5 +1,5 @@
 import { ProtocolError } from '../contracts/aeds.ts'
-import { WireLimits } from '../contracts/wire.generated.ts'
+import { WireLimits } from '../contracts/wire-constants.generated.ts'
 import * as corpusDb from './searchStorageDatabase.ts'
 
 export type WideSearchStorageIdentity = Readonly<{

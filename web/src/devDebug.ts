@@ -1,5 +1,5 @@
 import { decodeApiError, decodeFrame } from '../contracts/aeds.ts'
-import { FrameType } from '../contracts/wire.generated.ts'
+import { FrameType } from '../contracts/wire-constants.generated.ts'
 
 const StorageKey = 'fsus:debug:aeds'
 

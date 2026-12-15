@@ -5,7 +5,7 @@ import { RouterLink } from 'vue-router'
 import { FsusButton, FsusLink } from '@ozwasyd/fsusui'
 import { ApiError } from '../../contracts/client'
 import { savedViewPlacement, type SavedViewPlacement } from '../../contracts/saved-views'
-import { WireLimits } from '../../contracts/wire.generated'
+import { WireLimits } from '../../contracts/wire-constants.generated'
 import { credentialEpoch, currentAuthorSession as currentSession } from '../session'
 import { savedViewRoute } from './savedViewLink'
 

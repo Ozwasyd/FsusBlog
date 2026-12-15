@@ -44,7 +44,7 @@ void* memmove(void* dst, const void* src, usize n) {
 namespace {
 
 inline constexpr u32 IN_BUF_CAP = 131072u;   // 128 KiB command input buffer
-inline constexpr u32 OUT_BUF_CAP = 262144u;  // 256 KiB preview / FBP1 output buffer
+inline constexpr u32 OUT_BUF_CAP = 393216u;  // 384 KiB BSP2 SVG preview / FBP1 output buffer
 
 alignas(16) u8 g_in_buf[IN_BUF_CAP];
 alignas(16) u8 g_out_buf[OUT_BUF_CAP];

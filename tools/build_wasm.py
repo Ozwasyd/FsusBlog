@@ -1,12 +1,11 @@
 #!/usr/bin/env python3
 """Build or verify the freestanding wasm32 kernels:
-  1. wasm/pq_wasm.cpp -> web/contracts/pq-crypto.generated.ts
-  2. wasm/backdrop_wasm.cpp + wasm/backdrop_kernel.hpp -> web/src/authoring/backdrop/backdrop-kernel.generated.ts
+  1. wasm/pq_wasm.cpp -> web/contracts/pq-crypto.wasm + web/contracts/pq-crypto.generated.ts
+  2. wasm/backdrop_wasm.cpp + wasm/backdrop_kernel.hpp -> web/src/authoring/backdrop/backdrop-kernel.wasm + backdrop-kernel.generated.ts
 """
 from __future__ import annotations
 
 import argparse
-import base64
 import hashlib
 import os
 import pathlib
@@ -18,12 +17,39 @@ import tempfile
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parent.parent
 SRC_FILE = REPO_ROOT / "wasm" / "pq_wasm.cpp"
+OUT_WASM_FILE = REPO_ROOT / "web" / "contracts" / "pq-crypto.wasm"
+OUT_URL_MJS = REPO_ROOT / "web" / "contracts" / "pq-crypto.wasm-url.mjs"
+OUT_URL_DMTS = REPO_ROOT / "web" / "contracts" / "pq-crypto.wasm-url.d.mts"
 OUT_FILE = REPO_ROOT / "web" / "contracts" / "pq-crypto.generated.ts"
 BACKDROP_SRC_FILES = (
     REPO_ROOT / "wasm" / "backdrop_wasm.cpp",
     REPO_ROOT / "wasm" / "backdrop_kernel.hpp",
 )
+BACKDROP_OUT_WASM_FILE = REPO_ROOT / "web" / "src" / "authoring" / "backdrop" / "backdrop-kernel.wasm"
+BACKDROP_OUT_URL_MJS = REPO_ROOT / "web" / "src" / "authoring" / "backdrop" / "backdrop-kernel.wasm-url.mjs"
+BACKDROP_OUT_URL_DMTS = REPO_ROOT / "web" / "src" / "authoring" / "backdrop" / "backdrop-kernel.wasm-url.d.mts"
 BACKDROP_OUT_FILE = REPO_ROOT / "web" / "src" / "authoring" / "backdrop" / "backdrop-kernel.generated.ts"
+
+PQ_URL_MJS_CONTENT = (
+    "// GENERATED FILE — DO NOT HAND-EDIT.\n"
+    "// Producer: python3 tools/build_wasm.py\n"
+    "export const PQ_WASM_URL = new URL('./pq-crypto.wasm', import.meta.url);\n"
+)
+PQ_URL_DMTS_CONTENT = (
+    "// GENERATED FILE — DO NOT HAND-EDIT.\n"
+    "// Producer: python3 tools/build_wasm.py\n"
+    "export declare const PQ_WASM_URL: URL;\n"
+)
+BACKDROP_URL_MJS_CONTENT = (
+    "// GENERATED FILE — DO NOT HAND-EDIT.\n"
+    "// Producer: python3 tools/build_wasm.py\n"
+    "export const BACKDROP_WASM_URL = new URL('./backdrop-kernel.wasm', import.meta.url);\n"
+)
+BACKDROP_URL_DMTS_CONTENT = (
+    "// GENERATED FILE — DO NOT HAND-EDIT.\n"
+    "// Producer: python3 tools/build_wasm.py\n"
+    "export declare const BACKDROP_WASM_URL: URL;\n"
+)
 
 
 def _find_tool(env_key: str, candidates: list[str]) -> str | None:
@@ -135,12 +161,9 @@ def _compile_backdrop_wasm() -> bytes:
 
 def _render_ts(source_sha384: str, wasm_bytes: bytes) -> str:
     binary_sha384 = _sha384_hex(wasm_bytes)
-    b64 = base64.b64encode(wasm_bytes).decode("ascii")
-    # Wrap base64 at 100 chars via JS LineContinuation (single StringLiteral AST node,
-    # avoiding O(N) binary '+' tree recursion limits in Babel/Playwright TS loaders).
-    wrapped = "\\\n".join(b64[i : i + 100] for i in range(0, len(b64), 100))
     return f"""// GENERATED FILE — DO NOT HAND-EDIT.
 // Source: wasm/pq_wasm.cpp
+// Binary: web/contracts/pq-crypto.wasm
 // Producer: python3 tools/build_wasm.py
 
 export const PQ_WASM_SOURCE_SHA384 = '{source_sha384}';
@@ -152,10 +175,6 @@ export const ML_DSA_65_PK_BYTES = 1952;
 export const ML_DSA_65_SK_BYTES = 4032;
 export const ML_DSA_65_SIG_BYTES = 3309;
 export const SHA_384_BYTES = 48;
-
-export const PQ_WASM_BASE64 =
-  '\\
-{wrapped}';
 
 interface PqWasmExports {{
   readonly memory: WebAssembly.Memory;
@@ -211,13 +230,36 @@ interface PqWasmRuntime {{
 let modulePromise: Promise<WebAssembly.Module> | null = null;
 let runtimePromise: Promise<PqWasmRuntime> | null = null;
 
-function decodeBase64(b64: string): Uint8Array<ArrayBuffer> {{
-  const fromB64 = (Uint8Array as unknown as {{ fromBase64?: (s: string) => Uint8Array<ArrayBuffer> }}).fromBase64;
-  if (typeof fromB64 === 'function') return fromB64(b64);
-  const binary = atob(b64);
-  const out = new Uint8Array(new ArrayBuffer(binary.length));
-  for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
-  return out;
+async function loadPqWasmModule(): Promise<WebAssembly.Module> {{
+  if (typeof __dirname === 'string') {{
+    const fsSpec = 'node:fs/promises';
+    const pathSpec = 'node:path';
+    const fsMod = (await import(/* @vite-ignore */ fsSpec)) as {{
+      readFile: (path: string | URL) => Promise<Uint8Array<ArrayBuffer>>;
+    }};
+    const pathMod = (await import(/* @vite-ignore */ pathSpec)) as {{
+      join: (...parts: string[]) => string;
+    }};
+    return WebAssembly.compile(await fsMod.readFile(pathMod.join(__dirname, 'pq-crypto.wasm')));
+  }}
+  const {{ PQ_WASM_URL: url }} = await import('./pq-crypto.wasm-url.mjs');
+  if (url.protocol === 'file:') {{
+    const fsSpec = 'node:fs/promises';
+    const fsMod = (await import(/* @vite-ignore */ fsSpec)) as {{
+      readFile: (path: URL) => Promise<Uint8Array<ArrayBuffer>>;
+    }};
+    return WebAssembly.compile(await fsMod.readFile(url));
+  }}
+  if (typeof WebAssembly.compileStreaming === 'function') {{
+    try {{
+      return await WebAssembly.compileStreaming(fetch(url));
+    }} catch {{
+      // Fallback when server omits application/wasm or under custom fetch mocks.
+    }}
+  }}
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`Failed to fetch PQC Wasm binary (${{res.status}})`);
+  return WebAssembly.compile(await res.arrayBuffer());
 }}
 
 function syncMem(rt: PqWasmRuntime): Uint8Array<ArrayBuffer> {{
@@ -239,7 +281,7 @@ function ensureCapacity(rt: PqWasmRuntime, neededBytes: number): Uint8Array<Arra
 
 export function getPqWasmModule(): Promise<WebAssembly.Module> {{
   if (!modulePromise) {{
-    modulePromise = WebAssembly.compile(decodeBase64(PQ_WASM_BASE64));
+    modulePromise = loadPqWasmModule();
   }}
   return modulePromise;
 }}
@@ -538,16 +580,19 @@ def _check_generated() -> int:
     if not SRC_FILE.exists():
         sys.stderr.write(f"Missing Wasm source file: {SRC_FILE}\n")
         return 1
+    if not OUT_WASM_FILE.exists():
+        sys.stderr.write(f"Missing generated PQC Wasm binary: {OUT_WASM_FILE}\n")
+        return 1
     if not OUT_FILE.exists():
         sys.stderr.write(f"Missing generated PQC Wasm module: {OUT_FILE}\n")
         return 1
     src_sha = _sha384_hex(SRC_FILE.read_bytes())
+    wasm_bytes = OUT_WASM_FILE.read_bytes()
     text = OUT_FILE.read_text(encoding="utf-8")
     m_src = re.search(r"export const PQ_WASM_SOURCE_SHA384 = '([0-9a-f]{96})';", text)
     m_bin = re.search(r"export const PQ_WASM_BINARY_SHA384 = '([0-9a-f]{96})';", text)
     m_len = re.search(r"export const PQ_WASM_BYTE_LENGTH = (\d+);", text)
-    m_b64 = re.search(r"export const PQ_WASM_BASE64 =\s*([\s\S]*?);", text)
-    if not (m_src and m_bin and m_len and m_b64):
+    if not (m_src and m_bin and m_len):
         sys.stderr.write(f"Malformed generated PQC Wasm module: {OUT_FILE}\n")
         return 1
     if m_src.group(1) != src_sha:
@@ -557,24 +602,28 @@ def _check_generated() -> int:
             "Run: python3 tools/build_wasm.py\n"
         )
         return 1
-    raw_b64 = m_b64.group(1).strip()
-    if raw_b64.startswith("'") and raw_b64.endswith("'") and "'" not in raw_b64[1:-1]:
-        b64_joined = re.sub(r"\\\r?\n", "", raw_b64[1:-1])
-    else:
-        b64_joined = "".join(re.findall(r"'([A-Za-z0-9+/=]+)'", raw_b64))
-    wasm_bytes = base64.b64decode(b64_joined, validate=True)
     if len(wasm_bytes) != int(m_len.group(1)):
         sys.stderr.write("PQC Wasm byte length mismatch.\n")
         return 1
     if not wasm_bytes.startswith(b"\x00asm\x01\x00\x00\x00"):
-        sys.stderr.write("PQC Wasm embedded bytes lack valid WebAssembly header.\n")
+        sys.stderr.write("PQC Wasm binary lacks valid WebAssembly header.\n")
         return 1
     bin_sha = _sha384_hex(wasm_bytes)
     if bin_sha != m_bin.group(1):
         sys.stderr.write("PQC Wasm binary SHA-384 integrity mismatch.\n")
         return 1
+    expected_ts = _render_ts(src_sha, wasm_bytes)
+    if text != expected_ts:
+        sys.stderr.write(f"PQC Wasm wrapper drift: regenerate {OUT_FILE.name} with python3 tools/build_wasm.py\n")
+        return 1
+    if not OUT_URL_MJS.exists() or OUT_URL_MJS.read_text(encoding="utf-8") != PQ_URL_MJS_CONTENT:
+        sys.stderr.write(f"PQC Wasm URL shim drift: regenerate {OUT_URL_MJS.name} with python3 tools/build_wasm.py\n")
+        return 1
+    if not OUT_URL_DMTS.exists() or OUT_URL_DMTS.read_text(encoding="utf-8") != PQ_URL_DMTS_CONTENT:
+        sys.stderr.write(f"PQC Wasm URL declaration drift: regenerate {OUT_URL_DMTS.name} with python3 tools/build_wasm.py\n")
+        return 1
     print(
-        f"PQC Wasm check passed: {OUT_FILE.relative_to(REPO_ROOT)} "
+        f"PQC Wasm check passed: {OUT_WASM_FILE.relative_to(REPO_ROOT)} + {OUT_FILE.name} "
         f"({len(wasm_bytes)} B, source SHA-384 {src_sha[:16]}...)."
     )
     return 0
@@ -582,19 +631,14 @@ def _check_generated() -> int:
 
 def _render_backdrop_ts(source_sha384: str, wasm_bytes: bytes) -> str:
     binary_sha384 = _sha384_hex(wasm_bytes)
-    b64 = base64.b64encode(wasm_bytes).decode("ascii")
-    wrapped = "\\\n".join(b64[i : i + 100] for i in range(0, len(b64), 100))
     return f"""// GENERATED FILE — DO NOT HAND-EDIT.
 // Source: wasm/backdrop_wasm.cpp + wasm/backdrop_kernel.hpp
+// Binary: web/src/authoring/backdrop/backdrop-kernel.wasm
 // Producer: python3 tools/build_wasm.py
 
 export const BACKDROP_WASM_SOURCE_SHA384 = '{source_sha384}';
 export const BACKDROP_WASM_BINARY_SHA384 = '{binary_sha384}';
 export const BACKDROP_WASM_BYTE_LENGTH = {len(wasm_bytes)};
-
-export const BACKDROP_WASM_BASE64 =
-  '\\
-{wrapped}';
 
 export interface BackdropWasmExports {{
   readonly memory: WebAssembly.Memory;
@@ -609,20 +653,43 @@ export interface BackdropWasmExports {{
   readonly bk_formula_bake_fbp1: (inLen: number) => number;
 }}
 
-function decodeBase64(b64: string): Uint8Array<ArrayBuffer> {{
-  const fromB64 = (Uint8Array as unknown as {{ fromBase64?: (s: string) => Uint8Array<ArrayBuffer> }}).fromBase64;
-  if (typeof fromB64 === 'function') return fromB64(b64);
-  const binary = atob(b64);
-  const out = new Uint8Array(new ArrayBuffer(binary.length));
-  for (let i = 0; i < binary.length; i++) out[i] = binary.charCodeAt(i);
-  return out;
+async function loadBackdropWasmModule(): Promise<WebAssembly.Module> {{
+  if (typeof __dirname === 'string') {{
+    const fsSpec = 'node:fs/promises';
+    const pathSpec = 'node:path';
+    const fsMod = (await import(/* @vite-ignore */ fsSpec)) as {{
+      readFile: (path: string | URL) => Promise<Uint8Array<ArrayBuffer>>;
+    }};
+    const pathMod = (await import(/* @vite-ignore */ pathSpec)) as {{
+      join: (...parts: string[]) => string;
+    }};
+    return WebAssembly.compile(await fsMod.readFile(pathMod.join(__dirname, 'backdrop-kernel.wasm')));
+  }}
+  const {{ BACKDROP_WASM_URL: url }} = await import('./backdrop-kernel.wasm-url.mjs');
+  if (url.protocol === 'file:') {{
+    const fsSpec = 'node:fs/promises';
+    const fsMod = (await import(/* @vite-ignore */ fsSpec)) as {{
+      readFile: (path: URL) => Promise<Uint8Array<ArrayBuffer>>;
+    }};
+    return WebAssembly.compile(await fsMod.readFile(url));
+  }}
+  if (typeof WebAssembly.compileStreaming === 'function') {{
+    try {{
+      return await WebAssembly.compileStreaming(fetch(url));
+    }} catch {{
+      // Fallback when server omits application/wasm or under custom fetch mocks.
+    }}
+  }}
+  const res = await fetch(url);
+  if (!res.ok) throw new Error(`Failed to fetch Backdrop Wasm binary (${{res.status}})`);
+  return WebAssembly.compile(await res.arrayBuffer());
 }}
 
 let backdropModulePromise: Promise<WebAssembly.Module> | null = null;
 
 export function getBackdropWasmModule(): Promise<WebAssembly.Module> {{
   if (!backdropModulePromise) {{
-    backdropModulePromise = WebAssembly.compile(decodeBase64(BACKDROP_WASM_BASE64));
+    backdropModulePromise = loadBackdropWasmModule();
   }}
   return backdropModulePromise;
 }}
@@ -640,16 +707,19 @@ def _check_backdrop_generated() -> int:
         if not p.exists():
             sys.stderr.write(f"Missing backdrop Wasm source file: {p}\n")
             return 1
+    if not BACKDROP_OUT_WASM_FILE.exists():
+        sys.stderr.write(f"Missing generated backdrop Wasm binary: {BACKDROP_OUT_WASM_FILE}\n")
+        return 1
     if not BACKDROP_OUT_FILE.exists():
         sys.stderr.write(f"Missing generated backdrop Wasm module: {BACKDROP_OUT_FILE}\n")
         return 1
     src_sha = _sha384_files(BACKDROP_SRC_FILES)
+    wasm_bytes = BACKDROP_OUT_WASM_FILE.read_bytes()
     text = BACKDROP_OUT_FILE.read_text(encoding="utf-8")
     m_src = re.search(r"export const BACKDROP_WASM_SOURCE_SHA384 = '([0-9a-f]{96})';", text)
     m_bin = re.search(r"export const BACKDROP_WASM_BINARY_SHA384 = '([0-9a-f]{96})';", text)
     m_len = re.search(r"export const BACKDROP_WASM_BYTE_LENGTH = (\d+);", text)
-    m_b64 = re.search(r"export const BACKDROP_WASM_BASE64 =\s*([\s\S]*?);", text)
-    if not (m_src and m_bin and m_len and m_b64):
+    if not (m_src and m_bin and m_len):
         sys.stderr.write(f"Malformed generated backdrop Wasm module: {BACKDROP_OUT_FILE}\n")
         return 1
     if m_src.group(1) != src_sha:
@@ -659,24 +729,28 @@ def _check_backdrop_generated() -> int:
             "Run: python3 tools/build_wasm.py --only backdrop\n"
         )
         return 1
-    raw_b64 = m_b64.group(1).strip()
-    if raw_b64.startswith("'") and raw_b64.endswith("'") and "'" not in raw_b64[1:-1]:
-        b64_joined = re.sub(r"\\\r?\n", "", raw_b64[1:-1])
-    else:
-        b64_joined = "".join(re.findall(r"'([A-Za-z0-9+/=]+)'", raw_b64))
-    wasm_bytes = base64.b64decode(b64_joined, validate=True)
     if len(wasm_bytes) != int(m_len.group(1)):
         sys.stderr.write("Backdrop Wasm byte length mismatch.\n")
         return 1
     if not wasm_bytes.startswith(b"\x00asm\x01\x00\x00\x00"):
-        sys.stderr.write("Backdrop Wasm embedded bytes lack valid WebAssembly header.\n")
+        sys.stderr.write("Backdrop Wasm binary lacks valid WebAssembly header.\n")
         return 1
     bin_sha = _sha384_hex(wasm_bytes)
     if bin_sha != m_bin.group(1):
         sys.stderr.write("Backdrop Wasm binary SHA-384 integrity mismatch.\n")
         return 1
+    expected_ts = _render_backdrop_ts(src_sha, wasm_bytes)
+    if text != expected_ts:
+        sys.stderr.write(f"Backdrop Wasm wrapper drift: regenerate {BACKDROP_OUT_FILE.name} with python3 tools/build_wasm.py --only backdrop\n")
+        return 1
+    if not BACKDROP_OUT_URL_MJS.exists() or BACKDROP_OUT_URL_MJS.read_text(encoding="utf-8") != BACKDROP_URL_MJS_CONTENT:
+        sys.stderr.write(f"Backdrop Wasm URL shim drift: regenerate {BACKDROP_OUT_URL_MJS.name} with python3 tools/build_wasm.py --only backdrop\n")
+        return 1
+    if not BACKDROP_OUT_URL_DMTS.exists() or BACKDROP_OUT_URL_DMTS.read_text(encoding="utf-8") != BACKDROP_URL_DMTS_CONTENT:
+        sys.stderr.write(f"Backdrop Wasm URL declaration drift: regenerate {BACKDROP_OUT_URL_DMTS.name} with python3 tools/build_wasm.py --only backdrop\n")
+        return 1
     print(
-        f"Backdrop Wasm check passed: {BACKDROP_OUT_FILE.relative_to(REPO_ROOT)} "
+        f"Backdrop Wasm check passed: {BACKDROP_OUT_WASM_FILE.relative_to(REPO_ROOT)} + {BACKDROP_OUT_FILE.name} "
         f"({len(wasm_bytes)} B, source SHA-384 {src_sha[:16]}...)."
     )
     return 0
@@ -704,20 +778,26 @@ def main() -> int:
     if args.only in ("all", "pq"):
         src_sha = _sha384_hex(SRC_FILE.read_bytes())
         wasm_bytes = _compile_wasm()
+        OUT_WASM_FILE.write_bytes(wasm_bytes)
+        OUT_URL_MJS.write_text(PQ_URL_MJS_CONTENT, encoding="utf-8")
+        OUT_URL_DMTS.write_text(PQ_URL_DMTS_CONTENT, encoding="utf-8")
         ts_code = _render_ts(src_sha, wasm_bytes)
         OUT_FILE.write_text(ts_code, encoding="utf-8")
         print(
-            f"Built {OUT_FILE.relative_to(REPO_ROOT)}: {len(wasm_bytes)} bytes "
+            f"Built {OUT_WASM_FILE.relative_to(REPO_ROOT)} + {OUT_FILE.name}: {len(wasm_bytes)} bytes "
             f"(source SHA-384 {src_sha[:16]}..., binary SHA-384 {_sha384_hex(wasm_bytes)[:16]}...)."
         )
 
     if args.only in ("all", "backdrop"):
         src_sha = _sha384_files(BACKDROP_SRC_FILES)
         wasm_bytes = _compile_backdrop_wasm()
+        BACKDROP_OUT_WASM_FILE.write_bytes(wasm_bytes)
+        BACKDROP_OUT_URL_MJS.write_text(BACKDROP_URL_MJS_CONTENT, encoding="utf-8")
+        BACKDROP_OUT_URL_DMTS.write_text(BACKDROP_URL_DMTS_CONTENT, encoding="utf-8")
         ts_code = _render_backdrop_ts(src_sha, wasm_bytes)
         BACKDROP_OUT_FILE.write_text(ts_code, encoding="utf-8")
         print(
-            f"Built {BACKDROP_OUT_FILE.relative_to(REPO_ROOT)}: {len(wasm_bytes)} bytes "
+            f"Built {BACKDROP_OUT_WASM_FILE.relative_to(REPO_ROOT)} + {BACKDROP_OUT_FILE.name}: {len(wasm_bytes)} bytes "
             f"(source SHA-384 {src_sha[:16]}..., binary SHA-384 {_sha384_hex(wasm_bytes)[:16]}...)."
         )
     return 0

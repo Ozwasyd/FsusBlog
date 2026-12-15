@@ -3,7 +3,7 @@ import { dataView, isNonZeroUuid } from './binary.ts';
 import { ProtocolError } from './client.ts';
 import { decodeSystemNoticeSent } from './inbox.ts';
 import { requestWithScopedPow } from './pow.ts';
-import { FrameType, WireHeaders, WireRoutes } from './wire.generated.ts';
+import { FrameType, WireHeaders, WireRoutes } from './wire-constants.generated.ts';
 
 export const isNoticeRecipient = isNonZeroUuid;
 

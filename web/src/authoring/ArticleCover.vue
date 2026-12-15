@@ -10,7 +10,7 @@ import {
   finalizeMediaUpload, listMedia, mediaDigest, privateMediaHref, sendMediaPart,
   startMediaUpload, uploadMedia, type MediaUploadState, type PrivateMediaItem,
 } from '../../contracts/private-media'
-import { WireLimits } from '../../contracts/wire.generated'
+import { WireLimits } from '../../contracts/wire-constants.generated'
 import { forgetMediaRecovery, mediaRecovery } from '../mediaUploadRecovery'
 import { credentialEpoch } from '../session'
 import { t } from '../siteLocale'

@@ -2,7 +2,7 @@ import { decodeSuccess, encodeFrame, ProtocolError } from './aeds.ts';
 import { post, readAvailability } from './internal/http.ts';
 import { requestPasskeyAttestation, withDevicePqHeaders } from './passkey.ts';
 import { powProofHeaders, proveScopedPow } from './pow.ts';
-import { FrameType } from './wire.generated.ts';
+import { FrameType } from './wire-constants.generated.ts';
 
 const routes = {
   status: '/api/v2/identity/reader-registration/status.aeds',

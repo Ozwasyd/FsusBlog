@@ -5,7 +5,7 @@ import type { DraftSummaryEdit } from '../../contracts/article-summary-client.ts
 import type { Session } from '../../contracts/client.ts'
 import type { PublishImagesSelection } from '../../contracts/published-media.ts'
 import type { TaxonomySelection } from '../../contracts/taxonomy-client.ts'
-import type { Draft } from '../../contracts/wire.generated.ts'
+import type { Draft } from '../../contracts/wire-records-authoring.generated.ts'
 import type { MessageKey } from '../siteLocale.ts'
 import type { RecoveryCandidate } from './draftJournal.ts'
 import { validDraftBody, validDraftTitle, type DraftMarkdown } from './draftMarkdownImport.ts'

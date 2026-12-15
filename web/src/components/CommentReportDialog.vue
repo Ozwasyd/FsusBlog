@@ -4,7 +4,7 @@ import { onBeforeUnmount, ref, shallowRef, watch } from 'vue'
 import { FsusAlert, FsusButton, FsusDialog, FsusFormItem, FsusInput, FsusSelect } from '@ozwasyd/fsusui'
 import { ApiError } from '../../contracts/client'
 import { commentReportReasons, reportComment, type CommentReportReason } from '../../contracts/comment-reports'
-import { WireLimits } from '../../contracts/wire.generated'
+import { WireLimits } from '../../contracts/wire-constants.generated'
 import { currentSession, identityEpoch } from '../session'
 
 const props = defineProps<{ articleId: number; commentId?: string }>()

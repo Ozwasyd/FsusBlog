@@ -13,7 +13,7 @@ import {
   type AuthorTextFacetedPage, type AuthorTextQualifiedQuery,
   type AuthorTextRankedPage, type AuthorTextRankedQuery,
 } from './author-text-search.ts';
-import { FrameType, WireRoutes } from './wire.generated.ts';
+import { FrameType, WireRoutes } from './wire-constants.generated.ts';
 
 function authorTextPost<Input, Output>(
   expected: FrameType,

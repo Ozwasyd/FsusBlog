@@ -1,7 +1,7 @@
 import { decodeSuccess, encodeFrame, ProtocolError } from './aeds.ts';
 import { decodeUtf8 } from './binary.ts';
 import { sessionGet, sessionPost } from './internal/http.ts';
-import { FrameType, WireLimits, WireRoutes } from './wire.generated.ts';
+import { FrameType, WireLimits, WireRoutes } from './wire-constants.generated.ts';
 
 export const commentReportReasons = ['spam', 'harassment', 'hate', 'privacy', 'illegal', 'misinformation', 'other'] as const;
 export type CommentReportReason = typeof commentReportReasons[number];

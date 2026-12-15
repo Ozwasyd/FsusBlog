@@ -5,7 +5,7 @@ import { FsusAlert, FsusButton, FsusInput, FsusFormItem } from '@ozwasyd/fsusui'
 import { draftSummary, type DraftSummaryEdit } from '../../contracts/article-summary-client'
 import type { ArticleSummary } from '../../contracts/article-summary'
 import { ApiError } from '../../contracts/client'
-import { WireLimits } from '../../contracts/wire.generated'
+import { WireLimits } from '../../contracts/wire-constants.generated'
 import type { EditorSourceSeek } from './canvasEditorHandoff'
 import { textareaSourceRange, verifySourceMatch } from './sourceCoordinates'
 

@@ -1,4 +1,4 @@
-import { WireLimits } from '../../contracts/wire.generated.ts'
+import { WireLimits } from '../../contracts/wire-constants.generated.ts'
 
 export const draftJournalLifetimeMs = 7 * 24 * 60 * 60 * 1000
 

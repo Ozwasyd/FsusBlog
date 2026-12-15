@@ -1,9 +1,8 @@
 import { ProtocolError } from './aeds.ts';
 import { assertAdminPermissionSession, type AdminSession } from './admin-identity.ts';
 import { request } from './client.ts';
-import {
-  AdminSignInState, decodeAdminSignInHistorySnapshot, FrameType, WireRoutes,
-} from './wire.generated.ts';
+import { AdminSignInState, FrameType, WireRoutes } from './wire-constants.generated.ts';
+import { decodeAdminSignInHistorySnapshot } from './wire-records-admin.generated.ts';
 
 const maxDate = 8_640_000_000_000_000n;
 

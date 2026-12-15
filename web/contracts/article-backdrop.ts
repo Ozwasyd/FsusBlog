@@ -1,6 +1,6 @@
 import { encodeFrame } from './aeds.ts'
 import { PodReader, PodWriter, ProtocolError, isNonZeroUuid } from './binary.ts'
-import { FrameType, WireLayouts as layout, WireLimits } from './wire.generated.ts'
+import { FrameType, WireLayouts as layout, WireLimits } from './wire-constants.generated.ts'
 
 export type BackdropTone = 'neutral' | 'academic-blue'
 

@@ -1,9 +1,7 @@
 import { encodeFrame, ProtocolError } from './aeds.ts'
 import { post } from './internal/http.ts'
-import {
-  decodeCanvasLinkPlan, decodeCanvasLinked, encodeCanvasConfirm, encodeCanvasPreview,
-  FrameType, WireRoutes, type CanvasLinkPlan, type CanvasPreview,
-} from './wire.generated.ts'
+import { decodeCanvasLinkPlan, decodeCanvasLinked, encodeCanvasConfirm, encodeCanvasPreview, type CanvasLinkPlan, type CanvasPreview } from './wire-records-authoring.generated.ts'
+import { FrameType, WireRoutes } from './wire-constants.generated.ts'
 
 export function previewCanvasLink(input: CanvasPreview, host: number, target: number, signal?: AbortSignal, visualOnly = false) {
   const route = visualOnly ? `${WireRoutes.CanvasPreview}?edge=visual-only` : WireRoutes.CanvasPreview

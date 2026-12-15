@@ -1,5 +1,5 @@
 import { decodeUtf8, ProtocolError } from './binary.ts';
-import { WireLayouts, WireLimits } from './wire.generated.ts';
+import { WireLayouts, WireLimits } from './wire-constants.generated.ts';
 
 export type TaxonomyKind = 'category' | 'tag';
 export type TaxonomyMetadata = Readonly<{ id: number; name: string; description: string | null }>;

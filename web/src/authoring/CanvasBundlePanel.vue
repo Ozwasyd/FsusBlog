@@ -3,7 +3,7 @@ import { t, type MessageKey } from '../siteLocale'
 import { computed, nextTick, onScopeDispose, ref, shallowRef, watch } from 'vue'
 import { FsusAlert, FsusButton, FsusDialog, FsusInlineActions, FsusInput } from '@ozwasyd/fsusui'
 import { ApiError } from '../../contracts/client'
-import { WireLimits } from '../../contracts/wire.generated'
+import { WireLimits } from '../../contracts/wire-constants.generated'
 import { canvasBundle, type CanvasBundleExecute, type CanvasBundleMapping, type CanvasBundlePlan } from '../../contracts/canvas-bundle'
 
 const props = defineProps<{ disabled: boolean }>()

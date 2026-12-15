@@ -2,7 +2,7 @@ import { computed, onBeforeUnmount, shallowRef, watch, type ComputedRef, type In
 import { commentAuthorEligibility } from '../../contracts/comment-author'
 import { commentReportingAvailable } from '../../contracts/comment-reports'
 import type { CommentNode } from '../../contracts/comment-read'
-import { WireLimits } from '../../contracts/wire.generated'
+import { WireLimits } from '../../contracts/wire-constants.generated'
 import { currentSession, identityEpoch } from '../session'
 
 export const commentAuthorDelete: InjectionKey<(id: string) => void> = Symbol('comment author delete')

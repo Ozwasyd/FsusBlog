@@ -4,15 +4,8 @@ import { post, postEmpty, readAvailability, request } from './internal/http.ts';
 import { readMfaProof } from './mfa.ts';
 import { requestPasskeyAssertion, requestPasskeyAttestation, withDevicePqHeaders } from './passkey.ts';
 import { requestWithScopedPow } from './pow.ts';
-import {
-  decodeRecoveryKeyIssued,
-  decodeRecoveryKeyStatus,
-  encodeRecoveryKeyOperation,
-  encodeRecoveryKeyVerify,
-  FrameType,
-  WireHeaders,
-  WireRoutes,
-} from './wire.generated.ts';
+import { decodeRecoveryKeyIssued, decodeRecoveryKeyStatus, encodeRecoveryKeyOperation, encodeRecoveryKeyVerify } from './wire-records-account.generated.ts';
+import { FrameType, WireHeaders, WireRoutes } from './wire-constants.generated.ts';
 
 type KeyOperation = 1 | 2;
 

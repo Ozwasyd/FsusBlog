@@ -1,5 +1,5 @@
 import { ProtocolError } from './binary.ts';
-import { WireHeaders, WireLayouts, WireLimits } from './wire.generated.ts';
+import { WireHeaders, WireLayouts, WireLimits } from './wire-constants.generated.ts';
 
 export type InboxEventKind = typeof WireLayouts.InboxConversationUpsert | typeof WireLayouts.InboxMessageAppend |
   typeof WireLayouts.InboxReadUpdated;

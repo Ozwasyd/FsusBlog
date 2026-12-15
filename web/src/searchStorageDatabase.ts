@@ -1,5 +1,5 @@
 import { toHex } from '../contracts/binary.ts'
-import { WireLayouts, WireLimits } from '../contracts/wire.generated.ts'
+import { WireLayouts, WireLimits } from '../contracts/wire-constants.generated.ts'
 
 export const metadataStore = 'metadata'
 export const pageStore = 'pages'

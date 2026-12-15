@@ -1,10 +1,8 @@
 import { ProtocolError, encodeFrame } from './aeds.ts';
 import { request, siteSessionHeader } from './client.ts';
 import { commentEligibility } from './comment-eligibility.ts';
-import {
-  decodePublicCommentSubmissionResult, encodePublicCommentSubmission, encodePublicCommentReply,
-  FrameType, WireHeaders, WireRoutes,
-} from './wire.generated.ts';
+import { decodePublicCommentSubmissionResult, encodePublicCommentSubmission, encodePublicCommentReply } from './wire-records-public.generated.ts';
+import { FrameType, WireHeaders, WireRoutes } from './wire-constants.generated.ts';
 
 export { commentEligibility };
 

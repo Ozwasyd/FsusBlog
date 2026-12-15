@@ -1,10 +1,8 @@
 import { encodeFrame } from './aeds.ts';
 import { PodReader, ProtocolError } from './binary.ts';
 import { sessionGet, sessionPost } from './internal/http.ts';
-import {
-  decodeAuthorRecentOpenReceipt, encodeAuthorRecentOpenCommand, FrameType, WireLimits, WireRoutes,
-  type AuthorRecentOpenCommand,
-} from './wire.generated.ts';
+import { decodeAuthorRecentOpenReceipt, encodeAuthorRecentOpenCommand, type AuthorRecentOpenCommand } from './wire-records-authoring.generated.ts';
+import { FrameType, WireLimits, WireRoutes } from './wire-constants.generated.ts';
 
 export type RecentOpen = Readonly<{ articleId: number; articleRevision: bigint; sequence: bigint; openedAt: number; title: string }>;
 export type RecentOpens = Readonly<{ revision: bigint; next: string; items: readonly RecentOpen[] }>;

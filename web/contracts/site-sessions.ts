@@ -1,7 +1,7 @@
 import { decodePod } from './binary.ts';
 import { ProtocolError, validSiteSessionId } from './client.ts';
 import { postEmpty, request } from './internal/http.ts';
-import { FrameType, WireHeaders, WireLimits, WireRoutes } from './wire.generated.ts';
+import { FrameType, WireHeaders, WireLimits, WireRoutes } from './wire-constants.generated.ts';
 
 type SessionRow = Readonly<{ id: string; expiresAt: number; current: boolean; method: 'ticket' | 'passkey'; mfa: boolean }>;
 export type SessionList = Readonly<{ hasMore: boolean; sessions: readonly SessionRow[] }>;

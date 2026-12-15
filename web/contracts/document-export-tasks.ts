@@ -2,7 +2,7 @@ import { ApiError, encodePod, ProtocolError } from './aeds.ts';
 import { decodePod, PodReader, toHex, ZERO_UUID } from './binary.ts';
 import { post, request, siteSessionHeader } from './internal/http.ts';
 import { consumeBounded } from './bounded-stream.ts';
-import { FrameType, WireHeaders, WireLimits, WireRoutes } from './wire.generated.ts';
+import { FrameType, WireHeaders, WireLimits, WireRoutes } from './wire-constants.generated.ts';
 
 const formats = ['html', 'pdf', 'docx', 'epub'] as const;
 const statuses = ['queued', 'running', 'succeeded', 'failed', 'cancelled', 'blocked', 'cancelling'] as const;

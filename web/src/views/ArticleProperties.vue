@@ -8,7 +8,7 @@ import {
   type EditableProperty, type PropertyKind, type PropertyOption, type PropertySchemaCommand, type PropertyValue,
   type PropertyValueBatchCommand, type PropertyValueCommand, type PropertyWorkspace,
 } from '../../contracts/property-values'
-import { WireLimits } from '../../contracts/wire.generated'
+import { WireLimits } from '../../contracts/wire-constants.generated'
 import type { PropertySearchSeek } from '../authoring/canvasEditorHandoff'
 import { verifySourceMatch } from '../authoring/sourceCoordinates'
 import { showPropertyValue as showValue } from '../authoring/propertyDisplay'

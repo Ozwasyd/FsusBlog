@@ -8,7 +8,7 @@ import { draftBackdrop } from '../../contracts/article-backdrop-client'
 import { articleMedia } from '../../contracts/article-media'
 import { ApiError } from '../../contracts/client'
 import { privateMediaHref } from '../../contracts/private-media'
-import { WireLimits } from '../../contracts/wire.generated'
+import { WireLimits } from '../../contracts/wire-constants.generated'
 import ArticleBackdrop from '../components/ArticleBackdrop.vue'
 import ArticleMarkdownScope from '../components/ArticleMarkdownScope.vue'
 import { siteTitle } from '../siteBrand'
@@ -92,6 +92,7 @@ const dialogEl = ref<HTMLDialogElement>()
 const desktopHostEl = ref<HTMLElement>()
 const overlaySvgEl = ref<SVGSVGElement>()
 const sculptOverlaySvgEl = ref<SVGSVGElement>()
+const sculptLiveSvgEl = ref<SVGSVGElement>()
 const reticleEl = ref<SVGCircleElement>()
 const reticleMirrorEl = ref<SVGCircleElement>()
 const sculptToolbarEl = ref<HTMLElement>()
@@ -104,7 +105,7 @@ const showGuides = ref(true)
 const inkBoost = ref(true)
 const showJsonPanel = ref(false)
 const freehandMode = ref(false)
-const freehandStroke = ref<AnchorPoint[]>([])
+const freehandStroke = shallowRef<AnchorPoint[]>([])
 
 const activeTool = ref<SculptTool>('push')
 const brushRadius = ref(135)
@@ -119,8 +120,8 @@ const sculptGesture = shallowRef<{
 } | null>(null)
 const sculptDraftOp = shallowRef<SculptOp | null>(null)
 const sculptLivePaths = shallowRef<readonly SculptPreviewPath[] | null>(null)
-const sculptUndoStack = ref<SculptOp[][]>([])
-const sculptRedoStack = ref<SculptOp[][]>([])
+const sculptUndoStack = shallowRef<SculptOp[][]>([])
+const sculptRedoStack = shallowRef<SculptOp[][]>([])
 const toolbarStatusMsg = ref('')
 
 // Non-reactive hot-path scratch state (avoids Vue VDOM re-renders during 120Hz hover/drag)
@@ -766,6 +767,21 @@ function syncSculptReticleDom() {
   }
 }
 
+function applySculptLivePathsFast(paths: readonly SculptPreviewPath[]) {
+  const svg = sculptLiveSvgEl.value
+  if (svg && sculptLivePaths.value && svg.children.length === paths.length) {
+    // Direct SVG DOM attribute update at 120Hz (zero Vue VDOM reconciliation).
+    for (let i = 0; i < paths.length; i++) {
+      const el = svg.children[i]
+      const p = paths[i]
+      el.setAttribute('d', p.d)
+      el.setAttribute('stroke-opacity', String(p.strokeOpacity))
+    }
+    return
+  }
+  sculptLivePaths.value = paths
+}
+
 function flushSculptRafFrame() {
   sculptRafId = 0
   syncSculptReticleDom()
@@ -778,13 +794,13 @@ function flushSculptRafFrame() {
   if (sculptWasmBaseActive) {
     const wasmPaths = sculptPreviewDraftWasm(draft)
     if (wasmPaths) {
-      sculptLivePaths.value = wasmPaths
+      applySculptLivePathsFast(wasmPaths)
       return
     }
   }
   const base = sculptDragBaseBeams ?? evaluateSculptBeams(ensureSculpt())
   const beams = draft ? applySculptOpToBeams(cloneSculptBeams(base), draft) : base
-  sculptLivePaths.value = sculptBeamsToSvgPaths(beams)
+  applySculptLivePathsFast(sculptBeamsToSvgPaths(beams))
 }
 
 function scheduleSculptFrame(dirtyLive: boolean) {
@@ -1831,6 +1847,7 @@ onBeforeUnmount(() => {
                   aria-hidden="true"
                 >
                   <svg
+                    ref="sculptLiveSvgEl"
                     class="article-backdrop__svg"
                     viewBox="0 0 1600 1000"
                     preserveAspectRatio="xMidYMid slice"

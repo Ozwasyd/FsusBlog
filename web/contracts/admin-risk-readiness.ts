@@ -1,7 +1,8 @@
 import { ProtocolError } from './aeds.ts';
 import { assertAdminPermissionSession, type AdminSession } from './admin-identity.ts';
 import { request } from './client.ts';
-import { decodeAdminRiskReadiness, FrameType, WireHeaders, WireRoutes } from './wire.generated.ts';
+import { decodeAdminRiskReadiness } from './wire-records-admin.generated.ts';
+import { FrameType, WireHeaders, WireRoutes } from './wire-constants.generated.ts';
 
 export function readAdminRiskReadiness(session: AdminSession, signal: AbortSignal) {
   return request(WireRoutes.AdminRiskReadiness, FrameType.AdminRiskReadiness, (payload, headers) => {

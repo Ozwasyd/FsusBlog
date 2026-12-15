@@ -4,12 +4,10 @@ import { readAdminAvailability } from './admin-identity.ts';
 import { optionalAdminProofHeaders, proveAdminStepUp } from './admin-step-up.ts';
 import { PodReader } from './binary.ts';
 import { post, request } from './internal/http.ts';
-import {
-  decodeAdminArticleArchivePreview, decodeAdminArticleArchiveReceipt, encodeAdminArticleArchiveIntent,
-  FrameType, WireLimits, WireRoutes, type AdminArticleArchiveIntent, type AdminArticleArchivePreview, type AdminArticleArchiveReceipt,
-} from './wire.generated.ts';
+import { decodeAdminArticleArchivePreview, decodeAdminArticleArchiveReceipt, encodeAdminArticleArchiveIntent, type AdminArticleArchiveIntent, type AdminArticleArchivePreview, type AdminArticleArchiveReceipt } from './wire-records-admin.generated.ts';
+import { FrameType, WireLimits, WireRoutes } from './wire-constants.generated.ts';
 
-export type { AdminArticleArchiveIntent, AdminArticleArchivePreview, AdminArticleArchiveReceipt } from './wire.generated.ts';
+export type { AdminArticleArchiveIntent, AdminArticleArchivePreview, AdminArticleArchiveReceipt } from './wire-records-admin.generated.ts';
 export const AdminArchiveTarget = { Published: 2, Archived: 3 } as const;
 export type AdminArchivedArticle = Readonly<{
   articleId: number;

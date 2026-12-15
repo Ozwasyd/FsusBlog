@@ -1,6 +1,6 @@
 import { ApiError } from '../../contracts/client.ts'
 import type { CanvasGraphEdge, CanvasGraphHeader, CanvasNode, CanvasReferenceResolution } from '../../contracts/canvas-graph.ts'
-import type { CanvasLinkPlan, CanvasPreview } from '../../contracts/wire.generated.ts'
+import type { CanvasLinkPlan, CanvasPreview } from '../../contracts/wire-records-authoring.generated.ts'
 import { keyNotice, type CanvasActiveLinkPair, type CanvasMessageKey, type CanvasNotice } from './canvasCommands.ts'
 import type { CanvasEditorTarget } from './canvasEditorHandoff.ts'
 

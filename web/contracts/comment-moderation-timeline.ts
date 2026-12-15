@@ -1,6 +1,6 @@
 import { ProtocolError, decodeUtf8 } from './binary.ts';
 import { request } from './client.ts';
-import { FrameType, WireRoutes } from './wire.generated.ts';
+import { FrameType, WireRoutes } from './wire-constants.generated.ts';
 
 export type ModerationTimelineEvent = {
   eventType: string;

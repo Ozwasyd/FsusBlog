@@ -1,13 +1,10 @@
 import { encodeFrame, ProtocolError } from './aeds.ts'
 import { decodePod, ZERO_UUID } from './binary.ts'
 import { post } from './internal/http.ts'
-import {
-  decodePropertyCommandReceipt, encodePropertyDefinitionCommand, encodePropertyTextCommand,
-  encodePropertyWorkspaceRequest, FrameType, WireLimits, WireRoutes,
-  type PropertyDefinitionCommand, type PropertyTextCommand, type PropertyWorkspaceRequest,
-} from './wire.generated.ts'
+import { decodePropertyCommandReceipt, encodePropertyDefinitionCommand, encodePropertyTextCommand, encodePropertyWorkspaceRequest, type PropertyDefinitionCommand, type PropertyTextCommand, type PropertyWorkspaceRequest } from './wire-records-authoring.generated.ts'
+import { FrameType, WireLimits, WireRoutes } from './wire-constants.generated.ts'
 
-export type { PropertyDefinitionCommand, PropertyTextCommand, PropertyWorkspaceRequest } from './wire.generated.ts'
+export type { PropertyDefinitionCommand, PropertyTextCommand, PropertyWorkspaceRequest } from './wire-records-authoring.generated.ts'
 
 export type EditableProperty = {
   definitionId: string

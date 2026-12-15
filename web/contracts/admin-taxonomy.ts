@@ -1,6 +1,6 @@
 import { decodePod, ProtocolError } from './binary.ts';
 import { request } from './client.ts';
-import { FrameType, WireLimits, WireRoutes } from './wire.generated.ts';
+import { FrameType, WireLimits, WireRoutes } from './wire-constants.generated.ts';
 
 export type AdminTaxonomyKind = 'categories' | 'tags';
 export type AdminTaxonomyItem = Readonly<{

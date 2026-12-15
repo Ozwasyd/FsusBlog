@@ -12,7 +12,7 @@ import {
   type AuthorAppeal, type AuthorCommentStatusFilter,
 } from '../../contracts/comment-appeals'
 import { commentAuthorEditDetail, deleteOwnComment, editOwnComment } from '../../contracts/comment-author'
-import { WireLimits } from '../../contracts/wire.generated'
+import { WireLimits } from '../../contracts/wire-constants.generated'
 import { useDelayedBusy } from '../delayedBusy'
 import { currentSession, credentialEpoch, identityEpoch } from '../session'
 

@@ -1,5 +1,5 @@
 import { computed, readonly, ref, shallowRef } from 'vue'
-import type { Draft } from '../../contracts/wire.generated'
+import type { Draft } from '../../contracts/wire-records-authoring.generated'
 import {
   DraftJournal, type DraftTarget, type PendingSource, type RecoveryCandidate,
 } from './draftJournal'

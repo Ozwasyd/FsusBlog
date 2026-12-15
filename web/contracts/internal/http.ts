@@ -1,6 +1,6 @@
 import { ApiError, decodeSuccess } from '../aeds.ts';
 import { request, siteSessionHeader } from '../client.ts';
-import { FrameType } from '../wire.generated.ts';
+import { FrameType } from '../wire-constants.generated.ts';
 
 export { request, siteSessionHeader };
 

@@ -3,7 +3,7 @@ import { decodeUtf8 } from './binary.ts';
 import { request, validSiteSessionId } from './client.ts';
 import { decodeInboxCreated, decodeInboxReplied } from './inbox.ts';
 import { requestWithScopedPow } from './pow.ts';
-import { FrameType, WireHeaders, WireRoutes } from './wire.generated.ts';
+import { FrameType, WireHeaders, WireRoutes } from './wire-constants.generated.ts';
 
 const textEncoder = new TextEncoder();
 

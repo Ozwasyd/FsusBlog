@@ -1,6 +1,6 @@
 import { ProtocolError, decodeUtf8 } from './binary.ts';
 import { request } from './client.ts';
-import { FrameType, WireLayouts, WireLimits, WireRoutes } from './wire.generated.ts';
+import { FrameType, WireLayouts, WireLimits, WireRoutes } from './wire-constants.generated.ts';
 
 export const sitePages = {
   about: '关于',

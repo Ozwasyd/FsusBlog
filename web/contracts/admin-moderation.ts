@@ -2,17 +2,8 @@ import { encodeFrame, ProtocolError } from './aeds.ts';
 import type { AdminCommentCursor } from './admin-identity.ts';
 import { adminProofHeaders } from './admin-step-up.ts';
 import { post, postEmpty } from './internal/http.ts';
-import {
-  decodeAdminModerationClaim,
-  encodeAdminModerationClaim,
-  encodeAdminModerationClaimRequest,
-  encodeAdminModerationDecision,
-  FrameType,
-  WireLimits,
-  WireRoutes,
-  type AdminModerationClaim,
-  type AdminModerationDecision,
-} from './wire.generated.ts';
+import { decodeAdminModerationClaim, encodeAdminModerationClaim, encodeAdminModerationClaimRequest, encodeAdminModerationDecision, type AdminModerationClaim, type AdminModerationDecision } from './wire-records-admin.generated.ts';
+import { FrameType, WireLimits, WireRoutes } from './wire-constants.generated.ts';
 
 const encoder = new TextEncoder();
 const maxDate = 8_640_000_000_000_000n;

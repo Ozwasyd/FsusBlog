@@ -1,4 +1,4 @@
-import { WireLimits } from './wire.generated.ts';
+import { WireLimits } from './wire-constants.generated.ts';
 
 type Input =
   | { salt: string; clientNonce: string; difficulty: number; algorithm?: 'sha384' | 'sha256'; maxNonces?: number; timeoutMs?: number; startNonce?: number; stride?: number; wasmModule?: WebAssembly.Module }

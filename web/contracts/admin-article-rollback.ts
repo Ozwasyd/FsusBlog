@@ -3,17 +3,10 @@ import { readAdminAvailability } from './admin-identity.ts';
 import { optionalAdminProofHeaders, proveAdminStepUp } from './admin-step-up.ts';
 import { decodeUtf8 } from './binary.ts';
 import { post, request } from './internal/http.ts';
-import {
-  decodeAdminArticleDraftRollbackReceipt, encodeAdminArticleDraftRollbackIntent,
-  decodeAdminArticleRollbackPreview, decodeAdminArticleRollbackReceipt, encodeAdminArticleRollbackIntent,
-  FrameType, WireLimits, WireRoutes,
-  type AdminArticleDraftRollbackIntent, type AdminArticleDraftRollbackReceipt,
-  type AdminArticleRollbackIntent, type AdminArticleRollbackPreview as WireRollbackPreview, type AdminArticleRollbackReceipt,
-} from './wire.generated.ts';
+import { decodeAdminArticleDraftRollbackReceipt, encodeAdminArticleDraftRollbackIntent, decodeAdminArticleRollbackPreview, decodeAdminArticleRollbackReceipt, encodeAdminArticleRollbackIntent, type AdminArticleDraftRollbackIntent, type AdminArticleDraftRollbackReceipt, type AdminArticleRollbackIntent, type AdminArticleRollbackPreview as WireRollbackPreview, type AdminArticleRollbackReceipt } from './wire-records-admin.generated.ts';
+import { FrameType, WireLimits, WireRoutes } from './wire-constants.generated.ts';
 
-export type {
-  AdminArticleDraftRollbackIntent, AdminArticleDraftRollbackReceipt, AdminArticleRollbackIntent, AdminArticleRollbackReceipt,
-} from './wire.generated.ts';
+export type { AdminArticleDraftRollbackIntent, AdminArticleDraftRollbackReceipt, AdminArticleRollbackIntent, AdminArticleRollbackReceipt } from './wire-records-admin.generated.ts';
 
 export const AdminArticleRollbackBlock = {
   Ready: 0,

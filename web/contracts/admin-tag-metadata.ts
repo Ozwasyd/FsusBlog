@@ -2,7 +2,7 @@ import { encodePod, ProtocolError } from './aeds.ts'
 import { decodePod } from './binary.ts'
 import { post, request } from './internal/http.ts'
 import { requestWithScopedPow } from './pow.ts'
-import { FrameType, WireLimits, WireRoutes } from './wire.generated.ts'
+import { FrameType, WireLimits, WireRoutes } from './wire-constants.generated.ts'
 
 export type AdminMetadataKind = 'tag' | 'category'
 export type AdminTaxonomyMetadata = Readonly<{ id: number; revision: bigint; name: string; description: string; changed: boolean }>

@@ -1,6 +1,6 @@
 import { ApiError, ProtocolError } from './aeds.ts';
 import { validSiteSessionId } from './client.ts';
-import { WireHeaders } from './wire.generated.ts';
+import { WireHeaders } from './wire-constants.generated.ts';
 
 const maximumBytes = 16_384;
 const plainUtf8 = /^text\/plain(?:;\s*charset\s*=\s*(?:"utf-8"|utf-8))?$/i;

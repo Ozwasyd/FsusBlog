@@ -1,5 +1,5 @@
 import type { BodyEdit } from '../../contracts/article-body-insertion.ts'
-import { WireLimits } from '../../contracts/wire.generated.ts'
+import { WireLimits } from '../../contracts/wire-constants.generated.ts'
 
 export interface WorkspaceIdentity {
   readonly site: string; readonly principalId: string; readonly generation: bigint; readonly expiresAt?: number

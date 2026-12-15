@@ -1,15 +1,8 @@
 import { encodeFrame, ProtocolError } from './aeds.ts';
 import { proveAndSubmitAdminPow } from './admin-step-up.ts';
 import { request } from './client.ts';
-import {
-  decodeAdminSiteConfigState,
-  encodeAdminSiteConfigCommand,
-  FrameType,
-  WireLimits,
-  WireRoutes,
-  type AdminSiteConfigCommand,
-  type AdminSiteConfigState,
-} from './wire.generated.ts';
+import { decodeAdminSiteConfigState, encodeAdminSiteConfigCommand, type AdminSiteConfigCommand, type AdminSiteConfigState } from './wire-records-admin.generated.ts';
+import { FrameType, WireLimits, WireRoutes } from './wire-constants.generated.ts';
 
 export type { AdminSiteConfigCommand, AdminSiteConfigState };
 

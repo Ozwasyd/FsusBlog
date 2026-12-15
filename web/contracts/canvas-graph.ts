@@ -1,7 +1,7 @@
 import { encodeFrame, ProtocolError } from './aeds.ts'
 import { decodePod, isNonZeroUuid, isValidUnixMs, PodReader, PodWriter, writePod } from './binary.ts'
 import { sessionGet, post, request } from './internal/http.ts'
-import { FrameType, WireHeader, WireLimits, WireRoutes } from './wire.generated.ts'
+import { FrameType, WireHeader, WireLimits, WireRoutes } from './wire-constants.generated.ts'
 
 export type CanvasGeometry = { x: number; y: number; width: number; height: number }
 export type CanvasViewport = { x: number; y: number; zoom: number }

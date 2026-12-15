@@ -3,8 +3,8 @@ import { strictUtf8ByteLength } from './binary.ts';
 import { proveAndSubmitAdminPow } from './admin-step-up.ts';
 import { request } from './client.ts';
 import { decodeSitePage, sitePages, type SitePageSlug } from './site-pages.ts';
-import { decodeAdminSitePageRevision, decodeAdminSitePages, encodeAdminSitePagePublish,
-  FrameType, WireHeaders, WireLimits, WireRoutes, type AdminSitePagePublish } from './wire.generated.ts';
+import { decodeAdminSitePageRevision, decodeAdminSitePages, encodeAdminSitePagePublish, type AdminSitePagePublish } from './wire-records-admin.generated.ts';
+import { FrameType, WireHeaders, WireLimits, WireRoutes } from './wire-constants.generated.ts';
 
 const slugs = ['about', 'privacy', 'guidelines', 'copyright'] as const;
 

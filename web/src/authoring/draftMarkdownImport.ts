@@ -1,4 +1,4 @@
-import { WireLimits } from '../../contracts/wire.generated.ts'
+import { WireLimits } from '../../contracts/wire-constants.generated.ts'
 
 const invalidSurrogate = /[\uD800-\uDFFF]/u
 const headerBytes = WireLimits.TitleBytes * 6 + 128

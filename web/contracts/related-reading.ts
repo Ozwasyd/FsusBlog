@@ -1,6 +1,6 @@
 import { decodeUtf8, ProtocolError } from './binary.ts';
 import { request } from './client.ts';
-import { FrameType, WireLayouts as layout, WireLimits, WireRoutes } from './wire.generated.ts';
+import { FrameType, WireLayouts as layout, WireLimits, WireRoutes } from './wire-constants.generated.ts';
 
 export type RelatedItem = {
   id: number;

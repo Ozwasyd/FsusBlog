@@ -1,7 +1,8 @@
 import { ProtocolError } from './aeds.ts';
 import { assertAdminPermissionSession, type AdminSession } from './admin-identity.ts';
 import { request } from './client.ts';
-import { decodeAdminClusterStatus, FrameType, WireLimits, WireRoutes } from './wire.generated.ts';
+import { decodeAdminClusterStatus } from './wire-records-admin.generated.ts';
+import { FrameType, WireLimits, WireRoutes } from './wire-constants.generated.ts';
 
 export function readAdminCluster(session: AdminSession, signal: AbortSignal) {
   return request(WireRoutes.AdminClusterStatus, FrameType.AdminClusterStatus, (payload, headers) => {

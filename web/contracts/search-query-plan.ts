@@ -1,4 +1,4 @@
-import { WireLimits as Limit } from './wire.generated.ts';
+import { WireLimits as Limit } from './wire-constants.generated.ts';
 import {
   analyzeText,
   isStrictExactIdentifier,

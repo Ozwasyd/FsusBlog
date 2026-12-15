@@ -1,9 +1,7 @@
 import { encodeFrame, ProtocolError } from './aeds.ts';
 import { post, request } from './internal/http.ts';
-import {
-  decodeArticleRightsPolicy, encodeArticleRightsCommand, FrameType, WireHeaders, WireRoutes,
-  type ArticleRightsCommand, type ArticleRightsPolicy,
-} from './wire.generated.ts';
+import { decodeArticleRightsPolicy, encodeArticleRightsCommand, type ArticleRightsCommand, type ArticleRightsPolicy } from './wire-records-authoring.generated.ts';
+import { FrameType, WireHeaders, WireRoutes } from './wire-constants.generated.ts';
 
 export type RightsEdit = Omit<ArticleRightsCommand, 'id' | 'expectedRevision' | 'idempotencyKey'>;
 

@@ -1,5 +1,6 @@
 import { ApiError, request, siteSessionHeader } from '../../contracts/client'
-import { decodeDraftRecoveryScope, FrameType, WireRoutes } from '../../contracts/wire.generated'
+import { decodeDraftRecoveryScope } from '../../contracts/wire-records-authoring.generated'
+import { FrameType, WireRoutes } from '../../contracts/wire-constants.generated'
 import { DraftJournal, type DraftJournalScope } from './draftJournal'
 
 const emptyId = '00000000-0000-0000-0000-000000000000'

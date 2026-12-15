@@ -1,6 +1,7 @@
 import { decodeSuccess, encodeFrame, ProtocolError } from './aeds.ts';
 import { request } from './client.ts';
-import { encodeSubscriptionPreferenceRequest, FrameType, WireHeaders, WireLayouts, WireLimits, WireRoutes } from './wire.generated.ts';
+import { encodeSubscriptionPreferenceRequest } from './wire-records-public.generated.ts';
+import { FrameType, WireHeaders, WireLayouts, WireLimits, WireRoutes } from './wire-constants.generated.ts';
 
 export type SubscriptionChannel = 'rss' | 'email';
 

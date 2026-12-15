@@ -1,7 +1,7 @@
 import { fetchPublicArticleMedia, managedArticleCoverDigest } from '../../contracts/published-media'
 import { publicRelatedReading, type RelatedItem } from '../../contracts/related-reading'
 import { getSiteCompliance, getSiteSeo, type SiteSeo } from '../../contracts/site-config'
-import { WireLimits } from '../../contracts/wire.generated'
+import { WireLimits } from '../../contracts/wire-constants.generated'
 import { safeBrandAssetUrl } from '../brandAssetUrl'
 import { formatLocalIsoDate, toUtcIsoString } from '../dateFormatCache'
 import { readPublicChrome, type PublicChromeLegal } from '../publicChrome'

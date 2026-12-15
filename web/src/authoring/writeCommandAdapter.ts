@@ -4,7 +4,7 @@ import type { ArticleBodyEditsCommand, ArticleBodyInsertionsCommand, BodyEdit } 
 import type { AttachmentEdit } from '../../contracts/article-media.ts'
 import type { RightsEdit } from '../../contracts/article-rights.ts'
 import type { TaxonomySelection } from '../../contracts/taxonomy-client.ts'
-import type { ArticleBodyInsertionCommand, ArticleCommand, Draft, DraftRollback } from '../../contracts/wire.generated.ts'
+import type { ArticleBodyInsertionCommand, ArticleCommand, Draft, DraftRollback } from '../../contracts/wire-records-authoring.generated.ts'
 import { normalizeDraftTitle } from './draftMarkdownImport.ts'
 import type { DraftLoad, DraftSave, WorkspaceBlock, WorkspaceTab } from './workspaceRegistry.ts'
 

@@ -4,18 +4,22 @@ import { decodeInboxList, decodeInboxThread, type InboxFilter } from './inbox.ts
 import { decodeArticle, decodeArticleList, decodeSearch } from './public-articles.ts';
 import { decodePublicSearchV2 } from './public-search-v2.ts';
 import {
-  type ArticleCommand,
-  type Draft,
   FrameType,
-  type Session as WireSession,
   WireHeaders,
   WireLimits,
   WireRoutes,
-  decodeDraft,
+} from './wire-constants.generated.ts';
+import {
+  type Session as WireSession,
   decodeSession,
-  encodeArticleCommand,
   encodeSignIn,
-} from './wire.generated.ts';
+} from './wire-records-account.generated.ts';
+import {
+  type ArticleCommand,
+  type Draft,
+  decodeDraft,
+  encodeArticleCommand,
+} from './wire-records-authoring.generated.ts';
 
 export { ApiError, ProtocolError } from './aeds.ts';
 export { consumeBounded } from './bounded-stream.ts';
@@ -31,7 +35,7 @@ export {
   type PublicSearchV2Page,
   type SnippetSegment,
 } from './public-search-v2.ts';
-export type { ArticleCommand, Draft } from './wire.generated.ts';
+export type { ArticleCommand, Draft } from './wire-records-authoring.generated.ts';
 export type { InboxReplay, InboxReplayEvent } from './inbox-replay.ts';
 export type { InboxFilter, InboxListItem, InboxListPage, InboxMessage, InboxThread } from './inbox.ts';
 export type Session = Readonly<WireSession & {

@@ -2,19 +2,8 @@ import { encodeFrame, ProtocolError } from './aeds.ts';
 import { assertAdminPermissionSession, type AdminSession } from './admin-identity.ts';
 import { optionalAdminProofHeaders, proveAdminStepUp } from './admin-step-up.ts';
 import { post, request } from './internal/http.ts';
-import {
-  decodeAdminReaderAccountPage,
-  decodeAdminReaderStatusReceipt,
-  encodeAdminReaderStatusCommand,
-  FrameType,
-  WireHeaders,
-  WireLimits,
-  WireRoutes,
-  type AdminReaderAccount,
-  type AdminReaderAccountPage,
-  type AdminReaderStatusCommand,
-  type AdminReaderStatusReceipt,
-} from './wire.generated.ts';
+import { decodeAdminReaderAccountPage, decodeAdminReaderStatusReceipt, encodeAdminReaderStatusCommand, type AdminReaderAccount, type AdminReaderAccountPage, type AdminReaderStatusCommand, type AdminReaderStatusReceipt } from './wire-records-admin.generated.ts';
+import { FrameType, WireHeaders, WireLimits, WireRoutes } from './wire-constants.generated.ts';
 
 const encoder = new TextEncoder();
 const maxDate = 8_640_000_000_000_000n;

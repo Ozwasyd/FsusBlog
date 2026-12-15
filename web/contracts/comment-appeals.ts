@@ -3,7 +3,7 @@ import { adminProofHeaders, proveAdminStepUp } from './admin-step-up.ts';
 import { decodePod, decodeUtf8, PodReader, ProtocolError } from './binary.ts';
 import { sessionGet, post, sessionPost, request } from './internal/http.ts';
 import { requestCommentAuthorChallenge } from './comment-author.ts';
-import { FrameType, WireHeaders, WireRoutes } from './wire.generated.ts';
+import { FrameType, WireHeaders, WireRoutes } from './wire-constants.generated.ts';
 
 export type AuthorAppeal = { article: number; comment: string; body: string; status: number; appeal: number; decisionReason: string; editable: boolean };
 export type PendingAppeal = { id: string; article: number; comment: string; body: string; reason: string };

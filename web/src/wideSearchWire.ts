@@ -1,6 +1,6 @@
 import { ApiError, decodeApiError, decodeFrame, ProtocolError } from '../contracts/aeds.ts'
 import { toHex } from '../contracts/binary.ts'
-import { FrameType, WireHeader, WireHeaders, WireLayouts as L, WireLimits as Limit, WireRoutes } from '../contracts/wire.generated.ts'
+import { FrameType, WireHeader, WireHeaders, WireLayouts as L, WireLimits as Limit, WireRoutes } from '../contracts/wire-constants.generated.ts'
 
 export type WideSearchIdentity = Readonly<{ generation: string; digest: string; pageCount: number }>
 export const wideSearchAttemptMs = 300_000
