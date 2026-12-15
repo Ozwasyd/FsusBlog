@@ -47,8 +47,8 @@ pnpm --dir web dev
 ## 3. Core Engineering Conventions
 
 - **Zero C/C++ External Runtime Dependencies**: All server, CLI, and plugin worker functionality lives in pure C++23 Named Modules (`src/**/*.cppm`, `src/**/*.cpp`) importing `std` and OS syscalls only. Keep the module graph strictly acyclic (enforced by `tools/build.py`).
-- **Pre-Release Schema Evolution**: Modify `sql/01..05*.sql` (and `sql/optional/*.sql`) directly, then run `python3 tools/embed_resources.py` so `src/base/resources.cppm`/`.cpp` stay synchronized. Do not hand-edit `src/base/resources.cppm` or `src/base/resources.cpp`.
-- **Wire Protocol Codegen**: Edit `contracts/wire.schema.json` and run `python3 tools/generate_wire.py` to regenerate `src/wire/wire_generated.cppm`. Keep `web/contracts/wire.generated.ts` aligned for frontend contract changes.
+- **Release-Candidate Schema Evolution**: Treat `sql/01..05*.sql` (and `sql/optional/*.sql`) as release-candidate frozen contracts; evaluate backwards compatibility and rehearse upgrades via `python3 tools/ops-rehearse-v2-upgrade.py`, then run `python3 tools/embed_resources.py` so `src/base/resources.cppm`/`.cpp` stay synchronized. Do not hand-edit `src/base/resources.cppm` or `src/base/resources.cpp`.
+- **Wire Protocol Codegen**: Edit `contracts/wire.schema.json` and run `python3 tools/generate_wire.py` to regenerate `src/wire/wire_generated.cppm`. Keep `web/contracts/wire-*.generated.ts` and `web/contracts/wire.generated.ts` aligned for frontend contract changes.
 - **Compiler Warnings Are Errors in Review**: Keep `-Wall -Wextra -Wpedantic` clean across Clang 19/20 on both Linux x86_64 and macOS ARM64.
 - **Documentation Parity**: Synchronize active English documentation under `docs/` whenever adding or changing `FSUSBLOG_*` environment variables, C++23 modules, CLI commands, SQL files, HTTP/AEDS routes, or security semantics, and run `python3 tools/check-docs.py`. Never commit `.DS_Store` or chronological benchmark logs into active docs.
 

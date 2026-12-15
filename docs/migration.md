@@ -6,9 +6,9 @@
 
 FsusBlogV3 enforces strict **online vs. offline database privilege separation**: `fsusblog-server` connects with a **DML-only** PostgreSQL 18 role and refuses to start if the schema does not match embedded expectations, while all DDL, administrative break-glass operations, deterministic backup measurement, and legacy V1 database imports live exclusively in `fsusblog-cli`.
 
-## 1. Pre-Release Schema Lifecycle (`plan` / `apply` / `verify`)
+## 1. Authoritative Schema Lifecycle (`plan` / `apply` / `verify`)
 
-Because FsusBlogV3 is in pre-release development, the authoritative schema lives directly in `sql/01-core.sql` through `sql/05-v1-fusion.sql` (195 core + fusion tables) plus optional `sql/optional/private-media-import-origin.sql` (2 optional tables, 197 total). All SQL files are embedded into `fsus.resources` by `python3 tools/embed_resources.py`.
+In FsusBlogV3's release-candidate posture, the authoritative schema lives in `sql/01-core.sql` through `sql/05-v1-fusion.sql` (195 core + fusion tables) plus optional `sql/optional/private-media-import-origin.sql` (2 optional tables, 197 total), embedded into `fsus.resources` by `python3 tools/embed_resources.py`. Evaluate backwards compatibility before changing persisted layouts and rehearse V2-to-V3 upgrades via `python3 tools/ops-rehearse-v2-upgrade.py`.
 
 ### Standard Database Bootstrap
 
