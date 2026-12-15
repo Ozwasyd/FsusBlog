@@ -90,37 +90,29 @@ L_sha256_blk:
     subs    x2, x2, #1
     b.eq    L_sha256_last_tail
 
-    // Pipelined tail + preload of next 64-byte block into v4, v6, v7 (v5 holds t15 until round 60)
+    // Pipelined tail + in-order preload of next 64-byte block directly into v4..v7 (0 reorder movs!)
     mov       v10.16b, v0.16b
     sha256h   q0, q1, v8.4s
     sha256h2  q1, q10, v8.4s
-    ldp       q4, q6, [x1], #32
-    rev32     v4.16b, v4.16b
+    mov       v8.16b, v5.16b        // move t15 -> v8 so v4, v5 are both free immediately!
+    ldp       q4, q5, [x1], #32
 
     mov       v10.16b, v0.16b
     sha256h   q0, q1, v9.4s
     sha256h2  q1, q10, v9.4s
-    ld1       {v7.16b}, [x1], #16
-    rev32     v6.16b, v6.16b
+    rev32     v4.16b, v4.16b
+    ldp       q6, q7, [x1], #32
 
     mov       v10.16b, v0.16b
     sha256h   q0, q1, v11.4s
     sha256h2  q1, q10, v11.4s
-    mov       v8.16b, v5.16b
-    ld1       {v5.16b}, [x1], #16
-    rev32     v7.16b, v7.16b
+    rev32     v5.16b, v5.16b
+    rev32     v6.16b, v6.16b
 
     mov       v10.16b, v0.16b
     sha256h   q0, q1, v8.4s
     sha256h2  q1, q10, v8.4s
-    rev32     v5.16b, v5.16b
-
-    // Restore block vector order: v4=w0, v6=w1, v7=w2, v5=w3 -> swap into v4,v5,v6,v7
-    // Even faster: keep load order {v4,v6,v7,v5} -> reorder with 1 temp:
-    mov       v8.16b, v5.16b     // w3
-    mov       v5.16b, v6.16b     // w1
-    mov       v6.16b, v7.16b     // w2
-    mov       v7.16b, v8.16b     // w3
+    rev32     v7.16b, v7.16b
 
     add     v0.4s, v0.4s, v2.4s
     add     v1.4s, v1.4s, v3.4s

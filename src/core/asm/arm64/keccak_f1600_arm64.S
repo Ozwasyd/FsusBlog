@@ -1589,51 +1589,56 @@ L_tl_wots_blk_loop:
 //   - Stack scratch:    [sp, #0..32] = C0..C4, [sp, #40] = rc_ptr, [sp, #48] = cnt
 //   Zero x18 accesses; 100% constant-time!
 // =============================================================================
-.macro SCALAR_CHI a0, a1, a2, a3, a4
+// Phase 12: Zero-Stack 4-GPR Theta + ld1r Iota + Interleaved Dual-Scratch Chi!
+.macro SCALAR_CHI_INTERLEAVED b0,b1,b2,b3,b4, s0,s1,s2,s3,s4, a0,a1,a2,a3,a4
+    bcax    \b0\().16b, \s0\().16b, \s2\().16b, \s1\().16b
     bic     x28, \a2, \a1
-    eor x26, \a0, x28
-    bic     x28, \a3, \a2
-    eor x27, \a1, x28
+    bic     x29, \a3, \a2
+    bcax    \b1\().16b, \s1\().16b, \s3\().16b, \s2\().16b
+    eor     x26, \a0, x28
+    eor     x27, \a1, x29
+    bcax    \b2\().16b, \s2\().16b, \s4\().16b, \s3\().16b
     bic     x28, \a4, \a3
-    eor \a2, \a2, x28
-    bic     x28, \a0, \a4
-    eor \a3, \a3, x28
+    bic     x29, \a0, \a4
+    bcax    \b3\().16b, \s3\().16b, \s0\().16b, \s4\().16b
+    eor     \a2, \a2, x28
+    eor     \a3, \a3, x29
+    bcax    \b4\().16b, \s4\().16b, \s1\().16b, \s0\().16b
     bic     x28, \a1, \a0
-    eor \a4, \a4, x28
+    eor     \a4, \a4, x28
     mov     \a0, x26
     mov     \a1, x27
 .endm
 
 .macro KECCAK_ROUND_X3 r00,r01,r02,r03,r04, r10,r11,r12,r13,r14, r20,r21,r22,r23,r24, r30,r31,r32,r33,r34, r40,r41,r42,r43,r44, f0,f1,f2,f3,f4
-    // --- Phase 1: Theta (interleaved NEON FEAT_SHA3 + Scalar GPR) ---
+    // --- Phase 1: Parallel 4-GPR Theta (only 2 str + 2 ldr, 0 column recompute!) ---
     eor3    \f0\().16b, \r00\().16b, \r10\().16b, \r20\().16b
     eor     x26, x0,  x5
-    eor x26, x26, x10
-    eor x26, x26, x15
-    eor x26, x26, x21
-    str x26, [sp, #0]
+    eor     x26, x26, x10
+    eor     x26, x26, x15
+    eor     x26, x26, x21           // C0 -> [sp, #0]
+    str     x26, [sp, #0]
     eor3    \f1\().16b, \r01\().16b, \r11\().16b, \r21\().16b
-    eor     x26, x1,  x6
-    eor x26, x26, x11
-    eor x26, x26, x16
-    eor x26, x26, x22
-    str x26, [sp, #8]
+    eor     x29, x1,  x6
+    eor     x29, x29, x11
+    eor     x29, x29, x16
+    eor     x29, x29, x22           // C1 -> [sp, #8]
+    str     x29, [sp, #8]
     eor3    \f2\().16b, \r02\().16b, \r12\().16b, \r22\().16b
     eor     x26, x2,  x7
-    eor x26, x26, x12
-    eor x26, x26, x17
-    eor x26, x26, x23
-    str x26, [sp, #16]
+    eor     x26, x26, x12
+    eor     x26, x26, x17
+    eor     x26, x26, x23           // x26 = C2 (in-reg!)
     eor3    \f3\().16b, \r03\().16b, \r13\().16b, \r23\().16b
-    eor     x28, x3,  x8
-    eor     x28, x28, x13
-    eor     x28, x28, x19
-    eor     x28, x28, x24
+    eor     x27, x3,  x8
+    eor     x27, x27, x13
+    eor     x27, x27, x19
+    eor     x27, x27, x24           // x27 = C3 (in-reg!)
     eor3    \f4\().16b, \r04\().16b, \r14\().16b, \r24\().16b
-    eor     x27, x4,  x9
-    eor     x27, x27, x14
-    eor     x27, x27, x20
-    eor     x27, x27, x25
+    eor     x28, x4,  x9
+    eor     x28, x28, x14
+    eor     x28, x28, x20
+    eor     x28, x28, x25           // x28 = C4 (in-reg!)
 
     eor3    \f0\().16b, \f0\().16b,  \r30\().16b, \r40\().16b
     eor3    \f1\().16b, \f1\().16b,  \r31\().16b, \r41\().16b
@@ -1641,50 +1646,47 @@ L_tl_wots_blk_loop:
     eor3    \f3\().16b, \f3\().16b,  \r33\().16b, \r43\().16b
     eor3    \f4\().16b, \f4\().16b,  \r34\().16b, \r44\().16b
 
-    // D0 = C4 ^ rotl(C1, 1)  [x27=C4, sp#8=C1]
+    // D3 = C2 ^ rotl(C4, 1) [0 loads! x26=C2, x28=C4 -> x29=D3]
     rax1    v30.2d,     \f4\().2d,   \f1\().2d
-    ldr     x26, [sp, #8]
-    eor     x26, x27, x26, ror #63
-    eor     x0,  x0,  x26
-    eor     x5,  x5,  x26
-    eor     x10, x10, x26
-    eor     x15, x15, x26
-    eor     x21, x21, x26
+    eor     x29, x26, x28, ror #63
+    eor     x3,  x3,  x29
+    eor     x8,  x8,  x29
+    eor     x13, x13, x29
+    eor     x19, x19, x29
+    eor     x24, x24, x29
 
-    // D3 = C2 ^ rotl(C4, 1)  [sp#16=C2, x27=C4] -> frees x27!
+    // D0 = C4 ^ rotl(C1, 1) [1 load C1->x29; overwrites x28 (C4 dead!), keeps C1 in x29!]
     rax1    v31.2d,     \f0\().2d,   \f2\().2d
-    ldr     x26, [sp, #16]
-    eor     x26, x26, x27, ror #63
-    eor     x3,  x3,  x26
-    eor     x8,  x8,  x26
-    eor     x13, x13, x26
-    eor     x19, x19, x26
-    eor     x24, x24, x26
+    ldr     x29, [sp, #8]
+    eor     x28, x28, x29, ror #63
+    eor     x0,  x0,  x28
+    eor     x5,  x5,  x28
+    eor     x10, x10, x28
+    eor     x15, x15, x28
+    eor     x21, x21, x28
 
-    // D4 = C3 ^ rotl(C0, 1)  [x28=C3, sp#0=C0]
+    // D2 = C1 ^ rotl(C3, 1) [0 loads! x29=C1, x27=C3 -> overwrites x29 (C1 dead!)]
     rax1    \f1\().2d,  \f1\().2d,   \f3\().2d
-    ldr     x27, [sp, #0]
-    eor     x26, x28, x27, ror #63
-    eor     x4,  x4,  x26
-    eor     x9,  x9,  x26
-    eor     x14, x14, x26
-    eor     x20, x20, x26
-    eor     x25, x25, x26
+    eor     x29, x29, x27, ror #63
+    eor     x2,  x2,  x29
+    eor     x7,  x7,  x29
+    eor     x12, x12, x29
+    eor     x17, x17, x29
+    eor     x23, x23, x29
 
-    // D2 = C1 ^ rotl(C3, 1)  [sp#8=C1, x28=C3] -> frees x28!
+    // D4 = C3 ^ rotl(C0, 1) [1 load C0->x28; overwrites x27 (C3 dead!), keeps C0 in x28!]
     rax1    \f2\().2d,  \f2\().2d,   \f4\().2d
-    ldr     x26, [sp, #8]
-    eor     x26, x26, x28, ror #63
-    eor     x2,  x2,  x26
-    eor     x7,  x7,  x26
-    eor     x12, x12, x26
-    eor     x17, x17, x26
-    eor     x23, x23, x26
+    ldr     x28, [sp, #0]
+    eor     x27, x27, x28, ror #63
+    eor     x4,  x4,  x27
+    eor     x9,  x9,  x27
+    eor     x14, x14, x27
+    eor     x20, x20, x27
+    eor     x25, x25, x27
 
-    // D1 = C0 ^ rotl(C2, 1)  [x27=C0 (already loaded!), sp#16=C2]
+    // D1 = C0 ^ rotl(C2, 1) [0 loads! x28=C0, x26=C2 -> overwrites x26!]
     rax1    \f3\().2d,  \f3\().2d,   \f0\().2d
-    ldr     x26, [sp, #16]
-    eor     x26, x27, x26, ror #63
+    eor     x26, x28, x26, ror #63
     eor     x1,  x1,  x26
     eor     x6,  x6,  x26
     eor     x11, x11, x26
@@ -1694,100 +1696,72 @@ L_tl_wots_blk_loop:
     // --- Phase 2: Rho + Pi (24-cycle interleaved NEON xar + Scalar ror) ---
     eor     \r00\().16b, \r00\().16b, v30.16b
     xar     \f4\().2d,   \r01\().2d,  v31.2d,    #63
-    ror x26, x1,  #63
+    ror     x26, x1,  #63
     xar     \r01\().2d,  \r11\().2d,  v31.2d,    #20
-    ror x1,  x6,  #20
+    ror     x1,  x6,  #20
     xar     \r11\().2d,  \r14\().2d,  \f3\().2d, #44
-    ror x6,  x9,  #44
+    ror     x6,  x9,  #44
     xar     \r14\().2d,  \r42\().2d,  \f1\().2d, #3
-    ror x9,  x23, #3
+    ror     x9,  x23, #3
     xar     \r42\().2d,  \r24\().2d,  \f3\().2d, #25
-    ror x23, x14, #25
+    ror     x23, x14, #25
     xar     \r24\().2d,  \r40\().2d,  v30.2d,    #46
-    ror x14, x21, #46
+    ror     x14, x21, #46
     xar     \r40\().2d,  \r02\().2d,  \f1\().2d, #2
-    ror x21, x2,  #2
+    ror     x21, x2,  #2
     xar     \r02\().2d,  \r22\().2d,  \f1\().2d, #21
-    ror x2,  x12, #21
+    ror     x2,  x12, #21
     xar     \r22\().2d,  \r23\().2d,  \f2\().2d, #39
-    ror x12, x13, #39
+    ror     x12, x13, #39
     xar     \r23\().2d,  \r34\().2d,  \f3\().2d, #56
-    ror x13, x20, #56
+    ror     x13, x20, #56
     xar     \r34\().2d,  \r43\().2d,  \f2\().2d, #8
-    ror x20, x24, #8
+    ror     x20, x24, #8
     xar     \r43\().2d,  \r30\().2d,  v30.2d,    #23
-    ror x24, x15, #23
+    ror     x24, x15, #23
     xar     \r30\().2d,  \r04\().2d,  \f3\().2d, #37
-    ror x15, x4,  #37
+    ror     x15, x4,  #37
     xar     \r04\().2d,  \r44\().2d,  \f3\().2d, #50
-    ror x4,  x25, #50
+    ror     x4,  x25, #50
     xar     \r44\().2d,  \r41\().2d,  v31.2d,    #62
-    ror x25, x22, #62
+    ror     x25, x22, #62
     xar     \r41\().2d,  \r13\().2d,  \f2\().2d, #9
-    ror x22, x8,  #9
+    ror     x22, x8,  #9
     xar     \r13\().2d,  \r31\().2d,  v31.2d,    #19
-    ror x8,  x16, #19
+    ror     x8,  x16, #19
     xar     \r31\().2d,  \r10\().2d,  v30.2d,    #28
-    ror x16, x5,  #28
+    ror     x16, x5,  #28
     xar     \r10\().2d,  \r03\().2d,  \f2\().2d, #36
-    ror x5,  x3,  #36
+    ror     x5,  x3,  #36
     xar     \r03\().2d,  \r33\().2d,  \f2\().2d, #43
-    ror x3,  x19, #43
+    ror     x3,  x19, #43
     xar     \r33\().2d,  \r32\().2d,  \f1\().2d, #49
-    ror x19, x17, #49
+    ror     x19, x17, #49
     xar     \r32\().2d,  \r21\().2d,  v31.2d,    #54
-    ror x17, x11, #54
+    ror     x17, x11, #54
     xar     \r21\().2d,  \r12\().2d,  \f1\().2d, #58
-    ror x11, x7,  #58
+    ror     x11, x7,  #58
     xar     \r12\().2d,  \r20\().2d,  v30.2d,    #61
-    ror x7,  x10, #61
+    ror     x7,  x10, #61
     mov     x10, x26
 
-    // --- Phase 3: Chi + Shared Iota (5 rows interleaved NEON bcax + Scalar bic/eor) ---
-    bcax    \f0\().16b,  \f4\().16b,  \r22\().16b, \r21\().16b
-    bcax    \f1\().16b,  \r21\().16b, \r23\().16b, \r22\().16b
-    bcax    \f2\().16b,  \r22\().16b, \r24\().16b, \r23\().16b
-    bcax    \f3\().16b,  \r23\().16b, \f4\().16b,  \r24\().16b
-    bcax    \f4\().16b,  \r24\().16b, \r21\().16b, \f4\().16b
-    SCALAR_CHI x10, x11, x12, x13, x14
+    // --- Phase 3: Interleaved Chi + Zero-Stall ld1r Iota ---
+    SCALAR_CHI_INTERLEAVED \f0,  \f1,  \f2,  \f3,  \f4,   \f4,  \r21, \r22, \r23, \r24,  x10, x11, x12, x13, x14
+    SCALAR_CHI_INTERLEAVED \r20, \r21, \r22, \r23, \r24,  \r30, \r31, \r32, \r33, \r34,  x15, x16, x17, x19, x20
+    SCALAR_CHI_INTERLEAVED \r30, \r31, \r32, \r33, \r34,  \r40, \r41, \r42, \r43, \r44,  x21, x22, x23, x24, x25
+    SCALAR_CHI_INTERLEAVED \r40, \r41, \r42, \r43, \r44,  \r00, \r01, \r02, \r03, \r04,  x0,  x1,  x2,  x3,  x4
 
-    bcax    \r20\().16b, \r30\().16b, \r32\().16b, \r31\().16b
-    bcax    \r21\().16b, \r31\().16b, \r33\().16b, \r32\().16b
-    bcax    \r22\().16b, \r32\().16b, \r34\().16b, \r33\().16b
-    bcax    \r23\().16b, \r33\().16b, \r30\().16b, \r34\().16b
-    bcax    \r24\().16b, \r34\().16b, \r31\().16b, \r30\().16b
-    SCALAR_CHI x15, x16, x17, x19, x20
-
-    bcax    \r30\().16b, \r40\().16b, \r42\().16b, \r41\().16b
-    bcax    \r31\().16b, \r41\().16b, \r43\().16b, \r42\().16b
-    bcax    \r32\().16b, \r42\().16b, \r44\().16b, \r43\().16b
-    bcax    \r33\().16b, \r43\().16b, \r40\().16b, \r44\().16b
-    bcax    \r34\().16b, \r44\().16b, \r41\().16b, \r40\().16b
-    SCALAR_CHI x21, x22, x23, x24, x25
-
-    bcax    \r40\().16b, \r00\().16b, \r02\().16b, \r01\().16b
-    bcax    \r41\().16b, \r01\().16b, \r03\().16b, \r02\().16b
-    bcax    \r42\().16b, \r02\().16b, \r04\().16b, \r03\().16b
-    bcax    \r43\().16b, \r03\().16b, \r00\().16b, \r04\().16b
-    bcax    \r44\().16b, \r04\().16b, \r01\().16b, \r00\().16b
-    SCALAR_CHI x0,  x1,  x2,  x3,  x4
-
+    ld1r    {v31.2d}, [x30]
     ldr     x27, [x30], #8
-    dup     v31.2d, x27
     eor     x0, x0, x27
     eor     \r40\().16b, \r40\().16b, v31.16b
 
-    bcax    \r00\().16b, \r10\().16b, \r12\().16b, \r11\().16b
-    bcax    \r01\().16b, \r11\().16b, \r13\().16b, \r12\().16b
-    bcax    \r02\().16b, \r12\().16b, \r14\().16b, \r13\().16b
-    bcax    \r03\().16b, \r13\().16b, \r10\().16b, \r14\().16b
-    bcax    \r04\().16b, \r14\().16b, \r11\().16b, \r10\().16b
-    SCALAR_CHI x5,  x6,  x7,  x8,  x9
+    SCALAR_CHI_INTERLEAVED \r00, \r01, \r02, \r03, \r04,  \r10, \r11, \r12, \r13, \r14,  x5,  x6,  x7,  x8,  x9
 .endm
 
     .p2align 6
 L_keccak_f1600_x3_core:
-    str     x30, [sp, #40]
+    stp     x29, x30, [sp, #32]
     load_sym_addr x30, L_keccak_rc
     mov     x27, #4
     str     x27, [sp, #48]
@@ -1803,7 +1777,7 @@ L_k3_core_loop:
     subs    x27, x27, #1
     str     x27, [sp, #48]
     b.ne    L_k3_core_loop
-    ldr     x30, [sp, #40]
+    ldp     x29, x30, [sp, #32]
     ret
 
 .macro SCRUB_X3_GPRS
@@ -1946,11 +1920,12 @@ L_wots_x3_step:
     mov x8, x1
     mov x9, x2
 
-    ldp     x0,  x1,  [sp, #72]
-    ldr     x2,       [sp, #88]
-    dup     v0.2d, x0
-    dup     v1.2d, x1
-    dup     v2.2d, x2
+    add     x26, sp, #72
+    ldp     x0,  x1,  [x26]
+    ldr     x2,       [x26, #16]
+    ld1r    {v0.2d}, [x26], #8
+    ld1r    {v1.2d}, [x26], #8
+    ld1r    {v2.2d}, [x26]
 
     ldp     q3,  q4,  [sp, #96]
     ldp     q5,  q6,  [sp, #128]
@@ -2331,17 +2306,19 @@ L_wleaf_step_loop:
     mov     x8, x1
     mov     x9, x2
 
-    ldp     x0,  x1,  [sp, #80]
-    ldr     x2,       [sp, #96]
-    dup     v0.2d, x0
-    dup     v1.2d, x1
-    dup     v2.2d, x2
+    add     x26, sp, #80
+    ldp     x0,  x1,  [x26]
+    ldr     x2,       [x26, #16]
+    ld1r    {v0.2d}, [x26], #8
+    ld1r    {v1.2d}, [x26], #8
+    ld1r    {v2.2d}, [x26]
 
-    ldp     x3,  x4,  [sp, #152]
-    ldr     x5,       [sp, #168]
-    dup     v3.2d, x3
-    dup     v4.2d, x4
-    dup     v5.2d, x5
+    add     x26, sp, #152
+    ldp     x3,  x4,  [x26]
+    ldr     x5,       [x26, #16]
+    ld1r    {v3.2d}, [x26], #8
+    ld1r    {v4.2d}, [x26], #8
+    ld1r    {v5.2d}, [x26]
 
     ldr     x26, [sp, #64]          // c
     ldr     x28, [sp, #72]          // s
@@ -2354,15 +2331,16 @@ L_wleaf_step_loop:
     fmov    d6,  x26
     ins     v6.d[1], x27
 
+    load_sym_addr x26, L_keccak_pad_consts
+    ld1r    {v10.2d}, [x26], #8
+    ld1r    {v16.2d}, [x26]
     mov     x10, #0x1F
-    dup     v10.2d, x10
     mov     x11, #0
     mov     x12, #0
     mov     x13, #0
     mov     x14, #0
     mov     x15, #0
     movz    x16, #0x8000, lsl #48
-    dup     v16.2d, x16
     mov     x17, #0
     mov     x19, #0
     mov     x20, #0
@@ -2443,6 +2421,10 @@ L_wleaf_step_loop:
     .p2align 4
     .globl SYM(fsus_slh_fors_leaves30_x3_arm64)
 SYM(fsus_slh_fors_leaves30_x3_arm64):
+    mov     w6, #10
+    .globl SYM(fsus_slh_fors_leaves_x3_arm64)
+SYM(fsus_slh_fors_leaves_x3_arm64):
+    cbz     w6, L_fleaf_ret
     sub     sp, sp, #336
     stp     x19, x20, [sp, #176]
     stp     x21, x22, [sp, #192]
@@ -2458,8 +2440,8 @@ SYM(fsus_slh_fors_leaves30_x3_arm64):
     str     x5, [sp, #56]           // out_ptr
     mov     w4, w4                  // zero-extend base_tree_idx
     str     x4, [sp, #64]           // cur_idx
-    mov     x9, #10
-    str     x9, [sp, #72]           // triples_left = 10
+    mov     w6, w6                  // zero-extend triples
+    str     x6, [sp, #72]           // triples_left
 
     ldp     x9,  x10, [x0]
     ldr     x11,      [x0, #16]
@@ -2484,17 +2466,26 @@ SYM(fsus_slh_fors_leaves30_x3_arm64):
     .p2align 4
 L_fleaf30_loop:
     // Step 0: PRF(pk_seed, prf_adrs(h=0, idx+0/1/2), sk_seed)
-    ldp     x0,  x1,  [sp, #80]
-    ldr     x2,       [sp, #96]
-    dup     v0.2d, x0
-    dup     v1.2d, x1
-    dup     v2.2d, x2
+    add     x26, sp, #80
+    ldp     x0,  x1,  [x26]
+    ldr     x2,       [x26, #16]
+    ld1r    {v0.2d}, [x26], #8
+    ld1r    {v1.2d}, [x26], #8
+    ld1r    {v2.2d}, [x26]
 
-    ldp     x3,  x4,  [sp, #128]
-    ldr     x5,       [sp, #144]
-    dup     v3.2d, x3
-    dup     v4.2d, x4
-    dup     v5.2d, x5
+    add     x26, sp, #128
+    ldp     x3,  x4,  [x26]
+    ldr     x5,       [x26, #16]
+    ld1r    {v3.2d}, [x26], #8
+    ld1r    {v4.2d}, [x26], #8
+    ld1r    {v5.2d}, [x26]
+
+    add     x26, sp, #104
+    ldp     x7,  x8,  [x26]
+    ldr     x9,       [x26, #16]
+    ld1r    {v7.2d}, [x26], #8
+    ld1r    {v8.2d}, [x26], #8
+    ld1r    {v9.2d}, [x26]
 
     ldr     x26, [sp, #64]
     add     w27, w26, #1
@@ -2508,21 +2499,16 @@ L_fleaf30_loop:
     fmov    d6,  x26
     ins     v6.d[1], x27
 
-    ldp     x7,  x8,  [sp, #104]
-    ldr     x9,       [sp, #120]
-    dup     v7.2d, x7
-    dup     v8.2d, x8
-    dup     v9.2d, x9
-
+    load_sym_addr x26, L_keccak_pad_consts
+    ld1r    {v10.2d}, [x26], #8
+    ld1r    {v16.2d}, [x26]
     mov     x10, #0x1F
-    dup     v10.2d, x10
     mov     x11, #0
     mov     x12, #0
     mov     x13, #0
     mov     x14, #0
     mov     x15, #0
     movz    x16, #0x8000, lsl #48
-    dup     v16.2d, x16
     mov     x17, #0
     mov     x19, #0
     mov     x20, #0
@@ -2555,17 +2541,19 @@ L_fleaf30_loop:
     mov     x8, x1
     mov     x9, x2
 
-    ldp     x0,  x1,  [sp, #80]
-    ldr     x2,       [sp, #96]
-    dup     v0.2d, x0
-    dup     v1.2d, x1
-    dup     v2.2d, x2
+    add     x26, sp, #80
+    ldp     x0,  x1,  [x26]
+    ldr     x2,       [x26, #16]
+    ld1r    {v0.2d}, [x26], #8
+    ld1r    {v1.2d}, [x26], #8
+    ld1r    {v2.2d}, [x26]
 
-    ldp     x3,  x4,  [sp, #152]
-    ldr     x5,       [sp, #168]
-    dup     v3.2d, x3
-    dup     v4.2d, x4
-    dup     v5.2d, x5
+    add     x26, sp, #152
+    ldp     x3,  x4,  [x26]
+    ldr     x5,       [x26, #16]
+    ld1r    {v3.2d}, [x26], #8
+    ld1r    {v4.2d}, [x26], #8
+    ld1r    {v5.2d}, [x26]
 
     ldr     x26, [sp, #64]
     add     w27, w26, #1
@@ -2579,15 +2567,16 @@ L_fleaf30_loop:
     fmov    d6,  x26
     ins     v6.d[1], x27
 
+    load_sym_addr x26, L_keccak_pad_consts
+    ld1r    {v10.2d}, [x26], #8
+    ld1r    {v16.2d}, [x26]
     mov     x10, #0x1F
-    dup     v10.2d, x10
     mov     x11, #0
     mov     x12, #0
     mov     x13, #0
     mov     x14, #0
     mov     x15, #0
     movz    x16, #0x8000, lsl #48
-    dup     v16.2d, x16
     mov     x17, #0
     mov     x19, #0
     mov     x20, #0
@@ -2650,6 +2639,7 @@ L_fleaf30_loop:
     ldp     x21, x22, [sp, #192]
     ldp     x19, x20, [sp, #176]
     add     sp, sp, #336
+L_fleaf_ret:
     ret
 
 // -----------------------------------------------------------------------------
@@ -2696,17 +2686,19 @@ SYM(fsus_slh_h_batch_x3_arm64):
 
     .p2align 4
 L_hbatch3_loop:
-    ldp     x0,  x1,  [sp, #96]
-    ldr     x2,       [sp, #112]
-    dup     v0.2d, x0
-    dup     v1.2d, x1
-    dup     v2.2d, x2
+    add     x26, sp, #96
+    ldp     x0,  x1,  [x26]
+    ldr     x2,       [x26, #16]
+    ld1r    {v0.2d}, [x26], #8
+    ld1r    {v1.2d}, [x26], #8
+    ld1r    {v2.2d}, [x26]
 
-    ldp     x3,  x4,  [sp, #120]
-    ldr     x5,       [sp, #136]
-    dup     v3.2d, x3
-    dup     v4.2d, x4
-    dup     v5.2d, x5
+    add     x26, sp, #120
+    ldp     x3,  x4,  [x26]
+    ldr     x5,       [x26, #16]
+    ld1r    {v3.2d}, [x26], #8
+    ld1r    {v4.2d}, [x26], #8
+    ld1r    {v5.2d}, [x26]
 
     ldr     x26, [sp, #72]          // cur_idx
     ldr     x14, [sp, #80]          // height_be
@@ -2746,12 +2738,13 @@ L_hbatch3_loop:
     add     x26, x26, #144
     str     x26, [sp, #56]
 
+    load_sym_addr x26, L_keccak_pad_consts
+    ld1r    {v13.2d}, [x26], #8
+    ld1r    {v16.2d}, [x26]
     mov     x13, #0x1F
-    dup     v13.2d, x13
     mov     x14, #0
     mov     x15, #0
     movz    x16, #0x8000, lsl #48
-    dup     v16.2d, x16
     mov     x17, #0
     mov     x19, #0
     mov     x20, #0
@@ -3169,11 +3162,920 @@ L_wsteps3_loop:
 L_wsteps3_ret:
     ret
 
+
+// =============================================================================
+// Phase 12: New 3-Way Hybrid & Single-Frame Register-Resident Keccak Kernels
+//   1. fsus_shake256_x3_mask640_arm64  (ML-DSA-65 3-way CT ExpandMask, full scrub)
+//   2. fsus_slh_fors_auth_x3_arm64     (SLH-DSA-192s 3-way FORS Verify: F + 14*H)
+//   3. fsus_slh_tl_wots_x1_arm64       (SLH-DSA-192s 1-way WOTS+ T_len, 10 perms)
+//   4. fsus_shake256_832_to_48_arm64   (ML-DSA-65 c_tilde = SHAKE256(832 B, 48 B))
+//   5. fsus_shake256_48_to_136_arm64   (ML-DSA-65 SampleInBall first 136 B block)
+// =============================================================================
+
+// -----------------------------------------------------------------------------
+// void fsus_shake256_x3_mask640_arm64(const DsaMask640X3Args* args)
+//   DsaMask640X3Args: +0:rho_pp, +8:out0, +16:out1, +24:out2, +32:k0(u32), +36:k1(u32), +40:k2(u32)
+//   Strictly constant-time; scrubs all registers & secret stack slots on exit!
+// -----------------------------------------------------------------------------
+    .p2align 4
+    .globl SYM(fsus_shake256_x3_mask640_arm64)
+SYM(fsus_shake256_x3_mask640_arm64):
+    sub     sp, sp, #256
+    stp     x19, x20, [sp, #96]
+    stp     x21, x22, [sp, #112]
+    stp     x23, x24, [sp, #128]
+    stp     x25, x26, [sp, #144]
+    stp     x27, x28, [sp, #160]
+    stp     d8,  d9,  [sp, #176]
+    stp     d10, d11, [sp, #192]
+    stp     d12, d13, [sp, #208]
+    stp     d14, d15, [sp, #224]
+    stp     x29, x30, [sp, #240]
+
+    mov     x28, x0
+    ldr     x26, [x28, #8]
+    ldr     x27, [x28, #16]
+    stp     x26, x27, [sp, #56]         // #56=out0, #64=out1
+    ldr     x26, [x28, #24]
+    mov     x27, #4
+    stp     x26, x27, [sp, #72]         // #72=out2, #80=blk_cnt (4 full 136B blocks)
+
+    // Load rho_pp[0..63] into x0..x7 AND v0..v7 (via ld1r, zero GPR->SIMD stall!)
+    ldr     x26, [x28, #0]
+    ldp     x0,  x1,  [x26, #0]
+    ldp     x2,  x3,  [x26, #16]
+    ldp     x4,  x5,  [x26, #32]
+    ldp     x6,  x7,  [x26, #48]
+    ld1r    {v0.2d}, [x26], #8
+    ld1r    {v1.2d}, [x26], #8
+    ld1r    {v2.2d}, [x26], #8
+    ld1r    {v3.2d}, [x26], #8
+    ld1r    {v4.2d}, [x26], #8
+    ld1r    {v5.2d}, [x26], #8
+    ld1r    {v6.2d}, [x26], #8
+    ld1r    {v7.2d}, [x26]
+
+    // Word 8: (kappa & 0xFFFF) | (0x1F << 16)
+    ldr     w26, [x28, #32]
+    ldr     w27, [x28, #36]
+    ldr     w8,  [x28, #40]
+    and     x26, x26, #0xFFFF
+    and     x27, x27, #0xFFFF
+    and     x8,  x8,  #0xFFFF
+    movz    w11, #0x001F, lsl #16
+    orr     x26, x26, x11
+    orr     x27, x27, x11
+    orr     x8,  x8,  x11
+    fmov    d8,  x26
+    ins     v8.d[1], x27
+
+    load_sym_addr x26, L_keccak_pad_consts
+    ldr     x16, [x26, #8]
+    add     x26, x26, #8
+    ld1r    {v16.2d}, [x26]
+    mov     x9,  #0
+    mov     x10, #0
+    mov     x11, #0
+    mov     x12, #0
+    mov     x13, #0
+    mov     x14, #0
+    mov     x15, #0
+    mov     x17, #0
+    mov     x19, #0
+    mov     x20, #0
+    mov     x21, #0
+    mov     x22, #0
+    mov     x23, #0
+    mov     x24, #0
+    mov     x25, #0
+    movi    v9.16b,  #0
+    movi    v10.16b, #0
+    movi    v11.16b, #0
+    movi    v12.16b, #0
+    movi    v13.16b, #0
+    movi    v14.16b, #0
+    movi    v15.16b, #0
+    movi    v17.16b, #0
+    movi    v18.16b, #0
+    movi    v19.16b, #0
+    movi    v20.16b, #0
+    movi    v21.16b, #0
+    movi    v22.16b, #0
+    movi    v23.16b, #0
+    movi    v24.16b, #0
+
+    .p2align 4
+L_m640x3_blk:
+    bl      L_keccak_f1600_x3_core
+    ldp     x26, x27, [sp, #56]
+    ldr     x28, [sp, #72]
+    STORE_X2_PAIR v0,  v1,  x26, x27
+    STORE_X2_PAIR v2,  v3,  x26, x27
+    STORE_X2_PAIR v4,  v5,  x26, x27
+    STORE_X2_PAIR v6,  v7,  x26, x27
+    STORE_X2_PAIR v8,  v9,  x26, x27
+    STORE_X2_PAIR v10, v11, x26, x27
+    STORE_X2_PAIR v12, v13, x26, x27
+    STORE_X2_PAIR v14, v15, x26, x27
+    str     d16, [x26], #8
+    ext     v25.16b, v16.16b, v16.16b, #8
+    str     d25, [x27], #8
+    stp     x0,  x1,  [x28, #0]
+    stp     x2,  x3,  [x28, #16]
+    stp     x4,  x5,  [x28, #32]
+    stp     x6,  x7,  [x28, #48]
+    stp     x8,  x9,  [x28, #64]
+    stp     x10, x11, [x28, #80]
+    stp     x12, x13, [x28, #96]
+    stp     x14, x15, [x28, #112]
+    str     x16,      [x28, #128]
+    add     x28, x28, #136
+    stp     x26, x27, [sp, #56]
+    str     x28, [sp, #72]
+    ldr     x26, [sp, #80]
+    subs    x26, x26, #1
+    str     x26, [sp, #80]
+    b.ne    L_m640x3_blk
+
+    // Final 5th perm: store 96 bytes (12 words) per lane -> 4*136 + 96 = 640 B!
+    bl      L_keccak_f1600_x3_core
+    ldp     x26, x27, [sp, #56]
+    ldr     x28, [sp, #72]
+    STORE_X2_PAIR v0,  v1,  x26, x27
+    STORE_X2_PAIR v2,  v3,  x26, x27
+    STORE_X2_PAIR v4,  v5,  x26, x27
+    STORE_X2_PAIR v6,  v7,  x26, x27
+    STORE_X2_PAIR v8,  v9,  x26, x27
+    STORE_X2_PAIR v10, v11, x26, x27
+    stp     x0,  x1,  [x28, #0]
+    stp     x2,  x3,  [x28, #16]
+    stp     x4,  x5,  [x28, #32]
+    stp     x6,  x7,  [x28, #48]
+    stp     x8,  x9,  [x28, #64]
+    stp     x10, x11, [x28, #80]
+
+    // Strictly scrub all secret register & stack state!
+    stp     xzr, xzr, [sp, #0]
+    SCRUB_CALLER_VREGS
+    SCRUB_X3_GPRS
+    ldp     x29, x30, [sp, #240]
+    ldp     d14, d15, [sp, #224]
+    ldp     d12, d13, [sp, #208]
+    ldp     d10, d11, [sp, #192]
+    ldp     d8,  d9,  [sp, #176]
+    ldp     x27, x28, [sp, #160]
+    ldp     x25, x26, [sp, #144]
+    ldp     x23, x24, [sp, #128]
+    ldp     x21, x22, [sp, #112]
+    ldp     x19, x20, [sp, #96]
+    add     sp, sp, #256
+    ret
+
+// -----------------------------------------------------------------------------
+// void fsus_slh_fors_auth_x3_arm64(const SlhForsAuth3Args* args)
+//   Public-verify 3-way hybrid FORS authentication (F + 14*H for 3 trees in ONE frame!).
+//   SlhForsAuth3Args:
+//     +0:pk_seed, +8:tree_adrs, +16:sig0, +24:sig1, +32:sig2,
+//     +40:out0, +48:out1, +56:out2, +64:idx0(u32), +68:idx1(u32), +72:idx2(u32)
+// -----------------------------------------------------------------------------
+    .p2align 4
+    .globl SYM(fsus_slh_fors_auth_x3_arm64)
+SYM(fsus_slh_fors_auth_x3_arm64):
+    sub     sp, sp, #336
+    stp     x19, x20, [sp, #176]
+    stp     x21, x22, [sp, #192]
+    stp     x23, x24, [sp, #208]
+    stp     x25, x26, [sp, #224]
+    stp     x27, x28, [sp, #240]
+    stp     d8,  d9,  [sp, #256]
+    stp     d10, d11, [sp, #272]
+    stp     d12, d13, [sp, #288]
+    stp     d14, d15, [sp, #304]
+    stp     x29, x30, [sp, #320]
+
+    str     x0, [sp, #56]               // args
+    mov     x28, x0
+
+    // Cache pk_seed (#64..#87) & tree_adrs[0..23] (#88..#111)
+    ldr     x26, [x28, #0]
+    ldp     x0,  x1,  [x26]
+    ldr     x2,       [x26, #16]
+    stp     x0,  x1,  [sp, #64]
+    str     x2,       [sp, #80]
+
+    ldr     x26, [x28, #8]
+    ldp     x3,  x4,  [x26]
+    ldr     x5,       [x26, #16]
+    stp     x3,  x4,  [sp, #88]
+    str     x5,       [sp, #104]
+
+    // Save auth0/1/2 = sig0/1/2 + 24 (#112, #120, #128) & idx0/1/2 (#136, #144, #152)
+    ldr     x10, [x28, #16]             // sig0
+    ldr     x11, [x28, #24]             // sig1
+    ldr     x12, [x28, #32]             // sig2
+    add     x13, x10, #24
+    add     x14, x11, #24
+    add     x15, x12, #24
+    stp     x13, x14, [sp, #112]
+    str     x15,      [sp, #128]
+
+    ldr     w26, [x28, #64]             // idx0
+    ldr     w27, [x28, #68]             // idx1
+    ldr     w13, [x28, #72]             // idx2
+    stp     x26, x27, [sp, #136]
+    str     x13,      [sp, #152]
+
+    // Step 0: F(pk_seed, adrs(h=0, idx0/1/2), sig0/1/2[0..23])
+    add     x14, sp, #64
+    ld1r    {v0.2d}, [x14], #8
+    ld1r    {v1.2d}, [x14], #8
+    ld1r    {v2.2d}, [x14]
+    add     x14, sp, #88
+    ld1r    {v3.2d}, [x14], #8
+    ld1r    {v4.2d}, [x14], #8
+    ld1r    {v5.2d}, [x14]
+
+    rev     w26, w26
+    rev     w27, w27
+    rev     w13, w13
+    lsl     x26, x26, #32
+    lsl     x27, x27, #32
+    lsl     x6,  x13, #32
+    fmov    d6,  x26
+    ins     v6.d[1], x27
+
+    // Load sig0, sig1 -> v7..v9; sig2 -> x7..x9
+    ldp     d25, d26, [x10]
+    ldr     d27,      [x10, #16]
+    ldp     d28, d29, [x11]
+    ldr     d30,      [x11, #16]
+    zip1    v7.2d,  v25.2d, v28.2d
+    zip1    v8.2d,  v26.2d, v29.2d
+    zip1    v9.2d,  v27.2d, v30.2d
+    ldp     x7,  x8,  [x12]
+    ldr     x9,       [x12, #16]
+
+    load_sym_addr x26, L_keccak_pad_consts
+    ld1r    {v10.2d}, [x26], #8
+    ld1r    {v16.2d}, [x26]
+    mov     x10, #0x1F
+    mov     x11, #0
+    mov     x12, #0
+    mov     x13, #0
+    mov     x14, #0
+    mov     x15, #0
+    movz    x16, #0x8000, lsl #48
+    mov     x17, #0
+    mov     x19, #0
+    mov     x20, #0
+    mov     x21, #0
+    mov     x22, #0
+    mov     x23, #0
+    mov     x24, #0
+    mov     x25, #0
+    movi    v11.16b, #0
+    movi    v12.16b, #0
+    movi    v13.16b, #0
+    movi    v14.16b, #0
+    movi    v15.16b, #0
+    movi    v17.16b, #0
+    movi    v18.16b, #0
+    movi    v19.16b, #0
+    movi    v20.16b, #0
+    movi    v21.16b, #0
+    movi    v22.16b, #0
+    movi    v23.16b, #0
+    movi    v24.16b, #0
+
+    bl      L_keccak_f1600_x3_core
+
+    // Steps h = 1..14
+    mov     x26, #1
+    str     x26, [sp, #160]             // height = 1
+    .p2align 4
+L_fors_auth3_loop:
+    // Load auth0, auth1, auth2 and advance pointers by +24
+    ldp     x10, x11, [sp, #112]
+    ldr     x12,      [sp, #128]
+    ldp     d25, d26, [x10]
+    ldr     d27,      [x10, #16]
+    add     x10, x10, #24
+    ldp     d28, d29, [x11]
+    ldr     d30,      [x11, #16]
+    add     x11, x11, #24
+    zip1    v25.2d, v25.2d, v28.2d
+    zip1    v26.2d, v26.2d, v29.2d
+    zip1    v27.2d, v27.2d, v30.2d
+    ldp     x13, x14, [x12]
+    ldr     x15,      [x12, #16]
+    add     x12, x12, #24
+    stp     x10, x11, [sp, #112]
+    str     x12,      [sp, #128]
+
+    // Branchless left/right select for NEON lanes 0,1 (bsl) and Scalar lane 2 (csel)
+    ldp     x26, x27, [sp, #136]        // idx0, idx1
+    ldr     x28,      [sp, #152]        // idx2
+    tst     w26, #1
+    csetm   x10, ne
+    tst     w27, #1
+    csetm   x11, ne
+    fmov    d28, x10
+    ins     v28.d[1], x11
+
+    mov     v7.16b,  v28.16b
+    mov     v8.16b,  v28.16b
+    mov     v9.16b,  v28.16b
+    bsl     v7.16b,  v25.16b, v0.16b
+    bsl     v8.16b,  v26.16b, v1.16b
+    bsl     v9.16b,  v27.16b, v2.16b
+    mov     v10.16b, v28.16b
+    mov     v11.16b, v28.16b
+    mov     v12.16b, v28.16b
+    bsl     v10.16b, v0.16b,  v25.16b
+    bsl     v11.16b, v1.16b,  v26.16b
+    bsl     v12.16b, v2.16b,  v27.16b
+
+    tst     w28, #1
+    csel    x7,  x13, x0,  ne
+    csel    x8,  x14, x1,  ne
+    csel    x9,  x15, x2,  ne
+    csel    x10, x0,  x13, ne
+    csel    x11, x1,  x14, ne
+    csel    x12, x2,  x15, ne
+
+    lsr     w26, w26, #1
+    lsr     w27, w27, #1
+    lsr     w28, w28, #1
+    stp     x26, x27, [sp, #136]
+    str     x28,      [sp, #152]
+
+    // Reload pk_seed & tree_adrs[0..23] via ld1r
+    add     x14, sp, #64
+    ldp     x0,  x1,  [x14]
+    ldr     x2,       [x14, #16]
+    ld1r    {v0.2d}, [x14], #8
+    ld1r    {v1.2d}, [x14], #8
+    ld1r    {v2.2d}, [x14]
+    add     x14, sp, #88
+    ldp     x3,  x4,  [x14]
+    ldr     x5,       [x14, #16]
+    ld1r    {v3.2d}, [x14], #8
+    ld1r    {v4.2d}, [x14], #8
+    ld1r    {v5.2d}, [x14]
+
+    ldr     x14, [sp, #160]             // height
+    rev     w14, w14
+    rev     w26, w26
+    rev     w27, w27
+    rev     w28, w28
+    orr     x26, x14, x26, lsl #32
+    orr     x27, x14, x27, lsl #32
+    orr     x6,  x14, x28, lsl #32
+    fmov    d6,  x26
+    ins     v6.d[1], x27
+
+    load_sym_addr x26, L_keccak_pad_consts
+    ld1r    {v13.2d}, [x26], #8
+    ld1r    {v16.2d}, [x26]
+    mov     x13, #0x1F
+    mov     x14, #0
+    mov     x15, #0
+    movz    x16, #0x8000, lsl #48
+    mov     x17, #0
+    mov     x19, #0
+    mov     x20, #0
+    mov     x21, #0
+    mov     x22, #0
+    mov     x23, #0
+    mov     x24, #0
+    mov     x25, #0
+    movi    v14.16b, #0
+    movi    v15.16b, #0
+    movi    v17.16b, #0
+    movi    v18.16b, #0
+    movi    v19.16b, #0
+    movi    v20.16b, #0
+    movi    v21.16b, #0
+    movi    v22.16b, #0
+    movi    v23.16b, #0
+    movi    v24.16b, #0
+
+    bl      L_keccak_f1600_x3_core
+
+    ldr     x26, [sp, #160]
+    add     x26, x26, #1
+    str     x26, [sp, #160]
+    cmp     x26, #15
+    b.ne    L_fors_auth3_loop
+
+    ldr     x28, [sp, #56]
+    ldr     x26, [x28, #40]             // out0
+    ldr     x27, [x28, #48]             // out1
+    uzp1    v25.2d, v0.2d, v1.2d
+    uzp2    v26.2d, v0.2d, v1.2d
+    str     q25, [x26]
+    str     d2,  [x26, #16]
+    str     q26, [x27]
+    ext     v27.16b, v2.16b, v2.16b, #8
+    str     d27, [x27, #16]
+    ldr     x26, [x28, #56]             // out2
+    stp     x0,  x1,  [x26]
+    str     x2,       [x26, #16]
+
+    ldp     x29, x30, [sp, #320]
+    ldp     d14, d15, [sp, #304]
+    ldp     d12, d13, [sp, #288]
+    ldp     d10, d11, [sp, #272]
+    ldp     d8,  d9,  [sp, #256]
+    ldp     x27, x28, [sp, #240]
+    ldp     x25, x26, [sp, #224]
+    ldp     x23, x24, [sp, #208]
+    ldp     x21, x22, [sp, #192]
+    ldp     x19, x20, [sp, #176]
+    add     sp, sp, #336
+    ret
+
+// -----------------------------------------------------------------------------
+// void fsus_slh_tl_wots_x1_arm64(
+//     const uint8_t pk_seed[24], const uint8_t adrs[32],
+//     const uint8_t ml[1224], uint8_t out[24])
+//   Single-frame register-resident 1-way WOTS+ T_len (1280 B = 9*136 + 56, 10 perms).
+// -----------------------------------------------------------------------------
+.macro ABSORB_X1_PAIR va, vb, ptr
+    ldp     d25, d26, [\ptr], #16
+    eor     \va\().8b, \va\().8b, v25.8b
+    eor     \vb\().8b, \vb\().8b, v26.8b
+.endm
+
+    .p2align 4
+    .globl SYM(fsus_slh_tl_wots_x1_arm64)
+SYM(fsus_slh_tl_wots_x1_arm64):
+    stp     x29, x30, [sp, #-80]!
+    stp     d8,  d9,  [sp, #16]
+    stp     d10, d11, [sp, #32]
+    stp     d12, d13, [sp, #48]
+    stp     d14, d15, [sp, #64]
+
+    mov     x8, x1                      // adrs (L_keccak_f1600_x1_core clobbers x1, w15)
+    // Block 0: pk_seed[0..2] + adrs[3..6] + ml[0..9] (80 B)
+    ldp     d0,  d1,  [x0, #0]
+    ldr     d2,       [x0, #16]
+    ldp     d3,  d4,  [x8, #0]
+    ldp     d5,  d6,  [x8, #16]
+    ldp     d7,  d8,  [x2], #16
+    ldp     d9,  d10, [x2], #16
+    ldp     d11, d12, [x2], #16
+    ldp     d13, d14, [x2], #16
+    ldp     d15, d16, [x2], #16
+    movi    v17.8b, #0
+    movi    v18.8b, #0
+    movi    v19.8b, #0
+    movi    v20.8b, #0
+    movi    v21.8b, #0
+    movi    v22.8b, #0
+    movi    v23.8b, #0
+    movi    v24.8b, #0
+    bl      L_keccak_f1600_x1_core
+
+    // Blocks 1..8 (8 x 136 B = 1088 B)
+    mov     w9, #8
+    .p2align 4
+L_tl_wots1_loop:
+    ABSORB_X1_PAIR v0,  v1,  x2
+    ABSORB_X1_PAIR v2,  v3,  x2
+    ABSORB_X1_PAIR v4,  v5,  x2
+    ABSORB_X1_PAIR v6,  v7,  x2
+    ABSORB_X1_PAIR v8,  v9,  x2
+    ABSORB_X1_PAIR v10, v11, x2
+    ABSORB_X1_PAIR v12, v13, x2
+    ABSORB_X1_PAIR v14, v15, x2
+    ldr     d25, [x2], #8
+    eor     v16.8b, v16.8b, v25.8b
+    bl      L_keccak_f1600_x1_core
+    subs    w9, w9, #1
+    b.ne    L_tl_wots1_loop
+
+    // Block 9 (tail 56 B = 7 words + 0x1F at word 7 + 0x80<<56 at word 16)
+    ABSORB_X1_PAIR v0, v1, x2
+    ABSORB_X1_PAIR v2, v3, x2
+    ABSORB_X1_PAIR v4, v5, x2
+    ldr     d25, [x2], #8
+    eor     v6.8b, v6.8b, v25.8b
+    load_sym_addr x9, L_keccak_pad_consts
+    ldp     d25, d26, [x9]
+    eor     v7.8b,  v7.8b,  v25.8b
+    eor     v16.8b, v16.8b, v26.8b
+    bl      L_keccak_f1600_x1_core
+
+    stp     d0, d1, [x3, #0]
+    str     d2,     [x3, #16]
+
+    ldp     d14, d15, [sp, #64]
+    ldp     d12, d13, [sp, #48]
+    ldp     d10, d11, [sp, #32]
+    ldp     d8,  d9,  [sp, #16]
+    ldp     x29, x30, [sp], #80
+    ret
+
+// -----------------------------------------------------------------------------
+// void fsus_shake256_832_to_48_arm64(const uint8_t in832[832], uint8_t out48[48])
+//   Single-frame register-resident SHAKE256(832 B) -> 48 B (ML-DSA-65 c_tilde).
+//   832 = 6 * 136 + 16 (7 permutations completely in NEON registers!).
+// -----------------------------------------------------------------------------
+    .p2align 4
+    .globl SYM(fsus_shake256_832_to_48_arm64)
+SYM(fsus_shake256_832_to_48_arm64):
+    stp     x29, x30, [sp, #-80]!
+    stp     d8,  d9,  [sp, #16]
+    stp     d10, d11, [sp, #32]
+    stp     d12, d13, [sp, #48]
+    stp     d14, d15, [sp, #64]
+
+    mov     x8, x1                      // out48 (preserved across L_keccak_f1600_x1_core)
+    ldp     d0,  d1,  [x0], #16
+    ldp     d2,  d3,  [x0], #16
+    ldp     d4,  d5,  [x0], #16
+    ldp     d6,  d7,  [x0], #16
+    ldp     d8,  d9,  [x0], #16
+    ldp     d10, d11, [x0], #16
+    ldp     d12, d13, [x0], #16
+    ldp     d14, d15, [x0], #16
+    ldr     d16,      [x0], #8
+    movi    v17.8b, #0
+    movi    v18.8b, #0
+    movi    v19.8b, #0
+    movi    v20.8b, #0
+    movi    v21.8b, #0
+    movi    v22.8b, #0
+    movi    v23.8b, #0
+    movi    v24.8b, #0
+    bl      L_keccak_f1600_x1_core
+
+    mov     w9, #5
+    .p2align 4
+L_shk832_loop:
+    ABSORB_X1_PAIR v0,  v1,  x0
+    ABSORB_X1_PAIR v2,  v3,  x0
+    ABSORB_X1_PAIR v4,  v5,  x0
+    ABSORB_X1_PAIR v6,  v7,  x0
+    ABSORB_X1_PAIR v8,  v9,  x0
+    ABSORB_X1_PAIR v10, v11, x0
+    ABSORB_X1_PAIR v12, v13, x0
+    ABSORB_X1_PAIR v14, v15, x0
+    ldr     d25, [x0], #8
+    eor     v16.8b, v16.8b, v25.8b
+    bl      L_keccak_f1600_x1_core
+    subs    w9, w9, #1
+    b.ne    L_shk832_loop
+
+    // Tail 16 B + 0x1F at word 2 + 0x80<<56 at word 16
+    ABSORB_X1_PAIR v0, v1, x0
+    load_sym_addr x9, L_keccak_pad_consts
+    ldp     d25, d26, [x9]
+    eor     v2.8b,  v2.8b,  v25.8b
+    eor     v16.8b, v16.8b, v26.8b
+    bl      L_keccak_f1600_x1_core
+
+    stp     d0, d1, [x8, #0]
+    stp     d2, d3, [x8, #16]
+    stp     d4, d5, [x8, #32]
+
+    ldp     d14, d15, [sp, #64]
+    ldp     d12, d13, [sp, #48]
+    ldp     d10, d11, [sp, #32]
+    ldp     d8,  d9,  [sp, #16]
+    ldp     x29, x30, [sp], #80
+    ret
+
+// -----------------------------------------------------------------------------
+// void fsus_shake256_48_to_136_arm64(const uint8_t in48[48], uint8_t out136[136])
+//   Single-frame register-resident SHAKE256(48 B) -> 136 B (ML-DSA-65 SampleInBall).
+// -----------------------------------------------------------------------------
+    .p2align 4
+    .globl SYM(fsus_shake256_48_to_136_arm64)
+SYM(fsus_shake256_48_to_136_arm64):
+    stp     x29, x30, [sp, #-80]!
+    stp     d8,  d9,  [sp, #16]
+    stp     d10, d11, [sp, #32]
+    stp     d12, d13, [sp, #48]
+    stp     d14, d15, [sp, #64]
+
+    mov     x8, x1                      // out136
+    ldp     d0, d1, [x0, #0]
+    ldp     d2, d3, [x0, #16]
+    ldp     d4, d5, [x0, #32]
+    load_sym_addr x9, L_keccak_pad_consts
+    ldp     d6, d16, [x9]               // d6 = 0x1F, d16 = 0x80<<56
+    movi    v7.8b,  #0
+    movi    v8.8b,  #0
+    movi    v9.8b,  #0
+    movi    v10.8b, #0
+    movi    v11.8b, #0
+    movi    v12.8b, #0
+    movi    v13.8b, #0
+    movi    v14.8b, #0
+    movi    v15.8b, #0
+    movi    v17.8b, #0
+    movi    v18.8b, #0
+    movi    v19.8b, #0
+    movi    v20.8b, #0
+    movi    v21.8b, #0
+    movi    v22.8b, #0
+    movi    v23.8b, #0
+    movi    v24.8b, #0
+    bl      L_keccak_f1600_x1_core
+
+    stp     d0,  d1,  [x8, #0]
+    stp     d2,  d3,  [x8, #16]
+    stp     d4,  d5,  [x8, #32]
+    stp     d6,  d7,  [x8, #48]
+    stp     d8,  d9,  [x8, #64]
+    stp     d10, d11, [x8, #80]
+    stp     d12, d13, [x8, #96]
+    stp     d14, d15, [x8, #112]
+    str     d16,      [x8, #128]
+
+    ldp     d14, d15, [sp, #64]
+    ldp     d12, d13, [sp, #48]
+    ldp     d10, d11, [sp, #32]
+    ldp     d8,  d9,  [sp, #16]
+    ldp     x29, x30, [sp], #80
+    ret
+
+// -----------------------------------------------------------------------------
+// void fsus_slh_wots_verify_x3_arm64(
+//     const uint8_t pk_seed[24], const uint8_t hash_adrs_base[32],
+//     uint8_t tmp_1224[1224], const uint32_t* packed_chains, uint32_t count)
+//   Single-frame dynamic-refill LPT 3-way WOTS+ public verifier (all active chains in ONE call!).
+//   packed_chains[i] = (chain_idx << 8) | start_pos, sorted by start_pos ascending (longest remaining first).
+//   Whenever any lane hits step 15, stores its 24 B chain end & pulls next unfinished chain!
+// -----------------------------------------------------------------------------
+    .p2align 4
+    .globl SYM(fsus_slh_wots_verify_x3_arm64)
+SYM(fsus_slh_wots_verify_x3_arm64):
+    cbz     w4, L_wv3_empty
+    sub     sp, sp, #352
+    stp     x19, x20, [sp, #192]
+    stp     x21, x22, [sp, #208]
+    stp     x23, x24, [sp, #224]
+    stp     x25, x26, [sp, #240]
+    stp     x27, x28, [sp, #256]
+    stp     d8,  d9,  [sp, #272]
+    stp     d10, d11, [sp, #288]
+    stp     d12, d13, [sp, #304]
+    stp     d14, d15, [sp, #320]
+    stp     x29, x30, [sp, #336]
+
+    stp     x2,  x3,  [sp, #56]         // #56 = tmp_1224, #64 = packed_chains
+    mov     w4,  w4                     // zero-extend count
+    str     x4,       [sp, #176]        // #176 = count
+    ldp     x9,  x10, [x0]
+    ldr     x11,      [x0, #16]
+    stp     x9,  x10, [sp, #72]         // #72..#95 = pk_seed
+    str     x11,      [sp, #88]
+    ldp     x9,  x10, [x1]
+    ldr     x11,      [x1, #16]
+    stp     x9,  x10, [sp, #96]         // #96..#119 = hash_adrs_base[0..23]
+    str     x11,      [sp, #112]
+    str     xzr,      [sp, #168]        // next_idx = 0
+
+    // Seed lanes 0, 1, 2 with the first 3 unfinished chains (start_pos[c] < 15)
+    bl      L_wv3_fetch_next
+    str     x10, [sp, #120]             // c0
+    str     x11, [sp, #144]             // s0
+    tbnz    x10, #63, 1f
+    ldr     x14, [sp, #56]
+    add     x13, x10, x10, lsl #1
+    add     x14, x14, x13, lsl #3
+    ld1     {v0.d}[0], [x14], #8
+    ld1     {v1.d}[0], [x14], #8
+    ld1     {v2.d}[0], [x14]
+1:
+    bl      L_wv3_fetch_next
+    str     x10, [sp, #128]             // c1
+    str     x11, [sp, #152]             // s1
+    tbnz    x10, #63, 2f
+    ldr     x14, [sp, #56]
+    add     x13, x10, x10, lsl #1
+    add     x14, x14, x13, lsl #3
+    ld1     {v0.d}[1], [x14], #8
+    ld1     {v1.d}[1], [x14], #8
+    ld1     {v2.d}[1], [x14]
+2:
+    bl      L_wv3_fetch_next
+    str     x10, [sp, #136]             // c2
+    str     x11, [sp, #160]             // s2
+    tbnz    x10, #63, 3f
+    ldr     x14, [sp, #56]
+    add     x13, x10, x10, lsl #1
+    add     x14, x14, x13, lsl #3
+    ldp     x0,  x1,  [x14]
+    ldr     x2,       [x14, #16]
+3:
+    // If all 3 lanes are -1 (no work), exit immediately
+    ldp     x26, x27, [sp, #120]
+    ldr     x28,      [sp, #136]
+    and     x26, x26, x27
+    and     x26, x26, x28
+    tbnz    x26, #63, L_wv3_done
+
+    .p2align 4
+L_wv3_loop:
+    mov     v7.16b, v0.16b
+    mov     v8.16b, v1.16b
+    mov     v9.16b, v2.16b
+    mov     x7,  x0
+    mov     x8,  x1
+    mov     x9,  x2
+
+    add     x26, sp, #72
+    ldp     x0,  x1,  [x26]
+    ldr     x2,       [x26, #16]
+    ld1r    {v0.2d}, [x26], #8
+    ld1r    {v1.2d}, [x26], #8
+    ld1r    {v2.2d}, [x26]
+
+    add     x26, sp, #96
+    ldp     x3,  x4,  [x26]
+    ldr     x5,       [x26, #16]
+    ld1r    {v3.2d}, [x26], #8
+    ld1r    {v4.2d}, [x26], #8
+    ld1r    {v5.2d}, [x26]
+
+    // Word 6 = (s << 56) | ((c & 0x3F) << 24)
+    ldp     x26, x27, [sp, #120]        // c0, c1
+    ldr     x6,       [sp, #136]        // c2
+    ldp     x10, x11, [sp, #144]        // s0, s1
+    ldr     x12,      [sp, #160]        // s2
+    and     x26, x26, #0x3F
+    and     x27, x27, #0x3F
+    and     x6,  x6,  #0x3F
+    lsl     x26, x26, #24
+    lsl     x27, x27, #24
+    lsl     x6,  x6,  #24
+    orr     x26, x26, x10, lsl #56
+    orr     x27, x27, x11, lsl #56
+    orr     x6,  x6,  x12, lsl #56
+    fmov    d6,  x26
+    ins     v6.d[1], x27
+
+    load_sym_addr x26, L_keccak_pad_consts
+    ld1r    {v10.2d}, [x26], #8
+    ld1r    {v16.2d}, [x26]
+    mov     x10, #0x1F
+    mov     x11, #0
+    mov     x12, #0
+    mov     x13, #0
+    mov     x14, #0
+    mov     x15, #0
+    movz    x16, #0x8000, lsl #48
+    mov     x17, #0
+    mov     x19, #0
+    mov     x20, #0
+    mov     x21, #0
+    mov     x22, #0
+    mov     x23, #0
+    mov     x24, #0
+    mov     x25, #0
+    movi    v11.16b, #0
+    movi    v12.16b, #0
+    movi    v13.16b, #0
+    movi    v14.16b, #0
+    movi    v15.16b, #0
+    movi    v17.16b, #0
+    movi    v18.16b, #0
+    movi    v19.16b, #0
+    movi    v20.16b, #0
+    movi    v21.16b, #0
+    movi    v22.16b, #0
+    movi    v23.16b, #0
+    movi    v24.16b, #0
+
+    bl      L_keccak_f1600_x3_core
+
+    // Advance & retire/refill Lane 0
+    ldr     x26, [sp, #120]             // c0
+    tbnz    x26, #63, L_wv3_chk1
+    ldr     x27, [sp, #144]             // s0
+    add     x27, x27, #1
+    str     x27, [sp, #144]
+    cmp     x27, #15
+    b.lt    L_wv3_chk1
+    ldr     x14, [sp, #56]
+    add     x13, x26, x26, lsl #1
+    add     x14, x14, x13, lsl #3
+    st1     {v0.d}[0], [x14], #8
+    st1     {v1.d}[0], [x14], #8
+    st1     {v2.d}[0], [x14]
+    bl      L_wv3_fetch_next
+    str     x10, [sp, #120]
+    str     x11, [sp, #144]
+    tbnz    x10, #63, L_wv3_chk1
+    ldr     x14, [sp, #56]
+    add     x13, x10, x10, lsl #1
+    add     x14, x14, x13, lsl #3
+    ld1     {v0.d}[0], [x14], #8
+    ld1     {v1.d}[0], [x14], #8
+    ld1     {v2.d}[0], [x14]
+
+L_wv3_chk1:
+    // Advance & retire/refill Lane 1
+    ldr     x26, [sp, #128]             // c1
+    tbnz    x26, #63, L_wv3_chk2
+    ldr     x27, [sp, #152]             // s1
+    add     x27, x27, #1
+    str     x27, [sp, #152]
+    cmp     x27, #15
+    b.lt    L_wv3_chk2
+    ldr     x14, [sp, #56]
+    add     x13, x26, x26, lsl #1
+    add     x14, x14, x13, lsl #3
+    st1     {v0.d}[1], [x14], #8
+    st1     {v1.d}[1], [x14], #8
+    st1     {v2.d}[1], [x14]
+    bl      L_wv3_fetch_next
+    str     x10, [sp, #128]
+    str     x11, [sp, #152]
+    tbnz    x10, #63, L_wv3_chk2
+    ldr     x14, [sp, #56]
+    add     x13, x10, x10, lsl #1
+    add     x14, x14, x13, lsl #3
+    ld1     {v0.d}[1], [x14], #8
+    ld1     {v1.d}[1], [x14], #8
+    ld1     {v2.d}[1], [x14]
+
+L_wv3_chk2:
+    // Advance & retire/refill Lane 2
+    ldr     x26, [sp, #136]             // c2
+    tbnz    x26, #63, L_wv3_chk_done
+    ldr     x27, [sp, #160]             // s2
+    add     x27, x27, #1
+    str     x27, [sp, #160]
+    cmp     x27, #15
+    b.lt    L_wv3_chk_done
+    ldr     x14, [sp, #56]
+    add     x13, x26, x26, lsl #1
+    add     x14, x14, x13, lsl #3
+    stp     x0,  x1,  [x14]
+    str     x2,       [x14, #16]
+    bl      L_wv3_fetch_next
+    str     x10, [sp, #136]
+    str     x11, [sp, #160]
+    tbnz    x10, #63, L_wv3_chk_done
+    ldr     x14, [sp, #56]
+    add     x13, x10, x10, lsl #1
+    add     x14, x14, x13, lsl #3
+    ldp     x0,  x1,  [x14]
+    ldr     x2,       [x14, #16]
+
+L_wv3_chk_done:
+    ldp     x26, x27, [sp, #120]
+    ldr     x28,      [sp, #136]
+    and     x26, x26, x27
+    and     x26, x26, x28
+    tbz     x26, #63, L_wv3_loop
+
+L_wv3_done:
+    ldp     x29, x30, [sp, #336]
+    ldp     d14, d15, [sp, #320]
+    ldp     d12, d13, [sp, #304]
+    ldp     d10, d11, [sp, #288]
+    ldp     d8,  d9,  [sp, #272]
+    ldp     x27, x28, [sp, #256]
+    ldp     x25, x26, [sp, #240]
+    ldp     x23, x24, [sp, #224]
+    ldp     x21, x22, [sp, #208]
+    ldp     x19, x20, [sp, #192]
+    add     sp, sp, #352
+L_wv3_empty:
+    ret
+
+    .p2align 4
+L_wv3_fetch_next:
+    ldp     x10, x13, [sp, #168]        // x10 = next_idx, x13 = count
+    cmp     x10, x13
+    b.ge    2f
+    ldr     x12, [sp, #64]              // packed_chains
+    ldr     w11, [x12, x10, lsl #2]     // (c << 8) | start_pos
+    add     x10, x10, #1
+    str     x10, [sp, #168]
+    lsr     x10, x11, #8                // c
+    and     x11, x11, #0xFF             // start_pos
+    ret
+2:
+    mov     x10, #-1
+    mov     x11, #15
+    ret
+
 #if defined(__APPLE__)
     .section __TEXT,__const
 #else
     .section .rodata
 #endif
+    .p2align 4
+L_keccak_pad_consts:
+    .quad 0x000000000000001F
+    .quad 0x8000000000000000
     .p2align 4
 L_keccak_rc:
     .quad 0x0000000000000001

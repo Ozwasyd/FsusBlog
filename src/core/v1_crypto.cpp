@@ -229,15 +229,71 @@ inline void sse_undiagonalize(__m128i& r1l, __m128i& r1h,
 #endif
 
 #if defined(__aarch64__) && (defined(__clang__) || defined(__GNUC__))
+template <int A, int B>
+[[nodiscard]] __attribute__((always_inline)) inline uint64x2_t b2_pair_neon(const uint64x2_t (&mv)[8]) noexcept {
+    constexpr int va = A >> 1, la = A & 1;
+    constexpr int vb = B >> 1, lb = B & 1;
+    if constexpr (va == vb && la == 0 && lb == 1) return mv[va];
+    else if constexpr (va == vb && la == 1 && lb == 0) return vextq_u64(mv[va], mv[va], 1);
+    else if constexpr (la == 0 && lb == 0) return vtrn1q_u64(mv[va], mv[vb]);
+    else if constexpr (la == 1 && lb == 1) return vtrn2q_u64(mv[va], mv[vb]);
+    else if constexpr (la == 1 && lb == 0) return vextq_u64(mv[va], mv[vb], 1);
+    else return vcopyq_laneq_u64(mv[va], 1, mv[vb], 1);
+}
+
+__attribute__((always_inline, target("+sha3"))) inline void blake2b_g_x2_arm64_sha3(
+    uint64x2_t& r0l, uint64x2_t& r0h, uint64x2_t& r1l, uint64x2_t& r1h,
+    uint64x2_t& r2l, uint64x2_t& r2h, uint64x2_t& r3l, uint64x2_t& r3h,
+    uint64x2_t xl, uint64x2_t yl, uint64x2_t xh, uint64x2_t yh) noexcept {
+    r0l = vaddq_u64(vaddq_u64(r0l, r1l), xl);
+    r0h = vaddq_u64(vaddq_u64(r0h, r1h), xh);
+    r3l = vxarq_u64(r3l, r0l, 32);
+    r3h = vxarq_u64(r3h, r0h, 32);
+    r2l = vaddq_u64(r2l, r3l);
+    r2h = vaddq_u64(r2h, r3h);
+    r1l = vxarq_u64(r1l, r2l, 24);
+    r1h = vxarq_u64(r1h, r2h, 24);
+    r0l = vaddq_u64(vaddq_u64(r0l, r1l), yl);
+    r0h = vaddq_u64(vaddq_u64(r0h, r1h), yh);
+    r3l = vxarq_u64(r3l, r0l, 16);
+    r3h = vxarq_u64(r3h, r0h, 16);
+    r2l = vaddq_u64(r2l, r3l);
+    r2h = vaddq_u64(r2h, r3h);
+    r1l = vxarq_u64(r1l, r2l, 63);
+    r1h = vxarq_u64(r1h, r2h, 63);
+}
+
+template <int R>
+__attribute__((always_inline, target("+sha3"))) inline void blake2b_round_arm64_sha3(
+    uint64x2_t& r0l, uint64x2_t& r0h, uint64x2_t& r1l, uint64x2_t& r1h,
+    uint64x2_t& r2l, uint64x2_t& r2h, uint64x2_t& r3l, uint64x2_t& r3h,
+    const uint64x2_t (&mv)[8]) noexcept {
+    constexpr auto s = kBlake2bSigma[R];
+    blake2b_g_x2_arm64_sha3(r0l, r0h, r1l, r1h, r2l, r2h, r3l, r3h,
+                            b2_pair_neon<s[0], s[2]>(mv), b2_pair_neon<s[1], s[3]>(mv),
+                            b2_pair_neon<s[4], s[6]>(mv), b2_pair_neon<s[5], s[7]>(mv));
+    neon_diagonalize(r1l, r1h, r2l, r2h, r3l, r3h);
+    blake2b_g_x2_arm64_sha3(r0l, r0h, r1l, r1h, r2l, r2h, r3l, r3h,
+                            b2_pair_neon<s[8], s[10]>(mv), b2_pair_neon<s[9], s[11]>(mv),
+                            b2_pair_neon<s[12], s[14]>(mv), b2_pair_neon<s[13], s[15]>(mv));
+    neon_undiagonalize(r1l, r1h, r2l, r2h, r3l, r3h);
+}
+
 __attribute__((target("+sha3")))
 void blake2b_compress_arm64_sha3(
     std::array<std::uint64_t, 8>& h, const std::uint8_t block[128], u128 t, bool last) noexcept {
-    std::uint64_t m[16];
+    // Load all 16 message words into 8 NEON vectors ONCE -> pure SIMD shuffles, 0 GPR->SIMD stalls!
+    alignas(16) std::uint64_t m[16];
     std::memcpy(m, block, 128);
-    uint64x2_t r0l = vld1q_u64(&h[0]);
-    uint64x2_t r0h = vld1q_u64(&h[2]);
-    uint64x2_t r1l = vld1q_u64(&h[4]);
-    uint64x2_t r1h = vld1q_u64(&h[6]);
+    const uint64x2_t mv[8] = {
+        vld1q_u64(&m[0]),  vld1q_u64(&m[2]),  vld1q_u64(&m[4]),  vld1q_u64(&m[6]),
+        vld1q_u64(&m[8]),  vld1q_u64(&m[10]), vld1q_u64(&m[12]), vld1q_u64(&m[14]),
+    };
+    const uint64x2_t h0 = vld1q_u64(&h[0]);
+    const uint64x2_t h1 = vld1q_u64(&h[2]);
+    const uint64x2_t h2 = vld1q_u64(&h[4]);
+    const uint64x2_t h3 = vld1q_u64(&h[6]);
+    uint64x2_t r0l = h0, r0h = h1, r1l = h2, r1h = h3;
     uint64x2_t r2l = vld1q_u64(&kBlake2bIv[0]);
     uint64x2_t r2h = vld1q_u64(&kBlake2bIv[2]);
     const std::uint64_t v12 = kBlake2bIv[4] ^ static_cast<std::uint64_t>(t);
@@ -246,43 +302,24 @@ void blake2b_compress_arm64_sha3(
     const std::uint64_t v15 = kBlake2bIv[7];
     uint64x2_t r3l = vcombine_u64(vcreate_u64(v12), vcreate_u64(v13));
     uint64x2_t r3h = vcombine_u64(vcreate_u64(v14), vcreate_u64(v15));
-    // Interleaved 2-way XAR G step (4 single-cycle XAR ops instead of 11 NEON shift/xor/rev ops!)
-    #define SHA3_B2_PAIR(I0, I1) vcombine_u64(vcreate_u64(m[(I0)]), vcreate_u64(m[(I1)]))
-    #define SHA3_B2_G_X2(XL, YL, XH, YH)                                                              \
-        do {                                                                                          \
-            r0l = vaddq_u64(vaddq_u64(r0l, r1l), (XL));                                               \
-            r0h = vaddq_u64(vaddq_u64(r0h, r1h), (XH));                                               \
-            r3l = vxarq_u64(r3l, r0l, 32);                                                            \
-            r3h = vxarq_u64(r3h, r0h, 32);                                                            \
-            r2l = vaddq_u64(r2l, r3l);                                                                \
-            r2h = vaddq_u64(r2h, r3h);                                                                \
-            r1l = vxarq_u64(r1l, r2l, 24);                                                            \
-            r1h = vxarq_u64(r1h, r2h, 24);                                                            \
-            r0l = vaddq_u64(vaddq_u64(r0l, r1l), (YL));                                               \
-            r0h = vaddq_u64(vaddq_u64(r0h, r1h), (YH));                                               \
-            r3l = vxarq_u64(r3l, r0l, 16);                                                            \
-            r3h = vxarq_u64(r3h, r0h, 16);                                                            \
-            r2l = vaddq_u64(r2l, r3l);                                                                \
-            r2h = vaddq_u64(r2h, r3h);                                                                \
-            r1l = vxarq_u64(r1l, r2l, 63);                                                            \
-            r1h = vxarq_u64(r1h, r2h, 63);                                                            \
-        } while (0)
 
-    for (int r = 0; r < 12; ++r) {
-        const auto* s = kBlake2bSigma[r];
-        SHA3_B2_G_X2(SHA3_B2_PAIR(s[0], s[2]), SHA3_B2_PAIR(s[1], s[3]),
-                     SHA3_B2_PAIR(s[4], s[6]), SHA3_B2_PAIR(s[5], s[7]));
-        neon_diagonalize(r1l, r1h, r2l, r2h, r3l, r3h);
-        SHA3_B2_G_X2(SHA3_B2_PAIR(s[8], s[10]), SHA3_B2_PAIR(s[9], s[11]),
-                     SHA3_B2_PAIR(s[12], s[14]), SHA3_B2_PAIR(s[13], s[15]));
-        neon_undiagonalize(r1l, r1h, r2l, r2h, r3l, r3h);
-    }
-    #undef SHA3_B2_G_X2
-    #undef SHA3_B2_PAIR
-    vst1q_u64(&h[0], veorq_u64(vld1q_u64(&h[0]), veorq_u64(r0l, r2l)));
-    vst1q_u64(&h[2], veorq_u64(vld1q_u64(&h[2]), veorq_u64(r0h, r2h)));
-    vst1q_u64(&h[4], veorq_u64(vld1q_u64(&h[4]), veorq_u64(r1l, r3l)));
-    vst1q_u64(&h[6], veorq_u64(vld1q_u64(&h[6]), veorq_u64(r1h, r3h)));
+    blake2b_round_arm64_sha3<0>(r0l, r0h, r1l, r1h, r2l, r2h, r3l, r3h, mv);
+    blake2b_round_arm64_sha3<1>(r0l, r0h, r1l, r1h, r2l, r2h, r3l, r3h, mv);
+    blake2b_round_arm64_sha3<2>(r0l, r0h, r1l, r1h, r2l, r2h, r3l, r3h, mv);
+    blake2b_round_arm64_sha3<3>(r0l, r0h, r1l, r1h, r2l, r2h, r3l, r3h, mv);
+    blake2b_round_arm64_sha3<4>(r0l, r0h, r1l, r1h, r2l, r2h, r3l, r3h, mv);
+    blake2b_round_arm64_sha3<5>(r0l, r0h, r1l, r1h, r2l, r2h, r3l, r3h, mv);
+    blake2b_round_arm64_sha3<6>(r0l, r0h, r1l, r1h, r2l, r2h, r3l, r3h, mv);
+    blake2b_round_arm64_sha3<7>(r0l, r0h, r1l, r1h, r2l, r2h, r3l, r3h, mv);
+    blake2b_round_arm64_sha3<8>(r0l, r0h, r1l, r1h, r2l, r2h, r3l, r3h, mv);
+    blake2b_round_arm64_sha3<9>(r0l, r0h, r1l, r1h, r2l, r2h, r3l, r3h, mv);
+    blake2b_round_arm64_sha3<10>(r0l, r0h, r1l, r1h, r2l, r2h, r3l, r3h, mv);
+    blake2b_round_arm64_sha3<11>(r0l, r0h, r1l, r1h, r2l, r2h, r3l, r3h, mv);
+
+    vst1q_u64(&h[0], veor3q_u64(h0, r0l, r2l));
+    vst1q_u64(&h[2], veor3q_u64(h1, r0h, r2h));
+    vst1q_u64(&h[4], veor3q_u64(h2, r1l, r3l));
+    vst1q_u64(&h[6], veor3q_u64(h3, r1h, r3h));
 }
 #endif
 
@@ -541,14 +578,18 @@ void argon2_g_into_arm64_sha3_impl(
 
     #define SHA3_BLAMKA_4(A0, B0, A1, B1, A2, B2, A3, B3)                                     \
         do {                                                                                  \
-            const uint64x2_t p0_ = vmull_u32(vmovn_u64(A0), vmovn_u64(B0));                   \
-            const uint64x2_t p1_ = vmull_u32(vmovn_u64(A1), vmovn_u64(B1));                   \
-            const uint64x2_t p2_ = vmull_u32(vmovn_u64(A2), vmovn_u64(B2));                   \
-            const uint64x2_t p3_ = vmull_u32(vmovn_u64(A3), vmovn_u64(B3));                   \
-            (A0) = vaddq_u64(vaddq_u64((A0), (B0)), vshlq_n_u64(p0_, 1));                     \
-            (A1) = vaddq_u64(vaddq_u64((A1), (B1)), vshlq_n_u64(p1_, 1));                     \
-            (A2) = vaddq_u64(vaddq_u64((A2), (B2)), vshlq_n_u64(p2_, 1));                     \
-            (A3) = vaddq_u64(vaddq_u64((A3), (B3)), vshlq_n_u64(p3_, 1));                     \
+            const uint32x4_t a01_ = vuzp1q_u32(vreinterpretq_u32_u64(A0), vreinterpretq_u32_u64(A1)); \
+            const uint32x4_t b01_ = vuzp1q_u32(vreinterpretq_u32_u64(B0), vreinterpretq_u32_u64(B1)); \
+            const uint32x4_t a23_ = vuzp1q_u32(vreinterpretq_u32_u64(A2), vreinterpretq_u32_u64(A3)); \
+            const uint32x4_t b23_ = vuzp1q_u32(vreinterpretq_u32_u64(B2), vreinterpretq_u32_u64(B3)); \
+            const uint64x2_t p0_ = vmull_u32(vget_low_u32(a01_), vget_low_u32(b01_));         \
+            const uint64x2_t p1_ = vmull_high_u32(a01_, b01_);                                \
+            const uint64x2_t p2_ = vmull_u32(vget_low_u32(a23_), vget_low_u32(b23_));         \
+            const uint64x2_t p3_ = vmull_high_u32(a23_, b23_);                                \
+            (A0) = vaddq_u64(vaddq_u64((A0), (B0)), vaddq_u64(p0_, p0_));                     \
+            (A1) = vaddq_u64(vaddq_u64((A1), (B1)), vaddq_u64(p1_, p1_));                     \
+            (A2) = vaddq_u64(vaddq_u64((A2), (B2)), vaddq_u64(p2_, p2_));                     \
+            (A3) = vaddq_u64(vaddq_u64((A3), (B3)), vaddq_u64(p3_, p3_));                     \
         } while (0)
 
     #define SHA3_XAR_4(D0, A0, D1, A1, D2, A2, D3, A3, R)                                     \
@@ -901,6 +942,21 @@ void blake2b_into(std::uint8_t* out, std::size_t out_len,
     std::memcpy(out, raw, out_len);
 }
 
+inline void blake2b_64_into(std::uint8_t* out, std::size_t out_len, const std::uint8_t in[64]) noexcept {
+    std::array<std::uint64_t, 8> h = kBlake2bIv;
+    h[0] ^= 0x01010000ULL ^ static_cast<std::uint64_t>(out_len);
+    alignas(16) std::uint8_t blk[128] = {};
+    std::memcpy(blk, in, 64);
+    blake2b_compress(h, blk, 64, true);
+    if constexpr (std::endian::native == std::endian::little) {
+        std::memcpy(out, h.data(), out_len);
+    } else {
+        std::uint8_t raw[64];
+        for (int i = 0; i < 8; ++i) write_le64(raw + i * 8, h[i]);
+        std::memcpy(out, raw, out_len);
+    }
+}
+
 void argon2_h_prime_into(std::uint8_t* out, std::uint32_t out_len, std::span<const std::uint8_t> input) {
     std::uint8_t stack_buf[1088];
     std::vector<std::uint8_t> heap_buf;
@@ -918,17 +974,17 @@ void argon2_h_prime_into(std::uint8_t* out, std::uint32_t out_len, std::span<con
         return;
     }
     const std::uint32_t r = (out_len + 31u) / 32u - 2u;
-    std::uint8_t vi[64];
+    alignas(16) std::uint8_t vi[64];
     blake2b_into(vi, 64, in_span);
     std::memcpy(out, vi, 32);
     std::size_t pos = 32;
     for (std::uint32_t i = 2; i <= r; ++i) {
-        blake2b_into(vi, 64, std::span<const std::uint8_t>(vi, 64));
+        blake2b_64_into(vi, 64, vi);
         std::memcpy(out + pos, vi, 32);
         pos += 32;
     }
     const std::uint32_t rem = out_len - 32u * r;
-    blake2b_into(out + pos, rem, std::span<const std::uint8_t>(vi, 64));
+    blake2b_64_into(out + pos, rem, vi);
 }
 
 
@@ -1728,11 +1784,15 @@ struct CachedOddMont {
                     win |= exp.limbs[li + 1] << (64 - bi);
                 }
                 win &= 0x1FULL;
-#if defined(__aarch64__) || defined(__ARM_NEON)
+#if defined(__aarch64__)
                 if (n == 8) {
+                    const uint64x2_t vwin = vdupq_n_u64(hide_mask_from_optimizer(win));
+                    const uint64x2_t vone = vdupq_n_u64(1);
+                    uint64x2_t vk = vdupq_n_u64(0);
                     uint64x2_t s0 = vdupq_n_u64(0), s1 = vdupq_n_u64(0), s2 = vdupq_n_u64(0), s3 = vdupq_n_u64(0);
                     for (std::uint64_t k = 0; k < 32; ++k) {
-                        const uint64x2_t mv = vdupq_n_u64(hide_mask_from_optimizer(0ULL - static_cast<std::uint64_t>(k == win)));
+                        const uint64x2_t mv = vceqq_u64(vk, vwin);
+                        vk = vaddq_u64(vk, vone);
                         const std::uint64_t* rp = tbl_buf + k * 8;
                         s0 = vbslq_u64(mv, vld1q_u64(rp + 0), s0);
                         s1 = vbslq_u64(mv, vld1q_u64(rp + 2), s1);
@@ -1744,10 +1804,14 @@ struct CachedOddMont {
                     vst1q_u64(sel + 4, s2);
                     vst1q_u64(sel + 6, s3);
                 } else if (n == 16) {
+                    const uint64x2_t vwin = vdupq_n_u64(hide_mask_from_optimizer(win));
+                    const uint64x2_t vone = vdupq_n_u64(1);
+                    uint64x2_t vk = vdupq_n_u64(0);
                     uint64x2_t s0 = vdupq_n_u64(0), s1 = vdupq_n_u64(0), s2 = vdupq_n_u64(0), s3 = vdupq_n_u64(0);
                     uint64x2_t s4 = vdupq_n_u64(0), s5 = vdupq_n_u64(0), s6 = vdupq_n_u64(0), s7 = vdupq_n_u64(0);
                     for (std::uint64_t k = 0; k < 32; ++k) {
-                        const uint64x2_t mv = vdupq_n_u64(hide_mask_from_optimizer(0ULL - static_cast<std::uint64_t>(k == win)));
+                        const uint64x2_t mv = vceqq_u64(vk, vwin);
+                        vk = vaddq_u64(vk, vone);
                         const std::uint64_t* rp = tbl_buf + k * 16;
                         s0 = vbslq_u64(mv, vld1q_u64(rp + 0),  s0);
                         s1 = vbslq_u64(mv, vld1q_u64(rp + 2),  s1);
@@ -2117,9 +2181,11 @@ std::vector<std::uint8_t> argon2id_hash(
     const std::uint32_t q = m_prime / p;
     const std::uint32_t seg_len = q / 4u;
 
-    // Bounded pre-faulted slab pool (<= 2 slabs, <= 64 MiB each): eliminates ~16,384 minor page faults per
-    // 64 MiB login while ALWAYS scrubbing slabs with sec::secure_zero before returning them to the pool.
-    static constexpr std::size_t kMaxSlabs = 2;
+    // Bounded pre-faulted slab pool (<= 4 slabs, 8 KiB..64 MiB each): eliminates heap alloc + minor
+    // page faults for both small (64 KiB) and production (64 MiB) logins while ALWAYS scrubbing slabs
+    // with sec::secure_zero before returning them to the pool.
+    static constexpr std::size_t kMaxSlabs = 4;
+    static constexpr std::uint32_t kMinPoolBlocks = 8u;
     static constexpr std::uint32_t kMaxPoolBlocks = 65536u; // 64 MiB
     struct PooledSlab {
         std::unique_ptr<Argon2Block[]> ptr;
@@ -2131,23 +2197,28 @@ std::vector<std::uint8_t> argon2id_hash(
         std::size_t count = 0;
 
         PooledSlab acquire(std::uint32_t blocks) {
-            if (blocks >= 1024u && blocks <= kMaxPoolBlocks) {
+            if (blocks >= kMinPoolBlocks && blocks <= kMaxPoolBlocks) {
+                const std::uint32_t max_cap = std::max(blocks * 4u, 256u);
                 std::lock_guard lk(mu);
+                std::size_t best = count;
                 for (std::size_t i = 0; i < count; ++i) {
-                    if (slots[i].cap >= blocks) {
-                        PooledSlab out = std::move(slots[i]);
-                        if (i + 1 < count) slots[i] = std::move(slots[count - 1]);
-                        slots[count - 1] = {};
-                        --count;
-                        return out;
+                    if (slots[i].cap >= blocks && slots[i].cap <= max_cap) {
+                        if (best == count || slots[i].cap < slots[best].cap) best = i;
                     }
+                }
+                if (best < count) {
+                    PooledSlab out = std::move(slots[best]);
+                    if (best + 1 < count) slots[best] = std::move(slots[count - 1]);
+                    slots[count - 1] = {};
+                    --count;
+                    return out;
                 }
             }
             return {std::make_unique_for_overwrite<Argon2Block[]>(blocks), blocks};
         }
 
         void release(PooledSlab&& slab) noexcept {
-            if (!slab.ptr || slab.cap < 1024u || slab.cap > kMaxPoolBlocks) return;
+            if (!slab.ptr || slab.cap < kMinPoolBlocks || slab.cap > kMaxPoolBlocks) return;
             std::lock_guard lk(mu);
             if (count < kMaxSlabs) {
                 slots[count++] = std::move(slab);
@@ -2209,6 +2280,7 @@ std::vector<std::uint8_t> argon2id_hash(
         out_idx = (raw_idx >= q) ? (raw_idx - q) : raw_idx;
     };
 
+    const bool do_prefetch = (m_prime > 128u);
     const Argon2Block zero_blk{};
     auto run_lane_slice = [&](std::uint32_t pass, std::uint32_t slice, std::uint32_t lane,
                               Argon2Block& addr_blk, Argon2Block& in_blk, Argon2Block& tmp_blk,
@@ -2239,8 +2311,8 @@ std::vector<std::uint8_t> argon2id_hash(
                     argon2_g_into(addr_blk, zero_blk, tmp_blk, false, scratch);
                 }
                 pseudo = addr_blk.v[pos_in_addr];
-                // Lookahead DRAM prefetch: overlap next 1 KiB random reference fetch with current G compression!
-                if (index + 1u < seg_len && pos_in_addr < 127u) {
+                // Lookahead DRAM prefetch: overlap next 1 KiB random reference fetch when working set > L1d!
+                if (do_prefetch && index + 1u < seg_len && pos_in_addr < 127u) {
                     std::uint32_t next_rl = 0, next_ri = 0;
                     compute_ref(pass, slice, lane, index + 1u, addr_blk.v[pos_in_addr + 1u], next_rl, next_ri);
                     prefetch_block_read(blk_at(next_rl, next_ri));
@@ -2251,7 +2323,7 @@ std::vector<std::uint8_t> argon2id_hash(
 
             std::uint32_t ref_lane = 0, ref_idx = 0;
             compute_ref(pass, slice, lane, index, pseudo, ref_lane, ref_idx);
-            if (!data_indep) {
+            if (do_prefetch && !data_indep) {
                 prefetch_block_read(blk_at(ref_lane, ref_idx));
                 if (xor_mode && index + 1u < seg_len) {
                     prefetch_block_read(blk_at(lane, cur + 1u));
