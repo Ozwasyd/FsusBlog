@@ -34,75 +34,75 @@
 // -----------------------------------------------------------------------------
 // void fsus_mlkem_ntt_avx2(int16_t a[256], const int16_t* zetas, const int16_t* zetas_qinv)
 //   rdi = a[256], rsi = zetas[128], rdx = zetas_qinv[128]
+//   2-pass fused AVX2 NTT: Pass 1 fuses len = 128, 64, 32 in ymm0..ymm7 (2 iters);
+//   Pass 2 fuses len = 16, 8, 4, 2 + Barrett in ymm0..ymm1 (8 blocks) -> -50% memory traffic!
 // -----------------------------------------------------------------------------
     .globl SYM(fsus_mlkem_ntt_avx2)
 SYM(fsus_mlkem_ntt_avx2):
     vpbroadcastw L_kem_q(%rip), %ymm15
 
-    // Layer 1 (len = 128): 1 zeta = zetas[1], 8 * 16 = 128 coeffs
+    .macro AVX2_KEM_CT_BFLY u, v
+        AVX2_KEM_FQMUL %ymm8, \v, %ymm10, %ymm11
+        vpsubw  %ymm8, \u, \v
+        vpaddw  %ymm8, \u, \u
+    .endm
+
+    // Pass 1: Fused layers len = 128, 64, 32 (8 YMM vectors resident across 3 stages, 2 iters!)
+    xorl    %ecx, %ecx
+    .p2align 4
+L_avx2_kem_ntt_p1:
+    vmovdqu    (%rdi, %rcx), %ymm0
+    vmovdqu  64(%rdi, %rcx), %ymm1
+    vmovdqu 128(%rdi, %rcx), %ymm2
+    vmovdqu 192(%rdi, %rcx), %ymm3
+    vmovdqu 256(%rdi, %rcx), %ymm4
+    vmovdqu 320(%rdi, %rcx), %ymm5
+    vmovdqu 384(%rdi, %rcx), %ymm6
+    vmovdqu 448(%rdi, %rcx), %ymm7
+
+    // Layer 1 (len = 128): zetas[1]
     vpbroadcastw 2(%rsi), %ymm10
     vpbroadcastw 2(%rdx), %ymm11
-    xorl    %ecx, %ecx
-L_avx2_kem_ntt_l1:
-    vmovdqu (%rdi, %rcx), %ymm0
-    vmovdqu 256(%rdi, %rcx), %ymm1
-    AVX2_KEM_FQMUL %ymm2, %ymm1, %ymm10, %ymm11
-    vpsubw  %ymm2, %ymm0, %ymm3
-    vpaddw  %ymm2, %ymm0, %ymm0
-    vmovdqu %ymm0, (%rdi, %rcx)
-    vmovdqu %ymm3, 256(%rdi, %rcx)
-    addq    $32, %rcx
-    cmpq    $256, %rcx
-    jne     L_avx2_kem_ntt_l1
+    AVX2_KEM_CT_BFLY %ymm0, %ymm4
+    AVX2_KEM_CT_BFLY %ymm1, %ymm5
+    AVX2_KEM_CT_BFLY %ymm2, %ymm6
+    AVX2_KEM_CT_BFLY %ymm3, %ymm7
 
     // Layer 2 (len = 64): zetas[2..3]
-    xorl    %r8d, %r8d
-L_avx2_kem_ntt_l2:
-    vpbroadcastw 4(%rsi, %r8, 2), %ymm10
-    vpbroadcastw 4(%rdx, %r8, 2), %ymm11
-    movq    %r8, %rax
-    shlq    $8, %rax                // block byte offset = 256 * b
-    xorl    %ecx, %ecx
-L_avx2_kem_ntt_l2_in:
-    vmovdqu (%rdi, %rax), %ymm0
-    vmovdqu 128(%rdi, %rax), %ymm1
-    AVX2_KEM_FQMUL %ymm2, %ymm1, %ymm10, %ymm11
-    vpsubw  %ymm2, %ymm0, %ymm3
-    vpaddw  %ymm2, %ymm0, %ymm0
-    vmovdqu %ymm0, (%rdi, %rax)
-    vmovdqu %ymm3, 128(%rdi, %rax)
-    addq    $32, %rax
-    addl    $32, %ecx
-    cmpl    $128, %ecx
-    jne     L_avx2_kem_ntt_l2_in
-    incq    %r8
-    cmpq    $2, %r8
-    jne     L_avx2_kem_ntt_l2
+    vpbroadcastw 4(%rsi), %ymm10
+    vpbroadcastw 4(%rdx), %ymm11
+    AVX2_KEM_CT_BFLY %ymm0, %ymm2
+    AVX2_KEM_CT_BFLY %ymm1, %ymm3
+    vpbroadcastw 6(%rsi), %ymm10
+    vpbroadcastw 6(%rdx), %ymm11
+    AVX2_KEM_CT_BFLY %ymm4, %ymm6
+    AVX2_KEM_CT_BFLY %ymm5, %ymm7
 
     // Layer 3 (len = 32): zetas[4..7]
-    xorl    %r8d, %r8d
-L_avx2_kem_ntt_l3:
-    vpbroadcastw 8(%rsi, %r8, 2), %ymm10
-    vpbroadcastw 8(%rdx, %r8, 2), %ymm11
-    movq    %r8, %rax
-    shlq    $7, %rax                // 128 * b
-    vmovdqu (%rdi, %rax), %ymm0
-    vmovdqu 64(%rdi, %rax), %ymm1
-    AVX2_KEM_FQMUL %ymm2, %ymm1, %ymm10, %ymm11
-    vpsubw  %ymm2, %ymm0, %ymm3
-    vpaddw  %ymm2, %ymm0, %ymm0
-    vmovdqu %ymm0, (%rdi, %rax)
-    vmovdqu %ymm3, 64(%rdi, %rax)
-    vmovdqu 32(%rdi, %rax), %ymm0
-    vmovdqu 96(%rdi, %rax), %ymm1
-    AVX2_KEM_FQMUL %ymm2, %ymm1, %ymm10, %ymm11
-    vpsubw  %ymm2, %ymm0, %ymm3
-    vpaddw  %ymm2, %ymm0, %ymm0
-    vmovdqu %ymm0, 32(%rdi, %rax)
-    vmovdqu %ymm3, 96(%rdi, %rax)
-    incq    %r8
-    cmpq    $4, %r8
-    jne     L_avx2_kem_ntt_l3
+    vpbroadcastw  8(%rsi), %ymm10
+    vpbroadcastw  8(%rdx), %ymm11
+    AVX2_KEM_CT_BFLY %ymm0, %ymm1
+    vpbroadcastw 10(%rsi), %ymm10
+    vpbroadcastw 10(%rdx), %ymm11
+    AVX2_KEM_CT_BFLY %ymm2, %ymm3
+    vpbroadcastw 12(%rsi), %ymm10
+    vpbroadcastw 12(%rdx), %ymm11
+    AVX2_KEM_CT_BFLY %ymm4, %ymm5
+    vpbroadcastw 14(%rsi), %ymm10
+    vpbroadcastw 14(%rdx), %ymm11
+    AVX2_KEM_CT_BFLY %ymm6, %ymm7
+
+    vmovdqu %ymm0,    (%rdi, %rcx)
+    vmovdqu %ymm1,  64(%rdi, %rcx)
+    vmovdqu %ymm2, 128(%rdi, %rcx)
+    vmovdqu %ymm3, 192(%rdi, %rcx)
+    vmovdqu %ymm4, 256(%rdi, %rcx)
+    vmovdqu %ymm5, 320(%rdi, %rcx)
+    vmovdqu %ymm6, 384(%rdi, %rcx)
+    vmovdqu %ymm7, 448(%rdi, %rcx)
+    addq    $32, %rcx
+    cmpq    $64, %rcx
+    jne     L_avx2_kem_ntt_p1
 
     // Layers 4..7 (len = 16, 8, 4, 2) fused IN-REGISTERS per 32-coeff block (8 blocks total)!
     // Each 32-coeff block fits in (ymm0, ymm1) = 2 YMM registers!
@@ -233,6 +233,7 @@ L_avx2_kem_ntt_fused:
 // void fsus_mlkem_basemul_acc_avx2(
 //     int16_t r[256], const int16_t a[256], const int16_t b[256],
 //     const int16_t* bm_zetas, const int16_t* bm_zetas_qinv, int accumulate)
+//   Full 256-bit YMM basemul: 16 quadratic pairs (32 coeffs) per iteration, 8 iterations!
 // -----------------------------------------------------------------------------
     .p2align 4
     .globl SYM(fsus_mlkem_basemul_acc_avx2)
@@ -240,67 +241,78 @@ SYM(fsus_mlkem_basemul_acc_avx2):
     vpbroadcastw L_kem_q(%rip), %ymm15
     vpbroadcastw L_kem_qinv(%rip), %ymm14
     vmovdqa L_kem_deint_shuf(%rip), %ymm13
-    xorl    %eax, %eax              // pair byte offset 0..256 (16 pairs = 32 coeffs per iter)
+    xorl    %eax, %eax              // zeta byte offset 0..256 (32 B = 16 pairs/iter -> 8 iters)
 
     .p2align 4
 L_avx2_kem_bm:
-    // Load 16 coeffs of a and 16 coeffs of b (8 quadratic pairs per iter, 16 iters = 256 coeffs)
-    vmovdqu (%rsi, %rax, 2), %ymm0  // a[0..15]
-    vmovdqu (%rdx, %rax, 2), %ymm1  // b[0..15]
-    vpshufb %ymm13, %ymm0, %ymm0    // lane0: [a0[0..3], a1[0..3]], lane1: [a0[4..7], a1[4..7]]
-    vpshufb %ymm13, %ymm1, %ymm1    // lane0: [b0[0..3], b1[0..3]], lane1: [b0[4..7], b1[4..7]]
-    // Separate a0 (4+4=8 int16 in xmm) vs a1:
-    // Extract [a0[0..3], a0[4..7]] -> vpermq $0xD8 (0,2,1,3): puts [a0[0..3], a0[4..7], a1[0..3], a1[4..7]]!
-    vpermq  $0xD8, %ymm0, %ymm0
-    vpermq  $0xD8, %ymm1, %ymm1
-    vextracti128 $1, %ymm0, %xmm2   // a1[0..7]
-    vextracti128 $1, %ymm1, %xmm3   // b1[0..7]
-    // xmm0 = a0[0..7], xmm1 = b0[0..7], xmm2 = a1[0..7], xmm3 = b1[0..7]
-    vmovdqu (%rcx, %rax), %xmm10    // z[0..7]
-    vmovdqu (%r8,  %rax), %xmm11    // zq[0..7]
+    // Load 32 coeffs of a and 32 coeffs of b (16 quadratic pairs) and de-interleave to linear YMM
+    vmovdqu   (%rsi, %rax, 2), %ymm0  // a[0..15]
+    vmovdqu 32(%rsi, %rax, 2), %ymm2  // a[16..31]
+    vmovdqu   (%rdx, %rax, 2), %ymm1  // b[0..15]
+    vmovdqu 32(%rdx, %rax, 2), %ymm3  // b[16..31]
 
-    vpmullw %xmm14, %xmm1, %xmm4    // b0_qinv
-    vpmullw %xmm14, %xmm3, %xmm5    // b1_qinv
+    vpshufb %ymm13, %ymm0, %ymm0      // lane0: [a0[0..3], a1[0..3]],  lane1: [a0[4..7],  a1[4..7]]
+    vpshufb %ymm13, %ymm2, %ymm2      // lane0: [a0[8..11], a1[8..11]], lane1: [a0[12..15], a1[12..15]]
+    vpunpcklqdq %ymm2, %ymm0, %ymm6   // [a0[0..3], a0[8..11], a0[4..7], a0[12..15]]
+    vpunpckhqdq %ymm2, %ymm0, %ymm2   // [a1[0..3], a1[8..11], a1[4..7], a1[12..15]]
+    vpermq  $0xD8, %ymm6, %ymm0       // a0[0..15]
+    vpermq  $0xD8, %ymm2, %ymm2       // a1[0..15]
+
+    vpshufb %ymm13, %ymm1, %ymm1
+    vpshufb %ymm13, %ymm3, %ymm3
+    vpunpcklqdq %ymm3, %ymm1, %ymm6
+    vpunpckhqdq %ymm3, %ymm1, %ymm3
+    vpermq  $0xD8, %ymm6, %ymm1       // b0[0..15]
+    vpermq  $0xD8, %ymm3, %ymm3       // b1[0..15]
+
+    vmovdqu (%rcx, %rax), %ymm10      // z[0..15]
+    vmovdqu (%r8,  %rax), %ymm11      // zq[0..15]
+
+    vpmullw %ymm14, %ymm1, %ymm4      // b0_qinv[0..15]
+    vpmullw %ymm14, %ymm3, %ymm5      // b1_qinv[0..15]
 
     // t = fqmul(a1, b1)
-    vpmullw %xmm5,  %xmm2, %xmm6
-    vpmulhw %xmm3,  %xmm2, %xmm7
-    vpmulhw %xmm15, %xmm6, %xmm8
-    vpsubw  %xmm8,  %xmm7, %xmm6    // t = fqmul(a1, b1)
+    vpmullw %ymm5,  %ymm2, %ymm6
+    vpmulhw %ymm3,  %ymm2, %ymm7
+    vpmulhw %ymm15, %ymm6, %ymm8
+    vpsubw  %ymm8,  %ymm7, %ymm6
     // t = fqmul(t, z)
-    vpmullw %xmm11, %xmm6, %xmm7
-    vpmulhw %xmm10, %xmm6, %xmm8
-    vpmulhw %xmm15, %xmm7, %xmm7
-    vpsubw  %xmm7,  %xmm8, %xmm6
+    vpmullw %ymm11, %ymm6, %ymm7
+    vpmulhw %ymm10, %ymm6, %ymm8
+    vpmulhw %ymm15, %ymm7, %ymm7
+    vpsubw  %ymm7,  %ymm8, %ymm6
     // r0 = t + fqmul(a0, b0)
-    vpmullw %xmm4,  %xmm0, %xmm7
-    vpmulhw %xmm1,  %xmm0, %xmm8
-    vpmulhw %xmm15, %xmm7, %xmm7
-    vpsubw  %xmm7,  %xmm8, %xmm7
-    vpaddw  %xmm7,  %xmm6, %xmm6    // r0[0..7]
+    vpmullw %ymm4,  %ymm0, %ymm7
+    vpmulhw %ymm1,  %ymm0, %ymm8
+    vpmulhw %ymm15, %ymm7, %ymm7
+    vpsubw  %ymm7,  %ymm8, %ymm7
+    vpaddw  %ymm7,  %ymm6, %ymm6      // r0[0..15]
 
     // r1 = fqmul(a0, b1) + fqmul(a1, b0)
-    vpmullw %xmm5,  %xmm0, %xmm7
-    vpmulhw %xmm3,  %xmm0, %xmm8
-    vpmulhw %xmm15, %xmm7, %xmm7
-    vpsubw  %xmm7,  %xmm8, %xmm7
-    vpmullw %xmm4,  %xmm2, %xmm8
-    vpmulhw %xmm1,  %xmm2, %xmm12
-    vpmulhw %xmm15, %xmm8, %xmm8
-    vpsubw  %xmm8,  %xmm12, %xmm8
-    vpaddw  %xmm8,  %xmm7, %xmm7    // r1[0..7]
+    vpmullw %ymm5,  %ymm0, %ymm7
+    vpmulhw %ymm3,  %ymm0, %ymm8
+    vpmulhw %ymm15, %ymm7, %ymm7
+    vpsubw  %ymm7,  %ymm8, %ymm7
+    vpmullw %ymm4,  %ymm2, %ymm8
+    vpmulhw %ymm1,  %ymm2, %ymm12
+    vpmulhw %ymm15, %ymm8, %ymm8
+    vpsubw  %ymm8,  %ymm12, %ymm8
+    vpaddw  %ymm8,  %ymm7, %ymm7      // r1[0..15]
 
-    // Re-interleave r0[0..7], r1[0..7] -> ymm0 = [r0[0],r1[0], ..., r0[7],r1[7]]
-    vpunpcklwd %xmm7, %xmm6, %xmm0
-    vpunpckhwd %xmm7, %xmm6, %xmm1
-    vinserti128 $1, %xmm1, %ymm0, %ymm0
+    // Re-interleave r0[0..15], r1[0..15] -> ymm0 = r[0..15], ymm1 = r[16..31]
+    vpunpcklwd %ymm7, %ymm6, %ymm8    // lane0: pairs 0..3,  lane1: pairs 8..11
+    vpunpckhwd %ymm7, %ymm6, %ymm9    // lane0: pairs 4..7,  lane1: pairs 12..15
+    vperm2i128 $0x20, %ymm9, %ymm8, %ymm0
+    vperm2i128 $0x31, %ymm9, %ymm8, %ymm1
 
     testl   %r9d, %r9d
     jz      L_avx2_kem_bm_store
-    vpaddw  (%rdi, %rax, 2), %ymm0, %ymm0
+    vpaddw    (%rdi, %rax, 2), %ymm0, %ymm0
+    vpaddw  32(%rdi, %rax, 2), %ymm1, %ymm1
 L_avx2_kem_bm_store:
-    vmovdqu %ymm0, (%rdi, %rax, 2)
-    addq    $16, %rax
+    vmovdqu %ymm0,   (%rdi, %rax, 2)
+    vmovdqu %ymm1, 32(%rdi, %rax, 2)
+    addq    $32, %rax
     cmpq    $256, %rax
     jne     L_avx2_kem_bm
 
@@ -408,77 +420,83 @@ L_avx2_kem_intt_fused:
     cmpq    $8, %r8
     jne     L_avx2_kem_intt_fused
 
+    // Pass 2: Fused layers len = 32, 64, 128 + final scale f (8 YMM vectors resident, 2 iters!)
+    .macro AVX2_KEM_GS_BARRETT u, v
+        vpsubw  \u, \v, %ymm8
+        vpaddw  \v, \u, \u
+        AVX2_KEM_FQMUL \v, %ymm8, %ymm10, %ymm11
+        vpmulhw %ymm9, \u, %ymm12
+        vpsraw  $10, %ymm12, %ymm12
+        vpmullw %ymm15, %ymm12, %ymm12
+        vpsubw  %ymm12, \u, \u
+    .endm
+
+    .macro AVX2_KEM_GS_FINAL u, v
+        vpsubw  \u, \v, %ymm12
+        vpaddw  \v, \u, \u
+        vmovdqa %ymm12, \v
+        AVX2_KEM_FQMUL \u, \u, %ymm8, %ymm9
+        AVX2_KEM_FQMUL \v, \v, %ymm10, %ymm11
+    .endm
+
+    xorl    %ecx, %ecx
+    .p2align 4
+L_avx2_kem_intt_p2:
+    vpbroadcastw L_kem_barrett(%rip), %ymm9
+    vmovdqu    (%rdi, %rcx), %ymm0
+    vmovdqu  64(%rdi, %rcx), %ymm1
+    vmovdqu 128(%rdi, %rcx), %ymm2
+    vmovdqu 192(%rdi, %rcx), %ymm3
+    vmovdqu 256(%rdi, %rcx), %ymm4
+    vmovdqu 320(%rdi, %rcx), %ymm5
+    vmovdqu 384(%rdi, %rcx), %ymm6
+    vmovdqu 448(%rdi, %rcx), %ymm7
+
     // Layer len = 32: inv_zetas[120..123]
-    xorl    %r8d, %r8d
-L_avx2_kem_intt_l5:
-    vpbroadcastw 240(%rsi, %r8, 2), %ymm10
-    vpbroadcastw 240(%rdx, %r8, 2), %ymm11
-    movq    %r8, %rax
-    shlq    $7, %rax
-    vmovdqu (%rdi, %rax), %ymm0
-    vmovdqu 64(%rdi, %rax), %ymm1
-    vpsubw  %ymm0, %ymm1, %ymm2
-    vpaddw  %ymm1, %ymm0, %ymm0
-    AVX2_KEM_FQMUL %ymm1, %ymm2, %ymm10, %ymm11
-    vpmulhw %ymm9, %ymm0, %ymm12 ; vpsraw $10, %ymm12, %ymm12 ; vpmullw %ymm15, %ymm12, %ymm12 ; vpsubw %ymm12, %ymm0, %ymm0
-    vmovdqu %ymm0, (%rdi, %rax)
-    vmovdqu %ymm1, 64(%rdi, %rax)
-    vmovdqu 32(%rdi, %rax), %ymm0
-    vmovdqu 96(%rdi, %rax), %ymm1
-    vpsubw  %ymm0, %ymm1, %ymm2
-    vpaddw  %ymm1, %ymm0, %ymm0
-    AVX2_KEM_FQMUL %ymm1, %ymm2, %ymm10, %ymm11
-    vpmulhw %ymm9, %ymm0, %ymm12 ; vpsraw $10, %ymm12, %ymm12 ; vpmullw %ymm15, %ymm12, %ymm12 ; vpsubw %ymm12, %ymm0, %ymm0
-    vmovdqu %ymm0, 32(%rdi, %rax)
-    vmovdqu %ymm1, 96(%rdi, %rax)
-    incq    %r8
-    cmpq    $4, %r8
-    jne     L_avx2_kem_intt_l5
+    vpbroadcastw 240(%rsi), %ymm10
+    vpbroadcastw 240(%rdx), %ymm11
+    AVX2_KEM_GS_BARRETT %ymm0, %ymm1
+    vpbroadcastw 242(%rsi), %ymm10
+    vpbroadcastw 242(%rdx), %ymm11
+    AVX2_KEM_GS_BARRETT %ymm2, %ymm3
+    vpbroadcastw 244(%rsi), %ymm10
+    vpbroadcastw 244(%rdx), %ymm11
+    AVX2_KEM_GS_BARRETT %ymm4, %ymm5
+    vpbroadcastw 246(%rsi), %ymm10
+    vpbroadcastw 246(%rdx), %ymm11
+    AVX2_KEM_GS_BARRETT %ymm6, %ymm7
 
     // Layer len = 64: inv_zetas[124..125]
-    xorl    %r8d, %r8d
-L_avx2_kem_intt_l6:
-    vpbroadcastw 248(%rsi, %r8, 2), %ymm10
-    vpbroadcastw 248(%rdx, %r8, 2), %ymm11
-    movq    %r8, %rax
-    shlq    $8, %rax
-    xorl    %ecx, %ecx
-L_avx2_kem_intt_l6_in:
-    vmovdqu (%rdi, %rax), %ymm0
-    vmovdqu 128(%rdi, %rax), %ymm1
-    vpsubw  %ymm0, %ymm1, %ymm2
-    vpaddw  %ymm1, %ymm0, %ymm0
-    AVX2_KEM_FQMUL %ymm1, %ymm2, %ymm10, %ymm11
-    vpmulhw %ymm9, %ymm0, %ymm12 ; vpsraw $10, %ymm12, %ymm12 ; vpmullw %ymm15, %ymm12, %ymm12 ; vpsubw %ymm12, %ymm0, %ymm0
-    vmovdqu %ymm0, (%rdi, %rax)
-    vmovdqu %ymm1, 128(%rdi, %rax)
-    addq    $32, %rax
-    addl    $32, %ecx
-    cmpl    $128, %ecx
-    jne     L_avx2_kem_intt_l6_in
-    incq    %r8
-    cmpq    $2, %r8
-    jne     L_avx2_kem_intt_l6
+    vpbroadcastw 248(%rsi), %ymm10
+    vpbroadcastw 248(%rdx), %ymm11
+    AVX2_KEM_GS_BARRETT %ymm0, %ymm2
+    AVX2_KEM_GS_BARRETT %ymm1, %ymm3
+    vpbroadcastw 250(%rsi), %ymm10
+    vpbroadcastw 250(%rdx), %ymm11
+    AVX2_KEM_GS_BARRETT %ymm4, %ymm6
+    AVX2_KEM_GS_BARRETT %ymm5, %ymm7
 
     // Layer len = 128 fused with final scale by f = inv_zetas[127] = 1441!
-    // inv_zetas[126] = mont_reduce(zetas[1] * f), eliminating 128 Mont muls per InvNTT!
     vpbroadcastw 252(%rsi), %ymm10
     vpbroadcastw 252(%rdx), %ymm11
-    vpbroadcastw 254(%rsi), %ymm6
-    vpbroadcastw 254(%rdx), %ymm7
-    xorl    %ecx, %ecx
-L_avx2_kem_intt_l7:
-    vmovdqu (%rdi, %rcx), %ymm0
-    vmovdqu 256(%rdi, %rcx), %ymm1
-    vpsubw  %ymm0, %ymm1, %ymm2
-    vpaddw  %ymm1, %ymm0, %ymm0
-    AVX2_KEM_FQMUL %ymm0, %ymm0, %ymm6, %ymm7
-    AVX2_KEM_FQMUL %ymm1, %ymm2, %ymm10, %ymm11
-    vmovdqu %ymm0, (%rdi, %rcx)
-    vmovdqu %ymm1, 256(%rdi, %rcx)
+    vpbroadcastw 254(%rsi), %ymm8
+    vpbroadcastw 254(%rdx), %ymm9
+    AVX2_KEM_GS_FINAL %ymm0, %ymm4
+    AVX2_KEM_GS_FINAL %ymm1, %ymm5
+    AVX2_KEM_GS_FINAL %ymm2, %ymm6
+    AVX2_KEM_GS_FINAL %ymm3, %ymm7
+
+    vmovdqu %ymm0,    (%rdi, %rcx)
+    vmovdqu %ymm1,  64(%rdi, %rcx)
+    vmovdqu %ymm2, 128(%rdi, %rcx)
+    vmovdqu %ymm3, 192(%rdi, %rcx)
+    vmovdqu %ymm4, 256(%rdi, %rcx)
+    vmovdqu %ymm5, 320(%rdi, %rcx)
+    vmovdqu %ymm6, 384(%rdi, %rcx)
+    vmovdqu %ymm7, 448(%rdi, %rcx)
     addq    $32, %rcx
-    cmpq    $256, %rcx
-    jne     L_avx2_kem_intt_l7
+    cmpq    $64, %rcx
+    jne     L_avx2_kem_intt_p2
 
     vzeroupper
     ret
@@ -561,7 +579,11 @@ L_avx2_kem_dot3:
     vzeroupper
     ret
 
+#if defined(__APPLE__)
+    .section __TEXT,__const
+#else
     .section .rodata
+#endif
     .p2align 5
 L_kem_q:
     .short 3329

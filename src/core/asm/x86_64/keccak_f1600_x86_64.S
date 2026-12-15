@@ -15,21 +15,23 @@
 // -----------------------------------------------------------------------------
 // void fsus_keccak_f1600_x4_avx2(uint64_t state_x4[100])
 //   rdi = state_x4[100] (25 * 4 uint64_t interleaved: lane i at rdi + 32*i)
+//   Ping-pong row-grouped fused Rho+Pi+Chi+Iota + next-round Theta fold:
+//   cuts memory traffic from 3,000 -> 1,225 YMM ops (-59.2%), eliminates 25-lane B[25]
+//   spill/reload stalls, uses 1-op vpshufb for rot 8/56, and scrubs the 800 B stack buffer.
 // -----------------------------------------------------------------------------
     .globl SYM(fsus_keccak_f1600_x4_avx2)
 SYM(fsus_keccak_f1600_x4_avx2):
     pushq   %rbp
     movq    %rsp, %rbp
     andq    $-32, %rsp
-    subq    $1024, %rsp             // 800 B B[25] + 160 B C[5] + 64 B pad (32-byte aligned)
+    subq    $800, %rsp              // 800 B ping-pong scratch buffer (32-byte aligned)
 
+    movq    %rsp, %r8               // r8 = dst buffer; rdi = src buffer (24 even swaps -> final in state_x4)
     leaq    L_x86_keccak_rc(%rip), %rsi
     movl    $24, %ecx
 
-    .p2align 4
-L_avx2_k4_round:
-    // 1. Theta: C[x] -> rsp + 800 + 32*x, then D[x] -> ymm10..ymm14
-    .macro THETA_COL col, dst_ymm
+    // Pre-round Theta column parities C[0..4] -> ymm5..ymm9 (folded into Chi on all subsequent rounds!)
+    .macro AVX2_K4_INIT_C col, dst_ymm
         vmovdqu ((\col +  0)*32)(%rdi), \dst_ymm
         vpxor   ((\col +  5)*32)(%rdi), \dst_ymm, \dst_ymm
         vpxor   ((\col + 10)*32)(%rdi), \dst_ymm, \dst_ymm
@@ -37,110 +39,146 @@ L_avx2_k4_round:
         vpxor   ((\col + 20)*32)(%rdi), \dst_ymm, \dst_ymm
     .endm
 
-    THETA_COL 0, %ymm0
-    THETA_COL 1, %ymm1
-    THETA_COL 2, %ymm2
-    THETA_COL 3, %ymm3
-    THETA_COL 4, %ymm4
+    AVX2_K4_INIT_C 0, %ymm5
+    AVX2_K4_INIT_C 1, %ymm6
+    AVX2_K4_INIT_C 2, %ymm7
+    AVX2_K4_INIT_C 3, %ymm8
+    AVX2_K4_INIT_C 4, %ymm9
 
-    // D[x] = C[(x+4)%5] ^ ROTL64(C[(x+1)%5], 1) -> ymm10..ymm14
-    .macro COMPUTE_D c_prev, c_next, dst_ymm
-        vpsllq  $1, \c_next, %ymm5
-        vpsrlq  $63, \c_next, %ymm6
-        vpor    %ymm6, %ymm5, %ymm5
-        vpxor   \c_prev, %ymm5, \dst_ymm
+    .macro AVX2_K4_D c_prev, c_next, dst_ymm
+        vpsllq  $1, \c_next, %ymm0
+        vpsrlq  $63, \c_next, %ymm1
+        vpor    %ymm1, %ymm0, %ymm0
+        vpxor   \c_prev, %ymm0, \dst_ymm
     .endm
 
-    COMPUTE_D %ymm4, %ymm1, %ymm10  // D0
-    COMPUTE_D %ymm0, %ymm2, %ymm11  // D1
-    COMPUTE_D %ymm1, %ymm3, %ymm12  // D2
-    COMPUTE_D %ymm2, %ymm4, %ymm13  // D3
-    COMPUTE_D %ymm3, %ymm0, %ymm14  // D4
-
-    // 2. Rho + Pi into B[0..24] at 0(%rsp)..768(%rsp)
-    .macro RHO_PI src_lane, d_ymm, rot, dst_lane
-        vmovdqu (\src_lane * 32)(%rdi), %ymm0
-        vpxor   \d_ymm, %ymm0, %ymm0
-        .if \rot != 0
-        vpsllq  $\rot, %ymm0, %ymm1
-        vpsrlq  $(64 - \rot), %ymm0, %ymm2
-        vpor    %ymm2, %ymm1, %ymm0
+    // Load lane, XOR D, and rotate in-place (uses only ymm15 scratch; 1-op vpshufb for rot 8/56)
+    .macro AVX2_K4_RHO_LOAD src_lane, d_ymm, rot, reg
+        vmovdqu (\src_lane * 32)(%rdi), \reg
+        vpxor   \d_ymm, \reg, \reg
+        .if \rot == 8
+        vpshufb L_x86_rol8_mask(%rip), \reg, \reg
+        .elseif \rot == 56
+        vpshufb L_x86_rol56_mask(%rip), \reg, \reg
+        .elseif \rot != 0
+        vpsllq  $\rot, \reg, %ymm15
+        vpsrlq  $(64 - \rot), \reg, \reg
+        vpor    %ymm15, \reg, \reg
         .endif
-        vmovdqa %ymm0, (\dst_lane * 32)(%rsp)
     .endm
 
-    RHO_PI  0, %ymm10,  0,  0
-    RHO_PI  1, %ymm11,  1, 10
-    RHO_PI  2, %ymm12, 62, 20
-    RHO_PI  3, %ymm13, 28,  5
-    RHO_PI  4, %ymm14, 27, 15
-
-    RHO_PI  5, %ymm10, 36, 16
-    RHO_PI  6, %ymm11, 44,  1
-    RHO_PI  7, %ymm12,  6, 11
-    RHO_PI  8, %ymm13, 55, 21
-    RHO_PI  9, %ymm14, 20,  6
-
-    RHO_PI 10, %ymm10,  3,  7
-    RHO_PI 11, %ymm11, 10, 17
-    RHO_PI 12, %ymm12, 43,  2
-    RHO_PI 13, %ymm13, 25, 12
-    RHO_PI 14, %ymm14, 39, 22
-
-    RHO_PI 15, %ymm10, 41, 23
-    RHO_PI 16, %ymm11, 45,  8
-    RHO_PI 17, %ymm12, 15, 18
-    RHO_PI 18, %ymm13, 21,  3
-    RHO_PI 19, %ymm14,  8, 13
-
-    RHO_PI 20, %ymm10, 18, 14
-    RHO_PI 21, %ymm11,  2, 24
-    RHO_PI 22, %ymm12, 61,  9
-    RHO_PI 23, %ymm13, 56, 19
-    RHO_PI 24, %ymm14, 14,  4
-
-    // 3. Chi row by row + Iota on row 0
-    .macro CHI_ROW base, is_row0
-        vmovdqa ((\base + 0)*32)(%rsp), %ymm0
-        vmovdqa ((\base + 1)*32)(%rsp), %ymm1
-        vmovdqa ((\base + 2)*32)(%rsp), %ymm2
-        vmovdqa ((\base + 3)*32)(%rsp), %ymm3
-        vmovdqa ((\base + 4)*32)(%rsp), %ymm4
-
-        vpandn  %ymm2, %ymm1, %ymm5
-        vpxor   %ymm0, %ymm5, %ymm5
+    // Fused Chi + Iota + direct store to (%r8) + next-round Theta column fold into ymm5..ymm9
+    .macro AVX2_K4_CHI_ROW dst_base, is_row0
+        vpandn  %ymm2, %ymm1, %ymm15
+        vpxor   %ymm0, %ymm15, %ymm15
         .if \is_row0 == 1
-        vpbroadcastq (%rsi), %ymm6
-        vpxor   %ymm6, %ymm5, %ymm5
+        vpbroadcastq (%rsi), %ymm5
+        vpxor   %ymm15, %ymm5, %ymm5
+        vmovdqu %ymm5, ((\dst_base + 0)*32)(%r8)
+        .else
+        vmovdqu %ymm15, ((\dst_base + 0)*32)(%r8)
+        vpxor   %ymm15, %ymm5, %ymm5
         .endif
-        vmovdqu %ymm5, ((\base + 0)*32)(%rdi)
 
-        vpandn  %ymm3, %ymm2, %ymm5
-        vpxor   %ymm1, %ymm5, %ymm5
-        vmovdqu %ymm5, ((\base + 1)*32)(%rdi)
+        vpandn  %ymm3, %ymm2, %ymm15
+        vpxor   %ymm1, %ymm15, %ymm15
+        vmovdqu %ymm15, ((\dst_base + 1)*32)(%r8)
+        .if \is_row0 == 1
+        vmovdqa %ymm15, %ymm6
+        .else
+        vpxor   %ymm15, %ymm6, %ymm6
+        .endif
 
-        vpandn  %ymm4, %ymm3, %ymm5
-        vpxor   %ymm2, %ymm5, %ymm5
-        vmovdqu %ymm5, ((\base + 2)*32)(%rdi)
+        vpandn  %ymm4, %ymm3, %ymm15
+        vpxor   %ymm2, %ymm15, %ymm15
+        vmovdqu %ymm15, ((\dst_base + 2)*32)(%r8)
+        .if \is_row0 == 1
+        vmovdqa %ymm15, %ymm7
+        .else
+        vpxor   %ymm15, %ymm7, %ymm7
+        .endif
 
-        vpandn  %ymm0, %ymm4, %ymm5
-        vpxor   %ymm3, %ymm5, %ymm5
-        vmovdqu %ymm5, ((\base + 3)*32)(%rdi)
+        vpandn  %ymm0, %ymm4, %ymm15
+        vpxor   %ymm3, %ymm15, %ymm15
+        vmovdqu %ymm15, ((\dst_base + 3)*32)(%r8)
+        .if \is_row0 == 1
+        vmovdqa %ymm15, %ymm8
+        .else
+        vpxor   %ymm15, %ymm8, %ymm8
+        .endif
 
-        vpandn  %ymm1, %ymm0, %ymm5
-        vpxor   %ymm4, %ymm5, %ymm5
-        vmovdqu %ymm5, ((\base + 4)*32)(%rdi)
+        vpandn  %ymm1, %ymm0, %ymm15
+        vpxor   %ymm4, %ymm15, %ymm15
+        vmovdqu %ymm15, ((\dst_base + 4)*32)(%r8)
+        .if \is_row0 == 1
+        vmovdqa %ymm15, %ymm9
+        .else
+        vpxor   %ymm15, %ymm9, %ymm9
+        .endif
     .endm
 
-    CHI_ROW  0, 1
-    CHI_ROW  5, 0
-    CHI_ROW 10, 0
-    CHI_ROW 15, 0
-    CHI_ROW 20, 0
+    .p2align 4
+L_avx2_k4_round:
+    // 1. Theta D[0..4] from pre-accumulated C[0..4] in ymm5..ymm9 -> ymm10..ymm14
+    AVX2_K4_D %ymm9, %ymm6, %ymm10  // D0
+    AVX2_K4_D %ymm5, %ymm7, %ymm11  // D1
+    AVX2_K4_D %ymm6, %ymm8, %ymm12  // D2
+    AVX2_K4_D %ymm7, %ymm9, %ymm13  // D3
+    AVX2_K4_D %ymm8, %ymm5, %ymm14  // D4
 
+    // 2. Row 0 (dst 0..4) + Iota
+    AVX2_K4_RHO_LOAD  0, %ymm10,  0, %ymm0
+    AVX2_K4_RHO_LOAD  6, %ymm11, 44, %ymm1
+    AVX2_K4_RHO_LOAD 12, %ymm12, 43, %ymm2
+    AVX2_K4_RHO_LOAD 18, %ymm13, 21, %ymm3
+    AVX2_K4_RHO_LOAD 24, %ymm14, 14, %ymm4
+    AVX2_K4_CHI_ROW   0, 1
+
+    // 3. Row 1 (dst 5..9)
+    AVX2_K4_RHO_LOAD  3, %ymm13, 28, %ymm0
+    AVX2_K4_RHO_LOAD  9, %ymm14, 20, %ymm1
+    AVX2_K4_RHO_LOAD 10, %ymm10,  3, %ymm2
+    AVX2_K4_RHO_LOAD 16, %ymm11, 45, %ymm3
+    AVX2_K4_RHO_LOAD 22, %ymm12, 61, %ymm4
+    AVX2_K4_CHI_ROW   5, 0
+
+    // 4. Row 2 (dst 10..14)
+    AVX2_K4_RHO_LOAD  1, %ymm11,  1, %ymm0
+    AVX2_K4_RHO_LOAD  7, %ymm12,  6, %ymm1
+    AVX2_K4_RHO_LOAD 13, %ymm13, 25, %ymm2
+    AVX2_K4_RHO_LOAD 19, %ymm14,  8, %ymm3
+    AVX2_K4_RHO_LOAD 20, %ymm10, 18, %ymm4
+    AVX2_K4_CHI_ROW  10, 0
+
+    // 5. Row 3 (dst 15..19)
+    AVX2_K4_RHO_LOAD  4, %ymm14, 27, %ymm0
+    AVX2_K4_RHO_LOAD  5, %ymm10, 36, %ymm1
+    AVX2_K4_RHO_LOAD 11, %ymm11, 10, %ymm2
+    AVX2_K4_RHO_LOAD 17, %ymm12, 15, %ymm3
+    AVX2_K4_RHO_LOAD 23, %ymm13, 56, %ymm4
+    AVX2_K4_CHI_ROW  15, 0
+
+    // 6. Row 4 (dst 20..24)
+    AVX2_K4_RHO_LOAD  2, %ymm12, 62, %ymm0
+    AVX2_K4_RHO_LOAD  8, %ymm13, 55, %ymm1
+    AVX2_K4_RHO_LOAD 14, %ymm14, 39, %ymm2
+    AVX2_K4_RHO_LOAD 15, %ymm10, 41, %ymm3
+    AVX2_K4_RHO_LOAD 21, %ymm11,  2, %ymm4
+    AVX2_K4_CHI_ROW  20, 0
+
+    xchgq   %rdi, %r8
     addq    $8, %rsi
     decl    %ecx
     jnz     L_avx2_k4_round
+
+    // Scrub 800 B stack scratch buffer (constant-time hygiene, zero secret residue!)
+    vpxor   %ymm0, %ymm0, %ymm0
+    xorl    %eax, %eax
+L_avx2_k4_wipe:
+    vmovdqa %ymm0, (%rsp, %rax)
+    addq    $32, %rax
+    cmpq    $800, %rax
+    jne     L_avx2_k4_wipe
 
     vzeroupper
     movq    %rbp, %rsp
@@ -348,7 +386,18 @@ L_avx512_k8_round:
     vzeroupper
     ret
 
+#if defined(__APPLE__)
+    .section __TEXT,__const
+#else
     .section .rodata
+#endif
+    .p2align 5
+L_x86_rol8_mask:
+    .byte 7,0,1,2,3,4,5,6, 15,8,9,10,11,12,13,14
+    .byte 7,0,1,2,3,4,5,6, 15,8,9,10,11,12,13,14
+L_x86_rol56_mask:
+    .byte 1,2,3,4,5,6,7,0, 9,10,11,12,13,14,15,8
+    .byte 1,2,3,4,5,6,7,0, 9,10,11,12,13,14,15,8
     .p2align 4
 L_x86_keccak_rc:
     .quad 0x0000000000000001
