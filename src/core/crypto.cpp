@@ -1691,29 +1691,28 @@ struct AesGcmArm64View {
         if (ghash_mode != GhashInit::None) precompute_ghash(dst, 10, hp_out, ghash_mode == GhashInit::Full8);
     }
 
-    static void init_aes256(std::span<const std::uint8_t, 32> key, std::uint8_t* rk_out,
-                            std::uint8_t* hp_out, GhashInit ghash_mode = GhashInit::Full8) noexcept {
-        // 100% pure-NEON constant-time AES-256 key schedule (13 aese total, ZERO GPR<->SIMD bounces!)
+    static inline void init_aes256_regs(uint8x16_t k0, uint8x16_t k1, uint8x16_t* dst) noexcept {
+        // 100% pure-NEON constant-time AES-256 key schedule (13 aese total, ZERO GPR<->SIMD bounces!).
+        // XORing rcv into neon_prefix_xor(k0) runs off the critical path in parallel with vaeseq_u8 -> vqtbl1q_u8!
         static constexpr std::uint8_t kRotIdx[16] = {9, 6, 3, 12, 9, 6, 3, 12, 9, 6, 3, 12, 9, 6, 3, 12};
         static constexpr std::uint8_t kSubIdx[16] = {12, 9, 6, 3, 12, 9, 6, 3, 12, 9, 6, 3, 12, 9, 6, 3};
         const uint8x16_t z = vdupq_n_u8(0);
         const uint8x16_t rot_idx = vld1q_u8(kRotIdx);
         const uint8x16_t sub_idx = vld1q_u8(kSubIdx);
-        uint8x16_t* dst = reinterpret_cast<uint8x16_t*>(rk_out);
-        uint8x16_t k0 = vld1q_u8(key.data());
-        uint8x16_t k1 = vld1q_u8(key.data() + 16);
         dst[0] = k0;
         dst[1] = k1;
 
         auto step_even = [&](std::uint32_t rc) noexcept {
-            const uint8x16_t sub = vqtbl1q_u8(vaeseq_u8(k1, z), rot_idx);
             const uint8x16_t rcv = vreinterpretq_u8_u32(vdupq_n_u32(rc));
-            k0 = veorq_u8(neon_prefix_xor(k0), veorq_u8(sub, rcv));
+            const uint8x16_t p0 = veorq_u8(neon_prefix_xor(k0), rcv);
+            const uint8x16_t sub = vqtbl1q_u8(vaeseq_u8(k1, z), rot_idx);
+            k0 = veorq_u8(p0, sub);
             return k0;
         };
         auto step_odd = [&]() noexcept {
+            const uint8x16_t p1 = neon_prefix_xor(k1);
             const uint8x16_t sub = vqtbl1q_u8(vaeseq_u8(k0, z), sub_idx);
-            k1 = veorq_u8(neon_prefix_xor(k1), sub);
+            k1 = veorq_u8(p1, sub);
             return k1;
         };
 
@@ -1724,6 +1723,12 @@ struct AesGcmArm64View {
         dst[10] = step_even(0x10u); dst[11] = step_odd();
         dst[12] = step_even(0x20u); dst[13] = step_odd();
         dst[14] = step_even(0x40u);
+    }
+
+    static void init_aes256(std::span<const std::uint8_t, 32> key, std::uint8_t* rk_out,
+                            std::uint8_t* hp_out, GhashInit ghash_mode = GhashInit::Full8) noexcept {
+        uint8x16_t* dst = reinterpret_cast<uint8x16_t*>(rk_out);
+        init_aes256_regs(vld1q_u8(key.data()), vld1q_u8(key.data() + 16), dst);
         if (ghash_mode != GhashInit::None) precompute_ghash(dst, 14, hp_out, ghash_mode == GhashInit::Full8);
     }
 
@@ -1747,13 +1752,18 @@ struct AesGcmArm64View {
                                      vld1q_u8(p + 64), vld1q_u8(p + 80), vld1q_u8(p + 96), vld1q_u8(p + 112));
     }
 
-    inline uint64x2_t ghash_4blocks(uint64x2_t y, const std::uint8_t* p) const noexcept {
+    inline uint64x2_t ghash_4blocks_regs(uint64x2_t y,
+                                         uint8x16_t b0, uint8x16_t b1, uint8x16_t b2, uint8x16_t b3) const noexcept {
         uint64x2_t lo, hi, mid;
-        ghash_acc_first(veorq_u64(y, vreinterpretq_u64_u8(vrbitq_u8(vld1q_u8(p + 0)))),  hp, 3, lo, hi, mid);
-        ghash_acc_add(vreinterpretq_u64_u8(vrbitq_u8(vld1q_u8(p + 16))), hp, 2, lo, hi, mid);
-        ghash_acc_add(vreinterpretq_u64_u8(vrbitq_u8(vld1q_u8(p + 32))), hp, 1, lo, hi, mid);
-        ghash_acc_add(vreinterpretq_u64_u8(vrbitq_u8(vld1q_u8(p + 48))), hp, 0, lo, hi, mid);
+        ghash_acc_first(veorq_u64(y, vreinterpretq_u64_u8(vrbitq_u8(b0))), hp, 3, lo, hi, mid);
+        ghash_acc_add(vreinterpretq_u64_u8(vrbitq_u8(b1)), hp, 2, lo, hi, mid);
+        ghash_acc_add(vreinterpretq_u64_u8(vrbitq_u8(b2)), hp, 1, lo, hi, mid);
+        ghash_acc_add(vreinterpretq_u64_u8(vrbitq_u8(b3)), hp, 0, lo, hi, mid);
         return reduce_256(lo, hi, mid);
+    }
+
+    inline uint64x2_t ghash_4blocks(uint64x2_t y, const std::uint8_t* p) const noexcept {
+        return ghash_4blocks_regs(y, vld1q_u8(p + 0), vld1q_u8(p + 16), vld1q_u8(p + 32), vld1q_u8(p + 48));
     }
 
     inline uint64x2_t ghash_span(uint64x2_t y, std::span<const std::uint8_t> data) const noexcept {
@@ -1797,9 +1807,12 @@ struct AesGcmArm64View {
         // 8-way macro-fused AES-CTR + 8-way aggregated Karatsuba PMULL GHASH!
         // Keep inc1 opaque to prevent LLVM constant-folding 8 separate {1..8} vectors onto the stack,
         // and keep prev0..prev7 / c0..c7 in registers (26/32 NEON regs -> 0 spills, 0 store-to-load stalls!).
+        // Keep live NEON regs <= 27/32 in the stitched 8-way loop (no rk[0..14] register hoarding -> 0 spills!).
         uint32x4_t ctr_v = vreinterpretq_u32_u8(vrev32q_u8(vld1q_u8(j0_bytes)));
         uint32x4_t inc1 = {0u, 0u, 0u, 1u};
-        asm("" : "+w"(inc1));
+        uint32x4_t inc2 = {0u, 0u, 0u, 2u};
+        uint32x4_t inc4 = {0u, 0u, 0u, 4u};
+        asm("" : "+w"(inc1), "+w"(inc2), "+w"(inc4));
         const std::uint8_t* sp = src.data();
         std::uint8_t* dp = dst;
         std::size_t rem = src.size();
@@ -1828,14 +1841,15 @@ struct AesGcmArm64View {
 
         auto next_8_ctrs = [&](uint8x16_t& s0, uint8x16_t& s1, uint8x16_t& s2, uint8x16_t& s3,
                                uint8x16_t& s4, uint8x16_t& s5, uint8x16_t& s6, uint8x16_t& s7) noexcept {
+            // Parallel depth-3 counter generation (vs depth-8 serial chain)
             const uint32x4_t c0 = vaddq_u32(ctr_v, inc1);
-            const uint32x4_t c1 = vaddq_u32(c0, inc1);
-            const uint32x4_t c2 = vaddq_u32(c1, inc1);
-            const uint32x4_t c3 = vaddq_u32(c2, inc1);
-            const uint32x4_t c4 = vaddq_u32(c3, inc1);
-            const uint32x4_t c5 = vaddq_u32(c4, inc1);
-            const uint32x4_t c6 = vaddq_u32(c5, inc1);
-            const uint32x4_t c7 = vaddq_u32(c6, inc1);
+            const uint32x4_t c1 = vaddq_u32(ctr_v, inc2);
+            const uint32x4_t c2 = vaddq_u32(c0, inc2);
+            const uint32x4_t c3 = vaddq_u32(c1, inc2);
+            const uint32x4_t c4 = vaddq_u32(c0, inc4);
+            const uint32x4_t c5 = vaddq_u32(c1, inc4);
+            const uint32x4_t c6 = vaddq_u32(c2, inc4);
+            const uint32x4_t c7 = vaddq_u32(c3, inc4);
             ctr_v = c7;
             s0 = vrev32q_u8(vreinterpretq_u8_u32(c0));
             s1 = vrev32q_u8(vreinterpretq_u8_u32(c1));
@@ -1974,6 +1988,39 @@ struct AesGcmArm64View {
                     vst1q_u8(dp + 96,  p6); vst1q_u8(dp + 112, p7);
                     sp += 128; dp += 128; rem -= 128;
                 }
+                if constexpr (ComputeEj0) {
+                    if (rem == 0) {
+                        // Exact 128B multiple: interleave J0 AES rounds directly with final 8-block GHASH!
+                        uint8x16_t sj = vld1q_u8(j0_bytes);
+                        uint64x2_t lo, hi, mid;
+                        sj = aes_fused_round(sj, rk[0]);
+                        ghash_acc_first(veorq_u64(y, vreinterpretq_u64_u8(vrbitq_u8(p0))), hp, 7, lo, hi, mid);
+                        sj = aes_fused_round(sj, rk[1]);
+                        ghash_acc_add(vreinterpretq_u64_u8(vrbitq_u8(p1)), hp, 6, lo, hi, mid);
+                        sj = aes_fused_round(sj, rk[2]);
+                        ghash_acc_add(vreinterpretq_u64_u8(vrbitq_u8(p2)), hp, 5, lo, hi, mid);
+                        sj = aes_fused_round(sj, rk[3]);
+                        ghash_acc_add(vreinterpretq_u64_u8(vrbitq_u8(p3)), hp, 4, lo, hi, mid);
+                        sj = aes_fused_round(sj, rk[4]);
+                        ghash_acc_add(vreinterpretq_u64_u8(vrbitq_u8(p4)), hp, 3, lo, hi, mid);
+                        sj = aes_fused_round(sj, rk[5]);
+                        ghash_acc_add(vreinterpretq_u64_u8(vrbitq_u8(p5)), hp, 2, lo, hi, mid);
+                        sj = aes_fused_round(sj, rk[6]);
+                        ghash_acc_add(vreinterpretq_u64_u8(vrbitq_u8(p6)), hp, 1, lo, hi, mid);
+                        sj = aes_fused_round(sj, rk[7]);
+                        ghash_acc_add(vreinterpretq_u64_u8(vrbitq_u8(p7)), hp, 0, lo, hi, mid);
+                        sj = aes_fused_round(sj, rk[8]);
+                        y = reduce_256(lo, hi, mid);
+                        if constexpr (Rounds == 14) {
+                            sj = aes_fused_round(sj, rk[9]);
+                            sj = aes_fused_round(sj, rk[10]);
+                            sj = aes_fused_round(sj, rk[11]);
+                            sj = aes_fused_round(sj, rk[12]);
+                        }
+                        *ej0_out = veorq_u8(vaeseq_u8(sj, rk[Rounds - 1]), rk[Rounds]);
+                        return y;
+                    }
+                }
                 y = ghash_8blocks_regs(y, p0, p1, p2, p3, p4, p5, p6, p7);
             }
         } else if constexpr (Mode == GcmMode::OpenHashSrc) {
@@ -2025,9 +2072,9 @@ struct AesGcmArm64View {
 
         if ((Mode == GcmMode::CtrOnly || wide_ghash) && rem >= 64) {
             const uint32x4_t c0 = vaddq_u32(ctr_v, inc1);
-            const uint32x4_t c1 = vaddq_u32(c0, inc1);
-            const uint32x4_t c2 = vaddq_u32(c1, inc1);
-            const uint32x4_t c3 = vaddq_u32(c2, inc1);
+            const uint32x4_t c1 = vaddq_u32(ctr_v, inc2);
+            const uint32x4_t c2 = vaddq_u32(c0, inc2);
+            const uint32x4_t c3 = vaddq_u32(c1, inc2);
             ctr_v = c3;
             uint8x16_t s0 = vrev32q_u8(vreinterpretq_u8_u32(c0));
             uint8x16_t s1 = vrev32q_u8(vreinterpretq_u8_u32(c1));
@@ -2035,7 +2082,7 @@ struct AesGcmArm64View {
             uint8x16_t s3 = vrev32q_u8(vreinterpretq_u8_u32(c3));
             if constexpr (ComputeEj0) {
                 if (rem == 64) {
-                    // Exact 64B tail: overlap J0 encryption into 5-way parallel AES (0 extra latency for J0!).
+                    // Exact 64B tail: overlap J0 encryption into 5-way parallel AES + register-direct GHASH (0 STLF stall!).
                     uint8x16_t s4 = vld1q_u8(j0_bytes);
                     if constexpr (Mode == GcmMode::OpenHashSrc) {
                         uint64x2_t lo, hi, mid;
@@ -2065,12 +2112,16 @@ struct AesGcmArm64View {
                     s2 = veorq_u8(vaeseq_u8(s2, kp), kl);
                     s3 = veorq_u8(vaeseq_u8(s3, kp), kl);
                     *ej0_out = veorq_u8(vaeseq_u8(s4, kp), kl);
-                    vst1q_u8(dp + 0,  veorq_u8(vld1q_u8(sp + 0),  s0));
-                    vst1q_u8(dp + 16, veorq_u8(vld1q_u8(sp + 16), s1));
-                    vst1q_u8(dp + 32, veorq_u8(vld1q_u8(sp + 32), s2));
-                    vst1q_u8(dp + 48, veorq_u8(vld1q_u8(sp + 48), s3));
+                    const uint8x16_t o0 = veorq_u8(vld1q_u8(sp + 0),  s0);
+                    const uint8x16_t o1 = veorq_u8(vld1q_u8(sp + 16), s1);
+                    const uint8x16_t o2 = veorq_u8(vld1q_u8(sp + 32), s2);
+                    const uint8x16_t o3 = veorq_u8(vld1q_u8(sp + 48), s3);
+                    vst1q_u8(dp + 0,  o0);
+                    vst1q_u8(dp + 16, o1);
+                    vst1q_u8(dp + 32, o2);
+                    vst1q_u8(dp + 48, o3);
                     if constexpr (Mode == GcmMode::SealHashDst) {
-                        y = ghash_4blocks(y, dp);
+                        y = ghash_4blocks_regs(y, o0, o1, o2, o3);
                     }
                     return y;
                 }
@@ -2102,12 +2153,16 @@ struct AesGcmArm64View {
             s1 = veorq_u8(vaeseq_u8(s1, kp), kl);
             s2 = veorq_u8(vaeseq_u8(s2, kp), kl);
             s3 = veorq_u8(vaeseq_u8(s3, kp), kl);
-            vst1q_u8(dp + 0,  veorq_u8(vld1q_u8(sp + 0),  s0));
-            vst1q_u8(dp + 16, veorq_u8(vld1q_u8(sp + 16), s1));
-            vst1q_u8(dp + 32, veorq_u8(vld1q_u8(sp + 32), s2));
-            vst1q_u8(dp + 48, veorq_u8(vld1q_u8(sp + 48), s3));
+            const uint8x16_t o0 = veorq_u8(vld1q_u8(sp + 0),  s0);
+            const uint8x16_t o1 = veorq_u8(vld1q_u8(sp + 16), s1);
+            const uint8x16_t o2 = veorq_u8(vld1q_u8(sp + 32), s2);
+            const uint8x16_t o3 = veorq_u8(vld1q_u8(sp + 48), s3);
+            vst1q_u8(dp + 0,  o0);
+            vst1q_u8(dp + 16, o1);
+            vst1q_u8(dp + 32, o2);
+            vst1q_u8(dp + 48, o3);
             if constexpr (Mode == GcmMode::SealHashDst) {
-                y = ghash_4blocks(y, dp);
+                y = ghash_4blocks_regs(y, o0, o1, o2, o3);
             }
             sp += 64; dp += 64; rem -= 64;
         }
@@ -2342,10 +2397,11 @@ struct AesGcmArm64View {
 
     inline std::array<std::uint8_t, 16> finalize_tag_ej0(
         uint64x2_t y, std::size_t aad_len, std::size_t ct_len, uint8x16_t ej0) const noexcept {
-        alignas(16) std::uint8_t len_blk[16];
-        write_u64_be(len_blk, static_cast<std::uint64_t>(aad_len) * 8ULL);
-        write_u64_be(len_blk + 8, static_cast<std::uint64_t>(ct_len) * 8ULL);
-        y = gmul_1(veorq_u64(y, vreinterpretq_u64_u8(vrbitq_u8(vld1q_u8(len_blk)))), hp[0], hp[8]);
+        // Construct big-endian [aad_bits, ct_bits] directly in NEON (0 stack writes, 0 STLF stall!).
+        const uint64x2_t len_v = {static_cast<std::uint64_t>(aad_len) * 8ULL,
+                                  static_cast<std::uint64_t>(ct_len) * 8ULL};
+        const uint8x16_t len_be = vrev64q_u8(vreinterpretq_u8_u64(len_v));
+        y = gmul_1(veorq_u64(y, vreinterpretq_u64_u8(vrbitq_u8(len_be))), hp[0], hp[8]);
         uint8x16_t s = vrbitq_u8(vreinterpretq_u8_u64(y));
         std::array<std::uint8_t, 16> tag{};
         vst1q_u8(tag.data(), veorq_u8(s, ej0));
@@ -3821,6 +3877,71 @@ void AesGcmContext::generate_ctr_be128_blocks(
 #endif
 }
 
+void AesGcmContext::ctr_drbg_generate_rekey_aes256(
+    std::span<std::uint8_t, 16> v_inout, std::span<std::uint8_t> out) noexcept {
+    const std::size_t out_blocks = (out.size() + 15u) >> 4;
+#if defined(__aarch64__) && defined(__ARM_FEATURE_CRYPTO)
+    std::uint64_t hi = read_u64_be(v_inout.data());
+    std::uint64_t lo = read_u64_be(v_inout.data() + 8);
+    uint8x16_t* rk = reinterpret_cast<uint8x16_t*>(rk_.data());
+    auto run_fused = [&]<std::size_t OB>() noexcept {
+        constexpr std::size_t N = OB + 3;
+        uint8x16_t k0 = rk[0],  k1 = rk[1],  k2 = rk[2],  k3 = rk[3],  k4 = rk[4];
+        uint8x16_t k5 = rk[5],  k6 = rk[6],  k7 = rk[7],  k8 = rk[8],  k9 = rk[9];
+        uint8x16_t k10 = rk[10], k11 = rk[11], k12 = rk[12], k13 = rk[13], k14 = rk[14];
+        uint8x16_t s[N];
+        for (std::size_t i = 0; i < N; ++i) {
+            if (++lo == 0ULL) [[unlikely]] ++hi;
+            const uint64x2_t pair = {hi, lo};
+            s[i] = vrev64q_u8(vreinterpretq_u8_u64(pair));
+        }
+        auto rnd = [&](uint8x16_t kr) noexcept {
+            for (std::size_t i = 0; i < N; ++i) s[i] = AesGcmArm64View::aes_fused_round(s[i], kr);
+        };
+        rnd(k0); rnd(k1); rnd(k2); rnd(k3); rnd(k4);
+        rnd(k5); rnd(k6); rnd(k7); rnd(k8); rnd(k9);
+        rnd(k10); rnd(k11); rnd(k12);
+        for (std::size_t i = 0; i < N; ++i) s[i] = veorq_u8(vaeseq_u8(s[i], k13), k14);
+
+        if constexpr (OB > 0) {
+            const std::size_t full = out.size() >> 4;
+            for (std::size_t i = 0; i < full; ++i) {
+                vst1q_u8(out.data() + i * 16, s[i]);
+            }
+            const std::size_t rem = out.size() & 15u;
+            if (rem != 0) [[unlikely]] {
+                alignas(16) std::uint8_t tail[16];
+                vst1q_u8(tail, s[full]);
+                std::memcpy(out.data() + full * 16, tail, rem);
+                sec::secure_zero(tail, sizeof(tail));
+            }
+        }
+        // Feed new 32-byte key directly from NEON registers into AES-256 key schedule (ZERO stack key copy!)
+        vst1q_u8(v_inout.data(), s[OB + 2]);
+        AesGcmArm64View::init_aes256_regs(s[OB], s[OB + 1], rk);
+    };
+    switch (out_blocks) {
+        case 2: run_fused.template operator()<2>(); break;
+        case 1: run_fused.template operator()<1>(); break;
+        case 3: run_fused.template operator()<3>(); break;
+        case 4: run_fused.template operator()<4>(); break;
+        case 5: run_fused.template operator()<5>(); break;
+        default: run_fused.template operator()<0>(); break;
+    }
+#else
+    const std::size_t total_blocks = out_blocks + 3;
+    alignas(16) std::uint8_t burst[8 * 16];
+    generate_ctr_be128_blocks(v_inout, burst, total_blocks);
+    if (!out.empty()) {
+        std::memcpy(out.data(), burst, out.size());
+    }
+    const std::size_t upd_off = out_blocks * 16;
+    std::memcpy(v_inout.data(), burst + upd_off + 32, 16);
+    init_aes256_ecb_only(std::span<const std::uint8_t, 32>(burst + upd_off, 32));
+    sec::secure_zero(burst, total_blocks * 16);
+#endif
+}
+
 void AesGcmContext::xor_ctr_le32(
     std::span<const std::uint8_t, 16> init_ctr,
     const std::uint8_t* src,
@@ -3836,60 +3957,83 @@ void AesGcmContext::xor_ctr_le32(
     const uint8x16_t* rk = reinterpret_cast<const uint8x16_t*>(rk_.data());
     uint32x4_t base_v = vreinterpretq_u32_u8(vld1q_u8(ctr.data()));
     uint32x4_t inc1 = {1u, 0u, 0u, 0u};
-    asm("" : "+w"(inc1));
+    uint32x4_t inc2 = {2u, 0u, 0u, 0u};
+    uint32x4_t inc4 = {4u, 0u, 0u, 0u};
+    uint32x4_t inc8 = {8u, 0u, 0u, 0u};
+    asm("" : "+w"(inc1), "+w"(inc2), "+w"(inc4), "+w"(inc8));
+    auto xor_out = [](uint8x16_t aes_last, uint8x16_t kl, uint8x16_t in_blk) noexcept -> uint8x16_t {
+#if defined(__ARM_FEATURE_SHA3)
+        return veor3q_u8(aes_last, kl, in_blk);
+#else
+        return veorq_u8(veorq_u8(aes_last, kl), in_blk);
+#endif
+    };
     auto run_ctr_le32 = [&]<int Rounds>() noexcept {
-        while (off + 128 <= len) {
-            uint8x16_t s0 = vreinterpretq_u8_u32(base_v);
-            uint32x4_t c1 = vaddq_u32(base_v, inc1); uint8x16_t s1 = vreinterpretq_u8_u32(c1);
-            uint32x4_t c2 = vaddq_u32(c1, inc1);     uint8x16_t s2 = vreinterpretq_u8_u32(c2);
-            uint32x4_t c3 = vaddq_u32(c2, inc1);     uint8x16_t s3 = vreinterpretq_u8_u32(c3);
-            uint32x4_t c4 = vaddq_u32(c3, inc1);     uint8x16_t s4 = vreinterpretq_u8_u32(c4);
-            uint32x4_t c5 = vaddq_u32(c4, inc1);     uint8x16_t s5 = vreinterpretq_u8_u32(c5);
-            uint32x4_t c6 = vaddq_u32(c5, inc1);     uint8x16_t s6 = vreinterpretq_u8_u32(c6);
-            uint32x4_t c7 = vaddq_u32(c6, inc1);     uint8x16_t s7 = vreinterpretq_u8_u32(c7);
-            base_v = vaddq_u32(c7, inc1);
-            c32 += 8;
-            for (int r = 0; r < Rounds - 1; ++r) {
-                const uint8x16_t kr = rk[r];
-                s0 = AesGcmArm64View::aes_fused_round(s0, kr);
-                s1 = AesGcmArm64View::aes_fused_round(s1, kr);
-                s2 = AesGcmArm64View::aes_fused_round(s2, kr);
-                s3 = AesGcmArm64View::aes_fused_round(s3, kr);
-                s4 = AesGcmArm64View::aes_fused_round(s4, kr);
-                s5 = AesGcmArm64View::aes_fused_round(s5, kr);
-                s6 = AesGcmArm64View::aes_fused_round(s6, kr);
-                s7 = AesGcmArm64View::aes_fused_round(s7, kr);
+        // Hoist all round keys once to eliminate dst-aliased reloads (saves 1,920 loads / 16 KiB!).
+        uint8x16_t rk_loc[Rounds + 1];
+        for (int r = 0; r <= Rounds; ++r) rk_loc[r] = rk[r];
+        if (off + 128 <= len) {
+            uint32x4_t c0 = base_v;
+            uint32x4_t c1 = vaddq_u32(base_v, inc1);
+            uint32x4_t c2 = vaddq_u32(base_v, inc2);
+            uint32x4_t c3 = vaddq_u32(c1, inc2);
+            const uint8x16_t k_pen = rk_loc[Rounds - 1], k_last = rk_loc[Rounds];
+            while (off + 128 <= len) {
+                uint8x16_t s0 = vreinterpretq_u8_u32(c0);
+                uint8x16_t s1 = vreinterpretq_u8_u32(c1);
+                uint8x16_t s2 = vreinterpretq_u8_u32(c2);
+                uint8x16_t s3 = vreinterpretq_u8_u32(c3);
+                uint8x16_t s4 = vreinterpretq_u8_u32(vaddq_u32(c0, inc4));
+                uint8x16_t s5 = vreinterpretq_u8_u32(vaddq_u32(c1, inc4));
+                uint8x16_t s6 = vreinterpretq_u8_u32(vaddq_u32(c2, inc4));
+                uint8x16_t s7 = vreinterpretq_u8_u32(vaddq_u32(c3, inc4));
+                c0 = vaddq_u32(c0, inc8);
+                c1 = vaddq_u32(c1, inc8);
+                c2 = vaddq_u32(c2, inc8);
+                c3 = vaddq_u32(c3, inc8);
+                c32 += 8;
+                for (int r = 0; r < Rounds - 1; ++r) {
+                    const uint8x16_t kr = rk_loc[r];
+                    s0 = AesGcmArm64View::aes_fused_round(s0, kr);
+                    s1 = AesGcmArm64View::aes_fused_round(s1, kr);
+                    s2 = AesGcmArm64View::aes_fused_round(s2, kr);
+                    s3 = AesGcmArm64View::aes_fused_round(s3, kr);
+                    s4 = AesGcmArm64View::aes_fused_round(s4, kr);
+                    s5 = AesGcmArm64View::aes_fused_round(s5, kr);
+                    s6 = AesGcmArm64View::aes_fused_round(s6, kr);
+                    s7 = AesGcmArm64View::aes_fused_round(s7, kr);
+                }
+                vst1q_u8(dst + off +   0, xor_out(vaeseq_u8(s0, k_pen), k_last, vld1q_u8(src + off +   0)));
+                vst1q_u8(dst + off +  16, xor_out(vaeseq_u8(s1, k_pen), k_last, vld1q_u8(src + off +  16)));
+                vst1q_u8(dst + off +  32, xor_out(vaeseq_u8(s2, k_pen), k_last, vld1q_u8(src + off +  32)));
+                vst1q_u8(dst + off +  48, xor_out(vaeseq_u8(s3, k_pen), k_last, vld1q_u8(src + off +  48)));
+                vst1q_u8(dst + off +  64, xor_out(vaeseq_u8(s4, k_pen), k_last, vld1q_u8(src + off +  64)));
+                vst1q_u8(dst + off +  80, xor_out(vaeseq_u8(s5, k_pen), k_last, vld1q_u8(src + off +  80)));
+                vst1q_u8(dst + off +  96, xor_out(vaeseq_u8(s6, k_pen), k_last, vld1q_u8(src + off +  96)));
+                vst1q_u8(dst + off + 112, xor_out(vaeseq_u8(s7, k_pen), k_last, vld1q_u8(src + off + 112)));
+                off += 128;
             }
-            const uint8x16_t k_pen = rk[Rounds - 1], k_last = rk[Rounds];
-            vst1q_u8(dst + off +   0, veorq_u8(veorq_u8(vaeseq_u8(s0, k_pen), k_last), vld1q_u8(src + off +   0)));
-            vst1q_u8(dst + off +  16, veorq_u8(veorq_u8(vaeseq_u8(s1, k_pen), k_last), vld1q_u8(src + off +  16)));
-            vst1q_u8(dst + off +  32, veorq_u8(veorq_u8(vaeseq_u8(s2, k_pen), k_last), vld1q_u8(src + off +  32)));
-            vst1q_u8(dst + off +  48, veorq_u8(veorq_u8(vaeseq_u8(s3, k_pen), k_last), vld1q_u8(src + off +  48)));
-            vst1q_u8(dst + off +  64, veorq_u8(veorq_u8(vaeseq_u8(s4, k_pen), k_last), vld1q_u8(src + off +  64)));
-            vst1q_u8(dst + off +  80, veorq_u8(veorq_u8(vaeseq_u8(s5, k_pen), k_last), vld1q_u8(src + off +  80)));
-            vst1q_u8(dst + off +  96, veorq_u8(veorq_u8(vaeseq_u8(s6, k_pen), k_last), vld1q_u8(src + off +  96)));
-            vst1q_u8(dst + off + 112, veorq_u8(veorq_u8(vaeseq_u8(s7, k_pen), k_last), vld1q_u8(src + off + 112)));
-            off += 128;
+            base_v = c0;
         }
         if (off + 64 <= len) {
             uint8x16_t s0 = vreinterpretq_u8_u32(base_v);
             uint32x4_t c1 = vaddq_u32(base_v, inc1); uint8x16_t s1 = vreinterpretq_u8_u32(c1);
-            uint32x4_t c2 = vaddq_u32(c1, inc1);     uint8x16_t s2 = vreinterpretq_u8_u32(c2);
-            uint32x4_t c3 = vaddq_u32(c2, inc1);     uint8x16_t s3 = vreinterpretq_u8_u32(c3);
-            base_v = vaddq_u32(c3, inc1);
+            uint32x4_t c2 = vaddq_u32(base_v, inc2); uint8x16_t s2 = vreinterpretq_u8_u32(c2);
+            uint32x4_t c3 = vaddq_u32(c1, inc2);     uint8x16_t s3 = vreinterpretq_u8_u32(c3);
+            base_v = vaddq_u32(base_v, inc4);
             c32 += 4;
             for (int r = 0; r < Rounds - 1; ++r) {
-                const uint8x16_t kr = rk[r];
+                const uint8x16_t kr = rk_loc[r];
                 s0 = AesGcmArm64View::aes_fused_round(s0, kr);
                 s1 = AesGcmArm64View::aes_fused_round(s1, kr);
                 s2 = AesGcmArm64View::aes_fused_round(s2, kr);
                 s3 = AesGcmArm64View::aes_fused_round(s3, kr);
             }
-            const uint8x16_t k_pen = rk[Rounds - 1], k_last = rk[Rounds];
-            vst1q_u8(dst + off +  0, veorq_u8(veorq_u8(vaeseq_u8(s0, k_pen), k_last), vld1q_u8(src + off +  0)));
-            vst1q_u8(dst + off + 16, veorq_u8(veorq_u8(vaeseq_u8(s1, k_pen), k_last), vld1q_u8(src + off + 16)));
-            vst1q_u8(dst + off + 32, veorq_u8(veorq_u8(vaeseq_u8(s2, k_pen), k_last), vld1q_u8(src + off + 32)));
-            vst1q_u8(dst + off + 48, veorq_u8(veorq_u8(vaeseq_u8(s3, k_pen), k_last), vld1q_u8(src + off + 48)));
+            const uint8x16_t k_pen = rk_loc[Rounds - 1], k_last = rk_loc[Rounds];
+            vst1q_u8(dst + off +  0, xor_out(vaeseq_u8(s0, k_pen), k_last, vld1q_u8(src + off +  0)));
+            vst1q_u8(dst + off + 16, xor_out(vaeseq_u8(s1, k_pen), k_last, vld1q_u8(src + off + 16)));
+            vst1q_u8(dst + off + 32, xor_out(vaeseq_u8(s2, k_pen), k_last, vld1q_u8(src + off + 32)));
+            vst1q_u8(dst + off + 48, xor_out(vaeseq_u8(s3, k_pen), k_last, vld1q_u8(src + off + 48)));
             off += 64;
         }
     };
@@ -4015,12 +4159,15 @@ bool AesGcmContext::xor_ctr_le32_polyval(
     uint8x16_t y = vld1q_u8(s_inout.data());
     uint32x4_t base_v = vreinterpretq_u32_u8(vld1q_u8(init_ctr.data()));
     uint32x4_t inc1 = {1u, 0u, 0u, 0u};
-    asm("" : "+w"(inc1));
+    uint32x4_t inc2 = {2u, 0u, 0u, 0u};
+    uint32x4_t inc4 = {4u, 0u, 0u, 0u};
+    asm("" : "+w"(inc1), "+w"(inc2), "+w"(inc4));
     const std::uint8_t* sp = src;
     std::uint8_t* dp = dst;
     std::size_t rem = len;
 
     auto run_stitched = [&]<int Rounds>() noexcept {
+        // Keep live NEON regs <= 27/32 in the stitched 8-way loop (no rk[0..14] hoarding -> 0 spills!).
         #define SIV_AES8_ARM(R)                                         \
             do {                                                        \
                 const uint8x16_t kr_ = rk[R];                           \
@@ -4036,15 +4183,19 @@ bool AesGcmContext::xor_ctr_le32_polyval(
 
         auto next_8 = [&](uint8x16_t& s0, uint8x16_t& s1, uint8x16_t& s2, uint8x16_t& s3,
                           uint8x16_t& s4, uint8x16_t& s5, uint8x16_t& s6, uint8x16_t& s7) noexcept {
-            s0 = vreinterpretq_u8_u32(base_v);
-            uint32x4_t c1 = vaddq_u32(base_v, inc1); s1 = vreinterpretq_u8_u32(c1);
-            uint32x4_t c2 = vaddq_u32(c1, inc1);     s2 = vreinterpretq_u8_u32(c2);
-            uint32x4_t c3 = vaddq_u32(c2, inc1);     s3 = vreinterpretq_u8_u32(c3);
-            uint32x4_t c4 = vaddq_u32(c3, inc1);     s4 = vreinterpretq_u8_u32(c4);
-            uint32x4_t c5 = vaddq_u32(c4, inc1);     s5 = vreinterpretq_u8_u32(c5);
-            uint32x4_t c6 = vaddq_u32(c5, inc1);     s6 = vreinterpretq_u8_u32(c6);
-            uint32x4_t c7 = vaddq_u32(c6, inc1);     s7 = vreinterpretq_u8_u32(c7);
-            base_v = vaddq_u32(c7, inc1);
+            const uint32x4_t c0 = base_v;
+            const uint32x4_t c1 = vaddq_u32(base_v, inc1);
+            const uint32x4_t c2 = vaddq_u32(base_v, inc2);
+            const uint32x4_t c3 = vaddq_u32(c1, inc2);
+            const uint32x4_t c4 = vaddq_u32(c0, inc4);
+            const uint32x4_t c5 = vaddq_u32(c1, inc4);
+            const uint32x4_t c6 = vaddq_u32(c2, inc4);
+            const uint32x4_t c7 = vaddq_u32(c3, inc4);
+            base_v = vaddq_u32(c4, inc4);
+            s0 = vreinterpretq_u8_u32(c0); s1 = vreinterpretq_u8_u32(c1);
+            s2 = vreinterpretq_u8_u32(c2); s3 = vreinterpretq_u8_u32(c3);
+            s4 = vreinterpretq_u8_u32(c4); s5 = vreinterpretq_u8_u32(c5);
+            s6 = vreinterpretq_u8_u32(c6); s7 = vreinterpretq_u8_u32(c7);
         };
 
         auto finish_tail8 = [&](uint8x16_t& s0, uint8x16_t& s1, uint8x16_t& s2, uint8x16_t& s3,
@@ -4627,10 +4778,37 @@ void AesGcmContext::seal_with_trailer(
     }
     carry[carry_len++] = trailer;
     total_len += 1u;
+#if defined(__aarch64__) && defined(__ARM_FEATURE_CRYPTO)
+    // Fuse final trailer-block AES encryption + J0 encryption into ONE 2-way parallel burst (saves 1 full 14-round AES latency!).
+    write_u32_be(cur_j0 + 12, cur_ctr + 1u);
+    uint8x16_t s_ctr = vld1q_u8(cur_j0);
+    uint8x16_t s_j0 = vld1q_u8(j0);
+    if (rounds_ == 10) gcm.encrypt_2way_vec<10>(s_ctr, s_j0);
+    else gcm.encrypt_2way_vec<14>(s_ctr, s_j0);
+    if (carry_len == 16u) {
+        const uint8x16_t ct = veorq_u8(vld1q_u8(carry), s_ctr);
+        vst1q_u8(dp, ct);
+        y = gcm.gmul_1(veorq_u64(y, vreinterpretq_u64_u8(vrbitq_u8(ct))), gcm.hp[0], gcm.hp[8]);
+    } else {
+        alignas(16) std::uint8_t ek[16];
+        alignas(16) std::uint8_t tail_ct[16]{};
+        vst1q_u8(ek, s_ctr);
+        for (std::size_t i = 0; i < carry_len; ++i) {
+            const std::uint8_t ct_b = static_cast<std::uint8_t>(carry[i] ^ ek[i]);
+            dp[i] = ct_b;
+            tail_ct[i] = ct_b;
+        }
+        y = gcm.gmul_1(veorq_u64(y, vreinterpretq_u64_u8(vrbitq_u8(vld1q_u8(tail_ct)))), gcm.hp[0], gcm.hp[8]);
+        secure_zero(std::span<std::uint8_t>(ek, sizeof(ek)));
+    }
+    secure_zero(std::span<std::uint8_t>(carry, sizeof(carry)));
+    out_tag = gcm.finalize_tag_ej0(y, aad.size(), total_len, s_j0);
+#else
     seal_chunk(std::span<const std::uint8_t>(carry, carry_len));
     secure_zero(std::span<std::uint8_t>(carry, sizeof(carry)));
 
     out_tag = gcm.finalize_tag(y, aad.size(), total_len, j0);
+#endif
 #else
     GcmFallback gcm({rk_, rounds_}, j0);
     std::size_t total = 0;

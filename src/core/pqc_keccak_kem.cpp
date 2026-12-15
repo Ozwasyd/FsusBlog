@@ -24,6 +24,8 @@ extern "C" void fsus_keccak_f1600_arm64(std::uint64_t state[25]) noexcept;
 extern "C" void fsus_keccak_f1600_x2_arm64(std::uint64_t state_x2[50]) noexcept;
 extern "C" void fsus_keccak_absorb_blocks_arm64(
     std::uint64_t state[25], const std::uint8_t* data, std::size_t nblocks, std::size_t rate_words) noexcept;
+extern "C" void fsus_keccak_squeeze_blocks_arm64(
+    std::uint64_t state[25], std::uint8_t* out, std::size_t nblocks, std::size_t rate_words, int permute_first) noexcept;
 extern "C" void fsus_slh_f_x2_arm64(
     const std::uint8_t pk_seed[24], const std::uint8_t adrs0[32], const std::uint8_t adrs1[32],
     const std::uint8_t m0[24], const std::uint8_t m1[24],
@@ -348,6 +350,32 @@ void KeccakSponge::squeeze(std::span<std::uint8_t> out) noexcept {
     if (!finalized_) finalize_absorb();
     auto* sb = reinterpret_cast<const std::uint8_t*>(state_);
     std::size_t off = 0;
+    if (pos_ > 0 && pos_ < rate_ && off < out.size()) {
+        const std::size_t take = std::min(rate_ - pos_, out.size());
+        std::memcpy(out.data(), sb + pos_, take);
+        pos_ += take;
+        off += take;
+    }
+    const std::size_t rem_bytes = out.size() - off;
+    if ((pos_ == 0 || pos_ == rate_) && rem_bytes >= rate_) {
+        const std::size_t nblocks = rem_bytes / rate_;
+#if defined(__aarch64__)
+        const std::size_t rate_words = rate_ / 8;
+#if !defined(__ARM_FEATURE_SHA3)
+        if (arm64_has_sha3() && nblocks >= 2 &&
+            (rate_words == 9 || rate_words == 13 || rate_words == 17 || rate_words == 21))
+#else
+        if (nblocks >= 2 &&
+            (rate_words == 9 || rate_words == 13 || rate_words == 17 || rate_words == 21))
+#endif
+        {
+            fsus_keccak_squeeze_blocks_arm64(
+                state_, out.data() + off, nblocks, rate_words, pos_ == rate_ ? 1 : 0);
+            off += nblocks * rate_;
+            pos_ = rate_;
+        }
+#endif
+    }
     while (off < out.size()) {
         if (pos_ == rate_) {
             keccak_f1600(state_);
@@ -362,6 +390,22 @@ void KeccakSponge::squeeze(std::span<std::uint8_t> out) noexcept {
 
 void KeccakSponge::squeeze_blocks(std::uint8_t* out, std::size_t nblocks) noexcept {
     if (!finalized_) finalize_absorb();
+    if (nblocks == 0) return;
+#if defined(__aarch64__)
+    const std::size_t rate_words = rate_ / 8;
+#if !defined(__ARM_FEATURE_SHA3)
+    if (arm64_has_sha3() && (pos_ == 0 || pos_ == rate_) &&
+        (rate_words == 9 || rate_words == 13 || rate_words == 17 || rate_words == 21))
+#else
+    if ((pos_ == 0 || pos_ == rate_) &&
+        (rate_words == 9 || rate_words == 13 || rate_words == 17 || rate_words == 21))
+#endif
+    {
+        fsus_keccak_squeeze_blocks_arm64(state_, out, nblocks, rate_words, pos_ == rate_ ? 1 : 0);
+        pos_ = rate_;
+        return;
+    }
+#endif
     for (std::size_t b = 0; b < nblocks; ++b) {
         if (pos_ == rate_) {
             keccak_f1600(state_);

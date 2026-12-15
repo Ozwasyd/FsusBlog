@@ -590,6 +590,498 @@ L_dsa_pw_intt_fused:
     b       L_dsa_intt_l78
 
 // -----------------------------------------------------------------------------
+// Shared L7+L8 butterfly core macro (operates on v0..v7 from [x3..x6] using v20, v21, v30)
+// -----------------------------------------------------------------------------
+.macro DSA_INTT_L78_CORE
+    ld1     {v0.4s, v1.4s}, [x3]
+    ld1     {v2.4s, v3.4s}, [x4]
+    ld1     {v4.4s, v5.4s}, [x5]
+    ld1     {v6.4s, v7.4s}, [x6]
+
+    DSA_GS_BFLY2 v0, v2, v1, v3, v20, v21, 0, 0
+    DSA_GS_BFLY2 v4, v6, v5, v7, v20, v21, 1, 1
+
+    sub     v16.4s, v0.4s, v4.4s
+    sub     v18.4s, v1.4s, v5.4s
+    add     v0.4s,  v0.4s, v4.4s
+    add     v1.4s,  v1.4s, v5.4s
+    mul     v24.4s, v0.4s,  v21.s[3]
+    mul     v28.4s, v1.4s,  v21.s[3]
+    mul     v26.4s, v16.4s, v21.s[2]
+    mul     v31.4s, v18.4s, v21.s[2]
+    sqdmulh v25.4s, v0.4s,  v20.s[3]
+    sqdmulh v29.4s, v1.4s,  v20.s[3]
+    sqdmulh v17.4s, v16.4s, v20.s[2]
+    sqdmulh v19.4s, v18.4s, v20.s[2]
+    sqdmulh v24.4s, v24.4s, v30.s[0]
+    sqdmulh v28.4s, v28.4s, v30.s[0]
+    sqdmulh v26.4s, v26.4s, v30.s[0]
+    sqdmulh v31.4s, v31.4s, v30.s[0]
+    shsub   v0.4s,  v25.4s, v24.4s
+    shsub   v1.4s,  v29.4s, v28.4s
+    shsub   v4.4s,  v17.4s, v26.4s
+    shsub   v5.4s,  v19.4s, v31.4s
+
+    sub     v16.4s, v2.4s, v6.4s
+    sub     v18.4s, v3.4s, v7.4s
+    add     v2.4s,  v2.4s, v6.4s
+    add     v3.4s,  v3.4s, v7.4s
+    mul     v24.4s, v2.4s,  v21.s[3]
+    mul     v28.4s, v3.4s,  v21.s[3]
+    mul     v26.4s, v16.4s, v21.s[2]
+    mul     v31.4s, v18.4s, v21.s[2]
+    sqdmulh v25.4s, v2.4s,  v20.s[3]
+    sqdmulh v29.4s, v3.4s,  v20.s[3]
+    sqdmulh v17.4s, v16.4s, v20.s[2]
+    sqdmulh v19.4s, v18.4s, v20.s[2]
+    sqdmulh v24.4s, v24.4s, v30.s[0]
+    sqdmulh v28.4s, v28.4s, v30.s[0]
+    sqdmulh v26.4s, v26.4s, v30.s[0]
+    sqdmulh v31.4s, v31.4s, v30.s[0]
+    shsub   v2.4s,  v25.4s, v24.4s
+    shsub   v3.4s,  v29.4s, v28.4s
+    shsub   v6.4s,  v17.4s, v26.4s
+    shsub   v7.4s,  v19.4s, v31.4s
+.endm
+
+.macro DSA_CHKNORM_ACC8 vbound, vacc0, vacc1
+    abs     v16.4s, v0.4s
+    abs     v17.4s, v1.4s
+    abs     v18.4s, v2.4s
+    abs     v19.4s, v3.4s
+    cmge    v16.4s, v16.4s, \vbound\().4s
+    cmge    v17.4s, v17.4s, \vbound\().4s
+    cmge    v18.4s, v18.4s, \vbound\().4s
+    cmge    v19.4s, v19.4s, \vbound\().4s
+    orr     \vacc0\().16b, \vacc0\().16b, v16.16b
+    orr     \vacc1\().16b, \vacc1\().16b, v17.16b
+    orr     \vacc0\().16b, \vacc0\().16b, v18.16b
+    orr     \vacc1\().16b, \vacc1\().16b, v19.16b
+    abs     v16.4s, v4.4s
+    abs     v17.4s, v5.4s
+    abs     v18.4s, v6.4s
+    abs     v19.4s, v7.4s
+    cmge    v16.4s, v16.4s, \vbound\().4s
+    cmge    v17.4s, v17.4s, \vbound\().4s
+    cmge    v18.4s, v18.4s, \vbound\().4s
+    cmge    v19.4s, v19.4s, \vbound\().4s
+    orr     \vacc0\().16b, \vacc0\().16b, v16.16b
+    orr     \vacc1\().16b, \vacc1\().16b, v17.16b
+    orr     \vacc0\().16b, \vacc0\().16b, v18.16b
+    orr     \vacc1\().16b, \vacc1\().16b, v19.16b
+.endm
+
+// -----------------------------------------------------------------------------
+// int fsus_mldsa_pointwise_c_invntt_chknorm_arm64(
+//     int32_t out[256], const int32_t a[256], const int32_t c[256],
+//     const int32_t c_qinv[256], const int32_t* inv_zetas,
+//     const int32_t* inv_zetas_qinv, int32_t bound)
+//   Fused pointwise + InvNTT + CT chknorm (zero extra pass, zero redundant reduce32!).
+//   Returns non-zero iff any |out[i]| >= bound.
+// -----------------------------------------------------------------------------
+    .p2align 4
+    .globl SYM(fsus_mldsa_pointwise_c_invntt_chknorm_arm64)
+SYM(fsus_mldsa_pointwise_c_invntt_chknorm_arm64):
+    stp     d8,  d9,  [sp, #-64]!
+    stp     d10, d11, [sp, #16]
+    stp     d12, d13, [sp, #32]
+    stp     d14, d15, [sp, #48]
+
+    mov     x8,  x1
+    mov     x9,  x2
+    mov     x10, x3
+    mov     x1,  x4
+    mov     x2,  x5
+    mov     w13, w6                     // bound
+
+    movz    w12, #0xE001
+    movk    w12, #0x007F, lsl #16
+    dup     v30.4s, w12
+
+    mov     x3, x0
+    mov     w11, #0
+    .p2align 4
+L_dsa_pw_chk_fused:
+    DSA_PW4_LOAD v0,  v1,  v2,  v3
+    DSA_PW4_LOAD v4,  v5,  v6,  v7
+    DSA_PW4_LOAD v8,  v9,  v10, v11
+    DSA_PW4_LOAD v12, v13, v14, v15
+    DSA_INTT_BLOCK_BODY
+    mov     x4, x3
+    st1     {v0.4s,  v1.4s,  v2.4s,  v3.4s},  [x4], #64
+    st1     {v4.4s,  v5.4s,  v6.4s,  v7.4s},  [x4], #64
+    st1     {v8.4s,  v9.4s,  v10.4s, v11.4s}, [x4], #64
+    st1     {v12.4s, v13.4s, v14.4s, v15.4s}, [x4]
+    add     x3, x3, #256
+    add     w11, w11, #1
+    cmp     w11, #4
+    b.ne    L_dsa_pw_chk_fused
+
+    ldr     q20, [x1, #1008]
+    ldr     q21, [x2, #1008]
+    dup     v8.4s, w13                  // vbound
+    movi    v9.16b,  #0                 // vacc0
+    movi    v10.16b, #0                 // vacc1
+    mov     x3, x0
+    add     x4, x0, #256
+    add     x5, x0, #512
+    add     x6, x0, #768
+    mov     w7, #8
+    .p2align 4
+L_dsa_pw_chk_l78:
+    DSA_INTT_L78_CORE
+    st1     {v0.4s, v1.4s}, [x3], #32
+    st1     {v2.4s, v3.4s}, [x4], #32
+    st1     {v4.4s, v5.4s}, [x5], #32
+    st1     {v6.4s, v7.4s}, [x6], #32
+    DSA_CHKNORM_ACC8 v8, v9, v10
+    subs    w7, w7, #1
+    b.ne    L_dsa_pw_chk_l78
+
+    orr     v9.16b, v9.16b, v10.16b
+    umaxv   s9, v9.4s
+    fmov    w0, s9
+    ldp     d14, d15, [sp, #48]
+    ldp     d12, d13, [sp, #32]
+    ldp     d10, d11, [sp, #16]
+    ldp     d8,  d9,  [sp], #64
+    ret
+
+// -----------------------------------------------------------------------------
+// int fsus_mldsa_pointwise_c_invntt_add_chknorm_arm64(
+//     int32_t out[256], const int32_t a[256], const int32_t c[256],
+//     const int32_t c_qinv[256], const int32_t add_src[256], int32_t bound,
+//     const int32_t* inv_zetas, const int32_t* inv_zetas_qinv)
+//   Computes out = add_src + InvNTT(a * c) with fused CT chknorm!
+//   Caller guarantees out != add_src (e.g. out = y_hat[j], add_src = y[j]).
+// -----------------------------------------------------------------------------
+    .p2align 4
+    .globl SYM(fsus_mldsa_pointwise_c_invntt_add_chknorm_arm64)
+SYM(fsus_mldsa_pointwise_c_invntt_add_chknorm_arm64):
+    stp     d8,  d9,  [sp, #-64]!
+    stp     d10, d11, [sp, #16]
+    stp     d12, d13, [sp, #32]
+    stp     d14, d15, [sp, #48]
+
+    mov     x8,  x1                     // a
+    mov     x9,  x2                     // c
+    mov     x10, x3                     // c_qinv
+    mov     x15, x4                     // add_src (preserved across DSA_INTT_BLOCK_BODY!)
+    mov     w13, w5                     // bound (preserved across DSA_INTT_BLOCK_BODY!)
+    mov     x1,  x6                     // inv_zetas
+    mov     x2,  x7                     // inv_zetas_qinv
+
+    movz    w14, #0xE001
+    movk    w14, #0x007F, lsl #16
+    dup     v30.4s, w14
+
+    mov     x3, x0
+    mov     w11, #0
+    .p2align 4
+L_dsa_pw_add_fused:
+    DSA_PW4_LOAD v0,  v1,  v2,  v3
+    DSA_PW4_LOAD v4,  v5,  v6,  v7
+    DSA_PW4_LOAD v8,  v9,  v10, v11
+    DSA_PW4_LOAD v12, v13, v14, v15
+    DSA_INTT_BLOCK_BODY
+    mov     x4, x3
+    st1     {v0.4s,  v1.4s,  v2.4s,  v3.4s},  [x4], #64
+    st1     {v4.4s,  v5.4s,  v6.4s,  v7.4s},  [x4], #64
+    st1     {v8.4s,  v9.4s,  v10.4s, v11.4s}, [x4], #64
+    st1     {v12.4s, v13.4s, v14.4s, v15.4s}, [x4]
+    add     x3, x3, #256
+    add     w11, w11, #1
+    cmp     w11, #4
+    b.ne    L_dsa_pw_add_fused
+
+    ldr     q20, [x1, #1008]
+    ldr     q21, [x2, #1008]
+    dup     v8.4s, w13                  // vbound
+    movi    v9.16b,  #0                 // vacc0
+    movi    v10.16b, #0                 // vacc1
+    mov     x3,  x0
+    add     x4,  x0,  #256
+    add     x5,  x0,  #512
+    add     x6,  x0,  #768
+    mov     x14, x15
+    add     x15, x14, #256
+    add     x16, x14, #512
+    add     x17, x14, #768
+    mov     w7,  #8
+    .p2align 4
+L_dsa_pw_add_l78:
+    DSA_INTT_L78_CORE
+    ld1     {v16.4s, v17.4s}, [x14], #32
+    ld1     {v18.4s, v19.4s}, [x15], #32
+    ld1     {v24.4s, v25.4s}, [x16], #32
+    ld1     {v26.4s, v27.4s}, [x17], #32
+    add     v0.4s, v0.4s, v16.4s
+    add     v1.4s, v1.4s, v17.4s
+    add     v2.4s, v2.4s, v18.4s
+    add     v3.4s, v3.4s, v19.4s
+    add     v4.4s, v4.4s, v24.4s
+    add     v5.4s, v5.4s, v25.4s
+    add     v6.4s, v6.4s, v26.4s
+    add     v7.4s, v7.4s, v27.4s
+    st1     {v0.4s, v1.4s}, [x3], #32
+    st1     {v2.4s, v3.4s}, [x4], #32
+    st1     {v4.4s, v5.4s}, [x5], #32
+    st1     {v6.4s, v7.4s}, [x6], #32
+    DSA_CHKNORM_ACC8 v8, v9, v10
+    subs    w7, w7, #1
+    b.ne    L_dsa_pw_add_l78
+
+    orr     v9.16b, v9.16b, v10.16b
+    umaxv   s9, v9.4s
+    fmov    w0, s9
+    ldp     d14, d15, [sp, #48]
+    ldp     d12, d13, [sp, #32]
+    ldp     d10, d11, [sp, #16]
+    ldp     d8,  d9,  [sp], #64
+    ret
+
+// -----------------------------------------------------------------------------
+// int fsus_mldsa_pointwise_c_invntt_sub_chknorm_arm64(
+//     int32_t out_sub_lhs[256], int32_t scratch[256], const int32_t a[256],
+//     const int32_t c[256], const int32_t c_qinv[256], int32_t bound,
+//     const int32_t* inv_zetas, const int32_t* inv_zetas_qinv)
+//   Computes out_sub_lhs = out_sub_lhs - InvNTT(a * c) in-place with fused CT chknorm!
+//   Uses scratch[256] for L1..L6 so out_sub_lhs is untouched until L7+L8 subtracts & stores!
+// -----------------------------------------------------------------------------
+    .p2align 4
+    .globl SYM(fsus_mldsa_pointwise_c_invntt_sub_chknorm_arm64)
+SYM(fsus_mldsa_pointwise_c_invntt_sub_chknorm_arm64):
+    stp     d8,  d9,  [sp, #-64]!
+    stp     d10, d11, [sp, #16]
+    stp     d12, d13, [sp, #32]
+    stp     d14, d15, [sp, #48]
+
+    mov     x15, x0                     // out_sub_lhs (preserved across DSA_INTT_BLOCK_BODY!)
+    mov     x0,  x1                     // scratch
+    mov     x8,  x2                     // a
+    mov     x9,  x3                     // c
+    mov     x10, x4                     // c_qinv
+    mov     w13, w5                     // bound (preserved across DSA_INTT_BLOCK_BODY!)
+    mov     x1,  x6                     // inv_zetas
+    mov     x2,  x7                     // inv_zetas_qinv
+
+    movz    w14, #0xE001
+    movk    w14, #0x007F, lsl #16
+    dup     v30.4s, w14
+
+    mov     x3, x0
+    mov     w11, #0
+    .p2align 4
+L_dsa_pw_sub_fused:
+    DSA_PW4_LOAD v0,  v1,  v2,  v3
+    DSA_PW4_LOAD v4,  v5,  v6,  v7
+    DSA_PW4_LOAD v8,  v9,  v10, v11
+    DSA_PW4_LOAD v12, v13, v14, v15
+    DSA_INTT_BLOCK_BODY
+    mov     x4, x3
+    st1     {v0.4s,  v1.4s,  v2.4s,  v3.4s},  [x4], #64
+    st1     {v4.4s,  v5.4s,  v6.4s,  v7.4s},  [x4], #64
+    st1     {v8.4s,  v9.4s,  v10.4s, v11.4s}, [x4], #64
+    st1     {v12.4s, v13.4s, v14.4s, v15.4s}, [x4]
+    add     x3, x3, #256
+    add     w11, w11, #1
+    cmp     w11, #4
+    b.ne    L_dsa_pw_sub_fused
+
+    ldr     q20, [x1, #1008]
+    ldr     q21, [x2, #1008]
+    dup     v8.4s, w13                  // vbound
+    movi    v9.16b,  #0                 // vacc0
+    movi    v10.16b, #0                 // vacc1
+    mov     x3,  x0                     // scratch quarters
+    add     x4,  x0,  #256
+    add     x5,  x0,  #512
+    add     x6,  x0,  #768
+    mov     x14, x15                    // out_sub_lhs quarters (read + write back!)
+    add     x15, x14, #256
+    add     x16, x14, #512
+    add     x17, x14, #768
+    mov     w7,  #8
+    .p2align 4
+L_dsa_pw_sub_l78:
+    DSA_INTT_L78_CORE
+    add     x3, x3, #32
+    add     x4, x4, #32
+    add     x5, x5, #32
+    add     x6, x6, #32
+    ld1     {v16.4s, v17.4s}, [x14]
+    ld1     {v18.4s, v19.4s}, [x15]
+    ld1     {v24.4s, v25.4s}, [x16]
+    ld1     {v26.4s, v27.4s}, [x17]
+    sub     v0.4s, v16.4s, v0.4s
+    sub     v1.4s, v17.4s, v1.4s
+    sub     v2.4s, v18.4s, v2.4s
+    sub     v3.4s, v19.4s, v3.4s
+    sub     v4.4s, v24.4s, v4.4s
+    sub     v5.4s, v25.4s, v5.4s
+    sub     v6.4s, v26.4s, v6.4s
+    sub     v7.4s, v27.4s, v7.4s
+    st1     {v0.4s, v1.4s}, [x14], #32
+    st1     {v2.4s, v3.4s}, [x15], #32
+    st1     {v4.4s, v5.4s}, [x16], #32
+    st1     {v6.4s, v7.4s}, [x17], #32
+    DSA_CHKNORM_ACC8 v8, v9, v10
+    subs    w7, w7, #1
+    b.ne    L_dsa_pw_sub_l78
+
+    orr     v9.16b, v9.16b, v10.16b
+    umaxv   s9, v9.4s
+    fmov    w0, s9
+    ldp     d14, d15, [sp, #48]
+    ldp     d12, d13, [sp, #32]
+    ldp     d10, d11, [sp, #16]
+    ldp     d8,  d9,  [sp], #64
+    ret
+
+// -----------------------------------------------------------------------------
+// void fsus_mldsa_invntt_decompose_pack_w1_arm64(
+//     int32_t w[256], int32_t w1[256], int32_t w0[256], uint8_t out_w1_128[128],
+//     const int32_t* inv_zetas, const int32_t* inv_zetas_qinv)
+//   Fuses InvNTT L7+L8 directly into freeze + FIPS 204 Decompose + 4-bit w1 packing!
+//   Eliminates 1 KiB store + 1 KiB reload per poly across all 6 w[i] per Sign attempt.
+//   Zero x18 accesses; preserves x19..x20 and d8..d15.
+// -----------------------------------------------------------------------------
+.macro DSA_DECOMPOSE_PAIR va, vb, pw1, pw0, ppack
+    sshr    v16.4s, \va\().4s, #31
+    sshr    v17.4s, \vb\().4s, #31
+    and     v16.16b, v16.16b, v30.16b
+    and     v17.16b, v17.16b, v30.16b
+    add     v16.4s, \va\().4s, v16.4s
+    add     v17.4s, \vb\().4s, v17.4s
+    add     v18.4s, v16.4s, v8.4s
+    add     v19.4s, v17.4s, v8.4s
+    sshr    v18.4s, v18.4s, #7
+    sshr    v19.4s, v19.4s, #7
+    mov     v24.16b, v10.16b
+    mov     v25.16b, v10.16b
+    mla     v24.4s, v18.4s, v9.4s
+    mla     v25.4s, v19.4s, v9.4s
+    sshr    v24.4s, v24.4s, #22
+    sshr    v25.4s, v25.4s, #22
+    and     v24.16b, v24.16b, v11.16b
+    and     v25.16b, v25.16b, v11.16b
+    mls     v16.4s, v24.4s, v12.4s
+    mls     v17.4s, v25.4s, v12.4s
+    sub     v18.4s, v13.4s, v16.4s
+    sub     v19.4s, v13.4s, v17.4s
+    sshr    v18.4s, v18.4s, #31
+    sshr    v19.4s, v19.4s, #31
+    and     v18.16b, v18.16b, v30.16b
+    and     v19.16b, v19.16b, v30.16b
+    sub     v16.4s, v16.4s, v18.4s
+    sub     v17.4s, v17.4s, v19.4s
+    st1     {v24.4s, v25.4s}, [\pw1], #32
+    st1     {v16.4s, v17.4s}, [\pw0], #32
+    uzp1    v26.4s, v24.4s, v25.4s
+    uzp2    v27.4s, v24.4s, v25.4s
+    shl     v27.4s, v27.4s, #4
+    orr     v26.16b, v26.16b, v27.16b
+    tbl     v26.8b, {v26.16b}, v14.8b
+    str     s26, [\ppack], #4
+.endm
+
+    .p2align 4
+    .globl SYM(fsus_mldsa_invntt_decompose_pack_w1_arm64)
+SYM(fsus_mldsa_invntt_decompose_pack_w1_arm64):
+    stp     x19, x20, [sp, #-80]!
+    stp     d8,  d9,  [sp, #16]
+    stp     d10, d11, [sp, #32]
+    stp     d12, d13, [sp, #48]
+    stp     d14, d15, [sp, #64]
+
+    mov     x8,  x1                     // w1 (preserved across DSA_INTT_BLOCK_BODY!)
+    mov     x15, x2                     // w0 (preserved across DSA_INTT_BLOCK_BODY!)
+    mov     x16, x3                     // out_w1_128 (preserved across DSA_INTT_BLOCK_BODY!)
+    mov     x1,  x4                     // inv_zetas
+    mov     x2,  x5                     // inv_zetas_qinv
+
+    movz    w10, #0xE001
+    movk    w10, #0x007F, lsl #16
+    dup     v30.4s, w10
+
+    mov     x3, x0
+    mov     w11, #0
+    .p2align 4
+L_dsa_intt_dec_fused:
+    mov     x4, x3
+    ld1     {v0.4s,  v1.4s,  v2.4s,  v3.4s},  [x4], #64
+    ld1     {v4.4s,  v5.4s,  v6.4s,  v7.4s},  [x4], #64
+    ld1     {v8.4s,  v9.4s,  v10.4s, v11.4s}, [x4], #64
+    ld1     {v12.4s, v13.4s, v14.4s, v15.4s}, [x4]
+    DSA_INTT_BLOCK_BODY
+    mov     x4, x3
+    st1     {v0.4s,  v1.4s,  v2.4s,  v3.4s},  [x4], #64
+    st1     {v4.4s,  v5.4s,  v6.4s,  v7.4s},  [x4], #64
+    st1     {v8.4s,  v9.4s,  v10.4s, v11.4s}, [x4], #64
+    st1     {v12.4s, v13.4s, v14.4s, v15.4s}, [x4]
+    add     x3, x3, #256
+    add     w11, w11, #1
+    cmp     w11, #4
+    b.ne    L_dsa_intt_dec_fused
+
+    // Load L7+L8 zetas + Decompose constants into unused v8..v14
+    ldr     q20, [x1, #1008]
+    ldr     q21, [x2, #1008]
+    mov     w9,  #127
+    dup     v8.4s,  w9
+    mov     w9,  #1025
+    dup     v9.4s,  w9
+    movz    w9,  #0x0020, lsl #16       // 1 << 21
+    dup     v10.4s, w9
+    mov     w9,  #15
+    dup     v11.4s, w9
+    movz    w9,  #0xFE00
+    movk    w9,  #0x0007, lsl #16       // 2 * gamma2 = 523776
+    dup     v12.4s, w9
+    movz    w9,  #0xF000
+    movk    w9,  #0x003F, lsl #16       // (q - 1) / 2 = 4190208
+    dup     v13.4s, w9
+    movz    w9,  #0x0400
+    movk    w9,  #0x0C08, lsl #16       // {0, 4, 8, 12}
+    fmov    s14, w9
+
+    mov     x3,  x0                     // w quarters
+    add     x4,  x0,  #256
+    add     x5,  x0,  #512
+    add     x6,  x0,  #768
+    add     x9,  x8,  #256              // w1 quarters (x8, x9, x10, x11)
+    add     x10, x8,  #512
+    add     x11, x8,  #768
+    mov     x12, x15                    // w0 quarters (x12, x13, x14, x15)
+    add     x13, x12, #256
+    add     x14, x12, #512
+    add     x15, x12, #768
+    add     x17, x16, #32               // out_w1_128 quarters (x16, x17, x19, x20; NEVER x18!)
+    add     x19, x16, #64
+    add     x20, x16, #96
+    mov     w7,  #8
+    .p2align 4
+L_dsa_intt_dec_l78:
+    DSA_INTT_L78_CORE
+    add     x3, x3, #32
+    add     x4, x4, #32
+    add     x5, x5, #32
+    add     x6, x6, #32
+    DSA_DECOMPOSE_PAIR v0, v1, x8,  x12, x16
+    DSA_DECOMPOSE_PAIR v2, v3, x9,  x13, x17
+    DSA_DECOMPOSE_PAIR v4, v5, x10, x14, x19
+    DSA_DECOMPOSE_PAIR v6, v7, x11, x15, x20
+    subs    w7, w7, #1
+    b.ne    L_dsa_intt_dec_l78
+
+    ldp     d14, d15, [sp, #64]
+    ldp     d12, d13, [sp, #48]
+    ldp     d10, d11, [sp, #32]
+    ldp     d8,  d9,  [sp, #16]
+    ldp     x19, x20, [sp], #80
+    ret
+
+// -----------------------------------------------------------------------------
 // void fsus_mldsa_pointwise_acc_arm64(int32_t r[256], const int32_t a[256], const int32_t b[256], int accumulate)
 //   Computes r[i] = (accumulate ? r[i] : 0) + mont_mul(a[i], b[i]), 16 coeffs/iter!
 //   Zero callee-saved spills!

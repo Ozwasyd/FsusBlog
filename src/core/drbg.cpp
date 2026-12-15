@@ -280,21 +280,11 @@ void CtrDrbgAes256::check_fork_and_reseed() {
 }
 
 void CtrDrbgAes256::generate_kat(std::span<std::uint8_t> out, std::span<const std::uint8_t> additional_input) noexcept {
-    // HFT fused fast path: when additional_input is empty and out.size() <= 80 bytes (1..5 output blocks),
-    // fuse output generation + 3-block forward-secrecy update into ONE single pipelined hardware AES burst!
+    // HFT fused register-resident fast path: when additional_input is empty and out.size() <= 80 bytes
+    // (1..5 output blocks), fuse output generation + 3-block forward-secrecy rekey in hardware registers
+    // with ZERO stack key copies and ZERO memset_s overhead!
     if (additional_input.empty() && out.size() <= 80) [[likely]] {
-        const std::size_t out_blocks = (out.size() + 15) / 16;
-        const std::size_t total_blocks = out_blocks + 3; // <= 8 blocks
-        alignas(16) std::uint8_t burst[8 * 16];
-        aes_.generate_ctr_be128_blocks(v_.span(), burst, total_blocks);
-        if (!out.empty()) {
-            std::memcpy(out.data(), burst, out.size());
-        }
-        const std::size_t upd_off = out_blocks * 16;
-        std::memcpy(key_.data(), burst + upd_off, KeyLen);
-        std::memcpy(v_.data(), burst + upd_off + KeyLen, BlockLen);
-        aes_.init_aes256_ecb_only(key_.cspan());
-        sec::secure_zero(burst, total_blocks * 16);
+        aes_.ctr_drbg_generate_rekey_aes256(v_.span(), out);
         ++reseed_counter_;
         return;
     }

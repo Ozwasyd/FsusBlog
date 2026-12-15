@@ -200,64 +200,124 @@ struct PolyvalState {
     void update_padded(std::span<const std::uint8_t> data) noexcept {
         std::size_t off = 0;
 #if defined(__aarch64__) && (defined(__ARM_FEATURE_CRYPTO) || defined(__ARM_FEATURE_AES))
+        auto pv_xor3 = [](uint64x2_t a, uint64x2_t b, uint64x2_t c) noexcept -> uint64x2_t {
+#if defined(__ARM_FEATURE_SHA3)
+            return veor3q_u64(a, b, c);
+#else
+            return veorq_u64(a, veorq_u64(b, c));
+#endif
+        };
         if (data.size() >= 128) {
             ensure_powers8();
             uint8x16_t cur = vld1q_u8(s.data());
             poly64x2_t ph[8];
-            poly64_t hx[8];
             for (int k = 0; k < 8; ++k) {
-                const uint64x2_t hv = vld1q_u64(reinterpret_cast<const std::uint64_t*>(power(8 - k)));
-                ph[k] = vreinterpretq_p64_u64(hv);
-                hx[k] = vgetq_lane_p64(vreinterpretq_p64_u64(veorq_u64(hv, vextq_u64(hv, hv, 1))), 0);
+                ph[k] = vreinterpretq_p64_u64(vld1q_u64(reinterpret_cast<const std::uint64_t*>(power(8 - k))));
+            }
+            // Pack 2 Karatsuba XOR sums per poly64x2_t (zero GPR fmov bounces!).
+            poly64x2_t hxp[4];
+            for (int p = 0; p < 4; ++p) {
+                const uint64x2_t a = vreinterpretq_u64_p64(ph[2 * p]);
+                const uint64x2_t b = vreinterpretq_u64_p64(ph[2 * p + 1]);
+                const uint64x2_t lo_ab = vuzp1q_u64(a, b);
+                const uint64x2_t hi_ab = vuzp2q_u64(a, b);
+                hxp[p] = vreinterpretq_p64_u64(veorq_u64(lo_ab, hi_ab));
+            }
+            auto pv_pair = [](uint64x2_t u0, uint64x2_t u1, poly64x2_t ph0, poly64x2_t ph1, poly64x2_t hx01,
+                              uint64x2_t& lo_o, uint64x2_t& hi_o, uint64x2_t& mid_o) noexcept {
+                const poly64x2_t p0 = vreinterpretq_p64_u64(u0);
+                const poly64x2_t p1 = vreinterpretq_p64_u64(u1);
+                const uint64x2_t x01 = veorq_u64(vuzp1q_u64(u0, u1), vuzp2q_u64(u0, u1));
+                const poly64x2_t px01 = vreinterpretq_p64_u64(x01);
+                lo_o  = veorq_u64(
+                    vreinterpretq_u64_p128(vmull_p64(vgetq_lane_p64(p0, 0), vgetq_lane_p64(ph0, 0))),
+                    vreinterpretq_u64_p128(vmull_p64(vgetq_lane_p64(p1, 0), vgetq_lane_p64(ph1, 0))));
+                hi_o  = veorq_u64(
+                    vreinterpretq_u64_p128(vmull_high_p64(p0, ph0)),
+                    vreinterpretq_u64_p128(vmull_high_p64(p1, ph1)));
+                mid_o = veorq_u64(
+                    vreinterpretq_u64_p128(vmull_p64(vgetq_lane_p64(px01, 0), vgetq_lane_p64(hx01, 0))),
+                    vreinterpretq_u64_p128(vmull_high_p64(px01, hx01)));
+            };
+            // Lazy 16-way POLYVAL for >= 1024 B: halves Montgomery reductions (128 -> 64 per 16 KiB)!
+            if (data.size() >= 1024) {
+                const uint8x16_t h8 = vreinterpretq_u8_p64(ph[0]);
+                alignas(16) poly64x2_t ph_hi[8]; // H^16, H^15, ..., H^9
+                alignas(16) poly64x2_t hxp_hi[4];
+                for (int k = 0; k < 8; ++k) {
+                    ph_hi[k] = vreinterpretq_p64_u8(polyval_mul_neon(vreinterpretq_u8_p64(ph[k]), h8));
+                }
+                for (int p = 0; p < 4; ++p) {
+                    const uint64x2_t a = vreinterpretq_u64_p64(ph_hi[2 * p]);
+                    const uint64x2_t b = vreinterpretq_u64_p64(ph_hi[2 * p + 1]);
+                    hxp_hi[p] = vreinterpretq_p64_u64(veorq_u64(vuzp1q_u64(a, b), vuzp2q_u64(a, b)));
+                }
+                while (off + 256 <= data.size()) {
+                    const std::uint8_t* ptr = data.data() + off;
+                    uint64x2_t lo0, hi0, mid0, lo1, hi1, mid1, tlo, thi, tmid;
+                    // Blocks 14,15 (H^2, H^1) & 12,13 (H^4, H^3)
+                    pv_pair(vreinterpretq_u64_u8(vld1q_u8(ptr + 224)), vreinterpretq_u64_u8(vld1q_u8(ptr + 240)),
+                            ph[6], ph[7], hxp[3], lo0, hi0, mid0);
+                    pv_pair(vreinterpretq_u64_u8(vld1q_u8(ptr + 192)), vreinterpretq_u64_u8(vld1q_u8(ptr + 208)),
+                            ph[4], ph[5], hxp[2], lo1, hi1, mid1);
+                    // Blocks 10,11 (H^6, H^5) & 8,9 (H^8, H^7)
+                    pv_pair(vreinterpretq_u64_u8(vld1q_u8(ptr + 160)), vreinterpretq_u64_u8(vld1q_u8(ptr + 176)),
+                            ph[2], ph[3], hxp[1], tlo, thi, tmid);
+                    lo0 = veorq_u64(lo0, tlo); hi0 = veorq_u64(hi0, thi); mid0 = veorq_u64(mid0, tmid);
+                    pv_pair(vreinterpretq_u64_u8(vld1q_u8(ptr + 128)), vreinterpretq_u64_u8(vld1q_u8(ptr + 144)),
+                            ph[0], ph[1], hxp[0], tlo, thi, tmid);
+                    lo1 = veorq_u64(lo1, tlo); hi1 = veorq_u64(hi1, thi); mid1 = veorq_u64(mid1, tmid);
+                    // Blocks 6,7 (H^10, H^9) & 4,5 (H^12, H^11)
+                    pv_pair(vreinterpretq_u64_u8(vld1q_u8(ptr + 96)), vreinterpretq_u64_u8(vld1q_u8(ptr + 112)),
+                            ph_hi[6], ph_hi[7], hxp_hi[3], tlo, thi, tmid);
+                    lo0 = veorq_u64(lo0, tlo); hi0 = veorq_u64(hi0, thi); mid0 = veorq_u64(mid0, tmid);
+                    pv_pair(vreinterpretq_u64_u8(vld1q_u8(ptr + 64)), vreinterpretq_u64_u8(vld1q_u8(ptr + 80)),
+                            ph_hi[4], ph_hi[5], hxp_hi[2], tlo, thi, tmid);
+                    lo1 = veorq_u64(lo1, tlo); hi1 = veorq_u64(hi1, thi); mid1 = veorq_u64(mid1, tmid);
+                    // Blocks 2,3 (H^14, H^13) & 0,1 ((cur^b0)*H^16, b1*H^15)
+                    pv_pair(vreinterpretq_u64_u8(vld1q_u8(ptr + 32)), vreinterpretq_u64_u8(vld1q_u8(ptr + 48)),
+                            ph_hi[2], ph_hi[3], hxp_hi[1], tlo, thi, tmid);
+                    lo0 = veorq_u64(lo0, tlo); hi0 = veorq_u64(hi0, thi); mid0 = veorq_u64(mid0, tmid);
+                    pv_pair(vreinterpretq_u64_u8(veorq_u8(cur, vld1q_u8(ptr + 0))),
+                            vreinterpretq_u64_u8(vld1q_u8(ptr + 16)),
+                            ph_hi[0], ph_hi[1], hxp_hi[0], tlo, thi, tmid);
+                    lo0  = pv_xor3(lo0,  lo1,  tlo);
+                    hi0  = pv_xor3(hi0,  hi1,  thi);
+                    mid0 = pv_xor3(mid0, mid1, tmid);
+                    cur = polyval_reduce_neon(lo0, mid0, hi0);
+                    off += 256;
+                }
+                sec::secure_zero(ph_hi, sizeof(ph_hi));
+                sec::secure_zero(hxp_hi, sizeof(hxp_hi));
             }
             while (off + 128 <= data.size()) {
-                // Break loop-carried dependency on `cur`: accumulate blocks 7..1 first, fold (cur ^ blk0) * H^8 last!
-                // Accumulate in uint64x2_t via veorq_u64 (100% NEON, ZERO poly128_t GPR fmov bounces!).
-                const uint64x2_t u7 = vreinterpretq_u64_u8(vld1q_u8(data.data() + off + 112));
-                const poly64x2_t p7 = vreinterpretq_p64_u64(u7);
-                const uint64x2_t x7 = veorq_u64(u7, vextq_u64(u7, u7, 1));
-                uint64x2_t lo  = vreinterpretq_u64_p128(vmull_p64(vgetq_lane_p64(p7, 0), vgetq_lane_p64(ph[7], 0)));
-                uint64x2_t hi  = vreinterpretq_u64_p128(vmull_high_p64(p7, ph[7]));
-                uint64x2_t mid = vreinterpretq_u64_p128(vmull_p64(vgetq_lane_p64(vreinterpretq_p64_u64(x7), 0), hx[7]));
-                for (int k = 6; k >= 1; --k) {
-                    const uint64x2_t uk = vreinterpretq_u64_u8(vld1q_u8(data.data() + off + k * 16));
-                    const poly64x2_t pk = vreinterpretq_p64_u64(uk);
-                    const uint64x2_t xk = veorq_u64(uk, vextq_u64(uk, uk, 1));
-                    lo  = veorq_u64(lo,  vreinterpretq_u64_p128(vmull_p64(vgetq_lane_p64(pk, 0), vgetq_lane_p64(ph[k], 0))));
-                    hi  = veorq_u64(hi,  vreinterpretq_u64_p128(vmull_high_p64(pk, ph[k])));
-                    mid = veorq_u64(mid, vreinterpretq_u64_p128(vmull_p64(vgetq_lane_p64(vreinterpretq_p64_u64(xk), 0), hx[k])));
-                }
-                const uint64x2_t u0 = vreinterpretq_u64_u8(veorq_u8(cur, vld1q_u8(data.data() + off + 0)));
-                const poly64x2_t p0 = vreinterpretq_p64_u64(u0);
-                const uint64x2_t x0 = veorq_u64(u0, vextq_u64(u0, u0, 1));
-                lo  = veorq_u64(lo,  vreinterpretq_u64_p128(vmull_p64(vgetq_lane_p64(p0, 0), vgetq_lane_p64(ph[0], 0))));
-                hi  = veorq_u64(hi,  vreinterpretq_u64_p128(vmull_high_p64(p0, ph[0])));
-                mid = veorq_u64(mid, vreinterpretq_u64_p128(vmull_p64(vgetq_lane_p64(vreinterpretq_p64_u64(x0), 0), hx[0])));
-                cur = polyval_reduce_neon(lo, mid, hi);
+                const std::uint8_t* ptr = data.data() + off;
+                uint64x2_t lo0, hi0, mid0, lo1, hi1, mid1, tlo, thi, tmid;
+                pv_pair(vreinterpretq_u64_u8(vld1q_u8(ptr + 96)), vreinterpretq_u64_u8(vld1q_u8(ptr + 112)),
+                        ph[6], ph[7], hxp[3], lo0, hi0, mid0);
+                pv_pair(vreinterpretq_u64_u8(vld1q_u8(ptr + 64)), vreinterpretq_u64_u8(vld1q_u8(ptr + 80)),
+                        ph[4], ph[5], hxp[2], lo1, hi1, mid1);
+                pv_pair(vreinterpretq_u64_u8(vld1q_u8(ptr + 32)), vreinterpretq_u64_u8(vld1q_u8(ptr + 48)),
+                        ph[2], ph[3], hxp[1], tlo, thi, tmid);
+                lo0 = veorq_u64(lo0, tlo); hi0 = veorq_u64(hi0, thi); mid0 = veorq_u64(mid0, tmid);
+                pv_pair(vreinterpretq_u64_u8(veorq_u8(cur, vld1q_u8(ptr + 0))),
+                        vreinterpretq_u64_u8(vld1q_u8(ptr + 16)),
+                        ph[0], ph[1], hxp[0], tlo, thi, tmid);
+                lo0  = pv_xor3(lo0,  lo1,  tlo);
+                hi0  = pv_xor3(hi0,  hi1,  thi);
+                mid0 = pv_xor3(mid0, mid1, tmid);
+                cur = polyval_reduce_neon(lo0, mid0, hi0);
                 off += 128;
             }
             if (off + 64 <= data.size()) {
-                const uint64x2_t u3 = vreinterpretq_u64_u8(vld1q_u8(data.data() + off + 48));
-                const poly64x2_t p3 = vreinterpretq_p64_u64(u3);
-                const uint64x2_t x3 = veorq_u64(u3, vextq_u64(u3, u3, 1));
-                uint64x2_t lo  = vreinterpretq_u64_p128(vmull_p64(vgetq_lane_p64(p3, 0), vgetq_lane_p64(ph[7], 0)));
-                uint64x2_t hi  = vreinterpretq_u64_p128(vmull_high_p64(p3, ph[7]));
-                uint64x2_t mid = vreinterpretq_u64_p128(vmull_p64(vgetq_lane_p64(vreinterpretq_p64_u64(x3), 0), hx[7]));
-                for (int k = 2; k >= 1; --k) {
-                    const uint64x2_t uk = vreinterpretq_u64_u8(vld1q_u8(data.data() + off + k * 16));
-                    const poly64x2_t pk = vreinterpretq_p64_u64(uk);
-                    const uint64x2_t xk = veorq_u64(uk, vextq_u64(uk, uk, 1));
-                    lo  = veorq_u64(lo,  vreinterpretq_u64_p128(vmull_p64(vgetq_lane_p64(pk, 0), vgetq_lane_p64(ph[4 + k], 0))));
-                    hi  = veorq_u64(hi,  vreinterpretq_u64_p128(vmull_high_p64(pk, ph[4 + k])));
-                    mid = veorq_u64(mid, vreinterpretq_u64_p128(vmull_p64(vgetq_lane_p64(vreinterpretq_p64_u64(xk), 0), hx[4 + k])));
-                }
-                const uint64x2_t u0 = vreinterpretq_u64_u8(veorq_u8(cur, vld1q_u8(data.data() + off + 0)));
-                const poly64x2_t p0 = vreinterpretq_p64_u64(u0);
-                const uint64x2_t x0 = veorq_u64(u0, vextq_u64(u0, u0, 1));
-                lo  = veorq_u64(lo,  vreinterpretq_u64_p128(vmull_p64(vgetq_lane_p64(p0, 0), vgetq_lane_p64(ph[4], 0))));
-                hi  = veorq_u64(hi,  vreinterpretq_u64_p128(vmull_high_p64(p0, ph[4])));
-                mid = veorq_u64(mid, vreinterpretq_u64_p128(vmull_p64(vgetq_lane_p64(vreinterpretq_p64_u64(x0), 0), hx[4])));
-                cur = polyval_reduce_neon(lo, mid, hi);
+                const std::uint8_t* ptr = data.data() + off;
+                uint64x2_t lo0, hi0, mid0, lo1, hi1, mid1;
+                pv_pair(vreinterpretq_u64_u8(vld1q_u8(ptr + 32)), vreinterpretq_u64_u8(vld1q_u8(ptr + 48)),
+                        ph[6], ph[7], hxp[3], lo0, hi0, mid0);
+                pv_pair(vreinterpretq_u64_u8(veorq_u8(cur, vld1q_u8(ptr + 0))),
+                        vreinterpretq_u64_u8(vld1q_u8(ptr + 16)),
+                        ph[4], ph[5], hxp[2], lo1, hi1, mid1);
+                cur = polyval_reduce_neon(veorq_u64(lo0, lo1), veorq_u64(mid0, mid1), veorq_u64(hi0, hi1));
                 off += 64;
             }
             vst1q_u8(s.data(), cur);
