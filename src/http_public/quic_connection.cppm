@@ -186,6 +186,24 @@ public:
     // Zero-copy variant: unprotects headers in place on the caller's mutable RX buffer.
     [[nodiscard]] bool on_datagram_inplace(std::span<std::uint8_t> datagram, std::int64_t now_ns);
 
+    // 8-way batched 1-RTT short-header RX ingest: pipelines AES-ECB header protection,
+    // amortizes key-expiry & timer rearming across the whole burst, and skips header re-parsing.
+    [[nodiscard]] bool on_datagrams_1rtt_batch(
+        std::span<const std::span<std::uint8_t>> datagrams,
+        std::int64_t now_ns);
+
+    // Zero-copy contiguous stream RX hook: invoked for in-order STREAM payloads when rx_store
+    // and rx_ranges are empty. Returns bytes absorbed directly (0 = fall back to rx_store).
+    using DirectStreamRxFn = std::size_t(*)(void* ctx, std::uint64_t stream_id, std::span<const std::uint8_t> data);
+    void set_direct_stream_rx(void* ctx, DirectStreamRxFn fn) noexcept {
+        direct_rx_ctx_ = ctx;
+        direct_rx_fn_ = fn;
+    }
+
+    // Immediately grant an established warm BDP receive window up to target_stream_recv_window_
+    // when an application layer (HTTP/3) receives a large DATA frame header on an active stream.
+    void promote_warm_stream_window(std::uint64_t stream_id, std::uint64_t hinted_bytes) noexcept;
+
     // A live connection can ignore an unauthenticated or duplicate datagram.
     [[nodiscard]] bool accepted_datagram() const noexcept { return accepted_datagram_; }
 
@@ -227,6 +245,13 @@ public:
     std::size_t poll_transmit(std::int64_t now_ns, DatagramSinkRef sink, std::size_t max_datagrams = 16);
     // Zero-copy direct-into-caller-slot variant (seals straight into tx_storage with zero intermediate dgram copy).
     std::size_t poll_transmit_direct(
+        std::int64_t now_ns,
+        DirectSlotAcquireRef acquire_slot,
+        DirectSlotCommitRef commit_slot,
+        std::size_t max_datagrams = 16);
+    // 8-way batched TX Header Protection variant for callers whose acquire/commit slots remain
+    // stable and un-submitted in memory until this call returns (e.g. sys::UdpSendBatch).
+    std::size_t poll_transmit_direct_batched(
         std::int64_t now_ns,
         DirectSlotAcquireRef acquire_slot,
         DirectSlotCommitRef commit_slot,
@@ -361,9 +386,70 @@ private:
 
     static constexpr std::size_t RetainedSendBytes = 32 * 1024;
     static constexpr std::size_t MaxSendReserveHint = 256 * 1024;
+    static constexpr std::size_t MaxConnSpareTxBytes = 4 * 1024 * 1024;
+
+    // Uninitialized-growth byte buffer (avoids bzero/memset on QUIC out-of-order stream gaps
+    // and multi-MiB upload staging; every readable prefix is bounded by rx_next_off/sz).
+    struct RawByteBuf {
+        std::unique_ptr<std::uint8_t[]> ptr;
+        std::size_t sz = 0;
+        std::size_t cap = 0;
+
+        RawByteBuf() noexcept = default;
+        RawByteBuf(RawByteBuf&& o) noexcept
+            : ptr(std::move(o.ptr)), sz(o.sz), cap(o.cap) {
+            o.sz = 0;
+            o.cap = 0;
+        }
+        RawByteBuf& operator=(RawByteBuf&& o) noexcept {
+            if (this != &o) {
+                ptr = std::move(o.ptr);
+                sz = o.sz;
+                cap = o.cap;
+                o.sz = 0;
+                o.cap = 0;
+            }
+            return *this;
+        }
+        RawByteBuf(const RawByteBuf&) = delete;
+        RawByteBuf& operator=(const RawByteBuf&) = delete;
+
+        [[nodiscard]] std::uint8_t* data() noexcept { return ptr.get(); }
+        [[nodiscard]] const std::uint8_t* data() const noexcept { return ptr.get(); }
+        [[nodiscard]] std::size_t size() const noexcept { return sz; }
+        [[nodiscard]] std::size_t capacity() const noexcept { return cap; }
+        [[nodiscard]] bool empty() const noexcept { return sz == 0; }
+        void clear() noexcept { sz = 0; }
+        void release() noexcept { ptr.reset(); sz = 0; cap = 0; }
+
+        void reserve(std::size_t need) {
+            if (need <= cap) return;
+            const std::size_t new_cap = std::max(need, cap ? cap * 2 : std::size_t{256});
+            auto next = std::make_unique_for_overwrite<std::uint8_t[]>(new_cap);
+            if (sz > 0) std::memcpy(next.get(), ptr.get(), sz);
+            ptr = std::move(next);
+            cap = new_cap;
+        }
+
+        void grow_uninitialized(std::size_t new_sz) {
+            if (new_sz > cap) reserve(new_sz);
+            sz = new_sz;
+        }
+
+        void shrink_size(std::size_t new_sz) noexcept {
+            sz = new_sz;
+        }
+
+        void append(const std::uint8_t* src, std::size_t n) {
+            if (n == 0) return;
+            if (sz + n > cap) reserve(sz + n);
+            std::memcpy(ptr.get() + sz, src, n);
+            sz += n;
+        }
+    };
 
     struct ByteQueue {
-        std::vector<std::uint8_t> buf;
+        RawByteBuf buf;
         std::size_t head = 0;
 
         [[nodiscard]] std::size_t size() const noexcept { return buf.size() - head; }
@@ -373,8 +459,8 @@ private:
         void compact_if_needed() noexcept {
             if (head >= 8192 && head * 2 >= buf.size()) {
                 const auto rem = size();
-                std::memmove(buf.data(), buf.data() + head, rem);
-                buf.resize(rem);
+                if (rem > 0) std::memmove(buf.data(), buf.data() + head, rem);
+                buf.shrink_size(rem);
                 head = 0;
             }
         }
@@ -382,7 +468,7 @@ private:
         void append(std::span<const std::uint8_t> data) {
             if (data.empty()) return;
             compact_if_needed();
-            buf.insert(buf.end(), data.data(), data.data() + data.size());
+            buf.append(data.data(), data.size());
         }
 
         // Each part has already been bounded against the remaining send
@@ -397,13 +483,12 @@ private:
                 if (buf.empty()) growth = std::min(growth, RetainedSendBytes);
                 buf.reserve(std::max(growth, buf.size() + total + reserve_tail));
             }
-            const auto add = [this](std::span<const std::uint8_t> part) {
-                if (!part.empty()) buf.insert(buf.end(), part.data(), part.data() + part.size());
-            };
-            add(a);
-            add(b);
-            add(c);
-            add(d);
+            std::uint8_t* dst = buf.data() + buf.size();
+            if (!a.empty()) { std::memcpy(dst, a.data(), a.size()); dst += a.size(); }
+            if (!b.empty()) { std::memcpy(dst, b.data(), b.size()); dst += b.size(); }
+            if (!c.empty()) { std::memcpy(dst, c.data(), c.size()); dst += c.size(); }
+            if (!d.empty()) { std::memcpy(dst, d.data(), d.size()); }
+            buf.sz += total;
         }
 
         // ACKs only advance the offset. A finished stream never needs to
@@ -429,18 +514,31 @@ private:
         }
     };
 
+    // Compact 96-byte SentPacket (CRYPTO ranges live off-line in SpaceState::sent_crypto_ranges).
     struct SentPacket {
+        static constexpr std::uint8_t kAckEliciting    = 1u << 0;
+        static constexpr std::uint8_t kHandshakeDone   = 1u << 1;
+        static constexpr std::uint8_t kNewCid          = 1u << 2;
+        static constexpr std::uint8_t kMaxData         = 1u << 3;
+        static constexpr std::uint8_t kMaxStreamsBidi  = 1u << 4;
+        static constexpr std::uint8_t kMaxStreamsUni   = 1u << 5;
+        static constexpr std::uint8_t kHasCrypto       = 1u << 6;
+        static constexpr std::uint8_t kPmtudProbe      = 1u << 7;
+
         std::uint64_t pn = 0;
         std::int64_t sent_ns = 0;
-        std::size_t bytes = 0;
-        bool ack_eliciting = false;
-        bool has_handshake_done = false;
-        bool has_new_cid = false;
-        bool has_max_data = false;
-        bool has_max_streams_bidi = false;
-        bool has_max_streams_uni = false;
-        SmallList<ByteRange, 2> crypto_ranges;
+        std::uint32_t bytes = 0;
+        std::uint8_t flags = 0;
         SmallList<SentStreamChunk, 2> stream_chunks;
+
+        [[nodiscard]] bool ack_eliciting() const noexcept { return (flags & kAckEliciting) != 0; }
+        [[nodiscard]] bool has_handshake_done() const noexcept { return (flags & kHandshakeDone) != 0; }
+        [[nodiscard]] bool has_new_cid() const noexcept { return (flags & kNewCid) != 0; }
+        [[nodiscard]] bool has_max_data() const noexcept { return (flags & kMaxData) != 0; }
+        [[nodiscard]] bool has_max_streams_bidi() const noexcept { return (flags & kMaxStreamsBidi) != 0; }
+        [[nodiscard]] bool has_max_streams_uni() const noexcept { return (flags & kMaxStreamsUni) != 0; }
+        [[nodiscard]] bool has_crypto() const noexcept { return (flags & kHasCrypto) != 0; }
+        [[nodiscard]] bool is_pmtud_probe() const noexcept { return (flags & kPmtudProbe) != 0; }
 
         template <typename Fn>
         void for_each_tx_chunk(Fn&& fn) const {
@@ -469,7 +567,7 @@ private:
         [[nodiscard]] const SentPacket* first_ack_eliciting() noexcept {
             for (std::size_t i = 0; i < span; ++i) {
                 const auto& pkt = at(i);
-                if (pkt.bytes && pkt.ack_eliciting) return &pkt;
+                if (pkt.bytes && pkt.ack_eliciting()) return &pkt;
             }
             return nullptr;
         }
@@ -563,6 +661,7 @@ private:
         std::vector<std::uint8_t> tx_crypto;
         std::size_t tx_crypto_next = 0;
         std::deque<ByteRange> tx_crypto_retransmit;
+        std::vector<std::pair<std::uint64_t, ByteRange>> sent_crypto_ranges;
         std::map<std::uint64_t, std::vector<std::uint8_t>> rx_crypto_reasm;
         std::uint64_t rx_crypto_next = 0;
         std::size_t rx_crypto_buffered = 0;
@@ -636,7 +735,7 @@ private:
         void discard_rx_storage() noexcept {
             if (rx_ranges.capacity() > 128) std::vector<RxRange>{}.swap(rx_ranges);
             rx_ranges.clear();
-            if (rx_store.buf.capacity() > 32 * 1024) std::vector<std::uint8_t>{}.swap(rx_store.buf);
+            if (rx_store.buf.capacity() > 32 * 1024) rx_store.buf.release();
             rx_store.clear();
         }
 
@@ -654,7 +753,7 @@ private:
             rx_max_data_dirty = false;
             stop_sending_queued = false;
             stop_sending_error = 0;
-            if (tx_buf.buf.capacity() > RetainedSendBytes) std::vector<std::uint8_t>{}.swap(tx_buf.buf);
+            if (tx_buf.buf.capacity() > RetainedSendBytes) tx_buf.buf.release();
             tx_buf.clear();
             tx_ack_base_off = 0;
             tx_next_off = 0;
@@ -827,6 +926,12 @@ private:
     std::array<std::uint8_t, NumSpaces> probe_packets_{};
 
     std::size_t max_datagram_size_ = 1200;
+    std::size_t pmtud_target_ = DefaultMaxUdpPayload;
+    std::optional<std::uint64_t> pmtud_probe_pn_;
+    std::uint8_t pmtud_state_ = 0; // 0=idle, 1=probing, 2=confirmed, 3=failed
+    RawByteBuf spare_tx_buf_{};
+    void* direct_rx_ctx_ = nullptr;
+    DirectStreamRxFn direct_rx_fn_ = nullptr;
     std::size_t cwnd_ = 14'720;
     std::size_t ssthresh_ = std::numeric_limits<std::size_t>::max();
     std::size_t bytes_in_flight_ = 0;
@@ -881,14 +986,33 @@ private:
         if (id == local_scid_) return !initial_cid_retired_;
         return spare_cid_issued_ && !spare_cid_retired_ && id == spare_scid_;
     }
+    [[nodiscard]] bool accepts_app_cid_bytes(const std::uint8_t* ptr, std::size_t len, ConnectionId& out_dcid) const noexcept {
+        if (len == local_scid_.len && !initial_cid_retired_ &&
+            (len == 0 || std::memcmp(ptr, local_scid_.bytes.data(), len) == 0)) {
+            out_dcid = local_scid_;
+            return true;
+        }
+        if (spare_cid_issued_ && !spare_cid_retired_ && len == spare_scid_.len &&
+            (len == 0 || std::memcmp(ptr, spare_scid_.bytes.data(), len) == 0)) {
+            out_dcid = spare_scid_;
+            return true;
+        }
+        return false;
+    }
     [[nodiscard]] std::size_t seal_packet(PnSpace space, std::span<std::uint8_t> dst, std::size_t pn_len,
-                                          std::span<const std::uint8_t> payload, SentPacket&& rec);
+                                          std::span<const std::uint8_t> payload, SentPacket&& rec,
+                                          bool defer_hp = false, std::size_t* out_pn_offset = nullptr);
     [[nodiscard]] std::size_t seal_packet_parts(PnSpace space, std::span<std::uint8_t> dst, std::size_t pn_len,
                                                 std::span<const std::uint8_t> part0, std::span<const std::uint8_t> part1,
-                                                SentPacket&& rec);
+                                                SentPacket&& rec,
+                                                bool defer_hp = false, std::size_t* out_pn_offset = nullptr);
     void close_stream_state_if_done(StreamState& st);
     [[nodiscard]] std::size_t build_space_packet(PnSpace space, std::span<std::uint8_t> dst, std::size_t max_bytes,
-                                                 std::int64_t now_ns, std::size_t min_packet_bytes, bool& out_ack_eliciting);
+                                                 std::int64_t now_ns, std::size_t min_packet_bytes, bool& out_ack_eliciting,
+                                                 bool defer_hp = false, std::size_t* out_pn_offset = nullptr,
+                                                 std::size_t* out_pn_len = nullptr);
+    [[nodiscard]] std::size_t build_pmtud_probe(std::span<std::uint8_t> dst, std::int64_t now_ns,
+                                                bool defer_hp, std::size_t* out_pn_offset, std::size_t* out_pn_len);
     [[nodiscard]] std::size_t find_stream_slot(std::uint64_t stream_id) const noexcept;
     [[nodiscard]] StreamState* find_stream(std::uint64_t stream_id) noexcept;
     [[nodiscard]] const StreamState* find_stream(std::uint64_t stream_id) const noexcept;

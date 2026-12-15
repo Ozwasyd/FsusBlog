@@ -39,6 +39,9 @@ public:
     [[nodiscard]] const PeerSettings& peer_settings() const noexcept { return settings_; }
     [[nodiscard]] std::uint32_t minimum_header_table_size() const noexcept { return minimum_header_table_size_; }
     [[nodiscard]] bool has_pending_headers() const noexcept { return pending_id_ != 0; }
+    [[nodiscard]] bool fast_data_ready() const noexcept {
+        return !failed_ && !awaiting_settings_ && pending_id_ == 0;
+    }
 
     void reset() noexcept {
         if (fragments_.capacity() > 64 * 1024) std::vector<std::uint8_t>{}.swap(fragments_);

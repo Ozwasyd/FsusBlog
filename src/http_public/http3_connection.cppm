@@ -138,6 +138,12 @@ public:
                                      quic::QuicConnection::DirectSlotCommitRef commit_slot,
                                      std::size_t max_datagrams = 64,
                                      FileReaderRef read_file = {});
+    // 8-way batched TX Header Protection variant for callers using stable un-submitted TX slots (UdpSendBatch).
+    std::size_t poll_transmit_direct_batched(std::int64_t now_ns,
+                                             quic::QuicConnection::DirectSlotAcquireRef acquire_slot,
+                                             quic::QuicConnection::DirectSlotCommitRef commit_slot,
+                                             std::size_t max_datagrams = 64,
+                                             FileReaderRef read_file = {});
 
     void on_timeout(std::int64_t now_ns, FileReaderRef read_file = {});
     [[nodiscard]] std::int64_t next_deadline_ns() const noexcept;
@@ -288,6 +294,7 @@ private:
     bool emit_413_and_reject(std::uint64_t sid);
     bool respond_on_stream(RequestStream& st, http::Response&& response, ResponseMeta meta);
     bool append_request_data(RequestStream& st, std::span<const std::uint8_t> part);
+    static std::size_t direct_stream_rx_cb(void* ctx, std::uint64_t sid, std::span<const std::uint8_t> data);
     void release_request_stream(std::uint64_t sid);
 };
 
@@ -344,11 +351,31 @@ public:
 
 private:
     struct ClientStream {
+        std::uint64_t id = 0;
+        std::size_t slot_idx = 0;
         ResponseView view;
         std::vector<std::uint8_t> partial_headers;
         std::uint64_t frame_type = 0;
         std::uint64_t frame_remaining = 0;
         std::optional<std::size_t> declared_length;
+
+        void reset_for_reuse() noexcept {
+            id = 0;
+            view.status = 0;
+            view.headers.clear();
+            if (view.headers.capacity() > 32) std::vector<qpack::Header>{}.swap(view.headers);
+            view.body.clear();
+            if (view.body.capacity() > 64 * 1024) std::vector<std::uint8_t>{}.swap(view.body);
+            view.headers_received = false;
+            view.complete = false;
+            view.reset = false;
+            view.reset_error_code = 0;
+            partial_headers.clear();
+            if (partial_headers.capacity() > 4096) std::vector<std::uint8_t>{}.swap(partial_headers);
+            frame_type = 0;
+            frame_remaining = 0;
+            declared_length.reset();
+        }
     };
 
     struct PeerUni {
@@ -365,9 +392,11 @@ private:
     bool peer_settings_received_ = false;
     std::optional<std::uint64_t> peer_goaway_id_;
     std::unordered_map<std::uint64_t, PeerUni> peer_uni_;
-    std::unordered_map<std::uint64_t, ClientStream> streams_;
+    quic::StreamSlots<ClientStream> streams_;
     std::vector<qpack::Header> decoded_headers_;
     std::vector<quic::QuicStreamEvent> events_scratch_;
+    std::vector<std::uint8_t> tx_qpack_scratch_;
+    std::vector<std::uint8_t> tx_wire_scratch_;
 
     void ensure_local_uni_streams();
     [[nodiscard]] bool finish_datagram();

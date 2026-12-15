@@ -106,10 +106,12 @@ public:
     }
     // Framed transports only append to a fresh or cleared binary body.
     void append_data(std::span<const std::uint8_t> part, std::size_t limit) {
-        auto& v = std::get<Bytes>(storage_);
+        auto* vp = std::get_if<Bytes>(&storage_);
+        if (!vp) [[unlikely]] vp = &storage_.emplace<Bytes>();
+        auto& v = *vp;
         const auto need = v.size() + part.size();
-        if (need > v.capacity()) grow_data(v, need, body_reserve_target(need, limit));
-        v.insert(v.end(), part.begin(), part.end());
+        if (need > v.capacity()) [[unlikely]] grow_data(v, need, body_reserve_target(need, limit));
+        v.insert(v.end(), part.data(), part.data() + part.size());
     }
     // Same DoS-safe rule as Http1UploadSlot::try_take: only after >= 256 KiB of real bytes
     // have already arrived and a matching wiped spare exists for the validated declared length.
