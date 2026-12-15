@@ -206,7 +206,7 @@ std::vector<std::uint8_t> encode_article_detail_frame(
     const std::size_t blob_off = rights_off + layouts::ArticleRightsRecordSize;
 
     std::size_t rights_blob_len = 0;
-    if (a.rights.has_value()) {
+    if (a.rights) {
         const auto& r = *a.rights;
         rights_blob_len = r.license_type.size() + r.copyright_holder.size() +
                           r.rights_statement.size() + r.attribution_template.size() + r.copy_policy.size();
@@ -263,7 +263,7 @@ std::vector<std::uint8_t> encode_article_detail_frame(
     }
 
     std::uint8_t* rights_rec = pay + rights_off;
-    if (a.rights.has_value()) {
+    if (a.rights) {
         const auto& r = *a.rights;
         std::int32_t flags = (r.enabled ? 1 : 0) |
                              (r.allow_code_copy ? 2 : 0) |

@@ -61,7 +61,7 @@ struct MessageView {
 
 class MessageReader {
 public:
-    static constexpr std::size_t BufferCapacity = 65'536;
+    static constexpr std::size_t BufferCapacity = 131'072;
     [[nodiscard]] bool take(MessageView& out);
     [[nodiscard]] std::span<std::uint8_t> writable() noexcept;
     void commit(std::size_t bytes);
@@ -530,7 +530,7 @@ private:
     std::vector<std::uint8_t> buf_;
 };
 
-// Zero-copy streaming row view pointing directly into PgConnection's 64 KiB socket RX buffer!
+// Zero-copy streaming row view pointing directly into PgConnection's 128 KiB socket RX buffer!
 // Valid only for the duration of the row callback; eliminates PgRow / PgCell / vector heap churn on bulk scans.
 class PgRowView {
 public:
@@ -542,15 +542,71 @@ public:
         bool is_binary = false;
     };
 
+    struct CompactCell {
+        const std::uint8_t* ptr = nullptr;
+        std::int32_t len = -1; // < 0 means SQL NULL
+    };
+
+    struct ColMeta {
+        std::uint32_t type_oid = 0;
+        bool is_binary = false;
+        bool want_binary = false;
+    };
+
     PgRowView(const CellSlice* cells, std::size_t count) noexcept : cells_(cells), count_(count) {}
+    PgRowView(const CompactCell* fast_cells, const ColMeta* cols, std::size_t col_count, std::size_t count) noexcept
+        : fast_cells_(fast_cells), cols_(cols), col_count_(col_count), count_(count) {}
 
     [[nodiscard]] std::size_t size() const noexcept { return count_; }
-    [[nodiscard]] bool is_null(std::size_t idx) const noexcept { return idx >= count_ || cells_[idx].is_null; }
-    [[nodiscard]] std::uint32_t type_oid(std::size_t idx) const noexcept { return idx < count_ ? cells_[idx].type_oid : 0; }
-    [[nodiscard]] bool is_binary(std::size_t idx) const noexcept { return idx < count_ && cells_[idx].is_binary; }
+    [[nodiscard]] bool is_null(std::size_t idx) const noexcept {
+        if (idx >= count_) return true;
+        if (fast_cells_ != nullptr) [[likely]] return fast_cells_[idx].len < 0;
+        return cells_[idx].is_null;
+    }
+    [[nodiscard]] std::uint32_t type_oid(std::size_t idx) const noexcept {
+        if (idx >= count_) return 0;
+        if (fast_cells_ != nullptr) [[likely]] return idx < col_count_ ? cols_[idx].type_oid : 0u;
+        return cells_[idx].type_oid;
+    }
+    [[nodiscard]] bool is_binary(std::size_t idx) const noexcept {
+        if (idx >= count_) return false;
+        if (fast_cells_ != nullptr) [[likely]] return idx < col_count_ && cols_[idx].is_binary;
+        return cells_[idx].is_binary;
+    }
     [[nodiscard]] std::span<const std::uint8_t> raw_span(std::size_t idx) const noexcept {
-        if (idx >= count_ || cells_[idx].is_null) return {};
+        if (idx >= count_) return {};
+        if (fast_cells_ != nullptr) [[likely]] {
+            const auto len = fast_cells_[idx].len;
+            if (len < 0) return {};
+            return std::span<const std::uint8_t>(fast_cells_[idx].ptr, static_cast<std::size_t>(len));
+        }
+        if (cells_[idx].is_null) return {};
         return std::span<const std::uint8_t>(cells_[idx].ptr, cells_[idx].len);
+    }
+
+    struct CellLookup {
+        std::span<const std::uint8_t> raw;
+        std::uint32_t type_oid = 0;
+        bool is_null = true;
+        bool is_binary = false;
+    };
+
+    [[nodiscard]] CellLookup lookup_cell(std::size_t idx) const noexcept {
+        if (idx >= count_) [[unlikely]] return {};
+        if (fast_cells_ != nullptr) [[likely]] {
+            const auto& c = fast_cells_[idx];
+            if (c.len < 0) return {};
+            const bool has_meta = idx < col_count_;
+            return {
+                std::span<const std::uint8_t>(c.ptr, static_cast<std::size_t>(c.len)),
+                has_meta ? cols_[idx].type_oid : 0u,
+                false,
+                has_meta && cols_[idx].is_binary,
+            };
+        }
+        const auto& c = cells_[idx];
+        if (c.is_null) return {};
+        return {std::span<const std::uint8_t>(c.ptr, c.len), c.type_oid, false, c.is_binary};
     }
 
     [[nodiscard]] bool as_bool(std::size_t idx, bool def = false) const noexcept;
@@ -595,6 +651,9 @@ public:
     }
 
 private:
+    const CompactCell* fast_cells_ = nullptr;
+    const ColMeta* cols_ = nullptr;
+    std::size_t col_count_ = 0;
     const CellSlice* cells_ = nullptr;
     std::size_t count_ = 0;
 };

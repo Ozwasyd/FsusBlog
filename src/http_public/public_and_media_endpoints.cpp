@@ -2007,20 +2007,39 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
             return resp;
         };
         runtime.precheck_admin_request(req);
+        std::optional<Uuid> cached_admin_uuid;
+        if (req.on_reactor_thread) {
+            auto auth = runtime.try_admin_cached_nonblocking(req, false);
+            if (auth.status == ServerRuntimeContext::CachedAuthStatus::Miss) {
+                return http::Response::defer_to_work_pool();
+            }
+            if (auth.status != ServerRuntimeContext::CachedAuthStatus::Hit) {
+                if (auth.status == ServerRuntimeContext::CachedAuthStatus::NotFound) {
+                    throw BusinessError(Rejection::NotFound, "Not found.");
+                }
+                if (auth.status == ServerRuntimeContext::CachedAuthStatus::Forbidden) {
+                    throw BusinessError(Rejection::Forbidden, "Invalid or missing administrator permission session binding.");
+                }
+                throw BusinessError(Rejection::Unauthorized, "Authentication required.");
+            }
+            cached_admin_uuid = auth.actor->uuid;
+        }
         constexpr auto cls = pg::DbClass::PublicRead;
         if (!req.allow_deferred_response || !runtime.query_scheduler) {
             auto conn = runtime.pool.acquire(cls);
-            const auto actor = runtime.require_admin(conn.get(), req, false);
-            return finish(build_private_media_items_frame(conn.get(), actor.uuid, false, std::nullopt, before_ms, before_id));
+            const Uuid actor_uuid = cached_admin_uuid ? *cached_admin_uuid : runtime.require_admin(conn.get(), req, false).uuid;
+            return finish(build_private_media_items_frame(conn.get(), actor_uuid, false, std::nullopt, before_ms, before_id));
         }
 
-        auto start = [&runtime, before_ms, before_id, finish](pg::PgPool::Lease lease,
+        auto start = [&runtime, before_ms, before_id, finish, cached_admin_uuid](pg::PgPool::Lease lease,
                 const http::Request& current, std::stop_token cancel, const http::Response::DeferredResume& resume) {
             try {
                 if (cancel.stop_requested()) return;
                 if (!runtime.lease.is_current()) throw PublicUnavailableError();
-                const auto actor = runtime.require_admin(lease.get(), current, false);
-                const auto query = private_media_query(actor.uuid, std::nullopt, before_ms, before_id);
+                const Uuid actor_uuid = cached_admin_uuid
+                    ? *cached_admin_uuid
+                    : runtime.require_admin(lease.get(), current, false).uuid;
+                const auto query = private_media_query(actor_uuid, std::nullopt, before_ms, before_id);
                 const auto deadline = std::chrono::steady_clock::now() +
                     std::chrono::milliseconds(std::max(1, runtime.pool.config().command_timeout_ms));
                 auto rows = std::make_shared<PrivateMediaRows>();
