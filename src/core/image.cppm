@@ -110,12 +110,6 @@ public:
         if (text.size() < 2 || text[0] != '\\' || text[1] != 'x' || ((text.size() - 2) & 1u) != 0) {
             return std::nullopt;
         }
-        auto hex_nibble = [](char ch) noexcept -> int {
-            if (ch >= '0' && ch <= '9') return ch - '0';
-            if (ch >= 'a' && ch <= 'f') return 10 + (ch - 'a');
-            if (ch >= 'A' && ch <= 'F') return 10 + (ch - 'A');
-            return -1;
-        };
         const std::size_t decoded_len = (text.size() - 2) / 2;
         if (part_no != expected_part_) {
             failure_ = UploadAssemblyFailure::MissingPart;
@@ -129,14 +123,10 @@ public:
             return false;
         }
         const std::size_t old_size = buffer_.size();
-        for (std::size_t i = 2; i < text.size(); i += 2) {
-            const int hi = hex_nibble(text[i]);
-            const int lo = hex_nibble(text[i + 1]);
-            if (hi < 0 || lo < 0) {
-                buffer_.resize(old_size);
-                return std::nullopt;
-            }
-            buffer_.push_back(static_cast<std::uint8_t>((hi << 4) | lo));
+        buffer_.resize(old_size + decoded_len);
+        if (!from_hex_into(text.substr(2), std::span<std::uint8_t>(buffer_.data() + old_size, decoded_len), false)) {
+            buffer_.resize(old_size);
+            return std::nullopt;
         }
         bytes_copied_ += decoded_len;
         ++expected_part_;

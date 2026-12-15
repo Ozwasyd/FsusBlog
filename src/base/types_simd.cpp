@@ -31,6 +31,14 @@ alignas(16) constexpr std::uint8_t kUtf8IncompleteMask[16] = {
     0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF,
     0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xEF, 0xDF, 0xBF,
 };
+alignas(16) constexpr std::uint8_t kUtf8E0_02[16] = {
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x02,
+};
+alignas(16) constexpr std::uint8_t kUtf8F0_02[16] = {
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02,
+};
 alignas(16) constexpr std::uint8_t kHexDigitsLut[16] = {
     '0', '1', '2', '3', '4', '5', '6', '7',
     '8', '9', 'a', 'b', 'c', 'd', 'e', 'f',
@@ -111,27 +119,41 @@ bool validate_utf8_arm64(std::span<const std::uint8_t> data) noexcept {
     const uint8x16_t t1_hi = vld1q_u8(kUtf8T1Hi);
     const uint8x16_t t1_lo = vld1q_u8(kUtf8T1Lo);
     const uint8x16_t t2_hi = vld1q_u8(kUtf8T2Hi);
+    const uint8x16_t tbl_e0 = vld1q_u8(kUtf8E0_02);
+    const uint8x16_t tbl_f0 = vld1q_u8(kUtf8F0_02);
     const uint8x16_t inc_mask = vld1q_u8(kUtf8IncompleteMask);
     const uint8x16_t lo_nib_mask = vdupq_n_u8(0x0Fu);
-    const uint8x16_t kE0 = vdupq_n_u8(0xE0u);
-    const uint8x16_t kF0 = vdupq_n_u8(0xF0u);
     const uint8x16_t k02 = vdupq_n_u8(0x02u);
+    const uint8x16_t zero = vdupq_n_u8(0u);
 
-    uint8x16_t prev = vdupq_n_u8(0);
-    uint8x16_t err = vdupq_n_u8(0);
+    // Commuted Keiser-Lemire state: for all ASCII bytes (including initial 0x00),
+    // t1 = t1_hi[0..7] & t1_lo[*] = 0x02, e0 = 0x00, f0 = 0x00.
+    uint8x16_t prev = zero;
+    uint8x16_t t1_prev = k02;
+    uint8x16_t e0_prev = zero;
+    uint8x16_t f0_prev = zero;
+    uint8x16_t err = zero;
 
-    auto check_utf8_raw = [&](uint8x16_t p, uint8x16_t curr) noexcept -> uint8x16_t {
-        const uint8x16_t prev1 = vextq_u8(p, curr, 15);
-        const uint8x16_t prev2 = vextq_u8(p, curr, 14);
-        const uint8x16_t prev3 = vextq_u8(p, curr, 13);
-
-        const uint8x16_t sc = vandq_u8(
-            vandq_u8(vqtbl1q_u8(t1_hi, vshrq_n_u8(prev1, 4)),
-                     vqtbl1q_u8(t1_lo, vandq_u8(prev1, lo_nib_mask))),
-            vqtbl1q_u8(t2_hi, vshrq_n_u8(curr, 4)));
-        const uint8x16_t must23 = vandq_u8(
-            vorrq_u8(vcgeq_u8(prev2, kE0), vcgeq_u8(prev3, kF0)), k02);
-        return veorq_u8(sc, must23);
+    auto step_utf8_vec = [&](uint8x16_t curr) noexcept -> uint8x16_t {
+        const uint8x16_t hi = vshrq_n_u8(curr, 4);
+        const uint8x16_t lo = vandq_u8(curr, lo_nib_mask);
+        const uint8x16_t t1 = vandq_u8(vqtbl1q_u8(t1_hi, hi), vqtbl1q_u8(t1_lo, lo));
+        const uint8x16_t t2 = vqtbl1q_u8(t2_hi, hi);
+        const uint8x16_t e0 = vqtbl1q_u8(tbl_e0, hi);
+        const uint8x16_t f0 = vqtbl1q_u8(tbl_f0, hi);
+        const uint8x16_t sc = vandq_u8(vextq_u8(t1_prev, t1, 15), t2);
+        const uint8x16_t m2 = vextq_u8(e0_prev, e0, 14);
+        const uint8x16_t m3 = vextq_u8(f0_prev, f0, 13);
+        t1_prev = t1;
+        e0_prev = e0;
+        f0_prev = f0;
+#if defined(__ARM_FEATURE_SHA3)
+        // Exact RFC 3629 equivalence: m2==0x02 && m3==0x02 implies input[i-3]>=0xF0 and input[i-2]>=0xE0,
+        // which already set bit 0 (0x01) in err at position i-2 (never cleared by bit 1 m2/m3).
+        return veor3q_u8(sc, m2, m3);
+#else
+        return veorq_u8(sc, vorrq_u8(m2, m3));
+#endif
     };
 
     auto check_block = [&](uint8x16_t curr) noexcept {
@@ -141,13 +163,16 @@ bool validate_utf8_arm64(std::span<const std::uint8_t> data) noexcept {
         if (vmaxvq_u8(curr) < 0x80u) {
             err = vorrq_u8(err, vqsubq_u8(prev, inc_mask));
             prev = curr;
+            t1_prev = k02;
+            e0_prev = zero;
+            f0_prev = zero;
             return;
         }
-        err = vorrq_u8(err, check_utf8_raw(prev, curr));
+        err = vorrq_u8(err, step_utf8_vec(curr));
         prev = curr;
     };
 
-    // 64-byte (4x16B) unrolled main loop: adaptive ASCII/UTF-8 mode avoids wasted umaxv+fmov on CJK runs!
+    // 64-byte (4x16B) unrolled commuted Keiser-Lemire main loop: 55 NEON ops/64B under FEAT_SHA3!
     bool ascii_hint = false;
     while (rem >= 64) {
         const uint8x16_t v0 = vld1q_u8(ptr);
@@ -157,26 +182,29 @@ bool validate_utf8_arm64(std::span<const std::uint8_t> data) noexcept {
         if constexpr (RejectNul) {
             err = vorrq_u8(err, vceqzq_u8(vminq_u8(vminq_u8(v0, v1), vminq_u8(v2, v3))));
         }
-        if (ascii_hint) {
+        if (ascii_hint) [[unlikely]] {
             const uint8x16_t u = vorrq_u8(vorrq_u8(v0, v1), vorrq_u8(v2, v3));
             if (vmaxvq_u8(u) < 0x80u) {
                 err = vorrq_u8(err, vqsubq_u8(prev, inc_mask));
                 prev = v3;
+                t1_prev = k02;
+                e0_prev = zero;
+                f0_prev = zero;
                 ptr += 64;
                 rem -= 64;
                 continue;
             }
             ascii_hint = false;
         }
-        const uint8x16_t e0 = check_utf8_raw(prev, v0);
-        const uint8x16_t e1 = check_utf8_raw(v0, v1);
-        const uint8x16_t e2 = check_utf8_raw(v1, v2);
-        const uint8x16_t e3 = check_utf8_raw(v2, v3);
+        const uint8x16_t e0 = step_utf8_vec(v0);
+        const uint8x16_t e1 = step_utf8_vec(v1);
+        const uint8x16_t e2 = step_utf8_vec(v2);
+        const uint8x16_t e3 = step_utf8_vec(v3);
         err = vorrq_u8(err, vorrq_u8(vorrq_u8(e0, e1), vorrq_u8(e2, e3)));
         prev = v3;
         ptr += 64;
         rem -= 64;
-        if (((rem & 448uz) == 0uz) && vmaxvq_u8(v3) < 0x80u) {
+        if (((rem & 4032uz) == 0uz) && vmaxvq_u8(v3) < 0x80u) [[unlikely]] {
             ascii_hint = true;
         }
     }
@@ -419,6 +447,25 @@ bool validate_utf8_avx2(std::span<const std::uint8_t> data) noexcept {
     const std::uint8_t* ptr = data.data();
     std::size_t rem = data.size();
 
+    // Fast 64-byte ASCII prefix bypass BEFORE loading the 9 YMM LUT constants
+    const __m256i zero = _mm256_setzero_si256();
+    while (rem >= 64) {
+        const __m256i a = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr));
+        const __m256i b = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr + 32));
+        if constexpr (RejectNul) {
+            if (_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_min_epu8(a, b), zero)) != 0) return false;
+        }
+        if (_mm256_movemask_epi8(_mm256_or_si256(a, b)) == 0) {
+            ptr += 64;
+            rem -= 64;
+            continue;
+        }
+        break;
+    }
+    if (rem < 64) {
+        if (try_ascii_swar_short<RejectNul>(ptr, rem)) [[likely]] return true;
+    }
+
     const __m256i t1_hi = _mm256_broadcastsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i*>(kUtf8T1Hi)));
     const __m256i t1_lo = _mm256_broadcastsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i*>(kUtf8T1Lo)));
     const __m256i t2_hi = _mm256_broadcastsi128_si256(_mm_load_si128(reinterpret_cast<const __m128i*>(kUtf8T2Hi)));
@@ -428,7 +475,6 @@ bool validate_utf8_avx2(std::span<const std::uint8_t> data) noexcept {
     const __m256i kDF = _mm256_set1_epi8(static_cast<char>(0xDF));
     const __m256i kEF = _mm256_set1_epi8(static_cast<char>(0xEF));
     const __m256i k02 = _mm256_set1_epi8(0x02);
-    const __m256i zero = _mm256_setzero_si256();
 
     __m256i prev = zero;
     __m256i err = zero;
@@ -449,6 +495,42 @@ bool validate_utf8_avx2(std::span<const std::uint8_t> data) noexcept {
             const __m256i must23_ = _mm256_andnot_si256(_mm256_cmpeq_epi8(is23_, zero), k02);        \
             (EOUT) = _mm256_xor_si256(sc_, must23_);                                                 \
         } while (0)
+
+    // 128-byte (4x32B) unrolled adaptive ASCII/UTF-8 main loop (eliminates per-64B movemask on CJK runs)
+    bool ascii_hint = false;
+    while (rem >= 128) {
+        const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr));
+        const __m256i v1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr + 32));
+        const __m256i v2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr + 64));
+        const __m256i v3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr + 96));
+        if constexpr (RejectNul) {
+            const __m256i mn = _mm256_min_epu8(_mm256_min_epu8(v0, v1), _mm256_min_epu8(v2, v3));
+            err = _mm256_or_si256(err, _mm256_cmpeq_epi8(mn, zero));
+        }
+        if (ascii_hint) [[unlikely]] {
+            const __m256i u = _mm256_or_si256(_mm256_or_si256(v0, v1), _mm256_or_si256(v2, v3));
+            if (_mm256_movemask_epi8(u) == 0) {
+                err = _mm256_or_si256(err, _mm256_subs_epu8(prev, inc_mask));
+                prev = v3;
+                ptr += 128;
+                rem -= 128;
+                continue;
+            }
+            ascii_hint = false;
+        }
+        __m256i e0, e1, e2, e3;
+        AVX2_CHECK32(prev, v0, e0);
+        AVX2_CHECK32(v0, v1, e1);
+        AVX2_CHECK32(v1, v2, e2);
+        AVX2_CHECK32(v2, v3, e3);
+        err = _mm256_or_si256(err, _mm256_or_si256(_mm256_or_si256(e0, e1), _mm256_or_si256(e2, e3)));
+        prev = v3;
+        ptr += 128;
+        rem -= 128;
+        if (((rem & 3968uz) == 0uz) && _mm256_movemask_epi8(v3) == 0) [[unlikely]] {
+            ascii_hint = true;
+        }
+    }
 
     while (rem >= 64) {
         const __m256i v0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr));

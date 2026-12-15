@@ -42,82 +42,146 @@ enum class JsTag : std::uint8_t {
     Fn = 7,
 };
 
+// 8-byte IEEE-754 NaN-boxed JsVal with Int32 fast subtype (halves register & array footprint!):
+//   bits < 0xFFF8_0000_0000_0000 : IEEE-754 double (canonical NaN = 0x7FF8_0000_0000_0000)
+//   0xFFF9_0000_0000_0000        : Undefined
+//   0xFFF9_0000_0000_0001        : Null  (is_nullish() == ((bits & ~1ULL) == kValUndef))
+//   0xFFF9_0000_0000_0002        : Bool false
+//   0xFFF9_0000_0000_0003        : Bool true (is_bool() == ((bits & ~1ULL) == kValFalse))
+//   0xFFFA_XXXX_XXXX_XXXX        : const std::string* (48-bit pointer)
+//   0xFFFB_XXXX_XXXX_XXXX        : JsObj*             (48-bit pointer)
+//   0xFFFC_XXXX_XXXX_XXXX        : JsArr*             (48-bit pointer)
+//   0xFFFD_XXXX_XXXX_XXXX        : JsFn*              (48-bit pointer)
+//   0xFFFF_0000_XXXX_XXXX        : Int32 (top 16 bits all-1s -> both_int(a,b) == ((a & b) >= kTagInt)!)
 struct JsVal {
-    union Payload {
-        double num;
-        std::uint64_t bits;
-        const std::string* str;
-        JsObj* obj;
-        JsArr* arr;
-        JsFn* fn;
-        constexpr Payload() noexcept : bits(0) {}
-    } u{};
-    JsTag tag = JsTag::Undef;
+    static constexpr std::uint64_t kCanonNaN = 0x7FF8000000000000ULL;
+    static constexpr std::uint64_t kTagMask  = 0xFFFF000000000000ULL;
+    static constexpr std::uint64_t kPtrMask  = 0x0000FFFFFFFFFFFFULL;
+    static constexpr std::uint64_t kTagMin   = 0xFFF8000000000000ULL;
+    static constexpr std::uint64_t kValUndef = 0xFFF9000000000000ULL;
+    static constexpr std::uint64_t kValNull  = 0xFFF9000000000001ULL;
+    static constexpr std::uint64_t kValFalse = 0xFFF9000000000002ULL;
+    static constexpr std::uint64_t kValTrue  = 0xFFF9000000000003ULL;
+    static constexpr std::uint64_t kTagStr   = 0xFFFA000000000000ULL;
+    static constexpr std::uint64_t kTagObj   = 0xFFFB000000000000ULL;
+    static constexpr std::uint64_t kTagArr   = 0xFFFC000000000000ULL;
+    static constexpr std::uint64_t kTagFn    = 0xFFFD000000000000ULL;
+    static constexpr std::uint64_t kTagInt   = 0xFFFF000000000000ULL;
+
+    std::uint64_t bits_ = kValUndef;
 
     constexpr JsVal() noexcept = default;
-    constexpr explicit JsVal(std::nullptr_t) noexcept : tag(JsTag::Null) {}
-    constexpr explicit JsVal(bool b) noexcept : tag(JsTag::Bool) { u.bits = b ? 1ULL : 0ULL; }
-    constexpr explicit JsVal(double d) noexcept : tag(JsTag::Num) { u.num = d; }
-    constexpr explicit JsVal(const std::string* s) noexcept : tag(JsTag::Str) { u.str = s; }
-    constexpr explicit JsVal(JsObj* o) noexcept : tag(JsTag::Obj) { u.obj = o; }
-    constexpr explicit JsVal(JsArr* a) noexcept : tag(JsTag::Arr) { u.arr = a; }
-    constexpr explicit JsVal(JsFn* f) noexcept : tag(JsTag::Fn) { u.fn = f; }
+    constexpr explicit JsVal(std::nullptr_t) noexcept : bits_(kValNull) {}
+    constexpr explicit JsVal(bool b) noexcept : bits_(b ? kValTrue : kValFalse) {}
+    explicit JsVal(double d) noexcept { set_num(d); }
+    explicit JsVal(const std::string* s) noexcept { set_str(s); }
+    explicit JsVal(JsObj* o) noexcept { set_obj(o); }
+    explicit JsVal(JsArr* a) noexcept { set_arr(a); }
+    explicit JsVal(JsFn* f) noexcept { set_fn(f); }
     JsVal(const char*) = delete;
 
-    [[nodiscard]] inline bool is_undef() const noexcept { return tag == JsTag::Undef; }
-    [[nodiscard]] inline bool is_null() const noexcept { return tag == JsTag::Null; }
-    [[nodiscard]] inline bool is_bool() const noexcept { return tag == JsTag::Bool; }
-    [[nodiscard]] inline bool is_num() const noexcept { return tag == JsTag::Num; }
-    [[nodiscard]] inline bool is_str() const noexcept { return tag == JsTag::Str; }
-    [[nodiscard]] inline bool is_obj() const noexcept { return tag == JsTag::Obj; }
-    [[nodiscard]] inline bool is_arr() const noexcept { return tag == JsTag::Arr; }
-    [[nodiscard]] inline bool is_fn() const noexcept { return tag == JsTag::Fn; }
+    [[nodiscard]] static constexpr JsVal from_int(std::int32_t i) noexcept {
+        JsVal v;
+        v.bits_ = kTagInt | static_cast<std::uint32_t>(i);
+        return v;
+    }
 
-    inline void set_undef() noexcept { tag = JsTag::Undef; }
-    inline void set_null() noexcept { tag = JsTag::Null; }
-    inline void set_bool(bool b) noexcept { u.bits = b ? 1ULL : 0ULL; tag = JsTag::Bool; }
-    inline void set_num(double d) noexcept { u.num = d; tag = JsTag::Num; }
-    inline void set_str(const std::string* s) noexcept { u.str = s; tag = JsTag::Str; }
-    inline void set_obj(JsObj* o) noexcept { u.obj = o; tag = JsTag::Obj; }
-    inline void set_arr(JsArr* a) noexcept { u.arr = a; tag = JsTag::Arr; }
-    inline void set_fn(JsFn* f) noexcept { u.fn = f; tag = JsTag::Fn; }
+    [[nodiscard]] static inline bool both_int(JsVal a, JsVal b) noexcept {
+        return (a.bits_ & b.bits_) >= kTagInt;
+    }
 
-    [[nodiscard]] inline bool as_bool_unchecked() const noexcept { return u.bits != 0; }
-    [[nodiscard]] inline double as_num_unchecked() const noexcept { return u.num; }
-    [[nodiscard]] inline const std::string& as_str_unchecked() const noexcept { return *u.str; }
-    [[nodiscard]] inline JsObj* as_obj_unchecked() const noexcept { return u.obj; }
-    [[nodiscard]] inline JsArr* as_arr_unchecked() const noexcept { return u.arr; }
-    [[nodiscard]] inline JsFn* as_fn_unchecked() const noexcept { return u.fn; }
+    [[nodiscard]] inline std::uint64_t raw_bits() const noexcept { return bits_; }
+
+    [[nodiscard]] inline bool is_undef() const noexcept { return bits_ == kValUndef; }
+    [[nodiscard]] inline bool is_null() const noexcept { return bits_ == kValNull; }
+    [[nodiscard]] inline bool is_nullish() const noexcept { return (bits_ & ~1ULL) == kValUndef; }
+    [[nodiscard]] inline bool is_bool() const noexcept { return (bits_ & ~1ULL) == kValFalse; }
+    [[nodiscard]] inline bool is_int() const noexcept { return bits_ >= kTagInt; }
+    [[nodiscard]] inline bool is_double() const noexcept { return bits_ < kTagMin; }
+    [[nodiscard]] inline bool is_num() const noexcept {
+        return (bits_ + 0x0001000000000000ULL) < kValUndef;
+    }
+    [[nodiscard]] inline bool is_str() const noexcept { return (bits_ & kTagMask) == kTagStr; }
+    [[nodiscard]] inline bool is_obj() const noexcept { return (bits_ & kTagMask) == kTagObj; }
+    [[nodiscard]] inline bool is_arr() const noexcept { return (bits_ & kTagMask) == kTagArr; }
+    [[nodiscard]] inline bool is_fn() const noexcept { return (bits_ & kTagMask) == kTagFn; }
+
+    inline void set_undef() noexcept { bits_ = kValUndef; }
+    inline void set_null() noexcept { bits_ = kValNull; }
+    inline void set_bool(bool b) noexcept { bits_ = b ? kValTrue : kValFalse; }
+    inline void set_int(std::int32_t i) noexcept { bits_ = kTagInt | static_cast<std::uint32_t>(i); }
+    inline void set_num(double d) noexcept {
+        const std::uint64_t b = std::bit_cast<std::uint64_t>(d);
+        bits_ = (std::isnan(d) || b >= kTagMin) ? kCanonNaN : b;
+    }
+    inline void set_num_fast(double d) noexcept {
+        const std::uint64_t b = std::bit_cast<std::uint64_t>(d);
+        bits_ = (b >= kTagMin) ? kCanonNaN : b;
+    }
+    inline void set_str(const std::string* s) noexcept {
+        bits_ = kTagStr | (reinterpret_cast<std::uintptr_t>(s) & kPtrMask);
+    }
+    inline void set_obj(JsObj* o) noexcept {
+        bits_ = kTagObj | (reinterpret_cast<std::uintptr_t>(o) & kPtrMask);
+    }
+    inline void set_arr(JsArr* a) noexcept {
+        bits_ = kTagArr | (reinterpret_cast<std::uintptr_t>(a) & kPtrMask);
+    }
+    inline void set_fn(JsFn* f) noexcept {
+        bits_ = kTagFn | (reinterpret_cast<std::uintptr_t>(f) & kPtrMask);
+    }
+
+    [[nodiscard]] inline bool as_bool_unchecked() const noexcept { return (bits_ & 1ULL) != 0ULL; }
+    [[nodiscard]] inline std::int32_t as_int_unchecked() const noexcept {
+        return static_cast<std::int32_t>(static_cast<std::uint32_t>(bits_));
+    }
+    [[nodiscard]] inline double as_double_unchecked() const noexcept { return std::bit_cast<double>(bits_); }
+    [[nodiscard]] inline double as_num_unchecked() const noexcept {
+        return is_int() ? static_cast<double>(as_int_unchecked()) : as_double_unchecked();
+    }
+    [[nodiscard]] inline const std::string* as_str_ptr_unchecked() const noexcept {
+        return reinterpret_cast<const std::string*>(static_cast<std::uintptr_t>(bits_ & kPtrMask));
+    }
+    [[nodiscard]] inline const std::string& as_str_unchecked() const noexcept { return *as_str_ptr_unchecked(); }
+    [[nodiscard]] inline JsObj* as_obj_unchecked() const noexcept {
+        return reinterpret_cast<JsObj*>(static_cast<std::uintptr_t>(bits_ & kPtrMask));
+    }
+    [[nodiscard]] inline JsArr* as_arr_unchecked() const noexcept {
+        return reinterpret_cast<JsArr*>(static_cast<std::uintptr_t>(bits_ & kPtrMask));
+    }
+    [[nodiscard]] inline JsFn* as_fn_unchecked() const noexcept {
+        return reinterpret_cast<JsFn*>(static_cast<std::uintptr_t>(bits_ & kPtrMask));
+    }
 
     [[nodiscard]] inline bool truthy() const noexcept {
-        switch (tag) {
-            case JsTag::Undef:
-            case JsTag::Null: return false;
-            case JsTag::Bool: return u.bits != 0;
-            case JsTag::Num: return u.num != 0.0 && !std::isnan(u.num);
-            case JsTag::Str: return !u.str->empty();
-            default: return true;
+        if (bits_ == kValTrue) return true;
+        if (bits_ >= kValUndef && bits_ <= kValFalse) return false;
+        if (bits_ >= kTagInt) return static_cast<std::uint32_t>(bits_) != 0u;
+        if (is_double()) {
+            const double d = as_double_unchecked();
+            return d != 0.0 && !std::isnan(d);
         }
+        if (is_str()) return !as_str_unchecked().empty();
+        return true;
     }
 
     [[nodiscard]] std::string to_str() const {
-        switch (tag) {
-            case JsTag::Undef: return "undefined";
-            case JsTag::Null: return "null";
-            case JsTag::Bool: return u.bits ? "true" : "false";
-            case JsTag::Num: {
-                double d = u.num;
-                if (std::floor(d) == d && std::abs(d) < 1e15) {
-                    return std::to_string(static_cast<std::int64_t>(d));
-                }
-                return std::format("{}", d);
+        if (is_int()) return std::to_string(as_int_unchecked());
+        if (is_double()) {
+            const double d = as_double_unchecked();
+            if (std::floor(d) == d && std::abs(d) < 1e15) {
+                return std::to_string(static_cast<std::int64_t>(d));
             }
-            case JsTag::Str: return *u.str;
-            default: return "[object Object]";
+            return std::format("{}", d);
         }
+        if (is_str()) return as_str_unchecked();
+        if (is_undef()) return "undefined";
+        if (is_null()) return "null";
+        if (is_bool()) return as_bool_unchecked() ? "true" : "false";
+        return "[object Object]";
     }
 };
-static_assert(sizeof(JsVal) == 16 && std::is_trivially_copyable_v<JsVal>);
+static_assert(sizeof(JsVal) == 8 && std::is_trivially_copyable_v<JsVal>);
 
 struct JsAstLit {
     JsTag tag = JsTag::Undef;
@@ -133,16 +197,14 @@ struct JsAstLit {
 };
 
 [[nodiscard]] inline bool js_strict_eq(const JsVal& a, const JsVal& b) noexcept {
-    if (a.tag != b.tag) return false;
-    switch (a.tag) {
-        case JsTag::Undef:
-        case JsTag::Null: return true;
-        case JsTag::Bool: return a.u.bits == b.u.bits;
-        case JsTag::Num: return a.u.num == b.u.num;
-        case JsTag::Str: return a.u.str == b.u.str || *a.u.str == *b.u.str;
-        case JsTag::Obj: return a.u.obj == b.u.obj;
-        case JsTag::Arr: return a.u.arr == b.u.arr;
-        case JsTag::Fn: return a.u.fn == b.u.fn;
+    if (a.raw_bits() == b.raw_bits()) {
+        return !a.is_double() || a.as_double_unchecked() == b.as_double_unchecked();
+    }
+    if (a.is_num() && b.is_num()) {
+        return a.as_num_unchecked() == b.as_num_unchecked();
+    }
+    if (a.is_str() && b.is_str()) {
+        return a.as_str_unchecked() == b.as_str_unchecked();
     }
     return false;
 }
@@ -192,7 +254,7 @@ consteval std::array<std::uint8_t, 256> build_ascii_lower_lut() noexcept {
 
 alignas(64) constexpr auto kAsciiLowerLut = build_ascii_lower_lut();
 
-[[nodiscard]] inline bool ascii_ci_contains(std::string_view hay, std::string_view lower_needle, std::uint8_t first_mask) noexcept {
+[[nodiscard]] [[gnu::always_inline]] inline bool ascii_ci_contains(std::string_view hay, std::string_view lower_needle, std::uint8_t first_mask) noexcept {
     const std::size_t m = lower_needle.size();
     if (m == 0) return true;
     const std::size_t n = hay.size();
@@ -230,7 +292,7 @@ alignas(64) constexpr auto kAsciiLowerLut = build_ascii_lower_lut();
     return false;
 }
 
-[[nodiscard]] inline bool ascii_ci_equals(std::string_view a, std::string_view lower_b) noexcept {
+[[nodiscard]] [[gnu::always_inline]] inline bool ascii_ci_equals(std::string_view a, std::string_view lower_b) noexcept {
     if (a.size() != lower_b.size()) return false;
     const auto* ap = reinterpret_cast<const std::uint8_t*>(a.data());
     const auto* bp = reinterpret_cast<const std::uint8_t*>(lower_b.data());
@@ -756,10 +818,9 @@ struct NfaProgram {
             while (pos + 16 <= n) {
                 const uint8x16_t v = vld1q_u8(data + pos);
                 const uint8x16_t eq = vceqq_u8(vorrq_u8(v, v_20), v_low);
-                if (vmaxvq_u8(eq) != 0) {
-                    for (std::size_t k = 0; k < 16; ++k) {
-                        if ((data[pos + k] | 0x20u) == low) return pos + k;
-                    }
+                const std::uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)), 0);
+                if (mask != 0ULL) {
+                    return pos + (static_cast<std::size_t>(std::countr_zero(mask)) >> 2);
                 }
                 pos += 16;
             }
@@ -918,6 +979,7 @@ struct FastRegExp {
     std::string source;
     bool icase = false;
     bool use_fast_alts = false;
+    bool all_unanchored = false;
     std::vector<Branch> branches;
     NfaProgram nfa;
 
@@ -1024,6 +1086,11 @@ struct FastRegExp {
 
         if (can_fast) {
             re->use_fast_alts = true;
+            bool unanchored = true;
+            for (const auto& br : brs) {
+                if (br.anchor_start || br.anchor_end) { unanchored = false; break; }
+            }
+            re->all_unanchored = unanchored;
             re->branches = std::move(brs);
             return re;
         }
@@ -1037,24 +1104,33 @@ struct FastRegExp {
     return h ? h : 1ULL;
 }
 
-[[nodiscard]] std::shared_ptr<const FastRegExp> get_cached_regexp(std::string_view pat, bool icase) {
+struct JsRegExpCache {
     struct Entry {
         std::uint64_t hash = 0;
         bool icase = false;
         std::shared_ptr<const FastRegExp> re;
     };
-    thread_local std::array<Entry, 64> cache{};
-    const std::uint64_t h = js_hash_str(pat) ^ (icase ? 0x9E3779B97F4A7C15ULL : 0ULL);
-    Entry& e = cache[h & 63u];
-    if (e.hash == h && e.icase == icase && e.re && e.re->source == pat) [[likely]] {
-        return e.re;
+    std::array<Entry, 64> slots{};
+    std::vector<std::shared_ptr<const FastRegExp>> retired; // keeps evicted ptrs alive until arena.reset()
+
+    [[nodiscard]] const FastRegExp* get_or_compile_ptr(std::string_view pat, bool icase, bool keep_evicted) {
+        const std::uint64_t h = js_hash_str(pat) ^ (icase ? 0x9E3779B97F4A7C15ULL : 0ULL);
+        Entry& e = slots[h & 63u];
+        if (e.hash == h && e.icase == icase && e.re && e.re->source == pat) [[likely]] {
+            return e.re.get();
+        }
+        auto compiled = FastRegExp::compile(pat, icase);
+        if (keep_evicted && e.re) retired.push_back(std::move(e.re));
+        e.hash = h;
+        e.icase = icase;
+        e.re = std::move(compiled);
+        return e.re.get();
     }
-    auto compiled = FastRegExp::compile(pat, icase);
-    e.hash = h;
-    e.icase = icase;
-    e.re = compiled;
-    return compiled;
-}
+
+    void clear_retired() noexcept {
+        if (!retired.empty()) retired.clear();
+    }
+};
 
 using NativeFnPtr = JsVal(*)(RuntimeLimits&, std::span<const JsVal>);
 
@@ -1068,10 +1144,10 @@ struct JsFn {
 struct JsObj {
     static constexpr std::uint32_t kEmptyBucket = 0xFFFFFFFFu;
     bool frozen = false;
+    const FastRegExp* regex_ptr = nullptr; // non-owning ptr into thread-local JsRegExpCache (zero atomic refcount!)
     std::vector<std::pair<std::string, JsVal>> props;
     std::vector<std::uint64_t> prop_hashes;
     std::vector<std::uint32_t> hash_buckets;
-    std::shared_ptr<const FastRegExp> regex_data;
 
     void rehash(std::size_t cap) {
         hash_buckets.assign(cap, kEmptyBucket);
@@ -1109,7 +1185,7 @@ struct JsObj {
 
     [[nodiscard]] bool has_own(std::string_view k) const noexcept {
         if (find_idx(k) != std::string_view::npos) return true;
-        if (regex_data && (k == "source" || k == "test")) return true;
+        if (regex_ptr && (k == "source" || k == "test")) return true;
         return false;
     }
     [[nodiscard]] JsVal get(std::string_view k) const;
@@ -1184,11 +1260,11 @@ struct JsArena {
     JsObj* new_obj(std::size_t reserve_props = 0) {
         JsObj* o = objs.alloc_raw();
         o->frozen = false;
+        o->regex_ptr = nullptr;
         o->props.clear();
         o->prop_hashes.clear();
         o->hash_buckets.clear();
         if (reserve_props > o->props.capacity()) o->props.reserve(reserve_props);
-        o->regex_data.reset();
         return o;
     }
 
@@ -1245,7 +1321,7 @@ struct JsArena {
                     o.prop_hashes.clear();
                     o.hash_buckets.clear();
                 }
-                o.regex_data.reset();
+                o.regex_ptr = nullptr;
                 o.frozen = false;
             }
         }
@@ -1282,29 +1358,21 @@ struct JsArena {
     }
 };
 
-inline JsArena& tls_js_arena() {
-    thread_local JsArena arena;
-    return arena;
-}
-
-struct JsArenaScope {
-    JsArena& arena;
-    JsArenaScope() : arena(tls_js_arena()) { ++arena.active_depth; }
-    ~JsArenaScope() {
-        if (--arena.active_depth == 0) arena.reset();
-    }
-};
+struct JsThreadRuntime;
+inline JsThreadRuntime& tls_js_runtime();
+inline JsArena& tls_js_arena();
+[[nodiscard]] const FastRegExp* js_get_cached_regexp_ptr(std::string_view pat, bool icase);
 
 JsVal JsObj::get(std::string_view k) const {
     if (const std::size_t idx = find_idx(k); idx != std::string_view::npos) {
         return props[idx].second;
     }
-    if (regex_data) {
-        if (k == "source") return JsVal{&regex_data->source};
+    if (regex_ptr) {
+        if (k == "source") return JsVal{&regex_ptr->source};
         if (k == "test") {
             JsFn* tf = tls_js_arena().new_fn();
-            auto re = regex_data;
-            tf->native_closure = [re = std::move(re)](RuntimeLimits& l, std::span<const JsVal> ta) -> JsVal {
+            const FastRegExp* re = regex_ptr;
+            tf->native_closure = [re](RuntimeLimits& l, std::span<const JsVal> ta) -> JsVal {
                 if (ta.empty()) { l.tick(0); return JsVal{re->test({}, &l)}; }
                 if (ta[0].is_str()) {
                     const auto& s = ta[0].as_str_unchecked();
@@ -1357,13 +1425,57 @@ enum class MethodId : std::uint8_t {
     return MethodId::None;
 }
 
+[[nodiscard]] constexpr std::string_view method_id_name(MethodId m) noexcept {
+    switch (m) {
+        case MethodId::Trim: return "trim";
+        case MethodId::ToLowerCase: return "toLowerCase";
+        case MethodId::ToUpperCase: return "toUpperCase";
+        case MethodId::StartsWith: return "startsWith";
+        case MethodId::EndsWith: return "endsWith";
+        case MethodId::Includes: return "includes";
+        case MethodId::IndexOf: return "indexOf";
+        case MethodId::Slice: return "slice";
+        case MethodId::Substring: return "substring";
+        case MethodId::Replace: return "replace";
+        case MethodId::ReplaceAll: return "replaceAll";
+        case MethodId::Split: return "split";
+        case MethodId::Join: return "join";
+        case MethodId::Push: return "push";
+        case MethodId::Map: return "map";
+        case MethodId::Filter: return "filter";
+        case MethodId::Every: return "every";
+        case MethodId::Test: return "test";
+        case MethodId::Length: return "length";
+        default: return "";
+    }
+}
+
 constexpr std::uint16_t kNoSlot = 0xFFFFu;
 constexpr std::size_t kNoPc = std::numeric_limits<std::size_t>::max();
+constexpr std::uint16_t kGlobalMissingFlag = 0x8000u;
+
+// Compile-time resolution of immutable sandbox stdlib globals:
+//   0..7 -> JsStdlib::entries[0..7]
+//   8    -> undefined (undefined/Date/Temporal/SharedArrayBuffer/Atomics)
+//   -1   -> unknown (ReferenceError on read; "undefined" on typeof)
+[[nodiscard]] constexpr int resolve_js_stdlib_slot(std::string_view name) noexcept {
+    if (name == "Error") return 0;
+    if (name == "String") return 1;
+    if (name == "Number") return 2;
+    if (name == "RegExp") return 3;
+    if (name == "JSON") return 4;
+    if (name == "Object") return 5;
+    if (name == "Reflect") return 6;
+    if (name == "Math") return 7;
+    if (name == "undefined" || name == "Date" || name == "Temporal" ||
+        name == "SharedArrayBuffer" || name == "Atomics") return 8;
+    return -1;
+}
 
 enum class Op : std::uint8_t {
     LoadUndef, LoadNull, LoadBool, LoadK, Move,
-    GetGlobal,       // R[a] = stdlib.get(names[b]) or throw ReferenceError
-    TypeofGlobal,    // R[a] = typeof(stdlib.try_get(names[b])) (never throws!)
+    GetGlobal,       // if (b & 0x8000) throw Ref(names[b&0x7FFF]) else R[a] = stdlib.entries[b]
+    TypeofGlobal,    // R[a] = kTypeofGlobalStr[b] (0=undef, 1=function, 2=object)
     ThrowConst,      // throw TypeError: Assignment to constant variable
     ThrowRef,        // throw ReferenceError in strict mode: names[a]
 
@@ -1398,7 +1510,10 @@ enum class Op : std::uint8_t {
 
     Closure,         // R[a] = make closure(sub_protos[b])
     Call,            // call R[a](R[a+1..a+b]) -> R[a] (c unused)
-    CallMethod,      // R[a] = method(R[a], names[b], R[a+1..a+c], flags=MethodId) (opt in high bit of flags!)
+    Call1,           // direct 1-arg call: R[a] = R[b](R[c]) (zero Move setup!)
+    CallMethod,      // R[a] = method(R[a], names[b], R[a+1..a+c], flags=MethodId|opt)
+    CallMethod0,     // direct 0-arg method: R[a] = R[b].names[c]() (flags=MethodId|opt)
+    CallMethod1,     // direct 1-arg known method: R[a] = R[b].mid(R[c]) (flags=MethodId|opt)
     Return,          // return R[a] (or undef if b == 0)
     ExportDefault,   // *out_export = R[a]
 
@@ -1463,6 +1578,13 @@ struct JsFastModK {
 }
 
 struct JsProto {
+    struct StaticExport {
+        bool valid = false;
+        bool has_id = false;
+        bool has_only_pure_keys = false;
+        std::string id;
+        std::vector<std::pair<std::string, std::shared_ptr<const JsProto>>> hooks;
+    };
     std::vector<Instr> code;
     std::vector<JsVal> consts;
     std::vector<JsFastModK> const_fastmod;
@@ -1474,6 +1596,8 @@ struct JsProto {
     std::uint16_t num_params = 0;
     std::uint16_t max_regs = 0;
     std::uint16_t num_boxes = 0;
+    bool uses_param0 = false;
+    StaticExport static_export;
 };
 
 // =============================================================================
@@ -2304,7 +2428,7 @@ struct JsCompiler {
 
     std::uint16_t add_const_val(JsVal v) {
         for (std::size_t i = 0; i < proto->consts.size(); ++i) {
-            if (js_strict_eq(proto->consts[i], v)) return static_cast<std::uint16_t>(i);
+            if (proto->consts[i].raw_bits() == v.raw_bits()) return static_cast<std::uint16_t>(i);
         }
         auto idx = static_cast<std::uint16_t>(proto->consts.size());
         proto->consts.push_back(v);
@@ -2312,12 +2436,19 @@ struct JsCompiler {
         return idx;
     }
 
+    std::uint16_t add_const_num(double d) {
+        if (d >= -2147483648.0 && d <= 2147483647.0 && std::trunc(d) == d && !(d == 0.0 && std::signbit(d))) {
+            return add_const_val(JsVal::from_int(static_cast<std::int32_t>(d)));
+        }
+        return add_const_val(JsVal{d});
+    }
+
     std::uint16_t add_const(const JsAstLit& lit) {
         switch (lit.tag) {
             case JsTag::Undef: return add_const_val(JsVal{});
             case JsTag::Null: return add_const_val(JsVal{nullptr});
             case JsTag::Bool: return add_const_val(JsVal{lit.b});
-            case JsTag::Num: return add_const_val(JsVal{lit.num});
+            case JsTag::Num: return add_const_num(lit.num);
             case JsTag::Str: {
                 for (std::size_t i = 0; i < proto->consts.size(); ++i) {
                     if (proto->consts[i].is_str() && proto->consts[i].as_str_unchecked() == lit.str) {
@@ -2449,6 +2580,7 @@ struct JsCompiler {
         for (std::size_t i = parent->locals.size(); i > 0; --i) {
             const auto& lv = parent->locals[i - 1];
             if (lv.name == name) {
+                if (i == 1 && parent->proto->num_params >= 1) parent->proto->uses_param0 = true;
                 return std::pair{add_upval_desc(UpvalDesc{true, lv.slot}), lv.is_const};
             }
         }
@@ -2462,6 +2594,7 @@ struct JsCompiler {
         for (std::size_t i = locals.size(); i > 0; --i) {
             const auto& lv = locals[i - 1];
             if (lv.name == name) {
+                if (i == 1 && proto->num_params >= 1) proto->uses_param0 = true;
                 return ResolvedVar{lv.boxed ? VarKind::LocalBox : VarKind::LocalReg, lv.slot, lv.is_const};
             }
         }
@@ -2517,7 +2650,10 @@ struct JsCompiler {
                 } else if (rv.kind == VarKind::Upval) {
                     emit(Op::GetUpval, dst, rv.idx);
                 } else {
-                    emit(Op::GetGlobal, dst, rv.idx);
+                    const int slot = resolve_js_stdlib_slot(e.text);
+                    if (slot == 8) emit(Op::LoadUndef, dst);
+                    else if (slot >= 0) emit(Op::GetGlobal, dst, static_cast<std::uint16_t>(slot));
+                    else emit(Op::GetGlobal, dst, static_cast<std::uint16_t>(kGlobalMissingFlag | rv.idx));
                 }
                 return;
             }
@@ -2578,15 +2714,44 @@ struct JsCompiler {
                 // Boxed or upval postfix
                 compile_expr_to(*e.a, dst);
                 std::uint16_t nr = alloc_reg();
-                emit(is_dec ? Op::SubK : Op::AddK, nr, dst, add_const_val(JsVal{1.0}));
+                emit(is_dec ? Op::SubK : Op::AddK, nr, dst, add_const_num(1.0));
                 emit_store_var(rv, nr);
                 next_reg = saved;
                 return;
             }
             case Expr::Kind::Call: {
                 const std::size_t nargs = e.list.size();
+                auto is_stable_ident_reg = [&](const Expr& target, const Expr& other_arg) -> bool {
+                    if (target.kind != Expr::Kind::Ident) return false;
+                    const auto rv = resolve_var(target.text);
+                    if (rv.kind != VarKind::LocalReg) return false;
+                    if (rv.is_const) return true;
+                    return other_arg.kind == Expr::Kind::Ident || other_arg.kind == Expr::Kind::Lit;
+                };
                 // Direct method call fast path without allocating bound JsFn closure!
                 if (e.a->kind == Expr::Kind::Member || e.a->kind == Expr::Kind::OptMember) {
+                    const MethodId mid_enum = resolve_method_id(e.a->text);
+                    const std::uint8_t mid = static_cast<std::uint8_t>(mid_enum);
+                    const std::uint8_t opt_bit = (e.a->kind == Expr::Kind::OptMember) ? 0x80u : 0u;
+                    if (nargs == 0) {
+                        std::uint16_t recv_r = compile_expr_any(*e.a->a);
+                        emit(Op::CallMethod0, dst, recv_r, add_name(e.a->text), static_cast<std::uint8_t>(mid | opt_bit));
+                        next_reg = saved;
+                        return;
+                    }
+                    if (nargs == 1 && mid_enum != MethodId::None) {
+                        std::uint16_t recv_r;
+                        if (is_stable_ident_reg(*e.a->a, *e.list[0])) {
+                            recv_r = compile_expr_any(*e.a->a);
+                        } else {
+                            recv_r = alloc_reg();
+                            compile_expr_to(*e.a->a, recv_r);
+                        }
+                        std::uint16_t arg_r = compile_expr_any(*e.list[0]);
+                        emit(Op::CallMethod1, dst, recv_r, arg_r, static_cast<std::uint8_t>(mid | opt_bit));
+                        next_reg = saved;
+                        return;
+                    }
                     const std::uint16_t call_base = (dst >= saved) ? dst : next_reg;
                     if (call_base + 1 + nargs > next_reg) {
                         next_reg = static_cast<std::uint16_t>(call_base + 1 + nargs);
@@ -2596,11 +2761,22 @@ struct JsCompiler {
                     for (std::size_t i = 0; i < nargs; ++i) {
                         compile_expr_to(*e.list[i], static_cast<std::uint16_t>(call_base + 1 + i));
                     }
-                    const std::uint8_t mid = static_cast<std::uint8_t>(resolve_method_id(e.a->text));
-                    const std::uint8_t opt_bit = (e.a->kind == Expr::Kind::OptMember) ? 0x80u : 0u;
                     emit(Op::CallMethod, call_base, add_name(e.a->text), static_cast<std::uint16_t>(nargs),
                          static_cast<std::uint8_t>(mid | opt_bit));
                     if (call_base != dst) emit(Op::Move, dst, call_base);
+                    next_reg = saved;
+                    return;
+                }
+                if (nargs == 1) {
+                    std::uint16_t fn_r;
+                    if (is_stable_ident_reg(*e.a, *e.list[0])) {
+                        fn_r = compile_expr_any(*e.a);
+                    } else {
+                        fn_r = alloc_reg();
+                        compile_expr_to(*e.a, fn_r);
+                    }
+                    std::uint16_t arg_r = compile_expr_any(*e.list[0]);
+                    emit(Op::Call1, dst, fn_r, arg_r);
                     next_reg = saved;
                     return;
                 }
@@ -2623,7 +2799,11 @@ struct JsCompiler {
                     if (e.a->kind == Expr::Kind::Ident) {
                         auto rv = resolve_var(e.a->text);
                         if (rv.kind == VarKind::Global) {
-                            emit(Op::TypeofGlobal, dst, rv.idx);
+                            const int slot = resolve_js_stdlib_slot(e.a->text);
+                            std::uint16_t tk = 0; // "undefined"
+                            if (slot >= 0 && slot <= 3) tk = 1; // "function"
+                            else if (slot >= 4 && slot <= 7) tk = 2; // "object"
+                            emit(Op::TypeofGlobal, dst, tk);
                             return;
                         }
                     }
@@ -2917,7 +3097,7 @@ struct JsCompiler {
                         const std::size_t jloop = emit(Op::ForIncLeK, fused_reg, fused_lim_k, 0, fused_is_lt ? 1u : 0u);
                         patch_jmp(jloop, body_pc);
                     } else {
-                        emit(Op::AddK, fused_reg, fused_reg, add_const_val(JsVal{1.0}));
+                        emit(Op::AddK, fused_reg, fused_reg, add_const_num(1.0));
                         const std::size_t j_recheck = emit_cond_jmp_false(*s.expr);
                         const std::size_t jb = emit_jmp(Op::Jmp);
                         patch_jmp(jb, body_pc);
@@ -2944,7 +3124,7 @@ struct JsCompiler {
                     if (s.expr2->kind == Expr::Kind::Postfix && s.expr2->a->kind == Expr::Kind::Ident) {
                         auto rv = resolve_var(s.expr2->a->text);
                         if (rv.kind == VarKind::LocalReg && !rv.is_const) {
-                            emit(s.expr2->text == "--" ? Op::SubK : Op::AddK, rv.idx, rv.idx, add_const_val(JsVal{1.0}));
+                            emit(s.expr2->text == "--" ? Op::SubK : Op::AddK, rv.idx, rv.idx, add_const_num(1.0));
                         } else {
                             std::uint16_t dr = alloc_reg();
                             compile_expr_to(*s.expr2, dr);
@@ -3062,6 +3242,7 @@ struct JsCompiler {
         for (std::size_t i = 0; i < params.size(); ++i) {
             const std::uint16_t pr = param_regs[i];
             if (params[i].second) {
+                if (i == 0) proto->uses_param0 = true;
                 std::size_t j = emit_jmp(Op::JmpNotUndef, pr);
                 compile_expr_to(*params[i].second, pr);
                 patch_jmp(j, proto->code.size());
@@ -3081,37 +3262,93 @@ struct JsCompiler {
             for (const auto& st : body) compile_stmt(*st);
             emit(Op::Return, 0, 0);
         }
+        // Detect zero-side-effect pure static plugin module:
+        //   export default { id: "str", hooks: { "name": (...) => ... } };
+        // Eliminates module-body VM execution and temp JsObj/JsFn churn on every hook invocation!
+        if (!parent && params.empty() && !expr_body && body.size() == 1 &&
+            body[0]->kind == Stmt::Kind::ExportDefault &&
+            body[0]->expr && body[0]->expr->kind == Expr::Kind::ObjLit) {
+            bool ok = true;
+            bool has_id = false;
+            bool only_pure_keys = true;
+            std::string id_str;
+            std::vector<std::pair<std::string, std::shared_ptr<const JsProto>>> hooks;
+            std::size_t sub_idx = 0;
+            for (const auto& [k, ve] : body[0]->expr->obj_entries) {
+                if (k == "activate") { ok = false; break; }
+                if (k != "id" && k != "hooks") only_pure_keys = false;
+                if (k == "id") {
+                    if (ve->kind == Expr::Kind::Lit && ve->lit.is_str()) {
+                        has_id = true;
+                        id_str = ve->lit.str;
+                    } else {
+                        ok = false; break;
+                    }
+                } else if (k == "hooks") {
+                    if (ve->kind != Expr::Kind::ObjLit) { ok = false; break; }
+                    for (const auto& [hk, hve] : ve->obj_entries) {
+                        if (hve->kind != Expr::Kind::FnExpr || sub_idx >= proto->sub_protos.size()) {
+                            ok = false; break;
+                        }
+                        const auto& hp = proto->sub_protos[sub_idx++];
+                        if (!hp->upval_descs.empty()) { ok = false; break; }
+                        bool replaced = false;
+                        for (auto& [ek, ep] : hooks) {
+                            if (ek == hk) { ep = hp; replaced = true; break; }
+                        }
+                        if (!replaced) hooks.emplace_back(hk, hp);
+                    }
+                    if (!ok) break;
+                } else if (ve->kind == Expr::Kind::Lit) {
+                    // Pure literal metadata property (ignored by hook lookup)
+                } else {
+                    ok = false; break;
+                }
+            }
+            if (ok && sub_idx == proto->sub_protos.size()) {
+                proto->static_export.valid = true;
+                proto->static_export.has_id = has_id;
+                proto->static_export.has_only_pure_keys = only_pure_keys;
+                proto->static_export.id = std::move(id_str);
+                proto->static_export.hooks = std::move(hooks);
+            }
+        }
         return proto;
     }
 };
 
 // =============================================================================
-// Thread-Local 64-Slot Compiled JS Module Cache
+// Thread-Local 64-Slot Compiled JS Module Cache (non-owning hit, zero atomic ops!)
 // =============================================================================
-[[nodiscard]] std::shared_ptr<const JsProto> compile_cached_js(std::string_view source) {
+struct JsProtoCache {
     struct Entry {
         std::uint64_t hash = 0;
         std::string source;
         std::shared_ptr<const JsProto> proto;
     };
-    thread_local std::array<Entry, 64> cache{};
-    const std::uint64_t h = js_hash_str(source);
-    Entry& e = cache[h & 63u];
-    if (e.hash == h && e.proto && e.source == source) [[likely]] {
-        return e.proto;
+    std::array<Entry, 64> slots{};
+
+    [[nodiscard]] const JsProto* get_or_compile_ptr(std::string_view source, std::shared_ptr<const JsProto>& overflow_owner) {
+        const std::uint64_t h = js_hash_str(source);
+        Entry& e = slots[h & 63u];
+        if (e.hash == h && e.proto && e.source == source) [[likely]] {
+            return e.proto.get();
+        }
+        auto toks = tokenize(source);
+        JsParser parser(std::move(toks));
+        auto stmts = parser.parse_module();
+        JsCompiler comp;
+        auto proto = comp.compile_function({}, nullptr, stmts);
+        if (source.size() <= 65536) {
+            e.hash = h;
+            e.source.assign(source);
+            e.proto = std::move(proto);
+            return e.proto.get();
+        }
+        overflow_owner = std::move(proto);
+        return overflow_owner.get();
     }
-    auto toks = tokenize(source);
-    JsParser parser(std::move(toks));
-    auto stmts = parser.parse_module();
-    JsCompiler comp;
-    auto proto = comp.compile_function({}, nullptr, stmts);
-    if (source.size() <= 65536) {
-        e.hash = h;
-        e.source.assign(source);
-        e.proto = proto;
-    }
-    return proto;
-}
+};
 
 // =============================================================================
 // Forward declarations & String/Array Method Dispatch
@@ -3437,8 +3674,15 @@ void append_js_json(const JsVal& v, std::string& out, int depth = 0) {
         else out.append("false", 5);
         return;
     }
-    if (v.is_num()) {
-        const double d = v.as_num_unchecked();
+    if (v.is_int()) {
+        char buf[16];
+        auto [p, ec] = std::to_chars(buf, buf + sizeof(buf), v.as_int_unchecked());
+        (void)ec;
+        out.append(buf, static_cast<std::size_t>(p - buf));
+        return;
+    }
+    if (v.is_double()) {
+        const double d = v.as_double_unchecked();
         if (!std::isfinite(d)) {
             out.append("null", 4);
             return;
@@ -3508,39 +3752,28 @@ JsVal make_native_fn(NativeFnPtr p, JsArena& arena) {
 }
 
 struct JsStdlib {
-    std::vector<std::pair<std::string, JsVal>> entries;
-
-    [[nodiscard]] std::optional<JsVal> try_get(std::string_view name) const {
-        for (const auto& [k, v] : entries) {
-            if (k == name) return v;
-        }
-        if (name == "undefined" || name == "Date" || name == "Temporal" ||
-            name == "SharedArrayBuffer" || name == "Atomics") {
-            return JsVal{};
-        }
-        return std::nullopt;
-    }
+    std::array<JsVal, 8> slot_vals{};
 
     static JsStdlib build() {
         JsArena& sa = stdlib_js_arena();
         JsStdlib g;
-        g.entries.emplace_back("Error", make_native_fn([](RuntimeLimits&, std::span<const JsVal> args) -> JsVal {
+        g.slot_vals[0] = make_native_fn([](RuntimeLimits&, std::span<const JsVal> args) -> JsVal {
             if (args.empty()) return JsVal{&kJsStrError};
             if (args[0].is_str()) return args[0];
             return JsVal{tls_js_arena().new_string(args[0].to_str())};
-        }, sa));
-        g.entries.emplace_back("String", make_native_fn([](RuntimeLimits&, std::span<const JsVal> args) -> JsVal {
+        }, sa);
+        g.slot_vals[1] = make_native_fn([](RuntimeLimits&, std::span<const JsVal> args) -> JsVal {
             if (args.empty()) return JsVal{&kJsStrEmpty};
             if (args[0].is_str()) return args[0];
             return JsVal{tls_js_arena().new_string(args[0].to_str())};
-        }, sa));
-        g.entries.emplace_back("Number", make_native_fn([](RuntimeLimits&, std::span<const JsVal> args) -> JsVal {
-            if (args.empty()) return JsVal{0.0};
+        }, sa);
+        g.slot_vals[2] = make_native_fn([](RuntimeLimits&, std::span<const JsVal> args) -> JsVal {
+            if (args.empty()) return JsVal::from_int(0);
             if (args[0].is_num()) return args[0];
-            if (args[0].is_bool()) return JsVal{args[0].as_bool_unchecked() ? 1.0 : 0.0};
+            if (args[0].is_bool()) return JsVal::from_int(args[0].as_bool_unchecked() ? 1 : 0);
             return JsVal{std::strtod(args[0].to_str().c_str(), nullptr)};
-        }, sa));
-        g.entries.emplace_back("RegExp", make_native_fn([](RuntimeLimits&, std::span<const JsVal> args) -> JsVal {
+        }, sa);
+        g.slot_vals[3] = make_native_fn([](RuntimeLimits&, std::span<const JsVal> args) -> JsVal {
             std::string pat_tmp, flags_tmp;
             std::string_view pat;
             if (!args.empty()) {
@@ -3556,9 +3789,9 @@ struct JsStdlib {
                 icase = (fl.find('i') != std::string_view::npos);
             }
             JsObj* re_obj = tls_js_arena().new_obj();
-            re_obj->regex_data = get_cached_regexp(pat, icase);
+            re_obj->regex_ptr = js_get_cached_regexp_ptr(pat, icase);
             return JsVal{re_obj};
-        }, sa));
+        }, sa);
 
         JsObj* json_ns = sa.new_obj();
         json_ns->set("parse", make_native_fn([](RuntimeLimits&, std::span<const JsVal> args) -> JsVal {
@@ -3572,7 +3805,7 @@ struct JsStdlib {
             return JsVal{tls_js_arena().new_string(stringify_js_to_json(args[0]))};
         }, sa));
         json_ns->frozen = true;
-        g.entries.emplace_back("JSON", JsVal{json_ns});
+        g.slot_vals[4] = JsVal{json_ns};
 
         JsVal keys_fn = make_native_fn([](RuntimeLimits&, std::span<const JsVal> args) -> JsVal {
             JsArena& arena = tls_js_arena();
@@ -3598,12 +3831,12 @@ struct JsStdlib {
         }, sa));
         obj_ns->set("keys", keys_fn);
         obj_ns->frozen = true;
-        g.entries.emplace_back("Object", JsVal{obj_ns});
+        g.slot_vals[5] = JsVal{obj_ns};
 
         JsObj* reflect_ns = sa.new_obj();
         reflect_ns->set("ownKeys", keys_fn);
         reflect_ns->frozen = true;
-        g.entries.emplace_back("Reflect", JsVal{reflect_ns});
+        g.slot_vals[6] = JsVal{reflect_ns};
 
         JsObj* math_ns = sa.new_obj();
         math_ns->set("floor", make_native_fn([](RuntimeLimits&, std::span<const JsVal> a) -> JsVal {
@@ -3638,7 +3871,7 @@ struct JsStdlib {
             throw JsError("unavailable");
         }, sa));
         math_ns->frozen = true;
-        g.entries.emplace_back("Math", JsVal{math_ns});
+        g.slot_vals[7] = JsVal{math_ns};
         return g;
     }
 };
@@ -3648,8 +3881,14 @@ const JsStdlib& js_stdlib() {
     return inst;
 }
 
+const std::string* const kJsTypeofGlobalStr[3] = {
+    &kJsStrUndefined,
+    &kJsStrFunction,
+    &kJsStrObject,
+};
+
 // =============================================================================
-// Register-Frame Bytecode VM (Zero Heap Allocs per Call/Loop, Zero-EH Flow!)
+// Register-Pinned [[clang::musttail]] 70-Opcode Zero-Frame Leaf JS VM Kernel
 // =============================================================================
 struct ActiveTry {
     const TryDesc* desc = nullptr;
@@ -3665,9 +3904,12 @@ struct ActiveTry {
 struct JsVmFrame {
     const JsProto* proto = nullptr;
     const JsFn* fn = nullptr;
-    std::size_t pc = 0;
+    const Instr* ret_ip = nullptr;
+    JsVal* regs = nullptr;
+    const JsVal* consts = nullptr;
     std::size_t base = 0;
     std::uint16_t ret_slot = 0;
+    std::uint8_t fast_ret = 0; // 1 iff !entry_cf && num_boxes == 0 && tries.empty()
     std::uint64_t owned_str_mask = 0;
     std::vector<JsVal*> boxes;
     std::vector<ActiveTry> tries;
@@ -3678,1059 +3920,1774 @@ struct JsVmPool {
     std::array<JsVmFrame, MaxRecursionDepth + 6> frames{};
     std::size_t active_top = 0;
     std::size_t active_fp = 0;
-    JsVmPool() { stack.resize(1024); }
+    JsVmPool() { stack.assign(1024, JsVal{}); }
 };
 
-#if defined(__clang__)
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wgnu-label-as-value"
-#elif defined(__GNUC__)
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wpedantic"
-#endif
+struct JsThreadRuntime {
+    JsArena arena;
+    JsProtoCache proto_cache;
+    JsRegExpCache re_cache;
+    JsVmPool pool;
+};
 
-struct JsVmRunState {
-    JsVmPool& pool;
+inline JsThreadRuntime& tls_js_runtime() {
+    thread_local JsThreadRuntime rt;
+    return rt;
+}
+
+inline JsArena& tls_js_arena() {
+    return tls_js_runtime().arena;
+}
+
+[[nodiscard]] const FastRegExp* js_get_cached_regexp_ptr(std::string_view pat, bool icase) {
+    JsThreadRuntime& rt = tls_js_runtime();
+    return rt.re_cache.get_or_compile_ptr(pat, icase, rt.arena.active_depth > 0);
+}
+
+struct JsArenaScope {
+    JsThreadRuntime& rt;
     JsArena& arena;
-    const JsStdlib& stdlib;
-    RuntimeLimits& lim;
-    std::optional<JsVal>* out_export;
-    std::size_t entry_fp;
-    std::size_t& fp;
-    std::size_t& high_water;
-    std::size_t& max_fp_used;
-
-    void ensure_stack(std::size_t needed) {
-        if (needed > pool.stack.size()) [[unlikely]] {
-            if (needed > 32768) throw JsError("JS stack overflow", true);
-            pool.stack.resize(std::max(pool.stack.size() * 2, needed + 64));
+    JsArenaScope() : rt(tls_js_runtime()), arena(rt.arena) { ++arena.active_depth; }
+    ~JsArenaScope() {
+        if (--arena.active_depth == 0) {
+            arena.reset();
+            rt.re_cache.clear_retired();
         }
-        if (needed > high_water) high_water = needed;
+    }
+};
+
+struct JsVmState {
+    std::uint64_t owned_str_mask = 0;  // offset 0
+    JsVmFrame* cf = nullptr;           // offset 8
+    const JsProto* pr = nullptr;       // offset 16
+    const JsFastModK* fastmod = nullptr; // offset 24
+    JsVal* stack_end = nullptr;        // offset 32
+    JsVal* high_water_ptr = nullptr;   // offset 40
+    JsVmFrame* frames_limit = nullptr; // offset 48
+    JsVmFrame* entry_cf = nullptr;     // offset 56
+    JsVmFrame* max_cf_used = nullptr;  // offset 64
+    JsVmFrame* frames_base = nullptr;  // offset 72
+    JsVal* stack_base = nullptr;       // offset 80
+    const JsVal* stdlib_vals = nullptr;// offset 88
+    JsVmPool* pool = nullptr;
+    JsArena* arena = nullptr;
+    RuntimeLimits* lim = nullptr;
+    std::optional<JsVal>* out_export = nullptr;
+    std::size_t entry_rec = 0;
+    std::ptrdiff_t step_batch = 0;
+    std::ptrdiff_t steps_rem = 0;
+    JsVal ret_val{};
+
+    [[nodiscard]] inline std::size_t cur_fp() const noexcept {
+        return static_cast<std::size_t>(cf - frames_base);
+    }
+
+    [[nodiscard]] inline std::size_t high_water_count() const noexcept {
+        const auto diff = reinterpret_cast<std::uintptr_t>(high_water_ptr) -
+                          reinterpret_cast<std::uintptr_t>(stack_base);
+        return static_cast<std::size_t>(diff / sizeof(JsVal));
+    }
+
+    inline void sync_rec() noexcept {
+        lim->recursion = entry_rec + static_cast<std::size_t>(cf - entry_cf);
+    }
+
+    inline void refresh_stack_ptrs() noexcept {
+        JsVal* sb = pool->stack.data();
+        if (sb != stack_base) [[unlikely]] {
+            const std::size_t hw = high_water_count();
+            stack_base = sb;
+            high_water_ptr = sb + hw;
+        }
+        stack_end = stack_base + pool->stack.size();
+        if (cf != nullptr) {
+            for (JsVmFrame* f = frames_base; f <= cf; ++f) f->regs = stack_base + f->base;
+        }
+    }
+
+    inline void ensure_stack(std::size_t needed) {
+        if (needed > pool->stack.size()) [[unlikely]] {
+            if (needed > 32768) throw JsError("JS stack overflow", true);
+            const std::size_t hw = high_water_count();
+            pool->stack.resize(std::max(pool->stack.size() * 2, needed + 64), JsVal{});
+            stack_base = pool->stack.data();
+            stack_end = stack_base + pool->stack.size();
+            high_water_ptr = stack_base + std::max(hw, needed);
+            if (cf != nullptr) {
+                for (JsVmFrame* f = frames_base; f <= cf; ++f) f->regs = stack_base + f->base;
+            }
+            return;
+        }
+        JsVal* need_ptr = stack_base + needed;
+        if (need_ptr > high_water_ptr) high_water_ptr = need_ptr;
+    }
+
+    inline std::ptrdiff_t reload_steps() noexcept {
+        if (lim->statements >= MaxStatements) [[unlikely]] {
+            steps_rem = 1;
+            step_batch = 1;
+            return 1;
+        }
+        const std::ptrdiff_t batch = static_cast<std::ptrdiff_t>(
+            std::min<std::size_t>(4096uz, (MaxStatements - lim->statements) + 1uz));
+        steps_rem = batch;
+        step_batch = batch;
+        return batch;
+    }
+
+    inline void sync_steps(std::ptrdiff_t cur_rem) noexcept {
+        const std::ptrdiff_t used = step_batch - cur_rem;
+        if (used > 0) lim->statements += static_cast<std::size_t>(used);
+        steps_rem = cur_rem;
+        step_batch = cur_rem;
+        sync_rec();
+        const std::size_t fp = cur_fp();
+        pool->active_top = cf->base + cf->proto->max_regs;
+        pool->active_fp = fp + 1;
     }
 
     void init_frame(std::size_t fidx, const JsFn* fn, std::size_t base, std::size_t nargs,
                     std::uint16_t ret_slot, const JsVal* ext_args) {
-        if (fidx > max_fp_used) max_fp_used = fidx;
-        JsVmFrame& f = pool.frames[fidx];
-        const JsProto* pr = fn->proto;
-        f.proto = pr;
+        JsVmFrame* fp_ptr = frames_base + fidx;
+        if (fp_ptr > max_cf_used) max_cf_used = fp_ptr;
+        JsVmFrame& f = *fp_ptr;
+        const JsProto* fpr = fn->proto;
+        f.proto = fpr;
         f.fn = fn;
-        f.pc = 0;
+        f.ret_ip = fpr->code.data();
+        f.consts = fpr->consts.data();
         f.base = base;
         f.ret_slot = ret_slot;
-        ensure_stack(base + pr->max_regs + 4);
+        f.owned_str_mask = 0;
+        ensure_stack(base + fpr->max_regs + 4);
+        f.regs = stack_base + base;
         if (ext_args != nullptr) {
-            const std::size_t copy_n = std::min<std::size_t>(nargs, pr->num_params);
-            for (std::size_t i = 0; i < copy_n; ++i) pool.stack[base + i] = ext_args[i];
+            const std::size_t copy_n = std::min<std::size_t>(nargs, fpr->num_params);
+            for (std::size_t i = 0; i < copy_n; ++i) stack_base[base + i] = ext_args[i];
         }
-        for (std::size_t i = nargs; i < pr->num_params; ++i) pool.stack[base + i].set_undef();
-        if (pr->num_boxes > 0) [[unlikely]] f.boxes.resize(pr->num_boxes);
+        for (std::size_t i = nargs; i < fpr->num_params; ++i) stack_base[base + i].set_undef();
+        if (fpr->num_boxes > 0) [[unlikely]] f.boxes.resize(fpr->num_boxes);
         else if (!f.boxes.empty()) f.boxes.clear();
         if (!f.tries.empty()) f.tries.clear();
-        pool.active_top = base + pr->max_regs;
-        pool.active_fp = fidx + 1;
+        f.fast_ret = (fp_ptr != entry_cf && fpr->num_boxes == 0) ? 1u : 0u;
+        pool->active_top = base + fpr->max_regs;
+        pool->active_fp = fidx + 1;
     }
 
-    std::optional<JsVal> try_return(JsVal ret_val) {
-        JsVmFrame& cf = pool.frames[fp];
-        while (!cf.tries.empty()) {
-            ActiveTry& tr = cf.tries.back();
+    std::optional<JsVal> try_return(JsVal rv) {
+        JsVmFrame& cur = *cf;
+        while (!cur.tries.empty()) {
+            ActiveTry& tr = cur.tries.back();
             if (!tr.in_finally && tr.desc->finally_pc != kNoPc) {
                 tr.in_finally = true;
                 tr.pending = ActiveTry::Pending::Return;
-                tr.pending_val = ret_val;
-                cf.pc = tr.desc->finally_pc;
+                tr.pending_val = rv;
+                cur.ret_ip = cur.proto->code.data() + tr.desc->finally_pc;
+                cur.fast_ret = 0;
                 return std::nullopt;
             }
-            cf.tries.pop_back();
+            cur.tries.pop_back();
         }
-        if (fp == entry_fp) return ret_val;
-        const std::uint16_t ret_slot = cf.ret_slot;
-        --lim.recursion;
-        --fp;
-        JsVmFrame& caller = pool.frames[fp];
-        pool.stack[caller.base + ret_slot] = ret_val;
-        pool.active_top = caller.base + caller.proto->max_regs;
-        pool.active_fp = fp + 1;
+        if (cf == entry_cf) return rv;
+        const std::uint16_t ret_slot = cur.ret_slot;
+        if (cur.proto->num_boxes != 0) cur.boxes.clear();
+        --cf;
+        sync_rec();
+        JsVmFrame& caller = *cf;
+        caller.regs[ret_slot] = rv;
+        pr = caller.proto;
+        fastmod = pr->const_fastmod.data();
+        owned_str_mask = caller.owned_str_mask;
+        if (owned_str_mask != 0ULL && ret_slot < 64) owned_str_mask &= ~(1ULL << ret_slot);
+        pool->active_top = caller.base + pr->max_regs;
+        pool->active_fp = cur_fp() + 1;
         return std::nullopt;
     }
 
     void try_jump(std::size_t target_pc, std::uint16_t max_unwind) {
-        JsVmFrame& cf = pool.frames[fp];
-        for (std::uint16_t u = 0; u < max_unwind && !cf.tries.empty(); ++u) {
-            ActiveTry& tr = cf.tries.back();
+        JsVmFrame& cur = *cf;
+        for (std::uint16_t u = 0; u < max_unwind && !cur.tries.empty(); ++u) {
+            ActiveTry& tr = cur.tries.back();
             if (!tr.in_finally && tr.desc->finally_pc != kNoPc) {
                 tr.in_finally = true;
                 tr.pending = ActiveTry::Pending::Jump;
                 tr.pending_unwind = static_cast<std::uint16_t>(max_unwind - 1 - u);
                 tr.pending_pc = target_pc;
-                cf.pc = tr.desc->finally_pc;
+                cur.ret_ip = cur.proto->code.data() + tr.desc->finally_pc;
+                cur.fast_ret = 0;
                 return;
             }
-            cf.tries.pop_back();
+            cur.tries.pop_back();
         }
-        cf.pc = target_pc;
+        cur.ret_ip = cur.proto->code.data() + target_pc;
+        if (cur.tries.empty()) cur.fast_ret = (cf != entry_cf && cur.proto->num_boxes == 0) ? 1u : 0u;
+    }
+
+    bool handle_error(const JsError& err) {
+        if (err.uncatchable) return false;
+        refresh_stack_ptrs();
+        while (true) {
+            JsVmFrame& cur = *cf;
+            while (!cur.tries.empty()) {
+                ActiveTry& tr = cur.tries.back();
+                if (!tr.in_catch && !tr.in_finally && tr.desc->catch_pc != kNoPc) {
+                    tr.in_catch = true;
+                    if (tr.desc->catch_slot != kNoSlot) {
+                        JsObj* eobj = arena->new_obj(1);
+                        eobj->set("message", JsVal{arena->new_string(err.what())});
+                        if (tr.desc->catch_boxed) {
+                            cur.boxes[tr.desc->catch_slot] = arena->new_box(JsVal{eobj});
+                        } else {
+                            cur.regs[tr.desc->catch_slot].set_obj(eobj);
+                        }
+                    }
+                    cur.ret_ip = cur.proto->code.data() + tr.desc->catch_pc;
+                    cur.fast_ret = 0;
+                    pr = cur.proto;
+                    fastmod = pr->const_fastmod.data();
+                    owned_str_mask = 0;
+                    return true;
+                }
+                if (!tr.in_finally && tr.desc->finally_pc != kNoPc) {
+                    tr.in_finally = true;
+                    tr.pending = ActiveTry::Pending::Throw;
+                    tr.pending_err = err.what();
+                    cur.ret_ip = cur.proto->code.data() + tr.desc->finally_pc;
+                    cur.fast_ret = 0;
+                    pr = cur.proto;
+                    fastmod = pr->const_fastmod.data();
+                    owned_str_mask = 0;
+                    return true;
+                }
+                cur.tries.pop_back();
+            }
+            if (cf == entry_cf) return false;
+            if (!cur.boxes.empty()) cur.boxes.clear();
+            --cf;
+            sync_rec();
+            pr = cf->proto;
+            fastmod = pr->const_fastmod.data();
+            owned_str_mask = 0;
+            pool->active_top = cf->base + pr->max_regs;
+            pool->active_fp = cur_fp() + 1;
+        }
     }
 };
 
-// Zero-try/catch computed-goto dispatch kernel with back-edge/call fuel accounting!
-// Neither ip nor steps_rem is ever address-taken -> LLVM keeps all hot VM state in pure hardware registers!
-[[gnu::noinline]] JsVal js_vm_dispatch_inner(JsVmRunState& st) {
-    JsVmPool& pool = st.pool;
-    JsArena& arena = st.arena;
-    const JsStdlib& stdlib = st.stdlib;
-    RuntimeLimits& lim = st.lim;
-    std::optional<JsVal>* out_export = st.out_export;
-    const std::size_t entry_fp = st.entry_fp;
+using JsOpHandler = void (*)(
+    const Instr* ip,
+    JsVal* regs,
+    const JsVal* consts,
+    std::ptrdiff_t steps_rem,
+    std::uint64_t ins_raw,
+    JsVmState* st);
 
-    std::size_t fp = st.fp;
-    JsVmFrame* cf = &pool.frames[fp];
-    const JsProto* pr = cf->proto;
-    const Instr* code = pr->code.data();
-    const Instr* ip = code + cf->pc;
-    const JsVal* consts = pr->consts.data();
-    JsVal* regs = pool.stack.data() + cf->base;
-    std::uint64_t owned_str_mask = 0;
-    auto clear_owned = [&](std::uint16_t r) noexcept {
-        if (r < 64) owned_str_mask &= ~(1ULL << r);
-    };
-    auto set_owned = [&](std::uint16_t r) noexcept {
-        if (r < 64) owned_str_mask |= (1ULL << r);
-    };
-    auto clear_owned_range = [&](std::uint16_t start, std::uint16_t count) noexcept {
+extern const JsOpHandler kJsOpTable[static_cast<std::size_t>(Op::Throw) + 1];
+
+#if defined(__clang__) && __has_cpp_attribute(clang::musttail)
+#define JS_MUSTTAIL [[clang::musttail]]
+#else
+#define JS_MUSTTAIL
+#endif
+
+#define JS_DISPATCH_ARGS \
+    const Instr* ip, JsVal* regs, const JsVal* consts, std::ptrdiff_t steps_rem, std::uint64_t ins_raw, JsVmState* st
+
+#define JS_NEXT()                                                                                  \
+    do {                                                                                           \
+        const std::uint64_t next_raw_ = std::bit_cast<std::uint64_t>(*ip);                         \
+        const std::size_t next_op_ = static_cast<std::size_t>(std::bit_cast<Instr>(next_raw_).op); \
+        JS_MUSTTAIL return kJsOpTable[next_op_](ip + 1, regs, consts, steps_rem, next_raw_, st);   \
+    } while (0)
+
+[[gnu::always_inline]] inline void js_clear_owned(JsVmState* st, std::uint16_t r) noexcept {
+    if (st->owned_str_mask != 0ULL) [[unlikely]] {
+        if (r < 64) st->owned_str_mask &= ~(1ULL << r);
+    }
+}
+
+[[gnu::always_inline]] inline void js_clear_owned_range(JsVmState* st, std::uint16_t start, std::uint16_t count) noexcept {
+    if (st->owned_str_mask != 0ULL) [[unlikely]] {
         for (std::uint16_t k = 0; k < count; ++k) {
             const std::uint16_t r = static_cast<std::uint16_t>(start + k);
             if (r >= 64) break;
-            owned_str_mask &= ~(1ULL << r);
+            st->owned_str_mask &= ~(1ULL << r);
         }
-    };
-    auto append_val_to_str = [](std::string& dst, const JsVal& v) {
-        if (v.is_str()) {
-            dst.append(v.as_str_unchecked());
-        } else if (v.is_num()) {
-            const double d = v.as_num_unchecked();
-            if (std::floor(d) == d && std::abs(d) < 1e15) {
-                char buf[32];
-                auto [p, ec] = std::to_chars(buf, buf + sizeof(buf), static_cast<std::int64_t>(d));
-                (void)ec;
-                dst.append(buf, static_cast<std::size_t>(p - buf));
-            } else {
-                dst.append(v.to_str());
-            }
+    }
+}
+
+[[gnu::always_inline]] inline void js_set_owned(JsVmState* st, std::uint16_t r) noexcept {
+    if (r < 64) st->owned_str_mask |= (1ULL << r);
+}
+
+[[gnu::noinline, gnu::cold]] void js_throw_error(JsVmState* st, std::ptrdiff_t steps_rem, const char* msg, bool uncatchable = false) {
+    st->sync_steps(steps_rem);
+    throw JsError(msg, uncatchable);
+}
+
+[[gnu::noinline, gnu::cold]] std::ptrdiff_t js_slow_step_check(JsVmState* st, std::ptrdiff_t steps_rem) {
+    st->sync_steps(steps_rem);
+    if (st->lim->statements > MaxStatements) [[unlikely]] throw JsError("Statement budget exceeded", true);
+    if (fast_monotonic_ticks() > st->lim->deadline_ticks) [[unlikely]] throw JsError("Execution timeout", true);
+    return st->reload_steps();
+}
+
+[[gnu::noinline, gnu::cold]] static void op_StepCheck_slow(JS_DISPATCH_ARGS) {
+    (void)ins_raw;
+    steps_rem = js_slow_step_check(st, steps_rem);
+    JS_NEXT();
+}
+
+[[gnu::noinline]] void js_append_val_to_str(std::string& dst, const JsVal& v) {
+    if (v.is_str()) {
+        dst.append(v.as_str_unchecked());
+    } else if (v.is_int()) {
+        char buf[16];
+        auto [p, ec] = std::to_chars(buf, buf + sizeof(buf), v.as_int_unchecked());
+        (void)ec;
+        dst.append(buf, static_cast<std::size_t>(p - buf));
+    } else if (v.is_double()) {
+        const double d = v.as_double_unchecked();
+        if (std::floor(d) == d && std::abs(d) < 1e15) {
+            char buf[32];
+            auto [p, ec] = std::to_chars(buf, buf + sizeof(buf), static_cast<std::int64_t>(d));
+            (void)ec;
+            dst.append(buf, static_cast<std::size_t>(p - buf));
         } else {
             dst.append(v.to_str());
         }
-    };
+    } else {
+        dst.append(v.to_str());
+    }
+}
 
-    std::ptrdiff_t steps_rem = 0;
-    std::ptrdiff_t step_batch = 0;
+[[gnu::noinline, gnu::cold]] static void op_GetGlobal_slow(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    st->sync_steps(steps_rem);
+    throw JsError("ReferenceError: " + st->pr->names[ins.b & 0x7FFFu]);
+}
 
-    auto reload_steps = [&]() noexcept {
-        if (lim.statements >= MaxStatements) [[unlikely]] {
-            steps_rem = 1;
-            step_batch = 1;
-            return;
-        }
-        const std::ptrdiff_t batch = static_cast<std::ptrdiff_t>(
-            std::min<std::size_t>(4096uz, (MaxStatements - lim.statements) + 1uz));
-        steps_rem = batch;
-        step_batch = batch;
-    };
-    auto sync_steps = [&]() noexcept {
-        st.fp = fp;
-        cf->pc = static_cast<std::size_t>(ip - code);
-        const std::ptrdiff_t used = step_batch - steps_rem;
-        if (used > 0) lim.statements += static_cast<std::size_t>(used);
-        step_batch = steps_rem;
-        pool.active_top = cf->base + pr->max_regs;
-        pool.active_fp = fp + 1;
-    };
-    auto slow_step_check = [&]() {
-        sync_steps();
-        if (lim.statements > MaxStatements) [[unlikely]] throw JsError("Statement budget exceeded", true);
-        if (fast_monotonic_ticks() > lim.deadline_ticks) [[unlikely]] throw JsError("Execution timeout", true);
-        reload_steps();
-    };
-    auto charge_steps = [&](std::ptrdiff_t n) {
-        steps_rem -= n;
-        if (steps_rem <= 0) [[unlikely]] slow_step_check();
-    };
-    auto charge_mem = [&](std::size_t bytes) {
-        lim.approx_bytes += bytes;
-        if (lim.approx_bytes > MaxMemoryBytes) [[unlikely]] {
-            sync_steps();
-            throw JsError("Memory budget exceeded", true);
-        }
-    };
-    reload_steps();
-
-    Instr ins{};
-
-#if defined(__GNUC__) || defined(__clang__)
-    static constexpr std::size_t kNumOps = static_cast<std::size_t>(Op::Throw) + 1;
-    static_assert(kNumOps == 67);
-    static const void* const kDispatch[kNumOps] = {
-        &&L_LoadUndef, &&L_LoadNull, &&L_LoadBool, &&L_LoadK, &&L_Move,
-        &&L_GetGlobal, &&L_TypeofGlobal, &&L_ThrowConst, &&L_ThrowRef,
-        &&L_NewBox, &&L_LoadBox, &&L_StoreBox, &&L_GetUpval, &&L_SetUpval,
-        &&L_NewObj, &&L_NewArr, &&L_ArrPushReg, &&L_GetProp, &&L_SetProp, &&L_GetIdx,
-        &&L_Add, &&L_Sub, &&L_Mul, &&L_Div, &&L_Mod,
-        &&L_AddK, &&L_SubK, &&L_MulK, &&L_ModK, &&L_IncLocal,
-        &&L_Not, &&L_Neg, &&L_Pos, &&L_Typeof,
-        &&L_Eq, &&L_Neq, &&L_Lt, &&L_Le, &&L_Gt, &&L_Ge, &&L_EqK, &&L_LeK,
-        &&L_Jmp, &&L_JmpFalse, &&L_JmpTrue, &&L_JmpNullish, &&L_JmpNotNullish, &&L_JmpNotUndef,
-        &&L_ForOfPrep, &&L_ForOfNext, &&L_ForInPrep, &&L_ForInNext,
-        &&L_Closure, &&L_Call, &&L_CallMethod, &&L_Return, &&L_ExportDefault,
-        &&L_EnterTry, &&L_LeaveTry, &&L_LeaveTryFinally, &&L_EndFinally, &&L_ExitViaTry,
-        &&L_JmpNeqK, &&L_JmpGtK, &&L_JmpModNeq0, &&L_ForIncLeK, &&L_Throw,
-    };
-    #define JS_DISPATCH() \
-        do { \
-            ins = *ip++; \
-            goto *kDispatch[static_cast<std::size_t>(ins.op)]; \
-        } while (0)
-    #define JS_CASE(name) L_##name:
-    JS_DISPATCH();
-#else
-    for (;;) {
-        ins = *ip++;
-        switch (ins.op) {
-    #define JS_DISPATCH() continue
-    #define JS_CASE(name) case Op::name:
-#endif
-
-        JS_CASE(LoadUndef) {
-            clear_owned(ins.a);
-            regs[ins.a].set_undef();
-            JS_DISPATCH();
-        }
-        JS_CASE(LoadNull) {
-            clear_owned(ins.a);
-            regs[ins.a].set_null();
-            JS_DISPATCH();
-        }
-        JS_CASE(LoadBool) {
-            clear_owned(ins.a);
-            regs[ins.a].set_bool(ins.b != 0);
-            JS_DISPATCH();
-        }
-        JS_CASE(LoadK) {
-            clear_owned(ins.a);
-            regs[ins.a] = consts[ins.b];
-            JS_DISPATCH();
-        }
-        JS_CASE(Move) {
-            if (ins.a != ins.b) {
-                clear_owned(ins.a);
-                clear_owned(ins.b);
-                regs[ins.a] = regs[ins.b];
-            }
-            JS_DISPATCH();
-        }
-        JS_CASE(GetGlobal) {
-            auto v = stdlib.try_get(pr->names[ins.b]);
-            if (!v) [[unlikely]] { sync_steps(); throw JsError("ReferenceError: " + pr->names[ins.b]); }
-            clear_owned(ins.a);
-            regs[ins.a] = *v;
-            JS_DISPATCH();
-        }
-        JS_CASE(TypeofGlobal) {
-            clear_owned(ins.a);
-            auto v = stdlib.try_get(pr->names[ins.b]);
-            if (!v || v->is_undef()) regs[ins.a].set_str(&kJsStrUndefined);
-            else if (v->is_bool()) regs[ins.a].set_str(&kJsStrBoolean);
-            else if (v->is_num()) regs[ins.a].set_str(&kJsStrNumber);
-            else if (v->is_str()) regs[ins.a].set_str(&kJsStrString);
-            else if (v->is_fn()) regs[ins.a].set_str(&kJsStrFunction);
-            else regs[ins.a].set_str(&kJsStrObject);
-            JS_DISPATCH();
-        }
-        JS_CASE(ThrowConst) {
-            sync_steps();
-            throw JsError("TypeError: Assignment to constant variable");
-        }
-        JS_CASE(ThrowRef) {
-            sync_steps();
-            throw JsError("ReferenceError in strict mode: " + pr->names[ins.a]);
-        }
-
-        JS_CASE(NewBox) {
-            if (ins.b != kNoSlot) clear_owned(ins.b);
-            cf->boxes[ins.a] = arena.new_box(ins.b == kNoSlot ? JsVal{} : regs[ins.b]);
-            JS_DISPATCH();
-        }
-        JS_CASE(LoadBox) {
-            clear_owned(ins.a);
-            regs[ins.a] = *cf->boxes[ins.b];
-            JS_DISPATCH();
-        }
-        JS_CASE(StoreBox) {
-            clear_owned(ins.b);
-            *cf->boxes[ins.a] = regs[ins.b];
-            JS_DISPATCH();
-        }
-        JS_CASE(GetUpval) {
-            clear_owned(ins.a);
-            regs[ins.a] = *cf->fn->upvals[ins.b];
-            JS_DISPATCH();
-        }
-        JS_CASE(SetUpval) {
-            clear_owned(ins.b);
-            *cf->fn->upvals[ins.a] = regs[ins.b];
-            JS_DISPATCH();
-        }
-
-        JS_CASE(NewObj) {
-            clear_owned(ins.a);
-            JsObj* o = arena.new_obj(ins.b);
-            charge_mem(static_cast<std::size_t>(ins.b) * 32);
-            regs[ins.a].set_obj(o);
-            JS_DISPATCH();
-        }
-        JS_CASE(NewArr) {
-            clear_owned(ins.a);
-            JsArr* a = arena.new_arr(ins.b);
-            charge_mem(static_cast<std::size_t>(ins.b) * 16);
-            regs[ins.a].set_arr(a);
-            JS_DISPATCH();
-        }
-        JS_CASE(ArrPushReg) {
-            clear_owned(ins.b);
-            regs[ins.a].as_arr_unchecked()->items.push_back(regs[ins.b]);
-            JS_DISPATCH();
-        }
-        JS_CASE(GetProp) {
-            clear_owned(ins.a);
-            const JsVal recv = regs[ins.b];
-            if (recv.is_obj()) [[likely]] {
-                regs[ins.a] = recv.as_obj_unchecked()->get(pr->names[ins.c]);
-            } else if (recv.is_arr()) {
-                if (pr->names[ins.c] == "length") [[likely]] {
-                    regs[ins.a].set_num(static_cast<double>(recv.as_arr_unchecked()->items.size()));
-                } else {
-                    regs[ins.a] = eval_member_or_method(recv, pr->names[ins.c]);
-                }
-            } else if (recv.is_str()) {
-                if (pr->names[ins.c] == "length") [[likely]] {
-                    regs[ins.a].set_num(static_cast<double>(utf16_length(recv.as_str_unchecked())));
-                } else {
-                    regs[ins.a] = eval_member_or_method(recv, pr->names[ins.c]);
-                }
-            } else if (ins.flags != 0 && (recv.is_undef() || recv.is_null())) {
-                regs[ins.a].set_undef();
+[[gnu::noinline]] static void op_Add_slow(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    const JsVal l = regs[ins.b];
+    const JsVal r = (ins.op == Op::AddK) ? consts[ins.c] : regs[ins.c];
+    if (l.is_str() || r.is_str()) {
+        if (l.is_str() && ins.a == ins.b && ins.a < 64 &&
+            ((st->owned_str_mask >> ins.a) & 1ULL) != 0ULL) [[likely]] {
+            auto* dst = const_cast<std::string*>(l.as_str_ptr_unchecked());
+            const std::size_t before = dst->size();
+            if (ins.op == Op::Add && ins.c == ins.a) {
+                dst->reserve(before * 2);
+                dst->append(dst->data(), before);
             } else {
-                sync_steps();
-                regs[ins.a] = eval_member_or_method(recv, pr->names[ins.c]);
+                js_append_val_to_str(*dst, r);
             }
-            JS_DISPATCH();
-        }
-        JS_CASE(SetProp) {
-            clear_owned(ins.c);
-            const JsVal recv = regs[ins.a];
-            if (!recv.is_obj()) [[unlikely]] { sync_steps(); throw JsError("Cannot set property on non-object"); }
-            JsObj* o = recv.as_obj_unchecked();
-            if (o->frozen) [[unlikely]] { sync_steps(); throw JsError("Cannot modify frozen object"); }
-            o->set(pr->names[ins.b], regs[ins.c]);
-            JS_DISPATCH();
-        }
-        JS_CASE(GetIdx) {
-            clear_owned(ins.a);
-            const JsVal recv = regs[ins.b];
-            const JsVal idx = regs[ins.c];
-            if (recv.is_arr() && idx.is_num()) {
-                const double d = idx.as_num_unchecked();
-                const auto& items = recv.as_arr_unchecked()->items;
-                if (d >= 0.0 && d < static_cast<double>(items.size())) {
-                    const auto i = static_cast<std::size_t>(d);
-                    if (static_cast<double>(i) == d) {
-                        regs[ins.a] = items[i];
-                    } else {
-                        regs[ins.a].set_undef();
-                    }
-                } else {
-                    regs[ins.a].set_undef();
-                }
-            } else if (recv.is_obj()) {
-                regs[ins.a] = idx.is_str()
-                    ? recv.as_obj_unchecked()->get(idx.as_str_unchecked())
-                    : recv.as_obj_unchecked()->get(idx.to_str());
-            } else {
-                regs[ins.a].set_undef();
+            st->lim->approx_bytes += (dst->size() - before);
+            if (st->lim->approx_bytes > MaxMemoryBytes) [[unlikely]] {
+                js_throw_error(st, steps_rem, "Memory budget exceeded", true);
             }
-            JS_DISPATCH();
-        }
-
-        JS_CASE(Add) {
-            const JsVal l = regs[ins.b];
-            const JsVal r = regs[ins.c];
-            if (l.is_num() && r.is_num()) [[likely]] {
-                clear_owned(ins.a);
-                regs[ins.a].set_num(l.as_num_unchecked() + r.as_num_unchecked());
-            } else if (l.is_str() || r.is_str()) {
-                if (l.is_str() && ins.a == ins.b && ins.a < 64 && ((owned_str_mask >> ins.a) & 1ULL) != 0ULL) [[likely]] {
-                    auto* dst = const_cast<std::string*>(l.u.str);
-                    const std::size_t before = dst->size();
-                    if (ins.c == ins.a) {
-                        dst->reserve(before * 2);
-                        dst->append(dst->data(), before);
-                    } else {
-                        append_val_to_str(*dst, r);
-                    }
-                    charge_mem(dst->size() - before);
-                } else {
-                    std::string cat;
-                    if (l.is_str() && r.is_str()) {
-                        const auto& ls = l.as_str_unchecked();
-                        const auto& rs = r.as_str_unchecked();
-                        cat.reserve(ls.size() + rs.size());
-                        cat.append(ls);
-                        cat.append(rs);
-                    } else {
-                        append_val_to_str(cat, l);
-                        append_val_to_str(cat, r);
-                    }
-                    charge_mem(cat.size());
-                    regs[ins.a].set_str(arena.new_string(std::move(cat)));
-                    set_owned(ins.a);
-                }
-            } else {
-                clear_owned(ins.a);
-                regs[ins.a].set_num((l.is_num() ? l.as_num_unchecked() : 0.0) +
-                                    (r.is_num() ? r.as_num_unchecked() : 0.0));
-            }
-            JS_DISPATCH();
-        }
-        JS_CASE(Sub) {
-            regs[ins.a].set_num((regs[ins.b].is_num() ? regs[ins.b].as_num_unchecked() : 0.0) -
-                                (regs[ins.c].is_num() ? regs[ins.c].as_num_unchecked() : 0.0));
-            JS_DISPATCH();
-        }
-        JS_CASE(Mul) {
-            regs[ins.a].set_num((regs[ins.b].is_num() ? regs[ins.b].as_num_unchecked() : 0.0) *
-                                (regs[ins.c].is_num() ? regs[ins.c].as_num_unchecked() : 0.0));
-            JS_DISPATCH();
-        }
-        JS_CASE(Div) {
-            regs[ins.a].set_num((regs[ins.b].is_num() ? regs[ins.b].as_num_unchecked() : 0.0) /
-                                (regs[ins.c].is_num() ? regs[ins.c].as_num_unchecked() : 0.0));
-            JS_DISPATCH();
-        }
-        JS_CASE(Mod) {
-            regs[ins.a].set_num(js_fmod(regs[ins.b].is_num() ? regs[ins.b].as_num_unchecked() : 0.0,
-                                        regs[ins.c].is_num() ? regs[ins.c].as_num_unchecked() : 0.0));
-            JS_DISPATCH();
-        }
-
-        JS_CASE(AddK) {
-            const JsVal l = regs[ins.b];
-            const double rk = consts[ins.c].as_num_unchecked();
-            if (l.is_num()) [[likely]] {
-                clear_owned(ins.a);
-                regs[ins.a].set_num(l.as_num_unchecked() + rk);
-            } else if (l.is_str()) {
-                if (ins.a == ins.b && ins.a < 64 && ((owned_str_mask >> ins.a) & 1ULL) != 0ULL) [[likely]] {
-                    auto* dst = const_cast<std::string*>(l.u.str);
-                    const std::size_t before = dst->size();
-                    append_val_to_str(*dst, consts[ins.c]);
-                    charge_mem(dst->size() - before);
-                } else {
-                    std::string cat = l.as_str_unchecked();
-                    append_val_to_str(cat, consts[ins.c]);
-                    charge_mem(cat.size());
-                    regs[ins.a].set_str(arena.new_string(std::move(cat)));
-                    set_owned(ins.a);
-                }
-            } else {
-                clear_owned(ins.a);
-                regs[ins.a].set_num(rk);
-            }
-            JS_DISPATCH();
-        }
-        JS_CASE(SubK) {
-            regs[ins.a].set_num((regs[ins.b].is_num() ? regs[ins.b].as_num_unchecked() : 0.0) -
-                                consts[ins.c].as_num_unchecked());
-            JS_DISPATCH();
-        }
-        JS_CASE(MulK) {
-            regs[ins.a].set_num((regs[ins.b].is_num() ? regs[ins.b].as_num_unchecked() : 0.0) *
-                                consts[ins.c].as_num_unchecked());
-            JS_DISPATCH();
-        }
-        JS_CASE(ModK) {
-            const double ld = regs[ins.b].is_num() ? regs[ins.b].as_num_unchecked() : 0.0;
-            const JsFastModK fm = pr->const_fastmod[ins.c];
-            if (fm.d != 0 && ld >= 0.0 && ld < 2147483648.0) [[likely]] {
-                const auto li = static_cast<std::uint32_t>(ld);
-                if (static_cast<double>(li) == ld) [[likely]] {
-                    __extension__ using u128 = unsigned __int128;
-                    const std::uint64_t lowbits = fm.c * static_cast<std::uint64_t>(li);
-                    const auto rem = static_cast<std::uint32_t>((static_cast<u128>(lowbits) * fm.d) >> 64);
-                    regs[ins.a].set_num(static_cast<double>(rem));
-                    JS_DISPATCH();
-                }
-            }
-            regs[ins.a].set_num(js_fmod(ld, consts[ins.c].as_num_unchecked()));
-            JS_DISPATCH();
-        }
-        JS_CASE(IncLocal) {
-            double v = regs[ins.b].is_num() ? regs[ins.b].as_num_unchecked() : 0.0;
-            regs[ins.b].set_num(ins.flags ? (v - 1.0) : (v + 1.0));
-            regs[ins.a].set_num(v);
-            JS_DISPATCH();
-        }
-
-        JS_CASE(Not) {
-            regs[ins.a].set_bool(!regs[ins.b].truthy());
-            JS_DISPATCH();
-        }
-        JS_CASE(Neg) {
-            regs[ins.a].set_num(-(regs[ins.b].is_num() ? regs[ins.b].as_num_unchecked() : 0.0));
-            JS_DISPATCH();
-        }
-        JS_CASE(Pos) {
-            regs[ins.a].set_num(regs[ins.b].is_num() ? regs[ins.b].as_num_unchecked() : 0.0);
-            JS_DISPATCH();
-        }
-        JS_CASE(Typeof) {
-            clear_owned(ins.a);
-            const JsVal v = regs[ins.b];
-            if (v.is_undef()) regs[ins.a].set_str(&kJsStrUndefined);
-            else if (v.is_bool()) regs[ins.a].set_str(&kJsStrBoolean);
-            else if (v.is_num()) regs[ins.a].set_str(&kJsStrNumber);
-            else if (v.is_str()) regs[ins.a].set_str(&kJsStrString);
-            else if (v.is_fn()) regs[ins.a].set_str(&kJsStrFunction);
-            else regs[ins.a].set_str(&kJsStrObject);
-            JS_DISPATCH();
-        }
-
-        JS_CASE(Eq) {
-            regs[ins.a].set_bool(js_strict_eq(regs[ins.b], regs[ins.c]));
-            JS_DISPATCH();
-        }
-        JS_CASE(Neq) {
-            regs[ins.a].set_bool(!js_strict_eq(regs[ins.b], regs[ins.c]));
-            JS_DISPATCH();
-        }
-        JS_CASE(Lt) {
-            regs[ins.a].set_bool((regs[ins.b].is_num() ? regs[ins.b].as_num_unchecked() : 0.0) <
-                                 (regs[ins.c].is_num() ? regs[ins.c].as_num_unchecked() : 0.0));
-            JS_DISPATCH();
-        }
-        JS_CASE(Le) {
-            regs[ins.a].set_bool((regs[ins.b].is_num() ? regs[ins.b].as_num_unchecked() : 0.0) <=
-                                 (regs[ins.c].is_num() ? regs[ins.c].as_num_unchecked() : 0.0));
-            JS_DISPATCH();
-        }
-        JS_CASE(Gt) {
-            regs[ins.a].set_bool((regs[ins.b].is_num() ? regs[ins.b].as_num_unchecked() : 0.0) >
-                                 (regs[ins.c].is_num() ? regs[ins.c].as_num_unchecked() : 0.0));
-            JS_DISPATCH();
-        }
-        JS_CASE(Ge) {
-            regs[ins.a].set_bool((regs[ins.b].is_num() ? regs[ins.b].as_num_unchecked() : 0.0) >=
-                                 (regs[ins.c].is_num() ? regs[ins.c].as_num_unchecked() : 0.0));
-            JS_DISPATCH();
-        }
-        JS_CASE(EqK) {
-            const JsVal lb = regs[ins.b];
-            const JsVal kc = consts[ins.c];
-            if (lb.is_num() && kc.is_num()) [[likely]] regs[ins.a].set_bool(lb.as_num_unchecked() == kc.as_num_unchecked());
-            else regs[ins.a].set_bool(js_strict_eq(lb, kc));
-            JS_DISPATCH();
-        }
-        JS_CASE(LeK) {
-            regs[ins.a].set_bool((regs[ins.b].is_num() ? regs[ins.b].as_num_unchecked() : 0.0) <=
-                                 consts[ins.c].as_num_unchecked());
-            JS_DISPATCH();
-        }
-
-        JS_CASE(Jmp) {
-            const std::int32_t off = ins.sbx();
-            ip += off;
-            if (off < 0) charge_steps(static_cast<std::ptrdiff_t>(-off));
-            JS_DISPATCH();
-        }
-        JS_CASE(JmpFalse) {
-            if (!regs[ins.a].truthy()) {
-                const std::int32_t off = ins.sbx();
-                ip += off;
-                if (off < 0) charge_steps(static_cast<std::ptrdiff_t>(-off));
-            }
-            JS_DISPATCH();
-        }
-        JS_CASE(JmpTrue) {
-            if (regs[ins.a].truthy()) {
-                const std::int32_t off = ins.sbx();
-                ip += off;
-                if (off < 0) charge_steps(static_cast<std::ptrdiff_t>(-off));
-            }
-            JS_DISPATCH();
-        }
-        JS_CASE(JmpNullish) {
-            if (regs[ins.a].is_undef() || regs[ins.a].is_null()) ip += ins.sbx();
-            JS_DISPATCH();
-        }
-        JS_CASE(JmpNotNullish) {
-            if (!regs[ins.a].is_undef() && !regs[ins.a].is_null()) ip += ins.sbx();
-            JS_DISPATCH();
-        }
-        JS_CASE(JmpNotUndef) {
-            if (!regs[ins.a].is_undef()) ip += ins.sbx();
-            JS_DISPATCH();
-        }
-
-        JS_CASE(ForOfPrep) {
-            if (!regs[ins.a].is_arr()) { sync_steps(); throw JsError("for-of requires iterable array"); }
-            regs[ins.a + 1].set_num(0.0);
-            if (regs[ins.a].as_arr_unchecked()->items.empty()) ip += ins.sbx();
-            JS_DISPATCH();
-        }
-        JS_CASE(ForOfNext) {
-            const auto& items = regs[ins.a].as_arr_unchecked()->items;
-            auto idx = static_cast<std::size_t>(regs[ins.a + 1].as_num_unchecked());
-            if (idx >= items.size()) {
-                ip += ins.sbx();
-            } else {
-                clear_owned(static_cast<std::uint16_t>(ins.a + 2));
-                regs[ins.a + 2] = items[idx];
-                regs[ins.a + 1].set_num(static_cast<double>(idx + 1));
-            }
-            JS_DISPATCH();
-        }
-        JS_CASE(ForInPrep) {
-            regs[ins.a + 1].set_num(0.0);
-            if (!regs[ins.a].is_obj() || regs[ins.a].as_obj_unchecked()->props.empty()) ip += ins.sbx();
-            JS_DISPATCH();
-        }
-        JS_CASE(ForInNext) {
-            const auto& props = regs[ins.a].as_obj_unchecked()->props;
-            auto idx = static_cast<std::size_t>(regs[ins.a + 1].as_num_unchecked());
-            if (idx >= props.size()) {
-                ip += ins.sbx();
-            } else {
-                clear_owned(static_cast<std::uint16_t>(ins.a + 2));
-                regs[ins.a + 2].set_str(arena.new_string(props[idx].first));
-                regs[ins.a + 1].set_num(static_cast<double>(idx + 1));
-            }
-            JS_DISPATCH();
-        }
-
-        JS_CASE(Closure) {
-            const JsProto* sub = pr->sub_protos[ins.b].get();
-            JsFn* fn = arena.new_fn(sub, nullptr);
-            if (!sub->upval_descs.empty()) {
-                fn->upvals.reserve(sub->upval_descs.size());
-                for (const auto& ud : sub->upval_descs) {
-                    fn->upvals.push_back(ud.from_box ? cf->boxes[ud.idx] : cf->fn->upvals[ud.idx]);
-                }
-            }
-            regs[ins.a].set_fn(fn);
-            JS_DISPATCH();
-        }
-        JS_CASE(Call) {
-            clear_owned_range(ins.a, static_cast<std::uint16_t>(ins.b + 1));
-            const JsVal callee = regs[ins.a];
-            if (!callee.is_fn()) [[unlikely]] { sync_steps(); throw JsError("Value is not callable"); }
-            const JsFn* fn = callee.as_fn_unchecked();
-            if (fn->native_ptr) [[unlikely]] {
-                sync_steps();
-                JsVal r;
-                if (ins.b <= 4) {
-                    std::array<JsVal, 4> sargs;
-                    for (std::uint16_t i = 0; i < ins.b; ++i) sargs[i] = regs[ins.a + 1 + i];
-                    r = fn->native_ptr(lim, std::span<const JsVal>(sargs.data(), ins.b));
-                } else {
-                    std::vector<JsVal> vargs(regs + ins.a + 1, regs + ins.a + 1 + ins.b);
-                    r = fn->native_ptr(lim, vargs);
-                }
-                reload_steps();
-                regs = pool.stack.data() + cf->base;
-                regs[ins.a] = r;
-                JS_DISPATCH();
-            }
-            if (fn->native_closure) [[unlikely]] {
-                sync_steps();
-                JsVal r;
-                if (ins.b <= 4) {
-                    std::array<JsVal, 4> sargs;
-                    for (std::uint16_t i = 0; i < ins.b; ++i) sargs[i] = regs[ins.a + 1 + i];
-                    r = fn->native_closure(lim, std::span<const JsVal>(sargs.data(), ins.b));
-                } else {
-                    std::vector<JsVal> vargs(regs + ins.a + 1, regs + ins.a + 1 + ins.b);
-                    r = fn->native_closure(lim, vargs);
-                }
-                reload_steps();
-                regs = pool.stack.data() + cf->base;
-                regs[ins.a] = r;
-                JS_DISPATCH();
-            }
-            // Zero-alloc JS-to-JS call frame push!
-            if (++lim.recursion > MaxRecursionDepth || fp + 1 >= pool.frames.size()) [[unlikely]] {
-                sync_steps();
-                throw JsError("Recursion depth exceeded", true);
-            }
-            charge_steps(4);
-            const JsProto* cpr = fn->proto;
-            const Instr* next_code = cpr->code.data();
-            cf->pc = static_cast<std::size_t>(ip - code);
-            cf->owned_str_mask = owned_str_mask;
-            const std::size_t new_base = cf->base + ins.a + 1;
-            ++fp;
-            if (cpr->num_boxes == 0 && ins.b == cpr->num_params &&
-                new_base + cpr->max_regs + 4 <= pool.stack.size()) [[likely]] {
-                if (fp > st.max_fp_used) st.max_fp_used = fp;
-                JsVmFrame& nf = pool.frames[fp];
-                nf.proto = cpr;
-                nf.fn = fn;
-                nf.pc = 0;
-                nf.base = new_base;
-                nf.ret_slot = ins.a;
-                nf.owned_str_mask = 0;
-                const std::size_t need_hw = new_base + cpr->max_regs + 4;
-                if (need_hw > st.high_water) st.high_water = need_hw;
-            } else {
-                st.init_frame(fp, fn, new_base, ins.b, ins.a, nullptr);
-                pool.frames[fp].owned_str_mask = 0;
-            }
-            cf = &pool.frames[fp];
-            pr = cpr;
-            code = next_code;
-            ip = next_code;
-            consts = pr->consts.data();
-            regs = pool.stack.data() + cf->base;
-            owned_str_mask = 0;
-            JS_DISPATCH();
-        }
-        JS_CASE(CallMethod) {
-            clear_owned_range(ins.a, static_cast<std::uint16_t>(ins.c + 1));
-            const bool opt = (ins.flags & 0x80u) != 0;
-            const auto mid = static_cast<MethodId>(ins.flags & 0x7Fu);
-            const JsVal recv = regs[ins.a];
-            if (opt && (recv.is_undef() || recv.is_null())) {
-                sync_steps();
-                throw JsError("Value is not callable");
-            }
-            if (recv.is_str()) {
-                if (mid == MethodId::Trim) [[likely]] {
-                    const std::string& s = recv.as_str_unchecked();
-                    std::size_t a = 0, b = s.size();
-                    while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) ++a;
-                    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) --b;
-                    if (a != 0 || b != s.size()) {
-                        regs[ins.a].set_str(arena.new_string(std::string_view(s.data() + a, b - a)));
-                    }
-                    JS_DISPATCH();
-                }
-                if (mid == MethodId::Length) { sync_steps(); throw JsError("Value is not callable"); }
-                sync_steps();
-                const std::string& s = recv.as_str_unchecked();
-                JsVal r = call_string_method_id(s, mid, pr->names[ins.b],
-                    std::span<const JsVal>(regs + ins.a + 1, ins.c), lim);
-                reload_steps();
-                regs = pool.stack.data() + cf->base;
-                regs[ins.a] = r;
-                JS_DISPATCH();
-            }
-            if (recv.is_arr()) {
-                if (mid == MethodId::Length) { sync_steps(); throw JsError("Value is not callable"); }
-                sync_steps();
-                JsArr* arr = recv.as_arr_unchecked();
-                JsVal r;
-                if (ins.c <= 4) {
-                    std::array<JsVal, 4> sargs;
-                    for (std::uint16_t i = 0; i < ins.c; ++i) sargs[i] = regs[ins.a + 1 + i];
-                    r = call_array_method_id(arr, mid, pr->names[ins.b], std::span<const JsVal>(sargs.data(), ins.c), lim);
-                } else {
-                    std::vector<JsVal> vargs(regs + ins.a + 1, regs + ins.a + 1 + ins.c);
-                    r = call_array_method_id(arr, mid, pr->names[ins.b], vargs, lim);
-                }
-                reload_steps();
-                regs = pool.stack.data() + cf->base;
-                regs[ins.a] = r;
-                JS_DISPATCH();
-            }
-            if (recv.is_obj()) [[likely]] {
-                const auto& obj = *recv.as_obj_unchecked();
-                // Zero-alloc direct RegExp.test() fast path with Thompson NFA metering!
-                if (mid == MethodId::Test && obj.regex_data) [[likely]] {
-                    const auto& re = *obj.regex_data;
-                    if (ins.c == 0) {
-                        regs[ins.a].set_bool(re.test({}, &lim));
-                    } else if (regs[ins.a + 1].is_str()) [[likely]] {
-                        const auto& s = regs[ins.a + 1].as_str_unchecked();
-                        if (s.size() > 16384) { sync_steps(); throw JsError("RegExp input too long"); }
-                        charge_mem(s.size());
-                        if (!re.use_fast_alts) sync_steps();
-                        const bool matched = re.test(s, &lim);
-                        if (!re.use_fast_alts) reload_steps();
-                        regs[ins.a].set_bool(matched);
-                    } else {
-                        std::string s = regs[ins.a + 1].to_str();
-                        if (s.size() > 16384) { sync_steps(); throw JsError("RegExp input too long"); }
-                        charge_mem(s.size());
-                        if (!re.use_fast_alts) sync_steps();
-                        const bool matched = re.test(s, &lim);
-                        if (!re.use_fast_alts) reload_steps();
-                        regs[ins.a].set_bool(matched);
-                    }
-                    JS_DISPATCH();
-                }
-                JsVal callee = obj.get(pr->names[ins.b]);
-                if (!callee.is_fn()) { sync_steps(); throw JsError("Value is not callable"); }
-                const JsFn* fn = callee.as_fn_unchecked();
-                if (fn->native_ptr) {
-                    sync_steps();
-                    JsVal r;
-                    if (ins.c <= 4) {
-                        std::array<JsVal, 4> sargs;
-                        for (std::uint16_t i = 0; i < ins.c; ++i) sargs[i] = regs[ins.a + 1 + i];
-                        r = fn->native_ptr(lim, std::span<const JsVal>(sargs.data(), ins.c));
-                    } else {
-                        std::vector<JsVal> vargs(regs + ins.a + 1, regs + ins.a + 1 + ins.c);
-                        r = fn->native_ptr(lim, vargs);
-                    }
-                    reload_steps();
-                    regs = pool.stack.data() + cf->base;
-                    regs[ins.a] = r;
-                    JS_DISPATCH();
-                }
-                if (fn->native_closure) {
-                    sync_steps();
-                    JsVal r;
-                    if (ins.c <= 4) {
-                        std::array<JsVal, 4> sargs;
-                        for (std::uint16_t i = 0; i < ins.c; ++i) sargs[i] = regs[ins.a + 1 + i];
-                        r = fn->native_closure(lim, std::span<const JsVal>(sargs.data(), ins.c));
-                    } else {
-                        std::vector<JsVal> vargs(regs + ins.a + 1, regs + ins.a + 1 + ins.c);
-                        r = fn->native_closure(lim, vargs);
-                    }
-                    reload_steps();
-                    regs = pool.stack.data() + cf->base;
-                    regs[ins.a] = r;
-                    JS_DISPATCH();
-                }
-                regs[ins.a] = callee;
-                if (++lim.recursion > MaxRecursionDepth || fp + 1 >= pool.frames.size()) {
-                    sync_steps();
-                    throw JsError("Recursion depth exceeded", true);
-                }
-                charge_steps(4);
-                const JsProto* cpr = fn->proto;
-                const Instr* next_code = cpr->code.data();
-                cf->pc = static_cast<std::size_t>(ip - code);
-                cf->owned_str_mask = owned_str_mask;
-                const std::size_t new_base = cf->base + ins.a + 1;
-                ++fp;
-                st.init_frame(fp, fn, new_base, ins.c, ins.a, nullptr);
-                pool.frames[fp].owned_str_mask = 0;
-                cf = &pool.frames[fp];
-                pr = cpr;
-                code = next_code;
-                ip = next_code;
-                consts = pr->consts.data();
-                regs = pool.stack.data() + cf->base;
-                owned_str_mask = 0;
-                JS_DISPATCH();
-            }
-            sync_steps();
-            throw JsError("Cannot read property '" + pr->names[ins.b] + "' of primitive/undefined");
-        }
-        JS_CASE(Return) {
-            owned_str_mask = 0;
-            const JsVal rv = (ins.b != 0) ? regs[ins.a] : JsVal{};
-            if (!cf->tries.empty()) [[unlikely]] {
-                sync_steps();
-                if (auto done = st.try_return(rv)) {
-                    return *done;
-                }
-                reload_steps();
-                fp = st.fp;
-                cf = &pool.frames[fp];
-                pr = cf->proto;
-                code = pr->code.data();
-                ip = code + cf->pc;
-                consts = pr->consts.data();
-                regs = pool.stack.data() + cf->base;
-                owned_str_mask = 0;
-                JS_DISPATCH();
-            }
-            if (fp == entry_fp) [[unlikely]] {
-                sync_steps();
-                return rv;
-            }
-            const std::uint16_t ret_slot = cf->ret_slot;
-            if (pr->num_boxes != 0) [[unlikely]] cf->boxes.clear();
-            --lim.recursion;
-            --fp;
-            JsVmFrame& caller = pool.frames[fp];
-            const JsProto* caller_pr = caller.proto;
-            const Instr* caller_code = caller_pr->code.data();
-            const Instr* caller_ip = caller_code + caller.pc;
-            JsVal* cregs = pool.stack.data() + caller.base;
-            cregs[ret_slot] = rv;
-            cf = &caller;
-            pr = caller_pr;
-            code = caller_code;
-            ip = caller_ip;
-            consts = pr->consts.data();
-            regs = cregs;
-            owned_str_mask = caller.owned_str_mask;
-            clear_owned(ret_slot);
-            JS_DISPATCH();
-        }
-        JS_CASE(ExportDefault) {
-            clear_owned(ins.a);
-            if (!out_export || out_export->has_value()) { sync_steps(); throw JsError("Invalid export default"); }
-            *out_export = regs[ins.a];
-            JS_DISPATCH();
-        }
-
-        JS_CASE(EnterTry) {
-            owned_str_mask = 0;
+        } else {
             {
-                ActiveTry tr{};
-                tr.desc = &pr->try_descs[ins.a];
-                cf->tries.push_back(std::move(tr));
-            }
-            JS_DISPATCH();
-        }
-        JS_CASE(LeaveTry) {
-            if (!cf->tries.empty()) cf->tries.pop_back();
-            JS_DISPATCH();
-        }
-        JS_CASE(LeaveTryFinally) {
-            owned_str_mask = 0;
-            ActiveTry& tr = cf->tries.back();
-            tr.in_finally = true;
-            tr.pending = ActiveTry::Pending::None;
-            cf->pc = tr.desc->finally_pc;
-            ip = code + cf->pc;
-            JS_DISPATCH();
-        }
-        JS_CASE(EndFinally) {
-            owned_str_mask = 0;
-            {
-                sync_steps();
-                ActiveTry tr = std::move(cf->tries.back());
-                cf->tries.pop_back();
-                if (tr.pending == ActiveTry::Pending::Jump) {
-                    st.try_jump(tr.pending_pc, tr.pending_unwind);
-                    reload_steps();
-                    ip = code + cf->pc;
-                } else if (tr.pending == ActiveTry::Pending::Return) {
-                    if (auto done = st.try_return(tr.pending_val)) {
-                        return *done;
-                    }
-                    reload_steps();
-                    fp = st.fp;
-                    cf = &pool.frames[fp];
-                    pr = cf->proto;
-                    code = pr->code.data();
-                    ip = code + cf->pc;
-                    consts = pr->consts.data();
-                    regs = pool.stack.data() + cf->base;
-                } else if (tr.pending == ActiveTry::Pending::Throw) {
-                    throw JsError(tr.pending_err);
+                std::string cat;
+                if (l.is_str() && r.is_str()) {
+                    const auto& ls = l.as_str_unchecked();
+                    const auto& rs = r.as_str_unchecked();
+                    cat.reserve(ls.size() + rs.size());
+                    cat.append(ls);
+                    cat.append(rs);
                 } else {
-                    reload_steps();
+                    js_append_val_to_str(cat, l);
+                    js_append_val_to_str(cat, r);
                 }
-            }
-            JS_DISPATCH();
-        }
-        JS_CASE(ExitViaTry) {
-            owned_str_mask = 0;
-            sync_steps();
-            const std::size_t cur_pc = static_cast<std::size_t>(ip - code);
-            const std::size_t target = static_cast<std::size_t>(static_cast<std::ptrdiff_t>(cur_pc) + ins.sbx());
-            st.try_jump(target, ins.a);
-            reload_steps();
-            ip = code + cf->pc;
-            JS_DISPATCH();
-        }
-        JS_CASE(JmpNeqK) {
-            const JsVal& la = regs[ins.a];
-            const JsVal& kb = consts[ins.b];
-            bool eq;
-            if (la.is_num() && kb.is_num()) [[likely]] eq = (la.as_num_unchecked() == kb.as_num_unchecked());
-            else eq = js_strict_eq(la, kb);
-            if (!eq) ip += static_cast<std::int16_t>(ins.c);
-            JS_DISPATCH();
-        }
-        JS_CASE(JmpGtK) {
-            const double lv = regs[ins.a].is_num() ? regs[ins.a].as_num_unchecked() : 0.0;
-            if (!(lv <= consts[ins.b].as_num_unchecked())) ip += static_cast<std::int16_t>(ins.c);
-            JS_DISPATCH();
-        }
-        JS_CASE(JmpModNeq0) {
-            const double ld = regs[ins.a].is_num() ? regs[ins.a].as_num_unchecked() : 0.0;
-            const JsFastModK fm = pr->const_fastmod[ins.b];
-            bool eq0;
-            if (fm.d != 0 && ld >= 0.0 && ld < 2147483648.0) [[likely]] {
-                const auto li = static_cast<std::uint32_t>(ld);
-                if (static_cast<double>(li) == ld) [[likely]] {
-                    eq0 = (fm.c * static_cast<std::uint64_t>(li)) < fm.c;
-                } else {
-                    eq0 = (js_fmod(ld, consts[ins.b].as_num_unchecked()) == 0.0);
+                st->lim->approx_bytes += cat.size();
+                if (st->lim->approx_bytes > MaxMemoryBytes) [[unlikely]] {
+                    js_throw_error(st, steps_rem, "Memory budget exceeded", true);
                 }
-            } else {
-                eq0 = (js_fmod(ld, consts[ins.b].as_num_unchecked()) == 0.0);
+                regs[ins.a].set_str(st->arena->new_string(std::move(cat)));
             }
-            if (!eq0) ip += static_cast<std::int16_t>(ins.c);
-            JS_DISPATCH();
+            js_set_owned(st, ins.a);
         }
-        JS_CASE(ForIncLeK) {
-            const double cur = (regs[ins.a].is_num() ? regs[ins.a].as_num_unchecked() : 0.0) + 1.0;
-            regs[ins.a].set_num(cur);
-            const double lim_v = consts[ins.b].as_num_unchecked();
-            if (ins.flags ? (cur < lim_v) : (cur <= lim_v)) [[likely]] {
-                const std::int16_t off = static_cast<std::int16_t>(ins.c);
-                ip += off;
-                charge_steps(static_cast<std::ptrdiff_t>(-off) + 1);
-            }
-            JS_DISPATCH();
-        }
-        JS_CASE(Throw) {
-            sync_steps();
-            throw JsError(regs[ins.a].to_str());
-        }
+        JS_NEXT();
+    }
+    js_clear_owned(st, ins.a);
+    regs[ins.a].set_num((l.is_num() ? l.as_num_unchecked() : 0.0) +
+                        (r.is_num() ? r.as_num_unchecked() : 0.0));
+    JS_NEXT();
+}
 
-#if !defined(__GNUC__) && !defined(__clang__)
+[[gnu::noinline]] static void op_Mod_slow(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    const double ld = regs[ins.b].is_num() ? regs[ins.b].as_num_unchecked() : 0.0;
+    const double rd = (ins.op == Op::ModK)
+        ? consts[ins.c].as_num_unchecked()
+        : (regs[ins.c].is_num() ? regs[ins.c].as_num_unchecked() : 0.0);
+    regs[ins.a].set_num(js_fmod(ld, rd));
+    JS_NEXT();
+}
+
+[[gnu::noinline]] static void op_Eq_slow(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    if (ins.op == Op::EqK) regs[ins.a].set_bool(js_strict_eq(regs[ins.b], consts[ins.c]));
+    else if (ins.op == Op::Neq) regs[ins.a].set_bool(!js_strict_eq(regs[ins.b], regs[ins.c]));
+    else regs[ins.a].set_bool(js_strict_eq(regs[ins.b], regs[ins.c]));
+    JS_NEXT();
+}
+
+[[gnu::noinline]] static void op_JmpNeqK_slow(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    if (!js_strict_eq(regs[ins.a], consts[ins.b])) ip += static_cast<std::int16_t>(ins.c);
+    JS_NEXT();
+}
+
+[[gnu::noinline]] static void op_JmpModNeq0_slow(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    const double ld = regs[ins.a].is_num() ? regs[ins.a].as_num_unchecked() : 0.0;
+    const JsFastModK fm = st->fastmod[ins.b];
+    bool eq0;
+    if (fm.d != 0 && ld >= 0.0 && ld < 2147483648.0) [[likely]] {
+        const auto li = static_cast<std::uint32_t>(ld);
+        if (static_cast<double>(li) == ld) [[likely]] eq0 = (fm.c * static_cast<std::uint64_t>(li)) < fm.c;
+        else eq0 = (js_fmod(ld, consts[ins.b].as_num_unchecked()) == 0.0);
+    } else {
+        eq0 = (js_fmod(ld, consts[ins.b].as_num_unchecked()) == 0.0);
+    }
+    if (!eq0) ip += static_cast<std::int16_t>(ins.c);
+    JS_NEXT();
+}
+
+[[gnu::noinline]] static void op_ForIncLeK_slow(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    const double cur = (regs[ins.a].is_num() ? regs[ins.a].as_num_unchecked() : 0.0) + 1.0;
+    regs[ins.a].set_num(cur);
+    const double lim_v = consts[ins.b].as_num_unchecked();
+    if (ins.flags ? (cur < lim_v) : (cur <= lim_v)) [[likely]] {
+        const std::int16_t off = static_cast<std::int16_t>(ins.c);
+        ip += off;
+        steps_rem -= (static_cast<std::ptrdiff_t>(-off) + 1);
+        if (steps_rem <= 0) [[unlikely]] {
+            JS_MUSTTAIL return op_StepCheck_slow(ip, regs, consts, steps_rem, ins_raw, st);
         }
     }
-#endif
-    #undef JS_DISPATCH
-    #undef JS_CASE
+    JS_NEXT();
 }
+
+[[gnu::noinline]] static void op_Call_slow(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    js_clear_owned_range(st, ins.a, static_cast<std::uint16_t>(ins.b + 1));
+    const JsVal callee = regs[ins.a];
+    if (!callee.is_fn()) [[unlikely]] js_throw_error(st, steps_rem, "Value is not callable");
+    const JsFn* fn = callee.as_fn_unchecked();
+    JsVmFrame* cf = st->cf;
+    if (fn->native_ptr || fn->native_closure) {
+        {
+            cf->ret_ip = ip;
+            st->sync_steps(steps_rem);
+            JsVal r;
+            if (ins.b <= 4) {
+                std::array<JsVal, 4> sargs;
+                for (std::uint16_t i = 0; i < ins.b; ++i) sargs[i] = regs[ins.a + 1 + i];
+                r = fn->native_ptr
+                    ? fn->native_ptr(*st->lim, std::span<const JsVal>(sargs.data(), ins.b))
+                    : fn->native_closure(*st->lim, std::span<const JsVal>(sargs.data(), ins.b));
+            } else {
+                std::vector<JsVal> vargs(regs + ins.a + 1, regs + ins.a + 1 + ins.b);
+                r = fn->native_ptr ? fn->native_ptr(*st->lim, vargs) : fn->native_closure(*st->lim, vargs);
+            }
+            steps_rem = st->reload_steps();
+            st->refresh_stack_ptrs();
+            regs = cf->regs;
+            regs[ins.a] = r;
+        }
+        JS_NEXT();
+    }
+    JsVmFrame* nf = cf + 1;
+    if (nf >= st->frames_limit) [[unlikely]] js_throw_error(st, steps_rem, "Recursion depth exceeded", true);
+    steps_rem -= 4;
+    if (steps_rem <= 0) [[unlikely]] steps_rem = js_slow_step_check(st, steps_rem);
+    const JsProto* cpr = fn->proto;
+    cf->ret_ip = ip;
+    cf->owned_str_mask = st->owned_str_mask;
+    const std::size_t new_base = cf->base + ins.a + 1;
+    const std::size_t new_fp = static_cast<std::size_t>(nf - st->frames_base);
+    st->init_frame(new_fp, fn, new_base, ins.b, ins.a, nullptr);
+    st->cf = nf;
+    st->pr = cpr;
+    st->fastmod = cpr->const_fastmod.data();
+    st->owned_str_mask = 0;
+    ip = cpr->code.data();
+    consts = nf->consts;
+    regs = nf->regs;
+    JS_NEXT();
+}
+
+[[gnu::noinline]] static void op_Call1_slow(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    js_clear_owned(st, ins.a);
+    js_clear_owned(st, ins.b);
+    js_clear_owned(st, ins.c);
+    const JsVal callee = regs[ins.b];
+    const JsVal arg0 = regs[ins.c];
+    if (!callee.is_fn()) [[unlikely]] js_throw_error(st, steps_rem, "Value is not callable");
+    const JsFn* fn = callee.as_fn_unchecked();
+    JsVmFrame* cf = st->cf;
+    if (fn->native_ptr || fn->native_closure) {
+        {
+            cf->ret_ip = ip;
+            st->sync_steps(steps_rem);
+            std::array<JsVal, 1> sargs{arg0};
+            JsVal r = fn->native_ptr ? fn->native_ptr(*st->lim, sargs) : fn->native_closure(*st->lim, sargs);
+            steps_rem = st->reload_steps();
+            st->refresh_stack_ptrs();
+            regs = cf->regs;
+            regs[ins.a] = r;
+        }
+        JS_NEXT();
+    }
+    JsVmFrame* nf = cf + 1;
+    if (nf >= st->frames_limit) [[unlikely]] js_throw_error(st, steps_rem, "Recursion depth exceeded", true);
+    steps_rem -= 4;
+    if (steps_rem <= 0) [[unlikely]] steps_rem = js_slow_step_check(st, steps_rem);
+    const JsProto* cpr = fn->proto;
+    cf->ret_ip = ip;
+    cf->owned_str_mask = st->owned_str_mask;
+    const std::size_t new_base = cf->base + st->pr->max_regs;
+    const std::size_t new_fp = static_cast<std::size_t>(nf - st->frames_base);
+    st->init_frame(new_fp, fn, new_base, 1, ins.a, &arg0);
+    st->cf = nf;
+    st->pr = cpr;
+    st->fastmod = cpr->const_fastmod.data();
+    st->owned_str_mask = 0;
+    ip = cpr->code.data();
+    consts = nf->consts;
+    regs = nf->regs;
+    JS_NEXT();
+}
+
+[[gnu::noinline]] static void op_CallMethod0_trim_slow(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    const JsVal recv = regs[ins.b];
+    const std::string& s = recv.as_str_unchecked();
+    std::size_t a = 0, b = s.size();
+    while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) ++a;
+    while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) --b;
+    if (a == 0 && b == s.size()) {
+        regs[ins.a] = recv;
+    } else {
+        regs[ins.a].set_str(st->arena->new_string(std::string_view(s.data() + a, b - a)));
+    }
+    JS_NEXT();
+}
+
+[[gnu::noinline]] static void op_CallMethod1_test_icase(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    const FastRegExp* re = regs[ins.b].as_obj_unchecked()->regex_ptr;
+    const std::string& s = regs[ins.c].as_str_unchecked();
+    st->lim->approx_bytes += s.size();
+    bool matched = false;
+    const std::string_view input(s);
+    for (const auto& b : re->branches) {
+        if (b.anchor_start && b.anchor_end) {
+            if (ascii_ci_equals(input, b.needle)) { matched = true; break; }
+        } else if (b.anchor_start) {
+            if (input.size() >= b.needle.size() && ascii_ci_equals(input.substr(0, b.needle.size()), b.needle)) { matched = true; break; }
+        } else if (b.anchor_end) {
+            if (input.size() >= b.needle.size() && ascii_ci_equals(input.substr(input.size() - b.needle.size()), b.needle)) { matched = true; break; }
+        } else {
+            if (ascii_ci_contains(input, b.needle, b.first_mask)) { matched = true; break; }
+        }
+    }
+    regs[ins.a].set_bool(matched);
+    JS_NEXT();
+}
+
+[[gnu::noinline]] static void op_CallMethod_dispatch_slow(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    const bool opt = (ins.flags & 0x80u) != 0;
+    const auto mid = static_cast<MethodId>(ins.flags & 0x7Fu);
+    std::uint16_t dst_slot = ins.a;
+    JsVal recv;
+    std::string_view prop;
+    JsVal arg0_copy{};
+    const JsVal* args_ptr = nullptr;
+    std::uint16_t nargs = 0;
+    std::size_t new_frame_base = 0;
+    if (ins.op == Op::CallMethod0) {
+        js_clear_owned(st, ins.a);
+        js_clear_owned(st, ins.b);
+        recv = regs[ins.b];
+        prop = st->pr->names[ins.c];
+        args_ptr = nullptr;
+        nargs = 0;
+        new_frame_base = st->cf->base + st->pr->max_regs;
+    } else if (ins.op == Op::CallMethod1) {
+        js_clear_owned(st, ins.a);
+        js_clear_owned(st, ins.b);
+        js_clear_owned(st, ins.c);
+        recv = regs[ins.b];
+        prop = method_id_name(mid);
+        arg0_copy = regs[ins.c];
+        args_ptr = &arg0_copy;
+        nargs = 1;
+        new_frame_base = st->cf->base + st->pr->max_regs;
+    } else {
+        js_clear_owned_range(st, ins.a, static_cast<std::uint16_t>(ins.c + 1));
+        recv = regs[ins.a];
+        prop = st->pr->names[ins.b];
+        args_ptr = regs + ins.a + 1;
+        nargs = ins.c;
+        new_frame_base = st->cf->base + ins.a + 1;
+    }
+    JsVmFrame* cf = st->cf;
+    if (opt && recv.is_nullish()) {
+        js_throw_error(st, steps_rem, "Value is not callable");
+    }
+    if (recv.is_str()) {
+        if (mid == MethodId::Trim) {
+            const std::string& s = recv.as_str_unchecked();
+            std::size_t a = 0, b = s.size();
+            while (a < b && (s[a] == ' ' || s[a] == '\t' || s[a] == '\r' || s[a] == '\n')) ++a;
+            while (b > a && (s[b - 1] == ' ' || s[b - 1] == '\t' || s[b - 1] == '\r' || s[b - 1] == '\n')) --b;
+            regs[dst_slot] = (a == 0 && b == s.size())
+                ? recv
+                : JsVal{st->arena->new_string(std::string_view(s.data() + a, b - a))};
+            JS_NEXT();
+        }
+        if (mid == MethodId::Length) js_throw_error(st, steps_rem, "Value is not callable");
+        {
+            cf->ret_ip = ip;
+            st->sync_steps(steps_rem);
+            const std::string& s = recv.as_str_unchecked();
+            JsVal r;
+            if (nargs <= 4) {
+                std::array<JsVal, 4> sargs;
+                for (std::uint16_t i = 0; i < nargs; ++i) sargs[i] = args_ptr[i];
+                r = call_string_method_id(s, mid, prop, std::span<const JsVal>(sargs.data(), nargs), *st->lim);
+            } else {
+                std::vector<JsVal> vargs(args_ptr, args_ptr + nargs);
+                r = call_string_method_id(s, mid, prop, vargs, *st->lim);
+            }
+            steps_rem = st->reload_steps();
+            st->refresh_stack_ptrs();
+            regs = cf->regs;
+            regs[dst_slot] = r;
+        }
+        JS_NEXT();
+    }
+    if (recv.is_arr()) {
+        if (mid == MethodId::Length) js_throw_error(st, steps_rem, "Value is not callable");
+        {
+            cf->ret_ip = ip;
+            st->sync_steps(steps_rem);
+            JsArr* arr = recv.as_arr_unchecked();
+            JsVal r;
+            if (nargs <= 4) {
+                std::array<JsVal, 4> sargs;
+                for (std::uint16_t i = 0; i < nargs; ++i) sargs[i] = args_ptr[i];
+                r = call_array_method_id(arr, mid, prop, std::span<const JsVal>(sargs.data(), nargs), *st->lim);
+            } else {
+                std::vector<JsVal> vargs(args_ptr, args_ptr + nargs);
+                r = call_array_method_id(arr, mid, prop, vargs, *st->lim);
+            }
+            steps_rem = st->reload_steps();
+            st->refresh_stack_ptrs();
+            regs = cf->regs;
+            regs[dst_slot] = r;
+        }
+        JS_NEXT();
+    }
+    if (recv.is_obj()) [[likely]] {
+        const auto& obj = *recv.as_obj_unchecked();
+        if (mid == MethodId::Test && obj.regex_ptr) [[likely]] {
+            const auto& re = *obj.regex_ptr;
+            if (nargs == 0) {
+                if (!re.use_fast_alts) { cf->ret_ip = ip; st->sync_steps(steps_rem); }
+                const bool matched = re.test({}, st->lim);
+                if (!re.use_fast_alts) steps_rem = st->reload_steps();
+                regs[dst_slot].set_bool(matched);
+            } else if (args_ptr[0].is_str()) [[likely]] {
+                const auto& s = args_ptr[0].as_str_unchecked();
+                if (s.size() > 16384) js_throw_error(st, steps_rem, "RegExp input too long");
+                st->lim->approx_bytes += s.size();
+                if (st->lim->approx_bytes > MaxMemoryBytes) js_throw_error(st, steps_rem, "Memory budget exceeded", true);
+                if (!re.use_fast_alts) { cf->ret_ip = ip; st->sync_steps(steps_rem); }
+                const bool matched = re.test(s, st->lim);
+                if (!re.use_fast_alts) steps_rem = st->reload_steps();
+                regs[dst_slot].set_bool(matched);
+            } else {
+                bool matched = false;
+                {
+                    std::string s = args_ptr[0].to_str();
+                    if (s.size() > 16384) js_throw_error(st, steps_rem, "RegExp input too long");
+                    st->lim->approx_bytes += s.size();
+                    if (st->lim->approx_bytes > MaxMemoryBytes) js_throw_error(st, steps_rem, "Memory budget exceeded", true);
+                    if (!re.use_fast_alts) { cf->ret_ip = ip; st->sync_steps(steps_rem); }
+                    matched = re.test(s, st->lim);
+                    if (!re.use_fast_alts) steps_rem = st->reload_steps();
+                }
+                regs[dst_slot].set_bool(matched);
+            }
+            JS_NEXT();
+        }
+        JsVal callee = obj.get(prop);
+        if (!callee.is_fn()) js_throw_error(st, steps_rem, "Value is not callable");
+        const JsFn* fn = callee.as_fn_unchecked();
+        if (fn->native_ptr || fn->native_closure) {
+            {
+                cf->ret_ip = ip;
+                st->sync_steps(steps_rem);
+                JsVal r;
+                if (nargs <= 4) {
+                    std::array<JsVal, 4> sargs;
+                    for (std::uint16_t i = 0; i < nargs; ++i) sargs[i] = args_ptr[i];
+                    r = fn->native_ptr
+                        ? fn->native_ptr(*st->lim, std::span<const JsVal>(sargs.data(), nargs))
+                        : fn->native_closure(*st->lim, std::span<const JsVal>(sargs.data(), nargs));
+                } else {
+                    std::vector<JsVal> vargs(args_ptr, args_ptr + nargs);
+                    r = fn->native_ptr ? fn->native_ptr(*st->lim, vargs) : fn->native_closure(*st->lim, vargs);
+                }
+                steps_rem = st->reload_steps();
+                st->refresh_stack_ptrs();
+                regs = cf->regs;
+                regs[dst_slot] = r;
+            }
+            JS_NEXT();
+        }
+        JsVmFrame* nf = cf + 1;
+        if (nf >= st->frames_limit) js_throw_error(st, steps_rem, "Recursion depth exceeded", true);
+        steps_rem -= 4;
+        if (steps_rem <= 0) steps_rem = js_slow_step_check(st, steps_rem);
+        const JsProto* cpr = fn->proto;
+        cf->ret_ip = ip;
+        cf->owned_str_mask = st->owned_str_mask;
+        const std::size_t new_fp = static_cast<std::size_t>(nf - st->frames_base);
+        const JsVal* ext = (ins.op != Op::CallMethod) ? args_ptr : nullptr;
+        st->init_frame(new_fp, fn, new_frame_base, nargs, dst_slot, ext);
+        st->cf = nf;
+        st->pr = cpr;
+        st->fastmod = cpr->const_fastmod.data();
+        st->owned_str_mask = 0;
+        ip = cpr->code.data();
+        consts = nf->consts;
+        regs = nf->regs;
+        JS_NEXT();
+    }
+    st->sync_steps(steps_rem);
+    throw JsError("Cannot read property '" + std::string(prop) + "' of primitive/undefined");
+}
+
+[[gnu::noinline]] static void op_Return_slow(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    st->owned_str_mask = 0;
+    const JsVal rv = (ins.b != 0) ? regs[ins.a] : JsVal{};
+    JsVmFrame* cf = st->cf;
+    if (!cf->tries.empty()) {
+        st->sync_steps(steps_rem);
+        if (auto done = st->try_return(rv)) {
+            st->ret_val = *done;
+            return;
+        }
+        steps_rem = st->reload_steps();
+        cf = st->cf;
+        st->pr = cf->proto;
+        st->fastmod = st->pr->const_fastmod.data();
+        ip = cf->ret_ip;
+        consts = cf->consts;
+        regs = cf->regs;
+        JS_NEXT();
+    }
+    if (cf == st->entry_cf) {
+        st->sync_steps(steps_rem);
+        st->ret_val = rv;
+        return;
+    }
+    const std::uint16_t ret_slot = cf->ret_slot;
+    if (st->pr->num_boxes != 0) cf->boxes.clear();
+    JsVmFrame* caller = cf - 1;
+    JsVal* cregs = caller->regs;
+    cregs[ret_slot] = rv;
+    st->cf = caller;
+    st->pr = caller->proto;
+    st->fastmod = st->pr->const_fastmod.data();
+    st->owned_str_mask = caller->owned_str_mask;
+    js_clear_owned(st, ret_slot);
+    ip = caller->ret_ip;
+    consts = caller->consts;
+    regs = cregs;
+    JS_NEXT();
+}
+
+// --- 70 Register-Pinned Zero-Frame Tail-Call Opcode Handlers ---
+static void op_LoadUndef(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    js_clear_owned(st, ins.a);
+    regs[ins.a].set_undef();
+    JS_NEXT();
+}
+static void op_LoadNull(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    js_clear_owned(st, ins.a);
+    regs[ins.a].set_null();
+    JS_NEXT();
+}
+static void op_LoadBool(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    js_clear_owned(st, ins.a);
+    regs[ins.a].set_bool(ins.b != 0);
+    JS_NEXT();
+}
+static void op_LoadK(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    js_clear_owned(st, ins.a);
+    regs[ins.a] = consts[ins.b];
+    JS_NEXT();
+}
+static void op_Move(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    if (ins.a != ins.b) {
+        if (st->owned_str_mask != 0ULL) [[unlikely]] {
+            if (ins.a < 64) st->owned_str_mask &= ~(1ULL << ins.a);
+            if (ins.b < 64) st->owned_str_mask &= ~(1ULL << ins.b);
+        }
+        regs[ins.a] = regs[ins.b];
+    }
+    JS_NEXT();
+}
+static void op_GetGlobal(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    if ((ins.b & kGlobalMissingFlag) != 0) [[unlikely]] {
+        JS_MUSTTAIL return op_GetGlobal_slow(ip, regs, consts, steps_rem, ins_raw, st);
+    }
+    js_clear_owned(st, ins.a);
+    regs[ins.a] = st->stdlib_vals[ins.b];
+    JS_NEXT();
+}
+static void op_TypeofGlobal(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    js_clear_owned(st, ins.a);
+    regs[ins.a].set_str(kJsTypeofGlobalStr[ins.b]);
+    JS_NEXT();
+}
+static void op_ThrowConst(JS_DISPATCH_ARGS) {
+    (void)ip; (void)regs; (void)consts; (void)ins_raw;
+    js_throw_error(st, steps_rem, "TypeError: Assignment to constant variable");
+}
+static void op_ThrowRef(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    st->sync_steps(steps_rem);
+    throw JsError("ReferenceError in strict mode: " + st->pr->names[ins.a]);
+}
+static void op_NewBox(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    if (ins.b != kNoSlot) js_clear_owned(st, ins.b);
+    st->cf->boxes[ins.a] = st->arena->new_box(ins.b == kNoSlot ? JsVal{} : regs[ins.b]);
+    JS_NEXT();
+}
+static void op_LoadBox(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    js_clear_owned(st, ins.a);
+    regs[ins.a] = *st->cf->boxes[ins.b];
+    JS_NEXT();
+}
+static void op_StoreBox(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    js_clear_owned(st, ins.b);
+    *st->cf->boxes[ins.a] = regs[ins.b];
+    JS_NEXT();
+}
+static void op_GetUpval(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    js_clear_owned(st, ins.a);
+    regs[ins.a] = *st->cf->fn->upvals[ins.b];
+    JS_NEXT();
+}
+static void op_SetUpval(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    js_clear_owned(st, ins.b);
+    *st->cf->fn->upvals[ins.a] = regs[ins.b];
+    JS_NEXT();
+}
+static void op_NewObj(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    js_clear_owned(st, ins.a);
+    JsObj* o = st->arena->new_obj(ins.b);
+    st->lim->approx_bytes += static_cast<std::size_t>(ins.b) * 32;
+    if (st->lim->approx_bytes > MaxMemoryBytes) [[unlikely]] {
+        js_throw_error(st, steps_rem, "Memory budget exceeded", true);
+    }
+    regs[ins.a].set_obj(o);
+    JS_NEXT();
+}
+static void op_NewArr(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    js_clear_owned(st, ins.a);
+    JsArr* a = st->arena->new_arr(ins.b);
+    st->lim->approx_bytes += static_cast<std::size_t>(ins.b) * 16;
+    if (st->lim->approx_bytes > MaxMemoryBytes) [[unlikely]] {
+        js_throw_error(st, steps_rem, "Memory budget exceeded", true);
+    }
+    regs[ins.a].set_arr(a);
+    JS_NEXT();
+}
+static void op_ArrPushReg(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    js_clear_owned(st, ins.b);
+    regs[ins.a].as_arr_unchecked()->items.push_back(regs[ins.b]);
+    JS_NEXT();
+}
+static void op_GetProp(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    js_clear_owned(st, ins.a);
+    const JsVal recv = regs[ins.b];
+    if (recv.is_obj()) [[likely]] {
+        regs[ins.a] = recv.as_obj_unchecked()->get(st->pr->names[ins.c]);
+    } else if (recv.is_arr()) {
+        if (st->pr->names[ins.c] == "length") [[likely]] {
+            regs[ins.a].set_int(static_cast<std::int32_t>(recv.as_arr_unchecked()->items.size()));
+        } else {
+            regs[ins.a] = eval_member_or_method(recv, st->pr->names[ins.c]);
+        }
+    } else if (recv.is_str()) {
+        if (st->pr->names[ins.c] == "length") [[likely]] {
+            regs[ins.a].set_int(static_cast<std::int32_t>(utf16_length(recv.as_str_unchecked())));
+        } else {
+            regs[ins.a] = eval_member_or_method(recv, st->pr->names[ins.c]);
+        }
+    } else if (ins.flags != 0 && recv.is_nullish()) {
+        regs[ins.a].set_undef();
+    } else {
+        st->sync_steps(steps_rem);
+        regs[ins.a] = eval_member_or_method(recv, st->pr->names[ins.c]);
+    }
+    JS_NEXT();
+}
+static void op_SetProp(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    js_clear_owned(st, ins.c);
+    const JsVal recv = regs[ins.a];
+    if (!recv.is_obj()) [[unlikely]] js_throw_error(st, steps_rem, "Cannot set property on non-object");
+    JsObj* o = recv.as_obj_unchecked();
+    if (o->frozen) [[unlikely]] js_throw_error(st, steps_rem, "Cannot modify frozen object");
+    o->set(st->pr->names[ins.b], regs[ins.c]);
+    JS_NEXT();
+}
+static void op_GetIdx(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    js_clear_owned(st, ins.a);
+    const JsVal recv = regs[ins.b];
+    const JsVal idx = regs[ins.c];
+    if (recv.is_arr()) [[likely]] {
+        const auto& items = recv.as_arr_unchecked()->items;
+        if (idx.is_int()) [[likely]] {
+            const auto i = static_cast<std::uint32_t>(idx.as_int_unchecked());
+            if (i < items.size()) [[likely]] {
+                regs[ins.a] = items[i];
+                JS_NEXT();
+            }
+            regs[ins.a].set_undef();
+            JS_NEXT();
+        }
+        if (idx.is_double()) {
+            const double d = idx.as_double_unchecked();
+            if (d >= 0.0 && d < static_cast<double>(items.size())) {
+                const auto i = static_cast<std::size_t>(d);
+                if (static_cast<double>(i) == d) { regs[ins.a] = items[i]; JS_NEXT(); }
+            }
+        }
+        regs[ins.a].set_undef();
+        JS_NEXT();
+    }
+    if (recv.is_obj()) {
+        regs[ins.a] = idx.is_str()
+            ? recv.as_obj_unchecked()->get(idx.as_str_unchecked())
+            : recv.as_obj_unchecked()->get(idx.to_str());
+    } else {
+        regs[ins.a].set_undef();
+    }
+    JS_NEXT();
+}
+static void op_Add(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    const JsVal l = regs[ins.b];
+    const JsVal r = regs[ins.c];
+    if (JsVal::both_int(l, r)) [[likely]] {
+        js_clear_owned(st, ins.a);
+        std::int32_t res;
+        if (!__builtin_add_overflow(l.as_int_unchecked(), r.as_int_unchecked(), &res)) [[likely]] {
+            regs[ins.a].set_int(res);
+            JS_NEXT();
+        }
+        regs[ins.a].set_num_fast(static_cast<double>(l.as_int_unchecked()) + static_cast<double>(r.as_int_unchecked()));
+        JS_NEXT();
+    }
+    if (l.is_num() && r.is_num()) [[likely]] {
+        js_clear_owned(st, ins.a);
+        regs[ins.a].set_num(l.as_num_unchecked() + r.as_num_unchecked());
+        JS_NEXT();
+    }
+    JS_MUSTTAIL return op_Add_slow(ip, regs, consts, steps_rem, ins_raw, st);
+}
+static void op_Sub(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    const JsVal l = regs[ins.b];
+    const JsVal r = regs[ins.c];
+    if (JsVal::both_int(l, r)) [[likely]] {
+        std::int32_t res;
+        if (!__builtin_sub_overflow(l.as_int_unchecked(), r.as_int_unchecked(), &res)) [[likely]] {
+            regs[ins.a].set_int(res);
+            JS_NEXT();
+        }
+        regs[ins.a].set_num_fast(static_cast<double>(l.as_int_unchecked()) - static_cast<double>(r.as_int_unchecked()));
+        JS_NEXT();
+    }
+    regs[ins.a].set_num((l.is_num() ? l.as_num_unchecked() : 0.0) -
+                        (r.is_num() ? r.as_num_unchecked() : 0.0));
+    JS_NEXT();
+}
+static void op_Mul(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    const JsVal l = regs[ins.b];
+    const JsVal r = regs[ins.c];
+    if (JsVal::both_int(l, r)) [[likely]] {
+        std::int32_t res;
+        if (!__builtin_mul_overflow(l.as_int_unchecked(), r.as_int_unchecked(), &res)) [[likely]] {
+            regs[ins.a].set_int(res);
+            JS_NEXT();
+        }
+        regs[ins.a].set_num_fast(static_cast<double>(l.as_int_unchecked()) * static_cast<double>(r.as_int_unchecked()));
+        JS_NEXT();
+    }
+    regs[ins.a].set_num((l.is_num() ? l.as_num_unchecked() : 0.0) *
+                        (r.is_num() ? r.as_num_unchecked() : 0.0));
+    JS_NEXT();
+}
+static void op_Div(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    regs[ins.a].set_num((regs[ins.b].is_num() ? regs[ins.b].as_num_unchecked() : 0.0) /
+                        (regs[ins.c].is_num() ? regs[ins.c].as_num_unchecked() : 0.0));
+    JS_NEXT();
+}
+static void op_Mod(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    const JsVal l = regs[ins.b];
+    const JsVal r = regs[ins.c];
+    if (JsVal::both_int(l, r)) [[likely]] {
+        const std::int32_t li = l.as_int_unchecked();
+        const std::int32_t ri = r.as_int_unchecked();
+        if (li >= 0 && ri > 0) [[likely]] {
+            regs[ins.a].set_int(li % ri);
+            JS_NEXT();
+        }
+    }
+    JS_MUSTTAIL return op_Mod_slow(ip, regs, consts, steps_rem, ins_raw, st);
+}
+static void op_AddK(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    const JsVal l = regs[ins.b];
+    const JsVal k = consts[ins.c];
+    if (JsVal::both_int(l, k)) [[likely]] {
+        js_clear_owned(st, ins.a);
+        std::int32_t res;
+        if (!__builtin_add_overflow(l.as_int_unchecked(), k.as_int_unchecked(), &res)) [[likely]] {
+            regs[ins.a].set_int(res);
+            JS_NEXT();
+        }
+        regs[ins.a].set_num_fast(static_cast<double>(l.as_int_unchecked()) + static_cast<double>(k.as_int_unchecked()));
+        JS_NEXT();
+    }
+    if (l.is_num()) [[likely]] {
+        js_clear_owned(st, ins.a);
+        regs[ins.a].set_num(l.as_num_unchecked() + k.as_num_unchecked());
+        JS_NEXT();
+    }
+    JS_MUSTTAIL return op_Add_slow(ip, regs, consts, steps_rem, ins_raw, st);
+}
+static void op_SubK(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    const JsVal l = regs[ins.b];
+    const JsVal k = consts[ins.c];
+    if (JsVal::both_int(l, k)) [[likely]] {
+        std::int32_t res;
+        if (!__builtin_sub_overflow(l.as_int_unchecked(), k.as_int_unchecked(), &res)) [[likely]] {
+            regs[ins.a].set_int(res);
+            JS_NEXT();
+        }
+        regs[ins.a].set_num_fast(static_cast<double>(l.as_int_unchecked()) - static_cast<double>(k.as_int_unchecked()));
+        JS_NEXT();
+    }
+    regs[ins.a].set_num((l.is_num() ? l.as_num_unchecked() : 0.0) - k.as_num_unchecked());
+    JS_NEXT();
+}
+static void op_MulK(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    const JsVal l = regs[ins.b];
+    const JsVal k = consts[ins.c];
+    if (JsVal::both_int(l, k)) [[likely]] {
+        std::int32_t res;
+        if (!__builtin_mul_overflow(l.as_int_unchecked(), k.as_int_unchecked(), &res)) [[likely]] {
+            regs[ins.a].set_int(res);
+            JS_NEXT();
+        }
+        regs[ins.a].set_num_fast(static_cast<double>(l.as_int_unchecked()) * static_cast<double>(k.as_int_unchecked()));
+        JS_NEXT();
+    }
+    regs[ins.a].set_num((l.is_num() ? l.as_num_unchecked() : 0.0) * k.as_num_unchecked());
+    JS_NEXT();
+}
+static void op_ModK(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    const JsVal l = regs[ins.b];
+    const JsFastModK fm = st->fastmod[ins.c];
+    if (l.is_int() && fm.d != 0) [[likely]] {
+        const std::int32_t li = l.as_int_unchecked();
+        if (li >= 0) [[likely]] {
+            __extension__ using u128 = unsigned __int128;
+            const std::uint64_t lowbits = fm.c * static_cast<std::uint64_t>(static_cast<std::uint32_t>(li));
+            const auto rem = static_cast<std::int32_t>((static_cast<u128>(lowbits) * fm.d) >> 64);
+            regs[ins.a].set_int(rem);
+            JS_NEXT();
+        }
+    }
+    JS_MUSTTAIL return op_Mod_slow(ip, regs, consts, steps_rem, ins_raw, st);
+}
+static void op_IncLocal(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    const JsVal cur = regs[ins.b];
+    if (cur.is_int()) [[likely]] {
+        const std::int32_t iv = cur.as_int_unchecked();
+        std::int32_t nv;
+        const bool ov = ins.flags ? __builtin_sub_overflow(iv, 1, &nv) : __builtin_add_overflow(iv, 1, &nv);
+        if (!ov) [[likely]] {
+            regs[ins.b].set_int(nv);
+            regs[ins.a] = cur;
+            JS_NEXT();
+        }
+    }
+    const double v = cur.is_num() ? cur.as_num_unchecked() : 0.0;
+    regs[ins.b].set_num(ins.flags ? (v - 1.0) : (v + 1.0));
+    regs[ins.a].set_num(v);
+    JS_NEXT();
+}
+static void op_Not(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    regs[ins.a].set_bool(!regs[ins.b].truthy());
+    JS_NEXT();
+}
+static void op_Neg(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    const JsVal v = regs[ins.b];
+    if (v.is_int()) [[likely]] {
+        const std::int32_t iv = v.as_int_unchecked();
+        if (iv != 0 && iv != std::numeric_limits<std::int32_t>::min()) [[likely]] {
+            regs[ins.a].set_int(-iv);
+            JS_NEXT();
+        }
+    }
+    regs[ins.a].set_num(-(v.is_num() ? v.as_num_unchecked() : 0.0));
+    JS_NEXT();
+}
+static void op_Pos(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    const JsVal v = regs[ins.b];
+    if (v.is_num()) [[likely]] regs[ins.a] = v;
+    else regs[ins.a].set_int(0);
+    JS_NEXT();
+}
+static void op_Typeof(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    js_clear_owned(st, ins.a);
+    const JsVal v = regs[ins.b];
+    if (v.is_undef()) regs[ins.a].set_str(&kJsStrUndefined);
+    else if (v.is_bool()) regs[ins.a].set_str(&kJsStrBoolean);
+    else if (v.is_num()) regs[ins.a].set_str(&kJsStrNumber);
+    else if (v.is_str()) regs[ins.a].set_str(&kJsStrString);
+    else if (v.is_fn()) regs[ins.a].set_str(&kJsStrFunction);
+    else regs[ins.a].set_str(&kJsStrObject);
+    JS_NEXT();
+}
+static void op_Eq(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    const JsVal l = regs[ins.b];
+    const JsVal r = regs[ins.c];
+    if (JsVal::both_int(l, r)) [[likely]] {
+        regs[ins.a].set_bool(l.raw_bits() == r.raw_bits());
+        JS_NEXT();
+    }
+    JS_MUSTTAIL return op_Eq_slow(ip, regs, consts, steps_rem, ins_raw, st);
+}
+static void op_Neq(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    const JsVal l = regs[ins.b];
+    const JsVal r = regs[ins.c];
+    if (JsVal::both_int(l, r)) [[likely]] {
+        regs[ins.a].set_bool(l.raw_bits() != r.raw_bits());
+        JS_NEXT();
+    }
+    JS_MUSTTAIL return op_Eq_slow(ip, regs, consts, steps_rem, ins_raw, st);
+}
+static void op_Lt(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    const JsVal l = regs[ins.b];
+    const JsVal r = regs[ins.c];
+    if (JsVal::both_int(l, r)) [[likely]] {
+        regs[ins.a].set_bool(l.as_int_unchecked() < r.as_int_unchecked());
+        JS_NEXT();
+    }
+    regs[ins.a].set_bool((l.is_num() ? l.as_num_unchecked() : 0.0) <
+                         (r.is_num() ? r.as_num_unchecked() : 0.0));
+    JS_NEXT();
+}
+static void op_Le(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    const JsVal l = regs[ins.b];
+    const JsVal r = regs[ins.c];
+    if (JsVal::both_int(l, r)) [[likely]] {
+        regs[ins.a].set_bool(l.as_int_unchecked() <= r.as_int_unchecked());
+        JS_NEXT();
+    }
+    regs[ins.a].set_bool((l.is_num() ? l.as_num_unchecked() : 0.0) <=
+                         (r.is_num() ? r.as_num_unchecked() : 0.0));
+    JS_NEXT();
+}
+static void op_Gt(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    const JsVal l = regs[ins.b];
+    const JsVal r = regs[ins.c];
+    if (JsVal::both_int(l, r)) [[likely]] {
+        regs[ins.a].set_bool(l.as_int_unchecked() > r.as_int_unchecked());
+        JS_NEXT();
+    }
+    regs[ins.a].set_bool((l.is_num() ? l.as_num_unchecked() : 0.0) >
+                         (r.is_num() ? r.as_num_unchecked() : 0.0));
+    JS_NEXT();
+}
+static void op_Ge(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    const JsVal l = regs[ins.b];
+    const JsVal r = regs[ins.c];
+    if (JsVal::both_int(l, r)) [[likely]] {
+        regs[ins.a].set_bool(l.as_int_unchecked() >= r.as_int_unchecked());
+        JS_NEXT();
+    }
+    regs[ins.a].set_bool((l.is_num() ? l.as_num_unchecked() : 0.0) >=
+                         (r.is_num() ? r.as_num_unchecked() : 0.0));
+    JS_NEXT();
+}
+static void op_EqK(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    const JsVal l = regs[ins.b];
+    const JsVal k = consts[ins.c];
+    if (JsVal::both_int(l, k)) [[likely]] {
+        regs[ins.a].set_bool(l.raw_bits() == k.raw_bits());
+        JS_NEXT();
+    }
+    JS_MUSTTAIL return op_Eq_slow(ip, regs, consts, steps_rem, ins_raw, st);
+}
+static void op_LeK(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    const JsVal l = regs[ins.b];
+    const JsVal k = consts[ins.c];
+    if (JsVal::both_int(l, k)) [[likely]] {
+        regs[ins.a].set_bool(l.as_int_unchecked() <= k.as_int_unchecked());
+        JS_NEXT();
+    }
+    regs[ins.a].set_bool((l.is_num() ? l.as_num_unchecked() : 0.0) <= k.as_num_unchecked());
+    JS_NEXT();
+}
+static void op_Jmp(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    const std::int32_t off = ins.sbx();
+    ip += off;
+    if (off < 0) {
+        steps_rem -= static_cast<std::ptrdiff_t>(-off);
+        if (steps_rem <= 0) [[unlikely]] {
+            JS_MUSTTAIL return op_StepCheck_slow(ip, regs, consts, steps_rem, ins_raw, st);
+        }
+    }
+    JS_NEXT();
+}
+static void op_JmpFalse(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    if (!regs[ins.a].truthy()) {
+        const std::int32_t off = ins.sbx();
+        ip += off;
+        if (off < 0) {
+            steps_rem -= static_cast<std::ptrdiff_t>(-off);
+            if (steps_rem <= 0) [[unlikely]] {
+                JS_MUSTTAIL return op_StepCheck_slow(ip, regs, consts, steps_rem, ins_raw, st);
+            }
+        }
+    }
+    JS_NEXT();
+}
+static void op_JmpTrue(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    if (regs[ins.a].truthy()) {
+        const std::int32_t off = ins.sbx();
+        ip += off;
+        if (off < 0) {
+            steps_rem -= static_cast<std::ptrdiff_t>(-off);
+            if (steps_rem <= 0) [[unlikely]] {
+                JS_MUSTTAIL return op_StepCheck_slow(ip, regs, consts, steps_rem, ins_raw, st);
+            }
+        }
+    }
+    JS_NEXT();
+}
+static void op_JmpNullish(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    if (regs[ins.a].is_nullish()) ip += ins.sbx();
+    JS_NEXT();
+}
+static void op_JmpNotNullish(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    if (!regs[ins.a].is_nullish()) ip += ins.sbx();
+    JS_NEXT();
+}
+static void op_JmpNotUndef(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    if (!regs[ins.a].is_undef()) ip += ins.sbx();
+    JS_NEXT();
+}
+static void op_ForOfPrep(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    if (!regs[ins.a].is_arr()) js_throw_error(st, steps_rem, "for-of requires iterable array");
+    regs[ins.a + 1].set_int(0);
+    if (regs[ins.a].as_arr_unchecked()->items.empty()) ip += ins.sbx();
+    JS_NEXT();
+}
+static void op_ForOfNext(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    const auto& items = regs[ins.a].as_arr_unchecked()->items;
+    const auto idx = static_cast<std::size_t>(regs[ins.a + 1].as_int_unchecked());
+    if (idx >= items.size()) {
+        ip += ins.sbx();
+    } else {
+        js_clear_owned(st, static_cast<std::uint16_t>(ins.a + 2));
+        regs[ins.a + 2] = items[idx];
+        regs[ins.a + 1].set_int(static_cast<std::int32_t>(idx + 1));
+    }
+    JS_NEXT();
+}
+static void op_ForInPrep(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    regs[ins.a + 1].set_int(0);
+    if (!regs[ins.a].is_obj() || regs[ins.a].as_obj_unchecked()->props.empty()) ip += ins.sbx();
+    JS_NEXT();
+}
+static void op_ForInNext(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    const auto& props = regs[ins.a].as_obj_unchecked()->props;
+    const auto idx = static_cast<std::size_t>(regs[ins.a + 1].as_int_unchecked());
+    if (idx >= props.size()) {
+        ip += ins.sbx();
+    } else {
+        js_clear_owned(st, static_cast<std::uint16_t>(ins.a + 2));
+        regs[ins.a + 2].set_str(st->arena->new_string(props[idx].first));
+        regs[ins.a + 1].set_int(static_cast<std::int32_t>(idx + 1));
+    }
+    JS_NEXT();
+}
+static void op_Closure(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    const JsProto* sub = st->pr->sub_protos[ins.b].get();
+    JsFn* fn = st->arena->new_fn(sub, nullptr);
+    if (!sub->upval_descs.empty()) {
+        fn->upvals.reserve(sub->upval_descs.size());
+        for (const auto& ud : sub->upval_descs) {
+            fn->upvals.push_back(ud.from_box ? st->cf->boxes[ud.idx] : st->cf->fn->upvals[ud.idx]);
+        }
+    }
+    regs[ins.a].set_fn(fn);
+    JS_NEXT();
+}
+static void op_Call(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    const JsVal callee = regs[ins.a];
+    if (!callee.is_fn() || st->owned_str_mask != 0ULL) [[unlikely]] {
+        JS_MUSTTAIL return op_Call_slow(ip, regs, consts, steps_rem, ins_raw, st);
+    }
+    const JsFn* fn = callee.as_fn_unchecked();
+    JsVmFrame* cf = st->cf;
+    JsVmFrame* nf = cf + 1;
+    const JsProto* cpr = fn->proto;
+    if (fn->native_ptr || fn->native_closure || nf >= st->frames_limit || steps_rem <= 4 ||
+        cpr->num_boxes != 0 || ins.b != cpr->num_params) [[unlikely]] {
+        JS_MUSTTAIL return op_Call_slow(ip, regs, consts, steps_rem, ins_raw, st);
+    }
+    JsVal* new_regs = regs + ins.a + 1;
+    JsVal* need_hw = new_regs + cpr->max_regs + 4;
+    if (need_hw > st->stack_end) [[unlikely]] {
+        JS_MUSTTAIL return op_Call_slow(ip, regs, consts, steps_rem, ins_raw, st);
+    }
+    steps_rem -= 4;
+    cf->ret_ip = ip;
+    cf->owned_str_mask = 0;
+    if (nf > st->max_cf_used) st->max_cf_used = nf;
+    if (need_hw > st->high_water_ptr) st->high_water_ptr = need_hw;
+    const JsVal* cconsts = cpr->consts.data();
+    nf->proto = cpr;
+    nf->fn = fn;
+    nf->regs = new_regs;
+    nf->consts = cconsts;
+    nf->base = cf->base + ins.a + 1;
+    nf->ret_slot = ins.a;
+    nf->fast_ret = 1;
+    st->cf = nf;
+    st->pr = cpr;
+    st->fastmod = cpr->const_fastmod.data();
+    ip = cpr->code.data();
+    consts = cconsts;
+    regs = new_regs;
+    JS_NEXT();
+}
+static void op_Call1(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    const JsVal callee = regs[ins.b];
+    const JsVal arg0 = regs[ins.c];
+    if (!callee.is_fn() || st->owned_str_mask != 0ULL) [[unlikely]] {
+        JS_MUSTTAIL return op_Call1_slow(ip, regs, consts, steps_rem, ins_raw, st);
+    }
+    const JsFn* fn = callee.as_fn_unchecked();
+    JsVmFrame* cf = st->cf;
+    JsVmFrame* nf = cf + 1;
+    const JsProto* cpr = fn->proto;
+    if (fn->native_ptr || fn->native_closure || nf >= st->frames_limit || steps_rem <= 4 ||
+        cpr->num_boxes != 0 || cpr->num_params != 1) [[unlikely]] {
+        JS_MUSTTAIL return op_Call1_slow(ip, regs, consts, steps_rem, ins_raw, st);
+    }
+    JsVal* new_regs = regs + st->pr->max_regs;
+    JsVal* need_hw = new_regs + cpr->max_regs + 4;
+    if (need_hw > st->stack_end) [[unlikely]] {
+        JS_MUSTTAIL return op_Call1_slow(ip, regs, consts, steps_rem, ins_raw, st);
+    }
+    steps_rem -= 4;
+    cf->ret_ip = ip;
+    cf->owned_str_mask = 0;
+    if (nf > st->max_cf_used) st->max_cf_used = nf;
+    if (need_hw > st->high_water_ptr) st->high_water_ptr = need_hw;
+    const JsVal* cconsts = cpr->consts.data();
+    nf->proto = cpr;
+    nf->fn = fn;
+    nf->regs = new_regs;
+    nf->consts = cconsts;
+    nf->base = cf->base + st->pr->max_regs;
+    nf->ret_slot = ins.a;
+    nf->fast_ret = 1;
+    new_regs[0] = arg0;
+    st->cf = nf;
+    st->pr = cpr;
+    st->fastmod = cpr->const_fastmod.data();
+    ip = cpr->code.data();
+    consts = cconsts;
+    regs = new_regs;
+    JS_NEXT();
+}
+static void op_CallMethod(JS_DISPATCH_ARGS) {
+    JS_MUSTTAIL return op_CallMethod_dispatch_slow(ip, regs, consts, steps_rem, ins_raw, st);
+}
+static void op_CallMethod0(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    if (st->owned_str_mask == 0ULL && static_cast<MethodId>(ins.flags & 0x7Fu) == MethodId::Trim) [[likely]] {
+        const JsVal recv = regs[ins.b];
+        if (recv.is_str()) [[likely]] {
+            const std::string& s = recv.as_str_unchecked();
+            const char* p = s.data();
+            const std::size_t sz = s.size();
+            std::size_t a = 0, b = sz;
+            while (a < b && (p[a] == ' ' || p[a] == '\t' || p[a] == '\r' || p[a] == '\n')) ++a;
+            while (b > a && (p[b - 1] == ' ' || p[b - 1] == '\t' || p[b - 1] == '\r' || p[b - 1] == '\n')) --b;
+            if (a == 0 && b == sz) {
+                regs[ins.a] = recv;
+                JS_NEXT();
+            }
+            const std::size_t tlen = b - a;
+            auto& sp = st->arena->strings;
+            if (tlen <= 64 && sp.used < 128 && !sp.slabs.empty()) [[likely]] {
+                std::string* dst = &sp.slabs[0]->items[sp.used];
+                if (dst->size() == tlen) [[likely]] {
+                    ++sp.used;
+                    char* dp = dst->data();
+                    const char* sp_src = p + a;
+                    std::size_t k = 0;
+                    for (; k + 8 <= tlen; k += 8) {
+                        std::uint64_t w;
+                        std::memcpy(&w, sp_src + k, 8);
+                        std::memcpy(dp + k, &w, 8);
+                    }
+                    for (; k < tlen; ++k) dp[k] = sp_src[k];
+                    regs[ins.a].set_str(dst);
+                    JS_NEXT();
+                }
+            }
+            JS_MUSTTAIL return op_CallMethod0_trim_slow(ip, regs, consts, steps_rem, ins_raw, st);
+        }
+    }
+    JS_MUSTTAIL return op_CallMethod_dispatch_slow(ip, regs, consts, steps_rem, ins_raw, st);
+}
+static void op_CallMethod1(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    if (st->owned_str_mask == 0ULL && static_cast<MethodId>(ins.flags & 0x7Fu) == MethodId::Test) [[likely]] {
+        const JsVal recv = regs[ins.b];
+        const JsVal arg0 = regs[ins.c];
+        if (recv.is_obj() && arg0.is_str()) [[likely]] {
+            const FastRegExp* re = recv.as_obj_unchecked()->regex_ptr;
+            if (re != nullptr && re->use_fast_alts && re->icase) [[likely]] {
+                const std::string& s = arg0.as_str_unchecked();
+                const std::size_t sz = s.size();
+                if (sz <= 16384 && st->lim->approx_bytes + sz <= MaxMemoryBytes) [[likely]] {
+                    if (re->all_unanchored) [[likely]] {
+                        st->lim->approx_bytes += sz;
+                        const std::string_view input(s.data(), sz);
+                        bool matched = false;
+                        for (const auto& br : re->branches) {
+                            if (ascii_ci_contains(input, br.needle, br.first_mask)) {
+                                matched = true;
+                                break;
+                            }
+                        }
+                        regs[ins.a].set_bool(matched);
+                        JS_NEXT();
+                    }
+                    JS_MUSTTAIL return op_CallMethod1_test_icase(ip, regs, consts, steps_rem, ins_raw, st);
+                }
+            }
+        }
+    }
+    JS_MUSTTAIL return op_CallMethod_dispatch_slow(ip, regs, consts, steps_rem, ins_raw, st);
+}
+static void op_Return(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    JsVmFrame* cf = st->cf;
+    if (cf->fast_ret == 0) [[unlikely]] {
+        JS_MUSTTAIL return op_Return_slow(ip, regs, consts, steps_rem, ins_raw, st);
+    }
+    JsVmFrame* caller = cf - 1;
+    JsVal* cregs = caller->regs;
+    const std::uint64_t cmask = caller->owned_str_mask;
+    st->owned_str_mask = cmask;
+    if (cmask != 0ULL) [[unlikely]] {
+        if (cf->ret_slot < 64) st->owned_str_mask = cmask & ~(1ULL << cf->ret_slot);
+    }
+    cregs[cf->ret_slot] = (ins.b != 0) ? regs[ins.a] : JsVal{};
+    const JsProto* caller_pr = caller->proto;
+    st->cf = caller;
+    st->pr = caller_pr;
+    st->fastmod = caller_pr->const_fastmod.data();
+    ip = caller->ret_ip;
+    consts = caller->consts;
+    regs = cregs;
+    JS_NEXT();
+}
+static void op_ExportDefault(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    js_clear_owned(st, ins.a);
+    if (!st->out_export || st->out_export->has_value()) js_throw_error(st, steps_rem, "Invalid export default");
+    *st->out_export = regs[ins.a];
+    JS_NEXT();
+}
+static void op_EnterTry(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    st->owned_str_mask = 0;
+    st->cf->fast_ret = 0;
+    {
+        ActiveTry tr{};
+        tr.desc = &st->pr->try_descs[ins.a];
+        st->cf->tries.push_back(std::move(tr));
+    }
+    JS_NEXT();
+}
+static void op_LeaveTry(JS_DISPATCH_ARGS) {
+    (void)ins_raw;
+    if (!st->cf->tries.empty()) st->cf->tries.pop_back();
+    if (st->cf->tries.empty()) {
+        st->cf->fast_ret = (st->cf != st->entry_cf && st->pr->num_boxes == 0) ? 1u : 0u;
+    }
+    JS_NEXT();
+}
+static void op_LeaveTryFinally(JS_DISPATCH_ARGS) {
+    (void)ins_raw;
+    st->owned_str_mask = 0;
+    ActiveTry& tr = st->cf->tries.back();
+    tr.in_finally = true;
+    tr.pending = ActiveTry::Pending::None;
+    ip = st->pr->code.data() + tr.desc->finally_pc;
+    JS_NEXT();
+}
+static void op_EndFinally(JS_DISPATCH_ARGS) {
+    (void)ins_raw;
+    st->owned_str_mask = 0;
+    {
+        st->sync_steps(steps_rem);
+        ActiveTry tr = std::move(st->cf->tries.back());
+        st->cf->tries.pop_back();
+        if (st->cf->tries.empty()) {
+            st->cf->fast_ret = (st->cf != st->entry_cf && st->pr->num_boxes == 0) ? 1u : 0u;
+        }
+        if (tr.pending == ActiveTry::Pending::Jump) {
+            st->try_jump(tr.pending_pc, tr.pending_unwind);
+            steps_rem = st->reload_steps();
+            ip = st->cf->ret_ip;
+        } else if (tr.pending == ActiveTry::Pending::Return) {
+            if (auto done = st->try_return(tr.pending_val)) {
+                st->ret_val = *done;
+                return;
+            }
+            steps_rem = st->reload_steps();
+            JsVmFrame* cf = st->cf;
+            st->pr = cf->proto;
+            st->fastmod = st->pr->const_fastmod.data();
+            ip = cf->ret_ip;
+            consts = cf->consts;
+            regs = cf->regs;
+        } else if (tr.pending == ActiveTry::Pending::Throw) {
+            throw JsError(tr.pending_err);
+        } else {
+            steps_rem = st->reload_steps();
+        }
+    }
+    JS_NEXT();
+}
+static void op_ExitViaTry(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    st->owned_str_mask = 0;
+    st->sync_steps(steps_rem);
+    const std::size_t cur_pc = static_cast<std::size_t>(ip - st->pr->code.data());
+    const std::size_t target = static_cast<std::size_t>(static_cast<std::ptrdiff_t>(cur_pc) + ins.sbx());
+    st->try_jump(target, ins.a);
+    steps_rem = st->reload_steps();
+    ip = st->cf->ret_ip;
+    JS_NEXT();
+}
+static void op_JmpNeqK(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    const JsVal la = regs[ins.a];
+    const JsVal kb = consts[ins.b];
+    if (JsVal::both_int(la, kb)) [[likely]] {
+        if (la.raw_bits() != kb.raw_bits()) ip += static_cast<std::int16_t>(ins.c);
+        JS_NEXT();
+    }
+    JS_MUSTTAIL return op_JmpNeqK_slow(ip, regs, consts, steps_rem, ins_raw, st);
+}
+static void op_JmpGtK(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    const JsVal la = regs[ins.a];
+    const JsVal kb = consts[ins.b];
+    if (JsVal::both_int(la, kb)) [[likely]] {
+        if (la.as_int_unchecked() > kb.as_int_unchecked()) ip += static_cast<std::int16_t>(ins.c);
+        JS_NEXT();
+    }
+    const double lv = la.is_num() ? la.as_num_unchecked() : 0.0;
+    if (!(lv <= kb.as_num_unchecked())) ip += static_cast<std::int16_t>(ins.c);
+    JS_NEXT();
+}
+static void op_JmpModNeq0(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    const JsVal la = regs[ins.a];
+    const JsFastModK fm = st->fastmod[ins.b];
+    if (la.is_int() && fm.d != 0) [[likely]] {
+        const std::int32_t li = la.as_int_unchecked();
+        if (li >= 0) [[likely]] {
+            if ((fm.c * static_cast<std::uint64_t>(static_cast<std::uint32_t>(li))) >= fm.c) {
+                ip += static_cast<std::int16_t>(ins.c);
+            }
+            JS_NEXT();
+        }
+    }
+    JS_MUSTTAIL return op_JmpModNeq0_slow(ip, regs, consts, steps_rem, ins_raw, st);
+}
+static void op_ForIncLeK(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    const JsVal ra = regs[ins.a];
+    const JsVal kb = consts[ins.b];
+    if (JsVal::both_int(ra, kb)) [[likely]] {
+        const std::int32_t cur = ra.as_int_unchecked();
+        const std::int32_t lim_i = kb.as_int_unchecked();
+        if (cur < std::numeric_limits<std::int32_t>::max()) [[likely]] {
+            const std::int32_t next = cur + 1;
+            regs[ins.a].set_int(next);
+            if (ins.flags ? (next < lim_i) : (next <= lim_i)) [[likely]] {
+                const std::int16_t off = static_cast<std::int16_t>(ins.c);
+                ip += off;
+                steps_rem -= (static_cast<std::ptrdiff_t>(-off) + 1);
+                if (steps_rem <= 0) [[unlikely]] {
+                    JS_MUSTTAIL return op_StepCheck_slow(ip, regs, consts, steps_rem, ins_raw, st);
+                }
+            }
+            JS_NEXT();
+        }
+    }
+    JS_MUSTTAIL return op_ForIncLeK_slow(ip, regs, consts, steps_rem, ins_raw, st);
+}
+static void op_Throw(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    st->sync_steps(steps_rem);
+    throw JsError(regs[ins.a].to_str());
+}
+
+const JsOpHandler kJsOpTable[static_cast<std::size_t>(Op::Throw) + 1] = {
+    &op_LoadUndef, &op_LoadNull, &op_LoadBool, &op_LoadK, &op_Move,
+    &op_GetGlobal, &op_TypeofGlobal, &op_ThrowConst, &op_ThrowRef,
+    &op_NewBox, &op_LoadBox, &op_StoreBox, &op_GetUpval, &op_SetUpval,
+    &op_NewObj, &op_NewArr, &op_ArrPushReg, &op_GetProp, &op_SetProp, &op_GetIdx,
+    &op_Add, &op_Sub, &op_Mul, &op_Div, &op_Mod,
+    &op_AddK, &op_SubK, &op_MulK, &op_ModK, &op_IncLocal,
+    &op_Not, &op_Neg, &op_Pos, &op_Typeof,
+    &op_Eq, &op_Neq, &op_Lt, &op_Le, &op_Gt, &op_Ge, &op_EqK, &op_LeK,
+    &op_Jmp, &op_JmpFalse, &op_JmpTrue, &op_JmpNullish, &op_JmpNotNullish, &op_JmpNotUndef,
+    &op_ForOfPrep, &op_ForOfNext, &op_ForInPrep, &op_ForInNext,
+    &op_Closure, &op_Call, &op_Call1, &op_CallMethod, &op_CallMethod0, &op_CallMethod1,
+    &op_Return, &op_ExportDefault,
+    &op_EnterTry, &op_LeaveTry, &op_LeaveTryFinally, &op_EndFinally, &op_ExitViaTry,
+    &op_JmpNeqK, &op_JmpGtK, &op_JmpModNeq0, &op_ForIncLeK, &op_Throw,
+};
+static_assert(std::size(kJsOpTable) == 70);
+
+#undef JS_DISPATCH_ARGS
+#undef JS_NEXT
+#undef JS_MUSTTAIL
 
 JsVal js_vm_execute(
     const JsFn* entry_fn,
     std::span<const JsVal> entry_args,
     RuntimeLimits& lim,
-    std::optional<JsVal>* out_export) {
-    thread_local JsVmPool pool;
-    JsArena& arena = tls_js_arena();
+    std::optional<JsVal>* out_export,
+    JsThreadRuntime* rt_hint = nullptr) {
+    JsThreadRuntime& rt = rt_hint ? *rt_hint : tls_js_runtime();
+    JsVmPool& pool = rt.pool;
+    JsArena& arena = rt.arena;
     const JsStdlib& stdlib = js_stdlib();
 
     const std::size_t entry_base = pool.active_top;
     const std::size_t entry_fp = pool.active_fp;
-    std::size_t high_water = entry_base;
-    std::size_t max_fp_used = entry_fp;
+
+    JsVmState st{};
+    st.stdlib_vals = stdlib.slot_vals.data();
+    st.pool = &pool;
+    st.arena = &arena;
+    st.lim = &lim;
+    st.out_export = out_export;
+    st.frames_base = pool.frames.data();
+    st.entry_cf = st.frames_base + entry_fp;
+    st.max_cf_used = st.entry_cf;
+    st.stack_base = pool.stack.data();
+    st.stack_end = st.stack_base + pool.stack.size();
+    st.high_water_ptr = st.stack_base + entry_base;
 
     struct Guard {
         JsVmPool& p;
         std::size_t prev_top;
         std::size_t prev_fp;
-        std::size_t& hw;
-        std::size_t& mfp;
+        JsVmState& st_ref;
         std::size_t& rec;
         std::size_t start_rec;
         ~Guard() {
-            const std::size_t limit = std::min(hw, p.stack.size());
+            const std::size_t limit = std::min(st_ref.high_water_count(), p.stack.size());
             if (limit > prev_top) {
-                std::memset(p.stack.data() + prev_top, 0, (limit - prev_top) * sizeof(JsVal));
+                std::fill_n(p.stack.data() + prev_top, limit - prev_top, JsVal{});
             }
-            for (std::size_t f = prev_fp; f <= mfp && f < p.frames.size(); ++f) {
+            const std::size_t max_fp = static_cast<std::size_t>(st_ref.max_cf_used - st_ref.frames_base);
+            for (std::size_t f = prev_fp; f <= max_fp && f < p.frames.size(); ++f) {
                 if (!p.frames[f].boxes.empty()) p.frames[f].boxes.clear();
                 if (!p.frames[f].tries.empty()) p.frames[f].tries.clear();
             }
@@ -4738,59 +5695,30 @@ JsVal js_vm_execute(
             p.active_fp = prev_fp;
             rec = start_rec;
         }
-    } guard{pool, entry_base, entry_fp, high_water, max_fp_used, lim.recursion, lim.recursion};
+    } guard{pool, entry_base, entry_fp, st, lim.recursion, lim.recursion};
 
     if (++lim.recursion > MaxRecursionDepth || entry_fp >= pool.frames.size()) {
         throw JsError("Recursion depth exceeded", true);
     }
+    st.entry_rec = lim.recursion;
+    const std::size_t max_rec_steps = MaxRecursionDepth - st.entry_rec;
+    const std::size_t max_fp_allowed = std::min(pool.frames.size() - 1uz, entry_fp + max_rec_steps);
+    st.frames_limit = st.frames_base + max_fp_allowed + 1uz;
 
-    std::size_t fp = entry_fp;
-    JsVmRunState st{pool, arena, stdlib, lim, out_export, entry_fp, fp, high_water, max_fp_used};
-    st.init_frame(fp, entry_fn, entry_base, entry_args.size(), 0, entry_args.data());
-
-    auto handle_error = [&](const JsError& err) -> bool {
-        if (err.uncatchable) return false;
-        while (true) {
-            JsVmFrame& cf = pool.frames[fp];
-            while (!cf.tries.empty()) {
-                ActiveTry& tr = cf.tries.back();
-                if (!tr.in_catch && !tr.in_finally && tr.desc->catch_pc != kNoPc) {
-                    tr.in_catch = true;
-                    if (tr.desc->catch_slot != kNoSlot) {
-                        JsObj* eobj = arena.new_obj(1);
-                        eobj->set("message", JsVal{arena.new_string(err.what())});
-                        if (tr.desc->catch_boxed) {
-                            cf.boxes[tr.desc->catch_slot] = arena.new_box(JsVal{eobj});
-                        } else {
-                            pool.stack[cf.base + tr.desc->catch_slot].set_obj(eobj);
-                        }
-                    }
-                    cf.pc = tr.desc->catch_pc;
-                    return true;
-                }
-                if (!tr.in_finally && tr.desc->finally_pc != kNoPc) {
-                    tr.in_finally = true;
-                    tr.pending = ActiveTry::Pending::Throw;
-                    tr.pending_err = err.what();
-                    cf.pc = tr.desc->finally_pc;
-                    return true;
-                }
-                cf.tries.pop_back();
-            }
-            if (fp == entry_fp) return false;
-            if (!cf.boxes.empty()) cf.boxes.clear();
-            --lim.recursion;
-            --fp;
-            pool.active_top = pool.frames[fp].base + pool.frames[fp].proto->max_regs;
-            pool.active_fp = fp + 1;
-        }
-    };
+    st.init_frame(entry_fp, entry_fn, entry_base, entry_args.size(), 0, entry_args.data());
+    st.cf = st.entry_cf;
+    st.pr = st.cf->proto;
+    st.fastmod = st.pr->const_fastmod.data();
 
     for (;;) {
         try {
-            return js_vm_dispatch_inner(st);
+            const Instr* ip = st.cf->ret_ip;
+            const std::uint64_t first_raw = std::bit_cast<std::uint64_t>(*ip);
+            const std::size_t first_op = static_cast<std::size_t>(std::bit_cast<Instr>(first_raw).op);
+            kJsOpTable[first_op](ip + 1, st.cf->regs, st.cf->consts, st.reload_steps(), first_raw, &st);
+            return st.ret_val;
         } catch (const JsError& err) {
-            if (!handle_error(err)) throw;
+            if (!st.handle_error(err)) throw;
         }
     }
 }
@@ -4798,7 +5726,8 @@ JsVal js_vm_execute(
 // Single-entry batch executor for Array.prototype.{map, filter, every}: eliminates per-element
 // js_vm_execute() Guard/try-catch/TLS/stack-clear overhead!
 JsVal js_vm_run_array_cb(const JsFn* fn, JsArr* arr, MethodId mid, RuntimeLimits& lim) {
-    JsArena& arena = tls_js_arena();
+    JsThreadRuntime& rt = tls_js_runtime();
+    JsArena& arena = rt.arena;
     JsArr* out_arr = (mid == MethodId::Map) ? arena.new_arr(arr->items.size())
                                             : (mid == MethodId::Filter ? arena.new_arr() : nullptr);
 
@@ -4807,7 +5736,7 @@ JsVal js_vm_run_array_cb(const JsFn* fn, JsArr* arr, MethodId mid, RuntimeLimits
         struct RGuard { std::size_t& r; ~RGuard() { --r; } } rg{lim.recursion};
         for (std::size_t i = 0; i < arr->items.size(); ++i) {
             lim.tick();
-            std::array<JsVal, 2> cb_args = {arr->items[i], JsVal{static_cast<double>(i)}};
+            std::array<JsVal, 2> cb_args = {arr->items[i], JsVal::from_int(static_cast<std::int32_t>(i))};
             JsVal res = fn->native_ptr ? fn->native_ptr(lim, cb_args) : fn->native_closure(lim, cb_args);
             if (mid == MethodId::Map) out_arr->items.push_back(res);
             else if (mid == MethodId::Filter) { if (res.truthy()) out_arr->items.push_back(arr->items[i]); }
@@ -4820,27 +5749,38 @@ JsVal js_vm_run_array_cb(const JsFn* fn, JsArr* arr, MethodId mid, RuntimeLimits
         return (mid == MethodId::Every) ? JsVal{true} : JsVal{out_arr};
     }
 
-    thread_local JsVmPool pool;
+    JsVmPool& pool = rt.pool;
     const JsStdlib& stdlib = js_stdlib();
     const std::size_t entry_base = pool.active_top;
     const std::size_t entry_fp = pool.active_fp;
-    std::size_t high_water = entry_base;
-    std::size_t max_fp_used = entry_fp;
+
+    JsVmState st{};
+    st.stdlib_vals = stdlib.slot_vals.data();
+    st.pool = &pool;
+    st.arena = &arena;
+    st.lim = &lim;
+    st.out_export = nullptr;
+    st.frames_base = pool.frames.data();
+    st.entry_cf = st.frames_base + entry_fp;
+    st.max_cf_used = st.entry_cf;
+    st.stack_base = pool.stack.data();
+    st.stack_end = st.stack_base + pool.stack.size();
+    st.high_water_ptr = st.stack_base + entry_base;
 
     struct Guard {
         JsVmPool& p;
         std::size_t prev_top;
         std::size_t prev_fp;
-        std::size_t& hw;
-        std::size_t& mfp;
+        JsVmState& st_ref;
         std::size_t& rec;
         std::size_t start_rec;
         ~Guard() {
-            const std::size_t limit = std::min(hw, p.stack.size());
+            const std::size_t limit = std::min(st_ref.high_water_count(), p.stack.size());
             if (limit > prev_top) {
-                std::memset(p.stack.data() + prev_top, 0, (limit - prev_top) * sizeof(JsVal));
+                std::fill_n(p.stack.data() + prev_top, limit - prev_top, JsVal{});
             }
-            for (std::size_t f = prev_fp; f <= mfp && f < p.frames.size(); ++f) {
+            const std::size_t max_fp = static_cast<std::size_t>(st_ref.max_cf_used - st_ref.frames_base);
+            for (std::size_t f = prev_fp; f <= max_fp && f < p.frames.size(); ++f) {
                 if (!p.frames[f].boxes.empty()) p.frames[f].boxes.clear();
                 if (!p.frames[f].tries.empty()) p.frames[f].tries.clear();
             }
@@ -4848,87 +5788,66 @@ JsVal js_vm_run_array_cb(const JsFn* fn, JsArr* arr, MethodId mid, RuntimeLimits
             p.active_fp = prev_fp;
             rec = start_rec;
         }
-    } guard{pool, entry_base, entry_fp, high_water, max_fp_used, lim.recursion, lim.recursion};
+    } guard{pool, entry_base, entry_fp, st, lim.recursion, lim.recursion};
 
     if (++lim.recursion > MaxRecursionDepth || entry_fp >= pool.frames.size()) {
         throw JsError("Recursion depth exceeded", true);
     }
+    st.entry_rec = lim.recursion;
+    const std::size_t max_rec_steps = MaxRecursionDepth - st.entry_rec;
+    const std::size_t max_fp_allowed = std::min(pool.frames.size() - 1uz, entry_fp + max_rec_steps);
+    st.frames_limit = st.frames_base + max_fp_allowed + 1uz;
 
-    std::size_t fp = entry_fp;
-    JsVmRunState st{pool, arena, stdlib, lim, nullptr, entry_fp, fp, high_water, max_fp_used};
     const JsProto* cpr = fn->proto;
     const bool fast_reinit = (cpr->num_boxes == 0 && entry_base + cpr->max_regs + 4 <= pool.stack.size());
 
-    auto handle_error = [&](const JsError& err) -> bool {
-        if (err.uncatchable) return false;
-        while (true) {
-            JsVmFrame& cf = pool.frames[fp];
-            while (!cf.tries.empty()) {
-                ActiveTry& tr = cf.tries.back();
-                if (!tr.in_catch && !tr.in_finally && tr.desc->catch_pc != kNoPc) {
-                    tr.in_catch = true;
-                    if (tr.desc->catch_slot != kNoSlot) {
-                        JsObj* eobj = arena.new_obj(1);
-                        eobj->set("message", JsVal{arena.new_string(err.what())});
-                        if (tr.desc->catch_boxed) cf.boxes[tr.desc->catch_slot] = arena.new_box(JsVal{eobj});
-                        else pool.stack[cf.base + tr.desc->catch_slot].set_obj(eobj);
-                    }
-                    cf.pc = tr.desc->catch_pc;
-                    return true;
-                }
-                if (!tr.in_finally && tr.desc->finally_pc != kNoPc) {
-                    tr.in_finally = true;
-                    tr.pending = ActiveTry::Pending::Throw;
-                    tr.pending_err = err.what();
-                    cf.pc = tr.desc->finally_pc;
-                    return true;
-                }
-                cf.tries.pop_back();
-            }
-            if (fp == entry_fp) return false;
-            if (!cf.boxes.empty()) cf.boxes.clear();
-            --lim.recursion;
-            --fp;
-            pool.active_top = pool.frames[fp].base + pool.frames[fp].proto->max_regs;
-            pool.active_fp = fp + 1;
-        }
-    };
-
     if (fast_reinit) {
-        const std::size_t need_hw = entry_base + cpr->max_regs + 4;
-        if (need_hw > high_water) high_water = need_hw;
-        JsVmFrame& nf = pool.frames[entry_fp];
+        JsVal* need_hw = st.stack_base + entry_base + cpr->max_regs + 4;
+        if (need_hw > st.high_water_ptr) st.high_water_ptr = need_hw;
+        JsVmFrame& nf = *st.entry_cf;
         nf.proto = cpr;
         nf.fn = fn;
         nf.base = entry_base;
+        nf.consts = cpr->consts.data();
         nf.ret_slot = 0;
+        nf.fast_ret = 0;
     }
 
     for (std::size_t i = 0; i < arr->items.size(); ++i) {
         lim.tick();
-        fp = entry_fp;
+        st.cf = st.entry_cf;
+        st.pr = cpr;
+        st.fastmod = cpr->const_fastmod.data();
+        st.owned_str_mask = 0;
         if (fast_reinit) [[likely]] {
-            JsVal* regs = pool.stack.data() + entry_base;
-            if (cpr->max_regs > 0) std::memset(regs, 0, cpr->max_regs * sizeof(JsVal));
+            st.refresh_stack_ptrs();
+            JsVal* regs = st.stack_base + entry_base;
+            if (cpr->max_regs > 0) std::fill_n(regs, cpr->max_regs, JsVal{});
             if (cpr->num_params >= 1) regs[0] = arr->items[i];
-            if (cpr->num_params >= 2) regs[1].set_num(static_cast<double>(i));
-            JsVmFrame& nf = pool.frames[entry_fp];
-            nf.pc = 0;
+            if (cpr->num_params >= 2) regs[1].set_int(static_cast<std::int32_t>(i));
+            JsVmFrame& nf = *st.entry_cf;
+            nf.regs = regs;
+            nf.ret_ip = cpr->code.data();
             nf.owned_str_mask = 0;
+            nf.fast_ret = 0;
             if (!nf.tries.empty()) nf.tries.clear();
             pool.active_top = entry_base + cpr->max_regs;
             pool.active_fp = entry_fp + 1;
         } else {
-            std::array<JsVal, 2> cb_args = {arr->items[i], JsVal{static_cast<double>(i)}};
+            std::array<JsVal, 2> cb_args = {arr->items[i], JsVal::from_int(static_cast<std::int32_t>(i))};
             st.init_frame(entry_fp, fn, entry_base, 2, 0, cb_args.data());
         }
         JsVal res;
         for (;;) {
             try {
-                res = js_vm_dispatch_inner(st);
+                const Instr* ip = st.cf->ret_ip;
+                const std::uint64_t first_raw = std::bit_cast<std::uint64_t>(*ip);
+                const std::size_t first_op = static_cast<std::size_t>(std::bit_cast<Instr>(first_raw).op);
+                kJsOpTable[first_op](ip + 1, st.cf->regs, st.cf->consts, st.reload_steps(), first_raw, &st);
+                res = st.ret_val;
                 break;
             } catch (const JsError& err) {
-                if (!handle_error(err)) throw;
+                if (!st.handle_error(err)) throw;
             }
         }
         if (mid == MethodId::Map) out_arr->items.push_back(res);
@@ -4937,12 +5856,6 @@ JsVal js_vm_run_array_cb(const JsFn* fn, JsArr* arr, MethodId mid, RuntimeLimits
     }
     return (mid == MethodId::Every) ? JsVal{true} : JsVal{out_arr};
 }
-
-#if defined(__clang__)
-#pragma clang diagnostic pop
-#elif defined(__GNUC__)
-#pragma GCC diagnostic pop
-#endif
 
 JsVal invoke_fn(const JsFn* fn, std::span<const JsVal> args, RuntimeLimits& lim) {
     lim.tick();
@@ -4976,59 +5889,72 @@ std::optional<std::string> run_pure_plugin(const PurePluginRequest& req) {
         lim.deadline_ticks = js_deadline_ticks_from_ms(req.timeout_ms);
         lim.approx_bytes = req.source.size() + req.markdown.size();
 
-        auto proto = compile_cached_js(req.source);
-        JsFn mod_fn{proto.get(), {}, nullptr, {}};
-        std::optional<JsVal> default_export;
-        (void)js_vm_execute(&mod_fn, {}, lim, &default_export);
-
-        if (!default_export || !default_export->is_obj()) return std::nullopt;
-        JsObj* def = default_export->as_obj_unchecked();
-
-        // Exact V2 PurePluginInterpreter.__fsusRun contract enforcement:
-        if (!def->has_own("id")) return std::nullopt;
-        auto id_val = def->get("id");
-        if (!id_val.is_str() || id_val.as_str_unchecked() != req.id) return std::nullopt;
-        for (const auto& [k, _] : def->props) {
-            if (k != "id" && k != "hooks" && k != "activate") return std::nullopt;
-        }
+        std::shared_ptr<const JsProto> overflow_proto;
+        const JsProto* proto = arena_scope.rt.proto_cache.get_or_compile_ptr(req.source, overflow_proto);
 
         const JsFn* registered_handler = nullptr;
-        auto register_on = [&](std::string_view hook_name, const JsVal& handler) {
-            if (hook_name != PureRenderHook || !handler.is_fn() || registered_handler != nullptr) {
-                throw JsError("registration");
+        JsFn static_handler_fn{};
+        if (proto->static_export.valid) [[likely]] {
+            const auto& se = proto->static_export;
+            if (!se.has_id || se.id != req.id || !se.has_only_pure_keys ||
+                se.hooks.size() != 1 || se.hooks[0].first != PureRenderHook) {
+                return std::nullopt;
             }
-            registered_handler = handler.as_fn_unchecked();
-        };
+            static_handler_fn.proto = se.hooks[0].second.get();
+            registered_handler = &static_handler_fn;
+        } else {
+            JsFn mod_fn{proto, {}, nullptr, {}};
+            std::optional<JsVal> default_export;
+            (void)js_vm_execute(&mod_fn, {}, lim, &default_export, &arena_scope.rt);
 
-        if (def->has_own("hooks")) {
-            auto hooks_val = def->get("hooks");
-            if (!hooks_val.is_obj()) return std::nullopt;
-            for (const auto& [hk, hv] : hooks_val.as_obj_unchecked()->props) {
-                register_on(hk, hv);
+            if (!default_export || !default_export->is_obj()) return std::nullopt;
+            JsObj* def = default_export->as_obj_unchecked();
+
+            // Exact V2 PurePluginInterpreter.__fsusRun contract enforcement:
+            if (!def->has_own("id")) return std::nullopt;
+            auto id_val = def->get("id");
+            if (!id_val.is_str() || id_val.as_str_unchecked() != req.id) return std::nullopt;
+            for (const auto& [k, _] : def->props) {
+                if (k != "id" && k != "hooks" && k != "activate") return std::nullopt;
             }
-        }
-        if (def->has_own("activate")) {
-            auto act_val = def->get("activate");
-            if (!act_val.is_fn()) return std::nullopt;
-            JsObj* hooks_api = arena.new_obj(1);
-            JsFn* on_fn = arena.new_fn();
-            on_fn->native_closure = [&](RuntimeLimits&, std::span<const JsVal> args) -> JsVal {
-                if (args.size() < 2 || !args[0].is_str()) throw JsError("registration");
-                register_on(args[0].as_str_unchecked(), args[1]);
-                return JsVal{};
+
+            auto register_on = [&](std::string_view hook_name, const JsVal& handler) {
+                if (hook_name != PureRenderHook || !handler.is_fn() || registered_handler != nullptr) {
+                    throw JsError("registration");
+                }
+                registered_handler = handler.as_fn_unchecked();
             };
-            hooks_api->set("on", JsVal{on_fn});
-            hooks_api->frozen = true;
-            JsObj* cfg_obj = arena.new_obj();
-            cfg_obj->frozen = true;
-            JsObj* act_ctx = arena.new_obj(2);
-            act_ctx->set("hooks", JsVal{hooks_api});
-            act_ctx->set("config", JsVal{cfg_obj});
-            act_ctx->frozen = true;
-            std::array<JsVal, 1> act_args = {JsVal{act_ctx}};
-            (void)invoke_fn(act_val.as_fn_unchecked(), act_args, lim);
+
+            if (def->has_own("hooks")) {
+                auto hooks_val = def->get("hooks");
+                if (!hooks_val.is_obj()) return std::nullopt;
+                for (const auto& [hk, hv] : hooks_val.as_obj_unchecked()->props) {
+                    register_on(hk, hv);
+                }
+            }
+            if (def->has_own("activate")) {
+                auto act_val = def->get("activate");
+                if (!act_val.is_fn()) return std::nullopt;
+                JsObj* hooks_api = arena.new_obj(1);
+                JsFn* on_fn = arena.new_fn();
+                on_fn->native_closure = [&](RuntimeLimits&, std::span<const JsVal> args) -> JsVal {
+                    if (args.size() < 2 || !args[0].is_str()) throw JsError("registration");
+                    register_on(args[0].as_str_unchecked(), args[1]);
+                    return JsVal{};
+                };
+                hooks_api->set("on", JsVal{on_fn});
+                hooks_api->frozen = true;
+                JsObj* cfg_obj = arena.new_obj();
+                cfg_obj->frozen = true;
+                JsObj* act_ctx = arena.new_obj(2);
+                act_ctx->set("hooks", JsVal{hooks_api});
+                act_ctx->set("config", JsVal{cfg_obj});
+                act_ctx->frozen = true;
+                std::array<JsVal, 1> act_args = {JsVal{act_ctx}};
+                (void)invoke_fn(act_val.as_fn_unchecked(), act_args, lim);
+            }
+            if (!registered_handler) return std::nullopt;
         }
-        if (!registered_handler) return std::nullopt;
 
         JsFn* next_fn = arena.new_fn();
         next_fn->native_closure = [&req, &arena](RuntimeLimits&, std::span<const JsVal> args) -> JsVal {
@@ -5054,7 +5980,7 @@ std::optional<std::string> run_pure_plugin(const PurePluginRequest& req) {
         hook_ctx->frozen = true;
 
         std::array<JsVal, 1> run_args = {JsVal{hook_ctx}};
-        JsVal raw = invoke_fn(registered_handler, run_args, lim);
+        JsVal raw = js_vm_execute(registered_handler, run_args, lim, nullptr, &arena_scope.rt);
 
         std::string final_md;
         if (raw.is_undef()) {
@@ -5125,40 +6051,53 @@ JsHookResult run_v1_plugin_hook(const JsHookRequest& req) {
         lim.deadline_ticks = js_deadline_ticks_from_ms(std::clamp(req.timeout_ms, 1, 1000));
         lim.approx_bytes = req.source.size() + req.payload_json.size();
 
-        auto proto = compile_cached_js(req.source);
-        JsFn mod_fn{proto.get(), {}, nullptr, {}};
-        std::optional<JsVal> default_export;
-        (void)js_vm_execute(&mod_fn, {}, lim, &default_export);
+        std::shared_ptr<const JsProto> overflow_proto;
+        const JsProto* proto = arena_scope.rt.proto_cache.get_or_compile_ptr(req.source, overflow_proto);
 
-        if (!default_export || !default_export->is_obj()) {
-            out.error = "JS plugin must export default object.";
-            return out;
-        }
-        JsObj* def = default_export->as_obj_unchecked();
         const JsFn* handler = nullptr;
-        if (def->has_own("hooks")) {
-            auto hv = def->get("hooks");
-            if (hv.is_obj()) {
-                auto fnv = hv.as_obj_unchecked()->get(req.hook_name);
-                if (fnv.is_fn()) handler = fnv.as_fn_unchecked();
+        JsFn static_handler_fn{};
+        if (proto->static_export.valid) [[likely]] {
+            for (const auto& [hk, hp] : proto->static_export.hooks) {
+                if (hk == req.hook_name) {
+                    static_handler_fn.proto = hp.get();
+                    handler = &static_handler_fn;
+                    break;
+                }
             }
-        }
-        if (!handler && def->has_own("activate")) {
-            auto act = def->get("activate");
-            if (act.is_fn()) {
-                JsObj* hapi = arena.new_obj(1);
-                JsFn* on_fn = arena.new_fn();
-                on_fn->native_closure = [&](RuntimeLimits&, std::span<const JsVal> a) -> JsVal {
-                    if (a.size() >= 2 && a[0].is_str() && a[0].as_str_unchecked() == req.hook_name && a[1].is_fn()) {
-                        handler = a[1].as_fn_unchecked();
-                    }
-                    return JsVal{};
-                };
-                hapi->set("on", JsVal{on_fn});
-                JsObj* act_ctx = arena.new_obj(1);
-                act_ctx->set("hooks", JsVal{hapi});
-                std::array<JsVal, 1> aa = {JsVal{act_ctx}};
-                (void)invoke_fn(act.as_fn_unchecked(), aa, lim);
+        } else {
+            JsFn mod_fn{proto, {}, nullptr, {}};
+            std::optional<JsVal> default_export;
+            (void)js_vm_execute(&mod_fn, {}, lim, &default_export, &arena_scope.rt);
+
+            if (!default_export || !default_export->is_obj()) {
+                out.error = "JS plugin must export default object.";
+                return out;
+            }
+            JsObj* def = default_export->as_obj_unchecked();
+            if (def->has_own("hooks")) {
+                auto hv = def->get("hooks");
+                if (hv.is_obj()) {
+                    auto fnv = hv.as_obj_unchecked()->get(req.hook_name);
+                    if (fnv.is_fn()) handler = fnv.as_fn_unchecked();
+                }
+            }
+            if (!handler && def->has_own("activate")) {
+                auto act = def->get("activate");
+                if (act.is_fn()) {
+                    JsObj* hapi = arena.new_obj(1);
+                    JsFn* on_fn = arena.new_fn();
+                    on_fn->native_closure = [&](RuntimeLimits&, std::span<const JsVal> a) -> JsVal {
+                        if (a.size() >= 2 && a[0].is_str() && a[0].as_str_unchecked() == req.hook_name && a[1].is_fn()) {
+                            handler = a[1].as_fn_unchecked();
+                        }
+                        return JsVal{};
+                    };
+                    hapi->set("on", JsVal{on_fn});
+                    JsObj* act_ctx = arena.new_obj(1);
+                    act_ctx->set("hooks", JsVal{hapi});
+                    std::array<JsVal, 1> aa = {JsVal{act_ctx}};
+                    (void)invoke_fn(act.as_fn_unchecked(), aa, lim);
+                }
             }
         }
         if (!handler) {
@@ -5167,20 +6106,30 @@ JsHookResult run_v1_plugin_hook(const JsHookRequest& req) {
             return out;
         }
 
-        JsObj* hctx = arena.new_obj(5);
-        hctx->props.emplace_back("pluginId", JsVal{&req.plugin_id});
-        hctx->props.emplace_back("hook", JsVal{&req.hook_name});
-        if (req.payload_json == "{}") hctx->props.emplace_back("payload", JsVal{arena.new_obj()});
-        else if (auto pdoc = json::parse(req.payload_json)) hctx->props.emplace_back("payload", json_to_js(*pdoc, arena));
-        else hctx->props.emplace_back("payload", JsVal{&req.payload_json});
-        if (req.config_json == "{}") hctx->props.emplace_back("config", JsVal{arena.new_obj()});
-        else if (auto cdoc = json::parse(req.config_json)) hctx->props.emplace_back("config", json_to_js(*cdoc, arena));
-        JsObj* cap_obj = arena.new_obj(req.capabilities.size());
-        for (const auto& c : req.capabilities) cap_obj->set(c, JsVal{true});
-        hctx->props.emplace_back("capabilities", JsVal{cap_obj});
+        JsVal res;
+        if (handler->proto && !handler->native_ptr && !handler->native_closure &&
+            (handler->proto->num_params == 0 || !handler->proto->uses_param0)) {
+            res = js_vm_execute(handler, {}, lim, nullptr, &arena_scope.rt);
+        } else {
+            JsObj* hctx = arena.new_obj(5);
+            hctx->props.emplace_back("pluginId", JsVal{&req.plugin_id});
+            hctx->props.emplace_back("hook", JsVal{&req.hook_name});
+            if (req.payload_json == "{}") hctx->props.emplace_back("payload", JsVal{arena.new_obj()});
+            else if (auto pdoc = json::parse(req.payload_json)) hctx->props.emplace_back("payload", json_to_js(*pdoc, arena));
+            else hctx->props.emplace_back("payload", JsVal{&req.payload_json});
+            if (req.config_json == "{}") hctx->props.emplace_back("config", JsVal{arena.new_obj()});
+            else if (auto cdoc = json::parse(req.config_json)) hctx->props.emplace_back("config", json_to_js(*cdoc, arena));
+            JsObj* cap_obj = arena.new_obj(req.capabilities.size());
+            for (const auto& c : req.capabilities) cap_obj->set(c, JsVal{true});
+            hctx->props.emplace_back("capabilities", JsVal{cap_obj});
 
-        std::array<JsVal, 1> hargs = {JsVal{hctx}};
-        JsVal res = invoke_fn(handler, hargs, lim);
+            std::array<JsVal, 1> hargs = {JsVal{hctx}};
+            if (!handler->native_ptr && !handler->native_closure) {
+                res = js_vm_execute(handler, hargs, lim, nullptr, &arena_scope.rt);
+            } else {
+                res = invoke_fn(handler, hargs, lim);
+            }
+        }
         out.ok = true;
         out.result_json = stringify_js_to_json(res);
         return out;
