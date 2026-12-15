@@ -3314,6 +3314,9 @@ struct BackgroundWorkers::Impl {
                     } catch (...) {}
                 }
                 run_v1_cluster_and_telemetry_tick(runtime);
+            } else if (runtime.traffic_agg && (runtime.capabilities.site_traffic_collect || runtime.capabilities.site_traffic)) {
+                // Keep lock-free reactor traffic rings drained off-reactor every 2s tick.
+                runtime.traffic_agg->drain_rings_to_banks();
             }
 
             // 3. Every 30s (15 ticks): Refresh HotArticlesProjection, Media Orphan GC, Configurable Traffic & 30-day RUM Prune

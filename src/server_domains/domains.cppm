@@ -85,11 +85,32 @@ template <typename Ret>
     return r;
 }
 
+inline http::Response make_cached_auth_error(const http::Request& req, ServerRuntimeContext::CachedAuthStatus st) {
+    int code = 401;
+    std::string_view msg = "Administrator authentication required.";
+    if (st == ServerRuntimeContext::CachedAuthStatus::NotFound) {
+        code = 404;
+        msg = "Not found.";
+    } else if (st == ServerRuntimeContext::CachedAuthStatus::Forbidden) {
+        code = 403;
+        msg = "Invalid or missing administrator permission session binding.";
+    }
+    auto r = http::Response::aeds_error(code, msg, {}, req.trace_id);
+    r.set_no_store();
+    return r;
+}
+
 inline void add_admin_availability(http::Router& router, ServerRuntimeContext& runtime, std::string_view path) {
     router.add(http::Method::Get, path, [&runtime](const http::Request& req) {
+        if (req.on_reactor_thread) {
+            auto auth = runtime.try_admin_cached_nonblocking(req, false);
+            if (auth.status == ServerRuntimeContext::CachedAuthStatus::Miss) return http::Response::defer_to_work_pool();
+            if (auth.status != ServerRuntimeContext::CachedAuthStatus::Hit) return make_cached_auth_error(req, auth.status);
+            return make_admin_availability_204(auth.actor->permission_session);
+        }
         auto admin = runtime.require_admin_pooled(req, false, pg::DbClass::AuthSession);
         return make_admin_availability_204(admin.permission_session);
-    }, {http::RatePolicy::Query, true});
+    }, {.rate_policy = http::RatePolicy::Query, .admin_only_origin = true, .nonblocking_fast_path = true});
 }
 
 template <typename Fn>
@@ -101,21 +122,31 @@ inline void add_admin_cached_route(
     Fn&& fn,
     http::RatePolicy rate = http::RatePolicy::Query,
     bool require_perm = false,
-    bool attach_perm_hdr = false) {
-    router.add(method, path, [&runtime, f = std::forward<Fn>(fn), require_perm, attach_perm_hdr](const http::Request& req) -> http::Response {
-        auto admin = runtime.require_admin_pooled(req, require_perm, pg::DbClass::AuthSession);
-        std::string_view perm = attach_perm_hdr ? std::string_view(admin.permission_session) : std::string_view{};
-        using Ret = std::invoke_result_t<const decltype(f)&, const AuthenticatedActor&, const http::Request&>;
-        if constexpr (std::is_void_v<Ret>) {
-            f(admin, req);
-            auto r = http::Response::aeds_empty_success();
-            r.set_no_store();
-            if (!perm.empty()) r.set_header(wire::headers::AdminPermissionSession, perm);
-            return r;
-        } else {
-            return into_route_response(f(admin, req), perm);
+    bool attach_perm_hdr = false,
+    bool nonblocking_fast_path = false) {
+    router.add(method, path, [&runtime, f = std::forward<Fn>(fn), require_perm, attach_perm_hdr, nonblocking_fast_path](const http::Request& req) -> http::Response {
+        auto dispatch = [&](const AuthenticatedActor& admin) -> http::Response {
+            std::string_view perm = attach_perm_hdr ? std::string_view(admin.permission_session) : std::string_view{};
+            using Ret = std::invoke_result_t<const decltype(f)&, const AuthenticatedActor&, const http::Request&>;
+            if constexpr (std::is_void_v<Ret>) {
+                f(admin, req);
+                auto r = http::Response::aeds_empty_success();
+                r.set_no_store();
+                if (!perm.empty()) r.set_header(wire::headers::AdminPermissionSession, perm);
+                return r;
+            } else {
+                return into_route_response(f(admin, req), perm);
+            }
+        };
+        if (nonblocking_fast_path && req.on_reactor_thread) {
+            auto auth = runtime.try_admin_cached_nonblocking(req, require_perm);
+            if (auth.status == ServerRuntimeContext::CachedAuthStatus::Miss) return http::Response::defer_to_work_pool();
+            if (auth.status != ServerRuntimeContext::CachedAuthStatus::Hit) return make_cached_auth_error(req, auth.status);
+            return dispatch(*auth.actor);
         }
-    }, {rate, true});
+        auto admin = runtime.require_admin_pooled(req, require_perm, pg::DbClass::AuthSession);
+        return dispatch(admin);
+    }, {.rate_policy = rate, .admin_only_origin = true, .nonblocking_fast_path = nonblocking_fast_path});
 }
 
 template <pg::DbClass Cls = pg::DbClass::AuthSession, typename Fn>

@@ -1,6 +1,8 @@
 module;
 #if defined(__aarch64__) || defined(__ARM_NEON)
 #include <arm_neon.h>
+#elif defined(__SSSE3__)
+#include <tmmintrin.h>
 #elif defined(__SSE2__)
 #include <emmintrin.h>
 #endif
@@ -870,11 +872,13 @@ struct HttpServer::Impl : std::enable_shared_from_this<Impl> {
         general_work.start(n);
         cold_work.start(4);
         bulk_export_work.start(3);
-        if (cfg.enable_tcp_tls || cfg.enable_http2 || cfg.enable_http3) file_work.start(4);
+        if (cfg.enable_tcp_tls || cfg.enable_http2 || cfg.enable_http3) {
+            file_work.start(4);
+        }
         if (cfg.enable_tcp_tls || cfg.enable_http3) {
             unsigned hw = std::thread::hardware_concurrency();
             const std::size_t hs_threads = std::clamp<std::size_t>(hw == 0 ? 2 : static_cast<std::size_t>(hw) / 2, 2, 4);
-            tls_handshake_work.start(hs_threads);
+            tls_handshake_work.start(hs_threads, work::Pool::Priority::CryptoInteractive);
         }
     }
 
@@ -1870,13 +1874,63 @@ consteval std::array<bool, 256> build_h1_value_lut() noexcept {
     return t;
 }
 
+consteval std::array<std::uint8_t, 16> build_h1_token_lo_mask() noexcept {
+    constexpr auto lut = build_h1_token_lut();
+    std::array<std::uint8_t, 16> m{};
+    for (std::size_t hi = 0; hi < 8; ++hi) {
+        for (std::size_t lo = 0; lo < 16; ++lo) {
+            if (lut[(hi << 4) | lo]) m[lo] |= static_cast<std::uint8_t>(1u << hi);
+        }
+    }
+    return m;
+}
+
 alignas(64) constexpr auto kH1TokenLut = build_h1_token_lut();
 alignas(64) constexpr auto kH1ValueLut = build_h1_value_lut();
+alignas(16) constexpr auto kH1TokenLoMask = build_h1_token_lo_mask();
+alignas(16) constexpr std::array<std::uint8_t, 16> kH1TokenHiBit = {
+    0x01, 0x02, 0x04, 0x08, 0x10, 0x20, 0x40, 0x80,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00
+};
 
 [[nodiscard]] inline bool is_valid_h1_token(std::string_view s) noexcept {
-    if (s.empty()) return false;
-    for (unsigned char c : s) {
-        if (!kH1TokenLut[c]) [[unlikely]] return false;
+    const std::size_t n = s.size();
+    if (n == 0) return false;
+    const auto* p = reinterpret_cast<const std::uint8_t*>(s.data());
+    std::size_t i = 0;
+#if defined(__aarch64__) || defined(__ARM_NEON)
+    const uint8x16_t lo_tbl = vld1q_u8(kH1TokenLoMask.data());
+    const uint8x16_t hi_tbl = vld1q_u8(kH1TokenHiBit.data());
+    const uint8x16_t mask0f = vdupq_n_u8(0x0fu);
+    const uint8x16_t zero = vdupq_n_u8(0u);
+    for (; i + 16 <= n; i += 16) {
+        const uint8x16_t v = vld1q_u8(p + i);
+        const uint8x16_t lo = vqtbl1q_u8(lo_tbl, vandq_u8(v, mask0f));
+        const uint8x16_t hi = vqtbl1q_u8(hi_tbl, vshrq_n_u8(v, 4));
+        if (vmaxvq_u8(vceqq_u8(vandq_u8(lo, hi), zero)) != 0) [[unlikely]] return false;
+    }
+    if (i + 8 <= n) {
+        const uint8x8_t v = vld1_u8(p + i);
+        const uint8x8_t lo = vqtbl1_u8(lo_tbl, vand_u8(v, vdup_n_u8(0x0fu)));
+        const uint8x8_t hi = vqtbl1_u8(hi_tbl, vshr_n_u8(v, 4));
+        if (vmaxv_u8(vceq_u8(vand_u8(lo, hi), vdup_n_u8(0u))) != 0) [[unlikely]] return false;
+        i += 8;
+    }
+#elif defined(__SSSE3__)
+    const __m128i lo_tbl = _mm_load_si128(reinterpret_cast<const __m128i*>(kH1TokenLoMask.data()));
+    const __m128i hi_tbl = _mm_load_si128(reinterpret_cast<const __m128i*>(kH1TokenHiBit.data()));
+    const __m128i mask0f = _mm_set1_epi8(0x0f);
+    const __m128i zero = _mm_setzero_si128();
+    for (; i + 16 <= n; i += 16) {
+        const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + i));
+        const __m128i lo = _mm_shuffle_epi8(lo_tbl, _mm_and_si128(v, mask0f));
+        const __m128i hi_idx = _mm_and_si128(_mm_srli_epi16(v, 4), mask0f);
+        const __m128i hi = _mm_shuffle_epi8(hi_tbl, hi_idx);
+        if (_mm_movemask_epi8(_mm_cmpeq_epi8(_mm_and_si128(lo, hi), zero)) != 0) [[unlikely]] return false;
+    }
+#endif
+    for (; i < n; ++i) {
+        if (!kH1TokenLut[p[i]]) [[unlikely]] return false;
     }
     return true;
 }

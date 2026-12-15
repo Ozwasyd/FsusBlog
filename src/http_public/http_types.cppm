@@ -185,6 +185,65 @@ public:
     bool fast_hdr_indexed_ = false;
     mutable std::int8_t accepts_gzip_cached_ = -1; // -1 = unknown, 0 = no, 1 = yes
 
+    [[gnu::always_inline]] static constexpr bool ascii_iequals_const(std::string_view a, std::string_view b) noexcept {
+        if (a.size() != b.size()) return false;
+        for (std::size_t i = 0; i < a.size(); ++i) {
+            unsigned char ca = static_cast<unsigned char>(a[i]);
+            unsigned char cb = static_cast<unsigned char>(b[i]);
+            if (ca >= 'A' && ca <= 'Z') ca = static_cast<unsigned char>(ca + ('a' - 'A'));
+            if (cb >= 'A' && cb <= 'Z') cb = static_cast<unsigned char>(cb + ('a' - 'A'));
+            if (ca != cb) return false;
+        }
+        return true;
+    }
+
+    [[gnu::always_inline]] static constexpr int classify_fast_header_slot(std::string_view name) noexcept {
+        switch (name.size()) {
+            case 4:
+                if (ascii_iequals_const(name, "Host")) return 0;
+                return -1;
+            case 5:
+                if (ascii_iequals_const(name, "Range")) return 1;
+                return -1;
+            case 6:
+                if (ascii_iequals_const(name, "Cookie")) return 2;
+                if (ascii_iequals_const(name, "Origin")) return 3;
+                return -1;
+            case 7:
+                if (ascii_iequals_const(name, "Referer")) return 4;
+                if (ascii_iequals_const(name, "Upgrade")) return 16;
+                return -1;
+            case 10:
+                if (ascii_iequals_const(name, "User-Agent")) return 5;
+                if (ascii_iequals_const(name, "Early-Data")) return 6;
+                return -1;
+            case 12:
+                if (ascii_iequals_const(name, "Content-Type")) return 7;
+                return -1;
+            case 13:
+                if (ascii_iequals_const(name, "If-None-Match")) return 8;
+                if (ascii_iequals_const(name, "Authorization")) return 9;
+                return -1;
+            case 14:
+                if (ascii_iequals_const(name, "Content-Length")) return 10;
+                if (ascii_iequals_const(name, "Sec-Fetch-Site")) return 17;
+                return -1;
+            case 15:
+                if (ascii_iequals_const(name, "Accept-Encoding")) return 11;
+                if (ascii_iequals_const(name, "Accept-Language")) return 12;
+                if (ascii_iequals_const(name, "X-Forwarded-For")) return 13;
+                return -1;
+            case 17:
+                if (ascii_iequals_const(name, "X-Forwarded-Proto")) return 14;
+                return -1;
+            case 25:
+                if (ascii_iequals_const(name, "X-Fsus-Client-Mutation-Id")) return 15;
+                return -1;
+            default:
+                return -1;
+        }
+    }
+
     void index_header_slot(std::string_view name, std::size_t idx) noexcept;
     void set_fast_header_slot(std::size_t slot, std::size_t idx) noexcept {
         if (idx >= 255) { fast_hdr_indexed_ = false; return; }
@@ -200,14 +259,63 @@ public:
     void add_header_sv(std::string_view name, std::string_view value);
     void mark_headers_indexed() noexcept { fast_hdr_indexed_ = headers.size() <= 255; }
 
-    [[nodiscard]] std::optional<std::string_view> header(std::string_view name) const noexcept;
+    [[nodiscard]] std::optional<std::string_view> header_slow(std::string_view name) const noexcept;
+    [[nodiscard]] std::optional<std::string_view> header_indexed(std::string_view name) const noexcept;
+    template <std::size_t N>
+    [[nodiscard]] [[gnu::always_inline]] std::optional<std::string_view> header(const char (&lit)[N]) const noexcept {
+        if constexpr (N >= 5 && N <= 26) {
+            if (fast_hdr_indexed_) [[likely]] {
+                const int slot = classify_fast_header_slot(std::string_view(lit, N - 1));
+                if (slot >= 0) {
+                    const auto entry = fast_headers_[static_cast<std::size_t>(slot)];
+                    if (entry.count && entry.first < headers.size()) return headers[entry.first].value;
+                    return std::nullopt;
+                }
+            }
+        }
+        return header_slow(std::string_view(lit, N - 1));
+    }
+    [[nodiscard]] std::optional<std::string_view> header(std::string_view name) const noexcept {
+        return header_indexed(name);
+    }
     [[nodiscard]] bool accepts_gzip() const noexcept;
     struct HeaderMatch {
         std::string_view first;
         std::size_t count = 0;
     };
-    [[nodiscard]] HeaderMatch match_header(std::string_view name) const noexcept;
-    [[nodiscard]] std::size_t header_count(std::string_view name) const noexcept { return match_header(name).count; }
+    [[nodiscard]] HeaderMatch match_header_slow(std::string_view name) const noexcept;
+    [[nodiscard]] HeaderMatch match_header_indexed(std::string_view name) const noexcept;
+    template <std::size_t N>
+    [[nodiscard]] [[gnu::always_inline]] HeaderMatch match_header(const char (&lit)[N]) const noexcept {
+        if constexpr (N >= 5 && N <= 26) {
+            if (fast_hdr_indexed_) [[likely]] {
+                const int slot = classify_fast_header_slot(std::string_view(lit, N - 1));
+                if (slot >= 0) {
+                    const auto entry = fast_headers_[static_cast<std::size_t>(slot)];
+                    if (entry.count && entry.first < headers.size()) return {headers[entry.first].value, entry.count};
+                    return {};
+                }
+            }
+        }
+        return match_header_slow(std::string_view(lit, N - 1));
+    }
+    [[nodiscard]] HeaderMatch match_header(std::string_view name) const noexcept {
+        return match_header_indexed(name);
+    }
+    template <std::size_t N>
+    [[nodiscard]] [[gnu::always_inline]] std::size_t header_count(const char (&lit)[N]) const noexcept {
+        if constexpr (N >= 5 && N <= 26) {
+            if (fast_hdr_indexed_) [[likely]] {
+                const int slot = classify_fast_header_slot(std::string_view(lit, N - 1));
+                if (slot >= 0) {
+                    const auto entry = fast_headers_[static_cast<std::size_t>(slot)];
+                    return (entry.count && entry.first < headers.size()) ? entry.count : 0;
+                }
+            }
+        }
+        return match_header_slow(std::string_view(lit, N - 1)).count;
+    }
+    [[nodiscard]] std::size_t header_count(std::string_view name) const noexcept { return match_header_indexed(name).count; }
     [[nodiscard]] std::optional<std::string_view> cookie(std::string_view name) const noexcept;
     [[nodiscard]] std::optional<std::string_view> route_param(std::string_view name) const noexcept;
     [[nodiscard]] std::optional<std::int32_t> route_i32(std::string_view name) const;

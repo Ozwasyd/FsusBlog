@@ -2,6 +2,7 @@ module fsus.server.context;
 
 import std;
 import fsus.types;
+import fsus.secure_mem;
 import fsus.crypto;
 import fsus.sys;
 import fsus.pg;
@@ -834,20 +835,34 @@ void SiteTrafficAggregator::record_observation(const TrafficObservation& obs) no
     record_observation_at(obs, utc_day, utc_hour);
 }
 
-void SiteTrafficAggregator::record_observation_at(const TrafficObservation& obs,
-                                                  std::int64_t utc_day,
-                                                  std::int64_t utc_hour) noexcept {
+SiteTrafficAggregator::EventRing* SiteTrafficAggregator::ensure_shard_ring(DetailShard& shard) noexcept {
+    if (EventRing* r = shard.ring.load(std::memory_order_acquire)) [[likely]] {
+        return r;
+    }
+    try {
+        std::lock_guard lk(shard.ring_init_mu);
+        if (EventRing* r = shard.ring.load(std::memory_order_relaxed)) {
+            return r;
+        }
+        shard.ring_owner = std::make_unique<EventRing>();
+        EventRing* r = shard.ring_owner.get();
+        shard.ring.store(r, std::memory_order_release);
+        return r;
+    } catch (...) {
+        return nullptr;
+    }
+}
+
+void SiteTrafficAggregator::fold_event_into_bank(DetailBank& bank,
+                                                 std::int64_t utc_day,
+                                                 std::int64_t utc_hour,
+                                                 const TrafficObservation& obs) noexcept {
     try {
         const std::size_t ridx = (obs.region_idx < MaxRegions) ? obs.region_idx : 0u;
         const std::uint64_t bot_bit = obs.is_bot ? 1ULL : 0ULL;
         const std::uint64_t visitor_hash = obs.remote_ip.empty()
             ? 0ULL
             : hash_visitor_daily(utc_day, obs.remote_ip, obs.device, obs.browser);
-
-        DetailShard& shard = (*detail_shards_)[thread_stripe()];
-        const std::uint8_t bank_idx = shard.active_bank.load(std::memory_order_acquire) & 1u;
-        DetailBank& bank = shard.banks[bank_idx];
-        std::lock_guard lk(bank.mu);
 
         auto format_composite_key = [](char (&buf)[256], std::int64_t day, char mid, std::string_view tail) noexcept -> std::string_view {
             auto [p, ec] = std::to_chars(buf, buf + 32, day);
@@ -955,8 +970,95 @@ void SiteTrafficAggregator::record_observation_at(const TrafficObservation& obs,
             }
         }
     } catch (...) {
-        // Never throw from traffic observation hot path.
+        // Never throw from traffic aggregation.
     }
+}
+
+void SiteTrafficAggregator::drain_shard_ring_locked(DetailShard& shard) noexcept {
+    EventRing* ring = shard.ring.load(std::memory_order_acquire);
+    if (!ring) return;
+    std::uint64_t pos = ring->dequeue;
+    for (;;) {
+        EventSlot& slot = ring->slots[pos & kEventRingMask];
+        const std::uint64_t seq = slot.seq.load(std::memory_order_acquire);
+        if (seq != pos + 1) break;
+        TrafficObservation obs{};
+        obs.region_idx = slot.region_idx;
+        obs.path = std::string_view(slot.path, slot.path_len);
+        obs.domain = std::string_view(slot.domain, slot.domain_len);
+        obs.remote_ip = std::string_view(slot.ip, slot.ip_len);
+        obs.channel = static_cast<TrafficChannel>(slot.channel);
+        obs.device = static_cast<TrafficDevice>(slot.device);
+        obs.browser = static_cast<TrafficBrowser>(slot.browser);
+        obs.is_bot = (slot.flags & 1u) != 0u;
+        obs.record_referrer = (slot.flags & 2u) != 0u;
+        const std::int64_t day = slot.utc_day;
+        const std::int64_t hour = slot.utc_hour;
+        fold_event_into_bank(shard.bank, day, hour, obs);
+        // Scrub raw visitor IP from volatile RAM immediately after salted HLL folding.
+        if (slot.ip_len > 0) {
+            sec::secure_zero(slot.ip, slot.ip_len);
+            slot.ip_len = 0;
+        }
+        ++pos;
+        slot.seq.store(pos - 1 + kEventRingCap, std::memory_order_release);
+    }
+    ring->dequeue = pos;
+}
+
+void SiteTrafficAggregator::drain_rings_to_banks() noexcept {
+    for (std::size_t s = 0; s < NumStripes; ++s) {
+        DetailShard& shard = (*detail_shards_)[s];
+        if (!shard.ring.load(std::memory_order_acquire)) continue;
+        std::lock_guard lk(shard.bank.mu);
+        drain_shard_ring_locked(shard);
+    }
+}
+
+void SiteTrafficAggregator::record_observation_at(const TrafficObservation& obs,
+                                                  std::int64_t utc_day,
+                                                  std::int64_t utc_hour) noexcept {
+    DetailShard& shard = (*detail_shards_)[thread_stripe()];
+    EventRing* ring = ensure_shard_ring(shard);
+    if (ring) [[likely]] {
+        std::uint64_t pos = ring->enqueue.load(std::memory_order_relaxed);
+        for (;;) {
+            EventSlot& slot = ring->slots[pos & kEventRingMask];
+            const std::uint64_t seq = slot.seq.load(std::memory_order_acquire);
+            const std::int64_t diff = static_cast<std::int64_t>(seq - pos);
+            if (diff == 0) {
+                if (ring->enqueue.compare_exchange_weak(pos, pos + 1, std::memory_order_relaxed)) {
+                    slot.utc_day = utc_day;
+                    slot.utc_hour = utc_hour;
+                    slot.region_idx = static_cast<std::uint16_t>((obs.region_idx < MaxRegions) ? obs.region_idx : 0u);
+                    slot.device = static_cast<std::uint8_t>(obs.device);
+                    slot.browser = static_cast<std::uint8_t>(obs.browser);
+                    slot.channel = static_cast<std::uint8_t>(obs.channel);
+                    slot.flags = static_cast<std::uint8_t>((obs.is_bot ? 1u : 0u) | (obs.record_referrer ? 2u : 0u));
+                    const std::size_t ip_n = std::min<std::size_t>(obs.remote_ip.size(), sizeof(slot.ip));
+                    const std::size_t path_n = (obs.path.size() <= sizeof(slot.path)) ? obs.path.size() : 0u;
+                    const std::size_t dom_n = (obs.record_referrer && obs.domain.size() <= sizeof(slot.domain))
+                        ? obs.domain.size() : 0u;
+                    slot.ip_len = static_cast<std::uint8_t>(ip_n);
+                    slot.path_len = static_cast<std::uint8_t>(path_n);
+                    slot.domain_len = static_cast<std::uint8_t>(dom_n);
+                    if (ip_n > 0) std::memcpy(slot.ip, obs.remote_ip.data(), ip_n);
+                    if (path_n > 0) std::memcpy(slot.path, obs.path.data(), path_n);
+                    if (dom_n > 0) std::memcpy(slot.domain, obs.domain.data(), dom_n);
+                    slot.seq.store(pos + 1, std::memory_order_release);
+                    return;
+                }
+            } else if (diff < 0) {
+                break; // Ring full: fold batch synchronously below (zero dropped observations).
+            } else {
+                pos = ring->enqueue.load(std::memory_order_relaxed);
+            }
+        }
+    }
+    // Cold fallback when ring is saturated (>1024 observations before background tick): drain + fold directly.
+    std::lock_guard lk(shard.bank.mu);
+    drain_shard_ring_locked(shard);
+    fold_event_into_bank(shard.bank, utc_day, utc_hour, obs);
 }
 
 std::size_t SiteTrafficAggregator::drain_pending(std::vector<std::string>& days,
@@ -1053,15 +1155,13 @@ bool SiteTrafficAggregator::drain_all_pending(DrainedTrafficBatch& out) {
         }
     }
 
-    // Drain all 16 detail shards via double-buffered bank flip:
-    // flips active_bank atomically so concurrent reactors write immediately to the alternate bank,
-    // then drains & clears the inactive bank while preserving its bucket array allocations!
+    // Drain all 16 detail shards: first fold each lock-free EventRing into its bank,
+    // then merge & clear the bank while preserving its bucket array allocations.
     for (std::size_t s = 0; s < NumStripes; ++s) {
         DetailShard& shard = (*detail_shards_)[s];
-        const std::uint8_t cur_b = shard.active_bank.load(std::memory_order_relaxed) & 1u;
-        const std::uint8_t old_b = shard.active_bank.exchange(cur_b ^ 1u, std::memory_order_acq_rel) & 1u;
-        DetailBank& bank = shard.banks[old_b];
+        DetailBank& bank = shard.bank;
         std::lock_guard lk(bank.mu);
+        drain_shard_ring_locked(shard);
         for (const auto& [k, v] : bank.daily_summary) {
             auto& dst = merged_daily[k];
             dst.views += v.views;

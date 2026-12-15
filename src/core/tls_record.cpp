@@ -79,11 +79,6 @@ inline void push_u32(std::vector<std::uint8_t>& out, std::uint32_t v) {
     out.push_back(static_cast<std::uint8_t>(v & 0xFFu));
 }
 
-inline void push_u64(std::vector<std::uint8_t>& out, std::uint64_t v) {
-    push_u32(out, static_cast<std::uint32_t>(v >> 32));
-    push_u32(out, static_cast<std::uint32_t>(v & 0xFFFFFFFFu));
-}
-
 [[nodiscard]] inline std::int64_t steady_now_ms() noexcept {
     return std::chrono::duration_cast<std::chrono::milliseconds>(
                std::chrono::steady_clock::now().time_since_epoch())
@@ -94,22 +89,33 @@ inline void push_u64(std::vector<std::uint8_t>& out, std::uint64_t v) {
     return steady_now_ms() / 1000;
 }
 
-[[nodiscard]] std::vector<std::uint8_t> encode_ticket_payload(const TlsSealedTicketPayload& p) {
-    std::vector<std::uint8_t> out;
-    out.reserve(32 + p.psk_len + p.alpn.size() + p.sni.size());
-    push_u16(out, p.cipher);
-    out.push_back(p.pq_only ? 1u : 0u);
-    out.push_back(static_cast<std::uint8_t>(p.psk_len));
-    out.insert(out.end(), p.psk.data(), p.psk.data() + p.psk_len);
-    push_u64(out, static_cast<std::uint64_t>(p.issued_s));
-    push_u64(out, static_cast<std::uint64_t>(p.expires_s));
-    push_u32(out, p.age_add);
-    out.push_back(static_cast<std::uint8_t>(std::min<std::size_t>(p.alpn.size(), 255u)));
-    out.insert(out.end(), p.alpn.begin(), p.alpn.begin() + static_cast<std::ptrdiff_t>(std::min<std::size_t>(p.alpn.size(), 255u)));
-    const std::size_t sni_n = std::min<std::size_t>(p.sni.size(), 255u);
-    push_u16(out, static_cast<std::uint16_t>(sni_n));
-    out.insert(out.end(), p.sni.begin(), p.sni.begin() + static_cast<std::ptrdiff_t>(sni_n));
-    return out;
+[[nodiscard]] std::size_t encode_ticket_payload_into(
+    std::uint16_t cipher,
+    bool pq_only,
+    std::span<const std::uint8_t> psk,
+    std::int64_t issued_s,
+    std::int64_t expires_s,
+    std::uint32_t age_add,
+    std::string_view alpn,
+    std::string_view sni,
+    std::span<std::uint8_t> dst) noexcept {
+    const std::size_t alpn_n = std::min<std::size_t>(alpn.size(), 255u);
+    const std::size_t sni_n = std::min<std::size_t>(sni.size(), 255u);
+    const std::size_t total = 4u + psk.size() + 20u + 1u + alpn_n + 2u + sni_n;
+    if (total > dst.size()) return 0;
+    std::uint8_t* p = dst.data();
+    write_u16_be(p, cipher); p += 2;
+    *p++ = pq_only ? 1u : 0u;
+    *p++ = static_cast<std::uint8_t>(psk.size());
+    if (!psk.empty()) { std::memcpy(p, psk.data(), psk.size()); p += psk.size(); }
+    write_u64_be(p, static_cast<std::uint64_t>(issued_s)); p += 8;
+    write_u64_be(p, static_cast<std::uint64_t>(expires_s)); p += 8;
+    write_u32_be(p, age_add); p += 4;
+    *p++ = static_cast<std::uint8_t>(alpn_n);
+    if (alpn_n > 0) { std::memcpy(p, alpn.data(), alpn_n); p += alpn_n; }
+    write_u16_be(p, static_cast<std::uint16_t>(sni_n)); p += 2;
+    if (sni_n > 0) { std::memcpy(p, sni.data(), sni_n); p += sni_n; }
+    return total;
 }
 
 [[nodiscard]] bool decode_ticket_payload(std::span<const std::uint8_t> buf, TlsSealedTicketPayload& out) {
@@ -143,13 +149,13 @@ public:
         return mgr;
     }
 
-    [[nodiscard]] std::vector<std::uint8_t> seal_ticket(std::span<const std::uint8_t> plaintext) {
+    [[nodiscard]] std::size_t seal_ticket_into(std::span<const std::uint8_t> plaintext, std::span<std::uint8_t> out) {
         const std::int64_t now_s = steady_now_s();
         {
             auto guard = state_rcu_.read_guard();
             const StekState* st = guard.get();
             if (st && st->cur.valid && (now_s - st->cur.created_s) < kStekRotateIntervalS) [[likely]] {
-                return seal_with_key(st->cur, plaintext);
+                return seal_with_key_into(st->cur, plaintext, out);
             }
         }
         std::unique_lock wlk(rotate_mu_);
@@ -165,9 +171,9 @@ public:
             next->cur.created_s = now_s;
             next->cur.valid = true;
             state_rcu_.store(next);
-            return seal_with_key(next->cur, plaintext);
+            return seal_with_key_into(next->cur, plaintext, out);
         }
-        return seal_with_key(cur_sp->cur, plaintext);
+        return seal_with_key_into(cur_sp->cur, plaintext, out);
     }
 
     [[nodiscard]] bool open_ticket(std::span<const std::uint8_t> wire, std::vector<std::uint8_t>& out_plain) const {
@@ -216,18 +222,18 @@ private:
         }
     };
 
-    static std::vector<std::uint8_t> seal_with_key(const StekKey& k, std::span<const std::uint8_t> plaintext) {
+    static std::size_t seal_with_key_into(const StekKey& k, std::span<const std::uint8_t> plaintext, std::span<std::uint8_t> out) noexcept {
+        const std::size_t total = 1u + 8u + 12u + plaintext.size() + 16u;
+        if (total > out.size()) return 0;
         std::array<std::uint8_t, 12> nonce{};
         drbg::fill_random(nonce);
-        std::vector<std::uint8_t> out;
-        out.resize(1u + 8u + 12u + plaintext.size() + 16u);
         out[0] = kTicketFormatVersion;
         std::memcpy(out.data() + 1, k.key_id.data(), 8);
         std::memcpy(out.data() + 9, nonce.data(), 12);
         std::array<std::uint8_t, 16> tag{};
         k.aead.seal(nonce, std::span<const std::uint8_t>(out.data(), 9), plaintext, out.data() + 21, tag);
         std::memcpy(out.data() + 21 + plaintext.size(), tag.data(), 16);
-        return out;
+        return total;
     }
 
     mutable WaitFreeStripedRcu<StekState, 64, 8> state_rcu_{};
@@ -536,11 +542,45 @@ void Tls13TcpServer::RecordKeys::wipe() noexcept {
     active = false;
 }
 
+std::size_t seal_stateless_session_ticket_into(
+    std::uint16_t cipher,
+    bool pq_only,
+    std::span<const std::uint8_t> psk,
+    std::int64_t issued_s,
+    std::int64_t expires_s,
+    std::uint32_t age_add,
+    std::string_view alpn,
+    std::string_view sni,
+    std::span<std::uint8_t> out) noexcept {
+    std::array<std::uint8_t, 608> plain_buf;
+    const std::size_t plain_len = encode_ticket_payload_into(
+        cipher, pq_only, psk, issued_s, expires_s, age_add, alpn, sni, plain_buf);
+    std::size_t sealed_len = 0;
+    if (plain_len > 0) {
+        try {
+            sealed_len = StekManager::instance().seal_ticket_into(
+                std::span<const std::uint8_t>(plain_buf.data(), plain_len), out);
+        } catch (...) {
+            sealed_len = 0;
+        }
+    }
+    sec::secure_zero(plain_buf.data(), plain_len);
+    return sealed_len;
+}
+
 std::vector<std::uint8_t> seal_stateless_session_ticket(const TlsSealedTicketPayload& payload) {
-    auto plain = encode_ticket_payload(payload);
-    auto sealed = StekManager::instance().seal_ticket(plain);
-    sec::secure_zero(plain);
-    return sealed;
+    std::array<std::uint8_t, kMaxSealedSessionTicketBytes> buf;
+    const std::size_t n = seal_stateless_session_ticket_into(
+        payload.cipher,
+        payload.pq_only,
+        std::span<const std::uint8_t>(payload.psk.data(), payload.psk_len),
+        payload.issued_s,
+        payload.expires_s,
+        payload.age_add,
+        payload.alpn,
+        payload.sni,
+        buf);
+    return std::vector<std::uint8_t>(buf.data(), buf.data() + n);
 }
 
 bool open_stateless_session_ticket(std::span<const std::uint8_t> wire, TlsSealedTicketPayload& out) {
@@ -1532,33 +1572,34 @@ bool Tls13TcpServer::handle_client_finished(
     drbg::fill_random(age_add_bytes);
     const std::uint32_t age_add = read_u32_be(age_add_bytes.data());
 
-    TlsSealedTicketPayload payload{};
-    payload.cipher = cipher_;
-    payload.pq_only = cfg_.pq_only;
-    payload.psk_len = hash_len_;
-    hkdf_expand_label(std::span(res_master).first(hash_len_), "resumption", ticket_nonce, std::span(payload.psk).first(hash_len_));
-    payload.issued_s = steady_now_s();
-    payload.expires_s = payload.issued_s + static_cast<std::int64_t>(kDefaultTicketLifetimeS);
-    payload.age_add = age_add;
-    payload.alpn = negotiated_alpn_;
-    payload.sni = client_sni_;
+    std::array<std::uint8_t, 48> psk{};
+    hkdf_expand_label(std::span(res_master).first(hash_len_), "resumption", ticket_nonce, std::span(psk).first(hash_len_));
+    const std::int64_t issued_s = steady_now_s();
+    const std::int64_t expires_s = issued_s + static_cast<std::int64_t>(kDefaultTicketLifetimeS);
 
-    auto sealed_tkt = seal_stateless_session_ticket(payload);
-    sec::secure_zero(payload.psk);
+    std::array<std::uint8_t, 4u + 19u + kMaxSealedSessionTicketBytes + 2u> nst_msg;
+    const std::size_t sealed_len = seal_stateless_session_ticket_into(
+        cipher_, cfg_.pq_only, std::span(psk).first(hash_len_),
+        issued_s, expires_s, age_add, negotiated_alpn_, client_sni_,
+        std::span<std::uint8_t>(nst_msg.data() + 4u + 19u, kMaxSealedSessionTicketBytes));
+    sec::secure_zero(psk);
     sec::secure_zero(res_master);
     sec::secure_zero(master_secret_);
 
-    std::vector<std::uint8_t> nst_body;
-    nst_body.reserve(16 + sealed_tkt.size());
-    push_u32(nst_body, kDefaultTicketLifetimeS);
-    push_u32(nst_body, age_add);
-    nst_body.push_back(static_cast<std::uint8_t>(ticket_nonce.size()));
-    nst_body.insert(nst_body.end(), ticket_nonce.begin(), ticket_nonce.end());
-    push_u16(nst_body, static_cast<std::uint16_t>(sealed_tkt.size()));
-    nst_body.insert(nst_body.end(), sealed_tkt.begin(), sealed_tkt.end());
-    push_u16(nst_body, 0u); // Zero extensions (strictly NO early_data!)
-    auto nst_msg = wrap_hs_msg(kHsNewSessionTicket, nst_body);
-    write_encrypted_record(tx_app_keys_, kRecHandshake, nst_msg, out_tx);
+    const std::size_t body_len = 19u + sealed_len + 2u;
+    std::uint8_t* p = nst_msg.data();
+    *p++ = kHsNewSessionTicket;
+    *p++ = static_cast<std::uint8_t>((body_len >> 16) & 0xFFu);
+    *p++ = static_cast<std::uint8_t>((body_len >> 8) & 0xFFu);
+    *p++ = static_cast<std::uint8_t>(body_len & 0xFFu);
+    write_u32_be(p, kDefaultTicketLifetimeS); p += 4;
+    write_u32_be(p, age_add); p += 4;
+    *p++ = static_cast<std::uint8_t>(ticket_nonce.size());
+    std::memcpy(p, ticket_nonce.data(), ticket_nonce.size()); p += ticket_nonce.size();
+    write_u16_be(p, static_cast<std::uint16_t>(sealed_len)); p += 2;
+    p += sealed_len; // sealed ticket already written in-place
+    write_u16_be(p, 0u); // Zero extensions (strictly NO early_data!)
+    write_encrypted_record(tx_app_keys_, kRecHandshake, std::span<const std::uint8_t>(nst_msg.data(), 4u + body_len), out_tx);
 
     rx_hs_keys_.wipe();
     tx_hs_keys_.wipe();

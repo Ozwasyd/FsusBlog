@@ -151,7 +151,18 @@ struct TlsSealedTicketPayload {
 };
 
 inline constexpr std::uint32_t kDefaultTlsTicketLifetimeS = 3600;
+inline constexpr std::size_t kMaxSealedSessionTicketBytes = 640;
 [[nodiscard]] std::vector<std::uint8_t> seal_stateless_session_ticket(const TlsSealedTicketPayload& payload);
+[[nodiscard]] std::size_t seal_stateless_session_ticket_into(
+    std::uint16_t cipher,
+    bool pq_only,
+    std::span<const std::uint8_t> psk,
+    std::int64_t issued_s,
+    std::int64_t expires_s,
+    std::uint32_t age_add,
+    std::string_view alpn,
+    std::string_view sni,
+    std::span<std::uint8_t> out) noexcept;
 [[nodiscard]] bool open_stateless_session_ticket(std::span<const std::uint8_t> wire, TlsSealedTicketPayload& out);
 
 // =============================================================================

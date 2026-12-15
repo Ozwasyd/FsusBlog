@@ -71,12 +71,14 @@ export namespace fsus::http::work {
 // close() may run concurrently with producers. Restart only after join().
 class Pool {
 public:
+    enum class Priority : std::uint8_t { Worker, CryptoInteractive };
+
     explicit Pool(std::size_t capacity);
     ~Pool();
     Pool(const Pool&) = delete;
     Pool& operator=(const Pool&) = delete;
 
-    void start(std::size_t workers);
+    void start(std::size_t workers, Priority priority = Priority::Worker);
     void close(bool drain) noexcept;
     void join() noexcept { threads_.clear(); }
     [[nodiscard]] std::size_t approx_depth() const noexcept;
@@ -97,28 +99,36 @@ public:
         if (!slot) return false;
         slot->task.emplace(std::forward<F>(fn));
         slot->seq.store(pos + 1, std::memory_order_seq_cst);
-        // Pair seq_cst store on slot->seq with seq_cst load on wait_state_ (STLR+LDAR on ARM64, no extra DMB).
-        // Skip generation RMW and kernel futex/ulock wake whenever either:
-        //   1. zero workers are parked (all workers active or spinning), OR
-        //   2. at least one worker is already spinning and can drain the pending queue without waking a sleeper.
-        // Formal proof: any spinning worker leaving its spin loop atomically decrements spinning and increments
-        // parked with seq_cst BEFORE its final pop(), which is therefore guaranteed to observe slot->seq == pos + 1.
-        const std::uint64_t ws = wait_state_.load(std::memory_order_seq_cst);
-        const std::uint32_t parked = static_cast<std::uint32_t>(ws >> 32);
-        if (parked != 0) [[unlikely]] {
-            const std::uint32_t spinning = static_cast<std::uint32_t>(ws);
+        // Pair seq_cst store on slot->seq with seq_cst load on worker_state_ (STLR+LDAR on ARM64).
+        // Lower 32 bits = parked bitmask (workers 0..31); upper 32 bits = spinning bitmask.
+        // Waking lowest-set parked bit keeps worker 0's stack/L1/L2/TLB hot across idle intervals.
+        const std::uint64_t ws = worker_state_.load(std::memory_order_seq_cst);
+        const std::uint32_t parked = static_cast<std::uint32_t>(ws);
+        if (parked != 0) {
+            const std::uint32_t spinning = static_cast<std::uint32_t>(ws >> 32);
             const std::size_t enq = enqueue_.load(std::memory_order_relaxed);
-            const std::size_t deq = dequeue_.load(std::memory_order_relaxed);
-            const std::size_t pending = (enq > deq) ? (enq - deq) : 1;
-            const bool gap_behind = (enq != pos + 1);
-            if (spinning == 0 || pending > spinning || (gap_behind && spinning < 2)) {
-                generation_.fetch_add(1, std::memory_order_acq_rel);
-                if (parked == 1 || (!gap_behind && pending <= spinning + 1)) {
-                    generation_.notify_one();
+            if (spinning == 0) {
+                if (enq == pos + 1) [[likely]] {
+                    wake_parked(1);
                 } else {
-                    generation_.notify_all();
+                    const std::size_t deq = dequeue_.load(std::memory_order_relaxed);
+                    const std::size_t pending = (enq > deq) ? (enq - deq) : 1;
+                    wake_parked(static_cast<std::uint32_t>(std::min<std::size_t>(pending, kFastWorkerBits)));
+                }
+            } else {
+                const std::size_t deq = dequeue_.load(std::memory_order_relaxed);
+                const std::size_t pending = (enq > deq) ? (enq - deq) : 1;
+                const unsigned spin_cnt = static_cast<unsigned>(std::popcount(spinning));
+                const bool gap_behind = (enq != pos + 1);
+                if (pending > spin_cnt || (gap_behind && spin_cnt < 2)) {
+                    const std::size_t need = (pending > spin_cnt) ? (pending - spin_cnt) : 1;
+                    wake_parked(static_cast<std::uint32_t>(std::min<std::size_t>(need, kFastWorkerBits)));
                 }
             }
+        }
+        if (worker_count_ > kFastWorkerBits && overflow_parked_.load(std::memory_order_seq_cst) != 0) [[unlikely]] {
+            overflow_gen_.fetch_add(1, std::memory_order_acq_rel);
+            overflow_gen_.notify_one();
         }
         return true;
     }
@@ -126,6 +136,7 @@ public:
     const std::size_t capacity;
 
 private:
+    static constexpr std::size_t kFastWorkerBits = 32;
     struct alignas(kCacheLine) Slot {
         std::atomic<std::size_t> seq{0};
         InlineTask task;
@@ -134,37 +145,46 @@ private:
     struct alignas(kCacheLine) Gate {
         std::atomic<std::size_t> active{0};
     };
-    static constexpr std::size_t Stripes = 64;
-    static std::size_t stripe_index() noexcept;
-    Slot* reserve(std::size_t& pos) noexcept;
-    bool pop(InlineTask& out) noexcept;
-    void run() noexcept;
-
-    const std::size_t ring_cap_;
-    const std::size_t mask_;
-    std::unique_ptr<Slot[]> slots_;
-    std::vector<std::jthread> threads_;
-    alignas(kCacheLine) std::atomic<std::size_t> enqueue_{0};
-    alignas(kCacheLine) std::atomic<std::size_t> dequeue_{0};
-    // These flags change only during lifecycle transitions. A worker reads
-    // drain_ for every task, even when it never needs to sample generation_.
-    alignas(kCacheLine) std::atomic<bool> closed_{true};
-    std::atomic<bool> drain_{true};
-    std::atomic<bool> settled_{true};
-    std::array<Gate, Stripes> gates_{};
-
     // Match libc++'s native wait word to avoid the shared contention table.
-    // Correctness uses only atomic wait/notify, including on other libraries.
 #if defined(__APPLE__)
     using Generation = std::int64_t;
 #else
     using Generation = std::int32_t;
 #endif
-    // Packed wait state: upper 32 bits = parked workers, lower 32 bits = actively spinning workers.
-    static constexpr std::uint64_t kSpinOne = 1ULL;
-    static constexpr std::uint64_t kParkOne = 1ULL << 32;
-    alignas(kCacheLine) std::atomic<std::uint64_t> wait_state_{0};
-    alignas(kCacheLine) std::atomic<Generation> generation_{0};
+    struct alignas(kCacheLine) WorkerSlot {
+        std::atomic<Generation> wake_seq{0};
+    };
+    static constexpr std::size_t Stripes = 64;
+    static std::size_t stripe_index() noexcept;
+    Slot* reserve(std::size_t& pos) noexcept;
+    bool pop(InlineTask& out, std::size_t& out_pos) noexcept;
+    bool pop(InlineTask& out) noexcept {
+        std::size_t pos = 0;
+        return pop(out, pos);
+    }
+    void wake_parked(std::uint32_t count) noexcept;
+    void run(std::size_t worker_id) noexcept;
+
+    const std::size_t ring_cap_;
+    const std::size_t mask_;
+    std::unique_ptr<Slot[]> slots_;
+    std::unique_ptr<WorkerSlot[]> worker_slots_;
+    std::size_t worker_count_ = 0;
+    Priority priority_ = Priority::Worker;
+    std::vector<std::jthread> threads_;
+    alignas(kCacheLine) std::atomic<std::size_t> enqueue_{0};
+    alignas(kCacheLine) std::atomic<std::size_t> dequeue_{0};
+    // These flags change only during lifecycle transitions. A worker reads
+    // drain_ for every task, even when it never needs to sample wake_seq.
+    alignas(kCacheLine) std::atomic<bool> closed_{true};
+    std::atomic<bool> drain_{true};
+    std::atomic<bool> settled_{true};
+    std::array<Gate, Stripes> gates_{};
+
+    // Lower 32 bits = parked bitmask (workers 0..31); upper 32 bits = spinning bitmask.
+    alignas(kCacheLine) std::atomic<std::uint64_t> worker_state_{0};
+    alignas(kCacheLine) std::atomic<std::uint32_t> overflow_parked_{0};
+    alignas(kCacheLine) std::atomic<Generation> overflow_gen_{0};
 };
 
 // Only bulk export needs to reclaim cancelled entries while the queue is full.

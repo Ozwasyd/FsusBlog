@@ -719,6 +719,8 @@ public:
 
     SessionProjection();
     [[nodiscard]] LookupResult lookup(const std::array<std::uint8_t, 48>& digest) const;
+    // Non-blocking variant for reactor-thread fast paths: returns {false, nullopt} immediately on writer contention.
+    [[nodiscard]] LookupResult try_lookup(const std::array<std::uint8_t, 48>& digest) const noexcept;
     void store_positive(const std::array<std::uint8_t, 48>& digest, const AuthenticatedActor& actor, std::int64_t ttl_ms);
     void store_negative(const std::array<std::uint8_t, 48>& digest, std::int64_t ttl_ms = 2000);
 
@@ -899,6 +901,8 @@ public:
     // Full multi-dimensional observation (region, HLL UV with daily memory-only salt, path, referrer, client).
     void record_observation(const TrafficObservation& obs) noexcept;
     void record_observation_at(const TrafficObservation& obs, std::int64_t utc_day, std::int64_t utc_hour) noexcept;
+    // Drain lock-free reactor event rings into per-shard detail banks (called on background thread).
+    void drain_rings_to_banks() noexcept;
 
     // Legacy drain for unit tests exercising region-only counters.
     std::size_t drain_pending(std::vector<std::string>& days,
@@ -955,6 +959,37 @@ private:
 
     using TransparentCountMap = std::unordered_map<std::string, std::int64_t, TransparentStrHashCtx, std::equal_to<>>;
 
+    static constexpr std::size_t kEventRingCap = 1024;
+    static constexpr std::size_t kEventRingMask = kEventRingCap - 1;
+
+    struct alignas(kCacheLine) EventSlot {
+        std::atomic<std::uint64_t> seq{0};
+        std::int64_t utc_day = 0;
+        std::int64_t utc_hour = 0;
+        std::uint16_t region_idx = 0;
+        std::uint8_t device = 0;
+        std::uint8_t browser = 0;
+        std::uint8_t channel = 0;
+        std::uint8_t flags = 0; // bit0=is_bot, bit1=record_referrer
+        std::uint8_t ip_len = 0;
+        std::uint8_t path_len = 0;
+        std::uint8_t domain_len = 0;
+        char ip[46]{};
+        char path[128]{};
+        char domain[128]{};
+    };
+
+    struct EventRing {
+        EventRing() noexcept {
+            for (std::size_t i = 0; i < kEventRingCap; ++i) {
+                slots[i].seq.store(i, std::memory_order_relaxed);
+            }
+        }
+        alignas(kCacheLine) std::atomic<std::uint64_t> enqueue{0};
+        alignas(kCacheLine) std::uint64_t dequeue{0};
+        std::array<EventSlot, kEventRingCap> slots{};
+    };
+
     struct alignas(kCacheLine) DetailBank {
         FastParkingMutex mu;
         std::unordered_map<std::uint64_t, SummaryAccum> daily_summary;  // key: (day << 1) | is_bot
@@ -967,10 +1002,19 @@ private:
     };
 
     struct alignas(kCacheLine) DetailShard {
-        // Double-buffered banks eliminate reactor vs 10s flush contention and preserve map bucket capacity.
-        alignas(kCacheLine) std::atomic<std::uint8_t> active_bank{0};
-        DetailBank banks[2];
+        // Lazily-allocated lock-free MPSC ring keeps SHA-256, mutexes, and hash maps off the reactor thread.
+        alignas(kCacheLine) std::atomic<EventRing*> ring{nullptr};
+        std::unique_ptr<EventRing> ring_owner;
+        FastParkingMutex ring_init_mu;
+        DetailBank bank;
     };
+
+    void fold_event_into_bank(DetailBank& bank,
+                              std::int64_t utc_day,
+                              std::int64_t utc_hour,
+                              const TrafficObservation& obs) noexcept;
+    void drain_shard_ring_locked(DetailShard& shard) noexcept;
+    EventRing* ensure_shard_ring(DetailShard& shard) noexcept;
 
     static std::size_t thread_stripe() noexcept {
         static std::atomic<std::size_t> next_id{0};
@@ -1101,6 +1145,15 @@ struct ServerRuntimeContext {
     [[nodiscard]] std::optional<AuthenticatedActor> optional_reader(pg::PgConnection& db, const http::Request& req) const;
     [[nodiscard]] std::optional<AuthenticatedActor> optional_reader_with_digest(
         pg::PgConnection& db, const std::array<std::uint8_t, 48>& digest, bool check_cache = true) const;
+    enum class CachedAuthStatus : std::uint8_t { Hit, Miss, Unauthorized, Forbidden, NotFound };
+    struct CachedAuthResult {
+        CachedAuthStatus status = CachedAuthStatus::Miss;
+        std::optional<AuthenticatedActor> actor;
+    };
+
+    [[nodiscard]] CachedAuthResult try_reader_cached_nonblocking(const http::Request& req) const noexcept;
+    [[nodiscard]] CachedAuthResult try_admin_cached_nonblocking(const http::Request& req, bool require_permission_header = false) const noexcept;
+
     [[nodiscard]] std::optional<AuthenticatedActor> optional_reader_pooled(
         const http::Request& req, pg::DbClass cls = pg::DbClass::AuthSession) const;
     [[nodiscard]] AuthenticatedActor require_admin(pg::PgConnection& db, const http::Request& req, bool require_permission_header = false) const;
