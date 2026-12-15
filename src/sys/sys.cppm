@@ -296,6 +296,7 @@ public:
     struct Event {
         int fd = -1;
         std::uint64_t user_data = 0;
+        std::size_t readable_bytes_hint = 0;
         bool readable = false;
         bool writable = false;
         bool hangup_or_error = false;
@@ -425,7 +426,8 @@ public:
     // Drain buffered datagrams before waiting for more network activity.
     [[nodiscard]] bool enable_coalescing(int fd) noexcept;
     [[nodiscard]] bool buffered() const noexcept;
-    [[nodiscard]] std::size_t receive(int fd, std::span<UdpPacketMeta> meta, bool& would_block) noexcept;
+    [[nodiscard]] std::size_t receive(int fd, std::span<UdpPacketMeta> meta, bool& would_block,
+                                      std::size_t readable_bytes_hint = 0) noexcept;
 
 private:
     std::unique_ptr<detail::UdpReceiveState> state_;
@@ -484,6 +486,7 @@ public:
     [[nodiscard]] bool full() const noexcept { return end_ == Capacity; }
     [[nodiscard]] bool blocked() const noexcept { return blocked_; }
     [[nodiscard]] std::size_t pending() const noexcept { return end_ - first_; }
+    [[nodiscard]] std::size_t available_slots() const noexcept { return blocked_ ? 0 : (Capacity - end_); }
 
     [[nodiscard]] std::span<std::uint8_t> acquire() noexcept {
         if (full() || blocked_) return {};

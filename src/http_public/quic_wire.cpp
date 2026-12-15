@@ -288,6 +288,7 @@ bool parse_frame(std::span<const std::uint8_t> payload, std::size_t& pos, Parsed
         return true;
     }
     static_cast<FrameFields&>(out) = {};
+    out.count_ = 0;
     if (ftype == 0x00) {
         // Coalesce contiguous PADDING bytes into one Padding frame
         while (pos < payload.size() && payload[pos] == 0x00) ++pos;

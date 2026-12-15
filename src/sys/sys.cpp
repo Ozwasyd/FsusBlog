@@ -1692,6 +1692,7 @@ std::size_t EventPoller::wait_ns(std::span<Event> out_events, std::int64_t timeo
         ev.user_data = reinterpret_cast<std::uint64_t>(kevs[i].udata);
         ev.readable = (kevs[i].filter == EVFILT_READ);
         ev.writable = (kevs[i].filter == EVFILT_WRITE);
+        ev.readable_bytes_hint = (ev.readable && kevs[i].data > 0) ? static_cast<std::size_t>(kevs[i].data) : 0;
         ev.hangup_or_error = (kevs[i].flags & (EV_EOF | EV_ERROR)) != 0;
         out_events[count++] = ev;
     }
@@ -2411,11 +2412,13 @@ struct detail::UdpReceiveState {
         }
     }
 
-    std::size_t receive(int fd, std::span<UdpPacketMeta> meta, bool& would_block) noexcept {
+    std::size_t receive(int fd, std::span<UdpPacketMeta> meta, bool& would_block,
+                        std::size_t readable_bytes_hint = 0) noexcept {
         would_block = false;
         const auto limit = std::min(count, meta.size());
         if (!limit) return 0;
 #if defined(__linux__) && defined(MSG_WAITFORONE)
+        (void)readable_bytes_hint;
 #if defined(UDP_GRO) && defined(SOL_UDP)
         if (gro) {
             if (fd != gro->fd) return 0;
@@ -2452,11 +2455,20 @@ struct detail::UdpReceiveState {
         return static_cast<std::size_t>(rc);
 #else
         std::size_t received = 0;
+        std::size_t received_bytes = 0;
         sockaddr_storage addr;
         msghdr msg{};
         msg.msg_name = &addr;
         msg.msg_iovlen = 1;
         for (; received < limit; ++received) {
+            // On macOS kqueue EVFILT_READ for SOCK_DGRAM, kevent.data is the exact unread UDP
+            // payload byte count. For single-datagram arrivals (<= 1500 B), stop immediately once
+            // drained to skip the trailing EAGAIN syscall; for multi-packet bursts, keep draining
+            // concurrently arriving packets to maximize 8-way HP batching and ACK coalescing.
+            if (received > 0 && readable_bytes_hint > 0 && readable_bytes_hint <= 1500 &&
+                received_bytes >= readable_bytes_hint) {
+                break;
+            }
             msg.msg_namelen = sizeof(addr);
             msg.msg_iov = &iovs[received];
             msg.msg_flags = 0;
@@ -2473,6 +2485,11 @@ struct detail::UdpReceiveState {
             packet.truncated = (msg.msg_flags & MSG_TRUNC) != 0;
             packet.size = packet.truncated ? 0 : static_cast<std::size_t>(size);
             packet.data = packet.truncated ? nullptr : static_cast<std::uint8_t*>(iovs[received].iov_base);
+            if (packet.truncated) {
+                readable_bytes_hint = 0;
+            } else {
+                received_bytes += packet.size;
+            }
         }
         return received;
 #endif
@@ -2499,8 +2516,9 @@ bool UdpReceiveBatch::buffered() const noexcept {
     return state_->buffered();
 }
 
-std::size_t UdpReceiveBatch::receive(int fd, std::span<UdpPacketMeta> meta, bool& would_block) noexcept {
-    return state_->receive(fd, meta, would_block);
+std::size_t UdpReceiveBatch::receive(int fd, std::span<UdpPacketMeta> meta, bool& would_block,
+                                     std::size_t readable_bytes_hint) noexcept {
+    return state_->receive(fd, meta, would_block, readable_bytes_hint);
 }
 
 std::size_t udp_recv_batch(

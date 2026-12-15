@@ -122,9 +122,33 @@ ServerConnection::ServerConnection(const quic::QuicConnectionConfig& cfg,
                                    quic::ConnectionId original_dcid,
                                    quic::ConnectionId peer_scid,
                                    std::int64_t now_ns)
-    : quic_(cfg, local_scid, original_dcid, peer_scid, now_ns) {}
+    : quic_(cfg, local_scid, original_dcid, peer_scid, now_ns) {
+    quic_.set_direct_stream_rx(this, &ServerConnection::direct_stream_rx_cb);
+}
 
 ServerConnection::~ServerConnection() = default;
+
+std::size_t ServerConnection::direct_stream_rx_cb(void* ctx, std::uint64_t sid, std::span<const std::uint8_t> data) {
+    if ((sid & 0x03u) != 0u) return 0; // Client-initiated bidi request streams only
+    auto* self = static_cast<ServerConnection*>(ctx);
+    const std::size_t slot_idx = self->find_req_slot(sid);
+    if (slot_idx == kNoReqSlot) return 0;
+    auto& st = self->req_slots_[slot_idx];
+    if (st.phase != ReqPhase::ExpectDataOrTrailers ||
+        st.frame_phase != FramePhase::Payload ||
+        st.frame_type != frame_type::Data ||
+        st.frame_remaining == 0) {
+        return 0;
+    }
+    const auto take = static_cast<std::size_t>(std::min<std::uint64_t>(data.size(), st.frame_remaining));
+    if (take == 0) return 0;
+    if (!self->append_request_data(st, data.first(take))) {
+        return 0; // Fall back to rx_store so process_peer_bidi_stream handles ExcessiveLoad cleanly
+    }
+    st.frame_remaining -= take;
+    if (st.frame_remaining == 0) st.frame_phase = FramePhase::Header;
+    return take;
+}
 
 std::size_t ServerConnection::find_req_slot(std::uint64_t sid) const noexcept {
     return req_slots_.find(sid);
@@ -779,6 +803,9 @@ bool ServerConnection::process_peer_bidi_stream(std::uint64_t sid, DispatchRef d
                     return true;
                 }
                 st.frame_phase = FramePhase::Payload;
+                if (flen > quic::QuicConnection::InitialStreamRecvWindow) {
+                    quic_.promote_warm_stream_window(sid, flen);
+                }
             } else if (ftype == frame_type::Data) {
                 if (st.phase != ReqPhase::ExpectDataOrTrailers) {
                     close_h3_error(h3_error::FrameUnexpected, "DATA before HEADERS or after trailers");
@@ -797,6 +824,9 @@ bool ServerConnection::process_peer_bidi_stream(std::uint64_t sid, DispatchRef d
                     return true;
                 }
                 st.frame_phase = FramePhase::Payload;
+                if (flen > quic::QuicConnection::InitialStreamRecvWindow) {
+                    quic_.promote_warm_stream_window(sid, flen);
+                }
             } else {
                 // Unknown / GREASE frame on request stream: skip payload cleanly per RFC 9114 §9!
                 st.frame_phase = FramePhase::SkipUnknown;
@@ -1196,6 +1226,16 @@ std::size_t ServerConnection::poll_transmit_direct(std::int64_t now_ns,
     return quic_.poll_transmit_direct(now_ns, acquire_slot, commit_slot, max_datagrams);
 }
 
+std::size_t ServerConnection::poll_transmit_direct_batched(std::int64_t now_ns,
+                                                           quic::QuicConnection::DirectSlotAcquireRef acquire_slot,
+                                                           quic::QuicConnection::DirectSlotCommitRef commit_slot,
+                                                           std::size_t max_datagrams,
+                                                           FileReaderRef read_file) {
+    ensure_local_uni_streams();
+    (void)pump(now_ns, read_file);
+    return quic_.poll_transmit_direct_batched(now_ns, acquire_slot, commit_slot, max_datagrams);
+}
+
 void ServerConnection::on_timeout(std::int64_t now_ns, FileReaderRef read_file) {
     quic_.on_timeout(now_ns);
     (void)pump(now_ns, read_file);
@@ -1281,25 +1321,28 @@ std::optional<std::uint64_t> ClientConnection::send_request(
     constexpr auto budget = quic::QuicConnection::MaxStreamSendBuffer;
     if (body.size() > budget) return std::nullopt;
 
-    std::vector<std::uint8_t> qpack_hdrs;
-    qpack_hdrs.reserve(128);
-    qpack::RequestEncoder enc(qpack_hdrs);
+    tx_qpack_scratch_.clear();
+    if (tx_qpack_scratch_.capacity() < 128) tx_qpack_scratch_.reserve(128);
+    qpack::RequestEncoder enc(tx_qpack_scratch_);
     if (!enc.begin(method, "https", authority, path)) return std::nullopt;
     for (const auto& [k, v] : extra_headers) {
         if (!enc.append(k, v)) return std::nullopt;
     }
 
-    if (qpack_hdrs.size() > budget - body.size()) return std::nullopt;
-    std::vector<std::uint8_t> wire;
+    if (tx_qpack_scratch_.size() > budget - body.size()) return std::nullopt;
+    tx_wire_scratch_.clear();
     // Space for HEADERS, a DATA prefix and the optional GREASE frame.
-    wire.reserve(qpack_hdrs.size() + 25);
+    if (tx_wire_scratch_.capacity() < tx_qpack_scratch_.size() + 25) {
+        tx_wire_scratch_.reserve(tx_qpack_scratch_.size() + 25);
+    }
+    auto& wire = tx_wire_scratch_;
     if (inject_grease_frame) {
         // RFC 9114 §9 GREASE frame type: 0x1f * 3 + 0x21 = 0x7E
         append_h3_frame_header(wire, 0x7Eu, 4);
         wire.insert(wire.end(), {0xDEu, 0xADu, 0xBEu, 0xEFu});
     }
-    append_h3_frame_header(wire, frame_type::Headers, qpack_hdrs.size());
-    wire.insert(wire.end(), qpack_hdrs.begin(), qpack_hdrs.end());
+    append_h3_frame_header(wire, frame_type::Headers, tx_qpack_scratch_.size());
+    wire.insert(wire.end(), tx_qpack_scratch_.begin(), tx_qpack_scratch_.end());
 
     if (!body.empty()) {
         append_h3_frame_header(wire, frame_type::Data, body.size());
@@ -1348,7 +1391,7 @@ std::optional<std::uint64_t> ClientConnection::send_request(
     const auto sid = quic_.open_local_bidi_stream();
     if (!sid || quic_.write_stream_pair(*sid, wire, body, true) != wire.size() + body.size())
         return std::nullopt;
-    streams_.try_emplace(*sid);
+    (void)streams_.open(*sid);
     return sid;
 }
 
@@ -1415,9 +1458,9 @@ void ClientConnection::process_events() {
             continue;
         }
 
-        auto it = streams_.find(ev.stream_id);
-        if (it == streams_.end()) continue;
-        auto& cs = it->second;
+        const std::size_t slot_idx = streams_.find(ev.stream_id);
+        if (slot_idx == quic::StreamSlots<ClientStream>::missing) continue;
+        auto& cs = streams_[slot_idx];
         if (ev.reset_by_peer) {
             cs.view.reset = true;
             cs.view.reset_error_code = ev.peer_error_code;
@@ -1511,16 +1554,16 @@ void ClientConnection::process_events() {
 }
 
 const ClientConnection::ResponseView* ClientConnection::response(std::uint64_t stream_id) const noexcept {
-    auto it = streams_.find(stream_id);
-    return (it != streams_.end()) ? &it->second.view : nullptr;
+    const std::size_t idx = streams_.find(stream_id);
+    return (idx != quic::StreamSlots<ClientStream>::missing) ? &streams_[idx].view : nullptr;
 }
 
 bool ClientConnection::release_response(std::uint64_t stream_id) noexcept {
-    const auto it = streams_.find(stream_id);
-    if (it == streams_.end()) return false;
-    const auto& view = it->second.view;
+    const std::size_t idx = streams_.find(stream_id);
+    if (idx == quic::StreamSlots<ClientStream>::missing) return false;
+    const auto& view = streams_[idx].view;
     if (!view.complete && !view.reset) return false;
-    streams_.erase(it);
+    streams_.release(idx);
     return true;
 }
 

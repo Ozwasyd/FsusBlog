@@ -35,9 +35,14 @@ inline constexpr std::uint64_t AeadLimitReached        = 0x0F;
 inline constexpr std::uint64_t CryptoErrorBase         = 0x0100;
 } // namespace transport_error
 
+struct UninitTag {};
+
 struct ConnectionId {
-    std::array<std::uint8_t, MaxConnectionIdLen> bytes{};
-    std::uint8_t len = 0;
+    std::array<std::uint8_t, MaxConnectionIdLen> bytes;
+    std::uint8_t len;
+
+    constexpr ConnectionId() noexcept : bytes{}, len(0) {}
+    explicit ConnectionId(UninitTag) noexcept {}
 
     [[nodiscard]] static std::optional<ConnectionId> from_span(std::span<const std::uint8_t> s) noexcept {
         if (s.size() > MaxConnectionIdLen) return std::nullopt;
@@ -109,13 +114,17 @@ enum class PacketType : std::uint8_t {
 };
 
 struct ParsedPacketHeader {
-    PacketType type = PacketType::OneRtt;
-    std::uint32_t version = 0;
-    ConnectionId dcid{};
-    ConnectionId scid{};
-    std::span<const std::uint8_t> token{};
-    std::size_t pn_offset = 0;
-    std::size_t payload_end = 0; // Exact end offset of this packet inside the UDP datagram
+    PacketType type;
+    std::uint32_t version;
+    ConnectionId dcid;
+    ConnectionId scid;
+    std::span<const std::uint8_t> token;
+    std::size_t pn_offset;
+    std::size_t payload_end; // Exact end offset of this packet inside the UDP datagram
+
+    constexpr ParsedPacketHeader() noexcept
+        : type(PacketType::OneRtt), version(0), dcid(), scid(), token{}, pn_offset(0), payload_end(0) {}
+    explicit ParsedPacketHeader(UninitTag) noexcept : dcid(UninitTag{}), scid(UninitTag{}) {}
 };
 
 namespace detail {
@@ -128,11 +137,14 @@ namespace detail {
     std::span<const std::uint8_t> datagram,
     std::size_t expected_short_dcid_len,
     ParsedPacketHeader& out) noexcept {
-    out = {};
     if (datagram.empty()) return false;
-    if ((datagram[0] & 0x80u) != 0) return detail::parse_long_header(datagram, out);
+    if ((datagram[0] & 0x80u) != 0) [[unlikely]] {
+        out = {};
+        return detail::parse_long_header(datagram, out);
+    }
     if (!(datagram[0] & 0x40u) || expected_short_dcid_len > MaxConnectionIdLen ||
-        1 + expected_short_dcid_len > datagram.size()) return false;
+        1 + expected_short_dcid_len > datagram.size()) [[unlikely]] return false;
+    out.type = PacketType::OneRtt;
     out.version = QuicVersion1;
     out.dcid.len = static_cast<std::uint8_t>(expected_short_dcid_len);
     if (expected_short_dcid_len == ServerConnectionIdLen)
@@ -204,22 +216,33 @@ struct AckRange {
 };
 
 struct FrameFields {
-    FrameKind kind = FrameKind::Padding;
-    std::uint64_t stream_id = 0;
-    std::uint64_t offset = 0;
-    std::uint64_t value = 0;       // max_data / max_streams / error_code / final_size / seq / ack_delay
-    std::uint64_t value2 = 0;      // frame_type (close) / retire_prior_to / final_size (reset_stream)
-    bool fin = false;
-    bool has_ecn = false;
-    std::span<const std::uint8_t> data{}; // CRYPTO / STREAM / NEW_TOKEN / reason phrase
-    std::array<std::uint8_t, 8> path_data{};
-    std::array<std::uint8_t, 16> reset_token{};
-    ConnectionId new_cid{};
-    std::uint64_t largest_acked = 0;
-    std::uint64_t ack_delay = 0;
+    FrameKind kind;
+    std::uint64_t stream_id;
+    std::uint64_t offset;
+    std::uint64_t value;       // max_data / max_streams / error_code / final_size / seq / ack_delay
+    std::uint64_t value2;      // frame_type (close) / retire_prior_to / final_size (reset_stream)
+    bool fin;
+    bool has_ecn;
+    std::span<const std::uint8_t> data; // CRYPTO / STREAM / NEW_TOKEN / reason phrase
+    std::array<std::uint8_t, 8> path_data;
+    std::array<std::uint8_t, 16> reset_token;
+    ConnectionId new_cid;
+    std::uint64_t largest_acked;
+    std::uint64_t ack_delay;
+
+    constexpr FrameFields() noexcept
+        : kind(FrameKind::Padding), stream_id(0), offset(0), value(0), value2(0),
+          fin(false), has_ecn(false), data{}, path_data{}, reset_token{},
+          new_cid(), largest_acked(0), ack_delay(0) {}
+    explicit FrameFields(UninitTag) noexcept : new_cid(UninitTag{}) {}
 };
 
 struct ParsedFrame : FrameFields {
+    constexpr ParsedFrame() noexcept : FrameFields(), count_(0), ranges_{} {}
+    // Fast uninitialized constructor for hot parse_frame() loops where every active
+    // field of the parsed FrameKind is written before being inspected.
+    explicit ParsedFrame(UninitTag) noexcept : FrameFields(UninitTag{}) {}
+
     [[nodiscard]] std::span<const AckRange> ack_ranges() const noexcept {
         return std::span(ranges_).first(count_);
     }

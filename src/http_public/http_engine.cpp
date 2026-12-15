@@ -5252,10 +5252,17 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 now_ns = monotonic_ns();
                 if (nev == 0) continue;
 
-                if (tls_scratch && nev > 1) {
-                    // Every event still runs once, including write-only continuations.
-                    std::partition(evs.begin(), evs.begin() + nev, [](const auto& ev) { return ev.readable; });
-                    http1_burst_limit = TlsBurstsPerTurn;
+                if (tls_scratch) {
+                    // Reset burst quantum every turn to avoid permanent HoL latching on mixed bulk+probe workloads.
+                    if (conns.active_fds.size() <= 1) {
+                        http1_burst_limit = TlsBurstsPerTurn;
+                    } else if (nev > 1) {
+                        // Every event still runs once, including write-only continuations, with reads prioritized first.
+                        std::partition(evs.begin(), evs.begin() + nev, [](const auto& ev) { return ev.readable; });
+                        http1_burst_limit = 2;
+                    } else {
+                        http1_burst_limit = 1;
+                    }
                 }
                 for (std::size_t ei = 0; ei < nev; ++ei) {
                     if (evs[ei].user_data == kDirWatchEventTag) [[unlikely]] {
@@ -6179,20 +6186,24 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     }
                     peer.tx_interrupted = false;
                     const auto read_file = make_file_reader(peer);
+                    std::size_t total_sent = 0;
                     for (unsigned burst = 0; burst < 4; ++burst) {
-                        // Reserve the entire slot before advancing packet numbers or ACK state.
+                        if (sender.full()) flush_tx_batch();
+                        if (sender.blocked()) {
+                            peer.tx_interrupted = true;
+                            break;
+                        }
+                        const std::size_t avail = std::min(kBatch, sender.available_slots());
                         const auto alloc_slot = [&]() noexcept -> std::span<std::uint8_t> {
-                            if (sender.full()) flush_tx_batch();
-                            const auto slot = sender.acquire();
-                            if (slot.empty()) peer.tx_interrupted = true;
-                            return slot;
+                            return sender.acquire();
                         };
                         const auto commit_slot = [&](std::size_t n) noexcept -> bool {
                             return sender.commit(n, peer.peer_ep);
                         };
-                        const std::size_t n = peer.conn.poll_transmit_direct(now_ns, alloc_slot, commit_slot, kBatch, read_file);
-                        if (peer.tx_interrupted || (n < kBatch && !peer.conn.wants_file_window_poll())) break;
-                        if (burst == 0 && receive_again && n == kBatch &&
+                        const std::size_t n = peer.conn.poll_transmit_direct_batched(now_ns, alloc_slot, commit_slot, avail, read_file);
+                        total_sent += n;
+                        if (n < avail && !peer.conn.wants_file_window_poll()) break;
+                        if (receive_again && total_sent >= kBatch &&
                             !peer.conn.is_closed() && !peer.conn.quic().is_draining() &&
                             peer.conn.has_responding_streams()) {
                             // The active response sweep will resume this peer after receive.
@@ -6376,6 +6387,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 std::int64_t last_pressure_push_ns = monotonic_ns();
                 ServerPressureLevel last_h3_pressure = ServerPressureLevel::Normal;
                 bool udp_ready = true;
+                std::size_t udp_readable_hint = 0;
 
                 while (!impl_->internal_stop.load(std::memory_order_acquire)) {
                     std::int64_t now_ns = monotonic_ns();
@@ -6478,7 +6490,9 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     bool retried_short_receive = false;
                     for (unsigned batch_round = 0; udp_ready && !sender.blocked() && batch_round < kRxBatchRounds; ++batch_round) {
                         bool would_block = false;
-                        const std::size_t cnt = receiver.receive(shard_udp_fd, rx_meta, would_block);
+                        const std::size_t cnt = receiver.receive(
+                            shard_udp_fd, rx_meta, would_block,
+                            batch_round == 0 ? std::exchange(udp_readable_hint, 0) : 0);
                         if (cnt == 0) break;
                         if (batch_round > 0 || did_work) now_ns = monotonic_ns();
                         did_rx = true;
@@ -6491,13 +6505,27 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             p->rx_dirty = true;
                             dirty_peers[dirty_cnt++] = p;
                         };
+                        H3PeerState* run_peer = nullptr;
+                        std::array<std::span<std::uint8_t>, kBatch> run_dgrams;
+                        std::size_t run_cnt = 0;
+                        auto flush_1rtt_run = [&]() {
+                            if (run_cnt == 0) return;
+                            const bool ok = run_peer->conn.quic().on_datagrams_1rtt_batch(
+                                std::span<const std::span<std::uint8_t>>(run_dgrams.data(), run_cnt), now_ns);
+                            if (!ok || run_peer->conn.quic().accepted_datagram()) {
+                                run_peer->h3_rx_pending = true;
+                                mark_dirty(run_peer);
+                            }
+                            run_peer = nullptr;
+                            run_cnt = 0;
+                        };
                         for (std::size_t i = 0; i < cnt; ++i) {
                             if (rx_meta[i].truncated) continue;
                             ++batch_pkts_in;
                             const auto dg = std::span<std::uint8_t>(rx_meta[i].data, rx_meta[i].size);
                             const auto& from_ep = rx_meta[i].peer;
 
-                            quic::ParsedPacketHeader hdr{};
+                            quic::ParsedPacketHeader hdr{quic::UninitTag{}};
                             if (!quic::parse_packet_header(dg, kLocalCidLen, hdr)) continue;
 
                             if (auto* found = by_cid.find(hdr.dcid)) {
@@ -6505,10 +6533,17 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                                 const bool address_changed = peer->peer_ep != from_ep;
                                 // The handshake's amplification budget and validation belong to the initial endpoint.
                                 const bool was_established = peer->conn.is_established();
+                                if (was_established && !address_changed && hdr.type == quic::PacketType::OneRtt) [[likely]] {
+                                    if (run_peer != peer && run_cnt > 0) flush_1rtt_run();
+                                    run_peer = peer;
+                                    run_dgrams[run_cnt++] = dg;
+                                    continue;
+                                }
+                                flush_1rtt_run();
                                 if (address_changed &&
                                     (!was_established || !validate_path(*peer, from_ep, dg, now_ns))) continue;
 
-                                if (was_established && !address_changed) [[likely]] {
+                                if (was_established && !address_changed) {
                                     const bool ok = peer->conn.quic().on_datagram_inplace(dg, now_ns);
                                     if (!ok || peer->conn.quic().accepted_datagram()) {
                                         peer->h3_rx_pending = true;
@@ -6533,6 +6568,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                                 }
                                 continue;
                             }
+                            flush_1rtt_run();
 
                             // Cross-shard 1-RTT/Handshake forwarding on multi-socket SO_REUSEPORT connection migration
                             if (h3_shards > 1 && hdr.dcid.len == kLocalCidLen &&
@@ -6605,6 +6641,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                                 }
                             }
                         }
+                        flush_1rtt_run();
                         if (batch_pkts_in > 0) {
                             impl_->server_stats.add(ServerStat::H3PacketsIn, batch_pkts_in);
                         }
@@ -6713,11 +6750,15 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     // refresh dirty_epoch immediately without triggering a spurious UDP read.
                     const std::size_t h3_nev = h3_ctx->poller.wait_ns(evs, poll_wait_ns);
                     bool saw_udp_event = false;
+                    udp_readable_hint = 0;
                     for (std::size_t ei = 0; ei < h3_nev; ++ei) {
                         if (evs[ei].user_data == kDirWatchEventTag) [[unlikely]] {
                             if (impl_->sync_static_dir_watcher) impl_->sync_static_dir_watcher();
                         } else {
                             saw_udp_event = true;
+                            if (evs[ei].readable && evs[ei].readable_bytes_hint > 0) {
+                                udp_readable_hint = evs[ei].readable_bytes_hint;
+                            }
                         }
                     }
                     udp_ready = saw_udp_event || buffered_rx;

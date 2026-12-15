@@ -116,7 +116,7 @@ PacketKeys derive_next_key_phase(const PacketKeys& current) noexcept {
     return next;
 }
 
-bool protect_packet_from(
+bool protect_packet_from_no_hp(
     const PacketKeys& keys,
     std::span<std::uint8_t> packet_buf,
     std::size_t header_len,
@@ -130,7 +130,7 @@ bool protect_packet_from(
     if (total_len > packet_buf.size() || pn_offset + 4 + 16 > total_len) return false;
 
     const auto nonce = keys.make_nonce(packet_number);
-    std::array<std::uint8_t, 16> tag{};
+    std::array<std::uint8_t, 16> tag;
     keys.aead.seal(
         nonce,
         packet_buf.first(header_len),
@@ -138,22 +138,28 @@ bool protect_packet_from(
         packet_buf.data() + header_len,
         tag);
     std::memcpy(packet_buf.data() + header_len + plaintext_len, tag.data(), 16);
-
-    // RFC 9001 §5.4.1 / §5.4.2 Header Protection
-    const std::span<const std::uint8_t, 16> sample(packet_buf.data() + pn_offset + 4, 16);
-    const auto mask = keys.header_mask(sample);
-    if ((packet_buf[0] & 0x80u) != 0) {
-        packet_buf[0] ^= static_cast<std::uint8_t>(mask[0] & 0x0Fu);
-    } else {
-        packet_buf[0] ^= static_cast<std::uint8_t>(mask[0] & 0x1Fu);
-    }
-    for (std::size_t i = 0; i < pn_len; ++i) {
-        packet_buf[pn_offset + i] ^= mask[1 + i];
-    }
     return true;
 }
 
-bool protect_packet_parts(
+bool protect_packet_from(
+    const PacketKeys& keys,
+    std::span<std::uint8_t> packet_buf,
+    std::size_t header_len,
+    std::size_t pn_offset,
+    std::size_t pn_len,
+    std::uint64_t packet_number,
+    std::span<const std::uint8_t> plaintext) noexcept {
+    if (!protect_packet_from_no_hp(keys, packet_buf, header_len, pn_offset, pn_len, packet_number, plaintext)) {
+        return false;
+    }
+    // RFC 9001 §5.4.1 / §5.4.2 Header Protection
+    const std::span<const std::uint8_t, 16> sample(packet_buf.data() + pn_offset + 4, 16);
+    const auto mask = keys.header_mask(sample);
+    apply_header_protection_mask(packet_buf, pn_offset, pn_len, mask);
+    return true;
+}
+
+bool protect_packet_parts_no_hp(
     const PacketKeys& keys,
     std::span<std::uint8_t> packet_buf,
     std::size_t header_len,
@@ -168,7 +174,7 @@ bool protect_packet_parts(
     if (total_len > packet_buf.size() || pn_offset + 4 + 16 > total_len) return false;
 
     const auto nonce = keys.make_nonce(packet_number);
-    std::array<std::uint8_t, 16> tag{};
+    std::array<std::uint8_t, 16> tag;
     keys.aead.seal_parts(
         nonce,
         packet_buf.first(header_len),
@@ -177,17 +183,24 @@ bool protect_packet_parts(
         packet_buf.data() + header_len,
         tag);
     std::memcpy(packet_buf.data() + header_len + plaintext_len, tag.data(), 16);
+    return true;
+}
 
+bool protect_packet_parts(
+    const PacketKeys& keys,
+    std::span<std::uint8_t> packet_buf,
+    std::size_t header_len,
+    std::size_t pn_offset,
+    std::size_t pn_len,
+    std::uint64_t packet_number,
+    std::span<const std::uint8_t> part0,
+    std::span<const std::uint8_t> part1) noexcept {
+    if (!protect_packet_parts_no_hp(keys, packet_buf, header_len, pn_offset, pn_len, packet_number, part0, part1)) {
+        return false;
+    }
     const std::span<const std::uint8_t, 16> sample(packet_buf.data() + pn_offset + 4, 16);
     const auto mask = keys.header_mask(sample);
-    if ((packet_buf[0] & 0x80u) != 0) {
-        packet_buf[0] ^= static_cast<std::uint8_t>(mask[0] & 0x0Fu);
-    } else {
-        packet_buf[0] ^= static_cast<std::uint8_t>(mask[0] & 0x1Fu);
-    }
-    for (std::size_t i = 0; i < pn_len; ++i) {
-        packet_buf[pn_offset + i] ^= mask[1 + i];
-    }
+    apply_header_protection_mask(packet_buf, pn_offset, pn_len, mask);
     return true;
 }
 
@@ -214,17 +227,13 @@ bool protect_packet(
         packet_buf.subspan(header_len, plaintext_len));
 }
 
-bool remove_header_protection(
-    const PacketKeys& hp_keys,
+bool remove_header_protection_with_mask(
     std::span<std::uint8_t> packet_buf,
     std::size_t pn_offset,
     std::uint64_t largest_pn,
+    std::span<const std::uint8_t, 5> mask,
     UnprotectedHeaderInfo& out) noexcept {
-    out = UnprotectedHeaderInfo{};
-    if (!hp_keys.ready || packet_buf.empty() || pn_offset + 4 + 16 > packet_buf.size()) return false;
-
-    const std::span<const std::uint8_t, 16> sample(packet_buf.data() + pn_offset + 4, 16);
-    const auto mask = hp_keys.header_mask(sample);
+    if (packet_buf.empty() || pn_offset + 4 + 16 > packet_buf.size()) return false;
     const bool is_long = (packet_buf[0] & 0x80u) != 0;
     packet_buf[0] ^= static_cast<std::uint8_t>(mask[0] & (is_long ? 0x0Fu : 0x1Fu));
 
@@ -234,6 +243,7 @@ bool remove_header_protection(
     // RFC 9000 §17.2/17.3: Reserved bits MUST be zero after removing header protection.
     if (is_long) {
         if ((packet_buf[0] & 0x0Cu) != 0) return false;
+        out.key_phase = false;
     } else {
         if ((packet_buf[0] & 0x18u) != 0) return false;
         out.key_phase = (packet_buf[0] & 0x04u) != 0;
@@ -248,7 +258,26 @@ bool remove_header_protection(
     out.pn_len = pn_len;
     out.header_len = pn_offset + pn_len;
     out.packet_number = decode_packet_number(largest_pn, trunc_pn, pn_len * 8);
-    out.applied_mask = mask;
+    std::memcpy(out.applied_mask.data(), mask.data(), 5);
+    return true;
+}
+
+bool remove_header_protection(
+    const PacketKeys& hp_keys,
+    std::span<std::uint8_t> packet_buf,
+    std::size_t pn_offset,
+    std::uint64_t largest_pn,
+    UnprotectedHeaderInfo& out) noexcept {
+    if (!hp_keys.ready || packet_buf.empty() || pn_offset + 4 + 16 > packet_buf.size()) {
+        out = UnprotectedHeaderInfo{};
+        return false;
+    }
+    const std::span<const std::uint8_t, 16> sample(packet_buf.data() + pn_offset + 4, 16);
+    const auto mask = hp_keys.header_mask(sample);
+    if (!remove_header_protection_with_mask(packet_buf, pn_offset, largest_pn, mask, out)) {
+        out = UnprotectedHeaderInfo{};
+        return false;
+    }
     return true;
 }
 

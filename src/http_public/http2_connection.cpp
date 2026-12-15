@@ -869,158 +869,162 @@ bool Connection::respond(std::size_t slot, http::Response&& response, SinkRef si
 
 bool Connection::accept(const FrameView& frame, SinkRef sink, DispatchRef dispatch, std::int64_t now_ns) {
     if (!begun_ || stopped_) return false;
-    HeaderBlockView header;
-    const auto event = ingress_.accept(frame, header);
-    switch (event) {
-        case IngressEvent::ProtocolError: return connection_error(sink, Protocol);
-        case IngressEvent::FrameSizeError: return connection_error(sink, FrameSize);
-        case IngressEvent::FlowControlError: return connection_error(sink, Flow);
-        case IngressEvent::LimitExceeded: return connection_error(sink, Calm);
-        case IngressEvent::Unusable: return false;
-        case IngressEvent::Pending: return true;
-        case IngressEvent::SettingsAck:
-            if (!pending_local_settings_.empty()) {
-                const auto acked = pending_local_settings_.front();
-                pending_local_settings_.pop_front();
-                acked_max_streams_ = acked.max_streams;
+    const auto id = frame.stream_id;
+    // Hot path: DATA frames on an active connection bypass cross-module ingress_.accept()
+    // and all 6 cold control-frame checks when no header CONTINUATION block is in progress.
+    if (frame.type != Data || !ingress_.fast_data_ready()) [[unlikely]] {
+        HeaderBlockView header;
+        const auto event = ingress_.accept(frame, header);
+        switch (event) {
+            case IngressEvent::ProtocolError: return connection_error(sink, Protocol);
+            case IngressEvent::FrameSizeError: return connection_error(sink, FrameSize);
+            case IngressEvent::FlowControlError: return connection_error(sink, Flow);
+            case IngressEvent::LimitExceeded: return connection_error(sink, Calm);
+            case IngressEvent::Unusable: return false;
+            case IngressEvent::Pending: return true;
+            case IngressEvent::SettingsAck:
+                if (!pending_local_settings_.empty()) {
+                    const auto acked = pending_local_settings_.front();
+                    pending_local_settings_.pop_front();
+                    acked_max_streams_ = acked.max_streams;
+                    return true;
+                }
+                return charge_control_flood(sink, 2);
+            case IngressEvent::PingAck:
+                if (ping_probe_in_flight_ && frame.payload.size() == 8 &&
+                    std::memcmp(frame.payload.data(), ping_probe_payload_.data(), 8) == 0) {
+                    return handle_bdp_ping_ack(sink, now_ns);
+                }
+                return charge_control_flood(sink, 2);
+            case IngressEvent::Ping:
+                if (!charge_control_flood(sink, 2)) return false;
+                return emit(sink, Ping, End, 0, frame.payload);
+            case IngressEvent::PeerSettings: {
+                if (!charge_control_flood(sink, 1)) return false;
+                const auto next = ingress_.peer_settings().initial_window_size;
+                const auto change = static_cast<std::int64_t>(next) - initial_credit_;
+                for (ReadyMask am = active_mask_; am != 0; am &= am - ReadyMask{1}) {
+                    const auto i = static_cast<std::size_t>(std::countr_zero(am));
+                    auto& stream = streams_[i];
+                    if (stream.send_credit + change > MaxStreamId) return connection_error(sink, Flow);
+                    stream.send_credit += change;
+                    refresh_send_ready(i);
+                }
+                initial_credit_ = next;
+                if (!emit(sink, Settings, End, 0)) {
+                    stopped_ = true;
+                    return false;
+                }
+                outbound_csp_.note_peer_table_size(ingress_.minimum_header_table_size(),
+                                                   ingress_.peer_settings().header_table_size);
                 return true;
             }
-            return charge_control_flood(sink, 2);
-        case IngressEvent::PingAck:
-            if (ping_probe_in_flight_ && frame.payload.size() == 8 &&
-                std::memcmp(frame.payload.data(), ping_probe_payload_.data(), 8) == 0) {
-                return handle_bdp_ping_ack(sink, now_ns);
-            }
-            return charge_control_flood(sink, 2);
-        case IngressEvent::Ping:
-            if (!charge_control_flood(sink, 2)) return false;
-            return emit(sink, Ping, End, 0, frame.payload);
-        case IngressEvent::PeerSettings: {
-            if (!charge_control_flood(sink, 1)) return false;
-            const auto next = ingress_.peer_settings().initial_window_size;
-            const auto change = static_cast<std::int64_t>(next) - initial_credit_;
-            for (ReadyMask am = active_mask_; am != 0; am &= am - ReadyMask{1}) {
-                const auto i = static_cast<std::size_t>(std::countr_zero(am));
-                auto& stream = streams_[i];
-                if (stream.send_credit + change > MaxStreamId) return connection_error(sink, Flow);
-                stream.send_credit += change;
-                refresh_send_ready(i);
-            }
-            initial_credit_ = next;
-            if (!emit(sink, Settings, End, 0)) {
-                stopped_ = true;
-                return false;
-            }
-            outbound_csp_.note_peer_table_size(ingress_.minimum_header_table_size(),
-                                               ingress_.peer_settings().header_table_size);
-            return true;
-        }
-        case IngressEvent::HeaderBlock: {
-            if ((header.stream_id & 1u) == 0) return connection_error(sink, Protocol);
-            if (decoder_.decode(header.compressed, headers_) != hpack::DecodeStatus::Ok) {
-                return connection_error(sink, Compression);
-            }
-            if (header.stream_id <= last_stream_) {
-                const auto existing = find_slot(header.stream_id);
-                if (existing < StreamCap) {
-                    if (streams_[existing].dispatched) {
-                        return stream_error(sink, header.stream_id, Closed);
-                    }
-                    if (!header.end_stream || !is_valid_trailer_block(headers_)) {
-                        return stream_error(sink, header.stream_id, Protocol);
-                    }
-                    return finish(existing, sink, dispatch);
+            case IngressEvent::HeaderBlock: {
+                if ((header.stream_id & 1u) == 0) return connection_error(sink, Protocol);
+                if (decoder_.decode(header.compressed, headers_) != hpack::DecodeStatus::Ok) {
+                    return connection_error(sink, Compression);
                 }
-                return connection_error(sink, Protocol);
+                if (header.stream_id <= last_stream_) {
+                    const auto existing = find_slot(header.stream_id);
+                    if (existing < StreamCap) {
+                        if (streams_[existing].dispatched) {
+                            return stream_error(sink, header.stream_id, Closed);
+                        }
+                        if (!header.end_stream || !is_valid_trailer_block(headers_)) {
+                            return stream_error(sink, header.stream_id, Protocol);
+                        }
+                        return finish(existing, sink, dispatch);
+                    }
+                    return connection_error(sink, Protocol);
+                }
+                if (local_going_away_ || peer_going_away_) {
+                    return stream_error(sink, header.stream_id, Refused);
+                }
+                last_stream_ = header.stream_id;
+                if (active_streams_ >= effective_max_streams()) {
+                    return stream_error(sink, last_stream_, Refused);
+                }
+                const auto slot = find_slot(0);
+                if (slot >= StreamCap) return stream_error(sink, last_stream_, Refused);
+                if (slot >= streams_.size()) streams_.resize(slot + 1);
+                auto& stream = streams_[slot];
+                // Slot was freshly default-constructed or already reset in release()/error paths.
+                const auto status = is_tls_
+                    ? http::prepare_h3_request(headers_, header.end_stream, stream.request, stream.length)
+                    : http::prepare_h2c_request(headers_, header.end_stream, stream.request, stream.length);
+                if (status == http::H2RequestStatus::BodyTooLarge) {
+                    stream.reset_for_reuse();
+                    return emit_413_and_reject(last_stream_, header.end_stream, sink);
+                }
+                if (status != http::H2RequestStatus::Ok) {
+                    stream.reset_for_reuse();
+                    return stream_error(sink, last_stream_, Protocol);
+                }
+                stream_ids_[slot] = last_stream_;
+                active_mask_ |= (ReadyMask{1} << slot);
+                receiving_mask_ |= (ReadyMask{1} << slot);
+                ++active_streams_;
+                stream.send_credit = initial_credit_;
+                // Grant at least the highest pending/current local initial receive window to prevent
+                // false FLOW_CONTROL_ERROR during SETTINGS-ACK transitions.
+                std::uint32_t open_win = local_initial_recv_window_;
+                for (const auto& p : pending_local_settings_) open_win = std::max(open_win, p.initial_recv_window);
+                stream.recv_window = open_win;
+                stream.recv_consumed = 0;
+                return !header.end_stream || finish(slot, sink, dispatch);
             }
-            if (local_going_away_ || peer_going_away_) {
-                return stream_error(sink, header.stream_id, Refused);
-            }
-            last_stream_ = header.stream_id;
-            if (active_streams_ >= effective_max_streams()) {
-                return stream_error(sink, last_stream_, Refused);
-            }
-            const auto slot = find_slot(0);
-            if (slot >= StreamCap) return stream_error(sink, last_stream_, Refused);
-            if (slot >= streams_.size()) streams_.resize(slot + 1);
-            auto& stream = streams_[slot];
-            // Slot was freshly default-constructed or already reset in release()/error paths.
-            const auto status = is_tls_
-                ? http::prepare_h3_request(headers_, header.end_stream, stream.request, stream.length)
-                : http::prepare_h2c_request(headers_, header.end_stream, stream.request, stream.length);
-            if (status == http::H2RequestStatus::BodyTooLarge) {
-                stream.reset_for_reuse();
-                return emit_413_and_reject(last_stream_, header.end_stream, sink);
-            }
-            if (status != http::H2RequestStatus::Ok) {
-                stream.reset_for_reuse();
-                return stream_error(sink, last_stream_, Protocol);
-            }
-            stream_ids_[slot] = last_stream_;
-            active_mask_ |= (ReadyMask{1} << slot);
-            receiving_mask_ |= (ReadyMask{1} << slot);
-            ++active_streams_;
-            stream.send_credit = initial_credit_;
-            // Grant at least the highest pending/current local initial receive window to prevent
-            // false FLOW_CONTROL_ERROR during SETTINGS-ACK transitions.
-            std::uint32_t open_win = local_initial_recv_window_;
-            for (const auto& p : pending_local_settings_) open_win = std::max(open_win, p.initial_recv_window);
-            stream.recv_window = open_win;
-            stream.recv_consumed = 0;
-            return !header.end_stream || finish(slot, sink, dispatch);
+            case IngressEvent::Other: break;
         }
-        case IngressEvent::Other: break;
-    }
 
-    const auto id = frame.stream_id;
-    if (frame.type == Window) {
-        if (frame.payload.size() != 4) return connection_error(sink, FrameSize);
-        const auto increment = read32(frame.payload) & MaxStreamId;
-        if (id == 0) {
-            if (increment == 0) return connection_error(sink, Protocol);
-            if (send_credit_ + increment > MaxStreamId) return connection_error(sink, Flow);
+        if (frame.type == Window) {
+            if (frame.payload.size() != 4) return connection_error(sink, FrameSize);
+            const auto increment = read32(frame.payload) & MaxStreamId;
+            if (id == 0) {
+                if (increment == 0) return connection_error(sink, Protocol);
+                if (send_credit_ + increment > MaxStreamId) return connection_error(sink, Flow);
+                if (increment < 1024 && !charge_control_flood(sink, 1)) return false;
+                send_credit_ += increment;
+                return true;
+            }
+            if (id > last_stream_ || (id & 1u) == 0) return connection_error(sink, Protocol);
+            if (increment == 0) return stream_error(sink, id, Protocol);
             if (increment < 1024 && !charge_control_flood(sink, 1)) return false;
-            send_credit_ += increment;
+            if (const auto slot = find_slot(id); slot < StreamCap) {
+                auto& stream = streams_[slot];
+                if (stream.send_credit + increment > MaxStreamId) return stream_error(sink, id, Flow);
+                stream.send_credit += increment;
+                refresh_send_ready(slot);
+            }
             return true;
         }
-        if (id > last_stream_ || (id & 1u) == 0) return connection_error(sink, Protocol);
-        if (increment == 0) return stream_error(sink, id, Protocol);
-        if (increment < 1024 && !charge_control_flood(sink, 1)) return false;
-        if (const auto slot = find_slot(id); slot < StreamCap) {
-            auto& stream = streams_[slot];
-            if (stream.send_credit + increment > MaxStreamId) return stream_error(sink, id, Flow);
-            stream.send_credit += increment;
-            refresh_send_ready(slot);
+        if (frame.type == Reset) {
+            if (frame.payload.size() != 4) return connection_error(sink, FrameSize);
+            if (id == 0 || id > last_stream_ || (id & 1u) == 0) return connection_error(sink, Protocol);
+            std::uint32_t reset_cost = 1;
+            if (const auto slot = find_slot(id); slot < StreamCap) {
+                reset_cost = streams_[slot].replied ? 1u : 2u;
+                release(slot);
+            }
+            rapid_reset_score_ += reset_cost;
+            if (rapid_reset_score_ > MaxRapidResetScore) {
+                return connection_error(sink, Calm);
+            }
+            return true;
         }
-        return true;
-    }
-    if (frame.type == Reset) {
-        if (frame.payload.size() != 4) return connection_error(sink, FrameSize);
-        if (id == 0 || id > last_stream_ || (id & 1u) == 0) return connection_error(sink, Protocol);
-        std::uint32_t reset_cost = 1;
-        if (const auto slot = find_slot(id); slot < StreamCap) {
-            reset_cost = streams_[slot].replied ? 1u : 2u;
-            release(slot);
+        if (frame.type == Goaway) {
+            if (id != 0) return connection_error(sink, Protocol);
+            if (frame.payload.size() < 8) return connection_error(sink, FrameSize);
+            peer_going_away_ = true;
+            return true;
         }
-        rapid_reset_score_ += reset_cost;
-        if (rapid_reset_score_ > MaxRapidResetScore) {
-            return connection_error(sink, Calm);
+        if (frame.type == Priority) {
+            if (id == 0) return connection_error(sink, Protocol);
+            if (frame.payload.size() != 5) return connection_error(sink, FrameSize);
+            return charge_control_flood(sink, 1);
         }
-        return true;
+        if (frame.type == Push) return connection_error(sink, Protocol);
+        if (frame.type != Data) return charge_control_flood(sink, 1);
     }
-    if (frame.type == Goaway) {
-        if (id != 0) return connection_error(sink, Protocol);
-        if (frame.payload.size() < 8) return connection_error(sink, FrameSize);
-        peer_going_away_ = true;
-        return true;
-    }
-    if (frame.type == Priority) {
-        if (id == 0) return connection_error(sink, Protocol);
-        if (frame.payload.size() != 5) return connection_error(sink, FrameSize);
-        return charge_control_flood(sink, 1);
-    }
-    if (frame.type == Push) return connection_error(sink, Protocol);
-    if (frame.type != Data) return charge_control_flood(sink, 1);
     if (id == 0 || id > last_stream_ || (id & 1u) == 0) return connection_error(sink, Protocol);
 
     auto payload = frame.payload;
@@ -1063,6 +1067,10 @@ bool Connection::accept(const FrameView& frame, SinkRef sink, DispatchRef dispat
         const std::size_t after = stream.received + payload.size();
         if (stream.length && after > *stream.length) return stream_error(sink, id, Protocol);
         const auto headroom = stream.received + (MaxRequestBodyCap - buffered_);
+        if (stream.length && after >= 256 * 1024 && *stream.length <= headroom &&
+            stream.request.body.capacity() < *stream.length) [[unlikely]] {
+            (void)stream.request.body.try_adopt_spare_upload(*stream.length, payload.size());
+        }
         stream.request.body.append_data(payload, std::min(headroom, stream.length.value_or(MaxRequestBodyCap)));
         buffered_ += payload.size();
         stream.received += payload.size();
