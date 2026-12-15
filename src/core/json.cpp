@@ -13,6 +13,98 @@ import fsus.types;
 
 namespace fsus::json {
 
+namespace detail {
+namespace {
+
+constexpr std::size_t kNumSlabClasses = 7;
+constexpr std::array<std::size_t, kNumSlabClasses> kSlabClassBytes = {
+    64, 128, 256, 512, 1024, 2048, 4096
+};
+constexpr std::array<std::uint16_t, kNumSlabClasses> kSlabMaxCached = {
+    128, 64, 64, 96, 32, 16, 8
+};
+
+struct SlabTlsState {
+    std::array<void*, kNumSlabClasses> heads{};
+    std::array<std::uint16_t, kNumSlabClasses> counts{};
+    bool alive = false;
+};
+
+// Trivially-initialized POD pointer avoids per-call __cxa_guard / macOS TLS init wrapper.
+thread_local SlabTlsState* g_slab_tls_ptr = nullptr;
+
+struct SlabTlsOwner {
+    SlabTlsState state{};
+    SlabTlsOwner() noexcept {
+        state.alive = true;
+        g_slab_tls_ptr = &state;
+    }
+    ~SlabTlsOwner() noexcept {
+        state.alive = false;
+        g_slab_tls_ptr = nullptr;
+        for (std::size_t c = 0; c < kNumSlabClasses; ++c) {
+            void* node = state.heads[c];
+            state.heads[c] = nullptr;
+            state.counts[c] = 0;
+            while (node) {
+                void* next = nullptr;
+                std::memcpy(&next, node, sizeof(void*));
+                ::operator delete(node);
+                node = next;
+            }
+        }
+    }
+};
+
+[[gnu::noinline]] SlabTlsState* init_slab_tls() noexcept {
+    thread_local SlabTlsOwner owner;
+    return owner.state.alive ? &owner.state : nullptr;
+}
+
+[[nodiscard]] [[gnu::always_inline]] inline std::size_t slab_class_for(std::size_t bytes) noexcept {
+    if (bytes <= 64) return 0;
+    return static_cast<std::size_t>(std::bit_width(bytes - 1) - 6);
+}
+
+} // namespace
+
+void* slab_alloc(std::size_t bytes) {
+    if (bytes <= 4096) [[likely]] {
+        SlabTlsState* tls = g_slab_tls_ptr;
+        if (!tls) [[unlikely]] tls = init_slab_tls();
+        const std::size_t c = slab_class_for(bytes);
+        if (tls) [[likely]] {
+            if (void* node = tls->heads[c]) [[likely]] {
+                void* next = nullptr;
+                std::memcpy(&next, node, sizeof(void*));
+                tls->heads[c] = next;
+                --tls->counts[c];
+                return node;
+            }
+        }
+        return ::operator new(kSlabClassBytes[c]);
+    }
+    return ::operator new(bytes);
+}
+
+void slab_free(void* p, std::size_t bytes) noexcept {
+    if (bytes <= 4096) [[likely]] {
+        SlabTlsState* tls = g_slab_tls_ptr;
+        if (tls) [[likely]] {
+            const std::size_t c = slab_class_for(bytes);
+            if (tls->counts[c] < kSlabMaxCached[c]) [[likely]] {
+                std::memcpy(p, &tls->heads[c], sizeof(void*));
+                tls->heads[c] = p;
+                ++tls->counts[c];
+                return;
+            }
+        }
+    }
+    ::operator delete(p);
+}
+
+} // namespace detail
+
 const Array& Value::as_array() const {
     static const Array kEmpty{};
     return (kind_ == Kind::Array) ? storage_.a : kEmpty;
@@ -195,7 +287,8 @@ namespace {
     return n;
 }
 
-[[gnu::always_inline]] inline void assign_sso_inline(std::string& dst, const char* p, std::size_t n) {
+template <typename Str>
+[[gnu::always_inline]] inline void assign_sso_inline(Str& dst, const char* p, std::size_t n) {
     if (n <= 22) [[likely]] {
         if (n > 0) {
             dst.resize_and_overwrite(n, [p](char* out, std::size_t len) noexcept {
@@ -226,16 +319,17 @@ namespace {
 [[nodiscard]] [[gnu::always_inline]] inline std::uint64_t pack_short_key7(const char* p, std::size_t n) noexcept {
     std::uint64_t w = 0;
     if (n >= 4) {
-        std::uint32_t lo;
+        std::uint32_t lo, hi;
         std::memcpy(&lo, p, 4);
+        std::memcpy(&hi, p + n - 4, 4);
+        w = static_cast<std::uint64_t>(lo) | (static_cast<std::uint64_t>(hi) << ((n - 4) * 8));
+    } else if (n >= 2) {
+        std::uint16_t lo;
+        std::memcpy(&lo, p, 2);
         w = lo;
-        for (std::size_t i = 4; i < n; ++i) {
-            w |= static_cast<std::uint64_t>(static_cast<unsigned char>(p[i])) << (i * 8);
-        }
-    } else {
-        for (std::size_t i = 0; i < n; ++i) {
-            w |= static_cast<std::uint64_t>(static_cast<unsigned char>(p[i])) << (i * 8);
-        }
+        if (n == 3) w |= static_cast<std::uint64_t>(static_cast<unsigned char>(p[2])) << 16;
+    } else if (n == 1) {
+        w = static_cast<unsigned char>(p[0]);
     }
     return w | (static_cast<std::uint64_t>(n + 1) << 56);
 }
@@ -275,7 +369,8 @@ inline std::uint64_t hash_key_sv(std::string_view sv) noexcept {
     return h ^ (h >> 33);
 }
 
-void append_utf8_codepoint(std::string& out, std::uint32_t cp) {
+template <typename Str>
+void append_utf8_codepoint(Str& out, std::uint32_t cp) {
     if (cp <= 0x7Fu) {
         out.push_back(static_cast<char>(cp));
     } else if (cp <= 0x7FFu) {
@@ -299,9 +394,18 @@ struct JsonParseArena {
     std::string key_esc;
 };
 
-inline JsonParseArena& tls_parse_arena() {
+thread_local JsonParseArena* g_parse_arena_ptr = nullptr;
+
+[[gnu::noinline]] JsonParseArena* init_parse_arena() {
     thread_local JsonParseArena arena;
-    return arena;
+    g_parse_arena_ptr = &arena;
+    return &arena;
+}
+
+[[gnu::always_inline]] inline JsonParseArena& tls_parse_arena() {
+    JsonParseArena* p = g_parse_arena_ptr;
+    if (!p) [[unlikely]] p = init_parse_arena();
+    return *p;
 }
 
 class Parser {
@@ -387,7 +491,8 @@ private:
         return false;
     }
 
-    bool parse_string_into(std::string& out) {
+    template <typename Str>
+    bool parse_string_into(Str& out) {
         if (pos_ >= size_ || data_[pos_] != '"') return false;
         ++pos_;
         const std::size_t start = pos_;
@@ -681,7 +786,7 @@ private:
             ++pos_;
             return true;
         }
-        obj.reserve((depth > 1) ? 6uz : 4uz);
+        obj.reserve((depth > 1) ? 8uz : 4uz);
         std::uint64_t small_keys[16];
         const std::size_t hash_base = arena_.obj_hashes.size();
         const std::size_t dup_base = arena_.dup_ht_stage.size();
@@ -812,7 +917,7 @@ private:
             ++pos_;
             return true;
         }
-        arr.reserve(std::clamp<std::size_t>((size_ - pos_) / 96, 8uz, 64uz));
+        arr.reserve(std::bit_ceil(std::clamp<std::size_t>((size_ - pos_) / 96, 8uz, 64uz)));
         while (true) {
             arr.emplace_back();
             if (!parse_leaf_or_dispatch(arr.back(), depth + 1)) {
@@ -855,6 +960,7 @@ consteval std::array<std::uint8_t, 256> build_json_escape_lut() noexcept {
 }
 alignas(64) constexpr auto kJsonEscapeLut = build_json_escape_lut();
 
+#if !defined(__aarch64__) && !defined(__ARM_NEON)
 [[nodiscard]] [[gnu::always_inline]] inline bool swar_has_json_special8(std::uint64_t w) noexcept {
     const std::uint64_t lt20 = (w - 0x2020202020202020ULL) & ~w & 0x8080808080808080ULL;
     const std::uint64_t xq = w ^ 0x2222222222222222ULL;
@@ -872,6 +978,7 @@ alignas(64) constexpr auto kJsonEscapeLut = build_json_escape_lut();
     const std::uint32_t eq_b = (xb - 0x01010101U) & ~xb & 0x80808080U;
     return (lt20 | eq_q | eq_b) != 0U;
 }
+#endif
 
 // Direct-to-std::string raw-pointer JSON output buffer (zero 8 KiB stack probe, zero double copy).
 class JsonOut {
@@ -910,6 +1017,10 @@ public:
 
     [[gnu::always_inline]] inline void push(char c) {
         ensure_small();
+        *p_++ = c;
+    }
+
+    [[gnu::always_inline]] inline void push_unchecked(char c) noexcept {
         *p_++ = c;
     }
 
@@ -1034,6 +1145,19 @@ public:
 
     [[nodiscard]] [[gnu::always_inline]] static bool try_copy_short_plain(char* dst, const char* data, std::size_t n) noexcept {
         if (n >= 8) {
+#if defined(__aarch64__) || defined(__ARM_NEON)
+            const uint8x8_t v0 = vld1_u8(reinterpret_cast<const std::uint8_t*>(data));
+            const uint8x8_t v1 = vld1_u8(reinterpret_cast<const std::uint8_t*>(data + n - 8));
+            const uint8x8_t v_ctrl = vdup_n_u8(0x20u);
+            const uint8x8_t v_quot = vdup_n_u8('"');
+            const uint8x8_t v_bsl  = vdup_n_u8('\\');
+            const uint8x8_t h0 = vorr_u8(vorr_u8(vclt_u8(v0, v_ctrl), vceq_u8(v0, v_quot)), vceq_u8(v0, v_bsl));
+            const uint8x8_t h1 = vorr_u8(vorr_u8(vclt_u8(v1, v_ctrl), vceq_u8(v1, v_quot)), vceq_u8(v1, v_bsl));
+            if (vmaxv_u8(vorr_u8(h0, h1)) != 0u) [[unlikely]] return false;
+            vst1_u8(reinterpret_cast<std::uint8_t*>(dst), v0);
+            vst1_u8(reinterpret_cast<std::uint8_t*>(dst + n - 8), v1);
+            return true;
+#else
             std::uint64_t w0, w1;
             std::memcpy(&w0, data, 8);
             std::memcpy(&w1, data + n - 8, 8);
@@ -1041,12 +1165,21 @@ public:
             std::memcpy(dst, &w0, 8);
             std::memcpy(dst + n - 8, &w1, 8);
             return true;
+#endif
         }
         if (n >= 4) {
             std::uint32_t w0, w1;
             std::memcpy(&w0, data, 4);
             std::memcpy(&w1, data + n - 4, 4);
+#if defined(__aarch64__) || defined(__ARM_NEON)
+            const uint8x8_t v = vcreate_u8(static_cast<std::uint64_t>(w0) | (static_cast<std::uint64_t>(w1) << 32));
+            const uint8x8_t hit = vorr_u8(
+                vorr_u8(vclt_u8(v, vdup_n_u8(0x20u)), vceq_u8(v, vdup_n_u8('"'))),
+                vceq_u8(v, vdup_n_u8('\\')));
+            if (vmaxv_u8(hit) != 0u) [[unlikely]] return false;
+#else
             if (swar_has_json_special4(w0) || swar_has_json_special4(w1)) [[unlikely]] return false;
+#endif
             std::memcpy(dst, &w0, 4);
             std::memcpy(dst + n - 4, &w1, 4);
             return true;
@@ -1060,11 +1193,10 @@ public:
         return dirty == 0;
     }
 
-    [[gnu::always_inline]] inline void write_quoted_key(std::string_view raw) {
+    [[gnu::always_inline]] inline void write_quoted_key_ensured(std::string_view raw) {
         const char* data = raw.data();
         const std::size_t n = raw.size();
         if (n < 16) [[likely]] {
-            ensure_small();
             if (try_copy_short_plain(p_ + 1, data, n)) [[likely]] {
                 p_[0] = '"';
                 p_[n + 1] = '"';
@@ -1283,7 +1415,8 @@ void stringify_object(JsonOut& jo, const Object& v);
 [[gnu::noinline]] void stringify_array(JsonOut& jo, const Array& v) {
     jo.push('[');
     for (std::size_t i = 0; i < v.size(); ++i) {
-        if (i > 0) jo.push(',');
+        jo.ensure_small();
+        if (i > 0) jo.push_unchecked(',');
         stringify_leaf_or_dispatch(jo, v[i]);
     }
     jo.push(']');
@@ -1292,8 +1425,9 @@ void stringify_object(JsonOut& jo, const Object& v);
 [[gnu::noinline]] void stringify_object(JsonOut& jo, const Object& v) {
     jo.push('{');
     for (std::size_t i = 0; i < v.size(); ++i) {
-        if (i > 0) jo.push(',');
-        jo.write_quoted_key(v[i].first);
+        jo.ensure_small();
+        if (i > 0) jo.push_unchecked(',');
+        jo.write_quoted_key_ensured(v[i].first);
         stringify_leaf_or_dispatch(jo, v[i].second);
     }
     jo.push('}');
