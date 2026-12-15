@@ -67,7 +67,7 @@ struct PublishedArticleRecord {
     std::string body_html;
     std::string cover_url;
     std::vector<std::uint8_t> backdrop_pack;
-    std::optional<ArticleRightsSummary> rights;
+    std::shared_ptr<const ArticleRightsSummary> rights;
 
     [[nodiscard]] std::string_view title() const noexcept {
         return revision_text ? std::string_view(revision_text->title) : std::string_view{};

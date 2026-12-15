@@ -197,15 +197,58 @@ private:
     std::shared_ptr<const std::vector<T>> ptr_;
 };
 
+// Zero-copy shared table of immutable PrecompressedBlobs (O(1) refcount sharing both across snapshots
+// and across repeated trailing slices in HotArticlesProjection while preserving operator[](sz).raw/.gzip).
+class SharedBlobTable {
+public:
+    using Elem = std::shared_ptr<const PrecompressedBlob>;
+    SharedBlobTable() noexcept = default;
+    explicit SharedBlobTable(std::shared_ptr<const std::vector<Elem>> ptr) noexcept : ptr_(std::move(ptr)) {}
+
+    [[nodiscard]] const PrecompressedBlob& operator[](std::size_t idx) const noexcept { return *(*ptr_)[idx]; }
+    [[nodiscard]] const Elem& at_shared(std::size_t idx) const noexcept { return (*ptr_)[idx]; }
+    [[nodiscard]] std::size_t size() const noexcept { return ptr_ ? ptr_->size() : 0; }
+    [[nodiscard]] bool empty() const noexcept { return !ptr_ || ptr_->empty(); }
+
+private:
+    std::shared_ptr<const std::vector<Elem>> ptr_;
+};
+
 // Pre-encoded Hot Articles Projection for all sizes 1..PublicArticleHotMaxSize (V2 PublicHotArticles parity)
 struct HotArticlesProjection {
     std::int64_t generation = 1;
     std::string generation_header = "1";
     std::weak_ptr<const struct PublicSnapshot> bound_snapshot;
     // Index [size] for size in 1..max_size (index 0 unused)
-    SharedImmutableVec<PrecompressedBlob> frames_by_size;
+    SharedBlobTable frames_by_size;
     SharedImmutableVec<std::string> etags_by_size;
     std::vector<std::pair<std::int32_t, std::int32_t>> ranked_views;
+};
+
+struct SnapshotXorDigest {
+    std::int64_t count = 0;
+    std::uint64_t h0 = 0;
+    std::uint64_t h1 = 0;
+    bool valid = false;
+
+    [[nodiscard]] bool matches(const SnapshotXorDigest& o) const noexcept {
+        return valid && o.valid && count == o.count && h0 == o.h0 && h1 == o.h1;
+    }
+    void xor_in(std::int64_t c, std::uint64_t x0, std::uint64_t x1) noexcept {
+        count += c;
+        h0 ^= x0;
+        h1 ^= x1;
+    }
+};
+
+struct TableMvccFingerprints {
+    SnapshotXorDigest rev_tag;
+    SnapshotXorDigest rev_rights;
+    SnapshotXorDigest pub_rights;
+    SnapshotXorDigest rev_category;
+    SnapshotXorDigest pub_media;
+    SnapshotXorDigest pub_cover;
+    SnapshotXorDigest pub_backdrop;
 };
 
 // Sharded Tiered Cold Article LRU + SingleFlight Cache (64-shard wait-free reactor probe + bounded work-pool build)
@@ -432,6 +475,9 @@ struct PublicSnapshot {
 
     // Raw publication watermark, independent of the public generation formula.
     std::int64_t max_publication_id = 0;
+    // 128-bit MVCC (ctid, xmin) raw-table fingerprints for 100%-sound zero-join warm delta reuse.
+    TableMvccFingerprints mvcc_fp;
+    std::vector<std::uint8_t> article_has_category;
     // Logical article-body columns received from PostgreSQL for this build.
     std::size_t body_rows_read = 0;
     std::size_t body_bytes_read = 0;

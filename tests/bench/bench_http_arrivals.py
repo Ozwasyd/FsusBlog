@@ -130,8 +130,10 @@ def run(origin: str, workload: list[Request], *, rps: float, seconds: float,
                 request = workload[i % len(workload)]
                 due = started + i / rps
                 delay = due - time.perf_counter()
-                if delay > 0:
-                    time.sleep(delay)
+                if delay > 0.011:
+                    time.sleep(delay - 0.010)
+                while time.perf_counter() < due:
+                    pass
                 if not capacity.acquire(blocking=False):
                     dropped.append(Result(request.kind, "dropped", None, None, None, None, 0))
                     continue
