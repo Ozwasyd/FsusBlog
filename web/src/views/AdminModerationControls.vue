@@ -10,7 +10,7 @@ import { ApiError } from '../../contracts/aeds'
 import { type AdminCommentCursor } from '../../contracts/admin-identity'
 import { validModerationReason } from '../../contracts/admin-moderation'
 import { validModerationCoordinates } from '../../contracts/comment-moderation-timeline'
-import { WireLimits } from '../../contracts/wire.generated'
+import { WireLimits } from '../../contracts/wire-constants.generated'
 import {
   AdminModerationController,
   moderationCoordinate as coordinate,

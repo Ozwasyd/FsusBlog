@@ -1,15 +1,8 @@
 import { ApiError, ProtocolError } from './aeds.ts';
 import { decodePod } from './binary.ts';
 import { post, request } from './internal/http.ts';
-import {
-  decodeAdminOperationsStatus,
-  decodeAdminSessionSnapshot,
-  FrameType,
-  WireHeaders,
-  WireLimits,
-  WireRoutes,
-  type AdminOperationsStatus as WireAdminOperationsStatus,
-} from './wire.generated.ts';
+import { decodeAdminOperationsStatus, decodeAdminSessionSnapshot, type AdminOperationsStatus as WireAdminOperationsStatus } from './wire-records-admin.generated.ts';
+import { FrameType, WireHeaders, WireLimits, WireRoutes } from './wire-constants.generated.ts';
 
 export type AdminSession = Readonly<{
   handle: string;

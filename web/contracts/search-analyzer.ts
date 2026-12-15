@@ -1,7 +1,7 @@
 import lexicon from '../../contracts/search-lexicon.json' with { type: 'json' };
 import scTcMap from '../../contracts/search-sc-tc-map.json' with { type: 'json' };
 import { fnv1a64Wasm, murmur32Wasm } from './wasm-accel.ts';
-import { WireLimits as Limit } from './wire.generated.ts';
+import { WireLimits as Limit } from './wire-constants.generated.ts';
 
 export type SearchTokenKind = 'exact' | 'cjkBigram' | 'cjkChar' | 'prefix' | 'subword' | 'scriptAlias';
 export type SearchAnalysisMode = 'index' | 'query';

@@ -19,7 +19,7 @@ import { useMediaQuery } from '../delayedBusy'
 import { loadPublicHotArticles } from '../publicHotArticles'
 import { readPublicSearchMode, runBoundedServerSearch } from '../serverSearch'
 import { siteTitle } from '../siteBrand'
-import { WireLimits } from '../../contracts/wire.generated.ts'
+import { WireLimits } from '../../contracts/wire-constants.generated.ts'
 
 const ArchiveTimeline = defineAsyncComponent(() => import('../components/ArchiveTimeline.vue'))
 

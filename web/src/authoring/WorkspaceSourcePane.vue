@@ -10,7 +10,7 @@ import {
 import { FsusAlert, FsusButton } from '@ozwasyd/fsusui'
 import type { Draft } from '../../contracts/client'
 import type { BodyEdit } from '../../contracts/article-body-insertion'
-import { WireLimits } from '../../contracts/wire.generated'
+import { WireLimits } from '../../contracts/wire-constants.generated'
 import ArticleOutlineRail from './ArticleOutlineRail.vue'
 import type { EditorSourceSeek } from './canvasEditorHandoff'
 import { hasUniformCrlf, normalizeCrlf, restoreCrlf, textareaSourceRange, verifySourceMatch } from './sourceCoordinates'

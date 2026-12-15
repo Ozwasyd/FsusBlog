@@ -1,5 +1,5 @@
 import { decodeUtf8, ProtocolError } from './binary.ts'
-import { WireLayouts as layout, WireLimits } from './wire.generated.ts'
+import { WireLayouts as layout, WireLimits } from './wire-constants.generated.ts'
 
 export type PopularArticle = { id: number; views: number; title: string }
 

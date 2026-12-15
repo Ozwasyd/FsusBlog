@@ -2,7 +2,7 @@ import { encodeFrame, ProtocolError } from './aeds.ts'
 import { assertAdminPermissionSession, type AdminSession } from './admin-identity.ts'
 import { PodReader, PodWriter } from './binary.ts'
 import { request } from './client.ts'
-import { FrameType, WireRoutes } from './wire.generated.ts'
+import { FrameType, WireRoutes } from './wire-constants.generated.ts'
 
 export type TrafficWindow = '24h' | '7d' | '30d' | '90d'
 export type TrafficChannelCode = 0 | 1 | 2 | 3

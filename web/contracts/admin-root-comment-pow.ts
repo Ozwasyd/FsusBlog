@@ -2,8 +2,8 @@ import { encodeFrame, ProtocolError } from './aeds.ts';
 import { assertAdminPermissionSession, type AdminSession } from './admin-identity.ts';
 import { adminProofHeaders, proveAdminStepUp } from './admin-step-up.ts';
 import { post, request } from './internal/http.ts';
-import { decodeAdminRootCommentPowPolicy, encodeAdminRootCommentPowCommand, FrameType, WireLimits, WireRoutes,
-  type AdminRootCommentPowCommand, type AdminRootCommentPowPolicy } from './wire.generated.ts';
+import { decodeAdminRootCommentPowPolicy, encodeAdminRootCommentPowCommand, type AdminRootCommentPowCommand, type AdminRootCommentPowPolicy } from './wire-records-admin.generated.ts';
+import { FrameType, WireLimits, WireRoutes } from './wire-constants.generated.ts';
 
 export const validRootCommentPowSeconds = (seconds: number) => Number.isInteger(seconds) &&
   seconds >= WireLimits.RootCommentPowMinSeconds && seconds <= WireLimits.PowChallengeSeconds;

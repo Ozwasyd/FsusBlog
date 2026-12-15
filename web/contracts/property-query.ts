@@ -2,10 +2,8 @@ import { encodeFrame, ProtocolError } from './aeds.ts'
 import { PodReader, PodWriter } from './binary.ts'
 import { sessionGet, post, siteSessionHeader } from './internal/http.ts'
 import { propertyKinds, readPropertyOperand, writeValue, type PropertyKind, type PropertyOption, type PropertyValue } from './property-values.ts'
-import {
-  decodePropertyCommandReceipt, encodePropertyFilterabilityCommand, FrameType, WireLimits, WireRoutes,
-  type PropertyFilterabilityCommand,
-} from './wire.generated.ts'
+import { decodePropertyCommandReceipt, encodePropertyFilterabilityCommand, type PropertyFilterabilityCommand } from './wire-records-authoring.generated.ts'
+import { FrameType, WireLimits, WireRoutes } from './wire-constants.generated.ts'
 
 export type FilterField = Readonly<{
   id: string; revision: bigint; machineKey: string; label: string; kind: PropertyKind

@@ -2,7 +2,8 @@ import { encodeFrame, ProtocolError } from './aeds.ts';
 import { PodReader, PodWriter } from './binary.ts';
 import { validSiteSessionId, type Draft } from './client.ts';
 import { sessionGet, post } from './internal/http.ts';
-import { decodeDraft, FrameType, WireHeaders, WireRoutes } from './wire.generated.ts';
+import { decodeDraft } from './wire-records-authoring.generated.ts';
+import { FrameType, WireHeaders, WireRoutes } from './wire-constants.generated.ts';
 
 export interface ArticleAttachment { readonly id: string; readonly ticket: string }
 export type AttachmentEdit = Readonly<{ assetId: string; attach: boolean } | { cover: string | null }>;

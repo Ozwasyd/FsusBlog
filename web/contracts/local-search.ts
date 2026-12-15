@@ -2,7 +2,7 @@ import { ApiError, decodeApiError, decodeFrame, ProtocolError } from './aeds.ts'
 import { ByteView, dataView, decodeUtf8, toHex } from './binary.ts';
 import { collectBounded } from './bounded-stream.ts';
 import type { ArticleCard } from './public-articles.ts';
-import { FrameType, WireHeaders, WireLayouts as L, WireLimits as Limit, WireRoutes } from './wire.generated.ts';
+import { FrameType, WireHeaders, WireLayouts as L, WireLimits as Limit, WireRoutes } from './wire-constants.generated.ts';
 import lexicon from '../../contracts/search-lexicon.json' with { type: 'json' };
 import { analyzeQuery, hashTerm32, isStrictExactIdentifier } from './search-analyzer.ts';
 import { fspkScorePageWasm, prepareFspkPrefixesWasm, withFspkScorePageWasm } from './wasm-accel.ts';
@@ -548,6 +548,50 @@ function hasPhrase(positions: PositionStream[], expected: bigint): boolean {
   return false;
 }
 
+function validateUtf8Slice(
+  bytes: ByteView,
+  start: number,
+  offset: number,
+  length: number,
+  end: number,
+  limit: number,
+  requireNonEmptyNoNul = false,
+  nonEmptyField = 'document title',
+): void {
+  requireWire(length <= limit && start + offset + length <= end, 'string slice');
+  if (requireNonEmptyNoNul) requireWire(length > 0, nonEmptyField);
+  const data = bytes.data;
+  const s = start + offset;
+  const e = s + length;
+  for (let i = s; i < e; i++) {
+    const ch = data[i];
+    if (ch >= 0x80) {
+      const decoded = decodeUtf8(data.subarray(s, e));
+      if (requireNonEmptyNoNul) requireWire(decoded.length > 0 && !decoded.includes('\0'), nonEmptyField);
+      return;
+    }
+    if (requireNonEmptyNoNul && ch === 0) failWire(nonEmptyField);
+  }
+}
+
+let vintNextOffset = 0;
+
+function readVintMulti(data: Uint8Array, offset: number, end: number, b0: number): number {
+  let result = b0 & 127;
+  for (let i = 1; i < 5; i++) {
+    if (offset >= end) failWire('posting length');
+    const next = data[offset++];
+    if (i === 4 && next >= 16) failWire('varint range');
+    result += i < 4 ? ((next & 127) << (i * 7)) : (next & 127) * 268435456;
+    if (next < 128) {
+      if (next === 0) failWire('varint encoding');
+      vintNextOffset = offset;
+      return result;
+    }
+  }
+  throw new ProtocolError('Invalid local search varint');
+}
+
 function validateDictionary(bytes: ByteView, start: number, count: number, strings: number, end: number): void {
   let previous = 0;
   for (let i = 0; i < count; i++) {
@@ -556,7 +600,7 @@ function validateDictionary(bytes: ByteView, start: number, count: number, strin
     requireWire(id > previous && id <= 0x7fffffff, 'dictionary identity');
     previous = id;
     bytes.zero(at + 10, L.SearchDictionaryRecordSize - 10);
-    text(bytes, strings, bytes.u32(at + 4), bytes.u16(at + 8), end, Limit.TaxonomyNameBytes);
+    validateUtf8Slice(bytes, strings, bytes.u32(at + 4), bytes.u16(at + 8), end, Limit.TaxonomyNameBytes);
   }
 }
 
@@ -656,9 +700,8 @@ export function validateCorpusPage(
       docLengths[i] = length;
       b.zero(at + 38, 2);
       b.zero(at + 46, 6);
-      const title = text(b, stringAt, b.u32(at + 32), b.u16(at + 36), postingAt, Limit.TitleBytes);
-      requireWire(title.length > 0 && !title.includes('\0'), 'document title');
-      text(b, stringAt, b.u32(at + 40), b.u16(at + 44), postingAt, 2048);
+      validateUtf8Slice(b, stringAt, b.u32(at + 32), b.u16(at + 36), postingAt, Limit.TitleBytes, true, 'document title');
+      validateUtf8Slice(b, stringAt, b.u32(at + 40), b.u16(at + 44), postingAt, 2048);
       const stamp = i + 1;
       for (let j = 0; j < references; j++) {
         const tagIndex = b.u16(tagRefAt + consumedReferences++ * 2);
@@ -683,6 +726,8 @@ export function validateCorpusPage(
       for (let i = 0; i < docCount; i++) rows[docIds[i] - firstId] = i + 1;
     }
     const view = b.view;
+    const data = b.data;
+    const tfLen = tf.length;
     let priorHash = -1;
     let consumed = postingAt;
     for (let i = 0; i < termCount; i++) {
@@ -696,34 +741,40 @@ export function validateCorpusPage(
         length > 0 && offset + length <= end && positionFlag <= 1 && view.getUint32(at + 20, true) === 0, 'term metadata');
       const termEnd = offset + length;
       const hasPosFlag = positionFlag === 1;
-      const read = new PostingReader(b, offset, termEnd);
-      const count = read.vint();
+      let off = offset;
+      if (off >= termEnd) failWire('posting length');
+      let count = data[off++];
+      if (count >= 128) { count = readVintMulti(data, off, termEnd, count); off = vintNextOffset; }
       requireWire(count > 0 && count <= docCount, 'posting document count');
       let id = 0;
       let rowHint = 0;
       let hasPositions = false;
       for (let d = 0; d < count; d++) {
-        const delta = read.vint();
+        if (off >= termEnd) failWire('posting length');
+        let delta = data[off++];
+        if (delta >= 128) { delta = readVintMulti(data, off, termEnd, delta); off = vintNextOffset; }
         id += delta;
         const row = rows ? (rows[id - firstId] ?? 0) - 1 : findSortedU32(docIds, id, rowHint);
-        requireWire(delta > 0 && row >= 0 && read.offset + 3 < termEnd, 'posting document ID');
+        requireWire(delta > 0 && row >= 0 && off + 3 < termEnd, 'posting document ID');
         rowHint = row + 1;
         const docLen = docLengths[row];
         // The preceding length check covers three frequency buckets and the
         // first position-count byte. Only a literal zero can skip the varint.
-        const flags = view.getUint32(read.offset, true);
-        const title = tf[flags & 255];
-        const meta = tf[(flags >>> 8) & 255];
-        const body = tf[(flags >>> 16) & 255];
-        requireWire(title !== undefined && meta !== undefined && body !== undefined && title + meta + body > 0, 'term frequency');
-        read.offset += 3;
-        if ((flags >>> 24) === 0) {
-          read.offset++;
+        const tIdx = data[off];
+        const mIdx = data[off + 1];
+        const bIdx = data[off + 2];
+        const pLead = data[off + 3];
+        requireWire(tIdx < tfLen && mIdx < tfLen && bIdx < tfLen && (tIdx | mIdx | bIdx) !== 0, 'term frequency');
+        off += 3;
+        if (pLead === 0) {
+          off++;
           continue;
         }
-        const positions = read.vint();
+        off++;
+        const positions = pLead < 128 ? pLead : (vintNextOffset = 0, readVintMulti(data, off, termEnd, pLead));
+        if (pLead >= 128) off = vintNextOffset;
         requireWire((hasPosFlag || positions === 0) && positions <= docLen * maxWord &&
-          positions * 3 <= termEnd - read.offset, 'posting position count');
+          positions * 3 <= termEnd - off, 'posting position count');
         if (positions > 0) hasPositions = true;
         let position = 0;
         let previousField = 0;
@@ -731,9 +782,30 @@ export function validateCorpusPage(
         let titlePositions = 0;
         let bodyPositions = 0;
         for (let j = 0; j < positions; j++) {
-          const pDelta = read.vint();
-          const width = read.vint();
-          const field = read.vint();
+          if (off + 2 >= termEnd) return failWire('posting length');
+          let pDelta: number;
+          let width: number;
+          let field: number;
+          const x0 = data[off];
+          const x1 = data[off + 1];
+          const x2 = data[off + 2];
+          if ((x0 | x1 | x2) < 128) {
+            pDelta = x0;
+            width = x1;
+            field = x2;
+            off += 3;
+          } else {
+            pDelta = x0 < 128 ? (off++, x0) : (readVintMulti(data, off + 1, termEnd, x0));
+            if (x0 >= 128) off = vintNextOffset;
+            if (off >= termEnd) return failWire('posting length');
+            const y1 = data[off++];
+            width = y1 < 128 ? y1 : (readVintMulti(data, off, termEnd, y1));
+            if (y1 >= 128) off = vintNextOffset;
+            if (off >= termEnd) return failWire('posting length');
+            const y2 = data[off++];
+            field = y2 < 128 ? y2 : (readVintMulti(data, off, termEnd, y2));
+            if (y2 >= 128) off = vintNextOffset;
+          }
           position += pDelta;
           requireWire(width > 0 && width <= maxWord && position + width <= docLen &&
             (field === titleField || field === bodyField) &&
@@ -743,9 +815,9 @@ export function validateCorpusPage(
           if (field === titleField) titlePositions++;
           else bodyPositions++;
         }
-        requireWire((titlePositions === 0 || title > 0) && (bodyPositions === 0 || body > 0), 'posting position fields');
+        requireWire((titlePositions === 0 || tIdx > 0) && (bodyPositions === 0 || bIdx > 0), 'posting position fields');
       }
-      requireWire(read.offset === termEnd && hasPosFlag === hasPositions, 'posting end or position flag');
+      requireWire(off === termEnd && hasPosFlag === hasPositions, 'posting end or position flag');
       priorHash = hash;
       consumed += length;
     }

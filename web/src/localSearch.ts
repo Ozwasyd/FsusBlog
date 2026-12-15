@@ -3,7 +3,7 @@ import type { PublicSearchResultItem } from '../contracts/client.ts'
 import {
   decodeLocalSearchResult, verifySearchGeneration, type PublicSearchSort,
 } from '../contracts/local-search-wire.ts'
-import { WireLimits } from '../contracts/wire.generated.ts'
+import { WireLimits } from '../contracts/wire-constants.generated.ts'
 import { discardCompactSearchCorpus } from './compactSearchStorage.ts'
 import type { SearchCommand, SearchReply, SearchWorkerMessage, WorkerSearchMode } from './search.worker.ts'
 import { publicSearchTimeoutMs, readPublicSearchMode, runServerSearch, type PublicSearchDisplayResult } from './serverSearch.ts'

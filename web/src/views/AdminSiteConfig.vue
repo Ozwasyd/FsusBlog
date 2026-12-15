@@ -10,7 +10,7 @@ import {
   readAdminSiteConfig, saveAdminSiteConfig, validCopyrightStartYear, validSiteColor, validSiteEmail, validSiteText, validSiteUrl,
   type AdminSiteConfigCommand, type AdminSiteConfigState, type SiteConfigFieldError,
 } from '../../contracts/admin-site-config'
-import { WireLimits } from '../../contracts/wire.generated'
+import { WireLimits } from '../../contracts/wire-constants.generated'
 import { applySiteBrand, bumpSiteConfigEpoch, safeBrandAssetUrl } from '../siteBrand'
 import { t, type MessageKey } from '../siteLocale'
 import { useDelayedBusy } from '../delayedBusy'

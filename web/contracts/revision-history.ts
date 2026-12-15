@@ -3,10 +3,8 @@ import { decodePod } from './binary.ts';
 import { sessionGet, post, request } from './internal/http.ts';
 import type { ArticleTaxonomy } from './author-articles.ts';
 import { decodeArticleCover } from './article-media.ts';
-import {
-  decodeDraft, decodeRevisionComparison, encodeDraftRollback, FrameType, WireHeaders, WireLimits, WireRoutes,
-  type Draft, type DraftRollback, type RevisionComparison,
-} from './wire.generated.ts';
+import { decodeDraft, decodeRevisionComparison, encodeDraftRollback, type Draft, type DraftRollback, type RevisionComparison } from './wire-records-authoring.generated.ts';
+import { FrameType, WireHeaders, WireLimits, WireRoutes } from './wire-constants.generated.ts';
 
 export type RevisionHistoryItem = Readonly<{
   revision: bigint;

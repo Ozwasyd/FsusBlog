@@ -2,11 +2,8 @@ import { encodeFrame, ProtocolError } from './aeds.ts';
 import { readAdminAvailability } from './admin-identity.ts';
 import { optionalAdminProofHeaders, proveAdminStepUp } from './admin-step-up.ts';
 import { post, request } from './internal/http.ts';
-import { decodeAdminArticleTrashRestoreReceipt, encodeAdminArticleTrashRestoreIntent, decodeAdminArticleTrashPublicationPreview,
-  decodeAdminArticleTrashPublicationReceipt, encodeAdminArticleTrashPublicationIntent,
-  decodeAdminArticleTrashPurgePreview, decodeAdminArticleTrashPurgeReceipt, encodeAdminArticleTrashPurgeIntent,
-  ArticleTrashPurgeDisposition, FrameType, WireHeaders, WireRoutes,
-  type AdminArticleTrashRestoreIntent, type AdminArticleTrashPublicationIntent, type AdminArticleTrashPurgeIntent } from './wire.generated.ts';
+import { decodeAdminArticleTrashRestoreReceipt, encodeAdminArticleTrashRestoreIntent, decodeAdminArticleTrashPublicationPreview, decodeAdminArticleTrashPublicationReceipt, encodeAdminArticleTrashPublicationIntent, decodeAdminArticleTrashPurgePreview, decodeAdminArticleTrashPurgeReceipt, encodeAdminArticleTrashPurgeIntent, type AdminArticleTrashRestoreIntent, type AdminArticleTrashPublicationIntent, type AdminArticleTrashPurgeIntent } from './wire-records-admin.generated.ts';
+import { ArticleTrashPurgeDisposition, FrameType, WireHeaders, WireRoutes } from './wire-constants.generated.ts';
 
 export { ArticleTrashPurgeDisposition };
 

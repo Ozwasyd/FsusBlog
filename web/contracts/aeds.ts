@@ -1,6 +1,6 @@
 import { crc16, prepareAedsCrc, CrcWarmupBytes } from './aeds-crc.ts';
 import { decodeFixedText, PodWriter, ProtocolError } from './binary.ts';
-import { FrameType, WireHeader, WireLayouts, WireLimits } from './wire.generated.ts';
+import { FrameType, WireHeader, WireLayouts, WireLimits } from './wire-constants.generated.ts';
 
 export { ProtocolError } from './binary.ts';
 

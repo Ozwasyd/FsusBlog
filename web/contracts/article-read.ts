@@ -1,6 +1,6 @@
 import { encodeFrame, ProtocolError } from './aeds.ts';
 import { request } from './client.ts';
-import { FrameType, WireLayouts, WireRoutes } from './wire.generated.ts';
+import { FrameType, WireLayouts, WireRoutes } from './wire-constants.generated.ts';
 
 const dwellSize = 4;
 const ticketSize = WireLayouts.ArticleReadTicketSize;

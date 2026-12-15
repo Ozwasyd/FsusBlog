@@ -1,7 +1,7 @@
 import { ProtocolError } from '../contracts/aeds.ts'
 import { decodeArticleHot, type PopularArticle } from '../contracts/article-hot.ts'
 import { request } from '../contracts/client.ts'
-import { FrameType, WireHeaders, WireRoutes } from '../contracts/wire.generated.ts'
+import { FrameType, WireHeaders, WireRoutes } from '../contracts/wire-constants.generated.ts'
 
 const size = 10
 const path = WireRoutes.PublicArticleHot.replace('{size}', String(size))

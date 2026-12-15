@@ -1,6 +1,6 @@
 import { encodeFrame } from './aeds.ts';
 import { PodReader, PodWriter, ProtocolError } from './binary.ts';
-import { FrameType, WireLimits } from './wire.generated.ts';
+import { FrameType, WireLimits } from './wire-constants.generated.ts';
 
 export type ArticleSummaryCommand = Readonly<{
   id: number;

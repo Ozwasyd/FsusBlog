@@ -1,5 +1,5 @@
 import type { CompactSearchStorage, PersistedCompactCorpus } from '../contracts/local-search-wire.ts'
-import { WireLimits } from '../contracts/wire.generated.ts'
+import { WireLimits } from '../contracts/wire-constants.generated.ts'
 import * as corpusDb from './searchStorageDatabase.ts'
 
 type CompactState = Readonly<{

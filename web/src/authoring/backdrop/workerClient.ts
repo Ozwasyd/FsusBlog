@@ -1,5 +1,6 @@
 import type { BackdropWorkerRequest, BackdropWorkerResponse } from './backdrop.worker.ts'
 import { cloneBackdropSource, type BackdropCompileResult, type BackdropSource } from './types.ts'
+import { getCompiledBackdropWasmModule } from './wasmKernel.ts'
 
 export const BACKDROP_WORKER_TIMEOUT_MS = 40
 
@@ -31,6 +32,14 @@ export class BackdropCompilerClient {
   private ensureWorker(): Worker {
     if (this.worker) return this.worker
     const worker = new Worker(new URL('./backdrop.worker.ts', import.meta.url), { type: 'module' })
+    const modPromise = getCompiledBackdropWasmModule()
+    if (modPromise) {
+      void modPromise.then(wasmModule => {
+        if (this.worker === worker && !this.disposed) {
+          worker.postMessage({ kind: 'init', wasmModule } satisfies BackdropWorkerRequest)
+        }
+      }).catch(() => {})
+    }
     worker.onmessage = (event: MessageEvent<BackdropWorkerResponse>) => {
       const { id, result } = event.data
       if (!this.active || this.active.id !== id) return

@@ -13,8 +13,7 @@ import { ArticleTrashPurgeDisposition, executeTrashPublication, executeTrashPurg
   readTrashPublication, readTrashPublicationAvailability, readTrashPurgeAvailability, readTrashPurgePreview,
   readTrashRestoreAvailability, requestTrashPublicationProof, requestTrashPurgeProof, requestTrashRestoreProof } from '../../contracts/admin-article-trash'
 import { listAdminArticles, type AuthorArticlePage, type AuthorArticleQuery, type AuthorArticleRow } from '../../contracts/author-articles'
-import type { AdminArticleTrashPublicationIntent, AdminArticleTrashPublicationPreview, AdminArticleTrashPurgeIntent,
-  AdminArticleTrashPurgePreview, AdminArticleTrashRestoreIntent } from '../../contracts/wire.generated'
+import type { AdminArticleTrashPublicationIntent, AdminArticleTrashPublicationPreview, AdminArticleTrashPurgeIntent, AdminArticleTrashPurgePreview, AdminArticleTrashRestoreIntent } from '../../contracts/wire-records-admin.generated'
 import { useDelayedBusy } from '../delayedBusy'
 
 const props = withDefaults(defineProps<{

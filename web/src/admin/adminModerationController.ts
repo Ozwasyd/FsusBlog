@@ -13,7 +13,7 @@ import {
   readCommentRevisions, readModerationTimeline, validModerationCoordinates,
   type CommentRevisionPage, type ModerationTimeline,
 } from '../../contracts/comment-moderation-timeline.ts'
-import { WireLimits } from '../../contracts/wire.generated.ts'
+import { WireLimits } from '../../contracts/wire-constants.generated.ts'
 import type { MessageKey } from '../siteLocale.ts'
 import {
   AdminOperationChannel, AdminSessionScope,

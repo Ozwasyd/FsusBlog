@@ -4,7 +4,7 @@ import { validSiteSessionId } from './client.ts';
 import { post, request } from './internal/http.ts';
 import { requestPasskeyAssertion, withDevicePqHeaders } from './passkey.ts';
 import { readSitePasskeyRow, type SitePasskey } from './site-passkeys.ts';
-import { FrameType, WireHeaders, WireLimits, WireRoutes } from './wire.generated.ts';
+import { FrameType, WireHeaders, WireLimits, WireRoutes } from './wire-constants.generated.ts';
 
 export type SitePasskeyManagedRow = SitePasskey & Readonly<{
   reference: string;

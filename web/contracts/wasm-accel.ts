@@ -186,9 +186,16 @@ function getRuntime(): WasmRuntime | null {
     return null;
   }
   // If async instantiation is already in flight (e.g., kicked off on Chromium main thread
-  // at app boot or after a main-thread RangeError), fall back to JS cleanly until ready.
+  // at app boot), fall back to JS cleanly until ready.
   if (initPromise !== null || syncAttempted) return null;
   syncAttempted = true;
+  // Chromium / V8 forbids synchronous WebAssembly.Module compilation of >4 KiB binaries
+  // on browser Window main threads (throwing RangeError). Skip the doomed decode+compile
+  // attempt on Window threads and kick off async compilation directly once.
+  if (typeof window !== 'undefined' && typeof document !== 'undefined') {
+    void initWasmAccel();
+    return null;
+  }
   try {
     const bytes = decodeBase64Bytes(WASM_ACCEL_BASE64);
     const mod = new WebAssembly.Module(bytes);
@@ -196,8 +203,6 @@ function getRuntime(): WasmRuntime | null {
     cachedRuntime = buildRuntime(inst);
     return cachedRuntime;
   } catch (err) {
-    // Chromium / V8 throws RangeError when synchronously compiling >4 KiB Wasm on the UI thread.
-    // Never permanently poison cachedRuntime — launch async compilation and return null until ready!
     if (err instanceof RangeError) {
       void initWasmAccel();
       return null;

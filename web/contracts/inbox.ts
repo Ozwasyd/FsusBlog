@@ -1,6 +1,6 @@
 import { ByteView, decodeUtf8, ProtocolError } from './binary.ts';
 import { validReplayCursor } from './inbox-replay.ts';
-import { WireHeaders } from './wire.generated.ts';
+import { WireHeaders } from './wire-constants.generated.ts';
 
 const subjectBytes = 640;
 const bodyBytes = 16_000;

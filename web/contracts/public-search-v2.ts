@@ -1,14 +1,16 @@
 import { ProtocolError } from './aeds.ts';
 import type { ArticleCard } from './public-articles.ts';
 import {
-  decodePublicSearchResult,
   PublicSearchMatchTier,
   PublicSearchSnippetField,
   PublicSearchTotalRelation,
+} from './wire-constants.generated.ts';
+import {
+  decodePublicSearchResult,
   type PublicSearchHighlight,
   type PublicSearchHit,
   type PublicSearchResult,
-} from './wire.generated.ts';
+} from './wire-records-public.generated.ts';
 
 export type PublicSearchTotalRelationKind = 'exact' | 'lowerBound';
 export type PublicSearchMatchTierKind = 'primary' | 'relaxed';

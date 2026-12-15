@@ -2,7 +2,8 @@ import { ProtocolError } from './aeds.ts';
 import { decodeArticleSummary, encodeArticleSummaryCommand, type ArticleSummary, type ArticleSummaryCommand } from './article-summary.ts';
 import { type Draft } from './client.ts';
 import { sessionGet, post, siteSessionHeader } from './internal/http.ts';
-import { decodeDraft, FrameType, WireHeaders, WireRoutes } from './wire.generated.ts';
+import { decodeDraft } from './wire-records-authoring.generated.ts';
+import { FrameType, WireHeaders, WireRoutes } from './wire-constants.generated.ts';
 
 export type DraftSummaryEdit = Readonly<{ articleId: number; revision: bigint; credential: string; text: string }>;
 

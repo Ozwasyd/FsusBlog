@@ -1,6 +1,6 @@
 import { encodePod } from './aeds.ts';
 import { decodePod, ProtocolError, ZERO_UUID } from './binary.ts';
-import { FrameType, WireHeader, WireLimits } from './wire.generated.ts';
+import { FrameType, WireHeader, WireLimits } from './wire-constants.generated.ts';
 
 export type PropertyTextHitRequest = Readonly<{
   articleId: number;

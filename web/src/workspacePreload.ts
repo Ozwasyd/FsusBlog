@@ -1,11 +1,7 @@
 import type { RouteLocationNormalized, RouteLocationRaw } from 'vue-router'
-import { readAdminAuthority, type AdminAuthority } from '../contracts/admin-identity'
+import type { AdminAuthority } from '../contracts/admin-identity'
 import type { CanvasGraphHeader } from '../contracts/canvas-graph'
-import { passkeyAvailable } from '../contracts/passkey-availability'
 import type { listMedia } from '../contracts/private-media'
-import { readerRegistrationAvailable } from '../contracts/reader-registration'
-import { siteRecoveryAvailable } from '../contracts/recovery-key'
-import { siteRefreshAvailable } from '../contracts/site-refresh'
 import { currentAuthorSession, currentSession, refreshSession } from './session'
 
 export type InitialLoginState = Readonly<{
@@ -43,6 +39,9 @@ export async function preloadWorkspaceRoute(
   clearWorkspacePreload()
   try {
     if (to.name === 'login') {
+      const [{ passkeyAvailable }] = await Promise.all([
+        import('../contracts/passkey-availability'),
+      ])
       const [, hasPasskeys] = await Promise.all([
         currentSession.value ? Promise.resolve() : refreshSession(signal).catch(() => {}),
         passkeyAvailable(signal).catch(() => false),
@@ -50,6 +49,15 @@ export async function preloadWorkspaceRoute(
       if (signal.aborted) return {}
       let canRegister = false, hasPersistentPasskeys = false, recoveryAvailable = false
       if (hasPasskeys) {
+        const [
+          { readerRegistrationAvailable },
+          { siteRefreshAvailable },
+          { siteRecoveryAvailable },
+        ] = await Promise.all([
+          import('../contracts/reader-registration'),
+          import('../contracts/site-refresh'),
+          import('../contracts/recovery-key'),
+        ])
         ;[canRegister, hasPersistentPasskeys, recoveryAvailable] = await Promise.all([
           readerRegistrationAvailable(signal).catch(() => false),
           siteRefreshAvailable(signal).catch(() => false),
@@ -62,15 +70,17 @@ export async function preloadWorkspaceRoute(
     }
 
     if (to.name === 'register') {
+      const { readerRegistrationAvailable } = await import('../contracts/reader-registration')
       const available = await readerRegistrationAvailable(signal)
       if (!signal.aborted) preloaded.register = { available }
       return {}
     }
 
     if (to.meta.adminSection !== undefined && from.meta.adminSection === undefined) {
-      await refreshSession(signal).catch(() => {})
-      if (signal.aborted) return {}
-      const authority = await readAdminAuthority(signal)
+      const [, authority] = await Promise.all([
+        refreshSession(signal).catch(() => {}),
+        import('../contracts/admin-identity').then(m => m.readAdminAuthority(signal)),
+      ])
       if (signal.aborted) return {}
       if (authority.status === 'signed-out') {
         return { redirect: { name: 'login', query: { redirect: to.fullPath }, replace: true } }

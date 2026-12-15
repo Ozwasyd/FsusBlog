@@ -8,6 +8,10 @@
 // Zero libc / libc++ / std / libm dependencies: uses deterministic IEEE-754 double math so
 // macOS ARM64, Linux x86_64, and browser wasm32 produce byte-for-byte identical FBP1 v1 packs.
 
+#if defined(__wasm_simd128__)
+#include <wasm_simd128.h>
+#endif
+
 namespace fsus_backdrop_kernel {
 
 using u8 = __UINT8_TYPE__;
@@ -29,7 +33,7 @@ inline constexpr u32 FBP1_MAX_BYTES = 5120u;
 
 inline constexpr u32 BSC1_MAGIC = 0x31435342u; // "BSC1" Sculpt command buffer
 inline constexpr u32 BFC1_MAGIC = 0x31434642u; // "BFC1" Formula command buffer
-inline constexpr u32 BSP1_MAGIC = 0x31505342u; // "BSP1" Sculpt live preview output
+inline constexpr u32 BSP2_MAGIC = 0x32505342u; // "BSP2" Sculpt pre-formatted ASCII SVG preview
 
 inline constexpr double LOGICAL_WIDTH = 1600.0;
 inline constexpr double LOGICAL_HEIGHT = 1000.0;
@@ -931,15 +935,43 @@ inline Aabb pts_aabb(const Vec2* pts, u32 n, double pad) noexcept {
 }
 
 inline bool chain_hits_aabb(const SculptVert* v, u32 n, const Aabb& box) noexcept {
-    double lx = 1e30, hx = -1e30, ly = 1e30, hy = -1e30;
-    for (u32 i = 0; i < n; ++i) {
-        const double x = v[i].x, y = v[i].y;
+    if (n == 0u) return false;
+    float lx = 1e30f, hx = -1e30f, ly = 1e30f, hy = -1e30f;
+    u32 i = 0;
+#if defined(__wasm_simd128__)
+    if (n >= 2u) {
+        v128_t vmin = wasm_f32x4_splat(1e30f);
+        v128_t vmax = wasm_f32x4_splat(-1e30f);
+        for (; i + 1u < n; i += 2u) {
+            const v128_t cur = wasm_f32x4_make(v[i].x, v[i].y, v[i + 1u].x, v[i + 1u].y);
+            vmin = wasm_f32x4_pmin(vmin, cur);
+            vmax = wasm_f32x4_pmax(vmax, cur);
+        }
+        const float min_x0 = wasm_f32x4_extract_lane(vmin, 0);
+        const float min_y0 = wasm_f32x4_extract_lane(vmin, 1);
+        const float min_x1 = wasm_f32x4_extract_lane(vmin, 2);
+        const float min_y1 = wasm_f32x4_extract_lane(vmin, 3);
+        const float max_x0 = wasm_f32x4_extract_lane(vmax, 0);
+        const float max_y0 = wasm_f32x4_extract_lane(vmax, 1);
+        const float max_x1 = wasm_f32x4_extract_lane(vmax, 2);
+        const float max_y1 = wasm_f32x4_extract_lane(vmax, 3);
+        lx = min_x0 < min_x1 ? min_x0 : min_x1;
+        ly = min_y0 < min_y1 ? min_y0 : min_y1;
+        hx = max_x0 > max_x1 ? max_x0 : max_x1;
+        hy = max_y0 > max_y1 ? max_y0 : max_y1;
+    }
+#endif
+    for (; i < n; ++i) {
+        const float x = v[i].x, y = v[i].y;
         if (x < lx) lx = x;
         if (x > hx) hx = x;
         if (y < ly) ly = y;
         if (y > hy) hy = y;
     }
-    return hx >= box.min_x && lx <= box.max_x && hy >= box.min_y && ly <= box.max_y;
+    return static_cast<double>(hx) >= box.min_x
+        && static_cast<double>(lx) <= box.max_x
+        && static_cast<double>(hy) >= box.min_y
+        && static_cast<double>(ly) <= box.max_y;
 }
 
 struct PolySeg {
@@ -1188,12 +1220,12 @@ inline double lat_weight(double proj, double len, double inv_reach) noexcept {
     return quintic_falloff_inv(proj < 0.0 ? -proj : (proj - len), inv_reach);
 }
 
-// Rebuilds mesh into dst_mesh for topology-changing ops (fold/slice/void/refine)
-inline void apply_fold(const SculptMesh& src, SculptMesh& dst, const SculptOpData& op) noexcept {
+// Rebuilds mesh into dst_mesh for topology-changing ops (fold/slice/void/refine).
+// Returns true if dst was populated (caller swaps pointers zero-copy), false on no-op.
+inline bool apply_fold(const SculptMesh& src, SculptMesh& dst, const SculptOpData& op) noexcept {
     CutFrame f{};
     if (!make_cut_frame(op.p0, op.p1, op.p2, op.p3, f)) {
-        dst.copy_from(src);
-        return;
+        return false;
     }
     const double shift_x = op.p4, shift_y = op.p5;
     const double inv_span = 1.0 / k_clamp(op.p6, 50.0, 420.0);
@@ -1253,13 +1285,13 @@ inline void apply_fold(const SculptMesh& src, SculptMesh& dst, const SculptOpDat
             dst.beams[dst.beam_count++] = {sb.opacity_weight, c_start, dst.chain_count - c_start};
         }
     }
+    return true;
 }
 
-inline void apply_slice(const SculptMesh& src, SculptMesh& dst, const SculptOpData& op) noexcept {
+inline bool apply_slice(const SculptMesh& src, SculptMesh& dst, const SculptOpData& op) noexcept {
     CutFrame f{};
     if (!make_cut_frame(op.p0, op.p1, op.p2, op.p3, f)) {
-        dst.copy_from(src);
-        return;
+        return false;
     }
     const double reach = k_clamp(op.p7, 40.0, 460.0);
     const double gap = k_clamp(op.p6, 0.0, 48.0);
@@ -1339,6 +1371,7 @@ inline void apply_slice(const SculptMesh& src, SculptMesh& dst, const SculptOpDa
             dst.beams[dst.beam_count++] = {sb.opacity_weight, c_start, dst.chain_count - c_start};
         }
     }
+    return true;
 }
 
 inline void apply_ripple(SculptMesh& mesh, const SculptOpData& op) noexcept {
@@ -1386,8 +1419,8 @@ inline double sculpt_chain_len(const SculptVert* v, u32 n) noexcept {
     return sum;
 }
 
-inline void apply_void(const SculptMesh& src, SculptMesh& dst, const SculptOpData& op) noexcept {
-    if (op.pt_count == 0u) { dst.copy_from(src); return; }
+inline bool apply_void(const SculptMesh& src, SculptMesh& dst, const SculptOpData& op) noexcept {
+    if (op.pt_count == 0u) return false;
     const double r = k_clamp(op.p0, 20.0, 240.0);
     const double r_sq = r * r;
     const Aabb box = pts_aabb(op.pts, op.pt_count, r + 10.0);
@@ -1471,6 +1504,7 @@ inline void apply_void(const SculptMesh& src, SculptMesh& dst, const SculptOpDat
             dst.beams[dst.beam_count++] = {sb.opacity_weight, c_start, dst.chain_count - c_start};
         }
     }
+    return true;
 }
 
 inline void refine_mesh(const SculptMesh& src, SculptMesh& dst) noexcept {
@@ -1545,14 +1579,20 @@ inline void refine_mesh(const SculptMesh& src, SculptMesh& dst) noexcept {
     }
 }
 
-inline void apply_op_dispatch(SculptMesh& cur, SculptMesh& scratch, const SculptOpData& op) noexcept {
+inline void swap_mesh_ptrs(SculptMesh*& a, SculptMesh*& b) noexcept {
+    SculptMesh* tmp = a;
+    a = b;
+    b = tmp;
+}
+
+inline void apply_op_dispatch(SculptMesh*& cur, SculptMesh*& scratch, const SculptOpData& op) noexcept {
     switch (op.kind) {
-        case 0u: apply_push(cur, op); break;
-        case 1u: apply_pinch(cur, op); break;
-        case 2u: apply_fold(cur, scratch, op); cur.copy_from(scratch); break;
-        case 3u: apply_slice(cur, scratch, op); cur.copy_from(scratch); break;
-        case 4u: apply_ripple(cur, op); break;
-        case 5u: apply_void(cur, scratch, op); cur.copy_from(scratch); break;
+        case 0u: apply_push(*cur, op); break;
+        case 1u: apply_pinch(*cur, op); break;
+        case 2u: if (apply_fold(*cur, *scratch, op)) swap_mesh_ptrs(cur, scratch); break;
+        case 3u: if (apply_slice(*cur, *scratch, op)) swap_mesh_ptrs(cur, scratch); break;
+        case 4u: apply_ripple(*cur, op); break;
+        case 5u: if (apply_void(*cur, *scratch, op)) swap_mesh_ptrs(cur, scratch); break;
         default: break;
     }
 }
@@ -1624,34 +1664,108 @@ inline bool parse_sculpt_header(const u8* buf, u32 len, u32& pos, SculptDocHeade
     return true;
 }
 
-// Writes BSP1 flat preview buffer into out_buf for zero-copy Float32Array/Uint32Array JS reads
-inline i32 write_bsp1_preview(const SculptMesh& mesh, u8* out_buf, u32 out_cap, u32& out_len) noexcept {
-    // 16 B header + per beam (8 B) + per chain (4 B) + per vert (12 B)
-    const u32 needed = 16u + mesh.beam_count * 8u + mesh.chain_count * 4u + mesh.vert_count * 12u;
-    if (needed > out_cap) return STATUS_BUDGET_EXCEEDED;
-    wr_u32(out_buf + 0, BSP1_MAGIC);
-    wr_u32(out_buf + 4, mesh.beam_count);
-    wr_u32(out_buf + 8, mesh.chain_count);
-    wr_u32(out_buf + 12, mesh.vert_count);
-    u32 pos = 16u;
+// Formats finite float to 1 decimal place ASCII (e.g. "-12.3", "840.0") directly into out_buf.
+inline void append_fixed1(u8* out_buf, u32& pos, double v) noexcept {
+    i32 t = static_cast<i32>(k_round_js(v * 10.0));
+    if (t < 0) {
+        out_buf[pos++] = '-';
+        t = -t;
+    }
+    const u32 ip = static_cast<u32>(t / 10);
+    const u32 fp = static_cast<u32>(t % 10);
+    u8 digits[12];
+    u32 dn = 0;
+    u32 x = ip;
+    do {
+        digits[dn++] = static_cast<u8>('0' + (x % 10u));
+        x /= 10u;
+    } while (x > 0u);
+    while (dn > 0u) out_buf[pos++] = digits[--dn];
+    out_buf[pos++] = '.';
+    out_buf[pos++] = static_cast<u8>('0' + fp);
+}
+
+// Writes BSP2 pre-formatted ASCII SVG preview buffer:
+//   [0..3]  BSP2_MAGIC ("BSP2" LE)
+//   [4..7]  non_empty_beam_count (u32)
+//   [8 .. 8 + beam_count*12 - 1] table of { opacity_milli (u32), d_off (u32), d_len (u32) }
+//   [8 + beam_count*12 ..]       contiguous ASCII SVG path d payloads
+inline i32 write_bsp2_svg_preview(const SculptMesh& mesh, u8* out_buf, u32 out_cap, u32& out_len) noexcept {
+    const u32 max_table_end = 8u + mesh.beam_count * 12u;
+    if (max_table_end > out_cap) return STATUS_BUDGET_EXCEEDED;
+
+    u32 pos = max_table_end;
+    u32 emitted_beams = 0;
+
     for (u32 bi = 0; bi < mesh.beam_count; ++bi) {
         const auto& b = mesh.beams[bi];
-        wr_f32(out_buf + pos, b.opacity_weight);
-        wr_u32(out_buf + pos + 4, b.chain_count);
-        pos += 8u;
+        const u32 d_start = pos;
+        bool wrote_chain = false;
         for (u32 ci = 0; ci < b.chain_count; ++ci) {
             const auto& c = mesh.chains[b.chain_offset + ci];
-            wr_u32(out_buf + pos, c.vert_count);
-            pos += 4u;
+            const u32 n = c.vert_count;
+            if (n < 2u) continue;
+            // Worst-case ~36 bytes per vertex + 16 bytes overhead
+            if (pos + n * 36u + 16u > out_cap) return STATUS_BUDGET_EXCEEDED;
+            if (wrote_chain) out_buf[pos++] = ' ';
+            wrote_chain = true;
+
             const SculptVert* sv = mesh.verts + c.vert_offset;
-            for (u32 vi = 0; vi < c.vert_count; ++vi) {
-                wr_f32(out_buf + pos, sv[vi].x);
-                wr_f32(out_buf + pos + 4, sv[vi].y);
-                wr_u32(out_buf + pos + 8, sv[vi].corner);
-                pos += 12u;
+            out_buf[pos++] = 'M';
+            append_fixed1(out_buf, pos, sv[0].x);
+            out_buf[pos++] = ' ';
+            append_fixed1(out_buf, pos, sv[0].y);
+
+            if (n == 2u) {
+                out_buf[pos++] = 'L';
+                append_fixed1(out_buf, pos, sv[1].x);
+                out_buf[pos++] = ' ';
+                append_fixed1(out_buf, pos, sv[1].y);
+            } else {
+                for (u32 i = 1u; i + 1u < n; ++i) {
+                    const double cx = sv[i].x, cy = sv[i].y;
+                    if (sv[i].corner != 0u) {
+                        out_buf[pos++] = 'L';
+                        append_fixed1(out_buf, pos, cx);
+                        out_buf[pos++] = ' ';
+                        append_fixed1(out_buf, pos, cy);
+                    } else if (sv[i + 1u].corner != 0u) {
+                        out_buf[pos++] = 'Q';
+                        append_fixed1(out_buf, pos, cx);
+                        out_buf[pos++] = ' ';
+                        append_fixed1(out_buf, pos, cy);
+                        out_buf[pos++] = ' ';
+                        append_fixed1(out_buf, pos, sv[i + 1u].x);
+                        out_buf[pos++] = ' ';
+                        append_fixed1(out_buf, pos, sv[i + 1u].y);
+                    } else {
+                        out_buf[pos++] = 'Q';
+                        append_fixed1(out_buf, pos, cx);
+                        out_buf[pos++] = ' ';
+                        append_fixed1(out_buf, pos, cy);
+                        out_buf[pos++] = ' ';
+                        append_fixed1(out_buf, pos, (cx + sv[i + 1u].x) * 0.5);
+                        out_buf[pos++] = ' ';
+                        append_fixed1(out_buf, pos, (cy + sv[i + 1u].y) * 0.5);
+                    }
+                }
+                out_buf[pos++] = 'L';
+                append_fixed1(out_buf, pos, sv[n - 1u].x);
+                out_buf[pos++] = ' ';
+                append_fixed1(out_buf, pos, sv[n - 1u].y);
             }
         }
+        if (wrote_chain) {
+            const u32 tbl_off = 8u + emitted_beams * 12u;
+            const u32 op_milli = static_cast<u32>(k_round_js(k_clamp(b.opacity_weight, 0.0, 1.0) * 1000.0));
+            wr_u32(out_buf + tbl_off + 0u, op_milli);
+            wr_u32(out_buf + tbl_off + 4u, d_start);
+            wr_u32(out_buf + tbl_off + 8u, pos - d_start);
+            ++emitted_beams;
+        }
     }
+    wr_u32(out_buf + 0u, BSP2_MAGIC);
+    wr_u32(out_buf + 4u, emitted_beams);
     out_len = pos;
     return STATUS_OK;
 }
@@ -1815,10 +1929,43 @@ struct AstNode {
     u8 arg_count;
 };
 
+inline constexpr u32 MAX_BC_POOL = 32768u;
+inline constexpr u32 MAX_CONST_POOL = 16384u;
+
+enum BcOp : u8 {
+    BC_NUM = 0,
+    BC_VAR_T, BC_VAR_S, BC_VAR_I, BC_VAR_N, BC_VAR_U, BC_VAR_V,
+    BC_UPLUS, BC_UNEG, BC_UNOT,
+    BC_ADD, BC_SUB, BC_MUL, BC_DIV, BC_MOD, BC_POW,
+    BC_LT, BC_LE, BC_GT, BC_GE, BC_EQ, BC_NE,
+    BC_JZ, BC_JMP, BC_AND_SC, BC_OR_SC, BC_BOOL,
+    BC_FN_BASE,
+};
+
+struct BcInstr {
+    u8 op;
+    u8 arg;
+    u16 col;
+    u16 imm;
+    u16 pad;
+};
+
+struct BcPool {
+    BcInstr ops[MAX_BC_POOL];
+    double consts[MAX_CONST_POOL];
+    u32 op_count = 0;
+    u32 const_count = 0;
+
+    void reset() noexcept {
+        op_count = 0;
+        const_count = 0;
+    }
+};
+
 struct CompiledExpr {
-    AstNode nodes[MAX_AST_NODES];
-    u16 count = 0;
-    u16 root = 0;
+    u32 bc_off = 0;
+    u32 bc_len = 0;
+    u32 const_off = 0;
 };
 
 struct ExprErr {
@@ -1873,7 +2020,8 @@ struct ExprParser {
     Tok toks[512];
     u32 tok_count = 0;
     u32 pos = 0;
-    CompiledExpr* out = nullptr;
+    AstNode ast_nodes[MAX_AST_NODES];
+    u16 ast_count = 0;
     ExprErr err{};
 
     bool fail(i32 code, u32 col) noexcept {
@@ -1961,9 +2109,9 @@ struct ExprParser {
     const Tok& next() noexcept { return toks[pos < tok_count - 1u ? pos++ : pos]; }
 
     u16 add_node(const AstNode& node) noexcept {
-        if (out->count >= MAX_AST_NODES) { fail(STATUS_EXPR_TOO_COMPLEX, node.col); return 0u; }
-        const u16 idx = out->count++;
-        out->nodes[idx] = node;
+        if (ast_count >= MAX_AST_NODES) { fail(STATUS_EXPR_TOO_COMPLEX, node.col); return 0u; }
+        const u16 idx = ast_count++;
+        ast_nodes[idx] = node;
         return idx;
     }
 
@@ -2127,13 +2275,98 @@ struct ExprParser {
         return 0u;
     }
 
-    bool compile(const char* s, u32 len, CompiledExpr& target) noexcept {
-        src = s; src_len = len; pos = 0; out = &target; out->count = 0; err = {STATUS_OK, 0};
+    bool emit_ins(BcPool& pool, u8 op, u8 arg, u16 col, u16 imm, u32& out_idx) noexcept {
+        if (pool.op_count >= MAX_BC_POOL) return fail(STATUS_EXPR_TOO_COMPLEX, col);
+        out_idx = pool.op_count++;
+        pool.ops[out_idx] = {op, arg, col, imm, 0u};
+        return true;
+    }
+
+    bool emit_bc(u16 idx, BcPool& pool, u32 bc_base, u32 const_base) noexcept {
+        const AstNode& nd = ast_nodes[idx];
+        u32 ins_idx = 0;
+        switch (nd.kind) {
+            case AST_NUM: {
+                if (pool.const_count >= MAX_CONST_POOL) return fail(STATUS_EXPR_TOO_COMPLEX, nd.col);
+                const u16 cidx = static_cast<u16>(pool.const_count - const_base);
+                pool.consts[pool.const_count++] = nd.val;
+                return emit_ins(pool, BC_NUM, 0u, nd.col, cidx, ins_idx);
+            }
+            case AST_VAR: {
+                const u8 vop = static_cast<u8>(BC_VAR_T + (nd.sub <= VAR_V ? nd.sub : VAR_V));
+                return emit_ins(pool, vop, 0u, nd.col, 0u, ins_idx);
+            }
+            case AST_UNARY: {
+                if (!emit_bc(nd.a, pool, bc_base, const_base)) return false;
+                const u8 uop = nd.sub == OP_UPLUS ? BC_UPLUS : (nd.sub == OP_UNEG ? BC_UNEG : BC_UNOT);
+                return emit_ins(pool, uop, 0u, nd.col, 0u, ins_idx);
+            }
+            case AST_TERNARY: {
+                if (!emit_bc(nd.a, pool, bc_base, const_base)) return false;
+                u32 jz_idx = 0;
+                if (!emit_ins(pool, BC_JZ, 0u, nd.col, 0u, jz_idx)) return false;
+                if (!emit_bc(nd.b, pool, bc_base, const_base)) return false;
+                u32 jmp_idx = 0;
+                if (!emit_ins(pool, BC_JMP, 0u, nd.col, 0u, jmp_idx)) return false;
+                pool.ops[jz_idx].imm = static_cast<u16>(pool.op_count - bc_base);
+                if (!emit_bc(nd.c, pool, bc_base, const_base)) return false;
+                pool.ops[jmp_idx].imm = static_cast<u16>(pool.op_count - bc_base);
+                return true;
+            }
+            case AST_BIN: {
+                if (nd.sub == OP_AND || nd.sub == OP_OR) {
+                    if (!emit_bc(nd.a, pool, bc_base, const_base)) return false;
+                    u32 sc_idx = 0;
+                    const u8 sc_op = nd.sub == OP_AND ? BC_AND_SC : BC_OR_SC;
+                    if (!emit_ins(pool, sc_op, 0u, nd.col, 0u, sc_idx)) return false;
+                    if (!emit_bc(nd.b, pool, bc_base, const_base)) return false;
+                    if (!emit_ins(pool, BC_BOOL, 0u, nd.col, 0u, ins_idx)) return false;
+                    pool.ops[sc_idx].imm = static_cast<u16>(pool.op_count - bc_base);
+                    return true;
+                }
+                if (!emit_bc(nd.a, pool, bc_base, const_base)) return false;
+                if (!emit_bc(nd.b, pool, bc_base, const_base)) return false;
+                u8 bop = BC_NE;
+                switch (nd.sub) {
+                    case OP_ADD: bop = BC_ADD; break;
+                    case OP_SUB: bop = BC_SUB; break;
+                    case OP_MUL: bop = BC_MUL; break;
+                    case OP_DIV: bop = BC_DIV; break;
+                    case OP_MOD: bop = BC_MOD; break;
+                    case OP_POW: bop = BC_POW; break;
+                    case OP_LT:  bop = BC_LT; break;
+                    case OP_LE:  bop = BC_LE; break;
+                    case OP_GT:  bop = BC_GT; break;
+                    case OP_GE:  bop = BC_GE; break;
+                    case OP_EQ:  bop = BC_EQ; break;
+                    default:     bop = BC_NE; break;
+                }
+                return emit_ins(pool, bop, 0u, nd.col, 0u, ins_idx);
+            }
+            case AST_CALL: {
+                const u16 idxs[4] = {nd.a, nd.b, nd.c, nd.d};
+                for (u8 k = 0; k < nd.arg_count; ++k) {
+                    if (!emit_bc(idxs[k], pool, bc_base, const_base)) return false;
+                }
+                return emit_ins(pool, static_cast<u8>(BC_FN_BASE + nd.sub), nd.arg_count, nd.col, 0u, ins_idx);
+            }
+        }
+        return false;
+    }
+
+    bool compile(const char* s, u32 len, BcPool& pool, CompiledExpr& target) noexcept {
+        src = s; src_len = len; pos = 0; ast_count = 0; err = {STATUS_OK, 0};
         if (!tokenize()) return false;
         if (peek().kind == TK_EOF) return fail(STATUS_SYNTAX_ERROR, 0u);
-        out->root = parse_ternary(0u);
+        const u16 root = parse_ternary(0u);
         if (err.code != STATUS_OK) return false;
         if (peek().kind != TK_EOF) return fail(STATUS_SYNTAX_ERROR, peek().start);
+        const u32 bc_base = pool.op_count;
+        const u32 const_base = pool.const_count;
+        if (!emit_bc(root, pool, bc_base, const_base)) return false;
+        target.bc_off = bc_base;
+        target.bc_len = pool.op_count - bc_base;
+        target.const_off = const_base;
         return true;
     }
 };
@@ -2141,159 +2374,195 @@ struct ExprParser {
 struct EvalEnv {
     double t, s, i, n, u, v;
     const GuideSpine* spine;
+    bool has_spine_cache = false;
+    u64 spine_cache_t_bits = 0;
+    SpineSample spine_cache{};
+
+    const SpineSample& sample_spine(double raw_t) noexcept {
+        const u64 tb = f64_to_bits(raw_t);
+        if (has_spine_cache && spine_cache_t_bits == tb) return spine_cache;
+        spine_cache = spine->sample(raw_t);
+        spine_cache_t_bits = tb;
+        has_spine_cache = true;
+        return spine_cache;
+    }
 };
 
-inline double eval_ast(const CompiledExpr& expr, u16 idx, const EvalEnv& env, ExprErr& err) noexcept {
-    const AstNode& nd = expr.nodes[idx];
-    auto chk = [&](double val) noexcept -> double {
-        if (!k_isfinite(val)) {
-            if (err.code == STATUS_OK) { err.code = STATUS_NON_FINITE_VALUE; err.col = nd.col; }
-            return 0.0;
-        }
-        return val;
-    };
+inline double eval_bc(const BcPool& pool, const CompiledExpr& expr, EvalEnv& env, ExprErr& err) noexcept {
+    const BcInstr* ops = pool.ops + expr.bc_off;
+    const double* consts = pool.consts + expr.const_off;
+    const u32 len = expr.bc_len;
+    double stk[128];
+    u32 sp = 0;
+    u32 pc = 0;
 
-    switch (nd.kind) {
-        case AST_NUM: return nd.val;
-        case AST_VAR:
-            switch (nd.sub) {
-                case VAR_T: return env.t;
-                case VAR_S: return env.s;
-                case VAR_I: return env.i;
-                case VAR_N: return env.n;
-                case VAR_U: return env.u;
-                default:    return env.v;
+    while (pc < len) {
+        const BcInstr ins = ops[pc++];
+        const u8 op = ins.op;
+        auto chk = [&](double val) noexcept -> double {
+            if (!k_isfinite(val)) {
+                err = {STATUS_NON_FINITE_VALUE, ins.col};
+                return 0.0;
             }
-        case AST_UNARY: {
-            const double a = eval_ast(expr, nd.a, env, err);
-            if (err.code != STATUS_OK) return 0.0;
-            if (nd.sub == OP_UPLUS) return a;
-            if (nd.sub == OP_UNEG) return -a;
-            return a == 0.0 ? 1.0 : 0.0;
-        }
-        case AST_TERNARY: {
-            const double c = eval_ast(expr, nd.a, env, err);
-            if (err.code != STATUS_OK) return 0.0;
-            return eval_ast(expr, c != 0.0 ? nd.b : nd.c, env, err);
-        }
-        case AST_BIN: {
-            if (nd.sub == OP_AND) {
-                const double l = eval_ast(expr, nd.a, env, err);
-                if (err.code != STATUS_OK || l == 0.0) return 0.0;
-                const double r = eval_ast(expr, nd.b, env, err);
-                return (err.code == STATUS_OK && r != 0.0) ? 1.0 : 0.0;
+            return val;
+        };
+
+        switch (op) {
+            case BC_NUM:   stk[sp++] = consts[ins.imm]; break;
+            case BC_VAR_T: stk[sp++] = env.t; break;
+            case BC_VAR_S: stk[sp++] = env.s; break;
+            case BC_VAR_I: stk[sp++] = env.i; break;
+            case BC_VAR_N: stk[sp++] = env.n; break;
+            case BC_VAR_U: stk[sp++] = env.u; break;
+            case BC_VAR_V: stk[sp++] = env.v; break;
+
+            case BC_UPLUS: break;
+            case BC_UNEG:  stk[sp - 1u] = -stk[sp - 1u]; break;
+            case BC_UNOT:  stk[sp - 1u] = stk[sp - 1u] == 0.0 ? 1.0 : 0.0; break;
+
+            case BC_JZ: {
+                const double c = stk[--sp];
+                if (c == 0.0) pc = ins.imm;
+                break;
             }
-            if (nd.sub == OP_OR) {
-                const double l = eval_ast(expr, nd.a, env, err);
+            case BC_JMP: pc = ins.imm; break;
+            case BC_AND_SC: {
+                if (stk[sp - 1u] == 0.0) {
+                    stk[sp - 1u] = 0.0;
+                    pc = ins.imm;
+                } else {
+                    --sp;
+                }
+                break;
+            }
+            case BC_OR_SC: {
+                if (stk[sp - 1u] != 0.0) {
+                    stk[sp - 1u] = 1.0;
+                    pc = ins.imm;
+                } else {
+                    --sp;
+                }
+                break;
+            }
+            case BC_BOOL:
+                stk[sp - 1u] = stk[sp - 1u] != 0.0 ? 1.0 : 0.0;
+                break;
+
+            case BC_ADD: { const double r = stk[--sp]; stk[sp - 1u] = chk(stk[sp - 1u] + r); if (err.code != STATUS_OK) return 0.0; break; }
+            case BC_SUB: { const double r = stk[--sp]; stk[sp - 1u] = chk(stk[sp - 1u] - r); if (err.code != STATUS_OK) return 0.0; break; }
+            case BC_MUL: { const double r = stk[--sp]; stk[sp - 1u] = chk(stk[sp - 1u] * r); if (err.code != STATUS_OK) return 0.0; break; }
+            case BC_DIV: {
+                const double r = stk[--sp];
+                if (r == 0.0) { err = {STATUS_DIV_BY_ZERO, ins.col}; return 0.0; }
+                stk[sp - 1u] = chk(stk[sp - 1u] / r);
                 if (err.code != STATUS_OK) return 0.0;
-                if (l != 0.0) return 1.0;
-                const double r = eval_ast(expr, nd.b, env, err);
-                return (err.code == STATUS_OK && r != 0.0) ? 1.0 : 0.0;
+                break;
             }
-            const double l = eval_ast(expr, nd.a, env, err);
-            if (err.code != STATUS_OK) return 0.0;
-            const double r = eval_ast(expr, nd.b, env, err);
-            if (err.code != STATUS_OK) return 0.0;
-            switch (nd.sub) {
-                case OP_ADD: return chk(l + r);
-                case OP_SUB: return chk(l - r);
-                case OP_MUL: return chk(l * r);
-                case OP_DIV:
-                    if (r == 0.0) { err = {STATUS_DIV_BY_ZERO, nd.col}; return 0.0; }
-                    return chk(l / r);
-                case OP_MOD:
-                    if (r == 0.0) { err = {STATUS_DIV_BY_ZERO, nd.col}; return 0.0; }
-                    return chk(k_fmod(l, r));
-                case OP_POW: return chk(k_pow(l, r));
-                case OP_LT: return l < r ? 1.0 : 0.0;
-                case OP_LE: return l <= r ? 1.0 : 0.0;
-                case OP_GT: return l > r ? 1.0 : 0.0;
-                case OP_GE: return l >= r ? 1.0 : 0.0;
-                case OP_EQ: return l == r ? 1.0 : 0.0;
-                default:    return l != r ? 1.0 : 0.0;
-            }
-        }
-        case AST_CALL: {
-            double a[4] = {0, 0, 0, 0};
-            const u16 idxs[4] = {nd.a, nd.b, nd.c, nd.d};
-            for (u8 k = 0; k < nd.arg_count; ++k) {
-                a[k] = eval_ast(expr, idxs[k], env, err);
+            case BC_MOD: {
+                const double r = stk[--sp];
+                if (r == 0.0) { err = {STATUS_DIV_BY_ZERO, ins.col}; return 0.0; }
+                stk[sp - 1u] = chk(k_fmod(stk[sp - 1u], r));
                 if (err.code != STATUS_OK) return 0.0;
+                break;
             }
-            switch (nd.sub) {
-                case FN_SIN: return k_sin(a[0]);
-                case FN_COS: return k_cos(a[0]);
-                case FN_TAN: return chk(k_tan(a[0]));
-                case FN_ASIN: return chk(k_asin(a[0]));
-                case FN_ACOS: return chk(k_acos(a[0]));
-                case FN_ATAN: return k_atan(a[0]);
-                case FN_ATAN2: return k_atan2(a[0], a[1]);
-                case FN_SINH: return chk(k_sinh(a[0]));
-                case FN_COSH: return chk(k_cosh(a[0]));
-                case FN_TANH: return k_tanh(a[0]);
-                case FN_EXP: return chk(k_exp(a[0]));
-                case FN_LOG: return chk(k_log(a[0]));
-                case FN_LOG2: return chk(k_log2(a[0]));
-                case FN_LOG10: return chk(k_log10(a[0]));
-                case FN_SQRT: return chk(k_sqrt(a[0]));
-                case FN_CBRT: return k_cbrt(a[0]);
-                case FN_POW: return chk(k_pow(a[0], a[1]));
-                case FN_HYPOT: return chk(k_hypot(a[0], a[1]));
-                case FN_ABS: return k_abs(a[0]);
-                case FN_SIGN: return k_sign(a[0]);
-                case FN_FLOOR: return k_floor(a[0]);
-                case FN_CEIL: return k_ceil(a[0]);
-                case FN_ROUND: return k_round_js(a[0]);
-                case FN_FRACT: return a[0] - k_floor(a[0]);
-                case FN_MOD: {
-                    if (a[1] == 0.0) { err = {STATUS_DIV_BY_ZERO, nd.col}; return 0.0; }
-                    const double rem = k_fmod(a[0], a[1]);
-                    return chk(k_fmod(rem + a[1], a[1]));
+            case BC_POW: { const double r = stk[--sp]; stk[sp - 1u] = chk(k_pow(stk[sp - 1u], r)); if (err.code != STATUS_OK) return 0.0; break; }
+            case BC_LT:  { const double r = stk[--sp]; stk[sp - 1u] = stk[sp - 1u] < r ? 1.0 : 0.0; break; }
+            case BC_LE:  { const double r = stk[--sp]; stk[sp - 1u] = stk[sp - 1u] <= r ? 1.0 : 0.0; break; }
+            case BC_GT:  { const double r = stk[--sp]; stk[sp - 1u] = stk[sp - 1u] > r ? 1.0 : 0.0; break; }
+            case BC_GE:  { const double r = stk[--sp]; stk[sp - 1u] = stk[sp - 1u] >= r ? 1.0 : 0.0; break; }
+            case BC_EQ:  { const double r = stk[--sp]; stk[sp - 1u] = stk[sp - 1u] == r ? 1.0 : 0.0; break; }
+            case BC_NE:  { const double r = stk[--sp]; stk[sp - 1u] = stk[sp - 1u] != r ? 1.0 : 0.0; break; }
+
+            default: {
+                const u8 argc = ins.arg;
+                sp -= argc;
+                const double* a = stk + sp;
+                double res = 0.0;
+                switch (static_cast<FnId>(op - BC_FN_BASE)) {
+                    case FN_SIN: res = k_sin(a[0]); break;
+                    case FN_COS: res = k_cos(a[0]); break;
+                    case FN_TAN: res = chk(k_tan(a[0])); break;
+                    case FN_ASIN: res = chk(k_asin(a[0])); break;
+                    case FN_ACOS: res = chk(k_acos(a[0])); break;
+                    case FN_ATAN: res = k_atan(a[0]); break;
+                    case FN_ATAN2: res = k_atan2(a[0], a[1]); break;
+                    case FN_SINH: res = chk(k_sinh(a[0])); break;
+                    case FN_COSH: res = chk(k_cosh(a[0])); break;
+                    case FN_TANH: res = k_tanh(a[0]); break;
+                    case FN_EXP: res = chk(k_exp(a[0])); break;
+                    case FN_LOG: res = chk(k_log(a[0])); break;
+                    case FN_LOG2: res = chk(k_log2(a[0])); break;
+                    case FN_LOG10: res = chk(k_log10(a[0])); break;
+                    case FN_SQRT: res = chk(k_sqrt(a[0])); break;
+                    case FN_CBRT: res = k_cbrt(a[0]); break;
+                    case FN_POW: res = chk(k_pow(a[0], a[1])); break;
+                    case FN_HYPOT: res = chk(k_hypot(a[0], a[1])); break;
+                    case FN_ABS: res = k_abs(a[0]); break;
+                    case FN_SIGN: res = k_sign(a[0]); break;
+                    case FN_FLOOR: res = k_floor(a[0]); break;
+                    case FN_CEIL: res = k_ceil(a[0]); break;
+                    case FN_ROUND: res = k_round_js(a[0]); break;
+                    case FN_FRACT: res = a[0] - k_floor(a[0]); break;
+                    case FN_MOD: {
+                        if (a[1] == 0.0) { err = {STATUS_DIV_BY_ZERO, ins.col}; return 0.0; }
+                        const double rem = k_fmod(a[0], a[1]);
+                        res = chk(k_fmod(rem + a[1], a[1]));
+                        break;
+                    }
+                    case FN_MIN: {
+                        double m = a[0];
+                        for (u8 k = 1u; k < argc; ++k) if (a[k] < m) m = a[k];
+                        res = m;
+                        break;
+                    }
+                    case FN_MAX: {
+                        double m = a[0];
+                        for (u8 k = 1u; k < argc; ++k) if (a[k] > m) m = a[k];
+                        res = m;
+                        break;
+                    }
+                    case FN_CLAMP: {
+                        const double lo = k_min(a[1], a[2]), hi = k_max(a[1], a[2]);
+                        res = k_clamp(a[0], lo, hi);
+                        break;
+                    }
+                    case FN_LERP: res = chk(a[0] + (a[1] - a[0]) * a[2]); break;
+                    case FN_STEP: res = a[1] < a[0] ? 0.0 : 1.0; break;
+                    case FN_SMOOTHSTEP: {
+                        if (a[0] == a[1]) { err = {STATUS_DIV_BY_ZERO, ins.col}; return 0.0; }
+                        const double r = k_clamp((a[2] - a[0]) / (a[1] - a[0]), 0.0, 1.0);
+                        res = r * r * (3.0 - 2.0 * r);
+                        break;
+                    }
+                    case FN_SMOOTHERSTEP: {
+                        if (a[0] == a[1]) { err = {STATUS_DIV_BY_ZERO, ins.col}; return 0.0; }
+                        res = quintic_smoothstep((a[2] - a[0]) / (a[1] - a[0]));
+                        break;
+                    }
+                    case FN_NOISE2D: res = k_noise2d(a[0], a[1]); break;
+                    case FN_FBM2D: res = k_fbm2d(a[0], a[1], argc >= 3u ? a[2] : 3.0); break;
+                    case FN_SX: res = env.sample_spine(a[0]).x; break;
+                    case FN_SY: res = env.sample_spine(a[0]).y; break;
+                    case FN_TX: res = env.sample_spine(a[0]).tx; break;
+                    case FN_TY: res = env.sample_spine(a[0]).ty; break;
+                    case FN_NX: res = env.sample_spine(a[0]).nx; break;
+                    case FN_NY: res = env.sample_spine(a[0]).ny; break;
+                    case FN_AX:
+                    case FN_AY: {
+                        i32 k = static_cast<i32>(k_round_js(a[0]));
+                        if (k < 0) k = 0;
+                        if (k >= static_cast<i32>(env.spine->count)) k = static_cast<i32>(env.spine->count) - 1;
+                        res = (static_cast<FnId>(op - BC_FN_BASE) == FN_AX) ? env.spine->pts[k].x : env.spine->pts[k].y;
+                        break;
+                    }
                 }
-                case FN_MIN: {
-                    double m = a[0];
-                    for (u8 k = 1u; k < nd.arg_count; ++k) if (a[k] < m) m = a[k];
-                    return m;
-                }
-                case FN_MAX: {
-                    double m = a[0];
-                    for (u8 k = 1u; k < nd.arg_count; ++k) if (a[k] > m) m = a[k];
-                    return m;
-                }
-                case FN_CLAMP: {
-                    const double lo = k_min(a[1], a[2]), hi = k_max(a[1], a[2]);
-                    return k_clamp(a[0], lo, hi);
-                }
-                case FN_LERP: return chk(a[0] + (a[1] - a[0]) * a[2]);
-                case FN_STEP: return a[1] < a[0] ? 0.0 : 1.0;
-                case FN_SMOOTHSTEP: {
-                    if (a[0] == a[1]) { err = {STATUS_DIV_BY_ZERO, nd.col}; return 0.0; }
-                    const double r = k_clamp((a[2] - a[0]) / (a[1] - a[0]), 0.0, 1.0);
-                    return r * r * (3.0 - 2.0 * r);
-                }
-                case FN_SMOOTHERSTEP: {
-                    if (a[0] == a[1]) { err = {STATUS_DIV_BY_ZERO, nd.col}; return 0.0; }
-                    return quintic_smoothstep((a[2] - a[0]) / (a[1] - a[0]));
-                }
-                case FN_NOISE2D: return k_noise2d(a[0], a[1]);
-                case FN_FBM2D: return k_fbm2d(a[0], a[1], nd.arg_count >= 3u ? a[2] : 3.0);
-                case FN_SX: return env.spine->sample(a[0]).x;
-                case FN_SY: return env.spine->sample(a[0]).y;
-                case FN_TX: return env.spine->sample(a[0]).tx;
-                case FN_TY: return env.spine->sample(a[0]).ty;
-                case FN_NX: return env.spine->sample(a[0]).nx;
-                case FN_NY: return env.spine->sample(a[0]).ny;
-                case FN_AX:
-                case FN_AY: {
-                    i32 k = static_cast<i32>(k_round_js(a[0]));
-                    if (k < 0) k = 0;
-                    if (k >= static_cast<i32>(env.spine->count)) k = static_cast<i32>(env.spine->count) - 1;
-                    return nd.sub == FN_AX ? env.spine->pts[k].x : env.spine->pts[k].y;
-                }
+                if (err.code != STATUS_OK) return 0.0;
+                stk[sp++] = res;
+                break;
             }
         }
     }
-    return 0.0;
+    return sp > 0u ? stk[sp - 1u] : 0.0;
 }
 
 // =============================================================================
@@ -2320,13 +2589,14 @@ struct FormulaGroupCompiled {
 };
 
 struct BackdropWorkspace {
-    SculptMesh base_mesh;
-    SculptMesh work_mesh;
-    SculptMesh temp_mesh;
+    SculptMesh meshes[3];
+    u32 base_slot = 0; // 0..2, zero-initialized so static g_ws stays 100% in .bss (0 bytes in .wasm)
     PackBuilder pack;
     FitScratch fit;
     ExprParser parser;
+    BcPool bc_pool;
     FormulaGroupCompiled groups[MAX_GROUPS];
+    SpineSample spine_grid[4096];
     Vec2 chain_pts[4096];
     u32 chain_starts[MAX_SEGMENTS + 2u];
     u32 chain_lens[MAX_SEGMENTS + 2u];
@@ -2346,7 +2616,9 @@ inline i32 sculpt_commit_base(
         meta.status = STATUS_INVALID_SOURCE;
         return meta.status;
     }
-    generate_base_mesh(hdr, ws.base_mesh);
+    SculptMesh* cur = &ws.meshes[0];
+    SculptMesh* scratch = &ws.meshes[1];
+    generate_base_mesh(hdr, *cur);
     bool needs_refine = false;
     for (u32 i = 0; i < hdr.op_count; ++i) {
         SculptOpData op{};
@@ -2354,20 +2626,21 @@ inline i32 sculpt_commit_base(
             meta.status = STATUS_INVALID_SOURCE;
             return meta.status;
         }
-        apply_op_dispatch(ws.base_mesh, ws.temp_mesh, op);
-        if (op.mirror) apply_op_dispatch(ws.base_mesh, ws.temp_mesh, mirror_sculpt_op(op));
+        apply_op_dispatch(cur, scratch, op);
+        if (op.mirror) apply_op_dispatch(cur, scratch, mirror_sculpt_op(op));
         if (op.kind == 0u || op.kind == 1u || op.kind == 4u) needs_refine = true;
     }
     if (needs_refine) {
-        refine_mesh(ws.base_mesh, ws.temp_mesh);
-        ws.base_mesh.copy_from(ws.temp_mesh);
+        refine_mesh(*cur, *scratch);
+        swap_mesh_ptrs(cur, scratch);
     }
+    ws.base_slot = static_cast<u32>(cur - ws.meshes);
     u32 out_len = 0;
-    meta.status = write_bsp1_preview(ws.base_mesh, out_buf, out_cap, out_len);
+    meta.status = write_bsp2_svg_preview(*cur, out_buf, out_cap, out_len);
     meta.byte_length = out_len;
-    meta.path_count = ws.base_mesh.beam_count;
-    meta.subpath_count = ws.base_mesh.chain_count;
-    meta.sample_count = ws.base_mesh.vert_count;
+    meta.path_count = cur->beam_count;
+    meta.subpath_count = cur->chain_count;
+    meta.sample_count = cur->vert_count;
     return meta.status;
 }
 
@@ -2378,7 +2651,9 @@ inline i32 sculpt_preview_draft(
     KernelMeta& meta
 ) noexcept {
     meta = {STATUS_OK, 0, 0, 0, 0, 0, -1, -1, FIELD_NONE, -1};
-    ws.work_mesh.copy_from(ws.base_mesh);
+    const u32 b_slot = ws.base_slot < 3u ? ws.base_slot : 0u;
+    const SculptMesh* base_ptr = &ws.meshes[b_slot];
+    const SculptMesh* out_mesh = base_ptr;
     if (draft_len > 0u) {
         u32 pos = 0;
         SculptOpData op{};
@@ -2386,19 +2661,49 @@ inline i32 sculpt_preview_draft(
             meta.status = STATUS_INVALID_SOURCE;
             return meta.status;
         }
-        apply_op_dispatch(ws.work_mesh, ws.temp_mesh, op);
-        if (op.mirror) apply_op_dispatch(ws.work_mesh, ws.temp_mesh, mirror_sculpt_op(op));
-        if (op.kind == 0u || op.kind == 1u || op.kind == 4u) {
-            refine_mesh(ws.work_mesh, ws.temp_mesh);
-            ws.work_mesh.copy_from(ws.temp_mesh);
+        SculptMesh* cur = &ws.meshes[(b_slot + 1u) % 3u];
+        SculptMesh* scratch = &ws.meshes[(b_slot + 2u) % 3u];
+        if (op.kind == 2u || op.kind == 3u || op.kind == 5u) {
+            bool changed = false;
+            if (op.kind == 2u) changed = apply_fold(*base_ptr, *cur, op);
+            else if (op.kind == 3u) changed = apply_slice(*base_ptr, *cur, op);
+            else changed = apply_void(*base_ptr, *cur, op);
+            if (!changed) {
+                if (!op.mirror) {
+                    u32 out_len = 0;
+                    meta.status = write_bsp2_svg_preview(*base_ptr, out_buf, out_cap, out_len);
+                    meta.byte_length = out_len;
+                    meta.path_count = base_ptr->beam_count;
+                    meta.subpath_count = base_ptr->chain_count;
+                    meta.sample_count = base_ptr->vert_count;
+                    return meta.status;
+                }
+                const SculptOpData mop = mirror_sculpt_op(op);
+                if (mop.kind == 2u) changed = apply_fold(*base_ptr, *cur, mop);
+                else if (mop.kind == 3u) changed = apply_slice(*base_ptr, *cur, mop);
+                else changed = apply_void(*base_ptr, *cur, mop);
+                out_mesh = changed ? cur : base_ptr;
+            } else {
+                if (op.mirror) apply_op_dispatch(cur, scratch, mirror_sculpt_op(op));
+                out_mesh = cur;
+            }
+        } else {
+            cur->copy_from(*base_ptr);
+            apply_op_dispatch(cur, scratch, op);
+            if (op.mirror) apply_op_dispatch(cur, scratch, mirror_sculpt_op(op));
+            if (op.kind == 0u || op.kind == 1u || op.kind == 4u) {
+                refine_mesh(*cur, *scratch);
+                swap_mesh_ptrs(cur, scratch);
+            }
+            out_mesh = cur;
         }
     }
     u32 out_len = 0;
-    meta.status = write_bsp1_preview(ws.work_mesh, out_buf, out_cap, out_len);
+    meta.status = write_bsp2_svg_preview(*out_mesh, out_buf, out_cap, out_len);
     meta.byte_length = out_len;
-    meta.path_count = ws.work_mesh.beam_count;
-    meta.subpath_count = ws.work_mesh.chain_count;
-    meta.sample_count = ws.work_mesh.vert_count;
+    meta.path_count = out_mesh->beam_count;
+    meta.subpath_count = out_mesh->chain_count;
+    meta.sample_count = out_mesh->vert_count;
     return meta.status;
 }
 
@@ -2415,7 +2720,10 @@ inline i32 sculpt_bake_fbp1(
         meta.status = STATUS_INVALID_SOURCE;
         return meta.status;
     }
-    generate_base_mesh(hdr, ws.work_mesh);
+    const u32 b_slot = ws.base_slot < 3u ? ws.base_slot : 0u;
+    SculptMesh* cur = &ws.meshes[(b_slot + 1u) % 3u];
+    SculptMesh* scratch = &ws.meshes[(b_slot + 2u) % 3u];
+    generate_base_mesh(hdr, *cur);
     bool needs_refine = false;
     for (u32 i = 0; i < hdr.op_count; ++i) {
         SculptOpData op{};
@@ -2423,21 +2731,22 @@ inline i32 sculpt_bake_fbp1(
             meta.status = STATUS_INVALID_SOURCE;
             return meta.status;
         }
-        apply_op_dispatch(ws.work_mesh, ws.temp_mesh, op);
-        if (op.mirror) apply_op_dispatch(ws.work_mesh, ws.temp_mesh, mirror_sculpt_op(op));
+        apply_op_dispatch(cur, scratch, op);
+        if (op.mirror) apply_op_dispatch(cur, scratch, mirror_sculpt_op(op));
         if (op.kind == 0u || op.kind == 1u || op.kind == 4u) needs_refine = true;
     }
     if (needs_refine) {
-        refine_mesh(ws.work_mesh, ws.temp_mesh);
-        ws.work_mesh.copy_from(ws.temp_mesh);
+        refine_mesh(*cur, *scratch);
+        swap_mesh_ptrs(cur, scratch);
     }
-    if (ws.work_mesh.beam_count == 0u || ws.work_mesh.vert_count < 2u) {
+    const SculptMesh& baked_mesh = *cur;
+    if (baked_mesh.beam_count == 0u || baked_mesh.vert_count < 2u) {
         meta.status = STATUS_EMPTY_GEOMETRY;
         return meta.status;
     }
 
     const double base_tol = k_clamp(hdr.tolerance, 0.25, 4.0);
-    const double density_scale = ws.work_mesh.beam_count > 24u ? 1.55 : (ws.work_mesh.beam_count > 16u ? 1.15 : 1.0);
+    const double density_scale = baked_mesh.beam_count > 24u ? 1.55 : (baked_mesh.beam_count > 16u ? 1.15 : 1.0);
     const double start_tol = k_min(4.0, base_tol * density_scale);
     struct Pass { double tol; double rdp; };
     const Pass passes[6] = {
@@ -2455,14 +2764,14 @@ inline i32 sculpt_bake_fbp1(
     for (u32 pi = 0; pi < 6u; ++pi) {
         ws.pack.reset();
         bool over = false;
-        for (u32 bi = 0; bi < ws.work_mesh.beam_count && !over; ++bi) {
-            const auto& b = ws.work_mesh.beams[bi];
+        for (u32 bi = 0; bi < baked_mesh.beam_count && !over; ++bi) {
+            const auto& b = baked_mesh.beams[bi];
             const u32 sub_start = ws.pack.subpath_count;
             for (u32 ci = 0; ci < b.chain_count && !over; ++ci) {
-                const auto& ch = ws.work_mesh.chains[b.chain_offset + ci];
+                const auto& ch = baked_mesh.chains[b.chain_offset + ci];
                 if (ch.vert_count < 2u) continue;
                 if (ws.pack.subpath_count >= MAX_TOTAL_SUBPATHS) { over = true; last_err = STATUS_BUDGET_EXCEEDED; break; }
-                const SculptVert* sv = ws.work_mesh.verts + ch.vert_offset;
+                const SculptVert* sv = baked_mesh.verts + ch.vert_offset;
                 const u32 c_start = ws.pack.cubic_count;
 
                 // Split smoothly at C^0 corner vertices
@@ -2509,7 +2818,7 @@ inline i32 sculpt_bake_fbp1(
             meta.path_count = ws.pack.path_count;
             meta.subpath_count = ws.pack.subpath_count;
             meta.cubic_count = ws.pack.cubic_count;
-            meta.sample_count = ws.work_mesh.vert_count;
+            meta.sample_count = baked_mesh.vert_count;
             return STATUS_OK;
         }
         last_err = enc;
@@ -2543,6 +2852,7 @@ inline i32 formula_bake_fbp1(
         return meta.status;
     }
 
+    ws.bc_pool.reset();
     u32 pos = 24u;
     u32 total_beams = 0;
 
@@ -2564,7 +2874,7 @@ inline i32 formula_bake_fbp1(
         const char* op_str = op_len > 0u ? reinterpret_cast<const char*>(in_buf + pos) : "1";
         const u32 eff_op_len = op_len > 0u ? op_len : 1u;
         pos += op_len;
-        if (!ws.parser.compile(op_str, eff_op_len, g.opacity)) {
+        if (!ws.parser.compile(op_str, eff_op_len, ws.bc_pool, g.opacity)) {
             meta.status = ws.parser.err.code;
             meta.group_index = static_cast<i32>(gi);
             meta.field_id = FIELD_OPACITY;
@@ -2618,7 +2928,7 @@ inline i32 formula_bake_fbp1(
             pos += dy_len;
 
             if (!seg.empty) {
-                if (!ws.parser.compile(dx_str, eff_dx, seg.dx)) {
+                if (!ws.parser.compile(dx_str, eff_dx, ws.bc_pool, seg.dx)) {
                     meta.status = ws.parser.err.code;
                     meta.group_index = static_cast<i32>(gi);
                     meta.segment_index = static_cast<i32>(si);
@@ -2626,7 +2936,7 @@ inline i32 formula_bake_fbp1(
                     meta.column = ws.parser.err.col;
                     return meta.status;
                 }
-                if (!ws.parser.compile(dy_str, eff_dy, seg.dy)) {
+                if (!ws.parser.compile(dy_str, eff_dy, ws.bc_pool, seg.dy)) {
                     meta.status = ws.parser.err.code;
                     meta.group_index = static_cast<i32>(gi);
                     meta.segment_index = static_cast<i32>(si);
@@ -2659,12 +2969,34 @@ inline i32 formula_bake_fbp1(
     for (u32 gi = 0; gi < group_count; ++gi) {
         const auto& g = ws.groups[gi];
         const u32 n = g.beam_count;
+
+        // Precompute GuideSpine::sample(t) once per (gi, si, k) across all beams in this group.
+        u32 seg_grid_off[MAX_SEGMENTS] = {};
+        u32 grid_used = 0;
+        bool use_grid = true;
+        for (u32 si = 0; si < g.seg_count; ++si) {
+            seg_grid_off[si] = grid_used;
+            if (g.segs[si].empty) continue;
+            const u32 steps = g.segs[si].samples;
+            if (grid_used + steps + 1u > 4096u) {
+                use_grid = false;
+                break;
+            }
+            const double st = g.segs[si].start_t;
+            const double et = g.segs[si].end_t;
+            for (u32 k = 0; k <= steps; ++k) {
+                const double t = k == 0u ? st
+                    : (k == steps ? et : st + ((et - st) * static_cast<double>(k)) / static_cast<double>(steps));
+                ws.spine_grid[grid_used++] = g.spine.sample(t);
+            }
+        }
+
         for (u32 bi = 0; bi < n; ++bi) {
             const double u = n > 1u ? static_cast<double>(bi) / static_cast<double>(n - 1u) : 0.5;
             const double v = n > 1u ? (2.0 * u - 1.0) : 0.0;
             ExprErr eerr{};
-            const EvalEnv op_env{0.5, 0.5, static_cast<double>(bi), static_cast<double>(n), u, v, &g.spine};
-            const double raw_alpha = eval_ast(g.opacity, g.opacity.root, op_env, eerr);
+            EvalEnv op_env{0.5, 0.5, static_cast<double>(bi), static_cast<double>(n), u, v, &g.spine};
+            const double raw_alpha = eval_bc(ws.bc_pool, g.opacity, op_env, eerr);
             if (eerr.code != STATUS_OK) {
                 meta.status = eerr.code;
                 meta.group_index = static_cast<i32>(gi);
@@ -2674,25 +3006,30 @@ inline i32 formula_bake_fbp1(
             }
             const u8 op_w = static_cast<u8>(k_round_js(k_clamp(raw_alpha, 0.05, 1.0) * 255.0));
 
-            auto eval_raw = [&](u32 si, double t, Vec2& out_pt) noexcept -> bool {
+            auto eval_raw = [&](u32 si, double t, const SpineSample* pre_sp, Vec2& out_pt) noexcept -> bool {
                 const auto& seg = g.segs[si];
                 const double s = (t - seg.start_t) / k_max(1e-9, seg.end_t - seg.start_t);
-                const EvalEnv env{t, s, static_cast<double>(bi), static_cast<double>(n), u, v, &g.spine};
+                EvalEnv env{t, s, static_cast<double>(bi), static_cast<double>(n), u, v, &g.spine};
+                if (pre_sp != nullptr) {
+                    env.has_spine_cache = true;
+                    env.spine_cache_t_bits = f64_to_bits(t);
+                    env.spine_cache = *pre_sp;
+                }
                 ExprErr err_dx{};
-                const double dx = eval_ast(seg.dx, seg.dx.root, env, err_dx);
+                const double dx = eval_bc(ws.bc_pool, seg.dx, env, err_dx);
                 if (err_dx.code != STATUS_OK) {
                     meta.status = err_dx.code; meta.group_index = static_cast<i32>(gi);
                     meta.segment_index = static_cast<i32>(si); meta.field_id = FIELD_DX; meta.column = err_dx.col;
                     return false;
                 }
                 ExprErr err_dy{};
-                const double dy = eval_ast(seg.dy, seg.dy.root, env, err_dy);
+                const double dy = eval_bc(ws.bc_pool, seg.dy, env, err_dy);
                 if (err_dy.code != STATUS_OK) {
                     meta.status = err_dy.code; meta.group_index = static_cast<i32>(gi);
                     meta.segment_index = static_cast<i32>(si); meta.field_id = FIELD_DY; meta.column = err_dy.col;
                     return false;
                 }
-                const SpineSample sp = g.spine.sample(t);
+                const SpineSample& sp = pre_sp != nullptr ? *pre_sp : env.sample_spine(t);
                 if (g.frame == 1u) {
                     out_pt = {sp.x + dx * sp.nx + dy * sp.tx, sp.y + dx * sp.ny + dy * sp.ty};
                 } else {
@@ -2705,29 +3042,30 @@ inline i32 formula_bake_fbp1(
             double off_y[MAX_SEGMENTS] = {};
             for (u32 si = 1u; si < g.seg_count; ++si) {
                 if (!g.segs[si].empty && g.eff_joins[si - 1u] == 1u) {
+                    const SpineSample* b_sp = use_grid ? &ws.spine_grid[seg_grid_off[si]] : nullptr;
                     Vec2 prev_end{}, next_start{};
-                    if (!eval_raw(si - 1u, g.segs[si].start_t, prev_end)) return meta.status;
-                    if (!eval_raw(si, g.segs[si].start_t, next_start)) return meta.status;
+                    if (!eval_raw(si - 1u, g.segs[si].start_t, b_sp, prev_end)) return meta.status;
+                    if (!eval_raw(si, g.segs[si].start_t, b_sp, next_start)) return meta.status;
                     off_x[si] = prev_end.x + off_x[si - 1u] - next_start.x;
                     off_y[si] = prev_end.y + off_y[si - 1u] - next_start.y;
                 }
             }
 
-            auto eval_aligned = [&](u32 si, double t, Vec2& pt) noexcept -> bool {
-                if (!eval_raw(si, t, pt)) return false;
+            auto eval_aligned = [&](u32 si, double t, const SpineSample* pre_sp, Vec2& pt) noexcept -> bool {
+                if (!eval_raw(si, t, pre_sp, pt)) return false;
                 pt.x += off_x[si];
                 pt.y += off_y[si];
                 return true;
             };
 
-            auto eval_piecewise = [&](u32 si, double t, Vec2& pt) noexcept -> bool {
+            auto eval_piecewise = [&](u32 si, double t, const SpineSample* pre_sp, Vec2& pt) noexcept -> bool {
                 if (si > 0u && g.eff_joins[si - 1u] == 2u) {
                     const double tk = g.segs[si].start_t;
                     const double d = g.smooth_deltas[si - 1u];
                     if (t >= tk - d && t <= tk + d) {
                         const double w = quintic_smoothstep((t - (tk - d)) / (2.0 * d));
                         Vec2 a{}, b{};
-                        if (!eval_aligned(si - 1u, t, a) || !eval_aligned(si, t, b)) return false;
+                        if (!eval_aligned(si - 1u, t, pre_sp, a) || !eval_aligned(si, t, pre_sp, b)) return false;
                         pt = {a.x + (b.x - a.x) * w, a.y + (b.y - a.y) * w};
                         return true;
                     }
@@ -2738,12 +3076,12 @@ inline i32 formula_bake_fbp1(
                     if (t >= tk - d && t <= tk + d) {
                         const double w = quintic_smoothstep((t - (tk - d)) / (2.0 * d));
                         Vec2 a{}, b{};
-                        if (!eval_aligned(si, t, a) || !eval_aligned(si + 1u, t, b)) return false;
+                        if (!eval_aligned(si, t, pre_sp, a) || !eval_aligned(si + 1u, t, pre_sp, b)) return false;
                         pt = {a.x + (b.x - a.x) * w, a.y + (b.y - a.y) * w};
                         return true;
                     }
                 }
-                return eval_aligned(si, t, pt);
+                return eval_aligned(si, t, pre_sp, pt);
             };
 
             const u32 sub_start = ws.pack.subpath_count;
@@ -2814,12 +3152,14 @@ inline i32 formula_bake_fbp1(
                     return meta.status;
                 }
                 const u32 start_k = (si > 0u && prev_join == 2u && cur_chain_len > 0u) ? 1u : 0u;
+                const u32 seg_base = seg_grid_off[si];
                 for (u32 k = start_k; k <= steps; ++k) {
                     if (pts_used >= 4096u) { meta.status = STATUS_BUDGET_EXCEEDED; return meta.status; }
                     const double t = k == 0u ? seg.start_t
                         : (k == steps ? seg.end_t : seg.start_t + ((seg.end_t - seg.start_t) * static_cast<double>(k)) / static_cast<double>(steps));
+                    const SpineSample* pre_sp = use_grid ? &ws.spine_grid[seg_base + k] : nullptr;
                     Vec2 pt{};
-                    if (!eval_piecewise(si, t, pt)) return meta.status;
+                    if (!eval_piecewise(si, t, pre_sp, pt)) return meta.status;
                     ws.chain_pts[pts_used++] = pt;
                     ++cur_chain_len;
                 }

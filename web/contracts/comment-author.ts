@@ -2,7 +2,8 @@ import { encodeFrame, encodePod } from './aeds.ts';
 import { decodePod, decodeUtf8, ProtocolError } from './binary.ts';
 import { ApiError, validSiteSessionId } from './client.ts';
 import { post, request } from './internal/http.ts';
-import { decodeCommentAuthorEditDetail, FrameType, WireHeaders, WireLimits, WireRoutes } from './wire.generated.ts';
+import { decodeCommentAuthorEditDetail } from './wire-records-public.generated.ts';
+import { FrameType, WireHeaders, WireLimits, WireRoutes } from './wire-constants.generated.ts';
 
 const positiveId = /^[1-9][0-9]{0,18}$/;
 const proofFormat = /^[a-zA-Z0-9_-]{43}$/;

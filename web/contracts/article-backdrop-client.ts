@@ -5,7 +5,8 @@ import {
 } from './article-backdrop.ts'
 import type { Draft } from './client.ts'
 import { post, sessionGet, siteSessionHeader } from './internal/http.ts'
-import { decodeDraft, FrameType, WireHeaders, WireRoutes } from './wire.generated.ts'
+import { decodeDraft } from './wire-records-authoring.generated.ts'
+import { FrameType, WireHeaders, WireRoutes } from './wire-constants.generated.ts'
 
 export function draftBackdrop(
   id: number,

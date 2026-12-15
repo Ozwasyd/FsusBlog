@@ -11,7 +11,7 @@ import {
 import { ApiError } from '../../contracts/aeds'
 import { publishAdminSitePage, readSitePageRevision, sitePageUtf8ByteLength } from '../../contracts/admin-site-pages'
 import type { SitePageSlug } from '../../contracts/site-pages'
-import { WireLimits } from '../../contracts/wire.generated'
+import { WireLimits } from '../../contracts/wire-constants.generated'
 import { useMediaQuery } from '../delayedBusy'
 import { isAdminSessionLost } from './adminSessionClear'
 

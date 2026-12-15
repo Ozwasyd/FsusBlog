@@ -2,7 +2,7 @@ import { ApiError, decodeApiError, decodeFrame, ProtocolError } from './aeds.ts'
 import { ByteView, decodeUtf8 } from './binary.ts';
 import { collectBounded } from './bounded-stream.ts';
 import type { ArticleCard } from './public-articles.ts';
-import { FrameType, WireHeaders, WireLayouts as L, WireLimits as Limit, WireRoutes } from './wire.generated.ts';
+import { FrameType, WireHeaders, WireLayouts as L, WireLimits as Limit, WireRoutes } from './wire-constants.generated.ts';
 
 export type PublicSearchSort = 'relevance' | 'latest';
 export type PersistedCompactCorpus = Readonly<{ generation: string; pages: readonly Uint8Array[] }>;

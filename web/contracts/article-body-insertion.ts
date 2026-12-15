@@ -2,10 +2,8 @@ import { encodeFrame, encodePod, ProtocolError } from './aeds.ts';
 import { decodePod, PodReader, PodWriter, ZERO_UUID } from './binary.ts';
 import { type Draft } from './client.ts';
 import { sessionGet, sessionPost } from './internal/http.ts';
-import {
-  decodeDraft, decodeDraftRevisionBodyInsertion, encodeArticleBodyInsertionCommand,
-  FrameType, WireHeader, WireLimits, WireRoutes, type ArticleCommand, type ArticleBodyInsertionCommand, type DraftRevisionBodyInsertion,
-} from './wire.generated.ts';
+import { decodeDraft, decodeDraftRevisionBodyInsertion, encodeArticleBodyInsertionCommand, type ArticleCommand, type ArticleBodyInsertionCommand, type DraftRevisionBodyInsertion } from './wire-records-authoring.generated.ts';
+import { FrameType, WireHeader, WireLimits, WireRoutes } from './wire-constants.generated.ts';
 
 export type BodyInsertion = Readonly<{offset: number; length: number}>;
 

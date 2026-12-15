@@ -71,9 +71,9 @@ Two Python 3 zero-dependency generators produce checked-in C++23 modules (automa
    - Always rerun `python3 tools/embed_resources.py` after modifying any of those 16 files.
 
 3. **Freestanding Browser Wasm Generator (`python3 tools/build_wasm.py`)**:
-   - Compiles freestanding zero-libc `wasm/pq_wasm.cpp` (`--target=wasm32 -O3 -flto -nostdlib -fuse-ld=wasm-ld`) into `web/contracts/pq-crypto.generated.ts`, embedding FIPS 202 (Keccak/SHAKE), FIPS 204 ML-DSA-65 (keygen/sign/verify + RFC 9881 SPKI parser), and FIPS 180-4 SHA-384 + batched SHA-384 PoW solver.
-   - Compiles the shared single-source freestanding backdrop kernel `wasm/backdrop_wasm.cpp` + `wasm/backdrop_kernel.hpp` into the Darkroom-only lazy-loaded `web/src/authoring/backdrop/backdrop-kernel.generated.ts` (bit-identical to native `fsus.backdrop_kernel`, adding 0 bytes to public reader bundles).
-   - `python3 tools/build_wasm.py --check` verifies source & binary SHA-384 parity for both Wasm artifacts in `tools/test.py static`.
+   - Compiles freestanding zero-libc `wasm/pq_wasm.cpp` (`--target=wasm32 -O3 -flto -msimd128 -nostdlib -fuse-ld=wasm-ld`) into static `web/contracts/pq-crypto.wasm` plus thin `WebAssembly.compileStreaming` wrapper `web/contracts/pq-crypto.generated.ts`, providing FIPS 202 (Keccak/SHAKE), FIPS 204 ML-DSA-65 (keygen/sign/verify + RFC 9881 SPKI parser), and FIPS 180-4 SHA-384 + batched SHA-384 PoW solver.
+   - Compiles the shared single-source freestanding backdrop kernel `wasm/backdrop_wasm.cpp` + `wasm/backdrop_kernel.hpp` into the Darkroom-only lazy-loaded static `web/src/authoring/backdrop/backdrop-kernel.wasm` + `backdrop-kernel.generated.ts` (bit-identical to native `fsus.backdrop_kernel`, adding 0 bytes to public reader bundles).
+   - `python3 tools/build_wasm.py --check` verifies source, static `.wasm` binary, and wrapper SHA-384 parity for both Wasm artifacts in `tools/test.py static`.
 
 ## 3. Build System (`tools/build.py`)
 

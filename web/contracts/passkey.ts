@@ -6,7 +6,8 @@ import { mfaAction, mfaStartData, readMfaProof } from './mfa.ts';
 import { passkeyAvailable } from './passkey-availability.ts';
 import { signDevicePqHeaders } from './pq-device-key.ts';
 export { passkeyAvailable };
-import { encodeSignIn, FrameType, WireHeader, WireHeaders, WireLayouts, WireLimits, WireRoutes } from './wire.generated.ts';
+import { encodeSignIn } from './wire-records-account.generated.ts';
+import { FrameType, WireHeader, WireHeaders, WireLayouts, WireLimits, WireRoutes } from './wire-constants.generated.ts';
 
 const encoder = new TextEncoder();
 const transports = ['usb', 'nfc', 'ble', 'smart-card', 'hybrid', 'internal'];

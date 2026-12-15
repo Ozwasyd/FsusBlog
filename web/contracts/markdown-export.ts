@@ -2,7 +2,7 @@ import { ApiError, ProtocolError } from './aeds.ts'
 import { siteSessionHeader } from './client.ts'
 import { consumeBounded } from './bounded-stream.ts'
 import { documentOutputs } from './document-export-tasks.ts'
-import { WireHeaders, WireLimits } from './wire.generated.ts'
+import { WireHeaders, WireLimits } from './wire-constants.generated.ts'
 
 const exportsByFormat = {
   md: { type: 'text/markdown', limit: WireLimits.BodyBytes + WireLimits.TitleBytes * 6 + 128 },

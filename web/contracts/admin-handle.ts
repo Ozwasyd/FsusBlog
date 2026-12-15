@@ -2,16 +2,8 @@ import { encodeFrame, ProtocolError } from './aeds.ts';
 import { assertAdminPermissionSession, type AdminSession } from './admin-identity.ts';
 import { optionalAdminProofHeaders, proveAdminStepUp } from './admin-step-up.ts';
 import { post } from './internal/http.ts';
-import {
-  decodeAdminHandleReceipt,
-  encodeAdminHandleCommand,
-  FrameType,
-  WireHeaders,
-  WireLimits,
-  WireRoutes,
-  type AdminHandleCommand,
-  type AdminHandleReceipt,
-} from './wire.generated.ts';
+import { decodeAdminHandleReceipt, encodeAdminHandleCommand, type AdminHandleCommand, type AdminHandleReceipt } from './wire-records-admin.generated.ts';
+import { FrameType, WireHeaders, WireLimits, WireRoutes } from './wire-constants.generated.ts';
 
 const handlePattern = /^[a-z][a-z0-9_.-]{0,63}$/;
 const maxDate = 8_640_000_000_000_000n;

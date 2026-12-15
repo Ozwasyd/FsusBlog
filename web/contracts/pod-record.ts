@@ -89,3 +89,13 @@ export function definePodRecord<T extends object>(fields: { [Key in keyof T]: Fi
     (payload: Uint8Array): T => decodePod(payload, codec.read),
   ] as const;
 }
+
+export function podEncoder<T extends object>(fields: { [Key in keyof T]: Field<T[Key]> }): (value: T) => Uint8Array {
+  const codec = podField.record(fields);
+  return (value: T): Uint8Array => writePod(writer => codec.write(writer, value));
+}
+
+export function podDecoder<T extends object>(fields: { [Key in keyof T]: Field<T[Key]> }): (payload: Uint8Array) => T {
+  const codec = podField.record(fields);
+  return (payload: Uint8Array): T => decodePod(payload, codec.read);
+}

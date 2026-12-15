@@ -1,5 +1,5 @@
 import { ByteView, decodeFixedText, decodeUtf8, ProtocolError } from './binary.ts';
-import { WireLayouts as layout, WireLimits } from './wire.generated.ts';
+import { WireLayouts as layout, WireLimits } from './wire-constants.generated.ts';
 
 type Taxonomy = { id: number; name: string };
 type Coordinates = {

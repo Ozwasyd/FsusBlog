@@ -5,7 +5,7 @@ import { FsusButton, FsusDialog } from '@ozwasyd/fsusui'
 import { listAuthorArticles, type AuthorArticleState } from '../../contracts/author-articles'
 import { listRecentOpens } from '../../contracts/author-recent-opens'
 import { ApiError } from '../../contracts/client'
-import { WireLimits } from '../../contracts/wire.generated'
+import { WireLimits } from '../../contracts/wire-constants.generated'
 import { credentialEpoch, currentAuthorSession as currentSession, identityEpoch } from '../session'
 import type { WorkspaceGroup } from './workspaceRegistry'
 

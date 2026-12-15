@@ -2,7 +2,7 @@ import { encodeFrame, ProtocolError } from './aeds.ts';
 import { dataView, decodeFixedText, decodeUtf8 } from './binary.ts';
 import { api } from './client.ts';
 import { post, postEmpty, request, siteSessionHeader } from './internal/http.ts';
-import { FrameType, WireHeaders, WireLayouts, WireLimits, WireRoutes } from './wire.generated.ts';
+import { FrameType, WireHeaders, WireLayouts, WireLimits, WireRoutes } from './wire-constants.generated.ts';
 
 export const mfaAction = {
   setup: 'mfa_setup', disable: 'mfa_disable', regenerate: 'mfa_recovery_regenerate', login: 'login',

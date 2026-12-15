@@ -12,7 +12,7 @@ import {
   executeReaderStatusChange, readAdminReaderAccounts, requestReaderStatusProof, validReaderGovernanceReason,
   type AdminReaderAccount, type AdminReaderAccountPage, type AdminReaderStatusCommand, type AdminReaderStatusFilter,
 } from '../../contracts/admin-readers'
-import { WireLimits } from '../../contracts/wire.generated'
+import { WireLimits } from '../../contracts/wire-constants.generated'
 import { t, type MessageKey } from '../siteLocale'
 import { useDelayedBusy } from '../delayedBusy'
 import { isAdminSessionLost, useAdminRequests } from './adminSessionClear'

@@ -1,6 +1,6 @@
 import { ApiError, decodeSuccess } from './aeds.ts';
 import { postEmpty, request } from './internal/http.ts';
-import { FrameType, WireRoutes } from './wire.generated.ts';
+import { FrameType, WireRoutes } from './wire-constants.generated.ts';
 
 export const siteRefreshAvailable = (signal?: AbortSignal) => readFlag(WireRoutes.SiteRefreshAvailability, signal);
 export const hasSiteRefreshCookie = (signal?: AbortSignal) => readFlag(WireRoutes.SiteRefreshStatus, signal);

@@ -1,6 +1,6 @@
 import { decodePod, PodReader } from './binary.ts';
 import { ProtocolError, request, validSiteSessionId } from './client.ts';
-import { FrameType, WireHeaders, WireLimits, WireRoutes } from './wire.generated.ts';
+import { FrameType, WireHeaders, WireLimits, WireRoutes } from './wire-constants.generated.ts';
 
 export type SitePasskey = Readonly<{
   createdAt: Date;

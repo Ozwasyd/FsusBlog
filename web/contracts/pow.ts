@@ -13,7 +13,7 @@ import {
   type PowWorkerLike,
   type PowWorkerTask,
 } from './pow-scheduler.ts';
-import { FrameType, WireHeaders, WireLimits } from './wire.generated.ts';
+import { FrameType, WireHeaders, WireLimits } from './wire-constants.generated.ts';
 
 export {
   createPowScheduler,

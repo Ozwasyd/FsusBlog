@@ -1,5 +1,5 @@
 import { decodeFixedText, ProtocolError } from './binary.ts';
-import { WireLayouts, WireLimits } from './wire.generated.ts';
+import { WireLayouts, WireLimits } from './wire-constants.generated.ts';
 
 export type PowChallenge = { salt: string; signature: string; difficulty: number; timestamp: number };
 

@@ -3,7 +3,7 @@ import { decodePod, isValidUnixMs, PodReader, PodWriter, ProtocolError, ZERO_UUI
 import { sessionPost } from './internal/http.ts';
 import { readPropertyConditions, writePropertyConditions, type PropertyCondition, type PropertyQueryOperand } from './property-query.ts';
 import { propertyKinds } from './property-values.ts';
-import { FrameType, WireHeader, WireLimits, WireRoutes } from './wire.generated.ts';
+import { FrameType, WireHeader, WireLimits, WireRoutes } from './wire-constants.generated.ts';
 
 export type AuthorTextSearchRow = Readonly<{
   id: number;

@@ -3,8 +3,8 @@ import { post } from './internal/http.ts';
 import { readMfaProof } from './mfa.ts';
 import { requestPasskeyAssertion, withDevicePqHeaders } from './passkey.ts';
 import { requestWithScopedPow } from './pow.ts';
-import { encodeAdminModerationDecision, encodeAdminModerationIntent, FrameType, WireHeaders, WireRoutes,
-  type AdminModerationDecision, type AdminModerationIntent } from './wire.generated.ts';
+import { encodeAdminModerationDecision, encodeAdminModerationIntent, type AdminModerationDecision, type AdminModerationIntent } from './wire-records-admin.generated.ts';
+import { FrameType, WireHeaders, WireRoutes } from './wire-constants.generated.ts';
 
 /**
  * Each sensitive administrator action keeps its own begin/complete pair. The

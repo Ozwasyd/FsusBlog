@@ -4,7 +4,8 @@ import { validModerationReason } from './admin-moderation.ts';
 import { adminProofHeaders, proveAdminStepUp } from './admin-step-up.ts';
 import { decodePod, PodWriter } from './binary.ts';
 import { post } from './internal/http.ts';
-import { FrameType, WireLimits, WireRoutes, type AdminModerationClaim } from './wire.generated.ts';
+import { FrameType, WireLimits, WireRoutes } from './wire-constants.generated.ts';
+import { type AdminModerationClaim } from './wire-records-admin.generated.ts';
 
 export type AdminModerationBatchItem = Readonly<Omit<AdminModerationClaim, 'expiresAt'> & { expectedStatus: 0 }>;
 export type AdminModerationBatchDecision = Readonly<{

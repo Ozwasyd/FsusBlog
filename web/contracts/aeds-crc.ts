@@ -1,8 +1,11 @@
 import { AEDS_CRC_BASE64, AEDS_CRC_SLICES } from './aeds-crc.generated.ts';
 import { decodeBase64Bytes } from './wasm-bytes.ts';
-import { WireHeader } from './wire.generated.ts';
+import { WireHeader } from './wire-constants.generated.ts';
 
-const crcTable = (() => {
+let cachedCrcTable: Uint16Array | undefined;
+
+function getCrcTable(): Uint16Array {
+  if (cachedCrcTable) return cachedCrcTable;
   const table = new Uint16Array(8 * 256);
   for (let byte = 0; byte < 256; byte++) {
     let crc = byte;
@@ -13,8 +16,9 @@ const crcTable = (() => {
   }
   // Each successive slice advances the previous remainder by one zero byte.
   extendTable(table, 256);
+  cachedCrcTable = table;
   return table;
-})();
+}
 
 function extendTable(table: Uint16Array, start: number): void {
   for (let i = start; i < table.length; i++) {
@@ -44,9 +48,10 @@ async function instantiateCrc(): Promise<boolean> {
     memory: WebAssembly.Memory;
     update: ChecksumRuntime['update'];
   };
+  const baseTable = getCrcTable();
   const table = new Uint16Array(memory.buffer, 0, AEDS_CRC_SLICES * 256);
-  table.set(crcTable);
-  extendTable(table, crcTable.length);
+  table.set(baseTable);
+  extendTable(table, baseTable.length);
   runtime = { scratch: new Uint8Array(memory.buffer, table.byteLength), update };
   return true;
 }
@@ -57,31 +62,36 @@ export function prepareAedsCrc(): Promise<boolean> {
 }
 
 export function crc16(payload: Uint8Array, crc: number = WireHeader.CrcInitial): number {
-  if (payload.length >= MinWasmBytes) {
+  const len = payload.length;
+  if (len >= MinWasmBytes) {
     if (runtime) {
       const { scratch, update } = runtime;
+      const cap = scratch.length;
+      const off = scratch.byteOffset;
       try {
-        if (payload.length <= scratch.length) {
+        if (len <= cap) {
           scratch.set(payload);
-          return update(scratch.byteOffset, payload.length, crc);
+          return update(off, len, crc);
         }
-        for (let off = 0; off < payload.length; off += scratch.length) {
-          const part = payload.subarray(off, off + scratch.length);
+        for (let pos = 0; pos < len; pos += cap) {
+          const part = payload.subarray(pos, pos + cap);
           scratch.set(part);
-          crc = update(scratch.byteOffset, part.length, crc);
+          crc = update(off, part.length, crc);
         }
         return crc;
       } finally {
-        // The instance outlives individual responses, including authenticated ones.
-        scratch.fill(0, 0, Math.min(payload.length, scratch.length));
+        // Wipe scratch once after processing (overwriting chunk-by-chunk during multi-chunk frames
+        // keeps authenticated response bytes out of the shared Wasm instance at O(min(len, cap)) cost).
+        scratch.fill(0, 0, len < cap ? len : cap);
       }
     }
-    if (!loading && (coldBytes += payload.length) >= CrcWarmupBytes) void prepareAedsCrc();
+    if (!loading && (coldBytes += len) >= CrcWarmupBytes) void prepareAedsCrc();
   }
   return scalarCrc16(payload, crc);
 }
 
 function scalarCrc16(payload: Uint8Array, crc: number): number {
+  const crcTable = getCrcTable();
   let i = 0;
   for (; i + 8 <= payload.length; i += 8) {
     const a = crcTable[7 * 256 + ((crc ^ payload[i]) & 255)]

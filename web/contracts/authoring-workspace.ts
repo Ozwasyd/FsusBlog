@@ -1,10 +1,7 @@
 import { ApiError, encodeFrame, ProtocolError } from './aeds.ts';
 import { request, siteSessionHeader } from './client.ts';
-import {
-  decodeAuthoringWorkspaceGroups, decodeAuthoringWorkspaceLayout, decodeAuthoringWorkspaceSnapshot,
-  encodeAuthoringWorkspaceCommand, encodeAuthoringWorkspaceGroupsCommand, encodeAuthoringWorkspaceLayoutCommand,
-  FrameType, WireLimits, WireRoutes, type AuthoringWorkspaceGroups, type AuthoringWorkspaceGroupsCommand,
-} from './wire.generated.ts';
+import { decodeAuthoringWorkspaceGroups, decodeAuthoringWorkspaceLayout, decodeAuthoringWorkspaceSnapshot, encodeAuthoringWorkspaceCommand, encodeAuthoringWorkspaceGroupsCommand, encodeAuthoringWorkspaceLayoutCommand, type AuthoringWorkspaceGroups, type AuthoringWorkspaceGroupsCommand } from './wire-records-authoring.generated.ts';
+import { FrameType, WireLimits, WireRoutes } from './wire-constants.generated.ts';
 
 export type AuthoringWorkspaceVersion = 1 | 2 | 3;
 type Layout = Omit<AuthoringWorkspaceGroupsCommand, 'schemaVersion' | 'expectedRevision' | 'focusedGroup'> & { focusedGroup: 0 | 1 };

@@ -9,7 +9,7 @@ import {
 import { ApiError } from '../../contracts/aeds'
 import type { AdminSession } from '../../contracts/admin-identity'
 import { executeAdminHandleRename, requestAdminHandleProof, validAdminHandle, type AdminHandleCommand } from '../../contracts/admin-handle'
-import { WireLimits } from '../../contracts/wire.generated'
+import { WireLimits } from '../../contracts/wire-constants.generated'
 import { isAdminIdentityTab, type AdminIdentityTab } from '../adminWorkspaceRoutes'
 import { refreshSession } from '../session'
 import { siteLocale, t, type MessageKey } from '../siteLocale'

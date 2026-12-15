@@ -2,11 +2,9 @@ import { encodeFrame, ProtocolError } from './aeds.ts'
 import { decodePod, isNonZeroUuid, PodReader, PodWriter, writePod } from './binary.ts'
 import { sessionGet, post, sessionPost, siteSessionHeader } from './internal/http.ts'
 import { encodePropertyTextHitRequest, type PropertyTextHitRequest } from './property-text-hit.ts'
-import {
-  decodePropertyCommandReceipt, decodePropertyValueBatchReceipt, encodePropertyWorkspaceRequest, FrameType, WireLimits, WireRoutes,
-  type PropertyDefinitionCommand, type PropertyTextCommand, type PropertyWorkspaceRequest,
-} from './wire.generated.ts'
-export { decodePropertyValueBatchReceipt, type PropertyValueBatchReceipt } from './wire.generated.ts'
+import { decodePropertyCommandReceipt, decodePropertyValueBatchReceipt, encodePropertyWorkspaceRequest, type PropertyDefinitionCommand, type PropertyTextCommand, type PropertyWorkspaceRequest } from './wire-records-authoring.generated.ts'
+import { FrameType, WireLimits, WireRoutes } from './wire-constants.generated.ts'
+export { decodePropertyValueBatchReceipt, type PropertyValueBatchReceipt } from './wire-records-authoring.generated.ts'
 
 export const propertyKinds = ['text', 'number', 'boolean', 'date', 'single-select', 'multi-select', 'article-reference', 'url'] as const
 export type PropertyKind = typeof propertyKinds[number]

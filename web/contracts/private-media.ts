@@ -2,7 +2,7 @@ import { ProtocolError } from './aeds.ts';
 import { decodePod, isNonZeroUuid, toHex } from './binary.ts';
 import { validSiteSessionId } from './client.ts';
 import { post, postEmpty, sessionGet } from './internal/http.ts';
-import { FrameType, WireHeaders, WireLayouts, WireLimits, WireRoutes } from './wire.generated.ts';
+import { FrameType, WireHeaders, WireLayouts, WireLimits, WireRoutes } from './wire-constants.generated.ts';
 
 const minUnixMs = 0;
 const maxUnixMs = 253_402_300_799_999; // 9999-12-31T23:59:59.999Z

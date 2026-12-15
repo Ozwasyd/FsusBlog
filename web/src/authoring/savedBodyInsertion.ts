@@ -1,7 +1,7 @@
 import { createMarkdownSourceCoordinateMap } from '@ozwasyd/fsusui/markdown'
 import type { MarkdownEditorTransactionEvent } from '@ozwasyd/fsusui/markdown'
 import type { BodyEdit } from '../../contracts/article-body-insertion'
-import { WireLimits } from '../../contracts/wire.generated'
+import { WireLimits } from '../../contracts/wire-constants.generated'
 import { restoreCrlf, validBoundary } from './sourceCoordinates'
 
 export function captureBodyEdits(source: string, model: string, crlf: boolean,

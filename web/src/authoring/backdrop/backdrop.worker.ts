@@ -1,24 +1,45 @@
 import { compileBackdropSource } from './compiler.ts'
 import type { BackdropCompileResult, BackdropSource } from './types.ts'
-import { compileBackdropWithWasm, initBackdropWasm, isBackdropWasmReady } from './wasmKernel.ts'
+import {
+  compileBackdropWithWasm,
+  initBackdropWasm,
+  initBackdropWasmFromModule,
+  isBackdropWasmReady,
+} from './wasmKernel.ts'
 
-export interface BackdropWorkerRequest {
-  readonly id: number
-  readonly source: BackdropSource
-  readonly deadlineMs: number
-}
+export type BackdropWorkerRequest =
+  | {
+      readonly kind: 'init'
+      readonly wasmModule: WebAssembly.Module
+    }
+  | {
+      readonly kind?: 'compile'
+      readonly id: number
+      readonly source: BackdropSource
+      readonly deadlineMs: number
+      readonly wasmModule?: WebAssembly.Module
+    }
 
 export interface BackdropWorkerResponse {
   readonly id: number
   readonly result: BackdropCompileResult
 }
 
-// Kick off eager ~1ms wasm32 instantiation as soon as the worker spawns.
-const wasmBoot = initBackdropWasm().catch(() => false)
+let wasmBoot: Promise<boolean> | null = null
 
 self.onmessage = async (event: MessageEvent<BackdropWorkerRequest>) => {
-  const { id, source, deadlineMs } = event.data
+  const msg = event.data
+  if (msg.kind === 'init') {
+    if (!wasmBoot && !isBackdropWasmReady()) {
+      wasmBoot = initBackdropWasmFromModule(msg.wasmModule).catch(() => false)
+    }
+    return
+  }
+  const { id, source, deadlineMs, wasmModule } = msg
   if (!isBackdropWasmReady()) {
+    if (!wasmBoot) {
+      wasmBoot = (wasmModule ? initBackdropWasmFromModule(wasmModule) : initBackdropWasm()).catch(() => false)
+    }
     await wasmBoot
   }
   const result = compileBackdropWithWasm(source) ?? compileBackdropSource(source, { deadlineMs })

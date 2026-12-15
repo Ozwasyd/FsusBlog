@@ -4,7 +4,7 @@ import { computed, onBeforeUnmount, ref, type InputHTMLAttributes } from 'vue'
 import { FsusAlert, FsusButton, FsusInput, FsusRadio, FsusRadioGroup } from '@ozwasyd/fsusui'
 import { ApiError } from '../../contracts/aeds'
 import { cancelSubscription, enrollSubscription, type SubscriptionChannel } from '../../contracts/subscription-preference'
-import { WireLimits } from '../../contracts/wire.generated'
+import { WireLimits } from '../../contracts/wire-constants.generated'
 
 const emailInputAttrs = { id: 'subscription-email' } satisfies InputHTMLAttributes
 const proofInputAttrs = {

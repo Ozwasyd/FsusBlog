@@ -1,5 +1,5 @@
 import { ApiError, decodeApiError, readFrame, encodeFrame, ProtocolError } from './aeds.ts';
-import { FrameType } from './wire.generated.ts';
+import { FrameType } from './wire-constants.generated.ts';
 
 const AEDS_CONTENT_TYPE = 'application/octet-stream';
 const utf8Encoder = new TextEncoder();

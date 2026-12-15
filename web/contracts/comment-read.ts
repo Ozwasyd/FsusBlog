@@ -1,6 +1,6 @@
 import { decodePod, isValidUnixMs, PodReader, ProtocolError } from './binary.ts';
 import { request } from './client.ts';
-import { FrameType, WireHeaders, WireRoutes, WireLimits } from './wire.generated.ts';
+import { FrameType, WireHeaders, WireRoutes, WireLimits } from './wire-constants.generated.ts';
 
 export type CommentAuthor = {
   mode: 'public' | 'legacy_server_visible_pseudonymous' | 'zk_anonymous';

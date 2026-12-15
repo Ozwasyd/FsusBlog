@@ -3,7 +3,7 @@ import { computed, onUnmounted, ref, watch, type InputHTMLAttributes } from 'vue
 import { FsusAlert, FsusButton, FsusInput, FsusSkeleton } from '@ozwasyd/fsusui'
 import { ApiError } from '../../contracts/client'
 import { readSiteDisplayName, updateSiteDisplayName, validSiteDisplayName } from '../../contracts/site-display-name'
-import { WireLimits } from '../../contracts/wire.generated'
+import { WireLimits } from '../../contracts/wire-constants.generated'
 import SecuritySectionCard from '../components/SecuritySectionCard.vue'
 import { useDelayedBusy } from '../delayedBusy'
 import { currentSession, identityEpoch } from '../session'

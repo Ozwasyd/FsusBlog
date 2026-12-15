@@ -1,13 +1,7 @@
 import { encodeFrame, ProtocolError } from './aeds.ts';
 import { post, request } from './internal/http.ts';
-import {
-  decodeSiteDisplayNameState,
-  encodeSiteDisplayNameCommand,
-  FrameType,
-  WireHeaders,
-  WireLimits,
-  WireRoutes,
-} from './wire.generated.ts';
+import { decodeSiteDisplayNameState, encodeSiteDisplayNameCommand } from './wire-records-account.generated.ts';
+import { FrameType, WireHeaders, WireLimits, WireRoutes } from './wire-constants.generated.ts';
 
 const encoder = new TextEncoder();
 const controlChars = /[\u0000-\u001F\u007F-\u009F]/;

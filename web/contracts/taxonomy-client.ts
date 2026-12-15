@@ -3,9 +3,8 @@ import { encodeFrame } from './aeds.ts';
 import { post, request } from './internal/http.ts';
 import { decodeArticleList } from './public-articles.ts';
 import { decodeTaxonomyList, decodeTaxonomyMetadata, type TaxonomyKind } from './taxonomy.ts';
-import {
-  decodeDraftTaxonomy, encodeTaxonomyAssignment, FrameType, type TaxonomyAssignment, WireLimits, WireRoutes,
-} from './wire.generated.ts';
+import { decodeDraftTaxonomy, encodeTaxonomyAssignment, type TaxonomyAssignment } from './wire-records-authoring.generated.ts';
+import { FrameType, WireLimits, WireRoutes } from './wire-constants.generated.ts';
 
 export { type TaxonomyKind, type TaxonomyMetadata } from './taxonomy.ts';
 export type TaxonomySelection = Readonly<{ categoryId: number | null; tagIds: readonly number[] }>;

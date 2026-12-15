@@ -2,7 +2,8 @@ import { encodePod, ProtocolError } from './aeds.ts';
 import { dataView, toHex, ZERO_UUID } from './binary.ts';
 import { validSiteSessionId, type Draft } from './client.ts';
 import { post, request } from './internal/http.ts';
-import { decodeDraft, FrameType, WireHeaders, WireLimits, WireRoutes } from './wire.generated.ts';
+import { decodeDraft } from './wire-records-authoring.generated.ts';
+import { FrameType, WireHeaders, WireLimits, WireRoutes } from './wire-constants.generated.ts';
 
 import type { Article } from './public-articles.ts';
 
