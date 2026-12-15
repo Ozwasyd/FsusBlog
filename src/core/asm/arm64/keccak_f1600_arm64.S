@@ -2808,6 +2808,367 @@ L_hbatch3_loop:
 L_hbatch3_ret:
     ret
 
+// -----------------------------------------------------------------------------
+// void fsus_shake128_x3_nblocks_arm64(const Shake128X3Args* args)
+//   Hybrid 3-way register-resident SHAKE128(rho || lo(ij) || hi(ij)) squeezing
+//   nblocks*168 bytes per lane (2 NEON FEAT_SHA3 + 1 Scalar GPR concurrent).
+//   Exact multiple for ML-KEM-768 (3x3 = 9 = 3x3) and ML-DSA-65 (6x5 = 30 = 10x3).
+//   Shake128X3Args layout:
+//     +0: rho, +8: out0, +16: out1, +24: out2, +32: st2_out, +40: st1_out,
+//     +48: ij0(u32), +52: ij1(u32), +56: ij2(u32), +60: nblocks(u32)
+// -----------------------------------------------------------------------------
+    .p2align 4
+    .globl SYM(fsus_shake128_x3_nblocks_arm64)
+SYM(fsus_shake128_x3_nblocks_arm64):
+    ldr     w9, [x0, #60]
+    cbz     w9, L_shk128x3_ret
+
+    sub     sp, sp, #272
+    stp     x19, x20, [sp, #96]
+    stp     x21, x22, [sp, #112]
+    stp     x23, x24, [sp, #128]
+    stp     x25, x26, [sp, #144]
+    stp     x27, x28, [sp, #160]
+    stp     d8,  d9,  [sp, #176]
+    stp     d10, d11, [sp, #192]
+    stp     d12, d13, [sp, #208]
+    stp     d14, d15, [sp, #224]
+    stp     x29, x30, [sp, #240]
+
+    str     x0, [sp, #56]
+    mov     x28, x0
+    str     x9, [sp, #88]
+
+    ldr     x26, [x28, #8]
+    ldr     x27, [x28, #16]
+    str     x26, [sp, #64]
+    str     x27, [sp, #72]
+    ldr     x26, [x28, #24]
+    str     x26, [sp, #80]
+
+    ldr     x26, [x28, #0]
+    ldp     x0,  x1,  [x26]
+    ldp     x2,  x3,  [x26, #16]
+    dup     v0.2d, x0
+    dup     v1.2d, x1
+    dup     v2.2d, x2
+    dup     v3.2d, x3
+
+    ldr     w26, [x28, #48]
+    ldr     w27, [x28, #52]
+    ldr     w4,  [x28, #56]
+    and     x26, x26, #0xFFFF
+    and     x27, x27, #0xFFFF
+    and     x4,  x4,  #0xFFFF
+    movz    w11, #0x001F, lsl #16
+    orr     x26, x26, x11
+    orr     x27, x27, x11
+    orr     x4,  x4,  x11
+    fmov    d4,  x26
+    ins     v4.d[1], x27
+
+    mov     x5,  #0
+    mov     x6,  #0
+    mov     x7,  #0
+    mov     x8,  #0
+    mov     x9,  #0
+    mov     x10, #0
+    mov     x11, #0
+    mov     x12, #0
+    mov     x13, #0
+    mov     x14, #0
+    mov     x15, #0
+    mov     x16, #0
+    mov     x17, #0
+    mov     x19, #0
+    mov     x20, #0
+    movz    x21, #0x8000, lsl #48
+    mov     x22, #0
+    mov     x23, #0
+    mov     x24, #0
+    mov     x25, #0
+
+    movi    v5.16b,  #0
+    movi    v6.16b,  #0
+    movi    v7.16b,  #0
+    movi    v8.16b,  #0
+    movi    v9.16b,  #0
+    movi    v10.16b, #0
+    movi    v11.16b, #0
+    movi    v12.16b, #0
+    movi    v13.16b, #0
+    movi    v14.16b, #0
+    movi    v15.16b, #0
+    movi    v16.16b, #0
+    movi    v17.16b, #0
+    movi    v18.16b, #0
+    movi    v19.16b, #0
+    dup     v20.2d,  x21
+    movi    v21.16b, #0
+    movi    v22.16b, #0
+    movi    v23.16b, #0
+    movi    v24.16b, #0
+
+    .p2align 4
+L_shk128x3_blk:
+    bl      L_keccak_f1600_x3_core
+    ldr     x26, [sp, #64]
+    ldr     x27, [sp, #72]
+    ldr     x28, [sp, #80]
+    STORE_X2_PAIR v0,  v1,  x26, x27
+    STORE_X2_PAIR v2,  v3,  x26, x27
+    STORE_X2_PAIR v4,  v5,  x26, x27
+    STORE_X2_PAIR v6,  v7,  x26, x27
+    STORE_X2_PAIR v8,  v9,  x26, x27
+    STORE_X2_PAIR v10, v11, x26, x27
+    STORE_X2_PAIR v12, v13, x26, x27
+    STORE_X2_PAIR v14, v15, x26, x27
+    STORE_X2_PAIR v16, v17, x26, x27
+    STORE_X2_PAIR v18, v19, x26, x27
+    str     d20, [x26], #8
+    ext     v25.16b, v20.16b, v20.16b, #8
+    str     d25, [x27], #8
+    stp     x0,  x1,  [x28, #0]
+    stp     x2,  x3,  [x28, #16]
+    stp     x4,  x5,  [x28, #32]
+    stp     x6,  x7,  [x28, #48]
+    stp     x8,  x9,  [x28, #64]
+    stp     x10, x11, [x28, #80]
+    stp     x12, x13, [x28, #96]
+    stp     x14, x15, [x28, #112]
+    stp     x16, x17, [x28, #128]
+    stp     x19, x20, [x28, #144]
+    str     x21,      [x28, #160]
+    add     x28, x28, #168
+    str     x26, [sp, #64]
+    str     x27, [sp, #72]
+    str     x28, [sp, #80]
+    ldr     x26, [sp, #88]
+    subs    x26, x26, #1
+    str     x26, [sp, #88]
+    b.ne    L_shk128x3_blk
+
+    ldr     x28, [sp, #56]
+    ldr     x26, [x28, #32]
+    cbz     x26, L_shk128x3_st1
+    st1     {v0.2d,  v1.2d,  v2.2d,  v3.2d},  [x26], #64
+    st1     {v4.2d,  v5.2d,  v6.2d,  v7.2d},  [x26], #64
+    st1     {v8.2d,  v9.2d,  v10.2d, v11.2d}, [x26], #64
+    st1     {v12.2d, v13.2d, v14.2d, v15.2d}, [x26], #64
+    st1     {v16.2d, v17.2d, v18.2d, v19.2d}, [x26], #64
+    st1     {v20.2d, v21.2d, v22.2d, v23.2d}, [x26], #64
+    st1     {v24.2d}, [x26]
+
+L_shk128x3_st1:
+    ldr     x26, [x28, #40]
+    cbz     x26, L_shk128x3_done
+    stp     x0,  x1,  [x26, #0]
+    stp     x2,  x3,  [x26, #16]
+    stp     x4,  x5,  [x26, #32]
+    stp     x6,  x7,  [x26, #48]
+    stp     x8,  x9,  [x26, #64]
+    stp     x10, x11, [x26, #80]
+    stp     x12, x13, [x26, #96]
+    stp     x14, x15, [x26, #112]
+    stp     x16, x17, [x26, #128]
+    stp     x19, x20, [x26, #144]
+    stp     x21, x22, [x26, #160]
+    stp     x23, x24, [x26, #176]
+    str     x25,      [x26, #192]
+
+L_shk128x3_done:
+    ldp     x29, x30, [sp, #240]
+    ldp     d14, d15, [sp, #224]
+    ldp     d12, d13, [sp, #208]
+    ldp     d10, d11, [sp, #192]
+    ldp     d8,  d9,  [sp, #176]
+    ldp     x27, x28, [sp, #160]
+    ldp     x25, x26, [sp, #144]
+    ldp     x23, x24, [sp, #128]
+    ldp     x21, x22, [sp, #112]
+    ldp     x19, x20, [sp, #96]
+    add     sp, sp, #272
+L_shk128x3_ret:
+    ret
+
+// -----------------------------------------------------------------------------
+// void fsus_slh_wots_steps_x3_pub_arm64(const SlhWotsSteps3Args* args)
+//   Hybrid 3-way public WOTS+ chain advancer (SLH-DSA-SHAKE-192s Verify).
+//   SlhWotsSteps3Args layout:
+//     +0: pk_seed, +8: adrs0, +16: adrs1, +24: adrs2,
+//     +32: val0, +40: val1, +48: val2,
+//     +56: start0(u32), +60: start1(u32), +64: start2(u32), +68: steps(u32)
+// -----------------------------------------------------------------------------
+    .p2align 4
+    .globl SYM(fsus_slh_wots_steps_x3_pub_arm64)
+SYM(fsus_slh_wots_steps_x3_pub_arm64):
+    ldr     w9, [x0, #68]
+    cbz     w9, L_wsteps3_ret
+
+    sub     sp, sp, #384
+    stp     x19, x20, [sp, #224]
+    stp     x21, x22, [sp, #240]
+    stp     x23, x24, [sp, #256]
+    stp     x25, x26, [sp, #272]
+    stp     x27, x28, [sp, #288]
+    stp     d8,  d9,  [sp, #304]
+    stp     d10, d11, [sp, #320]
+    stp     d12, d13, [sp, #336]
+    stp     d14, d15, [sp, #352]
+    stp     x29, x30, [sp, #368]
+
+    str     x0, [sp, #56]
+    mov     x28, x0
+    str     x9, [sp, #64]
+
+    // Cache pk_seed (24B) onto [sp, #72..95]
+    ldr     x26, [x28, #0]
+    ldp     x0,  x1,  [x26]
+    ldr     x2,       [x26, #16]
+    stp     x0,  x1,  [sp, #72]
+    str     x2,       [sp, #88]
+
+    // Pre-zip adrs0/adrs1 onto [sp, #96..159] and cache adrs2 onto [sp, #160..191]
+    ldr     x26, [x28, #8]
+    ldr     x27, [x28, #16]
+    ld1     {v25.2d, v26.2d}, [x26]
+    ld1     {v27.2d, v28.2d}, [x27]
+    zip1    v3.2d, v25.2d, v27.2d
+    zip2    v4.2d, v25.2d, v27.2d
+    zip1    v5.2d, v26.2d, v28.2d
+    zip2    v6.2d, v26.2d, v28.2d
+    stp     q3, q4, [sp, #96]
+    stp     q5, q6, [sp, #128]
+    ldr     x26, [x28, #24]
+    ldp     x3,  x4,  [x26]
+    ldp     x5,  x6,  [x26, #16]
+    stp     x3,  x4,  [sp, #160]
+    stp     x5,  x6,  [sp, #176]
+
+    // Cache start0, start1, start2 onto [sp, #192..208]
+    ldr     w26, [x28, #56]
+    ldr     w27, [x28, #60]
+    ldr     w9,  [x28, #64]
+    str     x26, [sp, #192]
+    str     x27, [sp, #200]
+    str     x9,  [sp, #208]
+
+    // Load initial val0, val1 -> v0..v2 and val2 -> x0..x2
+    ldr     x26, [x28, #32]
+    ldr     x27, [x28, #40]
+    ldp     d25, d26, [x26]
+    ldr     d27,      [x26, #16]
+    ldp     d28, d29, [x27]
+    ldr     d30,      [x27, #16]
+    zip1    v0.2d, v25.2d, v28.2d
+    zip1    v1.2d, v26.2d, v29.2d
+    zip1    v2.2d, v27.2d, v30.2d
+    ldr     x26, [x28, #48]
+    ldp     x0,  x1,  [x26]
+    ldr     x2,       [x26, #16]
+
+    .p2align 4
+L_wsteps3_loop:
+    mov     v7.16b, v0.16b
+    mov     v8.16b, v1.16b
+    mov     v9.16b, v2.16b
+    mov     x7,  x0
+    mov     x8,  x1
+    mov     x9,  x2
+
+    ldp     x0,  x1,  [sp, #72]
+    ldr     x2,       [sp, #88]
+    dup     v0.2d, x0
+    dup     v1.2d, x1
+    dup     v2.2d, x2
+
+    ldp     q3, q4, [sp, #96]
+    ldp     q5, q6, [sp, #128]
+    ldp     x3, x4, [sp, #160]
+    ldp     x5, x6, [sp, #176]
+
+    ldr     x26, [sp, #192]
+    ldr     x27, [sp, #200]
+    ldr     x28, [sp, #208]
+    lsl     x10, x26, #56
+    lsl     x11, x27, #56
+    fmov    d29, x10
+    ins     v29.d[1], x11
+    orr     v6.16b, v6.16b, v29.16b
+    orr     x6, x6, x28, lsl #56
+    add     x26, x26, #1
+    add     x27, x27, #1
+    add     x28, x28, #1
+    str     x26, [sp, #192]
+    str     x27, [sp, #200]
+    str     x28, [sp, #208]
+
+    mov     x10, #0x1F
+    dup     v10.2d, x10
+    mov     x11, #0
+    mov     x12, #0
+    mov     x13, #0
+    mov     x14, #0
+    mov     x15, #0
+    movz    x16, #0x8000, lsl #48
+    dup     v16.2d, x16
+    mov     x17, #0
+    mov     x19, #0
+    mov     x20, #0
+    mov     x21, #0
+    mov     x22, #0
+    mov     x23, #0
+    mov     x24, #0
+    mov     x25, #0
+    movi    v11.16b, #0
+    movi    v12.16b, #0
+    movi    v13.16b, #0
+    movi    v14.16b, #0
+    movi    v15.16b, #0
+    movi    v17.16b, #0
+    movi    v18.16b, #0
+    movi    v19.16b, #0
+    movi    v20.16b, #0
+    movi    v21.16b, #0
+    movi    v22.16b, #0
+    movi    v23.16b, #0
+    movi    v24.16b, #0
+
+    bl      L_keccak_f1600_x3_core
+
+    ldr     x26, [sp, #64]
+    subs    x26, x26, #1
+    str     x26, [sp, #64]
+    b.ne    L_wsteps3_loop
+
+    ldr     x28, [sp, #56]
+    ldr     x26, [x28, #32]
+    ldr     x27, [x28, #40]
+    uzp1    v25.2d, v0.2d, v1.2d
+    uzp2    v26.2d, v0.2d, v1.2d
+    str     q25, [x26]
+    str     d2,  [x26, #16]
+    str     q26, [x27]
+    ext     v27.16b, v2.16b, v2.16b, #8
+    str     d27, [x27, #16]
+    ldr     x26, [x28, #48]
+    stp     x0,  x1,  [x26]
+    str     x2,       [x26, #16]
+
+    ldp     x29, x30, [sp, #368]
+    ldp     d14, d15, [sp, #352]
+    ldp     d12, d13, [sp, #336]
+    ldp     d10, d11, [sp, #320]
+    ldp     d8,  d9,  [sp, #304]
+    ldp     x27, x28, [sp, #288]
+    ldp     x25, x26, [sp, #272]
+    ldp     x23, x24, [sp, #256]
+    ldp     x21, x22, [sp, #240]
+    ldp     x19, x20, [sp, #224]
+    add     sp, sp, #384
+L_wsteps3_ret:
+    ret
+
 #if defined(__APPLE__)
     .section __TEXT,__const
 #else

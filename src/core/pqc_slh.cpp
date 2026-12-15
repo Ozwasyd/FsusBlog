@@ -72,6 +72,20 @@ struct SlhWots3Args {
     std::uint8_t* out1;
     std::uint8_t* out2;
 };
+struct SlhWotsSteps3Args {
+    const std::uint8_t* pk_seed;
+    const std::uint8_t* adrs0;
+    const std::uint8_t* adrs1;
+    const std::uint8_t* adrs2;
+    std::uint8_t* val0;
+    std::uint8_t* val1;
+    std::uint8_t* val2;
+    std::uint32_t start0;
+    std::uint32_t start1;
+    std::uint32_t start2;
+    std::uint32_t steps;
+};
+extern "C" void fsus_slh_wots_steps_x3_pub_arm64(const SlhWotsSteps3Args* args) noexcept;
 extern "C" void fsus_slh_wots_chain_x3_arm64(const SlhWots3Args* args) noexcept;
 extern "C" void fsus_slh_fors_leaf_x3_arm64(const SlhWots3Args* args) noexcept;
 extern "C" void fsus_slh_wots_leaf_x3_arm64(
@@ -383,11 +397,38 @@ void wots_chain(
         for (std::uint32_t j = 0; j < bcnt[r]; ++j) order[n++] = buckets[r][j];
     }
 
-    Adrs a0 = hash_adrs_base, a1 = hash_adrs_base;
-    // Pair adjacent chains: since sorted by remaining steps, paired lengths are equal ~90% of the time!
+    Adrs a0 = hash_adrs_base, a1 = hash_adrs_base, a2 = hash_adrs_base;
+    // Group adjacent chains in triples (3-way hybrid NEON+Scalar) on public verify, else pairs (2-way).
     std::uint32_t rem_chains[kLen];
     std::size_t rem_n = 0;
-    for (std::size_t i = 0; i + 1 < n; i += 2) {
+    std::size_t i = 0;
+    if (public_verify) {
+        for (; i + 2 < n; i += 3) {
+            const std::uint32_t c0 = order[i];
+            const std::uint32_t c1 = order[i + 1];
+            const std::uint32_t c2 = order[i + 2];
+            const std::uint32_t r0 = target[c0] - pos[c0];
+            const std::uint32_t r1 = target[c1] - pos[c1];
+            const std::uint32_t r2 = target[c2] - pos[c2];
+            const std::uint32_t common = std::min({r0, r1, r2});
+            adrs_set_chain(a0, c0);
+            adrs_set_chain(a1, c1);
+            adrs_set_chain(a2, c2);
+            const SlhWotsSteps3Args args{
+                pk_seed, a0.data(), a1.data(), a2.data(),
+                chain_buf + c0 * kN, chain_buf + c1 * kN, chain_buf + c2 * kN,
+                pos[c0], pos[c1], pos[c2], common
+            };
+            fsus_slh_wots_steps_x3_pub_arm64(&args);
+            pos[c0] += common;
+            pos[c1] += common;
+            pos[c2] += common;
+            if (pos[c0] < target[c0]) rem_chains[rem_n++] = c0;
+            if (pos[c1] < target[c1]) rem_chains[rem_n++] = c1;
+            if (pos[c2] < target[c2]) rem_chains[rem_n++] = c2;
+        }
+    }
+    for (; i + 1 < n; i += 2) {
         const std::uint32_t c0 = order[i];
         const std::uint32_t c1 = order[i + 1];
         const std::uint32_t r0 = target[c0] - pos[c0];
@@ -404,9 +445,34 @@ void wots_chain(
         if (pos[c0] < target[c0]) rem_chains[rem_n++] = c0;
         if (pos[c1] < target[c1]) rem_chains[rem_n++] = c1;
     }
-    if ((n & 1u) != 0u) rem_chains[rem_n++] = order[n - 1];
+    if (i < n) rem_chains[rem_n++] = order[i];
 
-    // Pair any leftover 1-step tails 2-way!
+    // Pair any leftover tails 3-way (public verify) then 2-way!
+    while (public_verify && rem_n >= 3) {
+        const std::uint32_t c0 = rem_chains[rem_n - 1];
+        const std::uint32_t c1 = rem_chains[rem_n - 2];
+        const std::uint32_t c2 = rem_chains[rem_n - 3];
+        const std::uint32_t r0 = target[c0] - pos[c0];
+        const std::uint32_t r1 = target[c1] - pos[c1];
+        const std::uint32_t r2 = target[c2] - pos[c2];
+        const std::uint32_t common = std::min({r0, r1, r2});
+        adrs_set_chain(a0, c0);
+        adrs_set_chain(a1, c1);
+        adrs_set_chain(a2, c2);
+        const SlhWotsSteps3Args args{
+            pk_seed, a0.data(), a1.data(), a2.data(),
+            chain_buf + c0 * kN, chain_buf + c1 * kN, chain_buf + c2 * kN,
+            pos[c0], pos[c1], pos[c2], common
+        };
+        fsus_slh_wots_steps_x3_pub_arm64(&args);
+        pos[c0] += common;
+        pos[c1] += common;
+        pos[c2] += common;
+        rem_n -= 3;
+        if (pos[c0] < target[c0]) rem_chains[rem_n++] = c0;
+        if (pos[c1] < target[c1]) rem_chains[rem_n++] = c1;
+        if (pos[c2] < target[c2]) rem_chains[rem_n++] = c2;
+    }
     while (rem_n >= 2) {
         const std::uint32_t c0 = rem_chains[rem_n - 1];
         const std::uint32_t c1 = rem_chains[rem_n - 2];

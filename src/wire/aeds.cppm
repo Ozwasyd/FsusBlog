@@ -111,24 +111,25 @@ public:
     }
 
     [[nodiscard]] static std::vector<std::uint8_t> seal_writer(Writer&& w, FrameType type) {
-        if (w.using_heap() && w.reserved_header() == HeaderSize) {
+        if (w.reserved_header() == HeaderSize) [[likely]] {
             auto span = w.full_frame_span();
             const std::size_t payload_len = span.size() - HeaderSize;
             if (!known(type) || payload_len > limits::MaxPayloadBytes) [[unlikely]] {
                 throw ProtocolError("Unsupported AEDS type or payload size");
             }
             write_header(span.data(), type, std::span<const std::uint8_t>(span.data() + HeaderSize, payload_len));
-            return w.take_buffer();
+            if (w.using_heap()) return w.take_buffer();
+            std::vector<std::uint8_t> frame(span.data(), span.data() + span.size());
+            w.reset();
+            return frame;
         }
-        // An inline writer still needs an owned destination. Stamp its header
-        // in the destination so only the payload needs to be copied.
         auto frame = encode(type, w.written());
         w.reset();
         return frame;
     }
 
     [[nodiscard]] static std::vector<std::uint8_t> encode(FrameType type, std::span<const std::uint8_t> payload) {
-        if (!known(type) || payload.size() > limits::MaxPayloadBytes) {
+        if (!known(type) || payload.size() > limits::MaxPayloadBytes) [[unlikely]] {
             throw ProtocolError("Unsupported AEDS type or payload size");
         }
         if (payload.size() > Writer::InlineCap) return encode_large(type, payload, {});
@@ -139,7 +140,7 @@ public:
     }
 
     [[nodiscard]] static std::vector<std::uint8_t> encode(FrameType type, std::span<const std::uint8_t> prefix, std::span<const std::uint8_t> tail) {
-        if (!known(type) || prefix.size() > limits::MaxPayloadBytes || tail.size() > limits::MaxPayloadBytes - prefix.size()) {
+        if (!known(type) || prefix.size() > limits::MaxPayloadBytes || tail.size() > limits::MaxPayloadBytes - prefix.size()) [[unlikely]] {
             throw ProtocolError("Unsupported AEDS type or payload size");
         }
         const auto size = prefix.size() + tail.size();

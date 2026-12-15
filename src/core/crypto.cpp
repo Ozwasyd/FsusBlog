@@ -465,36 +465,126 @@ std::array<std::uint8_t, 32> Sha256::finalize() noexcept {
     return out;
 }
 
+namespace {
+
+[[gnu::always_inline]] inline void sha_store16_u64(std::uint8_t* dst, std::uint64_t lo, std::uint64_t hi) noexcept {
+#if defined(__aarch64__) || defined(__ARM_NEON)
+    const uint64x2_t v = vcombine_u64(vcreate_u64(lo), vcreate_u64(hi));
+    vst1q_u8(dst, vreinterpretq_u8_u64(v));
+#elif defined(__SSE2__)
+    _mm_store_si128(reinterpret_cast<__m128i*>(dst), _mm_set_epi64x(static_cast<long long>(hi), static_cast<long long>(lo)));
+#else
+    std::memcpy(dst, &lo, 8);
+    std::memcpy(dst + 8, &hi, 8);
+#endif
+}
+
+[[gnu::always_inline]] inline void sha_copy16_aligned(std::uint8_t* dst, const std::uint8_t* src) noexcept {
+#if defined(__aarch64__) || defined(__ARM_NEON)
+    vst1q_u8(dst, vld1q_u8(src));
+#elif defined(__SSE2__)
+    _mm_store_si128(reinterpret_cast<__m128i*>(dst), _mm_loadu_si128(reinterpret_cast<const __m128i*>(src)));
+#else
+    std::memcpy(dst, src, 16);
+#endif
+}
+
+[[gnu::always_inline]] inline void sha_load_tail_pad(const std::uint8_t* tp, std::size_t tail, std::uint64_t& lo, std::uint64_t& hi) noexcept {
+    lo = 0;
+    hi = 0;
+    if (tail >= 8) {
+        std::memcpy(&lo, tp, 8);
+        const std::size_t rem = tail - 8;
+        if (rem >= 4) {
+            std::uint32_t w4;
+            std::memcpy(&w4, tp + 8, 4);
+            hi = w4;
+            for (std::size_t k = 4; k < rem; ++k) hi |= static_cast<std::uint64_t>(tp[8 + k]) << (k * 8);
+        } else {
+            for (std::size_t k = 0; k < rem; ++k) hi |= static_cast<std::uint64_t>(tp[8 + k]) << (k * 8);
+        }
+        hi |= 0x80ULL << (rem * 8);
+    } else {
+        if (tail >= 4) {
+            std::uint32_t w4;
+            std::memcpy(&w4, tp, 4);
+            lo = w4;
+            for (std::size_t k = 4; k < tail; ++k) lo |= static_cast<std::uint64_t>(tp[k]) << (k * 8);
+        } else {
+            for (std::size_t k = 0; k < tail; ++k) lo |= static_cast<std::uint64_t>(tp[k]) << (k * 8);
+        }
+        lo |= 0x80ULL << (tail * 8);
+    }
+}
+
+// Pack 0..119 bytes + 0x80 + 64-bit BE length into 1 or 2 aligned 64-byte SHA-256 blocks using strictly
+// aligned 16-byte SIMD stores (zero _memcpy/_bzero dyld stubs, zero Apple M1 STLF hazard).
+[[gnu::always_inline]] inline std::size_t pack_sha256_blocks(
+    std::uint8_t* blk, const std::uint8_t* ptr, std::size_t rem, std::uint64_t bit_len) noexcept {
+    const std::size_t full_chunks = rem >> 4;
+    const std::size_t tail = rem & 15u;
+    for (std::size_t c = 0; c < full_chunks; ++c) {
+        sha_copy16_aligned(blk + (c << 4), ptr + (c << 4));
+    }
+    std::uint64_t lo, hi;
+    sha_load_tail_pad(ptr + (full_chunks << 4), tail, lo, hi);
+    const std::uint64_t len_be = std::byteswap(bit_len);
+    if (rem < 56) {
+        if (full_chunks == 3) {
+            sha_store16_u64(blk + 48, lo, len_be);
+        } else {
+            sha_store16_u64(blk + (full_chunks << 4), lo, hi);
+            for (std::size_t c = full_chunks + 1; c < 3; ++c) sha_store16_u64(blk + (c << 4), 0, 0);
+            sha_store16_u64(blk + 48, 0, len_be);
+        }
+        return 1;
+    }
+    if (full_chunks == 7) {
+        sha_store16_u64(blk + 112, lo, len_be);
+    } else {
+        sha_store16_u64(blk + (full_chunks << 4), lo, hi);
+        for (std::size_t c = full_chunks + 1; c < 7; ++c) sha_store16_u64(blk + (c << 4), 0, 0);
+        sha_store16_u64(blk + 112, 0, len_be);
+    }
+    return 2;
+}
+
+// Pack 0..239 bytes + 0x80 + 128-bit BE length into 1 or 2 aligned 128-byte SHA-512/384 blocks using strictly
+// aligned 16-byte SIMD stores matching fsus_sha512_blocks_arm64's ld1 {v16..v23} width (zero STLF stalls).
+[[gnu::always_inline]] inline std::size_t pack_sha512_blocks(
+    std::uint8_t* blk, const std::uint8_t* ptr, std::size_t rem, std::uint64_t bits_hi, std::uint64_t bits_lo) noexcept {
+    const std::size_t full_chunks = rem >> 4;
+    const std::size_t tail = rem & 15u;
+    for (std::size_t c = 0; c < full_chunks; ++c) {
+        sha_copy16_aligned(blk + (c << 4), ptr + (c << 4));
+    }
+    std::uint64_t lo, hi;
+    sha_load_tail_pad(ptr + (full_chunks << 4), tail, lo, hi);
+    sha_store16_u64(blk + (full_chunks << 4), lo, hi);
+    const std::size_t len_chunk = (rem < 112) ? 7uz : 15uz;
+    for (std::size_t c = full_chunks + 1; c < len_chunk; ++c) {
+        sha_store16_u64(blk + (c << 4), 0, 0);
+    }
+    sha_store16_u64(blk + (len_chunk << 4), std::byteswap(bits_hi), std::byteswap(bits_lo));
+    return (rem < 112) ? 1uz : 2uz;
+}
+
+} // namespace
+
 std::array<std::uint8_t, 32> Sha256::hash(std::span<const std::uint8_t> data) noexcept {
     auto st = kSha256Iv;
     const std::size_t len = data.size();
     const std::uint8_t* ptr = data.data();
     const std::uint64_t bit_len = static_cast<std::uint64_t>(len) * 8ULL;
     alignas(16) std::uint8_t blk[128];
-    if (len < 56) {
-        if (len > 0) std::memcpy(blk, ptr, len);
-        blk[len] = 0x80u;
-        if (len < 55) std::memset(blk + len + 1, 0, 55 - len);
-        write_u64_be(blk + 56, bit_len);
-        sha256_compress_blocks(st, blk, 1);
-    } else if (len <= 119) {
-        std::memcpy(blk, ptr, len);
-        blk[len] = 0x80u;
-        if (len < 119) std::memset(blk + len + 1, 0, 119 - len);
-        write_u64_be(blk + 120, bit_len);
-        sha256_compress_blocks(st, blk, 2);
+    if (len <= 119) {
+        const std::size_t nblocks = pack_sha256_blocks(blk, ptr, len, bit_len);
+        sha256_compress_blocks(st, blk, nblocks);
     } else {
         const std::size_t full_blocks = len >> 6;
         sha256_compress_blocks(st, ptr, full_blocks);
         const std::size_t off = full_blocks << 6;
-        const std::size_t rem = len - off;
-        if (rem > 0) std::memcpy(blk, ptr + off, rem);
-        blk[rem] = 0x80u;
-        const std::size_t nblocks = (rem < 56) ? 1uz : 2uz;
-        const std::size_t end = nblocks << 6;
-        const std::size_t zlen = (end - 8) - (rem + 1);
-        if (zlen > 0) std::memset(blk + rem + 1, 0, zlen);
-        write_u64_be(blk + end - 8, bit_len);
+        const std::size_t nblocks = pack_sha256_blocks(blk, ptr + off, len - off, bit_len);
         sha256_compress_blocks(st, blk, nblocks);
     }
     std::array<std::uint8_t, 32> out{};
@@ -567,33 +657,14 @@ std::array<std::uint8_t, 64> Sha512::hash(std::span<const std::uint8_t> data) no
     const std::uint64_t bits_hi = static_cast<std::uint64_t>(len) >> 61;
     const std::uint64_t bits_lo = static_cast<std::uint64_t>(len) << 3;
     alignas(16) std::uint8_t blk[256];
-    if (len < 112) {
-        if (len > 0) std::memcpy(blk, ptr, len);
-        blk[len] = 0x80u;
-        if (len < 111) std::memset(blk + len + 1, 0, 111 - len);
-        write_u64_be(blk + 112, bits_hi);
-        write_u64_be(blk + 120, bits_lo);
-        sha512_compress_blocks(st, blk, 1);
-    } else if (len <= 239) {
-        std::memcpy(blk, ptr, len);
-        blk[len] = 0x80u;
-        if (len < 239) std::memset(blk + len + 1, 0, 239 - len);
-        write_u64_be(blk + 240, bits_hi);
-        write_u64_be(blk + 248, bits_lo);
-        sha512_compress_blocks(st, blk, 2);
+    if (len <= 239) {
+        const std::size_t nblocks = pack_sha512_blocks(blk, ptr, len, bits_hi, bits_lo);
+        sha512_compress_blocks(st, blk, nblocks);
     } else {
         const std::size_t full_blocks = len >> 7;
         sha512_compress_blocks(st, ptr, full_blocks);
         const std::size_t off = full_blocks << 7;
-        const std::size_t rem = len - off;
-        if (rem > 0) std::memcpy(blk, ptr + off, rem);
-        blk[rem] = 0x80u;
-        const std::size_t nblocks = (rem < 112) ? 1uz : 2uz;
-        const std::size_t end = nblocks << 7;
-        const std::size_t zlen = (end - 16) - (rem + 1);
-        if (zlen > 0) std::memset(blk + rem + 1, 0, zlen);
-        write_u64_be(blk + end - 16, bits_hi);
-        write_u64_be(blk + end - 8, bits_lo);
+        const std::size_t nblocks = pack_sha512_blocks(blk, ptr + off, len - off, bits_hi, bits_lo);
         sha512_compress_blocks(st, blk, nblocks);
     }
     std::array<std::uint8_t, 64> out{};
@@ -666,33 +737,14 @@ std::array<std::uint8_t, 48> Sha384::hash(std::span<const std::uint8_t> data) no
     const std::uint64_t bits_hi = static_cast<std::uint64_t>(len) >> 61;
     const std::uint64_t bits_lo = static_cast<std::uint64_t>(len) << 3;
     alignas(16) std::uint8_t blk[256];
-    if (len < 112) {
-        if (len > 0) std::memcpy(blk, ptr, len);
-        blk[len] = 0x80u;
-        if (len < 111) std::memset(blk + len + 1, 0, 111 - len);
-        write_u64_be(blk + 112, bits_hi);
-        write_u64_be(blk + 120, bits_lo);
-        sha512_compress_blocks(st, blk, 1);
-    } else if (len <= 239) {
-        std::memcpy(blk, ptr, len);
-        blk[len] = 0x80u;
-        if (len < 239) std::memset(blk + len + 1, 0, 239 - len);
-        write_u64_be(blk + 240, bits_hi);
-        write_u64_be(blk + 248, bits_lo);
-        sha512_compress_blocks(st, blk, 2);
+    if (len <= 239) {
+        const std::size_t nblocks = pack_sha512_blocks(blk, ptr, len, bits_hi, bits_lo);
+        sha512_compress_blocks(st, blk, nblocks);
     } else {
         const std::size_t full_blocks = len >> 7;
         sha512_compress_blocks(st, ptr, full_blocks);
         const std::size_t off = full_blocks << 7;
-        const std::size_t rem = len - off;
-        if (rem > 0) std::memcpy(blk, ptr + off, rem);
-        blk[rem] = 0x80u;
-        const std::size_t nblocks = (rem < 112) ? 1uz : 2uz;
-        const std::size_t end = nblocks << 7;
-        const std::size_t zlen = (end - 16) - (rem + 1);
-        if (zlen > 0) std::memset(blk + rem + 1, 0, zlen);
-        write_u64_be(blk + end - 16, bits_hi);
-        write_u64_be(blk + end - 8, bits_lo);
+        const std::size_t nblocks = pack_sha512_blocks(blk, ptr + off, len - off, bits_hi, bits_lo);
         sha512_compress_blocks(st, blk, nblocks);
     }
     std::array<std::uint8_t, 48> out{};
