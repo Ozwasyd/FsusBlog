@@ -2606,10 +2606,22 @@ public:
         return *this;
     }
 
-    inline Writer& text(std::string_view v, std::uint32_t limit) {
-        if (v.size() > limit) [[unlikely]] throw ProtocolError("AEDS text exceeds its byte limit");
-        if (!is_valid_utf8(v)) [[unlikely]] throw ProtocolError("Invalid AEDS UTF-8");
-        return bytes(as_bytes(v));
+    [[gnu::noinline, noreturn]] static void throw_text_limit() {
+        throw ProtocolError("AEDS text exceeds its byte limit");
+    }
+    [[gnu::noinline, noreturn]] static void throw_invalid_utf8() {
+        throw ProtocolError("Invalid AEDS UTF-8");
+    }
+
+    [[gnu::always_inline]] inline Writer& text(std::string_view v, std::uint32_t limit) {
+        if (v.size() > limit) [[unlikely]] throw_text_limit();
+        if (!is_valid_utf8(v)) [[unlikely]] throw_invalid_utf8();
+        const std::size_t n = v.size();
+        ensure(4 + n);
+        write_u32_le(ptr_, static_cast<std::uint32_t>(n));
+        if (n > 0) std::memcpy(ptr_ + 4, v.data(), n);
+        ptr_ += 4 + n;
+        return *this;
     }
 
     Writer& i32s(std::span<const std::int32_t> values, std::uint32_t limit) {

@@ -1174,6 +1174,7 @@ struct AnalyzedDoc {
     std::vector<std::uint8_t> corpus_posting_payload;
     int corpus_doc_length = 1;
     std::size_t corpus_estimated_bytes = 0;
+    bool has_corpus = false;
 };
 
 struct AnalyzeScratch {
@@ -1211,6 +1212,7 @@ struct AnalyzeScratch {
 
     auto doc = std::make_shared<AnalyzedDoc>();
     doc->fingerprint = fp;
+    doc->has_corpus = need_corpus_data;
     doc->article = SearchDocRecord::from_published(a);
 
     // Zero-copy span extraction: headings & code blocks are slices of ext.body_text (0 heap std::string allocs!)
@@ -1678,9 +1680,46 @@ struct TermPostingsBlock {
     float max_tf_norm = 0.0f;
 };
 
+// Compact 64-byte contiguous per-doc metadata for sequential L1/L2 incremental LSM classification
+// (eliminates pointer-chasing 1,500+ scattered AnalyzedDoc heap nodes on warm rebuilds).
+struct DocQuickMeta {
+    std::int32_t id = 0;
+    std::int32_t category_id = 0;
+    std::int64_t revision = 0;
+    std::int64_t published_generation = 0;
+    std::int64_t published_at_ms = 0;
+    const PublishedRevisionText* revision_text_ptr = nullptr;
+    float doc_len = 1.0f;
+    std::uint16_t tag_count = 0;
+    std::uint8_t cat_len = 0;
+    std::uint8_t has_corpus = 0;
+    char cat_inline[16]{};
+
+    [[nodiscard]] static DocQuickMeta from_doc(const AnalyzedDoc& d) noexcept {
+        DocQuickMeta m;
+        m.id = d.article.id;
+        m.category_id = d.article.category_id;
+        m.revision = d.article.revision;
+        m.published_generation = d.article.published_generation;
+        m.published_at_ms = d.article.published_at_ms;
+        m.revision_text_ptr = d.article.revision_text.get();
+        m.doc_len = d.doc_len;
+        m.tag_count = static_cast<std::uint16_t>(std::min<std::size_t>(d.article.tags.size(), 65535u));
+        const std::size_t cl = d.article.category_name.size();
+        m.cat_len = static_cast<std::uint8_t>(std::min<std::size_t>(cl, 255u));
+        m.has_corpus = d.has_corpus ? 1u : 0u;
+        if (cl > 0 && cl <= sizeof(m.cat_inline)) {
+            std::memcpy(m.cat_inline, d.article.category_name.data(), cl);
+        }
+        return m;
+    }
+};
+static_assert(sizeof(DocQuickMeta) == 64);
+
 struct SearchSegment {
     std::vector<std::shared_ptr<const AnalyzedDoc>> docs;
     std::vector<const AnalyzedDoc*> doc_ptrs;
+    std::vector<DocQuickMeta> doc_meta;
     FlatU32Map<TermPostingsBlock> postings;
     // Structure-of-Arrays postings & skip blocks (16 doc IDs per 64B cache line!)
     std::vector<std::uint32_t> posting_doc_ids;
@@ -1744,7 +1783,12 @@ struct LiveSegmentRef {
     auto seg = std::make_shared<SearchSegment>();
     seg->docs = std::move(docs);
     seg->doc_ptrs.resize(seg->docs.size());
-    for (std::size_t i = 0; i < seg->docs.size(); ++i) seg->doc_ptrs[i] = seg->docs[i].get();
+    seg->doc_meta.resize(seg->docs.size());
+    for (std::size_t i = 0; i < seg->docs.size(); ++i) {
+        const AnalyzedDoc* d = seg->docs[i].get();
+        seg->doc_ptrs[i] = d;
+        seg->doc_meta[i] = DocQuickMeta::from_doc(*d);
+    }
     seg->built_avgdl = std::max(1.0f, global_avgdl);
     // Local document IDs follow input order, which may differ from publication order.
     seg->docs_in_latest_order = std::ranges::is_sorted(seg->doc_ptrs, std::greater<>{}, [](const AnalyzedDoc* doc) {
@@ -1983,7 +2027,34 @@ struct AsciiQueryFilter {
         std::string clean;
         const char* sptr = src.data() + win_start;
         clean.resize_and_overwrite(win_len, [sptr](char* dptr, std::size_t n) noexcept {
-            for (std::size_t ci = 0; ci < n; ++ci) {
+            std::size_t ci = 0;
+#if defined(__aarch64__) || defined(__ARM_NEON)
+            const uint8x16_t v_cr = vdupq_n_u8('\r');
+            const uint8x16_t v_lf = vdupq_n_u8('\n');
+            const uint8x16_t v_tb = vdupq_n_u8('\t');
+            const uint8x16_t v_nu = vdupq_n_u8('\0');
+            const uint8x16_t v_sp = vdupq_n_u8(' ');
+            for (; ci + 16 <= n; ci += 16) {
+                const uint8x16_t v = vld1q_u8(reinterpret_cast<const std::uint8_t*>(sptr + ci));
+                const uint8x16_t m = vorrq_u8(vorrq_u8(vceqq_u8(v, v_cr), vceqq_u8(v, v_lf)),
+                                              vorrq_u8(vceqq_u8(v, v_tb), vceqq_u8(v, v_nu)));
+                vst1q_u8(reinterpret_cast<std::uint8_t*>(dptr + ci), vbslq_u8(m, v_sp, v));
+            }
+#elif defined(__SSE2__) || defined(__x86_64__) || defined(_M_X64)
+            const __m128i v_cr = _mm_set1_epi8('\r');
+            const __m128i v_lf = _mm_set1_epi8('\n');
+            const __m128i v_tb = _mm_set1_epi8('\t');
+            const __m128i v_nu = _mm_setzero_si128();
+            const __m128i v_sp = _mm_set1_epi8(' ');
+            for (; ci + 16 <= n; ci += 16) {
+                const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sptr + ci));
+                const __m128i m = _mm_or_si128(_mm_or_si128(_mm_cmpeq_epi8(v, v_cr), _mm_cmpeq_epi8(v, v_lf)),
+                                               _mm_or_si128(_mm_cmpeq_epi8(v, v_tb), _mm_cmpeq_epi8(v, v_nu)));
+                const __m128i outv = _mm_or_si128(_mm_and_si128(m, v_sp), _mm_andnot_si128(m, v));
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dptr + ci), outv);
+            }
+#endif
+            for (; ci < n; ++ci) {
                 const char ch = sptr[ci];
                 dptr[ci] = (ch == '\r' || ch == '\n' || ch == '\t' || ch == '\0') ? ' ' : ch;
             }
@@ -2479,8 +2550,9 @@ void PublicSearchEngine::build_incremental(
     const Impl* prev_impl = (previous && previous->impl_) ? previous->impl_.get() : nullptr;
 
     // 1. Classify in input order; only new or changed documents need tokenization.
-    // Positional cursor on segment 0 avoids ~N hash lookups on warm incremental rebuilds!
-    std::vector<const AnalyzedDoc*> all_live_ptrs(articles.size(), nullptr);
+    // Contiguous DocQuickMeta scan avoids pointer-chasing 1,500+ scattered AnalyzedDoc heap nodes!
+    std::vector<const AnalyzedDoc*> all_live_ptrs;
+    if (need_corpus) all_live_ptrs.assign(articles.size(), nullptr);
     std::vector<std::size_t> pending;
     std::vector<LiveSegmentRef> carried;
     std::size_t previous_live_slots = 0;
@@ -2498,12 +2570,28 @@ void PublicSearchEngine::build_incremental(
     std::unordered_set<std::int32_t> reused_ids;
     if (duplicate_previous_ids) reused_ids.reserve(articles.size());
     std::size_t reused_cnt = 0;
+    double total_len = 0.0;
 
     const LiveSegmentRef* const prev_seg0 =
         (prev_impl && !duplicate_previous_ids && !prev_impl->segments.empty()) ? &prev_impl->segments[0] : nullptr;
-    const AnalyzedDoc* const* const seg0_ptrs = prev_seg0 ? prev_seg0->seg->doc_ptrs.data() : nullptr;
-    const std::size_t seg0_n = prev_seg0 ? prev_seg0->seg->doc_ptrs.size() : 0uz;
+    const DocQuickMeta* const seg0_meta = prev_seg0 ? prev_seg0->seg->doc_meta.data() : nullptr;
+    const std::size_t seg0_n = prev_seg0 ? prev_seg0->seg->doc_meta.size() : 0uz;
     std::size_t seg0_cursor = 0;
+
+    auto quick_matches_exact = [](const PublishedArticleRecord& a, const DocQuickMeta& m,
+                                  const SearchSegment& seg, std::uint32_t li, bool need_c) noexcept -> bool {
+        if (need_c && !m.has_corpus) return false;
+        if (a.id != m.id || a.revision != m.revision || a.published_generation != m.published_generation ||
+            a.published_at_ms != m.published_at_ms || a.category_id != m.category_id ||
+            a.tags.size() != m.tag_count) {
+            return false;
+        }
+        if (a.revision_text.get() == m.revision_text_ptr && m.tag_count == 0 &&
+            a.category_name.size() == m.cat_len && m.cat_len <= sizeof(m.cat_inline)) [[likely]] {
+            return m.cat_len == 0 || std::memcmp(a.category_name.data(), m.cat_inline, m.cat_len) == 0;
+        }
+        return same_search_doc(a, seg.doc_ptrs[li]->article);
+    };
 
     for (std::size_t i = 0; i < articles.size(); ++i) {
         const auto& a = articles[i];
@@ -2513,26 +2601,29 @@ void PublicSearchEngine::build_incremental(
             }
             std::uint32_t psi = 0;
             std::uint32_t pli = 0;
-            const AnalyzedDoc* prev_doc = nullptr;
-            if (seg0_cursor < seg0_n && seg0_ptrs[seg0_cursor]->article.id == a.id) [[likely]] {
+            bool found_prev = false;
+            if (seg0_cursor < seg0_n && seg0_meta[seg0_cursor].id == a.id) [[likely]] {
                 psi = 0;
                 pli = static_cast<std::uint32_t>(seg0_cursor);
-                prev_doc = seg0_ptrs[seg0_cursor];
+                found_prev = true;
                 ++seg0_cursor;
             } else if (const auto* loc = prev_impl->doc_loc_by_id.find(static_cast<std::uint32_t>(a.id))) {
                 psi = loc->first;
                 pli = loc->second;
-                prev_doc = prev_impl->segments[psi].seg->doc_ptrs[pli];
+                found_prev = true;
                 if (psi == 0) seg0_cursor = static_cast<std::size_t>(pli) + 1;
             }
-            if (prev_doc &&
-                (!need_corpus || !prev_doc->corpus_terms.empty() || a.title().empty()) &&
-                same_search_doc(a, prev_doc->article)) {
-                all_live_ptrs[i] = prev_doc;
-                if (duplicate_previous_ids) reused_ids.insert(a.id);
-                else carried[psi].mark_alive(pli);
-                ++reused_cnt;
-                continue;
+            if (found_prev) {
+                const SearchSegment& prev_seg = *prev_impl->segments[psi].seg;
+                const DocQuickMeta& meta = prev_seg.doc_meta[pli];
+                if (quick_matches_exact(a, meta, prev_seg, pli, need_corpus)) {
+                    if (need_corpus) all_live_ptrs[i] = prev_seg.doc_ptrs[pli];
+                    total_len += meta.doc_len;
+                    if (duplicate_previous_ids) reused_ids.insert(a.id);
+                    else carried[psi].mark_alive(pli);
+                    ++reused_cnt;
+                    continue;
+                }
             }
         }
         pending.push_back(i);
@@ -2545,18 +2636,19 @@ void PublicSearchEngine::build_incremental(
     sys::run_bounded_cpu_batch(pending.size(), analysis_workers, [&](std::size_t i) {
         const auto slot = pending[i];
         const auto& article = articles[slot];
-        auto analyzed = analyze_article_once(article, compute_search_doc_fingerprint(article), need_corpus);
-        all_live_ptrs[slot] = analyzed.get();
+        const std::array<std::uint8_t, 32> fp = need_corpus
+            ? compute_search_doc_fingerprint(article)
+            : std::array<std::uint8_t, 32>{};
+        auto analyzed = analyze_article_once(article, fp, need_corpus);
+        if (need_corpus) all_live_ptrs[slot] = analyzed.get();
         pending_docs[i] = std::move(analyzed);
     });
 
-    // Keep input order for the floating-point reduction, LSM and corpus assembly.
-    double total_len = 0.0;
-    for (const AnalyzedDoc* doc : all_live_ptrs) total_len += doc->doc_len;
+    for (const auto& doc : pending_docs) total_len += doc->doc_len;
     const auto analyzed_cnt = pending.size();
 
-    next->live_doc_count = all_live_ptrs.size();
-    next->avgdl = all_live_ptrs.empty() ? 1.0f : static_cast<float>(total_len / static_cast<double>(all_live_ptrs.size()));
+    next->live_doc_count = articles.size();
+    next->avgdl = articles.empty() ? 1.0f : static_cast<float>(total_len / static_cast<double>(articles.size()));
 
     // 2. LSM Segmented Index Update: keep immutable segments with 64-bit tombstone bitsets; compact when needed
     bool used_incremental_delta = false;
@@ -2657,13 +2749,13 @@ void PublicSearchEngine::build_incremental(
     }
 
     if (!used_incremental_delta) {
-        if (!all_live_ptrs.empty()) {
+        if (!articles.empty()) {
             // Fresh or compacted single clean segment
             if (reused_cnt == 0) {
                 next->segments.push_back(build_live_segment(std::move(pending_docs), next->avgdl));
             } else {
                 std::vector<std::shared_ptr<const AnalyzedDoc>> compacted;
-                compacted.reserve(all_live_ptrs.size());
+                compacted.reserve(articles.size());
                 std::size_t pi = 0;
                 for (std::size_t i = 0; i < articles.size(); ++i) {
                     if (pi < pending.size() && pending[pi] == i) {
@@ -3232,12 +3324,12 @@ SearchPageResult PublicSearchEngine::search_page(
         return a.article_id > b.article_id;
     };
 
-    // Stack-backed Top-K min-heap for common page sizes (top_k <= 64 -> ZERO heap alloc!)
-    HeapItem stack_heap[64];
+    // Stack-backed Top-K min-heap kept compact (<1 KiB total frame to avoid __chkstk_darwin probes).
+    HeapItem stack_heap[16];
     std::vector<HeapItem> overflow_heap;
     HeapItem* heap_ptr = stack_heap;
     std::size_t heap_sz = 0;
-    if (top_k > 64) [[unlikely]] {
+    if (top_k > 16) [[unlikely]] {
         overflow_heap.resize(top_k);
         heap_ptr = overflow_heap.data();
     }
@@ -3368,7 +3460,7 @@ SearchPageResult PublicSearchEngine::search_page(
         const AnalyzedDoc* const* seg_docs = seg.doc_ptrs.data();
         const bool all_alive = (sref.live_count == seg.docs.size());
 
-        SegTermCursor stack_cursors[32];
+        SegTermCursor stack_cursors[8];
         std::size_t active_n = 0;
         std::vector<SegTermCursor> overflow_cursors;
         for (const auto& qt : qterms) {
@@ -3393,10 +3485,10 @@ SearchPageResult PublicSearchEngine::search_page(
                 0,
                 dptr[0],
             };
-            if (active_n < 32 && overflow_cursors.empty()) {
+            if (active_n < 8 && overflow_cursors.empty()) {
                 stack_cursors[active_n++] = cur;
             } else {
-                if (overflow_cursors.empty()) overflow_cursors.assign(stack_cursors, stack_cursors + 32);
+                if (overflow_cursors.empty()) overflow_cursors.assign(stack_cursors, stack_cursors + 8);
                 overflow_cursors.push_back(cur);
                 active_n = overflow_cursors.size();
             }

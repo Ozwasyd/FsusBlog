@@ -33,6 +33,20 @@ extern "C" void fsus_slh_h_x2_arm64(
     const std::uint8_t l0[24], const std::uint8_t l1[24],
     const std::uint8_t r0[24], const std::uint8_t r1[24],
     std::uint8_t out0[24], std::uint8_t out1[24]) noexcept;
+struct Shake128X3Args {
+    const std::uint8_t* rho;
+    std::uint8_t* out0;
+    std::uint8_t* out1;
+    std::uint8_t* out2;
+    std::uint64_t* st2_out;
+    std::uint64_t* st1_out;
+    std::uint32_t ij0;
+    std::uint32_t ij1;
+    std::uint32_t ij2;
+    std::uint32_t nblocks;
+};
+static_assert(sizeof(Shake128X3Args) == 64);
+extern "C" void fsus_shake128_x3_nblocks_arm64(const void* args) noexcept;
 extern "C" void fsus_shake128_x2_nblocks_arm64(
     const std::uint8_t rho[32], std::uint16_t ij0, std::uint16_t ij1,
     std::uint8_t* out0, std::uint8_t* out1, std::uint64_t state_out[50], std::uint32_t nblocks) noexcept;
@@ -1007,26 +1021,30 @@ std::size_t kem_rej_uniform(std::int16_t* dst, std::size_t filled, const std::ui
 }
 
 // Batched matrix A expansion (3x3 = 9 entries).
-// On ARM64 FEAT_SHA3, pairs all 8 entries in 4 native register-resident 3-block SHAKE128 x2 bursts
-// plus 1 native 3-block SHAKE128 x1 burst for (2,2), eliminating 4x<->2x transpose and block-boundary tails!
+// On ARM64 FEAT_SHA3, expands all 9 entries in 3 exact hybrid 3-way register-resident 3-block SHAKE128 bursts
+// (2 NEON FEAT_SHA3 + 1 Scalar GPR concurrent = 9 x3 perms vs 15 x2/x1 perms, zero wasted lanes!).
 void kem_expand_matrix(std::span<const std::uint8_t, 32> rho, KemPoly A[3][3], bool transposed) noexcept {
 #if defined(__aarch64__)
 #if !defined(__ARM_FEATURE_SHA3)
     if (arm64_has_sha3())
 #endif
     {
-        auto expand_pair = [&](int i0, int j0, int i1, int j1) noexcept {
-            const std::uint16_t ij0 = transposed
-                ? static_cast<std::uint16_t>((i0 & 0xFF) | ((j0 & 0xFF) << 8))
-                : static_cast<std::uint16_t>((j0 & 0xFF) | ((i0 & 0xFF) << 8));
-            const std::uint16_t ij1 = transposed
-                ? static_cast<std::uint16_t>((i1 & 0xFF) | ((j1 & 0xFF) << 8))
-                : static_cast<std::uint16_t>((j1 & 0xFF) | ((i1 & 0xFF) << 8));
-            alignas(16) std::uint8_t b0[504], b1[504];
-            alignas(64) std::uint64_t st2[50];
-            fsus_shake128_x2_nblocks_arm64(rho.data(), ij0, ij1, b0, b1, st2, 3);
+        auto expand_triple = [&](int i0, int j0, int i1, int j1, int i2, int j2) noexcept {
+            auto pack_ij = [transposed](int i, int j) noexcept -> std::uint32_t {
+                return transposed
+                    ? static_cast<std::uint32_t>((i & 0xFF) | ((j & 0xFF) << 8))
+                    : static_cast<std::uint32_t>((j & 0xFF) | ((i & 0xFF) << 8));
+            };
+            alignas(16) std::uint8_t b0[504], b1[504], b2[504];
+            alignas(64) std::uint64_t st2[50], st1[25];
+            const Shake128X3Args args{
+                rho.data(), b0, b1, b2, st2, st1,
+                pack_ij(i0, j0), pack_ij(i1, j1), pack_ij(i2, j2), 3u
+            };
+            fsus_shake128_x3_nblocks_arm64(&args);
             std::size_t c0 = kem_rej_uniform(A[i0][j0].c, 0, b0, 504);
             std::size_t c1 = kem_rej_uniform(A[i1][j1].c, 0, b1, 504);
+            std::size_t c2 = kem_rej_uniform(A[i2][j2].c, 0, b2, 504);
             while (c0 < 256 || c1 < 256) [[unlikely]] {
                 fsus_keccak_f1600_x2_arm64(st2);
                 alignas(16) std::uint8_t e0[168], e1[168];
@@ -1037,20 +1055,14 @@ void kem_expand_matrix(std::span<const std::uint8_t, 32> rho, KemPoly A[3][3], b
                 if (c0 < 256) c0 = kem_rej_uniform(A[i0][j0].c, c0, e0, 168);
                 if (c1 < 256) c1 = kem_rej_uniform(A[i1][j1].c, c1, e1, 168);
             }
+            while (c2 < 256) [[unlikely]] {
+                fsus_keccak_f1600_arm64(st1);
+                c2 = kem_rej_uniform(A[i2][j2].c, c2, reinterpret_cast<const std::uint8_t*>(st1), 168);
+            }
         };
-        expand_pair(0, 0, 0, 1);
-        expand_pair(0, 2, 1, 0);
-        expand_pair(1, 1, 1, 2);
-        expand_pair(2, 0, 2, 1);
-
-        alignas(16) std::uint8_t b8[504];
-        alignas(64) std::uint64_t st1[25];
-        fsus_shake128_x1_nblocks_arm64(rho.data(), static_cast<std::uint16_t>(2u | (2u << 8)), b8, st1, 3);
-        std::size_t c8 = kem_rej_uniform(A[2][2].c, 0, b8, 504);
-        while (c8 < 256) [[unlikely]] {
-            fsus_keccak_f1600_arm64(st1);
-            c8 = kem_rej_uniform(A[2][2].c, c8, reinterpret_cast<const std::uint8_t*>(st1), 168);
-        }
+        expand_triple(0, 0, 0, 1, 0, 2);
+        expand_triple(1, 0, 1, 1, 1, 2);
+        expand_triple(2, 0, 2, 1, 2, 2);
         return;
     }
 #endif

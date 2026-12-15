@@ -1193,6 +1193,53 @@ template<bool FastLevel, class EmitLiteral, class EmitMatch>
         return static_cast<std::size_t>((v * 2654435761u) >> (32 - HashBits));
     };
 
+    auto extend_match_after_8 = [](const std::uint8_t* pcur, const std::uint8_t* ppos, int max_len) noexcept -> int {
+        int l = 8;
+#if defined(__aarch64__) || defined(__ARM_NEON)
+        while (l + 32 <= max_len) {
+            const uint8x16_t d0 = veorq_u8(vld1q_u8(pcur + l), vld1q_u8(ppos + l));
+            const uint8x16_t d1 = veorq_u8(vld1q_u8(pcur + l + 16), vld1q_u8(ppos + l + 16));
+            if (vmaxvq_u8(vorrq_u8(d0, d1)) == 0) {
+                l += 32;
+                continue;
+            }
+            const std::uint64_t q0 = read_u64_le(pcur + l) ^ read_u64_le(ppos + l);
+            if (q0 != 0) return l + (std::countr_zero(q0) >> 3);
+            const std::uint64_t q1 = read_u64_le(pcur + l + 8) ^ read_u64_le(ppos + l + 8);
+            if (q1 != 0) return l + 8 + (std::countr_zero(q1) >> 3);
+            const std::uint64_t q2 = read_u64_le(pcur + l + 16) ^ read_u64_le(ppos + l + 16);
+            if (q2 != 0) return l + 16 + (std::countr_zero(q2) >> 3);
+            const std::uint64_t q3 = read_u64_le(pcur + l + 24) ^ read_u64_le(ppos + l + 24);
+            return l + 24 + (std::countr_zero(q3) >> 3);
+        }
+#elif defined(__AVX2__)
+        while (l + 32 <= max_len) {
+            const __m256i eq = _mm256_cmpeq_epi8(
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(pcur + l)),
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ppos + l)));
+            const std::uint32_t mm = ~static_cast<std::uint32_t>(_mm256_movemask_epi8(eq));
+            if (mm != 0) return l + static_cast<int>(std::countr_zero(mm));
+            l += 32;
+        }
+#elif defined(__SSE2__)
+        while (l + 16 <= max_len) {
+            const __m128i eq = _mm_cmpeq_epi8(
+                _mm_loadu_si128(reinterpret_cast<const __m128i*>(pcur + l)),
+                _mm_loadu_si128(reinterpret_cast<const __m128i*>(ppos + l)));
+            const unsigned mm = static_cast<unsigned>(_mm_movemask_epi8(eq)) ^ 0xFFFFu;
+            if (mm != 0) return l + static_cast<int>(std::countr_zero(mm));
+            l += 16;
+        }
+#endif
+        while (l + 8 <= max_len) {
+            const std::uint64_t diff = read_u64_le(pcur + l) ^ read_u64_le(ppos + l);
+            if (diff != 0) return l + (std::countr_zero(diff) >> 3);
+            l += 8;
+        }
+        while (l < max_len && pcur[l] == ppos[l]) ++l;
+        return l;
+    };
+
     const int max_chain = FastLevel ? 4 : max_chain_param;
     const int lazy_skip_insert = FastLevel ? 16 : lazy_skip_param;
     std::size_t pos = 0;
@@ -1210,9 +1257,9 @@ template<bool FastLevel, class EmitLiteral, class EmitMatch>
         int best_len = 0;
         int best_dist = 0;
         if ((pos_abs - cur) - 1u < 32767u) {
-            int chain = 0;
             const int max_len = static_cast<int>(std::min<std::size_t>(258, n - pos));
             const std::uint64_t pos_w0 = read_u64_le(ppos);
+            int chain = 0;
             while (chain < max_chain) {
                 const std::uint32_t dist = pos_abs - cur;
                 if (dist - 1u >= 32767u) break;
@@ -1220,35 +1267,7 @@ template<bool FastLevel, class EmitLiteral, class EmitMatch>
                 if (best_len == 0 || pcur[best_len] == ppos[best_len]) {
                     const std::uint64_t diff0 = read_u64_le(pcur) ^ pos_w0;
                     if ((diff0 & 0x00FFFFFFULL) == 0) {
-                        int l;
-                        if (diff0 != 0) {
-                            l = std::countr_zero(diff0) >> 3;
-                        } else {
-                            l = 8;
-                            while (l + 16 <= max_len) {
-                                const std::uint64_t d1 = read_u64_le(pcur + l) ^ read_u64_le(ppos + l);
-                                if (d1 != 0) {
-                                    l += std::countr_zero(d1) >> 3;
-                                    goto match_len_done;
-                                }
-                                const std::uint64_t d2 = read_u64_le(pcur + l + 8) ^ read_u64_le(ppos + l + 8);
-                                if (d2 != 0) {
-                                    l += 8 + (std::countr_zero(d2) >> 3);
-                                    goto match_len_done;
-                                }
-                                l += 16;
-                            }
-                            while (l + 8 <= max_len) {
-                                const std::uint64_t diff = read_u64_le(pcur + l) ^ read_u64_le(ppos + l);
-                                if (diff != 0) {
-                                    l += std::countr_zero(diff) >> 3;
-                                    goto match_len_done;
-                                }
-                                l += 8;
-                            }
-                            while (l < max_len && pcur[l] == ppos[l]) ++l;
-                        }
-                    match_len_done:
+                        const int l = (diff0 != 0) ? (std::countr_zero(diff0) >> 3) : extend_match_after_8(pcur, ppos, max_len);
                         if (l > best_len) {
                             best_len = l;
                             best_dist = static_cast<int>(dist);
@@ -1303,11 +1322,11 @@ template<bool FastLevel, class EmitLiteral, class EmitMatch>
             slots[h] = pos_abs;
 
             if ((pos_abs - cur) - 1u < 32767u) {
-                int chain = 0;
                 const int max_len = static_cast<int>(n - pos);
                 const std::uint8_t* const ppos = raw + pos;
                 const std::uint16_t head2 = read_u16_le(ppos);
                 const std::uint8_t b2 = ppos[2];
+                int chain = 0;
                 while (chain < max_chain) {
                     const std::uint32_t dist = pos_abs - cur;
                     if (dist - 1u >= 32767u) break;

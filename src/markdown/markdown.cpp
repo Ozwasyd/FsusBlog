@@ -184,6 +184,65 @@ enum MdFeatureMask : std::uint8_t {
     return std::string_view::npos;
 }
 
+[[nodiscard]] inline std::size_t find_any4_simd(
+    const char* data, std::size_t pos, std::size_t n, char c0, char c1, char c2, char c3) noexcept {
+#if defined(__aarch64__) || defined(__ARM_NEON)
+    if (pos + 16 <= n) {
+        const uint8x16_t v0 = vdupq_n_u8(static_cast<std::uint8_t>(c0));
+        const uint8x16_t v1 = vdupq_n_u8(static_cast<std::uint8_t>(c1));
+        const uint8x16_t v2 = vdupq_n_u8(static_cast<std::uint8_t>(c2));
+        const uint8x16_t v3 = vdupq_n_u8(static_cast<std::uint8_t>(c3));
+        while (pos + 16 <= n) {
+            const uint8x16_t v = vld1q_u8(reinterpret_cast<const std::uint8_t*>(data + pos));
+            const uint8x16_t eq = vorrq_u8(vorrq_u8(vceqq_u8(v, v0), vceqq_u8(v, v1)),
+                                           vorrq_u8(vceqq_u8(v, v2), vceqq_u8(v, v3)));
+            const uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)), 0);
+            if (mask != 0) return pos + (static_cast<std::size_t>(std::countr_zero(mask)) >> 2);
+            pos += 16;
+        }
+    }
+#elif defined(__SSE2__) || defined(__x86_64__) || defined(_M_X64)
+    if (pos + 16 <= n) {
+        const __m128i v0 = _mm_set1_epi8(c0);
+        const __m128i v1 = _mm_set1_epi8(c1);
+        const __m128i v2 = _mm_set1_epi8(c2);
+        const __m128i v3 = _mm_set1_epi8(c3);
+        while (pos + 16 <= n) {
+            const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(data + pos));
+            const __m128i eq = _mm_or_si128(_mm_or_si128(_mm_cmpeq_epi8(v, v0), _mm_cmpeq_epi8(v, v1)),
+                                            _mm_or_si128(_mm_cmpeq_epi8(v, v2), _mm_cmpeq_epi8(v, v3)));
+            const unsigned mask = static_cast<unsigned>(_mm_movemask_epi8(eq));
+            if (mask != 0) return pos + static_cast<std::size_t>(std::countr_zero(mask));
+            pos += 16;
+        }
+    }
+#endif
+    while (pos < n) {
+        const char ch = data[pos];
+        if (ch == c0 || ch == c1 || ch == c2 || ch == c3) return pos;
+        ++pos;
+    }
+    return std::string_view::npos;
+}
+
+[[gnu::always_inline]] inline void copy_small_inline(char* dst, const char* src, std::size_t n) noexcept {
+    if (n <= 16) [[likely]] {
+        if (n >= 8) {
+            std::memcpy(dst, src, 8);
+            std::memcpy(dst + n - 8, src + n - 8, 8);
+        } else if (n >= 4) {
+            std::memcpy(dst, src, 4);
+            std::memcpy(dst + n - 4, src + n - 4, 4);
+        } else if (n > 0) {
+            dst[0] = src[0];
+            if (n >= 2) dst[1] = src[1];
+            if (n == 3) dst[2] = src[2];
+        }
+        return;
+    }
+    std::memcpy(dst, src, n);
+}
+
 [[nodiscard]] inline std::size_t find_double_byte_simd(
     const char* data, std::size_t pos, std::size_t n, char target) noexcept {
     while (pos + 1 < n) {
@@ -233,89 +292,120 @@ template <const InlineByteClass& syntax>
     return pos;
 }
 
+// Direct-to-std::string raw-pointer writer (zero 4 KiB stack buffer, zero double copy, zero dyld memcpy stubs on tags/slices).
 class MdOut {
 public:
-    explicit MdOut(std::string& out) noexcept : out_(&out), p_(buf_), end_(buf_ + sizeof(buf_) - 64) {}
+    explicit MdOut(std::string& out) : out_(&out) { bind(); }
+    ~MdOut() noexcept { flush(); }
 
-    inline void flush() {
-        if (p_ != buf_) {
-            out_->append(buf_, static_cast<std::size_t>(p_ - buf_));
-            p_ = buf_;
+    MdOut(const MdOut&) = delete;
+    MdOut& operator=(const MdOut&) = delete;
+
+    [[gnu::always_inline]] inline void flush() noexcept {
+        if (base_) {
+            out_->resize(static_cast<std::size_t>(p_ - base_));
+            base_ = p_ = end_ = nullptr;
         }
     }
 
-    [[nodiscard]] inline std::size_t avail() const noexcept {
+    [[nodiscard]] [[gnu::always_inline]] inline std::size_t avail() const noexcept {
         return static_cast<std::size_t>(end_ - p_);
     }
 
     inline void retarget(std::string& out) {
         flush();
         out_ = &out;
+        bind();
     }
 
-    [[nodiscard]] inline std::size_t size() const noexcept {
-        return out_->size() + static_cast<std::size_t>(p_ - buf_);
+    [[nodiscard]] [[gnu::always_inline]] inline std::size_t size() const noexcept {
+        return base_ ? static_cast<std::size_t>(p_ - base_) : out_->size();
     }
 
-    inline void push(char c) {
-        if (p_ >= end_) [[unlikely]] flush();
+    [[gnu::always_inline]] inline void push(char c) {
+        if (p_ == end_) [[unlikely]] grow(1);
         *p_++ = c;
     }
 
-    inline void append(const char* s, std::size_t n) {
-        if (avail() >= n) [[likely]] {
-            std::memcpy(p_, s, n);
-            p_ += n;
-        } else {
-            flush();
-            out_->append(s, n);
+    [[gnu::always_inline]] inline void append(const char* s, std::size_t n) {
+        if (n == 0) return;
+        if (static_cast<std::size_t>(end_ - p_) < n) [[unlikely]] grow(n);
+        copy_small_inline(p_, s, n);
+        p_ += n;
+    }
+
+    template <std::size_t N>
+    [[gnu::always_inline]] inline void append(const char (&lit)[N]) {
+        constexpr std::size_t len = N - 1;
+        if constexpr (len > 0) {
+            if (static_cast<std::size_t>(end_ - p_) < len) [[unlikely]] grow(len);
+            std::memcpy(p_, lit, len);
+            p_ += len;
         }
     }
 
-    inline void append(std::string_view sv) { append(sv.data(), sv.size()); }
+    [[gnu::always_inline]] inline void append(std::string_view sv) { append(sv.data(), sv.size()); }
 
-    inline char* reserve_contiguous(std::size_t n) {
-        if (avail() < n) {
-            flush();
-            if (avail() < n) return nullptr;
-        }
+    [[gnu::always_inline]] inline char* reserve_contiguous(std::size_t n) {
+        if (static_cast<std::size_t>(end_ - p_) < n) [[unlikely]] grow(n);
         return p_;
     }
 
-    inline void commit(char* new_p) noexcept { p_ = new_p; }
+    [[gnu::always_inline]] inline void commit(char* new_p) noexcept { p_ = new_p; }
 
     inline void pop_trailing_space(std::size_t min_size) noexcept {
-        while (p_ > buf_ && size() > min_size && (p_[-1] == ' ' || p_[-1] == '\t')) --p_;
-        if (p_ == buf_) {
+        if (base_) [[likely]] {
+            char* const floor = base_ + min_size;
+            while (p_ > floor && (p_[-1] == ' ' || p_[-1] == '\t')) --p_;
+        } else {
             while (out_->size() > min_size && (out_->back() == ' ' || out_->back() == '\t')) out_->pop_back();
         }
     }
 
     void emplace_slice_to(std::vector<std::string>& dst, std::size_t start) {
-        const std::size_t cur_out = out_->size();
-        if (start >= cur_out) [[likely]] {
-            const std::size_t off = start - cur_out;
-            dst.emplace_back(buf_ + off, static_cast<std::size_t>(p_ - (buf_ + off)));
+        if (base_) [[likely]] {
+            dst.emplace_back(base_ + start, static_cast<std::size_t>(p_ - (base_ + start)));
         } else {
-            flush();
             dst.emplace_back(out_->data() + start, out_->size() - start);
         }
     }
 
 private:
+    void bind() {
+        const std::size_t used = out_->size();
+        const std::size_t cap = std::max<std::size_t>(out_->capacity(), used + 256);
+        out_->resize_and_overwrite(cap, [](char*, std::size_t n) noexcept { return n; });
+        base_ = out_->data();
+        p_ = base_ + used;
+        end_ = base_ + out_->size();
+    }
+
+    [[gnu::noinline]] void grow(std::size_t need) {
+        if (!base_) {
+            bind();
+            if (static_cast<std::size_t>(end_ - p_) >= need) return;
+        }
+        const std::size_t used = static_cast<std::size_t>(p_ - base_);
+        const std::size_t new_cap = std::max<std::size_t>(used + need + 128, used * 2 + 256);
+        out_->resize_and_overwrite(new_cap, [](char*, std::size_t n) noexcept { return n; });
+        base_ = out_->data();
+        p_ = base_ + used;
+        end_ = base_ + out_->size();
+    }
+
     std::string* out_;
-    char buf_[4096];
-    char* p_;
-    char* end_;
+    char* base_ = nullptr;
+    char* p_ = nullptr;
+    char* end_ = nullptr;
 };
 
-inline void append_html_escaped_char(MdOut& out, char c) {
+[[gnu::always_inline]] inline void append_html_escaped_char(MdOut& out, char c) {
     switch (c) {
-        case '&':  out.append("&amp;", 5); break;
-        case '<':  out.append("&lt;", 4); break;
-        case '>':  out.append("&gt;", 4); break;
-        case '"':  out.append("&quot;", 6); break;
-        case '\'': out.append("&#39;", 5); break;
+        case '&':  out.append("&amp;"); break;
+        case '<':  out.append("&lt;"); break;
+        case '>':  out.append("&gt;"); break;
+        case '"':  out.append("&quot;"); break;
+        case '\'': out.append("&#39;"); break;
         default:   out.push(c); break;
     }
 }
@@ -726,14 +816,26 @@ void append_heading_slug_direct(
 [[nodiscard]] std::size_t find_delim_skipping_code_and_math(
     std::string_view line, std::size_t start, char ch, std::size_t count) noexcept {
     const std::size_t n = line.size();
+    const char* const data = line.data();
     std::size_t dol1_fail = 0;
     std::size_t dol2_fail = 0;
     std::size_t pos = start;
     while (pos < n) {
-        const char c = line[pos];
+        pos = find_any4_simd(data, pos, n, ch, '\\', '`', '$');
+        if (pos == std::string_view::npos) return std::string_view::npos;
+        const char c = data[pos];
+        if (c == ch) [[likely]] {
+            if (count == 1) {
+                if (pos > start && !is_md_ws(data[pos - 1])) return pos;
+            } else if (pos + 1 < n && data[pos + 1] == ch) {
+                if (pos > start && !is_md_ws(data[pos - 1])) return pos;
+            }
+            ++pos;
+            continue;
+        }
         if (c == '\\' && pos + 1 < n) {
-            if (line[pos + 1] == '(' || line[pos + 1] == '[') {
-                const std::string_view needle = (line[pos + 1] == '(') ? std::string_view{"\\)"} : std::string_view{"\\]"};
+            if (data[pos + 1] == '(' || data[pos + 1] == '[') {
+                const std::string_view needle = (data[pos + 1] == '(') ? std::string_view{"\\)"} : std::string_view{"\\]"};
                 if (const auto close = line.find(needle, pos + 2); close != std::string_view::npos) {
                     pos = close + 2;
                     continue;
@@ -744,9 +846,9 @@ void append_heading_slug_direct(
         }
         if (c == '`') {
             std::size_t ticks = 1;
-            while (pos + ticks < n && line[pos + ticks] == '`') ++ticks;
+            while (pos + ticks < n && data[pos + ticks] == '`') ++ticks;
             const auto close = (ticks == 1)
-                ? find_byte_simd(line.data(), pos + 1, n, '`')
+                ? find_byte_simd(data, pos + 1, n, '`')
                 : line.find(line.substr(pos, ticks), pos + ticks);
             if (close != std::string_view::npos) {
                 pos = close + ticks;
@@ -762,15 +864,8 @@ void append_heading_slug_direct(
                 pos = close + dlen;
                 continue;
             }
-            pos += (pos + 1 < n && line[pos + 1] == '$') ? 2uz : 1uz;
+            pos += (pos + 1 < n && data[pos + 1] == '$') ? 2uz : 1uz;
             continue;
-        }
-        if (c == ch) {
-            if (count == 1) {
-                if (pos > start && !is_md_ws(line[pos - 1])) return pos;
-            } else if (pos + 1 < n && line[pos + 1] == ch) {
-                if (pos > start && !is_md_ws(line[pos - 1])) return pos;
-            }
         }
         ++pos;
     }
@@ -803,7 +898,7 @@ struct LinkLabelScanCache {
     if (cache.special_valid && cache.next_special > open_bracket) {
         sp = cache.next_special;
     } else {
-        sp = line.find_first_of("\\`$", open_bracket + 1);
+        sp = find_any4_simd(line.data(), open_bracket + 1, n, '\\', '`', '$', '$');
         cache.next_special = sp;
         cache.special_valid = true;
     }
@@ -1263,7 +1358,7 @@ bool append_stripped_inline_out(MdOut& dest, std::string_view line) {
                     while (len > 0 && (src[from] == ' ' || src[from] == '\t')) { ++from; --len; }
                     if (len == 0) return;
                 }
-                std::memcpy(dst, src + from, len);
+                copy_small_inline(dst, src + from, len);
                 dst += len;
             };
             std::size_t pos = first;

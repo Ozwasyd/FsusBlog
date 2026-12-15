@@ -36,6 +36,21 @@ extern "C" void fsus_shake256_x2_mask640_arm64(
     std::uint8_t out0[640], std::uint8_t out1[640]) noexcept;
 extern "C" void fsus_shake256_x1_mask640_arm64(
     const std::uint8_t rho_pp[64], std::uint16_t kappa, std::uint8_t out[640]) noexcept;
+struct DsaShake128X3Args {
+    const std::uint8_t* rho;
+    std::uint8_t* out0;
+    std::uint8_t* out1;
+    std::uint8_t* out2;
+    std::uint64_t* st2_out;
+    std::uint64_t* st1_out;
+    std::uint32_t ij0;
+    std::uint32_t ij1;
+    std::uint32_t ij2;
+    std::uint32_t nblocks;
+};
+static_assert(sizeof(DsaShake128X3Args) == 64);
+extern "C" void fsus_shake128_x3_nblocks_arm64(const void* args) noexcept;
+extern "C" void fsus_keccak_f1600_arm64(std::uint64_t state[25]) noexcept;
 extern "C" void fsus_shake128_x2_nblocks_arm64(
     const std::uint8_t rho[32], std::uint16_t ij0, std::uint16_t ij1,
     std::uint8_t* out0, std::uint8_t* out1, std::uint64_t state_out[50], std::uint32_t nblocks) noexcept;
@@ -800,16 +815,20 @@ void dsa_expand_matrix_a(std::span<const std::uint8_t, 32> rho, std::int32_t a_h
     if (dsa_arm64_has_sha3())
 #endif
     {
-        for (std::size_t base = 0; base < 30; base += 2) {
+        for (std::size_t base = 0; base < 30; base += 3) {
             const auto [r0, s0] = coords[base + 0];
             const auto [r1, s1] = coords[base + 1];
-            const std::uint16_t ij0 = static_cast<std::uint16_t>(s0 | (static_cast<std::uint16_t>(r0) << 8));
-            const std::uint16_t ij1 = static_cast<std::uint16_t>(s1 | (static_cast<std::uint16_t>(r1) << 8));
-            alignas(16) std::uint8_t b0[840], b1[840];
-            alignas(64) std::uint64_t st2[50];
-            fsus_shake128_x2_nblocks_arm64(rho.data(), ij0, ij1, b0, b1, st2, 5);
+            const auto [r2, s2] = coords[base + 2];
+            const std::uint32_t ij0 = static_cast<std::uint32_t>(s0) | (static_cast<std::uint32_t>(r0) << 8);
+            const std::uint32_t ij1 = static_cast<std::uint32_t>(s1) | (static_cast<std::uint32_t>(r1) << 8);
+            const std::uint32_t ij2 = static_cast<std::uint32_t>(s2) | (static_cast<std::uint32_t>(r2) << 8);
+            alignas(16) std::uint8_t b0[840], b1[840], b2[840];
+            alignas(64) std::uint64_t st2[50], st1[25];
+            const DsaShake128X3Args args{rho.data(), b0, b1, b2, st2, st1, ij0, ij1, ij2, 5u};
+            fsus_shake128_x3_nblocks_arm64(&args);
             std::size_t c0 = dsa_rej_uniform(a_hat[r0][s0], 0, b0, 840);
             std::size_t c1 = dsa_rej_uniform(a_hat[r1][s1], 0, b1, 840);
+            std::size_t c2 = dsa_rej_uniform(a_hat[r2][s2], 0, b2, 840);
             while (c0 < 256 || c1 < 256) [[unlikely]] {
                 fsus_keccak_f1600_x2_arm64(st2);
                 alignas(16) std::uint8_t e0[168], e1[168];
@@ -819,6 +838,10 @@ void dsa_expand_matrix_a(std::span<const std::uint8_t, 32> rho, std::int32_t a_h
                 }
                 if (c0 < 256) c0 = dsa_rej_uniform(a_hat[r0][s0], c0, e0, 168);
                 if (c1 < 256) c1 = dsa_rej_uniform(a_hat[r1][s1], c1, e1, 168);
+            }
+            while (c2 < 256) [[unlikely]] {
+                fsus_keccak_f1600_arm64(st1);
+                c2 = dsa_rej_uniform(a_hat[r2][s2], c2, reinterpret_cast<const std::uint8_t*>(st1), 168);
             }
         }
         return;

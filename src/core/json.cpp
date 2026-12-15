@@ -709,49 +709,107 @@ consteval std::array<std::uint8_t, 256> build_json_escape_lut() noexcept {
 }
 alignas(64) constexpr auto kJsonEscapeLut = build_json_escape_lut();
 
-// Raw-pointer 8 KiB chunked JSON output buffer (eliminates per-byte std::string capacity checks)
+[[nodiscard]] [[gnu::always_inline]] inline bool swar_has_json_special8(std::uint64_t w) noexcept {
+    const std::uint64_t lt20 = (w - 0x2020202020202020ULL) & ~w & 0x8080808080808080ULL;
+    const std::uint64_t xq = w ^ 0x2222222222222222ULL;
+    const std::uint64_t eq_q = (xq - 0x0101010101010101ULL) & ~xq & 0x8080808080808080ULL;
+    const std::uint64_t xb = w ^ 0x5C5C5C5C5C5C5C5CULL;
+    const std::uint64_t eq_b = (xb - 0x0101010101010101ULL) & ~xb & 0x8080808080808080ULL;
+    return (lt20 | eq_q | eq_b) != 0ULL;
+}
+
+[[nodiscard]] [[gnu::always_inline]] inline bool swar_has_json_special4(std::uint32_t w) noexcept {
+    const std::uint32_t lt20 = (w - 0x20202020U) & ~w & 0x80808080U;
+    const std::uint32_t xq = w ^ 0x22222222U;
+    const std::uint32_t eq_q = (xq - 0x01010101U) & ~xq & 0x80808080U;
+    const std::uint32_t xb = w ^ 0x5C5C5C5CU;
+    const std::uint32_t eq_b = (xb - 0x01010101U) & ~xb & 0x80808080U;
+    return (lt20 | eq_q | eq_b) != 0U;
+}
+
+// Direct-to-std::string raw-pointer JSON output buffer (zero 8 KiB stack probe, zero double copy).
 class JsonOut {
 public:
-    explicit JsonOut(std::string& out) noexcept : out_(out), p_(buf_), end_(buf_ + sizeof(buf_) - 64) {}
+    explicit JsonOut(std::string& out, std::size_t initial_cap = 512) : out_(out) {
+        const std::size_t used = out_.size();
+        const std::size_t cap = std::max<std::size_t>({out_.capacity(), used + initial_cap, used + 128});
+        out_.resize_and_overwrite(cap, [](char*, std::size_t n) noexcept { return n; });
+        base_ = out_.data();
+        p_ = base_ + used;
+        end_ = base_ + out_.size() - 64;
+    }
 
-    inline void flush() {
-        if (p_ != buf_) {
-            out_.append(buf_, static_cast<std::size_t>(p_ - buf_));
-            p_ = buf_;
+    ~JsonOut() noexcept { flush(); }
+    JsonOut(const JsonOut&) = delete;
+    JsonOut& operator=(const JsonOut&) = delete;
+
+    [[gnu::always_inline]] inline void flush() noexcept {
+        if (base_) {
+            out_.resize(static_cast<std::size_t>(p_ - base_));
+            base_ = p_ = end_ = nullptr;
         }
     }
 
-    [[nodiscard]] inline std::size_t avail() const noexcept {
+    [[nodiscard]] [[gnu::always_inline]] inline std::size_t avail() const noexcept {
         return (p_ < end_) ? static_cast<std::size_t>(end_ - p_) : 0uz;
     }
 
-    inline void ensure_small() {
-        if (p_ >= end_) [[unlikely]] flush();
+    [[gnu::always_inline]] inline void ensure_small() {
+        if (p_ >= end_) [[unlikely]] grow(64);
     }
 
-    inline void push(char c) {
+    [[gnu::always_inline]] inline void ensure(std::size_t extra) {
+        if (avail() < extra) [[unlikely]] grow(extra);
+    }
+
+    [[gnu::always_inline]] inline void push(char c) {
         ensure_small();
         *p_++ = c;
     }
 
-    inline void append_lit(const char* s, std::size_t n) {
-        if (avail() >= n) [[likely]] {
-            std::memcpy(p_, s, n);
-            p_ += n;
-        } else {
-            flush();
-            out_.append(s, n);
-        }
+    [[gnu::always_inline]] inline void append_lit(const char* s, std::size_t n) {
+        ensure(n);
+        std::memcpy(p_, s, n);
+        p_ += n;
     }
 
-    inline void append_i64(std::int64_t v) {
+    [[gnu::always_inline]] inline void append_i64(std::int64_t v) {
         ensure_small();
         std::uint64_t u;
-        if (v < 0) {
+        if (v < 0) [[unlikely]] {
             *p_++ = '-';
             u = static_cast<std::uint64_t>(-(v + 1)) + 1ULL;
         } else {
             u = static_cast<std::uint64_t>(v);
+        }
+        if (u < 100ULL) [[likely]] {
+            if (u < 10ULL) {
+                *p_++ = static_cast<char>('0' + u);
+            } else {
+                const std::size_t r = static_cast<std::size_t>(u) * 2;
+                p_[0] = kDigitPairs[r];
+                p_[1] = kDigitPairs[r + 1];
+                p_ += 2;
+            }
+            return;
+        }
+        if (u < 10000ULL) [[likely]] {
+            const std::uint64_t q = u / 100ULL;
+            const std::size_t r1 = static_cast<std::size_t>(u - q * 100ULL) * 2;
+            if (q < 10ULL) {
+                p_[0] = static_cast<char>('0' + q);
+                p_[1] = kDigitPairs[r1];
+                p_[2] = kDigitPairs[r1 + 1];
+                p_ += 3;
+            } else {
+                const std::size_t r0 = static_cast<std::size_t>(q) * 2;
+                p_[0] = kDigitPairs[r0];
+                p_[1] = kDigitPairs[r0 + 1];
+                p_[2] = kDigitPairs[r1];
+                p_[3] = kDigitPairs[r1 + 1];
+                p_ += 4;
+            }
+            return;
         }
         char tmp[24];
         char* tp = tmp + sizeof(tmp);
@@ -817,23 +875,45 @@ public:
         if (ec == std::errc{}) [[likely]] {
             p_ = ptr;
         } else {
-            flush();
-            out_ += std::format("{}", v);
+            const std::string s = std::format("{}", v);
+            append_lit(s.data(), s.size());
         }
     }
 
-    inline void write_quoted_key(std::string_view raw) {
+    [[nodiscard]] [[gnu::always_inline]] static bool try_copy_short_plain(char* dst, const char* data, std::size_t n) noexcept {
+        if (n >= 8) {
+            std::uint64_t w0, w1;
+            std::memcpy(&w0, data, 8);
+            std::memcpy(&w1, data + n - 8, 8);
+            if (swar_has_json_special8(w0) || swar_has_json_special8(w1)) [[unlikely]] return false;
+            std::memcpy(dst, &w0, 8);
+            std::memcpy(dst + n - 8, &w1, 8);
+            return true;
+        }
+        if (n >= 4) {
+            std::uint32_t w0, w1;
+            std::memcpy(&w0, data, 4);
+            std::memcpy(&w1, data + n - 4, 4);
+            if (swar_has_json_special4(w0) || swar_has_json_special4(w1)) [[unlikely]] return false;
+            std::memcpy(dst, &w0, 4);
+            std::memcpy(dst + n - 4, &w1, 4);
+            return true;
+        }
+        std::uint8_t dirty = 0;
+        for (std::size_t i = 0; i < n; ++i) {
+            const auto c = static_cast<unsigned char>(data[i]);
+            dirty |= kJsonEscapeLut[c];
+            dst[i] = static_cast<char>(c);
+        }
+        return dirty == 0;
+    }
+
+    [[gnu::always_inline]] inline void write_quoted_key(std::string_view raw) {
         const char* data = raw.data();
         const std::size_t n = raw.size();
-        if (n < 16 && avail() >= n + 3) [[likely]] {
-            char* dst = p_ + 1;
-            std::uint8_t dirty = 0;
-            for (std::size_t i = 0; i < n; ++i) {
-                const auto c = static_cast<unsigned char>(data[i]);
-                dirty |= kJsonEscapeLut[c];
-                dst[i] = static_cast<char>(c);
-            }
-            if (dirty == 0) [[likely]] {
+        if (n < 16) [[likely]] {
+            ensure_small();
+            if (try_copy_short_plain(p_ + 1, data, n)) [[likely]] {
                 p_[0] = '"';
                 p_[n + 1] = '"';
                 p_[n + 2] = ':';
@@ -849,22 +929,17 @@ public:
         static constexpr char hex[] = "0123456789abcdef";
         const char* data = raw.data();
         const std::size_t n = raw.size();
-        // Single-pass branchless-check copy for short strings (< 16 B, covers nearly all JSON keys!)
-        if (n < 16 && avail() >= n + 2) [[likely]] {
-            char* dst = p_ + 1;
-            std::uint8_t dirty = 0;
-            for (std::size_t i = 0; i < n; ++i) {
-                const auto c = static_cast<unsigned char>(data[i]);
-                dirty |= kJsonEscapeLut[c];
-                dst[i] = static_cast<char>(c);
-            }
-            if (dirty == 0) [[likely]] {
+        // Single-pass SWAR copy+scan for short strings (< 16 B, covers nearly all JSON keys!)
+        if (n < 16) [[likely]] {
+            ensure_small();
+            if (try_copy_short_plain(p_ + 1, data, n)) [[likely]] {
                 p_[0] = '"';
                 p_[n + 1] = '"';
                 p_ += n + 2;
                 return;
             }
-        } else if (n >= 16 && n < 256 && avail() >= n + 2) [[likely]] {
+        } else if (n < 256) [[likely]] {
+            ensure(n + 2);
 #if defined(__aarch64__) || defined(__ARM_NEON)
             const uint8x16_t v_ctrl = vdupq_n_u8(0x20u);
             const uint8x16_t v_quot = vdupq_n_u8('"');
@@ -956,10 +1031,19 @@ public:
     }
 
 private:
+    [[gnu::noinline]] void grow(std::size_t extra) {
+        const std::size_t used = static_cast<std::size_t>(p_ - base_);
+        const std::size_t new_cap = std::max<std::size_t>(used + extra + 128, used * 2 + 256);
+        out_.resize_and_overwrite(new_cap, [](char*, std::size_t n) noexcept { return n; });
+        base_ = out_.data();
+        p_ = base_ + used;
+        end_ = base_ + out_.size() - 64;
+    }
+
     std::string& out_;
-    char buf_[8192];
-    char* p_;
-    char* end_;
+    char* base_ = nullptr;
+    char* p_ = nullptr;
+    char* end_ = nullptr;
 };
 
 void write_quoted_into(std::string& out, std::string_view raw) {
@@ -1065,8 +1149,19 @@ std::optional<Value> parse(std::span<const std::uint8_t> utf8_bytes, ParseOption
 }
 
 std::string stringify(const Value& val) {
+    std::size_t hint = 256;
+    if (const auto* arr = std::get_if<Array>(&val.data)) {
+        hint = std::max<std::size_t>(256, arr->size() * 64);
+    } else if (const auto* obj = std::get_if<Object>(&val.data)) {
+        hint = std::max<std::size_t>(256, obj->size() * 96);
+        for (const auto& [k, v] : *obj) {
+            if (const auto* sub = std::get_if<Array>(&v.data)) {
+                hint += sub->size() * 128;
+            }
+        }
+    }
     std::string out;
-    JsonOut jo(out);
+    JsonOut jo(out, std::min<std::size_t>(hint, 1 << 20));
     stringify_into_out(jo, val);
     jo.flush();
     return out;
