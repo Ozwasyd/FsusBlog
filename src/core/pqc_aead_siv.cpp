@@ -90,6 +90,157 @@ inline __m128i polyval_mul_pclmul(__m128i a, __m128i b) noexcept {
     return polyval_reduce_pclmul(lo, mid, hi);
 }
 
+#if defined(__clang__) || defined(__GNUC__)
+inline bool polyval_vpclmul_avx2_available() noexcept {
+#if defined(__AVX2__) && defined(__VPCLMULQDQ__)
+    return true;
+#else
+    static const bool enabled = __builtin_cpu_supports("avx2") && __builtin_cpu_supports("vpclmulqdq");
+    return enabled;
+#endif
+}
+
+// Runtime-dispatched 256-bit AVX2 + VPCLMULQDQ POLYVAL (16-way >= 256 B, 8-way >= 128 B, 4-way >= 64 B):
+// halves CLMUL instruction count vs 128-bit SSE and folds cur LAST to break the loop-carried chain.
+__attribute__((target("avx2,vpclmulqdq")))
+inline __m256i polyval_cross256(__m256i v) noexcept {
+    return _mm256_xor_si256(v, _mm256_shuffle_epi32(v, 0x4E));
+}
+
+__attribute__((target("avx2,vpclmulqdq")))
+inline __m128i polyval_collapse_reduce_avx2(__m256i lo256, __m256i mid256, __m256i hi256) noexcept {
+    const __m128i q = _mm_set_epi64x(static_cast<long long>(0xC200000000000000ULL), 0);
+    const __m128i lo  = _mm_xor_si128(_mm256_castsi256_si128(lo256),  _mm256_extracti128_si256(lo256, 1));
+    const __m128i hi  = _mm_xor_si128(_mm256_castsi256_si128(hi256),  _mm256_extracti128_si256(hi256, 1));
+    const __m128i mr  = _mm_xor_si128(_mm256_castsi256_si128(mid256), _mm256_extracti128_si256(mid256, 1));
+    const __m128i mid = _mm_xor_si128(mr, _mm_xor_si128(lo, hi));
+    __m128i l128 = _mm_xor_si128(lo, _mm_slli_si128(mid, 8));
+    const __m128i h128 = _mm_xor_si128(hi, _mm_srli_si128(mid, 8));
+    const __m128i t1 = _mm_clmulepi64_si128(l128, q, 0x10);
+    l128 = _mm_xor_si128(_mm_shuffle_epi32(l128, 0x4E), t1);
+    const __m128i t2 = _mm_clmulepi64_si128(l128, q, 0x10);
+    return _mm_xor_si128(h128, _mm_xor_si128(_mm_shuffle_epi32(l128, 0x4E), t2));
+}
+
+__attribute__((target("avx2,vpclmulqdq")))
+inline __m256i polyval_mul256_avx2(__m256i a, __m256i b) noexcept {
+    const __m256i q = _mm256_set_epi64x(
+        static_cast<long long>(0xC200000000000000ULL), 0,
+        static_cast<long long>(0xC200000000000000ULL), 0);
+    const __m256i lo = _mm256_clmulepi64_epi128(a, b, 0x00);
+    const __m256i hi = _mm256_clmulepi64_epi128(a, b, 0x11);
+    const __m256i mid_raw = _mm256_clmulepi64_epi128(polyval_cross256(a), polyval_cross256(b), 0x00);
+    const __m256i mid = _mm256_xor_si256(mid_raw, _mm256_xor_si256(lo, hi));
+    __m256i l128 = _mm256_xor_si256(lo, _mm256_bslli_epi128(mid, 8));
+    const __m256i h128 = _mm256_xor_si256(hi, _mm256_bsrli_epi128(mid, 8));
+    const __m256i t1 = _mm256_clmulepi64_epi128(l128, q, 0x10);
+    l128 = _mm256_xor_si256(_mm256_shuffle_epi32(l128, 0x4E), t1);
+    const __m256i t2 = _mm256_clmulepi64_epi128(l128, q, 0x10);
+    return _mm256_xor_si256(h128, _mm256_xor_si256(_mm256_shuffle_epi32(l128, 0x4E), t2));
+}
+
+[[gnu::noinline]] __attribute__((target("avx2,vpclmulqdq")))
+std::size_t polyval_update_vpclmul_avx2(
+    std::uint8_t s_inout[16],
+    const std::uint8_t powers_1_to_8[128],
+    const std::uint8_t* data,
+    std::size_t len) noexcept {
+    #define PV_LOAD_H(EXP) _mm_loadu_si128(reinterpret_cast<const __m128i*>(powers_1_to_8 + ((EXP) - 1) * 16))
+    // lane0 = higher power (earlier block), lane1 = lower power (later block)
+    const __m256i h87  = _mm256_set_m128i(PV_LOAD_H(7), PV_LOAD_H(8));
+    const __m256i h65  = _mm256_set_m128i(PV_LOAD_H(5), PV_LOAD_H(6));
+    const __m256i h43  = _mm256_set_m128i(PV_LOAD_H(3), PV_LOAD_H(4));
+    const __m256i h21  = _mm256_set_m128i(PV_LOAD_H(1), PV_LOAD_H(2));
+    const __m256i h87x = polyval_cross256(h87);
+    const __m256i h65x = polyval_cross256(h65);
+    const __m256i h43x = polyval_cross256(h43);
+    const __m256i h21x = polyval_cross256(h21);
+
+    __m128i cur = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s_inout));
+    std::size_t off = 0;
+
+    #define PV_ACC_PAIR(BV, HP_V, HX_V)                                            \
+        do {                                                                        \
+            const __m256i bv_ = (BV);                                               \
+            lo  = _mm256_xor_si256(lo,  _mm256_clmulepi64_epi128(bv_, (HP_V), 0x00)); \
+            hi  = _mm256_xor_si256(hi,  _mm256_clmulepi64_epi128(bv_, (HP_V), 0x11)); \
+            mid = _mm256_xor_si256(mid, _mm256_clmulepi64_epi128(polyval_cross256(bv_), (HX_V), 0x00)); \
+        } while (0)
+
+    if (len >= 256) {
+        // Lazy H^9..H^16 derivation via 4 parallel 256-bit POLYVAL products; scrubbed before return!
+        const __m256i h8_dup = _mm256_broadcastsi128_si256(PV_LOAD_H(8));
+        alignas(32) __m256i hi_h[4];
+        alignas(32) __m256i hi_hx[4];
+        hi_h[0]  = polyval_mul256_avx2(h8_dup, h87); // (H^16, H^15)
+        hi_h[1]  = polyval_mul256_avx2(h8_dup, h65); // (H^14, H^13)
+        hi_h[2]  = polyval_mul256_avx2(h8_dup, h43); // (H^12, H^11)
+        hi_h[3]  = polyval_mul256_avx2(h8_dup, h21); // (H^10, H^9)
+        for (int i = 0; i < 4; ++i) hi_hx[i] = polyval_cross256(hi_h[i]);
+
+        while (off + 256 <= len) {
+            const std::uint8_t* ptr = data + off;
+            const __m256i b7 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr + 224));
+            __m256i lo  = _mm256_clmulepi64_epi128(b7, h21, 0x00);
+            __m256i hi  = _mm256_clmulepi64_epi128(b7, h21, 0x11);
+            __m256i mid = _mm256_clmulepi64_epi128(polyval_cross256(b7), h21x, 0x00);
+
+            PV_ACC_PAIR(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr + 192)), h43,     h43x);
+            PV_ACC_PAIR(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr + 160)), h65,     h65x);
+            PV_ACC_PAIR(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr + 128)), h87,     h87x);
+            PV_ACC_PAIR(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr +  96)), hi_h[3], hi_hx[3]);
+            PV_ACC_PAIR(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr +  64)), hi_h[2], hi_hx[2]);
+            PV_ACC_PAIR(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr +  32)), hi_h[1], hi_hx[1]);
+            PV_ACC_PAIR(_mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr + 0)),
+                                         _mm256_zextsi128_si256(cur)),
+                        hi_h[0], hi_hx[0]);
+            cur = polyval_collapse_reduce_avx2(lo, mid, hi);
+            off += 256;
+        }
+        sec::secure_zero(hi_h, sizeof(hi_h));
+        sec::secure_zero(hi_hx, sizeof(hi_hx));
+    }
+
+    while (off + 128 <= len) {
+        const std::uint8_t* ptr = data + off;
+        const __m256i b3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr + 96));
+        __m256i lo  = _mm256_clmulepi64_epi128(b3, h21, 0x00);
+        __m256i hi  = _mm256_clmulepi64_epi128(b3, h21, 0x11);
+        __m256i mid = _mm256_clmulepi64_epi128(polyval_cross256(b3), h21x, 0x00);
+
+        PV_ACC_PAIR(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr + 64)), h43, h43x);
+        PV_ACC_PAIR(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr + 32)), h65, h65x);
+        PV_ACC_PAIR(_mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr + 0)),
+                                     _mm256_zextsi128_si256(cur)),
+                    h87, h87x);
+
+        cur = polyval_collapse_reduce_avx2(lo, mid, hi);
+        off += 128;
+    }
+
+    if (off + 64 <= len) {
+        const std::uint8_t* ptr = data + off;
+        const __m256i b1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr + 32));
+        __m256i lo  = _mm256_clmulepi64_epi128(b1, h21, 0x00);
+        __m256i hi  = _mm256_clmulepi64_epi128(b1, h21, 0x11);
+        __m256i mid = _mm256_clmulepi64_epi128(polyval_cross256(b1), h21x, 0x00);
+
+        PV_ACC_PAIR(_mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(ptr + 0)),
+                                     _mm256_zextsi128_si256(cur)),
+                    h43, h43x);
+
+        cur = polyval_collapse_reduce_avx2(lo, mid, hi);
+        off += 64;
+    }
+
+    #undef PV_ACC_PAIR
+    #undef PV_LOAD_H
+
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(s_inout), cur);
+    return off;
+}
+#endif
+
 #else
 
 void polyval_mul_scalar(std::uint8_t s[16], const std::uint8_t h[16]) noexcept {
@@ -325,6 +476,12 @@ struct PolyvalState {
 #elif (defined(__x86_64__) || defined(_M_X64)) && defined(__PCLMUL__)
         if (data.size() >= 128) {
             ensure_powers8();
+#if defined(__clang__) || defined(__GNUC__)
+            if (polyval_vpclmul_avx2_available()) {
+                off = polyval_update_vpclmul_avx2(s.data(), powers.data(), data.data(), data.size());
+            } else
+#endif
+            {
             __m128i cur = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s.data()));
             __m128i hv[8], hxv[8];
             for (int k = 0; k < 8; ++k) {
@@ -367,6 +524,7 @@ struct PolyvalState {
                 off += 64;
             }
             _mm_storeu_si128(reinterpret_cast<__m128i*>(s.data()), cur);
+            }
         }
 #endif
         while (off + 16 <= data.size()) {
