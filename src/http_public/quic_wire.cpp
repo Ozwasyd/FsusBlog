@@ -223,25 +223,39 @@ std::vector<std::uint8_t> encode_version_negotiation(
 }
 
 bool parse_frame(std::span<const std::uint8_t> payload, std::size_t& pos, ParsedFrame& out) noexcept {
-    static_cast<FrameFields&>(out) = {};
     out.count_ = 0;
     if (pos >= payload.size()) return false;
     std::uint64_t ftype = 0;
     if (!read_varint(payload, pos, ftype)) return false;
 
-    if (ftype == 0x00) {
-        // Coalesce contiguous PADDING bytes into one Padding frame
-        while (pos < payload.size() && payload[pos] == 0x00) ++pos;
-        out.kind = FrameKind::Padding;
-        return true;
-    }
-    if (ftype == 0x01) {
-        out.kind = FrameKind::Ping;
+    // Hot path first: STREAM frames (0x08..0x0F) initialize only their 5 active fields (zero 128B dead memset!).
+    if (ftype >= 0x08 && ftype <= 0x0F) [[likely]] {
+        out.kind = FrameKind::Stream;
+        const bool has_off = (ftype & 0x04u) != 0;
+        const bool has_len = (ftype & 0x02u) != 0;
+        out.fin = (ftype & 0x01u) != 0;
+        out.offset = 0;
+        if (!read_varint(payload, pos, out.stream_id)) return false;
+        if (has_off && !read_varint(payload, pos, out.offset)) return false;
+        std::size_t dlen = 0;
+        if (has_len) {
+            std::uint64_t l = 0;
+            if (!read_varint(payload, pos, l) || l > payload.size() - pos) return false;
+            dlen = static_cast<std::size_t>(l);
+        } else {
+            dlen = payload.size() - pos;
+        }
+        if (out.offset > MaxVarInt - dlen) return false;
+        out.data = payload.subspan(pos, dlen);
+        pos += dlen;
         return true;
     }
     if (ftype == 0x02 || ftype == 0x03) {
         out.kind = FrameKind::Ack;
+        out.fin = false;
+        out.data = {};
         out.has_ecn = (ftype == 0x03);
+        out.count_ = 0;
         std::uint64_t largest = 0, delay = 0, range_count = 0, first_range = 0;
         if (!read_varint(payload, pos, largest) || !read_varint(payload, pos, delay) ||
             !read_varint(payload, pos, range_count) || !read_varint(payload, pos, first_range)) {
@@ -273,6 +287,17 @@ bool parse_frame(std::span<const std::uint8_t> payload, std::size_t& pos, Parsed
         out.count_ = count;
         return true;
     }
+    static_cast<FrameFields&>(out) = {};
+    if (ftype == 0x00) {
+        // Coalesce contiguous PADDING bytes into one Padding frame
+        while (pos < payload.size() && payload[pos] == 0x00) ++pos;
+        out.kind = FrameKind::Padding;
+        return true;
+    }
+    if (ftype == 0x01) {
+        out.kind = FrameKind::Ping;
+        return true;
+    }
     if (ftype == 0x04) {
         out.kind = FrameKind::ResetStream;
         return read_varint(payload, pos, out.stream_id) &&
@@ -298,26 +323,6 @@ bool parse_frame(std::span<const std::uint8_t> payload, std::size_t& pos, Parsed
         if (!read_varint(payload, pos, len) || len == 0 || len > payload.size() - pos) return false;
         out.data = payload.subspan(pos, static_cast<std::size_t>(len));
         pos += static_cast<std::size_t>(len);
-        return true;
-    }
-    if (ftype >= 0x08 && ftype <= 0x0F) {
-        out.kind = FrameKind::Stream;
-        const bool has_off = (ftype & 0x04u) != 0;
-        const bool has_len = (ftype & 0x02u) != 0;
-        out.fin = (ftype & 0x01u) != 0;
-        if (!read_varint(payload, pos, out.stream_id)) return false;
-        if (has_off && !read_varint(payload, pos, out.offset)) return false;
-        std::size_t dlen = 0;
-        if (has_len) {
-            std::uint64_t l = 0;
-            if (!read_varint(payload, pos, l) || l > payload.size() - pos) return false;
-            dlen = static_cast<std::size_t>(l);
-        } else {
-            dlen = payload.size() - pos;
-        }
-        if (out.offset > MaxVarInt - dlen) return false;
-        out.data = payload.subspan(pos, dlen);
-        pos += dlen;
         return true;
     }
     if (ftype == 0x10) {
@@ -352,6 +357,7 @@ bool parse_frame(std::span<const std::uint8_t> payload, std::size_t& pos, Parsed
         if (out.value2 > out.value || pos >= payload.size()) return false;
         const std::uint8_t clen = payload[pos++];
         if (clen == 0 || clen > MaxConnectionIdLen || pos + clen + 16 > payload.size()) return false;
+        out.new_cid.bytes.fill(0);
         out.new_cid.len = clen;
         std::memcpy(out.new_cid.bytes.data(), payload.data() + pos, clen);
         pos += clen;
@@ -372,6 +378,7 @@ bool parse_frame(std::span<const std::uint8_t> payload, std::size_t& pos, Parsed
     }
     if (ftype == 0x1C || ftype == 0x1D) {
         out.kind = (ftype == 0x1C) ? FrameKind::ConnectionCloseTransport : FrameKind::ConnectionCloseApp;
+        out.value2 = 0;
         if (!read_varint(payload, pos, out.value)) return false;
         if (ftype == 0x1C && !read_varint(payload, pos, out.value2)) return false;
         std::uint64_t rlen = 0;
@@ -469,6 +476,26 @@ std::size_t write_stream_frame(
     if (data.size() > dst.size() - pos) return 0;
     if (!data.empty()) std::memcpy(dst.data() + pos, data.data(), data.size());
     return pos + data.size();
+}
+
+std::size_t write_stream_frame_header(
+    std::span<std::uint8_t> dst,
+    std::uint64_t stream_id,
+    std::uint64_t offset,
+    bool fin) noexcept {
+    std::uint8_t ftype = 0x08u;
+    if (offset > 0) ftype |= 0x04u;
+    if (fin) ftype |= 0x01u;
+    std::size_t pos = 0;
+    auto put_vi = [&](std::uint64_t v) noexcept -> bool {
+        const std::size_t n = write_varint(dst.data() + pos, dst.size() - pos, v);
+        if (n == 0) return false;
+        pos += n;
+        return true;
+    };
+    if (!put_vi(ftype) || !put_vi(stream_id)) return 0;
+    if (offset > 0 && !put_vi(offset)) return 0;
+    return pos;
 }
 
 std::size_t write_max_data_frame(std::span<std::uint8_t> dst, std::uint64_t max_data) noexcept {

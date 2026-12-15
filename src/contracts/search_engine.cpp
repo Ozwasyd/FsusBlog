@@ -1534,28 +1534,46 @@ inline void write_varint_ptr(std::uint8_t*& dst, std::uint32_t v) noexcept {
         return {off, static_cast<std::uint16_t>(sv.size())};
     };
 
-    std::map<std::int32_t, std::string_view> cat_map;
-    std::map<std::int32_t, std::string_view> tag_map;
+    std::vector<std::pair<std::int32_t, std::string_view>> cat_entries;
+    std::vector<std::pair<std::int32_t, std::string_view>> tag_entries;
+    FlatIntMap<std::int32_t, std::uint16_t> cat_seen;
+    FlatIntMap<std::int32_t, std::uint16_t> tag_seen;
+    cat_seen.reserve(32);
+    tag_seen.reserve(64);
     for (const auto* d : docs) {
-        if (d->article.category_id > 0) cat_map.emplace(d->article.category_id, d->article.category_name);
-        for (const auto& t : d->article.tags) tag_map.emplace(t.id, t.name);
+        if (d->article.category_id > 0 && !cat_seen.contains(d->article.category_id)) {
+            cat_seen.emplace(d->article.category_id, 0u);
+            cat_entries.emplace_back(d->article.category_id, d->article.category_name);
+        }
+        for (const auto& t : d->article.tags) {
+            if (!tag_seen.contains(t.id)) {
+                tag_seen.emplace(t.id, 0u);
+                tag_entries.emplace_back(t.id, t.name);
+            }
+        }
     }
+    std::ranges::sort(cat_entries, {}, &std::pair<std::int32_t, std::string_view>::first);
+    std::ranges::sort(tag_entries, {}, &std::pair<std::int32_t, std::string_view>::first);
 
     struct DictEntry {
         std::int32_t id;
         std::pair<std::int32_t, std::uint16_t> slice;
     };
     std::vector<DictEntry> categories;
-    std::unordered_map<std::int32_t, std::uint16_t> cat_idx;
-    for (const auto& [cid, cname] : cat_map) {
-        cat_idx[cid] = static_cast<std::uint16_t>(categories.size());
+    categories.reserve(cat_entries.size());
+    FlatIntMap<std::int32_t, std::uint16_t> cat_idx;
+    cat_idx.reserve(cat_entries.size());
+    for (const auto& [cid, cname] : cat_entries) {
+        cat_idx.emplace(cid, static_cast<std::uint16_t>(categories.size()));
         categories.push_back(DictEntry{cid, append_str(cname)});
     }
 
     std::vector<DictEntry> tags;
-    std::unordered_map<std::int32_t, std::uint16_t> tag_idx;
-    for (const auto& [tid, tname] : tag_map) {
-        tag_idx[tid] = static_cast<std::uint16_t>(tags.size());
+    tags.reserve(tag_entries.size());
+    FlatIntMap<std::int32_t, std::uint16_t> tag_idx;
+    tag_idx.reserve(tag_entries.size());
+    for (const auto& [tid, tname] : tag_entries) {
+        tag_idx.emplace(tid, static_cast<std::uint16_t>(tags.size()));
         tags.push_back(DictEntry{tid, append_str(tname)});
     }
 
@@ -1898,9 +1916,12 @@ struct LiveSegmentRef {
     auto run_id = posting_runs.begin();
     for (std::uint32_t local_idx = 0; local_idx < static_cast<std::uint32_t>(seg->doc_ptrs.size()); ++local_idx) {
         const auto& d = *seg->doc_ptrs[local_idx];
-        const double norm = kBm25K1 * (1.0 - kBm25B + kBm25B * (static_cast<double>(d.doc_len) / static_cast<double>(seg->built_avgdl)));
+        const float norm_f = static_cast<float>(kBm25K1) *
+            (1.0f - static_cast<float>(kBm25B) + static_cast<float>(kBm25B) * (static_cast<float>(d.doc_len) / seg->built_avgdl));
+        constexpr float k1_plus_1_f = static_cast<float>(kBm25K1 + 1.0);
         for (const auto& [_, tf] : d.term_weights) {
-            float tf_factor = static_cast<float>((static_cast<double>(tf) * (kBm25K1 + 1.0)) / (static_cast<double>(tf) + norm));
+            const float tf_f = static_cast<float>(tf);
+            const float tf_factor = (tf_f * k1_plus_1_f) / (tf_f + norm_f);
             auto& term = terms[*run_id++].term;
             const std::uint32_t dst = term.posting_offset++;
             seg->posting_doc_ids[dst] = local_idx;

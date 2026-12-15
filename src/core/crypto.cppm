@@ -197,6 +197,15 @@ public:
         std::span<const std::uint8_t> plaintext,
         std::uint8_t* dst_ciphertext,
         std::array<std::uint8_t, 16>& out_tag) const noexcept;
+    // Two-part zero-allocation scatter-gather AEAD seal without trailing byte (for QUIC frame header + STREAM payload).
+    // Writes exactly (part0.size() + part1.size()) ciphertext bytes into dst_ciphertext without staging payload copies.
+    void seal_parts(
+        std::span<const std::uint8_t, 12> nonce,
+        std::span<const std::uint8_t> aad,
+        std::span<const std::uint8_t> part0,
+        std::span<const std::uint8_t> part1,
+        std::uint8_t* dst_ciphertext,
+        std::array<std::uint8_t, 16>& out_tag) const noexcept;
     // Scatter-gather zero-allocation AEAD seal appending a 1-byte trailer (RFC 8446 §5.2 TLS 1.3 inner content type).
     // Writes exactly (sum(part.size()) + 1) ciphertext bytes into dst_ciphertext without any heap allocation or payload copy.
     void seal_with_trailer(

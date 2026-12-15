@@ -883,6 +883,10 @@ private:
     }
     [[nodiscard]] std::size_t seal_packet(PnSpace space, std::span<std::uint8_t> dst, std::size_t pn_len,
                                           std::span<const std::uint8_t> payload, SentPacket&& rec);
+    [[nodiscard]] std::size_t seal_packet_parts(PnSpace space, std::span<std::uint8_t> dst, std::size_t pn_len,
+                                                std::span<const std::uint8_t> part0, std::span<const std::uint8_t> part1,
+                                                SentPacket&& rec);
+    void close_stream_state_if_done(StreamState& st);
     [[nodiscard]] std::size_t build_space_packet(PnSpace space, std::span<std::uint8_t> dst, std::size_t max_bytes,
                                                  std::int64_t now_ns, std::size_t min_packet_bytes, bool& out_ack_eliciting);
     [[nodiscard]] std::size_t find_stream_slot(std::uint64_t stream_id) const noexcept;

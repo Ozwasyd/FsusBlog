@@ -353,7 +353,9 @@ void record_publication_proof_v2(
         return;
     }
 
-    auto signer = runtime.get_pq_signer();
+    auto signer = (locked_source && locked_source->prefetched_signer)
+        ? locked_source->prefetched_signer
+        : runtime.get_pq_signer();
     if (!signer || !signer->ready()) {
         return;
     }
@@ -362,94 +364,99 @@ void record_publication_proof_v2(
     std::string key_id(signer->key_id());
     std::string origin = runtime.capabilities.public_origin.value_or("https://localhost");
 
-    constexpr std::string_view key_sql =
-        "INSERT INTO public.publication_proof_key (key_id, version, algorithm, spki_sha384, public_key, not_before, not_after) "
-        "VALUES ($1, 1, 'ML_DSA_65', $2, $3, pg_catalog.clock_timestamp() - interval '1 day', pg_catalog.clock_timestamp() + interval '10 years') "
-        "ON CONFLICT (key_id) DO NOTHING";
-    constexpr std::string_view revision_sql =
-        "SELECT r.title, r.body, COALESCE(r.author_summary, ''), COALESCE(c.category_id, 0), "
-        "ARRAY(SELECT t.tag_id FROM public.article_revision_tag t "
-        "WHERE t.article_id = r.article_id AND t.revision = r.revision ORDER BY t.tag_id), "
-        "b.baked_sha384 "
-        "FROM public.article_revision r LEFT JOIN public.article_revision_category c "
-        "ON c.article_id = r.article_id AND c.revision = r.revision "
-        "LEFT JOIN public.article_revision_backdrop b "
-        "ON b.article_id = r.article_id AND b.revision = r.revision "
-        "WHERE r.article_id = $1 AND r.revision = $2";
-    // A deterministic C collation compares the stored text byte for byte even
-    // when the surrounding database uses a nondeterministic collation.
-    constexpr std::string_view saved_revision_sql =
-        "SELECT COALESCE(r.author_summary, ''), COALESCE(c.category_id, 0), "
-        "       ARRAY(SELECT t.tag_id FROM public.article_revision_tag t "
-        "       WHERE t.article_id = r.article_id AND t.revision = r.revision ORDER BY t.tag_id), "
-        "       b.baked_sha384 "
-        "FROM public.article_revision r "
-        "JOIN public.article_revision src ON src.article_id = r.article_id AND src.revision = $3 "
-        "LEFT JOIN public.article_revision_category c ON c.article_id = r.article_id AND c.revision = r.revision "
-        "LEFT JOIN public.article_revision_backdrop b ON b.article_id = r.article_id AND b.revision = r.revision "
-        "WHERE r.article_id = $1 AND r.revision = $2 "
-        "AND r.title COLLATE pg_catalog.\"C\" = src.title AND r.body COLLATE pg_catalog.\"C\" = src.body";
-    // Direct publish inserted title/body into (article_id, revision) in this same locked tx:
-    // skip transferring up to 500 KiB of title+body back from PG!
-    constexpr std::string_view metadata_only_sql =
-        "SELECT COALESCE(r.author_summary, ''), COALESCE(c.category_id, 0), "
-        "       ARRAY(SELECT t.tag_id FROM public.article_revision_tag t "
-        "       WHERE t.article_id = r.article_id AND t.revision = r.revision ORDER BY t.tag_id), "
-        "       b.baked_sha384 "
-        "FROM public.article_revision r "
-        "LEFT JOIN public.article_revision_category c ON c.article_id = r.article_id AND c.revision = r.revision "
-        "LEFT JOIN public.article_revision_backdrop b ON b.article_id = r.article_id AND b.revision = r.revision "
-        "WHERE r.article_id = $1 AND r.revision = $2";
-
     using P = pg::PgParam;
-    const bool verify_prev = locked_source != nullptr && locked_source->verify_against_prev;
-    const std::string_view rev_query = locked_source
-        ? (verify_prev ? saved_revision_sql : metadata_only_sql)
-        : revision_sql;
-    const std::array kp{P::text_view(key_id), P::bytea_view(spki_sha), P::bytea_view(spki_der)};
-    const std::array rp{
-        P::i32(article_id), P::i64(revision),
-        P::i64(verify_prev ? locked_source->revision : 0),
-    };
-    const auto revision_params = std::span{rp}.first(verify_prev ? 3 : 2);
     std::array<std::uint8_t, 48> content_sha{};
     std::optional<std::array<std::uint8_t, 48>> backdrop_sha;
     bool found = false;
     std::int64_t next_seq = 1;
     std::array<std::uint8_t, 48> prev_sha{};
 
-    auto on_rev_row = [&](const pg::PgRowView& row) {
-        const std::size_t metadata = locked_source ? 0 : 2;
-        const auto title = locked_source ? locked_source->title : row.as_str_view(0);
-        const auto body = locked_source ? locked_source->body : row.as_str_view(1);
-        std::span<const std::uint8_t> bd_span{};
-        if (row.size() > metadata + 3 && !row.is_null(metadata + 3)) {
-            std::array<std::uint8_t, 48> bd{};
-            if (row.is_binary(metadata + 3)) {
-                auto bv = row.as_bytes_view(metadata + 3);
-                if (bv.size() == 48) {
-                    std::memcpy(bd.data(), bv.data(), 48);
-                    backdrop_sha = bd;
-                    bd_span = *backdrop_sha;
-                }
-            } else {
-                auto bv = row.as_bytes(metadata + 3);
-                if (bv.size() == 48) {
-                    std::memcpy(bd.data(), bv.data(), 48);
-                    backdrop_sha = bd;
-                    bd_span = *backdrop_sha;
+    if (locked_source && locked_source->prefetched_proof) {
+        found = locked_source->prefetched_proof_found;
+        content_sha = locked_source->prefetched_content_sha;
+        backdrop_sha = locked_source->prefetched_backdrop_sha;
+    } else {
+        constexpr std::string_view key_sql =
+            "INSERT INTO public.publication_proof_key (key_id, version, algorithm, spki_sha384, public_key, not_before, not_after) "
+            "VALUES ($1, 1, 'ML_DSA_65', $2, $3, pg_catalog.clock_timestamp() - interval '1 day', pg_catalog.clock_timestamp() + interval '10 years') "
+            "ON CONFLICT (key_id) DO NOTHING";
+        constexpr std::string_view revision_sql =
+            "SELECT r.title, r.body, COALESCE(r.author_summary, ''), COALESCE(c.category_id, 0), "
+            "ARRAY(SELECT t.tag_id FROM public.article_revision_tag t "
+            "WHERE t.article_id = r.article_id AND t.revision = r.revision ORDER BY t.tag_id), "
+            "b.baked_sha384 "
+            "FROM public.article_revision r LEFT JOIN public.article_revision_category c "
+            "ON c.article_id = r.article_id AND c.revision = r.revision "
+            "LEFT JOIN public.article_revision_backdrop b "
+            "ON b.article_id = r.article_id AND b.revision = r.revision "
+            "WHERE r.article_id = $1 AND r.revision = $2";
+        // A deterministic C collation compares the stored text byte for byte even
+        // when the surrounding database uses a nondeterministic collation.
+        constexpr std::string_view saved_revision_sql =
+            "SELECT COALESCE(r.author_summary, ''), COALESCE(c.category_id, 0), "
+            "       ARRAY(SELECT t.tag_id FROM public.article_revision_tag t "
+            "       WHERE t.article_id = r.article_id AND t.revision = r.revision ORDER BY t.tag_id), "
+            "       b.baked_sha384 "
+            "FROM public.article_revision r "
+            "JOIN public.article_revision src ON src.article_id = r.article_id AND src.revision = $3 "
+            "LEFT JOIN public.article_revision_category c ON c.article_id = r.article_id AND c.revision = r.revision "
+            "LEFT JOIN public.article_revision_backdrop b ON b.article_id = r.article_id AND b.revision = r.revision "
+            "WHERE r.article_id = $1 AND r.revision = $2 "
+            "AND r.title COLLATE pg_catalog.\"C\" = src.title AND r.body COLLATE pg_catalog.\"C\" = src.body";
+        // Direct publish inserted title/body into (article_id, revision) in this same locked tx:
+        // skip transferring up to 500 KiB of title+body back from PG!
+        constexpr std::string_view metadata_only_sql =
+            "SELECT COALESCE(r.author_summary, ''), COALESCE(c.category_id, 0), "
+            "       ARRAY(SELECT t.tag_id FROM public.article_revision_tag t "
+            "       WHERE t.article_id = r.article_id AND t.revision = r.revision ORDER BY t.tag_id), "
+            "       b.baked_sha384 "
+            "FROM public.article_revision r "
+            "LEFT JOIN public.article_revision_category c ON c.article_id = r.article_id AND c.revision = r.revision "
+            "LEFT JOIN public.article_revision_backdrop b ON b.article_id = r.article_id AND b.revision = r.revision "
+            "WHERE r.article_id = $1 AND r.revision = $2";
+
+        const bool verify_prev = locked_source != nullptr && locked_source->verify_against_prev;
+        const std::string_view rev_query = locked_source
+            ? (verify_prev ? saved_revision_sql : metadata_only_sql)
+            : revision_sql;
+        const std::array kp{P::text_view(key_id), P::bytea_view(spki_sha), P::bytea_view(spki_der)};
+        const std::array rp{
+            P::i32(article_id), P::i64(revision),
+            P::i64(verify_prev ? locked_source->revision : 0),
+        };
+        const auto revision_params = std::span{rp}.first(verify_prev ? 3 : 2);
+
+        auto on_rev_row = [&](const pg::PgRowView& row) {
+            const std::size_t metadata = locked_source ? 0 : 2;
+            const auto title = locked_source ? locked_source->title : row.as_str_view(0);
+            const auto body = locked_source ? locked_source->body : row.as_str_view(1);
+            std::span<const std::uint8_t> bd_span{};
+            if (row.size() > metadata + 3 && !row.is_null(metadata + 3)) {
+                std::array<std::uint8_t, 48> bd{};
+                if (row.is_binary(metadata + 3)) {
+                    auto bv = row.as_bytes_view(metadata + 3);
+                    if (bv.size() == 48) {
+                        std::memcpy(bd.data(), bv.data(), 48);
+                        backdrop_sha = bd;
+                        bd_span = *backdrop_sha;
+                    }
+                } else {
+                    auto bv = row.as_bytes(metadata + 3);
+                    if (bv.size() == 48) {
+                        std::memcpy(bd.data(), bv.data(), 48);
+                        backdrop_sha = bd;
+                        bd_span = *backdrop_sha;
+                    }
                 }
             }
-        }
-        content_sha = contracts::compute_article_canonical_sha384_v4(
-            article_id, revision, published_at_ms, title, body,
-            row.as_str_view(metadata), row.as_i32(metadata + 1), row.as_i32_array(metadata + 2), bd_span);
-        found = true;
-    };
+            content_sha = contracts::compute_article_canonical_sha384_v4(
+                article_id, revision, published_at_ms, title, body,
+                row.as_str_view(metadata), row.as_i32(metadata + 1), row.as_i32_array(metadata + 2), bd_span);
+            found = true;
+        };
 
-    // Fetch revision & upsert key metadata BEFORE locking singleton transparency_head FOR UPDATE,
-    // so canonical SHA-384 and receipt ML-DSA-65 signing run completely outside the global head lock!
-    {
+        // Fetch revision & upsert key metadata BEFORE locking singleton transparency_head FOR UPDATE,
+        // so canonical SHA-384 and receipt ML-DSA-65 signing run completely outside the global head lock!
         const std::array<pg::PgPipelineItem, 2> work{{
             {key_sql, kp, {}, true},
             {rev_query, revision_params, on_rev_row, false},

@@ -282,6 +282,29 @@ static_assert(kArticleDetailViewsPrefixBytes < kLargeArticleDetailGzipBytes);
     return b;
 }
 
+[[nodiscard]] PrecompressedBlob make_precompressed_view(std::string_view sv, int level = 1) {
+    PrecompressedBlob b;
+    const auto span = as_bytes(sv);
+    b.gzip = maybe_precompress_gzip(span, level);
+    b.raw.assign(span.begin(), span.end());
+    return b;
+}
+
+[[nodiscard]] std::uint64_t cached_available_memory_bytes() noexcept {
+    static std::atomic<std::int64_t> last_probe_ns{0};
+    static std::atomic<std::uint64_t> cached_bytes{0};
+    const std::int64_t now = monotonic_ns();
+    const std::int64_t prev = last_probe_ns.load(std::memory_order_relaxed);
+    if (prev != 0 && (now - prev) < 30'000'000'000LL) [[likely]] {
+        const std::uint64_t val = cached_bytes.load(std::memory_order_relaxed);
+        if (val > 0) return val;
+    }
+    const std::uint64_t fresh = sys::available_memory_bytes();
+    cached_bytes.store(fresh, std::memory_order_relaxed);
+    last_probe_ns.store(now, std::memory_order_relaxed);
+    return fresh;
+}
+
 [[nodiscard]] std::array<std::uint8_t, 48> compute_article_artifact_metadata_fingerprint(
     const contracts::PublishedArticleRecord& a,
     std::string_view site_title,
@@ -2132,8 +2155,6 @@ struct Publications::SnapshotBuildInput {
     std::vector<std::pair<std::size_t, std::shared_ptr<contracts::PublishedRevisionText>>> pending_summaries;
     std::unordered_map<std::string, std::pair<std::int64_t, std::string>> db_pages;
     std::vector<std::uint64_t> tag_edges;
-    FlatIntMap<std::int32_t, contracts::ArticleRightsSummary> rights_by_article;
-    FlatIntMap<std::int32_t, std::vector<std::uint8_t>> backdrops_by_article;
     std::vector<bool> article_has_category;
     std::vector<RawCatRow> raw_cats;
     std::vector<RawTagRow> raw_tags;
@@ -2199,18 +2220,22 @@ Publications::SnapshotBuildInput Publications::load_snapshot_inputs(pg::PgConnec
         std::int64_t pages_rev_sum = 0;
 
         auto& tag_edges = input.tag_edges;
-        auto& rights_by_article = input.rights_by_article;
 
         const bool use_manifest = previous && !previous->articles.empty();
         if (use_manifest) {
             const std::size_t est = previous->articles.size() + 16;
             snap->articles.reserve(est);
+            snap->article_index_by_id.reserve(est);
             input.reused_revisions.reserve(est);
             input.article_has_category.reserve(est);
-            rights_by_article.reserve(est);
+            tag_edges.reserve(est * 4);
+            input.raw_cats.reserve(previous->categories.size() + 4);
+            input.raw_tags.reserve(previous->tags.size() + 4);
             snap->published_media.reserve(previous->published_media.size() + 8);
             snap->articles_with_published_media.reserve(previous->articles_with_published_media.size() + 8);
         }
+        std::vector<std::uint32_t> slot_prev_index;
+        if (use_manifest) slot_prev_index.reserve(previous->articles.size() + 16);
         struct MissingRevision { std::int32_t id; std::size_t slot; };
         std::vector<MissingRevision> missing;
         const auto assign_revision = [&](std::size_t slot, const pg::PgRowView& row, std::size_t first) {
@@ -2356,14 +2381,17 @@ Publications::SnapshotBuildInput Publications::load_snapshot_inputs(pg::PgConnec
                 rec.published_generation = rv.as_i64(2);
                 rec.publication_no = rv.as_i32(3, 1);
                 const auto slot = snap->articles.size();
+                snap->article_index_by_id.emplace(rec.id, slot);
                 if (use_manifest) {
                     const auto old = previous->article_index_by_id.find(rec.id);
                     if (old != previous->article_index_by_id.end() &&
                         previous->articles[old->second].revision == rec.revision &&
                         previous->articles[old->second].published_generation == rec.published_generation) {
                         input.reused_revisions.emplace_back(slot, old->second);
+                        slot_prev_index.push_back(static_cast<std::uint32_t>(old->second));
                     } else {
                         missing.push_back({rec.id, slot});
+                        slot_prev_index.push_back(std::numeric_limits<std::uint32_t>::max());
                     }
                 }
                 const std::size_t metadata = use_manifest ? 4 : 7;
@@ -2410,8 +2438,32 @@ Publications::SnapshotBuildInput Publications::load_snapshot_inputs(pg::PgConnec
             "JOIN public.article_publication_rights apr ON apr.publication_id = ap.publication_id "
             "JOIN public.article_revision_rights arr ON arr.article_id = apr.article_id AND arr.revision = apr.revision",
             {},
-            [&rights_by_article](const pg::PgRowView& rv) {
+            [&snap, use_manifest, previous, &slot_prev_index](const pg::PgRowView& rv) {
                 if (rv.size() < 13) return;
+                const auto ait = snap->article_index_by_id.find(rv.as_i32(0));
+                if (ait == snap->article_index_by_id.end()) return;
+                const std::size_t slot = ait->second;
+                if (use_manifest && slot < slot_prev_index.size()) {
+                    const std::uint32_t pslot = slot_prev_index[slot];
+                    if (pslot != std::numeric_limits<std::uint32_t>::max() && previous->articles[pslot].rights) {
+                        const auto& pr = *previous->articles[pslot].rights;
+                        if (pr.snapshot_id == rv.as_i64(1) &&
+                            pr.enabled == rv.as_bool(2) &&
+                            pr.copyright_year == rv.as_i32(5) &&
+                            pr.max_excerpt_chars == rv.as_i32(9) &&
+                            pr.allow_code_copy == rv.as_bool(10) &&
+                            pr.show_public_badge == rv.as_bool(11) &&
+                            pr.proof_binding_enabled == rv.as_bool(12) &&
+                            pr.license_type == rv.as_str_view(3) &&
+                            pr.copyright_holder == rv.as_str_view(4) &&
+                            pr.rights_statement == rv.as_str_view(6) &&
+                            pr.attribution_template == rv.as_str_view(7) &&
+                            pr.copy_policy == rv.as_str_view(8)) [[likely]] {
+                            snap->articles[slot].rights = pr;
+                            return;
+                        }
+                    }
+                }
                 contracts::ArticleRightsSummary rs;
                 rs.snapshot_id = rv.as_i64(1);
                 rs.enabled = rv.as_bool(2);
@@ -2425,7 +2477,7 @@ Publications::SnapshotBuildInput Publications::load_snapshot_inputs(pg::PgConnec
                 rs.allow_code_copy = rv.as_bool(10);
                 rs.show_public_badge = rv.as_bool(11);
                 rs.proof_binding_enabled = rv.as_bool(12);
-                rights_by_article[rv.as_i32(0)] = std::move(rs);
+                snap->articles[slot].rights = std::move(rs);
             },
             false,
         });
@@ -2467,8 +2519,10 @@ Publications::SnapshotBuildInput Publications::load_snapshot_inputs(pg::PgConnec
                 "JOIN public.article_publication ap ON ap.article_id = apb.article_id AND ap.publication_id = apb.publication_id "
                 "JOIN public.article a ON a.id = ap.article_id WHERE NOT a.deleted",
                 {},
-                [&backdrops = input.backdrops_by_article](const pg::PgRowView& rv) {
+                [&snap](const pg::PgRowView& rv) {
                     if (rv.size() < 2 || rv.is_null(1)) return;
+                    const auto ait = snap->article_index_by_id.find(rv.as_i32(0));
+                    if (ait == snap->article_index_by_id.end()) return;
                     std::vector<std::uint8_t> pack;
                     if (rv.is_binary(1)) {
                         auto bv = rv.as_bytes_view(1);
@@ -2476,7 +2530,7 @@ Publications::SnapshotBuildInput Publications::load_snapshot_inputs(pg::PgConnec
                     } else {
                         pack = rv.as_bytes(1);
                     }
-                    if (!pack.empty()) backdrops[rv.as_i32(0)] = std::move(pack);
+                    if (!pack.empty()) snap->articles[ait->second].backdrop_pack = std::move(pack);
                 },
                 false,
             });
@@ -2629,20 +2683,14 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
     }
     snap->generation_header = std::to_string(snap->generation);
     {
-        auto rights_by_article = std::move(input.rights_by_article);
         auto raw_cats = std::move(input.raw_cats);
         auto raw_tags = std::move(input.raw_tags);
 
         auto& article_index = snap->article_index_by_id;
-        article_index.reserve(snap->articles.size());
         std::vector<std::size_t> tag_offsets;
         std::unique_ptr<std::int32_t[]> grouped_tags;
         const bool has_tag_edges = !input.tag_edges.empty();
         if (has_tag_edges) {
-            for (std::size_t slot = 0; slot < snap->articles.size(); ++slot) {
-                article_index.emplace(snap->articles[slot].id, slot);
-            }
-
             // Resolve the visible article only once per edge and replace its ID with its slot.
             auto edges = std::move(input.tag_edges);
             std::size_t visible_edges = 0;
@@ -2714,13 +2762,6 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
                     }
                 }
             }
-            if (auto rit = rights_by_article.find(rec.id); rit != rights_by_article.end()) {
-                rec.rights = std::move(rit->second);
-            }
-            if (auto bit = input.backdrops_by_article.find(rec.id); bit != input.backdrops_by_article.end()) {
-                rec.backdrop_pack = std::move(bit->second);
-            }
-            if (!has_tag_edges) article_index.emplace(rec.id, pos_idx);
             if (auto media = input.media_by_article.find(rec.id); media != input.media_by_article.end()) {
                 auto& rows = media->second;
                 std::ranges::sort(rows, {}, &SnapshotBuildInput::RawMediaRow::ordinal);
@@ -2779,7 +2820,7 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
     snap->appearance_active = caps_.appearance_activation;
 
     // Cgroup-adaptive ColdArticleCache byte cap (min 8 MiB, max 96 MiB, <= 12.5% container RAM)
-    std::uint64_t avail_mem = sys::available_memory_bytes();
+    std::uint64_t avail_mem = cached_available_memory_bytes();
     std::size_t cold_cap = static_cast<std::size_t>(
         std::clamp<std::uint64_t>(avail_mem / 8ULL, 8ULL * 1024ULL * 1024ULL, 96ULL * 1024ULL * 1024ULL));
     snap->cold_article_cache = std::make_unique<ColdArticleCache>(cold_cap);
@@ -3285,7 +3326,7 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
                 rss.append("</description></item>");
             }
             rss.append("</channel></rss>\n");
-            snap->preencoded_rss = make_precompressed(to_bytes(rss));
+            snap->preencoded_rss = make_precompressed_view(rss);
         }
 
         {
@@ -3326,7 +3367,7 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
                 atom.append("</summary></entry>");
             }
             atom.append("</feed>\n");
-            snap->preencoded_atom = make_precompressed(to_bytes(atom));
+            snap->preencoded_atom = make_precompressed_view(atom);
         }
 
         {
@@ -3371,7 +3412,7 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
                 jf.append("\"}");
             }
             jf.append("]}");
-            snap->preencoded_feed_json_blob = make_precompressed(to_bytes(jf));
+            snap->preencoded_feed_json_blob = make_precompressed_view(jf);
         }
     }
 
@@ -3471,7 +3512,7 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
                 for (const auto& c : on_page(snap->categories, categories_begin, index)) append_id("/category/", c.id, latest_ms);
                 for (const auto& t : on_page(snap->tags, tags_begin, index)) append_id("/tag/", t.id, latest_ms);
                 page += "</urlset>\n";
-                return make_precompressed(to_bytes(page));
+                return make_precompressed_view(page);
             };
 
             auto sitemap = std::make_shared<SitemapProjection>();
@@ -3494,7 +3535,7 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
                         std::format_to(std::back_inserter(index), "<sitemap><loc>{}/sitemap/{}.xml</loc></sitemap>", esc_base, i + 1);
                     }
                     index += "</sitemapindex>\n";
-                    sitemap->root = make_precompressed(to_bytes(index));
+                    sitemap->root = make_precompressed_view(index);
                 }
             }
             snap->sitemap = std::move(sitemap);

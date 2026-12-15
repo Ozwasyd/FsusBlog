@@ -88,6 +88,17 @@ struct InitialKeys {
     std::uint64_t packet_number,
     std::span<const std::uint8_t> plaintext) noexcept;
 
+// Two-part zero-copy scatter-gather QUIC packet protection (e.g. frame headers + tail STREAM payload slice).
+[[nodiscard]] bool protect_packet_parts(
+    const PacketKeys& keys,
+    std::span<std::uint8_t> packet_buf,
+    std::size_t header_len,
+    std::size_t pn_offset,
+    std::size_t pn_len,
+    std::uint64_t packet_number,
+    std::span<const std::uint8_t> part0,
+    std::span<const std::uint8_t> part1) noexcept;
+
 // Zero-allocation in-place QUIC packet protection (AEAD seal + RFC 9001 §5.4 Header Protection)
 // packet_buf must hold [0..header_len) header, [header_len..header_len+plaintext_len) plaintext,
 // and 16 trailing bytes for AEAD tag (total size == header_len + plaintext_len + 16).
