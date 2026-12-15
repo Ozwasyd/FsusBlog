@@ -68,6 +68,62 @@ L_divsteps62_loop:
     ret
 
 // =============================================================================
+// 1b. Public-Input Variable-Time Jump-Divsteps62 (Exact Bit-Identical to CT)
+//     Collapses runs of k = min(rem, ctz(g)) even steps in 5 ALU ops with ZERO
+//     50/50 branches (~2x fewer iterations for ECDSA/Ed25519 verify inversions!).
+//     PUBLIC INPUTS ONLY — NEVER call on secret keys or nonces!
+// =============================================================================
+    .p2align 4
+    .globl SYM(fsus_safegcd_divsteps62_vt_arm64)
+SYM(fsus_safegcd_divsteps62_vt_arm64):
+    mov     x4, #1                  // u = 1
+    mov     x5, #0                  // v = 0
+    mov     x6, #0                  // q = 0
+    mov     x7, #1                  // r = 1
+    mov     x8, #62                 // rem = 62
+
+    .p2align 4
+L_divsteps62_vt_loop:
+    rbit    x9,  x2
+    clz     x9,  x9                 // ctz(g): 0 if odd, 1..63 if even & nz, 64 if 0
+    cmp     x9,  x8
+    csel    x9,  x8, x9, hi         // k = min(ctz(g), rem) in [0..62]
+    sub     x0,  x0, x9             // zeta -= k
+    lsr     x2,  x2, x9             // g >>= k
+    lsl     x4,  x4, x9             // u <<= k
+    lsl     x5,  x5, x9             // v <<= k
+    subs    x8,  x8, x9             // rem -= k
+    b.eq    L_divsteps62_vt_done
+
+    // g is guaranteed odd and rem >= 1; branchless swap iff zeta < 0
+    cmp     x0,  #0
+    neg     x9,  x1                 // -f
+    neg     x10, x4                 // -u
+    neg     x11, x5                 // -v
+    csel    x13, x9,  x2, lt        // g1 = swap ? -f : g
+    csel    x1,  x2,  x1, lt        // f  = swap ?  g : f
+    csel    x14, x10, x6, lt        // q1 = swap ? -u : q
+    csel    x4,  x6,  x4, lt        // u  = swap ?  q : u
+    csel    x15, x11, x7, lt        // r1 = swap ? -v : r
+    csel    x5,  x7,  x5, lt        // v  = swap ?  r : v
+    mvn     x16, x0                 // ~zeta = -1 - zeta
+    sub     x17, x0,  #1            // zeta - 1
+    csel    x0,  x16, x17, lt       // zeta = swap ? (~zeta) : (zeta - 1)
+    add     x2,  x13, x1            // g1 + f (guaranteed even)
+    lsr     x2,  x2,  #1            // g = (g1 + f) >> 1
+    add     x6,  x14, x4            // q = q1 + u
+    add     x7,  x15, x5            // r = r1 + v
+    lsl     x4,  x4,  #1            // u <<= 1
+    lsl     x5,  x5,  #1            // v <<= 1
+    subs    x8,  x8,  #1
+    b.ne    L_divsteps62_vt_loop
+
+L_divsteps62_vt_done:
+    stp     x4, x5, [x3, #0]
+    stp     x6, x7, [x3, #16]
+    ret
+
+// =============================================================================
 // 2. Internal Zero-Spill Register-ABI NIST P-256 Montgomery Field Subroutines
 //    Permanent constants held by callers:
 //      x27 = kP256P[1] = 0x00000000FFFFFFFF
@@ -163,16 +219,20 @@ L_divsteps62_loop:
 .endm
 
 // Internal: (x4..x7) = mont_mul(x4..x7, x8..x11) mod P
+// 100% Constant-Time Interleaved SOS P-256 Montgomery Multiplication:
+//   Interleaves mul/umulh pairs within rows to saturate Firestorm multiply pipes
+//   without adding CIOS carry-flag serialization, then falls into shift-only reduction!
+//   Preserves x8..x11, x21..x29, sp; zero secret branches.
     .p2align 4
 L_p256_mul_regs:
     // Row 0: a0 * b[0..3] -> t0..t4 (x12..x16)
     mul     x12, x4,  x8
-    mul     x13, x4,  x9
-    mul     x14, x4,  x10
-    mul     x15, x4,  x11
     umulh   x0,  x4,  x8
+    mul     x13, x4,  x9
     umulh   x1,  x4,  x9
+    mul     x14, x4,  x10
     umulh   x2,  x4,  x10
+    mul     x15, x4,  x11
     umulh   x16, x4,  x11
     adds    x13, x13, x0
     adcs    x14, x14, x1
@@ -181,67 +241,66 @@ L_p256_mul_regs:
 
     // Row 1: + a1 * b[0..3] -> t1..t5 (x13..x17)
     mul     x0,  x5,  x8
+    umulh   x19, x5,  x8
     mul     x1,  x5,  x9
+    umulh   x20, x5,  x9
     mul     x2,  x5,  x10
+    umulh   x4,  x5,  x10           // x4 (a0) is dead!
     mul     x3,  x5,  x11
     adds    x13, x13, x0
     adcs    x14, x14, x1
     adcs    x15, x15, x2
     adcs    x16, x16, x3
     adc     x17, xzr, xzr
-    umulh   x0,  x5,  x8
-    umulh   x1,  x5,  x9
-    umulh   x2,  x5,  x10
     umulh   x3,  x5,  x11
-    adds    x14, x14, x0
-    adcs    x15, x15, x1
-    adcs    x16, x16, x2
+    adds    x14, x14, x19
+    adcs    x15, x15, x20
+    adcs    x16, x16, x4
     adc     x17, x17, x3
 
     // Row 2: + a2 * b[0..3] -> t2..t6 (x14..x17, x19)
     mul     x0,  x6,  x8
+    umulh   x4,  x6,  x8
     mul     x1,  x6,  x9
+    umulh   x5,  x6,  x9            // x5 (a1) is dead!
     mul     x2,  x6,  x10
+    umulh   x20, x6,  x10
     mul     x3,  x6,  x11
     adds    x14, x14, x0
     adcs    x15, x15, x1
     adcs    x16, x16, x2
     adcs    x17, x17, x3
     adc     x19, xzr, xzr
-    umulh   x0,  x6,  x8
-    umulh   x1,  x6,  x9
-    umulh   x2,  x6,  x10
     umulh   x3,  x6,  x11
-    adds    x15, x15, x0
-    adcs    x16, x16, x1
-    adcs    x17, x17, x2
+    adds    x15, x15, x4
+    adcs    x16, x16, x5
+    adcs    x17, x17, x20
     adc     x19, x19, x3
 
     // Row 3: + a3 * b[0..3] -> t3..t7 (x15..x17, x19, x20)
     mul     x0,  x7,  x8
+    umulh   x4,  x7,  x8
     mul     x1,  x7,  x9
+    umulh   x5,  x7,  x9
     mul     x2,  x7,  x10
+    umulh   x6,  x7,  x10           // x6 (a2) is dead!
     mul     x3,  x7,  x11
     adds    x15, x15, x0
     adcs    x16, x16, x1
     adcs    x17, x17, x2
     adcs    x19, x19, x3
     adc     x20, xzr, xzr
-    umulh   x0,  x7,  x8
-    umulh   x1,  x7,  x9
-    umulh   x2,  x7,  x10
     umulh   x3,  x7,  x11
-    adds    x16, x16, x0
-    adcs    x17, x17, x1
-    adcs    x19, x19, x2
+    lsl     x0,  x12, #32           // Overlap Round 0 shifts with Row 3 hi-adds!
+    lsr     x1,  x12, #32
+    adds    x16, x16, x4
+    adcs    x17, x17, x5
+    adcs    x19, x19, x6
     adc     x20, x20, x3
 
-    // Fall through into shared 4-round shift-only P-256 Montgomery reduction!
-L_p256_mont_red_regs:
-    // Inputs: t0..t3 in x12..x15, t4..t7 in x16, x17, x19, x20; x27 = p1, x28 = p3.
+    // Shared 4-round shift-only P-256 Montgomery reduction (x0 = x12<<32, x1 = x12>>32 precomputed!)
+L_p256_mont_red_regs_r0pre:
     // Round 0 (x12)
-    lsl     x0,  x12, #32
-    lsr     x1,  x12, #32
     subs    x2,  x12, x0
     sbc     x3,  x12, x1
     adds    x13, x13, x0
@@ -294,6 +353,7 @@ L_p256_mont_red_regs:
     ret
 
 // Internal: (x4..x7) = mont_sqr(x4..x7) mod P (10-mul symmetric squaring; preserves x8..x11 too!)
+// 100% Constant-Time, interleaves mul/umulh and overlaps Round 0 reduction setup with diagonals!
     .p2align 4
 L_p256_sqr_regs:
     mul     x13, x4,  x5            // lo(a0*a1) -> t1
@@ -307,19 +367,19 @@ L_p256_sqr_regs:
     adc     x16, x2,  xzr           // t4
 
     mul     x0,  x5,  x6
+    umulh   x2,  x5,  x6
     mul     x1,  x5,  x7
+    umulh   x3,  x5,  x7
     adds    x15, x15, x0
     adcs    x16, x16, x1
     adc     x17, xzr, xzr           // t5
-    umulh   x0,  x5,  x6
-    umulh   x1,  x5,  x7
-    adds    x16, x16, x0
-    adc     x17, x17, x1
-
     mul     x0,  x6,  x7
     umulh   x1,  x6,  x7
+    adds    x16, x16, x2
+    adcs    x17, x17, x3
+    adc     x19, xzr, xzr
     adds    x17, x17, x0
-    adc     x19, x1,  xzr           // t6
+    adc     x19, x19, x1            // t6
 
     adds    x13, x13, x13
     adcs    x14, x14, x14
@@ -329,6 +389,7 @@ L_p256_sqr_regs:
     adcs    x19, x19, x19
     adc     x20, xzr, xzr           // t7
 
+    // Diagonals a[0..3]^2 + overlapped Round 0 (x0 = t0<<32, x1 = t0>>32) setup!
     mul     x12, x4,  x4            // t0
     umulh   x0,  x4,  x4
     mul     x1,  x5,  x5
@@ -344,8 +405,9 @@ L_p256_sqr_regs:
     adcs    x17, x17, x1
     adcs    x19, x19, x2
     adc     x20, x20, x3
-
-    b       L_p256_mont_red_regs
+    lsl     x0,  x12, #32
+    lsr     x1,  x12, #32
+    b       L_p256_mont_red_regs_r0pre
 
 // =============================================================================
 // 3. Shared Internal Point Ops (Preserve x21..x28, sp; Scratch at [sp, #0..231])

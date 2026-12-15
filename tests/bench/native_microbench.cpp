@@ -1103,10 +1103,15 @@ void run_markdown_microbenchmarks() {
 void run_microbenchmarks() {
     std::cout << "\n--- FsusBlogV3 Low-Level Native Microbenchmarks ---\n";
 
-    // 1. SHA-256 throughput (1 MiB x 16 = 16 MiB)
+    // 1. SHA-256 throughput (1 MiB x 16 = 16 MiB; 2-iter warmup to avoid cold-start DVFS/page-fault jitter)
     std::vector<std::uint8_t> buf(1024 * 1024, 0x5Au);
-    auto t0 = monotonic_ns();
     volatile std::uint8_t sink = 0;
+    for (int i = 0; i < 2; ++i) {
+        buf[0] = static_cast<std::uint8_t>(i);
+        sink = static_cast<std::uint8_t>(sink ^ crypto::Sha256::hash(buf)[0]);
+        sink = static_cast<std::uint8_t>(sink ^ crypto::Sha384::hash(buf)[0]);
+    }
+    auto t0 = monotonic_ns();
     for (int i = 0; i < 16; ++i) {
         buf[0] = static_cast<std::uint8_t>(i);
         sink = static_cast<std::uint8_t>(sink ^ crypto::Sha256::hash(buf)[0]);

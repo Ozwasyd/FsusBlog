@@ -91,42 +91,33 @@ SYM(fsus_mldsa_ntt_arm64):
     movk    w9, #0x007F, lsl #16
     dup     v30.4s, w9
 
-    // Layer 1 (len = 128): zeta = zetas[1]
-    ldr     s20, [x1, #4]
-    ldr     s21, [x2, #4]
+    // Fused Layers 1 + 2 (len=128 + len=64) in ONE 4-quarter pass (halves memory traffic!).
+    // zetas[1..3] sit in v20.s[1..3] and zetas_qinv[1..3] sit in v21.s[1..3].
+    ldr     q20, [x1, #0]
+    ldr     q21, [x2, #0]
     mov     x3, x0
-    add     x4, x0, #512
-    mov     w5, #16                     // 32 vectors = 128 int32_t (2 vecs/iter)
-L_dsa_ntt_l1:
+    add     x4, x0, #256
+    add     x5, x0, #512
+    add     x6, x0, #768
+    mov     w7, #8                      // 8 * 8 = 64 int32_t per quarter = 256 total
+    .p2align 4
+L_dsa_ntt_l12:
     ld1     {v0.4s, v1.4s}, [x3]
     ld1     {v2.4s, v3.4s}, [x4]
-    DSA_CT_BFLY2 v0, v2, v1, v3, v20, v21, 0, 0
+    ld1     {v4.4s, v5.4s}, [x5]
+    ld1     {v6.4s, v7.4s}, [x6]
+    // Layer 1 (len = 128): zeta = zetas[1] (lane 1)
+    DSA_CT_BFLY2 v0, v4, v1, v5, v20, v21, 1, 1
+    DSA_CT_BFLY2 v2, v6, v3, v7, v20, v21, 1, 1
+    // Layer 2 (len = 64): zetas[2] (lane 2) & zetas[3] (lane 3)
+    DSA_CT_BFLY2 v0, v2, v1, v3, v20, v21, 2, 2
+    DSA_CT_BFLY2 v4, v6, v5, v7, v20, v21, 3, 3
     st1     {v0.4s, v1.4s}, [x3], #32
     st1     {v2.4s, v3.4s}, [x4], #32
-    subs    w5, w5, #1
-    b.ne    L_dsa_ntt_l1
-
-    // Layer 2 (len = 64): zetas[2..3]
-    add     x6, x1, #8
-    add     x7, x2, #8
-    mov     x3, x0
-    mov     w11, #2
-L_dsa_ntt_l2_blk:
-    ldr     s20, [x6], #4
-    ldr     s21, [x7], #4
-    add     x4, x3, #256
-    mov     w5, #8
-L_dsa_ntt_l2_in:
-    ld1     {v0.4s, v1.4s}, [x3]
-    ld1     {v2.4s, v3.4s}, [x4]
-    DSA_CT_BFLY2 v0, v2, v1, v3, v20, v21, 0, 0
-    st1     {v0.4s, v1.4s}, [x3], #32
-    st1     {v2.4s, v3.4s}, [x4], #32
-    subs    w5, w5, #1
-    b.ne    L_dsa_ntt_l2_in
-    add     x3, x3, #256
-    subs    w11, w11, #1
-    b.ne    L_dsa_ntt_l2_blk
+    st1     {v4.4s, v5.4s}, [x5], #32
+    st1     {v6.4s, v7.4s}, [x6], #32
+    subs    w7, w7, #1
+    b.ne    L_dsa_ntt_l12
 
     // Layers 3..8 (len = 32, 16, 8, 4, 2, 1) fused IN-REGISTERS v0..v15 per 64-coeff block (4 blocks)!
     // Block b in {0..3} starts at a + 256*b bytes (64 int32_t = 16 NEON regs v0..v15)
@@ -184,71 +175,83 @@ L_dsa_ntt_fused:
     DSA_CT_BFLY2 v8,  v9,  v10, v11, v21, v23, 0, 1
     DSA_CT_BFLY2 v12, v13, v14, v15, v21, v23, 2, 3
 
-    // Layer 7 (len = 2): 16 zetas at zetas[64 + 16*b .. +15]
-    // Across each pair (va, vb): trn1.2d = [va[0,1], vb[0,1]], trn2.2d = [va[2,3], vb[2,3]]
+    // Layer 7 (len = 2): 2-way pipelined pairs saturate all 4 NEON pipes!
     lsl     w12, w11, #4
     add     w12, w12, #64
     add     x6, x1, w12, uxtw #2
     add     x7, x2, w12, uxtw #2
 
-    .macro DSA_NTT_L7_PAIR va, vb, zvec, zqvec, half
+    .macro DSA_NTT_L7_PAIR2 va, vb, vc, vd, zvec, zqvec
         trn1    v16.2d, \va\().2d, \vb\().2d
         trn2    v17.2d, \va\().2d, \vb\().2d
-        .if \half == 0
-        zip1    v18.4s, \zvec\().4s, \zvec\().4s
-        zip1    v19.4s, \zqvec\().4s, \zqvec\().4s
-        .else
-        zip2    v18.4s, \zvec\().4s, \zvec\().4s
-        zip2    v19.4s, \zqvec\().4s, \zqvec\().4s
-        .endif
-        DSA_MONT_VEC v27, v17, v18, v19
-        sub     v17.4s, v16.4s, v27.4s
-        add     v16.4s, v16.4s, v27.4s
+        trn1    v18.2d, \vc\().2d, \vd\().2d
+        trn2    v19.2d, \vc\().2d, \vd\().2d
+        zip1    v24.4s, \zvec\().4s, \zvec\().4s
+        zip2    v25.4s, \zvec\().4s, \zvec\().4s
+        zip1    v26.4s, \zqvec\().4s, \zqvec\().4s
+        zip2    v27.4s, \zqvec\().4s, \zqvec\().4s
+        mul     v28.4s, v17.4s, v26.4s
+        mul     v29.4s, v19.4s, v27.4s
+        sqdmulh v24.4s, v17.4s, v24.4s
+        sqdmulh v25.4s, v19.4s, v25.4s
+        sqdmulh v26.4s, v28.4s, v30.s[0]
+        sqdmulh v27.4s, v29.4s, v30.s[0]
+        shsub   v28.4s, v24.4s, v26.4s
+        shsub   v29.4s, v25.4s, v27.4s
+        sub     v17.4s, v16.4s, v28.4s
+        add     v16.4s, v16.4s, v28.4s
+        sub     v19.4s, v18.4s, v29.4s
+        add     v18.4s, v18.4s, v29.4s
         trn1    \va\().2d, v16.2d, v17.2d
         trn2    \vb\().2d, v16.2d, v17.2d
+        trn1    \vc\().2d, v18.2d, v19.2d
+        trn2    \vd\().2d, v18.2d, v19.2d
     .endm
 
     ld1     {v20.4s, v21.4s}, [x6], #32
     ld1     {v22.4s, v23.4s}, [x7], #32
-    DSA_NTT_L7_PAIR v0,  v1,  v20, v22, 0
-    DSA_NTT_L7_PAIR v2,  v3,  v20, v22, 1
-    DSA_NTT_L7_PAIR v4,  v5,  v21, v23, 0
-    DSA_NTT_L7_PAIR v6,  v7,  v21, v23, 1
+    DSA_NTT_L7_PAIR2 v0,  v1,  v2,  v3,  v20, v22
+    DSA_NTT_L7_PAIR2 v4,  v5,  v6,  v7,  v21, v23
     ld1     {v20.4s, v21.4s}, [x6]
     ld1     {v22.4s, v23.4s}, [x7]
-    DSA_NTT_L7_PAIR v8,  v9,  v20, v22, 0
-    DSA_NTT_L7_PAIR v10, v11, v20, v22, 1
-    DSA_NTT_L7_PAIR v12, v13, v21, v23, 0
-    DSA_NTT_L7_PAIR v14, v15, v21, v23, 1
+    DSA_NTT_L7_PAIR2 v8,  v9,  v10, v11, v20, v22
+    DSA_NTT_L7_PAIR2 v12, v13, v14, v15, v21, v23
 
-    // Layer 8 (len = 1): 32 zetas at zetas[128 + 32*b .. +31]
-    // Across each pair (va, vb): uzp1.4s = [va[0], va[2], vb[0], vb[2]], uzp2.4s = [va[1], va[3], vb[1], vb[3]]
-    // Matches sequential 4 zetas directly! zip1.4s / zip2.4s restores va, vb!
+    // Layer 8 (len = 1): 2-way pipelined pairs + ld1 pair zeta loads!
     lsl     w12, w11, #5
     add     w12, w12, #128
     add     x6, x1, w12, uxtw #2
     add     x7, x2, w12, uxtw #2
 
-    .macro DSA_NTT_L8_PAIR va, vb
-        ldr     q20, [x6], #16
-        ldr     q21, [x7], #16
+    .macro DSA_NTT_L8_PAIR2 va, vb, vc, vd
+        ld1     {v20.4s, v21.4s}, [x6], #32
+        ld1     {v22.4s, v23.4s}, [x7], #32
         uzp1    v16.4s, \va\().4s, \vb\().4s
         uzp2    v17.4s, \va\().4s, \vb\().4s
-        DSA_MONT_VEC v27, v17, v20, v21
+        uzp1    v18.4s, \vc\().4s, \vd\().4s
+        uzp2    v19.4s, \vc\().4s, \vd\().4s
+        mul     v24.4s, v17.4s, v22.4s
+        mul     v28.4s, v19.4s, v23.4s
+        sqdmulh v25.4s, v17.4s, v20.4s
+        sqdmulh v29.4s, v19.4s, v21.4s
+        sqdmulh v26.4s, v24.4s, v30.s[0]
+        sqdmulh v31.4s, v28.4s, v30.s[0]
+        shsub   v27.4s, v25.4s, v26.4s
+        shsub   v24.4s, v29.4s, v31.4s
         sub     v17.4s, v16.4s, v27.4s
         add     v16.4s, v16.4s, v27.4s
+        sub     v19.4s, v18.4s, v24.4s
+        add     v18.4s, v18.4s, v24.4s
         zip1    \va\().4s, v16.4s, v17.4s
         zip2    \vb\().4s, v16.4s, v17.4s
+        zip1    \vc\().4s, v18.4s, v19.4s
+        zip2    \vd\().4s, v18.4s, v19.4s
     .endm
 
-    DSA_NTT_L8_PAIR v0,  v1
-    DSA_NTT_L8_PAIR v2,  v3
-    DSA_NTT_L8_PAIR v4,  v5
-    DSA_NTT_L8_PAIR v6,  v7
-    DSA_NTT_L8_PAIR v8,  v9
-    DSA_NTT_L8_PAIR v10, v11
-    DSA_NTT_L8_PAIR v12, v13
-    DSA_NTT_L8_PAIR v14, v15
+    DSA_NTT_L8_PAIR2 v0,  v1,  v2,  v3
+    DSA_NTT_L8_PAIR2 v4,  v5,  v6,  v7
+    DSA_NTT_L8_PAIR2 v8,  v9,  v10, v11
+    DSA_NTT_L8_PAIR2 v12, v13, v14, v15
 
     mov     x4, x3
     st1     {v0.4s,  v1.4s,  v2.4s,  v3.4s},  [x4], #64
@@ -279,89 +282,83 @@ L_dsa_ntt_fused:
 //     [254]      = len=128(-zetas[1])
 //     [255]      = f = 41978 (256^-1 * R^2 mod 8380417)
 // -----------------------------------------------------------------------------
-    .p2align 4
-    .globl SYM(fsus_mldsa_invntt_arm64)
-SYM(fsus_mldsa_invntt_arm64):
-    stp     d8,  d9,  [sp, #-64]!
-    stp     d10, d11, [sp, #16]
-    stp     d12, d13, [sp, #32]
-    stp     d14, d15, [sp, #48]
+// Shared macro: InvNTT layers len=1..32 in registers v0..v15 for block b=w11.
+// Reads x1=inv_zetas, x2=inv_zetas_qinv, v30=q. Clobbers x6, x7, w12, v16..v29, v31. Preserves x0, x3, x8..x10, w11.
+.macro DSA_INTT_L1_PAIR2 va, vb, vc, vd
+    ld1     {v20.4s, v21.4s}, [x6], #32
+    ld1     {v22.4s, v23.4s}, [x7], #32
+    uzp1    v16.4s, \va\().4s, \vb\().4s
+    uzp2    v17.4s, \va\().4s, \vb\().4s
+    uzp1    v18.4s, \vc\().4s, \vd\().4s
+    uzp2    v19.4s, \vc\().4s, \vd\().4s
+    sub     v24.4s, v16.4s, v17.4s
+    add     v16.4s, v16.4s, v17.4s
+    sub     v28.4s, v18.4s, v19.4s
+    add     v18.4s, v18.4s, v19.4s
+    mul     v25.4s, v24.4s, v22.4s
+    mul     v29.4s, v28.4s, v23.4s
+    sqdmulh v26.4s, v24.4s, v20.4s
+    sqdmulh v31.4s, v28.4s, v21.4s
+    sqdmulh v25.4s, v25.4s, v30.s[0]
+    sqdmulh v29.4s, v29.4s, v30.s[0]
+    shsub   v17.4s, v26.4s, v25.4s
+    shsub   v19.4s, v31.4s, v29.4s
+    zip1    \va\().4s, v16.4s, v17.4s
+    zip2    \vb\().4s, v16.4s, v17.4s
+    zip1    \vc\().4s, v18.4s, v19.4s
+    zip2    \vd\().4s, v18.4s, v19.4s
+.endm
 
-    movz    w9, #0xE001
-    movk    w9, #0x007F, lsl #16
-    dup     v30.4s, w9
+.macro DSA_INTT_L2_PAIR2 va, vb, vc, vd, zvec, zqvec
+    trn1    v16.2d, \va\().2d, \vb\().2d
+    trn2    v17.2d, \va\().2d, \vb\().2d
+    trn1    v18.2d, \vc\().2d, \vd\().2d
+    trn2    v19.2d, \vc\().2d, \vd\().2d
+    zip1    v24.4s, \zvec\().4s, \zvec\().4s
+    zip2    v25.4s, \zvec\().4s, \zvec\().4s
+    zip1    v26.4s, \zqvec\().4s, \zqvec\().4s
+    zip2    v27.4s, \zqvec\().4s, \zqvec\().4s
+    sub     v28.4s, v16.4s, v17.4s
+    add     v16.4s, v16.4s, v17.4s
+    sub     v29.4s, v18.4s, v19.4s
+    add     v18.4s, v18.4s, v19.4s
+    mul     v17.4s, v28.4s, v26.4s
+    mul     v19.4s, v29.4s, v27.4s
+    sqdmulh v24.4s, v28.4s, v24.4s
+    sqdmulh v25.4s, v29.4s, v25.4s
+    sqdmulh v17.4s, v17.4s, v30.s[0]
+    sqdmulh v19.4s, v19.4s, v30.s[0]
+    shsub   v17.4s, v24.4s, v17.4s
+    shsub   v19.4s, v25.4s, v19.4s
+    trn1    \va\().2d, v16.2d, v17.2d
+    trn2    \vb\().2d, v16.2d, v17.2d
+    trn1    \vc\().2d, v18.2d, v19.2d
+    trn2    \vd\().2d, v18.2d, v19.2d
+.endm
 
-    // Fused layers len=1, 2, 4, 8, 16, 32 in v0..v15 per 64-coeff block
-    mov     x3, x0
-    mov     w11, #0
-L_dsa_intt_fused:
-    mov     x4, x3
-    ld1     {v0.4s,  v1.4s,  v2.4s,  v3.4s},  [x4], #64
-    ld1     {v4.4s,  v5.4s,  v6.4s,  v7.4s},  [x4], #64
-    ld1     {v8.4s,  v9.4s,  v10.4s, v11.4s}, [x4], #64
-    ld1     {v12.4s, v13.4s, v14.4s, v15.4s}, [x4]
-
-    // Layer len = 1: 32 zetas at [32*b .. 32*b+31]
+.macro DSA_INTT_BLOCK_BODY
+    // Layer len = 1: 32 zetas at [32*b .. 32*b+31] (2-way pipelined!)
     lsl     w12, w11, #5
     add     x6, x1, w12, uxtw #2
     add     x7, x2, w12, uxtw #2
+    DSA_INTT_L1_PAIR2 v0,  v1,  v2,  v3
+    DSA_INTT_L1_PAIR2 v4,  v5,  v6,  v7
+    DSA_INTT_L1_PAIR2 v8,  v9,  v10, v11
+    DSA_INTT_L1_PAIR2 v12, v13, v14, v15
 
-    .macro DSA_INTT_L1_PAIR va, vb
-        ldr     q20, [x6], #16
-        ldr     q21, [x7], #16
-        uzp1    v16.4s, \va\().4s, \vb\().4s
-        uzp2    v17.4s, \va\().4s, \vb\().4s
-        sub     v28.4s, v16.4s, v17.4s
-        add     v16.4s, v16.4s, v17.4s
-        DSA_MONT_VEC v17, v28, v20, v21
-        zip1    \va\().4s, v16.4s, v17.4s
-        zip2    \vb\().4s, v16.4s, v17.4s
-    .endm
-
-    DSA_INTT_L1_PAIR v0,  v1
-    DSA_INTT_L1_PAIR v2,  v3
-    DSA_INTT_L1_PAIR v4,  v5
-    DSA_INTT_L1_PAIR v6,  v7
-    DSA_INTT_L1_PAIR v8,  v9
-    DSA_INTT_L1_PAIR v10, v11
-    DSA_INTT_L1_PAIR v12, v13
-    DSA_INTT_L1_PAIR v14, v15
-
-    // Layer len = 2: 16 zetas at [128 + 16*b]
+    // Layer len = 2: 16 zetas at [128 + 16*b] (2-way pipelined!)
     lsl     w12, w11, #4
     add     w12, w12, #128
     add     x6, x1, w12, uxtw #2
     add     x7, x2, w12, uxtw #2
-
-    .macro DSA_INTT_L2_PAIR va, vb, zvec, zqvec, half
-        trn1    v16.2d, \va\().2d, \vb\().2d
-        trn2    v17.2d, \va\().2d, \vb\().2d
-        .if \half == 0
-        zip1    v18.4s, \zvec\().4s, \zvec\().4s
-        zip1    v19.4s, \zqvec\().4s, \zqvec\().4s
-        .else
-        zip2    v18.4s, \zvec\().4s, \zvec\().4s
-        zip2    v19.4s, \zqvec\().4s, \zqvec\().4s
-        .endif
-        sub     v28.4s, v16.4s, v17.4s
-        add     v16.4s, v16.4s, v17.4s
-        DSA_MONT_VEC v17, v28, v18, v19
-        trn1    \va\().2d, v16.2d, v17.2d
-        trn2    \vb\().2d, v16.2d, v17.2d
-    .endm
-
     ld1     {v20.4s, v21.4s}, [x6], #32
     ld1     {v22.4s, v23.4s}, [x7], #32
-    DSA_INTT_L2_PAIR v0,  v1,  v20, v22, 0
-    DSA_INTT_L2_PAIR v2,  v3,  v20, v22, 1
-    DSA_INTT_L2_PAIR v4,  v5,  v21, v23, 0
-    DSA_INTT_L2_PAIR v6,  v7,  v21, v23, 1
+    DSA_INTT_L2_PAIR2 v0,  v1,  v2,  v3,  v20, v22
+    DSA_INTT_L2_PAIR2 v4,  v5,  v6,  v7,  v21, v23
     ld1     {v20.4s, v21.4s}, [x6]
     ld1     {v22.4s, v23.4s}, [x7]
-    DSA_INTT_L2_PAIR v8,  v9,  v20, v22, 0
-    DSA_INTT_L2_PAIR v10, v11, v20, v22, 1
-    DSA_INTT_L2_PAIR v12, v13, v21, v23, 0
-    DSA_INTT_L2_PAIR v14, v15, v21, v23, 1
+    DSA_INTT_L2_PAIR2 v8,  v9,  v10, v11, v20, v22
+    DSA_INTT_L2_PAIR2 v12, v13, v14, v15, v21, v23
 
     // Layer len = 4: 8 zetas at [192 + 8*b]
     lsl     w12, w11, #3
@@ -407,6 +404,32 @@ L_dsa_intt_fused:
     DSA_GS_BFLY2 v2, v10, v3, v11, v20, v21, 0, 0
     DSA_GS_BFLY2 v4, v12, v5, v13, v20, v21, 0, 0
     DSA_GS_BFLY2 v6, v14, v7, v15, v20, v21, 0, 0
+.endm
+
+    .p2align 4
+    .globl SYM(fsus_mldsa_invntt_arm64)
+SYM(fsus_mldsa_invntt_arm64):
+    stp     d8,  d9,  [sp, #-64]!
+    stp     d10, d11, [sp, #16]
+    stp     d12, d13, [sp, #32]
+    stp     d14, d15, [sp, #48]
+
+    movz    w9, #0xE001
+    movk    w9, #0x007F, lsl #16
+    dup     v30.4s, w9
+
+    // Fused layers len=1..32 in v0..v15 per 64-coeff block
+    mov     x3, x0
+    mov     w11, #0
+    .p2align 4
+L_dsa_intt_fused:
+    mov     x4, x3
+    ld1     {v0.4s,  v1.4s,  v2.4s,  v3.4s},  [x4], #64
+    ld1     {v4.4s,  v5.4s,  v6.4s,  v7.4s},  [x4], #64
+    ld1     {v8.4s,  v9.4s,  v10.4s, v11.4s}, [x4], #64
+    ld1     {v12.4s, v13.4s, v14.4s, v15.4s}, [x4]
+
+    DSA_INTT_BLOCK_BODY
 
     mov     x4, x3
     st1     {v0.4s,  v1.4s,  v2.4s,  v3.4s},  [x4], #64
@@ -418,71 +441,153 @@ L_dsa_intt_fused:
     cmp     w11, #4
     b.ne    L_dsa_intt_fused
 
-    // Layer len = 64: zetas at [252..253]
-    add     x6, x1, #1008
-    add     x7, x2, #1008
+// Shared tail: Fused L7 (len=64) + L8 (len=128 + scale f) in ONE 4-quarter sweep!
+L_dsa_intt_l78:
+    // v20 = [inv[252]=-z3, inv[253]=-z2, inv[254]=f_z1, inv[255]=f]
+    ldr     q20, [x1, #1008]
+    ldr     q21, [x2, #1008]
     mov     x3, x0
-    mov     w11, #2
-L_dsa_intt_l7_blk:
-    ldr     s20, [x6], #4
-    ldr     s21, [x7], #4
-    add     x4, x3, #256
-    mov     w5, #8
-L_dsa_intt_l7_in:
+    add     x4, x0, #256
+    add     x5, x0, #512
+    add     x6, x0, #768
+    mov     w7, #8
+    .p2align 4
+L_dsa_intt_l78_loop:
     ld1     {v0.4s, v1.4s}, [x3]
     ld1     {v2.4s, v3.4s}, [x4]
-    DSA_GS_BFLY2 v0, v2, v1, v3, v20, v21, 0, 0
-    st1     {v0.4s, v1.4s}, [x3], #32
-    st1     {v2.4s, v3.4s}, [x4], #32
-    subs    w5, w5, #1
-    b.ne    L_dsa_intt_l7_in
-    add     x3, x3, #256
-    subs    w11, w11, #1
-    b.ne    L_dsa_intt_l7_blk
+    ld1     {v4.4s, v5.4s}, [x5]
+    ld1     {v6.4s, v7.4s}, [x6]
 
-    // Layer len = 128 fused with final scale by f = inv_zetas[255] = 41978!
-    // inv_zetas[254] = mont_reduce((-zetas[1]) * f), eliminating 128 Mont muls per InvNTT!
-    ldr     s20, [x1, #1016]
-    ldr     s21, [x2, #1016]
-    ldr     s22, [x1, #1020]
-    ldr     s23, [x2, #1020]
-    mov     x3, x0
-    add     x4, x0, #512
-    mov     w5, #16
-L_dsa_intt_l8:
-    ld1     {v0.4s, v1.4s}, [x3]
-    ld1     {v2.4s, v3.4s}, [x4]
-    sub     v16.4s, v0.4s, v2.4s
-    sub     v18.4s, v1.4s, v3.4s
-    add     v0.4s,  v0.4s, v2.4s
-    add     v1.4s,  v1.4s, v3.4s
-    // Pipelined 4-way fused Mont mul: (u+v)*f and (u-v)*f_z1
-    mul     v24.4s, v0.4s,  v23.s[0]
-    mul     v28.4s, v1.4s,  v23.s[0]
-    mul     v26.4s, v16.4s, v21.s[0]
-    mul     v31.4s, v18.4s, v21.s[0]
-    sqdmulh v25.4s, v0.4s,  v22.s[0]
-    sqdmulh v29.4s, v1.4s,  v22.s[0]
-    sqdmulh v17.4s, v16.4s, v20.s[0]
-    sqdmulh v19.4s, v18.4s, v20.s[0]
+    // Layer 7 (len = 64): (v0,v2),(v1,v3) with lane 0; (v4,v6),(v5,v7) with lane 1
+    DSA_GS_BFLY2 v0, v2, v1, v3, v20, v21, 0, 0
+    DSA_GS_BFLY2 v4, v6, v5, v7, v20, v21, 1, 1
+
+    // Layer 8 (len = 128) + final scale by f (lane 3) & f_z1 (lane 2)
+    // First pair: (v0,v4) and (v1,v5)
+    sub     v16.4s, v0.4s, v4.4s
+    sub     v18.4s, v1.4s, v5.4s
+    add     v0.4s,  v0.4s, v4.4s
+    add     v1.4s,  v1.4s, v5.4s
+    mul     v24.4s, v0.4s,  v21.s[3]
+    mul     v28.4s, v1.4s,  v21.s[3]
+    mul     v26.4s, v16.4s, v21.s[2]
+    mul     v31.4s, v18.4s, v21.s[2]
+    sqdmulh v25.4s, v0.4s,  v20.s[3]
+    sqdmulh v29.4s, v1.4s,  v20.s[3]
+    sqdmulh v17.4s, v16.4s, v20.s[2]
+    sqdmulh v19.4s, v18.4s, v20.s[2]
     sqdmulh v24.4s, v24.4s, v30.s[0]
     sqdmulh v28.4s, v28.4s, v30.s[0]
     sqdmulh v26.4s, v26.4s, v30.s[0]
     sqdmulh v31.4s, v31.4s, v30.s[0]
     shsub   v0.4s,  v25.4s, v24.4s
     shsub   v1.4s,  v29.4s, v28.4s
-    shsub   v2.4s,  v17.4s, v26.4s
-    shsub   v3.4s,  v19.4s, v31.4s
+    shsub   v4.4s,  v17.4s, v26.4s
+    shsub   v5.4s,  v19.4s, v31.4s
+
+    // Second pair: (v2,v6) and (v3,v7)
+    sub     v16.4s, v2.4s, v6.4s
+    sub     v18.4s, v3.4s, v7.4s
+    add     v2.4s,  v2.4s, v6.4s
+    add     v3.4s,  v3.4s, v7.4s
+    mul     v24.4s, v2.4s,  v21.s[3]
+    mul     v28.4s, v3.4s,  v21.s[3]
+    mul     v26.4s, v16.4s, v21.s[2]
+    mul     v31.4s, v18.4s, v21.s[2]
+    sqdmulh v25.4s, v2.4s,  v20.s[3]
+    sqdmulh v29.4s, v3.4s,  v20.s[3]
+    sqdmulh v17.4s, v16.4s, v20.s[2]
+    sqdmulh v19.4s, v18.4s, v20.s[2]
+    sqdmulh v24.4s, v24.4s, v30.s[0]
+    sqdmulh v28.4s, v28.4s, v30.s[0]
+    sqdmulh v26.4s, v26.4s, v30.s[0]
+    sqdmulh v31.4s, v31.4s, v30.s[0]
+    shsub   v2.4s,  v25.4s, v24.4s
+    shsub   v3.4s,  v29.4s, v28.4s
+    shsub   v6.4s,  v17.4s, v26.4s
+    shsub   v7.4s,  v19.4s, v31.4s
+
     st1     {v0.4s, v1.4s}, [x3], #32
     st1     {v2.4s, v3.4s}, [x4], #32
-    subs    w5, w5, #1
-    b.ne    L_dsa_intt_l8
+    st1     {v4.4s, v5.4s}, [x5], #32
+    st1     {v6.4s, v7.4s}, [x6], #32
+    subs    w7, w7, #1
+    b.ne    L_dsa_intt_l78_loop
 
     ldp     d14, d15, [sp, #48]
     ldp     d12, d13, [sp, #32]
     ldp     d10, d11, [sp, #16]
     ldp     d8,  d9,  [sp], #64
     ret
+
+// -----------------------------------------------------------------------------
+// void fsus_mldsa_pointwise_c_invntt_arm64(
+//     int32_t out[256], const int32_t a[256], const int32_t c[256],
+//     const int32_t c_qinv[256], const int32_t* inv_zetas, const int32_t* inv_zetas_qinv)
+//   Fuses pointwise_premul(a, c, c_qinv) directly into the 64-coeff register blocks
+//   of InvNTT! Eliminates 1 KiB intermediate write+read & 1 call per poly (17x in Sign!).
+// -----------------------------------------------------------------------------
+.macro DSA_PW4_LOAD d0, d1, d2, d3
+    ld1     {\d0\().4s, \d1\().4s, \d2\().4s, \d3\().4s}, [x8], #64
+    ld1     {v16.4s, v17.4s, v18.4s, v19.4s}, [x9],  #64
+    ld1     {v20.4s, v21.4s, v22.4s, v23.4s}, [x10], #64
+    mul     v24.4s, \d0\().4s, v20.4s
+    mul     v25.4s, \d1\().4s, v21.4s
+    mul     v26.4s, \d2\().4s, v22.4s
+    mul     v27.4s, \d3\().4s, v23.4s
+    sqdmulh v16.4s, \d0\().4s, v16.4s
+    sqdmulh v17.4s, \d1\().4s, v17.4s
+    sqdmulh v18.4s, \d2\().4s, v18.4s
+    sqdmulh v19.4s, \d3\().4s, v19.4s
+    sqdmulh v24.4s, v24.4s, v30.s[0]
+    sqdmulh v25.4s, v25.4s, v30.s[0]
+    sqdmulh v26.4s, v26.4s, v30.s[0]
+    sqdmulh v27.4s, v27.4s, v30.s[0]
+    shsub   \d0\().4s, v16.4s, v24.4s
+    shsub   \d1\().4s, v17.4s, v25.4s
+    shsub   \d2\().4s, v18.4s, v26.4s
+    shsub   \d3\().4s, v19.4s, v27.4s
+.endm
+
+    .p2align 4
+    .globl SYM(fsus_mldsa_pointwise_c_invntt_arm64)
+SYM(fsus_mldsa_pointwise_c_invntt_arm64):
+    stp     d8,  d9,  [sp, #-64]!
+    stp     d10, d11, [sp, #16]
+    stp     d12, d13, [sp, #32]
+    stp     d14, d15, [sp, #48]
+
+    mov     x8,  x1                     // a
+    mov     x9,  x2                     // c
+    mov     x10, x3                     // c_qinv
+    mov     x1,  x4                     // inv_zetas
+    mov     x2,  x5                     // inv_zetas_qinv
+
+    movz    w12, #0xE001
+    movk    w12, #0x007F, lsl #16
+    dup     v30.4s, w12
+
+    mov     x3, x0
+    mov     w11, #0
+    .p2align 4
+L_dsa_pw_intt_fused:
+    DSA_PW4_LOAD v0,  v1,  v2,  v3
+    DSA_PW4_LOAD v4,  v5,  v6,  v7
+    DSA_PW4_LOAD v8,  v9,  v10, v11
+    DSA_PW4_LOAD v12, v13, v14, v15
+
+    DSA_INTT_BLOCK_BODY
+
+    mov     x4, x3
+    st1     {v0.4s,  v1.4s,  v2.4s,  v3.4s},  [x4], #64
+    st1     {v4.4s,  v5.4s,  v6.4s,  v7.4s},  [x4], #64
+    st1     {v8.4s,  v9.4s,  v10.4s, v11.4s}, [x4], #64
+    st1     {v12.4s, v13.4s, v14.4s, v15.4s}, [x4]
+    add     x3, x3, #256
+    add     w11, w11, #1
+    cmp     w11, #4
+    b.ne    L_dsa_pw_intt_fused
+    b       L_dsa_intt_l78
 
 // -----------------------------------------------------------------------------
 // void fsus_mldsa_pointwise_acc_arm64(int32_t r[256], const int32_t a[256], const int32_t b[256], int accumulate)
@@ -736,6 +841,194 @@ L_dsa_dot5s_loop:
 
     subs    w11, w11, #1
     b.ne    L_dsa_dot5s_loop
+    ret
+
+// -----------------------------------------------------------------------------
+// void fsus_mldsa_polyvec_dot5_x2_arm64(
+//     int32_t r0[256], int32_t r1[256],
+//     const int32_t a0[5][256], const int32_t a1[5][256], const int32_t b[5][256])
+//   2-row batched 5-way lazy 64-bit dot product: loads b[0..4] ONCE for BOTH rows!
+//   Halves y_hat memory traffic and doubles smull/smlal NEON pipe ILP. Zero GPR spills!
+// -----------------------------------------------------------------------------
+.macro DSA_DOT5_X2_STEP a_reg, b_reg, first
+    add     x4, \a_reg, x2
+    ld1     {v4.4s, v5.4s},   [\b_reg], #32
+    ld1     {v6.4s, v7.4s},   [\a_reg], #32
+    ld1     {v12.4s, v13.4s}, [x4]
+    .if \first
+    smull   v0.2d,  v6.2s,  v4.2s
+    smull2  v1.2d,  v6.4s,  v4.4s
+    smull   v2.2d,  v7.2s,  v5.2s
+    smull2  v3.2d,  v7.4s,  v5.4s
+    smull   v8.2d,  v12.2s, v4.2s
+    smull2  v9.2d,  v12.4s, v4.4s
+    smull   v10.2d, v13.2s, v5.2s
+    smull2  v11.2d, v13.4s, v5.4s
+    .else
+    smlal   v0.2d,  v6.2s,  v4.2s
+    smlal2  v1.2d,  v6.4s,  v4.4s
+    smlal   v2.2d,  v7.2s,  v5.2s
+    smlal2  v3.2d,  v7.4s,  v5.4s
+    smlal   v8.2d,  v12.2s, v4.2s
+    smlal2  v9.2d,  v12.4s, v4.4s
+    smlal   v10.2d, v13.2s, v5.2s
+    smlal2  v11.2d, v13.4s, v5.4s
+    .endif
+.endm
+
+    .p2align 4
+    .globl SYM(fsus_mldsa_polyvec_dot5_x2_arm64)
+SYM(fsus_mldsa_polyvec_dot5_x2_arm64):
+    stp     d8,  d9,  [sp, #-64]!
+    stp     d10, d11, [sp, #16]
+    stp     d12, d13, [sp, #32]
+    stp     d14, d15, [sp, #48]
+
+    mov     x8,  x2                     // a0[0]
+    sub     x2,  x3,  x2                // delta = a1 - a0
+    add     x9,  x8,  #1024
+    add     x10, x8,  #2048
+    add     x11, x8,  #3072
+    add     x12, x8,  #4096
+    mov     x13, x4                     // b[0]
+    add     x14, x13, #1024
+    add     x15, x13, #2048
+    add     x16, x13, #3072
+    add     x17, x13, #4096
+
+    movz    w3, #0xE001
+    movk    w3, #0x007F, lsl #16
+    dup     v30.4s, w3
+    movz    w3, #0x2001
+    movk    w3, #0x0380, lsl #16
+    dup     v31.4s, w3
+    mov     w3, #32
+
+    .p2align 4
+L_dsa_dot5x2_loop:
+    DSA_DOT5_X2_STEP x8,  x13, 1
+    DSA_DOT5_X2_STEP x9,  x14, 0
+    DSA_DOT5_X2_STEP x10, x15, 0
+    DSA_DOT5_X2_STEP x11, x16, 0
+    DSA_DOT5_X2_STEP x12, x17, 0
+
+    uzp1    v16.4s, v0.4s,  v1.4s
+    uzp1    v17.4s, v2.4s,  v3.4s
+    uzp1    v18.4s, v8.4s,  v9.4s
+    uzp1    v19.4s, v10.4s, v11.4s
+    mul     v16.4s, v16.4s, v31.4s
+    mul     v17.4s, v17.4s, v31.4s
+    mul     v18.4s, v18.4s, v31.4s
+    mul     v19.4s, v19.4s, v31.4s
+    smlsl   v0.2d,  v16.2s, v30.2s
+    smlsl2  v1.2d,  v16.4s, v30.4s
+    smlsl   v2.2d,  v17.2s, v30.2s
+    smlsl2  v3.2d,  v17.4s, v30.4s
+    smlsl   v8.2d,  v18.2s, v30.2s
+    smlsl2  v9.2d,  v18.4s, v30.4s
+    smlsl   v10.2d, v19.2s, v30.2s
+    smlsl2  v11.2d, v19.4s, v30.4s
+    uzp2    v0.4s,  v0.4s,  v1.4s
+    uzp2    v1.4s,  v2.4s,  v3.4s
+    uzp2    v8.4s,  v8.4s,  v9.4s
+    uzp2    v9.4s,  v10.4s, v11.4s
+    st1     {v0.4s, v1.4s}, [x0], #32
+    st1     {v8.4s, v9.4s}, [x1], #32
+
+    subs    w3, w3, #1
+    b.ne    L_dsa_dot5x2_loop
+
+    ldp     d14, d15, [sp, #48]
+    ldp     d12, d13, [sp, #32]
+    ldp     d10, d11, [sp, #16]
+    ldp     d8,  d9,  [sp], #64
+    ret
+
+// -----------------------------------------------------------------------------
+// void fsus_mldsa_polyvec_dot5_sub_x2_arm64(
+//     int32_t r0[256], int32_t r1[256],
+//     const int32_t a0[5][256], const int32_t a1[5][256], const int32_t b[5][256],
+//     const int32_t c[256], const int32_t t1_0[256], const int32_t t1_1[256])
+//   2-row batched 6-term Verify row: loads b[0..4] & c ONCE for BOTH rows! Zero GPR spills!
+// -----------------------------------------------------------------------------
+    .p2align 4
+    .globl SYM(fsus_mldsa_polyvec_dot5_sub_x2_arm64)
+SYM(fsus_mldsa_polyvec_dot5_sub_x2_arm64):
+    stp     d8,  d9,  [sp, #-64]!
+    stp     d10, d11, [sp, #16]
+    stp     d12, d13, [sp, #32]
+    stp     d14, d15, [sp, #48]
+
+    mov     x8,  x2                     // a0[0]
+    sub     x2,  x3,  x2                // delta = a1 - a0
+    add     x9,  x8,  #1024
+    add     x10, x8,  #2048
+    add     x11, x8,  #3072
+    add     x12, x8,  #4096
+    mov     x13, x4                     // b[0]
+    add     x14, x13, #1024
+    add     x15, x13, #2048
+    add     x16, x13, #3072
+    add     x17, x13, #4096
+
+    movz    w3, #0xE001
+    movk    w3, #0x007F, lsl #16
+    dup     v30.4s, w3
+    movz    w3, #0x2001
+    movk    w3, #0x0380, lsl #16
+    dup     v31.4s, w3
+    mov     w3, #32
+
+    .p2align 4
+L_dsa_dot5sx2_loop:
+    DSA_DOT5_X2_STEP x8,  x13, 1
+    DSA_DOT5_X2_STEP x9,  x14, 0
+    DSA_DOT5_X2_STEP x10, x15, 0
+    DSA_DOT5_X2_STEP x11, x16, 0
+    DSA_DOT5_X2_STEP x12, x17, 0
+
+    ld1     {v4.4s, v5.4s},   [x5], #32 // c loaded ONCE!
+    ld1     {v6.4s, v7.4s},   [x6], #32 // t1_0
+    ld1     {v12.4s, v13.4s}, [x7], #32 // t1_1
+    smlsl   v0.2d,  v6.2s,  v4.2s
+    smlsl2  v1.2d,  v6.4s,  v4.4s
+    smlsl   v2.2d,  v7.2s,  v5.2s
+    smlsl2  v3.2d,  v7.4s,  v5.4s
+    smlsl   v8.2d,  v12.2s, v4.2s
+    smlsl2  v9.2d,  v12.4s, v4.4s
+    smlsl   v10.2d, v13.2s, v5.2s
+    smlsl2  v11.2d, v13.4s, v5.4s
+
+    uzp1    v16.4s, v0.4s,  v1.4s
+    uzp1    v17.4s, v2.4s,  v3.4s
+    uzp1    v18.4s, v8.4s,  v9.4s
+    uzp1    v19.4s, v10.4s, v11.4s
+    mul     v16.4s, v16.4s, v31.4s
+    mul     v17.4s, v17.4s, v31.4s
+    mul     v18.4s, v18.4s, v31.4s
+    mul     v19.4s, v19.4s, v31.4s
+    smlsl   v0.2d,  v16.2s, v30.2s
+    smlsl2  v1.2d,  v16.4s, v30.4s
+    smlsl   v2.2d,  v17.2s, v30.2s
+    smlsl2  v3.2d,  v17.4s, v30.4s
+    smlsl   v8.2d,  v18.2s, v30.2s
+    smlsl2  v9.2d,  v18.4s, v30.4s
+    smlsl   v10.2d, v19.2s, v30.2s
+    smlsl2  v11.2d, v19.4s, v30.4s
+    uzp2    v0.4s,  v0.4s,  v1.4s
+    uzp2    v1.4s,  v2.4s,  v3.4s
+    uzp2    v8.4s,  v8.4s,  v9.4s
+    uzp2    v9.4s,  v10.4s, v11.4s
+    st1     {v0.4s, v1.4s}, [x0], #32
+    st1     {v8.4s, v9.4s}, [x1], #32
+
+    subs    w3, w3, #1
+    b.ne    L_dsa_dot5sx2_loop
+
+    ldp     d14, d15, [sp, #48]
+    ldp     d12, d13, [sp, #32]
+    ldp     d10, d11, [sp, #16]
+    ldp     d8,  d9,  [sp], #64
     ret
 
 #endif // __aarch64__

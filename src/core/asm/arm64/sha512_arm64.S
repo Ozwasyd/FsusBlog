@@ -164,35 +164,37 @@ L_sha512_blk:
     SHA512_R2_PIPE v26, v0,  v3, v2, v1,  q0,  q1,  v25, v16, v24, 512
     SHA512_SCHED2  v23, v16, v19, v20, v22
 
-    // Pairs 32..39 (rounds 64..79 — no schedule updates; preload next block once v16..v23 are consumed)
-    SHA512_R2_PIPE v1,  v26, v2, v3, v0,  q26, q0,  v24, v17, v25, 528
-    SHA512_R2_PIPE v0,  v1,  v3, v2, v26, q1,  q26, v25, v18, v24, 544
-    SHA512_R2_PIPE v26, v0,  v2, v3, v1,  q0,  q1,  v24, v19, v25, 560
-    SHA512_R2_PIPE v1,  v26, v3, v2, v0,  q26, q0,  v25, v20, v24, 576
-    SHA512_R2_PIPE v0,  v1,  v2, v3, v26, q1,  q26, v24, v21, v25, 592
-    SHA512_R2_PIPE v26, v0,  v3, v2, v1,  q0,  q1,  v25, v22, v24, 608
-    SHA512_R2_PIPE v1,  v26, v2, v3, v0,  q26, q0,  v24, v23, v25, 624
-
-    // Pair 39 (rounds 78..79): v16..v23 are ALL dead now!
+    // Pairs 32..39 (rounds 64..79 — no schedule updates; spread next-block loads + rev64 across Pairs 32..39)
     subs    x2, x2, #1
-    b.eq    L_sha512_last_pair
+    b.eq    L_sha512_last_8pairs
 
-    // Overlap next block load + rev64 with final round pair!
+    // Multi-block path: v16..v23 die sequentially; overlap 4 x ldp + 8 x rev64 with sha512h/h2!
+    SHA512_R2_PIPE v1,  v26, v2, v3, v0,  q26, q0,  v24, v17, v25, 528
+    ldp      q16, q17, [x1], #32
+    SHA512_R2_PIPE v0,  v1,  v3, v2, v26, q1,  q26, v25, v18, v24, 544
+    rev64    v16.16b, v16.16b
+    rev64    v17.16b, v17.16b
+    SHA512_R2_PIPE v26, v0,  v2, v3, v1,  q0,  q1,  v24, v19, v25, 560
+    ldp      q18, q19, [x1], #32
+    SHA512_R2_PIPE v1,  v26, v3, v2, v0,  q26, q0,  v25, v20, v24, 576
+    rev64    v18.16b, v18.16b
+    rev64    v19.16b, v19.16b
+    SHA512_R2_PIPE v0,  v1,  v2, v3, v26, q1,  q26, v24, v21, v25, 592
+    ldp      q20, q21, [x1], #32
+    SHA512_R2_PIPE v26, v0,  v3, v2, v1,  q0,  q1,  v25, v22, v24, 608
+    rev64    v20.16b, v20.16b
+    rev64    v21.16b, v21.16b
+    SHA512_R2_PIPE v1,  v26, v2, v3, v0,  q26, q0,  v24, v23, v25, 624
+    ldp      q22, q23, [x1], #32
+
+    // Pair 39 (rounds 78..79): overlap final rev64 v22/v23 with sha512h/h2
     add      v26.2d, v2.2d, v25.2d
     ext      v27.16b, v1.16b, v3.16b, #8
     ext      v28.16b, v3.16b, v2.16b, #8
-    ld1      {v16.16b, v17.16b, v18.16b, v19.16b}, [x1], #64
     sha512h  q26, q28, v27.2d
-    ld1      {v20.16b, v21.16b, v22.16b, v23.16b}, [x1], #64
-    rev64    v16.16b, v16.16b
-    rev64    v17.16b, v17.16b
+    rev64    v22.16b, v22.16b
     add      v2.2d, v1.2d, v26.2d
     sha512h2 q26, q1, v0.2d
-    rev64    v18.16b, v18.16b
-    rev64    v19.16b, v19.16b
-    rev64    v20.16b, v20.16b
-    rev64    v21.16b, v21.16b
-    rev64    v22.16b, v22.16b
     rev64    v23.16b, v23.16b
 
     // Zero-mov final accumulation: new_AB=v26, new_CD=v0, new_EF=v2, new_GH=v3
@@ -203,7 +205,14 @@ L_sha512_blk:
     b       L_sha512_blk
 
     .p2align 4
-L_sha512_last_pair:
+L_sha512_last_8pairs:
+    SHA512_R2_PIPE v1,  v26, v2, v3, v0,  q26, q0,  v24, v17, v25, 528
+    SHA512_R2_PIPE v0,  v1,  v3, v2, v26, q1,  q26, v25, v18, v24, 544
+    SHA512_R2_PIPE v26, v0,  v2, v3, v1,  q0,  q1,  v24, v19, v25, 560
+    SHA512_R2_PIPE v1,  v26, v3, v2, v0,  q26, q0,  v25, v20, v24, 576
+    SHA512_R2_PIPE v0,  v1,  v2, v3, v26, q1,  q26, v24, v21, v25, 592
+    SHA512_R2_PIPE v26, v0,  v3, v2, v1,  q0,  q1,  v25, v22, v24, 608
+    SHA512_R2_PIPE v1,  v26, v2, v3, v0,  q26, q0,  v24, v23, v25, 624
     SHA512_R2_LAST v0, v1, v3, v2, v26, q1, q26, v25
     add     v1.2d, v0.2d,  v5.2d
     add     v0.2d, v26.2d, v4.2d
