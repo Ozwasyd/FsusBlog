@@ -153,6 +153,44 @@ bool protect_packet_from(
     return true;
 }
 
+bool protect_packet_parts(
+    const PacketKeys& keys,
+    std::span<std::uint8_t> packet_buf,
+    std::size_t header_len,
+    std::size_t pn_offset,
+    std::size_t pn_len,
+    std::uint64_t packet_number,
+    std::span<const std::uint8_t> part0,
+    std::span<const std::uint8_t> part1) noexcept {
+    if (!keys.ready || pn_len < 1 || pn_len > 4 || pn_offset + pn_len != header_len) return false;
+    const std::size_t plaintext_len = part0.size() + part1.size();
+    const std::size_t total_len = header_len + plaintext_len + AeadTagSize;
+    if (total_len > packet_buf.size() || pn_offset + 4 + 16 > total_len) return false;
+
+    const auto nonce = keys.make_nonce(packet_number);
+    std::array<std::uint8_t, 16> tag{};
+    keys.aead.seal_parts(
+        nonce,
+        packet_buf.first(header_len),
+        part0,
+        part1,
+        packet_buf.data() + header_len,
+        tag);
+    std::memcpy(packet_buf.data() + header_len + plaintext_len, tag.data(), 16);
+
+    const std::span<const std::uint8_t, 16> sample(packet_buf.data() + pn_offset + 4, 16);
+    const auto mask = keys.header_mask(sample);
+    if ((packet_buf[0] & 0x80u) != 0) {
+        packet_buf[0] ^= static_cast<std::uint8_t>(mask[0] & 0x0Fu);
+    } else {
+        packet_buf[0] ^= static_cast<std::uint8_t>(mask[0] & 0x1Fu);
+    }
+    for (std::size_t i = 0; i < pn_len; ++i) {
+        packet_buf[pn_offset + i] ^= mask[1 + i];
+    }
+    return true;
+}
+
 bool protect_packet(
     const PacketKeys& keys,
     std::span<std::uint8_t> packet_buf,

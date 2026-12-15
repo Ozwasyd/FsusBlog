@@ -1204,6 +1204,25 @@ public:
         require_current();
     }
 
+    // Fuses BEGIN + pg_advisory_xact_lock_shared + fail-closed SQL lease guard + prelude queries into 1 RTT,
+    // leaving the transaction open for subsequent statements and optional fused COMMIT.
+    template <typename Fn>
+    void run_protected_tx_with_prelude_on(
+        PgConnection& db,
+        std::span<const PgPipelineItem> prelude,
+        Fn&& fn,
+        IsolationLevel level = IsolationLevel::ReadCommitted) {
+        require_current();
+        begin_and_enter_protected_tx_with_prelude(db, prelude, level);
+        PgTransaction tx(db, PgTransaction::AlreadyBegun{});
+        fn(db, tx);
+        if (tx.is_active()) {
+            require_current();
+            tx.commit();
+        }
+        require_current();
+    }
+
     // Fuses BEGIN + pg_advisory_xact_lock_shared + fail-closed SQL lease guard + items + COMMIT into 1 single PG v3 RTT!
     std::vector<std::int64_t> run_protected_pipeline_on(
         PgConnection& db,
@@ -1232,6 +1251,8 @@ public:
 
 private:
     void begin_and_enter_protected_tx(PgConnection& db, IsolationLevel level);
+    void begin_and_enter_protected_tx_with_prelude(
+        PgConnection& db, std::span<const PgPipelineItem> prelude, IsolationLevel level);
     bool verify_ownership_on(PgConnection& db);
     void heartbeat_loop();
 

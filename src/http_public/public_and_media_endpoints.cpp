@@ -2042,7 +2042,9 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
         auto available = runtime.pool.try_acquire_available(cls);
         auto ready = available ? std::make_shared<pg::PgPool::Lease>(std::move(*available)) : nullptr;
         http::Response pending;
-        pending.ensure_cold().deferred_work = std::make_shared<http::Response::DeferredWorkRegistration>(
+        auto& cold = pending.ensure_cold();
+        cold.deferred_resume_inline = true;
+        cold.deferred_work = std::make_shared<http::Response::DeferredWorkRegistration>(
             [&pool = runtime.pool, start, ready](const http::Request& current, std::stop_token cancel,
                                                http::Response::DeferredResume resume, http::Response::DeferredPost post) {
                 if (ready) {

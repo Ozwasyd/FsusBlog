@@ -407,6 +407,9 @@ bool ServerConnection::append_request_data(RequestStream& st, std::span<const st
     const auto headroom = MaxBufferedRequestBytes - buffered_request_bytes_ + st.request_cost;
     if (body.size() + part.size() > headroom) return false;
     if (!st.request_cost && body.capacity() > headroom) body = http::OwnedBody{};
+    if (st.declared_length && *st.declared_length <= headroom) {
+        (void)body.try_adopt_spare_upload(*st.declared_length, part.size());
+    }
     body.append_data(part, std::min(st.declared_length.value_or(MaxBufferedRequestBytes), headroom));
     if (body.capacity() > headroom) return false;
     buffered_request_bytes_ += body.capacity() - st.request_cost;
@@ -1449,6 +1452,10 @@ void ClientConnection::process_events() {
             off += take;
             cs.frame_remaining -= take;
             if (cs.frame_type == frame_type::Data) {
+                if (cs.view.body.empty() && cs.declared_length && *cs.declared_length > 0) {
+                    const std::size_t cap = std::min<std::size_t>(*cs.declared_length, 256uz * 1024uz);
+                    if (cs.view.body.capacity() < cap) cs.view.body.reserve(cap);
+                }
                 cs.view.body.insert(cs.view.body.end(), part.begin(), part.end());
                 continue;
             }
@@ -1474,6 +1481,11 @@ void ClientConnection::process_events() {
                     (void)std::from_chars(h.value.data(), h.value.data() + h.value.size(), code);
                     cs.view.status = code;
                 } else {
+                    if (h.name == "content-length" && !cs.declared_length) {
+                        std::size_t cl = 0;
+                        const auto [ptr, ec] = std::from_chars(h.value.data(), h.value.data() + h.value.size(), cl);
+                        if (ec == std::errc{} && ptr == h.value.data() + h.value.size()) cs.declared_length = cl;
+                    }
                     cs.view.headers.push_back(std::move(h));
                 }
             }

@@ -111,6 +111,9 @@ public:
         if (need > v.capacity()) grow_data(v, need, body_reserve_target(need, limit));
         v.insert(v.end(), part.begin(), part.end());
     }
+    // Same DoS-safe rule as Http1UploadSlot::try_take: only after >= 256 KiB of real bytes
+    // have already arrived and a matching wiped spare exists for the validated declared length.
+    bool try_adopt_spare_upload(std::size_t declared_len, std::size_t incoming_bytes = 0) noexcept;
     static void grow_input(std::string& input, std::size_t need, std::size_t target);
     void recycle_request() noexcept {
         if (capacity() > 64 * 1024) recycle_large();
@@ -458,7 +461,9 @@ public:
         Incremental = 11,
         ContentLanguage = 12,
         Location = 13,
-        Count = 14,
+        PrivateMediaResumable = 14,
+        PrivateMediaWebp = 15,
+        Count = 16,
     };
 
     static constexpr std::size_t kInlineFastHeaders = 4;
@@ -488,6 +493,8 @@ public:
             case FastHeaderId::Incremental: return "Incremental";
             case FastHeaderId::ContentLanguage: return "Content-Language";
             case FastHeaderId::Location: return "Location";
+            case FastHeaderId::PrivateMediaResumable: return wire::headers::PrivateMediaResumable;
+            case FastHeaderId::PrivateMediaWebp: return wire::headers::PrivateMediaWebp;
             default: return {};
         }
     }
@@ -508,6 +515,8 @@ public:
             case FastHeaderId::Incremental: return "incremental";
             case FastHeaderId::ContentLanguage: return "content-language";
             case FastHeaderId::Location: return "location";
+            case FastHeaderId::PrivateMediaResumable: return "x-fsus-private-media-resumable";
+            case FastHeaderId::PrivateMediaWebp: return "x-fsus-private-media-webp";
             default: return {};
         }
     }
@@ -528,6 +537,8 @@ public:
             case FastHeaderId::Incremental: return "Incremental: ";
             case FastHeaderId::ContentLanguage: return "Content-Language: ";
             case FastHeaderId::Location: return "Location: ";
+            case FastHeaderId::PrivateMediaResumable: return "X-Fsus-Private-Media-Resumable: ";
+            case FastHeaderId::PrivateMediaWebp: return "X-Fsus-Private-Media-WebP: ";
             default: return {};
         }
     }
@@ -590,6 +601,9 @@ public:
         std::string custom_content_type;
         std::shared_ptr<const DeferredRegistration> deferred_registration;
         std::shared_ptr<const DeferredWorkRegistration> deferred_work;
+        // When true, deferred_work::resume completes inline without re-bouncing onto general_work
+        // (for non-blocking CPU-only completions such as PgQueryScheduler row framing).
+        bool deferred_resume_inline = false;
         // A queued response owns its descriptor. Moving transfers ownership and
         // copying duplicates a live descriptor without reopening a pathname.
         sys::FileFd sendfile_fd;

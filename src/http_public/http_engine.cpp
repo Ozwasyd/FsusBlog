@@ -1429,10 +1429,11 @@ struct HttpServer::Impl : std::enable_shared_from_this<Impl> {
                                 if (!held->stopped() && !held->claimed.test(std::memory_order_acquire)) work();
                             });
                         };
-                        auto resume = [held](Response::DeferredWork work) {
+                        const bool inline_resume = cold->deferred_resume_inline;
+                        auto resume = [held, inline_resume](Response::DeferredWork work) {
                             auto guard = held->gate->try_enter();
                             if (!guard || !held->claim()) return;
-                            if (held->owner->general_work.enqueue_inline([held, work = std::move(work)] {
+                            auto finish_work = [held, work = std::move(work)]() mutable {
                                 held->complete([&] {
                                     auto& impl = *held->owner;
                                     return impl.invoke_and_finish(*held->request, held->meta, false, [&] {
@@ -1441,7 +1442,12 @@ struct HttpServer::Impl : std::enable_shared_from_this<Impl> {
                                         return work();
                                     });
                                 });
-                            })) return;
+                            };
+                            if (inline_resume) {
+                                finish_work();
+                                return;
+                            }
+                            if (held->owner->general_work.enqueue_inline(std::move(finish_work))) return;
                             held->complete([&] {
                                 return held->owner->make_pipeline_error(
                                     *held->request, 503, "Server execution queue saturated.");
@@ -4316,7 +4322,6 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         cs.resp_header_bytes.clear();
                     }
                 }
-                conns.touch_activity(cs, now_ns);
                 if (!cs.keep_alive) return false;
                 set_interest(cs, true, false);
                 return true;
@@ -5936,6 +5941,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     std::optional<std::uint64_t> last_probe_pn;
                     std::int64_t next_probe_ns = 0;
                     bool rx_dirty = false;
+                    bool h3_rx_pending = false;
                     bool tx_interrupted = false;
                     std::string remote_ip;
                     std::uint32_t remote_ipv4 = 0;
@@ -6502,6 +6508,14 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                                 if (address_changed &&
                                     (!was_established || !validate_path(*peer, from_ep, dg, now_ns))) continue;
 
+                                if (was_established && !address_changed) [[likely]] {
+                                    const bool ok = peer->conn.quic().on_datagram_inplace(dg, now_ns);
+                                    if (!ok || peer->conn.quic().accepted_datagram()) {
+                                        peer->h3_rx_pending = true;
+                                        mark_dirty(peer);
+                                    }
+                                    continue;
+                                }
                                 const auto dispatch = make_dispatch(*peer, now_ns);
                                 const auto on_reset = make_on_reset(*peer);
                                 const auto read_file = make_file_reader(*peer);
@@ -6601,6 +6615,14 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         for (std::size_t di = 0; di < dirty_cnt; ++di) {
                             H3PeerState* p = dirty_peers[di];
                             p->rx_dirty = false;
+                            if (p->h3_rx_pending) {
+                                p->h3_rx_pending = false;
+                                const auto dispatch = make_dispatch(*p, now_ns);
+                                const auto on_reset = make_on_reset(*p);
+                                const auto read_file = make_file_reader(*p);
+                                (void)p->conn.finish_datagram(now_ns, dispatch, on_reset, read_file, false);
+                                maybe_offload_h3_handshake(*p);
+                            }
                             flush_peer(*p, now_ns, false, can_receive_again ? &receive_again : nullptr);
                             if (p->conn.is_closed()) erase_peer(p);
                             else schedule_peer_timer(p);

@@ -374,6 +374,18 @@ void OwnedBody::grow_data(Bytes& data, std::size_t need, std::size_t target) {
     grow_upload(data, need, target);
 }
 
+bool OwnedBody::try_adopt_spare_upload(std::size_t declared_len, std::size_t incoming_bytes) noexcept {
+    auto* v = std::get_if<Bytes>(&storage_);
+    if (!v || v->size() + incoming_bytes < 256 * 1024 || v->size() >= declared_len ||
+        declared_len > 2 * 1024 * 1024 || v->capacity() >= declared_len) return false;
+    auto* spare = std::get_if<Bytes>(&spare_upload);
+    if (!spare || spare->capacity() != declared_len) return false;
+    spare->assign(v->begin(), v->end());
+    sec::secure_zero(v->data(), v->size());
+    *v = std::move(*spare);
+    return true;
+}
+
 void OwnedBody::grow_input(std::string& input, std::size_t need, std::size_t target) {
     grow_upload(input, need, target);
 }
@@ -612,6 +624,8 @@ namespace {
             return -1;
         case 25:
             if (ascii_iequals(name, wire::headers::SearchIndexPages)) return static_cast<int>(Response::FastHeaderId::SearchIndexPages);
+            static_assert(wire::headers::PrivateMediaWebp.size() == 25);
+            if (ascii_iequals(name, wire::headers::PrivateMediaWebp)) return static_cast<int>(Response::FastHeaderId::PrivateMediaWebp);
             return -1;
         case 27:
             static_assert(wire::headers::PublicArticleMediaPresent.size() == 27);
@@ -620,6 +634,8 @@ namespace {
         case 30:
             static_assert(wire::headers::SearchIndexGeneration.size() == 30);
             if (ascii_iequals(name, wire::headers::SearchIndexGeneration)) return static_cast<int>(Response::FastHeaderId::SearchIndexGeneration);
+            static_assert(wire::headers::PrivateMediaResumable.size() == 30);
+            if (ascii_iequals(name, wire::headers::PrivateMediaResumable)) return static_cast<int>(Response::FastHeaderId::PrivateMediaResumable);
             return -1;
         default:
             return -1;
@@ -858,6 +874,7 @@ Response::Response(const Response& other)
         c->custom_content_type = other.cold_->custom_content_type;
         c->deferred_registration = other.cold_->deferred_registration;
         c->deferred_work = other.cold_->deferred_work;
+        c->deferred_resume_inline = other.cold_->deferred_resume_inline;
         if (other.cold_->sendfile_fd.valid()) {
             c->sendfile_fd = other.cold_->sendfile_fd.duplicate();
         }

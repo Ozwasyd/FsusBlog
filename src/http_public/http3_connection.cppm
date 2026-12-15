@@ -114,6 +114,10 @@ public:
                                            FileReaderRef read_file = {},
                                            bool pump_after = true);
 
+    // Process accumulated QUIC stream events once after ingesting a burst via quic().on_datagram_inplace().
+    [[nodiscard]] bool finish_datagram(std::int64_t now_ns, DispatchRef dispatch,
+                                       OnStreamResetRef on_reset, FileReaderRef read_file, bool pump_after);
+
     // Complete an asynchronously dispatched HTTP/3 request stream.
     [[nodiscard]] bool complete(std::uint64_t stream_id, http::Response response, ResponseMeta meta = {});
 
@@ -281,8 +285,6 @@ private:
     bool process_peer_uni_stream(const quic::QuicStreamEvent& event);
     bool process_control_stream(UniStreamState& us, bool fin);
     bool process_peer_bidi_stream(std::uint64_t sid, DispatchRef dispatch);
-    bool finish_datagram(std::int64_t now_ns, DispatchRef dispatch,
-                         OnStreamResetRef on_reset, FileReaderRef read_file, bool pump_after);
     bool emit_413_and_reject(std::uint64_t sid);
     bool respond_on_stream(RequestStream& st, http::Response&& response, ResponseMeta meta);
     bool append_request_data(RequestStream& st, std::span<const std::uint8_t> part);
@@ -346,6 +348,7 @@ private:
         std::vector<std::uint8_t> partial_headers;
         std::uint64_t frame_type = 0;
         std::uint64_t frame_remaining = 0;
+        std::optional<std::size_t> declared_length;
     };
 
     struct PeerUni {

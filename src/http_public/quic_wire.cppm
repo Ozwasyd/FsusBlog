@@ -252,6 +252,12 @@ private:
     std::span<const std::uint8_t> data,
     bool fin,
     bool include_length = true) noexcept;
+// Write only the STREAM frame header (without LEN bit) for scatter-gather tail encryption.
+[[nodiscard]] std::size_t write_stream_frame_header(
+    std::span<std::uint8_t> dst,
+    std::uint64_t stream_id,
+    std::uint64_t offset,
+    bool fin) noexcept;
 [[nodiscard]] std::size_t write_max_data_frame(std::span<std::uint8_t> dst, std::uint64_t max_data) noexcept;
 [[nodiscard]] std::size_t write_max_stream_data_frame(std::span<std::uint8_t> dst, std::uint64_t stream_id, std::uint64_t max_data) noexcept;
 [[nodiscard]] std::size_t write_max_streams_frame(std::span<std::uint8_t> dst, bool bidi, std::uint64_t max_streams) noexcept;

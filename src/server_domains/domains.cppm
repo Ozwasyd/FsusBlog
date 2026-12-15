@@ -521,6 +521,12 @@ struct LockedPublicationSource {
     std::string_view title;
     std::string_view body;
     bool verify_against_prev = true;
+    // Optional pre-fetched proof metadata computed in the caller's write pipeline (saves 1 PG RTT).
+    bool prefetched_proof = false;
+    bool prefetched_proof_found = false;
+    std::array<std::uint8_t, 48> prefetched_content_sha{};
+    std::optional<std::array<std::uint8_t, 48>> prefetched_backdrop_sha;
+    std::shared_ptr<const keystore::PqSigningProvider> prefetched_signer;
 };
 void record_publication_proof_v2(
     ServerRuntimeContext& runtime,
