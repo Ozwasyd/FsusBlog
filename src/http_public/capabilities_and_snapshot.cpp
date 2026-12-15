@@ -334,8 +334,8 @@ static_assert(kArticleDetailViewsPrefixBytes < kLargeArticleDetailGzipBytes);
     feed_str(base_url);
     feed_i32(static_cast<std::int32_t>(a.tags.size()));
     for (const auto& t : a.tags) { feed_i32(t.id); feed_str(t.name); }
-    feed_i32(a.rights.has_value() ? 1 : 0);
-    if (a.rights.has_value()) {
+    feed_i32(a.rights ? 1 : 0);
+    if (a.rights) {
         const auto& rights = *a.rights;
         feed_i64(rights.snapshot_id);
         feed_i32((rights.enabled ? 1 : 0) | (rights.allow_code_copy ? 2 : 0) |
@@ -410,13 +410,13 @@ static_assert(kArticleDetailViewsPrefixBytes < kLargeArticleDetailGzipBytes);
         a.published_at_ms != b.published_at_ms || a.updated_at_ms != b.updated_at_ms ||
         a.category_id != b.category_id || a.category_name != b.category_name ||
         a.cover_url != b.cover_url || a.backdrop_pack != b.backdrop_pack || a.tags.size() != b.tags.size() ||
-        a.rights.has_value() != b.rights.has_value()) {
+        static_cast<bool>(a.rights) != static_cast<bool>(b.rights)) {
         return false;
     }
     for (std::size_t i = 0; i < a.tags.size(); ++i) {
         if (a.tags[i].id != b.tags[i].id || a.tags[i].name != b.tags[i].name) return false;
     }
-    if (a.rights.has_value()) {
+    if (a.rights && a.rights != b.rights) {
         const auto& ra = *a.rights;
         const auto& rb = *b.rights;
         if (ra.snapshot_id != rb.snapshot_id || ra.enabled != rb.enabled ||
@@ -1174,7 +1174,7 @@ using ArticleSfcNeighbors = std::array<std::optional<ArticleSfcNeighbor>, 2>;
         return proj;
     }
 
-    auto frames = std::make_shared<std::vector<PrecompressedBlob>>(wire::limits::PublicArticleHotMaxSize + 1);
+    auto frames = std::make_shared<std::vector<SharedBlobTable::Elem>>(wire::limits::PublicArticleHotMaxSize + 1);
     auto etags = std::make_shared<std::vector<std::string>>(wire::limits::PublicArticleHotMaxSize + 1);
     auto finalize_one = [&](std::size_t sz, std::vector<std::uint8_t> frame) {
         auto dig = crypto::Sha384::hash(frame);
@@ -1184,7 +1184,7 @@ using ArticleSfcNeighbors = std::array<std::optional<ArticleSfcNeighbor>, 2>;
         etag.append(to_lower_hex(dig));
         etag.push_back('"');
         (*etags)[sz] = std::move(etag);
-        (*frames)[sz] = make_precompressed(std::move(frame));
+        (*frames)[sz] = std::make_shared<const PrecompressedBlob>(make_precompressed(std::move(frame)));
     };
 
     if (max_sz == 0) {
@@ -1193,13 +1193,13 @@ using ArticleSfcNeighbors = std::array<std::optional<ArticleSfcNeighbor>, 2>;
             (*frames)[sz] = (*frames)[1];
             (*etags)[sz] = (*etags)[1];
         }
-        proj->frames_by_size = SharedImmutableVec<PrecompressedBlob>(std::move(frames));
+        proj->frames_by_size = SharedBlobTable(std::move(frames));
         proj->etags_by_size = SharedImmutableVec<std::string>(std::move(etags));
         return proj;
     }
 
     for (std::size_t sz = 1; sz <= safe_reuse; ++sz) {
-        (*frames)[sz] = prev_hot->frames_by_size[sz];
+        (*frames)[sz] = prev_hot->frames_by_size.at_shared(sz);
         (*etags)[sz] = prev_hot->etags_by_size[sz];
     }
     const std::size_t to_build = max_sz - safe_reuse;
@@ -1215,7 +1215,7 @@ using ArticleSfcNeighbors = std::array<std::optional<ArticleSfcNeighbor>, 2>;
         (*frames)[sz] = (*frames)[max_sz];
         (*etags)[sz] = (*etags)[max_sz];
     }
-    proj->frames_by_size = SharedImmutableVec<PrecompressedBlob>(std::move(frames));
+    proj->frames_by_size = SharedBlobTable(std::move(frames));
     proj->etags_by_size = SharedImmutableVec<std::string>(std::move(etags));
     return proj;
 }
@@ -2155,7 +2155,8 @@ struct Publications::SnapshotBuildInput {
     std::vector<std::pair<std::size_t, std::shared_ptr<contracts::PublishedRevisionText>>> pending_summaries;
     std::unordered_map<std::string, std::pair<std::int64_t, std::string>> db_pages;
     std::vector<std::uint64_t> tag_edges;
-    std::vector<bool> article_has_category;
+    bool reuse_retained_tags = false;
+    bool reuse_retained_categories = false;
     std::vector<RawCatRow> raw_cats;
     std::vector<RawTagRow> raw_tags;
 };
@@ -2222,20 +2223,35 @@ Publications::SnapshotBuildInput Publications::load_snapshot_inputs(pg::PgConnec
         auto& tag_edges = input.tag_edges;
 
         const bool use_manifest = previous && !previous->articles.empty();
+        const bool use_mvcc_delta = use_manifest && previous->max_publication_id > 0 &&
+            previous->mvcc_fp.rev_tag.valid &&
+            previous->mvcc_fp.rev_rights.valid &&
+            previous->mvcc_fp.pub_rights.valid &&
+            previous->mvcc_fp.rev_category.valid &&
+            (!has_pub_media || previous->mvcc_fp.pub_media.valid) &&
+            (!has_pub_cover || previous->mvcc_fp.pub_cover.valid) &&
+            (!flags.article_publication_backdrop || previous->mvcc_fp.pub_backdrop.valid) &&
+            previous->article_has_category.size() == previous->articles.size();
         if (use_manifest) {
             const std::size_t est = previous->articles.size() + 16;
             snap->articles.reserve(est);
             snap->article_index_by_id.reserve(est);
+            snap->article_has_category.reserve(est);
             input.reused_revisions.reserve(est);
-            input.article_has_category.reserve(est);
-            tag_edges.reserve(est * 4);
+            if (!use_mvcc_delta) tag_edges.reserve(est * 4);
             input.raw_cats.reserve(previous->categories.size() + 4);
             input.raw_tags.reserve(previous->tags.size() + 4);
-            snap->published_media.reserve(previous->published_media.size() + 8);
-            snap->articles_with_published_media.reserve(previous->articles_with_published_media.size() + 8);
+            if (!previous->published_media.empty()) {
+                snap->published_media.reserve(previous->published_media.size() + 8);
+                snap->articles_with_published_media.reserve(previous->articles_with_published_media.size() + 8);
+            }
         }
         std::vector<std::uint32_t> slot_prev_index;
-        if (use_manifest) slot_prev_index.reserve(previous->articles.size() + 16);
+        std::size_t retained_prev_count = 0;
+        bool has_non_monotonic_missing = false;
+        if (use_manifest) {
+            slot_prev_index.reserve(previous->articles.size() + 16);
+        }
         struct MissingRevision { std::int32_t id; std::size_t slot; };
         std::vector<MissingRevision> missing;
         const auto assign_revision = [&](std::size_t slot, const pg::PgRowView& row, std::size_t first) {
@@ -2251,10 +2267,11 @@ Publications::SnapshotBuildInput Publications::load_snapshot_inputs(pg::PgConnec
                 snap->articles[slot].revision_text = std::move(text);
             }
         };
-        // Static lookup table of the 8 SQL variants gives a stable pointer for PgConnection L0 prepared-cache hits
-        // AND streams raw binary bytea(48) content_hash instead of server-side encode(..., 'hex') (2x smaller + 0 PG hex CPU!).
-        static const std::array<std::string, 8> kArtSqlVariants = [] {
-            std::array<std::string, 8> arr{};
+        // Static lookup table of SQL variants gives stable pointers for PgConnection L0 prepared-cache hits.
+        // Variants 0..7: full/legacy manifest (with category + cover joins).
+        // Variants 8..9: narrow 3-table MVCC warm manifest (drops category & cover LEFT JOINs completely).
+        static const std::array<std::string, 10> kArtSqlVariants = [] {
+            std::array<std::string, 10> arr{};
             for (std::size_t idx = 0; idx < 8; ++idx) {
                 const bool m = (idx & 1u) != 0;
                 const bool v = (idx & 2u) != 0;
@@ -2280,11 +2297,67 @@ Publications::SnapshotBuildInput Publications::load_snapshot_inputs(pg::PgConnec
                     v ? "LEFT JOIN public.article_read_total art ON art.article_id = a.id" : "",
                     c ? "LEFT JOIN public.article_publication_cover apc ON apc.article_id = ap.article_id AND apc.publication_id = ap.publication_id" : "");
             }
+            arr[8] =
+                "SELECT a.id, ap.revision, ap.publication_id, ap.publication_no, "
+                "       a.created_at, a.updated_at, ap.published_at, 0::int4 "
+                "FROM public.article_publication ap "
+                "JOIN public.article a ON a.id = ap.article_id "
+                "WHERE NOT a.deleted "
+                "ORDER BY a.created_at DESC, a.id DESC";
+            arr[9] =
+                "SELECT a.id, ap.revision, ap.publication_id, ap.publication_no, "
+                "       a.created_at, a.updated_at, ap.published_at, COALESCE(art.views, 0)::int4 "
+                "FROM public.article_publication ap "
+                "JOIN public.article a ON a.id = ap.article_id "
+                "LEFT JOIN public.article_read_total art ON art.article_id = a.id "
+                "WHERE NOT a.deleted "
+                "ORDER BY a.created_at DESC, a.id DESC";
             return arr;
         }();
-        const std::size_t art_sql_idx =
-            (use_manifest ? 1uz : 0uz) | (has_views_tbl ? 2uz : 0uz) | (has_pub_cover ? 4uz : 0uz);
+        // Single 1-row raw-table MVCC (ctid, xmin) fingerprint query (zero joins, ~1.0 ms for all aux tables).
+        // Prepared on cold build and already cached on every subsequent warm rebuild.
+        static const std::array<std::string, 8> kTableFpSqlVariants = [] {
+            std::array<std::string, 8> arr{};
+            for (std::size_t idx = 0; idx < 8; ++idx) {
+                const bool m = (idx & 1u) != 0;
+                const bool c = (idx & 2u) != 0;
+                const bool b = (idx & 4u) != 0;
+                std::string sel = "SELECT t1.c, t1.h0, t1.h1, t2.c, t2.h0, t2.h1, t3.c, t3.h0, t3.h1, t4.c, t4.h0, t4.h1";
+                std::string frm =
+                    " FROM (SELECT COUNT(*)::int8 c, COALESCE(BIT_XOR(pg_catalog.hashtidextended(ctid, 0)), 0)::int8 h0, "
+                    "              COALESCE(BIT_XOR(pg_catalog.hashxidextended(xmin, 1)), 0)::int8 h1 FROM public.article_revision_tag) t1, "
+                    "      (SELECT COUNT(*)::int8 c, COALESCE(BIT_XOR(pg_catalog.hashtidextended(ctid, 0)), 0)::int8 h0, "
+                    "              COALESCE(BIT_XOR(pg_catalog.hashxidextended(xmin, 1)), 0)::int8 h1 FROM public.article_revision_rights) t2, "
+                    "      (SELECT COUNT(*)::int8 c, COALESCE(BIT_XOR(pg_catalog.hashtidextended(ctid, 0)), 0)::int8 h0, "
+                    "              COALESCE(BIT_XOR(pg_catalog.hashxidextended(xmin, 1)), 0)::int8 h1 FROM public.article_publication_rights) t3, "
+                    "      (SELECT COUNT(*)::int8 c, COALESCE(BIT_XOR(pg_catalog.hashtidextended(ctid, 0)), 0)::int8 h0, "
+                    "              COALESCE(BIT_XOR(pg_catalog.hashxidextended(xmin, 1)), 0)::int8 h1 FROM public.article_revision_category) t4";
+                if (m) {
+                    sel += ", t5.c, t5.h0, t5.h1";
+                    frm += ", (SELECT COUNT(*)::int8 c, COALESCE(BIT_XOR(pg_catalog.hashtidextended(ctid, 0)), 0)::int8 h0, "
+                           "          COALESCE(BIT_XOR(pg_catalog.hashxidextended(xmin, 1)), 0)::int8 h1 FROM public.article_publication_media) t5";
+                }
+                if (c) {
+                    sel += ", t6.c, t6.h0, t6.h1";
+                    frm += ", (SELECT COUNT(*)::int8 c, COALESCE(BIT_XOR(pg_catalog.hashtidextended(ctid, 0)), 0)::int8 h0, "
+                           "          COALESCE(BIT_XOR(pg_catalog.hashxidextended(xmin, 1)), 0)::int8 h1 FROM public.article_publication_cover) t6";
+                }
+                if (b) {
+                    sel += ", t7.c, t7.h0, t7.h1";
+                    frm += ", (SELECT COUNT(*)::int8 c, COALESCE(BIT_XOR(pg_catalog.hashtidextended(ctid, 0)), 0)::int8 h0, "
+                           "          COALESCE(BIT_XOR(pg_catalog.hashxidextended(xmin, 1)), 0)::int8 h1 FROM public.article_publication_backdrop) t7";
+                }
+                arr[idx] = sel + frm;
+            }
+            return arr;
+        }();
+        const std::size_t art_sql_idx = use_mvcc_delta
+            ? (has_views_tbl ? 9uz : 8uz)
+            : ((use_manifest ? 1uz : 0uz) | (has_views_tbl ? 2uz : 0uz) | (has_pub_cover ? 4uz : 0uz));
         const std::string_view art_sql = kArtSqlVariants[art_sql_idx];
+        const std::size_t fp_sql_idx =
+            (has_pub_media ? 1uz : 0uz) | (has_pub_cover ? 2uz : 0uz) | (flags.article_publication_backdrop ? 4uz : 0uz);
+        const std::string_view fp_sql = kTableFpSqlVariants[fp_sql_idx];
 
         auto& raw_cats = input.raw_cats;
         auto& raw_tags = input.raw_tags;
@@ -2292,7 +2365,7 @@ Publications::SnapshotBuildInput Publications::load_snapshot_inputs(pg::PgConnec
         // Start the read transaction in the same pipeline as the snapshot inputs.
         const std::array prefetch_params{pg::PgParam::i64(use_manifest ? previous->max_publication_id : 0)};
         std::vector<pg::PgPipelineItem> pipe;
-        pipe.reserve(12);
+        pipe.reserve(16);
         pipe.push_back({"BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY", {}, {}, true});
         pipe.push_back({
             "SELECT COALESCE(MAX(publication_id), 0) FROM public.article_publication",
@@ -2373,7 +2446,8 @@ Publications::SnapshotBuildInput Publications::load_snapshot_inputs(pg::PgConnec
             art_sql,
             {},
             [&](const pg::PgRowView& rv) {
-                if (rv.size() < (use_manifest ? 10u : 13u)) return;
+                const std::size_t min_cols = use_mvcc_delta ? 8u : (use_manifest ? 10u : 13u);
+                if (rv.size() < min_cols) return;
                 contracts::PublishedArticleRecord rec;
                 rec.id = rv.as_i32(0);
                 rec.revision = rv.as_i64(1);
@@ -2389,29 +2463,45 @@ Publications::SnapshotBuildInput Publications::load_snapshot_inputs(pg::PgConnec
                         previous->articles[old->second].published_generation == rec.published_generation) {
                         input.reused_revisions.emplace_back(slot, old->second);
                         slot_prev_index.push_back(static_cast<std::uint32_t>(old->second));
+                        if (rec.published_generation <= previous->max_publication_id) {
+                            ++retained_prev_count;
+                        } else {
+                            has_non_monotonic_missing = true;
+                        }
                     } else {
                         missing.push_back({rec.id, slot});
                         slot_prev_index.push_back(std::numeric_limits<std::uint32_t>::max());
+                        if (rec.published_generation <= previous->max_publication_id) {
+                            has_non_monotonic_missing = true;
+                        }
                     }
                 }
-                const std::size_t metadata = use_manifest ? 4 : 7;
-                rec.created_at_ms = rv.as_unix_ms(metadata);
-                rec.updated_at_ms = rv.as_unix_ms(metadata + 1);
-                rec.published_at_ms = rv.as_unix_ms(metadata + 2);
-                rec.category_id = rv.as_i32(metadata + 3);
-                input.article_has_category.push_back(!rv.is_null(metadata + 3));
-                rec.views = rv.as_i32(metadata + 4);
-                if (!rv.is_null(metadata + 5)) {
-                    std::string cover_hex;
-                    if (rv.is_binary(metadata + 5)) {
-                        const auto raw_hash = rv.as_bytes_view(metadata + 5);
-                        if (!raw_hash.empty()) cover_hex = to_lower_hex(raw_hash);
-                    } else {
-                        const auto raw_hash = rv.as_bytes(metadata + 5);
-                        if (!raw_hash.empty()) cover_hex = to_lower_hex(raw_hash);
-                    }
-                    if (!cover_hex.empty()) {
-                        rec.cover_url = std::format("/public-media/{}/{}/{}", rec.id, rec.published_generation, cover_hex);
+                if (use_mvcc_delta) {
+                    rec.created_at_ms = rv.as_unix_ms(4);
+                    rec.updated_at_ms = rv.as_unix_ms(5);
+                    rec.published_at_ms = rv.as_unix_ms(6);
+                    rec.views = rv.as_i32(7);
+                    snap->article_has_category.push_back(0);
+                } else {
+                    const std::size_t metadata = use_manifest ? 4 : 7;
+                    rec.created_at_ms = rv.as_unix_ms(metadata);
+                    rec.updated_at_ms = rv.as_unix_ms(metadata + 1);
+                    rec.published_at_ms = rv.as_unix_ms(metadata + 2);
+                    rec.category_id = rv.as_i32(metadata + 3);
+                    snap->article_has_category.push_back(!rv.is_null(metadata + 3) ? 1u : 0u);
+                    rec.views = rv.as_i32(metadata + 4);
+                    if (!rv.is_null(metadata + 5)) {
+                        std::string cover_hex;
+                        if (rv.is_binary(metadata + 5)) {
+                            const auto raw_hash = rv.as_bytes_view(metadata + 5);
+                            if (!raw_hash.empty()) cover_hex = to_lower_hex(raw_hash);
+                        } else {
+                            const auto raw_hash = rv.as_bytes(metadata + 5);
+                            if (!raw_hash.empty()) cover_hex = to_lower_hex(raw_hash);
+                        }
+                        if (!cover_hex.empty()) {
+                            rec.cover_url = std::format("/public-media/{}/{}/{}", rec.id, rec.published_generation, cover_hex);
+                        }
                     }
                 }
                 snap->articles.push_back(std::move(rec));
@@ -2419,121 +2509,254 @@ Publications::SnapshotBuildInput Publications::load_snapshot_inputs(pg::PgConnec
             },
             false,
         });
-        // One binary column carries both signed IDs, with the article ID in the high word.
         pipe.push_back({
-            "SELECT (ap.article_id::bigint << 32) | (artg.tag_id::bigint & 4294967295) "
-            "FROM public.article_publication ap "
-            "JOIN public.article_revision_tag artg ON artg.article_id = ap.article_id AND artg.revision = ap.revision",
+            fp_sql,
             {},
-            [&tag_edges](const pg::PgRowView& rv) {
-                if (rv.size() > 0) tag_edges.push_back(static_cast<std::uint64_t>(rv.as_i64(0)));
+            [&](const pg::PgRowView& rv) {
+                auto read_fp = [&](std::size_t base, SnapshotXorDigest& dst) {
+                    if (base + 2 >= rv.size()) return;
+                    dst.count = rv.as_i64(base);
+                    dst.h0 = static_cast<std::uint64_t>(rv.as_i64(base + 1));
+                    dst.h1 = static_cast<std::uint64_t>(rv.as_i64(base + 2));
+                    dst.valid = true;
+                };
+                read_fp(0, snap->mvcc_fp.rev_tag);
+                read_fp(3, snap->mvcc_fp.rev_rights);
+                read_fp(6, snap->mvcc_fp.pub_rights);
+                read_fp(9, snap->mvcc_fp.rev_category);
+                std::size_t col = 12;
+                if (has_pub_media) { read_fp(col, snap->mvcc_fp.pub_media); col += 3; }
+                if (has_pub_cover) { read_fp(col, snap->mvcc_fp.pub_cover); col += 3; }
+                if (flags.article_publication_backdrop) { read_fp(col, snap->mvcc_fp.pub_backdrop); col += 3; }
             },
             false,
         });
-        pipe.push_back({
+
+        static constexpr std::string_view kCatFullSql =
+            "SELECT ap.article_id, arc.category_id "
+            "FROM public.article_publication ap "
+            "JOIN public.article a ON a.id = ap.article_id "
+            "JOIN public.article_revision_category arc ON arc.article_id = ap.article_id AND arc.revision = ap.revision "
+            "WHERE NOT a.deleted";
+        static constexpr std::string_view kCatDeltaSql =
+            "SELECT ap.article_id, arc.category_id, "
+            "       pg_catalog.hashtidextended(arc.ctid, 0), pg_catalog.hashxidextended(arc.xmin, 1) "
+            "FROM public.article_publication ap "
+            "JOIN public.article a ON a.id = ap.article_id "
+            "JOIN public.article_revision_category arc ON arc.article_id = ap.article_id AND arc.revision = ap.revision "
+            "WHERE NOT a.deleted AND ap.publication_id > $1";
+
+        static constexpr std::string_view kCoverFullSql =
+            "SELECT ap.article_id, apc.content_hash "
+            "FROM public.article_publication ap "
+            "JOIN public.article a ON a.id = ap.article_id "
+            "JOIN public.article_publication_cover apc ON apc.article_id = ap.article_id AND apc.publication_id = ap.publication_id "
+            "WHERE NOT a.deleted";
+        static constexpr std::string_view kCoverDeltaSql =
+            "SELECT ap.article_id, apc.content_hash, "
+            "       pg_catalog.hashtidextended(apc.ctid, 0), pg_catalog.hashxidextended(apc.xmin, 1) "
+            "FROM public.article_publication ap "
+            "JOIN public.article a ON a.id = ap.article_id "
+            "JOIN public.article_publication_cover apc ON apc.article_id = ap.article_id AND apc.publication_id = ap.publication_id "
+            "WHERE NOT a.deleted AND ap.publication_id > $1";
+
+        static constexpr std::string_view kTagEdgesFullSql =
+            "SELECT (ap.article_id::bigint << 32) | (artg.tag_id::bigint & 4294967295) "
+            "FROM public.article_publication ap "
+            "JOIN public.article a ON a.id = ap.article_id "
+            "JOIN public.article_revision_tag artg ON artg.article_id = ap.article_id AND artg.revision = ap.revision "
+            "WHERE NOT a.deleted";
+        static constexpr std::string_view kTagEdgesDeltaSql =
+            "SELECT (ap.article_id::bigint << 32) | (artg.tag_id::bigint & 4294967295), "
+            "       pg_catalog.hashtidextended(artg.ctid, 0), pg_catalog.hashxidextended(artg.xmin, 1) "
+            "FROM public.article_publication ap "
+            "JOIN public.article a ON a.id = ap.article_id "
+            "JOIN public.article_revision_tag artg ON artg.article_id = ap.article_id AND artg.revision = ap.revision "
+            "WHERE NOT a.deleted AND ap.publication_id > $1";
+
+        static constexpr std::string_view kRightsFullSql =
             "SELECT apr.article_id, apr.id, arr.enabled, arr.license_type, arr.copyright_holder, "
             "       arr.copyright_year, arr.rights_statement, arr.attribution_template, arr.copy_policy, "
             "       arr.max_excerpt_chars, arr.allow_code_copy, arr.show_public_badge, arr.proof_binding_enabled "
             "FROM public.article_publication ap "
+            "JOIN public.article a ON a.id = ap.article_id "
             "JOIN public.article_publication_rights apr ON apr.publication_id = ap.publication_id "
-            "JOIN public.article_revision_rights arr ON arr.article_id = apr.article_id AND arr.revision = apr.revision",
-            {},
-            [&snap, use_manifest, previous, &slot_prev_index](const pg::PgRowView& rv) {
-                if (rv.size() < 13) return;
-                const auto ait = snap->article_index_by_id.find(rv.as_i32(0));
-                if (ait == snap->article_index_by_id.end()) return;
-                const std::size_t slot = ait->second;
-                if (use_manifest && slot < slot_prev_index.size()) {
-                    const std::uint32_t pslot = slot_prev_index[slot];
-                    if (pslot != std::numeric_limits<std::uint32_t>::max() && previous->articles[pslot].rights) {
-                        const auto& pr = *previous->articles[pslot].rights;
-                        if (pr.snapshot_id == rv.as_i64(1) &&
-                            pr.enabled == rv.as_bool(2) &&
-                            pr.copyright_year == rv.as_i32(5) &&
-                            pr.max_excerpt_chars == rv.as_i32(9) &&
-                            pr.allow_code_copy == rv.as_bool(10) &&
-                            pr.show_public_badge == rv.as_bool(11) &&
-                            pr.proof_binding_enabled == rv.as_bool(12) &&
-                            pr.license_type == rv.as_str_view(3) &&
-                            pr.copyright_holder == rv.as_str_view(4) &&
-                            pr.rights_statement == rv.as_str_view(6) &&
-                            pr.attribution_template == rv.as_str_view(7) &&
-                            pr.copy_policy == rv.as_str_view(8)) [[likely]] {
-                            snap->articles[slot].rights = pr;
-                            return;
-                        }
+            "JOIN public.article_revision_rights arr ON arr.article_id = apr.article_id AND arr.revision = apr.revision "
+            "WHERE NOT a.deleted";
+        static constexpr std::string_view kRightsDeltaSql =
+            "SELECT apr.article_id, apr.id, arr.enabled, arr.license_type, arr.copyright_holder, "
+            "       arr.copyright_year, arr.rights_statement, arr.attribution_template, arr.copy_policy, "
+            "       arr.max_excerpt_chars, arr.allow_code_copy, arr.show_public_badge, arr.proof_binding_enabled, "
+            "       pg_catalog.hashtidextended(arr.ctid, 0), pg_catalog.hashxidextended(arr.xmin, 1), "
+            "       pg_catalog.hashtidextended(apr.ctid, 0), pg_catalog.hashxidextended(apr.xmin, 1) "
+            "FROM public.article_publication ap "
+            "JOIN public.article a ON a.id = ap.article_id "
+            "JOIN public.article_publication_rights apr ON apr.publication_id = ap.publication_id "
+            "JOIN public.article_revision_rights arr ON arr.article_id = apr.article_id AND arr.revision = apr.revision "
+            "WHERE NOT a.deleted AND ap.publication_id > $1";
+
+        static constexpr std::string_view kMediaFullSql =
+            "SELECT apm.article_id, apm.publication_id, apm.content_hash, apm.format, apm.length, "
+            "       apm.ordinal, apm.width, apm.height "
+            "FROM public.article_publication_media apm "
+            "JOIN public.article_publication ap ON ap.article_id = apm.article_id AND ap.publication_id = apm.publication_id "
+            "JOIN public.article a ON a.id = ap.article_id WHERE NOT a.deleted";
+        static constexpr std::string_view kMediaDeltaSql =
+            "SELECT apm.article_id, apm.publication_id, apm.content_hash, apm.format, apm.length, "
+            "       apm.ordinal, apm.width, apm.height, "
+            "       pg_catalog.hashtidextended(apm.ctid, 0), pg_catalog.hashxidextended(apm.xmin, 1) "
+            "FROM public.article_publication_media apm "
+            "JOIN public.article_publication ap ON ap.article_id = apm.article_id AND ap.publication_id = apm.publication_id "
+            "JOIN public.article a ON a.id = ap.article_id WHERE NOT a.deleted AND ap.publication_id > $1";
+
+        static constexpr std::string_view kBackdropFullSql =
+            "SELECT apb.article_id, apb.baked_pack "
+            "FROM public.article_publication_backdrop apb "
+            "JOIN public.article_publication ap ON ap.article_id = apb.article_id AND ap.publication_id = apb.publication_id "
+            "JOIN public.article a ON a.id = ap.article_id WHERE NOT a.deleted";
+        static constexpr std::string_view kBackdropDeltaSql =
+            "SELECT apb.article_id, apb.baked_pack, "
+            "       pg_catalog.hashtidextended(apb.ctid, 0), pg_catalog.hashxidextended(apb.xmin, 1) "
+            "FROM public.article_publication_backdrop apb "
+            "JOIN public.article_publication ap ON ap.article_id = apb.article_id AND ap.publication_id = apb.publication_id "
+            "JOIN public.article a ON a.id = ap.article_id WHERE NOT a.deleted AND ap.publication_id > $1";
+
+        auto on_cat_row = [&snap](const pg::PgRowView& rv, SnapshotXorDigest* delta_acc) {
+            if (rv.size() < 2) return;
+            if (delta_acc && rv.size() >= 4) {
+                delta_acc->xor_in(1, static_cast<std::uint64_t>(rv.as_i64(2)), static_cast<std::uint64_t>(rv.as_i64(3)));
+            }
+            const auto ait = snap->article_index_by_id.find(rv.as_i32(0));
+            if (ait == snap->article_index_by_id.end()) return;
+            const std::size_t slot = ait->second;
+            snap->articles[slot].category_id = rv.as_i32(1);
+            snap->article_has_category[slot] = !rv.is_null(1) ? 1u : 0u;
+        };
+        auto on_cover_row = [&snap](const pg::PgRowView& rv, SnapshotXorDigest* delta_acc) {
+            if (rv.size() < 2) return;
+            if (delta_acc && rv.size() >= 4) {
+                delta_acc->xor_in(1, static_cast<std::uint64_t>(rv.as_i64(2)), static_cast<std::uint64_t>(rv.as_i64(3)));
+            }
+            if (rv.is_null(1)) return;
+            const auto ait = snap->article_index_by_id.find(rv.as_i32(0));
+            if (ait == snap->article_index_by_id.end()) return;
+            auto& rec = snap->articles[ait->second];
+            std::string cover_hex;
+            if (rv.is_binary(1)) {
+                const auto raw_hash = rv.as_bytes_view(1);
+                if (!raw_hash.empty()) cover_hex = to_lower_hex(raw_hash);
+            } else {
+                const auto raw_hash = rv.as_bytes(1);
+                if (!raw_hash.empty()) cover_hex = to_lower_hex(raw_hash);
+            }
+            if (!cover_hex.empty()) {
+                rec.cover_url = std::format("/public-media/{}/{}/{}", rec.id, rec.published_generation, cover_hex);
+            }
+        };
+        auto on_tag_edge_row = [&tag_edges](const pg::PgRowView& rv, SnapshotXorDigest* delta_acc) {
+            if (rv.size() < 1) return;
+            tag_edges.push_back(static_cast<std::uint64_t>(rv.as_i64(0)));
+            if (delta_acc && rv.size() >= 3) {
+                delta_acc->xor_in(1, static_cast<std::uint64_t>(rv.as_i64(1)), static_cast<std::uint64_t>(rv.as_i64(2)));
+            }
+        };
+        auto on_rights_row = [&snap, use_manifest, previous, &slot_prev_index](
+            const pg::PgRowView& rv, SnapshotXorDigest* delta_rev_acc, SnapshotXorDigest* delta_pub_acc) {
+            if (rv.size() < 13) return;
+            if (delta_rev_acc && delta_pub_acc && rv.size() >= 17) {
+                delta_rev_acc->xor_in(1, static_cast<std::uint64_t>(rv.as_i64(13)), static_cast<std::uint64_t>(rv.as_i64(14)));
+                delta_pub_acc->xor_in(1, static_cast<std::uint64_t>(rv.as_i64(15)), static_cast<std::uint64_t>(rv.as_i64(16)));
+            }
+            const auto ait = snap->article_index_by_id.find(rv.as_i32(0));
+            if (ait == snap->article_index_by_id.end()) return;
+            const std::size_t slot = ait->second;
+            if (use_manifest && slot < slot_prev_index.size()) {
+                const std::uint32_t pslot = slot_prev_index[slot];
+                if (pslot != std::numeric_limits<std::uint32_t>::max() && previous->articles[pslot].rights) {
+                    const auto& pr = *previous->articles[pslot].rights;
+                    if (pr.snapshot_id == rv.as_i64(1) &&
+                        pr.enabled == rv.as_bool(2) &&
+                        pr.copyright_year == rv.as_i32(5) &&
+                        pr.max_excerpt_chars == rv.as_i32(9) &&
+                        pr.allow_code_copy == rv.as_bool(10) &&
+                        pr.show_public_badge == rv.as_bool(11) &&
+                        pr.proof_binding_enabled == rv.as_bool(12) &&
+                        pr.license_type == rv.as_str_view(3) &&
+                        pr.copyright_holder == rv.as_str_view(4) &&
+                        pr.rights_statement == rv.as_str_view(6) &&
+                        pr.attribution_template == rv.as_str_view(7) &&
+                        pr.copy_policy == rv.as_str_view(8)) [[likely]] {
+                        snap->articles[slot].rights = previous->articles[pslot].rights;
+                        return;
                     }
                 }
-                contracts::ArticleRightsSummary rs;
-                rs.snapshot_id = rv.as_i64(1);
-                rs.enabled = rv.as_bool(2);
-                rs.license_type = rv.as_str(3);
-                rs.copyright_holder = rv.as_str(4);
-                rs.copyright_year = rv.as_i32(5);
-                rs.rights_statement = rv.as_str(6);
-                rs.attribution_template = rv.as_str(7);
-                rs.copy_policy = rv.as_str(8);
-                rs.max_excerpt_chars = rv.as_i32(9);
-                rs.allow_code_copy = rv.as_bool(10);
-                rs.show_public_badge = rv.as_bool(11);
-                rs.proof_binding_enabled = rv.as_bool(12);
-                snap->articles[slot].rights = std::move(rs);
-            },
-            false,
-        });
-        if (has_pub_media) {
-            pipe.push_back({
-                "SELECT apm.article_id, apm.publication_id, apm.content_hash, apm.format, apm.length, "
-                "apm.ordinal, apm.width, apm.height "
-                "FROM public.article_publication_media apm "
-                "JOIN public.article_publication ap ON ap.article_id = apm.article_id AND ap.publication_id = apm.publication_id "
-                "JOIN public.article a ON a.id = ap.article_id WHERE NOT a.deleted",
-                {},
-                [&snap, &media = input.media_by_article](const pg::PgRowView& rv) {
-                    if (rv.size() < 8) return;
-                    PublishedMediaKey key{};
-                    if (rv.is_binary(2)) {
-                        auto dig = rv.as_bytes_view(2);
-                        if (dig.size() != 48) return;
-                        std::memcpy(key.digest.data(), dig.data(), 48);
-                    } else {
-                        auto dig = rv.as_bytes(2);
-                        if (dig.size() != 48) return;
-                        std::memcpy(key.digest.data(), dig.data(), 48);
-                    }
-                    key.article_id = rv.as_i32(0);
-                    key.publication_id = rv.as_i64(1);
-                    const auto format = rv.as_i16(3);
-                    const auto length = rv.as_i32(4);
-                    snap->published_media.emplace(key, PublishedMediaMeta{format, static_cast<std::size_t>(length)});
-                    snap->articles_with_published_media.insert(key.article_id);
-                    media[key.article_id].push_back({key.digest, rv.as_i32(5), format, length, rv.as_i32(6), rv.as_i32(7)});
-                },
-                false,
-            });
-        }
-        if (flags.article_publication_backdrop) {
-            pipe.push_back({
-                "SELECT apb.article_id, apb.baked_pack "
-                "FROM public.article_publication_backdrop apb "
-                "JOIN public.article_publication ap ON ap.article_id = apb.article_id AND ap.publication_id = apb.publication_id "
-                "JOIN public.article a ON a.id = ap.article_id WHERE NOT a.deleted",
-                {},
-                [&snap](const pg::PgRowView& rv) {
-                    if (rv.size() < 2 || rv.is_null(1)) return;
-                    const auto ait = snap->article_index_by_id.find(rv.as_i32(0));
-                    if (ait == snap->article_index_by_id.end()) return;
-                    std::vector<std::uint8_t> pack;
-                    if (rv.is_binary(1)) {
-                        auto bv = rv.as_bytes_view(1);
-                        pack.assign(bv.begin(), bv.end());
-                    } else {
-                        pack = rv.as_bytes(1);
-                    }
-                    if (!pack.empty()) snap->articles[ait->second].backdrop_pack = std::move(pack);
-                },
-                false,
-            });
+            }
+            auto rs = std::make_shared<contracts::ArticleRightsSummary>();
+            rs->snapshot_id = rv.as_i64(1);
+            rs->enabled = rv.as_bool(2);
+            rs->license_type = rv.as_str(3);
+            rs->copyright_holder = rv.as_str(4);
+            rs->copyright_year = rv.as_i32(5);
+            rs->rights_statement = rv.as_str(6);
+            rs->attribution_template = rv.as_str(7);
+            rs->copy_policy = rv.as_str(8);
+            rs->max_excerpt_chars = rv.as_i32(9);
+            rs->allow_code_copy = rv.as_bool(10);
+            rs->show_public_badge = rv.as_bool(11);
+            rs->proof_binding_enabled = rv.as_bool(12);
+            snap->articles[slot].rights = std::move(rs);
+        };
+        auto on_media_row = [&snap, &media = input.media_by_article](
+            const pg::PgRowView& rv, SnapshotXorDigest* delta_acc) {
+            if (rv.size() < 8) return;
+            if (delta_acc && rv.size() >= 10) {
+                delta_acc->xor_in(1, static_cast<std::uint64_t>(rv.as_i64(8)), static_cast<std::uint64_t>(rv.as_i64(9)));
+            }
+            PublishedMediaKey key{};
+            if (rv.is_binary(2)) {
+                auto dig = rv.as_bytes_view(2);
+                if (dig.size() != 48) return;
+                std::memcpy(key.digest.data(), dig.data(), 48);
+            } else {
+                auto dig = rv.as_bytes(2);
+                if (dig.size() != 48) return;
+                std::memcpy(key.digest.data(), dig.data(), 48);
+            }
+            key.article_id = rv.as_i32(0);
+            key.publication_id = rv.as_i64(1);
+            const auto format = rv.as_i16(3);
+            const auto length = rv.as_i32(4);
+            snap->published_media.emplace(key, PublishedMediaMeta{format, static_cast<std::size_t>(length)});
+            snap->articles_with_published_media.insert(key.article_id);
+            media[key.article_id].push_back({key.digest, rv.as_i32(5), format, length, rv.as_i32(6), rv.as_i32(7)});
+        };
+        auto on_backdrop_row = [&snap](const pg::PgRowView& rv, SnapshotXorDigest* delta_acc) {
+            if (rv.size() < 2) return;
+            if (delta_acc && rv.size() >= 4) {
+                delta_acc->xor_in(1, static_cast<std::uint64_t>(rv.as_i64(2)), static_cast<std::uint64_t>(rv.as_i64(3)));
+            }
+            if (rv.is_null(1)) return;
+            const auto ait = snap->article_index_by_id.find(rv.as_i32(0));
+            if (ait == snap->article_index_by_id.end()) return;
+            std::vector<std::uint8_t> pack;
+            if (rv.is_binary(1)) {
+                auto bv = rv.as_bytes_view(1);
+                pack.assign(bv.begin(), bv.end());
+            } else {
+                pack = rv.as_bytes(1);
+            }
+            if (!pack.empty()) snap->articles[ait->second].backdrop_pack = std::move(pack);
+        };
+
+        if (!use_mvcc_delta) {
+            pipe.push_back({kTagEdgesFullSql, {}, [&](const pg::PgRowView& rv) { on_tag_edge_row(rv, nullptr); }, false});
+            pipe.push_back({kRightsFullSql, {}, [&](const pg::PgRowView& rv) { on_rights_row(rv, nullptr, nullptr); }, false});
+            if (has_pub_media) {
+                pipe.push_back({kMediaFullSql, {}, [&](const pg::PgRowView& rv) { on_media_row(rv, nullptr); }, false});
+            }
+            if (flags.article_publication_backdrop) {
+                pipe.push_back({kBackdropFullSql, {}, [&](const pg::PgRowView& rv) { on_backdrop_row(rv, nullptr); }, false});
+            }
         }
         pipe.push_back({
             "SELECT id, name, COALESCE(description, '') FROM public.category ORDER BY id ASC",
@@ -2596,6 +2819,161 @@ Publications::SnapshotBuildInput Publications::load_snapshot_inputs(pg::PgConnec
             throw;
         }
         pg::PgTransaction tx(db, pg::PgTransaction::AlreadyBegun{});
+
+        // Verify 128-bit raw-table MVCC (ctid, xmin) fingerprints inside the same REPEATABLE READ snapshot.
+        // Zero-change warm rebuilds skip all auxiliary queries completely; publishes fetch only ap.publication_id > $1
+        // and verify XOR identity; any direct-SQL in-place mutation or non-monotonic restore falls back per-table.
+        if (use_mvcc_delta) {
+            const auto& cur_fp = snap->mvcc_fp;
+            const auto& prev_fp = previous->mvcc_fp;
+            const bool empty_cat = (cur_fp.rev_category.count == 0);
+            const bool empty_cover = !has_pub_cover || (cur_fp.pub_cover.count == 0);
+            const bool empty_tag = (cur_fp.rev_tag.count == 0);
+            const bool empty_rights = (cur_fp.pub_rights.count == 0 || cur_fp.rev_rights.count == 0);
+            const bool empty_media = !has_pub_media || (cur_fp.pub_media.count == 0);
+            const bool empty_backdrop = !flags.article_publication_backdrop || (cur_fp.pub_backdrop.count == 0);
+
+            const bool can_try_delta = !has_non_monotonic_missing && snap->max_publication_id > previous->max_publication_id;
+            SnapshotXorDigest delta_cat{};
+            SnapshotXorDigest delta_cover{};
+            SnapshotXorDigest delta_tag{};
+            SnapshotXorDigest delta_rev_rights{};
+            SnapshotXorDigest delta_pub_rights{};
+            SnapshotXorDigest delta_media{};
+            SnapshotXorDigest delta_backdrop{};
+
+            if (can_try_delta) {
+                std::vector<pg::PgPipelineItem> delta_pipe;
+                delta_pipe.reserve(6);
+                if (!empty_cat) {
+                    delta_pipe.push_back({kCatDeltaSql, prefetch_params, [&](const pg::PgRowView& rv) { on_cat_row(rv, &delta_cat); }, false});
+                }
+                if (!empty_cover) {
+                    delta_pipe.push_back({kCoverDeltaSql, prefetch_params, [&](const pg::PgRowView& rv) { on_cover_row(rv, &delta_cover); }, false});
+                }
+                if (!empty_tag) {
+                    delta_pipe.push_back({kTagEdgesDeltaSql, prefetch_params, [&](const pg::PgRowView& rv) { on_tag_edge_row(rv, &delta_tag); }, false});
+                }
+                if (!empty_rights) {
+                    delta_pipe.push_back({kRightsDeltaSql, prefetch_params, [&](const pg::PgRowView& rv) { on_rights_row(rv, &delta_rev_rights, &delta_pub_rights); }, false});
+                }
+                if (!empty_media) {
+                    delta_pipe.push_back({kMediaDeltaSql, prefetch_params, [&](const pg::PgRowView& rv) { on_media_row(rv, &delta_media); }, false});
+                }
+                if (!empty_backdrop) {
+                    delta_pipe.push_back({kBackdropDeltaSql, prefetch_params, [&](const pg::PgRowView& rv) { on_backdrop_row(rv, &delta_backdrop); }, false});
+                }
+                if (!delta_pipe.empty()) {
+                    db.execute_pipeline_discard(delta_pipe);
+                }
+            }
+
+            auto fp_verified = [&](const SnapshotXorDigest& cur, const SnapshotXorDigest& prev,
+                                   const SnapshotXorDigest& delta) noexcept -> bool {
+                if (has_non_monotonic_missing || !cur.valid || !prev.valid) return false;
+                if (cur.matches(prev)) return true;
+                if (!can_try_delta) return false;
+                SnapshotXorDigest expected = prev;
+                expected.xor_in(delta.count, delta.h0, delta.h1);
+                return cur.matches(expected);
+            };
+
+            const bool cat_reused = !empty_cat && fp_verified(cur_fp.rev_category, prev_fp.rev_category, delta_cat);
+            const bool cover_reused = !empty_cover && fp_verified(cur_fp.pub_cover, prev_fp.pub_cover, delta_cover);
+            const bool tags_reused = !empty_tag && fp_verified(cur_fp.rev_tag, prev_fp.rev_tag, delta_tag);
+            const bool rights_reused = !empty_rights &&
+                fp_verified(cur_fp.rev_rights, prev_fp.rev_rights, delta_rev_rights) &&
+                fp_verified(cur_fp.pub_rights, prev_fp.pub_rights, delta_pub_rights);
+            const bool media_reused = !empty_media && fp_verified(cur_fp.pub_media, prev_fp.pub_media, delta_media);
+            const bool backdrop_reused = !empty_backdrop && fp_verified(cur_fp.pub_backdrop, prev_fp.pub_backdrop, delta_backdrop);
+
+            std::vector<pg::PgPipelineItem> fallback_pipe;
+            if (!empty_cat && !cat_reused) {
+                for (std::size_t i = 0; i < snap->articles.size(); ++i) {
+                    snap->articles[i].category_id = 0;
+                    snap->article_has_category[i] = 0;
+                }
+                fallback_pipe.push_back({kCatFullSql, {}, [&](const pg::PgRowView& rv) { on_cat_row(rv, nullptr); }, false});
+            }
+            if (!empty_cover && !cover_reused) {
+                for (auto& a : snap->articles) a.cover_url.clear();
+                fallback_pipe.push_back({kCoverFullSql, {}, [&](const pg::PgRowView& rv) { on_cover_row(rv, nullptr); }, false});
+            }
+            if (!empty_tag && !tags_reused) {
+                tag_edges.clear();
+                fallback_pipe.push_back({kTagEdgesFullSql, {}, [&](const pg::PgRowView& rv) { on_tag_edge_row(rv, nullptr); }, false});
+            }
+            if (!empty_rights && !rights_reused) {
+                for (auto& a : snap->articles) a.rights.reset();
+                fallback_pipe.push_back({kRightsFullSql, {}, [&](const pg::PgRowView& rv) { on_rights_row(rv, nullptr, nullptr); }, false});
+            }
+            if (!empty_media && !media_reused) {
+                snap->published_media.clear();
+                snap->articles_with_published_media.clear();
+                snap->public_article_media_frames.clear();
+                input.media_by_article.clear();
+                fallback_pipe.push_back({kMediaFullSql, {}, [&](const pg::PgRowView& rv) { on_media_row(rv, nullptr); }, false});
+            }
+            if (!empty_backdrop && !backdrop_reused) {
+                for (auto& a : snap->articles) a.backdrop_pack.clear();
+                fallback_pipe.push_back({kBackdropFullSql, {}, [&](const pg::PgRowView& rv) { on_backdrop_row(rv, nullptr); }, false});
+            }
+            if (!fallback_pipe.empty()) {
+                db.execute_pipeline_discard(fallback_pipe);
+            }
+
+            if (cat_reused) {
+                input.reuse_retained_categories = true;
+                for (const auto& [slot, pslot] : input.reused_revisions) {
+                    snap->articles[slot].category_id = previous->articles[pslot].category_id;
+                    snap->article_has_category[slot] = previous->article_has_category[pslot];
+                }
+            }
+            if (cover_reused) {
+                for (const auto& [slot, pslot] : input.reused_revisions) {
+                    if (!previous->articles[pslot].cover_url.empty()) {
+                        snap->articles[slot].cover_url = previous->articles[pslot].cover_url;
+                    }
+                }
+            }
+            if (tags_reused) {
+                input.reuse_retained_tags = true;
+            }
+            if (rights_reused) {
+                for (const auto& [slot, pslot] : input.reused_revisions) {
+                    snap->articles[slot].rights = previous->articles[pslot].rights;
+                }
+            }
+            if (media_reused && !previous->published_media.empty()) {
+                const bool all_prev_retained = (retained_prev_count == previous->articles.size());
+                for (const auto& [mkey, mmeta] : previous->published_media) {
+                    bool keep = all_prev_retained;
+                    if (!keep) {
+                        if (auto ait = snap->article_index_by_id.find(mkey.article_id);
+                            ait != snap->article_index_by_id.end() &&
+                            slot_prev_index[ait->second] != std::numeric_limits<std::uint32_t>::max()) {
+                            keep = true;
+                        }
+                    }
+                    if (keep) {
+                        snap->published_media.emplace(mkey, mmeta);
+                        snap->articles_with_published_media.insert(mkey.article_id);
+                    }
+                }
+                for (const auto& [aid, frame] : previous->public_article_media_frames) {
+                    if (snap->articles_with_published_media.contains(aid) && !input.media_by_article.contains(aid)) {
+                        snap->public_article_media_frames.emplace(aid, frame);
+                    }
+                }
+            }
+            if (backdrop_reused) {
+                for (const auto& [slot, pslot] : input.reused_revisions) {
+                    if (!previous->articles[pslot].backdrop_pack.empty()) {
+                        snap->articles[slot].backdrop_pack = previous->articles[pslot].backdrop_pack;
+                    }
+                }
+            }
+        }
 
         // Resolve any other changes against the same repeatable-read view.
         // Ordinality maps results back to manifest slots without relying on result order.
@@ -2719,27 +3097,114 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
         snap->articles_by_tag.reserve(raw_tags.size());
         snap->category_index_by_id.reserve(raw_cats.size());
         snap->tag_index_by_id.reserve(raw_tags.size());
+        std::int32_t max_cat_id = -1;
+        for (const auto& c : raw_cats) {
+            if (c.id >= 0 && c.id > max_cat_id) max_cat_id = c.id;
+        }
+        std::int32_t max_tag_id = -1;
+        for (const auto& t : raw_tags) {
+            if (t.id >= 0 && t.id > max_tag_id) max_tag_id = t.id;
+        }
+        constexpr std::int32_t kMaxDenseTaxonomyId = 16'384;
+        std::vector<std::uint32_t> cat_lut;
         FlatIntMap<std::int32_t, std::uint32_t> category_rows;
-        category_rows.reserve(raw_cats.size());
-        for (std::size_t i = 0; i < raw_cats.size(); ++i) {
-            category_rows.emplace(raw_cats[i].id, static_cast<std::uint32_t>(i));
+        if (max_cat_id >= 0 && max_cat_id <= kMaxDenseTaxonomyId) {
+            cat_lut.assign(static_cast<std::size_t>(max_cat_id) + 1, std::numeric_limits<std::uint32_t>::max());
+            for (std::size_t i = 0; i < raw_cats.size(); ++i) {
+                if (raw_cats[i].id >= 0) cat_lut[static_cast<std::size_t>(raw_cats[i].id)] = static_cast<std::uint32_t>(i);
+            }
+        } else {
+            category_rows.reserve(raw_cats.size());
+            for (std::size_t i = 0; i < raw_cats.size(); ++i) {
+                category_rows.emplace(raw_cats[i].id, static_cast<std::uint32_t>(i));
+            }
         }
+        std::vector<std::uint32_t> tag_lut;
         FlatIntMap<std::int32_t, std::uint32_t> tag_rows;
-        tag_rows.reserve(raw_tags.size());
-        for (std::size_t i = 0; i < raw_tags.size(); ++i) {
-            tag_rows.emplace(raw_tags[i].id, static_cast<std::uint32_t>(i));
+        if (max_tag_id >= 0 && max_tag_id <= kMaxDenseTaxonomyId) {
+            tag_lut.assign(static_cast<std::size_t>(max_tag_id) + 1, std::numeric_limits<std::uint32_t>::max());
+            for (std::size_t i = 0; i < raw_tags.size(); ++i) {
+                if (raw_tags[i].id >= 0) tag_lut[static_cast<std::size_t>(raw_tags[i].id)] = static_cast<std::uint32_t>(i);
+            }
+        } else {
+            tag_rows.reserve(raw_tags.size());
+            for (std::size_t i = 0; i < raw_tags.size(); ++i) {
+                tag_rows.emplace(raw_tags[i].id, static_cast<std::uint32_t>(i));
+            }
         }
-        std::vector<std::vector<std::uint32_t>> cat_postings(raw_cats.size());
-        std::vector<std::vector<std::uint32_t>> tag_postings(raw_tags.size());
+        const auto find_cat_idx = [&](std::int32_t id) noexcept -> std::uint32_t {
+            if (!cat_lut.empty()) {
+                return (id >= 0 && static_cast<std::size_t>(id) < cat_lut.size())
+                    ? cat_lut[static_cast<std::size_t>(id)]
+                    : std::numeric_limits<std::uint32_t>::max();
+            }
+            auto it = category_rows.find(id);
+            return it != category_rows.end() ? it->second : std::numeric_limits<std::uint32_t>::max();
+        };
+        const auto find_tag_idx = [&](std::int32_t id) noexcept -> std::uint32_t {
+            if (!tag_lut.empty()) {
+                return (id >= 0 && static_cast<std::size_t>(id) < tag_lut.size())
+                    ? tag_lut[static_cast<std::size_t>(id)]
+                    : std::numeric_limits<std::uint32_t>::max();
+            }
+            auto it = tag_rows.find(id);
+            return it != tag_rows.end() ? it->second : std::numeric_limits<std::uint32_t>::max();
+        };
+
+        bool all_same_slots = prev_snap &&
+            snap->articles.size() == prev_snap->articles.size() &&
+            input.reused_revisions.size() == snap->articles.size();
+        if (all_same_slots) {
+            for (std::size_t i = 0; i < snap->articles.size(); ++i) {
+                if (reused_prev_slot[i] != i) { all_same_slots = false; break; }
+            }
+        }
+        const bool same_tag_catalog = input.reuse_retained_tags && prev_snap &&
+            raw_tags.size() == prev_snap->tags.size() &&
+            std::ranges::equal(raw_tags, prev_snap->tags, [](const auto& a, const auto& b) {
+                return a.id == b.id && a.name == b.name;
+            });
+        const bool same_cat_catalog = input.reuse_retained_categories && prev_snap &&
+            raw_cats.size() == prev_snap->categories.size() &&
+            std::ranges::equal(raw_cats, prev_snap->categories, [](const auto& a, const auto& b) {
+                return a.id == b.id && a.name == b.name;
+            });
+        const bool reuse_tag_postings = all_same_slots && same_tag_catalog;
+        const bool reuse_cat_postings = all_same_slots && same_cat_catalog;
+
+        std::vector<std::vector<std::uint32_t>> cat_postings;
+        std::vector<std::vector<std::uint32_t>> tag_postings;
+        if (!reuse_cat_postings) {
+            cat_postings.resize(raw_cats.size());
+            if (prev_snap && prev_snap->categories.size() == raw_cats.size()) {
+                for (std::size_t i = 0; i < raw_cats.size(); ++i) {
+                    if (prev_snap->categories[i].article_count > 0) {
+                        cat_postings[i].reserve(static_cast<std::size_t>(prev_snap->categories[i].article_count) + 4);
+                    }
+                }
+            }
+        }
+        if (!reuse_tag_postings) {
+            tag_postings.resize(raw_tags.size());
+            if (prev_snap && prev_snap->tag_counts.size() == raw_tags.size()) {
+                for (std::size_t i = 0; i < raw_tags.size(); ++i) {
+                    if (prev_snap->tag_counts[i] > 0) {
+                        tag_postings[i].reserve(static_cast<std::size_t>(prev_snap->tag_counts[i]) + 4);
+                    }
+                }
+            }
+        }
 
         snap->article_literal_text.reserve(snap->articles.size());
         for (std::size_t row_i = 0; row_i < snap->articles.size(); ++row_i) {
             auto& rec = snap->articles[row_i];
             const auto pos_idx = static_cast<std::uint32_t>(row_i);
             snap->article_literal_text.push_back({rec.title(), rec.summary()});
-            if (input.article_has_category[row_i]) {
-                if (const auto row = category_rows.find(rec.category_id); row != category_rows.end()) {
-                    const std::uint32_t cidx = row->second;
+            if (reuse_cat_postings) {
+                rec.category_name = prev_snap->articles[row_i].category_name;
+            } else if (snap->article_has_category[row_i]) {
+                const std::uint32_t cidx = find_cat_idx(rec.category_id);
+                if (cidx != std::numeric_limits<std::uint32_t>::max()) {
                     rec.category_name = raw_cats[cidx].name;
                     if (rec.category_id > 0) cat_postings[cidx].push_back(pos_idx);
                 } else if (rec.category_id > 0) {
@@ -2748,14 +3213,39 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
             } else if (rec.category_id > 0) {
                 snap->articles_by_category[rec.category_id].push_back(pos_idx);
             }
-            if (!tag_offsets.empty() && tag_offsets[row_i] != tag_offsets[row_i + 1]) {
+            if (input.reuse_retained_tags && reused_prev_slot[row_i] != std::numeric_limits<std::uint32_t>::max()) {
+                const auto& prev_tags = prev_snap->articles[reused_prev_slot[row_i]].tags;
+                if (!prev_tags.empty()) {
+                    if (same_tag_catalog) [[likely]] {
+                        rec.tags = prev_tags;
+                        if (!reuse_tag_postings) {
+                            for (const auto& pt : prev_tags) {
+                                const std::uint32_t tidx = find_tag_idx(pt.id);
+                                if (tidx != std::numeric_limits<std::uint32_t>::max()) {
+                                    tag_postings[tidx].push_back(pos_idx);
+                                }
+                            }
+                        }
+                    } else {
+                        rec.tags.reserve(prev_tags.size());
+                        for (const auto& pt : prev_tags) {
+                            const std::uint32_t tidx = find_tag_idx(pt.id);
+                            if (tidx != std::numeric_limits<std::uint32_t>::max()) {
+                                const auto& t = raw_tags[tidx];
+                                rec.tags.push_back({t.id, t.name});
+                                tag_postings[tidx].push_back(pos_idx);
+                            }
+                        }
+                    }
+                }
+            } else if (!tag_offsets.empty() && tag_offsets[row_i] != tag_offsets[row_i + 1]) {
                 const auto start = tag_offsets[row_i];
                 const auto ids = std::span(grouped_tags.get() + start, tag_offsets[row_i + 1] - start);
                 std::ranges::sort(ids);
                 rec.tags.reserve(ids.size());
                 for (const auto id : ids) {
-                    if (auto row = tag_rows.find(id); row != tag_rows.end()) {
-                        const std::uint32_t tidx = row->second;
+                    const std::uint32_t tidx = find_tag_idx(id);
+                    if (tidx != std::numeric_limits<std::uint32_t>::max()) {
                         const auto& t = raw_tags[tidx];
                         rec.tags.push_back({t.id, t.name});
                         tag_postings[tidx].push_back(pos_idx);
@@ -2777,37 +3267,60 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
         input.media_by_article.clear();
 
         snap->categories.reserve(raw_cats.size());
-        for (std::size_t i = 0; i < raw_cats.size(); ++i) {
-            auto& cr = raw_cats[i];
-            std::int32_t cnt = 0;
-            if (!cat_postings[i].empty()) {
-                cnt = static_cast<std::int32_t>(cat_postings[i].size());
-                auto [it, inserted] = snap->articles_by_category.emplace(cr.id, std::move(cat_postings[i]));
-                if (!inserted) {
-                    it->second.insert(it->second.end(), cat_postings[i].begin(), cat_postings[i].end());
+        if (reuse_cat_postings) {
+            snap->articles_by_category = prev_snap->articles_by_category;
+            for (std::size_t i = 0; i < raw_cats.size(); ++i) {
+                auto& cr = raw_cats[i];
+                snap->category_index_by_id[cr.id] = snap->categories.size();
+                snap->categories.push_back(contracts::CategoryItem{
+                    cr.id, std::move(cr.name), std::move(cr.desc), prev_snap->categories[i].article_count
+                });
+            }
+        } else {
+            for (std::size_t i = 0; i < raw_cats.size(); ++i) {
+                auto& cr = raw_cats[i];
+                std::int32_t cnt = 0;
+                if (!cat_postings[i].empty()) {
+                    cnt = static_cast<std::int32_t>(cat_postings[i].size());
+                    auto [it, inserted] = snap->articles_by_category.emplace(cr.id, std::move(cat_postings[i]));
+                    if (!inserted) {
+                        it->second.insert(it->second.end(), cat_postings[i].begin(), cat_postings[i].end());
+                        cnt = static_cast<std::int32_t>(it->second.size());
+                    }
+                } else if (auto it = snap->articles_by_category.find(cr.id); it != snap->articles_by_category.end()) {
                     cnt = static_cast<std::int32_t>(it->second.size());
                 }
-            } else if (auto it = snap->articles_by_category.find(cr.id); it != snap->articles_by_category.end()) {
-                cnt = static_cast<std::int32_t>(it->second.size());
+                snap->category_index_by_id[cr.id] = snap->categories.size();
+                snap->categories.push_back(contracts::CategoryItem{
+                    cr.id, std::move(cr.name), std::move(cr.desc), cnt
+                });
             }
-            snap->category_index_by_id[cr.id] = snap->categories.size();
-            snap->categories.push_back(contracts::CategoryItem{
-                cr.id, std::move(cr.name), std::move(cr.desc), cnt
-            });
         }
         snap->tags.reserve(raw_tags.size());
         snap->tag_counts.reserve(raw_tags.size());
-        for (std::size_t i = 0; i < raw_tags.size(); ++i) {
-            auto& tr = raw_tags[i];
-            const std::int32_t cnt = static_cast<std::int32_t>(tag_postings[i].size());
-            if (!tag_postings[i].empty()) {
-                snap->articles_by_tag.emplace(tr.id, std::move(tag_postings[i]));
+        if (reuse_tag_postings) {
+            snap->articles_by_tag = prev_snap->articles_by_tag;
+            snap->tag_counts = prev_snap->tag_counts;
+            for (std::size_t i = 0; i < raw_tags.size(); ++i) {
+                auto& tr = raw_tags[i];
+                std::size_t idx = snap->tags.size();
+                snap->tag_index_by_id[tr.id] = idx;
+                snap->tag_index_by_name[tr.name] = idx;
+                snap->tags.push_back(contracts::TagItem{tr.id, std::move(tr.name), std::move(tr.desc)});
             }
-            std::size_t idx = snap->tags.size();
-            snap->tag_index_by_id[tr.id] = idx;
-            snap->tag_index_by_name[tr.name] = idx;
-            snap->tags.push_back(contracts::TagItem{tr.id, std::move(tr.name), std::move(tr.desc)});
-            snap->tag_counts.push_back(cnt);
+        } else {
+            for (std::size_t i = 0; i < raw_tags.size(); ++i) {
+                auto& tr = raw_tags[i];
+                const std::int32_t cnt = static_cast<std::int32_t>(tag_postings[i].size());
+                if (!tag_postings[i].empty()) {
+                    snap->articles_by_tag.emplace(tr.id, std::move(tag_postings[i]));
+                }
+                std::size_t idx = snap->tags.size();
+                snap->tag_index_by_id[tr.id] = idx;
+                snap->tag_index_by_name[tr.name] = idx;
+                snap->tags.push_back(contracts::TagItem{tr.id, std::move(tr.name), std::move(tr.desc)});
+                snap->tag_counts.push_back(cnt);
+            }
         }
     }
 
@@ -2899,8 +3412,8 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
 
     // Fast inline reuse pre-pass avoids waking worker threads when warm rebuilds reuse prewarmed artifacts verbatim.
     std::vector<std::shared_ptr<const PublishedArticleArtifact>> ready(prewarm_n);
+    std::vector<std::size_t> prewarm_misses;
     if (can_reuse_same_base && prewarm_n > 0) {
-        std::vector<std::size_t> misses;
         for (std::size_t i = 0; i < prewarm_n; ++i) {
             const auto& a = source.articles[i];
             const auto* sfc = source.article_sfc.get();
@@ -2920,43 +3433,8 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
                     continue;
                 }
             }
-            misses.push_back(i);
+            prewarm_misses.push_back(i);
         }
-        if (!misses.empty()) {
-            sys::run_bounded_cpu_batch(misses.size(), caps_.snapshot_prewarm_workers,
-                [&](std::size_t idx) { ready[misses[idx]] = prepare_article(misses[idx]); });
-        }
-    } else {
-        sys::run_bounded_cpu_batch(prewarm_n, caps_.snapshot_prewarm_workers,
-            [&](std::size_t i) { ready[i] = prepare_article(i); });
-    }
-    snap->prewarmed_articles.reserve(prewarm_n + (extra_sfc.has_value() ? 1 : 0));
-    for (std::size_t i = 0; i < prewarm_n; ++i) {
-        snap->prewarmed_articles.emplace(source.articles[i].id, std::move(ready[i]));
-    }
-    if (extra_sfc) {
-        snap->prewarmed_articles.emplace(source.articles[*extra_sfc].id, prepare_article(*extra_sfc));
-    }
-    if (prev_snap && prev_snap->cold_article_cache && snap->prewarmed_articles.size() < source.articles.size()) {
-        snap->cold_article_cache->reuse_artifacts_from(*prev_snap->cold_article_cache,
-            [&](std::int32_t id, ArticleArtifactFormat format, const PublishedArticleArtifact& artifact) {
-                if (format == ArticleArtifactFormat::Html && !can_reuse_same_base) return false;
-                const auto slot = snap->article_index_by_id.find(id);
-                if (slot == snap->article_index_by_id.end() || snap->prewarmed_articles.contains(id)) return false;
-                const auto previous_slot = reused_prev_slot[slot->second];
-                if (previous_slot == std::numeric_limits<std::uint32_t>::max()) return false;
-                // The manifest already proved the article ID, revision, publication ID, and shared text.
-                const auto& article = snap->articles[slot->second];
-                const auto& previous = prev_snap->articles[previous_slot];
-                const bool has_cover = snap->articles_with_published_media.contains(id) || !article.cover_url.empty();
-                if (artifact.has_cover != has_cover) return false;
-                // The binary detail includes live article metadata independently of the page shell.
-                if (format == ArticleArtifactFormat::Aeds) {
-                    return article_artifact_meta_equal(article, previous);
-                }
-                return article.published_at_ms == previous.published_at_ms &&
-                       article.body_html == previous.body_html && article.cover_url == previous.cover_url;
-            });
     }
 
     // Popular listings and the initial hot projection use the same descending (views, id) order.
@@ -3034,139 +3512,6 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
             snap->popular_article_order.resize(n);
             for (std::size_t i = 0; i < n; ++i) snap->popular_article_order[i] = sort_keys[i].second;
         }
-    }
-
-    // Pre-encode hottest 3 listing pages (Home10, Home20, Archive10 — V2 PublicListProjection parity!)
-    // Reuse verbatim when total count, cursor generation (if paginated), and every list-encoded article field match prev_snap.
-    auto list_prefix_same = [&](std::size_t take) -> bool {
-        if (!prev_snap || prev_snap->articles.size() != snap->articles.size()) return false;
-        if (take < snap->articles.size() && prev_snap->generation != snap->generation) return false;
-        for (std::size_t i = 0; i < take; ++i) {
-            const auto& a = snap->articles[i];
-            const auto& p = prev_snap->articles[i];
-            if (a.id != p.id || a.views != p.views || a.created_at_ms != p.created_at_ms ||
-                a.category_id != p.category_id || a.scheduled_at_ms != p.scheduled_at_ms ||
-                a.published_at_ms != p.published_at_ms || a.revision != p.revision ||
-                a.revision_no != p.revision_no || a.published_generation != p.published_generation ||
-                a.publication_no != p.publication_no) {
-                return false;
-            }
-            if (a.category_id > 0 && a.category_name != p.category_name) return false;
-            if (a.tags.size() != p.tags.size()) return false;
-            for (std::size_t t = 0; t < a.tags.size(); ++t) {
-                if (a.tags[t].id != p.tags[t].id || a.tags[t].name != p.tags[t].name) return false;
-            }
-            if (reused_prev_slot[i] != i && (a.title() != p.title() || a.summary() != p.summary())) {
-                return false;
-            }
-        }
-        return true;
-    };
-    const bool same_top_10 = list_prefix_same(std::min<std::size_t>(10, snap->articles.size()));
-    const bool same_top_20 = same_top_10 && list_prefix_same(std::min<std::size_t>(20, snap->articles.size()));
-    auto preencode_list_page = [&](std::string_view scope_tag, std::size_t sz) -> PrecompressedBlob {
-        std::size_t take = std::min(sz, snap->articles.size());
-        std::vector<const contracts::PublishedArticleRecord*> ptrs;
-        ptrs.reserve(take);
-        for (std::size_t i = 0; i < take; ++i) ptrs.push_back(&snap->articles[i]);
-        std::string next_cur;
-        if (take < snap->articles.size()) {
-            std::string full_scope = std::format("{}|latest||0|0", scope_tag);
-            next_cur = make_preencoded_list_cursor(cursor_key_, snap->generation, full_scope, static_cast<std::int32_t>(take));
-        }
-        return make_precompressed(contracts::encode_article_list_frame_ptrs(
-            snap->generation, static_cast<std::int32_t>(snap->articles.size()), ptrs, next_cur));
-    };
-    if (same_top_10 && !prev_snap->preencoded_home_10.raw.empty()) [[likely]] {
-        snap->preencoded_home_10 = prev_snap->preencoded_home_10;
-    } else {
-        snap->preencoded_home_10 = preencode_list_page("home", 10);
-    }
-    if (same_top_20 && !prev_snap->preencoded_home_20.raw.empty()) [[likely]] {
-        snap->preencoded_home_20 = prev_snap->preencoded_home_20;
-    } else {
-        snap->preencoded_home_20 = preencode_list_page("home", 20);
-    }
-    if (same_top_10 && !prev_snap->preencoded_archive_10.raw.empty()) [[likely]] {
-        snap->preencoded_archive_10 = prev_snap->preencoded_archive_10;
-    } else {
-        snap->preencoded_archive_10 = preencode_list_page("archive", 10);
-    }
-
-    const bool same_categories_frame = prev_snap && !prev_snap->preencoded_categories_aeds.empty() &&
-        prev_snap->categories.size() == snap->categories.size() &&
-        std::ranges::equal(snap->categories, prev_snap->categories, [](const auto& a, const auto& b) {
-            return a.id == b.id && a.article_count == b.article_count && a.name == b.name;
-        });
-    if (same_categories_frame) [[likely]] {
-        snap->preencoded_categories_aeds = prev_snap->preencoded_categories_aeds;
-        snap->preencoded_categories_gzip = prev_snap->preencoded_categories_gzip;
-    } else {
-        snap->preencoded_categories_aeds = contracts::encode_category_list_frame(snap->generation, snap->categories);
-        snap->preencoded_categories_gzip = maybe_precompress_gzip(snap->preencoded_categories_aeds);
-    }
-    const bool same_tags_frame = prev_snap && !prev_snap->preencoded_tags_aeds.empty() &&
-        prev_snap->tags.size() == snap->tags.size() &&
-        prev_snap->tag_counts == snap->tag_counts &&
-        std::ranges::equal(snap->tags, prev_snap->tags, [](const auto& a, const auto& b) {
-            return a.id == b.id && a.name == b.name;
-        });
-    if (same_tags_frame) [[likely]] {
-        snap->preencoded_tags_aeds = prev_snap->preencoded_tags_aeds;
-        snap->preencoded_tags_gzip = prev_snap->preencoded_tags_gzip;
-    } else {
-        snap->preencoded_tags_aeds = contracts::encode_tag_list_frame(snap->generation, snap->tags, snap->tag_counts);
-        snap->preencoded_tags_gzip = maybe_precompress_gzip(snap->preencoded_tags_aeds);
-    }
-    const bool same_seo = prev_snap && seo_settings_equal(prev_snap->seo, snap->seo);
-    const bool same_compliance = prev_snap && compliance_settings_equal(prev_snap->compliance, snap->compliance);
-    if (same_seo && !prev_snap->preencoded_seo_aeds.empty()) {
-        snap->preencoded_seo_aeds = prev_snap->preencoded_seo_aeds;
-    } else {
-        snap->preencoded_seo_aeds = contracts::encode_seo_config_frame(snap->seo);
-    }
-    if (same_compliance && !prev_snap->preencoded_compliance_aeds.empty()) {
-        snap->preencoded_compliance_aeds = prev_snap->preencoded_compliance_aeds;
-    } else {
-        snap->preencoded_compliance_aeds = contracts::encode_compliance_config_frame(snap->compliance);
-    }
-
-    // Pre-encode ALL Hot Articles slices (1..PublicArticleHotMaxSize) + SHA-384 ETags + Gzip
-    // (reuses matching prefix from prev_hot bound to prev_snap; parallelizes any fresh/changed slices!)
-    std::shared_ptr<HotArticlesProjection> hot_proj;
-    {
-        const std::size_t hot_n = std::min<std::size_t>(wire::limits::PublicArticleHotMaxSize, snap->popular_article_order.size());
-        std::vector<const contracts::PublishedArticleRecord*> hot_ptrs;
-        hot_ptrs.reserve(hot_n);
-        for (std::size_t i = 0; i < hot_n; ++i) hot_ptrs.push_back(&snap->articles[snap->popular_article_order[i]]);
-        auto prev_hot = prev_snap ? current_hot() : std::shared_ptr<const HotArticlesProjection>{};
-        const bool hot_bound_to_prev = prev_hot && prev_snap &&
-            prev_hot->bound_snapshot.lock().get() == prev_snap.get() &&
-            prev_hot->frames_by_size.size() == wire::limits::PublicArticleHotMaxSize + 1 &&
-            prev_hot->etags_by_size.size() == wire::limits::PublicArticleHotMaxSize + 1;
-        std::size_t same_hot_prefix = 0;
-        if (hot_bound_to_prev) {
-            const std::size_t cmp_n = std::min(hot_n, prev_hot->ranked_views.size());
-            while (same_hot_prefix < cmp_n) {
-                const auto* cur = hot_ptrs[same_hot_prefix];
-                if (prev_hot->ranked_views[same_hot_prefix].first != cur->id ||
-                    prev_hot->ranked_views[same_hot_prefix].second != cur->views) {
-                    break;
-                }
-                const std::size_t cur_slot = snap->popular_article_order[same_hot_prefix];
-                if (reused_prev_slot[cur_slot] == std::numeric_limits<std::uint32_t>::max()) {
-                    const auto pit = prev_snap->article_index_by_id.find(cur->id);
-                    if (pit == prev_snap->article_index_by_id.end() ||
-                        prev_snap->articles[pit->second].title() != cur->title()) {
-                        break;
-                    }
-                }
-                ++same_hot_prefix;
-            }
-        }
-        hot_proj = build_hot_projection_from_ptrs(
-            snap, hot_ptrs, hot_bound_to_prev ? prev_hot.get() : nullptr, same_hot_prefix,
-            caps_.snapshot_prewarm_workers);
     }
 
     static constexpr std::array<std::string_view, 4> kKnownSlugs = {"about", "privacy", "guidelines", "copyright"};
@@ -3263,383 +3608,585 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
         snap->site_pages = std::move(pages);
     }
 
-    const std::size_t feed_limit = std::min<std::size_t>(50, snap->articles.size());
-    const std::int64_t latest_ms = snap->articles.empty() ? unix_ms_now() : snap->articles[0].published_at_ms;
-    const std::string esc_base = xml_escape(base);
+    const bool same_seo = prev_snap && seo_settings_equal(prev_snap->seo, snap->seo);
+    const bool same_compliance = prev_snap && compliance_settings_equal(prev_snap->compliance, snap->compliance);
+    auto prev_hot = prev_snap ? current_hot() : std::shared_ptr<const HotArticlesProjection>{};
+    std::shared_ptr<HotArticlesProjection> hot_proj;
 
-    bool feeds_same = prev_snap &&
-        !prev_snap->preencoded_rss.raw.empty() &&
-        prev_snap->base_url == base &&
-        prev_snap->seo.title == snap->seo.title &&
-        prev_snap->seo.description == snap->seo.description &&
-        !snap->articles.empty() &&
-        std::min<std::size_t>(50, prev_snap->articles.size()) == feed_limit;
-    if (feeds_same) {
-        for (std::size_t i = 0; i < feed_limit; ++i) {
-            const auto& a = snap->articles[i];
-            const auto& p = prev_snap->articles[i];
-            if (a.id != p.id || a.published_at_ms != p.published_at_ms || a.updated_at_ms != p.updated_at_ms) {
-                feeds_same = false;
-                break;
+    // 4 strictly disjoint projection builders (immutable shared inputs, disjoint snapshot outputs).
+    auto run_stage_prewarm = [&](std::size_t prewarm_workers) {
+        if (can_reuse_same_base && prewarm_n > 0) {
+            if (!prewarm_misses.empty()) {
+                sys::run_bounded_cpu_batch(prewarm_misses.size(), prewarm_workers,
+                    [&](std::size_t idx) { ready[prewarm_misses[idx]] = prepare_article(prewarm_misses[idx]); });
             }
-            if (reused_prev_slot[i] != i && (a.title() != p.title() || a.summary() != p.summary())) {
-                feeds_same = false;
-                break;
+        } else if (prewarm_n > 0) {
+            sys::run_bounded_cpu_batch(prewarm_n, prewarm_workers,
+                [&](std::size_t i) { ready[i] = prepare_article(i); });
+        }
+        snap->prewarmed_articles.reserve(prewarm_n + (extra_sfc.has_value() ? 1 : 0));
+        for (std::size_t i = 0; i < prewarm_n; ++i) {
+            snap->prewarmed_articles.emplace(source.articles[i].id, std::move(ready[i]));
+        }
+        if (extra_sfc) {
+            snap->prewarmed_articles.emplace(source.articles[*extra_sfc].id, prepare_article(*extra_sfc));
+        }
+        if (prev_snap && prev_snap->cold_article_cache && snap->prewarmed_articles.size() < source.articles.size()) {
+            snap->cold_article_cache->reuse_artifacts_from(*prev_snap->cold_article_cache,
+                [&](std::int32_t id, ArticleArtifactFormat format, const PublishedArticleArtifact& artifact) {
+                    if (format == ArticleArtifactFormat::Html && !can_reuse_same_base) return false;
+                    const auto slot = snap->article_index_by_id.find(id);
+                    if (slot == snap->article_index_by_id.end() || snap->prewarmed_articles.contains(id)) return false;
+                    const auto previous_slot = reused_prev_slot[slot->second];
+                    if (previous_slot == std::numeric_limits<std::uint32_t>::max()) return false;
+                    // The manifest already proved the article ID, revision, publication ID, and shared text.
+                    const auto& article = snap->articles[slot->second];
+                    const auto& previous = prev_snap->articles[previous_slot];
+                    const bool has_cover = snap->articles_with_published_media.contains(id) || !article.cover_url.empty();
+                    if (artifact.has_cover != has_cover) return false;
+                    // The binary detail includes live article metadata independently of the page shell.
+                    if (format == ArticleArtifactFormat::Aeds) {
+                        return article_artifact_meta_equal(article, previous);
+                    }
+                    return article.published_at_ms == previous.published_at_ms &&
+                           article.body_html == previous.body_html && article.cover_url == previous.cover_url;
+                });
+        }
+    };
+
+    auto run_stage_lists_and_hot = [&]() {
+        // Pre-encode hottest 3 listing pages (Home10, Home20, Archive10 — V2 PublicListProjection parity!)
+        // Reuse verbatim when total count, cursor generation (if paginated), and every list-encoded article field match prev_snap.
+        auto list_prefix_same = [&](std::size_t take) -> bool {
+            if (!prev_snap || prev_snap->articles.size() != snap->articles.size()) return false;
+            if (take < snap->articles.size() && prev_snap->generation != snap->generation) return false;
+            for (std::size_t i = 0; i < take; ++i) {
+                const auto& a = snap->articles[i];
+                const auto& p = prev_snap->articles[i];
+                if (a.id != p.id || a.views != p.views || a.created_at_ms != p.created_at_ms ||
+                    a.category_id != p.category_id || a.scheduled_at_ms != p.scheduled_at_ms ||
+                    a.published_at_ms != p.published_at_ms || a.revision != p.revision ||
+                    a.revision_no != p.revision_no || a.published_generation != p.published_generation ||
+                    a.publication_no != p.publication_no) {
+                    return false;
+                }
+                if (a.category_id > 0 && a.category_name != p.category_name) return false;
+                if (a.tags.size() != p.tags.size()) return false;
+                for (std::size_t t = 0; t < a.tags.size(); ++t) {
+                    if (a.tags[t].id != p.tags[t].id || a.tags[t].name != p.tags[t].name) return false;
+                }
+                if (reused_prev_slot[i] != i && (a.title() != p.title() || a.summary() != p.summary())) {
+                    return false;
+                }
+            }
+            return true;
+        };
+        const bool same_top_10 = list_prefix_same(std::min<std::size_t>(10, snap->articles.size()));
+        const bool same_top_20 = same_top_10 && list_prefix_same(std::min<std::size_t>(20, snap->articles.size()));
+        auto preencode_list_page = [&](std::string_view scope_tag, std::size_t sz) -> PrecompressedBlob {
+            std::size_t take = std::min(sz, snap->articles.size());
+            std::vector<const contracts::PublishedArticleRecord*> ptrs;
+            ptrs.reserve(take);
+            for (std::size_t i = 0; i < take; ++i) ptrs.push_back(&snap->articles[i]);
+            std::string next_cur;
+            if (take < snap->articles.size()) {
+                std::string full_scope = std::format("{}|latest||0|0", scope_tag);
+                next_cur = make_preencoded_list_cursor(cursor_key_, snap->generation, full_scope, static_cast<std::int32_t>(take));
+            }
+            return make_precompressed(contracts::encode_article_list_frame_ptrs(
+                snap->generation, static_cast<std::int32_t>(snap->articles.size()), ptrs, next_cur));
+        };
+        if (same_top_10 && !prev_snap->preencoded_home_10.raw.empty()) [[likely]] {
+            snap->preencoded_home_10 = prev_snap->preencoded_home_10;
+        } else {
+            snap->preencoded_home_10 = preencode_list_page("home", 10);
+        }
+        if (same_top_20 && !prev_snap->preencoded_home_20.raw.empty()) [[likely]] {
+            snap->preencoded_home_20 = prev_snap->preencoded_home_20;
+        } else {
+            snap->preencoded_home_20 = preencode_list_page("home", 20);
+        }
+        if (same_top_10 && !prev_snap->preencoded_archive_10.raw.empty()) [[likely]] {
+            snap->preencoded_archive_10 = prev_snap->preencoded_archive_10;
+        } else {
+            snap->preencoded_archive_10 = preencode_list_page("archive", 10);
+        }
+
+        const bool same_categories_frame = prev_snap && !prev_snap->preencoded_categories_aeds.empty() &&
+            prev_snap->categories.size() == snap->categories.size() &&
+            std::ranges::equal(snap->categories, prev_snap->categories, [](const auto& a, const auto& b) {
+                return a.id == b.id && a.article_count == b.article_count && a.name == b.name;
+            });
+        if (same_categories_frame) [[likely]] {
+            snap->preencoded_categories_aeds = prev_snap->preencoded_categories_aeds;
+            snap->preencoded_categories_gzip = prev_snap->preencoded_categories_gzip;
+        } else {
+            snap->preencoded_categories_aeds = contracts::encode_category_list_frame(snap->generation, snap->categories);
+            snap->preencoded_categories_gzip = maybe_precompress_gzip(snap->preencoded_categories_aeds);
+        }
+        const bool same_tags_frame = prev_snap && !prev_snap->preencoded_tags_aeds.empty() &&
+            prev_snap->tags.size() == snap->tags.size() &&
+            prev_snap->tag_counts == snap->tag_counts &&
+            std::ranges::equal(snap->tags, prev_snap->tags, [](const auto& a, const auto& b) {
+                return a.id == b.id && a.name == b.name;
+            });
+        if (same_tags_frame) [[likely]] {
+            snap->preencoded_tags_aeds = prev_snap->preencoded_tags_aeds;
+            snap->preencoded_tags_gzip = prev_snap->preencoded_tags_gzip;
+        } else {
+            snap->preencoded_tags_aeds = contracts::encode_tag_list_frame(snap->generation, snap->tags, snap->tag_counts);
+            snap->preencoded_tags_gzip = maybe_precompress_gzip(snap->preencoded_tags_aeds);
+        }
+        if (same_seo && !prev_snap->preencoded_seo_aeds.empty()) {
+            snap->preencoded_seo_aeds = prev_snap->preencoded_seo_aeds;
+        } else {
+            snap->preencoded_seo_aeds = contracts::encode_seo_config_frame(snap->seo);
+        }
+        if (same_compliance && !prev_snap->preencoded_compliance_aeds.empty()) {
+            snap->preencoded_compliance_aeds = prev_snap->preencoded_compliance_aeds;
+        } else {
+            snap->preencoded_compliance_aeds = contracts::encode_compliance_config_frame(snap->compliance);
+        }
+
+        const std::size_t hot_n = std::min<std::size_t>(wire::limits::PublicArticleHotMaxSize, snap->popular_article_order.size());
+        std::vector<const contracts::PublishedArticleRecord*> hot_ptrs;
+        hot_ptrs.reserve(hot_n);
+        for (std::size_t i = 0; i < hot_n; ++i) hot_ptrs.push_back(&snap->articles[snap->popular_article_order[i]]);
+        const bool hot_bound_to_prev = prev_hot && prev_snap &&
+            prev_hot->bound_snapshot.lock().get() == prev_snap.get() &&
+            prev_hot->frames_by_size.size() == wire::limits::PublicArticleHotMaxSize + 1 &&
+            prev_hot->etags_by_size.size() == wire::limits::PublicArticleHotMaxSize + 1;
+        std::size_t same_hot_prefix = 0;
+        if (hot_bound_to_prev) {
+            const std::size_t cmp_n = std::min(hot_n, prev_hot->ranked_views.size());
+            while (same_hot_prefix < cmp_n) {
+                const auto* cur = hot_ptrs[same_hot_prefix];
+                if (prev_hot->ranked_views[same_hot_prefix].first != cur->id ||
+                    prev_hot->ranked_views[same_hot_prefix].second != cur->views) {
+                    break;
+                }
+                const std::size_t cur_slot = snap->popular_article_order[same_hot_prefix];
+                if (reused_prev_slot[cur_slot] == std::numeric_limits<std::uint32_t>::max()) {
+                    const auto pit = prev_snap->article_index_by_id.find(cur->id);
+                    if (pit == prev_snap->article_index_by_id.end() ||
+                        prev_snap->articles[pit->second].title() != cur->title()) {
+                        break;
+                    }
+                }
+                ++same_hot_prefix;
             }
         }
-    }
+        hot_proj = build_hot_projection_from_ptrs(
+            snap, hot_ptrs, hot_bound_to_prev ? prev_hot.get() : nullptr, same_hot_prefix,
+            caps_.snapshot_prewarm_workers);
+    };
 
-    if (feeds_same) {
-        snap->preencoded_rss = prev_snap->preencoded_rss;
-        snap->preencoded_atom = prev_snap->preencoded_atom;
-        snap->preencoded_feed_json_blob = prev_snap->preencoded_feed_json_blob;
-    } else {
-        {
-            std::string rss;
-            rss.reserve(512 + feed_limit * 384);
-            rss.append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-                       "<rss version=\"2.0\"><channel><title>");
-            append_xml_escaped(rss, snap->seo.title);
-            rss.append("</title><link>");
-            rss.append(esc_base);
-            rss.append("/</link><description>");
-            append_xml_escaped(rss, snap->seo.description);
-            rss.append("</description><language>zh-CN</language><lastBuildDate>");
-            rss.append(format_rfc2822(latest_ms));
-            rss.append("</lastBuildDate>");
+    auto run_stage_feeds_sitemap_shells = [&]() {
+        const std::size_t feed_limit = std::min<std::size_t>(50, snap->articles.size());
+        const std::int64_t latest_ms = snap->articles.empty() ? unix_ms_now() : snap->articles[0].published_at_ms;
+        const std::string esc_base = xml_escape(base);
+
+        bool feeds_same = prev_snap &&
+            !prev_snap->preencoded_rss.raw.empty() &&
+            prev_snap->base_url == base &&
+            prev_snap->seo.title == snap->seo.title &&
+            prev_snap->seo.description == snap->seo.description &&
+            !snap->articles.empty() &&
+            std::min<std::size_t>(50, prev_snap->articles.size()) == feed_limit;
+        if (feeds_same) {
             for (std::size_t i = 0; i < feed_limit; ++i) {
                 const auto& a = snap->articles[i];
-                rss.append("<item><title>");
-                append_xml_escaped(rss, a.title());
+                const auto& p = prev_snap->articles[i];
+                if (a.id != p.id || a.published_at_ms != p.published_at_ms || a.updated_at_ms != p.updated_at_ms) {
+                    feeds_same = false;
+                    break;
+                }
+                if (reused_prev_slot[i] != i && (a.title() != p.title() || a.summary() != p.summary())) {
+                    feeds_same = false;
+                    break;
+                }
+            }
+        }
+
+        if (feeds_same) {
+            snap->preencoded_rss = prev_snap->preencoded_rss;
+            snap->preencoded_atom = prev_snap->preencoded_atom;
+            snap->preencoded_feed_json_blob = prev_snap->preencoded_feed_json_blob;
+        } else {
+            {
+                std::string rss;
+                rss.reserve(512 + feed_limit * 384);
+                rss.append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                           "<rss version=\"2.0\"><channel><title>");
+                append_xml_escaped(rss, snap->seo.title);
                 rss.append("</title><link>");
                 rss.append(esc_base);
-                rss.append("/article/");
-                append_dec(rss, a.id);
-                rss.append("</link><guid isPermaLink=\"true\">");
-                rss.append(esc_base);
-                rss.append("/article/");
-                append_dec(rss, a.id);
-                rss.append("</guid><pubDate>");
-                rss.append(format_rfc2822(a.published_at_ms));
-                rss.append("</pubDate><description>");
-                append_xml_escaped(rss, a.summary().empty() ? a.title() : a.summary());
-                rss.append("</description></item>");
+                rss.append("/</link><description>");
+                append_xml_escaped(rss, snap->seo.description);
+                rss.append("</description><language>zh-CN</language><lastBuildDate>");
+                rss.append(format_rfc2822(latest_ms));
+                rss.append("</lastBuildDate>");
+                for (std::size_t i = 0; i < feed_limit; ++i) {
+                    const auto& a = snap->articles[i];
+                    rss.append("<item><title>");
+                    append_xml_escaped(rss, a.title());
+                    rss.append("</title><link>");
+                    rss.append(esc_base);
+                    rss.append("/article/");
+                    append_dec(rss, a.id);
+                    rss.append("</link><guid isPermaLink=\"true\">");
+                    rss.append(esc_base);
+                    rss.append("/article/");
+                    append_dec(rss, a.id);
+                    rss.append("</guid><pubDate>");
+                    rss.append(format_rfc2822(a.published_at_ms));
+                    rss.append("</pubDate><description>");
+                    append_xml_escaped(rss, a.summary().empty() ? a.title() : a.summary());
+                    rss.append("</description></item>");
+                }
+                rss.append("</channel></rss>\n");
+                snap->preencoded_rss = make_precompressed_view(rss);
             }
-            rss.append("</channel></rss>\n");
-            snap->preencoded_rss = make_precompressed_view(rss);
-        }
 
-        {
-            static constexpr std::string_view kAtomNs = "http://www.w3.org/2005/Atom";
-            std::string atom;
-            atom.reserve(512 + feed_limit * 448);
-            atom.append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<feed xmlns=\"");
-            atom.append(kAtomNs);
-            atom.append("\"><title>");
-            append_xml_escaped(atom, snap->seo.title);
-            atom.append("</title><id>");
-            atom.append(esc_base);
-            atom.append("/</id><link href=\"");
-            atom.append(esc_base);
-            atom.append("/\" rel=\"alternate\"/><link href=\"");
-            atom.append(esc_base);
-            atom.append("/feed/atom.xml\" rel=\"self\"/><updated>");
-            atom.append(format_rfc3339(latest_ms));
-            atom.append("</updated>");
-            for (std::size_t i = 0; i < feed_limit; ++i) {
-                const auto& a = snap->articles[i];
-                atom.append("<entry><title>");
-                append_xml_escaped(atom, a.title());
+            {
+                static constexpr std::string_view kAtomNs = "http://www.w3.org/2005/Atom";
+                std::string atom;
+                atom.reserve(512 + feed_limit * 448);
+                atom.append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<feed xmlns=\"");
+                atom.append(kAtomNs);
+                atom.append("\"><title>");
+                append_xml_escaped(atom, snap->seo.title);
                 atom.append("</title><id>");
                 atom.append(esc_base);
-                atom.append("/article/");
-                append_dec(atom, a.id);
-                atom.append("</id><link href=\"");
+                atom.append("/</id><link href=\"");
                 atom.append(esc_base);
-                atom.append("/article/");
-                append_dec(atom, a.id);
-                atom.append("\" rel=\"alternate\"/><published>");
-                atom.append(format_rfc3339(a.published_at_ms));
-                atom.append("</published><updated>");
-                atom.append(format_rfc3339(a.updated_at_ms));
-                atom.append("</updated><summary type=\"text\">");
-                append_xml_escaped(atom, a.summary().empty() ? a.title() : a.summary());
-                atom.append("</summary></entry>");
+                atom.append("/\" rel=\"alternate\"/><link href=\"");
+                atom.append(esc_base);
+                atom.append("/feed/atom.xml\" rel=\"self\"/><updated>");
+                atom.append(format_rfc3339(latest_ms));
+                atom.append("</updated>");
+                for (std::size_t i = 0; i < feed_limit; ++i) {
+                    const auto& a = snap->articles[i];
+                    atom.append("<entry><title>");
+                    append_xml_escaped(atom, a.title());
+                    atom.append("</title><id>");
+                    atom.append(esc_base);
+                    atom.append("/article/");
+                    append_dec(atom, a.id);
+                    atom.append("</id><link href=\"");
+                    atom.append(esc_base);
+                    atom.append("/article/");
+                    append_dec(atom, a.id);
+                    atom.append("\" rel=\"alternate\"/><published>");
+                    atom.append(format_rfc3339(a.published_at_ms));
+                    atom.append("</published><updated>");
+                    atom.append(format_rfc3339(a.updated_at_ms));
+                    atom.append("</updated><summary type=\"text\">");
+                    append_xml_escaped(atom, a.summary().empty() ? a.title() : a.summary());
+                    atom.append("</summary></entry>");
+                }
+                atom.append("</feed>\n");
+                snap->preencoded_atom = make_precompressed_view(atom);
             }
-            atom.append("</feed>\n");
-            snap->preencoded_atom = make_precompressed_view(atom);
+
+            {
+                std::string jf;
+                jf.reserve(256 + feed_limit * 384);
+                jf.append("{\"version\":\"https://jsonfeed.org/version/1.1\",\"title\":");
+                json::append_quoted_string(jf, snap->seo.title);
+                jf.append(",\"home_page_url\":");
+                std::string tmp_url;
+                tmp_url.reserve(base.size() + 32);
+                tmp_url.assign(base);
+                tmp_url.push_back('/');
+                json::append_quoted_string(jf, tmp_url);
+                jf.append(",\"feed_url\":");
+                tmp_url.assign(base);
+                tmp_url.append("/feed/feed.json");
+                json::append_quoted_string(jf, tmp_url);
+                jf.append(",\"description\":");
+                json::append_quoted_string(jf, snap->seo.description);
+                jf.append(",\"items\":[");
+                for (std::size_t i = 0; i < feed_limit; ++i) {
+                    if (i > 0) jf.push_back(',');
+                    const auto& a = snap->articles[i];
+                    const std::string_view sum_or_title = a.summary().empty() ? a.title() : a.summary();
+                    jf.append("{\"id\":\"");
+                    append_dec(jf, a.id);
+                    jf.append("\",\"url\":");
+                    tmp_url.assign(base);
+                    tmp_url.append("/article/");
+                    append_dec(tmp_url, a.id);
+                    json::append_quoted_string(jf, tmp_url);
+                    jf.append(",\"title\":");
+                    json::append_quoted_string(jf, a.title());
+                    jf.append(",\"summary\":");
+                    json::append_quoted_string(jf, sum_or_title);
+                    jf.append(",\"content_text\":");
+                    json::append_quoted_string(jf, sum_or_title);
+                    jf.append(",\"date_published\":\"");
+                    jf.append(format_rfc3339(a.published_at_ms));
+                    jf.append("\",\"date_modified\":\"");
+                    jf.append(format_rfc3339(a.updated_at_ms));
+                    jf.append("\"}");
+                }
+                jf.append("]}");
+                snap->preencoded_feed_json_blob = make_precompressed_view(jf);
+            }
         }
 
         {
-            std::string jf;
-            jf.reserve(256 + feed_limit * 384);
-            jf.append("{\"version\":\"https://jsonfeed.org/version/1.1\",\"title\":");
-            json::append_quoted_string(jf, snap->seo.title);
-            jf.append(",\"home_page_url\":");
-            std::string tmp_url;
-            tmp_url.reserve(base.size() + 32);
-            tmp_url.assign(base);
-            tmp_url.push_back('/');
-            json::append_quoted_string(jf, tmp_url);
-            jf.append(",\"feed_url\":");
-            tmp_url.assign(base);
-            tmp_url.append("/feed/feed.json");
-            json::append_quoted_string(jf, tmp_url);
-            jf.append(",\"description\":");
-            json::append_quoted_string(jf, snap->seo.description);
-            jf.append(",\"items\":[");
-            for (std::size_t i = 0; i < feed_limit; ++i) {
-                if (i > 0) jf.push_back(',');
-                const auto& a = snap->articles[i];
-                const std::string_view sum_or_title = a.summary().empty() ? a.title() : a.summary();
-                jf.append("{\"id\":\"");
-                append_dec(jf, a.id);
-                jf.append("\",\"url\":");
-                tmp_url.assign(base);
-                tmp_url.append("/article/");
-                append_dec(tmp_url, a.id);
-                json::append_quoted_string(jf, tmp_url);
-                jf.append(",\"title\":");
-                json::append_quoted_string(jf, a.title());
-                jf.append(",\"summary\":");
-                json::append_quoted_string(jf, sum_or_title);
-                jf.append(",\"content_text\":");
-                json::append_quoted_string(jf, sum_or_title);
-                jf.append(",\"date_published\":\"");
-                jf.append(format_rfc3339(a.published_at_ms));
-                jf.append("\",\"date_modified\":\"");
-                jf.append(format_rfc3339(a.updated_at_ms));
-                jf.append("\"}");
+            constexpr std::size_t kPageSize = 45'000;
+            static_assert(2 + kKnownSlugs.size() <= kPageSize);
+            constexpr std::string_view ns = "http://www.sitemaps.org/schemas/sitemap/0.9";
+            const auto& static_pages = snap->site_pages->aeds_by_slug;
+            const bool all_static_pages = static_pages.size() == kKnownSlugs.size();
+            const std::size_t articles_begin = 2 + static_pages.size();
+            const std::size_t categories_begin = articles_begin + snap->articles.size();
+            const std::size_t tags_begin = categories_begin + snap->categories.size();
+            const std::size_t url_count = tags_begin + snap->tags.size();
+            const std::size_t page_count = 1 + (url_count - 1) / kPageSize;
+            const auto on_page = [](const auto& values, std::size_t group_begin, std::size_t index) {
+                const auto group = std::span(values);
+                const auto begin = std::max(index * kPageSize, group_begin);
+                const auto end = std::min((index + 1) * kPageSize, group_begin + group.size());
+                return begin < end ? group.subspan(begin - group_begin, end - begin) : group.first(0);
+            };
+
+            const auto same_static_pages = [&] {
+                if (snap->site_pages.get() == prev_site_pages) return true;
+                if (!prev_site_pages) return static_pages.empty();
+                const auto& previous = prev_site_pages->aeds_by_slug;
+                return static_pages.size() == previous.size() &&
+                    (all_static_pages || std::ranges::all_of(static_pages, [&](const auto& entry) {
+                        return previous.contains(entry.first);
+                    }));
+            };
+            const bool same_layout = prev_snap && prev_snap->sitemap &&
+                prev_snap->base_url == base && !snap->articles.empty() &&
+                prev_snap->articles.size() == snap->articles.size() &&
+                prev_snap->categories.size() == snap->categories.size() &&
+                prev_snap->tags.size() == snap->tags.size() && same_static_pages();
+            const bool same_latest_day = same_layout && same_sitemap_day(prev_snap->articles.front().published_at_ms, latest_ms);
+            const auto same_page = [&](std::size_t index) {
+                const auto categories = on_page(snap->categories, categories_begin, index);
+                const auto tags = on_page(snap->tags, tags_begin, index);
+                if (!same_latest_day && (index == 0 || !categories.empty() || !tags.empty())) return false;
+
+                const auto same_article = [](const auto& a, const auto& previous) {
+                    return a.id == previous.id && same_sitemap_day(std::max(a.updated_at_ms, a.published_at_ms),
+                        std::max(previous.updated_at_ms, previous.published_at_ms));
+                };
+                const auto id = [](const auto& value) { return value.id; };
+                return std::ranges::equal(on_page(snap->articles, articles_begin, index),
+                           on_page(prev_snap->articles, articles_begin, index), same_article) &&
+                       std::ranges::equal(categories, on_page(prev_snap->categories, categories_begin, index), {}, id, id) &&
+                       std::ranges::equal(tags, on_page(prev_snap->tags, tags_begin, index), {}, id, id);
+            };
+
+            std::size_t first_changed = 0;
+            if (same_layout) {
+                while (first_changed < page_count && same_page(first_changed)) ++first_changed;
             }
-            jf.append("]}");
-            snap->preencoded_feed_json_blob = make_precompressed_view(jf);
-        }
-    }
-
-    {
-        constexpr std::size_t kPageSize = 45'000;
-        static_assert(2 + kKnownSlugs.size() <= kPageSize);
-        constexpr std::string_view ns = "http://www.sitemaps.org/schemas/sitemap/0.9";
-        const auto& static_pages = snap->site_pages->aeds_by_slug;
-        const bool all_static_pages = static_pages.size() == kKnownSlugs.size();
-        const std::size_t articles_begin = 2 + static_pages.size();
-        const std::size_t categories_begin = articles_begin + snap->articles.size();
-        const std::size_t tags_begin = categories_begin + snap->categories.size();
-        const std::size_t url_count = tags_begin + snap->tags.size();
-        const std::size_t page_count = 1 + (url_count - 1) / kPageSize;
-        const auto on_page = [](const auto& values, std::size_t group_begin, std::size_t index) {
-            const auto group = std::span(values);
-            const auto begin = std::max(index * kPageSize, group_begin);
-            const auto end = std::min((index + 1) * kPageSize, group_begin + group.size());
-            return begin < end ? group.subspan(begin - group_begin, end - begin) : group.first(0);
-        };
-
-        // An invalid local page can lack a frame. Compare membership only when
-        // the fixed set is incomplete, without depending on map iteration order.
-        const auto same_static_pages = [&] {
-            if (snap->site_pages.get() == prev_site_pages) return true;
-            if (!prev_site_pages) return static_pages.empty();
-            const auto& previous = prev_site_pages->aeds_by_slug;
-            return static_pages.size() == previous.size() &&
-                (all_static_pages || std::ranges::all_of(static_pages, [&](const auto& entry) {
-                    return previous.contains(entry.first);
-                }));
-        };
-        // Equal group lengths keep each kind of route at the same page offsets.
-        const bool same_layout = prev_snap && prev_snap->sitemap &&
-            prev_snap->base_url == base && !snap->articles.empty() &&
-            prev_snap->articles.size() == snap->articles.size() &&
-            prev_snap->categories.size() == snap->categories.size() &&
-            prev_snap->tags.size() == snap->tags.size() && same_static_pages();
-        const bool same_latest_day = same_layout && same_sitemap_day(prev_snap->articles.front().published_at_ms, latest_ms);
-        const auto same_page = [&](std::size_t index) {
-            const auto categories = on_page(snap->categories, categories_begin, index);
-            const auto tags = on_page(snap->tags, tags_begin, index);
-            if (!same_latest_day && (index == 0 || !categories.empty() || !tags.empty())) return false;
-
-            const auto same_article = [](const auto& a, const auto& previous) {
-                return a.id == previous.id && same_sitemap_day(std::max(a.updated_at_ms, a.published_at_ms),
-                    std::max(previous.updated_at_ms, previous.published_at_ms));
-            };
-            const auto id = [](const auto& value) { return value.id; };
-            return std::ranges::equal(on_page(snap->articles, articles_begin, index),
-                       on_page(prev_snap->articles, articles_begin, index), same_article) &&
-                   std::ranges::equal(categories, on_page(prev_snap->categories, categories_begin, index), {}, id, id) &&
-                   std::ranges::equal(tags, on_page(prev_snap->tags, tags_begin, index), {}, id, id);
-        };
-
-        std::size_t first_changed = 0;
-        if (same_layout) {
-            while (first_changed < page_count && same_page(first_changed)) ++first_changed;
-        }
-        if (first_changed == page_count) {
-            snap->sitemap = prev_snap->sitemap;
-        } else {
-            const std::string header = std::format("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"{}\">", ns);
-            std::string page;
-            page.reserve(128 + std::min(kPageSize, url_count) * 96);
-            SitemapDates dates;
-            const auto append_url = [&](std::string_view prefix, std::string_view suffix, std::int64_t mod_ms) {
-                page += "<url><loc>";
-                page += esc_base;
-                page += prefix;
-                page += suffix;
-                page += "</loc>";
-                if (mod_ms > 0) {
-                    page += "<lastmod>";
-                    dates.append(page, mod_ms);
-                    page += "</lastmod>";
-                }
-                page += "</url>";
-            };
-            const auto append_id = [&](std::string_view prefix, std::int32_t id, std::int64_t mod_ms) {
-                char digits[12]; // A signed int32 needs at most 11 characters.
-                const auto end = std::to_chars(std::begin(digits), std::end(digits), id).ptr;
-                append_url(prefix, std::string_view(digits, end), mod_ms);
-            };
-            const auto render_page = [&](std::size_t index) {
-                page = header;
-                if (index == 0) {
-                    append_url("/", {}, latest_ms);
-                    append_url("/archive", {}, latest_ms);
-                    for (auto slug : kKnownSlugs) {
-                        if (all_static_pages || static_pages.contains(std::string(slug))) append_url("/", slug, 0);
-                    }
-                }
-                for (const auto& a : on_page(snap->articles, articles_begin, index)) {
-                    append_id("/article/", a.id, std::max(a.updated_at_ms, a.published_at_ms));
-                }
-                for (const auto& c : on_page(snap->categories, categories_begin, index)) append_id("/category/", c.id, latest_ms);
-                for (const auto& t : on_page(snap->tags, tags_begin, index)) append_id("/tag/", t.id, latest_ms);
-                page += "</urlset>\n";
-                return make_precompressed_view(page);
-            };
-
-            auto sitemap = std::make_shared<SitemapProjection>();
-            if (page_count == 1) {
-                sitemap->root = render_page(0);
+            if (first_changed == page_count) {
+                snap->sitemap = prev_snap->sitemap;
             } else {
-                sitemap->pages.reserve(page_count);
-                for (std::size_t i = 0; i < page_count; ++i) {
-                    if (i < first_changed || (same_layout && i != first_changed && same_page(i))) {
-                        sitemap->pages.push_back(prev_snap->sitemap->pages[i]);
-                    } else {
-                        sitemap->pages.push_back(std::make_shared<const PrecompressedBlob>(render_page(i)));
+                const std::string header = std::format("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"{}\">", ns);
+                std::string page;
+                page.reserve(128 + std::min(kPageSize, url_count) * 96);
+                SitemapDates dates;
+                const auto append_url = [&](std::string_view prefix, std::string_view suffix, std::int64_t mod_ms) {
+                    page += "<url><loc>";
+                    page += esc_base;
+                    page += prefix;
+                    page += suffix;
+                    page += "</loc>";
+                    if (mod_ms > 0) {
+                        page += "<lastmod>";
+                        dates.append(page, mod_ms);
+                        page += "</lastmod>";
                     }
-                }
-                if (same_layout) {
-                    sitemap->root = prev_snap->sitemap->root;
+                    page += "</url>";
+                };
+                const auto append_id = [&](std::string_view prefix, std::int32_t id, std::int64_t mod_ms) {
+                    char digits[12];
+                    const auto end = std::to_chars(std::begin(digits), std::end(digits), id).ptr;
+                    append_url(prefix, std::string_view(digits, end), mod_ms);
+                };
+                const auto render_page = [&](std::size_t index) {
+                    page = header;
+                    if (index == 0) {
+                        append_url("/", {}, latest_ms);
+                        append_url("/archive", {}, latest_ms);
+                        for (auto slug : kKnownSlugs) {
+                            if (all_static_pages || static_pages.contains(std::string(slug))) append_url("/", slug, 0);
+                        }
+                    }
+                    for (const auto& a : on_page(snap->articles, articles_begin, index)) {
+                        append_id("/article/", a.id, std::max(a.updated_at_ms, a.published_at_ms));
+                    }
+                    for (const auto& c : on_page(snap->categories, categories_begin, index)) append_id("/category/", c.id, latest_ms);
+                    for (const auto& t : on_page(snap->tags, tags_begin, index)) append_id("/tag/", t.id, latest_ms);
+                    page += "</urlset>\n";
+                    return make_precompressed_view(page);
+                };
+
+                auto sitemap = std::make_shared<SitemapProjection>();
+                if (page_count == 1) {
+                    sitemap->root = render_page(0);
                 } else {
-                    std::string index = std::format("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<sitemapindex xmlns=\"{}\">", ns);
+                    sitemap->pages.reserve(page_count);
                     for (std::size_t i = 0; i < page_count; ++i) {
-                        std::format_to(std::back_inserter(index), "<sitemap><loc>{}/sitemap/{}.xml</loc></sitemap>", esc_base, i + 1);
+                        if (i < first_changed || (same_layout && i != first_changed && same_page(i))) {
+                            sitemap->pages.push_back(prev_snap->sitemap->pages[i]);
+                        } else {
+                            sitemap->pages.push_back(std::make_shared<const PrecompressedBlob>(render_page(i)));
+                        }
                     }
-                    index += "</sitemapindex>\n";
-                    sitemap->root = make_precompressed_view(index);
+                    if (same_layout) {
+                        sitemap->root = prev_snap->sitemap->root;
+                    } else {
+                        std::string index = std::format("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<sitemapindex xmlns=\"{}\">", ns);
+                        for (std::size_t i = 0; i < page_count; ++i) {
+                            std::format_to(std::back_inserter(index), "<sitemap><loc>{}/sitemap/{}.xml</loc></sitemap>", esc_base, i + 1);
+                        }
+                        index += "</sitemapindex>\n";
+                        sitemap->root = make_precompressed_view(index);
+                    }
                 }
+                snap->sitemap = std::move(sitemap);
             }
-            snap->sitemap = std::move(sitemap);
         }
-    }
 
-    if (prev_snap && prev_snap->base_url == base && !prev_snap->preencoded_robots_txt.empty()) {
-        snap->preencoded_robots_txt = prev_snap->preencoded_robots_txt;
-    } else {
-        snap->preencoded_robots_txt = to_bytes(std::format(
-            "User-agent: *\nAllow: /\nAllow: /feed/\nAllow: /sitemap.xml\nAllow: /robots.txt\n"
-            "Disallow: /login\nDisallow: /register\nDisallow: /recover\nDisallow: /user\nDisallow: /admin\nDisallow: /api/\n"
-            "Disallow: /search/index.bin\nDisallow: /search/patches/\nSitemap: {}/sitemap.xml\n", base));
-    }
-
-    if (same_seo && !prev_snap->preencoded_manifest_json.empty()) {
-        snap->preencoded_manifest_json = prev_snap->preencoded_manifest_json;
-    } else {
-        json::Object mf;
-        mf.emplace_back("name", snap->seo.manifest_name);
-        mf.emplace_back("short_name", snap->seo.manifest_short_name);
-        mf.emplace_back("start_url", "/");
-        mf.emplace_back("display", "standalone");
-        if (!snap->seo.theme_color.empty()) mf.emplace_back("theme_color", snap->seo.theme_color);
-        if (!snap->seo.background_color.empty()) mf.emplace_back("background_color", snap->seo.background_color);
-        json::Array icons;
-        auto push_icon = [&](std::string_view src, std::string_view sizes, std::string_view purpose) {
-            if (src.empty()) return;
-            icons.emplace_back(json::obj(
-                "src", std::string(src),
-                "sizes", std::string(sizes),
-                "type", std::string("image/png"),
-                "purpose", std::string(purpose)));
-        };
-        if (!snap->seo.pwa_icon_192_url.empty() || !snap->seo.pwa_icon_512_url.empty() || !snap->seo.pwa_maskable_icon_url.empty()) {
-            push_icon(snap->seo.pwa_icon_192_url, "192x192", "any");
-            push_icon(snap->seo.pwa_icon_512_url, "512x512", "any");
-            push_icon(snap->seo.pwa_maskable_icon_url, "512x512", "maskable");
+        if (prev_snap && prev_snap->base_url == base && !prev_snap->preencoded_robots_txt.empty()) {
+            snap->preencoded_robots_txt = prev_snap->preencoded_robots_txt;
         } else {
-            push_icon("/assets/favicon/android-chrome-192x192.png", "192x192", "any");
-            push_icon("/assets/favicon/android-chrome-512x512.png", "512x512", "any");
-            push_icon("/assets/favicon/maskable-icon-192x192.png", "192x192", "maskable");
-            push_icon("/assets/favicon/maskable-icon-512x512.png", "512x512", "maskable");
+            snap->preencoded_robots_txt = to_bytes(std::format(
+                "User-agent: *\nAllow: /\nAllow: /feed/\nAllow: /sitemap.xml\nAllow: /robots.txt\n"
+                "Disallow: /login\nDisallow: /register\nDisallow: /recover\nDisallow: /user\nDisallow: /admin\nDisallow: /api/\n"
+                "Disallow: /search/index.bin\nDisallow: /search/patches/\nSitemap: {}/sitemap.xml\n", base));
         }
-        mf.emplace_back("icons", std::move(icons));
-        snap->preencoded_manifest_json = to_bytes(json::stringify(json::Value(std::move(mf))));
-    }
 
-    snap->index_shell_chrome_meta = same_seo && same_compliance ? prev_snap->index_shell_chrome_meta
-        : public_chrome_meta(snap->seo, snap->compliance, true);
-    if (can_reuse_same_base && !prev_snap->preencoded_index_shell_html.empty()) [[likely]] {
-        snap->preencoded_index_shell_html = prev_snap->preencoded_index_shell_html;
-        snap->preencoded_index_shell_gzip = prev_snap->preencoded_index_shell_gzip;
-        snap->preencoded_index_shell_en_html = prev_snap->preencoded_index_shell_en_html;
-        snap->preencoded_index_shell_en_gzip = prev_snap->preencoded_index_shell_en_gzip;
-    } else {
-        auto zh_shell = make_precompressed(to_bytes(render_v2_shell_html(
-            snap->web_template_html, snap->appearance_active, snap->seo, base, {}, {}, {},
-            "zh-CN", false, false, "/")));
-        snap->preencoded_index_shell_html = std::move(zh_shell.raw);
-        snap->preencoded_index_shell_gzip = std::move(zh_shell.gzip);
-
-        auto en_shell = make_precompressed(to_bytes(render_v2_shell_html(
-            snap->web_template_html, snap->appearance_active, snap->seo, base, {}, {}, {},
-            "en", false, false, "/")));
-        snap->preencoded_index_shell_en_html = std::move(en_shell.raw);
-        snap->preencoded_index_shell_en_gzip = std::move(en_shell.gzip);
-    }
-
-    if (!snap->index_shell_chrome_meta.empty()) {
-        if (can_reuse_same_base && prev_snap->index_shell_chrome_meta == snap->index_shell_chrome_meta) {
-            snap->preencoded_public_index = prev_snap->preencoded_public_index;
-            snap->preencoded_public_index_en = prev_snap->preencoded_public_index_en;
+        if (same_seo && !prev_snap->preencoded_manifest_json.empty()) {
+            snap->preencoded_manifest_json = prev_snap->preencoded_manifest_json;
         } else {
-            auto render_index = [&](std::string_view locale) {
-                return make_precompressed(to_bytes(render_v2_shell_html(
-                    snap->web_template_html, snap->appearance_active, snap->seo, base, {}, {}, {},
-                    locale, false, false, "/", {}, snap->index_shell_chrome_meta)));
+            json::Object mf;
+            mf.emplace_back("name", snap->seo.manifest_name);
+            mf.emplace_back("short_name", snap->seo.manifest_short_name);
+            mf.emplace_back("start_url", "/");
+            mf.emplace_back("display", "standalone");
+            if (!snap->seo.theme_color.empty()) mf.emplace_back("theme_color", snap->seo.theme_color);
+            if (!snap->seo.background_color.empty()) mf.emplace_back("background_color", snap->seo.background_color);
+            json::Array icons;
+            auto push_icon = [&](std::string_view src, std::string_view sizes, std::string_view purpose) {
+                if (src.empty()) return;
+                icons.emplace_back(json::obj(
+                    "src", std::string(src),
+                    "sizes", std::string(sizes),
+                    "type", std::string("image/png"),
+                    "purpose", std::string(purpose)));
             };
-            snap->preencoded_public_index = render_index("zh-CN");
-            snap->preencoded_public_index_en = render_index("en");
+            if (!snap->seo.pwa_icon_192_url.empty() || !snap->seo.pwa_icon_512_url.empty() || !snap->seo.pwa_maskable_icon_url.empty()) {
+                push_icon(snap->seo.pwa_icon_192_url, "192x192", "any");
+                push_icon(snap->seo.pwa_icon_512_url, "512x512", "any");
+                push_icon(snap->seo.pwa_maskable_icon_url, "512x512", "maskable");
+            } else {
+                push_icon("/assets/favicon/android-chrome-192x192.png", "192x192", "any");
+                push_icon("/assets/favicon/android-chrome-512x512.png", "512x512", "any");
+                push_icon("/assets/favicon/maskable-icon-192x192.png", "192x192", "maskable");
+                push_icon("/assets/favicon/maskable-icon-512x512.png", "512x512", "maskable");
+            }
+            mf.emplace_back("icons", std::move(icons));
+            snap->preencoded_manifest_json = to_bytes(json::stringify(json::Value(std::move(mf))));
         }
-    }
 
-    if (can_reuse_same_base && !prev_snap->preencoded_admin_shell_html.empty()) [[likely]] {
-        snap->preencoded_admin_shell_html = prev_snap->preencoded_admin_shell_html;
-        snap->preencoded_admin_shell_gzip = prev_snap->preencoded_admin_shell_gzip;
+        snap->index_shell_chrome_meta = same_seo && same_compliance ? prev_snap->index_shell_chrome_meta
+            : public_chrome_meta(snap->seo, snap->compliance, true);
+        if (can_reuse_same_base && !prev_snap->preencoded_index_shell_html.empty()) [[likely]] {
+            snap->preencoded_index_shell_html = prev_snap->preencoded_index_shell_html;
+            snap->preencoded_index_shell_gzip = prev_snap->preencoded_index_shell_gzip;
+            snap->preencoded_index_shell_en_html = prev_snap->preencoded_index_shell_en_html;
+            snap->preencoded_index_shell_en_gzip = prev_snap->preencoded_index_shell_en_gzip;
+        } else {
+            auto zh_shell = make_precompressed(to_bytes(render_v2_shell_html(
+                snap->web_template_html, snap->appearance_active, snap->seo, base, {}, {}, {},
+                "zh-CN", false, false, "/")));
+            snap->preencoded_index_shell_html = std::move(zh_shell.raw);
+            snap->preencoded_index_shell_gzip = std::move(zh_shell.gzip);
+
+            auto en_shell = make_precompressed(to_bytes(render_v2_shell_html(
+                snap->web_template_html, snap->appearance_active, snap->seo, base, {}, {}, {},
+                "en", false, false, "/")));
+            snap->preencoded_index_shell_en_html = std::move(en_shell.raw);
+            snap->preencoded_index_shell_en_gzip = std::move(en_shell.gzip);
+        }
+
+        if (!snap->index_shell_chrome_meta.empty()) {
+            if (can_reuse_same_base && prev_snap->index_shell_chrome_meta == snap->index_shell_chrome_meta) {
+                snap->preencoded_public_index = prev_snap->preencoded_public_index;
+                snap->preencoded_public_index_en = prev_snap->preencoded_public_index_en;
+            } else {
+                auto render_index = [&](std::string_view locale) {
+                    return make_precompressed(to_bytes(render_v2_shell_html(
+                        snap->web_template_html, snap->appearance_active, snap->seo, base, {}, {}, {},
+                        locale, false, false, "/", {}, snap->index_shell_chrome_meta)));
+                };
+                snap->preencoded_public_index = render_index("zh-CN");
+                snap->preencoded_public_index_en = render_index("en");
+            }
+        }
+
+        if (can_reuse_same_base && !prev_snap->preencoded_admin_shell_html.empty()) [[likely]] {
+            snap->preencoded_admin_shell_html = prev_snap->preencoded_admin_shell_html;
+            snap->preencoded_admin_shell_gzip = prev_snap->preencoded_admin_shell_gzip;
+        } else {
+            auto adm_shell = make_precompressed(to_bytes(render_v2_shell_html(
+                snap->web_template_html, false, snap->seo, base, {}, {}, {},
+                {}, true, true, {})));
+            snap->preencoded_admin_shell_html = std::move(adm_shell.raw);
+            snap->preencoded_admin_shell_gzip = std::move(adm_shell.gzip);
+        }
+    };
+
+    auto run_stage_search = [&]() {
+        // LSM Incremental Search Build (reuses unchanged docs/segments/FSPK shards + generates FSPT delta + 32 MiB disk spool)
+        snap->search_engine.build_incremental(
+            snap->generation,
+            snap->articles,
+            prev_snap ? &prev_snap->search_engine : nullptr,
+            caps_.local_search_corpus,
+            caps_.wide_search_corpus,
+            32 * 1024 * 1024,
+            caps_.snapshot_search_workers);
+    };
+
+    const bool heavy_prewarm = (!can_reuse_same_base && prewarm_n >= 16) || prewarm_misses.size() >= 16;
+    if (heavy_prewarm) {
+        // Cold or bulk rebuild: let prewarm saturate all workers first, then run lists/hot, feeds/sitemap/shells, and search concurrently.
+        run_stage_prewarm(caps_.snapshot_prewarm_workers);
+        const std::size_t stage_workers = std::min<std::size_t>(3, std::max<std::size_t>(1, caps_.snapshot_prewarm_workers));
+        sys::run_bounded_cpu_batch(3, stage_workers, [&](std::size_t stage) {
+            if (stage == 0) run_stage_lists_and_hot();
+            else if (stage == 1) run_stage_feeds_sitemap_shells();
+            else run_stage_search();
+        });
+    } else if (!can_reuse_same_base || !prewarm_misses.empty() || !prev_snap ||
+               prev_snap->generation != snap->generation) {
+        // Warm mutation / publish: overlap all 4 disjoint stages across up to 4 P-cores simultaneously.
+        const std::size_t stage_workers = std::min<std::size_t>(4, std::max<std::size_t>(1, caps_.snapshot_prewarm_workers));
+        sys::run_bounded_cpu_batch(4, stage_workers, [&](std::size_t stage) {
+            if (stage == 0) run_stage_prewarm(1);
+            else if (stage == 1) run_stage_lists_and_hot();
+            else if (stage == 2) run_stage_feeds_sitemap_shells();
+            else run_stage_search();
+        });
     } else {
-        auto adm_shell = make_precompressed(to_bytes(render_v2_shell_html(
-            snap->web_template_html, false, snap->seo, base, {}, {}, {},
-            {}, true, true, {})));
-        snap->preencoded_admin_shell_html = std::move(adm_shell.raw);
-        snap->preencoded_admin_shell_gzip = std::move(adm_shell.gzip);
+        // Zero-change warm rebuild (100% cache reuse across all projections): run inline with zero thread wakeups!
+        run_stage_prewarm(1);
+        run_stage_lists_and_hot();
+        run_stage_feeds_sitemap_shells();
+        run_stage_search();
     }
-
-    // LSM Incremental Search Build (reuses unchanged docs/segments/FSPK shards + generates FSPT delta + 32 MiB disk spool)
-    snap->search_engine.build_incremental(
-        snap->generation,
-        snap->articles,
-        prev_snap ? &prev_snap->search_engine : nullptr,
-        caps_.local_search_corpus,
-        caps_.wide_search_corpus,
-        32 * 1024 * 1024,
-        caps_.snapshot_search_workers);
 
     lease_.require_current();
     store_snapshot(snap, std::move(hot_proj));

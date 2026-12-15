@@ -911,9 +911,9 @@ struct CellRef {
 };
 
 inline CellRef ref_of(const PgCell& c) noexcept { return {c.raw_span(), c.type_oid, c.is_null, c.is_binary}; }
-inline CellRef ref_of(const PgRowView::CellSlice* cells, std::size_t count, std::size_t idx) noexcept {
-    if (idx >= count || cells[idx].is_null) return {};
-    return {{cells[idx].ptr, cells[idx].len}, cells[idx].type_oid, false, cells[idx].is_binary};
+inline CellRef ref_of(const PgRowView& row, std::size_t idx) noexcept {
+    const auto c = row.lookup_cell(idx);
+    return {c.raw, c.type_oid, c.is_null, c.is_binary};
 }
 
 } // namespace
@@ -965,20 +965,20 @@ std::vector<std::int64_t> PgCell::as_i64_array() const { return ref_of(*this).as
 std::vector<std::string> PgCell::as_text_array() const { return ref_of(*this).as_text_array(); }
 
 // =============================================================================
-// Zero-Copy PgRowView Decoders (pointing directly into 64 KiB socket RX buffer)
+// Zero-Copy PgRowView Decoders (pointing directly into 128 KiB socket RX buffer)
 // =============================================================================
-bool PgRowView::as_bool(std::size_t idx, bool def) const noexcept { return ref_of(cells_, count_, idx).as_bool(def); }
-std::vector<std::int32_t> PgRowView::as_i32_array(std::size_t idx) const { return ref_of(cells_, count_, idx).as_int_array<std::int32_t>(); }
-std::int16_t PgRowView::as_i16(std::size_t idx, std::int16_t def) const noexcept { return ref_of(cells_, count_, idx).as_signed<std::int16_t>(def); }
-std::int32_t PgRowView::as_i32(std::size_t idx, std::int32_t def) const noexcept { return ref_of(cells_, count_, idx).as_signed<std::int32_t>(def); }
-std::int64_t PgRowView::as_i64(std::size_t idx, std::int64_t def) const noexcept { return ref_of(cells_, count_, idx).as_signed<std::int64_t>(def); }
-double PgRowView::as_f64(std::size_t idx, double def) const { return ref_of(cells_, count_, idx).as_f64(def); }
-std::string_view PgRowView::as_str_view(std::size_t idx) const noexcept { return ref_of(cells_, count_, idx).str_view(); }
-std::string PgRowView::as_str(std::size_t idx) const { return ref_of(cells_, count_, idx).as_str(false); }
-std::span<const std::uint8_t> PgRowView::as_bytes_view(std::size_t idx) const noexcept { return ref_of(cells_, count_, idx).bytes; }
-std::vector<std::uint8_t> PgRowView::as_bytes(std::size_t idx) const { return ref_of(cells_, count_, idx).as_bytes(); }
-Uuid PgRowView::as_uuid(std::size_t idx) const noexcept { return ref_of(cells_, count_, idx).as_uuid(); }
-std::int64_t PgRowView::as_unix_ms(std::size_t idx) const { return ref_of(cells_, count_, idx).as_unix_ms(); }
+bool PgRowView::as_bool(std::size_t idx, bool def) const noexcept { return ref_of(*this, idx).as_bool(def); }
+std::vector<std::int32_t> PgRowView::as_i32_array(std::size_t idx) const { return ref_of(*this, idx).as_int_array<std::int32_t>(); }
+std::int16_t PgRowView::as_i16(std::size_t idx, std::int16_t def) const noexcept { return ref_of(*this, idx).as_signed<std::int16_t>(def); }
+std::int32_t PgRowView::as_i32(std::size_t idx, std::int32_t def) const noexcept { return ref_of(*this, idx).as_signed<std::int32_t>(def); }
+std::int64_t PgRowView::as_i64(std::size_t idx, std::int64_t def) const noexcept { return ref_of(*this, idx).as_signed<std::int64_t>(def); }
+double PgRowView::as_f64(std::size_t idx, double def) const { return ref_of(*this, idx).as_f64(def); }
+std::string_view PgRowView::as_str_view(std::size_t idx) const noexcept { return ref_of(*this, idx).str_view(); }
+std::string PgRowView::as_str(std::size_t idx) const { return ref_of(*this, idx).as_str(false); }
+std::span<const std::uint8_t> PgRowView::as_bytes_view(std::size_t idx) const noexcept { return ref_of(*this, idx).bytes; }
+std::vector<std::uint8_t> PgRowView::as_bytes(std::size_t idx) const { return ref_of(*this, idx).as_bytes(); }
+Uuid PgRowView::as_uuid(std::size_t idx) const noexcept { return ref_of(*this, idx).as_uuid(); }
+std::int64_t PgRowView::as_unix_ms(std::size_t idx) const { return ref_of(*this, idx).as_unix_ms(); }
 
 namespace {
 
@@ -1157,11 +1157,7 @@ struct PgConnection::Impl {
     static constexpr std::size_t kMaxPreparedCache = 2048;
     static constexpr std::size_t kL0PreparedSlots = 128; // power of 2 direct-mapped L0 prepared cache
 
-    struct ColDesc {
-        std::uint32_t type_oid = 0;
-        bool is_binary = false;
-        bool want_binary = false;
-    };
+    using ColDesc = PgRowView::ColMeta;
     struct CachedStmt {
         std::string name;
         std::vector<ColDesc> cols;
@@ -1955,11 +1951,11 @@ struct PgConnection::Impl {
         if (count < 0) [[unlikely]] return;
         const std::size_t ncols = static_cast<std::size_t>(count);
 
-        // Uninitialized stack buffer eliminates 768-byte default-init memset per DataRow!
-        static_assert(std::is_trivially_copyable_v<PgRowView::CellSlice>);
-        alignas(PgRowView::CellSlice) std::byte stack_raw[32 * sizeof(PgRowView::CellSlice)];
-        std::vector<PgRowView::CellSlice> heap_cells;
-        PgRowView::CellSlice* cells_ptr = reinterpret_cast<PgRowView::CellSlice*>(stack_raw);
+        // Compact 16-byte stack cells eliminate per-cell ColDesc copies (512B vs 768B, 1 stp/cell)!
+        static_assert(std::is_trivially_copyable_v<PgRowView::CompactCell>);
+        alignas(PgRowView::CompactCell) std::byte stack_raw[32 * sizeof(PgRowView::CompactCell)];
+        std::vector<PgRowView::CompactCell> heap_cells;
+        PgRowView::CompactCell* cells_ptr = reinterpret_cast<PgRowView::CompactCell*>(stack_raw);
         if (ncols > 32) [[unlikely]] {
             heap_cells.resize(ncols);
             cells_ptr = heap_cells.data();
@@ -1967,61 +1963,27 @@ struct PgConnection::Impl {
 
         const std::uint8_t* const raw = body.data();
         const std::size_t body_sz = body.size();
-        const ColDesc* const col_ptr = cols.data();
-        const std::size_t col_sz = cols.size();
-        const bool cols_cover_all = (ncols <= col_sz);
         std::size_t off = 2;
         std::size_t filled = 0;
-        if (cols_cover_all) [[likely]] {
-            for (; filled < ncols && off + 4 <= body_sz; ++filled) {
-                const std::int32_t len = read_i32_be(raw + off);
-                off += 4;
-                auto& cs = cells_ptr[filled];
-                cs.type_oid = col_ptr[filled].type_oid;
-                cs.is_binary = col_ptr[filled].is_binary;
-                if (len < 0) {
-                    cs.is_null = true;
-                    cs.ptr = nullptr;
-                    cs.len = 0;
-                } else {
-                    const auto ulen = static_cast<std::size_t>(len);
-                    if (off + ulen > body_sz) [[unlikely]] throw PgError("Truncated PostgreSQL DataRow cell.");
-                    cs.is_null = false;
-                    cs.ptr = raw + off;
-                    cs.len = ulen;
-                    off += ulen;
-                }
-            }
-        } else {
-            for (; filled < ncols && off + 4 <= body_sz; ++filled) {
-                const std::int32_t len = read_i32_be(raw + off);
-                off += 4;
-                auto& cs = cells_ptr[filled];
-                if (filled < col_sz) {
-                    cs.type_oid = col_ptr[filled].type_oid;
-                    cs.is_binary = col_ptr[filled].is_binary;
-                } else {
-                    cs.type_oid = 0;
-                    cs.is_binary = false;
-                }
-                if (len < 0) {
-                    cs.is_null = true;
-                    cs.ptr = nullptr;
-                    cs.len = 0;
-                } else {
-                    const auto ulen = static_cast<std::size_t>(len);
-                    if (off + ulen > body_sz) [[unlikely]] throw PgError("Truncated PostgreSQL DataRow cell.");
-                    cs.is_null = false;
-                    cs.ptr = raw + off;
-                    cs.len = ulen;
-                    off += ulen;
-                }
+        for (; filled < ncols && off + 4 <= body_sz; ++filled) {
+            const std::int32_t len = read_i32_be(raw + off);
+            off += 4;
+            auto& cs = cells_ptr[filled];
+            if (len < 0) {
+                cs.ptr = nullptr;
+                cs.len = -1;
+            } else {
+                const auto ulen = static_cast<std::size_t>(len);
+                if (off + ulen > body_sz) [[unlikely]] throw PgError("Truncated PostgreSQL DataRow cell.");
+                cs.ptr = raw + off;
+                cs.len = len;
+                off += ulen;
             }
         }
         for (; filled < ncols; ++filled) {
-            cells_ptr[filled] = PgRowView::CellSlice{};
+            cells_ptr[filled] = PgRowView::CompactCell{};
         }
-        on_row(PgRowView(cells_ptr, ncols));
+        on_row(PgRowView(cells_ptr, cols.data(), cols.size(), ncols));
     }
 
     static void append_parse_bind_desc_exec(

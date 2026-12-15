@@ -496,14 +496,19 @@ void record_publication_proof_v2(
     }
 
     // Acquire singleton transparency head FOR UPDATE only AFTER receipt ML-DSA-65 signing is done (halves global head lock hold time!).
-    {
-        auto hrows = db.query("SELECT seq, entry_sha384 FROM public.publication_transparency_head WHERE singleton FOR UPDATE");
-        if (!hrows.empty()) {
-            next_seq = hrows[0][0].as_i64() + 1;
-            auto pb = hrows[0][1].as_bytes();
-            if (pb.size() == 48) std::memcpy(prev_sha.data(), pb.data(), 48);
-        }
-    }
+    (void)db.query_each(
+        "SELECT seq, entry_sha384 FROM public.publication_transparency_head WHERE singleton FOR UPDATE",
+        {}, [&](const pg::PgRowView& rv) {
+            if (rv.size() < 2) return;
+            next_seq = rv.as_i64(0) + 1;
+            if (rv.is_binary(1)) {
+                auto pb = rv.as_bytes_view(1);
+                if (pb.size() == 48) std::memcpy(prev_sha.data(), pb.data(), 48);
+            } else {
+                auto pb = rv.as_bytes(1);
+                if (pb.size() == 48) std::memcpy(prev_sha.data(), pb.data(), 48);
+            }
+        });
 
     crypto::Sha384 eh;
     eh.update("fsusblog:transparency-entry:v3");
