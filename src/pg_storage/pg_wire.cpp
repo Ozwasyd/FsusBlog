@@ -1255,6 +1255,7 @@ struct PgConnection::Impl {
     PgConnectionConfig cfg;
     sys::BlockingSocket sock;
     std::unique_ptr<tls::Tls13TcpClient> tls_client;
+    std::vector<std::uint8_t> tls_rx_raw;
     std::vector<std::uint8_t> tls_rx_plain;
     std::size_t tls_rx_off = 0;
     std::vector<std::uint8_t> tls_tx_cipher;
@@ -1516,25 +1517,25 @@ struct PgConnection::Impl {
         }
         tls_rx_plain.clear();
         tls_rx_off = 0;
-        std::array<std::uint8_t, 16384> raw_buf;
+        if (tls_rx_raw.size() < 65536) tls_rx_raw.resize(65536);
         std::size_t direct_written = 0;
         while (direct_written == 0 && tls_rx_plain.empty()) {
             std::size_t n = 0;
             if (tls_tx_off < tls_tx_cipher.size()) {
                 auto rem_tx = std::span<const std::uint8_t>(tls_tx_cipher).subspan(tls_tx_off);
-                n = sock.read_with_pending_write(raw_buf, rem_tx, cfg.command_timeout_ms);
+                n = sock.read_with_pending_write(tls_rx_raw, rem_tx, cfg.command_timeout_ms);
                 tls_tx_off = tls_tx_cipher.size() - rem_tx.size();
                 if (tls_tx_off == tls_tx_cipher.size()) {
                     tls_tx_cipher.clear();
                     tls_tx_off = 0;
                 }
             } else {
-                n = sock.read_some(raw_buf);
+                n = sock.read_some(tls_rx_raw);
             }
             if (n == 0) return 0;
             tls_ctrl_tx.clear();
             if (!tls_client->feed_encrypted_into(
-                    std::span<const std::uint8_t>(raw_buf.data(), n),
+                    std::span<const std::uint8_t>(tls_rx_raw.data(), n),
                     dest.data(), direct_written, dest.size(), tls_rx_plain, tls_ctrl_tx)) {
                 throw PgError(std::format("PostgreSQL TLS record error: {}", tls_client->error()));
             }
@@ -1795,6 +1796,7 @@ struct PgConnection::Impl {
             }
         }
         tls_client = std::move(client);
+        tls_rx_raw.resize(65536);
         tls_rx_plain.reserve(16384);
         tls_tx_cipher.reserve(16384);
         tls_active = true;
@@ -2575,9 +2577,9 @@ PgConnection::QueryStep PgConnection::advance_query_nothrow(std::exception_ptr& 
                         conn.tls_rx_plain.clear();
                         conn.tls_rx_off = 0;
                         ++io_budget;
-                        std::array<std::uint8_t, 16384> raw_buf;
+                        if (conn.tls_rx_raw.size() < 65536) conn.tls_rx_raw.resize(65536);
                         bool blocked = false;
-                        const auto n = conn.sock.try_read(raw_buf, blocked);
+                        const auto n = conn.sock.try_read(conn.tls_rx_raw, blocked);
                         if (blocked) {
                             const bool tx_done = (state.written == conn.reusable_pkt.size() && conn.tls_tx_off == conn.tls_tx_cipher.size());
                             return tx_done ? QueryStep::NeedRead : QueryStep::NeedReadWrite;
@@ -2587,7 +2589,7 @@ PgConnection::QueryStep PgConnection::advance_query_nothrow(std::exception_ptr& 
                         const auto room = conn.rx.writable();
                         std::size_t direct_written = 0;
                         if (!conn.tls_client->feed_encrypted_into(
-                                std::span<const std::uint8_t>(raw_buf.data(), static_cast<std::size_t>(n)),
+                                std::span<const std::uint8_t>(conn.tls_rx_raw.data(), static_cast<std::size_t>(n)),
                                 room.data(), direct_written, room.size(),
                                 conn.tls_rx_plain, conn.tls_ctrl_tx)) {
                             return fail("PostgreSQL TLS stepped query decryption failed.");

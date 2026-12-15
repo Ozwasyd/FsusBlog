@@ -119,16 +119,26 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
     }, {RatePolicy::Command});
 
     router.add(Method::Get, wire::routes::Session, [&runtime](const http::Request& req) {
+        if (req.on_reactor_thread) {
+            auto auth = runtime.try_reader_cached_nonblocking(req);
+            if (auth.status == ServerRuntimeContext::CachedAuthStatus::Miss) return http::Response::defer_to_work_pool();
+            if (auth.actor) return make_site_session_response(runtime.capabilities, *auth.actor);
+            auto r = http::Response::aeds_error(401, "Authentication required.", {}, req.trace_id);
+            r.set_no_store();
+            return r;
+        }
         if (auto reader = runtime.optional_reader_pooled(req, pg::DbClass::AuthSession)) {
             return make_site_session_response(runtime.capabilities, *reader);
         }
         throw BusinessError(Rejection::Unauthorized, "Authentication required.");
-    }, {RatePolicy::Query});
+    }, {.rate_policy = RatePolicy::Query, .nonblocking_fast_path = true});
 
     router.add(Method::Get, wire::routes::SiteRefreshAuthority, [&runtime](const http::Request& req) {
         const auto& caps = runtime.capabilities;
         if (req.on_reactor_thread) {
-            if (req.cookie(caps.session_cookie_name()).has_value()) return http::Response::defer_to_work_pool();
+            auto auth = runtime.try_reader_cached_nonblocking(req);
+            if (auth.status == ServerRuntimeContext::CachedAuthStatus::Miss) return http::Response::defer_to_work_pool();
+            if (auth.actor) return make_site_session_response(caps, *auth.actor);
         } else if (auto reader = runtime.optional_reader_pooled(req, pg::DbClass::AuthSession)) {
             return make_site_session_response(caps, *reader);
         }
@@ -149,7 +159,7 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
         resp.set_header(wire::headers::CurrentSession, admin.session_id_hex);
         resp.set_header(wire::headers::AdminPermissionSession, admin.permission_session);
         return resp;
-    });
+    }, RatePolicy::Query, false, false, true);
 
     router.add(Method::Post, wire::routes::SignOut, [&runtime](const http::Request& req) {
         if (req.cookie(runtime.capabilities.session_cookie_name()).has_value()) {
@@ -1105,7 +1115,7 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
         if (runtime.capabilities.appearance_activation) resp.set_header(wire::headers::AdminAppearanceEnabled, "1");
         if (runtime.lease.root_comment_pow_installed()) resp.set_header(wire::headers::AdminRootCommentPowPolicy, "1");
         return resp;
-    });
+    }, RatePolicy::Query, false, false, true);
 
     // 5. Admin Operations, Risk Readiness, Cluster Status & Sign-In History
     add_admin_route(router, runtime, Method::Get, wire::routes::AdminOperationsStatus, [&runtime](pg::PgConnection& db, const AuthenticatedActor& admin, const http::Request&) {

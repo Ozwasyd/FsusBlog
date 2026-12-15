@@ -93,26 +93,68 @@ void parse_query_string(std::string_view raw, std::vector<std::pair<std::string,
 
 } // namespace
 
+namespace {
+
+[[nodiscard]] inline bool swar_iequals8(std::uint64_t wa, std::uint64_t wb) noexcept {
+    if (wa == wb) [[likely]] return true;
+    const std::uint64_t diff = wa ^ wb;
+    if ((diff & ~0x2020202020202020ULL) != 0) return false;
+    const std::uint64_t low = wa | 0x2020202020202020ULL;
+    const std::uint64_t low7 = low & 0x7F7F7F7F7F7F7F7FULL;
+    const std::uint64_t ge_a = (low7 + 0x1F1F1F1F1F1F1F1FULL) & 0x8080808080808080ULL;
+    const std::uint64_t gt_z = (low7 + 0x0505050505050505ULL) & 0x8080808080808080ULL;
+    const std::uint64_t not_letter = (~ge_a | gt_z | (low & 0x8080808080808080ULL)) & 0x8080808080808080ULL;
+    return ((diff << 2) & not_letter) == 0;
+}
+
+[[nodiscard]] inline bool swar_iequals4(std::uint32_t wa, std::uint32_t wb) noexcept {
+    if (wa == wb) [[likely]] return true;
+    const std::uint32_t diff = wa ^ wb;
+    if ((diff & ~0x20202020U) != 0) return false;
+    const std::uint32_t low = wa | 0x20202020U;
+    const std::uint32_t low7 = low & 0x7F7F7F7FU;
+    const std::uint32_t ge_a = (low7 + 0x1F1F1F1FU) & 0x80808080U;
+    const std::uint32_t gt_z = (low7 + 0x05050505U) & 0x80808080U;
+    const std::uint32_t not_letter = (~ge_a | gt_z | (low & 0x80808080U)) & 0x80808080U;
+    return ((diff << 2) & not_letter) == 0;
+}
+
+} // namespace
+
 bool ascii_iequals(std::string_view a, std::string_view b) noexcept {
     const std::size_t n = a.size();
     if (n != b.size()) return false;
     const auto* pa = reinterpret_cast<const std::uint8_t*>(a.data());
     const auto* pb = reinterpret_cast<const std::uint8_t*>(b.data());
-    std::size_t i = 0;
-    // 8-byte SWAR exact-equal fast skip (most header names have identical casing!)
-    while (i + 8 <= n) {
-        std::uint64_t wa, wb;
-        std::memcpy(&wa, pa + i, 8);
-        std::memcpy(&wb, pb + i, 8);
-        if (wa != wb) {
-            if (((wa ^ wb) & ~0x2020202020202020ULL) != 0) return false;
-            for (std::size_t k = 0; k < 8; ++k) {
-                if (AsciiLowerLut[pa[i + k]] != AsciiLowerLut[pb[i + k]]) return false;
-            }
+    if (n >= 8) {
+        std::size_t i = 0;
+        for (; i + 8 <= n; i += 8) {
+            std::uint64_t wa, wb;
+            std::memcpy(&wa, pa + i, 8);
+            std::memcpy(&wb, pb + i, 8);
+            if (!swar_iequals8(wa, wb)) return false;
         }
-        i += 8;
+        if (i < n) {
+            std::uint64_t wa, wb;
+            std::memcpy(&wa, pa + (n - 8), 8);
+            std::memcpy(&wb, pb + (n - 8), 8);
+            return swar_iequals8(wa, wb);
+        }
+        return true;
     }
-    for (; i < n; ++i) {
+    if (n >= 4) {
+        std::uint32_t wa, wb;
+        std::memcpy(&wa, pa, 4);
+        std::memcpy(&wb, pb, 4);
+        if (!swar_iequals4(wa, wb)) return false;
+        if (n > 4) {
+            std::memcpy(&wa, pa + (n - 4), 4);
+            std::memcpy(&wb, pb + (n - 4), 4);
+            return swar_iequals4(wa, wb);
+        }
+        return true;
+    }
+    for (std::size_t i = 0; i < n; ++i) {
         if (AsciiLowerLut[pa[i]] != AsciiLowerLut[pb[i]]) return false;
     }
     return true;
@@ -372,7 +414,14 @@ void Request::add_header_sv(std::string_view name, std::string_view value) {
     headers.emplace_back(std::string(name), std::string(value));
 }
 
-std::optional<std::string_view> Request::header(std::string_view name) const noexcept {
+std::optional<std::string_view> Request::header_slow(std::string_view name) const noexcept {
+    for (const auto& h : headers) {
+        if (ascii_iequals(h.name, name)) return h.value;
+    }
+    return std::nullopt;
+}
+
+std::optional<std::string_view> Request::header_indexed(std::string_view name) const noexcept {
     if (fast_hdr_indexed_) [[likely]] {
         const int slot = classify_fast_header(name);
         if (slot >= 0) {
@@ -381,10 +430,7 @@ std::optional<std::string_view> Request::header(std::string_view name) const noe
             return std::nullopt;
         }
     }
-    for (const auto& h : headers) {
-        if (ascii_iequals(h.name, name)) return h.value;
-    }
-    return std::nullopt;
+    return header_slow(name);
 }
 
 bool Request::accepts_gzip() const noexcept {
@@ -441,7 +487,15 @@ bool Request::accepts_gzip() const noexcept {
     return false;
 }
 
-Request::HeaderMatch Request::match_header(std::string_view name) const noexcept {
+Request::HeaderMatch Request::match_header_slow(std::string_view name) const noexcept {
+    HeaderMatch match;
+    for (const auto& h : headers) {
+        if (ascii_iequals(h.name, name) && match.count++ == 0) match.first = h.value;
+    }
+    return match;
+}
+
+Request::HeaderMatch Request::match_header_indexed(std::string_view name) const noexcept {
     if (fast_hdr_indexed_) [[likely]] {
         if (const int slot = classify_fast_header(name); slot >= 0) {
             const auto entry = fast_headers_[static_cast<std::size_t>(slot)];
@@ -449,11 +503,7 @@ Request::HeaderMatch Request::match_header(std::string_view name) const noexcept
             return {};
         }
     }
-    HeaderMatch match;
-    for (const auto& h : headers) {
-        if (ascii_iequals(h.name, name) && match.count++ == 0) match.first = h.value;
-    }
-    return match;
+    return match_header_slow(name);
 }
 
 std::optional<std::string_view> Request::cookie(std::string_view name) const noexcept {

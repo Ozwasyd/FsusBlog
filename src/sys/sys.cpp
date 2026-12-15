@@ -194,6 +194,15 @@ void set_thread_io_priority() noexcept {
 #endif
 }
 
+void set_thread_crypto_worker_priority() noexcept {
+#if defined(__APPLE__)
+    // Offload CPU-heavy PQ-TLS handshakes (ML-KEM-768 + ML-DSA-65) to P-cores below USER_INTERACTIVE reactors.
+    (void)::pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+#elif defined(__linux__)
+    (void)::setpriority(PRIO_PROCESS, 0, 0);
+#endif
+}
+
 void set_thread_worker_priority() noexcept {
 #if defined(__APPLE__)
     (void)::pthread_set_qos_class_self_np(QOS_CLASS_UTILITY, 0);

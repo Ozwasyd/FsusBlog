@@ -3810,6 +3810,24 @@ void SessionProjection::put_entry(
     ++sh.count;
 }
 
+SessionProjection::LookupResult SessionProjection::try_lookup(const std::array<std::uint8_t, 48>& digest) const noexcept {
+    const std::size_t h = hash_digest(digest);
+    const Shard& sh = shards_[h & (NumShards - 1)];
+    std::shared_lock lk(sh.mu, std::try_to_lock);
+    if (!lk.owns_lock()) [[unlikely]] return {false, std::nullopt};
+    const auto [idx, _] = find_slot(sh, digest, h);
+    if (idx == ~0u) return {false, std::nullopt};
+    const Slot& s = sh.slots[idx];
+    const std::int64_t now_ms = unix_ms_now();
+    if (now_ms >= s.cache_until_ms || (s.actor.has_value() && now_ms >= s.actor->expires_at_ms)) {
+        return {false, std::nullopt};
+    }
+    if (s.referenced.load(std::memory_order_relaxed) == 0) {
+        const_cast<Slot&>(s).referenced.store(1, std::memory_order_relaxed);
+    }
+    return {true, s.actor};
+}
+
 SessionProjection::LookupResult SessionProjection::lookup(const std::array<std::uint8_t, 48>& digest) const {
     const std::size_t h = hash_digest(digest);
     const Shard& sh = shards_[h & (NumShards - 1)];
@@ -3970,6 +3988,48 @@ void ServerRuntimeContext::precheck_admin_request(const http::Request& req) cons
             throw BusinessError(Rejection::Forbidden, "Invalid or missing administrator permission session binding.");
         }
     }
+}
+
+ServerRuntimeContext::CachedAuthResult ServerRuntimeContext::try_reader_cached_nonblocking(
+    const http::Request& req) const noexcept {
+    auto tok = req.cookie(capabilities.session_cookie_name());
+    auto dig_opt = tok ? crypto::hash_session_token_384(*tok) : std::nullopt;
+    if (!dig_opt) return {CachedAuthStatus::Hit, std::nullopt};
+    if (session_cache) {
+        auto cached = session_cache->try_lookup(*dig_opt);
+        if (cached.hit) return {CachedAuthStatus::Hit, std::move(cached.actor)};
+    }
+    return {CachedAuthStatus::Miss, std::nullopt};
+}
+
+ServerRuntimeContext::CachedAuthResult ServerRuntimeContext::try_admin_cached_nonblocking(
+    const http::Request& req,
+    bool require_permission_header) const noexcept {
+    if (!capabilities.admin_enabled) {
+        return {CachedAuthStatus::NotFound, std::nullopt};
+    }
+    auto tok = req.cookie(capabilities.session_cookie_name());
+    auto dig_opt = tok ? crypto::hash_session_token_384(*tok) : std::nullopt;
+    if (!dig_opt) {
+        return {CachedAuthStatus::Unauthorized, std::nullopt};
+    }
+    const auto digest = *dig_opt;
+    if (auto perm = req.header(wire::headers::AdminPermissionSession); perm && !perm->empty()) {
+        const std::string expected_perm = admin_permission_binding(digest);
+        if (perm->size() != expected_perm.size() || !crypto::fixed_time_equals(as_bytes(*perm), as_bytes(expected_perm))) {
+            return {CachedAuthStatus::Forbidden, std::nullopt};
+        }
+    }
+    if (!require_permission_header && session_cache) {
+        auto cached = session_cache->try_lookup(digest);
+        if (cached.hit) {
+            if (!cached.actor.has_value() || !cached.actor->is_admin) {
+                return {CachedAuthStatus::Unauthorized, std::nullopt};
+            }
+            return {CachedAuthStatus::Hit, std::move(cached.actor)};
+        }
+    }
+    return {CachedAuthStatus::Miss, std::nullopt};
 }
 
 std::optional<AuthenticatedActor> ServerRuntimeContext::optional_reader_pooled(

@@ -25,6 +25,7 @@ void fill_entropy(std::span<std::uint8_t> buf);
 [[nodiscard]] std::int32_t current_pid() noexcept;
 void install_termination_handlers(std::atomic<bool>* stop_flag) noexcept;
 void set_thread_io_priority() noexcept;
+void set_thread_crypto_worker_priority() noexcept;
 void set_thread_worker_priority() noexcept;
 
 inline constexpr std::size_t kMaxBatchWorkers = 16;

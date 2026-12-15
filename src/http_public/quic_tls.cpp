@@ -817,34 +817,35 @@ bool Tls13QuicServer::handle_client_finished(
     drbg::fill_random(age_add_bytes);
     const std::uint32_t age_add = read_u32_be(age_add_bytes.data());
 
-    tls::TlsSealedTicketPayload payload{};
-    payload.cipher = static_cast<std::uint16_t>(cipher_);
-    payload.pq_only = cfg_.pq_only;
-    payload.psk_len = hash_len_;
+    std::array<std::uint8_t, 48> psk{};
     hkdf_expand_label(std::span(res_master).first(hash_len_), "resumption", ticket_nonce,
-                      std::span(payload.psk).first(hash_len_));
-    payload.issued_s = steady_now_s();
-    payload.expires_s = payload.issued_s + static_cast<std::int64_t>(tls::kDefaultTlsTicketLifetimeS);
-    payload.age_add = age_add;
-    payload.alpn = negotiated_alpn_;
-    payload.sni = client_sni_;
+                      std::span(psk).first(hash_len_));
+    const std::int64_t issued_s = steady_now_s();
+    const std::int64_t expires_s = issued_s + static_cast<std::int64_t>(tls::kDefaultTlsTicketLifetimeS);
 
-    auto sealed_tkt = tls::seal_stateless_session_ticket(payload);
-    sec::secure_zero(payload.psk);
+    std::array<std::uint8_t, 4u + 19u + tls::kMaxSealedSessionTicketBytes + 2u> nst_msg;
+    const std::size_t sealed_len = tls::seal_stateless_session_ticket_into(
+        static_cast<std::uint16_t>(cipher_), cfg_.pq_only, std::span(psk).first(hash_len_),
+        issued_s, expires_s, age_add, negotiated_alpn_, client_sni_,
+        std::span<std::uint8_t>(nst_msg.data() + 4u + 19u, tls::kMaxSealedSessionTicketBytes));
+    sec::secure_zero(psk);
     sec::secure_zero(res_master);
     sec::secure_zero(master_secret_);
 
-    std::vector<std::uint8_t> nst_body;
-    nst_body.reserve(16 + sealed_tkt.size());
-    push_u32(nst_body, tls::kDefaultTlsTicketLifetimeS);
-    push_u32(nst_body, age_add);
-    nst_body.push_back(static_cast<std::uint8_t>(ticket_nonce.size()));
-    nst_body.insert(nst_body.end(), ticket_nonce.begin(), ticket_nonce.end());
-    push_u16(nst_body, static_cast<std::uint16_t>(sealed_tkt.size()));
-    nst_body.insert(nst_body.end(), sealed_tkt.begin(), sealed_tkt.end());
-    push_u16(nst_body, 0u); // Zero extensions (strictly NO early_data!)
-    auto nst_msg = wrap_hs_msg(kHsNewSessionTicket, nst_body);
-    out.app_crypto.insert(out.app_crypto.end(), nst_msg.begin(), nst_msg.end());
+    const std::size_t body_len = 19u + sealed_len + 2u;
+    std::uint8_t* p = nst_msg.data();
+    *p++ = kHsNewSessionTicket;
+    *p++ = static_cast<std::uint8_t>((body_len >> 16) & 0xFFu);
+    *p++ = static_cast<std::uint8_t>((body_len >> 8) & 0xFFu);
+    *p++ = static_cast<std::uint8_t>(body_len & 0xFFu);
+    write_u32_be(p, tls::kDefaultTlsTicketLifetimeS); p += 4;
+    write_u32_be(p, age_add); p += 4;
+    *p++ = static_cast<std::uint8_t>(ticket_nonce.size());
+    std::memcpy(p, ticket_nonce.data(), ticket_nonce.size()); p += ticket_nonce.size();
+    write_u16_be(p, static_cast<std::uint16_t>(sealed_len)); p += 2;
+    p += sealed_len;
+    write_u16_be(p, 0u); // Zero extensions (strictly NO early_data!)
+    out.app_crypto.insert(out.app_crypto.end(), nst_msg.data(), nst_msg.data() + 4u + body_len);
 
     state_ = State::Complete;
     out.handshake_complete = true;
