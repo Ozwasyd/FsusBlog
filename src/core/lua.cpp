@@ -360,19 +360,35 @@ struct FlatValArray {
     }
 };
 
-struct LuaTable {
+struct alignas(64) LuaTable {
     static constexpr std::size_t kMaxEntries = 65536;
     static constexpr std::uint32_t kEmptyBucket = 0xFFFFFFFFu;
     static constexpr std::uint32_t kTombstoneBucket = 0xFFFFFFFEu;
+    static constexpr std::uint8_t kFlagMt   = 1u << 0;
+    static constexpr std::uint8_t kFlagRo   = 1u << 1;
+    static constexpr std::uint8_t kFlagHash = 1u << 2;
     // Hot fields packed in first 48 bytes (single L1d cache line for op_GetTable / op_SetTable)
     FlatValArray array_part; // 1-indexed positive integers: key i -> array_part[i - 1]
     std::size_t array_non_nil = 0;
     LuaTable* metatable = nullptr;
+    std::uint8_t fast_flags = 0; // bit 0: has_mt, bit 1: read_only, bit 2: !hash_entries.empty()
     bool read_only = false;
     std::vector<std::pair<LuaVal, LuaVal>> hash_entries;
     // Flat open-addressed power-of-2 hash index (zero per-key malloc/free node chasing!)
     std::vector<std::uint32_t> hash_buckets;
     std::size_t hash_used_slots = 0; // live + tombstones
+
+    inline void set_metatable(LuaTable* mt) noexcept {
+        metatable = mt;
+        if (mt != nullptr) fast_flags |= kFlagMt;
+        else fast_flags &= static_cast<std::uint8_t>(~kFlagMt);
+    }
+
+    inline void set_read_only(bool ro) noexcept {
+        read_only = ro;
+        if (ro) fast_flags |= kFlagRo;
+        else fast_flags &= static_cast<std::uint8_t>(~kFlagRo);
+    }
 
     void reset_for_reuse(std::size_t reserve_arr = 0) {
         array_part.clear();
@@ -382,6 +398,7 @@ struct LuaTable {
         if (!hash_buckets.empty()) hash_buckets.clear();
         hash_used_slots = 0;
         metatable = nullptr;
+        fast_flags = 0;
         read_only = false;
     }
 
@@ -507,6 +524,7 @@ struct LuaTable {
             hash_entries[idx] = hash_entries[last];
         }
         hash_entries.pop_back();
+        if (hash_entries.empty()) fast_flags &= static_cast<std::uint8_t>(~kFlagHash);
     }
 
     void absorb_contiguous_hash_keys() {
@@ -576,6 +594,7 @@ struct LuaTable {
             if (!val.is_nil()) {
                 if (total_size() >= kMaxEntries) [[unlikely]] throw LuaError("Table size limit exceeded");
                 hash_entries.emplace_back(key, val);
+                fast_flags |= kFlagHash;
                 if (hash_entries.size() > kSmallHashLimit) promote_hash_index();
             }
             return;
@@ -593,6 +612,7 @@ struct LuaTable {
             if (total_size() >= kMaxEntries) [[unlikely]] throw LuaError("Table size limit exceeded");
             const std::size_t new_idx = hash_entries.size();
             hash_entries.emplace_back(key, val);
+            fast_flags |= kFlagHash;
             insert_bucket_entry(new_idx);
         }
     }
@@ -689,7 +709,8 @@ struct LuaFn {
     const LuaProto* proto = nullptr;
     std::vector<LuaVal*> upvals;
     NativeFn native = nullptr;
-    std::uint8_t native_kind = 0; // 1 = ipairs_iter, 2 = pairs_next
+    std::uint8_t native_kind = 0;    // 1 = ipairs_iter, 2 = pairs_next
+    std::uint8_t fast_leaf_call1 = 0;// 1 iff !native && proto && num_boxes==0 && !is_vararg && num_params==1
 };
 
 inline void ascii_lower_inplace(char* p, std::size_t n) noexcept {
@@ -785,6 +806,7 @@ struct LuaArena {
         f->upvals.clear();
         f->native = native;
         f->native_kind = native_kind;
+        f->fast_leaf_call1 = 0;
         return f;
     }
 
@@ -827,6 +849,7 @@ struct LuaArena {
                 t.hash_used_slots = 0;
                 t.array_non_nil = 0;
                 t.metatable = nullptr;
+                t.fast_flags = 0;
                 t.read_only = false;
             }
         }
@@ -869,6 +892,7 @@ void LuaTable::rawset_sv(std::string_view key, LuaVal val, LuaArena& arena) {
         if (!val.is_nil()) {
             if (total_size() >= kMaxEntries) [[unlikely]] throw LuaError("Table size limit exceeded");
             hash_entries.emplace_back(LuaVal{arena.new_string(key)}, val);
+            fast_flags |= kFlagHash;
             if (hash_entries.size() > kSmallHashLimit) promote_hash_index();
         }
         return;
@@ -886,6 +910,7 @@ void LuaTable::rawset_sv(std::string_view key, LuaVal val, LuaArena& arena) {
         if (total_size() >= kMaxEntries) [[unlikely]] throw LuaError("Table size limit exceeded");
         const std::size_t new_idx = hash_entries.size();
         hash_entries.emplace_back(LuaVal{arena.new_string(key)}, val);
+        fast_flags |= kFlagHash;
         insert_bucket_entry(new_idx);
     }
 }
@@ -953,6 +978,7 @@ enum class Op : std::uint8_t {
 
     NewTable,    // R[a] = new LuaTable (reserve b array)
     GetTable,    // R[a] = table_get(R[b], R[c])
+    GetTableAdd, // R[a] = R[a] + table_get(R[b], R[c])
     GetField,    // R[a] = table_get_sv(R[b], names[c])
     SetTable,    // table_set(R[a], R[b], R[c])
     SetField,    // table_set_sv(R[a], names[b], R[c])
@@ -963,6 +989,7 @@ enum class Op : std::uint8_t {
     Concat,
 
     AddK, SubK, MulK, ModK, // R[a] = R[b] op K[c] (fast numeric const ops)
+    AddImm, SubImm, MulImm, // R[a] = R[b] op int16_t(c) (zero consts[] load!)
 
     Not, Neg, BNot, Len,
 
@@ -978,6 +1005,7 @@ enum class Op : std::uint8_t {
     ForPrep,     // R[a]=cur, R[a+1]=stop, R[a+2]=step, R[a+3]=var; if done pc += sbx
     ForLoop,     // cur += step; if continuing { R[a+3]=cur; pc += sbx; }
     ForLoop1,    // cur += 1.0; if cur <= stop { R[a+3]=cur; pc += sbx; }
+    ForLoop1Fast,// cur += 1; if cur <= stop { pc += sbx; } (loop var aliased directly to R[a]!)
     TForCall,    // R[a]=iter, R[a+1]=state, R[a+2]=ctrl; flags=nvars; calls iter -> R[a+3..]; if nil pc += sbx else ctrl=R[a+3]
 
     Closure,     // R[a] = make closure from sub_protos[b]
@@ -986,7 +1014,10 @@ enum class Op : std::uint8_t {
     Call,        // call R[a](R[a+1..a+b]) -> c results into R[a..a+c-1] (b/c may be kMulti)
     Call1,       // R[a] = R[b](R[c]) (direct 1-arg 1-result call with zero setup/teardown Move!)
     JmpNeqK,     // if (!lua_eq(R[a], K[b])) pc += int16_t(c)
+    JmpNeqImm,   // if (!lua_eq(R[a], int16_t(b))) pc += int16_t(c)
     JmpModNeq0,  // if (lua_mod(R[a], K[b]) != 0.0) pc += int16_t(c)
+    RetAddImm,   // return R[a] + int16_t(b)
+    RetMulImm,   // return R[a] * int16_t(b)
     Return,      // return R[a..a+b-1] (b may be kMulti)
 };
 
@@ -1031,8 +1062,28 @@ struct FastModK {
     return FastModK{};
 }
 
+struct LuaVmState;
+struct ThreadedInstr;
+
+using LuaOpHandler = void (*)(
+    const ThreadedInstr* ip,
+    LuaVal* regs,
+    const LuaVal* consts,
+    std::ptrdiff_t steps_rem,
+    std::uint64_t ins_raw,
+    LuaVmState* st);
+
+struct ThreadedInstr {
+    LuaOpHandler fn = nullptr;
+    std::uint64_t raw = 0;
+};
+static_assert(sizeof(ThreadedInstr) == 16);
+
+[[nodiscard]] const LuaOpHandler* lua_op_table() noexcept;
+
 struct LuaProto {
     std::vector<Instr> code;
+    std::vector<ThreadedInstr> threaded;
     std::vector<LuaVal> consts;
     std::vector<FastModK> const_fastmod;
     std::deque<std::string> const_strings; // pointer-stable backing storage for string constants in consts
@@ -1585,10 +1636,26 @@ private:
     return e.kind == Expr::Kind::Call || e.kind == Expr::Kind::MethodCall || e.kind == Expr::Kind::Vararg;
 }
 
-void collect_nested_fn_idents_expr(const Expr& e, bool inside_fn, std::unordered_set<std::string>& out);
-void collect_nested_fn_idents_stmts(std::span<const StmtPtr> stmts, bool inside_fn, std::unordered_set<std::string>& out);
+struct FlatNameSet {
+    std::vector<std::string_view> items;
+    void insert(std::string_view s) {
+        for (std::string_view x : items) {
+            if (x == s) return;
+        }
+        items.push_back(s);
+    }
+    [[nodiscard]] bool contains(std::string_view s) const noexcept {
+        for (std::string_view x : items) {
+            if (x == s) return true;
+        }
+        return false;
+    }
+};
 
-void collect_nested_fn_idents_expr(const Expr& e, bool inside_fn, std::unordered_set<std::string>& out) {
+void collect_nested_fn_idents_expr(const Expr& e, bool inside_fn, FlatNameSet& out);
+void collect_nested_fn_idents_stmts(std::span<const StmtPtr> stmts, bool inside_fn, FlatNameSet& out);
+
+void collect_nested_fn_idents_expr(const Expr& e, bool inside_fn, FlatNameSet& out) {
     switch (e.kind) {
         case Expr::Kind::Ident:
             if (inside_fn) out.insert(e.op_or_name);
@@ -1619,7 +1686,7 @@ void collect_nested_fn_idents_expr(const Expr& e, bool inside_fn, std::unordered
     }
 }
 
-void collect_nested_fn_idents_stmts(std::span<const StmtPtr> stmts, bool inside_fn, std::unordered_set<std::string>& out) {
+void collect_nested_fn_idents_stmts(std::span<const StmtPtr> stmts, bool inside_fn, FlatNameSet& out) {
     for (const auto& s : stmts) {
         for (const auto& t : s->targets) collect_nested_fn_idents_expr(*t, inside_fn, out);
         for (const auto& v : s->values) collect_nested_fn_idents_expr(*v, inside_fn, out);
@@ -1636,20 +1703,161 @@ void collect_nested_fn_idents_stmts(std::span<const StmtPtr> stmts, bool inside_
     }
 }
 
+[[nodiscard]] inline bool try_exact_i16(const AstLit& lit, std::int16_t& out) noexcept {
+    if (!lit.is_num()) return false;
+    const double d = lit.num;
+    if (d >= -32768.0 && d <= 32767.0 && std::trunc(d) == d && !(d == 0.0 && std::signbit(d))) {
+        out = static_cast<std::int16_t>(d);
+        return true;
+    }
+    return false;
+}
+
+void collect_assigned_names_stmts(std::span<const StmtPtr> stmts, FlatNameSet& out) {
+    for (const auto& s : stmts) {
+        if (s->kind == Stmt::Kind::Assign) {
+            for (const auto& t : s->targets) {
+                if (t->kind == Expr::Kind::Ident) out.insert(t->op_or_name);
+            }
+        }
+        collect_assigned_names_stmts(s->body, out);
+        for (const auto& [ec, eb] : s->elseifs) {
+            (void)ec;
+            collect_assigned_names_stmts(eb, out);
+        }
+        collect_assigned_names_stmts(s->else_body, out);
+    }
+}
+
+[[nodiscard]] bool stmts_assign_var(std::span<const StmtPtr> stmts, std::string_view name) noexcept {
+    for (const auto& s : stmts) {
+        if (s->kind == Stmt::Kind::Assign) {
+            for (const auto& t : s->targets) {
+                if (t->kind == Expr::Kind::Ident && t->op_or_name == name) return true;
+            }
+        }
+        if (stmts_assign_var(s->body, name)) return true;
+        for (const auto& [ec, eb] : s->elseifs) {
+            (void)ec;
+            if (stmts_assign_var(eb, name)) return true;
+        }
+        if (stmts_assign_var(s->else_body, name)) return true;
+    }
+    return false;
+}
+
+[[nodiscard]] bool is_inlineable_leaf_expr(
+    const Expr& e, std::span<const std::string_view> allowed, std::string_view fn_name) noexcept {
+    switch (e.kind) {
+        case Expr::Kind::Lit:
+            return true;
+        case Expr::Kind::Ident: {
+            if (e.op_or_name == fn_name) return false;
+            for (auto a : allowed) if (a == e.op_or_name) return true;
+            return false;
+        }
+        case Expr::Kind::Unary:
+            return e.lhs && is_inlineable_leaf_expr(*e.lhs, allowed, fn_name);
+        case Expr::Kind::Binary:
+        case Expr::Kind::Index:
+            return e.lhs && e.rhs &&
+                   is_inlineable_leaf_expr(*e.lhs, allowed, fn_name) &&
+                   is_inlineable_leaf_expr(*e.rhs, allowed, fn_name);
+        default:
+            return false; // Reject Call, MethodCall, FnLit, TableLit, Vararg
+    }
+}
+
+[[nodiscard]] bool is_inlineable_leaf_stmts(
+    std::span<const StmtPtr> stmts, std::vector<std::string_view>& allowed,
+    std::string_view fn_name, std::string_view param_name, bool& param_assigned, std::size_t& stmt_budget) noexcept {
+    for (const auto& sp : stmts) {
+        if (++stmt_budget > 8) return false;
+        const Stmt& s = *sp;
+        switch (s.kind) {
+            case Stmt::Kind::LocalAssign:
+                if (s.names.size() != 1 || s.values.size() > 1) return false;
+                if (s.values.size() == 1 && !is_inlineable_leaf_expr(*s.values[0], allowed, fn_name)) return false;
+                allowed.push_back(s.names[0]);
+                break;
+            case Stmt::Kind::Assign:
+                if (s.targets.size() != 1 || s.values.size() != 1) return false;
+                if (s.targets[0]->kind != Expr::Kind::Ident) return false;
+                if (!is_inlineable_leaf_expr(*s.targets[0], allowed, fn_name)) return false;
+                if (!is_inlineable_leaf_expr(*s.values[0], allowed, fn_name)) return false;
+                if (s.targets[0]->op_or_name == param_name) param_assigned = true;
+                break;
+            case Stmt::Kind::DoBlock: {
+                const std::size_t mark = allowed.size();
+                if (!is_inlineable_leaf_stmts(s.body, allowed, fn_name, param_name, param_assigned, stmt_budget)) return false;
+                allowed.resize(mark);
+                break;
+            }
+            case Stmt::Kind::If: {
+                if (!s.cond || !is_inlineable_leaf_expr(*s.cond, allowed, fn_name)) return false;
+                const std::size_t m0 = allowed.size();
+                if (!is_inlineable_leaf_stmts(s.body, allowed, fn_name, param_name, param_assigned, stmt_budget)) return false;
+                allowed.resize(m0);
+                for (const auto& [ec, eb] : s.elseifs) {
+                    if (!ec || !is_inlineable_leaf_expr(*ec, allowed, fn_name)) return false;
+                    const std::size_t me = allowed.size();
+                    if (!is_inlineable_leaf_stmts(eb, allowed, fn_name, param_name, param_assigned, stmt_budget)) return false;
+                    allowed.resize(me);
+                }
+                if (!s.else_body.empty()) {
+                    const std::size_t me = allowed.size();
+                    if (!is_inlineable_leaf_stmts(s.else_body, allowed, fn_name, param_name, param_assigned, stmt_budget)) return false;
+                    allowed.resize(me);
+                }
+                break;
+            }
+            case Stmt::Kind::Return:
+                if (s.values.size() > 1) return false;
+                if (s.values.size() == 1 && !is_inlineable_leaf_expr(*s.values[0], allowed, fn_name)) return false;
+                break;
+            default:
+                return false;
+        }
+    }
+    return true;
+}
+
+[[nodiscard]] bool check_inlineable_leaf_fn(
+    const Expr& fn_expr, std::string_view fn_name, bool& param_assigned_out) noexcept {
+    if (fn_expr.fn_vararg || fn_expr.fn_params.size() != 1 || fn_expr.fn_body.empty() || fn_expr.fn_body.size() > 8) {
+        return false;
+    }
+    param_assigned_out = false;
+    std::vector<std::string_view> allowed;
+    allowed.reserve(8);
+    allowed.push_back(fn_expr.fn_params[0]);
+    std::size_t budget = 0;
+    return is_inlineable_leaf_stmts(fn_expr.fn_body, allowed, fn_name, fn_expr.fn_params[0], param_assigned_out, budget);
+}
+
 struct LuaCompiler {
     LuaCompiler* parent = nullptr;
     std::shared_ptr<LuaProto> proto = std::make_shared<LuaProto>();
-    std::unordered_set<std::string> captured_names;
+    FlatNameSet captured_names;
+    FlatNameSet assigned_names;
 
     struct LocalVar {
         std::string name;
         std::uint16_t slot = 0; // register if !boxed, else box index
         bool boxed = false;
+        const Expr* inline_leaf = nullptr;
+        bool inline_leaf_param_assigned = false;
     };
     std::vector<LocalVar> locals;
     std::vector<std::uint16_t> scope_marks;
     std::vector<std::uint16_t> reg_marks;
     std::uint16_t next_reg = 0;
+
+    struct InlineReturnCtx {
+        std::uint16_t dst = 0;
+        std::vector<std::size_t> end_jmps;
+    };
+    InlineReturnCtx* inline_ret = nullptr;
 
     struct LoopCtx {
         std::vector<std::size_t> break_jmps;
@@ -1728,7 +1936,7 @@ struct LuaCompiler {
     void patch_jmp(std::size_t jmp_pc, std::size_t target_pc) {
         std::int32_t offset = static_cast<std::int32_t>(target_pc) - static_cast<std::int32_t>(jmp_pc + 1);
         const Op op = proto->code[jmp_pc].op;
-        if (op == Op::JmpNeqK || op == Op::JmpModNeq0) {
+        if (op == Op::JmpNeqK || op == Op::JmpNeqImm || op == Op::JmpModNeq0) {
             if (offset < -32768 || offset > 32767) throw LuaError("Branch offset out of range");
             proto->code[jmp_pc].c = static_cast<std::uint16_t>(static_cast<std::int16_t>(offset));
         } else {
@@ -1747,6 +1955,12 @@ struct LuaCompiler {
                 std::uint16_t ki = add_const(cond.lhs->rhs->lit);
                 next_reg = saved;
                 return emit(Op::JmpModNeq0, lr, ki, 0);
+            }
+            std::int16_t imm16 = 0;
+            if (try_exact_i16(cond.rhs->lit, imm16)) {
+                std::uint16_t lr = compile_expr_any(*cond.lhs);
+                next_reg = saved;
+                return emit(Op::JmpNeqImm, lr, static_cast<std::uint16_t>(imm16), 0);
             }
             if (cond.rhs->lit.is_num() || cond.rhs->lit.is_nil() || cond.rhs->lit.is_bool() || cond.rhs->lit.is_str()) {
                 std::uint16_t lr = compile_expr_any(*cond.lhs);
@@ -1963,8 +2177,14 @@ struct LuaCompiler {
                     return;
                 }
                 std::uint16_t lr = compile_expr_any(*e.lhs);
-                // Specialized immediate-constant opcodes for hot arithmetic & equality
+                // Specialized immediate-int16 and immediate-constant opcodes for hot arithmetic & equality
                 if (e.rhs->kind == Expr::Kind::Lit && e.rhs->lit.is_num()) {
+                    std::int16_t imm16 = 0;
+                    if (try_exact_i16(e.rhs->lit, imm16)) {
+                        if (op == "+") { emit(Op::AddImm, dst, lr, static_cast<std::uint16_t>(imm16)); next_reg = saved; return; }
+                        if (op == "-") { emit(Op::SubImm, dst, lr, static_cast<std::uint16_t>(imm16)); next_reg = saved; return; }
+                        if (op == "*") { emit(Op::MulImm, dst, lr, static_cast<std::uint16_t>(imm16)); next_reg = saved; return; }
+                    }
                     if (op == "+") { emit(Op::AddK, dst, lr, add_const(e.rhs->lit)); next_reg = saved; return; }
                     if (op == "-") { emit(Op::SubK, dst, lr, add_const(e.rhs->lit)); next_reg = saved; return; }
                     if (op == "*") { emit(Op::MulK, dst, lr, add_const(e.rhs->lit)); next_reg = saved; return; }
@@ -2049,6 +2269,55 @@ struct LuaCompiler {
 
     void compile_call(const Expr& e, std::uint16_t dst, std::uint16_t nres) {
         const std::uint16_t saved = next_reg;
+        // Compile-time inlining for immutable, non-captured, pure tiny 1-arg leaf local functions
+        if (nres == 1 && e.args.size() == 1 && !is_multi_expr(*e.args[0]) &&
+            e.lhs->kind == Expr::Kind::Ident && inline_ret == nullptr) {
+            const LocalVar* leaf_lv = nullptr;
+            for (std::size_t li = locals.size(); li > 0; --li) {
+                if (locals[li - 1].name == e.lhs->op_or_name) {
+                    if (!locals[li - 1].boxed && locals[li - 1].inline_leaf != nullptr) {
+                        leaf_lv = &locals[li - 1];
+                    }
+                    break;
+                }
+            }
+            if (leaf_lv != nullptr) {
+                const Expr& fn_e = *leaf_lv->inline_leaf;
+                const bool param_mut = leaf_lv->inline_leaf_param_assigned;
+                push_scope();
+                std::uint16_t arg_r = 0;
+                if (!param_mut && e.args[0]->kind == Expr::Kind::Ident) {
+                    auto arv = resolve_var(e.args[0]->op_or_name);
+                    if (arv.kind == VarKind::LocalReg) {
+                        arg_r = arv.idx;
+                    } else {
+                        arg_r = alloc_reg();
+                        compile_expr_to(*e.args[0], arg_r);
+                    }
+                } else {
+                    arg_r = alloc_reg();
+                    compile_expr_to(*e.args[0], arg_r);
+                }
+                locals.push_back(LocalVar{fn_e.fn_params[0], arg_r, false});
+                if (fn_e.fn_body.size() == 1 && fn_e.fn_body[0]->kind == Stmt::Kind::Return) {
+                    const auto& ret_s = *fn_e.fn_body[0];
+                    if (ret_s.values.empty()) emit(Op::LoadNil, dst, 1);
+                    else compile_expr_to(*ret_s.values[0], dst);
+                } else {
+                    InlineReturnCtx ctx{dst, {}};
+                    inline_ret = &ctx;
+                    compile_stmts(fn_e.fn_body);
+                    inline_ret = nullptr;
+                    if (fn_e.fn_body.back()->kind != Stmt::Kind::Return) {
+                        emit(Op::LoadNil, dst, 1);
+                    }
+                    for (std::size_t rj : ctx.end_jmps) patch_jmp(rj, proto->code.size());
+                }
+                pop_scope();
+                next_reg = saved;
+                return;
+            }
+        }
         // Direct 1-arg 1-result Call1: zero setup/teardown Move instructions and safe for dst aliasing!
         if (nres == 1 && e.args.size() == 1 && !is_multi_expr(*e.args[0])) {
             const std::uint16_t fn_r = compile_expr_any(*e.lhs);
@@ -2160,7 +2429,8 @@ struct LuaCompiler {
                     const bool is_local_fn = (s.values.size() == 1 && s.values[0]->kind == Expr::Kind::FnLit);
                     if (is_local_fn) {
                         // Declare local BEFORE compiling function body so recursive self-calls resolve!
-                        const auto lv = declare_local(s.names[0]);
+                        auto& lv = declare_local(s.names[0]);
+                        const std::size_t lv_idx = locals.size() - 1;
                         if (lv.boxed) {
                             emit(Op::NewBox, lv.slot, kMulti);
                             const std::uint16_t saved = next_reg;
@@ -2170,6 +2440,12 @@ struct LuaCompiler {
                             next_reg = saved;
                         } else {
                             compile_expr_to(*s.values[0], lv.slot);
+                            bool param_mut = false;
+                            if (!assigned_names.contains(s.names[0]) &&
+                                check_inlineable_leaf_fn(*s.values[0], s.names[0], param_mut)) {
+                                locals[lv_idx].inline_leaf = s.values[0].get();
+                                locals[lv_idx].inline_leaf_param_assigned = param_mut;
+                            }
                         }
                         return;
                     }
@@ -2227,6 +2503,27 @@ struct LuaCompiler {
                     if (tgt.kind == Expr::Kind::Ident) {
                         auto rv = resolve_var(tgt.op_or_name);
                         if (rv.kind == VarKind::LocalReg) {
+                            // Superinstruction: acc = acc + tbl[idx] (or tbl[idx] + acc) -> Op::GetTableAdd!
+                            const auto& rhs = *s.values[0];
+                            if (rhs.kind == Expr::Kind::Binary && rhs.op_or_name == "+") {
+                                const Expr* idx_e = nullptr;
+                                if (rhs.lhs->kind == Expr::Kind::Ident && rhs.lhs->op_or_name == tgt.op_or_name &&
+                                    rhs.rhs->kind == Expr::Kind::Index &&
+                                    !(rhs.rhs->rhs->kind == Expr::Kind::Lit && rhs.rhs->rhs->lit.is_str())) {
+                                    idx_e = rhs.rhs.get();
+                                } else if (rhs.rhs->kind == Expr::Kind::Ident && rhs.rhs->op_or_name == tgt.op_or_name &&
+                                           rhs.lhs->kind == Expr::Kind::Index &&
+                                           !(rhs.lhs->rhs->kind == Expr::Kind::Lit && rhs.lhs->rhs->lit.is_str())) {
+                                    idx_e = rhs.lhs.get();
+                                }
+                                if (idx_e != nullptr) {
+                                    const std::uint16_t obj_r = compile_expr_any(*idx_e->lhs);
+                                    const std::uint16_t key_r = compile_expr_any(*idx_e->rhs);
+                                    emit(Op::GetTableAdd, rv.idx, obj_r, key_r);
+                                    next_reg = saved;
+                                    return;
+                                }
+                            }
                             compile_expr_to(*s.values[0], rv.idx);
                             next_reg = saved;
                             return;
@@ -2340,21 +2637,24 @@ struct LuaCompiler {
                 if (s.step_e) compile_expr_to(*s.step_e, static_cast<std::uint16_t>(base + 2));
                 else emit(Op::LoadK, static_cast<std::uint16_t>(base + 2), add_const_val(LuaVal{1.0}));
 
-                std::size_t jprep = emit_jmp(Op::ForPrep, base);
+                const bool boxed = captured_names.contains(s.names[0]);
+                const bool fast_single_reg = (!boxed && !s.step_e && !stmts_assign_var(s.body, s.names[0]));
+                std::size_t jprep = emit_jmp(Op::ForPrep, base, fast_single_reg ? 1u : 0u);
                 const std::size_t body_start = proto->code.size();
                 loops.emplace_back();
                 push_scope();
-                const bool boxed = captured_names.contains(s.names[0]);
                 if (boxed) {
                     std::uint16_t bidx = proto->num_boxes++;
                     emit(Op::NewBox, bidx, static_cast<std::uint16_t>(base + 3));
                     locals.push_back(LocalVar{s.names[0], bidx, true});
+                } else if (fast_single_reg) {
+                    locals.push_back(LocalVar{s.names[0], base, false});
                 } else {
                     locals.push_back(LocalVar{s.names[0], static_cast<std::uint16_t>(base + 3), false});
                 }
                 compile_stmts(s.body);
                 pop_scope();
-                std::size_t jloop = emit_jmp(s.step_e ? Op::ForLoop : Op::ForLoop1, base);
+                std::size_t jloop = emit_jmp(s.step_e ? Op::ForLoop : (fast_single_reg ? Op::ForLoop1Fast : Op::ForLoop1), base);
                 patch_jmp(jloop, body_start);
                 const std::size_t loop_end = proto->code.size();
                 patch_jmp(jprep, loop_end);
@@ -2402,6 +2702,13 @@ struct LuaCompiler {
             }
             case Stmt::Kind::Return: {
                 const std::uint16_t saved = next_reg;
+                if (inline_ret != nullptr) {
+                    if (s.values.empty()) emit(Op::LoadNil, inline_ret->dst, 1);
+                    else compile_expr_to(*s.values[0], inline_ret->dst);
+                    inline_ret->end_jmps.push_back(emit_jmp(Op::Jmp));
+                    next_reg = saved;
+                    return;
+                }
                 if (s.values.empty()) {
                     emit(Op::Return, 0, 0);
                     return;
@@ -2409,6 +2716,17 @@ struct LuaCompiler {
                 if (s.values.size() == 1 && !is_multi_expr(*s.values[0]) &&
                     !(s.values[0]->kind == Expr::Kind::Binary &&
                       (s.values[0]->op_or_name == "and" || s.values[0]->op_or_name == "or"))) {
+                    const auto& v = *s.values[0];
+                    if (v.kind == Expr::Kind::Binary && (v.op_or_name == "+" || v.op_or_name == "*") &&
+                        v.rhs->kind == Expr::Kind::Lit) {
+                        std::int16_t imm16 = 0;
+                        if (try_exact_i16(v.rhs->lit, imm16)) {
+                            const std::uint16_t lr = compile_expr_any(*v.lhs);
+                            emit(v.op_or_name == "+" ? Op::RetAddImm : Op::RetMulImm, lr, static_cast<std::uint16_t>(imm16), 0);
+                            next_reg = saved;
+                            return;
+                        }
+                    }
                     std::uint16_t r = compile_expr_any(*s.values[0]);
                     emit(Op::Return, r, 1);
                     next_reg = saved;
@@ -2445,6 +2763,7 @@ struct LuaCompiler {
         proto->num_params = static_cast<std::uint16_t>(params.size());
         proto->is_vararg = is_vararg;
         collect_nested_fn_idents_stmts(body, false, captured_names);
+        collect_assigned_names_stmts(body, assigned_names);
         // Parameters always start in registers 0..num_params-1 (zero-copy call convention!)
         for (std::uint16_t i = 0; i < proto->num_params; ++i) {
             std::uint16_t pr = alloc_reg();
@@ -2458,6 +2777,14 @@ struct LuaCompiler {
         }
         compile_stmts(body);
         emit(Op::Return, 0, 0);
+        const LuaOpHandler* const tbl = lua_op_table();
+        proto->threaded.reserve(proto->code.size());
+        for (const Instr& ins : proto->code) {
+            proto->threaded.push_back(ThreadedInstr{
+                tbl[static_cast<std::size_t>(ins.op)],
+                std::bit_cast<std::uint64_t>(ins),
+            });
+        }
         return proto;
     }
 };
@@ -2474,13 +2801,34 @@ struct CompiledChunkCache {
     };
     std::array<Entry, kSlots> slots{};
 
+    [[nodiscard]] static inline std::uint64_t fast_source_hash(std::string_view sv) noexcept {
+        const char* p = sv.data();
+        std::size_t n = sv.size();
+        std::uint64_t h = 0x9E3779B97F4A7C15ULL ^ (static_cast<std::uint64_t>(n) * 0xBF58476D1CE4E5B9ULL);
+        while (n >= 8) {
+            std::uint64_t w;
+            std::memcpy(&w, p, 8);
+            h ^= w;
+            h *= 0x94D049BB133111EBULL;
+            h ^= (h >> 31);
+            p += 8;
+            n -= 8;
+        }
+        std::uint64_t tail = 0;
+        if (n > 0) std::memcpy(&tail, p, n);
+        h ^= tail;
+        h *= 0xBF58476D1CE4E5B9ULL;
+        h ^= (h >> 27);
+        return h == 0 ? 1ULL : h;
+    }
+
     // Returns non-owning const LuaProto* on cached hit (zero atomic shared_ptr refcount traffic!).
     // For oversized (> 64 KiB) uncached scripts, keeps ownership in `overflow_owner`.
     const LuaProto* get_or_compile_ptr(std::string_view source, std::shared_ptr<const LuaProto>& overflow_owner) {
-        std::uint64_t h = static_cast<std::uint64_t>(TransparentStringHash{}(source));
-        if (h == 0) h = 1ULL;
+        const std::uint64_t h = fast_source_hash(source);
         Entry& e = slots[h & (kSlots - 1)];
-        if (e.hash == h && e.proto && e.source == source) [[likely]] {
+        if (e.hash == h && e.proto && e.source.size() == source.size() &&
+            std::memcmp(e.source.data(), source.data(), source.size()) == 0) [[likely]] {
             return e.proto.get();
         }
         auto toks = lex_lua(source);
@@ -2606,7 +2954,7 @@ void table_set_sv(const LuaVal& obj, std::string_view key, LuaVal val, LuaLimits
 struct VmFrame {
     const LuaProto* proto = nullptr;
     const LuaFn* fn = nullptr;
-    const Instr* ret_ip = nullptr;
+    const ThreadedInstr* ret_ip = nullptr;
     LuaVal* regs = nullptr;
     const LuaVal* consts = nullptr;
     std::size_t base = 0;
@@ -2624,7 +2972,7 @@ struct VmStackPool {
     std::array<VmFrame, MaxLuaRecursionDepth + 6> frames{};
     std::size_t active_top = 0;
     std::size_t active_fp = 0;
-    VmStackPool() { stack.assign(1024, LuaVal{}); }
+    VmStackPool() { stack.assign(256, LuaVal{}); }
 };
 
 struct LuaThreadRuntime {
@@ -2633,9 +2981,18 @@ struct LuaThreadRuntime {
     VmStackPool pool;
 };
 
-inline LuaThreadRuntime& tls_lua_runtime() {
+thread_local LuaThreadRuntime* g_lua_rt_ptr = nullptr;
+
+[[gnu::noinline]] LuaThreadRuntime* init_lua_runtime() {
     thread_local LuaThreadRuntime rt;
-    return rt;
+    g_lua_rt_ptr = &rt;
+    return &rt;
+}
+
+[[gnu::always_inline]] inline LuaThreadRuntime& tls_lua_runtime() {
+    LuaThreadRuntime* p = g_lua_rt_ptr;
+    if (!p) [[unlikely]] p = init_lua_runtime();
+    return *p;
 }
 
 struct LuaArenaScope {
@@ -2750,7 +3107,7 @@ struct LuaVmState {
         const LuaProto* fpr = fn->proto;
         f.proto = fpr;
         f.fn = fn;
-        f.ret_ip = fpr->code.data();
+        f.ret_ip = fpr->threaded.data();
         f.consts = fpr->consts.data();
         f.base = base;
         f.ret_slot = ret_slot;
@@ -2789,16 +3146,6 @@ struct LuaVmState {
     }
 };
 
-using LuaOpHandler = void (*)(
-    const Instr* ip,
-    LuaVal* regs,
-    const LuaVal* consts,
-    std::ptrdiff_t steps_rem,
-    std::uint64_t ins_raw,
-    LuaVmState* st);
-
-extern const LuaOpHandler kLuaOpTable[static_cast<std::size_t>(Op::Return) + 1];
-
 #if defined(__clang__) && __has_cpp_attribute(clang::musttail)
 #define LUA_MUSTTAIL [[clang::musttail]]
 #else
@@ -2806,13 +3153,12 @@ extern const LuaOpHandler kLuaOpTable[static_cast<std::size_t>(Op::Return) + 1];
 #endif
 
 #define LUA_DISPATCH_ARGS \
-    const Instr* ip, LuaVal* regs, const LuaVal* consts, std::ptrdiff_t steps_rem, std::uint64_t ins_raw, LuaVmState* st
+    const ThreadedInstr* ip, LuaVal* regs, const LuaVal* consts, std::ptrdiff_t steps_rem, std::uint64_t ins_raw, LuaVmState* st
 
-#define LUA_NEXT()                                                                                  \
-    do {                                                                                            \
-        const std::uint64_t next_raw_ = std::bit_cast<std::uint64_t>(*ip);                          \
-        const std::size_t next_op_ = static_cast<std::size_t>(std::bit_cast<Instr>(next_raw_).op);  \
-        LUA_MUSTTAIL return kLuaOpTable[next_op_](ip + 1, regs, consts, steps_rem, next_raw_, st);  \
+#define LUA_NEXT()                                                                    \
+    do {                                                                              \
+        const ThreadedInstr next_ = *ip;                                              \
+        LUA_MUSTTAIL return next_.fn(ip + 1, regs, consts, steps_rem, next_.raw, st); \
     } while (0)
 
 [[gnu::always_inline]] inline void lua_clear_owned(LuaVmState* st, std::uint16_t r) noexcept {
@@ -2952,18 +3298,43 @@ extern const LuaOpHandler kLuaOpTable[static_cast<std::size_t>(Op::Return) + 1];
     LUA_NEXT();
 }
 
+[[gnu::noinline]] static void op_GetTableAdd_slow(LUA_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    st->cf->ret_ip = ip;
+    st->sync_steps(steps_rem);
+    const LuaVal v = table_get(regs[ins.b], regs[ins.c], *st->lim, *st->globals);
+    st->refresh_stack_ptrs();
+    regs = st->cf->regs;
+    lua_clear_owned(st, ins.a);
+    const LuaVal la = regs[ins.a];
+    if (LuaVal::both_int(la, v)) {
+        std::int32_t r;
+        if (!__builtin_add_overflow(la.as_int_unchecked(), v.as_int_unchecked(), &r)) {
+            regs[ins.a].set_int(r);
+        } else {
+            regs[ins.a].set_num_fast(static_cast<double>(la.as_int_unchecked()) + static_cast<double>(v.as_int_unchecked()));
+        }
+    } else {
+        regs[ins.a].set_num(la.as_num() + v.as_num());
+    }
+    steps_rem = st->reload_steps();
+    LUA_NEXT();
+}
+
 [[gnu::noinline]] static void op_Arith_slow(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     st->sync_steps(steps_rem);
     const double lv = regs[ins.b].as_num();
-    const double rv = (ins.op == Op::AddK || ins.op == Op::SubK || ins.op == Op::MulK || ins.op == Op::ModK)
-        ? consts[ins.c].as_num_unchecked()
-        : regs[ins.c].as_num();
+    const double rv = (ins.op == Op::AddImm || ins.op == Op::SubImm || ins.op == Op::MulImm)
+        ? static_cast<double>(static_cast<std::int16_t>(ins.c))
+        : ((ins.op == Op::AddK || ins.op == Op::SubK || ins.op == Op::MulK || ins.op == Op::ModK)
+            ? consts[ins.c].as_num_unchecked()
+            : regs[ins.c].as_num());
     double out = 0.0;
     switch (ins.op) {
-        case Op::Add: case Op::AddK: out = lv + rv; break;
-        case Op::Sub: case Op::SubK: out = lv - rv; break;
-        case Op::Mul: case Op::MulK: out = lv * rv; break;
+        case Op::Add: case Op::AddK: case Op::AddImm: out = lv + rv; break;
+        case Op::Sub: case Op::SubK: case Op::SubImm: out = lv - rv; break;
+        case Op::Mul: case Op::MulK: case Op::MulImm: out = lv * rv; break;
         case Op::Div: out = lv / rv; break;
         case Op::IDiv: out = std::floor(lv / rv); break;
         case Op::Mod: case Op::ModK: out = lua_mod(lv, rv); break;
@@ -3218,7 +3589,7 @@ extern const LuaOpHandler kLuaOpTable[static_cast<std::size_t>(Op::Return) + 1];
     st->pr = cpr;
     st->fastmod = cpr->const_fastmod.data();
     st->owned_str_mask = 0;
-    ip = cpr->code.data();
+    ip = cpr->threaded.data();
     consts = nf->consts;
     regs = nf->regs;
     LUA_NEXT();
@@ -3274,7 +3645,7 @@ extern const LuaOpHandler kLuaOpTable[static_cast<std::size_t>(Op::Return) + 1];
     st->pr = cpr;
     st->fastmod = cpr->const_fastmod.data();
     st->owned_str_mask = 0;
-    ip = cpr->code.data();
+    ip = cpr->threaded.data();
     consts = nf->consts;
     regs = nf->regs;
     LUA_NEXT();
@@ -3331,7 +3702,55 @@ extern const LuaOpHandler kLuaOpTable[static_cast<std::size_t>(Op::Return) + 1];
     LUA_NEXT();
 }
 
-// --- 62 Register-Pinned Zero-Frame Tail-Call Opcode Handlers ---
+[[gnu::noinline]] static void op_RetArithImm_slow(LUA_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    st->sync_steps(steps_rem);
+    const double lv = regs[ins.a].as_num();
+    const double rv = static_cast<double>(static_cast<std::int16_t>(ins.b));
+    LuaVal res;
+    res.set_num(ins.op == Op::RetAddImm ? (lv + rv) : (lv * rv));
+    st->owned_str_mask = 0;
+    VmFrame* cf = st->cf;
+    if (cf == st->entry_cf) {
+        if (st->ret_multi != nullptr) st->ret_multi->push_back(res);
+        else st->ret_single = res;
+        return;
+    }
+    const std::uint16_t ret_slot = cf->ret_slot;
+    const std::uint16_t want = cf->want_res;
+    if (st->pr->num_boxes != 0) cf->boxes.clear();
+    if (st->pr->is_vararg) cf->varargs.clear();
+    VmFrame* caller = cf - 1;
+    st->owned_str_mask = caller->owned_str_mask;
+    LuaVal* cregs = caller->regs;
+    if (want == kMulti) {
+        if (st->owned_str_mask != 0ULL && ret_slot < 64) {
+            st->owned_str_mask &= ((1ULL << ret_slot) - 1ULL);
+        }
+        st->ensure_stack(caller->base + ret_slot + 5);
+        cregs = caller->regs;
+        cregs[ret_slot] = res;
+        caller->open_top = caller->base + ret_slot + 1;
+    } else if (want > 0) {
+        lua_clear_owned(st, ret_slot);
+        cregs[ret_slot] = res;
+        for (std::uint16_t i = 1; i < want; ++i) {
+            lua_clear_owned(st, static_cast<std::uint16_t>(ret_slot + i));
+            cregs[ret_slot + i].set_nil();
+        }
+    }
+    const LuaProto* caller_pr = caller->proto;
+    st->cf = caller;
+    st->pr = caller_pr;
+    st->fastmod = caller_pr->const_fastmod.data();
+    steps_rem = st->reload_steps();
+    ip = caller->ret_ip;
+    consts = caller->consts;
+    regs = cregs;
+    LUA_NEXT();
+}
+
+// --- Register-Pinned Zero-Frame Direct-Threaded Opcode Handlers ---
 static void op_LoadNil(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     for (std::uint16_t i = 0; i < ins.b; ++i) {
@@ -3439,6 +3858,33 @@ static void op_GetTable(LUA_DISPATCH_ARGS) {
     }
     LUA_MUSTTAIL return op_GetTable_slow(ip, regs, consts, steps_rem, ins_raw, st);
 }
+static void op_GetTableAdd(LUA_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    const LuaVal obj = regs[ins.b];
+    const LuaVal key = regs[ins.c];
+    const LuaVal acc = regs[ins.a];
+    if (obj.is_table() && key.is_int()) [[likely]] {
+        const auto& t = *obj.as_table_unchecked();
+        const std::uint32_t idx0 = static_cast<std::uint32_t>(key.as_int_unchecked()) - 1u;
+        if (idx0 < t.array_part.len) [[likely]] {
+            const LuaVal v = t.array_part.ptr[idx0];
+            if (LuaVal::both_int(acc, v)) [[likely]] {
+                std::int32_t r;
+                if (!__builtin_add_overflow(acc.as_int_unchecked(), v.as_int_unchecked(), &r)) [[likely]] {
+                    regs[ins.a].set_int(r);
+                    LUA_NEXT();
+                }
+                regs[ins.a].set_num_fast(static_cast<double>(acc.as_int_unchecked()) + static_cast<double>(v.as_int_unchecked()));
+                LUA_NEXT();
+            }
+            if (acc.is_num() && v.is_num()) [[likely]] {
+                regs[ins.a].set_num(acc.as_num_unchecked() + v.as_num_unchecked());
+                LUA_NEXT();
+            }
+        }
+    }
+    LUA_MUSTTAIL return op_GetTableAdd_slow(ip, regs, consts, steps_rem, ins_raw, st);
+}
 static void op_GetField(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     lua_clear_owned(st, ins.a);
@@ -3455,19 +3901,23 @@ static void op_SetTable(LUA_DISPATCH_ARGS) {
     const LuaVal val = regs[ins.c];
     if (obj.is_table() && key.is_int()) [[likely]] {
         auto& t = *obj.as_table_unchecked();
-        if (!t.metatable && !t.read_only) [[likely]] {
-            const std::uint32_t idx0 = static_cast<std::uint32_t>(key.as_int_unchecked()) - 1u;
-            const std::uint32_t asz = t.array_part.len;
-            if (idx0 == asz && !val.is_nil() && t.hash_entries.empty() && asz < t.array_part.cap) [[likely]] {
+        const std::uint32_t idx0 = static_cast<std::uint32_t>(key.as_int_unchecked()) - 1u;
+        const std::uint32_t asz = t.array_part.len;
+        if (t.fast_flags == 0u && !val.is_nil()) [[likely]] {
+            if (idx0 == asz && asz < t.array_part.cap) [[likely]] {
                 t.array_part.ptr[asz] = val;
                 t.array_part.len = asz + 1u;
                 ++t.array_non_nil;
                 LUA_NEXT();
             }
-            if (idx0 < asz && !val.is_nil() && !t.array_part.ptr[idx0].is_nil()) [[likely]] {
+            if (idx0 < asz && !t.array_part.ptr[idx0].is_nil()) [[likely]] {
                 t.array_part.ptr[idx0] = val;
                 LUA_NEXT();
             }
+        } else if ((t.fast_flags & (LuaTable::kFlagMt | LuaTable::kFlagRo)) == 0u &&
+                   idx0 < asz && !val.is_nil() && !t.array_part.ptr[idx0].is_nil()) {
+            t.array_part.ptr[idx0] = val;
+            LUA_NEXT();
         }
     }
     LUA_MUSTTAIL return op_SetTable_slow(ip, regs, consts, steps_rem, ins_raw, st);
@@ -3723,6 +4173,63 @@ static void op_ModK(LUA_DISPATCH_ARGS) {
     }
     LUA_MUSTTAIL return op_Arith_slow(ip, regs, consts, steps_rem, ins_raw, st);
 }
+static void op_AddImm(LUA_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    const LuaVal lb = regs[ins.b];
+    const std::int32_t imm = static_cast<std::int16_t>(ins.c);
+    if (lb.is_int()) [[likely]] {
+        std::int32_t r;
+        if (!__builtin_add_overflow(lb.as_int_unchecked(), imm, &r)) [[likely]] {
+            regs[ins.a].set_int(r);
+            LUA_NEXT();
+        }
+        regs[ins.a].set_num_fast(static_cast<double>(lb.as_int_unchecked()) + static_cast<double>(imm));
+        LUA_NEXT();
+    }
+    if (lb.is_num()) [[likely]] {
+        regs[ins.a].set_num(lb.as_num_unchecked() + static_cast<double>(imm));
+        LUA_NEXT();
+    }
+    LUA_MUSTTAIL return op_Arith_slow(ip, regs, consts, steps_rem, ins_raw, st);
+}
+static void op_SubImm(LUA_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    const LuaVal lb = regs[ins.b];
+    const std::int32_t imm = static_cast<std::int16_t>(ins.c);
+    if (lb.is_int()) [[likely]] {
+        std::int32_t r;
+        if (!__builtin_sub_overflow(lb.as_int_unchecked(), imm, &r)) [[likely]] {
+            regs[ins.a].set_int(r);
+            LUA_NEXT();
+        }
+        regs[ins.a].set_num_fast(static_cast<double>(lb.as_int_unchecked()) - static_cast<double>(imm));
+        LUA_NEXT();
+    }
+    if (lb.is_num()) [[likely]] {
+        regs[ins.a].set_num(lb.as_num_unchecked() - static_cast<double>(imm));
+        LUA_NEXT();
+    }
+    LUA_MUSTTAIL return op_Arith_slow(ip, regs, consts, steps_rem, ins_raw, st);
+}
+static void op_MulImm(LUA_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    const LuaVal lb = regs[ins.b];
+    const std::int32_t imm = static_cast<std::int16_t>(ins.c);
+    if (lb.is_int()) [[likely]] {
+        std::int32_t r;
+        if (!__builtin_mul_overflow(lb.as_int_unchecked(), imm, &r)) [[likely]] {
+            regs[ins.a].set_int(r);
+            LUA_NEXT();
+        }
+        regs[ins.a].set_num_fast(static_cast<double>(lb.as_int_unchecked()) * static_cast<double>(imm));
+        LUA_NEXT();
+    }
+    if (lb.is_num()) [[likely]] {
+        regs[ins.a].set_num(lb.as_num_unchecked() * static_cast<double>(imm));
+        LUA_NEXT();
+    }
+    LUA_MUSTTAIL return op_Arith_slow(ip, regs, consts, steps_rem, ins_raw, st);
+}
 static void op_Not(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     regs[ins.a].set_bool(!regs[ins.b].truthy());
@@ -3896,7 +4403,7 @@ static void op_ForPrep(LUA_DISPATCH_ARGS) {
             LUA_MUSTTAIL return op_ForPrep_slow(ip, regs, consts, steps_rem, ins_raw, st);
         }
         if ((ist > 0 && ic <= is) || (ist < 0 && ic >= is)) [[likely]] {
-            regs[ins.a + 3] = r0;
+            if (ins.flags == 0) regs[ins.a + 3] = r0;
         } else {
             ip += ins.sbx();
         }
@@ -3942,6 +4449,26 @@ static void op_ForLoop1(LUA_DISPATCH_ARGS) {
             const LuaVal nv = LuaVal::from_int(cur + 1);
             regs[ins.a] = nv;
             regs[ins.a + 3] = nv;
+            const std::int32_t off = ins.sbx();
+            ip += off;
+            steps_rem -= (static_cast<std::ptrdiff_t>(-off) + 1);
+            if (steps_rem <= 0) [[unlikely]] {
+                LUA_MUSTTAIL return op_StepCheck_slow(ip, regs, consts, steps_rem, ins_raw, st);
+            }
+        }
+        LUA_NEXT();
+    }
+    LUA_MUSTTAIL return op_ForLoop1_slow(ip, regs, consts, steps_rem, ins_raw, st);
+}
+static void op_ForLoop1Fast(LUA_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    const LuaVal r0 = regs[ins.a];
+    const LuaVal r1 = regs[ins.a + 1];
+    if (LuaVal::both_int(r0, r1)) [[likely]] {
+        const std::int32_t cur = r0.as_int_unchecked();
+        const std::int32_t stop = r1.as_int_unchecked();
+        if (cur < stop) [[likely]] {
+            regs[ins.a].set_int(cur + 1);
             const std::int32_t off = ins.sbx();
             ip += off;
             steps_rem -= (static_cast<std::ptrdiff_t>(-off) + 1);
@@ -4026,6 +4553,7 @@ static void op_Closure(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const LuaProto* sub = st->pr->sub_protos[ins.b].get();
     LuaFn* fn = st->arena->new_fn(sub, nullptr);
+    fn->fast_leaf_call1 = (sub->num_boxes == 0 && !sub->is_vararg && sub->num_params == 1) ? 1u : 0u;
     if (!sub->upval_descs.empty()) {
         fn->upvals.reserve(sub->upval_descs.size());
         for (const auto& ud : sub->upval_descs) {
@@ -4121,7 +4649,7 @@ static void op_Call(LUA_DISPATCH_ARGS) {
     st->cf = nf;
     st->pr = cpr;
     st->fastmod = cpr->const_fastmod.data();
-    ip = cpr->code.data();
+    ip = cpr->threaded.data();
     consts = cconsts;
     regs = new_regs;
     LUA_NEXT();
@@ -4136,11 +4664,10 @@ static void op_Call1(LUA_DISPATCH_ARGS) {
     const LuaFn* fn = callee.as_fn_unchecked();
     VmFrame* cf = st->cf;
     VmFrame* nf = cf + 1;
-    const LuaProto* cpr = fn->proto;
-    if (fn->native || nf >= st->frames_limit || steps_rem <= 4 ||
-        cpr->num_boxes != 0 || cpr->is_vararg || cpr->num_params != 1) [[unlikely]] {
+    if (!fn->fast_leaf_call1 || nf >= st->frames_limit || steps_rem <= 4) [[unlikely]] {
         LUA_MUSTTAIL return op_Call1_slow(ip, regs, consts, steps_rem, ins_raw, st);
     }
+    const LuaProto* cpr = fn->proto;
     LuaVal* new_regs = regs + st->pr->max_regs;
     LuaVal* need_hw = new_regs + cpr->max_regs + 4;
     if (need_hw > st->stack_end) [[unlikely]] {
@@ -4166,7 +4693,7 @@ static void op_Call1(LUA_DISPATCH_ARGS) {
     st->cf = nf;
     st->pr = cpr;
     st->fastmod = cpr->const_fastmod.data();
-    ip = cpr->code.data();
+    ip = cpr->threaded.data();
     consts = cconsts;
     regs = new_regs;
     LUA_NEXT();
@@ -4180,6 +4707,17 @@ static void op_JmpNeqK(LUA_DISPATCH_ARGS) {
         LUA_NEXT();
     }
     LUA_MUSTTAIL return op_JmpNeqK_slow(ip, regs, consts, steps_rem, ins_raw, st);
+}
+static void op_JmpNeqImm(LUA_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    const LuaVal la = regs[ins.a];
+    const std::int32_t imm = static_cast<std::int16_t>(ins.b);
+    if (la.is_int()) [[likely]] {
+        if (la.as_int_unchecked() != imm) ip += static_cast<std::int16_t>(ins.c);
+        LUA_NEXT();
+    }
+    if (!lua_eq(la, LuaVal::from_int(imm))) ip += static_cast<std::int16_t>(ins.c);
+    LUA_NEXT();
 }
 static void op_JmpModNeq0(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
@@ -4195,6 +4733,62 @@ static void op_JmpModNeq0(LUA_DISPATCH_ARGS) {
         }
     }
     LUA_MUSTTAIL return op_JmpModNeq0_slow(ip, regs, consts, steps_rem, ins_raw, st);
+}
+static void op_RetAddImm(LUA_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    VmFrame* cf = st->cf;
+    const LuaVal la = regs[ins.a];
+    if (cf->fast_ret1 && la.is_int()) [[likely]] {
+        std::int32_t r;
+        const std::int32_t imm = static_cast<std::int16_t>(ins.b);
+        if (!__builtin_add_overflow(la.as_int_unchecked(), imm, &r)) [[likely]] {
+            VmFrame* caller = cf - 1;
+            LuaVal* cregs = caller->regs;
+            const std::uint64_t cmask = caller->owned_str_mask;
+            st->owned_str_mask = cmask;
+            if (cmask != 0ULL) [[unlikely]] {
+                if (cf->ret_slot < 64) st->owned_str_mask = cmask & ~(1ULL << cf->ret_slot);
+            }
+            cregs[cf->ret_slot].set_int(r);
+            const LuaProto* caller_pr = caller->proto;
+            st->cf = caller;
+            st->pr = caller_pr;
+            st->fastmod = caller_pr->const_fastmod.data();
+            ip = caller->ret_ip;
+            consts = caller->consts;
+            regs = cregs;
+            LUA_NEXT();
+        }
+    }
+    LUA_MUSTTAIL return op_RetArithImm_slow(ip, regs, consts, steps_rem, ins_raw, st);
+}
+static void op_RetMulImm(LUA_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    VmFrame* cf = st->cf;
+    const LuaVal la = regs[ins.a];
+    if (cf->fast_ret1 && la.is_int()) [[likely]] {
+        std::int32_t r;
+        const std::int32_t imm = static_cast<std::int16_t>(ins.b);
+        if (!__builtin_mul_overflow(la.as_int_unchecked(), imm, &r)) [[likely]] {
+            VmFrame* caller = cf - 1;
+            LuaVal* cregs = caller->regs;
+            const std::uint64_t cmask = caller->owned_str_mask;
+            st->owned_str_mask = cmask;
+            if (cmask != 0ULL) [[unlikely]] {
+                if (cf->ret_slot < 64) st->owned_str_mask = cmask & ~(1ULL << cf->ret_slot);
+            }
+            cregs[cf->ret_slot].set_int(r);
+            const LuaProto* caller_pr = caller->proto;
+            st->cf = caller;
+            st->pr = caller_pr;
+            st->fastmod = caller_pr->const_fastmod.data();
+            ip = caller->ret_ip;
+            consts = caller->consts;
+            regs = cregs;
+            LUA_NEXT();
+        }
+    }
+    LUA_MUSTTAIL return op_RetArithImm_slow(ip, regs, consts, steps_rem, ins_raw, st);
 }
 static void op_Return(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
@@ -4224,17 +4818,23 @@ const LuaOpHandler kLuaOpTable[static_cast<std::size_t>(Op::Return) + 1] = {
     &op_LoadNil, &op_LoadBool, &op_LoadK, &op_Move,
     &op_GetGlobal, &op_SetGlobal,
     &op_NewBox, &op_LoadBox, &op_StoreBox, &op_GetUpval, &op_SetUpval,
-    &op_NewTable, &op_GetTable, &op_GetField, &op_SetTable, &op_SetField, &op_SetList,
+    &op_NewTable, &op_GetTable, &op_GetTableAdd, &op_GetField, &op_SetTable, &op_SetField, &op_SetList,
     &op_Add, &op_Sub, &op_Mul, &op_Div, &op_IDiv, &op_Mod, &op_Pow,
     &op_BitOp, &op_BitOp, &op_BitOp, &op_BitOp, &op_BitOp, &op_Concat,
     &op_AddK, &op_SubK, &op_MulK, &op_ModK,
+    &op_AddImm, &op_SubImm, &op_MulImm,
     &op_Not, &op_Neg, &op_BitOp, &op_Len,
     &op_Eq, &op_Neq, &op_Lt, &op_Le, &op_Gt, &op_Ge, &op_EqK,
     &op_Jmp, &op_JmpFalse, &op_JmpTrue, &op_JmpFalse, &op_JmpTrue,
-    &op_ForPrep, &op_ForLoop, &op_ForLoop1, &op_TForCall,
-    &op_Closure, &op_Vararg, &op_MethodPrep, &op_Call, &op_Call1, &op_JmpNeqK, &op_JmpModNeq0, &op_Return,
+    &op_ForPrep, &op_ForLoop, &op_ForLoop1, &op_ForLoop1Fast, &op_TForCall,
+    &op_Closure, &op_Vararg, &op_MethodPrep, &op_Call, &op_Call1,
+    &op_JmpNeqK, &op_JmpNeqImm, &op_JmpModNeq0, &op_RetAddImm, &op_RetMulImm, &op_Return,
 };
-static_assert(std::size(kLuaOpTable) == 62);
+static_assert(std::size(kLuaOpTable) == 70);
+
+const LuaOpHandler* lua_op_table() noexcept {
+    return kLuaOpTable;
+}
 
 #undef LUA_DISPATCH_ARGS
 #undef LUA_NEXT
@@ -4302,10 +4902,9 @@ std::conditional_t<SingleResult, LuaVal, std::vector<LuaVal>> vm_execute_impl(
     st.pr = st.cf->proto;
     st.fastmod = st.pr->const_fastmod.data();
     const std::ptrdiff_t steps_rem = st.reload_steps();
-    const Instr* ip = st.pr->code.data();
-    const std::uint64_t first_raw = std::bit_cast<std::uint64_t>(*ip);
-    const std::size_t first_op = static_cast<std::size_t>(std::bit_cast<Instr>(first_raw).op);
-    kLuaOpTable[first_op](ip + 1, st.cf->regs, st.cf->consts, steps_rem, first_raw, &st);
+    const ThreadedInstr* ip = st.pr->threaded.data();
+    const ThreadedInstr first = *ip;
+    first.fn(ip + 1, st.cf->regs, st.cf->consts, steps_rem, first.raw, &st);
 
     if constexpr (SingleResult) {
         return st.ret_single;
@@ -4477,7 +5076,7 @@ LuaTable build_sandbox_stdlib() {
         if (a.size() < 2 || !a[0].is_table()) throw LuaError("setmetatable expects table");
         auto& t = *a[0].as_table_unchecked();
         if (t.read_only) throw LuaError("Cannot modify read-only stdlib table");
-        t.metatable = a[1].is_table() ? a[1].as_table_unchecked() : nullptr;
+        t.set_metatable(a[1].is_table() ? a[1].as_table_unchecked() : nullptr);
         out.set1(a[0]);
     }, sa), sa);
     g.rawset_sv("getmetatable", make_native([](LuaLimits&, LuaGlobals&, std::span<const LuaVal> a, NativeResultSink& out) {
@@ -4583,7 +5182,7 @@ LuaTable build_sandbox_stdlib() {
         }
         out.set2(LuaVal{gl.arena.new_string(std::move(res))}, LuaVal{static_cast<double>(cnt)});
     }, sa), sa);
-    str_lib->read_only = true;
+    str_lib->set_read_only(true);
     g.rawset_sv("string", LuaVal{str_lib}, sa);
 
     // table.* library
@@ -4656,7 +5255,7 @@ LuaTable build_sandbox_stdlib() {
         }
         out.set1(LuaVal{static_cast<const std::string*>(dst)});
     }, sa), sa);
-    tbl_lib->read_only = true;
+    tbl_lib->set_read_only(true);
     g.rawset_sv("table", LuaVal{tbl_lib}, sa);
 
     // math.* library (deterministic — no math.random!)
@@ -4687,7 +5286,7 @@ LuaTable build_sandbox_stdlib() {
         double m = a[0].as_num(); for (std::size_t i = 1; i < a.size(); ++i) m = std::max(m, a[i].as_num());
         out.set1(LuaVal{m});
     }, sa), sa);
-    math_lib->read_only = true;
+    math_lib->set_read_only(true);
     g.rawset_sv("math", LuaVal{math_lib}, sa);
 
     // json.* helper library
@@ -4701,10 +5300,10 @@ LuaTable build_sandbox_stdlib() {
         auto p = json::parse(a[0].as_str_unchecked());
         out.set1(p ? json_to_lua(*p, gl.arena) : LuaVal{});
     }, sa), sa);
-    json_lib->read_only = true;
+    json_lib->set_read_only(true);
     g.rawset_sv("json", LuaVal{json_lib}, sa);
 
-    g.read_only = true;
+    g.set_read_only(true);
     return g;
 }
 
