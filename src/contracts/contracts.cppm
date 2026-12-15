@@ -47,23 +47,26 @@ struct PublishedRevisionText {
 };
 
 struct PublishedArticleRecord {
+    // Hot incremental search / snapshot classification fields packed into first 96 bytes (1x 128B cache line)
     std::int32_t id = 0;
+    std::int32_t category_id = 0;
     std::int64_t revision = 1;
-    std::int32_t revision_no = 1;
     std::int64_t published_generation = 1;
+    std::int64_t published_at_ms = 0;
+    std::shared_ptr<const PublishedRevisionText> revision_text;
+    std::vector<ArticleTag> tags;
+    std::string category_name;
+
+    // Cold rendering / export / archive metadata
+    std::int32_t revision_no = 1;
     std::int32_t publication_no = 1;
     std::int32_t views = 0;
     std::int64_t created_at_ms = 0;
-    std::int64_t published_at_ms = 0;
     std::int64_t updated_at_ms = 0;
     std::int64_t scheduled_at_ms = 0;
-    std::int32_t category_id = 0;
-    std::string category_name;
-    std::shared_ptr<const PublishedRevisionText> revision_text;
     std::string body_html;
     std::string cover_url;
     std::vector<std::uint8_t> backdrop_pack;
-    std::vector<ArticleTag> tags;
     std::optional<ArticleRightsSummary> rights;
 
     [[nodiscard]] std::string_view title() const noexcept {
@@ -438,6 +441,43 @@ struct InboxReplayWireEvent {
     bool requires_resync,
     std::span<const InboxReplayWireEvent> events);
 
+// Fixed-capacity inline highlight storage (PublicSearchMaxHighlights = 16 -> zero heap allocs per search hit!)
+struct SmallHighlights {
+    static constexpr std::size_t kCap = wire::limits::PublicSearchMaxHighlights;
+    std::array<wire::PublicSearchHighlight, kCap> items_{};
+    std::uint8_t count_ = 0;
+
+    [[nodiscard]] inline std::size_t size() const noexcept { return count_; }
+    [[nodiscard]] inline bool empty() const noexcept { return count_ == 0; }
+    inline void clear() noexcept { count_ = 0; }
+    inline void reserve(std::size_t) noexcept {}
+    inline void push_back(wire::PublicSearchHighlight hl) noexcept {
+        if (count_ < kCap) items_[count_++] = hl;
+    }
+    [[nodiscard]] inline wire::PublicSearchHighlight* data() noexcept { return items_.data(); }
+    [[nodiscard]] inline const wire::PublicSearchHighlight* data() const noexcept { return items_.data(); }
+    [[nodiscard]] inline wire::PublicSearchHighlight* begin() noexcept { return items_.data(); }
+    [[nodiscard]] inline wire::PublicSearchHighlight* end() noexcept { return items_.data() + count_; }
+    [[nodiscard]] inline const wire::PublicSearchHighlight* begin() const noexcept { return items_.data(); }
+    [[nodiscard]] inline const wire::PublicSearchHighlight* end() const noexcept { return items_.data() + count_; }
+    [[nodiscard]] inline const wire::PublicSearchHighlight& operator[](std::size_t i) const noexcept { return items_[i]; }
+    [[nodiscard]] inline wire::PublicSearchHighlight& operator[](std::size_t i) noexcept { return items_[i]; }
+    [[nodiscard]] inline bool operator==(const SmallHighlights& o) const noexcept {
+        if (count_ != o.count_) return false;
+        for (std::size_t i = 0; i < count_; ++i) {
+            if (!(items_[i] == o.items_[i])) return false;
+        }
+        return true;
+    }
+    [[nodiscard]] inline bool operator==(const std::vector<wire::PublicSearchHighlight>& v) const noexcept {
+        if (count_ != v.size()) return false;
+        for (std::size_t i = 0; i < count_; ++i) {
+            if (!(items_[i] == v[i])) return false;
+        }
+        return true;
+    }
+};
+
 // FAS4 Server-Side BM25 Inverted Index & FSPK v4 / FHS2 v4 Local & Wide Search Corpus Builder
 struct SearchHit {
     std::int32_t article_id = 0;
@@ -445,7 +485,7 @@ struct SearchHit {
     wire::PublicSearchMatchTier match_tier = wire::PublicSearchMatchTier::Primary;
     wire::PublicSearchSnippetField snippet_field = wire::PublicSearchSnippetField::None;
     std::string snippet;
-    std::vector<wire::PublicSearchHighlight> highlights; // UTF-16 code unit [start, end)
+    SmallHighlights highlights; // UTF-16 code unit [start, end)
 };
 
 struct SearchPageResult {

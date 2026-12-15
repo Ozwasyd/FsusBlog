@@ -10,79 +10,198 @@ using Array = std::vector<Value>;
 using Object = std::vector<std::pair<std::string, Value>>;
 
 struct Value {
-    using Storage = std::variant<std::nullptr_t, bool, std::int64_t, double, std::string, Array, Object>;
-    Storage data{nullptr};
+    enum class Kind : std::uint8_t {
+        Null = 0,
+        Bool = 1,
+        Int = 2,
+        Double = 3,
+        String = 4,
+        Array = 5,
+        Object = 6,
+    };
 
-    Value() = default;
-    Value(std::nullptr_t) : data(nullptr) {}
-    Value(bool b) : data(b) {}
-    Value(int v) : data(static_cast<std::int64_t>(v)) {}
-    Value(std::int64_t v) : data(v) {}
-    Value(double d) : data(d) {}
-    Value(std::string s) : data(std::move(s)) {}
-    Value(std::string_view sv) : data(std::string(sv)) {}
-    Value(const char* s) : data(std::string(s)) {}
-    Value(Array a) : data(std::move(a)) {}
-    Value(Object o) : data(std::move(o)) {}
+    union Storage {
+        std::nullptr_t nul;
+        bool b;
+        std::int64_t i;
+        double d;
+        std::string s;
+        Array a;
+        Object o;
 
-    [[nodiscard]] bool is_null() const noexcept { return std::holds_alternative<std::nullptr_t>(data); }
-    [[nodiscard]] bool is_bool() const noexcept { return std::holds_alternative<bool>(data); }
-    [[nodiscard]] bool is_int() const noexcept { return std::holds_alternative<std::int64_t>(data); }
-    [[nodiscard]] bool is_number() const noexcept { return is_int() || std::holds_alternative<double>(data); }
-    [[nodiscard]] bool is_string() const noexcept { return std::holds_alternative<std::string>(data); }
-    [[nodiscard]] bool is_array() const noexcept { return std::holds_alternative<Array>(data); }
-    [[nodiscard]] bool is_object() const noexcept { return std::holds_alternative<Object>(data); }
+        [[gnu::always_inline]] inline Storage() noexcept : nul(nullptr) {}
+        [[gnu::always_inline]] inline ~Storage() noexcept {}
+    };
 
-    [[nodiscard]] bool as_bool(bool fallback = false) const noexcept {
-        if (const auto* p = std::get_if<bool>(&data)) return *p;
-        return fallback;
+    Storage storage_{};
+    Kind kind_ = Kind::Null;
+
+    inline Value() noexcept = default;
+    inline Value(std::nullptr_t) noexcept : kind_(Kind::Null) {}
+    inline Value(bool b) noexcept : kind_(Kind::Bool) { storage_.b = b; }
+    inline Value(int v) noexcept : kind_(Kind::Int) { storage_.i = static_cast<std::int64_t>(v); }
+    inline Value(std::int64_t v) noexcept : kind_(Kind::Int) { storage_.i = v; }
+    inline Value(double d) noexcept : kind_(Kind::Double) { storage_.d = d; }
+    inline Value(std::string s) noexcept : kind_(Kind::String) { std::construct_at(&storage_.s, std::move(s)); }
+    inline Value(std::string_view sv) : kind_(Kind::String) { std::construct_at(&storage_.s, sv.data(), sv.size()); }
+    inline Value(const char* s) : kind_(Kind::String) { std::construct_at(&storage_.s, s); }
+    inline Value(Array a) noexcept : kind_(Kind::Array) { std::construct_at(&storage_.a, std::move(a)); }
+    inline Value(Object o) noexcept : kind_(Kind::Object) { std::construct_at(&storage_.o, std::move(o)); }
+
+    inline Value(const Value& o) {
+        if (o.kind_ < Kind::String) [[likely]] {
+            copy_scalar_from(o);
+        } else {
+            copy_complex_from(o);
+        }
     }
-    [[nodiscard]] std::int64_t as_i64(std::int64_t fallback = 0) const noexcept {
-        if (const auto* p = std::get_if<std::int64_t>(&data)) return *p;
-        if (const auto* d = std::get_if<double>(&data)) {
-            const double v = *d;
+
+    [[gnu::always_inline]] inline Value(Value&& o) noexcept {
+        if (o.kind_ < Kind::String) [[likely]] {
+            copy_scalar_from(o);
+            o.kind_ = Kind::Null;
+        } else {
+            move_complex_from(std::move(o));
+        }
+    }
+
+    inline Value& operator=(const Value& o) {
+        if (this != &o) {
+            reset_to_null();
+            if (o.kind_ < Kind::String) [[likely]] {
+                copy_scalar_from(o);
+            } else {
+                copy_complex_from(o);
+            }
+        }
+        return *this;
+    }
+
+    inline Value& operator=(Value&& o) noexcept {
+        if (this != &o) {
+            reset_to_null();
+            if (o.kind_ < Kind::String) [[likely]] {
+                copy_scalar_from(o);
+                o.kind_ = Kind::Null;
+            } else {
+                move_complex_from(std::move(o));
+            }
+        }
+        return *this;
+    }
+
+    [[gnu::always_inline]] inline ~Value() noexcept {
+        if (kind_ < Kind::String) [[likely]] return;
+        if (kind_ == Kind::String) {
+            std::destroy_at(&storage_.s);
+            return;
+        }
+        destroy_container();
+    }
+
+    [[nodiscard]] [[gnu::always_inline]] inline Kind kind() const noexcept { return kind_; }
+    [[nodiscard]] inline bool is_null() const noexcept { return kind_ == Kind::Null; }
+    [[nodiscard]] inline bool is_bool() const noexcept { return kind_ == Kind::Bool; }
+    [[nodiscard]] inline bool is_int() const noexcept { return kind_ == Kind::Int; }
+    [[nodiscard]] inline bool is_number() const noexcept { return kind_ == Kind::Int || kind_ == Kind::Double; }
+    [[nodiscard]] inline bool is_string() const noexcept { return kind_ == Kind::String; }
+    [[nodiscard]] inline bool is_array() const noexcept { return kind_ == Kind::Array; }
+    [[nodiscard]] inline bool is_object() const noexcept { return kind_ == Kind::Object; }
+
+    [[nodiscard]] inline bool as_bool(bool fallback = false) const noexcept {
+        return (kind_ == Kind::Bool) ? storage_.b : fallback;
+    }
+    [[nodiscard]] inline std::int64_t as_i64(std::int64_t fallback = 0) const noexcept {
+        if (kind_ == Kind::Int) return storage_.i;
+        if (kind_ == Kind::Double) {
+            const double v = storage_.d;
             if (!std::isfinite(v) || v < -9223372036854775808.0 || v >= 9223372036854775808.0) return fallback;
             return static_cast<std::int64_t>(v);
         }
         return fallback;
     }
-    [[nodiscard]] double as_f64(double fallback = 0.0) const noexcept {
-        if (const auto* d = std::get_if<double>(&data)) return *d;
-        if (const auto* i = std::get_if<std::int64_t>(&data)) return static_cast<double>(*i);
+    [[nodiscard]] inline double as_f64(double fallback = 0.0) const noexcept {
+        if (kind_ == Kind::Double) return storage_.d;
+        if (kind_ == Kind::Int) return static_cast<double>(storage_.i);
         return fallback;
     }
-    [[nodiscard]] std::string_view as_str(std::string_view fallback = {}) const noexcept {
-        if (const auto* p = std::get_if<std::string>(&data)) return *p;
-        return fallback;
+    [[nodiscard]] inline std::string_view as_str(std::string_view fallback = {}) const noexcept {
+        return (kind_ == Kind::String) ? std::string_view(storage_.s) : fallback;
     }
     [[nodiscard]] const Array& as_array() const;
     [[nodiscard]] const Object& as_object() const;
 
-    [[nodiscard]] const Value* find(std::string_view key) const noexcept {
-        const auto* obj = std::get_if<Object>(&data);
-        if (!obj) return nullptr;
-        for (const auto& [k, v] : *obj) {
+    [[nodiscard]] inline Array* if_array() noexcept { return (kind_ == Kind::Array) ? &storage_.a : nullptr; }
+    [[nodiscard]] inline const Array* if_array() const noexcept { return (kind_ == Kind::Array) ? &storage_.a : nullptr; }
+    [[nodiscard]] inline Object* if_object() noexcept { return (kind_ == Kind::Object) ? &storage_.o : nullptr; }
+    [[nodiscard]] inline const Object* if_object() const noexcept { return (kind_ == Kind::Object) ? &storage_.o : nullptr; }
+
+    // Fast in-place mutators for parser construction (caller guarantees or resets prior value).
+    [[gnu::always_inline]] inline void set_null() noexcept { reset_to_null(); }
+    [[gnu::always_inline]] inline void set_bool(bool b) noexcept { reset_to_null(); storage_.b = b; kind_ = Kind::Bool; }
+    [[gnu::always_inline]] inline void set_i64(std::int64_t v) noexcept { reset_to_null(); storage_.i = v; kind_ = Kind::Int; }
+    [[gnu::always_inline]] inline void set_f64(double d) noexcept { reset_to_null(); storage_.d = d; kind_ = Kind::Double; }
+    // Fresh-slot constructors for newly default-constructed Value (kind_ == Null): zero reset check!
+    [[gnu::always_inline]] inline void init_bool(bool b) noexcept { storage_.b = b; kind_ = Kind::Bool; }
+    [[gnu::always_inline]] inline void init_i64(std::int64_t v) noexcept { storage_.i = v; kind_ = Kind::Int; }
+    [[gnu::always_inline]] inline void init_f64(double d) noexcept { storage_.d = d; kind_ = Kind::Double; }
+    [[gnu::always_inline]] inline std::string& init_string_empty() noexcept {
+        std::construct_at(&storage_.s);
+        kind_ = Kind::String;
+        return storage_.s;
+    }
+    [[gnu::always_inline]] inline std::string& init_string(const char* p, std::size_t n) {
+        std::construct_at(&storage_.s, p, n);
+        kind_ = Kind::String;
+        return storage_.s;
+    }
+    [[gnu::always_inline]] inline Array& init_array() noexcept {
+        std::construct_at(&storage_.a);
+        kind_ = Kind::Array;
+        return storage_.a;
+    }
+    [[gnu::always_inline]] inline Object& init_object() noexcept {
+        std::construct_at(&storage_.o);
+        kind_ = Kind::Object;
+        return storage_.o;
+    }
+    [[gnu::always_inline]] inline std::string& emplace_string() noexcept {
+        reset_to_null();
+        return init_string_empty();
+    }
+    [[gnu::always_inline]] inline Array& emplace_array() noexcept {
+        reset_to_null();
+        return init_array();
+    }
+    [[gnu::always_inline]] inline Object& emplace_object() noexcept {
+        reset_to_null();
+        return init_object();
+    }
+
+    [[nodiscard]] inline const Value* find(std::string_view key) const noexcept {
+        if (kind_ != Kind::Object) return nullptr;
+        for (const auto& [k, v] : storage_.o) {
             if (k == key) return &v;
         }
         return nullptr;
     }
 
-    [[nodiscard]] std::string_view str_or(std::string_view key, std::string_view def = {}) const noexcept {
+    [[nodiscard]] inline std::string_view str_or(std::string_view key, std::string_view def = {}) const noexcept {
         if (const auto* v = find(key); v && v->is_string()) return v->as_str();
         return def;
     }
-    [[nodiscard]] bool bool_or(std::string_view key, bool def = false) const noexcept {
+    [[nodiscard]] inline bool bool_or(std::string_view key, bool def = false) const noexcept {
         if (const auto* v = find(key); v && v->is_bool()) return v->as_bool();
         return def;
     }
-    [[nodiscard]] std::int64_t i64_or(std::string_view key, std::int64_t def = 0) const noexcept {
+    [[nodiscard]] inline std::int64_t i64_or(std::string_view key, std::int64_t def = 0) const noexcept {
         if (const auto* v = find(key); v && v->is_number()) return v->as_i64(def);
         return def;
     }
-    [[nodiscard]] std::int32_t i32_or(std::string_view key, std::int32_t def = 0) const noexcept {
+    [[nodiscard]] inline std::int32_t i32_or(std::string_view key, std::int32_t def = 0) const noexcept {
         return static_cast<std::int32_t>(i64_or(key, def));
     }
-    [[nodiscard]] double f64_or(std::string_view key, double def = 0.0) const noexcept {
+    [[nodiscard]] inline double f64_or(std::string_view key, double def = 0.0) const noexcept {
         if (const auto* v = find(key); v && v->is_number()) return v->as_f64(def);
         return def;
     }
@@ -103,7 +222,57 @@ struct Value {
             if (v->is_number()) dst = static_cast<T>(v->as_f64(static_cast<double>(dst)));
         }
     }
+
+private:
+    inline void copy_scalar_from(const Value& o) noexcept {
+        kind_ = o.kind_;
+        switch (o.kind_) {
+            case Kind::Bool: storage_.b = o.storage_.b; break;
+            case Kind::Int: storage_.i = o.storage_.i; break;
+            case Kind::Double: storage_.d = o.storage_.d; break;
+            default: storage_.nul = nullptr; break;
+        }
+    }
+
+    inline void move_complex_from(Value&& o) noexcept {
+        kind_ = o.kind_;
+        switch (o.kind_) {
+            case Kind::String:
+                std::construct_at(&storage_.s, std::move(o.storage_.s));
+                std::destroy_at(&o.storage_.s);
+                break;
+            case Kind::Array:
+                std::construct_at(&storage_.a, std::move(o.storage_.a));
+                std::destroy_at(&o.storage_.a);
+                break;
+            case Kind::Object:
+                std::construct_at(&storage_.o, std::move(o.storage_.o));
+                std::destroy_at(&o.storage_.o);
+                break;
+            default:
+                break;
+        }
+        o.kind_ = Kind::Null;
+    }
+
+    inline void reset_to_null() noexcept {
+        if (kind_ < Kind::String) [[likely]] {
+            kind_ = Kind::Null;
+            return;
+        }
+        if (kind_ == Kind::String) {
+            std::destroy_at(&storage_.s);
+            kind_ = Kind::Null;
+            return;
+        }
+        destroy_container();
+        kind_ = Kind::Null;
+    }
+
+    [[gnu::noinline]] void destroy_container() noexcept;
+    [[gnu::noinline]] void copy_complex_from(const Value& o);
 };
+static_assert(sizeof(Value) == 32);
 
 namespace detail {
 template <typename V>
