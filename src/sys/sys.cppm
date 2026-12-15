@@ -43,8 +43,14 @@ void run_cpu_batch_pooled(
 // Backed by a lazily-initialized persistent worker pool (zero pthread_create/join churn).
 template <typename Fn>
 void run_bounded_cpu_batch(std::size_t count, std::size_t requested_workers, Fn&& fn) {
+    if (count < 32 || requested_workers == 1) [[likely]] {
+        for (std::size_t i = 0; i < count; ++i) fn(i);
+        return;
+    }
+    static const std::size_t kDefaultBoundedBudget =
+        std::clamp<std::size_t>(std::thread::hardware_concurrency() / 2, 1, kMaxBatchWorkers);
     const auto budget = requested_workers == 0
-        ? std::clamp<std::size_t>(std::thread::hardware_concurrency() / 2, 1, kMaxBatchWorkers)
+        ? kDefaultBoundedBudget
         : std::min(requested_workers, kMaxBatchWorkers);
     const auto worker_count = std::min(budget, std::max<std::size_t>(1, count / 16));
     if (worker_count == 1) {
@@ -63,9 +69,16 @@ void run_bounded_cpu_batch(std::size_t count, std::size_t requested_workers, Fn&
 template <typename Fn>
 void run_heavy_cpu_batch(std::size_t count, std::size_t requested_workers, Fn&& fn) {
     if (count == 0) return;
-    const auto hc = static_cast<std::size_t>(std::thread::hardware_concurrency());
+    if (count == 1 || requested_workers == 1) {
+        for (std::size_t i = 0; i < count; ++i) fn(i);
+        return;
+    }
+    static const std::size_t kDefaultHeavyBudget = []() {
+        const auto hc = static_cast<std::size_t>(std::thread::hardware_concurrency());
+        return std::clamp<std::size_t>(hc > 0 ? hc : 1, 1, kMaxBatchWorkers);
+    }();
     const auto budget = requested_workers == 0
-        ? std::clamp<std::size_t>(hc > 0 ? hc : 1, 1, kMaxBatchWorkers)
+        ? kDefaultHeavyBudget
         : std::min(requested_workers, kMaxBatchWorkers);
     const auto worker_count = std::min(budget, count);
     if (worker_count <= 1) {

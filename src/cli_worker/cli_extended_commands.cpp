@@ -690,10 +690,10 @@ int cmd_extension_ext(std::span<const std::string_view> rest) {
     }
     if (sub == "trust") {
         if (args.size() < 2) throw std::runtime_error("Usage: fsusblog-cli extension trust <KEY_ID> <PUBKEY_HEX_OR_B64>");
-        if (auto* obj = std::get_if<json::Object>(&state.data)) {
+        if (auto* obj = state.if_object()) {
             for (auto& [k, v] : *obj) {
                 if (k == "trustedKeys") {
-                    if (auto* arr = std::get_if<json::Array>(&v.data)) {
+                    if (auto* arr = v.if_array()) {
                         json::Object ke;
                         ke.emplace_back("keyId", std::string(args[0]));
                         ke.emplace_back("publicKey", std::string(args[1]));
@@ -714,12 +714,12 @@ int cmd_extension_ext(std::span<const std::string_view> rest) {
             : (sub == "deactivate") ? "inactive"
             : (sub == "quarantine") ? "quarantined" : "released";
         bool found = false;
-        if (auto* obj = std::get_if<json::Object>(&state.data)) {
+        if (auto* obj = state.if_object()) {
             for (auto& [k, v] : *obj) {
                 if (k == "packages") {
-                    if (auto* arr = std::get_if<json::Array>(&v.data)) {
+                    if (auto* arr = v.if_array()) {
                         for (auto& item : *arr) {
-                            if (auto* iobj = std::get_if<json::Object>(&item.data)) {
+                            if (auto* iobj = item.if_object()) {
                                 bool match = false;
                                 for (const auto& [ik, iv] : *iobj) {
                                     if (ik == "id" && iv.as_str() == pkg_id) match = true;

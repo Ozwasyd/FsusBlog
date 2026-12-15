@@ -1,6 +1,12 @@
 module;
+#if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
+#include <arm_acle.h>
+#endif
 #if defined(__aarch64__) || defined(__ARM_NEON)
 #include <arm_neon.h>
+#endif
+#if defined(__SSE4_2__)
+#include <nmmintrin.h>
 #elif defined(__SSE2__)
 #include <emmintrin.h>
 #endif
@@ -1098,32 +1104,87 @@ RouteSegSpec parse_seg_spec(std::string_view raw) {
     return spec;
 }
 
-[[nodiscard]] inline bool validate_int32_sv(std::string_view sv) noexcept {
-    const std::size_t n = sv.size();
-    if (n == 0) return false;
-    if (n <= 9 && sv[0] != '-') [[likely]] {
-        for (std::size_t i = 0; i < n; ++i) {
-            if (static_cast<unsigned char>(sv[i] - '0') > 9u) return false;
-        }
-        return true;
-    }
+[[gnu::noinline]] bool validate_int32_sv_slow(std::string_view sv) noexcept {
     std::int32_t v = 0;
-    auto [p, ec] = std::from_chars(sv.data(), sv.data() + n, v);
-    return ec == std::errc{} && p == sv.data() + n;
+    auto [p, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), v);
+    return ec == std::errc{} && p == sv.data() + sv.size();
 }
 
-[[nodiscard]] inline bool validate_int64_sv(std::string_view sv) noexcept {
+[[gnu::noinline]] bool validate_int64_sv_slow(std::string_view sv) noexcept {
+    std::int64_t v = 0;
+    auto [p, ec] = std::from_chars(sv.data(), sv.data() + sv.size(), v);
+    return ec == std::errc{} && p == sv.data() + sv.size();
+}
+
+[[gnu::noinline]] bool validate_guid_sv_slow(std::string_view sv) noexcept {
+    return Uuid::parse(sv).has_value();
+}
+
+[[nodiscard]] [[gnu::always_inline]] inline bool all_ascii_digits4(std::uint32_t w) noexcept {
+    const std::uint32_t w7 = w & 0x7F7F7F7FU;
+    return ((w | (w7 + 0x46464646U) | ~(w7 + 0x50505050U)) & 0x80808080U) == 0U;
+}
+
+[[nodiscard]] [[gnu::always_inline]] inline bool all_ascii_digits8(std::uint64_t w) noexcept {
+    const std::uint64_t w7 = w & 0x7F7F7F7F7F7F7F7FULL;
+    return ((w | (w7 + 0x4646464646464646ULL) | ~(w7 + 0x5050505050505050ULL)) & 0x8080808080808080ULL) == 0ULL;
+}
+
+[[nodiscard]] [[gnu::always_inline]] inline bool validate_int32_sv(std::string_view sv) noexcept {
     const std::size_t n = sv.size();
     if (n == 0) return false;
-    if (n <= 18 && sv[0] != '-') [[likely]] {
+    const char* const p = sv.data();
+    if (n <= 9 && p[0] != '-') [[likely]] {
+        if (n >= 4) [[likely]] {
+            if (n >= 8) {
+                std::uint64_t w0;
+                std::memcpy(&w0, p, 8);
+                return all_ascii_digits8(w0) && (n == 8 || static_cast<unsigned char>(p[8] - '0') <= 9u);
+            }
+            std::uint32_t w0, w1;
+            std::memcpy(&w0, p, 4);
+            std::memcpy(&w1, p + n - 4, 4);
+            return all_ascii_digits4(w0) && all_ascii_digits4(w1);
+        }
         for (std::size_t i = 0; i < n; ++i) {
-            if (static_cast<unsigned char>(sv[i] - '0') > 9u) return false;
+            if (static_cast<unsigned char>(p[i] - '0') > 9u) return false;
         }
         return true;
     }
-    std::int64_t v = 0;
-    auto [p, ec] = std::from_chars(sv.data(), sv.data() + n, v);
-    return ec == std::errc{} && p == sv.data() + n;
+    return validate_int32_sv_slow(sv);
+}
+
+[[nodiscard]] [[gnu::always_inline]] inline bool validate_int64_sv(std::string_view sv) noexcept {
+    const std::size_t n = sv.size();
+    if (n == 0) return false;
+    const char* const p = sv.data();
+    if (n <= 18 && p[0] != '-') [[likely]] {
+        if (n >= 8) {
+            std::size_t i = 0;
+            for (; i + 8 <= n; i += 8) {
+                std::uint64_t w;
+                std::memcpy(&w, p + i, 8);
+                if (!all_ascii_digits8(w)) return false;
+            }
+            if (i < n) {
+                std::uint64_t w;
+                std::memcpy(&w, p + n - 8, 8);
+                if (!all_ascii_digits8(w)) return false;
+            }
+            return true;
+        }
+        if (n >= 4) {
+            std::uint32_t w0, w1;
+            std::memcpy(&w0, p, 4);
+            std::memcpy(&w1, p + n - 4, 4);
+            return all_ascii_digits4(w0) && all_ascii_digits4(w1);
+        }
+        for (std::size_t i = 0; i < n; ++i) {
+            if (static_cast<unsigned char>(p[i] - '0') > 9u) return false;
+        }
+        return true;
+    }
+    return validate_int64_sv_slow(sv);
 }
 
 [[nodiscard]] inline bool url_decode_noexcept_check_and_buf(
@@ -1224,10 +1285,139 @@ RouteSegSpec parse_seg_spec(std::string_view raw) {
     return n == 0 || a[0] == b[0];
 }
 
-[[nodiscard]] inline const char* find_last_slash_fast(const char* p0, std::size_t len) noexcept {
+[[nodiscard]] [[gnu::always_inline]] inline std::uint32_t hash_route_sv(const char* p, std::size_t n) noexcept {
+#if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
+    std::uint32_t h = static_cast<std::uint32_t>(n);
+    while (n >= 8) {
+        std::uint64_t w;
+        std::memcpy(&w, p, 8);
+        h = __crc32cd(h, w);
+        p += 8;
+        n -= 8;
+    }
+    if (n >= 4) {
+        std::uint32_t w;
+        std::memcpy(&w, p, 4);
+        h = __crc32cw(h, w);
+        p += 4;
+        n -= 4;
+    }
+    if (n >= 2) {
+        std::uint16_t w;
+        std::memcpy(&w, p, 2);
+        h = __crc32ch(h, w);
+        p += 2;
+        n -= 2;
+    }
+    if (n != 0) h = __crc32cb(h, static_cast<std::uint8_t>(*p));
+    return h;
+#elif defined(__SSE4_2__)
+    std::uint64_t h = n;
+    while (n >= 8) {
+        std::uint64_t w;
+        std::memcpy(&w, p, 8);
+        h = _mm_crc32_u64(h, w);
+        p += 8;
+        n -= 8;
+    }
+    if (n >= 4) {
+        std::uint32_t w;
+        std::memcpy(&w, p, 4);
+        h = _mm_crc32_u32(static_cast<std::uint32_t>(h), w);
+        p += 4;
+        n -= 4;
+    }
+    while (n-- != 0) h = _mm_crc32_u8(static_cast<std::uint32_t>(h), static_cast<std::uint8_t>(*p++));
+    return static_cast<std::uint32_t>(h);
+#else
+    return static_cast<std::uint32_t>(TransparentStrHash{}(std::string_view(p, n)));
+#endif
+}
+
+[[gnu::always_inline]] inline void copy_small_route(char* dst, const char* src, std::size_t n) noexcept {
+    if (n <= 16) [[likely]] {
+        if (n >= 8) {
+            std::memcpy(dst, src, 8);
+            std::memcpy(dst + n - 8, src + n - 8, 8);
+        } else if (n >= 4) {
+            std::memcpy(dst, src, 4);
+            std::memcpy(dst + n - 4, src + n - 4, 4);
+        } else if (n > 0) {
+            dst[0] = src[0];
+            if (n >= 2) dst[1] = src[1];
+            if (n == 3) dst[2] = src[2];
+        }
+        return;
+    }
+    std::memcpy(dst, src, n);
+}
+
+[[gnu::noinline]] void assign_sv_slow(std::string& dst, std::string_view src) {
+    dst.assign(src.data(), src.size());
+}
+
+[[gnu::always_inline]] inline void assign_sv_fast(std::string& dst, std::string_view src) {
+    const std::size_t n = src.size();
+    if (dst.size() == n && eq_bytes_fast(dst.data(), src.data(), n)) return;
+    if (n <= dst.capacity()) [[likely]] {
+        dst.resize_and_overwrite(n, [src](char* p, std::size_t len) noexcept {
+            copy_small_route(p, src.data(), len);
+            return len;
+        });
+        return;
+    }
+    assign_sv_slow(dst, src);
+}
+
+[[gnu::noinline]] void write_params_1_slow(
+    std::vector<std::pair<std::string, std::string>>& out_params,
+    std::string_view n0,
+    std::string_view v0) {
+    if (out_params.size() > 1) out_params.resize(1);
+    if (out_params.size() == 1) {
+        assign_sv_fast(out_params[0].first, n0);
+        assign_sv_fast(out_params[0].second, v0);
+    } else {
+        out_params.emplace_back(std::piecewise_construct, std::forward_as_tuple(n0), std::forward_as_tuple(v0));
+    }
+}
+
+[[gnu::always_inline]] inline void write_params_1_fast(
+    std::vector<std::pair<std::string, std::string>>& out_params,
+    std::string_view n0,
+    std::string_view v0) {
+    if (out_params.size() == 1) [[likely]] {
+        assign_sv_fast(out_params[0].first, n0);
+        assign_sv_fast(out_params[0].second, v0);
+        return;
+    }
+    write_params_1_slow(out_params, n0, v0);
+}
+
+[[nodiscard]] [[gnu::always_inline]] inline const char* find_last_slash_fast(const char* p0, std::size_t len) noexcept {
     // Caller guarantees len >= 2, p0[0] == '/', p0[len - 1] != '/'.
     const char* cur = p0 + len - 1;
-    if (len >= 9) [[likely]] {
+#if defined(__aarch64__) || defined(__ARM_NEON)
+    if (len >= 17) [[likely]] {
+        const uint8x16_t v = vld1q_u8(reinterpret_cast<const std::uint8_t*>(cur - 16));
+        const uint8x16_t eq = vceqq_u8(v, vdupq_n_u8('/'));
+        const std::uint64_t mask = vget_lane_u64(vreinterpret_u64_u8(vshrn_n_u16(vreinterpretq_u16_u8(eq), 4)), 0);
+        if (mask != 0) [[likely]] {
+            return (cur - 1) - (static_cast<std::size_t>(std::countl_zero(mask)) >> 2);
+        }
+        cur -= 16;
+    }
+#elif defined(__SSE2__)
+    if (len >= 17) [[likely]] {
+        const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(cur - 16));
+        const unsigned mask = static_cast<unsigned>(_mm_movemask_epi8(_mm_cmpeq_epi8(v, _mm_set1_epi8('/'))));
+        if (mask != 0) [[likely]] {
+            return (cur - 16) + (31u - static_cast<unsigned>(std::countl_zero(mask)));
+        }
+        cur -= 16;
+    }
+#endif
+    if (cur - p0 >= 8) [[likely]] {
         constexpr std::uint64_t kSlashMask = 0x2F2F2F2F2F2F2F2FULL;
         while (cur - p0 >= 8) {
             std::uint64_t w;
@@ -1248,12 +1438,40 @@ RouteSegSpec parse_seg_spec(std::string_view raw) {
     return cur;
 }
 
-[[nodiscard]] inline bool has_percent_fast(const char* p, std::size_t n) noexcept {
+[[nodiscard]] [[gnu::always_inline]] inline bool has_percent_fast(const char* p, std::size_t n) noexcept {
     if (n > 32) [[unlikely]] return std::memchr(p, '%', n) != nullptr;
     for (std::size_t i = 0; i < n; ++i) {
         if (p[i] == '%') [[unlikely]] return true;
     }
     return false;
+}
+
+// Returns 1 on direct match (no % decoding needed), 0 on definite mismatch, -1 if % decoding is required.
+[[nodiscard]] [[gnu::always_inline]] inline int match_param_parts_direct(
+    const char* pre_data, std::size_t pre_len,
+    const char* suf_data, std::size_t suf_len,
+    RouteParamConstraint constraint,
+    std::string_view actual,
+    std::string_view& out_mid) noexcept {
+    if (actual.size() <= pre_len + suf_len) return 0;
+    if (pre_len > 0 && !eq_bytes_fast(actual.data(), pre_data, pre_len)) return 0;
+    if (suf_len > 0 && !eq_bytes_fast(actual.data() + actual.size() - suf_len, suf_data, suf_len)) return 0;
+
+    const std::string_view mid(actual.data() + pre_len, actual.size() - pre_len - suf_len);
+    out_mid = mid;
+    if (constraint == RouteParamConstraint::Int32) {
+        if (validate_int32_sv(mid)) [[likely]] return 1;
+        return has_percent_fast(mid.data(), mid.size()) ? -1 : 0;
+    }
+    if (constraint == RouteParamConstraint::Int64) {
+        if (validate_int64_sv(mid)) [[likely]] return 1;
+        return has_percent_fast(mid.data(), mid.size()) ? -1 : 0;
+    }
+    if (constraint == RouteParamConstraint::Guid) {
+        if (validate_guid_sv_slow(mid)) [[likely]] return 1;
+        return has_percent_fast(mid.data(), mid.size()) ? -1 : 0;
+    }
+    return has_percent_fast(mid.data(), mid.size()) ? -1 : 1;
 }
 
 // Returns 1 on direct match (no % decoding needed), 0 on definite mismatch, -1 if % decoding is required.
@@ -1265,27 +1483,10 @@ RouteSegSpec parse_seg_spec(std::string_view raw) {
         return (actual.size() == spec.literal.size() &&
                 eq_bytes_fast(actual.data(), spec.literal.data(), actual.size())) ? 1 : 0;
     }
-    const std::size_t pre_len = spec.prefix.size();
-    const std::size_t suf_len = spec.suffix.size();
-    if (actual.size() <= pre_len + suf_len) return 0;
-    if (pre_len > 0 && !eq_bytes_fast(actual.data(), spec.prefix.data(), pre_len)) return 0;
-    if (suf_len > 0 && !eq_bytes_fast(actual.data() + actual.size() - suf_len, spec.suffix.data(), suf_len)) return 0;
-
-    const std::string_view mid = actual.substr(pre_len, actual.size() - pre_len - suf_len);
-    out_mid = mid;
-    if (spec.constraint == RouteParamConstraint::Int32) {
-        if (validate_int32_sv(mid)) [[likely]] return 1;
-        return has_percent_fast(mid.data(), mid.size()) ? -1 : 0;
-    }
-    if (spec.constraint == RouteParamConstraint::Int64) {
-        if (validate_int64_sv(mid)) [[likely]] return 1;
-        return has_percent_fast(mid.data(), mid.size()) ? -1 : 0;
-    }
-    if (spec.constraint == RouteParamConstraint::Guid) {
-        if (Uuid::parse(mid).has_value()) [[likely]] return 1;
-        return has_percent_fast(mid.data(), mid.size()) ? -1 : 0;
-    }
-    return has_percent_fast(mid.data(), mid.size()) ? -1 : 1;
+    return match_param_parts_direct(
+        spec.prefix.data(), spec.prefix.size(),
+        spec.suffix.data(), spec.suffix.size(),
+        spec.constraint, actual, out_mid);
 }
 
 [[nodiscard]] inline bool match_segment_noexcept(
@@ -1397,10 +1598,10 @@ struct Router::Node {
     };
 
     struct ExactSlot {
-        std::size_t hash = 0;
+        std::uint32_t hash = 0;
+        bool occupied = false;
         std::string path;
         EndpointLeaf leaf;
-        bool occupied = false;
     };
     std::vector<ExactSlot> exact_slots;
     std::size_t exact_mask = 0;
@@ -1415,13 +1616,21 @@ struct Router::Node {
         const RouteSegSpec* spec = nullptr;
         const EndpointLeaf* leaf = nullptr;
     };
-    struct TailSlot {
-        std::size_t hash = 0;
-        std::string prefix;
-        std::array<TailAlt, kMaxTailAlts> alts{};
+    struct alignas(64) TailSlot {
+        std::uint32_t hash = 0;
+        std::uint16_t prefix_len = 0;
         std::uint8_t alt_count = 0;
-        bool occupied = false;
+        std::uint8_t occupied = 0;
+        const char* prefix_data = nullptr;
+        std::array<TailAlt, kMaxTailAlts> alts{};
+        const char* alt0_suffix_data = nullptr;
+        std::uint16_t alt0_prefix_len = 0;
+        std::uint16_t alt0_suffix_len = 0;
+        RouteParamConstraint alt0_constraint = RouteParamConstraint::Any;
+        std::uint8_t pad_[3]{};
     };
+    static_assert(sizeof(TailSlot) == 64);
+    std::deque<std::string> tail_prefix_pool;
     std::vector<TailSlot> tail_slots;
     std::size_t tail_mask = 0;
     std::size_t tail_count = 0;
@@ -1478,16 +1687,17 @@ struct Router::Node {
         return h ^ (h2 + 0x9e3779b97f4a7c15ULL + (h << 6) + (h >> 2));
     }
 
-    [[nodiscard]] inline const TailSlot* find_tail_slot(std::string_view prefix) const noexcept {
+    [[nodiscard]] [[gnu::always_inline]] inline const TailSlot* find_tail_slot(std::string_view prefix) const noexcept {
         const std::size_t bit = prefix.size() < 63 ? prefix.size() : 63;
         if (((tail_len_mask >> bit) & 1ULL) == 0ULL) return nullptr;
-        const std::size_t h = TransparentStrHash{}(prefix);
-        std::size_t idx = h & tail_mask;
+        const std::uint32_t h = hash_route_sv(prefix.data(), prefix.size());
+        std::size_t idx = static_cast<std::size_t>(h) & tail_mask;
+        const TailSlot* const slots = tail_slots.data();
         while (true) {
-            const auto& sl = tail_slots[idx];
+            const auto& sl = slots[idx];
             if (!sl.occupied) return nullptr;
-            if (sl.hash == h && sl.prefix.size() == prefix.size() &&
-                eq_bytes_fast(sl.prefix.data(), prefix.data(), prefix.size())) {
+            if (sl.hash == h && sl.prefix_len == prefix.size() &&
+                eq_bytes_fast(sl.prefix_data, prefix.data(), prefix.size())) {
                 return &sl;
             }
             idx = (idx + 1) & tail_mask;
@@ -1548,31 +1758,45 @@ struct Router::Node {
             const std::size_t new_cap = tail_slots.empty() ? 64 : (tail_slots.size() * 2);
             std::vector<TailSlot> next(new_cap);
             const std::size_t nmask = new_cap - 1;
-            for (auto& sl : tail_slots) {
+            for (const auto& sl : tail_slots) {
                 if (!sl.occupied) continue;
-                std::size_t ni = sl.hash & nmask;
+                std::size_t ni = static_cast<std::size_t>(sl.hash) & nmask;
                 while (next[ni].occupied) ni = (ni + 1) & nmask;
-                next[ni] = std::move(sl);
+                next[ni] = sl;
             }
             tail_slots = std::move(next);
             tail_mask = nmask;
         }
-        const std::size_t h = TransparentStrHash{}(prefix);
-        std::size_t idx = h & tail_mask;
+        const std::uint32_t h = hash_route_sv(prefix.data(), prefix.size());
+        std::size_t idx = static_cast<std::size_t>(h) & tail_mask;
+        auto fill_alt0_meta = [&](TailSlot& dst) noexcept {
+            if (alt_count > 0 && alts[0].spec) {
+                const auto& sp0 = *alts[0].spec;
+                dst.alt0_suffix_data = sp0.suffix.data();
+                dst.alt0_prefix_len = static_cast<std::uint16_t>(sp0.prefix.size());
+                dst.alt0_suffix_len = static_cast<std::uint16_t>(sp0.suffix.size());
+                dst.alt0_constraint = sp0.constraint;
+            }
+        };
         while (tail_slots[idx].occupied) {
-            if (tail_slots[idx].hash == h && tail_slots[idx].prefix == prefix) {
+            if (tail_slots[idx].hash == h && tail_slots[idx].prefix_len == prefix.size() &&
+                eq_bytes_fast(tail_slots[idx].prefix_data, prefix.data(), prefix.size())) {
                 tail_slots[idx].alts = alts;
                 tail_slots[idx].alt_count = alt_count;
+                fill_alt0_meta(tail_slots[idx]);
                 return;
             }
             idx = (idx + 1) & tail_mask;
         }
         auto& dst = tail_slots[idx];
         dst.hash = h;
-        dst.prefix.assign(prefix.data(), prefix.size());
+        tail_prefix_pool.emplace_back(prefix.data(), prefix.size());
+        dst.prefix_data = tail_prefix_pool.back().data();
+        dst.prefix_len = static_cast<std::uint16_t>(prefix.size());
         dst.alts = alts;
         dst.alt_count = alt_count;
-        dst.occupied = true;
+        fill_alt0_meta(dst);
+        dst.occupied = 1;
         ++tail_count;
         tail_len_mask |= (1ULL << (prefix.size() < 63 ? prefix.size() : 63));
     }
@@ -1693,6 +1917,7 @@ struct Router::Node {
     }
 
     void rebuild_tail_index() {
+        tail_prefix_pool.clear();
         tail_slots.clear();
         tail_mask = 0;
         tail_count = 0;
@@ -1777,13 +2002,14 @@ struct Router::Node {
         walk(walk, trie_root);
     }
 
-    [[nodiscard]] inline const EndpointLeaf* find_exact(std::string_view path) const noexcept {
+    [[nodiscard]] [[gnu::always_inline]] inline const EndpointLeaf* find_exact(std::string_view path) const noexcept {
         const std::size_t bit = path.size() < 63 ? path.size() : 63;
         if (((exact_len_mask >> bit) & 1ULL) == 0ULL) return nullptr;
-        const std::size_t h = TransparentStrHash{}(path);
-        std::size_t idx = h & exact_mask;
+        const std::uint32_t h = hash_route_sv(path.data(), path.size());
+        std::size_t idx = static_cast<std::size_t>(h) & exact_mask;
+        const ExactSlot* const slots = exact_slots.data();
         while (true) {
-            const auto& sl = exact_slots[idx];
+            const auto& sl = slots[idx];
             if (!sl.occupied) return nullptr;
             if (sl.hash == h && sl.path.size() == path.size() &&
                 eq_bytes_fast(sl.path.data(), path.data(), path.size())) {
@@ -1800,15 +2026,15 @@ struct Router::Node {
             const std::size_t nmask = new_cap - 1;
             for (auto& sl : exact_slots) {
                 if (!sl.occupied) continue;
-                std::size_t ni = sl.hash & nmask;
+                std::size_t ni = static_cast<std::size_t>(sl.hash) & nmask;
                 while (next[ni].occupied) ni = (ni + 1) & nmask;
                 next[ni] = std::move(sl);
             }
             exact_slots = std::move(next);
             exact_mask = nmask;
         }
-        const std::size_t h = TransparentStrHash{}(path);
-        std::size_t idx = h & exact_mask;
+        const std::uint32_t h = hash_route_sv(path.data(), path.size());
+        std::size_t idx = static_cast<std::size_t>(h) & exact_mask;
         while (exact_slots[idx].occupied) {
             if (exact_slots[idx].hash == h && exact_slots[idx].path == path) {
                 return exact_slots[idx].leaf;
@@ -1823,6 +2049,14 @@ struct Router::Node {
         exact_len_mask |= (1ULL << (path.size() < 63 ? path.size() : 63));
         return dst.leaf;
     }
+
+    [[gnu::noinline]] MatchResult match_slow(
+        const RouteHandler& fallback,
+        const RouteMetadata& fallback_meta,
+        Method method,
+        std::string_view path,
+        std::vector<std::pair<std::string, std::string>>& out_params,
+        const char* slash1) const;
 
     TrieNode trie_root;
 };
@@ -1938,50 +2172,104 @@ Router::MatchResult Router::match(
     Method method,
     std::string_view path,
     std::vector<std::pair<std::string, std::string>>& out_params) const {
-    MatchResult res{};
     const std::size_t m_idx = static_cast<std::size_t>(method);
 
     if (const auto* leaf = root_->find_exact(path)) {
         if (!out_params.empty()) out_params.clear();
         if (m_idx < 7 && leaf->methods[m_idx].present) [[likely]] {
-            res.handler = &leaf->methods[m_idx].handler;
-            res.meta = leaf->methods[m_idx].meta;
-            return res;
+            const auto& me = leaf->methods[m_idx];
+            return MatchResult{&me.handler, me.meta, false, {}};
         }
         if (method == Method::Head && leaf->methods[static_cast<std::size_t>(Method::Get)].present) {
-            res.handler = &leaf->methods[static_cast<std::size_t>(Method::Get)].handler;
-            res.meta = leaf->methods[static_cast<std::size_t>(Method::Get)].meta;
-            return res;
+            const auto& me = leaf->methods[static_cast<std::size_t>(Method::Get)];
+            return MatchResult{&me.handler, me.meta, false, {}};
+        }
+        return root_->match_slow(fallback_, fallback_meta_, method, path, out_params, nullptr);
+    }
+
+    const char* slash1 = nullptr;
+    if (path.size() >= 2 && path.front() == '/' && path.back() != '/') [[likely]] {
+        const char* const p0 = path.data();
+        slash1 = find_last_slash_fast(p0, path.size());
+        if (root_->tail_len_mask != 0) [[likely]] {
+            const std::string_view prefix1(p0, static_cast<std::size_t>(slash1 - p0));
+            if (const auto* sl = root_->find_tail_slot(prefix1)) [[likely]] {
+                const std::string_view seg_last(slash1 + 1, static_cast<std::size_t>((p0 + path.size()) - (slash1 + 1)));
+                // Fast inline path for alt[0] using the 64-byte TailSlot metadata directly (1 cache line!).
+                if (sl->alt_count >= 1 && sl->alt0_prefix_len == 0) [[likely]] {
+                    std::string_view val_sv;
+                    const int dm = match_param_parts_direct(
+                        nullptr, 0, sl->alt0_suffix_data, sl->alt0_suffix_len,
+                        sl->alt0_constraint, seg_last, val_sv);
+                    if (dm == 1 && m_idx < 7 && sl->alts[0].leaf->methods[m_idx].present) [[likely]] {
+                        write_params_1_fast(out_params, sl->alts[0].spec->param_name, val_sv);
+                        const auto& me = sl->alts[0].leaf->methods[m_idx];
+                        return MatchResult{&me.handler, me.meta, false, {}};
+                    }
+                    if (dm != 0) {
+                        return root_->match_slow(fallback_, fallback_meta_, method, path, out_params, slash1);
+                    }
+                    if (sl->alt_count == 2) {
+                        const auto& alt1 = sl->alts[1];
+                        const int dm1 = match_param_parts_direct(
+                            alt1.spec->prefix.data(), alt1.spec->prefix.size(),
+                            alt1.spec->suffix.data(), alt1.spec->suffix.size(),
+                            alt1.spec->constraint, seg_last, val_sv);
+                        if (dm1 == 1 && m_idx < 7 && alt1.leaf->methods[m_idx].present) [[likely]] {
+                            write_params_1_fast(out_params, alt1.spec->param_name, val_sv);
+                            const auto& me = alt1.leaf->methods[m_idx];
+                            return MatchResult{&me.handler, me.meta, false, {}};
+                        }
+                    }
+                } else {
+                    for (std::uint8_t ai = 0; ai < sl->alt_count; ++ai) {
+                        const auto& alt = sl->alts[ai];
+                        std::string_view val_sv;
+                        const int dm = match_param_parts_direct(
+                            alt.spec->prefix.data(), alt.spec->prefix.size(),
+                            alt.spec->suffix.data(), alt.spec->suffix.size(),
+                            alt.spec->constraint, seg_last, val_sv);
+                        if (dm == 0) continue;
+                        if (dm == 1 && m_idx < 7 && alt.leaf->methods[m_idx].present) [[likely]] {
+                            write_params_1_fast(out_params, alt.spec->param_name, val_sv);
+                            const auto& me = alt.leaf->methods[m_idx];
+                            return MatchResult{&me.handler, me.meta, false, {}};
+                        }
+                        break;
+                    }
+                }
+            }
         }
     }
 
-    // O(1) direct jump for canonical 1-, 2-, and 3-segment parameterized tail routes.
-    if (path.size() >= 2 && path.front() == '/' && path.back() != '/') [[likely]] {
-        auto write_params_1 = [&](std::string_view n0, std::string_view v0) {
-            if (out_params.size() == 1) [[likely]] {
-                out_params[0].first.assign(n0);
-                out_params[0].second.assign(v0);
-            } else {
-                if (out_params.size() > 1) out_params.resize(1);
-                if (out_params.size() == 1) {
-                    out_params[0].first.assign(n0);
-                    out_params[0].second.assign(v0);
-                } else {
-                    out_params.emplace_back(std::piecewise_construct, std::forward_as_tuple(n0), std::forward_as_tuple(v0));
-                }
-            }
-        };
+    return root_->match_slow(fallback_, fallback_meta_, method, path, out_params, slash1);
+}
+
+[[gnu::noinline]] Router::MatchResult Router::Node::match_slow(
+    const RouteHandler& fallback_,
+    const RouteMetadata& fallback_meta_,
+    Method method,
+    std::string_view path,
+    std::vector<std::pair<std::string, std::string>>& out_params,
+    const char* slash1) const {
+    MatchResult res{};
+    const std::size_t m_idx = static_cast<std::size_t>(method);
+
+    // 2-segment & 3-segment tails
+    if (slash1 != nullptr &&
+        (tail2_param_len_mask | tail2_lit_len_mask | tail3_param_len_mask) != 0 &&
+        slash1 > path.data()) {
         auto write_params_2 = [&](std::string_view n0, std::string_view v0, std::string_view n1, std::string_view v1) {
             if (out_params.size() >= 2) {
                 if (out_params.size() > 2) out_params.resize(2);
-                out_params[0].first.assign(n0);
-                out_params[0].second.assign(v0);
-                out_params[1].first.assign(n1);
-                out_params[1].second.assign(v1);
+                assign_sv_fast(out_params[0].first, n0);
+                assign_sv_fast(out_params[0].second, v0);
+                assign_sv_fast(out_params[1].first, n1);
+                assign_sv_fast(out_params[1].second, v1);
             } else {
                 if (out_params.size() == 1) {
-                    out_params[0].first.assign(n0);
-                    out_params[0].second.assign(v0);
+                    assign_sv_fast(out_params[0].first, n0);
+                    assign_sv_fast(out_params[0].second, v0);
                 } else {
                     out_params.emplace_back(std::piecewise_construct, std::forward_as_tuple(n0), std::forward_as_tuple(v0));
                 }
@@ -1992,12 +2280,12 @@ Router::MatchResult Router::match(
                                   std::string_view n2, std::string_view v2) {
             if (out_params.size() >= 3) {
                 if (out_params.size() > 3) out_params.resize(3);
-                out_params[0].first.assign(n0);
-                out_params[0].second.assign(v0);
-                out_params[1].first.assign(n1);
-                out_params[1].second.assign(v1);
-                out_params[2].first.assign(n2);
-                out_params[2].second.assign(v2);
+                assign_sv_fast(out_params[0].first, n0);
+                assign_sv_fast(out_params[0].second, v0);
+                assign_sv_fast(out_params[1].first, n1);
+                assign_sv_fast(out_params[1].second, v1);
+                assign_sv_fast(out_params[2].first, n2);
+                assign_sv_fast(out_params[2].second, v2);
             } else {
                 out_params.clear();
                 out_params.emplace_back(std::piecewise_construct, std::forward_as_tuple(n0), std::forward_as_tuple(v0));
@@ -2007,86 +2295,59 @@ Router::MatchResult Router::match(
         };
 
         const char* const p0 = path.data();
-        const char* const slash1 = find_last_slash_fast(p0, path.size());
-        const std::string_view prefix1(p0, static_cast<std::size_t>(slash1 - p0));
         const std::string_view seg_last(slash1 + 1, static_cast<std::size_t>((p0 + path.size()) - (slash1 + 1)));
+        const char* slash2 = slash1 - 1;
+        while (slash2 > p0 && *slash2 != '/') --slash2;
+        if (*slash2 == '/' && slash2 + 1 < slash1) [[likely]] {
+            const std::string_view prefix2(p0, static_cast<std::size_t>(slash2 - p0));
+            const std::string_view seg_prev(slash2 + 1, static_cast<std::size_t>(slash1 - (slash2 + 1)));
 
-        // 1-segment tail: prefix1/{p0}
-        if (root_->tail_len_mask != 0) {
-            if (const auto* sl = root_->find_tail_slot(prefix1)) [[likely]] {
-                for (std::uint8_t ai = 0; ai < sl->alt_count; ++ai) {
-                    const auto& alt = sl->alts[ai];
-                    std::string_view val_sv;
-                    const int dm = match_segment_direct(*alt.spec, seg_last, val_sv);
-                    if (dm == 0) continue;
-                    if (dm == 1 && m_idx < 7 && alt.leaf->methods[m_idx].present) [[likely]] {
-                        write_params_1(alt.spec->param_name, val_sv);
-                        res.handler = &alt.leaf->methods[m_idx].handler;
-                        res.meta = alt.leaf->methods[m_idx].meta;
-                        return res;
+            if (tail2_param_len_mask != 0) {
+                if (const auto* sl = find_tail2_param_slot(prefix2)) {
+                    if (m_idx < 7 && sl->leaf->methods[m_idx].present) [[likely]] {
+                        std::string_view v0, v1;
+                        if (match_segment_direct(*sl->spec0, seg_prev, v0) == 1 &&
+                            match_segment_direct(*sl->spec1, seg_last, v1) == 1) [[likely]] {
+                            write_params_2(sl->spec0->param_name, v0, sl->spec1->param_name, v1);
+                            res.handler = &sl->leaf->methods[m_idx].handler;
+                            res.meta = sl->leaf->methods[m_idx].meta;
+                            return res;
+                        }
                     }
-                    // Matched a higher-specificity pattern with non-exact method or percent-encoding: fall through to DFS.
-                    break;
                 }
             }
-        }
 
-        // 2-segment & 3-segment tails
-        if ((root_->tail2_param_len_mask | root_->tail2_lit_len_mask | root_->tail3_param_len_mask) != 0 &&
-            slash1 > p0) {
-            const char* slash2 = slash1 - 1;
-            while (slash2 > p0 && *slash2 != '/') --slash2;
-            if (*slash2 == '/' && slash2 + 1 < slash1) [[likely]] {
-                const std::string_view prefix2(p0, static_cast<std::size_t>(slash2 - p0));
-                const std::string_view seg_prev(slash2 + 1, static_cast<std::size_t>(slash1 - (slash2 + 1)));
+            if (tail2_lit_len_mask != 0) {
+                if (const auto* sl = find_tail2_lit_slot(prefix2, seg_last)) {
+                    if (m_idx < 7 && sl->leaf->methods[m_idx].present &&
+                        (!sl->parent_has_literals || !sl->parent_node->find_literal(seg_prev))) [[likely]] {
+                        std::string_view v0;
+                        if (match_segment_direct(*sl->spec0, seg_prev, v0) == 1) [[likely]] {
+                            write_params_1_fast(out_params, sl->spec0->param_name, v0);
+                            res.handler = &sl->leaf->methods[m_idx].handler;
+                            res.meta = sl->leaf->methods[m_idx].meta;
+                            return res;
+                        }
+                    }
+                }
+            }
 
-                if (root_->tail2_param_len_mask != 0) {
-                    if (const auto* sl = root_->find_tail2_param_slot(prefix2)) {
+            if (tail3_param_len_mask != 0 && slash2 > p0) {
+                const char* slash3 = slash2 - 1;
+                while (slash3 > p0 && *slash3 != '/') --slash3;
+                if (*slash3 == '/' && slash3 + 1 < slash2) [[likely]] {
+                    const std::string_view prefix3(p0, static_cast<std::size_t>(slash3 - p0));
+                    if (const auto* sl = find_tail3_param_slot(prefix3)) {
                         if (m_idx < 7 && sl->leaf->methods[m_idx].present) [[likely]] {
-                            std::string_view v0, v1;
-                            if (match_segment_direct(*sl->spec0, seg_prev, v0) == 1 &&
-                                match_segment_direct(*sl->spec1, seg_last, v1) == 1) [[likely]] {
-                                write_params_2(sl->spec0->param_name, v0, sl->spec1->param_name, v1);
+                            const std::string_view seg_first(slash3 + 1, static_cast<std::size_t>(slash2 - (slash3 + 1)));
+                            std::string_view v0, v1, v2;
+                            if (match_segment_direct(*sl->spec0, seg_first, v0) == 1 &&
+                                match_segment_direct(*sl->spec1, seg_prev, v1) == 1 &&
+                                match_segment_direct(*sl->spec2, seg_last, v2) == 1) [[likely]] {
+                                write_params_3(sl->spec0->param_name, v0, sl->spec1->param_name, v1, sl->spec2->param_name, v2);
                                 res.handler = &sl->leaf->methods[m_idx].handler;
                                 res.meta = sl->leaf->methods[m_idx].meta;
                                 return res;
-                            }
-                        }
-                    }
-                }
-
-                if (root_->tail2_lit_len_mask != 0) {
-                    if (const auto* sl = root_->find_tail2_lit_slot(prefix2, seg_last)) {
-                        if (m_idx < 7 && sl->leaf->methods[m_idx].present &&
-                            (!sl->parent_has_literals || !sl->parent_node->find_literal(seg_prev))) [[likely]] {
-                            std::string_view v0;
-                            if (match_segment_direct(*sl->spec0, seg_prev, v0) == 1) [[likely]] {
-                                write_params_1(sl->spec0->param_name, v0);
-                                res.handler = &sl->leaf->methods[m_idx].handler;
-                                res.meta = sl->leaf->methods[m_idx].meta;
-                                return res;
-                            }
-                        }
-                    }
-                }
-
-                if (root_->tail3_param_len_mask != 0 && slash2 > p0) {
-                    const char* slash3 = slash2 - 1;
-                    while (slash3 > p0 && *slash3 != '/') --slash3;
-                    if (*slash3 == '/' && slash3 + 1 < slash2) [[likely]] {
-                        const std::string_view prefix3(p0, static_cast<std::size_t>(slash3 - p0));
-                        if (const auto* sl = root_->find_tail3_param_slot(prefix3)) {
-                            if (m_idx < 7 && sl->leaf->methods[m_idx].present) [[likely]] {
-                                const std::string_view seg_first(slash3 + 1, static_cast<std::size_t>(slash2 - (slash3 + 1)));
-                                std::string_view v0, v1, v2;
-                                if (match_segment_direct(*sl->spec0, seg_first, v0) == 1 &&
-                                    match_segment_direct(*sl->spec1, seg_prev, v1) == 1 &&
-                                    match_segment_direct(*sl->spec2, seg_last, v2) == 1) [[likely]] {
-                                    write_params_3(sl->spec0->param_name, v0, sl->spec1->param_name, v1, sl->spec2->param_name, v2);
-                                    res.handler = &sl->leaf->methods[m_idx].handler;
-                                    res.meta = sl->leaf->methods[m_idx].meta;
-                                    return res;
-                                }
                             }
                         }
                     }
@@ -2101,7 +2362,7 @@ Router::MatchResult Router::match(
     const char* const end = p + path.size();
     while (p < end && *p == '/') ++p;
 
-    const Node::TrieNode* start_node = &root_->trie_root;
+    const TrieNode* start_node = &trie_root;
     std::size_t start_depth = 0;
 
     // Inline segment-walking prefix fast path (zero array pre-split, zero backtracking setup)
