@@ -145,7 +145,7 @@ void QuicConnection::init_common(std::int64_t now_ns) {
     max_peer_uni_streams_ = std::clamp<std::uint64_t>(cfg_.max_concurrent_uni_streams, 4, 64);
 
     local_tp_.max_idle_timeout_ms = cfg_.max_idle_timeout_ms;
-    local_tp_.max_udp_payload_size = 1452;
+    local_tp_.max_udp_payload_size = std::clamp<std::size_t>(cfg_.max_udp_payload_size, 1200, MaxUdpDatagramBytes);
     local_tp_.initial_max_data = InitialConnRecvWindow;
     local_tp_.initial_max_stream_data_bidi_local = InitialStreamRecvWindow;
     local_tp_.initial_max_stream_data_bidi_remote = InitialStreamRecvWindow;
@@ -277,7 +277,7 @@ void QuicConnection::apply_peer_transport_params(const TransportParameters& tp) 
     if (tp.max_udp_payload_size >= 1200) {
         max_datagram_size_ = std::clamp<std::size_t>(
             static_cast<std::size_t>(tp.max_udp_payload_size), 1200, DefaultMaxUdpPayload);
-        pmtud_target_ = std::clamp<std::size_t>(
+        pmtud_max_target_ = std::clamp<std::size_t>(
             static_cast<std::size_t>(tp.max_udp_payload_size),
             1200,
             std::min<std::size_t>(static_cast<std::size_t>(local_tp_.max_udp_payload_size), MaxUdpDatagramBytes));
@@ -334,8 +334,8 @@ bool QuicConnection::on_datagram(std::span<const std::uint8_t> datagram, std::in
         return state_ != QuicState::Closed;
     }
 
-    // Uninitialized stack scratch avoids 2 KiB zero-fill on every datagram for non-mutable callers.
-    std::array<std::uint8_t, 2048> local_copy;
+    // Uninitialized stack scratch avoids zero-fill on every datagram for non-mutable callers.
+    std::array<std::uint8_t, MaxUdpDatagramBytes> local_copy;
     std::vector<std::uint8_t> big_copy;
     std::span<std::uint8_t> work;
     if (datagram.size() <= local_copy.size()) [[likely]] {
@@ -355,7 +355,7 @@ bool QuicConnection::on_datagram_inplace(std::span<std::uint8_t> work, std::int6
     expire_previous_keys(now_ns);
     stat_bytes_in_ += work.size();
 
-    std::array<std::uint8_t, 2048> pt_stack;
+    std::array<std::uint8_t, MaxUdpDatagramBytes> pt_stack;
     std::vector<std::uint8_t> pt_heap;
 
     std::size_t off = 0;
@@ -456,7 +456,8 @@ bool QuicConnection::on_datagram_inplace(std::span<std::uint8_t> work, std::int6
         }
 
         bool ack_eliciting = false;
-        if (!process_decrypted_payload(space, hdr.dcid, pt_dst.first(payload_len), now_ns, ack_eliciting)) {
+        std::uint8_t ack_urgency = 0; // 0=normal, 1=fin(thresh 2), 2=probe(immediate)
+        if (!process_decrypted_payload(space, hdr.dcid, pt_dst.first(payload_len), now_ns, ack_eliciting, ack_urgency)) {
             return false;
         }
 
@@ -475,7 +476,7 @@ bool QuicConnection::on_datagram_inplace(std::span<std::uint8_t> work, std::int6
                 continue;
             }
         }
-        record_rx_pn(space, uinfo.packet_number, ack_eliciting, now_ns);
+        record_rx_pn(space, uinfo.packet_number, ack_eliciting, ack_urgency, payload_len, now_ns);
     }
 
     if (accepted_datagram_) {
@@ -497,7 +498,7 @@ bool QuicConnection::on_datagrams_1rtt_batch(
     const std::size_t cid_len = local_scid_.len;
     const std::size_t pn_offset = 1 + cid_len;
 
-    std::array<std::uint8_t, 2048> pt_stack;
+    std::array<std::uint8_t, MaxUdpDatagramBytes> pt_stack;
     std::vector<std::uint8_t> pt_heap;
     bool any_accepted = false;
 
@@ -596,7 +597,8 @@ bool QuicConnection::on_datagrams_1rtt_batch(
             }
 
             bool ack_eliciting = false;
-            if (!process_decrypted_payload(SpaceApp, dcids[j], pt_dst.first(payload_len), now_ns, ack_eliciting)) {
+            std::uint8_t ack_urgency = 0;
+            if (!process_decrypted_payload(SpaceApp, dcids[j], pt_dst.first(payload_len), now_ns, ack_eliciting, ack_urgency)) {
                 accepted_datagram_ = any_accepted;
                 return false;
             }
@@ -609,7 +611,7 @@ bool QuicConnection::on_datagrams_1rtt_batch(
                 arm_loss_and_pto_timers();
                 return true;
             }
-            record_rx_pn(SpaceApp, uinfo.packet_number, ack_eliciting, now_ns);
+            record_rx_pn(SpaceApp, uinfo.packet_number, ack_eliciting, ack_urgency, payload_len, now_ns);
         }
     }
 
@@ -618,7 +620,7 @@ bool QuicConnection::on_datagrams_1rtt_batch(
     return state_ != QuicState::Closed;
 }
 
-void QuicConnection::record_rx_pn(PnSpace space, std::uint64_t pn, bool ack_eliciting, std::int64_t now_ns) {
+void QuicConnection::record_rx_pn(PnSpace space, std::uint64_t pn, bool ack_eliciting, std::uint8_t ack_urgency, std::size_t payload_len, std::int64_t now_ns) {
     auto& sp = spaces_[space];
     if (!sp.largest_rx_pn || pn > *sp.largest_rx_pn) {
         sp.largest_rx_pn = pn;
@@ -630,7 +632,17 @@ void QuicConnection::record_rx_pn(PnSpace space, std::uint64_t pn, bool ack_elic
     }
     if (ack_eliciting) {
         ++sp.ack_eliciting_rx;
-        if (space != SpaceApp || sp.ack_eliciting_rx >= 2 || sp.rx_ranges.size() > 1) {
+        // Adaptive bulk-RX ACK decimation: keep threshold=2 for handshake, slow-start,
+        // reordering, small interactive packets (<1 KiB), and stream FIN; immediate ACK
+        // (threshold=1) for PING/DPLPMTUD probes; decimate to 8 packets during sustained
+        // in-order bulk 1-RTT reception (eager_ack still piggybacks on any outgoing packet).
+        const std::uint32_t ack_threshold =
+            (ack_urgency >= 2) ? 1u :
+            (space == SpaceApp && handshake_confirmed_ && stat_bytes_in_ >= 32768 &&
+             payload_len >= 1024 && sp.rx_ranges.size() == 1 && ack_urgency == 0)
+                ? 8u
+                : 2u;
+        if (space != SpaceApp || sp.ack_eliciting_rx >= ack_threshold || sp.rx_ranges.size() > 1) {
             sp.ack_needed = true;
             sp.ack_deadline_ns = 0;
         } else if (sp.ack_deadline_ns == 0) {
@@ -641,8 +653,9 @@ void QuicConnection::record_rx_pn(PnSpace space, std::uint64_t pn, bool ack_elic
 
 bool QuicConnection::process_decrypted_payload(
     PnSpace space, const ConnectionId& dcid, std::span<const std::uint8_t> payload,
-    std::int64_t now_ns, bool& out_ack_eliciting) {
+    std::int64_t now_ns, bool& out_ack_eliciting, std::uint8_t& out_ack_urgency) {
     out_ack_eliciting = false;
+    out_ack_urgency = 0;
     if (payload.empty()) {
         set_transport_error(transport_error::ProtocolViolation, 0, "empty packet payload");
         return false;
@@ -673,7 +686,9 @@ bool QuicConnection::process_decrypted_payload(
 
         switch (f.kind) {
             case FrameKind::Padding:
+                break;
             case FrameKind::Ping:
+                out_ack_urgency = 2;
                 break;
             case FrameKind::Ack:
                 if (f.largest_acked >= spaces_[space].next_tx_pn) {
@@ -688,6 +703,7 @@ bool QuicConnection::process_decrypted_payload(
             case FrameKind::Stream:
                 if (!on_stream_frame(f, now_ns)) return false;
                 saw_stream_frame = true;
+                if (f.fin && out_ack_urgency < 1) out_ack_urgency = 1;
                 break;
             case FrameKind::MaxData:
                 if (f.value > conn_tx_max_data_) {
@@ -1282,9 +1298,10 @@ void QuicConnection::on_ack_frame(PnSpace space, const ParsedFrame& f, std::int6
         }
         if (pkt.is_pmtud_probe()) [[unlikely]] {
             if (pmtud_probe_pn_ && pkt.pn == *pmtud_probe_pn_) {
-                max_datagram_size_ = std::max(max_datagram_size_, pmtud_target_);
-                pmtud_state_ = 2;
+                max_datagram_size_ = std::max(max_datagram_size_, pmtud_probe_size_);
                 pmtud_probe_pn_.reset();
+                pmtud_probe_size_ = 0;
+                pmtud_state_ = (next_pmtud_probe_target(MaxUdpDatagramBytes) > max_datagram_size_) ? 0 : 2;
             }
         }
         newly_acked_bytes += pkt.bytes;
@@ -1419,6 +1436,7 @@ void QuicConnection::detect_lost_packets(PnSpace space, std::int64_t now_ns) {
             if (pmtud_probe_pn_ && pkt.pn == *pmtud_probe_pn_) {
                 pmtud_state_ = 3;
                 pmtud_probe_pn_.reset();
+                pmtud_probe_size_ = 0;
             }
             return;
         }
@@ -1620,6 +1638,13 @@ std::int64_t QuicConnection::next_deadline_ns() const noexcept {
     if (next_pace_ns_ > 0 && pace_burst_budget_ < max_datagram_size_ && next_pace_ns_ < earliest) {
         earliest = next_pace_ns_;
     }
+    if (handshake_confirmed_ && spaces_[SpaceInitial].discarded && spaces_[SpaceHandshake].discarded) [[likely]] {
+        const auto& sp = spaces_[SpaceApp];
+        if (!sp.discarded && sp.ack_deadline_ns > 0 && sp.ack_deadline_ns < earliest) {
+            earliest = sp.ack_deadline_ns;
+        }
+        return earliest;
+    }
     for (std::size_t s = 0; s < NumSpaces; ++s) {
         if (!spaces_[s].discarded && spaces_[s].ack_deadline_ns > 0 && spaces_[s].ack_deadline_ns < earliest) {
             earliest = spaces_[s].ack_deadline_ns;
@@ -1810,30 +1835,44 @@ std::size_t QuicConnection::build_path_probe(std::span<std::uint8_t> dst, std::i
     return sent;
 }
 
+std::size_t QuicConnection::next_pmtud_probe_target(std::size_t slot_cap) const noexcept {
+    const std::size_t ceiling = std::min(pmtud_max_target_, slot_cap);
+    if (ceiling <= max_datagram_size_) return 0;
+    constexpr std::array<std::size_t, 3> kLadder{1452, 4096, LocalMaxUdpPayload};
+    for (const std::size_t rung : kLadder) {
+        const std::size_t candidate = std::min(rung, ceiling);
+        if (candidate > max_datagram_size_) return candidate;
+    }
+    return ceiling;
+}
+
 std::size_t QuicConnection::build_pmtud_probe(
-    std::span<std::uint8_t> dst, std::int64_t now_ns,
+    std::span<std::uint8_t> dst, std::size_t target_size, std::int64_t now_ns,
     bool defer_hp, std::size_t* out_pn_offset, std::size_t* out_pn_len) {
     auto& sp = spaces_[SpaceApp];
     if (sp.discarded || !sp.tx_keys.ready || !prepare_tx_keys(SpaceApp, now_ns)) return 0;
     const std::uint64_t pn = sp.next_tx_pn;
     const std::size_t pn_len = packet_number_length(pn, sp.largest_acked);
     const std::size_t hdr_len = 1 + peer_cid_.len + pn_len;
-    if (pmtud_target_ > dst.size() || pmtud_target_ <= hdr_len + AeadTagSize + 1) return 0;
-    const std::size_t payload_len = pmtud_target_ - hdr_len - AeadTagSize;
-    std::array<std::uint8_t, MaxUdpDatagramBytes> probe_payload;
-    probe_payload[0] = 0x01u; // PING
-    std::memset(probe_payload.data() + 1, 0, payload_len - 1);
+    if (target_size > dst.size() || target_size > MaxUdpDatagramBytes || target_size <= hdr_len + AeadTagSize + 1) return 0;
+    const std::size_t payload_len = target_size - hdr_len - AeadTagSize;
+    static constexpr auto kPingPad = []() constexpr {
+        std::array<std::uint8_t, MaxUdpDatagramBytes> buf{};
+        buf[0] = 0x01u; // PING + trailing PADDING
+        return buf;
+    }();
     SentPacket rec{};
     rec.pn = pn;
     rec.sent_ns = now_ns;
     rec.flags = SentPacket::kAckEliciting | SentPacket::kPmtudProbe;
     if (out_pn_len) *out_pn_len = pn_len;
     const auto sent = seal_packet(
-        SpaceApp, dst.first(pmtud_target_), pn_len,
-        std::span<const std::uint8_t>(probe_payload.data(), payload_len),
+        SpaceApp, dst.first(target_size), pn_len,
+        std::span<const std::uint8_t>(kPingPad.data(), payload_len),
         std::move(rec), defer_hp, out_pn_offset);
-    if (sent == pmtud_target_) {
+    if (sent == target_size) {
         pmtud_probe_pn_ = pn;
+        pmtud_probe_size_ = target_size;
         pmtud_state_ = 1;
     }
     return sent;
@@ -2409,13 +2448,16 @@ std::size_t QuicConnection::poll_transmit_direct(
         bool any_ack_eliciting = false;
 
         if (app_only) [[likely]] {
-            // Single RFC 8899 DPLPMTUD probe (1232 -> 1452) on established bulk connections
-            // (emit after the first burst datagram so datagram 0 always carries application data).
-            if (sent_dgrams > 0 && pmtud_state_ == 0 && handshake_confirmed_ && pmtud_target_ > max_datagram_size_ &&
-                stat_bytes_out_ >= 16384 && max_datagrams >= 4 && !app_control_pending &&
-                !tx_ready_slots_.empty() && bytes_in_flight_ + pmtud_target_ <= cwnd_ &&
-                slot.size() >= pmtud_target_) [[unlikely]] {
-                dgram_len = build_pmtud_probe(slot, now_ns, false, nullptr, nullptr);
+            // Multi-stage RFC 8899 DPLPMTUD ladder (1232 -> 1452 -> 4096 -> 8940) on established
+            // bulk connections; emit after datagram 0 so application data is never delayed.
+            const std::size_t probe_target =
+                (sent_dgrams > 0 && pmtud_state_ == 0 && handshake_confirmed_ &&
+                 stat_bytes_out_ >= max_datagram_size_ * 6 && max_datagrams >= 4 && !app_control_pending &&
+                 !tx_ready_slots_.empty())
+                    ? next_pmtud_probe_target(slot.size())
+                    : 0;
+            if (probe_target > 0 && bytes_in_flight_ + probe_target <= cwnd_) [[unlikely]] {
+                dgram_len = build_pmtud_probe(slot, probe_target, now_ns, false, nullptr, nullptr);
                 any_ack_eliciting = (dgram_len > 0);
             } else {
                 const std::size_t cap = std::min<std::size_t>(max_datagram_size_, slot.size());
@@ -2479,8 +2521,9 @@ std::size_t QuicConnection::poll_transmit_direct(
         ++sent_dgrams;
 
         // Update GSO-aligned pacing budget for 1-RTT bulk traffic.
-        // Skip artificial 10 us kernel timer micro-stalls on sub-250 us LAN/loopback links where cwnd paces cleanly.
-        if (state_ == QuicState::Established && any_ack_eliciting && has_rtt_sample_ && smoothed_rtt_ns_ > 250'000LL) {
+        // Guard on min_rtt_ns_ > 500 us so loopback / datacenter LAN bursts (where transient
+        // socket queuing can inflate smoothed_rtt_ns_) never hit artificial kernel timer stalls.
+        if (state_ == QuicState::Established && any_ack_eliciting && has_rtt_sample_ && min_rtt_ns_ > 500'000LL) {
             if (pace_burst_budget_ >= dgram_len) {
                 pace_burst_budget_ -= dgram_len;
             } else {
@@ -2577,11 +2620,14 @@ std::size_t QuicConnection::poll_transmit_direct_batched(
         std::size_t pn_len = 0;
         bool any_ack_eliciting = false;
 
-        if (sent_dgrams > 0 && pmtud_state_ == 0 && handshake_confirmed_ && pmtud_target_ > max_datagram_size_ &&
-            stat_bytes_out_ >= 16384 && max_datagrams >= 4 && !app_control_pending &&
-            !tx_ready_slots_.empty() && bytes_in_flight_ + pmtud_target_ <= cwnd_ &&
-            slot.size() >= pmtud_target_) [[unlikely]] {
-            dgram_len = build_pmtud_probe(slot, now_ns, true, &pn_offset, &pn_len);
+        const std::size_t probe_target =
+            (sent_dgrams > 0 && pmtud_state_ == 0 && handshake_confirmed_ &&
+             stat_bytes_out_ >= max_datagram_size_ * 6 && max_datagrams >= 4 && !app_control_pending &&
+             !tx_ready_slots_.empty())
+                ? next_pmtud_probe_target(slot.size())
+                : 0;
+        if (probe_target > 0 && bytes_in_flight_ + probe_target <= cwnd_) [[unlikely]] {
+            dgram_len = build_pmtud_probe(slot, probe_target, now_ns, true, &pn_offset, &pn_len);
             any_ack_eliciting = (dgram_len > 0);
         } else {
             const std::size_t cap = std::min<std::size_t>(max_datagram_size_, slot.size());
@@ -2602,7 +2648,7 @@ std::size_t QuicConnection::poll_transmit_direct_batched(
         stat_bytes_out_ += dgram_len;
         ++sent_dgrams;
 
-        if (any_ack_eliciting && has_rtt_sample_ && smoothed_rtt_ns_ > 250'000LL) {
+        if (any_ack_eliciting && has_rtt_sample_ && min_rtt_ns_ > 500'000LL) {
             if (pace_burst_budget_ >= dgram_len) {
                 pace_burst_budget_ -= dgram_len;
             } else {

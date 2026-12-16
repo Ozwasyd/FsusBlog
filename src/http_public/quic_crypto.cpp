@@ -215,8 +215,8 @@ bool protect_packet(
     if (!keys.ready || pn_len < 1 || pn_len > 4 || pn_offset + pn_len != header_len) return false;
     const std::size_t total_len = header_len + plaintext_len + AeadTagSize;
     if (total_len > packet_buf.size() || pn_offset + 4 + 16 > total_len) return false;
-    if (plaintext_len <= 2048) [[likely]] {
-        std::uint8_t pt_stack[2048];
+    if (plaintext_len <= MaxUdpDatagramBytes) [[likely]] {
+        std::uint8_t pt_stack[MaxUdpDatagramBytes];
         if (plaintext_len > 0) std::memcpy(pt_stack, packet_buf.data() + header_len, plaintext_len);
         return protect_packet_from(
             keys, packet_buf, header_len, pn_offset, pn_len, packet_number,
@@ -295,8 +295,8 @@ bool decrypt_packet_payload(
 
     // Use a disjoint output buffer so AesGcmContext::open() executes the single-pass stitched 8-way
     // hardware AES-GCM pipeline AND leaves packet_buf untouched on authentication failure (RFC 9001 §6).
-    if (ct_len <= 2048) [[likely]] {
-        std::uint8_t pt_stack[2048];
+    if (ct_len <= MaxUdpDatagramBytes) [[likely]] {
+        std::uint8_t pt_stack[MaxUdpDatagramBytes];
         if (!aead_keys.aead.open(nonce, aad, ct, tag, pt_stack)) {
             return false;
         }

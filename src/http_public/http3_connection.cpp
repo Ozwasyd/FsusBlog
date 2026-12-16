@@ -1267,7 +1267,32 @@ ClientConnection::ClientConnection(const quic::QuicConnectionConfig& cfg,
                                    quic::ConnectionId local_scid,
                                    quic::ConnectionId initial_dcid,
                                    std::int64_t now_ns)
-    : quic_(cfg, local_scid, initial_dcid, now_ns) {}
+    : quic_(cfg, local_scid, initial_dcid, now_ns) {
+    quic_.set_direct_stream_rx(this, &ClientConnection::direct_stream_rx_cb);
+}
+
+std::size_t ClientConnection::direct_stream_rx_cb(void* ctx, std::uint64_t sid, std::span<const std::uint8_t> data) {
+    if ((sid & 0x03u) != 0u) return 0; // Client-initiated bidi response streams only
+    auto* self = static_cast<ClientConnection*>(ctx);
+    const std::size_t slot_idx = self->streams_.find(sid);
+    if (slot_idx == quic::StreamSlots<ClientStream>::missing) return 0;
+    auto& cs = self->streams_[slot_idx];
+    if (cs.view.reset || cs.view.complete || !cs.view.headers_received ||
+        cs.frame_type != frame_type::Data || cs.frame_remaining == 0) {
+        return 0;
+    }
+    const auto take = static_cast<std::size_t>(std::min<std::uint64_t>(data.size(), cs.frame_remaining));
+    if (take == 0) return 0;
+    if (cs.view.body.empty() && cs.declared_length && *cs.declared_length > 0) {
+        const std::size_t cap = std::min<std::size_t>(*cs.declared_length, 256uz * 1024uz);
+        if (cs.view.body.capacity() < cap) cs.view.body.reserve(cap);
+    }
+    const std::size_t old_sz = cs.view.body.size();
+    cs.view.body.resize(old_sz + take);
+    std::memcpy(cs.view.body.data() + old_sz, data.data(), take);
+    cs.frame_remaining -= take;
+    return take;
+}
 
 void ClientConnection::ensure_local_uni_streams() {
     if (local_uni_opened_ || !quic_.is_established() || quic_.is_draining() || quic_.is_closed()) return;
@@ -1295,6 +1320,10 @@ bool ClientConnection::on_datagram_inplace(std::span<std::uint8_t> datagram, std
     return quic_.on_datagram_inplace(datagram, now_ns) && finish_datagram();
 }
 
+bool ClientConnection::on_datagrams_1rtt_batch(std::span<const std::span<std::uint8_t>> datagrams, std::int64_t now_ns) {
+    return quic_.on_datagrams_1rtt_batch(datagrams, now_ns) && finish_datagram();
+}
+
 bool ClientConnection::finish_datagram() {
     ensure_local_uni_streams();
     process_events();
@@ -1306,6 +1335,14 @@ std::size_t ClientConnection::poll_transmit(std::int64_t now_ns,
                                             std::size_t max_datagrams) {
     ensure_local_uni_streams();
     return quic_.poll_transmit(now_ns, sink, max_datagrams);
+}
+
+std::size_t ClientConnection::poll_transmit_direct_batched(std::int64_t now_ns,
+                                                           quic::QuicConnection::DirectSlotAcquireRef acquire_slot,
+                                                           quic::QuicConnection::DirectSlotCommitRef commit_slot,
+                                                           std::size_t max_datagrams) {
+    ensure_local_uni_streams();
+    return quic_.poll_transmit_direct_batched(now_ns, acquire_slot, commit_slot, max_datagrams);
 }
 
 std::optional<std::uint64_t> ClientConnection::send_request(
