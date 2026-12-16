@@ -68,7 +68,7 @@ std::string_view field_to_name(std::int32_t f) noexcept {
     }
 }
 
-CompileResult finalize_result(const bk::KernelMeta& meta, const std::vector<std::uint8_t>& out_buf) {
+CompileResult finalize_result(const bk::KernelMeta& meta, std::span<const std::uint8_t> out_buf) {
     CompileResult r;
     r.status = meta.status;
     r.group_index = meta.group_index;
@@ -83,6 +83,12 @@ CompileResult finalize_result(const bk::KernelMeta& meta, const std::vector<std:
         r.error_message = "Backdrop compilation failed (" + r.error_code + ").";
     }
     return r;
+}
+
+bk::BackdropWorkspace& tls_backdrop_workspace() {
+    thread_local std::unique_ptr<bk::BackdropWorkspace> ws;
+    if (!ws) [[unlikely]] ws = std::make_unique<bk::BackdropWorkspace>();
+    return *ws;
 }
 
 double clamp_d(double v, double lo, double hi) noexcept {
@@ -366,11 +372,11 @@ bool encode_formula_json(const json::Value& root, std::vector<std::uint8_t>& cmd
 } // namespace
 
 CompileResult compile_sculpt_command(std::span<const std::uint8_t> bsc1_cmd) {
-    auto ws = std::make_unique<bk::BackdropWorkspace>();
-    std::vector<std::uint8_t> out(bk::FBP1_MAX_BYTES, 0u);
+    auto& ws = tls_backdrop_workspace();
+    std::array<std::uint8_t, bk::FBP1_MAX_BYTES> out;
     bk::KernelMeta meta{};
     bk::sculpt_bake_fbp1(
-        *ws,
+        ws,
         bsc1_cmd.data(),
         static_cast<bk::u32>(bsc1_cmd.size()),
         out.data(),
@@ -381,11 +387,11 @@ CompileResult compile_sculpt_command(std::span<const std::uint8_t> bsc1_cmd) {
 }
 
 CompileResult compile_formula_command(std::span<const std::uint8_t> bfc1_cmd) {
-    auto ws = std::make_unique<bk::BackdropWorkspace>();
-    std::vector<std::uint8_t> out(bk::FBP1_MAX_BYTES, 0u);
+    auto& ws = tls_backdrop_workspace();
+    std::array<std::uint8_t, bk::FBP1_MAX_BYTES> out;
     bk::KernelMeta meta{};
     bk::formula_bake_fbp1(
-        *ws,
+        ws,
         bfc1_cmd.data(),
         static_cast<bk::u32>(bfc1_cmd.size()),
         out.data(),

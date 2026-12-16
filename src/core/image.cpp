@@ -1883,6 +1883,18 @@ struct JpegEncHuff {
     alignas(64) std::array<JpegEncSym, 256> sym{};
 };
 
+[[gnu::noinline]] std::uint8_t* jpeg_put_stuffed_u32(std::uint8_t* op, std::uint32_t w) noexcept {
+    const std::uint8_t b0 = static_cast<std::uint8_t>(w >> 24);
+    *op++ = b0; if (b0 == 0xFFu) *op++ = 0x00u;
+    const std::uint8_t b1 = static_cast<std::uint8_t>(w >> 16);
+    *op++ = b1; if (b1 == 0xFFu) *op++ = 0x00u;
+    const std::uint8_t b2 = static_cast<std::uint8_t>(w >> 8);
+    *op++ = b2; if (b2 == 0xFFu) *op++ = 0x00u;
+    const std::uint8_t b3 = static_cast<std::uint8_t>(w);
+    *op++ = b3; if (b3 == 0xFFu) *op++ = 0x00u;
+    return op;
+}
+
 [[gnu::always_inline]] inline void jpeg_put_bits(
     std::uint64_t& bit_buf, int& bit_cnt, std::uint8_t*& op,
     std::uint32_t val, int nbits) noexcept {
@@ -1896,14 +1908,7 @@ struct JpegEncHuff {
             write_u32_be(op, w);
             op += 4;
         } else {
-            const std::uint8_t b0 = static_cast<std::uint8_t>(w >> 24);
-            *op++ = b0; if (b0 == 0xFFu) *op++ = 0x00u;
-            const std::uint8_t b1 = static_cast<std::uint8_t>(w >> 16);
-            *op++ = b1; if (b1 == 0xFFu) *op++ = 0x00u;
-            const std::uint8_t b2 = static_cast<std::uint8_t>(w >> 8);
-            *op++ = b2; if (b2 == 0xFFu) *op++ = 0x00u;
-            const std::uint8_t b3 = static_cast<std::uint8_t>(w);
-            *op++ = b3; if (b3 == 0xFFu) *op++ = 0x00u;
+            op = jpeg_put_stuffed_u32(op, w);
         }
     }
 }
@@ -1998,28 +2003,31 @@ enum class Jpeg444Status : std::uint8_t { Ok = 0, Fallback = 1, Error = 2 };
     return JpegRefillState{bit_buf, bit_cnt, ptr, stuff_bits, hit_marker};
 }
 
-[[gnu::noinline]] int jpeg_huff_walk_left(
+struct JpegHuffWalkResult {
+    JpegRefillState st;
+    int sym;
+};
+
+[[gnu::noinline]] JpegHuffWalkResult jpeg_huff_walk_left(
     const JpegHuffBase& ht,
-    std::uint64_t& bit_buf, int& bit_cnt, const std::uint8_t*& bptr, const std::uint8_t* bend,
-    std::uint8_t& stuff_bits, bool& hit_marker) noexcept {
+    JpegRefillState st,
+    const std::uint8_t* bend) noexcept {
     int code = 0;
     for (int l = 1; l <= 16; ++l) {
-        if (bit_cnt == 0) {
-            const JpegRefillState st = jpeg_refill_slow_left(bit_buf, bit_cnt, bptr, bend, stuff_bits, hit_marker);
-            bit_buf = st.bit_buf; bit_cnt = st.bit_cnt; bptr = st.ptr;
-            stuff_bits = st.stuff_bits; hit_marker = st.hit_marker;
-            if (bit_cnt == 0) return -1;
+        if (st.bit_cnt == 0) {
+            st = jpeg_refill_slow_left(st.bit_buf, st.bit_cnt, st.ptr, bend, st.stuff_bits, st.hit_marker);
+            if (st.bit_cnt == 0) return {st, -1};
         }
-        code = (code << 1) | static_cast<int>(bit_buf >> 63);
-        bit_buf <<= 1;
-        --bit_cnt;
+        code = (code << 1) | static_cast<int>(st.bit_buf >> 63);
+        st.bit_buf <<= 1;
+        --st.bit_cnt;
         if (code <= ht.max_code[static_cast<std::size_t>(l)]) {
             const int idx = ht.val_ptr[static_cast<std::size_t>(l)] +
                             (code - ht.min_code[static_cast<std::size_t>(l)]);
-            return static_cast<int>(ht.vals[static_cast<std::size_t>(idx)]);
+            return {st, static_cast<int>(ht.vals[static_cast<std::size_t>(idx)])};
         }
     }
-    return -1;
+    return {st, -1};
 }
 
 [[gnu::noinline, nodiscard]] Jpeg444Status decode_jpeg_444_neon(
@@ -2110,7 +2118,11 @@ enum class Jpeg444Status : std::uint8_t { Ok = 0, Fallback = 1, Error = 2 };
                         }
                     }
                     if (s_dc < 0) [[unlikely]] {
-                        s_dc = jpeg_huff_walk_left(dch, bit_buf, bit_cnt, bptr, bend, stuff_bits, hit_marker);
+                        const JpegHuffWalkResult wr = jpeg_huff_walk_left(
+                            dch, JpegRefillState{bit_buf, bit_cnt, bptr, stuff_bits, hit_marker}, bend);
+                        bit_buf = wr.st.bit_buf; bit_cnt = wr.st.bit_cnt; bptr = wr.st.ptr;
+                        stuff_bits = wr.st.stuff_bits; hit_marker = wr.st.hit_marker;
+                        s_dc = wr.sym;
                     }
                     if (s_dc < 0 || s_dc > 11) [[unlikely]] return Jpeg444Status::Error;
                     if (s_dc > 0) {
@@ -2168,7 +2180,11 @@ enum class Jpeg444Status : std::uint8_t { Ok = 0, Fallback = 1, Error = 2 };
                         }
                     }
                     if (rs < 0) [[unlikely]] {
-                        rs = jpeg_huff_walk_left(ach, bit_buf, bit_cnt, bptr, bend, stuff_bits, hit_marker);
+                        const JpegHuffWalkResult wr = jpeg_huff_walk_left(
+                            ach, JpegRefillState{bit_buf, bit_cnt, bptr, stuff_bits, hit_marker}, bend);
+                        bit_buf = wr.st.bit_buf; bit_cnt = wr.st.bit_cnt; bptr = wr.st.ptr;
+                        stuff_bits = wr.st.stuff_bits; hit_marker = wr.st.hit_marker;
+                        rs = wr.sym;
                         if (rs < 0) [[unlikely]] return Jpeg444Status::Error;
                     }
                     const int r = rs >> 4;
@@ -3098,13 +3114,15 @@ std::vector<std::uint8_t> encode_jpeg_q90(const RgbaBitmap& bmp) {
                     crr1[y] = vshrq_n_s16(vaddq_s16(vsubq_s16(r128_1, gb_cr1), s127), 8);
                 }
                 alignas(16) std::int16_t zz[64];
-                jpeg_encode_block(bit_buf, bit_cnt, op, zz, fdct_quant_8x8_neon(yr0[0],  yr0[1],  yr0[2],  yr0[3],  yr0[4],  yr0[5],  yr0[6],  yr0[7],  kQ90Lum, zz), dc_y,  eh_dc_lum, eh_ac);
-                jpeg_encode_block(bit_buf, bit_cnt, op, zz, fdct_quant_8x8_neon(cbr0[0], cbr0[1], cbr0[2], cbr0[3], cbr0[4], cbr0[5], cbr0[6], cbr0[7], kQ90Chr, zz), dc_cb, eh_dc_chr, eh_ac);
-                jpeg_encode_block(bit_buf, bit_cnt, op, zz, fdct_quant_8x8_neon(crr0[0], crr0[1], crr0[2], crr0[3], crr0[4], crr0[5], crr0[6], crr0[7], kQ90Chr, zz), dc_cr, eh_dc_chr, eh_ac);
-
-                jpeg_encode_block(bit_buf, bit_cnt, op, zz, fdct_quant_8x8_neon(yr1[0],  yr1[1],  yr1[2],  yr1[3],  yr1[4],  yr1[5],  yr1[6],  yr1[7],  kQ90Lum, zz), dc_y,  eh_dc_lum, eh_ac);
-                jpeg_encode_block(bit_buf, bit_cnt, op, zz, fdct_quant_8x8_neon(cbr1[0], cbr1[1], cbr1[2], cbr1[3], cbr1[4], cbr1[5], cbr1[6], cbr1[7], kQ90Chr, zz), dc_cb, eh_dc_chr, eh_ac);
-                jpeg_encode_block(bit_buf, bit_cnt, op, zz, fdct_quant_8x8_neon(crr1[0], crr1[1], crr1[2], crr1[3], crr1[4], crr1[5], crr1[6], crr1[7], kQ90Chr, zz), dc_cr, eh_dc_chr, eh_ac);
+                const int16x8_t* const blk_rows[6] = {yr0, cbr0, crr0, yr1, cbr1, crr1};
+                const decltype(kQ90Lum)* const blk_qt[6] = {&kQ90Lum, &kQ90Chr, &kQ90Chr, &kQ90Lum, &kQ90Chr, &kQ90Chr};
+                int* const blk_dc[6] = {&dc_y, &dc_cb, &dc_cr, &dc_y, &dc_cb, &dc_cr};
+                const JpegEncHuff* const blk_dch[6] = {&eh_dc_lum, &eh_dc_chr, &eh_dc_chr, &eh_dc_lum, &eh_dc_chr, &eh_dc_chr};
+                for (int bi = 0; bi < 6; ++bi) {
+                    const int16x8_t* const r = blk_rows[bi];
+                    const std::uint64_t nz = fdct_quant_8x8_neon(r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], *blk_qt[bi], zz);
+                    jpeg_encode_block(bit_buf, bit_cnt, op, zz, nz, *blk_dc[bi], *blk_dch[bi], eh_ac);
+                }
             }
         }
 #endif

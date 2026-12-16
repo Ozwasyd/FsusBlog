@@ -1208,22 +1208,26 @@ template<bool FastLevel, class EmitLiteral, class EmitMatch>
                 continue;
             }
             if (vmaxvq_u8(lo) != 0) {
-                const std::uint64_t q0 = read_u64_le(pcur + l) ^ read_u64_le(ppos + l);
+                const uint64x2_t u0 = vreinterpretq_u64_u8(d0);
+                const std::uint64_t q0 = vgetq_lane_u64(u0, 0);
                 if (q0 != 0) return l + (std::countr_zero(q0) >> 3);
-                const std::uint64_t q1 = read_u64_le(pcur + l + 8) ^ read_u64_le(ppos + l + 8);
+                const std::uint64_t q1 = vgetq_lane_u64(u0, 1);
                 if (q1 != 0) return l + 8 + (std::countr_zero(q1) >> 3);
-                const std::uint64_t q2 = read_u64_le(pcur + l + 16) ^ read_u64_le(ppos + l + 16);
+                const uint64x2_t u1 = vreinterpretq_u64_u8(d1);
+                const std::uint64_t q2 = vgetq_lane_u64(u1, 0);
                 if (q2 != 0) return l + 16 + (std::countr_zero(q2) >> 3);
-                const std::uint64_t q3 = read_u64_le(pcur + l + 24) ^ read_u64_le(ppos + l + 24);
+                const std::uint64_t q3 = vgetq_lane_u64(u1, 1);
                 return l + 24 + (std::countr_zero(q3) >> 3);
             }
-            const std::uint64_t q4 = read_u64_le(pcur + l + 32) ^ read_u64_le(ppos + l + 32);
+            const uint64x2_t u2 = vreinterpretq_u64_u8(d2);
+            const std::uint64_t q4 = vgetq_lane_u64(u2, 0);
             if (q4 != 0) return l + 32 + (std::countr_zero(q4) >> 3);
-            const std::uint64_t q5 = read_u64_le(pcur + l + 40) ^ read_u64_le(ppos + l + 40);
+            const std::uint64_t q5 = vgetq_lane_u64(u2, 1);
             if (q5 != 0) return l + 40 + (std::countr_zero(q5) >> 3);
-            const std::uint64_t q6 = read_u64_le(pcur + l + 48) ^ read_u64_le(ppos + l + 48);
+            const uint64x2_t u3 = vreinterpretq_u64_u8(d3);
+            const std::uint64_t q6 = vgetq_lane_u64(u3, 0);
             if (q6 != 0) return l + 48 + (std::countr_zero(q6) >> 3);
-            const std::uint64_t q7 = read_u64_le(pcur + l + 56) ^ read_u64_le(ppos + l + 56);
+            const std::uint64_t q7 = vgetq_lane_u64(u3, 1);
             return l + 56 + (std::countr_zero(q7) >> 3);
         }
         while (l + 32 <= max_len) {
@@ -1233,13 +1237,15 @@ template<bool FastLevel, class EmitLiteral, class EmitMatch>
                 l += 32;
                 continue;
             }
-            const std::uint64_t q0 = read_u64_le(pcur + l) ^ read_u64_le(ppos + l);
+            const uint64x2_t u0 = vreinterpretq_u64_u8(d0);
+            const std::uint64_t q0 = vgetq_lane_u64(u0, 0);
             if (q0 != 0) return l + (std::countr_zero(q0) >> 3);
-            const std::uint64_t q1 = read_u64_le(pcur + l + 8) ^ read_u64_le(ppos + l + 8);
+            const std::uint64_t q1 = vgetq_lane_u64(u0, 1);
             if (q1 != 0) return l + 8 + (std::countr_zero(q1) >> 3);
-            const std::uint64_t q2 = read_u64_le(pcur + l + 16) ^ read_u64_le(ppos + l + 16);
+            const uint64x2_t u1 = vreinterpretq_u64_u8(d1);
+            const std::uint64_t q2 = vgetq_lane_u64(u1, 0);
             if (q2 != 0) return l + 16 + (std::countr_zero(q2) >> 3);
-            const std::uint64_t q3 = read_u64_le(pcur + l + 24) ^ read_u64_le(ppos + l + 24);
+            const std::uint64_t q3 = vgetq_lane_u64(u1, 1);
             return l + 24 + (std::countr_zero(q3) >> 3);
         }
 #elif defined(__AVX2__)
@@ -2121,7 +2127,9 @@ bool inflate_raw_into_buf(
                             std::uint8_t* dst = op;
                             const std::uint8_t* src = op - dist;
                             op += length;
-                            if (dist >= 64) [[likely]] {
+                            if (length <= 16 && dist >= 16) [[likely]] {
+                                std::memcpy(dst, src, 16);
+                            } else if (dist >= 64) [[likely]] {
                                 do {
                                     std::memcpy(dst, src, 64);
                                     dst += 64;

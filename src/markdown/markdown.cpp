@@ -2535,32 +2535,89 @@ auto extract_text(std::string_view markdown) {
             while (pos < n && md_data[pos] == '\n') ++pos;
             if (pos >= n) break;
             if constexpr (!summary_only) {
-                // Single-pass fused copy-scan for prose lines (no block prefix, no leading space):
-                // scans '\n', '\r', and inline syntax simultaneously while writing body_text in 1 pass!
-                const char c0 = md_data[pos];
-                if (c0 != ' ' && c0 != '\t' && c0 != '\r' && c0 != '#' && c0 != '>' &&
-                    c0 != '-' && c0 != '*' && c0 != '+' && c0 != '`' && c0 != '~') [[likely]] {
-                    char* const dst0 = body_out.reserve_contiguous((n - pos) + 16);
+                // Single-pass fused prefix-strip + copy-scan for ALL non-fence lines (prose, headings,
+                // blockquotes, and bullet lists): eliminates the 2-pass find_byte_simd('\n') + inline scan!
+                std::size_t p = pos;
+                while (p < n && (md_data[p] == ' ' || md_data[p] == '\t')) ++p;
+                if (p >= n) break;
+                if (md_data[p] == '\n') { pos = p + 1; continue; }
+                if (md_data[p] == '\r') {
+                    pos = (p + 1 < n && md_data[p + 1] == '\n') ? (p + 2) : (p + 1);
+                    continue;
+                }
+                const char c0 = md_data[p];
+                const bool is_fence = (c0 == '`' || c0 == '~') && p + 2 < n &&
+                                      md_data[p + 1] == c0 && md_data[p + 2] == c0;
+                if (!is_fence) [[likely]] {
+                    bool is_heading = false;
+                    if (c0 == '#') {
+                        is_heading = true;
+                        int lvl = 0;
+                        while (p < n && lvl < 7 && md_data[p] == '#') { ++p; ++lvl; }
+                        while (p < n && (md_data[p] == ' ' || md_data[p] == '\t')) ++p;
+                    } else if (c0 == '>') {
+                        ++p;
+                        while (p < n && (md_data[p] == ' ' || md_data[p] == '\t')) ++p;
+                    } else if ((c0 == '-' || c0 == '*' || c0 == '+') && p + 1 < n && md_data[p + 1] == ' ') {
+                        p += 2;
+                        while (p < n && (md_data[p] == ' ' || md_data[p] == '\t')) ++p;
+                    }
+                    if (p >= n) break;
+                    if (md_data[p] == '\n') { pos = p + 1; continue; }
+                    if (md_data[p] == '\r') {
+                        pos = (p + 1 < n && md_data[p + 1] == '\n') ? (p + 2) : (p + 1);
+                        continue;
+                    }
+                    const std::size_t hstart = body_out.size();
+                    char* const dst0 = body_out.reserve_contiguous((n - p) + 16);
                     char* dst = dst0;
-                    std::size_t hit = copy_plain_simd<ProseStopSyntax>(md_data, pos, n, dst);
+                    std::size_t hit = copy_plain_simd<ProseStopSyntax>(md_data, p, n, dst);
                     while (hit < n && md_data[hit] == '\r' && hit + 1 < n && md_data[hit + 1] != '\n') [[unlikely]] {
                         *dst++ = '\r';
                         hit = copy_plain_simd<ProseStopSyntax>(md_data, hit + 1, n, dst);
                     }
                     if (hit == n || md_data[hit] == '\n' || md_data[hit] == '\r') [[likely]] {
                         while (dst > dst0 && (dst[-1] == ' ' || dst[-1] == '\t')) --dst;
-                        if (dst > dst0) *dst++ = '\n';
+                        if (dst > dst0) {
+                            const std::size_t hlen = static_cast<std::size_t>(dst - dst0);
+                            if (is_heading) {
+                                if constexpr (spans_only) {
+                                    if (doc.heading_spans.empty()) doc.heading_spans.reserve(struct_hint);
+                                    doc.heading_spans.push_back(TextSpan{
+                                        static_cast<std::uint32_t>(hstart),
+                                        static_cast<std::uint32_t>(hlen)});
+                                } else {
+                                    if (doc.headings.empty()) doc.headings.reserve(struct_hint);
+                                    doc.headings.emplace_back(dst0, hlen);
+                                }
+                            }
+                            *dst++ = '\n';
+                        }
                         body_out.commit(dst);
                         if (hit == n) break;
                         pos = (md_data[hit] == '\r' && hit + 1 < n && md_data[hit + 1] == '\n') ? (hit + 2) : (hit + 1);
                         continue;
                     }
-                    // Mid-line inline syntax hit: [pos, hit) is already copied into [dst0, dst)!
+                    // Mid-line inline syntax hit: [p, hit) is already copied into [dst0, dst)!
                     const std::size_t nl = find_byte_simd(md_data, hit, n, '\n');
                     const std::size_t end = (nl == std::string_view::npos) ? n : nl;
-                    const std::size_t line_end = (end > pos && md_data[end - 1] == '\r') ? (end - 1) : end;
-                    dst = append_stripped_inline_tail_contiguous(md_data + pos, hit - pos, line_end - pos, dst0, dst);
-                    if (dst > dst0) *dst++ = '\n';
+                    const std::size_t line_end = (end > p && md_data[end - 1] == '\r') ? (end - 1) : end;
+                    dst = append_stripped_inline_tail_contiguous(md_data + p, hit - p, line_end - p, dst0, dst);
+                    if (dst > dst0) {
+                        const std::size_t hlen = static_cast<std::size_t>(dst - dst0);
+                        if (is_heading) {
+                            if constexpr (spans_only) {
+                                if (doc.heading_spans.empty()) doc.heading_spans.reserve(struct_hint);
+                                doc.heading_spans.push_back(TextSpan{
+                                    static_cast<std::uint32_t>(hstart),
+                                    static_cast<std::uint32_t>(hlen)});
+                            } else {
+                                if (doc.headings.empty()) doc.headings.reserve(struct_hint);
+                                doc.headings.emplace_back(dst0, hlen);
+                            }
+                        }
+                        *dst++ = '\n';
+                    }
                     body_out.commit(dst);
                     if (nl == std::string_view::npos) break;
                     pos = nl + 1;

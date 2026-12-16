@@ -2125,9 +2125,13 @@ inline bool try_extract_field_into(
         if (qfilter.enabled && ((qfilter.first_mask & ascii_word_bit(fc)) == 0ULL)) {
             const std::size_t wlim = std::min(n, start + 128);
             ++i;
-            while (i < wlim && AsciiWordFoldLut[p[i]] != 0) ++i;
-            if (i < n && p[i] >= 0x80u) [[unlikely]] {
-                return try_extract_field_utf8_slow(src, fkind, query_hashes, dst_hit);
+            while (i < wlim) {
+                const std::uint8_t lc = AsciiWordFoldLut[p[i]];
+                if (lc == 0) break;
+                if (lc == 0xFFu) [[unlikely]] {
+                    return try_extract_field_utf8_slow(src, fkind, query_hashes, dst_hit);
+                }
+                ++i;
             }
             continue;
         }
@@ -2136,13 +2140,10 @@ inline bool try_extract_field_into(
         std::size_t wlen = 1;
         ++i;
         while (i < n && wlen < 128) {
-            const std::uint8_t b = p[i];
-            const std::uint8_t lc = AsciiWordFoldLut[b];
-            if (lc == 0) {
-                if (b >= 0x80u) [[unlikely]] {
-                    return try_extract_field_utf8_slow(src, fkind, query_hashes, dst_hit);
-                }
-                break;
+            const std::uint8_t lc = AsciiWordFoldLut[p[i]];
+            if (lc == 0) break;
+            if (lc == 0xFFu) [[unlikely]] {
+                return try_extract_field_utf8_slow(src, fkind, query_hashes, dst_hit);
             }
             word4 |= static_cast<std::uint32_t>(lc) << ((wlen & 3u) * 8u);
             ++wlen;
@@ -2710,11 +2711,12 @@ void PublicSearchEngine::build_incremental(
     };
 
     const bool seg0_all_alive = prev_seg0 && prev_seg0->live_count == seg0_n;
-    if (seg0_all_alive && !need_corpus && !duplicate_previous_ids) [[likely]] {
-        // Ultra-fast sequential L1/L2 classification loop: 64-doc word-block fast path, zero switch(i&3)!
+    if (seg0_all_alive && !duplicate_previous_ids) [[likely]] {
+        // Ultra-fast sequential L1/L2 classification loop: 64-doc word-block fast path (supports both need_corpus=true/false)!
         auto& dst0 = carried[0];
         std::uint64_t* const bits0 = dst0.alive_bits.data();
         const SearchSegment& prev_seg_ref = *prev_seg0->seg;
+        const AnalyzedDoc* const* const prev_ptrs0 = prev_seg_ref.doc_ptrs.data();
         const PublishedArticleRecord* const art_ptr = articles.data();
         const std::size_t art_n = articles.size();
         double tl = 0.0;
@@ -2750,7 +2752,8 @@ void PublicSearchEngine::build_incremental(
                         break;
                     }
                     const std::uint32_t pli = static_cast<std::uint32_t>(seg0_cursor + k);
-                    if (quick_matches_exact(a, meta, prev_seg_ref, pli, false)) [[likely]] {
+                    if (quick_matches_exact(a, meta, prev_seg_ref, pli, need_corpus)) [[likely]] {
+                        if (need_corpus) all_live_ptrs[i + k] = prev_ptrs0[pli];
                         wmask |= (1ULL << k);
                         tl += meta.doc_len;
                         ++blk_reused;
@@ -2773,7 +2776,8 @@ void PublicSearchEngine::build_incremental(
             if (seg0_cursor < seg0_n && seg0_meta[seg0_cursor].id == a.id) [[likely]] {
                 const std::uint32_t pli = static_cast<std::uint32_t>(seg0_cursor++);
                 const DocQuickMeta& meta = seg0_meta[pli];
-                if (quick_matches_exact(a, meta, prev_seg_ref, pli, false)) [[likely]] {
+                if (quick_matches_exact(a, meta, prev_seg_ref, pli, need_corpus)) [[likely]] {
+                    if (need_corpus) all_live_ptrs[i] = prev_ptrs0[pli];
                     const std::size_t wi = pli >> 6;
                     if (wi != cur_word_idx) {
                         bits0[cur_word_idx] |= cur_word;
@@ -2797,7 +2801,8 @@ void PublicSearchEngine::build_incremental(
                 if (psi == 0) seg0_cursor = static_cast<std::size_t>(pli) + 1;
                 const SearchSegment& prev_seg = *prev_impl->segments[psi].seg;
                 const DocQuickMeta& meta = prev_seg.doc_meta[pli];
-                if (quick_matches_exact(a, meta, prev_seg, pli, false)) {
+                if (quick_matches_exact(a, meta, prev_seg, pli, need_corpus)) {
+                    if (need_corpus) all_live_ptrs[i] = prev_seg.doc_ptrs[pli];
                     tl += meta.doc_len;
                     if (psi == 0) {
                         const std::size_t wi = pli >> 6;
@@ -3648,15 +3653,30 @@ SearchPageResult PublicSearchEngine::search_page(
         overflow_heap.resize(top_k);
         heap_ptr = overflow_heap.data();
     }
+    // Single-pass root replacement sift-down (halves comparisons vs std::pop_heap + std::push_heap!).
+    auto replace_heap_root = [&](HeapItem item) noexcept {
+        std::size_t idx = 0;
+        const std::size_t half = heap_sz >> 1;
+        while (idx < half) {
+            std::size_t child = (idx << 1) + 1;
+            const std::size_t right = child + 1;
+            // ranks_ahead(a, b) == true means `a` is BETTER than `b`; root is WORST of top-K (max-heap on ranks_ahead -> worst at top).
+            if (right < heap_sz && ranks_ahead(heap_ptr[child], heap_ptr[right])) {
+                child = right;
+            }
+            if (!ranks_ahead(item, heap_ptr[child])) break;
+            heap_ptr[idx] = heap_ptr[child];
+            idx = child;
+        }
+        heap_ptr[idx] = item;
+    };
     auto push_top_k = [&](const AnalyzedDoc* d, double score, wire::PublicSearchMatchTier tier) noexcept {
         HeapItem item{d, score, d->article.published_at_ms, d->article.id, tier};
         if (heap_sz < top_k) {
             heap_ptr[heap_sz++] = item;
             std::push_heap(heap_ptr, heap_ptr + heap_sz, ranks_ahead);
         } else if (ranks_ahead(item, heap_ptr[0])) {
-            std::pop_heap(heap_ptr, heap_ptr + heap_sz, ranks_ahead);
-            heap_ptr[heap_sz - 1] = item;
-            std::push_heap(heap_ptr, heap_ptr + heap_sz, ranks_ahead);
+            replace_heap_root(item);
         }
     };
     // Contiguous DocQuickMeta Top-K push (zero scattered AnalyzedDoc pointer chase on score evaluation!)
@@ -3668,9 +3688,7 @@ SearchPageResult PublicSearchEngine::search_page(
             heap_ptr[heap_sz++] = item;
             std::push_heap(heap_ptr, heap_ptr + heap_sz, ranks_ahead);
         } else if (ranks_ahead(item, heap_ptr[0])) {
-            std::pop_heap(heap_ptr, heap_ptr + heap_sz, ranks_ahead);
-            heap_ptr[heap_sz - 1] = item;
-            std::push_heap(heap_ptr, heap_ptr + heap_sz, ranks_ahead);
+            replace_heap_root(item);
         }
     };
 
