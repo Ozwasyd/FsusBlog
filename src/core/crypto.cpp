@@ -22,6 +22,8 @@ import fsus.secure_mem;
 
 #if defined(__aarch64__)
 extern "C" void fsus_sha256_blocks_arm64(std::uint32_t state[8], const std::uint8_t* blocks, std::size_t nblocks) noexcept;
+extern "C" void fsus_pbkdf2_hmac_sha256_iter_arm64(
+    std::uint32_t acc_u[8], const std::uint32_t ipad_st[8], const std::uint32_t opad_st[8], std::uint32_t extra_iters) noexcept;
 extern "C" void fsus_sha512_blocks_arm64(std::uint64_t state[8], const std::uint8_t* blocks, std::size_t nblocks) noexcept;
 extern "C" void fsus_fe25519_mul_arm64(std::uint64_t out[4], const std::uint64_t a[4], const std::uint64_t b[4]) noexcept;
 extern "C" void fsus_fe25519_sq_arm64(std::uint64_t out[4], const std::uint64_t a[4]) noexcept;
@@ -220,6 +222,120 @@ void sha256_compress_blocks_shani(std::array<std::uint32_t, 8>& st, const std::u
     st1 = _mm_alignr_epi8(st1, tmp, 8);                                      // [H,G,F,E]
     _mm_storeu_si128(reinterpret_cast<__m128i*>(st.data()), st0);
     _mm_storeu_si128(reinterpret_cast<__m128i*>(st.data() + 4), st1);
+}
+
+__attribute__((always_inline, target("sha,sse4.1")))
+inline void pbkdf2_shani_compress_one(
+    __m128i base0, __m128i base1,
+    __m128i w0, __m128i w1, __m128i m2_const, __m128i m3_const,
+    __m128i& out0, __m128i& out1) noexcept {
+    __m128i st0 = base0;
+    __m128i st1 = base1;
+    __m128i w2 = m2_const;
+    __m128i w3 = m3_const;
+
+    #define PBKDF2_SHANI_RND4(MSG, KIDX)                                                               \
+        do {                                                                                           \
+            __m128i t_ = _mm_add_epi32(                                                                \
+                (MSG), _mm_load_si128(reinterpret_cast<const __m128i*>(K256.data() + (KIDX))));        \
+            st1 = _mm_sha256rnds2_epu32(st1, st0, t_);                                                 \
+            t_ = _mm_shuffle_epi32(t_, 0x0E);                                                          \
+            st0 = _mm_sha256rnds2_epu32(st0, st1, t_);                                                 \
+        } while (0)
+
+    PBKDF2_SHANI_RND4(w0, 0);
+    w0 = _mm_sha256msg1_epu32(w0, w1);
+    PBKDF2_SHANI_RND4(w1, 4);
+    w1 = _mm_sha256msg1_epu32(w1, w2);
+    PBKDF2_SHANI_RND4(w2, 8);
+    w0 = _mm_add_epi32(w0, _mm_alignr_epi8(w3, w2, 4));
+    w0 = _mm_sha256msg2_epu32(w0, w3);
+    w2 = _mm_sha256msg1_epu32(w2, w3);
+    PBKDF2_SHANI_RND4(w3, 12);
+    w1 = _mm_add_epi32(w1, _mm_alignr_epi8(w0, w3, 4));
+    w1 = _mm_sha256msg2_epu32(w1, w0);
+
+    for (std::size_t r = 16; r < 48; r += 16) {
+        w3 = _mm_sha256msg1_epu32(w3, w0);
+        PBKDF2_SHANI_RND4(w0, r);
+        w2 = _mm_add_epi32(w2, _mm_alignr_epi8(w1, w0, 4));
+        w2 = _mm_sha256msg2_epu32(w2, w1);
+
+        w0 = _mm_sha256msg1_epu32(w0, w1);
+        PBKDF2_SHANI_RND4(w1, r + 4);
+        w3 = _mm_add_epi32(w3, _mm_alignr_epi8(w2, w1, 4));
+        w3 = _mm_sha256msg2_epu32(w3, w2);
+
+        w1 = _mm_sha256msg1_epu32(w1, w2);
+        PBKDF2_SHANI_RND4(w2, r + 8);
+        w0 = _mm_add_epi32(w0, _mm_alignr_epi8(w3, w2, 4));
+        w0 = _mm_sha256msg2_epu32(w0, w3);
+
+        w2 = _mm_sha256msg1_epu32(w2, w3);
+        PBKDF2_SHANI_RND4(w3, r + 12);
+        w1 = _mm_add_epi32(w1, _mm_alignr_epi8(w0, w3, 4));
+        w1 = _mm_sha256msg2_epu32(w1, w0);
+    }
+
+    w3 = _mm_sha256msg1_epu32(w3, w0);
+    PBKDF2_SHANI_RND4(w0, 48);
+    w2 = _mm_add_epi32(w2, _mm_alignr_epi8(w1, w0, 4));
+    w2 = _mm_sha256msg2_epu32(w2, w1);
+    PBKDF2_SHANI_RND4(w1, 52);
+    w3 = _mm_add_epi32(w3, _mm_alignr_epi8(w2, w1, 4));
+    w3 = _mm_sha256msg2_epu32(w3, w2);
+    PBKDF2_SHANI_RND4(w2, 56);
+    PBKDF2_SHANI_RND4(w3, 60);
+    #undef PBKDF2_SHANI_RND4
+
+    out0 = _mm_add_epi32(st0, base0);
+    out1 = _mm_add_epi32(st1, base1);
+}
+
+__attribute__((target("sha,sse4.1")))
+void pbkdf2_hmac_sha256_iter_shani(
+    std::array<std::uint32_t, 8>& acc_u,
+    const std::array<std::uint32_t, 8>& ipad_st,
+    const std::array<std::uint32_t, 8>& opad_st,
+    std::uint32_t extra_iters) noexcept {
+    auto pack_state = [](const std::array<std::uint32_t, 8>& s, __m128i& s0, __m128i& s1) noexcept {
+        __m128i t = _mm_shuffle_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(s.data())), 0xB1);
+        s1 = _mm_shuffle_epi32(_mm_loadu_si128(reinterpret_cast<const __m128i*>(s.data() + 4)), 0x1B);
+        s0 = _mm_alignr_epi8(t, s1, 8);
+        s1 = _mm_blend_epi16(s1, t, 0xF0);
+    };
+    auto unpack_state = [](__m128i s0, __m128i s1, __m128i& out_abcd, __m128i& out_efgh) noexcept {
+        __m128i t = _mm_shuffle_epi32(s0, 0x1B);
+        __m128i u = _mm_shuffle_epi32(s1, 0xB1);
+        out_abcd = _mm_blend_epi16(t, u, 0xF0);
+        out_efgh = _mm_alignr_epi8(u, t, 8);
+    };
+
+    __m128i ipad0, ipad1, opad0, opad1, acc0, acc1;
+    pack_state(ipad_st, ipad0, ipad1);
+    pack_state(opad_st, opad0, opad1);
+    pack_state(acc_u, acc0, acc1);
+
+    const __m128i m2_const = _mm_set_epi32(0, 0, 0, static_cast<int>(0x80000000u));
+    const __m128i m3_const = _mm_set_epi32(768, 0, 0, 0);
+
+    __m128i m0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(acc_u.data()));
+    __m128i m1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(acc_u.data() + 4));
+
+    for (std::uint32_t iter = 0; iter < extra_iters; ++iter) {
+        __m128i ih0, ih1, in0, in1, u0, u1;
+        pbkdf2_shani_compress_one(ipad0, ipad1, m0, m1, m2_const, m3_const, ih0, ih1);
+        unpack_state(ih0, ih1, in0, in1);
+        pbkdf2_shani_compress_one(opad0, opad1, in0, in1, m2_const, m3_const, u0, u1);
+        acc0 = _mm_xor_si128(acc0, u0);
+        acc1 = _mm_xor_si128(acc1, u1);
+        unpack_state(u0, u1, m0, m1);
+    }
+
+    __m128i out_abcd, out_efgh;
+    unpack_state(acc0, acc1, out_abcd, out_efgh);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(acc_u.data()), out_abcd);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(acc_u.data() + 4), out_efgh);
 }
 #endif
 
@@ -1138,49 +1254,104 @@ std::array<std::uint8_t, 32> pbkdf2_hmac_sha256(
     std::span<const std::uint8_t> password,
     std::span<const std::uint8_t> salt,
     std::uint32_t iterations) {
-    // Pre-hash ipad/opad states ONCE outside the loop (eliminates 50% of SHA-256 compressions + all loop heap allocs)
-    std::array<std::uint8_t, 64> kpad{};
+    // Pre-compress ipad/opad states ONCE outside the loop, then run iterations 2..c
+    // in a zero-copy, zero-allocation register-resident / pre-padded single-block inner loop.
+    alignas(16) std::array<std::uint8_t, 64> kpad{};
     if (password.size() > 64) {
         auto hk = Sha256::hash(password);
         std::memcpy(kpad.data(), hk.data(), hk.size());
+        sec::secure_zero(hk);
     } else if (!password.empty()) {
         std::memcpy(kpad.data(), password.data(), password.size());
     }
-    std::array<std::uint8_t, 64> ipad{}, opad{};
+    alignas(16) std::array<std::uint8_t, 64> ipad{}, opad{};
     for (std::size_t i = 0; i < 64; ++i) {
         ipad[i] = static_cast<std::uint8_t>(kpad[i] ^ 0x36u);
         opad[i] = static_cast<std::uint8_t>(kpad[i] ^ 0x5Cu);
     }
-    Sha256 ipad_base;
-    ipad_base.update(ipad);
-    Sha256 opad_base;
-    opad_base.update(opad);
+    alignas(16) std::array<std::uint32_t, 8> ipad_st = kSha256Iv;
+    alignas(16) std::array<std::uint32_t, 8> opad_st = kSha256Iv;
+    sha256_compress(ipad_st, ipad.data());
+    sha256_compress(opad_st, opad.data());
 
-    std::array<std::uint8_t, 4> block_idx{};
-    write_u32_be(block_idx.data(), 1u);
+    // Compute U_1 = HMAC(password, salt || INT32_BE(1)) directly into host-endian word state acc_u[8]
+    alignas(16) std::array<std::uint32_t, 8> acc_u = ipad_st;
+    {
+        const std::size_t full_blocks = salt.size() >> 6;
+        if (full_blocks > 0) sha256_compress_blocks(acc_u, salt.data(), full_blocks);
+        const std::size_t off = full_blocks << 6;
+        const std::size_t rem = salt.size() - off;
+        alignas(16) std::uint8_t blk[64]{};
+        if (rem > 0) std::memcpy(blk, salt.data() + off, rem);
+        const std::uint8_t idx_bytes[4]{0, 0, 0, 1};
+        std::size_t pos = rem;
+        for (std::size_t i = 0; i < 4; ++i) {
+            blk[pos++] = idx_bytes[i];
+            if (pos == 64) {
+                sha256_compress(acc_u, blk);
+                std::memset(blk, 0, 64);
+                pos = 0;
+            }
+        }
+        blk[pos] = 0x80u;
+        if (pos + 1 > 56) {
+            sha256_compress(acc_u, blk);
+            std::memset(blk, 0, 56);
+        }
+        write_u64_be(blk + 56, (64ULL + static_cast<std::uint64_t>(salt.size()) + 4ULL) * 8ULL);
+        sha256_compress(acc_u, blk);
 
-    auto fast_hmac = [&](std::span<const std::uint8_t> msg) noexcept -> std::array<std::uint8_t, 32> {
-        Sha256 inner = ipad_base;
-        inner.update(msg);
-        auto ih = inner.finalize();
-        Sha256 outer = opad_base;
-        outer.update(ih);
-        return outer.finalize();
-    };
-
-    Sha256 first_in = ipad_base;
-    if (!salt.empty()) first_in.update(salt);
-    first_in.update(block_idx);
-    auto first_ih = first_in.finalize();
-    Sha256 first_out = opad_base;
-    first_out.update(first_ih);
-    auto u = first_out.finalize();
-
-    auto out = u;
-    for (std::uint32_t iter = 2; iter <= iterations; ++iter) {
-        u = fast_hmac(u);
-        for (std::size_t i = 0; i < 32; ++i) out[i] ^= u[i];
+        // Outer U_1 compression: HMAC outer block is always 32 B + 0x80 + bitlen 768
+        std::memset(blk + 33, 0, 23);
+        for (int i = 0; i < 8; ++i) write_u32_be(blk + i * 4, acc_u[static_cast<std::size_t>(i)]);
+        blk[32] = 0x80u;
+        write_u64_be(blk + 56, 768ULL);
+        acc_u = opad_st;
+        sha256_compress(acc_u, blk);
+        sec::secure_zero(blk, sizeof(blk));
     }
+
+    if (iterations > 1) {
+        const std::uint32_t extra = iterations - 1u;
+#if defined(__aarch64__) && (defined(__ARM_FEATURE_SHA2) || defined(__ARM_FEATURE_CRYPTO))
+        fsus_pbkdf2_hmac_sha256_iter_arm64(acc_u.data(), ipad_st.data(), opad_st.data(), extra);
+#else
+        bool handled_hw = false;
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__))
+        static const bool has_shani = __builtin_cpu_supports("sha") && __builtin_cpu_supports("sse4.1");
+        if (has_shani) {
+            pbkdf2_hmac_sha256_iter_shani(acc_u, ipad_st, opad_st, extra);
+            handled_hw = true;
+        }
+#endif
+        if (!handled_hw) {
+            alignas(16) std::uint8_t blk[64]{};
+            blk[32] = 0x80u;
+            write_u64_be(blk + 56, 768ULL);
+            alignas(16) std::array<std::uint32_t, 8> u_st = acc_u;
+            for (std::uint32_t iter = 0; iter < extra; ++iter) {
+                for (int i = 0; i < 8; ++i) write_u32_be(blk + i * 4, u_st[static_cast<std::size_t>(i)]);
+                u_st = ipad_st;
+                sha256_compress(u_st, blk);
+                for (int i = 0; i < 8; ++i) write_u32_be(blk + i * 4, u_st[static_cast<std::size_t>(i)]);
+                u_st = opad_st;
+                sha256_compress(u_st, blk);
+                for (int i = 0; i < 8; ++i) acc_u[static_cast<std::size_t>(i)] ^= u_st[static_cast<std::size_t>(i)];
+            }
+            sec::secure_zero(blk, sizeof(blk));
+            sec::secure_zero(u_st.data(), sizeof(u_st));
+        }
+#endif
+    }
+
+    std::array<std::uint8_t, 32> out{};
+    for (int i = 0; i < 8; ++i) write_u32_be(out.data() + i * 4, acc_u[static_cast<std::size_t>(i)]);
+    sec::secure_zero(kpad);
+    sec::secure_zero(ipad);
+    sec::secure_zero(opad);
+    sec::secure_zero(ipad_st.data(), sizeof(ipad_st));
+    sec::secure_zero(opad_st.data(), sizeof(opad_st));
+    sec::secure_zero(acc_u.data(), sizeof(acc_u));
     return out;
 }
 

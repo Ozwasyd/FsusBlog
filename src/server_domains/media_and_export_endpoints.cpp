@@ -1670,51 +1670,94 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
             std::int64_t next_rev = cur_rev + 1;
             std::int32_t next_pub_no = arows[0][3].as_i32() + 1;
 
+            const std::string title_str = arows[0][1].as_str();
+            const std::string body_str = arows[0][2].as_str();
             db.execute_args("INSERT INTO public.article_revision (article_id, revision, title, body, happened_at) VALUES ($1, $2, $3, $4, pg_catalog.clock_timestamp())",
-                article_id, next_rev, arows[0][1].as_str(), arows[0][2].as_str());
+                article_id, next_rev, title_str, body_str);
             copy_revision_metadata(db, article_id, cur_rev, next_rev);
-            if (!assets.empty()) {
-                db.execute_args(
-                    "INSERT INTO public.article_revision_media (article_id, revision, asset_id) "
-                    "SELECT $1, $2, unnest($3::uuid[]) ON CONFLICT DO NOTHING",
-                    article_id, next_rev, assets);
-            }
-            db.execute_args("UPDATE public.article SET revision = $1, published_revision = $1, publication_count = $2, updated_at = pg_catalog.clock_timestamp() WHERE id = $3",
-                next_rev, next_pub_no, article_id);
-            db.execute_args("INSERT INTO public.article_command "
-                "(actor_id, command_id, fingerprint, article_id, revision, title, body, published) "
-                "VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
-                admin.uuid, req_id, fp, article_id, next_rev, arows[0][1].as_str(), arows[0][2].as_str(), true);
-            std::array<pg::PgParam, 1> prev_p = {pg::PgParam::i32(article_id)};
-            auto prev_pub = db.scalar("SELECT publication_id FROM public.article_publication WHERE article_id = $1", prev_p);
+
             const std::int64_t pub_ts_ms = unix_ms_now();
-            std::int64_t pub_id = db.scalar_args("INSERT INTO public.article_publication (article_id, revision, publication_no, published_at) "
-                "VALUES ($1, $2, $3, $4) "
-                "ON CONFLICT (article_id) DO UPDATE SET publication_id = nextval(pg_get_serial_sequence('public.article_publication', 'publication_id')), "
-                "revision = EXCLUDED.revision, publication_no = EXCLUDED.publication_no, published_at = EXCLUDED.published_at RETURNING publication_id",
-                article_id, next_rev, next_pub_no, pg::PgTimestamptz{pub_ts_ms})->as_i64();
-            auto ev_no_cell = db.scalar(
-                "SELECT COALESCE(MAX(event_no), 0) + 1 FROM public.article_publication_history WHERE article_id = $1", prev_p);
-            std::int32_t ev_no = ev_no_cell ? ev_no_cell->as_i32(1) : 1;
-            db.execute_args("INSERT INTO public.article_publication_history "
-                "(article_id, event_no, revision, publication_no, publication_id, supersedes_id, kind, reason, happened_at, actor_id, command_id) "
-                "VALUES ($1, $2, $3, $4, $5, $6, $7, 'author-publish-images', $8, $9, $10)",
-                article_id,
-                ev_no,
-                next_rev,
-                next_pub_no,
-                pub_id,
-                prev_pub ? pg::PgParam::i64(prev_pub->as_i64()) : pg::PgParam::null(pg::oid::Int8),
-                prev_pub ? "replace" : "publish",
-                pg::PgTimestamptz{pub_ts_ms},
-                admin.uuid,
-                req_id);
-            db.execute_args("INSERT INTO public.article_publication_rights (article_id, publication_id, revision) "
-                "SELECT $1, $2, $3 FROM public.article_revision_rights WHERE article_id = $1 AND revision = $3 "
-                "ON CONFLICT DO NOTHING",
-                article_id, pub_id, next_rev);
+            std::optional<std::int64_t> prev_pub_id;
+            std::int64_t pub_id = 0;
+            {
+                const std::array<pg::PgParam, 3> p_media = {
+                    pg::PgParam::i32(article_id), pg::PgParam::i64(next_rev), pg::PgParam::uuid_array(assets)};
+                const std::array<pg::PgParam, 3> p_art = {
+                    pg::PgParam::i64(next_rev), pg::PgParam::i32(next_pub_no), pg::PgParam::i32(article_id)};
+                const std::array<pg::PgParam, 8> p_cmd = {
+                    pg::PgParam::uuid(admin.uuid), pg::PgParam::uuid(req_id), pg::PgParam::bytea_view(fp),
+                    pg::PgParam::i32(article_id), pg::PgParam::i64(next_rev),
+                    pg::PgParam::text_view(title_str), pg::PgParam::text_view(body_str), pg::PgParam::boolean(true)};
+                const std::array<pg::PgParam, 1> p_prev = {pg::PgParam::i32(article_id)};
+                const std::array<pg::PgParam, 4> p_pub = {
+                    pg::PgParam::i32(article_id), pg::PgParam::i64(next_rev),
+                    pg::PgParam::i32(next_pub_no), pg::PgParam::timestamptz_ms(pub_ts_ms)};
+
+                std::vector<pg::PgPipelineItem> mut_pipe;
+                mut_pipe.reserve(5);
+                if (!assets.empty()) {
+                    mut_pipe.push_back({
+                        "INSERT INTO public.article_revision_media (article_id, revision, asset_id) "
+                        "SELECT $1, $2, unnest($3::uuid[]) ON CONFLICT DO NOTHING",
+                        p_media, {}, true
+                    });
+                }
+                mut_pipe.push_back({
+                    "UPDATE public.article SET revision = $1, published_revision = $1, publication_count = $2, updated_at = pg_catalog.clock_timestamp() WHERE id = $3",
+                    p_art, {}, true
+                });
+                mut_pipe.push_back({
+                    "INSERT INTO public.article_command "
+                    "(actor_id, command_id, fingerprint, article_id, revision, title, body, published) "
+                    "VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+                    p_cmd, {}, true
+                });
+                mut_pipe.push_back({
+                    "SELECT publication_id FROM public.article_publication WHERE article_id = $1",
+                    p_prev, [&](const pg::PgRowView& r) { prev_pub_id = r.as_i64(0); }
+                });
+                mut_pipe.push_back({
+                    "INSERT INTO public.article_publication (article_id, revision, publication_no, published_at) "
+                    "VALUES ($1, $2, $3, $4) "
+                    "ON CONFLICT (article_id) DO UPDATE SET publication_id = nextval(pg_get_serial_sequence('public.article_publication', 'publication_id')), "
+                    "revision = EXCLUDED.revision, publication_no = EXCLUDED.publication_no, published_at = EXCLUDED.published_at RETURNING publication_id",
+                    p_pub, [&](const pg::PgRowView& r) { pub_id = r.as_i64(0); }
+                });
+                db.execute_pipeline_discard(mut_pipe);
+            }
+            {
+                const std::array<pg::PgParam, 9> p_hist = {
+                    pg::PgParam::i32(article_id),
+                    pg::PgParam::i64(next_rev),
+                    pg::PgParam::i32(next_pub_no),
+                    pg::PgParam::i64(pub_id),
+                    prev_pub_id ? pg::PgParam::i64(*prev_pub_id) : pg::PgParam::null(pg::oid::Int8),
+                    pg::PgParam::text_view(prev_pub_id ? "replace" : "publish"),
+                    pg::PgParam::timestamptz_ms(pub_ts_ms),
+                    pg::PgParam::uuid(admin.uuid),
+                    pg::PgParam::uuid(req_id),
+                };
+                const std::array<pg::PgParam, 3> p_rights = {
+                    pg::PgParam::i32(article_id), pg::PgParam::i64(pub_id), pg::PgParam::i64(next_rev)};
+                const std::array<pg::PgPipelineItem, 2> fin_pipe = {{
+                    {
+                        "INSERT INTO public.article_publication_history "
+                        "(article_id, event_no, revision, publication_no, publication_id, supersedes_id, kind, reason, happened_at, actor_id, command_id) "
+                        "SELECT $1, COALESCE(MAX(event_no), 0) + 1, $2, $3, $4, $5, $6, 'author-publish-images', $7, $8, $9 "
+                        "FROM public.article_publication_history WHERE article_id = $1",
+                        p_hist, {}, true
+                    },
+                    {
+                        "INSERT INTO public.article_publication_rights (article_id, publication_id, revision) "
+                        "SELECT $1, $2, $3 FROM public.article_revision_rights WHERE article_id = $1 AND revision = $3 "
+                        "ON CONFLICT DO NOTHING",
+                        p_rights, {}, true
+                    },
+                }};
+                db.execute_pipeline_discard(fin_pipe);
+            }
             materialize_publication_media(runtime, db, article_id, pub_id, next_rev, &staged);
-            draft = wire::Draft{article_id, next_rev, arows[0][1].as_str(), arows[0][2].as_str(), true};
+            draft = wire::Draft{article_id, next_rev, title_str, body_str, true};
         });
         conn.reset();
         (void)runtime.publications.refresh_coalesced(runtime.pool);

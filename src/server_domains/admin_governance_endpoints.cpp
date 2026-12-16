@@ -22,23 +22,34 @@ namespace {
     std::int64_t next_rev,
     std::int64_t pub_id,
     std::string_view actor_handle) {
-    if (!db.scalar_args("SELECT 1 FROM public.article_revision_rights WHERE article_id = $1 AND revision = $2", article_id, next_rev)) {
-        db.execute_args(
+    const std::array<pg::PgParam, 2> p_rev = {pg::PgParam::i32(article_id), pg::PgParam::i64(next_rev)};
+    const std::array<pg::PgParam, 3> p_pub = {pg::PgParam::i32(article_id), pg::PgParam::i64(pub_id), pg::PgParam::i64(next_rev)};
+    const std::array<pg::PgParam, 3> p_resp = {pg::PgParam::i32(article_id), pg::PgParam::i64(next_rev), pg::PgParam::text_view(actor_handle)};
+    std::int64_t rights_id = 0;
+    std::int64_t resp_id = 0;
+    const std::array<pg::PgPipelineItem, 3> pipe = {{
+        {
             "INSERT INTO public.article_revision_rights "
             "(article_id, revision, enabled, license_type, copyright_holder, copyright_year, rights_statement, "
             " attribution_template, copy_policy, max_excerpt_chars, allow_code_copy, show_public_badge, proof_binding_enabled) "
-            "VALUES ($1, $2, true, 'all-rights-reserved', 'Site Owner', 2026, '', '', 'allow', 0, true, false, false)",
-            article_id, next_rev);
-    }
-    auto rights_id = db.scalar_args(
-        "INSERT INTO public.article_publication_rights (article_id, publication_id, revision) "
-        "VALUES ($1, $2, $3) RETURNING id", article_id, pub_id, next_rev)->as_i64();
-    auto resp_id = db.scalar_args(
-        "INSERT INTO public.article_revision_responsibility "
-        "(article_id, revision, responsible_party, basis, reference, recorded_by) "
-        "VALUES ($1, $2, $3, 'admin-governance', 'admin-rollback', $3) "
-        "ON CONFLICT (article_id, revision) DO UPDATE SET recorded_by = EXCLUDED.recorded_by RETURNING id",
-        article_id, next_rev, actor_handle)->as_i64();
+            "VALUES ($1, $2, true, 'all-rights-reserved', 'Site Owner', 2026, '', '', 'allow', 0, true, false, false) "
+            "ON CONFLICT (article_id, revision) DO NOTHING",
+            p_rev, {}, true
+        },
+        {
+            "INSERT INTO public.article_publication_rights (article_id, publication_id, revision) "
+            "VALUES ($1, $2, $3) RETURNING id",
+            p_pub, [&](const pg::PgRowView& r) { rights_id = r.as_i64(0); }
+        },
+        {
+            "INSERT INTO public.article_revision_responsibility "
+            "(article_id, revision, responsible_party, basis, reference, recorded_by) "
+            "VALUES ($1, $2, $3, 'admin-governance', 'admin-rollback', $3) "
+            "ON CONFLICT (article_id, revision) DO UPDATE SET recorded_by = EXCLUDED.recorded_by RETURNING id",
+            p_resp, [&](const pg::PgRowView& r) { resp_id = r.as_i64(0); }
+        },
+    }};
+    db.execute_pipeline_discard(pipe);
     return {rights_id, resp_id};
 }
 
@@ -477,50 +488,72 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
             std::int64_t pub_ms = pub_row[0][1].as_unix_ms();
 
             auto [rights_id, resp_id] = ensure_rollback_snapshots(db, cmd.article_id, next_rev, new_pub_id, admin.handle_or_name);
-            db.execute_args("INSERT INTO public.admin_article_rollback "
-                "(principal_id, command_id, fingerprint, article_id, previous_revision, source_revision, revision, "
-                " source_publication_id, previous_publication_id, publication_id, publication_no, published_at, "
-                " rights_snapshot_id, responsibility_snapshot_id, reason, destination) "
-                "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 2)",
-                admin.uuid,
-                cmd.idempotency_key,
-                fp,
-                cmd.article_id,
-                cmd.expected_revision,
-                cmd.source_revision,
-                next_rev,
-                src_pub_id,
-                cmd.expected_publication_id,
-                new_pub_id,
-                next_pub_no,
-                pg::PgTimestamptz{pub_ms},
-                rights_id,
-                resp_id,
-                cmd.reason);
-
-            auto ev_no = db.scalar("SELECT COALESCE(MAX(event_no), 0) + 1 FROM public.article_publication_history WHERE article_id = $1", ap)->as_i32(1);
-            db.execute_args("INSERT INTO public.article_publication_history "
-                "(article_id, event_no, revision, publication_no, publication_id, supersedes_id, kind, reason, happened_at, admin_actor_id, admin_command_id) "
-                "VALUES ($1, $2, $3, $4, $5, $6, 'replace', $7, $8, $9, $10)",
-                cmd.article_id,
-                ev_no,
-                next_rev,
-                next_pub_no,
-                new_pub_id,
-                cmd.expected_publication_id,
-                cmd.reason,
-                pg::PgTimestamptz{pub_ms},
-                admin.uuid,
-                cmd.idempotency_key);
+            const std::array<pg::PgParam, 15> p_rb = {
+                pg::PgParam::uuid(admin.uuid),
+                pg::PgParam::uuid(cmd.idempotency_key),
+                pg::PgParam::bytea_view(fp),
+                pg::PgParam::i32(cmd.article_id),
+                pg::PgParam::i64(cmd.expected_revision),
+                pg::PgParam::i64(cmd.source_revision),
+                pg::PgParam::i64(next_rev),
+                pg::PgParam::i64(src_pub_id),
+                pg::PgParam::i64(cmd.expected_publication_id),
+                pg::PgParam::i64(new_pub_id),
+                pg::PgParam::i32(next_pub_no),
+                pg::PgParam::timestamptz_ms(pub_ms),
+                pg::PgParam::i64(rights_id),
+                pg::PgParam::i64(resp_id),
+                pg::PgParam::text_view(cmd.reason),
+            };
+            const std::array<pg::PgParam, 9> p_hist = {
+                pg::PgParam::i32(cmd.article_id),
+                pg::PgParam::i64(next_rev),
+                pg::PgParam::i32(next_pub_no),
+                pg::PgParam::i64(new_pub_id),
+                pg::PgParam::i64(cmd.expected_publication_id),
+                pg::PgParam::text_view(cmd.reason),
+                pg::PgParam::timestamptz_ms(pub_ms),
+                pg::PgParam::uuid(admin.uuid),
+                pg::PgParam::uuid(cmd.idempotency_key),
+            };
+            const std::array<pg::PgParam, 3> p_bd = {
+                pg::PgParam::i32(cmd.article_id),
+                pg::PgParam::i64(new_pub_id),
+                pg::PgParam::i64(next_rev),
+            };
+            const std::array<pg::PgParam, 2> p_ob = {
+                pg::PgParam::i32(cmd.article_id),
+                pg::PgParam::i64(next_rev),
+            };
+            const std::array<pg::PgPipelineItem, 4> fin_pipe = {{
+                {
+                    "INSERT INTO public.admin_article_rollback "
+                    "(principal_id, command_id, fingerprint, article_id, previous_revision, source_revision, revision, "
+                    " source_publication_id, previous_publication_id, publication_id, publication_no, published_at, "
+                    " rights_snapshot_id, responsibility_snapshot_id, reason, destination) "
+                    "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, 2)",
+                    p_rb, {}, true
+                },
+                {
+                    "INSERT INTO public.article_publication_history "
+                    "(article_id, event_no, revision, publication_no, publication_id, supersedes_id, kind, reason, happened_at, admin_actor_id, admin_command_id) "
+                    "SELECT $1, COALESCE(MAX(event_no), 0) + 1, $2, $3, $4, $5, 'replace', $6, $7, $8, $9 "
+                    "FROM public.article_publication_history WHERE article_id = $1",
+                    p_hist, {}, true
+                },
+                {
+                    "INSERT INTO public.article_publication_backdrop (article_id, publication_id, revision, baked_pack, baked_sha384) "
+                    "SELECT $1, $2, $3, baked_pack, baked_sha384 FROM public.article_revision_backdrop "
+                    "WHERE article_id = $1 AND revision = $3 ON CONFLICT (article_id, publication_id) DO NOTHING",
+                    p_bd, {}, true
+                },
+                {
+                    "INSERT INTO public.blog_outbox (article_id, revision, kind, processed_at) VALUES ($1, $2, 'publish', pg_catalog.clock_timestamp())",
+                    p_ob, {}, true
+                },
+            }};
+            db.execute_pipeline_discard(fin_pipe);
             materialize_publication_media(runtime, db, cmd.article_id, new_pub_id, next_rev, &staged);
-            db.execute_args(
-                "INSERT INTO public.article_publication_backdrop (article_id, publication_id, revision, baked_pack, baked_sha384) "
-                "SELECT $1, $2, $3, baked_pack, baked_sha384 FROM public.article_revision_backdrop "
-                "WHERE article_id = $1 AND revision = $3 ON CONFLICT (article_id, publication_id) DO NOTHING",
-                cmd.article_id, new_pub_id, next_rev);
-
-            db.execute_args("INSERT INTO public.blog_outbox (article_id, revision, kind, processed_at) VALUES ($1, $2, 'publish', pg_catalog.clock_timestamp())",
-                cmd.article_id, next_rev);
             receipt = wire::AdminArticleRollbackReceipt{
                 cmd.article_id, next_rev, cmd.source_revision, cmd.expected_publication_id,
                 new_pub_id, next_pub_no, pub_ms, rights_id, resp_id
@@ -1736,40 +1769,255 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
             const std::int32_t prev_dim_start_days = (window_kind == 0) ? 3 : (span_days * 2 - 1);
             const std::int32_t prev_dim_end_days = (window_kind == 0) ? 2 : span_days;
 
+            // Collapse all 11-12 independent read-only analytics queries into 1 single PG 18 pipeline RTT.
+            struct HourBucket {
+                std::int64_t human_views = 0;
+                std::int64_t bot_views = 0;
+                HyperLogLog4096 human_hll{};
+                HyperLogLog4096 bot_hll{};
+                std::int64_t reads = 0;
+            };
+            struct DayBucket {
+                std::int64_t human_views = 0;
+                std::int64_t bot_views = 0;
+                std::int64_t fallback_human_views = 0;
+                std::int64_t fallback_bot_views = 0;
+                HyperLogLog4096 human_hll{};
+                HyperLogLog4096 bot_hll{};
+                std::int64_t reads = 0;
+            };
+            struct PathEntry {
+                std::string path;
+                std::int32_t article_id = 0;
+                std::string title;
+                std::int64_t views = 0;
+                std::int64_t reads = 0;
+            };
+            std::unordered_map<std::string, HourBucket> by_hour;
+            std::unordered_map<std::string, DayBucket> by_day;
+            std::vector<std::pair<std::string, std::int64_t>> reg_list;
+            std::unordered_map<std::string, PathEntry> path_map;
+            std::vector<std::pair<std::int32_t, std::int64_t>> ch_list;
+            std::vector<std::tuple<std::int32_t, std::string, std::int64_t>> ref_list;
+            std::vector<std::pair<std::int32_t, std::int64_t>> dev_list;
+            std::vector<std::tuple<std::int32_t, bool, std::int64_t>> br_list;
+            std::array<std::int64_t, 4> dwell{0, 0, 0, 0};
+
+            const std::int32_t total_lookback = span_days * 2 - 1;
+            const std::array<pg::PgParam, 1> p_total_lb = {pg::PgParam::i32(total_lookback)};
+            const std::array<pg::PgParam, 1> p_dim_lb = {pg::PgParam::i32(dim_lookback_days)};
+            const std::array<pg::PgParam, 2> p_prev_dim = {pg::PgParam::i32(prev_dim_start_days), pg::PgParam::i32(prev_dim_end_days)};
+            const std::array<pg::PgParam, 2> p_dim_bots = {pg::PgParam::i32(dim_lookback_days), pg::PgParam::boolean(include_bots)};
+
+            std::vector<pg::PgPipelineItem> pipe;
+            pipe.reserve(13);
+
             if (window_kind == 0) {
-                // 24h hourly mode: [cur_hour - 23 .. cur_hour] vs [cur_hour - 47 .. cur_hour - 24]
-                struct HourBucket {
-                    std::int64_t human_views = 0;
-                    std::int64_t bot_views = 0;
-                    HyperLogLog4096 human_hll{};
-                    HyperLogLog4096 bot_hll{};
-                    std::int64_t reads = 0;
-                };
-                std::unordered_map<std::string, HourBucket> by_hour;
-                auto hrows = db.query(
+                pipe.push_back({
                     "SELECT to_char(hour_utc AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:00\"Z\"'), is_bot, views, uv_hll "
                     "FROM public.site_traffic_hourly "
-                    "WHERE hour_utc >= date_trunc('hour', pg_catalog.clock_timestamp(), 'UTC') - INTERVAL '47 hours'");
-                for (const auto& r : hrows.rows) {
-                    auto& b = by_hour[r[0].as_str()];
-                    const bool is_bot = r[1].as_bool();
-                    if (is_bot) {
-                        b.bot_views += r[2].as_i64();
-                        if (!r[3].is_null) b.bot_hll.merge_bytes(r[3].as_bytes());
-                    } else {
-                        b.human_views += r[2].as_i64();
-                        if (!r[3].is_null) b.human_hll.merge_bytes(r[3].as_bytes());
+                    "WHERE hour_utc >= date_trunc('hour', pg_catalog.clock_timestamp(), 'UTC') - INTERVAL '47 hours'",
+                    {},
+                    [&](const pg::PgRowView& r) {
+                        auto& b = by_hour[r.as_str(0)];
+                        if (r.as_bool(1)) {
+                            b.bot_views += r.as_i64(2);
+                            if (!r.is_null(3)) b.bot_hll.merge_bytes(r.as_bytes_view(3));
+                        } else {
+                            b.human_views += r.as_i64(2);
+                            if (!r.is_null(3)) b.human_hll.merge_bytes(r.as_bytes_view(3));
+                        }
                     }
-                }
-                auto rrows = db.query(
+                });
+                pipe.push_back({
                     "SELECT to_char(hour_utc AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:00\"Z\"'), SUM(count)::bigint "
                     "FROM public.article_read_hour "
                     "WHERE hour_utc >= date_trunc('hour', pg_catalog.clock_timestamp(), 'UTC') - INTERVAL '47 hours' "
-                    "GROUP BY hour_utc");
-                for (const auto& r : rrows.rows) {
-                    by_hour[r[0].as_str()].reads += r[1].as_i64();
-                }
+                    "GROUP BY hour_utc",
+                    {},
+                    [&](const pg::PgRowView& r) { by_hour[r.as_str(0)].reads += r.as_i64(1); }
+                });
+            } else {
+                pipe.push_back({
+                    "SELECT to_char(day_utc, 'YYYY-MM-DD'), is_bot, views, uv_hll "
+                    "FROM public.site_traffic_daily_summary "
+                    "WHERE day_utc >= ((pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date - $1::int)",
+                    p_total_lb,
+                    [&](const pg::PgRowView& r) {
+                        auto& b = by_day[r.as_str(0)];
+                        if (r.as_bool(1)) {
+                            b.bot_views += r.as_i64(2);
+                            if (!r.is_null(3)) b.bot_hll.merge_bytes(r.as_bytes_view(3));
+                        } else {
+                            b.human_views += r.as_i64(2);
+                            if (!r.is_null(3)) b.human_hll.merge_bytes(r.as_bytes_view(3));
+                        }
+                    }
+                });
+                pipe.push_back({
+                    "SELECT to_char(day_utc, 'YYYY-MM-DD'), is_bot, SUM(views)::bigint "
+                    "FROM public.site_traffic_daily "
+                    "WHERE day_utc >= ((pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date - $1::int) "
+                    "GROUP BY day_utc, is_bot",
+                    p_total_lb,
+                    [&](const pg::PgRowView& r) {
+                        auto& b = by_day[r.as_str(0)];
+                        if (r.as_bool(1)) b.fallback_bot_views += r.as_i64(2);
+                        else b.fallback_human_views += r.as_i64(2);
+                    }
+                });
+                pipe.push_back({
+                    "SELECT to_char((hour_utc AT TIME ZONE 'UTC')::date, 'YYYY-MM-DD'), SUM(count)::bigint "
+                    "FROM public.article_read_hour "
+                    "WHERE hour_utc >= ((((pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date - $1::int)::timestamp) AT TIME ZONE 'UTC') "
+                    "GROUP BY 1",
+                    p_total_lb,
+                    [&](const pg::PgRowView& r) { by_day[r.as_str(0)].reads += r.as_i64(1); }
+                });
+            }
 
+            // Feed views (current & previous)
+            pipe.push_back({
+                "SELECT COALESCE(SUM(views), 0)::bigint FROM public.site_traffic_referrer_daily "
+                "WHERE channel = 3 AND day_utc >= ((pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date - $1::int)",
+                p_dim_lb,
+                [&](const pg::PgRowView& r) { feed_views = r.as_i64(0); }
+            });
+            pipe.push_back({
+                "SELECT COALESCE(SUM(views), 0)::bigint FROM public.site_traffic_referrer_daily "
+                "WHERE channel = 3 AND day_utc >= ((pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date - $1::int) "
+                "  AND day_utc <= ((pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date - $2::int)",
+                p_prev_dim,
+                [&](const pg::PgRowView& r) { prev_feed_views = r.as_i64(0); }
+            });
+
+            // Regions (Top 30)
+            if (regions_cfg) {
+                pipe.push_back({
+                    "SELECT region, SUM(views)::bigint "
+                    "FROM public.site_traffic_daily "
+                    "WHERE day_utc >= ((pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date - $1::int) "
+                    "  AND ($2 OR NOT is_bot) "
+                    "GROUP BY region HAVING SUM(views) > 0 "
+                    "ORDER BY SUM(views) DESC, region ASC LIMIT 30",
+                    p_dim_bots,
+                    [&](const pg::PgRowView& r) { reg_list.emplace_back(r.as_str(0), r.as_i64(1)); }
+                });
+            }
+
+            // Top Paths + Article Read Depth enrichment (Top 30)
+            pipe.push_back({
+                "SELECT path, SUM(views)::bigint "
+                "FROM public.site_traffic_path_daily "
+                "WHERE day_utc >= ((pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date - $1::int) "
+                "  AND ($2 OR NOT is_bot) "
+                "GROUP BY path HAVING SUM(views) > 0 "
+                "ORDER BY SUM(views) DESC, path ASC LIMIT 40",
+                p_dim_bots,
+                [&](const pg::PgRowView& r) {
+                    std::string p = r.as_str(0);
+                    PathEntry e;
+                    e.path = p;
+                    e.article_id = parse_article_id_from_path(p);
+                    e.views = r.as_i64(1);
+                    path_map.emplace(std::move(p), std::move(e));
+                }
+            });
+            if (window_kind == 0) {
+                pipe.push_back({
+                    "SELECT article_id, SUM(count)::bigint FROM public.article_read_hour "
+                    "WHERE hour_utc >= date_trunc('hour', pg_catalog.clock_timestamp(), 'UTC') - INTERVAL '23 hours' "
+                    "GROUP BY article_id ORDER BY 2 DESC LIMIT 30",
+                    {},
+                    [&](const pg::PgRowView& r) {
+                        const std::int32_t aid = r.as_i32(0);
+                        const std::string apath = std::format("/article/{}", aid);
+                        auto& entry = path_map[apath];
+                        if (entry.path.empty()) {
+                            entry.path = apath;
+                            entry.article_id = aid;
+                        }
+                        entry.reads = r.as_i64(1);
+                    }
+                });
+            } else {
+                pipe.push_back({
+                    "SELECT article_id, SUM(count)::bigint FROM public.article_read_hour "
+                    "WHERE hour_utc >= ((((pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date - $1::int)::timestamp) AT TIME ZONE 'UTC') "
+                    "GROUP BY article_id ORDER BY 2 DESC LIMIT 30",
+                    p_dim_lb,
+                    [&](const pg::PgRowView& r) {
+                        const std::int32_t aid = r.as_i32(0);
+                        const std::string apath = std::format("/article/{}", aid);
+                        auto& entry = path_map[apath];
+                        if (entry.path.empty()) {
+                            entry.path = apath;
+                            entry.article_id = aid;
+                        }
+                        entry.reads = r.as_i64(1);
+                    }
+                });
+            }
+
+            // Acquisition Channels (0..3)
+            pipe.push_back({
+                "SELECT channel::int4, SUM(views)::bigint "
+                "FROM public.site_traffic_referrer_daily "
+                "WHERE day_utc >= ((pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date - $1::int) "
+                "GROUP BY channel HAVING SUM(views) > 0 ORDER BY SUM(views) DESC, channel ASC LIMIT 4",
+                p_dim_lb,
+                [&](const pg::PgRowView& r) { ch_list.emplace_back(r.as_i32(0), r.as_i64(1)); }
+            });
+
+            // Top Referrers (Top 30)
+            pipe.push_back({
+                "SELECT channel::int4, domain, SUM(views)::bigint "
+                "FROM public.site_traffic_referrer_daily "
+                "WHERE day_utc >= ((pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date - $1::int) "
+                "GROUP BY channel, domain HAVING SUM(views) > 0 "
+                "ORDER BY SUM(views) DESC, domain ASC LIMIT 30",
+                p_dim_lb,
+                [&](const pg::PgRowView& r) { ref_list.emplace_back(r.as_i32(0), r.as_str(1), r.as_i64(2)); }
+            });
+
+            // Devices (0..3, honoring include_bots)
+            pipe.push_back({
+                "SELECT device::int4, SUM(views)::bigint "
+                "FROM public.site_traffic_client_daily "
+                "WHERE day_utc >= ((pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date - $1::int) "
+                "  AND ($2 OR NOT is_bot) "
+                "GROUP BY device HAVING SUM(views) > 0 "
+                "ORDER BY SUM(views) DESC, device ASC LIMIT 4",
+                p_dim_bots,
+                [&](const pg::PgRowView& r) { dev_list.emplace_back(r.as_i32(0), r.as_i64(1)); }
+            });
+
+            // Browsers & Bots
+            pipe.push_back({
+                "SELECT browser::int4, is_bot, SUM(views)::bigint "
+                "FROM public.site_traffic_client_daily "
+                "WHERE day_utc >= ((pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date - $1::int) "
+                "GROUP BY browser, is_bot HAVING SUM(views) > 0 "
+                "ORDER BY SUM(views) DESC, browser ASC LIMIT 14",
+                p_dim_lb,
+                [&](const pg::PgRowView& r) { br_list.emplace_back(r.as_i32(0), r.as_bool(1), r.as_i64(2)); }
+            });
+
+            // Site-wide Reading Dwell Distribution (4 buckets)
+            pipe.push_back({
+                "SELECT bucket, SUM(count)::bigint FROM public.article_read_dwell "
+                "WHERE day_utc >= ((pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date - $1::int) "
+                "GROUP BY bucket",
+                p_dim_lb,
+                [&](const pg::PgRowView& r) {
+                    const std::int32_t bk = r.as_i32(0);
+                    if (bk >= 0 && bk < 4) dwell[static_cast<std::size_t>(bk)] = r.as_i64(1);
+                }
+            });
+
+            db.execute_pipeline_discard(pipe);
+
+            if (window_kind == 0) {
                 // Merge hourly HLLs within each UTC calendar day (consistent with daily-rotating salt)
                 std::unordered_map<std::int64_t, HyperLogLog4096> cur_day_hlls;
                 std::unordered_map<std::int64_t, HyperLogLog4096> prev_day_hlls;
@@ -1812,55 +2060,6 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
                 for (const auto& [_, hll] : prev_day_hlls) prev_uv += hll.estimate();
                 avg_daily_uv = total_uv;
             } else {
-                // Daily mode: 7d / 30d / 90d
-                struct DayBucket {
-                    std::int64_t human_views = 0;
-                    std::int64_t bot_views = 0;
-                    std::int64_t fallback_human_views = 0;
-                    std::int64_t fallback_bot_views = 0;
-                    HyperLogLog4096 human_hll{};
-                    HyperLogLog4096 bot_hll{};
-                    std::int64_t reads = 0;
-                };
-                std::unordered_map<std::string, DayBucket> by_day;
-                const std::int32_t total_lookback = span_days * 2 - 1;
-                auto srows = db.query_args(
-                    "SELECT to_char(day_utc, 'YYYY-MM-DD'), is_bot, views, uv_hll "
-                    "FROM public.site_traffic_daily_summary "
-                    "WHERE day_utc >= ((pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date - $1::int)",
-                    total_lookback);
-                for (const auto& r : srows.rows) {
-                    auto& b = by_day[r[0].as_str()];
-                    if (r[1].as_bool()) {
-                        b.bot_views += r[2].as_i64();
-                        if (!r[3].is_null) b.bot_hll.merge_bytes(r[3].as_bytes());
-                    } else {
-                        b.human_views += r[2].as_i64();
-                        if (!r[3].is_null) b.human_hll.merge_bytes(r[3].as_bytes());
-                    }
-                }
-                // Fallback compatibility when rows exist only in site_traffic_daily
-                auto drows = db.query_args(
-                    "SELECT to_char(day_utc, 'YYYY-MM-DD'), is_bot, SUM(views)::bigint "
-                    "FROM public.site_traffic_daily "
-                    "WHERE day_utc >= ((pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date - $1::int) "
-                    "GROUP BY day_utc, is_bot",
-                    total_lookback);
-                for (const auto& r : drows.rows) {
-                    auto& b = by_day[r[0].as_str()];
-                    if (r[1].as_bool()) b.fallback_bot_views += r[2].as_i64();
-                    else b.fallback_human_views += r[2].as_i64();
-                }
-                auto rrows = db.query_args(
-                    "SELECT to_char((hour_utc AT TIME ZONE 'UTC')::date, 'YYYY-MM-DD'), SUM(count)::bigint "
-                    "FROM public.article_read_hour "
-                    "WHERE hour_utc >= ((((pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date - $1::int)::timestamp) AT TIME ZONE 'UTC') "
-                    "GROUP BY 1",
-                    total_lookback);
-                for (const auto& r : rrows.rows) {
-                    by_day[r[0].as_str()].reads += r[1].as_i64();
-                }
-
                 series.reserve(static_cast<std::size_t>(span_days));
                 for (int i = 0; i < span_days; ++i) {
                     const std::int64_t cd = today_epoch - (span_days - 1 - i);
@@ -1902,21 +2101,6 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
                     std::llround(static_cast<double>(total_uv) / static_cast<double>(span_days)));
             }
 
-            // Feed views (current & previous)
-            if (auto f_cur = db.scalar_args(
-                    "SELECT COALESCE(SUM(views), 0)::bigint FROM public.site_traffic_referrer_daily "
-                    "WHERE channel = 3 AND day_utc >= ((pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date - $1::int)",
-                    dim_lookback_days)) {
-                feed_views = f_cur->as_i64();
-            }
-            if (auto f_prev = db.scalar_args(
-                    "SELECT COALESCE(SUM(views), 0)::bigint FROM public.site_traffic_referrer_daily "
-                    "WHERE channel = 3 AND day_utc >= ((pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date - $1::int) "
-                    "  AND day_utc <= ((pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date - $2::int)",
-                    prev_dim_start_days, prev_dim_end_days)) {
-                prev_feed_views = f_prev->as_i64();
-            }
-
             // Write 11 KPI i64s
             w.i64(total_views)
              .i64(prev_total_views)
@@ -1941,70 +2125,12 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
             }
 
             // 2. Regions (Top 30)
-            if (regions_cfg) {
-                auto reg_rows = db.query_args(
-                    "SELECT region, SUM(views)::bigint "
-                    "FROM public.site_traffic_daily "
-                    "WHERE day_utc >= ((pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date - $1::int) "
-                    "  AND ($2 OR NOT is_bot) "
-                    "GROUP BY region HAVING SUM(views) > 0 "
-                    "ORDER BY SUM(views) DESC, region ASC LIMIT 30",
-                    dim_lookback_days, include_bots);
-                w.i32(static_cast<std::int32_t>(reg_rows.row_count()));
-                for (const auto& r : reg_rows.rows) {
-                    w.text(r[0].as_str(), 7).i64(r[1].as_i64());
-                }
-            } else {
-                w.i32(0);
+            w.i32(static_cast<std::int32_t>(reg_list.size()));
+            for (const auto& [reg, cnt] : reg_list) {
+                w.text(reg, 7).i64(cnt);
             }
 
             // 3. Top Paths + Article Read Depth enrichment (Top 30)
-            struct PathEntry {
-                std::string path;
-                std::int32_t article_id = 0;
-                std::string title;
-                std::int64_t views = 0;
-                std::int64_t reads = 0;
-            };
-            std::unordered_map<std::string, PathEntry> path_map;
-            auto path_rows = db.query_args(
-                "SELECT path, SUM(views)::bigint "
-                "FROM public.site_traffic_path_daily "
-                "WHERE day_utc >= ((pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date - $1::int) "
-                "  AND ($2 OR NOT is_bot) "
-                "GROUP BY path HAVING SUM(views) > 0 "
-                "ORDER BY SUM(views) DESC, path ASC LIMIT 40",
-                dim_lookback_days, include_bots);
-            for (const auto& r : path_rows.rows) {
-                std::string p = r[0].as_str();
-                PathEntry e;
-                e.path = p;
-                e.article_id = parse_article_id_from_path(p);
-                e.views = r[1].as_i64();
-                path_map.emplace(std::move(p), std::move(e));
-            }
-            // Also merge window verified reads per article so read-proofed articles surface even before path hits
-            auto art_read_rows = (window_kind == 0)
-                ? db.query(
-                    "SELECT article_id, SUM(count)::bigint FROM public.article_read_hour "
-                    "WHERE hour_utc >= date_trunc('hour', pg_catalog.clock_timestamp(), 'UTC') - INTERVAL '23 hours' "
-                    "GROUP BY article_id ORDER BY 2 DESC LIMIT 30")
-                : db.query_args(
-                    "SELECT article_id, SUM(count)::bigint FROM public.article_read_hour "
-                    "WHERE hour_utc >= ((((pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date - $1::int)::timestamp) AT TIME ZONE 'UTC') "
-                    "GROUP BY article_id ORDER BY 2 DESC LIMIT 30",
-                    dim_lookback_days);
-            for (const auto& r : art_read_rows.rows) {
-                const std::int32_t aid = r[0].as_i32();
-                const std::string apath = std::format("/article/{}", aid);
-                auto& entry = path_map[apath];
-                if (entry.path.empty()) {
-                    entry.path = apath;
-                    entry.article_id = aid;
-                }
-                entry.reads = r[1].as_i64();
-            }
-
             // Enrich article titles from lock-free PublicSnapshot first, falling back to public.article
             std::vector<std::int32_t> missing_title_ids;
             auto snap = runtime.publications.current();
@@ -2055,68 +2181,30 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
             }
 
             // 4. Acquisition Channels (0..3)
-            auto ch_rows = db.query_args(
-                "SELECT channel::int4, SUM(views)::bigint "
-                "FROM public.site_traffic_referrer_daily "
-                "WHERE day_utc >= ((pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date - $1::int) "
-                "GROUP BY channel HAVING SUM(views) > 0 ORDER BY SUM(views) DESC, channel ASC LIMIT 4",
-                dim_lookback_days);
-            w.i32(static_cast<std::int32_t>(ch_rows.row_count()));
-            for (const auto& r : ch_rows.rows) {
-                w.i32(r[0].as_i32()).i64(r[1].as_i64());
+            w.i32(static_cast<std::int32_t>(ch_list.size()));
+            for (const auto& [ch, cnt] : ch_list) {
+                w.i32(ch).i64(cnt);
             }
 
             // 5. Top Referrers (Top 30)
-            auto ref_rows = db.query_args(
-                "SELECT channel::int4, domain, SUM(views)::bigint "
-                "FROM public.site_traffic_referrer_daily "
-                "WHERE day_utc >= ((pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date - $1::int) "
-                "GROUP BY channel, domain HAVING SUM(views) > 0 "
-                "ORDER BY SUM(views) DESC, domain ASC LIMIT 30",
-                dim_lookback_days);
-            w.i32(static_cast<std::int32_t>(ref_rows.row_count()));
-            for (const auto& r : ref_rows.rows) {
-                w.i32(r[0].as_i32()).text(r[1].as_str(), 128).i64(r[2].as_i64());
+            w.i32(static_cast<std::int32_t>(ref_list.size()));
+            for (const auto& [ch, dom, cnt] : ref_list) {
+                w.i32(ch).text(dom, 128).i64(cnt);
             }
 
-            // 6. Devices (0..3, honoring include_bots)
-            auto dev_rows = db.query_args(
-                "SELECT device::int4, SUM(views)::bigint "
-                "FROM public.site_traffic_client_daily "
-                "WHERE day_utc >= ((pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date - $1::int) "
-                "  AND ($2 OR NOT is_bot) "
-                "GROUP BY device HAVING SUM(views) > 0 "
-                "ORDER BY SUM(views) DESC, device ASC LIMIT 4",
-                dim_lookback_days, include_bots);
-            w.i32(static_cast<std::int32_t>(dev_rows.row_count()));
-            for (const auto& r : dev_rows.rows) {
-                w.i32(r[0].as_i32()).i64(r[1].as_i64());
+            // 6. Devices (0..3)
+            w.i32(static_cast<std::int32_t>(dev_list.size()));
+            for (const auto& [dev, cnt] : dev_list) {
+                w.i32(dev).i64(cnt);
             }
 
-            // 7. Browsers & Bots (return all rows tagged with is_bot so both human browsers & crawler cards render!)
-            auto br_rows = db.query_args(
-                "SELECT browser::int4, is_bot, SUM(views)::bigint "
-                "FROM public.site_traffic_client_daily "
-                "WHERE day_utc >= ((pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date - $1::int) "
-                "GROUP BY browser, is_bot HAVING SUM(views) > 0 "
-                "ORDER BY SUM(views) DESC, browser ASC LIMIT 14",
-                dim_lookback_days);
-            w.i32(static_cast<std::int32_t>(br_rows.row_count()));
-            for (const auto& r : br_rows.rows) {
-                w.i32(r[0].as_i32()).boolean(r[1].as_bool()).i64(r[2].as_i64());
+            // 7. Browsers & Bots
+            w.i32(static_cast<std::int32_t>(br_list.size()));
+            for (const auto& [br, is_bot, cnt] : br_list) {
+                w.i32(br).boolean(is_bot).i64(cnt);
             }
 
-            // 8. Site-wide Reading Dwell Distribution (4 buckets from article_read_dwell)
-            std::array<std::int64_t, 4> dwell{0, 0, 0, 0};
-            auto dwell_rows = db.query_args(
-                "SELECT bucket, SUM(count)::bigint FROM public.article_read_dwell "
-                "WHERE day_utc >= ((pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date - $1::int) "
-                "GROUP BY bucket",
-                dim_lookback_days);
-            for (const auto& r : dwell_rows.rows) {
-                const std::int32_t bk = r[0].as_i32();
-                if (bk >= 0 && bk < 4) dwell[static_cast<std::size_t>(bk)] = r[1].as_i64();
-            }
+            // 8. Site-wide Reading Dwell Distribution
             for (std::int64_t d : dwell) w.i64(d);
         }
 
@@ -2145,45 +2233,114 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
         const bool regions_cfg = enabled && !runtime.capabilities.traffic_regions_path.empty();
         const std::int32_t dim_lookback_days = (window_kind == 0) ? 1 : (span_days - 1);
 
-        auto title_cell = db.scalar_args("SELECT title FROM public.article WHERE id = $1", art_id);
-        if (!title_cell || title_cell->is_null) {
+        // Collapse all 5-6 independent read-only drill-down queries into 1 single PG 18 pipeline RTT.
+        bool found_title = false;
+        std::string title;
+        std::int64_t all_time_reads = 0;
+        std::int64_t window_views = 0;
+        std::array<std::int64_t, 4> dwell{0, 0, 0, 0};
+        std::unordered_map<std::string, std::int64_t> by_bucket;
+        std::array<std::int64_t, 24> hour_of_day{};
+        std::vector<std::pair<std::string, std::int64_t>> art_regions;
+
+        const std::string apath = std::format("/article/{}", art_id);
+        const std::array<pg::PgParam, 1> p_art = {pg::PgParam::i32(art_id)};
+        const std::array<pg::PgParam, 2> p_path_lb = {pg::PgParam::text_view(apath), pg::PgParam::i32(dim_lookback_days)};
+        const std::array<pg::PgParam, 2> p_art_lb = {pg::PgParam::i32(art_id), pg::PgParam::i32(dim_lookback_days)};
+
+        std::vector<pg::PgPipelineItem> pipe;
+        pipe.reserve(6);
+        pipe.push_back({
+            "SELECT title FROM public.article WHERE id = $1",
+            p_art,
+            [&](const pg::PgRowView& r) {
+                if (!r.is_null(0)) {
+                    found_title = true;
+                    title = r.as_str(0);
+                }
+            }
+        });
+        pipe.push_back({
+            "SELECT views::bigint FROM public.article_read_total WHERE article_id = $1",
+            p_art,
+            [&](const pg::PgRowView& r) { all_time_reads = r.as_i64(0); }
+        });
+        pipe.push_back({
+            include_bots
+                ? "SELECT COALESCE(SUM(views), 0)::bigint FROM public.site_traffic_path_daily "
+                  "WHERE path = $1 AND day_utc >= ((pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date - $2::int)"
+                : "SELECT COALESCE(SUM(views), 0)::bigint FROM public.site_traffic_path_daily "
+                  "WHERE path = $1 AND NOT is_bot AND day_utc >= ((pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date - $2::int)",
+            p_path_lb,
+            [&](const pg::PgRowView& r) { window_views = r.as_i64(0); }
+        });
+        pipe.push_back({
+            "SELECT bucket, SUM(count)::bigint FROM public.article_read_dwell "
+            "WHERE article_id = $1 AND day_utc >= ((pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date - $2::int) "
+            "GROUP BY bucket",
+            p_art_lb,
+            [&](const pg::PgRowView& r) {
+                const std::int32_t bk = r.as_i32(0);
+                if (bk >= 0 && bk < 4) dwell[static_cast<std::size_t>(bk)] = r.as_i64(1);
+            }
+        });
+        if (window_kind == 0) {
+            pipe.push_back({
+                "SELECT to_char(hour_utc AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:00\"Z\"'), "
+                "       EXTRACT(HOUR FROM (hour_utc AT TIME ZONE 'UTC'))::int4, count "
+                "FROM public.article_read_hour "
+                "WHERE article_id = $1 "
+                "  AND hour_utc >= date_trunc('hour', pg_catalog.clock_timestamp(), 'UTC') - INTERVAL '23 hours'",
+                p_art,
+                [&](const pg::PgRowView& r) {
+                    const std::int64_t cnt = r.as_i64(2);
+                    by_bucket[r.as_str(0)] += cnt;
+                    const std::int32_t hr = r.as_i32(1);
+                    if (hr >= 0 && hr < 24) hour_of_day[static_cast<std::size_t>(hr)] += cnt;
+                }
+            });
+        } else {
+            pipe.push_back({
+                "SELECT to_char((hour_utc AT TIME ZONE 'UTC')::date, 'YYYY-MM-DD'), "
+                "       EXTRACT(HOUR FROM (hour_utc AT TIME ZONE 'UTC'))::int4, count "
+                "FROM public.article_read_hour "
+                "WHERE article_id = $1 "
+                "  AND hour_utc >= ((((pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date - $2::int)::timestamp) AT TIME ZONE 'UTC')",
+                p_art_lb,
+                [&](const pg::PgRowView& r) {
+                    const std::int64_t cnt = r.as_i64(2);
+                    by_bucket[r.as_str(0)] += cnt;
+                    const std::int32_t hr = r.as_i32(1);
+                    if (hr >= 0 && hr < 24) hour_of_day[static_cast<std::size_t>(hr)] += cnt;
+                }
+            });
+        }
+        if (regions_cfg) {
+            pipe.push_back({
+                include_bots
+                    ? "SELECT region, SUM(views)::bigint "
+                      "FROM public.site_traffic_article_region_daily "
+                      "WHERE article_id = $1 AND day_utc >= ((pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date - $2::int) "
+                      "GROUP BY region HAVING SUM(views) > 0 "
+                      "ORDER BY SUM(views) DESC, region ASC LIMIT 64"
+                    : "SELECT region, SUM(views)::bigint "
+                      "FROM public.site_traffic_article_region_daily "
+                      "WHERE article_id = $1 AND NOT is_bot AND day_utc >= ((pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date - $2::int) "
+                      "GROUP BY region HAVING SUM(views) > 0 "
+                      "ORDER BY SUM(views) DESC, region ASC LIMIT 64",
+                p_art_lb,
+                [&](const pg::PgRowView& r) { art_regions.emplace_back(r.as_str(0), r.as_i64(1)); }
+            });
+        }
+
+        db.execute_pipeline_discard(pipe);
+        if (!found_title) {
             throw BusinessError(Rejection::NotFound, "Article not found.");
         }
-        std::string title = title_cell->as_str();
         if (title.size() > 256) {
             std::size_t n = 256;
             while (n > 0 && (static_cast<unsigned char>(title[n]) & 0xC0u) == 0x80u) --n;
             title.resize(n);
-        }
-
-        std::int64_t all_time_reads = 0;
-        if (auto c = db.scalar_args("SELECT views::bigint FROM public.article_read_total WHERE article_id = $1", art_id)) {
-            all_time_reads = c->as_i64();
-        }
-        std::int64_t window_views = 0;
-        const std::string apath = std::format("/article/{}", art_id);
-        auto views_cell = include_bots
-            ? db.scalar_args(
-                  "SELECT COALESCE(SUM(views), 0)::bigint FROM public.site_traffic_path_daily "
-                  "WHERE path = $1 AND day_utc >= ((pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date - $2::int)",
-                  apath, dim_lookback_days)
-            : db.scalar_args(
-                  "SELECT COALESCE(SUM(views), 0)::bigint FROM public.site_traffic_path_daily "
-                  "WHERE path = $1 AND NOT is_bot AND day_utc >= ((pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date - $2::int)",
-                  apath, dim_lookback_days);
-        if (views_cell) {
-            window_views = views_cell->as_i64();
-        }
-
-        std::array<std::int64_t, 4> dwell{0, 0, 0, 0};
-        auto dwell_rows = db.query_args(
-            "SELECT bucket, SUM(count)::bigint FROM public.article_read_dwell "
-            "WHERE article_id = $1 AND day_utc >= ((pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date - $2::int) "
-            "GROUP BY bucket",
-            art_id, dim_lookback_days);
-        for (const auto& r : dwell_rows.rows) {
-            const std::int32_t bk = r[0].as_i32();
-            if (bk >= 0 && bk < 4) dwell[static_cast<std::size_t>(bk)] = r[1].as_i64();
         }
 
         const auto now_tp = std::chrono::system_clock::now();
@@ -2191,77 +2348,27 @@ void map_admin_governance_endpoints(http::Router& router, ServerRuntimeContext& 
         const std::int64_t cur_hour_epoch = std::chrono::floor<std::chrono::hours>(now_tp).time_since_epoch().count();
 
         std::vector<std::pair<std::string, std::int64_t>> points;
-        std::array<std::int64_t, 24> hour_of_day{};
         std::int64_t window_reads = 0;
 
         if (window_kind == 0) {
-            std::unordered_map<std::string, std::int64_t> by_hour;
-            auto rows = db.query_args(
-                "SELECT to_char(hour_utc AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:00\"Z\"'), "
-                "       EXTRACT(HOUR FROM (hour_utc AT TIME ZONE 'UTC'))::int4, count "
-                "FROM public.article_read_hour "
-                "WHERE article_id = $1 "
-                "  AND hour_utc >= date_trunc('hour', pg_catalog.clock_timestamp(), 'UTC') - INTERVAL '23 hours'",
-                art_id);
-            for (const auto& r : rows.rows) {
-                const std::int64_t cnt = r[2].as_i64();
-                by_hour[r[0].as_str()] += cnt;
-                const std::int32_t hr = r[1].as_i32();
-                if (hr >= 0 && hr < 24) hour_of_day[static_cast<std::size_t>(hr)] += cnt;
-            }
             points.reserve(24);
             for (int i = 0; i < 24; ++i) {
                 const std::int64_t h = cur_hour_epoch - (23 - i);
                 std::string lbl = std::format("{:%Y-%m-%dT%H:00Z}", std::chrono::sys_time<std::chrono::hours>{std::chrono::hours{h}});
-                const std::int64_t v = by_hour.contains(lbl) ? by_hour[lbl] : 0;
+                const auto it = by_bucket.find(lbl);
+                const std::int64_t v = (it != by_bucket.end()) ? it->second : 0;
                 window_reads += v;
                 points.emplace_back(std::move(lbl), v);
             }
         } else {
-            std::unordered_map<std::string, std::int64_t> by_day;
-            auto rows = db.query_args(
-                "SELECT to_char((hour_utc AT TIME ZONE 'UTC')::date, 'YYYY-MM-DD'), "
-                "       EXTRACT(HOUR FROM (hour_utc AT TIME ZONE 'UTC'))::int4, count "
-                "FROM public.article_read_hour "
-                "WHERE article_id = $1 "
-                "  AND hour_utc >= ((((pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date - $2::int)::timestamp) AT TIME ZONE 'UTC')",
-                art_id, dim_lookback_days);
-            for (const auto& r : rows.rows) {
-                const std::int64_t cnt = r[2].as_i64();
-                by_day[r[0].as_str()] += cnt;
-                const std::int32_t hr = r[1].as_i32();
-                if (hr >= 0 && hr < 24) hour_of_day[static_cast<std::size_t>(hr)] += cnt;
-            }
             points.reserve(static_cast<std::size_t>(span_days));
             for (int i = 0; i < span_days; ++i) {
                 const std::int64_t d = today_epoch - (span_days - 1 - i);
                 std::string lbl = std::format("{:%Y-%m-%d}", std::chrono::sys_days{std::chrono::days{d}});
-                const std::int64_t v = by_day.contains(lbl) ? by_day[lbl] : 0;
+                const auto it = by_bucket.find(lbl);
+                const std::int64_t v = (it != by_bucket.end()) ? it->second : 0;
                 window_reads += v;
                 points.emplace_back(std::move(lbl), v);
-            }
-        }
-
-        std::vector<std::pair<std::string, std::int64_t>> art_regions;
-        if (regions_cfg) {
-            auto ar_rows = include_bots
-                ? db.query_args(
-                      "SELECT region, SUM(views)::bigint "
-                      "FROM public.site_traffic_article_region_daily "
-                      "WHERE article_id = $1 AND day_utc >= ((pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date - $2::int) "
-                      "GROUP BY region HAVING SUM(views) > 0 "
-                      "ORDER BY SUM(views) DESC, region ASC LIMIT 64",
-                      art_id, dim_lookback_days)
-                : db.query_args(
-                      "SELECT region, SUM(views)::bigint "
-                      "FROM public.site_traffic_article_region_daily "
-                      "WHERE article_id = $1 AND NOT is_bot AND day_utc >= ((pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date - $2::int) "
-                      "GROUP BY region HAVING SUM(views) > 0 "
-                      "ORDER BY SUM(views) DESC, region ASC LIMIT 64",
-                      art_id, dim_lookback_days);
-            art_regions.reserve(ar_rows.row_count());
-            for (const auto& r : ar_rows.rows) {
-                art_regions.emplace_back(r[0].as_str(), r[1].as_i64());
             }
         }
 
