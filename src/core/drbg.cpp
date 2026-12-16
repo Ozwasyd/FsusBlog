@@ -312,7 +312,15 @@ void CtrDrbgAes256::generate_kat(std::span<std::uint8_t> out, std::span<const st
 }
 
 void CtrDrbgAes256::generate(std::span<std::uint8_t> out, std::span<const std::uint8_t> additional_input) {
-    if (out.empty()) return;
+    if (out.empty()) [[unlikely]] return;
+    if (out.size() <= 80 && additional_input.empty() && initialized_) [[likely]] {
+        if (!is_os_backed_ ||
+            (g_fork_epoch.load(std::memory_order_acquire) == fork_epoch_ && reseed_counter_ < ReseedInterval)) [[likely]] {
+            aes_.ctr_drbg_generate_rekey_aes256(v_.span(), out);
+            ++reseed_counter_;
+            return;
+        }
+    }
     std::size_t off = 0;
     bool first = true;
     while (off < out.size()) {
