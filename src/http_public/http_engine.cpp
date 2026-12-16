@@ -5935,6 +5935,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     bool rx_dirty = false;
                     bool h3_rx_pending = false;
                     bool tx_interrupted = false;
+                    std::int8_t rx_1rtt_grp = -1;
                     std::string remote_ip;
                     std::uint32_t remote_ipv4 = 0;
                     bool has_ipv4 = false;
@@ -6495,19 +6496,60 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             p->rx_dirty = true;
                             dirty_peers[dirty_cnt++] = p;
                         };
-                        H3PeerState* run_peer = nullptr;
-                        std::array<std::span<std::uint8_t>, kBatch> run_dgrams;
-                        std::size_t run_cnt = 0;
-                        auto flush_1rtt_run = [&]() {
-                            if (run_cnt == 0) return;
-                            const bool ok = run_peer->conn.quic().on_datagrams_1rtt_batch(
-                                std::span<const std::span<std::uint8_t>>(run_dgrams.data(), run_cnt), now_ns);
-                            if (!ok || run_peer->conn.quic().accepted_datagram()) {
-                                run_peer->h3_rx_pending = true;
-                                mark_dirty(run_peer);
+                        // O(1) per-peer 1-RTT datagram grouping across interleaved multi-client batches:
+                        // preserves strict per-peer arrival order while keeping 8-way AES-ECB HP and
+                        // QuicConnection L1d locality saturated even under N >= 8 concurrent clients.
+                        std::array<H3PeerState*, kBatch> grp_peer{};
+                        std::array<std::int8_t, kBatch> grp_head{};
+                        std::array<std::int8_t, kBatch> grp_tail{};
+                        std::array<std::int8_t, kBatch> grp_next{};
+                        std::array<std::span<std::uint8_t>, kBatch> grp_dgrams{};
+                        std::size_t grp_cnt = 0;
+                        std::size_t grp_pkt_cnt = 0;
+                        auto flush_peer_1rtt = [&](H3PeerState* target) {
+                            const std::int8_t g = target->rx_1rtt_grp;
+                            if (g < 0) return;
+                            target->rx_1rtt_grp = -1;
+                            const auto gu = static_cast<std::size_t>(g);
+                            std::array<std::span<std::uint8_t>, kBatch> batch;
+                            std::size_t n = 0;
+                            for (int idx = grp_head[gu]; idx >= 0; idx = grp_next[static_cast<std::size_t>(idx)]) {
+                                batch[n++] = grp_dgrams[static_cast<std::size_t>(idx)];
                             }
-                            run_peer = nullptr;
-                            run_cnt = 0;
+                            grp_peer[gu] = nullptr;
+                            grp_head[gu] = -1;
+                            grp_tail[gu] = -1;
+                            if (n > 0) {
+                                const bool ok = target->conn.quic().on_datagrams_1rtt_batch(
+                                    std::span<const std::span<std::uint8_t>>(batch.data(), n), now_ns);
+                                if (!ok || target->conn.quic().accepted_datagram()) {
+                                    target->h3_rx_pending = true;
+                                    mark_dirty(target);
+                                }
+                            }
+                        };
+                        auto flush_all_1rtt = [&]() {
+                            if (grp_cnt == 0) return;
+                            std::array<std::span<std::uint8_t>, kBatch> batch;
+                            for (std::size_t gu = 0; gu < grp_cnt; ++gu) {
+                                H3PeerState* p = grp_peer[gu];
+                                if (!p) continue;
+                                p->rx_1rtt_grp = -1;
+                                std::size_t n = 0;
+                                for (int idx = grp_head[gu]; idx >= 0; idx = grp_next[static_cast<std::size_t>(idx)]) {
+                                    batch[n++] = grp_dgrams[static_cast<std::size_t>(idx)];
+                                }
+                                if (n > 0) {
+                                    const bool ok = p->conn.quic().on_datagrams_1rtt_batch(
+                                        std::span<const std::span<std::uint8_t>>(batch.data(), n), now_ns);
+                                    if (!ok || p->conn.quic().accepted_datagram()) {
+                                        p->h3_rx_pending = true;
+                                        mark_dirty(p);
+                                    }
+                                }
+                            }
+                            grp_cnt = 0;
+                            grp_pkt_cnt = 0;
                         };
                         for (std::size_t i = 0; i < cnt; ++i) {
                             if (rx_meta[i].truncated) continue;
@@ -6524,12 +6566,23 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                                 // The handshake's amplification budget and validation belong to the initial endpoint.
                                 const bool was_established = peer->conn.is_established();
                                 if (was_established && !address_changed && hdr.type == quic::PacketType::OneRtt) [[likely]] {
-                                    if (run_peer != peer && run_cnt > 0) flush_1rtt_run();
-                                    run_peer = peer;
-                                    run_dgrams[run_cnt++] = dg;
+                                    const auto pslot = static_cast<std::int8_t>(grp_pkt_cnt++);
+                                    grp_dgrams[static_cast<std::size_t>(pslot)] = dg;
+                                    grp_next[static_cast<std::size_t>(pslot)] = -1;
+                                    if (peer->rx_1rtt_grp < 0) {
+                                        const auto gu = grp_cnt++;
+                                        peer->rx_1rtt_grp = static_cast<std::int8_t>(gu);
+                                        grp_peer[gu] = peer;
+                                        grp_head[gu] = pslot;
+                                        grp_tail[gu] = pslot;
+                                    } else {
+                                        const auto gu = static_cast<std::size_t>(peer->rx_1rtt_grp);
+                                        grp_next[static_cast<std::size_t>(grp_tail[gu])] = pslot;
+                                        grp_tail[gu] = pslot;
+                                    }
                                     continue;
                                 }
-                                flush_1rtt_run();
+                                flush_peer_1rtt(peer);
                                 if (address_changed &&
                                     (!was_established || !validate_path(*peer, from_ep, dg, now_ns))) continue;
 
@@ -6558,7 +6611,6 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                                 }
                                 continue;
                             }
-                            flush_1rtt_run();
 
                             // Cross-shard 1-RTT/Handshake forwarding on multi-socket SO_REUSEPORT connection migration
                             if (h3_shards > 1 && hdr.dcid.len == kLocalCidLen &&
@@ -6631,7 +6683,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                                 }
                             }
                         }
-                        flush_1rtt_run();
+                        flush_all_1rtt();
                         if (batch_pkts_in > 0) {
                             impl_->server_stats.add(ServerStat::H3PacketsIn, batch_pkts_in);
                         }

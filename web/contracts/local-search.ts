@@ -5,7 +5,7 @@ import type { ArticleCard } from './public-articles.ts';
 import { FrameType, WireHeaders, WireLayouts as L, WireLimits as Limit, WireRoutes } from './wire-constants.generated.ts';
 import lexicon from '../../contracts/search-lexicon.json' with { type: 'json' };
 import { analyzeQuery, hashTerm32, isStrictExactIdentifier } from './search-analyzer.ts';
-import { fspkScorePageWasm, prepareFspkPrefixesWasm, withFspkScorePageWasm } from './wasm-accel.ts';
+import { fspkScorePageWasm, fspkValidatePostingsWasm, prepareFspkPrefixesWasm, withFspkScorePageWasm } from './wasm-accel.ts';
 import {
   allowsRelaxation,
   BODY_PHRASE_BONUS_FACTOR,
@@ -632,6 +632,23 @@ export type ValidatedCorpusPage = Readonly<{
   lastArticleId: number;
 }>;
 
+const FSPK_VALIDATE_ERRORS = [
+  '',
+  'term metadata',
+  'posting length',
+  'varint range',
+  'varint encoding',
+  'varint',
+  'posting document count',
+  'posting document ID',
+  'term frequency',
+  'posting position count',
+  'posting position',
+  'posting position fields',
+  'posting end or position flag',
+  'shard trailing bytes',
+] as const;
+
 /** Validate a complete FSPK v4 shard before publishing any document IDs. */
 export function validateCorpusPage(
   payload: Uint8Array,
@@ -676,9 +693,8 @@ export function validateCorpusPage(
     validateDictionary(b, categoryAt, categoryCount, stringAt, postingAt);
     validateDictionary(b, tagAt, tagCount, stringAt, postingAt);
 
-    const docIds = new Uint32Array(docCount);
-    const docLengths = new Uint32Array(docCount);
     const tagSeenStamp = tagCount > 0 ? new Uint32Array(tagCount) : undefined;
+    let firstId = 0;
     let lastId = 0;
     let consumedReferences = 0;
     for (let i = 0; i < docCount; i++) {
@@ -695,9 +711,8 @@ export function validateCorpusPage(
         b.u32(at + 8) === consumedReferences && references <= Limit.TaxonomyTagCount &&
         consumedReferences + references <= referenceCount, 'document identity or tags');
       if (seenIds) requireWire(!seenIds.has(id), 'duplicate corpus article');
+      if (i === 0) firstId = id;
       lastId = id;
-      docIds[i] = id;
-      docLengths[i] = length;
       b.zero(at + 38, 2);
       b.zero(at + 46, 6);
       validateUtf8Slice(b, stringAt, b.u32(at + 32), b.u16(at + 36), postingAt, Limit.TitleBytes, true, 'document title');
@@ -717,114 +732,127 @@ export function validateCorpusPage(
     }
     requireWire(consumedReferences === referenceCount, 'shard tag references');
 
-    // IDs are now strictly increasing. Map nearby IDs to row + 1 (zero means
-    // absent), limiting the table to 4 KiB even for a page with large ID gaps.
-    const firstId = docCount ? docIds[0] : 0;
-    const span = lastId - firstId + 1;
-    const rows = span <= 2048 && termCount > 0 ? new Uint16Array(span) : undefined;
-    if (rows) {
-      for (let i = 0; i < docCount; i++) rows[docIds[i] - firstId] = i + 1;
-    }
-    const view = b.view;
-    const data = b.data;
-    const tfLen = tf.length;
-    let priorHash = -1;
-    let consumed = postingAt;
-    for (let i = 0; i < termCount; i++) {
-      const at = termAt + i * L.SearchTermRecordSize;
-      const hash = view.getUint32(at, true);
-      const idf = view.getFloat32(at + 4, true);
-      const offset = postingAt + view.getUint32(at + 8, true);
-      const length = view.getUint32(at + 12, true);
-      const positionFlag = view.getUint32(at + 16, true);
-      requireWire(hash > priorHash && Number.isFinite(idf) && idf > 0 && offset === consumed &&
-        length > 0 && offset + length <= end && positionFlag <= 1 && view.getUint32(at + 20, true) === 0, 'term metadata');
-      const termEnd = offset + length;
-      const hasPosFlag = positionFlag === 1;
-      let off = offset;
-      if (off >= termEnd) failWire('posting length');
-      let count = data[off++];
-      if (count >= 128) { count = readVintMulti(data, off, termEnd, count); off = vintNextOffset; }
-      requireWire(count > 0 && count <= docCount, 'posting document count');
-      let id = 0;
-      let rowHint = 0;
-      let hasPositions = false;
-      for (let d = 0; d < count; d++) {
-        if (off >= termEnd) failWire('posting length');
-        let delta = data[off++];
-        if (delta >= 128) { delta = readVintMulti(data, off, termEnd, delta); off = vintNextOffset; }
-        id += delta;
-        const row = rows ? (rows[id - firstId] ?? 0) - 1 : findSortedU32(docIds, id, rowHint);
-        requireWire(delta > 0 && row >= 0 && off + 3 < termEnd, 'posting document ID');
-        rowHint = row + 1;
-        const docLen = docLengths[row];
-        // The preceding length check covers three frequency buckets and the
-        // first position-count byte. Only a literal zero can skip the varint.
-        const tIdx = data[off];
-        const mIdx = data[off + 1];
-        const bIdx = data[off + 2];
-        const pLead = data[off + 3];
-        requireWire(tIdx < tfLen && mIdx < tfLen && bIdx < tfLen && (tIdx | mIdx | bIdx) !== 0, 'term frequency');
-        off += 3;
-        if (pLead === 0) {
-          off++;
-          continue;
-        }
-        off++;
-        const positions = pLead < 128 ? pLead : (vintNextOffset = 0, readVintMulti(data, off, termEnd, pLead));
-        if (pLead >= 128) off = vintNextOffset;
-        requireWire((hasPosFlag || positions === 0) && positions <= docLen * maxWord &&
-          positions * 3 <= termEnd - off, 'posting position count');
-        if (positions > 0) hasPositions = true;
-        let position = 0;
-        let previousField = 0;
-        let previousWidth = 0;
-        let titlePositions = 0;
-        let bodyPositions = 0;
-        for (let j = 0; j < positions; j++) {
-          if (off + 2 >= termEnd) return failWire('posting length');
-          let pDelta: number;
-          let width: number;
-          let field: number;
-          const x0 = data[off];
-          const x1 = data[off + 1];
-          const x2 = data[off + 2];
-          if ((x0 | x1 | x2) < 128) {
-            pDelta = x0;
-            width = x1;
-            field = x2;
-            off += 3;
-          } else {
-            pDelta = x0 < 128 ? (off++, x0) : (readVintMulti(data, off + 1, termEnd, x0));
-            if (x0 >= 128) off = vintNextOffset;
-            if (off >= termEnd) return failWire('posting length');
-            const y1 = data[off++];
-            width = y1 < 128 ? y1 : (readVintMulti(data, off, termEnd, y1));
-            if (y1 >= 128) off = vintNextOffset;
-            if (off >= termEnd) return failWire('posting length');
-            const y2 = data[off++];
-            field = y2 < 128 ? y2 : (readVintMulti(data, off, termEnd, y2));
-            if (y2 >= 128) off = vintNextOffset;
-          }
-          position += pDelta;
-          requireWire(width > 0 && width <= maxWord && position + width <= docLen &&
-            (field === titleField || field === bodyField) &&
-            (pDelta > 0 || field > previousField || (field === previousField && width > previousWidth)), 'posting position');
-          previousField = field;
-          previousWidth = width;
-          if (field === titleField) titlePositions++;
-          else bodyPositions++;
-        }
-        requireWire((titlePositions === 0 || tIdx > 0) && (bodyPositions === 0 || bIdx > 0), 'posting position fields');
+    const wasmValidateRc = fspkValidatePostingsWasm(b.data, maxWord, tf.length);
+    if (wasmValidateRc !== null) {
+      if (wasmValidateRc !== 0) {
+        failWire(FSPK_VALIDATE_ERRORS[wasmValidateRc] ?? 'term metadata');
       }
-      requireWire(off === termEnd && hasPosFlag === hasPositions, 'posting end or position flag');
-      priorHash = hash;
-      consumed += length;
+    } else {
+      const docIds = new Uint32Array(docCount);
+      const docLengths = new Uint32Array(docCount);
+      for (let i = 0; i < docCount; i++) {
+        const at = docAt + i * L.SearchDocumentRecordSize;
+        docIds[i] = b.u32(at);
+        docLengths[i] = b.u32(at + 20);
+      }
+      // IDs are now strictly increasing. Map nearby IDs to row + 1 (zero means
+      // absent), limiting the table to 4 KiB even for a page with large ID gaps.
+      const span = lastId - firstId + 1;
+      const rows = span <= 2048 && termCount > 0 ? new Uint16Array(span) : undefined;
+      if (rows) {
+        for (let i = 0; i < docCount; i++) rows[docIds[i] - firstId] = i + 1;
+      }
+      const view = b.view;
+      const data = b.data;
+      const tfLen = tf.length;
+      let priorHash = -1;
+      let consumed = postingAt;
+      for (let i = 0; i < termCount; i++) {
+        const at = termAt + i * L.SearchTermRecordSize;
+        const hash = view.getUint32(at, true);
+        const idf = view.getFloat32(at + 4, true);
+        const offset = postingAt + view.getUint32(at + 8, true);
+        const length = view.getUint32(at + 12, true);
+        const positionFlag = view.getUint32(at + 16, true);
+        requireWire(hash > priorHash && Number.isFinite(idf) && idf > 0 && offset === consumed &&
+          length > 0 && offset + length <= end && positionFlag <= 1 && view.getUint32(at + 20, true) === 0, 'term metadata');
+        const termEnd = offset + length;
+        const hasPosFlag = positionFlag === 1;
+        let off = offset;
+        if (off >= termEnd) failWire('posting length');
+        let count = data[off++];
+        if (count >= 128) { count = readVintMulti(data, off, termEnd, count); off = vintNextOffset; }
+        requireWire(count > 0 && count <= docCount, 'posting document count');
+        let id = 0;
+        let rowHint = 0;
+        let hasPositions = false;
+        for (let d = 0; d < count; d++) {
+          if (off >= termEnd) failWire('posting length');
+          let delta = data[off++];
+          if (delta >= 128) { delta = readVintMulti(data, off, termEnd, delta); off = vintNextOffset; }
+          id += delta;
+          const row = rows ? (rows[id - firstId] ?? 0) - 1 : findSortedU32(docIds, id, rowHint);
+          requireWire(delta > 0 && row >= 0 && off + 3 < termEnd, 'posting document ID');
+          rowHint = row + 1;
+          const docLen = docLengths[row];
+          // The preceding length check covers three frequency buckets and the
+          // first position-count byte. Only a literal zero can skip the varint.
+          const tIdx = data[off];
+          const mIdx = data[off + 1];
+          const bIdx = data[off + 2];
+          const pLead = data[off + 3];
+          requireWire(tIdx < tfLen && mIdx < tfLen && bIdx < tfLen && (tIdx | mIdx | bIdx) !== 0, 'term frequency');
+          off += 3;
+          if (pLead === 0) {
+            off++;
+            continue;
+          }
+          off++;
+          const positions = pLead < 128 ? pLead : (vintNextOffset = 0, readVintMulti(data, off, termEnd, pLead));
+          if (pLead >= 128) off = vintNextOffset;
+          requireWire((hasPosFlag || positions === 0) && positions <= docLen * maxWord &&
+            positions * 3 <= termEnd - off, 'posting position count');
+          if (positions > 0) hasPositions = true;
+          let position = 0;
+          let previousField = 0;
+          let previousWidth = 0;
+          let titlePositions = 0;
+          let bodyPositions = 0;
+          for (let j = 0; j < positions; j++) {
+            if (off + 2 >= termEnd) return failWire('posting length');
+            let pDelta: number;
+            let width: number;
+            let field: number;
+            const x0 = data[off];
+            const x1 = data[off + 1];
+            const x2 = data[off + 2];
+            if ((x0 | x1 | x2) < 128) {
+              pDelta = x0;
+              width = x1;
+              field = x2;
+              off += 3;
+            } else {
+              pDelta = x0 < 128 ? (off++, x0) : (readVintMulti(data, off + 1, termEnd, x0));
+              if (x0 >= 128) off = vintNextOffset;
+              if (off >= termEnd) return failWire('posting length');
+              const y1 = data[off++];
+              width = y1 < 128 ? y1 : (readVintMulti(data, off, termEnd, y1));
+              if (y1 >= 128) off = vintNextOffset;
+              if (off >= termEnd) return failWire('posting length');
+              const y2 = data[off++];
+              field = y2 < 128 ? y2 : (readVintMulti(data, off, termEnd, y2));
+              if (y2 >= 128) off = vintNextOffset;
+            }
+            position += pDelta;
+            requireWire(width > 0 && width <= maxWord && position + width <= docLen &&
+              (field === titleField || field === bodyField) &&
+              (pDelta > 0 || field > previousField || (field === previousField && width > previousWidth)), 'posting position');
+            previousField = field;
+            previousWidth = width;
+            if (field === titleField) titlePositions++;
+            else bodyPositions++;
+          }
+          requireWire((titlePositions === 0 || tIdx > 0) && (bodyPositions === 0 || bIdx > 0), 'posting position fields');
+        }
+        requireWire(off === termEnd && hasPosFlag === hasPositions, 'posting end or position flag');
+        priorHash = hash;
+        consumed += length;
+      }
+      requireWire(consumed === end, 'shard trailing bytes');
     }
-    requireWire(consumed === end, 'shard trailing bytes');
 
     if (seenIds) {
-      for (let i = 0; i < docCount; i++) seenIds.add(docIds[i]);
+      for (let i = 0; i < docCount; i++) seenIds.add(b.u32(docAt + i * L.SearchDocumentRecordSize));
     }
     return {
       docCount,

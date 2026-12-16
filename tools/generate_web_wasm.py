@@ -35,12 +35,12 @@ Linear memory map (initial 2 pages = 128 KiB, growable via memory.grow):
   0x1380..0x138F (  16 B) : Decimal ASCII reverse buffer for nonce formatting
   0x1400..0x141F (  32 B) : SHA-256 digest state H[0..7] (u32 LE)
   0x1420..0x143F (  32 B) : FSPK v4 quantized TF lookup table (18 u8 entries)
-  0x1480..0x1B9F          : SHA-256 SIMD scratch
-  0x1BA0..0x1F9F (1024 B) : Small hash input
-  0x2000..0x280F (2064 B) : One padded FSPK metadata field
-  0x2810..0x2DB2 (1443 B) : FSPK prefix first[37] i16 LE, pairs[1369] u8
-  0x2E00..0x2FFF ( 512 B) : FSPK prefix output and per-field counters
-  0x3000..                : General input/output payload buffer (DATA_OFFSET = 12288)
+  0x1480..0x207F          : SHA-256 10-way hybrid SIMD+scalar & const-BLK1 scratch
+  0x2080..0x247F (1024 B) : Small hash input
+  0x2800..0x300F (2064 B) : One padded FSPK metadata field
+  0x3010..0x35B2 (1443 B) : FSPK prefix first[37] i16 LE, pairs[1369] u8
+  0x3600..0x37FF ( 512 B) : FSPK prefix output and per-field counters
+  0x3800..                : General input/output payload buffer (DATA_OFFSET = 14336)
 """
 from __future__ import annotations
 
@@ -75,7 +75,7 @@ SHA256_BLK_ADDR = 0x1300
 POW_DIGITS_ADDR = 0x1380
 SHA256_H_ADDR = 0x1400
 FSPK_TF_ADDR = 0x1420
-# 16-byte aligned Wasm SIMD128 4-way & 8-way SHA-256 PoW scratch buffers (0x1480..0x1B9F, before PREFIX_OFFSET=0x2000)
+# 16-byte aligned Wasm SIMD128 4-way & 10-way hybrid SHA-256 PoW scratch buffers
 SHA256_H4_ADDR = 0x1480        # 8 * 16 B = 128 B (Chain A H[0..7] across lanes 0..3)
 SHA256_W4_BLK0_ADDR = 0x1500   # 16 * 16 B = 256 B (Chain A block 0 BE words across lanes 0..3)
 SHA256_W4_BLK1_ADDR = 0x1600   # 16 * 16 B = 256 B (Chain A block 1 BE words; contiguous with BLK0!)
@@ -84,10 +84,21 @@ SHA256_H4B_ADDR = 0x1900       # 8 * 16 B = 128 B (Chain B H[0..7] across lanes 
 SHA256_W4B_BLK0_ADDR = 0x1980  # 16 * 16 B = 256 B (Chain B block 0 BE words across lanes 4..7)
 SHA256_W4B_BLK1_ADDR = 0x1A80  # 16 * 16 B = 256 B (Chain B block 1 BE words; contiguous with BLK0!)
 SHA256_MID_ADDR = 0x1B80       # 8 * 4 B = 32 B (Saved block-0 midstate for scalar check helper)
-SMALL_SCRATCH_OFFSET = 0x1BA0  # 1024 B (Disjoint small-input scratch for crc16/fnv1a/murmur3/sha256)
+SHA256_WSCR_A_ADDR = 0x1BA0    # 16 * 16 B = 256 B (Mutable W[0..15] scratch for Chain A)
+SHA256_WSCR_B_ADDR = 0x1CA0    # 16 * 16 B = 256 B (Mutable W[0..15] scratch for Chain B)
+SHA256_WK1_ADDR = 0x1DA0       # 64 * 4 B = 256 B (Precomputed W1[r]+K[r] for constant Block 1)
+SHA256_HC_ADDR = 0x1EA0        # 8 * 4 B = 32 B (Scalar Lane C H[0..7], nonce +8)
+SHA256_HD_ADDR = 0x1EC0        # 8 * 4 B = 32 B (Scalar Lane D H[0..7], nonce +9)
+SHA256_WC_BLK0_ADDR = 0x1EE0   # 16 * 4 B = 64 B (Scalar Lane C block 0 BE words)
+SHA256_WC_BLK1_ADDR = 0x1F20   # 16 * 4 B = 64 B (Scalar Lane C block 1 BE words; contiguous!)
+SHA256_WD_BLK0_ADDR = 0x1F60   # 16 * 4 B = 64 B (Scalar Lane D block 0 BE words)
+SHA256_WD_BLK1_ADDR = 0x1FA0   # 16 * 4 B = 64 B (Scalar Lane D block 1 BE words; contiguous!)
+SHA256_WSCR_C_ADDR = 0x1FE0    # 16 * 4 B = 64 B (Mutable W[0..15] scratch for Lane C)
+SHA256_WSCR_D_ADDR = 0x2020    # 16 * 4 B = 64 B (Mutable W[0..15] scratch for Lane D)
+SMALL_SCRATCH_OFFSET = 0x2080  # 1024 B (Disjoint small-input scratch for crc16/fnv1a/murmur3/sha256)
 SMALL_SCRATCH_CAP = 1024
-PREFIX_OFFSET = 0x2000
-DATA_OFFSET = 0x3000
+PREFIX_OFFSET = 0x2800
+DATA_OFFSET = 0x3800
 
 FSPK_TF_TABLE = bytes([0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 15, 20, 30, 50, 100, 140])
 
@@ -266,6 +277,10 @@ class WasmFunc:
         self.op(0x3A)
         self.raw(uleb(0) + uleb(offset))
 
+    def i32_store16(self, offset: int = 0, align: int = 1) -> None:
+        self.op(0x3B)
+        self.raw(uleb(align) + uleb(offset))
+
     # Bulk memory operations (0xFC prefix)
     def memory_fill(self) -> None:
         self.op(0xFC, 0x0B, 0x00)
@@ -298,9 +313,13 @@ class WasmFunc:
     def i32_rotl(self) -> None: self.op(0x77)
     def i32_rotr(self) -> None: self.op(0x78)
 
-    # i64 ALU
+    # i64 comparisons, ALU & conversions
+    def i64_gt_u(self) -> None: self.op(0x56)
+    def i64_le_u(self) -> None: self.op(0x58)
+    def i64_add(self) -> None: self.op(0x7C)
     def i64_mul(self) -> None: self.op(0x7E)
     def i64_xor(self) -> None: self.op(0x85)
+    def i64_extend_i32_u(self) -> None: self.op(0xAD)
 
     # f64 comparisons, ALU, and conversions
     def f64_eq(self) -> None: self.op(0x61)
@@ -1051,24 +1070,94 @@ def build_fn_sha256_precompute_intra() -> WasmFunc:
     return f
 
 
-def build_fn_sha256_compress_x8() -> WasmFunc:
-    """Interleaved 8-way (2x v128 i32x4) Wasm SIMD128 FIPS 180-4 SHA-256 compression.
+def build_fn_sha256_precompute_wk1() -> WasmFunc:
+    """Precompute WK1[0..63] = W1[r] + K[r] for constant Block 1 (when nonce sits fully in Block 0).
 
-    fn(wa_ptr, wb_ptr, shared_init, skip_rounds, h0_only) -> void.
-    Supports intra-block midstate skipping (skip_rounds in {0, 4, 8, 12}), shared-base
-    zero-setup loading from SHA256_PRE4_ADDR/SHA256_BASE4_ADDR, and h0_only dead H[1..7] pruning.
+    Reads 16 big-endian words from SHA256_BLK_ADDR + 64, expands W1[16..63] using SHA256_WSCR_C_ADDR
+    as a 16-word rolling ring, and stores WK1[0..63] into SHA256_WK1_ADDR.
     """
-    f = WasmFunc([I32, I32, I32, I32, I32], [])
-    wa_ptr, wb_ptr, shared_init, skip_rounds, h0_only = 0, 1, 2, 3, 4
-    wa = [f.alloc_local(V128) for _ in range(16)]
-    wb = [f.alloc_local(V128) for _ in range(16)]
+    f = WasmFunc([], [])
+    r = f.alloc_local(I32)
+    idx = f.alloc_local(I32)
+    tmp = f.alloc_local(I32)
+    w = f.alloc_local(I32)
+    wm15 = f.alloc_local(I32)
+    wm2 = f.alloc_local(I32)
+
+    # r = 0..15: load BE32 from SHA256_BLK_ADDR + 64 + r*4 -> WSCR_C[r], WK1[r] = w + K[r]
+    f.i32_const(0); f.set(r)
+    f.block()
+    f.loop()
+    f.get(r); f.i32_const(16); f.i32_ge_u(); f.br_if(1)
+    f.get(r); f.i32_const(2); f.i32_shl(); f.set(idx)
+    f.get(idx); f.i32_load(SHA256_BLK_ADDR + 64, align=0); f.tee(tmp)
+    f.i32_const(8); f.i32_rotr(); f.i32_const(0xFF00FF00); f.i32_and()
+    f.get(tmp); f.i32_const(8); f.i32_rotl(); f.i32_const(0x00FF00FF); f.i32_and()
+    f.i32_or(); f.set(w)
+    f.get(idx); f.get(w); f.i32_store(SHA256_WSCR_C_ADDR, align=2)
+    f.get(idx); f.get(w); f.get(idx); f.i32_load(SHA256_K_ADDR, align=2); f.i32_add()
+    f.i32_store(SHA256_WK1_ADDR, align=2)
+    f.get(r); f.i32_const(1); f.i32_add(); f.set(r)
+    f.br(0)
+    f.end()
+    f.end()
+
+    # r = 16..63: expand W[r & 15] and store W + K[r] to WK1[r]
+    f.i32_const(16); f.set(r)
+    f.block()
+    f.loop()
+    f.get(r); f.i32_const(64); f.i32_ge_u(); f.br_if(1)
+    f.get(r); f.i32_const(15); f.i32_and(); f.i32_const(2); f.i32_shl(); f.set(idx)
+    f.get(r); f.i32_const(1); f.i32_add(); f.i32_const(15); f.i32_and(); f.i32_const(2); f.i32_shl()
+    f.i32_load(SHA256_WSCR_C_ADDR, align=2); f.set(wm15)
+    f.get(r); f.i32_const(14); f.i32_add(); f.i32_const(15); f.i32_and(); f.i32_const(2); f.i32_shl()
+    f.i32_load(SHA256_WSCR_C_ADDR, align=2); f.set(wm2)
+    f.get(idx); f.i32_load(SHA256_WSCR_C_ADDR, align=2)
+    f.get(wm15); f.i32_const(7); f.i32_rotr()
+    f.get(wm15); f.i32_const(18); f.i32_rotr(); f.i32_xor()
+    f.get(wm15); f.i32_const(3); f.i32_shr_u(); f.i32_xor()
+    f.i32_add()
+    f.get(r); f.i32_const(9); f.i32_add(); f.i32_const(15); f.i32_and(); f.i32_const(2); f.i32_shl()
+    f.i32_load(SHA256_WSCR_C_ADDR, align=2); f.i32_add()
+    f.get(wm2); f.i32_const(17); f.i32_rotr()
+    f.get(wm2); f.i32_const(19); f.i32_rotr(); f.i32_xor()
+    f.get(wm2); f.i32_const(10); f.i32_shr_u(); f.i32_xor()
+    f.i32_add(); f.set(w)
+    f.get(idx); f.get(w); f.i32_store(SHA256_WSCR_C_ADDR, align=2)
+    f.get(r); f.i32_const(2); f.i32_shl(); f.tee(tmp)
+    f.get(w); f.get(tmp); f.i32_load(SHA256_K_ADDR, align=2); f.i32_add()
+    f.i32_store(SHA256_WK1_ADDR, align=2)
+    f.get(r); f.i32_const(1); f.i32_add(); f.set(r)
+    f.br(0)
+    f.end()
+    f.end()
+    return f
+
+
+def build_fn_sha256_compress_x10() -> WasmFunc:
+    """Zero-spill 10-way hybrid (2x v128 i32x4 + 2x scalar i32) FIPS 180-4 SHA-256 compression.
+
+    fn(wa_ptr, wb_ptr, wc_ptr, wd_ptr, shared_init, skip_rounds, h0_only) -> void.
+    Keeps all 16 SIMD state vectors (stA, stB) and 16 scalar state words (stC, stD) live in
+    hardware registers (20 V128 + 21 I32 locals vs 53 V128 previously), with rolling message
+    schedules in L1d-hot linear memory (WSCR_A/B/C/D). Processes one full decimal decade
+    (+0..+9) in a single call, saturating both SIMD and 1-cycle scalar i32.rotr pipes.
+    """
+    f = WasmFunc([I32, I32, I32, I32, I32, I32, I32], [])
+    wa_ptr, wb_ptr, wc_ptr, wd_ptr, shared_init, skip_rounds, h0_only = 0, 1, 2, 3, 4, 5, 6
     stA = [f.alloc_local(V128) for _ in range(8)]
     stB = [f.alloc_local(V128) for _ in range(8)]
     t1A = f.alloc_local(V128)
-    t2A = f.alloc_local(V128)
     t1B = f.alloc_local(V128)
-    t2B = f.alloc_local(V128)
     kv = f.alloc_local(V128)
+    wtmp = f.alloc_local(V128)
+
+    stC = [f.alloc_local(I32) for _ in range(8)]
+    stD = [f.alloc_local(I32) for _ in range(8)]
+    t1C = f.alloc_local(I32)
+    t1D = f.alloc_local(I32)
+    ks = f.alloc_local(I32)
+    wtmp_s = f.alloc_local(I32)
     k_ptr = f.alloc_local(I32)
 
     def emit_rotr_v(loc: int, shift: int) -> None:
@@ -1076,134 +1165,263 @@ def build_fn_sha256_compress_x8() -> WasmFunc:
         f.get(loc); f.i32_const(32 - shift); f.i32x4_shl()
         f.v128_or()
 
-    for idx in range(16):
-        f.get(wa_ptr); f.v128_load(idx * 16, align=4); f.set(wa[idx])
-        f.get(wb_ptr); f.v128_load(idx * 16, align=4); f.set(wb[idx])
+    def emit_copy_wscr() -> None:
+        for idx in range(16):
+            off = idx * 16
+            f.i32_const(0)
+            f.get(wa_ptr); f.v128_load(off, align=4); f.v128_store(SHA256_WSCR_A_ADDR + off, align=4)
+            f.i32_const(0)
+            f.get(wb_ptr); f.v128_load(off, align=4); f.v128_store(SHA256_WSCR_B_ADDR + off, align=4)
+        for idx in range(4):
+            off = idx * 16
+            f.i32_const(0)
+            f.get(wc_ptr); f.v128_load(off, align=4); f.v128_store(SHA256_WSCR_C_ADDR + off, align=4)
+            f.i32_const(0)
+            f.get(wd_ptr); f.v128_load(off, align=4); f.v128_store(SHA256_WSCR_D_ADDR + off, align=4)
 
-    f.get(shared_init)
-    f.if_()
-    for idx in range(8):
-        f.i32_const(SHA256_PRE4_ADDR + idx * 16); f.v128_load(0, align=4)
-        f.tee(stA[idx]); f.set(stB[idx])
-    f.else_()
-    for idx in range(8):
-        f.i32_const(SHA256_H4_ADDR + idx * 16); f.v128_load(0, align=4); f.set(stA[idx])
-        f.i32_const(SHA256_H4B_ADDR + idx * 16); f.v128_load(0, align=4); f.set(stB[idx])
-    f.end()
+    def emit_msg_upd_v(wscr_base: int, r: int) -> None:
+        addr_r = wscr_base + r * 16
+        addr_m15 = wscr_base + ((r + 1) & 15) * 16
+        addr_m7 = wscr_base + ((r + 9) & 15) * 16
+        addr_m2 = wscr_base + ((r + 14) & 15) * 16
+        f.i32_const(0); f.v128_load(addr_m15, align=4); f.set(wtmp)
+        f.i32_const(0)
+        f.i32_const(0); f.v128_load(addr_r, align=4)
+        emit_rotr_v(wtmp, 7)
+        emit_rotr_v(wtmp, 18); f.v128_xor()
+        f.get(wtmp); f.i32_const(3); f.i32x4_shr_u(); f.v128_xor()
+        f.i32x4_add()
+        f.i32_const(0); f.v128_load(addr_m7, align=4); f.i32x4_add()
+        f.i32_const(0); f.v128_load(addr_m2, align=4); f.set(wtmp)
+        emit_rotr_v(wtmp, 17)
+        emit_rotr_v(wtmp, 19); f.v128_xor()
+        f.get(wtmp); f.i32_const(10); f.i32x4_shr_u(); f.v128_xor()
+        f.i32x4_add()
+        f.tee(wtmp)
+        f.v128_store(addr_r, align=4)
 
-    def emit_round_pair(
-        a0, b0, c0, d0, e0, f0, g0, h0, w0,
-        a1, b1, c1, d1, e1, f1, g1, h1, w1,
-        k_load_fn,
-    ):
-        k_load_fn()
-        f.set(kv)
+    def emit_msg_upd_s(wscr_base: int, r: int) -> None:
+        addr_r = wscr_base + r * 4
+        addr_m15 = wscr_base + ((r + 1) & 15) * 4
+        addr_m7 = wscr_base + ((r + 9) & 15) * 4
+        addr_m2 = wscr_base + ((r + 14) & 15) * 4
+        f.i32_const(0); f.i32_load(addr_m15, align=2); f.set(wtmp_s)
+        f.i32_const(0)
+        f.i32_const(0); f.i32_load(addr_r, align=2)
+        f.get(wtmp_s); f.i32_const(7); f.i32_rotr()
+        f.get(wtmp_s); f.i32_const(18); f.i32_rotr(); f.i32_xor()
+        f.get(wtmp_s); f.i32_const(3); f.i32_shr_u(); f.i32_xor()
+        f.i32_add()
+        f.i32_const(0); f.i32_load(addr_m7, align=2); f.i32_add()
+        f.i32_const(0); f.i32_load(addr_m2, align=2); f.set(wtmp_s)
+        f.get(wtmp_s); f.i32_const(17); f.i32_rotr()
+        f.get(wtmp_s); f.i32_const(19); f.i32_rotr(); f.i32_xor()
+        f.get(wtmp_s); f.i32_const(10); f.i32_shr_u(); f.i32_xor()
+        f.i32_add()
+        f.tee(wtmp_s)
+        f.i32_store(addr_r, align=2)
 
-        # Chain A: t1A = (((h0 + K) + w0) + Ch(e0,f0,g0)) + S1(e0)
-        f.get(h0); f.get(kv); f.i32x4_add(); f.get(w0); f.i32x4_add()
+    def emit_round_x10(
+        a0, b0, c0, d0, e0, f0, g0, h0,
+        a1, b1, c1, d1, e1, f1, g1, h1,
+        a2, b2, c2, d2, e2, f2, g2, h2,
+        a3, b3, c3, d3, e3, f3, g3, h3,
+        r: int,
+        expand_msg: bool,
+        k_is_const: bool,
+    ) -> None:
+        if k_is_const:
+            f.i32_const(0); f.v128_load32_splat(SHA256_K_ADDR + r * 4, align=2); f.set(kv)
+            f.i32_const(0); f.i32_load(SHA256_K_ADDR + r * 4, align=2); f.set(ks)
+        else:
+            f.get(k_ptr); f.v128_load32_splat(r * 4, align=2); f.set(kv)
+            f.get(k_ptr); f.i32_load(r * 4, align=2); f.set(ks)
+
+        # Chain A (v128) t1A
+        if expand_msg:
+            emit_msg_upd_v(SHA256_WSCR_A_ADDR, r)
+            f.get(h0); f.get(kv); f.i32x4_add(); f.get(wtmp); f.i32x4_add()
+        else:
+            f.get(h0); f.get(kv); f.i32x4_add()
+            f.i32_const(0); f.v128_load(SHA256_WSCR_A_ADDR + r * 16, align=4); f.i32x4_add()
         f.get(f0); f.get(g0); f.get(e0); f.v128_bitselect(); f.i32x4_add()
         emit_rotr_v(e0, 6)
         emit_rotr_v(e0, 11); f.v128_xor()
         emit_rotr_v(e0, 25); f.v128_xor()
         f.i32x4_add(); f.set(t1A)
 
-        # Chain B: t1B = (((h1 + K) + w1) + Ch(e1,f1,g1)) + S1(e1)
-        f.get(h1); f.get(kv); f.i32x4_add(); f.get(w1); f.i32x4_add()
+        # Lane C (scalar i32) t1C — interleaved to saturate integer ALU alongside NEON!
+        if expand_msg:
+            emit_msg_upd_s(SHA256_WSCR_C_ADDR, r)
+            f.get(h2); f.get(ks); f.i32_add(); f.get(wtmp_s); f.i32_add()
+        else:
+            f.get(h2); f.get(ks); f.i32_add()
+            f.i32_const(0); f.i32_load(SHA256_WSCR_C_ADDR + r * 4, align=2); f.i32_add()
+        f.get(g2); f.get(e2); f.get(f2); f.get(g2); f.i32_xor(); f.i32_and(); f.i32_xor(); f.i32_add()
+        f.get(e2); f.i32_const(6); f.i32_rotr()
+        f.get(e2); f.i32_const(11); f.i32_rotr(); f.i32_xor()
+        f.get(e2); f.i32_const(25); f.i32_rotr(); f.i32_xor()
+        f.i32_add(); f.set(t1C)
+
+        # Chain B (v128) t1B
+        if expand_msg:
+            emit_msg_upd_v(SHA256_WSCR_B_ADDR, r)
+            f.get(h1); f.get(kv); f.i32x4_add(); f.get(wtmp); f.i32x4_add()
+        else:
+            f.get(h1); f.get(kv); f.i32x4_add()
+            f.i32_const(0); f.v128_load(SHA256_WSCR_B_ADDR + r * 16, align=4); f.i32x4_add()
         f.get(f1); f.get(g1); f.get(e1); f.v128_bitselect(); f.i32x4_add()
         emit_rotr_v(e1, 6)
         emit_rotr_v(e1, 11); f.v128_xor()
         emit_rotr_v(e1, 25); f.v128_xor()
         f.i32x4_add(); f.set(t1B)
 
-        # Chain A: t2A = S0(a0) + Maj(a0,b0,c0)
+        # Lane D (scalar i32) t1D
+        if expand_msg:
+            emit_msg_upd_s(SHA256_WSCR_D_ADDR, r)
+            f.get(h3); f.get(ks); f.i32_add(); f.get(wtmp_s); f.i32_add()
+        else:
+            f.get(h3); f.get(ks); f.i32_add()
+            f.i32_const(0); f.i32_load(SHA256_WSCR_D_ADDR + r * 4, align=2); f.i32_add()
+        f.get(g3); f.get(e3); f.get(f3); f.get(g3); f.i32_xor(); f.i32_and(); f.i32_xor(); f.i32_add()
+        f.get(e3); f.i32_const(6); f.i32_rotr()
+        f.get(e3); f.i32_const(11); f.i32_rotr(); f.i32_xor()
+        f.get(e3); f.i32_const(25); f.i32_rotr(); f.i32_xor()
+        f.i32_add(); f.set(t1D)
+
+        # Update d0..d3 and h0..h3 (S0 + Maj inline on stack -> 0 extra t2 locals!)
+        f.get(d0); f.get(t1A); f.i32x4_add(); f.set(d0)
+        f.get(d2); f.get(t1C); f.i32_add(); f.set(d2)
+        f.get(d1); f.get(t1B); f.i32x4_add(); f.set(d1)
+        f.get(d3); f.get(t1D); f.i32_add(); f.set(d3)
+
+        f.get(t1A)
         emit_rotr_v(a0, 2)
         emit_rotr_v(a0, 13); f.v128_xor()
         emit_rotr_v(a0, 22); f.v128_xor()
         f.get(c0); f.get(b0); f.get(a0); f.get(b0); f.v128_xor(); f.v128_bitselect()
-        f.i32x4_add(); f.set(t2A)
+        f.i32x4_add(); f.i32x4_add(); f.set(h0)
 
-        # Chain B: t2B = S0(a1) + Maj(a1,b1,c1)
+        f.get(t1C)
+        f.get(a2); f.i32_const(2); f.i32_rotr()
+        f.get(a2); f.i32_const(13); f.i32_rotr(); f.i32_xor()
+        f.get(a2); f.i32_const(22); f.i32_rotr(); f.i32_xor()
+        f.get(a2); f.get(b2); f.i32_and()
+        f.get(c2); f.get(a2); f.get(b2); f.i32_or(); f.i32_and(); f.i32_or()
+        f.i32_add(); f.i32_add(); f.set(h2)
+
+        f.get(t1B)
         emit_rotr_v(a1, 2)
         emit_rotr_v(a1, 13); f.v128_xor()
         emit_rotr_v(a1, 22); f.v128_xor()
         f.get(c1); f.get(b1); f.get(a1); f.get(b1); f.v128_xor(); f.v128_bitselect()
-        f.i32x4_add(); f.set(t2B)
+        f.i32x4_add(); f.i32x4_add(); f.set(h1)
 
-        f.get(d0); f.get(t1A); f.i32x4_add(); f.set(d0)
-        f.get(d1); f.get(t1B); f.i32x4_add(); f.set(d1)
-        f.get(t1A); f.get(t2A); f.i32x4_add(); f.set(h0)
-        f.get(t1B); f.get(t2B); f.i32x4_add(); f.set(h1)
+        f.get(t1D)
+        f.get(a3); f.i32_const(2); f.i32_rotr()
+        f.get(a3); f.i32_const(13); f.i32_rotr(); f.i32_xor()
+        f.get(a3); f.i32_const(22); f.i32_rotr(); f.i32_xor()
+        f.get(a3); f.get(b3); f.i32_and()
+        f.get(c3); f.get(a3); f.get(b3); f.i32_or(); f.i32_and(); f.i32_or()
+        f.i32_add(); f.i32_add(); f.set(h3)
 
-    def emit_msg_upd(warr: list[int], r: int) -> None:
-        wr = warr[r]
-        w_m15 = warr[(r + 1) & 15]
-        w_m7 = warr[(r + 9) & 15]
-        w_m2 = warr[(r + 14) & 15]
-        f.get(wr)
-        emit_rotr_v(w_m15, 7)
-        emit_rotr_v(w_m15, 18); f.v128_xor()
-        f.get(w_m15); f.i32_const(3); f.i32x4_shr_u(); f.v128_xor()
-        f.i32x4_add()
-        f.get(w_m7); f.i32x4_add()
-        emit_rotr_v(w_m2, 17)
-        emit_rotr_v(w_m2, 19); f.v128_xor()
-        f.get(w_m2); f.i32_const(10); f.i32x4_shr_u(); f.v128_xor()
-        f.i32x4_add()
-        f.set(wr)
+    emit_copy_wscr()
+
+    f.get(shared_init)
+    f.if_()
+    for idx in range(8):
+        f.i32_const(SHA256_PRE4_ADDR + idx * 16); f.v128_load(0, align=4)
+        f.tee(stA[idx]); f.set(stB[idx])
+        f.i32_const(SHA256_PRE4_ADDR + idx * 16); f.i32_load(0, align=2)
+        f.tee(stC[idx]); f.set(stD[idx])
+    f.else_()
+    for idx in range(8):
+        f.i32_const(SHA256_H4_ADDR + idx * 16); f.v128_load(0, align=4); f.set(stA[idx])
+        f.i32_const(SHA256_H4B_ADDR + idx * 16); f.v128_load(0, align=4); f.set(stB[idx])
+        f.i32_const(SHA256_HC_ADDR + idx * 4); f.i32_load(0, align=2); f.set(stC[idx])
+        f.i32_const(SHA256_HD_ADDR + idx * 4); f.i32_load(0, align=2); f.set(stD[idx])
+    f.end()
 
     a0, b0, c0, d0, e0, f0, g0, h0 = stA
     a1, b1, c1, d1, e1, f1, g1, h1 = stB
+    a2, b2, c2, d2, e2, f2, g2, h2 = stC
+    a3, b3, c3, d3, e3, f3, g3, h3 = stD
+
     for group_start in (0, 4, 8, 12):
         if group_start < 12:
             f.get(skip_rounds); f.i32_const(group_start); f.i32_le_u()
             f.if_()
         for r in range(group_start, group_start + 4):
-            emit_round_pair(
-                a0, b0, c0, d0, e0, f0, g0, h0, wa[r],
-                a1, b1, c1, d1, e1, f1, g1, h1, wb[r],
-                lambda r=r: (f.i32_const(0), f.v128_load32_splat(SHA256_K_ADDR + r * 4, align=2)),
+            emit_round_x10(
+                a0, b0, c0, d0, e0, f0, g0, h0,
+                a1, b1, c1, d1, e1, f1, g1, h1,
+                a2, b2, c2, d2, e2, f2, g2, h2,
+                a3, b3, c3, d3, e3, f3, g3, h3,
+                r, False, True,
             )
             a0, b0, c0, d0, e0, f0, g0, h0 = h0, a0, b0, c0, d0, e0, f0, g0
             a1, b1, c1, d1, e1, f1, g1, h1 = h1, a1, b1, c1, d1, e1, f1, g1
+            a2, b2, c2, d2, e2, f2, g2, h2 = h2, a2, b2, c2, d2, e2, f2, g2
+            a3, b3, c3, d3, e3, f3, g3, h3 = h3, a3, b3, c3, d3, e3, f3, g3
         if group_start < 12:
             f.end()
 
     f.i32_const(SHA256_K_ADDR + 64); f.set(k_ptr)
     f.loop()
     for r in range(16):
-        emit_msg_upd(wa, r)
-        emit_msg_upd(wb, r)
-        emit_round_pair(
-            a0, b0, c0, d0, e0, f0, g0, h0, wa[r],
-            a1, b1, c1, d1, e1, f1, g1, h1, wb[r],
-            lambda r=r: (f.get(k_ptr), f.v128_load32_splat(r * 4, align=2)),
+        emit_round_x10(
+            a0, b0, c0, d0, e0, f0, g0, h0,
+            a1, b1, c1, d1, e1, f1, g1, h1,
+            a2, b2, c2, d2, e2, f2, g2, h2,
+            a3, b3, c3, d3, e3, f3, g3, h3,
+            r, True, False,
         )
         a0, b0, c0, d0, e0, f0, g0, h0 = h0, a0, b0, c0, d0, e0, f0, g0
         a1, b1, c1, d1, e1, f1, g1, h1 = h1, a1, b1, c1, d1, e1, f1, g1
+        a2, b2, c2, d2, e2, f2, g2, h2 = h2, a2, b2, c2, d2, e2, f2, g2
+        a3, b3, c3, d3, e3, f3, g3, h3 = h3, a3, b3, c3, d3, e3, f3, g3
 
     f.get(k_ptr); f.i32_const(64); f.i32_add(); f.tee(k_ptr)
     f.i32_const(SHA256_K_ADDR + 256); f.i32_lt_u()
     f.br_if(0)
     f.end()
 
-    # Accumulate H[0] (always needed) and H[1..7] (skipped when h0_only != 0!)
+    # Accumulate H[0] (always) and H[1..7] (skipped when h0_only != 0)
     f.get(shared_init)
     f.if_()
     f.i32_const(SHA256_BASE4_ADDR); f.v128_load(0, align=4); f.set(kv)
     f.i32_const(SHA256_H4_ADDR); f.get(kv); f.get(a0); f.i32x4_add(); f.v128_store(0, align=4)
     f.i32_const(SHA256_H4B_ADDR); f.get(kv); f.get(a1); f.i32x4_add(); f.v128_store(0, align=4)
+    f.i32_const(SHA256_BASE4_ADDR); f.i32_load(0, align=2); f.set(ks)
+    f.i32_const(SHA256_HC_ADDR); f.get(ks); f.get(a2); f.i32_add(); f.i32_store(0, align=2)
+    f.i32_const(SHA256_HD_ADDR); f.get(ks); f.get(a3); f.i32_add(); f.i32_store(0, align=2)
     f.get(h0_only); f.i32_eqz()
     f.if_()
-    for idx, (loc0, loc1) in enumerate(zip([b0, c0, d0, e0, f0, g0, h0], [b1, c1, d1, e1, f1, g1, h1]), start=1):
+    for idx, (loc0, loc1, loc2, loc3) in enumerate(
+        zip(
+            [b0, c0, d0, e0, f0, g0, h0],
+            [b1, c1, d1, e1, f1, g1, h1],
+            [b2, c2, d2, e2, f2, g2, h2],
+            [b3, c3, d3, e3, f3, g3, h3],
+        ),
+        start=1,
+    ):
         f.i32_const(SHA256_BASE4_ADDR + idx * 16); f.v128_load(0, align=4); f.set(kv)
         f.i32_const(SHA256_H4_ADDR + idx * 16); f.get(kv); f.get(loc0); f.i32x4_add(); f.v128_store(0, align=4)
         f.i32_const(SHA256_H4B_ADDR + idx * 16); f.get(kv); f.get(loc1); f.i32x4_add(); f.v128_store(0, align=4)
+        f.i32_const(SHA256_BASE4_ADDR + idx * 16); f.i32_load(0, align=2); f.set(ks)
+        f.i32_const(SHA256_HC_ADDR + idx * 4); f.get(ks); f.get(loc2); f.i32_add(); f.i32_store(0, align=2)
+        f.i32_const(SHA256_HD_ADDR + idx * 4); f.get(ks); f.get(loc3); f.i32_add(); f.i32_store(0, align=2)
     f.end()
     f.else_()
     f.i32_const(SHA256_H4_ADDR); f.i32_const(SHA256_H4_ADDR); f.v128_load(0, align=4)
     f.get(a0); f.i32x4_add(); f.v128_store(0, align=4)
     f.i32_const(SHA256_H4B_ADDR); f.i32_const(SHA256_H4B_ADDR); f.v128_load(0, align=4)
     f.get(a1); f.i32x4_add(); f.v128_store(0, align=4)
+    f.i32_const(SHA256_HC_ADDR); f.i32_const(SHA256_HC_ADDR); f.i32_load(0, align=2)
+    f.get(a2); f.i32_add(); f.i32_store(0, align=2)
+    f.i32_const(SHA256_HD_ADDR); f.i32_const(SHA256_HD_ADDR); f.i32_load(0, align=2)
+    f.get(a3); f.i32_add(); f.i32_store(0, align=2)
     f.get(h0_only); f.i32_eqz()
     f.if_()
     for idx, loc in enumerate([b0, c0, d0, e0, f0, g0, h0], start=1):
@@ -1214,9 +1432,164 @@ def build_fn_sha256_compress_x8() -> WasmFunc:
         addr = SHA256_H4B_ADDR + idx * 16
         f.i32_const(addr); f.i32_const(addr); f.v128_load(0, align=4)
         f.get(loc); f.i32x4_add(); f.v128_store(0, align=4)
+    for idx, loc in enumerate([b2, c2, d2, e2, f2, g2, h2], start=1):
+        addr = SHA256_HC_ADDR + idx * 4
+        f.i32_const(addr); f.i32_const(addr); f.i32_load(0, align=2)
+        f.get(loc); f.i32_add(); f.i32_store(0, align=2)
+    for idx, loc in enumerate([b3, c3, d3, e3, f3, g3, h3], start=1):
+        addr = SHA256_HD_ADDR + idx * 4
+        f.i32_const(addr); f.i32_const(addr); f.i32_load(0, align=2)
+        f.get(loc); f.i32_add(); f.i32_store(0, align=2)
     f.end()
     f.end()
 
+    return f
+
+
+def build_fn_sha256_compress_x10_const() -> WasmFunc:
+    """Zero-spill 10-way hybrid SHA-256 Block-1 compression using precomputed constant WK1[0..63].
+
+    fn(h0_only: i32) -> void.
+    Used whenever padded_len == 128 and all nonce digits fit inside Block 0 (w_end < 16),
+    eliminating 100% of Block-1 message schedule expansion across all 10 lanes.
+    """
+    f = WasmFunc([I32], [])
+    h0_only = 0
+    stA = [f.alloc_local(V128) for _ in range(8)]
+    stB = [f.alloc_local(V128) for _ in range(8)]
+    t1A = f.alloc_local(V128)
+    t1B = f.alloc_local(V128)
+    kv = f.alloc_local(V128)
+
+    stC = [f.alloc_local(I32) for _ in range(8)]
+    stD = [f.alloc_local(I32) for _ in range(8)]
+    t1C = f.alloc_local(I32)
+    t1D = f.alloc_local(I32)
+    ks = f.alloc_local(I32)
+    k_ptr = f.alloc_local(I32)
+
+    def emit_rotr_v(loc: int, shift: int) -> None:
+        f.get(loc); f.i32_const(shift); f.i32x4_shr_u()
+        f.get(loc); f.i32_const(32 - shift); f.i32x4_shl()
+        f.v128_or()
+
+    for idx in range(8):
+        f.i32_const(SHA256_H4_ADDR + idx * 16); f.v128_load(0, align=4); f.set(stA[idx])
+        f.i32_const(SHA256_H4B_ADDR + idx * 16); f.v128_load(0, align=4); f.set(stB[idx])
+        f.i32_const(SHA256_HC_ADDR + idx * 4); f.i32_load(0, align=2); f.set(stC[idx])
+        f.i32_const(SHA256_HD_ADDR + idx * 4); f.i32_load(0, align=2); f.set(stD[idx])
+
+    a0, b0, c0, d0, e0, f0, g0, h0 = stA
+    a1, b1, c1, d1, e1, f1, g1, h1 = stB
+    a2, b2, c2, d2, e2, f2, g2, h2 = stC
+    a3, b3, c3, d3, e3, f3, g3, h3 = stD
+
+    f.i32_const(SHA256_WK1_ADDR); f.set(k_ptr)
+    f.loop()
+    for r in range(16):
+        f.get(k_ptr); f.v128_load32_splat(r * 4, align=2); f.set(kv)
+        f.get(k_ptr); f.i32_load(r * 4, align=2); f.set(ks)
+
+        f.get(h0); f.get(kv); f.i32x4_add()
+        f.get(f0); f.get(g0); f.get(e0); f.v128_bitselect(); f.i32x4_add()
+        emit_rotr_v(e0, 6)
+        emit_rotr_v(e0, 11); f.v128_xor()
+        emit_rotr_v(e0, 25); f.v128_xor()
+        f.i32x4_add(); f.set(t1A)
+
+        f.get(h2); f.get(ks); f.i32_add()
+        f.get(g2); f.get(e2); f.get(f2); f.get(g2); f.i32_xor(); f.i32_and(); f.i32_xor(); f.i32_add()
+        f.get(e2); f.i32_const(6); f.i32_rotr()
+        f.get(e2); f.i32_const(11); f.i32_rotr(); f.i32_xor()
+        f.get(e2); f.i32_const(25); f.i32_rotr(); f.i32_xor()
+        f.i32_add(); f.set(t1C)
+
+        f.get(h1); f.get(kv); f.i32x4_add()
+        f.get(f1); f.get(g1); f.get(e1); f.v128_bitselect(); f.i32x4_add()
+        emit_rotr_v(e1, 6)
+        emit_rotr_v(e1, 11); f.v128_xor()
+        emit_rotr_v(e1, 25); f.v128_xor()
+        f.i32x4_add(); f.set(t1B)
+
+        f.get(h3); f.get(ks); f.i32_add()
+        f.get(g3); f.get(e3); f.get(f3); f.get(g3); f.i32_xor(); f.i32_and(); f.i32_xor(); f.i32_add()
+        f.get(e3); f.i32_const(6); f.i32_rotr()
+        f.get(e3); f.i32_const(11); f.i32_rotr(); f.i32_xor()
+        f.get(e3); f.i32_const(25); f.i32_rotr(); f.i32_xor()
+        f.i32_add(); f.set(t1D)
+
+        f.get(d0); f.get(t1A); f.i32x4_add(); f.set(d0)
+        f.get(d2); f.get(t1C); f.i32_add(); f.set(d2)
+        f.get(d1); f.get(t1B); f.i32x4_add(); f.set(d1)
+        f.get(d3); f.get(t1D); f.i32_add(); f.set(d3)
+
+        f.get(t1A)
+        emit_rotr_v(a0, 2)
+        emit_rotr_v(a0, 13); f.v128_xor()
+        emit_rotr_v(a0, 22); f.v128_xor()
+        f.get(c0); f.get(b0); f.get(a0); f.get(b0); f.v128_xor(); f.v128_bitselect()
+        f.i32x4_add(); f.i32x4_add(); f.set(h0)
+
+        f.get(t1C)
+        f.get(a2); f.i32_const(2); f.i32_rotr()
+        f.get(a2); f.i32_const(13); f.i32_rotr(); f.i32_xor()
+        f.get(a2); f.i32_const(22); f.i32_rotr(); f.i32_xor()
+        f.get(a2); f.get(b2); f.i32_and()
+        f.get(c2); f.get(a2); f.get(b2); f.i32_or(); f.i32_and(); f.i32_or()
+        f.i32_add(); f.i32_add(); f.set(h2)
+
+        f.get(t1B)
+        emit_rotr_v(a1, 2)
+        emit_rotr_v(a1, 13); f.v128_xor()
+        emit_rotr_v(a1, 22); f.v128_xor()
+        f.get(c1); f.get(b1); f.get(a1); f.get(b1); f.v128_xor(); f.v128_bitselect()
+        f.i32x4_add(); f.i32x4_add(); f.set(h1)
+
+        f.get(t1D)
+        f.get(a3); f.i32_const(2); f.i32_rotr()
+        f.get(a3); f.i32_const(13); f.i32_rotr(); f.i32_xor()
+        f.get(a3); f.i32_const(22); f.i32_rotr(); f.i32_xor()
+        f.get(a3); f.get(b3); f.i32_and()
+        f.get(c3); f.get(a3); f.get(b3); f.i32_or(); f.i32_and(); f.i32_or()
+        f.i32_add(); f.i32_add(); f.set(h3)
+
+        a0, b0, c0, d0, e0, f0, g0, h0 = h0, a0, b0, c0, d0, e0, f0, g0
+        a1, b1, c1, d1, e1, f1, g1, h1 = h1, a1, b1, c1, d1, e1, f1, g1
+        a2, b2, c2, d2, e2, f2, g2, h2 = h2, a2, b2, c2, d2, e2, f2, g2
+        a3, b3, c3, d3, e3, f3, g3, h3 = h3, a3, b3, c3, d3, e3, f3, g3
+
+    f.get(k_ptr); f.i32_const(64); f.i32_add(); f.tee(k_ptr)
+    f.i32_const(SHA256_WK1_ADDR + 256); f.i32_lt_u()
+    f.br_if(0)
+    f.end()
+
+    f.i32_const(SHA256_H4_ADDR); f.i32_const(SHA256_H4_ADDR); f.v128_load(0, align=4)
+    f.get(a0); f.i32x4_add(); f.v128_store(0, align=4)
+    f.i32_const(SHA256_H4B_ADDR); f.i32_const(SHA256_H4B_ADDR); f.v128_load(0, align=4)
+    f.get(a1); f.i32x4_add(); f.v128_store(0, align=4)
+    f.i32_const(SHA256_HC_ADDR); f.i32_const(SHA256_HC_ADDR); f.i32_load(0, align=2)
+    f.get(a2); f.i32_add(); f.i32_store(0, align=2)
+    f.i32_const(SHA256_HD_ADDR); f.i32_const(SHA256_HD_ADDR); f.i32_load(0, align=2)
+    f.get(a3); f.i32_add(); f.i32_store(0, align=2)
+    f.get(h0_only); f.i32_eqz()
+    f.if_()
+    for idx, loc in enumerate([b0, c0, d0, e0, f0, g0, h0], start=1):
+        addr = SHA256_H4_ADDR + idx * 16
+        f.i32_const(addr); f.i32_const(addr); f.v128_load(0, align=4)
+        f.get(loc); f.i32x4_add(); f.v128_store(0, align=4)
+    for idx, loc in enumerate([b1, c1, d1, e1, f1, g1, h1], start=1):
+        addr = SHA256_H4B_ADDR + idx * 16
+        f.i32_const(addr); f.i32_const(addr); f.v128_load(0, align=4)
+        f.get(loc); f.i32x4_add(); f.v128_store(0, align=4)
+    for idx, loc in enumerate([b2, c2, d2, e2, f2, g2, h2], start=1):
+        addr = SHA256_HC_ADDR + idx * 4
+        f.i32_const(addr); f.i32_const(addr); f.i32_load(0, align=2)
+        f.get(loc); f.i32_add(); f.i32_store(0, align=2)
+    for idx, loc in enumerate([b3, c3, d3, e3, f3, g3, h3], start=1):
+        addr = SHA256_HD_ADDR + idx * 4
+        f.i32_const(addr); f.i32_const(addr); f.i32_load(0, align=2)
+        f.get(loc); f.i32_add(); f.i32_store(0, align=2)
+    f.end()
     return f
 
 
@@ -1460,17 +1833,18 @@ def build_fn_sha256_once(compress_idx: int) -> WasmFunc:
 def build_fn_sha256_pow_batch(
     compress_idx: int,
     compress_x4_idx: int,
-    compress_x8_idx: int,
+    compress_x10_idx: int,
+    compress_x10_const_idx: int,
     check_one_idx: int,
     precompute_intra_idx: int,
+    precompute_wk1_idx: int,
 ) -> WasmFunc:
     """fn(prefix_len, suffix_len, start_nonce, count, difficulty) -> i32 (-1 if none found).
 
-    Processes 8 consecutive/decade-paired nonces simultaneously using 2x v128 interleaved Wasm
-    SIMD128 sha256_compress_x8 (40 nonces per 5 calls, 100% lane utilization, zero decimal carries
-    and zero divisions inside the inner loop), with 4-way SIMD128 + scalar tail fallback,
-    precomputed block-0 midstate when prefix_len >= 64, and exact lowest-nonce parity across all
-    difficulties and power-of-10 boundaries.
+    Processes one full decimal decade (+0..+9) per call using zero-spill 10-way hybrid
+    (2x v128 i32x4 + 2x scalar i32) sha256_compress_x10, plus precomputed constant Block-1
+    compression when all nonce digits sit in Block 0, with 4-way SIMD128 + scalar tail fallback,
+    block-0/intra-block midstate skipping, and exact lowest-nonce tie-breaking.
     """
     f = WasmFunc([I32, I32, I32, I32, I32], [I32])
     prefix_len, suffix_len, start_nonce, count, difficulty = 0, 1, 2, 3, 4
@@ -1486,7 +1860,7 @@ def build_fn_sha256_pow_batch(
     has_midstate = f.alloc_local(I32)
     mid = [f.alloc_local(I32) for _ in range(8)]
 
-    # SIMD128 locals
+    # SIMD128 & hybrid 10-way locals
     next_pow10 = f.alloc_local(I32)
     seg_end = f.alloc_local(I32)
     w_start = f.alloc_local(I32)
@@ -1502,6 +1876,15 @@ def build_fn_sha256_pow_batch(
     skip_r = f.alloc_local(I32)
     units = f.alloc_local(I32)
     carry = f.alloc_local(I32)
+    thresh_s = f.alloc_local(I32)
+    delta_8_s = f.alloc_local(I32)
+    delta_9_s = f.alloc_local(I32)
+    const_blk1 = f.alloc_local(I32)
+    h0c = f.alloc_local(I32)
+    h0d = f.alloc_local(I32)
+    val_w = f.alloc_local(I32)
+    val_c = f.alloc_local(I32)
+    val_d = f.alloc_local(I32)
 
     mid_v = [f.alloc_local(V128) for _ in range(8)]
     iv_v = [f.alloc_local(V128) for _ in range(8)]
@@ -1509,7 +1892,6 @@ def build_fn_sha256_pow_batch(
     zero_v = f.alloc_local(V128)
     delta_v = f.alloc_local(V128)
     delta_4567_v = f.alloc_local(V128)
-    delta_8989_v = f.alloc_local(V128)
     h0_v = f.alloc_local(V128)
     h0b_v = f.alloc_local(V128)
     vec_tmp = f.alloc_local(V128)
@@ -1583,7 +1965,7 @@ def build_fn_sha256_pow_batch(
         f.i32_const(iv); f.i32x4_splat(); f.set(iv_v[idx])
     f.end()
 
-    # Precompute SIMD difficulty screen vectors
+    # Precompute SIMD & scalar difficulty screen thresholds
     f.i32_const(0); f.i32x4_splat(); f.set(zero_v)
     f.get(difficulty); f.i32_const(32); f.i32_le_u(); f.set(is_le32)
     f.get(difficulty); f.i32_const(31); f.i32_le_u(); f.tee(is_le31)
@@ -1591,6 +1973,7 @@ def build_fn_sha256_pow_batch(
     f.i32_const(1)
     f.i32_const(32); f.get(difficulty); f.i32_sub()
     f.i32_shl()
+    f.tee(thresh_s)
     f.i32x4_splat()
     f.set(thresh_v)
     f.end()
@@ -1699,8 +2082,8 @@ def build_fn_sha256_pow_batch(
     f.end()
     f.end()
 
-    # Splat all constant template big-endian words into SHA256_W4_BLK0/BLK1 AND W4B_BLK0/BLK1 once for this dlen
-    # (BLK1 starts at BLK0 + 256 so word index w_idx in [0..31] maps to BLK0 + (w_idx << 4))
+    # Splat all constant template big-endian words into W4/W4B/WC/WD once for this dlen
+    # (BLK1 is contiguous with BLK0 in all 4 tables!)
     f.get(has_midstate)
     f.if_()
     f.i32_const(16); f.set(w_idx)
@@ -1711,18 +2094,23 @@ def build_fn_sha256_pow_batch(
     f.loop()
     f.get(w_idx); f.get(padded_len); f.i32_const(2); f.i32_shr_u(); f.i32_ge_u(); f.br_if(1)
     emit_load_be32_from(lambda: (f.get(w_idx), f.i32_const(2), f.i32_shl(), f.i32_const(SHA256_BLK_ADDR), f.i32_add()))
+    f.tee(val_w)
     f.i32x4_splat()
     f.set(vec_tmp)
     f.get(w_idx); f.i32_const(4); f.i32_shl(); f.i32_const(SHA256_W4_BLK0_ADDR); f.i32_add()
     f.get(vec_tmp); f.v128_store(0, align=4)
     f.get(w_idx); f.i32_const(4); f.i32_shl(); f.i32_const(SHA256_W4B_BLK0_ADDR); f.i32_add()
     f.get(vec_tmp); f.v128_store(0, align=4)
+    f.get(w_idx); f.i32_const(2); f.i32_shl(); f.i32_const(SHA256_WC_BLK0_ADDR); f.i32_add()
+    f.get(val_w); f.i32_store(0, align=2)
+    f.get(w_idx); f.i32_const(2); f.i32_shl(); f.i32_const(SHA256_WD_BLK0_ADDR); f.i32_add()
+    f.get(val_w); f.i32_store(0, align=2)
     f.get(w_idx); f.i32_const(1); f.i32_add(); f.set(w_idx)
     f.br(0)
     f.end()
     f.end()
 
-    # Precompute word range [w_start..w_end] touched by the dlen nonce digits and fast-path delta vectors
+    # Precompute word range [w_start..w_end] touched by the dlen nonce digits and fast-path deltas
     f.get(prefix_len); f.i32_const(2); f.i32_shr_u(); f.set(w_start)
     f.get(prefix_len); f.get(dlen); f.i32_add(); f.i32_const(1); f.i32_sub(); f.tee(tmp)
     f.i32_const(2); f.i32_shr_u(); f.tee(w_end); f.set(last_word)
@@ -1734,9 +2122,8 @@ def build_fn_sha256_pow_batch(
     f.v128_const_i32x4(4, 5, 6, 7)
     f.get(last_shift); f.i32x4_shl()
     f.set(delta_4567_v)
-    f.v128_const_i32x4(8, 9, 8, 9)
-    f.get(last_shift); f.i32x4_shl()
-    f.set(delta_8989_v)
+    f.i32_const(8); f.get(last_shift); f.i32_shl(); f.set(delta_8_s)
+    f.i32_const(9); f.get(last_shift); f.i32_shl(); f.set(delta_9_s)
 
     def emit_call_check_one(nonce_emitter) -> None:
         f.get(prefix_len); f.get(suffix_len); f.get(dlen)
@@ -1744,71 +2131,87 @@ def build_fn_sha256_pow_batch(
         f.get(difficulty); f.get(has_midstate)
         f.call(check_one_idx)
 
-    def emit_copy_inc_tens(src_base: int, dst_base: int) -> None:
-        # Copies dlen>=2 ASCII digits from src_base+prefix_len to dst_base+prefix_len adding +10 (units stays '0')
-        f.get(prefix_len); f.get(dlen); f.i32_add(); f.i32_const(1); f.i32_sub()
-        f.i32_const(48); f.i32_store8(dst_base)
+    def emit_inc_tens_inplace(buf_base: int) -> None:
+        # Increments dlen>=2 decimal ASCII digits at buf_base+prefix_len by +10 in place (units stays '0')
         f.get(dlen); f.i32_const(1); f.i32_sub(); f.set(j)
-        f.i32_const(1); f.set(carry)
+        f.block()
         f.loop()
+        f.get(j); f.i32_eqz(); f.br_if(1)
         f.get(j); f.i32_const(1); f.i32_sub(); f.tee(j)
         f.get(prefix_len); f.i32_add(); f.tee(tmp)
-        f.i32_load8_u(src_base)
-        f.get(carry); f.i32_add(); f.tee(v)
-        f.i32_const(57); f.i32_gt_u()
+        f.i32_load8_u(buf_base); f.i32_const(1); f.i32_add(); f.tee(v)
+        f.i32_const(57); f.i32_le_u()
         f.if_()
-        f.get(v); f.i32_const(10); f.i32_sub(); f.set(v)
-        f.i32_const(1); f.set(carry)
-        f.else_()
-        f.i32_const(0); f.set(carry)
+        f.get(tmp); f.get(v); f.i32_store8(buf_base)
+        f.br(2)  # carry absorbed; exit loop+block!
         f.end()
-        f.get(tmp); f.get(v); f.i32_store8(dst_base)
-        f.get(j)
-        f.br_if(0)
+        f.get(tmp); f.i32_const(48); f.i32_store8(buf_base)
+        f.br(0)
+        f.end()
         f.end()
 
-    def emit_run_compress_x8_and_screen() -> None:
+    def emit_run_compress_x10_and_screen() -> None:
         f.get(has_midstate)
         f.if_()
         f.i32_const(SHA256_W4_BLK1_ADDR); f.i32_const(SHA256_W4B_BLK1_ADDR)
+        f.i32_const(SHA256_WC_BLK1_ADDR); f.i32_const(SHA256_WD_BLK1_ADDR)
         f.i32_const(1); f.get(skip_r); f.get(is_le32)
-        f.call(compress_x8_idx)
+        f.call(compress_x10_idx)
         f.else_()
         f.get(padded_len); f.i32_const(128); f.i32_eq()
         f.if_()
         f.i32_const(SHA256_W4_BLK0_ADDR); f.i32_const(SHA256_W4B_BLK0_ADDR)
+        f.i32_const(SHA256_WC_BLK0_ADDR); f.i32_const(SHA256_WD_BLK0_ADDR)
         f.i32_const(1); f.get(skip_r); f.i32_const(0)
-        f.call(compress_x8_idx)
+        f.call(compress_x10_idx)
+        f.get(const_blk1)
+        f.if_()
+        f.get(is_le32)
+        f.call(compress_x10_const_idx)
+        f.else_()
         f.i32_const(SHA256_W4_BLK1_ADDR); f.i32_const(SHA256_W4B_BLK1_ADDR)
+        f.i32_const(SHA256_WC_BLK1_ADDR); f.i32_const(SHA256_WD_BLK1_ADDR)
         f.i32_const(0); f.i32_const(0); f.get(is_le32)
-        f.call(compress_x8_idx)
+        f.call(compress_x10_idx)
+        f.end()
         f.else_()
         f.i32_const(SHA256_W4_BLK0_ADDR); f.i32_const(SHA256_W4B_BLK0_ADDR)
+        f.i32_const(SHA256_WC_BLK0_ADDR); f.i32_const(SHA256_WD_BLK0_ADDR)
         f.i32_const(1); f.get(skip_r); f.get(is_le32)
-        f.call(compress_x8_idx)
+        f.call(compress_x10_idx)
         f.end()
         f.end()
-        # 8-lane SIMD screen on H0 of Chain A and Chain B -> pushes i32 (any_true)
+        # 10-lane hybrid screen on H[0] across A (+0..3), B (+4..7), C (+8), D (+9)
         f.i32_const(SHA256_H4_ADDR); f.v128_load(0, align=4); f.set(h0_v)
         f.i32_const(SHA256_H4B_ADDR); f.v128_load(0, align=4); f.set(h0b_v)
+        f.i32_const(SHA256_HC_ADDR); f.i32_load(0, align=2); f.set(h0c)
+        f.i32_const(SHA256_HD_ADDR); f.i32_load(0, align=2); f.set(h0d)
         f.get(is_le31)
         f.if_()
         f.get(h0_v); f.get(thresh_v); f.i32x4_lt_u()
         f.get(h0b_v); f.get(thresh_v); f.i32x4_lt_u()
-        f.v128_or(); f.set(vec_tmp)
+        f.v128_or(); f.v128_any_true()
+        f.get(h0c); f.get(thresh_s); f.i32_lt_u(); f.i32_or()
+        f.get(h0d); f.get(thresh_s); f.i32_lt_u(); f.i32_or()
+        f.set(tmp)
         f.else_()
         f.get(h0_v); f.get(zero_v); f.i32x4_eq()
         f.get(h0b_v); f.get(zero_v); f.i32x4_eq()
-        f.v128_or(); f.set(vec_tmp)
+        f.v128_or(); f.v128_any_true()
+        f.get(h0c); f.i32_eqz(); f.i32_or()
+        f.get(h0d); f.i32_eqz(); f.i32_or()
+        f.set(tmp)
         f.end()
-        f.get(vec_tmp); f.v128_any_true()
+        f.get(tmp)
 
-    def emit_verify_x8_lanes(offsets_a: tuple[int, int, int, int], offsets_b: tuple[int, int, int, int]) -> None:
-        for h_vec, h_addr, offsets in (
-            (h0_v, SHA256_H4_ADDR, offsets_a),
-            (h0b_v, SHA256_H4B_ADDR, offsets_b),
+    def emit_verify_x10_lanes() -> None:
+        # Strict ascending lowest-nonce verification: +0..3, +4..7, +8, +9
+        for h_vec, h_addr, base_off in (
+            (h0_v, SHA256_H4_ADDR, 0),
+            (h0b_v, SHA256_H4B_ADDR, 4),
         ):
-            for lane, off in enumerate(offsets):
+            for lane in range(4):
+                off = base_off + lane
                 f.get(h_vec); f.i32x4_extract_lane(lane); f.set(h0)
                 f.get(difficulty); f.i32_const(32); f.i32_le_u()
                 f.if_()
@@ -1833,11 +2236,32 @@ def build_fn_sha256_pow_batch(
                 f.end()
                 f.end()
                 f.end()
+        for h_loc, h1_addr, off in (
+            (h0c, SHA256_HC_ADDR + 4, 8),
+            (h0d, SHA256_HD_ADDR + 4, 9),
+        ):
+            f.get(difficulty); f.i32_const(32); f.i32_le_u()
+            f.if_()
+            f.get(h_loc); f.i32_clz(); f.get(difficulty); f.i32_ge_u()
+            f.if_()
+            f.get(nonce); f.i32_const(off); f.i32_add(); f.ret()
+            f.end()
+            f.else_()
+            f.get(h_loc); f.i32_eqz()
+            f.if_()
+            f.i32_const(h1_addr); f.i32_load(0, align=2); f.i32_clz()
+            f.get(difficulty); f.i32_const(32); f.i32_sub()
+            f.i32_ge_u()
+            f.if_()
+            f.get(nonce); f.i32_const(off); f.i32_add(); f.ret()
+            f.end()
+            f.end()
+            f.end()
 
-    # 8-way (2x v128) decade-paired fast path: 40 nonces per 5 compress_x8 calls (100% SIMD utilization!)
-    f.get(seg_end); f.get(nonce); f.i32_sub(); f.i32_const(49); f.i32_ge_u()
+    # 10-way hybrid (2x v128 + 2x scalar i32) exact-decade loop: +0..+9 in ONE call!
+    f.get(seg_end); f.get(nonce); f.i32_sub(); f.i32_const(19); f.i32_ge_u()
     f.if_()
-    # Precompute intra-block midstate across invariant prefix words ONCE for this segment!
+    # Precompute intra-block midstate across invariant prefix words ONCE for this segment
     f.get(has_midstate)
     f.if_()
     for idx in range(8):
@@ -1859,6 +2283,14 @@ def build_fn_sha256_pow_batch(
     f.i32_const(SHA256_BLK_ADDR); f.get(skip_r)
     f.call(precompute_intra_idx)
     f.end()
+    # Precompute constant Block-1 WK1[0..63] when padded_len == 128 and all nonce digits fit in Block 0
+    f.get(has_midstate); f.i32_eqz()
+    f.get(padded_len); f.i32_const(128); f.i32_eq(); f.i32_and()
+    f.get(w_end); f.i32_const(16); f.i32_lt_u(); f.i32_and()
+    f.tee(const_blk1)
+    f.if_()
+    f.call(precompute_wk1_idx)
+    f.end()
     # Align nonce to multiple of 10 (at most 9 scalar checks once per power-of-10 segment)
     f.block()
     f.loop()
@@ -1877,109 +2309,53 @@ def build_fn_sha256_pow_batch(
 
     f.block()
     f.loop()
-    f.get(seg_end); f.get(nonce); f.i32_sub(); f.i32_const(40); f.i32_lt_u(); f.br_if(1)
+    f.get(seg_end); f.get(nonce); f.i32_sub(); f.i32_const(10); f.i32_lt_u(); f.br_if(1)
 
-    # Populate slots 1, 2, 3 with base+10, base+20, base+30 (zero divisions!)
-    emit_copy_inc_tens(POW_BLK4_ADDR + 0 * 128, POW_BLK4_ADDR + 1 * 128)
-    emit_copy_inc_tens(POW_BLK4_ADDR + 1 * 128, POW_BLK4_ADDR + 2 * 128)
-    emit_copy_inc_tens(POW_BLK4_ADDR + 2 * 128, POW_BLK4_ADDR + 3 * 128)
-
-    # Steps 1..4: For each decade d in 0..3, run 8-way on [base+d*10+0..3] (A) & [base+d*10+4..7] (B)
-    for dec in range(4):
-        slot_base = POW_BLK4_ADDR + dec * 128
-        f.get(w_start); f.set(w_idx)
-        f.block()
-        f.loop()
-        f.get(w_idx); f.get(w_end); f.i32_gt_u(); f.br_if(1)
-        emit_load_be32_from(lambda sb=slot_base: (f.get(w_idx), f.i32_const(2), f.i32_shl(), f.i32_const(sb), f.i32_add()))
-        f.i32x4_splat()
-        f.tee(vec_tmp)
-        f.set(vec_tmp2)
-        f.get(w_idx); f.get(last_word); f.i32_eq()
-        f.if_()
-        f.get(vec_tmp); f.get(delta_v); f.i32x4_add(); f.set(vec_tmp)
-        f.get(vec_tmp2); f.get(delta_4567_v); f.i32x4_add(); f.set(vec_tmp2)
-        f.end()
-        f.get(w_idx); f.i32_const(4); f.i32_shl(); f.i32_const(SHA256_W4_BLK0_ADDR); f.i32_add()
-        f.get(vec_tmp); f.v128_store(0, align=4)
-        f.get(w_idx); f.i32_const(4); f.i32_shl(); f.i32_const(SHA256_W4B_BLK0_ADDR); f.i32_add()
-        f.get(vec_tmp2); f.v128_store(0, align=4)
-        f.get(w_idx); f.i32_const(1); f.i32_add(); f.set(w_idx)
-        f.br(0)
-        f.end()
-        f.end()
-
-        emit_run_compress_x8_and_screen()
-        f.if_()
-        # Rare match: check any earlier untested decade tails (+8,+9) in strict ascending order first!
-        for prev_dec in range(dec):
-            for tail_off in (prev_dec * 10 + 8, prev_dec * 10 + 9):
-                emit_call_check_one(lambda toff=tail_off: (f.get(nonce), f.i32_const(toff), f.i32_add()))
-                f.if_()
-                f.get(nonce); f.i32_const(tail_off); f.i32_add(); f.ret()
-                f.end()
-        base_off = dec * 10
-        emit_verify_x8_lanes(
-            (base_off + 0, base_off + 1, base_off + 2, base_off + 3),
-            (base_off + 4, base_off + 5, base_off + 6, base_off + 7),
-        )
-        f.end()
-
-    # Step 5: Test all 8 decade tails simultaneously: A=[+8,+9,+18,+19], B=[+28,+29,+38,+39]
+    # Update only [w_start..w_end] across A (+0..3), B (+4..7), C (+8), D (+9)
     f.get(w_start); f.set(w_idx)
     f.block()
     f.loop()
     f.get(w_idx); f.get(w_end); f.i32_gt_u(); f.br_if(1)
-    f.get(w_idx); f.i32_const(2); f.i32_shl(); f.set(lane_base)
-    # Build Chain A = [w(slot0), w(slot0), w(slot1), w(slot1)]
-    emit_load_be32_from(lambda: (f.get(lane_base), f.i32_const(POW_BLK4_ADDR + 0 * 128), f.i32_add()))
+    emit_load_be32_from(lambda: (f.get(w_idx), f.i32_const(2), f.i32_shl(), f.i32_const(POW_BLK4_ADDR), f.i32_add()))
+    f.tee(val_c)
+    f.tee(val_d)
     f.i32x4_splat()
-    emit_load_be32_from(lambda: (f.get(lane_base), f.i32_const(POW_BLK4_ADDR + 1 * 128), f.i32_add()))
-    f.tee(tmp)
-    f.i32x4_replace_lane(2)
-    f.get(tmp)
-    f.i32x4_replace_lane(3)
-    f.set(vec_tmp)
-    # Build Chain B = [w(slot2), w(slot2), w(slot3), w(slot3)]
-    emit_load_be32_from(lambda: (f.get(lane_base), f.i32_const(POW_BLK4_ADDR + 2 * 128), f.i32_add()))
-    f.i32x4_splat()
-    emit_load_be32_from(lambda: (f.get(lane_base), f.i32_const(POW_BLK4_ADDR + 3 * 128), f.i32_add()))
-    f.tee(tmp)
-    f.i32x4_replace_lane(2)
-    f.get(tmp)
-    f.i32x4_replace_lane(3)
+    f.tee(vec_tmp)
     f.set(vec_tmp2)
-
     f.get(w_idx); f.get(last_word); f.i32_eq()
     f.if_()
-    f.get(vec_tmp); f.get(delta_8989_v); f.i32x4_add(); f.set(vec_tmp)
-    f.get(vec_tmp2); f.get(delta_8989_v); f.i32x4_add(); f.set(vec_tmp2)
+    f.get(vec_tmp); f.get(delta_v); f.i32x4_add(); f.set(vec_tmp)
+    f.get(vec_tmp2); f.get(delta_4567_v); f.i32x4_add(); f.set(vec_tmp2)
+    f.get(val_c); f.get(delta_8_s); f.i32_add(); f.set(val_c)
+    f.get(val_d); f.get(delta_9_s); f.i32_add(); f.set(val_d)
     f.end()
-
     f.get(w_idx); f.i32_const(4); f.i32_shl(); f.i32_const(SHA256_W4_BLK0_ADDR); f.i32_add()
     f.get(vec_tmp); f.v128_store(0, align=4)
     f.get(w_idx); f.i32_const(4); f.i32_shl(); f.i32_const(SHA256_W4B_BLK0_ADDR); f.i32_add()
     f.get(vec_tmp2); f.v128_store(0, align=4)
+    f.get(w_idx); f.i32_const(2); f.i32_shl(); f.i32_const(SHA256_WC_BLK0_ADDR); f.i32_add()
+    f.get(val_c); f.i32_store(0, align=2)
+    f.get(w_idx); f.i32_const(2); f.i32_shl(); f.i32_const(SHA256_WD_BLK0_ADDR); f.i32_add()
+    f.get(val_d); f.i32_store(0, align=2)
     f.get(w_idx); f.i32_const(1); f.i32_add(); f.set(w_idx)
     f.br(0)
     f.end()
     f.end()
 
-    emit_run_compress_x8_and_screen()
+    emit_run_compress_x10_and_screen()
     f.if_()
-    # All +0..7, +10..17, +20..27, +30..37 already proved non-matching; check tails in strict ascending order!
-    emit_verify_x8_lanes((8, 9, 18, 19), (28, 29, 38, 39))
+    emit_verify_x10_lanes()
     f.end()
 
-    f.get(nonce); f.i32_const(40); f.i32_add(); f.set(nonce)
-    f.get(seg_end); f.get(nonce); f.i32_sub(); f.i32_const(40); f.i32_ge_u()
+    f.get(nonce); f.i32_const(10); f.i32_add(); f.set(nonce)
+    f.get(seg_end); f.get(nonce); f.i32_sub(); f.i32_const(10); f.i32_ge_u()
     f.if_()
-    emit_copy_inc_tens(POW_BLK4_ADDR + 3 * 128, POW_BLK4_ADDR + 0 * 128)
+    emit_inc_tens_inplace(POW_BLK4_ADDR)
     f.end()
     f.br(0)
-    f.end()  # 40-nonce 8-way loop
-    f.end()  # 40-nonce 8-way block
-    f.end()  # if seg_rem >= 49
+    f.end()  # 10-nonce hybrid loop
+    f.end()  # 10-nonce hybrid block
+    f.end()  # if seg_rem >= 19
 
     # Format initial lane-0 decimal digits ONCE before 4-way SIMD loop (handles 4..48 remaining nonces!)
     f.get(seg_end); f.get(nonce); f.i32_sub(); f.i32_const(4); f.i32_ge_u()
@@ -3038,6 +3414,380 @@ def build_fn_fspk_accumulate_df(bsearch_idx: int) -> WasmFunc:
     return f
 
 
+def build_fn_fspk_validate_postings(bsearch_idx: int) -> WasmFunc:
+    """fn(shard_ptr, shard_len, max_word, tf_len, rows_ptr) -> i32 (0 = valid, 1..13 = error code).
+
+    Validates all FSPK v4 term records, posting lists, document ID deltas, quantized TF triples,
+    and canonical position triples identically to validateCorpusPage() in local-search.ts.
+    """
+    f = WasmFunc([I32, I32, I32, I32, I32], [I32])
+    shard_ptr, shard_len, max_word, tf_len, rows_ptr = 0, 1, 2, 3, 4
+
+    term_count = f.alloc_local(I32)
+    doc_count = f.alloc_local(I32)
+    term_at = f.alloc_local(I32)
+    doc_at = f.alloc_local(I32)
+    posting_at = f.alloc_local(I32)
+    posting_len = f.alloc_local(I32)
+    use_rows = f.alloc_local(I32)
+    first_id = f.alloc_local(I32)
+    rows_span = f.alloc_local(I32)
+    doc_base = f.alloc_local(I32)
+    posting_base = f.alloc_local(I32)
+    i = f.alloc_local(I32)
+    t_addr = f.alloc_local(I32)
+    hash_v = f.alloc_local(I32)
+    prior_hash = f.alloc_local(I32)
+    idf_bits = f.alloc_local(I32)
+    rel_off = f.alloc_local(I32)
+    t_len = f.alloc_local(I32)
+    pos_flag = f.alloc_local(I32)
+    consumed = f.alloc_local(I32)
+    off = f.alloc_local(I32)
+    term_end = f.alloc_local(I32)
+    p_count = f.alloc_local(I32)
+    d = f.alloc_local(I32)
+    delta = f.alloc_local(I32)
+    doc_id = f.alloc_local(I32)
+    row_hint = f.alloc_local(I32)
+    row = f.alloc_local(I32)
+    has_positions = f.alloc_local(I32)
+    doc_len = f.alloc_local(I32)
+    packed = f.alloc_local(I32)
+    t_idx = f.alloc_local(I32)
+    m_idx = f.alloc_local(I32)
+    b_idx = f.alloc_local(I32)
+    p_lead = f.alloc_local(I32)
+    positions = f.alloc_local(I32)
+    j = f.alloc_local(I32)
+    x0 = f.alloc_local(I32)
+    x1 = f.alloc_local(I32)
+    x2 = f.alloc_local(I32)
+    p_delta = f.alloc_local(I32)
+    width = f.alloc_local(I32)
+    field = f.alloc_local(I32)
+    prev_field = f.alloc_local(I32)
+    prev_width = f.alloc_local(I32)
+    title_pos = f.alloc_local(I32)
+    body_pos = f.alloc_local(I32)
+    tmp_b = f.alloc_local(I32)
+    tmp_i = f.alloc_local(I32)
+    tmp_shift = f.alloc_local(I32)
+    pos_acc = f.alloc_local(I32)
+
+    def fail_if(code: int) -> None:
+        f.if_()
+        f.i32_const(code); f.ret()
+        f.end()
+
+    def emit_read_vint_multi(b0_loc: int, out_loc: int) -> None:
+        f.get(b0_loc); f.i32_const(127); f.i32_and(); f.set(out_loc)
+        f.i32_const(1); f.set(tmp_i)
+        f.i32_const(7); f.set(tmp_shift)
+        f.block()
+        f.loop()
+        f.get(off); f.get(term_end); f.i32_ge_u(); fail_if(2)
+        f.get(off); f.i32_load8_u(0); f.set(tmp_b)
+        f.get(off); f.i32_const(1); f.i32_add(); f.set(off)
+        f.get(tmp_i); f.i32_const(4); f.i32_eq()
+        f.if_()
+        f.get(tmp_b); f.i32_const(16); f.i32_ge_u(); fail_if(3)
+        f.end()
+        f.get(out_loc)
+        f.get(tmp_b); f.i32_const(127); f.i32_and(); f.get(tmp_shift); f.i32_shl()
+        f.i32_or(); f.set(out_loc)
+        f.get(tmp_b); f.i32_const(128); f.i32_lt_u()
+        f.if_()
+        f.get(tmp_b); f.i32_eqz(); fail_if(4)
+        f.br(2)
+        f.end()
+        f.get(tmp_i); f.i32_const(1); f.i32_add(); f.tee(tmp_i)
+        f.i32_const(5); f.i32_ge_u(); fail_if(5)
+        f.get(tmp_shift); f.i32_const(7); f.i32_add(); f.set(tmp_shift)
+        f.br(0)
+        f.end()
+        f.end()
+
+    def emit_read_vint_strict(out_loc: int) -> None:
+        f.get(off); f.get(term_end); f.i32_ge_u(); fail_if(2)
+        f.get(off); f.i32_load8_u(0); f.set(tmp_b)
+        f.get(off); f.i32_const(1); f.i32_add(); f.set(off)
+        f.get(tmp_b); f.i32_const(128); f.i32_lt_u()
+        f.if_()
+        f.get(tmp_b); f.set(out_loc)
+        f.else_()
+        emit_read_vint_multi(tmp_b, out_loc)
+        f.end()
+
+    # Load and bounds-check FSPK v4 header
+    f.get(shard_len); f.i32_const(72); f.i32_lt_u(); fail_if(1)
+    f.get(shard_ptr); f.i32_load(16, align=2); f.set(term_count)
+    f.get(shard_ptr); f.i32_load(20, align=2); f.set(doc_count)
+    f.get(shard_ptr); f.i32_load(36, align=2); f.set(term_at)
+    f.get(shard_ptr); f.i32_load(40, align=2); f.set(doc_at)
+    f.get(shard_ptr); f.i32_load(60, align=2); f.set(posting_at)
+    f.get(shard_ptr); f.i32_load(64, align=2); f.set(posting_len)
+
+    f.get(doc_count); f.i32_const(65536); f.i32_gt_u()
+    f.get(term_count); f.i32_const(0x01000000); f.i32_gt_u(); f.i32_or()
+    f.get(posting_at); f.get(shard_len); f.i32_gt_u(); f.i32_or()
+    f.get(term_at); f.get(shard_len); f.i32_gt_u(); f.i32_or()
+    f.get(doc_at); f.get(shard_len); f.i32_gt_u(); f.i32_or()
+    fail_if(1)
+
+    f.get(posting_len); f.get(shard_len); f.get(posting_at); f.i32_sub(); f.i32_gt_u()
+    f.get(term_count); f.i32_const(24); f.i32_mul(); f.get(shard_len); f.get(term_at); f.i32_sub(); f.i32_gt_u()
+    f.i32_or()
+    f.get(doc_count); f.i32_const(76); f.i32_mul(); f.get(shard_len); f.get(doc_at); f.i32_sub(); f.i32_gt_u()
+    f.i32_or()
+    fail_if(1)
+
+    f.get(shard_ptr); f.get(doc_at); f.i32_add(); f.set(doc_base)
+    f.get(shard_ptr); f.get(posting_at); f.i32_add(); f.set(posting_base)
+
+    # Build direct u16 docId -> row+1 lookup table when span <= 2048 (<= 4 KiB at rows_ptr)
+    f.i32_const(0); f.set(use_rows)
+    f.get(doc_count); f.i32_const(0); f.i32_gt_u()
+    f.get(term_count); f.i32_const(0); f.i32_gt_u(); f.i32_and()
+    f.if_()
+    f.get(doc_base); f.i32_load(0, align=2); f.set(first_id)
+    f.get(doc_base)
+    f.get(doc_count); f.i32_const(1); f.i32_sub(); f.i32_const(76); f.i32_mul(); f.i32_add()
+    f.i32_load(0, align=2); f.set(tmp_i)
+    f.get(tmp_i); f.get(first_id); f.i32_ge_u()
+    f.if_()
+    f.get(tmp_i); f.get(first_id); f.i32_sub(); f.i32_const(2048); f.i32_lt_u()
+    f.if_()
+    f.i32_const(1); f.set(use_rows)
+    f.get(tmp_i); f.get(first_id); f.i32_sub(); f.i32_const(1); f.i32_add(); f.set(rows_span)
+    f.get(rows_ptr)
+    f.i32_const(0)
+    f.get(rows_span); f.i32_const(1); f.i32_shl()
+    f.memory_fill()
+    f.i32_const(0); f.set(i)
+    f.get(doc_base); f.set(t_addr)
+    f.block()
+    f.loop()
+    f.get(i); f.get(doc_count); f.i32_ge_u(); f.br_if(1)
+    f.get(t_addr); f.i32_load(0, align=2)
+    f.get(first_id); f.i32_sub(); f.i32_const(1); f.i32_shl()
+    f.get(rows_ptr); f.i32_add()
+    f.get(i); f.i32_const(1); f.i32_add()
+    f.i32_store16(0, align=1)
+    f.get(t_addr); f.i32_const(76); f.i32_add(); f.set(t_addr)
+    f.get(i); f.i32_const(1); f.i32_add(); f.set(i)
+    f.br(0)
+    f.end()
+    f.end()
+    f.end()
+    f.end()
+    f.end()
+
+    # Validate all term records & posting lists
+    f.i32_const(0); f.set(consumed)
+    f.i32_const(0); f.set(prior_hash)
+    f.get(shard_ptr); f.get(term_at); f.i32_add(); f.set(t_addr)
+    f.i32_const(0); f.set(i)
+    f.block()
+    f.loop()
+    f.get(i); f.get(term_count); f.i32_ge_u(); f.br_if(1)
+
+    f.get(t_addr); f.i32_load(0, align=2); f.set(hash_v)
+    f.get(t_addr); f.i32_load(4, align=2); f.set(idf_bits)
+    f.get(t_addr); f.i32_load(8, align=2); f.set(rel_off)
+    f.get(t_addr); f.i32_load(12, align=2); f.set(t_len)
+    f.get(t_addr); f.i32_load(16, align=2); f.set(pos_flag)
+
+    # Term metadata invariants:
+    # (i == 0 || hash >u prior_hash) && finite positive f32 idf &&
+    # rel_off == consumed && t_len > 0 && t_len <=u (posting_len - consumed) &&
+    # pos_flag <= 1 && reserved == 0
+    f.get(i); f.i32_const(0); f.i32_ne()
+    f.get(hash_v); f.get(prior_hash); f.i32_le_u(); f.i32_and()
+    f.get(idf_bits); f.i32_const(1); f.i32_sub(); f.i32_const(0x7F7FFFFF); f.i32_ge_u(); f.i32_or()
+    f.get(rel_off); f.get(consumed); f.i32_ne(); f.i32_or()
+    f.get(t_len); f.i32_eqz(); f.i32_or()
+    f.get(t_len); f.get(posting_len); f.get(consumed); f.i32_sub(); f.i32_gt_u(); f.i32_or()
+    f.get(pos_flag); f.i32_const(1); f.i32_gt_u(); f.i32_or()
+    f.get(t_addr); f.i32_load(20, align=2); f.i32_const(0); f.i32_ne(); f.i32_or()
+    fail_if(1)
+
+    f.get(posting_base); f.get(rel_off); f.i32_add(); f.set(off)
+    f.get(off); f.get(t_len); f.i32_add(); f.set(term_end)
+
+    emit_read_vint_strict(p_count)
+    f.get(p_count); f.i32_eqz()
+    f.get(p_count); f.get(doc_count); f.i32_gt_u(); f.i32_or()
+    fail_if(6)
+
+    f.i32_const(0); f.set(doc_id)
+    f.i32_const(0); f.set(row_hint)
+    f.i32_const(0); f.set(has_positions)
+    f.i32_const(0); f.set(d)
+    f.block()
+    f.loop()
+    f.get(d); f.get(p_count); f.i32_ge_u(); f.br_if(1)
+
+    emit_read_vint_strict(delta)
+    # Overflow-safe id += delta (all valid docIds are <= 0x7FFFFFFF)
+    f.get(delta); f.i32_eqz()
+    f.get(delta); f.i32_const(0x7FFFFFFF); f.get(doc_id); f.i32_sub(); f.i32_gt_u(); f.i32_or()
+    fail_if(7)
+    f.get(doc_id); f.get(delta); f.i32_add(); f.set(doc_id)
+
+    f.get(use_rows)
+    f.if_()
+    f.get(doc_id); f.get(first_id); f.i32_sub(); f.tee(tmp_i)
+    f.get(rows_span); f.i32_ge_u()
+    f.if_()
+    f.i32_const(-1); f.set(row)
+    f.else_()
+    f.get(rows_ptr); f.get(tmp_i); f.i32_const(1); f.i32_shl(); f.i32_add()
+    f.i32_load16_u(0, align=1); f.i32_const(1); f.i32_sub(); f.set(row)
+    f.end()
+    f.else_()
+    f.get(doc_base)
+    f.get(doc_count); f.i32_const(76); f.get(doc_id); f.get(row_hint)
+    f.call(bsearch_idx); f.set(row)
+    f.end()
+
+    f.get(row); f.i32_const(0); f.i32_lt_s()
+    f.get(term_end); f.get(off); f.i32_sub(); f.i32_const(4); f.i32_lt_u(); f.i32_or()
+    fail_if(7)
+    f.get(row); f.i32_const(1); f.i32_add(); f.set(row_hint)
+
+    # Single 4-byte unaligned load for (t_idx, m_idx, b_idx, p_lead) (in bounds: term_end - off >= 4)
+    f.get(off); f.i32_load(0, align=0); f.set(packed)
+    f.get(packed); f.i32_const(255); f.i32_and(); f.set(t_idx)
+    f.get(packed); f.i32_const(8); f.i32_shr_u(); f.i32_const(255); f.i32_and(); f.set(m_idx)
+    f.get(packed); f.i32_const(16); f.i32_shr_u(); f.i32_const(255); f.i32_and(); f.set(b_idx)
+    f.get(packed); f.i32_const(24); f.i32_shr_u(); f.set(p_lead)
+    f.get(t_idx); f.get(tf_len); f.i32_ge_u()
+    f.get(m_idx); f.get(tf_len); f.i32_ge_u(); f.i32_or()
+    f.get(b_idx); f.get(tf_len); f.i32_ge_u(); f.i32_or()
+    f.get(packed); f.i32_const(0x00FFFFFF); f.i32_and(); f.i32_eqz(); f.i32_or()
+    fail_if(8)
+
+    f.get(off); f.i32_const(4); f.i32_add(); f.set(off)
+
+    f.get(p_lead); f.i32_const(0); f.i32_ne()
+    f.if_()
+    f.get(doc_base)
+    f.get(row); f.i32_const(76); f.i32_mul(); f.i32_add()
+    f.i32_load(20, align=2); f.set(doc_len)
+
+    f.get(p_lead); f.i32_const(128); f.i32_lt_u()
+    f.if_()
+    f.get(p_lead); f.set(positions)
+    f.else_()
+    emit_read_vint_multi(p_lead, positions)
+    f.end()
+
+    # Check (hasPosFlag || positions == 0) && positions <= docLen * maxWord && positions * 3 <= termEnd - off
+    f.get(pos_flag); f.i32_eqz(); f.get(positions); f.i32_const(0); f.i32_ne(); f.i32_and()
+    f.get(positions); f.i64_extend_i32_u()
+    f.get(doc_len); f.i64_extend_i32_u(); f.get(max_word); f.i64_extend_i32_u(); f.i64_mul()
+    f.i64_gt_u(); f.i32_or()
+    f.get(positions); f.i64_extend_i32_u(); f.i64_const(3); f.i64_mul()
+    f.get(term_end); f.get(off); f.i32_sub(); f.i64_extend_i32_u()
+    f.i64_gt_u(); f.i32_or()
+    fail_if(9)
+
+    f.get(positions); f.i32_const(0); f.i32_gt_u()
+    f.if_()
+    f.i32_const(1); f.set(has_positions)
+    f.end()
+
+    f.i32_const(0); f.set(pos_acc)
+    f.i32_const(0); f.set(prev_field)
+    f.i32_const(0); f.set(prev_width)
+    f.i32_const(0); f.set(title_pos)
+    f.i32_const(0); f.set(body_pos)
+    f.i32_const(0); f.set(j)
+    f.block()
+    f.loop()
+    f.get(j); f.get(positions); f.i32_ge_u(); f.br_if(1)
+
+    f.get(term_end); f.get(off); f.i32_sub(); f.i32_const(3); f.i32_lt_u(); fail_if(2)
+    f.get(off); f.i32_load8_u(0); f.set(x0)
+    f.get(off); f.i32_load8_u(1); f.set(x1)
+    f.get(off); f.i32_load8_u(2); f.set(x2)
+    f.get(x0); f.get(x1); f.i32_or(); f.get(x2); f.i32_or(); f.i32_const(128); f.i32_lt_u()
+    f.if_()
+    f.get(x0); f.set(p_delta)
+    f.get(x1); f.set(width)
+    f.get(x2); f.set(field)
+    f.get(off); f.i32_const(3); f.i32_add(); f.set(off)
+    f.else_()
+    f.get(off); f.i32_const(1); f.i32_add(); f.set(off)
+    f.get(x0); f.i32_const(128); f.i32_lt_u()
+    f.if_()
+    f.get(x0); f.set(p_delta)
+    f.else_()
+    emit_read_vint_multi(x0, p_delta)
+    f.end()
+    emit_read_vint_strict(width)
+    emit_read_vint_strict(field)
+    f.end()
+
+    # Overflow-safe 32-bit position accumulation (zero i64 conversions in inner loop!)
+    f.get(p_delta); f.get(doc_len); f.get(pos_acc); f.i32_sub(); f.i32_gt_u(); fail_if(10)
+    f.get(pos_acc); f.get(p_delta); f.i32_add(); f.set(pos_acc)
+
+    # Validate width, doc_len bound, field in {1, 4}, and strict monotonic (pos, field, width) order
+    f.get(width); f.i32_eqz()
+    f.get(width); f.get(max_word); f.i32_gt_u(); f.i32_or()
+    f.get(width); f.get(doc_len); f.get(pos_acc); f.i32_sub(); f.i32_gt_u(); f.i32_or()
+    f.get(field); f.i32_const(1); f.i32_ne()
+    f.get(field); f.i32_const(4); f.i32_ne(); f.i32_and(); f.i32_or()
+    f.get(p_delta); f.i32_eqz()
+    f.get(field); f.get(prev_field); f.i32_lt_u()
+    f.get(field); f.get(prev_field); f.i32_eq()
+    f.get(width); f.get(prev_width); f.i32_le_u(); f.i32_and(); f.i32_or()
+    f.i32_and(); f.i32_or()
+    fail_if(10)
+
+    f.get(field); f.set(prev_field)
+    f.get(width); f.set(prev_width)
+    f.get(field); f.i32_const(1); f.i32_eq()
+    f.if_()
+    f.get(title_pos); f.i32_const(1); f.i32_add(); f.set(title_pos)
+    f.else_()
+    f.get(body_pos); f.i32_const(1); f.i32_add(); f.set(body_pos)
+    f.end()
+
+    f.get(j); f.i32_const(1); f.i32_add(); f.set(j)
+    f.br(0)
+    f.end()
+    f.end()
+
+    f.get(title_pos); f.i32_const(0); f.i32_ne(); f.get(t_idx); f.i32_eqz(); f.i32_and()
+    f.get(body_pos); f.i32_const(0); f.i32_ne(); f.get(b_idx); f.i32_eqz(); f.i32_and(); f.i32_or()
+    fail_if(11)
+    f.end()  # if p_lead != 0
+
+    f.get(d); f.i32_const(1); f.i32_add(); f.set(d)
+    f.br(0)
+    f.end()  # doc loop
+    f.end()  # doc block
+
+    f.get(off); f.get(term_end); f.i32_ne()
+    f.get(pos_flag); f.get(has_positions); f.i32_ne(); f.i32_or()
+    fail_if(12)
+
+    f.get(hash_v); f.set(prior_hash)
+    f.get(consumed); f.get(t_len); f.i32_add(); f.set(consumed)
+    f.get(t_addr); f.i32_const(24); f.i32_add(); f.set(t_addr)
+    f.get(i); f.i32_const(1); f.i32_add(); f.set(i)
+    f.br(0)
+    f.end()  # term loop
+    f.end()  # term block
+
+    f.get(consumed); f.get(posting_len); f.i32_ne(); fail_if(13)
+    f.i32_const(0)
+    return f
+
+
 def emit_fspk_byte_mask(f: WasmFunc, raw: int, lo: int, hi: int) -> None:
     """Emit one bit per byte in the inclusive range, for ASCII and UTF-8 classifiers."""
     assert 0 <= lo <= hi <= 255 and hi - lo < 255
@@ -3390,26 +4140,29 @@ def assemble_wasm_module() -> bytes:
     #   8: fspk_extract_postings
     #   9: fspk_accumulate_df
     #  10: sha256_compress_x4 (internal, Wasm SIMD128 4-way)
-    #  11: sha256_compress_x8 (internal, Wasm SIMD128 8-way 2x v128 interleaved)
+    #  11: sha256_compress_x10 (internal, zero-spill 10-way hybrid 2x v128 + 2x scalar i32)
     #  12: sha256_pow_check_one (internal, scalar single-nonce verifier)
     #  13: sha256_precompute_intra (internal, scalar intra-block midstate precomputer)
     #  14: fspk_prefix core (internal)
     #  15: fspk_prefix_table core (internal)
     #  16: fspk_separator_subset (internal)
     #  17..20: ASCII and checked mixed-field prefix entry points
+    #  21: sha256_compress_x10_const (internal, 10-way hybrid constant Block-1)
+    #  22: sha256_precompute_wk1 (internal, precompute constant Block-1 WK1[0..63])
+    #  23: fspk_validate_postings (full-shard FSPK v4 posting validator)
     funcs: list[tuple[str | None, WasmFunc]] = [
         (None, build_fn_sha256_compress()),
         ("crc16_modbus", build_fn_crc16_modbus()),
         ("fnv1a_64", build_fn_fnv1a_64()),
         ("murmur3_32", build_fn_murmur3_32()),
         ("sha256_once", build_fn_sha256_once(0)),
-        ("sha256_pow_batch", build_fn_sha256_pow_batch(0, 10, 11, 12, 13)),
+        ("sha256_pow_batch", build_fn_sha256_pow_batch(0, 10, 11, 21, 12, 13, 22)),
         (None, build_fn_fspk_bsearch_u32()),
         ("fspk_score_page", build_fn_fspk_score_page(6)),
         ("fspk_extract_postings", build_fn_fspk_extract_postings(6)),
         ("fspk_accumulate_df", build_fn_fspk_accumulate_df(6)),
         (None, build_fn_sha256_compress_x4()),
-        (None, build_fn_sha256_compress_x8()),
+        (None, build_fn_sha256_compress_x10()),
         (None, build_fn_sha256_pow_check_one(0)),
         (None, build_fn_sha256_precompute_intra()),
         (None, build_fn_fspk_ascii_prefix()),
@@ -3419,6 +4172,9 @@ def assemble_wasm_module() -> bytes:
         ("fspk_ascii_prefix_table", build_fn_fspk_prefix_entry(6, 15)),
         ("fspk_mixed_prefix", build_fn_fspk_prefix_entry(4, 14, 16)),
         ("fspk_mixed_prefix_table", build_fn_fspk_prefix_entry(6, 15, 16)),
+        (None, build_fn_sha256_compress_x10_const()),
+        (None, build_fn_sha256_precompute_wk1()),
+        ("fspk_validate_postings", build_fn_fspk_validate_postings(6)),
     ]
 
     crc_bytes = build_crc16_table_bytes()

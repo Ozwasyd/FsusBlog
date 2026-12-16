@@ -1604,18 +1604,52 @@ inline void idct_1d_8col_sse(
     y3 = _mm_add_epi16(s3_, v4); y4 = _mm_sub_epi16(s3_, v4);
 }
 
+inline void idct_1d_8col_sse_top4(
+    __m128i& y0, __m128i& y1, __m128i& y2, __m128i& y3,
+    __m128i& y4, __m128i& y5, __m128i& y6, __m128i& y7) noexcept {
+    const __m128i c1 = _mm_set1_epi16(kLoefflerC1);
+    const __m128i s1 = _mm_set1_epi16(kLoefflerS1);
+    const __m128i c3 = _mm_set1_epi16(kLoefflerC3);
+    const __m128i s3 = _mm_set1_epi16(kLoefflerS3);
+    const __m128i sq2m1 = _mm_set1_epi16(kLoefflerSq2M1);
+    const __m128i sq2c6 = _mm_set1_epi16(kLoefflerSq2C6);
+    const __m128i sq2s6m1 = _mm_set1_epi16(kLoefflerSq2S6M1);
+
+    const __m128i t3 = _mm_add_epi16(y2, _mm_mulhrs_epi16(y2, sq2s6m1));
+    const __m128i t2 = _mm_mulhrs_epi16(y2, sq2c6);
+    const __m128i s0 = _mm_add_epi16(y0, t3), s3_ = _mm_sub_epi16(y0, t3);
+    const __m128i s1_ = _mm_add_epi16(y0, t2), s2 = _mm_sub_epi16(y0, t2);
+
+    const __m128i b5 = _mm_add_epi16(y3, _mm_mulhrs_epi16(y3, sq2m1));
+    const __m128i a7 = _mm_add_epi16(y1, b5), a5 = _mm_sub_epi16(y1, b5);
+
+    const __m128i v7 = _mm_add_epi16(_mm_mulhrs_epi16(a7, c3), _mm_mulhrs_epi16(y1, s3));
+    const __m128i v4 = _mm_sub_epi16(_mm_mulhrs_epi16(y1, c3), _mm_mulhrs_epi16(a7, s3));
+    const __m128i v6 = _mm_add_epi16(_mm_mulhrs_epi16(y1, c1), _mm_mulhrs_epi16(a5, s1));
+    const __m128i v5 = _mm_sub_epi16(_mm_mulhrs_epi16(a5, c1), _mm_mulhrs_epi16(y1, s1));
+
+    y0 = _mm_add_epi16(s0, v7);  y7 = _mm_sub_epi16(s0, v7);
+    y1 = _mm_add_epi16(s1_, v6); y6 = _mm_sub_epi16(s1_, v6);
+    y2 = _mm_add_epi16(s2, v5);  y5 = _mm_sub_epi16(s2, v5);
+    y3 = _mm_add_epi16(s3_, v4); y4 = _mm_sub_epi16(s3_, v4);
+}
+
 [[gnu::noinline]] void idct_8x8_simd_s16_t(const std::int16_t coef_t[64], std::uint8_t row_mask, std::uint8_t out[64]) noexcept {
-    (void)row_mask;
     __m128i r0 = _mm_slli_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(coef_t + 0)),  1);
     __m128i r1 = _mm_slli_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(coef_t + 8)),  1);
     __m128i r2 = _mm_slli_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(coef_t + 16)), 1);
     __m128i r3 = _mm_slli_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(coef_t + 24)), 1);
-    __m128i r4 = _mm_slli_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(coef_t + 32)), 1);
-    __m128i r5 = _mm_slli_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(coef_t + 40)), 1);
-    __m128i r6 = _mm_slli_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(coef_t + 48)), 1);
-    __m128i r7 = _mm_slli_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(coef_t + 56)), 1);
+    __m128i r4, r5, r6, r7;
 
-    idct_1d_8col_sse(r0, r1, r2, r3, r4, r5, r6, r7);
+    if ((row_mask & 1u) == 0u) [[likely]] {
+        idct_1d_8col_sse_top4(r0, r1, r2, r3, r4, r5, r6, r7);
+    } else {
+        r4 = _mm_slli_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(coef_t + 32)), 1);
+        r5 = _mm_slli_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(coef_t + 40)), 1);
+        r6 = _mm_slli_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(coef_t + 48)), 1);
+        r7 = _mm_slli_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(coef_t + 56)), 1);
+        idct_1d_8col_sse(r0, r1, r2, r3, r4, r5, r6, r7);
+    }
     const __m128i one = _mm_set1_epi16(1);
     r0 = _mm_srai_epi16(_mm_add_epi16(r0, one), 1); r1 = _mm_srai_epi16(_mm_add_epi16(r1, one), 1);
     r2 = _mm_srai_epi16(_mm_add_epi16(r2, one), 1); r3 = _mm_srai_epi16(_mm_add_epi16(r3, one), 1);
@@ -1623,7 +1657,11 @@ inline void idct_1d_8col_sse(
     r6 = _mm_srai_epi16(_mm_add_epi16(r6, one), 1); r7 = _mm_srai_epi16(_mm_add_epi16(r7, one), 1);
     transpose_8x8_s16_sse(r0, r1, r2, r3, r4, r5, r6, r7);
     // Pass 2 on columns leaves output directly row-major (eliminates 2nd transpose!)
-    idct_1d_8col_sse(r0, r1, r2, r3, r4, r5, r6, r7);
+    if ((row_mask & 2u) == 0u) [[likely]] {
+        idct_1d_8col_sse_top4(r0, r1, r2, r3, r4, r5, r6, r7);
+    } else {
+        idct_1d_8col_sse(r0, r1, r2, r3, r4, r5, r6, r7);
+    }
 
     const __m128i bias4 = _mm_set1_epi16(4);
     const __m128i b128  = _mm_set1_epi16(128);
@@ -2030,9 +2068,22 @@ struct JpegHuffWalkResult {
     return {st, -1};
 }
 
-[[gnu::noinline, nodiscard]] Jpeg444Status decode_jpeg_444_neon(
+[[gnu::noinline]] void idct_8x8_safe_from_s16_t_neon(
+    const std::int16_t coef_t[64], int16x8_t out_rows[8]) noexcept {
+    std::array<int, 64> coef32;
+    for (std::size_t j = 0; j < 64; ++j) coef32[(j & 7uz) * 8uz + (j >> 3)] = coef_t[j];
+    std::array<std::uint8_t, 64> tmp_u8;
+    idct_8x8_safe(coef32, tmp_u8);
+    const int16x8_t bias = vdupq_n_s16(128);
+    for (int r = 0; r < 8; ++r) {
+        out_rows[r] = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vld1_u8(tmp_u8.data() + r * 8))), bias);
+    }
+}
+
+template <bool Is420>
+[[gnu::noinline, nodiscard]] Jpeg444Status decode_jpeg_fast_neon(
     const std::uint8_t* bdata, const std::uint8_t* bend, std::size_t& pos,
-    int width, int height, std::uint8_t* pixels,
+    int width, int height, int restart_interval, std::uint8_t* pixels,
     const JpegDcHuffTable* const dc_h[3],
     const JpegAcHuffTable* const ac_h[3],
     const JpegQtEntry* const qent[3]) noexcept {
@@ -2073,21 +2124,44 @@ struct JpegHuffWalkResult {
     zero_coef16_64(coef16);
     int dc_pred[3] = {0, 0, 0};
 
-    const int mcus_x = (width + 7) >> 3;
-    const int mcus_y = (height + 7) >> 3;
-    const int full_mcus_x = width >> 3;
+    const int mcus_x = Is420 ? ((width + 15) >> 4) : ((width + 7) >> 3);
+    const int mcus_y = Is420 ? ((height + 15) >> 4) : ((height + 7) >> 3);
+    const int full_mcus_x = Is420 ? (width >> 4) : (width >> 3);
     const std::size_t row_bytes = static_cast<std::size_t>(width) * 4;
 
-    static constexpr int kCompIdx[6] = {0, 1, 2, 0, 1, 2};
+    static constexpr int kCompIdx[6] = {
+        Is420 ? 0 : 0, Is420 ? 0 : 1, Is420 ? 0 : 2,
+        Is420 ? 0 : 0, Is420 ? 1 : 1, Is420 ? 2 : 2,
+    };
     int16x8_t blks[6][8];
+    int mcu_counter = 0;
 
     for (int my = 0; my < mcus_y; ++my) {
-        const int y_lim = std::min(8, height - my * 8);
-        std::uint8_t* const strip_base = pixels + static_cast<std::size_t>(my * 8) * row_bytes;
+        const int y_lim = Is420 ? std::min(16, height - my * 16) : std::min(8, height - my * 8);
+        std::uint8_t* const strip_base = pixels + static_cast<std::size_t>(my * (Is420 ? 16 : 8)) * row_bytes;
         int mx = 0;
         while (mx < mcus_x) {
-            const bool pair_mcu = (mx + 1 < full_mcus_x);
-            const int n_blks = pair_mcu ? 6 : 3;
+            if (restart_interval > 0 && mcu_counter > 0 && (mcu_counter % restart_interval) == 0) [[unlikely]] {
+                const int extra_bytes = bit_cnt >> 3;
+                for (int ri = 0; ri < extra_bytes; ++ri) {
+                    bptr -= ((stuff_bits >> ri) & 1u) ? 2uz : 1uz;
+                }
+                bit_buf = 0;
+                bit_cnt = 0;
+                stuff_bits = 0;
+                hit_marker = false;
+                if (bptr + 2 > bend || bptr[0] != 0xFF || (bptr[1] & 0xF8u) != 0xD0u) [[unlikely]] {
+                    return Jpeg444Status::Error;
+                }
+                bptr += 2;
+                dc_pred[0] = 0;
+                dc_pred[1] = 0;
+                dc_pred[2] = 0;
+            }
+            const bool pair_mcu = !Is420 && (mx + 1 < full_mcus_x) &&
+                (restart_interval == 0 || ((mcu_counter + 1) % restart_interval) != 0);
+            const int n_blks = (Is420 || pair_mcu) ? 6 : 3;
+            mcu_counter += pair_mcu ? 2 : 1;
             // Single compact L1i-hot decode + sparse IDCT loop (0 code duplication!)
             for (int bi = 0; bi < n_blks; ++bi) {
                 const int ci = kCompIdx[bi];
@@ -2157,6 +2231,7 @@ struct JpegHuffWalkResult {
                                 if (k >= 64) [[unlikely]] return Jpeg444Status::Error;
                                 const JpegQtEntry qe = qt[k];
                                 const int ac_val = val * static_cast<int>(qe.q);
+                                if (ac_val < -32768 || ac_val > 32767) [[unlikely]] return Jpeg444Status::Fallback;
                                 has_ac = true;
                                 abs_sum += static_cast<std::uint64_t>(ac_val >= 0 ? ac_val : -ac_val);
                                 coef16[qe.zzt] = static_cast<std::int16_t>(ac_val);
@@ -2204,6 +2279,7 @@ struct JpegHuffWalkResult {
                     bit_cnt -= s;
                     const JpegQtEntry qe = qt[k];
                     const int ac_val = extend_val(ac_bits, s) * static_cast<int>(qe.q);
+                    if (ac_val < -32768 || ac_val > 32767) [[unlikely]] return Jpeg444Status::Fallback;
                     has_ac = true;
                     abs_sum += static_cast<std::uint64_t>(ac_val >= 0 ? ac_val : -ac_val);
                     coef16[qe.zzt] = static_cast<std::int16_t>(ac_val);
@@ -2211,15 +2287,19 @@ struct JpegHuffWalkResult {
                     ++k;
                 }
 
-                if (abs_sum > 5000u) [[unlikely]] return Jpeg444Status::Fallback;
                 if (!has_ac) {
                     const std::int16_t fv = static_cast<std::int16_t>(std::clamp((dc_val + 4) >> 3, -128, 127));
                     const int16x8_t v = vdupq_n_s16(fv);
                     blks[bi][0] = v; blks[bi][1] = v; blks[bi][2] = v; blks[bi][3] = v;
                     blks[bi][4] = v; blks[bi][5] = v; blks[bi][6] = v; blks[bi][7] = v;
                 } else {
+                    if (dc_val < -32768 || dc_val > 32767) [[unlikely]] return Jpeg444Status::Fallback;
                     coef16[0] = static_cast<std::int16_t>(dc_val);
-                    idct_8x8_simd_s16_rows_t(coef16, hi_flags, blks[bi]);
+                    if (abs_sum <= 5000u) [[likely]] {
+                        idct_8x8_simd_s16_rows_t(coef16, hi_flags, blks[bi]);
+                    } else {
+                        idct_8x8_safe_from_s16_t_neon(coef16, blks[bi]);
+                    }
                     if ((hi_flags & 1u) == 0u) [[likely]] {
                         zero_coef16_32(coef16);
                     } else {
@@ -2228,27 +2308,73 @@ struct JpegHuffWalkResult {
                 }
             }
 
-            std::uint8_t* row = strip_base + static_cast<std::size_t>(mx * 8) * 4;
-            if (pair_mcu) [[likely]] {
-                for (int py = 0; py < y_lim; ++py, row += row_bytes) {
-                    ycbcr16_to_rgba_row16_neon(
-                        blks[0][py], blks[1][py], blks[2][py],
-                        blks[3][py], blks[4][py], blks[5][py], row);
-                }
-                mx += 2;
-            } else if (mx < full_mcus_x) {
-                for (int py = 0; py < y_lim; ++py, row += row_bytes) {
-                    ycbcr16_to_rgba_row_neon(blks[0][py], blks[1][py], blks[2][py], row);
+            if constexpr (Is420) {
+                std::uint8_t* row = strip_base + static_cast<std::size_t>(mx * 16) * 4;
+                if (mx < full_mcus_x) [[likely]] {
+                    for (int cy = 0; cy * 2 < y_lim; ++cy) {
+                        const int py0 = cy * 2;
+                        const int by = (cy >> 2) * 2;
+                        const int ly0 = py0 & 7;
+                        const int16x8_t cb_l = vzip1q_s16(blks[4][cy], blks[4][cy]);
+                        const int16x8_t cb_r = vzip2q_s16(blks[4][cy], blks[4][cy]);
+                        const int16x8_t cr_l = vzip1q_s16(blks[5][cy], blks[5][cy]);
+                        const int16x8_t cr_r = vzip2q_s16(blks[5][cy], blks[5][cy]);
+                        ycbcr16_to_rgba_row16_neon(
+                            blks[by][ly0], cb_l, cr_l, blks[by + 1][ly0], cb_r, cr_r, row);
+                        row += row_bytes;
+                        if (py0 + 1 < y_lim) [[likely]] {
+                            ycbcr16_to_rgba_row16_neon(
+                                blks[by][ly0 + 1], cb_l, cr_l, blks[by + 1][ly0 + 1], cb_r, cr_r, row);
+                            row += row_bytes;
+                        }
+                    }
+                } else {
+                    const std::size_t tail_bytes = static_cast<std::size_t>(width - mx * 16) * 4;
+                    alignas(16) std::uint8_t tmp[64];
+                    for (int cy = 0; cy * 2 < y_lim; ++cy) {
+                        const int py0 = cy * 2;
+                        const int by = (cy >> 2) * 2;
+                        const int ly0 = py0 & 7;
+                        const int16x8_t cb_l = vzip1q_s16(blks[4][cy], blks[4][cy]);
+                        const int16x8_t cb_r = vzip2q_s16(blks[4][cy], blks[4][cy]);
+                        const int16x8_t cr_l = vzip1q_s16(blks[5][cy], blks[5][cy]);
+                        const int16x8_t cr_r = vzip2q_s16(blks[5][cy], blks[5][cy]);
+                        ycbcr16_to_rgba_row16_neon(
+                            blks[by][ly0], cb_l, cr_l, blks[by + 1][ly0], cb_r, cr_r, tmp);
+                        std::memcpy(row, tmp, tail_bytes);
+                        row += row_bytes;
+                        if (py0 + 1 < y_lim) {
+                            ycbcr16_to_rgba_row16_neon(
+                                blks[by][ly0 + 1], cb_l, cr_l, blks[by + 1][ly0 + 1], cb_r, cr_r, tmp);
+                            std::memcpy(row, tmp, tail_bytes);
+                            row += row_bytes;
+                        }
+                    }
                 }
                 ++mx;
             } else {
-                const std::size_t tail_bytes = static_cast<std::size_t>(width - mx * 8) * 4;
-                alignas(16) std::uint8_t tmp[32];
-                for (int py = 0; py < y_lim; ++py, row += row_bytes) {
-                    ycbcr16_to_rgba_row_neon(blks[0][py], blks[1][py], blks[2][py], tmp);
-                    std::memcpy(row, tmp, tail_bytes);
+                std::uint8_t* row = strip_base + static_cast<std::size_t>(mx * 8) * 4;
+                if (pair_mcu) [[likely]] {
+                    for (int py = 0; py < y_lim; ++py, row += row_bytes) {
+                        ycbcr16_to_rgba_row16_neon(
+                            blks[0][py], blks[1][py], blks[2][py],
+                            blks[3][py], blks[4][py], blks[5][py], row);
+                    }
+                    mx += 2;
+                } else if (mx < full_mcus_x) {
+                    for (int py = 0; py < y_lim; ++py, row += row_bytes) {
+                        ycbcr16_to_rgba_row_neon(blks[0][py], blks[1][py], blks[2][py], row);
+                    }
+                    ++mx;
+                } else {
+                    const std::size_t tail_bytes = static_cast<std::size_t>(width - mx * 8) * 4;
+                    alignas(16) std::uint8_t tmp[32];
+                    for (int py = 0; py < y_lim; ++py, row += row_bytes) {
+                        ycbcr16_to_rgba_row_neon(blks[0][py], blks[1][py], blks[2][py], tmp);
+                        std::memcpy(row, tmp, tail_bytes);
+                    }
+                    ++mx;
                 }
-                ++mx;
             }
         }
     }
@@ -2516,7 +2642,7 @@ std::optional<RgbaBitmap> decode_jpeg(std::span<const std::uint8_t> bytes) {
                                  comps[2].h == 1 && comps[2].v == 1);
 
 #if defined(__aarch64__) || defined(__ARM_NEON)
-            if (is_444 && restart_interval == 0 &&
+            if ((is_444 || is_420) &&
                 q_all_s16[static_cast<std::size_t>(comps[0].qid)] &&
                 q_all_s16[static_cast<std::size_t>(comps[1].qid)] &&
                 q_all_s16[static_cast<std::size_t>(comps[2].qid)]) [[likely]] {
@@ -2535,13 +2661,16 @@ std::optional<RgbaBitmap> decode_jpeg(std::span<const std::uint8_t> bytes) {
                     qentries[static_cast<std::size_t>(comps[1].qid)].data(),
                     qentries[static_cast<std::size_t>(comps[2].qid)].data(),
                 };
-                const Jpeg444Status st444 = decode_jpeg_444_neon(
-                    bdata, bend, pos, width, height, bmp.pixels.data(), dc_ptrs, ac_ptrs, q_ptrs);
-                if (st444 == Jpeg444Status::Ok) [[likely]] {
+                const Jpeg444Status st_fast = is_420
+                    ? decode_jpeg_fast_neon<true>(
+                          bdata, bend, pos, width, height, restart_interval, bmp.pixels.data(), dc_ptrs, ac_ptrs, q_ptrs)
+                    : decode_jpeg_fast_neon<false>(
+                          bdata, bend, pos, width, height, restart_interval, bmp.pixels.data(), dc_ptrs, ac_ptrs, q_ptrs);
+                if (st_fast == Jpeg444Status::Ok) [[likely]] {
                     decoded_pixels = true;
                     continue;
                 }
-                if (st444 == Jpeg444Status::Error) return std::nullopt;
+                if (st_fast == Jpeg444Status::Error) return std::nullopt;
                 // Fallback: crafted extreme DQT block exceeded int16 IDCT bound; decode via general safe path.
             }
 #endif
