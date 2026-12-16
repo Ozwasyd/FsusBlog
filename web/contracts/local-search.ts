@@ -1519,6 +1519,7 @@ export type CorpusSearch = ((
   page?: number,
   size?: number,
   sort?: PublicSearchSort,
+  options?: { revalidate?: boolean },
 ) => Promise<{ frame: Uint8Array<ArrayBuffer>; generation: string | null }>) & {
   invalidate(generation: string, signal?: AbortSignal): Promise<void>;
 };
@@ -1529,15 +1530,29 @@ export function searchCorpus(query: string, signal?: AbortSignal, page = 1, size
 }
 
 /** Keep one completely admitted generation in the owning search worker's memory and optional persistent storage. */
-export function createCorpusSearch(options?: { storage?: CompactSearchStorage }): CorpusSearch {
+export function createCorpusSearch(options?: {
+  storage?: CompactSearchStorage;
+  deferCachedGenerationVerify?: boolean;
+}): CorpusSearch {
   const storage = options?.storage;
+  const deferVerify = options?.deferCachedGenerationVerify === true;
   const cache: CorpusCache = {};
   let searching = false;
-  const search = (async (query: string, signal?: AbortSignal, page = 1, size = 10, sort: PublicSearchSort = 'relevance') => {
+  const search = (async (
+    query: string,
+    signal?: AbortSignal,
+    page = 1,
+    size = 10,
+    sort: PublicSearchSort = 'relevance',
+    callOptions?: { revalidate?: boolean },
+  ) => {
     requireWire(!searching, 'concurrent corpus query');
     searching = true;
     try {
-      return await runCorpusSearch(query, signal, page, size, sort, cache, storage);
+      return await runCorpusSearch(
+        query, signal, page, size, sort, cache, storage,
+        deferVerify && !callOptions?.revalidate, callOptions?.revalidate === true,
+      );
     } catch (error) {
       cache.corpus = undefined;
       cache.ranking = undefined;
@@ -2613,9 +2628,18 @@ async function currentCachedCorpus(
   cache: CorpusCache,
   storage: CompactSearchStorage | undefined,
   signal: AbortSignal | undefined,
+  deferVerify: boolean,
+  revalidate: boolean,
 ): Promise<{ admitted?: CorpusPages; persisted?: CorpusPages; previous?: CorpusPages }> {
   let prior = cache.corpus;
   let fromStorage = false;
+  if (revalidate && prior) {
+    // Caller already observed a stale/changed generation on post-score HEAD: evict RAM cache
+    // and return prior as delta-patch base directly without a redundant HEAD round-trip.
+    cache.corpus = undefined;
+    cache.ranking = undefined;
+    return { previous: prior };
+  }
   if (!prior && storage) {
     try {
       const loaded = await storage.load(signal);
@@ -2628,6 +2652,10 @@ async function currentCachedCorpus(
     }
   }
   if (!prior) return {};
+  if (deferVerify && !fromStorage) {
+    // Caller performs authoritative same-origin post-score HEAD visibility gating; skip duplicate pre-score HEAD.
+    return { admitted: prior };
+  }
   try {
     await verifySearchGeneration(prior.generation, signal);
     return fromStorage ? { persisted: prior } : { admitted: prior };
@@ -2650,6 +2678,8 @@ async function runCorpusSearch(
   sort: PublicSearchSort = 'relevance',
   cache?: CorpusCache,
   storage?: CompactSearchStorage,
+  deferVerify = false,
+  revalidate = false,
 ): Promise<{ frame: Uint8Array<ArrayBuffer>; generation: string | null }> {
   requireWire(Number.isInteger(page) && page > 0 && page <= 10000 &&
     Number.isInteger(size) && size > 0 && size <= 100, 'query page');
@@ -2657,7 +2687,7 @@ async function runCorpusSearch(
   signal?.throwIfAborted();
   if (plan.isEmpty || plan.isOverlongExactIdentifier) return { frame: encodeLocalSearchResult([], 0), generation: null };
 
-  const cached = cache ? await currentCachedCorpus(cache, storage, signal) : {};
+  const cached = cache ? await currentCachedCorpus(cache, storage, signal, deferVerify, revalidate) : {};
   if (cached.admitted) {
     const gen = cached.admitted.generation;
     const hitRanking = cache?.ranking;
