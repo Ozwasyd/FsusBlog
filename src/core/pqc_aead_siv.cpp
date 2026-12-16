@@ -97,6 +97,138 @@ inline __m128i polyval_mul_pclmul(__m128i a, __m128i b) noexcept {
 }
 
 #if defined(__clang__) || defined(__GNUC__)
+inline bool polyval_vpclmul_avx512_available() noexcept {
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__VPCLMULQDQ__)
+    return true;
+#else
+    static const bool enabled = __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
+                                __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("vpclmulqdq");
+    return enabled;
+#endif
+}
+
+__attribute__((target("avx512f,avx512bw,avx512vl,vpclmulqdq")))
+inline __m512i polyval_cross512(__m512i v) noexcept {
+    return _mm512_xor_si512(v, _mm512_shuffle_epi32(v, _MM_PERM_BADC));
+}
+
+__attribute__((target("avx512f,avx512bw,avx512vl,vpclmulqdq")))
+inline __m128i polyval_collapse512(__m512i v) noexcept {
+    const __m256i h = _mm256_xor_si256(_mm512_castsi512_si256(v), _mm512_extracti64x4_epi64(v, 1));
+    return _mm_xor_si128(_mm256_castsi256_si128(h), _mm256_extracti128_si256(h, 1));
+}
+
+__attribute__((target("avx512f,avx512bw,avx512vl,vpclmulqdq")))
+inline __m128i polyval_collapse_reduce_avx512(__m512i lo512, __m512i mid512, __m512i hi512) noexcept {
+    const __m128i q = _mm_set_epi64x(static_cast<long long>(0xC200000000000000ULL), 0);
+    const __m128i lo  = polyval_collapse512(lo512);
+    const __m128i hi  = polyval_collapse512(hi512);
+    const __m128i mid = _mm_xor_si128(polyval_collapse512(mid512), _mm_xor_si128(lo, hi));
+    __m128i l128 = _mm_xor_si128(lo, _mm_slli_si128(mid, 8));
+    const __m128i h128 = _mm_xor_si128(hi, _mm_srli_si128(mid, 8));
+    const __m128i t1 = _mm_clmulepi64_si128(l128, q, 0x10);
+    l128 = _mm_xor_si128(_mm_shuffle_epi32(l128, 0x4E), t1);
+    const __m128i t2 = _mm_clmulepi64_si128(l128, q, 0x10);
+    return _mm_xor_si128(h128, _mm_xor_si128(_mm_shuffle_epi32(l128, 0x4E), t2));
+}
+
+__attribute__((target("avx512f,avx512bw,avx512vl,vpclmulqdq")))
+inline __m512i polyval_mul512_avx512(__m512i a, __m512i b) noexcept {
+    const __m512i q = _mm512_set_epi64(
+        static_cast<long long>(0xC200000000000000ULL), 0,
+        static_cast<long long>(0xC200000000000000ULL), 0,
+        static_cast<long long>(0xC200000000000000ULL), 0,
+        static_cast<long long>(0xC200000000000000ULL), 0);
+    const __m512i lo = _mm512_clmulepi64_epi128(a, b, 0x00);
+    const __m512i hi = _mm512_clmulepi64_epi128(a, b, 0x11);
+    const __m512i mid_raw = _mm512_clmulepi64_epi128(polyval_cross512(a), polyval_cross512(b), 0x00);
+    const __m512i mid = _mm512_xor_si512(mid_raw, _mm512_xor_si512(lo, hi));
+    __m512i l128 = _mm512_xor_si512(lo, _mm512_bslli_epi128(mid, 8));
+    const __m512i h128 = _mm512_xor_si512(hi, _mm512_bsrli_epi128(mid, 8));
+    const __m512i t1 = _mm512_clmulepi64_epi128(l128, q, 0x10);
+    l128 = _mm512_xor_si512(_mm512_shuffle_epi32(l128, _MM_PERM_BADC), t1);
+    const __m512i t2 = _mm512_clmulepi64_epi128(l128, q, 0x10);
+    return _mm512_xor_si512(h128, _mm512_xor_si512(_mm512_shuffle_epi32(l128, _MM_PERM_BADC), t2));
+}
+
+[[gnu::noinline]] __attribute__((target("avx512f,avx512bw,avx512vl,vpclmulqdq")))
+std::size_t polyval_update_vpclmul_avx512(
+    std::uint8_t s_inout[16],
+    const std::uint8_t powers_1_to_8[128],
+    const std::uint8_t* data,
+    std::size_t len) noexcept {
+    #define PV512_LOAD_H(EXP) _mm_loadu_si128(reinterpret_cast<const __m128i*>(powers_1_to_8 + ((EXP) - 1) * 16))
+    const __m512i h4321 = _mm512_inserti64x4(
+        _mm512_castsi256_si512(_mm256_set_m128i(PV512_LOAD_H(3), PV512_LOAD_H(4))),
+        _mm256_set_m128i(PV512_LOAD_H(1), PV512_LOAD_H(2)), 1);
+    const __m512i h8765 = _mm512_inserti64x4(
+        _mm512_castsi256_si512(_mm256_set_m128i(PV512_LOAD_H(7), PV512_LOAD_H(8))),
+        _mm256_set_m128i(PV512_LOAD_H(5), PV512_LOAD_H(6)), 1);
+    const __m512i h4321x = polyval_cross512(h4321);
+    const __m512i h8765x = polyval_cross512(h8765);
+
+    __m128i cur = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s_inout));
+    std::size_t off = 0;
+
+    if (len >= 256) {
+        const __m512i h8_bc = _mm512_broadcast_i32x4(PV512_LOAD_H(8));
+        alignas(64) __m512i hi_h[2];
+        alignas(64) __m512i hi_hx[2];
+        hi_h[0] = polyval_mul512_avx512(h8_bc, h8765); // (H^16, H^15, H^14, H^13)
+        hi_h[1] = polyval_mul512_avx512(h8_bc, h4321); // (H^12, H^11, H^10, H^9)
+        hi_hx[0] = polyval_cross512(hi_h[0]);
+        hi_hx[1] = polyval_cross512(hi_h[1]);
+
+        while (off + 256 <= len) {
+            const std::uint8_t* ptr = data + off;
+            const __m512i b3 = _mm512_loadu_si512(ptr + 192);
+            const __m512i b2 = _mm512_loadu_si512(ptr + 128);
+            const __m512i b1 = _mm512_loadu_si512(ptr +  64);
+            const __m512i b0 = _mm512_xor_si512(_mm512_loadu_si512(ptr), _mm512_zextsi128_si512(cur));
+            const __m512i lo = _mm512_xor_si512(
+                _mm512_xor_si512(_mm512_clmulepi64_epi128(b3, h4321, 0x00), _mm512_clmulepi64_epi128(b2, h8765, 0x00)),
+                _mm512_xor_si512(_mm512_clmulepi64_epi128(b1, hi_h[1], 0x00), _mm512_clmulepi64_epi128(b0, hi_h[0], 0x00)));
+            const __m512i hi = _mm512_xor_si512(
+                _mm512_xor_si512(_mm512_clmulepi64_epi128(b3, h4321, 0x11), _mm512_clmulepi64_epi128(b2, h8765, 0x11)),
+                _mm512_xor_si512(_mm512_clmulepi64_epi128(b1, hi_h[1], 0x11), _mm512_clmulepi64_epi128(b0, hi_h[0], 0x11)));
+            const __m512i mid = _mm512_xor_si512(
+                _mm512_xor_si512(_mm512_clmulepi64_epi128(polyval_cross512(b3), h4321x, 0x00),
+                                 _mm512_clmulepi64_epi128(polyval_cross512(b2), h8765x, 0x00)),
+                _mm512_xor_si512(_mm512_clmulepi64_epi128(polyval_cross512(b1), hi_hx[1], 0x00),
+                                 _mm512_clmulepi64_epi128(polyval_cross512(b0), hi_hx[0], 0x00)));
+            cur = polyval_collapse_reduce_avx512(lo, mid, hi);
+            off += 256;
+        }
+        sec::secure_zero(hi_h, sizeof(hi_h));
+        sec::secure_zero(hi_hx, sizeof(hi_hx));
+    }
+
+    if (off + 128 <= len) {
+        const std::uint8_t* ptr = data + off;
+        const __m512i b1 = _mm512_loadu_si512(ptr + 64);
+        const __m512i b0 = _mm512_xor_si512(_mm512_loadu_si512(ptr), _mm512_zextsi128_si512(cur));
+        const __m512i lo  = _mm512_xor_si512(_mm512_clmulepi64_epi128(b1, h4321, 0x00), _mm512_clmulepi64_epi128(b0, h8765, 0x00));
+        const __m512i hi  = _mm512_xor_si512(_mm512_clmulepi64_epi128(b1, h4321, 0x11), _mm512_clmulepi64_epi128(b0, h8765, 0x11));
+        const __m512i mid = _mm512_xor_si512(_mm512_clmulepi64_epi128(polyval_cross512(b1), h4321x, 0x00),
+                                             _mm512_clmulepi64_epi128(polyval_cross512(b0), h8765x, 0x00));
+        cur = polyval_collapse_reduce_avx512(lo, mid, hi);
+        off += 128;
+    }
+
+    if (off + 64 <= len) {
+        const __m512i b0 = _mm512_xor_si512(_mm512_loadu_si512(data + off), _mm512_zextsi128_si512(cur));
+        const __m512i lo  = _mm512_clmulepi64_epi128(b0, h4321, 0x00);
+        const __m512i hi  = _mm512_clmulepi64_epi128(b0, h4321, 0x11);
+        const __m512i mid = _mm512_clmulepi64_epi128(polyval_cross512(b0), h4321x, 0x00);
+        cur = polyval_collapse_reduce_avx512(lo, mid, hi);
+        off += 64;
+    }
+
+    #undef PV512_LOAD_H
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(s_inout), cur);
+    return off;
+}
+
 inline bool polyval_vpclmul_avx2_available() noexcept {
 #if defined(__AVX2__) && defined(__VPCLMULQDQ__)
     return true;
@@ -475,7 +607,9 @@ struct PolyvalState {
         if (data.size() >= 128) {
             ensure_powers8();
 #if defined(__clang__) || defined(__GNUC__)
-            if (polyval_vpclmul_avx2_available()) {
+            if (polyval_vpclmul_avx512_available()) {
+                off = polyval_update_vpclmul_avx512(s.data(), powers.data(), data.data(), data.size());
+            } else if (polyval_vpclmul_avx2_available()) {
                 off = polyval_update_vpclmul_avx2(s.data(), powers.data(), data.data(), data.size());
             } else
 #endif

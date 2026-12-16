@@ -579,6 +579,103 @@ L_avx2_kem_dot3:
     vzeroupper
     ret
 
+// -----------------------------------------------------------------------------
+// void fsus_mlkem_polyvec_dot3_x3_avx2(
+//     int16_t r[3][256], const int16_t a[3][3][256], const int16_t b[3][256],
+//     const int16_t* bm_zetas)
+//   rdi = r, rsi = a, rdx = b, rcx = bm_zetas.
+//   Fused 3x3 matrix-vector product: loads b[0..2], swap(b[0..2]), and bm_zetas
+//   ONCE per 16-coeff chunk across all 3 output rows (zero spills across 16 YMMs!).
+// -----------------------------------------------------------------------------
+    .p2align 4
+    .globl SYM(fsus_mlkem_polyvec_dot3_x3_avx2)
+SYM(fsus_mlkem_polyvec_dot3_x3_avx2):
+    vpbroadcastw L_kem_q(%rip), %ymm15
+    vpbroadcastw L_kem_qinv(%rip), %ymm14
+    vpbroadcastd L_kem_even_mask(%rip), %ymm13
+    vpbroadcastd L_kem_odd_mask(%rip), %ymm12
+    xorq    %rax, %rax
+    xorq    %r8,  %r8
+
+    .macro AVX2_KEM_DOT3_ROW a_off, r_off
+        // k = 0
+        vmovdqu (\a_off + 0)(%rsi, %rax), %ymm3
+        vpand   %ymm13, %ymm3, %ymm11
+        vpmaddwd %ymm4, %ymm11, %ymm0       // a0 * b0
+        vpand   %ymm12, %ymm3, %ymm11
+        vpmaddwd %ymm4, %ymm11, %ymm1       // a1 * b1
+        vpmaddwd %ymm5, %ymm3,  %ymm2       // a0*b1 + a1*b0
+
+        // k = 1
+        vmovdqu (\a_off + 512)(%rsi, %rax), %ymm3
+        vpand   %ymm13, %ymm3, %ymm11
+        vpmaddwd %ymm6, %ymm11, %ymm11
+        vpaddd  %ymm11, %ymm0, %ymm0
+        vpand   %ymm12, %ymm3, %ymm11
+        vpmaddwd %ymm6, %ymm11, %ymm11
+        vpaddd  %ymm11, %ymm1, %ymm1
+        vpmaddwd %ymm7, %ymm3,  %ymm11
+        vpaddd  %ymm11, %ymm2, %ymm2
+
+        // k = 2
+        vmovdqu (\a_off + 1024)(%rsi, %rax), %ymm3
+        vpand   %ymm13, %ymm3, %ymm11
+        vpmaddwd %ymm8, %ymm11, %ymm11
+        vpaddd  %ymm11, %ymm0, %ymm0
+        vpand   %ymm12, %ymm3, %ymm11
+        vpmaddwd %ymm8, %ymm11, %ymm11
+        vpaddd  %ymm11, %ymm1, %ymm1
+        vpmaddwd %ymm9, %ymm3,  %ymm11
+        vpaddd  %ymm11, %ymm2, %ymm2
+
+        // 1. Reduce sum(a1*b1) -> t1, add t1 * bm_zetas (ymm10) into sum(a0*b0)
+        vpmullw  %ymm14, %ymm1, %ymm3
+        vpand    %ymm13, %ymm3, %ymm3
+        vpmaddwd %ymm15, %ymm3, %ymm3
+        vpsubd   %ymm3,  %ymm1, %ymm1
+        vpsrld   $16,    %ymm1, %ymm1
+        vpmaddwd %ymm10, %ymm1, %ymm1
+        vpaddd   %ymm1,  %ymm0, %ymm0
+
+        // 2. Reduce c0 (even slots) and c1 (already in odd slots)
+        vpmullw  %ymm14, %ymm0, %ymm3
+        vpand    %ymm13, %ymm3, %ymm3
+        vpmaddwd %ymm15, %ymm3, %ymm3
+        vpsubd   %ymm3,  %ymm0, %ymm0
+        vpsrld   $16,    %ymm0, %ymm0
+
+        vpmullw  %ymm14, %ymm2, %ymm11
+        vpand    %ymm13, %ymm11, %ymm11
+        vpmaddwd %ymm15, %ymm11, %ymm11
+        vpsubd   %ymm11, %ymm2, %ymm2
+
+        vpblendw $0xAA,  %ymm2, %ymm0, %ymm0
+        vmovdqu  %ymm0,  \r_off(%rdi, %rax)
+    .endm
+
+    .p2align 4
+L_avx2_kem_dot3_x3:
+    vmovdqa      L_kem_pair_swap(%rip), %ymm11
+    vmovdqu      0(%rdx, %rax), %ymm4
+    vpshufb      %ymm11, %ymm4, %ymm5
+    vmovdqu    512(%rdx, %rax), %ymm6
+    vpshufb      %ymm11, %ymm6, %ymm7
+    vmovdqu   1024(%rdx, %rax), %ymm8
+    vpshufb      %ymm11, %ymm8, %ymm9
+    vpmovzxwd    (%rcx, %r8),   %ymm10
+
+    AVX2_KEM_DOT3_ROW 0,    0
+    AVX2_KEM_DOT3_ROW 1536, 512
+    AVX2_KEM_DOT3_ROW 3072, 1024
+
+    addq    $32, %rax
+    addq    $16, %r8
+    cmpq    $512, %rax
+    jne     L_avx2_kem_dot3_x3
+
+    vzeroupper
+    ret
+
 #if defined(__APPLE__)
     .section __TEXT,__const
 #else

@@ -798,7 +798,7 @@ inline constexpr std::uint8_t kAnnexKValAcChr[162] = {
     return true;
 }
 
-[[gnu::always_inline]] inline void zero_coef16_32(std::int16_t coef[64]) noexcept {
+[[maybe_unused]] [[gnu::always_inline]] inline void zero_coef16_32(std::int16_t coef[64]) noexcept {
 #if defined(__aarch64__) || defined(__ARM_NEON)
     const int16x8_t z = vdupq_n_s16(0);
     vst1q_s16(coef + 0,  z); vst1q_s16(coef + 8,  z);
@@ -814,7 +814,7 @@ inline constexpr std::uint8_t kAnnexKValAcChr[162] = {
 #endif
 }
 
-[[gnu::always_inline]] inline void zero_coef16_64(std::int16_t coef[64]) noexcept {
+[[maybe_unused]] [[gnu::always_inline]] inline void zero_coef16_64(std::int16_t coef[64]) noexcept {
 #if defined(__aarch64__) || defined(__ARM_NEON)
     const int16x8_t z = vdupq_n_s16(0);
     vst1q_s16(coef + 0,  z); vst1q_s16(coef + 8,  z);
@@ -1634,7 +1634,8 @@ inline void idct_1d_8col_sse_top4(
     y3 = _mm_add_epi16(s3_, v4); y4 = _mm_sub_epi16(s3_, v4);
 }
 
-[[gnu::noinline]] void idct_8x8_simd_s16_t(const std::int16_t coef_t[64], std::uint8_t row_mask, std::uint8_t out[64]) noexcept {
+[[gnu::always_inline]] inline void idct_8x8_simd_s16_rows_t_sse(
+    const std::int16_t coef_t[64], std::uint8_t row_mask, __m128i out_rows[8]) noexcept {
     __m128i r0 = _mm_slli_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(coef_t + 0)),  1);
     __m128i r1 = _mm_slli_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(coef_t + 8)),  1);
     __m128i r2 = _mm_slli_epi16(_mm_loadu_si128(reinterpret_cast<const __m128i*>(coef_t + 16)), 1);
@@ -1662,18 +1663,91 @@ inline void idct_1d_8col_sse_top4(
     } else {
         idct_1d_8col_sse(r0, r1, r2, r3, r4, r5, r6, r7);
     }
-
     const __m128i bias4 = _mm_set1_epi16(4);
-    const __m128i b128  = _mm_set1_epi16(128);
-    auto pack_pair = [&](__m128i a, __m128i b, std::uint8_t* dst) noexcept {
-        a = _mm_add_epi16(_mm_srai_epi16(_mm_add_epi16(a, bias4), 3), b128);
-        b = _mm_add_epi16(_mm_srai_epi16(_mm_add_epi16(b, bias4), 3), b128);
-        _mm_storeu_si128(reinterpret_cast<__m128i*>(dst), _mm_packus_epi16(a, b));
-    };
-    pack_pair(r0, r1, out + 0);
-    pack_pair(r2, r3, out + 16);
-    pack_pair(r4, r5, out + 32);
-    pack_pair(r6, r7, out + 48);
+    out_rows[0] = _mm_srai_epi16(_mm_add_epi16(r0, bias4), 3);
+    out_rows[1] = _mm_srai_epi16(_mm_add_epi16(r1, bias4), 3);
+    out_rows[2] = _mm_srai_epi16(_mm_add_epi16(r2, bias4), 3);
+    out_rows[3] = _mm_srai_epi16(_mm_add_epi16(r3, bias4), 3);
+    out_rows[4] = _mm_srai_epi16(_mm_add_epi16(r4, bias4), 3);
+    out_rows[5] = _mm_srai_epi16(_mm_add_epi16(r5, bias4), 3);
+    out_rows[6] = _mm_srai_epi16(_mm_add_epi16(r6, bias4), 3);
+    out_rows[7] = _mm_srai_epi16(_mm_add_epi16(r7, bias4), 3);
+}
+
+[[gnu::noinline]] void idct_8x8_simd_s16_t(const std::int16_t coef_t[64], std::uint8_t row_mask, std::uint8_t out[64]) noexcept {
+    __m128i rows[8];
+    idct_8x8_simd_s16_rows_t_sse(coef_t, row_mask, rows);
+    const __m128i b128 = _mm_set1_epi16(128);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(out +  0), _mm_packus_epi16(_mm_add_epi16(rows[0], b128), _mm_add_epi16(rows[1], b128)));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(out + 16), _mm_packus_epi16(_mm_add_epi16(rows[2], b128), _mm_add_epi16(rows[3], b128)));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(out + 32), _mm_packus_epi16(_mm_add_epi16(rows[4], b128), _mm_add_epi16(rows[5], b128)));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(out + 48), _mm_packus_epi16(_mm_add_epi16(rows[6], b128), _mm_add_epi16(rows[7], b128)));
+}
+
+// Fused 8-pixel YCbCr(int16 centered at 0) -> RGBA8 row (zero comp_blocks u8 store/reload roundtrip!)
+[[gnu::always_inline]] inline void ycbcr16_to_rgba_row_sse(
+    __m128i y_raw, __m128i cb_raw, __m128i cr_raw, std::uint8_t* rgba_out) noexcept {
+    const __m128i c128  = _mm_set1_epi16(128);
+    const __m128i c127  = _mm_set1_epi16(127);
+    const __m128i cm128 = _mm_set1_epi16(-128);
+    const __m128i y16   = _mm_add_epi16(_mm_max_epi16(_mm_min_epi16(y_raw,  c127), cm128), c128);
+    const __m128i cb16  = _mm_max_epi16(_mm_min_epi16(cb_raw, c127), cm128);
+    const __m128i cr16  = _mm_max_epi16(_mm_min_epi16(cr_raw, c127), cm128);
+    const __m128i r64   = _mm_set1_epi16(64);
+    const __m128i r16   = _mm_add_epi16(y16, _mm_srai_epi16(_mm_add_epi16(_mm_mullo_epi16(cr16, _mm_set1_epi16(179)), r64), 7));
+    const __m128i g_d   = _mm_add_epi16(_mm_mullo_epi16(cb16, _mm_set1_epi16(44)), _mm_mullo_epi16(cr16, _mm_set1_epi16(91)));
+    const __m128i g16   = _mm_sub_epi16(y16, _mm_srai_epi16(_mm_add_epi16(g_d, r64), 7));
+    const __m128i b16   = _mm_add_epi16(y16, _mm_srai_epi16(_mm_add_epi16(_mm_mullo_epi16(cb16, _mm_set1_epi16(227)), r64), 7));
+    const __m128i r8 = _mm_packus_epi16(r16, r16);
+    const __m128i g8 = _mm_packus_epi16(g16, g16);
+    const __m128i b8 = _mm_packus_epi16(b16, b16);
+    const __m128i a8 = _mm_set1_epi8(-1);
+    const __m128i rg = _mm_unpacklo_epi8(r8, g8);
+    const __m128i ba = _mm_unpacklo_epi8(b8, a8);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(rgba_out),      _mm_unpacklo_epi16(rg, ba));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(rgba_out + 16), _mm_unpackhi_epi16(rg, ba));
+}
+
+// Fused 16-pixel (2-MCU or 4:2:0) YCbCr(int16 centered at 0) -> RGBA8 (single packus per channel!)
+[[gnu::always_inline]] inline void ycbcr16_to_rgba_row16_sse(
+    __m128i y0, __m128i cb0, __m128i cr0,
+    __m128i y1, __m128i cb1, __m128i cr1,
+    std::uint8_t* rgba_out) noexcept {
+    const __m128i c128  = _mm_set1_epi16(128);
+    const __m128i c127  = _mm_set1_epi16(127);
+    const __m128i cm128 = _mm_set1_epi16(-128);
+    const __m128i r64   = _mm_set1_epi16(64);
+    const __m128i w179  = _mm_set1_epi16(179);
+    const __m128i w44   = _mm_set1_epi16(44);
+    const __m128i w91   = _mm_set1_epi16(91);
+    const __m128i w227  = _mm_set1_epi16(227);
+
+    const __m128i ya  = _mm_add_epi16(_mm_max_epi16(_mm_min_epi16(y0,  c127), cm128), c128);
+    const __m128i cba = _mm_max_epi16(_mm_min_epi16(cb0, c127), cm128);
+    const __m128i cra = _mm_max_epi16(_mm_min_epi16(cr0, c127), cm128);
+    const __m128i ra  = _mm_add_epi16(ya, _mm_srai_epi16(_mm_add_epi16(_mm_mullo_epi16(cra, w179), r64), 7));
+    const __m128i ga  = _mm_sub_epi16(ya, _mm_srai_epi16(_mm_add_epi16(_mm_add_epi16(_mm_mullo_epi16(cba, w44), _mm_mullo_epi16(cra, w91)), r64), 7));
+    const __m128i ba  = _mm_add_epi16(ya, _mm_srai_epi16(_mm_add_epi16(_mm_mullo_epi16(cba, w227), r64), 7));
+
+    const __m128i yb  = _mm_add_epi16(_mm_max_epi16(_mm_min_epi16(y1,  c127), cm128), c128);
+    const __m128i cbb = _mm_max_epi16(_mm_min_epi16(cb1, c127), cm128);
+    const __m128i crb = _mm_max_epi16(_mm_min_epi16(cr1, c127), cm128);
+    const __m128i rb  = _mm_add_epi16(yb, _mm_srai_epi16(_mm_add_epi16(_mm_mullo_epi16(crb, w179), r64), 7));
+    const __m128i gb  = _mm_sub_epi16(yb, _mm_srai_epi16(_mm_add_epi16(_mm_add_epi16(_mm_mullo_epi16(cbb, w44), _mm_mullo_epi16(crb, w91)), r64), 7));
+    const __m128i bb  = _mm_add_epi16(yb, _mm_srai_epi16(_mm_add_epi16(_mm_mullo_epi16(cbb, w227), r64), 7));
+
+    const __m128i r8 = _mm_packus_epi16(ra, rb);
+    const __m128i g8 = _mm_packus_epi16(ga, gb);
+    const __m128i b8 = _mm_packus_epi16(ba, bb);
+    const __m128i a8 = _mm_set1_epi8(-1);
+    const __m128i rg_lo = _mm_unpacklo_epi8(r8, g8);
+    const __m128i ba_lo = _mm_unpacklo_epi8(b8, a8);
+    const __m128i rg_hi = _mm_unpackhi_epi8(r8, g8);
+    const __m128i ba_hi = _mm_unpackhi_epi8(b8, a8);
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(rgba_out +  0), _mm_unpacklo_epi16(rg_lo, ba_lo));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(rgba_out + 16), _mm_unpackhi_epi16(rg_lo, ba_lo));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(rgba_out + 32), _mm_unpacklo_epi16(rg_hi, ba_hi));
+    _mm_storeu_si128(reinterpret_cast<__m128i*>(rgba_out + 48), _mm_unpackhi_epi16(rg_hi, ba_hi));
 }
 
 [[nodiscard]] inline std::uint64_t fdct_quant_8x8_sse(
@@ -1690,8 +1764,8 @@ inline void idct_1d_8col_sse_top4(
     // Keep transposed: quantize via qt.{q4_t,recip_t} and gather via ZigZag_T (eliminates 2nd transpose!)
 
     const __m128i one = _mm_set1_epi16(1);
-    alignas(16) std::int16_t qbuf[64];
-    auto quant_row = [&](__m128i v, std::size_t off) noexcept {
+    const __m128i zero = _mm_setzero_si128();
+    auto quant_row = [&](__m128i v, std::size_t off) noexcept -> __m128i {
         v = _mm_srai_epi16(_mm_add_epi16(v, one), 1);
         const __m128i sign = _mm_srai_epi16(v, 15);
         const __m128i absv = _mm_abs_epi16(v);
@@ -1699,19 +1773,78 @@ inline void idct_1d_8col_sse_top4(
         const __m128i rec = _mm_load_si128(reinterpret_cast<const __m128i*>(qt.recip_t.data() + off));
         const __m128i u = _mm_srli_epi16(_mm_add_epi16(absv, q4v), 3);
         const __m128i mag = _mm_mulhi_epu16(u, rec);
-        const __m128i res = _mm_sub_epi16(_mm_xor_si128(mag, sign), sign);
-        _mm_store_si128(reinterpret_cast<__m128i*>(qbuf + off), res);
+        return _mm_sub_epi16(_mm_xor_si128(mag, sign), sign);
     };
-    quant_row(r0, 0);  quant_row(r1, 8);  quant_row(r2, 16); quant_row(r3, 24);
-    quant_row(r4, 32); quant_row(r5, 40); quant_row(r6, 48); quant_row(r7, 56);
-    for (std::size_t i = 0; i < 64; ++i) out_zz[i] = qbuf[ZigZag_T[i]];
-    const __m128i zero = _mm_setzero_si128();
+    const __m128i qr0 = quant_row(r0,  0), qr1 = quant_row(r1,  8);
+    const __m128i qr2 = quant_row(r2, 16), qr3 = quant_row(r3, 24);
+    const __m128i qr4 = quant_row(r4, 32), qr5 = quant_row(r5, 40);
+    const __m128i qr6 = quant_row(r6, 48), qr7 = quant_row(r7, 56);
+
     auto nz16 = [&](std::size_t off) noexcept -> std::uint64_t {
         const __m128i a = _mm_cmpeq_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(out_zz + off)), zero);
         const __m128i b = _mm_cmpeq_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(out_zz + off + 8)), zero);
         const std::uint32_t zmask = static_cast<std::uint32_t>(_mm_movemask_epi8(_mm_packs_epi16(a, b)));
         return static_cast<std::uint64_t>((~zmask) & 0xFFFFu);
     };
+
+    alignas(16) std::int16_t qbuf[64];
+    const __m128i hi_or = _mm_or_si128(_mm_or_si128(qr4, qr5), _mm_or_si128(qr6, qr7));
+    if (_mm_movemask_epi8(_mm_cmpeq_epi16(hi_or, zero)) == 0xFFFF) [[likely]] {
+        const __m128i r123_or = _mm_or_si128(_mm_or_si128(qr1, qr2), qr3);
+        const __m128i lo_or = _mm_or_si128(qr0, r123_or);
+        if ((_mm_movemask_epi8(_mm_cmpeq_epi16(lo_or, zero)) & 0xFF00) == 0xFF00) [[likely]] {
+            // Top-left 4x4 quadrant only (every ZigZag index > 24 is identically 0!)
+            const std::uint64_t r0_lo = static_cast<std::uint64_t>(_mm_cvtsi128_si64(qr0));
+            const std::uint64_t r123_lo = static_cast<std::uint64_t>(_mm_cvtsi128_si64(r123_or));
+            if (((r0_lo >> 16) | r123_lo) == 0ULL) {
+                // DC-only block: 0 stack spills, 0 zigzag gathers, 0 mask ops!
+                out_zz[0] = static_cast<std::int16_t>(r0_lo);
+                return out_zz[0] != 0 ? 1ULL : 0ULL;
+            }
+            _mm_store_si128(reinterpret_cast<__m128i*>(qbuf +  0), qr0);
+            _mm_store_si128(reinterpret_cast<__m128i*>(qbuf +  8), qr1);
+            _mm_store_si128(reinterpret_cast<__m128i*>(qbuf + 16), qr2);
+            _mm_store_si128(reinterpret_cast<__m128i*>(qbuf + 24), qr3);
+            // Gather only the 16 (row<4, col<4) entries (ZigZag indices 0..9, 11..13, 17..18, 24);
+            // the remaining slots in 0..23 are known 0 (avoid reading uninitialized qbuf[32..63]!).
+            out_zz[0]  = qbuf[0];  out_zz[1]  = qbuf[8];  out_zz[2]  = qbuf[1];  out_zz[3]  = qbuf[2];
+            out_zz[4]  = qbuf[9];  out_zz[5]  = qbuf[16]; out_zz[6]  = qbuf[24]; out_zz[7]  = qbuf[17];
+            out_zz[8]  = qbuf[10]; out_zz[9]  = qbuf[3];  out_zz[10] = 0;        out_zz[11] = qbuf[11];
+            out_zz[12] = qbuf[18]; out_zz[13] = qbuf[25]; out_zz[14] = 0;        out_zz[15] = 0;
+            out_zz[16] = 0;        out_zz[17] = qbuf[26]; out_zz[18] = qbuf[19]; out_zz[19] = 0;
+            out_zz[20] = 0;        out_zz[21] = 0;        out_zz[22] = 0;        out_zz[23] = 0;
+            const std::int16_t zz24 = qbuf[27];
+            out_zz[24] = zz24;
+            std::uint64_t mask = nz16(0);
+            if (out_zz[17] != 0) mask |= (1ULL << 17);
+            if (out_zz[18] != 0) mask |= (1ULL << 18);
+            if (zz24 != 0) mask |= (1ULL << 24);
+            return mask;
+        }
+        // Columns 4..7 are all zero: ZigZag indices 56..63 are identically 0!
+        _mm_store_si128(reinterpret_cast<__m128i*>(qbuf +  0), qr0);
+        _mm_store_si128(reinterpret_cast<__m128i*>(qbuf +  8), qr1);
+        _mm_store_si128(reinterpret_cast<__m128i*>(qbuf + 16), qr2);
+        _mm_store_si128(reinterpret_cast<__m128i*>(qbuf + 24), qr3);
+        _mm_store_si128(reinterpret_cast<__m128i*>(qbuf + 32), zero);
+        _mm_store_si128(reinterpret_cast<__m128i*>(qbuf + 40), zero);
+        _mm_store_si128(reinterpret_cast<__m128i*>(qbuf + 48), zero);
+        _mm_store_si128(reinterpret_cast<__m128i*>(qbuf + 56), zero);
+        for (std::size_t i = 0; i < 56; ++i) out_zz[i] = qbuf[ZigZag_T[i]];
+        const __m128i a3 = _mm_cmpeq_epi16(_mm_load_si128(reinterpret_cast<const __m128i*>(out_zz + 48)), zero);
+        const std::uint32_t m48_55 = static_cast<std::uint32_t>(~_mm_movemask_epi8(_mm_packs_epi16(a3, zero))) & 0xFFu;
+        return nz16(0) | (nz16(16) << 16) | (nz16(32) << 32) | (static_cast<std::uint64_t>(m48_55) << 48);
+    }
+
+    _mm_store_si128(reinterpret_cast<__m128i*>(qbuf +  0), qr0);
+    _mm_store_si128(reinterpret_cast<__m128i*>(qbuf +  8), qr1);
+    _mm_store_si128(reinterpret_cast<__m128i*>(qbuf + 16), qr2);
+    _mm_store_si128(reinterpret_cast<__m128i*>(qbuf + 24), qr3);
+    _mm_store_si128(reinterpret_cast<__m128i*>(qbuf + 32), qr4);
+    _mm_store_si128(reinterpret_cast<__m128i*>(qbuf + 40), qr5);
+    _mm_store_si128(reinterpret_cast<__m128i*>(qbuf + 48), qr6);
+    _mm_store_si128(reinterpret_cast<__m128i*>(qbuf + 56), qr7);
+    for (std::size_t i = 0; i < 64; ++i) out_zz[i] = qbuf[ZigZag_T[i]];
     return nz16(0) | (nz16(16) << 16) | (nz16(32) << 32) | (nz16(48) << 48);
 }
 
@@ -2009,7 +2142,7 @@ struct JpegEncHuff {
     op = p;
 }
 
-#if defined(__aarch64__) || defined(__ARM_NEON)
+#if defined(__aarch64__) || defined(__ARM_NEON) || ((defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__))
 enum class Jpeg444Status : std::uint8_t { Ok = 0, Fallback = 1, Error = 2 };
 
 [[gnu::noinline]] JpegRefillState jpeg_refill_slow_left(
@@ -2068,7 +2201,8 @@ struct JpegHuffWalkResult {
     return {st, -1};
 }
 
-[[gnu::noinline]] void idct_8x8_safe_from_s16_t_neon(
+#if defined(__aarch64__) || defined(__ARM_NEON)
+[[gnu::noinline]] void idct_8x8_safe_from_s16_t_simd(
     const std::int16_t coef_t[64], int16x8_t out_rows[8]) noexcept {
     std::array<int, 64> coef32;
     for (std::size_t j = 0; j < 64; ++j) coef32[(j & 7uz) * 8uz + (j >> 3)] = coef_t[j];
@@ -2079,9 +2213,26 @@ struct JpegHuffWalkResult {
         out_rows[r] = vsubq_s16(vreinterpretq_s16_u16(vmovl_u8(vld1_u8(tmp_u8.data() + r * 8))), bias);
     }
 }
+using JpegSimdRow = int16x8_t;
+#else
+[[gnu::noinline]] void idct_8x8_safe_from_s16_t_simd(
+    const std::int16_t coef_t[64], __m128i out_rows[8]) noexcept {
+    std::array<int, 64> coef32;
+    for (std::size_t j = 0; j < 64; ++j) coef32[(j & 7uz) * 8uz + (j >> 3)] = coef_t[j];
+    std::array<std::uint8_t, 64> tmp_u8;
+    idct_8x8_safe(coef32, tmp_u8);
+    const __m128i zero = _mm_setzero_si128();
+    const __m128i bias = _mm_set1_epi16(128);
+    for (int r = 0; r < 8; ++r) {
+        const __m128i u8v = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(tmp_u8.data() + r * 8));
+        out_rows[r] = _mm_sub_epi16(_mm_unpacklo_epi8(u8v, zero), bias);
+    }
+}
+using JpegSimdRow = __m128i;
+#endif
 
 template <bool Is420>
-[[gnu::noinline, nodiscard]] Jpeg444Status decode_jpeg_fast_neon(
+[[gnu::noinline, nodiscard]] Jpeg444Status decode_jpeg_fast_simd(
     const std::uint8_t* bdata, const std::uint8_t* bend, std::size_t& pos,
     int width, int height, int restart_interval, std::uint8_t* pixels,
     const JpegDcHuffTable* const dc_h[3],
@@ -2133,7 +2284,7 @@ template <bool Is420>
         Is420 ? 0 : 0, Is420 ? 0 : 1, Is420 ? 0 : 2,
         Is420 ? 0 : 0, Is420 ? 1 : 1, Is420 ? 2 : 2,
     };
-    int16x8_t blks[6][8];
+    JpegSimdRow blks[6][8];
     int mcu_counter = 0;
 
     for (int my = 0; my < mcus_y; ++my) {
@@ -2289,16 +2440,24 @@ template <bool Is420>
 
                 if (!has_ac) {
                     const std::int16_t fv = static_cast<std::int16_t>(std::clamp((dc_val + 4) >> 3, -128, 127));
-                    const int16x8_t v = vdupq_n_s16(fv);
+#if defined(__aarch64__) || defined(__ARM_NEON)
+                    const JpegSimdRow v = vdupq_n_s16(fv);
+#else
+                    const JpegSimdRow v = _mm_set1_epi16(fv);
+#endif
                     blks[bi][0] = v; blks[bi][1] = v; blks[bi][2] = v; blks[bi][3] = v;
                     blks[bi][4] = v; blks[bi][5] = v; blks[bi][6] = v; blks[bi][7] = v;
                 } else {
                     if (dc_val < -32768 || dc_val > 32767) [[unlikely]] return Jpeg444Status::Fallback;
                     coef16[0] = static_cast<std::int16_t>(dc_val);
                     if (abs_sum <= 5000u) [[likely]] {
+#if defined(__aarch64__) || defined(__ARM_NEON)
                         idct_8x8_simd_s16_rows_t(coef16, hi_flags, blks[bi]);
+#else
+                        idct_8x8_simd_s16_rows_t_sse(coef16, hi_flags, blks[bi]);
+#endif
                     } else {
-                        idct_8x8_safe_from_s16_t_neon(coef16, blks[bi]);
+                        idct_8x8_safe_from_s16_t_simd(coef16, blks[bi]);
                     }
                     if ((hi_flags & 1u) == 0u) [[likely]] {
                         zero_coef16_32(coef16);
@@ -2315,10 +2474,11 @@ template <bool Is420>
                         const int py0 = cy * 2;
                         const int by = (cy >> 2) * 2;
                         const int ly0 = py0 & 7;
-                        const int16x8_t cb_l = vzip1q_s16(blks[4][cy], blks[4][cy]);
-                        const int16x8_t cb_r = vzip2q_s16(blks[4][cy], blks[4][cy]);
-                        const int16x8_t cr_l = vzip1q_s16(blks[5][cy], blks[5][cy]);
-                        const int16x8_t cr_r = vzip2q_s16(blks[5][cy], blks[5][cy]);
+#if defined(__aarch64__) || defined(__ARM_NEON)
+                        const JpegSimdRow cb_l = vzip1q_s16(blks[4][cy], blks[4][cy]);
+                        const JpegSimdRow cb_r = vzip2q_s16(blks[4][cy], blks[4][cy]);
+                        const JpegSimdRow cr_l = vzip1q_s16(blks[5][cy], blks[5][cy]);
+                        const JpegSimdRow cr_r = vzip2q_s16(blks[5][cy], blks[5][cy]);
                         ycbcr16_to_rgba_row16_neon(
                             blks[by][ly0], cb_l, cr_l, blks[by + 1][ly0], cb_r, cr_r, row);
                         row += row_bytes;
@@ -2327,6 +2487,20 @@ template <bool Is420>
                                 blks[by][ly0 + 1], cb_l, cr_l, blks[by + 1][ly0 + 1], cb_r, cr_r, row);
                             row += row_bytes;
                         }
+#else
+                        const JpegSimdRow cb_l = _mm_unpacklo_epi16(blks[4][cy], blks[4][cy]);
+                        const JpegSimdRow cb_r = _mm_unpackhi_epi16(blks[4][cy], blks[4][cy]);
+                        const JpegSimdRow cr_l = _mm_unpacklo_epi16(blks[5][cy], blks[5][cy]);
+                        const JpegSimdRow cr_r = _mm_unpackhi_epi16(blks[5][cy], blks[5][cy]);
+                        ycbcr16_to_rgba_row16_sse(
+                            blks[by][ly0], cb_l, cr_l, blks[by + 1][ly0], cb_r, cr_r, row);
+                        row += row_bytes;
+                        if (py0 + 1 < y_lim) [[likely]] {
+                            ycbcr16_to_rgba_row16_sse(
+                                blks[by][ly0 + 1], cb_l, cr_l, blks[by + 1][ly0 + 1], cb_r, cr_r, row);
+                            row += row_bytes;
+                        }
+#endif
                     }
                 } else {
                     const std::size_t tail_bytes = static_cast<std::size_t>(width - mx * 16) * 4;
@@ -2335,10 +2509,11 @@ template <bool Is420>
                         const int py0 = cy * 2;
                         const int by = (cy >> 2) * 2;
                         const int ly0 = py0 & 7;
-                        const int16x8_t cb_l = vzip1q_s16(blks[4][cy], blks[4][cy]);
-                        const int16x8_t cb_r = vzip2q_s16(blks[4][cy], blks[4][cy]);
-                        const int16x8_t cr_l = vzip1q_s16(blks[5][cy], blks[5][cy]);
-                        const int16x8_t cr_r = vzip2q_s16(blks[5][cy], blks[5][cy]);
+#if defined(__aarch64__) || defined(__ARM_NEON)
+                        const JpegSimdRow cb_l = vzip1q_s16(blks[4][cy], blks[4][cy]);
+                        const JpegSimdRow cb_r = vzip2q_s16(blks[4][cy], blks[4][cy]);
+                        const JpegSimdRow cr_l = vzip1q_s16(blks[5][cy], blks[5][cy]);
+                        const JpegSimdRow cr_r = vzip2q_s16(blks[5][cy], blks[5][cy]);
                         ycbcr16_to_rgba_row16_neon(
                             blks[by][ly0], cb_l, cr_l, blks[by + 1][ly0], cb_r, cr_r, tmp);
                         std::memcpy(row, tmp, tail_bytes);
@@ -2349,6 +2524,22 @@ template <bool Is420>
                             std::memcpy(row, tmp, tail_bytes);
                             row += row_bytes;
                         }
+#else
+                        const JpegSimdRow cb_l = _mm_unpacklo_epi16(blks[4][cy], blks[4][cy]);
+                        const JpegSimdRow cb_r = _mm_unpackhi_epi16(blks[4][cy], blks[4][cy]);
+                        const JpegSimdRow cr_l = _mm_unpacklo_epi16(blks[5][cy], blks[5][cy]);
+                        const JpegSimdRow cr_r = _mm_unpackhi_epi16(blks[5][cy], blks[5][cy]);
+                        ycbcr16_to_rgba_row16_sse(
+                            blks[by][ly0], cb_l, cr_l, blks[by + 1][ly0], cb_r, cr_r, tmp);
+                        std::memcpy(row, tmp, tail_bytes);
+                        row += row_bytes;
+                        if (py0 + 1 < y_lim) {
+                            ycbcr16_to_rgba_row16_sse(
+                                blks[by][ly0 + 1], cb_l, cr_l, blks[by + 1][ly0 + 1], cb_r, cr_r, tmp);
+                            std::memcpy(row, tmp, tail_bytes);
+                            row += row_bytes;
+                        }
+#endif
                     }
                 }
                 ++mx;
@@ -2356,21 +2547,35 @@ template <bool Is420>
                 std::uint8_t* row = strip_base + static_cast<std::size_t>(mx * 8) * 4;
                 if (pair_mcu) [[likely]] {
                     for (int py = 0; py < y_lim; ++py, row += row_bytes) {
+#if defined(__aarch64__) || defined(__ARM_NEON)
                         ycbcr16_to_rgba_row16_neon(
                             blks[0][py], blks[1][py], blks[2][py],
                             blks[3][py], blks[4][py], blks[5][py], row);
+#else
+                        ycbcr16_to_rgba_row16_sse(
+                            blks[0][py], blks[1][py], blks[2][py],
+                            blks[3][py], blks[4][py], blks[5][py], row);
+#endif
                     }
                     mx += 2;
                 } else if (mx < full_mcus_x) {
                     for (int py = 0; py < y_lim; ++py, row += row_bytes) {
+#if defined(__aarch64__) || defined(__ARM_NEON)
                         ycbcr16_to_rgba_row_neon(blks[0][py], blks[1][py], blks[2][py], row);
+#else
+                        ycbcr16_to_rgba_row_sse(blks[0][py], blks[1][py], blks[2][py], row);
+#endif
                     }
                     ++mx;
                 } else {
                     const std::size_t tail_bytes = static_cast<std::size_t>(width - mx * 8) * 4;
                     alignas(16) std::uint8_t tmp[32];
                     for (int py = 0; py < y_lim; ++py, row += row_bytes) {
+#if defined(__aarch64__) || defined(__ARM_NEON)
                         ycbcr16_to_rgba_row_neon(blks[0][py], blks[1][py], blks[2][py], tmp);
+#else
+                        ycbcr16_to_rgba_row_sse(blks[0][py], blks[1][py], blks[2][py], tmp);
+#endif
                         std::memcpy(row, tmp, tail_bytes);
                     }
                     ++mx;
@@ -2641,7 +2846,7 @@ std::optional<RgbaBitmap> decode_jpeg(std::span<const std::uint8_t> bytes) {
                                  comps[1].h == 1 && comps[1].v == 1 &&
                                  comps[2].h == 1 && comps[2].v == 1);
 
-#if defined(__aarch64__) || defined(__ARM_NEON)
+#if defined(__aarch64__) || defined(__ARM_NEON) || ((defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__))
             if ((is_444 || is_420) &&
                 q_all_s16[static_cast<std::size_t>(comps[0].qid)] &&
                 q_all_s16[static_cast<std::size_t>(comps[1].qid)] &&
@@ -2662,9 +2867,9 @@ std::optional<RgbaBitmap> decode_jpeg(std::span<const std::uint8_t> bytes) {
                     qentries[static_cast<std::size_t>(comps[2].qid)].data(),
                 };
                 const Jpeg444Status st_fast = is_420
-                    ? decode_jpeg_fast_neon<true>(
+                    ? decode_jpeg_fast_simd<true>(
                           bdata, bend, pos, width, height, restart_interval, bmp.pixels.data(), dc_ptrs, ac_ptrs, q_ptrs)
-                    : decode_jpeg_fast_neon<false>(
+                    : decode_jpeg_fast_simd<false>(
                           bdata, bend, pos, width, height, restart_interval, bmp.pixels.data(), dc_ptrs, ac_ptrs, q_ptrs);
                 if (st_fast == Jpeg444Status::Ok) [[likely]] {
                     decoded_pixels = true;

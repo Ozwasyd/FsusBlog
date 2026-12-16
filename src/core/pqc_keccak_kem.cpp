@@ -65,6 +65,7 @@ extern "C" void fsus_kem_decaps_hash_pair_arm64(
 #if defined(__x86_64__)
 extern "C" void fsus_keccak_f1600_x4_avx2(std::uint64_t state_x4[100]) noexcept;
 extern "C" void fsus_keccak_f1600_x8_avx512(std::uint64_t state_x8[200]) noexcept;
+extern "C" void fsus_keccak_f1600_x1_avx512(std::uint64_t state[25]) noexcept;
 extern "C" void fsus_mlkem_ntt_avx2(std::int16_t a[256], const std::int16_t* zetas, const std::int16_t* zetas_qinv) noexcept;
 extern "C" void fsus_mlkem_invntt_avx2(std::int16_t a[256], const std::int16_t* inv_zetas, const std::int16_t* inv_zetas_qinv) noexcept;
 extern "C" void fsus_mlkem_basemul_acc_avx2(
@@ -72,6 +73,9 @@ extern "C" void fsus_mlkem_basemul_acc_avx2(
     const std::int16_t* bm_zetas, const std::int16_t* bm_zetas_qinv, int acc) noexcept;
 extern "C" void fsus_mlkem_polyvec_dot3_avx2(
     std::int16_t r[256], const std::int16_t a[3][256], const std::int16_t b[3][256],
+    const std::int16_t* bm_zetas) noexcept;
+extern "C" void fsus_mlkem_polyvec_dot3_x3_avx2(
+    std::int16_t r[3][256], const std::int16_t a[3][3][256], const std::int16_t b[3][256],
     const std::int16_t* bm_zetas) noexcept;
 #endif
 #if defined(__aarch64__)
@@ -105,7 +109,7 @@ constexpr std::array<std::uint64_t, 24> kKeccakRc = {
 };
 
 // Fully unrolled 2-round register-resident Keccak-f[1600] (zero LUT loads, immediate rotations, BIC/ANDN chi).
-[[maybe_unused]] void keccak_f1600_scalar(std::uint64_t st[25]) noexcept {
+[[gnu::always_inline]] inline void keccak_f1600_impl(std::uint64_t st[25]) noexcept {
     std::uint64_t a0  = st[0],  a1  = st[1],  a2  = st[2],  a3  = st[3],  a4  = st[4];
     std::uint64_t a5  = st[5],  a6  = st[6],  a7  = st[7],  a8  = st[8],  a9  = st[9];
     std::uint64_t a10 = st[10], a11 = st[11], a12 = st[12], a13 = st[13], a14 = st[14];
@@ -193,6 +197,17 @@ constexpr std::array<std::uint64_t, 24> kKeccakRc = {
     st[20] = a20; st[21] = a21; st[22] = a22; st[23] = a23; st[24] = a24;
 }
 
+[[maybe_unused]] [[gnu::noinline]] void keccak_f1600_scalar(std::uint64_t st[25]) noexcept {
+    keccak_f1600_impl(st);
+}
+
+#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
+[[gnu::noinline]] __attribute__((target("bmi,bmi2")))
+void keccak_f1600_bmi2(std::uint64_t st[25]) noexcept {
+    keccak_f1600_impl(st);
+}
+#endif
+
 #if defined(__aarch64__) && !defined(__ARM_FEATURE_SHA3)
 [[nodiscard]] bool arm64_has_sha3() noexcept {
     static const bool supported = []() noexcept -> bool {
@@ -215,27 +230,45 @@ constexpr std::array<std::uint64_t, 24> kKeccakRc = {
 #endif
 
 #if defined(__x86_64__)
+#if !defined(__AVX2__)
+const bool kKemX86HasAvx2 = []() noexcept -> bool {
+    __builtin_cpu_init();
+    return __builtin_cpu_supports("avx2") != 0;
+}();
+#endif
 [[nodiscard]] inline bool x86_has_avx2() noexcept {
 #if defined(__AVX2__)
     return true;
 #else
-    static const bool ok = []() noexcept -> bool {
-        __builtin_cpu_init();
-        return __builtin_cpu_supports("avx2") != 0;
-    }();
-    return ok;
+    return kKemX86HasAvx2;
 #endif
 }
 
+#if !defined(__AVX512F__)
+const bool kKemX86HasAvx512f = []() noexcept -> bool {
+    __builtin_cpu_init();
+    return __builtin_cpu_supports("avx512f") != 0;
+}();
+#endif
 [[nodiscard]] inline bool x86_has_avx512f() noexcept {
 #if defined(__AVX512F__)
     return true;
 #else
-    static const bool ok = []() noexcept -> bool {
-        __builtin_cpu_init();
-        return __builtin_cpu_supports("avx512f") != 0;
-    }();
-    return ok;
+    return kKemX86HasAvx512f;
+#endif
+}
+
+#if !defined(__BMI__) || !defined(__BMI2__)
+const bool kKemX86HasBmi12 = []() noexcept -> bool {
+    __builtin_cpu_init();
+    return __builtin_cpu_supports("bmi") != 0 && __builtin_cpu_supports("bmi2") != 0;
+}();
+#endif
+[[nodiscard]] inline bool x86_has_bmi12() noexcept {
+#if defined(__BMI__) && defined(__BMI2__)
+    return true;
+#else
+    return kKemX86HasBmi12;
 #endif
 }
 #endif
@@ -251,6 +284,17 @@ void keccak_f1600(std::uint64_t state[25]) noexcept {
         fsus_keccak_f1600_arm64(state);
         return;
     }
+#elif defined(__x86_64__)
+    if (x86_has_avx512f()) {
+        fsus_keccak_f1600_x1_avx512(state);
+        return;
+    }
+#if defined(__clang__) || defined(__GNUC__)
+    if (x86_has_bmi12()) [[likely]] {
+        keccak_f1600_bmi2(state);
+        return;
+    }
+#endif
 #endif
     keccak_f1600_scalar(state);
 }
@@ -872,6 +916,16 @@ void kem_polyvec_dot3_x3(KemPoly r[3], const KemPoly a[3][3], const KemPoly b[3]
         reinterpret_cast<const std::int16_t(*)[256]>(b),
         kKemTbl.bm_zetas.data());
 #else
+#if defined(__x86_64__)
+    if (x86_has_avx2()) [[likely]] {
+        fsus_mlkem_polyvec_dot3_x3_avx2(
+            reinterpret_cast<std::int16_t(*)[256]>(r),
+            reinterpret_cast<const std::int16_t(*)[3][256]>(a),
+            reinterpret_cast<const std::int16_t(*)[256]>(b),
+            kKemTbl.bm_zetas.data());
+        return;
+    }
+#endif
     for (std::size_t row = 0; row < 3; ++row) {
         kem_polyvec_dot3(r[row], a[row], b);
     }
@@ -1516,6 +1570,36 @@ void kem_sample_cbd2_x3(
     sec::secure_zero(&dummy, sizeof(dummy));
 }
 
+#if defined(__x86_64__)
+void kem_sample_cbd2_n_avx512(
+    std::span<const std::uint8_t, 32> seed,
+    const std::uint8_t* nonces,
+    KemPoly* const* out_polys,
+    std::size_t count) noexcept {
+    alignas(64) std::uint64_t st[200]{};
+    const std::uint64_t s0 = read_u64_le(seed.data() + 0);
+    const std::uint64_t s1 = read_u64_le(seed.data() + 8);
+    const std::uint64_t s2 = read_u64_le(seed.data() + 16);
+    const std::uint64_t s3 = read_u64_le(seed.data() + 24);
+    for (std::size_t k = 0; k < count; ++k) {
+        st[0 * 8 + k] = s0;
+        st[1 * 8 + k] = s1;
+        st[2 * 8 + k] = s2;
+        st[3 * 8 + k] = s3;
+        st[4 * 8 + k] = static_cast<std::uint64_t>(nonces[k]) | (0x1FULL << 8);
+        st[16 * 8 + k] = 0x8000000000000000ULL;
+    }
+    fsus_keccak_f1600_x8_avx512(st);
+    alignas(32) std::array<std::uint8_t, 128> buf{};
+    for (std::size_t k = 0; k < count; ++k) {
+        for (std::size_t w = 0; w < 16; ++w) write_u64_le(buf.data() + w * 8, st[w * 8 + k]);
+        kem_cbd2(*out_polys[k], buf);
+    }
+    sec::secure_zero(st, sizeof(st));
+    sec::secure_zero(buf);
+}
+#endif
+
 #if defined(__aarch64__)
 // Exact constant-time NEON canonicalization for ALL int16_t values into [0, 3328].
 // Verified across all 65,536 int16_t inputs: r in [-1664, 1664], so a single sign-mask add maps to [0, 3328]!
@@ -1525,6 +1609,22 @@ void kem_sample_cbd2_x3(
     const int16x8_t t = vrshrq_n_s16(vqdmulhq_s16(v, v20159), 11);
     const int16x8_t r = vmlsq_s16(v, t, vq);
     return vreinterpretq_u16_s16(vaddq_s16(r, vandq_s16(vshrq_n_s16(r, 15), vq)));
+}
+#elif (defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__)
+// Exact constant-time SSE2/SSSE3 centered residue in [-1664, 1664] and canonicalization into [0, 3328].
+// Exhaustively verified across all 65,536 int16_t inputs!
+[[nodiscard]] inline __m128i kem_center_sse(__m128i v) noexcept {
+    const __m128i v20159 = _mm_set1_epi16(20159);
+    const __m128i v512 = _mm_set1_epi16(512);
+    const __m128i vq = _mm_set1_epi16(kKemQ);
+    const __m128i t = _mm_srai_epi16(_mm_add_epi16(_mm_mulhi_epi16(v, v20159), v512), 10);
+    return _mm_sub_epi16(v, _mm_mullo_epi16(t, vq));
+}
+
+[[nodiscard]] inline __m128i kem_canon_sse(__m128i v) noexcept {
+    const __m128i vq = _mm_set1_epi16(kKemQ);
+    const __m128i r = kem_center_sse(v);
+    return _mm_add_epi16(r, _mm_and_si128(_mm_srai_epi16(r, 15), vq));
 }
 #endif
 
@@ -1541,6 +1641,18 @@ void kem_encode_12(std::uint8_t* out384, const KemPoly& p) noexcept {
         const uint8x16_t bytes = vqtbl1q_u8(vreinterpretq_u8_u32(p24), vpack);
         vst1_u8(out384 + 12 * i, vget_low_u8(bytes));
         const std::uint32_t hi4 = vgetq_lane_u32(vreinterpretq_u32_u8(bytes), 2);
+        std::memcpy(out384 + 12 * i + 8, &hi4, 4);
+    }
+#elif (defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__)
+    const __m128i vpack = _mm_setr_epi8(0, 1, 2, 4, 5, 6, 8, 9, 10, 12, 13, 14, -1, -1, -1, -1);
+    const __m128i m16 = _mm_set1_epi32(0x0000FFFF);
+    for (std::size_t i = 0; i < 32; ++i) {
+        const __m128i u = kem_canon_sse(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p.c + 8 * i)));
+        const __m128i p24 = _mm_or_si128(_mm_and_si128(u, m16), _mm_slli_epi32(_mm_srli_epi32(u, 16), 12));
+        const __m128i bytes = _mm_shuffle_epi8(p24, vpack);
+        const std::uint64_t lo8 = static_cast<std::uint64_t>(_mm_cvtsi128_si64(bytes));
+        const std::uint32_t hi4 = static_cast<std::uint32_t>(_mm_cvtsi128_si32(_mm_srli_si128(bytes, 8)));
+        std::memcpy(out384 + 12 * i, &lo8, 8);
         std::memcpy(out384 + 12 * i + 8, &hi4, 4);
     }
 #else
@@ -1569,6 +1681,21 @@ void kem_decode_12(KemPoly& p, const std::uint8_t* in384) noexcept {
         vst1q_s16(p.c + 8 * i, vreinterpretq_s16_u16(u));
     }
     for (std::size_t i = 120; i < 128; ++i) {
+        p.c[2 * i + 0] = static_cast<std::int16_t>(
+            static_cast<std::uint16_t>(in384[3 * i + 0]) | (static_cast<std::uint16_t>(in384[3 * i + 1] & 0x0Fu) << 8));
+        p.c[2 * i + 1] = static_cast<std::int16_t>(
+            static_cast<std::uint16_t>(in384[3 * i + 1] >> 4) | (static_cast<std::uint16_t>(in384[3 * i + 2]) << 4));
+    }
+#elif (defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__)
+    const __m128i vidx = _mm_setr_epi8(0, 1, 1, 2, 3, 4, 4, 5, 6, 7, 7, 8, 9, 10, 10, 11);
+    const __m128i ev_mask = _mm_set1_epi32(0x00000FFF);
+    const __m128i od_mul = _mm_setr_epi16(0, 1 << 12, 0, 1 << 12, 0, 1 << 12, 0, 1 << 12);
+    for (std::size_t i = 0; i < 31; ++i) {
+        const __m128i raw = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(in384 + 12 * i)), vidx);
+        const __m128i u = _mm_or_si128(_mm_and_si128(raw, ev_mask), _mm_mulhi_epu16(raw, od_mul));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(p.c + 8 * i), u);
+    }
+    for (std::size_t i = 124; i < 128; ++i) {
         p.c[2 * i + 0] = static_cast<std::int16_t>(
             static_cast<std::uint16_t>(in384[3 * i + 0]) | (static_cast<std::uint16_t>(in384[3 * i + 1] & 0x0Fu) << 8));
         p.c[2 * i + 1] = static_cast<std::int16_t>(
@@ -1622,6 +1749,32 @@ void kem_encode_u10(std::uint8_t* out960, const KemPoly u[3]) noexcept {
             dst += 10;
         }
     }
+#elif (defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__)
+    // Exhaustively verified across all x in [0, 3328]: (((x<<10)+1664) * 1290168ULL) >> 32 == round(x*1024/3329)!
+    const __m128i zero = _mm_setzero_si128();
+    const __m128i v1664 = _mm_set1_epi32(1664);
+    const __m128i vmul = _mm_set1_epi32(1290168);
+    const __m128i v03ff64 = _mm_set_epi32(0, 0x03FF, 0, 0x03FF);
+    auto pack4 = [&](__m128i n, std::uint8_t* out5) noexcept {
+        const __m128i ev = _mm_and_si128(_mm_srli_epi64(_mm_mul_epu32(n, vmul), 32), v03ff64);
+        const __m128i od = _mm_and_si128(_mm_srli_epi64(_mm_mul_epu32(_mm_srli_epi64(n, 32), vmul), 32), v03ff64);
+        const __m128i p20 = _mm_or_si128(ev, _mm_slli_epi64(od, 10));
+        const __m128i p40 = _mm_or_si128(p20, _mm_slli_epi64(_mm_srli_si128(p20, 8), 20));
+        const std::uint64_t w = static_cast<std::uint64_t>(_mm_cvtsi128_si64(p40));
+        const std::uint32_t lo4 = static_cast<std::uint32_t>(w);
+        std::memcpy(out5, &lo4, 4);
+        out5[4] = static_cast<std::uint8_t>(w >> 32);
+    };
+    for (std::size_t i = 0; i < kKemK; ++i) {
+        for (std::size_t j = 0; j < 32; ++j) {
+            const __m128i c = kem_canon_sse(_mm_loadu_si128(reinterpret_cast<const __m128i*>(u[i].c + 8 * j)));
+            const __m128i n0 = _mm_add_epi32(_mm_slli_epi32(_mm_unpacklo_epi16(c, zero), 10), v1664);
+            const __m128i n1 = _mm_add_epi32(_mm_slli_epi32(_mm_unpackhi_epi16(c, zero), 10), v1664);
+            pack4(n0, dst);
+            pack4(n1, dst + 5);
+            dst += 10;
+        }
+    }
 #else
     for (std::size_t i = 0; i < kKemK; ++i) {
         for (std::size_t j = 0; j < 64; ++j) {
@@ -1672,6 +1825,33 @@ void kem_decode_u10(KemPoly u[3], const std::uint8_t* in960) noexcept {
             src += 5;
         }
     }
+#elif (defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__)
+    // Single-instruction per-lane shift via pmulhuw + exact 16-bit pmulhrsw((t<<5), 3329) decompression!
+    const __m128i vidx = _mm_setr_epi8(0, 1, 1, 2, 2, 3, 3, 4, 5, 6, 6, 7, 7, 8, 8, 9);
+    const __m128i m_lane0 = _mm_setr_epi16(0x03FF, 0, 0, 0, 0x03FF, 0, 0, 0);
+    const __m128i sh_mul = _mm_setr_epi16(0, 1 << 14, 1 << 12, 1 << 10, 0, 1 << 14, 1 << 12, 1 << 10);
+    const __m128i vmask = _mm_set1_epi16(0x03FF);
+    const __m128i vq = _mm_set1_epi16(kKemQ);
+    const std::uint8_t* src = in960;
+    for (std::size_t i = 0; i < kKemK; ++i) {
+        for (std::size_t j = 0; j < 31; ++j) {
+            const __m128i raw = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(src)), vidx);
+            const __m128i t = _mm_or_si128(_mm_and_si128(raw, m_lane0), _mm_and_si128(_mm_mulhi_epu16(raw, sh_mul), vmask));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(u[i].c + 8 * j), _mm_mulhrs_epi16(_mm_slli_epi16(t, 5), vq));
+            src += 10;
+        }
+        for (std::size_t j = 62; j < 64; ++j) {
+            const std::uint32_t t0 = static_cast<std::uint32_t>(src[0]) | (static_cast<std::uint32_t>(src[1] & 0x03u) << 8);
+            const std::uint32_t t1 = static_cast<std::uint32_t>(src[1] >> 2) | (static_cast<std::uint32_t>(src[2] & 0x0Fu) << 6);
+            const std::uint32_t t2 = static_cast<std::uint32_t>(src[2] >> 4) | (static_cast<std::uint32_t>(src[3] & 0x3Fu) << 4);
+            const std::uint32_t t3 = static_cast<std::uint32_t>(src[3] >> 6) | (static_cast<std::uint32_t>(src[4]) << 2);
+            u[i].c[4 * j + 0] = static_cast<std::int16_t>((t0 * 3329u + 512u) >> 10);
+            u[i].c[4 * j + 1] = static_cast<std::int16_t>((t1 * 3329u + 512u) >> 10);
+            u[i].c[4 * j + 2] = static_cast<std::int16_t>((t2 * 3329u + 512u) >> 10);
+            u[i].c[4 * j + 3] = static_cast<std::int16_t>((t3 * 3329u + 512u) >> 10);
+            src += 5;
+        }
+    }
 #else
     const std::uint8_t* src = in960;
     for (std::size_t i = 0; i < kKemK; ++i) {
@@ -1708,6 +1888,26 @@ void kem_encode_v4(std::uint8_t* out128, const KemPoly& v) noexcept {
         const std::uint32_t w4 = vget_lane_u32(vreinterpret_u32_u8(packed), 0);
         std::memcpy(out128 + 4 * i, &w4, 4);
     }
+#elif (defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__)
+    const __m128i zero = _mm_setzero_si128();
+    const __m128i v1664 = _mm_set1_epi32(1664);
+    const __m128i vmul = _mm_set1_epi32(1290168);
+    const __m128i v0f64 = _mm_set_epi32(0, 0x0F, 0, 0x0F);
+    auto pack4_nib = [&](__m128i n) noexcept -> std::uint16_t {
+        const __m128i ev = _mm_and_si128(_mm_srli_epi64(_mm_mul_epu32(n, vmul), 32), v0f64);
+        const __m128i od = _mm_and_si128(_mm_srli_epi64(_mm_mul_epu32(_mm_srli_epi64(n, 32), vmul), 32), v0f64);
+        const __m128i nib = _mm_or_si128(ev, _mm_slli_epi64(od, 4));
+        const std::uint32_t b0 = static_cast<std::uint32_t>(_mm_cvtsi128_si32(nib));
+        const std::uint32_t b1 = static_cast<std::uint32_t>(_mm_cvtsi128_si32(_mm_srli_si128(nib, 8)));
+        return static_cast<std::uint16_t>(b0 | (b1 << 8));
+    };
+    for (std::size_t i = 0; i < 32; ++i) {
+        const __m128i c = kem_canon_sse(_mm_loadu_si128(reinterpret_cast<const __m128i*>(v.c + 8 * i)));
+        const __m128i n0 = _mm_add_epi32(_mm_slli_epi32(_mm_unpacklo_epi16(c, zero), 4), v1664);
+        const __m128i n1 = _mm_add_epi32(_mm_slli_epi32(_mm_unpackhi_epi16(c, zero), 4), v1664);
+        const std::uint32_t w4 = static_cast<std::uint32_t>(pack4_nib(n0)) | (static_cast<std::uint32_t>(pack4_nib(n1)) << 16);
+        std::memcpy(out128 + 4 * i, &w4, 4);
+    }
 #else
     for (std::size_t i = 0; i < 128; ++i) {
         const std::uint32_t t0 = kem_compress<4>(v.c[2 * i + 0]);
@@ -1731,6 +1931,21 @@ void kem_decode_v4(KemPoly& v, const std::uint8_t* in128) noexcept {
         vst1q_s16(v.c + i * 32 + 8,  vreinterpretq_s16_u16(vrshrq_n_u16(vmulq_u16(vmovl_high_u8(lo), vq), 4)));
         vst1q_s16(v.c + i * 32 + 16, vreinterpretq_s16_u16(vrshrq_n_u16(vmulq_u16(vmovl_u8(vget_low_u8(hi)), vq), 4)));
         vst1q_s16(v.c + i * 32 + 24, vreinterpretq_s16_u16(vrshrq_n_u16(vmulq_u16(vmovl_high_u8(hi), vq), 4)));
+    }
+#elif (defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__)
+    const __m128i zero = _mm_setzero_si128();
+    const __m128i m0f = _mm_set1_epi8(0x0F);
+    const __m128i vq = _mm_set1_epi16(kKemQ);
+    for (std::size_t i = 0; i < 8; ++i) {
+        const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in128 + i * 16));
+        const __m128i t0 = _mm_and_si128(raw, m0f);
+        const __m128i t1 = _mm_and_si128(_mm_srli_epi16(raw, 4), m0f);
+        const __m128i lo = _mm_unpacklo_epi8(t0, t1);
+        const __m128i hi = _mm_unpackhi_epi8(t0, t1);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(v.c + i * 32 +  0), _mm_mulhrs_epi16(_mm_slli_epi16(_mm_unpacklo_epi8(lo, zero), 11), vq));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(v.c + i * 32 +  8), _mm_mulhrs_epi16(_mm_slli_epi16(_mm_unpackhi_epi8(lo, zero), 11), vq));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(v.c + i * 32 + 16), _mm_mulhrs_epi16(_mm_slli_epi16(_mm_unpacklo_epi8(hi, zero), 11), vq));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(v.c + i * 32 + 24), _mm_mulhrs_epi16(_mm_slli_epi16(_mm_unpackhi_epi8(hi, zero), 11), vq));
     }
 #else
     for (std::size_t i = 0; i < 128; ++i) {
@@ -1788,6 +2003,18 @@ void kem_poly_to_msg(std::span<std::uint8_t, 32> msg, const KemPoly& p) noexcept
         const uint16x8_t mask = vcgeq_s16(vabsq_s16(r), v833);
         msg[i] = static_cast<std::uint8_t>(vaddvq_u16(vandq_u16(mask, vbits)));
     }
+#elif (defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__)
+    // Centered residue r in [-1664, 1664]: Compress_1(r) == 1 iff |r| > 832; pack 16 coeffs -> 2 bytes via pmovmskb!
+    const __m128i v832 = _mm_set1_epi16(832);
+    for (std::size_t i = 0; i < 16; ++i) {
+        const __m128i r0 = kem_center_sse(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p.c + 16 * i + 0)));
+        const __m128i r1 = kem_center_sse(_mm_loadu_si128(reinterpret_cast<const __m128i*>(p.c + 16 * i + 8)));
+        const __m128i m0 = _mm_cmpgt_epi16(_mm_abs_epi16(r0), v832);
+        const __m128i m1 = _mm_cmpgt_epi16(_mm_abs_epi16(r1), v832);
+        const std::uint16_t bits = static_cast<std::uint16_t>(_mm_movemask_epi8(_mm_packs_epi16(m0, m1)));
+        msg[2 * i + 0] = static_cast<std::uint8_t>(bits & 0xFFu);
+        msg[2 * i + 1] = static_cast<std::uint8_t>(bits >> 8);
+    }
 #else
     for (std::size_t i = 0; i < 32; ++i) {
         std::uint8_t byte = 0;
@@ -1826,8 +2053,18 @@ void kpke_encrypt_t_hat(
     }
 #endif
 #else
-    kem_sample_cbd2_x4(coins, 0, 1, 2, 3, y[0], y[1], y[2], e1[0]);
-    kem_sample_cbd2_x3(coins, 4, 5, 6, e1[1], e1[2], e2);
+#if defined(__x86_64__)
+    if (x86_has_avx512f()) {
+        // Single 8-way AVX-512 Keccak burst for all 7 noise polynomials (y[0..2], e1[0..2], e2)!
+        static constexpr std::uint8_t kNonces7[7] = {0, 1, 2, 3, 4, 5, 6};
+        KemPoly* const polys7[7] = {&y[0], &y[1], &y[2], &e1[0], &e1[1], &e1[2], &e2};
+        kem_sample_cbd2_n_avx512(coins, kNonces7, polys7, 7);
+    } else
+#endif
+    {
+        kem_sample_cbd2_x4(coins, 0, 1, 2, 3, y[0], y[1], y[2], e1[0]);
+        kem_sample_cbd2_x3(coins, 4, 5, 6, e1[1], e1[2], e2);
+    }
 #endif
 
     for (std::size_t i = 0; i < 3; ++i) kem_poly_ntt(y[i]);
@@ -1890,6 +2127,22 @@ void kpke_encrypt(
         }
     }
     return vmaxvq_u16(bad) == 0u;
+#elif (defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__)
+    const __m128i vidx = _mm_setr_epi8(0, 1, 1, 2, 3, 4, 4, 5, 6, 7, 7, 8, 9, 10, 10, 11);
+    const __m128i ev_mask = _mm_set1_epi32(0x00000FFF);
+    const __m128i od_mul = _mm_setr_epi16(0, 1 << 12, 0, 1 << 12, 0, 1 << 12, 0, 1 << 12);
+    const __m128i vq_m1 = _mm_set1_epi16(kKemQ - 1);
+    __m128i bad = _mm_setzero_si128();
+    for (std::size_t k = 0; k < 3; ++k) {
+        const std::uint8_t* src = ek.data() + k * 384;
+        for (std::size_t i = 0; i < 32; ++i) {
+            const __m128i raw = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(src + 12 * i)), vidx);
+            const __m128i u = _mm_or_si128(_mm_and_si128(raw, ev_mask), _mm_mulhi_epu16(raw, od_mul));
+            bad = _mm_or_si128(bad, _mm_cmpgt_epi16(u, vq_m1));
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(t_hat[k].c + 8 * i), u);
+        }
+    }
+    return _mm_movemask_epi8(bad) == 0;
 #else
     for (std::size_t k = 0; k < 3; ++k) {
         const std::uint8_t* src = ek.data() + k * 384;
@@ -1918,6 +2171,52 @@ void kem_decaps_hash_pair(
 #endif
     {
         fsus_kem_decaps_hash_pair_arm64(ek.data(), z.data(), ct.data(), out_h_ek.data(), out_k_bar.data());
+        return;
+    }
+#elif defined(__x86_64__)
+    if (x86_has_avx512f()) {
+        // Batched 2-way H(ek[1184]) (SHA3-256, 0x06) + J(z[32]||ct[1088]) (SHAKE256, 0x1F) in 9 AVX-512 perms!
+        alignas(64) std::uint64_t st[200]{};
+        alignas(16) std::uint8_t b0[136]{}, b1[136]{};
+        // Block 0: ek[0..135] and z[0..31]||ct[0..103]
+        std::memcpy(b1, z.data(), 32);
+        std::memcpy(b1 + 32, ct.data(), 104);
+        for (std::size_t w = 0; w < 17; ++w) {
+            st[w * 8 + 0] ^= read_u64_le(ek.data() + w * 8);
+            st[w * 8 + 1] ^= read_u64_le(b1 + w * 8);
+        }
+        fsus_keccak_f1600_x8_avx512(st);
+        // Blocks 1..7 (7 full 136-byte blocks)
+        for (std::size_t blk = 1; blk < 8; ++blk) {
+            const std::uint8_t* p0 = ek.data() + blk * 136;
+            const std::uint8_t* p1 = ct.data() + (blk * 136 - 32);
+            for (std::size_t w = 0; w < 17; ++w) {
+                st[w * 8 + 0] ^= read_u64_le(p0 + w * 8);
+                st[w * 8 + 1] ^= read_u64_le(p1 + w * 8);
+            }
+            fsus_keccak_f1600_x8_avx512(st);
+        }
+        // Final block 8: ek[1088..1183] (96 B, 0x06) and ct[1056..1087] (32 B, 0x1F)
+        std::memset(b0, 0, sizeof(b0));
+        std::memset(b1, 0, sizeof(b1));
+        std::memcpy(b0, ek.data() + 1088, 96);
+        b0[96] = 0x06u;
+        b0[135] = 0x80u;
+        std::memcpy(b1, ct.data() + 1056, 32);
+        b1[32] = 0x1Fu;
+        b1[135] = 0x80u;
+        for (std::size_t w = 0; w < 17; ++w) {
+            st[w * 8 + 0] ^= read_u64_le(b0 + w * 8);
+            st[w * 8 + 1] ^= read_u64_le(b1 + w * 8);
+        }
+        fsus_keccak_f1600_x8_avx512(st);
+        for (std::size_t w = 0; w < 4; ++w) {
+            write_u64_le(out_h_ek.data() + w * 8, st[w * 8 + 0]);
+            write_u64_le(out_k_bar.data() + w * 8, st[w * 8 + 1]);
+        }
+        sec::secure_zero(st, sizeof(st));
+        sec::secure_zero(b0, sizeof(b0));
+        sec::secure_zero(b1, sizeof(b1));
         return;
     }
 #endif
@@ -1971,6 +2270,18 @@ bool ml_kem_768_validate_ek(std::span<const std::uint8_t, kMlKem768EkBytes> ek) 
         bad = vorrq_u16(bad, vcgeq_u16(u, vq));
     }
     return vmaxvq_u16(bad) == 0u;
+#elif (defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__)
+    const __m128i vidx = _mm_setr_epi8(0, 1, 1, 2, 3, 4, 4, 5, 6, 7, 7, 8, 9, 10, 10, 11);
+    const __m128i ev_mask = _mm_set1_epi32(0x00000FFF);
+    const __m128i od_mul = _mm_setr_epi16(0, 1 << 12, 0, 1 << 12, 0, 1 << 12, 0, 1 << 12);
+    const __m128i vq_m1 = _mm_set1_epi16(kKemQ - 1);
+    __m128i bad = _mm_setzero_si128();
+    for (std::size_t i = 0; i < 1152; i += 12) {
+        const __m128i raw = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(ek.data() + i)), vidx);
+        const __m128i u = _mm_or_si128(_mm_and_si128(raw, ev_mask), _mm_mulhi_epu16(raw, od_mul));
+        bad = _mm_or_si128(bad, _mm_cmpgt_epi16(u, vq_m1));
+    }
+    return _mm_movemask_epi8(bad) == 0;
 #else
     for (std::size_t i = 0; i < 1152; i += 3) {
         const std::uint16_t c0 = static_cast<std::uint16_t>(ek[i]) | (static_cast<std::uint16_t>(ek[i + 1] & 0x0Fu) << 8);
@@ -2019,8 +2330,18 @@ MlKem768KeyPair ml_kem_768_keygen_internal(
     }
 #endif
 #else
-    kem_sample_cbd2_x4(sigma.cspan(), 0, 1, 2, 3, s[0], s[1], s[2], e[0]);
-    kem_sample_cbd2_x2(sigma.cspan(), 4, 5, e[1], e[2]);
+#if defined(__x86_64__)
+    if (x86_has_avx512f()) {
+        // Single 8-way AVX-512 Keccak burst for all 6 keygen noise polynomials (s[0..2], e[0..2])!
+        static constexpr std::uint8_t kNonces6[6] = {0, 1, 2, 3, 4, 5};
+        KemPoly* const polys6[6] = {&s[0], &s[1], &s[2], &e[0], &e[1], &e[2]};
+        kem_sample_cbd2_n_avx512(sigma.cspan(), kNonces6, polys6, 6);
+    } else
+#endif
+    {
+        kem_sample_cbd2_x4(sigma.cspan(), 0, 1, 2, 3, s[0], s[1], s[2], e[0]);
+        kem_sample_cbd2_x2(sigma.cspan(), 4, 5, e[1], e[2]);
+    }
 #endif
 
     for (std::size_t i = 0; i < 3; ++i) {

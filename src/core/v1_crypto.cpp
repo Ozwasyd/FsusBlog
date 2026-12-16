@@ -458,6 +458,143 @@ struct Argon2Scratch {
 };
 
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__))
+#if !defined(__AVX512F__)
+const bool kArgon2X86HasAvx512f = []() noexcept -> bool {
+    __builtin_cpu_init();
+    return __builtin_cpu_supports("avx512f") != 0;
+}();
+#endif
+#if !defined(__AVX2__)
+const bool kArgon2X86HasAvx2 = []() noexcept -> bool {
+    __builtin_cpu_init();
+    return __builtin_cpu_supports("avx2") != 0;
+}();
+#endif
+
+template <bool XorDst>
+[[gnu::noinline]] __attribute__((target("avx512f")))
+void argon2_g_into_avx512(
+    Argon2Block& dst, const Argon2Block& x, const Argon2Block& y, Argon2Scratch& scratch) noexcept {
+    // 512-bit AVX-512F 2-row / 2-column fused BlaMka: 8x u64 per ZMM + single-op vprorq rotations!
+    Argon2Block& r = scratch.r;
+    Argon2Block& z = scratch.z;
+    const __m512i col_idx = _mm512_set_epi64(7, 6, 3, 2, 5, 4, 1, 0);
+
+    #define AVX512_BLAMKA(A, B) \
+        _mm512_add_epi64(_mm512_add_epi64((A), (B)), _mm512_slli_epi64(_mm512_mul_epu32((A), (B)), 1))
+
+    #define AVX512_GB(A, B, C, D)                                                      \
+        do {                                                                           \
+            (A) = AVX512_BLAMKA((A), (B));                                             \
+            (D) = _mm512_ror_epi64(_mm512_xor_si512((D), (A)), 32);                    \
+            (C) = AVX512_BLAMKA((C), (D));                                             \
+            (B) = _mm512_ror_epi64(_mm512_xor_si512((B), (C)), 24);                    \
+            (A) = AVX512_BLAMKA((A), (B));                                             \
+            (D) = _mm512_ror_epi64(_mm512_xor_si512((D), (A)), 16);                    \
+            (C) = AVX512_BLAMKA((C), (D));                                             \
+            (B) = _mm512_ror_epi64(_mm512_xor_si512((B), (C)), 63);                    \
+        } while (0)
+
+    // _mm512_permutex_epi64 permutes lanes 0..3 and 4..7 independently with the same 4-lane shuffle!
+    #define AVX512_P16X2(R0, R1, R2, R3)                                               \
+        do {                                                                           \
+            AVX512_GB((R0), (R1), (R2), (R3));                                         \
+            (R1) = _mm512_permutex_epi64((R1), _MM_SHUFFLE(0, 3, 2, 1));               \
+            (R2) = _mm512_permutex_epi64((R2), _MM_SHUFFLE(1, 0, 3, 2));               \
+            (R3) = _mm512_permutex_epi64((R3), _MM_SHUFFLE(2, 1, 0, 3));               \
+            AVX512_GB((R0), (R1), (R2), (R3));                                         \
+            (R1) = _mm512_permutex_epi64((R1), _MM_SHUFFLE(2, 1, 0, 3));               \
+            (R2) = _mm512_permutex_epi64((R2), _MM_SHUFFLE(1, 0, 3, 2));               \
+            (R3) = _mm512_permutex_epi64((R3), _MM_SHUFFLE(0, 3, 2, 1));               \
+        } while (0)
+
+    #define AVX512_PACK_ROWS(A256, B256) \
+        _mm512_inserti64x4(_mm512_castsi256_si512(A256), (B256), 1)
+
+    #define AVX512_LOAD_XOR_PAIR(DST, Q)                                                  \
+        do {                                                                              \
+            const __m256i a_ = _mm256_xor_si256(                                          \
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&x.v[o0 + (Q)])),     \
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&y.v[o0 + (Q)])));    \
+            const __m256i b_ = _mm256_xor_si256(                                          \
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&x.v[o1 + (Q)])),     \
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&y.v[o1 + (Q)])));    \
+            _mm256_store_si256(reinterpret_cast<__m256i*>(&r.v[o0 + (Q)]), a_);           \
+            _mm256_store_si256(reinterpret_cast<__m256i*>(&r.v[o1 + (Q)]), b_);           \
+            (DST) = AVX512_PACK_ROWS(a_, b_);                                             \
+        } while (0)
+
+    // Pass 1: 2 rows simultaneously (4 iterations total!)
+    for (std::size_t row = 0; row < 8; row += 2) {
+        const std::size_t o0 = row * 16;
+        const std::size_t o1 = (row + 1) * 16;
+        __m512i r0, r1, r2, r3;
+        AVX512_LOAD_XOR_PAIR(r0, 0);
+        AVX512_LOAD_XOR_PAIR(r1, 4);
+        AVX512_LOAD_XOR_PAIR(r2, 8);
+        AVX512_LOAD_XOR_PAIR(r3, 12);
+        AVX512_P16X2(r0, r1, r2, r3);
+        _mm256_store_si256(reinterpret_cast<__m256i*>(&z.v[o0 +  0]), _mm512_castsi512_si256(r0));
+        _mm256_store_si256(reinterpret_cast<__m256i*>(&z.v[o1 +  0]), _mm512_extracti64x4_epi64(r0, 1));
+        _mm256_store_si256(reinterpret_cast<__m256i*>(&z.v[o0 +  4]), _mm512_castsi512_si256(r1));
+        _mm256_store_si256(reinterpret_cast<__m256i*>(&z.v[o1 +  4]), _mm512_extracti64x4_epi64(r1, 1));
+        _mm256_store_si256(reinterpret_cast<__m256i*>(&z.v[o0 +  8]), _mm512_castsi512_si256(r2));
+        _mm256_store_si256(reinterpret_cast<__m256i*>(&z.v[o1 +  8]), _mm512_extracti64x4_epi64(r2, 1));
+        _mm256_store_si256(reinterpret_cast<__m256i*>(&z.v[o0 + 12]), _mm512_castsi512_si256(r3));
+        _mm256_store_si256(reinterpret_cast<__m256i*>(&z.v[o1 + 12]), _mm512_extracti64x4_epi64(r3, 1));
+    }
+
+    // Pass 2: 2 columns simultaneously with contiguous 256-bit loads/stores + self-inverse col_idx permute!
+    #define AVX512_LOAD_COL2(B, R0, R1)                                                \
+        _mm512_permutexvar_epi64(col_idx, AVX512_PACK_ROWS(                            \
+            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&(B).v[(R0) * 16 + c])), \
+            _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&(B).v[(R1) * 16 + c]))))
+
+    for (std::size_t pair = 0; pair < 4; ++pair) {
+        const std::size_t c = 4 * pair;
+        __m512i c0 = AVX512_LOAD_COL2(z, 0, 1);
+        __m512i c1 = AVX512_LOAD_COL2(z, 2, 3);
+        __m512i c2 = AVX512_LOAD_COL2(z, 4, 5);
+        __m512i c3 = AVX512_LOAD_COL2(z, 6, 7);
+        AVX512_P16X2(c0, c1, c2, c3);
+        // Unpermute back to contiguous [row0_4q | row1_4q] BEFORE XORing r (and dst) directly in contiguous layout!
+        c0 = _mm512_permutexvar_epi64(col_idx, c0);
+        c1 = _mm512_permutexvar_epi64(col_idx, c1);
+        c2 = _mm512_permutexvar_epi64(col_idx, c2);
+        c3 = _mm512_permutexvar_epi64(col_idx, c3);
+        #define AVX512_LOAD_RAW2(B, R0, R1) \
+            AVX512_PACK_ROWS(               \
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&(B).v[(R0) * 16 + c])), \
+                _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&(B).v[(R1) * 16 + c])))
+        c0 = _mm512_xor_si512(c0, AVX512_LOAD_RAW2(r, 0, 1));
+        c1 = _mm512_xor_si512(c1, AVX512_LOAD_RAW2(r, 2, 3));
+        c2 = _mm512_xor_si512(c2, AVX512_LOAD_RAW2(r, 4, 5));
+        c3 = _mm512_xor_si512(c3, AVX512_LOAD_RAW2(r, 6, 7));
+        if constexpr (XorDst) {
+            c0 = _mm512_xor_si512(c0, AVX512_LOAD_RAW2(dst, 0, 1));
+            c1 = _mm512_xor_si512(c1, AVX512_LOAD_RAW2(dst, 2, 3));
+            c2 = _mm512_xor_si512(c2, AVX512_LOAD_RAW2(dst, 4, 5));
+            c3 = _mm512_xor_si512(c3, AVX512_LOAD_RAW2(dst, 6, 7));
+        }
+        #undef AVX512_LOAD_RAW2
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(&dst.v[0 * 16 + c]), _mm512_castsi512_si256(c0));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(&dst.v[1 * 16 + c]), _mm512_extracti64x4_epi64(c0, 1));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(&dst.v[2 * 16 + c]), _mm512_castsi512_si256(c1));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(&dst.v[3 * 16 + c]), _mm512_extracti64x4_epi64(c1, 1));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(&dst.v[4 * 16 + c]), _mm512_castsi512_si256(c2));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(&dst.v[5 * 16 + c]), _mm512_extracti64x4_epi64(c2, 1));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(&dst.v[6 * 16 + c]), _mm512_castsi512_si256(c3));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(&dst.v[7 * 16 + c]), _mm512_extracti64x4_epi64(c3, 1));
+    }
+
+    #undef AVX512_LOAD_COL2
+    #undef AVX512_LOAD_XOR_PAIR
+    #undef AVX512_PACK_ROWS
+    #undef AVX512_P16X2
+    #undef AVX512_GB
+    #undef AVX512_BLAMKA
+}
+
 template <bool XorDst>
 __attribute__((target("avx2")))
 void argon2_g_into_avx2(
@@ -744,11 +881,24 @@ inline void argon2_g_into(
 #endif
 #endif
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__))
-    static const bool has_avx2 = __builtin_cpu_supports("avx2");
-    if (has_avx2) {
+#if defined(__AVX512F__)
+    argon2_g_into_avx512<XorDst>(dst, x, y, scratch);
+    return;
+#else
+    if (kArgon2X86HasAvx512f) {
+        argon2_g_into_avx512<XorDst>(dst, x, y, scratch);
+        return;
+    }
+#endif
+#if defined(__AVX2__)
+    argon2_g_into_avx2<XorDst>(dst, x, y, scratch);
+    return;
+#else
+    if (kArgon2X86HasAvx2) {
         argon2_g_into_avx2<XorDst>(dst, x, y, scratch);
         return;
     }
+#endif
 #endif
     Argon2Block& r = scratch.r;
     Argon2Block& z = scratch.z;
