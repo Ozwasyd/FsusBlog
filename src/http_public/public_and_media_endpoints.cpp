@@ -2108,14 +2108,16 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
         auto fmt = image::validate_format_and_name(*name_q, ctype, runtime.lease.webp_media());
         auto norm = image::normalize_media_image(*name_q, fmt, req.body);
 
-        auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
-        auto actor = runtime.require_admin(conn.get(), req, false);
+        auto conn = std::optional{runtime.pool.acquire(pg::DbClass::Mutation)};
+        auto actor = runtime.require_admin(conn->get(), req, false);
 
-        Uuid asset_id = crypto::make_uuid_v4();
-        runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
+        // Fast idempotency check outside write transaction & before any disk I/O.
+        auto encode_existing_if_present = [&](pg::PgConnection& db) -> std::optional<std::vector<std::uint8_t>> {
             bool found_existing = false;
+            PrivateMediaRows existing_rows;
             (void)db.query_each_args(
-                "SELECT id, request_hash FROM public.private_media WHERE owner_id = $1 AND command_id = $2",
+                "SELECT id, request_hash, name, format, length, width, height, created_at, phase "
+                "FROM public.private_media WHERE owner_id = $1 AND command_id = $2",
                 [&](const pg::PgRowView& rv) {
                     if (found_existing) return;
                     const bool hash_match = rv.is_binary(1)
@@ -2124,32 +2126,101 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
                     if (!hash_match) {
                         throw BusinessError(Rejection::Conflict, "Idempotency key reused with different image payload.");
                     }
-                    asset_id = rv.as_uuid(0);
                     found_existing = true;
+                    if (rv.as_i16(8) == 1) {
+                        existing_rows.items.uuid(rv.as_uuid(0));
+                        existing_rows.items.i32(rv.as_i16(3));
+                        existing_rows.items.i32(rv.as_i32(4));
+                        existing_rows.items.i32(rv.as_i32(5));
+                        existing_rows.items.i32(rv.as_i32(6));
+                        existing_rows.items.i64(rv.as_unix_ms(7));
+                        existing_rows.items.text(rv.as_str_view(2), 255);
+                        existing_rows.count = 1;
+                    }
                 },
                 actor.uuid, *cmd_uuid);
-            if (!found_existing) {
-                auto root = sys::DirFd::open_dir(runtime.capabilities.private_media_root, true, true);
-                root.atomic_write_file(asset_id.to_string(), norm.bytes);
+            if (!found_existing) return std::nullopt;
+            return existing_rows.frame(true);
+        };
 
-                db.execute_args("INSERT INTO public.private_media "
-                    "(id, owner_id, command_id, request_hash, content_hash, name, format, length, width, height, phase) "
-                    "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 1)",
-                    asset_id,
-                    actor.uuid,
-                    *cmd_uuid,
-                    norm.request_hash,
-                    norm.content_hash,
-                    norm.name,
-                    static_cast<std::int16_t>(norm.format),
-                    static_cast<std::int32_t>(norm.bytes.size()),
-                    norm.width,
-                    norm.height);
+        if (auto existing = encode_existing_if_present(conn->get())) {
+            return http::Response::aeds_owned(std::move(*existing));
+        }
+
+        // Release PG Mutation connection slot before writing up to 20 MiB + F_FULLFSYNC to disk.
+        conn.reset();
+
+        Uuid asset_id = crypto::make_uuid_v4();
+        bool committed_new_asset = false;
+        struct OrphanFileGuard {
+            const ServerRuntimeContext& rt;
+            Uuid id;
+            bool& committed;
+            ~OrphanFileGuard() {
+                if (!committed) {
+                    try {
+                        if (auto root = sys::DirFd::try_open_dir(rt.capabilities.private_media_root, false)) {
+                            (void)root->unlink_file(id.to_string());
+                        }
+                    } catch (...) {}
+                }
+            }
+        } orphan_guard{runtime, asset_id, committed_new_asset};
+
+        {
+            auto root = sys::DirFd::open_dir(runtime.capabilities.private_media_root, true, true);
+            root.atomic_write_file(asset_id.to_string(), norm.bytes);
+        }
+
+        // Minimal sub-millisecond critical section under publication lease (1 RTT INSERT RETURNING, zero disk I/O inside tx).
+        bool inserted_new = false;
+        std::int64_t created_ms = 0;
+        std::optional<std::vector<std::uint8_t>> raced_frame;
+        conn.emplace(runtime.pool.acquire(pg::DbClass::Mutation));
+        runtime.lease.run_protected_on(conn->get(), [&](pg::PgConnection& db) {
+            (void)db.query_each_args(
+                "INSERT INTO public.private_media "
+                "(id, owner_id, command_id, request_hash, content_hash, name, format, length, width, height, phase) "
+                "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, 1) "
+                "ON CONFLICT (owner_id, command_id) DO NOTHING RETURNING created_at",
+                [&](const pg::PgRowView& rv) {
+                    if (!inserted_new && rv.size() > 0) {
+                        created_ms = rv.as_unix_ms(0);
+                        inserted_new = true;
+                    }
+                },
+                asset_id,
+                actor.uuid,
+                *cmd_uuid,
+                norm.request_hash,
+                norm.content_hash,
+                norm.name,
+                static_cast<std::int16_t>(norm.format),
+                static_cast<std::int32_t>(norm.bytes.size()),
+                norm.width,
+                norm.height);
+            if (!inserted_new) {
+                raced_frame = encode_existing_if_present(db);
             }
         });
 
-        auto frame = build_private_media_items_frame(conn.get(), actor.uuid, true, asset_id);
-        return http::Response::aeds_owned(std::move(frame));
+        if (!inserted_new) {
+            // Concurrent idempotent race: orphan_guard unlinks our unused file on scope exit.
+            if (raced_frame) return http::Response::aeds_owned(std::move(*raced_frame));
+            throw BusinessError(Rejection::Conflict, "Idempotency key conflict.");
+        }
+        committed_new_asset = true;
+
+        PrivateMediaRows rows;
+        rows.items.uuid(asset_id);
+        rows.items.i32(static_cast<std::int16_t>(norm.format));
+        rows.items.i32(static_cast<std::int32_t>(norm.bytes.size()));
+        rows.items.i32(norm.width);
+        rows.items.i32(norm.height);
+        rows.items.i64(created_ms);
+        rows.items.text(norm.name, 255);
+        rows.count = 1;
+        return http::Response::aeds_owned(rows.frame(true));
     }, {RatePolicy::Command});
 
     router.add(Method::Post, wire::routes::PrivateMediaRemove, [&runtime](const http::Request& req) {
@@ -2158,29 +2229,47 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
         if (!asset_uuid || asset_uuid->is_empty()) {
             throw BusinessError(Rejection::Invalid, "Invalid private media identifier.");
         }
-        auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
-        auto actor = runtime.require_admin(conn.get(), req, false);
-        runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            std::array<pg::PgParam, 2> p = {pg::PgParam::uuid(*asset_uuid), pg::PgParam::uuid(actor.uuid)};
-            auto cur = db.scalar(
-                "SELECT phase FROM public.private_media WHERE id = $1 AND owner_id = $2 FOR UPDATE", p);
-            if (!cur || cur->as_i16() != 1) {
+        auto conn = std::optional{runtime.pool.acquire(pg::DbClass::Mutation)};
+        auto actor = runtime.require_admin(conn->get(), req, false);
+        const std::array<pg::PgParam, 2> p = {pg::PgParam::uuid(*asset_uuid), pg::PgParam::uuid(actor.uuid)};
+
+        // Phase 1 -> Phase 2 (deleting): fused 1-RTT lock + reference check + durable state transition.
+        runtime.lease.run_protected_on(conn->get(), [&](pg::PgConnection& db) {
+            bool found = false;
+            std::int16_t phase = 0;
+            bool in_use = false;
+            (void)db.query_each(
+                "SELECT phase, "
+                "  (EXISTS (SELECT 1 FROM public.article_revision_media WHERE asset_id = $1) "
+                "   OR EXISTS (SELECT 1 FROM public.article_publication_media WHERE asset_id = $1)) "
+                "FROM public.private_media WHERE id = $1 AND owner_id = $2 FOR UPDATE",
+                p,
+                [&](const pg::PgRowView& rv) {
+                    if (found) return;
+                    phase = rv.as_i16(0);
+                    in_use = rv.as_bool(1);
+                    found = true;
+                });
+            if (!found || phase != 1) {
                 throw BusinessError(Rejection::NotFound, "Private media not found.");
             }
-            // V2 EnsureUnreferenced invariant: cannot delete private media still referenced by any revision or publication
-            auto in_use = db.scalar_args("SELECT EXISTS (SELECT 1 FROM public.article_revision_media WHERE asset_id = $1) "
-                "    OR EXISTS (SELECT 1 FROM public.article_publication_media WHERE asset_id = $1)",
-                *asset_uuid);
-            if (in_use && in_use->as_bool()) {
+            if (in_use) {
                 throw BusinessError(Rejection::Conflict, "Private media is still referenced by an article.");
             }
-            // 2-phase safe deletion: phase=2 deleting -> unlink disk -> phase=3 deleted
             db.execute("UPDATE public.private_media SET phase = 2 WHERE id = $1 AND owner_id = $2 AND phase = 1", p);
-            try {
-                auto root = sys::DirFd::open_dir(runtime.capabilities.private_media_root, false, false);
-                (void)root.unlink_file(asset_uuid->to_string());
-                (void)root.unlink_file(to_lower_hex(asset_uuid->bytes) + ".media");
-            } catch (...) {}
+        });
+
+        // Release PG Mutation slot & perform filesystem unlink strictly outside any open PG transaction.
+        conn.reset();
+        try {
+            auto root = sys::DirFd::open_dir(runtime.capabilities.private_media_root, false, false);
+            (void)root.unlink_file(asset_uuid->to_string());
+            (void)root.unlink_file(to_lower_hex(asset_uuid->bytes) + ".media");
+        } catch (...) {}
+
+        // Phase 2 -> Phase 3 (deleted).
+        conn.emplace(runtime.pool.acquire(pg::DbClass::Mutation));
+        runtime.lease.run_protected_on(conn->get(), [&](pg::PgConnection& db) {
             db.execute("UPDATE public.private_media SET phase = 3 WHERE id = $1 AND owner_id = $2 AND phase = 2", p);
         });
         return http::Response::aeds_empty_success();
@@ -2204,13 +2293,14 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
         if (!asset_uuid || asset_uuid->is_empty()) return hidden_404();
 
         try {
-            runtime.precheck_admin_request(req);
+            auto pre = runtime.precheck_admin_request(req);
             bool found = false;
             image::MediaFormat fmt{};
             std::size_t len = 0;
             {
                 auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-                auto actor = runtime.require_admin(conn.get(), req, false);
+                auto actor = runtime.require_admin_with_digest(
+                    conn.get(), pre.digest, std::move(pre.expected_perm), false, true);
                 (void)conn.get().query_each_args(
                     "SELECT format, length FROM public.private_media WHERE id = $1 AND owner_id = $2 AND phase = 1",
                     [&](const pg::PgRowView& rv) {

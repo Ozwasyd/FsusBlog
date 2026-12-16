@@ -527,6 +527,10 @@ struct LockedPublicationSource {
     std::array<std::uint8_t, 48> prefetched_content_sha{};
     std::optional<std::array<std::uint8_t, 48>> prefetched_backdrop_sha;
     std::shared_ptr<const keystore::PqSigningProvider> prefetched_signer;
+    // Optional pre-locked transparency head fetched in RTT 2 (eliminates RTT 3 and enables parallel 2x ML-DSA-65).
+    bool prefetched_head = false;
+    std::int64_t prefetched_next_seq = 1;
+    std::array<std::uint8_t, 48> prefetched_prev_sha{};
 };
 void record_publication_proof_v2(
     ServerRuntimeContext& runtime,
