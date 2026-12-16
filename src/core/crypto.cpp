@@ -8011,6 +8011,77 @@ inline void u256_cmov(U256& dst, const U256& src, std::uint64_t cond) noexcept {
 #endif
 }
 
+#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
+// Wave 20C-2: Pure-u128 inline 4-limb P-256 Montgomery mul/sqr helpers for fused target("bmi2,adx") loops.
+// Compiled exclusively inside target("bmi2,adx") callers -> emits inline mulxq + adcq with zero ABI calls!
+[[nodiscard]] [[gnu::always_inline]] inline U256 p256_mont_mul_inline(const U256& a, const U256& b) noexcept {
+    __extension__ using u128 = unsigned __int128;
+    std::uint64_t t0, t1, t2, t3, t4, t5, t6, t7;
+    u128 c = u128(a[0]) * b[0]; t0 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128(a[0]) * b[1];     t1 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128(a[0]) * b[2];     t2 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128(a[0]) * b[3];     t3 = static_cast<std::uint64_t>(c); t4 = static_cast<std::uint64_t>(c >> 64);
+
+    c = u128(a[1]) * b[0] + t1; t1 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128(a[1]) * b[1] + t2; t2 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128(a[1]) * b[2] + t3; t3 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128(a[1]) * b[3] + t4; t4 = static_cast<std::uint64_t>(c); t5 = static_cast<std::uint64_t>(c >> 64);
+
+    c = u128(a[2]) * b[0] + t2; t2 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128(a[2]) * b[1] + t3; t3 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128(a[2]) * b[2] + t4; t4 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128(a[2]) * b[3] + t5; t5 = static_cast<std::uint64_t>(c); t6 = static_cast<std::uint64_t>(c >> 64);
+
+    c = u128(a[3]) * b[0] + t3; t3 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128(a[3]) * b[1] + t4; t4 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128(a[3]) * b[2] + t5; t5 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128(a[3]) * b[3] + t6; t6 = static_cast<std::uint64_t>(c); t7 = static_cast<std::uint64_t>(c >> 64);
+
+    return p256_mont_reduce(t0, t1, t2, t3, t4, t5, t6, t7);
+}
+
+[[nodiscard]] [[gnu::always_inline]] inline U256 p256_mont_sqr_inline(const U256& a) noexcept {
+    __extension__ using u128 = unsigned __int128;
+    u128 c = u128(a[0]) * a[1];
+    std::uint64_t r1 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128(a[0]) * a[2];
+    std::uint64_t r2 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128(a[0]) * a[3];
+    std::uint64_t r3 = static_cast<std::uint64_t>(c);
+    std::uint64_t r4 = static_cast<std::uint64_t>(c >> 64);
+
+    c = u128(a[1]) * a[2] + r3;
+    r3 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128(a[1]) * a[3] + r4;
+    r4 = static_cast<std::uint64_t>(c);
+    std::uint64_t r5 = static_cast<std::uint64_t>(c >> 64);
+
+    c = u128(a[2]) * a[3] + r5;
+    r5 = static_cast<std::uint64_t>(c);
+    std::uint64_t r6 = static_cast<std::uint64_t>(c >> 64);
+
+    std::uint64_t r7 = r6 >> 63;
+    r6 = (r6 << 1) | (r5 >> 63);
+    r5 = (r5 << 1) | (r4 >> 63);
+    r4 = (r4 << 1) | (r3 >> 63);
+    r3 = (r3 << 1) | (r2 >> 63);
+    r2 = (r2 << 1) | (r1 >> 63);
+    r1 = r1 << 1;
+
+    c = u128(a[0]) * a[0];
+    const std::uint64_t r0 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += r1; r1 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128(a[1]) * a[1] + r2; r2 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += r3; r3 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128(a[2]) * a[2] + r4; r4 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += r5; r5 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128(a[3]) * a[3] + r6; r6 = static_cast<std::uint64_t>(c); c >>= 64;
+    r7 += static_cast<std::uint64_t>(c);
+
+    return p256_mont_reduce(r0, r1, r2, r3, r4, r5, r6, r7);
+}
+#endif
+
 [[nodiscard]] inline U256 p256_mont_mul(const U256& a, const U256& b) noexcept {
 #if defined(__aarch64__)
     std::uint64_t t0, t1, t2, t3, t4, t5, t6, t7;
@@ -8239,6 +8310,22 @@ inline void u256_cmov(U256& dst, const U256& src, std::uint64_t cond) noexcept {
 
     return p256_mont_reduce(r0, r1, r2, r3, r4, r5, r6, r7);
 #endif
+}
+
+template <bool InlineBmi2 = false>
+[[nodiscard]] [[gnu::always_inline]] inline U256 p256_mul_t(const U256& a, const U256& b) noexcept {
+#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
+    if constexpr (InlineBmi2) return p256_mont_mul_inline(a, b);
+#endif
+    return p256_mont_mul(a, b);
+}
+
+template <bool InlineBmi2 = false>
+[[nodiscard]] [[gnu::always_inline]] inline U256 p256_sqr_t(const U256& a) noexcept {
+#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
+    if constexpr (InlineBmi2) return p256_mont_sqr_inline(a);
+#endif
+    return p256_mont_sqr(a);
 }
 
 [[nodiscard]] inline U256 p256_to_mont(const U256& a) noexcept {
@@ -8975,37 +9062,39 @@ static_assert(sizeof(P256Jac) == 96 && __builtin_offsetof(P256Jac, Y) == 32 && _
 }
 
 // Fast Half-Z Jacobian doubling (4M + 4S for a = -3, ~50% fewer modular add/sub/dbl ops)
-[[nodiscard]] inline P256Jac p256_jac_dbl(const P256Jac& P) noexcept {
+template <bool InlineBmi2 = false>
+[[nodiscard]] [[gnu::always_inline]] inline P256Jac p256_jac_dbl(const P256Jac& P) noexcept {
     if (u256_is_zero(P.Z) || u256_is_zero(P.Y)) return P256Jac::infinity();
-    const U256 delta = p256_mont_sqr(P.Z);
-    const U256 gamma = p256_mont_sqr(P.Y);
-    const U256 s = p256_mont_mul(P.X, gamma);
-    const U256 t = p256_mont_mul(p256_sub(P.X, delta), p256_add(P.X, delta));
+    const U256 delta = p256_sqr_t<InlineBmi2>(P.Z);
+    const U256 gamma = p256_sqr_t<InlineBmi2>(P.Y);
+    const U256 s = p256_mul_t<InlineBmi2>(P.X, gamma);
+    const U256 t = p256_mul_t<InlineBmi2>(p256_sub(P.X, delta), p256_add(P.X, delta));
     const U256 m = p256_add(t, p256_halve(t)); // (3/2) * (X - Z^2) * (X + Z^2)
-    const U256 X3 = p256_sub(p256_mont_sqr(m), p256_dbl(s));
-    const U256 Z3 = p256_mont_mul(P.Y, P.Z);
-    const U256 Y3 = p256_sub(p256_mont_mul(m, p256_sub(s, X3)), p256_mont_sqr(gamma));
+    const U256 X3 = p256_sub(p256_sqr_t<InlineBmi2>(m), p256_dbl(s));
+    const U256 Z3 = p256_mul_t<InlineBmi2>(P.Y, P.Z);
+    const U256 Y3 = p256_sub(p256_mul_t<InlineBmi2>(m, p256_sub(s, X3)), p256_sqr_t<InlineBmi2>(gamma));
     return {X3, Y3, Z3};
 }
 
 // Fast 8M + 3S Jacobian mixed addition (madd-2004-hmv; eliminates 4 DBLs & (Z+h)^2)
-[[maybe_unused]] [[nodiscard]] inline P256Jac p256_jac_madd(const P256Jac& P, const P256Affine& Q) noexcept {
+template <bool InlineBmi2 = false>
+[[maybe_unused]] [[nodiscard]] [[gnu::always_inline]] inline P256Jac p256_jac_madd(const P256Jac& P, const P256Affine& Q) noexcept {
     if (u256_is_zero(P.Z)) return {Q.x, Q.y, kP256OneMont};
-    const U256 z1z1 = p256_mont_sqr(P.Z);
-    const U256 u2 = p256_mont_mul(Q.x, z1z1);
-    const U256 s2 = p256_mont_mul(Q.y, p256_mont_mul(P.Z, z1z1));
+    const U256 z1z1 = p256_sqr_t<InlineBmi2>(P.Z);
+    const U256 u2 = p256_mul_t<InlineBmi2>(Q.x, z1z1);
+    const U256 s2 = p256_mul_t<InlineBmi2>(Q.y, p256_mul_t<InlineBmi2>(P.Z, z1z1));
     const U256 h = p256_sub(u2, P.X);
     const U256 r = p256_sub(s2, P.Y);
     if (u256_is_zero(h)) {
-        if (u256_is_zero(r)) return p256_jac_dbl(P);
+        if (u256_is_zero(r)) return p256_jac_dbl<InlineBmi2>(P);
         return P256Jac::infinity();
     }
-    const U256 hh = p256_mont_sqr(h);
-    const U256 hhh = p256_mont_mul(h, hh);
-    const U256 v = p256_mont_mul(P.X, hh);
-    const U256 X3 = p256_sub(p256_sub(p256_mont_sqr(r), hhh), p256_dbl(v));
-    const U256 Y3 = p256_sub(p256_mont_mul(r, p256_sub(v, X3)), p256_mont_mul(P.Y, hhh));
-    const U256 Z3 = p256_mont_mul(P.Z, h);
+    const U256 hh = p256_sqr_t<InlineBmi2>(h);
+    const U256 hhh = p256_mul_t<InlineBmi2>(h, hh);
+    const U256 v = p256_mul_t<InlineBmi2>(P.X, hh);
+    const U256 X3 = p256_sub(p256_sub(p256_sqr_t<InlineBmi2>(r), hhh), p256_dbl(v));
+    const U256 Y3 = p256_sub(p256_mul_t<InlineBmi2>(r, p256_sub(v, X3)), p256_mul_t<InlineBmi2>(P.Y, hhh));
+    const U256 Z3 = p256_mul_t<InlineBmi2>(P.Z, h);
     return {X3, Y3, Z3};
 }
 
@@ -9160,38 +9249,39 @@ template <std::size_t N>
 }
 
 // Branchless constant-time Jacobian doubling for a = -3 (3M + 5S; Z3 = 2*Y*Z == 0 automatically if Z==0 or Y==0!)
-[[nodiscard]] inline P256Jac p256_jac_dbl_ct(const P256Jac& P) noexcept {
-    const U256 delta = p256_mont_sqr(P.Z);
-    const U256 gamma = p256_mont_sqr(P.Y);
-    const U256 beta = p256_mont_mul(P.X, gamma);
-    U256 alpha = p256_mont_mul(p256_sub(P.X, delta), p256_add(P.X, delta));
+template <bool InlineBmi2 = false>
+[[nodiscard]] [[gnu::always_inline]] inline P256Jac p256_jac_dbl_ct(const P256Jac& P) noexcept {
+    const U256 delta = p256_sqr_t<InlineBmi2>(P.Z);
+    const U256 gamma = p256_sqr_t<InlineBmi2>(P.Y);
+    const U256 beta = p256_mul_t<InlineBmi2>(P.X, gamma);
+    U256 alpha = p256_mul_t<InlineBmi2>(p256_sub(P.X, delta), p256_add(P.X, delta));
     alpha = p256_add(p256_dbl(alpha), alpha);
     const U256 beta4 = p256_dbl(p256_dbl(beta));
     const U256 beta8 = p256_dbl(beta4);
-    const U256 X3 = p256_sub(p256_mont_sqr(alpha), beta8);
-    const U256 Z3 = p256_sub(p256_sub(p256_mont_sqr(p256_add(P.Y, P.Z)), gamma), delta);
-    const U256 g2 = p256_mont_sqr(gamma);
+    const U256 X3 = p256_sub(p256_sqr_t<InlineBmi2>(alpha), beta8);
+    const U256 Z3 = p256_sub(p256_sub(p256_sqr_t<InlineBmi2>(p256_add(P.Y, P.Z)), gamma), delta);
+    const U256 g2 = p256_sqr_t<InlineBmi2>(gamma);
     const U256 g2_8 = p256_dbl(p256_dbl(p256_dbl(g2)));
-    const U256 Y3 = p256_sub(p256_mont_mul(alpha, p256_sub(beta4, X3)), g2_8);
+    const U256 Y3 = p256_sub(p256_mul_t<InlineBmi2>(alpha, p256_sub(beta4, X3)), g2_8);
     return {X3, Y3, Z3};
 }
 
 // Branchless constant-time Jacobian mixed addition (7M + 4S vs 11M RCB; when Complete=true also handles P == +/-Q).
-template <bool Complete>
-[[nodiscard]] inline P256Jac p256_jac_madd_ct(const P256Jac& P, const P256Affine& Q) noexcept {
-    const U256 z1z1 = p256_mont_sqr(P.Z);
-    const U256 u2 = p256_mont_mul(Q.x, z1z1);
-    const U256 s2 = p256_mont_mul(Q.y, p256_mont_mul(P.Z, z1z1));
+template <bool Complete, bool InlineBmi2 = false>
+[[nodiscard]] [[gnu::always_inline]] inline P256Jac p256_jac_madd_ct(const P256Jac& P, const P256Affine& Q) noexcept {
+    const U256 z1z1 = p256_sqr_t<InlineBmi2>(P.Z);
+    const U256 u2 = p256_mul_t<InlineBmi2>(Q.x, z1z1);
+    const U256 s2 = p256_mul_t<InlineBmi2>(Q.y, p256_mul_t<InlineBmi2>(P.Z, z1z1));
     const U256 h = p256_sub(u2, P.X);
     const U256 diff_y = p256_sub(s2, P.Y);
     const U256 r = p256_dbl(diff_y);
-    const U256 hh = p256_mont_sqr(h);
+    const U256 hh = p256_sqr_t<InlineBmi2>(h);
     const U256 i = p256_dbl(p256_dbl(hh));
-    const U256 j = p256_mont_mul(h, i);
-    const U256 v = p256_mont_mul(P.X, i);
-    U256 X3 = p256_sub(p256_sub(p256_mont_sqr(r), j), p256_dbl(v));
-    U256 Y3 = p256_sub(p256_mont_mul(r, p256_sub(v, X3)), p256_dbl(p256_mont_mul(P.Y, j)));
-    U256 Z3 = p256_sub(p256_sub(p256_mont_sqr(p256_add(P.Z, h)), z1z1), hh);
+    const U256 j = p256_mul_t<InlineBmi2>(h, i);
+    const U256 v = p256_mul_t<InlineBmi2>(P.X, i);
+    U256 X3 = p256_sub(p256_sub(p256_sqr_t<InlineBmi2>(r), j), p256_dbl(v));
+    U256 Y3 = p256_sub(p256_mul_t<InlineBmi2>(r, p256_sub(v, X3)), p256_dbl(p256_mul_t<InlineBmi2>(P.Y, j)));
+    U256 Z3 = p256_sub(p256_sub(p256_sqr_t<InlineBmi2>(p256_add(P.Z, h)), z1z1), hh);
 
     const std::uint64_t p_inf = u256_is_zero(P.Z) ? 1ULL : 0ULL;
     u256_cmov(X3, Q.x, p_inf);
@@ -9199,7 +9289,7 @@ template <bool Complete>
     u256_cmov(Z3, kP256OneMont, p_inf);
 
     if constexpr (Complete) {
-        const P256Jac dbl = p256_jac_dbl_ct(P);
+        const P256Jac dbl = p256_jac_dbl_ct<InlineBmi2>(P);
         const std::uint64_t h_zero = u256_is_zero(h) ? 1ULL : 0ULL;
         const std::uint64_t dy_zero = u256_is_zero(diff_y) ? 1ULL : 0ULL;
         const std::uint64_t is_dbl = (1ULL - p_inf) & h_zero & dy_zero;
@@ -9212,6 +9302,50 @@ template <bool Complete>
     }
     return {X3, Y3, Z3};
 }
+
+#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
+// Wave 20C-2: Fused target("bmi2,adx") P-256 Jacobian kernels (zero per-field-op ABI calls!)
+[[gnu::noinline]] __attribute__((target("bmi2,adx")))
+void p256_jac_dbl_n_bmi2(P256Jac& P, int n) noexcept {
+    for (int i = 0; i < n; ++i) {
+        P = p256_jac_dbl_ct<true>(P);
+    }
+}
+
+template <bool Complete>
+[[gnu::noinline]] __attribute__((target("bmi2,adx")))
+void p256_jac_madd_ct_bmi2(P256Jac& P, const P256Affine& Q, std::uint64_t nz) noexcept {
+    const P256Jac added = p256_jac_madd_ct<Complete, true>(P, Q);
+    u256_cmov(P.X, added.X, nz);
+    u256_cmov(P.Y, added.Y, nz);
+    u256_cmov(P.Z, added.Z, nz);
+}
+
+[[gnu::noinline]] __attribute__((target("bmi2,adx")))
+void p256_shamir_loop_bmi2(
+    P256Jac& R,
+    const std::int8_t* naf1,
+    const std::int8_t* naf2,
+    int top,
+    const P256Affine* wnaf_g,
+    const P256Affine* q_aff) noexcept {
+    for (int i = top; i >= 0; --i) {
+        if (i < top) R = p256_jac_dbl<true>(R);
+        const int d1 = naf1[static_cast<std::size_t>(i)];
+        const int d2 = naf2[static_cast<std::size_t>(i)];
+        if (d1 != 0) {
+            P256Affine tmp = wnaf_g[static_cast<std::size_t>((d1 > 0 ? d1 : -d1) >> 1)];
+            if (d1 < 0) tmp.y = p256_neg(tmp.y);
+            R = p256_jac_madd<true>(R, tmp);
+        }
+        if (d2 != 0) {
+            P256Affine tmp = q_aff[static_cast<std::size_t>((d2 > 0 ? d2 : -d2) >> 1)];
+            if (d2 < 0) tmp.y = p256_neg(tmp.y);
+            R = p256_jac_madd<true>(R, tmp);
+        }
+    }
+}
+#endif
 
 // Constant-time fixed-base scalar multiplication k * G in Jacobian coordinates
 // Uses 6-bit signed Booth (42 windows + top 4-bit window, direct w=0 init -> only 42 mixed adds!)
@@ -9236,6 +9370,9 @@ template <bool Complete>
     }
 
     // Windows 1..41 (bits 6..251): |acc +/- sel| < 2^252 < n/2 so acc != +/-sel unconditionally!
+#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
+    const bool use_bmi2 = rsa_x86_has_bmi2_adx();
+#endif
     for (std::size_t w = 1; w < 42; ++w) {
         const std::size_t bit = w * 6;
         const std::size_t wi = bit >> 6;
@@ -9252,6 +9389,15 @@ template <bool Complete>
         const std::uint64_t nz = (abs_d != 0u) ? 1ULL : 0ULL;
 #if defined(__aarch64__)
         fsus_p256_jac_madd_ct_arm64(acc.X.data(), sel.x.data(), nz);
+#elif defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
+        if (use_bmi2) [[likely]] {
+            p256_jac_madd_ct_bmi2<false>(acc, sel, nz);
+        } else {
+            const P256Jac added = p256_jac_madd_ct<false>(acc, sel);
+            u256_cmov(acc.X, added.X, nz);
+            u256_cmov(acc.Y, added.Y, nz);
+            u256_cmov(acc.Z, added.Z, nz);
+        }
 #else
         const P256Jac added = p256_jac_madd_ct<false>(acc, sel);
         u256_cmov(acc.X, added.X, nz);
@@ -9264,11 +9410,18 @@ template <bool Complete>
     {
         const std::uint32_t abs_d = static_cast<std::uint32_t>(k[3] >> 60) + carry; // in [0..16]
         const P256Affine sel = p256_select_affine_ct(tbl.win_top, abs_d);
-        const P256Jac added = p256_jac_madd_ct<true>(acc, sel);
         const std::uint64_t nz = (abs_d != 0u) ? 1ULL : 0ULL;
-        u256_cmov(acc.X, added.X, nz);
-        u256_cmov(acc.Y, added.Y, nz);
-        u256_cmov(acc.Z, added.Z, nz);
+#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
+        if (use_bmi2) [[likely]] {
+            p256_jac_madd_ct_bmi2<true>(acc, sel, nz);
+        } else
+#endif
+        {
+            const P256Jac added = p256_jac_madd_ct<true>(acc, sel);
+            u256_cmov(acc.X, added.X, nz);
+            u256_cmov(acc.Y, added.Y, nz);
+            u256_cmov(acc.Z, added.Z, nz);
+        }
     }
     return acc;
 }
@@ -9280,6 +9433,9 @@ template <bool Complete>
 //   and complete CT mixed add on final window w = 0.
 [[nodiscard]] inline P256Jac p256_scalar_mul_ct(const U256& k, const P256Affine& P) noexcept {
     // 1. Precompute [1..8] * P in Jacobian (P is valid on-curve prime-order point -> all Z != 0)
+#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
+    const bool use_bmi2 = rsa_x86_has_bmi2_adx();
+#endif
     std::array<P256Jac, 8> jtbl{};
     jtbl[0] = P256Jac{P.x, P.y, kP256OneMont};
     jtbl[1] = jtbl[0];
@@ -9288,6 +9444,19 @@ template <bool Complete>
     for (std::size_t j = 2; j < 8; ++j) {
         jtbl[j] = jtbl[j - 1];
         fsus_p256_jac_madd_ct_arm64(jtbl[j].X.data(), P.x.data(), 1ULL);
+    }
+#elif defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
+    if (use_bmi2) [[likely]] {
+        p256_jac_dbl_n_bmi2(jtbl[1], 1);
+        for (std::size_t j = 2; j < 8; ++j) {
+            jtbl[j] = jtbl[j - 1];
+            p256_jac_madd_ct_bmi2<false>(jtbl[j], P, 1ULL);
+        }
+    } else {
+        jtbl[1] = p256_jac_dbl_ct(jtbl[0]);
+        for (std::size_t j = 2; j < 8; ++j) {
+            jtbl[j] = p256_jac_madd_ct<false>(jtbl[j - 1], P);
+        }
     }
 #else
     jtbl[1] = p256_jac_dbl_ct(jtbl[0]);
@@ -9337,6 +9506,15 @@ template <bool Complete>
     for (std::size_t w = 63; w >= 1; --w) {
 #if defined(__aarch64__)
         fsus_p256_jac_dbl_n_arm64(acc.X.data(), 4);
+#elif defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
+        if (use_bmi2) [[likely]] {
+            p256_jac_dbl_n_bmi2(acc, 4);
+        } else {
+            acc = p256_jac_dbl_ct(acc);
+            acc = p256_jac_dbl_ct(acc);
+            acc = p256_jac_dbl_ct(acc);
+            acc = p256_jac_dbl_ct(acc);
+        }
 #else
         acc = p256_jac_dbl_ct(acc);
         acc = p256_jac_dbl_ct(acc);
@@ -9352,6 +9530,15 @@ template <bool Complete>
         const std::uint64_t nz = (abs_d != 0u) ? 1ULL : 0ULL;
 #if defined(__aarch64__)
         fsus_p256_jac_madd_ct_arm64(acc.X.data(), sel.x.data(), nz);
+#elif defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
+        if (use_bmi2) [[likely]] {
+            p256_jac_madd_ct_bmi2<false>(acc, sel, nz);
+        } else {
+            const P256Jac added = p256_jac_madd_ct<false>(acc, sel);
+            u256_cmov(acc.X, added.X, nz);
+            u256_cmov(acc.Y, added.Y, nz);
+            u256_cmov(acc.Z, added.Z, nz);
+        }
 #else
         const P256Jac added = p256_jac_madd_ct<false>(acc, sel);
         u256_cmov(acc.X, added.X, nz);
@@ -9364,6 +9551,15 @@ template <bool Complete>
     {
 #if defined(__aarch64__)
         fsus_p256_jac_dbl_n_arm64(acc.X.data(), 4);
+#elif defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
+        if (use_bmi2) [[likely]] {
+            p256_jac_dbl_n_bmi2(acc, 4);
+        } else {
+            acc = p256_jac_dbl_ct(acc);
+            acc = p256_jac_dbl_ct(acc);
+            acc = p256_jac_dbl_ct(acc);
+            acc = p256_jac_dbl_ct(acc);
+        }
 #else
         acc = p256_jac_dbl_ct(acc);
         acc = p256_jac_dbl_ct(acc);
@@ -9377,10 +9573,17 @@ template <bool Complete>
         const U256 neg_y = p256_neg(sel.y);
         u256_cmov(sel.y, neg_y, neg);
         const std::uint64_t nz = (abs_d != 0u) ? 1ULL : 0ULL;
-        const P256Jac added = p256_jac_madd_ct<true>(acc, sel);
-        u256_cmov(acc.X, added.X, nz);
-        u256_cmov(acc.Y, added.Y, nz);
-        u256_cmov(acc.Z, added.Z, nz);
+#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
+        if (use_bmi2) [[likely]] {
+            p256_jac_madd_ct_bmi2<true>(acc, sel, nz);
+        } else
+#endif
+        {
+            const P256Jac added = p256_jac_madd_ct<true>(acc, sel);
+            u256_cmov(acc.X, added.X, nz);
+            u256_cmov(acc.Y, added.Y, nz);
+            u256_cmov(acc.Z, added.Z, nz);
+        }
     }
 
     sec::secure_zero(digits.data(), sizeof(digits));
@@ -9523,6 +9726,12 @@ struct P256JacPre {
             tbl.wnaf_g[0].x.data(), q_aff[0].x.data());
         return R;
 #else
+#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
+        if (rsa_x86_has_bmi2_adx()) [[likely]] {
+            p256_shamir_loop_bmi2(R, naf1.data(), naf2.data(), top, tbl.wnaf_g.data(), q_aff.data());
+            return R;
+        }
+#endif
         for (int i = top; i >= 0; --i) {
             if (i < top) R = p256_jac_dbl(R);
             const int d1 = naf1[static_cast<std::size_t>(i)];
@@ -10008,6 +10217,95 @@ inline void fe_add_nc(Fe25519& out, const Fe25519& a, const Fe25519& b) noexcept
 inline void fe_sub_nc(Fe25519& out, const Fe25519& a, const Fe25519& b) noexcept { fe_sub(out, a, b); }
 inline void fe_neg(Fe25519& out, const Fe25519& a) noexcept { fe_sub(out, kFeZero, a); }
 
+#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
+// Wave 20C-2: Pure-u128 inline 4-limb GF(2^255 - 19) mul/sq helpers for fused target("bmi2,adx") loops.
+// Compiled exclusively inside target("bmi2,adx") callers -> emits inline mulxq + adcq with zero ABI calls!
+[[gnu::always_inline]] inline void fe_mul_inline(Fe25519& out, const Fe25519& a, const Fe25519& b) noexcept {
+    __extension__ using u128 = unsigned __int128;
+    u128 c = u128{a[0]} * b[0]; std::uint64_t t0 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128{a[0]} * b[1];     std::uint64_t t1 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128{a[0]} * b[2];     std::uint64_t t2 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128{a[0]} * b[3];     std::uint64_t t3 = static_cast<std::uint64_t>(c); std::uint64_t t4 = static_cast<std::uint64_t>(c >> 64);
+
+    c = u128{a[1]} * b[0] + t1; t1 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128{a[1]} * b[1] + t2; t2 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128{a[1]} * b[2] + t3; t3 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128{a[1]} * b[3] + t4; t4 = static_cast<std::uint64_t>(c); std::uint64_t t5 = static_cast<std::uint64_t>(c >> 64);
+
+    c = u128{a[2]} * b[0] + t2; t2 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128{a[2]} * b[1] + t3; t3 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128{a[2]} * b[2] + t4; t4 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128{a[2]} * b[3] + t5; t5 = static_cast<std::uint64_t>(c); std::uint64_t t6 = static_cast<std::uint64_t>(c >> 64);
+
+    c = u128{a[3]} * b[0] + t3; t3 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128{a[3]} * b[1] + t4; t4 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128{a[3]} * b[2] + t5; t5 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128{a[3]} * b[3] + t6; t6 = static_cast<std::uint64_t>(c); std::uint64_t t7 = static_cast<std::uint64_t>(c >> 64);
+
+    c = u128{t0} + u128{t4} * 38ULL; t0 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128{t1} + u128{t5} * 38ULL; t1 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128{t2} + u128{t6} * 38ULL; t2 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128{t3} + u128{t7} * 38ULL; t3 = static_cast<std::uint64_t>(c);
+    const std::uint64_t top = static_cast<std::uint64_t>(c >> 64) * 38ULL;
+
+    c = u128{t0} + top; t0 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += t1;            t1 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += t2;            t2 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += t3;            t3 = static_cast<std::uint64_t>(c);
+    t0 += static_cast<std::uint64_t>(c >> 64) * 38ULL;
+    out = {t0, t1, t2, t3};
+}
+
+[[gnu::always_inline]] inline void fe_sq_inline(Fe25519& out, const Fe25519& a) noexcept {
+    __extension__ using u128 = unsigned __int128;
+    u128 c = u128{a[0]} * a[1];
+    std::uint64_t r1 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128{a[0]} * a[2]; std::uint64_t r2 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128{a[0]} * a[3]; std::uint64_t r3 = static_cast<std::uint64_t>(c); std::uint64_t r4 = static_cast<std::uint64_t>(c >> 64);
+
+    c = u128{a[1]} * a[2] + r3; r3 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128{a[1]} * a[3] + r4; r4 = static_cast<std::uint64_t>(c); std::uint64_t r5 = static_cast<std::uint64_t>(c >> 64);
+
+    c = u128{a[2]} * a[3] + r5; r5 = static_cast<std::uint64_t>(c); std::uint64_t r6 = static_cast<std::uint64_t>(c >> 64);
+
+    std::uint64_t r7 = r6 >> 63;
+    r6 = (r6 << 1) | (r5 >> 63);
+    r5 = (r5 << 1) | (r4 >> 63);
+    r4 = (r4 << 1) | (r3 >> 63);
+    r3 = (r3 << 1) | (r2 >> 63);
+    r2 = (r2 << 1) | (r1 >> 63);
+    r1 <<= 1;
+
+    c = u128{a[0]} * a[0]; std::uint64_t r0 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += r1; r1 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128{a[1]} * a[1] + r2; r2 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += r3; r3 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128{a[2]} * a[2] + r4; r4 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += r5; r5 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128{a[3]} * a[3] + r6; r6 = static_cast<std::uint64_t>(c); c >>= 64;
+    r7 += static_cast<std::uint64_t>(c);
+
+    c = u128{r0} + u128{r4} * 38ULL; r0 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128{r1} + u128{r5} * 38ULL; r1 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128{r2} + u128{r6} * 38ULL; r2 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += u128{r3} + u128{r7} * 38ULL; r3 = static_cast<std::uint64_t>(c);
+    const std::uint64_t top = static_cast<std::uint64_t>(c >> 64) * 38ULL;
+
+    c = u128{r0} + top; r0 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += r1;            r1 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += r2;            r2 = static_cast<std::uint64_t>(c); c >>= 64;
+    c += r3;            r3 = static_cast<std::uint64_t>(c);
+    r0 += static_cast<std::uint64_t>(c >> 64) * 38ULL;
+    out = {r0, r1, r2, r3};
+}
+
+[[gnu::always_inline]] inline void fe_sqn_inline(Fe25519& out, const Fe25519& a, std::uint64_t count) noexcept {
+    Fe25519 tmp = a;
+    for (std::uint64_t i = 0; i < count; ++i) fe_sq_inline(tmp, tmp);
+    out = tmp;
+}
+#endif
+
 inline void fe_mul(Fe25519& out, const Fe25519& a, const Fe25519& b) noexcept {
 #if defined(__aarch64__)
     fsus_fe25519_mul_arm64(out.data(), a.data(), b.data());
@@ -10124,8 +10422,25 @@ inline void fe_sq(Fe25519& out, const Fe25519& a) noexcept {
 #endif
 }
 
-inline void fe_sq2(Fe25519& out, const Fe25519& a) noexcept {
+template <bool InlineBmi2 = false>
+[[gnu::always_inline]] inline void fe_mul_t(Fe25519& out, const Fe25519& a, const Fe25519& b) noexcept {
+#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
+    if constexpr (InlineBmi2) { fe_mul_inline(out, a, b); return; }
+#endif
+    fe_mul(out, a, b);
+}
+
+template <bool InlineBmi2 = false>
+[[gnu::always_inline]] inline void fe_sq_t(Fe25519& out, const Fe25519& a) noexcept {
+#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
+    if constexpr (InlineBmi2) { fe_sq_inline(out, a); return; }
+#endif
     fe_sq(out, a);
+}
+
+template <bool InlineBmi2 = false>
+[[gnu::always_inline]] inline void fe_sq2_t(Fe25519& out, const Fe25519& a) noexcept {
+    fe_sq_t<InlineBmi2>(out, a);
     fe_add(out, out, out);
 }
 
@@ -10187,10 +10502,45 @@ inline void fe_invert(Fe25519& out, const Fe25519& z) noexcept {
     out = u256_inv_mod_safegcd_ct(fe_to_u256_canon(z), kS62P25519, kInv62P25519, U256{1, 0, 0, 0});
 }
 
+#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
+[[gnu::noinline]] __attribute__((target("bmi2,adx")))
+void fe_pow22523_bmi2(Fe25519& out, const Fe25519& z) noexcept {
+    Fe25519 z2{}, z9{}, z11{}, t0{}, t1{}, t2{}, t3{}, t4{};
+    fe_sq_inline(z2, z);
+    fe_sqn_inline(t0, z2, 2);
+    fe_mul_inline(z9, t0, z);
+    fe_mul_inline(z11, z9, z2);
+    fe_sq_inline(t0, z11);
+    fe_mul_inline(t0, t0, z9);            // 2^5 - 1
+    fe_sqn_inline(t1, t0, 5);
+    fe_mul_inline(t1, t1, t0);            // 2^10 - 1
+    fe_sqn_inline(t2, t1, 10);
+    fe_mul_inline(t2, t2, t1);            // 2^20 - 1
+    fe_sqn_inline(t3, t2, 20);
+    fe_mul_inline(t2, t3, t2);            // 2^40 - 1
+    fe_sqn_inline(t2, t2, 10);
+    fe_mul_inline(t1, t2, t1);            // 2^50 - 1
+    fe_sqn_inline(t2, t1, 50);
+    fe_mul_inline(t2, t2, t1);            // 2^100 - 1
+    fe_sqn_inline(t3, t2, 100);
+    fe_mul_inline(t4, t3, t2);            // 2^200 - 1
+    fe_sqn_inline(t4, t4, 50);
+    fe_mul_inline(t4, t4, t1);            // 2^250 - 1
+    fe_sqn_inline(t4, t4, 2);
+    fe_mul_inline(out, t4, z);            // 2^252 - 3 = (p - 5) / 8
+}
+#endif
+
 inline void fe_pow22523(Fe25519& out, const Fe25519& z) noexcept {
 #if defined(__aarch64__)
     fsus_fe25519_pow22523_arm64(out.data(), z.data());
 #else
+#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
+    if (rsa_x86_has_bmi2_adx()) [[likely]] {
+        fe_pow22523_bmi2(out, z);
+        return;
+    }
+#endif
     Fe25519 z2{}, z9{}, z11{}, t0{}, t1{}, t2{}, t3{}, t4{};
     fe_sq(z2, z);
     fe_sqn(t0, z2, 2);
@@ -10245,46 +10595,51 @@ struct GeP1P1 { Fe25519 X, Y, Z, T; };
 struct GePrecomp { Fe25519 yplusx, yminusx, xy2d; };
 struct GeCached { Fe25519 YplusX, YminusX, Z, T2d; };
 
-inline void ge_p1p1_to_p2(GeP2& r, const GeP1P1& p) noexcept {
-    fe_mul(r.X, p.X, p.T);
-    fe_mul(r.Y, p.Y, p.Z);
-    fe_mul(r.Z, p.Z, p.T);
+template <bool InlineBmi2 = false>
+[[gnu::always_inline]] inline void ge_p1p1_to_p2(GeP2& r, const GeP1P1& p) noexcept {
+    fe_mul_t<InlineBmi2>(r.X, p.X, p.T);
+    fe_mul_t<InlineBmi2>(r.Y, p.Y, p.Z);
+    fe_mul_t<InlineBmi2>(r.Z, p.Z, p.T);
 }
 
-inline void ge_p1p1_to_p3(GeP3& r, const GeP1P1& p) noexcept {
-    fe_mul(r.X, p.X, p.T);
-    fe_mul(r.Y, p.Y, p.Z);
-    fe_mul(r.Z, p.Z, p.T);
-    fe_mul(r.T, p.X, p.Y);
+template <bool InlineBmi2 = false>
+[[gnu::always_inline]] inline void ge_p1p1_to_p3(GeP3& r, const GeP1P1& p) noexcept {
+    fe_mul_t<InlineBmi2>(r.X, p.X, p.T);
+    fe_mul_t<InlineBmi2>(r.Y, p.Y, p.Z);
+    fe_mul_t<InlineBmi2>(r.Z, p.Z, p.T);
+    fe_mul_t<InlineBmi2>(r.T, p.X, p.Y);
 }
 
-inline void ge_p3_to_cached(GeCached& r, const GeP3& p) noexcept {
+template <bool InlineBmi2 = false>
+[[gnu::always_inline]] inline void ge_p3_to_cached(GeCached& r, const GeP3& p) noexcept {
     fe_add(r.YplusX, p.Y, p.X);
     fe_sub(r.YminusX, p.Y, p.X);
     r.Z = p.Z;
-    fe_mul(r.T2d, p.T, kEd2D);
+    fe_mul_t<InlineBmi2>(r.T2d, p.T, kEd2D);
 }
 
-inline void ge_p2_dbl(GeP1P1& r, const GeP2& p) noexcept {
+template <bool InlineBmi2 = false>
+[[gnu::always_inline]] inline void ge_p2_dbl(GeP1P1& r, const GeP2& p) noexcept {
     Fe25519 XX{}, YY{}, B{}, A{}, AA{};
-    fe_sq(XX, p.X);
-    fe_sq(YY, p.Y);
-    fe_sq2(B, p.Z);
+    fe_sq_t<InlineBmi2>(XX, p.X);
+    fe_sq_t<InlineBmi2>(YY, p.Y);
+    fe_sq2_t<InlineBmi2>(B, p.Z);
     fe_add_nc(A, p.X, p.Y);
-    fe_sq(AA, A);
+    fe_sq_t<InlineBmi2>(AA, A);
     fe_add(r.Y, YY, XX);
     fe_sub(r.Z, YY, XX);
     fe_sub_nc(r.X, AA, r.Y);
     fe_sub_nc(r.T, B, r.Z);
 }
 
-inline void ge_madd(GeP1P1& r, const GeP3& p, const GePrecomp& q) noexcept {
+template <bool InlineBmi2 = false>
+[[gnu::always_inline]] inline void ge_madd(GeP1P1& r, const GeP3& p, const GePrecomp& q) noexcept {
     Fe25519 t0{}, t1{}, A{}, B{}, C{}, D{};
     fe_add_nc(t0, p.Y, p.X);
     fe_sub_nc(t1, p.Y, p.X);
-    fe_mul(A, t0, q.yplusx);
-    fe_mul(B, t1, q.yminusx);
-    fe_mul(C, q.xy2d, p.T);
+    fe_mul_t<InlineBmi2>(A, t0, q.yplusx);
+    fe_mul_t<InlineBmi2>(B, t1, q.yminusx);
+    fe_mul_t<InlineBmi2>(C, q.xy2d, p.T);
     fe_add_nc(D, p.Z, p.Z);
     fe_sub_nc(r.X, A, B);
     fe_add_nc(r.Y, A, B);
@@ -10292,13 +10647,14 @@ inline void ge_madd(GeP1P1& r, const GeP3& p, const GePrecomp& q) noexcept {
     fe_sub_nc(r.T, D, C);
 }
 
-inline void ge_msub(GeP1P1& r, const GeP3& p, const GePrecomp& q) noexcept {
+template <bool InlineBmi2 = false>
+[[gnu::always_inline]] inline void ge_msub(GeP1P1& r, const GeP3& p, const GePrecomp& q) noexcept {
     Fe25519 t0{}, t1{}, A{}, B{}, C{}, D{};
     fe_add_nc(t0, p.Y, p.X);
     fe_sub_nc(t1, p.Y, p.X);
-    fe_mul(A, t0, q.yminusx);
-    fe_mul(B, t1, q.yplusx);
-    fe_mul(C, q.xy2d, p.T);
+    fe_mul_t<InlineBmi2>(A, t0, q.yminusx);
+    fe_mul_t<InlineBmi2>(B, t1, q.yplusx);
+    fe_mul_t<InlineBmi2>(C, q.xy2d, p.T);
     fe_add_nc(D, p.Z, p.Z);
     fe_sub_nc(r.X, A, B);
     fe_add_nc(r.Y, A, B);
@@ -10306,14 +10662,15 @@ inline void ge_msub(GeP1P1& r, const GeP3& p, const GePrecomp& q) noexcept {
     fe_add_nc(r.T, D, C);
 }
 
-inline void ge_add(GeP1P1& r, const GeP3& p, const GeCached& q) noexcept {
+template <bool InlineBmi2 = false>
+[[gnu::always_inline]] inline void ge_add(GeP1P1& r, const GeP3& p, const GeCached& q) noexcept {
     Fe25519 t0{}, t1{}, A{}, B{}, C{}, D{};
     fe_add_nc(t0, p.Y, p.X);
     fe_sub_nc(t1, p.Y, p.X);
-    fe_mul(A, t0, q.YplusX);
-    fe_mul(B, t1, q.YminusX);
-    fe_mul(C, q.T2d, p.T);
-    fe_mul(D, p.Z, q.Z);
+    fe_mul_t<InlineBmi2>(A, t0, q.YplusX);
+    fe_mul_t<InlineBmi2>(B, t1, q.YminusX);
+    fe_mul_t<InlineBmi2>(C, q.T2d, p.T);
+    fe_mul_t<InlineBmi2>(D, p.Z, q.Z);
     fe_add_nc(D, D, D);
     fe_sub_nc(r.X, A, B);
     fe_add_nc(r.Y, A, B);
@@ -10321,14 +10678,15 @@ inline void ge_add(GeP1P1& r, const GeP3& p, const GeCached& q) noexcept {
     fe_sub_nc(r.T, D, C);
 }
 
-inline void ge_sub(GeP1P1& r, const GeP3& p, const GeCached& q) noexcept {
+template <bool InlineBmi2 = false>
+[[gnu::always_inline]] inline void ge_sub(GeP1P1& r, const GeP3& p, const GeCached& q) noexcept {
     Fe25519 t0{}, t1{}, A{}, B{}, C{}, D{};
     fe_add_nc(t0, p.Y, p.X);
     fe_sub_nc(t1, p.Y, p.X);
-    fe_mul(A, t0, q.YminusX);
-    fe_mul(B, t1, q.YplusX);
-    fe_mul(C, q.T2d, p.T);
-    fe_mul(D, p.Z, q.Z);
+    fe_mul_t<InlineBmi2>(A, t0, q.YminusX);
+    fe_mul_t<InlineBmi2>(B, t1, q.YplusX);
+    fe_mul_t<InlineBmi2>(C, q.T2d, p.T);
+    fe_mul_t<InlineBmi2>(D, p.Z, q.Z);
     fe_add_nc(D, D, D);
     fe_sub_nc(r.X, A, B);
     fe_add_nc(r.Y, A, B);
@@ -10439,6 +10797,59 @@ struct Ed25519BaseTable {
     }
 };
 
+#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
+// Wave 20C-2: Fused target("bmi2,adx,avx2") CT Ed25519 fixed-base scalar mul:
+// AVX2 3-YMM CT table select + 364 inline BMI2/ADX fe_mul ops (zero per-op ABI calls!).
+[[nodiscard]] [[gnu::noinline]] __attribute__((target("bmi2,adx,avx2")))
+GeP3 ed_scalarmult_base_ct_bmi2(const Ed25519BaseTable& tbl, const std::uint64_t sw[4]) noexcept {
+    GeP3 h{kFeZero, kFeOne, kFeOne, kFeZero};
+    GeP1P1 r{};
+    std::uint32_t carry = 0;
+    for (std::size_t w = 0; w < 51; ++w) {
+        const std::size_t bit = w * 5;
+        const std::size_t wi = bit >> 6;
+        const std::size_t bi = bit & 63u;
+        std::uint64_t raw = sw[wi] >> bi;
+        if (bi > 59 && wi + 1 < 4) raw |= sw[wi + 1] << (64u - bi);
+        const std::uint32_t val = static_cast<std::uint32_t>(raw & 31ULL) + carry;
+        const std::uint32_t neg = (val > 16u) ? 1u : 0u;
+        carry = neg;
+        const std::uint32_t abs_d = neg ? (32u - val) : val;
+
+        GePrecomp q{kFeOne, kFeOne, kFeZero};
+        __m256i yp = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q.yplusx.data()));
+        __m256i ym = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q.yminusx.data()));
+        __m256i xy = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(q.xy2d.data()));
+        for (std::size_t j = 0; j < 16; ++j) {
+            const std::int64_t m64 = static_cast<std::int64_t>(
+                hide_ct_mask(0ULL - static_cast<std::uint64_t>(abs_d == static_cast<std::uint32_t>(j + 1))));
+            const __m256i mv = _mm256_set1_epi64x(m64);
+            const GePrecomp& e = tbl.win[w][j];
+            yp = _mm256_blendv_epi8(yp, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(e.yplusx.data())), mv);
+            ym = _mm256_blendv_epi8(ym, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(e.yminusx.data())), mv);
+            xy = _mm256_blendv_epi8(xy, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(e.xy2d.data())), mv);
+        }
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(q.yplusx.data()), yp);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(q.yminusx.data()), ym);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(q.xy2d.data()), xy);
+        fe_cswap(q.yplusx, q.yminusx, neg);
+        Fe25519 neg_xy2d{};
+        fe_neg(neg_xy2d, q.xy2d);
+        fe_cmov(q.xy2d, neg_xy2d, neg);
+
+        ge_madd<true>(r, h, q);
+        ge_p1p1_to_p3<true>(h, r);
+    }
+    GePrecomp q_top{kFeOne, kFeOne, kFeZero};
+    fe_cmov(q_top.yplusx, tbl.top_carry.yplusx, carry);
+    fe_cmov(q_top.yminusx, tbl.top_carry.yminusx, carry);
+    fe_cmov(q_top.xy2d, tbl.top_carry.xy2d, carry);
+    ge_madd<true>(r, h, q_top);
+    ge_p1p1_to_p3<true>(h, r);
+    return h;
+}
+#endif
+
 // Constant-time fixed-base scalar mul s * B (requires s < 2^255; 51-window 5-bit signed Booth, 0 doublings!)
 [[nodiscard]] inline GeP3 ed_scalarmult_base_ct(std::span<const std::uint8_t, 32> s_le) noexcept {
     const auto& tbl = Ed25519BaseTable::instance();
@@ -10448,6 +10859,11 @@ struct Ed25519BaseTable {
         read_u64_le(s_le.data() + 16),
         read_u64_le(s_le.data() + 24),
     };
+#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
+    if (rsa_x86_has_bmi2_adx() && p256_x86_has_avx2()) [[likely]] {
+        return ed_scalarmult_base_ct_bmi2(tbl, sw);
+    }
+#endif
 
     auto select_ct = [&](std::size_t pos, std::uint32_t abs_b, std::uint64_t neg) noexcept -> GePrecomp {
         GePrecomp q{kFeOne, kFeOne, kFeZero};
@@ -11006,6 +11422,81 @@ inline void u130_wnaf(const U256& s, std::array<std::int8_t, 132>& out, bool neg
     }
 }
 
+template <bool InlineBmi2 = false>
+[[gnu::always_inline]] inline void ed_precomp4_t(const GeP3& pt, std::array<GeCached, 4>& odd) noexcept {
+    ge_p3_to_cached<InlineBmi2>(odd[0], pt);
+    GeP1P1 t{};
+    ge_p2_dbl<InlineBmi2>(t, GeP2{pt.X, pt.Y, pt.Z});
+    GeP3 p2{};
+    ge_p1p1_to_p3<InlineBmi2>(p2, t);
+    GeCached p2_c{};
+    ge_p3_to_cached<InlineBmi2>(p2_c, p2);
+    GeP3 cur = pt;
+    for (std::size_t j = 1; j < 4; ++j) {
+        ge_add<InlineBmi2>(t, cur, p2_c);
+        ge_p1p1_to_p3<InlineBmi2>(cur, t);
+        ge_p3_to_cached<InlineBmi2>(odd[j], cur);
+    }
+}
+
+#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
+// Wave 20C-2: Fused target("bmi2,adx") Ed25519 4-stream Antipa verification loop (~1,200 field ops, 0 ABI calls!)
+[[gnu::noinline]] __attribute__((target("bmi2,adx")))
+void ed_antipa_loop_bmi2(
+    GeP2& P,
+    const Ed25519BaseTable& tbl,
+    const GeP3& A,
+    const GeP3& R_pt,
+    const std::array<std::int8_t, 132>& naf_wlo,
+    const std::array<std::int8_t, 132>& naf_whi,
+    const std::array<std::int8_t, 132>& naf_v2,
+    const std::array<std::int8_t, 132>& naf_v1,
+    int top) noexcept {
+    std::array<GeCached, 4> a_odd{}, r_odd{};
+    ed_precomp4_t<true>(A, a_odd);
+    ed_precomp4_t<true>(R_pt, r_odd);
+
+    GeP1P1 t{};
+    for (int i = top; i >= 0; --i) {
+        const auto ui = static_cast<std::size_t>(i);
+        const int d0 = naf_wlo[ui], d1 = naf_whi[ui], d2 = naf_v2[ui], d3 = naf_v1[ui];
+        GeP3 R3{kFeZero, kFeOne, kFeOne, kFeZero};
+        if (i < top) {
+            ge_p2_dbl<true>(t, P);
+            if ((d0 | d1 | d2 | d3) == 0) {
+                ge_p1p1_to_p2<true>(P, t);
+                continue;
+            }
+            ge_p1p1_to_p3<true>(R3, t);
+        }
+        bool added = false;
+        if (d0 != 0) {
+            if (d0 > 0) ge_madd<true>(t, R3, tbl.wnaf_b[static_cast<std::size_t>(d0 >> 1)]);
+            else        ge_msub<true>(t, R3, tbl.wnaf_b[static_cast<std::size_t>((-d0) >> 1)]);
+            added = true;
+        }
+        if (d1 != 0) {
+            if (added) ge_p1p1_to_p3<true>(R3, t);
+            if (d1 > 0) ge_madd<true>(t, R3, tbl.wnaf_b128[static_cast<std::size_t>(d1 >> 1)]);
+            else        ge_msub<true>(t, R3, tbl.wnaf_b128[static_cast<std::size_t>((-d1) >> 1)]);
+            added = true;
+        }
+        if (d2 != 0) {
+            if (added) ge_p1p1_to_p3<true>(R3, t);
+            if (d2 > 0) ge_add<true>(t, R3, a_odd[static_cast<std::size_t>(d2 >> 1)]);
+            else        ge_sub<true>(t, R3, a_odd[static_cast<std::size_t>((-d2) >> 1)]);
+            added = true;
+        }
+        if (d3 != 0) {
+            if (added) ge_p1p1_to_p3<true>(R3, t);
+            if (d3 > 0) ge_add<true>(t, R3, r_odd[static_cast<std::size_t>(d3 >> 1)]);
+            else        ge_sub<true>(t, R3, r_odd[static_cast<std::size_t>((-d3) >> 1)]);
+        }
+        ge_p1p1_to_p2<true>(P, t);
+    }
+}
+#endif
+
 [[nodiscard]] inline bool ed_antipa_verify_4stream(
     const U256& S, const GeP3& A, const GeP3& R_pt, const EdAntipaSplit& sp) noexcept {
     const auto& tbl = Ed25519BaseTable::instance();
@@ -11039,62 +11530,54 @@ inline void u130_wnaf(const U256& s, std::array<std::int8_t, 132>& out, bool neg
     };
     fsus_ed25519_antipa_loop_arm64(P.X.data(), &args);
 #else
-    auto precomp4 = [](const GeP3& pt, std::array<GeCached, 4>& odd) noexcept {
-        ge_p3_to_cached(odd[0], pt);
-        GeP1P1 t{};
-        ge_p2_dbl(t, GeP2{pt.X, pt.Y, pt.Z});
-        GeP3 p2{};
-        ge_p1p1_to_p3(p2, t);
-        GeCached p2_c{};
-        ge_p3_to_cached(p2_c, p2);
-        GeP3 cur = pt;
-        for (std::size_t j = 1; j < 4; ++j) {
-            ge_add(t, cur, p2_c);
-            ge_p1p1_to_p3(cur, t);
-            ge_p3_to_cached(odd[j], cur);
-        }
-    };
-    std::array<GeCached, 4> a_odd{}, r_odd{};
-    precomp4(A, a_odd);
-    precomp4(R_pt, r_odd);
+#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
+    if (rsa_x86_has_bmi2_adx()) [[likely]] {
+        ed_antipa_loop_bmi2(P, tbl, A, R_pt, naf_wlo, naf_whi, naf_v2, naf_v1, top);
+    } else
+#endif
+    {
+        std::array<GeCached, 4> a_odd{}, r_odd{};
+        ed_precomp4_t<false>(A, a_odd);
+        ed_precomp4_t<false>(R_pt, r_odd);
 
-    GeP1P1 t{};
-    for (int i = top; i >= 0; --i) {
-        const auto ui = static_cast<std::size_t>(i);
-        const int d0 = naf_wlo[ui], d1 = naf_whi[ui], d2 = naf_v2[ui], d3 = naf_v1[ui];
-        GeP3 R3{kFeZero, kFeOne, kFeOne, kFeZero};
-        if (i < top) {
-            ge_p2_dbl(t, P);
-            if ((d0 | d1 | d2 | d3) == 0) {
-                ge_p1p1_to_p2(P, t);
-                continue;
+        GeP1P1 t{};
+        for (int i = top; i >= 0; --i) {
+            const auto ui = static_cast<std::size_t>(i);
+            const int d0 = naf_wlo[ui], d1 = naf_whi[ui], d2 = naf_v2[ui], d3 = naf_v1[ui];
+            GeP3 R3{kFeZero, kFeOne, kFeOne, kFeZero};
+            if (i < top) {
+                ge_p2_dbl(t, P);
+                if ((d0 | d1 | d2 | d3) == 0) {
+                    ge_p1p1_to_p2(P, t);
+                    continue;
+                }
+                ge_p1p1_to_p3(R3, t);
             }
-            ge_p1p1_to_p3(R3, t);
+            bool added = false;
+            if (d0 != 0) {
+                if (d0 > 0) ge_madd(t, R3, tbl.wnaf_b[static_cast<std::size_t>(d0 >> 1)]);
+                else        ge_msub(t, R3, tbl.wnaf_b[static_cast<std::size_t>((-d0) >> 1)]);
+                added = true;
+            }
+            if (d1 != 0) {
+                if (added) ge_p1p1_to_p3(R3, t);
+                if (d1 > 0) ge_madd(t, R3, tbl.wnaf_b128[static_cast<std::size_t>(d1 >> 1)]);
+                else        ge_msub(t, R3, tbl.wnaf_b128[static_cast<std::size_t>((-d1) >> 1)]);
+                added = true;
+            }
+            if (d2 != 0) {
+                if (added) ge_p1p1_to_p3(R3, t);
+                if (d2 > 0) ge_add(t, R3, a_odd[static_cast<std::size_t>(d2 >> 1)]);
+                else        ge_sub(t, R3, a_odd[static_cast<std::size_t>((-d2) >> 1)]);
+                added = true;
+            }
+            if (d3 != 0) {
+                if (added) ge_p1p1_to_p3(R3, t);
+                if (d3 > 0) ge_add(t, R3, r_odd[static_cast<std::size_t>(d3 >> 1)]);
+                else        ge_sub(t, R3, r_odd[static_cast<std::size_t>((-d3) >> 1)]);
+            }
+            ge_p1p1_to_p2(P, t);
         }
-        bool added = false;
-        if (d0 != 0) {
-            if (d0 > 0) ge_madd(t, R3, tbl.wnaf_b[static_cast<std::size_t>(d0 >> 1)]);
-            else        ge_msub(t, R3, tbl.wnaf_b[static_cast<std::size_t>((-d0) >> 1)]);
-            added = true;
-        }
-        if (d1 != 0) {
-            if (added) ge_p1p1_to_p3(R3, t);
-            if (d1 > 0) ge_madd(t, R3, tbl.wnaf_b128[static_cast<std::size_t>(d1 >> 1)]);
-            else        ge_msub(t, R3, tbl.wnaf_b128[static_cast<std::size_t>((-d1) >> 1)]);
-            added = true;
-        }
-        if (d2 != 0) {
-            if (added) ge_p1p1_to_p3(R3, t);
-            if (d2 > 0) ge_add(t, R3, a_odd[static_cast<std::size_t>(d2 >> 1)]);
-            else        ge_sub(t, R3, a_odd[static_cast<std::size_t>((-d2) >> 1)]);
-            added = true;
-        }
-        if (d3 != 0) {
-            if (added) ge_p1p1_to_p3(R3, t);
-            if (d3 > 0) ge_add(t, R3, r_odd[static_cast<std::size_t>(d3 >> 1)]);
-            else        ge_sub(t, R3, r_odd[static_cast<std::size_t>((-d3) >> 1)]);
-        }
-        ge_p1p1_to_p2(P, t);
     }
 #endif
     // Check P == O = (0 : Z : Z) in projective coordinates with Z != 0 (zero inversion!)
@@ -11249,14 +11732,14 @@ bool ed25519_verify(
 // ============================================================================
 namespace {
 
-std::array<std::uint8_t, 32> x25519_scalarmult(
+#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
+// Wave 20C-2: Fused target("bmi2,adx") constant-time X25519 Montgomery ladder (eliminates 2,295 ABI calls!)
+[[gnu::noinline]] __attribute__((target("bmi2,adx")))
+void x25519_ladder_bmi2(
+    Fe25519& x2,
+    Fe25519& z2,
     std::span<const std::uint8_t, 32> scalar_in,
-    std::span<const std::uint8_t, 32> u_in) noexcept {
-    const Fe25519 x1 = fe_from_bytes(u_in);
-    Fe25519 x2{}, z2{};
-#if defined(__aarch64__)
-    fsus_x25519_ladder_arm64(x2.data(), z2.data(), scalar_in.data(), x1.data());
-#else
+    const Fe25519& x1) noexcept {
     std::array<std::uint8_t, 32> k{};
     std::memcpy(k.data(), scalar_in.data(), 32);
     k[0] &= 248u;
@@ -11278,27 +11761,87 @@ std::array<std::uint8_t, 32> x25519_scalarmult(
         swap = kt;
 
         fe_add_nc(a, x2, z2);
-        fe_sq(aa, a);
+        fe_sq_inline(aa, a);
         fe_sub_nc(b, x2, z2);
-        fe_sq(bb, b);
+        fe_sq_inline(bb, b);
         fe_sub_nc(e, aa, bb);
         fe_add_nc(c, x3, z3);
         fe_sub_nc(d, x3, z3);
-        fe_mul(da, d, a);
-        fe_mul(cb, c, b);
+        fe_mul_inline(da, d, a);
+        fe_mul_inline(cb, c, b);
         fe_add_nc(t0, da, cb);
-        fe_sq(x3, t0);
+        fe_sq_inline(x3, t0);
         fe_sub_nc(t1, da, cb);
-        fe_sq(t1, t1);
-        fe_mul(z3, x1, t1);
-        fe_mul(x2, aa, bb);
+        fe_sq_inline(t1, t1);
+        fe_mul_inline(z3, x1, t1);
+        fe_mul_inline(x2, aa, bb);
         fe_mul_a24(t0, e);
         fe_add_nc(t0, aa, t0);
-        fe_mul(z2, e, t0);
+        fe_mul_inline(z2, e, t0);
     }
     fe_cswap(x2, x3, swap);
     fe_cswap(z2, z3, swap);
     sec::secure_zero(k);
+}
+#endif
+
+std::array<std::uint8_t, 32> x25519_scalarmult(
+    std::span<const std::uint8_t, 32> scalar_in,
+    std::span<const std::uint8_t, 32> u_in) noexcept {
+    const Fe25519 x1 = fe_from_bytes(u_in);
+    Fe25519 x2{}, z2{};
+#if defined(__aarch64__)
+    fsus_x25519_ladder_arm64(x2.data(), z2.data(), scalar_in.data(), x1.data());
+#else
+#if defined(__x86_64__) && (defined(__clang__) || defined(__GNUC__))
+    if (rsa_x86_has_bmi2_adx()) [[likely]] {
+        x25519_ladder_bmi2(x2, z2, scalar_in, x1);
+    } else
+#endif
+    {
+        std::array<std::uint8_t, 32> k{};
+        std::memcpy(k.data(), scalar_in.data(), 32);
+        k[0] &= 248u;
+        k[31] &= 127u;
+        k[31] |= 64u;
+
+        x2 = kFeOne;
+        z2 = kFeZero;
+        Fe25519 x3 = x1;
+        Fe25519 z3 = kFeOne;
+
+        std::uint64_t swap = 0;
+        Fe25519 a{}, aa{}, b{}, bb{}, e{}, c{}, d{}, da{}, cb{}, t0{}, t1{};
+        for (int t = 254; t >= 0; --t) {
+            const std::uint64_t kt = (k[static_cast<std::size_t>(t >> 3)] >> (t & 7)) & 1u;
+            swap ^= kt;
+            fe_cswap(x2, x3, swap);
+            fe_cswap(z2, z3, swap);
+            swap = kt;
+
+            fe_add_nc(a, x2, z2);
+            fe_sq(aa, a);
+            fe_sub_nc(b, x2, z2);
+            fe_sq(bb, b);
+            fe_sub_nc(e, aa, bb);
+            fe_add_nc(c, x3, z3);
+            fe_sub_nc(d, x3, z3);
+            fe_mul(da, d, a);
+            fe_mul(cb, c, b);
+            fe_add_nc(t0, da, cb);
+            fe_sq(x3, t0);
+            fe_sub_nc(t1, da, cb);
+            fe_sq(t1, t1);
+            fe_mul(z3, x1, t1);
+            fe_mul(x2, aa, bb);
+            fe_mul_a24(t0, e);
+            fe_add_nc(t0, aa, t0);
+            fe_mul(z2, e, t0);
+        }
+        fe_cswap(x2, x3, swap);
+        fe_cswap(z2, z3, swap);
+        sec::secure_zero(k);
+    }
 #endif
 
     Fe25519 z2_inv{}, res{};

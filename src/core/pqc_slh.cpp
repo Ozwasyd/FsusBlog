@@ -123,6 +123,7 @@ extern "C" void fsus_slh_wots_verify_x3_arm64(
     std::uint8_t tmp_1224[1224], const std::uint32_t* packed_chains, std::uint32_t count) noexcept;
 #endif
 #if defined(__x86_64__)
+extern "C" void fsus_keccak_f1600_x4_avx2(std::uint64_t state_x4[100]) noexcept;
 extern "C" void fsus_keccak_f1600_x8_avx512(std::uint64_t state_x8[200]) noexcept;
 #endif
 
@@ -156,15 +157,30 @@ namespace {
 #endif
 
 #if defined(__x86_64__)
+#if !defined(__AVX2__)
+inline const bool kSlhX86HasAvx2 = []() noexcept -> bool {
+    __builtin_cpu_init();
+    return __builtin_cpu_supports("avx2") != 0;
+}();
+#endif
+[[nodiscard]] inline bool slh_x86_has_avx2() noexcept {
+#if defined(__AVX2__)
+    return true;
+#else
+    return kSlhX86HasAvx2;
+#endif
+}
+#if !defined(__AVX512F__)
+inline const bool kSlhX86HasAvx512f = []() noexcept -> bool {
+    __builtin_cpu_init();
+    return __builtin_cpu_supports("avx512f") != 0;
+}();
+#endif
 [[nodiscard]] inline bool slh_x86_has_avx512f() noexcept {
 #if defined(__AVX512F__)
     return true;
 #else
-    static const bool ok = []() noexcept -> bool {
-        __builtin_cpu_init();
-        return __builtin_cpu_supports("avx512f") != 0;
-    }();
-    return ok;
+    return kSlhX86HasAvx512f;
 #endif
 }
 #endif
@@ -343,6 +359,245 @@ inline void slh_wots_chain_x8_avx512(
     sec::secure_zero(r2, sizeof(r2));
 }
 
+// Wave 20C-2: Fused 16-step (PRF + 15 F-chain steps) 4-way AVX2 WOTS+ chain kernel!
+// Keeps st[100] (800 B) hot in L1d, eliminating 15/16 Shake4x setups, buffer scrubs & address reloads.
+inline void slh_wots_chain_x4_avx2(
+    const std::uint8_t pk_seed[24],
+    const std::uint8_t sk_seed[24],
+    const Adrs prf_adrs[4],
+    const Adrs hash_adrs[4],
+    std::uint8_t* const out[4]) noexcept {
+    alignas(32) std::uint64_t st[100]{};
+    const std::uint64_t pk0 = read_u64_le(pk_seed + 0);
+    const std::uint64_t pk1 = read_u64_le(pk_seed + 8);
+    const std::uint64_t pk2 = read_u64_le(pk_seed + 16);
+    const std::uint64_t sk0 = read_u64_le(sk_seed + 0);
+    const std::uint64_t sk1 = read_u64_le(sk_seed + 8);
+    const std::uint64_t sk2 = read_u64_le(sk_seed + 16);
+
+    // Step 0: PRF(pk_seed || prf_adrs || sk_seed) -> initial chain values
+    for (int k = 0; k < 4; ++k) {
+        st[0 * 4 + k] = pk0;
+        st[1 * 4 + k] = pk1;
+        st[2 * 4 + k] = pk2;
+        st[3 * 4 + k] = read_u64_le(prf_adrs[k].data() + 0);
+        st[4 * 4 + k] = read_u64_le(prf_adrs[k].data() + 8);
+        st[5 * 4 + k] = read_u64_le(prf_adrs[k].data() + 16);
+        st[6 * 4 + k] = read_u64_le(prf_adrs[k].data() + 24);
+        st[7 * 4 + k] = sk0;
+        st[8 * 4 + k] = sk1;
+        st[9 * 4 + k] = sk2;
+        st[10 * 4 + k] = 0x1FULL;
+        st[16 * 4 + k] = (0x80ULL << 56);
+    }
+    fsus_keccak_f1600_x4_avx2(st);
+
+    std::uint64_t ha0[4], ha1[4], ha2[4], ha3_base[4];
+    std::uint64_t r0[4], r1[4], r2[4];
+    for (int k = 0; k < 4; ++k) {
+        ha0[k] = read_u64_le(hash_adrs[k].data() + 0);
+        ha1[k] = read_u64_le(hash_adrs[k].data() + 8);
+        ha2[k] = read_u64_le(hash_adrs[k].data() + 16);
+        ha3_base[k] = read_u64_le(hash_adrs[k].data() + 24) & 0x00000000FFFFFFFFULL;
+        r0[k] = st[0 * 4 + k];
+        r1[k] = st[1 * 4 + k];
+        r2[k] = st[2 * 4 + k];
+    }
+
+    // Steps 0..14: F(pk_seed || hash_adrs(hash=s) || r)
+    for (std::uint64_t s = 0; s < kW - 1; ++s) {
+        std::memset(st + 11 * 4, 0, 5 * 4 * sizeof(std::uint64_t));
+        std::memset(st + 17 * 4, 0, 8 * 4 * sizeof(std::uint64_t));
+        const std::uint64_t s_be = s << 56;
+        for (int k = 0; k < 4; ++k) {
+            st[0 * 4 + k] = pk0;
+            st[1 * 4 + k] = pk1;
+            st[2 * 4 + k] = pk2;
+            st[3 * 4 + k] = ha0[k];
+            st[4 * 4 + k] = ha1[k];
+            st[5 * 4 + k] = ha2[k];
+            st[6 * 4 + k] = ha3_base[k] | s_be;
+            st[7 * 4 + k] = r0[k];
+            st[8 * 4 + k] = r1[k];
+            st[9 * 4 + k] = r2[k];
+            st[10 * 4 + k] = 0x1FULL;
+            st[16 * 4 + k] = (0x80ULL << 56);
+        }
+        fsus_keccak_f1600_x4_avx2(st);
+        for (int k = 0; k < 4; ++k) {
+            r0[k] = st[0 * 4 + k];
+            r1[k] = st[1 * 4 + k];
+            r2[k] = st[2 * 4 + k];
+        }
+    }
+
+    for (int k = 0; k < 4; ++k) {
+        write_u64_le(out[k] + 0,  r0[k]);
+        write_u64_le(out[k] + 8,  r1[k]);
+        write_u64_le(out[k] + 16, r2[k]);
+    }
+    sec::secure_zero(st, sizeof(st));
+    sec::secure_zero(r0, sizeof(r0));
+    sec::secure_zero(r1, sizeof(r1));
+    sec::secure_zero(r2, sizeof(r2));
+}
+
+// Wave 20C-2: Fused 8-way AVX-512 FORS leaf batch (PRF -> F in one L1d st[200], zero sk8 buffer, 1 epilogue scrub!).
+inline void slh_fors_leaves_x8_avx512(
+    const std::uint8_t pk_seed[24],
+    const std::uint8_t sk_seed[24],
+    const Adrs& prf_adrs_base,
+    const Adrs& tree_adrs_base,
+    std::uint32_t base_tree_idx,
+    Node* out,
+    std::uint32_t count) noexcept {
+    alignas(64) std::uint64_t st[200]{};
+    const std::uint64_t pk0 = read_u64_le(pk_seed + 0);
+    const std::uint64_t pk1 = read_u64_le(pk_seed + 8);
+    const std::uint64_t pk2 = read_u64_le(pk_seed + 16);
+    const std::uint64_t sk0 = read_u64_le(sk_seed + 0);
+    const std::uint64_t sk1 = read_u64_le(sk_seed + 8);
+    const std::uint64_t sk2 = read_u64_le(sk_seed + 16);
+    const std::uint64_t a0  = read_u64_le(prf_adrs_base.data() + 0);
+    const std::uint64_t a1  = read_u64_le(prf_adrs_base.data() + 8);
+    const std::uint64_t pa2 = read_u64_le(prf_adrs_base.data() + 16);
+    const std::uint64_t fa2 = read_u64_le(tree_adrs_base.data() + 16);
+    std::uint64_t r0[8], r1[8], r2[8];
+    std::uint64_t w6[8];
+
+    for (std::uint32_t j = 0; j < count; j += 8) {
+        if (j != 0) {
+            std::memset(st + 11 * 8, 0, 5 * 8 * sizeof(std::uint64_t));
+            std::memset(st + 17 * 8, 0, 8 * 8 * sizeof(std::uint64_t));
+        }
+        for (int k = 0; k < 8; ++k) {
+            w6[k] = static_cast<std::uint64_t>(std::byteswap(base_tree_idx + j + static_cast<std::uint32_t>(k))) << 32;
+            st[0 * 8 + k] = pk0;
+            st[1 * 8 + k] = pk1;
+            st[2 * 8 + k] = pk2;
+            st[3 * 8 + k] = a0;
+            st[4 * 8 + k] = a1;
+            st[5 * 8 + k] = pa2;
+            st[6 * 8 + k] = w6[k];
+            st[7 * 8 + k] = sk0;
+            st[8 * 8 + k] = sk1;
+            st[9 * 8 + k] = sk2;
+            st[10 * 8 + k] = 0x1FULL;
+            st[16 * 8 + k] = (0x80ULL << 56);
+        }
+        fsus_keccak_f1600_x8_avx512(st);
+        for (int k = 0; k < 8; ++k) {
+            r0[k] = st[0 * 8 + k];
+            r1[k] = st[1 * 8 + k];
+            r2[k] = st[2 * 8 + k];
+        }
+        std::memset(st + 11 * 8, 0, 5 * 8 * sizeof(std::uint64_t));
+        std::memset(st + 17 * 8, 0, 8 * 8 * sizeof(std::uint64_t));
+        for (int k = 0; k < 8; ++k) {
+            st[0 * 8 + k] = pk0;
+            st[1 * 8 + k] = pk1;
+            st[2 * 8 + k] = pk2;
+            st[3 * 8 + k] = a0;
+            st[4 * 8 + k] = a1;
+            st[5 * 8 + k] = fa2;
+            st[6 * 8 + k] = w6[k];
+            st[7 * 8 + k] = r0[k];
+            st[8 * 8 + k] = r1[k];
+            st[9 * 8 + k] = r2[k];
+            st[10 * 8 + k] = 0x1FULL;
+            st[16 * 8 + k] = (0x80ULL << 56);
+        }
+        fsus_keccak_f1600_x8_avx512(st);
+        for (int k = 0; k < 8; ++k) {
+            write_u64_le(out[j + static_cast<std::uint32_t>(k)].data() + 0,  st[0 * 8 + k]);
+            write_u64_le(out[j + static_cast<std::uint32_t>(k)].data() + 8,  st[1 * 8 + k]);
+            write_u64_le(out[j + static_cast<std::uint32_t>(k)].data() + 16, st[2 * 8 + k]);
+        }
+    }
+    sec::secure_zero(st, sizeof(st));
+    sec::secure_zero(r0, sizeof(r0));
+    sec::secure_zero(r1, sizeof(r1));
+    sec::secure_zero(r2, sizeof(r2));
+}
+
+// Wave 20C-2: Fused 4-way AVX2 FORS leaf batch (PRF -> F in one L1d st[100], zero sk4 buffer, 1 epilogue scrub!).
+inline void slh_fors_leaves_x4_avx2(
+    const std::uint8_t pk_seed[24],
+    const std::uint8_t sk_seed[24],
+    const Adrs& prf_adrs_base,
+    const Adrs& tree_adrs_base,
+    std::uint32_t base_tree_idx,
+    Node* out,
+    std::uint32_t count) noexcept {
+    alignas(32) std::uint64_t st[100]{};
+    const std::uint64_t pk0 = read_u64_le(pk_seed + 0);
+    const std::uint64_t pk1 = read_u64_le(pk_seed + 8);
+    const std::uint64_t pk2 = read_u64_le(pk_seed + 16);
+    const std::uint64_t sk0 = read_u64_le(sk_seed + 0);
+    const std::uint64_t sk1 = read_u64_le(sk_seed + 8);
+    const std::uint64_t sk2 = read_u64_le(sk_seed + 16);
+    const std::uint64_t a0  = read_u64_le(prf_adrs_base.data() + 0);
+    const std::uint64_t a1  = read_u64_le(prf_adrs_base.data() + 8);
+    const std::uint64_t pa2 = read_u64_le(prf_adrs_base.data() + 16);
+    const std::uint64_t fa2 = read_u64_le(tree_adrs_base.data() + 16);
+    std::uint64_t r0[4], r1[4], r2[4];
+    std::uint64_t w6[4];
+
+    for (std::uint32_t j = 0; j < count; j += 4) {
+        if (j != 0) {
+            std::memset(st + 11 * 4, 0, 5 * 4 * sizeof(std::uint64_t));
+            std::memset(st + 17 * 4, 0, 8 * 4 * sizeof(std::uint64_t));
+        }
+        for (int k = 0; k < 4; ++k) {
+            w6[k] = static_cast<std::uint64_t>(std::byteswap(base_tree_idx + j + static_cast<std::uint32_t>(k))) << 32;
+            st[0 * 4 + k] = pk0;
+            st[1 * 4 + k] = pk1;
+            st[2 * 4 + k] = pk2;
+            st[3 * 4 + k] = a0;
+            st[4 * 4 + k] = a1;
+            st[5 * 4 + k] = pa2;
+            st[6 * 4 + k] = w6[k];
+            st[7 * 4 + k] = sk0;
+            st[8 * 4 + k] = sk1;
+            st[9 * 4 + k] = sk2;
+            st[10 * 4 + k] = 0x1FULL;
+            st[16 * 4 + k] = (0x80ULL << 56);
+        }
+        fsus_keccak_f1600_x4_avx2(st);
+        for (int k = 0; k < 4; ++k) {
+            r0[k] = st[0 * 4 + k];
+            r1[k] = st[1 * 4 + k];
+            r2[k] = st[2 * 4 + k];
+        }
+        std::memset(st + 11 * 4, 0, 5 * 4 * sizeof(std::uint64_t));
+        std::memset(st + 17 * 4, 0, 8 * 4 * sizeof(std::uint64_t));
+        for (int k = 0; k < 4; ++k) {
+            st[0 * 4 + k] = pk0;
+            st[1 * 4 + k] = pk1;
+            st[2 * 4 + k] = pk2;
+            st[3 * 4 + k] = a0;
+            st[4 * 4 + k] = a1;
+            st[5 * 4 + k] = fa2;
+            st[6 * 4 + k] = w6[k];
+            st[7 * 4 + k] = r0[k];
+            st[8 * 4 + k] = r1[k];
+            st[9 * 4 + k] = r2[k];
+            st[10 * 4 + k] = 0x1FULL;
+            st[16 * 4 + k] = (0x80ULL << 56);
+        }
+        fsus_keccak_f1600_x4_avx2(st);
+        for (int k = 0; k < 4; ++k) {
+            write_u64_le(out[j + static_cast<std::uint32_t>(k)].data() + 0,  st[0 * 4 + k]);
+            write_u64_le(out[j + static_cast<std::uint32_t>(k)].data() + 8,  st[1 * 4 + k]);
+            write_u64_le(out[j + static_cast<std::uint32_t>(k)].data() + 16, st[2 * 4 + k]);
+        }
+    }
+    sec::secure_zero(st, sizeof(st));
+    sec::secure_zero(r0, sizeof(r0));
+    sec::secure_zero(r1, sizeof(r1));
+    sec::secure_zero(r2, sizeof(r2));
+}
+
 // Wave 18C: 8-way AVX-512 batched T_len for 8 x 1224-byte WOTS+ public keys (56 + 1224 = 1280 B = 9*136 + 56 B).
 inline void slh_tl_wots_x8_avx512(
     const std::uint8_t pk_seed[24],
@@ -400,12 +655,58 @@ inline void slh_tl_wots_x8_avx512(
     sec::secure_zero(st, sizeof(st));
 }
 
-// Wave 18C: 4-way AVX2/x86_64 batched T_len for 4 x 1224-byte WOTS+ public keys (10 x4 perms vs 40 serial 1-way!).
+// Wave 18C/20C-2: 4-way AVX2/x86_64 batched T_len for 4 x 1224-byte WOTS+ public keys (10 x4 perms vs 40 serial 1-way!).
 inline void slh_tl_wots_x4(
     const std::uint8_t pk_seed[24],
     const Adrs adrs[4],
     const std::uint8_t* const ml[4],
     std::uint8_t* const out[4]) noexcept {
+    if (slh_x86_has_avx2()) {
+        // Zero-copy direct AVX2 absorb into st[100] (eliminates 5 KiB buf[4][1280] stack copy & scrub!)
+        alignas(32) std::uint64_t st[100]{};
+        const std::uint64_t pk0 = read_u64_le(pk_seed + 0);
+        const std::uint64_t pk1 = read_u64_le(pk_seed + 8);
+        const std::uint64_t pk2 = read_u64_le(pk_seed + 16);
+        for (int k = 0; k < 4; ++k) {
+            st[0 * 4 + k] = pk0;
+            st[1 * 4 + k] = pk1;
+            st[2 * 4 + k] = pk2;
+            st[3 * 4 + k] = read_u64_le(adrs[k].data() + 0);
+            st[4 * 4 + k] = read_u64_le(adrs[k].data() + 8);
+            st[5 * 4 + k] = read_u64_le(adrs[k].data() + 16);
+            st[6 * 4 + k] = read_u64_le(adrs[k].data() + 24);
+            for (int w = 0; w < 10; ++w) {
+                st[(7 + w) * 4 + k] = read_u64_le(ml[k] + w * 8);
+            }
+        }
+        fsus_keccak_f1600_x4_avx2(st);
+        for (int b = 0; b < 8; ++b) {
+            const std::size_t off = 80u + static_cast<std::size_t>(b) * 136u;
+            for (int k = 0; k < 4; ++k) {
+                const std::uint8_t* p = ml[k] + off;
+                for (int w = 0; w < 17; ++w) {
+                    st[w * 4 + k] ^= read_u64_le(p + w * 8);
+                }
+            }
+            fsus_keccak_f1600_x4_avx2(st);
+        }
+        for (int k = 0; k < 4; ++k) {
+            const std::uint8_t* p = ml[k] + 1168u;
+            for (int w = 0; w < 7; ++w) {
+                st[w * 4 + k] ^= read_u64_le(p + w * 8);
+            }
+            st[7 * 4 + k] ^= 0x1FULL;
+            st[16 * 4 + k] ^= (0x80ULL << 56);
+        }
+        fsus_keccak_f1600_x4_avx2(st);
+        for (int k = 0; k < 4; ++k) {
+            write_u64_le(out[k] + 0,  st[0 * 4 + k]);
+            write_u64_le(out[k] + 8,  st[1 * 4 + k]);
+            write_u64_le(out[k] + 16, st[2 * 4 + k]);
+        }
+        sec::secure_zero(st, sizeof(st));
+        return;
+    }
     constexpr std::size_t kInLen = kN + 32 + kLen * kN; // 1280 B
     alignas(16) std::uint8_t buf[4][kInLen];
     for (int k = 0; k < 4; ++k) {
@@ -832,6 +1133,20 @@ void wots_pk_gen(
         }
         std::memcpy(tmp.data(), tmp56.data(), kLen * kN);
         sec::secure_zero(tmp56);
+        done = true;
+    } else if (!done && slh_x86_has_avx2()) {
+        for (std::uint32_t c = 0; c < 52; c += 4) {
+            Adrs pa[4] = {sk_adrs, sk_adrs, sk_adrs, sk_adrs};
+            Adrs ha[4] = {hash_adrs, hash_adrs, hash_adrs, hash_adrs};
+            std::uint8_t* ptrs[4];
+            for (std::uint32_t j = 0; j < 4; ++j) {
+                const std::uint32_t ch = (c + j < kLen) ? (c + j) : (kLen - 1);
+                adrs_set_chain(pa[j], ch);
+                adrs_set_chain(ha[j], ch);
+                ptrs[j] = tmp.data() + (c + j) * kN;
+            }
+            slh_wots_chain_x4_avx2(pk_seed, sk_seed, pa, ha, ptrs);
+        }
         done = true;
     }
 #endif
@@ -1396,10 +1711,14 @@ void compute_xmss_subtree_16(
                     adrs_set_chain(ha[j], ch);
                     ptrs[j] = tmp4[lf] + ch * kN;
                 }
-                slh_prf_x4(pk_seed, sk_seed, pa, ptrs[0], ptrs[1], ptrs[2], ptrs[3]);
-                for (std::uint32_t step = 0; step < kW - 1; ++step) {
-                    for (std::uint32_t j = 0; j < 4; ++j) adrs_set_hash(ha[j], step);
-                    slh_f_x4(pk_seed, ha, ptrs[0], ptrs[1], ptrs[2], ptrs[3], ptrs[0], ptrs[1], ptrs[2], ptrs[3]);
+                if (slh_x86_has_avx2()) {
+                    slh_wots_chain_x4_avx2(pk_seed, sk_seed, pa, ha, ptrs);
+                } else {
+                    slh_prf_x4(pk_seed, sk_seed, pa, ptrs[0], ptrs[1], ptrs[2], ptrs[3]);
+                    for (std::uint32_t step = 0; step < kW - 1; ++step) {
+                        for (std::uint32_t j = 0; j < 4; ++j) adrs_set_hash(ha[j], step);
+                        slh_f_x4(pk_seed, ha, ptrs[0], ptrs[1], ptrs[2], ptrs[3], ptrs[0], ptrs[1], ptrs[2], ptrs[3]);
+                    }
                 }
             }
             Adrs pka[4] = {base_pk, base_pk, base_pk, base_pk};
@@ -1668,27 +1987,10 @@ void compute_fors_sixteenth_1024(
 #endif
 #if defined(__x86_64__)
     if (!leaves_done && slh_x86_has_avx512f()) {
-        const std::uint8_t* sk_in[8] = {sk_seed, sk_seed, sk_seed, sk_seed, sk_seed, sk_seed, sk_seed, sk_seed};
-        for (std::uint32_t j = 0; j < kSubLeaves; j += 8) {
-            Adrs pa[8] = {sk_adrs, sk_adrs, sk_adrs, sk_adrs, sk_adrs, sk_adrs, sk_adrs, sk_adrs};
-            Adrs fa[8] = {tree_adrs, tree_adrs, tree_adrs, tree_adrs, tree_adrs, tree_adrs, tree_adrs, tree_adrs};
-            Node sk8[8]{};
-            std::uint8_t* sk_ptrs[8];
-            const std::uint8_t* csk_ptrs[8];
-            std::uint8_t* out_ptrs[8];
-            for (std::uint32_t w = 0; w < 8; ++w) {
-                adrs_set_tree_height(pa[w], 0);
-                adrs_set_tree_index(pa[w], offset + s_start + j + w);
-                adrs_set_tree_height(fa[w], 0);
-                adrs_set_tree_index(fa[w], offset + s_start + j + w);
-                sk_ptrs[w] = sk8[w].data();
-                csk_ptrs[w] = sk8[w].data();
-                out_ptrs[w] = buf_a[j + w].data();
-            }
-            slh_shake256_x8_80_24_avx512(pk_seed, pa, sk_in, sk_ptrs);
-            slh_shake256_x8_80_24_avx512(pk_seed, fa, csk_ptrs, out_ptrs);
-            sec::secure_zero(sk8, sizeof(sk8));
-        }
+        slh_fors_leaves_x8_avx512(pk_seed, sk_seed, sk_adrs, tree_adrs, offset + s_start, buf_a, kSubLeaves);
+        leaves_done = true;
+    } else if (!leaves_done && slh_x86_has_avx2()) {
+        slh_fors_leaves_x4_avx2(pk_seed, sk_seed, sk_adrs, tree_adrs, offset + s_start, buf_a, kSubLeaves);
         leaves_done = true;
     }
 #endif
