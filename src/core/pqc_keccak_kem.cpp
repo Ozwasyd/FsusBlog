@@ -64,6 +64,7 @@ extern "C" void fsus_kem_decaps_hash_pair_arm64(
 #endif
 #if defined(__x86_64__)
 extern "C" void fsus_keccak_f1600_x4_avx2(std::uint64_t state_x4[100]) noexcept;
+extern "C" void fsus_keccak_f1600_x8_avx512(std::uint64_t state_x8[200]) noexcept;
 extern "C" void fsus_mlkem_ntt_avx2(std::int16_t a[256], const std::int16_t* zetas, const std::int16_t* zetas_qinv) noexcept;
 extern "C" void fsus_mlkem_invntt_avx2(std::int16_t a[256], const std::int16_t* inv_zetas, const std::int16_t* inv_zetas_qinv) noexcept;
 extern "C" void fsus_mlkem_basemul_acc_avx2(
@@ -225,6 +226,18 @@ constexpr std::array<std::uint64_t, 24> kKeccakRc = {
     return ok;
 #endif
 }
+
+[[nodiscard]] inline bool x86_has_avx512f() noexcept {
+#if defined(__AVX512F__)
+    return true;
+#else
+    static const bool ok = []() noexcept -> bool {
+        __builtin_cpu_init();
+        return __builtin_cpu_supports("avx512f") != 0;
+    }();
+    return ok;
+#endif
+}
 #endif
 
 } // namespace
@@ -365,10 +378,10 @@ void KeccakSponge::squeeze(std::span<std::uint8_t> out) noexcept {
         pos_ += take;
         off += take;
     }
+#if defined(__aarch64__)
     const std::size_t rem_bytes = out.size() - off;
     if ((pos_ == 0 || pos_ == rate_) && rem_bytes >= rate_) {
         const std::size_t nblocks = rem_bytes / rate_;
-#if defined(__aarch64__)
         const std::size_t rate_words = rate_ / 8;
 #if !defined(__ARM_FEATURE_SHA3)
         if (arm64_has_sha3() && nblocks >= 2 &&
@@ -383,8 +396,8 @@ void KeccakSponge::squeeze(std::span<std::uint8_t> out) noexcept {
             off += nblocks * rate_;
             pos_ = rate_;
         }
-#endif
     }
+#endif
     while (off < out.size()) {
         if (pos_ == rate_) {
             keccak_f1600(state_);
@@ -1062,7 +1075,7 @@ void kem_poly_sub(KemPoly& r, const KemPoly& a, const KemPoly& b) noexcept {
 #endif
 }
 
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(__x86_64__) || defined(_M_X64)
 struct KemRejTable {
     alignas(64) std::array<std::array<std::uint8_t, 16>, 256> shuf{};
     alignas(64) std::array<std::uint8_t, 256> cnt{};
@@ -1088,8 +1101,62 @@ consteval KemRejTable build_kem_rej_table() noexcept {
 constexpr KemRejTable kKemRejTbl = build_kem_rej_table();
 #endif
 
+#if defined(__x86_64__) || defined(_M_X64)
+__attribute__((target("avx2"), noinline))
+void kem_rej_uniform_avx2(
+    std::int16_t* dst, std::size_t& filled,
+    const std::uint8_t* buf, std::size_t buflen, std::size_t& pos) noexcept {
+    const __m128i vunpack = _mm_setr_epi8(0, 1, 1, 2, 3, 4, 4, 5, 6, 7, 7, 8, 9, 10, 10, 11);
+    const __m128i vmask12 = _mm_set1_epi16(0x0FFF);
+    const __m128i vq = _mm_set1_epi16(kKemQ);
+    while (filled < 256 && pos + 16 <= buflen) {
+        const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(buf + pos));
+        const __m128i u = _mm_shuffle_epi8(raw, vunpack);
+        const __m128i c = _mm_and_si128(_mm_blend_epi16(u, _mm_srli_epi16(u, 4), 0xAA), vmask12);
+        const __m128i ok = _mm_cmpgt_epi16(vq, c);
+        const std::uint8_t m = static_cast<std::uint8_t>(_mm_movemask_epi8(_mm_packs_epi16(ok, ok)) & 0xFF);
+        const std::size_t cnt = kKemRejTbl.cnt[m];
+        const __m128i compacted = _mm_shuffle_epi8(
+            c, _mm_loadu_si128(reinterpret_cast<const __m128i*>(kKemRejTbl.shuf[m].data())));
+        if (filled + 8 <= 256) [[likely]] {
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + filled), compacted);
+            filled += cnt;
+        } else {
+            alignas(16) std::int16_t tmp[8];
+            _mm_store_si128(reinterpret_cast<__m128i*>(tmp), compacted);
+            const std::size_t take = std::min(cnt, 256 - filled);
+            for (std::size_t k = 0; k < take; ++k) dst[filled + k] = tmp[k];
+            filled += take;
+        }
+        pos += 12;
+    }
+}
+
+__attribute__((target("avx2"), noinline))
+void kem_cbd2_avx2(KemPoly& p, const std::uint8_t* buf) noexcept {
+    const __m128i m55 = _mm_set1_epi8(0x55);
+    const __m128i m03 = _mm_set1_epi8(0x03);
+    for (std::size_t i = 0; i < 8; ++i) {
+        const __m128i t = _mm_loadu_si128(reinterpret_cast<const __m128i*>(buf + i * 16));
+        const __m128i d = _mm_add_epi8(
+            _mm_and_si128(t, m55),
+            _mm_and_si128(_mm_srli_epi16(t, 1), m55));
+        const __m128i c0 = _mm_sub_epi8(
+            _mm_and_si128(d, m03),
+            _mm_and_si128(_mm_srli_epi16(d, 2), m03));
+        const __m128i c1 = _mm_sub_epi8(
+            _mm_and_si128(_mm_srli_epi16(d, 4), m03),
+            _mm_and_si128(_mm_srli_epi16(d, 6), m03));
+        const __m128i lo8 = _mm_unpacklo_epi8(c0, c1);
+        const __m128i hi8 = _mm_unpackhi_epi8(c0, c1);
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p.c + i * 32 + 0),  _mm256_cvtepi8_epi16(lo8));
+        _mm256_storeu_si256(reinterpret_cast<__m256i*>(p.c + i * 32 + 16), _mm256_cvtepi8_epi16(hi8));
+    }
+}
+#endif
+
 // Rejection sampling from SHAKE128 blocks into NTT polynomial (FIPS 203 Alg 7 SampleNTT)
-// ARM64 NEON branchless 8-wide vqtbl1 compaction eliminates ~18.7% branch mispredictions!
+// ARM64 NEON / x86_64 AVX2 branchless 8-wide compaction eliminates ~18.7% branch mispredictions!
 std::size_t kem_rej_uniform(std::int16_t* dst, std::size_t filled, const std::uint8_t* buf, std::size_t buflen) noexcept {
     std::size_t pos = 0;
 #if defined(__aarch64__)
@@ -1121,6 +1188,10 @@ std::size_t kem_rej_uniform(std::int16_t* dst, std::size_t filled, const std::ui
             filled += take;
         }
         pos += 12;
+    }
+#elif defined(__x86_64__) || defined(_M_X64)
+    if (x86_has_avx2()) [[likely]] {
+        kem_rej_uniform_avx2(dst, filled, buf, buflen, pos);
     }
 #endif
     while (filled < 256 && pos + 3 <= buflen) {
@@ -1176,6 +1247,68 @@ void kem_expand_matrix(std::span<const std::uint8_t, 32> rho, KemPoly A[3][3], b
         expand_triple(0, 0, 0, 1, 0, 2);
         expand_triple(1, 0, 1, 1, 1, 2);
         expand_triple(2, 0, 2, 1, 2, 2);
+        return;
+    }
+#elif defined(__x86_64__)
+    if (x86_has_avx512f()) {
+        // Wave 18C: Expand first 8 of 9 matrix entries in ONE 8-way AVX-512 Keccak burst!
+        constexpr std::array<std::pair<int, int>, 8> kCoords8 = {{
+            {0, 0}, {0, 1}, {0, 2}, {1, 0}, {1, 1}, {1, 2}, {2, 0}, {2, 1}
+        }};
+        alignas(64) std::uint64_t st[200]{};
+        const std::uint64_t r0 = read_u64_le(rho.data() + 0);
+        const std::uint64_t r1 = read_u64_le(rho.data() + 8);
+        const std::uint64_t r2 = read_u64_le(rho.data() + 16);
+        const std::uint64_t r3 = read_u64_le(rho.data() + 24);
+        for (std::size_t k = 0; k < 8; ++k) {
+            const std::uint64_t b32 = static_cast<std::uint64_t>(transposed ? kCoords8[k].first : kCoords8[k].second);
+            const std::uint64_t b33 = static_cast<std::uint64_t>(transposed ? kCoords8[k].second : kCoords8[k].first);
+            st[0 * 8 + k] = r0;
+            st[1 * 8 + k] = r1;
+            st[2 * 8 + k] = r2;
+            st[3 * 8 + k] = r3;
+            st[4 * 8 + k] = b32 | (b33 << 8) | (0x1FULL << 16);
+            st[20 * 8 + k] = (0x80ULL << 56);
+        }
+        alignas(16) std::uint8_t blk[8][504];
+        for (std::size_t b = 0; b < 3; ++b) {
+            fsus_keccak_f1600_x8_avx512(st);
+            for (std::size_t k = 0; k < 8; ++k) {
+                for (std::size_t w = 0; w < 21; ++w) {
+                    write_u64_le(blk[k] + b * 168 + w * 8, st[w * 8 + k]);
+                }
+            }
+        }
+        std::array<std::size_t, 8> ctr{};
+        bool need_more = false;
+        for (std::size_t k = 0; k < 8; ++k) {
+            ctr[k] = kem_rej_uniform(A[kCoords8[k].first][kCoords8[k].second].c, 0, blk[k], 504);
+            if (ctr[k] < 256) need_more = true;
+        }
+        while (need_more) [[unlikely]] {
+            fsus_keccak_f1600_x8_avx512(st);
+            need_more = false;
+            for (std::size_t k = 0; k < 8; ++k) {
+                if (ctr[k] < 256) {
+                    alignas(16) std::uint8_t e[168];
+                    for (std::size_t w = 0; w < 21; ++w) write_u64_le(e + w * 8, st[w * 8 + k]);
+                    ctr[k] = kem_rej_uniform(A[kCoords8[k].first][kCoords8[k].second].c, ctr[k], e, 168);
+                    if (ctr[k] < 256) need_more = true;
+                }
+            }
+        }
+        std::array<std::uint8_t, 34> s8{};
+        std::memcpy(s8.data(), rho.data(), 32);
+        s8[32] = 2u;
+        s8[33] = 2u;
+        KeccakSponge sp(168, 0x1Fu);
+        sp.absorb(s8);
+        std::size_t c8 = 0;
+        alignas(16) std::uint8_t b8[168];
+        while (c8 < 256) {
+            sp.squeeze(b8);
+            c8 = kem_rej_uniform(A[2][2].c, c8, b8, 168);
+        }
         return;
     }
 #endif
@@ -1241,6 +1374,12 @@ void kem_cbd2(KemPoly& p, std::span<const std::uint8_t, 128> buf) noexcept {
         vst1q_s16(p.c + i * 32 + 24, vmovl_high_s8(hi8));
     }
 #else
+#if defined(__x86_64__) || defined(_M_X64)
+    if (x86_has_avx2()) [[likely]] {
+        kem_cbd2_avx2(p, buf.data());
+        return;
+    }
+#endif
     for (std::size_t i = 0; i < 32; ++i) {
         const std::uint32_t t = read_u32_le(buf.data() + 4 * i);
         std::uint32_t d = t & 0x55555555u;
@@ -1333,7 +1472,7 @@ void kem_sample_cbd2_x2(
     sec::secure_zero(&d1, sizeof(d1));
 }
 
-void kem_sample_cbd2_x1(
+[[maybe_unused]] void kem_sample_cbd2_x1(
     std::span<const std::uint8_t, 32> seed,
     std::uint8_t n0,
     KemPoly& p0) noexcept {

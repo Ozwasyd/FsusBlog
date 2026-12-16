@@ -105,6 +105,7 @@ extern "C" void fsus_shake128_x2_nblocks_arm64(
 extern "C" void fsus_keccak_f1600_x2_arm64(std::uint64_t state_x2[50]) noexcept;
 #endif
 #if defined(__x86_64__)
+extern "C" void fsus_keccak_f1600_x8_avx512(std::uint64_t state_x8[200]) noexcept;
 extern "C" void fsus_mldsa_ntt_avx2(std::int32_t a[256], const std::int32_t* zetas) noexcept;
 extern "C" void fsus_mldsa_invntt_avx2(std::int32_t a[256], const std::int32_t* inv_zetas) noexcept;
 extern "C" void fsus_mldsa_pointwise_acc_avx2(std::int32_t r[256], const std::int32_t a[256], const std::int32_t b[256], int acc) noexcept;
@@ -147,6 +148,18 @@ namespace {
     static const bool ok = []() noexcept -> bool {
         __builtin_cpu_init();
         return __builtin_cpu_supports("avx2") != 0;
+    }();
+    return ok;
+#endif
+}
+
+[[nodiscard]] inline bool dsa_x86_has_avx512f() noexcept {
+#if defined(__AVX512F__)
+    return true;
+#else
+    static const bool ok = []() noexcept -> bool {
+        __builtin_cpu_init();
+        return __builtin_cpu_supports("avx512f") != 0;
     }();
     return ok;
 #endif
@@ -1051,6 +1064,59 @@ void dsa_expand_matrix_a(std::span<const std::uint8_t, 32> rho, std::int32_t a_h
         }
         return;
     }
+#elif defined(__x86_64__)
+    if (dsa_x86_has_avx512f()) {
+        // Wave 18C: Expand all 30 matrix A entries in 4 x 8-way AVX-512 SHAKE128 bursts!
+        const std::uint64_t r0 = read_u64_le(rho.data() + 0);
+        const std::uint64_t r1 = read_u64_le(rho.data() + 8);
+        const std::uint64_t r2 = read_u64_le(rho.data() + 16);
+        const std::uint64_t r3 = read_u64_le(rho.data() + 24);
+        for (std::size_t base = 0; base < 30; base += 8) {
+            const std::size_t batch = std::min<std::size_t>(8, 30 - base);
+            alignas(64) std::uint64_t st[200]{};
+            for (std::size_t k = 0; k < 8; ++k) {
+                const auto [row, col] = coords[base + (k < batch ? k : 0)];
+                st[0 * 8 + k] = r0;
+                st[1 * 8 + k] = r1;
+                st[2 * 8 + k] = r2;
+                st[3 * 8 + k] = r3;
+                st[4 * 8 + k] = static_cast<std::uint64_t>(col) |
+                                (static_cast<std::uint64_t>(row) << 8) |
+                                (0x1FULL << 16);
+                st[20 * 8 + k] = (0x80ULL << 56);
+            }
+            alignas(16) std::uint8_t blk[8][840];
+            for (std::size_t b = 0; b < 5; ++b) {
+                fsus_keccak_f1600_x8_avx512(st);
+                for (std::size_t k = 0; k < batch; ++k) {
+                    for (std::size_t w = 0; w < 21; ++w) {
+                        write_u64_le(blk[k] + b * 168 + w * 8, st[w * 8 + k]);
+                    }
+                }
+            }
+            std::array<std::size_t, 8> ctr{};
+            bool need_more = false;
+            for (std::size_t k = 0; k < batch; ++k) {
+                const auto [row, col] = coords[base + k];
+                ctr[k] = dsa_rej_uniform(a_hat[row][col], 0, blk[k], 840);
+                if (ctr[k] < 256) need_more = true;
+            }
+            while (need_more) [[unlikely]] {
+                fsus_keccak_f1600_x8_avx512(st);
+                need_more = false;
+                for (std::size_t k = 0; k < batch; ++k) {
+                    if (ctr[k] < 256) {
+                        alignas(16) std::uint8_t e[168];
+                        for (std::size_t w = 0; w < 21; ++w) write_u64_le(e + w * 8, st[w * 8 + k]);
+                        const auto [row, col] = coords[base + k];
+                        ctr[k] = dsa_rej_uniform(a_hat[row][col], ctr[k], e, 168);
+                        if (ctr[k] < 256) need_more = true;
+                    }
+                }
+            }
+        }
+        return;
+    }
 #endif
 
     for (std::size_t base = 0; base < 28; base += 4) {
@@ -1842,6 +1908,9 @@ bool MlDsa65SigningContext::sign_internal(
 #if defined(__aarch64__)
         std::int32_t cached_y[2][256];
         alignas(16) std::uint8_t mask_b[3][640];
+#elif defined(__x86_64__) || defined(_M_X64)
+        std::int32_t cached_y[7][256];
+        alignas(64) std::uint8_t mask_b[8][640];
 #endif
     } scr;
     alignas(64) std::int32_t c_poly[256], c_qinv[256];
@@ -1850,7 +1919,7 @@ bool MlDsa65SigningContext::sign_internal(
     std::array<std::uint8_t, kDsaCTilde> c_tilde{};
     std::uint8_t hints[6][256];
 
-#if defined(__aarch64__)
+#if defined(__aarch64__) || defined(__x86_64__) || defined(_M_X64)
     std::size_t cached_cnt = 0;
     std::uint32_t next_nonce = 0;
 #endif
@@ -1888,6 +1957,85 @@ bool MlDsa65SigningContext::sign_internal(
                 }
             }
             expanded_spec = true;
+        }
+#elif defined(__x86_64__) || defined(_M_X64)
+        {
+            // Wave 18C: Speculative 8-way (AVX-512) / 4-way (AVX2/x86_64) ExpandMask ring!
+            // Eliminates the serial 5th 1-way SHAKE256 on every ML-DSA-65 signing rejection attempt.
+            std::size_t filled = 0;
+            const std::size_t take_cached = std::min<std::size_t>(cached_cnt, kDsaL);
+            for (std::size_t c = 0; c < take_cached; ++c) {
+                std::memcpy(scr.y[filled++], scr.cached_y[c], sizeof(scr.y[0]));
+            }
+            const std::size_t rem_cached = cached_cnt - take_cached;
+            for (std::size_t c = 0; c < rem_cached; ++c) {
+                std::memcpy(scr.cached_y[c], scr.cached_y[take_cached + c], sizeof(scr.cached_y[0]));
+            }
+            cached_cnt = rem_cached;
+#if defined(__x86_64__)
+            if (dsa_x86_has_avx512f()) {
+                std::uint64_t rp_w[8];
+                for (std::size_t w = 0; w < 8; ++w) rp_w[w] = read_u64_le(rho_pp.data() + w * 8);
+                while (filled < kDsaL) {
+                    alignas(64) std::uint64_t st[200]{};
+                    for (std::size_t k = 0; k < 8; ++k) {
+                        for (std::size_t w = 0; w < 8; ++w) st[w * 8 + k] = rp_w[w];
+                        const std::uint16_t n = static_cast<std::uint16_t>(next_nonce + k);
+                        st[8 * 8 + k] = static_cast<std::uint64_t>(n) | (0x1FULL << 16);
+                        st[16 * 8 + k] = (0x80ULL << 56);
+                    }
+                    for (std::size_t b = 0; b < 4; ++b) {
+                        fsus_keccak_f1600_x8_avx512(st);
+                        for (std::size_t k = 0; k < 8; ++k) {
+                            for (std::size_t w = 0; w < 17; ++w) {
+                                write_u64_le(scr.mask_b[k] + b * 136 + w * 8, st[w * 8 + k]);
+                            }
+                        }
+                    }
+                    fsus_keccak_f1600_x8_avx512(st);
+                    for (std::size_t k = 0; k < 8; ++k) {
+                        for (std::size_t w = 0; w < 12; ++w) {
+                            write_u64_le(scr.mask_b[k] + 544 + w * 8, st[w * 8 + k]);
+                        }
+                    }
+                    sec::secure_zero(st, sizeof(st));
+                    next_nonce += 8u;
+                    for (std::size_t m = 0; m < 8; ++m) {
+                        if (filled < kDsaL) {
+                            dsa_unpack_z20(scr.y[filled++], scr.mask_b[m]);
+                        } else {
+                            dsa_unpack_z20(scr.cached_y[cached_cnt++], scr.mask_b[m]);
+                        }
+                    }
+                }
+                sec::secure_zero(rp_w, sizeof(rp_w));
+                expanded_spec = true;
+            }
+#endif
+            if (!expanded_spec) {
+                while (filled < kDsaL) {
+                    std::array<std::array<std::uint8_t, 66>, 4> seeds{};
+                    for (std::size_t w = 0; w < 4; ++w) {
+                        std::memcpy(seeds[w].data(), rho_pp.data(), 64);
+                        const std::uint16_t n = static_cast<std::uint16_t>(next_nonce + w);
+                        seeds[w][64] = static_cast<std::uint8_t>(n & 0xFFu);
+                        seeds[w][65] = static_cast<std::uint8_t>(n >> 8);
+                    }
+                    Shake4x xof(136);
+                    xof.absorb_once(seeds[0], seeds[1], seeds[2], seeds[3]);
+                    xof.squeeze_bytes(scr.mask_b[0], scr.mask_b[1], scr.mask_b[2], scr.mask_b[3]);
+                    sec::secure_zero(seeds.data(), sizeof(seeds));
+                    next_nonce += 4u;
+                    for (std::size_t m = 0; m < 4; ++m) {
+                        if (filled < kDsaL) {
+                            dsa_unpack_z20(scr.y[filled++], scr.mask_b[m]);
+                        } else {
+                            dsa_unpack_z20(scr.cached_y[cached_cnt++], scr.mask_b[m]);
+                        }
+                    }
+                }
+                expanded_spec = true;
+            }
         }
 #endif
         if (!expanded_spec) {

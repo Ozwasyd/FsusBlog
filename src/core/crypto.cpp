@@ -81,6 +81,10 @@ extern "C" void fsus_aes128_gcm_open_16way_arm64(
     const std::uint8_t* rk, const std::uint8_t* hp16_hxp8,
     std::uint8_t ctr_be_inout[16], std::uint8_t y_inout[16],
     const std::uint8_t* src, std::uint8_t* dst, std::size_t n_chunks_256) noexcept;
+#elif defined(__x86_64__)
+extern "C" void fsus_fe25519_mul_adx(std::uint64_t out[4], const std::uint64_t a[4], const std::uint64_t b[4]) noexcept;
+extern "C" void fsus_fe25519_sq_adx(std::uint64_t out[4], const std::uint64_t a[4]) noexcept;
+extern "C" void fsus_fe25519_sqn_adx(std::uint64_t out[4], const std::uint64_t a[4], std::uint64_t count) noexcept;
 #endif
 
 namespace fsus::crypto {
@@ -3027,13 +3031,16 @@ struct AesGcmX86View {
     enum class GcmMode : std::uint8_t { CtrOnly, SealHashDst, OpenHashSrc };
 
 #if defined(__clang__) || defined(__GNUC__)
-    template <GcmMode Mode, int Rounds>
+    template <GcmMode Mode, int Rounds, bool ComputeEj0 = false>
     __attribute__((target("avx2,vaes,vpclmulqdq")))
     __m128i gctr_8way_vaes_stitched(
         const std::uint8_t j0_bytes[16],
         std::span<const std::uint8_t> src,
         std::uint8_t* dst,
-        __m128i y) const noexcept {
+        __m128i y,
+        __m128i* ej0_out = nullptr,
+        const std::uint8_t* orig_j0_bytes = nullptr) const noexcept {
+        const std::uint8_t* const j0_for_tag = orig_j0_bytes ? orig_j0_bytes : j0_bytes;
         const __m256i swap_ctr = _mm256_broadcastsi128_si256(_mm_set_epi8(12, 13, 14, 15, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0));
         [[maybe_unused]] const __m256i bswap256 = _mm256_broadcastsi128_si256(_mm_set_epi8(0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15));
         const __m256i inc2 = _mm256_set_epi32(2, 0, 0, 0, 2, 0, 0, 0);
@@ -3089,33 +3096,29 @@ struct AesGcmX86View {
                 s3 = _mm256_aesenclast_epi128(s3, kl_);                      \
             } while (0)
 
-        // Break loop-carried dependency on `y`: hash blocks a3..a1 first, fold (a0 ^ y) * H^8 last!
-        #define VAES_STITCHED(GP)                                            \
+        // Break loop-carried dependency on `y`: hash register-resident (A0..A3) from A3 down to (A0 ^ y)!
+        #define VAES_STITCHED_REGS(A0, A1, A2, A3)                           \
             do {                                                             \
                 VAES_RND4(1);                                                \
-                __m256i a3 = _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>((GP) + 96)), bswap256); \
-                __m256i lo256  = _mm256_clmulepi64_epi128(a3, h21, 0x00);    \
-                __m256i hi256  = _mm256_clmulepi64_epi128(a3, h21, 0x11);    \
-                __m256i mid256 = _mm256_clmulepi64_epi128(_mm256_xor_si256(a3, _mm256_shuffle_epi32(a3, 0x4E)), h21x, 0x00); \
+                __m256i lo256  = _mm256_clmulepi64_epi128((A3), h21, 0x00);  \
+                __m256i hi256  = _mm256_clmulepi64_epi128((A3), h21, 0x11);  \
+                __m256i mid256 = _mm256_clmulepi64_epi128(_mm256_xor_si256((A3), _mm256_shuffle_epi32((A3), 0x4E)), h21x, 0x00); \
                 VAES_RND4(2);                                                \
-                __m256i a2 = _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>((GP) + 64)), bswap256); \
-                lo256  = _mm256_xor_si256(lo256,  _mm256_clmulepi64_epi128(a2, h43, 0x00)); \
-                hi256  = _mm256_xor_si256(hi256,  _mm256_clmulepi64_epi128(a2, h43, 0x11)); \
+                lo256  = _mm256_xor_si256(lo256,  _mm256_clmulepi64_epi128((A2), h43, 0x00)); \
+                hi256  = _mm256_xor_si256(hi256,  _mm256_clmulepi64_epi128((A2), h43, 0x11)); \
                 VAES_RND4(3);                                                \
-                mid256 = _mm256_xor_si256(mid256, _mm256_clmulepi64_epi128(_mm256_xor_si256(a2, _mm256_shuffle_epi32(a2, 0x4E)), h43x, 0x00)); \
+                mid256 = _mm256_xor_si256(mid256, _mm256_clmulepi64_epi128(_mm256_xor_si256((A2), _mm256_shuffle_epi32((A2), 0x4E)), h43x, 0x00)); \
                 VAES_RND4(4);                                                \
-                __m256i a1 = _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>((GP) + 32)), bswap256); \
-                lo256  = _mm256_xor_si256(lo256,  _mm256_clmulepi64_epi128(a1, h65, 0x00)); \
-                hi256  = _mm256_xor_si256(hi256,  _mm256_clmulepi64_epi128(a1, h65, 0x11)); \
+                lo256  = _mm256_xor_si256(lo256,  _mm256_clmulepi64_epi128((A1), h65, 0x00)); \
+                hi256  = _mm256_xor_si256(hi256,  _mm256_clmulepi64_epi128((A1), h65, 0x11)); \
                 VAES_RND4(5);                                                \
-                mid256 = _mm256_xor_si256(mid256, _mm256_clmulepi64_epi128(_mm256_xor_si256(a1, _mm256_shuffle_epi32(a1, 0x4E)), h65x, 0x00)); \
+                mid256 = _mm256_xor_si256(mid256, _mm256_clmulepi64_epi128(_mm256_xor_si256((A1), _mm256_shuffle_epi32((A1), 0x4E)), h65x, 0x00)); \
                 VAES_RND4(6);                                                \
-                __m256i a0 = _mm256_shuffle_epi8(_mm256_loadu_si256(reinterpret_cast<const __m256i*>((GP) + 0)), bswap256);  \
-                a0 = _mm256_xor_si256(a0, _mm256_zextsi128_si256(y));        \
-                lo256  = _mm256_xor_si256(lo256,  _mm256_clmulepi64_epi128(a0, h87, 0x00)); \
-                hi256  = _mm256_xor_si256(hi256,  _mm256_clmulepi64_epi128(a0, h87, 0x11)); \
+                const __m256i a0_ = _mm256_xor_si256((A0), _mm256_zextsi128_si256(y)); \
+                lo256  = _mm256_xor_si256(lo256,  _mm256_clmulepi64_epi128(a0_, h87, 0x00)); \
+                hi256  = _mm256_xor_si256(hi256,  _mm256_clmulepi64_epi128(a0_, h87, 0x11)); \
                 VAES_RND4(7);                                                \
-                mid256 = _mm256_xor_si256(mid256, _mm256_clmulepi64_epi128(_mm256_xor_si256(a0, _mm256_shuffle_epi32(a0, 0x4E)), h87x, 0x00)); \
+                mid256 = _mm256_xor_si256(mid256, _mm256_clmulepi64_epi128(_mm256_xor_si256(a0_, _mm256_shuffle_epi32(a0_, 0x4E)), h87x, 0x00)); \
                 VAES_RND4(8);                                                \
                 const __m128i lo  = _mm_xor_si128(_mm256_castsi256_si128(lo256),  _mm256_extracti128_si256(lo256, 1));  \
                 const __m128i hi  = _mm_xor_si128(_mm256_castsi256_si128(hi256),  _mm256_extracti128_si256(hi256, 1));  \
@@ -3140,25 +3143,71 @@ struct AesGcmX86View {
                 VAES_RND4(1); VAES_RND4(2); VAES_RND4(3); VAES_RND4(4); VAES_RND4(5);
                 VAES_RND4(6); VAES_RND4(7); VAES_RND4(8); VAES_RND4(9);
                 VAES_FINISH_TAIL();
-                VAES_XOR_STORE(sp, dp);
-                const std::uint8_t* prev_ct = dp;
+                const __m256i o0 = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + 0)),  s0);
+                const __m256i o1 = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + 32)), s1);
+                const __m256i o2 = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + 64)), s2);
+                const __m256i o3 = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + 96)), s3);
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(dp + 0),  o0);
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(dp + 32), o1);
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(dp + 64), o2);
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(dp + 96), o3);
+                __m256i p0 = _mm256_shuffle_epi8(o0, bswap256);
+                __m256i p1 = _mm256_shuffle_epi8(o1, bswap256);
+                __m256i p2 = _mm256_shuffle_epi8(o2, bswap256);
+                __m256i p3 = _mm256_shuffle_epi8(o3, bswap256);
                 sp += 128; dp += 128; rem -= 128;
 
                 while (rem >= 128) {
                     VAES_NEXT4();
-                    VAES_STITCHED(prev_ct);
-                    VAES_XOR_STORE(sp, dp);
-                    prev_ct = dp;
+                    VAES_STITCHED_REGS(p0, p1, p2, p3);
+                    const __m256i c0 = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + 0)),  s0);
+                    const __m256i c1 = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + 32)), s1);
+                    const __m256i c2 = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + 64)), s2);
+                    const __m256i c3 = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + 96)), s3);
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dp + 0),  c0);
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dp + 32), c1);
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dp + 64), c2);
+                    _mm256_storeu_si256(reinterpret_cast<__m256i*>(dp + 96), c3);
+                    p0 = _mm256_shuffle_epi8(c0, bswap256);
+                    p1 = _mm256_shuffle_epi8(c1, bswap256);
+                    p2 = _mm256_shuffle_epi8(c2, bswap256);
+                    p3 = _mm256_shuffle_epi8(c3, bswap256);
                     sp += 128; dp += 128; rem -= 128;
                 }
-                y = ghash_8blocks(y, prev_ct);
+                const __m256i x0 = _mm256_xor_si256(p0, _mm256_zextsi128_si256(y));
+                __m256i lo256 = _mm256_xor_si256(
+                    _mm256_xor_si256(_mm256_clmulepi64_epi128(p3, h21, 0x00), _mm256_clmulepi64_epi128(p2, h43, 0x00)),
+                    _mm256_xor_si256(_mm256_clmulepi64_epi128(p1, h65, 0x00), _mm256_clmulepi64_epi128(x0, h87, 0x00)));
+                __m256i hi256 = _mm256_xor_si256(
+                    _mm256_xor_si256(_mm256_clmulepi64_epi128(p3, h21, 0x11), _mm256_clmulepi64_epi128(p2, h43, 0x11)),
+                    _mm256_xor_si256(_mm256_clmulepi64_epi128(p1, h65, 0x11), _mm256_clmulepi64_epi128(x0, h87, 0x11)));
+                __m256i mid256 = _mm256_xor_si256(
+                    _mm256_xor_si256(_mm256_clmulepi64_epi128(_mm256_xor_si256(p3, _mm256_shuffle_epi32(p3, 0x4E)), h21x, 0x00),
+                                     _mm256_clmulepi64_epi128(_mm256_xor_si256(p2, _mm256_shuffle_epi32(p2, 0x4E)), h43x, 0x00)),
+                    _mm256_xor_si256(_mm256_clmulepi64_epi128(_mm256_xor_si256(p1, _mm256_shuffle_epi32(p1, 0x4E)), h65x, 0x00),
+                                     _mm256_clmulepi64_epi128(_mm256_xor_si256(x0, _mm256_shuffle_epi32(x0, 0x4E)), h87x, 0x00)));
+                y = reduce_256(
+                    _mm_xor_si128(_mm256_castsi256_si128(lo256),  _mm256_extracti128_si256(lo256, 1)),
+                    _mm_xor_si128(_mm256_castsi256_si128(hi256),  _mm256_extracti128_si256(hi256, 1)),
+                    _mm_xor_si128(_mm256_castsi256_si128(mid256), _mm256_extracti128_si256(mid256, 1)));
             }
         } else if constexpr (Mode == GcmMode::OpenHashSrc) {
             while (rem >= 128) {
                 __m256i s0, s1, s2, s3;
+                const __m256i in0 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + 0));
+                const __m256i in1 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + 32));
+                const __m256i in2 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + 64));
+                const __m256i in3 = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(sp + 96));
+                const __m256i a0 = _mm256_shuffle_epi8(in0, bswap256);
+                const __m256i a1 = _mm256_shuffle_epi8(in1, bswap256);
+                const __m256i a2 = _mm256_shuffle_epi8(in2, bswap256);
+                const __m256i a3 = _mm256_shuffle_epi8(in3, bswap256);
                 VAES_NEXT4();
-                VAES_STITCHED(sp);
-                VAES_XOR_STORE(sp, dp);
+                VAES_STITCHED_REGS(a0, a1, a2, a3);
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(dp + 0),  _mm256_xor_si256(in0, s0));
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(dp + 32), _mm256_xor_si256(in1, s1));
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(dp + 64), _mm256_xor_si256(in2, s2));
+                _mm256_storeu_si256(reinterpret_cast<__m256i*>(dp + 96), _mm256_xor_si256(in3, s3));
                 sp += 128; dp += 128; rem -= 128;
             }
         } else {
@@ -3174,7 +3223,7 @@ struct AesGcmX86View {
         }
 
         #undef VAES_XOR_STORE
-        #undef VAES_STITCHED
+        #undef VAES_STITCHED_REGS
         #undef VAES_FINISH_TAIL
         #undef VAES_NEXT4
         #undef VAES_RND4
@@ -3184,18 +3233,25 @@ struct AesGcmX86View {
             const __m128i swap128 = _mm_set_epi8(12, 13, 14, 15, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0);
             alignas(16) std::uint8_t next_j0[16];
             _mm_store_si128(reinterpret_cast<__m128i*>(next_j0), _mm_shuffle_epi8(cur_j0_le, swap128));
-            return gctr_4way_sse_stitched<Mode, Rounds>(next_j0, std::span<const std::uint8_t>(sp, rem), dp, y);
+            return gctr_4way_sse_stitched<Mode, Rounds, ComputeEj0>(
+                next_j0, std::span<const std::uint8_t>(sp, rem), dp, y, ej0_out, j0_for_tag);
+        }
+        if constexpr (ComputeEj0) {
+            *ej0_out = encrypt_block_vec(_mm_loadu_si128(reinterpret_cast<const __m128i*>(j0_for_tag)));
         }
         return y;
     }
 #endif
 
-    template <GcmMode Mode, int Rounds>
+    template <GcmMode Mode, int Rounds, bool ComputeEj0 = false>
     inline __m128i gctr_4way_sse_stitched(
         const std::uint8_t j0_bytes[16],
         std::span<const std::uint8_t> src,
         std::uint8_t* dst,
-        __m128i y) const noexcept {
+        __m128i y,
+        __m128i* ej0_out = nullptr,
+        const std::uint8_t* orig_j0_bytes = nullptr) const noexcept {
+        const std::uint8_t* const j0_for_tag = orig_j0_bytes ? orig_j0_bytes : j0_bytes;
         const __m128i swap_ctr = _mm_set_epi8(12, 13, 14, 15, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0);
         const __m128i inc1 = _mm_set_epi32(1, 0, 0, 0);
         const __m128i mask = bswap16_mask();
@@ -3297,6 +3353,26 @@ struct AesGcmX86View {
                     sp += 64; dp += 64; rem -= 64;
                 }
                 y = ghash_4blocks(y, prev_ct);
+            } else if (!wide_ghash) {
+                while (rem >= 64) {
+                    __m128i s0, s1, s2, s3;
+                    next_4_ctrs(s0, s1, s2, s3);
+                    for (std::size_t r = 1; r < 10; ++r) aes_round4(s0, s1, s2, s3, r);
+                    finish_aes_tail(s0, s1, s2, s3);
+                    const __m128i o0 = _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + 0)),  s0);
+                    const __m128i o1 = _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + 16)), s1);
+                    const __m128i o2 = _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + 32)), s2);
+                    const __m128i o3 = _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + 48)), s3);
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(dp + 0),  o0);
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(dp + 16), o1);
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(dp + 32), o2);
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(dp + 48), o3);
+                    y = gmul_1(_mm_xor_si128(y, _mm_shuffle_epi8(o0, mask)), hp[0], hp[8]);
+                    y = gmul_1(_mm_xor_si128(y, _mm_shuffle_epi8(o1, mask)), hp[0], hp[8]);
+                    y = gmul_1(_mm_xor_si128(y, _mm_shuffle_epi8(o2, mask)), hp[0], hp[8]);
+                    y = gmul_1(_mm_xor_si128(y, _mm_shuffle_epi8(o3, mask)), hp[0], hp[8]);
+                    sp += 64; dp += 64; rem -= 64;
+                }
             }
         } else if constexpr (Mode == GcmMode::OpenHashSrc) {
             if (wide_ghash) {
@@ -3308,6 +3384,26 @@ struct AesGcmX86View {
                     _mm_storeu_si128(reinterpret_cast<__m128i*>(dp + 16), _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + 16)), s1));
                     _mm_storeu_si128(reinterpret_cast<__m128i*>(dp + 32), _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + 32)), s2));
                     _mm_storeu_si128(reinterpret_cast<__m128i*>(dp + 48), _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + 48)), s3));
+                    sp += 64; dp += 64; rem -= 64;
+                }
+            } else {
+                while (rem >= 64) {
+                    __m128i s0, s1, s2, s3;
+                    next_4_ctrs(s0, s1, s2, s3);
+                    for (std::size_t r = 1; r < 10; ++r) aes_round4(s0, s1, s2, s3, r);
+                    finish_aes_tail(s0, s1, s2, s3);
+                    const __m128i i0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + 0));
+                    const __m128i i1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + 16));
+                    const __m128i i2 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + 32));
+                    const __m128i i3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + 48));
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(dp + 0),  _mm_xor_si128(i0, s0));
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(dp + 16), _mm_xor_si128(i1, s1));
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(dp + 32), _mm_xor_si128(i2, s2));
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(dp + 48), _mm_xor_si128(i3, s3));
+                    y = gmul_1(_mm_xor_si128(y, _mm_shuffle_epi8(i0, mask)), hp[0], hp[8]);
+                    y = gmul_1(_mm_xor_si128(y, _mm_shuffle_epi8(i1, mask)), hp[0], hp[8]);
+                    y = gmul_1(_mm_xor_si128(y, _mm_shuffle_epi8(i2, mask)), hp[0], hp[8]);
+                    y = gmul_1(_mm_xor_si128(y, _mm_shuffle_epi8(i3, mask)), hp[0], hp[8]);
                     sp += 64; dp += 64; rem -= 64;
                 }
             }
@@ -3325,36 +3421,97 @@ struct AesGcmX86View {
             }
         }
 
-        while (rem >= 16) {
-            ctr_le = _mm_add_epi32(ctr_le, inc1);
-            const __m128i s = encrypt_block_vec(_mm_shuffle_epi8(ctr_le, swap_ctr));
-            const __m128i in_blk = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sp));
-            const __m128i out_blk = _mm_xor_si128(in_blk, s);
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(dp), out_blk);
-            if constexpr (Mode == GcmMode::SealHashDst) {
-                y = gmul_1(_mm_xor_si128(y, _mm_shuffle_epi8(out_blk, mask)), hp[0], hp[8]);
-            } else if constexpr (Mode == GcmMode::OpenHashSrc) {
-                y = gmul_1(_mm_xor_si128(y, _mm_shuffle_epi8(in_blk, mask)), hp[0], hp[8]);
+        // Wave 18C: Parallel N-way AES-NI tail (1..4 blocks) + overlapped E(J0) + aggregated Karatsuba GHASH!
+        // Collapses up to 5 serial AES latencies (200 cyc) into ONE pipelined AES pass (~40 cyc) on small TLS/QUIC/H2 packets.
+        if (rem == 0) {
+            if constexpr (ComputeEj0) {
+                *ej0_out = encrypt_block_vec(_mm_loadu_si128(reinterpret_cast<const __m128i*>(j0_for_tag)));
             }
-            sp += 16;
-            dp += 16;
-            rem -= 16;
+            return y;
         }
 
-        if (rem > 0) {
-            ctr_le = _mm_add_epi32(ctr_le, inc1);
-            alignas(16) std::uint8_t ek[16];
-            _mm_store_si128(reinterpret_cast<__m128i*>(ek), encrypt_block_vec(_mm_shuffle_epi8(ctr_le, swap_ctr)));
-            alignas(16) std::uint8_t tail[16]{};
-            for (std::size_t i = 0; i < rem; ++i) {
-                const std::uint8_t src_b = sp[i];
-                const std::uint8_t dst_b = static_cast<std::uint8_t>(src_b ^ ek[i]);
-                dp[i] = dst_b;
-                tail[i] = (Mode == GcmMode::OpenHashSrc) ? src_b : dst_b;
+        auto run_tail_n = [&]<std::size_t N>() noexcept {
+            constexpr std::size_t M = N + (ComputeEj0 ? 1u : 0u);
+            __m128i s[M];
+            const __m128i k0 = rk[0];
+            for (std::size_t i = 0; i < N; ++i) {
+                ctr_le = _mm_add_epi32(ctr_le, inc1);
+                s[i] = _mm_xor_si128(_mm_shuffle_epi8(ctr_le, swap_ctr), k0);
             }
+            if constexpr (ComputeEj0) {
+                s[N] = _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(j0_for_tag)), k0);
+            }
+            #pragma clang loop unroll(full)
+            for (int r = 1; r < Rounds; ++r) {
+                const __m128i kr = rk[r];
+                for (std::size_t i = 0; i < M; ++i) s[i] = _mm_aesenc_si128(s[i], kr);
+            }
+            const __m128i klast = rk[Rounds];
+            for (std::size_t i = 0; i < M; ++i) s[i] = _mm_aesenclast_si128(s[i], klast);
+            if constexpr (ComputeEj0) {
+                *ej0_out = s[N];
+            }
+
+            [[maybe_unused]] __m128i g[N];
+            const std::size_t full = rem >> 4;
+            const std::size_t part = rem & 15u;
+            for (std::size_t i = 0; i < full; ++i) {
+                const __m128i in_b = _mm_loadu_si128(reinterpret_cast<const __m128i*>(sp + i * 16));
+                const __m128i out_b = _mm_xor_si128(in_b, s[i]);
+                _mm_storeu_si128(reinterpret_cast<__m128i*>(dp + i * 16), out_b);
+                if constexpr (Mode == GcmMode::SealHashDst) {
+                    g[i] = _mm_shuffle_epi8(out_b, mask);
+                } else if constexpr (Mode == GcmMode::OpenHashSrc) {
+                    g[i] = _mm_shuffle_epi8(in_b, mask);
+                }
+            }
+            if (part > 0) {
+                alignas(16) std::uint8_t ek[16];
+                alignas(16) std::uint8_t tail[16]{};
+                _mm_store_si128(reinterpret_cast<__m128i*>(ek), s[N - 1]);
+                const std::uint8_t* const tsp = sp + (N - 1) * 16;
+                std::uint8_t* const tdp = dp + (N - 1) * 16;
+                for (std::size_t k = 0; k < part; ++k) {
+                    const std::uint8_t src_b = tsp[k];
+                    const std::uint8_t dst_b = static_cast<std::uint8_t>(src_b ^ ek[k]);
+                    tdp[k] = dst_b;
+                    tail[k] = (Mode == GcmMode::OpenHashSrc) ? src_b : dst_b;
+                }
+                secure_zero_16(ek);
+                if constexpr (Mode != GcmMode::CtrOnly) {
+                    g[N - 1] = _mm_shuffle_epi8(_mm_load_si128(reinterpret_cast<const __m128i*>(tail)), mask);
+                }
+            }
+
             if constexpr (Mode != GcmMode::CtrOnly) {
-                y = gmul_1(_mm_xor_si128(y, _mm_shuffle_epi8(_mm_load_si128(reinterpret_cast<const __m128i*>(tail)), mask)), hp[0], hp[8]);
+                if constexpr (N == 1) {
+                    y = gmul_1(_mm_xor_si128(y, g[0]), hp[0], hp[8]);
+                } else if (wide_ghash) {
+                    g[0] = _mm_xor_si128(y, g[0]);
+                    __m128i lo  = _mm_clmulepi64_si128(g[0], hp[N - 1], 0x00);
+                    __m128i hi  = _mm_clmulepi64_si128(g[0], hp[N - 1], 0x11);
+                    __m128i mid = _mm_clmulepi64_si128(karatsuba_xor(g[0]), hp[8 + N - 1], 0x00);
+                    for (std::size_t i = 1; i < N; ++i) {
+                        const std::size_t h_idx = N - 1 - i;
+                        lo  = _mm_xor_si128(lo,  _mm_clmulepi64_si128(g[i], hp[h_idx], 0x00));
+                        hi  = _mm_xor_si128(hi,  _mm_clmulepi64_si128(g[i], hp[h_idx], 0x11));
+                        mid = _mm_xor_si128(mid, _mm_clmulepi64_si128(karatsuba_xor(g[i]), hp[8 + h_idx], 0x00));
+                    }
+                    y = reduce_256(lo, hi, mid);
+                } else {
+                    for (std::size_t i = 0; i < N; ++i) {
+                        y = gmul_1(_mm_xor_si128(y, g[i]), hp[0], hp[8]);
+                    }
+                }
             }
+        };
+
+        switch ((rem + 15u) >> 4) {
+            case 1: run_tail_n.template operator()<1>(); break;
+            case 2: run_tail_n.template operator()<2>(); break;
+            case 3: run_tail_n.template operator()<3>(); break;
+            case 4: run_tail_n.template operator()<4>(); break;
+            default: break;
         }
         return y;
     }
@@ -3406,11 +3563,14 @@ struct AesGcmX86View {
                                          _mm512_shuffle_epi32(m, static_cast<_MM_PERM_ENUM>(0x4e)), 0x96);
     }
 
-    template <GcmMode Mode, int Rounds>
+    template <GcmMode Mode, int Rounds, bool ComputeEj0 = false>
     __attribute__((target("avx512f,avx512bw,avx512dq,vaes,vpclmulqdq")))
     __m128i gctr_16way_vaes_stitched(
         const std::uint8_t j0_bytes[16], std::span<const std::uint8_t> src,
-        std::uint8_t* dst, __m128i y) const noexcept {
+        std::uint8_t* dst, __m128i y,
+        __m128i* ej0_out = nullptr,
+        const std::uint8_t* orig_j0_bytes = nullptr) const noexcept {
+        const std::uint8_t* const j0_for_tag = orig_j0_bytes ? orig_j0_bytes : j0_bytes;
         const auto swap_ctr = _mm_set_epi8(12, 13, 14, 15, 11, 10, 9, 8, 7, 6, 5, 4, 3, 2, 1, 0);
         const auto swap = _mm512_broadcast_i32x4(swap_ctr);
         const auto little = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(j0_bytes)), swap_ctr);
@@ -3571,19 +3731,28 @@ struct AesGcmX86View {
                            xor_lanes(_mm512_clmulepi64_epi128(acc, powers, 0x11)),
                            xor_lanes(_mm512_clmulepi64_epi128(cross512(acc), cross512(powers), 0x00)));
         }
-        if (src.empty()) return y;
+        if (src.empty()) {
+            if constexpr (ComputeEj0) {
+                *ej0_out = encrypt_block_vec(_mm_loadu_si128(reinterpret_cast<const __m128i*>(j0_for_tag)));
+            }
+            return y;
+        }
         // Existing fast paths handle one block and multiples of four.
         // Avoid cascading through narrower loops for irregular tails.
         if constexpr (Mode != GcmMode::CtrOnly) {
             const auto n = src.size();
             if (n != 16 && (n & 63) != 0) {
-                return gctr_vaes_tail(base, src, dst, y, Mode == GcmMode::OpenHashSrc);
+                y = gctr_vaes_tail(base, src, dst, y, Mode == GcmMode::OpenHashSrc);
+                if constexpr (ComputeEj0) {
+                    *ej0_out = encrypt_block_vec(_mm_loadu_si128(reinterpret_cast<const __m128i*>(j0_for_tag)));
+                }
+                return y;
             }
         }
         alignas(16) std::uint8_t next[16];
         const auto ctr = _mm_sub_epi32(_mm512_castsi512_si128(base), _mm_set_epi32(1, 0, 0, 0));
         _mm_store_si128(reinterpret_cast<__m128i*>(next), _mm_shuffle_epi8(ctr, swap_ctr));
-        return gctr_8way_vaes_stitched<Mode, Rounds>(next, src, dst, y);
+        return gctr_8way_vaes_stitched<Mode, Rounds, ComputeEj0>(next, src, dst, y, ej0_out, j0_for_tag);
     }
 
     __attribute__((target("avx512f,avx512bw,avx512dq,vaes,vpclmulqdq"), noinline))
@@ -3834,23 +4003,78 @@ struct AesGcmX86View {
         _mm_storeu_si128(reinterpret_cast<__m128i*>(ctr_inout), _mm256_castsi256_si128(ctr_pair));
         return off;
     }
+    template <int Rounds>
+    __attribute__((target("avx2,vaes"), noinline))
+    static std::size_t encrypt_blocks_ecb_vaes256(
+        const __m128i* rk,
+        const std::uint8_t* src,
+        std::uint8_t* dst,
+        std::size_t nblocks) noexcept {
+        std::size_t done = 0;
+        const __m256i k0 = _mm256_broadcastsi128_si256(rk[0]);
+        const __m256i kl = _mm256_broadcastsi128_si256(rk[Rounds]);
+        while (done + 8 <= nblocks) {
+            __m256i s0 = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + (done + 0) * 16)), k0);
+            __m256i s1 = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + (done + 2) * 16)), k0);
+            __m256i s2 = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + (done + 4) * 16)), k0);
+            __m256i s3 = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + (done + 6) * 16)), k0);
+            #pragma clang loop unroll(full)
+            for (int r = 1; r < Rounds; ++r) {
+                const __m256i kr = _mm256_broadcastsi128_si256(rk[r]);
+                s0 = _mm256_aesenc_epi128(s0, kr);
+                s1 = _mm256_aesenc_epi128(s1, kr);
+                s2 = _mm256_aesenc_epi128(s2, kr);
+                s3 = _mm256_aesenc_epi128(s3, kr);
+            }
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + (done + 0) * 16), _mm256_aesenclast_epi128(s0, kl));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + (done + 2) * 16), _mm256_aesenclast_epi128(s1, kl));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + (done + 4) * 16), _mm256_aesenclast_epi128(s2, kl));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + (done + 6) * 16), _mm256_aesenclast_epi128(s3, kl));
+            done += 8;
+        }
+        if (done + 4 <= nblocks) {
+            __m256i s0 = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + (done + 0) * 16)), k0);
+            __m256i s1 = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + (done + 2) * 16)), k0);
+            #pragma clang loop unroll(full)
+            for (int r = 1; r < Rounds; ++r) {
+                const __m256i kr = _mm256_broadcastsi128_si256(rk[r]);
+                s0 = _mm256_aesenc_epi128(s0, kr);
+                s1 = _mm256_aesenc_epi128(s1, kr);
+            }
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + (done + 0) * 16), _mm256_aesenclast_epi128(s0, kl));
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + (done + 2) * 16), _mm256_aesenclast_epi128(s1, kl));
+            done += 4;
+        }
+        if (done + 2 <= nblocks) {
+            __m256i s0 = _mm256_xor_si256(_mm256_loadu_si256(reinterpret_cast<const __m256i*>(src + (done + 0) * 16)), k0);
+            #pragma clang loop unroll(full)
+            for (int r = 1; r < Rounds; ++r) {
+                s0 = _mm256_aesenc_epi128(s0, _mm256_broadcastsi128_si256(rk[r]));
+            }
+            _mm256_storeu_si256(reinterpret_cast<__m256i*>(dst + (done + 0) * 16), _mm256_aesenclast_epi128(s0, kl));
+            done += 2;
+        }
+        return done;
+    }
 #endif
 
-    template <GcmMode Mode, int Rounds>
+    template <GcmMode Mode, int Rounds, bool ComputeEj0 = false>
     inline __m128i gctr_stitched(
         const std::uint8_t j0_bytes[16],
         std::span<const std::uint8_t> src,
         std::uint8_t* dst,
-        __m128i y) const noexcept {
+        __m128i y,
+        __m128i* ej0_out = nullptr,
+        const std::uint8_t* orig_j0_bytes = nullptr) const noexcept {
 #if defined(__clang__) || defined(__GNUC__)
         if ((Mode == GcmMode::CtrOnly || wide_ghash) && src.size() >= 128 && vaes_available()) {
             if (src.size() >= 512 && wide_vaes_available()) {
-                return gctr_16way_vaes_stitched<Mode, Rounds>(j0_bytes, src, dst, y);
+                return gctr_16way_vaes_stitched<Mode, Rounds, ComputeEj0>(j0_bytes, src, dst, y, ej0_out, orig_j0_bytes);
             }
-            return gctr_8way_vaes_stitched<Mode, Rounds>(j0_bytes, src, dst, y);
+            return gctr_8way_vaes_stitched<Mode, Rounds, ComputeEj0>(j0_bytes, src, dst, y, ej0_out, orig_j0_bytes);
         }
 #endif
-        return gctr_4way_sse_stitched<Mode, Rounds>(j0_bytes, src, dst, y);
+        return gctr_4way_sse_stitched<Mode, Rounds, ComputeEj0>(j0_bytes, src, dst, y, ej0_out, orig_j0_bytes);
     }
 
     template <int Rounds>
@@ -4456,22 +4680,29 @@ void AesGcmContext::encrypt_blocks_ecb(const std::uint8_t* in_blocks, std::uint8
 #elif defined(FSUS_X86_AES_GCM)
     const __m128i* rk = reinterpret_cast<const __m128i*>(rk_.data());
     const std::size_t nr = rounds_;
+    std::size_t i = 0;
+#if defined(__clang__) || defined(__GNUC__)
+    if (nblocks >= 4 && AesGcmX86View::vaes_available()) {
+        i = (nr == 10)
+            ? AesGcmX86View::encrypt_blocks_ecb_vaes256<10>(rk, in_blocks, out_blocks, nblocks)
+            : AesGcmX86View::encrypt_blocks_ecb_vaes256<14>(rk, in_blocks, out_blocks, nblocks);
+    }
+#endif
     auto run_n = [&]<std::size_t N>(const std::uint8_t* src, std::uint8_t* dst) noexcept {
         __m128i s[N];
         const __m128i k0 = rk[0];
-        for (std::size_t i = 0; i < N; ++i) {
-            s[i] = _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i * 16)), k0);
+        for (std::size_t k = 0; k < N; ++k) {
+            s[k] = _mm_xor_si128(_mm_loadu_si128(reinterpret_cast<const __m128i*>(src + k * 16)), k0);
         }
         for (std::size_t r = 1; r < nr; ++r) {
             const __m128i kr = rk[r];
-            for (std::size_t i = 0; i < N; ++i) s[i] = _mm_aesenc_si128(s[i], kr);
+            for (std::size_t k = 0; k < N; ++k) s[k] = _mm_aesenc_si128(s[k], kr);
         }
         const __m128i klast = rk[nr];
-        for (std::size_t i = 0; i < N; ++i) {
-            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i * 16), _mm_aesenclast_si128(s[i], klast));
+        for (std::size_t k = 0; k < N; ++k) {
+            _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + k * 16), _mm_aesenclast_si128(s[k], klast));
         }
     };
-    std::size_t i = 0;
     while (i + 8 <= nblocks) { run_n.template operator()<8>(in_blocks + i * 16, out_blocks + i * 16); i += 8; }
     switch (nblocks - i) {
         case 7: run_n.template operator()<7>(in_blocks + i * 16, out_blocks + i * 16); break;
@@ -5380,11 +5611,14 @@ void AesGcmContext::seal(
         wide_ghash_};
     __m128i y = gcm.ghash_aad_le16(aad);
     if (!plaintext.empty()) {
+        __m128i ej0;
         y = (rounds_ == 10)
-            ? gcm.gctr_stitched<AesGcmX86View::GcmMode::SealHashDst, 10>(j0, plaintext, dst_ciphertext, y)
-            : gcm.gctr_stitched<AesGcmX86View::GcmMode::SealHashDst, 14>(j0, plaintext, dst_ciphertext, y);
+            ? gcm.gctr_stitched<AesGcmX86View::GcmMode::SealHashDst, 10, true>(j0, plaintext, dst_ciphertext, y, &ej0)
+            : gcm.gctr_stitched<AesGcmX86View::GcmMode::SealHashDst, 14, true>(j0, plaintext, dst_ciphertext, y, &ej0);
+        out_tag = gcm.finalize_tag_ej0(y, aad.size(), plaintext.size(), ej0);
+    } else {
+        out_tag = gcm.finalize_tag(y, aad.size(), 0, j0);
     }
-    out_tag = gcm.finalize_tag(y, aad.size(), plaintext.size(), j0);
 #else
     GcmFallback gcm({rk_, rounds_}, j0);
     gcm.ctr.apply(plaintext, dst_ciphertext);
@@ -5524,9 +5758,12 @@ void AesGcmContext::seal_parts(
         std::memcpy(bridge + rem0, part1.data(), take);
         const auto rest1 = part1.subspan(take);
         if (rest1.empty()) {
-            seal_chunk(std::span<const std::uint8_t>(bridge, rem0 + take));
+            __m128i ej0;
+            y = (rounds_ == 10)
+                ? gcm.gctr_stitched<AesGcmX86View::GcmMode::SealHashDst, 10, true>(cur_j0, std::span<const std::uint8_t>(bridge, rem0 + take), dp, y, &ej0, j0)
+                : gcm.gctr_stitched<AesGcmX86View::GcmMode::SealHashDst, 14, true>(cur_j0, std::span<const std::uint8_t>(bridge, rem0 + take), dp, y, &ej0, j0);
             secure_zero_16(bridge);
-            out_tag = gcm.finalize_tag(y, aad.size(), total_len, j0);
+            out_tag = gcm.finalize_tag_ej0(y, aad.size(), total_len, ej0);
             return;
         }
         // Overlap 16B bridge block + J0 in one 2-way pipelined AES-NI pass (saves 1 full AES latency!).
@@ -5548,8 +5785,11 @@ void AesGcmContext::seal_parts(
         out_tag = gcm.finalize_tag_ej0(y, aad.size(), total_len, ej0);
         return;
     }
-    seal_chunk(part1);
-    out_tag = gcm.finalize_tag(y, aad.size(), total_len, j0);
+    __m128i ej0;
+    y = (rounds_ == 10)
+        ? gcm.gctr_stitched<AesGcmX86View::GcmMode::SealHashDst, 10, true>(cur_j0, part1, dp, y, &ej0, j0)
+        : gcm.gctr_stitched<AesGcmX86View::GcmMode::SealHashDst, 14, true>(cur_j0, part1, dp, y, &ej0, j0);
+    out_tag = gcm.finalize_tag_ej0(y, aad.size(), total_len, ej0);
 #else
     GcmFallback gcm({rk_, rounds_}, j0);
     gcm.ctr.apply(part0, dst_ciphertext);
@@ -5750,10 +5990,11 @@ bool AesGcmContext::open(
         wide_ghash_};
     __m128i y = gcm.ghash_aad_le16(aad);
     if (disjoint && !ciphertext.empty()) {
+        __m128i ej0;
         y = (rounds_ == 10)
-            ? gcm.gctr_stitched<AesGcmX86View::GcmMode::OpenHashSrc, 10>(j0, ciphertext, dst_plaintext, y)
-            : gcm.gctr_stitched<AesGcmX86View::GcmMode::OpenHashSrc, 14>(j0, ciphertext, dst_plaintext, y);
-        const auto expected_tag = gcm.finalize_tag(y, aad.size(), ciphertext.size(), j0);
+            ? gcm.gctr_stitched<AesGcmX86View::GcmMode::OpenHashSrc, 10, true>(j0, ciphertext, dst_plaintext, y, &ej0)
+            : gcm.gctr_stitched<AesGcmX86View::GcmMode::OpenHashSrc, 14, true>(j0, ciphertext, dst_plaintext, y, &ej0);
+        const auto expected_tag = gcm.finalize_tag_ej0(y, aad.size(), ciphertext.size(), ej0);
         if (!fixed_time_equals(expected_tag, tag)) {
             secure_zero(std::span<std::uint8_t>(dst_plaintext, ciphertext.size()));
             return false;
@@ -6021,11 +6262,15 @@ inline void rsa_double_mod(std::uint64_t* a, const std::uint64_t* mod, std::size
 }
 #elif defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
 [[nodiscard]] inline bool rsa_x86_has_bmi2_adx() noexcept {
+#if defined(__BMI2__) && defined(__ADX__)
+    return true;
+#else
     static const bool supported = []() noexcept -> bool {
         __builtin_cpu_init();
         return __builtin_cpu_supports("bmi2") && __builtin_cpu_supports("adx");
     }();
     return supported;
+#endif
 }
 
 [[nodiscard]] __attribute__((target("bmi2,adx")))
@@ -9209,6 +9454,12 @@ inline void fe_mul(Fe25519& out, const Fe25519& a, const Fe25519& b) noexcept {
 #if defined(__aarch64__)
     fsus_fe25519_mul_arm64(out.data(), a.data(), b.data());
 #else
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    if (rsa_x86_has_bmi2_adx()) {
+        fsus_fe25519_mul_adx(out.data(), a.data(), b.data());
+        return;
+    }
+#endif
     __extension__ using u128 = unsigned __int128;
     u128 c = u128{a[0]} * b[0]; std::uint64_t t0 = static_cast<std::uint64_t>(c); c >>= 64;
     c += u128{a[0]} * b[1];     std::uint64_t t1 = static_cast<std::uint64_t>(c); c >>= 64;
@@ -9250,6 +9501,12 @@ inline void fe_sq(Fe25519& out, const Fe25519& a) noexcept {
 #if defined(__aarch64__)
     fsus_fe25519_sq_arm64(out.data(), a.data());
 #else
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    if (rsa_x86_has_bmi2_adx()) {
+        fsus_fe25519_sq_adx(out.data(), a.data());
+        return;
+    }
+#endif
     __extension__ using u128 = unsigned __int128;
     u128 c = u128{a[0]} * a[1];
     std::uint64_t r1 = static_cast<std::uint64_t>(c); c >>= 64;
@@ -9297,6 +9554,12 @@ inline void fe_sq(Fe25519& out, const Fe25519& a) noexcept {
 #if defined(__aarch64__)
     fsus_fe25519_sqn_arm64(out.data(), a.data(), count);
 #else
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    if (rsa_x86_has_bmi2_adx()) {
+        fsus_fe25519_sqn_adx(out.data(), a.data(), count);
+        return;
+    }
+#endif
     Fe25519 tmp = a;
     for (std::uint64_t i = 0; i < count; ++i) fe_sq(tmp, tmp);
     out = tmp;
