@@ -146,6 +146,130 @@ L_sha256_last_tail:
 L_sha256_done:
     ret
 
+// -----------------------------------------------------------------------------
+// void fsus_pbkdf2_hmac_sha256_iter_arm64(
+//     uint32_t acc_u[8], const uint32_t ipad_st[8], const uint32_t opad_st[8], uint32_t extra_iters)
+//   x0 = acc_u[8] (input: U_1 in host-endian words; output: U_1^...^U_c in host-endian words)
+//   x1 = ipad_st[8], x2 = opad_st[8], w3 = extra_iters (iterations - 1)
+// Zero memory loads/stores across all iterations: K256 pinned in v16..v31, ipad in v12..v13,
+// opad in v14..v15, running XOR accumulator in v2..v3, direct host-word handoff (no rev32).
+// -----------------------------------------------------------------------------
+    .macro SHA256_PBKDF2_ONE init_abcd, init_efgh
+        movi    v6.4s, #0
+        mov     v6.s[0], w4             // m2 = {0x80000000, 0, 0, 0}
+        movi    v7.4s, #0
+        mov     v7.s[3], w5             // m3 = {0, 0, 0, 768}
+
+        mov     v0.16b, \init_abcd\().16b
+        mov     v1.16b, \init_efgh\().16b
+        add     v8.4s, v4.4s, v16.4s
+
+        SHA256_R4_SCHED v8,  v9,  v4, v5, v6, v7, v17
+        SHA256_R4_SCHED v9,  v8,  v5, v6, v7, v4, v18
+        SHA256_R4_SCHED v8,  v9,  v6, v7, v4, v5, v19
+        SHA256_R4_SCHED v9,  v8,  v7, v4, v5, v6, v20
+
+        SHA256_R4_SCHED v8,  v9,  v4, v5, v6, v7, v21
+        SHA256_R4_SCHED v9,  v8,  v5, v6, v7, v4, v22
+        SHA256_R4_SCHED v8,  v9,  v6, v7, v4, v5, v23
+        SHA256_R4_SCHED v9,  v8,  v7, v4, v5, v6, v24
+
+        SHA256_R4_SCHED v8,  v9,  v4, v5, v6, v7, v25
+        SHA256_R4_SCHED v9,  v8,  v5, v6, v7, v4, v26
+        SHA256_R4_SCHED v8,  v9,  v6, v7, v4, v5, v27
+        SHA256_R4_SCHED v9,  v8,  v7, v4, v5, v6, v28
+
+        add     v9.4s,  v5.4s, v29.4s
+        add     v11.4s, v6.4s, v30.4s
+        add     v5.4s,  v7.4s, v31.4s
+
+        mov       v10.16b, v0.16b
+        sha256h   q0, q1, v8.4s
+        sha256h2  q1, q10, v8.4s
+
+        mov       v10.16b, v0.16b
+        sha256h   q0, q1, v9.4s
+        sha256h2  q1, q10, v9.4s
+
+        mov       v10.16b, v0.16b
+        sha256h   q0, q1, v11.4s
+        sha256h2  q1, q10, v11.4s
+
+        mov       v10.16b, v0.16b
+        sha256h   q0, q1, v5.4s
+        sha256h2  q1, q10, v5.4s
+
+        add     v0.4s, v0.4s, \init_abcd\().4s
+        add     v1.4s, v1.4s, \init_efgh\().4s
+    .endm
+
+    .p2align 4
+    .globl SYM(fsus_pbkdf2_hmac_sha256_iter_arm64)
+SYM(fsus_pbkdf2_hmac_sha256_iter_arm64):
+    cbz     w3, L_pbkdf2_done
+
+    stp     d8,  d9,  [sp, #-64]!
+    stp     d10, d11, [sp, #16]
+    stp     d12, d13, [sp, #32]
+    stp     d14, d15, [sp, #48]
+
+    ld1     {v2.4s, v3.4s}, [x0]
+    ld1     {v12.4s, v13.4s}, [x1]
+    ld1     {v14.4s, v15.4s}, [x2]
+
+    load_sym_addr x4, L_sha256_k
+    ld1     {v16.4s, v17.4s, v18.4s, v19.4s}, [x4], #64
+    ld1     {v20.4s, v21.4s, v22.4s, v23.4s}, [x4], #64
+    ld1     {v24.4s, v25.4s, v26.4s, v27.4s}, [x4], #64
+    ld1     {v28.4s, v29.4s, v30.4s, v31.4s}, [x4]
+
+    mov     w4, #0x80000000
+    mov     w5, #768
+    mov     v4.16b, v2.16b
+    mov     v5.16b, v3.16b
+
+    .p2align 4
+L_pbkdf2_loop:
+    SHA256_PBKDF2_ONE v12, v13
+    mov     v4.16b, v0.16b
+    mov     v5.16b, v1.16b
+
+    SHA256_PBKDF2_ONE v14, v15
+    eor     v2.16b, v2.16b, v0.16b
+    eor     v3.16b, v3.16b, v1.16b
+    mov     v4.16b, v0.16b
+    mov     v5.16b, v1.16b
+
+    subs    w3, w3, #1
+    b.ne    L_pbkdf2_loop
+
+    st1     {v2.4s, v3.4s}, [x0]
+
+    // Scrub secret-derived registers before exit
+    movi    v0.16b, #0
+    movi    v1.16b, #0
+    movi    v2.16b, #0
+    movi    v3.16b, #0
+    movi    v4.16b, #0
+    movi    v5.16b, #0
+    movi    v6.16b, #0
+    movi    v7.16b, #0
+    movi    v8.16b, #0
+    movi    v9.16b, #0
+    movi    v10.16b, #0
+    movi    v11.16b, #0
+    movi    v12.16b, #0
+    movi    v13.16b, #0
+    movi    v14.16b, #0
+    movi    v15.16b, #0
+
+    ldp     d14, d15, [sp, #48]
+    ldp     d12, d13, [sp, #32]
+    ldp     d10, d11, [sp, #16]
+    ldp     d8,  d9,  [sp], #64
+L_pbkdf2_done:
+    ret
+
 #if defined(__APPLE__)
     .section __TEXT,__const
 #else

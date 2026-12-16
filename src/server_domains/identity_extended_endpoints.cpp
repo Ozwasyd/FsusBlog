@@ -607,24 +607,48 @@ void map_identity_extended_endpoints(http::Router& router, ServerRuntimeContext&
                 Uuid fam_id = found[0][0].as_uuid();
                 Uuid uid = found[0][1].as_uuid();
 
-                if (!db.scalar_args("SELECT 1 FROM public.blog_user WHERE id = $1 AND enabled FOR UPDATE", uid)) return;
-
-                auto frows = db.query_args("SELECT f.access_digest, f.refresh_digest, f.previous_access_digest, f.generation, "
-                    "       (f.idle_expires_at > pg_catalog.clock_timestamp() AND f.absolute_expires_at > pg_catalog.clock_timestamp() AND s.generation = u.generation), "
-                    "       (f.rotated_at >= pg_catalog.clock_timestamp() - interval '5 seconds'), s.generation "
-                    "FROM public.site_session_refresh f "
-                    "JOIN public.user_session s ON s.digest = f.access_digest "
-                    "JOIN public.blog_user u ON u.id = s.user_id "
-                    "WHERE f.family_id = $1 AND s.user_id = $2 FOR UPDATE OF s, f",
-                    fam_id, uid);
-                if (frows.empty() || !frows[0][4].as_bool()) return;
-
-                auto cur_access = frows[0][0].as_bytes();
-                auto cur_refresh = frows[0][1].as_bytes();
-                std::vector<std::uint8_t> prev_access = frows[0][2].is_null ? std::vector<std::uint8_t>{} : frows[0][2].as_bytes();
-                std::int64_t fam_gen = frows[0][3].as_i64();
-                bool recent = frows[0][5].as_bool();
-                std::int64_t acct_gen = frows[0][6].as_i64();
+                // Lock blog_user strictly before user_session & site_session_refresh in 1 pipelined RTT.
+                bool user_enabled = false;
+                bool frow_found = false;
+                bool frow_valid = false;
+                std::vector<std::uint8_t> cur_access;
+                std::vector<std::uint8_t> cur_refresh;
+                std::vector<std::uint8_t> prev_access;
+                std::int64_t fam_gen = 0;
+                bool recent = false;
+                std::int64_t acct_gen = 0;
+                {
+                    const std::array<pg::PgParam, 1> p_u = {pg::PgParam::uuid(uid)};
+                    const std::array<pg::PgParam, 2> p_f = {pg::PgParam::uuid(fam_id), pg::PgParam::uuid(uid)};
+                    const std::array<pg::PgPipelineItem, 2> lock_pipe = {{
+                        {
+                            "SELECT 1 FROM public.blog_user WHERE id = $1 AND enabled FOR UPDATE",
+                            p_u, [&](const pg::PgRowView&) { user_enabled = true; }
+                        },
+                        {
+                            "SELECT f.access_digest, f.refresh_digest, f.previous_access_digest, f.generation, "
+                            "       (f.idle_expires_at > pg_catalog.clock_timestamp() AND f.absolute_expires_at > pg_catalog.clock_timestamp() AND s.generation = u.generation), "
+                            "       (f.rotated_at >= pg_catalog.clock_timestamp() - interval '5 seconds'), s.generation "
+                            "FROM public.site_session_refresh f "
+                            "JOIN public.user_session s ON s.digest = f.access_digest "
+                            "JOIN public.blog_user u ON u.id = s.user_id "
+                            "WHERE f.family_id = $1 AND s.user_id = $2 FOR UPDATE OF s, f",
+                            p_f,
+                            [&](const pg::PgRowView& r) {
+                                frow_found = true;
+                                frow_valid = r.as_bool(4);
+                                cur_access = r.as_bytes(0);
+                                cur_refresh = r.as_bytes(1);
+                                prev_access = r.is_null(2) ? std::vector<std::uint8_t>{} : r.as_bytes(2);
+                                fam_gen = r.as_i64(3);
+                                recent = r.as_bool(5);
+                                acct_gen = r.as_i64(6);
+                            }
+                        },
+                    }};
+                    db.execute_pipeline_discard(lock_pipe);
+                }
+                if (!user_enabled || !frow_found || !frow_valid) return;
 
                 bool is_cur = crypto::fixed_time_equals(cur_refresh, *rdig);
                 bool matches_cur_acc = adig.has_value() && crypto::fixed_time_equals(cur_access, *adig);
@@ -633,36 +657,77 @@ void map_identity_extended_endpoints(http::Router& router, ServerRuntimeContext&
                 if (is_cur && (!adig.has_value() || matches_cur_acc)) {
                     auto [na, na_dig] = crypto::generate_token_hex_sha384();
                     auto [nr, nr_dig] = crypto::generate_token_hex_sha384();
-                    db.execute_args("INSERT INTO public.site_session_refresh_tombstone (refresh_digest, family_id, generation, used_at, expires_at) "
-                        "VALUES ($1, $2, $3, statement_timestamp(), statement_timestamp() + interval '720 hours')",
-                        cur_refresh, fam_id, fam_gen);
-                    auto idle_c = db.scalar_args("UPDATE public.site_session_refresh SET refresh_digest = $2, previous_access_digest = $3, "
-                        "generation = generation + 1, idle_expires_at = LEAST(absolute_expires_at, statement_timestamp() + interval '720 hours'), "
-                        "rotated_at = statement_timestamp() "
-                        "WHERE family_id = $1 AND refresh_digest = $4 AND generation = $5 AND idle_expires_at > pg_catalog.clock_timestamp() "
-                        "RETURNING idle_expires_at",
-                        fam_id, nr_dig, cur_access, cur_refresh, fam_gen);
-                    if (!idle_c) throw BusinessError(Rejection::Unauthorized, "The site session is no longer available.");
-                    next_idle_exp = idle_c->as_unix_ms();
 
-                    clear_admin_step_up_for_session(db, cur_access);
-                    auto acc_rows = db.query_args(
-                        "UPDATE public.user_session SET digest = $2, expires_at = LEAST($3, statement_timestamp() + interval '8 hours') "
-                        "WHERE digest = $1 AND generation = $4 RETURNING user_id, expires_at, sign_in_id",
-                        cur_access, na_dig, pg::PgTimestamptz{next_idle_exp}, acct_gen);
-                    if (acc_rows.empty()) throw BusinessError(Rejection::Unauthorized, "The site session is no longer available.");
-                    next_access_exp = acc_rows[0][1].as_unix_ms();
-                    if (!acc_rows[0][2].is_null) {
-                        db.execute_args(
-                            "UPDATE public.admin_sign_in SET expires_at = GREATEST(expires_at, $3) "
-                            "WHERE principal_id = $1 AND id = $2 AND ended_at IS NULL",
-                            acc_rows[0][0].as_uuid(), acc_rows[0][2].as_i64(), pg::PgTimestamptz{next_access_exp});
+                    // Pipeline A (1 RTT): tombstone insert + refresh rotation + all 11 admin step-up deletes.
+                    bool got_idle = false;
+                    {
+                        const std::array<pg::PgParam, 3> p_tomb = {
+                            pg::PgParam::bytea_view(cur_refresh), pg::PgParam::uuid(fam_id), pg::PgParam::i64(fam_gen)};
+                        const std::array<pg::PgParam, 5> p_ref = {
+                            pg::PgParam::uuid(fam_id), pg::PgParam::bytea_view(nr_dig),
+                            pg::PgParam::bytea_view(cur_access), pg::PgParam::bytea_view(cur_refresh),
+                            pg::PgParam::i64(fam_gen)};
+                        const std::array<pg::PgParam, 1> p_sd = {pg::PgParam::bytea_view(cur_access)};
+                        const std::array<pg::PgPipelineItem, 13> rot_pipe = {{
+                            {
+                                "INSERT INTO public.site_session_refresh_tombstone (refresh_digest, family_id, generation, used_at, expires_at) "
+                                "VALUES ($1, $2, $3, statement_timestamp(), statement_timestamp() + interval '720 hours')",
+                                p_tomb, {}, true
+                            },
+                            {
+                                "UPDATE public.site_session_refresh SET refresh_digest = $2, previous_access_digest = $3, "
+                                "generation = generation + 1, idle_expires_at = LEAST(absolute_expires_at, statement_timestamp() + interval '720 hours'), "
+                                "rotated_at = statement_timestamp() "
+                                "WHERE family_id = $1 AND refresh_digest = $4 AND generation = $5 AND idle_expires_at > pg_catalog.clock_timestamp() "
+                                "RETURNING idle_expires_at",
+                                p_ref, [&](const pg::PgRowView& r) { got_idle = true; next_idle_exp = r.as_unix_ms(0); }
+                            },
+                            {"DELETE FROM public.admin_step_up WHERE session_digest = $1", p_sd, {}, true},
+                            {"DELETE FROM public.admin_site_page_step_up WHERE session_digest = $1", p_sd, {}, true},
+                            {"DELETE FROM public.admin_article_rollback_step_up WHERE session_digest = $1", p_sd, {}, true},
+                            {"DELETE FROM public.admin_appearance_step_up WHERE session_digest = $1", p_sd, {}, true},
+                            {"DELETE FROM public.comment_appeal_admin_step_up WHERE session_digest = $1", p_sd, {}, true},
+                            {"DELETE FROM public.admin_comment_batch_step_up WHERE session_digest = $1", p_sd, {}, true},
+                            {"DELETE FROM public.admin_root_comment_pow_step_up WHERE session_digest = $1", p_sd, {}, true},
+                            {"DELETE FROM public.admin_article_trash_step_up WHERE session_digest = $1", p_sd, {}, true},
+                            {"DELETE FROM public.admin_reader_governance_step_up WHERE session_digest = $1", p_sd, {}, true},
+                            {"DELETE FROM public.admin_site_config_step_up WHERE session_digest = $1", p_sd, {}, true},
+                            {"DELETE FROM public.admin_handle_step_up WHERE session_digest = $1", p_sd, {}, true},
+                        }};
+                        db.execute_pipeline_discard(rot_pipe);
                     }
-                    db.execute(
-                        "WITH expired AS ("
-                        "  SELECT refresh_digest FROM public.site_session_refresh_tombstone "
-                        "  WHERE expires_at <= pg_catalog.clock_timestamp() ORDER BY expires_at LIMIT 32 FOR UPDATE SKIP LOCKED"
-                        ") DELETE FROM public.site_session_refresh_tombstone t USING expired WHERE t.refresh_digest = expired.refresh_digest");
+                    if (!got_idle) throw BusinessError(Rejection::Unauthorized, "The site session is no longer available.");
+
+                    // Pipeline B (1 RTT): user_session rotation (+ admin_sign_in extension CTE) + bounded tombstone prune.
+                    // Kept in a separate statement after UPDATE site_session_refresh so ON UPDATE CASCADE runs cleanly.
+                    bool got_acc = false;
+                    {
+                        const std::array<pg::PgParam, 4> p_acc = {
+                            pg::PgParam::bytea_view(cur_access), pg::PgParam::bytea_view(na_dig),
+                            pg::PgParam::timestamptz_ms(next_idle_exp), pg::PgParam::i64(acct_gen)};
+                        const std::array<pg::PgPipelineItem, 2> fin_pipe = {{
+                            {
+                                "WITH upd_sess AS ("
+                                "  UPDATE public.user_session SET digest = $2, expires_at = LEAST($3, statement_timestamp() + interval '8 hours') "
+                                "  WHERE digest = $1 AND generation = $4 RETURNING user_id, expires_at, sign_in_id"
+                                "), upd_admin AS ("
+                                "  UPDATE public.admin_sign_in a SET expires_at = GREATEST(a.expires_at, s.expires_at) "
+                                "  FROM upd_sess s "
+                                "  WHERE s.sign_in_id IS NOT NULL AND a.principal_id = s.user_id AND a.id = s.sign_in_id AND a.ended_at IS NULL"
+                                ") SELECT expires_at FROM upd_sess",
+                                p_acc, [&](const pg::PgRowView& r) { got_acc = true; next_access_exp = r.as_unix_ms(0); }
+                            },
+                            {
+                                "WITH expired AS ("
+                                "  SELECT refresh_digest FROM public.site_session_refresh_tombstone "
+                                "  WHERE expires_at <= pg_catalog.clock_timestamp() ORDER BY expires_at LIMIT 32 FOR UPDATE SKIP LOCKED"
+                                ") DELETE FROM public.site_session_refresh_tombstone t USING expired WHERE t.refresh_digest = expired.refresh_digest",
+                                {}, {}, true
+                            },
+                        }};
+                        db.execute_pipeline_discard(fin_pipe);
+                    }
+                    if (!got_acc) throw BusinessError(Rejection::Unauthorized, "The site session is no longer available.");
 
                     next_access = std::move(na);
                     next_refresh = std::move(nr);
