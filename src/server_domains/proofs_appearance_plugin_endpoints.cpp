@@ -474,7 +474,6 @@ void record_publication_proof_v2(
         "fsusblog:publication-proof:v4|{}|{}|{}|{}|{}|{}|{}|{}",
         origin, article_id, publication_id, revision, publication_no,
         to_lower_hex(content_sha), to_lower_hex(policy_sha), backdrop_hex);
-    auto sig = signer->sign_ml_dsa_65(as_bytes(receipt_payload), as_bytes("fsusblog:publication-proof:v4"), false);
     auto receipt_sha = crypto::Sha384::hash(receipt_payload);
 
     constexpr std::string_view kInsertCanonical =
@@ -483,6 +482,7 @@ void record_publication_proof_v2(
         "VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'publish', $9, $10, $11, $12) ON CONFLICT DO NOTHING";
 
     if (deferred_head) {
+        auto sig = signer->sign_ml_dsa_65(as_bytes(receipt_payload), as_bytes("fsusblog:publication-proof:v4"), false);
         db.execute_args(kInsertCanonical,
             publication_id, article_id, revision, publication_no,
             pg::PgTimestamptz{published_at_ms}, transition, rights_snapshot_id, outbox_id,
@@ -495,29 +495,59 @@ void record_publication_proof_v2(
         return;
     }
 
-    // Acquire singleton transparency head FOR UPDATE only AFTER receipt ML-DSA-65 signing is done (halves global head lock hold time!).
-    (void)db.query_each(
-        "SELECT seq, entry_sha384 FROM public.publication_transparency_head WHERE singleton FOR UPDATE",
-        {}, [&](const pg::PgRowView& rv) {
-            if (rv.size() < 2) return;
-            next_seq = rv.as_i64(0) + 1;
-            if (rv.is_binary(1)) {
-                auto pb = rv.as_bytes_view(1);
-                if (pb.size() == 48) std::memcpy(prev_sha.data(), pb.data(), 48);
-            } else {
-                auto pb = rv.as_bytes(1);
-                if (pb.size() == 48) std::memcpy(prev_sha.data(), pb.data(), 48);
-            }
-        });
+    std::array<std::uint8_t, pqc::kMlDsa65SigBytes> sig{};
+    std::array<std::uint8_t, pqc::kMlDsa65SigBytes> head_sig{};
+    std::array<std::uint8_t, 48> entry_sha{};
 
-    crypto::Sha384 eh;
-    eh.update("fsusblog:transparency-entry:v3");
-    eh.update(prev_sha);
-    eh.update(receipt_sha);
-    auto entry_sha = eh.finalize();
+    if (locked_source && locked_source->prefetched_head) {
+        // Transparency head was already locked FOR UPDATE in RTT 2 (eliminates RTT 3!).
+        // receipt_sha, entry_sha, and head_msg are independent of sig -> sign both ML-DSA-65 proofs in parallel!
+        next_seq = locked_source->prefetched_next_seq;
+        prev_sha = locked_source->prefetched_prev_sha;
+        crypto::Sha384 eh;
+        eh.update("fsusblog:transparency-entry:v3");
+        eh.update(prev_sha);
+        eh.update(receipt_sha);
+        entry_sha = eh.finalize();
+        std::string head_msg = std::format("fsusblog:transparency-head:v3|{}|{}|{}", origin, next_seq, to_lower_hex(entry_sha));
+        if (!signer->is_hsm_backed()) {
+            sys::run_heavy_cpu_batch(2, 2, [&](std::size_t idx) {
+                if (idx == 0) {
+                    sig = signer->sign_ml_dsa_65(as_bytes(receipt_payload), as_bytes("fsusblog:publication-proof:v4"), false);
+                } else {
+                    head_sig = signer->sign_ml_dsa_65(as_bytes(head_msg), as_bytes("fsusblog:transparency-head:v3"), false);
+                }
+            });
+        } else {
+            sig = signer->sign_ml_dsa_65(as_bytes(receipt_payload), as_bytes("fsusblog:publication-proof:v4"), false);
+            head_sig = signer->sign_ml_dsa_65(as_bytes(head_msg), as_bytes("fsusblog:transparency-head:v3"), false);
+        }
+    } else {
+        sig = signer->sign_ml_dsa_65(as_bytes(receipt_payload), as_bytes("fsusblog:publication-proof:v4"), false);
+        // Acquire singleton transparency head FOR UPDATE only AFTER receipt ML-DSA-65 signing is done (halves global head lock hold time!).
+        (void)db.query_each(
+            "SELECT seq, entry_sha384 FROM public.publication_transparency_head WHERE singleton FOR UPDATE",
+            {}, [&](const pg::PgRowView& rv) {
+                if (rv.size() < 2) return;
+                next_seq = rv.as_i64(0) + 1;
+                if (rv.is_binary(1)) {
+                    auto pb = rv.as_bytes_view(1);
+                    if (pb.size() == 48) std::memcpy(prev_sha.data(), pb.data(), 48);
+                } else {
+                    auto pb = rv.as_bytes(1);
+                    if (pb.size() == 48) std::memcpy(prev_sha.data(), pb.data(), 48);
+                }
+            });
 
-    std::string head_msg = std::format("fsusblog:transparency-head:v3|{}|{}|{}", origin, next_seq, to_lower_hex(entry_sha));
-    auto head_sig = signer->sign_ml_dsa_65(as_bytes(head_msg), as_bytes("fsusblog:transparency-head:v3"), false);
+        crypto::Sha384 eh;
+        eh.update("fsusblog:transparency-entry:v3");
+        eh.update(prev_sha);
+        eh.update(receipt_sha);
+        entry_sha = eh.finalize();
+
+        std::string head_msg = std::format("fsusblog:transparency-head:v3|{}|{}|{}", origin, next_seq, to_lower_hex(entry_sha));
+        head_sig = signer->sign_ml_dsa_65(as_bytes(head_msg), as_bytes("fsusblog:transparency-head:v3"), false);
+    }
 
     // A single ordered pipeline sync: canonical -> proof -> digest entry -> singleton head (+ optional fused COMMIT!).
     const std::array<P, 12> canonical_p = {

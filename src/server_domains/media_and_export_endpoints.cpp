@@ -1492,9 +1492,12 @@ void map_media_and_export_endpoints(http::Router& router, ServerRuntimeContext& 
                     *uid, admin.uuid);
                 if (!own) throw BusinessError(Rejection::NotFound, "Upload not found.");
                 if (own->as_bool()) throw BusinessError(Rejection::Conflict, "Upload already finalized.");
-                std::array<pg::PgParam, 1> qp = {pg::PgParam::uuid(*uid)};
-                db.execute("DELETE FROM public.private_media_upload_part WHERE upload_id = $1", qp);
-                db.execute("DELETE FROM public.private_media_upload WHERE id = $1", qp);
+                const std::array<pg::PgParam, 1> qp = {pg::PgParam::uuid(*uid)};
+                const std::array<pg::PgPipelineItem, 2> del_pipe = {{
+                    {"DELETE FROM public.private_media_upload_part WHERE upload_id = $1", qp, {}, false},
+                    {"DELETE FROM public.private_media_upload WHERE id = $1", qp, {}, false},
+                }};
+                db.execute_pipeline_discard(del_pipe);
             });
             return aeds_empty_no_store();
         }, {RatePolicy::Command, true});

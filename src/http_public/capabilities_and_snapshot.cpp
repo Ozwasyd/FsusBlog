@@ -2155,6 +2155,7 @@ struct Publications::SnapshotBuildInput {
     std::vector<std::pair<std::size_t, std::shared_ptr<contracts::PublishedRevisionText>>> pending_summaries;
     std::unordered_map<std::string, std::pair<std::int64_t, std::string>> db_pages;
     std::vector<std::uint64_t> tag_edges;
+    bool unchanged_mvcc_hit = false;
     bool reuse_retained_tags = false;
     bool reuse_retained_categories = false;
     std::vector<RawCatRow> raw_cats;
@@ -2203,14 +2204,71 @@ std::shared_ptr<const PublicSnapshot> Publications::rebuild_from_db(pg::PgPool& 
     return assemble_snapshot(std::move(input), std::move(previous));
 }
 
+namespace {
+std::array<std::uint64_t, 12> compute_site_pages_dir_sig(std::string_view dir) noexcept {
+    std::array<std::uint64_t, 12> sig{};
+    if (dir.empty()) return sig;
+    static constexpr std::array<std::string_view, 4> kSlugs = {"about", "privacy", "guidelines", "copyright"};
+    std::string path;
+    path.reserve(dir.size() + 16);
+    for (std::size_t i = 0; i < kSlugs.size(); ++i) {
+        path.assign(dir);
+        path.push_back('/');
+        path.append(kSlugs[i]);
+        path.append(".md");
+        const auto st = sys::stat_path(path);
+        if (st.exists && st.is_regular) {
+            sig[i * 3 + 0] = static_cast<std::uint64_t>(st.size) | (1ULL << 63);
+            sig[i * 3 + 1] = static_cast<std::uint64_t>(st.mtime_unix_ms);
+            sig[i * 3 + 2] = static_cast<std::uint64_t>(st.inode);
+        }
+    }
+    return sig;
+}
+} // namespace
+
 Publications::SnapshotBuildInput Publications::load_snapshot_inputs(pg::PgConnection& db, const PublicSnapshot* previous) {
     SnapshotBuildInput input;
+    const auto flags = ensure_table_flags(db);
+    const auto dir_sig = compute_site_pages_dir_sig(caps_.site_pages_dir);
+    // Zero-DDL PostgreSQL 18 MVCC short-circuit inside a 1-RTT REPEATABLE READ READ ONLY transaction:
+    // reads singleton public.taxonomy_epoch so ACCESS EXCLUSIVE table locks block inside the read tx
+    // and honor cancellation, while idle clusters skip all 12+ manifest/fingerprint queries (~80 us).
+    if (previous && !previous->pg_xip_snapshot.empty() && !previous->articles.empty() &&
+        previous->article_sfc == article_sfc_ &&
+        previous->appearance_active == caps_.appearance_activation &&
+        previous->site_pages_dir_sig == dir_sig &&
+        load_web_template_html_cached() == previous->web_template_html) {
+        std::string cur_xip;
+        const std::string_view probe_sql = flags.taxonomy_epoch
+            ? "SELECT pg_catalog.pg_current_snapshot()::text, COALESCE(MAX(revision), 0) FROM public.taxonomy_epoch"
+            : "SELECT pg_catalog.pg_current_snapshot()::text";
+        const std::array<pg::PgPipelineItem, 3> probe_pipe = {{
+            {"BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY", {}, {}, true},
+            {probe_sql, {}, [&](const pg::PgRowView& rv) {
+                if (rv.size() > 0 && !rv.is_null(0)) cur_xip = rv.as_str(0);
+            }, false},
+            {"COMMIT", {}, {}, true},
+        }};
+        try {
+            db.execute_pipeline_discard(probe_pipe);
+        } catch (...) {
+            if (db.in_transaction()) {
+                pg::PgTransaction cleanup(db, pg::PgTransaction::AlreadyBegun{});
+            }
+            throw;
+        }
+        if (!cur_xip.empty() && cur_xip == previous->pg_xip_snapshot) {
+            input.unchanged_mvcc_hit = true;
+            return input;
+        }
+    }
     auto& snap = input.snapshot;
     snap = std::make_shared<PublicSnapshot>();
+    snap->site_pages_dir_sig = dir_sig;
     snap->seo = caps_.baseline_seo;
     snap->compliance = caps_.baseline_compliance;
     auto& db_pages = input.db_pages;
-    const auto flags = ensure_table_flags(db);
     const bool has_views_tbl = flags.article_read_total;
     const bool has_pub_media = flags.article_publication_media;
     const bool has_pub_cover = flags.article_publication_cover && has_pub_media;
@@ -2365,8 +2423,14 @@ Publications::SnapshotBuildInput Publications::load_snapshot_inputs(pg::PgConnec
         // Start the read transaction in the same pipeline as the snapshot inputs.
         const std::array prefetch_params{pg::PgParam::i64(use_manifest ? previous->max_publication_id : 0)};
         std::vector<pg::PgPipelineItem> pipe;
-        pipe.reserve(16);
+        pipe.reserve(17);
         pipe.push_back({"BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY", {}, {}, true});
+        pipe.push_back({
+            "SELECT pg_catalog.pg_current_snapshot()::text",
+            {},
+            [&](const pg::PgRowView& rv) { if (rv.size() > 0 && !rv.is_null(0)) snap->pg_xip_snapshot = rv.as_str(0); },
+            false,
+        });
         pipe.push_back({
             "SELECT COALESCE(MAX(publication_id), 0) FROM public.article_publication",
             {},
@@ -2919,7 +2983,11 @@ Publications::SnapshotBuildInput Publications::load_snapshot_inputs(pg::PgConnec
                 fallback_pipe.push_back({kBackdropFullSql, {}, [&](const pg::PgRowView& rv) { on_backdrop_row(rv, nullptr); }, false});
             }
             if (!fallback_pipe.empty()) {
-                db.execute_pipeline_discard(fallback_pipe);
+                if (missing.empty()) {
+                    tx.commit_fused_discard(fallback_pipe);
+                } else {
+                    db.execute_pipeline_discard(fallback_pipe);
+                }
             }
 
             if (cat_reused) {
@@ -3000,7 +3068,7 @@ Publications::SnapshotBuildInput Publications::load_snapshot_inputs(pg::PgConnec
             offset += batch.size();
             if (snap->body_rows_read != prefetched + offset) throw ProtocolError("Incomplete snapshot revision result");
         }
-        tx.commit();
+        if (tx.is_active()) tx.commit();
 
         // A high-water publication ID does not identify the visible set: retracting
         // an earlier publication can change compact corpus pages without moving it.
@@ -3036,6 +3104,84 @@ Publications::SnapshotBuildInput Publications::load_snapshot_inputs(pg::PgConnec
 
 std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
     SnapshotBuildInput input, std::shared_ptr<const PublicSnapshot> prev_snap) {
+    if (input.unchanged_mvcc_hit && prev_snap) {
+        if (prev_snap->body_rows_read == 0 && prev_snap->body_bytes_read == 0) {
+            lease_.require_current();
+            return prev_snap;
+        }
+        // First warm refresh after a cold load: zero DB rows read, shallow-reuse all projections
+        // while preserving prev_snap's immutable body_rows_read/body_bytes_read diagnostics!
+        auto snap = std::make_shared<PublicSnapshot>();
+        snap->generation = prev_snap->generation;
+        snap->generation_header = prev_snap->generation_header;
+        snap->base_url = prev_snap->base_url;
+        snap->max_publication_id = prev_snap->max_publication_id;
+        snap->pg_xip_snapshot = prev_snap->pg_xip_snapshot;
+        snap->mvcc_fp = prev_snap->mvcc_fp;
+        snap->article_has_category = prev_snap->article_has_category;
+        snap->body_rows_read = 0;
+        snap->body_bytes_read = 0;
+        snap->articles = prev_snap->articles;
+        snap->article_index_by_id = prev_snap->article_index_by_id;
+        snap->article_literal_text = prev_snap->article_literal_text;
+        snap->articles_by_category = prev_snap->articles_by_category;
+        snap->articles_by_tag = prev_snap->articles_by_tag;
+        snap->popular_article_order = prev_snap->popular_article_order;
+        snap->categories = prev_snap->categories;
+        snap->category_index_by_id = prev_snap->category_index_by_id;
+        snap->tags = prev_snap->tags;
+        snap->tag_counts = prev_snap->tag_counts;
+        snap->tag_index_by_id = prev_snap->tag_index_by_id;
+        snap->tag_index_by_name = prev_snap->tag_index_by_name;
+        snap->published_media = prev_snap->published_media;
+        snap->articles_with_published_media = prev_snap->articles_with_published_media;
+        snap->public_article_media_frames = prev_snap->public_article_media_frames;
+        snap->seo = prev_snap->seo;
+        snap->compliance = prev_snap->compliance;
+        snap->prewarmed_articles = prev_snap->prewarmed_articles;
+        snap->cold_article_cache = prev_snap->cold_article_cache;
+        snap->preencoded_home_10 = prev_snap->preencoded_home_10;
+        snap->preencoded_home_20 = prev_snap->preencoded_home_20;
+        snap->preencoded_archive_10 = prev_snap->preencoded_archive_10;
+        snap->preencoded_categories_aeds = prev_snap->preencoded_categories_aeds;
+        snap->preencoded_categories_gzip = prev_snap->preencoded_categories_gzip;
+        snap->preencoded_tags_aeds = prev_snap->preencoded_tags_aeds;
+        snap->preencoded_tags_gzip = prev_snap->preencoded_tags_gzip;
+        snap->preencoded_seo_aeds = prev_snap->preencoded_seo_aeds;
+        snap->preencoded_compliance_aeds = prev_snap->preencoded_compliance_aeds;
+        snap->preencoded_rss = prev_snap->preencoded_rss;
+        snap->preencoded_atom = prev_snap->preencoded_atom;
+        snap->preencoded_feed_json_blob = prev_snap->preencoded_feed_json_blob;
+        snap->sitemap = prev_snap->sitemap;
+        snap->preencoded_robots_txt = prev_snap->preencoded_robots_txt;
+        snap->preencoded_manifest_json = prev_snap->preencoded_manifest_json;
+        snap->web_template_html = prev_snap->web_template_html;
+        snap->article_sfc = prev_snap->article_sfc;
+        snap->article_sfc_chrome_meta = prev_snap->article_sfc_chrome_meta;
+        snap->index_shell_chrome_meta = prev_snap->index_shell_chrome_meta;
+        snap->appearance_active = prev_snap->appearance_active;
+        snap->preencoded_index_shell_html = prev_snap->preencoded_index_shell_html;
+        snap->preencoded_index_shell_gzip = prev_snap->preencoded_index_shell_gzip;
+        snap->preencoded_index_shell_en_html = prev_snap->preencoded_index_shell_en_html;
+        snap->preencoded_index_shell_en_gzip = prev_snap->preencoded_index_shell_en_gzip;
+        snap->preencoded_public_index = prev_snap->preencoded_public_index;
+        snap->preencoded_public_index_en = prev_snap->preencoded_public_index_en;
+        snap->preencoded_admin_shell_html = prev_snap->preencoded_admin_shell_html;
+        snap->preencoded_admin_shell_gzip = prev_snap->preencoded_admin_shell_gzip;
+        snap->site_pages = prev_snap->site_pages;
+        snap->site_pages_dir_sig = prev_snap->site_pages_dir_sig;
+        snap->search_engine.build_incremental(
+            snap->generation,
+            snap->articles,
+            &prev_snap->search_engine,
+            caps_.local_search_corpus,
+            caps_.wide_search_corpus,
+            32 * 1024 * 1024,
+            caps_.snapshot_search_workers);
+        lease_.require_current();
+        store_snapshot(snap, current_hot());
+        return snap;
+    }
     auto& snap = input.snapshot;
     auto& db_pages = input.db_pages;
     std::vector<std::uint32_t> reused_prev_slot(snap->articles.size(), std::numeric_limits<std::uint32_t>::max());
@@ -3336,7 +3482,7 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
     std::uint64_t avail_mem = cached_available_memory_bytes();
     std::size_t cold_cap = static_cast<std::size_t>(
         std::clamp<std::uint64_t>(avail_mem / 8ULL, 8ULL * 1024ULL * 1024ULL, 96ULL * 1024ULL * 1024ULL));
-    snap->cold_article_cache = std::make_unique<ColdArticleCache>(cold_cap);
+    snap->cold_article_cache = std::make_shared<ColdArticleCache>(cold_cap);
 
     // The default SFC window is a subset of the existing snapshot prewarm.
     const std::size_t prewarm_n = std::min<std::size_t>(PublicSnapshot::kArticlePrewarmLimit, snap->articles.size());
@@ -3616,13 +3762,19 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
     // 4 strictly disjoint projection builders (immutable shared inputs, disjoint snapshot outputs).
     auto run_stage_prewarm = [&](std::size_t prewarm_workers) {
         if (can_reuse_same_base && prewarm_n > 0) {
-            if (!prewarm_misses.empty()) {
-                sys::run_bounded_cpu_batch(prewarm_misses.size(), prewarm_workers,
+            if (prewarm_misses.size() >= 4 && prewarm_workers != 1) {
+                sys::run_heavy_cpu_batch(prewarm_misses.size(), prewarm_workers,
                     [&](std::size_t idx) { ready[prewarm_misses[idx]] = prepare_article(prewarm_misses[idx]); });
+            } else {
+                for (const auto idx : prewarm_misses) ready[idx] = prepare_article(idx);
             }
         } else if (prewarm_n > 0) {
-            sys::run_bounded_cpu_batch(prewarm_n, prewarm_workers,
-                [&](std::size_t i) { ready[i] = prepare_article(i); });
+            if (prewarm_n >= 4 && prewarm_workers != 1) {
+                sys::run_heavy_cpu_batch(prewarm_n, prewarm_workers,
+                    [&](std::size_t i) { ready[i] = prepare_article(i); });
+            } else {
+                for (std::size_t i = 0; i < prewarm_n; ++i) ready[i] = prepare_article(i);
+            }
         }
         snap->prewarmed_articles.reserve(prewarm_n + (extra_sfc.has_value() ? 1 : 0));
         for (std::size_t i = 0; i < prewarm_n; ++i) {
@@ -4160,26 +4312,33 @@ std::shared_ptr<const PublicSnapshot> Publications::assemble_snapshot(
             caps_.snapshot_search_workers);
     };
 
-    const bool heavy_prewarm = (!can_reuse_same_base && prewarm_n >= 16) || prewarm_misses.size() >= 16;
+    const bool heavy_prewarm = (!can_reuse_same_base && prewarm_n >= 4) || prewarm_misses.size() >= 4;
     if (heavy_prewarm) {
-        // Cold or bulk rebuild: let prewarm saturate all workers first, then run lists/hot, feeds/sitemap/shells, and search concurrently.
+        // Cold or bulk rebuild: keep search + prewarm OUTSIDE outer pool batches so each saturates
+        // all P-cores via PersistentCpuBatchPool without nested-worker serialization, and overlap
+        // the two single-threaded projection builders (lists/hot + feeds/sitemap/shells) concurrently.
         run_stage_prewarm(caps_.snapshot_prewarm_workers);
-        const std::size_t stage_workers = std::min<std::size_t>(3, std::max<std::size_t>(1, caps_.snapshot_prewarm_workers));
-        sys::run_bounded_cpu_batch(3, stage_workers, [&](std::size_t stage) {
+        const std::size_t stage_workers = (caps_.snapshot_prewarm_workers == 0)
+            ? 2uz
+            : std::min<std::size_t>(2uz, caps_.snapshot_prewarm_workers);
+        sys::run_heavy_cpu_batch(2, stage_workers, [&](std::size_t stage) {
             if (stage == 0) run_stage_lists_and_hot();
-            else if (stage == 1) run_stage_feeds_sitemap_shells();
-            else run_stage_search();
+            else run_stage_feeds_sitemap_shells();
         });
+        run_stage_search();
     } else if (!can_reuse_same_base || !prewarm_misses.empty() || !prev_snap ||
                prev_snap->generation != snap->generation) {
-        // Warm mutation / publish: overlap all 4 disjoint stages across up to 4 P-cores simultaneously.
-        const std::size_t stage_workers = std::min<std::size_t>(4, std::max<std::size_t>(1, caps_.snapshot_prewarm_workers));
-        sys::run_bounded_cpu_batch(4, stage_workers, [&](std::size_t stage) {
+        // Warm mutation / publish: overlap all 3 non-nested stages across 3 P-cores, then run
+        // incremental search with full multi-core pool access.
+        const std::size_t stage_workers = (caps_.snapshot_prewarm_workers == 0)
+            ? 3uz
+            : std::min<std::size_t>(3uz, caps_.snapshot_prewarm_workers);
+        sys::run_heavy_cpu_batch(3, stage_workers, [&](std::size_t stage) {
             if (stage == 0) run_stage_prewarm(1);
             else if (stage == 1) run_stage_lists_and_hot();
-            else if (stage == 2) run_stage_feeds_sitemap_shells();
-            else run_stage_search();
+            else run_stage_feeds_sitemap_shells();
         });
+        run_stage_search();
     } else {
         // Zero-change warm rebuild (100% cache reuse across all projections): run inline with zero thread wakeups!
         run_stage_prewarm(1);
@@ -4561,7 +4720,7 @@ std::optional<AuthenticatedActor> ServerRuntimeContext::optional_reader(
     return optional_reader_with_digest(db, *dig_opt, true);
 }
 
-void ServerRuntimeContext::precheck_admin_request(const http::Request& req) const {
+ServerRuntimeContext::ParsedAdminPrecheck ServerRuntimeContext::precheck_admin_request(const http::Request& req) const {
     if (!capabilities.admin_enabled) {
         throw BusinessError(Rejection::NotFound, "Not found.");
     }
@@ -4570,12 +4729,14 @@ void ServerRuntimeContext::precheck_admin_request(const http::Request& req) cons
     if (!dig_opt) {
         throw BusinessError(Rejection::Unauthorized, "Administrator authentication required.");
     }
+    ParsedAdminPrecheck out{*dig_opt, {}};
     if (auto perm = req.header(wire::headers::AdminPermissionSession); perm && !perm->empty()) {
-        const std::string expected_perm = admin_permission_binding(*dig_opt);
-        if (perm->size() != expected_perm.size() || !crypto::fixed_time_equals(as_bytes(*perm), as_bytes(expected_perm))) {
+        out.expected_perm = admin_permission_binding(out.digest);
+        if (perm->size() != out.expected_perm.size() || !crypto::fixed_time_equals(as_bytes(*perm), as_bytes(out.expected_perm))) {
             throw BusinessError(Rejection::Forbidden, "Invalid or missing administrator permission session binding.");
         }
     }
+    return out;
 }
 
 ServerRuntimeContext::CachedAuthResult ServerRuntimeContext::try_reader_cached_nonblocking(
@@ -4936,49 +5097,17 @@ AuthenticatedActor ServerRuntimeContext::require_admin(
     pg::PgConnection& db,
     const http::Request& req,
     bool require_permission_header) const {
-    if (!capabilities.admin_enabled) {
-        throw BusinessError(Rejection::NotFound, "Not found.");
-    }
-
-    auto tok = req.cookie(capabilities.session_cookie_name());
-    auto dig_opt = tok ? crypto::hash_session_token_384(*tok) : std::nullopt;
-    if (!dig_opt) {
-        throw BusinessError(Rejection::Unauthorized, "Administrator authentication required.");
-    }
-    const auto digest = *dig_opt;
-
-    std::string expected_perm;
-    if (auto perm = req.header(wire::headers::AdminPermissionSession); perm && !perm->empty()) {
-        expected_perm = admin_permission_binding(digest);
-        if (perm->size() != expected_perm.size() || !crypto::fixed_time_equals(as_bytes(*perm), as_bytes(expected_perm))) {
-            throw BusinessError(Rejection::Forbidden, "Invalid or missing administrator permission session binding.");
-        }
-    }
-    return require_admin_with_digest(db, digest, std::move(expected_perm), require_permission_header, true);
+    auto pre = precheck_admin_request(req);
+    return require_admin_with_digest(db, pre.digest, std::move(pre.expected_perm), require_permission_header, true);
 }
 
 AuthenticatedActor ServerRuntimeContext::require_admin_pooled(
     const http::Request& req,
     bool require_permission_header,
     pg::DbClass cls) const {
-    if (!capabilities.admin_enabled) {
-        throw BusinessError(Rejection::NotFound, "Not found.");
-    }
-    auto tok = req.cookie(capabilities.session_cookie_name());
-    auto dig_opt = tok ? crypto::hash_session_token_384(*tok) : std::nullopt;
-    if (!dig_opt) {
-        throw BusinessError(Rejection::Unauthorized, "Administrator authentication required.");
-    }
-    const auto digest = *dig_opt;
-    std::string expected_perm;
-    if (auto perm = req.header(wire::headers::AdminPermissionSession); perm && !perm->empty()) {
-        expected_perm = admin_permission_binding(digest);
-        if (perm->size() != expected_perm.size() || !crypto::fixed_time_equals(as_bytes(*perm), as_bytes(expected_perm))) {
-            throw BusinessError(Rejection::Forbidden, "Invalid or missing administrator permission session binding.");
-        }
-    }
+    auto pre = precheck_admin_request(req);
     if (!require_permission_header && session_cache) {
-        auto cached = session_cache->lookup(digest);
+        auto cached = session_cache->lookup(pre.digest);
         if (cached.hit) {
             if (!cached.actor.has_value() || !cached.actor->is_admin) {
                 throw BusinessError(Rejection::Unauthorized, "Administrator session invalid or expired.");
@@ -4987,7 +5116,7 @@ AuthenticatedActor ServerRuntimeContext::require_admin_pooled(
         }
     }
     auto conn = pool.acquire(cls);
-    return require_admin_with_digest(conn.get(), digest, std::move(expected_perm), require_permission_header, false);
+    return require_admin_with_digest(conn.get(), pre.digest, std::move(pre.expected_perm), require_permission_header, false);
 }
 
 http::Response ServerRuntimeContext::issue_scoped_pow(

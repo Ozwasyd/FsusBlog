@@ -814,6 +814,9 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
                     std::array<std::uint8_t, 48> prefetched_content_sha{};
                     std::optional<std::array<std::uint8_t, 48>> prefetched_backdrop_sha;
                     bool prefetched_proof_found = false;
+                    const bool prefetch_head = prefetch_proof && !media_prepared;
+                    std::int64_t prefetched_next_seq = 1;
+                    std::array<std::uint8_t, 48> prefetched_prev_sha{};
 
                     std::vector<pg::PgPipelineItem> batch;
                     batch.reserve(17);
@@ -983,6 +986,24 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
                             },
                             false,
                         });
+                        if (prefetch_head) {
+                            batch.push_back({
+                                "SELECT seq, entry_sha384 FROM public.publication_transparency_head WHERE singleton FOR UPDATE",
+                                {},
+                                [&](const pg::PgRowView& rv) {
+                                    if (rv.size() < 2) return;
+                                    prefetched_next_seq = rv.as_i64(0) + 1;
+                                    if (rv.is_binary(1)) {
+                                        auto pb = rv.as_bytes_view(1);
+                                        if (pb.size() == 48) std::memcpy(prefetched_prev_sha.data(), pb.data(), 48);
+                                    } else {
+                                        auto pb = rv.as_bytes(1);
+                                        if (pb.size() == 48) std::memcpy(prefetched_prev_sha.data(), pb.data(), 48);
+                                    }
+                                },
+                                false,
+                            });
+                        }
                     }
                     const auto affected = db.execute_pipeline(batch);
                     if (affected[command_index] != 1) throw std::logic_error("Publication projection and command were not written.");
@@ -992,11 +1013,12 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
                         materialize_publication_media(runtime, db, cmd.id, pub_id, next_rev, &staged);
                     }
 
-                    // RTT 3 (head FOR UPDATE) + RTT 4 (proof/head + fused COMMIT): total 4 PG RTTs end-to-end!
+                    // RTT 3 (proof/head + fused COMMIT with parallel 2x ML-DSA-65): total 3 PG RTTs end-to-end!
                     LockedPublicationSource locked_source{
                         cur_rev, cmd.title, cmd.body, publish_saved,
                         prefetch_proof, prefetched_proof_found,
                         prefetched_content_sha, prefetched_backdrop_sha, std::move(signer),
+                        prefetch_head, prefetched_next_seq, prefetched_prev_sha,
                     };
                     record_publication_proof_v2(
                         runtime, db, cmd.id, pub_id, next_rev, next_pub_no, pub_ts_ms,

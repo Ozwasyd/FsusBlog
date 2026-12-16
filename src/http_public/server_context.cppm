@@ -475,6 +475,8 @@ struct PublicSnapshot {
 
     // Raw publication watermark, independent of the public generation formula.
     std::int64_t max_publication_id = 0;
+    // PostgreSQL 18 MVCC pg_current_snapshot()::text captured inside the REPEATABLE READ snapshot tx.
+    std::string pg_xip_snapshot;
     // 128-bit MVCC (ctid, xmin) raw-table fingerprints for 100%-sound zero-join warm delta reuse.
     TableMvccFingerprints mvcc_fp;
     std::vector<std::uint8_t> article_has_category;
@@ -513,7 +515,7 @@ struct PublicSnapshot {
     // Legacy direct maps kept empty/optional for external test construction compatibility (tests/selftest.cpp)
     std::unordered_map<std::int32_t, std::vector<std::uint8_t>> preencoded_article_detail_aeds;
     std::unordered_map<std::int32_t, std::vector<std::uint8_t>> preencoded_article_html;
-    mutable std::unique_ptr<ColdArticleCache> cold_article_cache;
+    mutable std::shared_ptr<ColdArticleCache> cold_article_cache;
 
     // Pre-encoded hottest listing pages (V2 PublicListProjection parity: Home10, Home20, Archive10)
     PrecompressedBlob preencoded_home_10;
@@ -546,6 +548,7 @@ struct PublicSnapshot {
     std::vector<std::uint8_t> preencoded_admin_shell_html;
     std::vector<std::uint8_t> preencoded_admin_shell_gzip;
     std::shared_ptr<const SitePagesProjection> site_pages;
+    std::array<std::uint64_t, 12> site_pages_dir_sig{};
 
     contracts::PublicSearchEngine search_engine;
 
@@ -1186,7 +1189,11 @@ struct ServerRuntimeContext {
 
     pg::PgQueryScheduler* query_scheduler = nullptr;
 
-    void precheck_admin_request(const http::Request& req) const;
+    struct ParsedAdminPrecheck {
+        std::array<std::uint8_t, 48> digest{};
+        std::string expected_perm;
+    };
+    ParsedAdminPrecheck precheck_admin_request(const http::Request& req) const;
     [[nodiscard]] AuthenticatedActor require_reader(pg::PgConnection& db, const http::Request& req) const;
     [[nodiscard]] std::optional<AuthenticatedActor> optional_reader(pg::PgConnection& db, const http::Request& req) const;
     [[nodiscard]] std::optional<AuthenticatedActor> optional_reader_with_digest(

@@ -331,8 +331,8 @@ struct PgNotification {
 // Zero-overhead PostgreSQL COPY (FORMAT BINARY) tuple builder (fuses V2 Npgsql BeginBinaryImport)
 class PgBinaryCopyWriter {
 public:
-    PgBinaryCopyWriter() {
-        buf_.reserve(4096);
+    explicit PgBinaryCopyWriter(std::size_t reserve_bytes = 4096) {
+        buf_.reserve(std::max<std::size_t>(reserve_bytes, 64));
         static constexpr std::uint8_t kHeader[19] = {
             'P', 'G', 'C', 'O', 'P', 'Y', '\n', 0xFF, '\r', '\n', '\0',
             0, 0, 0, 0, // flags
@@ -341,45 +341,47 @@ public:
         buf_.insert(buf_.end(), std::begin(kHeader), std::end(kHeader));
     }
 
+    void reserve(std::size_t bytes) { buf_.reserve(bytes); }
+
     void begin_row(std::int16_t num_cols) {
-        const std::size_t off = buf_.size();
-        buf_.resize(off + 2);
-        write_i16_be(buf_.data() + off, num_cols);
+        std::uint8_t tmp[2];
+        write_i16_be(tmp, num_cols);
+        buf_.insert(buf_.end(), tmp, tmp + 2);
     }
     void field_null() {
-        const std::size_t off = buf_.size();
-        buf_.resize(off + 4);
-        write_i32_be(buf_.data() + off, -1);
+        std::uint8_t tmp[4];
+        write_i32_be(tmp, -1);
+        buf_.insert(buf_.end(), tmp, tmp + 4);
     }
     void field_i32(std::int32_t v) {
-        const std::size_t off = buf_.size();
-        buf_.resize(off + 8);
-        write_i32_be(buf_.data() + off, 4);
-        write_i32_be(buf_.data() + off + 4, v);
+        std::uint8_t tmp[8];
+        write_i32_be(tmp, 4);
+        write_i32_be(tmp + 4, v);
+        buf_.insert(buf_.end(), tmp, tmp + 8);
     }
     void field_i64(std::int64_t v) {
-        const std::size_t off = buf_.size();
-        buf_.resize(off + 12);
-        write_i32_be(buf_.data() + off, 8);
-        write_i64_be(buf_.data() + off + 4, v);
+        std::uint8_t tmp[12];
+        write_i32_be(tmp, 8);
+        write_i64_be(tmp + 4, v);
+        buf_.insert(buf_.end(), tmp, tmp + 12);
     }
     void field_bool(bool v) {
-        const std::size_t off = buf_.size();
-        buf_.resize(off + 5);
-        write_i32_be(buf_.data() + off, 1);
-        buf_[off + 4] = v ? 1 : 0;
+        std::uint8_t tmp[5];
+        write_i32_be(tmp, 1);
+        tmp[4] = v ? 1 : 0;
+        buf_.insert(buf_.end(), tmp, tmp + 5);
     }
     void field_uuid(const Uuid& u) {
-        const std::size_t off = buf_.size();
-        buf_.resize(off + 20);
-        write_i32_be(buf_.data() + off, 16);
-        std::memcpy(buf_.data() + off + 4, u.bytes.data(), 16);
+        std::uint8_t tmp[20];
+        write_i32_be(tmp, 16);
+        std::memcpy(tmp + 4, u.bytes.data(), 16);
+        buf_.insert(buf_.end(), tmp, tmp + 20);
     }
     void field_bytes(std::span<const std::uint8_t> b) {
-        const std::size_t off = buf_.size();
-        buf_.resize(off + 4 + b.size());
-        write_i32_be(buf_.data() + off, static_cast<std::int32_t>(b.size()));
-        if (!b.empty()) std::memcpy(buf_.data() + off + 4, b.data(), b.size());
+        std::uint8_t len_be[4];
+        write_i32_be(len_be, static_cast<std::int32_t>(b.size()));
+        buf_.insert(buf_.end(), len_be, len_be + 4);
+        if (!b.empty()) buf_.insert(buf_.end(), b.data(), b.data() + b.size());
     }
     void field_text(std::string_view s) {
         field_bytes(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(s.data()), s.size()));
@@ -392,9 +394,9 @@ public:
     }
 
     [[nodiscard]] std::vector<std::uint8_t> finish() {
-        const std::size_t off = buf_.size();
-        buf_.resize(off + 2);
-        write_i16_be(buf_.data() + off, -1); // binary COPY trailer
+        std::uint8_t tmp[2];
+        write_i16_be(tmp, -1); // binary COPY trailer
+        buf_.insert(buf_.end(), tmp, tmp + 2);
         return std::move(buf_);
     }
 
@@ -420,61 +422,56 @@ private:
     std::vector<std::uint8_t> buf_;
 };
 
-// Streaming 64 KiB framed PostgreSQL COPY (FORMAT BINARY) sink (zero multi-MB accumulation buffer).
+// Streaming 256 KiB framed PostgreSQL COPY (FORMAT BINARY) sink (uninitialized raw buffer, zero zerofill!).
 class PgBinaryCopyStream {
 public:
     using FlushFn = void (*)(void*, std::span<const std::uint8_t>);
 
-    PgBinaryCopyStream(void* ctx, FlushFn flush_fn) : ctx_(ctx), flush_fn_(flush_fn) {
-        buf_.reserve(kChunkBytes + 512);
+    PgBinaryCopyStream(void* ctx, FlushFn flush_fn)
+        : ctx_(ctx), flush_fn_(flush_fn), cap_(kChunkBytes + 4096),
+          buf_(std::make_unique_for_overwrite<std::uint8_t[]>(cap_)) {
         static constexpr std::uint8_t kHeader[19] = {
             'P', 'G', 'C', 'O', 'P', 'Y', '\n', 0xFF, '\r', '\n', '\0',
             0, 0, 0, 0,
             0, 0, 0, 0
         };
-        buf_.insert(buf_.end(), std::begin(kHeader), std::end(kHeader));
+        std::memcpy(buf_.get(), kHeader, sizeof(kHeader));
+        len_ = sizeof(kHeader);
     }
 
     void begin_row(std::int16_t num_cols) {
         maybe_flush();
-        const std::size_t off = buf_.size();
-        buf_.resize(off + 2);
-        write_i16_be(buf_.data() + off, num_cols);
+        std::uint8_t* p = reserve_uninit(2);
+        write_i16_be(p, num_cols);
     }
     void field_null() {
-        const std::size_t off = buf_.size();
-        buf_.resize(off + 4);
-        write_i32_be(buf_.data() + off, -1);
+        std::uint8_t* p = reserve_uninit(4);
+        write_i32_be(p, -1);
     }
     void field_i32(std::int32_t v) {
-        const std::size_t off = buf_.size();
-        buf_.resize(off + 8);
-        write_i32_be(buf_.data() + off, 4);
-        write_i32_be(buf_.data() + off + 4, v);
+        std::uint8_t* p = reserve_uninit(8);
+        write_i32_be(p, 4);
+        write_i32_be(p + 4, v);
     }
     void field_i64(std::int64_t v) {
-        const std::size_t off = buf_.size();
-        buf_.resize(off + 12);
-        write_i32_be(buf_.data() + off, 8);
-        write_i64_be(buf_.data() + off + 4, v);
+        std::uint8_t* p = reserve_uninit(12);
+        write_i32_be(p, 8);
+        write_i64_be(p + 4, v);
     }
     void field_bool(bool v) {
-        const std::size_t off = buf_.size();
-        buf_.resize(off + 5);
-        write_i32_be(buf_.data() + off, 1);
-        buf_[off + 4] = v ? 1 : 0;
+        std::uint8_t* p = reserve_uninit(5);
+        write_i32_be(p, 1);
+        p[4] = v ? 1 : 0;
     }
     void field_uuid(const Uuid& u) {
-        const std::size_t off = buf_.size();
-        buf_.resize(off + 20);
-        write_i32_be(buf_.data() + off, 16);
-        std::memcpy(buf_.data() + off + 4, u.bytes.data(), 16);
+        std::uint8_t* p = reserve_uninit(20);
+        write_i32_be(p, 16);
+        std::memcpy(p + 4, u.bytes.data(), 16);
     }
     void field_bytes(std::span<const std::uint8_t> b) {
-        const std::size_t off = buf_.size();
-        buf_.resize(off + 4 + b.size());
-        write_i32_be(buf_.data() + off, static_cast<std::int32_t>(b.size()));
-        if (!b.empty()) std::memcpy(buf_.data() + off + 4, b.data(), b.size());
+        std::uint8_t* p = reserve_uninit(4 + b.size());
+        write_i32_be(p, static_cast<std::int32_t>(b.size()));
+        if (!b.empty()) std::memcpy(p + 4, b.data(), b.size());
     }
     void field_text(std::string_view s) {
         field_bytes(std::span<const std::uint8_t>(reinterpret_cast<const std::uint8_t*>(s.data()), s.size()));
@@ -487,24 +484,39 @@ public:
     }
 
     void flush_chunk() {
-        if (!buf_.empty()) {
-            flush_fn_(ctx_, buf_);
-            buf_.clear();
+        if (len_ > 0) {
+            flush_fn_(ctx_, std::span<const std::uint8_t>(buf_.get(), len_));
+            len_ = 0;
         }
     }
 
     void finish() {
-        const std::size_t off = buf_.size();
-        buf_.resize(off + 2);
-        write_i16_be(buf_.data() + off, -1);
+        std::uint8_t* p = reserve_uninit(2);
+        write_i16_be(p, -1);
         flush_chunk();
     }
 
 private:
-    static constexpr std::size_t kChunkBytes = 65536;
+    static constexpr std::size_t kChunkBytes = 262144;
+
+    [[gnu::always_inline]] inline std::uint8_t* reserve_uninit(std::size_t n) {
+        if (len_ + n > cap_) [[unlikely]] grow(len_ + n);
+        std::uint8_t* p = buf_.get() + len_;
+        len_ += n;
+        return p;
+    }
+
+    [[gnu::noinline]] void grow(std::size_t need) {
+        std::size_t new_cap = cap_ * 2;
+        while (new_cap < need) new_cap *= 2;
+        auto nb = std::make_unique_for_overwrite<std::uint8_t[]>(new_cap);
+        if (len_ > 0) std::memcpy(nb.get(), buf_.get(), len_);
+        buf_ = std::move(nb);
+        cap_ = new_cap;
+    }
 
     void maybe_flush() {
-        if (buf_.size() >= kChunkBytes) flush_chunk();
+        if (len_ >= kChunkBytes) flush_chunk();
     }
 
     template <typename T>
@@ -527,7 +539,9 @@ private:
 
     void* ctx_ = nullptr;
     FlushFn flush_fn_ = nullptr;
-    std::vector<std::uint8_t> buf_;
+    std::size_t len_ = 0;
+    std::size_t cap_ = 0;
+    std::unique_ptr<std::uint8_t[]> buf_;
 };
 
 // Zero-copy streaming row view pointing directly into PgConnection's 128 KiB socket RX buffer!
