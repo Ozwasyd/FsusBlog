@@ -654,6 +654,35 @@ void run_snapshot_incremental_read_suite(int num_articles, bool long_bodies, boo
         check_popular_order(db, *inserted);
         check_indexed_article_lists(runtime, original_popular_cursor);
     }
+    // Wave 18A: verify MonotonicPublish 1-RTT optimistic commit AND transparent fallback retry on non-monotonic SQL drift.
+    {
+        const auto before_opt = pubs.current();
+        (void)db.execute_args(
+            "WITH a AS ("
+            " INSERT INTO public.article (owner_id, revision, title, body, published_revision, publication_count, deleted, created_at)"
+            " SELECT owner_id, 1, 'Monotonic 1RTT fixture', 'Optimistic commit body', 1, 1, false, created_at + interval '2 seconds'"
+            " FROM public.article WHERE id=$1 RETURNING id, title, body, created_at"
+            "), r AS ("
+            " INSERT INTO public.article_revision (article_id, revision, title, body, happened_at)"
+            " SELECT id, 1, title, body, created_at FROM a RETURNING article_id, revision, happened_at"
+            ") INSERT INTO public.article_publication (article_id, publication_id, revision, published_at)"
+            " SELECT article_id, (SELECT MAX(publication_id)+1 FROM public.article_publication), revision, happened_at FROM r",
+            before_opt->articles.front().id);
+        const auto opt_snap = pubs.rebuild_from_db(
+            pool, Class::PublicRead, server::Publications::RefreshHint::MonotonicPublish);
+        require(opt_snap->articles.size() == before_opt->articles.size() + 1 &&
+                opt_snap->body_rows_read == 1 &&
+                opt_snap->articles.front().title() == "Monotonic 1RTT fixture",
+                "MonotonicPublish 1-RTT optimistic commit loads the new article");
+        // Now delete a row out-of-band and call MonotonicPublish to force the open-tx fallback retry path.
+        const auto deleted_id = opt_snap->articles.front().id;
+        (void)db.execute_args("DELETE FROM public.article_publication WHERE article_id=$1", deleted_id);
+        const auto retried_snap = pubs.rebuild_from_db(
+            pool, Class::PublicRead, server::Publications::RefreshHint::MonotonicPublish);
+        require(retried_snap->articles.size() == before_opt->articles.size() &&
+                !retried_snap->article_index_by_id.contains(deleted_id),
+                "MonotonicPublish retries cleanly via open-tx fallback when non-monotonic changes occur");
+    }
     lease.stop();
 }
 

@@ -395,6 +395,25 @@ struct ContentScreeningDecision {
     std::vector<std::string> matched_ad;
 };
 
+struct CommentScreeningPolicy {
+    bool has_art_pol = false;
+    std::string art_mode;
+    bool art_allow_anon = true;
+    bool art_pre_mod = false;
+
+    bool has_reg_pol = false;
+    std::string reg_mode;
+    bool reg_pre_mod = false;
+    bool reg_allow_anon = true;
+    bool auto_block_kw = true;
+};
+
+// Screens comment text using pre-fetched article/region policies (0 PG RTTs!) + FlatAcAutomaton + anti-spam
+[[nodiscard]] ContentScreeningDecision screen_comment_content_with_policy(
+    const CommentScreeningPolicy& pol,
+    std::string_view body,
+    bool is_anonymous);
+
 // Screens comment text using FlatAcAutomaton + TC/SC folding + signed token-weight anti-spam + legal region/article policy
 [[nodiscard]] ContentScreeningDecision screen_comment_content(
     ServerRuntimeContext& runtime,

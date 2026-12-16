@@ -618,10 +618,18 @@ public:
         }
     }
 
-    std::shared_ptr<const PublicSnapshot> rebuild_from_db(pg::PgPool& pool, pg::DbClass db_class);
+    enum class RefreshHint : std::uint8_t {
+        IdlePoll = 0,
+        DirtyMutation = 1,
+        MonotonicPublish = 2,
+    };
+
+    std::shared_ptr<const PublicSnapshot> rebuild_from_db(
+        pg::PgPool& pool, pg::DbClass db_class, RefreshHint hint = RefreshHint::IdlePoll);
 
     // Out-of-transaction coalesced single-candidate refresh (fuses V2 PublicSnapshotCoordinator)
-    std::shared_ptr<const PublicSnapshot> refresh_coalesced(pg::PgPool& pool);
+    std::shared_ptr<const PublicSnapshot> refresh_coalesced(
+        pg::PgPool& pool, RefreshHint hint = RefreshHint::DirtyMutation);
     // Background commits do not wait for the new public snapshot.
     void request_background_refresh();
     void run_background_refresh(pg::PgPool& pool, std::stop_token stop);
@@ -664,6 +672,7 @@ private:
     std::mutex coord_mu_;
     std::condition_variable_any coord_cv_;
     std::uint64_t background_requested_epoch_ = 0; // Guarded by coord_mu_.
+    RefreshHint pending_hint_ = RefreshHint::IdlePoll; // Guarded by coord_mu_.
     bool build_in_flight_ = false;
     std::mutex rebuild_mu_;
 
@@ -679,7 +688,8 @@ private:
     std::shared_ptr<const PublicSnapshot> build_requested_snapshot(pg::PgPool& pool,
                                                                   std::unique_lock<std::mutex>& lk);
     struct SnapshotBuildInput;
-    SnapshotBuildInput load_snapshot_inputs(pg::PgConnection& db, const PublicSnapshot* previous);
+    SnapshotBuildInput load_snapshot_inputs(
+        pg::PgConnection& db, const PublicSnapshot* previous, RefreshHint hint, bool allow_optimistic_commit);
     std::shared_ptr<const PublicSnapshot> assemble_snapshot(SnapshotBuildInput input,
                                                             std::shared_ptr<const PublicSnapshot> previous);
 
@@ -1237,6 +1247,10 @@ struct ServerRuntimeContext {
 
     // Unified V2-compatible Scoped PoW (32-hex salt + 43-char base64url HMAC + X-Fsus-Pow-Client-Nonce binding)
     [[nodiscard]] http::Response issue_scoped_pow(
+        const http::Request& req,
+        std::string_view scope_key,
+        std::int32_t ttl_seconds = static_cast<std::int32_t>(wire::limits::PowChallengeSeconds)) const;
+    [[nodiscard]] std::array<std::uint8_t, 48> verify_scoped_pow_digest(
         const http::Request& req,
         std::string_view scope_key,
         std::int32_t ttl_seconds = static_cast<std::int32_t>(wire::limits::PowChallengeSeconds)) const;

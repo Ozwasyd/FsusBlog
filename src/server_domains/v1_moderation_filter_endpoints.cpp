@@ -350,11 +350,8 @@ void prewarm_moderation_filter(pg::PgConnection& db) {
     engine.publish_under_lock(engine.compile_under_lock(db));
 }
 
-ContentScreeningDecision screen_comment_content(
-    ServerRuntimeContext&,
-    pg::PgConnection& db,
-    std::int32_t article_id,
-    std::string_view region_code,
+ContentScreeningDecision screen_comment_content_with_policy(
+    const CommentScreeningPolicy& pol,
     std::string_view body,
     bool is_anonymous) {
     auto snap = filter_engine().snapshot();
@@ -374,85 +371,32 @@ ContentScreeningDecision screen_comment_content(
         return dec;
     }
 
-    // Pipeline per-article & regional legal policy checks in ONE PG v3 RTT (0 RTTs if neither applies!).
-    bool has_art_pol = false;
-    std::string art_mode;
-    bool art_allow_anon = true;
-    bool art_pre_mod = false;
-
-    bool has_reg_pol = false;
-    std::string reg_mode;
-    bool reg_pre_mod = false;
-    bool reg_allow_anon = true;
-    bool auto_block_kw = true;
-
-    const bool check_art = article_id > 0;
-    const bool check_reg = !region_code.empty();
-    if (check_art || check_reg) {
-        const std::array<pg::PgParam, 1> ap = {pg::PgParam::i32(article_id)};
-        const std::array<pg::PgParam, 1> rp = {pg::PgParam::text_view(region_code)};
-        std::array<pg::PgPipelineItem, 2> pipe{};
-        std::size_t n = 0;
-        if (check_art) {
-            pipe[n++] = {
-                "SELECT comment_mode, allow_anonymous, require_pre_moderation FROM public.v1_article_comment_policy WHERE article_id = $1",
-                ap,
-                [&](const pg::PgRowView& rv) {
-                    if (rv.size() >= 3) {
-                        has_art_pol = true;
-                        art_mode = rv.as_str(0);
-                        art_allow_anon = rv.as_bool(1);
-                        art_pre_mod = rv.as_bool(2);
-                    }
-                },
-                false,
-            };
-        }
-        if (check_reg) {
-            pipe[n++] = {
-                "SELECT comment_mode, require_pre_moderation, allow_anonymous, auto_block_keywords FROM public.v1_region_legal_policy WHERE region_code = $1",
-                rp,
-                [&](const pg::PgRowView& rv) {
-                    if (rv.size() >= 4) {
-                        has_reg_pol = true;
-                        reg_mode = rv.as_str(0);
-                        reg_pre_mod = rv.as_bool(1);
-                        reg_allow_anon = rv.as_bool(2);
-                        auto_block_kw = rv.as_bool(3);
-                    }
-                },
-                false,
-            };
-        }
-        db.execute_pipeline_discard(std::span(pipe).first(n));
-    }
-
-    if (has_art_pol) {
-        if (art_mode == "disabled" || art_mode == "readonly") {
+    if (pol.has_art_pol) {
+        if (pol.art_mode == "disabled" || pol.art_mode == "readonly") {
             dec.blocked = true;
             dec.reason = "Comments are closed for this article.";
             return dec;
         }
-        if (is_anonymous && !art_allow_anon) {
+        if (is_anonymous && !pol.art_allow_anon) {
             dec.blocked = true;
             dec.reason = "Anonymous comments are disabled for this article.";
             return dec;
         }
-        dec.requires_moderation = dec.requires_moderation || art_pre_mod;
+        dec.requires_moderation = dec.requires_moderation || pol.art_pre_mod;
     }
 
-    if (has_reg_pol) {
-        if (reg_mode == "disabled" || reg_mode == "readonly") {
+    if (pol.has_reg_pol) {
+        if (pol.reg_mode == "disabled" || pol.reg_mode == "readonly") {
             dec.blocked = true;
             dec.reason = "Comments are restricted in this legal jurisdiction.";
             return dec;
         }
-        if (is_anonymous && !reg_allow_anon) {
+        if (is_anonymous && !pol.reg_allow_anon) {
             dec.blocked = true;
             dec.reason = "Anonymous comments are restricted in this legal jurisdiction.";
             return dec;
         }
-        dec.requires_moderation = dec.requires_moderation || reg_pre_mod;
+        dec.requires_moderation = dec.requires_moderation || pol.reg_pre_mod;
     }
 
     std::string norm = tc_sc_normalizer().normalize(body);
@@ -474,7 +418,7 @@ ContentScreeningDecision screen_comment_content(
     });
 
     dec.spam_score = score_antispam(data, body, norm);
-    if (!dec.matched_sensitive.empty() && auto_block_kw) {
+    if (!dec.matched_sensitive.empty() && pol.auto_block_kw) {
         dec.blocked = true;
         dec.reason = "Comment rejected by sensitive content filter.";
         return dec;
@@ -487,6 +431,64 @@ ContentScreeningDecision screen_comment_content(
         }
     }
     return dec;
+}
+
+ContentScreeningDecision screen_comment_content(
+    ServerRuntimeContext&,
+    pg::PgConnection& db,
+    std::int32_t article_id,
+    std::string_view region_code,
+    std::string_view body,
+    bool is_anonymous) {
+    auto snap = filter_engine().snapshot();
+    if (!snap->global_comments_enabled || (is_anonymous && !snap->global_anonymous_enabled)) {
+        CommentScreeningPolicy empty_pol{};
+        return screen_comment_content_with_policy(empty_pol, body, is_anonymous);
+    }
+
+    // Pipeline per-article & regional legal policy checks in ONE PG v3 RTT (0 RTTs if neither applies!).
+    CommentScreeningPolicy pol{};
+    const bool check_art = article_id > 0;
+    const bool check_reg = !region_code.empty();
+    if (check_art || check_reg) {
+        const std::array<pg::PgParam, 1> ap = {pg::PgParam::i32(article_id)};
+        const std::array<pg::PgParam, 1> rp = {pg::PgParam::text_view(region_code)};
+        std::array<pg::PgPipelineItem, 2> pipe{};
+        std::size_t n = 0;
+        if (check_art) {
+            pipe[n++] = {
+                "SELECT comment_mode, allow_anonymous, require_pre_moderation FROM public.v1_article_comment_policy WHERE article_id = $1",
+                ap,
+                [&](const pg::PgRowView& rv) {
+                    if (rv.size() >= 3) {
+                        pol.has_art_pol = true;
+                        pol.art_mode = rv.as_str(0);
+                        pol.art_allow_anon = rv.as_bool(1);
+                        pol.art_pre_mod = rv.as_bool(2);
+                    }
+                },
+                false,
+            };
+        }
+        if (check_reg) {
+            pipe[n++] = {
+                "SELECT comment_mode, require_pre_moderation, allow_anonymous, auto_block_keywords FROM public.v1_region_legal_policy WHERE region_code = $1",
+                rp,
+                [&](const pg::PgRowView& rv) {
+                    if (rv.size() >= 4) {
+                        pol.has_reg_pol = true;
+                        pol.reg_mode = rv.as_str(0);
+                        pol.reg_pre_mod = rv.as_bool(1);
+                        pol.reg_allow_anon = rv.as_bool(2);
+                        pol.auto_block_kw = rv.as_bool(3);
+                    }
+                },
+                false,
+            };
+        }
+        db.execute_pipeline_discard(std::span(pipe).first(n));
+    }
+    return screen_comment_content_with_policy(pol, body, is_anonymous);
 }
 
 void map_v1_moderation_filter_endpoints(http::Router& router, ServerRuntimeContext& runtime) {
