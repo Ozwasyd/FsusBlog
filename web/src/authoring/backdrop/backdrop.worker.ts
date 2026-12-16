@@ -40,7 +40,10 @@ self.onmessage = async (event: MessageEvent<BackdropWorkerRequest>) => {
     if (!wasmBoot) {
       wasmBoot = (wasmModule ? initBackdropWasmFromModule(wasmModule) : initBackdropWasm()).catch(() => false)
     }
-    await wasmBoot
+    // Bound cold Wasm instantiation so a slow first-frame fetch/compile cannot exhaust the 40ms worker deadline;
+    // wasmBoot completes in the background while the first frame falls back cleanly to the TS compiler.
+    const waitCapMs = Math.max(4, Math.min(12, Math.floor(deadlineMs * 0.3)))
+    await Promise.race([wasmBoot, new Promise<void>(resolve => setTimeout(resolve, waitCapMs))])
   }
   const result = compileBackdropWithWasm(source) ?? compileBackdropSource(source, { deadlineMs })
   const transfer = result.ok ? [result.bakedPack.buffer] : []

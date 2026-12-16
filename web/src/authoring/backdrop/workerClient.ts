@@ -14,6 +14,7 @@ interface PendingJob {
 interface QueuedJob {
   readonly source: BackdropSource
   readonly timeoutMs: number
+  readonly alreadyCloned: boolean
   readonly resolve: (result: BackdropCompileResult) => void
 }
 
@@ -24,21 +25,32 @@ interface QueuedJob {
  */
 export class BackdropCompilerClient {
   private worker: Worker | null = null
+  private compiledModule: WebAssembly.Module | null = null
   private nextId = 1
   private active: PendingJob | null = null
   private queued: QueuedJob | null = null
   private disposed = false
 
+  prewarm(): void {
+    if (this.disposed) return
+    this.ensureWorker()
+  }
+
   private ensureWorker(): Worker {
     if (this.worker) return this.worker
     const worker = new Worker(new URL('./backdrop.worker.ts', import.meta.url), { type: 'module' })
-    const modPromise = getCompiledBackdropWasmModule()
-    if (modPromise) {
-      void modPromise.then(wasmModule => {
-        if (this.worker === worker && !this.disposed) {
-          worker.postMessage({ kind: 'init', wasmModule } satisfies BackdropWorkerRequest)
-        }
-      }).catch(() => {})
+    if (this.compiledModule) {
+      worker.postMessage({ kind: 'init', wasmModule: this.compiledModule } satisfies BackdropWorkerRequest)
+    } else {
+      const modPromise = getCompiledBackdropWasmModule()
+      if (modPromise) {
+        void modPromise.then(wasmModule => {
+          this.compiledModule = wasmModule
+          if (this.worker === worker && !this.disposed) {
+            worker.postMessage({ kind: 'init', wasmModule } satisfies BackdropWorkerRequest)
+          }
+        }).catch(() => {})
+      }
     }
     worker.onmessage = (event: MessageEvent<BackdropWorkerResponse>) => {
       const { id, result } = event.data
@@ -74,7 +86,12 @@ export class BackdropCompilerClient {
     }
   }
 
-  private dispatch(source: BackdropSource, timeoutMs: number, resolve: (result: BackdropCompileResult) => void): void {
+  private dispatch(
+    source: BackdropSource,
+    timeoutMs: number,
+    alreadyCloned: boolean,
+    resolve: (result: BackdropCompileResult) => void,
+  ): void {
     const id = this.nextId++
     const startedAt = performance.now()
     const worker = this.ensureWorker()
@@ -97,8 +114,9 @@ export class BackdropCompilerClient {
     this.active = { id, timer, resolve, startedAt }
     const request: BackdropWorkerRequest = {
       id,
-      source: cloneBackdropSource(source),
+      source: alreadyCloned ? source : cloneBackdropSource(source),
       deadlineMs: Math.max(8, timeoutMs - 2),
+      ...(this.compiledModule ? { wasmModule: this.compiledModule } : {}),
     }
     worker.postMessage(request)
   }
@@ -107,10 +125,14 @@ export class BackdropCompilerClient {
     if (this.disposed || this.active || !this.queued) return
     const next = this.queued
     this.queued = null
-    this.dispatch(next.source, next.timeoutMs, next.resolve)
+    this.dispatch(next.source, next.timeoutMs, next.alreadyCloned, next.resolve)
   }
 
-  compile(source: BackdropSource, timeoutMs = BACKDROP_WORKER_TIMEOUT_MS): Promise<BackdropCompileResult> {
+  compile(
+    source: BackdropSource,
+    timeoutMs = BACKDROP_WORKER_TIMEOUT_MS,
+    options?: Readonly<{ alreadyCloned?: boolean }>,
+  ): Promise<BackdropCompileResult> {
     if (this.disposed) {
       return Promise.resolve({
         ok: false,
@@ -119,6 +141,7 @@ export class BackdropCompilerClient {
       })
     }
 
+    const alreadyCloned = options?.alreadyCloned === true
     return new Promise<BackdropCompileResult>(resolve => {
       if (this.active) {
         // Coalesce rapid updates behind the current in-flight compile (which finishes in <40ms or is killed at 40ms)
@@ -129,10 +152,10 @@ export class BackdropCompilerClient {
             elapsedMs: 0,
           })
         }
-        this.queued = { source, timeoutMs, resolve }
+        this.queued = { source, timeoutMs, alreadyCloned, resolve }
         return
       }
-      this.dispatch(source, timeoutMs, resolve)
+      this.dispatch(source, timeoutMs, alreadyCloned, resolve)
     })
   }
 
