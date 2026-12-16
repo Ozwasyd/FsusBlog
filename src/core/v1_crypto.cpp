@@ -1475,11 +1475,13 @@ constexpr std::size_t kMaxMontLimbs = 64; // Supports up to 4096-bit odd moduli 
     return cout;
 }
 #elif defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+inline const bool kV1X86HasBmi2Adx = []() noexcept -> bool {
+    __builtin_cpu_init();
+    return __builtin_cpu_supports("bmi2") && __builtin_cpu_supports("adx");
+}();
+
 [[nodiscard]] inline bool x86_has_bmi2_adx() noexcept {
-    static const bool supported = []() noexcept -> bool {
-        return __builtin_cpu_supports("bmi2") && __builtin_cpu_supports("adx");
-    }();
-    return supported;
+    return kV1X86HasBmi2Adx;
 }
 
 [[nodiscard]] __attribute__((target("bmi2,adx")))
@@ -1517,16 +1519,119 @@ std::uint64_t addmul4_x86_64_bmi2(
     );
     return hi;
 }
+// Dedicated BMI2+ADX target clones so addmul4_x86_64_bmi2 inlines 100% into the CIOS/SOS loops
+// (eliminating 64-256 out-of-line calls per mul/sqr on portable x86_64 builds).
+template <std::size_t N>
+[[gnu::noinline]] __attribute__((target("bmi2,adx"))) void mont_mul_fixed_bmi2(
+    std::uint64_t* out, const std::uint64_t* a, const std::uint64_t* b,
+    const std::uint64_t* mod, std::uint64_t inv) noexcept {
+    static_assert(N % 4 == 0);
+    std::uint64_t t[2 * N + 1] = {};
+    for (std::size_t i = 0; i < N; ++i) {
+        const std::uint64_t ai = a[i];
+        std::uint64_t* win = t + i;
+        std::uint64_t carry = 0;
+        for (std::size_t j = 0; j < N; j += 4) {
+            carry = addmul4_x86_64_bmi2(win + j, b + j, ai, carry);
+        }
+        const u128 top1 = static_cast<u128>(win[N]) + carry;
+        win[N] = static_cast<std::uint64_t>(top1);
+        const std::uint64_t top_hi = static_cast<std::uint64_t>(top1 >> 64);
+
+        const std::uint64_t m = win[0] * inv;
+        std::uint64_t rcarry = 0;
+        for (std::size_t j = 0; j < N; j += 4) {
+            rcarry = addmul4_x86_64_bmi2(win + j, mod + j, m, rcarry);
+        }
+        const u128 top2 = static_cast<u128>(win[N]) + rcarry;
+        win[N] = static_cast<std::uint64_t>(top2);
+        win[N + 1] = top_hi + static_cast<std::uint64_t>(top2 >> 64);
+    }
+    const std::uint64_t* res = t + N;
+    std::uint64_t diff[N];
+    std::uint64_t borrow = 0;
+    for (std::size_t i = 0; i < N; ++i) {
+        const u128 d = static_cast<u128>(res[i]) - mod[i] - borrow;
+        diff[i] = static_cast<std::uint64_t>(d);
+        borrow = static_cast<std::uint64_t>(d >> 127);
+    }
+    const std::uint64_t mask = hide_mask_from_optimizer(0ULL - (res[N] | (1ULL - borrow)));
+    for (std::size_t i = 0; i < N; ++i) {
+        out[i] = (diff[i] & mask) | (res[i] & ~mask);
+    }
+}
+
+template <std::size_t N>
+[[gnu::noinline]] __attribute__((target("bmi2,adx"))) void mont_sqr_fixed_bmi2(
+    std::uint64_t* out, const std::uint64_t* a,
+    const std::uint64_t* mod, std::uint64_t inv) noexcept {
+    static_assert(N % 4 == 0);
+    std::uint64_t w[2 * N + 2] = {};
+    for (std::size_t i = 0; i < N; ++i) {
+        const std::uint64_t ai = a[i];
+        std::size_t j = i + 1;
+        std::uint64_t carry = 0;
+        for (; j + 4 <= N; j += 4) {
+            carry = addmul4_x86_64_bmi2(w + i + j, a + j, ai, carry);
+        }
+        u128 c = carry;
+        for (; j < N; ++j) {
+            c += static_cast<u128>(ai) * a[j] + w[i + j];
+            w[i + j] = static_cast<std::uint64_t>(c);
+            c >>= 64;
+        }
+        w[i + N] = static_cast<std::uint64_t>(c);
+    }
+    std::uint64_t carry = 0;
+    for (std::size_t i = 0; i < N; ++i) {
+        const u128 sq = static_cast<u128>(a[i]) * a[i];
+        const u128 d0 = (static_cast<u128>(w[2 * i]) << 1) + static_cast<std::uint64_t>(sq) + carry;
+        w[2 * i] = static_cast<std::uint64_t>(d0);
+        const u128 d1 = (static_cast<u128>(w[2 * i + 1]) << 1) + static_cast<std::uint64_t>(sq >> 64) + static_cast<std::uint64_t>(d0 >> 64);
+        w[2 * i + 1] = static_cast<std::uint64_t>(d1);
+        carry = static_cast<std::uint64_t>(d1 >> 64);
+    }
+    w[2 * N] = carry;
+
+    // Strictly constant-time O(1) deferred top_carry SOS Montgomery reduction (zero data-dependent carry loop).
+    std::uint64_t top_carry = 0;
+    for (std::size_t i = 0; i < N; ++i) {
+        const std::uint64_t q = w[i] * inv;
+        std::uint64_t rcarry = 0;
+        for (std::size_t j = 0; j < N; j += 4) {
+            rcarry = addmul4_x86_64_bmi2(w + i + j, mod + j, q, rcarry);
+        }
+        const u128 v = static_cast<u128>(w[i + N]) + rcarry + top_carry;
+        w[i + N] = static_cast<std::uint64_t>(v);
+        top_carry = static_cast<std::uint64_t>(v >> 64);
+    }
+    w[2 * N] += top_carry;
+
+    std::uint64_t diff[N];
+    std::uint64_t borrow = 0;
+    for (std::size_t i = 0; i < N; ++i) {
+        const u128 d = static_cast<u128>(w[N + i]) - mod[i] - borrow;
+        diff[i] = static_cast<std::uint64_t>(d);
+        borrow = static_cast<std::uint64_t>(d >> 127);
+    }
+    const std::uint64_t mask = hide_mask_from_optimizer(0ULL - (w[2 * N] | (1ULL - borrow)));
+    for (std::size_t i = 0; i < N; ++i) {
+        out[i] = (diff[i] & mask) | (w[N + i] & ~mask);
+    }
+}
 #endif
 
 template <std::size_t N>
 void mont_mul_fixed(std::uint64_t* out, const std::uint64_t* a, const std::uint64_t* b,
                     const std::uint64_t* mod, std::uint64_t inv) noexcept {
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    if (x86_has_bmi2_adx()) [[likely]] {
+        mont_mul_fixed_bmi2<N>(out, a, b, mod, inv);
+        return;
+    }
+#endif
     // Zero-shift sliding-window CIOS: window advances as (t + i), eliminating O(N^2) shift copies!
     std::uint64_t t[2 * N + 1] = {};
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-    const bool use_bmi2 = x86_has_bmi2_adx();
-#endif
     for (std::size_t i = 0; i < N; ++i) {
         const std::uint64_t ai = a[i];
         std::uint64_t* win = t + i;
@@ -1549,28 +1654,6 @@ void mont_mul_fixed(std::uint64_t* out, const std::uint64_t* a, const std::uint6
         win[N] = static_cast<std::uint64_t>(top2);
         win[N + 1] = top_hi + static_cast<std::uint64_t>(top2 >> 64);
 #else
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-        if (use_bmi2) {
-            static_assert(N % 4 == 0);
-            std::uint64_t carry = 0;
-            for (std::size_t j = 0; j < N; j += 4) {
-                carry = addmul4_x86_64_bmi2(win + j, b + j, ai, carry);
-            }
-            const u128 top1 = static_cast<u128>(win[N]) + carry;
-            win[N] = static_cast<std::uint64_t>(top1);
-            const std::uint64_t top_hi = static_cast<std::uint64_t>(top1 >> 64);
-
-            const std::uint64_t m = win[0] * inv;
-            std::uint64_t rcarry = 0;
-            for (std::size_t j = 0; j < N; j += 4) {
-                rcarry = addmul4_x86_64_bmi2(win + j, mod + j, m, rcarry);
-            }
-            const u128 top2 = static_cast<u128>(win[N]) + rcarry;
-            win[N] = static_cast<std::uint64_t>(top2);
-            win[N + 1] = top_hi + static_cast<std::uint64_t>(top2 >> 64);
-            continue;
-        }
-#endif
         u128 c = 0;
         for (std::size_t j = 0; j < N; ++j) {
             c += static_cast<u128>(ai) * b[j] + win[j];
@@ -1611,10 +1694,13 @@ void mont_mul_fixed(std::uint64_t* out, const std::uint64_t* a, const std::uint6
 template <std::size_t N>
 void mont_sqr_fixed(std::uint64_t* out, const std::uint64_t* a,
                     const std::uint64_t* mod, std::uint64_t inv) noexcept {
-    std::uint64_t w[2 * N + 1] = {};
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-    const bool use_bmi2 = x86_has_bmi2_adx();
+    if (x86_has_bmi2_adx()) [[likely]] {
+        mont_sqr_fixed_bmi2<N>(out, a, mod, inv);
+        return;
+    }
 #endif
+    std::uint64_t w[2 * N + 2] = {};
     for (std::size_t i = 0; i < N; ++i) {
         const std::uint64_t ai = a[i];
         std::size_t j = i + 1;
@@ -1622,12 +1708,6 @@ void mont_sqr_fixed(std::uint64_t* out, const std::uint64_t* a,
 #if defined(__aarch64__)
         for (; j + 4 <= N; j += 4) {
             carry = addmul4_arm64(w + i + j, a + j, ai, carry);
-        }
-#elif defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-        if (use_bmi2) {
-            for (; j + 4 <= N; j += 4) {
-                carry = addmul4_x86_64_bmi2(w + i + j, a + j, ai, carry);
-            }
         }
 #endif
         u128 c = carry;
@@ -1638,51 +1718,29 @@ void mont_sqr_fixed(std::uint64_t* out, const std::uint64_t* a,
         }
         w[i + N] = static_cast<std::uint64_t>(c);
     }
-    std::uint64_t carry_bit = 0;
-    for (std::size_t i = 1; i < 2 * N; ++i) {
-        const std::uint64_t next = w[i] >> 63;
-        w[i] = (w[i] << 1) | carry_bit;
-        carry_bit = next;
-    }
-    u128 diag_c = 0;
+    std::uint64_t carry = 0;
     for (std::size_t i = 0; i < N; ++i) {
         const u128 sq = static_cast<u128>(a[i]) * a[i];
-        diag_c += static_cast<u128>(w[2 * i]) + static_cast<std::uint64_t>(sq);
-        w[2 * i] = static_cast<std::uint64_t>(diag_c);
-        diag_c >>= 64;
-        diag_c += static_cast<u128>(w[2 * i + 1]) + static_cast<std::uint64_t>(sq >> 64);
-        w[2 * i + 1] = static_cast<std::uint64_t>(diag_c);
-        diag_c >>= 64;
+        const u128 d0 = (static_cast<u128>(w[2 * i]) << 1) + static_cast<std::uint64_t>(sq) + carry;
+        w[2 * i] = static_cast<std::uint64_t>(d0);
+        const u128 d1 = (static_cast<u128>(w[2 * i + 1]) << 1) + static_cast<std::uint64_t>(sq >> 64) + static_cast<std::uint64_t>(d0 >> 64);
+        w[2 * i + 1] = static_cast<std::uint64_t>(d1);
+        carry = static_cast<std::uint64_t>(d1 >> 64);
     }
+    w[2 * N] = carry;
+
+    // Strictly constant-time O(1) deferred top_carry SOS Montgomery reduction (zero data-dependent carry loop).
+    std::uint64_t top_carry = 0;
     for (std::size_t i = 0; i < N; ++i) {
         const std::uint64_t q = w[i] * inv;
 #if defined(__aarch64__)
         static_assert(N % 4 == 0);
-        std::uint64_t carry = 0;
+        std::uint64_t rcarry = 0;
         for (std::size_t j = 0; j < N; j += 4) {
-            carry = addmul4_arm64(w + i + j, mod + j, q, carry);
+            rcarry = addmul4_arm64(w + i + j, mod + j, q, rcarry);
         }
-        for (std::size_t j = i + N; j <= 2 * N && carry; ++j) {
-            const u128 s = static_cast<u128>(w[j]) + carry;
-            w[j] = static_cast<std::uint64_t>(s);
-            carry = static_cast<std::uint64_t>(s >> 64);
-        }
+        const u128 v = static_cast<u128>(w[i + N]) + rcarry + top_carry;
 #else
-#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-        if (use_bmi2) {
-            static_assert(N % 4 == 0);
-            std::uint64_t carry = 0;
-            for (std::size_t j = 0; j < N; j += 4) {
-                carry = addmul4_x86_64_bmi2(w + i + j, mod + j, q, carry);
-            }
-            for (std::size_t j = i + N; j <= 2 * N && carry; ++j) {
-                const u128 s = static_cast<u128>(w[j]) + carry;
-                w[j] = static_cast<std::uint64_t>(s);
-                carry = static_cast<std::uint64_t>(s >> 64);
-            }
-            continue;
-        }
-#endif
         u128 c = static_cast<u128>(q) * mod[0] + w[i];
         c >>= 64;
         for (std::size_t j = 1; j < N; ++j) {
@@ -1690,13 +1748,13 @@ void mont_sqr_fixed(std::uint64_t* out, const std::uint64_t* a,
             w[i + j] = static_cast<std::uint64_t>(c);
             c >>= 64;
         }
-        for (std::size_t j = i + N; j <= 2 * N && c; ++j) {
-            c += w[j];
-            w[j] = static_cast<std::uint64_t>(c);
-            c >>= 64;
-        }
+        const u128 v = static_cast<u128>(w[i + N]) + static_cast<std::uint64_t>(c) + top_carry;
 #endif
+        w[i + N] = static_cast<std::uint64_t>(v);
+        top_carry = static_cast<std::uint64_t>(v >> 64);
     }
+    w[2 * N] += top_carry;
+
     std::uint64_t diff[N];
     std::uint64_t borrow = 0;
     for (std::size_t i = 0; i < N; ++i) {
@@ -1779,6 +1837,7 @@ void mont_sqr_dyn(std::uint64_t* out, const std::uint64_t* a,
         w[2 * i + 1] = static_cast<std::uint64_t>(diag_c);
         diag_c >>= 64;
     }
+    std::uint64_t top_carry = 0;
     for (std::size_t i = 0; i < n; ++i) {
         const std::uint64_t q = w[i] * inv;
         u128 c = static_cast<u128>(q) * mod[0] + w[i];
@@ -1788,12 +1847,11 @@ void mont_sqr_dyn(std::uint64_t* out, const std::uint64_t* a,
             w[i + j] = static_cast<std::uint64_t>(c);
             c >>= 64;
         }
-        for (std::size_t j = i + n; j <= 2 * n && c; ++j) {
-            c += w[j];
-            w[j] = static_cast<std::uint64_t>(c);
-            c >>= 64;
-        }
+        const u128 v = static_cast<u128>(w[i + n]) + static_cast<std::uint64_t>(c) + top_carry;
+        w[i + n] = static_cast<std::uint64_t>(v);
+        top_carry = static_cast<std::uint64_t>(v >> 64);
     }
+    w[2 * n] += top_carry;
     std::uint64_t diff[kMaxMontLimbs];
     std::uint64_t borrow = 0;
     for (std::size_t i = 0; i < n; ++i) {
