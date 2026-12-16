@@ -3101,11 +3101,7 @@ struct AesGcmX86View {
         if (ghash_mode != GhashInit::None) precompute_ghash(rk_dst, 10, hp_out, ghash_mode == GhashInit::Full8);
     }
 
-    static void init_aes256(std::span<const std::uint8_t, 32> key, std::uint8_t* rk_out,
-                            std::uint8_t* hp_out, GhashInit ghash_mode = GhashInit::Full8) noexcept {
-        __m128i* rk_dst = reinterpret_cast<__m128i*>(rk_out);
-        __m128i t1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(key.data()));
-        __m128i t3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(key.data() + 16));
+    static inline void init_aes256_regs(__m128i t1, __m128i t3, __m128i* rk_dst) noexcept {
         rk_dst[0] = t1;
         rk_dst[1] = t3;
         keygen_assist1(t1, _mm_aeskeygenassist_si128(t3, 0x01)); rk_dst[2] = t1;
@@ -3121,6 +3117,14 @@ struct AesGcmX86View {
         keygen_assist1(t1, _mm_aeskeygenassist_si128(t3, 0x20)); rk_dst[12] = t1;
         keygen_assist2(t1, t3);                                  rk_dst[13] = t3;
         keygen_assist1(t1, _mm_aeskeygenassist_si128(t3, 0x40)); rk_dst[14] = t1;
+    }
+
+    static void init_aes256(std::span<const std::uint8_t, 32> key, std::uint8_t* rk_out,
+                            std::uint8_t* hp_out, GhashInit ghash_mode = GhashInit::Full8) noexcept {
+        __m128i* rk_dst = reinterpret_cast<__m128i*>(rk_out);
+        __m128i t1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(key.data()));
+        __m128i t3 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(key.data() + 16));
+        init_aes256_regs(t1, t3, rk_dst);
         if (ghash_mode != GhashInit::None) precompute_ghash(rk_dst, 14, hp_out, ghash_mode == GhashInit::Full8);
     }
 
@@ -5353,6 +5357,63 @@ void AesGcmContext::ctr_drbg_generate_rekey_aes256(
     }
 
     ctr_drbg_generate_rekey_aes256_slow_arm64(rk, v_inout.data(), out.data(), out.size(), v_le, lo_start);
+#elif defined(FSUS_X86_AES_GCM)
+    __m128i* rk = reinterpret_cast<__m128i*>(rk_.data());
+    const __m128i kRev64 = _mm_setr_epi8(7, 6, 5, 4, 3, 2, 1, 0, 15, 14, 13, 12, 11, 10, 9, 8);
+    const __m128i v_le = _mm_shuffle_epi8(_mm_loadu_si128(reinterpret_cast<const __m128i*>(v_inout.data())), kRev64);
+    const std::uint64_t lo_start = static_cast<std::uint64_t>(_mm_extract_epi64(v_le, 1));
+
+    // Zero-stack-secret 5-way parallel AES-NI leaf fast path (standard 32-byte DRBG request: 2 output + 3 rekey blocks).
+    if (out.size() == 32u && lo_start <= ~std::uint64_t{5}) [[likely]] {
+        const __m128i inc1 = _mm_set_epi64x(1, 0);
+        const __m128i c0 = _mm_add_epi64(v_le, inc1);
+        const __m128i c1 = _mm_add_epi64(c0, inc1);
+        const __m128i c2 = _mm_add_epi64(c1, inc1);
+        const __m128i c3 = _mm_add_epi64(c2, inc1);
+        const __m128i c4 = _mm_add_epi64(c3, inc1);
+        const __m128i k0 = rk[0];
+        __m128i s0 = _mm_xor_si128(_mm_shuffle_epi8(c0, kRev64), k0);
+        __m128i s1 = _mm_xor_si128(_mm_shuffle_epi8(c1, kRev64), k0);
+        __m128i s2 = _mm_xor_si128(_mm_shuffle_epi8(c2, kRev64), k0);
+        __m128i s3 = _mm_xor_si128(_mm_shuffle_epi8(c3, kRev64), k0);
+        __m128i s4 = _mm_xor_si128(_mm_shuffle_epi8(c4, kRev64), k0);
+        #define DRBG_X86_RND5(IDX) do {               \
+            const __m128i kr = rk[IDX];               \
+            s0 = _mm_aesenc_si128(s0, kr);            \
+            s1 = _mm_aesenc_si128(s1, kr);            \
+            s2 = _mm_aesenc_si128(s2, kr);            \
+            s3 = _mm_aesenc_si128(s3, kr);            \
+            s4 = _mm_aesenc_si128(s4, kr);            \
+        } while (0)
+        DRBG_X86_RND5(1);  DRBG_X86_RND5(2);  DRBG_X86_RND5(3);  DRBG_X86_RND5(4);
+        DRBG_X86_RND5(5);  DRBG_X86_RND5(6);  DRBG_X86_RND5(7);  DRBG_X86_RND5(8);
+        DRBG_X86_RND5(9);  DRBG_X86_RND5(10); DRBG_X86_RND5(11); DRBG_X86_RND5(12);
+        DRBG_X86_RND5(13);
+        #undef DRBG_X86_RND5
+        const __m128i k14 = rk[14];
+        s0 = _mm_aesenclast_si128(s0, k14);
+        s1 = _mm_aesenclast_si128(s1, k14);
+        s2 = _mm_aesenclast_si128(s2, k14);
+        s3 = _mm_aesenclast_si128(s3, k14);
+        s4 = _mm_aesenclast_si128(s4, k14);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out.data()), s0);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(out.data() + 16), s1);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(v_inout.data()), s4);
+        AesGcmX86View::init_aes256_regs(s2, s3, rk);
+        return;
+    }
+
+    const std::size_t out_blocks = (out.size() + 15u) >> 4;
+    const std::size_t total_blocks = out_blocks + 3;
+    alignas(16) std::uint8_t burst[8 * 16];
+    generate_ctr_be128_blocks(v_inout, burst, total_blocks);
+    if (!out.empty()) {
+        std::memcpy(out.data(), burst, out.size());
+    }
+    const std::size_t upd_off = out_blocks * 16;
+    std::memcpy(v_inout.data(), burst + upd_off + 32, 16);
+    init_aes256_ecb_only(std::span<const std::uint8_t, 32>(burst + upd_off, 32));
+    sec::secure_zero(burst, total_blocks * 16);
 #else
     const std::size_t out_blocks = (out.size() + 15u) >> 4;
     const std::size_t total_blocks = out_blocks + 3;

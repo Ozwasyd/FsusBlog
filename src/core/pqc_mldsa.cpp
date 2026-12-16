@@ -107,12 +107,20 @@ extern "C" void fsus_keccak_f1600_x2_arm64(std::uint64_t state_x2[50]) noexcept;
 #if defined(__x86_64__)
 extern "C" void fsus_keccak_f1600_x8_avx512(std::uint64_t state_x8[200]) noexcept;
 extern "C" void fsus_mldsa_ntt_avx2(std::int32_t a[256], const std::int32_t* zetas) noexcept;
+extern "C" void fsus_mldsa_ntt_out_avx2(std::int32_t dst[256], const std::int32_t src[256], const std::int32_t* zetas) noexcept;
 extern "C" void fsus_mldsa_invntt_avx2(std::int32_t a[256], const std::int32_t* inv_zetas) noexcept;
 extern "C" void fsus_mldsa_pointwise_acc_avx2(std::int32_t r[256], const std::int32_t a[256], const std::int32_t b[256], int acc) noexcept;
 extern "C" void fsus_mldsa_polyvec_dot5_avx2(std::int32_t r[256], const std::int32_t a[5][256], const std::int32_t b[5][256]) noexcept;
+extern "C" void fsus_mldsa_polyvec_dot5_x2_avx2(
+    std::int32_t r0[256], std::int32_t r1[256],
+    const std::int32_t a0[5][256], const std::int32_t a1[5][256], const std::int32_t b[5][256]) noexcept;
 extern "C" void fsus_mldsa_polyvec_dot5_sub_avx2(
     std::int32_t r[256], const std::int32_t a[5][256], const std::int32_t b[5][256],
     const std::int32_t c[256], const std::int32_t t1[256]) noexcept;
+extern "C" void fsus_mldsa_polyvec_dot5_sub_x2_avx2(
+    std::int32_t r0[256], std::int32_t r1[256],
+    const std::int32_t a0[5][256], const std::int32_t a1[5][256], const std::int32_t b[5][256],
+    const std::int32_t c[256], const std::int32_t t1_0[256], const std::int32_t t1_1[256]) noexcept;
 #endif
 
 namespace fsus::pqc {
@@ -327,6 +335,12 @@ void dsa_poly_ntt_out(std::int32_t dst[256], const std::int32_t src[256]) noexce
 #if defined(__aarch64__)
     fsus_mldsa_ntt_out_arm64(dst, src, kDsaTbl.zetas.data(), kDsaTbl.zetas_qinv.data());
 #else
+#if defined(__x86_64__)
+    if (dsa_x86_has_avx2()) [[likely]] {
+        fsus_mldsa_ntt_out_avx2(dst, src, kDsaTbl.zetas.data());
+        return;
+    }
+#endif
     std::memcpy(dst, src, 256 * sizeof(std::int32_t));
     dsa_poly_ntt(dst);
 #endif
@@ -405,6 +419,12 @@ inline void dsa_polyvec_dot5_x2(
 #if defined(__aarch64__)
     fsus_mldsa_polyvec_dot5_x2_arm64(r0, r1, a0, a1, b_vec);
 #else
+#if defined(__x86_64__)
+    if (dsa_x86_has_avx2()) [[likely]] {
+        fsus_mldsa_polyvec_dot5_x2_avx2(r0, r1, a0, a1, b_vec);
+        return;
+    }
+#endif
     dsa_polyvec_dot5(r0, a0, b_vec);
     dsa_polyvec_dot5(r1, a1, b_vec);
 #endif
@@ -443,6 +463,12 @@ inline void dsa_polyvec_dot5_sub_x2(
 #if defined(__aarch64__)
     fsus_mldsa_polyvec_dot5_sub_x2_arm64(r0, r1, a0, a1, b_vec, c, t1_0, t1_1);
 #else
+#if defined(__x86_64__)
+    if (dsa_x86_has_avx2()) [[likely]] {
+        fsus_mldsa_polyvec_dot5_sub_x2_avx2(r0, r1, a0, a1, b_vec, c, t1_0, t1_1);
+        return;
+    }
+#endif
     dsa_polyvec_dot5_sub(r0, a0, b_vec, c, t1_0);
     dsa_polyvec_dot5_sub(r1, a1, b_vec, c, t1_1);
 #endif
@@ -921,6 +947,43 @@ inline void dsa_decompose(std::int32_t a_canon, std::int32_t& a1, std::int32_t& 
         const std::uint32_t w4 = vget_lane_u32(vreinterpret_u32_u8(packed), 0);
         std::memcpy(out_w1_128 + (i >> 1), &w4, 4);
     }
+#elif defined(__x86_64__) && defined(__SSE4_1__)
+    const __m128i vq = _mm_set1_epi32(kDsaQ);
+    const __m128i v127 = _mm_set1_epi32(127);
+    const __m128i v1025 = _mm_set1_epi32(1025);
+    const __m128i v2p21 = _mm_set1_epi32(1 << 21);
+    const __m128i v15 = _mm_set1_epi32(15);
+    const __m128i v2g2 = _mm_set1_epi32(2 * kDsaGamma2);
+    const __m128i vqhalf = _mm_set1_epi32((kDsaQ - 1) / 2);
+    const __m128i vzero = _mm_setzero_si128();
+    const __m128i vone = _mm_set1_epi32(1);
+    const __m128i vmone = _mm_set1_epi32(-1);
+    const __m128i vnib = _mm_set1_epi16(0x1001);
+    for (int i = 0; i < 256; i += 8) {
+        const __m128i v0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(w + i));
+        const __m128i v1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(w + i + 4));
+        const __m128i r0 = _mm_add_epi32(v0, _mm_and_si128(_mm_srai_epi32(v0, 31), vq));
+        const __m128i r1 = _mm_add_epi32(v1, _mm_and_si128(_mm_srai_epi32(v1, 31), vq));
+        const __m128i h0 = _mm_and_si128(_mm_srai_epi32(_mm_add_epi32(_mm_mullo_epi32(_mm_srai_epi32(_mm_add_epi32(r0, v127), 7), v1025), v2p21), 22), v15);
+        const __m128i h1 = _mm_and_si128(_mm_srai_epi32(_mm_add_epi32(_mm_mullo_epi32(_mm_srai_epi32(_mm_add_epi32(r1, v127), 7), v1025), v2p21), 22), v15);
+        __m128i lo0 = _mm_sub_epi32(r0, _mm_mullo_epi32(h0, v2g2));
+        __m128i lo1 = _mm_sub_epi32(r1, _mm_mullo_epi32(h1, v2g2));
+        lo0 = _mm_sub_epi32(lo0, _mm_and_si128(_mm_srai_epi32(_mm_sub_epi32(vqhalf, lo0), 31), vq));
+        lo1 = _mm_sub_epi32(lo1, _mm_and_si128(_mm_srai_epi32(_mm_sub_epi32(vqhalf, lo1), 31), vq));
+        const __m128i h8 = _mm_loadl_epi64(reinterpret_cast<const __m128i*>(hints + i));
+        const __m128i hm0 = _mm_cmpgt_epi32(_mm_cvtepu8_epi32(h8), vzero);
+        const __m128i hm1 = _mm_cmpgt_epi32(_mm_cvtepu8_epi32(_mm_srli_si128(h8, 4)), vzero);
+        const __m128i d0 = _mm_blendv_epi8(vmone, vone, _mm_cmpgt_epi32(lo0, vzero));
+        const __m128i d1 = _mm_blendv_epi8(vmone, vone, _mm_cmpgt_epi32(lo1, vzero));
+        const __m128i res0 = _mm_blendv_epi8(h0, _mm_and_si128(_mm_add_epi32(h0, d0), v15), hm0);
+        const __m128i res1 = _mm_blendv_epi8(h1, _mm_and_si128(_mm_add_epi32(h1, d1), v15), hm1);
+        const __m128i p16 = _mm_packus_epi32(res0, res1);
+        const __m128i p8 = _mm_packus_epi16(p16, p16);
+        const __m128i nib16 = _mm_maddubs_epi16(p8, vnib);
+        const __m128i nib8 = _mm_packus_epi16(nib16, nib16);
+        const std::uint32_t w4 = static_cast<std::uint32_t>(_mm_cvtsi128_si32(nib8));
+        std::memcpy(out_w1_128 + (i >> 1), &w4, 4);
+    }
 #else
     for (int n = 0; n < 128; ++n) {
         const std::int32_t h0 = dsa_use_hint(dsa_freeze(w[2 * n + 0]), hints[2 * n + 0]);
@@ -1302,6 +1365,19 @@ void dsa_pack_z20(std::uint8_t* out640, const std::int32_t p[256]) noexcept {
         const std::uint16_t hi2 = vgetq_lane_u16(vreinterpretq_u16_u8(bytes), 4);
         std::memcpy(out640 + 10 * i + 8, &hi2, 2);
     }
+#elif defined(__x86_64__) && defined(__SSE4_1__)
+    const __m128i vpack = _mm_setr_epi8(0, 1, 2, 3, 4, 8, 9, 10, 11, 12, -1, -1, -1, -1, -1, -1);
+    const __m128i vgamma1 = _mm_set1_epi32(kDsaGamma1);
+    const __m128i v64_lo = _mm_set_epi32(0, -1, 0, -1);
+    for (std::size_t i = 0; i < 64; ++i) {
+        const __m128i t = _mm_sub_epi32(vgamma1, _mm_loadu_si128(reinterpret_cast<const __m128i*>(p + 4 * i)));
+        const __m128i even = _mm_and_si128(t, v64_lo);
+        const __m128i odd = _mm_slli_epi64(_mm_srli_epi64(t, 32), 20);
+        const __m128i bytes = _mm_shuffle_epi8(_mm_or_si128(even, odd), vpack);
+        _mm_storel_epi64(reinterpret_cast<__m128i*>(out640 + 10 * i), bytes);
+        const std::uint16_t hi2 = static_cast<std::uint16_t>(_mm_extract_epi16(bytes, 4));
+        std::memcpy(out640 + 10 * i + 8, &hi2, 2);
+    }
 #else
     for (std::size_t i = 0; i < 64; ++i) {
         const std::uint64_t t0 = static_cast<std::uint32_t>(kDsaGamma1 - p[4 * i + 0]);
@@ -1338,6 +1414,23 @@ void dsa_unpack_z20(std::int32_t p[256], const std::uint8_t* in640) noexcept {
         p[2 * i + 0] = kDsaGamma1 - static_cast<std::int32_t>(t0);
         p[2 * i + 1] = kDsaGamma1 - static_cast<std::int32_t>(t1);
     }
+#elif defined(__x86_64__) && defined(__SSE4_1__)
+    const __m128i vidx = _mm_setr_epi8(0, 1, 2, -1, 2, 3, 4, -1, 5, 6, 7, -1, 7, 8, 9, -1);
+    const __m128i vmask = _mm_set1_epi32(0xFFFFF);
+    const __m128i vgamma1 = _mm_set1_epi32(kDsaGamma1);
+    for (std::size_t i = 0; i < 63; ++i) {
+        const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in640 + 10 * i));
+        const __m128i shuf = _mm_shuffle_epi8(raw, vidx);
+        const __m128i u = _mm_and_si128(_mm_blend_epi16(shuf, _mm_srli_epi32(shuf, 4), 0xCC), vmask);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(p + 4 * i), _mm_sub_epi32(vgamma1, u));
+    }
+    for (std::size_t i = 126; i < 128; ++i) {
+        const std::uint8_t* s = in640 + 5 * i;
+        const std::uint32_t t0 = (static_cast<std::uint32_t>(s[0]) | (static_cast<std::uint32_t>(s[1]) << 8) | (static_cast<std::uint32_t>(s[2]) << 16)) & 0xFFFFFu;
+        const std::uint32_t t1 = ((static_cast<std::uint32_t>(s[2]) >> 4) | (static_cast<std::uint32_t>(s[3]) << 4) | (static_cast<std::uint32_t>(s[4]) << 12)) & 0xFFFFFu;
+        p[2 * i + 0] = kDsaGamma1 - static_cast<std::int32_t>(t0);
+        p[2 * i + 1] = kDsaGamma1 - static_cast<std::int32_t>(t1);
+    }
 #else
     for (std::size_t i = 0; i < 128; ++i) {
         const std::uint8_t* s = in640 + 5 * i;
@@ -1366,6 +1459,27 @@ void dsa_unpack_z20(std::int32_t p[256], const std::uint8_t* in640) noexcept {
         const int32x4_t v = vsubq_s32(vgamma1, vreinterpretq_s32_u32(u));
         vst1q_s32(p0 + 4 * i, v);
         vst1q_s32(p1 + 4 * i, v);
+    }
+    for (std::size_t i = 126; i < 128; ++i) {
+        const std::uint8_t* s = in640 + 5 * i;
+        const std::uint32_t t0 = (static_cast<std::uint32_t>(s[0]) | (static_cast<std::uint32_t>(s[1]) << 8) | (static_cast<std::uint32_t>(s[2]) << 16)) & 0xFFFFFu;
+        const std::uint32_t t1 = ((static_cast<std::uint32_t>(s[2]) >> 4) | (static_cast<std::uint32_t>(s[3]) << 4) | (static_cast<std::uint32_t>(s[4]) << 12)) & 0xFFFFFu;
+        const std::int32_t v0 = kDsaGamma1 - static_cast<std::int32_t>(t0);
+        const std::int32_t v1 = kDsaGamma1 - static_cast<std::int32_t>(t1);
+        p0[2 * i + 0] = v0; p1[2 * i + 0] = v0;
+        p0[2 * i + 1] = v1; p1[2 * i + 1] = v1;
+    }
+#elif defined(__x86_64__) && defined(__SSE4_1__)
+    const __m128i vidx = _mm_setr_epi8(0, 1, 2, -1, 2, 3, 4, -1, 5, 6, 7, -1, 7, 8, 9, -1);
+    const __m128i vmask = _mm_set1_epi32(0xFFFFF);
+    const __m128i vgamma1 = _mm_set1_epi32(kDsaGamma1);
+    for (std::size_t i = 0; i < 63; ++i) {
+        const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in640 + 10 * i));
+        const __m128i shuf = _mm_shuffle_epi8(raw, vidx);
+        const __m128i u = _mm_and_si128(_mm_blend_epi16(shuf, _mm_srli_epi32(shuf, 4), 0xCC), vmask);
+        const __m128i v = _mm_sub_epi32(vgamma1, u);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(p0 + 4 * i), v);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(p1 + 4 * i), v);
     }
     for (std::size_t i = 126; i < 128; ++i) {
         const std::uint8_t* s = in640 + 5 * i;
@@ -1414,6 +1528,32 @@ void dsa_unpack_z20(std::int32_t p[256], const std::uint8_t* in640) noexcept {
         if ((v0 < 0 ? -v0 : v0) >= bound || (v1 < 0 ? -v1 : v1) >= bound) tail_bad = 1u;
     }
     return (vmaxvq_u32(bad) | tail_bad) != 0u;
+#elif defined(__x86_64__) && defined(__SSE4_1__)
+    const __m128i vidx = _mm_setr_epi8(0, 1, 2, -1, 2, 3, 4, -1, 5, 6, 7, -1, 7, 8, 9, -1);
+    const __m128i vmask = _mm_set1_epi32(0xFFFFF);
+    const __m128i vgamma1 = _mm_set1_epi32(kDsaGamma1);
+    const __m128i vbound_m1 = _mm_set1_epi32(bound - 1);
+    __m128i bad = _mm_setzero_si128();
+    for (std::size_t i = 0; i < 63; ++i) {
+        const __m128i raw = _mm_loadu_si128(reinterpret_cast<const __m128i*>(in640 + 10 * i));
+        const __m128i shuf = _mm_shuffle_epi8(raw, vidx);
+        const __m128i u = _mm_and_si128(_mm_blend_epi16(shuf, _mm_srli_epi32(shuf, 4), 0xCC), vmask);
+        const __m128i v = _mm_sub_epi32(vgamma1, u);
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(p + 4 * i), v);
+        bad = _mm_or_si128(bad, _mm_cmpgt_epi32(_mm_abs_epi32(v), vbound_m1));
+    }
+    int tail_bad = 0;
+    for (std::size_t i = 126; i < 128; ++i) {
+        const std::uint8_t* s = in640 + 5 * i;
+        const std::uint32_t t0 = (static_cast<std::uint32_t>(s[0]) | (static_cast<std::uint32_t>(s[1]) << 8) | (static_cast<std::uint32_t>(s[2]) << 16)) & 0xFFFFFu;
+        const std::uint32_t t1 = ((static_cast<std::uint32_t>(s[2]) >> 4) | (static_cast<std::uint32_t>(s[3]) << 4) | (static_cast<std::uint32_t>(s[4]) << 12)) & 0xFFFFFu;
+        const std::int32_t v0 = kDsaGamma1 - static_cast<std::int32_t>(t0);
+        const std::int32_t v1 = kDsaGamma1 - static_cast<std::int32_t>(t1);
+        p[2 * i + 0] = v0;
+        p[2 * i + 1] = v1;
+        if ((v0 < 0 ? -v0 : v0) >= bound || (v1 < 0 ? -v1 : v1) >= bound) tail_bad = 1;
+    }
+    return (!_mm_testz_si128(bad, bad)) || (tail_bad != 0);
 #else
     dsa_unpack_z20(p, in640);
     return dsa_poly_chknorm(p, bound);

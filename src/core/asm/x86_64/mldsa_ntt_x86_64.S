@@ -137,6 +137,7 @@ L_avx2_dsa_ntt_p1:
     jne     L_avx2_dsa_ntt_p1
 
     // Pass 2: Fused layers len = 16, 8 (4 YMM vectors resident per 32-coeff block, 8 blocks!)
+L_avx2_dsa_ntt_p2_entry:
     xorq    %r8, %r8
     .p2align 4
 L_avx2_dsa_ntt_p2:
@@ -235,6 +236,67 @@ L_avx2_dsa_ntt_tail:
 
     vzeroupper
     ret
+
+// -----------------------------------------------------------------------------
+// void fsus_mldsa_ntt_out_avx2(int32_t dst[256], const int32_t src[256], const int32_t* zetas)
+//   rdi = dst, rsi = src, rdx = zetas. Out-of-place Pass 1 (eliminates 5 KiB memcpy/attempt!)
+// -----------------------------------------------------------------------------
+    .p2align 4
+    .globl SYM(fsus_mldsa_ntt_out_avx2)
+SYM(fsus_mldsa_ntt_out_avx2):
+    vpbroadcastd L_dsa_q(%rip), %ymm15
+    vpbroadcastd L_dsa_qinv(%rip), %ymm14
+    xorq    %rax, %rax
+    .p2align 4
+L_avx2_dsa_ntt_out_p1:
+    vmovdqu    (%rsi, %rax), %ymm0
+    vmovdqu 128(%rsi, %rax), %ymm1
+    vmovdqu 256(%rsi, %rax), %ymm2
+    vmovdqu 384(%rsi, %rax), %ymm3
+    vmovdqu 512(%rsi, %rax), %ymm4
+    vmovdqu 640(%rsi, %rax), %ymm5
+    vmovdqu 768(%rsi, %rax), %ymm6
+    vmovdqu 896(%rsi, %rax), %ymm7
+
+    // len = 128: zetas[1]
+    vpbroadcastd 4(%rdx), %ymm9
+    AVX2_DSA_CT_BFLY %ymm0, %ymm4
+    AVX2_DSA_CT_BFLY %ymm1, %ymm5
+    AVX2_DSA_CT_BFLY %ymm2, %ymm6
+    AVX2_DSA_CT_BFLY %ymm3, %ymm7
+
+    // len = 64: zetas[2..3]
+    vpbroadcastd 8(%rdx), %ymm9
+    AVX2_DSA_CT_BFLY %ymm0, %ymm2
+    AVX2_DSA_CT_BFLY %ymm1, %ymm3
+    vpbroadcastd 12(%rdx), %ymm9
+    AVX2_DSA_CT_BFLY %ymm4, %ymm6
+    AVX2_DSA_CT_BFLY %ymm5, %ymm7
+
+    // len = 32: zetas[4..7]
+    vpbroadcastd 16(%rdx), %ymm9
+    AVX2_DSA_CT_BFLY %ymm0, %ymm1
+    vpbroadcastd 20(%rdx), %ymm9
+    AVX2_DSA_CT_BFLY %ymm2, %ymm3
+    vpbroadcastd 24(%rdx), %ymm9
+    AVX2_DSA_CT_BFLY %ymm4, %ymm5
+    vpbroadcastd 28(%rdx), %ymm9
+    AVX2_DSA_CT_BFLY %ymm6, %ymm7
+
+    vmovdqu %ymm0,    (%rdi, %rax)
+    vmovdqu %ymm1, 128(%rdi, %rax)
+    vmovdqu %ymm2, 256(%rdi, %rax)
+    vmovdqu %ymm3, 384(%rdi, %rax)
+    vmovdqu %ymm4, 512(%rdi, %rax)
+    vmovdqu %ymm5, 640(%rdi, %rax)
+    vmovdqu %ymm6, 768(%rdi, %rax)
+    vmovdqu %ymm7, 896(%rdi, %rax)
+    addq    $32, %rax
+    cmpq    $128, %rax
+    jne     L_avx2_dsa_ntt_out_p1
+
+    movq    %rdx, %rsi
+    jmp     L_avx2_dsa_ntt_p2_entry
 
 // -----------------------------------------------------------------------------
 // void fsus_mldsa_invntt_avx2(int32_t a[256], const int32_t* inv_zetas)
@@ -510,6 +572,171 @@ L_avx2_dsa_dot5s:
     addq    $32, %rax
     cmpq    $1024, %rax
     jne     L_avx2_dsa_dot5s
+
+    vzeroupper
+    ret
+
+// -----------------------------------------------------------------------------
+// void fsus_mldsa_polyvec_dot5_x2_avx2(
+//     int32_t r0[256], int32_t r1[256],
+//     const int32_t a0[5][256], const int32_t a1[5][256], const int32_t b[5][256])
+//   rdi = r0, rsi = r1, rdx = a0, rcx = a1, r8 = b. Reads b[0..4] ONCE for 2 rows!
+// -----------------------------------------------------------------------------
+    .p2align 4
+    .globl SYM(fsus_mldsa_polyvec_dot5_x2_avx2)
+SYM(fsus_mldsa_polyvec_dot5_x2_avx2):
+    vpbroadcastd L_dsa_q(%rip), %ymm15
+    vpbroadcastd L_dsa_qinv(%rip), %ymm14
+    xorq    %rax, %rax
+
+    .p2align 4
+L_avx2_dsa_dot5_x2:
+    // j = 0
+    vmovdqu (%r8,  %rax), %ymm3     // b_lo
+    vpsrlq  $32, %ymm3, %ymm9       // b_hi
+    vmovdqu (%rdx, %rax), %ymm2     // a0
+    vpmuldq %ymm3, %ymm2, %ymm0
+    vpsrlq  $32, %ymm2, %ymm2
+    vpmuldq %ymm9, %ymm2, %ymm1
+    vmovdqu (%rcx, %rax), %ymm2     // a1
+    vpmuldq %ymm3, %ymm2, %ymm6
+    vpsrlq  $32, %ymm2, %ymm2
+    vpmuldq %ymm9, %ymm2, %ymm7
+
+    .irp disp, 1024, 2048, 3072, 4096
+    vmovdqu \disp(%r8,  %rax), %ymm3
+    vpsrlq  $32, %ymm3, %ymm9
+    vmovdqu \disp(%rdx, %rax), %ymm2
+    vpmuldq %ymm3, %ymm2, %ymm4
+    vpaddq  %ymm4, %ymm0, %ymm0
+    vpsrlq  $32, %ymm2, %ymm2
+    vpmuldq %ymm9, %ymm2, %ymm5
+    vpaddq  %ymm5, %ymm1, %ymm1
+    vmovdqu \disp(%rcx, %rax), %ymm2
+    vpmuldq %ymm3, %ymm2, %ymm4
+    vpaddq  %ymm4, %ymm6, %ymm6
+    vpsrlq  $32, %ymm2, %ymm2
+    vpmuldq %ymm9, %ymm2, %ymm5
+    vpaddq  %ymm5, %ymm7, %ymm7
+    .endr
+
+    // Reduce row 0 (ymm0 even, ymm1 odd)
+    vpmuldq %ymm14, %ymm0, %ymm4
+    vpmuldq %ymm15, %ymm4, %ymm4
+    vpsubq  %ymm4, %ymm0, %ymm0
+    vpsrlq  $32, %ymm0, %ymm0
+    vpmuldq %ymm14, %ymm1, %ymm5
+    vpmuldq %ymm15, %ymm5, %ymm5
+    vpsubq  %ymm5, %ymm1, %ymm1
+    vpblendd $0xAA, %ymm1, %ymm0, %ymm0
+    vmovdqu %ymm0, (%rdi, %rax)
+
+    // Reduce row 1 (ymm6 even, ymm7 odd)
+    vpmuldq %ymm14, %ymm6, %ymm4
+    vpmuldq %ymm15, %ymm4, %ymm4
+    vpsubq  %ymm4, %ymm6, %ymm6
+    vpsrlq  $32, %ymm6, %ymm6
+    vpmuldq %ymm14, %ymm7, %ymm5
+    vpmuldq %ymm15, %ymm5, %ymm5
+    vpsubq  %ymm5, %ymm7, %ymm7
+    vpblendd $0xAA, %ymm7, %ymm6, %ymm6
+    vmovdqu %ymm6, (%rsi, %rax)
+
+    addq    $32, %rax
+    cmpq    $1024, %rax
+    jne     L_avx2_dsa_dot5_x2
+
+    vzeroupper
+    ret
+
+// -----------------------------------------------------------------------------
+// void fsus_mldsa_polyvec_dot5_sub_x2_avx2(
+//     int32_t r0[256], int32_t r1[256],
+//     const int32_t a0[5][256], const int32_t a1[5][256], const int32_t b[5][256],
+//     const int32_t c[256], const int32_t t1_0[256], const int32_t t1_1[256])
+//   rdi=r0, rsi=r1, rdx=a0, rcx=a1, r8=b, r9=c, 8(%rsp)=t1_0, 16(%rsp)=t1_1 (leaf, 0 pushes!)
+// -----------------------------------------------------------------------------
+    .p2align 4
+    .globl SYM(fsus_mldsa_polyvec_dot5_sub_x2_avx2)
+SYM(fsus_mldsa_polyvec_dot5_sub_x2_avx2):
+    movq    8(%rsp), %r10           // t1_0
+    movq    16(%rsp), %r11          // t1_1
+    vpbroadcastd L_dsa_q(%rip), %ymm15
+    vpbroadcastd L_dsa_qinv(%rip), %ymm14
+    xorq    %rax, %rax
+
+    .p2align 4
+L_avx2_dsa_dot5s_x2:
+    // j = 0
+    vmovdqu (%r8,  %rax), %ymm3     // b_lo
+    vpsrlq  $32, %ymm3, %ymm9       // b_hi
+    vmovdqu (%rdx, %rax), %ymm2     // a0
+    vpmuldq %ymm3, %ymm2, %ymm0
+    vpsrlq  $32, %ymm2, %ymm2
+    vpmuldq %ymm9, %ymm2, %ymm1
+    vmovdqu (%rcx, %rax), %ymm2     // a1
+    vpmuldq %ymm3, %ymm2, %ymm6
+    vpsrlq  $32, %ymm2, %ymm2
+    vpmuldq %ymm9, %ymm2, %ymm7
+
+    .irp disp, 1024, 2048, 3072, 4096
+    vmovdqu \disp(%r8,  %rax), %ymm3
+    vpsrlq  $32, %ymm3, %ymm9
+    vmovdqu \disp(%rdx, %rax), %ymm2
+    vpmuldq %ymm3, %ymm2, %ymm4
+    vpaddq  %ymm4, %ymm0, %ymm0
+    vpsrlq  $32, %ymm2, %ymm2
+    vpmuldq %ymm9, %ymm2, %ymm5
+    vpaddq  %ymm5, %ymm1, %ymm1
+    vmovdqu \disp(%rcx, %rax), %ymm2
+    vpmuldq %ymm3, %ymm2, %ymm4
+    vpaddq  %ymm4, %ymm6, %ymm6
+    vpsrlq  $32, %ymm2, %ymm2
+    vpmuldq %ymm9, %ymm2, %ymm5
+    vpaddq  %ymm5, %ymm7, %ymm7
+    .endr
+
+    // Subtract c * t1_0 and c * t1_1 (reads c ONCE for both rows!)
+    vmovdqu (%r9,  %rax), %ymm3     // c_lo
+    vpsrlq  $32, %ymm3, %ymm9       // c_hi
+    vmovdqu (%r10, %rax), %ymm2     // t1_0
+    vpmuldq %ymm3, %ymm2, %ymm4
+    vpsubq  %ymm4, %ymm0, %ymm0
+    vpsrlq  $32, %ymm2, %ymm2
+    vpmuldq %ymm9, %ymm2, %ymm5
+    vpsubq  %ymm5, %ymm1, %ymm1
+    vmovdqu (%r11, %rax), %ymm2     // t1_1
+    vpmuldq %ymm3, %ymm2, %ymm4
+    vpsubq  %ymm4, %ymm6, %ymm6
+    vpsrlq  $32, %ymm2, %ymm2
+    vpmuldq %ymm9, %ymm2, %ymm5
+    vpsubq  %ymm5, %ymm7, %ymm7
+
+    // Reduce row 0
+    vpmuldq %ymm14, %ymm0, %ymm4
+    vpmuldq %ymm15, %ymm4, %ymm4
+    vpsubq  %ymm4, %ymm0, %ymm0
+    vpsrlq  $32, %ymm0, %ymm0
+    vpmuldq %ymm14, %ymm1, %ymm5
+    vpmuldq %ymm15, %ymm5, %ymm5
+    vpsubq  %ymm5, %ymm1, %ymm1
+    vpblendd $0xAA, %ymm1, %ymm0, %ymm0
+    vmovdqu %ymm0, (%rdi, %rax)
+
+    // Reduce row 1
+    vpmuldq %ymm14, %ymm6, %ymm4
+    vpmuldq %ymm15, %ymm4, %ymm4
+    vpsubq  %ymm4, %ymm6, %ymm6
+    vpsrlq  $32, %ymm6, %ymm6
+    vpmuldq %ymm14, %ymm7, %ymm5
+    vpmuldq %ymm15, %ymm5, %ymm5
+    vpsubq  %ymm5, %ymm7, %ymm7
+    vpblendd $0xAA, %ymm7, %ymm6, %ymm6
+    vmovdqu %ymm6, (%rsi, %rax)
+
+    addq    $32, %rax
+    cmpq    $1024, %rax
+    jne     L_avx2_dsa_dot5s_x2
 
     vzeroupper
     ret
