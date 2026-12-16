@@ -386,11 +386,162 @@ L_avx512_k8_round:
     vzeroupper
     ret
 
+// -----------------------------------------------------------------------------
+// void fsus_keccak_f1600_x1_avx512(uint64_t state[25])
+//   rdi = state[25] (200 bytes)
+//   5-ZMM row-packed 100% register-resident single-lane Keccak-f[1600]:
+//     - Masked 5-lane loads/stores (k1 = 0x1F): zero overread, zero stack buffer.
+//     - Theta (vpternlogq x2 + vpermq x2 + vprolq), Rho (vprolvq x5), Pi row-perm
+//       into column-packed ZMMs -> zero-shuffle Chi (vpternlogq $0xD2 x5) + masked
+//       Iota (k2 = 0x01) + 5x5 transpose back to rows.
+//     - All constants resident in zmm12..zmm31 -> 0 memory traffic inside 24 rounds!
+// -----------------------------------------------------------------------------
+    .p2align 4
+    .globl SYM(fsus_keccak_f1600_x1_avx512)
+SYM(fsus_keccak_f1600_x1_avx512):
+    movl    $0x1F, %eax
+    kmovw   %eax, %k1               // 5-lane mask (lanes 0..4) for state load/store
+    movl    $0x01, %eax
+    kmovw   %eax, %k2               // lane-0 mask for Iota
+
+    // Load 5 rows (5 x 64-bit lanes each) safely with fault-suppressing k1 mask
+    vmovdqu64   0(%rdi), %zmm0{%k1}{z}
+    vmovdqu64  40(%rdi), %zmm1{%k1}{z}
+    vmovdqu64  80(%rdi), %zmm2{%k1}{z}
+    vmovdqu64 120(%rdi), %zmm3{%k1}{z}
+    vmovdqu64 160(%rdi), %zmm4{%k1}{z}
+
+    // Preload all permutation & rotation tables into zmm12..zmm31 ONCE
+    vmovdqa64 L_x86_k1_rho0(%rip),  %zmm12
+    vmovdqa64 L_x86_k1_rho1(%rip),  %zmm13
+    vmovdqa64 L_x86_k1_rho2(%rip),  %zmm14
+    vmovdqa64 L_x86_k1_rho3(%rip),  %zmm15
+    vmovdqa64 L_x86_k1_rho4(%rip),  %zmm16
+    vmovdqa64 L_x86_k1_pi0(%rip),   %zmm17
+    vmovdqa64 L_x86_k1_pi1(%rip),   %zmm18
+    vmovdqa64 L_x86_k1_pi2(%rip),   %zmm19
+    vmovdqa64 L_x86_k1_pi3(%rip),   %zmm20
+    vmovdqa64 L_x86_k1_pi4(%rip),   %zmm21
+    vmovdqa64 L_x86_k1_cprev(%rip), %zmm22
+    vmovdqa64 L_x86_k1_cnext(%rip), %zmm23
+    vmovdqa64 L_x86_k1_qidx0(%rip), %zmm24
+    vmovdqa64 L_x86_k1_qidx2(%rip), %zmm25
+    vmovdqa64 L_x86_k1_qidx4(%rip), %zmm26
+    vmovdqa64 L_x86_k1_ins0(%rip),  %zmm27
+    vmovdqa64 L_x86_k1_ins1(%rip),  %zmm28
+    vmovdqa64 L_x86_k1_ins2(%rip),  %zmm29
+    vmovdqa64 L_x86_k1_ins3(%rip),  %zmm30
+    vmovdqa64 L_x86_k1_ins4(%rip),  %zmm31
+
+    leaq    L_x86_keccak_rc(%rip), %rsi
+    movl    $24, %ecx
+
+    .p2align 4
+L_avx512_k1_round:
+    // 1. Theta: C = z0 ^ z1 ^ z2 ^ z3 ^ z4
+    vmovdqa64  %zmm0, %zmm5
+    vpternlogq $0x96, %zmm1, %zmm2, %zmm5
+    vpternlogq $0x96, %zmm3, %zmm4, %zmm5
+    vpermq     %zmm5, %zmm22, %zmm6          // C_prev = [C4, C0, C1, C2, C3]
+    vpermq     %zmm5, %zmm23, %zmm7          // C_next = [C1, C2, C3, C4, C0]
+    vprolq     $1, %zmm7, %zmm7
+    vpxorq     %zmm7, %zmm6, %zmm6           // D = C_prev ^ rotl1(C_next)
+    vpxorq     %zmm6, %zmm0, %zmm0
+    vpxorq     %zmm6, %zmm1, %zmm1
+    vpxorq     %zmm6, %zmm2, %zmm2
+    vpxorq     %zmm6, %zmm3, %zmm3
+    vpxorq     %zmm6, %zmm4, %zmm4
+
+    // 2. Rho: per-lane variable rotate left (5 instructions total!)
+    vprolvq    %zmm12, %zmm0, %zmm0
+    vprolvq    %zmm13, %zmm1, %zmm1
+    vprolvq    %zmm14, %zmm2, %zmm2
+    vprolvq    %zmm15, %zmm3, %zmm3
+    vprolvq    %zmm16, %zmm4, %zmm4
+
+    // 3. Pi row-perm -> column-packed s0..s4 in zmm0..zmm4
+    vpermq     %zmm0, %zmm17, %zmm0
+    vpermq     %zmm1, %zmm18, %zmm1
+    vpermq     %zmm2, %zmm19, %zmm2
+    vpermq     %zmm3, %zmm20, %zmm3
+    vpermq     %zmm4, %zmm21, %zmm4
+
+    // 4. Zero-shuffle Chi on columns s0..s4 -> c0..c4 in zmm5..zmm9
+    vmovdqa64  %zmm0, %zmm5
+    vpternlogq $0xD2, %zmm2, %zmm1, %zmm5    // c0 = s0 ^ ((~s1) & s2)
+    vmovdqa64  %zmm1, %zmm6
+    vpternlogq $0xD2, %zmm3, %zmm2, %zmm6    // c1 = s1 ^ ((~s2) & s3)
+    vmovdqa64  %zmm2, %zmm7
+    vpternlogq $0xD2, %zmm4, %zmm3, %zmm7    // c2 = s2 ^ ((~s3) & s4)
+    vmovdqa64  %zmm3, %zmm8
+    vpternlogq $0xD2, %zmm0, %zmm4, %zmm8    // c3 = s3 ^ ((~s4) & s0)
+    vmovdqa64  %zmm4, %zmm9
+    vpternlogq $0xD2, %zmm1, %zmm0, %zmm9    // c4 = s4 ^ ((~s0) & s1)
+
+    // 5. Iota: XOR rc into lane 0 of c0 (zmm5) only!
+    vpxorq     (%rsi){1to8}, %zmm5, %zmm5{%k2}
+    addq       $8, %rsi
+
+    // 6. 5x5 Transpose c0..c4 (zmm5..zmm9) -> row-packed z0..z4 (zmm0..zmm4)
+    vpunpcklqdq %zmm6, %zmm5, %zmm10         // t0 = [c0[0],c1[0], c0[2],c1[2], c0[4],c1[4], ...]
+    vpunpckhqdq %zmm6, %zmm5, %zmm11         // t1 = [c0[1],c1[1], c0[3],c1[3], ...]
+    vpunpcklqdq %zmm8, %zmm7, %zmm5          // t2 = [c2[0],c3[0], c2[2],c3[2], c2[4],c3[4], ...]
+    vpunpckhqdq %zmm8, %zmm7, %zmm6          // t3 = [c2[1],c3[1], c2[3],c3[3], ...]
+
+    vmovdqa64  %zmm10, %zmm0
+    vpermt2q   %zmm5, %zmm24, %zmm0          // q0 = [c0[0],c1[0],c2[0],c3[0], ...]
+    vmovdqa64  %zmm11, %zmm1
+    vpermt2q   %zmm6, %zmm24, %zmm1          // q1 = [c0[1],c1[1],c2[1],c3[1], ...]
+    vmovdqa64  %zmm10, %zmm2
+    vpermt2q   %zmm5, %zmm25, %zmm2          // q2 = [c0[2],c1[2],c2[2],c3[2], ...]
+    vmovdqa64  %zmm11, %zmm3
+    vpermt2q   %zmm6, %zmm25, %zmm3          // q3 = [c0[3],c1[3],c2[3],c3[3], ...]
+    vmovdqa64  %zmm10, %zmm4
+    vpermt2q   %zmm5, %zmm26, %zmm4          // q4 = [c0[4],c1[4],c2[4],c3[4], ...]
+
+    vpermt2q   %zmm9, %zmm27, %zmm0          // z0[4] = c4[0]
+    vpermt2q   %zmm9, %zmm28, %zmm1          // z1[4] = c4[1]
+    vpermt2q   %zmm9, %zmm29, %zmm2          // z2[4] = c4[2]
+    vpermt2q   %zmm9, %zmm30, %zmm3          // z3[4] = c4[3]
+    vpermt2q   %zmm9, %zmm31, %zmm4          // z4[4] = c4[4]
+
+    decl    %ecx
+    jnz     L_avx512_k1_round
+
+    vmovdqu64 %zmm0,   0(%rdi){%k1}
+    vmovdqu64 %zmm1,  40(%rdi){%k1}
+    vmovdqu64 %zmm2,  80(%rdi){%k1}
+    vmovdqu64 %zmm3, 120(%rdi){%k1}
+    vmovdqu64 %zmm4, 160(%rdi){%k1}
+    vzeroupper
+    ret
+
 #if defined(__APPLE__)
     .section __TEXT,__const
 #else
     .section .rodata
 #endif
+    .p2align 6
+L_x86_k1_rho0:  .quad 0,  1, 62, 28, 27, 0, 0, 0
+L_x86_k1_rho1:  .quad 36, 44,  6, 55, 20, 0, 0, 0
+L_x86_k1_rho2:  .quad 3, 10, 43, 25, 39, 0, 0, 0
+L_x86_k1_rho3:  .quad 41, 45, 15, 21,  8, 0, 0, 0
+L_x86_k1_rho4:  .quad 18,  2, 61, 56, 14, 0, 0, 0
+L_x86_k1_pi0:   .quad 0, 3, 1, 4, 2, 0, 0, 0
+L_x86_k1_pi1:   .quad 1, 4, 2, 0, 3, 0, 0, 0
+L_x86_k1_pi2:   .quad 2, 0, 3, 1, 4, 0, 0, 0
+L_x86_k1_pi3:   .quad 3, 1, 4, 2, 0, 0, 0, 0
+L_x86_k1_pi4:   .quad 4, 2, 0, 3, 1, 0, 0, 0
+L_x86_k1_cprev: .quad 4, 0, 1, 2, 3, 0, 0, 0
+L_x86_k1_cnext: .quad 1, 2, 3, 4, 0, 0, 0, 0
+L_x86_k1_qidx0: .quad 0, 1,  8,  9, 0, 0, 0, 0
+L_x86_k1_qidx2: .quad 2, 3, 10, 11, 0, 0, 0, 0
+L_x86_k1_qidx4: .quad 4, 5, 12, 13, 0, 0, 0, 0
+L_x86_k1_ins0:  .quad 0, 1, 2, 3,  8, 0, 0, 0
+L_x86_k1_ins1:  .quad 0, 1, 2, 3,  9, 0, 0, 0
+L_x86_k1_ins2:  .quad 0, 1, 2, 3, 10, 0, 0, 0
+L_x86_k1_ins3:  .quad 0, 1, 2, 3, 11, 0, 0, 0
+L_x86_k1_ins4:  .quad 0, 1, 2, 3, 12, 0, 0, 0
     .p2align 5
 L_x86_rol8_mask:
     .byte 7,0,1,2,3,4,5,6, 15,8,9,10,11,12,13,14

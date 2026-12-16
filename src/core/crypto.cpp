@@ -87,6 +87,14 @@ extern "C" void fsus_aes128_gcm_open_16way_arm64(
 extern "C" void fsus_fe25519_mul_adx(std::uint64_t out[4], const std::uint64_t a[4], const std::uint64_t b[4]) noexcept;
 extern "C" void fsus_fe25519_sq_adx(std::uint64_t out[4], const std::uint64_t a[4]) noexcept;
 extern "C" void fsus_fe25519_sqn_adx(std::uint64_t out[4], const std::uint64_t a[4], std::uint64_t count) noexcept;
+extern "C" std::int64_t fsus_safegcd_divsteps62_x86(
+    std::int64_t zeta, std::uint64_t f0, std::uint64_t g0, std::int64_t out_uvqr[4]) noexcept;
+extern "C" std::int64_t fsus_safegcd_divsteps62_vt_x86(
+    std::int64_t zeta, std::uint64_t f0, std::uint64_t g0, std::int64_t out_uvqr[4]) noexcept;
+extern "C" void fsus_p256_mont_mul_adx(
+    std::uint64_t out[4], const std::uint64_t a[4], const std::uint64_t b[4]) noexcept;
+extern "C" void fsus_p256_mont_sqr_adx(
+    std::uint64_t out[4], const std::uint64_t a[4]) noexcept;
 #endif
 
 namespace fsus::crypto {
@@ -3987,6 +3995,246 @@ struct AesGcmX86View {
         }
         return y;
     }
+    static inline bool vaes512_available() noexcept {
+#if defined(__AVX512F__) && defined(__AVX512BW__) && defined(__AVX512VL__) && defined(__VAES__) && defined(__VPCLMULQDQ__)
+        return true;
+#else
+        static const bool enabled = __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
+                                    __builtin_cpu_supports("avx512vl") && __builtin_cpu_supports("vaes") &&
+                                    __builtin_cpu_supports("vpclmulqdq");
+        return enabled;
+#endif
+    }
+
+    template <int Rounds>
+    __attribute__((target("avx512f,avx512vl,vaes"), noinline))
+    static std::size_t xor_ctr_le32_vaes_512(
+        const __m128i* rk,
+        std::uint8_t ctr_inout[16],
+        const std::uint8_t* src,
+        std::uint8_t* dst,
+        std::size_t len) noexcept {
+        const __m128i b0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ctr_inout));
+        const __m128i inc1 = _mm_set_epi32(0, 0, 0, 1);
+        const __m128i b1 = _mm_add_epi32(b0, inc1);
+        const __m128i b2 = _mm_add_epi32(b1, inc1);
+        const __m128i b3 = _mm_add_epi32(b2, inc1);
+        __m512i ctr4 = _mm512_inserti64x4(
+            _mm512_castsi256_si512(_mm256_set_m128i(b1, b0)),
+            _mm256_set_m128i(b3, b2), 1);
+        const __m512i inc4 = _mm512_set_epi32(0, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0, 4);
+        std::size_t off = 0;
+        while (off + 256 <= len) {
+            const __m512i k0 = _mm512_broadcast_i32x4(rk[0]);
+            __m512i s0 = _mm512_xor_si512(ctr4, k0); ctr4 = _mm512_add_epi32(ctr4, inc4);
+            __m512i s1 = _mm512_xor_si512(ctr4, k0); ctr4 = _mm512_add_epi32(ctr4, inc4);
+            __m512i s2 = _mm512_xor_si512(ctr4, k0); ctr4 = _mm512_add_epi32(ctr4, inc4);
+            __m512i s3 = _mm512_xor_si512(ctr4, k0); ctr4 = _mm512_add_epi32(ctr4, inc4);
+            #pragma clang loop unroll(full)
+            for (int r = 1; r < Rounds; ++r) {
+                const __m512i kr = _mm512_broadcast_i32x4(rk[r]);
+                s0 = _mm512_aesenc_epi128(s0, kr);
+                s1 = _mm512_aesenc_epi128(s1, kr);
+                s2 = _mm512_aesenc_epi128(s2, kr);
+                s3 = _mm512_aesenc_epi128(s3, kr);
+            }
+            const __m512i kl = _mm512_broadcast_i32x4(rk[Rounds]);
+            _mm512_storeu_si512(dst + off +   0, _mm512_xor_si512(_mm512_aesenclast_epi128(s0, kl), _mm512_loadu_si512(src + off +   0)));
+            _mm512_storeu_si512(dst + off +  64, _mm512_xor_si512(_mm512_aesenclast_epi128(s1, kl), _mm512_loadu_si512(src + off +  64)));
+            _mm512_storeu_si512(dst + off + 128, _mm512_xor_si512(_mm512_aesenclast_epi128(s2, kl), _mm512_loadu_si512(src + off + 128)));
+            _mm512_storeu_si512(dst + off + 192, _mm512_xor_si512(_mm512_aesenclast_epi128(s3, kl), _mm512_loadu_si512(src + off + 192)));
+            off += 256;
+        }
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(ctr_inout), _mm512_castsi512_si128(ctr4));
+        return off;
+    }
+
+    __attribute__((target("avx512f,avx512bw,avx512vl,vaes,vpclmulqdq")))
+    static inline __m512i cross512_vaes(__m512i v) noexcept {
+        return _mm512_xor_si512(v, _mm512_shuffle_epi32(v, _MM_PERM_BADC));
+    }
+
+    __attribute__((target("avx512f,avx512bw,avx512vl,vaes,vpclmulqdq")))
+    static inline __m512i pv_mul512_vaes(__m512i a, __m512i b) noexcept {
+        const __m512i q = _mm512_set_epi64(
+            static_cast<long long>(0xC200000000000000ULL), 0,
+            static_cast<long long>(0xC200000000000000ULL), 0,
+            static_cast<long long>(0xC200000000000000ULL), 0,
+            static_cast<long long>(0xC200000000000000ULL), 0);
+        const __m512i lo = _mm512_clmulepi64_epi128(a, b, 0x00);
+        const __m512i hi = _mm512_clmulepi64_epi128(a, b, 0x11);
+        const __m512i mr = _mm512_clmulepi64_epi128(cross512_vaes(a), cross512_vaes(b), 0x00);
+        const __m512i mid = _mm512_xor_si512(mr, _mm512_xor_si512(lo, hi));
+        __m512i l128 = _mm512_xor_si512(lo, _mm512_bslli_epi128(mid, 8));
+        const __m512i h128 = _mm512_xor_si512(hi, _mm512_bsrli_epi128(mid, 8));
+        const __m512i t1 = _mm512_clmulepi64_epi128(l128, q, 0x10);
+        l128 = _mm512_xor_si512(_mm512_shuffle_epi32(l128, _MM_PERM_BADC), t1);
+        const __m512i t2 = _mm512_clmulepi64_epi128(l128, q, 0x10);
+        return _mm512_xor_si512(h128, _mm512_xor_si512(_mm512_shuffle_epi32(l128, _MM_PERM_BADC), t2));
+    }
+
+    __attribute__((target("avx512f,avx512bw,avx512vl,vaes,vpclmulqdq")))
+    static inline __m128i pv_collapse512_vaes(__m512i v) noexcept {
+        const __m256i h = _mm256_xor_si256(_mm512_castsi512_si256(v), _mm512_extracti64x4_epi64(v, 1));
+        return _mm_xor_si128(_mm256_castsi256_si128(h), _mm256_extracti128_si256(h, 1));
+    }
+
+    __attribute__((target("avx512f,avx512bw,avx512vl,vaes,vpclmulqdq")))
+    static inline __m128i pv_reduce512_vaes(__m512i lo512, __m512i mid512, __m512i hi512) noexcept {
+        const __m128i q = _mm_set_epi64x(static_cast<long long>(0xC200000000000000ULL), 0);
+        const __m128i lo  = pv_collapse512_vaes(lo512);
+        const __m128i hi  = pv_collapse512_vaes(hi512);
+        const __m128i mid = _mm_xor_si128(pv_collapse512_vaes(mid512), _mm_xor_si128(lo, hi));
+        __m128i l128 = _mm_xor_si128(lo, _mm_slli_si128(mid, 8));
+        const __m128i h128 = _mm_xor_si128(hi, _mm_srli_si128(mid, 8));
+        const __m128i t1 = _mm_clmulepi64_si128(l128, q, 0x10);
+        l128 = _mm_xor_si128(_mm_shuffle_epi32(l128, 0x4E), t1);
+        const __m128i t2 = _mm_clmulepi64_si128(l128, q, 0x10);
+        return _mm_xor_si128(h128, _mm_xor_si128(_mm_shuffle_epi32(l128, 0x4E), t2));
+    }
+
+    template <int Rounds>
+    __attribute__((target("avx512f,avx512bw,avx512vl,vaes,vpclmulqdq"), noinline))
+    static std::size_t xor_ctr_le32_polyval_vaes_512(
+        const __m128i* rk,
+        std::uint8_t ctr_inout[16],
+        const std::uint8_t* src,
+        std::uint8_t* dst,
+        std::size_t len,
+        const std::uint8_t h_powers_1_to_8[128],
+        std::uint8_t s_inout[16]) noexcept {
+        if (len < 256) return 0;
+        #define SIV512_LOAD_H(EXP) _mm_loadu_si128(reinterpret_cast<const __m128i*>(h_powers_1_to_8 + ((EXP) - 1) * 16))
+        const __m512i h4321 = _mm512_inserti64x4(
+            _mm512_castsi256_si512(_mm256_set_m128i(SIV512_LOAD_H(3), SIV512_LOAD_H(4))),
+            _mm256_set_m128i(SIV512_LOAD_H(1), SIV512_LOAD_H(2)), 1);
+        const __m512i h8765 = _mm512_inserti64x4(
+            _mm512_castsi256_si512(_mm256_set_m128i(SIV512_LOAD_H(7), SIV512_LOAD_H(8))),
+            _mm256_set_m128i(SIV512_LOAD_H(5), SIV512_LOAD_H(6)), 1);
+        const __m512i h8_bc = _mm512_broadcast_i32x4(SIV512_LOAD_H(8));
+        const __m512i h12_9  = pv_mul512_vaes(h8_bc, h4321);
+        const __m512i h16_13 = pv_mul512_vaes(h8_bc, h8765);
+        const __m512i h4321x  = cross512_vaes(h4321);
+        const __m512i h8765x  = cross512_vaes(h8765);
+        const __m512i h12_9x  = cross512_vaes(h12_9);
+        const __m512i h16_13x = cross512_vaes(h16_13);
+
+        const __m128i b0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ctr_inout));
+        const __m128i inc1 = _mm_set_epi32(0, 0, 0, 1);
+        const __m128i b1 = _mm_add_epi32(b0, inc1);
+        const __m128i b2 = _mm_add_epi32(b1, inc1);
+        const __m128i b3 = _mm_add_epi32(b2, inc1);
+        __m512i ctr4 = _mm512_inserti64x4(
+            _mm512_castsi256_si512(_mm256_set_m128i(b1, b0)),
+            _mm256_set_m128i(b3, b2), 1);
+        const __m512i inc4 = _mm512_set_epi32(0, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0, 4, 0, 0, 0, 4);
+        __m128i y = _mm_loadu_si128(reinterpret_cast<const __m128i*>(s_inout));
+
+        #define SIV512_NEXT4()                                                           \
+            do {                                                                         \
+                const __m512i k0_ = _mm512_broadcast_i32x4(rk[0]);                       \
+                s0 = _mm512_xor_si512(ctr4, k0_); ctr4 = _mm512_add_epi32(ctr4, inc4);   \
+                s1 = _mm512_xor_si512(ctr4, k0_); ctr4 = _mm512_add_epi32(ctr4, inc4);   \
+                s2 = _mm512_xor_si512(ctr4, k0_); ctr4 = _mm512_add_epi32(ctr4, inc4);   \
+                s3 = _mm512_xor_si512(ctr4, k0_); ctr4 = _mm512_add_epi32(ctr4, inc4);   \
+            } while (0)
+        #define SIV512_RND4(R)                                                           \
+            do {                                                                         \
+                const __m512i kr_ = _mm512_broadcast_i32x4(rk[R]);                       \
+                s0 = _mm512_aesenc_epi128(s0, kr_);                                      \
+                s1 = _mm512_aesenc_epi128(s1, kr_);                                      \
+                s2 = _mm512_aesenc_epi128(s2, kr_);                                      \
+                s3 = _mm512_aesenc_epi128(s3, kr_);                                      \
+            } while (0)
+        #define SIV512_FIN4()                                                            \
+            do {                                                                         \
+                if constexpr (Rounds == 14) {                                            \
+                    SIV512_RND4(10); SIV512_RND4(11);                                    \
+                    SIV512_RND4(12); SIV512_RND4(13);                                    \
+                }                                                                        \
+                const __m512i kl_ = _mm512_broadcast_i32x4(rk[Rounds]);                  \
+                s0 = _mm512_aesenclast_epi128(s0, kl_);                                  \
+                s1 = _mm512_aesenclast_epi128(s1, kl_);                                  \
+                s2 = _mm512_aesenclast_epi128(s2, kl_);                                  \
+                s3 = _mm512_aesenclast_epi128(s3, kl_);                                  \
+            } while (0)
+
+        std::size_t off = 0;
+        __m512i s0, s1, s2, s3;
+        SIV512_NEXT4();
+        #pragma clang loop unroll(full)
+        for (int r = 1; r < 10; ++r) SIV512_RND4(r);
+        SIV512_FIN4();
+        __m512i p0 = _mm512_xor_si512(_mm512_loadu_si512(src +   0), s0);
+        __m512i p1 = _mm512_xor_si512(_mm512_loadu_si512(src +  64), s1);
+        __m512i p2 = _mm512_xor_si512(_mm512_loadu_si512(src + 128), s2);
+        __m512i p3 = _mm512_xor_si512(_mm512_loadu_si512(src + 192), s3);
+        _mm512_storeu_si512(dst +   0, p0);
+        _mm512_storeu_si512(dst +  64, p1);
+        _mm512_storeu_si512(dst + 128, p2);
+        _mm512_storeu_si512(dst + 192, p3);
+        off += 256;
+
+        while (off + 256 <= len) {
+            SIV512_NEXT4();
+            SIV512_RND4(1);
+            __m512i lo  = _mm512_clmulepi64_epi128(p3, h4321, 0x00);
+            __m512i hi  = _mm512_clmulepi64_epi128(p3, h4321, 0x11);
+            SIV512_RND4(2);
+            __m512i mid = _mm512_clmulepi64_epi128(cross512_vaes(p3), h4321x, 0x00);
+            SIV512_RND4(3);
+            lo  = _mm512_xor_si512(lo,  _mm512_clmulepi64_epi128(p2, h8765, 0x00));
+            hi  = _mm512_xor_si512(hi,  _mm512_clmulepi64_epi128(p2, h8765, 0x11));
+            SIV512_RND4(4);
+            mid = _mm512_xor_si512(mid, _mm512_clmulepi64_epi128(cross512_vaes(p2), h8765x, 0x00));
+            SIV512_RND4(5);
+            lo  = _mm512_xor_si512(lo,  _mm512_clmulepi64_epi128(p1, h12_9, 0x00));
+            hi  = _mm512_xor_si512(hi,  _mm512_clmulepi64_epi128(p1, h12_9, 0x11));
+            SIV512_RND4(6);
+            mid = _mm512_xor_si512(mid, _mm512_clmulepi64_epi128(cross512_vaes(p1), h12_9x, 0x00));
+            SIV512_RND4(7);
+            const __m512i x0 = _mm512_xor_si512(p0, _mm512_zextsi128_si512(y));
+            lo  = _mm512_xor_si512(lo,  _mm512_clmulepi64_epi128(x0, h16_13, 0x00));
+            hi  = _mm512_xor_si512(hi,  _mm512_clmulepi64_epi128(x0, h16_13, 0x11));
+            SIV512_RND4(8);
+            mid = _mm512_xor_si512(mid, _mm512_clmulepi64_epi128(cross512_vaes(x0), h16_13x, 0x00));
+            SIV512_RND4(9);
+            y = pv_reduce512_vaes(lo, mid, hi);
+            SIV512_FIN4();
+
+            p0 = _mm512_xor_si512(_mm512_loadu_si512(src + off +   0), s0);
+            p1 = _mm512_xor_si512(_mm512_loadu_si512(src + off +  64), s1);
+            p2 = _mm512_xor_si512(_mm512_loadu_si512(src + off + 128), s2);
+            p3 = _mm512_xor_si512(_mm512_loadu_si512(src + off + 192), s3);
+            _mm512_storeu_si512(dst + off +   0, p0);
+            _mm512_storeu_si512(dst + off +  64, p1);
+            _mm512_storeu_si512(dst + off + 128, p2);
+            _mm512_storeu_si512(dst + off + 192, p3);
+            off += 256;
+        }
+
+        const __m512i x0 = _mm512_xor_si512(p0, _mm512_zextsi128_si512(y));
+        const __m512i lo = _mm512_xor_si512(
+            _mm512_xor_si512(_mm512_clmulepi64_epi128(p3, h4321, 0x00), _mm512_clmulepi64_epi128(p2, h8765, 0x00)),
+            _mm512_xor_si512(_mm512_clmulepi64_epi128(p1, h12_9, 0x00), _mm512_clmulepi64_epi128(x0, h16_13, 0x00)));
+        const __m512i hi = _mm512_xor_si512(
+            _mm512_xor_si512(_mm512_clmulepi64_epi128(p3, h4321, 0x11), _mm512_clmulepi64_epi128(p2, h8765, 0x11)),
+            _mm512_xor_si512(_mm512_clmulepi64_epi128(p1, h12_9, 0x11), _mm512_clmulepi64_epi128(x0, h16_13, 0x11)));
+        const __m512i mid = _mm512_xor_si512(
+            _mm512_xor_si512(_mm512_clmulepi64_epi128(cross512_vaes(p3), h4321x, 0x00), _mm512_clmulepi64_epi128(cross512_vaes(p2), h8765x, 0x00)),
+            _mm512_xor_si512(_mm512_clmulepi64_epi128(cross512_vaes(p1), h12_9x, 0x00), _mm512_clmulepi64_epi128(cross512_vaes(x0), h16_13x, 0x00)));
+        y = pv_reduce512_vaes(lo, mid, hi);
+
+        #undef SIV512_FIN4
+        #undef SIV512_RND4
+        #undef SIV512_NEXT4
+        #undef SIV512_LOAD_H
+
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(ctr_inout), _mm512_castsi512_si128(ctr4));
+        _mm_storeu_si128(reinterpret_cast<__m128i*>(s_inout), y);
+        return off;
+    }
+
     template <int Rounds>
     __attribute__((target("avx2,vaes"), noinline))
     static std::size_t xor_ctr_le32_vaes_256(
@@ -5231,12 +5479,18 @@ void AesGcmContext::xor_ctr_le32(
 #elif defined(FSUS_X86_AES_GCM)
     const __m128i* rk = reinterpret_cast<const __m128i*>(rk_.data());
 #if defined(__clang__) || defined(__GNUC__)
-    if (len >= 128 && AesGcmX86View::vaes_available()) {
+    if (len >= 256 && AesGcmX86View::vaes512_available()) {
         off = (rounds_ == 14)
-            ? AesGcmX86View::xor_ctr_le32_vaes_256<14>(rk, ctr.data(), src, dst, len)
-            : AesGcmX86View::xor_ctr_le32_vaes_256<10>(rk, ctr.data(), src, dst, len);
+            ? AesGcmX86View::xor_ctr_le32_vaes_512<14>(rk, ctr.data(), src, dst, len)
+            : AesGcmX86View::xor_ctr_le32_vaes_512<10>(rk, ctr.data(), src, dst, len);
         c32 = read_u32_le(ctr.data());
-    } else
+    }
+    if (off + 128 <= len && AesGcmX86View::vaes_available()) {
+        off += (rounds_ == 14)
+            ? AesGcmX86View::xor_ctr_le32_vaes_256<14>(rk, ctr.data(), src + off, dst + off, len - off)
+            : AesGcmX86View::xor_ctr_le32_vaes_256<10>(rk, ctr.data(), src + off, dst + off, len - off);
+        c32 = read_u32_le(ctr.data());
+    } else if (off == 0)
 #endif
     {
         __m128i base_v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(ctr.data()));
@@ -5573,6 +5827,20 @@ bool AesGcmContext::xor_ctr_le32_polyval(
     std::uint8_t* dp = dst;
     std::size_t rem = len;
 #if defined(__clang__) || defined(__GNUC__)
+    if (rem >= 256 && AesGcmX86View::vaes512_available()) {
+        const std::size_t done512 = (rounds_ == 14)
+            ? AesGcmX86View::xor_ctr_le32_polyval_vaes_512<14>(
+                  rk, ctr_buf.data(), sp, dp, rem, h_powers.data(), s_inout.data())
+            : AesGcmX86View::xor_ctr_le32_polyval_vaes_512<10>(
+                  rk, ctr_buf.data(), sp, dp, rem, h_powers.data(), s_inout.data());
+        sp += done512;
+        dp += done512;
+        rem -= done512;
+        if (rem == 0) {
+            secure_zero_16(ctr_buf.data());
+            return true;
+        }
+    }
     if (rem >= 128 && AesGcmX86View::vaes_available()) {
         const std::size_t done = (rounds_ == 14)
             ? AesGcmX86View::xor_ctr_le32_polyval_vaes_256<14>(
@@ -6432,15 +6700,17 @@ inline void rsa_double_mod(std::uint64_t* a, const std::uint64_t* mod, std::size
     return cout;
 }
 #elif defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#if !defined(__BMI2__) || !defined(__ADX__)
+const bool kX86HasBmi2Adx = []() noexcept -> bool {
+    __builtin_cpu_init();
+    return __builtin_cpu_supports("bmi2") && __builtin_cpu_supports("adx");
+}();
+#endif
 [[nodiscard]] inline bool rsa_x86_has_bmi2_adx() noexcept {
 #if defined(__BMI2__) && defined(__ADX__)
     return true;
 #else
-    static const bool supported = []() noexcept -> bool {
-        __builtin_cpu_init();
-        return __builtin_cpu_supports("bmi2") && __builtin_cpu_supports("adx");
-    }();
-    return supported;
+    return kX86HasBmi2Adx;
 #endif
 }
 
@@ -7761,6 +8031,13 @@ inline void u256_cmov(U256& dst, const U256& src, std::uint64_t cond) noexcept {
     );
     return p256_mont_reduce(t0, t1, t2, t3, t4, t5, t6, t7);
 #else
+#if defined(__x86_64__)
+    if (rsa_x86_has_bmi2_adx()) [[likely]] {
+        U256 out;
+        fsus_p256_mont_mul_adx(out.data(), a.data(), b.data());
+        return out;
+    }
+#endif
     __extension__ using u128 = unsigned __int128;
     std::uint64_t t0, t1, t2, t3, t4, t5, t6, t7;
     u128 c = u128(a[0]) * b[0]; t0 = static_cast<std::uint64_t>(c); c >>= 64;
@@ -7852,6 +8129,13 @@ inline void u256_cmov(U256& dst, const U256& src, std::uint64_t cond) noexcept {
     );
     return p256_mont_reduce(r0, r1, r2, r3, r4, r5, r6, r7);
 #else
+#if defined(__x86_64__)
+    if (rsa_x86_has_bmi2_adx()) [[likely]] {
+        U256 out;
+        fsus_p256_mont_sqr_adx(out.data(), a.data());
+        return out;
+    }
+#endif
     __extension__ using u128 = unsigned __int128;
     // 6 off-diagonal products
     u128 c = u128(a[0]) * a[1];
@@ -7958,6 +8242,8 @@ constexpr std::uint64_t kInv62P25519 = 0x39435e50d79435e5ULL;
     std::int64_t zeta, std::uint64_t f0, std::uint64_t g0, std::int64_t uvqr[4]) noexcept {
 #if defined(__aarch64__)
     return fsus_safegcd_divsteps62_arm64(zeta, f0, g0, uvqr);
+#elif defined(__x86_64__)
+    return fsus_safegcd_divsteps62_x86(zeta, f0, g0, uvqr);
 #else
     std::int64_t u = 1, v = 0, q = 0, r = 1;
     std::uint64_t f = f0, g = g0;
@@ -8108,6 +8394,8 @@ inline void safegcd_update_de62(S62& d, S62& e, const std::int64_t t[4], const S
     for (int iter = 0; iter < 12; ++iter) {
 #if defined(__aarch64__)
         zeta = fsus_safegcd_divsteps62_vt_arm64(zeta, static_cast<std::uint64_t>(f[0]), static_cast<std::uint64_t>(g[0]), uvqr);
+#elif defined(__x86_64__)
+        zeta = fsus_safegcd_divsteps62_vt_x86(zeta, static_cast<std::uint64_t>(f[0]), static_cast<std::uint64_t>(g[0]), uvqr);
 #else
         zeta = safegcd_divsteps62(zeta, static_cast<std::uint64_t>(f[0]), static_cast<std::uint64_t>(g[0]), uvqr);
 #endif
@@ -8722,6 +9010,39 @@ struct P256BaseTable {
     }
 };
 
+#if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__))
+#if !defined(__AVX2__)
+const bool kP256X86HasAvx2 = []() noexcept -> bool {
+    __builtin_cpu_init();
+    return __builtin_cpu_supports("avx2");
+}();
+#endif
+[[nodiscard]] inline bool p256_x86_has_avx2() noexcept {
+#if defined(__AVX2__)
+    return true;
+#else
+    return kP256X86HasAvx2;
+#endif
+}
+
+template <std::size_t N>
+[[gnu::noinline]] __attribute__((target("avx2")))
+P256Affine p256_select_affine_ct_avx2(const std::array<P256Affine, N>& row, std::uint32_t abs_d) noexcept {
+    __m256i sx = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&row[0].x[0]));
+    __m256i sy = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&row[0].y[0]));
+    for (std::size_t j = 1; j < N; ++j) {
+        const std::int64_t ms = static_cast<std::int64_t>(hide_ct_mask(0ULL - static_cast<std::uint64_t>(abs_d == static_cast<std::uint32_t>(j + 1))));
+        const __m256i m = _mm256_set1_epi64x(ms);
+        sx = _mm256_blendv_epi8(sx, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&row[j].x[0])), m);
+        sy = _mm256_blendv_epi8(sy, _mm256_loadu_si256(reinterpret_cast<const __m256i*>(&row[j].y[0])), m);
+    }
+    P256Affine sel{};
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(&sel.x[0]), sx);
+    _mm256_storeu_si256(reinterpret_cast<__m256i*>(&sel.y[0]), sy);
+    return sel;
+}
+#endif
+
 template <std::size_t N>
 [[nodiscard]] inline P256Affine p256_select_affine_ct(const std::array<P256Affine, N>& row, std::uint32_t abs_d) noexcept {
 #if defined(__aarch64__) || defined(__ARM_NEON)
@@ -8743,6 +9064,11 @@ template <std::size_t N>
     vst1q_u64(&sel.y[2], sy1);
     return sel;
 #elif defined(__x86_64__) || defined(_M_X64)
+#if defined(__clang__) || defined(__GNUC__)
+    if (p256_x86_has_avx2()) [[likely]] {
+        return p256_select_affine_ct_avx2(row, abs_d);
+    }
+#endif
     __m128i sx0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(&row[0].x[0]));
     __m128i sx1 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(&row[0].x[2]));
     __m128i sy0 = _mm_loadu_si128(reinterpret_cast<const __m128i*>(&row[0].y[0]));

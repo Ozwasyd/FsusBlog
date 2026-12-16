@@ -749,6 +749,35 @@ void wots_chain(
     return cnt;
 }
 
+#if defined(__x86_64__)
+[[nodiscard]] std::size_t pick_longest_chains_8(
+    const std::uint32_t pos[kLen],
+    const std::uint32_t target[kLen],
+    std::uint32_t out_idx[8]) noexcept {
+    std::uint32_t best_rem[8]{};
+    std::size_t cnt = 0;
+    for (std::uint32_t c = 0; c < kLen; ++c) {
+        if (pos[c] >= target[c]) continue;
+        const std::uint32_t rem = target[c] - pos[c];
+        if (cnt < 8) {
+            out_idx[cnt] = c;
+            best_rem[cnt] = rem;
+            ++cnt;
+        } else {
+            std::size_t min_k = 0;
+            for (std::size_t j = 1; j < 8; ++j) {
+                if (best_rem[j] < best_rem[min_k]) min_k = j;
+            }
+            if (rem > best_rem[min_k]) {
+                best_rem[min_k] = rem;
+                out_idx[min_k] = c;
+            }
+        }
+    }
+    return cnt;
+}
+#endif
+
 void wots_base16_lengths(const std::uint8_t msg[kN], std::uint32_t lengths[kLen]) noexcept {
     std::uint32_t csum = 0;
     for (std::size_t i = 0; i < kN; ++i) {
@@ -896,8 +925,23 @@ void wots_sign(
     adrs_set_type_and_clear(hash_adrs, kAdrsWotsHash);
     adrs_set_keypair(hash_adrs, adrs_get_keypair(base_adrs));
 
-    // Batch all 51 initial PRF derivations 4-way!
+    // Batch all 51 initial PRF derivations (8-way AVX-512 on x86_64, 4-way otherwise)!
     Node dummy{};
+#if defined(__x86_64__)
+    if (slh_x86_has_avx512f()) {
+        for (std::uint32_t c = 0; c < kLen; c += 8) {
+            Adrs pa[8] = {sk_adrs, sk_adrs, sk_adrs, sk_adrs, sk_adrs, sk_adrs, sk_adrs, sk_adrs};
+            const std::uint8_t* in_p[8];
+            std::uint8_t* out_p[8];
+            for (std::uint32_t j = 0; j < 8; ++j) {
+                adrs_set_chain(pa[j], (c + j < kLen) ? (c + j) : (kLen - 1));
+                in_p[j] = sk_seed;
+                out_p[j] = (c + j < kLen) ? (out_sig + (c + j) * kN) : dummy.data();
+            }
+            slh_shake256_x8_80_24_avx512(pk_seed, pa, in_p, out_p);
+        }
+    } else
+#endif
     for (std::uint32_t c = 0; c < 52; c += 4) {
         Adrs pa[4] = {sk_adrs, sk_adrs, sk_adrs, sk_adrs};
         for (std::uint32_t j = 0; j < 4; ++j) {
@@ -911,7 +955,7 @@ void wots_sign(
     }
     sec::secure_zero(dummy);
 
-    // Step active chains using register-resident ARM64 multi-step pairing or 4-way longest-remaining-first!
+    // Step active chains using ARM64 multi-step pairing, x86_64 8-way AVX-512 LPT, or 4-way LPT!
     std::uint32_t pos[kLen]{};
 #if defined(__aarch64__)
 #if !defined(__ARM_FEATURE_SHA3)
@@ -920,6 +964,33 @@ void wots_sign(
     {
         wots_advance_chains_arm64(pk_seed, hash_adrs, out_sig, pos, lengths, false);
         return;
+    }
+#elif defined(__x86_64__)
+    if (slh_x86_has_avx512f()) {
+        for (;;) {
+            std::uint32_t active8[8];
+            const std::size_t n_act8 = pick_longest_chains_8(pos, lengths, active8);
+            if (n_act8 < 5) break;
+            Adrs ha[8] = {hash_adrs, hash_adrs, hash_adrs, hash_adrs, hash_adrs, hash_adrs, hash_adrs, hash_adrs};
+            Node sink{};
+            const std::uint8_t* in_p[8];
+            std::uint8_t* out_p[8];
+            for (std::size_t j = 0; j < 8; ++j) {
+                if (j < n_act8) {
+                    adrs_set_chain(ha[j], active8[j]);
+                    adrs_set_hash(ha[j], pos[active8[j]]++);
+                    in_p[j] = out_sig + active8[j] * kN;
+                    out_p[j] = out_sig + active8[j] * kN;
+                } else {
+                    adrs_set_chain(ha[j], active8[0]);
+                    adrs_set_hash(ha[j], 0);
+                    in_p[j] = sink.data();
+                    out_p[j] = sink.data();
+                }
+            }
+            slh_shake256_x8_80_24_avx512(pk_seed, ha, in_p, out_p);
+            sec::secure_zero(sink);
+        }
     }
 #endif
     for (;;) {
@@ -998,6 +1069,32 @@ void wots_pk_from_sig(
             fsus_slh_wots_verify_x3_arm64(pk_seed, hash_adrs.data(), tmp.data(), packed, n_act);
         }
         done = true;
+    }
+#elif defined(__x86_64__)
+    if (slh_x86_has_avx512f()) {
+        for (;;) {
+            std::uint32_t active8[8];
+            const std::size_t n_act8 = pick_longest_chains_8(pos, targets, active8);
+            if (n_act8 < 5) break;
+            Adrs ha[8] = {hash_adrs, hash_adrs, hash_adrs, hash_adrs, hash_adrs, hash_adrs, hash_adrs, hash_adrs};
+            Node sink{};
+            const std::uint8_t* in_p[8];
+            std::uint8_t* out_p[8];
+            for (std::size_t j = 0; j < 8; ++j) {
+                if (j < n_act8) {
+                    adrs_set_chain(ha[j], active8[j]);
+                    adrs_set_hash(ha[j], pos[active8[j]]++);
+                    in_p[j] = tmp.data() + active8[j] * kN;
+                    out_p[j] = tmp.data() + active8[j] * kN;
+                } else {
+                    adrs_set_chain(ha[j], active8[0]);
+                    adrs_set_hash(ha[j], 0);
+                    in_p[j] = sink.data();
+                    out_p[j] = sink.data();
+                }
+            }
+            slh_shake256_x8_80_24_avx512(pk_seed, ha, in_p, out_p);
+        }
     }
 #endif
     while (!done) {
