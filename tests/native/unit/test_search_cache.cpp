@@ -62,6 +62,19 @@ void check_snippet_window_boundaries() {
     check(hit.snippet_field == wire::PublicSearchSnippetField::Title && hit.snippet == docs[0].title() &&
           hit.highlights == std::vector<wire::PublicSearchHighlight>{{3, 10}},
           "A miss in ASCII summary and body falls back to the Unicode title with UTF-16 highlight positions");
+
+    // Regression guard: ASCII word immediately followed by UTF-8 bytes without whitespace (0xFF fold LUT)
+    // must bail to the UTF-8 snippet extractor so UTF-16 highlight offsets and CJK tokens match accurately.
+    std::array<contracts::PublishedArticleRecord, 1> mixed_docs{};
+    mixed_docs[0].id = 3;
+    set_revision_text(mixed_docs[0], "Mixed Title", "prefix hello世界 suffix", {});
+    contracts::PublicSearchEngine mixed_engine;
+    mixed_engine.build(1, mixed_docs, false, false);
+    const auto mixed = mixed_engine.search_page("hello suffix", {}, {}, false, 0, 1);
+    require(mixed.page_hits.size() == 1, "Mixed ASCII+UTF-8 adjacent token query matches");
+    check(mixed.page_hits[0].snippet_field == wire::PublicSearchSnippetField::Body &&
+          mixed.page_hits[0].highlights == std::vector<wire::PublicSearchHighlight>{{7, 12}, {15, 21}},
+          "Adjacent ASCII+CJK words produce exact UTF-16 highlight spans without ASCII fast-path corruption");
 }
 
 void check_search_frame_gzip_cache(contracts::PublicSearchEngine& engine) {

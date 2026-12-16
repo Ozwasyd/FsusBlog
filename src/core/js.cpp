@@ -2,6 +2,9 @@ module;
 
 #if defined(__aarch64__) || defined(__ARM_NEON)
 #include <arm_neon.h>
+#if defined(__ARM_FEATURE_CRC32)
+#include <arm_acle.h>
+#endif
 #elif defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
 #endif
@@ -932,6 +935,22 @@ struct NfaProgram {
 };
 
 struct FastRegExp {
+    static constexpr std::uint8_t kFlagFastAlts = 1u << 0;
+    static constexpr std::uint8_t kFlagIcase    = 1u << 1;
+    static constexpr std::uint8_t kFlagUnanch   = 1u << 2;
+    static constexpr std::uint8_t kFlagInlineCi = 1u << 3; // 1..2 unanchored icase branches with 1 <= len <= 8
+
+    struct InlineBranch {
+        std::uint64_t mask8 = 0;
+        std::uint64_t n0_8 = 0;
+        std::uint64_t needle_word = 0;
+        std::uint64_t needle_case_mask = 0;
+        std::uint64_t needle_len_mask = 0;
+        std::uint8_t len = 0;
+        std::uint8_t n0 = 0;
+        std::uint8_t first_mask = 0;
+    };
+
     struct Branch {
         std::string needle;
         bool anchor_start = false;
@@ -943,12 +962,75 @@ struct FastRegExp {
         std::uint64_t needle_case_mask = 0;
         std::uint64_t needle_len_mask = 0;
     };
-    std::string source;
+
+    // Hot inline metadata packed at offset 0 (first 2 L1d cache lines: zero vector/string chase!)
+    std::uint8_t fast_flags = 0;
+    std::uint8_t inline_count = 0;
     bool icase = false;
     bool use_fast_alts = false;
     bool all_unanchored = false;
+    InlineBranch inline_branches[2]{};
+    std::string source;
     std::vector<Branch> branches;
     NfaProgram nfa;
+
+    [[nodiscard]] [[gnu::always_inline]] static inline bool ascii_ci_contains_inline(
+        const std::uint8_t* hp, std::size_t n, const InlineBranch& b) noexcept {
+        const std::size_t m = b.len;
+        if (m > n) return false;
+        const std::uint8_t n0 = b.n0;
+        const std::size_t limit = n - m;
+        auto match_at = [&](std::size_t pos) noexcept -> bool {
+            if constexpr (std::endian::native == std::endian::little) {
+                if (m == 1) return true;
+                if (m == 2) {
+                    std::uint16_t w2;
+                    std::memcpy(&w2, hp + pos, 2);
+                    return static_cast<std::uint16_t>(w2 | static_cast<std::uint16_t>(b.needle_case_mask)) ==
+                           static_cast<std::uint16_t>(b.needle_word);
+                }
+                if (m == 4) {
+                    std::uint32_t w4;
+                    std::memcpy(&w4, hp + pos, 4);
+                    return (w4 | static_cast<std::uint32_t>(b.needle_case_mask)) ==
+                           static_cast<std::uint32_t>(b.needle_word);
+                }
+                if (pos + 8 <= n) {
+                    std::uint64_t w8;
+                    std::memcpy(&w8, hp + pos, 8);
+                    return ((w8 | b.needle_case_mask) & b.needle_len_mask) == b.needle_word;
+                }
+            }
+            for (std::size_t j = 1; j < m; ++j) {
+                const std::uint8_t exp_c = static_cast<std::uint8_t>(b.needle_word >> (j * 8));
+                if (kAsciiLowerLut[hp[pos + j]] != exp_c) return false;
+            }
+            return true;
+        };
+        std::size_t i = 0;
+        if constexpr (std::endian::native == std::endian::little) {
+            if (limit >= 7) {
+                const std::uint64_t mask8 = b.mask8;
+                const std::uint64_t n0_8 = b.n0_8;
+                for (; i + 7 <= limit; i += 8) {
+                    std::uint64_t w;
+                    std::memcpy(&w, hp + i, 8);
+                    const std::uint64_t x = (w | mask8) ^ n0_8;
+                    std::uint64_t hits = (x - 0x0101010101010101ULL) & ~x & 0x8080808080808080ULL;
+                    while (hits != 0) {
+                        const std::size_t pos = i + (static_cast<std::size_t>(std::countr_zero(hits)) >> 3);
+                        if (match_at(pos)) return true;
+                        hits &= hits - 1ULL;
+                    }
+                }
+            }
+        }
+        for (; i <= limit; ++i) {
+            if ((hp[i] | b.first_mask) != n0) continue;
+            if (match_at(i)) return true;
+        }
+        return false;
+    }
 
     [[nodiscard]] [[gnu::always_inline]] static inline bool ascii_ci_contains_branch(std::string_view hay, const Branch& b) noexcept {
         const std::size_t m = b.needle.size();
@@ -1134,6 +1216,28 @@ struct FastRegExp {
                 if (br.anchor_start || br.anchor_end) { unanchored = false; break; }
             }
             re->all_unanchored = unanchored;
+            re->fast_flags = kFlagFastAlts | (icase ? kFlagIcase : 0u) | (unanchored ? kFlagUnanch : 0u);
+            if (icase && unanchored && !brs.empty() && brs.size() <= 2) {
+                bool all_short = true;
+                for (const auto& br : brs) {
+                    if (br.needle.empty() || br.needle.size() > 8) { all_short = false; break; }
+                }
+                if (all_short) {
+                    re->inline_count = static_cast<std::uint8_t>(brs.size());
+                    for (std::size_t bi = 0; bi < brs.size(); ++bi) {
+                        auto& ib = re->inline_branches[bi];
+                        ib.mask8 = brs[bi].mask8;
+                        ib.n0_8 = brs[bi].n0_8;
+                        ib.needle_word = brs[bi].needle_word;
+                        ib.needle_case_mask = brs[bi].needle_case_mask;
+                        ib.needle_len_mask = brs[bi].needle_len_mask;
+                        ib.len = static_cast<std::uint8_t>(brs[bi].needle.size());
+                        ib.n0 = static_cast<std::uint8_t>(brs[bi].needle[0]);
+                        ib.first_mask = brs[bi].first_mask;
+                    }
+                    re->fast_flags |= kFlagInlineCi;
+                }
+            }
             re->branches = std::move(brs);
             return re;
         }
@@ -1145,6 +1249,70 @@ struct FastRegExp {
 [[nodiscard]] inline std::uint64_t js_hash_str(std::string_view sv) noexcept {
     const char* p = sv.data();
     std::size_t n = sv.size();
+#if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
+    std::uint32_t c0 = static_cast<std::uint32_t>(n ^ 0x9E3779B9u);
+    std::uint32_t c1 = 0x85EBCA6Bu;
+    while (n >= 16) {
+        std::uint64_t w0, w1;
+        std::memcpy(&w0, p, 8);
+        std::memcpy(&w1, p + 8, 8);
+        c0 = __crc32cd(c0, w0);
+        c1 = __crc32cd(c1, w1);
+        p += 16;
+        n -= 16;
+    }
+    if (n >= 8) {
+        std::uint64_t w0;
+        std::memcpy(&w0, p, 8);
+        c0 = __crc32cd(c0, w0);
+        p += 8;
+        n -= 8;
+    }
+    if (n >= 4) {
+        std::uint32_t w4;
+        std::memcpy(&w4, p, 4);
+        c1 = __crc32cw(c1, w4);
+        p += 4;
+        n -= 4;
+    }
+    while (n > 0) {
+        c0 = __crc32cb(c0, static_cast<std::uint8_t>(*p++));
+        --n;
+    }
+    std::uint64_t h = (static_cast<std::uint64_t>(c0) << 32) | c1;
+    h ^= (h >> 30);
+    h *= 0xBF58476D1CE4E5B9ULL;
+    h ^= (h >> 27);
+    return h ? h : 1ULL;
+#elif (defined(__x86_64__) || defined(_M_X64)) && defined(__SSE4_2__)
+    std::uint64_t c0 = static_cast<std::uint64_t>(n) ^ 0x9E3779B97F4A7C15ULL;
+    std::uint64_t c1 = 0x85EBCA6B85EBCA6BULL;
+    while (n >= 16) {
+        std::uint64_t w0, w1;
+        std::memcpy(&w0, p, 8);
+        std::memcpy(&w1, p + 8, 8);
+        c0 = _mm_crc32_u64(c0, w0);
+        c1 = _mm_crc32_u64(c1, w1);
+        p += 16;
+        n -= 16;
+    }
+    if (n >= 8) {
+        std::uint64_t w0;
+        std::memcpy(&w0, p, 8);
+        c0 = _mm_crc32_u64(c0, w0);
+        p += 8;
+        n -= 8;
+    }
+    while (n > 0) {
+        c0 = _mm_crc32_u8(static_cast<std::uint32_t>(c0), static_cast<std::uint8_t>(*p++));
+        --n;
+    }
+    std::uint64_t h = (c0 << 32) ^ c1;
+    h ^= (h >> 30);
+    h *= 0xBF58476D1CE4E5B9ULL;
+    h ^= (h >> 27);
+    return h ? h : 1ULL;
+#else
     std::uint64_t h = 0x9E3779B97F4A7C15ULL ^ (static_cast<std::uint64_t>(n) * 0xBF58476D1CE4E5B9ULL);
     while (n >= 8) {
         std::uint64_t w;
@@ -1161,6 +1329,7 @@ struct FastRegExp {
     h *= 0xBF58476D1CE4E5B9ULL;
     h ^= (h >> 27);
     return h ? h : 1ULL;
+#endif
 }
 
 struct JsRegExpCache {
@@ -1588,6 +1757,7 @@ enum class Op : std::uint8_t {
     ExitViaTry,      // unwind a tries for break/continue -> sbx target_pc
     JmpNeqK,         // if (!js_strict_eq(R[a], K[b])) pc += int16_t(c)
     JmpNeqImm,       // if (!js_strict_eq(R[a], int16_t(b))) pc += int16_t(c)
+    JmpEqImm,        // if (js_strict_eq(R[a], int16_t(b))) pc += int16_t(c)
     JmpGtK,          // if (!(R[a] <= K[b])) pc += int16_t(c)
     JmpGtImm,        // if (!(R[a] <= int16_t(b))) pc += int16_t(c)
     JmpModNeq0,      // if (js_fmod(R[a], K[b]) != 0.0) pc += int16_t(c)
@@ -1597,9 +1767,15 @@ enum class Op : std::uint8_t {
     Throw,           // throw JsError(R[a].to_str())
 };
 
+#if defined(__clang__) && __has_attribute(preserve_none)
+#define JS_PRESERVE_NONE __attribute__((preserve_none))
+#else
+#define JS_PRESERVE_NONE
+#endif
+
 struct JsVmState;
 struct JsThreadedInstr;
-using JsOpHandler = void (*)(
+using JsOpHandler = void (JS_PRESERVE_NONE *)(
     const JsThreadedInstr* ip,
     JsVal* regs,
     const JsVal* consts,
@@ -2600,6 +2776,108 @@ void collect_js_nested_idents_stmt(const Stmt& s, bool inside_fn, JsFlatNameSet&
     return true;
 }
 
+bool is_js_expr_only_direct_1arg(const Expr& e, std::string_view name) noexcept;
+bool is_js_stmt_only_direct_1arg(const Stmt& s, std::string_view name) noexcept;
+bool is_js_stmts_only_direct_1arg(std::span<const StmtPtr> stmts, std::string_view name) noexcept;
+
+bool is_js_expr_only_direct_1arg(const Expr& e, std::string_view name) noexcept {
+    switch (e.kind) {
+        case Expr::Kind::Lit:
+            return true;
+        case Expr::Kind::Ident:
+            return e.text != name;
+        case Expr::Kind::ObjLit:
+            for (const auto& [k, v] : e.obj_entries) {
+                if (v && !is_js_expr_only_direct_1arg(*v, name)) return false;
+            }
+            return true;
+        case Expr::Kind::ArrLit:
+            for (const auto& it : e.list) {
+                if (it && !is_js_expr_only_direct_1arg(*it, name)) return false;
+            }
+            return true;
+        case Expr::Kind::FnExpr:
+            return false; // conservatively bail on nested closures
+        case Expr::Kind::Member:
+        case Expr::Kind::OptMember:
+        case Expr::Kind::Unary:
+        case Expr::Kind::Postfix:
+            return !e.a || is_js_expr_only_direct_1arg(*e.a, name);
+        case Expr::Kind::Index:
+        case Expr::Kind::Binary:
+        case Expr::Kind::Assign:
+            return (!e.a || is_js_expr_only_direct_1arg(*e.a, name)) &&
+                   (!e.b || is_js_expr_only_direct_1arg(*e.b, name));
+        case Expr::Kind::Cond:
+            return (!e.a || is_js_expr_only_direct_1arg(*e.a, name)) &&
+                   (!e.b || is_js_expr_only_direct_1arg(*e.b, name)) &&
+                   (!e.c || is_js_expr_only_direct_1arg(*e.c, name));
+        case Expr::Kind::Call: {
+            const bool is_direct = (e.a && e.a->kind == Expr::Kind::Ident && e.a->text == name);
+            if (is_direct) {
+                if (e.list.size() != 1) return false;
+            } else {
+                if (e.a && !is_js_expr_only_direct_1arg(*e.a, name)) return false;
+            }
+            for (const auto& arg : e.list) {
+                if (arg && !is_js_expr_only_direct_1arg(*arg, name)) return false;
+            }
+            return true;
+        }
+    }
+    return false;
+}
+
+bool is_js_stmt_only_direct_1arg(const Stmt& s, std::string_view name) noexcept {
+    switch (s.kind) {
+        case Stmt::Kind::Block:
+            return is_js_stmts_only_direct_1arg(s.block, name);
+        case Stmt::Kind::VarDecl:
+            return !s.expr || is_js_expr_only_direct_1arg(*s.expr, name);
+        case Stmt::Kind::ExprStmt:
+        case Stmt::Kind::ReturnStmt:
+        case Stmt::Kind::ThrowStmt:
+        case Stmt::Kind::ExportDefault:
+            return !s.expr || is_js_expr_only_direct_1arg(*s.expr, name);
+        case Stmt::Kind::IfStmt:
+            return (!s.expr || is_js_expr_only_direct_1arg(*s.expr, name)) &&
+                   (!s.then_s || is_js_stmt_only_direct_1arg(*s.then_s, name)) &&
+                   (!s.else_s || is_js_stmt_only_direct_1arg(*s.else_s, name));
+        case Stmt::Kind::WhileStmt:
+        case Stmt::Kind::DoWhileStmt:
+            return (!s.expr || is_js_expr_only_direct_1arg(*s.expr, name)) &&
+                   (!s.then_s || is_js_stmt_only_direct_1arg(*s.then_s, name));
+        case Stmt::Kind::ForClassicStmt: {
+            if (s.init_s && !is_js_stmt_only_direct_1arg(*s.init_s, name)) return false;
+            if (s.init_s && s.init_s->kind == Stmt::Kind::VarDecl && s.init_s->name == name) return true;
+            return (!s.expr || is_js_expr_only_direct_1arg(*s.expr, name)) &&
+                   (!s.expr2 || is_js_expr_only_direct_1arg(*s.expr2, name)) &&
+                   (!s.then_s || is_js_stmt_only_direct_1arg(*s.then_s, name));
+        }
+        case Stmt::Kind::ForOfStmt:
+        case Stmt::Kind::ForInStmt:
+            if (s.expr && !is_js_expr_only_direct_1arg(*s.expr, name)) return false;
+            if (s.name == name) return true;
+            return !s.then_s || is_js_stmt_only_direct_1arg(*s.then_s, name);
+        case Stmt::Kind::TryStmt:
+            return (!s.then_s || is_js_stmt_only_direct_1arg(*s.then_s, name)) &&
+                   (s.name == name || !s.else_s || is_js_stmt_only_direct_1arg(*s.else_s, name)) &&
+                   (!s.finally_s || is_js_stmt_only_direct_1arg(*s.finally_s, name));
+        case Stmt::Kind::BreakStmt:
+        case Stmt::Kind::ContinueStmt:
+            return true;
+    }
+    return false;
+}
+
+bool is_js_stmts_only_direct_1arg(std::span<const StmtPtr> stmts, std::string_view name) noexcept {
+    for (const auto& sp : stmts) {
+        if (!is_js_stmt_only_direct_1arg(*sp, name)) return false;
+        if (sp->kind == Stmt::Kind::VarDecl && sp->name == name) return true; // shadowed in this block
+    }
+    return true;
+}
+
 struct JsCompiler {
     JsCompiler* parent = nullptr;
     std::shared_ptr<JsProto> proto = std::make_shared<JsProto>();
@@ -2707,7 +2985,7 @@ struct JsCompiler {
     void patch_jmp(std::size_t jmp_pc, std::size_t target_pc) {
         std::int32_t offset = static_cast<std::int32_t>(target_pc) - static_cast<std::int32_t>(jmp_pc + 1);
         const Op op = proto->code[jmp_pc].op;
-        if (op == Op::JmpNeqK || op == Op::JmpNeqImm || op == Op::JmpGtK || op == Op::JmpGtImm ||
+        if (op == Op::JmpNeqK || op == Op::JmpNeqImm || op == Op::JmpEqImm || op == Op::JmpGtK || op == Op::JmpGtImm ||
             op == Op::JmpModNeq0 || op == Op::JmpRegExpTestFalse ||
             op == Op::ForIncLeK || op == Op::ForIncLeImm) {
             if (offset < -32768 || offset > 32767) throw JsError("Branch offset out of range");
@@ -3277,12 +3555,18 @@ struct JsCompiler {
         }
     }
 
-    void compile_stmt(const Stmt& s) {
+    void compile_stmt_list(std::span<const StmtPtr> list) {
+        for (std::size_t i = 0; i < list.size(); ++i) {
+            compile_stmt(*list[i], list.subspan(i + 1));
+        }
+    }
+
+    void compile_stmt(const Stmt& s, std::span<const StmtPtr> trailing = {}) {
         const std::uint16_t saved = next_reg;
         switch (s.kind) {
             case Stmt::Kind::Block:
                 push_scope();
-                for (const auto& st : s.block) compile_stmt(*st);
+                compile_stmt_list(s.block);
                 pop_scope();
                 return;
             case Stmt::Kind::VarDecl: {
@@ -3298,11 +3582,16 @@ struct JsCompiler {
                         emit(Op::StoreBox, lv.slot, tr);
                         next_reg = sv;
                     } else {
-                        compile_expr_to(*s.expr, lv.slot);
                         bool param_mut = false;
-                        if (s.is_const && check_js_inlineable_leaf_fn(*s.expr, s.name, param_mut)) {
+                        const bool inlineable = s.is_const && check_js_inlineable_leaf_fn(*s.expr, s.name, param_mut);
+                        if (inlineable) {
                             locals[lv_idx].inline_leaf = s.expr.get();
                             locals[lv_idx].inline_leaf_param_assigned = param_mut;
+                        }
+                        // Dead closure elision: if `const fn = ...` is only ever called directly with 1 arg,
+                        // skip compiling sub_proto and emitting Op::Closure!
+                        if (!inlineable || !is_js_stmts_only_direct_1arg(trailing, s.name)) {
+                            compile_expr_to(*s.expr, lv.slot);
                         }
                     }
                     return;
@@ -3399,6 +3688,27 @@ struct JsCompiler {
                 return;
             }
             case Stmt::Kind::IfStmt: {
+                // Inverted single-instruction break/continue guard: `if (x === imm16) break/continue;`
+                if (!s.else_s && !loops.empty() && try_depth == loops.back().try_depth && s.then_s &&
+                    s.expr && s.expr->kind == Expr::Kind::Binary &&
+                    (s.expr->text == "===" || s.expr->text == "==") &&
+                    s.expr->b && s.expr->b->kind == Expr::Kind::Lit) {
+                    const Stmt* leaf_then = s.then_s.get();
+                    if (leaf_then->kind == Stmt::Kind::Block && leaf_then->block.size() == 1) {
+                        leaf_then = leaf_then->block[0].get();
+                    }
+                    if (leaf_then->kind == Stmt::Kind::BreakStmt || leaf_then->kind == Stmt::Kind::ContinueStmt) {
+                        std::int16_t imm16 = 0;
+                        if (try_js_exact_i16(s.expr->b->lit, imm16)) {
+                            const std::uint16_t lr = compile_expr_any(*s.expr->a);
+                            next_reg = saved;
+                            const std::size_t j = emit(Op::JmpEqImm, lr, static_cast<std::uint16_t>(imm16), 0);
+                            if (leaf_then->kind == Stmt::Kind::BreakStmt) loops.back().break_jmps.push_back(j);
+                            else loops.back().continue_jmps.push_back(j);
+                            return;
+                        }
+                    }
+                }
                 const bool prev_tail = inline_ret ? inline_ret->at_tail : false;
                 if (inline_ret) inline_ret->at_tail = false;
                 std::size_t jf = emit_cond_jmp_false(*s.expr);
@@ -3468,6 +3778,10 @@ struct JsCompiler {
                         fused_is_imm = try_js_exact_i16(s.expr->b->lit, fused_imm16);
                         if (!fused_is_imm) fused_lim_k = add_const(s.expr->b->lit);
                         fused_is_lt = (s.expr->text == "<");
+                        if (fused_is_imm && fused_is_lt && fused_imm16 > std::numeric_limits<std::int16_t>::min()) {
+                            fused_imm16 = static_cast<std::int16_t>(fused_imm16 - 1);
+                            fused_is_lt = false;
+                        }
                     }
                 }
                 if (fused_for) {
@@ -3645,7 +3959,7 @@ struct JsCompiler {
             std::uint16_t rr = compile_expr_any(*expr_body);
             emit(Op::Return, rr, 1);
         } else {
-            for (const auto& st : body) compile_stmt(*st);
+            compile_stmt_list(body);
             emit(Op::Return, 0, 0);
         }
         // Detect zero-side-effect pure static plugin module:
@@ -4624,7 +4938,7 @@ struct JsVmState {
     return st->reload_steps();
 }
 
-[[gnu::noinline, gnu::cold]] static void op_StepCheck_slow(JS_DISPATCH_ARGS) {
+[[gnu::noinline, gnu::cold]] static void JS_PRESERVE_NONE op_StepCheck_slow(JS_DISPATCH_ARGS) {
     (void)ins_raw;
     steps_rem = js_slow_step_check(st, steps_rem);
     JS_NEXT();
@@ -4653,13 +4967,13 @@ struct JsVmState {
     }
 }
 
-[[gnu::noinline, gnu::cold]] static void op_GetGlobal_slow(JS_DISPATCH_ARGS) {
+[[gnu::noinline, gnu::cold]] static void JS_PRESERVE_NONE op_GetGlobal_slow(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     st->sync_steps(steps_rem);
     throw JsError("ReferenceError: " + st->pr->names[ins.b & 0x7FFFu]);
 }
 
-[[gnu::noinline]] static void op_Add_slow(JS_DISPATCH_ARGS) {
+[[gnu::noinline]] static void JS_PRESERVE_NONE op_Add_slow(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const JsVal l = regs[ins.b];
     const JsVal r = (ins.op == Op::AddImm)
@@ -4709,7 +5023,7 @@ struct JsVmState {
     JS_NEXT();
 }
 
-[[gnu::noinline]] static void op_Mod_slow(JS_DISPATCH_ARGS) {
+[[gnu::noinline]] static void JS_PRESERVE_NONE op_Mod_slow(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const double ld = regs[ins.b].is_num() ? regs[ins.b].as_num_unchecked() : 0.0;
     const double rd = (ins.op == Op::ModK)
@@ -4719,7 +5033,7 @@ struct JsVmState {
     JS_NEXT();
 }
 
-[[gnu::noinline]] static void op_Eq_slow(JS_DISPATCH_ARGS) {
+[[gnu::noinline]] static void JS_PRESERVE_NONE op_Eq_slow(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     if (ins.op == Op::EqK) regs[ins.a].set_bool(js_strict_eq(regs[ins.b], consts[ins.c]));
     else if (ins.op == Op::Neq) regs[ins.a].set_bool(!js_strict_eq(regs[ins.b], regs[ins.c]));
@@ -4727,13 +5041,13 @@ struct JsVmState {
     JS_NEXT();
 }
 
-[[gnu::noinline]] static void op_JmpNeqK_slow(JS_DISPATCH_ARGS) {
+[[gnu::noinline]] static void JS_PRESERVE_NONE op_JmpNeqK_slow(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     if (!js_strict_eq(regs[ins.a], consts[ins.b])) ip += static_cast<std::int16_t>(ins.c);
     JS_NEXT();
 }
 
-[[gnu::noinline]] static void op_JmpModNeq0_slow(JS_DISPATCH_ARGS) {
+[[gnu::noinline]] static void JS_PRESERVE_NONE op_JmpModNeq0_slow(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const double ld = regs[ins.a].is_num() ? regs[ins.a].as_num_unchecked() : 0.0;
     const JsFastModK fm = st->fastmod[ins.b];
@@ -4749,7 +5063,7 @@ struct JsVmState {
     JS_NEXT();
 }
 
-[[gnu::noinline]] static void op_ForIncLeK_slow(JS_DISPATCH_ARGS) {
+[[gnu::noinline]] static void JS_PRESERVE_NONE op_ForIncLeK_slow(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const double cur = (regs[ins.a].is_num() ? regs[ins.a].as_num_unchecked() : 0.0) + 1.0;
     regs[ins.a].set_num(cur);
@@ -4767,7 +5081,7 @@ struct JsVmState {
     JS_NEXT();
 }
 
-[[gnu::noinline]] static void op_JmpRegExpTestFalse_slow(JS_DISPATCH_ARGS) {
+[[gnu::noinline]] static void JS_PRESERVE_NONE op_JmpRegExpTestFalse_slow(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     JsVmFrame* cf = st->cf;
     const JsVal recv = regs[ins.a];
@@ -4835,7 +5149,7 @@ struct JsVmState {
     JS_NEXT();
 }
 
-[[gnu::noinline]] static void op_RetArithImm_slow(JS_DISPATCH_ARGS) {
+[[gnu::noinline]] static void JS_PRESERVE_NONE op_RetArithImm_slow(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const JsVal l = regs[ins.a];
     const std::int32_t imm = static_cast<std::int16_t>(ins.b);
@@ -4893,7 +5207,7 @@ struct JsVmState {
     JS_NEXT();
 }
 
-[[gnu::noinline]] static void op_Call_slow(JS_DISPATCH_ARGS) {
+[[gnu::noinline]] static void JS_PRESERVE_NONE op_Call_slow(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     js_clear_owned_range(st, ins.a, static_cast<std::uint16_t>(ins.b + 1));
     const JsVal callee = regs[ins.a];
@@ -4942,7 +5256,7 @@ struct JsVmState {
     JS_NEXT();
 }
 
-[[gnu::noinline]] static void op_Call1_slow(JS_DISPATCH_ARGS) {
+[[gnu::noinline]] static void JS_PRESERVE_NONE op_Call1_slow(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     js_clear_owned(st, ins.a);
     js_clear_owned(st, ins.b);
@@ -4985,7 +5299,7 @@ struct JsVmState {
     JS_NEXT();
 }
 
-[[gnu::noinline]] static void op_CallMethod0_trim_slow(JS_DISPATCH_ARGS) {
+[[gnu::noinline]] static void JS_PRESERVE_NONE op_CallMethod0_trim_slow(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const JsVal recv = regs[ins.b];
     const std::string& s = recv.as_str_unchecked();
@@ -5000,7 +5314,7 @@ struct JsVmState {
     JS_NEXT();
 }
 
-[[gnu::noinline]] static void op_CallMethod1_test_icase(JS_DISPATCH_ARGS) {
+[[gnu::noinline]] static void JS_PRESERVE_NONE op_CallMethod1_test_icase(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const FastRegExp* re = regs[ins.b].as_obj_unchecked()->regex_ptr;
     const std::string& s = regs[ins.c].as_str_unchecked();
@@ -5022,7 +5336,7 @@ struct JsVmState {
     JS_NEXT();
 }
 
-[[gnu::noinline]] static void op_CallMethod_dispatch_slow(JS_DISPATCH_ARGS) {
+[[gnu::noinline]] static void JS_PRESERVE_NONE op_CallMethod_dispatch_slow(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const bool opt = (ins.flags & 0x80u) != 0;
     const auto mid = static_cast<MethodId>(ins.flags & 0x7Fu);
@@ -5198,7 +5512,7 @@ struct JsVmState {
     throw JsError("Cannot read property '" + std::string(prop) + "' of primitive/undefined");
 }
 
-[[gnu::noinline]] static void op_Return_slow(JS_DISPATCH_ARGS) {
+[[gnu::noinline]] static void JS_PRESERVE_NONE op_Return_slow(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     st->owned_str_mask = 0;
     const JsVal rv = (ins.b != 0) ? regs[ins.a] : JsVal{};
@@ -5240,31 +5554,31 @@ struct JsVmState {
 }
 
 // --- 70 Register-Pinned Zero-Frame Tail-Call Opcode Handlers ---
-static void op_LoadUndef(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_LoadUndef(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     js_clear_owned(st, ins.a);
     regs[ins.a].set_undef();
     JS_NEXT();
 }
-static void op_LoadNull(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_LoadNull(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     js_clear_owned(st, ins.a);
     regs[ins.a].set_null();
     JS_NEXT();
 }
-static void op_LoadBool(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_LoadBool(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     js_clear_owned(st, ins.a);
     regs[ins.a].set_bool(ins.b != 0);
     JS_NEXT();
 }
-static void op_LoadK(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_LoadK(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     js_clear_owned(st, ins.a);
     regs[ins.a] = consts[ins.b];
     JS_NEXT();
 }
-static void op_LoadRegExp(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_LoadRegExp(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     js_clear_owned(st, ins.a);
     JsObj* re_obj = st->arena->new_obj();
@@ -5272,7 +5586,7 @@ static void op_LoadRegExp(JS_DISPATCH_ARGS) {
     regs[ins.a].set_obj(re_obj);
     JS_NEXT();
 }
-static void op_Move(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_Move(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     if (ins.a != ins.b) {
         if (st->owned_str_mask != 0ULL) [[unlikely]] {
@@ -5283,7 +5597,7 @@ static void op_Move(JS_DISPATCH_ARGS) {
     }
     JS_NEXT();
 }
-static void op_GetGlobal(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_GetGlobal(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     if ((ins.b & kGlobalMissingFlag) != 0) [[unlikely]] {
         JS_MUSTTAIL return op_GetGlobal_slow(ip, regs, consts, steps_rem, ins_raw, st);
@@ -5297,52 +5611,52 @@ static void op_GetGlobal(JS_DISPATCH_ARGS) {
     regs[ins.a] = sv[ins.b];
     JS_NEXT();
 }
-static void op_TypeofGlobal(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_TypeofGlobal(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     js_clear_owned(st, ins.a);
     regs[ins.a].set_str(kJsTypeofGlobalStr[ins.b]);
     JS_NEXT();
 }
-static void op_ThrowConst(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_ThrowConst(JS_DISPATCH_ARGS) {
     (void)ip; (void)regs; (void)consts; (void)ins_raw;
     js_throw_error(st, steps_rem, "TypeError: Assignment to constant variable");
 }
-static void op_ThrowRef(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_ThrowRef(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     st->sync_steps(steps_rem);
     throw JsError("ReferenceError in strict mode: " + st->pr->names[ins.a]);
 }
-static void op_NewBox(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_NewBox(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     if (ins.b != kNoSlot) js_clear_owned(st, ins.b);
     st->cf->boxes[ins.a] = st->arena->new_box(ins.b == kNoSlot ? JsVal{} : regs[ins.b]);
     JS_NEXT();
 }
-static void op_LoadBox(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_LoadBox(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     js_clear_owned(st, ins.a);
     regs[ins.a] = *st->cf->boxes[ins.b];
     JS_NEXT();
 }
-static void op_StoreBox(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_StoreBox(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     js_clear_owned(st, ins.b);
     *st->cf->boxes[ins.a] = regs[ins.b];
     JS_NEXT();
 }
-static void op_GetUpval(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_GetUpval(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     js_clear_owned(st, ins.a);
     regs[ins.a] = *st->cf->fn->upvals[ins.b];
     JS_NEXT();
 }
-static void op_SetUpval(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_SetUpval(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     js_clear_owned(st, ins.b);
     *st->cf->fn->upvals[ins.a] = regs[ins.b];
     JS_NEXT();
 }
-static void op_NewObj(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_NewObj(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     js_clear_owned(st, ins.a);
     JsObj* o = st->arena->new_obj(ins.b);
@@ -5353,7 +5667,7 @@ static void op_NewObj(JS_DISPATCH_ARGS) {
     regs[ins.a].set_obj(o);
     JS_NEXT();
 }
-static void op_NewArr(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_NewArr(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     js_clear_owned(st, ins.a);
     JsArr* a = st->arena->new_arr(ins.b);
@@ -5364,13 +5678,13 @@ static void op_NewArr(JS_DISPATCH_ARGS) {
     regs[ins.a].set_arr(a);
     JS_NEXT();
 }
-static void op_ArrPushReg(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_ArrPushReg(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     js_clear_owned(st, ins.b);
     regs[ins.a].as_arr_unchecked()->items.push_back(regs[ins.b]);
     JS_NEXT();
 }
-static void op_GetProp(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_GetProp(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     js_clear_owned(st, ins.a);
     const JsVal recv = regs[ins.b];
@@ -5396,7 +5710,7 @@ static void op_GetProp(JS_DISPATCH_ARGS) {
     }
     JS_NEXT();
 }
-static void op_SetProp(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_SetProp(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     js_clear_owned(st, ins.c);
     const JsVal recv = regs[ins.a];
@@ -5406,7 +5720,7 @@ static void op_SetProp(JS_DISPATCH_ARGS) {
     o->set(st->pr->names[ins.b], regs[ins.c]);
     JS_NEXT();
 }
-static void op_GetIdx(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_GetIdx(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     js_clear_owned(st, ins.a);
     const JsVal recv = regs[ins.b];
@@ -5441,7 +5755,7 @@ static void op_GetIdx(JS_DISPATCH_ARGS) {
     }
     JS_NEXT();
 }
-static void op_Add(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_Add(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const JsVal l = regs[ins.b];
     const JsVal r = regs[ins.c];
@@ -5462,7 +5776,7 @@ static void op_Add(JS_DISPATCH_ARGS) {
     }
     JS_MUSTTAIL return op_Add_slow(ip, regs, consts, steps_rem, ins_raw, st);
 }
-static void op_Sub(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_Sub(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const JsVal l = regs[ins.b];
     const JsVal r = regs[ins.c];
@@ -5479,7 +5793,7 @@ static void op_Sub(JS_DISPATCH_ARGS) {
                         (r.is_num() ? r.as_num_unchecked() : 0.0));
     JS_NEXT();
 }
-static void op_Mul(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_Mul(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const JsVal l = regs[ins.b];
     const JsVal r = regs[ins.c];
@@ -5496,13 +5810,13 @@ static void op_Mul(JS_DISPATCH_ARGS) {
                         (r.is_num() ? r.as_num_unchecked() : 0.0));
     JS_NEXT();
 }
-static void op_Div(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_Div(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     regs[ins.a].set_num((regs[ins.b].is_num() ? regs[ins.b].as_num_unchecked() : 0.0) /
                         (regs[ins.c].is_num() ? regs[ins.c].as_num_unchecked() : 0.0));
     JS_NEXT();
 }
-static void op_Mod(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_Mod(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const JsVal l = regs[ins.b];
     const JsVal r = regs[ins.c];
@@ -5516,7 +5830,7 @@ static void op_Mod(JS_DISPATCH_ARGS) {
     }
     JS_MUSTTAIL return op_Mod_slow(ip, regs, consts, steps_rem, ins_raw, st);
 }
-static void op_AddK(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_AddK(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const JsVal l = regs[ins.b];
     const JsVal k = consts[ins.c];
@@ -5537,7 +5851,7 @@ static void op_AddK(JS_DISPATCH_ARGS) {
     }
     JS_MUSTTAIL return op_Add_slow(ip, regs, consts, steps_rem, ins_raw, st);
 }
-static void op_SubK(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_SubK(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const JsVal l = regs[ins.b];
     const JsVal k = consts[ins.c];
@@ -5553,7 +5867,7 @@ static void op_SubK(JS_DISPATCH_ARGS) {
     regs[ins.a].set_num((l.is_num() ? l.as_num_unchecked() : 0.0) - k.as_num_unchecked());
     JS_NEXT();
 }
-static void op_MulK(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_MulK(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const JsVal l = regs[ins.b];
     const JsVal k = consts[ins.c];
@@ -5569,7 +5883,7 @@ static void op_MulK(JS_DISPATCH_ARGS) {
     regs[ins.a].set_num((l.is_num() ? l.as_num_unchecked() : 0.0) * k.as_num_unchecked());
     JS_NEXT();
 }
-static void op_ModK(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_ModK(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const JsVal l = regs[ins.b];
     const JsFastModK fm = st->fastmod[ins.c];
@@ -5585,7 +5899,7 @@ static void op_ModK(JS_DISPATCH_ARGS) {
     }
     JS_MUSTTAIL return op_Mod_slow(ip, regs, consts, steps_rem, ins_raw, st);
 }
-static void op_AddImm(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_AddImm(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const JsVal l = regs[ins.b];
     const std::int32_t imm = static_cast<std::int16_t>(ins.c);
@@ -5606,7 +5920,7 @@ static void op_AddImm(JS_DISPATCH_ARGS) {
     }
     JS_MUSTTAIL return op_Add_slow(ip, regs, consts, steps_rem, ins_raw, st);
 }
-static void op_SubImm(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_SubImm(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const JsVal l = regs[ins.b];
     const std::int32_t imm = static_cast<std::int16_t>(ins.c);
@@ -5622,7 +5936,7 @@ static void op_SubImm(JS_DISPATCH_ARGS) {
     regs[ins.a].set_num((l.is_num() ? l.as_num_unchecked() : 0.0) - static_cast<double>(imm));
     JS_NEXT();
 }
-static void op_MulImm(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_MulImm(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const JsVal l = regs[ins.b];
     const std::int32_t imm = static_cast<std::int16_t>(ins.c);
@@ -5638,7 +5952,7 @@ static void op_MulImm(JS_DISPATCH_ARGS) {
     regs[ins.a].set_num((l.is_num() ? l.as_num_unchecked() : 0.0) * static_cast<double>(imm));
     JS_NEXT();
 }
-static void op_IncLocal(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_IncLocal(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const JsVal cur = regs[ins.b];
     if (cur.is_int()) [[likely]] {
@@ -5656,12 +5970,12 @@ static void op_IncLocal(JS_DISPATCH_ARGS) {
     regs[ins.a].set_num(v);
     JS_NEXT();
 }
-static void op_Not(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_Not(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     regs[ins.a].set_bool(!regs[ins.b].truthy());
     JS_NEXT();
 }
-static void op_Neg(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_Neg(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const JsVal v = regs[ins.b];
     if (v.is_int()) [[likely]] {
@@ -5674,14 +5988,14 @@ static void op_Neg(JS_DISPATCH_ARGS) {
     regs[ins.a].set_num(-(v.is_num() ? v.as_num_unchecked() : 0.0));
     JS_NEXT();
 }
-static void op_Pos(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_Pos(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const JsVal v = regs[ins.b];
     if (v.is_num()) [[likely]] regs[ins.a] = v;
     else regs[ins.a].set_int(0);
     JS_NEXT();
 }
-static void op_Typeof(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_Typeof(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     js_clear_owned(st, ins.a);
     const JsVal v = regs[ins.b];
@@ -5693,7 +6007,7 @@ static void op_Typeof(JS_DISPATCH_ARGS) {
     else regs[ins.a].set_str(&kJsStrObject);
     JS_NEXT();
 }
-static void op_Eq(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_Eq(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const JsVal l = regs[ins.b];
     const JsVal r = regs[ins.c];
@@ -5703,7 +6017,7 @@ static void op_Eq(JS_DISPATCH_ARGS) {
     }
     JS_MUSTTAIL return op_Eq_slow(ip, regs, consts, steps_rem, ins_raw, st);
 }
-static void op_Neq(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_Neq(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const JsVal l = regs[ins.b];
     const JsVal r = regs[ins.c];
@@ -5713,7 +6027,7 @@ static void op_Neq(JS_DISPATCH_ARGS) {
     }
     JS_MUSTTAIL return op_Eq_slow(ip, regs, consts, steps_rem, ins_raw, st);
 }
-static void op_Lt(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_Lt(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const JsVal l = regs[ins.b];
     const JsVal r = regs[ins.c];
@@ -5725,7 +6039,7 @@ static void op_Lt(JS_DISPATCH_ARGS) {
                          (r.is_num() ? r.as_num_unchecked() : 0.0));
     JS_NEXT();
 }
-static void op_Le(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_Le(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const JsVal l = regs[ins.b];
     const JsVal r = regs[ins.c];
@@ -5737,7 +6051,7 @@ static void op_Le(JS_DISPATCH_ARGS) {
                          (r.is_num() ? r.as_num_unchecked() : 0.0));
     JS_NEXT();
 }
-static void op_Gt(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_Gt(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const JsVal l = regs[ins.b];
     const JsVal r = regs[ins.c];
@@ -5749,7 +6063,7 @@ static void op_Gt(JS_DISPATCH_ARGS) {
                          (r.is_num() ? r.as_num_unchecked() : 0.0));
     JS_NEXT();
 }
-static void op_Ge(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_Ge(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const JsVal l = regs[ins.b];
     const JsVal r = regs[ins.c];
@@ -5761,7 +6075,7 @@ static void op_Ge(JS_DISPATCH_ARGS) {
                          (r.is_num() ? r.as_num_unchecked() : 0.0));
     JS_NEXT();
 }
-static void op_EqK(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_EqK(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const JsVal l = regs[ins.b];
     const JsVal k = consts[ins.c];
@@ -5771,7 +6085,7 @@ static void op_EqK(JS_DISPATCH_ARGS) {
     }
     JS_MUSTTAIL return op_Eq_slow(ip, regs, consts, steps_rem, ins_raw, st);
 }
-static void op_LeK(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_LeK(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const JsVal l = regs[ins.b];
     const JsVal k = consts[ins.c];
@@ -5782,7 +6096,7 @@ static void op_LeK(JS_DISPATCH_ARGS) {
     regs[ins.a].set_bool((l.is_num() ? l.as_num_unchecked() : 0.0) <= k.as_num_unchecked());
     JS_NEXT();
 }
-static void op_Jmp(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_Jmp(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const std::int32_t off = ins.sbx();
     ip += off;
@@ -5794,7 +6108,7 @@ static void op_Jmp(JS_DISPATCH_ARGS) {
     }
     JS_NEXT();
 }
-static void op_JmpFalse(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_JmpFalse(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     if (!regs[ins.a].truthy()) {
         const std::int32_t off = ins.sbx();
@@ -5808,7 +6122,7 @@ static void op_JmpFalse(JS_DISPATCH_ARGS) {
     }
     JS_NEXT();
 }
-static void op_JmpTrue(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_JmpTrue(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     if (regs[ins.a].truthy()) {
         const std::int32_t off = ins.sbx();
@@ -5822,29 +6136,29 @@ static void op_JmpTrue(JS_DISPATCH_ARGS) {
     }
     JS_NEXT();
 }
-static void op_JmpNullish(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_JmpNullish(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     if (regs[ins.a].is_nullish()) ip += ins.sbx();
     JS_NEXT();
 }
-static void op_JmpNotNullish(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_JmpNotNullish(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     if (!regs[ins.a].is_nullish()) ip += ins.sbx();
     JS_NEXT();
 }
-static void op_JmpNotUndef(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_JmpNotUndef(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     if (!regs[ins.a].is_undef()) ip += ins.sbx();
     JS_NEXT();
 }
-static void op_ForOfPrep(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_ForOfPrep(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     if (!regs[ins.a].is_arr()) js_throw_error(st, steps_rem, "for-of requires iterable array");
     regs[ins.a + 1].set_int(0);
     if (regs[ins.a].as_arr_unchecked()->items.empty()) ip += ins.sbx();
     JS_NEXT();
 }
-static void op_ForOfNext(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_ForOfNext(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const auto& items = regs[ins.a].as_arr_unchecked()->items;
     const auto idx = static_cast<std::size_t>(regs[ins.a + 1].as_int_unchecked());
@@ -5857,13 +6171,13 @@ static void op_ForOfNext(JS_DISPATCH_ARGS) {
     }
     JS_NEXT();
 }
-static void op_ForInPrep(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_ForInPrep(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     regs[ins.a + 1].set_int(0);
     if (!regs[ins.a].is_obj() || regs[ins.a].as_obj_unchecked()->props.empty()) ip += ins.sbx();
     JS_NEXT();
 }
-static void op_ForInNext(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_ForInNext(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const auto& props = regs[ins.a].as_obj_unchecked()->props;
     const auto idx = static_cast<std::size_t>(regs[ins.a + 1].as_int_unchecked());
@@ -5876,7 +6190,7 @@ static void op_ForInNext(JS_DISPATCH_ARGS) {
     }
     JS_NEXT();
 }
-static void op_Closure(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_Closure(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const JsProto* sub = st->pr->sub_protos[ins.b].get();
     JsFn* fn = st->arena->new_fn(sub, nullptr);
@@ -5890,7 +6204,7 @@ static void op_Closure(JS_DISPATCH_ARGS) {
     regs[ins.a].set_fn(fn);
     JS_NEXT();
 }
-static void op_Call(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_Call(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const JsVal callee = regs[ins.a];
     if (!callee.is_fn() || st->owned_str_mask != 0ULL) [[unlikely]] {
@@ -5930,7 +6244,7 @@ static void op_Call(JS_DISPATCH_ARGS) {
     regs = new_regs;
     JS_NEXT();
 }
-static void op_Call1(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_Call1(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const JsVal callee = regs[ins.b];
     const JsVal arg0 = regs[ins.c];
@@ -5971,10 +6285,10 @@ static void op_Call1(JS_DISPATCH_ARGS) {
     regs = new_regs;
     JS_NEXT();
 }
-static void op_CallMethod(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_CallMethod(JS_DISPATCH_ARGS) {
     JS_MUSTTAIL return op_CallMethod_dispatch_slow(ip, regs, consts, steps_rem, ins_raw, st);
 }
-static void op_CallMethod0(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_CallMethod0(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     if (st->owned_str_mask == 0ULL && static_cast<MethodId>(ins.flags & 0x7Fu) == MethodId::Trim) [[likely]] {
         const JsVal recv = regs[ins.b];
@@ -6013,7 +6327,7 @@ static void op_CallMethod0(JS_DISPATCH_ARGS) {
     }
     JS_MUSTTAIL return op_CallMethod_dispatch_slow(ip, regs, consts, steps_rem, ins_raw, st);
 }
-static void op_CallMethod1(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_CallMethod1(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     if (st->owned_str_mask == 0ULL && static_cast<MethodId>(ins.flags & 0x7Fu) == MethodId::Test) [[likely]] {
         const JsVal recv = regs[ins.b];
@@ -6044,7 +6358,7 @@ static void op_CallMethod1(JS_DISPATCH_ARGS) {
     }
     JS_MUSTTAIL return op_CallMethod_dispatch_slow(ip, regs, consts, steps_rem, ins_raw, st);
 }
-static void op_RetAddImm(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_RetAddImm(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     JsVmFrame* cf = st->cf;
     const JsVal la = regs[ins.a];
@@ -6072,7 +6386,7 @@ static void op_RetAddImm(JS_DISPATCH_ARGS) {
     }
     JS_MUSTTAIL return op_RetArithImm_slow(ip, regs, consts, steps_rem, ins_raw, st);
 }
-static void op_RetMulImm(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_RetMulImm(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     JsVmFrame* cf = st->cf;
     const JsVal la = regs[ins.a];
@@ -6100,7 +6414,7 @@ static void op_RetMulImm(JS_DISPATCH_ARGS) {
     }
     JS_MUSTTAIL return op_RetArithImm_slow(ip, regs, consts, steps_rem, ins_raw, st);
 }
-static void op_Return(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_Return(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     JsVmFrame* cf = st->cf;
     if (cf->fast_ret == 0) [[unlikely]] {
@@ -6123,14 +6437,14 @@ static void op_Return(JS_DISPATCH_ARGS) {
     regs = cregs;
     JS_NEXT();
 }
-static void op_ExportDefault(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_ExportDefault(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     js_clear_owned(st, ins.a);
     if (!st->out_export || st->out_export->has_value()) js_throw_error(st, steps_rem, "Invalid export default");
     *st->out_export = regs[ins.a];
     JS_NEXT();
 }
-static void op_EnterTry(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_EnterTry(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     st->owned_str_mask = 0;
     st->cf->fast_ret = 0;
@@ -6141,7 +6455,7 @@ static void op_EnterTry(JS_DISPATCH_ARGS) {
     }
     JS_NEXT();
 }
-static void op_LeaveTry(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_LeaveTry(JS_DISPATCH_ARGS) {
     (void)ins_raw;
     if (!st->cf->tries.empty()) st->cf->tries.pop_back();
     if (st->cf->tries.empty()) {
@@ -6149,7 +6463,7 @@ static void op_LeaveTry(JS_DISPATCH_ARGS) {
     }
     JS_NEXT();
 }
-static void op_LeaveTryFinally(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_LeaveTryFinally(JS_DISPATCH_ARGS) {
     (void)ins_raw;
     st->owned_str_mask = 0;
     ActiveTry& tr = st->cf->tries.back();
@@ -6158,7 +6472,7 @@ static void op_LeaveTryFinally(JS_DISPATCH_ARGS) {
     ip = st->pr->threaded.data() + tr.desc->finally_pc;
     JS_NEXT();
 }
-static void op_EndFinally(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_EndFinally(JS_DISPATCH_ARGS) {
     (void)ins_raw;
     st->owned_str_mask = 0;
     {
@@ -6192,7 +6506,7 @@ static void op_EndFinally(JS_DISPATCH_ARGS) {
     }
     JS_NEXT();
 }
-static void op_ExitViaTry(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_ExitViaTry(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     st->owned_str_mask = 0;
     st->sync_steps(steps_rem);
@@ -6203,7 +6517,7 @@ static void op_ExitViaTry(JS_DISPATCH_ARGS) {
     ip = st->cf->ret_ip;
     JS_NEXT();
 }
-static void op_JmpNeqK(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_JmpNeqK(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const JsVal la = regs[ins.a];
     const JsVal kb = consts[ins.b];
@@ -6213,7 +6527,7 @@ static void op_JmpNeqK(JS_DISPATCH_ARGS) {
     }
     JS_MUSTTAIL return op_JmpNeqK_slow(ip, regs, consts, steps_rem, ins_raw, st);
 }
-static void op_JmpNeqImm(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_JmpNeqImm(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const JsVal la = regs[ins.a];
     const std::int32_t imm = static_cast<std::int16_t>(ins.b);
@@ -6224,7 +6538,18 @@ static void op_JmpNeqImm(JS_DISPATCH_ARGS) {
     if (!js_strict_eq(la, JsVal::from_int(imm))) ip += static_cast<std::int16_t>(ins.c);
     JS_NEXT();
 }
-static void op_JmpGtK(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_JmpEqImm(JS_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    const JsVal la = regs[ins.a];
+    const std::int32_t imm = static_cast<std::int16_t>(ins.b);
+    if (la.is_int()) [[likely]] {
+        if (la.as_int_unchecked() == imm) [[unlikely]] ip += static_cast<std::int16_t>(ins.c);
+        JS_NEXT();
+    }
+    if (js_strict_eq(la, JsVal::from_int(imm))) ip += static_cast<std::int16_t>(ins.c);
+    JS_NEXT();
+}
+static void JS_PRESERVE_NONE op_JmpGtK(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const JsVal la = regs[ins.a];
     const JsVal kb = consts[ins.b];
@@ -6236,7 +6561,7 @@ static void op_JmpGtK(JS_DISPATCH_ARGS) {
     if (!(lv <= kb.as_num_unchecked())) ip += static_cast<std::int16_t>(ins.c);
     JS_NEXT();
 }
-static void op_JmpGtImm(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_JmpGtImm(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const JsVal la = regs[ins.a];
     const std::int32_t imm = static_cast<std::int16_t>(ins.b);
@@ -6248,28 +6573,51 @@ static void op_JmpGtImm(JS_DISPATCH_ARGS) {
     if (!(lv <= static_cast<double>(imm))) ip += static_cast<std::int16_t>(ins.c);
     JS_NEXT();
 }
-static void op_JmpModNeq0(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_JmpModNeq0(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const JsVal la = regs[ins.a];
-    const JsFastModK fm = st->fastmod[ins.b];
-    if (la.is_int() && fm.d != 0) [[likely]] {
-        const std::int32_t li = la.as_int_unchecked();
-        if (li >= 0) [[likely]] {
-            if ((fm.c * static_cast<std::uint64_t>(static_cast<std::uint32_t>(li))) >= fm.c) {
-                ip += static_cast<std::int16_t>(ins.c);
-            }
-            JS_NEXT();
+    const std::uint64_t fmc = st->fastmod[ins.b].c;
+    const std::uint64_t u = la.raw_bits() - JsVal::kTagInt;
+    if (u < 0x80000000ULL && fmc != 0ULL) [[likely]] {
+        if ((fmc * u) >= fmc) {
+            ip += static_cast<std::int16_t>(ins.c);
         }
+        JS_NEXT();
     }
     JS_MUSTTAIL return op_JmpModNeq0_slow(ip, regs, consts, steps_rem, ins_raw, st);
 }
-static void op_JmpRegExpTestFalse(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_JmpRegExpTestFalse(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const JsVal recv = regs[ins.a];
     const JsVal arg = regs[ins.b];
     if (recv.is_obj() && arg.is_str()) [[likely]] {
         const FastRegExp* re = recv.as_obj_unchecked()->regex_ptr;
-        if (re != nullptr && re->use_fast_alts && re->icase && re->all_unanchored) [[likely]] {
+        if (re != nullptr && (re->fast_flags & FastRegExp::kFlagInlineCi) != 0u) [[likely]] {
+            const std::string& s = arg.as_str_unchecked();
+            const char* p = s.data();
+            std::size_t sz = s.size();
+            if ((ins.flags & 1u) != 0u && sz > 0) {
+                std::size_t a = 0, b = sz;
+                if (static_cast<unsigned char>(p[0]) <= 0x20u) {
+                    while (a < b && (p[a] == ' ' || p[a] == '\t' || p[a] == '\r' || p[a] == '\n')) ++a;
+                }
+                if (b > a && static_cast<unsigned char>(p[b - 1]) <= 0x20u) {
+                    while (b > a && (p[b - 1] == ' ' || p[b - 1] == '\t' || p[b - 1] == '\r' || p[b - 1] == '\n')) --b;
+                }
+                p += a;
+                sz = b - a;
+            }
+            if (sz <= 16384 && st->lim->approx_bytes + sz <= MaxMemoryBytes) [[likely]] {
+                st->lim->approx_bytes += sz;
+                const auto* hp = reinterpret_cast<const std::uint8_t*>(p);
+                bool matched = FastRegExp::ascii_ci_contains_inline(hp, sz, re->inline_branches[0]);
+                if (!matched && re->inline_count == 2u) {
+                    matched = FastRegExp::ascii_ci_contains_inline(hp, sz, re->inline_branches[1]);
+                }
+                if (!matched) ip += static_cast<std::int16_t>(ins.c);
+                JS_NEXT();
+            }
+        } else if (re != nullptr && re->use_fast_alts && re->icase && re->all_unanchored) {
             const std::string& s = arg.as_str_unchecked();
             const char* p = s.data();
             std::size_t sz = s.size();
@@ -6297,7 +6645,7 @@ static void op_JmpRegExpTestFalse(JS_DISPATCH_ARGS) {
     }
     JS_MUSTTAIL return op_JmpRegExpTestFalse_slow(ip, regs, consts, steps_rem, ins_raw, st);
 }
-static void op_ForIncLeK(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_ForIncLeK(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const JsVal ra = regs[ins.a];
     const JsVal kb = consts[ins.b];
@@ -6320,16 +6668,27 @@ static void op_ForIncLeK(JS_DISPATCH_ARGS) {
     }
     JS_MUSTTAIL return op_ForIncLeK_slow(ip, regs, consts, steps_rem, ins_raw, st);
 }
-static void op_ForIncLeImm(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_ForIncLeImm(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const JsVal ra = regs[ins.a];
     const std::int32_t lim_i = static_cast<std::int16_t>(ins.b);
     if (ra.is_int()) [[likely]] {
         const std::int32_t cur = ra.as_int_unchecked();
+        // Because lim_i is int16_t <= 32767, cur < lim_i guarantees cur + 1 <= 32767 (zero overflow!).
+        if (ins.flags == 0u && cur < lim_i) [[likely]] {
+            regs[ins.a].set_int(cur + 1);
+            const std::int16_t off = static_cast<std::int16_t>(ins.c);
+            ip += off;
+            steps_rem -= (static_cast<std::ptrdiff_t>(-off) + 1);
+            if (steps_rem <= 0) [[unlikely]] {
+                JS_MUSTTAIL return op_StepCheck_slow(ip, regs, consts, steps_rem, ins_raw, st);
+            }
+            JS_NEXT();
+        }
         if (cur < std::numeric_limits<std::int32_t>::max()) [[likely]] {
             const std::int32_t next = cur + 1;
             regs[ins.a].set_int(next);
-            if (ins.flags ? (next < lim_i) : (next <= lim_i)) [[likely]] {
+            if (ins.flags ? (next < lim_i) : (next <= lim_i)) [[unlikely]] {
                 const std::int16_t off = static_cast<std::int16_t>(ins.c);
                 ip += off;
                 steps_rem -= (static_cast<std::ptrdiff_t>(-off) + 1);
@@ -6342,7 +6701,7 @@ static void op_ForIncLeImm(JS_DISPATCH_ARGS) {
     }
     JS_MUSTTAIL return op_ForIncLeK_slow(ip, regs, consts, steps_rem, ins_raw, st);
 }
-static void op_Throw(JS_DISPATCH_ARGS) {
+static void JS_PRESERVE_NONE op_Throw(JS_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     st->sync_steps(steps_rem);
     throw JsError(regs[ins.a].to_str());
@@ -6363,10 +6722,10 @@ const JsOpHandler kJsOpTable[static_cast<std::size_t>(Op::Throw) + 1] = {
     &op_Closure, &op_Call, &op_Call1, &op_CallMethod, &op_CallMethod0, &op_CallMethod1,
     &op_RetAddImm, &op_RetMulImm, &op_Return, &op_ExportDefault,
     &op_EnterTry, &op_LeaveTry, &op_LeaveTryFinally, &op_EndFinally, &op_ExitViaTry,
-    &op_JmpNeqK, &op_JmpNeqImm, &op_JmpGtK, &op_JmpGtImm, &op_JmpModNeq0, &op_JmpRegExpTestFalse,
+    &op_JmpNeqK, &op_JmpNeqImm, &op_JmpEqImm, &op_JmpGtK, &op_JmpGtImm, &op_JmpModNeq0, &op_JmpRegExpTestFalse,
     &op_ForIncLeK, &op_ForIncLeImm, &op_Throw,
 };
-static_assert(std::size(kJsOpTable) == 80);
+static_assert(std::size(kJsOpTable) == 81);
 
 const JsOpHandler* js_op_table() noexcept {
     return kJsOpTable;

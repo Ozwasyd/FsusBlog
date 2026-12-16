@@ -2,6 +2,9 @@ module;
 
 #if defined(__aarch64__) || defined(__ARM_NEON)
 #include <arm_neon.h>
+#if defined(__ARM_FEATURE_CRC32)
+#include <arm_acle.h>
+#endif
 #elif defined(__x86_64__) || defined(_M_X64)
 #include <immintrin.h>
 #endif
@@ -364,14 +367,15 @@ struct alignas(64) LuaTable {
     static constexpr std::size_t kMaxEntries = 65536;
     static constexpr std::uint32_t kEmptyBucket = 0xFFFFFFFFu;
     static constexpr std::uint32_t kTombstoneBucket = 0xFFFFFFFEu;
-    static constexpr std::uint8_t kFlagMt   = 1u << 0;
-    static constexpr std::uint8_t kFlagRo   = 1u << 1;
-    static constexpr std::uint8_t kFlagHash = 1u << 2;
+    static constexpr std::uint8_t kFlagMt         = 1u << 0;
+    static constexpr std::uint8_t kFlagRo         = 1u << 1;
+    static constexpr std::uint8_t kFlagHash       = 1u << 2;
+    static constexpr std::uint8_t kFlagArrayHoles = 1u << 3;
     // Hot fields packed in first 48 bytes (single L1d cache line for op_GetTable / op_SetTable)
     FlatValArray array_part; // 1-indexed positive integers: key i -> array_part[i - 1]
-    std::size_t array_non_nil = 0;
+    std::uint32_t array_holes = 0; // count of nil holes strictly inside [0, array_part.len)
     LuaTable* metatable = nullptr;
-    std::uint8_t fast_flags = 0; // bit 0: has_mt, bit 1: read_only, bit 2: !hash_entries.empty()
+    std::uint8_t fast_flags = 0; // bit 0: has_mt, bit 1: read_only, bit 2: !hash_entries.empty(), bit 3: array_holes!=0
     bool read_only = false;
     std::vector<std::pair<LuaVal, LuaVal>> hash_entries;
     // Flat open-addressed power-of-2 hash index (zero per-key malloc/free node chasing!)
@@ -393,7 +397,7 @@ struct alignas(64) LuaTable {
     void reset_for_reuse(std::size_t reserve_arr = 0) {
         array_part.clear();
         if (reserve_arr > array_part.capacity()) array_part.reserve(reserve_arr);
-        array_non_nil = 0;
+        array_holes = 0;
         hash_entries.clear();
         if (!hash_buckets.empty()) hash_buckets.clear();
         hash_used_slots = 0;
@@ -418,7 +422,7 @@ struct alignas(64) LuaTable {
     }
 
     [[nodiscard]] std::size_t total_size() const noexcept {
-        return array_non_nil + hash_entries.size();
+        return static_cast<std::size_t>(array_part.len - array_holes) + hash_entries.size();
     }
 
     static constexpr std::size_t kSmallHashLimit = 8;
@@ -543,7 +547,6 @@ struct alignas(64) LuaTable {
             LuaVal moved_val = hash_entries[hidx].second;
             erase_hash_idx(hidx);
             array_part.push_back(moved_val);
-            ++array_non_nil;
         }
     }
 
@@ -558,7 +561,6 @@ struct alignas(64) LuaTable {
                     if (val.is_nil()) return;
                     if (total_size() >= kMaxEntries) [[unlikely]] throw LuaError("Table size limit exceeded");
                     array_part.push_back(val);
-                    ++array_non_nil;
                     if (!hash_entries.empty()) [[unlikely]] absorb_contiguous_hash_keys();
                     return;
                 }
@@ -567,15 +569,19 @@ struct alignas(64) LuaTable {
                     if (val.is_nil()) {
                         if (!was_nil) {
                             array_part[idx - 1].set_nil();
-                            --array_non_nil;
+                            ++array_holes;
                             while (!array_part.empty() && array_part.back().is_nil()) {
                                 array_part.pop_back();
+                                --array_holes;
                             }
+                            if (array_holes != 0) fast_flags |= kFlagArrayHoles;
+                            else fast_flags &= static_cast<std::uint8_t>(~kFlagArrayHoles);
                         }
                     } else {
                         if (was_nil) {
                             if (total_size() >= kMaxEntries) [[unlikely]] throw LuaError("Table size limit exceeded");
-                            ++array_non_nil;
+                            --array_holes;
+                            if (array_holes == 0) fast_flags &= static_cast<std::uint8_t>(~kFlagArrayHoles);
                         }
                         array_part[idx - 1] = val;
                     }
@@ -620,7 +626,7 @@ struct alignas(64) LuaTable {
     void rawset_sv(std::string_view key, LuaVal val, LuaArena& arena);
 
     [[nodiscard]] std::int64_t array_len() const noexcept {
-        if (array_non_nil == array_part.size()) {
+        if (array_holes == 0) {
             return static_cast<std::int64_t>(array_part.size());
         }
         std::size_t n = 0;
@@ -847,7 +853,7 @@ struct LuaArena {
                     if (!t.hash_buckets.empty()) t.hash_buckets.clear();
                 }
                 t.hash_used_slots = 0;
-                t.array_non_nil = 0;
+                t.array_holes = 0;
                 t.metatable = nullptr;
                 t.fast_flags = 0;
                 t.read_only = false;
@@ -1015,6 +1021,7 @@ enum class Op : std::uint8_t {
     Call1,       // R[a] = R[b](R[c]) (direct 1-arg 1-result call with zero setup/teardown Move!)
     JmpNeqK,     // if (!lua_eq(R[a], K[b])) pc += int16_t(c)
     JmpNeqImm,   // if (!lua_eq(R[a], int16_t(b))) pc += int16_t(c)
+    JmpEqImm,    // if (lua_eq(R[a], int16_t(b))) pc += int16_t(c)
     JmpModNeq0,  // if (lua_mod(R[a], K[b]) != 0.0) pc += int16_t(c)
     RetAddImm,   // return R[a] + int16_t(b)
     RetMulImm,   // return R[a] * int16_t(b)
@@ -1062,10 +1069,16 @@ struct FastModK {
     return FastModK{};
 }
 
+#if defined(__clang__) && __has_attribute(preserve_none)
+#define LUA_PRESERVE_NONE __attribute__((preserve_none))
+#else
+#define LUA_PRESERVE_NONE
+#endif
+
 struct LuaVmState;
 struct ThreadedInstr;
 
-using LuaOpHandler = void (*)(
+using LuaOpHandler = void (LUA_PRESERVE_NONE *)(
     const ThreadedInstr* ip,
     LuaVal* regs,
     const LuaVal* consts,
@@ -1835,6 +1848,136 @@ void collect_assigned_names_stmts(std::span<const StmtPtr> stmts, FlatNameSet& o
     return is_inlineable_leaf_stmts(fn_expr.fn_body, allowed, fn_name, fn_expr.fn_params[0], param_assigned_out, budget);
 }
 
+// Checks whether `name` only ever appears as the callee of direct 1-arg non-multi calls
+// in `stmts` (never escapes as a value, never reassigned, never referenced in nested closures).
+bool is_lua_expr_only_direct_1arg(const Expr& e, std::string_view name) noexcept;
+bool is_lua_stmts_only_direct_1arg(std::span<const StmtPtr> stmts, std::string_view name) noexcept;
+
+bool is_lua_expr_only_direct_1arg(const Expr& e, std::string_view name) noexcept {
+    switch (e.kind) {
+        case Expr::Kind::Lit:
+        case Expr::Kind::Vararg:
+            return true;
+        case Expr::Kind::Ident:
+            return e.op_or_name != name;
+        case Expr::Kind::Unary:
+            return is_lua_expr_only_direct_1arg(*e.lhs, name);
+        case Expr::Kind::Binary:
+            return is_lua_expr_only_direct_1arg(*e.lhs, name) && is_lua_expr_only_direct_1arg(*e.rhs, name);
+        case Expr::Kind::Index:
+            return is_lua_expr_only_direct_1arg(*e.lhs, name) && is_lua_expr_only_direct_1arg(*e.rhs, name);
+        case Expr::Kind::TableLit:
+            for (const auto& [k, v] : e.table_fields) {
+                if (k && !is_lua_expr_only_direct_1arg(*k, name)) return false;
+                if (!is_lua_expr_only_direct_1arg(*v, name)) return false;
+            }
+            return true;
+        case Expr::Kind::MethodCall:
+            if (!is_lua_expr_only_direct_1arg(*e.lhs, name)) return false;
+            for (const auto& a : e.args) {
+                if (!is_lua_expr_only_direct_1arg(*a, name)) return false;
+            }
+            return true;
+        case Expr::Kind::Call: {
+            const bool is_direct = (e.lhs->kind == Expr::Kind::Ident && e.lhs->op_or_name == name);
+            if (is_direct) {
+                if (e.args.size() != 1) return false;
+                const Expr::Kind ak = e.args[0]->kind;
+                if (ak == Expr::Kind::Vararg || ak == Expr::Kind::Call || ak == Expr::Kind::MethodCall) return false;
+            } else {
+                if (!is_lua_expr_only_direct_1arg(*e.lhs, name)) return false;
+            }
+            for (const auto& a : e.args) {
+                if (!is_lua_expr_only_direct_1arg(*a, name)) return false;
+            }
+            return true;
+        }
+        case Expr::Kind::FnLit:
+            // Conservatively bail if any nested closure could capture or reference `name`.
+            return false;
+    }
+    return false;
+}
+
+bool is_lua_stmts_only_direct_1arg(std::span<const StmtPtr> stmts, std::string_view name) noexcept {
+    for (const auto& sp : stmts) {
+        const Stmt& s = *sp;
+        switch (s.kind) {
+            case Stmt::Kind::LocalAssign: {
+                for (const auto& v : s.values) {
+                    if (!is_lua_expr_only_direct_1arg(*v, name)) return false;
+                }
+                for (const auto& ln : s.names) {
+                    if (ln == name) return true; // shadowed for rest of block
+                }
+                break;
+            }
+            case Stmt::Kind::Assign:
+                for (const auto& t : s.targets) {
+                    if (!is_lua_expr_only_direct_1arg(*t, name)) return false;
+                }
+                for (const auto& v : s.values) {
+                    if (!is_lua_expr_only_direct_1arg(*v, name)) return false;
+                }
+                break;
+            case Stmt::Kind::ExprCall:
+                // ExprCall discards result (nres == 0), so compile_call will NOT inline it!
+                if (s.cond->kind == Expr::Kind::Call && s.cond->lhs->kind == Expr::Kind::Ident &&
+                    s.cond->lhs->op_or_name == name) {
+                    return false;
+                }
+                if (!is_lua_expr_only_direct_1arg(*s.cond, name)) return false;
+                break;
+            case Stmt::Kind::DoBlock:
+                if (!is_lua_stmts_only_direct_1arg(s.body, name)) return false;
+                break;
+            case Stmt::Kind::If:
+                if (!is_lua_expr_only_direct_1arg(*s.cond, name)) return false;
+                if (!is_lua_stmts_only_direct_1arg(s.body, name)) return false;
+                for (const auto& [ec, eb] : s.elseifs) {
+                    if (!is_lua_expr_only_direct_1arg(*ec, name)) return false;
+                    if (!is_lua_stmts_only_direct_1arg(eb, name)) return false;
+                }
+                if (!is_lua_stmts_only_direct_1arg(s.else_body, name)) return false;
+                break;
+            case Stmt::Kind::While:
+            case Stmt::Kind::Repeat:
+                if (!is_lua_expr_only_direct_1arg(*s.cond, name)) return false;
+                if (!is_lua_stmts_only_direct_1arg(s.body, name)) return false;
+                break;
+            case Stmt::Kind::ForNum:
+                if (!is_lua_expr_only_direct_1arg(*s.start_e, name)) return false;
+                if (!is_lua_expr_only_direct_1arg(*s.stop_e, name)) return false;
+                if (s.step_e && !is_lua_expr_only_direct_1arg(*s.step_e, name)) return false;
+                if (s.names[0] != name && !is_lua_stmts_only_direct_1arg(s.body, name)) return false;
+                break;
+            case Stmt::Kind::ForIn: {
+                for (const auto& v : s.values) {
+                    if (!is_lua_expr_only_direct_1arg(*v, name)) return false;
+                }
+                bool shadowed = false;
+                for (const auto& vn : s.names) if (vn == name) shadowed = true;
+                if (!shadowed && !is_lua_stmts_only_direct_1arg(s.body, name)) return false;
+                break;
+            }
+            case Stmt::Kind::Return:
+                // Multi-value return tail calls (nres == kMulti) won't inline; only 1-value non-multi return inlines.
+                for (std::size_t vi = 0; vi < s.values.size(); ++vi) {
+                    const auto& v = *s.values[vi];
+                    if (s.values.size() > 1 && vi + 1 == s.values.size() &&
+                        v.kind == Expr::Kind::Call && v.lhs->kind == Expr::Kind::Ident && v.lhs->op_or_name == name) {
+                        return false;
+                    }
+                    if (!is_lua_expr_only_direct_1arg(v, name)) return false;
+                }
+                break;
+            case Stmt::Kind::Break:
+                break;
+        }
+    }
+    return true;
+}
+
 struct LuaCompiler {
     LuaCompiler* parent = nullptr;
     std::shared_ptr<LuaProto> proto = std::make_shared<LuaProto>();
@@ -1855,6 +1998,7 @@ struct LuaCompiler {
 
     struct InlineReturnCtx {
         std::uint16_t dst = 0;
+        bool at_tail = false;
         std::vector<std::size_t> end_jmps;
     };
     InlineReturnCtx* inline_ret = nullptr;
@@ -1936,7 +2080,7 @@ struct LuaCompiler {
     void patch_jmp(std::size_t jmp_pc, std::size_t target_pc) {
         std::int32_t offset = static_cast<std::int32_t>(target_pc) - static_cast<std::int32_t>(jmp_pc + 1);
         const Op op = proto->code[jmp_pc].op;
-        if (op == Op::JmpNeqK || op == Op::JmpNeqImm || op == Op::JmpModNeq0) {
+        if (op == Op::JmpNeqK || op == Op::JmpNeqImm || op == Op::JmpEqImm || op == Op::JmpModNeq0) {
             if (offset < -32768 || offset > 32767) throw LuaError("Branch offset out of range");
             proto->code[jmp_pc].c = static_cast<std::uint16_t>(static_cast<std::int16_t>(offset));
         } else {
@@ -2304,9 +2448,12 @@ struct LuaCompiler {
                     if (ret_s.values.empty()) emit(Op::LoadNil, dst, 1);
                     else compile_expr_to(*ret_s.values[0], dst);
                 } else {
-                    InlineReturnCtx ctx{dst, {}};
+                    InlineReturnCtx ctx{dst, false, {}};
                     inline_ret = &ctx;
-                    compile_stmts(fn_e.fn_body);
+                    for (std::size_t bi = 0; bi < fn_e.fn_body.size(); ++bi) {
+                        ctx.at_tail = (bi + 1 == fn_e.fn_body.size());
+                        compile_stmt(*fn_e.fn_body[bi]);
+                    }
                     inline_ret = nullptr;
                     if (fn_e.fn_body.back()->kind != Stmt::Kind::Return) {
                         emit(Op::LoadNil, dst, 1);
@@ -2418,10 +2565,12 @@ struct LuaCompiler {
     }
 
     void compile_stmts(std::span<const StmtPtr> stmts) {
-        for (const auto& sp : stmts) compile_stmt(*sp);
+        for (std::size_t si = 0; si < stmts.size(); ++si) {
+            compile_stmt(*stmts[si], stmts.subspan(si + 1));
+        }
     }
 
-    void compile_stmt(const Stmt& s) {
+    void compile_stmt(const Stmt& s, std::span<const StmtPtr> trailing = {}) {
         switch (s.kind) {
             case Stmt::Kind::LocalAssign: {
                 // Fast single-variable local (handles `local function f(...)` recursion too!)
@@ -2439,12 +2588,17 @@ struct LuaCompiler {
                             emit(Op::StoreBox, lv.slot, tr);
                             next_reg = saved;
                         } else {
-                            compile_expr_to(*s.values[0], lv.slot);
                             bool param_mut = false;
-                            if (!assigned_names.contains(s.names[0]) &&
-                                check_inlineable_leaf_fn(*s.values[0], s.names[0], param_mut)) {
+                            const bool inlineable = !assigned_names.contains(s.names[0]) &&
+                                check_inlineable_leaf_fn(*s.values[0], s.names[0], param_mut);
+                            if (inlineable) {
                                 locals[lv_idx].inline_leaf = s.values[0].get();
                                 locals[lv_idx].inline_leaf_param_assigned = param_mut;
+                            }
+                            // Dead closure elision: if every use in the enclosing block is a direct
+                            // 1-arg inlined call, skip compiling sub_proto and emitting Op::Closure!
+                            if (!inlineable || !is_lua_stmts_only_direct_1arg(trailing, s.names[0])) {
+                                compile_expr_to(*s.values[0], lv.slot);
                             }
                         }
                         return;
@@ -2573,6 +2727,22 @@ struct LuaCompiler {
                 pop_scope();
                 return;
             case Stmt::Kind::If: {
+                // Inverted single-instruction break guard: `if x == imm16 then break end` -> Op::JmpEqImm!
+                if (s.elseifs.empty() && s.else_body.empty() &&
+                    s.body.size() == 1 && s.body[0]->kind == Stmt::Kind::Break && !loops.empty() &&
+                    s.cond->kind == Expr::Kind::Binary && s.cond->op_or_name == "==" &&
+                    s.cond->rhs->kind == Expr::Kind::Lit) {
+                    std::int16_t imm16 = 0;
+                    if (try_exact_i16(s.cond->rhs->lit, imm16)) {
+                        const std::uint16_t saved = next_reg;
+                        const std::uint16_t lr = compile_expr_any(*s.cond->lhs);
+                        next_reg = saved;
+                        loops.back().break_jmps.push_back(emit(Op::JmpEqImm, lr, static_cast<std::uint16_t>(imm16), 0));
+                        return;
+                    }
+                }
+                const bool prev_tail = inline_ret ? inline_ret->at_tail : false;
+                if (inline_ret) inline_ret->at_tail = false;
                 std::vector<std::size_t> end_jmps;
                 std::size_t jf = emit_cond_jmp_false(*s.cond);
                 push_scope();
@@ -2596,6 +2766,7 @@ struct LuaCompiler {
                     pop_scope();
                 }
                 for (std::size_t ej : end_jmps) patch_jmp(ej, proto->code.size());
+                if (inline_ret) inline_ret->at_tail = prev_tail;
                 return;
             }
             case Stmt::Kind::While: {
@@ -2705,7 +2876,9 @@ struct LuaCompiler {
                 if (inline_ret != nullptr) {
                     if (s.values.empty()) emit(Op::LoadNil, inline_ret->dst, 1);
                     else compile_expr_to(*s.values[0], inline_ret->dst);
-                    inline_ret->end_jmps.push_back(emit_jmp(Op::Jmp));
+                    if (!inline_ret->at_tail) {
+                        inline_ret->end_jmps.push_back(emit_jmp(Op::Jmp));
+                    }
                     next_reg = saved;
                     return;
                 }
@@ -2804,6 +2977,70 @@ struct CompiledChunkCache {
     [[nodiscard]] static inline std::uint64_t fast_source_hash(std::string_view sv) noexcept {
         const char* p = sv.data();
         std::size_t n = sv.size();
+#if defined(__aarch64__) && defined(__ARM_FEATURE_CRC32)
+        std::uint32_t c0 = static_cast<std::uint32_t>(n ^ 0x9E3779B9u);
+        std::uint32_t c1 = 0x85EBCA6Bu;
+        while (n >= 16) {
+            std::uint64_t w0, w1;
+            std::memcpy(&w0, p, 8);
+            std::memcpy(&w1, p + 8, 8);
+            c0 = __crc32cd(c0, w0);
+            c1 = __crc32cd(c1, w1);
+            p += 16;
+            n -= 16;
+        }
+        if (n >= 8) {
+            std::uint64_t w0;
+            std::memcpy(&w0, p, 8);
+            c0 = __crc32cd(c0, w0);
+            p += 8;
+            n -= 8;
+        }
+        if (n >= 4) {
+            std::uint32_t w4;
+            std::memcpy(&w4, p, 4);
+            c1 = __crc32cw(c1, w4);
+            p += 4;
+            n -= 4;
+        }
+        while (n > 0) {
+            c0 = __crc32cb(c0, static_cast<std::uint8_t>(*p++));
+            --n;
+        }
+        std::uint64_t h = (static_cast<std::uint64_t>(c0) << 32) | c1;
+        h ^= (h >> 30);
+        h *= 0xBF58476D1CE4E5B9ULL;
+        h ^= (h >> 27);
+        return h == 0 ? 1ULL : h;
+#elif (defined(__x86_64__) || defined(_M_X64)) && defined(__SSE4_2__)
+        std::uint64_t c0 = static_cast<std::uint64_t>(n) ^ 0x9E3779B97F4A7C15ULL;
+        std::uint64_t c1 = 0x85EBCA6B85EBCA6BULL;
+        while (n >= 16) {
+            std::uint64_t w0, w1;
+            std::memcpy(&w0, p, 8);
+            std::memcpy(&w1, p + 8, 8);
+            c0 = _mm_crc32_u64(c0, w0);
+            c1 = _mm_crc32_u64(c1, w1);
+            p += 16;
+            n -= 16;
+        }
+        if (n >= 8) {
+            std::uint64_t w0;
+            std::memcpy(&w0, p, 8);
+            c0 = _mm_crc32_u64(c0, w0);
+            p += 8;
+            n -= 8;
+        }
+        while (n > 0) {
+            c0 = _mm_crc32_u8(static_cast<std::uint32_t>(c0), static_cast<std::uint8_t>(*p++));
+            --n;
+        }
+        std::uint64_t h = (c0 << 32) ^ c1;
+        h ^= (h >> 30);
+        h *= 0xBF58476D1CE4E5B9ULL;
+        h ^= (h >> 27);
+        return h == 0 ? 1ULL : h;
+#else
         std::uint64_t h = 0x9E3779B97F4A7C15ULL ^ (static_cast<std::uint64_t>(n) * 0xBF58476D1CE4E5B9ULL);
         while (n >= 8) {
             std::uint64_t w;
@@ -2820,6 +3057,7 @@ struct CompiledChunkCache {
         h *= 0xBF58476D1CE4E5B9ULL;
         h ^= (h >> 27);
         return h == 0 ? 1ULL : h;
+#endif
     }
 
     // Returns non-owning const LuaProto* on cached hit (zero atomic shared_ptr refcount traffic!).
@@ -3183,7 +3421,7 @@ struct LuaVmState {
     return st->reload_steps();
 }
 
-[[gnu::noinline, gnu::cold]] static void op_StepCheck_slow(LUA_DISPATCH_ARGS) {
+[[gnu::noinline, gnu::cold]] static void LUA_PRESERVE_NONE op_StepCheck_slow(LUA_DISPATCH_ARGS) {
     (void)ins_raw;
     steps_rem = lua_slow_step_check(st, steps_rem);
     LUA_NEXT();
@@ -3212,7 +3450,7 @@ struct LuaVmState {
     }
 }
 
-[[gnu::noinline]] static void op_GetTable_slow(LUA_DISPATCH_ARGS) {
+[[gnu::noinline]] static void LUA_PRESERVE_NONE op_GetTable_slow(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const LuaVal obj = regs[ins.b];
     const LuaVal key = regs[ins.c];
@@ -3237,7 +3475,7 @@ struct LuaVmState {
     LUA_NEXT();
 }
 
-[[gnu::noinline]] static void op_GetField_slow(LUA_DISPATCH_ARGS) {
+[[gnu::noinline]] static void LUA_PRESERVE_NONE op_GetField_slow(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const LuaVal obj = regs[ins.b];
     if (obj.is_table()) [[likely]] {
@@ -3257,7 +3495,7 @@ struct LuaVmState {
     LUA_NEXT();
 }
 
-[[gnu::noinline]] static void op_SetTable_slow(LUA_DISPATCH_ARGS) {
+[[gnu::noinline]] static void LUA_PRESERVE_NONE op_SetTable_slow(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const LuaVal obj = regs[ins.a];
     const LuaVal key = regs[ins.b];
@@ -3278,7 +3516,7 @@ struct LuaVmState {
     LUA_NEXT();
 }
 
-[[gnu::noinline]] static void op_SetField_slow(LUA_DISPATCH_ARGS) {
+[[gnu::noinline]] static void LUA_PRESERVE_NONE op_SetField_slow(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const LuaVal obj = regs[ins.a];
     const LuaVal val = regs[ins.c];
@@ -3298,7 +3536,7 @@ struct LuaVmState {
     LUA_NEXT();
 }
 
-[[gnu::noinline]] static void op_GetTableAdd_slow(LUA_DISPATCH_ARGS) {
+[[gnu::noinline]] static void LUA_PRESERVE_NONE op_GetTableAdd_slow(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     st->cf->ret_ip = ip;
     st->sync_steps(steps_rem);
@@ -3321,7 +3559,7 @@ struct LuaVmState {
     LUA_NEXT();
 }
 
-[[gnu::noinline]] static void op_Arith_slow(LUA_DISPATCH_ARGS) {
+[[gnu::noinline]] static void LUA_PRESERVE_NONE op_Arith_slow(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     st->sync_steps(steps_rem);
     const double lv = regs[ins.b].as_num();
@@ -3346,7 +3584,7 @@ struct LuaVmState {
     LUA_NEXT();
 }
 
-[[gnu::noinline]] static void op_Neg_slow(LUA_DISPATCH_ARGS) {
+[[gnu::noinline]] static void LUA_PRESERVE_NONE op_Neg_slow(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     st->sync_steps(steps_rem);
     regs[ins.a].set_num(-regs[ins.b].as_num());
@@ -3354,12 +3592,12 @@ struct LuaVmState {
     LUA_NEXT();
 }
 
-[[gnu::noinline, gnu::cold]] static void op_Len_slow(LUA_DISPATCH_ARGS) {
+[[gnu::noinline, gnu::cold]] static void LUA_PRESERVE_NONE op_Len_slow(LUA_DISPATCH_ARGS) {
     (void)ip; (void)regs; (void)consts; (void)ins_raw;
     lua_throw_error(st, steps_rem, "Attempt to get length of unsupported type");
 }
 
-[[gnu::noinline]] static void op_Cmp_slow(LUA_DISPATCH_ARGS) {
+[[gnu::noinline]] static void LUA_PRESERVE_NONE op_Cmp_slow(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const LuaVal lb = regs[ins.b];
     const LuaVal rc = regs[ins.c];
@@ -3394,7 +3632,7 @@ struct LuaVmState {
     LUA_NEXT();
 }
 
-[[gnu::noinline]] static void op_Eq_slow(LUA_DISPATCH_ARGS) {
+[[gnu::noinline]] static void LUA_PRESERVE_NONE op_Eq_slow(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     if (ins.op == Op::EqK) {
         regs[ins.a].set_bool(lua_eq(regs[ins.b], consts[ins.c]));
@@ -3406,13 +3644,13 @@ struct LuaVmState {
     LUA_NEXT();
 }
 
-[[gnu::noinline]] static void op_JmpNeqK_slow(LUA_DISPATCH_ARGS) {
+[[gnu::noinline]] static void LUA_PRESERVE_NONE op_JmpNeqK_slow(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     if (!lua_eq(regs[ins.a], consts[ins.b])) ip += static_cast<std::int16_t>(ins.c);
     LUA_NEXT();
 }
 
-[[gnu::noinline]] static void op_JmpModNeq0_slow(LUA_DISPATCH_ARGS) {
+[[gnu::noinline]] static void LUA_PRESERVE_NONE op_JmpModNeq0_slow(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const LuaVal la = regs[ins.a];
     const FastModK fm = st->fastmod[ins.b];
@@ -3435,7 +3673,7 @@ struct LuaVmState {
     LUA_NEXT();
 }
 
-[[gnu::noinline]] static void op_ForPrep_slow(LUA_DISPATCH_ARGS) {
+[[gnu::noinline]] static void LUA_PRESERVE_NONE op_ForPrep_slow(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     double cur, stop, step;
     try {
@@ -3480,7 +3718,7 @@ struct LuaVmState {
     LUA_NEXT();
 }
 
-[[gnu::noinline]] static void op_ForLoop1_slow(LUA_DISPATCH_ARGS) {
+[[gnu::noinline]] static void LUA_PRESERVE_NONE op_ForLoop1_slow(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const double cur = regs[ins.a].as_num_unchecked() + 1.0;
     regs[ins.a].set_num(cur);
@@ -3494,7 +3732,7 @@ struct LuaVmState {
     LUA_NEXT();
 }
 
-[[gnu::noinline]] static void op_ForLoop_slow(LUA_DISPATCH_ARGS) {
+[[gnu::noinline]] static void LUA_PRESERVE_NONE op_ForLoop_slow(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     double cur = regs[ins.a].as_num_unchecked();
     const double stop = regs[ins.a + 1].as_num_unchecked();
@@ -3511,7 +3749,7 @@ struct LuaVmState {
     LUA_NEXT();
 }
 
-[[gnu::noinline]] static void op_Call_slow(LUA_DISPATCH_ARGS) {
+[[gnu::noinline]] static void LUA_PRESERVE_NONE op_Call_slow(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const LuaVal callee = regs[ins.a];
     if (!callee.is_fn()) [[unlikely]] lua_throw_error(st, steps_rem, "Attempt to call non-function value");
@@ -3595,7 +3833,7 @@ struct LuaVmState {
     LUA_NEXT();
 }
 
-[[gnu::noinline]] static void op_Call1_slow(LUA_DISPATCH_ARGS) {
+[[gnu::noinline]] static void LUA_PRESERVE_NONE op_Call1_slow(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const LuaVal callee = regs[ins.b];
     const LuaVal arg0 = regs[ins.c];
@@ -3651,7 +3889,7 @@ struct LuaVmState {
     LUA_NEXT();
 }
 
-[[gnu::noinline]] static void op_Return_slow(LUA_DISPATCH_ARGS) {
+[[gnu::noinline]] static void LUA_PRESERVE_NONE op_Return_slow(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     st->owned_str_mask = 0;
     VmFrame* cf = st->cf;
@@ -3702,7 +3940,7 @@ struct LuaVmState {
     LUA_NEXT();
 }
 
-[[gnu::noinline]] static void op_RetArithImm_slow(LUA_DISPATCH_ARGS) {
+[[gnu::noinline]] static void LUA_PRESERVE_NONE op_RetArithImm_slow(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     st->sync_steps(steps_rem);
     const double lv = regs[ins.a].as_num();
@@ -3751,7 +3989,7 @@ struct LuaVmState {
 }
 
 // --- Register-Pinned Zero-Frame Direct-Threaded Opcode Handlers ---
-static void op_LoadNil(LUA_DISPATCH_ARGS) {
+static void LUA_PRESERVE_NONE op_LoadNil(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     for (std::uint16_t i = 0; i < ins.b; ++i) {
         lua_clear_owned(st, static_cast<std::uint16_t>(ins.a + i));
@@ -3759,19 +3997,19 @@ static void op_LoadNil(LUA_DISPATCH_ARGS) {
     }
     LUA_NEXT();
 }
-static void op_LoadBool(LUA_DISPATCH_ARGS) {
+static void LUA_PRESERVE_NONE op_LoadBool(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     lua_clear_owned(st, ins.a);
     regs[ins.a].set_bool(ins.b != 0);
     LUA_NEXT();
 }
-static void op_LoadK(LUA_DISPATCH_ARGS) {
+static void LUA_PRESERVE_NONE op_LoadK(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     lua_clear_owned(st, ins.a);
     regs[ins.a] = consts[ins.b];
     LUA_NEXT();
 }
-static void op_Move(LUA_DISPATCH_ARGS) {
+static void LUA_PRESERVE_NONE op_Move(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     if (ins.a != ins.b) {
         if (st->owned_str_mask != 0ULL) [[unlikely]] {
@@ -3783,49 +4021,49 @@ static void op_Move(LUA_DISPATCH_ARGS) {
     if (ins.flags != 0) [[unlikely]] st->cf->open_top = st->cf->base + ins.a + 1;
     LUA_NEXT();
 }
-static void op_GetGlobal(LUA_DISPATCH_ARGS) {
+static void LUA_PRESERVE_NONE op_GetGlobal(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     lua_clear_owned(st, ins.a);
     regs[ins.a] = st->globals->get(st->pr->names[ins.b]);
     LUA_NEXT();
 }
-static void op_SetGlobal(LUA_DISPATCH_ARGS) {
+static void LUA_PRESERVE_NONE op_SetGlobal(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     lua_clear_owned(st, ins.a);
     st->globals->set(st->pr->names[ins.b], regs[ins.a]);
     LUA_NEXT();
 }
-static void op_NewBox(LUA_DISPATCH_ARGS) {
+static void LUA_PRESERVE_NONE op_NewBox(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     if (ins.b != kMulti) lua_clear_owned(st, ins.b);
     st->cf->boxes[ins.a] = st->arena->new_box(ins.b == kMulti ? LuaVal{} : regs[ins.b]);
     LUA_NEXT();
 }
-static void op_LoadBox(LUA_DISPATCH_ARGS) {
+static void LUA_PRESERVE_NONE op_LoadBox(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     lua_clear_owned(st, ins.a);
     regs[ins.a] = *st->cf->boxes[ins.b];
     LUA_NEXT();
 }
-static void op_StoreBox(LUA_DISPATCH_ARGS) {
+static void LUA_PRESERVE_NONE op_StoreBox(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     lua_clear_owned(st, ins.b);
     *st->cf->boxes[ins.a] = regs[ins.b];
     LUA_NEXT();
 }
-static void op_GetUpval(LUA_DISPATCH_ARGS) {
+static void LUA_PRESERVE_NONE op_GetUpval(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     lua_clear_owned(st, ins.a);
     regs[ins.a] = *st->cf->fn->upvals[ins.b];
     LUA_NEXT();
 }
-static void op_SetUpval(LUA_DISPATCH_ARGS) {
+static void LUA_PRESERVE_NONE op_SetUpval(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     lua_clear_owned(st, ins.b);
     *st->cf->fn->upvals[ins.a] = regs[ins.b];
     LUA_NEXT();
 }
-static void op_NewTable(LUA_DISPATCH_ARGS) {
+static void LUA_PRESERVE_NONE op_NewTable(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     lua_clear_owned(st, ins.a);
     LuaTable* tbl = st->arena->new_table(ins.b);
@@ -3840,7 +4078,7 @@ static void op_NewTable(LUA_DISPATCH_ARGS) {
     }
     LUA_NEXT();
 }
-static void op_GetTable(LUA_DISPATCH_ARGS) {
+static void LUA_PRESERVE_NONE op_GetTable(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     lua_clear_owned(st, ins.a);
     const LuaVal obj = regs[ins.b];
@@ -3858,7 +4096,7 @@ static void op_GetTable(LUA_DISPATCH_ARGS) {
     }
     LUA_MUSTTAIL return op_GetTable_slow(ip, regs, consts, steps_rem, ins_raw, st);
 }
-static void op_GetTableAdd(LUA_DISPATCH_ARGS) {
+static void LUA_PRESERVE_NONE op_GetTableAdd(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const LuaVal obj = regs[ins.b];
     const LuaVal key = regs[ins.c];
@@ -3885,12 +4123,12 @@ static void op_GetTableAdd(LUA_DISPATCH_ARGS) {
     }
     LUA_MUSTTAIL return op_GetTableAdd_slow(ip, regs, consts, steps_rem, ins_raw, st);
 }
-static void op_GetField(LUA_DISPATCH_ARGS) {
+static void LUA_PRESERVE_NONE op_GetField(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     lua_clear_owned(st, ins.a);
     LUA_MUSTTAIL return op_GetField_slow(ip, regs, consts, steps_rem, ins_raw, st);
 }
-static void op_SetTable(LUA_DISPATCH_ARGS) {
+static void LUA_PRESERVE_NONE op_SetTable(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     if (st->owned_str_mask != 0ULL) [[unlikely]] {
         if (ins.b < 64) st->owned_str_mask &= ~(1ULL << ins.b);
@@ -3907,10 +4145,9 @@ static void op_SetTable(LUA_DISPATCH_ARGS) {
             if (idx0 == asz && asz < t.array_part.cap) [[likely]] {
                 t.array_part.ptr[asz] = val;
                 t.array_part.len = asz + 1u;
-                ++t.array_non_nil;
                 LUA_NEXT();
             }
-            if (idx0 < asz && !t.array_part.ptr[idx0].is_nil()) [[likely]] {
+            if (idx0 < asz) [[likely]] {
                 t.array_part.ptr[idx0] = val;
                 LUA_NEXT();
             }
@@ -3922,12 +4159,12 @@ static void op_SetTable(LUA_DISPATCH_ARGS) {
     }
     LUA_MUSTTAIL return op_SetTable_slow(ip, regs, consts, steps_rem, ins_raw, st);
 }
-static void op_SetField(LUA_DISPATCH_ARGS) {
+static void LUA_PRESERVE_NONE op_SetField(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     lua_clear_owned(st, ins.c);
     LUA_MUSTTAIL return op_SetField_slow(ip, regs, consts, steps_rem, ins_raw, st);
 }
-static void op_SetList(LUA_DISPATCH_ARGS) {
+static void LUA_PRESERVE_NONE op_SetList(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     st->owned_str_mask = 0;
     auto& t = *regs[ins.a].as_table_unchecked();
@@ -3943,7 +4180,7 @@ static void op_SetList(LUA_DISPATCH_ARGS) {
     steps_rem = st->reload_steps();
     LUA_NEXT();
 }
-static void op_Add(LUA_DISPATCH_ARGS) {
+static void LUA_PRESERVE_NONE op_Add(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const LuaVal lb = regs[ins.b];
     const LuaVal rc = regs[ins.c];
@@ -3962,7 +4199,7 @@ static void op_Add(LUA_DISPATCH_ARGS) {
     }
     LUA_MUSTTAIL return op_Arith_slow(ip, regs, consts, steps_rem, ins_raw, st);
 }
-static void op_Sub(LUA_DISPATCH_ARGS) {
+static void LUA_PRESERVE_NONE op_Sub(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const LuaVal lb = regs[ins.b];
     const LuaVal rc = regs[ins.c];
@@ -3981,7 +4218,7 @@ static void op_Sub(LUA_DISPATCH_ARGS) {
     }
     LUA_MUSTTAIL return op_Arith_slow(ip, regs, consts, steps_rem, ins_raw, st);
 }
-static void op_Mul(LUA_DISPATCH_ARGS) {
+static void LUA_PRESERVE_NONE op_Mul(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const LuaVal lb = regs[ins.b];
     const LuaVal rc = regs[ins.c];
@@ -4000,7 +4237,7 @@ static void op_Mul(LUA_DISPATCH_ARGS) {
     }
     LUA_MUSTTAIL return op_Arith_slow(ip, regs, consts, steps_rem, ins_raw, st);
 }
-static void op_Div(LUA_DISPATCH_ARGS) {
+static void LUA_PRESERVE_NONE op_Div(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const LuaVal lb = regs[ins.b];
     const LuaVal rc = regs[ins.c];
@@ -4010,7 +4247,7 @@ static void op_Div(LUA_DISPATCH_ARGS) {
     }
     LUA_MUSTTAIL return op_Arith_slow(ip, regs, consts, steps_rem, ins_raw, st);
 }
-static void op_IDiv(LUA_DISPATCH_ARGS) {
+static void LUA_PRESERVE_NONE op_IDiv(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const LuaVal lb = regs[ins.b];
     const LuaVal rc = regs[ins.c];
@@ -4020,7 +4257,7 @@ static void op_IDiv(LUA_DISPATCH_ARGS) {
     }
     LUA_MUSTTAIL return op_Arith_slow(ip, regs, consts, steps_rem, ins_raw, st);
 }
-static void op_Mod(LUA_DISPATCH_ARGS) {
+static void LUA_PRESERVE_NONE op_Mod(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const LuaVal lb = regs[ins.b];
     const LuaVal rc = regs[ins.c];
@@ -4034,10 +4271,10 @@ static void op_Mod(LUA_DISPATCH_ARGS) {
     }
     LUA_MUSTTAIL return op_Arith_slow(ip, regs, consts, steps_rem, ins_raw, st);
 }
-static void op_Pow(LUA_DISPATCH_ARGS) {
+static void LUA_PRESERVE_NONE op_Pow(LUA_DISPATCH_ARGS) {
     LUA_MUSTTAIL return op_Arith_slow(ip, regs, consts, steps_rem, ins_raw, st);
 }
-static void op_BitOp(LUA_DISPATCH_ARGS) {
+static void LUA_PRESERVE_NONE op_BitOp(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     try {
         if (ins.op == Op::BNot) {
@@ -4070,7 +4307,7 @@ static void op_BitOp(LUA_DISPATCH_ARGS) {
     }
     LUA_NEXT();
 }
-static void op_Concat(LUA_DISPATCH_ARGS) {
+static void LUA_PRESERVE_NONE op_Concat(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     if (regs[ins.b].is_str() && ins.a == ins.b && ins.a < 64 &&
         ((st->owned_str_mask >> ins.a) & 1ULL) != 0ULL) [[likely]] {
@@ -4100,7 +4337,7 @@ static void op_Concat(LUA_DISPATCH_ARGS) {
     }
     LUA_NEXT();
 }
-static void op_AddK(LUA_DISPATCH_ARGS) {
+static void LUA_PRESERVE_NONE op_AddK(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const LuaVal lb = regs[ins.b];
     const LuaVal kc = consts[ins.c];
@@ -4119,7 +4356,7 @@ static void op_AddK(LUA_DISPATCH_ARGS) {
     }
     LUA_MUSTTAIL return op_Arith_slow(ip, regs, consts, steps_rem, ins_raw, st);
 }
-static void op_SubK(LUA_DISPATCH_ARGS) {
+static void LUA_PRESERVE_NONE op_SubK(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const LuaVal lb = regs[ins.b];
     const LuaVal kc = consts[ins.c];
@@ -4138,7 +4375,7 @@ static void op_SubK(LUA_DISPATCH_ARGS) {
     }
     LUA_MUSTTAIL return op_Arith_slow(ip, regs, consts, steps_rem, ins_raw, st);
 }
-static void op_MulK(LUA_DISPATCH_ARGS) {
+static void LUA_PRESERVE_NONE op_MulK(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const LuaVal lb = regs[ins.b];
     const LuaVal kc = consts[ins.c];
@@ -4157,7 +4394,7 @@ static void op_MulK(LUA_DISPATCH_ARGS) {
     }
     LUA_MUSTTAIL return op_Arith_slow(ip, regs, consts, steps_rem, ins_raw, st);
 }
-static void op_ModK(LUA_DISPATCH_ARGS) {
+static void LUA_PRESERVE_NONE op_ModK(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const LuaVal lb = regs[ins.b];
     const FastModK fm = st->fastmod[ins.c];
@@ -4173,7 +4410,7 @@ static void op_ModK(LUA_DISPATCH_ARGS) {
     }
     LUA_MUSTTAIL return op_Arith_slow(ip, regs, consts, steps_rem, ins_raw, st);
 }
-static void op_AddImm(LUA_DISPATCH_ARGS) {
+static void LUA_PRESERVE_NONE op_AddImm(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const LuaVal lb = regs[ins.b];
     const std::int32_t imm = static_cast<std::int16_t>(ins.c);
@@ -4192,7 +4429,7 @@ static void op_AddImm(LUA_DISPATCH_ARGS) {
     }
     LUA_MUSTTAIL return op_Arith_slow(ip, regs, consts, steps_rem, ins_raw, st);
 }
-static void op_SubImm(LUA_DISPATCH_ARGS) {
+static void LUA_PRESERVE_NONE op_SubImm(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const LuaVal lb = regs[ins.b];
     const std::int32_t imm = static_cast<std::int16_t>(ins.c);
@@ -4211,7 +4448,7 @@ static void op_SubImm(LUA_DISPATCH_ARGS) {
     }
     LUA_MUSTTAIL return op_Arith_slow(ip, regs, consts, steps_rem, ins_raw, st);
 }
-static void op_MulImm(LUA_DISPATCH_ARGS) {
+static void LUA_PRESERVE_NONE op_MulImm(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const LuaVal lb = regs[ins.b];
     const std::int32_t imm = static_cast<std::int16_t>(ins.c);
@@ -4230,12 +4467,12 @@ static void op_MulImm(LUA_DISPATCH_ARGS) {
     }
     LUA_MUSTTAIL return op_Arith_slow(ip, regs, consts, steps_rem, ins_raw, st);
 }
-static void op_Not(LUA_DISPATCH_ARGS) {
+static void LUA_PRESERVE_NONE op_Not(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     regs[ins.a].set_bool(!regs[ins.b].truthy());
     LUA_NEXT();
 }
-static void op_Neg(LUA_DISPATCH_ARGS) {
+static void LUA_PRESERVE_NONE op_Neg(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const LuaVal lb = regs[ins.b];
     if (lb.is_int()) [[likely]] {
@@ -4251,7 +4488,7 @@ static void op_Neg(LUA_DISPATCH_ARGS) {
     }
     LUA_MUSTTAIL return op_Neg_slow(ip, regs, consts, steps_rem, ins_raw, st);
 }
-static void op_Len(LUA_DISPATCH_ARGS) {
+static void LUA_PRESERVE_NONE op_Len(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const LuaVal v = regs[ins.b];
     if (v.is_table()) [[likely]] {
@@ -4264,7 +4501,7 @@ static void op_Len(LUA_DISPATCH_ARGS) {
     }
     LUA_MUSTTAIL return op_Len_slow(ip, regs, consts, steps_rem, ins_raw, st);
 }
-static void op_Eq(LUA_DISPATCH_ARGS) {
+static void LUA_PRESERVE_NONE op_Eq(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const LuaVal lb = regs[ins.b];
     const LuaVal rc = regs[ins.c];
@@ -4274,7 +4511,7 @@ static void op_Eq(LUA_DISPATCH_ARGS) {
     }
     LUA_MUSTTAIL return op_Eq_slow(ip, regs, consts, steps_rem, ins_raw, st);
 }
-static void op_Neq(LUA_DISPATCH_ARGS) {
+static void LUA_PRESERVE_NONE op_Neq(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const LuaVal lb = regs[ins.b];
     const LuaVal rc = regs[ins.c];
@@ -4284,7 +4521,7 @@ static void op_Neq(LUA_DISPATCH_ARGS) {
     }
     LUA_MUSTTAIL return op_Eq_slow(ip, regs, consts, steps_rem, ins_raw, st);
 }
-static void op_Lt(LUA_DISPATCH_ARGS) {
+static void LUA_PRESERVE_NONE op_Lt(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const LuaVal lb = regs[ins.b];
     const LuaVal rc = regs[ins.c];
@@ -4298,7 +4535,7 @@ static void op_Lt(LUA_DISPATCH_ARGS) {
     }
     LUA_MUSTTAIL return op_Cmp_slow(ip, regs, consts, steps_rem, ins_raw, st);
 }
-static void op_Le(LUA_DISPATCH_ARGS) {
+static void LUA_PRESERVE_NONE op_Le(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const LuaVal lb = regs[ins.b];
     const LuaVal rc = regs[ins.c];
@@ -4312,7 +4549,7 @@ static void op_Le(LUA_DISPATCH_ARGS) {
     }
     LUA_MUSTTAIL return op_Cmp_slow(ip, regs, consts, steps_rem, ins_raw, st);
 }
-static void op_Gt(LUA_DISPATCH_ARGS) {
+static void LUA_PRESERVE_NONE op_Gt(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const LuaVal lb = regs[ins.b];
     const LuaVal rc = regs[ins.c];
@@ -4326,7 +4563,7 @@ static void op_Gt(LUA_DISPATCH_ARGS) {
     }
     LUA_MUSTTAIL return op_Cmp_slow(ip, regs, consts, steps_rem, ins_raw, st);
 }
-static void op_Ge(LUA_DISPATCH_ARGS) {
+static void LUA_PRESERVE_NONE op_Ge(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const LuaVal lb = regs[ins.b];
     const LuaVal rc = regs[ins.c];
@@ -4340,7 +4577,7 @@ static void op_Ge(LUA_DISPATCH_ARGS) {
     }
     LUA_MUSTTAIL return op_Cmp_slow(ip, regs, consts, steps_rem, ins_raw, st);
 }
-static void op_EqK(LUA_DISPATCH_ARGS) {
+static void LUA_PRESERVE_NONE op_EqK(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const LuaVal lb = regs[ins.b];
     const LuaVal kc = consts[ins.c];
@@ -4350,7 +4587,7 @@ static void op_EqK(LUA_DISPATCH_ARGS) {
     }
     LUA_MUSTTAIL return op_Eq_slow(ip, regs, consts, steps_rem, ins_raw, st);
 }
-static void op_Jmp(LUA_DISPATCH_ARGS) {
+static void LUA_PRESERVE_NONE op_Jmp(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const std::int32_t off = ins.sbx();
     ip += off;
@@ -4362,7 +4599,7 @@ static void op_Jmp(LUA_DISPATCH_ARGS) {
     }
     LUA_NEXT();
 }
-static void op_JmpFalse(LUA_DISPATCH_ARGS) {
+static void LUA_PRESERVE_NONE op_JmpFalse(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     if (!regs[ins.a].truthy()) {
         const std::int32_t off = ins.sbx();
@@ -4376,7 +4613,7 @@ static void op_JmpFalse(LUA_DISPATCH_ARGS) {
     }
     LUA_NEXT();
 }
-static void op_JmpTrue(LUA_DISPATCH_ARGS) {
+static void LUA_PRESERVE_NONE op_JmpTrue(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     if (regs[ins.a].truthy()) {
         const std::int32_t off = ins.sbx();
@@ -4390,7 +4627,7 @@ static void op_JmpTrue(LUA_DISPATCH_ARGS) {
     }
     LUA_NEXT();
 }
-static void op_ForPrep(LUA_DISPATCH_ARGS) {
+static void LUA_PRESERVE_NONE op_ForPrep(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const LuaVal r0 = regs[ins.a];
     const LuaVal r1 = regs[ins.a + 1];
@@ -4411,7 +4648,7 @@ static void op_ForPrep(LUA_DISPATCH_ARGS) {
     }
     LUA_MUSTTAIL return op_ForPrep_slow(ip, regs, consts, steps_rem, ins_raw, st);
 }
-static void op_ForLoop(LUA_DISPATCH_ARGS) {
+static void LUA_PRESERVE_NONE op_ForLoop(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const LuaVal r0 = regs[ins.a];
     const LuaVal r1 = regs[ins.a + 1];
@@ -4438,7 +4675,7 @@ static void op_ForLoop(LUA_DISPATCH_ARGS) {
     }
     LUA_MUSTTAIL return op_ForLoop_slow(ip, regs, consts, steps_rem, ins_raw, st);
 }
-static void op_ForLoop1(LUA_DISPATCH_ARGS) {
+static void LUA_PRESERVE_NONE op_ForLoop1(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const LuaVal r0 = regs[ins.a];
     const LuaVal r1 = regs[ins.a + 1];
@@ -4460,7 +4697,7 @@ static void op_ForLoop1(LUA_DISPATCH_ARGS) {
     }
     LUA_MUSTTAIL return op_ForLoop1_slow(ip, regs, consts, steps_rem, ins_raw, st);
 }
-static void op_ForLoop1Fast(LUA_DISPATCH_ARGS) {
+static void LUA_PRESERVE_NONE op_ForLoop1Fast(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const LuaVal r0 = regs[ins.a];
     const LuaVal r1 = regs[ins.a + 1];
@@ -4480,7 +4717,7 @@ static void op_ForLoop1Fast(LUA_DISPATCH_ARGS) {
     }
     LUA_MUSTTAIL return op_ForLoop1_slow(ip, regs, consts, steps_rem, ins_raw, st);
 }
-static void op_TForCall(LUA_DISPATCH_ARGS) {
+static void LUA_PRESERVE_NONE op_TForCall(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     st->owned_str_mask = 0;
     const LuaVal iter_v = regs[ins.a];
@@ -4549,7 +4786,7 @@ static void op_TForCall(LUA_DISPATCH_ARGS) {
     }
     LUA_NEXT();
 }
-static void op_Closure(LUA_DISPATCH_ARGS) {
+static void LUA_PRESERVE_NONE op_Closure(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const LuaProto* sub = st->pr->sub_protos[ins.b].get();
     LuaFn* fn = st->arena->new_fn(sub, nullptr);
@@ -4563,7 +4800,7 @@ static void op_Closure(LUA_DISPATCH_ARGS) {
     regs[ins.a].set_fn(fn);
     LUA_NEXT();
 }
-static void op_Vararg(LUA_DISPATCH_ARGS) {
+static void LUA_PRESERVE_NONE op_Vararg(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     st->owned_str_mask = 0;
     const std::size_t vn = st->cf->varargs.size();
@@ -4579,7 +4816,7 @@ static void op_Vararg(LUA_DISPATCH_ARGS) {
     }
     LUA_NEXT();
 }
-static void op_MethodPrep(LUA_DISPATCH_ARGS) {
+static void LUA_PRESERVE_NONE op_MethodPrep(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     lua_clear_owned(st, ins.a);
     lua_clear_owned(st, static_cast<std::uint16_t>(ins.a + 1));
@@ -4608,7 +4845,7 @@ static void op_MethodPrep(LUA_DISPATCH_ARGS) {
     regs[ins.a] = val;
     LUA_NEXT();
 }
-static void op_Call(LUA_DISPATCH_ARGS) {
+static void LUA_PRESERVE_NONE op_Call(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const LuaVal callee = regs[ins.a];
     if (!callee.is_fn() || ins.b == kMulti) [[unlikely]] {
@@ -4654,7 +4891,7 @@ static void op_Call(LUA_DISPATCH_ARGS) {
     regs = new_regs;
     LUA_NEXT();
 }
-static void op_Call1(LUA_DISPATCH_ARGS) {
+static void LUA_PRESERVE_NONE op_Call1(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const LuaVal callee = regs[ins.b];
     const LuaVal arg0 = regs[ins.c];
@@ -4698,7 +4935,7 @@ static void op_Call1(LUA_DISPATCH_ARGS) {
     regs = new_regs;
     LUA_NEXT();
 }
-static void op_JmpNeqK(LUA_DISPATCH_ARGS) {
+static void LUA_PRESERVE_NONE op_JmpNeqK(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const LuaVal la = regs[ins.a];
     const LuaVal kb = consts[ins.b];
@@ -4708,7 +4945,7 @@ static void op_JmpNeqK(LUA_DISPATCH_ARGS) {
     }
     LUA_MUSTTAIL return op_JmpNeqK_slow(ip, regs, consts, steps_rem, ins_raw, st);
 }
-static void op_JmpNeqImm(LUA_DISPATCH_ARGS) {
+static void LUA_PRESERVE_NONE op_JmpNeqImm(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const LuaVal la = regs[ins.a];
     const std::int32_t imm = static_cast<std::int16_t>(ins.b);
@@ -4719,22 +4956,31 @@ static void op_JmpNeqImm(LUA_DISPATCH_ARGS) {
     if (!lua_eq(la, LuaVal::from_int(imm))) ip += static_cast<std::int16_t>(ins.c);
     LUA_NEXT();
 }
-static void op_JmpModNeq0(LUA_DISPATCH_ARGS) {
+static void LUA_PRESERVE_NONE op_JmpEqImm(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     const LuaVal la = regs[ins.a];
-    const FastModK fm = st->fastmod[ins.b];
-    if (la.is_int() && fm.d != 0) [[likely]] {
-        const std::int32_t li = la.as_int_unchecked();
-        if (li >= 0) [[likely]] {
-            if ((fm.c * static_cast<std::uint64_t>(static_cast<std::uint32_t>(li))) >= fm.c) {
-                ip += static_cast<std::int16_t>(ins.c);
-            }
-            LUA_NEXT();
+    const std::int32_t imm = static_cast<std::int16_t>(ins.b);
+    if (la.is_int()) [[likely]] {
+        if (la.as_int_unchecked() == imm) [[unlikely]] ip += static_cast<std::int16_t>(ins.c);
+        LUA_NEXT();
+    }
+    if (lua_eq(la, LuaVal::from_int(imm))) ip += static_cast<std::int16_t>(ins.c);
+    LUA_NEXT();
+}
+static void LUA_PRESERVE_NONE op_JmpModNeq0(LUA_DISPATCH_ARGS) {
+    const Instr ins = std::bit_cast<Instr>(ins_raw);
+    const LuaVal la = regs[ins.a];
+    const std::uint64_t fmc = st->fastmod[ins.b].c;
+    const std::uint64_t u = la.raw_bits() - LuaVal::kTagInt;
+    if (u < 0x80000000ULL && fmc != 0ULL) [[likely]] {
+        if ((fmc * u) >= fmc) {
+            ip += static_cast<std::int16_t>(ins.c);
         }
+        LUA_NEXT();
     }
     LUA_MUSTTAIL return op_JmpModNeq0_slow(ip, regs, consts, steps_rem, ins_raw, st);
 }
-static void op_RetAddImm(LUA_DISPATCH_ARGS) {
+static void LUA_PRESERVE_NONE op_RetAddImm(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     VmFrame* cf = st->cf;
     const LuaVal la = regs[ins.a];
@@ -4762,7 +5008,7 @@ static void op_RetAddImm(LUA_DISPATCH_ARGS) {
     }
     LUA_MUSTTAIL return op_RetArithImm_slow(ip, regs, consts, steps_rem, ins_raw, st);
 }
-static void op_RetMulImm(LUA_DISPATCH_ARGS) {
+static void LUA_PRESERVE_NONE op_RetMulImm(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     VmFrame* cf = st->cf;
     const LuaVal la = regs[ins.a];
@@ -4790,7 +5036,7 @@ static void op_RetMulImm(LUA_DISPATCH_ARGS) {
     }
     LUA_MUSTTAIL return op_RetArithImm_slow(ip, regs, consts, steps_rem, ins_raw, st);
 }
-static void op_Return(LUA_DISPATCH_ARGS) {
+static void LUA_PRESERVE_NONE op_Return(LUA_DISPATCH_ARGS) {
     const Instr ins = std::bit_cast<Instr>(ins_raw);
     VmFrame* cf = st->cf;
     if (cf->fast_ret1 == 0 || ins.b != 1) [[unlikely]] {
@@ -4828,9 +5074,9 @@ const LuaOpHandler kLuaOpTable[static_cast<std::size_t>(Op::Return) + 1] = {
     &op_Jmp, &op_JmpFalse, &op_JmpTrue, &op_JmpFalse, &op_JmpTrue,
     &op_ForPrep, &op_ForLoop, &op_ForLoop1, &op_ForLoop1Fast, &op_TForCall,
     &op_Closure, &op_Vararg, &op_MethodPrep, &op_Call, &op_Call1,
-    &op_JmpNeqK, &op_JmpNeqImm, &op_JmpModNeq0, &op_RetAddImm, &op_RetMulImm, &op_Return,
+    &op_JmpNeqK, &op_JmpNeqImm, &op_JmpEqImm, &op_JmpModNeq0, &op_RetAddImm, &op_RetMulImm, &op_Return,
 };
-static_assert(std::size(kLuaOpTable) == 70);
+static_assert(std::size(kLuaOpTable) == 71);
 
 const LuaOpHandler* lua_op_table() noexcept {
     return kLuaOpTable;

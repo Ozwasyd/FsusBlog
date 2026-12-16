@@ -173,39 +173,50 @@ bool validate_utf8_arm64(std::span<const std::uint8_t> data) noexcept {
     };
 
     // 64-byte (4x16B) unrolled commuted Keiser-Lemire main loop: 55 NEON ops/64B under FEAT_SHA3!
-    bool ascii_hint = false;
+    // Outer 4 KiB chunking eliminates per-64B ascii_hint / bitmask branches and dead prev copies.
     while (rem >= 64) {
-        const uint8x16_t v0 = vld1q_u8(ptr);
-        const uint8x16_t v1 = vld1q_u8(ptr + 16);
-        const uint8x16_t v2 = vld1q_u8(ptr + 32);
-        const uint8x16_t v3 = vld1q_u8(ptr + 48);
-        if constexpr (RejectNul) {
-            err = vorrq_u8(err, vceqzq_u8(vminq_u8(vminq_u8(v0, v1), vminq_u8(v2, v3))));
-        }
-        if (ascii_hint) [[unlikely]] {
-            const uint8x16_t u = vorrq_u8(vorrq_u8(v0, v1), vorrq_u8(v2, v3));
-            if (vmaxvq_u8(u) < 0x80u) {
-                err = vorrq_u8(err, vqsubq_u8(prev, inc_mask));
-                prev = v3;
-                t1_prev = k02;
-                e0_prev = zero;
-                f0_prev = zero;
-                ptr += 64;
-                rem -= 64;
-                continue;
+        std::size_t chunk_iters = std::min<std::size_t>(rem >> 6, 64uz);
+        uint8x16_t v3_last = prev;
+        do {
+            const uint8x16_t v0 = vld1q_u8(ptr);
+            const uint8x16_t v1 = vld1q_u8(ptr + 16);
+            const uint8x16_t v2 = vld1q_u8(ptr + 32);
+            const uint8x16_t v3 = vld1q_u8(ptr + 48);
+            if constexpr (RejectNul) {
+                err = vorrq_u8(err, vceqzq_u8(vminq_u8(vminq_u8(v0, v1), vminq_u8(v2, v3))));
             }
-            ascii_hint = false;
-        }
-        const uint8x16_t e0 = step_utf8_vec(v0);
-        const uint8x16_t e1 = step_utf8_vec(v1);
-        const uint8x16_t e2 = step_utf8_vec(v2);
-        const uint8x16_t e3 = step_utf8_vec(v3);
-        err = vorrq_u8(err, vorrq_u8(vorrq_u8(e0, e1), vorrq_u8(e2, e3)));
-        prev = v3;
-        ptr += 64;
-        rem -= 64;
-        if (((rem & 4032uz) == 0uz) && vmaxvq_u8(v3) < 0x80u) [[unlikely]] {
-            ascii_hint = true;
+            const uint8x16_t e0 = step_utf8_vec(v0);
+            const uint8x16_t e1 = step_utf8_vec(v1);
+            const uint8x16_t e2 = step_utf8_vec(v2);
+            const uint8x16_t e3 = step_utf8_vec(v3);
+            err = vorrq_u8(err, vorrq_u8(vorrq_u8(e0, e1), vorrq_u8(e2, e3)));
+            v3_last = v3;
+            ptr += 64;
+            rem -= 64;
+        } while (--chunk_iters != 0);
+        prev = v3_last;
+        // Opportunistic re-entry into fast 64B ASCII skip if chunk ended on pure ASCII
+        if (rem >= 64 && vmaxvq_u8(prev) < 0x80u) [[unlikely]] {
+            while (rem >= 64) {
+                const uint8x16_t a = vld1q_u8(ptr);
+                const uint8x16_t b = vld1q_u8(ptr + 16);
+                const uint8x16_t c = vld1q_u8(ptr + 32);
+                const uint8x16_t d = vld1q_u8(ptr + 48);
+                if constexpr (RejectNul) {
+                    err = vorrq_u8(err, vceqzq_u8(vminq_u8(vminq_u8(a, b), vminq_u8(c, d))));
+                }
+                if (vmaxvq_u8(vorrq_u8(vorrq_u8(a, b), vorrq_u8(c, d))) < 0x80u) {
+                    err = vorrq_u8(err, vqsubq_u8(prev, inc_mask));
+                    prev = d;
+                    t1_prev = k02;
+                    e0_prev = zero;
+                    f0_prev = zero;
+                    ptr += 64;
+                    rem -= 64;
+                    continue;
+                }
+                break;
+            }
         }
     }
 
