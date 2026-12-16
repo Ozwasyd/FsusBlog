@@ -361,7 +361,7 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
         const bool persistent = input.remember_me && runtime.capabilities.site_persistent_refresh;
         std::int64_t expires_ms = unix_ms_now() + 8LL * 3600 * 1000;
 
-        // Phase 1: Atomically consume one-time challenge + fetch credential & active PQ device keys, then release DB conn!
+        // Phase 1 (1 RTT): Atomically consume one-time challenge (gated on enabled credential) + fetch credential & active PQ keys, then release DB conn!
         std::vector<std::uint8_t> expected_challenge;
         std::int64_t challenge_started_ms = 0;
         Uuid user_id{};
@@ -372,50 +372,85 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
         std::int64_t gen_changed_ms = 0;
         std::vector<std::pair<Uuid, std::vector<std::uint8_t>>> active_pq_keys;
         {
+            bool ch_existed = false;
+            bool cred_ok = false;
+            std::string ch_opts_str;
+            const std::array<pg::PgParam, 2> p_phase1 = {
+                pg::PgParam::bytea_view(*state_dig),
+                pg::PgParam::bytea_view(input.raw_id),
+            };
+            const std::array<pg::PgParam, 1> p_pq = {
+                pg::PgParam::bytea_view(input.raw_id),
+            };
+            const std::array<pg::PgPipelineItem, 2> phase1_pipe = {{
+                {
+                    "WITH cred AS ("
+                    "  SELECT pc.user_id, pc.public_key, pc.sign_count, ps.account_id, ps.user_handle,"
+                    "         u.enabled, u.generation, u.role, u.generation_changed_at "
+                    "  FROM public.passkey_credential pc "
+                    "  JOIN public.passkey_subject ps ON ps.user_id = pc.user_id "
+                    "  JOIN public.blog_user u ON u.id = pc.user_id "
+                    "  WHERE pc.credential_id = $2"
+                    "), ch_exists AS ("
+                    "  SELECT 1 AS ok FROM public.passkey_challenge "
+                    "  WHERE digest = $1 AND user_id IS NULL AND expires_at > pg_catalog.clock_timestamp()"
+                    "), ch AS ("
+                    "  DELETE FROM public.passkey_challenge "
+                    "  WHERE digest = $1 AND user_id IS NULL AND expires_at > pg_catalog.clock_timestamp() "
+                    "    AND EXISTS (SELECT 1 FROM cred WHERE enabled) "
+                    "  RETURNING options, started_at"
+                    ") "
+                    "SELECT EXISTS (SELECT 1 FROM ch_exists), ch.options, ch.started_at, "
+                    "       cred.user_id, cred.public_key, cred.sign_count, cred.account_id, "
+                    "       cred.user_handle, cred.enabled, cred.generation, cred.role, cred.generation_changed_at "
+                    "FROM (SELECT 1) AS _one LEFT JOIN ch ON true LEFT JOIN cred ON true",
+                    p_phase1,
+                    [&](const pg::PgRowView& rv) {
+                        if (rv.size() < 12) return;
+                        ch_existed = !rv.is_null(0) && rv.as_bool(0);
+                        if (!rv.is_null(1)) ch_opts_str = rv.as_str(1);
+                        if (!rv.is_null(2)) challenge_started_ms = rv.as_unix_ms(2);
+                        if (!rv.is_null(3) && !rv.is_null(8) && rv.as_bool(8)) {
+                            cred_ok = true;
+                            user_id = rv.as_uuid(3);
+                            pub_key = rv.as_bytes(4);
+                            stored_cnt = static_cast<std::uint32_t>(rv.as_i64(5));
+                            account_id = rv.as_i32(6);
+                            expected_handle = rv.as_bytes(7);
+                            user_gen = rv.as_i64(9);
+                            is_admin_account = (rv.as_str(10) == "admin");
+                            gen_changed_ms = rv.as_unix_ms(11);
+                        }
+                    },
+                    false,
+                },
+                {
+                    "SELECT pq.device_id, pq.public_key "
+                    "FROM public.passkey_device_pq_key pq "
+                    "JOIN public.passkey_credential pc ON pc.user_id = pq.user_id "
+                    "WHERE pc.credential_id = $1 AND pq.revoked_at IS NULL",
+                    p_pq,
+                    [&](const pg::PgRowView& rv) {
+                        if (rv.size() >= 2) {
+                            active_pq_keys.emplace_back(rv.as_uuid(0), rv.as_bytes(1));
+                        }
+                    },
+                    false,
+                },
+            }};
             auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-            runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-                auto crows = db.query_args("DELETE FROM public.passkey_challenge WHERE digest = $1 AND user_id IS NULL "
-                    "AND expires_at > pg_catalog.clock_timestamp() RETURNING options, started_at",
-                    *state_dig);
-                if (crows.empty()) {
-                    throw BusinessError(Rejection::Unauthorized, "Passkey login challenge expired or invalid.");
-                }
-                auto opts_val = json::parse(crows[0][0].as_str());
-                challenge_started_ms = crows[0][1].as_unix_ms();
-                auto chall_b64 = opts_val ? opts_val->find("challenge") : nullptr;
-                auto ec = chall_b64 ? base64url_decode(chall_b64->as_str()) : std::nullopt;
-                if (!ec) throw BusinessError(Rejection::Unauthorized, "Corrupt passkey challenge.");
-                expected_challenge = std::move(*ec);
-
-                auto krows = db.query_args(
-                    "SELECT pc.user_id, pc.public_key, pc.sign_count, ps.account_id, ps.user_handle, u.enabled, u.generation, "
-                    "       u.role, u.generation_changed_at "
-                    "FROM public.passkey_credential pc "
-                    "JOIN public.passkey_subject ps ON ps.user_id = pc.user_id "
-                    "JOIN public.blog_user u ON u.id = pc.user_id "
-                    "WHERE pc.credential_id = $1",
-                    input.raw_id);
-                if (krows.empty() || !krows[0][5].as_bool()) {
-                    throw BusinessError(Rejection::Unauthorized, "Passkey credential is not recognized.");
-                }
-                user_id = krows[0][0].as_uuid();
-                pub_key = krows[0][1].as_bytes();
-                stored_cnt = static_cast<std::uint32_t>(krows[0][2].as_i64());
-                account_id = krows[0][3].as_i32();
-                expected_handle = krows[0][4].as_bytes();
-                user_gen = krows[0][6].as_i64();
-                is_admin_account = (krows[0][7].as_str() == "admin");
-                gen_changed_ms = krows[0][8].as_unix_ms();
-
-                auto pq_rows = db.query_args(
-                    "SELECT device_id, public_key FROM public.passkey_device_pq_key "
-                    "WHERE user_id = $1 AND revoked_at IS NULL",
-                    user_id);
-                active_pq_keys.reserve(pq_rows.row_count());
-                for (const auto& r : pq_rows.rows) {
-                    active_pq_keys.emplace_back(r[0].as_uuid(), r[1].as_bytes());
-                }
-            });
+            runtime.lease.run_protected_pipeline_discard_on(conn.get(), phase1_pipe);
+            if (!ch_existed) {
+                throw BusinessError(Rejection::Unauthorized, "Passkey login challenge expired or invalid.");
+            }
+            if (!cred_ok) {
+                throw BusinessError(Rejection::Unauthorized, "Passkey credential is not recognized.");
+            }
+            auto opts_val = json::parse(ch_opts_str);
+            auto chall_b64 = opts_val ? opts_val->find("challenge") : nullptr;
+            auto ec = chall_b64 ? base64url_decode(chall_b64->as_str()) : std::nullopt;
+            if (!ec) throw BusinessError(Rejection::Unauthorized, "Corrupt passkey challenge.");
+            expected_challenge = std::move(*ec);
         } // DB connection & row locks released BEFORE WebAuthn & ML-DSA-65 cryptographic verification!
 
         // Phase 2: Pure CPU cryptography (ECDSA/Ed25519/RSA WebAuthn + ML-DSA-65 device binding) with 0 DB locks!
@@ -478,58 +513,72 @@ void map_identity_endpoints(http::Router& router, ServerRuntimeContext& runtime)
             }
         }
 
-        // Phase 3: Ultra-short CAS write tx enforcing sign_count & user generation atomicity!
+        // Phase 3 (2 RTTs): Ultra-short CAS write tx enforcing sign_count & user generation atomicity!
+        // RTT 1: BEGIN+guard + SELECT blog_user FOR UPDATE + optional PQ touch + passkey sign_count CAS + MFA check (strict FIFO lock order).
+        // RTT 2: mfa_flow OR (admin_sign_in + user_session + optional refresh) + fused COMMIT.
         std::optional<std::array<std::uint8_t, 48>> active_admin_sdig;
         auto conn = runtime.pool.acquire(pg::DbClass::AuthSession);
-        runtime.lease.run_protected_tx_on(conn.get(), [&](pg::PgConnection& db, pg::PgTransaction& tx) {
-            auto ucheck = db.query_args(
-                "SELECT enabled, generation, generation_changed_at FROM public.blog_user WHERE id = $1 FOR UPDATE",
-                user_id);
-            if (ucheck.empty() || !ucheck[0][0].as_bool() || ucheck[0][1].as_i64() != user_gen ||
-                challenge_started_ms < ucheck[0][2].as_unix_ms()) {
+        bool user_ok = false;
+        bool pq_updated = false;
+        bool cred_updated = false;
+        bool has_mfa = false;
+        const std::array<pg::PgParam, 1> u_p = {pg::PgParam::uuid(user_id)};
+        std::array<pg::PgParam, 2> pq_p{};
+        const std::array<pg::PgParam, 4> cred_p = {
+            pg::PgParam::i64(static_cast<std::int64_t>(verified->sign_count)),
+            pg::PgParam::boolean(verified->backup_state),
+            pg::PgParam::bytea_view(input.raw_id),
+            pg::PgParam::i64(static_cast<std::int64_t>(stored_cnt)),
+        };
+        const std::array<pg::PgParam, 1> mfa_p = {pg::PgParam::uuid(user_id)};
+        std::array<pg::PgPipelineItem, 4> pre_pipe{};
+        std::size_t npre = 0;
+        pre_pipe[npre++] = {
+            "SELECT enabled, generation, generation_changed_at FROM public.blog_user WHERE id = $1 FOR UPDATE",
+            u_p,
+            [&](const pg::PgRowView& rv) {
+                if (rv.size() >= 3 && rv.as_bool(0) && rv.as_i64(1) == user_gen &&
+                    challenge_started_ms >= rv.as_unix_ms(2)) {
+                    user_ok = true;
+                }
+            },
+            false,
+        };
+        if (bound_device_pq_id) {
+            pq_p = {pg::PgParam::uuid(user_id), pg::PgParam::uuid(*bound_device_pq_id)};
+            pre_pipe[npre++] = {
+                "UPDATE public.passkey_device_pq_key SET last_used_at = pg_catalog.clock_timestamp() "
+                "WHERE user_id = $1 AND device_id = $2 AND revoked_at IS NULL RETURNING 1",
+                pq_p,
+                [&](const pg::PgRowView&) { pq_updated = true; },
+                false,
+            };
+        }
+        pre_pipe[npre++] = {
+            "UPDATE public.passkey_credential SET sign_count = $1, backed_up = $2, last_used_at = pg_catalog.clock_timestamp() "
+            "WHERE credential_id = $3 AND sign_count = $4 RETURNING 1",
+            cred_p,
+            [&](const pg::PgRowView&) { cred_updated = true; },
+            false,
+        };
+        pre_pipe[npre++] = {
+            "SELECT EXISTS (SELECT 1 FROM public.mfa_totp WHERE user_id = $1)",
+            mfa_p,
+            [&](const pg::PgRowView& rv) {
+                if (!rv.is_null(0)) has_mfa = rv.as_bool(0);
+            },
+            true,
+        };
+        runtime.lease.run_protected_tx_with_prelude_on(
+            conn.get(), std::span<const pg::PgPipelineItem>(pre_pipe.data(), npre),
+            [&](pg::PgConnection&, pg::PgTransaction& tx) {
+            if (!user_ok) {
                 throw BusinessError(Rejection::Unauthorized, "Account security state changed before sign-in completed.");
             }
-            // Pipeline optional PQ device key verification/touch + passkey sign_count CAS + MFA check into 1 RTT.
-            bool has_mfa = false;
-            std::array<pg::PgParam, 2> pq_p{};
-            std::array<pg::PgParam, 4> cred_p = {
-                pg::PgParam::i64(static_cast<std::int64_t>(verified->sign_count)),
-                pg::PgParam::boolean(verified->backup_state),
-                pg::PgParam::bytea_view(input.raw_id),
-                pg::PgParam::i64(static_cast<std::int64_t>(stored_cnt)),
-            };
-            std::array<pg::PgParam, 1> mfa_p = {pg::PgParam::uuid(user_id)};
-            std::array<pg::PgPipelineItem, 3> check_pipe{};
-            std::size_t ncheck = 0;
-            std::size_t pq_idx = 99;
-            if (bound_device_pq_id) {
-                pq_idx = ncheck;
-                pq_p = {pg::PgParam::uuid(user_id), pg::PgParam::uuid(*bound_device_pq_id)};
-                check_pipe[ncheck++] = {
-                    "UPDATE public.passkey_device_pq_key SET last_used_at = pg_catalog.clock_timestamp() "
-                    "WHERE user_id = $1 AND device_id = $2 AND revoked_at IS NULL",
-                    pq_p, {}, true,
-                };
-            }
-            const std::size_t cred_idx = ncheck;
-            check_pipe[ncheck++] = {
-                "UPDATE public.passkey_credential SET sign_count = $1, backed_up = $2, last_used_at = pg_catalog.clock_timestamp() "
-                "WHERE credential_id = $3 AND sign_count = $4",
-                cred_p, {}, true,
-            };
-            check_pipe[ncheck++] = {
-                "SELECT EXISTS (SELECT 1 FROM public.mfa_totp WHERE user_id = $1)",
-                mfa_p,
-                [&](const pg::PgRowView& rv) {
-                    if (!rv.is_null(0)) has_mfa = rv.as_bool(0);
-                },
-                true,
-            };
-            auto affected = db.execute_pipeline(std::span<const pg::PgPipelineItem>(check_pipe.data(), ncheck));
-            if (bound_device_pq_id && affected[pq_idx] == 0) {
+            if (bound_device_pq_id && !pq_updated) {
                 throw BusinessError(Rejection::Unauthorized, "Unrecognized or revoked post-quantum device key.");
             }
-            if (affected[cred_idx] == 0) {
+            if (!cred_updated) {
                 throw BusinessError(Rejection::Unauthorized, "Passkey credential state changed concurrently.");
             }
 
