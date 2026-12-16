@@ -1507,7 +1507,44 @@ inline void write_varint_ptr(std::uint8_t*& dst, std::uint32_t v) noexcept {
             posting_runs.push_back(index);
         }
     }
-    std::ranges::sort(ordered_terms);
+    // 4-pass 8-bit LSD radix sort on unique 32-bit Murmur3 term hashes (O(T) vs O(T log T)).
+    if (ordered_terms.size() >= 512) {
+        std::array<std::array<std::uint32_t, 256>, 4> hist{};
+        for (const std::uint64_t k : ordered_terms) {
+            const std::uint32_t h = static_cast<std::uint32_t>(k >> 32);
+            ++hist[0][h & 0xFFu];
+            ++hist[1][(h >> 8) & 0xFFu];
+            ++hist[2][(h >> 16) & 0xFFu];
+            ++hist[3][h >> 24];
+        }
+        std::vector<std::uint64_t> tmp(ordered_terms.size());
+        std::uint64_t* src = ordered_terms.data();
+        std::uint64_t* dst = tmp.data();
+        const std::size_t nt = ordered_terms.size();
+        for (int pass = 0; pass < 4; ++pass) {
+            auto& h = hist[static_cast<std::size_t>(pass)];
+            std::uint32_t sum = 0;
+            bool skip = false;
+            for (std::uint32_t& c : h) {
+                if (c == nt) { skip = true; break; }
+                const std::uint32_t prev = sum;
+                sum += c;
+                c = prev;
+            }
+            if (skip) continue;
+            const int shift = 32 + pass * 8;
+            for (std::size_t i = 0; i < nt; ++i) {
+                const std::uint64_t k = src[i];
+                dst[h[(k >> shift) & 0xFFu]++] = k;
+            }
+            std::swap(src, dst);
+        }
+        if (src != ordered_terms.data()) {
+            ordered_terms.swap(tmp);
+        }
+    } else {
+        std::ranges::sort(ordered_terms);
+    }
     std::uint32_t item_count = 0;
     for (auto key : ordered_terms) {
         auto& run = runs[static_cast<std::uint32_t>(key)];
@@ -1526,46 +1563,8 @@ inline void write_varint_ptr(std::uint8_t*& dst, std::uint32_t v) noexcept {
         }
     }
 
-    struct TermRow {
-        std::uint32_t hash;
-        float idf;
-        std::int32_t offset;
-        std::int32_t length;
-        bool has_positions;
-    };
-    std::vector<TermRow> term_rows;
-    term_rows.reserve(runs.size());
-    // Pre-allocate exact worst-case posting buffer (5B max varint per run + 5B max varint per item + payload_bytes)
-    // and stream directly through a raw cursor with memcpy (0 vector resize checks!)
-    std::vector<std::uint8_t> posting_bytes(payload_bytes + static_cast<std::size_t>(item_count) * 5 + runs.size() * 5);
-    std::uint8_t* const pbase = posting_bytes.data();
-    std::uint8_t* pcur = pbase;
-
-    for (const auto key : ordered_terms) {
-        const auto hash = static_cast<std::uint32_t>(key >> 32);
-        const auto& run = runs[static_cast<std::uint32_t>(key)];
-        const auto plist = std::span(postings).subspan(run.cursor - run.count, run.count);
-        const auto start = static_cast<std::int32_t>(pcur - pbase);
-        write_varint_ptr(pcur, static_cast<std::uint32_t>(plist.size()));
-        std::int32_t prev_id = 0;
-        bool has_pos = false;
-        for (const auto& p : plist) {
-            write_varint_ptr(pcur, static_cast<std::uint32_t>(p.article_id - prev_id));
-            prev_id = p.article_id;
-            std::memcpy(pcur, p.payload, p.size);
-            pcur += p.size;
-            // The position-count varint starts immediately after the three
-            // frequency bytes. Its first byte is zero only for count zero.
-            has_pos |= p.payload[3] != 0;
-        }
-        float idf = static_cast<float>(std::log(1.0 + (static_cast<double>(docs.size()) - static_cast<double>(plist.size()) + 0.5) /
-                                                      (static_cast<double>(plist.size()) + 0.5)));
-        term_rows.push_back(TermRow{
-            hash, idf, start, static_cast<std::int32_t>(pcur - pbase) - start, has_pos
-        });
-    }
-    posting_bytes.resize(static_cast<std::size_t>(pcur - pbase));
-
+    // Build strings & dictionaries first so we know exact section offsets and can stream postings
+    // directly into pkg (eliminating temporary posting_bytes & term_rows vectors + 1 full-shard memset/memcpy!).
     std::vector<std::uint8_t> strings_blob;
     auto append_str = [&](std::string_view sv) -> std::pair<std::int32_t, std::uint16_t> {
         if (sv.empty()) return {0, 0};
@@ -1632,14 +1631,34 @@ inline void write_varint_ptr(std::uint8_t*& dst, std::uint32_t v) noexcept {
         sum_doc_len += static_cast<double>(docs[i]->corpus_doc_length);
     }
 
+    auto varint_len = [](std::uint32_t v) noexcept -> std::size_t {
+        if (v < (1u << 7)) return 1u;
+        if (v < (1u << 14)) return 2u;
+        if (v < (1u << 21)) return 3u;
+        if (v < (1u << 28)) return 4u;
+        return 5u;
+    };
+    std::size_t posting_total_bytes = payload_bytes;
+    for (const auto key : ordered_terms) {
+        const auto& run = runs[static_cast<std::uint32_t>(key)];
+        const auto plist = std::span(postings).subspan(run.cursor - run.count, run.count);
+        posting_total_bytes += varint_len(static_cast<std::uint32_t>(plist.size()));
+        std::int32_t prev_id = 0;
+        for (const auto& p : plist) {
+            posting_total_bytes += varint_len(static_cast<std::uint32_t>(p.article_id - prev_id));
+            prev_id = p.article_id;
+        }
+    }
+
+    const std::size_t term_count = ordered_terms.size();
     const std::size_t term_start = layouts::SearchShardHeaderSize;
-    const std::size_t doc_start = align8(term_start + term_rows.size() * layouts::SearchTermRecordSize);
+    const std::size_t doc_start = align8(term_start + term_count * layouts::SearchTermRecordSize);
     const std::size_t cat_start = align8(doc_start + docs.size() * layouts::SearchDocumentRecordSize);
     const std::size_t tag_start = align8(cat_start + categories.size() * layouts::SearchDictionaryRecordSize);
     const std::size_t tag_ref_start = align8(tag_start + tags.size() * layouts::SearchDictionaryRecordSize);
     const std::size_t string_start = align8(tag_ref_start + tag_refs.size() * 2);
     const std::size_t posting_start = align8(string_start + strings_blob.size());
-    const std::size_t shard_size = posting_start + posting_bytes.size();
+    const std::size_t shard_size = posting_start + posting_total_bytes;
 
     std::vector<std::uint8_t> pkg(layouts::SearchPackagePayloadOffset + shard_size, 0);
     write_u32_le(pkg.data() + 0, layouts::SearchPackageMagic);
@@ -1654,7 +1673,7 @@ inline void write_varint_ptr(std::uint8_t*& dst, std::uint32_t v) noexcept {
         static_cast<std::int32_t>(layouts::SearchArtifactVersion),
         0,
         1,
-        static_cast<std::int32_t>(term_rows.size()),
+        static_cast<std::int32_t>(term_count),
         static_cast<std::int32_t>(docs.size()),
         static_cast<std::int32_t>(categories.size()),
         static_cast<std::int32_t>(tags.size()),
@@ -1666,7 +1685,7 @@ inline void write_varint_ptr(std::uint8_t*& dst, std::uint32_t v) noexcept {
         static_cast<std::int32_t>(tag_ref_start),
         static_cast<std::int32_t>(string_start),
         static_cast<std::int32_t>(posting_start),
-        static_cast<std::int32_t>(posting_bytes.size()),
+        static_cast<std::int32_t>(posting_total_bytes),
     };
     for (std::size_t i = 0; i < hdr_fields.size(); ++i) {
         write_i32_le(shard + i * 4, hdr_fields[i]);
@@ -1674,13 +1693,51 @@ inline void write_varint_ptr(std::uint8_t*& dst, std::uint32_t v) noexcept {
     float avgdl = docs.empty() ? 1.0f : static_cast<float>(sum_doc_len / static_cast<double>(docs.size()));
     write_u32_le(shard + 68, std::bit_cast<std::uint32_t>(avgdl));
 
-    for (std::size_t i = 0; i < term_rows.size(); ++i) {
-        std::uint8_t* r = shard + term_start + i * layouts::SearchTermRecordSize;
-        write_u32_le(r + 0, term_rows[i].hash);
-        write_u32_le(r + 4, std::bit_cast<std::uint32_t>(term_rows[i].idf));
-        write_i32_le(r + 8, term_rows[i].offset);
-        write_i32_le(r + 12, term_rows[i].length);
-        write_i32_le(r + 16, term_rows[i].has_positions ? 1 : 0);
+    // Lazy stack IDF LUT (exact double->float formula; eliminates >99% of std::log calls).
+    std::array<float, 257> idf_lut;
+    idf_lut.fill(-1.0f);
+    const double n_docs_d = static_cast<double>(docs.size());
+
+    // Stream postings directly into pkg + write 20B SearchTermRecord in-place in a single pass.
+    std::uint8_t* const pbase = shard + posting_start;
+    std::uint8_t* pcur = pbase;
+    for (std::size_t ti = 0; ti < term_count; ++ti) {
+        const auto key = ordered_terms[ti];
+        const auto hash = static_cast<std::uint32_t>(key >> 32);
+        const auto& run = runs[static_cast<std::uint32_t>(key)];
+        const auto plist = std::span(postings).subspan(run.cursor - run.count, run.count);
+        const auto start = static_cast<std::int32_t>(pcur - pbase);
+        const std::size_t df = plist.size();
+        write_varint_ptr(pcur, static_cast<std::uint32_t>(df));
+        std::int32_t prev_id = 0;
+        bool has_pos = false;
+        for (const auto& p : plist) {
+            write_varint_ptr(pcur, static_cast<std::uint32_t>(p.article_id - prev_id));
+            prev_id = p.article_id;
+            std::memcpy(pcur, p.payload, p.size);
+            pcur += p.size;
+            // The position-count varint starts immediately after the three
+            // frequency bytes. Its first byte is zero only for count zero.
+            has_pos |= p.payload[3] != 0;
+        }
+        float idf = 0.0f;
+        if (df < idf_lut.size()) {
+            idf = idf_lut[df];
+            if (idf < 0.0f) {
+                idf = static_cast<float>(std::log(1.0 + (n_docs_d - static_cast<double>(df) + 0.5) /
+                                                        (static_cast<double>(df) + 0.5)));
+                idf_lut[df] = idf;
+            }
+        } else {
+            idf = static_cast<float>(std::log(1.0 + (n_docs_d - static_cast<double>(df) + 0.5) /
+                                                    (static_cast<double>(df) + 0.5)));
+        }
+        std::uint8_t* r = shard + term_start + ti * layouts::SearchTermRecordSize;
+        write_u32_le(r + 0, hash);
+        write_u32_le(r + 4, std::bit_cast<std::uint32_t>(idf));
+        write_i32_le(r + 8, start);
+        write_i32_le(r + 12, static_cast<std::int32_t>(pcur - pbase) - start);
+        write_i32_le(r + 16, has_pos ? 1 : 0);
     }
 
     std::int32_t tag_off = 0;
@@ -1721,7 +1778,6 @@ inline void write_varint_ptr(std::uint8_t*& dst, std::uint32_t v) noexcept {
         write_u16_le(shard + tag_ref_start + i * 2, tag_refs[i]);
     }
     if (!strings_blob.empty()) std::memcpy(shard + string_start, strings_blob.data(), strings_blob.size());
-    if (!posting_bytes.empty()) std::memcpy(shard + posting_start, posting_bytes.data(), posting_bytes.size());
     return pkg;
 }
 

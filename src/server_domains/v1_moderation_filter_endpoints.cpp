@@ -1,3 +1,10 @@
+module;
+#if defined(__aarch64__) || defined(__ARM_NEON)
+#include <arm_neon.h>
+#elif defined(__x86_64__) && defined(__SSE2__)
+#include <emmintrin.h>
+#endif
+
 module fsus.server.domains;
 
 import std;
@@ -19,72 +26,217 @@ namespace fsus::server {
 namespace {
 
 // =============================================================================
-// BMP Traditional->Simplified Chinese + ASCII Lowercase Folding Table
+// 128 KiB BMP Traditional->Simplified Chinese + SIMD ASCII Lowercase Normalizer
 // =============================================================================
+struct NormStats {
+    std::size_t alpha = 0;
+    std::size_t upper = 0;
+    bool has_repeat_6 = false;
+};
+
 struct TcScNormalizer {
-    std::array<char32_t, 65536> bmp_map{};
+    std::array<std::uint16_t, 65536> bmp_map{};
+    bool ascii_fast_safe_ = true;
 
     TcScNormalizer() {
-        for (std::uint32_t i = 0; i < 65536; ++i) bmp_map[i] = static_cast<char32_t>(i);
-        for (char32_t c = 'A'; c <= 'Z'; ++c) bmp_map[c] = c - 'A' + 'a';
+        for (std::uint32_t i = 0; i < 65536; ++i) bmp_map[i] = static_cast<std::uint16_t>(i);
+        for (std::uint16_t c = 'A'; c <= 'Z'; ++c) bmp_map[c] = static_cast<std::uint16_t>(c - 'A' + 'a');
         if (auto doc = json::parse(resources::search_sc_tc_map_json()); doc && doc->is_object()) {
             const json::Value* map_v = doc->find("traditionalToSimplified");
             if (!map_v || !map_v->is_object()) map_v = &(*doc);
             for (const auto& [k, v] : map_v->as_object()) {
-                auto decode_first = [](std::string_view sv) -> char32_t {
+                auto decode_first = [](std::string_view sv) -> std::uint32_t {
                     if (sv.empty()) return 0;
-                    unsigned char b0 = static_cast<unsigned char>(sv[0]);
+                    const unsigned char b0 = static_cast<unsigned char>(sv[0]);
                     if (b0 < 0x80) return b0;
                     if ((b0 & 0xE0) == 0xC0 && sv.size() >= 2)
                         return ((b0 & 0x1Fu) << 6) | (static_cast<unsigned char>(sv[1]) & 0x3Fu);
                     if ((b0 & 0xF0) == 0xE0 && sv.size() >= 3)
-                        return ((b0 & 0x0Fu) << 12) | ((static_cast<unsigned char>(sv[1]) & 0x3Fu) << 6) | (static_cast<unsigned char>(sv[2]) & 0x3Fu);
+                        return ((b0 & 0x0Fu) << 12) | ((static_cast<unsigned char>(sv[1]) & 0x3Fu) << 6) |
+                               (static_cast<unsigned char>(sv[2]) & 0x3Fu);
                     return 0;
                 };
-                char32_t from = decode_first(k);
-                char32_t to = decode_first(v.as_str());
-                if (from > 0 && from < 65536 && to > 0 && to < 65536) bmp_map[from] = to;
+                const std::uint32_t from = decode_first(k);
+                const std::uint32_t to = decode_first(v.as_str());
+                if (from > 0 && from < 65536 && to > 0 && to < 65536) {
+                    bmp_map[from] = static_cast<std::uint16_t>(to);
+                }
+            }
+        }
+        for (std::uint16_t c = 0; c < 128; ++c) {
+            const std::uint16_t expected = (c >= 'A' && c <= 'Z') ? static_cast<std::uint16_t>(c + 32) : c;
+            if (bmp_map[c] != expected) {
+                ascii_fast_safe_ = false;
+                break;
             }
         }
     }
 
-    [[nodiscard]] std::string normalize(std::string_view input) const {
-        std::string out;
-        out.reserve(input.size());
+    // Single-pass SIMD ASCII fast path computing normalized lowercase UTF-8 + alpha/upper/repeat-6 stats.
+    [[nodiscard]] NormStats normalize_with_stats(std::string_view input, std::string& out) const {
+        NormStats stats{};
+        out.clear();
+        const std::size_t n = input.size();
+        if (n == 0) return stats;
+
+        const auto* const src = reinterpret_cast<const std::uint8_t*>(input.data());
         std::size_t i = 0;
-        while (i < input.size()) {
-            unsigned char b0 = static_cast<unsigned char>(input[i]);
-            char32_t cp = b0;
+        std::uint8_t prev_byte = 0;
+        std::size_t cur_run = 0;
+
+        auto track_byte = [&](std::uint8_t b) noexcept {
+            if (cur_run > 0 && b == prev_byte) {
+                ++cur_run;
+                if (cur_run >= 6) stats.has_repeat_6 = true;
+            } else {
+                prev_byte = b;
+                cur_run = 1;
+            }
+        };
+
+        // Fast path: stream pure-ASCII prefix directly into uninitialized output buffer with 16-byte SIMD.
+        if (ascii_fast_safe_) {
+            std::size_t ascii_done = 0;
+            out.resize_and_overwrite(n, [&](char* raw_dst, std::size_t) noexcept -> std::size_t {
+                auto* dst = reinterpret_cast<std::uint8_t*>(raw_dst);
+#if defined(__aarch64__) || defined(__ARM_NEON)
+                const uint8x16_t vA = vdupq_n_u8(static_cast<std::uint8_t>('A'));
+                const uint8x16_t vZ = vdupq_n_u8(static_cast<std::uint8_t>('Z'));
+                const uint8x16_t va = vdupq_n_u8(static_cast<std::uint8_t>('a'));
+                const uint8x16_t vz = vdupq_n_u8(static_cast<std::uint8_t>('z'));
+                const uint8x16_t v20 = vdupq_n_u8(0x20u);
+                const uint8x16_t v1 = vdupq_n_u8(1u);
+                while (i + 16 <= n) {
+                    const uint8x16_t v = vld1q_u8(src + i);
+                    if (vmaxvq_u8(v) >= 0x80u) [[unlikely]] break;
+                    const uint8x16_t is_up = vandq_u8(vcgeq_u8(v, vA), vcleq_u8(v, vZ));
+                    const uint8x16_t lo = vorrq_u8(v, vandq_u8(is_up, v20));
+                    const uint8x16_t is_al = vandq_u8(vcgeq_u8(lo, va), vcleq_u8(lo, vz));
+                    vst1q_u8(dst + i, lo);
+                    stats.upper += static_cast<std::size_t>(vaddvq_u8(vandq_u8(is_up, v1)));
+                    stats.alpha += static_cast<std::size_t>(vaddvq_u8(vandq_u8(is_al, v1)));
+                    if (!stats.has_repeat_6) {
+                        const uint8x16_t prev_v = vextq_u8(vdupq_n_u8(prev_byte), lo, 15);
+                        const uint8x16_t eq = vceqq_u8(lo, prev_v);
+                        if (vmaxvq_u8(eq) != 0u) {
+                            for (std::size_t k = 0; k < 16; ++k) track_byte(dst[i + k]);
+                        } else {
+                            prev_byte = dst[i + 15];
+                            cur_run = 1;
+                        }
+                    }
+                    i += 16;
+                }
+#elif defined(__x86_64__) && defined(__SSE2__)
+                const __m128i vA_off = _mm_set1_epi8(static_cast<char>(-128 - 'A'));
+                const __m128i v26 = _mm_set1_epi8(static_cast<char>(-128 + 26));
+                const __m128i va_off = _mm_set1_epi8(static_cast<char>(-128 - 'a'));
+                const __m128i v20 = _mm_set1_epi8(0x20);
+                while (i + 16 <= n) {
+                    const __m128i v = _mm_loadu_si128(reinterpret_cast<const __m128i*>(src + i));
+                    if (_mm_movemask_epi8(v) != 0) [[unlikely]] break;
+                    const __m128i is_up = _mm_cmplt_epi8(_mm_add_epi8(v, vA_off), v26);
+                    const __m128i lo = _mm_or_si128(v, _mm_and_si128(is_up, v20));
+                    const __m128i is_al = _mm_cmplt_epi8(_mm_add_epi8(lo, va_off), v26);
+                    _mm_storeu_si128(reinterpret_cast<__m128i*>(dst + i), lo);
+                    stats.upper += static_cast<std::size_t>(std::popcount(static_cast<unsigned>(_mm_movemask_epi8(is_up))));
+                    stats.alpha += static_cast<std::size_t>(std::popcount(static_cast<unsigned>(_mm_movemask_epi8(is_al))));
+                    if (!stats.has_repeat_6) {
+                        const __m128i shifted = _mm_or_si128(_mm_slli_si128(lo, 1), _mm_cvtsi32_si128(static_cast<int>(prev_byte)));
+                        const unsigned eq_mask = static_cast<unsigned>(_mm_movemask_epi8(_mm_cmpeq_epi8(lo, shifted)));
+                        if (eq_mask != 0u) {
+                            for (std::size_t k = 0; k < 16; ++k) track_byte(dst[i + k]);
+                        } else {
+                            prev_byte = dst[i + 15];
+                            cur_run = 1;
+                        }
+                    }
+                    i += 16;
+                }
+#endif
+                while (i < n && src[i] < 0x80u) {
+                    std::uint8_t b = src[i];
+                    if (static_cast<unsigned>(b - static_cast<std::uint8_t>('A')) <= 25u) {
+                        ++stats.upper;
+                        ++stats.alpha;
+                        b = static_cast<std::uint8_t>(b | 0x20u);
+                    } else if (static_cast<unsigned>(b - static_cast<std::uint8_t>('a')) <= 25u) {
+                        ++stats.alpha;
+                    }
+                    dst[i] = b;
+                    if (!stats.has_repeat_6) track_byte(b);
+                    ++i;
+                }
+                ascii_done = i;
+                return ascii_done;
+            });
+            if (ascii_done == n) return stats;
+        } else {
+            out.reserve(n);
+        }
+
+        // Mixed / UTF-8 tail: decode BMP codepoints via 128 KiB uint16_t table + fast-handle embedded ASCII.
+        auto emit_byte = [&](std::uint8_t b) {
+            out.push_back(static_cast<char>(b));
+            if (!stats.has_repeat_6) track_byte(b);
+        };
+        while (i < n) {
+            const std::uint8_t b0 = src[i];
+            if (b0 < 0x80u) {
+                if (static_cast<unsigned>(b0 - static_cast<std::uint8_t>('A')) <= 25u) {
+                    ++stats.upper;
+                    ++stats.alpha;
+                } else if (static_cast<unsigned>(b0 - static_cast<std::uint8_t>('a')) <= 25u) {
+                    ++stats.alpha;
+                }
+                const std::uint16_t cp = bmp_map[b0];
+                ++i;
+                if (cp < 0x80u) {
+                    emit_byte(static_cast<std::uint8_t>(cp));
+                } else if (cp < 0x800u) {
+                    emit_byte(static_cast<std::uint8_t>(0xC0u | (cp >> 6)));
+                    emit_byte(static_cast<std::uint8_t>(0x80u | (cp & 0x3Fu)));
+                } else {
+                    emit_byte(static_cast<std::uint8_t>(0xE0u | (cp >> 12)));
+                    emit_byte(static_cast<std::uint8_t>(0x80u | ((cp >> 6) & 0x3Fu)));
+                    emit_byte(static_cast<std::uint8_t>(0x80u | (cp & 0x3Fu)));
+                }
+                continue;
+            }
+            std::uint32_t cp = b0;
             std::size_t adv = 1;
-            if (b0 < 0x80) {
-                cp = b0;
-            } else if ((b0 & 0xE0) == 0xC0 && i + 1 < input.size()) {
-                cp = ((b0 & 0x1Fu) << 6) | (static_cast<unsigned char>(input[i + 1]) & 0x3Fu);
+            if ((b0 & 0xE0u) == 0xC0u && i + 1 < n) {
+                cp = ((b0 & 0x1Fu) << 6) | (src[i + 1] & 0x3Fu);
                 adv = 2;
-            } else if ((b0 & 0xF0) == 0xE0 && i + 2 < input.size()) {
-                cp = ((b0 & 0x0Fu) << 12) | ((static_cast<unsigned char>(input[i + 1]) & 0x3Fu) << 6) |
-                     (static_cast<unsigned char>(input[i + 2]) & 0x3Fu);
+            } else if ((b0 & 0xF0u) == 0xE0u && i + 2 < n) {
+                cp = ((b0 & 0x0Fu) << 12) | ((src[i + 1] & 0x3Fu) << 6) | (src[i + 2] & 0x3Fu);
                 adv = 3;
-            } else if ((b0 & 0xF8) == 0xF0 && i + 3 < input.size()) {
-                out.append(input.substr(i, 4));
+            } else if ((b0 & 0xF8u) == 0xF0u && i + 3 < n) {
+                for (std::size_t k = 0; k < 4; ++k) emit_byte(src[i + k]);
                 i += 4;
                 continue;
             }
             i += adv;
-            if (cp < 65536) cp = bmp_map[cp];
+            if (cp < 65536u) cp = bmp_map[cp];
             // Strip zero-width & obfuscation punctuation between chars
-            if (cp == 0x200B || cp == 0x200C || cp == 0x200D || cp == 0xFEFF) continue;
-            if (cp < 0x80) {
-                out.push_back(static_cast<char>(cp));
-            } else if (cp < 0x800) {
-                out.push_back(static_cast<char>(0xC0 | (cp >> 6)));
-                out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+            if (cp == 0x200Bu || cp == 0x200Cu || cp == 0x200Du || cp == 0xFEFFu) continue;
+            if (cp < 0x80u) {
+                emit_byte(static_cast<std::uint8_t>(cp));
+            } else if (cp < 0x800u) {
+                emit_byte(static_cast<std::uint8_t>(0xC0u | (cp >> 6)));
+                emit_byte(static_cast<std::uint8_t>(0x80u | (cp & 0x3Fu)));
             } else {
-                out.push_back(static_cast<char>(0xE0 | (cp >> 12)));
-                out.push_back(static_cast<char>(0x80 | ((cp >> 6) & 0x3F)));
-                out.push_back(static_cast<char>(0x80 | (cp & 0x3F)));
+                emit_byte(static_cast<std::uint8_t>(0xE0u | (cp >> 12)));
+                emit_byte(static_cast<std::uint8_t>(0x80u | ((cp >> 6) & 0x3Fu)));
+                emit_byte(static_cast<std::uint8_t>(0x80u | (cp & 0x3Fu)));
             }
         }
+        return stats;
+    }
+
+    [[nodiscard]] std::string normalize(std::string_view input) const {
+        std::string out;
+        (void)normalize_with_stats(input, out);
         return out;
     }
 };
@@ -97,36 +249,81 @@ const TcScNormalizer& tc_sc_normalizer() {
 // =============================================================================
 // Compiled In-Memory Content Filter + Signed Token-Weight Anti-Spam Engine
 // =============================================================================
+struct UnifiedPatternMeta {
+    std::int32_t sensitive_idx = -1;
+    std::int32_t ad_idx = -1;
+    std::int32_t spam_idx = -1;
+    bool is_http = false;
+};
+
 struct CompiledFilterData {
     std::vector<std::string> sensitive_words;
     std::vector<std::string> ad_words;
     std::unordered_set<std::string> allow_words;
-    FlatAcAutomaton sensitive_ac;
-    FlatAcAutomaton ad_ac;
 
-    // Anti-spam signed token-weight scoring model (3rd FlatAcAutomaton eliminates O(T*|norm|) linear scan!)
+    // Single fused DFA scanning allow-filtered sensitive + ad + anti-spam tokens + "http" in ONE pass!
+    FlatAcAutomaton unified_ac;
+    std::vector<UnifiedPatternMeta> unified_meta;
+
+    // Anti-spam signed token-weight scoring model
     std::string model_id = "builtin-v1";
     int model_version = 1;
     double bias = -2.2;
     double threshold = 0.75;
     std::unordered_map<std::string, double> token_weights;
-    FlatAcAutomaton spam_token_ac;
     std::vector<double> spam_token_weights;
     double url_weight = 1.4;
     double repeat_char_weight = 1.6;
     double upper_ratio_weight = 0.9;
 
-    void compile_spam_token_ac() {
-        std::vector<std::string_view> toks;
-        toks.reserve(token_weights.size());
+    void compile_unified_ac() {
+        std::vector<std::string_view> pats;
+        pats.reserve(sensitive_words.size() + ad_words.size() + token_weights.size() + 1);
+        unified_meta.clear();
+        unified_meta.reserve(sensitive_words.size() + ad_words.size() + token_weights.size() + 1);
         spam_token_weights.clear();
         spam_token_weights.reserve(token_weights.size());
+
+        std::unordered_map<std::string_view, std::uint32_t> pat_index;
+        pat_index.reserve(sensitive_words.size() + ad_words.size() + token_weights.size() + 1);
+        auto intern = [&](std::string_view sv) -> std::uint32_t {
+            auto [it, inserted] = pat_index.emplace(sv, static_cast<std::uint32_t>(pats.size()));
+            if (inserted) {
+                pats.push_back(sv);
+                unified_meta.emplace_back();
+            }
+            return it->second;
+        };
+
+        // Pre-exclude allow_words at compile time so the hot scan path does zero hash lookups.
+        for (std::size_t i = 0; i < sensitive_words.size(); ++i) {
+            const auto& w = sensitive_words[i];
+            if (w.empty() || allow_words.contains(w)) continue;
+            const std::uint32_t pid = intern(w);
+            if (unified_meta[pid].sensitive_idx < 0) {
+                unified_meta[pid].sensitive_idx = static_cast<std::int32_t>(i);
+            }
+        }
+        for (std::size_t i = 0; i < ad_words.size(); ++i) {
+            const auto& w = ad_words[i];
+            if (w.empty() || allow_words.contains(w)) continue;
+            const std::uint32_t pid = intern(w);
+            if (unified_meta[pid].ad_idx < 0) {
+                unified_meta[pid].ad_idx = static_cast<std::int32_t>(i);
+            }
+        }
         for (const auto& [tok, w] : token_weights) {
             if (tok.empty()) continue;
-            toks.push_back(tok);
+            const std::int32_t sidx = static_cast<std::int32_t>(spam_token_weights.size());
             spam_token_weights.push_back(w);
+            const std::uint32_t pid = intern(tok);
+            unified_meta[pid].spam_idx = sidx;
         }
-        spam_token_ac.build(toks, false); // norm is already normalized/lowercased!
+        static constexpr std::string_view kHttp = "http";
+        unified_meta[intern(kHttp)].is_http = true;
+
+        // norm is already lowercased/normalized by TcScNormalizer, so ascii_case_insensitive = false.
+        unified_ac.build(pats, false);
     }
 };
 
@@ -154,7 +351,7 @@ struct FilterEngineState {
             {"telegram", 1.2}, {"whatsapp", 1.2}, {"加微", 2.5}, {"代开发票", 3.2},
             {"博彩", 3.0}, {"兼职刷单", 3.2}, {"点击链接", 2.0}, {"vx", 1.5},
         };
-        data->compile_spam_token_ac();
+        data->compile_unified_ac();
         auto init = std::make_shared<CompiledFilterSnapshot>();
         init->data = std::move(data);
         canonical_snap = init;
@@ -208,13 +405,6 @@ struct FilterEngineState {
                 pos = nl + 1;
             }
         }
-        std::vector<std::string_view> sens_views, ad_views;
-        sens_views.reserve(next_data->sensitive_words.size());
-        for (const auto& w : next_data->sensitive_words) sens_views.push_back(w);
-        ad_views.reserve(next_data->ad_words.size());
-        for (const auto& w : next_data->ad_words) ad_views.push_back(w);
-        next_data->sensitive_ac.build(sens_views, true);
-        next_data->ad_ac.build(ad_views, true);
 
         auto mrows = db.query(
             "SELECT id, version, threshold, weights_json FROM public.v1_antispam_model WHERE active ORDER BY version DESC LIMIT 1");
@@ -233,7 +423,7 @@ struct FilterEngineState {
                 }
             }
         }
-        next_data->compile_spam_token_ac();
+        next_data->compile_unified_ac();
 
         auto next = std::make_shared<CompiledFilterSnapshot>(prev);
         next->data = std::move(next_data);
@@ -282,62 +472,6 @@ struct FilterEngineState {
 FilterEngineState& filter_engine() {
     static FilterEngineState eng;
     return eng;
-}
-
-[[nodiscard]] double score_antispam(const CompiledFilterData& snap, std::string_view raw, std::string_view norm) {
-    double z = snap.bias;
-    // URL density signal
-    std::size_t urls = 0;
-    for (std::size_t p = 0; (p = norm.find("http", p)) != std::string_view::npos; p += 4) ++urls;
-    if (urls > 0) z += snap.url_weight * static_cast<double>(std::min<std::size_t>(urls, 4));
-
-    // Repeated char bursts (e.g. "aaaaaaa" / "!!!!!!")
-    std::size_t max_run = 1, cur_run = 1;
-    for (std::size_t i = 1; i < norm.size(); ++i) {
-        if (norm[i] == norm[i - 1]) { ++cur_run; max_run = std::max(max_run, cur_run); }
-        else cur_run = 1;
-    }
-    if (max_run >= 6) z += snap.repeat_char_weight;
-
-    // Uppercase shout ratio
-    std::size_t alpha = 0, upper = 0;
-    for (char c : raw) {
-        if (c >= 'A' && c <= 'Z') { ++alpha; ++upper; }
-        else if (c >= 'a' && c <= 'z') ++alpha;
-    }
-    if (alpha >= 16 && static_cast<double>(upper) / static_cast<double>(alpha) > 0.75) {
-        z += snap.upper_ratio_weight;
-    }
-
-    // Single-pass O(|norm|) DFA Aho-Corasick token-weight scoring (each distinct token contributes once)
-    const std::size_t ntok = snap.spam_token_weights.size();
-    if (ntok > 0) {
-        if (ntok <= 256) {
-            std::array<std::uint64_t, 4> seen{};
-            snap.spam_token_ac.scan(norm, [&](const FlatAcAutomaton::Match& m) {
-                const std::size_t pid = m.pattern_id;
-                if (pid < ntok) {
-                    const std::uint64_t bit = 1ULL << (pid & 63u);
-                    if ((seen[pid >> 6] & bit) == 0) {
-                        seen[pid >> 6] |= bit;
-                        z += snap.spam_token_weights[pid];
-                    }
-                }
-                return true;
-            });
-        } else {
-            std::vector<std::uint8_t> seen(ntok, 0);
-            snap.spam_token_ac.scan(norm, [&](const FlatAcAutomaton::Match& m) {
-                const std::size_t pid = m.pattern_id;
-                if (pid < ntok && !seen[pid]) {
-                    seen[pid] = 1;
-                    z += snap.spam_token_weights[pid];
-                }
-                return true;
-            });
-        }
-    }
-    return 1.0 / (1.0 + std::exp(-z));
 }
 
 } // namespace
@@ -399,25 +533,67 @@ ContentScreeningDecision screen_comment_content_with_policy(
         dec.requires_moderation = dec.requires_moderation || pol.reg_pre_mod;
     }
 
-    std::string norm = tc_sc_normalizer().normalize(body);
+    std::string norm;
+    const NormStats stats = tc_sc_normalizer().normalize_with_stats(body, norm);
 
-    // Compact hybrid Aho-Corasick multi-pattern scan (zero heap allocations during scan!)
-    data.sensitive_ac.scan(norm, [&](const FlatAcAutomaton::Match& m) {
-        if (m.pattern_id < data.sensitive_words.size()) {
-            const auto& w = data.sensitive_words[m.pattern_id];
-            if (!data.allow_words.contains(w)) dec.matched_sensitive.push_back(w);
-        }
-        return dec.matched_sensitive.size() < 8;
-    });
-    data.ad_ac.scan(norm, [&](const FlatAcAutomaton::Match& m) {
-        if (m.pattern_id < data.ad_words.size()) {
-            const auto& w = data.ad_words[m.pattern_id];
-            if (!data.allow_words.contains(w)) dec.matched_ad.push_back(w);
-        }
-        return dec.matched_ad.size() < 8;
-    });
+    // Single-pass fused DFA scan: sensitive (allow-filtered) + ad (allow-filtered) + "http" URLs + spam tokens.
+    double z = data.bias;
+    if (stats.has_repeat_6) z += data.repeat_char_weight;
+    if (stats.alpha >= 16 && static_cast<double>(stats.upper) / static_cast<double>(stats.alpha) > 0.75) {
+        z += data.upper_ratio_weight;
+    }
 
-    dec.spam_score = score_antispam(data, body, norm);
+    std::size_t urls = 0;
+    const std::size_t ntok = data.spam_token_weights.size();
+    const auto* const meta_arr = data.unified_meta.data();
+    const std::size_t nmeta = data.unified_meta.size();
+    if (ntok <= 256) {
+        std::array<std::uint64_t, 4> seen{};
+        data.unified_ac.scan(norm, [&](const FlatAcAutomaton::Match& m) {
+            if (m.pattern_id >= nmeta) return true;
+            const auto& meta = meta_arr[m.pattern_id];
+            if (meta.sensitive_idx >= 0 && dec.matched_sensitive.size() < 8) {
+                dec.matched_sensitive.push_back(data.sensitive_words[static_cast<std::size_t>(meta.sensitive_idx)]);
+            }
+            if (meta.ad_idx >= 0 && dec.matched_ad.size() < 8) {
+                dec.matched_ad.push_back(data.ad_words[static_cast<std::size_t>(meta.ad_idx)]);
+            }
+            if (meta.is_http) ++urls;
+            if (meta.spam_idx >= 0) {
+                const std::size_t sidx = static_cast<std::size_t>(meta.spam_idx);
+                const std::uint64_t bit = 1ULL << (sidx & 63u);
+                if ((seen[sidx >> 6] & bit) == 0) {
+                    seen[sidx >> 6] |= bit;
+                    z += data.spam_token_weights[sidx];
+                }
+            }
+            return true;
+        });
+    } else {
+        std::vector<std::uint8_t> seen(ntok, 0);
+        data.unified_ac.scan(norm, [&](const FlatAcAutomaton::Match& m) {
+            if (m.pattern_id >= nmeta) return true;
+            const auto& meta = meta_arr[m.pattern_id];
+            if (meta.sensitive_idx >= 0 && dec.matched_sensitive.size() < 8) {
+                dec.matched_sensitive.push_back(data.sensitive_words[static_cast<std::size_t>(meta.sensitive_idx)]);
+            }
+            if (meta.ad_idx >= 0 && dec.matched_ad.size() < 8) {
+                dec.matched_ad.push_back(data.ad_words[static_cast<std::size_t>(meta.ad_idx)]);
+            }
+            if (meta.is_http) ++urls;
+            if (meta.spam_idx >= 0) {
+                const std::size_t sidx = static_cast<std::size_t>(meta.spam_idx);
+                if (!seen[sidx]) {
+                    seen[sidx] = 1;
+                    z += data.spam_token_weights[sidx];
+                }
+            }
+            return true;
+        });
+    }
+    if (urls > 0) z += data.url_weight * static_cast<double>(std::min<std::size_t>(urls, 4));
+    dec.spam_score = 1.0 / (1.0 + std::exp(-z));
+
     if (!dec.matched_sensitive.empty() && pol.auto_block_kw) {
         dec.blocked = true;
         dec.reason = "Comment rejected by sensitive content filter.";

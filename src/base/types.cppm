@@ -2385,10 +2385,10 @@ public:
                 for (int c = 0; c < 256; ++c) {
                     const std::uint32_t v = tbl[static_cast<std::size_t>(c)];
                     if (v != kMissing) {
-                        nodes_[v].fail = step(f, static_cast<std::uint8_t>(c));
+                        nodes_[v].fail = step_build(f, static_cast<std::uint8_t>(c));
                         q.push_back(v);
                     } else {
-                        tbl[static_cast<std::size_t>(c)] = step(f, static_cast<std::uint8_t>(c));
+                        tbl[static_cast<std::size_t>(c)] = step_build(f, static_cast<std::uint8_t>(c));
                     }
                 }
             } else {
@@ -2396,35 +2396,126 @@ public:
                 const std::uint32_t end = begin + nodes_[u].edge_count;
                 for (std::uint32_t i = begin; i < end; ++i) {
                     const std::uint32_t v = edge_targets_[i];
-                    nodes_[v].fail = step(f, edge_chars_[i]);
+                    nodes_[v].fail = step_build(f, edge_chars_[i]);
                     q.push_back(v);
                 }
             }
         }
+
+        // Phase 4: Mirror ASCII uppercase transitions into dense tables (zero per-byte case folding
+        // on dense/root steps) and pack MSB kOutBit directly into dense & sparse transition targets
+        // so non-matching transitions never load nodes_[state] to check outputs.
+        const auto has_out = [&](std::uint32_t s) noexcept -> bool {
+            return nodes_[s].out_pattern >= 0 || nodes_[s].dict_link >= 0;
+        };
+        for (auto& tbl : dense_tables_) {
+            if (case_insensitive_) {
+                for (int c = 'A'; c <= 'Z'; ++c) {
+                    tbl[static_cast<std::size_t>(c)] = tbl[static_cast<std::size_t>(c - 'A' + 'a')];
+                }
+            }
+            for (std::uint32_t& tgt : tbl) {
+                if (has_out(tgt)) tgt |= kOutBit;
+            }
+        }
+        for (std::uint32_t& tgt : edge_targets_) {
+            if (has_out(tgt)) tgt |= kOutBit;
+        }
     }
 
     [[nodiscard]] bool contains_any(std::string_view text) const noexcept {
-        if (nodes_.empty()) return false;
+        if (nodes_.empty() || text.empty()) return false;
+        const std::uint32_t* const root = dense_tables_[0].data();
+        const auto* const data = reinterpret_cast<const std::uint8_t*>(text.data());
+        const std::size_t n = text.size();
+        std::size_t i = 0;
         std::uint32_t state = 0;
-        for (char raw_ch : text) {
-            state = step(state, norm_byte(static_cast<std::uint8_t>(raw_ch)));
-            if (nodes_[state].out_pattern >= 0 || nodes_[state].dict_link >= 0) return true;
+        for (;;) {
+            // 4-way unrolled L1d-resident root fast-skip: blasts through clean bytes with 4 independent loads.
+            while (i + 4 <= n) {
+                const std::uint32_t n0 = root[data[i]];
+                const std::uint32_t n1 = root[data[i + 1]];
+                const std::uint32_t n2 = root[data[i + 2]];
+                const std::uint32_t n3 = root[data[i + 3]];
+                if ((n0 | n1 | n2 | n3) == 0u) [[likely]] {
+                    i += 4;
+                    continue;
+                }
+                break;
+            }
+            while (i < n) {
+                const std::uint32_t nxt = root[data[i++]];
+                if (nxt != 0u) [[unlikely]] {
+                    if (nxt & kOutBit) [[unlikely]] return true;
+                    state = nxt;
+                    break;
+                }
+            }
+            if (state == 0u) return false;
+            while (i < n) {
+                const std::uint32_t nxt = step_nonroot(state, data[i++]);
+                if (nxt & kOutBit) [[unlikely]] return true;
+                state = nxt;
+                if (state == 0u) break;
+            }
+            if (i >= n) return false;
         }
-        return false;
     }
 
     template <typename Callback>
     void scan(std::string_view text, Callback&& cb) const {
-        if (nodes_.empty()) return;
+        if (nodes_.empty() || text.empty()) return;
+        const std::uint32_t* const root = dense_tables_[0].data();
+        const auto* const data = reinterpret_cast<const std::uint8_t*>(text.data());
+        const std::size_t n = text.size();
+        std::size_t i = 0;
         std::uint32_t state = 0;
-        for (std::size_t i = 0; i < text.size(); ++i) {
-            state = step(state, norm_byte(static_cast<std::uint8_t>(text[i])));
-            for (std::int32_t cur = (nodes_[state].out_pattern >= 0) ? static_cast<std::int32_t>(state) : nodes_[state].dict_link;
+        auto emit = [&](std::uint32_t s, std::size_t end_off) -> bool {
+            for (std::int32_t cur = (nodes_[s].out_pattern >= 0) ? static_cast<std::int32_t>(s) : nodes_[s].dict_link;
                  cur >= 0;
                  cur = nodes_[static_cast<std::size_t>(cur)].dict_link) {
                 const std::uint32_t pid = static_cast<std::uint32_t>(nodes_[static_cast<std::size_t>(cur)].out_pattern);
-                if (!cb(Match{pid, static_cast<std::uint32_t>(i + 1), pattern_lens_[pid]})) return;
+                if (!cb(Match{pid, static_cast<std::uint32_t>(end_off), pattern_lens_[pid]})) return false;
             }
+            return true;
+        };
+        for (;;) {
+            while (i + 4 <= n) {
+                const std::uint32_t n0 = root[data[i]];
+                const std::uint32_t n1 = root[data[i + 1]];
+                const std::uint32_t n2 = root[data[i + 2]];
+                const std::uint32_t n3 = root[data[i + 3]];
+                if ((n0 | n1 | n2 | n3) == 0u) [[likely]] {
+                    i += 4;
+                    continue;
+                }
+                break;
+            }
+            while (i < n) {
+                const std::uint32_t nxt = root[data[i++]];
+                if (nxt != 0u) [[unlikely]] {
+                    if (nxt & kOutBit) [[unlikely]] {
+                        state = nxt & kStateMask;
+                        if (!emit(state, i)) return;
+                        if (state == 0u) continue;
+                    } else {
+                        state = nxt;
+                    }
+                    break;
+                }
+            }
+            if (state == 0u) return;
+            while (i < n) {
+                const std::uint32_t nxt = step_nonroot(state, data[i++]);
+                if (nxt & kOutBit) [[unlikely]] {
+                    state = nxt & kStateMask;
+                    if (!emit(state, i)) return;
+                } else {
+                    state = nxt;
+                }
+                if (state == 0u) break;
+            }
+            if (i >= n) return;
         }
     }
 
@@ -2439,6 +2530,8 @@ public:
 private:
     static constexpr std::uint16_t kDenseThreshold = 8;
     static constexpr std::uint32_t kMissing = std::numeric_limits<std::uint32_t>::max();
+    static constexpr std::uint32_t kOutBit = 0x80000000u;
+    static constexpr std::uint32_t kStateMask = 0x7FFFFFFFu;
     using DenseTable = std::array<std::uint32_t, 256>;
 
     struct Node {
@@ -2450,7 +2543,7 @@ private:
         std::uint16_t edge_count = 0;
     };
 
-    [[nodiscard]] std::uint32_t step(std::uint32_t state, std::uint8_t c) const noexcept {
+    [[nodiscard]] std::uint32_t step_build(std::uint32_t state, std::uint8_t c) const noexcept {
         for (;;) {
             const Node& nd = nodes_[state];
             if (nd.dense_idx >= 0) {
@@ -2460,6 +2553,28 @@ private:
             const std::uint32_t end = begin + nd.edge_count;
             for (std::uint32_t i = begin; i < end; ++i) {
                 if (edge_chars_[i] == c) return edge_targets_[i];
+            }
+            state = nd.fail;
+        }
+    }
+
+    [[nodiscard]] std::uint32_t step_nonroot(std::uint32_t state, std::uint8_t c) const noexcept {
+        const Node& first = nodes_[state];
+        if (first.dense_idx >= 0) {
+            return dense_tables_[static_cast<std::size_t>(first.dense_idx)][c];
+        }
+        const std::uint8_t sc = (case_insensitive_ && static_cast<unsigned>(c - static_cast<std::uint8_t>('A')) <= 25u)
+            ? static_cast<std::uint8_t>(c | 0x20u)
+            : c;
+        for (;;) {
+            const Node& nd = nodes_[state];
+            if (nd.dense_idx >= 0) {
+                return dense_tables_[static_cast<std::size_t>(nd.dense_idx)][c];
+            }
+            const std::uint32_t begin = nd.edge_offset;
+            const std::uint32_t end = begin + nd.edge_count;
+            for (std::uint32_t i = begin; i < end; ++i) {
+                if (edge_chars_[i] == sc) return edge_targets_[i];
             }
             state = nd.fail;
         }

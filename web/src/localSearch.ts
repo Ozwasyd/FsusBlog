@@ -84,6 +84,7 @@ export function createLocalSearch(options?: LocalSearchOptions) {
     workerMode: WorkerSearchMode,
     signal: AbortSignal,
     onWideAdmission: () => void,
+    revalidate = false,
   ): Promise<SearchReply> {
     return new Promise<SearchReply>((resolve, reject) => {
       function cleanup() {
@@ -106,7 +107,7 @@ export function createLocalSearch(options?: LocalSearchOptions) {
       }
       current.addEventListener('message', receive)
       signal.addEventListener('abort', abort, { once: true })
-      current.postMessage({ kind: 'search', id, query, page, size, sort, mode: workerMode } satisfies SearchCommand)
+      current.postMessage({ kind: 'search', id, query, page, size, sort, mode: workerMode, revalidate } satisfies SearchCommand)
     })
   }
 
@@ -149,13 +150,17 @@ export function createLocalSearch(options?: LocalSearchOptions) {
       }
       const workerMode: WorkerSearchMode = mode === 'local' ? 'local' : 'auto'
 
+      let revalidate = false
       for (let attempt = 0; attempt < 2; attempt++) {
         deadlineSignal.throwIfAborted()
         const targetPage = attempt === 0 ? page : 1
         const targetCursor = attempt === 0 ? cursor : undefined
         const id = ++sequence
         const current = worker ??= startWorker()
-        const reply = await executeWorkerSearch(current, id, query, targetPage, size, sort, workerMode, deadlineSignal, onWideAdmission)
+        const reply = await executeWorkerSearch(
+          current, id, query, targetPage, size, sort, workerMode, deadlineSignal, onWideAdmission, revalidate,
+        )
+        revalidate = false
         if (!reply.ok) {
           if (reply.status === 409) {
             if (worker === current) stopWorker()
@@ -195,13 +200,20 @@ export function createLocalSearch(options?: LocalSearchOptions) {
             await verifySearchGeneration(visibility.generation, deadlineSignal)
           } catch (error) {
             if (!deadlineSignal.aborted) {
-              if (worker === current) stopWorker()
+              const isStaleOrFallback = error instanceof ApiError &&
+                (error.status === 409 || error.status === 503 || (workerMode === 'auto' && error.status === 404))
               if (error instanceof ProtocolError || error instanceof ApiError &&
                   (error.status === 409 || error.status === 404 || error.status === 503)) {
                 await discardCompactSearchCorpus(visibility.generation).catch(() => {})
               }
+              if (isStaleOrFallback && attempt === 0) {
+                // Keep the worker alive so its previous compact pages stay available for FSPT delta patching
+                // (or wide/server fallback), and revalidate on the retry without an extra HEAD.
+                revalidate = true
+                continue
+              }
+              if (worker === current) stopWorker()
               if (error instanceof ApiError && error.status === 409) {
-                if (attempt === 0) continue
                 throw new ApiError(error.message, 409, 'search_generation_changed')
               }
             }

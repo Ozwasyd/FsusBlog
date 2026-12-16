@@ -15,6 +15,7 @@ type SearchRequest = {
   size: number
   sort: PublicSearchSort
   mode: WorkerSearchMode
+  revalidate?: boolean
 }
 type Visibility = { kind: 'compact'; generation: string } | { kind: 'wide'; identity: WideSearchIdentity }
 type WorkerResult =
@@ -28,7 +29,7 @@ export type SearchReply =
   | { id: number; ok: false; status: number; message: string }
 export type SearchWorkerMessage = SearchReply | { id: number; stage: 'wide-admission' }
 
-const compact = createCorpusSearch({ storage: compactSearchStorage })
+const compact = createCorpusSearch({ storage: compactSearchStorage, deferCachedGenerationVerify: true })
 const wide = createWideSearch()
 void initWasmAccel()
 let pending: SearchRequest | undefined
@@ -38,10 +39,10 @@ function postWideAdmission(id: number) {
   self.postMessage({ id, stage: 'wide-admission' } satisfies SearchWorkerMessage)
 }
 
-async function runSearch({ query, page, size, sort, mode }: SearchRequest, signal: AbortSignal,
+async function runSearch({ query, page, size, sort, mode, revalidate }: SearchRequest, signal: AbortSignal,
   onWideAdmission: () => void): Promise<WorkerResult> {
   async function searchCompact(): Promise<WorkerResult> {
-    const { frame, generation } = await compact(query, signal, page, size, sort)
+    const { frame, generation } = await compact(query, signal, page, size, sort, revalidate ? { revalidate: true } : undefined)
     return { frame, visibility: generation === null ? null : { kind: 'compact', generation } }
   }
   async function searchWide(): Promise<WorkerResult | undefined> {
