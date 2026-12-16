@@ -1150,6 +1150,7 @@ struct CorpusPosition {
 
 struct CorpusTermAcc {
     std::uint32_t hash = 0;
+    float weight = 0.0f;
     int title_tf = 0;
     int meta_tf = 0;
     int body_tf = 0;
@@ -1188,9 +1189,10 @@ struct AnalyzeScratch {
     void prepare(bool need_corpus) {
         toks.clear();
         if (toks.capacity() > 4096) std::vector<TokenSpan>{}.swap(toks);
-        wmap.clear_keep_cap();
-        if (wmap.empty()) wmap.reserve(64);
-        if (need_corpus) {
+        if (!need_corpus) {
+            wmap.clear_keep_cap();
+            if (wmap.empty()) wmap.reserve(64);
+        } else {
             corpus_term_idx.clear_keep_cap();
             if (corpus_term_idx.empty()) corpus_term_idx.reserve(64);
             corpus_accs.clear();
@@ -1228,19 +1230,41 @@ struct AnalyzeScratch {
     int max_pos_end = 0;
     std::size_t pos_count = 0;
 
+    bool used_wmap = !need_corpus_data;
     auto ingest = [&](std::string_view s, float weight, bool record_corpus, std::uint8_t wire_field) {
         if (s.empty()) return;
         int pos = 0;
         tokenize_text_into(s, false, pos, tks);
         total_toks += pos;
         if (need_corpus_data && record_corpus) corpus_total_len += pos;
+        if (need_corpus_data && record_corpus && !used_wmap) {
+            for (const auto& tk : tks) {
+                std::uint32_t& tidx = corpus_term_idx.emplace_or_get(tk.hash32, std::numeric_limits<std::uint32_t>::max());
+                if (tidx == std::numeric_limits<std::uint32_t>::max()) {
+                    tidx = static_cast<std::uint32_t>(corpus_accs.size());
+                    corpus_accs.push_back(CorpusTermAcc{tk.hash32, 0.0f, 0, 0, 0, 0, 0});
+                }
+                auto& f = corpus_accs[tidx];
+                if (!tk.is_stopword) f.weight += weight;
+                if (wire_field == 1) ++f.title_tf;
+                else if (wire_field == 4) ++f.body_tf;
+                else ++f.meta_tf;
+                if (!tk.is_stopword && (wire_field == 1 || wire_field == 4) && f.pos_count < 256) {
+                    flat_positions.emplace_back(tidx, CorpusPosition{tk.position, wire_field, tk.width});
+                    ++f.pos_count;
+                    max_pos_end = std::max(max_pos_end, tk.position + tk.width);
+                    ++pos_count;
+                }
+            }
+            return;
+        }
         for (const auto& tk : tks) {
             if (!tk.is_stopword) wmap.emplace_or_get(tk.hash32, 0.0f) += weight;
             if (need_corpus_data && record_corpus) {
                 std::uint32_t& tidx = corpus_term_idx.emplace_or_get(tk.hash32, std::numeric_limits<std::uint32_t>::max());
                 if (tidx == std::numeric_limits<std::uint32_t>::max()) {
                     tidx = static_cast<std::uint32_t>(corpus_accs.size());
-                    corpus_accs.push_back(CorpusTermAcc{tk.hash32, 0, 0, 0, 0, 0});
+                    corpus_accs.push_back(CorpusTermAcc{tk.hash32, 0.0f, 0, 0, 0, 0, 0});
                 }
                 auto& f = corpus_accs[tidx];
                 if (wire_field == 1) ++f.title_tf;
@@ -1289,14 +1313,14 @@ struct AnalyzeScratch {
                     w = 2.4f; // 1.0f body + 1.4f code block
                     if (tk.width == 1) ++extra_pos;
                 }
-                if (!tk.is_stopword) wmap.emplace_or_get(tk.hash32, 0.0f) += w;
                 if (need_corpus_data) {
                     std::uint32_t& tidx = corpus_term_idx.emplace_or_get(tk.hash32, std::numeric_limits<std::uint32_t>::max());
                     if (tidx == std::numeric_limits<std::uint32_t>::max()) {
                         tidx = static_cast<std::uint32_t>(corpus_accs.size());
-                        corpus_accs.push_back(CorpusTermAcc{tk.hash32, 0, 0, 0, 0, 0});
+                        corpus_accs.push_back(CorpusTermAcc{tk.hash32, 0.0f, 0, 0, 0, 0, 0});
                     }
                     auto& f = corpus_accs[tidx];
+                    if (!tk.is_stopword) f.weight += w;
                     ++f.body_tf;
                     if (!tk.is_stopword && f.pos_count < 256) {
                         flat_positions.emplace_back(tidx, CorpusPosition{tk.position, 4, tk.width});
@@ -1304,11 +1328,21 @@ struct AnalyzeScratch {
                         max_pos_end = std::max(max_pos_end, tk.position + tk.width);
                         ++pos_count;
                     }
+                } else if (!tk.is_stopword) {
+                    wmap.emplace_or_get(tk.hash32, 0.0f) += w;
                 }
             }
             total_toks += extra_pos;
         } else {
             // Giant document >= 32768 tokens: preserve exact per-pass 32768 token cap semantics
+            if (!used_wmap) {
+                wmap.clear_keep_cap();
+                if (wmap.empty()) wmap.reserve(corpus_accs.size() + 64);
+                for (const auto& acc : corpus_accs) {
+                    if (acc.weight > 0.0f) wmap.emplace_or_get(acc.hash, 0.0f) += acc.weight;
+                }
+                used_wmap = true;
+            }
             for (const auto& h : ext.heading_spans) ingest(ext.slice(h), 2.5f, false, 0);
             for (const auto& c : ext.code_block_spans) ingest(ext.slice(c), 1.4f, false, 0);
             ingest(ext.body_text, 1.0f, true, 4);
@@ -1316,10 +1350,17 @@ struct AnalyzeScratch {
     }
 
     doc->doc_len = static_cast<float>(std::max(1, total_toks));
-    doc->term_weights.reserve(wmap.size());
-    wmap.for_each([&](std::uint32_t h, float w) {
-        doc->term_weights.emplace_back(h, w);
-    });
+    if (used_wmap) {
+        doc->term_weights.reserve(wmap.size());
+        wmap.for_each([&](std::uint32_t h, float w) {
+            doc->term_weights.emplace_back(h, w);
+        });
+    } else {
+        doc->term_weights.reserve(corpus_accs.size());
+        for (const auto& acc : corpus_accs) {
+            if (acc.weight > 0.0f) doc->term_weights.emplace_back(acc.hash, acc.weight);
+        }
+    }
 
     if (need_corpus_data) {
         // Bucket flat_positions into a single contiguous reusable slab in O(P) without per-term vector allocations!

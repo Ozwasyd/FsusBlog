@@ -1929,12 +1929,14 @@ std::shared_ptr<const PublicSnapshot> Publications::build_requested_snapshot(
     pg::PgPool& pool, std::unique_lock<std::mutex>& lk) {
     build_in_flight_ = true;
     const auto building_for = requested_epoch_.load(std::memory_order_acquire);
+    const auto hint = pending_hint_;
+    pending_hint_ = RefreshHint::IdlePoll;
     lk.unlock();
 
     std::shared_ptr<const PublicSnapshot> result;
     std::exception_ptr error;
     try {
-        result = rebuild_from_db(pool, pg::DbClass::PublicRead);
+        result = rebuild_from_db(pool, pg::DbClass::PublicRead, hint);
     } catch (...) {
         error = std::current_exception();
     }
@@ -1947,9 +1949,14 @@ std::shared_ptr<const PublicSnapshot> Publications::build_requested_snapshot(
     return result;
 }
 
-std::shared_ptr<const PublicSnapshot> Publications::refresh_coalesced(pg::PgPool& pool) {
+std::shared_ptr<const PublicSnapshot> Publications::refresh_coalesced(pg::PgPool& pool, RefreshHint hint) {
     const auto target = requested_epoch_.fetch_add(1, std::memory_order_acq_rel) + 1;
     std::unique_lock lk(coord_mu_);
+    if (pending_hint_ == RefreshHint::IdlePoll) {
+        pending_hint_ = hint;
+    } else if (pending_hint_ == RefreshHint::MonotonicPublish && hint == RefreshHint::DirtyMutation) {
+        pending_hint_ = RefreshHint::DirtyMutation;
+    }
     while (built_epoch_.load(std::memory_order_acquire) < target) {
         if (build_in_flight_) {
             coord_cv_.wait(lk, [&] {
@@ -2193,13 +2200,14 @@ const std::string& Publications::load_web_template_html_cached() {
     return template_cache_html_;
 }
 
-std::shared_ptr<const PublicSnapshot> Publications::rebuild_from_db(pg::PgPool& pool, pg::DbClass db_class) {
+std::shared_ptr<const PublicSnapshot> Publications::rebuild_from_db(
+    pg::PgPool& pool, pg::DbClass db_class, RefreshHint hint) {
     std::lock_guard rebuild_lk(rebuild_mu_);
     lease_.require_current();
     auto previous = current();
     auto input = [&] {
         auto conn = pool.acquire(db_class);
-        return load_snapshot_inputs(conn.get(), previous.get());
+        return load_snapshot_inputs(conn.get(), previous.get(), hint, /*allow_optimistic_commit=*/true);
     }(); // Return the committed read connection before candidate assembly.
     return assemble_snapshot(std::move(input), std::move(previous));
 }
@@ -2227,14 +2235,17 @@ std::array<std::uint64_t, 12> compute_site_pages_dir_sig(std::string_view dir) n
 }
 } // namespace
 
-Publications::SnapshotBuildInput Publications::load_snapshot_inputs(pg::PgConnection& db, const PublicSnapshot* previous) {
+Publications::SnapshotBuildInput Publications::load_snapshot_inputs(
+    pg::PgConnection& db, const PublicSnapshot* previous, RefreshHint hint, bool allow_optimistic_commit) {
     SnapshotBuildInput input;
     const auto flags = ensure_table_flags(db);
     const auto dir_sig = compute_site_pages_dir_sig(caps_.site_pages_dir);
     // Zero-DDL PostgreSQL 18 MVCC short-circuit inside a 1-RTT REPEATABLE READ READ ONLY transaction:
     // reads singleton public.taxonomy_epoch so ACCESS EXCLUSIVE table locks block inside the read tx
     // and honor cancellation, while idle clusters skip all 12+ manifest/fingerprint queries (~80 us).
-    if (previous && !previous->pg_xip_snapshot.empty() && !previous->articles.empty() &&
+    // Skip the probe when triggered right after a local mutation (xmax is guaranteed to have moved).
+    if (hint == RefreshHint::IdlePoll &&
+        previous && !previous->pg_xip_snapshot.empty() && !previous->articles.empty() &&
         previous->article_sfc == article_sfc_ &&
         previous->appearance_active == caps_.appearance_activation &&
         previous->site_pages_dir_sig == dir_sig &&
@@ -2423,7 +2434,7 @@ Publications::SnapshotBuildInput Publications::load_snapshot_inputs(pg::PgConnec
         // Start the read transaction in the same pipeline as the snapshot inputs.
         const std::array prefetch_params{pg::PgParam::i64(use_manifest ? previous->max_publication_id : 0)};
         std::vector<pg::PgPipelineItem> pipe;
-        pipe.reserve(17);
+        pipe.reserve(24);
         pipe.push_back({"BEGIN ISOLATION LEVEL REPEATABLE READ READ ONLY", {}, {}, true});
         pipe.push_back({
             "SELECT pg_catalog.pg_current_snapshot()::text",
@@ -2874,6 +2885,36 @@ Publications::SnapshotBuildInput Publications::load_snapshot_inputs(pg::PgConnec
             });
         }
 
+        SnapshotXorDigest delta_cat{};
+        SnapshotXorDigest delta_cover{};
+        SnapshotXorDigest delta_tag{};
+        SnapshotXorDigest delta_rev_rights{};
+        SnapshotXorDigest delta_pub_rights{};
+        SnapshotXorDigest delta_media{};
+        SnapshotXorDigest delta_backdrop{};
+        // Fold indexed ap.publication_id > $1 delta queries directly into the main pipeline (strict FIFO after
+        // manifest population) to eliminate the separate delta_pipe RTT. For MonotonicPublish, also append an
+        // optimistic COMMIT so the >99% single-publish refresh completes in 1 PG RTT total (falling back once
+        // to an open REPEATABLE READ tx if >8 concurrent publishes or out-of-band SQL mutations occurred).
+        const bool optimistic_commit = use_mvcc_delta && allow_optimistic_commit && hint == RefreshHint::MonotonicPublish;
+        if (use_mvcc_delta) {
+            pipe.push_back({kCatDeltaSql, prefetch_params, [&](const pg::PgRowView& rv) { on_cat_row(rv, &delta_cat); }, false});
+            if (has_pub_cover) {
+                pipe.push_back({kCoverDeltaSql, prefetch_params, [&](const pg::PgRowView& rv) { on_cover_row(rv, &delta_cover); }, false});
+            }
+            pipe.push_back({kTagEdgesDeltaSql, prefetch_params, [&](const pg::PgRowView& rv) { on_tag_edge_row(rv, &delta_tag); }, false});
+            pipe.push_back({kRightsDeltaSql, prefetch_params, [&](const pg::PgRowView& rv) { on_rights_row(rv, &delta_rev_rights, &delta_pub_rights); }, false});
+            if (has_pub_media) {
+                pipe.push_back({kMediaDeltaSql, prefetch_params, [&](const pg::PgRowView& rv) { on_media_row(rv, &delta_media); }, false});
+            }
+            if (flags.article_publication_backdrop) {
+                pipe.push_back({kBackdropDeltaSql, prefetch_params, [&](const pg::PgRowView& rv) { on_backdrop_row(rv, &delta_backdrop); }, false});
+            }
+            if (optimistic_commit) {
+                pipe.push_back({"COMMIT", {}, {}, true});
+            }
+        }
+
         try {
             db.execute_pipeline_discard(pipe);
         } catch (...) {
@@ -2882,11 +2923,14 @@ Publications::SnapshotBuildInput Publications::load_snapshot_inputs(pg::PgConnec
             }
             throw;
         }
-        pg::PgTransaction tx(db, pg::PgTransaction::AlreadyBegun{});
+        std::optional<pg::PgTransaction> tx_opt;
+        if (!optimistic_commit) {
+            tx_opt.emplace(db, pg::PgTransaction::AlreadyBegun{});
+        }
 
         // Verify 128-bit raw-table MVCC (ctid, xmin) fingerprints inside the same REPEATABLE READ snapshot.
-        // Zero-change warm rebuilds skip all auxiliary queries completely; publishes fetch only ap.publication_id > $1
-        // and verify XOR identity; any direct-SQL in-place mutation or non-monotonic restore falls back per-table.
+        // Zero-change warm rebuilds skip all auxiliary queries completely; publishes verify folded delta XOR
+        // identity in 1 RTT; any direct-SQL in-place mutation or non-monotonic restore falls back per-table.
         if (use_mvcc_delta) {
             const auto& cur_fp = snap->mvcc_fp;
             const auto& prev_fp = previous->mvcc_fp;
@@ -2898,39 +2942,6 @@ Publications::SnapshotBuildInput Publications::load_snapshot_inputs(pg::PgConnec
             const bool empty_backdrop = !flags.article_publication_backdrop || (cur_fp.pub_backdrop.count == 0);
 
             const bool can_try_delta = !has_non_monotonic_missing && snap->max_publication_id > previous->max_publication_id;
-            SnapshotXorDigest delta_cat{};
-            SnapshotXorDigest delta_cover{};
-            SnapshotXorDigest delta_tag{};
-            SnapshotXorDigest delta_rev_rights{};
-            SnapshotXorDigest delta_pub_rights{};
-            SnapshotXorDigest delta_media{};
-            SnapshotXorDigest delta_backdrop{};
-
-            if (can_try_delta) {
-                std::vector<pg::PgPipelineItem> delta_pipe;
-                delta_pipe.reserve(6);
-                if (!empty_cat) {
-                    delta_pipe.push_back({kCatDeltaSql, prefetch_params, [&](const pg::PgRowView& rv) { on_cat_row(rv, &delta_cat); }, false});
-                }
-                if (!empty_cover) {
-                    delta_pipe.push_back({kCoverDeltaSql, prefetch_params, [&](const pg::PgRowView& rv) { on_cover_row(rv, &delta_cover); }, false});
-                }
-                if (!empty_tag) {
-                    delta_pipe.push_back({kTagEdgesDeltaSql, prefetch_params, [&](const pg::PgRowView& rv) { on_tag_edge_row(rv, &delta_tag); }, false});
-                }
-                if (!empty_rights) {
-                    delta_pipe.push_back({kRightsDeltaSql, prefetch_params, [&](const pg::PgRowView& rv) { on_rights_row(rv, &delta_rev_rights, &delta_pub_rights); }, false});
-                }
-                if (!empty_media) {
-                    delta_pipe.push_back({kMediaDeltaSql, prefetch_params, [&](const pg::PgRowView& rv) { on_media_row(rv, &delta_media); }, false});
-                }
-                if (!empty_backdrop) {
-                    delta_pipe.push_back({kBackdropDeltaSql, prefetch_params, [&](const pg::PgRowView& rv) { on_backdrop_row(rv, &delta_backdrop); }, false});
-                }
-                if (!delta_pipe.empty()) {
-                    db.execute_pipeline_discard(delta_pipe);
-                }
-            }
 
             auto fp_verified = [&](const SnapshotXorDigest& cur, const SnapshotXorDigest& prev,
                                    const SnapshotXorDigest& delta) noexcept -> bool {
@@ -2950,6 +2961,13 @@ Publications::SnapshotBuildInput Publications::load_snapshot_inputs(pg::PgConnec
                 fp_verified(cur_fp.pub_rights, prev_fp.pub_rights, delta_pub_rights);
             const bool media_reused = !empty_media && fp_verified(cur_fp.pub_media, prev_fp.pub_media, delta_media);
             const bool backdrop_reused = !empty_backdrop && fp_verified(cur_fp.pub_backdrop, prev_fp.pub_backdrop, delta_backdrop);
+
+            const bool need_fallback = (!empty_cat && !cat_reused) || (!empty_cover && !cover_reused) ||
+                (!empty_tag && !tags_reused) || (!empty_rights && !rights_reused) ||
+                (!empty_media && !media_reused) || (!empty_backdrop && !backdrop_reused);
+            if (optimistic_commit && (need_fallback || !missing.empty())) {
+                return load_snapshot_inputs(db, previous, RefreshHint::DirtyMutation, /*allow_optimistic_commit=*/false);
+            }
 
             std::vector<pg::PgPipelineItem> fallback_pipe;
             if (!empty_cat && !cat_reused) {
@@ -2984,7 +3002,7 @@ Publications::SnapshotBuildInput Publications::load_snapshot_inputs(pg::PgConnec
             }
             if (!fallback_pipe.empty()) {
                 if (missing.empty()) {
-                    tx.commit_fused_discard(fallback_pipe);
+                    tx_opt->commit_fused_discard(fallback_pipe);
                 } else {
                     db.execute_pipeline_discard(fallback_pipe);
                 }
@@ -3068,7 +3086,7 @@ Publications::SnapshotBuildInput Publications::load_snapshot_inputs(pg::PgConnec
             offset += batch.size();
             if (snap->body_rows_read != prefetched + offset) throw ProtocolError("Incomplete snapshot revision result");
         }
-        if (tx.is_active()) tx.commit();
+        if (tx_opt && tx_opt->is_active()) tx_opt->commit();
 
         // A high-water publication ID does not identify the visible set: retracting
         // an earlier publication can change compact corpus pages without moving it.
@@ -5175,8 +5193,7 @@ http::Response ServerRuntimeContext::issue_scoped_pow(
     return resp;
 }
 
-void ServerRuntimeContext::verify_and_consume_scoped_pow(
-    pg::PgConnection& db,
+std::array<std::uint8_t, 48> ServerRuntimeContext::verify_scoped_pow_digest(
     const http::Request& req,
     std::string_view scope_key,
     std::int32_t ttl_seconds) const {
@@ -5286,6 +5303,15 @@ void ServerRuntimeContext::verify_and_consume_scoped_pow(
     } else {
         replay_digest = crypto::Sha384::hash(std::format("{}|{}", scope_key, proof.salt));
     }
+    return replay_digest;
+}
+
+void ServerRuntimeContext::verify_and_consume_scoped_pow(
+    pg::PgConnection& db,
+    const http::Request& req,
+    std::string_view scope_key,
+    std::int32_t ttl_seconds) const {
+    const auto replay_digest = verify_scoped_pow_digest(req, scope_key, ttl_seconds);
     if (db.execute_args(
             "INSERT INTO public.scoped_pow_consumed (digest, expires_at) "
             "VALUES ($1, pg_catalog.clock_timestamp() + interval '10 minutes') ON CONFLICT DO NOTHING",

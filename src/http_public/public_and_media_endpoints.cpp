@@ -2455,29 +2455,33 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
             bool counted = false;
             if (!ticket_dedup.try_mark_seen(ticket_digest)) {
                 auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
-                runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-                    auto v_cell = db.scalar_args("WITH ins_ticket AS ("
-                        "  INSERT INTO public.scoped_pow_consumed (digest, expires_at) "
-                        "  VALUES ($1, pg_catalog.clock_timestamp() + interval '2 hours') "
-                        "  ON CONFLICT DO NOTHING RETURNING 1 AS ok"
-                        "), ins_total AS ("
-                        "  INSERT INTO public.article_read_total (article_id, views) "
-                        "  SELECT $2, 1 FROM ins_ticket "
-                        "  ON CONFLICT (article_id) DO UPDATE SET views = public.article_read_total.views + 1 "
-                        "  RETURNING views"
-                        "), ins_hour AS ("
-                        "  INSERT INTO public.article_read_hour (article_id, hour_utc, count) "
-                        "  SELECT $2, date_trunc('hour', pg_catalog.clock_timestamp(), 'UTC'), 1 FROM ins_ticket "
-                        "  ON CONFLICT (article_id, hour_utc) DO UPDATE SET count = public.article_read_hour.count + 1"
-                        "), ins_dwell AS ("
-                        "  INSERT INTO public.article_read_dwell (article_id, day_utc, bucket, count) "
-                        "  SELECT $2, (pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date, $3, 1 FROM ins_ticket "
-                        "  ON CONFLICT (article_id, day_utc, bucket) DO UPDATE SET count = public.article_read_dwell.count + 1"
-                        ") "
-                        "SELECT EXISTS(SELECT 1 FROM ins_ticket)",
-                        ticket_digest, art_id, bucket);
-                    counted = v_cell && v_cell->as_bool();
-                });
+                const std::array<pg::PgParam, 3> params = {
+                    pg::PgParam::bytea(ticket_digest),
+                    pg::PgParam::i32(art_id),
+                    pg::PgParam::i32(bucket),
+                };
+                counted = runtime.lease.run_protected_returning_i64_on(
+                    conn.get(),
+                    "WITH ins_ticket AS ("
+                    "  INSERT INTO public.scoped_pow_consumed (digest, expires_at) "
+                    "  VALUES ($1, pg_catalog.clock_timestamp() + interval '2 hours') "
+                    "  ON CONFLICT DO NOTHING RETURNING 1 AS ok"
+                    "), ins_total AS ("
+                    "  INSERT INTO public.article_read_total (article_id, views) "
+                    "  SELECT $2, 1 FROM ins_ticket "
+                    "  ON CONFLICT (article_id) DO UPDATE SET views = public.article_read_total.views + 1 "
+                    "  RETURNING views"
+                    "), ins_hour AS ("
+                    "  INSERT INTO public.article_read_hour (article_id, hour_utc, count) "
+                    "  SELECT $2, date_trunc('hour', pg_catalog.clock_timestamp(), 'UTC'), 1 FROM ins_ticket "
+                    "  ON CONFLICT (article_id, hour_utc) DO UPDATE SET count = public.article_read_hour.count + 1"
+                    "), ins_dwell AS ("
+                    "  INSERT INTO public.article_read_dwell (article_id, day_utc, bucket, count) "
+                    "  SELECT $2, (pg_catalog.clock_timestamp() AT TIME ZONE 'UTC')::date, $3, 1 FROM ins_ticket "
+                    "  ON CONFLICT (article_id, day_utc, bucket) DO UPDATE SET count = public.article_read_dwell.count + 1"
+                    ") "
+                    "SELECT CASE WHEN EXISTS(SELECT 1 FROM ins_ticket) THEN 1::bigint ELSE 0::bigint END",
+                    params) != 0;
             }
 
             // V2 article-read.ts exact 1-byte receipt: 0=already counted, 1=counted
@@ -2571,31 +2575,38 @@ void map_public_and_media_endpoints(http::Router& router, ServerRuntimeContext& 
             auto email_key = crypto::hmac_sha384(*runtime.capabilities.subscription_hmac_key, as_bytes(norm_email));
 
             auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
-            runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-                if (cancel && proof_digest.has_value()) {
-                    std::array<pg::PgParam, 3> p = {
-                        pg::PgParam::bytea(email_key),
-                        pg::PgParam::i16(static_cast<std::int16_t>(pref.channel)),
-                        pg::PgParam::bytea(*proof_digest),
-                    };
-                    (void)db.scalar(
-                        "SELECT 1 FROM public.site_subscription "
-                        "WHERE email_key = $1 AND channel = $2 AND enabled AND proof_digest = $3 FOR UPDATE",
-                        p);
-                    db.execute(
+            if (cancel && proof_digest.has_value()) {
+                const std::array<pg::PgParam, 3> p = {
+                    pg::PgParam::bytea(email_key),
+                    pg::PgParam::i16(static_cast<std::int16_t>(pref.channel)),
+                    pg::PgParam::bytea(*proof_digest),
+                };
+                const std::array<pg::PgPipelineItem, 1> pipe = {{
+                    {
                         "UPDATE public.site_subscription "
                         "SET enabled = false, unsubscribed_at = pg_catalog.clock_timestamp(), "
                         "    proof_digest = NULL, proof_expires_at = NULL "
                         "WHERE email_key = $1 AND channel = $2 AND enabled AND proof_digest = $3 "
                         "  AND proof_expires_at > pg_catalog.clock_timestamp()",
-                        p);
-                } else {
-                    db.execute_args("INSERT INTO public.site_subscription (email_key, channel, enabled, created_at) "
+                        p, {}, true,
+                    },
+                }};
+                runtime.lease.run_protected_pipeline_discard_on(conn.get(), pipe);
+            } else {
+                const std::array<pg::PgParam, 2> p = {
+                    pg::PgParam::bytea(email_key),
+                    pg::PgParam::i16(static_cast<std::int16_t>(pref.channel)),
+                };
+                const std::array<pg::PgPipelineItem, 1> pipe = {{
+                    {
+                        "INSERT INTO public.site_subscription (email_key, channel, enabled, created_at) "
                         "VALUES ($1, $2, true, pg_catalog.clock_timestamp()) "
                         "ON CONFLICT (email_key) DO NOTHING",
-                        email_key, static_cast<std::int16_t>(pref.channel));
-                }
-            });
+                        p, {}, true,
+                    },
+                }};
+                runtime.lease.run_protected_pipeline_discard_on(conn.get(), pipe);
+            }
             auto resp = http::Response::aeds_empty_success();
             resp.set_no_store();
             return resp;

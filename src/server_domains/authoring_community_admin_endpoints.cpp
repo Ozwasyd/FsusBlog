@@ -490,21 +490,64 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         auto admin = runtime.require_admin(conn.get(), req, false);
         wire::Draft result{};
 
-        runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            auto existing = db.query_args("SELECT fingerprint, article_id, revision, title, body, published "
-                "FROM public.article_command WHERE actor_id = $1 AND command_id = $2",
-                admin.uuid, cmd.idempotency_key);
-            if (!existing.empty()) {
-                if (!crypto::fixed_time_equals(existing[0][0].as_bytes(), fp)) {
+        const bool has_journal = has_single_ins || has_multi_ins || has_edits;
+        bool found_existing = false;
+        std::vector<std::uint8_t> existing_fp;
+        wire::Draft existing_draft{};
+        bool found_article = false;
+        std::int64_t cur_rev = 0;
+        bool art_published = false;
+        bool art_deleted = false;
+        std::string prev_body;
+
+        const std::array<pg::PgParam, 2> idemp_p = {
+            pg::PgParam::uuid(admin.uuid), pg::PgParam::uuid(cmd.idempotency_key),
+        };
+        const std::array<pg::PgParam, 3> art_p = {
+            pg::PgParam::i32(cmd.id), pg::PgParam::uuid(admin.uuid), pg::PgParam::boolean(has_journal),
+        };
+        std::array<pg::PgPipelineItem, 2> prelude{};
+        std::size_t prelude_n = 0;
+        prelude[prelude_n++] = {
+            "SELECT fingerprint, article_id, revision, title, body, published "
+            "FROM public.article_command WHERE actor_id = $1 AND command_id = $2",
+            idemp_p,
+            [&](const pg::PgRowView& rv) {
+                if (rv.size() >= 6) {
+                    found_existing = true;
+                    existing_fp = rv.as_bytes(0);
+                    existing_draft = wire::Draft{
+                        rv.as_i32(1), rv.as_i64(2), rv.as_str(3), rv.as_str(4), rv.as_bool(5),
+                    };
+                }
+            },
+            false,
+        };
+        if (cmd.id != 0) {
+            prelude[prelude_n++] = {
+                "SELECT revision, published_revision, deleted, CASE WHEN $3 THEN body END "
+                "FROM public.article WHERE id = $1 AND owner_id = $2 FOR UPDATE",
+                art_p,
+                [&](const pg::PgRowView& rv) {
+                    if (rv.size() >= 4) {
+                        found_article = true;
+                        cur_rev = rv.as_i64(0);
+                        art_published = !rv.is_null(1);
+                        art_deleted = rv.as_bool(2);
+                        if (!rv.is_null(3)) prev_body = rv.as_str(3);
+                    }
+                },
+                false,
+            };
+        }
+
+        runtime.lease.run_protected_tx_with_prelude_on(conn.get(), std::span{prelude}.first(prelude_n),
+            [&](pg::PgConnection&, pg::PgTransaction& tx) {
+            if (found_existing) {
+                if (!crypto::fixed_time_equals(existing_fp, fp)) {
                     throw BusinessError(Rejection::Conflict, "Idempotency key reused with different payload.");
                 }
-                result = wire::Draft{
-                    existing[0][1].as_i32(),
-                    existing[0][2].as_i64(),
-                    existing[0][3].as_str(),
-                    existing[0][4].as_str(),
-                    existing[0][5].as_bool(),
-                };
+                result = std::move(existing_draft);
                 return;
             }
 
@@ -513,39 +556,46 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
                     throw BusinessError(Rejection::Invalid, "New article must specify expectedRevision = 0.");
                 }
                 // RETURNING passes the generated coordinates forward. The current revision FK is checked at commit.
-                auto id_cell = db.scalar_args(
-                    "WITH created AS ("
-                    "  INSERT INTO public.article (owner_id, revision, title, body, deleted) "
-                    "  VALUES ($1, 1, $2, $3, false) RETURNING id, revision"
-                    "), revision_created AS ("
-                    "  INSERT INTO public.article_revision (article_id, revision, title, body, happened_at) "
-                    "  SELECT id, revision, $2, $3, pg_catalog.clock_timestamp() FROM created "
-                    "  RETURNING article_id, revision"
-                    ") INSERT INTO public.article_command "
-                    "(actor_id, command_id, fingerprint, article_id, revision, title, body, published) "
-                    "SELECT $1, $4, $5, article_id, revision, $2, $3, false FROM revision_created RETURNING article_id",
-                    admin.uuid, cmd.title, cmd.body, cmd.idempotency_key, fp);
-                if (!id_cell) throw std::logic_error("Draft creation did not return an article ID.");
-                result = wire::Draft{id_cell->as_i32(), 1, std::move(cmd.title), std::move(cmd.body), false};
+                std::optional<std::int32_t> created_id;
+                const std::array<pg::PgParam, 5> create_p = {
+                    pg::PgParam::uuid(admin.uuid), pg::PgParam::text_view(cmd.title), pg::PgParam::text_view(cmd.body),
+                    pg::PgParam::uuid(cmd.idempotency_key), pg::PgParam::bytea_view(fp),
+                };
+                const std::array<pg::PgPipelineItem, 1> create_pipe = {{
+                    {
+                        "WITH created AS ("
+                        "  INSERT INTO public.article (owner_id, revision, title, body, deleted) "
+                        "  VALUES ($1, 1, $2, $3, false) RETURNING id, revision"
+                        "), revision_created AS ("
+                        "  INSERT INTO public.article_revision (article_id, revision, title, body, happened_at) "
+                        "  SELECT id, revision, $2, $3, pg_catalog.clock_timestamp() FROM created "
+                        "  RETURNING article_id, revision"
+                        ") INSERT INTO public.article_command "
+                        "(actor_id, command_id, fingerprint, article_id, revision, title, body, published) "
+                        "SELECT $1, $4, $5, article_id, revision, $2, $3, false FROM revision_created RETURNING article_id",
+                        create_p,
+                        [&created_id](const pg::PgRowView& rv) {
+                            if (rv.size() > 0 && !rv.is_null(0)) created_id = rv.as_i32(0);
+                        },
+                        false,
+                    },
+                }};
+                runtime.lease.require_current();
+                tx.commit_fused_discard(create_pipe);
+                if (!created_id) throw std::logic_error("Draft creation did not return an article ID.");
+                result = wire::Draft{*created_id, 1, std::move(cmd.title), std::move(cmd.body), false};
             } else {
-                const bool has_journal = has_single_ins || has_multi_ins || has_edits;
-                auto arows = db.query_args(
-                    "SELECT revision, published_revision, deleted, CASE WHEN $3 THEN body END "
-                    "FROM public.article WHERE id = $1 AND owner_id = $2 FOR UPDATE",
-                    cmd.id, admin.uuid, has_journal);
-                if (arows.empty() || arows[0][2].as_bool()) {
+                if (!found_article || art_deleted) {
                     throw BusinessError(Rejection::NotFound, "Draft not found.");
                 }
-                std::int64_t cur_rev = arows[0][0].as_i64();
                 if (cur_rev != cmd.expected_revision) {
                     throw BusinessError(Rejection::Conflict, "Draft revision changed concurrently.");
                 }
                 const std::int64_t next_rev = cur_rev + 1;
-                const bool published = !arows[0][1].is_null;
                 const auto dst_dig = has_journal
                     ? crypto::Sha384::hash(cmd.body) : std::array<std::uint8_t, 48>{};
                 const auto src_dig = has_journal
-                    ? crypto::Sha384::hash(arows[0][3].as_str_view()) : std::array<std::uint8_t, 48>{};
+                    ? crypto::Sha384::hash(std::string_view{prev_body}) : std::array<std::uint8_t, 48>{};
 
                 using P = pg::PgParam;
                 const std::array<P, 4> ins_rev_p = {
@@ -554,7 +604,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
                 const std::array<P, 3> copy_meta_p = {
                     P::i32(cmd.id), P::i64(cur_rev), P::i64(next_rev),
                 };
-                // Revision, metadata, optional journal, then the projection and command receipt.
+                // Revision, metadata, optional journal, then the projection, command receipt, and fused COMMIT (2 RTTs total!).
                 std::array<pg::PgPipelineItem, CopyRevisionMetadataSql.size() + 3> save_pipe;
                 std::size_t pipe_size = 0;
                 save_pipe[pipe_size++] = {
@@ -618,7 +668,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
 
                 const std::array<P, 6> projection_p = {
                     P::i32(cmd.id), P::i64(next_rev), P::uuid(admin.uuid),
-                    P::uuid(cmd.idempotency_key), P::bytea(fp), P::boolean(published),
+                    P::uuid(cmd.idempotency_key), P::bytea(fp), P::boolean(art_published),
                 };
                 save_pipe[pipe_size++] = {
                     "WITH projected AS ("
@@ -632,10 +682,11 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
                     "SELECT $3, $4, $5, article_id, revision, title, body, $6 FROM projected",
                     projection_p, {}, true,
                 };
-                if (db.execute_pipeline(std::span{save_pipe}.first(pipe_size)).back() != 1) {
+                runtime.lease.require_current();
+                if (tx.commit_with_pipeline(std::span{save_pipe}.first(pipe_size)).back() != 1) {
                     throw std::logic_error("Draft projection and command were not written.");
                 }
-                result = wire::Draft{cmd.id, next_rev, std::move(cmd.title), std::move(cmd.body), published};
+                result = wire::Draft{cmd.id, next_rev, std::move(cmd.title), std::move(cmd.body), art_published};
             }
         });
 
@@ -1039,7 +1090,8 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
 
         if (mutated) {
             conn.reset();
-            (void)runtime.publications.refresh_coalesced(runtime.pool);
+            (void)runtime.publications.refresh_coalesced(
+                runtime.pool, Publications::RefreshHint::MonotonicPublish);
         }
         return aeds_no_store(result);
     }, {RatePolicy::Command});
@@ -1052,12 +1104,26 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         auto admin = runtime.require_admin(conn.get(), req, false);
         wire::Draft result{};
 
-        runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            auto arows = db.query_args("SELECT revision, deleted FROM public.article "
-                "WHERE id = $1 AND owner_id = $2 FOR UPDATE",
-                cmd.id, admin.uuid);
-            if (arows.empty() || arows[0][1].as_bool()) throw BusinessError(Rejection::NotFound, "Article not found.");
-            const auto cur_rev = arows[0][0].as_i64();
+        bool found = false;
+        std::int64_t cur_rev = 0;
+        bool deleted = false;
+        const std::array<pg::PgParam, 2> lock_p = {pg::PgParam::i32(cmd.id), pg::PgParam::uuid(admin.uuid)};
+        const std::array<pg::PgPipelineItem, 1> pre = {{
+            {
+                "SELECT revision, deleted FROM public.article WHERE id = $1 AND owner_id = $2 FOR UPDATE",
+                lock_p,
+                [&](const pg::PgRowView& rv) {
+                    if (rv.size() >= 2) {
+                        found = true;
+                        cur_rev = rv.as_i64(0);
+                        deleted = rv.as_bool(1);
+                    }
+                },
+                false,
+            },
+        }};
+        runtime.lease.run_protected_tx_with_prelude_on(conn.get(), pre, [&](pg::PgConnection&, pg::PgTransaction& tx) {
+            if (!found || deleted) throw BusinessError(Rejection::NotFound, "Article not found.");
             if (cur_rev != cmd.expected_revision) throw BusinessError(Rejection::Conflict, "Article revision changed.");
             const auto next_rev = cur_rev + 1;
 
@@ -1071,6 +1137,7 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
             };
             result.id = cmd.id;
             result.revision = next_rev;
+            bool wrote_cmd = false;
             const std::array<pg::PgPipelineItem, 10> pipe = {{
                 {CopyRevisionWithSummarySql, copy_p, {}, true},
                 {CopyRevisionCategorySql, copy_p, {}, true},
@@ -1092,15 +1159,17 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
                     "FROM public.article_revision WHERE article_id = $1 AND revision = $2 "
                     "RETURNING title, body",
                     command_p,
-                    [&result](const pg::PgRowView& row) {
+                    [&result, &wrote_cmd](const pg::PgRowView& row) {
+                        wrote_cmd = true;
                         result.title = row.as_str(0);
                         result.body = row.as_str(1);
                     },
                     false,
                 },
             }};
-            const auto affected = db.execute_pipeline(pipe);
-            if (affected.front() != 1 || affected[7] != 1 || affected.back() != 1) {
+            runtime.lease.require_current();
+            tx.commit_fused_discard(pipe);
+            if (!wrote_cmd) {
                 throw std::logic_error("Article retraction revision, projection, and command were not written.");
             }
         });
@@ -1119,21 +1188,47 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         auto conn = runtime.pool.acquire(pg::DbClass::Mutation);
         auto admin = runtime.require_admin(conn.get(), req, false);
 
-        runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            auto rows = db.query_args("SELECT title, body FROM public.article WHERE id = $1 AND owner_id = $2 AND revision = $3 FOR UPDATE",
-                cmd.id, admin.uuid, cmd.expected_revision);
-            if (rows.empty()) throw BusinessError(Rejection::Conflict, "Article not found or revision changed.");
-            std::int64_t next_rev = cmd.expected_revision + 1;
-
-            db.execute_args("INSERT INTO public.article_revision (article_id, revision, title, body, happened_at) "
-                "VALUES ($1, $2, $3, $4, pg_catalog.clock_timestamp())",
-                cmd.id, next_rev, rows[0][0].as_str(), rows[0][1].as_str());
-
-            db.execute_args("UPDATE public.article SET revision = $1, published_revision = NULL, deleted = true, "
-                "updated_at = pg_catalog.clock_timestamp() WHERE id = $2",
-                next_rev, cmd.id);
-
-            db.execute_args("DELETE FROM public.article_publication WHERE article_id = $1", cmd.id);
+        bool found = false;
+        std::string cur_title;
+        std::string cur_body;
+        const std::array<pg::PgParam, 3> lock_p = {
+            pg::PgParam::i32(cmd.id), pg::PgParam::uuid(admin.uuid), pg::PgParam::i64(cmd.expected_revision),
+        };
+        const std::array<pg::PgPipelineItem, 1> pre = {{
+            {
+                "SELECT title, body FROM public.article WHERE id = $1 AND owner_id = $2 AND revision = $3 FOR UPDATE",
+                lock_p,
+                [&](const pg::PgRowView& rv) {
+                    if (rv.size() >= 2) {
+                        found = true;
+                        cur_title = rv.as_str(0);
+                        cur_body = rv.as_str(1);
+                    }
+                },
+                false,
+            },
+        }};
+        runtime.lease.run_protected_tx_with_prelude_on(conn.get(), pre, [&](pg::PgConnection&, pg::PgTransaction& tx) {
+            if (!found) throw BusinessError(Rejection::Conflict, "Article not found or revision changed.");
+            const std::int64_t next_rev = cmd.expected_revision + 1;
+            const std::array<pg::PgParam, 4> ins_p = {
+                pg::PgParam::i32(cmd.id), pg::PgParam::i64(next_rev),
+                pg::PgParam::text_view(cur_title), pg::PgParam::text_view(cur_body),
+            };
+            const std::array<pg::PgParam, 2> upd_p = {pg::PgParam::i64(next_rev), pg::PgParam::i32(cmd.id)};
+            const std::array<pg::PgParam, 1> del_p = {pg::PgParam::i32(cmd.id)};
+            const std::array<pg::PgPipelineItem, 3> pipe = {{
+                {"INSERT INTO public.article_revision (article_id, revision, title, body, happened_at) "
+                 "VALUES ($1, $2, $3, $4, pg_catalog.clock_timestamp())",
+                 ins_p, {}, true},
+                {"UPDATE public.article SET revision = $1, published_revision = NULL, deleted = true, "
+                 "updated_at = pg_catalog.clock_timestamp() WHERE id = $2",
+                 upd_p, {}, true},
+                {"DELETE FROM public.article_publication WHERE article_id = $1",
+                 del_p, {}, true},
+            }};
+            runtime.lease.require_current();
+            tx.commit_fused_discard(pipe);
         });
 
         {
@@ -1151,19 +1246,44 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         auto admin = runtime.require_admin(conn.get(), req, false);
         wire::Draft result{};
 
-        runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            auto rows = db.query_args("SELECT title, body FROM public.article WHERE id = $1 AND owner_id = $2 AND revision = $3 AND deleted FOR UPDATE",
-                cmd.id, admin.uuid, cmd.expected_revision);
-            if (rows.empty()) throw BusinessError(Rejection::Conflict, "Deleted article not found or revision changed.");
-            std::int64_t next_rev = cmd.expected_revision + 1;
-
-            db.execute_args("INSERT INTO public.article_revision (article_id, revision, title, body, happened_at) "
-                "VALUES ($1, $2, $3, $4, pg_catalog.clock_timestamp())",
-                cmd.id, next_rev, rows[0][0].as_str(), rows[0][1].as_str());
-
-            db.execute_args("UPDATE public.article SET revision = $1, deleted = false, updated_at = pg_catalog.clock_timestamp() WHERE id = $2",
-                next_rev, cmd.id);
-            result = wire::Draft{cmd.id, next_rev, rows[0][0].as_str(), rows[0][1].as_str(), false};
+        bool found = false;
+        std::string cur_title;
+        std::string cur_body;
+        const std::array<pg::PgParam, 3> lock_p = {
+            pg::PgParam::i32(cmd.id), pg::PgParam::uuid(admin.uuid), pg::PgParam::i64(cmd.expected_revision),
+        };
+        const std::array<pg::PgPipelineItem, 1> pre = {{
+            {
+                "SELECT title, body FROM public.article WHERE id = $1 AND owner_id = $2 AND revision = $3 AND deleted FOR UPDATE",
+                lock_p,
+                [&](const pg::PgRowView& rv) {
+                    if (rv.size() >= 2) {
+                        found = true;
+                        cur_title = rv.as_str(0);
+                        cur_body = rv.as_str(1);
+                    }
+                },
+                false,
+            },
+        }};
+        runtime.lease.run_protected_tx_with_prelude_on(conn.get(), pre, [&](pg::PgConnection&, pg::PgTransaction& tx) {
+            if (!found) throw BusinessError(Rejection::Conflict, "Deleted article not found or revision changed.");
+            const std::int64_t next_rev = cmd.expected_revision + 1;
+            const std::array<pg::PgParam, 4> ins_p = {
+                pg::PgParam::i32(cmd.id), pg::PgParam::i64(next_rev),
+                pg::PgParam::text_view(cur_title), pg::PgParam::text_view(cur_body),
+            };
+            const std::array<pg::PgParam, 2> upd_p = {pg::PgParam::i64(next_rev), pg::PgParam::i32(cmd.id)};
+            const std::array<pg::PgPipelineItem, 2> pipe = {{
+                {"INSERT INTO public.article_revision (article_id, revision, title, body, happened_at) "
+                 "VALUES ($1, $2, $3, $4, pg_catalog.clock_timestamp())",
+                 ins_p, {}, true},
+                {"UPDATE public.article SET revision = $1, deleted = false, updated_at = pg_catalog.clock_timestamp() WHERE id = $2",
+                 upd_p, {}, true},
+            }};
+            runtime.lease.require_current();
+            tx.commit_fused_discard(pipe);
+            result = wire::Draft{cmd.id, next_rev, std::move(cur_title), std::move(cur_body), false};
         });
 
         return aeds_no_store(result);
@@ -1951,27 +2071,54 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
             throw BusinessError(Rejection::Conflict, "Authoring workspace changed concurrently.");
         }
         snap.revision = cmd.expected_revision + 1;
-        runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            // Single-statement optimistic CAS (zero explicit FOR UPDATE; 2 RTTs -> 1 RTT)
-            std::optional<pg::PgCell> ts;
-            if (cmd.expected_revision == 0) {
-                ts = db.scalar_args(
+        // Single-RTT fused BEGIN + handoff_lock + lease_guard + optimistic CAS + COMMIT (3 RTTs -> 1 RTT!)
+        bool got_ts = false;
+        if (cmd.expected_revision == 0) {
+            const std::array<pg::PgParam, 3> params = {
+                pg::PgParam::uuid(admin.uuid), pg::PgParam::i32(cmd.active_article_id), pg::PgParam::i32_array(cmd.tabs),
+            };
+            const std::array<pg::PgPipelineItem, 1> pipe = {{
+                {
                     "INSERT INTO public.authoring_workspace (user_id, schema_version, revision, updated_at, active_article_id, tabs) "
                     "VALUES ($1, 1, 1, pg_catalog.clock_timestamp(), $2, $3) "
                     "ON CONFLICT (user_id) DO NOTHING RETURNING updated_at",
-                    admin.uuid, cmd.active_article_id, cmd.tabs);
-            } else {
-                ts = db.scalar_args(
+                    params,
+                    [&](const pg::PgRowView& rv) {
+                        if (rv.size() > 0 && !rv.is_null(0)) {
+                            got_ts = true;
+                            snap.updated_at_unix_ms = rv.as_unix_ms(0);
+                        }
+                    },
+                    false,
+                },
+            }};
+            runtime.lease.run_protected_pipeline_discard_on(conn.get(), pipe);
+        } else {
+            const std::array<pg::PgParam, 5> params = {
+                pg::PgParam::uuid(admin.uuid), pg::PgParam::i64(snap.revision),
+                pg::PgParam::i32(cmd.active_article_id), pg::PgParam::i32_array(cmd.tabs),
+                pg::PgParam::i64(cmd.expected_revision),
+            };
+            const std::array<pg::PgPipelineItem, 1> pipe = {{
+                {
                     "UPDATE public.authoring_workspace "
                     "SET revision = $2, updated_at = pg_catalog.clock_timestamp(), active_article_id = $3, tabs = $4 "
                     "WHERE user_id = $1 AND revision = $5 RETURNING updated_at",
-                    admin.uuid, snap.revision, cmd.active_article_id, cmd.tabs, cmd.expected_revision);
-            }
-            if (!ts) {
-                throw BusinessError(Rejection::Conflict, "Authoring workspace changed concurrently.");
-            }
-            snap.updated_at_unix_ms = ts->as_unix_ms();
-        });
+                    params,
+                    [&](const pg::PgRowView& rv) {
+                        if (rv.size() > 0 && !rv.is_null(0)) {
+                            got_ts = true;
+                            snap.updated_at_unix_ms = rv.as_unix_ms(0);
+                        }
+                    },
+                    false,
+                },
+            }};
+            runtime.lease.run_protected_pipeline_discard_on(conn.get(), pipe);
+        }
+        if (!got_ts) {
+            throw BusinessError(Rejection::Conflict, "Authoring workspace changed concurrently.");
+        }
 
         return aeds_no_store(snap);
     }, {RatePolicy::Command});
@@ -2300,51 +2447,98 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         auto actor = runtime.require_reader(conn.get(), req);
         wire::PublicCommentSubmissionResult res{};
 
-        runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            const bool is_admin_direct = actor.is_admin && runtime.capabilities.admin_enabled;
-            // Pipeline prelude checks (idempotency + article/write check + PoW TTL) in ONE PG v3 RTT!
-            bool found_existing = false;
-            std::vector<std::uint8_t> existing_fp;
-            std::int32_t existing_aid = 0;
-            std::int64_t existing_cid = 0;
-            std::int32_t existing_status = 0;
-            std::int32_t pow_ttl = 120;
-            std::optional<Uuid> art_owner;
-            {
-                const std::array<pg::PgParam, 2> idemp_p = {
-                    pg::PgParam::uuid(actor.uuid), pg::PgParam::uuid(sub.idempotency_key)
+        const bool is_admin_direct = actor.is_admin && runtime.capabilities.admin_enabled;
+        const std::string_view region_sv = req.header("X-Fsus-Region").value_or("");
+        bool found_existing = false;
+        std::vector<std::uint8_t> existing_fp;
+        std::int32_t existing_aid = 0;
+        std::int64_t existing_cid = 0;
+        std::int32_t existing_status = 0;
+        std::int32_t pow_ttl = 120;
+        std::optional<Uuid> art_owner;
+        CommentScreeningPolicy screen_pol{};
+
+        const std::array<pg::PgParam, 2> idemp_p = {
+            pg::PgParam::uuid(actor.uuid), pg::PgParam::uuid(sub.idempotency_key)
+        };
+        const std::array<pg::PgParam, 1> aid_p = {pg::PgParam::i32(sub.article_id)};
+        const std::array<pg::PgParam, 1> reg_p = {pg::PgParam::text_view(region_sv)};
+        std::array<pg::PgPipelineItem, 5> pre_pipe{};
+        std::size_t pre_n = 0;
+        pre_pipe[pre_n++] = {
+            "SELECT csc.fingerprint, csc.article_id, csc.comment_id, c.moderation_status "
+            "FROM public.comment_submit_command csc "
+            "JOIN public.comment c ON c.article_id = csc.article_id AND c.id = csc.comment_id "
+            "WHERE csc.user_id = $1 AND csc.command_id = $2",
+            idemp_p,
+            [&](const pg::PgRowView& rv) {
+                if (rv.size() >= 4) {
+                    found_existing = true;
+                    existing_fp = rv.as_bytes(0);
+                    existing_aid = rv.as_i32(1);
+                    existing_cid = rv.as_i64(2);
+                    existing_status = rv.as_i32(3);
+                }
+            },
+            false,
+        };
+        pre_pipe[pre_n++] = {
+            "SELECT a.owner_id FROM public.article a "
+            "JOIN public.comment_public_write w ON w.article_id = a.id "
+            "WHERE a.id = $1 AND NOT a.deleted",
+            aid_p,
+            [&](const pg::PgRowView& rv) {
+                if (rv.size() > 0 && !rv.is_null(0)) art_owner = rv.as_uuid(0);
+            },
+            false,
+        };
+        if (!is_admin_direct) {
+            pre_pipe[pre_n++] = {
+                "SELECT proof_seconds FROM public.root_comment_pow_policy WHERE singleton",
+                {},
+                [&](const pg::PgRowView& rv) {
+                    if (rv.size() > 0 && !rv.is_null(0)) pow_ttl = rv.as_i32(0);
+                },
+                false,
+            };
+            if (sub.article_id > 0) {
+                pre_pipe[pre_n++] = {
+                    "SELECT comment_mode, allow_anonymous, require_pre_moderation FROM public.v1_article_comment_policy WHERE article_id = $1",
+                    aid_p,
+                    [&](const pg::PgRowView& rv) {
+                        if (rv.size() >= 3) {
+                            screen_pol.has_art_pol = true;
+                            screen_pol.art_mode = rv.as_str(0);
+                            screen_pol.art_allow_anon = rv.as_bool(1);
+                            screen_pol.art_pre_mod = rv.as_bool(2);
+                        }
+                    },
+                    false,
                 };
-                const std::array<pg::PgParam, 1> aid_p = {pg::PgParam::i32(sub.article_id)};
-                const std::array<pg::PgPipelineItem, 3> pre_pipe = {{
-                    {"SELECT csc.fingerprint, csc.article_id, csc.comment_id, c.moderation_status "
-                     "FROM public.comment_submit_command csc "
-                     "JOIN public.comment c ON c.article_id = csc.article_id AND c.id = csc.comment_id "
-                     "WHERE csc.user_id = $1 AND csc.command_id = $2",
-                     idemp_p,
-                     [&](const pg::PgRowView& rv) {
-                         if (rv.size() >= 4) {
-                             found_existing = true;
-                             existing_fp = rv.as_bytes(0);
-                             existing_aid = rv.as_i32(1);
-                             existing_cid = rv.as_i64(2);
-                             existing_status = rv.as_i32(3);
-                         }
-                     }, false},
-                    {"SELECT a.owner_id FROM public.article a "
-                     "JOIN public.comment_public_write w ON w.article_id = a.id "
-                     "WHERE a.id = $1 AND NOT a.deleted",
-                     aid_p,
-                     [&](const pg::PgRowView& rv) {
-                         if (rv.size() > 0 && !rv.is_null(0)) art_owner = rv.as_uuid(0);
-                     }, false},
-                    {"SELECT proof_seconds FROM public.root_comment_pow_policy WHERE singleton",
-                     {},
-                     [&](const pg::PgRowView& rv) {
-                         if (rv.size() > 0 && !rv.is_null(0)) pow_ttl = rv.as_i32(0);
-                     }, false},
-                }};
-                db.execute_pipeline_discard(is_admin_direct ? std::span(pre_pipe).first(2) : std::span(pre_pipe));
             }
+            if (!region_sv.empty()) {
+                pre_pipe[pre_n++] = {
+                    "SELECT comment_mode, require_pre_moderation, allow_anonymous, auto_block_keywords FROM public.v1_region_legal_policy WHERE region_code = $1",
+                    reg_p,
+                    [&](const pg::PgRowView& rv) {
+                        if (rv.size() >= 4) {
+                            screen_pol.has_reg_pol = true;
+                            screen_pol.reg_mode = rv.as_str(0);
+                            screen_pol.reg_pre_mod = rv.as_bool(1);
+                            screen_pol.reg_allow_anon = rv.as_bool(2);
+                            screen_pol.auto_block_kw = rv.as_bool(3);
+                        }
+                    },
+                    false,
+                };
+            }
+        }
+
+        // Collapse 7 PG RTTs (non-admin) / 5 RTTs (admin) into 2 PG RTTs:
+        // RTT 1: BEGIN + handoff_lock + lease_guard + idempotency + owner + PoW TTL + screening policies
+        // RTT 2: atomic CTE (PoW consume + nextval + 4 inserts) + fused COMMIT!
+        runtime.lease.run_protected_tx_with_prelude_on(conn.get(), std::span{pre_pipe}.first(pre_n),
+            [&](pg::PgConnection&, pg::PgTransaction& tx) {
             if (found_existing) {
                 if (!crypto::fixed_time_equals(existing_fp, fp)) {
                     throw BusinessError(Rejection::Conflict, "Idempotency key reused with different comment.");
@@ -2353,14 +2547,14 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
                 return;
             }
 
+            std::array<std::uint8_t, 48> pow_digest{};
             if (!is_admin_direct) {
-                runtime.verify_and_consume_scoped_pow(db, req, std::format("root-comment:{}", actor.uuid.to_string()), pow_ttl);
+                pow_digest = runtime.verify_scoped_pow_digest(req, std::format("root-comment:{}", actor.uuid.to_string()), pow_ttl);
             }
             if (!art_owner) throw BusinessError(Rejection::Forbidden, "Comments are closed for this article.");
 
             if (!is_admin_direct) {
-                auto screen = screen_comment_content(
-                    runtime, db, sub.article_id, req.header("X-Fsus-Region").value_or(""), sub.body, false);
+                auto screen = screen_comment_content_with_policy(screen_pol, sub.body, false);
                 if (screen.blocked) throw BusinessError(Rejection::Forbidden, screen.reason);
             }
 
@@ -2369,40 +2563,94 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
                 ? pg::PgParam::text(*art_owner == actor.uuid ? "author" : "admin")
                 : pg::PgParam::null(pg::oid::Text);
 
-            auto next_id_cell = db.scalar("SELECT nextval(pg_get_serial_sequence('public.comment', 'id'))");
-            std::int64_t cid = next_id_cell ? next_id_cell->as_i64() : 1;
-
-            // Pipeline all 4 dependent inserts in ONE strict-FIFO PG v3 RTT (saves 3 full RTTs!).
-            const std::array<pg::PgParam, 6> p_comment = {
-                pg::PgParam::i32(sub.article_id), pg::PgParam::i64(cid), pg::PgParam::i16(mod_status),
-                pg::PgParam::text_view(sub.body), pg::PgParam::text_view(sub.display_name), badge_param,
-            };
-            const std::array<pg::PgParam, 2> p_handle = {
-                pg::PgParam::uuid(actor.uuid), pg::PgParam::text_view(sub.display_name),
-            };
-            const std::array<pg::PgParam, 3> p_owner = {
-                pg::PgParam::i32(sub.article_id), pg::PgParam::i64(cid), pg::PgParam::uuid(actor.uuid),
-            };
-            const std::array<pg::PgParam, 5> p_cmd = {
-                pg::PgParam::uuid(actor.uuid), pg::PgParam::uuid(sub.idempotency_key),
-                pg::PgParam::bytea_view(fp), pg::PgParam::i32(sub.article_id), pg::PgParam::i64(cid),
-            };
-            const std::array<pg::PgPipelineItem, 4> ins_pipe = {{
-                {"INSERT INTO public.comment "
-                 "(article_id, id, parent_id, root_id, parent_depth, reply_to_id, depth, moderation_status, deleted, "
-                 " body, author_mode, display_name, display_language, author_badge, created_at) "
-                 "VALUES ($1, $2, NULL, $2, NULL, NULL, 0, $3, false, $4, 3, $5, 'zh-CN', $6, pg_catalog.clock_timestamp())",
-                 p_comment, {}, true},
-                {"INSERT INTO public.comment_public_handle (user_id, display_name) VALUES ($1, $2) "
-                 "ON CONFLICT (user_id) DO UPDATE SET display_name = EXCLUDED.display_name",
-                 p_handle, {}, true},
-                {"INSERT INTO public.comment_account_owner (article_id, comment_id, user_id) VALUES ($1, $2, $3)",
-                 p_owner, {}, true},
-                {"INSERT INTO public.comment_submit_command (user_id, command_id, fingerprint, article_id, comment_id) "
-                 "VALUES ($1, $2, $3, $4, $5)",
-                 p_cmd, {}, true},
-            }};
-            db.execute_pipeline_discard(ins_pipe);
+            std::int64_t cid = 0;
+            if (!is_admin_direct) {
+                const std::array<pg::PgParam, 9> p_all = {
+                    pg::PgParam::bytea_view(pow_digest),
+                    pg::PgParam::i32(sub.article_id),
+                    pg::PgParam::i16(mod_status),
+                    pg::PgParam::text_view(sub.body),
+                    pg::PgParam::text_view(sub.display_name),
+                    badge_param,
+                    pg::PgParam::uuid(actor.uuid),
+                    pg::PgParam::uuid(sub.idempotency_key),
+                    pg::PgParam::bytea_view(fp),
+                };
+                const std::array<pg::PgPipelineItem, 1> ins_pipe = {{
+                    {
+                        "WITH pow_ok AS ("
+                        "  INSERT INTO public.scoped_pow_consumed (digest, expires_at) "
+                        "  VALUES ($1, pg_catalog.clock_timestamp() + interval '10 minutes') "
+                        "  ON CONFLICT DO NOTHING RETURNING 1 AS ok"
+                        "), cid AS ("
+                        "  SELECT nextval(pg_get_serial_sequence('public.comment', 'id')) AS id FROM pow_ok"
+                        "), c AS ("
+                        "  INSERT INTO public.comment "
+                        "  (article_id, id, parent_id, root_id, parent_depth, reply_to_id, depth, moderation_status, deleted, "
+                        "   body, author_mode, display_name, display_language, author_badge, created_at) "
+                        "  SELECT $2, cid.id, NULL, cid.id, NULL, NULL, 0, $3, false, $4, 3, $5, 'zh-CN', $6, pg_catalog.clock_timestamp() "
+                        "  FROM cid RETURNING id"
+                        "), h AS ("
+                        "  INSERT INTO public.comment_public_handle (user_id, display_name) "
+                        "  SELECT $7, $5 FROM c "
+                        "  ON CONFLICT (user_id) DO UPDATE SET display_name = EXCLUDED.display_name"
+                        "), o AS ("
+                        "  INSERT INTO public.comment_account_owner (article_id, comment_id, user_id) "
+                        "  SELECT $2, c.id, $7 FROM c"
+                        "), cmd AS ("
+                        "  INSERT INTO public.comment_submit_command (user_id, command_id, fingerprint, article_id, comment_id) "
+                        "  SELECT $7, $8, $9, $2, c.id FROM c"
+                        ") SELECT id FROM c",
+                        p_all,
+                        [&cid](const pg::PgRowView& rv) { if (rv.size() > 0 && !rv.is_null(0)) cid = rv.as_i64(0); },
+                        false,
+                    },
+                }};
+                runtime.lease.require_current();
+                tx.commit_fused_discard(ins_pipe);
+                if (cid == 0) {
+                    throw BusinessError(Rejection::Conflict, "Proof-of-work challenge was already consumed.");
+                }
+            } else {
+                const std::array<pg::PgParam, 8> p_all = {
+                    pg::PgParam::i32(sub.article_id),
+                    pg::PgParam::i16(mod_status),
+                    pg::PgParam::text_view(sub.body),
+                    pg::PgParam::text_view(sub.display_name),
+                    badge_param,
+                    pg::PgParam::uuid(actor.uuid),
+                    pg::PgParam::uuid(sub.idempotency_key),
+                    pg::PgParam::bytea_view(fp),
+                };
+                const std::array<pg::PgPipelineItem, 1> ins_pipe = {{
+                    {
+                        "WITH cid AS ("
+                        "  SELECT nextval(pg_get_serial_sequence('public.comment', 'id')) AS id"
+                        "), c AS ("
+                        "  INSERT INTO public.comment "
+                        "  (article_id, id, parent_id, root_id, parent_depth, reply_to_id, depth, moderation_status, deleted, "
+                        "   body, author_mode, display_name, display_language, author_badge, created_at) "
+                        "  SELECT $1, cid.id, NULL, cid.id, NULL, NULL, 0, $2, false, $3, 3, $4, 'zh-CN', $5, pg_catalog.clock_timestamp() "
+                        "  FROM cid RETURNING id"
+                        "), h AS ("
+                        "  INSERT INTO public.comment_public_handle (user_id, display_name) "
+                        "  SELECT $6, $4 FROM c "
+                        "  ON CONFLICT (user_id) DO UPDATE SET display_name = EXCLUDED.display_name"
+                        "), o AS ("
+                        "  INSERT INTO public.comment_account_owner (article_id, comment_id, user_id) "
+                        "  SELECT $1, c.id, $6 FROM c"
+                        "), cmd AS ("
+                        "  INSERT INTO public.comment_submit_command (user_id, command_id, fingerprint, article_id, comment_id) "
+                        "  SELECT $6, $7, $8, $1, c.id FROM c"
+                        ") SELECT id FROM c",
+                        p_all,
+                        [&cid](const pg::PgRowView& rv) { if (rv.size() > 0 && !rv.is_null(0)) cid = rv.as_i64(0); },
+                        false,
+                    },
+                }};
+                runtime.lease.require_current();
+                tx.commit_fused_discard(ins_pipe);
+            }
 
             res = wire::PublicCommentSubmissionResult{sub.article_id, cid, static_cast<std::int32_t>(mod_status), false};
         });
@@ -2428,65 +2676,112 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
         auto actor = runtime.require_reader(conn.get(), req);
         wire::PublicCommentSubmissionResult res{};
 
-        runtime.lease.run_protected_on(conn.get(), [&](pg::PgConnection& db) {
-            const bool is_admin_direct = actor.is_admin && runtime.capabilities.admin_enabled;
-            // Pipeline idempotency + article/write owner + parent lookup + child count in ONE PG v3 RTT!
-            bool found_existing = false;
-            std::vector<std::uint8_t> existing_fp;
-            std::int32_t existing_aid = 0;
-            std::int64_t existing_cid = 0;
-            std::int32_t existing_status = 0;
-            std::optional<Uuid> art_owner;
-            bool parent_found = false;
-            std::int64_t root_id = 0;
-            std::int32_t p_depth = 0;
-            std::int64_t child_cnt = 0;
-            {
-                const std::array<pg::PgParam, 2> idemp_p = {
-                    pg::PgParam::uuid(actor.uuid), pg::PgParam::uuid(sub.idempotency_key)
+        const bool is_admin_direct = actor.is_admin && runtime.capabilities.admin_enabled;
+        const std::string_view region_sv = req.header("X-Fsus-Region").value_or("");
+        bool found_existing = false;
+        std::vector<std::uint8_t> existing_fp;
+        std::int32_t existing_aid = 0;
+        std::int64_t existing_cid = 0;
+        std::int32_t existing_status = 0;
+        std::optional<Uuid> art_owner;
+        bool parent_found = false;
+        std::int64_t root_id = 0;
+        std::int32_t p_depth = 0;
+        std::int64_t child_cnt = 0;
+        CommentScreeningPolicy screen_pol{};
+
+        const std::array<pg::PgParam, 2> idemp_p = {
+            pg::PgParam::uuid(actor.uuid), pg::PgParam::uuid(sub.idempotency_key)
+        };
+        const std::array<pg::PgParam, 1> aid_p = {pg::PgParam::i32(sub.article_id)};
+        const std::array<pg::PgParam, 2> pp = {pg::PgParam::i32(sub.article_id), pg::PgParam::i64(sub.parent_id)};
+        const std::array<pg::PgParam, 1> reg_p = {pg::PgParam::text_view(region_sv)};
+        std::array<pg::PgPipelineItem, 6> pre_pipe{};
+        std::size_t pre_n = 0;
+        pre_pipe[pre_n++] = {
+            "SELECT csc.fingerprint, csc.article_id, csc.comment_id, c.moderation_status "
+            "FROM public.comment_submit_command csc "
+            "JOIN public.comment c ON c.article_id = csc.article_id AND c.id = csc.comment_id "
+            "WHERE csc.user_id = $1 AND csc.command_id = $2",
+            idemp_p,
+            [&](const pg::PgRowView& rv) {
+                if (rv.size() >= 4) {
+                    found_existing = true;
+                    existing_fp = rv.as_bytes(0);
+                    existing_aid = rv.as_i32(1);
+                    existing_cid = rv.as_i64(2);
+                    existing_status = rv.as_i32(3);
+                }
+            },
+            false,
+        };
+        pre_pipe[pre_n++] = {
+            "SELECT a.owner_id FROM public.article a "
+            "JOIN public.comment_public_write w ON w.article_id = a.id "
+            "WHERE a.id = $1 AND NOT a.deleted",
+            aid_p,
+            [&](const pg::PgRowView& rv) {
+                if (rv.size() > 0 && !rv.is_null(0)) art_owner = rv.as_uuid(0);
+            },
+            false,
+        };
+        pre_pipe[pre_n++] = {
+            "SELECT root_id, depth FROM public.comment "
+            "WHERE article_id = $1 AND id = $2 AND moderation_status = 1 AND NOT deleted",
+            pp,
+            [&](const pg::PgRowView& rv) {
+                if (rv.size() >= 2) {
+                    parent_found = true;
+                    root_id = rv.as_i64(0);
+                    p_depth = rv.as_i32(1);
+                }
+            },
+            false,
+        };
+        pre_pipe[pre_n++] = {
+            "SELECT COUNT(*) FROM public.comment WHERE article_id = $1 AND parent_id = $2",
+            pp,
+            [&](const pg::PgRowView& rv) {
+                if (rv.size() > 0 && !rv.is_null(0)) child_cnt = rv.as_i64(0);
+            },
+            false,
+        };
+        if (!is_admin_direct) {
+            if (sub.article_id > 0) {
+                pre_pipe[pre_n++] = {
+                    "SELECT comment_mode, allow_anonymous, require_pre_moderation FROM public.v1_article_comment_policy WHERE article_id = $1",
+                    aid_p,
+                    [&](const pg::PgRowView& rv) {
+                        if (rv.size() >= 3) {
+                            screen_pol.has_art_pol = true;
+                            screen_pol.art_mode = rv.as_str(0);
+                            screen_pol.art_allow_anon = rv.as_bool(1);
+                            screen_pol.art_pre_mod = rv.as_bool(2);
+                        }
+                    },
+                    false,
                 };
-                const std::array<pg::PgParam, 1> aid_p = {pg::PgParam::i32(sub.article_id)};
-                const std::array<pg::PgParam, 2> pp = {pg::PgParam::i32(sub.article_id), pg::PgParam::i64(sub.parent_id)};
-                const std::array<pg::PgPipelineItem, 4> pre_pipe = {{
-                    {"SELECT csc.fingerprint, csc.article_id, csc.comment_id, c.moderation_status "
-                     "FROM public.comment_submit_command csc "
-                     "JOIN public.comment c ON c.article_id = csc.article_id AND c.id = csc.comment_id "
-                     "WHERE csc.user_id = $1 AND csc.command_id = $2",
-                     idemp_p,
-                     [&](const pg::PgRowView& rv) {
-                         if (rv.size() >= 4) {
-                             found_existing = true;
-                             existing_fp = rv.as_bytes(0);
-                             existing_aid = rv.as_i32(1);
-                             existing_cid = rv.as_i64(2);
-                             existing_status = rv.as_i32(3);
-                         }
-                     }, false},
-                    {"SELECT a.owner_id FROM public.article a "
-                     "JOIN public.comment_public_write w ON w.article_id = a.id "
-                     "WHERE a.id = $1 AND NOT a.deleted",
-                     aid_p,
-                     [&](const pg::PgRowView& rv) {
-                         if (rv.size() > 0 && !rv.is_null(0)) art_owner = rv.as_uuid(0);
-                     }, false},
-                    {"SELECT root_id, depth FROM public.comment "
-                     "WHERE article_id = $1 AND id = $2 AND moderation_status = 1 AND NOT deleted",
-                     pp,
-                     [&](const pg::PgRowView& rv) {
-                         if (rv.size() >= 2) {
-                             parent_found = true;
-                             root_id = rv.as_i64(0);
-                             p_depth = rv.as_i32(1);
-                         }
-                     }, false},
-                    {"SELECT COUNT(*) FROM public.comment WHERE article_id = $1 AND parent_id = $2",
-                     pp,
-                     [&](const pg::PgRowView& rv) {
-                         if (rv.size() > 0 && !rv.is_null(0)) child_cnt = rv.as_i64(0);
-                     }, false},
-                }};
-                db.execute_pipeline_discard(pre_pipe);
             }
+            if (!region_sv.empty()) {
+                pre_pipe[pre_n++] = {
+                    "SELECT comment_mode, require_pre_moderation, allow_anonymous, auto_block_keywords FROM public.v1_region_legal_policy WHERE region_code = $1",
+                    reg_p,
+                    [&](const pg::PgRowView& rv) {
+                        if (rv.size() >= 4) {
+                            screen_pol.has_reg_pol = true;
+                            screen_pol.reg_mode = rv.as_str(0);
+                            screen_pol.reg_pre_mod = rv.as_bool(1);
+                            screen_pol.reg_allow_anon = rv.as_bool(2);
+                            screen_pol.auto_block_kw = rv.as_bool(3);
+                        }
+                    },
+                    false,
+                };
+            }
+        }
+
+        runtime.lease.run_protected_tx_with_prelude_on(conn.get(), std::span{pre_pipe}.first(pre_n),
+            [&](pg::PgConnection& db, pg::PgTransaction& tx) {
             if (found_existing) {
                 if (!crypto::fixed_time_equals(existing_fp, fp)) {
                     throw BusinessError(Rejection::Conflict, "Idempotency key reused with different reply.");
@@ -2495,14 +2790,14 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
                 return;
             }
 
+            std::array<std::uint8_t, 48> pow_digest{};
             if (!is_admin_direct) {
-                runtime.verify_and_consume_scoped_pow(db, req, std::format("reply-comment:{}", actor.uuid.to_string()));
+                pow_digest = runtime.verify_scoped_pow_digest(req, std::format("reply-comment:{}", actor.uuid.to_string()));
             }
             if (!art_owner) throw BusinessError(Rejection::Forbidden, "Comments are closed for this article.");
 
             if (!is_admin_direct) {
-                auto screen = screen_comment_content(
-                    runtime, db, sub.article_id, req.header("X-Fsus-Region").value_or(""), sub.body, false);
+                auto screen = screen_comment_content_with_policy(screen_pol, sub.body, false);
                 if (screen.blocked) throw BusinessError(Rejection::Forbidden, screen.reason);
             }
 
@@ -2517,38 +2812,92 @@ void map_identity_authoring_community_admin_endpoints(http::Router& router, Serv
                 throw BusinessError(Rejection::Conflict, "Maximum direct replies (500) reached for this comment.");
             }
 
-            auto next_id_cell = db.scalar("SELECT nextval(pg_get_serial_sequence('public.comment', 'id'))");
-            std::int64_t cid = next_id_cell ? next_id_cell->as_i64() : 1;
-
-            // Pipeline all 3 dependent inserts in ONE strict-FIFO PG v3 RTT!
-            const std::array<pg::PgParam, 10> p_comment = {
-                pg::PgParam::i32(sub.article_id), pg::PgParam::i64(cid), pg::PgParam::i64(sub.parent_id),
-                pg::PgParam::i64(root_id), pg::PgParam::i32(p_depth), pg::PgParam::i32(p_depth + 1),
-                pg::PgParam::i16(mod_status), pg::PgParam::text_view(sub.body),
-                pg::PgParam::text_view(sub.display_name), badge_param,
-            };
-            const std::array<pg::PgParam, 3> p_owner = {
-                pg::PgParam::i32(sub.article_id), pg::PgParam::i64(cid), pg::PgParam::uuid(actor.uuid),
-            };
-            const std::array<pg::PgParam, 5> p_cmd = {
-                pg::PgParam::uuid(actor.uuid), pg::PgParam::uuid(sub.idempotency_key),
-                pg::PgParam::bytea_view(fp), pg::PgParam::i32(sub.article_id), pg::PgParam::i64(cid),
-            };
-            const std::array<pg::PgPipelineItem, 3> ins_pipe = {{
-                {"INSERT INTO public.comment "
-                 "(article_id, id, parent_id, root_id, parent_depth, reply_to_id, depth, moderation_status, deleted, "
-                 " body, author_mode, display_name, display_language, author_badge, created_at) "
-                 "VALUES ($1, $2, $3, $4, $5, $3, $6, $7, false, $8, 3, $9, 'zh-CN', $10, pg_catalog.clock_timestamp())",
-                 p_comment, {}, true},
-                {"INSERT INTO public.comment_account_owner (article_id, comment_id, user_id) VALUES ($1, $2, $3)",
-                 p_owner, {}, true},
-                {"INSERT INTO public.comment_submit_command (user_id, command_id, fingerprint, article_id, comment_id) "
-                 "VALUES ($1, $2, $3, $4, $5)",
-                 p_cmd, {}, true},
-            }};
-            db.execute_pipeline_discard(ins_pipe);
-
-            if (mod_status == 1) {
+            std::int64_t cid = 0;
+            if (!is_admin_direct) {
+                const std::array<pg::PgParam, 13> p_all = {
+                    pg::PgParam::bytea_view(pow_digest),
+                    pg::PgParam::i32(sub.article_id),
+                    pg::PgParam::i64(sub.parent_id),
+                    pg::PgParam::i64(root_id),
+                    pg::PgParam::i32(p_depth),
+                    pg::PgParam::i32(p_depth + 1),
+                    pg::PgParam::i16(mod_status),
+                    pg::PgParam::text_view(sub.body),
+                    pg::PgParam::text_view(sub.display_name),
+                    badge_param,
+                    pg::PgParam::uuid(actor.uuid),
+                    pg::PgParam::uuid(sub.idempotency_key),
+                    pg::PgParam::bytea_view(fp),
+                };
+                const std::array<pg::PgPipelineItem, 1> ins_pipe = {{
+                    {
+                        "WITH pow_ok AS ("
+                        "  INSERT INTO public.scoped_pow_consumed (digest, expires_at) "
+                        "  VALUES ($1, pg_catalog.clock_timestamp() + interval '10 minutes') "
+                        "  ON CONFLICT DO NOTHING RETURNING 1 AS ok"
+                        "), cid AS ("
+                        "  SELECT nextval(pg_get_serial_sequence('public.comment', 'id')) AS id FROM pow_ok"
+                        "), c AS ("
+                        "  INSERT INTO public.comment "
+                        "  (article_id, id, parent_id, root_id, parent_depth, reply_to_id, depth, moderation_status, deleted, "
+                        "   body, author_mode, display_name, display_language, author_badge, created_at) "
+                        "  SELECT $2, cid.id, $3, $4, $5, $3, $6, $7, false, $8, 3, $9, 'zh-CN', $10, pg_catalog.clock_timestamp() "
+                        "  FROM cid RETURNING id"
+                        "), o AS ("
+                        "  INSERT INTO public.comment_account_owner (article_id, comment_id, user_id) "
+                        "  SELECT $2, c.id, $11 FROM c"
+                        "), cmd AS ("
+                        "  INSERT INTO public.comment_submit_command (user_id, command_id, fingerprint, article_id, comment_id) "
+                        "  SELECT $11, $12, $13, $2, c.id FROM c"
+                        ") SELECT id FROM c",
+                        p_all,
+                        [&cid](const pg::PgRowView& rv) { if (rv.size() > 0 && !rv.is_null(0)) cid = rv.as_i64(0); },
+                        false,
+                    },
+                }};
+                runtime.lease.require_current();
+                tx.commit_fused_discard(ins_pipe);
+                if (cid == 0) {
+                    throw BusinessError(Rejection::Conflict, "Proof-of-work challenge was already consumed.");
+                }
+            } else {
+                const std::array<pg::PgParam, 12> p_all = {
+                    pg::PgParam::i32(sub.article_id),
+                    pg::PgParam::i64(sub.parent_id),
+                    pg::PgParam::i64(root_id),
+                    pg::PgParam::i32(p_depth),
+                    pg::PgParam::i32(p_depth + 1),
+                    pg::PgParam::i16(mod_status),
+                    pg::PgParam::text_view(sub.body),
+                    pg::PgParam::text_view(sub.display_name),
+                    badge_param,
+                    pg::PgParam::uuid(actor.uuid),
+                    pg::PgParam::uuid(sub.idempotency_key),
+                    pg::PgParam::bytea_view(fp),
+                };
+                const std::array<pg::PgPipelineItem, 1> ins_pipe = {{
+                    {
+                        "WITH cid AS ("
+                        "  SELECT nextval(pg_get_serial_sequence('public.comment', 'id')) AS id"
+                        "), c AS ("
+                        "  INSERT INTO public.comment "
+                        "  (article_id, id, parent_id, root_id, parent_depth, reply_to_id, depth, moderation_status, deleted, "
+                        "   body, author_mode, display_name, display_language, author_badge, created_at) "
+                        "  SELECT $1, cid.id, $2, $3, $4, $2, $5, $6, false, $7, 3, $8, 'zh-CN', $9, pg_catalog.clock_timestamp() "
+                        "  FROM cid RETURNING id"
+                        "), o AS ("
+                        "  INSERT INTO public.comment_account_owner (article_id, comment_id, user_id) "
+                        "  SELECT $1, c.id, $10 FROM c"
+                        "), cmd AS ("
+                        "  INSERT INTO public.comment_submit_command (user_id, command_id, fingerprint, article_id, comment_id) "
+                        "  SELECT $10, $11, $12, $1, c.id FROM c"
+                        ") SELECT id FROM c",
+                        p_all,
+                        [&cid](const pg::PgRowView& rv) { if (rv.size() > 0 && !rv.is_null(0)) cid = rv.as_i64(0); },
+                        false,
+                    },
+                }};
+                db.execute_pipeline_discard(ins_pipe);
                 deliver_approved_reply_notice(runtime, db, sub.article_id, cid, 1);
             }
 
