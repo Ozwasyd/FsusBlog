@@ -971,11 +971,62 @@ function parseCorpusPage(
   return { documents, matches };
 }
 
+function readU32Direct(data: Uint8Array, at: number): number {
+  return (data[at] | (data[at + 1] << 8) | (data[at + 2] << 16) | (data[at + 3] << 24)) >>> 0;
+}
+
+function binarySearchTermIndex(data: Uint8Array, termAt: number, termCount: number, target: number, low: number): number {
+  let high = termCount - 1;
+  while (low <= high) {
+    const mid = (low + high) >>> 1;
+    const value = readU32Direct(data, termAt + mid * L.SearchTermRecordSize);
+    if (value === target) return mid;
+    if (value < target) low = mid + 1;
+    else high = mid - 1;
+  }
+  return ~low;
+}
+
+function findDocumentRowDirect(data: Uint8Array, docAt: number, docCount: number, target: number, low: number): number {
+  let high = docCount - 1;
+  if (low > high) return -1;
+  if (low > 0) {
+    const first = readU32Direct(data, docAt + low * L.SearchDocumentRecordSize);
+    if (first === target) return low;
+    if (first > target) return -1;
+    let step = 1;
+    let probe = low + step;
+    while (probe <= high) {
+      const value = readU32Direct(data, docAt + probe * L.SearchDocumentRecordSize);
+      if (value === target) return probe;
+      if (value > target) {
+        high = probe - 1;
+        break;
+      }
+      low = probe + 1;
+      step <<= 1;
+      probe = low + step;
+    }
+  }
+  while (low <= high) {
+    const mid = (low + high) >>> 1;
+    const value = readU32Direct(data, docAt + mid * L.SearchDocumentRecordSize);
+    if (value === target) return mid;
+    if (value < target) low = mid + 1;
+    else high = mid - 1;
+  }
+  return -1;
+}
+
 function exactDocumentFrequency(b: ByteView, termAt: number, termCount: number, postingAt: number, hash: number): number {
   const at = findTermRecord(b, termAt, termCount, hash);
   if (at < 0) return 0;
   const offset = postingAt + b.u32(at + 8);
-  return new PostingReader(b, offset, offset + b.u32(at + 12)).vint();
+  const termEnd = offset + b.u32(at + 12);
+  const data = b.data;
+  if (offset >= termEnd || termEnd > data.byteLength) failWire('posting length');
+  const lead = data[offset];
+  return lead < 128 ? lead : readVintMulti(data, offset + 1, termEnd, lead);
 }
 
 function scoreShortMetadataPrefixes(
@@ -1015,45 +1066,11 @@ function scoreShortMetadataPrefixes(
   }
 }
 
-function binarySearchU32(b: ByteView, base: number, count: number, stride: number, target: number, low = 0): number {
-  let high = count - 1;
-  if (low > high) return -1;
-  // Exponential galloping when low > 0 (monotonic sorted posting lookups hit in O(log delta) probes!)
-  if (low > 0) {
-    const first = b.u32(base + low * stride);
-    if (first === target) return low;
-    if (first > target) return -1;
-    let step = 1;
-    let probe = low + step;
-    while (probe <= high) {
-      const value = b.u32(base + probe * stride);
-      if (value === target) return probe;
-      if (value > target) {
-        high = probe - 1;
-        break;
-      }
-      low = probe + 1;
-      step <<= 1;
-      probe = low + step;
-    }
-  }
-  while (low <= high) {
-    const mid = (low + high) >>> 1;
-    const value = b.u32(base + mid * stride);
-    if (value === target) return mid;
-    if (value < target) low = mid + 1;
-    else high = mid - 1;
-  }
-  return -1;
-}
-
 const findTermRecord = (b: ByteView, termAt: number, termCount: number, hash: number): number => {
-  const index = binarySearchU32(b, termAt, termCount, L.SearchTermRecordSize, hash);
+  requireWire(termAt + termCount * L.SearchTermRecordSize <= b.length, 'term table');
+  const index = binarySearchTermIndex(b.data, termAt, termCount, hash, 0);
   return index < 0 ? -1 : termAt + index * L.SearchTermRecordSize;
 };
-
-const findDocumentRow = (b: ByteView, docAt: number, docCount: number, id: number, lowStart: number): number =>
-  binarySearchU32(b, docAt, docCount, L.SearchDocumentRecordSize, id, lowStart);
 
 /** Fast binary-search scoring over an already-admitted FSPK v4 page without decoding non-matching strings. */
 export function scoreAdmittedCorpusPage(
@@ -1121,34 +1138,70 @@ export function scoreAdmittedCorpusPage(
   } else {
     scores = new Float64Array(docCount);
     matchedRows = [];
-    for (const hash of uniqueTerms) {
-      const at = findTermRecord(b, termAt, termCount, hash);
-      if (at < 0) continue;
+    const data = b.data;
+    const dataLen = data.byteLength;
+    requireWire(termAt + termCount * L.SearchTermRecordSize <= dataLen, 'term table');
+    requireWire(docAt + docCount * L.SearchDocumentRecordSize <= dataLen, 'document table');
+    let termLow = 0;
+    for (let uIdx = 0; uIdx < uniqueTerms.length; uIdx++) {
+      const hash = uniqueTerms[uIdx];
+      const idx = binarySearchTermIndex(data, termAt, termCount, hash, termLow);
+      if (idx < 0) {
+        termLow = ~idx;
+        continue;
+      }
+      termLow = idx + 1;
+      const at = termAt + idx * L.SearchTermRecordSize;
       const idf = b.f32(at + 4);
-      const offset = postingAt + b.u32(at + 8);
-      const length = b.u32(at + 12);
-      const recordPositions = b.u32(at + 16) === 1 ? phrase?.recorder(hash) : undefined;
-      const read = new PostingReader(b, offset, offset + length);
-      const count = read.vint();
+      const offset = postingAt + readU32Direct(data, at + 8);
+      const length = readU32Direct(data, at + 12);
+      const termEnd = offset + length;
+      if (offset >= termEnd || termEnd > dataLen) failWire('posting length');
+      const recordPositions = readU32Direct(data, at + 16) === 1 ? phrase?.recorder(hash) : undefined;
+      let off = offset;
+      let count = data[off++];
+      if (count >= 128) {
+        count = readVintMulti(data, off, termEnd, count);
+        off = vintNextOffset;
+      }
       let id = 0;
       let rowHint = 0;
       for (let i = 0; i < count; i++) {
-        id += read.vint();
-        const row = findDocumentRow(b, docAt, docCount, id, rowHint);
-        requireWire(row >= 0, 'posting document ID');
-        rowHint = row + 1;
-        const title = tf[b.u8(read.offset++)];
-        const meta = tf[b.u8(read.offset++)];
-        const body = tf[b.u8(read.offset++)];
-        const positions = read.vint();
-        const positionStart = read.offset;
-        for (let j = 0; j < positions; j++) {
-          read.vint();
-          read.vint();
-          read.vint();
+        if (off >= termEnd) failWire('posting length');
+        let delta = data[off++];
+        if (delta >= 128) {
+          delta = readVintMulti(data, off, termEnd, delta);
+          off = vintNextOffset;
         }
-        if (positions > 0) recordPositions?.(row, positionStart, read.offset);
-        const docLength = b.u32(docAt + row * L.SearchDocumentRecordSize + 20);
+        id += delta;
+        const row = findDocumentRowDirect(data, docAt, docCount, id, rowHint);
+        requireWire(row >= 0 && off + 3 < termEnd, 'posting document ID');
+        rowHint = row + 1;
+        const title = tf[data[off]];
+        const meta = tf[data[off + 1]];
+        const body = tf[data[off + 2]];
+        const pLead = data[off + 3];
+        off += 4;
+        const positions = pLead < 128 ? pLead : (readVintMulti(data, off, termEnd, pLead));
+        if (pLead >= 128) off = vintNextOffset;
+        const positionStart = off;
+        for (let j = 0; j < positions; j++) {
+          if (off + 2 < termEnd && (data[off] | data[off + 1] | data[off + 2]) < 128) {
+            off += 3;
+          } else {
+            if (off >= termEnd) failWire('posting length');
+            const x0 = data[off++];
+            if (x0 >= 128) { readVintMulti(data, off, termEnd, x0); off = vintNextOffset; }
+            if (off >= termEnd) failWire('posting length');
+            const x1 = data[off++];
+            if (x1 >= 128) { readVintMulti(data, off, termEnd, x1); off = vintNextOffset; }
+            if (off >= termEnd) failWire('posting length');
+            const x2 = data[off++];
+            if (x2 >= 128) { readVintMulti(data, off, termEnd, x2); off = vintNextOffset; }
+          }
+        }
+        if (positions > 0) recordPositions?.(row, positionStart, off);
+        const docLength = readU32Direct(data, docAt + row * L.SearchDocumentRecordSize + 20);
         if (scores[row] === 0) matchedRows.push(row);
         scores[row] += bm25(idf, title * 2.5 + meta * 0.9 + body, docLength, average);
       }
@@ -1585,8 +1638,13 @@ export type PageFrequencies = Readonly<{
 const frequencyEntryBytes = Uint32Array.BYTES_PER_ELEMENT + Uint8Array.BYTES_PER_ELEMENT;
 
 function sumDocumentLengths(b: ByteView, docAt: number, count: number): number {
+  if (count === 0) return 0;
+  const data = b.data;
+  requireWire(docAt + count * L.SearchDocumentRecordSize <= data.byteLength, 'document table');
   let total = 0;
-  for (let row = 0; row < count; row++) total += b.u32(docAt + row * L.SearchDocumentRecordSize + 20);
+  for (let at = docAt + 20, end = docAt + count * L.SearchDocumentRecordSize + 20; at < end; at += L.SearchDocumentRecordSize) {
+    total += readU32Direct(data, at);
+  }
   return total;
 }
 
@@ -1655,10 +1713,25 @@ export function accumulateGlobalCorpusStats(
   if (docCount === 0) return false;
   stats.totalDocs += docCount;
   stats.totalDocLength += sumDocumentLengths(b, docAt, docCount);
+  const data = b.data;
+  const dataLen = data.byteLength;
+  requireWire(termAt + termCount * L.SearchTermRecordSize <= dataLen, 'term table');
   let hasRows = false;
+  let termLow = 0;
   for (let i = 0; i < hashes.length; i++) {
     const hash = hashes[i];
-    const df = exactDocumentFrequency(b, termAt, termCount, postingAt, hash);
+    const idx = binarySearchTermIndex(data, termAt, termCount, hash, termLow);
+    if (idx < 0) {
+      termLow = ~idx;
+      continue;
+    }
+    termLow = idx + 1;
+    const at = termAt + idx * L.SearchTermRecordSize;
+    const offset = postingAt + readU32Direct(data, at + 8);
+    const termEnd = offset + readU32Direct(data, at + 12);
+    if (offset >= termEnd || termEnd > dataLen) failWire('posting length');
+    const lead = data[offset];
+    const df = lead < 128 ? lead : readVintMulti(data, offset + 1, termEnd, lead);
     if (df > 0) {
       hasRows = true;
       stats.docFreqs.set(hash, (stats.docFreqs.get(hash) ?? 0) + df);
@@ -1689,57 +1762,135 @@ export function finalizeGlobalCorpusStats(stats: GlobalCorpusStats): GlobalCorpu
   return stats;
 }
 
-type DecodedFieldPositions = {
-  readonly title: Int32Array;
-  readonly body: Int32Array;
-};
+interface RowPositionSlot {
+  epoch: number;
+  titleBuf: Int32Array;
+  titleLen: number;
+  bodyBuf: Int32Array;
+  bodyLen: number;
+}
 
-const emptyI32 = new Int32Array(0);
-const emptyFieldPositions: DecodedFieldPositions = { title: emptyI32, body: emptyI32 };
+const rowPosPool: RowPositionSlot[] = [];
+let rowPosEpochCounter = 0;
+let seqTitleBufs: Int32Array[] = [];
+let seqTitleLens = new Int32Array(16);
+let seqBodyBufs: Int32Array[] = [];
+let seqBodyLens = new Int32Array(16);
+let seqCursors = new Int32Array(16);
 
-function decodeRowPositions(b: ByteView, start: number, end: number): DecodedFieldPositions {
-  if (end <= start) return emptyFieldPositions;
-  const read = new PostingReader(b, start, end);
-  const titleTmp: number[] = [];
-  const bodyTmp: number[] = [];
-  let pos = 0;
-  while (read.offset < read.end) {
-    pos += read.vint();
-    read.vint(); // width
-    const field = read.vint();
-    if (field === titleField) titleTmp.push(pos);
-    else if (field === bodyField) bodyTmp.push(pos);
+const noSeqMatch: Readonly<{ matched: boolean; inTitle: boolean }> = { matched: false, inTitle: false };
+const titleSeqMatch: Readonly<{ matched: boolean; inTitle: boolean }> = { matched: true, inTitle: true };
+const bodySeqMatch: Readonly<{ matched: boolean; inTitle: boolean }> = { matched: true, inTitle: false };
+
+const GLOBAL_SCRATCH_TABLE_MAX = 262144;
+const GLOBAL_SCRATCH_SEEN_MAX = 65536;
+let globalScratchTable = new Uint32Array(0);
+let globalScratchTableEpoch = 0;
+let globalScratchSeen = new Uint8Array(0);
+let globalScratchSeenEpoch = 0;
+
+function ensureSeqScratch(count: number): void {
+  if (seqCursors.length < count) {
+    let cap = Math.max(16, seqCursors.length * 2);
+    while (cap < count) cap *= 2;
+    seqTitleLens = new Int32Array(cap);
+    seqBodyLens = new Int32Array(cap);
+    seqCursors = new Int32Array(cap);
   }
-  return {
-    title: titleTmp.length > 0 ? Int32Array.from(titleTmp) : emptyI32,
-    body: bodyTmp.length > 0 ? Int32Array.from(bodyTmp) : emptyI32,
-  };
+}
+
+function decodeRowPositionsInto(
+  data: Uint8Array,
+  start: number,
+  end: number,
+  slot: RowPositionSlot,
+  rowEpoch: number,
+): void {
+  let titleBuf = slot.titleBuf;
+  let bodyBuf = slot.bodyBuf;
+  let titleLen = 0;
+  let bodyLen = 0;
+  let off = start;
+  let pos = 0;
+  while (off < end) {
+    let field: number;
+    if (off + 2 < end && (data[off] | data[off + 1] | data[off + 2]) < 128) {
+      pos += data[off];
+      field = data[off + 2];
+      off += 3;
+    } else {
+      const x0 = data[off++];
+      if (x0 < 128) {
+        pos += x0;
+      } else {
+        pos += readVintMulti(data, off, end, x0);
+        off = vintNextOffset;
+      }
+      if (off >= end) failWire('posting length');
+      const x1 = data[off++];
+      if (x1 >= 128) {
+        readVintMulti(data, off, end, x1);
+        off = vintNextOffset;
+      }
+      if (off >= end) failWire('posting length');
+      const x2 = data[off++];
+      if (x2 < 128) {
+        field = x2;
+      } else {
+        field = readVintMulti(data, off, end, x2);
+        off = vintNextOffset;
+      }
+    }
+    if (field === titleField) {
+      if (titleLen === titleBuf.length) {
+        const grown = new Int32Array(titleBuf.length * 2);
+        grown.set(titleBuf);
+        titleBuf = grown;
+      }
+      titleBuf[titleLen++] = pos;
+    } else if (field === bodyField) {
+      if (bodyLen === bodyBuf.length) {
+        const grown = new Int32Array(bodyBuf.length * 2);
+        grown.set(bodyBuf);
+        bodyBuf = grown;
+      }
+      bodyBuf[bodyLen++] = pos;
+    }
+  }
+  slot.titleBuf = titleBuf;
+  slot.titleLen = titleLen;
+  slot.bodyBuf = bodyBuf;
+  slot.bodyLen = bodyLen;
+  slot.epoch = rowEpoch;
 }
 
 function fieldMatchesExactSequence(
   fieldLists: readonly Int32Array[],
+  fieldLens: Int32Array,
+  stepCount: number,
   relOffsets: ArrayLike<number>,
 ): boolean {
-  const stepCount = fieldLists.length;
-  const baseList = fieldLists[0];
-  if (baseList.length === 0) return false;
+  const baseLen = fieldLens[0];
+  if (baseLen === 0) return false;
   if (stepCount === 1) return true;
+  const cursors = seqCursors;
   for (let s = 1; s < stepCount; s++) {
-    if (fieldLists[s].length === 0) return false;
+    if (fieldLens[s] === 0) return false;
+    cursors[s] = 0;
   }
-  // Strictly O(sum(P_i)) monotonic k-way advancing pointers over sorted Int32Array position lists!
-  const cursors = new Int32Array(stepCount);
+  const baseList = fieldLists[0];
   const baseOffset = relOffsets[0];
-  for (let i = 0; i < baseList.length; i++) {
+  for (let i = 0; i < baseLen; i++) {
     const pos0 = baseList[i];
     let ok = true;
     for (let s = 1; s < stepCount; s++) {
       const target = pos0 + (relOffsets[s] - baseOffset);
       const listS = fieldLists[s];
+      const lenS = fieldLens[s];
       let c = cursors[s];
-      while (c < listS.length && listS[c] < target) c++;
+      while (c < lenS && listS[c] < target) c++;
       cursors[s] = c;
-      if (c >= listS.length) return false; // Monotonic: all subsequent pos0 are >= current pos0!
+      if (c >= lenS) return false; // Monotonic: all subsequent pos0 are >= current pos0!
       if (listS[c] !== target) { ok = false; break; }
     }
     if (ok) return true;
@@ -1775,74 +1926,76 @@ function compileStepSeq(
 }
 
 function localMatchesCompiledExactSequence(
-  b: ByteView,
+  data: Uint8Array,
   seq: CompiledSeq | null,
   row: number,
   table: Uint32Array,
+  tableEpoch: number,
   docCount: number,
-  posCache: Map<number, DecodedFieldPositions>,
-): { matched: boolean; inTitle: boolean } {
-  if (!seq) return { matched: false, inTitle: false };
+  rowEpoch: number,
+): Readonly<{ matched: boolean; inTitle: boolean }> {
+  if (!seq) return noSeqMatch;
   const { hIdxs, relOffsets } = seq;
   const count = hIdxs.length;
-  const titleLists = new Array<Int32Array>(count);
-  const bodyLists = new Array<Int32Array>(count);
+  ensureSeqScratch(count);
   let anyTitle = true;
   let anyBody = true;
   for (let i = 0; i < count; i++) {
-    const slot = hIdxs[i] * docCount + row;
-    const base = slot * 3;
-    if ((table[base] >>> 24) === 0) return { matched: false, inTitle: false };
+    const hIdx = hIdxs[i];
+    const base = (hIdx * docCount + row) * 3;
+    if ((table[base] >>> 24) !== tableEpoch) return noSeqMatch;
     const posStart = table[base + 1];
     const posEnd = table[base + 2];
-    if (posEnd <= posStart) return { matched: false, inTitle: false };
-    let decoded = posCache.get(slot);
-    if (!decoded) {
-      decoded = decodeRowPositions(b, posStart, posEnd);
-      posCache.set(slot, decoded);
-    }
-    if (decoded.title.length === 0) anyTitle = false;
-    if (decoded.body.length === 0) anyBody = false;
-    if (!anyTitle && !anyBody) return { matched: false, inTitle: false };
-    titleLists[i] = decoded.title;
-    bodyLists[i] = decoded.body;
+    if (posEnd <= posStart) return noSeqMatch;
+    const slot = rowPosPool[hIdx];
+    if (slot.epoch !== rowEpoch) decodeRowPositionsInto(data, posStart, posEnd, slot, rowEpoch);
+    if (slot.titleLen === 0) anyTitle = false;
+    if (slot.bodyLen === 0) anyBody = false;
+    if (!anyTitle && !anyBody) return noSeqMatch;
+    seqTitleBufs[i] = slot.titleBuf;
+    seqTitleLens[i] = slot.titleLen;
+    seqBodyBufs[i] = slot.bodyBuf;
+    seqBodyLens[i] = slot.bodyLen;
   }
-  if (anyTitle && fieldMatchesExactSequence(titleLists, relOffsets)) {
-    return { matched: true, inTitle: true };
+  if (anyTitle && fieldMatchesExactSequence(seqTitleBufs, seqTitleLens, count, relOffsets)) {
+    return titleSeqMatch;
   }
-  if (anyBody && fieldMatchesExactSequence(bodyLists, relOffsets)) {
-    return { matched: true, inTitle: false };
+  if (anyBody && fieldMatchesExactSequence(seqBodyBufs, seqBodyLens, count, relOffsets)) {
+    return bodySeqMatch;
   }
-  return { matched: false, inTitle: false };
+  return noSeqMatch;
 }
 
 function fieldMatchesTightProximity(
   fieldLists: readonly Int32Array[],
+  fieldLens: Int32Array,
+  stepCount: number,
   maxSpan: number,
 ): boolean {
-  const stepCount = fieldLists.length;
-  const baseList = fieldLists[0];
-  if (baseList.length === 0) return false;
+  const baseLen = fieldLens[0];
+  if (baseLen === 0) return false;
+  const cursors = seqCursors;
   for (let s = 1; s < stepCount; s++) {
-    if (fieldLists[s].length === 0) return false;
+    if (fieldLens[s] === 0) return false;
+    cursors[s] = 0;
   }
-  // Strictly O(sum(P_i)) monotonic nearest-neighbor cursor per list as anchor increases!
-  const cursors = new Int32Array(stepCount);
-  for (let i = 0; i < baseList.length; i++) {
+  const baseList = fieldLists[0];
+  for (let i = 0; i < baseLen; i++) {
     const anchor = baseList[i];
     let minP = anchor;
     let maxP = anchor;
     let ok = true;
     for (let s = 1; s < stepCount; s++) {
       const listS = fieldLists[s];
+      const lenS = fieldLens[s];
       let c = cursors[s];
-      while (c < listS.length && listS[c] < anchor) c++;
+      while (c < lenS && listS[c] < anchor) c++;
       cursors[s] = c;
       let closest: number;
       if (c === 0) {
         closest = listS[0];
-      } else if (c >= listS.length) {
-        closest = listS[listS.length - 1];
+      } else if (c >= lenS) {
+        closest = listS[lenS - 1];
       } else {
         const left = listS[c - 1];
         const right = listS[c];
@@ -1858,41 +2011,40 @@ function fieldMatchesTightProximity(
 }
 
 function localMatchesCompiledTightProximity(
-  b: ByteView,
+  data: Uint8Array,
   seq: CompiledSeq | null,
   row: number,
   table: Uint32Array,
+  tableEpoch: number,
   docCount: number,
-  posCache: Map<number, DecodedFieldPositions>,
+  rowEpoch: number,
   maxSpan: number,
 ): boolean {
   if (!seq || seq.hIdxs.length < 2) return false;
   const { hIdxs } = seq;
   const count = hIdxs.length;
-  const titleLists = new Array<Int32Array>(count);
-  const bodyLists = new Array<Int32Array>(count);
+  ensureSeqScratch(count);
   let anyTitle = true;
   let anyBody = true;
   for (let i = 0; i < count; i++) {
-    const slot = hIdxs[i] * docCount + row;
-    const base = slot * 3;
-    if ((table[base] >>> 24) === 0) return false;
+    const hIdx = hIdxs[i];
+    const base = (hIdx * docCount + row) * 3;
+    if ((table[base] >>> 24) !== tableEpoch) return false;
     const posStart = table[base + 1];
     const posEnd = table[base + 2];
     if (posEnd <= posStart) return false;
-    let decoded = posCache.get(slot);
-    if (!decoded) {
-      decoded = decodeRowPositions(b, posStart, posEnd);
-      posCache.set(slot, decoded);
-    }
-    if (decoded.title.length === 0) anyTitle = false;
-    if (decoded.body.length === 0) anyBody = false;
+    const slot = rowPosPool[hIdx];
+    if (slot.epoch !== rowEpoch) decodeRowPositionsInto(data, posStart, posEnd, slot, rowEpoch);
+    if (slot.titleLen === 0) anyTitle = false;
+    if (slot.bodyLen === 0) anyBody = false;
     if (!anyTitle && !anyBody) return false;
-    titleLists[i] = decoded.title;
-    bodyLists[i] = decoded.body;
+    seqTitleBufs[i] = slot.titleBuf;
+    seqTitleLens[i] = slot.titleLen;
+    seqBodyBufs[i] = slot.bodyBuf;
+    seqBodyLens[i] = slot.bodyLen;
   }
-  return (anyTitle && fieldMatchesTightProximity(titleLists, maxSpan)) ||
-    (anyBody && fieldMatchesTightProximity(bodyLists, maxSpan));
+  return (anyTitle && fieldMatchesTightProximity(seqTitleBufs, seqTitleLens, count, maxSpan)) ||
+    (anyBody && fieldMatchesTightProximity(seqBodyBufs, seqBodyLens, count, maxSpan));
 }
 
 function computeLocalConceptIdf(concept: SearchConcept, stats: GlobalCorpusStats): number {
@@ -1970,41 +2122,115 @@ export function scoreAdmittedCorpusPageGlobal(
   const hashToIdx = new Map<number, number>();
   for (let i = 0; i < hashes.length; i++) hashToIdx.set(hashes[i], i);
 
-  // Zero-memcpy direct ByteView extraction (avoids copying multi-MB shards into Wasm linear memory in Pass 2!)
-  const table = new Uint32Array(hashes.length * docCount * 3);
-  const seen = new Uint8Array(docCount);
+  // Zero-memcpy direct ByteView extraction with epoch-stamped reusable scratch buffers
+  // (zero per-page typed-array allocation and zero memset on 254/255 calls).
+  const data = b.data;
+  const dataLen = data.byteLength;
+  requireWire(termAt + termCount * L.SearchTermRecordSize <= dataLen, 'term table');
+  requireWire(docAt + docCount * L.SearchDocumentRecordSize <= dataLen, 'document table');
+
+  const tableLen = hashes.length * docCount * 3;
+  let table: Uint32Array;
+  let tableEpoch: number;
+  if (tableLen <= GLOBAL_SCRATCH_TABLE_MAX) {
+    if (globalScratchTable.length < tableLen) {
+      let cap = Math.max(4096, globalScratchTable.length * 2);
+      while (cap < tableLen) cap *= 2;
+      globalScratchTable = new Uint32Array(Math.min(cap, GLOBAL_SCRATCH_TABLE_MAX));
+      globalScratchTableEpoch = 1;
+    } else if (++globalScratchTableEpoch > 255) {
+      globalScratchTable.fill(0);
+      globalScratchTableEpoch = 1;
+    }
+    table = globalScratchTable;
+    tableEpoch = globalScratchTableEpoch;
+  } else {
+    table = new Uint32Array(tableLen);
+    tableEpoch = 1;
+  }
+  const epochTag = (tableEpoch << 24) >>> 0;
+
+  let seen: Uint8Array;
+  let seenEpoch: number;
+  if (docCount <= GLOBAL_SCRATCH_SEEN_MAX) {
+    if (globalScratchSeen.length < docCount) {
+      let cap = Math.max(256, globalScratchSeen.length * 2);
+      while (cap < docCount) cap *= 2;
+      globalScratchSeen = new Uint8Array(Math.min(cap, GLOBAL_SCRATCH_SEEN_MAX));
+      globalScratchSeenEpoch = 1;
+    } else if (++globalScratchSeenEpoch > 255) {
+      globalScratchSeen.fill(0);
+      globalScratchSeenEpoch = 1;
+    }
+    seen = globalScratchSeen;
+    seenEpoch = globalScratchSeenEpoch;
+  } else {
+    seen = new Uint8Array(docCount);
+    seenEpoch = 1;
+  }
+
   const rows: number[] = [];
+  let termLow = 0;
   for (let hIdx = 0; hIdx < hashes.length; hIdx++) {
-    const at = findTermRecord(b, termAt, termCount, hashes[hIdx]);
-    if (at < 0) continue;
-    const offset = postingAt + b.u32(at + 8);
-    const length = b.u32(at + 12);
-    const read = new PostingReader(b, offset, offset + length);
-    const count = read.vint();
+    const idx = binarySearchTermIndex(data, termAt, termCount, hashes[hIdx], termLow);
+    if (idx < 0) {
+      termLow = ~idx;
+      continue;
+    }
+    termLow = idx + 1;
+    const at = termAt + idx * L.SearchTermRecordSize;
+    const offset = postingAt + readU32Direct(data, at + 8);
+    const termEnd = offset + readU32Direct(data, at + 12);
+    if (offset >= termEnd || termEnd > dataLen) failWire('posting length');
+    let off = offset;
+    let count = data[off++];
+    if (count >= 128) {
+      count = readVintMulti(data, off, termEnd, count);
+      off = vintNextOffset;
+    }
     const rowBase = hIdx * docCount;
     let id = 0;
     let rowHint = 0;
     for (let i = 0; i < count; i++) {
-      id += read.vint();
-      const row = findDocumentRow(b, docAt, docCount, id, rowHint);
-      requireWire(row >= 0, 'posting document ID');
+      if (off >= termEnd) failWire('posting length');
+      let delta = data[off++];
+      if (delta >= 128) {
+        delta = readVintMulti(data, off, termEnd, delta);
+        off = vintNextOffset;
+      }
+      id += delta;
+      const row = findDocumentRowDirect(data, docAt, docCount, id, rowHint);
+      requireWire(row >= 0 && off + 3 < termEnd, 'posting document ID');
       rowHint = row + 1;
-      const title = tf[b.u8(read.offset++)];
-      const meta = tf[b.u8(read.offset++)];
-      const body = tf[b.u8(read.offset++)];
-      const positions = read.vint();
-      const posStart = read.offset;
+      const title = tf[data[off]];
+      const meta = tf[data[off + 1]];
+      const body = tf[data[off + 2]];
+      const pLead = data[off + 3];
+      off += 4;
+      const positions = pLead < 128 ? pLead : readVintMulti(data, off, termEnd, pLead);
+      if (pLead >= 128) off = vintNextOffset;
+      const posStart = off;
       for (let j = 0; j < positions; j++) {
-        read.vint();
-        read.vint();
-        read.vint();
+        if (off + 2 < termEnd && (data[off] | data[off + 1] | data[off + 2]) < 128) {
+          off += 3;
+        } else {
+          if (off >= termEnd) failWire('posting length');
+          const x0 = data[off++];
+          if (x0 >= 128) { readVintMulti(data, off, termEnd, x0); off = vintNextOffset; }
+          if (off >= termEnd) failWire('posting length');
+          const x1 = data[off++];
+          if (x1 >= 128) { readVintMulti(data, off, termEnd, x1); off = vintNextOffset; }
+          if (off >= termEnd) failWire('posting length');
+          const x2 = data[off++];
+          if (x2 >= 128) { readVintMulti(data, off, termEnd, x2); off = vintNextOffset; }
+        }
       }
       const cell = (rowBase + row) * 3;
-      table[cell] = (title | (meta << 8) | (body << 16) | 0x01000000) >>> 0;
+      table[cell] = (title | (meta << 8) | (body << 16) | epochTag) >>> 0;
       table[cell + 1] = posStart;
-      table[cell + 2] = read.offset;
-      if (seen[row] === 0) {
-        seen[row] = 1;
+      table[cell + 2] = off;
+      if (seen[row] !== seenEpoch) {
+        seen[row] = seenEpoch;
         rows.push(row);
       }
     }
@@ -2020,8 +2246,8 @@ export function scoreAdmittedCorpusPageGlobal(
       const weights = allWeights.subarray(i * docCount, (i + 1) * docCount);
       shortPrefixWeightsByPrefix.set(shortPrefixes[i], weights);
       for (let row = 0; row < docCount; row++) {
-        if (weights[row] > 0 && seen[row] === 0) {
-          seen[row] = 1;
+        if (weights[row] > 0 && seen[row] !== seenEpoch) {
+          seen[row] = seenEpoch;
           rows.push(row);
         }
       }
@@ -2029,6 +2255,16 @@ export function scoreAdmittedCorpusPageGlobal(
   }
 
   if (rows.length === 0) return [];
+
+  while (rowPosPool.length < hashes.length) {
+    rowPosPool.push({
+      epoch: 0,
+      titleBuf: new Int32Array(16),
+      titleLen: 0,
+      bodyBuf: new Int32Array(64),
+      bodyLen: 0,
+    });
+  }
 
   // Precompile step -> hIdx arrays ONCE per page (eliminates per-candidate hashToIdx.get & .filter allocations!)
   const compiledPhrases = plan.quotedPhrases.map(p => compileStepSeq(p.steps, hashToIdx));
@@ -2049,16 +2285,16 @@ export function scoreAdmittedCorpusPageGlobal(
     };
   });
 
-  const posCache = new Map<number, DecodedFieldPositions>();
   const hits: AdmittedHit[] = [];
   const avgLen = stats.avgLength;
 
   for (let ci = 0; ci < rows.length; ci++) {
     const row = rows[ci];
+    const rowEpoch = ++rowPosEpochCounter;
     let phraseOk = true;
-    let firstPhraseResult: { matched: boolean; inTitle: boolean } | undefined;
+    let firstPhraseResult: Readonly<{ matched: boolean; inTitle: boolean }> | undefined;
     for (let pi = 0; pi < compiledPhrases.length; pi++) {
-      const res = localMatchesCompiledExactSequence(b, compiledPhrases[pi], row, table, docCount, posCache);
+      const res = localMatchesCompiledExactSequence(data, compiledPhrases[pi], row, table, tableEpoch, docCount, rowEpoch);
       if (!res.matched) {
         phraseOk = false;
         break;
@@ -2067,7 +2303,7 @@ export function scoreAdmittedCorpusPageGlobal(
     }
     if (!phraseOk) continue;
 
-    const docLength = b.u32(docAt + row * L.SearchDocumentRecordSize + 20);
+    const docLength = readU32Direct(data, docAt + row * L.SearchDocumentRecordSize + 20);
     let matchedCount = 0;
     let matchedIdfSum = 0;
     let strictOk = true;
@@ -2082,7 +2318,7 @@ export function scoreAdmittedCorpusPageGlobal(
       let usedShortPrefixOnly = false;
 
       if (concept.kind === 'cjkSequence') {
-        if (localMatchesCompiledExactSequence(b, cc.cjkSeq, row, table, docCount, posCache).matched) {
+        if (localMatchesCompiledExactSequence(data, cc.cjkSeq, row, table, tableEpoch, docCount, rowEpoch).matched) {
           matched = true;
           let minT = Infinity;
           let minM = Infinity;
@@ -2091,7 +2327,7 @@ export function scoreAdmittedCorpusPageGlobal(
           for (let s = 0; s < cc.stepHIdxs.length; s++) {
             const hIdx = cc.stepHIdxs[s];
             const packed = hIdx >= 0 ? table[(hIdx * docCount + row) * 3] : 0;
-            if ((packed >>> 24) === 0) { minT = minM = minB = 0; break; }
+            if ((packed >>> 24) !== tableEpoch) { minT = minM = minB = 0; break; }
             const pt = packed & 0xff;
             const pm = (packed >>> 8) & 0xff;
             const pb = (packed >>> 16) & 0xff;
@@ -2099,7 +2335,7 @@ export function scoreAdmittedCorpusPageGlobal(
             if (pm < minM) minM = pm;
             if (pb < minB) minB = pb;
             const ehIdx = cc.exactHIdxs[s];
-            if (ehIdx < 0 || (table[(ehIdx * docCount + row) * 3] >>> 24) === 0) allExact = false;
+            if (ehIdx < 0 || (table[(ehIdx * docCount + row) * 3] >>> 24) !== tableEpoch) allExact = false;
           }
           weightedTf = (minT === Infinity ? 0 : minT) * 4.5 + (minM === Infinity ? 0 : minM) * 2.2 + (minB === Infinity ? 0 : minB);
           exactFormHit = allExact;
@@ -2107,7 +2343,7 @@ export function scoreAdmittedCorpusPageGlobal(
       } else if (concept.kind === 'compoundHyphen') {
         const h0 = cc.stepHIdxs[0];
         const exPacked = h0 >= 0 ? table[(h0 * docCount + row) * 3] : 0;
-        const hasEx = (exPacked >>> 24) !== 0;
+        const hasEx = (exPacked >>> 24) === tableEpoch;
         let allSub = cc.stepHIdxs.length > 1;
         let minT = Infinity;
         let minM = Infinity;
@@ -2115,7 +2351,7 @@ export function scoreAdmittedCorpusPageGlobal(
         for (let i = 1; i < cc.stepHIdxs.length; i++) {
           const sh = cc.stepHIdxs[i];
           const sp = sh >= 0 ? table[(sh * docCount + row) * 3] : 0;
-          if ((sp >>> 24) === 0) { allSub = false; break; }
+          if ((sp >>> 24) !== tableEpoch) { allSub = false; break; }
           const st = sp & 0xff;
           const sm = (sp >>> 8) & 0xff;
           const sb = (sp >>> 16) & 0xff;
@@ -2133,12 +2369,12 @@ export function scoreAdmittedCorpusPageGlobal(
       } else {
         const h0 = cc.stepHIdxs[0];
         const packed = h0 >= 0 ? table[(h0 * docCount + row) * 3] : 0;
-        if ((packed >>> 24) !== 0) {
+        if ((packed >>> 24) === tableEpoch) {
           matched = true;
           weightedTf = (packed & 0xff) * 4.5 + ((packed >>> 8) & 0xff) * 2.2 + ((packed >>> 16) & 0xff);
           const eh0 = cc.exactHIdxs[0];
           exactFormHit = !concept.steps[0].differsFromExactForm ||
-            (eh0 >= 0 && (table[(eh0 * docCount + row) * 3] >>> 24) !== 0);
+            (eh0 >= 0 && (table[(eh0 * docCount + row) * 3] >>> 24) === tableEpoch);
         } else if (cc.shortWeights) {
           const w = cc.shortWeights[row] ?? 0;
           if (w > 0) {
@@ -2173,11 +2409,11 @@ export function scoreAdmittedCorpusPageGlobal(
     if (compiledPhrases.length > 0 || (isPrimary && plan.orderedQuerySequence.length >= 2)) {
       // Reuse already-verified firstPhraseResult when quoted phrases are present (zero duplicate position decode!)
       const exactSeq = firstPhraseResult ??
-        localMatchesCompiledExactSequence(b, compiledOrderedSeq, row, table, docCount, posCache);
+        localMatchesCompiledExactSequence(data, compiledOrderedSeq, row, table, tableEpoch, docCount, rowEpoch);
       if (exactSeq.matched) {
         score += (exactSeq.inTitle ? TITLE_OR_HEADING_PHRASE_BONUS_FACTOR : BODY_PHRASE_BONUS_FACTOR) * matchedIdfSum;
       } else if (isPrimary && concepts.length >= 2 &&
-          localMatchesCompiledTightProximity(b, compiledOrderedSeq, row, table, docCount, posCache, 2 * concepts.length + 4)) {
+          localMatchesCompiledTightProximity(data, compiledOrderedSeq, row, table, tableEpoch, docCount, rowEpoch, 2 * concepts.length + 4)) {
         score += TIGHT_PROXIMITY_BONUS_FACTOR * matchedIdfSum;
       }
     }
@@ -2185,8 +2421,8 @@ export function scoreAdmittedCorpusPageGlobal(
     const at = docAt + row * L.SearchDocumentRecordSize;
     hits.push({
       row,
-      id: b.u32(at),
-      views: b.u32(at + 12),
+      id: readU32Direct(data, at),
+      views: readU32Direct(data, at + 12),
       publishedAt: b.timestamp(at + 24, false),
       score,
       tier: isPrimary ? 0 : 1,

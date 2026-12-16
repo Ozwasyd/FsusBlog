@@ -330,7 +330,25 @@ function decodeBsp2ToSvgPaths(rt: BackdropWasmRuntime, byteLen: number): SculptP
   const u32 = rt.outU32
   if (u32[0] !== BSP2_MAGIC) return null
   const beamCount = u32[1]
+  if (beamCount === 0) return []
+  if (8 + beamCount * 12 > byteLen) return null
   const bytes = rt.outBytes
+  let minOff = byteLen
+  let maxEnd = 0
+  for (let bi = 0; bi < beamCount; bi++) {
+    const base = 2 + bi * 3
+    const dOff = u32[base + 1]
+    const dLen = u32[base + 2]
+    const dEnd = dOff + dLen
+    if (dEnd > byteLen) return null
+    if (dLen > 0) {
+      if (dOff < minOff) minOff = dOff
+      if (dEnd > maxEnd) maxEnd = dEnd
+    }
+  }
+  // Decode the contiguous ASCII path span once across the JS/Wasm TextDecoder boundary
+  // instead of issuing beamCount subarray() + TextDecoder.decode() calls per 120Hz frame.
+  const joined = minOff < maxEnd ? asciiDecoder.decode(bytes.subarray(minOff, maxEnd)) : ''
   const out = new Array<SculptPreviewPath>(beamCount)
   for (let bi = 0; bi < beamCount; bi++) {
     const base = 2 + bi * 3
@@ -338,7 +356,7 @@ function decodeBsp2ToSvgPaths(rt: BackdropWasmRuntime, byteLen: number): SculptP
     const dOff = u32[base + 1]
     const dLen = u32[base + 2]
     out[bi] = {
-      d: asciiDecoder.decode(bytes.subarray(dOff, dOff + dLen)),
+      d: dLen === 0 ? '' : joined.slice(dOff - minOff, dOff - minOff + dLen),
       strokeOpacity: opacityMilli / 1000,
     }
   }

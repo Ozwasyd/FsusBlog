@@ -171,22 +171,56 @@ export async function withWideSearchStorage<T>(signal: AbortSignal,
               requestPackedWindow(metadata, owner.owner, window, first, guard, complete)
             })
             signal.throwIfAborted()
-            // The record is validated above. Materialize just the span of the
-            // requested pages, which can be sparse and in any order.
-            let offset = window.length
-            let end = 0
-            for (const part of parts) {
+            // The record is validated above. Materialize coalesced spans of the
+            // requested pages (which can be sparse and in any order) so dense/small-gap
+            // reads issue one Blob materialization while large multi-MB gaps avoid
+            // copying unrequested pages out of IndexedDB Blobs.
+            const partCount = parts.length
+            if (partCount === 1) {
+              const part = parts[0]
               const at = part.offset - first.offset
-              offset = Math.min(offset, at)
-              end = Math.max(end, at + part.length)
+              const length = part.length
+              const source = length === window.length ? body : body.slice(at, at + length)
+              if (source.size !== length) throw new ProtocolError('Invalid wide search packed window byte count')
+              const buffer = await source.arrayBuffer()
+              signal.throwIfAborted()
+              if (buffer.byteLength !== length) throw new ProtocolError('Invalid wide search packed window byte count')
+              return [new Uint8Array(buffer, 0, length)]
             }
-            const length = end - offset
-            const source = length === window.length ? body : body.slice(offset, end)
-            if (source.size !== length) throw new ProtocolError('Invalid wide search packed window byte count')
-            const buffer = await source.arrayBuffer()
+            const maxCoalesceGap = 65536
+            const order = parts.map((part, index) => {
+              const at = part.offset - first.offset
+              return { index, at, end: at + part.length, length: part.length }
+            })
+            order.sort((a, b) => a.at - b.at)
+            const spans: { start: number; end: number; items: typeof order }[] = []
+            for (const item of order) {
+              const last = spans[spans.length - 1]
+              if (last && item.at - last.end <= maxCoalesceGap) {
+                if (item.end > last.end) last.end = item.end
+                last.items.push(item)
+              } else {
+                spans.push({ start: item.at, end: item.end, items: [item] })
+              }
+            }
+            const sources = spans.map(span => {
+              const length = span.end - span.start
+              const source = length === window.length ? body : body.slice(span.start, span.end)
+              if (source.size !== length) throw new ProtocolError('Invalid wide search packed window byte count')
+              return { span, length, source }
+            })
+            const buffers = await Promise.all(sources.map(({ source }) => source.arrayBuffer()))
             signal.throwIfAborted()
-            if (buffer.byteLength !== length) throw new ProtocolError('Invalid wide search packed window byte count')
-            return parts.map(part => new Uint8Array(buffer, part.offset - first.offset - offset, part.length))
+            const result = new Array<Uint8Array<ArrayBuffer>>(partCount)
+            for (let i = 0; i < sources.length; i++) {
+              const { span, length } = sources[i]
+              const buffer = buffers[i]
+              if (buffer.byteLength !== length) throw new ProtocolError('Invalid wide search packed window byte count')
+              for (const item of span.items) {
+                result[item.index] = new Uint8Array(buffer, item.at - span.start, item.length)
+              }
+            }
+            return result
           }, signal)
         }
         return run<Uint8Array<ArrayBuffer>[]>('readonly', 'pages', ({ state, pages }, complete, guard) => {

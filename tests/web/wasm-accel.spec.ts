@@ -2293,3 +2293,64 @@ test('Phase 53: SHA-256 PoW intra-block skip_rounds={0,4,8,12}, h0_only pruning,
   const emptyMeta = validateCorpusPage(buildSyntheticFspkPage([], []), undefined, true)
   assert.deepEqual(emptyMeta, { docCount: 0, firstArticleId: 0, lastArticleId: 0 })
 })
+
+test('Wave 17F: scoreAdmittedCorpusPageGlobal epoch-stamped scratch wraparound (>255 calls) has zero stale leaks', () => {
+  const hAlpha = hashTerm32('alpha')
+  const hBeta = hashTerm32('beta')
+  const pageA = buildSyntheticFspkPage(
+    [
+      { id: 10, title: 'Alpha Beta', summary: 'first', views: 5, length: 80, publishedAt: 1_700_000_000_000 },
+      { id: 20, title: 'Only Alpha', summary: 'second', views: 3, length: 90, publishedAt: 1_700_000_001_000 },
+    ],
+    [
+      {
+        hash: hAlpha,
+        idf: 1.2,
+        postings: [
+          { docId: 10, titleBucket: 1, metaBucket: 0, bodyBucket: 2, positions: [{ pos: 0, width: 1, field: 1 }, { pos: 5, width: 1, field: 4 }] },
+          { docId: 20, titleBucket: 1, metaBucket: 0, bodyBucket: 1, positions: [{ pos: 0, width: 1, field: 1 }] },
+        ],
+      },
+      {
+        hash: hBeta,
+        idf: 1.5,
+        postings: [
+          { docId: 10, titleBucket: 1, metaBucket: 0, bodyBucket: 2, positions: [{ pos: 1, width: 1, field: 1 }, { pos: 6, width: 1, field: 4 }] },
+        ],
+      },
+    ],
+  )
+  const pageB = buildSyntheticFspkPage(
+    [
+      { id: 10, title: 'Unrelated One', summary: 'none', views: 1, length: 80, publishedAt: 1_700_000_000_000 },
+      { id: 20, title: 'Only Beta', summary: 'two', views: 2, length: 90, publishedAt: 1_700_000_001_000 },
+    ],
+    [
+      {
+        hash: hBeta,
+        idf: 1.5,
+        postings: [
+          { docId: 20, titleBucket: 1, metaBucket: 0, bodyBucket: 1, positions: [{ pos: 0, width: 1, field: 1 }] },
+        ],
+      },
+    ],
+  )
+  const planPhrase = planLocalSearchQuery('"alpha beta"')
+  const planBeta = planLocalSearchQuery('beta')
+  const stats = createGlobalCorpusStats()
+  accumulateGlobalCorpusStats(pageA, planPhrase, stats)
+  accumulateGlobalCorpusStats(pageB, planBeta, stats)
+  finalizeGlobalCorpusStats(stats)
+
+  // Run 265 alternating rounds to force uint8 epoch wraparound (>255) on both table and seen scratch arrays.
+  for (let r = 0; r < 265; r++) {
+    const hitsA = scoreAdmittedCorpusPageGlobal(pageA, planPhrase, stats)
+    assert.equal(hitsA.length, 1, `round ${r}: expected 1 phrase hit on pageA`)
+    assert.equal(hitsA[0].id, 10)
+    const hitsB = scoreAdmittedCorpusPageGlobal(pageB, planPhrase, stats)
+    assert.equal(hitsB.length, 0, `round ${r}: expected 0 phrase hits on pageB`)
+    const hitsBBeta = scoreAdmittedCorpusPageGlobal(pageB, planBeta, stats)
+    assert.equal(hitsBBeta.length, 1, `round ${r}: expected 1 beta hit on pageB`)
+    assert.equal(hitsBBeta[0].id, 20)
+  }
+})

@@ -361,3 +361,73 @@ test('wide search reader stops on cancellation and accounts for the preceding sh
   expect(cache.pages.get(1)?.buffer).toBe(cache.pages.get(4)?.buffer)
   expect(cache.bytes).toBe(4 * pageBytes)
 })
+
+test('Wave 17F: packed readWindow splits multi-page gaps over 64 KiB and preserves requested order', async ({ page }) => {
+  await page.route(`${origin}/**`, async route => {
+    const path = new URL(route.request().url()).pathname
+    if (path === '/') {
+      return route.fulfill({
+        contentType: 'text/html',
+        body: `<!doctype html><script type="module">
+          import { withWideSearchStorage } from '/src/wideSearchStorage.ts'
+          globalThis.storageFixture = { withWideSearchStorage }
+        </script>`,
+      })
+    }
+    return serveSearchModule(route, path)
+  })
+  await page.goto(origin)
+
+  const result = await page.evaluate(async () => {
+    const { withWideSearchStorage } =
+      (globalThis as typeof globalThis & { storageFixture: Pick<StorageFixture, 'withWideSearchStorage'> }).storageFixture
+    const signal = new AbortController().signal
+    const bigPageSize = 80 * 1024
+    const pageCount = 4
+    const identity = {
+      generation: '17',
+      digest: 'f'.repeat(64),
+      pageCount,
+      byteCount: pageCount * bigPageSize,
+    }
+    const parts = Array.from({ length: pageCount }, (_, i) => ({
+      number: i + 1,
+      offset: i * bigPageSize,
+      length: bigPageSize,
+    }))
+    const window = { parts, length: pageCount * bigPageSize }
+    const makePage = (fill: number) => new Uint8Array(bigPageSize).fill(fill)
+
+    return withWideSearchStorage(signal, async storage => {
+      const owner = await storage.begin(identity, 1)
+      await storage.append(owner, window, parts.map(p => makePage(p.number + 10)))
+      await storage.seal(owner)
+
+      const materialized: number[] = []
+      const origArrayBuffer = Blob.prototype.arrayBuffer
+      Blob.prototype.arrayBuffer = function () {
+        materialized.push(this.size)
+        return origArrayBuffer.call(this)
+      }
+      try {
+        // Request pages [4, 1]: gap between page 1 and page 4 is 2 * 80 KiB = 160 KiB (> 64 KiB).
+        const selected = await storage.readWindow(owner, window, [parts[3], parts[0]], signal)
+        return {
+          materialized,
+          heads: selected.map(b => b[0]),
+          tails: selected.map(b => b[b.length - 1]),
+          lengths: selected.map(b => b.byteLength),
+          distinctBuffers: selected[0].buffer !== selected[1].buffer,
+        }
+      } finally {
+        Blob.prototype.arrayBuffer = origArrayBuffer
+      }
+    })
+  })
+
+  expect(result.materialized).toEqual([80 * 1024, 80 * 1024])
+  expect(result.heads).toEqual([14, 11])
+  expect(result.tails).toEqual([14, 11])
+  expect(result.lengths).toEqual([80 * 1024, 80 * 1024])
+  expect(result.distinctBuffers).toBe(true)
+})
