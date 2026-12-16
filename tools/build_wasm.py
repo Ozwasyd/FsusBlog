@@ -229,6 +229,7 @@ interface PqWasmRuntime {{
 
 let modulePromise: Promise<WebAssembly.Module> | null = null;
 let runtimePromise: Promise<PqWasmRuntime> | null = null;
+let cachedRuntime: PqWasmRuntime | null = null;
 
 async function loadPqWasmModule(): Promise<WebAssembly.Module> {{
   if (typeof __dirname === 'string') {{
@@ -293,28 +294,33 @@ export function initPqWasmFromModule(mod: WebAssembly.Module): Promise<void> {{
       const instance = await WebAssembly.instantiate(mod, {{}});
       const exports = instance.exports as unknown as PqWasmExports;
       const baseOffset = exports.pq_alloc_offset() >>> 0;
-      return {{
+      const rt: PqWasmRuntime = {{
         exports,
         baseOffset,
         mem: new Uint8Array(exports.memory.buffer as ArrayBuffer),
       }};
+      cachedRuntime = rt;
+      return rt;
     }})();
   }}
   return runtimePromise.then(() => undefined);
 }}
 
 async function getPqWasmRuntime(): Promise<PqWasmRuntime> {{
+  if (cachedRuntime) return cachedRuntime;
   if (!runtimePromise) {{
     runtimePromise = (async () => {{
       const mod = await getPqWasmModule();
       const instance = await WebAssembly.instantiate(mod, {{}});
       const exports = instance.exports as unknown as PqWasmExports;
       const baseOffset = exports.pq_alloc_offset() >>> 0;
-      return {{
+      const rt: PqWasmRuntime = {{
         exports,
         baseOffset,
         mem: new Uint8Array(exports.memory.buffer as ArrayBuffer),
       }};
+      cachedRuntime = rt;
+      return rt;
     }})();
   }}
   return runtimePromise;
@@ -328,7 +334,7 @@ export async function mlDsa65KeygenFromSeed(
   if (seed.byteLength !== ML_DSA_65_SEED_BYTES) {{
     throw new Error('ML-DSA-65 seed must be exactly 32 bytes');
   }}
-  const rt = await getPqWasmRuntime();
+  const rt = cachedRuntime ?? await getPqWasmRuntime();
   const seedOff = rt.baseOffset;
   const pkOff = seedOff + align16(ML_DSA_65_SEED_BYTES);
   const skOff = pkOff + align16(ML_DSA_65_PK_BYTES);
@@ -363,6 +369,10 @@ export async function mlDsa65GenerateKeypair(): Promise<{{
 }}
 
 export async function wipeMlDsa65SignCache(): Promise<void> {{
+  if (cachedRuntime) {{
+    cachedRuntime.exports.mldsa65_wipe_sign_cache();
+    return;
+  }}
   if (!runtimePromise) return;
   const rt = await runtimePromise;
   rt.exports.mldsa65_wipe_sign_cache();
@@ -383,7 +393,7 @@ export async function mlDsa65SignFromSeed(
   const hedge = rnd ?? crypto.getRandomValues(new Uint8Array(32));
   if (hedge.byteLength !== 32) throw new Error('ML-DSA-65 randomness must be 32 bytes');
 
-  const rt = await getPqWasmRuntime();
+  const rt = cachedRuntime ?? await getPqWasmRuntime();
   const seedOff = rt.baseOffset;
   const rndOff = seedOff + align16(ML_DSA_65_SEED_BYTES);
   const ctxOff = rndOff + align16(32);
@@ -431,7 +441,7 @@ export async function mlDsa65SignFromSk(
   const hedge = rnd ?? crypto.getRandomValues(new Uint8Array(32));
   if (hedge.byteLength !== 32) throw new Error('ML-DSA-65 randomness must be 32 bytes');
 
-  const rt = await getPqWasmRuntime();
+  const rt = cachedRuntime ?? await getPqWasmRuntime();
   const skOff = rt.baseOffset;
   const rndOff = skOff + align16(ML_DSA_65_SK_BYTES);
   const ctxOff = rndOff + align16(32);
@@ -480,7 +490,7 @@ export async function mlDsa65Verify(
   ) {{
     return false;
   }}
-  const rt = await getPqWasmRuntime();
+  const rt = cachedRuntime ?? await getPqWasmRuntime();
   const pkOff = rt.baseOffset;
   const sigOff = pkOff + align16(ML_DSA_65_PK_BYTES);
   const ctxOff = sigOff + align16(ML_DSA_65_SIG_BYTES);
@@ -503,7 +513,7 @@ export async function mlDsa65Verify(
 }}
 
 export async function sha384OnceWasm(bytes: Uint8Array): Promise<Uint8Array<ArrayBuffer>> {{
-  const rt = await getPqWasmRuntime();
+  const rt = cachedRuntime ?? await getPqWasmRuntime();
   const inOff = rt.baseOffset;
   const outOff = inOff + align16(Math.max(1, bytes.byteLength));
   const total = (outOff + align16(SHA_384_BYTES)) - rt.baseOffset;
@@ -532,7 +542,7 @@ export async function solvePowSha384BatchWasm(
   ) {{
     return null;
   }}
-  const rt = await getPqWasmRuntime();
+  const rt = cachedRuntime ?? await getPqWasmRuntime();
   const preOff = rt.baseOffset;
   const sufOff = preOff + align16(Math.max(1, prefix.byteLength));
   const total = (sufOff + align16(Math.max(1, suffix.byteLength))) - rt.baseOffset;

@@ -245,3 +245,32 @@ test('Phase 53: fused 3-pass NTT ML-DSA-65 speculative masking & SHA-384 PoW ski
     assert.equal(actual, expected, `Phase 53 skip_rounds=12 mismatch for ${tc.label}`)
   }
 })
+
+test('Wave 17F: 3-way hybrid SHA-384 PoW lowest-nonce tie-break & const-Block-1 wk1 parity', async () => {
+  // Exercise all 30 lane positions (SIMD lanes 0..19 + scalar lane 20..29) and const Block-1 wk1[0..79]
+  // at low difficulty (diff=2..4) so multiple lanes match within the same 30-nonce batch.
+  const cases: ReadonlyArray<{ prefix: Uint8Array; suffix: Uint8Array; start: number; count: number; diff: number; label: string }> = [
+    { prefix: utf8.encode('w17f-1blk:'), suffix: utf8.encode(':end'), start: 1000, count: 90, diff: 3, label: '1blk-30lane' },
+    { prefix: utf8.encode('w17f-1blk-tie:'), suffix: utf8.encode(':s'), start: 10000, count: 90, diff: 2, label: '1blk-tie' },
+    { prefix: utf8.encode('a'.repeat(108) + ':'), suffix: utf8.encode(':tail-12345678901234'), start: 1000, count: 90, diff: 3, label: '2blk-const-wk1' },
+    { prefix: utf8.encode('b'.repeat(118) + ':'), suffix: utf8.encode(':tail-12345678901234'), start: 1000, count: 90, diff: 2, label: '2blk-straddle-tie' },
+    { prefix: utf8.encode('c'.repeat(199) + ':'), suffix: utf8.encode(':tail-12345678901234'), start: 1000, count: 90, diff: 3, label: 'midstate-max220' },
+  ]
+  for (const tc of cases) {
+    // Sweep starting offsets across 30-nonce batch alignment boundaries
+    for (const shift of [0, 7, 19, 20, 29]) {
+      const start = tc.start + shift
+      let expected: number | null = null
+      for (let n = start; n < start + tc.count; n++) {
+        const h = createHash('sha384').update(tc.prefix).update(String(n)).update(tc.suffix).digest()
+        if ((h[0] >>> (8 - tc.diff)) === 0) {
+          expected = n
+          break
+        }
+      }
+      assert.ok(expected !== null, `expected match for ${tc.label}+${shift}`)
+      const actual = await solvePowSha384BatchWasm(tc.prefix, tc.suffix, start, tc.count, tc.diff)
+      assert.equal(actual, expected, `Wave 17F 3-way hybrid mismatch for ${tc.label}+${shift}`)
+    }
+  }
+})
