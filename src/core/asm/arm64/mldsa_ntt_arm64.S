@@ -74,62 +74,61 @@
     shsub   \b1\().4s, v29.4s, v31.4s
 .endm
 
-// -----------------------------------------------------------------------------
-// void fsus_mldsa_ntt_arm64(int32_t a[256], const int32_t* zetas, const int32_t* zetas_qinv)
-//   x0 = a[256], x1 = zetas[256] (FIPS 204 standard order, zetas[1..255]),
-//   x2 = zetas_qinv[256] ((int32_t)((uint32_t)zetas[k] * 58728449u))
-// -----------------------------------------------------------------------------
-    .globl SYM(fsus_mldsa_ntt_arm64)
-SYM(fsus_mldsa_ntt_arm64):
-    stp     d8,  d9,  [sp, #-64]!
-    stp     d10, d11, [sp, #16]
-    stp     d12, d13, [sp, #32]
-    stp     d14, d15, [sp, #48]
+// Shared macro: NTT layers 3..8 (len=32..1) in registers v0..v15 for block b=w11.
+// Reads x1=zetas, x2=zetas_qinv, v30=q. Clobbers x6, x7, w12, v16..v29, v31. Preserves x0, x3, x11, x14, x15.
+.macro DSA_NTT_L7_PAIR2 va, vb, vc, vd, zvec, zqvec
+    trn1    v16.2d, \va\().2d, \vb\().2d
+    trn2    v17.2d, \va\().2d, \vb\().2d
+    trn1    v18.2d, \vc\().2d, \vd\().2d
+    trn2    v19.2d, \vc\().2d, \vd\().2d
+    zip1    v24.4s, \zvec\().4s, \zvec\().4s
+    zip2    v25.4s, \zvec\().4s, \zvec\().4s
+    zip1    v26.4s, \zqvec\().4s, \zqvec\().4s
+    zip2    v27.4s, \zqvec\().4s, \zqvec\().4s
+    mul     v28.4s, v17.4s, v26.4s
+    mul     v29.4s, v19.4s, v27.4s
+    sqdmulh v24.4s, v17.4s, v24.4s
+    sqdmulh v25.4s, v19.4s, v25.4s
+    sqdmulh v26.4s, v28.4s, v30.s[0]
+    sqdmulh v27.4s, v29.4s, v30.s[0]
+    shsub   v28.4s, v24.4s, v26.4s
+    shsub   v29.4s, v25.4s, v27.4s
+    sub     v17.4s, v16.4s, v28.4s
+    add     v16.4s, v16.4s, v28.4s
+    sub     v19.4s, v18.4s, v29.4s
+    add     v18.4s, v18.4s, v29.4s
+    trn1    \va\().2d, v16.2d, v17.2d
+    trn2    \vb\().2d, v16.2d, v17.2d
+    trn1    \vc\().2d, v18.2d, v19.2d
+    trn2    \vd\().2d, v18.2d, v19.2d
+.endm
 
-    // Load q = 8380417 = 0x7FE001 into v30.4s
-    movz    w9, #0xE001
-    movk    w9, #0x007F, lsl #16
-    dup     v30.4s, w9
+.macro DSA_NTT_L8_PAIR2 va, vb, vc, vd
+    ld1     {v20.4s, v21.4s}, [x6], #32
+    ld1     {v22.4s, v23.4s}, [x7], #32
+    uzp1    v16.4s, \va\().4s, \vb\().4s
+    uzp2    v17.4s, \va\().4s, \vb\().4s
+    uzp1    v18.4s, \vc\().4s, \vd\().4s
+    uzp2    v19.4s, \vc\().4s, \vd\().4s
+    mul     v24.4s, v17.4s, v22.4s
+    mul     v28.4s, v19.4s, v23.4s
+    sqdmulh v25.4s, v17.4s, v20.4s
+    sqdmulh v29.4s, v19.4s, v21.4s
+    sqdmulh v26.4s, v24.4s, v30.s[0]
+    sqdmulh v31.4s, v28.4s, v30.s[0]
+    shsub   v27.4s, v25.4s, v26.4s
+    shsub   v24.4s, v29.4s, v31.4s
+    sub     v17.4s, v16.4s, v27.4s
+    add     v16.4s, v16.4s, v27.4s
+    sub     v19.4s, v18.4s, v24.4s
+    add     v18.4s, v18.4s, v24.4s
+    zip1    \va\().4s, v16.4s, v17.4s
+    zip2    \vb\().4s, v16.4s, v17.4s
+    zip1    \vc\().4s, v18.4s, v19.4s
+    zip2    \vd\().4s, v18.4s, v19.4s
+.endm
 
-    // Fused Layers 1 + 2 (len=128 + len=64) in ONE 4-quarter pass (halves memory traffic!).
-    // zetas[1..3] sit in v20.s[1..3] and zetas_qinv[1..3] sit in v21.s[1..3].
-    ldr     q20, [x1, #0]
-    ldr     q21, [x2, #0]
-    mov     x3, x0
-    add     x4, x0, #256
-    add     x5, x0, #512
-    add     x6, x0, #768
-    mov     w7, #8                      // 8 * 8 = 64 int32_t per quarter = 256 total
-    .p2align 4
-L_dsa_ntt_l12:
-    ld1     {v0.4s, v1.4s}, [x3]
-    ld1     {v2.4s, v3.4s}, [x4]
-    ld1     {v4.4s, v5.4s}, [x5]
-    ld1     {v6.4s, v7.4s}, [x6]
-    // Layer 1 (len = 128): zeta = zetas[1] (lane 1)
-    DSA_CT_BFLY2 v0, v4, v1, v5, v20, v21, 1, 1
-    DSA_CT_BFLY2 v2, v6, v3, v7, v20, v21, 1, 1
-    // Layer 2 (len = 64): zetas[2] (lane 2) & zetas[3] (lane 3)
-    DSA_CT_BFLY2 v0, v2, v1, v3, v20, v21, 2, 2
-    DSA_CT_BFLY2 v4, v6, v5, v7, v20, v21, 3, 3
-    st1     {v0.4s, v1.4s}, [x3], #32
-    st1     {v2.4s, v3.4s}, [x4], #32
-    st1     {v4.4s, v5.4s}, [x5], #32
-    st1     {v6.4s, v7.4s}, [x6], #32
-    subs    w7, w7, #1
-    b.ne    L_dsa_ntt_l12
-
-    // Layers 3..8 (len = 32, 16, 8, 4, 2, 1) fused IN-REGISTERS v0..v15 per 64-coeff block (4 blocks)!
-    // Block b in {0..3} starts at a + 256*b bytes (64 int32_t = 16 NEON regs v0..v15)
-    mov     x3, x0
-    mov     w11, #0
-L_dsa_ntt_fused:
-    mov     x4, x3
-    ld1     {v0.4s,  v1.4s,  v2.4s,  v3.4s},  [x4], #64
-    ld1     {v4.4s,  v5.4s,  v6.4s,  v7.4s},  [x4], #64
-    ld1     {v8.4s,  v9.4s,  v10.4s, v11.4s}, [x4], #64
-    ld1     {v12.4s, v13.4s, v14.4s, v15.4s}, [x4]
-
+.macro DSA_NTT_BLOCK_BODY
     // Layer 3 (len = 32): zetas[4 + b]
     add     w12, w11, #4
     ldr     s20, [x1, w12, uxtw #2]
@@ -180,34 +179,6 @@ L_dsa_ntt_fused:
     add     w12, w12, #64
     add     x6, x1, w12, uxtw #2
     add     x7, x2, w12, uxtw #2
-
-    .macro DSA_NTT_L7_PAIR2 va, vb, vc, vd, zvec, zqvec
-        trn1    v16.2d, \va\().2d, \vb\().2d
-        trn2    v17.2d, \va\().2d, \vb\().2d
-        trn1    v18.2d, \vc\().2d, \vd\().2d
-        trn2    v19.2d, \vc\().2d, \vd\().2d
-        zip1    v24.4s, \zvec\().4s, \zvec\().4s
-        zip2    v25.4s, \zvec\().4s, \zvec\().4s
-        zip1    v26.4s, \zqvec\().4s, \zqvec\().4s
-        zip2    v27.4s, \zqvec\().4s, \zqvec\().4s
-        mul     v28.4s, v17.4s, v26.4s
-        mul     v29.4s, v19.4s, v27.4s
-        sqdmulh v24.4s, v17.4s, v24.4s
-        sqdmulh v25.4s, v19.4s, v25.4s
-        sqdmulh v26.4s, v28.4s, v30.s[0]
-        sqdmulh v27.4s, v29.4s, v30.s[0]
-        shsub   v28.4s, v24.4s, v26.4s
-        shsub   v29.4s, v25.4s, v27.4s
-        sub     v17.4s, v16.4s, v28.4s
-        add     v16.4s, v16.4s, v28.4s
-        sub     v19.4s, v18.4s, v29.4s
-        add     v18.4s, v18.4s, v29.4s
-        trn1    \va\().2d, v16.2d, v17.2d
-        trn2    \vb\().2d, v16.2d, v17.2d
-        trn1    \vc\().2d, v18.2d, v19.2d
-        trn2    \vd\().2d, v18.2d, v19.2d
-    .endm
-
     ld1     {v20.4s, v21.4s}, [x6], #32
     ld1     {v22.4s, v23.4s}, [x7], #32
     DSA_NTT_L7_PAIR2 v0,  v1,  v2,  v3,  v20, v22
@@ -222,37 +193,81 @@ L_dsa_ntt_fused:
     add     w12, w12, #128
     add     x6, x1, w12, uxtw #2
     add     x7, x2, w12, uxtw #2
-
-    .macro DSA_NTT_L8_PAIR2 va, vb, vc, vd
-        ld1     {v20.4s, v21.4s}, [x6], #32
-        ld1     {v22.4s, v23.4s}, [x7], #32
-        uzp1    v16.4s, \va\().4s, \vb\().4s
-        uzp2    v17.4s, \va\().4s, \vb\().4s
-        uzp1    v18.4s, \vc\().4s, \vd\().4s
-        uzp2    v19.4s, \vc\().4s, \vd\().4s
-        mul     v24.4s, v17.4s, v22.4s
-        mul     v28.4s, v19.4s, v23.4s
-        sqdmulh v25.4s, v17.4s, v20.4s
-        sqdmulh v29.4s, v19.4s, v21.4s
-        sqdmulh v26.4s, v24.4s, v30.s[0]
-        sqdmulh v31.4s, v28.4s, v30.s[0]
-        shsub   v27.4s, v25.4s, v26.4s
-        shsub   v24.4s, v29.4s, v31.4s
-        sub     v17.4s, v16.4s, v27.4s
-        add     v16.4s, v16.4s, v27.4s
-        sub     v19.4s, v18.4s, v24.4s
-        add     v18.4s, v18.4s, v24.4s
-        zip1    \va\().4s, v16.4s, v17.4s
-        zip2    \vb\().4s, v16.4s, v17.4s
-        zip1    \vc\().4s, v18.4s, v19.4s
-        zip2    \vd\().4s, v18.4s, v19.4s
-    .endm
-
     DSA_NTT_L8_PAIR2 v0,  v1,  v2,  v3
     DSA_NTT_L8_PAIR2 v4,  v5,  v6,  v7
     DSA_NTT_L8_PAIR2 v8,  v9,  v10, v11
     DSA_NTT_L8_PAIR2 v12, v13, v14, v15
+.endm
 
+// -----------------------------------------------------------------------------
+// void fsus_mldsa_ntt_arm64(int32_t a[256], const int32_t* zetas, const int32_t* zetas_qinv)
+// void fsus_mldsa_ntt_out_arm64(int32_t dst[256], const int32_t src[256],
+//                               const int32_t* zetas, const int32_t* zetas_qinv)
+//   Out-of-place NTT eliminates duplicate y->y_hat writes in ML-DSA Sign!
+//   Supports dst == src safely (all 4 quarters read before written).
+// -----------------------------------------------------------------------------
+    .p2align 4
+    .globl SYM(fsus_mldsa_ntt_arm64)
+SYM(fsus_mldsa_ntt_arm64):
+    mov     x3, x2
+    mov     x2, x1
+    mov     x1, x0
+    .globl SYM(fsus_mldsa_ntt_out_arm64)
+SYM(fsus_mldsa_ntt_out_arm64):
+    stp     d8,  d9,  [sp, #-64]!
+    stp     d10, d11, [sp, #16]
+    stp     d12, d13, [sp, #32]
+    stp     d14, d15, [sp, #48]
+
+    // Load q = 8380417 = 0x7FE001 into v30.4s
+    movz    w13, #0xE001
+    movk    w13, #0x007F, lsl #16
+    dup     v30.4s, w13
+
+    // Fused Layers 1 + 2 (len=128 + len=64) reading from src (x1) -> dst (x0)!
+    ldr     q20, [x2, #0]
+    ldr     q21, [x3, #0]
+    mov     x8,  x1
+    add     x9,  x1, #256
+    add     x10, x1, #512
+    add     x11, x1, #768
+    mov     x4,  x0
+    add     x5,  x0, #256
+    add     x6,  x0, #512
+    add     x7,  x0, #768
+    mov     w12, #8                     // 8 * 8 = 64 int32_t per quarter = 256 total
+    .p2align 4
+L_dsa_ntt_l12:
+    ld1     {v0.4s, v1.4s}, [x8], #32
+    ld1     {v2.4s, v3.4s}, [x9], #32
+    ld1     {v4.4s, v5.4s}, [x10], #32
+    ld1     {v6.4s, v7.4s}, [x11], #32
+    // Layer 1 (len = 128): zeta = zetas[1] (lane 1)
+    DSA_CT_BFLY2 v0, v4, v1, v5, v20, v21, 1, 1
+    DSA_CT_BFLY2 v2, v6, v3, v7, v20, v21, 1, 1
+    // Layer 2 (len = 64): zetas[2] (lane 2) & zetas[3] (lane 3)
+    DSA_CT_BFLY2 v0, v2, v1, v3, v20, v21, 2, 2
+    DSA_CT_BFLY2 v4, v6, v5, v7, v20, v21, 3, 3
+    st1     {v0.4s, v1.4s}, [x4], #32
+    st1     {v2.4s, v3.4s}, [x5], #32
+    st1     {v4.4s, v5.4s}, [x6], #32
+    st1     {v6.4s, v7.4s}, [x7], #32
+    subs    w12, w12, #1
+    b.ne    L_dsa_ntt_l12
+
+    // Layers 3..8 (len = 32..1) fused IN-REGISTERS v0..v15 per 64-coeff block (4 blocks) on dst (x0)!
+    mov     x1, x2                      // zetas
+    mov     x2, x3                      // zetas_qinv
+    mov     x3, x0
+    mov     w11, #0
+    .p2align 4
+L_dsa_ntt_fused:
+    mov     x4, x3
+    ld1     {v0.4s,  v1.4s,  v2.4s,  v3.4s},  [x4], #64
+    ld1     {v4.4s,  v5.4s,  v6.4s,  v7.4s},  [x4], #64
+    ld1     {v8.4s,  v9.4s,  v10.4s, v11.4s}, [x4], #64
+    ld1     {v12.4s, v13.4s, v14.4s, v15.4s}, [x4]
+    DSA_NTT_BLOCK_BODY
     mov     x4, x3
     st1     {v0.4s,  v1.4s,  v2.4s,  v3.4s},  [x4], #64
     st1     {v4.4s,  v5.4s,  v6.4s,  v7.4s},  [x4], #64
@@ -262,6 +277,99 @@ L_dsa_ntt_fused:
     add     w11, w11, #1
     cmp     w11, #4
     b.ne    L_dsa_ntt_fused
+
+    ldp     d14, d15, [sp, #48]
+    ldp     d12, d13, [sp, #32]
+    ldp     d10, d11, [sp, #16]
+    ldp     d8,  d9,  [sp], #64
+    ret
+
+// -----------------------------------------------------------------------------
+// void fsus_mldsa_ntt_with_qinv_arm64(int32_t a[256], int32_t a_qinv[256],
+//                                     const int32_t* zetas, const int32_t* zetas_qinv)
+//   Fuses NTT(a) with a_qinv[i] = a[i] * qinv (eliminates 1 KiB reload of c_poly in Sign!).
+// -----------------------------------------------------------------------------
+    .p2align 4
+    .globl SYM(fsus_mldsa_ntt_with_qinv_arm64)
+SYM(fsus_mldsa_ntt_with_qinv_arm64):
+    stp     d8,  d9,  [sp, #-64]!
+    stp     d10, d11, [sp, #16]
+    stp     d12, d13, [sp, #32]
+    stp     d14, d15, [sp, #48]
+
+    mov     x15, x1                     // a_qinv (preserved across DSA_NTT_BLOCK_BODY)
+    movz    w13, #0xE001
+    movk    w13, #0x007F, lsl #16
+    dup     v30.4s, w13                 // q = 8380417
+    movz    w14, #0x2001
+    movk    w14, #0x0380, lsl #16       // qinv = 58728449 (preserved across DSA_NTT_BLOCK_BODY)
+
+    ldr     q20, [x2, #0]
+    ldr     q21, [x3, #0]
+    mov     x4,  x0
+    add     x5,  x0, #256
+    add     x6,  x0, #512
+    add     x7,  x0, #768
+    mov     w12, #8
+    .p2align 4
+L_dsa_ntt_qinv_l12:
+    ld1     {v0.4s, v1.4s}, [x4]
+    ld1     {v2.4s, v3.4s}, [x5]
+    ld1     {v4.4s, v5.4s}, [x6]
+    ld1     {v6.4s, v7.4s}, [x7]
+    DSA_CT_BFLY2 v0, v4, v1, v5, v20, v21, 1, 1
+    DSA_CT_BFLY2 v2, v6, v3, v7, v20, v21, 1, 1
+    DSA_CT_BFLY2 v0, v2, v1, v3, v20, v21, 2, 2
+    DSA_CT_BFLY2 v4, v6, v5, v7, v20, v21, 3, 3
+    st1     {v0.4s, v1.4s}, [x4], #32
+    st1     {v2.4s, v3.4s}, [x5], #32
+    st1     {v4.4s, v5.4s}, [x6], #32
+    st1     {v6.4s, v7.4s}, [x7], #32
+    subs    w12, w12, #1
+    b.ne    L_dsa_ntt_qinv_l12
+
+    mov     x1, x2                      // zetas
+    mov     x2, x3                      // zetas_qinv
+    mov     x3, x0
+    mov     w11, #0
+    .p2align 4
+L_dsa_ntt_qinv_fused:
+    mov     x4, x3
+    ld1     {v0.4s,  v1.4s,  v2.4s,  v3.4s},  [x4], #64
+    ld1     {v4.4s,  v5.4s,  v6.4s,  v7.4s},  [x4], #64
+    ld1     {v8.4s,  v9.4s,  v10.4s, v11.4s}, [x4], #64
+    ld1     {v12.4s, v13.4s, v14.4s, v15.4s}, [x4]
+    DSA_NTT_BLOCK_BODY
+    mov     x4, x3
+    st1     {v0.4s,  v1.4s,  v2.4s,  v3.4s},  [x4], #64
+    st1     {v4.4s,  v5.4s,  v6.4s,  v7.4s},  [x4], #64
+    st1     {v8.4s,  v9.4s,  v10.4s, v11.4s}, [x4], #64
+    st1     {v12.4s, v13.4s, v14.4s, v15.4s}, [x4]
+    dup     v28.4s, w14
+    mul     v0.4s,  v0.4s,  v28.4s
+    mul     v1.4s,  v1.4s,  v28.4s
+    mul     v2.4s,  v2.4s,  v28.4s
+    mul     v3.4s,  v3.4s,  v28.4s
+    mul     v4.4s,  v4.4s,  v28.4s
+    mul     v5.4s,  v5.4s,  v28.4s
+    mul     v6.4s,  v6.4s,  v28.4s
+    mul     v7.4s,  v7.4s,  v28.4s
+    st1     {v0.4s,  v1.4s,  v2.4s,  v3.4s},  [x15], #64
+    st1     {v4.4s,  v5.4s,  v6.4s,  v7.4s},  [x15], #64
+    mul     v8.4s,  v8.4s,  v28.4s
+    mul     v9.4s,  v9.4s,  v28.4s
+    mul     v10.4s, v10.4s, v28.4s
+    mul     v11.4s, v11.4s, v28.4s
+    mul     v12.4s, v12.4s, v28.4s
+    mul     v13.4s, v13.4s, v28.4s
+    mul     v14.4s, v14.4s, v28.4s
+    mul     v15.4s, v15.4s, v28.4s
+    st1     {v8.4s,  v9.4s,  v10.4s, v11.4s}, [x15], #64
+    st1     {v12.4s, v13.4s, v14.4s, v15.4s}, [x15], #64
+    add     x3, x3, #256
+    add     w11, w11, #1
+    cmp     w11, #4
+    b.ne    L_dsa_ntt_qinv_fused
 
     ldp     d14, d15, [sp, #48]
     ldp     d12, d13, [sp, #32]
@@ -940,13 +1048,13 @@ L_dsa_pw_sub_l78:
 
 // -----------------------------------------------------------------------------
 // void fsus_mldsa_invntt_decompose_pack_w1_arm64(
-//     int32_t w[256], int32_t w1[256], int32_t w0[256], uint8_t out_w1_128[128],
+//     int32_t w[256], int32_t w0[256], uint8_t out_w1_128[128],
 //     const int32_t* inv_zetas, const int32_t* inv_zetas_qinv)
 //   Fuses InvNTT L7+L8 directly into freeze + FIPS 204 Decompose + 4-bit w1 packing!
-//   Eliminates 1 KiB store + 1 KiB reload per poly across all 6 w[i] per Sign attempt.
-//   Zero x18 accesses; preserves x19..x20 and d8..d15.
+//   Eliminates 6 KiB w1[6][256] stack array + 288 st1 stores/attempt + x19/x20 spills!
+//   Zero x18 accesses; preserves d8..d15.
 // -----------------------------------------------------------------------------
-.macro DSA_DECOMPOSE_PAIR va, vb, pw1, pw0, ppack
+.macro DSA_DECOMPOSE_PAIR va, vb, pw0, ppack
     sshr    v16.4s, \va\().4s, #31
     sshr    v17.4s, \vb\().4s, #31
     and     v16.16b, v16.16b, v30.16b
@@ -975,7 +1083,6 @@ L_dsa_pw_sub_l78:
     and     v19.16b, v19.16b, v30.16b
     sub     v16.4s, v16.4s, v18.4s
     sub     v17.4s, v17.4s, v19.4s
-    st1     {v24.4s, v25.4s}, [\pw1], #32
     st1     {v16.4s, v17.4s}, [\pw0], #32
     uzp1    v26.4s, v24.4s, v25.4s
     uzp2    v27.4s, v24.4s, v25.4s
@@ -988,17 +1095,15 @@ L_dsa_pw_sub_l78:
     .p2align 4
     .globl SYM(fsus_mldsa_invntt_decompose_pack_w1_arm64)
 SYM(fsus_mldsa_invntt_decompose_pack_w1_arm64):
-    stp     x19, x20, [sp, #-80]!
-    stp     d8,  d9,  [sp, #16]
-    stp     d10, d11, [sp, #32]
-    stp     d12, d13, [sp, #48]
-    stp     d14, d15, [sp, #64]
+    stp     d8,  d9,  [sp, #-64]!
+    stp     d10, d11, [sp, #16]
+    stp     d12, d13, [sp, #32]
+    stp     d14, d15, [sp, #48]
 
-    mov     x8,  x1                     // w1 (preserved across DSA_INTT_BLOCK_BODY!)
-    mov     x15, x2                     // w0 (preserved across DSA_INTT_BLOCK_BODY!)
-    mov     x16, x3                     // out_w1_128 (preserved across DSA_INTT_BLOCK_BODY!)
-    mov     x1,  x4                     // inv_zetas
-    mov     x2,  x5                     // inv_zetas_qinv
+    mov     x15, x1                     // w0 (preserved across DSA_INTT_BLOCK_BODY!)
+    mov     x8,  x2                     // out_w1_128 (preserved across DSA_INTT_BLOCK_BODY!)
+    mov     x1,  x3                     // inv_zetas
+    mov     x2,  x4                     // inv_zetas_qinv
 
     movz    w10, #0xE001
     movk    w10, #0x007F, lsl #16
@@ -1049,16 +1154,13 @@ L_dsa_intt_dec_fused:
     add     x4,  x0,  #256
     add     x5,  x0,  #512
     add     x6,  x0,  #768
-    add     x9,  x8,  #256              // w1 quarters (x8, x9, x10, x11)
-    add     x10, x8,  #512
-    add     x11, x8,  #768
+    add     x9,  x8,  #32               // out_w1_128 quarters (x8, x9, x10, x11)
+    add     x10, x8,  #64
+    add     x11, x8,  #96
     mov     x12, x15                    // w0 quarters (x12, x13, x14, x15)
     add     x13, x12, #256
     add     x14, x12, #512
     add     x15, x12, #768
-    add     x17, x16, #32               // out_w1_128 quarters (x16, x17, x19, x20; NEVER x18!)
-    add     x19, x16, #64
-    add     x20, x16, #96
     mov     w7,  #8
     .p2align 4
 L_dsa_intt_dec_l78:
@@ -1067,18 +1169,168 @@ L_dsa_intt_dec_l78:
     add     x4, x4, #32
     add     x5, x5, #32
     add     x6, x6, #32
-    DSA_DECOMPOSE_PAIR v0, v1, x8,  x12, x16
-    DSA_DECOMPOSE_PAIR v2, v3, x9,  x13, x17
-    DSA_DECOMPOSE_PAIR v4, v5, x10, x14, x19
-    DSA_DECOMPOSE_PAIR v6, v7, x11, x15, x20
+    DSA_DECOMPOSE_PAIR v0, v1, x12, x8
+    DSA_DECOMPOSE_PAIR v2, v3, x13, x9
+    DSA_DECOMPOSE_PAIR v4, v5, x14, x10
+    DSA_DECOMPOSE_PAIR v6, v7, x15, x11
     subs    w7, w7, #1
     b.ne    L_dsa_intt_dec_l78
 
-    ldp     d14, d15, [sp, #64]
-    ldp     d12, d13, [sp, #48]
-    ldp     d10, d11, [sp, #32]
-    ldp     d8,  d9,  [sp, #16]
-    ldp     x19, x20, [sp], #80
+    ldp     d14, d15, [sp, #48]
+    ldp     d12, d13, [sp, #32]
+    ldp     d10, d11, [sp, #16]
+    ldp     d8,  d9,  [sp], #64
+    ret
+
+// -----------------------------------------------------------------------------
+// void fsus_mldsa_invntt_use_hint_pack_w1_arm64(
+//     int32_t w[256], const uint8_t hints[256], uint8_t out_w1_128[128],
+//     const int32_t* inv_zetas, const int32_t* inv_zetas_qinv)
+//   Fuses Verify InvNTT L7+L8 directly into freeze + Decompose + UseHint + 4-bit pack_w1!
+//   Eliminates 12 KiB L1d traffic (6 x 1 KiB store+reload) + 6 calls per Verify!
+// -----------------------------------------------------------------------------
+.macro DSA_USE_HINT_PAIR va, vb, phint, ppack
+    sshr    v16.4s, \va\().4s, #31
+    sshr    v17.4s, \vb\().4s, #31
+    and     v16.16b, v16.16b, v30.16b
+    and     v17.16b, v17.16b, v30.16b
+    add     v16.4s, \va\().4s, v16.4s
+    add     v17.4s, \vb\().4s, v17.4s
+    add     v18.4s, v16.4s, v8.4s
+    add     v19.4s, v17.4s, v8.4s
+    sshr    v18.4s, v18.4s, #7
+    sshr    v19.4s, v19.4s, #7
+    mov     v24.16b, v10.16b
+    mov     v25.16b, v10.16b
+    mla     v24.4s, v18.4s, v9.4s
+    mla     v25.4s, v19.4s, v9.4s
+    sshr    v24.4s, v24.4s, #22
+    sshr    v25.4s, v25.4s, #22
+    and     v24.16b, v24.16b, v11.16b
+    and     v25.16b, v25.16b, v11.16b
+    mls     v16.4s, v24.4s, v12.4s
+    mls     v17.4s, v25.4s, v12.4s
+    sub     v18.4s, v13.4s, v16.4s
+    sub     v19.4s, v13.4s, v17.4s
+    sshr    v18.4s, v18.4s, #31
+    sshr    v19.4s, v19.4s, #31
+    and     v18.16b, v18.16b, v30.16b
+    and     v19.16b, v19.16b, v30.16b
+    sub     v16.4s, v16.4s, v18.4s      // lo0
+    sub     v17.4s, v17.4s, v19.4s      // lo1
+    // UseHint: delta = (lo > 0 ? +1 : -1) = cmle(lo, #0) | 1; res = (h + (delta & hint_mask)) & 15
+    ldr     d26, [\phint], #8
+    cmtst   v26.8b, v26.8b, v26.8b
+    sxtl    v26.8h, v26.8b
+    sxtl    v28.4s, v26.4h              // hint_mask0
+    sxtl2   v29.4s, v26.8h              // hint_mask1
+    cmle    v16.4s, v16.4s, #0
+    cmle    v17.4s, v17.4s, #0
+    orr     v16.16b, v16.16b, v15.16b   // +1 if lo0 > 0 else -1
+    orr     v17.16b, v17.16b, v15.16b   // +1 if lo1 > 0 else -1
+    and     v16.16b, v16.16b, v28.16b
+    and     v17.16b, v17.16b, v29.16b
+    add     v24.4s, v24.4s, v16.4s
+    add     v25.4s, v25.4s, v17.4s
+    and     v24.16b, v24.16b, v11.16b
+    and     v25.16b, v25.16b, v11.16b
+    uzp1    v26.4s, v24.4s, v25.4s
+    uzp2    v27.4s, v24.4s, v25.4s
+    shl     v27.4s, v27.4s, #4
+    orr     v26.16b, v26.16b, v27.16b
+    tbl     v26.8b, {v26.16b}, v14.8b
+    str     s26, [\ppack], #4
+.endm
+
+    .p2align 4
+    .globl SYM(fsus_mldsa_invntt_use_hint_pack_w1_arm64)
+SYM(fsus_mldsa_invntt_use_hint_pack_w1_arm64):
+    stp     d8,  d9,  [sp, #-64]!
+    stp     d10, d11, [sp, #16]
+    stp     d12, d13, [sp, #32]
+    stp     d14, d15, [sp, #48]
+
+    mov     x15, x1                     // hints (preserved across DSA_INTT_BLOCK_BODY!)
+    mov     x8,  x2                     // out_w1_128 (preserved across DSA_INTT_BLOCK_BODY!)
+    mov     x1,  x3                     // inv_zetas
+    mov     x2,  x4                     // inv_zetas_qinv
+
+    movz    w10, #0xE001
+    movk    w10, #0x007F, lsl #16
+    dup     v30.4s, w10
+
+    mov     x3, x0
+    mov     w11, #0
+    .p2align 4
+L_dsa_intt_uh_fused:
+    mov     x4, x3
+    ld1     {v0.4s,  v1.4s,  v2.4s,  v3.4s},  [x4], #64
+    ld1     {v4.4s,  v5.4s,  v6.4s,  v7.4s},  [x4], #64
+    ld1     {v8.4s,  v9.4s,  v10.4s, v11.4s}, [x4], #64
+    ld1     {v12.4s, v13.4s, v14.4s, v15.4s}, [x4]
+    DSA_INTT_BLOCK_BODY
+    mov     x4, x3
+    st1     {v0.4s,  v1.4s,  v2.4s,  v3.4s},  [x4], #64
+    st1     {v4.4s,  v5.4s,  v6.4s,  v7.4s},  [x4], #64
+    st1     {v8.4s,  v9.4s,  v10.4s, v11.4s}, [x4], #64
+    st1     {v12.4s, v13.4s, v14.4s, v15.4s}, [x4]
+    add     x3, x3, #256
+    add     w11, w11, #1
+    cmp     w11, #4
+    b.ne    L_dsa_intt_uh_fused
+
+    ldr     q20, [x1, #1008]
+    ldr     q21, [x2, #1008]
+    mov     w9,  #127
+    dup     v8.4s,  w9
+    mov     w9,  #1025
+    dup     v9.4s,  w9
+    movz    w9,  #0x0020, lsl #16       // 1 << 21
+    dup     v10.4s, w9
+    mov     w9,  #15
+    dup     v11.4s, w9
+    movz    w9,  #0xFE00
+    movk    w9,  #0x0007, lsl #16       // 2 * gamma2 = 523776
+    dup     v12.4s, w9
+    movz    w9,  #0xF000
+    movk    w9,  #0x003F, lsl #16       // (q - 1) / 2 = 4190208
+    dup     v13.4s, w9
+    movz    w9,  #0x0400
+    movk    w9,  #0x0C08, lsl #16       // {0, 4, 8, 12}
+    fmov    s14, w9
+    mov     w9,  #1
+    dup     v15.4s, w9                  // 1 for delta = cmle(lo, 0) | 1
+
+    mov     x3,  x0                     // w quarters
+    add     x4,  x0,  #256
+    add     x5,  x0,  #512
+    add     x6,  x0,  #768
+    add     x9,  x8,  #32               // out_w1_128 quarters (x8, x9, x10, x11)
+    add     x10, x8,  #64
+    add     x11, x8,  #96
+    mov     x12, x15                    // hints quarters (x12, x13, x14, x15)
+    add     x13, x12, #64
+    add     x14, x12, #128
+    add     x15, x12, #192
+    mov     w7,  #8
+    .p2align 4
+L_dsa_intt_uh_l78:
+    DSA_INTT_L78_CORE
+    add     x3, x3, #32
+    add     x4, x4, #32
+    add     x5, x5, #32
+    add     x6, x6, #32
+    DSA_USE_HINT_PAIR v0, v1, x12, x8
+    DSA_USE_HINT_PAIR v2, v3, x13, x9
+    DSA_USE_HINT_PAIR v4, v5, x14, x10
+    DSA_USE_HINT_PAIR v6, v7, x15, x11
+    subs    w7, w7, #1
+    b.ne    L_dsa_intt_uh_l78
+
+    ldp     d14, d15, [sp, #48]
+    ldp     d12, d13, [sp, #32]
+    ldp     d10, d11, [sp, #16]
+    ldp     d8,  d9,  [sp], #64
     ret
 
 // -----------------------------------------------------------------------------

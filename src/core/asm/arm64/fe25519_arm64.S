@@ -143,29 +143,29 @@ SYM(fsus_fe25519_mul_arm64):
     ret
 
 // Macro: symmetric squaring (10+4 mul/umulh) + 1-cycle parallel extr doubling + bit-63 fold.
-// Requires x17 = #38. Input/Output: (x3..x6). Clobbers x1, x7..x16. Preserves x0, x2, x17, x19..x28.
-.macro FE25519_SQ_BODY_REGS
-    mul     x8,  x3, x4
-    umulh   x15, x3, x4
-    mul     x1,  x3, x5
-    umulh   x16, x3, x5
+// Requires x17 = #38. Input/Output: (a0..a3). Clobbers x1, x7..x16. Preserves x0, x2, x17, other regs!
+.macro FE25519_SQ_BODY_REGS a0=x3, a1=x4, a2=x5, a3=x6
+    mul     x8,  \a0, \a1
+    umulh   x15, \a0, \a1
+    mul     x1,  \a0, \a2
+    umulh   x16, \a0, \a2
     adds    x9,  x1, x15
-    mul     x1,  x3, x6
-    umulh   x15, x3, x6
+    mul     x1,  \a0, \a3
+    umulh   x15, \a0, \a3
     adcs    x10, x1, x16
     adc     x11, x15, xzr
 
-    mul     x1,  x4, x5
-    umulh   x16, x4, x5
-    mul     x15, x4, x6
+    mul     x1,  \a1, \a2
+    umulh   x16, \a1, \a2
+    mul     x15, \a1, \a3
     adds    x10, x10, x1
     adcs    x11, x11, x15
     adc     x12, xzr, xzr
-    umulh   x15, x4, x6
-    mul     x1,  x5, x6
+    umulh   x15, \a1, \a3
+    mul     x1,  \a2, \a3
     adds    x11, x11, x16
     adc     x12, x12, x15
-    umulh   x15, x5, x6
+    umulh   x15, \a2, \a3
     adds    x12, x12, x1
     adc     x13, x15, xzr
 
@@ -179,50 +179,50 @@ SYM(fsus_fe25519_mul_arm64):
     lsl     x8,  x8,  #1
 
     // Add 4 diagonal squares a[0..3]^2
-    mul     x7,  x3, x3
-    umulh   x1,  x3, x3
-    mul     x15, x4, x4
-    umulh   x16, x4, x4
+    mul     x7,  \a0, \a0
+    umulh   x1,  \a0, \a0
+    mul     x15, \a1, \a1
+    umulh   x16, \a1, \a1
     adds    x8,  x8,  x1
     adcs    x9,  x9,  x15
-    mul     x1,  x5, x5
-    umulh   x15, x5, x5
+    mul     x1,  \a2, \a2
+    umulh   x15, \a2, \a2
     adcs    x10, x10, x16
     adcs    x11, x11, x1
-    mul     x16, x6, x6
-    umulh   x1,  x6, x6
+    mul     x16, \a3, \a3
+    umulh   x1,  \a3, \a3
     adcs    x12, x12, x15
     adcs    x13, x13, x16
     adc     x14, x14, x1
 
     // Fold upper 256 bits * 38 into lower 256 bits
-    mul     x3,  x11, x17
+    mul     \a0, x11, x17
     umulh   x15, x11, x17
-    mul     x4,  x12, x17
+    mul     \a1, x12, x17
     umulh   x16, x12, x17
-    mul     x5,  x13, x17
+    mul     \a2, x13, x17
     umulh   x11, x13, x17
-    mul     x6,  x14, x17
+    mul     \a3, x14, x17
     umulh   x12, x14, x17
-    adds    x7,  x7,  x3
-    adcs    x8,  x8,  x4
-    adcs    x9,  x9,  x5
-    adcs    x10, x10, x6
+    adds    x7,  x7,  \a0
+    adcs    x8,  x8,  \a1
+    adcs    x9,  x9,  \a2
+    adcs    x10, x10, \a3
     adc     x1,  xzr, xzr
     adds    x8,  x8,  x15
     adcs    x9,  x9,  x16
     adcs    x10, x10, x11
     adc     x1,  x1,  x12
 
-    // Bit-63 fold directly into (x3..x6)
+    // Bit-63 fold directly into (a0..a3)
     extr    x1,  x1,  x10, #63
     and     x10, x10, #0x7FFFFFFFFFFFFFFF
     add     x15, x1,  x1,  lsl #1
     add     x15, x15, x1,  lsl #4
-    adds    x3,  x7,  x15
-    adcs    x4,  x8,  xzr
-    adcs    x5,  x9,  xzr
-    adc     x6,  x10, xzr
+    adds    \a0, x7,  x15
+    adcs    \a1, x8,  xzr
+    adcs    \a2, x9,  xzr
+    adc     \a3, x10, xzr
 .endm
 
 // -----------------------------------------------------------------------------
@@ -702,33 +702,25 @@ SYM(fsus_fe25519_pow22523_arm64):
     ret
 
 // Internal leaf: outA (x0) = sqn(inA=x1, count=x2) AND outR (x19) = sqn(inR=x20, count=x2)
+// 100% register-resident dual-stream squaring: lane A in (x3..x6), lane B in (x21, x22, x27, x28)!
+// ZERO memory loads/stores inside the loop; preserves x23..x26!
     .p2align 4
 L_fe25519_sqn_x2_in:
     ldp     x3,  x4,  [x1, #0]
     ldp     x5,  x6,  [x1, #16]
-    stp     x3,  x4,  [x0, #0]
-    stp     x5,  x6,  [x0, #16]
-    ldp     x3,  x4,  [x20, #0]
-    ldp     x5,  x6,  [x20, #16]
-    stp     x3,  x4,  [x19, #0]
-    stp     x5,  x6,  [x19, #16]
+    ldp     x21, x22, [x20, #0]
+    ldp     x27, x28, [x20, #16]
     mov     x17, #38
     .p2align 4
 L_sqn_x2_loop:
-    ldp     x3,  x4,  [x0, #0]
-    ldp     x5,  x6,  [x0, #16]
-    FE25519_SQ_BODY_REGS
-    stp     x3,  x4,  [x0, #0]
-    stp     x5,  x6,  [x0, #16]
-
-    ldp     x3,  x4,  [x19, #0]
-    ldp     x5,  x6,  [x19, #16]
-    FE25519_SQ_BODY_REGS
-    stp     x3,  x4,  [x19, #0]
-    stp     x5,  x6,  [x19, #16]
-
+    FE25519_SQ_BODY_REGS x3,  x4,  x5,  x6
+    FE25519_SQ_BODY_REGS x21, x22, x27, x28
     subs    x2,  x2,  #1
     b.ne    L_sqn_x2_loop
+    stp     x3,  x4,  [x0, #0]
+    stp     x5,  x6,  [x0, #16]
+    stp     x21, x22, [x19, #0]
+    stp     x27, x28, [x19, #16]
     ret
 
 .macro POW2_MUL_X2 dstA, aA, bA, dstR, aR, bR
