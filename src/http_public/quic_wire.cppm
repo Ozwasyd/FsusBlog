@@ -11,7 +11,8 @@ inline constexpr std::size_t ServerConnectionIdLen = 8;
 inline constexpr std::uint64_t MaxVarInt = (1ULL << 62) - 1ULL;
 inline constexpr std::size_t MinInitialDatagramBytes = 1200;
 inline constexpr std::size_t DefaultMaxUdpPayload = 1232;
-inline constexpr std::size_t MaxUdpDatagramBytes = 1500;
+inline constexpr std::size_t LocalMaxUdpPayload = 8940;
+inline constexpr std::size_t MaxUdpDatagramBytes = 8960;
 inline constexpr std::size_t AeadTagSize = 16;
 
 // RFC 9000 §20.1 Transport Error Codes

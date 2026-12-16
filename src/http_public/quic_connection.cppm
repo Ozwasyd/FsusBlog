@@ -119,6 +119,7 @@ struct QuicConnectionConfig {
     std::uint64_t max_concurrent_uni_streams = 16;
     bool adaptive_transport = true;
     bool async_client_hello = false; // Server only: stage complete ClientHello for off-reactor PQ-TLS worker
+    std::size_t max_udp_payload_size = LocalMaxUdpPayload; // Local advertised RFC 9000 §18.2 max_udp_payload_size
     std::optional<tls::Tls13SessionTicket> resumption_ticket; // Client-only optional stateless psk_dhe_ke ticket
 };
 
@@ -338,6 +339,7 @@ public:
     [[nodiscard]] bool resumed_psk() const noexcept;
     [[nodiscard]] std::optional<tls::Tls13SessionTicket> take_received_ticket() noexcept;
     [[nodiscard]] QuicConnectionStats stats() const noexcept;
+    [[nodiscard]] std::size_t max_datagram_size() const noexcept { return max_datagram_size_; }
     [[nodiscard]] std::uint64_t target_stream_recv_window() const noexcept { return target_stream_recv_window_; }
     [[nodiscard]] std::uint64_t target_conn_recv_window() const noexcept { return target_conn_recv_window_; }
     [[nodiscard]] std::uint64_t take_bdp_window_grows() noexcept { return std::exchange(bdp_window_grows_delta_, 0); }
@@ -926,7 +928,8 @@ private:
     std::array<std::uint8_t, NumSpaces> probe_packets_{};
 
     std::size_t max_datagram_size_ = 1200;
-    std::size_t pmtud_target_ = DefaultMaxUdpPayload;
+    std::size_t pmtud_max_target_ = DefaultMaxUdpPayload;
+    std::size_t pmtud_probe_size_ = 0;
     std::optional<std::uint64_t> pmtud_probe_pn_;
     std::uint8_t pmtud_state_ = 0; // 0=idle, 1=probing, 2=confirmed, 3=failed
     RawByteBuf spare_tx_buf_{};
@@ -963,8 +966,8 @@ private:
 
     void init_common(std::int64_t now_ns);
     void apply_peer_transport_params(const TransportParameters& tp);
-    void record_rx_pn(PnSpace space, std::uint64_t pn, bool ack_eliciting, std::int64_t now_ns);
-    [[nodiscard]] bool process_decrypted_payload(PnSpace space, const ConnectionId& dcid, std::span<const std::uint8_t> payload, std::int64_t now_ns, bool& out_ack_eliciting);
+    void record_rx_pn(PnSpace space, std::uint64_t pn, bool ack_eliciting, std::uint8_t ack_urgency, std::size_t payload_len, std::int64_t now_ns);
+    [[nodiscard]] bool process_decrypted_payload(PnSpace space, const ConnectionId& dcid, std::span<const std::uint8_t> payload, std::int64_t now_ns, bool& out_ack_eliciting, std::uint8_t& out_ack_urgency);
     [[nodiscard]] bool apply_server_tls_output(TlsHandshakeOutput& tout);
     [[nodiscard]] bool on_crypto_frame(PnSpace space, std::uint64_t offset, std::span<const std::uint8_t> data, std::int64_t now_ns);
     [[nodiscard]] bool on_stream_frame(const ParsedFrame& f, std::int64_t now_ns);
@@ -1011,7 +1014,8 @@ private:
                                                  std::int64_t now_ns, std::size_t min_packet_bytes, bool& out_ack_eliciting,
                                                  bool defer_hp = false, std::size_t* out_pn_offset = nullptr,
                                                  std::size_t* out_pn_len = nullptr);
-    [[nodiscard]] std::size_t build_pmtud_probe(std::span<std::uint8_t> dst, std::int64_t now_ns,
+    [[nodiscard]] std::size_t next_pmtud_probe_target(std::size_t slot_cap) const noexcept;
+    [[nodiscard]] std::size_t build_pmtud_probe(std::span<std::uint8_t> dst, std::size_t target_size, std::int64_t now_ns,
                                                 bool defer_hp, std::size_t* out_pn_offset, std::size_t* out_pn_len);
     [[nodiscard]] std::size_t find_stream_slot(std::uint64_t stream_id) const noexcept;
     [[nodiscard]] StreamState* find_stream(std::uint64_t stream_id) noexcept;

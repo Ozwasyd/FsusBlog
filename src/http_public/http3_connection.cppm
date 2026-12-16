@@ -319,9 +319,14 @@ public:
     [[nodiscard]] bool on_datagram(std::span<const std::uint8_t> datagram, std::int64_t now_ns);
     // The caller owns the receive slot. QUIC may unprotect the packet in place.
     [[nodiscard]] bool on_datagram_inplace(std::span<std::uint8_t> datagram, std::int64_t now_ns);
+    [[nodiscard]] bool on_datagrams_1rtt_batch(std::span<const std::span<std::uint8_t>> datagrams, std::int64_t now_ns);
     std::size_t poll_transmit(std::int64_t now_ns,
                               quic::QuicConnection::DatagramSinkRef sink,
                               std::size_t max_datagrams = 64);
+    std::size_t poll_transmit_direct_batched(std::int64_t now_ns,
+                                             quic::QuicConnection::DirectSlotAcquireRef acquire_slot,
+                                             quic::QuicConnection::DirectSlotCommitRef commit_slot,
+                                             std::size_t max_datagrams = 64);
     void on_timeout(std::int64_t now_ns) { quic_.on_timeout(now_ns); }
     [[nodiscard]] std::int64_t next_deadline_ns() const noexcept { return quic_.next_deadline_ns(); }
 
@@ -401,6 +406,7 @@ private:
     void ensure_local_uni_streams();
     [[nodiscard]] bool finish_datagram();
     void process_events();
+    static std::size_t direct_stream_rx_cb(void* ctx, std::uint64_t sid, std::span<const std::uint8_t> data);
 };
 
 } // namespace fsus::http3

@@ -3864,9 +3864,11 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
             // Bound synchronous encryption per drive. Level-triggered writable
             // readiness will resume large bodies after other sockets get a turn.
             constexpr unsigned TlsBurstsPerTurn = 4;
-            // Recheck the poller sooner when only a bulk writer was ready.
-            // In a mixed batch reads run first, so allow the full write turn.
-            unsigned http1_burst_limit = TlsBurstsPerTurn - 1;
+            // Recheck the poller sooner only during real multi-socket contention
+            // (not merely when idle keep-alive connections exist).
+            unsigned http1_burst_limit = TlsBurstsPerTurn;
+            unsigned h2_burst_limit = TlsBurstsPerTurn;
+            std::int64_t last_tls_contention_ns = 0;
             auto flush_h2_output = [&](ConnState& cs, std::int64_t now_ns,
                                        unsigned* bursts_left = nullptr) -> http2::WriteResult {
                 auto& h2 = *cs.h2;
@@ -4459,7 +4461,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     return offload_h2_stream(cs, stream_id, request, std::move(matched), now_ns, false, WorkerLane::General);
                 };
 
-                unsigned bursts_left = TlsBurstsPerTurn;
+                unsigned bursts_left = h2_burst_limit;
                 auto flush_output = [&]() -> http2::WriteResult {
                     return flush_h2_output(cs, now_ns, &bursts_left);
                 };
@@ -4974,11 +4976,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                                 https,
                                 std::move(item.resp),
                             });
-                            try {
-                                if (!drive_h2(*cs, false, false, now_ns)) close_conn(cs->fd);
-                            } catch (...) {
-                                close_conn(cs->fd);
-                            }
+                            if (!drive_h2(*cs, false, false, now_ns)) close_conn(cs->fd);
                             return;
                         }
                         cs->in_flight_async = false;
@@ -5083,14 +5081,10 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     });
                     for (auto* cs : std::span(ready).first(count)) {
                         const auto fd = cs->fd;
-                        try {
-                            if (cs->h2) {
-                                cs->h2->file_read_ready_for_drive = false;
-                                if (!drive_h2(*cs, false, false, now_ns)) close_conn(fd);
-                            } else if (!try_flush_http(*cs, now_ns) || !process_http_requests(*cs, now_ns)) {
-                                close_conn(fd);
-                            }
-                        } catch (...) {
+                        if (cs->h2) {
+                            cs->h2->file_read_ready_for_drive = false;
+                            if (!drive_h2(*cs, false, false, now_ns)) close_conn(fd);
+                        } else if (!try_flush_http(*cs, now_ns) || !process_http_requests(*cs, now_ns)) {
                             close_conn(fd);
                         }
                     }
@@ -5105,11 +5099,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     if (cs->protocol == ConnProtocol::Http2 && cs->h2) {
                         if (cs->h2->next_send_wake_ns != pe.due_ns) continue;
                         cs->h2->next_send_wake_ns = 0;
-                        try {
-                            if (!drive_h2(*cs, false, false, now_ns)) close_conn(pe.fd);
-                        } catch (...) {
-                            close_conn(pe.fd);
-                        }
+                        if (!drive_h2(*cs, false, false, now_ns)) close_conn(pe.fd);
                         continue;
                     }
                     if (!cs->has_active_resp || cs->sendfile_next_ns != pe.due_ns) {
@@ -5253,15 +5243,21 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 if (nev == 0) continue;
 
                 if (tls_scratch) {
-                    // Reset burst quantum every turn to avoid permanent HoL latching on mixed bulk+probe workloads.
-                    if (conns.active_fds.size() <= 1) {
-                        http1_burst_limit = TlsBurstsPerTurn;
-                    } else if (nev > 1) {
+                    // Use real multi-socket contention (nev > 1 within the last 5 ms) instead of
+                    // total open keep-alive count so solo bulk transfers with idle peers keep full
+                    // 4x64 KiB bursts while active mixed bulk+probe workloads yield every 64 KiB.
+                    if (nev > 1) {
+                        last_tls_contention_ns = now_ns;
                         // Every event still runs once, including write-only continuations, with reads prioritized first.
                         std::partition(evs.begin(), evs.begin() + nev, [](const auto& ev) { return ev.readable; });
-                        http1_burst_limit = 2;
-                    } else {
                         http1_burst_limit = 1;
+                        h2_burst_limit = 1;
+                    } else if (last_tls_contention_ns != 0 && (now_ns - last_tls_contention_ns) < 5'000'000LL) {
+                        http1_burst_limit = 1;
+                        h2_burst_limit = 1;
+                    } else {
+                        http1_burst_limit = TlsBurstsPerTurn;
+                        h2_burst_limit = TlsBurstsPerTurn;
                     }
                 }
                 for (std::size_t ei = 0; ei < nev; ++ei) {
@@ -5382,11 +5378,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     }
 
                     if (cs.protocol == ConnProtocol::Http2 && cs.h2) {
-                        try {
-                            if (!drive_h2(cs, ev_readable, ev_writable, now_ns)) {
-                                close_conn(cfd);
-                            }
-                        } catch (...) {
+                        if (!drive_h2(cs, ev_readable, ev_writable, now_ns)) {
                             close_conn(cfd);
                         }
                         continue;
@@ -5639,12 +5631,8 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                                     const auto begin_sink = [&](auto header, auto payload, const http2::Connection::Owner& owner) {
                                         return cs.h2->output.push(header, payload, owner);
                                     };
-                                    try {
-                                        if (!cs.h2->connection.begin(begin_sink) ||
-                                            !drive_h2(cs, false, false, now_ns)) {
-                                            close_conn(cfd);
-                                        }
-                                    } catch (...) {
+                                    if (!cs.h2->connection.begin(begin_sink) ||
+                                        !drive_h2(cs, false, false, now_ns)) {
                                         close_conn(cfd);
                                     }
                                     continue;
@@ -5735,12 +5723,8 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             const auto begin_sink = [&](auto header, auto payload, const http2::Connection::Owner& owner) {
                                 return cs.h2->output.push(header, payload, owner);
                             };
-                            try {
-                                if (!cs.h2->connection.begin(begin_sink) ||
-                                    !drive_h2(cs, false, false, now_ns)) {
-                                    close_conn(cfd);
-                                }
-                            } catch (...) {
+                            if (!cs.h2->connection.begin(begin_sink) ||
+                                !drive_h2(cs, false, false, now_ns)) {
                                 close_conn(cfd);
                             }
                             continue;
@@ -5755,7 +5739,8 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         }
                     }
                 }
-                http1_burst_limit = TlsBurstsPerTurn - 1;
+                http1_burst_limit = TlsBurstsPerTurn;
+                h2_burst_limit = TlsBurstsPerTurn;
                 // kqueue may have separate read/write events for one descriptor.
                 // Process both before accept can recycle a socket number.
                 if (accept_ready) {
@@ -5851,7 +5836,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
         struct ForwardedH3Datagram {
             sys::UdpEndpoint from{};
             std::uint16_t len = 0;
-            std::array<std::uint8_t, 2048> data{};
+            std::array<std::uint8_t, quic::MaxUdpDatagramBytes> data{};
         };
         struct alignas(kCacheLine) H3ReactorCtx {
             sys::EventPoller poller{sys::EventPoller::WakeMode::RecheckQueues};
@@ -6047,7 +6032,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                 };
 
                 // The fixed slots are only touched when receive coalescing is unavailable.
-                auto rx_storage = std::make_unique_for_overwrite<std::array<std::uint8_t, 2048>[]>(kBatch);
+                auto rx_storage = std::make_unique_for_overwrite<std::array<std::uint8_t, quic::MaxUdpDatagramBytes>[]>(kBatch);
                 std::array<std::uint8_t*, kBatch> rx_ptrs{};
                 for (std::size_t i = 0; i < kBatch; ++i) rx_ptrs[i] = rx_storage[i].data();
                 std::array<sys::UdpPacketMeta, kBatch> rx_meta{};
@@ -6137,7 +6122,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         peer.scheduled_deadline_ns = 0;
                     }
                 };
-                auto schedule_peer_timer = [&](H3PeerState* peer) noexcept {
+                auto schedule_peer_timer = [&](H3PeerState* peer, std::int64_t now_ns) noexcept {
                     if (!peer || !peer->alive || peer->conn.is_closed()) {
                         if (peer) remove_peer_timer(*peer);
                         return;
@@ -6154,6 +6139,11 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                         heap_sift_up(peer->timer_idx);
                     } else if (dl != peer->scheduled_deadline_ns) {
                         const std::int64_t old_dl = peer->scheduled_deadline_ns;
+                        // Coalesce sliding idle-only deadline extensions (when old_dl is >= 1 s away and
+                        // moved forward by < 5 s) to eliminate per-packet binary-heap sift-downs.
+                        if (dl > old_dl && old_dl >= now_ns + 1'000'000'000LL && (dl - old_dl) < 5'000'000'000LL) {
+                            return;
+                        }
                         peer->scheduled_deadline_ns = dl;
                         if (dl < old_dl) heap_sift_up(peer->timer_idx);
                         else heap_sift_down(peer->timer_idx);
@@ -6356,7 +6346,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                     if (n && sender.commit(n, from)) {
                         peer.last_probe_pn = packet->number;
                         peer.next_probe_ns = now_ns + 25'000'000LL;
-                        schedule_peer_timer(&peer);
+                        schedule_peer_timer(&peer, now_ns);
                     }
                     return false;
                 };
@@ -6414,7 +6404,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             if (!was_established && peer->conn.is_established()) register_spare_cid(*peer);
                             flush_peer(*peer, now_ns);
                             if (peer->conn.is_closed()) erase_peer(peer);
-                            else schedule_peer_timer(peer);
+                            else schedule_peer_timer(peer, now_ns);
                         });
                         flush_tx_batch();
                     }
@@ -6434,7 +6424,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             recycle_h3_req(item.req_ptr);
                             flush_peer(*peer, now_ns);
                             if (peer->conn.is_closed()) erase_peer(peer);
-                            else schedule_peer_timer(peer);
+                            else schedule_peer_timer(peer, now_ns);
                         });
                         flush_tx_batch();
                     }
@@ -6469,7 +6459,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                                         pending->first_packet, now_ns, dispatch, on_reset, read_file, false)) {
                                     flush_peer(*peer, now_ns);
                                     if (peer->conn.is_closed()) erase_peer(peer);
-                                    else schedule_peer_timer(peer);
+                                    else schedule_peer_timer(peer, now_ns);
                                     return;
                                 }
                             }
@@ -6479,7 +6469,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                                 if (!was_established && peer->conn.is_established()) register_spare_cid(*peer);
                                 flush_peer(*peer, now_ns);
                                 if (peer->conn.is_closed()) erase_peer(peer);
-                                else schedule_peer_timer(peer);
+                                else schedule_peer_timer(peer, now_ns);
                             }
                         });
                         flush_tx_batch();
@@ -6573,7 +6563,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             // Cross-shard 1-RTT/Handshake forwarding on multi-socket SO_REUSEPORT connection migration
                             if (h3_shards > 1 && hdr.dcid.len == kLocalCidLen &&
                                 (hdr.type == quic::PacketType::OneRtt || hdr.type == quic::PacketType::Handshake) &&
-                                dg.size() <= 2048) {
+                                dg.size() <= quic::MaxUdpDatagramBytes) {
                                 const std::size_t owner = decode_cid_owner(hdr.dcid);
                                 if (owner < h3_shards && owner != h3_idx) {
                                     ForwardedH3Datagram fwd{};
@@ -6662,7 +6652,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             }
                             flush_peer(*p, now_ns, false, can_receive_again ? &receive_again : nullptr);
                             if (p->conn.is_closed()) erase_peer(p);
-                            else schedule_peer_timer(p);
+                            else schedule_peer_timer(p, now_ns);
                         }
                         flush_tx_batch();
                         if (would_block) break;
@@ -6693,7 +6683,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             H3PeerState* peer = responding_peers[ri];
                             flush_peer(*peer, now_ns);
                             if (peer->conn.is_closed()) erase_peer(peer);
-                            else schedule_peer_timer(peer);
+                            else schedule_peer_timer(peer, now_ns);
                         }
                         flush_tx_batch();
                     }
@@ -6712,7 +6702,7 @@ void HttpServer::bind_and_start(std::string_view host, std::uint16_t port, std::
                             if (peer->conn.is_closed()) {
                                 erase_peer(peer);
                             } else {
-                                schedule_peer_timer(peer);
+                                schedule_peer_timer(peer, now_ns);
                             }
                         }
                         flush_tx_batch();

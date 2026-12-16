@@ -683,7 +683,7 @@ void run_quic_benchmarks(bool reorder = false) {
         cfg.role = QuicRole::Server;
         cfg.tls_identity = identity;
         QuicConnection server(cfg, server_id, initial, client_id, now);
-        std::array<std::array<std::uint8_t, MaxUdpDatagramBytes>, 16> packets;
+        auto packets = std::make_unique_for_overwrite<std::array<std::uint8_t, MaxUdpDatagramBytes>[]>(16);
         std::array<std::size_t, 16> lengths;
         std::size_t reversed = 0;
         const auto deliver = [&](QuicConnection& src, QuicConnection& dst) {
@@ -699,7 +699,7 @@ void run_quic_benchmarks(bool reorder = false) {
                 lengths[count++] = len;
                 return true;
             };
-            src.poll_transmit_direct(now, slot, send, packets.size());
+            src.poll_transmit_direct(now, slot, send, 16);
             if (count > 1) ++reversed;
             while (count) {
                 --count;
@@ -792,11 +792,11 @@ void run_http3_udp_benchmarks(UdpWorkload mode) {
     sys::EventPoller poller;
     poller.add_or_modify(fd, 1, true, false);
     std::array<sys::EventPoller::Event, 4> ready;
-    std::array<std::array<std::uint8_t, 2048>, 64> packets;
+    auto packets = std::make_unique_for_overwrite<std::array<std::uint8_t, MaxUdpDatagramBytes>[]>(64);
     std::array<std::uint8_t*, 64> buffers;
     for (std::size_t i = 0; i < buffers.size(); ++i) buffers[i] = packets[i].data();
     std::array<sys::UdpPacketMeta, 64> meta;
-    sys::UdpReceiveBatch receiver(buffers, packets.front().size());
+    sys::UdpReceiveBatch receiver(buffers, packets[0].size());
     QuicConnectionConfig ccfg{};
     ccfg.role = QuicRole::Client;
     http3::ClientConnection client(ccfg, ConnectionId::from_span(as_bytes("udpcli01")).value(),
@@ -814,14 +814,19 @@ void run_http3_udp_benchmarks(UdpWorkload mode) {
     };
     const auto transmit = [&](std::int64_t now) {
         // Retry a blocked suffix in place. Its packet numbers have already been committed.
-        const bool retry = sender.pending() != 0;
-        if (!retry) client.quic().poll_transmit_direct(now, acquire, commit, sys::UdpSendBatch::Capacity);
-        const auto pending = sender.pending();
-        if (!pending) return;
-        const auto accepted = mode == UdpWorkload::UploadSegmented ? sender.send(fd) : sender.drain(plain);
-        if (accepted + sender.pending() != pending) throw std::runtime_error("HTTP/3 UDP send failed");
-        if (retry != (sender.pending() != 0)) poller.add_or_modify(fd, 1, true, !retry);
+        for (unsigned burst = 0; burst < 4; ++burst) {
+            const bool retry = sender.pending() != 0;
+            std::size_t produced = 0;
+            if (!retry) produced = client.poll_transmit_direct_batched(now, acquire, commit, sys::UdpSendBatch::Capacity);
+            const auto pending = sender.pending();
+            if (!pending) break;
+            const auto accepted = mode == UdpWorkload::UploadSegmented ? sender.send(fd) : sender.drain(plain);
+            if (accepted + sender.pending() != pending) throw std::runtime_error("HTTP/3 UDP send failed");
+            if (retry != (sender.pending() != 0)) poller.add_or_modify(fd, 1, true, !retry);
+            if (sender.pending() != 0 || produced < sys::UdpSendBatch::Capacity) break;
+        }
     };
+    std::size_t rx_hint = 0;
     const auto drive = [&](auto done) {
         const auto deadline = monotonic_ns() + 5'000'000'000LL;
         for (;;) {
@@ -829,21 +834,50 @@ void run_http3_udp_benchmarks(UdpWorkload mode) {
             if (now >= deadline || client.is_closed() || client.is_draining())
                 throw std::runtime_error("HTTP/3 UDP deadline or close");
             client.on_timeout(now);
+            if (!sender.pending() && done()) return;
             transmit(now);
             if (!sender.pending() && done()) return;
             bool blocked = false;
-            const auto count = receiver.receive(fd, meta, blocked);
+            const auto count = receiver.receive(fd, meta, blocked, std::exchange(rx_hint, 0));
             const auto received_at = monotonic_ns();
             if (!count) {
                 if (!blocked) throw std::runtime_error("HTTP/3 UDP receive");
                 const auto wait = std::clamp<std::int64_t>(client.next_deadline_ns() - received_at, 10'000, 10'000'000);
-                (void)poller.wait_ns(ready, wait);
+                const auto nev = poller.wait_ns(ready, wait);
+                for (std::size_t ei = 0; ei < nev; ++ei) {
+                    if (ready[ei].readable && ready[ei].readable_bytes_hint > 0) {
+                        rx_hint = ready[ei].readable_bytes_hint;
+                    }
+                }
                 continue;
             }
-            for (std::size_t i = 0; i < count; ++i) {
-                if (meta[i].truncated || meta[i].peer != endpoint ||
-                    !client.on_datagram_inplace({meta[i].data, meta[i].size}, received_at))
-                    throw std::runtime_error("HTTP/3 UDP datagram");
+            if (client.is_established()) {
+                std::array<std::span<std::uint8_t>, 64> batch_1rtt;
+                std::size_t run = 0;
+                auto flush_run = [&] {
+                    if (!run) return;
+                    if (!client.on_datagrams_1rtt_batch(std::span<const std::span<std::uint8_t>>(batch_1rtt.data(), run), received_at))
+                        throw std::runtime_error("HTTP/3 UDP 1-RTT batch");
+                    run = 0;
+                };
+                for (std::size_t i = 0; i < count; ++i) {
+                    if (meta[i].truncated || meta[i].peer != endpoint) throw std::runtime_error("HTTP/3 UDP datagram");
+                    const auto dg = std::span<std::uint8_t>(meta[i].data, meta[i].size);
+                    if (!dg.empty() && (dg[0] & 0xC0u) == 0x40u) {
+                        batch_1rtt[run++] = dg;
+                    } else {
+                        flush_run();
+                        if (!client.on_datagram_inplace(dg, received_at))
+                            throw std::runtime_error("HTTP/3 UDP datagram");
+                    }
+                }
+                flush_run();
+            } else {
+                for (std::size_t i = 0; i < count; ++i) {
+                    if (meta[i].truncated || meta[i].peer != endpoint ||
+                        !client.on_datagram_inplace({meta[i].data, meta[i].size}, received_at))
+                        throw std::runtime_error("HTTP/3 UDP datagram");
+                }
             }
         }
     };

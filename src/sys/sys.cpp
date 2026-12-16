@@ -2462,11 +2462,11 @@ struct detail::UdpReceiveState {
         msg.msg_iovlen = 1;
         for (; received < limit; ++received) {
             // On macOS kqueue EVFILT_READ for SOCK_DGRAM, kevent.data is the exact unread UDP
-            // payload byte count. For single-datagram arrivals (<= 1500 B), stop immediately once
-            // drained to skip the trailing EAGAIN syscall; for multi-packet bursts, keep draining
+            // payload byte count. When the first datagram completely drains readable_bytes_hint,
+            // only a single datagram was queued (at any MTU: 1232..8940 B), so stop immediately
+            // to skip the trailing EAGAIN syscall; for multi-packet bursts, keep draining
             // concurrently arriving packets to maximize 8-way HP batching and ACK coalescing.
-            if (received > 0 && readable_bytes_hint > 0 && readable_bytes_hint <= 1500 &&
-                received_bytes >= readable_bytes_hint) {
+            if (received == 1 && readable_bytes_hint > 0 && received_bytes >= readable_bytes_hint) {
                 break;
             }
             msg.msg_namelen = sizeof(addr);

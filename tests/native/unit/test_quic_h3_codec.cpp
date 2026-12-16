@@ -1583,6 +1583,7 @@ void run_http3_response_room(bool file) {
     const auto initial = ConnectionId::from_span(as_bytes("roomdcid")).value();
     const auto server_id = ConnectionId::from_span(as_bytes("roomsrv1")).value();
     QuicConnectionConfig cfg{};
+    cfg.max_udp_payload_size = 1452; // Exercise >512-packet in-flight recovery at standard Ethernet MTU
     cfg.role = QuicRole::Client;
     ClientConnection cli(cfg, client_id, initial, now);
     cfg.role = QuicRole::Server;
@@ -1710,6 +1711,7 @@ void test_http3_recovered_response() {
     const auto initial = ConnectionId::from_span(as_bytes("return02")).value();
     const auto server_id = ConnectionId::from_span(as_bytes("return03")).value();
     QuicConnectionConfig cfg{};
+    cfg.max_udp_payload_size = 1452; // Exercise >512-packet in-flight recovery at standard Ethernet MTU
     cfg.role = QuicRole::Client;
     ClientConnection cli(cfg, client_id, initial, now);
     cfg.role = QuicRole::Server;
@@ -1855,6 +1857,7 @@ void test_http3_fragmented_upload() {
     const auto server_id = ConnectionId::from_span(as_bytes("upload03")).value();
     QuicConnectionConfig cfg{};
     cfg.max_concurrent_bidi_streams = 128;
+    cfg.max_udp_payload_size = 1452; // Exercise >512-packet in-flight recovery at standard Ethernet MTU
     cfg.role = QuicRole::Client;
     ClientConnection cli(cfg, client_id, initial, now);
     cfg.role = QuicRole::Server;
@@ -3849,7 +3852,70 @@ void test_async_pqtls_staging_and_cubic() {
     std::cout << "  [PASS] Async PQ-TLS 1.3 (TCP & QUIC) Handshake Staging, Pipelined CCS, In-Flight Retransmit & RFC 9438 CUBIC\n";
 }
 
+void test_quic_dplpmtud_jumbo_and_fallback() {
+    using namespace quic;
+    const auto identity = std::make_shared<crypto::TlsIdentity>(
+        crypto::generate_self_signed_p256_identity("localhost"));
+
+    auto run_path = [&](std::size_t path_mtu_cap, std::size_t expected_final_mtu) {
+        std::int64_t now = 2'000'000'000LL;
+        const auto cid = ConnectionId::from_span(as_bytes("pmtucli1")).value();
+        const auto init = ConnectionId::from_span(as_bytes("pmtuini1")).value();
+        const auto sid_c = ConnectionId::from_span(as_bytes("pmtusrv1")).value();
+        QuicConnectionConfig cfg{};
+        cfg.role = QuicRole::Client;
+        QuicConnection cli(cfg, cid, init, now);
+        cfg.role = QuicRole::Server;
+        cfg.tls_identity = identity;
+        QuicConnection srv(cfg, sid_c, init, cid, now);
+
+        std::vector<std::vector<std::uint8_t>> q1, q2;
+        auto step = [&](std::int64_t dt) {
+            q1.clear();
+            q2.clear();
+            (void)cli.poll_transmit(now, [&](std::span<const std::uint8_t> d) {
+                if (d.size() <= path_mtu_cap) q1.emplace_back(d.begin(), d.end());
+                return true;
+            }, 32);
+            for (auto& d : q1) require(srv.on_datagram(d, now), "DPLPMTUD server rx");
+            now += dt;
+            (void)srv.poll_transmit(now, [&](std::span<const std::uint8_t> d) {
+                if (d.size() <= path_mtu_cap) q2.emplace_back(d.begin(), d.end());
+                return true;
+            }, 32);
+            for (auto& d : q2) require(cli.on_datagram(d, now), "DPLPMTUD client rx");
+            now += dt;
+            cli.on_timeout(now);
+            srv.on_timeout(now);
+        };
+        for (int i = 0; i < 16 && !(cli.is_established() && srv.is_established()); ++i) step(2'000'000LL);
+        require(cli.is_established() && srv.is_established(), "DPLPMTUD handshake established");
+
+        const auto st = cli.open_local_bidi_stream().value();
+        std::vector<std::uint8_t> payload(256 * 1024);
+        for (std::size_t i = 0; i < payload.size(); ++i) payload[i] = static_cast<std::uint8_t>(i * 37 + (i >> 8));
+        require(cli.write_stream(st, payload, true) == payload.size(), "DPLPMTUD queue 256 KiB payload");
+        std::vector<std::uint8_t> got;
+        got.reserve(payload.size());
+        bool fin = false;
+        for (int r = 0; r < 128 && !fin; ++r) {
+            step(1'000'000LL);
+            (void)srv.read_stream(st, got, payload.size() - got.size(), fin);
+        }
+        require(fin && got == payload, "DPLPMTUD 256 KiB stream delivered bit-exact");
+        require(cli.max_datagram_size() == expected_final_mtu,
+                "DPLPMTUD converges to exact path MTU ceiling");
+        require(cli.stats().packets_lost == 0,
+                "RFC 8899 lost PMTUD probe never counts as congestion packet loss");
+    };
+
+    run_path(MaxUdpDatagramBytes, LocalMaxUdpPayload); // Jumbo/loopback climbs 1232 -> 1452 -> 4096 -> 8940
+    run_path(1452, 1452);                              // 1500 B Ethernet WAN confirms 1452 & safely drops 4096 probe
+    std::cout << "  [PASS] Multi-Stage RFC 8899 DPLPMTUD (1232->1452->4096->8940 Jumbo Climb + 1452 WAN Blackhole Fallback)\n";
+}
+
 const fsus::test::Registrar reg_quic_crypto{"quic", "tls_crypto_udp_primitives", fsus::test::Tier::Fast, test_quic_tls_crypto_and_udp_primitives};
+const fsus::test::Registrar reg_quic_dplpmtud{"quic", "dplpmtud_jumbo_and_fallback", fsus::test::Tier::Fast, test_quic_dplpmtud_jumbo_and_fallback};
 const fsus::test::Registrar reg_quic_async_pqtls{"quic", "async_pqtls_and_cubic", fsus::test::Tier::Fast, test_async_pqtls_staging_and_cubic};
 const fsus::test::Registrar reg_quic_wire{"quic", "wire_and_packet_crypto", fsus::test::Tier::Fast, test_quic_wire_and_packet_crypto};
 const fsus::test::Registrar reg_quic_tls{"quic", "tls13_handshake", fsus::test::Tier::Fast, test_quic_tls13_handshake};
