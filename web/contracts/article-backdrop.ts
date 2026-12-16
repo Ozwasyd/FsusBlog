@@ -79,35 +79,76 @@ function failPack(reason: string): never {
   throw new ProtocolError(`Invalid backdrop pack: ${reason}`)
 }
 
-function formatTenths(tenths: number): string {
-  const neg = tenths < 0
-  const abs = neg ? -tenths : tenths
-  const whole = Math.floor(abs / 10)
-  const frac = abs % 10
-  return frac === 0 ? `${neg ? '-' : ''}${whole}` : `${neg ? '-' : ''}${whole}.${frac}`
-}
+const asciiDecoder = new TextDecoder('ascii')
+// Worst-case FBP1 v1 SVG ASCII size: <=256 subpaths * 16 B + <=420 cubics * 43 B = 22,156 B
+const DECODE_ASCII_SCRATCH = new Uint8Array(24576)
+const DECODE_PATH_STARTS = new Int32Array(128)
+const DECODE_PATH_LENS = new Int32Array(128)
+const DECODE_OPACITY_WEIGHTS = new Uint8Array(128)
 
-function formatPermille(permille: number): string {
-  if (permille >= 1000) return '1'
-  if (permille <= 0) return '0'
-  const d0 = Math.floor(permille / 100)
-  const d1 = Math.floor(permille / 10) % 10
-  const d2 = permille % 10
-  if (d2 !== 0) return `0.${d0}${d1}${d2}`
-  if (d1 !== 0) return `0.${d0}${d1}`
-  return `0.${d0}`
+const PERMILLE_LUT: readonly string[] = (() => {
+  const lut = new Array<string>(256)
+  for (let v = 0; v < 256; v++) {
+    const permille = Math.floor((v * 1000 + 127) / 255)
+    if (permille >= 1000) lut[v] = '1'
+    else if (permille <= 0) lut[v] = '0'
+    else {
+      const d0 = Math.floor(permille / 100)
+      const d1 = Math.floor(permille / 10) % 10
+      const d2 = permille % 10
+      if (d2 !== 0) lut[v] = `0.${d0}${d1}${d2}`
+      else if (d1 !== 0) lut[v] = `0.${d0}${d1}`
+      else lut[v] = `0.${d0}`
+    }
+  }
+  return lut
+})()
+
+function writeTenthsAscii(buf: Uint8Array, pos: number, tenths: number): number {
+  let abs = tenths
+  if (abs < 0) {
+    buf[pos++] = 45 // '-'
+    abs = -abs
+  }
+  const whole = (abs / 10) | 0
+  const frac = abs - whole * 10
+  if (whole < 10) {
+    buf[pos++] = 48 + whole
+  } else if (whole < 100) {
+    const d1 = (whole / 10) | 0
+    buf[pos++] = 48 + d1
+    buf[pos++] = 48 + (whole - d1 * 10)
+  } else if (whole < 1000) {
+    const d2 = (whole / 100) | 0
+    const r = whole - d2 * 100
+    const d1 = (r / 10) | 0
+    buf[pos++] = 48 + d2
+    buf[pos++] = 48 + d1
+    buf[pos++] = 48 + (r - d1 * 10)
+  } else {
+    const d3 = (whole / 1000) | 0
+    const r2 = whole - d3 * 1000
+    const d2 = (r2 / 100) | 0
+    const r1 = r2 - d2 * 100
+    const d1 = (r1 / 10) | 0
+    buf[pos++] = 48 + d3
+    buf[pos++] = 48 + d2
+    buf[pos++] = 48 + d1
+    buf[pos++] = 48 + (r1 - d1 * 10)
+  }
+  if (frac !== 0) {
+    buf[pos++] = 46 // '.'
+    buf[pos++] = 48 + frac
+  }
+  return pos
 }
 
 function decodeQxTenths(qx: number): number {
-  return Math.floor((qx * 19200 + 32767) / 65535) - 1600
+  return (((qx * 19200 + 32767) / 65535) | 0) - 1600
 }
 
 function decodeQyTenths(qy: number): number {
-  return Math.floor((qy * 12000 + 32767) / 65535) - 1000
-}
-
-function byteToPermille(value: number): number {
-  return Math.floor((value * 1000 + 127) / 255)
+  return (((qy * 12000 + 32767) / 65535) | 0) - 1000
 }
 
 function quantizeX(x: number): number {
@@ -159,7 +200,11 @@ export function decodeBackdropPack(pack: Uint8Array): DecodedBackdropPack {
   let pos: number = layout.ArticleBackdropPackHeaderSize
   let subpathCount = 0
   let cubicCount = 0
-  const paths: DecodedBackdropPath[] = []
+  const scratch = DECODE_ASCII_SCRATCH
+  const pathStarts = DECODE_PATH_STARTS
+  const pathLens = DECODE_PATH_LENS
+  const opacityWeights = DECODE_OPACITY_WEIGHTS
+  let outPos = 0
 
   for (let pi = 0; pi < pathCount; pi++) {
     if (pos + 2 > pack.length) failPack('truncated path header')
@@ -171,12 +216,13 @@ export function decodeBackdropPack(pack: Uint8Array): DecodedBackdropPack {
     subpathCount += subCount
     if (subpathCount > 256) failPack('total subpaths')
 
-    const parts: string[] = new Array(subCount)
+    opacityWeights[pi] = opacityWeight
+    const pathStart = outPos
     for (let si = 0; si < subCount; si++) {
       if (pos + 6 > pack.length) failPack('truncated subpath header')
-      const cCount = readU16Le(pack, pos)
-      const sx = readU16Le(pack, pos + 2)
-      const sy = readU16Le(pack, pos + 4)
+      const cCount = pack[pos] | (pack[pos + 1] << 8)
+      const sx = pack[pos + 2] | (pack[pos + 3] << 8)
+      const sy = pack[pos + 4] | (pack[pos + 5] << 8)
       pos += 6
       if (cCount < 1 || cCount > 256) failPack('cubicCount')
       cubicCount += cCount
@@ -184,8 +230,11 @@ export function decodeBackdropPack(pack: Uint8Array): DecodedBackdropPack {
       const needed = cCount * 12
       if (needed > pack.length - pos) failPack('truncated cubic coords')
 
-      const tokens = new Array<string>(cCount + 1)
-      tokens[0] = `M${formatTenths(decodeQxTenths(sx))} ${formatTenths(decodeQyTenths(sy))}`
+      if (si > 0) scratch[outPos++] = 32 // ' '
+      scratch[outPos++] = 77 // 'M'
+      outPos = writeTenthsAscii(scratch, outPos, decodeQxTenths(sx))
+      scratch[outPos++] = 32
+      outPos = writeTenthsAscii(scratch, outPos, decodeQyTenths(sy))
       for (let ci = 0; ci < cCount; ci++) {
         const c1x = pack[pos] | (pack[pos + 1] << 8)
         const c1y = pack[pos + 2] | (pack[pos + 3] << 8)
@@ -194,27 +243,44 @@ export function decodeBackdropPack(pack: Uint8Array): DecodedBackdropPack {
         const ex = pack[pos + 8] | (pack[pos + 9] << 8)
         const ey = pack[pos + 10] | (pack[pos + 11] << 8)
         pos += 12
-        tokens[ci + 1] = `C${formatTenths(decodeQxTenths(c1x))} ${formatTenths(decodeQyTenths(c1y))} ` +
-          `${formatTenths(decodeQxTenths(c2x))} ${formatTenths(decodeQyTenths(c2y))} ` +
-          `${formatTenths(decodeQxTenths(ex))} ${formatTenths(decodeQyTenths(ey))}`
+        scratch[outPos++] = 32 // ' '
+        scratch[outPos++] = 67 // 'C'
+        outPos = writeTenthsAscii(scratch, outPos, decodeQxTenths(c1x))
+        scratch[outPos++] = 32
+        outPos = writeTenthsAscii(scratch, outPos, decodeQyTenths(c1y))
+        scratch[outPos++] = 32
+        outPos = writeTenthsAscii(scratch, outPos, decodeQxTenths(c2x))
+        scratch[outPos++] = 32
+        outPos = writeTenthsAscii(scratch, outPos, decodeQyTenths(c2y))
+        scratch[outPos++] = 32
+        outPos = writeTenthsAscii(scratch, outPos, decodeQxTenths(ex))
+        scratch[outPos++] = 32
+        outPos = writeTenthsAscii(scratch, outPos, decodeQyTenths(ey))
       }
-      parts[si] = tokens.join(' ')
     }
-
-    paths.push({
-      d: parts.join(' '),
-      opacityWeight,
-      strokeOpacity: opacityWeight < 255 ? formatPermille(byteToPermille(opacityWeight)) : null,
-    })
+    pathStarts[pi] = pathStart
+    pathLens[pi] = outPos - pathStart
   }
 
   if (pos !== pack.length) failPack('trailing bytes')
+
+  const joined = asciiDecoder.decode(scratch.subarray(0, outPos))
+  const paths = new Array<DecodedBackdropPath>(pathCount)
+  for (let pi = 0; pi < pathCount; pi++) {
+    const start = pathStarts[pi]
+    const opacityWeight = opacityWeights[pi]
+    paths[pi] = {
+      d: joined.slice(start, start + pathLens[pi]),
+      opacityWeight,
+      strokeOpacity: opacityWeight < 255 ? PERMILLE_LUT[opacityWeight] : null,
+    }
+  }
 
   return {
     version,
     tone: toneByte === 1 ? 'academic-blue' : 'neutral',
     intensity,
-    intensityCss: formatPermille(byteToPermille(intensity)),
+    intensityCss: PERMILLE_LUT[intensity],
     mobileViewBox: [mobileVx, mobileVy, mobileVw, mobileVh],
     mobileViewBoxAttr: `${mobileVx} ${mobileVy} ${mobileVw} ${mobileVh}`,
     paths,

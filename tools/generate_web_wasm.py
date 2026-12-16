@@ -245,6 +245,10 @@ class WasmFunc:
         self.op(0x28)
         self.raw(uleb(align) + uleb(offset))
 
+    def i64_load(self, offset: int = 0, align: int = 3) -> None:
+        self.op(0x29)
+        self.raw(uleb(align) + uleb(offset))
+
     def f32_load(self, offset: int = 0, align: int = 2) -> None:
         self.op(0x2A)
         self.raw(uleb(align) + uleb(offset))
@@ -269,6 +273,10 @@ class WasmFunc:
         self.op(0x36)
         self.raw(uleb(align) + uleb(offset))
 
+    def i64_store(self, offset: int = 0, align: int = 3) -> None:
+        self.op(0x37)
+        self.raw(uleb(align) + uleb(offset))
+
     def f64_store(self, offset: int = 0, align: int = 3) -> None:
         self.op(0x39)
         self.raw(uleb(align) + uleb(offset))
@@ -282,6 +290,9 @@ class WasmFunc:
         self.raw(uleb(align) + uleb(offset))
 
     # Bulk memory operations (0xFC prefix)
+    def memory_copy(self) -> None:
+        self.op(0xFC, 0x0A, 0x00, 0x00)
+
     def memory_fill(self) -> None:
         self.op(0xFC, 0x0B, 0x00)
 
@@ -314,7 +325,11 @@ class WasmFunc:
     def i32_rotr(self) -> None: self.op(0x78)
 
     # i64 comparisons, ALU & conversions
+    def i64_eqz(self) -> None: self.op(0x50)
+    def i64_lt_s(self) -> None: self.op(0x53)
+    def i64_gt_s(self) -> None: self.op(0x55)
     def i64_gt_u(self) -> None: self.op(0x56)
+    def i64_le_s(self) -> None: self.op(0x57)
     def i64_le_u(self) -> None: self.op(0x58)
     def i64_add(self) -> None: self.op(0x7C)
     def i64_mul(self) -> None: self.op(0x7E)
@@ -3708,7 +3723,30 @@ def build_fn_fspk_validate_postings(bsearch_idx: int) -> WasmFunc:
     f.loop()
     f.get(j); f.get(positions); f.i32_ge_u(); f.br_if(1)
 
-    f.get(term_end); f.get(off); f.i32_sub(); f.i32_const(3); f.i32_lt_u(); fail_if(2)
+    # Fast-path 4-byte unaligned load when >= 4 bytes remain (single load for 3-byte position triples)
+    f.get(term_end); f.get(off); f.i32_sub(); f.tee(tmp_i); f.i32_const(4); f.i32_ge_u()
+    f.if_()
+    f.get(off); f.i32_load(0, align=0); f.tee(tmp_b)
+    f.i32_const(0x00808080); f.i32_and(); f.i32_eqz()
+    f.if_()
+    f.get(tmp_b); f.i32_const(255); f.i32_and(); f.set(p_delta)
+    f.get(tmp_b); f.i32_const(8); f.i32_shr_u(); f.i32_const(255); f.i32_and(); f.set(width)
+    f.get(tmp_b); f.i32_const(16); f.i32_shr_u(); f.i32_const(255); f.i32_and(); f.set(field)
+    f.get(off); f.i32_const(3); f.i32_add(); f.set(off)
+    f.else_()
+    f.get(tmp_b); f.i32_const(255); f.i32_and(); f.set(x0)
+    f.get(off); f.i32_const(1); f.i32_add(); f.set(off)
+    f.get(x0); f.i32_const(128); f.i32_lt_u()
+    f.if_()
+    f.get(x0); f.set(p_delta)
+    f.else_()
+    emit_read_vint_multi(x0, p_delta)
+    f.end()
+    emit_read_vint_strict(width)
+    emit_read_vint_strict(field)
+    f.end()
+    f.else_()
+    f.get(tmp_i); f.i32_const(3); f.i32_lt_u(); fail_if(2)
     f.get(off); f.i32_load8_u(0); f.set(x0)
     f.get(off); f.i32_load8_u(1); f.set(x1)
     f.get(off); f.i32_load8_u(2); f.set(x2)
@@ -3728,6 +3766,7 @@ def build_fn_fspk_validate_postings(bsearch_idx: int) -> WasmFunc:
     f.end()
     emit_read_vint_strict(width)
     emit_read_vint_strict(field)
+    f.end()
     f.end()
 
     # Overflow-safe 32-bit position accumulation (zero i64 conversions in inner loop!)
@@ -3785,6 +3824,695 @@ def build_fn_fspk_validate_postings(bsearch_idx: int) -> WasmFunc:
 
     f.get(consumed); f.get(posting_len); f.i32_ne(); fail_if(13)
     f.i32_const(0)
+    return f
+
+
+def build_fn_fspk_validate_utf8() -> WasmFunc:
+    """Strict RFC 3629 UTF-8 validator with 16-byte SIMD128 ASCII fast-path.
+
+    fn(ptr: i32, length: i32, reject_nul: i32) -> i32
+      0 = valid UTF-8 (and NUL-free if reject_nul != 0)
+      1 = invalid UTF-8 sequence
+      2 = NUL byte encountered when reject_nul != 0
+    """
+    f = WasmFunc([I32, I32, I32], [I32])
+    ptr, length, reject_nul = 0, 1, 2
+    end = f.alloc_local(I32)
+    b0 = f.alloc_local(I32)
+    b1 = f.alloc_local(I32)
+    b2 = f.alloc_local(I32)
+    b3 = f.alloc_local(I32)
+    v = f.alloc_local(V128)
+    vzero = f.alloc_local(V128)
+
+    f.get(ptr); f.get(length); f.i32_add(); f.set(end)
+    f.i32_const(0); f.i8x16_splat(); f.set(vzero)
+
+    f.block()
+    f.loop()
+    # 16-byte SIMD128 ASCII fast-path
+    f.get(end); f.get(ptr); f.i32_sub(); f.i32_const(16); f.i32_ge_u()
+    f.if_()
+    f.get(ptr); f.v128_load(0, align=0); f.tee(v); f.i8x16_bitmask(); f.i32_eqz()
+    f.if_()
+    f.get(reject_nul)
+    f.if_()
+    f.get(v); f.get(vzero); f.i8x16_eq(); f.v128_any_true()
+    f.if_(); f.i32_const(2); f.ret(); f.end()
+    f.end()
+    f.get(ptr); f.i32_const(16); f.i32_add(); f.set(ptr)
+    f.br(2)  # continue outer loop
+    f.end()
+    f.end()
+
+    f.get(ptr); f.get(end); f.i32_ge_u(); f.br_if(1)
+    f.get(ptr); f.i32_load8_u(0); f.tee(b0)
+    f.i32_const(0x80); f.i32_lt_u()
+    f.if_()
+    f.get(reject_nul); f.get(b0); f.i32_eqz(); f.i32_and()
+    f.if_(); f.i32_const(2); f.ret(); f.end()
+    f.get(ptr); f.i32_const(1); f.i32_add(); f.set(ptr)
+    f.br(1)
+    f.end()
+
+    # Fast branch for common 3-byte UTF-8 (0xE1..0xEC and 0xEE..0xEF, covers all CJK/Han/Kana/Hangul!)
+    f.get(b0); f.i32_const(0xE1); f.i32_sub(); f.i32_const(11); f.i32_le_u()
+    f.get(b0); f.i32_const(0xEE); f.i32_sub(); f.i32_const(1); f.i32_le_u(); f.i32_or()
+    f.if_()
+    f.get(end); f.get(ptr); f.i32_sub(); f.i32_const(3); f.i32_lt_u()
+    f.if_(); f.i32_const(1); f.ret(); f.end()
+    f.get(ptr); f.i32_load8_u(1); f.i32_const(0xC0); f.i32_and(); f.i32_const(0x80); f.i32_ne()
+    f.get(ptr); f.i32_load8_u(2); f.i32_const(0xC0); f.i32_and(); f.i32_const(0x80); f.i32_ne(); f.i32_or()
+    f.if_(); f.i32_const(1); f.ret(); f.end()
+    f.get(ptr); f.i32_const(3); f.i32_add(); f.set(ptr)
+    f.br(1)
+    f.end()
+
+    # 2-byte sequence: 0xC2..0xDF
+    f.get(b0); f.i32_const(0xC2); f.i32_sub(); f.i32_const(0xDF - 0xC2); f.i32_le_u()
+    f.if_()
+    f.get(end); f.get(ptr); f.i32_sub(); f.i32_const(2); f.i32_lt_u()
+    f.if_(); f.i32_const(1); f.ret(); f.end()
+    f.get(ptr); f.i32_load8_u(1); f.i32_const(0xC0); f.i32_and(); f.i32_const(0x80); f.i32_ne()
+    f.if_(); f.i32_const(1); f.ret(); f.end()
+    f.get(ptr); f.i32_const(2); f.i32_add(); f.set(ptr)
+    f.br(1)
+    f.end()
+
+    # 3-byte E0 (0xA0..0xBF) or ED (0x80..0x9F, excludes surrogates U+D800..U+DFFF)
+    f.get(b0); f.i32_const(0xE0); f.i32_eq()
+    f.if_()
+    f.get(end); f.get(ptr); f.i32_sub(); f.i32_const(3); f.i32_lt_u()
+    f.if_(); f.i32_const(1); f.ret(); f.end()
+    f.get(ptr); f.i32_load8_u(1); f.i32_const(0xA0); f.i32_sub(); f.i32_const(0xBF - 0xA0); f.i32_gt_u()
+    f.get(ptr); f.i32_load8_u(2); f.i32_const(0xC0); f.i32_and(); f.i32_const(0x80); f.i32_ne(); f.i32_or()
+    f.if_(); f.i32_const(1); f.ret(); f.end()
+    f.get(ptr); f.i32_const(3); f.i32_add(); f.set(ptr)
+    f.br(1)
+    f.end()
+
+    f.get(b0); f.i32_const(0xED); f.i32_eq()
+    f.if_()
+    f.get(end); f.get(ptr); f.i32_sub(); f.i32_const(3); f.i32_lt_u()
+    f.if_(); f.i32_const(1); f.ret(); f.end()
+    f.get(ptr); f.i32_load8_u(1); f.i32_const(0x80); f.i32_sub(); f.i32_const(0x9F - 0x80); f.i32_gt_u()
+    f.get(ptr); f.i32_load8_u(2); f.i32_const(0xC0); f.i32_and(); f.i32_const(0x80); f.i32_ne(); f.i32_or()
+    f.if_(); f.i32_const(1); f.ret(); f.end()
+    f.get(ptr); f.i32_const(3); f.i32_add(); f.set(ptr)
+    f.br(1)
+    f.end()
+
+    # 4-byte sequence: F0 (90..BF), F1..F3 (80..BF), F4 (80..8F)
+    f.get(b0); f.i32_const(0xF0); f.i32_sub(); f.i32_const(4); f.i32_le_u()
+    f.if_()
+    f.get(end); f.get(ptr); f.i32_sub(); f.i32_const(4); f.i32_lt_u()
+    f.if_(); f.i32_const(1); f.ret(); f.end()
+    f.get(ptr); f.i32_load8_u(1); f.set(b1)
+    f.get(ptr); f.i32_load8_u(2); f.set(b2)
+    f.get(ptr); f.i32_load8_u(3); f.set(b3)
+    f.get(b2); f.i32_const(0xC0); f.i32_and(); f.i32_const(0x80); f.i32_ne()
+    f.get(b3); f.i32_const(0xC0); f.i32_and(); f.i32_const(0x80); f.i32_ne(); f.i32_or()
+    f.if_(); f.i32_const(1); f.ret(); f.end()
+    f.get(b0); f.i32_const(0xF0); f.i32_eq()
+    f.if_()
+    f.get(b1); f.i32_const(0x90); f.i32_sub(); f.i32_const(0xBF - 0x90); f.i32_gt_u()
+    f.if_(); f.i32_const(1); f.ret(); f.end()
+    f.else_()
+    f.get(b0); f.i32_const(0xF4); f.i32_eq()
+    f.if_()
+    f.get(b1); f.i32_const(0x80); f.i32_sub(); f.i32_const(0x8F - 0x80); f.i32_gt_u()
+    f.if_(); f.i32_const(1); f.ret(); f.end()
+    f.else_()
+    f.get(b1); f.i32_const(0xC0); f.i32_and(); f.i32_const(0x80); f.i32_ne()
+    f.if_(); f.i32_const(1); f.ret(); f.end()
+    f.end()
+    f.end()
+    f.get(ptr); f.i32_const(4); f.i32_add(); f.set(ptr)
+    f.br(1)
+    f.end()
+
+    # Anything else (0x80..0xC1, 0xF5..0xFF) is invalid UTF-8
+    f.i32_const(1); f.ret()
+    f.end()  # loop
+    f.end()  # block
+
+    f.i32_const(0)
+    return f
+
+
+def build_fn_fspk_validate_shard(validate_utf8_idx: int, validate_postings_idx: int) -> WasmFunc:
+    """Unified single-pass FSPK v4 full-shard validator (padding + dicts + docs + UTF-8 + tags + postings).
+
+    fn(shard_ptr, shard_len, max_word, tf_len, tax_limit, title_limit, max_tags, scratch_ptr) -> i32
+      0      = valid
+      1..13  = posting/term error codes from fspk_validate_postings
+      14     = reserved bytes
+      15     = dictionary identity
+      16     = string slice
+      17     = invalid UTF-8 (ProtocolError('Invalid AEDS UTF-8'))
+      18     = document identity or tags
+      19     = publish timestamp
+      20     = document title
+      21     = document tag order
+      22     = publication coordinates
+      23     = shard tag references
+    """
+    f = WasmFunc([I32] * 8, [I32])
+    shard_ptr, shard_len, max_word, tf_len, tax_limit, title_limit, max_tags, scratch_ptr = range(8)
+    term_count = f.alloc_local(I32)
+    doc_count = f.alloc_local(I32)
+    cat_count = f.alloc_local(I32)
+    tag_count = f.alloc_local(I32)
+    ref_count = f.alloc_local(I32)
+    term_at = f.alloc_local(I32)
+    doc_at = f.alloc_local(I32)
+    cat_at = f.alloc_local(I32)
+    tag_at = f.alloc_local(I32)
+    tagref_at = f.alloc_local(I32)
+    str_at = f.alloc_local(I32)
+    post_at = f.alloc_local(I32)
+    str_base = f.alloc_local(I32)
+    str_len = f.alloc_local(I32)
+    tag_stamp_ptr = f.alloc_local(I32)
+    tagref_base = f.alloc_local(I32)
+    p = f.alloc_local(I32)
+    p_end = f.alloc_local(I32)
+    i = f.alloc_local(I32)
+    j = f.alloc_local(I32)
+    at = f.alloc_local(I32)
+    prev = f.alloc_local(I32)
+    val = f.alloc_local(I32)
+    s_off = f.alloc_local(I32)
+    s_len = f.alloc_local(I32)
+    consumed_refs = f.alloc_local(I32)
+    refs = f.alloc_local(I32)
+    stamp = f.alloc_local(I32)
+    rc = f.alloc_local(I32)
+    ts64 = f.alloc_local(I64)
+
+    def fail_if(code: int) -> None:
+        f.if_(); f.i32_const(code); f.ret(); f.end()
+
+    def check_zero_range(start_expr, end_expr) -> None:
+        start_expr(); f.set(p)
+        end_expr(); f.set(p_end)
+        f.block(); f.loop()
+        f.get(p); f.get(p_end); f.i32_ge_u(); f.br_if(1)
+        f.get(p); f.i32_load8_u(0); fail_if(14)
+        f.get(p); f.i32_const(1); f.i32_add(); f.set(p)
+        f.br(0); f.end(); f.end()
+
+    def validate_dict(base_loc: int, cnt_loc: int) -> None:
+        f.i32_const(0); f.set(prev)
+        f.i32_const(0); f.set(i)
+        f.get(shard_ptr); f.get(base_loc); f.i32_add(); f.set(at)
+        f.block(); f.loop()
+        f.get(i); f.get(cnt_loc); f.i32_ge_u(); f.br_if(1)
+        f.get(at); f.i32_load(0, align=2); f.tee(val)
+        f.get(prev); f.i32_le_u()
+        f.get(val); f.i32_const(0x7FFFFFFF); f.i32_gt_u(); f.i32_or()
+        fail_if(15)
+        f.get(val); f.set(prev)
+        f.get(at); f.i32_load16_u(10, align=1)
+        f.get(at); f.i32_load(12, align=2); f.i32_or(); fail_if(14)
+        f.get(at); f.i32_load(4, align=2); f.set(s_off)
+        f.get(at); f.i32_load16_u(8, align=1); f.set(s_len)
+        f.get(s_len); f.get(tax_limit); f.i32_gt_u()
+        f.get(s_off); f.get(str_len); f.i32_gt_u(); f.i32_or()
+        f.get(s_len); f.get(str_len); f.get(s_off); f.i32_sub(); f.i32_gt_u(); f.i32_or()
+        fail_if(16)
+        f.get(str_base); f.get(s_off); f.i32_add(); f.get(s_len); f.i32_const(0)
+        f.call(validate_utf8_idx); fail_if(17)
+        f.get(at); f.i32_const(16); f.i32_add(); f.set(at)
+        f.get(i); f.i32_const(1); f.i32_add(); f.set(i)
+        f.br(0); f.end(); f.end()
+
+    # Load header offsets (caller already verified header invariants & alignment)
+    f.get(shard_ptr); f.i32_load(16, align=2); f.set(term_count)
+    f.get(shard_ptr); f.i32_load(20, align=2); f.set(doc_count)
+    f.get(shard_ptr); f.i32_load(24, align=2); f.set(cat_count)
+    f.get(shard_ptr); f.i32_load(28, align=2); f.set(tag_count)
+    f.get(shard_ptr); f.i32_load(32, align=2); f.set(ref_count)
+    f.get(shard_ptr); f.i32_load(36, align=2); f.set(term_at)
+    f.get(shard_ptr); f.i32_load(40, align=2); f.set(doc_at)
+    f.get(shard_ptr); f.i32_load(44, align=2); f.set(cat_at)
+    f.get(shard_ptr); f.i32_load(48, align=2); f.set(tag_at)
+    f.get(shard_ptr); f.i32_load(52, align=2); f.set(tagref_at)
+    f.get(shard_ptr); f.i32_load(56, align=2); f.set(str_at)
+    f.get(shard_ptr); f.i32_load(60, align=2); f.set(post_at)
+
+    f.get(shard_ptr); f.get(str_at); f.i32_add(); f.set(str_base)
+    f.get(post_at); f.get(str_at); f.i32_sub(); f.set(str_len)
+    f.get(shard_ptr); f.get(tagref_at); f.i32_add(); f.set(tagref_base)
+    f.get(scratch_ptr); f.i32_const(4096); f.i32_add(); f.set(tag_stamp_ptr)
+
+    # 1. Alignment zero-padding checks (exact match with validateCorpusPage)
+    check_zero_range(
+        lambda: (f.get(shard_ptr), f.get(term_at), f.i32_add(), f.get(term_count), f.i32_const(24), f.i32_mul(), f.i32_add()),
+        lambda: (f.get(shard_ptr), f.get(doc_at), f.i32_add()),
+    )
+    check_zero_range(
+        lambda: (f.get(shard_ptr), f.get(doc_at), f.i32_add(), f.get(doc_count), f.i32_const(76), f.i32_mul(), f.i32_add()),
+        lambda: (f.get(shard_ptr), f.get(cat_at), f.i32_add()),
+    )
+    check_zero_range(
+        lambda: (f.get(tagref_base), f.get(ref_count), f.i32_const(1), f.i32_shl(), f.i32_add()),
+        lambda: (f.get(str_base),),
+    )
+
+    # 2. Validate category & tag dictionaries
+    validate_dict(cat_at, cat_count)
+    validate_dict(tag_at, tag_count)
+
+    # 3. Validate all document records (zero BigInts, zero JS strings!)
+    f.get(tag_count); f.i32_const(0); f.i32_gt_u()
+    f.if_()
+    f.get(tag_stamp_ptr); f.i32_const(0); f.get(tag_count); f.i32_const(2); f.i32_shl(); f.memory_fill()
+    f.end()
+
+    f.i32_const(0); f.set(prev)
+    f.i32_const(0); f.set(consumed_refs)
+    f.i32_const(0); f.set(i)
+    f.get(shard_ptr); f.get(doc_at); f.i32_add(); f.set(at)
+    f.block(); f.loop()
+    f.get(i); f.get(doc_count); f.i32_ge_u(); f.br_if(1)
+
+    # Publish timestamp (i64 at +24, non-zero in [-62135596800000, 253402300799999])
+    f.get(at); f.i64_load(24, align=2); f.tee(ts64)
+    f.i64_eqz()
+    f.get(ts64); f.i64_const(-62_135_596_800_000); f.i64_lt_s(); f.i32_or()
+    f.get(ts64); f.i64_const(253_402_300_799_999); f.i64_gt_s(); f.i32_or()
+    fail_if(19)
+
+    # Identity, category, length, views, tag offset & counts
+    f.get(at); f.i32_load(0, align=2); f.tee(val)
+    f.get(prev); f.i32_le_u()
+    f.get(val); f.i32_const(0x7FFFFFFF); f.i32_gt_u(); f.i32_or()
+    f.get(at); f.i32_load16_u(4, align=1); f.tee(rc)
+    f.i32_const(65535); f.i32_ne()
+    f.get(rc); f.get(cat_count); f.i32_ge_u(); f.i32_and(); f.i32_or()
+    f.get(at); f.i32_load(20, align=2); f.i32_eqz(); f.i32_or()
+    f.get(at); f.i32_load(12, align=2); f.i32_const(0x7FFFFFFF); f.i32_gt_u(); f.i32_or()
+    f.get(at); f.i32_load(8, align=2); f.get(consumed_refs); f.i32_ne(); f.i32_or()
+    f.get(at); f.i32_load16_u(6, align=1); f.tee(refs)
+    f.get(max_tags); f.i32_gt_u(); f.i32_or()
+    f.get(refs); f.get(ref_count); f.get(consumed_refs); f.i32_sub(); f.i32_gt_u(); f.i32_or()
+    fail_if(18)
+    f.get(val); f.set(prev)
+
+    # Reserved zero bytes at +38..39 and +46..51
+    f.get(at); f.i32_load16_u(38, align=1)
+    f.get(at); f.i32_load16_u(46, align=1); f.i32_or()
+    f.get(at); f.i32_load(48, align=2); f.i32_or()
+    fail_if(14)
+
+    # Title slice (non-empty, NUL-free valid UTF-8, len <= title_limit)
+    f.get(at); f.i32_load(32, align=2); f.set(s_off)
+    f.get(at); f.i32_load16_u(36, align=1); f.set(s_len)
+    f.get(s_len); f.get(title_limit); f.i32_gt_u()
+    f.get(s_off); f.get(str_len); f.i32_gt_u(); f.i32_or()
+    f.get(s_len); f.get(str_len); f.get(s_off); f.i32_sub(); f.i32_gt_u(); f.i32_or()
+    fail_if(16)
+    f.get(s_len); f.i32_eqz(); fail_if(20)
+    f.get(str_base); f.get(s_off); f.i32_add(); f.get(s_len); f.i32_const(1)
+    f.call(validate_utf8_idx); f.tee(rc)
+    f.if_()
+    f.get(rc); f.i32_const(2); f.i32_eq()
+    f.if_(); f.i32_const(20); f.ret(); f.end()
+    f.i32_const(17); f.ret()
+    f.end()
+
+    # Summary slice (valid UTF-8, len <= 2048)
+    f.get(at); f.i32_load(40, align=2); f.set(s_off)
+    f.get(at); f.i32_load16_u(44, align=1); f.set(s_len)
+    f.get(s_len); f.i32_const(2048); f.i32_gt_u()
+    f.get(s_off); f.get(str_len); f.i32_gt_u(); f.i32_or()
+    f.get(s_len); f.get(str_len); f.get(s_off); f.i32_sub(); f.i32_gt_u(); f.i32_or()
+    fail_if(16)
+    f.get(str_base); f.get(s_off); f.i32_add(); f.get(s_len); f.i32_const(0)
+    f.call(validate_utf8_idx); fail_if(17)
+
+    # Tag references uniqueness via stamp = i + 1
+    f.get(i); f.i32_const(1); f.i32_add(); f.set(stamp)
+    f.i32_const(0); f.set(j)
+    f.block(); f.loop()
+    f.get(j); f.get(refs); f.i32_ge_u(); f.br_if(1)
+    f.get(tagref_base); f.get(consumed_refs); f.i32_const(1); f.i32_shl(); f.i32_add()
+    f.i32_load16_u(0, align=1); f.tee(rc)
+    f.get(consumed_refs); f.i32_const(1); f.i32_add(); f.set(consumed_refs)
+    f.get(tag_count); f.i32_ge_u(); fail_if(21)
+    f.get(tag_stamp_ptr); f.get(rc); f.i32_const(2); f.i32_shl(); f.i32_add(); f.tee(p)
+    f.i32_load(0, align=2); f.get(stamp); f.i32_eq(); fail_if(21)
+    f.get(p); f.get(stamp); f.i32_store(0, align=2)
+    f.get(j); f.i32_const(1); f.i32_add(); f.set(j)
+    f.br(0); f.end(); f.end()
+
+    # Publication coordinates (rev > 0, pub > 0, 0 < revNo <= 0x7fffffff, 0 < pubNo <= 0x7fffffff)
+    f.get(at); f.i64_load(52, align=2); f.i64_const(0); f.i64_le_s()
+    f.get(at); f.i64_load(64, align=2); f.i64_const(0); f.i64_le_s(); f.i32_or()
+    f.get(at); f.i32_load(60, align=2); f.i32_const(1); f.i32_sub(); f.i32_const(0x7FFFFFFF); f.i32_ge_u(); f.i32_or()
+    f.get(at); f.i32_load(72, align=2); f.i32_const(1); f.i32_sub(); f.i32_const(0x7FFFFFFF); f.i32_ge_u(); f.i32_or()
+    fail_if(22)
+
+    f.get(at); f.i32_const(76); f.i32_add(); f.set(at)
+    f.get(i); f.i32_const(1); f.i32_add(); f.set(i)
+    f.br(0); f.end(); f.end()
+
+    f.get(consumed_refs); f.get(ref_count); f.i32_ne(); fail_if(23)
+
+    # 4. Validate all term records & posting lists via shared kernel
+    f.get(shard_ptr); f.get(shard_len); f.get(max_word); f.get(tf_len); f.get(scratch_ptr)
+    f.call(validate_postings_idx)
+    return f
+
+
+def build_fn_fspk_scan_field(prefix_single_idx: int, prefix_table_idx: int, sep_subset_idx: int) -> WasmFunc:
+    """Internal helper: scan one string slice in linear memory for 1..64 short ASCII prefixes.
+
+    fn(str_ptr, str_len, prefix_count, single_first, single_second, dst_ptr, mode_add) -> i32
+      0 = exact counts written/added into dst_ptr[0..prefix_count-1]
+      1 = fallback needed (rare non-separator Unicode or > 2048 B)
+    """
+    f = WasmFunc([I32] * 7, [I32])
+    str_ptr, str_len, prefix_count, single_first, single_second, dst_ptr, mode_add = range(7)
+    end_pad = f.alloc_local(I32)
+    hits = f.alloc_local(I32)
+    tail = f.alloc_local(I32)
+    p = f.alloc_local(I32)
+    off = f.alloc_local(I32)
+    first_at = PREFIX_OFFSET + 2048 + 16
+    pairs_at = first_at + 37 * 2
+    counts_at = DATA_OFFSET - 512
+
+    # Short-circuit only empty strings so 1..2 byte invalid UTF-8 sequences still trigger JS fallback
+    f.get(str_len); f.i32_eqz()
+    f.if_()
+    f.get(mode_add); f.i32_eqz()
+    f.if_()
+    f.get(dst_ptr); f.i32_const(0); f.get(prefix_count); f.i32_const(2); f.i32_shl(); f.memory_fill()
+    f.end()
+    f.i32_const(0); f.ret()
+    f.end()
+
+    f.get(str_len); f.i32_const(2048); f.i32_gt_u()
+    f.if_(); f.i32_const(1); f.ret(); f.end()
+
+    # Copy into PREFIX_OFFSET + 1 with 1 leading zero and 15 trailing zeroes
+    f.i32_const(PREFIX_OFFSET); f.i32_const(0); f.i32_store8(0)
+    f.i32_const(PREFIX_OFFSET + 1); f.get(str_ptr); f.get(str_len); f.memory_copy()
+    f.i32_const(PREFIX_OFFSET + 1); f.get(str_len); f.i32_add(); f.tee(end_pad)
+    f.i64_const(0); f.i64_store(0, align=0)
+    f.get(end_pad); f.i64_const(0); f.i64_store(7, align=0)
+
+    f.get(single_first)
+    f.if_()
+    f.i32_const(PREFIX_OFFSET); f.get(str_len); f.get(single_first); f.get(single_second); f.i32_const(-1)
+    f.call(prefix_single_idx); f.tee(hits)
+    f.i32_const(0); f.i32_lt_s()
+    f.if_()
+    f.i32_const(PREFIX_OFFSET); f.get(str_len); f.call(sep_subset_idx); f.tee(tail)
+    f.i32_const(0); f.i32_lt_s()
+    f.if_(); f.i32_const(1); f.ret(); f.end()
+    f.i32_const(PREFIX_OFFSET); f.get(str_len); f.i32_add(); f.get(tail); f.i32_sub()
+    f.get(tail); f.get(single_first); f.get(single_second); f.i32_const(0)
+    f.call(prefix_single_idx); f.tee(hits)
+    f.i32_const(0); f.i32_lt_s()
+    f.if_(); f.i32_const(1); f.ret(); f.end()
+    f.end()
+    f.get(mode_add)
+    f.if_()
+    f.get(dst_ptr); f.get(dst_ptr); f.i32_load(0, align=2); f.get(hits); f.i32_add(); f.i32_store(0, align=2)
+    f.else_()
+    f.get(dst_ptr); f.get(hits); f.i32_store(0, align=2)
+    f.end()
+    f.i32_const(0); f.ret()
+    f.end()
+
+    # Multi-prefix table path (2..64 prefixes)
+    f.i32_const(PREFIX_OFFSET); f.get(str_len); f.i32_const(first_at); f.i32_const(pairs_at)
+    f.get(prefix_count); f.i32_const(counts_at); f.i32_const(-1)
+    f.call(prefix_table_idx)
+    f.if_()
+    f.i32_const(PREFIX_OFFSET); f.get(str_len); f.call(sep_subset_idx); f.tee(tail)
+    f.i32_const(0); f.i32_lt_s()
+    f.if_(); f.i32_const(1); f.ret(); f.end()
+    f.i32_const(PREFIX_OFFSET); f.get(str_len); f.i32_add(); f.get(tail); f.i32_sub()
+    f.get(tail); f.i32_const(first_at); f.i32_const(pairs_at)
+    f.get(prefix_count); f.i32_const(counts_at); f.i32_const(0)
+    f.call(prefix_table_idx)
+    f.if_(); f.i32_const(1); f.ret(); f.end()
+    f.end()
+
+    f.i32_const(0); f.set(p)
+    f.block(); f.loop()
+    f.get(p); f.get(prefix_count); f.i32_ge_u(); f.br_if(1)
+    f.get(p); f.i32_const(2); f.i32_shl(); f.set(off)
+    f.get(mode_add)
+    f.if_()
+    f.get(dst_ptr); f.get(off); f.i32_add()
+    f.get(dst_ptr); f.get(off); f.i32_add(); f.i32_load(0, align=2)
+    f.i32_const(counts_at); f.get(off); f.i32_add(); f.i32_load(0, align=2)
+    f.i32_add(); f.i32_store(0, align=2)
+    f.else_()
+    f.get(dst_ptr); f.get(off); f.i32_add()
+    f.i32_const(counts_at); f.get(off); f.i32_add(); f.i32_load(0, align=2)
+    f.i32_store(0, align=2)
+    f.end()
+    f.get(p); f.i32_const(1); f.i32_add(); f.set(p)
+    f.br(0); f.end(); f.end()
+    f.i32_const(0)
+    return f
+
+
+def build_fn_fspk_short_prefix_shard(scan_field_idx: int) -> WasmFunc:
+    """Whole-shard SIMD128 short-prefix scanner (1 call per shard instead of ~464 JS->Wasm crossings).
+
+    fn(meta_ptr, meta_len, doc_count, cat_count, tag_count,
+       cat_rel, tag_rel, tagref_rel, str_rel,
+       prefix_count, single_code, pack_mode,
+       scratch_ptr, out_weights_ptr, out_fb_ptr) -> i32
+      >= 0 : number of document rows requiring rare JS NFKC fallback (marked 1 in out_fb_ptr)
+      -1   : bounds violation (caller falls back to JS for exact ProtocolError)
+    """
+    f = WasmFunc([I32] * 15, [I32])
+    (meta_ptr, meta_len, doc_count, cat_count, tag_count,
+     cat_rel, tag_rel, tagref_rel, str_rel,
+     prefix_count, single_code, pack_mode,
+     scratch_ptr, out_weights_ptr, out_fb_ptr) = range(15)
+
+    single_first = f.alloc_local(I32)
+    single_second = f.alloc_local(I32)
+    str_base = f.alloc_local(I32)
+    str_limit = f.alloc_local(I32)
+    cat_base = f.alloc_local(I32)
+    tag_base = f.alloc_local(I32)
+    tagref_base = f.alloc_local(I32)
+    tagref_cap = f.alloc_local(I32)
+    cat_counts = f.alloc_local(I32)
+    cat_fb = f.alloc_local(I32)
+    tag_counts = f.alloc_local(I32)
+    tag_fb = f.alloc_local(I32)
+    title_hits = f.alloc_local(I32)
+    meta_hits = f.alloc_local(I32)
+    row_stride = f.alloc_local(I32)
+    i = f.alloc_local(I32)
+    j = f.alloc_local(I32)
+    p = f.alloc_local(I32)
+    at = f.alloc_local(I32)
+    s_off = f.alloc_local(I32)
+    s_len = f.alloc_local(I32)
+    fb = f.alloc_local(I32)
+    fb_total = f.alloc_local(I32)
+    cat_idx = f.alloc_local(I32)
+    refs = f.alloc_local(I32)
+    tag_off = f.alloc_local(I32)
+    tag_idx = f.alloc_local(I32)
+    src_ptr = f.alloc_local(I32)
+    t_cnt = f.alloc_local(I32)
+    m_cnt = f.alloc_local(I32)
+
+    def reject_if() -> None:
+        f.if_(); f.i32_const(-1); f.ret(); f.end()
+
+    # Validate bounds
+    f.get(prefix_count); f.i32_const(1); f.i32_sub(); f.i32_const(64); f.i32_ge_u(); reject_if()
+    f.get(str_rel); f.get(meta_len); f.i32_gt_u()
+    f.get(tagref_rel); f.get(str_rel); f.i32_gt_u(); f.i32_or()
+    f.get(doc_count); f.i32_const(76); f.i32_mul(); f.get(meta_len); f.i32_gt_u(); f.i32_or()
+    f.get(cat_rel); f.get(cat_count); f.i32_const(16); f.i32_mul(); f.i32_add(); f.get(meta_len); f.i32_gt_u(); f.i32_or()
+    f.get(tag_rel); f.get(tag_count); f.i32_const(16); f.i32_mul(); f.i32_add(); f.get(meta_len); f.i32_gt_u(); f.i32_or()
+    reject_if()
+
+    f.get(single_code); f.i32_const(255); f.i32_and(); f.set(single_first)
+    f.get(single_code); f.i32_const(8); f.i32_shr_u(); f.set(single_second)
+    f.get(meta_ptr); f.get(str_rel); f.i32_add(); f.set(str_base)
+    f.get(meta_len); f.get(str_rel); f.i32_sub(); f.set(str_limit)
+    f.get(meta_ptr); f.get(cat_rel); f.i32_add(); f.set(cat_base)
+    f.get(meta_ptr); f.get(tag_rel); f.i32_add(); f.set(tag_base)
+    f.get(meta_ptr); f.get(tagref_rel); f.i32_add(); f.set(tagref_base)
+    f.get(str_rel); f.get(tagref_rel); f.i32_sub(); f.i32_const(1); f.i32_shr_u(); f.set(tagref_cap)
+
+    f.get(prefix_count); f.i32_const(2); f.i32_shl(); f.set(row_stride)
+
+    # Partition scratch_ptr (all 4-byte aligned)
+    f.get(scratch_ptr); f.set(cat_counts)
+    f.get(cat_counts); f.get(cat_count); f.get(row_stride); f.i32_mul(); f.i32_add(); f.set(cat_fb)
+    f.get(cat_fb); f.get(cat_count); f.i32_const(3); f.i32_add(); f.i32_const(-4); f.i32_and(); f.i32_add(); f.set(tag_counts)
+    f.get(tag_counts); f.get(tag_count); f.get(row_stride); f.i32_mul(); f.i32_add(); f.set(tag_fb)
+    f.get(tag_fb); f.get(tag_count); f.i32_const(3); f.i32_add(); f.i32_const(-4); f.i32_and(); f.i32_add(); f.set(title_hits)
+    f.get(title_hits); f.get(row_stride); f.i32_add(); f.set(meta_hits)
+
+    def scan_dictionary(dict_base: int, dict_cnt: int, dst_counts: int, dst_fb: int) -> None:
+        f.i32_const(0); f.set(i)
+        f.get(dict_base); f.set(at)
+        f.block(); f.loop()
+        f.get(i); f.get(dict_cnt); f.i32_ge_u(); f.br_if(1)
+        f.get(at); f.i32_load(4, align=2); f.set(s_off)
+        f.get(at); f.i32_load16_u(8, align=1); f.set(s_len)
+        f.get(s_len); f.i32_const(512); f.i32_gt_u()
+        f.get(s_off); f.get(str_limit); f.i32_gt_u(); f.i32_or()
+        f.get(s_len); f.get(str_limit); f.get(s_off); f.i32_sub(); f.i32_gt_u(); f.i32_or()
+        reject_if()
+        f.get(dst_fb); f.get(i); f.i32_add()
+        f.get(str_base); f.get(s_off); f.i32_add(); f.get(s_len)
+        f.get(prefix_count); f.get(single_first); f.get(single_second)
+        f.get(dst_counts); f.get(i); f.get(row_stride); f.i32_mul(); f.i32_add()
+        f.i32_const(0)
+        f.call(scan_field_idx)
+        f.i32_store8(0)
+        f.get(at); f.i32_const(16); f.i32_add(); f.set(at)
+        f.get(i); f.i32_const(1); f.i32_add(); f.set(i)
+        f.br(0); f.end(); f.end()
+
+    # 1. Scan category and tag dictionaries once
+    scan_dictionary(cat_base, cat_count, cat_counts, cat_fb)
+    scan_dictionary(tag_base, tag_count, tag_counts, tag_fb)
+
+    def add_dict_entry(base_counts: int, idx_loc: int) -> None:
+        f.get(base_counts); f.get(idx_loc); f.get(row_stride); f.i32_mul(); f.i32_add(); f.set(src_ptr)
+        f.i32_const(0); f.set(p)
+        f.block(); f.loop()
+        f.get(p); f.get(prefix_count); f.i32_ge_u(); f.br_if(1)
+        f.get(meta_hits); f.get(p); f.i32_const(2); f.i32_shl(); f.i32_add()
+        f.get(meta_hits); f.get(p); f.i32_const(2); f.i32_shl(); f.i32_add(); f.i32_load(0, align=2)
+        f.get(src_ptr); f.get(p); f.i32_const(2); f.i32_shl(); f.i32_add(); f.i32_load(0, align=2)
+        f.i32_add(); f.i32_store(0, align=2)
+        f.get(p); f.i32_const(1); f.i32_add(); f.set(p)
+        f.br(0); f.end(); f.end()
+
+    # 2. Scan all documents
+    f.i32_const(0); f.set(fb_total)
+    f.i32_const(0); f.set(i)
+    f.get(meta_ptr); f.set(at)
+    f.block(); f.loop()
+    f.get(i); f.get(doc_count); f.i32_ge_u(); f.br_if(1)
+    f.i32_const(0); f.set(fb)
+
+    # Title
+    f.get(at); f.i32_load(32, align=2); f.set(s_off)
+    f.get(at); f.i32_load16_u(36, align=1); f.set(s_len)
+    f.get(s_len); f.i32_const(256); f.i32_gt_u()
+    f.get(s_off); f.get(str_limit); f.i32_gt_u(); f.i32_or()
+    f.get(s_len); f.get(str_limit); f.get(s_off); f.i32_sub(); f.i32_gt_u(); f.i32_or()
+    reject_if()
+    f.get(str_base); f.get(s_off); f.i32_add(); f.get(s_len)
+    f.get(prefix_count); f.get(single_first); f.get(single_second)
+    f.get(title_hits); f.i32_const(0)
+    f.call(scan_field_idx); f.get(fb); f.i32_or(); f.set(fb)
+
+    # Summary
+    f.get(at); f.i32_load(40, align=2); f.set(s_off)
+    f.get(at); f.i32_load16_u(44, align=1); f.set(s_len)
+    f.get(s_len); f.i32_const(2048); f.i32_gt_u()
+    f.get(s_off); f.get(str_limit); f.i32_gt_u(); f.i32_or()
+    f.get(s_len); f.get(str_limit); f.get(s_off); f.i32_sub(); f.i32_gt_u(); f.i32_or()
+    reject_if()
+    f.get(fb); f.i32_eqz()
+    f.if_()
+    f.get(str_base); f.get(s_off); f.i32_add(); f.get(s_len)
+    f.get(prefix_count); f.get(single_first); f.get(single_second)
+    f.get(meta_hits); f.i32_const(0)
+    f.call(scan_field_idx); f.set(fb)
+    f.end()
+
+    # Category
+    f.get(at); f.i32_load16_u(4, align=1); f.tee(cat_idx)
+    f.i32_const(65535); f.i32_ne()
+    f.if_()
+    f.get(cat_idx); f.get(cat_count); f.i32_ge_u(); reject_if()
+    f.get(fb); f.i32_eqz()
+    f.if_()
+    f.get(cat_fb); f.get(cat_idx); f.i32_add(); f.i32_load8_u(0)
+    f.if_()
+    f.i32_const(1); f.set(fb)
+    f.else_()
+    add_dict_entry(cat_counts, cat_idx)
+    f.end()
+    f.end()
+    f.end()
+
+    # Tags
+    f.get(at); f.i32_load16_u(6, align=1); f.set(refs)
+    f.get(at); f.i32_load(8, align=2); f.set(tag_off)
+    f.get(tag_off); f.get(tagref_cap); f.i32_gt_u()
+    f.get(refs); f.get(tagref_cap); f.get(tag_off); f.i32_sub(); f.i32_gt_u(); f.i32_or()
+    reject_if()
+    f.i32_const(0); f.set(j)
+    f.block(); f.loop()
+    f.get(j); f.get(refs); f.i32_ge_u(); f.br_if(1)
+    f.get(tagref_base); f.get(tag_off); f.get(j); f.i32_add(); f.i32_const(1); f.i32_shl(); f.i32_add()
+    f.i32_load16_u(0, align=1); f.tee(tag_idx)
+    f.get(tag_count); f.i32_ge_u(); reject_if()
+    f.get(fb); f.i32_eqz()
+    f.if_()
+    f.get(tag_fb); f.get(tag_idx); f.i32_add(); f.i32_load8_u(0)
+    f.if_()
+    f.i32_const(1); f.set(fb)
+    f.else_()
+    add_dict_entry(tag_counts, tag_idx)
+    f.end()
+    f.end()
+    f.get(j); f.i32_const(1); f.i32_add(); f.set(j)
+    f.br(0); f.end(); f.end()
+
+    # Record fallback flag or write weights
+    f.get(out_fb_ptr); f.get(i); f.i32_add(); f.get(fb); f.i32_store8(0)
+    f.get(fb)
+    f.if_()
+    f.get(fb_total); f.i32_const(1); f.i32_add(); f.set(fb_total)
+    f.else_()
+    f.i32_const(0); f.set(p)
+    f.block(); f.loop()
+    f.get(p); f.get(prefix_count); f.i32_ge_u(); f.br_if(1)
+    f.get(title_hits); f.get(p); f.i32_const(2); f.i32_shl(); f.i32_add(); f.i32_load(0, align=2); f.set(t_cnt)
+    f.get(meta_hits); f.get(p); f.i32_const(2); f.i32_shl(); f.i32_add(); f.i32_load(0, align=2); f.set(m_cnt)
+    f.get(pack_mode)
+    f.if_()
+    f.get(out_weights_ptr)
+    f.get(p); f.get(doc_count); f.i32_mul(); f.get(i); f.i32_add(); f.i32_const(1); f.i32_shl(); f.i32_add()
+    f.i32_const(0xFFFF)
+    f.get(t_cnt); f.i32_const(10); f.i32_shl(); f.get(m_cnt); f.i32_or()
+    f.get(t_cnt); f.i32_const(64); f.i32_ge_u()
+    f.get(m_cnt); f.i32_const(1023); f.i32_gt_u(); f.i32_or()
+    f.select()
+    f.i32_store16(0, align=1)
+    f.else_()
+    f.get(out_weights_ptr)
+    f.get(p); f.get(doc_count); f.i32_mul(); f.get(i); f.i32_add(); f.i32_const(3); f.i32_shl(); f.i32_add()
+    f.get(t_cnt); f.f64_convert_i32_u(); f.f64_const(2.25); f.f64_mul()
+    f.get(m_cnt); f.f64_convert_i32_u(); f.f64_const(0.55); f.f64_mul()
+    f.f64_add()
+    f.f64_store(0, align=3)
+    f.end()
+    f.get(p); f.i32_const(1); f.i32_add(); f.set(p)
+    f.br(0); f.end(); f.end()
+    f.end()
+
+    f.get(at); f.i32_const(76); f.i32_add(); f.set(at)
+    f.get(i); f.i32_const(1); f.i32_add(); f.set(i)
+    f.br(0); f.end(); f.end()
+
+    f.get(fb_total)
     return f
 
 
@@ -4150,6 +4878,10 @@ def assemble_wasm_module() -> bytes:
     #  21: sha256_compress_x10_const (internal, 10-way hybrid constant Block-1)
     #  22: sha256_precompute_wk1 (internal, precompute constant Block-1 WK1[0..63])
     #  23: fspk_validate_postings (full-shard FSPK v4 posting validator)
+    #  24: fspk_validate_utf8 (internal, SIMD128 strict RFC 3629 UTF-8 validator)
+    #  25: fspk_validate_shard (unified single-pass full-shard FSPK v4 validator)
+    #  26: fspk_scan_field (internal, SIMD128 single/multi short-prefix field scanner)
+    #  27: fspk_short_prefix_shard (whole-shard SIMD128 short-prefix scanner)
     funcs: list[tuple[str | None, WasmFunc]] = [
         (None, build_fn_sha256_compress()),
         ("crc16_modbus", build_fn_crc16_modbus()),
@@ -4175,6 +4907,10 @@ def assemble_wasm_module() -> bytes:
         (None, build_fn_sha256_compress_x10_const()),
         (None, build_fn_sha256_precompute_wk1()),
         ("fspk_validate_postings", build_fn_fspk_validate_postings(6)),
+        (None, build_fn_fspk_validate_utf8()),
+        ("fspk_validate_shard", build_fn_fspk_validate_shard(24, 23)),
+        (None, build_fn_fspk_scan_field(14, 15, 16)),
+        ("fspk_short_prefix_shard", build_fn_fspk_short_prefix_shard(26)),
     ]
 
     crc_bytes = build_crc16_table_bytes()

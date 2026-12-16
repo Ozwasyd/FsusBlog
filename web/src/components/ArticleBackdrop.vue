@@ -4,6 +4,7 @@ import { decodeBackdropPack, type DecodedBackdropPack } from '../../contracts/ar
 
 const props = defineProps<{
   pack: Uint8Array | null | undefined
+  decoded?: DecodedBackdropPack | null
   hasCover?: boolean
   previewMode?: 'desktop' | 'mobile'
 }>()
@@ -27,6 +28,7 @@ onBeforeUnmount(() => {
 })
 
 const decoded = computed<DecodedBackdropPack | null>(() => {
+  if (props.decoded) return props.decoded
   if (!props.pack || props.pack.byteLength === 0) return null
   try {
     return decodeBackdropPack(props.pack)

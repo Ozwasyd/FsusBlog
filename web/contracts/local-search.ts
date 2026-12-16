@@ -5,7 +5,14 @@ import type { ArticleCard } from './public-articles.ts';
 import { FrameType, WireHeaders, WireLayouts as L, WireLimits as Limit, WireRoutes } from './wire-constants.generated.ts';
 import lexicon from '../../contracts/search-lexicon.json' with { type: 'json' };
 import { analyzeQuery, hashTerm32, isStrictExactIdentifier } from './search-analyzer.ts';
-import { fspkScorePageWasm, fspkValidatePostingsWasm, prepareFspkPrefixesWasm, withFspkScorePageWasm } from './wasm-accel.ts';
+import {
+  fspkScorePageWasm,
+  fspkShortPrefixShardWasm,
+  fspkValidatePostingsWasm,
+  fspkValidateShardWasm,
+  prepareFspkPrefixesWasm,
+  withFspkScorePageWasm,
+} from './wasm-accel.ts';
 import {
   allowsRelaxation,
   BODY_PHRASE_BONUS_FACTOR,
@@ -647,6 +654,16 @@ const FSPK_VALIDATE_ERRORS = [
   'posting position fields',
   'posting end or position flag',
   'shard trailing bytes',
+  'reserved bytes',
+  'dictionary identity',
+  'string slice',
+  'utf8',
+  'document identity or tags',
+  'publish timestamp',
+  'document title',
+  'document tag order',
+  'publication coordinates',
+  'shard tag references',
 ] as const;
 
 /** Validate a complete FSPK v4 shard before publishing any document IDs. */
@@ -686,6 +703,36 @@ export function validateCorpusPage(
       stringAt === align(tagRefAt + referenceCount * 2) && postingAt >= stringAt && postingAt === align(postingAt) &&
       end === b.length, 'shard layout');
     requireWire(allowEmptyPage || docCount > 0, 'empty corpus page');
+
+    const wasmShardRc = fspkValidateShardWasm(
+      b.data,
+      maxWord,
+      tf.length,
+      Limit.TaxonomyNameBytes,
+      Limit.TitleBytes,
+      Limit.TaxonomyTagCount,
+      tagCount,
+    );
+    if (wasmShardRc !== null) {
+      if (wasmShardRc === 17) throw new ProtocolError('Invalid AEDS UTF-8');
+      if (wasmShardRc !== 0) {
+        failWire(FSPK_VALIDATE_ERRORS[wasmShardRc] ?? 'term metadata');
+      }
+      const data = b.data;
+      if (seenIds) {
+        for (let i = 0; i < docCount; i++) {
+          requireWire(!seenIds.has(readU32Direct(data, docAt + i * L.SearchDocumentRecordSize)), 'duplicate corpus article');
+        }
+        for (let i = 0; i < docCount; i++) {
+          seenIds.add(readU32Direct(data, docAt + i * L.SearchDocumentRecordSize));
+        }
+      }
+      return {
+        docCount,
+        firstArticleId: docCount > 0 ? readU32Direct(data, docAt) : 0,
+        lastArticleId: docCount > 0 ? readU32Direct(data, docAt + (docCount - 1) * L.SearchDocumentRecordSize) : 0,
+      };
+    }
 
     b.zero(termAt + termCount * L.SearchTermRecordSize, docAt - (termAt + termCount * L.SearchTermRecordSize));
     b.zero(docAt + docCount * L.SearchDocumentRecordSize, categoryAt - (docAt + docCount * L.SearchDocumentRecordSize));
@@ -1600,6 +1647,10 @@ function shortPrefixWeights(
   if (output) requireWire(output.length === length, 'short prefix weight count');
   const weights = output ?? new Float64Array(length);
   const pack = weights instanceof Uint16Array;
+
+  const fallbackRows = fspkShortPrefixShardWasm(b.data, header, prefixes, weights);
+  if (fallbackRows !== null && fallbackRows.length === 0) return weights;
+
   const dictionaryCounts = new Map<number, Uint32Array>();
   const titleHits = new Uint32Array(pCount);
   const metaHits = new Uint32Array(pCount);
@@ -1608,7 +1659,7 @@ function shortPrefixWeights(
     if (prefixes[i].length < minPrefixLen) minPrefixLen = prefixes[i].length;
   }
 
-  const countPrefixes = prepareFspkPrefixesWasm(prefixes);
+  const countPrefixes = fallbackRows === null ? prepareFspkPrefixesWasm(prefixes) : null;
   function addField(bytes: Uint8Array, hits: Uint32Array) {
     if (bytes.length >= 24 && countPrefixes?.(bytes, hits)) return;
     addAsciiPrefixMatchesMulti(decodeUtf8(bytes), prefixes, hits, minPrefixLen);
@@ -1624,7 +1675,7 @@ function shortPrefixWeights(
     for (let i = 0; i < pCount; i++) metaHits[i] += counts[i];
   }
 
-  for (let row = 0; row < docCount; row++) {
+  const scanRow = (row: number) => {
     const at = docAt + row * L.SearchDocumentRecordSize;
     titleHits.fill(0);
     metaHits.fill(0);
@@ -1651,6 +1702,12 @@ function shortPrefixWeights(
         ? (t >= 64 || m > prefixMetaMask ? prefixOverflow : (t << prefixMetaBits) | m)
         : prefixWeight(t, m);
     }
+  };
+
+  if (fallbackRows !== null) {
+    for (let fi = 0; fi < fallbackRows.length; fi++) scanRow(fallbackRows[fi]);
+  } else {
+    for (let row = 0; row < docCount; row++) scanRow(row);
   }
   return weights;
 }

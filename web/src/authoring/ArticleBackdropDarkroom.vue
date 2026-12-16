@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import { computed, markRaw, nextTick, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { FsusAlert, FsusButton, FsusSegmentedControl, FsusTag, type FsusSegmentOption } from '@ozwasyd/fsusui'
 import '@ozwasyd/fsusui/styles/markdown.css'
 import { FsusMarkdownRenderer } from '@ozwasyd/fsusui/markdown'
@@ -41,7 +41,6 @@ import {
   BACKDROP_MAX_SCULPT_OPS,
   BACKDROP_MAX_SEGMENTS,
   cloneBackdropSource,
-  cloneSculptOp,
   createCleanSculptSource,
   createCleanStarterGroup,
   createCleanStarterSource,
@@ -130,6 +129,28 @@ let sculptDragBaseBeams: SculptBeam[] | null = null
 let sculptWasmBaseActive = false
 let sculptRafId = 0
 let sculptLiveDirty = false
+let cachedRects = new WeakMap<Element, DOMRect>()
+
+function invalidateCachedRects() {
+  cachedRects = new WeakMap<Element, DOMRect>()
+}
+
+function getElementRect(el: Element, forceRefresh = false): DOMRect {
+  if (!forceRefresh) {
+    const cached = cachedRects.get(el)
+    if (cached && cached.width > 0 && cached.height > 0) return cached
+  }
+  const rect = el.getBoundingClientRect()
+  if (rect.width > 0 && rect.height > 0) cachedRects.set(el, rect)
+  return rect
+}
+
+function markSculptOpsRaw(src: BackdropSource): BackdropSource {
+  if (src.sculpt && src.sculpt.ops.length > 0) {
+    src.sculpt.ops = src.sculpt.ops.map(op => markRaw(op))
+  }
+  return src
+}
 
 const loading = ref(false)
 const saving = ref(false)
@@ -392,6 +413,7 @@ function clamp(v: number, lo: number, hi: number): number {
 }
 
 function updateDesktopScale() {
+  invalidateCachedRects()
   const host = desktopHostEl.value
   if (!host) return
   const availW = Math.max(240, host.clientWidth - 88)
@@ -424,7 +446,7 @@ function scheduleCompile(immediate = false) {
     const seq = ++compileSeq
     compiling.value = true
     const snapshot = cloneBackdropSource(source.value)
-    const result = await ensureCompiler().compile(snapshot, BACKDROP_WORKER_TIMEOUT_MS)
+    const result = await ensureCompiler().compile(snapshot, BACKDROP_WORKER_TIMEOUT_MS, { alreadyCloned: true })
     if (seq !== compileSeq) return
     compiling.value = false
     if (result.ok) {
@@ -510,7 +532,7 @@ async function loadInitialBackdrop() {
     if (state.enabled && state.sourceJson.trim().length > 0) {
       const parsed = normalizeBackdropSource(JSON.parse(state.sourceJson))
       if (parsed) {
-        source.value = parsed
+        source.value = markSculptOpsRaw(parsed)
         enabled.value = true
         if (state.bakedPack.byteLength > 0) {
           compiledPack.value = state.bakedPack
@@ -592,7 +614,8 @@ function ensureSculpt(): SculptConfig {
 }
 
 function pushSculptUndoSnapshot() {
-  const ops = ensureSculpt().ops.map(cloneSculptOp)
+  // Committed SculptOp instances are immutable markRaw objects; shallow-copying the ops list avoids deep Proxy/point clones.
+  const ops = [...ensureSculpt().ops]
   const nextStack = [...sculptUndoStack.value, ops]
   if (nextStack.length > 50) nextStack.shift()
   sculptUndoStack.value = nextStack
@@ -604,8 +627,8 @@ function undoSculpt() {
   const sc = ensureSculpt()
   const prev = sculptUndoStack.value[sculptUndoStack.value.length - 1]
   sculptUndoStack.value = sculptUndoStack.value.slice(0, -1)
-  sculptRedoStack.value = [...sculptRedoStack.value, sc.ops.map(cloneSculptOp)]
-  sc.ops = prev.map(cloneSculptOp)
+  sculptRedoStack.value = [...sculptRedoStack.value, [...sc.ops]]
+  sc.ops = [...prev]
   toolbarStatusMsg.value = t('author.articleBackdrop.announcedUndo')
   markDirtyAndCompile(true)
 }
@@ -615,8 +638,8 @@ function redoSculpt() {
   const sc = ensureSculpt()
   const next = sculptRedoStack.value[sculptRedoStack.value.length - 1]
   sculptRedoStack.value = sculptRedoStack.value.slice(0, -1)
-  sculptUndoStack.value = [...sculptUndoStack.value, sc.ops.map(cloneSculptOp)]
-  sc.ops = next.map(cloneSculptOp)
+  sculptUndoStack.value = [...sculptUndoStack.value, [...sc.ops]]
+  sc.ops = [...next]
   toolbarStatusMsg.value = t('author.articleBackdrop.announcedRedo')
   markDirtyAndCompile(true)
 }
@@ -821,7 +844,7 @@ function autoFrameMobileViewBox() {
 
 function onSculptPointerDown(e: PointerEvent) {
   if (!enabled.value || editorMode.value !== 'sculpt' || e.button !== 0) return
-  const pt = svgPointFromEvent(sculptOverlaySvgEl.value, e)
+  const pt = svgPointFromEvent(sculptOverlaySvgEl.value, e, true)
   if (!pt) return
   sculptHoverCoord = pt
   const sc = ensureSculpt()
@@ -884,7 +907,7 @@ function onSculptPointerUp() {
     const sc = ensureSculpt()
     if (sc.ops.length < BACKDROP_MAX_SCULPT_OPS) {
       pushSculptUndoSnapshot()
-      sc.ops = [...sc.ops, finalized]
+      sc.ops = [...sc.ops, markRaw(finalized)]
       markDirtyAndCompile(true)
       return
     }
@@ -1160,7 +1183,7 @@ function setActiveBoundaryDelta(e: Event) {
 // Vertical ruler pointer interactions
 function onRulerTrackClick(e: MouseEvent) {
   if (!enabled.value || !rulerTrackEl.value) return
-  const rect = rulerTrackEl.value.getBoundingClientRect()
+  const rect = getElementRect(rulerTrackEl.value, true)
   if (rect.height <= 0) return
   const tVal = (e.clientY - rect.top) / rect.height
   insertBreakpointAt(tVal)
@@ -1170,12 +1193,13 @@ function startBoundaryDrag(idx: number, e: PointerEvent) {
   e.stopPropagation()
   selectedBoundaryIdx.value = idx
   draggingBoundaryIdx.value = idx
+  if (rulerTrackEl.value) getElementRect(rulerTrackEl.value, true)
   ;(e.currentTarget as HTMLElement).setPointerCapture(e.pointerId)
 }
 
 function moveBoundaryDrag(idx: number, e: PointerEvent) {
   if (draggingBoundaryIdx.value !== idx || !rulerTrackEl.value) return
-  const rect = rulerTrackEl.value.getBoundingClientRect()
+  const rect = getElementRect(rulerTrackEl.value)
   if (rect.height <= 0) return
   moveBoundary(idx, (e.clientY - rect.top) / rect.height)
 }
@@ -1202,9 +1226,9 @@ function onBoundaryKeydown(idx: number, e: KeyboardEvent) {
 }
 
 // Logical SVG coordinate conversion
-function svgPointFromEvent(svg: SVGSVGElement | undefined, e: PointerEvent | MouseEvent): AnchorPoint | null {
+function svgPointFromEvent(svg: SVGSVGElement | undefined, e: PointerEvent | MouseEvent, forceRefresh = false): AnchorPoint | null {
   if (!svg) return null
-  const rect = svg.getBoundingClientRect()
+  const rect = getElementRect(svg, forceRefresh)
   if (rect.width <= 0 || rect.height <= 0) return null
   return {
     x: ((e.clientX - rect.left) / rect.width) * BACKDROP_LOGICAL_WIDTH,
@@ -1217,6 +1241,7 @@ function startAnchorDrag(idx: number, e: PointerEvent) {
   if (freehandMode.value) return
   e.stopPropagation()
   draggingAnchorIdx.value = idx
+  if (overlaySvgEl.value) getElementRect(overlaySvgEl.value, true)
   ;(e.currentTarget as Element).setPointerCapture(e.pointerId)
 }
 
@@ -1276,7 +1301,7 @@ function resamplePolylineToAnchors(stroke: readonly AnchorPoint[], count = 8): A
 
 function onOverlayPointerDown(e: PointerEvent) {
   if (!enabled.value) return
-  const pt = svgPointFromEvent(overlaySvgEl.value, e)
+  const pt = svgPointFromEvent(overlaySvgEl.value, e, true)
   if (!pt) return
   if (freehandMode.value) {
     freehandStroke.value = [pt]
@@ -1317,7 +1342,7 @@ function onOverlayPointerUp() {
 // Mobile ViewBox interactive cropper
 function startCropDrag(mode: 'move' | 'nw' | 'ne' | 'sw' | 'se', e: PointerEvent) {
   e.stopPropagation()
-  const pt = svgPointFromEvent(cropSvgEl.value, e)
+  const pt = svgPointFromEvent(cropSvgEl.value, e, true)
   if (!pt) return
   cropDrag.value = {
     mode,
@@ -1398,7 +1423,7 @@ function applyJsonSource() {
       jsonError.value = t('author.articleBackdrop.jsonInvalid')
       return
     }
-    source.value = normalized
+    source.value = markSculptOpsRaw(normalized)
     enabled.value = true
     activeGroupIdx.value = 0
     selectedSegmentIdx.value = 0
@@ -1478,6 +1503,7 @@ watch(() => props.open, async (isOpen) => {
   const el = dialogEl.value
   if (isOpen) {
     void initBackdropWasm()
+    ensureCompiler().prewarm()
     previewTheme.value = detectCurrentDocumentTheme()
     await nextTick()
     if (el && !el.open) el.showModal()
@@ -1502,6 +1528,8 @@ onMounted(() => {
     resizeObserver = new ResizeObserver(() => updateDesktopScale())
     if (desktopHostEl.value) resizeObserver.observe(desktopHostEl.value)
   }
+  window.addEventListener('resize', invalidateCachedRects, { passive: true })
+  window.addEventListener('scroll', invalidateCachedRects, { passive: true, capture: true })
   updateDesktopScale()
 })
 
@@ -1518,6 +1546,8 @@ watch([activeTool, brushRadius, () => sculptConfig.value.mirrorDefault], () => {
 })
 
 onBeforeUnmount(() => {
+  window.removeEventListener('resize', invalidateCachedRects)
+  window.removeEventListener('scroll', invalidateCachedRects, true)
   if (sculptRafId !== 0 && typeof cancelAnimationFrame === 'function') {
     cancelAnimationFrame(sculptRafId)
     sculptRafId = 0
@@ -1870,6 +1900,7 @@ onBeforeUnmount(() => {
                 <ArticleBackdrop
                   v-else-if="enabled && compiledPack"
                   :pack="compiledPack"
+                  :decoded="compiledDecoded"
                   preview-mode="desktop"
                   :has-cover="Boolean(coverSrc)"
                 />
@@ -2156,6 +2187,7 @@ onBeforeUnmount(() => {
                     <ArticleBackdrop
                       v-if="enabled && compiledPack"
                       :pack="compiledPack"
+                      :decoded="compiledDecoded"
                       preview-mode="mobile"
                       :has-cover="Boolean(coverSrc)"
                     />

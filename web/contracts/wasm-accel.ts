@@ -63,11 +63,39 @@ interface WasmAccelExports {
     tfLen: number,
     rowsPtr: number,
   ) => number;
+  readonly fspk_validate_shard?: (
+    shardPtr: number,
+    shardLen: number,
+    maxWord: number,
+    tfLen: number,
+    taxLimit: number,
+    titleLimit: number,
+    maxTags: number,
+    scratchPtr: number,
+  ) => number;
+  readonly fspk_short_prefix_shard?: (
+    metaPtr: number,
+    metaLen: number,
+    docCount: number,
+    catCount: number,
+    tagCount: number,
+    catRel: number,
+    tagRel: number,
+    tagRefRel: number,
+    strRel: number,
+    prefixCount: number,
+    singleCode: number,
+    packMode: number,
+    scratchPtr: number,
+    outWeightsPtr: number,
+    outFbPtr: number,
+  ) => number;
 }
 
 interface WasmRuntime {
   readonly exports: WasmAccelExports;
   mem: Uint8Array;
+  u16: Uint16Array;
   u32: Uint32Array;
   i32: Int32Array;
   f64: Float64Array;
@@ -82,6 +110,7 @@ function syncViews(rt: WasmRuntime): void {
   const buf = rt.exports.memory.buffer;
   if (rt.mem.buffer !== buf) {
     rt.mem = new Uint8Array(buf);
+    rt.u16 = new Uint16Array(buf);
     rt.u32 = new Uint32Array(buf);
     rt.i32 = new Int32Array(buf);
     rt.f64 = new Float64Array(buf);
@@ -115,6 +144,7 @@ function buildRuntime(inst: WebAssembly.Instance): WasmRuntime {
   return {
     exports,
     mem: new Uint8Array(buf),
+    u16: new Uint16Array(buf),
     u32: new Uint32Array(buf),
     i32: new Int32Array(buf),
     f64: new Float64Array(buf),
@@ -695,4 +725,172 @@ export function fspkValidatePostingsWasm(
     rt.stagedShardBuf = null;
   }
   return rc;
+}
+
+/**
+ * Unified single-pass FSPK v4 full-shard admission validator (padding, dictionaries, documents,
+ * SIMD128 RFC 3629 UTF-8, tag references, i64 coordinates/timestamps, and postings) while
+ * warming the staged shard cache. Always copies fresh shard bytes into linear memory.
+ */
+export function fspkValidateShardWasm(
+  shard: Uint8Array,
+  maxWord: number,
+  tfLen: number,
+  taxLimit: number,
+  titleLimit: number,
+  maxTags: number,
+  tagCount: number,
+): number | null {
+  const rt = getRuntime();
+  if (!rt || !rt.exports.fspk_validate_shard) return null;
+
+  const shardPtr = WASM_ACCEL_DATA_OFFSET;
+  const scratchPtr = align8(shardPtr + shard.byteLength);
+  const totalBytes = scratchPtr + 4096 + tagCount * 4 - WASM_ACCEL_DATA_OFFSET;
+
+  const mem = ensureBuffer(rt, totalBytes);
+  if (!mem) return null;
+  // Admission always copies fresh bytes (caller buffers may be mutated/reused between validations).
+  mem.set(shard, WASM_ACCEL_DATA_OFFSET);
+  const rc = rt.exports.fspk_validate_shard(
+    shardPtr,
+    shard.byteLength,
+    maxWord | 0,
+    tfLen | 0,
+    taxLimit | 0,
+    titleLimit | 0,
+    maxTags | 0,
+    scratchPtr,
+  );
+  if (rc === 0) {
+    rt.stagedShardBuf = shard.buffer;
+    rt.stagedShardOffset = shard.byteOffset;
+    rt.stagedShardLength = shard.byteLength;
+  } else {
+    rt.stagedShardBuf = null;
+  }
+  return rc;
+}
+
+const prefixCodesCache = new WeakMap<readonly string[], Uint16Array | null>();
+const EMPTY_FALLBACK_ROWS: readonly number[] = Object.freeze([]);
+
+function compileShortPrefixCodes(prefixes: readonly string[]): Uint16Array | null {
+  const cached = prefixCodesCache.get(prefixes);
+  if (cached !== undefined) return cached;
+  const size = prefixes.length;
+  if (size === 0 || size > 64) {
+    prefixCodesCache.set(prefixes, null);
+    return null;
+  }
+  const codes = new Uint16Array(size);
+  for (let i = 0; i < size; i++) {
+    const prefix = prefixes[i];
+    if (!shortAsciiPrefix.test(prefix)) {
+      prefixCodesCache.set(prefixes, null);
+      return null;
+    }
+    const code = prefix.charCodeAt(0) | (prefix.length === 2 ? prefix.charCodeAt(1) << 8 : 0);
+    for (let j = 0; j < i; j++) {
+      if (codes[j] === code) {
+        prefixCodesCache.set(prefixes, null);
+        return null;
+      }
+    }
+    codes[i] = code;
+  }
+  prefixCodesCache.set(prefixes, codes);
+  return codes;
+}
+
+export interface FspkShortPrefixLayout {
+  readonly docCount: number;
+  readonly categoryCount: number;
+  readonly tagCount: number;
+  readonly docAt: number;
+  readonly categoryAt: number;
+  readonly tagAt: number;
+  readonly tagRefAt: number;
+  readonly stringAt: number;
+  readonly postingAt: number;
+}
+
+/**
+ * Scan all categories, tags, titles, and summaries in an admitted FSPK v4 shard for 1..64 short
+ * ASCII prefixes in one Wasm SIMD128 call (copying only metadata [docAt..postingAt], or 0 bytes
+ * when the shard is already staged). Returns list of document rows requiring rare JS NFKC fallback,
+ * or null when Wasm cannot handle the call.
+ */
+export function fspkShortPrefixShardWasm(
+  shard: Uint8Array,
+  layout: FspkShortPrefixLayout,
+  prefixes: readonly string[],
+  output: Uint16Array | Float64Array,
+): readonly number[] | null {
+  const { docCount, categoryCount, tagCount, docAt, categoryAt, tagAt, tagRefAt, stringAt, postingAt } = layout;
+  if (docCount <= 0 || postingAt < docAt || postingAt > shard.byteLength) return null;
+  const codes = compileShortPrefixCodes(prefixes);
+  if (!codes) return null;
+  const pCount = codes.length;
+  if (output.length !== pCount * docCount) return null;
+  const rt = getRuntime();
+  if (!rt || !rt.exports.fspk_short_prefix_shard) return null;
+  if (rt.postingsBorrowed) return null;
+
+  const packMode = output instanceof Uint16Array ? 1 : 0;
+  const rowStride = pCount * 4;
+  const align4 = (n: number): number => (n + 3) & ~3;
+  const scratchBytes =
+    categoryCount * rowStride +
+    align4(categoryCount) +
+    tagCount * rowStride +
+    align4(tagCount) +
+    rowStride * 2;
+  const weightsBytes = pCount * docCount * (packMode ? 2 : 8);
+  const metaLen = postingAt - docAt;
+  const auxBytes = align8(scratchBytes) + align8(weightsBytes) + align8(docCount);
+  const needed = align8(metaLen) + auxBytes;
+  const mem = ensureBuffer(rt, needed);
+  if (!mem) return null;
+  if (shard.buffer === mem.buffer || output.buffer === mem.buffer) return null;
+  // Always copy the compact metadata slice fresh so in-place caller mutations never read stale bytes.
+  rt.stagedShardBuf = null;
+  const metaPtr = WASM_ACCEL_DATA_OFFSET;
+  mem.set(shard.subarray(docAt, postingAt), metaPtr);
+  const scratchPtr = align8(metaPtr + metaLen);
+
+  const outWeightsPtr = align8(scratchPtr + scratchBytes);
+  const outFbPtr = align8(outWeightsPtr + weightsBytes);
+  if (pCount >= 2) stagePrefixTable(rt, codes);
+
+  const fbCount = rt.exports.fspk_short_prefix_shard(
+    metaPtr,
+    metaLen,
+    docCount,
+    categoryCount,
+    tagCount,
+    categoryAt - docAt,
+    tagAt - docAt,
+    tagRefAt - docAt,
+    stringAt - docAt,
+    pCount,
+    pCount === 1 ? codes[0] : 0,
+    packMode,
+    scratchPtr,
+    outWeightsPtr,
+    outFbPtr,
+  );
+  if (fbCount < 0) return null;
+
+  if (packMode) {
+    (output as Uint16Array).set(rt.u16.subarray(outWeightsPtr >>> 1, (outWeightsPtr >>> 1) + pCount * docCount));
+  } else {
+    (output as Float64Array).set(rt.f64.subarray(outWeightsPtr >>> 3, (outWeightsPtr >>> 3) + pCount * docCount));
+  }
+  if (fbCount === 0) return EMPTY_FALLBACK_ROWS;
+  const rows: number[] = [];
+  for (let row = 0; row < docCount; row++) {
+    if (mem[outFbPtr + row] !== 0) rows.push(row);
+  }
+  return rows;
 }

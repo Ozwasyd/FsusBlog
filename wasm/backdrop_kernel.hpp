@@ -131,7 +131,7 @@ inline double k_nan() noexcept { return bits_to_f64(0x7FF8000000000000ULL); }
 inline double k_inf() noexcept { return bits_to_f64(0x7FF0000000000000ULL); }
 
 inline bool k_isfinite(double x) noexcept {
-    return (f64_to_bits(x) & 0x7FF0000000000000ULL) != 0x7FF0000000000000ULL;
+    return __builtin_fabs(x) < k_inf();
 }
 
 inline bool k_isnan(double x) noexcept {
@@ -214,6 +214,53 @@ inline void k_sincos(double x, double& out_sin, double& out_cos) noexcept {
 
 inline double k_sin(double x) noexcept { double s, c; k_sincos(x, s, c); return s; }
 inline double k_cos(double x) noexcept { double s, c; k_sincos(x, s, c); return c; }
+
+#if defined(__wasm_simd128__)
+inline v128_t k_sincos_lane_x2(v128_t x, bool want_cos) noexcept {
+    constexpr double INV_PIO2 = 0.63661977236758134308;
+    constexpr double PIO2_HI = 1.57079632673412561417e+00;
+    constexpr double PIO2_LO = 6.07710050650619224932e-11;
+    const v128_t kf = wasm_f64x2_floor(wasm_f64x2_add(wasm_f64x2_mul(x, wasm_f64x2_splat(INV_PIO2)), wasm_f64x2_splat(0.5)));
+    const u32 m0 = static_cast<u32>(static_cast<i64>(wasm_f64x2_extract_lane(kf, 0))) & 3u;
+    const u32 m1 = static_cast<u32>(static_cast<i64>(wasm_f64x2_extract_lane(kf, 1))) & 3u;
+    const v128_t r = wasm_f64x2_sub(
+        wasm_f64x2_sub(x, wasm_f64x2_mul(kf, wasm_f64x2_splat(PIO2_HI))),
+        wasm_f64x2_mul(kf, wasm_f64x2_splat(PIO2_LO)));
+    const v128_t r2 = wasm_f64x2_mul(r, r);
+    v128_t sp = wasm_f64x2_splat(1.58969099521155010221e-10);
+    sp = wasm_f64x2_add(wasm_f64x2_splat(-2.50507602534068634195e-08), wasm_f64x2_mul(r2, sp));
+    sp = wasm_f64x2_add(wasm_f64x2_splat(2.75573137070700676789e-06), wasm_f64x2_mul(r2, sp));
+    sp = wasm_f64x2_add(wasm_f64x2_splat(-1.98412698298579493134e-04), wasm_f64x2_mul(r2, sp));
+    sp = wasm_f64x2_add(wasm_f64x2_splat(8.33333333332248946124e-03), wasm_f64x2_mul(r2, sp));
+    sp = wasm_f64x2_add(wasm_f64x2_splat(-1.66666666666666324348e-01), wasm_f64x2_mul(r2, sp));
+    const v128_t s = wasm_f64x2_mul(r, wasm_f64x2_add(wasm_f64x2_splat(1.0), wasm_f64x2_mul(r2, sp)));
+
+    v128_t cp = wasm_f64x2_splat(-1.13596475577881948265e-11);
+    cp = wasm_f64x2_add(wasm_f64x2_splat(2.08757232129817482790e-09), wasm_f64x2_mul(r2, cp));
+    cp = wasm_f64x2_add(wasm_f64x2_splat(-2.75573143513906633035e-07), wasm_f64x2_mul(r2, cp));
+    cp = wasm_f64x2_add(wasm_f64x2_splat(2.48015872894767294178e-05), wasm_f64x2_mul(r2, cp));
+    cp = wasm_f64x2_add(wasm_f64x2_splat(-1.38888888888741095749e-03), wasm_f64x2_mul(r2, cp));
+    cp = wasm_f64x2_add(wasm_f64x2_splat(4.16666666666666019037e-02), wasm_f64x2_mul(r2, cp));
+    cp = wasm_f64x2_add(wasm_f64x2_splat(-0.5), wasm_f64x2_mul(r2, cp));
+    const v128_t c = wasm_f64x2_add(wasm_f64x2_splat(1.0), wasm_f64x2_mul(r2, cp));
+
+    const v128_t sel_mask = wasm_i64x2_make(
+        (m0 & 1u) ? -1LL : 0LL,
+        (m1 & 1u) ? -1LL : 0LL);
+    const v128_t res = want_cos ? wasm_v128_bitselect(s, c, sel_mask) : wasm_v128_bitselect(c, s, sel_mask);
+    const u64 n0 = (want_cos ? ((m0 + 1u) & 2u) : (m0 & 2u)) ? 0x8000000000000000ULL : 0ULL;
+    const u64 n1 = (want_cos ? ((m1 + 1u) & 2u) : (m1 & 2u)) ? 0x8000000000000000ULL : 0ULL;
+    return wasm_v128_xor(res, wasm_i64x2_make(static_cast<i64>(n0), static_cast<i64>(n1)));
+}
+
+inline v128_t k_quintic_smoothstep_x2(v128_t r) noexcept {
+    const v128_t c = wasm_f64x2_pmax(wasm_f64x2_splat(0.0), wasm_f64x2_pmin(wasm_f64x2_splat(1.0), r));
+    const v128_t c2 = wasm_f64x2_mul(c, c);
+    return wasm_f64x2_mul(
+        wasm_f64x2_mul(c2, c),
+        wasm_f64x2_add(wasm_f64x2_mul(c, wasm_f64x2_sub(wasm_f64x2_mul(c, wasm_f64x2_splat(6.0)), wasm_f64x2_splat(15.0))), wasm_f64x2_splat(10.0)));
+}
+#endif
 
 inline double k_tan(double x) noexcept {
     double s, c;
@@ -619,10 +666,12 @@ inline void generate_bezier(
     for (u32 i = 0; i < n; ++i) {
         const double u = u_prime[i];
         const double m = 1.0 - u;
-        const double b0 = m * m * m;
-        const double b1 = 3.0 * m * m * u;
-        const double b2 = 3.0 * m * u * u;
-        const double b3 = u * u * u;
+        const double m2 = m * m;
+        const double u2 = u * u;
+        const double b0 = m2 * m;
+        const double b1 = 3.0 * m2 * u;
+        const double b2 = 3.0 * m * u2;
+        const double b3 = u2 * u;
         const double a1x = t1.x * b1;
         const double a1y = t1.y * b1;
         const double a2x = t2.x * b2;
@@ -630,8 +679,10 @@ inline void generate_bezier(
         c00 += a1x * a1x + a1y * a1y;
         c01 += a1x * a2x + a1y * a2y;
         c11 += a2x * a2x + a2y * a2y;
-        const double tx = pts[first + i].x - (p0.x * (b0 + b1) + p3.x * (b2 + b3));
-        const double ty = pts[first + i].y - (p0.y * (b0 + b1) + p3.y * (b2 + b3));
+        const double b01 = b0 + b1;
+        const double b23 = b2 + b3;
+        const double tx = pts[first + i].x - (p0.x * b01 + p3.x * b23);
+        const double ty = pts[first + i].y - (p0.y * b01 + p3.y * b23);
         x0 += a1x * tx + a1y * ty;
         x1 += a2x * tx + a2y * ty;
     }
@@ -662,10 +713,60 @@ inline void max_error_cubic(
 ) noexcept {
     max_dist_sq = 0.0;
     split_pt = (last - first + 1u) / 2u + first;
-    for (u32 i = first + 1u; i < last; ++i) {
-        const Vec2 p = eval_cubic(bez[0], bez[1], bez[2], bez[3], u[i - first]);
-        const double dx = p.x - pts[i].x;
-        const double dy = p.y - pts[i].y;
+    const double p0x = bez[0].x, p0y = bez[0].y;
+    const double p1x = bez[1].x, p1y = bez[1].y;
+    const double p2x = bez[2].x, p2y = bez[2].y;
+    const double p3x = bez[3].x, p3y = bez[3].y;
+    u32 i = first + 1u;
+#if defined(__wasm_simd128__)
+    if (i + 1u < last) {
+        const v128_t vone = wasm_f64x2_splat(1.0);
+        const v128_t vthree = wasm_f64x2_splat(3.0);
+        const v128_t vp0x = wasm_f64x2_splat(p0x), vp0y = wasm_f64x2_splat(p0y);
+        const v128_t vp1x = wasm_f64x2_splat(p1x), vp1y = wasm_f64x2_splat(p1y);
+        const v128_t vp2x = wasm_f64x2_splat(p2x), vp2y = wasm_f64x2_splat(p2y);
+        const v128_t vp3x = wasm_f64x2_splat(p3x), vp3y = wasm_f64x2_splat(p3y);
+        v128_t vmax = wasm_f64x2_splat(0.0);
+        for (; i + 1u < last; i += 2u) {
+            const v128_t ui = wasm_v128_load(u + (i - first));
+            const v128_t m = wasm_f64x2_sub(vone, ui);
+            const v128_t m2 = wasm_f64x2_mul(m, m);
+            const v128_t u2 = wasm_f64x2_mul(ui, ui);
+            const v128_t b0 = wasm_f64x2_mul(m2, m);
+            const v128_t b1 = wasm_f64x2_mul(wasm_f64x2_mul(vthree, m2), ui);
+            const v128_t b2 = wasm_f64x2_mul(wasm_f64x2_mul(vthree, m), u2);
+            const v128_t b3 = wasm_f64x2_mul(u2, ui);
+            const v128_t pa = wasm_v128_load(&pts[i]);
+            const v128_t pb = wasm_v128_load(&pts[i + 1u]);
+            const v128_t ptx = wasm_i64x2_shuffle(pa, pb, 0, 2);
+            const v128_t pty = wasm_i64x2_shuffle(pa, pb, 1, 3);
+            const v128_t px = wasm_f64x2_add(
+                wasm_f64x2_add(wasm_f64x2_add(wasm_f64x2_mul(b0, vp0x), wasm_f64x2_mul(b1, vp1x)), wasm_f64x2_mul(b2, vp2x)),
+                wasm_f64x2_mul(b3, vp3x));
+            const v128_t py = wasm_f64x2_add(
+                wasm_f64x2_add(wasm_f64x2_add(wasm_f64x2_mul(b0, vp0y), wasm_f64x2_mul(b1, vp1y)), wasm_f64x2_mul(b2, vp2y)),
+                wasm_f64x2_mul(b3, vp3y));
+            const v128_t dx = wasm_f64x2_sub(px, ptx);
+            const v128_t dy = wasm_f64x2_sub(py, pty);
+            const v128_t dsq = wasm_f64x2_add(wasm_f64x2_mul(dx, dx), wasm_f64x2_mul(dy, dy));
+            if (__builtin_expect(wasm_v128_any_true(wasm_f64x2_ge(dsq, vmax)), 0)) {
+                const double d0 = wasm_f64x2_extract_lane(dsq, 0);
+                if (d0 >= max_dist_sq) { max_dist_sq = d0; split_pt = i; }
+                const double d1 = wasm_f64x2_extract_lane(dsq, 1);
+                if (d1 >= max_dist_sq) { max_dist_sq = d1; split_pt = i + 1u; }
+                vmax = wasm_f64x2_splat(max_dist_sq);
+            }
+        }
+    }
+#endif
+    for (; i < last; ++i) {
+        const double ui = u[i - first];
+        const double m = 1.0 - ui;
+        const double m2 = m * m;
+        const double u2 = ui * ui;
+        const double b0 = m2 * m, b1 = 3.0 * m2 * ui, b2 = 3.0 * m * u2, b3 = u2 * ui;
+        const double dx = (b0 * p0x + b1 * p1x + b2 * p2x + b3 * p3x) - pts[i].x;
+        const double dy = (b0 * p0y + b1 * p1y + b2 * p2y + b3 * p3y) - pts[i].y;
         const double dsq = dx * dx + dy * dy;
         if (dsq >= max_dist_sq) {
             max_dist_sq = dsq;
@@ -675,6 +776,7 @@ inline void max_error_cubic(
 }
 
 struct FitScratch {
+    double edge_len[4096];
     double u_buf[4096];
     double u_next[4096];
     Vec2 rdp_pts[MAX_CHAIN_VERTS + 4u];
@@ -692,7 +794,7 @@ inline bool fit_cubic_range(
     if (n == 2u) {
         const Vec2 p0 = pts[first];
         const Vec2 p3 = pts[last];
-        const double dist = k_sqrt((p3.x - p0.x) * (p3.x - p0.x) + (p3.y - p0.y) * (p3.y - p0.y)) / 3.0;
+        const double dist = sc.edge_len[first] / 3.0;
         pb.cubics[pb.cubic_count++] = {
             p0.x + t1.x * dist, p0.y + t1.y * dist,
             p3.x + t2.x * dist, p3.y + t2.y * dist,
@@ -702,27 +804,27 @@ inline bool fit_cubic_range(
     }
     if (n > 4096u) return false;
 
-    // Chord-length parameterization
-    sc.u_buf[0] = 0.0;
+    // Chord-length parameterization reusing precomputed chain edge lengths
+    double* cur_u = sc.u_buf;
+    double* nxt_u = sc.u_next;
+    cur_u[0] = 0.0;
     for (u32 i = first + 1u; i <= last; ++i) {
-        const double dx = pts[i].x - pts[i - 1u].x;
-        const double dy = pts[i].y - pts[i - 1u].y;
-        sc.u_buf[i - first] = sc.u_buf[i - first - 1u] + k_sqrt(dx * dx + dy * dy);
+        cur_u[i - first] = cur_u[i - first - 1u] + sc.edge_len[i - 1u];
     }
-    const double total = sc.u_buf[n - 1u];
+    const double total = cur_u[n - 1u];
     if (total > 1e-9) {
         const double inv = 1.0 / total;
-        for (u32 i = 1u; i < n; ++i) sc.u_buf[i] *= inv;
+        for (u32 i = 1u; i < n; ++i) cur_u[i] *= inv;
     } else {
         const double inv = 1.0 / static_cast<double>(n - 1u);
-        for (u32 i = 1u; i < n; ++i) sc.u_buf[i] = static_cast<double>(i) * inv;
+        for (u32 i = 1u; i < n; ++i) cur_u[i] = static_cast<double>(i) * inv;
     }
 
     Vec2 bez[4];
-    generate_bezier(pts, first, last, sc.u_buf, t1, t2, bez);
+    generate_bezier(pts, first, last, cur_u, t1, t2, bez);
     double max_dsq = 0.0;
     u32 split = first + 1u;
-    max_error_cubic(pts, first, last, bez, sc.u_buf, max_dsq, split);
+    max_error_cubic(pts, first, last, bez, cur_u, max_dsq, split);
 
     if (max_dsq < err_sq || depth >= 10u) {
         pb.cubics[pb.cubic_count++] = {bez[1].x, bez[1].y, bez[2].x, bez[2].y, bez[3].x, bez[3].y};
@@ -731,22 +833,95 @@ inline bool fit_cubic_range(
 
     if (max_dsq < err_sq * 4.0) {
         for (u32 iter = 0; iter < 4u; ++iter) {
-            sc.u_next[0] = 0.0;
-            sc.u_next[n - 1u] = 1.0;
-            for (u32 i = first + 1u; i < last; ++i) {
-                const double ui = sc.u_buf[i - first];
-                const Vec2 q = eval_cubic(bez[0], bez[1], bez[2], bez[3], ui);
-                const Vec2 q1 = eval_cubic_d1(bez[0], bez[1], bez[2], bez[3], ui);
-                const Vec2 q2 = eval_cubic_d2(bez[0], bez[1], bez[2], bez[3], ui);
-                const double dx = q.x - pts[i].x;
-                const double dy = q.y - pts[i].y;
-                const double num = dx * q1.x + dy * q1.y;
-                const double den = q1.x * q1.x + q1.y * q1.y + dx * q2.x + dy * q2.y;
-                sc.u_next[i - first] = k_abs(den) > 1e-12 ? k_clamp(ui - num / den, 0.0, 1.0) : ui;
+            nxt_u[0] = 0.0;
+            nxt_u[n - 1u] = 1.0;
+            const double d10x = bez[1].x - bez[0].x, d10y = bez[1].y - bez[0].y;
+            const double d21x = bez[2].x - bez[1].x, d21y = bez[2].y - bez[1].y;
+            const double d32x = bez[3].x - bez[2].x, d32y = bez[3].y - bez[2].y;
+            const double dd0x = (bez[2].x - 2.0 * bez[1].x) + bez[0].x;
+            const double dd0y = (bez[2].y - 2.0 * bez[1].y) + bez[0].y;
+            const double dd1x = (bez[3].x - 2.0 * bez[2].x) + bez[1].x;
+            const double dd1y = (bez[3].y - 2.0 * bez[2].y) + bez[1].y;
+            u32 i = first + 1u;
+#if defined(__wasm_simd128__)
+            if (i + 1u < last) {
+                const v128_t vzero = wasm_f64x2_splat(0.0);
+                const v128_t vone = wasm_f64x2_splat(1.0);
+                const v128_t vthree = wasm_f64x2_splat(3.0);
+                const v128_t vsix = wasm_f64x2_splat(6.0);
+                const v128_t veps = wasm_f64x2_splat(1e-12);
+                const v128_t vp0x = wasm_f64x2_splat(bez[0].x), vp0y = wasm_f64x2_splat(bez[0].y);
+                const v128_t vp1x = wasm_f64x2_splat(bez[1].x), vp1y = wasm_f64x2_splat(bez[1].y);
+                const v128_t vp2x = wasm_f64x2_splat(bez[2].x), vp2y = wasm_f64x2_splat(bez[2].y);
+                const v128_t vp3x = wasm_f64x2_splat(bez[3].x), vp3y = wasm_f64x2_splat(bez[3].y);
+                const v128_t vd10x = wasm_f64x2_splat(d10x), vd10y = wasm_f64x2_splat(d10y);
+                const v128_t vd21x = wasm_f64x2_splat(d21x), vd21y = wasm_f64x2_splat(d21y);
+                const v128_t vd32x = wasm_f64x2_splat(d32x), vd32y = wasm_f64x2_splat(d32y);
+                const v128_t vdd0x = wasm_f64x2_splat(dd0x), vdd0y = wasm_f64x2_splat(dd0y);
+                const v128_t vdd1x = wasm_f64x2_splat(dd1x), vdd1y = wasm_f64x2_splat(dd1y);
+                for (; i + 1u < last; i += 2u) {
+                    const v128_t ui = wasm_v128_load(cur_u + (i - first));
+                    const v128_t m = wasm_f64x2_sub(vone, ui);
+                    const v128_t m2 = wasm_f64x2_mul(m, m);
+                    const v128_t u2 = wasm_f64x2_mul(ui, ui);
+                    const v128_t b0 = wasm_f64x2_mul(m2, m);
+                    const v128_t b1 = wasm_f64x2_mul(wasm_f64x2_mul(vthree, m2), ui);
+                    const v128_t b2 = wasm_f64x2_mul(wasm_f64x2_mul(vthree, m), u2);
+                    const v128_t b3 = wasm_f64x2_mul(u2, ui);
+                    const v128_t qx = wasm_f64x2_add(
+                        wasm_f64x2_add(wasm_f64x2_add(wasm_f64x2_mul(b0, vp0x), wasm_f64x2_mul(b1, vp1x)), wasm_f64x2_mul(b2, vp2x)),
+                        wasm_f64x2_mul(b3, vp3x));
+                    const v128_t qy = wasm_f64x2_add(
+                        wasm_f64x2_add(wasm_f64x2_add(wasm_f64x2_mul(b0, vp0y), wasm_f64x2_mul(b1, vp1y)), wasm_f64x2_mul(b2, vp2y)),
+                        wasm_f64x2_mul(b3, vp3y));
+                    const v128_t c3m2 = wasm_f64x2_mul(wasm_f64x2_mul(vthree, m), m);
+                    const v128_t c6mu = wasm_f64x2_mul(wasm_f64x2_mul(vsix, m), ui);
+                    const v128_t c3u2 = wasm_f64x2_mul(wasm_f64x2_mul(vthree, ui), ui);
+                    const v128_t q1x = wasm_f64x2_add(wasm_f64x2_add(wasm_f64x2_mul(c3m2, vd10x), wasm_f64x2_mul(c6mu, vd21x)), wasm_f64x2_mul(c3u2, vd32x));
+                    const v128_t q1y = wasm_f64x2_add(wasm_f64x2_add(wasm_f64x2_mul(c3m2, vd10y), wasm_f64x2_mul(c6mu, vd21y)), wasm_f64x2_mul(c3u2, vd32y));
+                    const v128_t c6m = wasm_f64x2_mul(vsix, m);
+                    const v128_t c6u = wasm_f64x2_mul(vsix, ui);
+                    const v128_t q2x = wasm_f64x2_add(wasm_f64x2_mul(c6m, vdd0x), wasm_f64x2_mul(c6u, vdd1x));
+                    const v128_t q2y = wasm_f64x2_add(wasm_f64x2_mul(c6m, vdd0y), wasm_f64x2_mul(c6u, vdd1y));
+                    const v128_t pa = wasm_v128_load(&pts[i]);
+                    const v128_t pb = wasm_v128_load(&pts[i + 1u]);
+                    const v128_t dx = wasm_f64x2_sub(qx, wasm_i64x2_shuffle(pa, pb, 0, 2));
+                    const v128_t dy = wasm_f64x2_sub(qy, wasm_i64x2_shuffle(pa, pb, 1, 3));
+                    const v128_t num = wasm_f64x2_add(wasm_f64x2_mul(dx, q1x), wasm_f64x2_mul(dy, q1y));
+                    const v128_t den = wasm_f64x2_add(
+                        wasm_f64x2_add(wasm_f64x2_add(wasm_f64x2_mul(q1x, q1x), wasm_f64x2_mul(q1y, q1y)), wasm_f64x2_mul(dx, q2x)),
+                        wasm_f64x2_mul(dy, q2y));
+                    const v128_t valid = wasm_f64x2_gt(wasm_f64x2_abs(den), veps);
+                    const v128_t safe_den = wasm_v128_bitselect(den, vone, valid);
+                    const v128_t upd = wasm_f64x2_pmax(vzero, wasm_f64x2_pmin(vone, wasm_f64x2_sub(ui, wasm_f64x2_div(num, safe_den))));
+                    wasm_v128_store(nxt_u + (i - first), wasm_v128_bitselect(upd, ui, valid));
+                }
             }
-            for (u32 i = 0; i < n; ++i) sc.u_buf[i] = sc.u_next[i];
-            generate_bezier(pts, first, last, sc.u_buf, t1, t2, bez);
-            max_error_cubic(pts, first, last, bez, sc.u_buf, max_dsq, split);
+#endif
+            for (; i < last; ++i) {
+                const double ui = cur_u[i - first];
+                const double m = 1.0 - ui;
+                const double m2 = m * m;
+                const double u2 = ui * ui;
+                const double qx = m2 * m * bez[0].x + 3.0 * m2 * ui * bez[1].x + 3.0 * m * u2 * bez[2].x + u2 * ui * bez[3].x;
+                const double qy = m2 * m * bez[0].y + 3.0 * m2 * ui * bez[1].y + 3.0 * m * u2 * bez[2].y + u2 * ui * bez[3].y;
+                const double c3m2 = 3.0 * m * m, c6mu = 6.0 * m * ui, c3u2 = 3.0 * ui * ui;
+                const double q1x = c3m2 * d10x + c6mu * d21x + c3u2 * d32x;
+                const double q1y = c3m2 * d10y + c6mu * d21y + c3u2 * d32y;
+                const double c6m = 6.0 * m, c6u = 6.0 * ui;
+                const double q2x = c6m * dd0x + c6u * dd1x;
+                const double q2y = c6m * dd0y + c6u * dd1y;
+                const double dx = qx - pts[i].x;
+                const double dy = qy - pts[i].y;
+                const double num = dx * q1x + dy * q1y;
+                const double den = q1x * q1x + q1y * q1y + dx * q2x + dy * q2y;
+                nxt_u[i - first] = k_abs(den) > 1e-12 ? k_clamp(ui - num / den, 0.0, 1.0) : ui;
+            }
+            double* tmp = cur_u;
+            cur_u = nxt_u;
+            nxt_u = tmp;
+            generate_bezier(pts, first, last, cur_u, t1, t2, bez);
+            max_error_cubic(pts, first, last, bez, cur_u, max_dsq, split);
             if (max_dsq < err_sq) {
                 pb.cubics[pb.cubic_count++] = {bez[1].x, bez[1].y, bez[2].x, bez[2].y, bez[3].x, bez[3].y};
                 return true;
@@ -763,6 +938,12 @@ inline bool fit_cubic_range(
 
 inline bool fit_smooth_chain(const Vec2* pts, u32 count, double tol, FitScratch& sc, PackBuilder& pb) noexcept {
     if (count < 2u) return true;
+    if (count > 4096u) return false;
+    for (u32 i = 0u; i + 1u < count; ++i) {
+        const double dx = pts[i + 1u].x - pts[i].x;
+        const double dy = pts[i + 1u].y - pts[i].y;
+        sc.edge_len[i] = k_sqrt(dx * dx + dy * dy);
+    }
     const Vec2 t1 = left_tangent(pts, 0u, count - 1u);
     const Vec2 t2 = right_tangent(pts, 0u, count - 1u);
     return fit_cubic_range(pts, 0u, count - 1u, t1, t2, tol * tol, 0u, sc, pb);
@@ -793,21 +974,31 @@ inline u32 simplify_span_rdp(const Vec2* pts, u32 n, double eps, FitScratch& sc)
         double max_dsq = 0.0;
         u32 split = 0u;
         bool found = false;
-        for (u32 i = start + 1u; i < end; ++i) {
-            const double pax = pts[i].x - ax;
-            const double pay = pts[i].y - ay;
-            double dsq = 0.0;
-            if (ab_len_sq <= 1e-9) {
-                dsq = pax * pax + pay * pay;
-            } else {
+        if (ab_len_sq <= 1e-9) {
+            for (u32 i = start + 1u; i < end; ++i) {
+                const double pax = pts[i].x - ax;
+                const double pay = pts[i].y - ay;
+                const double dsq = pax * pax + pay * pay;
+                if (dsq > max_dsq) {
+                    max_dsq = dsq;
+                    split = i;
+                    found = true;
+                }
+            }
+        } else {
+            double max_csq = 0.0;
+            for (u32 i = start + 1u; i < end; ++i) {
+                const double pax = pts[i].x - ax;
+                const double pay = pts[i].y - ay;
                 const double cross = pax * aby - pay * abx;
-                dsq = (cross * cross) / ab_len_sq;
+                const double csq = cross * cross;
+                if (csq > max_csq) {
+                    max_csq = csq;
+                    split = i;
+                    found = true;
+                }
             }
-            if (dsq > max_dsq) {
-                max_dsq = dsq;
-                split = i;
-                found = true;
-            }
+            if (found) max_dsq = max_csq / ab_len_sq;
         }
         if (found && max_dsq > eps_sq && sp + 4u <= MAX_CHAIN_VERTS * 2u + 8u) {
             sc.rdp_keep[split] = 1u;
@@ -974,11 +1165,15 @@ inline bool chain_hits_aabb(const SculptVert* v, u32 n, const Aabb& box) noexcep
         && static_cast<double>(ly) <= box.max_y;
 }
 
-struct PolySeg {
-    double ax, ay, abx, aby, inv_len_sq;
+struct PolySegSoA {
+    double ax[MAX_SCULPT_STROKE_PTS];
+    double ay[MAX_SCULPT_STROKE_PTS];
+    double abx[MAX_SCULPT_STROKE_PTS];
+    double aby[MAX_SCULPT_STROKE_PTS];
+    double inv_len_sq[MAX_SCULPT_STROKE_PTS];
 };
 
-inline u32 precompute_segs(const Vec2* pts, u32 n, PolySeg* out) noexcept {
+inline u32 precompute_segs(const Vec2* pts, u32 n, PolySegSoA& out) noexcept {
     if (n < 2u) return 0u;
     const u32 m = n - 1u;
     for (u32 i = 0; i < m; ++i) {
@@ -986,30 +1181,61 @@ inline u32 precompute_segs(const Vec2* pts, u32 n, PolySeg* out) noexcept {
         const double abx = pts[i + 1u].x - ax;
         const double aby = pts[i + 1u].y - ay;
         const double lsq = abx * abx + aby * aby;
-        out[i] = {ax, ay, abx, aby, lsq > 1e-9 ? (1.0 / lsq) : 0.0};
+        out.ax[i] = ax;
+        out.ay[i] = ay;
+        out.abx[i] = abx;
+        out.aby[i] = aby;
+        out.inv_len_sq[i] = lsq > 1e-9 ? (1.0 / lsq) : 0.0;
     }
     return m;
 }
 
-inline double dist_sq_poly(double px, double py, const Vec2* pts, u32 n, const PolySeg* segs, u32 n_segs) noexcept {
+inline double dist_sq_poly(double px, double py, const Vec2* pts, u32 n, const PolySegSoA& segs, u32 n_segs) noexcept {
     if (n_segs == 0u) {
         if (n == 0u) return 1e30;
         const double dx = px - pts[0].x, dy = py - pts[0].y;
         return dx * dx + dy * dy;
     }
     double best = 1e30;
-    for (u32 i = 0; i < n_segs; ++i) {
-        const auto& s = segs[i];
-        const double pax = px - s.ax, pay = py - s.ay;
+    u32 i = 0;
+#if defined(__wasm_simd128__)
+    if (n_segs >= 2u) {
+        const v128_t vpx = wasm_f64x2_splat(px);
+        const v128_t vpy = wasm_f64x2_splat(py);
+        const v128_t vzero = wasm_f64x2_splat(0.0);
+        const v128_t vone = wasm_f64x2_splat(1.0);
+        v128_t vbest = wasm_f64x2_splat(1e30);
+        for (; i + 1u < n_segs; i += 2u) {
+            const v128_t pax = wasm_f64x2_sub(vpx, wasm_v128_load(segs.ax + i));
+            const v128_t pay = wasm_f64x2_sub(vpy, wasm_v128_load(segs.ay + i));
+            const v128_t abx = wasm_v128_load(segs.abx + i);
+            const v128_t aby = wasm_v128_load(segs.aby + i);
+            const v128_t inv = wasm_v128_load(segs.inv_len_sq + i);
+            const v128_t dot = wasm_f64x2_add(wasm_f64x2_mul(pax, abx), wasm_f64x2_mul(pay, aby));
+            const v128_t t = wasm_f64x2_pmax(vzero, wasm_f64x2_pmin(vone, wasm_f64x2_mul(dot, inv)));
+            const v128_t dx = wasm_f64x2_sub(pax, wasm_f64x2_mul(abx, t));
+            const v128_t dy = wasm_f64x2_sub(pay, wasm_f64x2_mul(aby, t));
+            const v128_t dsq = wasm_f64x2_add(wasm_f64x2_mul(dx, dx), wasm_f64x2_mul(dy, dy));
+            vbest = wasm_f64x2_pmin(vbest, dsq);
+        }
+        const double b0 = wasm_f64x2_extract_lane(vbest, 0);
+        const double b1 = wasm_f64x2_extract_lane(vbest, 1);
+        best = b0 < b1 ? b0 : b1;
+    }
+#endif
+    for (; i < n_segs; ++i) {
+        const double pax = px - segs.ax[i], pay = py - segs.ay[i];
+        const double abx = segs.abx[i], aby = segs.aby[i];
+        const double inv = segs.inv_len_sq[i];
         double dx, dy;
-        if (s.inv_len_sq == 0.0) {
+        if (inv == 0.0) {
             dx = pax; dy = pay;
         } else {
-            double t = (pax * s.abx + pay * s.aby) * s.inv_len_sq;
+            double t = (pax * abx + pay * aby) * inv;
             if (t < 0.0) t = 0.0;
             else if (t > 1.0) t = 1.0;
-            dx = pax - s.abx * t;
-            dy = pay - s.aby * t;
+            dx = pax - abx * t;
+            dy = pay - aby * t;
         }
         const double dsq = dx * dx + dy * dy;
         if (dsq < best) best = dsq;
@@ -1121,6 +1347,136 @@ inline void apply_push(SculptMesh& mesh, const SculptOpData& op) noexcept {
         auto* v = mesh.verts + mesh.chains[ci].vert_offset;
         const u32 n = mesh.chains[ci].vert_count;
         if (!chain_hits_aabb(v, n, box)) continue;
+#if defined(__wasm_simd128__)
+        u32 hit_idx[MAX_CHAIN_VERTS];
+        double hx[MAX_CHAIN_VERTS], hy[MAX_CHAIN_VERTS];
+        u32 nh = 0;
+        for (u32 i = 0; i < n; ++i) {
+            const double x = v[i].x, y = v[i].y;
+            if (x < box.min_x || x > box.max_x || y < box.min_y || y > box.max_y) continue;
+            hit_idx[nh] = i;
+            hx[nh] = x;
+            hy[nh] = y;
+            ++nh;
+        }
+        const v128_t vr_sq = wasm_f64x2_splat(r_sq);
+        const v128_t vinv_r = wasm_f64x2_splat(inv_r);
+        const v128_t vzero = wasm_f64x2_splat(0.0);
+        const v128_t vone = wasm_f64x2_splat(1.0);
+        const v128_t vsix = wasm_f64x2_splat(6.0);
+        const v128_t vfifteen = wasm_f64x2_splat(15.0);
+        const v128_t vten = wasm_f64x2_splat(10.0);
+        const v128_t vxmin = wasm_f64x2_splat(SAFE_X_MIN);
+        const v128_t vxmax = wasm_f64x2_splat(SAFE_X_MAX);
+        const v128_t vymin = wasm_f64x2_splat(SAFE_Y_MIN);
+        const v128_t vymax = wasm_f64x2_splat(SAFE_Y_MAX);
+        u32 j = 0;
+        for (; j + 3u < nh; j += 4u) {
+            v128_t vx0 = wasm_v128_load(hx + j);
+            v128_t vy0 = wasm_v128_load(hy + j);
+            v128_t vx1 = wasm_v128_load(hx + j + 2u);
+            v128_t vy1 = wasm_v128_load(hy + j + 2u);
+            for (u32 s = 0; s < n_steps; ++s) {
+                const v128_t vcx = wasm_f64x2_splat(scx[s]);
+                const v128_t vcy = wasm_f64x2_splat(scy[s]);
+                const v128_t rx0 = wasm_f64x2_sub(vx0, vcx);
+                const v128_t ry0 = wasm_f64x2_sub(vy0, vcy);
+                const v128_t dsq0 = wasm_f64x2_add(wasm_f64x2_mul(rx0, rx0), wasm_f64x2_mul(ry0, ry0));
+                const v128_t m0 = wasm_f64x2_lt(dsq0, vr_sq);
+                const v128_t rx1 = wasm_f64x2_sub(vx1, vcx);
+                const v128_t ry1 = wasm_f64x2_sub(vy1, vcy);
+                const v128_t dsq1 = wasm_f64x2_add(wasm_f64x2_mul(rx1, rx1), wasm_f64x2_mul(ry1, ry1));
+                const v128_t m1 = wasm_f64x2_lt(dsq1, vr_sq);
+                if (!wasm_v128_any_true(wasm_v128_or(m0, m1))) continue;
+                const v128_t vdx = wasm_f64x2_splat(sdx[s]);
+                const v128_t vdy = wasm_f64x2_splat(sdy[s]);
+                if (wasm_v128_any_true(m0)) {
+                    const v128_t q = wasm_f64x2_sub(vone, wasm_f64x2_mul(wasm_f64x2_sqrt(dsq0), vinv_r));
+                    const v128_t act = wasm_v128_and(m0, wasm_f64x2_gt(q, vzero));
+                    if (wasm_v128_any_true(act)) {
+                        const v128_t q2 = wasm_f64x2_mul(q, q);
+                        const v128_t w = wasm_f64x2_mul(
+                            wasm_f64x2_mul(q2, q),
+                            wasm_f64x2_add(wasm_f64x2_mul(q, wasm_f64x2_sub(wasm_f64x2_mul(q, vsix), vfifteen)), vten));
+                        const v128_t act2 = wasm_v128_and(act, wasm_f64x2_gt(w, vzero));
+                        vx0 = wasm_v128_bitselect(wasm_f64x2_add(vx0, wasm_f64x2_mul(vdx, w)), vx0, act2);
+                        vy0 = wasm_v128_bitselect(wasm_f64x2_add(vy0, wasm_f64x2_mul(vdy, w)), vy0, act2);
+                    }
+                }
+                if (wasm_v128_any_true(m1)) {
+                    const v128_t q = wasm_f64x2_sub(vone, wasm_f64x2_mul(wasm_f64x2_sqrt(dsq1), vinv_r));
+                    const v128_t act = wasm_v128_and(m1, wasm_f64x2_gt(q, vzero));
+                    if (wasm_v128_any_true(act)) {
+                        const v128_t q2 = wasm_f64x2_mul(q, q);
+                        const v128_t w = wasm_f64x2_mul(
+                            wasm_f64x2_mul(q2, q),
+                            wasm_f64x2_add(wasm_f64x2_mul(q, wasm_f64x2_sub(wasm_f64x2_mul(q, vsix), vfifteen)), vten));
+                        const v128_t act2 = wasm_v128_and(act, wasm_f64x2_gt(w, vzero));
+                        vx1 = wasm_v128_bitselect(wasm_f64x2_add(vx1, wasm_f64x2_mul(vdx, w)), vx1, act2);
+                        vy1 = wasm_v128_bitselect(wasm_f64x2_add(vy1, wasm_f64x2_mul(vdy, w)), vy1, act2);
+                    }
+                }
+            }
+            vx0 = wasm_f64x2_pmax(vxmin, wasm_f64x2_pmin(vxmax, vx0));
+            vy0 = wasm_f64x2_pmax(vymin, wasm_f64x2_pmin(vymax, vy0));
+            vx1 = wasm_f64x2_pmax(vxmin, wasm_f64x2_pmin(vxmax, vx1));
+            vy1 = wasm_f64x2_pmax(vymin, wasm_f64x2_pmin(vymax, vy1));
+            v[hit_idx[j]].x = static_cast<float>(wasm_f64x2_extract_lane(vx0, 0));
+            v[hit_idx[j]].y = static_cast<float>(wasm_f64x2_extract_lane(vy0, 0));
+            v[hit_idx[j + 1u]].x = static_cast<float>(wasm_f64x2_extract_lane(vx0, 1));
+            v[hit_idx[j + 1u]].y = static_cast<float>(wasm_f64x2_extract_lane(vy0, 1));
+            v[hit_idx[j + 2u]].x = static_cast<float>(wasm_f64x2_extract_lane(vx1, 0));
+            v[hit_idx[j + 2u]].y = static_cast<float>(wasm_f64x2_extract_lane(vy1, 0));
+            v[hit_idx[j + 3u]].x = static_cast<float>(wasm_f64x2_extract_lane(vx1, 1));
+            v[hit_idx[j + 3u]].y = static_cast<float>(wasm_f64x2_extract_lane(vy1, 1));
+        }
+        for (; j + 1u < nh; j += 2u) {
+            v128_t vx0 = wasm_v128_load(hx + j);
+            v128_t vy0 = wasm_v128_load(hy + j);
+            for (u32 s = 0; s < n_steps; ++s) {
+                const v128_t rx0 = wasm_f64x2_sub(vx0, wasm_f64x2_splat(scx[s]));
+                const v128_t ry0 = wasm_f64x2_sub(vy0, wasm_f64x2_splat(scy[s]));
+                const v128_t dsq0 = wasm_f64x2_add(wasm_f64x2_mul(rx0, rx0), wasm_f64x2_mul(ry0, ry0));
+                const v128_t m0 = wasm_f64x2_lt(dsq0, vr_sq);
+                if (!wasm_v128_any_true(m0)) continue;
+                const v128_t q = wasm_f64x2_sub(vone, wasm_f64x2_mul(wasm_f64x2_sqrt(dsq0), vinv_r));
+                const v128_t act = wasm_v128_and(m0, wasm_f64x2_gt(q, vzero));
+                if (wasm_v128_any_true(act)) {
+                    const v128_t q2 = wasm_f64x2_mul(q, q);
+                    const v128_t w = wasm_f64x2_mul(
+                        wasm_f64x2_mul(q2, q),
+                        wasm_f64x2_add(wasm_f64x2_mul(q, wasm_f64x2_sub(wasm_f64x2_mul(q, vsix), vfifteen)), vten));
+                    const v128_t act2 = wasm_v128_and(act, wasm_f64x2_gt(w, vzero));
+                    vx0 = wasm_v128_bitselect(wasm_f64x2_add(vx0, wasm_f64x2_mul(wasm_f64x2_splat(sdx[s]), w)), vx0, act2);
+                    vy0 = wasm_v128_bitselect(wasm_f64x2_add(vy0, wasm_f64x2_mul(wasm_f64x2_splat(sdy[s]), w)), vy0, act2);
+                }
+            }
+            vx0 = wasm_f64x2_pmax(vxmin, wasm_f64x2_pmin(vxmax, vx0));
+            vy0 = wasm_f64x2_pmax(vymin, wasm_f64x2_pmin(vymax, vy0));
+            v[hit_idx[j]].x = static_cast<float>(wasm_f64x2_extract_lane(vx0, 0));
+            v[hit_idx[j]].y = static_cast<float>(wasm_f64x2_extract_lane(vy0, 0));
+            v[hit_idx[j + 1u]].x = static_cast<float>(wasm_f64x2_extract_lane(vx0, 1));
+            v[hit_idx[j + 1u]].y = static_cast<float>(wasm_f64x2_extract_lane(vy0, 1));
+        }
+        for (; j < nh; ++j) {
+            double x = hx[j], y = hy[j];
+            for (u32 s = 0; s < n_steps; ++s) {
+                const double rx = x - scx[s];
+                if (rx > r || rx < -r) continue;
+                const double ry = y - scy[s];
+                if (ry > r || ry < -r) continue;
+                const double dsq = rx * rx + ry * ry;
+                if (dsq >= r_sq) continue;
+                const double w = quintic_falloff_inv(k_sqrt(dsq), inv_r);
+                if (w > 0.0) {
+                    x += sdx[s] * w;
+                    y += sdy[s] * w;
+                }
+            }
+            v[hit_idx[j]].x = static_cast<float>(clamp_x(x));
+            v[hit_idx[j]].y = static_cast<float>(clamp_y(y));
+        }
+#else
         for (u32 i = 0; i < n; ++i) {
             double x = v[i].x, y = v[i].y;
             if (x < box.min_x || x > box.max_x || y < box.min_y || y > box.max_y) continue;
@@ -1140,6 +1496,7 @@ inline void apply_push(SculptMesh& mesh, const SculptOpData& op) noexcept {
             v[i].x = static_cast<float>(clamp_x(x));
             v[i].y = static_cast<float>(clamp_y(y));
         }
+#endif
     }
 }
 
@@ -1153,37 +1510,237 @@ inline void apply_pinch(SculptMesh& mesh, const SculptOpData& op) noexcept {
     const Aabb box = pts_aabb(op.pts, op.pt_count, r + 24.0);
     const double per_scale = op.pt_count == 1u ? 1.0 : k_clamp(2.4 / k_sqrt(static_cast<double>(op.pt_count)), 0.22, 0.85);
     const double factor = strength * 0.42 * per_scale;
+    const bool is_pull = factor > 0.0;
+    const double neg_factor = -factor;
 
     for (u32 ci = 0; ci < mesh.chain_count; ++ci) {
         auto* v = mesh.verts + mesh.chains[ci].vert_offset;
         const u32 n = mesh.chains[ci].vert_count;
         if (!chain_hits_aabb(v, n, box)) continue;
+#if defined(__wasm_simd128__)
+        u32 hit_idx[MAX_CHAIN_VERTS];
+        double hx[MAX_CHAIN_VERTS], hy[MAX_CHAIN_VERTS];
+        u32 nh = 0;
         for (u32 i = 0; i < n; ++i) {
-            double x = v[i].x, y = v[i].y;
+            const double x = v[i].x, y = v[i].y;
             if (x < box.min_x || x > box.max_x || y < box.min_y || y > box.max_y) continue;
-            for (u32 k = 0; k < op.pt_count; ++k) {
-                const double dx = op.pts[k].x - x;
-                if (dx > r || dx < -r) continue;
-                const double dy = op.pts[k].y - y;
-                if (dy > r || dy < -r) continue;
-                const double dsq = dx * dx + dy * dy;
-                if (dsq >= r_sq || dsq < 1e-8) continue;
-                const double dist = k_sqrt(dsq);
-                const double w = quintic_falloff_inv(dist, inv_r);
-                if (factor > 0.0) {
+            hit_idx[nh] = i;
+            hx[nh] = x;
+            hy[nh] = y;
+            ++nh;
+        }
+        const v128_t vr = wasm_f64x2_splat(r);
+        const v128_t vr_sq = wasm_f64x2_splat(r_sq);
+        const v128_t veps = wasm_f64x2_splat(1e-8);
+        const v128_t vinv_r = wasm_f64x2_splat(inv_r);
+        const v128_t vzero = wasm_f64x2_splat(0.0);
+        const v128_t vone = wasm_f64x2_splat(1.0);
+        const v128_t vsix = wasm_f64x2_splat(6.0);
+        const v128_t vfifteen = wasm_f64x2_splat(15.0);
+        const v128_t vten = wasm_f64x2_splat(10.0);
+        const v128_t v045 = wasm_f64x2_splat(0.45);
+        const v128_t vxmin = wasm_f64x2_splat(SAFE_X_MIN);
+        const v128_t vxmax = wasm_f64x2_splat(SAFE_X_MAX);
+        const v128_t vymin = wasm_f64x2_splat(SAFE_Y_MIN);
+        const v128_t vymax = wasm_f64x2_splat(SAFE_Y_MAX);
+        if (is_pull) {
+            const v128_t vfac = wasm_f64x2_splat(factor);
+            const v128_t vmax_pull = wasm_f64x2_splat(0.52);
+            u32 j = 0;
+            for (; j + 3u < nh; j += 4u) {
+                v128_t vx0 = wasm_v128_load(hx + j);
+                v128_t vy0 = wasm_v128_load(hy + j);
+                v128_t vx1 = wasm_v128_load(hx + j + 2u);
+                v128_t vy1 = wasm_v128_load(hy + j + 2u);
+                for (u32 k = 0; k < op.pt_count; ++k) {
+                    const v128_t vpx = wasm_f64x2_splat(op.pts[k].x);
+                    const v128_t vpy = wasm_f64x2_splat(op.pts[k].y);
+                    const v128_t dx0 = wasm_f64x2_sub(vpx, vx0);
+                    const v128_t dy0 = wasm_f64x2_sub(vpy, vy0);
+                    const v128_t dsq0 = wasm_f64x2_add(wasm_f64x2_mul(dx0, dx0), wasm_f64x2_mul(dy0, dy0));
+                    const v128_t m0 = wasm_v128_and(wasm_f64x2_lt(dsq0, vr_sq), wasm_f64x2_ge(dsq0, veps));
+                    const v128_t dx1 = wasm_f64x2_sub(vpx, vx1);
+                    const v128_t dy1 = wasm_f64x2_sub(vpy, vy1);
+                    const v128_t dsq1 = wasm_f64x2_add(wasm_f64x2_mul(dx1, dx1), wasm_f64x2_mul(dy1, dy1));
+                    const v128_t m1 = wasm_v128_and(wasm_f64x2_lt(dsq1, vr_sq), wasm_f64x2_ge(dsq1, veps));
+                    if (!wasm_v128_any_true(wasm_v128_or(m0, m1))) continue;
+                    if (wasm_v128_any_true(m0)) {
+                        const v128_t q = wasm_f64x2_sub(vone, wasm_f64x2_mul(wasm_f64x2_sqrt(dsq0), vinv_r));
+                        const v128_t q2 = wasm_f64x2_mul(q, q);
+                        const v128_t w = wasm_v128_and(
+                            wasm_f64x2_mul(wasm_f64x2_mul(q2, q),
+                                wasm_f64x2_add(wasm_f64x2_mul(q, wasm_f64x2_sub(wasm_f64x2_mul(q, vsix), vfifteen)), vten)),
+                            wasm_f64x2_gt(q, vzero));
+                        const v128_t pull = wasm_f64x2_pmax(vzero, wasm_f64x2_pmin(vmax_pull, wasm_f64x2_mul(vfac, w)));
+                        vx0 = wasm_v128_bitselect(wasm_f64x2_add(vx0, wasm_f64x2_mul(dx0, pull)), vx0, m0);
+                        vy0 = wasm_v128_bitselect(wasm_f64x2_add(vy0, wasm_f64x2_mul(wasm_f64x2_mul(dy0, pull), v045)), vy0, m0);
+                    }
+                    if (wasm_v128_any_true(m1)) {
+                        const v128_t q = wasm_f64x2_sub(vone, wasm_f64x2_mul(wasm_f64x2_sqrt(dsq1), vinv_r));
+                        const v128_t q2 = wasm_f64x2_mul(q, q);
+                        const v128_t w = wasm_v128_and(
+                            wasm_f64x2_mul(wasm_f64x2_mul(q2, q),
+                                wasm_f64x2_add(wasm_f64x2_mul(q, wasm_f64x2_sub(wasm_f64x2_mul(q, vsix), vfifteen)), vten)),
+                            wasm_f64x2_gt(q, vzero));
+                        const v128_t pull = wasm_f64x2_pmax(vzero, wasm_f64x2_pmin(vmax_pull, wasm_f64x2_mul(vfac, w)));
+                        vx1 = wasm_v128_bitselect(wasm_f64x2_add(vx1, wasm_f64x2_mul(dx1, pull)), vx1, m1);
+                        vy1 = wasm_v128_bitselect(wasm_f64x2_add(vy1, wasm_f64x2_mul(wasm_f64x2_mul(dy1, pull), v045)), vy1, m1);
+                    }
+                }
+                vx0 = wasm_f64x2_pmax(vxmin, wasm_f64x2_pmin(vxmax, vx0));
+                vy0 = wasm_f64x2_pmax(vymin, wasm_f64x2_pmin(vymax, vy0));
+                vx1 = wasm_f64x2_pmax(vxmin, wasm_f64x2_pmin(vxmax, vx1));
+                vy1 = wasm_f64x2_pmax(vymin, wasm_f64x2_pmin(vymax, vy1));
+                v[hit_idx[j]].x = static_cast<float>(wasm_f64x2_extract_lane(vx0, 0));
+                v[hit_idx[j]].y = static_cast<float>(wasm_f64x2_extract_lane(vy0, 0));
+                v[hit_idx[j + 1u]].x = static_cast<float>(wasm_f64x2_extract_lane(vx0, 1));
+                v[hit_idx[j + 1u]].y = static_cast<float>(wasm_f64x2_extract_lane(vy0, 1));
+                v[hit_idx[j + 2u]].x = static_cast<float>(wasm_f64x2_extract_lane(vx1, 0));
+                v[hit_idx[j + 2u]].y = static_cast<float>(wasm_f64x2_extract_lane(vy1, 0));
+                v[hit_idx[j + 3u]].x = static_cast<float>(wasm_f64x2_extract_lane(vx1, 1));
+                v[hit_idx[j + 3u]].y = static_cast<float>(wasm_f64x2_extract_lane(vy1, 1));
+            }
+            for (; j < nh; ++j) {
+                double x = hx[j], y = hy[j];
+                for (u32 k = 0; k < op.pt_count; ++k) {
+                    const double dx = op.pts[k].x - x;
+                    if (dx > r || dx < -r) continue;
+                    const double dy = op.pts[k].y - y;
+                    if (dy > r || dy < -r) continue;
+                    const double dsq = dx * dx + dy * dy;
+                    if (dsq >= r_sq || dsq < 1e-8) continue;
+                    const double w = quintic_falloff_inv(k_sqrt(dsq), inv_r);
                     const double pull = k_clamp(factor * w, 0.0, 0.52);
                     x += dx * pull;
                     y += dy * pull * 0.45;
-                } else {
-                    const double push_d = (-factor) * w * (r - dist) * 0.62;
+                }
+                v[hit_idx[j]].x = static_cast<float>(clamp_x(x));
+                v[hit_idx[j]].y = static_cast<float>(clamp_y(y));
+            }
+        } else {
+            const v128_t vnfac = wasm_f64x2_splat(neg_factor);
+            const v128_t v062 = wasm_f64x2_splat(0.62);
+            u32 j = 0;
+            for (; j + 3u < nh; j += 4u) {
+                v128_t vx0 = wasm_v128_load(hx + j);
+                v128_t vy0 = wasm_v128_load(hy + j);
+                v128_t vx1 = wasm_v128_load(hx + j + 2u);
+                v128_t vy1 = wasm_v128_load(hy + j + 2u);
+                for (u32 k = 0; k < op.pt_count; ++k) {
+                    const v128_t vpx = wasm_f64x2_splat(op.pts[k].x);
+                    const v128_t vpy = wasm_f64x2_splat(op.pts[k].y);
+                    const v128_t dx0 = wasm_f64x2_sub(vpx, vx0);
+                    const v128_t dy0 = wasm_f64x2_sub(vpy, vy0);
+                    const v128_t dsq0 = wasm_f64x2_add(wasm_f64x2_mul(dx0, dx0), wasm_f64x2_mul(dy0, dy0));
+                    const v128_t m0 = wasm_v128_and(wasm_f64x2_lt(dsq0, vr_sq), wasm_f64x2_ge(dsq0, veps));
+                    const v128_t dx1 = wasm_f64x2_sub(vpx, vx1);
+                    const v128_t dy1 = wasm_f64x2_sub(vpy, vy1);
+                    const v128_t dsq1 = wasm_f64x2_add(wasm_f64x2_mul(dx1, dx1), wasm_f64x2_mul(dy1, dy1));
+                    const v128_t m1 = wasm_v128_and(wasm_f64x2_lt(dsq1, vr_sq), wasm_f64x2_ge(dsq1, veps));
+                    if (!wasm_v128_any_true(wasm_v128_or(m0, m1))) continue;
+                    if (wasm_v128_any_true(m0)) {
+                        const v128_t dist = wasm_f64x2_sqrt(dsq0);
+                        const v128_t q = wasm_f64x2_sub(vone, wasm_f64x2_mul(dist, vinv_r));
+                        const v128_t q2 = wasm_f64x2_mul(q, q);
+                        const v128_t w = wasm_v128_and(
+                            wasm_f64x2_mul(wasm_f64x2_mul(q2, q),
+                                wasm_f64x2_add(wasm_f64x2_mul(q, wasm_f64x2_sub(wasm_f64x2_mul(q, vsix), vfifteen)), vten)),
+                            wasm_f64x2_gt(q, vzero));
+                        const v128_t push_d = wasm_f64x2_mul(wasm_f64x2_mul(wasm_f64x2_mul(vnfac, w), wasm_f64x2_sub(vr, dist)), v062);
+                        const v128_t inv_d = wasm_f64x2_div(vone, wasm_v128_bitselect(dist, vone, m0));
+                        vx0 = wasm_v128_bitselect(wasm_f64x2_sub(vx0, wasm_f64x2_mul(wasm_f64x2_mul(dx0, inv_d), push_d)), vx0, m0);
+                        vy0 = wasm_v128_bitselect(wasm_f64x2_sub(vy0, wasm_f64x2_mul(wasm_f64x2_mul(wasm_f64x2_mul(dy0, inv_d), push_d), v045)), vy0, m0);
+                    }
+                    if (wasm_v128_any_true(m1)) {
+                        const v128_t dist = wasm_f64x2_sqrt(dsq1);
+                        const v128_t q = wasm_f64x2_sub(vone, wasm_f64x2_mul(dist, vinv_r));
+                        const v128_t q2 = wasm_f64x2_mul(q, q);
+                        const v128_t w = wasm_v128_and(
+                            wasm_f64x2_mul(wasm_f64x2_mul(q2, q),
+                                wasm_f64x2_add(wasm_f64x2_mul(q, wasm_f64x2_sub(wasm_f64x2_mul(q, vsix), vfifteen)), vten)),
+                            wasm_f64x2_gt(q, vzero));
+                        const v128_t push_d = wasm_f64x2_mul(wasm_f64x2_mul(wasm_f64x2_mul(vnfac, w), wasm_f64x2_sub(vr, dist)), v062);
+                        const v128_t inv_d = wasm_f64x2_div(vone, wasm_v128_bitselect(dist, vone, m1));
+                        vx1 = wasm_v128_bitselect(wasm_f64x2_sub(vx1, wasm_f64x2_mul(wasm_f64x2_mul(dx1, inv_d), push_d)), vx1, m1);
+                        vy1 = wasm_v128_bitselect(wasm_f64x2_sub(vy1, wasm_f64x2_mul(wasm_f64x2_mul(wasm_f64x2_mul(dy1, inv_d), push_d), v045)), vy1, m1);
+                    }
+                }
+                vx0 = wasm_f64x2_pmax(vxmin, wasm_f64x2_pmin(vxmax, vx0));
+                vy0 = wasm_f64x2_pmax(vymin, wasm_f64x2_pmin(vymax, vy0));
+                vx1 = wasm_f64x2_pmax(vxmin, wasm_f64x2_pmin(vxmax, vx1));
+                vy1 = wasm_f64x2_pmax(vymin, wasm_f64x2_pmin(vymax, vy1));
+                v[hit_idx[j]].x = static_cast<float>(wasm_f64x2_extract_lane(vx0, 0));
+                v[hit_idx[j]].y = static_cast<float>(wasm_f64x2_extract_lane(vy0, 0));
+                v[hit_idx[j + 1u]].x = static_cast<float>(wasm_f64x2_extract_lane(vx0, 1));
+                v[hit_idx[j + 1u]].y = static_cast<float>(wasm_f64x2_extract_lane(vy0, 1));
+                v[hit_idx[j + 2u]].x = static_cast<float>(wasm_f64x2_extract_lane(vx1, 0));
+                v[hit_idx[j + 2u]].y = static_cast<float>(wasm_f64x2_extract_lane(vy1, 0));
+                v[hit_idx[j + 3u]].x = static_cast<float>(wasm_f64x2_extract_lane(vx1, 1));
+                v[hit_idx[j + 3u]].y = static_cast<float>(wasm_f64x2_extract_lane(vy1, 1));
+            }
+            for (; j < nh; ++j) {
+                double x = hx[j], y = hy[j];
+                for (u32 k = 0; k < op.pt_count; ++k) {
+                    const double dx = op.pts[k].x - x;
+                    if (dx > r || dx < -r) continue;
+                    const double dy = op.pts[k].y - y;
+                    if (dy > r || dy < -r) continue;
+                    const double dsq = dx * dx + dy * dy;
+                    if (dsq >= r_sq || dsq < 1e-8) continue;
+                    const double dist = k_sqrt(dsq);
+                    const double w = quintic_falloff_inv(dist, inv_r);
+                    const double push_d = neg_factor * w * (r - dist) * 0.62;
                     const double inv_d = 1.0 / dist;
                     x -= dx * inv_d * push_d;
                     y -= dy * inv_d * push_d * 0.45;
                 }
+                v[hit_idx[j]].x = static_cast<float>(clamp_x(x));
+                v[hit_idx[j]].y = static_cast<float>(clamp_y(y));
             }
-            v[i].x = static_cast<float>(clamp_x(x));
-            v[i].y = static_cast<float>(clamp_y(y));
         }
+#else
+        if (is_pull) {
+            for (u32 i = 0; i < n; ++i) {
+                double x = v[i].x, y = v[i].y;
+                if (x < box.min_x || x > box.max_x || y < box.min_y || y > box.max_y) continue;
+                for (u32 k = 0; k < op.pt_count; ++k) {
+                    const double dx = op.pts[k].x - x;
+                    if (dx > r || dx < -r) continue;
+                    const double dy = op.pts[k].y - y;
+                    if (dy > r || dy < -r) continue;
+                    const double dsq = dx * dx + dy * dy;
+                    if (dsq >= r_sq || dsq < 1e-8) continue;
+                    const double w = quintic_falloff_inv(k_sqrt(dsq), inv_r);
+                    const double pull = k_clamp(factor * w, 0.0, 0.52);
+                    x += dx * pull;
+                    y += dy * pull * 0.45;
+                }
+                v[i].x = static_cast<float>(clamp_x(x));
+                v[i].y = static_cast<float>(clamp_y(y));
+            }
+        } else {
+            for (u32 i = 0; i < n; ++i) {
+                double x = v[i].x, y = v[i].y;
+                if (x < box.min_x || x > box.max_x || y < box.min_y || y > box.max_y) continue;
+                for (u32 k = 0; k < op.pt_count; ++k) {
+                    const double dx = op.pts[k].x - x;
+                    if (dx > r || dx < -r) continue;
+                    const double dy = op.pts[k].y - y;
+                    if (dy > r || dy < -r) continue;
+                    const double dsq = dx * dx + dy * dy;
+                    if (dsq >= r_sq || dsq < 1e-8) continue;
+                    const double dist = k_sqrt(dsq);
+                    const double w = quintic_falloff_inv(dist, inv_r);
+                    const double push_d = neg_factor * w * (r - dist) * 0.62;
+                    const double inv_d = 1.0 / dist;
+                    x -= dx * inv_d * push_d;
+                    y -= dy * inv_d * push_d * 0.45;
+                }
+                v[i].x = static_cast<float>(clamp_x(x));
+                v[i].y = static_cast<float>(clamp_y(y));
+            }
+        }
+#endif
     }
 }
 
@@ -1382,7 +1939,7 @@ inline void apply_ripple(SculptMesh& mesh, const SculptOpData& op) noexcept {
     const double amp = k_clamp(op.p1, 4.0, 80.0);
     const double k_freq = K_TAU / k_clamp(op.p2, 36.0, 260.0);
     const Aabb box = pts_aabb(op.pts, op.pt_count, r + 16.0);
-    PolySeg segs[MAX_SCULPT_STROKE_PTS];
+    PolySegSoA segs{};
     const u32 n_segs = precompute_segs(op.pts, op.pt_count, segs);
 
     for (u32 bi = 0; bi < mesh.beam_count; ++bi) {
@@ -1424,7 +1981,7 @@ inline bool apply_void(const SculptMesh& src, SculptMesh& dst, const SculptOpDat
     const double r = k_clamp(op.p0, 20.0, 240.0);
     const double r_sq = r * r;
     const Aabb box = pts_aabb(op.pts, op.pt_count, r + 10.0);
-    PolySeg segs[MAX_SCULPT_STROKE_PTS];
+    PolySegSoA segs{};
     const u32 n_segs = precompute_segs(op.pts, op.pt_count, segs);
 
     auto inside = [&](double x, double y) noexcept -> bool {
@@ -1671,16 +2228,42 @@ inline void append_fixed1(u8* out_buf, u32& pos, double v) noexcept {
         out_buf[pos++] = '-';
         t = -t;
     }
-    const u32 ip = static_cast<u32>(t / 10);
-    const u32 fp = static_cast<u32>(t % 10);
-    u8 digits[12];
-    u32 dn = 0;
-    u32 x = ip;
-    do {
-        digits[dn++] = static_cast<u8>('0' + (x % 10u));
-        x /= 10u;
-    } while (x > 0u);
-    while (dn > 0u) out_buf[pos++] = digits[--dn];
+    const u32 ut = static_cast<u32>(t);
+    const u32 ip = ut / 10u;
+    const u32 fp = ut - ip * 10u;
+    if (ip < 10u) {
+        out_buf[pos++] = static_cast<u8>('0' + ip);
+    } else if (ip < 100u) {
+        const u32 d1 = ip / 10u;
+        out_buf[pos++] = static_cast<u8>('0' + d1);
+        out_buf[pos++] = static_cast<u8>('0' + (ip - d1 * 10u));
+    } else if (ip < 1000u) {
+        const u32 d2 = ip / 100u;
+        const u32 rem = ip - d2 * 100u;
+        const u32 d1 = rem / 10u;
+        out_buf[pos++] = static_cast<u8>('0' + d2);
+        out_buf[pos++] = static_cast<u8>('0' + d1);
+        out_buf[pos++] = static_cast<u8>('0' + (rem - d1 * 10u));
+    } else if (ip < 10000u) {
+        const u32 d3 = ip / 1000u;
+        const u32 r2 = ip - d3 * 1000u;
+        const u32 d2 = r2 / 100u;
+        const u32 r1 = r2 - d2 * 100u;
+        const u32 d1 = r1 / 10u;
+        out_buf[pos++] = static_cast<u8>('0' + d3);
+        out_buf[pos++] = static_cast<u8>('0' + d2);
+        out_buf[pos++] = static_cast<u8>('0' + d1);
+        out_buf[pos++] = static_cast<u8>('0' + (r1 - d1 * 10u));
+    } else {
+        u8 digits[12];
+        u32 dn = 0;
+        u32 x = ip;
+        do {
+            digits[dn++] = static_cast<u8>('0' + (x % 10u));
+            x /= 10u;
+        } while (x > 0u);
+        while (dn > 0u) out_buf[pos++] = digits[--dn];
+    }
     out_buf[pos++] = '.';
     out_buf[pos++] = static_cast<u8>('0' + fp);
 }
@@ -1803,6 +2386,52 @@ inline double k_noise2d(double x, double y) noexcept {
     const double nx1 = n01 + u * (n11 - n01);
     return nx0 + v * (nx1 - nx0);
 }
+
+#if defined(__wasm_simd128__)
+inline v128_t k_noise2d_x2(v128_t x, v128_t y) noexcept {
+    static constexpr double GX[8] = {1, -1, 1, -1, 1, -1, 0, 0};
+    static constexpr double GY[8] = {1, 1, -1, -1, 0, 0, 1, -1};
+    const v128_t fix = wasm_f64x2_floor(x);
+    const v128_t fiy = wasm_f64x2_floor(y);
+    const i32 ix0 = static_cast<i32>(wasm_f64x2_extract_lane(fix, 0));
+    const i32 ix1 = static_cast<i32>(wasm_f64x2_extract_lane(fix, 1));
+    const i32 iy0 = static_cast<i32>(wasm_f64x2_extract_lane(fiy, 0));
+    const i32 iy1 = static_cast<i32>(wasm_f64x2_extract_lane(fiy, 1));
+    const v128_t fx = wasm_f64x2_sub(x, fix);
+    const v128_t fy = wasm_f64x2_sub(y, fiy);
+    const v128_t u = k_quintic_smoothstep_x2(fx);
+    const v128_t v = k_quintic_smoothstep_x2(fy);
+    const v128_t fxm1 = wasm_f64x2_sub(fx, wasm_f64x2_splat(1.0));
+    const v128_t fym1 = wasm_f64x2_sub(fy, wasm_f64x2_splat(1.0));
+    const v128_t kc1 = wasm_i32x4_splat(static_cast<i32>(374761393u));
+    const v128_t kc2 = wasm_i32x4_splat(static_cast<i32>(668265263u));
+    const v128_t kc3 = wasm_i32x4_splat(static_cast<i32>(1274126177u));
+    const v128_t km7 = wasm_i32x4_splat(7);
+    v128_t h0 = wasm_i32x4_add(wasm_i32x4_mul(wasm_i32x4_make(ix0, ix0 + 1, ix0, ix0 + 1), kc1),
+                               wasm_i32x4_mul(wasm_i32x4_make(iy0, iy0, iy0 + 1, iy0 + 1), kc2));
+    h0 = wasm_i32x4_mul(wasm_v128_xor(h0, wasm_u32x4_shr(h0, 13u)), kc3);
+    h0 = wasm_v128_and(wasm_v128_xor(h0, wasm_u32x4_shr(h0, 16u)), km7);
+    v128_t h1 = wasm_i32x4_add(wasm_i32x4_mul(wasm_i32x4_make(ix1, ix1 + 1, ix1, ix1 + 1), kc1),
+                               wasm_i32x4_mul(wasm_i32x4_make(iy1, iy1, iy1 + 1, iy1 + 1), kc2));
+    h1 = wasm_i32x4_mul(wasm_v128_xor(h1, wasm_u32x4_shr(h1, 13u)), kc3);
+    h1 = wasm_v128_and(wasm_v128_xor(h1, wasm_u32x4_shr(h1, 16u)), km7);
+    const i32 a00 = wasm_i32x4_extract_lane(h0, 0), a10 = wasm_i32x4_extract_lane(h0, 1);
+    const i32 a01 = wasm_i32x4_extract_lane(h0, 2), a11 = wasm_i32x4_extract_lane(h0, 3);
+    const i32 b00 = wasm_i32x4_extract_lane(h1, 0), b10 = wasm_i32x4_extract_lane(h1, 1);
+    const i32 b01 = wasm_i32x4_extract_lane(h1, 2), b11 = wasm_i32x4_extract_lane(h1, 3);
+    const v128_t n00 = wasm_f64x2_add(wasm_f64x2_mul(wasm_f64x2_make(GX[a00], GX[b00]), fx),
+                                      wasm_f64x2_mul(wasm_f64x2_make(GY[a00], GY[b00]), fy));
+    const v128_t n10 = wasm_f64x2_add(wasm_f64x2_mul(wasm_f64x2_make(GX[a10], GX[b10]), fxm1),
+                                      wasm_f64x2_mul(wasm_f64x2_make(GY[a10], GY[b10]), fy));
+    const v128_t n01 = wasm_f64x2_add(wasm_f64x2_mul(wasm_f64x2_make(GX[a01], GX[b01]), fx),
+                                      wasm_f64x2_mul(wasm_f64x2_make(GY[a01], GY[b01]), fym1));
+    const v128_t n11 = wasm_f64x2_add(wasm_f64x2_mul(wasm_f64x2_make(GX[a11], GX[b11]), fxm1),
+                                      wasm_f64x2_mul(wasm_f64x2_make(GY[a11], GY[b11]), fym1));
+    const v128_t nx0 = wasm_f64x2_add(n00, wasm_f64x2_mul(u, wasm_f64x2_sub(n10, n00)));
+    const v128_t nx1 = wasm_f64x2_add(n01, wasm_f64x2_mul(u, wasm_f64x2_sub(n11, n01)));
+    return wasm_f64x2_add(nx0, wasm_f64x2_mul(v, wasm_f64x2_sub(nx1, nx0)));
+}
+#endif
 
 inline double k_fbm2d(double x, double y, double oct_in) noexcept {
     i32 count = static_cast<i32>(k_round_js(oct_in));
@@ -1966,6 +2595,10 @@ struct CompiledExpr {
     u32 bc_off = 0;
     u32 bc_len = 0;
     u32 const_off = 0;
+    bool is_const = false;
+    bool can_vec2 = false;
+    bool uses_beam_var = false;
+    double const_val = 0.0;
 };
 
 struct ExprErr {
@@ -2354,6 +2987,179 @@ struct ExprParser {
         return false;
     }
 
+    bool try_fold_node(u16 idx, double& out) noexcept {
+        const AstNode& nd = ast_nodes[idx];
+        switch (nd.kind) {
+            case AST_NUM:
+                out = nd.val;
+                return true;
+            case AST_VAR:
+                return false;
+            case AST_UNARY: {
+                double a = 0.0;
+                if (!try_fold_node(nd.a, a)) return false;
+                double r = a;
+                if (nd.sub == OP_UNEG) r = -a;
+                else if (nd.sub == OP_UNOT) r = (a == 0.0) ? 1.0 : 0.0;
+                if (!k_isfinite(r)) return false;
+                ast_nodes[idx] = {AST_NUM, 0u, nd.col, r, 0u, 0u, 0u, 0u, 0u};
+                out = r;
+                return true;
+            }
+            case AST_BIN: {
+                if (nd.sub == OP_AND || nd.sub == OP_OR) {
+                    double a = 0.0;
+                    if (try_fold_node(nd.a, a)) {
+                        if (nd.sub == OP_AND && a == 0.0) {
+                            ast_nodes[idx] = {AST_NUM, 0u, nd.col, 0.0, 0u, 0u, 0u, 0u, 0u};
+                            out = 0.0;
+                            return true;
+                        }
+                        if (nd.sub == OP_OR && a != 0.0) {
+                            ast_nodes[idx] = {AST_NUM, 0u, nd.col, 1.0, 0u, 0u, 0u, 0u, 0u};
+                            out = 1.0;
+                            return true;
+                        }
+                        double b = 0.0;
+                        if (try_fold_node(nd.b, b)) {
+                            const double r = (b != 0.0) ? 1.0 : 0.0;
+                            ast_nodes[idx] = {AST_NUM, 0u, nd.col, r, 0u, 0u, 0u, 0u, 0u};
+                            out = r;
+                            return true;
+                        }
+                    } else {
+                        double dummy = 0.0;
+                        (void)try_fold_node(nd.b, dummy);
+                    }
+                    return false;
+                }
+                double a = 0.0, b = 0.0;
+                const bool ca = try_fold_node(nd.a, a);
+                const bool cb = try_fold_node(nd.b, b);
+                if (!ca || !cb) return false;
+                double r = 0.0;
+                switch (nd.sub) {
+                    case OP_ADD: r = a + b; break;
+                    case OP_SUB: r = a - b; break;
+                    case OP_MUL: r = a * b; break;
+                    case OP_DIV: if (b == 0.0) return false; r = a / b; break;
+                    case OP_MOD: if (b == 0.0) return false; r = k_fmod(a, b); break;
+                    case OP_POW: r = k_pow(a, b); break;
+                    case OP_LT:  r = a < b ? 1.0 : 0.0; break;
+                    case OP_LE:  r = a <= b ? 1.0 : 0.0; break;
+                    case OP_GT:  r = a > b ? 1.0 : 0.0; break;
+                    case OP_GE:  r = a >= b ? 1.0 : 0.0; break;
+                    case OP_EQ:  r = a == b ? 1.0 : 0.0; break;
+                    default:     r = a != b ? 1.0 : 0.0; break;
+                }
+                if (!k_isfinite(r)) return false;
+                ast_nodes[idx] = {AST_NUM, 0u, nd.col, r, 0u, 0u, 0u, 0u, 0u};
+                out = r;
+                return true;
+            }
+            case AST_TERNARY: {
+                double c = 0.0;
+                if (try_fold_node(nd.a, c)) {
+                    const u16 chosen = (c != 0.0) ? nd.b : nd.c;
+                    double r = 0.0;
+                    if (try_fold_node(chosen, r)) {
+                        ast_nodes[idx] = {AST_NUM, 0u, nd.col, r, 0u, 0u, 0u, 0u, 0u};
+                        out = r;
+                        return true;
+                    }
+                    ast_nodes[idx] = ast_nodes[chosen];
+                    return false;
+                }
+                double d1 = 0.0, d2 = 0.0;
+                (void)try_fold_node(nd.b, d1);
+                (void)try_fold_node(nd.c, d2);
+                return false;
+            }
+            case AST_CALL: {
+                const u16 idxs[4] = {nd.a, nd.b, nd.c, nd.d};
+                double args[4] = {0.0, 0.0, 0.0, 0.0};
+                bool all_const = true;
+                for (u8 k = 0; k < nd.arg_count; ++k) {
+                    if (!try_fold_node(idxs[k], args[k])) all_const = false;
+                }
+                if (!all_const) return false;
+                const FnId fn = static_cast<FnId>(nd.sub);
+                if (fn >= FN_SX) return false;
+                double r = 0.0;
+                switch (fn) {
+                    case FN_SIN: r = k_sin(args[0]); break;
+                    case FN_COS: r = k_cos(args[0]); break;
+                    case FN_TAN: r = k_tan(args[0]); break;
+                    case FN_ASIN: r = k_asin(args[0]); break;
+                    case FN_ACOS: r = k_acos(args[0]); break;
+                    case FN_ATAN: r = k_atan(args[0]); break;
+                    case FN_ATAN2: r = k_atan2(args[0], args[1]); break;
+                    case FN_SINH: r = k_sinh(args[0]); break;
+                    case FN_COSH: r = k_cosh(args[0]); break;
+                    case FN_TANH: r = k_tanh(args[0]); break;
+                    case FN_EXP: r = k_exp(args[0]); break;
+                    case FN_LOG: r = k_log(args[0]); break;
+                    case FN_LOG2: r = k_log2(args[0]); break;
+                    case FN_LOG10: r = k_log10(args[0]); break;
+                    case FN_SQRT: r = k_sqrt(args[0]); break;
+                    case FN_CBRT: r = k_cbrt(args[0]); break;
+                    case FN_POW: r = k_pow(args[0], args[1]); break;
+                    case FN_HYPOT: r = k_hypot(args[0], args[1]); break;
+                    case FN_ABS: r = k_abs(args[0]); break;
+                    case FN_SIGN: r = k_sign(args[0]); break;
+                    case FN_FLOOR: r = k_floor(args[0]); break;
+                    case FN_CEIL: r = k_ceil(args[0]); break;
+                    case FN_ROUND: r = k_round_js(args[0]); break;
+                    case FN_FRACT: r = args[0] - k_floor(args[0]); break;
+                    case FN_MOD: {
+                        if (args[1] == 0.0) return false;
+                        const double rem = k_fmod(args[0], args[1]);
+                        r = k_fmod(rem + args[1], args[1]);
+                        break;
+                    }
+                    case FN_MIN: {
+                        double m = args[0];
+                        for (u8 k = 1u; k < nd.arg_count; ++k) if (args[k] < m) m = args[k];
+                        r = m;
+                        break;
+                    }
+                    case FN_MAX: {
+                        double m = args[0];
+                        for (u8 k = 1u; k < nd.arg_count; ++k) if (args[k] > m) m = args[k];
+                        r = m;
+                        break;
+                    }
+                    case FN_CLAMP: {
+                        const double lo = k_min(args[1], args[2]), hi = k_max(args[1], args[2]);
+                        r = k_clamp(args[0], lo, hi);
+                        break;
+                    }
+                    case FN_LERP: r = args[0] + (args[1] - args[0]) * args[2]; break;
+                    case FN_STEP: r = args[1] < args[0] ? 0.0 : 1.0; break;
+                    case FN_SMOOTHSTEP: {
+                        if (args[0] == args[1]) return false;
+                        const double q = k_clamp((args[2] - args[0]) / (args[1] - args[0]), 0.0, 1.0);
+                        r = q * q * (3.0 - 2.0 * q);
+                        break;
+                    }
+                    case FN_SMOOTHERSTEP: {
+                        if (args[0] == args[1]) return false;
+                        r = quintic_smoothstep((args[2] - args[0]) / (args[1] - args[0]));
+                        break;
+                    }
+                    case FN_NOISE2D: r = k_noise2d(args[0], args[1]); break;
+                    case FN_FBM2D: r = k_fbm2d(args[0], args[1], nd.arg_count >= 3u ? args[2] : 3.0); break;
+                    default: return false;
+                }
+                if (!k_isfinite(r)) return false;
+                ast_nodes[idx] = {AST_NUM, 0u, nd.col, r, 0u, 0u, 0u, 0u, 0u};
+                out = r;
+                return true;
+            }
+        }
+        return false;
+    }
+
     bool compile(const char* s, u32 len, BcPool& pool, CompiledExpr& target) noexcept {
         src = s; src_len = len; pos = 0; ast_count = 0; err = {STATUS_OK, 0};
         if (!tokenize()) return false;
@@ -2361,12 +3167,34 @@ struct ExprParser {
         const u16 root = parse_ternary(0u);
         if (err.code != STATUS_OK) return false;
         if (peek().kind != TK_EOF) return fail(STATUS_SYNTAX_ERROR, peek().start);
+        double folded = 0.0;
+        const bool is_const = try_fold_node(root, folded);
         const u32 bc_base = pool.op_count;
         const u32 const_base = pool.const_count;
         if (!emit_bc(root, pool, bc_base, const_base)) return false;
         target.bc_off = bc_base;
         target.bc_len = pool.op_count - bc_base;
         target.const_off = const_base;
+        target.is_const = is_const;
+        target.const_val = folded;
+        bool can_vec2 = !is_const && target.bc_len <= 128u;
+        bool uses_beam = false;
+        for (u32 k = 0; k < target.bc_len; ++k) {
+            const u8 op = pool.ops[bc_base + k].op;
+            if (op == BC_VAR_I || op == BC_VAR_N || op == BC_VAR_U || op == BC_VAR_V) uses_beam = true;
+            if (op == BC_JZ || op == BC_JMP || op == BC_AND_SC || op == BC_OR_SC || op == BC_MOD || op == BC_POW) {
+                can_vec2 = false;
+            } else if (op >= BC_FN_BASE) {
+                const FnId fn = static_cast<FnId>(op - BC_FN_BASE);
+                if (fn != FN_SIN && fn != FN_COS && fn != FN_ABS && fn != FN_SQRT && fn != FN_FLOOR
+                    && fn != FN_CEIL && fn != FN_ROUND && fn != FN_FRACT && fn != FN_MIN && fn != FN_MAX
+                    && fn != FN_CLAMP && fn != FN_LERP && fn != FN_NOISE2D && fn != FN_FBM2D) {
+                    can_vec2 = false;
+                }
+            }
+        }
+        target.can_vec2 = can_vec2;
+        target.uses_beam_var = uses_beam;
         return true;
     }
 };
@@ -2374,21 +3202,22 @@ struct ExprParser {
 struct EvalEnv {
     double t, s, i, n, u, v;
     const GuideSpine* spine;
-    bool has_spine_cache = false;
+    const SpineSample* spine_cache_ptr = nullptr;
     u64 spine_cache_t_bits = 0;
     SpineSample spine_cache{};
 
     const SpineSample& sample_spine(double raw_t) noexcept {
         const u64 tb = f64_to_bits(raw_t);
-        if (has_spine_cache && spine_cache_t_bits == tb) return spine_cache;
+        if (spine_cache_ptr != nullptr && spine_cache_t_bits == tb) return *spine_cache_ptr;
         spine_cache = spine->sample(raw_t);
         spine_cache_t_bits = tb;
-        has_spine_cache = true;
+        spine_cache_ptr = &spine_cache;
         return spine_cache;
     }
 };
 
 inline double eval_bc(const BcPool& pool, const CompiledExpr& expr, EvalEnv& env, ExprErr& err) noexcept {
+    if (expr.is_const) return expr.const_val;
     const BcInstr* ops = pool.ops + expr.bc_off;
     const double* consts = pool.consts + expr.const_off;
     const u32 len = expr.bc_len;
@@ -2448,24 +3277,50 @@ inline double eval_bc(const BcPool& pool, const CompiledExpr& expr, EvalEnv& env
                 stk[sp - 1u] = stk[sp - 1u] != 0.0 ? 1.0 : 0.0;
                 break;
 
-            case BC_ADD: { const double r = stk[--sp]; stk[sp - 1u] = chk(stk[sp - 1u] + r); if (err.code != STATUS_OK) return 0.0; break; }
-            case BC_SUB: { const double r = stk[--sp]; stk[sp - 1u] = chk(stk[sp - 1u] - r); if (err.code != STATUS_OK) return 0.0; break; }
-            case BC_MUL: { const double r = stk[--sp]; stk[sp - 1u] = chk(stk[sp - 1u] * r); if (err.code != STATUS_OK) return 0.0; break; }
+            case BC_ADD: {
+                const double r = stk[--sp];
+                const double v = stk[sp - 1u] + r;
+                if (__builtin_expect(!k_isfinite(v), 0)) { err = {STATUS_NON_FINITE_VALUE, ins.col}; return 0.0; }
+                stk[sp - 1u] = v;
+                break;
+            }
+            case BC_SUB: {
+                const double r = stk[--sp];
+                const double v = stk[sp - 1u] - r;
+                if (__builtin_expect(!k_isfinite(v), 0)) { err = {STATUS_NON_FINITE_VALUE, ins.col}; return 0.0; }
+                stk[sp - 1u] = v;
+                break;
+            }
+            case BC_MUL: {
+                const double r = stk[--sp];
+                const double v = stk[sp - 1u] * r;
+                if (__builtin_expect(!k_isfinite(v), 0)) { err = {STATUS_NON_FINITE_VALUE, ins.col}; return 0.0; }
+                stk[sp - 1u] = v;
+                break;
+            }
             case BC_DIV: {
                 const double r = stk[--sp];
-                if (r == 0.0) { err = {STATUS_DIV_BY_ZERO, ins.col}; return 0.0; }
-                stk[sp - 1u] = chk(stk[sp - 1u] / r);
-                if (err.code != STATUS_OK) return 0.0;
+                if (__builtin_expect(r == 0.0, 0)) { err = {STATUS_DIV_BY_ZERO, ins.col}; return 0.0; }
+                const double v = stk[sp - 1u] / r;
+                if (__builtin_expect(!k_isfinite(v), 0)) { err = {STATUS_NON_FINITE_VALUE, ins.col}; return 0.0; }
+                stk[sp - 1u] = v;
                 break;
             }
             case BC_MOD: {
                 const double r = stk[--sp];
-                if (r == 0.0) { err = {STATUS_DIV_BY_ZERO, ins.col}; return 0.0; }
-                stk[sp - 1u] = chk(k_fmod(stk[sp - 1u], r));
-                if (err.code != STATUS_OK) return 0.0;
+                if (__builtin_expect(r == 0.0, 0)) { err = {STATUS_DIV_BY_ZERO, ins.col}; return 0.0; }
+                const double v = k_fmod(stk[sp - 1u], r);
+                if (__builtin_expect(!k_isfinite(v), 0)) { err = {STATUS_NON_FINITE_VALUE, ins.col}; return 0.0; }
+                stk[sp - 1u] = v;
                 break;
             }
-            case BC_POW: { const double r = stk[--sp]; stk[sp - 1u] = chk(k_pow(stk[sp - 1u], r)); if (err.code != STATUS_OK) return 0.0; break; }
+            case BC_POW: {
+                const double r = stk[--sp];
+                const double v = k_pow(stk[sp - 1u], r);
+                if (__builtin_expect(!k_isfinite(v), 0)) { err = {STATUS_NON_FINITE_VALUE, ins.col}; return 0.0; }
+                stk[sp - 1u] = v;
+                break;
+            }
             case BC_LT:  { const double r = stk[--sp]; stk[sp - 1u] = stk[sp - 1u] < r ? 1.0 : 0.0; break; }
             case BC_LE:  { const double r = stk[--sp]; stk[sp - 1u] = stk[sp - 1u] <= r ? 1.0 : 0.0; break; }
             case BC_GT:  { const double r = stk[--sp]; stk[sp - 1u] = stk[sp - 1u] > r ? 1.0 : 0.0; break; }
@@ -2565,6 +3420,157 @@ inline double eval_bc(const BcPool& pool, const CompiledExpr& expr, EvalEnv& env
     return sp > 0u ? stk[sp - 1u] : 0.0;
 }
 
+#if defined(__wasm_simd128__)
+// Vertical 2-sample SIMD128 evaluator for branchless expressions.
+// Returns true iff both lanes succeeded finitely; returns false so caller re-evaluates via scalar for exact error/col.
+inline bool eval_bc_x2(
+    const BcPool& pool, const CompiledExpr& expr,
+    v128_t vt, v128_t vs, double bi_d, double n_d, double u_d, double v_d,
+    v128_t& out_res
+) noexcept {
+    if (expr.is_const) { out_res = wasm_f64x2_splat(expr.const_val); return true; }
+    const BcInstr* ops = pool.ops + expr.bc_off;
+    const double* consts = pool.consts + expr.const_off;
+    const u32 len = expr.bc_len;
+    const v128_t vi = wasm_f64x2_splat(bi_d);
+    const v128_t vn = wasm_f64x2_splat(n_d);
+    const v128_t vu = wasm_f64x2_splat(u_d);
+    const v128_t vv = wasm_f64x2_splat(v_d);
+    const v128_t vinf = wasm_f64x2_splat(k_inf());
+    const v128_t vzero = wasm_f64x2_splat(0.0);
+    const v128_t vone = wasm_f64x2_splat(1.0);
+    v128_t stk[128];
+    u32 sp = 0;
+
+    auto all_finite = [&](v128_t x) noexcept -> bool {
+        return wasm_i64x2_all_true(wasm_f64x2_lt(wasm_f64x2_abs(x), vinf));
+    };
+
+    for (u32 pc = 0; pc < len; ++pc) {
+        const BcInstr ins = ops[pc];
+        const u8 op = ins.op;
+        switch (op) {
+            case BC_NUM:   stk[sp++] = wasm_f64x2_splat(consts[ins.imm]); break;
+            case BC_VAR_T: stk[sp++] = vt; break;
+            case BC_VAR_S: stk[sp++] = vs; break;
+            case BC_VAR_I: stk[sp++] = vi; break;
+            case BC_VAR_N: stk[sp++] = vn; break;
+            case BC_VAR_U: stk[sp++] = vu; break;
+            case BC_VAR_V: stk[sp++] = vv; break;
+            case BC_UPLUS: break;
+            case BC_UNEG:  stk[sp - 1u] = wasm_f64x2_neg(stk[sp - 1u]); break;
+            case BC_UNOT:  stk[sp - 1u] = wasm_v128_bitselect(vone, vzero, wasm_f64x2_eq(stk[sp - 1u], vzero)); break;
+            case BC_BOOL:  stk[sp - 1u] = wasm_v128_bitselect(vone, vzero, wasm_f64x2_ne(stk[sp - 1u], vzero)); break;
+            case BC_ADD: {
+                const v128_t r = stk[--sp];
+                const v128_t v = wasm_f64x2_add(stk[sp - 1u], r);
+                if (__builtin_expect(!all_finite(v), 0)) return false;
+                stk[sp - 1u] = v;
+                break;
+            }
+            case BC_SUB: {
+                const v128_t r = stk[--sp];
+                const v128_t v = wasm_f64x2_sub(stk[sp - 1u], r);
+                if (__builtin_expect(!all_finite(v), 0)) return false;
+                stk[sp - 1u] = v;
+                break;
+            }
+            case BC_MUL: {
+                const v128_t r = stk[--sp];
+                const v128_t v = wasm_f64x2_mul(stk[sp - 1u], r);
+                if (__builtin_expect(!all_finite(v), 0)) return false;
+                stk[sp - 1u] = v;
+                break;
+            }
+            case BC_DIV: {
+                const v128_t r = stk[--sp];
+                if (__builtin_expect(wasm_v128_any_true(wasm_f64x2_eq(r, vzero)), 0)) return false;
+                const v128_t v = wasm_f64x2_div(stk[sp - 1u], r);
+                if (__builtin_expect(!all_finite(v), 0)) return false;
+                stk[sp - 1u] = v;
+                break;
+            }
+            case BC_LT: { const v128_t r = stk[--sp]; stk[sp - 1u] = wasm_v128_bitselect(vone, vzero, wasm_f64x2_lt(stk[sp - 1u], r)); break; }
+            case BC_LE: { const v128_t r = stk[--sp]; stk[sp - 1u] = wasm_v128_bitselect(vone, vzero, wasm_f64x2_le(stk[sp - 1u], r)); break; }
+            case BC_GT: { const v128_t r = stk[--sp]; stk[sp - 1u] = wasm_v128_bitselect(vone, vzero, wasm_f64x2_gt(stk[sp - 1u], r)); break; }
+            case BC_GE: { const v128_t r = stk[--sp]; stk[sp - 1u] = wasm_v128_bitselect(vone, vzero, wasm_f64x2_ge(stk[sp - 1u], r)); break; }
+            case BC_EQ: { const v128_t r = stk[--sp]; stk[sp - 1u] = wasm_v128_bitselect(vone, vzero, wasm_f64x2_eq(stk[sp - 1u], r)); break; }
+            case BC_NE: { const v128_t r = stk[--sp]; stk[sp - 1u] = wasm_v128_bitselect(vone, vzero, wasm_f64x2_ne(stk[sp - 1u], r)); break; }
+            default: {
+                const u8 argc = ins.arg;
+                sp -= argc;
+                const v128_t* a = stk + sp;
+                v128_t res = vzero;
+                switch (static_cast<FnId>(op - BC_FN_BASE)) {
+                    case FN_SIN: res = k_sincos_lane_x2(a[0], false); break;
+                    case FN_COS: res = k_sincos_lane_x2(a[0], true); break;
+                    case FN_ABS: res = wasm_f64x2_abs(a[0]); break;
+                    case FN_SQRT: {
+                        if (__builtin_expect(wasm_v128_any_true(wasm_f64x2_lt(a[0], vzero)), 0)) return false;
+                        res = wasm_f64x2_sqrt(a[0]);
+                        break;
+                    }
+                    case FN_FLOOR: res = wasm_f64x2_floor(a[0]); break;
+                    case FN_CEIL:  res = wasm_f64x2_ceil(a[0]); break;
+                    case FN_ROUND: res = wasm_f64x2_floor(wasm_f64x2_add(a[0], wasm_f64x2_splat(0.5))); break;
+                    case FN_FRACT: res = wasm_f64x2_sub(a[0], wasm_f64x2_floor(a[0])); break;
+                    case FN_MIN: {
+                        v128_t m = a[0];
+                        for (u8 k = 1u; k < argc; ++k) m = wasm_f64x2_pmin(m, a[k]);
+                        res = m;
+                        break;
+                    }
+                    case FN_MAX: {
+                        v128_t m = a[0];
+                        for (u8 k = 1u; k < argc; ++k) m = wasm_f64x2_pmax(m, a[k]);
+                        res = m;
+                        break;
+                    }
+                    case FN_CLAMP: {
+                        const v128_t lo = wasm_f64x2_pmin(a[1], a[2]);
+                        const v128_t hi = wasm_f64x2_pmax(a[1], a[2]);
+                        res = wasm_f64x2_pmax(lo, wasm_f64x2_pmin(hi, a[0]));
+                        break;
+                    }
+                    case FN_LERP: {
+                        res = wasm_f64x2_add(a[0], wasm_f64x2_mul(wasm_f64x2_sub(a[1], a[0]), a[2]));
+                        if (__builtin_expect(!all_finite(res), 0)) return false;
+                        break;
+                    }
+                    case FN_NOISE2D: res = k_noise2d_x2(a[0], a[1]); break;
+                    case FN_FBM2D: {
+                        const v128_t octv = argc >= 3u ? a[2] : wasm_f64x2_splat(3.0);
+                        i32 c0 = static_cast<i32>(k_round_js(wasm_f64x2_extract_lane(octv, 0)));
+                        i32 c1 = static_cast<i32>(k_round_js(wasm_f64x2_extract_lane(octv, 1)));
+                        if (c0 < 1) c0 = 1;
+                        if (c0 > 6) c0 = 6;
+                        if (c1 < 1) c1 = 1;
+                        if (c1 > 6) c1 = 6;
+                        if (c0 != c1) return false;
+                        v128_t sum = vzero;
+                        double amp = 0.5, freq = 1.0, norm = 0.0;
+                        for (i32 o = 0; o < c0; ++o) {
+                            const v128_t vf = wasm_f64x2_splat(freq);
+                            sum = wasm_f64x2_add(sum, wasm_f64x2_mul(wasm_f64x2_splat(amp), k_noise2d_x2(wasm_f64x2_mul(a[0], vf), wasm_f64x2_mul(a[1], vf))));
+                            norm += amp;
+                            amp *= 0.5;
+                            freq *= 2.02;
+                        }
+                        res = wasm_f64x2_div(sum, wasm_f64x2_splat(norm));
+                        break;
+                    }
+                    default: return false;
+                }
+                stk[sp++] = res;
+                break;
+            }
+        }
+    }
+    out_res = sp > 0u ? stk[sp - 1u] : vzero;
+    return true;
+}
+#endif
+
 // =============================================================================
 // 6. Unified Workspace & Entry Points (Shared by Wasm32 & Native C++23)
 // =============================================================================
@@ -2597,6 +3603,8 @@ struct BackdropWorkspace {
     BcPool bc_pool;
     FormulaGroupCompiled groups[MAX_GROUPS];
     SpineSample spine_grid[4096];
+    double invar_dx[4096];
+    double invar_dy[4096];
     Vec2 chain_pts[4096];
     u32 chain_starts[MAX_SEGMENTS + 2u];
     u32 chain_lens[MAX_SEGMENTS + 2u];
@@ -2970,8 +3978,10 @@ inline i32 formula_bake_fbp1(
         const auto& g = ws.groups[gi];
         const u32 n = g.beam_count;
 
-        // Precompute GuideSpine::sample(t) once per (gi, si, k) across all beams in this group.
+        // Precompute GuideSpine::sample(t) and beam-invariant dx/dy once per (gi, si, k) across all beams in this group.
         u32 seg_grid_off[MAX_SEGMENTS] = {};
+        bool seg_invar_dx[MAX_SEGMENTS] = {};
+        bool seg_invar_dy[MAX_SEGMENTS] = {};
         u32 grid_used = 0;
         bool use_grid = true;
         for (u32 si = 0; si < g.seg_count; ++si) {
@@ -2984,10 +3994,42 @@ inline i32 formula_bake_fbp1(
             }
             const double st = g.segs[si].start_t;
             const double et = g.segs[si].end_t;
+            const double denom = k_max(1e-9, et - st);
+            const u32 base = grid_used;
             for (u32 k = 0; k <= steps; ++k) {
                 const double t = k == 0u ? st
                     : (k == steps ? et : st + ((et - st) * static_cast<double>(k)) / static_cast<double>(steps));
                 ws.spine_grid[grid_used++] = g.spine.sample(t);
+            }
+            if (!g.segs[si].dx.is_const && !g.segs[si].dx.uses_beam_var && n > 1u) {
+                bool ok = true;
+                for (u32 k = 0; k <= steps; ++k) {
+                    const double t = k == 0u ? st
+                        : (k == steps ? et : st + ((et - st) * static_cast<double>(k)) / static_cast<double>(steps));
+                    const double s = (t - st) / denom;
+                    EvalEnv env{t, s, 0.0, static_cast<double>(n), 0.0, -1.0, &g.spine};
+                    env.spine_cache_ptr = &ws.spine_grid[base + k];
+                    env.spine_cache_t_bits = f64_to_bits(t);
+                    ExprErr e{};
+                    ws.invar_dx[base + k] = eval_bc(ws.bc_pool, g.segs[si].dx, env, e);
+                    if (e.code != STATUS_OK) { ok = false; break; }
+                }
+                seg_invar_dx[si] = ok;
+            }
+            if (!g.segs[si].dy.is_const && !g.segs[si].dy.uses_beam_var && n > 1u) {
+                bool ok = true;
+                for (u32 k = 0; k <= steps; ++k) {
+                    const double t = k == 0u ? st
+                        : (k == steps ? et : st + ((et - st) * static_cast<double>(k)) / static_cast<double>(steps));
+                    const double s = (t - st) / denom;
+                    EvalEnv env{t, s, 0.0, static_cast<double>(n), 0.0, -1.0, &g.spine};
+                    env.spine_cache_ptr = &ws.spine_grid[base + k];
+                    env.spine_cache_t_bits = f64_to_bits(t);
+                    ExprErr e{};
+                    ws.invar_dy[base + k] = eval_bc(ws.bc_pool, g.segs[si].dy, env, e);
+                    if (e.code != STATUS_OK) { ok = false; break; }
+                }
+                seg_invar_dy[si] = ok;
             }
         }
 
@@ -3011,23 +4053,28 @@ inline i32 formula_bake_fbp1(
                 const double s = (t - seg.start_t) / k_max(1e-9, seg.end_t - seg.start_t);
                 EvalEnv env{t, s, static_cast<double>(bi), static_cast<double>(n), u, v, &g.spine};
                 if (pre_sp != nullptr) {
-                    env.has_spine_cache = true;
+                    env.spine_cache_ptr = pre_sp;
                     env.spine_cache_t_bits = f64_to_bits(t);
-                    env.spine_cache = *pre_sp;
                 }
-                ExprErr err_dx{};
-                const double dx = eval_bc(ws.bc_pool, seg.dx, env, err_dx);
-                if (err_dx.code != STATUS_OK) {
-                    meta.status = err_dx.code; meta.group_index = static_cast<i32>(gi);
-                    meta.segment_index = static_cast<i32>(si); meta.field_id = FIELD_DX; meta.column = err_dx.col;
-                    return false;
+                double dx = seg.dx.const_val;
+                if (!seg.dx.is_const) {
+                    ExprErr err_dx{};
+                    dx = eval_bc(ws.bc_pool, seg.dx, env, err_dx);
+                    if (err_dx.code != STATUS_OK) {
+                        meta.status = err_dx.code; meta.group_index = static_cast<i32>(gi);
+                        meta.segment_index = static_cast<i32>(si); meta.field_id = FIELD_DX; meta.column = err_dx.col;
+                        return false;
+                    }
                 }
-                ExprErr err_dy{};
-                const double dy = eval_bc(ws.bc_pool, seg.dy, env, err_dy);
-                if (err_dy.code != STATUS_OK) {
-                    meta.status = err_dy.code; meta.group_index = static_cast<i32>(gi);
-                    meta.segment_index = static_cast<i32>(si); meta.field_id = FIELD_DY; meta.column = err_dy.col;
-                    return false;
+                double dy = seg.dy.const_val;
+                if (!seg.dy.is_const) {
+                    ExprErr err_dy{};
+                    dy = eval_bc(ws.bc_pool, seg.dy, env, err_dy);
+                    if (err_dy.code != STATUS_OK) {
+                        meta.status = err_dy.code; meta.group_index = static_cast<i32>(gi);
+                        meta.segment_index = static_cast<i32>(si); meta.field_id = FIELD_DY; meta.column = err_dy.col;
+                        return false;
+                    }
                 }
                 const SpineSample& sp = pre_sp != nullptr ? *pre_sp : env.sample_spine(t);
                 if (g.frame == 1u) {
@@ -3153,16 +4200,119 @@ inline i32 formula_bake_fbp1(
                 }
                 const u32 start_k = (si > 0u && prev_join == 2u && cur_chain_len > 0u) ? 1u : 0u;
                 const u32 seg_base = seg_grid_off[si];
+                const double seg_span = seg.end_t - seg.start_t;
+                const double seg_denom = k_max(1e-9, seg_span);
+                const bool has_left_smooth = (si > 0u && g.eff_joins[si - 1u] == 2u);
+                const double left_smooth_end = has_left_smooth ? (seg.start_t + g.smooth_deltas[si - 1u]) : -1.0;
+                const bool has_right_smooth = (si + 1u < g.seg_count && g.eff_joins[si] == 2u);
+                const double right_smooth_start = has_right_smooth ? (seg.end_t - g.smooth_deltas[si]) : 2.0;
+                const bool inv_dx = use_grid && seg_invar_dx[si];
+                const bool inv_dy = use_grid && seg_invar_dy[si];
+                const double ox = off_x[si], oy = off_y[si];
+#if defined(__wasm_simd128__)
+                const bool vec_ok = use_grid && (seg.dx.is_const || inv_dx || seg.dx.can_vec2)
+                                             && (seg.dy.is_const || inv_dy || seg.dy.can_vec2);
+                const double bi_d = static_cast<double>(bi);
+                const double n_d = static_cast<double>(n);
+                for (u32 k = start_k; k <= steps; ) {
+                    if (pts_used >= 4096u) { meta.status = STATUS_BUDGET_EXCEEDED; return meta.status; }
+                    const double t0 = k == 0u ? seg.start_t
+                        : (k == steps ? seg.end_t : seg.start_t + (seg_span * static_cast<double>(k)) / static_cast<double>(steps));
+                    if (vec_ok && k + 1u <= steps && pts_used + 1u < 4096u
+                        && t0 > left_smooth_end) {
+                        const u32 k1 = k + 1u;
+                        const double t1 = k1 == steps ? seg.end_t
+                            : seg.start_t + (seg_span * static_cast<double>(k1)) / static_cast<double>(steps);
+                        if (t1 < right_smooth_start) {
+                            const double s0 = (t0 - seg.start_t) / seg_denom;
+                            const double s1 = (t1 - seg.start_t) / seg_denom;
+                            const v128_t vt = wasm_f64x2_make(t0, t1);
+                            const v128_t vs = wasm_f64x2_make(s0, s1);
+                            v128_t vdx{}, vdy{};
+                            bool ok = true;
+                            if (seg.dx.is_const) vdx = wasm_f64x2_splat(seg.dx.const_val);
+                            else if (inv_dx) vdx = wasm_v128_load(&ws.invar_dx[seg_base + k]);
+                            else ok = eval_bc_x2(ws.bc_pool, seg.dx, vt, vs, bi_d, n_d, u, v, vdx);
+                            if (ok) {
+                                if (seg.dy.is_const) vdy = wasm_f64x2_splat(seg.dy.const_val);
+                                else if (inv_dy) vdy = wasm_v128_load(&ws.invar_dy[seg_base + k]);
+                                else ok = eval_bc_x2(ws.bc_pool, seg.dy, vt, vs, bi_d, n_d, u, v, vdy);
+                            }
+                            if (ok) {
+                                const double dx0 = wasm_f64x2_extract_lane(vdx, 0);
+                                const double dx1 = wasm_f64x2_extract_lane(vdx, 1);
+                                const double dy0 = wasm_f64x2_extract_lane(vdy, 0);
+                                const double dy1 = wasm_f64x2_extract_lane(vdy, 1);
+                                const SpineSample& sp0 = ws.spine_grid[seg_base + k];
+                                const SpineSample& sp1 = ws.spine_grid[seg_base + k1];
+                                if (g.frame == 1u) {
+                                    ws.chain_pts[pts_used++] = {sp0.x + dx0 * sp0.nx + dy0 * sp0.tx + ox, sp0.y + dx0 * sp0.ny + dy0 * sp0.ty + oy};
+                                    ws.chain_pts[pts_used++] = {sp1.x + dx1 * sp1.nx + dy1 * sp1.tx + ox, sp1.y + dx1 * sp1.ny + dy1 * sp1.ty + oy};
+                                } else {
+                                    ws.chain_pts[pts_used++] = {sp0.x + dx0 + ox, sp0.y + dy0 + oy};
+                                    ws.chain_pts[pts_used++] = {sp1.x + dx1 + ox, sp1.y + dy1 + oy};
+                                }
+                                cur_chain_len += 2u;
+                                k += 2u;
+                                continue;
+                            }
+                        }
+                    }
+                    const SpineSample* pre_sp = use_grid ? &ws.spine_grid[seg_base + k] : nullptr;
+                    Vec2 pt{};
+                    if (!eval_piecewise(si, t0, pre_sp, pt)) return meta.status;
+                    ws.chain_pts[pts_used++] = pt;
+                    ++cur_chain_len;
+                    ++k;
+                }
+#else
                 for (u32 k = start_k; k <= steps; ++k) {
                     if (pts_used >= 4096u) { meta.status = STATUS_BUDGET_EXCEEDED; return meta.status; }
                     const double t = k == 0u ? seg.start_t
-                        : (k == steps ? seg.end_t : seg.start_t + ((seg.end_t - seg.start_t) * static_cast<double>(k)) / static_cast<double>(steps));
+                        : (k == steps ? seg.end_t : seg.start_t + (seg_span * static_cast<double>(k)) / static_cast<double>(steps));
+                    if (use_grid && (inv_dx || inv_dy) && t > left_smooth_end && t < right_smooth_start) {
+                        const SpineSample& sp = ws.spine_grid[seg_base + k];
+                        const double s = (t - seg.start_t) / seg_denom;
+                        EvalEnv env{t, s, static_cast<double>(bi), static_cast<double>(n), u, v, &g.spine};
+                        env.spine_cache_ptr = &sp;
+                        env.spine_cache_t_bits = f64_to_bits(t);
+                        double dx = seg.dx.const_val;
+                        if (inv_dx) dx = ws.invar_dx[seg_base + k];
+                        else if (!seg.dx.is_const) {
+                            ExprErr err_dx{};
+                            dx = eval_bc(ws.bc_pool, seg.dx, env, err_dx);
+                            if (err_dx.code != STATUS_OK) {
+                                meta.status = err_dx.code; meta.group_index = static_cast<i32>(gi);
+                                meta.segment_index = static_cast<i32>(si); meta.field_id = FIELD_DX; meta.column = err_dx.col;
+                                return meta.status;
+                            }
+                        }
+                        double dy = seg.dy.const_val;
+                        if (inv_dy) dy = ws.invar_dy[seg_base + k];
+                        else if (!seg.dy.is_const) {
+                            ExprErr err_dy{};
+                            dy = eval_bc(ws.bc_pool, seg.dy, env, err_dy);
+                            if (err_dy.code != STATUS_OK) {
+                                meta.status = err_dy.code; meta.group_index = static_cast<i32>(gi);
+                                meta.segment_index = static_cast<i32>(si); meta.field_id = FIELD_DY; meta.column = err_dy.col;
+                                return meta.status;
+                            }
+                        }
+                        if (g.frame == 1u) {
+                            ws.chain_pts[pts_used++] = {sp.x + dx * sp.nx + dy * sp.tx + ox, sp.y + dx * sp.ny + dy * sp.ty + oy};
+                        } else {
+                            ws.chain_pts[pts_used++] = {sp.x + dx + ox, sp.y + dy + oy};
+                        }
+                        ++cur_chain_len;
+                        continue;
+                    }
                     const SpineSample* pre_sp = use_grid ? &ws.spine_grid[seg_base + k] : nullptr;
                     Vec2 pt{};
                     if (!eval_piecewise(si, t, pre_sp, pt)) return meta.status;
                     ws.chain_pts[pts_used++] = pt;
                     ++cur_chain_len;
                 }
+#endif
             }
             if (!flush_subpath()) return meta.status;
             if (ws.pack.subpath_count > sub_start) {

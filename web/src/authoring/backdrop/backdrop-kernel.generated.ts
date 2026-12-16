@@ -3,9 +3,9 @@
 // Binary: web/src/authoring/backdrop/backdrop-kernel.wasm
 // Producer: python3 tools/build_wasm.py
 
-export const BACKDROP_WASM_SOURCE_SHA384 = '639d93a93ea32d763dae83f3ba6442dd7737644de81a9ca4b9769dbce39195327e1f73169fe9fdd6f22d0afd39d5ccc1';
-export const BACKDROP_WASM_BINARY_SHA384 = '691da1b027099667e3bf940298348b88d2a43f851ea959c35019e763c518f150ac79522905db831e36be68f19e75eaa9';
-export const BACKDROP_WASM_BYTE_LENGTH = 86539;
+export const BACKDROP_WASM_SOURCE_SHA384 = 'b1a46aaebdc4dd7ac081f5e39d8eeac9d359851f781ecb34cf31130d5da36e30951fcfd41bce86324d52f1de74d77ba0';
+export const BACKDROP_WASM_BINARY_SHA384 = '54297040e5d9a6427b7247f02e38764ebd979fdbc3da28ecbc3e5db1ca139b9f0a0f832c6b9b89e605d1053ee9f22fa2';
+export const BACKDROP_WASM_BYTE_LENGTH = 106293;
 
 export interface BackdropWasmExports {
   readonly memory: WebAssembly.Memory;
