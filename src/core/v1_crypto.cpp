@@ -458,9 +458,10 @@ struct Argon2Scratch {
 };
 
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__))
+template <bool XorDst>
 __attribute__((target("avx2")))
 void argon2_g_into_avx2(
-    Argon2Block& dst, const Argon2Block& x, const Argon2Block& y, bool xor_dst, Argon2Scratch& scratch) noexcept {
+    Argon2Block& dst, const Argon2Block& x, const Argon2Block& y, Argon2Scratch& scratch) noexcept {
     // 256-bit AVX2 fused 2-pass BlaMka: 4x u64 per YMM register (2x width, 50% memory traffic!)
     Argon2Block& r = scratch.r;
     Argon2Block& z = scratch.z;
@@ -540,7 +541,7 @@ void argon2_g_into_avx2(
         c1 = _mm256_xor_si256(c1, AVX2_LOAD_COL(r, 2, 3));
         c2 = _mm256_xor_si256(c2, AVX2_LOAD_COL(r, 4, 5));
         c3 = _mm256_xor_si256(c3, AVX2_LOAD_COL(r, 6, 7));
-        if (xor_dst) {
+        if constexpr (XorDst) {
             c0 = _mm256_xor_si256(c0, AVX2_LOAD_COL(dst, 0, 1));
             c1 = _mm256_xor_si256(c1, AVX2_LOAD_COL(dst, 2, 3));
             c2 = _mm256_xor_si256(c2, AVX2_LOAD_COL(dst, 4, 5));
@@ -726,23 +727,18 @@ void argon2_g_into_arm64_sha3_impl(
     #undef SHA3_XAR_4
     #undef SHA3_BLAMKA_4
 }
-
-inline void argon2_g_into_arm64_sha3(
-    Argon2Block& dst, const Argon2Block& x, const Argon2Block& y, bool xor_dst, Argon2Scratch& scratch) noexcept {
-    if (xor_dst) argon2_g_into_arm64_sha3_impl<true>(dst, x, y, scratch);
-    else argon2_g_into_arm64_sha3_impl<false>(dst, x, y, scratch);
-}
 #endif
 
+template <bool XorDst>
 inline void argon2_g_into(
-    Argon2Block& dst, const Argon2Block& x, const Argon2Block& y, bool xor_dst, Argon2Scratch& scratch) noexcept {
+    Argon2Block& dst, const Argon2Block& x, const Argon2Block& y, Argon2Scratch& scratch) noexcept {
 #if defined(__aarch64__) && (defined(__clang__) || defined(__GNUC__))
 #if defined(__ARM_FEATURE_SHA3)
-    argon2_g_into_arm64_sha3(dst, x, y, xor_dst, scratch);
+    argon2_g_into_arm64_sha3_impl<XorDst>(dst, x, y, scratch);
     return;
 #else
     if (arm64_has_sha3()) {
-        argon2_g_into_arm64_sha3(dst, x, y, xor_dst, scratch);
+        argon2_g_into_arm64_sha3_impl<XorDst>(dst, x, y, scratch);
         return;
     }
 #endif
@@ -750,7 +746,7 @@ inline void argon2_g_into(
 #if (defined(__x86_64__) || defined(_M_X64)) && (defined(__clang__) || defined(__GNUC__))
     static const bool has_avx2 = __builtin_cpu_supports("avx2");
     if (has_avx2) {
-        argon2_g_into_avx2(dst, x, y, xor_dst, scratch);
+        argon2_g_into_avx2<XorDst>(dst, x, y, scratch);
         return;
     }
 #endif
@@ -787,7 +783,7 @@ inline void argon2_g_into(
         vst1q_u64(&z.v[off + 8], r2l);  vst1q_u64(&z.v[off + 10], r2h);
         vst1q_u64(&z.v[off + 12], r3l); vst1q_u64(&z.v[off + 14], r3h);
     }
-    // Fused Pass 2: column-wise P + direct XOR with r (and dst if xor_dst) -> dst (alias-safe since x,y consumed!)
+    // Fused Pass 2: column-wise P + direct XOR with r (and dst if XorDst) -> dst (alias-safe since x,y consumed!)
     for (std::size_t col = 0; col < 8; ++col) {
         const std::size_t c = 2 * col;
         uint64x2_t r0l = vld1q_u64(&z.v[0 * 16 + c]), r0h = vld1q_u64(&z.v[1 * 16 + c]);
@@ -799,7 +795,7 @@ inline void argon2_g_into(
         r1l = veorq_u64(r1l, vld1q_u64(&r.v[2 * 16 + c])); r1h = veorq_u64(r1h, vld1q_u64(&r.v[3 * 16 + c]));
         r2l = veorq_u64(r2l, vld1q_u64(&r.v[4 * 16 + c])); r2h = veorq_u64(r2h, vld1q_u64(&r.v[5 * 16 + c]));
         r3l = veorq_u64(r3l, vld1q_u64(&r.v[6 * 16 + c])); r3h = veorq_u64(r3h, vld1q_u64(&r.v[7 * 16 + c]));
-        if (xor_dst) {
+        if constexpr (XorDst) {
             r0l = veorq_u64(r0l, vld1q_u64(&dst.v[0 * 16 + c])); r0h = veorq_u64(r0h, vld1q_u64(&dst.v[1 * 16 + c]));
             r1l = veorq_u64(r1l, vld1q_u64(&dst.v[2 * 16 + c])); r1h = veorq_u64(r1h, vld1q_u64(&dst.v[3 * 16 + c]));
             r2l = veorq_u64(r2l, vld1q_u64(&dst.v[4 * 16 + c])); r2h = veorq_u64(r2h, vld1q_u64(&dst.v[5 * 16 + c]));
@@ -855,7 +851,7 @@ inline void argon2_g_into(
         r2h = _mm_xor_si128(r2h, _mm_load_si128(reinterpret_cast<const __m128i*>(&r.v[5 * 16 + c])));
         r3l = _mm_xor_si128(r3l, _mm_load_si128(reinterpret_cast<const __m128i*>(&r.v[6 * 16 + c])));
         r3h = _mm_xor_si128(r3h, _mm_load_si128(reinterpret_cast<const __m128i*>(&r.v[7 * 16 + c])));
-        if (xor_dst) {
+        if constexpr (XorDst) {
             r0l = _mm_xor_si128(r0l, _mm_load_si128(reinterpret_cast<const __m128i*>(&dst.v[0 * 16 + c])));
             r0h = _mm_xor_si128(r0h, _mm_load_si128(reinterpret_cast<const __m128i*>(&dst.v[1 * 16 + c])));
             r1l = _mm_xor_si128(r1l, _mm_load_si128(reinterpret_cast<const __m128i*>(&dst.v[2 * 16 + c])));
@@ -885,7 +881,7 @@ inline void argon2_g_into(
         }
         blake2_p16_scalar(ptrs);
     }
-    if (xor_dst) {
+    if constexpr (XorDst) {
         for (int i = 0; i < 128; ++i) dst.v[i] ^= z.v[i] ^ r.v[i];
     } else {
         for (int i = 0; i < 128; ++i) dst.v[i] = z.v[i] ^ r.v[i];
@@ -2181,16 +2177,25 @@ std::vector<std::uint8_t> argon2id_hash(
     const std::uint32_t q = m_prime / p;
     const std::uint32_t seg_len = q / 4u;
 
-    // Bounded pre-faulted slab pool (<= 4 slabs, 8 KiB..64 MiB each): eliminates heap alloc + minor
-    // page faults for both small (64 KiB) and production (64 MiB) logins while ALWAYS scrubbing slabs
-    // with sec::secure_zero before returning them to the pool.
+    // Lock-free thread-local fast slab (<= 256 KiB) + bounded shared slab pool (<= 4 slabs, <= 64 MiB):
+    // eliminates mutex lock/unlock on fast logins while ALWAYS scrubbing slabs with sec::secure_zero!
     static constexpr std::size_t kMaxSlabs = 4;
     static constexpr std::uint32_t kMinPoolBlocks = 8u;
+    static constexpr std::uint32_t kMaxTlsBlocks = 256u; // 256 KiB
     static constexpr std::uint32_t kMaxPoolBlocks = 65536u; // 64 MiB
     struct PooledSlab {
         std::unique_ptr<Argon2Block[]> ptr;
         std::uint32_t cap = 0;
     };
+    struct TlsSlabSlot {
+        PooledSlab slab{};
+        ~TlsSlabSlot() noexcept {
+            if (slab.ptr && slab.cap > 0) {
+                sec::secure_zero(slab.ptr.get(), static_cast<std::size_t>(slab.cap) * sizeof(Argon2Block));
+            }
+        }
+    };
+    thread_local TlsSlabSlot tl_slab;
     struct SlabPool {
         std::mutex mu;
         std::array<PooledSlab, kMaxSlabs> slots{};
@@ -2226,7 +2231,15 @@ std::vector<std::uint8_t> argon2id_hash(
         }
     };
     static SlabPool s_slab_pool;
-    PooledSlab slab = s_slab_pool.acquire(m_prime);
+    PooledSlab slab{};
+    if (m_prime <= kMaxTlsBlocks && tl_slab.slab.ptr && tl_slab.slab.cap >= m_prime) {
+        slab = std::move(tl_slab.slab);
+        tl_slab.slab = {};
+    } else if (m_prime <= kMaxTlsBlocks) {
+        slab = {std::make_unique_for_overwrite<Argon2Block[]>(m_prime), m_prime};
+    } else {
+        slab = s_slab_pool.acquire(m_prime);
+    }
     Argon2Block* const mem = slab.ptr.get();
     auto blk_at = [mem, q](std::uint32_t lane, std::uint32_t idx) noexcept -> Argon2Block& {
         return mem[static_cast<std::size_t>(lane) * q + idx];
@@ -2298,39 +2311,45 @@ std::vector<std::uint8_t> argon2id_hash(
             in_blk.v[6] = 0;
         }
         const std::uint32_t start_idx = (pass == 0 && slice == 0) ? 2u : 0u;
-        for (std::uint32_t index = start_idx; index < seg_len; ++index) {
-            const std::uint32_t cur = slice * seg_len + index;
-            const std::uint32_t prev = (cur == 0) ? (q - 1) : (cur - 1);
+        auto run_slice_body = [&]<bool XorMode>() noexcept {
+            for (std::uint32_t index = start_idx; index < seg_len; ++index) {
+                const std::uint32_t cur = slice * seg_len + index;
+                const std::uint32_t prev = (cur == 0) ? (q - 1) : (cur - 1);
 
-            std::uint64_t pseudo = 0;
-            if (data_indep) {
-                const std::uint32_t pos_in_addr = index & 127u;
-                if (pos_in_addr == 0 || (index == start_idx && in_blk.v[6] == 0)) {
-                    in_blk.v[6] = (index >> 7) + 1;
-                    argon2_g_into(tmp_blk, zero_blk, in_blk, false, scratch);
-                    argon2_g_into(addr_blk, zero_blk, tmp_blk, false, scratch);
+                std::uint64_t pseudo = 0;
+                if (data_indep) {
+                    const std::uint32_t pos_in_addr = index & 127u;
+                    if (pos_in_addr == 0 || (index == start_idx && in_blk.v[6] == 0)) {
+                        in_blk.v[6] = (index >> 7) + 1;
+                        argon2_g_into<false>(tmp_blk, zero_blk, in_blk, scratch);
+                        argon2_g_into<false>(addr_blk, zero_blk, tmp_blk, scratch);
+                    }
+                    pseudo = addr_blk.v[pos_in_addr];
+                    // Lookahead DRAM prefetch: overlap next 1 KiB random reference fetch when working set > L1d!
+                    if (do_prefetch && index + 1u < seg_len && pos_in_addr < 127u) {
+                        std::uint32_t next_rl = 0, next_ri = 0;
+                        compute_ref(pass, slice, lane, index + 1u, addr_blk.v[pos_in_addr + 1u], next_rl, next_ri);
+                        prefetch_block_read(blk_at(next_rl, next_ri));
+                    }
+                } else {
+                    pseudo = blk_at(lane, prev).v[0];
                 }
-                pseudo = addr_blk.v[pos_in_addr];
-                // Lookahead DRAM prefetch: overlap next 1 KiB random reference fetch when working set > L1d!
-                if (do_prefetch && index + 1u < seg_len && pos_in_addr < 127u) {
-                    std::uint32_t next_rl = 0, next_ri = 0;
-                    compute_ref(pass, slice, lane, index + 1u, addr_blk.v[pos_in_addr + 1u], next_rl, next_ri);
-                    prefetch_block_read(blk_at(next_rl, next_ri));
-                }
-            } else {
-                pseudo = blk_at(lane, prev).v[0];
-            }
 
-            std::uint32_t ref_lane = 0, ref_idx = 0;
-            compute_ref(pass, slice, lane, index, pseudo, ref_lane, ref_idx);
-            if (do_prefetch && !data_indep) {
-                prefetch_block_read(blk_at(ref_lane, ref_idx));
-                if (xor_mode && index + 1u < seg_len) {
-                    prefetch_block_read(blk_at(lane, cur + 1u));
+                std::uint32_t ref_lane = 0, ref_idx = 0;
+                compute_ref(pass, slice, lane, index, pseudo, ref_lane, ref_idx);
+                if (do_prefetch && !data_indep) {
+                    prefetch_block_read(blk_at(ref_lane, ref_idx));
+                    if constexpr (XorMode) {
+                        if (index + 1u < seg_len) {
+                            prefetch_block_read(blk_at(lane, cur + 1u));
+                        }
+                    }
                 }
+                argon2_g_into<XorMode>(blk_at(lane, cur), blk_at(lane, prev), blk_at(ref_lane, ref_idx), scratch);
             }
-            argon2_g_into(blk_at(lane, cur), blk_at(lane, prev), blk_at(ref_lane, ref_idx), xor_mode, scratch);
-        }
+        };
+        if (xor_mode) run_slice_body.template operator()<true>();
+        else run_slice_body.template operator()<false>();
     };
 
     const std::uint32_t hw_threads = std::max(1u, std::thread::hardware_concurrency());
@@ -2392,7 +2411,11 @@ std::vector<std::uint8_t> argon2id_hash(
         sec::secure_zero(final_bytes, sizeof(final_bytes));
     }
     sec::secure_zero(mem, static_cast<std::size_t>(m_prime) * sizeof(Argon2Block));
-    s_slab_pool.release(std::move(slab));
+    if (slab.cap <= kMaxTlsBlocks && (!tl_slab.slab.ptr || slab.cap >= tl_slab.slab.cap)) {
+        tl_slab.slab = std::move(slab);
+    } else {
+        s_slab_pool.release(std::move(slab));
+    }
     sec::secure_zero(h0, sizeof(h0));
     sec::secure_zero(init_in, sizeof(init_in));
     sec::secure_zero(&final_blk, sizeof(final_blk));

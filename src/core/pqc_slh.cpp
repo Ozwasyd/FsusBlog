@@ -223,6 +223,42 @@ inline void slh_shake256_x8_80_24_avx512(
     }
     sec::secure_zero(st, sizeof(st));
 }
+
+inline void slh_shake256_x8_104_24_avx512(
+    const std::uint8_t pk_seed[24],
+    const Adrs adrs[8],
+    const std::uint8_t* const lhs[8],
+    const std::uint8_t* const rhs[8],
+    std::uint8_t* const out[8]) noexcept {
+    alignas(64) std::uint64_t st[200]{};
+    const std::uint64_t pk0 = read_u64_le(pk_seed + 0);
+    const std::uint64_t pk1 = read_u64_le(pk_seed + 8);
+    const std::uint64_t pk2 = read_u64_le(pk_seed + 16);
+    for (int k = 0; k < 8; ++k) {
+        st[0 * 8 + k] = pk0;
+        st[1 * 8 + k] = pk1;
+        st[2 * 8 + k] = pk2;
+        st[3 * 8 + k] = read_u64_le(adrs[k].data() + 0);
+        st[4 * 8 + k] = read_u64_le(adrs[k].data() + 8);
+        st[5 * 8 + k] = read_u64_le(adrs[k].data() + 16);
+        st[6 * 8 + k] = read_u64_le(adrs[k].data() + 24);
+        st[7 * 8 + k] = read_u64_le(lhs[k] + 0);
+        st[8 * 8 + k] = read_u64_le(lhs[k] + 8);
+        st[9 * 8 + k] = read_u64_le(lhs[k] + 16);
+        st[10 * 8 + k] = read_u64_le(rhs[k] + 0);
+        st[11 * 8 + k] = read_u64_le(rhs[k] + 8);
+        st[12 * 8 + k] = read_u64_le(rhs[k] + 16);
+        st[13 * 8 + k] = 0x1FULL;
+        st[16 * 8 + k] = (0x80ULL << 56);
+    }
+    fsus_keccak_f1600_x8_avx512(st);
+    for (int k = 0; k < 8; ++k) {
+        write_u64_le(out[k] + 0,  st[0 * 8 + k]);
+        write_u64_le(out[k] + 8,  st[1 * 8 + k]);
+        write_u64_le(out[k] + 16, st[2 * 8 + k]);
+    }
+    sec::secure_zero(st, sizeof(st));
+}
 #endif
 
 inline void adrs_set_layer(Adrs& a, std::uint32_t v) noexcept { write_u32_be(a.data() + 0, v); }
@@ -977,6 +1013,24 @@ inline void slh_merkle_level_fold(
     }
 #endif
     std::uint32_t g = 0;
+#if defined(__x86_64__)
+    if (slh_x86_has_avx512f()) {
+        for (; g + 7 < cnt; g += 8) {
+            Adrs ha[8] = {tree_adrs, tree_adrs, tree_adrs, tree_adrs, tree_adrs, tree_adrs, tree_adrs, tree_adrs};
+            const std::uint8_t* lhs[8];
+            const std::uint8_t* rhs[8];
+            std::uint8_t* outp[8];
+            for (std::uint32_t w = 0; w < 8; ++w) {
+                adrs_set_tree_height(ha[w], h);
+                adrs_set_tree_index(ha[w], base_idx + g + w);
+                lhs[w] = in[2 * (g + w)].data();
+                rhs[w] = in[2 * (g + w) + 1].data();
+                outp[w] = out[g + w].data();
+            }
+            slh_shake256_x8_104_24_avx512(pk_seed, ha, lhs, rhs, outp);
+        }
+    }
+#endif
     for (; g + 3 < cnt; g += 4) {
         Adrs ha[4] = {tree_adrs, tree_adrs, tree_adrs, tree_adrs};
         for (std::uint32_t w = 0; w < 4; ++w) {
@@ -1275,6 +1329,32 @@ void compute_fors_sixteenth_1024(
         leaves_done = true;
     }
 #endif
+#if defined(__x86_64__)
+    if (!leaves_done && slh_x86_has_avx512f()) {
+        const std::uint8_t* sk_in[8] = {sk_seed, sk_seed, sk_seed, sk_seed, sk_seed, sk_seed, sk_seed, sk_seed};
+        for (std::uint32_t j = 0; j < kSubLeaves; j += 8) {
+            Adrs pa[8] = {sk_adrs, sk_adrs, sk_adrs, sk_adrs, sk_adrs, sk_adrs, sk_adrs, sk_adrs};
+            Adrs fa[8] = {tree_adrs, tree_adrs, tree_adrs, tree_adrs, tree_adrs, tree_adrs, tree_adrs, tree_adrs};
+            Node sk8[8]{};
+            std::uint8_t* sk_ptrs[8];
+            const std::uint8_t* csk_ptrs[8];
+            std::uint8_t* out_ptrs[8];
+            for (std::uint32_t w = 0; w < 8; ++w) {
+                adrs_set_tree_height(pa[w], 0);
+                adrs_set_tree_index(pa[w], offset + s_start + j + w);
+                adrs_set_tree_height(fa[w], 0);
+                adrs_set_tree_index(fa[w], offset + s_start + j + w);
+                sk_ptrs[w] = sk8[w].data();
+                csk_ptrs[w] = sk8[w].data();
+                out_ptrs[w] = buf_a[j + w].data();
+            }
+            slh_shake256_x8_80_24_avx512(pk_seed, pa, sk_in, sk_ptrs);
+            slh_shake256_x8_80_24_avx512(pk_seed, fa, csk_ptrs, out_ptrs);
+            sec::secure_zero(sk8, sizeof(sk8));
+        }
+        leaves_done = true;
+    }
+#endif
     if (!leaves_done) {
         for (std::uint32_t j = 0; j < kSubLeaves; j += 4) {
             Adrs pa[4] = {sk_adrs, sk_adrs, sk_adrs, sk_adrs};
@@ -1405,8 +1485,52 @@ void fors_pk_from_sig(
     }
 #endif
     if (!used_arm64_fused) {
-        // Batch 16 of the 17 FORS trees 4-way (4 groups x 4 trees -> 15 Shake4x per group instead of 60 1-way!)
-        for (std::uint32_t base_i = 0; base_i < 16; base_i += 4) {
+        std::uint32_t base_i = 0;
+#if defined(__x86_64__)
+        if (slh_x86_has_avx512f()) {
+            // Batch 16 of the 17 FORS trees 8-way (2 groups x 8 trees -> 15 AVX-512 x8 perms/group!)
+            for (; base_i < 16; base_i += 8) {
+                std::uint32_t cur_idx[8];
+                const std::uint8_t* sig_p[8];
+                const std::uint8_t* auth_p[8];
+                Adrs fa[8] = {tree_adrs, tree_adrs, tree_adrs, tree_adrs, tree_adrs, tree_adrs, tree_adrs, tree_adrs};
+                Node cur[8]{};
+                std::uint8_t* cur_p[8];
+                for (std::uint32_t w = 0; w < 8; ++w) {
+                    const std::uint32_t i = base_i + w;
+                    sig_p[w] = sig + i * (kA + 1) * kN;
+                    auth_p[w] = sig_p[w] + kN;
+                    cur_idx[w] = i * kLeaves + indices[i];
+                    adrs_set_tree_height(fa[w], 0);
+                    adrs_set_tree_index(fa[w], cur_idx[w]);
+                    cur_p[w] = cur[w].data();
+                }
+                slh_shake256_x8_80_24_avx512(pk_seed, fa, sig_p, cur_p);
+                for (std::uint32_t h = 0; h < kA; ++h) {
+                    const std::uint8_t* lhs[8];
+                    const std::uint8_t* rhs[8];
+                    Node parent[8]{};
+                    std::uint8_t* par_p[8];
+                    for (std::uint32_t w = 0; w < 8; ++w) {
+                        const bool is_right = (cur_idx[w] & 1u) != 0;
+                        cur_idx[w] >>= 1;
+                        adrs_set_tree_height(fa[w], h + 1);
+                        adrs_set_tree_index(fa[w], cur_idx[w]);
+                        lhs[w] = is_right ? (auth_p[w] + h * kN) : cur[w].data();
+                        rhs[w] = is_right ? cur[w].data() : (auth_p[w] + h * kN);
+                        par_p[w] = parent[w].data();
+                    }
+                    slh_shake256_x8_104_24_avx512(pk_seed, fa, lhs, rhs, par_p);
+                    for (std::uint32_t w = 0; w < 8; ++w) cur[w] = parent[w];
+                }
+                for (std::uint32_t w = 0; w < 8; ++w) {
+                    std::memcpy(roots.data() + (base_i + w) * kN, cur[w].data(), kN);
+                }
+            }
+        }
+#endif
+        // Batch remaining FORS trees 4-way (4 groups x 4 trees -> 15 Shake4x per group instead of 60 1-way!)
+        for (; base_i < 16; base_i += 4) {
             std::uint32_t cur_idx[4];
             const std::uint8_t* sig_p[4];
             const std::uint8_t* auth_p[4];
